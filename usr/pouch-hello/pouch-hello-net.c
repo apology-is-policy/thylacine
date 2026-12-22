@@ -1,32 +1,12 @@
-/* /pouch-hello-net -- the net-5 proving binary.
+/* /pouch-hello-net -- the first proving binary for internet sockets (docs/NET-DESIGN.md 7): the
+ * BSD calls reach netd's /net through the files of a conversation.
  *
- * Exercises the AF_INET socket-compat boundary-line (0016-pouch-net-sockets,
- * NET-DESIGN section 7): a pouch/Linux program reaches netd's /net through
- * the BSD socket calls, translated to /net 9P file operations.
+ * The gate needs no peer: what each call answers on a socket that is alone, one datagram over
+ * 127.0.0.1, and a caught note in accept, connect and recv. What a datagram socket and a
+ * stream socket are beyond this is /pouch-hello-dgram's and /pouch-hello-stream's.
  *
- * The GATE is the deterministic, host-decoupled control surface -- the part
- * that exercises the novel translation without a live peer:
- *   socket(AF_INET)            -> open /net/tcp/clone, read N (fd >= 0)
- *   family / proto rejection   -> AF_INET6 EAFNOSUPPORT; SOCK_RAW EPROTONOSUPPORT
- *   setsockopt                 -> SO_REUSEADDR benign-noop; SO_KEEPALIVE honest ENOPROTOOPT
- *   bind(INADDR_ANY:7701)      -> stash local addr (pouch-side)
- *   listen                     -> "announce *!7701" to netd (Err -> listen() -1)
- *   getsockname                -> the bound addr reads back
- *   close                      -> slot freed, ctl/data fds closed, conn clunked
- *   poll() over /net (net-6b-3)-> a UDP socket is POLLOUT-ready but POLLIN times
- *                                 out (netd answers, not "always ready")
- *
- * What a datagram socket is beyond this is /pouch-hello-dgram's.
- *
- * The live connect+send+recv round-trip is BEST-EFFORT (host-coupled: it
- * egresses the real NIC through slirp to the host network) -- LOGGED, never a
- * gate, per the net-3c/net-4b discipline. The deterministic in-guest data
- * round-trip is owed to net-8 (a netd loopback interface).
- *
- * The blocking byte stream (send/recv on a connected socket) reuses 0006's
- * already-proven tagged read/write dispatch, so its correctness rides the
- * live probe + net-8 rather than this gate.
- */
+ * The live round trip goes out through the real NIC to the host's network, so it is logged
+ * and never a gate. */
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
@@ -407,7 +387,7 @@ int main(void)
 {
 	int one = 1;
 
-	/* 1. socket() over /net/tcp */
+	/* 1. socket() */
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	CHECK(fd >= 0, "socket(AF_INET,STREAM)");
 
@@ -426,7 +406,7 @@ int main(void)
 	int rk = setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
 	CHECK(rk < 0 && errno == ENOPROTOOPT, "SO_KEEPALIVE must ENOPROTOOPT");
 
-	/* 4. bind + listen (announce) */
+	/* 4. bind + listen */
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
 	sa.sin_family = AF_INET;
@@ -443,7 +423,6 @@ int main(void)
 	CHECK(got.sin_family == AF_INET, "getsockname family");
 	CHECK(got.sin_port == htons(7701), "getsockname port readback");
 
-	/* 6. close frees the slot + the held ctl fd + clunks the conn */
 	CHECK(close(fd) == 0, "close listener");
 
 	/* 7. data-call control surface (net-6a-2): shutdown / sendto / recvfrom.

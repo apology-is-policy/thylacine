@@ -505,6 +505,7 @@ fn a_dial_that_fails_is_told_once_and_may_be_repeated() {
         until(&mut [&mut m], |m| {
             m[0].ready(d) == POLLIN | POLLOUT | POLLERR | POLLHUP
         });
+        assert_eq!(m.read(d, ASK | REST, 9), Err(p9::E_CONNREFUSED));
         let told = match ask {
             0 => m.read(d, ASK, 0).map(|_| ()),
             1 => m.read(d, ASK, 9).map(|_| ()),
@@ -629,7 +630,9 @@ fn a_reset_is_told_once_after_what_came_before_it() {
         // why: the error stands for the next request.
         assert_eq!(a.write(ad, ASK | REST, b"x"), Err(p9::E_CONNRESET));
         if reads {
-            assert_eq!(a.read(ad, ASK, 99).unwrap(), b"last words");
+            assert_eq!(a.read(ad, ASK, 5).unwrap(), b"last ");
+            assert_eq!(a.size(ad), 5);
+            assert_eq!(a.read(ad, ASK, 99).unwrap(), b"words");
             assert_eq!(a.read(ad, ASK | REST, 99), Err(p9::E_CONNRESET));
             assert_eq!(a.read(ad, ASK, 99), Err(p9::E_CONNRESET));
         } else {
@@ -857,6 +860,11 @@ fn a_half_of_a_connection_is_shut() {
     assert_eq!(a.ready(ad), POLLIN | POLLOUT | POLLHUP);
     assert_eq!(a.write(ad, 0, b"x"), Err(p9::E_PIPE));
     assert_eq!(read_from(&mut b, bd, 9, &mut [&mut a]).unwrap(), b"");
+    // Who shuts the writing half waits for bytes as before.
+    let (cn, cd) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    a.verb("tcp", cn, "shutdown write").unwrap();
+    assert_eq!(a.ready(cd), POLLOUT);
+    assert_eq!(a.read(cd, ASK | NOWAIT, 9), Err(p9::E_AGAIN));
     // The other end shuts its own half only, and reads on.
     b.verb("tcp", bn, "shutdown write").unwrap();
     until(&mut [&mut a, &mut b], |m| {
@@ -892,6 +900,7 @@ fn shutdown_keeps_the_port() {
         }
         m.verb("tcp", d, "connect 10.0.0.9!80").unwrap();
         assert_eq!(m.end("tcp", d, "remote"), "");
+        assert!(m.end("tcp", d, "local").starts_with("10.0.0.1!"));
         let (_, t) = m.start_open(&format!("tcp/{d}/data"), 2).unwrap();
         m.verb("tcp", d, "shutdown read").unwrap();
         assert_eq!(m.wait(t), Err(p9::E_CONNABORTED));

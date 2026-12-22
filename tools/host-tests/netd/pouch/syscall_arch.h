@@ -1,4 +1,4 @@
-/* The seam under test: a system call goes to shim.c, which hands it to src/proc.rs. */
+/* The seam under test: a system call goes to ../pouch-net.c, which hands it to src/proc.rs. */
 #include <errno.h>
 
 #define POUCH_SYSCALL_UNIMPL 0xFFFF

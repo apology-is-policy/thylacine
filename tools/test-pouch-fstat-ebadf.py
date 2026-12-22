@@ -18,9 +18,10 @@ MUTANTS = {
                            '\t\t\t\treturn 0;\n\t\t\t}\n\t\t\terrno = ENOTTY; return -1;\n')],
     'null-before-fd': [('ioctl.c', '\t\tif (pts_resolve(fd, &n, &fk) != 0) return refuse_fd(fd);\n\t\tif (!tio) { errno = EFAULT; return -1; }\n\t\tif (pts_ctl_read',
                         '\t\tif (!tio) { errno = EINVAL; return -1; }\n\t\tif (pts_resolve(fd, &n, &fk) != 0) return refuse_fd(fd);\n\t\tif (pts_ctl_read')],
-    'fionbio-lost': [('ioctl.c', '\t\t\treturn fcntl(fd, F_SETFL, *(int *)arg ?', '\t\t\treturn fcntl(fd, F_SETFL, 0 ?')],
-    'fionread-dgram-enotty': [('ioctl.c', 'if (r < 0 && errno == ENOTSOCK) return refuse_fd(fd);', 'if (r < 0) return refuse_fd(fd);')],
-    'fionread-not-a-socket': [('ioctl.c', 'if (r < 0 && errno == ENOTSOCK) return refuse_fd(fd);', '')],
+    'fionbio-lost': [('ioctl.c', 'return fcntl(fd, F_SETFL, *(int *)arg ?', 'return fcntl(fd, F_SETFL, 0 ?')],
+    'fionread-stream-lost': [('ioctl.c', 'ssize_t r = v.waiting;', 'ssize_t r = 0;')],
+    'fionread-empty-fails': [('ioctl.c', 'if (r < 0) r = 0;', 'if (r < 0) return -1;')],
+    'fionread-not-a-socket': [('ioctl.c', '__pouch_conv_of(fd, &v) < 0)\n\t\t\treturn refuse_fd(fd);', '__pouch_conv_of(fd, &v) < 0)\n\t\t\treturn -1;')],
     'cons-null-eperm': [('ioctl.c', 'errno = ws ? EPERM : EFAULT;', 'errno = EPERM;')],
     'fstat-flat': [('fstat.c', '\tif (rc < 0)    return __syscall_ret(rc);\n', '\tif (rc < 0)    return __syscall_ret(-1);\n')],
 }

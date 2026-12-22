@@ -18,6 +18,7 @@ const PATIENCE: Wait = Wait::from_secs(10);
 
 const ENOENT: i64 = -2;
 const EINTR: i64 = -4;
+const EIO: i64 = -5;
 const EBADF: i64 = -9;
 const EINVAL: i64 = -22;
 const EMFILE: i64 = -24;
@@ -49,6 +50,8 @@ pub struct Kernel {
     pub limit: usize,
     /// The device number of what is mounted at /net.
     pub mount: Option<u64>,
+    /// Its server is gone.
+    pub dead: bool,
     /// Mappings and system calls, for the tests that count them.
     pub mapped: i32,
     pub calls: Vec<&'static str>,
@@ -125,6 +128,7 @@ impl Proc {
             fds: (0..3).map(|_| None).collect(),
             limit: 1024,
             mount: Some(7),
+            dead: false,
             mapped: 0,
             calls: Vec::new(),
         };
@@ -223,6 +227,9 @@ impl Proc {
         w.0.calls.push("open");
         let rel = path.strip_prefix("/net/").ok_or(ENOENT)?;
         let dev = w.0.mount.ok_or(ENOENT)?;
+        if w.0.dead {
+            return Err(EIO);
+        }
         let (fid, tag) = w.0.us.start_open(rel, omode & 3).map_err(|e| -(e as i64))?;
         drop(w);
         let r = self.answer(tag, omode & OINTR != 0);
@@ -431,7 +438,7 @@ pub struct PollFd {
     pub revents: u16,
 }
 
-// ---- pouch/shim.c's way in
+// ---- the way in from ../pouch-net.c
 
 fn flat(r: Result<i64, i64>) -> i64 {
     r.unwrap_or_else(|e| e)

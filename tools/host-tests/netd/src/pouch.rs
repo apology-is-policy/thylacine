@@ -9,6 +9,7 @@ use std::time::Duration as Wait;
 const EINTR: i32 = 4;
 const EAGAIN: i32 = 11;
 const EFAULT: i32 = 14;
+const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
 const EMFILE: i32 = 24;
 const EPIPE: i32 = 32;
@@ -19,6 +20,7 @@ const EPROTONOSUPPORT: i32 = 93;
 const EOPNOTSUPP: i32 = 95;
 const EAFNOSUPPORT: i32 = 97;
 const EADDRINUSE: i32 = 98;
+const EADDRNOTAVAIL: i32 = 99;
 const ENETDOWN: i32 = 100;
 const ECONNRESET: i32 = 104;
 const EISCONN: i32 = 106;
@@ -36,18 +38,25 @@ const PEEK: i32 = 2;
 const TRUNC: i32 = 0x20;
 const DONTWAIT: i32 = 0x40;
 const WAITALL: i32 = 0x100;
+const WAITFORONE: i32 = 0x10000;
 const NOSIGNAL: i32 = 0x4000;
 
 const SOL_SOCKET: i32 = 1;
 const SO_REUSEADDR: i32 = 2;
 const SO_TYPE: i32 = 3;
 const SO_ERROR: i32 = 4;
+const SO_BROADCAST: i32 = 6;
 const SO_SNDBUF: i32 = 7;
+const SO_RCVBUF: i32 = 8;
 const SO_KEEPALIVE: i32 = 9;
 const SO_ACCEPTCONN: i32 = 30;
 const SO_PROTOCOL: i32 = 38;
 const SO_DOMAIN: i32 = 39;
+const IP: i32 = 0;
+const IP_PKTINFO: i32 = 8;
+const IP_MTU_DISCOVER: i32 = 10;
 const TCP: i32 = 6;
+const UDP: i32 = 17;
 const TCP_NODELAY: i32 = 1;
 
 const FIONREAD: i32 = 0x541B;
@@ -78,6 +87,13 @@ struct Msg {
     flags: i32,
 }
 
+/// struct mmsghdr.
+#[repr(C)]
+struct Many {
+    msg: Msg,
+    len: u32,
+}
+
 extern "C-unwind" {
     fn ty_errno() -> i32;
     fn ty_socket(domain: i32, kind: i32, proto: i32) -> i32;
@@ -98,6 +114,8 @@ extern "C-unwind" {
     fn ty_recvfrom(fd: i32, b: *mut u8, n: usize, flags: i32, a: *mut u8, k: *mut u32) -> isize;
     fn ty_sendmsg(fd: i32, m: *const Msg, flags: i32) -> isize;
     fn ty_recvmsg(fd: i32, m: *mut Msg, flags: i32) -> isize;
+    fn ty_sendmmsg(fd: i32, m: *mut Many, n: u32, flags: u32) -> i32;
+    fn ty_recvmmsg(fd: i32, m: *mut Many, n: u32, flags: u32, t: *mut [i64; 2]) -> i32;
     fn ty_read(fd: i32, b: *mut u8, n: usize) -> isize;
     fn ty_write(fd: i32, b: *const u8, n: usize) -> isize;
     fn ty_poll(p: *mut PollFd, n: usize, ms: i32) -> i32;
@@ -312,8 +330,12 @@ fn no_descriptor_is_left_behind() {
     assert_eq!(p.lock().0.open_fds(), 1);
     assert_eq!(p.lock().0.us.net.slots.iter().filter(|s| s.used).count(), 1);
     close(s);
+    p.lock().0.dead = true;
+    assert_eq!(c!(ty_socket(2, STREAM, 0)), Err(ENETDOWN));
+    p.lock().0.dead = false;
     p.lock().0.mount = None;
     assert_eq!(c!(ty_socket(2, STREAM, 0)), Err(ENETDOWN));
+    assert_eq!(p.lock().0.open_fds(), 0);
 }
 
 #[test]
@@ -329,7 +351,11 @@ fn a_connection_over_loopback() {
     let other = socket(STREAM);
     assert_eq!(bind(other, HERE, 8000), Err(EADDRINUSE));
     assert_eq!(poll(l, POLLIN, 0), 0);
+    // A bind is a name and no more: nobody can call it, and it can be dialed from.
+    bind(other, HERE, 8002).unwrap();
+    assert_eq!(option(other, SOL_SOCKET, SO_ACCEPTCONN), Ok(0));
     connect(other, HERE, 8000).unwrap();
+    assert_eq!(me(other), Ok((HERE, 8002)));
     assert_eq!(connect(other, HERE, 8000), Err(EISCONN));
     assert_eq!(poll(l, POLLIN, 5000), POLLIN);
     let (mut a, mut n) = ([0xffu8; 16], 16);
@@ -458,6 +484,7 @@ fn a_dial_that_does_not_wait() {
     assert_eq!(connect(s, THERE, 80), Err(EALREADY));
     assert_eq!(poll(s, POLLOUT, 0), 0);
     assert_eq!(peer(s), Err(ENOTCONN));
+    assert_eq!(me(s).unwrap().0, [10, 0, 0, 1]);
     assert_eq!(option(s, SOL_SOCKET, SO_ERROR), Ok(0));
     assert_eq!(recv(s, 9, 0), Err(EAGAIN));
     assert_eq!(send(s, b"x", 0), Err(EAGAIN));
@@ -557,13 +584,20 @@ fn a_long_send_goes_whole() {
     assert_eq!(send(a, &long, 0), Ok(700_000));
     assert!(t.join().unwrap() == want);
     // One that does not wait takes what fits, and says how much.
-    let k = send(a, &long, DONTWAIT).unwrap();
-    assert!((1..=65536 * 2).contains(&k), "{k}");
-    let mut full = k;
-    while let Ok(n) = send(a, &long[full..], DONTWAIT) {
-        full += n;
+    // Bytes on their way make room again, until both ends are full.
+    let (mut full, mut idle) = (0, 0);
+    while idle < 3 {
+        match send(a, &long[full..], DONTWAIT) {
+            Ok(n) => (full, idle) = (full + n, 0),
+            Err(e) => {
+                assert_eq!(e, EAGAIN);
+                std::thread::sleep(Wait::from_millis(20));
+                idle += 1;
+            }
+        }
     }
-    assert_eq!(send(a, b"x", DONTWAIT), Err(EAGAIN));
+    // A window of 64 KiB is told in units of two bytes: an odd one may stay free.
+    assert!((131_071..=131_072).contains(&full), "{full}");
     assert_eq!(recv(b, full, WAITALL).unwrap(), &long[..full]);
 }
 
@@ -607,12 +641,17 @@ fn vectors_of_a_stream() {
     let (r, namelen, flags, back) = t.join().unwrap();
     assert_eq!((r, namelen, flags), (Ok(300_000), 0, 0));
     assert!(back == whole);
+    // The large pieces went from where they are, not through a stage of 4 KiB.
+    let calls = std::mem::take(&mut p.lock().0.calls);
+    assert!(calls.iter().filter(|c| **c == "write").count() < 40);
     // Two small pieces leave together, and are taken as far as they came.
     let (mut x, mut y) = (*b"\0\x05", *b"hello");
+    p.lock().0.calls.clear();
     assert_eq!(
         c!(ty_sendmsg(a, &msg(&mut [iov(&mut x), iov(&mut y)]), 0)),
         Ok(7)
     );
+    assert_eq!(p.lock().0.calls, ["write"]);
     assert_eq!(poll(b, POLLIN, 5000), POLLIN);
     let (mut x, mut y) = ([0u8; 2], [0u8; 99]);
     let r = c!(ty_recvmsg(b, &mut msg(&mut [iov(&mut x), iov(&mut y)]), 0));
@@ -647,6 +686,35 @@ fn an_error_after_some_bytes_is_told_next() {
     let (x, y, z) = t.join().unwrap();
     assert!((1..500_000).contains(&x.unwrap()));
     assert_eq!((y, z), (Err(ECONNRESET), Ok(vec![])));
+    // One of several steps that moves nothing is told it, and takes it.
+    for out in [true, false] {
+        let (a, _b) = connection();
+        PORT.with(|v| v.set(me(a).unwrap().1));
+        reset(&p, a);
+        assert_eq!(poll(a, POLLIN, 5000) & POLLERR, POLLERR);
+        let r = if out {
+            send(a, &pattern(40_000), 0).map(|_| vec![])
+        } else {
+            recv(a, 99, WAITALL)
+        };
+        assert_eq!((r, recv(a, 9, 0)), (Err(ECONNRESET), Ok(vec![])));
+    }
+}
+
+#[test]
+fn a_note_cuts_a_long_send() {
+    let p = one();
+    let (a, b) = connection();
+    // It stops in the middle of what the kernel takes at once, 128 KiB.
+    assert_eq!(send(a, &pattern(50_000), 0), Ok(50_000));
+    let (q, t) = p.thread(move || send(a, &pattern(500_000), 0));
+    std::thread::sleep(Wait::from_millis(100));
+    assert!(!t.is_finished());
+    q.note.store(true, Ordering::SeqCst);
+    let k = t.join().unwrap().unwrap();
+    assert!((1..500_000).contains(&k));
+    assert_eq!(recv(b, 50_000, WAITALL).unwrap(), pattern(50_000));
+    assert_eq!(recv(b, k, WAITALL).unwrap(), &pattern(500_000)[..k]);
 }
 
 #[test]
@@ -712,6 +780,8 @@ fn the_other_end_of_a_name_must_be_the_same_net() {
     assert_eq!(me(l), Err(ENETDOWN));
     p.lock().0.mount = None;
     assert_eq!(me(l), Err(ENETDOWN));
+    assert_eq!(accept(l), Err(ENETDOWN));
+    assert_eq!(p.lock().0.open_fds(), 2);
     p.lock().0.mount = Some(7);
     assert!(accept(l).is_ok());
 }
@@ -827,4 +897,278 @@ fn a_long_answer_comes_over_a_connection() {
     assert_eq!(n, long.len() as i32);
     assert!(a[..n as usize] == long);
     assert_eq!(p.lock().0.open_fds(), 2);
+}
+
+#[test]
+fn what_a_socket_says_of_itself() {
+    let p = one();
+    let (s, u) = (socket(STREAM), socket(DGRAM));
+    let of = |what| option(u, SOL_SOCKET, what);
+    assert_eq!((of(SO_TYPE), of(SO_PROTOCOL)), (Ok(DGRAM), Ok(UDP)));
+    assert_eq!((of(SO_SNDBUF), of(SO_RCVBUF)), (Ok(212992), Ok(212992)));
+    assert_eq!((of(SO_ACCEPTCONN), of(SO_ERROR)), (Ok(0), Ok(0)));
+    assert_eq!(option(u, TCP, TCP_NODELAY), Err(ENOPROTOOPT));
+    assert_eq!(set(u, TCP, TCP_NODELAY, 1), Err(ENOPROTOOPT));
+    assert_eq!(set(u, SOL_SOCKET, SO_BROADCAST, 1), Ok(0));
+    assert_eq!(set(u, SOL_SOCKET, SO_RCVBUF, 1 << 20), Ok(0));
+    assert_eq!(set(u, IP, IP_PKTINFO, 1), Ok(0));
+    assert_eq!(set(s, IP, IP_PKTINFO, 1), Err(ENOPROTOOPT));
+    // It never breaks a datagram up, and cannot be told to.
+    let mtu = |v| set(u, IP, IP_MTU_DISCOVER, v);
+    assert_eq!((mtu(2), mtu(3)), (Ok(0), Ok(0)));
+    assert_eq!(mtu(0), Err(ENOPROTOOPT));
+
+    let (mut n, mut v, one) = (1, -1, 1);
+    let (null, none) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let reuse = |v, n| c!(ty_setsockopt(s, SOL_SOCKET, SO_REUSEADDR, v, n));
+    assert_eq!(reuse(std::ptr::null(), 4), Err(EFAULT));
+    assert_eq!(reuse(&one, 3), Err(EINVAL));
+    let r = c!(ty_getsockopt(s, SOL_SOCKET, SO_TYPE, &mut v, &mut n));
+    assert_eq!((r, n, v), (Ok(0), 1, !0xff | STREAM));
+    let r = c!(ty_getsockopt(s, SOL_SOCKET, SO_TYPE, none, &mut n));
+    assert_eq!(r, Err(EFAULT));
+    let mut a = [0u8; 16];
+    assert_eq!(c!(ty_getsockname(s, null, &mut n)), Err(EFAULT));
+    assert_eq!(
+        c!(ty_getpeername(s, a.as_mut_ptr(), null.cast())),
+        Err(EFAULT)
+    );
+    c!(ty_listen(s, 5)).unwrap();
+    assert_eq!(c!(ty_accept(s, a.as_mut_ptr(), null.cast())), Err(EFAULT));
+    assert_eq!(c!(ty_bind(u, a.as_ptr(), 1)), Err(EINVAL));
+
+    for want in [1, 0] {
+        c!(ty_ioctl(u, FIONBIO, &mut { want } as *mut i32)).unwrap();
+        assert_eq!(c!(ty_fcntl(u, F_GETFL)), Ok(2 | want as usize * 0o4000));
+    }
+    assert_eq!(c!(ty_ioctl(u, FIONBIO, null)), Err(EFAULT));
+    assert_eq!(c!(ty_ioctl(u, FIONREAD, null)), Err(EFAULT));
+    assert_eq!(waiting(u), Ok(0));
+
+    // An echo request's conversation is a socket too, of a kind that is not made here.
+    let clone = p.open_plain("/net/icmp/clone");
+    let mut b = [0u8; 9];
+    let k = c!(ty_read(clone, b.as_mut_ptr(), 9)).unwrap();
+    let n = std::str::from_utf8(&b[..k]).unwrap().trim();
+    let echo = p.open_plain(&format!("/net/icmp/{n}/data"));
+    assert_eq!(me(echo), Err(EOPNOTSUPP));
+    assert_eq!(option(echo, SOL_SOCKET, SO_TYPE), Err(EOPNOTSUPP));
+    assert_eq!(recv(echo, 9, WAITALL | PEEK), Err(EOPNOTSUPP));
+    assert_eq!(p.lock().0.open_fds(), 4);
+}
+
+#[test]
+fn a_look_at_a_stream_takes_nothing() {
+    let _p = one();
+    let (a, b) = connection();
+    assert_eq!(send(a, b"abc", 0), Ok(3));
+    assert_eq!(poll(b, POLLIN, 5000), POLLIN);
+    // The bytes that are there are not seen twice, however many are asked for.
+    assert_eq!(recv(b, 9, WAITALL | PEEK), Ok(b"abc".to_vec()));
+    assert_eq!(recv(b, 9, WAITALL | DONTWAIT), Ok(b"abc".to_vec()));
+    assert_eq!(recv(b, 9, WAITALL | DONTWAIT), Err(EAGAIN));
+    close(a);
+    assert_eq!(recv(b, 9, WAITALL), Ok(vec![]));
+}
+
+/// `from` and what came with it, by recvmsg into elements of `rooms` bytes.
+fn take(fd: i32, rooms: &[usize]) -> Result<(Vec<u8>, i32, Name, Vec<u8>), i32> {
+    let mut parts: Vec<Vec<u8>> = rooms.iter().map(|&n| vec![0; n]).collect();
+    let mut v: Vec<Iov> = parts.iter_mut().map(|b| iov(b)).collect();
+    let (mut from, mut control) = ([0u8; 16], [0u8; 32]);
+    let mut m = msg(&mut v);
+    (m.name, m.namelen) = (from.as_mut_ptr(), 16);
+    (m.control, m.controllen) = (control.as_mut_ptr(), 32);
+    let n = c!(ty_recvmsg(fd, &mut m, 0))?;
+    assert_eq!((m.namelen, m.controllen), (16, 32));
+    let mut all = parts.concat();
+    assert!(all[n..].iter().all(|&b| b == 0));
+    all.truncate(n);
+    Ok((all, m.flags, name(&from), control[20..24].to_vec()))
+}
+
+#[test]
+fn a_datagram_in_pieces() {
+    let p = one();
+    let (a, b) = (socket(DGRAM), socket(DGRAM));
+    bind(a, [0; 4], 0).unwrap();
+    let port = me(a).unwrap().1;
+    let to = addr(HERE, port);
+    let whole = pattern(9000);
+    let say = |cuts: &[usize], control: &mut [u8]| {
+        let mut src = whole.clone();
+        let mut v = Vec::new();
+        for w in cuts.windows(2) {
+            v.push(iov(&mut src[w[0]..w[1]]));
+        }
+        let mut m = msg(&mut v);
+        (m.name, m.namelen) = (to.as_ptr() as *mut u8, 16);
+        if !control.is_empty() {
+            (m.control, m.controllen) = (control.as_mut_ptr(), control.len() as u32);
+        }
+        c!(ty_sendmsg(b, &m, 0))
+    };
+    let here = HERE.to_vec();
+    assert_eq!(say(&[0, 2, 2, 9], &mut []), Ok(9));
+    let (m, flags, from, at) = take(a, &[4, 0, 4, 9]).unwrap();
+    let mine = (HERE, me(b).unwrap().1);
+    assert_eq!(
+        (&m[..], flags, from, at),
+        (&whole[..9], 0, mine, here.clone())
+    );
+    // It is cut only where it is longer than the room, on the stack and past it.
+    for (long, room) in [(9, 9), (9, 8), (4097, 4097), (9000, 9000), (9000, 8999)] {
+        assert_eq!(say(&[0, 5, long], &mut []), Ok(long));
+        let (m, flags, from, _) = take(a, &[3, room - 3]).unwrap();
+        assert_eq!(from, mine);
+        assert!(m[..] == whole[..room]);
+        assert_eq!(flags, if room < long { TRUNC } else { 0 }, "{long} {room}");
+    }
+    assert_eq!(say(&[0, 9000], &mut []), Ok(9000));
+    let (mut m, mut from, mut n) = (vec![0u8; 33000], [0u8; 16], 16);
+    let r = c!(ty_recvfrom(
+        a,
+        m.as_mut_ptr(),
+        33000,
+        0,
+        from.as_mut_ptr(),
+        &mut n
+    ));
+    assert_eq!((r, name(&from)), (Ok(9000), mine));
+    assert!(m[..9000] == whole[..]);
+    // Not a byte is written past a buffer that it just fits.
+    assert_eq!(say(&[0, 9000], &mut []), Ok(9000));
+    (m, n) = (vec![0xaa; 9100], 16);
+    let r = c!(ty_recvfrom(
+        a,
+        m.as_mut_ptr(),
+        9000,
+        0,
+        from.as_mut_ptr(),
+        &mut n
+    ));
+    assert_eq!(r, Ok(9000));
+    assert!(m[..9000] == whole[..] && m[9000..].iter().all(|&b| b == 0xaa));
+    // Room for control data that is too short is left alone.
+    assert_eq!(say(&[0, 9], &mut []), Ok(9));
+    let mut control = [0xaau8; 32];
+    let mut h = msg(&mut []);
+    (h.control, h.controllen) = (control.as_mut_ptr(), 31);
+    assert_eq!(c!(ty_recvmsg(a, &mut h, 0)), Ok(0));
+    assert_eq!((h.controllen, control), (0, [0xaa; 32]));
+    // No room at all takes it too, and the answer may be its real length.
+    assert_eq!(say(&[0, 9], &mut []), Ok(9));
+    let r = take(a, &[]).unwrap();
+    assert_eq!((r.0, r.1), (vec![], TRUNC));
+    assert_eq!(say(&[0, 9], &mut []), Ok(9));
+    let mut m = [0u8; 4];
+    let mut cut = |f| c!(ty_recv(a, m.as_mut_ptr(), 4, f));
+    assert_eq!(cut(1), Err(EOPNOTSUPP));
+    assert_eq!(cut(TRUNC | PEEK), Ok(9));
+    assert_eq!(cut(PEEK), Ok(4));
+    assert_eq!(recv(a, 0, 0), Ok(vec![]));
+    assert_eq!(recv(a, 9, DONTWAIT), Err(EAGAIN));
+
+    // The address it leaves from can be chosen, and not the interface.
+    let mut control = [0u8; 32];
+    control[0] = 28;
+    control[12] = 8;
+    control[20..24].copy_from_slice(&[10, 0, 0, 1]);
+    assert_eq!(say(&[0, 9], &mut control), Ok(9));
+    assert_eq!(take(a, &[9]).unwrap().2 .0, [10, 0, 0, 1]);
+    control[20..24].fill(0);
+    assert_eq!(say(&[0, 9], &mut control), Ok(9));
+    assert_eq!(take(a, &[9]).unwrap().2, mine);
+    control[16] = 1;
+    assert_eq!(say(&[0, 9], &mut control), Err(ENODEV));
+    control[12] = 9;
+    assert_eq!(say(&[0, 9], &mut control), Err(EINVAL));
+    // Nobody's address is this machine's, as elsewhere.
+    let nobody = addr([0; 4], port);
+    let r = c!(ty_sendto(b, b"x".as_ptr(), 1, 0, nobody.as_ptr(), 16));
+    assert_eq!((r, recv(a, 9, 0)), (Ok(1), Ok(b"x".to_vec())));
+    assert_eq!(p.lock().0.mapped, 0);
+}
+
+#[test]
+fn a_connected_datagram_socket() {
+    let p = one();
+    let (a, b) = (socket(DGRAM), socket(DGRAM | NONBLOCK));
+    bind(a, HERE, 0).unwrap();
+    // It is connected at once, whether it waits or not.
+    assert_eq!(connect(b, HERE, me(a).unwrap().1), Ok(0));
+    assert_eq!(peer(b), me(a));
+    assert_eq!(p.lock().0.open_fds(), 2);
+    for m in [&b"x"[..], b"", b"yz"] {
+        assert_eq!(send(b, m, 0), Ok(m.len()));
+    }
+    // An address to leave from is heeded without one to go to.
+    let mut control = [0u8; 32];
+    (control[0], control[12]) = (28, 8);
+    let mut one = *b"1";
+    let mut v = [iov(&mut one)];
+    let mut m = msg(&mut v);
+    (m.control, m.controllen) = (control.as_mut_ptr(), 32);
+    control[20..24].copy_from_slice(&[10, 0, 0, 9]);
+    assert_eq!(c!(ty_sendmsg(b, &m, 0)), Err(EADDRNOTAVAIL));
+    // Many at once: the first is waited for, the rest taken as far as they came.
+    let mut b3 = [[0u8; 4]; 4];
+    let mut v = b3.each_mut().map(|m| iov(m));
+    let mut many: Vec<Many> = v
+        .iter_mut()
+        .map(|i| Many {
+            msg: msg(std::slice::from_mut(i)),
+            len: 99,
+        })
+        .collect();
+    let null = std::ptr::null_mut;
+    let r = c!(ty_recvmmsg(
+        a,
+        many.as_mut_ptr(),
+        4,
+        WAITFORONE as u32,
+        null()
+    ));
+    assert_eq!(r, Ok(3));
+    let lens: Vec<u32> = many.iter().map(|m| m.len).collect();
+    assert_eq!(lens, [1, 0, 2, 99]);
+    let back = me(b).unwrap();
+    assert_eq!(connect(a, back.0, back.1), Ok(0));
+    for (m, n) in many.iter_mut().zip([1, 0, 2, 3]) {
+        unsafe { (*m.msg.iov).len = n };
+        m.msg.namelen = 0;
+    }
+    assert_eq!(c!(ty_sendmmsg(a, many.as_mut_ptr(), 4, 0)), Ok(4));
+    let got: Vec<_> = (0..4).map(|_| recv(b, 9, 0).unwrap().len()).collect();
+    assert_eq!(got, [1, 0, 2, 3]);
+    // The time is looked at after a datagram, and what is left of it told.
+    let mut within = |t: &mut [i64; 2]| {
+        assert_eq!((send(b, b"p", 0), send(b, b"q", 0)), (Ok(1), Ok(1)));
+        let r = c!(ty_recvmmsg(a, many.as_mut_ptr(), 2, 0, t));
+        assert_eq!(recv(a, 9, DONTWAIT).is_ok(), r != Ok(2));
+        r
+    };
+    let mut t = [0, 1];
+    assert_eq!((within(&mut t), t), (Ok(1), [0, 0]));
+    let mut t = [1000, 0];
+    assert_eq!((within(&mut t), t[0]), (Ok(2), 999));
+    let null = std::ptr::null_mut();
+    for mut odd in [[0, 1_000_000_000], [-1, 0], [0, -1]] {
+        assert_eq!(c!(ty_recvmmsg(a, null, 1, 0, &mut odd)), Err(EINVAL));
+    }
+    assert_eq!(recv(b, 9, 0), Err(EAGAIN));
+    // Shut, it has no peer and nothing comes any more.
+    c!(ty_shutdown(b, 2)).unwrap();
+    assert_eq!(peer(b), Err(ENOTCONN));
+    let mut from = ([0xffu8; 16], 16);
+    let mut m = [0u8; 9];
+    let r = c!(ty_recvfrom(
+        b,
+        m.as_mut_ptr(),
+        9,
+        0,
+        from.0.as_mut_ptr(),
+        &mut from.1
+    ));
+    assert_eq!((r, from.1), (Ok(0), 0));
 }

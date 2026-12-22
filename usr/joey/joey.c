@@ -11179,6 +11179,21 @@ static int joey_main(void) {
                         t_putstr("joey: B-3k PROBE OK (datagram sockets)\n");
                     }
 
+                    // /bin/pouch-hello-stream, the same for TCP: names, bytes both ways
+                    // at once, dials and accepts that do not wait, poll and select on
+                    // the socket itself, shutdown, dup, a child, sixty connections, and
+                    // a call that waits while the table of descriptors is full.
+                    {
+                        const char st_name[]   = "/bin/pouch-hello-stream";
+                        const char st_expect[] = "pouch-hello-stream: exit 0";
+                        if (pouch_smoke_one(st_name, sizeof(st_name) - 1,
+                                            st_expect, sizeof(st_expect) - 1) != 0) {
+                            t_putstr("joey: B-3k PROBE pouch-hello-stream FAILED\n");
+                            return 1;
+                        }
+                        t_putstr("joey: B-3k PROBE OK (stream sockets)\n");
+                    }
+
                     // === net-8: native libthyla-rs TCP stack over the live /net ===
                     // Spawn /bin/net-echo (native, no pouch). It is the live
                     // over-/net proving tool: net-8b (a full bind+connect+accept

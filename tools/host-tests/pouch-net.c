@@ -1,4 +1,5 @@
-/* What the C library's socket calls need of the rest of it, and the way to src/proc.rs. */
+/* tools/test-pouch-net.py: what the C library's socket calls need of the rest of it, and the
+ * way to src/proc.rs. Compiled by tools/host-tests/netd/build.rs. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <netinet/in.h>

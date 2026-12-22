@@ -58,19 +58,16 @@ static long harness_sys(long n, long a, long b, long c) {
 #define __syscall3(n, a, b, c) harness_sys((n), (long)(a), (long)(b), (long)(c))
 long __syscall_ret(unsigned long r);
 
-/* libc's socket table: two live slots, everything else no slot. */
-static struct pouch_sock_slot g_unix_slot, g_inet_slot;
+/* libc's socket table: one live slot, everything else no slot. */
+static struct pouch_sock_slot g_unix_slot;
 static int g_resolves;
 #define TAG_UNIX (POUCH_SOCK_TAG | 1)
-#define TAG_INET (POUCH_SOCK_TAG | 2)
 #define TAG_DEAD (POUCH_SOCK_TAG | 3)
 struct pouch_sock_slot *pouch_sock_resolve(int fd) {
     ++g_resolves;
     if (fd == TAG_UNIX) return &g_unix_slot;
-    if (fd == TAG_INET) return &g_inet_slot;
     return 0;
 }
-int pouch_sock_readable(int fd) { (void)fd; return 0; }
 
 /* No file opens on the host: the winsize leaf and pts ctl files are absent. */
 static int mock_open(const char *path, int flags, ...) { (void)path; (void)flags; return -1; }
@@ -96,12 +93,23 @@ static int mock_fcntl(int fd, int cmd, ...) {
 }
 #define FD_DGRAM       40   /* one of 7 bytes waits */
 #define FD_DGRAM_EMPTY 41
+#define FD_STREAM      42   /* 9 bytes wait */
+int __pouch_conv_of(int fd, struct pouch_conv *v) {
+    if (fd == FD_DGRAM || fd == FD_DGRAM_EMPTY || fd == FD_STREAM) {
+        *v = (struct pouch_conv){ .proto = fd == FD_STREAM ? POUCH_NET_TCP : POUCH_NET_UDP,
+                                  .waiting = 9 };
+        return 0;
+    }
+    errno = kfd_live(fd) ? ENOTSOCK : EBADF;
+    return -1;
+}
 ssize_t __pouch_dgram_recv(int fd, const struct iovec *iov, int cnt, int flags,
                            struct pouch_dgram_info *info) {
     (void)iov;
     assert(cnt == 0 && !info && flags == (MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT));
     if (fd == FD_DGRAM) return 7;
-    errno = fd == FD_DGRAM_EMPTY ? EAGAIN : kfd_live(fd) ? ENOTSOCK : EBADF;
+    assert(fd == FD_DGRAM_EMPTY);
+    errno = EAGAIN;
     return -1;
 }
 #define fcntl mock_fcntl
@@ -160,7 +168,7 @@ static void ioctl_case(const char *name, int fd, int req, int want_rc, int want_
     int ok = rc == want_rc && err == want_errno && g_fstat_calls == want_calls &&
              !g_fstat_tagged && !g_other_calls;
     if (ok && req == (int)TIOCGPTN && rc == 0) ok = arg.n == 3;
-    if (ok && req == (int)FIONREAD && rc == 0) ok = arg.n == (fd == FD_DGRAM ? 7 : 0);
+    if (ok && req == (int)FIONREAD && rc == 0) ok = arg.n == (fd == FD_DGRAM ? 7 : fd == FD_STREAM ? 9 : 0);
     verdict(name, ok, rc, err);
 }
 
@@ -194,8 +202,7 @@ int main(void) {
     kfd(FD_EACCES, -EACCES, 0, 0);
     kfd(FD_EFAULT, -EFAULT, 0, 0);
     kfd(FD_EIO, -EIO, 0, 0);       /* a live fd whose Dev failed, a server EBADF included */
-    g_unix_slot.in_use = 1; g_unix_slot.family = POUCH_SOCK_FAM_UNIX; g_unix_slot.ctl_fd = -1;
-    g_inet_slot.in_use = 1; g_inet_slot.family = POUCH_SOCK_FAM_INET; g_inet_slot.ctl_fd = -1;
+    g_unix_slot.in_use = 1;
 
     fstat_case("fstat-live", FD_FILE, 0, EDOM, 1);
     fstat_case("fstat-dead-ebadf", FD_DEAD, -1, EBADF, 1);
@@ -232,8 +239,9 @@ int main(void) {
         rc = tested_ioctl(FD_FILE, FIONBIO, &off);
         verdict("fionbio-file-off", rc == 0 && g_fl == O_APPEND, rc, errno);
     }
-    ioctl_case("fionread-dead", FD_DEAD, FIONREAD, -1, EBADF, 0);
+    ioctl_case("fionread-dead", FD_DEAD, FIONREAD, -1, EBADF, 1);
     ioctl_case("fionread-file", FD_FILE, FIONREAD, -1, ENOTTY, 1);
+    ioctl_case("fionread-stream", FD_STREAM, FIONREAD, 0, EDOM, 0);
     ioctl_case("fionread-dgram", FD_DGRAM, FIONREAD, 0, EDOM, 0);
     ioctl_case("fionread-dgram-empty", FD_DGRAM_EMPTY, FIONREAD, 0, EAGAIN, 0);
     ioctl_case("fionbio-socket-dead", TAG_DEAD, FIONBIO, -1, EBADF, 0);

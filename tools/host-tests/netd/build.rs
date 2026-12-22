@@ -53,6 +53,7 @@ fn run(c: &mut Command) {
 
 fn main() {
     println!("cargo:rerun-if-changed=pouch");
+    println!("cargo:rerun-if-changed=../pouch-net.c");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=POUCH_MUSL");
     if std::env::var_os("CARGO_FEATURE_POUCH").is_none() {
@@ -74,7 +75,7 @@ fn main() {
     let mut objects = Vec::new();
     let mut kids = Vec::new();
     let sources = FILES.iter().map(|f| format!("{musl}/src/{f}.c"));
-    for src in sources.chain(["pouch/shim.c".into()]) {
+    for src in sources.chain(["../pouch-net.c".into()]) {
         let name = Path::new(&src).file_stem().unwrap().to_str().unwrap();
         let obj = format!("{out}/{name}.o");
         let mut c = Command::new(&cc);
