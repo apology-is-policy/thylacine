@@ -90,7 +90,7 @@ Measured at `99e19194` by grep, not recalled. This is the honest starting line.
 | Rust | native userland is `no_std` on the built-in `aarch64-unknown-none` target over `libthyla-rs`; 144 vendored crates | **no Rust `std` port** |
 | Memory (Pouch `mmap`) | anonymous, demand-zero, RW, kernel-chosen address (`SYS_BURROW_ATTACH_LAZY` 83); whole-mapping `munmap`; native `SYS_BURROW_DECOMMIT` 84 | `MAP_FIXED`, `mprotect`, `madvise`, `mremap`, partial `munmap`, file-backed `mmap` -- all `ENOSYS`. No guard pages. |
 | Executable memory | `SYS_JIT_CREATE` 101 (dual map, `CAP_JIT`, elevation-only), `SYS_JIT_DESTROY` 102, `SYS_ICACHE_SYNC` 103; `usr/lib/thylajit/thyla_jit.h`; two consumers in tree (DOSBox-X dynrec, llvmpipe's ORC `DualMapMemoryMapper`) | any way to change a page's permissions (I-12: by design) |
-| Processes | `fork`, `execve`, pthreads, `poll`, pipes, pty | `socketpair` |
+| Processes | `posix_spawn`, pthreads, `poll`, pipes, pty | `socketpair`; `fork` and `execve` (corrected 2026-12-22: the kernel has both, but Pouch maps them to no syscall and they answer `ENOSYS`) |
 | Local IPC | `AF_UNIX SOCK_STREAM` over `/srv` byte mode, with `SO_PEERCRED` | **`SCM_RIGHTS` fd passing; `shm_open`; `memfd`; `MAP_SHARED`.** Native Weft sharing exists (`SYS_WEFT_SHARE` 81 / `SYS_WEFT_MAP` 82) but is gated to the `CAP_HW_CREATE` driver tier (`kernel/syscall.c:7179`, Weft-7 F1) |
 | Network | `AF_INET` through netd (smoltcp), non-blocking, `/net/dns`, `/net/cs` | -- |
 | TLS / HTTP | native Rust: `usr/lib/tls` (rustls, `no_std`, RustCrypto provider), `usr/curl`, `usr/https`, `usr/httpd` | **no C TLS library, no libcurl** in the Pouch sysroot |

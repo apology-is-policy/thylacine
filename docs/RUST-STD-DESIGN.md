@@ -104,7 +104,8 @@ The load-bearing facts, because they decide what `std` can and cannot do here.
   8.1 RESOLVED). Rust's default `System` allocator is the libc `malloc`, so it
   works with **no** Rust-side memory work. `brk`, `madvise`, `mprotect`,
   `mremap` are tolerated no-ops; mallocng needs none.
-- pthreads, `poll`, pipes, pty, `fork`/`execve` (patch 0026), `AF_INET` via
+- pthreads, `poll`, pipes, pty, `posix_spawn` (patch 0026; Pouch has no `fork`
+  or `execve`, both answer `ENOSYS`), `AF_INET` via
   netd, `AF_UNIX SOCK_STREAM` over `/srv` (`SO_PEERCRED`), `getrandom`, the wall
   clock, ELF TLS. This covers the R-1 milestone's threads / file / TCP / panic.
 
