@@ -1766,6 +1766,7 @@ void test_loom_admission_counts_admitting(void) {
     TEST_EXPECT_EQ((u64)l->cq_tail, (u64)7, "failed head + cancelled successor both posted");
     TEST_EXPECT_EQ((u64)l->admitting, (u64)0, "cancel path: reservation returned");
     TEST_EXPECT_EQ((u64)h->overflow, (u64)0, "no completion dropped anywhere");
+    TEST_ASSERT(loom_idle_for_test(l), "a refused, a failed and a cancelled op gave everything back");
 
     loom_unref(l);
 }

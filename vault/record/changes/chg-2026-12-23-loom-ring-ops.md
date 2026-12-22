@@ -4,7 +4,7 @@ type: chg
 title: "A Loom ring's operations are its own, and as many as its completion queue has entries"
 date: 2026-12-23
 arc: arc-boosty
-commits: ["*(pending)*"]
+commits: ["4ad6817f0"]
 touched:
   - sub-kernel-loom
   - sub-pouch-fs

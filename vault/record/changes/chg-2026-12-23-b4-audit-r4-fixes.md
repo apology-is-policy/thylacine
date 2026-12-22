@@ -4,7 +4,7 @@ type: chg
 title: "B-4 audit round 4: a hard link is a name too, and SYS_PIPE's errno leaves the kernel"
 date: 2026-12-23
 arc: arc-boosty
-commits: ["*(pending)*"]
+commits: ["38d493db6"]
 touched:
   - sub-kernel-loom
   - sub-kernel-syscall-dispatch
