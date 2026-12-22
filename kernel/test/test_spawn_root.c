@@ -7,6 +7,7 @@
 
 #include <thylacine/burrow.h>
 #include <thylacine/caps.h>
+#include <thylacine/dev.h>
 #include <thylacine/devsrv.h>
 #include <thylacine/errno.h>
 #include <thylacine/exec.h>
@@ -95,7 +96,9 @@ struct sr_ns {
     char          dot[SYS_OPEN_PATH_MAX + 1];
 };
 static void sr_look(struct Proc *p, struct sr_ns *n) {
-    *n = (struct sr_ns){ .mounts = -1 };
+    n->root   = NULL;
+    n->mounts = -1;
+    n->dot[0] = '\0';
     if (!p || !p->territory) return;
     n->root = territory_root_ref(p->territory);
     if (n->root) spoor_clunk(n->root);
@@ -376,11 +379,12 @@ static void sr_tails(void *arg) {
         !sr_put((u64)u + 16, "A=1")) exits("fixture");
     spoor_ref(bin);
     const u64 inc = acct->incarnation;
-    hidx_t dir  = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, bin);
     hidx_t dirW = handle_alloc(self, KOBJ_SPOOR, RIGHT_WRITE, bin);
+    hidx_t dir  = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, bin);
     hidx_t file = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, exe);
     hidx_t ah   = handle_alloc(self, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, acct);
-    if (dir < 0 || dirW < 0 || file < 0 || ah < 0) exits("fixture");
+    // Not handle 0: with SPAWN_ROOT_NONE that is what the field must hold.
+    if (dir <= 0 || dirW < 0 || file < 0 || ah < 0) exits("fixture");
     const u64 name = (u64)u, at = (u64)u + 512;
     u64 t[8];
     volatile s64 *r = g_sr_tail;

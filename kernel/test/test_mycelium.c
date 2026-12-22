@@ -457,6 +457,7 @@ void test_mycelium_claim_refusals(void) {
     my_accept(1, SYS_OFFER_HYPHA, MY_RW, 4096);
     s64  c1   = my_claim(s.b, s.eb, n, 1, 0);
     bool asis = !g_my_told && g_my_cf[0].kinds == SYS_OFFER_WATERHOLE && g_my_cf[0].fd == 0;
+    my_accept(2, SYS_OFFER_HYPHA, MY_RW, 4096);
     s64  c3   = my_claim(s.b, s.eb, n, 3, 0);
     asis = asis && !g_my_told;
 
@@ -1089,7 +1090,7 @@ static void my_caller(void *arg) {
     if (uaccess_copy_out(u, g_my_of, 2 * sizeof(g_my_of[0])) != 0 ||
         uaccess_copy_out(u + PAGE_SIZE, g_my_cf, 2 * sizeof(g_my_cf[0])) != 0 ||
         uaccess_copy_out(ro, g_my_cf, 2 * sizeof(g_my_cf[0])) != 0 ||
-        sys_burrow_protect_for_proc(self, ro, PAGE_SIZE, BURROW_PROT_READ) != 0) exits("fixture");
+        sys_burrow_protect_for_proc(self, ro, PAGE_SIZE, BURROW_PROT_READ, 0) != 0) exits("fixture");
 
     my_note(my_call(SYS_OFFER, x, nowhere, 2, 0, 0));                       // 0
     my_note(my_call(SYS_OFFER, x, u, 0, 0, 0));                             // 1
