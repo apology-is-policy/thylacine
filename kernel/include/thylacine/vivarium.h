@@ -1699,8 +1699,8 @@ _Static_assert(sizeof(struct viv_sock) == 32, "viv_sock pinned at 32 bytes "
 // one reference the row owns. It is NULL for an accepted row (born CONNECTED:
 // its fd is data), from connect()'s CONNECTED commit on (the fd is data then,
 // and a held ctl would cost netd a second fid for the connection), and in a
-// FREE slot. The arms that write netd a ctl verb -- connect's dial, listen's
-// announce, the datagram sendto's re-dial -- find the row by number and then
+// FREE slot. The arms that need the socket's own ctl -- connect's dial, listen's
+// announce, the datagram sendto's hold on N -- find the row by number and then
 // the fd's Spoor by number, and a peer thread's dup3 can fall between the two
 // (it installs the new object before it drops the old row), leaving a row that
 // still names the socket over a slot that holds a file. So each such arm

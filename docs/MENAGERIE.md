@@ -264,7 +264,7 @@ for a one-shot/demo the warden tears down (§5). `caps` (optional, default none;
 added at H-4b-1) names the fork-grantable capabilities the warden confers on the
 driver beyond `CAP_HW_CREATE` — today only `csprng` (`CAP_CSPRNG_READ`, for a
 driver that must mint unguessable tokens: tapestryd's one-shot placement claims,
-HALCYON.md 13.7). The names are the whole vocabulary: an unknown name is a
+HALCYON.md 13.7; netd's sequence numbers, transaction ids and local ports). The names are the whole vocabulary: an unknown name is a
 manifest parse error, so a typo can neither widen nor silently narrow a driver.
 The warden must itself hold every bit it confers (I-2: joey grants the warden
 exactly the set it may pass down), so the chain joey → warden → driver stays

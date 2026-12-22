@@ -589,8 +589,9 @@ that round: the socket arms split Linux's two "no socket here" errnos — a CLOS
 `EBADF` (the fd lookup fails first), a live non-socket fd is `ENOTSOCK` (`viv_sock_row`);
 every row-less fd answered `ENOTSOCK` before.
 
-**The verb arms no longer cross that gap (17:09Z, 2026-10-19).** The arms that write netd
-a ctl verb — connect's dial, listen's announce, the datagram sendto's re-dial — read the
+**The verb arms no longer cross that gap (17:09Z, 2026-10-19).** The arms that need the
+socket's own ctl — connect's dial, listen's announce, the datagram sendto, which holds its
+conversation by it (until B-3k it re-dialed it there) — read the
 row by number and then the fd's slot by number, and `dup3` installs before it drops the
 old row, so a peer thread's `dup3` between the two left the socket's row over a slot that
 held a file, and the verb went into the file. Each socket()-born row now carries its ctl
@@ -946,23 +947,20 @@ same rule: every file they open on the way (`data` before the swap; the accepted
 connection's `ctl`, `remote` and `data`; the `ctl` a verb is written to) is a
 private Spoor until the one that becomes the guest's fd is installed.
 
-**Honest ceilings.** With one nameserver (the staged `/etc/resolv.conf` =
-`10.0.2.3`) this is exact. With **several**, netd's connected-UDP filters by peer
-and the per-datagram re-dial leaves the connection pointed at the *last* server,
-so it degrades to **last-nameserver-wins** — a lost redundancy, never a misroute
-(each `sendto`'s bytes go to its own destination). True multi-server parallelism
-needs netd's headers-mode, deliberately out of scope. The **TCP DNS fallback**
+**Several nameservers (B-3k, 2026-12-22).** Each datagram carries its destination
+in a header of its own and each answer its sender (NET-DESIGN 3.5), and the socket
+never has a peer, so every server that was asked is heard. (Until then `sendto`
+re-dialed the conversation, and only the last server counted.)
+
+**Honest ceilings.** The **TCP DNS fallback**
 (musl's `start_tcp`/`sendmsg`, taken only on a truncated `TC`-bit reply) stays
 ENOSYS — off the `git clone` happy path, where an A record fits one UDP datagram.
 A datagram larger than `VIV_RECV_DGRAM_MAX` (4 KiB, matching netd's `UDP_RX_BUF`)
 is truncated **without** `MSG_TRUNC` — so a guest that advertises an EDNS0 UDP
 buffer above 4 KiB could see a reply silently truncated; correct DNS therefore
 requires the guest's EDNS0 size ≤ `VIV_RECV_DGRAM_MAX` (revisit `MSG_TRUNC` when
-netd reports the discarded tail). A recvmsg on an **empty blocking** datagram
-socket returns 0 rather than blocking (netd's `data` read is non-blocking, and
-there is no readiness-gated block on this path) — correct for the resolver, which
-is non-blocking; a general blocking datagram consumer would see an empty-datagram
-shape. And `connect()` now **preserves** the socket's `CNONBLOCK` across its
+netd reports the discarded tail). A recvmsg on an empty blocking datagram socket
+waits at netd until one comes. And `connect()` now **preserves** the socket's `CNONBLOCK` across its
 `ctl`→`data` swap, which N-1a's admission would otherwise silently drop.
 
 **What N-3 unlocks.** N-1a..N-2b make musl's *single-threaded* `getaddrinfo`
