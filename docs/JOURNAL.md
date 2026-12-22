@@ -22,6 +22,32 @@ needed the operator.
 
 
 ---
+## 2026-12-22 (aux): a stall that costs nothing, a free that does not wait, and a limit on a program's textures
+
+Run on the Mac runner arc, aux-3-mac-trust, on 367cf69ba. Opus 5.6. The batch codes four votes the operator gave that morning (M115, M117, M118, M119) and one defect the last lease had left open: what a stall kept from the display was lost.
+
+**What a stall costs.** A device behind a long GPU queue answers nothing for some seconds, and every display command is refused until it does. Two things went wrong there. A renderer counted its failed presents and gave up at 240, about 4 s on direct scanout, so a stall ended the console or logged the session out. It now gives up after 60 s, past the 30 s in which a stall ends by itself. And a border drawn during a stall was never drawn again, because `upload` dropped its answer. The compositor now keeps what did not arrive (`owed.rs`) and sends it when the device answers. `ls-gpu-stall` measures both on the glass: with the fix out, 6900 of 6900 pixels still show the old focus.
+
+**The upload and its flush** went out as a pair under one wait, which decodes the flush right behind the upload with another client's queue still ahead of it. A present then waited 1355 to 1408 ms, against 593 to 698 ms with no pair in the way (thyla-pi). The pair had gained nothing when it landed, so on a virgl device the two go out one after the other.
+
+**A free does not wait (M115).** A program may give memory back while its own job runs, and the compositor, blocked on the reply, stopped every program's display for as long as the job took. Lictor takes both frees as a debt at once. The wait was also the only brake on a program that allocates and frees in a loop, so a context is charged for what it gave back until Lictor no longer has it.
+
+**Textures (M117).** Mesa declares one page of guest memory for a texture that it never reads back, so the guest's cap says nothing of what the host keeps. Lictor charges what was asked for. It is a limit on programs that go wrong, not on hostile ones, and GPU-DESIGN says what it cannot see. GLQuake runs under the starting share at its old speed. Its peak is not known yet, for the reason under the wrong turns.
+
+**The audit round, R41** (Opus, as I am, and it had not read my reasoning): 0/0/3/6. Its best finding was that a Vulkan flip which a stall refused answered its client "done", so nobody would ever draw that frame. The fix marks it owed at the three places that bind a client's image. The round's other two P2s were the share's refusal reaching the client as EIO, and a device test that could only fail.
+
+**Wrong turns, all mine and all in the instruments.**
+- `stall_glass.py` counted the text the console had scrolled as if it were borders, and called a working compositor broken. The pictures of that run showed 6900 of 6900. It now counts only lines of 64 equal changes.
+- `ut-errors` typed `echo x <$errstr>`. ut read two redirects, rightly. A check now puts every line that scenario types through ut's own parser on the host, which takes no VM.
+- `warp-prove img-direct`, new here for the frames a stall refuses, waited by polling an event ring that only a blocking wait drives, as libtapestry's own text says. It called the compositor broken on its first device run. It now uses the ring that a kernel thread drives, and the same compositor passes.
+- The texture peak was to be read from the GLQuake run. `warp-prove ctl` prints one snapshot of the status file, and I had put the new line after the point where it ends.
+- I planned one image build for each of eleven mutants. Mutants that different scenarios tell apart can share an image, because each must fail with its own text: three builds, no check fewer.
+
+**Evidence.** Host tests lictor 184, tapestryd 163, libutopia 536, libtapestry 48; ten broken builds of the texture share caught on the host. The suite 2762/2762, no extinction (run before the last changes to two device tests; the kernel is the same file). After the mutants the image's programs are byte for byte the clean rebuild's. Seven session scenarios pass. On the Pi: ring, ring-xproc, readback, venus, pair-restart and the three late-reply verbs VERIFIED, `ls-gpu-stall` and three session scenarios PASS (runs y1, y3). `img` asks for a refused present again after 3039, 3031 and 3032 ms of a 3 s stall and shows it (y6). Nine mutants are red with their texts (y2, y7). GLQuake 14.0 frames/s before the batch and 14.2 after, one run each (y4, y5).
+
+**Open.** M117's numbers are the starting ones: what GLQuake and vk-sdl use is still to be measured, and on the Pi, with 3.8 GB in all, a whole of 3 GiB protects nothing. `glq-virgl.exp` reports a number cut short when it arrives in two pieces (4054 for 40546304). M116, a handle table that grows, is coded on a branch of its own and not booted: two callers make a handle while they hold a lock, which the first design had missed.
+
+---
 ## 2026-12-22 (aux): a compositor restart the desktop survives, one fid table for everyone, Vulkan back after three months, and a lean kernel that had not built for two days
 
 Run on the Mac runner arc, aux-3-mac-trust in the tidy tree, 2026-12-14 to 2026-12-22, 56 commits from 4732396da to 481f3e279. Opus 5.5, and Opus 5.6 from 21:19Z on 12-21. The batch answers the last lease's open list (the UBSan headroom, OutSink, the overload kick, the seven hardware creates' flat -1, FT-3, compositor supervision, the thread_free/steal design). It carries thirty-three votes, M82 to M114; each is named where it was used. Five more, M115 to M119, were given at the end for the next batch.

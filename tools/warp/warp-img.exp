@@ -6,9 +6,11 @@
 # zoom chord (Super+F over QMP) takes the driver's display-sized surface
 # fullscreen, the F16 pending switch completes on SET_SCANOUT_BLOB
 # (`scanout direct N img res R`), the guest observes `bound 1` through
-# `img/0/info`, destroys the presentable WHILE BOUND (the display-safe
-# teardown's first client-driven execution), and the surface's own weave arm
-# re-takes the scanout (`scanout direct N slot S`) before the console heals.
+# `img/0/info`, shows a second presentable three ways while the device answers
+# nothing (each is refused, and the compositor asks for it again once the device
+# answers, GPU-DESIGN.md 4.5.15), destroys the presentable WHILE BOUND (the
+# display-safe teardown's first client-driven execution), and the surface's own
+# weave arm re-takes the scanout (`scanout direct N slot S`) before the console heals.
 #
 # WHAT THIS COVERS THAT THE BOOT SELF-TEST DOES NOT. tapestryd's own
 # `warp_img_selftest` exercises the presentable's INTERNALS (mint, the Direct
@@ -37,6 +39,8 @@ set work [expr {[info exists ::env(WARP_WORK)] ? $::env(WARP_WORK) : "$::env(HOM
 if {![info exists ::env(THYLACINE_ACCEL)]} { set ::env(THYLACINE_ACCEL) tcg }
 set ::env(THYLACINE_NOSTORM) 1
 set ::env(THYLACINE_NO_SHARE) 1
+# The boot declares the stall that img-direct begins.
+set ::env(THYLACINE_TEST_STALL_FOR) 1
 # venus needs blob AND hostmem together (QEMU refuses the device otherwise);
 # run-vm.sh passes THYLACINE_GPU_DEV verbatim as the -device model string.
 set ::env(THYLACINE_GPU_DEV) "virtio-gpu-gl-pci,venus=on,blob=on,hostmem=256M"
@@ -103,6 +107,17 @@ expect {
     "IMG-DIRECT bound observed" { lc_step "guest observed bound=1 through img/0/info" }
     "IMG-DIRECT FAIL" { lc_fail "driver failed after the bind" }
     timeout { lc_fail "no bound-observed line within 120s" }
+}
+
+# Three presents that a stall refuses, each about 3 s, in the driver's own words.
+foreach what {{a flip} {a switch by a poke} {a switch by a present}} {
+    set timeout 60
+    expect {
+        -re "IMG-DIRECT $what: (asked to draw after \[0-9\]+ ms, and on the display)\[\r\n\]" { lc_step "$what behind a stall: $expect_out(1,string)" }
+        -re {IMG-DIRECT FAIL: ([^\r\n]*)[\r\n]} { lc_fail "img-direct: $expect_out(1,string)" }
+        "user fault" { lc_fail "segv behind a stall" }
+        timeout { lc_fail "no word of $what behind a stall within 60s" }
+    }
 }
 
 # Destroy-while-bound: the display must move OFF the presentable before the

@@ -457,6 +457,14 @@ After each command, `$status` is the exit code and `$errstr` is the textual erro
 
 `$errstr` is rc's `errstr` variable, lifted into ut with the same semantics.
 
+A command that cannot start says nothing itself, so ut says it in one line on its own stderr, where the command's error would have gone (operator vote M119, 2026-12-22; until then only `$status` and `$errstr` told). The line names the command and the reason:
+
+```
+ut: nosuch: no such file or namespace entry
+```
+
+It is printed for a command in front, one started with `&`, an element of a pipeline, a command substitution, and a command whose redirect target does not open. `$status` is 127, or 1 for a redirect or a pipe that cannot be made. `$errstr` is set where it was before: for a command in front and for a pipeline, not in a command substitution, nor when a part of a background pipeline does not start. The line shows at most 300 characters of the reason. A `try` block or `||` handles the failure but does not hide the line, as it does not hide what a started command writes to its stderr. A built-in that fails still sets `$status` and `$errstr` alone.
+
 ```
 some_cmd?    # auto-fail
 some_cmd     # succeeds or sets $status / $errstr

@@ -42,8 +42,8 @@ use libthyla_rs::{
     t_open, t_poll, t_read, t_write, TPollFd, T_OREAD, T_OWRITE, T_POLLIN, T_WALK_OPEN_FROM_ROOT,
 };
 use tapestry::{
-    DisplayInfo, EventRing, FirstConnect, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
-    TEV_FOCUS, TEV_KEY, TEV_PTR_BTN, TEV_PTR_MOVE,
+    DisplayInfo, EventRing, FirstConnect, PresentWatch, Reattach, Surface, TapError, TEV_CLOSE,
+    TEV_CONFIGURE, TEV_FOCUS, TEV_KEY, TEV_PTR_BTN, TEV_PTR_MOVE,
 };
 
 // The per-user SESSION compositor (the `--session` body) lives in `session.rs`
@@ -537,8 +537,7 @@ pub extern "C" fn rs_main() -> i64 {
     let mut keybuf: Vec<u8> = Vec::new();
     let mut drainbuf = [0u8; 2048];
     let mut drain_eof = false;
-    let mut present_fails: u32 = 0;
-    const PRESENT_FAILS_FATAL: u32 = 240;
+    let mut presents = PresentWatch::new();
 
     let mut announced = false;
 
@@ -615,7 +614,7 @@ pub extern "C" fn rs_main() -> i64 {
                             report_winsize(consctl, w, h, &gs);
                             dirty = true;
                             relayout = true;
-                            present_fails = 0;
+                            presents.landed();
                             say!("halcyond: console re-attached {}x{} px", w, h);
                             console = Console::Up(s);
                         }
@@ -958,7 +957,7 @@ pub extern "C" fn rs_main() -> i64 {
             );
             match surf.present(None) {
                 Ok(()) => {
-                    present_fails = 0;
+                    presents.landed();
                     if !announced {
                         announced = true;
                         let (cell_w, cell_h, _) = gs.mono_cell();
@@ -979,12 +978,11 @@ pub extern "C" fn rs_main() -> i64 {
                     // A dropped frame, never death (#31); the next pass
                     // re-renders. A live-stream-but-never-presents wedge
                     // is the backstop below.
-                    present_fails += 1;
                     dirty = true;
-                    if present_fails >= PRESENT_FAILS_FATAL {
+                    if presents.failed(monotonic_ns()) {
                         say!(
                             "halcyond: {} consecutive present failures; exiting",
-                            present_fails
+                            presents.fails()
                         );
                         return 1;
                     }

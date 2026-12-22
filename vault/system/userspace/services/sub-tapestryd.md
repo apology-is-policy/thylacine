@@ -3,7 +3,7 @@ id: sub-tapestryd
 type: sub
 title: "tapestryd — the compositor: the weave lifecycle, the present engine, and the retire ordering"
 parent: moc-userspace
-code: [usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
+code: [usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
 audit: hard
 guarded-by: [inv-i40, inv-i5, inv-i34, inv-i1, inv-i45, inv-i9]
 validated-by: [spec-tapestry-storage, spec-tapestry-present, prose, gate-smp]
@@ -422,6 +422,31 @@ answers`). A hold is not counted, because nothing was attempted. The broker
 ends a stall itself, by answering again or by declaring the device dead after
 30 s. That bounds one stall and not an event: an event is held again for every
 stall that is standing when its asking comes.
+
+**What a stall keeps from the display** (`owed.rs`, 2026-12-22) is owed to it. A push,
+a flush or a present that a stall refused, or whose answer missed the deadline, left old
+pixels up with nothing to draw them again: `upload` dropped its answer. Now each display
+command's answer is read (`stall_kept`: `failure_cause` over that request's own span),
+and `Owed` keeps what a stall kept. `owed_pump`, once a pass after `bind_pump`, sends it
+while the engine is live, at `display::Backoff`'s pace if stalls go on meeting it:
+- the rects of the buffer, one by one through `upload`. Never their hull: where the GPU
+  composes, the buffer holds no client pixels. `landed` takes out what an upload or a GPU
+  compose has drawn since. More than `OWED_RECTS` (32) become a structural pass;
+- a flush of the screen as one hull, and one of the resource scanned directly;
+- a structural pass whose own push was kept, as another (`geom_sig` moves), since its
+  clients' answers may have met the same stall;
+- for a client whose present failed on a stall (`Surface::draw_owed`), a CONFIGURE at its
+  target, the redraw request. Most renderers try again of themselves; a still image does
+  not. `bind_kept` sets the same mark where the present was answered as done and only its
+  bind was refused, at all three places that bind an adopted source: a poke's flip, a poke
+  that completes a pending switch, and a weave present that completes one.
+  `tools/warp/warp-img.exp` drives each behind a stall, on a GL host with Venus.
+
+A pass sends for `OWED_PASS_MS` (500) at most: each push may wait for the cause of the
+last stall, and the serve loop has other work. The rest stays owed.
+
+An answered refusal owes nothing: it would be refused again without end. The host tests
+of `owed.rs` hold the rects' rules.
 
 With the engine live the pump says `... asking the host`, and
 `follow_display` asks the device for its display and answers one of five
@@ -856,7 +881,11 @@ tree, one level deeper.
 A client's path is: open `ctx/new` → write its capset and ring count →
 open `bo/new` and write a geometry → `Tweft` the BO's `map` fid and
 `SYS_WEFT_MAP` it → write command streams to `ctl` → read `fence` for
-completions. `present-to <surface> <bo>` (Warp-4) is how a GL client
+completions. A `create3d` names the client's process to Lictor as the payer of the
+host memory (`lictor::texture::payer`). Past that program's share it is refused as
+`E_NOMEM` with nothing made (vote M117; [[sub-lictor]]), and the global `ctl` shows the
+share, the whole and the peaks (`tex-share` to `tex-peak-all`).
+`present-to <surface> <bo>` (Warp-4) is how a GL client
 gets its result on screen: the ctx *consents* to displaying one of its
 BOs on one surface.
 
@@ -1877,7 +1906,10 @@ client latches through its own transport-error path. tapestryd says
 `test-gpu-sever armed`, and its global ctl lists the lever until it fires
 (`tools/interactive/ls-gpu-sever.exp`, and `ls-gpu-set-aside.exp`, which needs two
 deaths of one boot: the loop's exit line, with no seat or news
-failure before it, then the ctl no longer answering). `thylacine.test-episode-death`
+failure before it, then the ctl no longer answering). `thylacine.test-bringup-death`
+arms nothing in the broker: tapestryd ends just before READY for as long as the broker
+offers the Venus capset, so warden restarts the pair, and the restarted Lictor offers none
+(`tools/warp/warp-pair-restart.exp`). `thylacine.test-episode-death`
 arms nothing in the broker either: at the first reading of the boot's first seat
 generation as exclusive, tapestryd waits 1.5 s and ends its whole process. It says
 nothing, before or as it dies: an episode freezes the console for every process but
