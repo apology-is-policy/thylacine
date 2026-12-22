@@ -445,7 +445,7 @@ The content process is assumed to be compromised. What it can do through a hypha
 | Keep a handle to an end it handed over | Possible, and the receiver cannot see it (section 6). It can read and send there. It cannot decide whether the receiver's calls wait |
 | Move the cursor of shared memory | Possible for every holder. Calls with an offset do not use it |
 | Hand over memory that faults when touched | Impossible: all pages exist, and mapping builds the page tables |
-| Keep the chrome's memory for ever | It can keep what it was given until it exits or is killed. Killing it releases everything |
+| Keep the chrome's memory for ever | It can keep what it was given until it exits or is killed. Killing it releases everything. One `kill` is enough for a process that was started with no root (10.2); another one can hold its end up at a file server that does not answer, until a second `kill` |
 | Send hyphae into each other | Allowed and harmless: they end when the sender closes or exits, and count against it until then |
 | Build a long chain of them, to exhaust the kernel's stack when it is released | Release works from a list (6.2) |
 | Die halfway | The messages already sent are readable, then 0. A message is never half there. Offers not yet claimed have ended, and claiming one fails |
@@ -457,7 +457,8 @@ offered or claimed by the other side, and what this side had offered is withdraw
 does not take back what was already claimed.
 Memory that a process has mapped stays mapped until it unmaps it or exits (I-7).
 Tearing it away would crash an honest process that is reading it, which is Genode's
-weakness here. To be sure, kill the process; the chrome is its parent and can.
+weakness here. To be sure, kill the process; the chrome is its parent and can. A content process
+is started with no root, so the first `kill` ends it (10.2).
 
 ## 9. Who pays
 
@@ -487,6 +488,10 @@ So every byte is counted against at least one living process at every moment: a 
 an offerer, or one that has it mapped. There is no payer who can die and leave memory
 behind, and no payer record. The creator is not special: once it has let go, it stops
 paying and the holders go on.
+
+A page budget of N pages therefore bounds three counts, each at N: what the process holds, what
+it has mapped, and the memory of its own address space. A child that means harm can use all
+three, so its parent has to reckon with three times the budget it gave.
 
 The price is that shared memory is counted several times. Two processes that share one
 4K picture of 32 MiB each pay 32. That is deliberate, and it is what R means in the accounting
@@ -526,16 +531,26 @@ the spawner holds open, or none.
 - With "none", there are three more things it may not do, and it ends with its parent
   (10.2).
 - The program itself is looked up in the spawner's namespace, before the child exists.
-- It needs no permission: the child can only end up with less than the spawner has.
+- It needs no permission: the child can only end up with less than the spawner has. The kernel
+  copies the handle and looks nothing up, so it asks for no search permission on the directory,
+  and a mount on that directory stays a mount, for the child to cross.
 
-A process with no root can still reach what needs no name. This is the whole list, made by
-reading every system call (audit round 1 found the first version incomplete):
+A process with no root can still reach what needs no name. This is the list, made by reading
+every system call (audit rounds 1 and 2 each found something missing):
 
-- **The files it was given**, as far as their rights go. A directory is the exception: it
-  can make that its root (`SYS_CHROOT` asks only for the read right), and then creates,
-  renames and removes there with the user's full authority. So a directory given to such a
-  child is that directory given whole.
-- **Things of its own**: threads, memory, hyphae, waterholes and Loom rings, within its limits.
+- **The files it was given**, as far as their rights go. To change a file's mode, group or
+  times it needs the write right here, though a process with a root does not: that one could
+  open the file by its name anyway, and this one cannot. A directory is the exception: it can make
+  that its root (`SYS_CHROOT` asks only for the read right), and then creates, renames and
+  removes there with the user's full authority. So a directory given to such a child is that
+  directory given whole.
+- **What a file shares with everybody who holds it.** The child can read the path the file was
+  opened by. It can move the shared cursor, and set "do not wait" on every file except a hypha,
+  where that belongs to each holder (section 4). With the read right it can take a read lock, which
+  keeps writers out while it lives, and can have the file's server write everything to disk
+  (`fsync`). To be safe from all of that, give it a waterhole with a copy, as `view` does.
+- **Things of its own**: threads, memory, hyphae, waterholes, pipes and Loom rings, within its
+  limits, and accounts below its own to divide them.
 - **The capabilities it was given**, and one that was granted to it by name
   (`SYS_CAP_USE`).
 - **A little about other processes.** `SYS_GETPPID` answers its parent's number, and
@@ -543,6 +558,8 @@ reading every system call (audit round 1 found the first version incomplete):
   none of them, because `SYS_POSTNOTE` asks for the parent. `SYS_ACCOUNT` tells what its
   own account uses, which today is every login session's.
 - **A process group or a session of its own.**
+- **What it is and when it is**: its user and group numbers, the clock, and the notes that
+  others send it.
 
 `mycelium-probe` runs at every boot. It asks a confined child for ten things, and a plain
 one, which must reach all ten: a path, a relative path, the environment, a program, a child, a second
@@ -585,7 +602,7 @@ Four details that matter when a picture takes the decoder over:
   copied out, because the decoder could still write them. A reason is
   cut to 200 bytes of printable ASCII before a terminal sees it.
 - **It is ended, not asked to end.** `view` waits at most 20 seconds for the answer, and
-  afterwards sends the decoder `kill` and reaps it.
+  afterwards sends the decoder `kill` and reaps it. One `kill` is enough (10.2).
 
 It is started with a page budget that covers the largest draw of a decoder within the pixel
 limit: 144 MiB for `view`'s 3 Mi pixels, 432 for `gallery`'s 12. The commands and what they
@@ -603,9 +620,17 @@ direction could not.
 | Rule | Without it |
 |---|---|
 | It cannot run code from a file | See below |
-| It cannot start child processes: `rfork` answers `EACCES`. A spawn looks its program up first, so that is `ENOENT`, and `EACCES` once the child has made a directory it holds its root | It could make copies of itself, each with a budget of its own, and signal them; ending it would not end them |
+| It cannot start child processes: `rfork` answers `EACCES`. `SYS_SPAWN_FULL_ARGV` looks its program up first, so that is `ENOENT`, and `EACCES` once the child has made a directory it holds its root. The older spawn calls answer -1, as they do to everything | It could make copies of itself, each with a budget of its own, and signal them; ending it would not end them |
 | It cannot print with `SYS_PUTS`, which answers `EACCES` | That call needs no handle and writes on the system console, which can be the user's terminal: escape sequences, or a false password prompt. The program that started the decoder checks its messages for that very reason |
 | It is killed when its parent ends, by the rule that already ends a held child (`docs/DEBUG-FS-DESIGN.md`, "The orphan rule") | A decoder that a picture took over would stay, connected to nothing, with its memory and its share of the processor |
+
+**Ended, it goes at once.** When a process exits, the kernel closes its files, and that can wait
+for a file server: to write what was still buffered, or to give up a lock. Normally a first `kill`
+lets that wait go on, and only a second one ends it (ARCH 7.9.1 part B). A child with no root
+could use this to stay: it serves itself a file over two pipes, takes a lock on it, and never
+answers. So for such a child the first `kill`, and the end of its parent, end the wait too. What
+was left to do goes to a kernel thread, so buffered bytes still arrive if the server is an honest
+one. An exit of its own stays orderly.
 
 **When they begin.** The kernel marks the child confined before anything can reach it, and
 nothing takes the mark off. A mark that the child set as its first act would come too late:
@@ -632,7 +657,7 @@ documented (`territory.h`) and unchanged: there the mark is a default and not a 
 
 | Field | Meaning |
 |---|---|
-| `root_fd` (32 bits) | A directory of the spawner's, open for reading, or a handle opened to walk from (`O_PATH`); 0 with `SPAWN_ROOT_NONE`. The child's root is a new, unopened file for the same directory, because a 9P server refuses to walk from an opened one |
+| `root_fd` (32 bits) | A directory of the spawner's, open for reading, or a handle opened to walk from (`O_PATH`); 0 with `SPAWN_ROOT_NONE`. The child's root is a new, unopened file for the same directory, because a 9P server refuses to walk from an opened one. If the directory is a union, it is the whole union |
 | `root_flags` (32 bits) | `SPAWN_ROOT_NONE` (bit 0), or 0 |
 
 All refusals come before a child exists:
@@ -642,6 +667,7 @@ All refusals come before a child exists:
 | `EBADF` | No such handle, no read right, or not a file |
 | `ENOTDIR` | It is not a directory |
 | `EINVAL` | A `root_fd` together with `SPAWN_ROOT_NONE`, or `SPAWN_EXT_CWD` as well |
+| The server's own, or `ENOMEM`, `EIO` | The directory's server would not give the new file, or there was no memory for it |
 | -1 | An unknown flag, as for every tail |
 
 A working directory in the new tree could be allowed later. Today `SPAWN_EXT_CWD` is resolved
