@@ -23,6 +23,18 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 22:47Z-23:15Z): fourteen more silent forms, all by rereading, and the macro rules replaced by one
+
+- **The planted faults pointed, and reading found.** Of the first 1,080 faults 336 stayed alive. Going through them line by line made me ask of each arm that says "reads nothing" how its answer could be wrong, and five families were (S29-334 to
+  S29-338, fourteen forms). None is in the 15,469 old shapes, the 275,812 generated texts or the fuzzers as they were.
+- **A fix by words does not cover a macro.** S29-332 had taught the reader that `if (*q) (gp)[1] = 1;` is no call. `#define unless(x) if (!(x))` brought the same hole back within the hour. Neither tree calls `(*fn)(p)` with such a pointer, so the
+  form is refused and there is nothing left to get wrong.
+- **The macro analysis was the wrong idea.** It asked of each parameter of each macro whether an operator stands beside it. `CALL(DEREF, gp && cnt)`, `C4(DEREF)(gp && cnt)` and an alias all went round it, and compile with the kernel's own
+  warnings on. A count settled it: one macro in one test file ever has such a pointer in its arguments without reading it. Now a use there is an access, or handed to a function, or refused. The analysis is out and one test line changed.
+- **Where it stands:** 964 lines with the self-test, 790 without; the installed gate has 9,012 with its own. On kora clang agrees with the self-test (417 texts, 39 trees) and over the kernel: 271 units, 73 accesses, 22 declarations, no
+  errors. The fuzzer that cuts functions with random `#ifdef`s has now met clang: no miss in 3,408 pieces with an access, and it does miss on the older drafts, as a control should.
+- **Not done:** every planted fault is being run again over this file on kora. No review has read it, nothing is installed, and the kernel edits in eight files have compiled and not run.
+
 ## 2026-12-22 (corona, 22:11Z-22:45Z): six more silent forms in the new gate, and a third of its lexing gone
 
 - **Rereading beat the corpus again.** While 2,440 faults were being planted I read the "reads nothing" arms as an attacker would. `while (*s) ((volatile struct regs *)p)->dr = *s++;` passed in silence: the reader took `(*s)(..)` for a
