@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Translate a library's CTest or meson registration into a muster manifest.
+"""Translate a library's CTest, meson or recorded test list into a muster manifest.
 
 Boosty B-3 (dec-2026-10-14-b3-test-bar): each browser library's compiled
 upstream tests run on the device. The test list is upstream's own -- CTest's
@@ -15,6 +15,8 @@ device needs.
                 runs (mtest.py runs the harness there), and whose
                 meson-info/intro-targets.json names each target's outputs
   --meson-source D  its source tree, searched for what the list cannot carry
+  --steps F     instead, a list already in steps, host paths throughout
+                (tools/openssl-testlist.py); see below
   --skip NAME   a meson test not translated (repeat): only one whose program
                 is a Python script (by its name, or by a #! line naming
                 Python), and every such test must be named, so an
@@ -29,7 +31,8 @@ device needs.
   --png-template F  libpng's scripts/cmake/test.cmake.in, for the wrapper
   --out F       the manifest
   --stage F     the files to stage, one per line: `exe <host> <device>` for
-                each program, `file <host> <device>` for each input a test
+                each program, `link <device target, relative> <device>` for a
+                program the build has as a link, `file <host> <device>` for each input a test
                 names that exists before any test runs, `tree <host> <device>`
                 for a directory a meson test's environment names
 
@@ -61,6 +64,13 @@ The `cmake` shapes:
 
 A test is one or more steps (`step` in the manifest); every shape above but
 the two libxml2 scripts is one.
+
+A --steps test has a name, a cwd, its steps (argv; builtin; stdin; stdout;
+status `ok`, `any`, or `fails` for a program that must fail), its env, the
+tests it follows and `stage`, the files and directories it reads that its
+steps do not show. Its cwd need not exist: the device makes it. Refused: any
+other key, and a directory argument that `stage` does not cover (a directory
+its env names is only named).
 
 A meson test is its command, run in its workdir with its env (`env` lines;
 the LD_LIBRARY_PATH / DYLD_LIBRARY_PATH meson adds for its own build tree
@@ -170,9 +180,10 @@ def wrapper(name, cmd):
     return base
 
 
-def step(argv, builtin=None, stdin=None, stdout=None, stderr=None, any_status=False):
+def step(argv, builtin=None, stdin=None, stdout=None, stderr=None, any_status=False,
+         fails=False):
     return {"argv": argv, "builtin": builtin, "stdin": stdin, "stdout": stdout,
-            "stderr": stderr, "any": any_status}
+            "stderr": stderr, "any": any_status, "fails": fails}
 
 
 def steps_of(test, args, props, host_cwd):
@@ -310,6 +321,15 @@ def lower(name, host_cwd, steps, env, deps, args, mapper):
                     continue
                 if program:
                     stage.append(("exe", os.path.realpath(host), dev))
+                    host = os.path.normpath(host)   # the test's directory need not exist
+                    if os.path.islink(host):    # one program under several names, and it reads its name
+                        where = mapper.device(os.path.dirname(host))
+                        if where is None:
+                            die(f"test {name!r}: {a} is outside every --map")
+                        real, dev = dev, f"{where}/{os.path.basename(host)}"
+                        stage.append(("link", os.path.relpath(real, where), dev))
+                    if not os.path.isabs(a) and os.path.normpath(os.path.join(dev_cwd, a)) == dev:
+                        dev = a             # as the list spells it: a program may print its name
                 elif os.path.isfile(host):
                     stage.append(("file", os.path.realpath(host), dev))
                 argv.append(dev)
@@ -326,7 +346,7 @@ def lower(name, host_cwd, steps, env, deps, args, mapper):
     for k, v in env:
         if "\n" in v:
             die(f"test {name!r}: env {k} holds a newline")
-        if os.path.isabs(v):
+        if os.path.isabs(v) and v != "/dev/null":
             dev = mapper.device(v)
             if dev is None:
                 die(f"test {name!r}: env {k}={v} is outside every --map")
@@ -542,6 +562,68 @@ def meson_list(args, mapper):
     return out, skipped, not_ran
 
 
+STEP_KEYS = {"argv", "builtin", "stdin", "stdout", "status"}
+STEPS_KEYS = {"name", "cwd", "env", "steps", "depends", "stage"}
+
+
+def steps_list(args, mapper):
+    """A list already in steps, as device tests and their stage entries."""
+    tests = json.load(open(args.steps))["tests"]
+    if not tests:
+        die(f"{args.steps} lists no tests")
+    not_run = not_run_of(args)
+    unknown = sorted(set(not_run) - {t["name"] for t in tests})
+    if unknown:
+        die(f"--not-run {unknown}: no such test")
+    # A test left out holds no place in the order: what followed it follows what it followed.
+    after = {t["name"]: t["depends"] for t in tests}
+
+    def follows(name):
+        return [d for p in after[name] for d in (follows(p) if p in not_run else [p])]
+
+    def names_dir(v):
+        return os.path.isabs(v) and os.path.isdir(v)
+
+    out, not_ran = [], []
+    for t in tests:
+        name = t["name"]
+        if set(t) != STEPS_KEYS:
+            die(f"test {name!r}: its keys are {sorted(t)}")
+        if name in not_run:
+            not_ran.append((name, not_run[name]))
+            continue
+        trees = []
+        extra = []
+        for p in t["stage"]:
+            dev = mapper.device(p)
+            if dev is None or not os.path.exists(p):
+                die(f"test {name!r}: {p} is to be staged, and is "
+                    + ("absent" if dev else "outside every --map"))
+            extra.append(("tree" if os.path.isdir(p) else "file", os.path.realpath(p), dev))
+            trees.append(os.path.realpath(p))
+        steps = []
+        for s in t["steps"]:
+            if set(s) - STEP_KEYS or s.get("status", "ok") not in ("ok", "any", "fails"):
+                die(f"test {name!r}: a step is {s}")
+            for a in s["argv"][1:] if "builtin" not in s else []:
+                a = os.path.realpath(os.path.join(t["cwd"], a))
+                if os.path.isdir(a) and not any(a == r or a.startswith(r + os.sep) or r.startswith(a + os.sep)
+                                                for r in trees):
+                    die(f"test {name!r}: the argument {a} is a directory that `stage` does not name")
+            steps.append(step(s["argv"], s.get("builtin"), s.get("stdin"), s.get("stdout"),
+                              any_status=s.get("status") == "any", fails=s.get("status") == "fails"))
+        env = sorted(t["env"].items())
+        tr, st = lower(name, t["cwd"], steps, [(k, v) for k, v in env if not names_dir(v)],
+                       follows(name), args, mapper)
+        for k, v in env:                    # a directory a variable names: `stage` says what of it
+            if names_dir(v):
+                if mapper.device(v) is None:
+                    die(f"test {name!r}: env {k}={v} is outside every --map")
+                tr["env"].append((k, mapper.device(v)))
+        out.append((tr, st + extra))
+    return out, not_ran
+
+
 def order(tests):
     """Declaration order, with each test after the tests it DEPENDS on."""
     by_name = {t["name"]: t for t in tests}
@@ -568,6 +650,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--json")
     ap.add_argument("--meson")
+    ap.add_argument("--steps")
     ap.add_argument("--meson-build")
     ap.add_argument("--meson-source")
     ap.add_argument("--skip", action="append", default=[])
@@ -580,11 +663,15 @@ def main():
     ap.add_argument("--stage", required=True)
     args = ap.parse_args()
 
-    if bool(args.json) == bool(args.meson):
-        die("give one of --json (CTest) and --meson")
+    if sum(map(bool, (args.json, args.meson, args.steps))) != 1:
+        die("give one of --json (CTest), --meson and --steps")
     mapper = Mapper(args.map)
     skipped, not_ran = [], []
-    if args.json:
+    if args.steps:
+        if args.skip:
+            die("--skip is for a meson list")
+        translated, not_ran = steps_list(args, mapper)
+    elif args.json:
         if args.skip:
             die("--skip is for a meson list")
         dump = json.load(open(args.json))
@@ -610,7 +697,7 @@ def main():
     tests = order(tests)
 
     with open(args.out, "w") as f:
-        f.write(f"# muster manifest, from {'CTest' if args.json else 'meson'} ({len(tests)} tests);"
+        f.write(f"# muster manifest, from {'CTest' if args.json else 'meson' if args.meson else 'a recording'} ({len(tests)} tests);"
                 " tools/libtests-manifest.py\n")
         if skipped:
             f.write(f"# skipped, interpreter-driven: {' '.join(skipped)}\n")
@@ -632,6 +719,8 @@ def main():
                         f.write(f"{k} {s[k]}\n")
                 if s["any"]:
                     f.write("status any\n")
+                if s["fails"]:
+                    f.write("status fails\n")
             f.write("end\n")
     with open(args.stage, "w") as f:
         for dev in sorted(stage):

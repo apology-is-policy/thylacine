@@ -24,6 +24,7 @@
 //   stderr <path>    likewise for stderr
 //   status any       its exit status is not checked (a step whose outputs
 //                    later steps compare)
+//   status fails     it must fail: a nonzero status, or death by a note
 //   builtin copy     instead of a program: copy arg 1 to arg 2 (CMake's
 //                    `-E copy_if_different`)
 //   builtin cmp      pass when arg 1 and arg 2 hold the same bytes (CMake's
@@ -105,13 +106,20 @@ impl Builtin {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    Success,
+    Any,
+    Failure,
+}
+
 struct Step {
     argv: Vec<String>,
     builtin: Builtin,
     stdin: Option<String>,
     stdout: Option<String>,
     stderr: Option<String>,
-    any_status: bool,
+    want: Want,
 }
 
 struct Test {
@@ -139,7 +147,7 @@ fn check(t: &Test) -> Result<(), String> {
                 && s.stdin.is_none()
                 && s.stdout.is_none()
                 && s.stderr.is_none()
-                && !s.any_status
+                && s.want == Want::Success
         };
         if !ok {
             return Err(format!("test {:?}: step {} is malformed", t.name, k + 1));
@@ -190,7 +198,7 @@ fn parse(text: &str) -> Result<Manifest, String> {
                 stdin: None,
                 stdout: None,
                 stderr: None,
-                any_status: false,
+                want: Want::Success,
             }),
             "end" => {
                 let t = open.take().unwrap();
@@ -207,7 +215,8 @@ fn parse(text: &str) -> Result<Manifest, String> {
                     "stdin" if s.stdin.is_none() => s.stdin = Some(String::from(rest)),
                     "stdout" if s.stdout.is_none() => s.stdout = Some(String::from(rest)),
                     "stderr" if s.stderr.is_none() => s.stderr = Some(String::from(rest)),
-                    "status" if rest == "any" => s.any_status = true,
+                    "status" if s.want == Want::Success && rest == "any" => s.want = Want::Any,
+                    "status" if s.want == Want::Success && rest == "fails" => s.want = Want::Failure,
                     _ => return Err(bad()),
                 }
             }
@@ -353,10 +362,11 @@ fn program(s: &Step, out: &str, err: &str, empty: &str) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("spawn {}: {}", s.argv[0], e))?;
     let status = child.wait().map_err(|e| format!("wait: {}", e))?.raw();
-    if status != 0 && !s.any_status {
-        return Err(format!("exit status {}", status));
+    match s.want {
+        Want::Success if status != 0 => Err(format!("exit status {}", status)),
+        Want::Failure if status == 0 => Err(String::from("it succeeded, and must fail")),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 // One saved /env entry: its path and what it held before the test, if anything.

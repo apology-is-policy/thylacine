@@ -14,6 +14,8 @@ code:
   - usr/ports/libxml2/patches/0001-tests-restore-the-cmake-test-scripts.patch
   - usr/ports/fontconfig/patches/0001-tests-name-the-test-data-relative-to-the-build-root.patch
   - usr/ports/sqlite/tests/sqlite-modes.c
+  - tools/openssl-testlist.py
+  - tools/test-openssl-testlist.py
 audit: none
 guarded-by: []
 validated-by: [prose, gate-interactive]
@@ -85,7 +87,8 @@ directly by `tools/interactive/ls-libs.exp`).
 then optionally `builtin <kind>` (`copy`, `cmp`, `sha256`, `mkdir`, `rmtree`,
 `tap`), one `arg` per argv element or
 operand (for a program the first is the program), and for a program
-optionally `stdin`, `stdout`, `stderr` (paths) and `status any`. A line
+optionally `stdin`, `stdout`, `stderr` (paths) and one of `status any` (not
+checked) and `status fails` (it must fail, by a nonzero status or a note). A line
 format, so the native parser is a split on the first space and no quoting
 exists to get wrong; a builtin with the wrong number of operands, or with a
 redirect, is refused at parse time.
@@ -286,10 +289,38 @@ Upstream runs unpatched. `mptester` starts its clients with
 `test-bz106632` does: here busybox's, under the Linux phenotype, from the
 compat shim an image with the Alpine tree carries.
 
+**OpenSSL (B-3j).** Its tests are Perl recipes (`test/recipes/*.t`), and this
+system has no Perl. But the harness starts every compiled program through
+`$EXE_SHELL`, upstream's hook for cross-built tests, so the list is recorded:
+on a Linux machine of the same architecture, with the device build's own
+options, upstream's whole suite runs once with `tools/openssl-testlist.py exec`
+as that hook, which logs each command and runs it. `condense` turns the log
+into `usr/ports/openssl/tests/recording.json` and `data/`, and refuses the log
+of a suite that did not pass. `steps`, at each build, puts it in the build's own
+paths for `tools/libtests-manifest.py --steps`, and refuses a recording of
+another release or of other options, so a new pin cannot run an old list.
+
+A recipe is translated when every program it started is one of `test/`'s; the
+others (the `openssl` command, the TLS proxy, Perl's own checks, the fuzzers,
+whose corpora the release tarball has not) are named in the recording with the
+reason. Each command is one muster
+test, `<recipe>.<k>`, after the one before it. What a recipe's Perl does beside
+starting programs is carried as steps: a file it made for a program to read is
+copied first, an output it compared is compared with the same bytes, a program
+it expected to fail is `status fails`. Perl that judges anything in another way
+is refused by the words it uses, so a release that adds such a check stops the
+build instead of losing it. `tools/test-openssl-testlist.py` holds these rules'
+cases, and the build runs it first.
+
+The programs are links to one ([[sub-substrate-build]]), so a manifest's `link`
+entries are what puts them on the device, and muster passes each its own name as
+`argv[0]`, spelled as upstream spells it, because some tests print it.
+
 ## Data structures
 
 The manifest (above) and the stage list: `<kind> <host path> <device path>`
-per line (`exe`, `file` or `tree`), read by `build.sh`'s `lib_tests_muster`.
+per line (`exe`, `file` or `tree`; `link <relative target> <device path>` for a
+program the build has as a link), read by `build.sh`'s `lib_tests_muster`.
 
 ## Concurrency
 

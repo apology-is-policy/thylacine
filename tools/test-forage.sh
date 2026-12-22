@@ -95,6 +95,7 @@ assert_grep "$lt_secs" "cache.harfbuzz"   "A11 enum: CHUNK_LIBTESTS includes har
 assert_grep "$lt_secs" "cache.fontconfig" "A11 enum: CHUNK_LIBTESTS includes fontconfig"
 assert_grep "$lt_secs" "cache.dejavu"     "A11 enum: CHUNK_LIBTESTS includes dejavu"
 assert_grep "$lt_secs" "cache.sqlite"     "A11 enum: CHUNK_LIBTESTS includes sqlite"
+assert_grep "$lt_secs" "cache.openssl"    "A11 enum: CHUNK_LIBTESTS includes openssl"
 for csec in $lt_secs; do
     for ckey in file sha256; do
         cval="$(manifest_get "$csec" "$ckey")"

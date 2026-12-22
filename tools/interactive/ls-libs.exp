@@ -23,10 +23,11 @@
 #           Data errors count: intltest runs without -w, so a test that cannot
 #           find its data fails rather than warns.
 #   libpng, libjpeg-turbo, libwebp (B-3d), libxml2 (B-3e), freetype and
-#   harfbuzz (B-3f), fontconfig (B-3g), sqlite (B-3i):
+#   harfbuzz (B-3f), fontconfig (B-3g), sqlite (B-3i), openssl (B-3j):
 #           /var/lib_tests/bin/muster runs each library's CTest or meson list
 #           (tools/libtests-manifest.py wrote it from upstream's registration;
-#           libwebp's from tools/libtests-webp.json),
+#           libwebp's from tools/libtests-webp.json, OpenSSL's from a recording
+#           of its Perl harness, tools/openssl-testlist.py),
 #           ending "muster: <lib>: N of N passed". N is read from the host's
 #           build/pouch/lib-tests/<lib>.count, the build's own count of the
 #           manifest, so a device run of fewer tests than the build listed
@@ -70,7 +71,7 @@ if {![lc_pool_has ICUTEST]} {
 }
 foreach need {ICUDATA MF2DATA MUSTER PNGTESTS JPEGTESTS WEBPTESTS XMLTESTS XMLCONF FTTESTS FTFONT HBTESTS HBFONTS
               FCTESTS FCDATA FCCONF FCAVAIL FCDTD FCMATCH FONTSANS FONTSERIF FONTMONO FONTPLEX
-              SQLTESTS SQLDATA SQLSUBS} {
+              SQLTESTS SQLDATA SQLSUBS SSLTESTS SSLPROGS SSLDATA} {
     if {![lc_pool_has $need]} {
         puts "LS-CI FAIL: this pool holds ICU's tests but not their $need payload\
               (a partial bake; rebake with THYLACINE_BAKE_LIBS=1)"
@@ -193,7 +194,7 @@ proc lib_build_count {name} {
     }
     return $n
 }
-foreach lib {libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite} tag {png jpg webp xml ft hb fc sql} {
+foreach lib {libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl} tag {png jpg webp xml ft hb fc sql ssl} {
     set n [lib_build_count $lib.count]
     if {[lib_leg $tag "/var/lib_tests/bin/muster /var/lib_tests/$lib.manifest" /tmp/muster-$lib.log "$lib: $n of $n passed" "muster: FAIL"]} {
         lc_pass "ls-libs($lib): muster exit 0, $n of $n passed"

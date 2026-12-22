@@ -27,6 +27,11 @@ code:
   - tools/test-host-boundaries.sh
   - tools/stratum-src.sh
   - tools/test-stratum-src.sh
+  - tools/check-pic-archives.py
+  - tools/test-check-pic-archives.py
+  - tools/openssl-onebin.py
+  - usr/ports/openssl/patches/0001-armcap-read-the-cpu-features-from-getauxval.patch
+  - usr/ports/openssl/patches/0002-rand-unix-seed-from-getrandom.patch
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -944,6 +949,46 @@ option. The muster half adds the list ([[sub-substrate-libtests]]) and stages
 the source's `mptest/` directory, whose scripts `--source` each other;
 bake-verify adds `SQLTESTS`, `SQLDATA` and `SQLSUBS`. `tools/build.sh sqlite`
 builds it alone and `tools/forage.sh sqlite` gathers the zip.
+
+**OpenSSL (B-3j).** `build_openssl` builds OpenSSL 3.5.10, the long-term
+release line (`[cache.openssl]`, whose sha256 is the one published beside the
+release), by upstream's own `Configure` and Makefile, for the target
+`linux-aarch64` with `no-shared no-module no-dso no-async no-afalgeng`. Two
+patches in `usr/ports/openssl` cover what upstream does only on the systems it
+knows. `0001` reads the CPU's features from `getauxval`: elsewhere a
+constructor runs one instruction of each extension and catches the SIGILL,
+which Thylacine delivers to nobody, so on a CPU without one of them every
+program that links libcrypto would die before `main`. `0002` calls
+`getrandom` by an ordinary reference: upstream's weak reference to
+`getentropy` takes nothing out of a static `libc.a`, so OpenSSL would go to
+`/dev/urandom` unasked, and a process that holds `CAP_CSPRNG_READ` but has no
+`/dev` could not be seeded. `/dev/urandom` stays the second source. Both
+patches would be missed by nothing on the build host, so the recipe looks for
+the two references in `libcrypto.a`. The device's paths are compiled in
+(`/etc/ssl`, `/usr/lib`), so the install goes to `build/pouch/openssl/stage/usr`
+through `DESTDIR`.
+
+Each of upstream's test programs links libcrypto whole, which staged one by one
+is over a gigabyte. `tools/openssl-onebin.py` makes them one program: a
+program's objects are joined into one relocatable object (`ld.lld -r -u main`),
+its `main` renamed and every other symbol made local, and a table picks the
+test by the last component of `argv[0]`; `test/<name>` is then a link to
+`test/openssl-tests`. It reads the objects out of the Makefile's own link
+rules and refuses a program that has none. The programs are those the recorded
+suite starts ([[sub-substrate-libtests]]); bake-verify adds `SSLTESTS`,
+`SSLPROGS` and `SSLDATA`. `tools/build.sh openssl` builds it alone and
+`tools/forage.sh openssl` gathers the tarball.
+
+**Position independence.** The browser's archives must go into a program or a
+shared library alike (`dec-2026-10-14-b3-port-policy`), and the fork's compiler
+generates fixed-address code for this target unless asked. So zlib, ICU and
+SQLite are compiled with `-fPIC`, `cmake_lib` sets
+`CMAKE_POSITION_INDEPENDENT_CODE`, and meson and OpenSSL ask for it
+themselves. Every one of these recipes ends in `require_pic`, which has the
+linker put each member of the archive into a shared object
+(`tools/check-pic-archives.py`); its own test compiles archives both ways and
+runs before the library tests are staged. `libc.a`, the C++ runtime's archives
+and the other ports are outside it.
 
 ## Data structures
 

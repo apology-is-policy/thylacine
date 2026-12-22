@@ -5103,7 +5103,10 @@ FCTESTS /var/lib_tests/fontconfig.manifest
 FCDATA /var/lib_tests/fontconfig/src/fontconfig-$FC_VER/test/4x6.pcf
 SQLTESTS /var/lib_tests/sqlite.manifest
 SQLDATA /var/lib_tests/sqlite/src/sqlite-src-$SQLITE_VNUM/test/fuzzdata8.db
-SQLSUBS /var/lib_tests/sqlite/src/sqlite-src-$SQLITE_VNUM/mptest/crash02.subtest"
+SQLSUBS /var/lib_tests/sqlite/src/sqlite-src-$SQLITE_VNUM/mptest/crash02.subtest
+SSLTESTS /var/lib_tests/openssl.manifest
+SSLPROGS /var/lib_tests/openssl/build/test/openssl-tests
+SSLDATA /var/lib_tests/openssl/src/openssl-$OPENSSL_VER/test/recipes/30-test_evp_data/evpciph_aes_common.txt"
     fi
     if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/usr/bin/fc-match" ]]; then
         bake_want="$bake_want
@@ -6418,6 +6421,15 @@ DOSBOXSYSCONF
     ledger "dosbox-x: system config rendered (preset $preset -> cycles=fixed $cycles)"
 }
 
+# The browser's archives are position independent, so that its programs and a
+# shared library can both link them (dec-2026-10-14-b3-port-policy). The
+# compiler's default for this target is not, and nothing else would notice.
+require_pic() {
+    local name="$1"; shift
+    python3 "$REPO_ROOT/tools/check-pic-archives.py" --lld "$LLD_PREFIX/bin/ld.lld" "$@" \
+        || { echo "==> $name: an archive a shared library could not link" >&2; exit 1; }
+}
+
 build_zlib() {
     # zlib 1.3.1 for aarch64-thylacine -- a dependency of the DOSBox-X (Cryptid)
     # port: cdrom_image.cpp unity-includes libchdr (CHD disk images) and
@@ -6451,7 +6463,7 @@ build_zlib() {
     echo "==> building zlib 1.3.1 (aarch64-thylacine)"
     rm -rf "$obj"; mkdir -p "$obj" "$sysroot/lib" "$sysroot/include"
     local cflags=( --target=aarch64-thylacine -march=armv8-a -moutline-atomics
-                   -std=gnu11 -O2 -fno-pie -DNDEBUG -DZ_HAVE_UNISTD_H=1
+                   -std=gnu11 -O2 -fPIC -DNDEBUG -DZ_HAVE_UNISTD_H=1
                    -nostdlibinc -isystem "$sysroot/include" -I"$vendor" )
     local zc n=0 f
     local zsrc=( adler32 compress crc32 deflate gzclose gzlib gzread gzwrite
@@ -6461,6 +6473,7 @@ build_zlib() {
         n=$((n + 1))
     done
     "$ar_tool" rcs "$archive.tmp" "$obj"/*.o
+    require_pic zlib "$archive.tmp"
     mv "$archive.tmp" "$archive"
     cp "$vendor/zlib.h" "$vendor/zconf.h" "$sysroot/include/"
     # zlib's own zlib.pc.in, filled in (the vendored tree omits it): libpng's
@@ -7308,6 +7321,17 @@ SQLITE_VER="3.55.0"
 SQLITE_VNUM="3550000"
 SQLITE_ZIP="sqlite-src-3550000.zip"
 SQLITE_SHA256="253298b330bb5c78035db3334610b7aad3f03f92f6079a667ab22d58e3c91a8f"
+# --- Boosty B-3j: OpenSSL, the long-term release line. Pins mirror
+# [cache.openssl]. usr/ports/openssl/tests holds upstream's test suite as it
+# was recorded with this release and these options: with others
+# tools/openssl-testlist.py stops the build until it is recorded again. ---
+OPENSSL_VER="3.5.10"
+OPENSSL_TARBALL="openssl-3.5.10.tar.gz"
+OPENSSL_SHA256="809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+# Static: no shared libraries, no loadable modules, nothing that calls dlopen.
+# async switches stacks with ucontext, which musl has not; afalg is a Linux
+# socket family.
+OPENSSL_OPTIONS=( linux-aarch64 no-shared no-module no-dso no-async no-afalgeng )
 
 webkit_jobs() {
     # JSC's unified sources peak well over 1 GiB per job; this host has 8 GiB.
@@ -7357,8 +7381,8 @@ build_icu() {
     # mapped MAP_SHARED. --enable-tests only generates the test makefiles
     # (build_lib_tests runs them); `make all` builds no test.
     local tflags="--target=aarch64-thylacine -march=armv8-a -moutline-atomics"
-    local cflags="-O2 -fno-pie -nostdlibinc -D_GNU_SOURCE=1 -DU_HAVE_MMAP=0 -isystem $sysroot/include"
-    local cxxflags="-O2 -fno-pie -nostdlibinc -D_GNU_SOURCE=1 -DU_HAVE_MMAP=0 -isystem $sysroot/include/c++/v1 -isystem $sysroot/include"
+    local cflags="-O2 -fPIC -nostdlibinc -D_GNU_SOURCE=1 -DU_HAVE_MMAP=0 -isystem $sysroot/include"
+    local cxxflags="-O2 -fPIC -nostdlibinc -D_GNU_SOURCE=1 -DU_HAVE_MMAP=0 -isystem $sysroot/include/c++/v1 -isystem $sysroot/include"
     local cfgargs=( --host=aarch64-unknown-linux-musl --with-cross-build="$host"
           --disable-shared --enable-static --with-data-packaging=static --enable-tests
           --disable-samples --disable-extras --disable-icuio --disable-layoutex
@@ -7400,6 +7424,7 @@ build_icu() {
         || { echo "==> icu: CROSS build failed -- see $base/cross/{configure,build,install}.log" >&2; exit 1; }
     [[ -f "$stage/lib/libicuuc.a" && -f "$stage/include/unicode/uversion.h" ]] \
         || { echo "==> icu: install produced no libicuuc.a / headers under $stage" >&2; exit 1; }
+    require_pic icu "$stage"/lib/*.a
     printf '%s' "$want_stamp" > "$stamp"
     echo "    icu: $(du -sh "$stage/lib" | cut -f1) of static libs at $stage"
     ledger "icu $ICU_VER: BUILT (static, data packaged in libicudata.a)"
@@ -7462,7 +7487,8 @@ cmake_lib() {
             dep_sums="$dep_sums$(shasum -a 256 "$val" | awk '{print $1}') "
         fi
     done
-    local want_stamp="$sha | $patch_sums | ${extras[*]-} | $dep_sums| $*"
+    local -a common=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON )
+    local want_stamp="$sha | $patch_sums | ${extras[*]-} | $dep_sums| ${common[*]} | $*"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" \
           && ! "$sysroot/lib/libc.a" -nt "$stamp" && ! "$sysroot/lib/libc++.a" -nt "$stamp" \
@@ -7485,7 +7511,7 @@ cmake_lib() {
     done
     cmake -S "$src" -B "$bdir" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$toolchain" \
         -DLLVMFORK="$fork/build" -DHOSTLLVM="$LLVM_PREFIX" -DTHYLACINE_SYSROOT="$sysroot" \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$stage" "$@" \
+        "${common[@]}" -DCMAKE_INSTALL_PREFIX="$stage" "$@" \
         > "$base/configure.log" 2>&1 \
         || { echo "==> $name: cmake configure failed -- see $base/configure.log" >&2; tail -20 "$base/configure.log" >&2; exit 1; }
     ninja -C "$bdir" -j"$jobs" > "$base/build.log" 2>&1 \
@@ -7496,6 +7522,7 @@ cmake_lib() {
         || { echo "==> $name: install failed -- see $base/install.log" >&2; exit 1; }
     [[ -d "$stage/lib" && -d "$stage/include" ]] \
         || { echo "==> $name: the install left no lib/ and include/ under $stage" >&2; exit 1; }
+    require_pic "$name" "$stage"/lib/*.a
     printf '%s' "$want_stamp" > "$stamp"
     ledger "$name: BUILT (static, $(du -sh "$stage/lib" | cut -f1) of libs at $stage)"
 }
@@ -7701,6 +7728,7 @@ endian = 'little'
     fi
     [[ -d "$root/lib" && -d "$root/include" ]] \
         || { echo "==> $name: the install left no lib/ and include/ under $root" >&2; exit 1; }
+    require_pic "$name" "$root"/lib/*.a
     printf '%s' "$want_stamp" > "$stamp"
     ledger "$name: BUILT (static, meson $MESON_VER, $(du -sh "$root/lib" | cut -f1) of libs at $root)"
 }
@@ -7841,7 +7869,7 @@ build_sqlite() {
     local -a common=( --host=aarch64-unknown-linux-musl --disable-tcl --disable-readline --disable-shared --disable-rpath )
     local test_opts="-DSQLITE_MAX_MMAP_SIZE=0"
     local lib_opts="-DSQLITE_DEFAULT_LOCKING_MODE=1 -DSQLITE_MAX_MMAP_SIZE=0"
-    local cflags="-O2 -fno-pie" ldflags="-static"
+    local cflags="-O2 -fPIC" ldflags="-static"
     # Every input by content: the pin, the port's test, the compiler wrapper,
     # and the archives linked.
     local in_sums; in_sums="$(shasum -a 256 "$modes" "$cc" "$sysroot/lib/libc.a" "$sysroot/lib/libz.a" | awk '{print $1}' | tr '\n' ' ')"
@@ -7879,6 +7907,7 @@ build_sqlite() {
         || { echo "==> $name: the library did not build -- see $base/lib.log" >&2; tail -30 "$base/lib.log" >&2; exit 1; }
     [[ -f "$stage/lib/libsqlite3.a" && -f "$stage/include/sqlite3.h" && -f "$stage/lib/pkgconfig/sqlite3.pc" ]] \
         || { echo "==> $name: the install left no library, header or .pc under $stage" >&2; exit 1; }
+    require_pic "$name" "$stage/lib/libsqlite3.a"
     cmp -s "$base/build/sqlite3.c" "$base/lib/sqlite3.c" \
         || { echo "==> $name: the two build directories generated different sqlite3.c" >&2; exit 1; }
     local m from
@@ -7890,6 +7919,77 @@ build_sqlite() {
     done
     printf '%s' "$want_stamp" > "$stamp"
     ledger "$name $SQLITE_VER: BUILT (static, $(du -sh "$stage/lib" | cut -f1) of libs at $stage)"
+}
+
+# OpenSSL, for WebKit's curl (dec-2026-10-14-b3-port-policy), by upstream's own
+# Configure and Makefile. The port's patches are for what upstream does only on
+# the systems it knows: read the CPU's features from getauxval, and take the
+# seed from getrandom. Both are checked in the archive, where a build that lost
+# one would still work on this machine. The device paths are compiled in
+# (/etc/ssl, /usr/lib), so it installs under the stage with DESTDIR. The test
+# programs become one (tools/openssl-onebin.py).
+build_openssl() {
+    if sysroot_is_stale; then build_sysroot; fi
+    local name=openssl top="openssl-$OPENSSL_VER"
+    local sysroot="$BUILD_DIR/sysroot"
+    local base="$BUILD_DIR/pouch/$name"
+    local src="$base/src/$top" stage="$base/stage"
+    local file="$BUILD_DIR/cache/$OPENSSL_TARBALL"
+    local cc="$REPO_ROOT/tools/pouch-clang"
+    local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
+    local rec="$REPO_ROOT/usr/ports/openssl/tests" onebin="$REPO_ROOT/tools/openssl-onebin.py"
+    local jobs; jobs="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+    local -a patches=( "$REPO_ROOT/usr/ports/$name/patches"/*.patch )
+
+    [[ -x "$fork/build/bin/clang" ]] \
+        || { echo "==> $name: fork clang not found at $fork/build/bin/clang (build the LLVM fork)" >&2; exit 1; }
+    [[ -f "$file" ]] \
+        || { echo "==> $name: $file is absent -- run 'tools/forage.sh cache.$name'" >&2; exit 1; }
+    local have; have="$(shasum -a 256 "$file" | awk '{print $1}')"
+    [[ "$have" == "$OPENSSL_SHA256" ]] \
+        || { echo "==> $name: $OPENSSL_TARBALL sha256 mismatch (got $have, want $OPENSSL_SHA256)" >&2; exit 1; }
+
+    # Every input by content: the pin, the patches, the recording (it names the
+    # programs to link), the linking tool, the compiler wrapper, and libc.
+    local in_sums; in_sums="$(shasum -a 256 "${patches[@]}" "$rec/recording.json" "$onebin" "$cc" "$sysroot/lib/libc.a" | awk '{print $1}' | tr '\n' ' ')"
+    local want_stamp="$OPENSSL_SHA256 | $in_sums| ${OPENSSL_OPTIONS[*]}"
+    local stamp="$stage/.thylacine-config"
+    if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
+        ledger "$name: REUSED (cached + up-to-date)"
+        return 0
+    fi
+
+    echo "==> building $name $OPENSSL_VER (static, with upstream's test programs, -j$jobs)"
+    rm -rf "$base"; mkdir -p "$base/src" "$base/build"
+    tar -xf "$file" -C "$base/src"
+    [[ -f "$src/Configure" ]] \
+        || { echo "==> $name: unexpected tarball layout (no $top/Configure)" >&2; exit 1; }
+    local p
+    for p in "${patches[@]}"; do
+        apply_patch_exact "$src" "$p" "$name"
+    done
+    ( cd "$base/build" && env CC="$cc" AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" LDFLAGS=-static \
+        perl "../src/$top/Configure" "${OPENSSL_OPTIONS[@]}" --prefix=/usr --openssldir=/etc/ssl --libdir=lib ) \
+        > "$base/configure.log" 2>&1 \
+        || { echo "==> $name: Configure failed -- see $base/configure.log" >&2; tail -20 "$base/configure.log" >&2; exit 1; }
+    make -C "$base/build" -j"$jobs" build_libs > "$base/build.log" 2>&1 \
+        || { echo "==> $name: the libraries did not build -- see $base/build.log" >&2; tail -30 "$base/build.log" >&2; exit 1; }
+    make -C "$base/build" install_dev DESTDIR="$stage" > "$base/install.log" 2>&1 \
+        || { echo "==> $name: install failed -- see $base/install.log" >&2; tail -20 "$base/install.log" >&2; exit 1; }
+    local lib="$stage/usr/lib" fn
+    [[ -f "$lib/libcrypto.a" && -f "$lib/libssl.a" && -f "$stage/usr/include/openssl/ssl.h" ]] \
+        || { echo "==> $name: the install left no libraries or headers under $stage/usr" >&2; exit 1; }
+    require_pic "$name" "$lib/libcrypto.a" "$lib/libssl.a"
+    "$LLVM_PREFIX/bin/llvm-nm" "$lib/libcrypto.a" > "$base/symbols" 2>/dev/null
+    for fn in getauxval getrandom; do
+        grep -Eq "^ +U $fn\$" "$base/symbols" \
+            || { echo "==> $name: libcrypto.a does not call $fn: a patch of the port has no effect" >&2; exit 1; }
+    done
+    "$onebin" --build "$base/build" --recording "$rec" --cc "$cc" --lld "$LLD_PREFIX/bin/ld.lld" \
+        --objcopy "$LLVM_PREFIX/bin/llvm-objcopy" --jobs "$jobs" --log "$base/tests.log" \
+        || { echo "==> $name: the test programs did not link -- see $base/tests.log" >&2; exit 1; }
+    printf '%s' "$want_stamp" > "$stamp"
+    ledger "$name $OPENSSL_VER: BUILT (static, $(du -sh "$lib" | cut -f1) of libs at $lib)"
 }
 
 build_lib_tests() {
@@ -7959,6 +8059,7 @@ lib_tests_muster() {
     build_libxml2
     build_fontconfig        # FreeType, HarfBuzz and FreeType's first pass first
     build_sqlite
+    build_openssl
     local meson; meson="$(meson_tool)" || exit 1
     local out="$BUILD_DIR/pouch/lib-tests"
     local stage="$out/stage"
@@ -7973,12 +8074,16 @@ lib_tests_muster() {
     # checked before it is trusted.
     python3 "$REPO_ROOT/tools/test-libtests-manifest.py" > /dev/null \
         || { echo "==> lib tests: tools/test-libtests-manifest.py failed" >&2; exit 1; }
+    LLVM_PREFIX="$LLVM_PREFIX" LLD_PREFIX="$LLD_PREFIX" python3 "$REPO_ROOT/tools/test-check-pic-archives.py" > /dev/null \
+        || { echo "==> lib tests: tools/test-check-pic-archives.py failed" >&2; exit 1; }
     python3 "$REPO_ROOT/tools/test-sqlite-testlist.py" > /dev/null \
         || { echo "==> lib tests: tools/test-sqlite-testlist.py failed" >&2; exit 1; }
+    python3 "$REPO_ROOT/tools/test-openssl-testlist.py" > /dev/null \
+        || { echo "==> lib tests: tools/test-openssl-testlist.py failed" >&2; exit 1; }
     local lib lbase top dev json kind host devp d
     local -a extra skips
     : > "$out/writable"
-    for lib in libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite; do
+    for lib in libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl; do
         lbase="$BUILD_DIR/pouch/$lib"
         top="$(basename "$(find "$lbase/src" -mindepth 1 -maxdepth 1 -type d)")"
         dev="/var/lib_tests/$lib"
@@ -8025,13 +8130,20 @@ lib_tests_muster() {
             for d in crash01 multiwrite01; do
                 skips+=( --not-run "mptest-$d-wal=several processes in WAL mode need a shared mapping of the -shm file, which this system has not (dec-2026-10-14-b3-sqlite-9p-locks)" )
             done
+        elif [[ "$lib" == openssl ]]; then
+            json="$out/$lib.steps.json"
+            python3 "$REPO_ROOT/tools/openssl-testlist.py" steps --recording "$REPO_ROOT/usr/ports/openssl/tests" \
+                --src "$lbase/src/$top" --build "$lbase/build" --pin "$OPENSSL_VER:$OPENSSL_SHA256" \
+                --options "${OPENSSL_OPTIONS[*]}" --out "$json" > "$out/$lib.list.log" 2>&1 \
+                || { cat "$out/$lib.list.log" >&2; echo "==> lib tests: $lib's recorded tests cannot be used" >&2; exit 1; }
+            extra=( --steps "$json" --map "$REPO_ROOT/usr/ports/openssl/tests/data=$dev/data" )
         else
             ( cd "$lbase/build" && ctest --show-only=json-v1 ) > "$json" \
                 || { echo "==> lib tests: ctest could not list $lib's tests" >&2; exit 1; }
         fi
         # The build and source trees map side by side, so a path one test
         # names relative to its directory resolves the same on the device.
-        [[ "${extra[0]:-}" == --meson ]] || extra=( --json "$json" ${extra[@]+"${extra[@]}"} )
+        [[ "${extra[0]:-}" == --meson || "${extra[0]:-}" == --steps ]] || extra=( --json "$json" ${extra[@]+"${extra[@]}"} )
         python3 "$REPO_ROOT/tools/libtests-manifest.py" --lib "$lib" \
             --map "$lbase/build=$dev/build" --map "$lbase/src=$dev/src" \
             --logs "/tmp/muster-$lib" ${extra[@]+"${extra[@]}"} ${skips[@]+"${skips[@]}"} \
@@ -8043,6 +8155,7 @@ lib_tests_muster() {
                 exe)  "$LLVM_PREFIX/bin/llvm-strip" -o "$stage$devp" "$host" \
                           || { echo "==> lib tests: llvm-strip $host failed" >&2; exit 1; } ;;
                 file) cp "$host" "$stage$devp" ;;
+                link) ln -s "$host" "$stage$devp" ;;
                 # A tar pipe merges: `cp -R dir existing-dir` would nest.
                 tree) mkdir -p "$stage$devp"
                       ( cd "$host" && tar -cf - . ) | ( cd "$stage$devp" && tar -xf - ) \
@@ -8098,7 +8211,7 @@ lib_tests_muster() {
         fi
         grep -c '^test ' "$lt/$lib.manifest" > "$out/$lib.count"
     done
-    ledger "lib tests: muster lists STAGED (libpng $(cat "$out/libpng.count"), libjpeg-turbo $(cat "$out/libjpeg-turbo.count"), libwebp $(cat "$out/libwebp.count"), libxml2 $(cat "$out/libxml2.count"), freetype $(cat "$out/freetype.count"), harfbuzz $(cat "$out/harfbuzz.count"), fontconfig $(cat "$out/fontconfig.count"), sqlite $(cat "$out/sqlite.count") tests)"
+    ledger "lib tests: muster lists STAGED (libpng $(cat "$out/libpng.count"), libjpeg-turbo $(cat "$out/libjpeg-turbo.count"), libwebp $(cat "$out/libwebp.count"), libxml2 $(cat "$out/libxml2.count"), freetype $(cat "$out/freetype.count"), harfbuzz $(cat "$out/harfbuzz.count"), fontconfig $(cat "$out/fontconfig.count"), sqlite $(cat "$out/sqlite.count"), openssl $(cat "$out/openssl.count") tests)"
     stage_font_runtime
 }
 
@@ -9182,6 +9295,7 @@ case "$target" in
     libxml2)     build_libxml2     ;;
     fonts)       build_fontconfig  ;;
     sqlite)      build_sqlite      ;;
+    openssl)     build_openssl     ;;
     jsc)         build_jsc         ;;
     quake-host)  build_quake_host  ;;
     clade)       build_clade       ;;
@@ -9207,7 +9321,7 @@ case "$target" in
     clean)       clean             ;;
     *)
         echo "Unknown target: $target" >&2
-        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, jsc, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
+        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, openssl, jsc, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
         exit 1
         ;;
 esac
