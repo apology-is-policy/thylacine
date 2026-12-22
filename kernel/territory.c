@@ -1749,17 +1749,11 @@ void territory_drop_root(struct Territory *territory) {
     struct Spoor *old = territory->root_spoor;
     territory->root_spoor = NULL;
     shed_unmarked_locked(territory, mvisit_next(territory), &shed);     // nothing is marked
-    __atomic_fetch_or(&territory->flags, TERRITORY_NO_CODE, __ATOMIC_RELEASE);
     spin_unlock(&territory->ns_lock);
 
     mount_dead_release(&shed);
     if (old) spoor_clunk(old);
     (void)territory_setdot(territory, "/");         // stores nothing, so it cannot fail
-}
-
-bool territory_no_code(const struct Territory *territory) {
-    return territory &&
-           (__atomic_load_n(&territory->flags, __ATOMIC_ACQUIRE) & TERRITORY_NO_CODE) != 0;
 }
 
 // =============================================================================

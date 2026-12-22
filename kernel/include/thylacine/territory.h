@@ -217,10 +217,6 @@ struct PgrpMhead;
 // territory_clone under ns_lock next to root_spoor; KP_ZERO at alloc declares
 // nothing (fail-safe native). Ungated for I-43's reason: shape, never authority.
 #define TERRITORY_ROOT_PHENO_LINUX 0x1u
-// Set by territory_drop_root and never cleared: no file becomes code for a holder of
-// this namespace (exec_map_vouched). What vouches for a file is a mount, and one that a
-// Proc without a root makes for itself later vouches for nothing.
-#define TERRITORY_NO_CODE          0x2u
 
 struct Territory {
     u64                  magic;      // PGRP_MAGIC
@@ -598,10 +594,9 @@ void territory_declare_linux(struct Territory *territory);
 //   -1   source is NULL.
 int territory_chroot(struct Territory *territory, struct Spoor *source);
 
-// territory_drop_root: no root, no mount, "/" as the cwd, and TERRITORY_NO_CODE. For the
-// spawn thunk, on the child's own clone, before EL0. May sleep.
+// territory_drop_root: no root, no mount, "/" as the cwd. For proc_confine, on the
+// child's own clone. May sleep.
 void territory_drop_root(struct Territory *territory);
-bool territory_no_code(const struct Territory *territory);
 
 // =============================================================================
 // Pivot root (long-running-Proc root swap) — P6-pouch-stratumd-boot 16c.

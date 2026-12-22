@@ -262,6 +262,10 @@ void sys_exit_group_for_test(u64 status) {
 // 4096 cap already equals SYS_RW_STACK -- naming the constant makes the
 // buffer and the cap the same fact instead of two that agree today.
 static s64 sys_puts_handler(u64 buf_va, u64 len) {
+    // It needs no name, so nothing else stands between a confined Proc and the terminal
+    // that a password is typed at.
+    struct Thread *t = current_thread();
+    if (!t || proc_confined(t->proc)) return -(s64)T_E_ACCES;
     if (len == 0)            return 0;
     if (len > SYS_RW_STACK)  return -1;
     if (buf_va == 0)         return -1;
@@ -7442,8 +7446,9 @@ static bool exec_map_vouched(struct Proc *p, const struct Spoor *sp) {
     // installed, and no MNOEXEC flag can ever cover them. An environment
     // variable is not code; nor is a /proc field, a /srv endpoint or a console.
     if (!sp->dev->may_back_exec) return false;
-    // A Proc born without a root runs the program it was given and no other code.
-    if (territory_no_code(p->territory)) return false;
+    // A confined Proc runs the program it was given and no other code. What vouches for
+    // a file is a mount, and it has none but those it makes for itself.
+    if (proc_confined(p)) return false;
     // THE REFINEMENT. Among Devs that may, a specific mount can still be marked
     // MNOEXEC by whoever composed the namespace.
     return !mount_noexec_covers(p->territory, sp->dc, sp->devno);
@@ -10351,8 +10356,8 @@ int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name, size_t name_le
 
     const struct handle_endowment files =
         spawn_files(p, fds, fd_count, p->principal_id, p->page_budget);
-    int pid = rfork_spawn_under(RFPROC, sys_spawn_with_fds_thunk, sa, CAP_NONE, false, NULL,
-                                &files);
+    const struct proc_birth birth = { .files = &files };
+    int pid = rfork_spawn_under(RFPROC, sys_spawn_with_fds_thunk, sa, CAP_NONE, &birth);
     if (pid < 0) {
         kfree(sa);
         spoor_clunk(exe);
@@ -10498,8 +10503,8 @@ static int sys_spawn_full_with_perms_for_proc(struct Proc *p,
 
     const struct handle_endowment files =
         spawn_files(p, fds, fd_count, p->principal_id, p->page_budget);
-    int pid = rfork_spawn_under(RFPROC, sys_spawn_with_fds_thunk, sa, cap_mask, false, NULL,
-                                &files);
+    const struct proc_birth birth = { .files = &files };
+    int pid = rfork_spawn_under(RFPROC, sys_spawn_with_fds_thunk, sa, cap_mask, &birth);
     if (pid < 0) {
         kfree(sa);
         spoor_clunk(exe);
@@ -10957,10 +10962,6 @@ struct spawn_full_argv_args {
     // and owned by the child once rfork succeeds: the thunk installs it before
     // anything else. NULL: the child keeps rfork's copy of the spawner's.
     struct Env    *env;
-    // The SPAWN_EXT_ROOT tail: the child's root, a reference of the child's own, or NULL
-    // for none.
-    bool           root_set;
-    struct Spoor  *root;
 };
 
 // The tail admits only environments exec can project onto a new image's stack.
@@ -11020,15 +11021,6 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     // Only an allocation can fail here, and it is handled below, with the
     // thunk's other pre-EL0 failures.
     bool cwd_ok = !sa->cwd_set || territory_setdot(p->territory, sa->cwd) == 0;
-    // The root tail, before anything here is resolved in the child's namespace. The
-    // inherited cwd is a name in the spawner's tree and means nothing in another.
-    if (sa->root_set && sa->root) {
-        (void)territory_chroot(p->territory, sa->root);     // refuses only NULL
-        (void)territory_setdot(p->territory, "/");
-        spoor_clunk(sa->root);
-    } else if (sa->root_set) {
-        territory_drop_root(p->territory);
-    }
     kfree(sa);
     if (!cwd_ok) {
         spoor_clunk(exe);
@@ -11297,19 +11289,17 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         sa->cwd_set = true;
     }
     sa->env = env;
-    sa->root_set = root_set;
-    sa->root     = root;
-    if (root) spoor_ref(root);
 
     // A named environment: the child is born with none (RFCENVG), never with a
     // copy of the spawner's, and the thunk adopts `env` as its group.
     unsigned rf = RFPROC | (env ? (unsigned)RFCENVG : 0u);
     const struct handle_endowment files = spawn_files(
         p, fds, fd_count, id && id->set ? id->principal_id : p->principal_id, eff_budget);
-    int pid = rfork_spawn_under(rf, sys_spawn_full_argv_thunk, sa, cap_mask, held, account,
-                                &files);
+    const struct proc_birth birth = {
+        .files = &files, .account = account, .held = held, .root_set = root_set, .root = root,
+    };
+    int pid = rfork_spawn_under(rf, sys_spawn_full_argv_thunk, sa, cap_mask, &birth);
     if (pid < 0) {
-        if (root) spoor_clunk(root);
         kfree(sa);
         if (argv_data_copy) kfree(argv_data_copy);
         spoor_clunk(exe);
@@ -12465,7 +12455,7 @@ static s64 sys_rfork_core(struct exception_context *ctx, unsigned flags,
     int pid = (p && p->phenotype == PHENO_LINUX)
                   ? rfork_forked_with_caps(flags, &fc, CAP_ALL | CAP_ELEVATION_ONLY)
                   : rfork_forked(flags, &fc);
-    if (pid < 0) return -(s64)T_E_AGAIN;
+    if (pid < 0) return pid == -1 ? -(s64)T_E_AGAIN : (s64)pid;
 
     // Only the PARENT reaches here. The child never returns from this call at
     // all: it is a separate Thread whose first switch-in lands in

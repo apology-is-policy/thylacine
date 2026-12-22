@@ -1415,6 +1415,12 @@ bool proc_may_create_srv_registry(const struct Proc *p);
 // explicitly, because proc_flags otherwise never do. Bit 25: SEAT_CLIENT took 24
 // first, and PROC_FLAGS_ALL's disjointness assert caught the join.
 #define PROC_FLAG_NOTE_TABLE         (1u << 25)
+// Born without a root (SPAWN_ROOT_NONE; docs/BROWSER-IPC-DESIGN.md section 10). Such a Proc
+// runs no code from a file (exec_map_vouched), makes no child (rfork_internal), prints
+// nothing on the system console (SYS_PUTS) and is killed when its parent ends
+// (proc_launcher_rule_locked). Set only by proc_confine, before the Proc is published, and
+// never cleared: a root that it takes later from a directory it holds changes nothing here.
+#define PROC_FLAG_CONFINED           (1u << 26)
 
 // ARCH 8.8.2 (vote 35): a death a terminate latch began is committed. Set once,
 // by the compare-and-swap in thread_die_pending that also leaves armed only the
@@ -2009,15 +2015,28 @@ int rfork_forked_with_caps(unsigned flags, const struct fork_context *fc,
 int rfork_with_caps(unsigned flags, void (*entry)(void *), void *arg,
                     caps_t caps_mask);
 
-// A spawn's fork: rfork_with_caps(flags, ...), with the child born holding `files`
-// (NULL: none), under `account` (NULL: the parent's; the caller holds a reference across
-// the call) and, when `held` (SPAWN_DEBUG_HELD, DEBUG-FS-DESIGN 5f), published already
-// marked BIRTH_HOLD_UNBORN. `flags` is RFPROC, or RFPROC|RFCENVG. Same return contract as
-// rfork_with_caps, and handle_table_endow's errno when it refuses the files.
 struct handle_endowment;
+// What a spawn gives its child before anybody can reach it, so that no moment exists in
+// which the child is visible without it. All zeros: what rfork_with_caps gives.
+struct proc_birth {
+    const struct handle_endowment *files;   // NULL: none
+    struct MemoryAccount *account;          // NULL: the parent's; the caller holds a reference
+    bool          held;                     // SPAWN_DEBUG_HELD: marked BIRTH_HOLD_UNBORN
+    bool          root_set;                 // it does not keep the parent's root and mounts:
+    struct Spoor *root;                     // it has this one (the caller's reference), or,
+                                            // when NULL, none, and is confined (proc_confine)
+};
+
+// A spawn's fork: rfork_with_caps(flags, ...), with the child born as `birth` says. `flags`
+// is RFPROC, or RFPROC|RFCENVG. Same return contract as rfork_with_caps, and
+// handle_table_endow's errno when it refuses the files. May sleep.
 int rfork_spawn_under(unsigned flags, void (*entry)(void *), void *arg,
-                      caps_t caps_mask, bool held, struct MemoryAccount *account,
-                      const struct handle_endowment *files);
+                      caps_t caps_mask, const struct proc_birth *birth);
+
+// Confine `p`, for good: no root and no mounts (territory_drop_root), and
+// PROC_FLAG_CONFINED. For a Proc nobody else can reach yet. May sleep.
+void proc_confine(struct Proc *p);
+bool proc_confined(const struct Proc *p);
 
 #ifdef KERNEL_TESTS
 // rfork_spawn_under with `held` true and the parent's account.
@@ -2377,9 +2396,9 @@ void proc_debug_resume(struct Proc *p);
 // proc_birth_hold_mark_parked_locked: the birth park's arrival -- UNBORN to
 // PARKED, then the same wake. A no-op unless UNBORN.
 //
-// proc_birth_hold_orphan_rule_locked: `p` is dying; terminate every ALIVE child
-// whose hold is still set ("launcher exited"). Run by proc_become_zombie_locked
-// before the reparent consumes the children list.
+// proc_launcher_rule_locked: `p` is dying; terminate every ALIVE child whose hold is
+// still set, and every confined one ("launcher exited"). Run by
+// proc_become_zombie_locked before the reparent consumes the children list.
 void proc_birth_hold_convert_locked(struct Proc *p);
 void proc_birth_hold_release_locked(struct Proc *p);
 #ifdef KERNEL_TESTS

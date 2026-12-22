@@ -1135,6 +1135,8 @@ void test_spawn_root_a_directory(void);
 void test_spawn_root_none(void);
 void test_spawn_root_no_path_resolves(void);
 void test_spawn_root_no_code(void);
+void test_spawn_root_ends_with_its_parent(void);
+void test_spawn_root_confined_from_birth(void);
 void test_spawn_root_the_tail(void);
 void test_spawn_root_an_open_directory(void);
 void test_spawn_root_a_service_file_stays(void);

@@ -4425,6 +4425,8 @@ struct test_case g_tests[] = {
     { "spawn_root.none",                       test_spawn_root_none,                       false, NULL },
     { "spawn_root.no_path_resolves",           test_spawn_root_no_path_resolves,           false, NULL },
     { "spawn_root.no_code",                    test_spawn_root_no_code,                    false, NULL },
+    { "spawn_root.ends_with_its_parent",       test_spawn_root_ends_with_its_parent,       false, NULL },
+    { "spawn_root.confined_from_birth",        test_spawn_root_confined_from_birth,        false, NULL },
     { "spawn_root.the_tail",                   test_spawn_root_the_tail,                   false, NULL },
     { "spawn_root.an_open_directory",          test_spawn_root_an_open_directory,          false, NULL },
     { "spawn_root.a_service_file_stays",       test_spawn_root_a_service_file_stays,       false, NULL },
