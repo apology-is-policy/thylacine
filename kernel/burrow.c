@@ -1608,9 +1608,9 @@ static int burrow_unmap_reporting_in(struct AddrSpace *as, u64 vaddr, size_t len
     // of the 16b-gamma-mount-bind AEGIS-256 / mallocng heap
     // corruption.
     //
-    // mmu_uninstall_user_range walks per-page; for each, it walks
-    // L0..L3, clears the leaf PTE, and issues tlbi vaae1is + dsb
-    // ish + isb. Returns 0 even if some pages were never faulted
+    // mmu_uninstall_user_range clears the leaf PTEs table by table, and
+    // for each table issues a tlbi vaae1is per leaf and one dsb ish +
+    // isb. Returns 0 even if some pages were never faulted
     // in (PTE absent at L3, or any of L1/L2/L3 sub-tables absent
     // -- the dual-refcount lifecycle is still safe because
     // burrow_release_mapping in vma_free runs regardless of how
@@ -2029,9 +2029,12 @@ void *burrow_waterhole_kva(struct Burrow *v, size_t slot) {
     return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
 }
 
+// Leaves installed between two waits for the other CPUs (mmu_install_user_run).
+#define WATERHOLE_RUN 128u
+
 // All of it under one hold of as->lock. The hold is as long as the mapping is, but so
-// is the one that unmaps it, leaf by leaf; dropping the lock between pieces would
-// shorten only this half, and let a peer thread unmap a range still being built.
+// is the one that unmaps it; dropping the lock between pieces would shorten only this
+// half, and let a peer thread unmap a range still being built.
 int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
                          size_t length, u32 prot, u64 offset) {
     if (!p || !p->as || !v || v->magic != VMO_MAGIC || v->type != BURROW_TYPE_WATERHOLE)
@@ -2058,11 +2061,19 @@ int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
     }
     vma->flags |= VMA_FLAG_SHARED_IN;
 
-    for (u64 done = 0; done < length; done += PAGE_SIZE) {
-        void *kva = burrow_waterhole_kva(v, (size_t)((offset + done) / PAGE_SIZE));
-        if (!kva) extinction("burrow_map_waterhole: a waterhole with a page missing");
-        if (mmu_install_user_pte_attr(as, exempt, vaddr + done, kva_to_pa(kva), prot,
-                                      MAIR_IDX_NORMAL_WB) != 0) {
+    paddr_t pa[WATERHOLE_RUN];
+    for (u64 done = 0, step = 0; done < length; done += step) {
+        u32 n = 0;
+        spin_lock(&v->lock);
+        for (; n < WATERHOLE_RUN && done + (u64)n * PAGE_SIZE < length; n++) {
+            struct page *pg = pagemap_get(&v->pm, (size_t)((offset + done) / PAGE_SIZE) + n);
+            if (!pg) extinction("burrow_map_waterhole: a waterhole with a page missing");
+            pa[n] = page_to_pa(pg);
+        }
+        spin_unlock(&v->lock);
+        step = (u64)n * PAGE_SIZE;
+        if (mmu_install_user_run(as, exempt, vaddr + done, pa, n, prot,
+                                 MAIR_IDX_NORMAL_WB) != 0) {
             // The leaves so far, their tables, the count and the VMA go together.
             if (burrow_unmap_in(as, vaddr, length) != 0)
                 extinction("burrow_map_waterhole: a half-built mapping would not go");

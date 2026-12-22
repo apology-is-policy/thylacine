@@ -132,6 +132,18 @@ _Static_assert(sizeof(struct Vma) == 64,
 _Static_assert(__builtin_offsetof(struct Vma, magic) == 0,
                "magic must be at offset 0 for SLUB freelist clobber defense");
 
+// The descriptor of a mapping whose Burrow names its futexes (Burrow.futex_id): the
+// same, with a second pair of links, which join a space's few such mappings so that a
+// futex call searches those and not the whole space. vma_alloc chooses by the Burrow,
+// so a Vma of such a Burrow is always one of these; every other mapping keeps to one
+// cache line. The links are part of the descriptor because a mapping can be cut in two
+// where nothing may fail.
+struct KeyedVma {
+    struct Vma       v;
+    struct KeyedVma *knext;
+    struct KeyedVma *kprev;
+};
+
 // What `v` was counted for against its space's shared-in limit, and so what its
 // teardown gives back: 0 unless VMA_FLAG_SHARED_IN. The mapping's length, but a
 // waterhole whole, whatever part of it is mapped.
@@ -381,12 +393,22 @@ void        vma_remove_in(struct AddrSpace *as, struct Vma *v);
 // none), counted only on the owner thread, so no other Proc's insert moves it.
 extern u64            g_vma_insert_steps_for_test;
 extern struct Thread *g_vma_insert_steps_owner_for_test;
+// The same owner's steps in vma_lookup_in and vma_keyed_at_in.
+extern u64            g_vma_lookup_steps_for_test;
 // True iff v sits in as's list, by its links and the head -- for a Vma in as's
 // list or in none; one interior to another space's list reads linked.
 // vma_remove_in extincts on a Vma for which this is false. Caller holds as->lock.
 bool        vma_linked_in(const struct AddrSpace *as, const struct Vma *v);
 #endif // KERNEL_TESTS
 struct Vma *vma_lookup_in(struct AddrSpace *as, u64 vaddr);
+
+// The mapping at `vaddr` if it is one whose Burrow names its futexes, else NULL. It
+// looks at such mappings alone. Caller holds as->lock.
+struct Vma *vma_keyed_at_in(struct AddrSpace *as, u64 vaddr);
+#ifdef KERNEL_TESTS
+// The mappings in that list, or ~0 when they are not those the space maps.
+u32 vma_keyed_count_for_test(struct AddrSpace *as);
+#endif
 
 // #199: lowest-addressed VMA overlapping [lo, hi), or NULL. Caller holds
 // as->lock. The point probe (vma_lookup) is blind to a VMA lying strictly

@@ -15,13 +15,16 @@
 #include <thylacine/handle.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
 #include <thylacine/waterhole.h>
 
 #include "../../arch/arm64/mmu.h"
+#include "../../arch/arm64/uaccess.h"
 
 #define WH_R   BURROW_PROT_READ
 #define WH_RW  (BURROW_PROT_READ | BURROW_PROT_WRITE)
@@ -78,7 +81,7 @@ static struct wh_books wh_read(struct Proc *p) {
         .spoors  = spoor_total_allocated() - spoor_total_freed(),
         .held    = handle_held_pages(p),
         .shared  = p->as->shared_map_pages,
-        .keyed   = p->as->keyed_maps,
+        .keyed   = vma_keyed_count_for_test(p->as),
         .vmas    = p->as->vma_count,
         .pages   = p->as->page_count,
         .tables  = p->as->pgtable_pages,
@@ -279,7 +282,7 @@ void test_waterhole_map_installs_every_page(void) {
     struct wh_books was = wh_read(p);
     s64  w   = wh_map(p, (hidx_t)h, 0, (u64)n * PAGE_SIZE - 5, WH_RW);
     bool all = w > 0 && wh_leaves(p->as, (u64)w, n, true);
-    bool cnt = p->as->shared_map_pages == n && p->as->keyed_maps == 1u;
+    bool cnt = p->as->shared_map_pages == n && vma_keyed_count_for_test(p->as) == 1u;
     bool own = p->as->page_count - p->as->pgtable_pages == was.pages - was.tables;
     s64  r   = wh_map(p, (hidx_t)h, 0, (u64)n * PAGE_SIZE, WH_R);
     bool ror = r > 0 && wh_leaves(p->as, (u64)r, n, false) &&
@@ -385,6 +388,103 @@ void test_waterhole_map_words(void) {
     TEST_ASSERT(last > 0 && lastl, "control: the last page, for one byte of it");
 }
 
+// Another mapping where one just was: every CPU that read the old one reads the new.
+// The two readers stay in the Proc, so nothing but the unmap's own invalidate can
+// have dropped what they hold; the old memory is still there to be read by mistake.
+#define WS_READERS 2u
+#define WS_PAGES   192u
+static u64           g_ws_va;
+static volatile u32  g_ws_phase, g_ws_ticket;
+static volatile u32  g_ws_done[WS_READERS], g_ws_bad[WS_READERS][2];
+static volatile bool g_ws_exited[WS_READERS];
+
+static void ws_reader(void) {
+    u32 me = __atomic_fetch_add(&g_ws_ticket, 1u, __ATOMIC_ACQ_REL);
+    for (u32 phase = 1; phase <= 2; phase++) {
+        while (__atomic_load_n(&g_ws_phase, __ATOMIC_ACQUIRE) < phase) sched();
+        u32 bad = 0;
+        for (u32 i = 0; i < WS_PAGES; i++) {
+            u32 w = 0;
+            if (uaccess_load_u32(g_ws_va + (u64)i * PAGE_SIZE, &w) != 0 || w != (phase << 16 | i))
+                bad++;
+        }
+        g_ws_bad[me][phase - 1] = bad;
+        __atomic_store_n(&g_ws_done[me], phase, __ATOMIC_RELEASE);
+    }
+    test_thread_park_terminal(&g_ws_exited[me]);
+}
+static bool ws_phase(u32 phase, u32 readers) {
+    __atomic_store_n(&g_ws_phase, phase, __ATOMIC_RELEASE);
+    bool all = true;
+    for (u32 i = 0; i < readers; i++) {
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_ws_done[i], __ATOMIC_ACQUIRE) >= phase);
+        all = __atomic_load_n(&g_ws_done[i], __ATOMIC_ACQUIRE) >= phase && all;
+    }
+    return all;
+}
+
+void test_waterhole_no_stale_page(void) {
+    struct Proc *p = wh_proc(2000);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const u64 len = (u64)WS_PAGES * PAGE_SIZE;
+    s64  h[2];
+    bool ok = true;
+    for (u32 f = 0; f < 2; f++) {
+        h[f] = sys_waterhole_for_proc(p, len, 0);
+        for (u32 i = 0; i < WS_PAGES; i++) {
+            u32 w = (f + 1u) << 16 | i;
+            ok = sys_pwrite_for_proc(p, (hidx_t)h[f], (const u8 *)&w, 4, (s64)i * PAGE_SIZE) == 4 && ok;
+        }
+    }
+    s64  a = wh_map(p, (hidx_t)h[0], 0, len, WH_R);
+    g_ws_va = (u64)a;
+    g_ws_phase = g_ws_ticket = 0;
+    u32  readers = 0;
+    for (u32 i = 0; i < WS_READERS; i++) {
+        g_ws_done[i] = 0; g_ws_exited[i] = false;
+        g_ws_bad[i][0] = g_ws_bad[i][1] = ~0u;
+        struct Thread *t = ok && a > 0 ? thread_create(p, ws_reader) : NULL;
+        if (t) { readers++; ready(t); }
+    }
+    bool one = ws_phase(1, readers);
+    s64  un  = a > 0 ? sys_burrow_detach_for_proc(p, (u64)a, len) : -1;
+    s64  b   = wh_map(p, (hidx_t)h[1], 0, len, WH_R);
+    bool two = ws_phase(2, readers);
+    for (u32 i = 0; i < readers; i++) test_thread_join_last(p, &g_ws_exited[i]);
+    bool gone = test_proc_threads_freed(p);
+    if (gone) wh_drop(p);
+
+    TEST_ASSERT(ok && a > 0 && readers == WS_READERS, "fixture: two waterholes, two readers");
+    TEST_ASSERT(un == 0 && b == a, "the second is mapped where the first was");
+    TEST_ASSERT(one && two && gone, "both readers read twice and left");
+    TEST_ASSERT(g_ws_bad[0][0] == 0 && g_ws_bad[1][0] == 0, "control: first the first one's pages");
+    TEST_EXPECT_EQ(g_ws_bad[0][1] + g_ws_bad[1][1], 0u, "then only the second one's");
+}
+
+// Both ways a mapping waits for the other CPUs once for many leaves.
+void test_waterhole_map_waits_by_the_run(void) {
+    struct Proc *p = wh_proc(2000);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const u32 n = 1024;
+    s64  h  = sys_waterhole_for_proc(p, (u64)n * PAGE_SIZE, 0);
+    g_user_tlbi_owner_for_test = current_thread();
+    u64  w0 = g_user_tlbi_waits_for_test;
+    s64  va = wh_map(p, (hidx_t)h, 0, (u64)n * PAGE_SIZE, WH_RW);
+    u64  w1 = g_user_tlbi_waits_for_test;
+    bool in = va > 0 && wh_leaves(p->as, (u64)va, n, true);
+    s64  un = va > 0 ? sys_burrow_detach_for_proc(p, (u64)va, (u64)n * PAGE_SIZE) : -1;
+    u64  w2 = g_user_tlbi_waits_for_test;
+    g_user_tlbi_owner_for_test = NULL;
+    bool out = va > 0 && wh_no_leaf(p->as, (u64)va, n);
+    wh_drop(p);
+
+    TEST_ASSERT(h >= 0 && in && un == 0 && out, "1024 pages mapped and unmapped");
+    // Eight runs of 128 and a table's edge in two of them; then three tables cleared
+    // and at most six tables given back.
+    TEST_ASSERT(w1 - w0 >= 8u && w1 - w0 <= 10u, "a map waits once a run");
+    TEST_ASSERT(w2 - w1 >= 4u && w2 - w1 <= 9u, "an unmap once a table, and once for each it frees");
+}
+
 // A part of a waterhole keeps all of it alive, so it counts as all of it, and goes whole.
 void test_waterhole_part_counts_the_whole(void) {
     struct Proc *p = wh_proc(100);
@@ -396,12 +496,12 @@ void test_waterhole_part_counts_the_whole(void) {
     u32  one  = p->as->shared_map_pages, seen = 0;
     long rd   = a > 0 ? mmu_cross_proc_read(p->as->pgtable_root, (u64)a, &seen, 4) : 0;
     s64  b    = wh_map(p, (hidx_t)h, 0, PAGE_SIZE, WH_R);
-    u32  two  = p->as->shared_map_pages, keyed = p->as->keyed_maps;
+    u32  two  = p->as->shared_map_pages, keyed = vma_keyed_count_for_test(p->as);
     s64  half = a > 0 ? sys_burrow_detach_for_proc(p, (u64)a, PAGE_SIZE) : 0;
     s64  hal2 = a > 0 ? sys_munmap_range_for_proc(p, (u64)a + PAGE_SIZE, PAGE_SIZE) : 0;
     bool kept = a > 0 && wh_leaves(p->as, (u64)a, 2, true) && p->as->shared_map_pages == two;
     s64  ua   = a > 0 ? sys_munmap_range_for_proc(p, (u64)a, 2ull * PAGE_SIZE) : -1;
-    u32  left = p->as->shared_map_pages, kleft = p->as->keyed_maps;
+    u32  left = p->as->shared_map_pages, kleft = vma_keyed_count_for_test(p->as);
     wh_drop(p);
 
     TEST_ASSERT(h >= 0 && a > 0 && b > 0, "two parts mapped");

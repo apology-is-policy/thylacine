@@ -177,7 +177,8 @@ static void addrspace_lifetime_put(struct AddrSpace *as) {
     // Final descriptor lifetime reference. Ordinary mappings were drained by
     // the final owner in addrspace_destroy; kernel pins do not extend mapping
     // ownership. Only local page-table storage remains to destroy here.
-    if (as->vmas) extinction("AddrSpace final lifetime drop before mapping drain");
+    if (as->vmas || as->keyed)
+        extinction("AddrSpace final lifetime drop before mapping drain");
     if (as->private_rings) extinction("AddrSpace final lifetime drop with private rings");
 
     // B-1a': nothing returns to the pool here. The pool is physical -- every

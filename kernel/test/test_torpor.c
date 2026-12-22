@@ -1088,6 +1088,87 @@ void test_torpor_key_across_a_fork(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
 }
 
+// A shared mapping cut in two: each part still names the memory and its own offset in
+// it. The other space keeps all of it.
+void test_torpor_key_after_a_cut(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct Proc *p = proc_alloc(), *q = proc_alloc();
+    s64  sva = (p && q) ? sys_mmap_anon_core(p, 3ull * PAGE_SIZE, VMA_PROT_RW, VMA_PROT_RW, true) : -1;
+    struct AddrSpace *kid = sva > 0 ? addrspace_clone(p->as, false) : NULL;
+    struct AddrSpace *qown = q ? q->as : NULL;
+    if (kid) q->as = kid;
+    s64  cut   = kid ? sys_munmap_range_for_proc(p, (u64)sva + PAGE_SIZE, PAGE_SIZE) : -1;
+    u32  parts = kid ? vma_keyed_count_for_test(p->as) : 0;
+    u32  whole = kid ? vma_keyed_count_for_test(q->as) : 0;
+
+    u64  head = (u64)sva + 4u, tail = (u64)sva + 2u * PAGE_SIZE + 4u;
+    tq_reset(head, 60ll * 1000000ll);
+    bool started = cut == 0 && tq_start(p, 0);
+    g_tq_va = tail;
+    started = started && tq_start(p, 1);
+    s64  mid   = started ? sys_torpor_wake_for_proc(q, (u64)sva + PAGE_SIZE + 4u, 2) : -1;
+    s64  last  = started ? sys_torpor_wake_for_proc(q, tail, 2) : -1;
+    bool one   = started && tq_finished(1) && !tq_done(0);
+    s64  first = started ? sys_torpor_wake_for_proc(q, head, 2) : -1;
+    bool both  = started && tq_finished(0);
+
+    if (kid) {
+        (void)sys_torpor_wake_for_proc(p, head, (u32)~0u);
+        (void)sys_torpor_wake_for_proc(p, tail, (u32)~0u);
+    }
+    tm_reap(p, 0);
+    tm_reap(p, 1);
+    if (kid) {
+        q->as = qown;
+        addrspace_unref(kid);
+    }
+    if (p) test_proc_free_drained(p);
+    if (q) test_proc_free_drained(q);
+
+    TEST_ASSERT(kid != NULL && cut == 0, "three shared pages, a fork, and the middle one gone here");
+    TEST_ASSERT(parts == 2u && whole == 1u, "two mappings of it here, one there");
+    TEST_ASSERT(started, "a waiter in each part");
+    TEST_EXPECT_EQ(mid, (s64)0, "control: the page between them has none");
+    TEST_ASSERT(last == 1 && one, "the other space's wake takes the one in the last page");
+    TEST_ASSERT(first == 1 && both, "and then the one in the first");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
+}
+
+// Whose word it is costs a look at the shared mappings, not at the private ones.
+void test_torpor_key_asks_the_shared_alone(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc failed");
+    const u32 n = 64;
+    s64  priv = 0;
+    u32  made = 0;
+    for (u32 i = 0; i < n; i++) {
+        s64 va = sys_burrow_attach_for_proc(p, PAGE_SIZE);
+        if (va > priv) { priv = va; made++; }
+    }
+    s64  h = sys_waterhole_for_proc(p, 2ull * PAGE_SIZE, 0);
+    s64  a = tm_map(p, (hidx_t)h, 2), b = tm_map(p, (hidx_t)h, 2);
+    u32  keyed = vma_keyed_count_for_test(p->as);
+    u64  at[4];
+    g_vma_insert_steps_owner_for_test = current_thread();
+    at[0] = g_vma_lookup_steps_for_test;
+    s64  w0 = sys_torpor_wake_for_proc(p, (u64)priv, 1);
+    at[1] = g_vma_lookup_steps_for_test;
+    s64  w1 = b > 0 ? sys_torpor_wake_for_proc(p, (u64)b, 1) : -1;
+    at[2] = g_vma_lookup_steps_for_test;
+    spin_lock(&p->as->lock);
+    bool found = vma_lookup_in(p->as, (u64)priv) != NULL;
+    spin_unlock(&p->as->lock);
+    at[3] = g_vma_lookup_steps_for_test;
+    g_vma_insert_steps_owner_for_test = NULL;
+    test_proc_free_drained(p);
+
+    TEST_ASSERT(made == n && a > 0 && b > 0 && keyed == 2u, "64 private mappings and two shared");
+    TEST_ASSERT(w0 == 0 && w1 == 0, "nobody waits");
+    TEST_EXPECT_EQ(at[1] - at[0], 2ull, "a private word: both shared mappings, no other");
+    TEST_ASSERT(at[2] > at[1] && at[2] - at[1] <= 2u, "a shared word: no more than those");
+    TEST_ASSERT(found && at[3] - at[2] >= n, "control: the whole space is a longer walk");
+}
+
 // A sleeping waiter keeps no memory: nobody would be counted for it. Its key can come
 // back to nothing, not even to new memory in the old one's place.
 void test_torpor_sleeper_keeps_no_memory(void) {

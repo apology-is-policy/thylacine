@@ -437,6 +437,14 @@ int mmu_install_user_pte_attr(struct AddrSpace *as, bool exempt,
                               u64 vaddr, paddr_t pa, u32 prot,
                               u32 mair_idx);
 
+// mmu_install_user_run installs `n` leaves at consecutive pages from `vaddr`, page i
+// of them on pa[i], with one wait for the other CPUs per table and not per leaf. Every
+// argument is checked before the first leaf. 0 when all of them are there; -1 at the
+// first that is refused, with those before it installed and in order: the caller clears
+// the range.
+int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
+                         const paddr_t *pa, u32 n, u32 prot, u32 mair_idx);
+
 // mmu_replace_user_pte_attr: the copy-on-write break's install (B-1a' audit
 // F9). Where a VALID leaf is already at `vaddr` it is REPLACED in place --
 // break-before-make on the leaf alone: written invalid, the VA invalidated,
@@ -461,7 +469,7 @@ bool mmu_user_pte_admits(struct AddrSpace *as, u64 vaddr, bool write, bool exec)
 
 // Clear every leaf PTE in [vaddr_start, vaddr_end) of `as`'s TTBR0 tree
 // (half-open, both page-aligned) and invalidate each cleared translation
-// (tlbi vaae1is + dsb ish + isb), walking by SUBTREE so an absent L0 / L1 / L2
+// (tlbi vaae1is each, one dsb ish + isb per table), walking by SUBTREE so an absent L0 / L1 / L2
 // entry skips its whole span -- the cost is the pages present, never the range,
 // which may be a whole reservation (up to the burrow window since B-1a').
 // Every unmap path runs this before the pages go back to the buddy: a stale
@@ -494,6 +502,12 @@ long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
 // inside a PRESENT table by the range clear -- the witness that it skips
 // absent subtrees instead of visiting pages.
 u64 mmu_uninstall_pte_calls(void);
+
+// The waits (a drain, invalidates, a DSB ISH) that installs and clears of user leaves
+// and tables have made on the owner thread.
+struct Thread;
+extern u64            g_user_tlbi_waits_for_test;
+extern struct Thread *g_user_tlbi_owner_for_test;
 #endif // KERNEL_TESTS
 
 // 8a-1b-gamma (I-39; docs/DEBUG-FS-DESIGN.md 4.5): read-only, non-growing

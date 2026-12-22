@@ -31,6 +31,7 @@
 // =============================================================================
 
 static struct kmem_cache *g_vma_cache;
+static struct kmem_cache *g_keyed_vma_cache;
 static u64 g_vma_allocated;
 static u64 g_vma_freed;
 
@@ -46,6 +47,15 @@ void vma_init(void) {
                                     8,
                                     0);
     if (!g_vma_cache) extinction("kmem_cache_create(vma) returned NULL");
+    g_keyed_vma_cache = kmem_cache_create("vma-keyed", sizeof(struct KeyedVma), 8, 0);
+    if (!g_keyed_vma_cache) extinction("kmem_cache_create(vma-keyed) returned NULL");
+}
+
+// The descriptor's kind follows its Burrow, whose futex_id is set before anything can
+// map it and never changes; so does the kind a free gives back.
+static bool vma_is_keyed(const struct Vma *v) { return v->burrow && v->burrow->futex_id != 0; }
+static struct kmem_cache *vma_cache_of(const struct Vma *v) {
+    return vma_is_keyed(v) ? g_keyed_vma_cache : g_vma_cache;
 }
 
 // =============================================================================
@@ -110,7 +120,8 @@ struct Vma *vma_alloc(u64 vaddr_start, u64 vaddr_end, u32 prot,
 #ifdef KERNEL_TESTS
     if (g_vma_refuse_for_test) return NULL;
 #endif
-    struct Vma *v = kmem_cache_alloc(g_vma_cache, KP_ZERO);
+    struct Vma *v = kmem_cache_alloc(burrow->futex_id ? g_keyed_vma_cache : g_vma_cache,
+                                     KP_ZERO);
     if (!v) return NULL;
 
     v->magic       = VMA_MAGIC;
@@ -177,13 +188,14 @@ bool vma_free_freed(struct Vma *v) {
     // handle_count ref that can outlive the VMA, so tearing the VMA down is not
     // the same event as freeing the pages. The caller (which knows what it
     // charged) pairs its uncharge to this bool.
+    struct kmem_cache *cache = vma_cache_of(v);      // while the Burrow is still there to ask
     bool freed = false;
     if (v->burrow) {
         freed = burrow_release_mapping_freed(v->burrow);
         v->burrow = NULL;
     }
 
-    kmem_cache_free(g_vma_cache, v);
+    kmem_cache_free(cache, v);
     __atomic_fetch_add(&g_vma_freed, 1u, __ATOMIC_RELAXED);
     return freed;
 }
@@ -210,6 +222,7 @@ static struct Burrow *vma_free_settled_deferred(struct Vma *v, const struct Addr
     if (v->magic != VMA_MAGIC)  extinction("vma_free of corrupted/already-freed Vma");
     if (v->next || v->prev)     extinction("vma_free of Vma still in a list");
 
+    struct kmem_cache *cache = vma_cache_of(v);
     struct Burrow *to_free = NULL;
     if (v->burrow) {
         to_free = burrow_release_mapping_settled_deferred(v->burrow, payer, out_refund);
@@ -217,7 +230,7 @@ static struct Burrow *vma_free_settled_deferred(struct Vma *v, const struct Addr
         v->burrow = NULL;
     }
 
-    kmem_cache_free(g_vma_cache, v);
+    kmem_cache_free(cache, v);
     __atomic_fetch_add(&g_vma_freed, 1u, __ATOMIC_RELAXED);
     return to_free;
 }
@@ -274,8 +287,33 @@ static void vma_insert_check(const struct AddrSpace *as, const struct Vma *v) {
 
 #ifdef KERNEL_TESTS
 u64 g_vma_insert_steps_for_test;
+u64 g_vma_lookup_steps_for_test;
 struct Thread *g_vma_insert_steps_owner_for_test;
+static void vma_lookup_step(void) {
+    if (g_vma_insert_steps_owner_for_test == current_thread()) g_vma_lookup_steps_for_test++;
+}
+#else
+static inline void vma_lookup_step(void) {}
 #endif
+
+// The keyed list has no order. Its head is read without the lock (torpor_key_of), so
+// it is stored whole.
+static void vma_keyed_link(struct AddrSpace *as, struct Vma *v) {
+    struct KeyedVma *k = (struct KeyedVma *)v;
+    k->kprev = NULL;
+    k->knext = as->keyed;
+    if (k->knext) k->knext->kprev = k;
+    __atomic_store_n(&as->keyed, k, __ATOMIC_RELAXED);
+}
+static void vma_keyed_unlink(struct AddrSpace *as, struct Vma *v) {
+    struct KeyedVma *k = (struct KeyedVma *)v;
+    if (k->kprev ? k->kprev->knext != k : as->keyed != k)
+        extinction("vma_remove_in: a keyed mapping that its space's list does not hold");
+    if (k->knext) k->knext->kprev = k->kprev;
+    if (k->kprev) k->kprev->knext = k->knext;
+    else          __atomic_store_n(&as->keyed, k->knext, __ATOMIC_RELAXED);
+    k->knext = k->kprev = NULL;
+}
 
 // The link half of an insert: prev is the last mapping below v (NULL: v becomes
 // the head), cur its successor, and v overlaps neither.
@@ -305,8 +343,7 @@ static int vma_link_in(struct AddrSpace *as, bool exempt, struct Vma *v,
     // Written under as->lock; read without it, so stored whole.
     if (v->burrow && v->burrow->type == BURROW_TYPE_ANON_SHARED)
         __atomic_store_n(&as->shared_maps, as->shared_maps + 1u, __ATOMIC_RELAXED);
-    if (v->burrow && v->burrow->futex_id)
-        __atomic_store_n(&as->keyed_maps, as->keyed_maps + 1u, __ATOMIC_RELAXED);
+    if (vma_is_keyed(v)) vma_keyed_link(as, v);
 
     // ARCH 6.5, the merge's ONE BIAS, recorded when a mapping becomes real: a
     // VMA allocated and then refused never names its Burrow's bias.
@@ -393,10 +430,7 @@ void vma_remove_in(struct AddrSpace *as, struct Vma *v) {
         if (as->shared_maps == 0) extinction("vma_remove_in: shared mapping count underflow");
         __atomic_store_n(&as->shared_maps, as->shared_maps - 1u, __ATOMIC_RELEASE);
     }
-    if (sb && sb->futex_id) {
-        if (as->keyed_maps == 0) extinction("vma_remove_in: keyed mapping count underflow");
-        __atomic_store_n(&as->keyed_maps, as->keyed_maps - 1u, __ATOMIC_RELAXED);
-    }
+    if (vma_is_keyed(v)) vma_keyed_unlink(as, v);
 
     if (v->prev) v->prev->next = v->next;
     else         as->vmas      = v->next;
@@ -614,6 +648,7 @@ struct Vma *vma_lookup_in(struct AddrSpace *as, u64 vaddr) {
     if (!as) return NULL;
 
     for (struct Vma *cur = as->vmas; cur; cur = cur->next) {
+        vma_lookup_step();
         if (cur->magic != VMA_MAGIC) extinction("vma_lookup: corrupted list entry");
         if (vaddr >= cur->vaddr_start && vaddr < cur->vaddr_end) return cur;
         // Sorted-list optimization: if cur->vaddr_start > vaddr, every
@@ -622,6 +657,28 @@ struct Vma *vma_lookup_in(struct AddrSpace *as, u64 vaddr) {
     }
     return NULL;
 }
+
+struct Vma *vma_keyed_at_in(struct AddrSpace *as, u64 vaddr) {
+    for (struct KeyedVma *k = as->keyed; k; k = k->knext) {
+        vma_lookup_step();
+        if (k->v.magic != VMA_MAGIC) extinction("vma_keyed_at_in: corrupted list entry");
+        if (vaddr >= k->v.vaddr_start && vaddr < k->v.vaddr_end) return &k->v;
+    }
+    return NULL;
+}
+
+#ifdef KERNEL_TESTS
+u32 vma_keyed_count_for_test(struct AddrSpace *as) {
+    u32 here = 0, mapped = 0;
+    spin_lock(&as->lock);
+    for (struct KeyedVma *k = as->keyed; k; k = k->knext)
+        if (vma_is_keyed(&k->v) && vma_linked_in(as, &k->v)) here++;
+    for (struct Vma *v = as->vmas; v; v = v->next)
+        if (vma_is_keyed(v)) mapped++;
+    spin_unlock(&as->lock);
+    return here == mapped ? here : ~0u;
+}
+#endif
 
 // #199: lowest-addressed VMA overlapping [lo, hi). Caller holds as->lock. The
 // list layout stays this file's business -- range consumers iterate through

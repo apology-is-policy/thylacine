@@ -68,6 +68,7 @@
 #include <thylacine/types.h>
 
 struct Vma;
+struct KeyedVma;
 struct Burrow;
 
 struct AddrSpace {
@@ -199,18 +200,19 @@ struct AddrSpace {
     // is nonzero.
     u32            shared_maps;
 
-    // The mappings linked here whose futexes are keyed by their Burrow
-    // (Burrow.futex_id), kept in the same two places. While it is 0 a futex call
-    // needs neither the lock nor the mapping: every word is keyed by this space. Read
-    // without the lock: a thread that waits on such a word had its address from the
-    // call that mapped it, so it sees that count.
-    u32            keyed_maps;
-
     // Set under lock by the device quiesce, which then walks `vmas` WITHOUT the
     // lock: from here the list is that death path's until its drain, and the
     // weft reaper, the one cross-Proc writer, no longer unmaps in it. Never
     // cleared.
     bool           quiesced;
+
+    // The mappings linked here whose futexes are keyed by their Burrow
+    // (Burrow.futex_id), kept under lock in the same two places as shared_maps. While
+    // it is NULL a futex call needs neither the lock nor the mapping: every word is
+    // keyed by this space. That one test reads it without the lock: a thread that waits
+    // on such a word had its address from the call that mapped it, so it sees the list
+    // that call left.
+    struct KeyedVma *keyed;
 };
 
 _Static_assert(sizeof(struct AddrSpace) == 120,
@@ -219,7 +221,7 @@ _Static_assert(sizeof(struct AddrSpace) == 120,
                "page_budget + page_peak + pgtable_pages + file_pages + "
                "guards_ever (32) + id (8) + caps_ever (8) + owners + "
                "private_rings (8) + paid_burrows (8) + family (8) + "
-               "shared_maps + keyed_maps (8) + quiesced (1, padded to 8). "
+               "shared_maps + quiesced (8) + keyed (8). "
                "Growth is fine -- this assert is a drift alarm, not an ABI.");
 
 // Vote 122 (I-39; DEBUG-FS-DESIGN 3.4): the record of a share family, the

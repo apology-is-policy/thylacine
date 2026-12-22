@@ -59,15 +59,16 @@ struct torpor_key {
 // used again. A waiter that held the memory instead would keep all of it from being
 // freed after the process that is counted for it had closed and unmapped it.
 //
-// The mapping is looked up only in a space that has one of that kind. Everybody else
-// pays one load, and kproc, which has no space, none. A word is keyed by what is mapped
+// Only a space that has such mappings is asked, and it is asked for those alone: a
+// program with many private ones pays for the few that it shares. Everybody else pays
+// one load, and kproc, which has no space, none. A word is keyed by what is mapped
 // at it now, so a program that puts another mapping there while a thread waits has lost
 // that wait, as on Linux.
 static struct torpor_key torpor_key_of(struct AddrSpace *as, u64 va) {
     struct torpor_key k = { (u64)(uintptr_t)as, va };
-    if (!as || __atomic_load_n(&as->keyed_maps, __ATOMIC_RELAXED) == 0) return k;
+    if (!as || !__atomic_load_n(&as->keyed, __ATOMIC_RELAXED)) return k;
     spin_lock(&as->lock);
-    (void)burrow_futex_key(vma_lookup_in(as, va), va, &k.in, &k.at);
+    (void)burrow_futex_key(vma_keyed_at_in(as, va), va, &k.in, &k.at);
     spin_unlock(&as->lock);
     return k;
 }
