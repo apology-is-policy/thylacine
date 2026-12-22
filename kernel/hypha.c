@@ -14,11 +14,15 @@
 // one writer instead of all would be wrong here even though each message has one
 // reader: the writers wait for different amounts of room
 // (hypha_buggy_wake_one_writer.cfg).
+//
+// What is offered on a hypha waits in its box, under a lock of its own
+// (kernel/mycelium.c); a message only carries the number.
 
 #include <thylacine/dev.h>
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/hypha.h>
+#include <thylacine/mycelium.h>
 #include <thylacine/notes.h>
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
@@ -52,6 +56,7 @@ struct hypha {
     bool                     closed[2];
     struct hypha_queue       in[2];         // in[i] is what end i reads
     struct poll_waiter_list  waiters[2];    // threads waiting through end i
+    struct offer_box         offers;        // files offered to end i
 };
 
 struct hypha_end {
@@ -160,14 +165,18 @@ static void hypha_free(struct hypha *h) {
     kfree(h);
 }
 
-// Closes an end; doing it again changes nothing. What the other end had sent goes with the end it was sent
-// to, and the queue's memory with it; what this end had sent stays for the other
-// to read. A call still running here holds the Spoor and so the struct, never the
-// queue: it looks at closed[] again before it touches one.
+// Closes an end; doing it again changes nothing. What the other end had sent goes with
+// the end it was sent to, and the queue's memory with it; what this end had sent stays
+// for the other to read. A call still running here holds the Spoor and so the struct,
+// never the queue: it looks at closed[] again before it touches one.
+//
+// What the other end had offered goes first: whoever then sees the close is not still
+// paying for it.
 static void end_shut(struct hypha_end *e) {
     struct hypha *h = e->h;
     u32 me = e->side;
 
+    mycelium_release(offer_box_shut(&h->offers, me));
     spin_lock(&h->lock);
     u8 *buf = h->in[me].buf;
     h->closed[me]  = true;
@@ -294,6 +303,19 @@ _Static_assert(HYPHA_QUEUE_MIN % PAGE_SIZE == 0, "a queue is whole pages");
 static u32 devhypha_held_pages(struct Spoor *c) {
     struct hypha_end *e = end_of(c);
     return e ? e->h->cap / (u32)PAGE_SIZE : 0;
+}
+
+static u32 devhypha_offer_kind(struct Spoor *c, u64 *size) {
+    struct hypha_end *e = end_of(c);
+    *size = e ? e->h->cap : 0;
+    return e ? SYS_OFFER_HYPHA : 0;
+}
+
+static struct offer_box *devhypha_offers(struct Spoor *c, u32 *side) {
+    struct hypha_end *e = end_of(c);
+    if (!e) return NULL;
+    *side = e->side;
+    return &e->h->offers;
 }
 
 // =============================================================================
@@ -478,6 +500,8 @@ struct Dev devhypha = {
     .close          = devhypha_close,
     .fd_close       = devhypha_fd_close,
     .held_pages     = devhypha_held_pages,
+    .offer_kind     = devhypha_offer_kind,
+    .offers         = devhypha_offers,
     .read           = devhypha_read,
     .bread          = devhypha_bread,
     .write          = devhypha_write,

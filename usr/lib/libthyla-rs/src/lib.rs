@@ -212,6 +212,8 @@ pub const T_SYS_ACCOUNT: u64          = 140;
 pub const T_SYS_NOTE_WAIT: u64        = 141;
 pub const T_SYS_HYPHA: u64            = 142;
 pub const T_SYS_WATERHOLE: u64        = 143;
+pub const T_SYS_OFFER: u64            = 144;
+pub const T_SYS_CLAIM: u64            = 145;
 pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
 /// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
 pub const T_BURROW_MAP_SHARED: u64    = 2;
@@ -1693,6 +1695,68 @@ pub unsafe fn t_waterhole(size: u64, flags: u64) -> i64 {
     let mut x0 = size as i64;
     asm!(svc!(), inlateout("x0") x0, in("x1") flags,
          in("x8") T_SYS_WATERHOLE, options(nostack));
+    x0
+}
+
+/// One file of an offer: `rights` (T_RIGHT_*) is the most the other side may have.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TOfferFile {
+    pub fd: u32,
+    pub rights: u32,
+}
+
+/// One file of a claim: what is accepted, overwritten with what is there.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TClaimFile {
+    /// T_OFFER_*: those accepted, then the one it is.
+    pub kinds: u32,
+    /// T_RIGHT_*: those wanted, then those that were offered.
+    pub rights: u32,
+    /// The largest size accepted, then its size.
+    pub size: u64,
+    /// 0, then the new fd or -1.
+    pub fd: i32,
+    pub reserved: u32,
+}
+const _: () = assert!(core::mem::size_of::<TOfferFile>() == 8);
+const _: () = assert!(core::mem::size_of::<TClaimFile>() == 24);
+
+pub const T_OFFER_HYPHA: u32     = 1;
+pub const T_OFFER_WATERHOLE: u32 = 2;
+/// t_claim's flag that ends an offer: alone, with no files.
+pub const T_CLAIM_DROP: u64      = 2;
+
+/// Offer open files (1 to 256: hypha ends and waterholes, from handles with
+/// T_RIGHT_TRANSFER) to whoever holds the other end of `end`. Answers the number that
+/// t_claim takes, or a negative errno with nothing offered. The offer ends unclaimed
+/// when this process closes its last handle to `end` or exits.
+///
+/// # Safety
+/// `files` must be valid for reads of `count` entries.
+#[inline(always)]
+pub unsafe fn t_offer(end: i64, files: *const TOfferFile, count: usize) -> i64 {
+    let mut x0 = end;
+    asm!(svc!(), inlateout("x0") x0, in("x1") files, in("x2") count, in("x3") 0u64,
+         in("x8") T_SYS_OFFER, options(nostack));
+    x0
+}
+
+/// Take the files of offer `number` that waits at `end`, all or none. Each entry says
+/// what is accepted and is overwritten with what is there and the new fd, which has
+/// exactly the rights asked for. `flags`: T_HANDLE_CLOSE_ON_EXEC or 0; or T_CLAIM_DROP
+/// with a null `files` and a `count` of 0, which ends the offer. Answers 0, or a
+/// negative errno with the offer still waiting.
+///
+/// # Safety
+/// `files` must be valid for reads and writes of `count` entries.
+#[inline(always)]
+pub unsafe fn t_claim(end: i64, number: i64, files: *mut TClaimFile, count: usize,
+                      flags: u64) -> i64 {
+    let mut x0 = end;
+    asm!(svc!(), inlateout("x0") x0, in("x1") number, in("x2") files, in("x3") count,
+         in("x4") flags, in("x8") T_SYS_CLAIM, options(nostack));
     x0
 }
 

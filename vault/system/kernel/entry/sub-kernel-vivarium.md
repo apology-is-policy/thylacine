@@ -12,9 +12,12 @@ design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
 updated: 2026-12-22
 ---
-## Native ceiling 142
+## Native ceiling 145
 
-The native ceiling is SYS_WATERHOLE, at 143 since 2026-12-22 (Linux's 143 is setregid, no
+The native ceiling is SYS_CLAIM, at 145 since 2026-12-22 (Linux's 145 is setreuid, no row;
+[[sub-kernel-mycelium]]). SYS_OFFER is 144, Linux's setgid: a TIER2 row, consumed before the
+native switch, so a Linux Proc offers nothing, and a native program mis-declared as Linux reads
+EPERM or 0, neither of which is an offer's number. SYS_WATERHOLE is 143 (Linux's setregid, no
 row; [[sub-kernel-waterhole]]). SYS_HYPHA is 142 ([[sub-kernel-hypha]]); Linux's 142
 is reboot, which has no row. SYS_NOTE_WAIT holds 141 since vote 24 (2026-11-03); Linux's 141 is
 getpriority, which has no row either. SYS_NOTE_DISPOSE takes 139 (vote 18, 2026-11-03), Linux
@@ -24,7 +27,7 @@ SYS_ACCOUNT holds 140 under votes 47 and 48 (2026-11-03). It raised the ceiling 
 rt_sigreturn and setpriority, each argued per number in vivarium.c. setpriority has no row,
 so a Linux Proc takes ENOSYS before the native switch, reaches no account operation and is
 charged without one, and a native program mis-declared as Linux loses the call, which
-confers nothing. The ceiling argument now starts at setgid (144).
+confers nothing. The ceiling argument now starts at setuid (146).
 
 POSTNOTE_TID held it at 138 from vote 14 (2026-11-02). The rows that
 raise newly covers are argued per number in vivarium.c: rt_sigprocmask and rt_sigpending

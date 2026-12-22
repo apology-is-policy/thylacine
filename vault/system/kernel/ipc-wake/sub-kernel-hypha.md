@@ -75,7 +75,8 @@ variants in [[spec-hypha]].
 ## Data structures
 
 `struct hypha`: magic, `ref` (one per Spoor), the lock, the two rings `in[i]` (what
-end `i` reads), `closed[2]` and the two lists. `struct hypha_end` is each Spoor's `aux`:
+end `i` reads), `closed[2]`, the two lists, and the box where offered files wait
+([[sub-kernel-mycelium]], under its own lock). `struct hypha_end` is each Spoor's `aux`:
 which side, which hypha. Test builds count hyphae made and freed.
 
 ## Concurrency
@@ -126,16 +127,14 @@ from its first moment, used or not.
 - fstat must not take the length word.
 - Nothing may free the queue later than `fd_close`, and nothing may touch it after.
 - `.seekable` and `.may_back_mapping` stay unset.
-- Offers (stage 5) add files that wait inside a hypha: their release is a list, never
-  recursion, and no Dev may opt in whose last close waits for another process.
+- `end_shut` releases what was offered to the end before anyone can see the close, so a
+  sender that sees it is not still paying.
 
 Tests: `hypha.*` (messages, sizes, poll, life), `hypha_blocking.*` (the waits),
 `sys_hypha.*` (the calls, through the real dispatch).
 
 ## Seams
 
-- Offer and claim and the waterhole are later stages of the same design. A waiting offer
-  must count as a descriptor (`spoor_fd_ref`), or the sender's close would end the end it offered.
 - 9P over a hypha needs the four pipe-only hooks of [[sub-kernel-pipe]].
 
 ## Caveats

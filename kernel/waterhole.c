@@ -160,6 +160,12 @@ static u32 devwaterhole_held_pages(struct Spoor *c) {
     return w ? w->pages : 0;
 }
 
+// One without a size has nothing to pay for yet, so it is not ready.
+static u32 devwaterhole_offer_kind(struct Spoor *c, u64 *size) {
+    *size = 0;
+    return waterhole_is(c, size) && *size ? SYS_OFFER_WATERHOLE : 0;
+}
+
 // =============================================================================
 // Bytes.
 // =============================================================================
@@ -292,6 +298,7 @@ struct Dev devwaterhole = {
     .close          = devwaterhole_close,
     .fd_close       = devwaterhole_fd_close,
     .held_pages     = devwaterhole_held_pages,
+    .offer_kind     = devwaterhole_offer_kind,
     .read           = devwaterhole_read,
     .bread          = devwaterhole_bread,
     .write          = devwaterhole_write,

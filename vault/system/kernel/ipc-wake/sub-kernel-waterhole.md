@@ -95,8 +95,8 @@ broadcast TLB invalidate for each page, under `as->lock`.
   give-backs ask `vma_shared_in_pages`.
 - `handle_held_give` must refuse while any descriptor is not a slot of that table.
 - A new route from a Spoor to a handle must not widen rights; there is no reopen.
-- Offers (stage 5): one without a size may not be offered, and a waiting offer counts as a
-  descriptor.
+- `devwaterhole_offer_kind` answers 0 for one without a size, so it cannot be offered: its
+  maker would pay for nothing. A waiting offer counts as a descriptor ([[sub-kernel-mycelium]]).
 
 ## Seams
 

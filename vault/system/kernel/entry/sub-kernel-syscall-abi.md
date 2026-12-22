@@ -518,19 +518,27 @@ an omode bit `SYS_OPEN` alone admits, outside `SYS_WALK_OPEN_OMODE_VALID`, and i
 before a Dev sees it. `T_S_IFSOCK` 0140000 is the stat type of a socket's data or listen
 file. `SYS_POLL` admits `nfds` 0. libt and libthyla-rs have `t_note_dispose` and `T_OINTR`. Pouch's `0070` carries `__NR_note_dispose`.
 
+**Offer and claim (2026-12-22, B-4 vote 5).** `SYS_OFFER` = 144: `end`, an array of
+`struct t_offer_file` (`fd`, `rights`; 8 bytes), `count` 1 to 256, `flags` 0; answers a positive
+number. `SYS_CLAIM` = 145: `end`, `number`, an array of `struct t_claim_file` (`kinds`, `rights`,
+`size`, `fd`, reserved; 24 bytes, read and overwritten), `count`, `flags`
+(`SYS_HANDLE_CLOSE_ON_EXEC`, or `SYS_CLAIM_DROP` = 2 alone, with no array). Kinds are
+`SYS_OFFER_HYPHA` 1 and `SYS_OFFER_WATERHOLE` 2. The contract is [[sub-kernel-mycelium]]'s.
+`SYS__NATIVE_TOP` is 146 and `VIV_NATIVE_CEILING` 145. libt and libthyla-rs have `t_offer` and
+`t_claim`; Pouch has nothing yet.
+
 **The waterhole (2026-12-22, B-4 vote 5).** `SYS_WATERHOLE` = 143: `size`, `flags`
 (`SYS_HANDLE_CLOSE_ON_EXEC` or 0), one fd. `BURROW_MAP_SHARED` = 2 is a flag of
 `SYS_BURROW_MAP_FILE` (126), for a waterhole and nothing else, and does not go with
 `BURROW_MAP_FIXED`. `SYS_WSTAT` of the size sizes one made with 0. The contract is
-[[sub-kernel-waterhole]]'s. `SYS__NATIVE_TOP` is 144. libt and libthyla-rs have `t_waterhole`
+[[sub-kernel-waterhole]]'s. `SYS__NATIVE_TOP` was 144 then. libt and libthyla-rs have `t_waterhole`
 and `t_map_shared`; Pouch has nothing yet.
 
 **The hypha (2026-12-22, B-4 vote 5).** `SYS_HYPHA` = 142: `flags` (`SYS_HANDLE_CLOSE_ON_EXEC`
 or 0), `queue_bytes`; answers its two ends in x0 and x1, as `SYS_PIPE` does, but a refusal
 keeps its errno. The contract is [[sub-kernel-hypha]]'s. `SYS__NATIVE_TOP` was 143 then and
-`VIV_NATIVE_CEILING` 142. The same vote gives 143 to the waterhole and 144 and 145 to offer
-and claim: 144 is Linux's `setgid`, which has a row argued by the ceiling, so stage 5 owes
-that row an argument of its own. libt and libthyla-rs have `t_hypha`; Pouch has nothing yet.
+`VIV_NATIVE_CEILING` 142. The same vote gave 143 to the waterhole and 144 and 145 to offer
+and claim. libt and libthyla-rs have `t_hypha`; Pouch has nothing yet.
 ENOMEM is also the held limit's answer (I-32, [[sub-kernel-handle]]): from SYS_HYPHA, and
 from every spawn whose child may not hold the memory of the files it is given. A call in an
 end whose last descriptor another thread closes answers EBADF.

@@ -79,8 +79,8 @@ state invariant rather than a claim about a sequence of operations.
 | `RforkWithCaps(parent, child, granted)` | `rfork_internal` — the child's capabilities are the parent's *current* set intersected with the requested mask, and the elevation-only bits are stripped. The intersection is what makes elevation impossible regardless of what the caller asks for |
 | `HostownerGrant(p)` | the capability device's redemption path — the **sole** action that admits the elevation-only capability into any Proc, and it raises the ceiling alongside the capability so the ceiling invariant still holds |
 | `WalkDerive(p, h, k)` | the service Dev's walk — the child object is structurally in the service partition because the Dev is its own |
-| `Offer(src, dst, h, r)`, `Claim(dst, o, r)`, `Drop(o)` | **owed**: `SYS_OFFER` and `SYS_CLAIM` (`docs/BROWSER-IPC-DESIGN.md` section 6). Until then a handle crosses only at birth |
-| `RforkWithFds(parent, child, h, r)` | `handle_endow_spoor` — birth, the one crossing that exists today |
+| `Offer(src, dst, h, r)`, `Claim(dst, o, r)`, `Drop(o)` | `mycelium_offer`, `mycelium_claim`, `mycelium_drop` ([[sub-kernel-mycelium]]). The opt-in is `Dev.offer_kind` |
+| `RforkWithFds(parent, child, h, r)` | `handle_endow_spoor` — birth, the other crossing |
 | every `Buggy*` action | no sites; each is prevented structurally, and the note against each says what future change would re-open it |
 
 | Invariant | Obligation |

@@ -582,6 +582,7 @@ void boot_main(void) {
     // 9P-adjacent registrations; both are post-dev_init since they
     // need spoor_init to have run.
     pipe_init();
+    mycelium_init();
     hypha_init();
     waterhole_init();
 

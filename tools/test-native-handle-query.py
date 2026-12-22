@@ -33,7 +33,9 @@ checks = {
         r'\bSYS_LSTAT\s*=\s*136\b',
         r'\bSYS_FILE_LOCK\s*=\s*137\b',
         r'\bSYS_HYPHA\s*=\s*142\b',
-        r'\bSYS_WATERHOLE\s*=\s*143\b'],
+        r'\bSYS_WATERHOLE\s*=\s*143\b',
+        r'\bSYS_OFFER\s*=\s*144\b',
+        r'\bSYS_CLAIM\s*=\s*145\b'],
     'usr/lib/libt/include/thyla/syscall.h': [
         r'#define T_SYS_HANDLE_FLAGS_GET 129\b',
         r'#define T_HANDLE_CLOSE_ON_EXEC 1u\b',
@@ -41,7 +43,9 @@ checks = {
         r'#define T_SYS_UMASK 133\b',
         r'#define T_SYS_FILE_LOCK 137\b',
         r'#define T_SYS_HYPHA 142\b',
-        r'#define T_SYS_WATERHOLE 143\b'],
+        r'#define T_SYS_WATERHOLE 143\b',
+        r'#define T_SYS_OFFER 144\b',
+        r'#define T_SYS_CLAIM\s+145\b'],
     'usr/lib/libthyla-rs/src/lib.rs': [
         r'pub const T_SYS_HANDLE_FLAGS_GET: u64 = 129;',
         r'pub const T_HANDLE_CLOSE_ON_EXEC: u64 = 1;',
@@ -49,7 +53,9 @@ checks = {
         r'pub const T_SYS_UMASK: u64 = 133;',
         r'pub const T_SYS_FILE_LOCK: u64 = 137;',
         r'pub const T_SYS_HYPHA: u64\s+= 142;',
-        r'pub const T_SYS_WATERHOLE: u64\s+= 143;'],
+        r'pub const T_SYS_WATERHOLE: u64\s+= 143;',
+        r'pub const T_SYS_OFFER: u64\s+= 144;',
+        r'pub const T_SYS_CLAIM: u64\s+= 145;'],
     'usr/lib/pouch/patches/0053-pouch-spawn-source-query.patch': [
         r'\+#define __NR_thyla_handle_flags_get 129\b',
         r'\+#define SYS_thyla_handle_flags_get 129\b'],
@@ -63,7 +69,7 @@ checks = {
         r'\+#define SYS_thyla_lstat\s+136\b'],
     'usr/lib/pouch/patches/0065-pouch-file-locks.patch': [
         r'\+#define SYS_thyla_file_lock\s+137\b'],
-    'kernel/include/thylacine/vivarium.h': [r'#define VIV_NATIVE_CEILING\s+143\b'],
+    'kernel/include/thylacine/vivarium.h': [r'#define VIV_NATIVE_CEILING\s+145\b'],
     'kernel/vivarium.c': [
         r'VIV_LINUX_KILL == SYS_HANDLE_FLAGS_GET',
         r'\{ VIV_LINUX_KILL,\s+VIV_TIER2 \}',
@@ -79,19 +85,22 @@ checks = {
         r'_Static_assert\(SYS_ACCOUNT == 140,',
         r'_Static_assert\(SYS_NOTE_WAIT == 141,',
         r'_Static_assert\(SYS_HYPHA == 142,',
-        r'_Static_assert\(SYS_WATERHOLE == 143,'],
+        r'_Static_assert\(SYS_WATERHOLE == 143,',
+        r'VIV_LINUX_SETGID == SYS_OFFER',
+        r'\{ VIV_LINUX_SETGID,\s+VIV_TIER2 \}',
+        r'_Static_assert\(SYS_CLAIM == 145,'],
 }
 failed = []
 for name, patterns in checks.items():
     source = (r / name).read_text()
     if a.mutant == 'ceiling' and name.endswith('vivarium.h'):
-        source, n = re.subn(r'(#define VIV_NATIVE_CEILING\s+)143\b', r'\g<1>142', source)
+        source, n = re.subn(r'(#define VIV_NATIVE_CEILING\s+)145\b', r'\g<1>144', source)
         assert n == 1
     for pattern in patterns:
         if len(re.findall(pattern, source)) != 1:
             failed.append((name, pattern))
 if a.mutant == 'ceiling':
-    assert failed == [('kernel/include/thylacine/vivarium.h', r'#define VIV_NATIVE_CEILING\s+143\b')], failed
+    assert failed == [('kernel/include/thylacine/vivarium.h', r'#define VIV_NATIVE_CEILING\s+145\b')], failed
     print('PASS ceiling mutant refused by the pin')
     raise SystemExit(0)
 assert not failed, failed

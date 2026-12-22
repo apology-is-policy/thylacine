@@ -2870,6 +2870,65 @@ enum {
     // the native switch (vivarium.c).
     SYS_WATERHOLE = 143,
 
+    // SYS_OFFER(end, files_va, count, flags) -> number: offers open files on a hypha
+    // (ARCH 18.6; docs/BROWSER-IPC-DESIGN.md section 6). A holder of the OTHER end
+    // takes them with SYS_CLAIM and the number, which the program sends it in a
+    // message. The caller keeps its own handles.
+    //   x0 = end       a hypha end, with RIGHT_WRITE
+    //   x1 = files_va  struct t_offer_file[count]
+    //   x2 = count     1 to SYS_OFFER_FILES_MAX; the group is claimed whole
+    //   x3 = flags     0
+    //
+    // The offer ends when it is claimed, when either side drops it, when this process
+    // closes its last handle to `end` or exits, or when the other end closes. Until
+    // then this process pays for the files as if it had them open.
+    //
+    // Returns the number, which is positive and used once on that hypha, or a negative
+    // errno with nothing offered:
+    //   -T_E_BADF       end is no hypha end with that right; a listed fd is no handle
+    //   -T_E_ACCES      a listed handle lacks RIGHT_TRANSFER or a right to pass on
+    //   -T_E_OPNOTSUPP  a listed handle is not a file that may be offered: only hypha
+    //                   ends and waterholes may
+    //   -T_E_INVAL      a bad count, flag or right; a waterhole that has no size yet
+    //   -T_E_PIPE       the other end is closed. No note is sent
+    //   -T_E_AGAIN      too many files wait: 1024 in this direction, or 65536 in all
+    //                   that this process offered
+    //   -T_E_NOMEM, -T_E_FAULT
+    //
+    // Linux's 144 is setgid, which its row consumes before the native switch
+    // (vivarium.c).
+    SYS_OFFER = 144,
+
+    // SYS_CLAIM(end, number, files_va, count, flags) -> 0: takes the files of an offer
+    // that waits at `end`, all or none, or ends the offer.
+    //   x0 = end       a hypha end, with RIGHT_READ
+    //   x1 = number    what SYS_OFFER answered
+    //   x2 = files_va  struct t_claim_file[count]: what is accepted, then what is there
+    //   x3 = count     the size of the group
+    //   x4 = flags     SYS_HANDLE_CLOSE_ON_EXEC on all of them, or 0
+    //
+    // Each new handle has exactly the rights that were asked for.
+    //
+    // With SYS_CLAIM_DROP alone in flags, and files_va and count 0, the offer ends and
+    // its files go back. The process that made it may do that too, on its own end, for
+    // which it needs RIGHT_WRITE.
+    //
+    // Returns 0, or a negative errno and the offer still waits:
+    //   -T_E_BADF    end is no hypha end with that right
+    //   -T_E_NOENT   no such offer: it was claimed, dropped or has ended, or never was
+    //   -T_E_RANGE   the group has another size
+    //   -T_E_INVAL   a bad count, flag, right or kind, with the array as it was; or a
+    //                file is not what its entry accepts, and then every entry says what
+    //                is there, with an fd of -1
+    //   -T_E_MFILE   fewer free handle numbers than files
+    //   -T_E_NOMEM   no memory, or more than this process may hold (SYS_HYPHA)
+    //   -T_E_FAULT   the array cannot be read; or it cannot be written although it could
+    //                be read, and then the offer is gone and the new handles are closed
+    //
+    // Linux's 145 is setreuid, which has no row, so a Linux Proc takes ENOSYS before the
+    // native switch (vivarium.c).
+    SYS_CLAIM = 145,
+
     // NOT A SYSCALL. One past the highest assigned number, so that
     // VIV_NATIVE_CEILING can be pinned to a value the compiler recomputes
     // rather than to a symbol a person must remember to re-point.
@@ -2885,6 +2944,36 @@ enum {
     SYS__NATIVE_TOP,
 };
 
+
+// SYS_OFFER and SYS_CLAIM. ABI: mirrored by libt and libthyla-rs.
+#define SYS_OFFER_FILES_MAX  256u
+struct t_offer_file {
+    u32 fd;
+    u32 rights;         // RIGHT_*: the most that the other side may have
+};
+_Static_assert(sizeof(struct t_offer_file) == 8 &&
+               __builtin_offsetof(struct t_offer_file, rights) == 4, "t_offer_file ABI");
+
+// The kinds of file that can be offered.
+#define SYS_OFFER_HYPHA      1u
+#define SYS_OFFER_WATERHOLE  2u
+#define SYS_OFFER_KINDS_ALL  (SYS_OFFER_HYPHA | SYS_OFFER_WATERHOLE)
+struct t_claim_file {
+    u32 kinds;          // in: SYS_OFFER_* accepted.   out: the one it is
+    u32 rights;         // in: RIGHT_* wanted.         out: those that were offered
+    u64 size;           // in: the largest accepted.   out: its size: a waterhole's own,
+                        //     or the queue that a hypha's end reads from
+    s32 fd;             // in: 0.                      out: the new handle, or -1
+    u32 _reserved;      // 0
+};
+_Static_assert(sizeof(struct t_claim_file) == 24 &&
+               __builtin_offsetof(struct t_claim_file, rights) == 4 &&
+               __builtin_offsetof(struct t_claim_file, size) == 8 &&
+               __builtin_offsetof(struct t_claim_file, fd) == 16, "t_claim_file ABI");
+
+#define SYS_CLAIM_DROP       2u     // beside SYS_HANDLE_CLOSE_ON_EXEC in the flags word
+_Static_assert(SYS_OFFER_FILES_MAX == 256u && SYS_OFFER_HYPHA == 1u &&
+               SYS_OFFER_WATERHOLE == 2u && SYS_CLAIM_DROP == 2u, "offer and claim ABI");
 
 #define SYS_HANDLE_CLOSE_ON_EXEC 1u
 _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
@@ -4555,6 +4644,10 @@ s64 sys_pci_info_handler(u64 hraw, u64 info_va);
 s64 sys_pci_map_bar_handler(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw);
 s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]);
 s64 sys_waterhole_for_proc(struct Proc *p, u64 size, u64 flags);
+s64 sys_offer_for_proc(struct Proc *p, hidx_t end, const struct t_offer_file *files,
+                       u64 count, u64 flags);
+s64 sys_claim_for_proc(struct Proc *p, hidx_t end, u64 number, struct t_claim_file *files,
+                       u64 count, u64 flags, struct Spoor **got, bool *told);
 int sys_pipe_for_proc(struct Proc *p, hidx_t *out_rd, hidx_t *out_wr);
 s64 sys_postnote_cross_for_test(struct Proc *caller, int target_pid,
                                 const char *name);

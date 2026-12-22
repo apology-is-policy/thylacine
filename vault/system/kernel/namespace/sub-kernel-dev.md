@@ -60,6 +60,14 @@ audit round 3, 2026-11-02; ARCH 7.9.1).
 those pages: whatever refers to `c` after its last descriptor is counted nowhere. The
 hypha and the waterhole have it.
 
+`offer_kind(c, &size)` is I-4's opt-in: a Dev that has it may be offered to another process
+([[sub-kernel-mycelium]]), and it says what kind of file a claimer gets and how large. 0 is a file
+that is not ready to be. `offers(c, &side)` says that `c` is an end at which offers can wait, and
+where. Both are asked under the table lock and take no lock. `dev_register` refuses either
+without `held_pages`: the first because the maker pays by it, the second because a table knows
+its last handle to a file only when it counts it. The two Devs that have `offer_kind` are the
+hypha and the waterhole, and `mycelium.opt_in` fails for a third.
+
 The first four are NULL-permitted together: a Dev without `lock` answers
 ENOLCK, as NFS without lockd does. `lock_ident` is NULL-permitted alone. A
 Dev without it matches files by `lock_same_file` alone. Only dev9p implements
@@ -141,13 +149,13 @@ bestiary, a `.wstat_native` slot on a Dev that does not set
 are structural gates rather than hygiene checks, and the first of them
 is the most interesting line in the file (Mechanism).
 
-**Sixteen of the 41 slots are mandatory; twenty-five are NULL-permitted.**
+**Sixteen of the 43 slots are mandatory; twenty-seven are NULL-permitted.**
 The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
 the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held_pages`,
-`content_versioned` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
+`offer_kind`, `offers`, `content_versioned` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
 `fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL

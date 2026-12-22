@@ -91,11 +91,19 @@ because the handle table already has the right lifetime and sharing.
 The HandleTable's size assert counts the entries (`nlockowners` replaced the
 old `_pad_lock`), and the table stays at or under 32 KiB.
 
+## The table's life
+
+A table has a reference count since 2026-12-22: one for its Proc, one for each offer it made.
+`handle_table_free` closes every slot, which ends every offer, and drops the Proc's reference. A
+process that is just then claiming or dropping one of those offers settles the count under the
+table lock and drops the last. `handle_table_put` is the only place that frees the memory.
+
 ## The held count (B-4, 2026-12-22)
 
-A Proc pays for the memory of the files its slots name: `Dev.held_pages`, today the queue
+A Proc pays for the memory of the files that its slots or its own waiting offers name:
+`Dev.held_pages`, today a waterhole's size ([[sub-kernel-waterhole]]) and the queue
 each hypha end reads from ([[sub-kernel-hypha]]). `HandleTable.held_pages` is the sum, under
-the table lock, each file once however many slots name it. It sits here and not on the
+the table lock, each file once however many slots and offers name it. It sits here and not on the
 [[sub-kernel-addrspace]] because exec replaces that and keeps the table. The bound is
 `proc_held_limit`: 128 MiB or the Proc's `page_budget` if that is smaller, none for the
 system principal.
@@ -117,6 +125,14 @@ system principal.
   one change a file's `held_pages` may see. `handle_table_free` does no arithmetic: the count goes with the table.
 - **A child at birth.** `sys_bump_inherit_fds` asks `handle_files_pages` against the child's
   own identity and budget, in the parent: past the fork the refusal would be an exit status.
+- **Offers.** `HandleTable.offered` has one record for each file that the table's own waiting
+  offers name ([[sub-kernel-mycelium]]). While a slot names the file as well, the slot pays;
+  when the last one goes (`held_leave_locked`) the pages move to `held_loose` and the record
+  says so, and a slot that comes to name the file (`ring_join_locked`) takes them back. The
+  same step ends the offers that the table made ON the file, if it is an end: in the hold that
+  vacates the slot, so no peer thread can offer in between.
+- **A claim's group.** `handle_install_group_locked` takes the lowest free numbers, charges and
+  installs up to 256 files in one walk of the table, all or none, under the caller's hold.
 - **What is not counted.** A spawn's endowment, if the parent closes its handle before the
   child's thunk installs it: 16 files for each spawn, for that long. No other reference that
   is no slot keeps the memory, because `fd_close` frees it.
@@ -501,9 +517,11 @@ slot, one object's table reference leaked, then a double release at close.
 `handle_table_free` deliberately takes **no** lock, and the justification is
 narrow enough that the code marks it a FOOTGUN: it runs only where exactly
 one live thread remains (the last-out decision reads `live_threads == 1` under
-the Proc's thread lock, [[lock-proc-threads]]), and no production path ever touches a *foreign*
-ALIVE Proc's table, because every handle op derives its Proc from
-`current_thread()->proc`. A cross-Proc accessor — a `/proc/<pid>/fd` surface
+the Proc's thread lock, [[lock-proc-threads]]), and no production path ever touches a slot of a
+*foreign* ALIVE Proc's table, because every handle op derives its Proc from
+`current_thread()->proc`. (A claim or a drop settles the held count and the offer records of the
+maker's table, under its lock and a reference; the teardown takes the lock where it meets
+those.) A cross-Proc accessor — a `/proc/<pid>/fd` surface
 inspecting a live peer — breaks that premise. That is precisely why `#66c`
 is deferred.
 
@@ -672,7 +690,7 @@ atomics for diagnostics only.
   on high slots.
 - Release may sleep; acquire may not. Anything called under the table lock
   must be non-blocking.
-- The lockless `handle_table_free` rests on "no cross-Proc handle access
+- The lockless `handle_table_free` rests on "no cross-Proc access to a slot
   exists". A cross-Proc accessor must take the table lock *and* coordinate
   with the `#926`/`#68` at-exit close.
 

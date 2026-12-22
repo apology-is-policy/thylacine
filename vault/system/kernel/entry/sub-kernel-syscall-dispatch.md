@@ -2545,6 +2545,11 @@ The pattern is reserve, do the work that can fail, install last.
 - **waterhole** (2026-12-22): `sys_waterhole_for_proc` takes the number, then the room in the
   held count, then the memory. `map_shared_for_proc` is `SYS_BURROW_MAP_FILE`'s fourth arm;
   `sys_wstat_for_proc` sends a waterhole's size, and only that, to `waterhole_resize_for_proc`.
+- **offer and claim** (2026-12-22): `sys_offer_for_proc` and `sys_claim_for_proc` check the words
+  and leave the rest to [[sub-kernel-mycelium]]. The handlers bound `count` before they allocate,
+  copy the array in once and never read it again. A claim copies it out on 0 and on a mismatch
+  (`told`), not on any other refusal. If that copy fails after a claim, the new handles are closed
+  by number and object, with references held so that no other file can have taken an address.
 
 - **connect**: `viv_sock_connect_dial` takes the socket's ctl Spoor once and
   runs `viv_sock_connect_dial_on` on it. The dial is written to it, and

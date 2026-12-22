@@ -237,7 +237,7 @@ number. The sender keeps its own handles.
 | All or nothing | A group is claimed whole. Table slots and limits are reserved first; if one fails, nothing has moved |
 | Dropping | Either side can drop an unclaimed offer: the sender if its message could not be sent, the receiver if it does not want it. Closing your end drops everything you offered on it |
 | Once | A number is claimed once and never used again on that hypha. An end can have several holders, in one process or more; if two claim at once, one gets the group and the other an error |
-| Limit | 1024 files unclaimed for each direction. Beyond it the offer fails with `EAGAIN`. Their size is bounded by what the sender may hold (section 9) |
+| Limit | 1024 files unclaimed for each direction, and 65536 over all that one process has offered. Beyond either the offer fails with `EAGAIN`. Their size is bounded by what the sender may hold (section 9); the second number bounds the kernel's records of them, which are not counted: 4 MiB at most |
 | Order | An offer is claimable from the moment `SYS_OFFER` returns, so a number in a message is good unless the offer has ended |
 
 ### 6.1 When an offer ends
@@ -348,6 +348,7 @@ receiver accepts, and is overwritten:
 | `rights` (32 bits) | The rights wanted | The rights offered |
 | `size` (64 bits) | The largest size accepted | The size it is |
 | `fd` (32 bits) | 0 | The new handle, or -1 |
+| reserved (32 bits) | 0 | 0 |
 
 - **The receiver gets the rights it asked for, exactly.** They are the least it accepts, so
   the claim fails if one of them was not offered. A receiver that will only read asks for
@@ -371,9 +372,10 @@ offer names it on its own end and needs the write right; another holder of that 
 | `EOPNOTSUPP` | offer | A listed file's device may not be offered |
 | `EINVAL` | both | A bad count, flag, right or kind; a waterhole that has no size yet; a mismatch |
 | `EPIPE` | offer | The other end is closed. No `pipe` note is sent: nobody writes by accident here |
-| `EAGAIN` | offer | 1024 files already wait in this direction |
+| `EAGAIN` | offer | Too many files wait, in this direction or over all that the process offered |
 | `ENOENT` | both | No such offer: it was claimed, dropped or has ended, or never was |
 | `EMFILE`, `ENOMEM` | claim | No room in the handle table, or in what the process may hold. The offer still waits |
+| `ENOMEM` | both | No memory for the kernel's own record |
 
 ## 7. The rule in the architecture
 

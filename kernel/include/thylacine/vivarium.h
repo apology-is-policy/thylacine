@@ -658,7 +658,11 @@ enum {
 // SYS_HYPHA lands at 142 (operator votes 2026-12-22), over reboot, which has no row;
 // its argument is in vivarium.c. SYS_WATERHOLE lands at 143 (the same votes), over
 // setregid, which has none either.
-#define VIV_NATIVE_CEILING 143
+//
+// SYS_OFFER lands at 144 and SYS_CLAIM at 145 (the same votes), over setgid, which now
+// has an argument of its own in vivarium.c, and setreuid, which has no row. The lowest
+// row still argued by the ceiling is setuid (146).
+#define VIV_NATIVE_CEILING 145
 
 // -----------------------------------------------------------------------------
 // TIER 2 — translators (V-2b).

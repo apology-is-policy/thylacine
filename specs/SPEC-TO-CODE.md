@@ -485,8 +485,8 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 | `HandleClose(p, h)` | `kernel/handle.c::handle_close(struct Proc *, hidx_t)` (P2-Fc) | Releases h from p's table. Decrements kobj's refcount; cascades to burrow_unref / kobj_mmio_unref / kobj_irq_unref / kobj_dma_unref (P4-Ic5b1b) if last handle. |
 | `HandleDup(p, h, new_rights)` | `kernel/handle.c::handle_dup(struct Proc *, hidx_t, rights_t new_rights)` (P2-Fc + P4-Ib hw reject) | Creates a fresh handle in p's table sharing h's kobj with rights ⊆ h.rights. Rejects elevated rights with -EINVAL; **rejects hw-kobj kinds entirely** (NoHwDup, P4-Ib). |
 | `BuggyDupElevate(p, h, new_rights)` | (none — bug class statically prevented) | The impl's `handle_dup` checks `(new_rights & h->rights) == new_rights` (subset test) before insert. A future caller that bypasses this check would re-introduce the bug. |
-| `Offer(src, dst, h, new_rights)` | OWED, B-4 stage 5: `SYS_OFFER` | The Dev opt-in test and `RIGHT_TRANSFER` before anything waits. |
-| `Claim(dst, o, new_rights)`, `Drop(o)` | OWED, B-4 stage 5: `SYS_CLAIM` | The claimer installs into its own table. |
+| `Offer(src, dst, h, new_rights)` | `kernel/mycelium.c::mycelium_offer`, `offer_check_locked` | The Dev opt-in test (`Dev.offer_kind`) and `RIGHT_TRANSFER` before anything waits. |
+| `Claim(dst, o, new_rights)`, `Drop(o)` | `mycelium_claim` (`claim_accepts`, `handle_install_group_locked`), `mycelium_drop` | The claimer installs into its own table, with the rights it asked for, none beyond those offered. |
 | `BuggyHwTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | No path that crosses a Proc boundary has a case for KObj_MMIO/IRQ/DMA/Interrupt. `_Static_assert` over the kobj_kind enum ensures every kind is accounted for; a future addition that's transferable must be added explicitly. |
 | (NO spec action -- a declared MODEL GAP, 2026-09-21) | `kernel/syscall.c::sys_seat_import_handler` (`SYS_SEAT_IMPORT` = 122) | The ONE kernel-mediated exception to I-5 (ARCH section 28 I-5 row; `docs/GRAPHICAL-SAK-OWNERSHIP.md`). It mints a SECOND `KObj_DMA` handle, in a Proc that is not the creator, on a buffer the creator still holds -- so `HwHandlesAtOrigin`, read literally, does not describe the tree any more, and `handles.tla` has no action for it (the model's hw partition has exactly one holder per kobj). It is NOT `BuggyHwTransfer`: nothing moves (the creator keeps its handle, the import is a refcount pin via `kobj_dma_ref`), nothing is caller-named (the buffer is resolved by `weft_share_claim_from(share_id, peer.stripes)` -- a share the ACCEPTED CONNECTION PEER's live incarnation registered, never a PA or a handle index from the caller), and the admissible set is two kinds only (`dma->weave` / `dma->gpu_bo`; MMIO, IRQ, PCI, plain DMA, ANON and hostmem are refused). The caller must be the boot-designated seat service (`proc_is_seat_service`), hold `CAP_HW_CREATE`, and pass its own I-34 allowance (`allowance_permits` + `allowance_handle_alloc`, the revoke-raced two-step). Validated by PROSE + the in-session review (spec-first is suspended for new surfaces); if spec-first is re-enabled here, the owed change is an `ImportPin(svc, peer, k)` action plus `HwHandlesAtOrigin` weakened to "origin, OR the designated seat service through a live peer share", with a buggy cfg for the caller-named-buffer form. Runtime witness: `ls-graphical-sak*.exp` (the positive path); the refusal arms have NO kernel test yet -- owed. |
 | `BuggyAccountTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | The five-way partition's static asserts in `handle.h` and the same absent cases as `BuggyHwTransfer`. |
@@ -4343,16 +4343,15 @@ socket table's holds), which extincts on the first inverted acquire.
 ## mycelium.tla -- offer and claim (B-4, model-first, 2026-12-22)
 
 Written before the code, for `docs/BROWSER-IPC-DESIGN.md` section 6 and ARCH
-18.6. There is no action-to-source mapping yet; the implementation commit fills
-the table.
+18.6.
 
-| action | binds to (OWED, B-4 stages 3 to 5) |
+| action | binds to |
 |---|---|
-| `MakeHypha`, `MakeWater` | `SYS_HYPHA`, `SYS_WATERHOLE`; the count against the maker's limit |
-| `Dup`, `Close`, `Spawn`, `Exit` | the handle table's own paths, with the count kept beside the table. `Close` and `Exit` also end the offers the process made |
-| `Offer` | `SYS_OFFER` |
-| `Claim`, `Drop` | `SYS_CLAIM`. A claim is ONE step here: the code allocates first and then checks, counts, installs and removes the offer in one hold of the hypha's lock |
-| `Settle` | the release work list: ending an offer can close an end, which ends the offers waiting there |
+| `MakeHypha`, `MakeWater` | `sys_hypha_for_proc`, `sys_waterhole_for_proc`; the count against the maker's limit (`held_charge_locked`) |
+| `Dup`, `Close`, `Spawn`, `Exit` | the handle table's own paths, with the count kept beside the table. `Close` and `Exit` also end the offers the process made: `mycelium_left_locked`, from `held_leave_locked` and `handle_table_free` |
+| `Offer` | `mycelium_offer` |
+| `Claim`, `Drop` | `mycelium_claim`, `mycelium_drop`. A claim is ONE step here: the code allocates first and then checks, counts, installs and removes the offer in one hold of the claimer's table and the box |
+| `Settle` | `mycelium_release`, a work list: ending an offer can close an end, which ends the offers waiting there (`offer_box_shut`) |
 
 | property | what it says |
 |---|---|

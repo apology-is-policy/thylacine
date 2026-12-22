@@ -35,6 +35,7 @@
 #include <thylacine/loom_service_syscall.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/mmio_handle.h>
+#include <thylacine/mycelium.h>
 #include <thylacine/notes.h>
 #include <thylacine/page.h>
 #include <thylacine/path.h>    // struct Path (SYS_FD2PATH reads ->s/->len; #66)
@@ -1650,6 +1651,98 @@ s64 sys_waterhole_for_proc(struct Proc *p, u64 size, u64 flags) {
     }
     handle_held_unreserve(p, pages);
     handle_unreserve(p, h);
+    return rc;
+}
+
+// =============================================================================
+// SYS_OFFER, SYS_CLAIM — how an open file crosses between processes (I-4).
+// =============================================================================
+
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_offer_for_proc(struct Proc *p, hidx_t end, const struct t_offer_file *files,
+                       u64 count, u64 flags) {
+    if (!p)                                                  return -1;
+    if (flags || count == 0 || count > SYS_OFFER_FILES_MAX)  return -T_E_INVAL;
+    struct handle_file *f = kmalloc((size_t)count * sizeof(*f), 0);
+    if (!f)                                                  return -T_E_NOMEM;
+    s64 rc = 0;
+    for (u32 i = 0; i < count; i++) {
+        if (!files[i].rights || (files[i].rights & ~RIGHT_ALL)) rc = -T_E_INVAL;
+        f[i] = (struct handle_file){ .h = sys_hidx_arg(files[i].fd),
+                                     .rights = files[i].rights };
+    }
+    if (rc == 0) rc = mycelium_offer(p, end, f, (u32)count);
+    kfree(f);
+    return rc;
+}
+
+static s64 sys_offer_handler(u64 end, u64 files_va, u64 count, u64 flags) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc)                                      return -1;
+    if (flags || count == 0 || count > SYS_OFFER_FILES_MAX)  return -T_E_INVAL;
+    size_t bytes = (size_t)count * sizeof(struct t_offer_file);
+    struct t_offer_file *files = kmalloc(bytes, 0);
+    if (!files)                                              return -T_E_NOMEM;
+    s64 rc = uaccess_copy_in(files, files_va, bytes) != 0
+           ? -T_E_FAULT
+           : sys_offer_for_proc(t->proc, sys_hidx_arg(end), files, count, flags);
+    kfree(files);
+    return rc;
+}
+
+// Everything of a claim but the copies. On 0 each got[i] has a reference that the
+// caller drops; `files` is worth copying out then, and when *told.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_claim_for_proc(struct Proc *p, hidx_t end, u64 number, struct t_claim_file *files,
+                       u64 count, u64 flags, struct Spoor **got, bool *told) {
+    *told = false;
+    if (!p)                                                  return -1;
+    if (flags == SYS_CLAIM_DROP)
+        return count ? -T_E_INVAL : mycelium_drop(p, end, number);
+    if (flags & ~(u64)SYS_HANDLE_CLOSE_ON_EXEC)              return -T_E_INVAL;
+    if (count == 0 || count > SYS_OFFER_FILES_MAX)           return -T_E_INVAL;
+    for (u32 i = 0; i < count; i++) {
+        const struct t_claim_file *w = &files[i];
+        if (!w->kinds || (w->kinds & ~SYS_OFFER_KINDS_ALL) ||
+            !w->rights || (w->rights & ~RIGHT_ALL) || w->fd || w->_reserved)
+            return -T_E_INVAL;
+    }
+    return mycelium_claim(p, end, number, files, (u32)count, flags != 0, got, told);
+}
+
+static s64 sys_claim_handler(u64 end, u64 number, u64 files_va, u64 count, u64 flags) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc)                                      return -1;
+    struct Proc *p = t->proc;
+    bool told;
+    if (flags == SYS_CLAIM_DROP)
+        return files_va ? -T_E_INVAL
+             : sys_claim_for_proc(p, sys_hidx_arg(end), number, NULL, count, flags, NULL,
+                                  &told);
+    if (count == 0 || count > SYS_OFFER_FILES_MAX)           return -T_E_INVAL;
+
+    size_t bytes = (size_t)count * sizeof(struct t_claim_file);
+    struct t_claim_file *files = kmalloc(bytes, 0);
+    struct Spoor       **got   = kmalloc((size_t)count * sizeof(*got), 0);
+    s64 rc = -T_E_NOMEM;
+    if (files && got) {
+        rc = -T_E_FAULT;
+        if (uaccess_copy_in(files, files_va, bytes) == 0) {
+            rc = sys_claim_for_proc(p, sys_hidx_arg(end), number, files, count, flags, got,
+                                    &told);
+            bool have = rc == 0;
+            if ((have || told) && uaccess_copy_out(files_va, files, bytes) != 0) {
+                rc = -T_E_FAULT;
+                // Only what is still the claim's own: a peer thread may have closed one
+                // and put another file at its number.
+                for (u32 i = 0; have && i < count; i++)
+                    (void)handle_close_obj(p, files[i].fd, KOBJ_SPOOR, got[i]);
+            }
+            for (u32 i = 0; have && i < count; i++) spoor_clunk(got[i]);
+        }
+    }
+    kfree(got);
+    kfree(files);
     return rc;
 }
 
@@ -18868,6 +18961,16 @@ static void syscall_native_switch(struct exception_context *ctx) {
                                                    ctx->regs[1]);
         return;
     }
+
+    case SYS_OFFER:
+        ctx->regs[0] = (u64)sys_offer_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2],
+                                              ctx->regs[3]);
+        return;
+
+    case SYS_CLAIM:
+        ctx->regs[0] = (u64)sys_claim_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2],
+                                              ctx->regs[3], ctx->regs[4]);
+        return;
 
     case SYS_SET_NONBLOCK:
         ctx->regs[0] = (u64)sys_set_nonblock_handler(ctx->regs[0], ctx->regs[1]);

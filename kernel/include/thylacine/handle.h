@@ -242,6 +242,11 @@ _Static_assert(__builtin_offsetof(struct Handle, magic) == 0,
 #define PROC_LOCK_OWNER_MAX 128
 
 struct Spoor;
+struct offer;       // <thylacine/mycelium.h>
+struct offered;     // <thylacine/mycelium.h>
+
+// The files a table's own waiting offers name, by address (struct offered).
+#define HANDLE_OFFERED_BUCKETS 64u
 
 struct lock_owner_ent {
     struct Spoor *spoor;    // ref-held by the table; NULL = free
@@ -270,15 +275,21 @@ struct HandleTable {
     // reservation is not an install, so a call that fails after reserving
     // leaves it unchanged: the tests' witness that nothing was published.
     u64           installs;
-    // Pages the Proc pays for in the files its slots name (Dev.held_pages), each
-    // file once however many slots name it (I-32). It is here and not on the
-    // address space because exec replaces that and keeps the table. A file's
-    // pages stay in the count until the release that gives them back is over, and
-    // are in it before they are allocated (handle_held_reserve), so it can run high
-    // for a moment and never low; held_loose is that part of it, which no slot
-    // names: a fork's child does not get it.
+    // Pages the Proc pays for in the files that its slots or its own waiting offers
+    // name (Dev.held_pages), each file once however many do (I-32). It is here and
+    // not on the address space because exec replaces that and keeps the table. A
+    // file's pages stay in the count until the release that gives them back is over,
+    // and are in it before they are allocated (handle_held_reserve), so it can run
+    // high for a moment and never low. held_loose is the part that no slot names:
+    // these two, and a file that only an offer names. A fork's child does not get it.
     u32           held_pages;
     u32           held_loose;
+    // One reference for the Proc and one for each offer of its making, so that a
+    // process that claims or drops one can still settle the count after the maker
+    // has gone. Atomic; the rest of the table ends with the Proc's.
+    int           ref;
+    u32           offering;     // files in its own offers that are not released yet
+    struct offered *offered[HANDLE_OFFERED_BUCKETS];
     u64           cloexec[HANDLE_CLOEXEC_WORDS];
     struct lock_owner_ent lockowners[PROC_LOCK_OWNER_MAX];
     struct Handle slots[PROC_HANDLE_MAX];
@@ -287,11 +298,11 @@ struct HandleTable {
 _Static_assert(PROC_HANDLE_MAX <= 65536, "a slot's ring links are 16 bits");
 _Static_assert(sizeof(struct lock_owner_ent) == 16, "lock_owner_ent: 16 bytes");
 _Static_assert(sizeof(struct HandleTable) ==
-                   24 + 8 * HANDLE_CLOEXEC_WORDS + 16 * PROC_LOCK_OWNER_MAX +
-                   24 * PROC_HANDLE_MAX,
+                   32 + 8 * HANDLE_OFFERED_BUCKETS + 8 * HANDLE_CLOEXEC_WORDS +
+                   16 * PROC_LOCK_OWNER_MAX + 24 * PROC_HANDLE_MAX,
                "HandleTable size pinned at 8 (lock + count) + the install count "
-               "+ the held pages + the cloexec bitmap + the lock owners + PROC_HANDLE_MAX * "
-               "sizeof(Handle)");
+               "+ the held pages + the references + its offers + the cloexec bitmap + "
+               "the lock owners + PROC_HANDLE_MAX * sizeof(Handle)");
 _Static_assert(sizeof(struct HandleTable) <= 32768,
                "the table stays one order-3 allocation");
 _Static_assert(HANDLE_CLOEXEC_WORDS * 64 >= PROC_HANDLE_MAX,
@@ -310,11 +321,21 @@ void handle_init(void);
 // (magic == 0). Returns NULL on OOM.
 struct HandleTable *handle_table_alloc(void);
 
-// Release a HandleTable. Closes any open handles first (zeros their
-// slots; at v1.0 P2-Fc no underlying kobj refcount is decremented —
-// P2-Fd integrates burrow_unref for KOBJ_BURROW; future phases wire the
-// other kinds).
+// The Proc is done with its HandleTable: closes every open handle, which ends every
+// offer it made, then drops the Proc's reference.
 void handle_table_free(struct HandleTable *t);
+
+// An offer's reference on its maker's table (kernel/mycelium.c). The last put frees
+// the memory, here and nowhere else.
+void handle_table_get(struct HandleTable *t);
+void handle_table_put(struct HandleTable *t);
+// The table's lock, for an offer's and a claim's one hold, and a live slot under it:
+// NULL for a number that names nothing. A lock taken inside must be a leaf.
+void handle_table_lock(struct HandleTable *t);
+void handle_table_unlock(struct HandleTable *t);
+const struct Handle *handle_slot_locked(const struct HandleTable *t, hidx_t h);
+// `pages` that no slot and no offer of t names any more have been given back.
+void handle_held_gone(struct HandleTable *t, u32 pages);
 
 // Allocate a handle in p's table.
 //
@@ -363,6 +384,19 @@ struct handle_file {
 };
 int    handle_install_reserved_files(struct Proc *p, const struct handle_file *f,
                                      u32 n, bool cloexec, u32 paid);
+// A claim's files: g->f[0, n) go to the n lowest free numbers of p's table, which the
+// caller has locked, each with a new reference. 0 with the numbers in f[].h, or
+// -T_E_MFILE / -T_E_NOMEM with nothing installed. A file may be listed twice. The
+// table is walked once, whatever n is; the rest of `g` is room for that.
+#define HANDLE_GROUP_MAX 256
+struct handle_group {
+    struct handle_file f[HANDLE_GROUP_MAX];
+    hidx_t             peer[HANDLE_GROUP_MAX];      // a slot that names f[i].c already
+    u16                seat[2 * HANDLE_GROUP_MAX];  // files by address: the first that
+                                                    // is c, plus one
+};
+int    handle_install_group_locked(struct Proc *p, struct handle_group *g, u32 n,
+                                   bool cloexec);
 int    handle_dup_into_reserved(struct Proc *p, hidx_t src, hidx_t h, bool cloexec);
 void   handle_unreserve(struct Proc *p, hidx_t h);
 // The pages a Proc born with exactly these files pays for.

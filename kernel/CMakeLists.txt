@@ -140,6 +140,7 @@ set(KERNEL_SRCS
     9p_srvconn_transport.c
     pipe.c
     hypha.c
+    mycelium.c
     waterhole.c
     poll.c
     srvconn.c
@@ -270,6 +271,7 @@ set(KERNEL_TEST_SRCS
     test/test_pipe_blocking.c
     test/test_hypha.c
     test/test_waterhole.c
+    test/test_mycelium.c
     test/test_poll.c
     test/test_srvconn.c
     test/test_pts.c

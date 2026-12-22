@@ -1060,6 +1060,68 @@ static inline long t_waterhole(size_t size, unsigned long flags) {
     return x0;
 }
 
+// t_offer — offer `count` open files, 1 to 256, to whoever holds the other end of the
+// hypha end `end` (SYS_OFFER). Only hypha ends and waterholes can go, from handles with
+// T_RIGHT_TRANSFER, and only with rights that the handle has. Returns the number that
+// t_claim takes, to be sent in a message, or a negative errno with nothing offered. The
+// offer ends unclaimed when this process closes its last handle to `end` or exits, so
+// keep it open until the other side has answered.
+struct t_offer_file {
+    unsigned fd;
+    unsigned rights;            // T_RIGHT_*: the most the other side may have
+};
+#define T_SYS_OFFER 144
+__attribute__((always_inline))
+static inline long t_offer(long end, const struct t_offer_file *files, size_t count) {
+    register long x0 __asm__("x0") = end;
+    register long x1 __asm__("x1") = (long)files;
+    register long x2 __asm__("x2") = (long)count;
+    register long x3 __asm__("x3") = 0;
+    register long x8 __asm__("x8") = T_SYS_OFFER;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8)
+                      : "memory", "cc");
+    return x0;
+}
+
+// t_claim — take the `count` files of the offer `number` that waits at `end`, all or
+// none (SYS_CLAIM). Each entry says what is accepted and is overwritten with what is
+// there and the new fd, which has exactly the rights asked for. `flags`:
+// T_HANDLE_CLOSE_ON_EXEC or 0. Returns 0, or a negative errno with the offer still
+// waiting; -EINVAL with every fd -1 when a file is not what its entry accepts.
+#define T_OFFER_HYPHA     1u
+#define T_OFFER_WATERHOLE 2u
+struct t_claim_file {
+    unsigned      kinds;        // T_OFFER_*: those accepted, then the one it is
+    unsigned      rights;       // T_RIGHT_*: those wanted, then those offered
+    unsigned long size;         // the largest accepted, then its size
+    int           fd;           // 0, then the new fd or -1
+    unsigned      reserved;     // 0
+};
+_Static_assert(sizeof(struct t_offer_file) == 8 && sizeof(struct t_claim_file) == 24,
+               "the records of SYS_OFFER and SYS_CLAIM");
+#define T_SYS_CLAIM  145
+#define T_CLAIM_DROP 2u
+__attribute__((always_inline))
+static inline long t_claim(long end, long number, struct t_claim_file *files, size_t count,
+                           unsigned long flags) {
+    register long x0 __asm__("x0") = end;
+    register long x1 __asm__("x1") = number;
+    register long x2 __asm__("x2") = (long)files;
+    register long x3 __asm__("x3") = (long)count;
+    register long x4 __asm__("x4") = (long)flags;
+    register long x8 __asm__("x8") = T_SYS_CLAIM;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+                      : "memory", "cc");
+    return x0;
+}
+
+// t_offer_drop — end the offer `number` unclaimed: one that waits at `end`, or one this
+// process made on it.
+__attribute__((always_inline))
+static inline long t_offer_drop(long end, long number) {
+    return t_claim(end, number, 0, 0, T_CLAIM_DROP);
+}
+
 // t_map_shared — map `length` bytes of a waterhole's own memory from `offset`
 // (SYS_BURROW_MAP_FILE with BURROW_MAP_SHARED), read-only or, through an fd with the
 // write right, read-write. `prot`: 1 (R) or 3 (RW). Returns the address, or a

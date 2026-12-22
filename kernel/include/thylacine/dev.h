@@ -44,6 +44,7 @@ struct poll_snap;   // <thylacine/poll.h>; a remote fd's snapshot slot (.poll_sn
 struct t_stat;      // <thylacine/syscall.h>; the SYS_FSTAT native metadata record
 struct t_timespec;  // <thylacine/syscall.h>; a SYS_WSTAT time
 struct t_file_lock; // <thylacine/syscall.h>; SYS_FILE_LOCK's TEST answer
+struct offer_box;   // <thylacine/mycelium.h>; what waits at the ends of a connection
 
 // Dev.lock_sync's `how`.
 #define DEV_LOCK_SYNC_RELEASE 1u
@@ -356,6 +357,18 @@ struct Dev {
     //     (a call in flight, a mount, a Loom registration) is counted nowhere.
     //     NULL-permitted: nothing is counted.
     u32           (*held_pages)(struct Spoor *c);
+    //   offer_kind(c, &size) -- which kind of file c is to a process that is offered
+    //     it (SYS_OFFER_HYPHA, ...), and its size; 0 while it is not ready to be. A
+    //     Dev without it is never offered (I-4), and one may have it only when its
+    //     last close waits for no other process and c reaches nothing but itself
+    //     (BROWSER-IPC-DESIGN 6.3). It must have held_pages, which is how the maker
+    //     of an offer pays for it. Takes no lock and never waits. NULL-permitted.
+    //   offers(c, &side) -- c is an end of a connection that offers can wait at: its
+    //     box, and which side of it c is. Its fd_close shuts that side
+    //     (offer_box_shut) and releases what waited there. It must have held_pages,
+    //     which is how a table knows its last handle to c. As offer_kind otherwise.
+    u32               (*offer_kind)(struct Spoor *c, u64 *size);
+    struct offer_box *(*offers)(struct Spoor *c, u32 *side);
     bool          (*lock_held)(struct Spoor *c);
 
     // I/O.
