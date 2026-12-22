@@ -31,6 +31,12 @@ Voted by the operator on 2026-12-22:
 | 15 | Such a child when its parent ends | It is killed (10.2) |
 | 16 | `gallery` | Uses the same confined decoder as `view` (10.1) |
 | 17 | "Do not wait" on a hypha's end | Belongs to each handle, not to the open file (section 4) |
+| 18 | Sessions with a file server | Refused to a child without a root (10.2) |
+| 19 | What a Loom ring takes | Only files of a 9P server, for every program (LOOM.md 8.2a) |
+| 20 | `SCM_RIGHTS` in Pouch | Left out (section 11) |
+| 21 | A file as the starting point of an open | `ENOTDIR`, for every program (section 10) |
+| 22 | `SYS_PIPE` without memory | `ENOMEM`, for every program. Pouch answers `ENFILE`, as Linux does |
+| 23 | A terminal in a child without a root | It may read and write it, not control it (10.2) |
 
 
 A hypha is one thread of a mycelium, and connects two ends. A waterhole is where
@@ -493,6 +499,11 @@ A page budget of N pages therefore bounds three counts, each at N: what the proc
 it has mapped, and the memory of its own address space. A child that means harm can use all
 three, so its parent has to reckon with three times the budget it gave.
 
+Some kernel memory is in none of the three, under limits of its own. The 1024 handles of a
+process bound its pipes, 8 KiB each from the user pool, and the kernel's record of a Loom ring, one or
+two pages: together at most 8 MiB. Each thread has a kernel stack of 16 KiB. What a ring needs
+to hold operations back is made with the ring and counted with it.
+
 The price is that shared memory is counted several times. Two processes that share one
 4K picture of 32 MiB each pay 32. That is deliberate, and it is what R means in the accounting
 document.
@@ -528,7 +539,7 @@ the spawner holds open, or none.
   four different answers (-1, `EINVAL`, `EBADF`, `EIO`); they are all `ENOENT` now.
 - Either way it stands at "/". The spawner's working directory is a name in the
   spawner's tree and means nothing in another.
-- With "none", there are four more things it may not do, and it ends with its parent
+- With "none", there are five more things it may not do, and it ends with its parent
   (10.2).
 - The program itself is looked up in the spawner's namespace, before the child exists.
 - It needs no permission: the child can only end up with less than the spawner has. The kernel
@@ -536,19 +547,27 @@ the spawner holds open, or none.
   and a mount on that directory stays a mount, for the child to cross.
 
 A process with no root can still reach what needs no name. This is the list, made by reading
-every system call (audit rounds 1 and 2 each found something missing):
+every system call (audit rounds 1 to 3 each found something missing):
 
 - **The files it was given**, as far as their rights go. To change a file's mode, group or
   times it needs the write right here, though a process with a root does not: that one could
-  open the file by its name anyway, and this one cannot. A directory is the exception: it can make
-  that its root (`SYS_CHROOT` asks only for the read right), and then creates, renames and
-  removes there with the user's full authority. So a directory given to such a child is that
-  directory given whole.
+  open the file by its name anyway, and this one cannot. It cannot get the same file again with
+  more rights: only a directory can be the starting point of an open (vote 21), it cannot mount a file
+  (a mounted file has a name), and `SYS_WEFT_MAP`, whose mapping can be written, asks for the write
+  right here. Two kinds of handle give more than they seem to. A **directory** can become its
+  root (`SYS_CHROOT` asks only for the read right), and then it creates, renames and removes
+  there with the user's full authority: a directory given to such a child is that directory given
+  whole. And a handle opened with **`O_PATH`** always has the write right, so the child can change that
+  file's mode. Give it a file opened for reading instead.
 - **What a file shares with everybody who holds it.** The child can read the path the file was
   opened by. It can move the shared cursor, and set "do not wait" on every file except a hypha,
   where that belongs to each holder (section 4). With the read right it can take a read lock, which
-  keeps writers out while it lives, and can have the file's server write everything to disk
-  (`fsync`). To be safe from all of that, give it a waterhole with a copy, as `view` does.
+  keeps writers out. The lock belongs to the open file and not to the child: it goes when the last
+  handle to that file is closed, so a parent that keeps its own handle keeps the lock after the child
+  has gone. It can also have the file's server write everything to disk (`fsync`). To be safe from all of
+  that, give it a waterhole with a copy, as `view` does.
+- **A terminal it was given**, to read and to write, but not to control (10.2). `Command` hands on
+  the parent's three standard files when nothing else is said, so say something else.
 - **Things of its own**: threads, memory, hyphae, waterholes, pipes and Loom rings (which take
   only files of a 9P server, LOOM.md 8.2a), within its limits, and accounts below its own to divide them.
 - **The capabilities it was given**, and one that was granted to it by name
@@ -561,10 +580,10 @@ every system call (audit rounds 1 and 2 each found something missing):
 - **What it is and when it is**: its user and group numbers, the clock, and the notes that
   others send it.
 
-`mycelium-probe` runs at every boot. It asks a confined child for eleven things, and a plain
+`mycelium-probe` runs at every boot. It asks a confined child for twelve things, and a plain
 one, which must reach them all: a path, a relative path, the environment, a program, a child, a second
-thread, shared and private memory over its budget, the system console, a capability, and a
-session with a file server.
+thread, shared and private memory over its budget, the system console, a capability, a session
+with a file server, and to write a file it was given for reading.
 
 Plan 9 has this as `rfork(RFCNAMEG)`: the child starts with a clean name space, and
 builds a new one by mounting an open file it was given. Fuchsia gives a new
@@ -614,7 +633,7 @@ If `view` itself is killed during a decode, the decoder is killed with it (10.2)
 
 ### 10.2 What it may not do
 
-Five rules hold for a child that is started with no root. Votes 14, 15 and 18 chose the
+Six rules hold for a child that is started with no root. Votes 14, 15, 18 and 23 chose the
 strict side of each: it can be loosened later without breaking a program, and the other
 direction could not.
 
@@ -624,6 +643,7 @@ direction could not.
 | It cannot start child processes: `rfork` answers `EACCES`. `SYS_SPAWN_FULL_ARGV` looks its program up first, so that is `ENOENT`, and `EACCES` once the child has made a directory it holds its root. The older spawn calls answer -1, as they do to everything | It could make copies of itself, each with a budget of its own, and signal them; ending it would not end them |
 | It cannot print with `SYS_PUTS`, which answers `EACCES` | That call needs no handle and writes on the system console, which can be the user's terminal: escape sequences, or a false password prompt. The program that started the decoder checks its messages for that very reason |
 | It cannot start a session with a file server: `SYS_ATTACH_9P` and `SYS_ATTACH_9P_SRV` answer `EACCES` | It could be that server itself, over two pipes. The kernel keeps what it has read from a server, up to 128 MiB for a session, for everybody who uses it, so no budget counts that; and the server decides which files may be kept |
+| It cannot control a terminal: `SYS_TTY_ACQUIRE`, `SYS_TTY_SET_FG` and `SYS_TTY_CONT` answer `EACCES` | It is in its parent's session, and gets the parent's terminal when nothing else is said. It could take the foreground from the shell, and set stopped jobs going |
 | It is killed when its parent ends, by the rule that already ends a held child (`docs/DEBUG-FS-DESIGN.md`, "The orphan rule") | A decoder that a picture took over would stay, connected to nothing, with its memory and its share of the processor |
 
 **Ended, it goes at once.** When a process exits, the kernel closes its files, and that can wait
@@ -632,7 +652,8 @@ lets that wait go on, and only a second one ends it (ARCH 7.9.1 part B). A child
 could use this to stay, with a lock on a file it was given whose server has stopped
 answering. So for such a child the first `kill`, and the end of its parent, end the wait too. What
 was left to do goes to a kernel thread, so buffered bytes still arrive if the server is an honest
-one. An exit of its own stays orderly.
+one, and a lock is still given up. Both may happen after `wait` has returned. An exit of its own stays
+orderly, and there they happen before.
 
 **When they begin.** The kernel marks the child confined before anything can reach it, and
 nothing takes the mark off. A mark that the child set as its first act would come too late:
@@ -690,6 +711,7 @@ message cannot be sent.
 |---|---|
 | `socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` | A hypha, whose ends are plain descriptors: `read`, `write` and `poll` need nothing, and a child that inherits one can use it. The type is the size of the queues, 32 or 64 KiB, which `fstat` shows to every holder. `shutdown` is refused, because an end closes whole. Two things differ from Linux: a child's descriptor starts waiting (section 4: "do not wait" is each handle's own), and a short `read` on a packet end leaves the rest for the next call |
 | `sendmsg`, `recvmsg` | On such a pair, without `SCM_RIGHTS` (below) |
+| `pipe`, `pipe2` | As before. `EMFILE` for a full table, `ENFILE` when there is no memory for a pipe (vote 22) |
 | `memfd_create`, one `ftruncate`, `mmap(MAP_SHARED)` | A waterhole. A second size change fails |
 | Process-shared mutexes and semaphores | Work in a waterhole, on section 4.2's key |
 
