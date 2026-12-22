@@ -1,6 +1,7 @@
 // view [--check | --embed] <file | -> -- the inline-media viewer (I-47,
-// HALCYON.md 14.7). Sniff the file; a recognized image decodes HERE (the
-// sacrificial process), is reduced to the pane's current per-image limit, and
+// HALCYON.md 14.7). Sniff the file; a recognized image is decoded by `view-decode`,
+// a process that can reach nothing but the picture (BROWSER-IPC-DESIGN 10.1), is
+// reduced to the pane's current per-image limit, and
 // its raster is handed to halcyond over the pane's channel. The interactive
 // form passes anything else to `cat`. `--check` (decode, show nothing) and
 // `--embed` (place, print only the reference) are for programs, and never do
@@ -13,6 +14,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 #[global_allocator]
@@ -22,14 +24,15 @@ use libthyla_rs::eprintln;
 use libthyla_rs::env;
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::File;
+use libthyla_rs::handle::Rights;
 use libthyla_rs::io;
-use libthyla_rs::process::Command;
+use libthyla_rs::mycelium::{hypha, Accept, Claimed, Hypha, Waterhole};
+use libthyla_rs::notes::{self, NoteTarget};
+use libthyla_rs::poll::{AsFd, PollEvents, PollSet, PollTimeout};
+use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::{t_close, t_open, t_read, t_write, T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT};
 
-use view::{
-    decode_jpeg, decode_png, fit, jpeg_dimensions, png_dimensions, sniff, within_pixel_budget, Kind, Raster, READ_CAP,
-    VIEW_MAX_PIXELS,
-};
+use view::{fit, sniff, Answer, Kind, Raster, ANSWER_MAX, DECODER_PAGES, NOT_A_PICTURE, READ_CAP};
 
 const USAGE: &str = "usage: view [--check | --embed] <file | ->\n";
 
@@ -142,36 +145,98 @@ fn read_input(path: &str) -> Result<Vec<u8>, String> {
     io::slurp_capped(&mut f, READ_CAP).map_err(read_error)
 }
 
-/// Refuse an over-budget image from its headers BEFORE the heap-hungry decode
-/// (the heap grows to hold whatever the decode asks, so the pixel budget is its
-/// only bound); malformed headers are refused here too.
-fn within_budget(dims: Result<(u32, u32), &'static str>) -> Result<(), String> {
-    match dims {
-        Ok((w, h)) if !within_pixel_budget(w, h, VIEW_MAX_PIXELS) => Err(format!(
-            "image too large ({}x{}; over the {} Mpx budget)",
-            w,
-            h,
-            VIEW_MAX_PIXELS >> 20
-        )),
-        Ok(_) => Ok(()),
-        Err(e) => Err(String::from(e)),
+/// The decoder, by its absolute path, as `CAT` is.
+const DECODER: &str = "/bin/view-decode";
+
+/// How long the decoder may take. A decode within the budget takes well under a second;
+/// lantern gives up on `view` itself after 30, and would leave the decoder running.
+const DECODER_LIMIT_MS: u32 = 20_000;
+
+/// Start the decoder with the picture, to read, and its end of the hypha: no root, no
+/// capabilities, one thread, and none of the environment, which holds the pane's address.
+/// The picture is also its output and its errors, so that anything it prints goes nowhere.
+fn start_decoder(picture: &Waterhole, end: &Hypha) -> Result<Child, Error> {
+    let input = || -> Result<Stdio, Error> { Ok(Stdio::File(picture.share(Rights::READ)?.into_file())) };
+    let start = |pages: u32| -> Result<Child, Error> {
+        let end = end.share(Rights::READ | Rights::WRITE)?;
+        Command::new(DECODER)
+            .no_root()
+            .caps(0)
+            .env_clear()
+            .thread_budget(1)
+            .page_budget(pages)
+            .stdin(input()?)
+            .stdout(input()?)
+            .stderr(input()?)
+            .inherit_fd(end.as_raw_fd())
+            .spawn()
+    };
+    match start(DECODER_PAGES) {
+        // A `view` that may use less than that cannot give it: then as much as `view`.
+        Err(Error::Io) => start(0),
+        r => r,
     }
 }
 
-/// Decode HERE (the sacrificial process, the blast-radius amendment): a PNG or
-/// JPEG becomes a raster, each checked against the budget from its headers first.
-fn decode(bytes: &[u8], kind: Kind) -> Result<Raster, String> {
-    match kind {
-        Kind::Png => {
-            within_budget(png_dimensions(bytes))?;
-            decode_png(bytes).map_err(String::from)
-        }
-        Kind::Jpeg => {
-            within_budget(jpeg_dimensions(bytes))?;
-            decode_jpeg(bytes).map_err(String::from)
-        }
-        Kind::Other => Err(String::from("not a PNG or JPEG picture")),
+/// Wait for the decoder's answer and copy the raster out. The picture may have taken the
+/// decoder over, so everything it says is checked, and the pixels are copied because it
+/// can still write them.
+fn take_raster(end: &Hypha) -> Result<Raster, String> {
+    let mut set = PollSet::new();
+    set.add(end, PollEvents::READ);
+    match set.poll(PollTimeout::Millis(DECODER_LIMIT_MS)) {
+        Ok(mut ready) if ready.next().is_some() => {}
+        Ok(_) => return Err(format!("not decoded within {} seconds", DECODER_LIMIT_MS / 1000)),
+        Err(e) => return Err(format!("cannot wait for the decoder: {}", e)),
     }
+    let mut buf = [0u8; ANSWER_MAX + 1];
+    let n = end.receive(&mut buf).map_err(|e| format!("cannot hear the decoder: {}", e))?;
+    if n == 0 {
+        return Err(String::from("the decoder stopped without an answer"));
+    }
+    let (w, h, offer) = match Answer::parse(&buf[..n]) {
+        Some(Answer::Raster { w, h, offer }) => (w, h, offer),
+        Some(Answer::Refused(why)) => return Err(why),
+        None => return Err(String::from("the decoder gave no usable answer")),
+    };
+    let size = w as u64 * h as u64 * 4;
+    let claimed = end
+        .claim(offer, &[Accept::waterhole(Rights::READ, size)])
+        .map_err(|e| format!("the decoder's pixels were not to be had: {}", e))?;
+    let [Claimed::Waterhole(pixels, there)] = &claimed[..] else {
+        return Err(String::from("the decoder gave no pixels"));
+    };
+    if *there != size {
+        return Err(String::from("the decoder gave too few pixels"));
+    }
+    let mut argb = Vec::with_capacity((size / 4) as usize);
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut at = 0;
+    while at < size {
+        let n = (size - at).min(chunk.len() as u64) as usize;
+        pixels.read_at(&mut chunk[..n], at).map_err(|e| format!("cannot read the pixels: {}", e))?;
+        argb.extend(chunk[..n].chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])));
+        at += n as u64;
+    }
+    Ok(Raster { w, h, argb })
+}
+
+/// Decode a picture, in a process of its own.
+fn decode(bytes: Vec<u8>) -> Result<Raster, String> {
+    let failed = |e: Error| format!("cannot start the decoder: {}", e);
+    let picture = Waterhole::new(bytes.len() as u64).map_err(failed)?;
+    picture.write_at(&bytes, 0).map_err(failed)?;
+    drop(bytes);
+    let (mine, its) = hypha(4096).map_err(failed)?;
+    let mut child = start_decoder(&picture, &its).map_err(failed)?;
+    // So that a decoder that dies is heard to.
+    drop(its);
+    drop(picture);
+    let r = take_raster(&mine);
+    // It has nothing more to say, and one that a picture took over may not want to go.
+    let _ = notes::send(NoteTarget::Pid(child.pid()), "kill");
+    let _ = child.wait();
+    r
 }
 
 /// True when `/env/HALCYON_PLACE` names this pane's session channel (14.7.2).
@@ -407,13 +472,13 @@ pub extern "C" fn rs_main() -> i64 {
     if kind == Kind::Other && mode == Mode::Show {
         return cat_fallback(&path, &bytes);
     }
-    let r = match decode(&bytes, kind) {
+    if kind == Kind::Other {
+        return fail(mode, &path, NOT_A_PICTURE);
+    }
+    let r = match decode(bytes) {
         Ok(r) => r,
         Err(why) => return fail(mode, &path, &why),
     };
-    // The compressed input is done; free it before the (blocking) channel write
-    // so only the raster is held.
-    drop(bytes);
     match mode {
         Mode::Check => 0,
         Mode::Show => show(&path, r),

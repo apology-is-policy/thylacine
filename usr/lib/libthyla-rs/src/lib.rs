@@ -115,6 +115,7 @@ pub mod identity;
 pub mod io;
 pub mod jit;
 pub mod loom;
+pub mod mycelium;
 pub mod net;
 pub use ninep;
 pub mod notes;

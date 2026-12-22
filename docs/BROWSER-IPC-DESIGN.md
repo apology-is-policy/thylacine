@@ -520,17 +520,39 @@ by the child's good behaviour.
 `view` today opens the picture, decodes it, connects to Halcyon and places the result,
 all in one process with the user's whole namespace. It becomes two:
 
-- **`view`** opens the picture, starts the decoder, checks what comes back, and places
-  it. It no longer interprets a byte of the picture itself.
-- **`view-decode`** is born with no root and no capabilities. Input: the picture, open
-  for reading. Output: one hypha. It sends the size, and offers a waterhole with
-  the pixels. Then it reads its end until `view` closes the other, and exits (6.1).
+- **`view`** reads the picture, starts the decoder, checks what comes back, and places
+  it. It looks at the first eight bytes, to tell a picture from a text for `cat`, and
+  interprets nothing else.
+- **`view-decode`** is born with no root, no capabilities, an empty environment and one
+  thread. It holds the picture and one end of a hypha. It sends one message, the size
+  and the number of an offered waterhole with the pixels, or the reason why there are
+  none. Then it reads its end, because its offer ends with it (6.1).
 
-`view` starts it with a page budget that covers the decoder's own work and the largest
-picture allowed. It checks the size *before* it claims, by stating the largest size it
-accepts. Its commands and what they print do not change, so `lantern` and the
+Four details that matter when a picture takes the decoder over:
+
+- **It gets a copy of the picture and not the user's file.** `view` puts what it read into
+  a waterhole and hands that over for reading. An open file of a 9P server would let
+  the decoder send requests to that server. It also serves standard input alike.
+- **The environment is part of what a child can read**, and `HALCYON_PLACE` holds the
+  address of the pane. A child without a root still has it on its stack, so it has to be
+  cleared.
+- **Everything it says is checked.** The size must be one that `view` accepts, the claim
+  states that size as the largest, and the waterhole must have exactly it. The pixels are
+  copied out, because the decoder could still write them. A reason is
+  cut to 200 bytes of printable ASCII before a terminal sees it.
+- **It is ended, not asked to end.** `view` waits at most 20 seconds for the answer, and
+  afterwards sends the decoder `kill` and reaps it.
+
+`view` starts it with a page budget that covers the largest draw of a decoder within
+the pixel budget. Its commands and what they print do not change, so `lantern` and the
 shell notice nothing. This is an amendment to HALCYON 14.7 (I-47): the decode moves
 one process further from the user's files.
+
+One thing is left open. If `view` itself is killed during a decode, an honest decoder
+finishes, finds the hypha closed and exits. One that was taken over stays, with no
+connection to anything, its memory and its share of the processor. The browser
+will have the same question about its content processes. An end that takes its children
+with it is not part of this design.
 
 ### 10.2 No code but its own
 

@@ -56,8 +56,8 @@ use crate::handle::{Handle, Rights};
 use crate::io::{Read, Write};
 use crate::{
     t_pipe, t_spawn_full_argv, t_wait_pid_for, TAllowanceDesc, TSpawnArgs, TSpawnExtAccount,
-    TSpawnExtCwd, TSpawnExtEnv, T_SPAWN_ALLOWANCE_SET, T_SPAWN_DEBUG_HELD, T_SPAWN_EXT_ACCOUNT,
-    T_SPAWN_EXT_CWD, T_SPAWN_EXT_ENV, T_SPAWN_EXT_ROOT, T_SPAWN_ROOT_NONE, TSpawnExtRoot,
+    TSpawnExtCwd, TSpawnExtEnv, TSpawnExtThreads, T_SPAWN_ALLOWANCE_SET, T_SPAWN_DEBUG_HELD, T_SPAWN_EXT_ACCOUNT,
+    T_SPAWN_EXT_CWD, T_SPAWN_EXT_ENV, T_SPAWN_EXT_ROOT, T_SPAWN_EXT_THREADS, T_SPAWN_ROOT_NONE, TSpawnExtRoot,
     T_SPAWN_IDENTITY_SET, T_SPAWN_MAX_FDS, T_SPAWN_NAME_MAX, T_SYS_SPAWN_ARGV_DATA_MAX,
     T_SYS_SPAWN_ARGV_MAX, T_WAIT_WNOHANG,
 };
@@ -300,6 +300,10 @@ pub struct Command {
     // The child's root (the T_SPAWN_EXT_ROOT tail): a directory this Proc holds open, or
     // none; not asked for, it is this Proc's own.
     root: Option<ChildRoot>,
+    // What the child may use, 0 for as much as this Proc: pages of its own memory, and
+    // threads (the T_SPAWN_EXT_THREADS tail).
+    page_budget: u32,
+    thread_budget: u32,
 }
 
 enum ChildRoot {
@@ -322,16 +326,17 @@ struct EnvPlan {
 #[repr(C)]
 struct SpawnRecord {
     base:  TSpawnArgs,
-    tails: [u64; 7],
+    tails: [u64; 8],
     used:  usize,
 }
 const _: () = assert!(core::mem::offset_of!(SpawnRecord, tails) == 104);
 const _: () = assert!(
     core::mem::size_of::<TSpawnExtCwd>()
+        + core::mem::size_of::<TSpawnExtThreads>()
         + core::mem::size_of::<TSpawnExtEnv>()
         + core::mem::size_of::<TSpawnExtAccount>()
         + core::mem::size_of::<TSpawnExtRoot>()
-        <= 7 * 8
+        <= 8 * 8
 );
 
 impl SpawnRecord {
@@ -370,6 +375,8 @@ impl Command {
             env: None,       // inherit the caller's environment
             account: None,   // this Proc's own account
             root: None,      // this Proc's own root
+            page_budget: 0,  // this Proc's own budgets
+            thread_budget: 0,
         }
     }
 
@@ -534,6 +541,23 @@ impl Command {
         self
     }
 
+    /// Let the child have at most `pages` pages of its own memory, 4 KiB each, and hold
+    /// no more than that in waterholes and hyphae; 0, the default, is as much as this
+    /// process. Its children cannot have more either. Asking for more than this process
+    /// has takes an authority few programs hold; without it `spawn` fails with `Io`.
+    #[inline]
+    pub fn page_budget(&mut self, pages: u32) -> &mut Command {
+        self.page_budget = pages;
+        self
+    }
+
+    /// Let the child have at most `threads` threads, by the rules of `page_budget`.
+    #[inline]
+    pub fn thread_budget(&mut self, threads: u32) -> &mut Command {
+        self.thread_budget = threads;
+        self
+    }
+
     /// Start the child in `dir` rather than the caller's working directory. The
     /// kernel resolves `dir` as `chdir` would -- relative to the caller's working
     /// directory, a directory the caller can search -- before any child exists,
@@ -671,6 +695,9 @@ impl Command {
         if self.cwd.is_some() {
             ext_flags |= T_SPAWN_EXT_CWD;
         }
+        if self.thread_budget != 0 {
+            ext_flags |= T_SPAWN_EXT_THREADS;
+        }
         if env_buf.is_some() {
             ext_flags |= T_SPAWN_EXT_ENV;
         }
@@ -699,7 +726,7 @@ impl Command {
             identity_flags: id_flags,
             allowance_va: allow_va,
             allowance_flags: allow_flags,
-            page_budget: 0,   // CL-5: inherit the spawner's budget
+            page_budget: self.page_budget,
             pheno_flags: 0,   // Design D (VIVARIUM 13.10): the phenotype is
                               // decided from the namespace at every image
                               // load; this bit only declares a container's
@@ -717,13 +744,16 @@ impl Command {
         // The record travels with its tails: `record` owns them, and `dir`
         // (borrowed from self.cwd) and env_buf outlive the call; the kernel
         // copies both before it returns.
-        let mut record = SpawnRecord { base: args_record, tails: [0; 7], used: 0 };
+        let mut record = SpawnRecord { base: args_record, tails: [0; 8], used: 0 };
         if let Some(dir) = self.cwd.as_ref() {
             record.push(TSpawnExtCwd {
                 cwd_va: dir.as_ptr() as u64,
                 cwd_len: dir.len() as u32,
                 cwd_flags: 0,
             });
+        }
+        if self.thread_budget != 0 {
+            record.push(TSpawnExtThreads { thread_budget: self.thread_budget, threads_flags: 0 });
         }
         if let Some(b) = env_buf.as_ref() {
             record.push(TSpawnExtEnv {

@@ -1,11 +1,12 @@
 ---
 id: sub-view
 type: sub
-title: "view -- the inline-media viewer: decode in a sacrificial process, hand halcyond a raster"
+title: "view -- the inline-media viewer: decode in a process that can reach nothing, hand halcyond a raster"
 parent: moc-userspace-shell-tui
 code:
   - usr/view/src/lib.rs
   - usr/view/src/main.rs
+  - usr/view/src/decoder.rs
   - usr/view/Cargo.toml
   - usr/lib/inlinewire/src/lib.rs
   - usr/lib/inlinewire/Cargo.toml
@@ -26,9 +27,9 @@ validated-by: [prose, gate-interactive]
 locks: []
 hazards: []
 abis: []
-design: ["docs/HALCYON.md", "docs/LANTERN-DESIGN.md section 14"]
+design: ["docs/HALCYON.md", "docs/LANTERN-DESIGN.md section 14", "docs/BROWSER-IPC-DESIGN.md section 10"]
 created: 2026-09-09
-updated: 2026-09-29
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -45,12 +46,12 @@ Two modes serve programs (2026-09-29, HALCYON 14.7's refinement of that date):
 `--check` decodes and shows nothing, and `--embed` places the picture and
 prints only its reference. [[sub-lantern]] is their first caller.
 
-The load-bearing design choice: **the image decode runs HERE, in the
-short-lived, unprivileged `view` process, never in halcyond** (the blast-radius
-amendment to 14.7's original "decode in halcyond"). A codec is a format-fuzz
+The load-bearing design choice: **the image decode runs in `view-decode`, a child
+that can reach nothing, never in halcyond** (the blast-radius amendment to 14.7's
+original "decode in halcyond") **and, since 2026-12-22, not in `view` either**
+(operator vote 4, `dec-2026-12-22-b4-hypha-waterhole`). A codec is a format-fuzz
 surface; hostile image bytes must parse in a process whose death costs a shell
-line, not the whole-session compositor. `view` is native (libthyla-rs), so the
-pure-Rust fuzz-friendly posture is kept either way.
+line and whose capture costs nothing. `view` itself looks at the first eight bytes.
 
 ## Contract
 
@@ -85,6 +86,32 @@ pure-Rust fuzz-friendly posture is kept either way.
   bytes.
 
 ## Mechanism
+
+### The two processes (`view` bin's `decode`, `view-decode`)
+
+`view` reads the file, puts the bytes in a waterhole of that size, makes a hypha and
+starts `/bin/view-decode` (`start_decoder`) with `no_root`, no capabilities, a cleared
+environment (`HALCYON_PLACE` is the pane's address, and a child has its environment on its
+stack), one thread and `DECODER_PAGES` (the largest draw below, 144 MiB). Its fds are the
+picture to read as 0, 1 and 2, so that what it prints goes nowhere, and its end of the hypha
+as 3, without the transfer right. The waterhole rather than the user's file, because
+an open file of a 9P server would let the decoder send that server requests. A `view` whose
+own page budget is smaller cannot give 144 MiB (`Error::Io`): the decoder then has as
+much as `view`.
+
+`view-decode` (`decoder.rs`) reads the picture, runs the library's `decode`, writes the
+pixels into a waterhole of its own, offers it for reading, and sends one `Answer`: the tag
+`rast` with w, h and the offer's number, all little-endian, 20 bytes in all, or the tag `none` and a
+reason of 1 to 200 bytes. It then blocks in `receive`, because its offer ends with it.
+
+`take_raster` waits 20 seconds at most (`lantern` gives up on `view` after 30, and would
+leave the decoder running). `Answer::parse` accepts exact lengths only, a size that is not
+0 and within `VIEW_MAX_PIXELS`, and turns everything but printable ASCII in a reason into
+`?`. The claim states `w * h * 4` as the largest size, the waterhole must have exactly it, and
+the pixels are copied out, since the decoder could still write them. Whatever came
+back, `view` then sends the decoder `kill` and reaps it: one that a picture took over
+need not leave by itself. If `view` is killed first, an honest decoder exits at the closed
+hypha; a captured one stays, connected to nothing.
 
 ### The decoder (`view` lib, pure, host-tested)
 
@@ -122,10 +149,11 @@ not alpha). `jpeg_dimensions` reads the headers only (JPEG dims are 16-bit, so
 
 The bin flow: `parse_args` -> (`--embed` without a session channel fails here)
 -> `read_input` (`slurp_capped`, `READ_CAP` 16 MiB) -> `sniff` (`Kind::Other`
-in the interactive form -> `cat_fallback`) -> `decode`: **reject over-budget
+in the interactive form -> `cat_fallback`, else `NOT_A_PICTURE`) -> `decode`, whose
+child runs the library's `decode`: **reject over-budget
 from the headers** (`within_budget` on `png_dimensions`/`jpeg_dimensions` +
 `within_pixel_budget` vs `VIEW_MAX_PIXELS` = 3 Mpx), then
-`decode_png`/`decode_jpeg` -> `drop(bytes)` -> `--check` exits 0, the
+`decode_png`/`decode_jpeg` -> `--check` exits 0, the
 interactive form runs `show` (`place_on_halcyon` + the report), `--embed` runs
 `place_on_halcyon` + `caption`.
 The decode runs on libthyla-rs's growable heap ([[sub-thyla-heap]], B-1c);
@@ -230,13 +258,14 @@ Both of halcyond's servers answer a read of `place` with it ([[sub-halcyond]]).
 
 ## Concurrency
 
-None. `view` is a single-threaded, short-lived process: read the file, decode,
-write the channel, exit. inlinewire is pure functions.
+Two single-threaded, short-lived processes and one message between them. `view` closes its
+copy of the decoder's end before it waits, so a decoder that dies is an end of file and
+not a wait. inlinewire is pure functions.
 
 ## Invariants enforced
 
 I-47 (ENFORCED since 2026-09-29 in ARCH section 28; no vault `inv-` node yet) -- the
-writer side. The decode is contained to this sacrificial process (never
+writer side. The decode is contained to `view-decode` (never `view`, never
 halcyond); the handoff is a bounded WRITE, not shared memory (Weft needs
 `CAP_HW_CREATE`, which `view` lacks -- the wrong trust direction for inline); the
 format is validated at the header before either side allocates. The RESOURCE
@@ -255,6 +284,9 @@ where the server refuses an over-cap upload.
   open|read: ..." and a decode failure -> "view: <path>: <reason>", both exit
   1; decoded but not displayed -> the report, exit 1; not an image -> `cat`
   (its exit status is view's).
+- The decoder's own failures take the place of a decode reason: `cannot start the decoder:
+  ...`, `the decoder stopped without an answer` (it died, for one of memory), `not decoded within 20
+  seconds`, `the decoder gave no usable answer`, `the decoder gave no pixels`, `... too few pixels`.
 - `--check` and `--embed`: every failure is ONE bare reason line on stderr and
   exit 1 -- `cannot open: ...`, `larger than the 16 MiB view reads`, `not a PNG
   or JPEG picture`, `image too large (WxH; over the 3 Mpx budget)`, a decoder's
@@ -263,7 +295,8 @@ where the server refuses an over-cap upload.
 ## Performance
 
 A one-shot: one file read (`slurp_capped`, 16 MiB cap), a headers-only
-dimension read, one zune decode (`bytes` freed after), one read of the pane's
+dimension read, one process start, one zune decode, three copies of the raster (into the
+waterhole, out of it, into the channel) and two of the input, one read of the pane's
 limit, one pass over the source pixels when it must be reduced, one channel
 write. No steady state.
 
@@ -346,7 +379,7 @@ write. No steady state.
   the pool bake and host tests need no encoder. `src/testdata/rgba16.png` (2x2
   RGBA at 16 bits a sample, from `testdata/make-rgba16-png.py`) feeds
   `decode_png_takes_the_top_byte_of_a_16_bit_sample`, red without the strip. `view`
-  lib tests: 16.
+  lib tests: 20.
 - The fit averages gamma-encoded (sRGB) values, not linear light, so a reduced
   high-contrast pattern comes out a little darker than a linear-light average
   would. `gallery` scales for display with its own code and does not use it.

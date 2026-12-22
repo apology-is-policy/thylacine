@@ -24,6 +24,7 @@ code:
   - usr/lib/libthyla-rs/src/jit.rs
   - usr/lib/libthyla-rs/src/loom.rs
   - usr/lib/libthyla-rs/src/loom/ring_abi.rs
+  - usr/lib/libthyla-rs/src/mycelium.rs
   - usr/lib/libthyla-rs/src/net.rs
   - usr/lib/libthyla-rs/src/notes.rs
   - usr/lib/libthyla-rs/src/poll.rs
@@ -51,7 +52,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-14
+updated: 2026-12-22
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -588,6 +589,16 @@ None crossing a boundary; every ABI record belongs to
 - `Command::root(dir)` and `Command::no_root()` -- the child's root, an open directory of the
   caller's or none, sent as the `T_SPAWN_EXT_ROOT` tail. Not with `current_dir`. Without a root
   the child finds nothing by path and turns no file into code.
+- `Command::page_budget(pages)` and `Command::thread_budget(n)` -- the record's `page_budget`
+  and the `T_SPAWN_EXT_THREADS` tail; 0 is the caller's own. A page budget over the caller's
+  comes back as the kernel's -1, `Error::Io`.
+- `mycelium::{hypha, Hypha, Waterhole, Accept, Claimed}` -- owned ends and memory files over
+  SYS_HYPHA, SYS_WATERHOLE, SYS_OFFER and SYS_CLAIM ([[sub-kernel-mycelium]]). `send` is a
+  whole message and refuses an empty one, which would read as the end; `receive` answers 0
+  at the end. `claim` allocates its result before the call, so that a claim that succeeded
+  cannot lose its handles, and builds each file from the kind the kernel wrote back.
+  `share` is `t_dup` with fewer rights. `Waterhole` reads and writes at an offset; it has no
+  mapping, because a slice over memory that another process can write is not a `&[u8]`.
   `t_account_child` and `t_account_set_limits` are the two control calls, and `t_account_query_of`
   reads an account through its handle ([[abi-memory-account]]).
 
