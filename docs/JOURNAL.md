@@ -22,7 +22,42 @@ needed the operator.
 
 
 ---
+## 2026-12-22 14:55Z to 15:30Z: the cause I had named was the wrong one, and a Raspberry Pi showed the right one
+
+**The entry below blames forced commits for the device's slow small files. That is wrong.** Three facts, all within reach when I wrote it, refute it:
+- Its benchmark gives Stratum 8 MiB for metadata. The device's pool of 3.5 GiB gets 224 MiB (one sixteenth). With 224 MiB the change it blames (a4dddc0f) costs 5 to 10 %, not a factor of 3 to 6.
+- The boot probe writes 200 files. For 200 files even the 8 MiB region forced no commit, or one. That number stood in my own table.
+- Saved logs of 11-24 have the Mac's probe at 1,951 to 3,164 files/s already, nine days before a4dddc0f.
+
+"GICv3 halves every small-file time" is withdrawn as well until it is measured again: the host's load was 19.6 in one run and 2.7 in the other.
+
+**What the Pi showed.** Same machine, same QEMU: 1,117 files/s with the image of 11-04, 167 with today's. That is seven times slower with almost no scatter, where the Mac shows a factor of two that moves with its load. Register samples during the probe: 166 of 222 in `softaes_block_encrypt`, inside `stratumd`. The call stacks named the path: before a file's first write, the space admission asks how many tree leaves the file's records can lie in, and each question read and decrypted the tree's inner nodes from the disk again. The Pi's CPU has no AES instructions, so that took 5 ms a file.
+
+So it is a4dddc0f after all, mine, by another mechanism than the one I had written down.
+
+**The fix** (Stratum branch fr, 370c60e5): the nodes a walk read stay in memory until the next commit. A durable node never changes under the name its parent has for it, so a kept one cannot be stale. Today's image with only `stratumd` replaced:
+
+| `stratumd` | files/s |
+|---|---|
+| main, as shipped | 167 |
+| main, built on Kora like the fixed one | 166, 166 |
+| main with the fix | 833, 804 |
+
+An independent review found nothing above P3: a missing test for two error paths, large attribute values kept for a tree of one leaf, two wrong comments. All fixed. It is meant to land as the sixth commit of the joint tree.
+
+**Found on the way.** Thylacine ships `stratumd` as a Release build, and no CI job built or tested one; with gcc it did not even compile (fq). Fixed, with a CI job.
+
+**Open, and it blocks the landing.** In both boots with the fix the probe's sequential write (8 MiB) took 4.1 and 4.2 s; in every boot without it, 1.6 to 1.8 s. Its fsync phase was slower as well (10 and 16 s against 7.6 to 9.6). Two of two is not noise until shown to be; four more boots in another order run as this is written.
+
+**Also open.** On the Pi 833 is not yet 1,117. On the Mac the fixed daemon is not measured, and its step between 11-19 and 11-24 has no cause yet.
+
+**My mistakes.** I took a benchmark's factor for the device's without asking whether the two had the same shape, and a table that contradicted me sat in my own notes. The first benchmark I ran on the Pi could not show the fix either: without a commit in between its tree never has an inner node.
+
+**Kora** ran out of memory at 15:11Z through another agent's job. `quorum_rest` survived: 3.5 million states at 15:28Z, no violation, its queue still growing slowly.
+
 ## 2026-12-22 13:51Z to 14:52Z: why the library tests got slower, three wrong theories, and a cause of my own
+
+*(Corrected by the entry above: the forced commits are real, but they are not why the device got slow.)*
 
 The question (OPEN-BUGS (fo)): the library tests took about twice October's time, and SQLite ran out of its 30 minutes. The operator made no decision in this stretch.
 
