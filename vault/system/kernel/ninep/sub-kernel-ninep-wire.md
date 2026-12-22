@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: [docs/9P-EXTENSIONS.md]
 created: 2026-07-31
-updated: 2026-11-19
+updated: 2026-12-23
 ---
 ## Tlock and Tgetlock (B-3h, 2026-10-29)
 
@@ -128,9 +128,22 @@ dev9p carries to the kernel's `QTAPPEND` (round 31 F5). `P9_QTPOLL` (0x01) is
 the readiness-file qid bit
 [[sub-kernel-ninep-dev9p-poll]] keys on, and `P9_POLL_MASK` /
 `P9_POLL_SNAPSHOT` encode a readiness Tread's offset: the poll events in the
-low 16 bits, bit 16 asking for a snapshot the server answers at once, any
-other bit refused (the servers' side is `ninep::ready_answer`,
-[[sub-netd-server]]). `P9_NOFID` 0xFFFFFFFF and
+low 16 bits, bit 16 asking for a snapshot the server answers at once,
+`P9_DATA_READY` beside either, any other bit refused (the servers' side is
+`ninep::ready_answer`, [[sub-netd-server]]).
+
+**What the offset of a request on a conversation's `data` says** (B-3k,
+operator vote 218; `docs/NET-DESIGN.md` 3.5). A conversation has no position, so
+the top of the offset is free, and it lies under bit 63 because an offset is
+signed. `P9_DATA_REST` (57), `P9_DATA_ASK` (58, nothing by itself),
+`P9_DATA_NOWAIT` (59), `P9_DATA_PEEK` (60), `P9_DATA_ADDR` (61: Plan 9's
+52-byte `Udphdr` stands in front), `P9_DATA_READY` (62). The kernel sends a
+marked offset only to a file whose qid carries `QTPOLL` and answers ENOTSOCK for
+any other, so a mark never reaches a server as a position in a file.
+`P9_DATAGRAM_MAX` is the largest datagram a server takes, chosen so that one
+byte more still fits a frame: the server refuses it, nothing on the way cuts it.
+
+`P9_NOFID` 0xFFFFFFFF and
 `P9_NOTAG` 0xFFFF are the sentinels; `P9_MAX_WALK` 16 caps a walk.
 `P9_NOGID` ((u32)-1) is a VALUE, not a message: the gid a caped session's
 create sends (Tlcreate / Tmkdir / Loom's Tsymlink and Tmknod), chown(2)'s

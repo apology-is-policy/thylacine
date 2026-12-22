@@ -518,6 +518,16 @@ struct fix_mut {
 };
 static struct fix_mut g_fix_mut;
 
+#define NOT_ASKED (~0ull)
+
+static void fix_mut_clear(void) {
+    g_fix_mut.calls   = 0;
+    g_fix_mut.dir     = NOT_ASKED;
+    g_fix_mut.dir2    = 0;
+    g_fix_mut.name[0] = g_fix_mut.name2[0] = '\0';
+    g_fix_mut.flags   = 0;
+}
+
 static void fix_mut_name(char *dst, const char *src) {
     size_t l = 0;
     for (; src[l] != '\0' && l < SYS_WALK_OPEN_NAME_MAX; l++) dst[l] = src[l];
@@ -5101,7 +5111,6 @@ void test_stalk_open_create_containment_and_denials(void) {
 
 // A whole path in place of a directory handle and a name (IDENTITY-DESIGN 9.3.1).
 // `dir` is the qid of the directory the server is asked in, or NOT_ASKED.
-#define NOT_ASKED ((u64)-1)
 #define RMDIR     SYS_UNLINK_REMOVEDIR
 
 static u64 mut_len(const char *z) {
@@ -5141,7 +5150,7 @@ void test_stalk_path_unlink(void) {
         { "",             0, -(s64)T_E_NOENT,  NOT_ASKED, "", "an empty path" },
     };
     for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
-        g_fix_mut = (struct fix_mut){ .dir = NOT_ASKED };
+        fix_mut_clear();
         s64 rc = sys_unlink_kpath_for_proc(p, rows[i].path, mut_len(rows[i].path),
                                            rows[i].flags);
         TEST_EXPECT_EQ(rc, rows[i].want, rows[i].why);
@@ -5172,7 +5181,7 @@ void test_stalk_path_rename(void) {
         { "/a/b", "",     -(s64)T_E_NOENT,  NOT_ASKED, 0, "", "", "an empty destination" },
     };
     for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
-        g_fix_mut = (struct fix_mut){ .dir = NOT_ASKED };
+        fix_mut_clear();
         s64 rc = sys_rename_kpath_for_proc(p, rows[i].old, mut_len(rows[i].old),
                                            rows[i].new, mut_len(rows[i].new));
         TEST_EXPECT_EQ(rc, rows[i].want, rows[i].why);
@@ -5207,17 +5216,17 @@ void test_stalk_path_names_in_unions_and_mounts(void) {
     if (mp) spoor_clunk(mp);
     if (other) spoor_clunk(other);
 
-    g_fix_mut = (struct fix_mut){ .dir = NOT_ASKED };
+    fix_mut_clear();
     s64 un = sys_unlink_kpath_for_proc(p, "/umpt/only2", 11, 0);
     u64 un_dir = g_fix_mut.dir;
     s64 gone = sys_unlink_kpath_for_proc(p, "/umpt/nosuch", 12, 0);
-    g_fix_mut = (struct fix_mut){ .dir = NOT_ASKED };
+    fix_mut_clear();
     s64 in = sys_rename_kpath_for_proc(p, "/umpt/only2", 11, "/umpt/z", 7);
     struct fix_mut in_m = g_fix_mut;
-    g_fix_mut = (struct fix_mut){ .dir = NOT_ASKED };
+    fix_mut_clear();
     s64 into = sys_rename_kpath_for_proc(p, "/a/b", 4, "/umpt/z", 7);
     struct fix_mut into_m = g_fix_mut;
-    g_fix_mut = (struct fix_mut){ .dir = NOT_ASKED };
+    fix_mut_clear();
     s64 x  = sys_rename_kpath_for_proc(p, "/a/b", 4, "/loop/z", 7);
     s64 xs = sys_rename_kpath_for_proc(p, "/a/b/", 5, "/loop/z", 7);
     int x_calls = g_fix_mut.calls;

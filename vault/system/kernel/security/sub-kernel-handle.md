@@ -13,7 +13,7 @@ locks: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 18", "specs/handles.tla", "specs/handle_slots.tla"]
 created: 2026-08-02
-updated: 2026-12-10
+updated: 2026-12-23
 ---
 ## A take's sync across the table (B-3h3, 2026-11-02)
 
@@ -101,6 +101,29 @@ Native 130 (HANDLE_FLAGS_SET; codex/astra 129) uses the existing locked
 live-slot flag setter; 131 (HANDLE_DUP_TO; codex/astra 130) uses the checked
 replacement core. Both are caller-local. See `docs/NATIVE-DESCRIPTOR-OPERATIONS-REVIEW.md`
 for concurrency/refcount witnesses and qualification limits.
+
+## A descriptor that changes its number (B-3k, operator vote 219)
+
+`handle_move_to` (HANDLE_DUP_TO with `SYS_HANDLE_MOVE`; refused together with
+`SYS_HANDLE_DUP_LOWEST`) is the same core with the source slot vacated in the
+same hold of the table lock (`handle_to_checked`, `move`). At no moment do two
+slots name the object, and at none does neither.
+
+- **The alias gate is not asked**, because it forbids a SECOND handle and a move
+  makes none. So the kinds a dup refuses (a `/srv` listener or connection) can be
+  moved, which is what the call is for: `connect` and `bind` of a Unix socket
+  replace what stands at the number `socket` gave.
+- **Nothing is acquired.** The object's reference count, its count of
+  descriptors (`fd_refs`), its rights and the table's live count stand; only an
+  occupant of the target number is closed, outside the lock.
+- Close-on-exec comes from the argument, and the vacated number is clean, as
+  after a close (`handle_vacate_locked`, which both use).
+- A peer thread already at work on the object goes on: it holds the reference
+  its `handle_get` took.
+- Refusals as the dup's (EBADF, EINVAL for the same number, EBUSY for a
+  reserved one), less EACCES; a refusal leaves both numbers as they were.
+
+Witness: `handles.move`.
 
 ## A full table answers EMFILE (December 10, operator vote M75)
 

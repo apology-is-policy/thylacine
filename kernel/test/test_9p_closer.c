@@ -3109,8 +3109,8 @@ static void rr_entry(void *arg) { g_rr.rc = rr_call(arg); }
 struct rr_out {
     bool opened, owed, started, waited, held, done;
     u32  sent_held;       // requests of the op's type while the close was held
+    u32  nroom, nroom_refused;   // and in the end, with how many refused
     long rc;
-    struct srv_rec rec;
 };
 
 static void rr_run(enum rr_op op, bool for_good, bool kill, struct rr_out *o) {
@@ -3140,7 +3140,8 @@ static void rr_run(enum rr_op op, bool for_good, bool kill, struct rr_out *o) {
     }
     TEST_YIELD_UNTIL_SOFT(closer_quiet());
     o->rc  = g_rr.rc;
-    o->rec = g_rec_a;
+    o->nroom         = g_rec_a.nroom;
+    o->nroom_refused = g_rec_a.nroom_refused;
     g_rec_a.room_type = 0;
     if (!g_rr_thread.proc && closer_quiet()) rr_end();     // else someone still uses it
 }
@@ -3157,8 +3158,8 @@ void test_p9_closer_refused_op_waits_for_the_closes_before_it(void) {
         // A Tsetattr of two things is tried once, after the wait.
         bool once = op == RR_WSTAT_TWO;
         TEST_EXPECT_EQ((u64)o.sent_held, once ? 0ull : 1ull, "tries before the wait");
-        TEST_EXPECT_EQ((u64)o.rec.nroom_refused, once ? 0ull : 1ull, "of which refused");
-        TEST_EXPECT_EQ((u64)o.rec.nroom, once ? 1ull : 2ull, "tries in all");
+        TEST_EXPECT_EQ((u64)o.nroom_refused, once ? 0ull : 1ull, "of which refused");
+        TEST_EXPECT_EQ((u64)o.nroom, once ? 1ull : 2ull, "tries in all");
     }
 }
 
@@ -3170,12 +3171,12 @@ void test_p9_closer_refused_op_is_refused_in_the_end(void) {
     TEST_ASSERT(o.opened && o.owed && o.started, "a session with a close owed, and a thread");
     TEST_ASSERT(o.waited && o.held && o.done, "the op waits, then returns");
     TEST_EXPECT_EQ((u64)o.rc, (u64)(s64)-T_E_NOSPC, "refused again, it answers ENOSPC");
-    TEST_EXPECT_EQ((u64)o.rec.nroom, 2ull, "after two tries, no more");
+    TEST_EXPECT_EQ((u64)o.nroom, 2ull, "after two tries, no more");
 
     rr_run(RR_UNLINK, /*for_good=*/true, /*kill=*/true, &o);
     TEST_ASSERT(o.waited && o.held, "it waits");
     TEST_ASSERT(o.done, "and a kill ends the wait with the close still held");
-    TEST_EXPECT_EQ((u64)o.rec.nroom, 1ull, "nothing more is sent");
+    TEST_EXPECT_EQ((u64)o.nroom, 1ull, "nothing more is sent");
 
     u64 waits0 = closer_now().room_waits;
     bool opened = rr_open(RR_UNLINK);

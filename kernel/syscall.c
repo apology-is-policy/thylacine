@@ -15965,7 +15965,8 @@ static s64 sys_note_dispose_handler(u64 name_va, u64 name_len_raw, u64 dispositi
 static s64 sys_note_wait_poll(struct Thread *t, u64 mask, u64 fds_va, s64 timeout_ns,
                               u64 nfds) {
     if (nfds > POLL_MAX_NFDS) return -(s64)T_E_INVAL;
-    struct pollfds a = { .block = NULL };
+    struct pollfds a;
+    (void)pollfds_room(&a, 0);
     if (nfds != 0) {
         s64 in = pollfds_in(&a, fds_va, nfds);
         if (in != 0) return in;
