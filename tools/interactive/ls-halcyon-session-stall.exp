@@ -1,0 +1,77 @@
+#!/usr/bin/expect -f
+# ls-halcyon-session-stall -- ls-gpu-stall in a graphical session: a display device that
+# answers nothing for some seconds logs nobody out and loses no border (GPU-DESIGN.md 4.5.15).
+#
+# The session image: THYLACINE_HALCYON_SESSION=1 tools/build.sh kernel --config ci. On a GL
+# host as ls-gpu-stall.exp says.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_TEST_STALL_FOR) 1
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+set gone {halcyond: \d+ consecutive present failures; exiting|Thylacine login: |warden: compositor pid=}
+proc run {line} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp "$line\n"} e]} { lc_fail "the command could not be typed: $e" }
+}
+# The tile's own output is not on the serial line; a program that writes there says it ran.
+proc alive {what} {
+    global timeout
+    run "warp-prove stall 0"
+    set timeout 20
+    expect {
+        -re {warp-prove: stall of 0 ms REFUSED[\r\n]} { lc_step "$what: the tile's shell runs commands" }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: the tile's shell runs nothing after the stall" }
+        eof { lc_fail "EOF: $what" }
+    }
+}
+source [file join [file dirname [info script]] gpu-stall.tcl]
+
+lc_boot
+set timeout $lc_boot_timeout
+expect {
+    -ex "Thylacine login: " {}
+    -re {EXTINCTION:} { lc_extinction_fail "boot" }
+    timeout { lc_fail "no login prompt" }
+    eof { lc_fail "EOF before the login prompt" }
+}
+lc_raw_send "michael\r" "login user"
+lc_within 30 {
+    -ex "password: " {}
+    timeout { lc_fail "no password prompt" }
+    eof { lc_fail "EOF before the password prompt" }
+}
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+lc_within 60 {
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" {
+        puts "\nLS-CI SKIP: console (ut) login -- this scenario drives a session. Bake with: THYLACINE_HALCYON_SESSION=1 tools/build.sh kernel --config ci"
+        lc_quit
+        exit 77
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "login" }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at the session's start" }
+}
+lc_within 60 {
+    -re {halcyond: session up[^\r\n]*[\r\n]} {}
+    -re {EXTINCTION:} { lc_extinction_fail "the session's start" }
+    timeout { lc_fail "the session drew nothing" }
+    eof { lc_fail "EOF at the session's start" }
+}
+after 4000
+alive "before any stall"
+renderer_outlives 8000 0 "a session of one tile"
+chord meta_l+h
+lc_within 30 {
+    -re {halcyond: session tile leaf=\d+ spawned pid[^\r\n]*[\r\n]} {}
+    -re {EXTINCTION:} { lc_extinction_fail "the second pane" }
+    timeout { lc_fail "no second pane opened" }
+    eof { lc_fail "EOF at the second pane" }
+}
+after 4000
+chrome_arrives 6000 meta_l+left meta_l+right "the focus moved between two tiles while the device stood still"
+lc_pass "ls-halcyon-session-stall: a stall of seconds logs nobody out and loses no border"
+lc_quit
+exit 0

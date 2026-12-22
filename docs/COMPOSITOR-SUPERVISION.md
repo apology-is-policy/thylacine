@@ -111,6 +111,20 @@ the compositor itself, and stays alive to do so.
   its failure notice and restored it. A tapestryd that Lictor refuses exits with
   a distinguished status. The keeper retries it on the same backoff without
   counting it as a crash, for at most 30 s, and counts it once if that passes.
+- **A restart of the pair, and Vulkan (vote M118, 2026-12-22).** Before the first
+  readiness warden restarts Lictor too: when Lictor crashes in its bring-up, or
+  when the compositor started beside it ends before it is ready. A device reset
+  does not take mapped host memory out of QEMU's window (READ in 10.0.11:
+  `virtio_gpu_gl_reset` drops the resources and leaves their regions), so the
+  next Lictor's first mapping of the same resource id ends the VM (MEASURED).
+  Warden therefore tells a restarted Lictor so (`RESTARTED_ARG`), and it leaves
+  the window alone and offers no Venus capset until the machine restarts. (Warden's
+  count of restarts carries this, and QEMU's regions outlive a reset of the guest, so a
+  `reboot` that keeps QEMU running must carry it over.) OpenGL
+  and the desktop go on. Lictor cannot ask the device what was left, and warden
+  does not know, so every such restart counts, also one that left nothing. A
+  compositor restarted by the keeper is not concerned: its Lictor lives, and
+  unmaps what the dead one had (section 4).
 - **Giving up.** When the budget is spent, warden logs the give-up and stops.
   The display stays Lictor's (section 4), the secure attention key and the
   serial console keep working, and a reboot is the recovery.

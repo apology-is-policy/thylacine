@@ -29,6 +29,23 @@ memory takes over the whole charge.
 
 ## In Practice
 
+### Start a program
+
+Type its name at the `ut` prompt, with a space and `&` after it to run it in the
+background. When the program cannot start, `ut` prints one line with the name and
+the reason:
+
+```text
+ut: nosuch: no such file or namespace entry
+```
+
+`$status` is then 127 and `$errstr` holds the reason in the form a script can
+test. Check the spelling of the name: `ut` looks for a name without a `/` in
+`/bin`, `/goroot/bin`, `/clade/bin`, `/viv/bin` and `/viv/abin`, in that order,
+and for a name with a `/` only where it points. When the program was to
+read or write a file with `<` or `>` and that file cannot be opened, the line
+names the file, the program does not run, and `$status` is 1.
+
 ### List the processes
 
 Run `ps`. It prints one row per process:

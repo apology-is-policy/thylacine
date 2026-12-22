@@ -58,6 +58,10 @@ mirrors:
   - "tools/interactive/ls-graphical-sak-no-compositor.exp (EXTINCTION: only -- the secure attention key after the keeper gave up)"
   - "tools/interactive/ls-halcyon-session-restart.exp (EXTINCTION: only -- a session across a compositor restart)"
   - "tools/interactive/ls-halcyon-session-rebuild.exp (EXTINCTION: only -- a session's whole layout across a compositor restart)"
+  - "tools/interactive/gpu-stall.tcl (EXTINCTION: only -- a display device that answers nothing for seconds)"
+  - "tools/interactive/ls-halcyon-session-stall.exp (EXTINCTION: only -- the same in a graphical session)"
+  - "tools/interactive/ut-errors.exp (EXTINCTION: only -- ut's line for a command that is not started)"
+  - "tools/warp/warp-pair-restart.exp (EXTINCTION: only -- a display broker started after one that was ended)"
   - "tools/interactive/ls-mac-line.exp (EXTINCTION: only -- the line to the Mac, /srv/mac, against a fake app)"
   - "tools/interactive/ls-mac-folders.exp (EXTINCTION: only -- the shared folders through the guest's kernel, against the Mac app)"
   - "tools/interactive/ls-graphical-sak-soak.exp (EXTINCTION: only -- the seat's return, cycled)"
@@ -151,7 +155,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The surface
 

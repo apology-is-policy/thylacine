@@ -1,0 +1,39 @@
+#!/usr/bin/expect -f
+# ls-gpu-stall -- a display device that answers nothing for some seconds costs the console
+# nothing (GPU-DESIGN.md 4.5.15).
+#
+# A device behind a long GPU queue leaves Lictor's command unanswered, and every display
+# command is refused until the answer comes. Two things must hold when it does:
+#
+#   A  aurora, scanned directly, has had every present refused for 8 s, over 240 in a row.
+#      It must still be there, draw what it missed, and its shell run on: the compositor
+#      lives, so the refusals end.
+#   B  the focus moves between two panes during a stall of 6 s, so the new borders are
+#      refused. Nobody draws a border twice, so the compositor must send them again itself.
+#
+# The gate image (tools/build.sh kernel --config ci). On a GL host the display is composed by
+# the GPU and only the borders are uploaded: THYLACINE_GPU_DEV=virtio-gpu-gl-pci
+# THYLACINE_DISPLAY=egl-headless THYLACINE_EGL_VNC_SOCKET=/tmp/stall-vnc.sock.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_TEST_STALL_FOR) 1
+source [file join [file dirname [info script]] lib.exp]
+lc_require_image {shell}
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+set gone {aurora: presents failing persistently|aurora: CLOSE received|aurora: console re-attached|warden: compositor pid=}
+proc run {line} { lc_send $line }
+set alive_n 0
+proc alive {what} { lc_run_expect "echo stall-alive-[incr ::alive_n] \$status" "stall-alive-$::alive_n 0\r" }
+source [file join [file dirname [info script]] gpu-stall.tcl]
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+after 1500
+renderer_outlives 8000 256 "a console scanned directly"
+chord meta_l+h
+lc_expect_re {tapestryd: scanout composed \(\d+x\d+\) res \d+ bound} "the display is composed of two panes"
+after 1500
+chrome_arrives 6000 meta_l+left meta_l+right "the focus moved while the device stood still"
+lc_quit
+lc_pass "ls-gpu-stall: a stall of seconds ends no console and loses no border"
+exit 0

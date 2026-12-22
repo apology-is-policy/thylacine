@@ -71,6 +71,11 @@ pub enum SuperviseStep {
 /// unavailable" rather than wedge the boot ladder.
 pub const RESTART_LIMIT: u32 = 3;
 
+/// The argument after the descriptor that tells a restarted display broker that
+/// an earlier one of this boot crashed or was ended, so host memory it had
+/// mapped may still lie in the device's window (vote M118).
+pub const RESTARTED_ARG: &str = "restarted";
+
 /// The base back-off before the first restart (milliseconds). Doubles per
 /// restart, capped at `BACKOFF_MAX_MS`.
 pub const BACKOFF_BASE_MS: u32 = 50;

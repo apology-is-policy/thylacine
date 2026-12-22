@@ -291,6 +291,48 @@ impl Reattach {
     }
 }
 
+/// How long a renderer's presents may go on failing before it gives up. A GPU
+/// stall refuses every present until the display broker has ended it, which it
+/// does within 30 s: the engine answers again, or it is dead.
+pub const PRESENT_GIVE_UP_MS: u64 = 60_000;
+/// And how many must have failed: two failures a minute apart are no wedge.
+const PRESENT_GIVE_UP_FAILS: u32 = 240;
+
+/// The failures of a renderer's presents since the last that was answered. A
+/// failed present is a dropped frame, drawn again at the next; only a
+/// compositor that lives and never presents again ends the renderer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentWatch {
+    since_ns: u64,
+    fails: u32,
+}
+
+impl PresentWatch {
+    pub const fn new() -> PresentWatch {
+        PresentWatch { since_ns: 0, fails: 0 }
+    }
+
+    /// A present was answered, or the surface is another one.
+    pub fn landed(&mut self) {
+        self.fails = 0;
+    }
+
+    /// A present failed at `now_ns`. True: they never succeed, give up.
+    pub fn failed(&mut self, now_ns: u64) -> bool {
+        if self.fails == 0 {
+            self.since_ns = now_ns;
+        }
+        self.fails = self.fails.saturating_add(1);
+        self.fails >= PRESENT_GIVE_UP_FAILS
+            && now_ns.saturating_sub(self.since_ns) >= PRESENT_GIVE_UP_MS * 1_000_000
+    }
+
+    /// The failures since the last present that was answered.
+    pub fn fails(&self) -> u32 {
+        self.fails
+    }
+}
+
 /// The tries a living compositor's refusals get at a first connect, and the
 /// pause between them.
 const FIRST_REFUSALS: u32 = 25;
@@ -1997,6 +2039,34 @@ mod error_tests {
             now += pause * MS;
             assert!(p.due(now));
         }
+    }
+
+    #[test]
+    fn a_stall_the_broker_ends_never_ends_a_renderer() {
+        // A present each frame at 60 Hz, all refused for 30 s.
+        let mut w = PresentWatch::new();
+        let frame = 1_000_000_000 / 60;
+        for i in 0..30 * 60 {
+            assert!(!w.failed(5 * MS + i * frame), "gave up at frame {i}");
+        }
+        assert_eq!(w.fails(), 1800);
+        w.landed();
+        assert_eq!(w.fails(), 0);
+        assert!(!w.failed(90_000 * MS), "a new stretch starts at its own first failure");
+    }
+
+    #[test]
+    fn presents_that_never_succeed_end_it_after_the_bound() {
+        let mut w = PresentWatch::new();
+        for i in 0..PRESENT_GIVE_UP_FAILS as u64 {
+            assert!(!w.failed(i * MS));
+        }
+        assert!(!w.failed(PRESENT_GIVE_UP_MS * MS - 1));
+        assert!(w.failed(PRESENT_GIVE_UP_MS * MS));
+        // Few failures far apart are no wedge.
+        let mut w = PresentWatch::new();
+        assert!(!w.failed(0));
+        assert!(!w.failed(10 * PRESENT_GIVE_UP_MS * MS));
     }
 
     #[test]

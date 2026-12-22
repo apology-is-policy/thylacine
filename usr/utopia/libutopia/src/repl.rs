@@ -1024,7 +1024,7 @@ impl Repl {
     /// all args) at the script's global scope, switches the Env to script mode
     /// (fail-fast on a non-zero $status, scripture 8.9), evaluates the source,
     /// and returns the exit code: an explicit `exit N` wins, else the last
-    /// statement's $status. A parse/eval error is reported to the UART and
+    /// statement's $status. A parse/eval error is reported on stderr and
     /// yields a non-zero code (the script's `$status` if it already failed,
     /// else 1). No line editor / prompt / notes loop -- a script reads no fd 0.
     pub fn run_script(&mut self, arg0: &str, args: &[String], src: &str) -> i32 {
@@ -1041,7 +1041,7 @@ impl Repl {
                 msg.push_str(self.env.errstr());
             }
             msg.push('\n');
-            t_putstr(&msg);
+            self.env.emit_err(&msg);
             if self.env.status() == 0 {
                 self.env.status_set(1);
             }

@@ -897,7 +897,7 @@ proc lc_run_expect_hardfail_re {cmd expected failre} {
 # time (the PL011 runs without its FIFO), so a program that reads past its quit
 # key fails only when its read sees more than the quit: the usual case, not a
 # certainty, hence `rounds`. A swallowed head leaves the shell a mangled line,
-# and an interactive ut prints nothing for that, so each round then asks for
+# for which ut prints no more than its own error, so each round then asks for
 # $status under a second tag: that tag arriving first is the red, at once. The
 # second tag waits until the program has left its screen; sent at once, a
 # program that drains past its quit key takes it too, and the leg ends on its

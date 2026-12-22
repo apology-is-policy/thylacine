@@ -105,7 +105,8 @@ impl Driver for Lictor {
     fn probe(resources: &BoundResources) -> Result<Self, Error> {
         let mut status = ep::Message::default();
         ep::call(ep::STATUS, &mut status).map_err(|_| Error::Hardware)?;
-        let mut gpu = Gpu::probe(0x0080_0000, 0x0150_0000, 0x0220_0000, 0x0151_0000)?;
+        let restarted = env::args().get_str(2) == Some(libdriver::supervise::RESTARTED_ARG);
+        let mut gpu = Gpu::probe(0x0080_0000, 0x0150_0000, 0x0220_0000, 0x0151_0000, !restarted)?;
         let windows = [(0x00e0_0000, 0x0152_0000), (0x0160_0000, 0x0153_0000), (0x01c0_0000, 0x0154_0000)];
         // This QEMU backend qualifies one GPU and at most three input
         // functions. Never silently ignore a granted input device.
@@ -131,6 +132,7 @@ impl Driver for Lictor {
             device.test_declare_restore(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_RESTORE_WORD));
             device.test_declare_set_aside(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_SET_ASIDE_WORD));
             device.test_declare_gap_late(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_GAP_LATE_WORD));
+            device.test_declare_stall_for(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_STALL_FOR_WORD));
         }
         // The input devices go to their own thread, so a GPU wait here never leaves a
         // ring undrained. Last: nothing after it can fail the probe.
@@ -217,7 +219,7 @@ impl Driver for Lictor {
                     // episode: it recovers to NORMAL, and an error reply here
                     // would make the compositor give up on a display that is
                     // about to come back.
-                    admit(req, self.seat.phase, self.device.retirement_hold(req), conn.parked_ms())
+                    admit(req, self.seat.phase, self.device.retirement_hold(req), self.device.takes(req), conn.parked_ms())
                 });
                 if !runnable {
                     #[cfg(feature = "test-mode")]
