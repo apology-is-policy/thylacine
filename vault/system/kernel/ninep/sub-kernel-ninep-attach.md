@@ -23,6 +23,25 @@ push as for a staged reservation. `closer_serve` unqueues a fid whose Tclunk it 
 installs `attached_reclaim` with the orphan sink; it calls `dev9p_reclaim` with this session as the
 owner, so a reclaimed Tclunk that cannot be sent goes to this closer.
 
+## The entries are counted, so an op can wait for them (vote 214, 2026-12-22)
+
+`closes_queued` is the number of entries ever queued on a session and `closes_done` how many
+the closers are done with. A session's entries are served in order by one closer at a time, so
+`closes_done >= n` says that the first n are done. Both are written under `g_closer_lock` and
+read without it.
+
+`p9_attached_closes_owed(a)` answers the number of the newest entry not yet done with, or 0.
+An op that may need room asks before it is sent. When the server answers ENOSPC,
+`p9_attached_closes_wait(a, n)` sleeps until entry n is done with, and the op is sent once more
+(FID-LIFECYCLE-DESIGN section 9; the callers are dev9p's). The waiters sleep on
+`closes_waiters`, each on a Rendez of its own. A waiter files its hook and then reads the count;
+`closer_serve` moves the count and then walks the list, holding the entry's reference (I-9).
+A death ends the wait with `-T_E_IO`, a caught note with `-T_E_INTR`.
+
+The closer serving a session is told that nothing is owed (`closer_thread`): what came before
+its entry has been sent, and what is behind it only it can send, so a wait would be for itself.
+`room_waits` in the stats counts the sleeps. Tests: `p9_closer.refused_*` (five).
+
 ## A closer entry may be a job alone (B-3h2, 2026-10-29)
 
 `p9_attached_defer_close(a, P9_NOFID, job)` queues a job with no fid. The

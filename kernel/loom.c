@@ -24,6 +24,7 @@
 #include <thylacine/loom_service_nodes.h>
 #include <thylacine/loom_service_fids.h>
 #include <thylacine/loom_service_operation.h>
+#include <thylacine/9p_attach.h>
 #include <thylacine/9p_client.h>
 #include <thylacine/fid_payer.h>
 #include <thylacine/9p_session.h>
@@ -130,6 +131,9 @@ struct loom_async_op {
     // release) is the v1.x true-zero-copy seam: it needs a netd-holds-the-page TX
     // path + a netd->kernel holder-clear channel, neither of which exists at v1.0.
     bool                   weft;
+    // A close handed to a closer before this op was sent was not yet sent itself
+    // (FID-LIFECYCLE-DESIGN 9): a server's ENOSPC is then no answer yet.
+    bool                   closes_owed;
     bool                   terminal;    // CQE posted (set under l->lock by completion)
     // Loom-5b: when this async op backs a LINK/DRAIN chain entry, `chain` points
     // at it (NULL for a fast-path op). On the op's TERMINAL, loom_async_complete
@@ -2103,6 +2107,10 @@ static void loom_async_complete(struct p9_rpc *rpc, int status,
     struct loom_async_op *op = (struct loom_async_op *)rpc;   // rpc at offset 0
     struct Loom *l = op->loom;
 
+    // No thread of the ring's can wait for that close here, so the submitter is
+    // told to send the op again, as for one the session had no room to send.
+    if (status == -T_E_NOSPC && op->closes_owed) status = -T_E_AGAIN;
+
     // Compute the CQE result + (READ) copy the reply payload into the pinned
     // buffer NOW, while `dr` is valid (it aliases the recv buffer for this call
     // only). For a multishot stream this runs once per shot. Scalar ops (NOP /
@@ -2154,6 +2162,15 @@ static void loom_async_complete(struct p9_rpc *rpc, int status,
         }
     }
     spin_unlock(&l->lock);
+}
+
+// Send an op, for the first time or re-armed. The caller has linked and counted
+// it: a synchronous failure completes it before this returns, and the op may be
+// gone by then.
+static void loom_op_send(struct loom_async_op *op) {
+    struct dev9p_priv *p = dev9p_priv_of(op->pinned);
+    op->closes_owed = p && p9_attached_closes_owed(p->attached_owner) != 0;
+    (void)p9_client_submit_async(op->client, &op->rpc, op->build, op);
 }
 
 // Tmsg builder thunk for LOOM_OP_FSYNC. Invoked by p9_client_submit_async under
@@ -2750,7 +2767,7 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
     l->async_inflight++;
     loom_drive_moved_locked(l);           // a client a waiter may not have hooked
     spin_unlock(&l->lock);
-    (void)p9_client_submit_async(cl, &op->rpc, op->build, op);
+    loom_op_send(op);
     return;
 
 fail:
@@ -2891,7 +2908,7 @@ static void loom_submit_one(struct Loom *l, const struct loom_sqe *sqe,
         // Hands ownership of &op->rpc to the engine: exactly one on_complete will
         // fire (now, on failure, or later at demux). No further touch of `op`
         // here -- a fast failure may already have marked it terminal.
-        (void)p9_client_submit_async(cl, &op->rpc, loom_build_fsync, op);
+        loom_op_send(op);
         return;
     }
 
@@ -3070,7 +3087,7 @@ static void loom_rearm_pending(struct Loom *l) {
         }
         spin_unlock(&l->lock);
         if (!op) break;                 // nothing admittable -> held (or none pending)
-        (void)p9_client_submit_async(op->client, &op->rpc, op->build, op);
+        loom_op_send(op);
     }
 }
 

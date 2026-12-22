@@ -210,6 +210,7 @@ struct p9_attached *p9_attached_create(
     a->root_fid     = root_fid;
     a->msize        = msize;
     a->handshake_ok = true;
+    poll_waiter_list_init(&a->closes_waiters);
     // F2: adapter / transport_tx / transport_rx already NULL via KP_ZERO;
     // sys_attach_9p_handler installs them via p9_attached_install_transport
     // after this returns. Test-loopback paths never install.
@@ -607,6 +608,7 @@ static void closer_enqueue_locked(struct p9_attached *a,
     if (a->closer_tail) a->closer_tail->next = e;
     else                a->closer_head = e;
     a->closer_tail = e;
+    __atomic_store_n(&a->closes_queued, a->closes_queued + 1u, __ATOMIC_RELEASE);
     g_closer_st.pending++;
     // A busy session's closer takes the entry before it lets go of the
     // session; a queued one is already waiting for a closer.
@@ -646,6 +648,42 @@ int p9_attached_defer_close(struct p9_attached *a, u32 fid,
 
 int p9_attached_defer_clunk(struct p9_attached *a, u32 fid) {
     return p9_attached_defer_close(a, fid, NULL);
+}
+
+u64 p9_attached_closes_owed(struct p9_attached *a) {
+    if (!a || a->magic != P9_ATTACHED_MAGIC) return 0;
+    if (__atomic_load_n(&a->closer_thread, __ATOMIC_RELAXED) == current_thread()) return 0;
+    u64 queued = __atomic_load_n(&a->closes_queued, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&a->closes_done, __ATOMIC_ACQUIRE) < queued ? queued : 0;
+}
+
+static int closes_wait_cond(void *arg) {
+    return ((const struct poll_waiter *)arg)->ready ? 1 : 0;
+}
+
+int p9_attached_closes_wait(struct p9_attached *a, u64 upto) {
+    struct Rendez      r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    for (;;) {
+        // The hook first, then the count: closer_serve moves the count and then
+        // walks the list.
+        pw.ready = false;
+        poll_waiter_list_register(&a->closes_waiters, &pw);
+        int sr = SLEEP_OK;
+        bool done = __atomic_load_n(&a->closes_done, __ATOMIC_ACQUIRE) >= upto;
+        if (!done) {
+            spin_lock(&g_closer_lock);
+            g_closer_st.room_waits++;
+            spin_unlock(&g_closer_lock);
+            sr = sleep_noteintr(&r, closes_wait_cond, &pw);
+        }
+        poll_waiter_list_unregister(&pw);
+        if (done)                  return 0;
+        if (sr == SLEEP_INTR)      return -T_E_IO;
+        if (sr == SLEEP_NOTEINTR)  return -T_E_INTR;
+    }
 }
 
 // A reference for a caller that holds none: fails once the count reached 0,
@@ -792,6 +830,7 @@ static int closer_run_job(struct p9_closer *self, struct p9_attached *a,
 // hold references, so `a` outlives each unref but the last; the closer lets
 // go of `a` (closer_busy = false) before that one.
 static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
+    __atomic_store_n(&a->closer_thread, current_thread(), __ATOMIC_RELAXED);
     for (;;) {
         spin_lock(&g_closer_lock);
         struct p9_closer_entry *e = a->closer_head;
@@ -828,9 +867,15 @@ static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
         if (e->job)    g_closer_st.jobs++;
         if (jlost)     g_closer_st.job_errors++;
         g_closer_st.pending--;
+        __atomic_store_n(&a->closes_done, a->closes_done + 1u, __ATOMIC_RELEASE);
         bool done = a->closer_head == NULL;
-        if (done) a->closer_busy = false;
+        if (done) {
+            // Before the session is let go: the next closer names itself.
+            __atomic_store_n(&a->closer_thread, NULL, __ATOMIC_RELAXED);
+            a->closer_busy = false;
+        }
         spin_unlock(&g_closer_lock);
+        poll_waiter_list_wake(&a->closes_waiters);    // the entry's reference holds `a`
 
         if (e->job) e->job->release(e->job);
         kfree(e);

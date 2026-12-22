@@ -618,6 +618,37 @@ whatever the server did for it belongs to nobody.
 - Stratum's server keeps the other half of the contract: a request that ran
   sends its reply before the Rflush, so the client can honour it.
 
+**An op refused for want of room waits for the closes before it** (vote 214,
+2026-12-22). Stratum refuses no request for room before every Tclunk sent
+earlier on its connection has ended (its CF2-I9). A close a closer still holds
+has not been sent, so that rule cannot cover it: a program that waited for its
+child could be refused the room the child's unlinked file was about to give
+back. The client keeps the other half, as a walk that finds the table full waits
+for a fid queued to the closer.
+- The session counts the entries handed to its closer and the entries the closer
+  is done with, in order. An op that can need room notes, before it is sent, the
+  newest entry still owed: two reads of a counter. When the server answers
+  ENOSPC and an entry was owed, the op waits until the closer is done with that
+  entry and is sent once more. The second answer stands. An op refused with
+  nothing owed is answered as before.
+- The ops are Twrite, Tlcreate, Tmkdir, Tlopen, Trenameat, Tunlinkat, Tsetattr
+  and Tfsync. A Tsetattr of several things may have set the first of them when
+  it is refused, so it is never sent twice: it waits before its one try, as
+  Stratum's own handling of it does.
+- The wait holds no tag, no frame and no lock. A write-behind flush gives up its
+  place as the file's one flusher for the wait and keeps the run staged, because
+  an entry it waits for may be a job that flushes the same open file, and that
+  job waits for the place.
+- A kill or a caught note ends the wait: the op answers `EIO` or `EINTR`, and
+  nothing of it was applied.
+- A closer never waits here. What was queued before its entry has been sent, and
+  what is behind it only that closer can send.
+- A Loom op has no thread to wait. It completes with `-EAGAIN`, which a ring
+  already gets for an op its session had no room to send (LOOM.md 8.3), and its
+  submitter sends it again.
+- Nothing is ordered between sessions. EDQUOT stands as it is: Stratum orders
+  only what it refuses with ENOSPC.
+
 **What a refusal line means now.** `9p: close: clunk of fid N refused` prints
 only when the session is still live after the hand-off failed: the node could
 not be allocated, or the fid's Spoor holds no session reference to hand over

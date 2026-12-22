@@ -17,6 +17,31 @@ design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN
 created: 2026-07-31
 updated: 2026-12-22
 ---
+## An op refused for want of room goes out once more (vote 214, 2026-12-22)
+
+Stratum refuses no request for room before the Tclunks sent earlier on its connection have
+ended (its CF2-I9). A Tclunk a closer still holds is not sent, so the client waits for it.
+`room_try_begin` asks, before the op is sent, whether an entry is owed; `room_try_again` looks
+at the answer, and on ENOSPC with one owed it waits (`p9_attached_closes_wait`) and says "send
+it again", once. The ops: Twrite (through, and a write-behind flush), Tlcreate, Tmkdir, Tlopen,
+Trenameat, Tunlinkat, Tsetattr, Tfsync. An op with nothing owed, or not refused, pays two reads
+of a counter.
+
+- A Tsetattr of several things (`setattr_things`) may have set the first of them when it is
+  refused, and its second try be refused for that. It waits before its one try.
+- A flush does not wait as the file's one flusher. `wb_flush_try_locked` leaves the run staged
+  with nothing latched and answers `WB_FLUSH_AGAIN`; `wb_flush_locked` waits without `wb_lock`
+  and tries again. One of the entries it waits for may be a job that flushes the same open file
+  (`dev9p_lock_flush_queue`), and that job waits for `wb_flushers` to reach 0: with the place
+  held the two would wait for each other. After the wait the run may be gone, landed by the job
+  or refused and latched, and the second try answers for that.
+- What a waiter may still hold: a pin on the file, a Spoor reference, mkdir's reserved fid slot.
+  No closer waits for any of them.
+
+Tests: `p9_closer.refused_op_waits_for_the_closes_before_it` (each op),
+`.refused_op_is_refused_in_the_end`, `.refused_op_wait_ends_for_a_caught_note`,
+`.refused_flush_gives_up_its_place`.
+
 ## ENFILE crosses the walk by value (FT-2, 2026-11-30)
 
 A walk the client refuses with `-P9_E_NFILE` (a session's fid table full of bound fids,

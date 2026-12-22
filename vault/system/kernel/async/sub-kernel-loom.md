@@ -85,7 +85,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -461,6 +461,16 @@ claim, until the op's CQE posts, the op is in flight, or it parks HELD.
 on every path.
 
 The wait side counts `admitting` too. A blocking `ENTER` no longer gives up while a sibling is mid-submit; with nothing in flight it sleeps rather than pumps, and only while that is still the state. Every release of a reservation wakes the CQ waiters, so an op that went in flight meanwhile finds a thread to pump it. `loom.wait_counts_admitting` holds it. A `DRAIN` counts `admitting` too: an op a sibling consumed and has not disposed of is a prior op the drain must wait for, and `loom.drain_waits_for_admitting` holds that.
+
+### A refusal for room behind an unsent close is no answer yet
+
+`loom_op_send` is the one way an op reaches the client, first sent or re-armed. It notes
+whether a close handed to the session's closer is still to be sent (`closes_owed`). A server's
+ENOSPC for such an op completes as `-EAGAIN`, since that close may give the room back
+(FID-LIFECYCLE-DESIGN section 9, vote 214). A sync op waits for the close and is sent again; a
+ring's op has no thread that may wait, so its submitter sends it again, as it does for an op the
+session had no room to take. In a LINK chain it fails the chain, as that refusal does.
+`p9_closer.refused_ring_op_may_be_sent_again` holds it.
 
 ### What the completion callback may not do
 

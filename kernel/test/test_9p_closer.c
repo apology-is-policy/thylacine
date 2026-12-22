@@ -74,6 +74,12 @@ struct srv_rec {
     u32 fail_unlock_ecode;
     u8  lock_type;
     u16 lock_cid_len;
+    // A server with no room: a request of `room_type` is answered ENOSPC until
+    // `room_after` Tclunks have come.
+    u8  room_type;
+    u32 room_after;
+    u32 nroom;       // requests of that type, the refused ones included
+    u32 nroom_refused;
 };
 
 // Every request on the session wbc_open builds, in arrival order, with the
@@ -117,6 +123,19 @@ static int rec_responder(void *ctx, const u8 *req, size_t req_len,
     if (r && p9_peek_header(req, req_len, &size, &type, &tag) == 0) {
         r->nmsg++;
         if (r == g_wire_rec) wire_log(type, tag, req, req_len);
+        if (r->room_type && type == r->room_type) {
+            bool full = r->nclunk < r->room_after;
+            if (full) r->nroom_refused++;
+            __atomic_store_n(&r->nroom, r->nroom + 1, __ATOMIC_RELEASE);
+            if (full) {
+                if (resp_cap < 11) return -1;
+                resp[0] = 11; resp[1] = resp[2] = resp[3] = 0;
+                resp[4] = P9_RLERROR;
+                resp[5] = (u8)tag; resp[6] = (u8)(tag >> 8);
+                resp[7] = (u8)T_E_NOSPC; resp[8] = resp[9] = resp[10] = 0;
+                return 11;
+            }
+        }
         if (type == P9_TWRITE && req_len >= P9_HDR_LEN + 16 && r->fail_writes) {
             r->fail_writes--;
             __atomic_store_n(&r->nwrite_refused, r->nwrite_refused + 1,
@@ -2966,4 +2985,367 @@ void test_p9_closer_unlock_ends_when_its_session_dies(void) {
     TEST_ASSERT(returned, "the session's death ends the wait");
     TEST_EXPECT_EQ((u64)(s64)rc, (u64)(s64)-T_E_IO, "the unlock answers EIO");
     TEST_EXPECT_EQ(nlock_end, 0u, "nothing reached the server");
+}
+
+// =============================================================================
+// An op the server refuses for want of room, behind a close that a closer still
+// holds (docs/FID-LIFECYCLE-DESIGN.md section 9, vote 214). The server gives
+// room back at a Tclunk, as Stratum does at the last close of an unlinked file.
+// The close stands behind a job that runs until the test opens its gate, so the
+// op is always sent first.
+// =============================================================================
+
+struct rr_gate {
+    struct p9_close_job job;      // first: the closer hands back this pointer
+    volatile bool       open;
+};
+static struct rr_gate g_rr_gate;
+
+static int rr_gate_run(struct p9_close_job *job, struct p9_client *c, u32 fid) {
+    (void)c; (void)fid;
+    while (!__atomic_load_n(&((struct rr_gate *)job)->open, __ATOMIC_ACQUIRE)) sched();
+    return 0;
+}
+static void rr_gate_release(struct p9_close_job *job) { (void)job; }
+
+static void rr_gate_open(void) { __atomic_store_n(&g_rr_gate.open, true, __ATOMIC_RELEASE); }
+
+// The gate, then the close of a fid of its own. After it the server refuses
+// `type` until that close, or for good.
+static bool rr_owe(struct p9_attached *a, u8 type, bool for_good) {
+    u32 fid = P9_NOFID;
+    if (p9_client_walk_one(a->client, 0, &fid, (const u8 *)"u", 1, NULL) != 0) return false;
+    g_rr_gate = (struct rr_gate){ .job = { rr_gate_run, rr_gate_release }, .open = false };
+    g_rec_a.nroom = g_rec_a.nroom_refused = 0;
+    g_rec_a.room_after = for_good ? 0xffffffffu : g_rec_a.nclunk + 1u;
+    g_rec_a.room_type  = type;
+    return p9_attached_defer_close(a, P9_NOFID, &g_rr_gate.job) == 0 &&
+           p9_attached_defer_clunk(a, fid) == 0;
+}
+
+enum rr_op { RR_WRITE, RR_CREATE, RR_MKDIR, RR_OPEN, RR_RENAME, RR_UNLINK, RR_WSTAT,
+             RR_WSTAT_TWO, RR_FSYNC, RR_OPS };
+static const u8 rr_type[RR_OPS] = {
+    [RR_WRITE] = P9_TWRITE,   [RR_CREATE] = P9_TLCREATE, [RR_MKDIR]     = P9_TMKDIR,
+    [RR_OPEN]  = P9_TLOPEN,   [RR_RENAME] = P9_TRENAMEAT, [RR_UNLINK]   = P9_TUNLINKAT,
+    [RR_WSTAT] = P9_TSETATTR, [RR_WSTAT_TWO] = P9_TSETATTR, [RR_FSYNC]  = P9_TFSYNC,
+};
+
+// A session that stages nothing, a file open on it, and a walked Spoor of the
+// root for the op that needs an unopened one.
+struct rr {
+    struct p9_attached *a;
+    struct Spoor       *root, *f, *nc;
+    enum rr_op          op;
+    long                rc;
+};
+static struct rr         g_rr;
+static struct test_dying g_rr_thread;
+
+static struct Spoor *rr_clone(struct Spoor *root) {
+    struct Spoor *nc = spoor_clone(root);
+    if (!nc) return NULL;
+    struct Walkqid *wq = dev9p.walk(root, nc, NULL, 0);
+    if (!wq) { nc->aux = NULL; spoor_unref(nc); return NULL; }   // it shares root's priv
+    walkqid_free(wq);
+    return nc;
+}
+
+static void rr_end(void) {
+    if (g_rr.nc)   spoor_clunk(g_rr.nc);
+    if (g_rr.f)    spoor_clunk(g_rr.f);
+    if (g_rr.root) spoor_clunk(g_rr.root);
+    if (g_rr.a)    p9_attached_unref(g_rr.a);
+    p9_mq_loopback_destroy(&g_mq_a);
+}
+
+static bool rr_open(enum rr_op op) {
+    g_rec_a = (struct srv_rec){0};
+    g_rr    = (struct rr){ .op = op, .rc = 1 };
+    if (p9_mq_loopback_init(&g_mq_a, rec_responder, &g_rec_a) != 0) return false;
+    g_rr.a = closer_session(p9_mq_loopback_ops_for(&g_mq_a));
+    if (!g_rr.a) return false;
+    g_rr.root = p9_attached_root_spoor(g_rr.a);
+    if (!g_rr.root) return false;
+    ((struct dev9p_priv *)g_rr.root->aux)->attached_owner = g_rr.a;
+    p9_attached_ref(g_rr.a);
+    struct Spoor *nc = rr_clone(g_rr.root);
+    if (!nc) return false;
+    g_rr.f = dev9p.create(nc, "rrfile", 1 /*OWRITE*/, 0644u, 1000u);
+    if (!g_rr.f) { spoor_clunk(nc); return false; }
+    g_rr.nc = rr_clone(g_rr.root);
+    return g_rr.nc != NULL;
+}
+
+static long rr_call(void *arg) {
+    (void)arg;
+    struct dev9p_priv *np = (struct dev9p_priv *)g_rr.nc->aux;
+    switch (g_rr.op) {
+    case RR_WRITE: {
+        long r = dev9p.write(g_rr.f, "room", 4, 0);
+        return r == 4 ? 0 : r;
+    }
+    case RR_CREATE:
+        return dev9p.create(g_rr.nc, "n", 1 /*OWRITE*/, 0644u, 1000u) ? 0 : np->create_errno;
+    case RR_MKDIR:
+        return dev9p.create(g_rr.nc, "n", 0, SYS_WALK_CREATE_DMDIR | 0755u, 1000u)
+                   ? 0 : np->create_errno;
+    case RR_OPEN:
+        return dev9p.open(g_rr.nc, 1 | 0x10 /*OWRITE|OTRUNC*/) ? 0 : np->open_errno;
+    case RR_RENAME:    return dev9p.rename(g_rr.root, "a", g_rr.root, "b");
+    case RR_UNLINK:    return dev9p.unlink(g_rr.root, "a", 0);
+    case RR_WSTAT:     return dev9p.wstat_native(g_rr.f, T_WSTAT_SIZE, 0, 0, 0, 4096, NULL);
+    case RR_WSTAT_TWO: return dev9p.wstat_native(g_rr.f, T_WSTAT_SIZE | T_WSTAT_MODE, 0600u, 0, 0,
+                                                 4096, NULL);
+    case RR_FSYNC:     return dev9p.fsync(g_rr.f, 0);
+    default:           return 1;
+    }
+}
+
+static void rr_entry(void *arg) { g_rr.rc = rr_call(arg); }
+
+// One op of a live Proc's thread behind the held close. `kill`: a kill ends its
+// wait instead of the gate.
+struct rr_out {
+    bool opened, owed, started, waited, held, done;
+    u32  sent_held;       // requests of the op's type while the close was held
+    long rc;
+    struct srv_rec rec;
+};
+
+static void rr_run(enum rr_op op, bool for_good, bool kill, struct rr_out *o) {
+    *o = (struct rr_out){ .rc = 1 };
+    struct p9_closer_stats base = closer_now();
+    o->opened = rr_open(op);
+    if (o->opened) o->owed = rr_owe(g_rr.a, rr_type[op], for_good);
+    if (o->owed) o->started = test_dying_start(&g_rr_thread, rr_entry, NULL, /*dead_now=*/false);
+    if (o->started) {
+        TEST_YIELD_UNTIL_SOFT((closer_now().room_waits > base.room_waits &&
+                               test_dying_parked(&g_rr_thread)) ||
+                              test_dying_done(&g_rr_thread));
+        o->waited    = closer_now().room_waits > base.room_waits;
+        o->held      = !test_dying_done(&g_rr_thread);
+        o->sent_held = __atomic_load_n(&g_rec_a.nroom, __ATOMIC_ACQUIRE);
+        if (kill) {
+            test_dying_kill(&g_rr_thread);
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
+            o->done = test_dying_done(&g_rr_thread);
+        }
+    }
+    rr_gate_open();
+    if (o->started) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
+        if (!kill) o->done = test_dying_done(&g_rr_thread);
+        if (test_dying_done(&g_rr_thread)) test_dying_reap(&g_rr_thread);
+    }
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    o->rc  = g_rr.rc;
+    o->rec = g_rec_a;
+    g_rec_a.room_type = 0;
+    if (!g_rr_thread.proc && closer_quiet()) rr_end();     // else someone still uses it
+}
+
+void test_p9_closer_refused_op_waits_for_the_closes_before_it(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    for (u32 op = 0; op < RR_OPS; op++) {
+        struct rr_out o;
+        rr_run((enum rr_op)op, /*for_good=*/false, /*kill=*/false, &o);
+        TEST_ASSERT(o.opened && o.owed && o.started, "a session with a close owed, and a thread");
+        TEST_ASSERT(o.waited && o.held, "the op waits while the close is held");
+        TEST_ASSERT(o.done, "and returns once it is sent");
+        TEST_EXPECT_EQ((u64)o.rc, 0ull, "the op succeeds: its last try came after the Tclunk");
+        // A Tsetattr of two things is tried once, after the wait.
+        bool once = op == RR_WSTAT_TWO;
+        TEST_EXPECT_EQ((u64)o.sent_held, once ? 0ull : 1ull, "tries before the wait");
+        TEST_EXPECT_EQ((u64)o.rec.nroom_refused, once ? 0ull : 1ull, "of which refused");
+        TEST_EXPECT_EQ((u64)o.rec.nroom, once ? 1ull : 2ull, "tries in all");
+    }
+}
+
+// The second answer stands, and an op with no close before it has only one.
+void test_p9_closer_refused_op_is_refused_in_the_end(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct rr_out o;
+    rr_run(RR_UNLINK, /*for_good=*/true, /*kill=*/false, &o);
+    TEST_ASSERT(o.opened && o.owed && o.started, "a session with a close owed, and a thread");
+    TEST_ASSERT(o.waited && o.held && o.done, "the op waits, then returns");
+    TEST_EXPECT_EQ((u64)o.rc, (u64)(s64)-T_E_NOSPC, "refused again, it answers ENOSPC");
+    TEST_EXPECT_EQ((u64)o.rec.nroom, 2ull, "after two tries, no more");
+
+    rr_run(RR_UNLINK, /*for_good=*/true, /*kill=*/true, &o);
+    TEST_ASSERT(o.waited && o.held, "it waits");
+    TEST_ASSERT(o.done, "and a kill ends the wait with the close still held");
+    TEST_EXPECT_EQ((u64)o.rec.nroom, 1ull, "nothing more is sent");
+
+    u64 waits0 = closer_now().room_waits;
+    bool opened = rr_open(RR_UNLINK);
+    long rc = 1;
+    if (opened) {
+        g_rec_a.room_type  = P9_TUNLINKAT;
+        g_rec_a.room_after = 0xffffffffu;
+        rc = rr_call(NULL);
+    }
+    u32 tries = g_rec_a.nroom;
+    g_rec_a.room_type = 0;
+    rr_end();
+    TEST_ASSERT(opened, "a session with no close owed");
+    TEST_EXPECT_EQ((u64)rc, (u64)(s64)-T_E_NOSPC, "ENOSPC at once");
+    TEST_EXPECT_EQ((u64)tries, 1ull, "after one try");
+    TEST_EXPECT_EQ(closer_now().room_waits, waits0, "and no wait");
+}
+
+static void rr_release(void *arg) { (void)arg; rr_gate_open(); }
+
+// A caught note ends the wait, and the call answers EINTR with nothing applied.
+void test_p9_closer_refused_op_wait_ends_for_a_caught_note(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    bool opened = rr_open(RR_UNLINK);
+    bool owed   = opened && rr_owe(g_rr.a, P9_TUNLINKAT, /*for_good=*/false);
+    u64  waits0 = closer_now().room_waits;
+    struct Proc *p = owed ? test_caught_proc(/*linux_pheno=*/true) : NULL;
+    struct test_caught_leg leg = test_caught_run(p, rr_call, NULL, rr_release, NULL, false);
+    u64 waits = closer_now().room_waits;
+    rr_gate_open();
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    struct srv_rec rec = g_rec_a;
+    g_rec_a.room_type = 0;
+    if (p) test_caught_proc_free(p, &leg);
+    if (!leg.stranded && closer_quiet()) rr_end();
+
+    TEST_ASSERT(opened && owed && p, "a session with a close owed, and a Linux Proc");
+    TEST_ASSERT(leg.parked && waits > waits0, "the op waits for the close");
+    TEST_ASSERT(leg.posted && leg.on_post, "the note ends the wait");
+    TEST_EXPECT_EQ((u64)leg.rc, (u64)(s64)-T_E_INTR, "with EINTR");
+    TEST_EXPECT_EQ((u64)rec.nroom, 1ull, "and nothing more was sent");
+}
+
+// A write-behind flush that waits holds no place as the file's one flusher: an
+// entry it waits for is a job that flushes the same open file, and that job
+// waits for the place without end. The job lands the run here, and the fsync
+// finds nothing left to write.
+static void rf_fsync(void *arg) {
+    (void)arg;
+    g_rr.rc = dev9p.fsync(g_t1_spoor, 0);
+}
+
+static void rf_lock_release(void *arg) {
+    (void)arg;
+    (void)dev9p.lock_sync(g_t1_spoor, DEV_LOCK_SYNC_RELEASE);
+}
+
+void test_p9_closer_refused_flush_gives_up_its_place(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w), owed = false, queued = false, started = false;
+    bool waited = false, done = false;
+    u32  seats = 1, len_held = 0;
+    if (opened) {
+        g_t1_spoor = w.f;
+        g_rr.rc    = 1;
+        owed = rr_owe(w.a, P9_TWRITE, /*for_good=*/false);
+    }
+    if (owed) {
+        // A killed lock holder's release queues the flush of the shared open.
+        u64 pend0 = closer_now().pending;
+        if (test_dying_start(&g_wbc_thread, rf_lock_release, NULL, /*dead_now=*/true)) {
+            TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
+            test_dying_reap(&g_wbc_thread);
+        }
+        queued  = closer_now().pending == pend0 + 1u;
+        started = test_dying_start(&g_rr_thread, rf_fsync, NULL, /*dead_now=*/false);
+    }
+    if (started) {
+        TEST_YIELD_UNTIL_SOFT((closer_now().room_waits > base.room_waits &&
+                               test_dying_parked(&g_rr_thread)) ||
+                              test_dying_done(&g_rr_thread));
+        waited = closer_now().room_waits > base.room_waits;
+        struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
+        spin_lock(&p->wb_lock);
+        seats    = p->wb_flushers;
+        len_held = p->wb_len;
+        spin_unlock(&p->wb_lock);
+    }
+    rr_gate_open();
+    if (started) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
+        done = test_dying_done(&g_rr_thread);
+        if (!done) {                         // the two wait for each other: end one
+            test_dying_kill(&g_rr_thread);
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
+        }
+        if (test_dying_done(&g_rr_thread)) test_dying_reap(&g_rr_thread);
+    }
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    struct p9_closer_stats st = closer_now();
+    struct srv_rec rec = g_rec_a;
+    g_rec_a.room_type = 0;
+    int crc = 0;
+    if (!g_rr_thread.proc && closer_quiet()) {
+        if (w.f) crc = wbc_fd_close(w.f);
+        wbc_end(&w);
+    }
+
+    TEST_ASSERT(opened && owed, "a staged file on a session with a close owed");
+    TEST_ASSERT(queued, "and a job behind it that flushes the same open");
+    TEST_ASSERT(started && waited, "a refused fsync waits");
+    TEST_EXPECT_EQ((u64)seats, 0ull, "holding no flusher's place");
+    TEST_EXPECT_EQ((u64)len_held, (u64)WBC_LEN, "with the run still staged");
+    TEST_ASSERT(done, "the fsync returns");
+    TEST_EXPECT_EQ((u64)g_rr.rc, 0ull, "with nothing lost");
+    TEST_EXPECT_EQ((u64)rec.nroom, 2ull, "the run went out twice: refused, then landed");
+    TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "it landed once");
+    TEST_EXPECT_EQ((u64)rec.write_sum, (u64)wbc_sum(), "the bytes write() took");
+    TEST_ASSERT(rec.clunk_at < rec.write_at && rec.write_at < rec.fsync_at,
+                "the Tclunk, the run, the Tfsync");
+    TEST_EXPECT_EQ(st.job_errors, base.job_errors, "no job lost a run");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "the close reports nothing lost");
+}
+
+// A ring's op has no thread to wait: behind such a close it is told to try
+// again, and with none owed the server's ENOSPC is its answer.
+void test_p9_closer_refused_ring_op_may_be_sent_again(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    bool opened = rr_open(RR_FSYNC), owed = false;
+    struct Loom *l = opened ? loom_create(8, 16, false) : NULL;
+    int  reg = -1, entered[3] = { -1, -1, -1 };
+    s32  res[3] = { 1, 1, 1 };
+    if (l) {
+        spoor_ref(g_rr.f);                       // the table adopts this one
+        rights_t rt = RIGHT_READ | RIGHT_WRITE;
+        reg = loom_register_handles(l, &g_rr.f, &rt, 1);
+        if (reg != 0) spoor_clunk(g_rr.f);
+    }
+    if (reg == 0) {
+        struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+        struct loom_sqe *sqes = (struct loom_sqe *)(l->ring_kva + l->sqe_off);
+        struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+        u32 *sqa = (u32 *)(l->ring_kva + l->sq_array_off);
+        for (u32 i = 0; i < 3; i++) {
+            if (i == 0) owed = rr_owe(g_rr.a, P9_TFSYNC, /*for_good=*/false);
+            if (i == 1) { rr_gate_open(); TEST_YIELD_UNTIL_SOFT(closer_quiet()); }
+            if (i == 2) g_rec_a.room_after = 0xffffffffu;
+            for (u32 k = 0; k < sizeof(sqes[0]); k++) ((u8 *)&sqes[i])[k] = 0;
+            sqes[i].opcode     = LOOM_OP_FSYNC;
+            sqes[i].handle_idx = 0;
+            sqes[i].user_data  = 0x2140u + i;
+            sqa[i] = i;
+            __atomic_store_n(&h->sq_tail, i + 1u, __ATOMIC_RELEASE);
+            entered[i] = loom_enter(l, /*to_submit=*/1, /*min_complete=*/i + 1u, 0);
+            if (l->cq_tail >= i + 1u) res[i] = cqes[i].result;
+        }
+    }
+    rr_gate_open();
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    u32 tries = g_rec_a.nroom;
+    g_rec_a.room_type = 0;
+    if (l) loom_unref(l);
+    if (closer_quiet()) rr_end();
+
+    TEST_ASSERT(opened && l && reg == 0 && owed, "a ring on a session with a close owed");
+    for (u32 i = 0; i < 3; i++) TEST_EXPECT_EQ((u64)entered[i], 1ull, "one SQE consumed");
+    TEST_EXPECT_EQ((u64)(s64)res[0], (u64)(s64)-T_E_AGAIN, "refused behind the close: try again");
+    TEST_EXPECT_EQ((u64)(s64)res[1], 0ull, "sent again after it, the op succeeds");
+    TEST_EXPECT_EQ((u64)(s64)res[2], (u64)(s64)-T_E_NOSPC, "refused with none owed: ENOSPC");
+    TEST_EXPECT_EQ((u64)tries, 3ull, "each op was sent once");
 }
