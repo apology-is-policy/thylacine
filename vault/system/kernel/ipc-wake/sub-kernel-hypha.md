@@ -42,8 +42,10 @@ are connected already and need no name for it. It backs `SYS_HYPHA` (142).
   closed, reported beside `POLLIN` while messages are left.
 - **fstat**: size is what is left of the first message, blksize the largest message.
   Each end has its own `qid.path`, because each is its own file.
-- **close**: the messages an end was sent go with it, and the ones it sent stay for
-  the other. The second close frees the hypha.
+- **close**: an end closes with its last descriptor (`Dev.fd_close`), at once and in every
+  process, or with its Spoor if no descriptor ever named it. Its queue is freed there, with
+  the messages it was sent; the ones it sent stay for the other. A call another thread has
+  in the end answers `-T_E_BADF`, a poll `POLLNVAL`. The struct goes with the second Spoor.
 - The kernel says nothing about who holds the other end. An end can be handed on, so a
   stamp taken at creation would be wrong.
 
@@ -56,8 +58,14 @@ largest message with its length, so a writer never waits for ever on a peer that
 
 **One list per end.** A thread waits on the list of the end it waits THROUGH, for
 reading, writing and poll alike, and every change wakes the whole list of the other
-end: a write its readers, a read its writers, a close everybody. Nothing an end does
-lets a thread at the same end go on.
+end: a write its readers, a read its writers, a close everybody. Only a close walks the
+end's own list too: a thread may be asleep in a call on the descriptor that is closing.
+
+**The memory goes with the last descriptor, not the last reference.** A mount, a Loom
+registration and a call in flight each keep a Spoor alive with no handle, and nothing counts
+them. If they kept the queue, a Proc could hold any amount past its limit: 64 files for each
+ring, 256 KiB each. It also ends a wait nobody could end, a reader asleep in the only thread
+that kept the end open for the peer it was waiting for.
 
 **Wake all, and after a short read too.** The writers wait for different amounts of
 room. A wake given to one whose message is still too large is lost to one whose message
@@ -66,7 +74,7 @@ variants in [[spec-hypha]].
 
 ## Data structures
 
-`struct hypha`: magic, `ref` (one per open end), the lock, the two rings `in[i]` (what
+`struct hypha`: magic, `ref` (one per Spoor), the lock, the two rings `in[i]` (what
 end `i` reads), `closed[2]` and the two lists. `struct hypha_end` is each Spoor's `aux`:
 which side, which hypha. Test builds count hyphae made and freed.
 
@@ -74,8 +82,10 @@ which side, which hypha. Test builds count hyphae made and freed.
 
 One lock for both directions, plain spin, held over the copy of one message (32 KiB at
 most, eight bytes at a time). `h->lock` orders before [[lock-poll-list]], as a pipe's
-ring lock does. Wakes run after it drops. A caller holds its own end's Spoor, whose last
-clunk is what closes the end, so the hypha outlives every walk of the other end's list.
+ring lock does. Wakes run after it drops. A caller holds its own end's Spoor, and the
+hypha goes with the second Spoor, so it outlives every walk of either list. The queue does
+not: each turn of a loop looks at `closed` for its own end first, then for the other, before
+it touches a ring.
 
 It must never be written under a deferring lock (the 9P client's): its wakes are plain
 walks, not the pipe's owed ones. `SYS_ATTACH_9P` admits pipes only.
@@ -83,10 +93,9 @@ walks, not the pipe's owed ones. `SYS_ATTACH_9P` admits pipes only.
 ## Invariants enforced
 
 [[inv-i9]], as [[spec-hypha]]'s `NoStuckReader`, `NoStuckWriter` and `NoStuckPoller`.
-[[inv-i32]]: `hypha_end_bytes` is what holding an end costs, the queue it reads from.
-**Nothing counts it yet**: the per-Proc limit of document 9 (128 MiB or the page budget)
-is owed before this reaches `main`, and until then only the handle table bounds a
-Proc's hyphae.
+[[inv-i32]]: `Dev.held_pages` is what holding an end costs, the queue it reads from. The
+handle table counts it for each Proc ([[sub-kernel-handle]]), up to 128 MiB or the page
+budget (document 9).
 
 ## The syscall layer and whole messages
 
@@ -115,6 +124,7 @@ from its first moment, used or not.
 - The write's fit test counts the length word; the poll's asks for the largest message.
 - A read of a non-zero length must never answer 0 while the other end is open.
 - fstat must not take the length word.
+- Nothing may free the queue later than `fd_close`, and nothing may touch it after.
 - `.seekable` and `.may_back_mapping` stay unset.
 - Offers (stage 5) add files that wait inside a hypha: their release is a list, never
   recursion, and no Dev may opt in whose last close waits for another process.
@@ -124,7 +134,8 @@ Tests: `hypha.*` (messages, sizes, poll, life), `hypha_blocking.*` (the waits),
 
 ## Seams
 
-- Offer and claim, the held count and the waterhole are later stages of the same design.
+- Offer and claim and the waterhole are later stages of the same design. A waiting offer
+  must count as a descriptor (`spoor_fd_ref`), or the sender's close would end the end it offered.
 - 9P over a hypha needs the four pipe-only hooks of [[sub-kernel-pipe]].
 
 ## Caveats

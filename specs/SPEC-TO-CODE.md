@@ -4381,12 +4381,16 @@ look again.
 | `Write`, `WriteSleep`, `WriteRefused` | `kernel/hypha.c::devhypha_write`: `queue_fits` then `queue_put` under the lock, `poll_block_locked` on the end's own list, `-T_E_PIPE` |
 | `Read`, `ReadSleep`, `ReadEnd` | `devhypha_read`: `queue_take` (one message at most, a short read leaves `left`), the same wait, 0 at the end |
 | `PollWritable` | `devhypha_poll`: `queue_fits` for `msg_max` |
-| `Leave` | `devhypha_close`, reached from a close or a death: `closed`, the queue it read dropped |
-| `WakeAll` | `poll_waiter_list_wake` of the OTHER end's list, in each of the three after the lock drops |
+| `Leave`, `Shut` | `end_shut`: `closed`, the queue it read dropped and freed. `Shut` is its call from `devhypha_fd_close`, the last descriptor's close with calls still running in the end; `Leave` is a death or a close with none |
+| `ReadRefused`, `WriteRefused` | the look at the end's own `closed` that starts each turn of both loops: `-T_E_BADF` |
+| `WakeAll` | `poll_waiter_list_wake` of the OTHER end's list, in each of the three after the lock drops; `end_shut` walks its own as well |
 
 Gate: `specs/check-hypha.sh`. Clean counts (distinct / generated):
-- `hypha`: 7,429 / 63,356
-- `hypha_wide`: 606,053 / 5,808,370
+- `hypha`: 13,158 / 141,475
+- `hypha_wide`: 925,931 / 11,175,727
+
+`Shut` came after the rest. Control: with that one action taken out of `Next`, both
+give the counts they had before it (7,429 / 63,356 and 606,053 / 5,808,370).
 
 `hypha_mixed` and `mycelium_loops_form` are red on purpose and are no bugs: each
 proves that the clean cfgs reach the state their model exists for.

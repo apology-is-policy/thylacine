@@ -1364,6 +1364,16 @@ void proc_shared_map_uncharge(struct Proc *p, u32 npages) {
     addrspace_uncharge_shared_map(p->as, npages);
 }
 
+u32 proc_held_limit_for(u32 principal_id, u32 page_budget) {
+    if (principal_id == PRINCIPAL_SYSTEM) return ~0u;   // proc_resource_exempt's rule
+    return page_budget < PROC_HELD_MAX_PAGES ? page_budget : PROC_HELD_MAX_PAGES;
+}
+
+u32 proc_held_limit(const struct Proc *p) {
+    return proc_held_limit_for(p->principal_id,
+                               __atomic_load_n(&p->page_budget, __ATOMIC_RELAXED));
+}
+
 // SQPOLL kthreads share the budget (fid-lift audit F1): the Proc's workers,
 // whether they run under it or under kproc on its behalf. The live count, not
 // thread_count: a thread stops counting at its EXITING commit, after which its

@@ -263,6 +263,13 @@ struct HandleTable {
     // reservation is not an install, so a call that fails after reserving
     // leaves it unchanged: the tests' witness that nothing was published.
     u64           installs;
+    // Pages the Proc pays for in the files its slots name (Dev.held_pages), each
+    // file once however many slots name it (I-32). It is here and not on the
+    // address space because exec replaces that and keeps the table. A file's
+    // pages stay in the count until the release that gives them back is over, so
+    // it can run high for a moment and never low.
+    u32           held_pages;
+    u32           _pad;
     u64           cloexec[HANDLE_CLOEXEC_WORDS];
     struct lock_owner_ent lockowners[PROC_LOCK_OWNER_MAX];
     struct Handle slots[PROC_HANDLE_MAX];
@@ -270,10 +277,10 @@ struct HandleTable {
 
 _Static_assert(sizeof(struct lock_owner_ent) == 16, "lock_owner_ent: 16 bytes");
 _Static_assert(sizeof(struct HandleTable) ==
-                   16 + 8 * HANDLE_CLOEXEC_WORDS + 16 * PROC_LOCK_OWNER_MAX +
+                   24 + 8 * HANDLE_CLOEXEC_WORDS + 16 * PROC_LOCK_OWNER_MAX +
                    24 * PROC_HANDLE_MAX,
                "HandleTable size pinned at 8 (lock + count) + the install count "
-               "+ the cloexec bitmap + the lock owners + PROC_HANDLE_MAX * "
+               "+ the held pages (padded to 8) + the cloexec bitmap + the lock owners + PROC_HANDLE_MAX * "
                "sizeof(Handle)");
 _Static_assert(sizeof(struct HandleTable) <= 32768,
                "the table stays one order-3 allocation");
@@ -310,8 +317,9 @@ void handle_table_free(struct HandleTable *t);
 //   production callers always pass a valid obj.
 //
 // Returns the slot index on success, -T_E_MFILE when the table has no free
-// slot (every caller passes it up: operator vote M75), and -1 on a
-// validation failure, which only a kernel caller's bug reaches.
+// slot (every caller passes it up: operator vote M75), -T_E_NOMEM when the
+// Proc may not hold the file's memory (Dev.held_pages, proc_held_limit), and -1
+// on a validation failure, which only a kernel caller's bug reaches.
 //
 // Maps to specs/handles.tla::HandleAlloc(p, k, granted).
 hidx_t handle_alloc(struct Proc *p, enum kobj_kind kind,
@@ -325,8 +333,11 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
 // its number (a copy-out, a row keyed on the number). handle_reserve takes the
 // lowest free index >= from (-T_E_MFILE when none is free, -1 for a `from`
 // outside the table). handle_install_reserved fills it and
-// cannot fail: its arguments obey handle_alloc's contract, and a bad one, or a
-// slot that is not this call's reservation, is a kernel bug and extincts.
+// cannot fail: its arguments obey handle_alloc's contract, and a bad one, a
+// slot that is not this call's reservation, or a file with memory to count, is a
+// kernel bug and extincts. handle_install_reserved_files takes such files, a
+// group at a time: all are installed in one hold, or -T_E_NOMEM, with every
+// reservation and every reference still the caller's.
 // handle_dup_into_reserved fills it with a dup of `src` under handle_dup_posix's
 // rules; handle_dup_posix_checked's negative errno, with the reservation kept,
 // when src is not live or may not be duplicated. handle_unreserve returns an
@@ -334,10 +345,22 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
 hidx_t handle_reserve(struct Proc *p, hidx_t from);
 void   handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
                                rights_t rights, void *obj, bool cloexec);
+struct handle_file {
+    hidx_t        h;
+    rights_t      rights;
+    struct Spoor *c;
+};
+int    handle_install_reserved_files(struct Proc *p, const struct handle_file *f,
+                                     u32 n, bool cloexec);
 int    handle_dup_into_reserved(struct Proc *p, hidx_t src, hidx_t h, bool cloexec);
 void   handle_unreserve(struct Proc *p, hidx_t h);
+// The pages a Proc born with exactly these files pays for.
+u32    handle_files_pages(struct Spoor *const *c, u32 n);
 #ifdef KERNEL_TESTS
 bool   handle_is_reserved(struct Proc *p, hidx_t h);
+// The table's count, and the same sum taken afresh from its slots.
+u32    handle_held_pages(struct Proc *p);
+u32    handle_held_recount(struct Proc *p);
 #endif // KERNEL_TESTS
 // Runs fn(arg) under the table lock unless `h` is a reservation, and says
 // whether it ran. A reservation cannot be taken while fn runs, so fn's answer

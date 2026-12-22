@@ -282,18 +282,52 @@ void test_hypha_create_unwinds(void) {
     TEST_EXPECT_EQ(test_free_pages_settled(), pages, "no page is left");
 }
 
-void test_hypha_end_bytes(void) {
+// The last descriptor's close ends an end at once, whatever still refers to its
+// Spoor, and gives its queue back there and then.
+void test_hypha_last_descriptor_ends_it(void) {
+    TEST_ASSERT(hy_make(HYPHA_QUEUE_MAX), "create");
+    TEST_EXPECT_EQ(hy_send(0, g_out, 9), 9L, "sent before the close");
+    TEST_EXPECT_EQ(hy_send(1, g_out, 6), 6L, "and one that nobody will read");
+    u64 pages = test_free_pages_settled();
+    TEST_EXPECT_EQ(devhypha.fd_close(g_end[0], false), 0, "the last descriptor closes");
+    u64 back = test_free_pages_settled() - pages;
+    TEST_EXPECT_EQ(hy_recv(0, g_in, 64), (long)-T_E_BADF, "a read through it: EBADF, not the end of the messages");
+    TEST_EXPECT_EQ(hy_send(0, g_out, 3), (long)-T_E_BADF, "a write: EBADF");
+    TEST_EXPECT_EQ((int)hy_poll(0), POLLNVAL, "a poll: no such descriptor");
+    TEST_EXPECT_EQ(hy_first(0), (u64)0, "and it has no first message");
+    TEST_EXPECT_EQ(hy_send(1, g_out, 3), (long)-T_E_PIPE, "the other end finds nobody");
+    TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLHUP, "and is told, with the message still there");
+    TEST_EXPECT_EQ(hy_recv(1, g_in, 64), 9L, "which it reads");
+    TEST_EXPECT_EQ(hy_recv(1, g_in, 64), 0L, "then 0");
+    TEST_EXPECT_EQ(devhypha.fd_close(g_end[0], false), 0, "a second close does nothing");
+    hy_close(0);
+    TEST_EXPECT_EQ(hy_recv(1, g_in, 64), 0L, "nor does the Spoor's end");
+    hy_close(1);
+    TEST_EXPECT_EQ(back, (u64)(HYPHA_QUEUE_MAX / PAGE_SIZE), "its own queue went back, the other's did not");
+}
+
+void test_hypha_held_pages(void) {
     struct Spoor *rd = NULL, *wr = NULL;
     TEST_ASSERT(hy_make(5000), "create");
     TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "a pipe");
-    u64 a = hypha_end_bytes(g_end[0]), b = hypha_end_bytes(g_end[1]), p = hypha_end_bytes(rd);
+    u32 a = devhypha.held_pages(g_end[0]), b = devhypha.held_pages(g_end[1]);
+    struct Spoor *two[3]  = { g_end[0], g_end[1], rd };
+    struct Spoor *same[3] = { g_end[0], rd, g_end[0] };
+    u32 distinct = handle_files_pages(two, 3), once = handle_files_pages(same, 3);
+    u32 none = handle_files_pages(NULL, 0);
     spoor_clunk(rd);
     spoor_clunk(wr);
     hy_close(0);
     hy_close(1);
-    TEST_EXPECT_EQ(a, (u64)8192, "an end costs the queue it reads from, as it was made");
-    TEST_EXPECT_EQ(b, (u64)8192, "each of them");
-    TEST_EXPECT_EQ(p, (u64)0, "another file costs nothing here");
+    TEST_EXPECT_EQ(a, 2u, "an end costs the queue it reads from, as it was made");
+    TEST_EXPECT_EQ(b, 2u, "each of them");
+    TEST_EXPECT_EQ(distinct, 4u, "a group costs what its files do, and a pipe nothing");
+    TEST_EXPECT_EQ(once, 2u, "a file named twice costs once");
+    TEST_EXPECT_EQ(none, 0u, "and no files nothing");
+
+    TEST_EXPECT_EQ(proc_held_limit_for(0x1234u, 10), 10u, "the limit is the page budget");
+    TEST_EXPECT_EQ(proc_held_limit_for(0x1234u, PROC_HELD_MAX_PAGES + 1), PROC_HELD_MAX_PAGES, "or 128 MiB if that is less");
+    TEST_EXPECT_EQ(proc_held_limit_for(PRINCIPAL_SYSTEM, 10), ~0u, "and none for the system's own");
 }
 
 // Only a Dev that says so keeps whole messages, and none that does is seekable:
@@ -544,6 +578,27 @@ void test_hypha_blocking_stream(void) {
     TEST_EXPECT_EQ(got, HY_STREAM, "all of them");
 }
 
+// hypha_buggy_shut_no_wake, both: another thread closes the descriptor while two
+// are asleep in calls on it. Only their own end's list can tell them.
+void test_hypha_blocking_close_ends_calls_inside(void) {
+    TEST_ASSERT(hy_make_blocking(), "create");
+    TEST_ASSERT(hy_fill_queue(), "end 1's queue is full");
+    TEST_ASSERT(hy_block(0, 0, false, 64), "a reader sleeps in end 0");
+    TEST_ASSERT(hy_block(1, 0, true, 100), "and a writer");
+    TEST_EXPECT_EQ(hypha_hooks_for_test(g_end[0]), 2u, "both wait through it");
+    TEST_EXPECT_EQ(devhypha.fd_close(g_end[0], false), 0, "its last descriptor closes");
+    TEST_ASSERT(hy_returned(0) && hy_returned(1), "both return");
+    TEST_EXPECT_EQ(hy_rc(0), (long)-T_E_BADF, "the read: the descriptor is gone");
+    TEST_EXPECT_EQ(hy_rc(1), (long)-T_E_BADF, "the write too, and it sent nothing");
+    TEST_EXPECT_EQ(hypha_hooks_for_test(g_end[0]), 0u, "with their hooks off the list");
+    TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 2048L, "the other end still reads what was sent");
+    TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 2040L, "all of it");
+    TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 0L, "then the end, though a Spoor is left");
+    if (!hy_reap(0) || !hy_reap(1)) return;
+    hy_close(0);
+    hy_close(1);
+}
+
 // signal(7)'s list (ARCH 8.8.3), as on a pipe: a caught note ends a Linux
 // caller's wait with EINTR and nothing moved; a native caller's rides it out.
 static long caught_hypha_read(void *arg) {
@@ -700,6 +755,218 @@ void test_sys_hypha_refusals_publish_nothing(void) {
     TEST_ASSERT(!top && i2 == i1, "and it is still free");
     TEST_EXPECT_EQ(made1, made, "no refusal made a hypha");
     TEST_ASSERT(two == 0 && e[0] == 7 && e[1] == PROC_HANDLE_MAX - 1, "two are");
+}
+
+// What a Proc pays for the files its table names (I-32): each once, however many
+// handles; refused whole at the limit; given back with the last handle.
+static struct Proc *held_proc(u32 budget) {
+    struct Proc *p = proc_alloc();
+    if (!p) return NULL;
+    p->principal_id = 0x1234u;
+    p->page_budget  = budget;
+    return p;
+}
+static bool held_is(struct Proc *p, u32 pages) {
+    return handle_held_pages(p) == pages && handle_held_recount(p) == pages;
+}
+static void held_proc_free(struct Proc *p) {
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+}
+
+void test_sys_hypha_held_memory_is_limited(void) {
+    struct Proc *p = held_proc(35);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    hidx_t e[2], f[2] = { -1, -1 }, s[2], x[2];
+    u64  made = hypha_total_allocated(), freed = hypha_total_freed();
+    s64  one  = sys_hypha_for_proc(p, 0, 0, e);                    // 16 pages an end
+    bool c1   = held_is(p, 32);
+    u64  i1   = handle_table_installs(p);
+    s64  two  = sys_hypha_for_proc(p, 0, 0, f);
+    bool c2   = held_is(p, 32) && handle_table_installs(p) == i1;
+    bool res  = handle_is_reserved(p, 2) || handle_is_reserved(p, 3);
+    u64  gone = hypha_total_freed();
+    s64  fits = sys_hypha_for_proc(p, 0, 4096, s);                 // 1 page an end
+    bool c3   = held_is(p, 34);
+    s64  over = sys_hypha_for_proc(p, 0, 4096, x);                 // one of its two would fit
+    bool c4   = held_is(p, 34);
+    p->principal_id = PRINCIPAL_SYSTEM;
+    s64  tcb  = sys_hypha_for_proc(p, 0, 0, x);
+    bool c5   = held_is(p, 66);
+    held_proc_free(p);
+
+    TEST_ASSERT(one == 0 && c1, "two ends cost two queues");
+    TEST_EXPECT_EQ(two, (s64)-T_E_NOMEM, "past the limit: ENOMEM");
+    TEST_ASSERT(c2 && !res && f[0] == -1, "nothing installed, reserved, counted or returned");
+    TEST_EXPECT_EQ(gone, freed + 1, "and what was made for it is freed");
+    TEST_ASSERT(fits == 0 && c3, "control: a smaller one still fits");
+    TEST_ASSERT(over == -T_E_NOMEM && c4, "both ends or neither");
+    TEST_ASSERT(tcb == 0 && c5, "the system's own are counted and not limited");
+    TEST_EXPECT_EQ(hypha_total_allocated() - made, hypha_total_freed() - freed, "the Proc's end frees all");
+}
+
+void test_sys_hypha_held_once_for_each_file(void) {
+    struct Proc *p = held_proc(34);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    hidx_t e[2], s[2];
+    bool ok = sys_hypha_for_proc(p, 0, 0, e) == 0 && sys_hypha_for_proc(p, 0, 4096, s) == 0;
+    bool full = held_is(p, 34);
+
+    hidx_t d   = handle_dup(p, e[0], RIGHT_READ);
+    int    d2  = handle_dup_posix_checked(p, e[0], 20, false);
+    bool   dup = held_is(p, 34);
+    (void)handle_close(p, e[0]);
+    (void)handle_close(p, d);
+    bool still = held_is(p, 34);
+    (void)handle_close(p, d2);
+    bool freed = held_is(p, 18);
+
+    // dup2 over the only handle of one end, then over one of two.
+    int  t1   = handle_dup_to_checked(p, s[0], e[1], false);
+    bool over = held_is(p, 2);
+    int  t2   = handle_dup_to_checked(p, s[1], e[1], false);
+    bool kept = held_is(p, 2);
+
+    // A swap in place counts the file that comes and the file that goes.
+    struct Spoor *in[2];
+    bool mk = hypha_create(8192, &in[0], &in[1]) == 0;
+    struct Handle was = { 0 };
+    bool got = handle_get(p, e[1], &was) == 0;
+    int  sw  = handle_replace(p, s[1], was.obj, KOBJ_SPOOR, RIGHT_READ, in[0]);
+    bool swc = held_is(p, 4);                   // s[1]'s end is still named at e[1]
+    p->page_budget = 5;
+    int  no  = handle_replace(p, e[1], was.obj, KOBJ_SPOOR, RIGHT_READ, in[1]);
+    bool noc = held_is(p, 4);
+    p->page_budget = 6;
+    int  go  = handle_replace(p, e[1], was.obj, KOBJ_SPOOR, RIGHT_READ, in[1]);
+    bool goc = held_is(p, 5);                   // and that was its last name
+    if (got) handle_put(&was);
+    if (go != 0) spoor_clunk(in[1]);
+    held_proc_free(p);
+
+    TEST_ASSERT(ok && full, "two hyphae fill the limit");
+    TEST_ASSERT(d >= 0 && d2 == 20 && dup, "a dup costs nothing, at the limit too");
+    TEST_ASSERT(still, "and the file is paid for while any of its handles is left");
+    TEST_ASSERT(freed, "and no longer");
+    TEST_ASSERT(t1 == e[1] && over, "a dup over a file's only handle gives its pages back");
+    TEST_ASSERT(t2 == e[1] && kept, "over one of two it does not");
+    TEST_ASSERT(mk && sw == 0 && swc, "a swap pays for the newcomer");
+    TEST_ASSERT(no == -1 && noc, "or is refused, and nothing has changed");
+    TEST_ASSERT(go == 0 && goc, "and gives back what only the old file cost");
+}
+
+// The two installs of a file that is made elsewhere: one at a time, as a spawn's
+// thunk does it, and a group, as a claim will.
+void test_sys_hypha_held_by_every_install(void) {
+    struct Proc *p = held_proc(3);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    struct Spoor *in[2];
+    if (hypha_create(8192, &in[0], &in[1]) != 0) {
+        held_proc_free(p);
+        TEST_ASSERT(false, "create");
+        return;
+    }
+    hidx_t a = handle_reserve(p, 0), b = handle_reserve(p, 0), c = handle_reserve(p, 0);
+    const struct handle_file twice[2] = { { a, RIGHT_READ, in[0] }, { b, RIGHT_READ, in[0] } };
+    spoor_ref(in[0]);
+    int  grp  = handle_install_reserved_files(p, twice, 2, true);
+    bool one  = held_is(p, 2);
+    int  cx   = handle_get_cloexec(p, a) + handle_get_cloexec(p, b);
+    const struct handle_file more = { c, RIGHT_READ, in[1] };
+    int  no   = handle_install_reserved_files(p, &more, 1, false);
+    bool kept = handle_is_reserved(p, c) && held_is(p, 2);
+    handle_unreserve(p, c);
+
+    hidx_t lim  = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, in[1]);
+    bool   limc = held_is(p, 2);
+    p->page_budget = 4;
+    while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) { }
+    hidx_t full  = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, in[1]);
+    bool   fullc = held_is(p, 2);
+    (void)handle_close(p, 9);
+    hidx_t fits  = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, in[1]);
+    bool   fitsc = held_is(p, 4);
+    if (fits < 0) spoor_clunk(in[1]);
+    held_proc_free(p);
+
+    TEST_ASSERT(grp == 0 && one, "one file at two numbers of a group costs once");
+    TEST_EXPECT_EQ(cx, 2, "and both take the group's close-on-exec");
+    TEST_ASSERT(no == -T_E_NOMEM && kept, "a refused group keeps its reservations and costs nothing");
+    TEST_ASSERT(lim == -T_E_NOMEM && limc, "a single install past the limit: ENOMEM");
+    TEST_ASSERT(full == -T_E_MFILE && fullc, "into a full table: EMFILE, and nothing stays counted");
+    TEST_ASSERT(fits == 9 && fitsc, "control: with a number and room it goes in");
+}
+
+// The count is the handles' and not the references': a call in flight, or anything
+// else that keeps the Spoor, holds no queue once the last handle has gone.
+void test_sys_hypha_held_ends_with_the_last_handle(void) {
+    struct Proc *p = held_proc(1000);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    hidx_t e[2];
+    s64 rc = sys_hypha_for_proc(p, 0, HYPHA_QUEUE_MAX, e);
+    struct Handle in_call = { 0 };
+    bool got   = handle_get(p, e[0], &in_call) == 0;
+    u64  pages = test_free_pages_settled();
+    int  cl    = handle_close(p, e[0]);
+    u64  back  = test_free_pages_settled() - pages;
+    bool cnt   = held_is(p, 64);
+    u8   b[4];
+    s64  peer  = sys_read_for_proc(p, e[1], b, sizeof(b));
+    long call  = got ? devhypha.read(in_call.obj, b, sizeof(b), 0) : 0;
+    if (got) handle_put(&in_call);
+    held_proc_free(p);
+
+    TEST_ASSERT(rc == 0 && got && cl == 0, "a handle closes under a call that uses it");
+    TEST_ASSERT(cnt, "the Proc stops paying for its queue");
+    TEST_EXPECT_EQ(back, (u64)64, "because the queue is free");
+    TEST_EXPECT_EQ(peer, (s64)0, "the other end sees the close at once");
+    TEST_EXPECT_EQ(call, (long)-T_E_BADF, "and the call finds its descriptor closed");
+}
+
+// A child pays from birth for what it is given.
+void test_sys_hypha_held_by_a_child(void) {
+    struct Proc *p = held_proc(32), *kid = held_proc(32);
+    if (!p || !kid) {
+        if (p) held_proc_free(p);
+        if (kid) held_proc_free(kid);
+        TEST_ASSERT(false, "proc_alloc");
+        return;
+    }
+    hidx_t e[2];
+    s64    rc = sys_hypha_for_proc(p, 0, 0, e);
+    hidx_t d  = handle_dup(p, e[0], RIGHT_READ);
+
+    // fork: the same files, each once.
+    int  copied = handle_table_copy_into(kid, p);
+    bool forked = held_is(kid, 32) && held_is(p, 32);
+    (void)handle_close(kid, e[0]);
+    (void)handle_close(kid, d);
+    bool apart  = held_is(kid, 16) && held_is(p, 32);
+
+    // spawn: refused before there is a child. No program has this name, so an
+    // endowment that fits gets as far as the search for it.
+    const u32 both[2] = { (u32)e[0], (u32)e[1] }, same[2] = { (u32)e[0], (u32)d };
+    u64 spoors = spoor_total_allocated() - spoor_total_freed();
+    p->page_budget = 31;
+    int big   = sys_spawn_with_fds_for_proc(p, "/no-such", 8, both, 2);
+    int big2  = sys_spawn_full_for_proc(p, "/no-such", 8, both, 2, 0);
+    int once  = sys_spawn_with_fds_for_proc(p, "/no-such", 8, same, 2);
+    p->page_budget = 32;
+    int fits  = sys_spawn_with_fds_for_proc(p, "/no-such", 8, both, 2);
+    bool after = held_is(p, 32) &&
+                 spoor_total_allocated() - spoor_total_freed() == spoors;
+    held_proc_free(kid);
+    s64 wr = sys_write_for_proc(p, e[0], (const u8 *)"x", 1);
+    held_proc_free(p);
+
+    TEST_ASSERT(rc == 0 && d >= 0, "a hypha and a second handle on one end");
+    TEST_ASSERT(copied == 3 && forked, "a forked child pays for the same files, each once");
+    TEST_ASSERT(apart, "and for its own handles only");
+    TEST_ASSERT(big == -T_E_NOMEM && big2 == -T_E_NOMEM, "a spawn that gives too much: ENOMEM");
+    TEST_ASSERT(once != -T_E_NOMEM && once < 0, "one end twice is not too much");
+    TEST_ASSERT(fits != -T_E_NOMEM && fits < 0, "control: at the limit it goes on");
+    TEST_ASSERT(after, "no refusal kept or dropped anything");
+    TEST_EXPECT_EQ(wr, (s64)1, "and both ends still work");
 }
 
 // The byte I/O calls from EL0's side: a child with memory of its own, its real

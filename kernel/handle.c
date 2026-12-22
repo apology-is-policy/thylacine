@@ -615,13 +615,53 @@ static int handle_fd_drop(struct HandleTable *t, enum kobj_kind kind, void *obj,
     return d->fd_close(c, heard);
 }
 
+// The held count (HandleTable.held_pages; I-32). The four steps below are its
+// only arithmetic, but for the fork copy's.
+
+static u32 obj_held_pages(enum kobj_kind kind, void *obj) {
+    if (kind != KOBJ_SPOOR || !obj) return 0;
+    struct Spoor *c = (struct Spoor *)obj;
+    return c->dev && c->dev->held_pages ? c->dev->held_pages(c) : 0;
+}
+
+// The pages t starts to pay for with a first slot naming obj, or stops paying for
+// now that the last one has gone: 0 while some slot names it. Under t->lock. The
+// walk is the table's length, and only for a file that has pages to count.
+static u32 held_unnamed_locked(const struct HandleTable *t, enum kobj_kind kind,
+                               void *obj) {
+    u32 pages = obj_held_pages(kind, obj);
+    for (u32 i = 0; pages && i < PROC_HANDLE_MAX; i++)
+        if (t->slots[i].magic == HANDLE_MAGIC && t->slots[i].obj == obj) return 0;
+    return pages;
+}
+
+// False, with nothing counted, when p may not hold that much more. Under t->lock.
+static bool held_charge_locked(const struct Proc *p, struct HandleTable *t, u32 pages) {
+    if (!pages) return true;
+    u32 limit = proc_held_limit(p);
+    if (t->held_pages > limit || pages > limit - t->held_pages) return false;
+    t->held_pages += pages;
+    return true;
+}
+
+static void held_uncharge_locked(struct HandleTable *t, u32 pages) {
+    if (pages > t->held_pages) extinction("handle table: more pages given back than held");
+    t->held_pages -= pages;
+}
+
 // A descriptor naming `obj` has left t, by close or by replacement: the Proc's
-// locks on the file, the last close if it was one, then the slot's reference.
+// locks on the file, the last close if it was one, then the slot's reference, and
+// only then the `held` pages the slot was the last to pay for.
 static int handle_fd_left(struct HandleTable *t, enum kobj_kind kind, void *obj,
-                          bool heard) {
+                          bool heard, u32 held) {
     lock_owners_on_close(t, kind, obj);
     int frc = handle_fd_drop(t, kind, obj, heard);
     int crc = handle_release_owner(kind, obj);
+    if (held) {
+        table_lock(t);
+        held_uncharge_locked(t, held);
+        spin_unlock(&t->lock);
+    }
     return frc ? frc : crc;
 }
 
@@ -653,6 +693,8 @@ void handle_table_free(struct HandleTable *t) {
     // lock up. The entries go after the slots: a last close that cannot wait
     // hands its run and its clunk to a closer, and the owner's clunk must not
     // overtake it.
+    // The held count needs no arithmetic here: it goes with the table, after the
+    // last release has given its pages back.
     for (u32 j = 0; j < t->nlockowners; j++)
         lock_sync_table(t, t->lockowners[j].spoor, DEV_LOCK_SYNC_RELEASE,
                         /*stop_cancelled=*/false);
@@ -829,7 +871,13 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
     // get/close/dup. The g_handle_allocated bump inside handle_install_locked
     // is atomic (closes the F4 diagnostics race too).
     table_lock(t);
+    u32 held = held_unnamed_locked(t, kind, obj);
+    if (!held_charge_locked(p, t, held)) {
+        spin_unlock(&t->lock);
+        return -T_E_NOMEM;
+    }
     hidx_t h = handle_install_locked(t, kind, rights, obj, 0, cloexec);
+    if (h < 0) held_uncharge_locked(t, held);
     spin_unlock(&t->lock);
     return h < 0 ? -T_E_MFILE : h;
 }
@@ -865,12 +913,49 @@ void handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
     struct HandleTable *t = proc_handles_or_extinct(p);
     if (!valid_alloc_args(kind, rights))
         extinction("handle_install_reserved: invalid kind or rights");
+    if (obj_held_pages(kind, obj))
+        extinction("handle_install_reserved: a file whose memory is counted can be refused");
     alloc_obj_accounted(kind, obj);
 
     table_lock(t);
     (void)reserved_slot_locked(t, h, "handle_install_reserved: slot not reserved");
     handle_fill_locked(t, h, kind, rights, obj, cloexec);
     spin_unlock(&t->lock);
+}
+
+int handle_install_reserved_files(struct Proc *p, const struct handle_file *f,
+                                  u32 n, bool cloexec) {
+    struct HandleTable *t = proc_handles_or_extinct(p);
+
+    table_lock(t);
+    u32 held = 0;
+    for (u32 i = 0; i < n; i++) {
+        bool again = false;
+        for (u32 j = 0; j < i && !again; j++) again = f[j].c == f[i].c;
+        if (!again) held += held_unnamed_locked(t, KOBJ_SPOOR, f[i].c);
+    }
+    if (!held_charge_locked(p, t, held)) {
+        spin_unlock(&t->lock);
+        return -T_E_NOMEM;
+    }
+    for (u32 i = 0; i < n; i++) {
+        if (!valid_alloc_args(KOBJ_SPOOR, f[i].rights))
+            extinction("handle_install_reserved_files: invalid rights");
+        (void)reserved_slot_locked(t, f[i].h, "handle_install_reserved_files: slot not reserved");
+        handle_fill_locked(t, f[i].h, KOBJ_SPOOR, f[i].rights, f[i].c, cloexec);
+    }
+    spin_unlock(&t->lock);
+    return 0;
+}
+
+u32 handle_files_pages(struct Spoor *const *c, u32 n) {
+    u32 held = 0;
+    for (u32 i = 0; i < n; i++) {
+        bool again = false;
+        for (u32 j = 0; j < i && !again; j++) again = c[j] == c[i];
+        if (!again) held += obj_held_pages(KOBJ_SPOOR, c[i]);
+    }
+    return held;
 }
 
 #ifdef KERNEL_TESTS
@@ -880,6 +965,29 @@ u64 handle_table_installs(struct Proc *p) {
     u64 n = t->installs;
     spin_unlock(&t->lock);
     return n;
+}
+
+u32 handle_held_pages(struct Proc *p) {
+    struct HandleTable *t = proc_handles_or_extinct(p);
+    table_lock(t);
+    u32 held = t->held_pages;
+    spin_unlock(&t->lock);
+    return held;
+}
+
+u32 handle_held_recount(struct Proc *p) {
+    struct HandleTable *t = proc_handles_or_extinct(p);
+    table_lock(t);
+    u32 held = 0;
+    for (u32 i = 0; i < PROC_HANDLE_MAX; i++) {
+        if (t->slots[i].magic != HANDLE_MAGIC) continue;
+        bool again = false;
+        for (u32 j = 0; j < i && !again; j++)
+            again = t->slots[j].magic == HANDLE_MAGIC && t->slots[j].obj == t->slots[i].obj;
+        if (!again) held += obj_held_pages(t->slots[i].kind, t->slots[i].obj);
+    }
+    spin_unlock(&t->lock);
+    return held;
 }
 
 bool handle_is_reserved(struct Proc *p, hidx_t h) {
@@ -946,9 +1054,10 @@ static int handle_close_matching(struct Proc *p, hidx_t h, enum kobj_kind kind,
     // clears it as well; see its note on why both.
     cloexec_set_locked(t, h, false);
     __atomic_fetch_add(&g_handle_freed, 1, __ATOMIC_RELAXED);
+    u32 held = held_unnamed_locked(t, gone_kind, gone_obj);
     spin_unlock(&t->lock);
 
-    *close_rc = handle_fd_left(t, gone_kind, gone_obj, heard);
+    *close_rc = handle_fd_left(t, gone_kind, gone_obj, heard, held);
     return 0;
 }
 
@@ -1014,6 +1123,10 @@ int handle_replace_hooked(struct Proc *p, hidx_t h, const void *expect,
         spin_unlock(&t->lock);
         return -1;
     }
+    if (!held_charge_locked(p, t, held_unnamed_locked(t, kind, obj))) {
+        spin_unlock(&t->lock);
+        return -1;
+    }
     enum kobj_kind old_kind = slot->kind;
     void          *old_obj  = slot->obj;
 
@@ -1033,13 +1146,14 @@ int handle_replace_hooked(struct Proc *p, hidx_t h, const void *expect,
     slot->obj    = obj;
     t->installs++;
     handle_fd_count(kind, obj);
+    u32 held = held_unnamed_locked(t, old_kind, old_obj);
     if (under_lock) under_lock(arg);
     spin_unlock(&t->lock);
 
     // May sleep (spoor_clunk's Dev close hook) -- outside the lock, and after
     // the new object is already installed, so the slot is never momentarily
     // empty for a peer thread to allocate into.
-    (void)handle_fd_left(t, old_kind, old_obj, /*heard=*/false);
+    (void)handle_fd_left(t, old_kind, old_obj, /*heard=*/false, held);
     return 0;
 }
 
@@ -1199,6 +1313,11 @@ int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
         if (!handle_slot_may_alias(s)) continue;
         if (dt->slots[i].magic != 0)
             extinction("handle_table_copy_into: destination slot not free");
+
+        // The child pays for what its slots name, as the parent does. It cannot be
+        // too much: these are files the parent holds, and rfork gave the child the
+        // parent's budget and identity, so its limit too.
+        dt->held_pages += held_unnamed_locked(dt, s->kind, s->obj);
 
         // The copy is a NEW reference; the child's own close (or its
         // handle_table_free at death) releases it. Non-blocking under the lock,
@@ -1413,7 +1532,8 @@ int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec
     void          *obj    = src->obj;
 
     // The new descriptor is a NEW reference; its eventual close releases it.
-    // Non-blocking under the lock, exactly as handle_dup does it.
+    // Non-blocking under the lock, exactly as handle_dup does it. No dup adds to
+    // the held count: `old` names the object already.
     handle_acquire_obj(kind, obj);
 
     // Capture the outgoing occupant BEFORE overwriting. `had` is what decides
@@ -1440,13 +1560,14 @@ int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec
     cloexec_set_locked(t, new_h, cloexec);
     __atomic_fetch_add(&g_handle_allocated, 1, __ATOMIC_RELAXED);
     if (had) __atomic_fetch_add(&g_handle_freed, 1, __ATOMIC_RELAXED);
+    u32 held = had ? held_unnamed_locked(t, old_kind, old_obj) : 0;
     spin_unlock(&t->lock);
 
     // May sleep (spoor_clunk's Dev close hook) -- outside the lock, and AFTER
     // the new object is installed, so the slot is never momentarily empty for a
     // peer thread to allocate into. handle_replace does it in this order for
     // the same reason.
-    if (had) (void)handle_fd_left(t, old_kind, old_obj, /*heard=*/false);
+    if (had) (void)handle_fd_left(t, old_kind, old_obj, /*heard=*/false, held);
     return new_h;
 }
 

@@ -347,6 +347,14 @@ struct Dev {
     //     would release it. A cheap read, may answer true after an unlock.
     //     NULL-permitted.
     int           (*fd_close)(struct Spoor *c, bool heard);
+    //   held_pages(c) -- the pages a Proc pays for, once, while a slot of its
+    //     handle table names c (I-32; BROWSER-IPC-DESIGN section 9). Fixed for
+    //     c's life. Asked under the table lock, so it takes no lock and never
+    //     waits. A Dev that has it gives those pages back in fd_close, which it
+    //     must have too (dev_register): whatever else still refers to c by then
+    //     (a call in flight, a mount, a Loom registration) is counted nowhere.
+    //     NULL-permitted: nothing is counted.
+    u32           (*held_pages)(struct Spoor *c);
     bool          (*lock_held)(struct Spoor *c);
 
     // I/O.

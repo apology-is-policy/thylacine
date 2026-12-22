@@ -133,6 +133,7 @@ data that one process gives another, with no flow to outlive.
 | Read | At most one message. If the buffer is smaller, the next read continues with the rest: nothing is cut off and two messages are never joined. Without a kernel buffer the read fails with `ENOMEM` and takes nothing: other files answer with a short read there, which a reader would take for the end of a message. `fstat`'s length is what is left of the first message, so a reader can size its buffer |
 | Empty message | Not sent; the write returns 0. A read of 0 bytes therefore always means the other end is gone |
 | Other end closed | The reader first gets every message already sent, then 0. A writer gets `EPIPE` and the `pipe` note, as on a pipe |
+| Closing | An end closes when the last handle to it does, in whatever process, and at once: a call another thread has in it ends with `EBADF`, and the queue the end read from is freed |
 | Poll | Readable: a message or the end. Writable: the largest message would fit. Hang-up: the other end is closed |
 | Death | A process that dies closes its ends. A blocked call in a dying process returns (I-9), and a caught note ends a wait as it does on a pipe |
 | Identity | None. An end can be handed on, so the kernel does not say who is at the other side. Whoever made the hypha knows what it is for |
@@ -392,6 +393,7 @@ holds an object while it has a handle to it or an unclaimed offer of it.**
 | Mapping | Counts the whole object against the existing shared-in limit, also 128 MiB, for each mapping. It is separate, because that limit also covers display surfaces: held handles must not be able to stop a program from showing its windows |
 | Closing an end | Withdraws what the process offered on it (6.1), so nobody pays for an offer they can no longer take back |
 | Exit | Everything the process holds or has offered is released |
+| What keeps an object without a handle | Nothing. Its memory goes with its last handle or offer, not with its last reference, so a call in flight, a mount or a ring that still refers to the file holds no memory that nobody is counted for |
 
 So every byte is counted against at least one living process at every moment: a holder,
 an offerer, or one that has it mapped. There is no payer who can die and leave memory

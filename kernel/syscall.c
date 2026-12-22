@@ -1602,10 +1602,17 @@ s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]
         return rc;
     }
 
-    bool     cloexec = (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0;
-    rights_t r       = RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER;
-    handle_install_reserved(p, a, KOBJ_SPOOR, r, end[0], cloexec);
-    handle_install_reserved(p, b, KOBJ_SPOOR, r, end[1], cloexec);
+    // Refused when the Proc may not hold both queues (proc_held_limit).
+    rights_t r = RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER;
+    const struct handle_file f[2] = { { a, r, end[0] }, { b, r, end[1] } };
+    rc = handle_install_reserved_files(p, f, 2, (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0);
+    if (rc < 0) {
+        handle_unreserve(p, b);
+        handle_unreserve(p, a);
+        spoor_clunk(end[0]);
+        spoor_clunk(end[1]);
+        return rc;
+    }
     out[0] = a;
     out[1] = b;
     return 0;
@@ -9849,7 +9856,11 @@ static void sys_spawn_thunk(void *arg) {
 // look up each fd, verify KOBJ_SPOOR, bump spoor_ref, and CAPTURE the
 // parent slot's rights for the child-side install. Returns 0 on
 // success with bumped[] + bumped_rights[] populated (bumped_count = fd_count);
-// returns -1 on any failure with all in-flight bumps dropped.
+// on any failure returns -1, or -T_E_NOMEM, with all in-flight bumps dropped.
+//
+// -T_E_NOMEM: a child of that identity and page budget may not hold the files'
+// memory (proc_held_limit). It is asked here because past the rfork a refusal
+// would be a pid and an exit status.
 //
 // Note: bumped[] and bumped_rights[] are caller-allocated arrays of
 // SYS_SPAWN_MAX_FDS entries each.
@@ -9866,6 +9877,7 @@ void sys_spawn_unbump_fds(struct Proc *p, struct Spoor *const *bumped, u32 n) {
 }
 
 static int sys_bump_inherit_fds(struct Proc *p, const u32 *fds, u32 fd_count,
+                                u32 child_principal, u32 child_budget,
                                 struct Spoor *bumped[SYS_SPAWN_MAX_FDS],
                                 rights_t bumped_rights[SYS_SPAWN_MAX_FDS]) {
     u32 bumped_count = 0;
@@ -9879,6 +9891,11 @@ static int sys_bump_inherit_fds(struct Proc *p, const u32 *fds, u32 fd_count,
             return -1;
         }
         bumped_count++;
+    }
+    if (handle_files_pages(bumped, bumped_count) >
+        proc_held_limit_for(child_principal, child_budget)) {
+        sys_spawn_unbump_fds(p, bumped, bumped_count);
+        return -T_E_NOMEM;
     }
     return 0;
 }
@@ -10197,8 +10214,10 @@ int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name, size_t name_le
     // slot's rights for the child-side install (R15 F231 close).
     struct Spoor *bumped[SYS_SPAWN_MAX_FDS];
     rights_t      bumped_rights[SYS_SPAWN_MAX_FDS];
-    if (sys_bump_inherit_fds(p, fds, fd_count, bumped, bumped_rights) != 0)
-        return -1;
+    int fd_rc = sys_bump_inherit_fds(p, fds, fd_count, p->principal_id, p->page_budget,
+                                     bumped, bumped_rights);
+    if (fd_rc != 0)
+        return fd_rc;
 
     // #58 / REVENANT R-4: resolve + PIN the executable (was the whole-binary slurp).
     size_t exe_size = 0;
@@ -10358,8 +10377,10 @@ static int sys_spawn_full_with_perms_for_proc(struct Proc *p,
     // slot's rights for the child-side install (R15 F231 close).
     struct Spoor *bumped[SYS_SPAWN_MAX_FDS];
     rights_t      bumped_rights[SYS_SPAWN_MAX_FDS];
-    if (sys_bump_inherit_fds(p, fds, fd_count, bumped, bumped_rights) != 0)
-        return -1;
+    int fd_rc = sys_bump_inherit_fds(p, fds, fd_count, p->principal_id, p->page_budget,
+                                     bumped, bumped_rights);
+    if (fd_rc != 0)
+        return fd_rc;
 
     // #58 / REVENANT R-4: resolve + PIN the executable (was the whole-binary slurp).
     size_t exe_size = 0;
@@ -11119,8 +11140,11 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     // Bump fds (same pattern as sys_spawn_with_fds_for_proc).
     struct Spoor *bumped[SYS_SPAWN_MAX_FDS];
     rights_t      bumped_rights[SYS_SPAWN_MAX_FDS];
-    if (sys_bump_inherit_fds(p, fds, fd_count, bumped, bumped_rights) != 0)
-        return -1;
+    int fd_rc = sys_bump_inherit_fds(p, fds, fd_count,
+                                     id && id->set ? id->principal_id : p->principal_id,
+                                     eff_budget, bumped, bumped_rights);
+    if (fd_rc != 0)
+        return fd_rc;
 
     // #58 / REVENANT R-4: resolve + PIN the executable (was the whole-binary slurp).
     // section 13: also learn whether resolving `name` crossed an MPHENO_LINUX

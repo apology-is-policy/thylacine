@@ -54,6 +54,12 @@ granted through `c`. `close(c)` runs at the last reference, which can fall on an
 thread, and must not wait. `fd_close` and `lock_held` are NULL-permitted (B-3h
 audit round 3, 2026-11-02; ARCH 7.9.1).
 
+`held_pages(c)` is what a Proc pays for while a slot names `c` (I-32,
+[[sub-kernel-handle]]): fixed for `c`'s life, asked under the table lock, so it takes no
+lock. NULL counts nothing. `dev_register` refuses it without `fd_close`, which must free
+those pages: whatever refers to `c` after its last descriptor is counted nowhere. Only the
+hypha has it.
+
 The first four are NULL-permitted together: a Dev without `lock` answers
 ENOLCK, as NFS without lockd does. `lock_ident` is NULL-permitted alone. A
 Dev without it matches files by `lock_same_file` alone. Only dev9p implements
@@ -135,12 +141,12 @@ bestiary, a `.wstat_native` slot on a Dev that does not set
 are structural gates rather than hygiene checks, and the first of them
 is the most interesting line in the file (Mechanism).
 
-**Sixteen of the 40 slots are mandatory; twenty-four are NULL-permitted.**
+**Sixteen of the 41 slots are mandatory; twenty-five are NULL-permitted.**
 The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
-the five lock slots, `wstat_bind`, `fd_close`, `lock_held`,
+the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held_pages`,
 `content_versioned` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL

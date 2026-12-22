@@ -524,6 +524,9 @@ keeps its errno. The contract is [[sub-kernel-hypha]]'s. `SYS__NATIVE_TOP` is 14
 `VIV_NATIVE_CEILING` 142. The same vote gives 143 to the waterhole and 144 and 145 to offer
 and claim: 144 is Linux's `setgid`, which has a row argued by the ceiling, so stage 5 owes
 that row an argument of its own. libt and libthyla-rs have `t_hypha`; Pouch has nothing yet.
+ENOMEM is also the held limit's answer (I-32, [[sub-kernel-handle]]): from SYS_HYPHA, and
+from every spawn whose child may not hold the memory of the files it is given. A call in an
+end whose last descriptor another thread closes answers EBADF.
 `T_E_MSGSIZE` = 90 came with it ([[abi-errno]]).
 
 **The note waits (2026-11-03, operator vote 24; 2026-11-04, vote 28).** `SYS_NOTE_WAIT` = 141:

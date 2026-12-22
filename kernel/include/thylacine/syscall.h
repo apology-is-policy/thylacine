@@ -2805,6 +2805,8 @@ enum {
     //   SYS_POLL   readable: a message, or the end. Writable: the largest message
     //              would fit. POLLHUP: the other end is closed
     //   SYS_FSTAT  size: what is left of the first message
+    //   SYS_CLOSE  of the last handle to an end closes it at once: a call another
+    //              thread has in it answers -T_E_BADF
     // -T_E_AGAIN stands for a wait on a non-blocking end (SYS_SET_NONBLOCK).
     // -T_E_NOMEM: a call past 4 KiB that found no kernel buffer. It moved nothing,
     // where a byte stream's call would have been shortened.
@@ -2816,7 +2818,11 @@ enum {
     // Returns a negative errno otherwise, with nothing made:
     //   -T_E_INVAL  another flag, or queue_bytes out of range
     //   -T_E_MFILE  no two free handle numbers
-    //   -T_E_NOMEM  no memory for the queues
+    //   -T_E_NOMEM  no memory for the queues, or more than this process may hold:
+    //               a process pays for the queue of every end it has a handle to,
+    //               up to 128 MiB or its page budget if that is smaller. A spawn
+    //               that would give a child more than the child may hold fails with
+    //               the same errno, and there is no child
     //
     // Linux's 142 is reboot, which has no row, so a Linux Proc takes ENOSYS before
     // the native switch (vivarium.c).

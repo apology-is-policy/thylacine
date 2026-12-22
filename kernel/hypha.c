@@ -9,10 +9,11 @@
 //   a read      frees room in the queue the other end fills -> its writers
 //   a close     ends both                                   -> everybody there
 //
-// Nothing an end does lets a thread at the SAME end go on, so its own list is
-// never walked. Waking one writer instead of all would be wrong here even
-// though each message has one reader: the writers wait for different amounts
-// of room (hypha_buggy_wake_one_writer.cfg).
+// Only a close walks an end's OWN list as well: another thread may be asleep in a
+// call on the descriptor that is closing (hypha_buggy_shut_no_wake.cfg). Waking
+// one writer instead of all would be wrong here even though each message has one
+// reader: the writers wait for different amounts of room
+// (hypha_buggy_wake_one_writer.cfg).
 
 #include <thylacine/dev.h>
 #include <thylacine/errno.h>
@@ -35,7 +36,8 @@
 
 // One direction, named by the end that reads it.
 struct hypha_queue {
-    u8  *buf;       // hypha.cap bytes; only what was written is ever read out
+    u8  *buf;       // hypha.cap bytes, until the end that reads them closes;
+                    // only what was written is ever read out
     u32  tail;      // next byte to read
     u32  used;      // headers and payload in the ring
     u32  left;      // of the first message once its header was taken; else 0
@@ -158,20 +160,38 @@ static void hypha_free(struct hypha *h) {
     kfree(h);
 }
 
+// Closes an end; doing it again changes nothing. What the other end had sent goes with the end it was sent
+// to, and the queue's memory with it; what this end had sent stays for the other
+// to read. A call still running here holds the Spoor and so the struct, never the
+// queue: it looks at closed[] again before it touches one.
+static void end_shut(struct hypha_end *e) {
+    struct hypha *h = e->h;
+    u32 me = e->side;
+
+    spin_lock(&h->lock);
+    u8 *buf = h->in[me].buf;
+    h->closed[me]  = true;
+    h->in[me].buf  = NULL;
+    h->in[me].used = 0;
+    h->in[me].left = 0;
+    spin_unlock(&h->lock);
+    if (buf) kfree(buf);
+    poll_waiter_list_wake(&h->waiters[!me]);
+    poll_waiter_list_wake(&h->waiters[me]);
+}
+
+static int devhypha_fd_close(struct Spoor *c, bool heard) {
+    (void)heard;
+    struct hypha_end *e = end_of(c);
+    if (e) end_shut(e);
+    return 0;
+}
+
 static int devhypha_close(struct Spoor *c) {
     struct hypha_end *e = end_of(c);
     if (!e) return 0;
     struct hypha *h = e->h;
-    u32 me = e->side;
-
-    // What the other end had sent goes with the end it was sent to; what this
-    // end had sent stays for the other to read.
-    spin_lock(&h->lock);
-    h->closed[me] = true;
-    h->in[me].used = 0;
-    h->in[me].left = 0;
-    spin_unlock(&h->lock);
-    poll_waiter_list_wake(&h->waiters[!me]);
+    end_shut(e);
 
     c->aux = NULL;
     e->magic = 0;
@@ -269,10 +289,11 @@ int hypha_create(u64 queue_bytes, struct Spoor **out_a, struct Spoor **out_b) {
     return 0;
 }
 
-u64 hypha_end_bytes(struct Spoor *end) {
-    if (!end || end->dev != &devhypha) return 0;
-    struct hypha_end *e = end_of(end);
-    return e ? e->h->cap : 0;
+// An end pays for the queue it reads from, whole pages by its size.
+_Static_assert(HYPHA_QUEUE_MIN % PAGE_SIZE == 0, "a queue is whole pages");
+static u32 devhypha_held_pages(struct Spoor *c) {
+    struct hypha_end *e = end_of(c);
+    return e ? e->h->cap / (u32)PAGE_SIZE : 0;
 }
 
 // =============================================================================
@@ -296,6 +317,10 @@ static long devhypha_read(struct Spoor *c, void *buf, long n, s64 off) {
 
     for (;;) {
         spin_lock(&h->lock);
+        if (h->closed[me]) {
+            spin_unlock(&h->lock);
+            return -T_E_BADF;
+        }
         if (queue_readable(&h->in[me])) {
             u32 got = queue_take(h, &h->in[me], buf, want);
             spin_unlock(&h->lock);
@@ -329,6 +354,10 @@ static long devhypha_write(struct Spoor *c, const void *buf, long n, s64 off) {
 
     for (;;) {
         spin_lock(&h->lock);
+        if (h->closed[me]) {
+            spin_unlock(&h->lock);
+            return -T_E_BADF;
+        }
         if (h->closed[!me]) {
             spin_unlock(&h->lock);
             struct Thread *t = current_thread();
@@ -360,6 +389,10 @@ static short devhypha_poll(struct Spoor *c, short events, struct poll_waiter *pw
     short revents = 0;
 
     spin_lock(&h->lock);
+    if (h->closed[me]) {
+        spin_unlock(&h->lock);
+        return POLLNVAL;
+    }
     if (queue_readable(&h->in[me]))                 revents |= POLLIN;
     if (h->closed[!me])                             revents |= POLLHUP;
     else if (queue_fits(h, &h->in[!me], h->msg_max)) revents |= POLLOUT;
@@ -443,6 +476,8 @@ struct Dev devhypha = {
     .open           = devhypha_open,
     .create         = devhypha_create,
     .close          = devhypha_close,
+    .fd_close       = devhypha_fd_close,
+    .held_pages     = devhypha_held_pages,
     .read           = devhypha_read,
     .bread          = devhypha_bread,
     .write          = devhypha_write,

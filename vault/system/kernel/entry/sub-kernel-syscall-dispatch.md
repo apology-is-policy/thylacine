@@ -95,7 +95,9 @@ creates through `allowance_handle_alloc`. They answered the flat -1, or ENOMEM
 (the #80 seam's comment at the walk-open is gone). A revoked allowance answers
 EACCES at the commit, as at the gate (votes M78 and M83, 2026-12-14; above).
 The spawn thunks install into a fresh child's table, which cannot be full, and
-exit on a miss.
+exit on a miss. A child that may not hold the memory of the files it is given is refused
+before the fork: `sys_bump_inherit_fds` answers -T_E_NOMEM, and every spawn passes it up
+(I-32, [[sub-kernel-handle]]).
 
 The Linux phenotype's `pipe2` answers the same EMFILE for a full table, and
 ENFILE -- Linux's own answer (`create_pipe_files`) -- for a pipe that cannot

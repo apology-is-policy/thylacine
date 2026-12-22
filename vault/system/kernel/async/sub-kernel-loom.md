@@ -85,7 +85,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -800,6 +800,10 @@ older one's reply ends the wait), `.loom_enter_partial_set_rescans` (a set
 capped at one client finds the other by the rescan) and
 `.loom_sqpoll_parks_on_a_held_role` (the poll thread sleeps, and does not run,
 while its only client's role is held).
+
+A registration holds a file's reference and no descriptor. A file whose Dev ends it with its
+last descriptor (`Dev.fd_close`, a hypha's end: [[sub-kernel-hypha]]) is a closed file in the
+table once the program has closed its own number, and keeps no memory anyone pays for (I-32).
 
 **The generation.** A completion that another thread reads posts its CQE before
 it records what the completion changes for the ring's driver: a multishot

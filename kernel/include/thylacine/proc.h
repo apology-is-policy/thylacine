@@ -208,6 +208,12 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // Charged in burrow_share_into / uncharged at the SHARED_IN-flagged VMA's
 // teardown (burrow_unmap / vma_drain), all under p->as->lock; TCB-exempt.
 #define PROC_SHARED_MAP_MAX_PAGES  32768u   // 128 MiB at 4-KiB pages
+// PROC_HELD_MAX_PAGES -- the memory of the files a Proc's handle table names
+// (Dev.held_pages: the ends of hyphae), or its page_budget if that is smaller
+// (proc_held_limit; BROWSER-IPC-DESIGN section 9). Apart from the axis above, so
+// that files held cannot keep a program from mapping its windows. Counted in
+// HandleTable.held_pages under the table lock; TCB-exempt.
+#define PROC_HELD_MAX_PAGES        32768u   // 128 MiB at 4-KiB pages
 
 // prowl-1 (docs/PROWL-DESIGN.md section 3.2): the bounded process name -- the
 // basename of the execed binary (the resolved namespace path, not caller-
@@ -1783,6 +1789,11 @@ void proc_vma_uncharge(struct Proc *p);
 //   clamp-subtracts (never underflows past 0).
 bool proc_shared_map_charge(struct Proc *p, u32 npages);
 void proc_shared_map_uncharge(struct Proc *p, u32 npages);
+
+// The most pages of files p's handle table may name (PROC_HELD_MAX_PAGES);
+//   UINT32_MAX for an exempt Proc. The _for form asks for a Proc not born yet.
+u32 proc_held_limit(const struct Proc *p);
+u32 proc_held_limit_for(u32 principal_id, u32 page_budget);
 
 // prowl-1 (PROWL-DESIGN.md section 3): the process-monitor telemetry.
 //

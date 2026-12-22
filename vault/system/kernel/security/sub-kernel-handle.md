@@ -13,7 +13,7 @@ locks: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 18", "specs/handles.tla", "specs/handle_slots.tla"]
 created: 2026-08-02
-updated: 2026-12-10
+updated: 2026-12-22
 ---
 ## A take's sync across the table (B-3h3, 2026-11-02)
 
@@ -90,6 +90,32 @@ because the handle table already has the right lifetime and sharing.
 
 The HandleTable's size assert counts the entries (`nlockowners` replaced the
 old `_pad_lock`), and the table stays at or under 32 KiB.
+
+## The held count (B-4, 2026-12-22)
+
+A Proc pays for the memory of the files its slots name: `Dev.held_pages`, today the queue
+each hypha end reads from ([[sub-kernel-hypha]]). `HandleTable.held_pages` is the sum, under
+the table lock, each file once however many slots name it. It sits here and not on the
+[[sub-kernel-addrspace]] because exec replaces that and keeps the table. The bound is
+`proc_held_limit`: 128 MiB or the Proc's `page_budget` if that is smaller, none for the
+system principal.
+
+- **In.** `handle_alloc` and `handle_replace_hooked` charge before the slot names the file and
+  answer `-T_E_NOMEM` or -1 with nothing changed. `handle_install_reserved_files` installs a
+  group in one hold, or none of it. `handle_install_reserved` cannot fail, so such a file
+  extincts there. A dup charges nothing: its source names the file already. The fork copy
+  counts without asking, since the child has the parent's limit and a subset of its files.
+- **Out.** The slot that was the last to name a file takes its pages along to
+  `handle_fd_left`, which gives them back after the release. The count can run high for a
+  moment and never low. `handle_table_free` does no arithmetic: the count goes with the table.
+- **A child at birth.** `sys_bump_inherit_fds` asks `handle_files_pages` against the child's
+  own identity and budget, in the parent: past the fork the refusal would be an exit status.
+- **What is not counted.** A spawn's endowment, if the parent closes its handle before the
+  child's thunk installs it: 16 files for each spawn, for that long. No other reference that
+  is no slot keeps the memory, because `fd_close` frees it.
+
+Whether another slot names the file is a walk of the table, and only for a file that has
+pages to count. A group of n files costs n walks in one hold.
 
 ## Native descriptor mutation (October11)
 

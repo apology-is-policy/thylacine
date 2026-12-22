@@ -71,6 +71,8 @@ int dev_register(struct Dev *d) {
     // The positioned calls may shorten any seekable Dev's op without asking.
     if (d->whole_messages && d->seekable)
         extinction("dev_register: .whole_messages beside .seekable");
+    if (d->held_pages && !d->fd_close)
+        extinction("dev_register: .held_pages without the .fd_close that gives them back");
 
     // #98: readiness that lives in a server is all three remote slots or none,
     // and never beside .poll. The poll core calls the release and the arm of any
