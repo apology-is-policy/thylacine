@@ -352,8 +352,7 @@ static long wait_verdict(int rc) {
     return rc == SLEEP_NOTEINTR ? -T_E_INTR : -1;
 }
 
-static long devhypha_read(struct Spoor *c, void *buf, long n, s64 off) {
-    (void)off;
+static long end_receive(struct Spoor *c, void *buf, long n, bool wait) {
     struct hypha_end *e = end_of(c);
     if (!e)            return -1;
     if (n < 0 || !buf) return -T_E_INVAL;
@@ -380,7 +379,7 @@ static long devhypha_read(struct Spoor *c, void *buf, long n, s64 off) {
             spin_unlock(&h->lock);
             return 0;
         }
-        if (spoor_flag_get(c) & CNONBLOCK) {
+        if (!wait) {
             spin_unlock(&h->lock);
             return -T_E_AGAIN;
         }
@@ -389,8 +388,7 @@ static long devhypha_read(struct Spoor *c, void *buf, long n, s64 off) {
     }
 }
 
-static long devhypha_write(struct Spoor *c, const void *buf, long n, s64 off) {
-    (void)off;
+static long end_send(struct Spoor *c, const void *buf, long n, bool wait) {
     struct hypha_end *e = end_of(c);
     if (!e)            return -1;
     if (n < 0 || !buf) return -T_E_INVAL;
@@ -417,13 +415,30 @@ static long devhypha_write(struct Spoor *c, const void *buf, long n, s64 off) {
             poll_waiter_list_wake(&h->waiters[!me]);
             return n;
         }
-        if (spoor_flag_get(c) & CNONBLOCK) {
+        if (!wait) {
             spin_unlock(&h->lock);
             return -T_E_AGAIN;
         }
         int rc = poll_block_locked(&h->waiters[me], &h->lock);
         if (rc != SLEEP_OK) return wait_verdict(rc);
     }
+}
+
+static long devhypha_read(struct Spoor *c, void *buf, long n, s64 off) {
+    (void)off;
+    return end_receive(c, buf, n, /*wait=*/true);
+}
+static long devhypha_read_now(struct Spoor *c, void *buf, long n, s64 off) {
+    (void)off;
+    return end_receive(c, buf, n, /*wait=*/false);
+}
+static long devhypha_write(struct Spoor *c, const void *buf, long n, s64 off) {
+    (void)off;
+    return end_send(c, buf, n, /*wait=*/true);
+}
+static long devhypha_write_now(struct Spoor *c, const void *buf, long n, s64 off) {
+    (void)off;
+    return end_send(c, buf, n, /*wait=*/false);
 }
 
 // Writable means that the largest message would fit, so a program that asks
@@ -529,8 +544,10 @@ struct Dev devhypha = {
     .offer_kind     = devhypha_offer_kind,
     .offers         = devhypha_offers,
     .read           = devhypha_read,
+    .read_now       = devhypha_read_now,
     .bread          = devhypha_bread,
     .write          = devhypha_write,
+    .write_now      = devhypha_write_now,
     .bwrite         = devhypha_bwrite,
     .poll           = devhypha_poll,
     .remove         = devhypha_remove,

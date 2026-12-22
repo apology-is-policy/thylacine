@@ -265,8 +265,8 @@ struct HandleTable {
     // this lock in handle_get/dup, dropped OUTSIDE it in handle_put/close)
     // carries the obj's lifetime past the lock release.
     //
-    // The lock covers `cloexec` too: the flag is read and written by the same
-    // peer threads that race over the slots, so it takes the same protection.
+    // The lock covers `cloexec` and `nowait` too: the flags are read and written by the
+    // same peer threads that race over the slots, so they take the same protection.
     //
     // It covers the lock-owner entries as well, for the same reason.
     spin_lock_t   lock;
@@ -291,6 +291,10 @@ struct HandleTable {
     u32           offering;     // files in its own offers that are not released yet
     struct offered *offered[HANDLE_OFFERED_BUCKETS];
     u64           cloexec[HANDLE_CLOEXEC_WORDS];
+    // The handles whose calls do not wait, of files whose Dev keeps that for each
+    // handle (Dev.read_now); every other file's is its Spoor's CNONBLOCK, and the bit
+    // is clear here.
+    u64           nowait[HANDLE_CLOEXEC_WORDS];
     struct lock_owner_ent lockowners[PROC_LOCK_OWNER_MAX];
     struct Handle slots[PROC_HANDLE_MAX];
 };
@@ -298,15 +302,15 @@ struct HandleTable {
 _Static_assert(PROC_HANDLE_MAX <= 65536, "a slot's ring links are 16 bits");
 _Static_assert(sizeof(struct lock_owner_ent) == 16, "lock_owner_ent: 16 bytes");
 _Static_assert(sizeof(struct HandleTable) ==
-                   32 + 8 * HANDLE_OFFERED_BUCKETS + 8 * HANDLE_CLOEXEC_WORDS +
+                   32 + 8 * HANDLE_OFFERED_BUCKETS + 2 * 8 * HANDLE_CLOEXEC_WORDS +
                    16 * PROC_LOCK_OWNER_MAX + 24 * PROC_HANDLE_MAX,
                "HandleTable size pinned at 8 (lock + count) + the install count "
-               "+ the held pages + the references + its offers + the cloexec bitmap + "
+               "+ the held pages + the references + its offers + the two bitmaps + "
                "the lock owners + PROC_HANDLE_MAX * sizeof(Handle)");
 _Static_assert(sizeof(struct HandleTable) <= 32768,
                "the table stays one order-3 allocation");
 _Static_assert(HANDLE_CLOEXEC_WORDS * 64 >= PROC_HANDLE_MAX,
-               "the cloexec bitmap must cover every slot -- a short bitmap "
+               "a flag bitmap must cover every slot -- a short bitmap "
                "would silently drop the flag on the high slots");
 
 // Handle index — signed; -1 indicates invalid / not-found / table-full.
@@ -521,6 +525,12 @@ int handle_replace_hooked(struct Proc *p, hidx_t h, const void *expect,
 // MUST handle_put(out) on EVERY exit path once a get succeeds.
 int handle_get(struct Proc *p, hidx_t h, struct Handle *out);
 
+// handle_get for a call that may wait. *nowait: this handle's calls do not, on a file
+// whose Dev keeps that for each handle (Dev.read_now). Read in the same lock hold, so
+// it is the flag of the handle the snapshot is of. False for every other file, whose
+// Dev reads its Spoor's CNONBLOCK.
+int handle_get_nowait(struct Proc *p, hidx_t h, struct Handle *out, bool *nowait);
+
 // Release the reference a successful handle_get acquired on h->obj. Runs the
 // per-kind release OUTSIDE any handle-table lock (it may sleep -- spoor_clunk's
 // Dev close hook, SrvConn teardown). NULL-safe + idempotent: a no-op on a
@@ -713,10 +723,12 @@ int handle_set_cloexec(struct Proc *p, hidx_t h, bool on);
 int handle_get_cloexec(struct Proc *p, hidx_t h);
 
 // #91-follow (non-blocking pipes): O_NONBLOCK is a per-open-file (per-Spoor)
-// status flag (CNONBLOCK), not a per-fd one. set_nonblock sets/clears it on the
-// fd's Spoor (a non-Spoor fd is a no-op success); get_status_flags reads the
-// access mode (omode & 3) + the nonblock bit for F_GETFL. Both return -1 on a
-// bad/closed fd. See kernel/handle.c for the single-thread safety argument.
+// status flag (CNONBLOCK), not a per-fd one, except on a file whose Dev has read_now
+// (a hypha's end): there it is the handle's own, a dup and a fork copy it, and a file
+// that comes by a spawn or a claim starts without it. set_nonblock sets/clears it (a
+// non-Spoor fd is a no-op success); get_status_flags reads the access mode (omode & 3)
+// + the nonblock bit for F_GETFL. Both return -1 on a bad/closed fd. See
+// kernel/handle.c for the lock-domain argument.
 int handle_set_nonblock(struct Proc *p, hidx_t h, bool on);
 int handle_get_status_flags(struct Proc *p, hidx_t h,
                             int *omode_out, bool *nonblock_out);

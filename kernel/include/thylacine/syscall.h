@@ -2445,7 +2445,11 @@ enum {
     // unregistered, dead or other peer's share (never which); -T_E_INVAL for
     // an inadmissible kind.
     SYS_SEAT_IMPORT = 122,
-    // Open-file nonblocking mode, shared by duplicate handles; fd, boolean.
+    // Whether calls on a file wait; fd, boolean. It is the open file's, so every
+    // handle to that open file shares it, as Unix has it -- except on an end of a
+    // hypha, where it is the handle's: a duplicate and a fork's child start with a
+    // copy, a file handed over at a spawn or by SYS_CLAIM starts waiting, and no
+    // holder can change another's.
     SYS_SET_NONBLOCK = 123,
 
     // B-1a -- the permission ceiling (ARCH 6.5 "The permission ceiling",
@@ -2818,13 +2822,14 @@ enum {
     //   SYS_FSTAT  size: what is left of the first message
     //   SYS_CLOSE  of the last handle to an end closes it at once: a call another
     //              thread has in it answers -T_E_BADF
-    // -T_E_AGAIN stands for a wait on a non-blocking end (SYS_SET_NONBLOCK).
+    // -T_E_AGAIN stands for a wait through a handle that does not wait. That is
+    // each handle's own (SYS_SET_NONBLOCK), whoever else holds the end.
     // -T_E_NOMEM: a call past 4 KiB that found no kernel buffer. It moved nothing,
     // where a byte stream's call would have been shortened.
     //
     // The kernel does not say who holds the other end. Two processes that both
     // block in a write and never read wait for each other: code that sends both
-    // ways uses non-blocking ends.
+    // ways uses handles that do not wait.
     //
     // Returns a negative errno otherwise, with nothing made:
     //   -T_E_INVAL  another flag, or queue_bytes out of range
@@ -2981,8 +2986,8 @@ _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
 #define SYS_HANDLE_DUP_LOWEST    2u
 // SYS_HANDLE_FLAGS_GET's open-file status, beside bit0 and never accepted by
 // SYS_HANDLE_FLAGS_SET. The open mode is the Spoor's OREAD/OWRITE/ORDWR/OEXEC
-// (0-3; 0-2 are byte-equal to Linux O_RDONLY/O_WRONLY/O_RDWR); NONBLOCK is the
-// open file's CNONBLOCK; APPEND that it was opened SYS_WALK_OPEN_OAPPEND. A
+// (0-3; 0-2 are byte-equal to Linux O_RDONLY/O_WRONLY/O_RDWR); NONBLOCK is what
+// SYS_SET_NONBLOCK set; APPEND that it was opened SYS_WALK_OPEN_OAPPEND. A
 // non-Spoor descriptor reports mode 0 with neither bit.
 #define SYS_HANDLE_STATUS_OMODE_SHIFT 8u
 #define SYS_HANDLE_STATUS_OMODE_MASK  (3u << SYS_HANDLE_STATUS_OMODE_SHIFT)

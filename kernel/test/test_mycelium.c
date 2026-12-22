@@ -146,6 +146,11 @@ static s64 my_drop(struct Proc *p, hidx_t end, u64 number) {
     return sys_claim_for_proc(p, end, number, NULL, 0, SYS_CLAIM_DROP, NULL, &g_my_told);
 }
 
+static bool my_does_not_wait(struct Proc *p, hidx_t h) {
+    struct handle_status st;
+    return handle_get_status(p, h, &st) == 0 && st.nonblock;
+}
+
 // =============================================================================
 // What crosses.
 // =============================================================================
@@ -217,6 +222,34 @@ void test_mycelium_a_file_crosses(void) {
 
 // A group: every slot what its entry said, in order; files repeated in it, and files
 // the claimer has already; the lowest free numbers.
+// The maker keeps its handle, so an end that crossed has two holders. Neither decides
+// whether the other's calls wait.
+void test_mycelium_a_claimed_end_is_its_holders(void) {
+    struct my_books before = my_read();
+    struct my_two s;
+    hidx_t x[2] = { -1, -1 };
+    bool ok = my_two_make(&s, 100, 100) && sys_hypha_for_proc(s.a, 0, 4096, x) == 0 &&
+              handle_set_nonblock(s.a, x[1], true) == 0;
+    s64  n  = ok ? my_offer(s.a, s.ea, x[1], MY_RWT) : -1;
+    my_accept(0, SYS_OFFER_HYPHA, MY_RWT, 4096);
+    s64  c  = n > 0 ? my_claim(s.b, s.eb, (u64)n, 1, 0) : -1;
+    hidx_t f = g_my_cf[0].fd;
+    bool same = c == 0 && my_same_file(s.a, x[1], s.b, f);
+    bool afresh = same && !my_does_not_wait(s.b, f) && my_does_not_wait(s.a, x[1]);
+    if (same) (void)handle_set_nonblock(s.b, f, true);
+    (void)handle_set_nonblock(s.a, x[1], false);
+    bool own = same && my_does_not_wait(s.b, f) && !my_does_not_wait(s.a, x[1]);
+    u8   b[4];
+    s64  rd  = own ? sys_read_for_proc(s.b, f, b, sizeof(b)) : -7777;    // or it would wait here
+    my_two_end(&s);
+
+    TEST_ASSERT(ok && same, "one end with a holder on either side");
+    TEST_ASSERT(afresh, "the claimer's calls wait, whatever the maker's do");
+    TEST_ASSERT(own, "each says so for itself");
+    TEST_EXPECT_EQ(rd, (s64)-T_E_AGAIN, "so the maker cannot make the claimer's read wait");
+    TEST_ASSERT(my_books_are(&before), "nothing is left");
+}
+
 void test_mycelium_groups(void) {
     struct my_books before = my_read();
     struct my_two s;

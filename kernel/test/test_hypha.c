@@ -38,11 +38,19 @@ static struct Spoor *g_end[2];
 static u8            g_out[HYPHA_MSG_MAX + 1];
 static u8            g_in[HYPHA_MSG_MAX + 1];
 
+// Calls on an end wait only where a test says so: a mistake is an answer then, not a hang.
+static bool g_waits[2];
+
 static long hy_send(int end, const void *buf, u32 n) {
-    return devhypha.write(g_end[end], buf, (long)n, 0);
+    bool wait = __atomic_load_n(&g_waits[end], __ATOMIC_RELAXED);
+    return (wait ? devhypha.write : devhypha.write_now)(g_end[end], buf, (long)n, 0);
 }
 static long hy_recv(int end, void *buf, u32 n) {
-    return devhypha.read(g_end[end], buf, (long)n, 0);
+    bool wait = __atomic_load_n(&g_waits[end], __ATOMIC_RELAXED);
+    return (wait ? devhypha.read : devhypha.read_now)(g_end[end], buf, (long)n, 0);
+}
+static void hy_waits(int end, bool on) {
+    __atomic_store_n(&g_waits[end], on, __ATOMIC_RELAXED);
 }
 static void hy_close(int end) {
     if (g_end[end]) spoor_clunk(g_end[end]);
@@ -69,13 +77,11 @@ static bool hy_same(const u8 *b, u32 seed, u32 from, u32 n) {
     return true;
 }
 
-// Both ends non-blocking, so a mistake is an answer and not a hang.
 static bool hy_make(u64 queue) {
     g_end[0] = g_end[1] = NULL;
-    if (hypha_create(queue, true, &g_end[0], &g_end[1]) != 0) return false;
-    spoor_flag_set(g_end[0], CNONBLOCK);
-    spoor_flag_set(g_end[1], CNONBLOCK);
-    return true;
+    hy_waits(0, false);
+    hy_waits(1, false);
+    return hypha_create(queue, true, &g_end[0], &g_end[1]) == 0;
 }
 
 // =============================================================================
@@ -357,10 +363,12 @@ void test_hypha_held_pages(void) {
 }
 
 // Only a Dev that says so keeps whole messages, and none that does is seekable:
-// pread and pwrite shorten without asking (dev_register refuses the pair).
+// pread and pwrite shorten without asking (dev_register refuses the pair). And only
+// one that says so keeps "do not wait" for each handle: a pipe's is the open file's.
 void test_hypha_whole_messages_is_opt_in(void) {
-    u32 opted = 0, stray = 0, seekable = 0;
+    u32 opted = 0, stray = 0, seekable = 0, by_handle = 0;
     for (int i = 0; i < BESTIARY_MAX + 1 && bestiary[i]; i++) {
+        if (bestiary[i]->read_now || bestiary[i]->write_now) by_handle++;
         if (!bestiary[i]->whole_messages) continue;
         opted++;
         if (bestiary[i] != &devhypha) stray++;
@@ -369,6 +377,8 @@ void test_hypha_whole_messages_is_opt_in(void) {
     TEST_EXPECT_EQ(opted, 1u, "the hypha is registered and opted in");
     TEST_EXPECT_EQ(stray, 0u, "nothing else is");
     TEST_EXPECT_EQ(seekable, 0u, "and it has no offset");
+    TEST_ASSERT(by_handle == 1 && devhypha.read_now && devhypha.write_now,
+                "nor does any other wait or not by the handle");
 }
 
 // =============================================================================
@@ -400,8 +410,8 @@ static long hy_rc(u32 i) {
 // Blocking ends; a slot starts the call and is asleep in it on return.
 static bool hy_make_blocking(void) {
     if (!hy_make(HYPHA_QUEUE_MIN)) return false;
-    spoor_flag_clear(g_end[0], CNONBLOCK);
-    spoor_flag_clear(g_end[1], CNONBLOCK);
+    hy_waits(0, true);
+    hy_waits(1, true);
     return true;
 }
 
@@ -540,7 +550,7 @@ void test_hypha_blocking_kill_ends_the_wait(void) {
     TEST_EXPECT_EQ(hypha_hooks_for_test(g_end[0]), 0u, "no hook is left on the end");
     TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 2048L, "the queue is as it was: the first message");
     TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 2040L, "the second");
-    spoor_flag_set(g_end[1], CNONBLOCK);
+    hy_waits(1, false);
     TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), (long)-T_E_AGAIN, "and nothing of the killed writer's");
     if (!hy_reap(0) || !hy_reap(1)) return;
     hy_close(0);
@@ -691,10 +701,10 @@ void test_hypha_end_waits(const struct test_dying *d) {
     (void)d;
     for (int i = 0; i < 2; i++) {
         if (!g_end[i]) continue;
-        spoor_flag_set(g_end[i], CNONBLOCK);
+        hy_waits(i, false);
         while (hy_recv(i, g_in, sizeof(g_in)) > 0) { }
         if (g_end[1 - i]) {
-            spoor_flag_set(g_end[1 - i], CNONBLOCK);
+            hy_waits(1 - i, false);
             (void)hy_send(1 - i, g_out, 1);
         }
     }
@@ -1194,13 +1204,23 @@ static s64 hs_call(u64 nr, u64 a, u64 b, u64 c) {
 static void hs_note(s64 v) {
     if (g_hs_n < HS_LEGS) g_hs[g_hs_n++] = v;
 }
+// A child still in a call when the budget is spent waits where it should not: it is
+// ended, and the test fails.
+#define HS_BUDGET_NS (20ull * 1000 * 1000 * 1000)
 static bool hs_run(void (*child)(void *)) {
     g_hs_n = 0;
     for (u32 i = 0; i < HS_LEGS; i++) g_hs[i] = -7777;
-    int pid = rfork(RFPROC, child, NULL);
+    int pid = rfork(RFPROC, child, NULL), st = -1, got = 0;
     if (pid <= 0) return false;
-    int status = -1;
-    return wait_pid(&status) == pid && status == 0;
+    u64 end = timer_now_ns() + HS_BUDGET_NS;
+    while ((got = wait_pid_for(pid, WAIT_WNOHANG, &st)) == 0 && timer_now_ns() < end) sched();
+    if (got != 0) return got == pid && st == 0;
+    struct Proc *c = proc_find_by_pid(pid);         // ours to reap, so it is there
+    irq_state_t  s = proc_table_lock_acquire();
+    if (c && c->state == PROC_STATE_ALIVE) proc_group_terminate(c, NOTE_SIG_KILL, "killed");
+    proc_table_lock_release(s);
+    (void)wait_pid_for(pid, 0, &st);
+    return false;
 }
 
 static void hs_shorten_child(void *arg) {
@@ -1547,4 +1567,153 @@ void test_sys_hypha_a_read_holds_one_message(void) {
     TEST_ASSERT(g_hs[7] == 1 && g_hs[8] == 65536 && g_hs[9] == 65536, "control: a file of bytes, 64");
     TEST_ASSERT(g_hs[10] == 1 && g_hs[11] == 65536 && g_hs[12] == 65536, "control: and its readv");
     TEST_ASSERT(g_hs[6] == 0 && g_hs[13] == 0, "all of it is given back");
+}
+
+// =============================================================================
+// Whose "do not wait" is: each holder's own.
+// =============================================================================
+
+static bool hn_set(struct Proc *p, hidx_t h) {
+    struct handle_status st;
+    return handle_get_status(p, h, &st) == 0 && st.nonblock;
+}
+
+// One call through a handle, on a thread of its own, so that a call which waits is an
+// answer (HY_PENDING): it is ended then.
+static struct { struct Proc *p; hidx_t h; bool write; u32 n; bool stuck; } g_hn;
+static void hn_entry(void *arg) {
+    (void)arg;
+    s64 r = g_hn.write ? sys_write_for_proc(g_hn.p, g_hn.h, g_hy_call[0].buf, g_hn.n)
+                       : sys_read_for_proc(g_hn.p, g_hn.h, g_hy_call[0].buf, g_hn.n);
+    __atomic_store_n(&g_hy_call[0].rc, (long)r, __ATOMIC_RELEASE);
+}
+static long hn_call(struct Proc *p, hidx_t h, bool write, u32 n) {
+    if (g_hn.stuck) return -7775;
+    g_hn.p     = p;
+    g_hn.h     = h;
+    g_hn.write = write;
+    g_hn.n     = n;
+    __atomic_store_n(&g_hy_call[0].rc, HY_PENDING, __ATOMIC_RELEASE);
+    if (!test_dying_start(&g_hy_slot[0], hn_entry, NULL, /*dead_now=*/false)) return -7776;
+    TEST_YIELD_UNTIL_SOFT(hy_rc(0) != HY_PENDING || test_dying_parked(&g_hy_slot[0]));
+    long r = hy_rc(0);
+    if (r == HY_PENDING) test_dying_kill(&g_hy_slot[0]);
+    g_hn.stuck = !hy_reap(0);
+    return r;
+}
+
+void test_sys_hypha_each_holder_waits_or_not(void) {
+    enum { AT = 40 };
+    struct Proc *p = held_proc(1000), *kid = held_proc(1000), *born = held_proc(1000);
+    hidx_t e[2] = { -1, -1 }, rd = -1, wr = -1, first = -1;
+    bool fix = p && kid && born && sys_hypha_for_proc(p, 0, 4096, e) == 0 &&
+               sys_pipe_for_proc(p, &rd, &wr) == 0 &&
+               (first = handle_dup_posix(p, e[1], 0, false)) >= 0;
+    bool made = false, own = false, copied = false, over = false, reused = false, swap = false;
+    bool pipe = false, forked = false, spawned = false, apart = false, shared = false;
+    long r[8] = { 0 };
+    g_hn.stuck = false;
+    if (fix) {
+        // One process, one end, several numbers.
+        made = !hn_set(p, e[1]) && !hn_set(p, first);
+        (void)handle_set_nonblock(p, e[1], true);
+        own  = hn_set(p, e[1]) && !hn_set(p, first);
+        hidx_t later = handle_dup_posix(p, e[1], 0, false);
+        copied = hn_set(p, later) && handle_dup_to(p, e[1], AT, false) == AT && hn_set(p, AT);
+        over   = handle_dup_to(p, first, AT, false) == AT && !hn_set(p, AT);
+        (void)handle_close(p, later);
+        reused = handle_dup_posix(p, first, later, false) == later && !hn_set(p, later);
+        struct Handle was = { 0 }, in = { 0 };
+        (void)handle_set_nonblock(p, AT, true);
+        if (hn_set(p, AT) && handle_get(p, AT, &was) == 0 && handle_get(p, e[0], &in) == 0) {
+            if (handle_replace(p, AT, was.obj, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, in.obj) == 0)
+                swap = !hn_set(p, AT);
+            else
+                handle_put(&in);
+        }
+        handle_put(&was);
+
+        // A pipe's is the open file's: every number shares it, and every process.
+        hidx_t rd2 = handle_dup_posix(p, rd, 0, false);
+        (void)handle_set_nonblock(p, rd, true);
+        pipe = hn_set(p, rd) && hn_set(p, rd2);
+
+        // Other processes: a fork's child has a copy, a spawn's starts afresh.
+        forked  = handle_table_copy_into(kid, p) > 0 && hn_set(kid, e[1]) && !hn_set(kid, first) &&
+                  hn_set(kid, rd);
+        const u32 fd = (u32)e[1];
+        struct handle_endowment give = { .from = p, .fds = &fd, .n = 1, .limit = 1000 };
+        spawned = handle_table_endow(born, &give) == 0 && !hn_set(born, 0);
+        (void)handle_set_nonblock(kid, e[1], false);
+        (void)handle_set_nonblock(kid, rd, false);
+        apart   = !hn_set(kid, e[1]) && hn_set(p, e[1]);
+        shared  = !hn_set(kid, rd) && !hn_set(p, rd);
+
+        // And calls do as their own handle says: on an empty queue, and on a full one.
+        r[0] = hn_call(p, e[1], false, 64);
+        r[1] = hn_call(p, first, false, 64);
+        r[2] = hn_call(kid, e[1], false, 64);
+        r[3] = hn_call(born, 0, false, 64);
+        r[4] = hn_call(p, e[1], true, 2048);
+        r[5] = hn_call(p, e[1], true, 2040);
+        r[6] = hn_call(p, e[1], true, 64);
+        r[7] = hn_call(born, 0, true, 64);
+    }
+    if (g_hn.stuck) return;             // the thread may still use the Procs
+    if (p)    held_proc_free(p);
+    if (kid)  held_proc_free(kid);
+    if (born) held_proc_free(born);
+
+    TEST_ASSERT(fix && made, "one end under two numbers, and calls through both wait");
+    TEST_ASSERT(own, "told not to, one of them does not: the other is as it was");
+    TEST_ASSERT(copied, "a duplicate starts as its source stands");
+    TEST_ASSERT(over && reused, "and never as the number stood before");
+    TEST_ASSERT(swap, "nor does a file swapped in at the number");
+    TEST_ASSERT(pipe, "control: a pipe's two numbers share theirs");
+    TEST_ASSERT(forked, "a fork's child has the parent's, number by number");
+    TEST_ASSERT(spawned, "a file given at a spawn starts afresh");
+    TEST_ASSERT(apart, "the child's change is its own");
+    TEST_ASSERT(shared, "control: of a pipe it is the parent's too");
+    TEST_EXPECT_EQ(r[0], (long)-T_E_AGAIN, "so the parent's read is answered");
+    TEST_EXPECT_EQ(r[1], HY_PENDING, "one through its other number waits");
+    TEST_EXPECT_EQ(r[2], HY_PENDING, "and the child's");
+    TEST_EXPECT_EQ(r[3], HY_PENDING, "and the spawned one's");
+    TEST_ASSERT(r[4] == 2048 && r[5] == 2040, "fixture: two messages fill the queue");
+    TEST_EXPECT_EQ(r[6], (long)-T_E_AGAIN, "a write is answered where the handle says so");
+    TEST_EXPECT_EQ(r[7], HY_PENDING, "and waits where it does not");
+}
+
+static void hn_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    hidx_t e[2];
+    s64 va = sys_burrow_attach_for_proc(self, 64 * KIB);
+    if (va <= 0 || sys_hypha_for_proc(self, 0, 0, e) != 0 ||
+        handle_set_nonblock(self, e[1], true) != 0) exits("fixture");
+    const u64 u = (u64)va;
+    hs_note(hs_call(SYS_READ, (u64)e[1], u, 100));              // 0
+    hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 1
+    hs_note(hs_call(SYS_WRITE, (u64)e[1], u, 32 * KIB));        // 2
+    hs_note(hs_call(SYS_WRITE, (u64)e[1], u, 28 * KIB));        // 3
+    hs_note(hs_call(SYS_WRITE, (u64)e[1], u, 4 * KIB));         // 4
+    hs_note(hs_call(SYS_WRITE, (u64)e[1], u, 8 * KIB));         // 5
+    hv_entry(0, u + HV_DATA, 100);
+    hv_entry(1, u + 2 * HV_DATA, 8 * KIB);
+    self->phenotype = PHENO_LINUX;
+    hs_note(hv_call(VIV_LINUX_READV, e[1], u, 2));              // 6
+    hs_note(hv_call(VIV_LINUX_WRITEV, e[1], u, 2));             // 7
+    self->phenotype = PHENO_NATIVE;
+    exits("ok");
+}
+
+// Each way a call reaches the Dev carries what its handle says.
+void test_sys_hypha_no_call_waits_when_told(void) {
+    TEST_ASSERT(hs_run(hn_child), "every call came back");
+    TEST_EXPECT_EQ(g_hs[0], (s64)-T_E_AGAIN, "a small read of an empty queue");
+    TEST_EXPECT_EQ(g_hs[1], (s64)-T_E_AGAIN, "a large one");
+    TEST_ASSERT(g_hs[2] == 32768 && g_hs[3] == 28672, "fixture: the other queue is nearly full");
+    TEST_EXPECT_EQ(g_hs[4], (s64)-T_E_AGAIN, "a small write that finds no room");
+    TEST_EXPECT_EQ(g_hs[5], (s64)-T_E_AGAIN, "a large one");
+    TEST_EXPECT_EQ(g_hs[6], (s64)-T_E_AGAIN, "a readv");
+    TEST_EXPECT_EQ(g_hs[7], (s64)-T_E_AGAIN, "a writev");
 }

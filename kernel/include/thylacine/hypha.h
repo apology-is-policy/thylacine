@@ -12,7 +12,9 @@
 //   - a read returns bytes of the first message only; a short one leaves the
 //     rest for the next. 0 means the other end is closed and all was read.
 //   - an empty message is not sent: the write returns 0.
-//   - a CNONBLOCK end returns -T_E_AGAIN where it would block.
+//   - a call through a handle that does not wait returns -T_E_AGAIN where it would
+//     block. That is the handle's and not the end's (Dev.read_now): an end can have
+//     several holders, and none of them decides how another's calls behave.
 //   - a blocked call returns -1 when the Proc is dying, and -T_E_INTR when a
 //     caught note ends a Linux caller's wait (ARCH 8.8.3), nothing moved.
 //   - closing an end takes effect at once: a call another thread has in it

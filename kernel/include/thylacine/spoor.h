@@ -143,7 +143,7 @@ static inline u8 qid_type_to_dtype(u8 qtype) {
                                // instead of sleeping when the op would block. Standard
                                // BYTE semantics (partial read/write is fine; EAGAIN only
                                // when FULLY would-block) -- distinct from CNBFRAME's
-                               // frame-atomic 9P-tx mode above. Per-fd (per-Spoor =
+                               // frame-atomic 9P-tx mode above. Per-Spoor (=
                                // per-open-file-description), copied on the Spoor clone.
 #define CSLOWKNOWN (1u << 8)   // ARCH 8.8.3: CSLOW below has been learned for this open
                                // file, from its Dev's stat type on its first Linux read

@@ -1871,47 +1871,61 @@ static struct Spoor *sys_lookup_spoor_any(struct Proc *p, hidx_t h, rights_t any
     return (struct Spoor *)hh.obj;                   // ref TRANSFERRED to caller
 }
 
+// A file as the handle that named it uses it: the Spoor, ref-held, and whether the
+// handle's calls do not wait (handle_get_nowait).
+struct rw_file {
+    struct Spoor *c;
+    bool          nowait;
+};
+
 // Helper: look up an open r/w-capable handle (KOBJ_SPOOR only) + validate
-// rights. Returns the slot pointer or NULL. Post-stalk-3c the only
+// rights. Fills *f and answers true, or false. Post-stalk-3c the only
 // readable/writable handle kind is KOBJ_SPOOR -- a /srv connection endpoint
 // is itself a KOBJ_SPOOR conn Spoor (the server side, and the CSRVCLIENT
 // client side), driven through the devsrv read/write vtable. The client-side
 // KObj_Srv conn handle that once bridged raw bytes here was retired with
 // SYS_SRV_CONNECT; a KObj_Srv handle is now only a service listener, never a
 // transport. The kind check (below) precedes any obj dereference.
-// #844: returns a REF-HELD Spoor (NULL on bad fd / missing rights / wrong
+// #844: f->c is a REF-HELD Spoor (false on bad fd / missing rights / wrong
 // kind). Same ref-transfer contract as sys_lookup_spoor -- the caller MUST
-// spoor_clunk() the result. Only KOBJ_SPOOR is read/write-able (a KOBJ_SRV
+// spoor_clunk() it. Only KOBJ_SPOOR is read/write-able (a KOBJ_SRV
 // handle is a /srv listener, not a byte stream; the client + accepted conn
 // endpoints are KOBJ_SPOOR conn Spoors driven by devsrv read/write). Returning
 // the ref-held Spoor (not the live slot pointer) closes the TOCTOU where the
 // slot dangled across the blocking dev->read / dev->write that callers run.
-static struct Spoor *sys_lookup_rw_handle(struct Proc *p, hidx_t h,
-                                          rights_t required) {
+static bool sys_lookup_rw_file(struct Proc *p, hidx_t h, rights_t required,
+                               struct rw_file *f) {
     struct Handle hh;
-    if (handle_get(p, h, &hh) < 0)                   return NULL;
+    if (handle_get_nowait(p, h, &hh, &f->nowait) < 0) return false;
     if ((hh.rights & required) != required ||
         hh.kind != KOBJ_SPOOR) {
         handle_put(&hh);
-        return NULL;
+        return false;
     }
-    return (struct Spoor *)hh.obj;                   // ref TRANSFERRED to caller
+    f->c = (struct Spoor *)hh.obj;                   // ref TRANSFERRED to caller
+    return true;
+}
+
+// The same for a call that does not wait on the file's content.
+static struct Spoor *sys_lookup_rw_handle(struct Proc *p, hidx_t h,
+                                          rights_t required) {
+    struct rw_file f;
+    return sys_lookup_rw_file(p, h, required, &f) ? f.c : NULL;
 }
 
 // The file of a write about to be shortened to the stack tier for want of a
 // kernel buffer. A file that keeps whole messages refuses: -T_E_NOMEM, nothing
-// moved (dev.h whole_messages). The caller goes on with the Spoor returned here
+// moved (dev.h whole_messages). The caller goes on with the file answered in *f
 // and not with `h`, which a peer thread may have pointed at another file since.
-// Ref-held, as sys_lookup_rw_handle's; NULL with the answer in *err.
-static struct Spoor *sys_pin_shortened(struct Proc *p, hidx_t h, s64 *err) {
-    struct Spoor *c = sys_lookup_rw_handle(p, h, RIGHT_WRITE);
-    if (!c) { *err = -T_E_BADF; return NULL; }
-    if (c->dev && c->dev->whole_messages) {
-        spoor_clunk(c);
+// Ref-held, as sys_lookup_rw_handle's; false with the answer in *err.
+static bool sys_pin_shortened(struct Proc *p, hidx_t h, struct rw_file *f, s64 *err) {
+    if (!sys_lookup_rw_file(p, h, RIGHT_WRITE, f)) { *err = -T_E_BADF; return false; }
+    if (f->c->dev && f->c->dev->whole_messages) {
+        spoor_clunk(f->c);
         *err = -T_E_NOMEM;
-        return NULL;
+        return false;
     }
-    return c;
+    return true;
 }
 
 // Common user-VA range check (NULL / overflow / past UACCESS bound).
@@ -1919,12 +1933,12 @@ static bool sys_validate_user_buf(u64 buf_va, u64 len) {
     return uaccess_user_range_ok(buf_va, len);
 }
 
-// The Spoor half of spoor_write_common: every gate a write passes once the
+// The file half of spoor_write_common: every gate a write passes once the
 // Spoor is in hand, on a Spoor the caller holds (borrowed; the caller releases
-// it). The vivarium's private /net Spoors (NP-5) write through it directly, so
-// a Spoor no guest fd names still meets the gates an fd write would.
-static s64 spoor_write_on(struct Spoor *c, const u8 *kbuf, u64 len,
-                          bool positioned, s64 off) {
+// it).
+static s64 rw_file_write(struct rw_file f, const u8 *kbuf, u64 len,
+                         bool positioned, s64 off) {
+    struct Spoor *c = f.c;
     // #81: a T_OPATH navigation handle is NOT a byte-I/O channel (it is born R|W
     // for create/walk-target use but perm_check-exempt at open). Reject every
     // write, including len 0, so it cannot serve content (IDENTITY-DESIGN 9.4 #81).
@@ -1936,9 +1950,12 @@ static s64 spoor_write_on(struct Spoor *c, const u8 *kbuf, u64 len,
     // wrong EINVAL -- status quo, not a new wrongness. See #100's residual note.
     if (positioned && (!c->dev || !c->dev->seekable)) return -1;
     if (len == 0)                                    return 0;
-    if (!c->dev || !c->dev->write)                   return -T_E_INVAL;
+    if (!c->dev)                                     return -T_E_INVAL;
+    long (*write)(struct Spoor *, const void *, long, s64) =
+        f.nowait ? c->dev->write_now : c->dev->write;
+    if (!write)                                      return -T_E_INVAL;
     if (positioned && len > (u64)INT64_MAX - (u64)off) return -T_E_INVAL;
-    long n = c->dev->write(c, kbuf, (long)len, positioned ? off : c->offset);
+    long n = write(c, kbuf, (long)len, positioned ? off : c->offset);
     // #3 (Area F errno-rollout): propagate a Dev's real -errno (dev9p now
     // returns -T_E_* for an ecode in 2..4095) instead of collapsing to -1.
     // The legacy -1 sentinel is unchanged -- the pouch/native boundary decodes
@@ -1950,6 +1967,14 @@ static s64 spoor_write_on(struct Spoor *c, const u8 *kbuf, u64 len,
     if (n < 0) return (n < -4095) ? (s64)(-T_E_IO) : (s64)n;
     if (!positioned) c->offset += n;
     return (s64)n;
+}
+
+// The same on a Spoor no descriptor names: the vivarium's private /net Spoors (NP-5),
+// which so still meet the gates an fd write would.
+static s64 spoor_write_on(struct Spoor *c, const u8 *kbuf, u64 len,
+                          bool positioned, s64 off) {
+    return rw_file_write((struct rw_file){ .c = c, .nowait = false }, kbuf, len,
+                         positioned, off);
 }
 
 // Shared body behind SYS_WRITE (cursor) and SYS_PWRITE (positioned) -- #37.
@@ -1980,15 +2005,15 @@ static s64 spoor_write_common(struct Proc *p, hidx_t h, const u8 *kbuf,
     // passes its own scratch buffer), not caller errors.
     if (!p || (!kbuf && len > 0))                    return -1;
     if (positioned && off < 0)                       return -T_E_INVAL;
-    // #844: c is a REF-HELD Spoor (the lookup transferred the ref); it keeps c
+    // #844: f.c is a REF-HELD Spoor (the lookup transferred the ref); it keeps it
     // alive across the blocking dev->write even if a sibling closes the fd.
-    struct Spoor *c = sys_lookup_rw_handle(p, h, RIGHT_WRITE);
+    struct rw_file f;
     // The lookup folds three rejects into one NULL -- no such handle, wrong kobj
     // kind, missing RIGHT_WRITE. All three are EBADF in POSIX terms (a write to
     // a fd not open for writing is EBADF, not EACCES), so one code covers them.
-    if (!c)                                          return -T_E_BADF;
-    s64 r = spoor_write_on(c, kbuf, len, positioned, off);
-    spoor_clunk(c);
+    if (!sys_lookup_rw_file(p, h, RIGHT_WRITE, &f))  return -T_E_BADF;
+    s64 r = rw_file_write(f, kbuf, len, positioned, off);
+    spoor_clunk(f.c);
     return r;
 }
 
@@ -2007,29 +2032,40 @@ s64 sys_pwrite_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len,
     return spoor_write_common(p, h, kbuf, len, /*positioned=*/true, off);
 }
 
-// The Spoor half of spoor_read_common -- spoor_write_on's twin, same contract:
+// The file half of spoor_read_common -- rw_file_write's twin, same contract:
 // the gates a read passes once the Spoor is in hand, on a borrowed Spoor.
-static s64 spoor_read_on(struct Spoor *c, u8 *kbuf, u64 len, bool positioned,
-                         s64 off) {
+static s64 rw_file_read(struct rw_file f, u8 *kbuf, u64 len, bool positioned,
+                        s64 off) {
+    struct Spoor *c = f.c;
     // #81: a T_OPATH navigation handle is NOT a byte-I/O channel -- reject every
     // read (the perm_check-exempt O_PATH open would otherwise be a read-bypass,
     // e.g. the 0400 /system.key via /bin/system.key). IDENTITY-DESIGN 9.4 #81.
     if (c->flag & CWALKONLY)                         return -T_E_BADF;
     if (positioned && (!c->dev || !c->dev->seekable)) return -1;
     if (len == 0)                                    return 0;
-    if (!c->dev || !c->dev->read)                    return -T_E_INVAL;
+    if (!c->dev)                                     return -T_E_INVAL;
+    long (*read)(struct Spoor *, void *, long, s64) =
+        f.nowait ? c->dev->read_now : c->dev->read;
+    if (!read)                                       return -T_E_INVAL;
     if (positioned && len > (u64)INT64_MAX - (u64)off) return -T_E_INVAL;
     // The cursor is read with acquire and advanced with release, so what a Dev
     // published beside it before returning (devctl's /ctl/procs snapshot in
     // Spoor.aux) is seen by the next read at the advanced cursor on any CPU.
-    long n = c->dev->read(c, kbuf, (long)len,
-                          positioned ? off : __atomic_load_n(&c->offset, __ATOMIC_ACQUIRE));
+    long n = read(c, kbuf, (long)len,
+                  positioned ? off : __atomic_load_n(&c->offset, __ATOMIC_ACQUIRE));
     // #3 (Area F errno-rollout): propagate a Dev's real -errno (dev9p now
     // returns -T_E_*) instead of collapsing to -1; clamp an out-of-window
     // negative to keep pouch's [-4095,-1] error window safe (see the write twin).
     if (n < 0) return (n < -4095) ? (s64)(-T_E_IO) : (s64)n;
     if (!positioned) __atomic_add_fetch(&c->offset, (s64)n, __ATOMIC_RELEASE);
     return (s64)n;
+}
+
+// spoor_write_on's twin.
+static s64 spoor_read_on(struct Spoor *c, u8 *kbuf, u64 len, bool positioned,
+                         s64 off) {
+    return rw_file_read((struct rw_file){ .c = c, .nowait = false }, kbuf, len,
+                        positioned, off);
 }
 
 // Shared body behind SYS_READ (cursor) and SYS_PREAD (positioned) -- #37.
@@ -2051,12 +2087,12 @@ static s64 spoor_read_common(struct Proc *p, hidx_t h, u8 *kbuf, u64 len,
     // reject, including why the non-seekable arm stays a flat -1.
     if (!p || (!kbuf && len > 0))                    return -1;
     if (positioned && off < 0)                       return -T_E_INVAL;
-    // #844: c is a REF-HELD Spoor; it stays alive across the blocking
+    // #844: f.c is a REF-HELD Spoor; it stays alive across the blocking
     // dev->read even if a sibling closes the fd.
-    struct Spoor *c = sys_lookup_rw_handle(p, h, RIGHT_READ);
-    if (!c)                                          return -T_E_BADF;
-    s64 r = spoor_read_on(c, kbuf, len, positioned, off);
-    spoor_clunk(c);
+    struct rw_file f;
+    if (!sys_lookup_rw_file(p, h, RIGHT_READ, &f))   return -T_E_BADF;
+    s64 r = rw_file_read(f, kbuf, len, positioned, off);
+    spoor_clunk(f.c);
     return r;
 }
 
@@ -2120,7 +2156,8 @@ static s64 sys_write_staged(struct Proc *p, hidx_t h, struct Spoor *via,
     u8 stack_scratch[SYS_RW_STACK];
     u8 *scratch = stack_scratch;
     void *heap_scratch = NULL;
-    struct Spoor *pinned = NULL;
+    struct rw_file f = { .c = via, .nowait = false };
+    bool pinned = false;
     if (len > SYS_RW_STACK) {
         heap_scratch = sys_bounce_take(p, len);
         if (heap_scratch) {
@@ -2130,7 +2167,7 @@ static s64 sys_write_staged(struct Proc *p, hidx_t h, struct Spoor *via,
                 if (via->dev && via->dev->whole_messages) return -T_E_NOMEM;
             } else {
                 s64 err;
-                via = pinned = sys_pin_shortened(p, h, &err);
+                pinned = sys_pin_shortened(p, h, &f, &err);
                 if (!pinned) return err;
             }
             len = SYS_RW_STACK;
@@ -2142,9 +2179,9 @@ static s64 sys_write_staged(struct Proc *p, hidx_t h, struct Spoor *via,
     // "the fix on site N stops you asking about site N+1" shape.
     s64 wr;
     if (uaccess_copy_in(scratch, buf_va, len) != 0) wr = -T_E_FAULT;
-    else if (via) wr = spoor_write_on(via, scratch, len, /*positioned=*/false, 0);
+    else if (f.c) wr = rw_file_write(f, scratch, len, /*positioned=*/false, 0);
     else          wr = sys_write_for_proc(p, h, scratch, len);
-    if (pinned) spoor_clunk(pinned);
+    if (pinned) spoor_clunk(f.c);
     sys_bounce_give(p, heap_scratch, len);
     return wr;
 }
@@ -2253,27 +2290,26 @@ static s64 sys_read_handler(u64 hraw, u64 buf_va, u64 len) {
     u8 stack_scratch[SYS_RW_STACK];
     u8 *scratch = stack_scratch;
     void *heap_scratch = NULL;
-    struct Spoor *pinned = NULL;
+    struct rw_file pinned = { .c = NULL, .nowait = false };
     if (len > SYS_RW_STACK) {
-        pinned = sys_lookup_rw_handle(p, sys_hidx_arg(hraw), RIGHT_READ);
-        if (!pinned) return -T_E_BADF;
+        if (!sys_lookup_rw_file(p, sys_hidx_arg(hraw), RIGHT_READ, &pinned)) return -T_E_BADF;
         // The buffer is the caller's budget for as long as the read waits: of a file
         // of messages it is no larger than one of them can be.
-        u32 message = pinned->dev ? pinned->dev->whole_messages : 0;
+        u32 message = pinned.c->dev ? pinned.c->dev->whole_messages : 0;
         if (message && len > message) len = message;
         heap_scratch = sys_bounce_take(p, len);
         if (heap_scratch) {
             scratch = heap_scratch;
         } else if (message) {
-            spoor_clunk(pinned);
+            spoor_clunk(pinned.c);
             return -T_E_NOMEM;
         } else {
             len = SYS_RW_STACK;
         }
     }
-    s64 got = pinned ? spoor_read_on(pinned, scratch, len, /*positioned=*/false, 0)
-                     : sys_read_for_proc(p, sys_hidx_arg(hraw), scratch, len);
-    if (pinned) spoor_clunk(pinned);
+    s64 got = pinned.c ? rw_file_read(pinned, scratch, len, /*positioned=*/false, 0)
+                       : sys_read_for_proc(p, sys_hidx_arg(hraw), scratch, len);
+    if (pinned.c) spoor_clunk(pinned.c);
     // Bulk copy-out; on fault, return -1 — partial bytes already in
     // user-VA are not "uncopied" but bytes consumed beyond the fault are
     // LOST. Documented caveat (unchanged from the per-byte era).
@@ -12742,7 +12778,8 @@ int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
 }
 
 // The native twin of the phenotype's fcntl(F_SETFL, O_NONBLOCK): one helper
-// owns the flag word's lock-domain rules, so both front doors share them.
+// owns whose flag it is and the flag word's lock-domain rules, so both front doors
+// share them.
 static s64 sys_set_nonblock_handler(u64 fd, u64 on) {
     struct Thread *t = current_thread();
     if (!t || !t->proc || fd >= PROC_HANDLE_MAX || on > 1) return -T_E_INVAL;
@@ -15253,8 +15290,10 @@ static s64 viv_iov_transfer(u64 fd, u64 iov_va, u32 count, u64 total, bool gathe
     struct Thread *t = current_thread();
     if (!t || !t->proc)                              return -1;
     struct Proc *p = t->proc;
-    struct Spoor *c = sys_lookup_rw_handle(p, sys_hidx_arg(fd), gather ? RIGHT_WRITE : RIGHT_READ);
-    if (!c)                                          return -(s64)T_E_BADF;
+    struct rw_file f;
+    if (!sys_lookup_rw_file(p, sys_hidx_arg(fd), gather ? RIGHT_WRITE : RIGHT_READ, &f))
+        return -(s64)T_E_BADF;
+    struct Spoor *c = f.c;
     if (total > VIV_IOV_TOTAL_MAX)                   total = VIV_IOV_TOTAL_MAX;
 
     // CF-3 A: two-tier bounce (see sys_write_staged).
@@ -15282,10 +15321,10 @@ static s64 viv_iov_transfer(u64 fd, u64 iov_va, u32 count, u64 total, bool gathe
         bool fault = false;
         if (gather) {
             u64 got = viv_iov_move(&at, scratch, n, true, &fault);
-            r = fault ? -(s64)T_E_FAULT : spoor_write_on(c, scratch, got, /*positioned=*/false, 0);
+            r = fault ? -(s64)T_E_FAULT : rw_file_write(f, scratch, got, /*positioned=*/false, 0);
             if (r > 0) done += (u64)r;
         } else {
-            r = spoor_read_on(c, scratch, n, /*positioned=*/false, 0);
+            r = rw_file_read(f, scratch, n, /*positioned=*/false, 0);
             if (r > 0) {
                 u64 put = viv_iov_move(&at, scratch, (u64)r, false, &fault);
                 done += put;

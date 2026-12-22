@@ -380,6 +380,14 @@ struct Dev {
     struct Block  *(*bread)(struct Spoor *c, long n, s64 off);
     long           (*write)(struct Spoor *c, const void *buf, long n, s64 off);
     long           (*bwrite)(struct Spoor *c, struct Block *bp, s64 off);
+    //   read_now / write_now -- read and write for a handle that does not wait:
+    //     -T_E_AGAIN where the others sleep. A Dev that has them keeps "do not wait"
+    //     (SYS_SET_NONBLOCK) for each HANDLE, because processes that share one of its
+    //     files need not trust each other: CNONBLOCK, which every other Dev reads, is
+    //     the open file's, and one holder could make another's call sleep. Both or
+    //     neither (dev_register). NULL-permitted.
+    long           (*read_now)(struct Spoor *c, void *buf, long n, s64 off);
+    long           (*write_now)(struct Spoor *c, const void *buf, long n, s64 off);
 
     // Durability + enumeration (FS-mutation foundation; IDENTITY-DESIGN.md
     // section 9.2). Both are NULL-permitted (like .poll / .stat_native -- NOT

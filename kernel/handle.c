@@ -844,18 +844,37 @@ static struct HandleTable *proc_handles_or_extinct(struct Proc *p) {
     return p->handles;
 }
 
-// #151: the close-on-exec bitmap accessors. Every one of them requires t->lock,
-// which is why they take the table rather than the Proc -- the callers below all
-// already hold it, and a variant that locked internally would invite a caller to
-// read the bit outside the same critical section as the slot it describes.
-static bool cloexec_get_locked(const struct HandleTable *t, hidx_t h) {
-    return (t->cloexec[(u32)h / 64] >> ((u32)h % 64)) & 1u;
+// #151: the accessors of the table's two bitmaps, close-on-exec and nowait. Every
+// one of them requires t->lock, which is why they take the table rather than the
+// Proc -- the callers below all already hold it, and a variant that locked internally
+// would invite a caller to read the bit outside the same critical section as the slot
+// it describes.
+static bool slot_bit(const u64 *map, hidx_t h) {
+    return (map[(u32)h / 64] >> ((u32)h % 64)) & 1u;
+}
+static void slot_bit_set(u64 *map, hidx_t h, bool on) {
+    u64 bit = 1ull << ((u32)h % 64);
+    if (on) map[(u32)h / 64] |=  bit;
+    else    map[(u32)h / 64] &= ~bit;
 }
 
+static bool cloexec_get_locked(const struct HandleTable *t, hidx_t h) {
+    return slot_bit(t->cloexec, h);
+}
 static void cloexec_set_locked(struct HandleTable *t, hidx_t h, bool on) {
-    u64 bit = 1ull << ((u32)h % 64);
-    if (on) t->cloexec[(u32)h / 64] |=  bit;
-    else    t->cloexec[(u32)h / 64] &= ~bit;
+    slot_bit_set(t->cloexec, h, on);
+}
+
+static bool nowait_get_locked(const struct HandleTable *t, hidx_t h) {
+    return slot_bit(t->nowait, h);
+}
+static void nowait_set_locked(struct HandleTable *t, hidx_t h, bool on) {
+    slot_bit_set(t->nowait, h, on);
+}
+
+// Whose is "do not wait" of c: each handle's, or the open file's (CNONBLOCK)?
+static bool nowait_is_the_handles(const struct Spoor *c) {
+    return c->dev && c->dev->read_now;
 }
 
 // Validate kind + rights for an alloc/dup. Returns true if all checks
@@ -888,9 +907,12 @@ static bool valid_alloc_args(enum kobj_kind kind, rights_t rights) {
 // -- the close-side clear is hygiene (it keeps "bit set => slot live" true, an
 // invariant nothing currently reads) and is the one that could be dropped; this
 // one cannot, because of the paragraph above.
-// `peer` is a slot that names obj already, or -1 (struct held_in).
+// `nowait` is established with it, for the same reason: true only for a second handle
+// to a file whose first one does not wait. `peer` is a slot that names obj already, or
+// -1 (struct held_in).
 static void handle_fill_locked(struct HandleTable *t, hidx_t i, enum kobj_kind kind,
-                               rights_t rights, void *obj, bool cloexec, hidx_t peer) {
+                               rights_t rights, void *obj, bool cloexec, bool nowait,
+                               hidx_t peer) {
     t->installs++;
     t->slots[i].magic  = HANDLE_MAGIC;
     t->slots[i].kind   = kind;
@@ -899,16 +921,17 @@ static void handle_fill_locked(struct HandleTable *t, hidx_t i, enum kobj_kind k
     ring_join_locked(t, i, peer);
     handle_fd_count(kind, obj);
     cloexec_set_locked(t, i, cloexec);
+    nowait_set_locked(t, i, nowait);
     __atomic_fetch_add(&g_handle_allocated, 1, __ATOMIC_RELAXED);
 }
 
 static hidx_t handle_install_locked(struct HandleTable *t, enum kobj_kind kind,
                                     rights_t rights, void *obj, hidx_t from,
-                                    bool cloexec, hidx_t peer) {
+                                    bool cloexec, bool nowait, hidx_t peer) {
     if (from < 0) from = 0;
     for (int i = (int)from; i < PROC_HANDLE_MAX; i++) {
         if (t->slots[i].magic == 0) {
-            handle_fill_locked(t, (hidx_t)i, kind, rights, obj, cloexec, peer);
+            handle_fill_locked(t, (hidx_t)i, kind, rights, obj, cloexec, nowait, peer);
             return (hidx_t)i;
         }
     }
@@ -981,7 +1004,8 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
         spin_unlock(&t->lock);
         return -T_E_NOMEM;
     }
-    hidx_t h = handle_install_locked(t, kind, rights, obj, 0, cloexec, in.peer);
+    hidx_t h = handle_install_locked(t, kind, rights, obj, 0, cloexec,
+                                     /*nowait=*/false, in.peer);
     if (h < 0) held_uncharge_locked(t, in.pages);
     spin_unlock(&t->lock);
     return h < 0 ? -T_E_MFILE : h;
@@ -1024,7 +1048,7 @@ void handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
 
     table_lock(t);
     (void)reserved_slot_locked(t, h, "handle_install_reserved: slot not reserved");
-    handle_fill_locked(t, h, kind, rights, obj, cloexec, -1);
+    handle_fill_locked(t, h, kind, rights, obj, cloexec, /*nowait=*/false, -1);
     spin_unlock(&t->lock);
 }
 
@@ -1052,6 +1076,7 @@ int handle_install_reserved_files(struct Proc *p, const struct handle_file *f,
         (void)reserved_slot_locked(t, f[i].h, "handle_install_reserved_files: slot not reserved");
         // Asked again: an earlier file of the group may be this one.
         handle_fill_locked(t, f[i].h, KOBJ_SPOOR, f[i].rights, f[i].c, cloexec,
+                           /*nowait=*/false,
                            held_in_locked(t, KOBJ_SPOOR, f[i].c, -1).peer);
     }
     spin_unlock(&t->lock);
@@ -1102,7 +1127,7 @@ int handle_install_group_locked(struct Proc *p, struct handle_group *g, u32 n,
         hidx_t *peer = &g->peer[*group_seat(g, g->f[i].c) - 1];
         handle_acquire_obj(KOBJ_SPOOR, g->f[i].c);
         handle_fill_locked(t, g->f[i].h, KOBJ_SPOOR, g->f[i].rights, g->f[i].c, cloexec,
-                           *peer);
+                           /*nowait=*/false, *peer);
         *peer = g->f[i].h;
     }
     return 0;
@@ -1359,10 +1384,12 @@ int handle_replace_hooked(struct Proc *p, hidx_t h, const void *expect,
     // belongs to the DESCRIPTOR, and the descriptor is precisely what survives
     // here. A socket opened SOCK_CLOEXEC and then connect()ed must still be
     // close-on-exec afterwards; clearing it would silently revoke a guarantee
-    // the guest obtained before the swap it never asked to observe.
+    // the guest obtained before the swap it never asked to observe. Nowait is the
+    // handle's only while its file's Dev says so, so it goes with the file.
     slot->kind   = kind;
     slot->rights = rights;
     slot->obj    = obj;
+    nowait_set_locked(t, h, false);
     t->installs++;
     ring_join_locked(t, h, in.peer);
     handle_fd_count(kind, obj);
@@ -1377,6 +1404,12 @@ int handle_replace_hooked(struct Proc *p, hidx_t h, const void *expect,
 }
 
 int handle_get(struct Proc *p, hidx_t h, struct Handle *out) {
+    bool nowait;
+    return handle_get_nowait(p, h, out, &nowait);
+}
+
+int handle_get_nowait(struct Proc *p, hidx_t h, struct Handle *out, bool *nowait) {
+    *nowait = false;
     // Zero the snapshot first so every -1 path leaves a clean, put-safe struct
     // (handle_put treats magic != HANDLE_MAGIC as a no-op).
     if (out) {
@@ -1403,7 +1436,8 @@ int handle_get(struct Proc *p, hidx_t h, struct Handle *out) {
     // outlives the lock release + any concurrent handle_close; then copy the
     // snapshot by value. The caller drops this borrowed ref via handle_put.
     handle_acquire_obj(slot->kind, slot->obj);
-    *out = *slot;
+    *out    = *slot;
+    *nowait = nowait_get_locked(t, h);
     spin_unlock(&t->lock);
     return 0;
 }
@@ -1535,6 +1569,8 @@ int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
         // SKIPPED slots need nothing -- the destination table is freshly
         // KP_ZERO'd, so a hole's bit is already clear.
         cloexec_set_locked(dt, (hidx_t)i, cloexec_get_locked(st, (hidx_t)i));
+        // The child's copy starts as the parent's stands and is its own from here.
+        nowait_set_locked(dt, (hidx_t)i, nowait_get_locked(st, (hidx_t)i));
         __atomic_fetch_add(&g_handle_allocated, 1, __ATOMIC_RELAXED);
         copied++;
     }
@@ -1584,6 +1620,7 @@ int handle_table_endow(struct Proc *child, const struct handle_endowment *e) {
             extinction("handle_table_endow: the child has files already");
         handle_acquire_obj(s->kind, s->obj);
         handle_fill_locked(dt, (hidx_t)i, s->kind, s->rights, s->obj, /*cloexec=*/false,
+                           /*nowait=*/false,
                            obj_held_pages(s->kind, s->obj) ? endowed_before(st, e, i) : -1);
     }
     if (rc == 0) dt->held_pages += held;
@@ -1684,13 +1721,14 @@ static int handle_dup_common(struct Proc *p, hidx_t h, rights_t new_rights,
     // The dup'd handle is a NEW reference; its eventual handle_close releases
     // it. Acquire under the lock (non-blocking).
     handle_acquire_obj(kind, obj);
+    bool   nowait = nowait_get_locked(t, h);
     hidx_t child;
     if (into >= 0) {
         (void)reserved_slot_locked(t, into, "handle_dup_into_reserved: slot not reserved");
-        handle_fill_locked(t, into, kind, new_rights, obj, cloexec, h);
+        handle_fill_locked(t, into, kind, new_rights, obj, cloexec, nowait, h);
         child = into;
     } else {
-        child = handle_install_locked(t, kind, new_rights, obj, min_idx, cloexec, h);
+        child = handle_install_locked(t, kind, new_rights, obj, min_idx, cloexec, nowait, h);
     }
     spin_unlock(&t->lock);
 
@@ -1799,6 +1837,8 @@ int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec
     // inheriting from the OCCUPANT would be the reused-identity failure
     // handle_install_locked's clear exists to prevent.
     cloexec_set_locked(t, new_h, cloexec);
+    // Copied: both numbers are this holder's, and POSIX's dup keeps O_NONBLOCK.
+    nowait_set_locked(t, new_h, nowait_get_locked(t, old));
     __atomic_fetch_add(&g_handle_allocated, 1, __ATOMIC_RELAXED);
     if (had) __atomic_fetch_add(&g_handle_freed, 1, __ATOMIC_RELAXED);
     spin_unlock(&t->lock);
@@ -1864,6 +1904,9 @@ int handle_get_cloexec(struct Proc *p, hidx_t h) {
 // g_proc_table_lock -- so the flag word is touched from multiple lock domains
 // and the mutation MUST be atomic (spoor_flag_set/clear), never a plain `|=`
 // under one domain's lock, or a concurrent set from another domain lost-updates.
+//
+// A file whose Dev has read_now keeps the flag per handle instead (Dev.read_now says
+// why): the table's nowait bit, which this lock alone covers.
 int handle_set_nonblock(struct Proc *p, hidx_t h, bool on) {
     struct HandleTable *t = proc_handles_or_extinct(p);
     if (h < 0 || h >= PROC_HANDLE_MAX) return -1;
@@ -1875,11 +1918,19 @@ int handle_set_nonblock(struct Proc *p, hidx_t h, bool on) {
     }
     if (t->slots[h].kind == KOBJ_SPOOR && t->slots[h].obj) {
         struct Spoor *s = (struct Spoor *)t->slots[h].obj;
-        if (on) spoor_flag_set(s, CNONBLOCK);
-        else    spoor_flag_clear(s, CNONBLOCK);
+        if (nowait_is_the_handles(s)) nowait_set_locked(t, h, on);
+        else if (on)                  spoor_flag_set(s, CNONBLOCK);
+        else                          spoor_flag_clear(s, CNONBLOCK);
     }
     spin_unlock(&t->lock);
     return 0;
+}
+
+// Does a call through slot h, which names s, wait? The Spoor's word is RMW'd from
+// other lock domains (handle_set_nonblock), so it is read atomically even here.
+static bool nonblock_locked(const struct HandleTable *t, hidx_t h, struct Spoor *s) {
+    if (nowait_is_the_handles(s)) return nowait_get_locked(t, h);
+    return (spoor_flag_get(s) & CNONBLOCK) != 0;
 }
 
 // #91-follow: read the fd's open-file status for F_GETFL. Writes the Spoor's
@@ -1903,9 +1954,7 @@ int handle_get_status_flags(struct Proc *p, hidx_t h,
     if (t->slots[h].kind == KOBJ_SPOOR && t->slots[h].obj) {
         struct Spoor *s = (struct Spoor *)t->slots[h].obj;
         if (omode_out)    *omode_out    = s->mode & 3;   // mode is open-time, plain
-        // flag is RMW'd from other lock domains (see handle_set_nonblock) --
-        // read it atomically even under this table's lock.
-        if (nonblock_out) *nonblock_out = (spoor_flag_get(s) & CNONBLOCK) != 0;
+        if (nonblock_out) *nonblock_out = nonblock_locked(t, h, s);
     }
     spin_unlock(&t->lock);
     return 0;
@@ -1928,7 +1977,7 @@ int handle_get_status(struct Proc *p, hidx_t h, struct handle_status *out) {
     if (t->slots[h].kind == KOBJ_SPOOR && t->slots[h].obj) {
         struct Spoor *s = (struct Spoor *)t->slots[h].obj;
         out->omode    = (u32)s->mode;                        // open-time, plain
-        out->nonblock = (spoor_flag_get(s) & CNONBLOCK) != 0; // see handle_set_nonblock
+        out->nonblock = nonblock_locked(t, h, s);
     }
     spin_unlock(&t->lock);
     return 0;
