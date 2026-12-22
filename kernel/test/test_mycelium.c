@@ -742,7 +742,7 @@ void test_mycelium_ends_with_the_makers_handle(void) {
             break;
         }
         case MY_REPLACE:
-            fix = hypha_create(4096, &in[0], &in[1]) == 0 &&
+            fix = hypha_create(4096, true, &in[0], &in[1]) == 0 &&
                   handle_get(s.a, s.ea, &old) == 0 &&
                   handle_replace(s.a, s.ea, old.obj, KOBJ_SPOOR, MY_R, in[0]) == 0 && fix;
             handle_put(&old);
@@ -1160,4 +1160,100 @@ void test_mycelium_system_calls(void) {
     TEST_ASSERT(g_my_leg[20] == -T_E_INVAL && g_my_leg[21] == 0, "and waits until it is dropped, with no array");
     TEST_ASSERT(g_my_leg[22] == 0 && g_my_leg[23] == -T_E_NOSYS, "a Linux process has neither call");
     TEST_ASSERT(my_books_are(&before), "nothing is left");
+}
+
+// Whoever closes an end releases what waited there, however much its sender arranged:
+// the call gives its CPU away as it goes.
+#define MY_LOAD 200u
+static u32  g_my_shut;
+static bool g_my_beside;
+static struct Spoor *g_my_self_file;
+static struct Proc  *g_my_self_proc;
+static u32  g_my_self_held;
+static struct offer_box g_my_self_box;
+static u32 my_dev_pages(struct Spoor *c) { return c == g_my_self_file ? 3 : 1; }
+static u32 my_dev_kind(struct Spoor *c, u64 *size) {
+    (void)c;
+    *size = PAGE_SIZE;
+    return SYS_OFFER_WATERHOLE;
+}
+static int my_dev_fd_close(struct Spoor *c, bool heard) {
+    (void)heard;
+    if (c == g_my_self_file) {
+        g_my_self_held = handle_held_pages(g_my_self_proc);
+        return 0;
+    }
+    if (++g_my_shut == 1) (void)test_beside_start();
+    if (g_my_shut == MY_LOAD) g_my_beside = test_beside_ran();
+    return 0;
+}
+static int my_dev_close(struct Spoor *c) { (void)c; return 0; }
+static struct offer_box *my_dev_offers(struct Spoor *c, u32 *side) {
+    *side = 0;
+    return c == g_my_self_file ? &g_my_self_box : NULL;
+}
+static struct Dev g_my_dev = { .dc = 'h', .name = "load", .held_pages = my_dev_pages,
+                               .offer_kind = my_dev_kind, .fd_close = my_dev_fd_close,
+                               .close = my_dev_close, .offers = my_dev_offers };
+
+static void my_loaded(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    static struct handle_file f[MY_LOAD];
+    hidx_t e[2];
+    if (sys_hypha_for_proc(self, 0, 4096, e) != 0) exits("fixture");
+    for (u32 i = 0; i < MY_LOAD; i++) {
+        struct Spoor *c = spoor_alloc(&g_my_dev);
+        f[i] = (struct handle_file){ .h = c ? handle_alloc(self, KOBJ_SPOOR, MY_RWT, c) : -1,
+                                     .rights = RIGHT_READ };
+        if (f[i].h < 0) exits("fixture");
+    }
+    if (mycelium_offer(self, e[0], f, MY_LOAD) != 1) exits("offer");
+    for (u32 i = 0; i < MY_LOAD; i++)
+        if (handle_close(self, f[i].h) != 0) exits("close");
+    if (g_my_shut != 0) exits("early");
+    if (my_call(SYS_CLOSE, (u64)e[1], 0, 0, 0, 0) != 0) exits("the end");
+    exits("ok");
+}
+
+void test_mycelium_release_gives_way(void) {
+    struct my_books before = my_read();
+    g_my_self_file = NULL;
+    g_my_shut      = 0;
+    g_my_beside    = false;
+    int pid = rfork(RFPROC, my_loaded, NULL);
+    int status = -1;
+    int got = pid > 0 ? wait_pid(&status) : -1;
+    bool ran = test_beside_end();
+    TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran");
+    TEST_ASSERT(ran, "fixture: a thread was queued beside the first release");
+    TEST_EXPECT_EQ(g_my_shut, MY_LOAD, "the close released them all");
+    TEST_ASSERT(g_my_beside, "and let the thread beside it run before the last");
+    TEST_ASSERT(my_books_are(&before), "nothing is left");
+}
+
+// An end that waits in an offer made through itself: its maker's last close ends the
+// offer and the file, and the pages are counted until the file has gone.
+void test_mycelium_an_end_on_itself(void) {
+    struct my_books before = my_read();
+    struct Proc  *p = my_proc(10);
+    struct Spoor *c = spoor_alloc(&g_my_dev);
+    g_my_self_box  = (struct offer_box){ 0 };
+    g_my_self_file = c;
+    g_my_self_proc = p;
+    g_my_self_held = ~0u;
+    hidx_t h = p && c ? handle_alloc(p, KOBJ_SPOOR, MY_RWT, c) : -1;
+    struct handle_file f = { .h = h, .rights = RIGHT_READ };
+    s64  no   = h >= 0 ? mycelium_offer(p, h, &f, 1) : -1;
+    bool one  = h >= 0 && my_held(p, 3);
+    int  cl   = h >= 0 ? handle_close(p, h) : -1;
+    bool none = p && my_held(p, 0);
+    if (h < 0 && c) spoor_clunk(c);
+    if (p) my_end(p);
+    g_my_self_file = NULL;
+    TEST_ASSERT(h >= 0 && no == 1 && one, "offered on itself, a file is paid for once");
+    TEST_EXPECT_EQ(cl, 0, "its last handle closes");
+    TEST_EXPECT_EQ(g_my_self_held, 3u, "it is still paid for while it closes");
+    TEST_ASSERT(none, "and then no longer");
+    TEST_ASSERT(my_books_are(&before), "and no offer is left");
 }

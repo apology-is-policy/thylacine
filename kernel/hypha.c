@@ -33,6 +33,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
+#include "../mm/phys.h"
 #include "../mm/slub.h"
 
 // Each message sits in the ring behind its length.
@@ -158,10 +159,25 @@ static struct hypha_end *end_of(struct Spoor *c) {
     return e;
 }
 
+// A queue is user memory: its pages come out of the pool, never out of the reserve
+// that the system's own processes live on (mm/phys.h).
+static unsigned queue_order(u32 cap) {
+    return (unsigned)__builtin_ctz(cap / (u32)PAGE_SIZE);
+}
+
+static u8 *queue_memory(u32 cap, bool exempt) {
+    struct page *p = alloc_user_pages(queue_order(cap), 0, exempt);
+    return p ? pa_to_kva(page_to_pa(p)) : NULL;
+}
+
+static void queue_memory_free(u8 *buf, u32 cap) {
+    if (buf) free_pages(pa_to_page(kva_to_pa(buf)), queue_order(cap));
+}
+
 static void hypha_free(struct hypha *h) {
     h->magic = 0;
-    if (h->in[0].buf) kfree(h->in[0].buf);
-    if (h->in[1].buf) kfree(h->in[1].buf);
+    queue_memory_free(h->in[0].buf, h->cap);
+    queue_memory_free(h->in[1].buf, h->cap);
     kfree(h);
 }
 
@@ -184,7 +200,7 @@ static void end_shut(struct hypha_end *e) {
     h->in[me].used = 0;
     h->in[me].left = 0;
     spin_unlock(&h->lock);
-    if (buf) kfree(buf);
+    queue_memory_free(buf, h->cap);
     poll_waiter_list_wake(&h->waiters[!me]);
     poll_waiter_list_wake(&h->waiters[me]);
 }
@@ -244,14 +260,23 @@ u32 hypha_hooks_for_test(struct Spoor *end) {
 static bool alloc_refused(void) { return false; }
 #endif
 
-int hypha_create(u64 queue_bytes, struct Spoor **out_a, struct Spoor **out_b) {
-    if (!g_hypha_initialized) extinction("hypha_create before hypha_init");
-    *out_a = NULL;
-    *out_b = NULL;
+int hypha_queue_pages(u64 queue_bytes, u32 *pages) {
     if (queue_bytes == 0) queue_bytes = HYPHA_QUEUE_DEFAULT;
     if (queue_bytes < HYPHA_QUEUE_MIN || queue_bytes > HYPHA_QUEUE_MAX) return -T_E_INVAL;
     u32 cap = HYPHA_QUEUE_MIN;
     while (cap < queue_bytes) cap <<= 1;
+    *pages = cap / (u32)PAGE_SIZE;
+    return 0;
+}
+
+int hypha_create(u64 queue_bytes, bool exempt, struct Spoor **out_a, struct Spoor **out_b) {
+    if (!g_hypha_initialized) extinction("hypha_create before hypha_init");
+    *out_a = NULL;
+    *out_b = NULL;
+    u32 pages;
+    int rc = hypha_queue_pages(queue_bytes, &pages);
+    if (rc < 0) return rc;
+    u32 cap = pages * (u32)PAGE_SIZE;
 
     struct hypha *h = alloc_refused() ? NULL : kmalloc(sizeof(*h), KP_ZERO);
     if (!h) return -T_E_NOMEM;
@@ -266,7 +291,7 @@ int hypha_create(u64 queue_bytes, struct Spoor **out_a, struct Spoor **out_b) {
     bool ok = true;
     for (u32 i = 0; i < 2; i++) {
         poll_waiter_list_init(&h->waiters[i]);
-        h->in[i].buf = alloc_refused() ? NULL : kmalloc(cap, 0);
+        h->in[i].buf = alloc_refused() ? NULL : queue_memory(cap, exempt);
         e[i] = alloc_refused() ? NULL : kmem_cache_alloc(g_end_cache, KP_ZERO);
         c[i] = alloc_refused() ? NULL : spoor_alloc(&devhypha);
         ok = ok && h->in[i].buf && e[i] && c[i];
@@ -402,7 +427,8 @@ static long devhypha_write(struct Spoor *c, const void *buf, long n, s64 off) {
 }
 
 // Writable means that the largest message would fit, so a program that asks
-// first is never refused.
+// first is never refused. Readable means that a read answers at once, with a message
+// or with the end.
 static short devhypha_poll(struct Spoor *c, short events, struct poll_waiter *pw) {
     struct hypha_end *e = end_of(c);
     if (!e) return POLLERR;
@@ -416,7 +442,7 @@ static short devhypha_poll(struct Spoor *c, short events, struct poll_waiter *pw
         return POLLNVAL;
     }
     if (queue_readable(&h->in[me]))                 revents |= POLLIN;
-    if (h->closed[!me])                             revents |= POLLHUP;
+    if (h->closed[!me])                             revents |= POLLIN | POLLHUP;
     else if (queue_fits(h, &h->in[!me], h->msg_max)) revents |= POLLOUT;
     if (pw) poll_waiter_list_register(&h->waiters[me], pw);
     spin_unlock(&h->lock);
@@ -487,7 +513,7 @@ static struct Spoor *devhypha_power(struct Spoor *c, int on) {
 struct Dev devhypha = {
     .dc             = DEVHYPHA_DC,
     .name           = "hypha",
-    .whole_messages = true,
+    .whole_messages = HYPHA_MSG_MAX,
     .reset          = devhypha_nothing,
     .init           = devhypha_nothing,
     .shutdown       = devhypha_nothing,

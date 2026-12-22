@@ -1134,6 +1134,7 @@ void test_spawn_root_none(void);
 void test_spawn_root_no_path_resolves(void);
 void test_spawn_root_no_code(void);
 void test_spawn_root_the_tail(void);
+void test_spawn_root_an_open_directory(void);
 void test_spawn_root_a_service_file_stays(void);
 void test_devproc_debug_stop_start_resume(void);
 void test_devproc_debug_mem(void);
@@ -1416,7 +1417,7 @@ void test_devdev_beacon_leaf(void);              // H-1 audit F1 (/dev/beacon)
 void test_devdev_renderer_gate(void);            // G-4
 void test_devdev_drain_opath_clone_no_disarm(void); // H9 (spoor_clone COPEN strip)
 void test_devdev_drain_walk_off_opened_dev_no_disarm(void); // the unprivileged route to H9
-void test_devdev_spawn_unbump_runs_close(void);       // shed r4 F1 / H6
+void test_devdev_unborn_child_runs_close(void);       // shed r4 F1 / H6
 void test_devhw_bestiary_smoke(void);
 void test_devhw_attach_returns_root(void);
 void test_devhw_walk_node_and_prop(void);
@@ -2442,6 +2443,7 @@ void test_hypha_full_queue_refuses_whole_messages(void);
 void test_hypha_poll_states(void);
 void test_hypha_close_delivers_what_was_sent(void);
 void test_hypha_create_unwinds(void);
+void test_hypha_queues_come_out_of_the_pool(void);
 void test_hypha_last_descriptor_ends_it(void);
 void test_hypha_held_pages(void);
 void test_hypha_whole_messages_is_opt_in(void);
@@ -2456,13 +2458,17 @@ void test_hypha_blocking_caught_note_ends_the_wait(void);
 void test_sys_hypha_installs_two_ends(void);
 void test_sys_hypha_refusals_publish_nothing(void);
 void test_sys_hypha_held_memory_is_limited(void);
+void test_sys_hypha_a_full_pool(void);
 void test_sys_hypha_held_once_for_each_file(void);
 void test_sys_hypha_held_by_every_install(void);
 void test_sys_hypha_held_until_released(void);
 void test_sys_hypha_held_ends_with_the_last_handle(void);
 void test_sys_hypha_held_by_a_child(void);
+void test_sys_hypha_no_file_is_on_its_way(void);
 void test_sys_hypha_calls_are_never_shortened(void);
 void test_sys_hypha_vectored_call_is_one_transfer(void);
+void test_sys_hypha_long_vectored_call_ends(void);
+void test_sys_hypha_a_read_holds_one_message(void);
 void test_waterhole_bytes_at_offsets(void);
 void test_waterhole_size_is_set_once(void);
 void test_waterhole_refusals_publish_nothing(void);
@@ -2474,6 +2480,7 @@ void test_waterhole_part_counts_the_whole(void);
 void test_waterhole_map_outlives_the_handle(void);
 void test_waterhole_map_unwinds(void);
 void test_waterhole_map_limit(void);
+void test_waterhole_map_within_the_budget(void);
 void test_waterhole_fork_refused_while_mapped(void);
 void test_waterhole_two_spaces_one_memory(void);
 void test_mycelium_a_file_crosses(void);
@@ -2488,6 +2495,8 @@ void test_mycelium_offer_then_install(void);
 void test_mycelium_ends_with_the_makers_handle(void);
 void test_mycelium_ends_with_the_receiving_end(void);
 void test_mycelium_loops_end(void);
+void test_mycelium_release_gives_way(void);
+void test_mycelium_an_end_on_itself(void);
 void test_mycelium_long_chain(void);
 void test_mycelium_exit_ends_offers_before_it_is_seen(void);
 void test_mycelium_one_winner(void);

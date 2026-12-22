@@ -462,6 +462,10 @@ void addrspace_uncharge_pages(struct AddrSpace *as, u32 npages);
 bool addrspace_charge_vma(struct AddrSpace *as, bool exempt);
 void addrspace_uncharge_vma(struct AddrSpace *as);
 bool addrspace_charge_shared_map(struct AddrSpace *as, u32 npages, bool exempt);
+// The same axis for a waterhole's mapping, whose total must also fit the space's own
+// page budget: a sharer pays for the other pages of the axis, and for these there may
+// be none. A process can make the memory itself, map it and close it.
+bool addrspace_charge_waterhole_map(struct AddrSpace *as, u32 npages, bool exempt);
 void addrspace_uncharge_shared_map(struct AddrSpace *as, u32 npages);
 
 // =============================================================================

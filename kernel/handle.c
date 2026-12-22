@@ -744,13 +744,15 @@ void handle_held_gone(struct HandleTable *t, u32 pages) {
 }
 
 // A descriptor naming `obj` has left t, by close or by replacement: the Proc's
-// locks on the file, the offers it had made there, the last close if it was one,
-// then the slot's reference, and only then the pages the slot was the last to pay for.
+// locks on the file, the last close if it was one, the offers it had made there, then
+// the slot's reference, and only then the pages the slot was the last to pay for. The
+// offers come after the close because an end may be offered on itself: whichever drops
+// its last descriptor frees its queue, and the pages go back after that.
 static int handle_fd_left(struct HandleTable *t, enum kobj_kind kind, void *obj,
                           bool heard, struct held_out out) {
     lock_owners_on_close(t, kind, obj);
-    mycelium_release(out.ended);
     int frc = handle_fd_drop(t, kind, obj, heard);
+    mycelium_release(out.ended);
     int crc = handle_release_owner(kind, obj);
     if (out.pages) handle_held_gone(t, out.pages);
     return frc ? frc : crc;
@@ -1145,16 +1147,6 @@ int handle_held_give(struct Proc *p, struct Spoor *c, u32 pages,
     return rc;
 }
 
-u32 handle_files_pages(struct Spoor *const *c, u32 n) {
-    u32 held = 0;
-    for (u32 i = 0; i < n; i++) {
-        bool again = false;
-        for (u32 j = 0; j < i && !again; j++) again = c[j] == c[i];
-        if (!again) held += obj_held_pages(KOBJ_SPOOR, c[i]);
-    }
-    return held;
-}
-
 #ifdef KERNEL_TESTS
 u64 handle_table_installs(struct Proc *p) {
     struct HandleTable *t = proc_handles_or_extinct(p);
@@ -1429,7 +1421,7 @@ void handle_put(struct Handle *h) {
 
 // May a SECOND handle be made to name this slot's object? Every caller creates
 // exactly that -- `handle_dup` a second slot in the SAME table, the LINEAGE
-// L-3c fork copy and a spawn's endowment a slot in ANOTHER Proc's table -- so all
+// L-3c fork copy and a spawn's endowment a slot in a NEW Proc's table -- so all
 // ask the identical question and must not answer it differently. That is why this
 // is one predicate rather than three lists: a kind admitted here is admitted to
 // all, and a kind added to `enum kobj_kind` is refused by all until someone
@@ -1459,40 +1451,6 @@ static bool handle_slot_may_alias(const struct Handle *s) {
         return false;
 
     return true;
-}
-
-// A spawn's endowment: the slot's Spoor, with its reference and a descriptor's
-// count taken in one hold, so no peer's close between them can be the last. The
-// count stands until the child's table holds the file (ARCH 9.6.11). A slot of
-// any other kind answers -1, as a bad index does. The child's slot is a second one for
-// the file, so what dup and fork refuse is refused here: -T_E_OPNOTSUPP.
-int handle_endow_spoor(struct Proc *p, hidx_t h, struct Spoor **out,
-                       rights_t *rights_out) {
-    if (!p || p->magic != PROC_MAGIC || !p->handles) return -1;
-    if (h < 0 || h >= PROC_HANDLE_MAX) return -1;
-    struct HandleTable *t = p->handles;
-    table_lock(t);
-    struct Handle *slot = &t->slots[h];
-    if (slot->magic != HANDLE_MAGIC || slot->kind != KOBJ_SPOOR) {
-        spin_unlock(&t->lock);
-        return -1;
-    }
-    if (!handle_slot_may_alias(slot)) {
-        spin_unlock(&t->lock);
-        return -T_E_OPNOTSUPP;
-    }
-    handle_acquire_obj(KOBJ_SPOOR, slot->obj);
-    handle_fd_count(KOBJ_SPOOR, slot->obj);
-    *out        = (struct Spoor *)slot->obj;
-    *rights_out = slot->rights;
-    spin_unlock(&t->lock);
-    return 0;
-}
-
-// An endowment no table took: a descriptor's close, then its reference.
-void handle_endow_drop(struct Proc *p, struct Spoor *c) {
-    (void)handle_fd_drop(p->handles, KOBJ_SPOOR, c, /*heard=*/false);
-    spoor_clunk(c);
 }
 
 void handle_snapshot_spoor(struct Handle *out, struct Spoor *sp) {
@@ -1526,8 +1484,8 @@ int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
 
     int copied = 0;
 
-    // Lock order: SOURCE then DESTINATION. No cycle is possible because this is
-    // the only two-table operation in the tree, and because `dst` is a Proc
+    // Lock order: SOURCE then DESTINATION. No cycle is possible because this and
+    // handle_table_endow are the only two-table operations, and because `dst` is a Proc
     // rfork_internal has allocated but not yet linked into its parent's
     // children list -- nothing else can reach it to take its lock at all. The
     // destination lock is therefore uncontended by construction; it is taken
@@ -1592,6 +1550,46 @@ int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
     spin_unlock(&st->lock);
 
     return copied;
+}
+
+// The number below i that gives the child the same file, or -1. Under st's lock.
+static hidx_t endowed_before(const struct HandleTable *st, const struct handle_endowment *e,
+                             u32 i) {
+    for (u32 j = 0; j < i; j++)
+        if (st->slots[e->fds[j]].obj == st->slots[e->fds[i]].obj) return (hidx_t)j;
+    return -1;
+}
+
+// Locks as in the copy above. One hold covers the asking and the installing, so what
+// was judged is what the child gets.
+int handle_table_endow(struct Proc *child, const struct handle_endowment *e) {
+    struct HandleTable *dt = proc_handles_or_extinct(child);
+    struct HandleTable *st = proc_handles_or_extinct(e->from);
+    if (dt == st) extinction("handle_table_endow: a table cannot endow itself");
+
+    int rc   = 0;
+    u32 held = 0;
+    table_lock(st);
+    table_lock(dt);
+    for (u32 i = 0; i < e->n && rc == 0; i++) {
+        const struct Handle *s = handle_slot_locked(st, (hidx_t)e->fds[i]);
+        if (!s || s->kind != KOBJ_SPOOR) rc = -1;
+        else if (!handle_slot_may_alias(s)) rc = -T_E_OPNOTSUPP;
+        else if (endowed_before(st, e, i) < 0) held += obj_held_pages(s->kind, s->obj);
+    }
+    if (rc == 0 && held > e->limit) rc = -T_E_NOMEM;
+    for (u32 i = 0; i < e->n && rc == 0; i++) {
+        const struct Handle *s = &st->slots[e->fds[i]];
+        if (dt->slots[i].magic != 0)
+            extinction("handle_table_endow: the child has files already");
+        handle_acquire_obj(s->kind, s->obj);
+        handle_fill_locked(dt, (hidx_t)i, s->kind, s->rights, s->obj, /*cloexec=*/false,
+                           obj_held_pages(s->kind, s->obj) ? endowed_before(st, e, i) : -1);
+    }
+    if (rc == 0) dt->held_pages += held;
+    spin_unlock(&dt->lock);
+    spin_unlock(&st->lock);
+    return rc;
 }
 
 // #151: the shared body of handle_dup (rights-reducing, first free slot, flag

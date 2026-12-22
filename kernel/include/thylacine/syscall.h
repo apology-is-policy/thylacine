@@ -4743,7 +4743,6 @@ int sys_spawn_full_argv_identity_for_proc(struct Proc *p,
 int sys_spawn_full_argv_validate_req(const struct sys_spawn_args *req);
 int sys_spawn_full_for_proc(struct Proc *p, const char *name, size_t name_len,
                             const u32 *fds, u32 fd_count, caps_t cap_mask);
-void sys_spawn_unbump_fds(struct Proc *p, struct Spoor *const *bumped, u32 n);
 int sys_spawn_with_caps_for_proc(struct Proc *p, const char *name, size_t name_len,
                                  caps_t cap_mask);
 int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name, size_t name_len,

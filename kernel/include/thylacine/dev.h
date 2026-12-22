@@ -155,8 +155,9 @@ struct Dev {
     // dev_register enforces it.
     bool         may_back_mapping;
 
-    // whole_messages -- a write to this Dev's files is one message and a read
-    // returns bytes of one message, so the call's length is part of its meaning.
+    // whole_messages -- not 0: a write to this Dev's files is one message and a read
+    // returns bytes of one message, so the call's length is part of its meaning. The
+    // value is the largest message in bytes: a longer read is staged as one of that size.
     // The syscall layer may shorten a byte stream's call when no kernel buffer is
     // to be had, because the caller loops; here that would send half a message, or
     // answer a short read the caller takes for a message's end. Such a call fails
@@ -164,7 +165,7 @@ struct Dev {
     // dev_register refuses this beside `seekable`; pread and pwrite rest on that.
     // The largest message must be under SYS_RW_MAX, to which a longer write is
     // clamped before the Dev sees it: it then refuses that write too.
-    bool         whole_messages;
+    u32          whole_messages;
 
     // devno_per_walker -- this Dev's walk stamps a devno that depends on WHO is
     // walking rather than on the instance walked (devenv: the calling Proc's

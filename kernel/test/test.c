@@ -363,6 +363,34 @@ u32 test_kthreads_end(void) {
     return off;
 }
 
+static struct Thread *g_beside;
+static volatile bool  g_beside_ran, g_beside_exited;
+
+static void test_beside_entry(void) {
+    __atomic_store_n(&g_beside_ran, true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_beside_exited);
+}
+
+bool test_beside_start(void) {
+    if (g_beside) return false;
+    g_beside_ran = g_beside_exited = false;
+    g_beside = test_kthread_create(test_beside_entry);
+    if (!g_beside) return false;
+    g_beside->cpu_pinned = true;
+    ready_on(smp_cpu_idx_self(), g_beside);
+    return true;
+}
+
+bool test_beside_ran(void) {
+    return __atomic_load_n(&g_beside_ran, __ATOMIC_ACQUIRE);
+}
+
+bool test_beside_end(void) {
+    struct Thread *t = g_beside;
+    g_beside = NULL;
+    return t && test_kthread_join_free(t, &g_beside_exited);
+}
+
 // Every slot ever started, for the runner's sweep. Static storage (test.h).
 #define TEST_DYING_SLOTS 64u
 static struct test_dying *g_dying_slots[TEST_DYING_SLOTS];
@@ -2727,7 +2755,7 @@ struct test_case g_tests[] = {
     { "devdev.renderer_gate",          test_devdev_renderer_gate,          false, NULL },
     { "devdev.drain_opath_clone_no_disarm", test_devdev_drain_opath_clone_no_disarm, false, NULL },
     { "devdev.drain_walk_off_opened_dev_no_disarm", test_devdev_drain_walk_off_opened_dev_no_disarm, false, NULL },
-    { "devdev.spawn_unbump_runs_close", test_devdev_spawn_unbump_runs_close, false, NULL },
+    { "devdev.unborn_child_runs_close", test_devdev_unborn_child_runs_close, false, NULL },
     { "devdev.consctl_renderer_mint",  test_devdev_consctl_renderer_mint,  false, NULL },
     { "devdev.winsize_leaf",           test_devdev_winsize_leaf,           false, NULL },
     { "devdev.fd_devclass",            test_devdev_fd_devclass,            false, NULL },
@@ -4143,6 +4171,7 @@ struct test_case g_tests[] = {
     { "hypha.poll_states",                                   test_hypha_poll_states,                             false, NULL },
     { "hypha.close_delivers_what_was_sent",                  test_hypha_close_delivers_what_was_sent,            false, NULL },
     { "hypha.create_unwinds",                                test_hypha_create_unwinds,                          false, NULL },
+    { "hypha.queues_come_out_of_the_pool",                   test_hypha_queues_come_out_of_the_pool,             false, NULL },
     { "hypha.last_descriptor_ends_it",                       test_hypha_last_descriptor_ends_it,                 false, NULL },
     { "hypha.held_pages",                                    test_hypha_held_pages,                              false, NULL },
     { "hypha.whole_messages_is_opt_in",                      test_hypha_whole_messages_is_opt_in,                false, NULL },
@@ -4157,13 +4186,17 @@ struct test_case g_tests[] = {
     { "sys_hypha.installs_two_ends",                         test_sys_hypha_installs_two_ends,                   false, NULL },
     { "sys_hypha.refusals_publish_nothing",                  test_sys_hypha_refusals_publish_nothing,            false, NULL },
     { "sys_hypha.held_memory_is_limited",                    test_sys_hypha_held_memory_is_limited,              false, NULL },
+    { "sys_hypha.a_full_pool",                               test_sys_hypha_a_full_pool,                         false, NULL },
     { "sys_hypha.held_once_for_each_file",                   test_sys_hypha_held_once_for_each_file,             false, NULL },
     { "sys_hypha.held_by_every_install",                     test_sys_hypha_held_by_every_install,               false, NULL },
     { "sys_hypha.held_until_released",                       test_sys_hypha_held_until_released,                 false, NULL },
     { "sys_hypha.held_ends_with_the_last_handle",            test_sys_hypha_held_ends_with_the_last_handle,      false, NULL },
     { "sys_hypha.held_by_a_child",                           test_sys_hypha_held_by_a_child,                     false, NULL },
+    { "sys_hypha.no_file_is_on_its_way",                     test_sys_hypha_no_file_is_on_its_way,               false, NULL },
     { "sys_hypha.calls_are_never_shortened",                 test_sys_hypha_calls_are_never_shortened,           false, NULL },
     { "sys_hypha.vectored_call_is_one_transfer",             test_sys_hypha_vectored_call_is_one_transfer,       false, NULL },
+    { "sys_hypha.a_read_holds_one_message",                  test_sys_hypha_a_read_holds_one_message,            false, NULL },
+    { "sys_hypha.long_vectored_call_ends",                   test_sys_hypha_long_vectored_call_ends,             false, NULL },
     { "waterhole.bytes_at_offsets",                           test_waterhole_bytes_at_offsets,                   false, NULL },
     { "waterhole.size_is_set_once",                           test_waterhole_size_is_set_once,                   false, NULL },
     { "waterhole.refusals_publish_nothing",                   test_waterhole_refusals_publish_nothing,           false, NULL },
@@ -4175,6 +4208,7 @@ struct test_case g_tests[] = {
     { "waterhole.map_outlives_the_handle",                    test_waterhole_map_outlives_the_handle,            false, NULL },
     { "waterhole.map_unwinds",                                test_waterhole_map_unwinds,                        false, NULL },
     { "waterhole.map_limit",                                  test_waterhole_map_limit,                          false, NULL },
+    { "waterhole.map_within_the_budget",                      test_waterhole_map_within_the_budget,              false, NULL },
     { "waterhole.fork_refused_while_mapped",                  test_waterhole_fork_refused_while_mapped,          false, NULL },
     { "waterhole.two_spaces_one_memory",                      test_waterhole_two_spaces_one_memory,              false, NULL },
     { "mycelium.a_file_crosses",                              test_mycelium_a_file_crosses,                      false, NULL },
@@ -4189,6 +4223,8 @@ struct test_case g_tests[] = {
     { "mycelium.ends_with_the_makers_handle",                 test_mycelium_ends_with_the_makers_handle,         false, NULL },
     { "mycelium.ends_with_the_receiving_end",                 test_mycelium_ends_with_the_receiving_end,         false, NULL },
     { "mycelium.loops_end",                                   test_mycelium_loops_end,                           false, NULL },
+    { "mycelium.release_gives_way",                          test_mycelium_release_gives_way,                    false, NULL },
+    { "mycelium.an_end_on_itself",                           test_mycelium_an_end_on_itself,                     false, NULL },
     { "mycelium.long_chain",                                  test_mycelium_long_chain,                          false, NULL },
     { "mycelium.exit_ends_offers_before_it_is_seen",          test_mycelium_exit_ends_offers_before_it_is_seen,  false, NULL },
     { "mycelium.one_winner",                                  test_mycelium_one_winner,                          false, NULL },
@@ -4386,6 +4422,7 @@ struct test_case g_tests[] = {
     { "spawn_root.no_path_resolves",           test_spawn_root_no_path_resolves,           false, NULL },
     { "spawn_root.no_code",                    test_spawn_root_no_code,                    false, NULL },
     { "spawn_root.the_tail",                   test_spawn_root_the_tail,                   false, NULL },
+    { "spawn_root.an_open_directory",          test_spawn_root_an_open_directory,          false, NULL },
     { "spawn_root.a_service_file_stays",       test_spawn_root_a_service_file_stays,       false, NULL },
     { "userspace.stratumd_stub_round_trip",            test_stratumd_stub_round_trip,                      false, NULL },
     { "userspace.stratumd_stub_fs_round_trip",         test_stratumd_stub_fs_round_trip,                   false, NULL },

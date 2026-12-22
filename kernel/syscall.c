@@ -1582,12 +1582,16 @@ static s64 sys_pipe_handler(u64 *out_rd, u64 *out_wr) {
 // SYS_HYPHA — a message channel between two open files (ARCH 18.6).
 // =============================================================================
 //
-// sys_pipe_reserve's discipline: both numbers are reserved before the hypha is
-// made and before either end is installed, so every failure publishes nothing.
+// sys_pipe_reserve's discipline: both numbers and both queues are reserved before
+// the hypha is made and before either end is installed, so every failure publishes
+// nothing and a refused call allocates nothing.
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]) {
     if (!p || !out)                                  return -1;
     if (flags & ~(u64)SYS_HANDLE_CLOSE_ON_EXEC)      return -T_E_INVAL;
+    u32 pages;
+    int rc = hypha_queue_pages(queue_bytes, &pages);
+    if (rc < 0)                                      return rc;
 
     hidx_t a = handle_reserve(p, 0);
     if (a < 0)                                       return a;
@@ -1596,28 +1600,29 @@ s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]
         handle_unreserve(p, a);
         return b;
     }
-    struct Spoor *end[2];
-    int rc = hypha_create(queue_bytes, &end[0], &end[1]);
-    if (rc < 0) {
-        handle_unreserve(p, b);
-        handle_unreserve(p, a);
-        return rc;
-    }
-
     // Refused when the Proc may not hold both queues (proc_held_limit).
-    rights_t r = RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER;
-    const struct handle_file f[2] = { { a, r, end[0] }, { b, r, end[1] } };
-    rc = handle_install_reserved_files(p, f, 2, (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0, 0);
-    if (rc < 0) {
-        handle_unreserve(p, b);
-        handle_unreserve(p, a);
-        spoor_clunk(end[0]);
-        spoor_clunk(end[1]);
-        return rc;
+    rc = handle_held_reserve(p, 2 * pages);
+    if (rc == 0) {
+        struct Spoor *end[2];
+        rc = hypha_create(queue_bytes, proc_resource_exempt(p), &end[0], &end[1]);
+        if (rc == 0) {
+            rights_t r = RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER;
+            const struct handle_file f[2] = { { a, r, end[0] }, { b, r, end[1] } };
+            rc = handle_install_reserved_files(
+                p, f, 2, (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0, 2 * pages);
+            if (rc == 0) {
+                out[0] = a;
+                out[1] = b;
+                return 0;
+            }
+            spoor_clunk(end[0]);
+            spoor_clunk(end[1]);
+        }
+        handle_held_unreserve(p, 2 * pages);
     }
-    out[0] = a;
-    out[1] = b;
-    return 0;
+    handle_unreserve(p, b);
+    handle_unreserve(p, a);
+    return rc;
 }
 
 // =============================================================================
@@ -1889,14 +1894,13 @@ static struct Spoor *sys_lookup_rw_handle(struct Proc *p, hidx_t h,
     return (struct Spoor *)hh.obj;                   // ref TRANSFERRED to caller
 }
 
-// The file of a call about to be shortened to the stack tier for want of a
+// The file of a write about to be shortened to the stack tier for want of a
 // kernel buffer. A file that keeps whole messages refuses: -T_E_NOMEM, nothing
 // moved (dev.h whole_messages). The caller goes on with the Spoor returned here
 // and not with `h`, which a peer thread may have pointed at another file since.
 // Ref-held, as sys_lookup_rw_handle's; NULL with the answer in *err.
-static struct Spoor *sys_pin_shortened(struct Proc *p, hidx_t h, rights_t need,
-                                       s64 *err) {
-    struct Spoor *c = sys_lookup_rw_handle(p, h, need);
+static struct Spoor *sys_pin_shortened(struct Proc *p, hidx_t h, s64 *err) {
+    struct Spoor *c = sys_lookup_rw_handle(p, h, RIGHT_WRITE);
     if (!c) { *err = -T_E_BADF; return NULL; }
     if (c->dev && c->dev->whole_messages) {
         spoor_clunk(c);
@@ -2122,7 +2126,7 @@ static s64 sys_write_staged(struct Proc *p, hidx_t h, struct Spoor *via,
                 if (via->dev && via->dev->whole_messages) return -T_E_NOMEM;
             } else {
                 s64 err;
-                via = pinned = sys_pin_shortened(p, h, RIGHT_WRITE, &err);
+                via = pinned = sys_pin_shortened(p, h, &err);
                 if (!pinned) return err;
             }
             len = SYS_RW_STACK;
@@ -2247,13 +2251,19 @@ static s64 sys_read_handler(u64 hraw, u64 buf_va, u64 len) {
     void *heap_scratch = NULL;
     struct Spoor *pinned = NULL;
     if (len > SYS_RW_STACK) {
+        pinned = sys_lookup_rw_handle(p, sys_hidx_arg(hraw), RIGHT_READ);
+        if (!pinned) return -T_E_BADF;
+        // The buffer is the caller's budget for as long as the read waits: of a file
+        // of messages it is no larger than one of them can be.
+        u32 message = pinned->dev ? pinned->dev->whole_messages : 0;
+        if (message && len > message) len = message;
         heap_scratch = sys_bounce_take(p, len);
         if (heap_scratch) {
             scratch = heap_scratch;
+        } else if (message) {
+            spoor_clunk(pinned);
+            return -T_E_NOMEM;
         } else {
-            s64 err;
-            pinned = sys_pin_shortened(p, sys_hidx_arg(hraw), RIGHT_READ, &err);
-            if (!pinned) return err;
             len = SYS_RW_STACK;
         }
     }
@@ -10044,54 +10054,17 @@ static void sys_spawn_thunk(void *arg) {
     userland_enter(entry, sp);
 }
 
-// R15 F231 close: helper used by both spawn-with-fds and spawn-full to
-// look up each fd, verify KOBJ_SPOOR, bump spoor_ref, and CAPTURE the
-// parent slot's rights for the child-side install. Returns 0 on
-// success with bumped[] + bumped_rights[] populated (bumped_count = fd_count);
-// on any failure returns -1, -T_E_OPNOTSUPP (a /srv file, which has one holder:
-// handle_endow_spoor) or -T_E_NOMEM, with all in-flight bumps dropped.
-//
-// -T_E_NOMEM: a child of that identity and page budget may not hold the files'
-// memory (proc_held_limit). It is asked here because past the rfork a refusal
-// would be a pid and an exit status.
-//
-// Note: bumped[] and bumped_rights[] are caller-allocated arrays of
-// SYS_SPAWN_MAX_FDS entries each.
-
-// The ONE way a spawn drops the fd refs it bumped but never handed to a child
-// (every failure unwind -- here and in the spawn handlers). spoor_clunk, never
-// spoor_unref: a sibling thread may close the fd while the spawn is in flight,
-// making this drop the LAST ref, and the Dev's close hook (the console drain's
-// disarm, a pipe's EOF, a SrvConn teardown, a 9P fid clunk) must run then
-// (shed audit r4 F1; aux's H6).
-VISIBLE_IF_KERNEL_TESTS
-void sys_spawn_unbump_fds(struct Proc *p, struct Spoor *const *bumped, u32 n) {
-    for (u32 j = 0; j < n; j++) handle_endow_drop(p, bumped[j]);
-}
-
-static int sys_bump_inherit_fds(struct Proc *p, const u32 *fds, u32 fd_count,
-                                u32 child_principal, u32 child_budget,
-                                struct Spoor *bumped[SYS_SPAWN_MAX_FDS],
-                                rights_t bumped_rights[SYS_SPAWN_MAX_FDS]) {
-    u32 bumped_count = 0;
-    for (u32 i = 0; i < fd_count; i++) {
-        // The child's long-lived reference, which counts as a descriptor until
-        // its table holds the file: the parent's close is not the last, however
-        // soon it comes (ARCH 9.6.11). The thunk or an unwind gives it back.
-        int rc = handle_endow_spoor(p, (hidx_t)fds[i], &bumped[bumped_count],
-                                    &bumped_rights[bumped_count]);
-        if (rc < 0) {
-            sys_spawn_unbump_fds(p, bumped, bumped_count);
-            return rc;
-        }
-        bumped_count++;
-    }
-    if (handle_files_pages(bumped, bumped_count) >
-        proc_held_limit_for(child_principal, child_budget)) {
-        sys_spawn_unbump_fds(p, bumped, bumped_count);
-        return -T_E_NOMEM;
-    }
-    return 0;
+// The files that spawner p gives a child of that identity and page budget. They go into
+// the child's table in rfork, before anybody can reach the child (handle_table_endow), so
+// every refusal is this call's answer: past the rfork it would be a pid and an exit
+// status. The program is looked up first, because that can wait on a server of the
+// caller's own: from the first look at a file to its slot in the child, nothing waits.
+static struct handle_endowment spawn_files(struct Proc *p, const u32 *fds, u32 fd_count,
+                                           u32 child_principal, u32 child_budget) {
+    return (struct handle_endowment){
+        .from = p, .fds = fds, .n = fd_count,
+        .limit = proc_held_limit_for(child_principal, child_budget),
+    };
 }
 
 // exec_resolve_from_namespace (#58 / REVENANT R-4) -- resolve the program `name`
@@ -10277,25 +10250,12 @@ static s64 sys_spawn_handler(u64 name_va, u64 name_len_raw) {
 // at slots 0..fd_count-1 BEFORE exec_setup. The parent retains its own
 // holds; this is "give the child its own ref," not "transfer."
 //
-// Lifetime: for each inherited fd, the handler takes an additional
-// spoor_ref. Those bumped refs are owned by the spawn_args struct
-// until the child thunk consumes them via handle_alloc. On rfork
-// failure (or before rfork on validation failure), the handler drops
-// all bumped refs.
+// The child's slots exist before the child runs (spawn_files). Their rights are the
+// parent's, never more, so I-6 holds across the spawn.
 
 struct spawn_with_fds_args {
     struct Spoor  *exe;        // REVENANT R-4: pinned executable; thunk clunks it
     size_t         exe_size;
-    u32            fd_count;
-    struct Spoor  *spoors[SYS_SPAWN_MAX_FDS];
-    // R15 F231 close: capture parent's slot rights at spawn time so
-    // the child's handle_alloc preserves I-6 (rights monotonically
-    // reduce on transfer). Without this capture, the child's handle
-    // would get hardcoded RIGHT_READ|WRITE|TRANSFER regardless of the
-    // parent's actual rights — a privilege elevation across the spawn
-    // boundary that violates spec/handles.tla's RforkWithCaps
-    // monotonicity expectation as extended for fd inheritance.
-    rights_t       rights[SYS_SPAWN_MAX_FDS];
     // P5-corvus-srv-impl-b3a: SPAWN_PERM_* bits the spawn thunk applies
     // to the child Proc BEFORE exec_setup, atomically inside the new
     // Proc's first thread context. 0 for SYS_SPAWN_WITH_FDS / SYS_SPAWN_FULL;
@@ -10315,15 +10275,8 @@ static void sys_spawn_with_fds_thunk(void *arg) {
     struct spawn_with_fds_args *sa = (struct spawn_with_fds_args *)arg;
     struct Spoor *exe  = sa->exe;
     size_t  exe_size   = sa->exe_size;
-    u32     fd_count   = sa->fd_count;
     u32     perm_flags = sa->perm_flags;
     bool    exe_pheno_linux = sa->exe_pheno_linux;   // Design D: copy before kfree
-    struct Spoor *spoors_local[SYS_SPAWN_MAX_FDS];
-    rights_t      rights_local[SYS_SPAWN_MAX_FDS];
-    for (u32 i = 0; i < fd_count; i++) {
-        spoors_local[i] = sa->spoors[i];
-        rights_local[i] = sa->rights[i];
-    }
     kfree(sa);
 
     struct Thread *t = current_thread();
@@ -10345,34 +10298,6 @@ static void sys_spawn_with_fds_thunk(void *arg) {
     // parent's clone.
     p->phenotype = phenotype_decide(exe_pheno_linux, territory_root_pheno(p->territory));
 
-    // Install each Spoor in the child's handle table at the lowest
-    // free slot. Post-rfork, the table is empty, so the first install
-    // is fd 0, then 1, then 2, etc. handle_alloc consumes the spoor_ref
-    // we bumped on the parent's side, and its slot takes over from the
-    // endowment's count; if it fails partway, the child's
-    // proc_free → handle_table_free will release the installed handles,
-    // and the un-installed spoors close as the descriptors they count as.
-    //
-    // R15 F231 close: rights are inherited from the parent's slot, NOT
-    // hardcoded. This preserves I-6 (rights monotonically reduce on
-    // transfer): the child can never have rights the parent didn't
-    // hold for the same Spoor.
-    u32 installed = 0;
-    for (u32 i = 0; i < fd_count; i++) {
-        hidx_t fd = handle_alloc(p, KOBJ_SPOOR, rights_local[i],
-                                 spoors_local[i]);
-        if (fd != (hidx_t)i) {
-            // Drop refs on the un-installed remainder; the installed
-            // prefix gets cleaned up by proc_free.
-            sys_spawn_unbump_fds(p, &spoors_local[i], fd_count - i);
-            spoor_clunk(exe);
-            exits("fail-fd-install");
-        }
-        (void)spoor_fd_drop(spoors_local[i]);   // the slot counts now
-        installed++;
-    }
-    (void)installed;
-
     u64 entry = 0, sp = 0;
     // #359/#360: preemptible fresh-thread exec; the c->lock holds are covered
     // by the spinlock preempt count (spinlock.h). See sys_spawn_thunk.
@@ -10381,7 +10306,6 @@ static void sys_spawn_with_fds_thunk(void *arg) {
                                    NULL, 0, 0, &entry, &sp);
     spoor_clunk(exe);
     if (rc != 0) {
-        // Installed handles cleaned by proc_free.
         exits("fail-exec");
     }
 
@@ -10404,15 +10328,6 @@ int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name, size_t name_le
     if (fd_count > SYS_SPAWN_MAX_FDS)                   return -1;
     if (fd_count > 0 && !fds)                           return -1;
 
-    // Look up each fd, bump its spoor_ref, and capture the parent
-    // slot's rights for the child-side install (R15 F231 close).
-    struct Spoor *bumped[SYS_SPAWN_MAX_FDS];
-    rights_t      bumped_rights[SYS_SPAWN_MAX_FDS];
-    int fd_rc = sys_bump_inherit_fds(p, fds, fd_count, p->principal_id, p->page_budget,
-                                     bumped, bumped_rights);
-    if (fd_rc != 0)
-        return fd_rc;
-
     // #58 / REVENANT R-4: resolve + PIN the executable (was the whole-binary slurp).
     size_t exe_size = 0;
     // Design D (VIVARIUM 13.10.6): every spawn variant resolves through the
@@ -10423,32 +10338,24 @@ int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name, size_t name_le
     bool exe_pheno_linux = false;
     struct Spoor *exe = exec_resolve_from_namespace_ex(p, name, name_len, &exe_size,
                                                        &exe_pheno_linux, NULL);
-    if (!exe) {
-        sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -1;
-    }
+    if (!exe)                                          return -1;
 
     struct spawn_with_fds_args *sa = kmalloc(sizeof(*sa), KP_ZERO);
     if (!sa) {
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
         return -1;
     }
     sa->exe      = exe;
     sa->exe_size = exe_size;
     sa->exe_pheno_linux = exe_pheno_linux;
-    sa->fd_count  = fd_count;
-    for (u32 i = 0; i < fd_count; i++) {
-        sa->spoors[i] = bumped[i];
-        sa->rights[i] = bumped_rights[i];
-    }
 
-    int pid = rfork(RFPROC, sys_spawn_with_fds_thunk, sa);
+    const struct handle_endowment files =
+        spawn_files(p, fds, fd_count, p->principal_id, p->page_budget);
+    int pid = rfork_spawn_under(RFPROC, sys_spawn_with_fds_thunk, sa, CAP_NONE, false, NULL,
+                                &files);
     if (pid < 0) {
         kfree(sa);
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -1;
     }
     return pid;
 }
@@ -10567,15 +10474,6 @@ static int sys_spawn_full_with_perms_for_proc(struct Proc *p,
     // caller that bypasses the wrappers still fails closed on garbage bits.
     if (perm_flags & ~SPAWN_PERM_ALL)                   return -1;
 
-    // Look up each fd, bump its spoor_ref, and capture the parent
-    // slot's rights for the child-side install (R15 F231 close).
-    struct Spoor *bumped[SYS_SPAWN_MAX_FDS];
-    rights_t      bumped_rights[SYS_SPAWN_MAX_FDS];
-    int fd_rc = sys_bump_inherit_fds(p, fds, fd_count, p->principal_id, p->page_budget,
-                                     bumped, bumped_rights);
-    if (fd_rc != 0)
-        return fd_rc;
-
     // #58 / REVENANT R-4: resolve + PIN the executable (was the whole-binary slurp).
     size_t exe_size = 0;
     // Design D (VIVARIUM 13.10.6): every spawn variant resolves through the
@@ -10586,33 +10484,25 @@ static int sys_spawn_full_with_perms_for_proc(struct Proc *p,
     bool exe_pheno_linux = false;
     struct Spoor *exe = exec_resolve_from_namespace_ex(p, name, name_len, &exe_size,
                                                        &exe_pheno_linux, NULL);
-    if (!exe) {
-        sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -1;
-    }
+    if (!exe)                                          return -1;
 
     struct spawn_with_fds_args *sa = kmalloc(sizeof(*sa), KP_ZERO);
     if (!sa) {
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
         return -1;
     }
     sa->exe        = exe;
     sa->exe_size   = exe_size;
     sa->exe_pheno_linux = exe_pheno_linux;
-    sa->fd_count   = fd_count;
     sa->perm_flags = perm_flags;
-    for (u32 i = 0; i < fd_count; i++) {
-        sa->spoors[i] = bumped[i];
-        sa->rights[i] = bumped_rights[i];
-    }
 
-    int pid = rfork_with_caps(RFPROC, sys_spawn_with_fds_thunk, sa, cap_mask);
+    const struct handle_endowment files =
+        spawn_files(p, fds, fd_count, p->principal_id, p->page_budget);
+    int pid = rfork_spawn_under(RFPROC, sys_spawn_with_fds_thunk, sa, cap_mask, false, NULL,
+                                &files);
     if (pid < 0) {
         kfree(sa);
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -1;
     }
     return pid;
 }
@@ -11009,11 +10899,6 @@ static void spawn_allowance_copy(struct spawn_allowance *dst,
 struct spawn_full_argv_args {
     struct Spoor  *exe;        // REVENANT R-4: pinned executable; thunk clunks it
     size_t         exe_size;
-    u32            fd_count;
-    struct Spoor  *spoors[SYS_SPAWN_MAX_FDS];
-    // R15 F231: rights captured at spawn time so the child's install
-    // preserves I-6 (rights monotonically reduce on transfer).
-    rights_t       rights[SYS_SPAWN_MAX_FDS];
     u32            perm_flags;
     // argv ownership — kmalloc'd kernel buffer; the thunk passes it to
     // exec_setup_with_argv, then kfree's at the END (only after the
@@ -11102,7 +10987,6 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     struct spawn_full_argv_args *sa = (struct spawn_full_argv_args *)arg;
     struct Spoor *exe     = sa->exe;
     size_t  exe_size      = sa->exe_size;
-    u32     fd_count      = sa->fd_count;
     u32     perm_flags    = sa->perm_flags;
     char   *argv_data     = sa->argv_data;
     u32     argv_data_len = sa->argv_data_len;
@@ -11120,12 +11004,6 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     char    name[SYS_SPAWN_NAME_MAX + 1];
     for (u32 i = 0; i < name_len; i++) name[i] = sa->name[i];
     name[name_len] = '\0';
-    struct Spoor *spoors_local[SYS_SPAWN_MAX_FDS];
-    rights_t      rights_local[SYS_SPAWN_MAX_FDS];
-    for (u32 i = 0; i < fd_count; i++) {
-        spoors_local[i] = sa->spoors[i];
-        rights_local[i] = sa->rights[i];
-    }
 
     struct Thread *t = current_thread();
     if (!t) extinction("sys_spawn_full_argv_thunk: no current_thread");
@@ -11153,7 +11031,6 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     }
     kfree(sa);
     if (!cwd_ok) {
-        sys_spawn_unbump_fds(p, spoors_local, fd_count);
         spoor_clunk(exe);
         kfree(argv_data);
         exits("fail-cwd");
@@ -11253,32 +11130,11 @@ static void sys_spawn_full_argv_thunk(void *arg) {
                                   allowance.irq, allowance.irq_count,
                                   allowance.dma_max,
                                   allowance.pci, allowance.pci_count) != 0) {
-            // audit F2: no inherited fd is installed yet (the install loop is
-            // below), so the bumped spoor refs in spoors_local[] would leak --
-            // close all of them, mirroring the fail-fd-install arm's close of
-            // its un-installed range.
-            sys_spawn_unbump_fds(p, spoors_local, fd_count);
             spoor_clunk(exe);
             kfree(argv_data);
             exits("fail-allowance");
         }
     }
-
-    // Install inherited fds (same pattern as sys_spawn_with_fds_thunk).
-    u32 installed = 0;
-    for (u32 i = 0; i < fd_count; i++) {
-        hidx_t fd = handle_alloc(p, KOBJ_SPOOR, rights_local[i],
-                                 spoors_local[i]);
-        if (fd != (hidx_t)i) {
-            sys_spawn_unbump_fds(p, &spoors_local[i], fd_count - i);
-            spoor_clunk(exe);
-            kfree(argv_data);
-            exits("fail-fd-install");
-        }
-        (void)spoor_fd_drop(spoors_local[i]);   // the slot counts now
-        installed++;
-    }
-    (void)installed;
 
     u64 entry = 0, sp = 0;
     // #359/#360: preemptible fresh-thread exec; the c->lock holds are covered
@@ -11348,15 +11204,6 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         if (nuls != argc)                              return -1;
     }
 
-    // Bump fds (same pattern as sys_spawn_with_fds_for_proc).
-    struct Spoor *bumped[SYS_SPAWN_MAX_FDS];
-    rights_t      bumped_rights[SYS_SPAWN_MAX_FDS];
-    int fd_rc = sys_bump_inherit_fds(p, fds, fd_count,
-                                     id && id->set ? id->principal_id : p->principal_id,
-                                     eff_budget, bumped, bumped_rights);
-    if (fd_rc != 0)
-        return fd_rc;
-
     // #58 / REVENANT R-4: resolve + PIN the executable (was the whole-binary slurp).
     // section 13: also learn whether resolving `name` crossed an MPHENO_LINUX
     // mount -- the /viv/bin subtree phenotype channel (seeded, since Design D,
@@ -11383,17 +11230,13 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         exe = exec_resolve_from_namespace_ex(p, name, name_len,
                                              &exe_size, &exe_pheno_linux, &exe_err);
     }
-    if (!exe) {
-        sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -exe_err;
-    }
+    if (!exe)                                          return -exe_err;
 
     // Past the rfork a load's failure is a pid and an exit status, and this call has no
     // way left to say what the file is.
     int image_rc = exec_image_check(exe, exe_size);
     if (image_rc != 0) {
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
         return image_rc;
     }
 
@@ -11405,7 +11248,6 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         argv_data_copy = kmalloc(argv_data_len, 0);
         if (!argv_data_copy) {
             spoor_clunk(exe);
-            sys_spawn_unbump_fds(p, bumped, fd_count);
             return -1;
         }
         for (u32 i = 0; i < argv_data_len; i++) argv_data_copy[i] = argv_data[i];
@@ -11415,12 +11257,10 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     if (!sa) {
         if (argv_data_copy) kfree(argv_data_copy);
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
         return -1;
     }
     sa->exe           = exe;
     sa->exe_size      = exe_size;
-    sa->fd_count      = fd_count;
     sa->perm_flags    = perm_flags;
     sa->argv_data     = argv_data_copy;
     sa->argv_data_len = argv_data_len;
@@ -11460,22 +11300,20 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     sa->root_set = root_set;
     sa->root     = root;
     if (root) spoor_ref(root);
-    for (u32 i = 0; i < fd_count; i++) {
-        sa->spoors[i] = bumped[i];
-        sa->rights[i] = bumped_rights[i];
-    }
 
     // A named environment: the child is born with none (RFCENVG), never with a
     // copy of the spawner's, and the thunk adopts `env` as its group.
     unsigned rf = RFPROC | (env ? (unsigned)RFCENVG : 0u);
-    int pid = rfork_spawn_under(rf, sys_spawn_full_argv_thunk, sa, cap_mask, held, account);
+    const struct handle_endowment files = spawn_files(
+        p, fds, fd_count, id && id->set ? id->principal_id : p->principal_id, eff_budget);
+    int pid = rfork_spawn_under(rf, sys_spawn_full_argv_thunk, sa, cap_mask, held, account,
+                                &files);
     if (pid < 0) {
         if (root) spoor_clunk(root);
         kfree(sa);
         if (argv_data_copy) kfree(argv_data_copy);
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -1;
+        return pid;
     }
     // 5f: the held spawn's synchronous return -- back only once the child has
     // loaded its image and parked before its first instruction (or died, or
@@ -12122,9 +11960,17 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
     struct Spoor *root = NULL;
     s64 rc = 0;
     if (root_set && !(root_ext.root_flags & SPAWN_ROOT_NONE)) {
-        root = sys_lookup_spoor(p, sys_hidx_arg(root_ext.root_fd), RIGHT_READ);
-        if (!root)                             rc = -(s64)T_E_BADF;
-        else if (!(root->qid.type & QTDIR))    rc = -(s64)T_E_NOTDIR;
+        struct Spoor *dir = sys_lookup_spoor(p, sys_hidx_arg(root_ext.root_fd), RIGHT_READ);
+        if (!dir)                              rc = -(s64)T_E_BADF;
+        else {
+            // The child walks from its root, and a 9P server lets nobody walk from an
+            // open file: the root is the same directory, not opened.
+            int why = 0;
+            root = stalk_err(p, dir, ".", 1, STALK_WALK, 0, &why);
+            if (!root)                             rc = -(s64)why;
+            else if (!(root->qid.type & QTDIR))    rc = -(s64)T_E_NOTDIR;
+            spoor_clunk(dir);
+        }
     }
     if (rc == 0) rc = (s64)sys_spawn_full_argv_env_for_proc(
         p, name, (size_t)req.name_len,
@@ -15405,9 +15251,13 @@ static u64 viv_iov_move(struct viv_iov_place *at, u8 *kbuf, u64 n, bool gather,
 // non-zero.
 //
 // A total past the staging buffer takes further rounds, each only after a full
-// one: a write blocks until all is sent, as Linux's does. A read goes round again
+// one: a write goes on until all is sent, as Linux's does. A read goes round again
 // only on a seekable file, where it cannot wait for a peer with bytes in hand.
+// Entries may overlap, so the total says nothing of the memory behind it, and a
+// syscall is not preempted: the call has a limit of its own, as Linux's has
+// (MAX_RW_COUNT), and between rounds it yields and stops for a death.
 // noinline: 4 KiB of frame that viv_tier2's other arms must not carry.
+#define VIV_IOV_TOTAL_MAX ((u64)VIV_UIO_MAXIOV * SYS_RW_MAX)
 __attribute__((noinline))
 static s64 viv_iov_transfer(u64 fd, u64 iov_va, u32 count, u64 total, bool gather) {
     struct Thread *t = current_thread();
@@ -15415,17 +15265,20 @@ static s64 viv_iov_transfer(u64 fd, u64 iov_va, u32 count, u64 total, bool gathe
     struct Proc *p = t->proc;
     struct Spoor *c = sys_lookup_rw_handle(p, sys_hidx_arg(fd), gather ? RIGHT_WRITE : RIGHT_READ);
     if (!c)                                          return -(s64)T_E_BADF;
+    if (total > VIV_IOV_TOTAL_MAX)                   total = VIV_IOV_TOTAL_MAX;
 
     // CF-3 A: two-tier bounce (see sys_write_staged).
     u8    stack_scratch[SYS_RW_STACK];
     u8   *scratch = stack_scratch;
     u64   room    = SYS_RW_STACK;
     u64   asked   = total < SYS_RW_MAX ? total : SYS_RW_MAX;
+    u32   message = c->dev ? c->dev->whole_messages : 0;
+    if (!gather && message && asked > message) asked = message;     // see sys_read_handler
     void *heap    = asked > SYS_RW_STACK ? sys_bounce_take(p, asked) : NULL;
     if (heap) {
         scratch = heap;
         room    = asked;
-    } else if (asked > SYS_RW_STACK && c->dev && c->dev->whole_messages) {
+    } else if (asked > SYS_RW_STACK && message) {
         spoor_clunk(c);
         return -(s64)T_E_NOMEM;
     }
@@ -15434,7 +15287,7 @@ static s64 viv_iov_transfer(u64 fd, u64 iov_va, u32 count, u64 total, bool gathe
     bool again = gather || (c->dev && c->dev->seekable);
     u64  done  = 0;
     s64  r;
-    do {
+    for (;;) {
         u64  n     = total - done < room ? total - done : room;
         bool fault = false;
         if (gather) {
@@ -15449,8 +15302,10 @@ static s64 viv_iov_transfer(u64 fd, u64 iov_va, u32 count, u64 total, bool gathe
                 if (put < (u64)r) r = fault ? -(s64)T_E_FAULT : (s64)put;
             }
         }
-        if (r < 0 || (u64)r < n) break;
-    } while (again && done < total);
+        if (r < 0 || (u64)r < n || !again || done >= total) break;
+        (void)sched_yield_hint();
+        if (thread_die_pending(t)) break;
+    }
 
     spoor_clunk(c);
     sys_bounce_give(p, heap, asked);

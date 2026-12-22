@@ -44,11 +44,17 @@ extern struct Dev devhypha;
 // Registers devhypha. Called from kernel/main.c beside pipe_init.
 void hypha_init(void);
 
-// Makes a hypha whose every direction queues `queue_bytes` (0 = the default;
-// rounded up to a power of two). All its memory exists on return. 0 on success,
-// with the caller owning both Spoors; -T_E_INVAL for a size out of range or
-// -T_E_NOMEM, with both NULL and nothing held.
-int hypha_create(u64 queue_bytes, struct Spoor **out_a, struct Spoor **out_b);
+// The pages of one direction's queue when `queue_bytes` are asked for (0 = the
+// default; rounded up to a power of two), or -T_E_INVAL for a size out of range.
+// A hypha has two, and its maker counts both before they are allocated
+// (handle_held_reserve).
+int hypha_queue_pages(u64 queue_bytes, u32 *pages);
+
+// Makes a hypha with such queues. Their pages are charged to the user pool, which
+// refuses them unless `exempt` (proc_resource_exempt). All its memory exists on
+// return. 0 on success, with the caller owning both Spoors; -T_E_INVAL for a size
+// out of range or -T_E_NOMEM, with both NULL and nothing held.
+int hypha_create(u64 queue_bytes, bool exempt, struct Spoor **out_a, struct Spoor **out_b);
 
 #ifdef KERNEL_TESTS
 u64 hypha_total_allocated(void);

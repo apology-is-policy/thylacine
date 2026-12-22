@@ -736,6 +736,14 @@ bool addrspace_charge_shared_map(struct AddrSpace *as, u32 npages, bool exempt) 
     }
 }
 
+bool addrspace_charge_waterhole_map(struct AddrSpace *as, u32 npages, bool exempt) {
+    if (!as) return false;
+    u32 budget = __atomic_load_n(&as->page_budget, __ATOMIC_ACQUIRE);
+    u32 cur    = __atomic_load_n(&as->shared_map_pages, __ATOMIC_RELAXED);
+    if (!exempt && (npages > budget || cur > budget - npages)) return false;
+    return addrspace_charge_shared_map(as, npages, exempt);
+}
+
 void addrspace_uncharge_shared_map(struct AddrSpace *as, u32 npages) {
     if (!as || !npages) return;
     u32 cur = __atomic_load_n(&as->shared_map_pages, __ATOMIC_RELAXED);

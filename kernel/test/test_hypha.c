@@ -14,6 +14,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/hypha.h>
+#include <thylacine/image.h>
 #include <thylacine/notes.h>
 #include <thylacine/pipe.h>
 #include <thylacine/poll.h>
@@ -21,6 +22,7 @@
 #include <thylacine/sched.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>
+#include <thylacine/territory.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>
@@ -28,6 +30,7 @@
 #include "../../arch/arm64/exception.h"
 #include "../../arch/arm64/uaccess.h"
 #include "../../arch/arm64/uart.h"
+#include "../../mm/phys.h"
 
 #define KIB 1024u
 
@@ -69,7 +72,7 @@ static bool hy_same(const u8 *b, u32 seed, u32 from, u32 n) {
 // Both ends non-blocking, so a mistake is an answer and not a hang.
 static bool hy_make(u64 queue) {
     g_end[0] = g_end[1] = NULL;
-    if (hypha_create(queue, &g_end[0], &g_end[1]) != 0) return false;
+    if (hypha_create(queue, true, &g_end[0], &g_end[1]) != 0) return false;
     spoor_flag_set(g_end[0], CNONBLOCK);
     spoor_flag_set(g_end[1], CNONBLOCK);
     return true;
@@ -171,7 +174,7 @@ void test_hypha_queue_sizes(void) {
 
     u64 made = hypha_total_allocated();
     for (u32 i = 0; i < sizeof(no) / sizeof(no[0]); i++) {
-        TEST_EXPECT_EQ(hypha_create(no[i], &g_end[0], &g_end[1]), -T_E_INVAL, "a size out of range");
+        TEST_EXPECT_EQ(hypha_create(no[i], true, &g_end[0], &g_end[1]), -T_E_INVAL, "a size out of range");
         TEST_ASSERT(!g_end[0] && !g_end[1], "makes nothing");
     }
     TEST_EXPECT_EQ(hypha_total_allocated(), made, "no hypha was made");
@@ -225,7 +228,8 @@ void test_hypha_poll_states(void) {
     TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLHUP, "closed with a message left: readable and hung up");
     TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), 45L, "the rest of the first");
     TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), 10L, "the second");
-    TEST_EXPECT_EQ((int)hy_poll(1), POLLHUP, "then only the hang-up, asked for or not");
+    TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLHUP, "and with none: a read answers the end");
+    TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], POLLOUT, NULL), POLLHUP, "the hang-up is told to who did not ask");
     hy_close(1);
 }
 
@@ -265,12 +269,12 @@ void test_hypha_create_unwinds(void) {
     bool clean = true;
     for (u32 nth = 1; nth <= HYPHA_ALLOCS; nth++) {
         (void)hypha_fail_alloc_for_test(nth);
-        int rc = hypha_create(HYPHA_QUEUE_MAX, &g_end[0], &g_end[1]);
+        int rc = hypha_create(HYPHA_QUEUE_MAX, true, &g_end[0], &g_end[1]);
         u32 left = hypha_fail_alloc_for_test(0);
         if (rc != -T_E_NOMEM || g_end[0] || g_end[1] || left != 0) clean = false;
     }
     (void)hypha_fail_alloc_for_test(HYPHA_ALLOCS + 1);
-    int  all  = hypha_create(HYPHA_QUEUE_MAX, &g_end[0], &g_end[1]);
+    int  all  = hypha_create(HYPHA_QUEUE_MAX, true, &g_end[0], &g_end[1]);
     u32  left = hypha_fail_alloc_for_test(0);
     hy_close(0);
     hy_close(1);
@@ -280,6 +284,39 @@ void test_hypha_create_unwinds(void) {
     TEST_EXPECT_EQ(hypha_total_allocated(), made + 1, "one hypha was made");
     TEST_EXPECT_EQ(spoor_total_allocated() - spoor_total_freed(), spoor, "no Spoor is left");
     TEST_EXPECT_EQ(test_free_pages_settled(), pages, "no page is left");
+}
+
+// The queues are user memory: counted in the pool, and refused when it is full, to
+// all but the system's own processes, whose reserve it protects.
+void test_hypha_queues_come_out_of_the_pool(void) {
+    (void)image_cache_evict_idle_for_test();
+    u32  was  = capacity_pool_charged();
+    bool mk   = hypha_create(HYPHA_QUEUE_MIN, false, &g_end[0], &g_end[1]) == 0;
+    u32  two  = capacity_pool_charged() - was;
+    (void)devhypha.fd_close(g_end[0], false);
+    u32  one  = capacity_pool_charged() - was;
+    hy_close(0);
+    hy_close(1);
+    u32  none = capacity_pool_charged() - was;
+
+    u32  park = capacity_pool_pages() - was - 1u;
+    capacity_pool_park_for_test(park);
+    int  full = hypha_create(HYPHA_QUEUE_MIN, false, &g_end[0], &g_end[1]);
+    bool kept = !g_end[0] && !g_end[1] && capacity_pool_charged() == was + park;
+    int  tcb  = hypha_create(HYPHA_QUEUE_MIN, true, &g_end[0], &g_end[1]);
+    hy_close(0);
+    hy_close(1);
+    capacity_pool_unpark_for_test(park);
+    int  room = hypha_create(HYPHA_QUEUE_MIN, false, &g_end[0], &g_end[1]);
+    hy_close(0);
+    hy_close(1);
+
+    TEST_ASSERT(mk && two == 2, "two queues of a page are two pages of the pool");
+    TEST_ASSERT(one == 1 && none == 0, "each goes back when its end closes");
+    TEST_EXPECT_EQ(full, -T_E_NOMEM, "with one page left in the pool: ENOMEM");
+    TEST_ASSERT(kept, "and the page is still there");
+    TEST_EXPECT_EQ(tcb, 0, "the system's own is never refused");
+    TEST_EXPECT_EQ(room, 0, "control: with room, nobody is");
 }
 
 // The last descriptor's close ends an end at once, whatever still refers to its
@@ -307,23 +344,12 @@ void test_hypha_last_descriptor_ends_it(void) {
 }
 
 void test_hypha_held_pages(void) {
-    struct Spoor *rd = NULL, *wr = NULL;
     TEST_ASSERT(hy_make(5000), "create");
-    TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "a pipe");
     u32 a = devhypha.held_pages(g_end[0]), b = devhypha.held_pages(g_end[1]);
-    struct Spoor *two[3]  = { g_end[0], g_end[1], rd };
-    struct Spoor *same[3] = { g_end[0], rd, g_end[0] };
-    u32 distinct = handle_files_pages(two, 3), once = handle_files_pages(same, 3);
-    u32 none = handle_files_pages(NULL, 0);
-    spoor_clunk(rd);
-    spoor_clunk(wr);
     hy_close(0);
     hy_close(1);
     TEST_EXPECT_EQ(a, 2u, "an end costs the queue it reads from, as it was made");
     TEST_EXPECT_EQ(b, 2u, "each of them");
-    TEST_EXPECT_EQ(distinct, 4u, "a group costs what its files do, and a pipe nothing");
-    TEST_EXPECT_EQ(once, 2u, "a file named twice costs once");
-    TEST_EXPECT_EQ(none, 0u, "and no files nothing");
 
     TEST_EXPECT_EQ(proc_held_limit_for(0x1234u, 10), 10u, "the limit is the page budget");
     TEST_EXPECT_EQ(proc_held_limit_for(0x1234u, PROC_HELD_MAX_PAGES + 1), PROC_HELD_MAX_PAGES, "or 128 MiB if that is less");
@@ -785,7 +811,7 @@ void test_sys_hypha_held_memory_is_limited(void) {
     s64  two  = sys_hypha_for_proc(p, 0, 0, f);
     bool c2   = held_is(p, 32) && handle_table_installs(p) == i1;
     bool res  = handle_is_reserved(p, 2) || handle_is_reserved(p, 3);
-    u64  gone = hypha_total_freed();
+    u64  tried = hypha_total_allocated();
     s64  fits = sys_hypha_for_proc(p, 0, 4096, s);                 // 1 page an end
     bool c3   = held_is(p, 34);
     s64  over = sys_hypha_for_proc(p, 0, 4096, x);                 // one of its two would fit
@@ -798,11 +824,34 @@ void test_sys_hypha_held_memory_is_limited(void) {
     TEST_ASSERT(one == 0 && c1, "two ends cost two queues");
     TEST_EXPECT_EQ(two, (s64)-T_E_NOMEM, "past the limit: ENOMEM");
     TEST_ASSERT(c2 && !res && f[0] == -1, "nothing installed, reserved, counted or returned");
-    TEST_EXPECT_EQ(gone, freed + 1, "and what was made for it is freed");
+    TEST_EXPECT_EQ(tried, made + 1, "and nothing was allocated to find that out");
     TEST_ASSERT(fits == 0 && c3, "control: a smaller one still fits");
     TEST_ASSERT(over == -T_E_NOMEM && c4, "both ends or neither");
     TEST_ASSERT(tcb == 0 && c5, "the system's own are counted and not limited");
     TEST_EXPECT_EQ(hypha_total_allocated() - made, hypha_total_freed() - freed, "the Proc's end frees all");
+}
+
+// With the pool full a user's process is refused and the system's is not.
+void test_sys_hypha_a_full_pool(void) {
+    struct Proc *p = held_proc(8);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    (void)image_cache_evict_idle_for_test();
+    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(park);
+    hidx_t e[2], f[2];
+    s64  user = sys_hypha_for_proc(p, 0, 4096, e);
+    bool none = held_is(p, 0);
+    p->principal_id = PRINCIPAL_SYSTEM;
+    s64  tcb  = sys_hypha_for_proc(p, 0, 4096, f);
+    p->principal_id = 0x1234u;
+    capacity_pool_unpark_for_test(park);
+    s64  room = sys_hypha_for_proc(p, 0, 4096, e);
+    held_proc_free(p);
+
+    TEST_EXPECT_EQ(user, (s64)-T_E_NOMEM, "a user's process: ENOMEM");
+    TEST_ASSERT(none, "and it holds nothing");
+    TEST_EXPECT_EQ(tcb, (s64)0, "the system's own gets its hypha");
+    TEST_EXPECT_EQ(room, (s64)0, "control: with room the user's does too");
 }
 
 void test_sys_hypha_held_once_for_each_file(void) {
@@ -829,7 +878,7 @@ void test_sys_hypha_held_once_for_each_file(void) {
 
     // A swap in place counts the file that comes and the file that goes.
     struct Spoor *in[2];
-    bool mk = hypha_create(8192, &in[0], &in[1]) == 0;
+    bool mk = hypha_create(8192, true, &in[0], &in[1]) == 0;
     struct Handle was = { 0 };
     bool got = handle_get(p, e[1], &was) == 0;
     int  sw  = handle_replace(p, s[1], was.obj, KOBJ_SPOOR, RIGHT_READ, in[0]);
@@ -874,7 +923,7 @@ void test_sys_hypha_held_by_every_install(void) {
     struct Proc *p = held_proc(3);
     TEST_ASSERT(p != NULL, "proc_alloc");
     struct Spoor *in[2];
-    if (hypha_create(8192, &in[0], &in[1]) != 0) {
+    if (hypha_create(8192, true, &in[0], &in[1]) != 0) {
         held_proc_free(p);
         TEST_ASSERT(false, "create");
         return;
@@ -997,6 +1046,15 @@ void test_sys_hypha_held_ends_with_the_last_handle(void) {
     TEST_EXPECT_EQ(call, (long)-T_E_BADF, "and the call finds its descriptor closed");
 }
 
+// p resolves names from the runner's root.
+static bool held_proc_root(struct Proc *p) {
+    struct Spoor *root = territory_root_ref(current_thread()->proc->territory);
+    p->territory = territory_alloc();
+    bool ok = root && p->territory && territory_chroot(p->territory, root) == 0;
+    if (root) spoor_clunk(root);
+    return ok;
+}
+
 // A child pays from birth for what it is given.
 void test_sys_hypha_held_by_a_child(void) {
     struct Proc *p = held_proc(32), *kid = held_proc(32);
@@ -1017,18 +1075,35 @@ void test_sys_hypha_held_by_a_child(void) {
     (void)handle_close(kid, d);
     bool apart  = held_is(kid, 16) && held_is(p, 32);
 
-    // spawn: refused before there is a child. No program has this name, so an
-    // endowment that fits gets as far as the search for it.
+    // A spawn's child: the files are in its table before it can run.
     const u32 both[2] = { (u32)e[0], (u32)e[1] }, same[2] = { (u32)e[0], (u32)d };
-    u64 spoors = spoor_total_allocated() - spoor_total_freed();
+    struct handle_endowment give = { .from = p, .fds = same, .n = 2, .limit = 16 };
+    struct Proc *born = held_proc(32), *full = held_proc(32);
+    int  twice = born ? handle_table_endow(born, &give) : -1;
+    bool once  = born && held_is(born, 16);
+    if (born) (void)handle_close(born, 0);
+    bool still = born && held_is(born, 16);
+    if (born) (void)handle_close(born, 1);
+    bool none  = born && held_is(born, 0);
+    give.fds   = both;
+    give.limit = 31;
+    int  over  = full ? handle_table_endow(full, &give) : 0;
+    bool empty = full && held_is(full, 0) && handle_table_count(full->handles) == 0;
+    if (born) held_proc_free(born);
+    if (full) held_proc_free(full);
+
+    // And from the call: refused before there is a child.
+    bool rooted = held_proc_root(p);
+    u64  spoors = spoor_total_allocated() - spoor_total_freed();
     p->page_budget = 31;
-    int big   = sys_spawn_with_fds_for_proc(p, "/no-such", 8, both, 2);
-    int big2  = sys_spawn_full_for_proc(p, "/no-such", 8, both, 2, 0);
-    int once  = sys_spawn_with_fds_for_proc(p, "/no-such", 8, same, 2);
-    p->page_budget = 32;
-    int fits  = sys_spawn_with_fds_for_proc(p, "/no-such", 8, both, 2);
+    int  big   = sys_spawn_with_fds_for_proc(p, "/bin/hello", 10, both, 2);
+    int  big2  = sys_spawn_full_for_proc(p, "/bin/hello", 10, both, 2, 0);
     bool after = held_is(p, 32) &&
                  spoor_total_allocated() - spoor_total_freed() == spoors;
+    p->page_budget = 32;
+    int  fits  = sys_spawn_with_fds_for_proc(p, "/bin/hello", 10, both, 2);
+    int  st    = -1;
+    bool ended = fits > 0 && wait_pid_for(fits, 0, &st) == fits;
     held_proc_free(kid);
     s64 wr = sys_write_for_proc(p, e[0], (const u8 *)"x", 1);
     held_proc_free(p);
@@ -1036,11 +1111,67 @@ void test_sys_hypha_held_by_a_child(void) {
     TEST_ASSERT(rc == 0 && d >= 0, "a hypha and a second handle on one end");
     TEST_ASSERT(copied == 3 && forked, "a forked child pays for the same files, each once");
     TEST_ASSERT(apart, "and for its own handles only");
+    TEST_ASSERT(twice == 0 && once, "a spawned one too, though it gets one end twice");
+    TEST_ASSERT(still && none, "until it has closed both");
+    TEST_ASSERT(over == -T_E_NOMEM && empty, "more than it may hold: ENOMEM, and none of them");
+    TEST_ASSERT(rooted, "fixture: a namespace with a program in it");
     TEST_ASSERT(big == -T_E_NOMEM && big2 == -T_E_NOMEM, "a spawn that gives too much: ENOMEM");
-    TEST_ASSERT(once != -T_E_NOMEM && once < 0, "one end twice is not too much");
-    TEST_ASSERT(fits != -T_E_NOMEM && fits < 0, "control: at the limit it goes on");
     TEST_ASSERT(after, "no refusal kept or dropped anything");
+    TEST_ASSERT(ended, "control: at the limit there is a child");
     TEST_EXPECT_EQ(wr, (s64)1, "and both ends still work");
+}
+
+// While a spawn looks its program up it can wait for a server of the spawner's own.
+// It holds none of the files then: one that is closed under it ends there and then.
+static struct Proc *g_hx_proc;
+static hidx_t       g_hx_close, g_hx_peer;
+static bool         g_hx_walked, g_hx_counted;
+static s64          g_hx_read;
+static struct Walkqid *hx_dev_walk(struct Spoor *c, struct Spoor *nc, const char **name, int n) {
+    (void)c; (void)nc; (void)name; (void)n;
+    if (!g_hx_walked) {
+        u8 b;
+        g_hx_walked  = handle_close(g_hx_proc, g_hx_close) == 0;
+        g_hx_counted = held_is(g_hx_proc, 1);
+        g_hx_read    = sys_read_for_proc(g_hx_proc, g_hx_peer, &b, 1);
+    }
+    return NULL;
+}
+static struct Dev g_hx_dev = { .dc = 'h', .name = "slow tree", .walk = hx_dev_walk,
+                               .close = held_dev_close };
+
+void test_sys_hypha_no_file_is_on_its_way(void) {
+    struct Proc  *p    = held_proc(32);
+    struct Spoor *tree = spoor_alloc(&g_hx_dev);
+    hidx_t e[2] = { -1, -1 };
+    bool fixture = p && tree && sys_hypha_for_proc(p, 0, 4096, e) == 0 &&
+                   handle_set_nonblock(p, e[1], true) == 0 &&
+                   (p->territory = territory_alloc()) != NULL;
+    int  rc = 0, gone = 0;
+    bool rooted = false;
+    if (fixture) {
+        tree->qid.type = QTDIR;
+        fixture = territory_chroot(p->territory, tree) == 0;
+        g_hx_proc    = p;
+        g_hx_close   = e[0];
+        g_hx_peer    = e[1];
+        g_hx_walked  = g_hx_counted = false;
+        g_hx_read    = -7777;
+        const u32 fd = (u32)e[0];
+        rc = sys_spawn_with_fds_for_proc(p, "/prog", 5, &fd, 1);
+        territory_unref(p->territory);
+        p->territory = NULL;
+        rooted = held_proc_root(p);
+        gone   = sys_spawn_with_fds_for_proc(p, "/bin/hello", 10, &fd, 1);
+    }
+    if (tree) spoor_clunk(tree);
+    if (p) held_proc_free(p);
+
+    TEST_ASSERT(fixture && rooted, "fixture");
+    TEST_ASSERT(rc < 0 && g_hx_walked, "the lookup ran, and closed the file");
+    TEST_ASSERT(g_hx_counted, "which the spawner then pays for no longer");
+    TEST_EXPECT_EQ(g_hx_read, (s64)0, "because it has ended: its peer reads the end");
+    TEST_EXPECT_EQ(gone, -1, "and a spawn that names it now finds no file");
 }
 
 // The byte I/O calls from EL0's side: a child with memory of its own, its real
@@ -1302,4 +1433,118 @@ void test_sys_hypha_vectored_call_is_one_transfer(void) {
     TEST_EXPECT_EQ(g_hs[32], (s64)8000, "as one message");
     TEST_ASSERT(g_hs[33] == 4096 && g_hs[34] == 1, "a file that can wait is read once, though its read was full");
     TEST_ASSERT(g_hs[35] == 8000 && g_hs[36] == 2, "control: one that cannot is read to the end");
+}
+
+// The longest vectored write: 1024 entries that all name the same memory, to a file
+// that takes everything at once, as /dev/null does.
+#define HW_ENTRY (256 * KIB)
+static u32  g_hw_writes, g_hw_die_at;
+static bool g_hw_beside;
+static long hw_dev_write(struct Spoor *c, const void *buf, long n, s64 off) {
+    (void)c; (void)buf; (void)off;
+    if (++g_hw_writes == 1 && g_hw_die_at == 0) (void)test_beside_start();
+    if (test_beside_ran()) g_hw_beside = true;
+    if (g_hw_writes == g_hw_die_at)
+        __atomic_store_n(&current_thread()->proc->group_exit_msg, "killed", __ATOMIC_RELEASE);
+    return n;
+}
+static struct Dev g_hw_dev = { .dc = 'h', .name = "takes all", .write = hw_dev_write,
+                               .close = hv_dev_close };
+
+static void hw_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    struct Spoor *c = spoor_alloc(&g_hw_dev);
+    hidx_t h = c ? handle_alloc(self, KOBJ_SPOOR, RIGHT_WRITE, c) : -1;
+    s64 va = sys_burrow_attach_for_proc(self, HW_ENTRY);
+    if (h < 0 || va <= 0) exits("fixture");
+    const u64 u = (u64)va;
+    hv_entry(0, u, HW_ENTRY);
+    for (u32 i = 0; i < VIV_UIO_MAXIOV; i++)
+        if (uaccess_copy_out(u + i * sizeof(g_hv_iov[0]), (const u8 *)g_hv_iov,
+                             sizeof(g_hv_iov[0])) != 0) exits("fixture");
+    self->phenotype = PHENO_LINUX;
+
+    g_hw_beside = false;
+    g_hw_die_at = 0;
+    g_hw_writes = 0;
+    hs_note(hs_call(VIV_LINUX_WRITEV, (u64)h, u, VIV_UIO_MAXIOV));  // 0
+    hs_note(g_hw_writes);                                           // 1
+    hs_note(g_hw_beside);                                           // 2
+    g_hw_die_at = 5;
+    g_hw_writes = 0;
+    s64 rc = hs_call(VIV_LINUX_WRITEV, (u64)h, u, VIV_UIO_MAXIOV);
+    __atomic_store_n(&self->group_exit_msg, NULL, __ATOMIC_RELEASE);
+    hs_note(rc);                                                    // 3
+    hs_note(g_hw_writes);                                           // 4
+    hs_note(hs_call(VIV_LINUX_WRITEV, (u64)h, u, 3));               // 5
+
+    self->phenotype = PHENO_NATIVE;
+    exits("ok");
+}
+
+void test_sys_hypha_long_vectored_call_ends(void) {
+    bool ran = hs_run(hw_child);
+    bool beside = test_beside_end();
+    TEST_ASSERT(ran, "the child ran its calls");
+    TEST_ASSERT(beside, "fixture: a thread was queued beside the first call");
+    TEST_EXPECT_EQ(g_hs[0], (s64)(VIV_UIO_MAXIOV * (u64)SYS_RW_MAX),
+                   "256 MiB in one call: it ends at 1024 full buffers");
+    TEST_EXPECT_EQ(g_hs[1], (s64)VIV_UIO_MAXIOV, "each of them one write");
+    TEST_EXPECT_EQ(g_hs[2], (s64)1, "and it gives its CPU to a thread that waits for it");
+    TEST_EXPECT_EQ(g_hs[3], (s64)(5 * (u64)SYS_RW_MAX), "killed in its fifth write, it says what went out");
+    TEST_EXPECT_EQ(g_hs[4], (s64)5, "and makes no sixth");
+    TEST_EXPECT_EQ(g_hs[5], (s64)(3 * HW_ENTRY), "control: a shorter one goes whole");
+}
+
+// A read waits with a buffer the size of a message, not of the caller's memory: a few
+// threads that wait would otherwise use up what the process has for its sends.
+static long g_hr_asked;
+static u64  g_hr_bounce;
+static long hr_dev_read(struct Spoor *c, void *buf, long n, s64 off) {
+    (void)c; (void)off;
+    g_hr_asked  = n;
+    g_hr_bounce = __atomic_load_n(&current_thread()->proc->bounce_bytes, __ATOMIC_RELAXED);
+    ((u8 *)buf)[0] = 1;
+    return 1;
+}
+static struct Dev g_hr_dev[2] = {
+    { .dc = 'h', .name = "messages", .read = hr_dev_read, .close = hv_dev_close, .whole_messages = 8192 },
+    { .dc = 'h', .name = "bytes", .read = hr_dev_read, .close = hv_dev_close },
+};
+static void hr_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    s64 va = sys_burrow_attach_for_proc(self, 256 * KIB);
+    if (va <= 0) exits("fixture");
+    const u64 u = (u64)va;
+    self->principal_id = 0x1234u;
+    for (u32 i = 0; i < 2; i++) {
+        struct Spoor *c = spoor_alloc(&g_hr_dev[i]);
+        hidx_t h = c ? handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, c) : -1;
+        if (h < 0) exits("fixture");
+        hs_note(hs_call(SYS_READ, (u64)h, u + HV_DATA, 64 * KIB));  // 0, 7
+        hs_note(g_hr_asked);                                        // 1, 8
+        hs_note((s64)g_hr_bounce);                                  // 2, 9
+        self->phenotype = PHENO_LINUX;
+        hv_entry(0, u + HV_DATA, 40 * KIB);
+        hv_entry(1, u + HV_DATA, 24 * KIB);
+        hs_note(hv_call(VIV_LINUX_READV, h, u, 2));                 // 3, 10
+        self->phenotype = PHENO_NATIVE;
+        hs_note(g_hr_asked);                                        // 4, 11
+        hs_note((s64)g_hr_bounce);                                  // 5, 12
+        hs_note((s64)__atomic_load_n(&self->bounce_bytes, __ATOMIC_RELAXED)); // 6, 13
+    }
+    self->principal_id = PRINCIPAL_SYSTEM;
+    exits("ok");
+}
+
+void test_sys_hypha_a_read_holds_one_message(void) {
+    TEST_ASSERT(hs_run(hr_child), "the child ran its calls");
+    TEST_ASSERT(g_hs[0] == 1 && g_hs[1] == 8192 && g_hs[2] == 8192,
+                "a read of 64 KiB, of a file whose largest message is 8: 8 are asked for and held");
+    TEST_ASSERT(g_hs[3] == 1 && g_hs[4] == 8192 && g_hs[5] == 8192, "and so for a readv");
+    TEST_ASSERT(g_hs[7] == 1 && g_hs[8] == 65536 && g_hs[9] == 65536, "control: a file of bytes, 64");
+    TEST_ASSERT(g_hs[10] == 1 && g_hs[11] == 65536 && g_hs[12] == 65536, "control: and its readv");
+    TEST_ASSERT(g_hs[6] == 0 && g_hs[13] == 0, "all of it is given back");
 }

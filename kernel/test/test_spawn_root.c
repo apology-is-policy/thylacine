@@ -92,6 +92,8 @@ static s64 sr_stat(struct Proc *p, const char *path) {
 
 struct sr_ns {
     struct Spoor *root;                 // compared, never followed
+    u64           qid;
+    bool          opened;
     int           mounts;
     char          dot[SYS_OPEN_PATH_MAX + 1];
 };
@@ -101,7 +103,11 @@ static void sr_look(struct Proc *p, struct sr_ns *n) {
     n->dot[0] = '\0';
     if (!p || !p->territory) return;
     n->root = territory_root_ref(p->territory);
-    if (n->root) spoor_clunk(n->root);
+    if (n->root) {
+        n->qid    = n->root->qid.path;
+        n->opened = (n->root->flag & COPEN) != 0;
+        spoor_clunk(n->root);
+    }
     n->mounts = territory_nmounts(p->territory);
     if (territory_getdot(p->territory, n->dot, sizeof(n->dot)) < 0) n->dot[0] = '\0';
 }
@@ -425,7 +431,8 @@ static void sr_tails(void *arg) {
     struct Proc *c = r[10] > 0 ? proc_find_by_pid((int)r[10]) : NULL;
     static struct sr_ns n;
     sr_look(c, &n);
-    g_sr_all_ok = c && n.root == bin && c->account == acct && c->thread_budget == 7;
+    g_sr_all_ok = c && n.root && n.qid == bin->qid.path && !n.opened && c->account == acct &&
+                  c->thread_budget == 7;
     r[11] = sr_finish((int)r[10]);
     t[0] = sr_root_tail(0, SPAWN_ROOT_NONE);
     r[12] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, SPAWN_DEBUG_HELD);
@@ -453,6 +460,89 @@ void test_spawn_root_the_tail(void) {
     TEST_ASSERT(g_sr_childless, "no refusal left a child");
     TEST_ASSERT(r[10] > 0 && g_sr_all_ok && r[11] == 0, "after the other tails it is read at its place");
     TEST_ASSERT(r[12] > 0 && g_sr_none_ok, "and none is none");
+}
+
+// A directory of a server that, as 9P's do, lets nobody walk from an open file. It has
+// one entry, a file.
+static bool g_st_no_clone;
+static struct Walkqid *st_walk(struct Spoor *c, struct Spoor *nc, const char **name, int nname) {
+    if (((c->flag & COPEN) && nname > 0) || (nname == 0 && g_st_no_clone)) {
+        dev_walk_failed(-T_E_INVAL);
+        return NULL;
+    }
+    bool found = nname == 1 && c->qid.path == 1 && sr_eq(name[0], "here");
+    if (nname > 0 && !found) return NULL;
+    struct Walkqid *w = walkqid_alloc(1);
+    if (!w) return NULL;
+    nc->qid = c->qid;
+    w->nqid = 0;
+    if (found) {
+        nc->qid   = (struct Qid){ .path = 2 };
+        w->qid[0] = nc->qid;
+        w->nqid   = 1;
+    }
+    w->spoor = nc;
+    return w;
+}
+static struct Spoor *st_open(struct Spoor *c, int omode) {
+    (void)omode;
+    c->flag |= COPEN;
+    return c;
+}
+static int st_stat(struct Spoor *c, struct t_stat *out) {
+    *out = (struct t_stat){ 0 };
+    out->qid_path = c->qid.path;
+    out->mode     = c->qid.path == 1 ? 0040755u : 0100644u;
+    return 0;
+}
+static int st_close(struct Spoor *c) { (void)c; return 0; }
+static struct Dev g_st_dev = { .dc = 'h', .name = "strict", .walk = st_walk, .open = st_open,
+                               .stat_native = st_stat, .close = st_close };
+
+static volatile s64 g_st_leg[5];
+static void st_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    s64 u = sys_burrow_attach_for_proc(self, PAGE_SIZE);
+    struct Spoor *top = spoor_alloc(&g_st_dev);
+    if (u <= 0 || !top || !sr_put((u64)u, "/bin/hello")) exits("fixture");
+    top->qid = (struct Qid){ .path = 1, .type = QTDIR };
+    struct Spoor *open = st_open(top, 0);
+    // Not handle 0, as in sr_tails.
+    hidx_t pad = -1, wr = -1;
+    if (sys_pipe_for_proc(self, &pad, &wr) != 0) exits("fixture");
+    hidx_t dir = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, open);
+    if (dir <= 0) exits("fixture");
+    const u64 at = (u64)u + 512, tail = sr_root_tail((u32)dir, 0);
+    int why = 0;
+    struct Spoor *w = stalk_err(self, open, "here", 4, STALK_WALK, 0, &why);
+    g_st_leg[0] = w ? 0 : -why;
+    if (w) spoor_clunk(w);
+
+    s64 pid = sr_record(at, (u64)u, SPAWN_EXT_ROOT, &tail, 1, SPAWN_DEBUG_HELD);
+    struct Proc *c = pid > 0 ? proc_find_by_pid((int)pid) : NULL;
+    g_st_leg[1] = sr_stat(c, "/here");
+    g_st_leg[2] = sr_stat(c, "/not");
+    g_st_leg[3] = sr_finish((int)pid);
+    g_st_no_clone = true;
+    g_st_leg[4] = sr_record(at, (u64)u, SPAWN_EXT_ROOT, &tail, 1, SPAWN_DEBUG_HELD);
+    g_st_no_clone = false;
+    if (g_st_leg[4] > 0) (void)sr_finish((int)g_st_leg[4]);
+    exits("ok");
+}
+
+// The spawner names a directory it has open, and the child can use it.
+void test_spawn_root_an_open_directory(void) {
+    for (int i = 0; i < 5; i++) g_st_leg[i] = -7777;
+    int pid = rfork(RFPROC, st_child, NULL);
+    int status = -1;
+    int got = pid > 0 ? wait_pid(&status) : -1;
+    TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran its calls");
+    TEST_EXPECT_EQ(g_st_leg[0], (s64)-T_E_INVAL, "control: nobody walks from the open one");
+    TEST_EXPECT_EQ(g_st_leg[1], (s64)0, "a child with it as its root finds what is in it");
+    TEST_EXPECT_EQ(g_st_leg[2], (s64)-T_E_NOENT, "control: and not what is not");
+    TEST_EXPECT_EQ(g_st_leg[3], (s64)0, "and runs");
+    TEST_EXPECT_EQ(g_st_leg[4], (s64)-T_E_INVAL, "a server that would not have it: no child, and its reason");
 }
 
 // =============================================================================

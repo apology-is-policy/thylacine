@@ -246,7 +246,7 @@ struct offer;       // <thylacine/mycelium.h>
 struct offered;     // <thylacine/mycelium.h>
 
 // The files a table's own waiting offers name, by address (struct offered).
-#define HANDLE_OFFERED_BUCKETS 64u
+#define HANDLE_OFFERED_BUCKETS 256u
 
 struct lock_owner_ent {
     struct Spoor *spoor;    // ref-held by the table; NULL = free
@@ -399,8 +399,6 @@ int    handle_install_group_locked(struct Proc *p, struct handle_group *g, u32 n
                                    bool cloexec);
 int    handle_dup_into_reserved(struct Proc *p, hidx_t src, hidx_t h, bool cloexec);
 void   handle_unreserve(struct Proc *p, hidx_t h);
-// The pages a Proc born with exactly these files pays for.
-u32    handle_files_pages(struct Spoor *const *c, u32 n);
 // A file's memory is counted before it is allocated, or many calls at once could
 // each allocate the limit and only then be refused. handle_held_reserve takes the
 // room, or answers -T_E_NOMEM; handle_held_unreserve gives it back.
@@ -411,7 +409,7 @@ void   handle_held_unreserve(struct Proc *p, u32 pages);
 // `pages` from there on; its refusal is passed up. Only while every descriptor of c
 // is a slot of p's table: another process holding c would not have been counted.
 // 0, with the reservation now the file's; -T_E_BADF when no slot names c;
-// -T_E_BUSY when somebody else's descriptor does, or a spawn's in flight.
+// -T_E_BUSY when somebody else's descriptor does.
 int    handle_held_give(struct Proc *p, struct Spoor *c, u32 pages,
                         int (*give)(struct Spoor *c, void *arg), void *arg);
 #ifdef KERNEL_TESTS
@@ -536,9 +534,6 @@ void handle_put(struct Handle *h);
 // consumer of snapshots takes it unchanged and handle_put releases it.
 struct Spoor;
 void handle_snapshot_spoor(struct Handle *out, struct Spoor *sp);
-int  handle_endow_spoor(struct Proc *p, hidx_t h, struct Spoor **out,
-                        rights_t *rights_out);
-void handle_endow_drop(struct Proc *p, struct Spoor *c);
 
 // Duplicate a handle within p's table with possibly reduced rights.
 //
@@ -607,6 +602,21 @@ int handle_table_copy_into(struct Proc *dst, struct Proc *src);
 // `under_src_lock == NULL` is the plain copy.
 int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
                                   void (*under_src_lock)(void *arg), void *arg);
+
+// The files a spawn gives its child: file fds[i] of `from` becomes the child's number i,
+// with the rights that `from` has on it and without its close-on-exec.
+struct handle_endowment {
+    struct Proc *from;
+    const u32   *fds;
+    u32          n;
+    u32          limit;     // the most pages the child may hold (proc_held_limit_for)
+};
+
+// Installs them in the empty table of a Proc that nobody can reach yet, so that the
+// child counts them from birth and no file is ever on its way. All or none: 0; -1 for
+// a number that names no open file; -T_E_OPNOTSUPP for a file that dup and fork refuse;
+// -T_E_NOMEM past the limit.
+int handle_table_endow(struct Proc *child, const struct handle_endowment *e);
 
 #ifdef KERNEL_TESTS
 // #151: dup with the parent's rights carried VERBATIM, installing at the lowest

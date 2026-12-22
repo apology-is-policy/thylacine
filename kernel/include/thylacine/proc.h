@@ -206,7 +206,9 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // = room for two live weave generations of a large surface (≤ 2 x 64 MiB across
 // a reweave) + a full complement of flow rings; a DoS floor, not an accountant.
 // Charged in burrow_share_into / uncharged at the SHARED_IN-flagged VMA's
-// teardown (burrow_unmap / vma_drain), all under p->as->lock; TCB-exempt.
+// teardown (burrow_unmap / vma_drain), all under p->as->lock; TCB-exempt. A waterhole's
+// mapping is on this axis too, and only while the total also fits the page_budget
+// (addrspace_charge_waterhole_map).
 #define PROC_SHARED_MAP_MAX_PAGES  32768u   // 128 MiB at 4-KiB pages
 // PROC_HELD_MAX_PAGES -- the memory of the files a Proc's handle table names
 // (Dev.held_pages: the ends of hyphae), or its page_budget if that is smaller
@@ -2007,13 +2009,15 @@ int rfork_forked_with_caps(unsigned flags, const struct fork_context *fc,
 int rfork_with_caps(unsigned flags, void (*entry)(void *), void *arg,
                     caps_t caps_mask);
 
-// SYS_SPAWN_FULL_ARGV's fork: rfork_with_caps(flags, ...), with the child born under
-// `account` (NULL: the parent's; the caller holds a reference across the call) and, when
-// `held` (SPAWN_DEBUG_HELD, DEBUG-FS-DESIGN 5f), published already marked
-// BIRTH_HOLD_UNBORN. `flags` is RFPROC, or RFPROC|RFCENVG. Same return contract as
-// rfork_with_caps.
+// A spawn's fork: rfork_with_caps(flags, ...), with the child born holding `files`
+// (NULL: none), under `account` (NULL: the parent's; the caller holds a reference across
+// the call) and, when `held` (SPAWN_DEBUG_HELD, DEBUG-FS-DESIGN 5f), published already
+// marked BIRTH_HOLD_UNBORN. `flags` is RFPROC, or RFPROC|RFCENVG. Same return contract as
+// rfork_with_caps, and handle_table_endow's errno when it refuses the files.
+struct handle_endowment;
 int rfork_spawn_under(unsigned flags, void (*entry)(void *), void *arg,
-                      caps_t caps_mask, bool held, struct MemoryAccount *account);
+                      caps_t caps_mask, bool held, struct MemoryAccount *account,
+                      const struct handle_endowment *files);
 
 #ifdef KERNEL_TESTS
 // rfork_spawn_under with `held` true and the parent's account.

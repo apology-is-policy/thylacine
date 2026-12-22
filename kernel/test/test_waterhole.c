@@ -449,6 +449,9 @@ void test_waterhole_map_unwinds(void) {
     int  refs = v ? burrow_total_refs(v) : -1;
     struct wh_books was = wh_read(p);
     u32  budget = p->as->page_budget;
+    // The mapping must fit the budget as well; only its tables are to be short of room.
+    bool filled = addrspace_charge_pages(p->as, n, false);
+    was = wh_read(p);
     bool clean = true, nomem = true;
     u32  refused = 0;
     s64  va = -1;
@@ -462,10 +465,11 @@ void test_waterhole_map_unwinds(void) {
     }
     p->as->page_budget = budget;
     bool all = va > 0 && wh_leaves(p->as, (u64)va, n, true);
+    if (filled) addrspace_uncharge_pages(p->as, n);
     if (v) burrow_unref(v);
     wh_drop(p);
 
-    TEST_ASSERT(h >= 0 && v != NULL, "fixture");
+    TEST_ASSERT(h >= 0 && v != NULL && filled, "fixture");
     TEST_ASSERT(refused >= 4u, "refused at each table it needs, the second leaf table too");
     TEST_ASSERT(nomem, "each time ENOMEM");
     TEST_ASSERT(clean, "with everything given back");
@@ -493,6 +497,41 @@ void test_waterhole_map_limit(void) {
     TEST_ASSERT(at > 0, "a page of a four-page waterhole reaches it");
     TEST_ASSERT(past == -T_E_NOMEM && same, "one page more is refused, and nothing changed");
     TEST_ASSERT(un == 0 && now > 0 && left == 1u, "and fits when the first has gone");
+}
+
+// Made, mapped and closed again and again: the mappings are what is left, and they
+// must fit the page budget, which nothing else would ask about them.
+void test_waterhole_map_within_the_budget(void) {
+    struct Proc *p = wh_proc(16);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u32  budget = p->as->page_budget;
+    p->as->page_budget = 16;
+    s64  va[3];
+    bool made = true;
+    struct wh_books was = wh_read(p);
+    for (u32 i = 0; i < 3; i++) {
+        s64 h = sys_waterhole_for_proc(p, 8ull * PAGE_SIZE, 0);
+        if (i == 2) was = wh_read(p);
+        va[i] = wh_map(p, (hidx_t)h, 0, 8ull * PAGE_SIZE, WH_RW);
+        if (i == 2 && va[2] < 0) made = wh_books_are(p, &was) && made;
+        made = h >= 0 && handle_close(p, (hidx_t)h) == 0 && made;
+    }
+    bool two  = wh_held(p, 0) && p->as->shared_map_pages == 16u;
+    bool surf = addrspace_charge_shared_map(p->as, 100u, false);
+    if (surf) addrspace_uncharge_shared_map(p->as, 100u);
+    s64  h    = sys_waterhole_for_proc(p, 8ull * PAGE_SIZE, 0);
+    p->principal_id = PRINCIPAL_SYSTEM;
+    s64  tcb  = wh_map(p, (hidx_t)h, 0, 8ull * PAGE_SIZE, WH_RW);
+    p->principal_id = 0x1234u;
+    p->as->page_budget = budget;
+    s64  room = wh_map(p, (hidx_t)h, 0, 8ull * PAGE_SIZE, WH_RW);
+    wh_drop(p);
+
+    TEST_ASSERT(made && va[0] > 0 && va[1] > 0 && two, "two of eight pages, and no handle left");
+    TEST_EXPECT_EQ(va[2], (s64)-T_E_NOMEM, "a third is past the budget of sixteen");
+    TEST_ASSERT(surf, "control: a surface somebody else paid for is not");
+    TEST_ASSERT(tcb > 0, "nor is anything of the system's own");
+    TEST_ASSERT(room > 0, "control: with a larger budget it is mapped");
 }
 
 // A child would map memory nobody counted for it.

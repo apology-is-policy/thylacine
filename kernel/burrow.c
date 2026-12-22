@@ -2051,7 +2051,7 @@ int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
         vma_free(vma);
         return -(int)T_E_NOMEM;
     }
-    if (!proc_shared_map_charge(p, (u32)v->page_count)) {
+    if (!addrspace_charge_waterhole_map(as, (u32)v->page_count, exempt)) {
         vma_remove_in(as, vma);
         vma_free(vma);
         return -(int)T_E_NOMEM;

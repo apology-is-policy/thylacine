@@ -4,7 +4,8 @@
 //
 // Whoever takes an offer off its box owns it and releases it. That happens under the
 // box's lock, so it happens once, and the release runs under no lock at all, because
-// the last descriptor of a file may close there.
+// the last descriptor of a file may close there. A program also chooses how much there
+// is to release, for whoever closes the end it waits at: the release yields as it goes.
 
 #include <thylacine/dev.h>
 #include <thylacine/errno.h>
@@ -12,6 +13,7 @@
 #include <thylacine/handle.h>
 #include <thylacine/mycelium.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>
@@ -153,8 +155,8 @@ struct offer *mycelium_left_locked(struct HandleTable *t, struct Spoor *c) {
 // =============================================================================
 
 static u32 offered_bucket(const struct Spoor *c) {
-    _Static_assert(HANDLE_OFFERED_BUCKETS == 64, "the top six bits");
-    return (u32)(((u64)(uintptr_t)c * 0x9E3779B97F4A7C15ull) >> 58);
+    _Static_assert(HANDLE_OFFERED_BUCKETS == 256, "the top eight bits");
+    return (u32)(((u64)(uintptr_t)c * 0x9E3779B97F4A7C15ull) >> 56);
 }
 
 struct offered *offered_find_locked(const struct HandleTable *t, const struct Spoor *c) {
@@ -249,11 +251,17 @@ static struct offer *file_release(struct HandleTable *by, struct Spoor *c,
     return more;
 }
 
+#define RELEASE_STRIDE 64u      // files between two yields
+
 void mycelium_release(struct offer *list) {
+    u32 files = 0;
     while (list) {
         struct offer *o = list;
         list = o->next;
-        for (u32 i = 0; i < o->n; i++) list = file_release(o->by, o->file[i].c, list);
+        for (u32 i = 0; i < o->n; i++) {
+            list = file_release(o->by, o->file[i].c, list);
+            if (++files % RELEASE_STRIDE == 0) (void)sched_yield_hint();
+        }
         __atomic_fetch_sub(&g_files_live, o->n, __ATOMIC_RELAXED);
         __atomic_fetch_sub(&g_offers_live, 1u, __ATOMIC_RELAXED);
         handle_table_put(o->by);
@@ -295,10 +303,8 @@ static s64 offer_locked(struct HandleTable *t, hidx_t end, const struct handle_f
     else if (b->files[!side] > OFFER_WAITING_MAX - o->n)    rc = -T_E_AGAIN;
     else {
         for (u32 i = 0; i < o->n; i++) {
-            struct Spoor *c = o->file[i].c;
-            spoor_ref(c);
-            spoor_fd_ref(c);
-            offered_add_locked(t, c, spare);
+            spoor_ref(o->file[i].c);
+            spoor_fd_ref(o->file[i].c);
         }
         handle_table_get(t);
         o->by = t;
@@ -307,7 +313,11 @@ static s64 offer_locked(struct HandleTable *t, hidx_t end, const struct handle_f
         box_put(b, !side, o);
         rc = (s64)o->number;
     }
-    box_unlock(b);          // and now it may be claimed and gone
+    box_unlock(b);
+    // Now it may be claimed, but not gone: a release needs t's lock for the first of
+    // these records. The peer's claims do not wait for them all to be found.
+    if (rc > 0)
+        for (u32 i = 0; i < o->n; i++) offered_add_locked(t, o->file[i].c, spare);
     return rc;
 }
 

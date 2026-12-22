@@ -1670,7 +1670,8 @@ struct proc_fork_carve proc_fork_carve(const struct Proc *parent, caps_t caps_at
 
 static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
                           caps_t caps_mask, const struct fork_context *fc,
-                          bool birth_hold, bool init, struct MemoryAccount *account) {
+                          bool birth_hold, bool init, struct MemoryAccount *account,
+                          const struct handle_endowment *files) {
     // RFPROC alone, or RFPROC|RFMEM (LINEAGE L-3). The remaining reserved flags
     // -- RFNAMEG, RFFDG, RFCRED, RFNOTEG, RFNOWAIT, RFREND, RFENVG -- still
     // extinct: each shares a different per-Proc structure and each arrives with
@@ -2091,6 +2092,13 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
         handle_table_copy_into_hooked(child, parent,
                                       sf.dst ? viv_socktab_fork_snapshot : NULL, &sf);
         viv_socktab_fork_finish(child, &sf);
+    } else if (files) {
+        int rc = handle_table_endow(child, files);
+        if (rc < 0) {
+            child->state = PROC_STATE_ZOMBIE;
+            proc_free(child);
+            return rc;
+        }
     }
 
     // LINEAGE L-3b: the other step that differs between the two child shapes.
@@ -2302,12 +2310,12 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
 }
 
 int rfork(unsigned flags, void (*entry)(void *), void *arg) {
-    return rfork_internal(flags, entry, arg, CAP_NONE, NULL, false, false, NULL);
+    return rfork_internal(flags, entry, arg, CAP_NONE, NULL, false, false, NULL, NULL);
 }
 
 int rfork_forked(unsigned flags, const struct fork_context *fc) {
     if (!fc) extinction("rfork_forked with NULL fork_context");
-    return rfork_internal(flags, NULL, NULL, CAP_NONE, fc, false, false, NULL);
+    return rfork_internal(flags, NULL, NULL, CAP_NONE, fc, false, false, NULL, NULL);
 }
 
 // The caps-bearing fork: identical to rfork_forked but with an explicit
@@ -2323,30 +2331,31 @@ int rfork_forked(unsigned flags, const struct fork_context *fc) {
 int rfork_forked_with_caps(unsigned flags, const struct fork_context *fc,
                            caps_t caps_mask) {
     if (!fc) extinction("rfork_forked_with_caps with NULL fork_context");
-    return rfork_internal(flags, NULL, NULL, caps_mask, fc, false, false, NULL);
+    return rfork_internal(flags, NULL, NULL, caps_mask, fc, false, false, NULL, NULL);
 }
 
 int rfork_with_caps(unsigned flags, void (*entry)(void *), void *arg,
                     caps_t caps_mask) {
-    return rfork_internal(flags, entry, arg, caps_mask, NULL, false, false, NULL);
+    return rfork_internal(flags, entry, arg, caps_mask, NULL, false, false, NULL, NULL);
 }
 
 int rfork_spawn_under(unsigned flags, void (*entry)(void *), void *arg,
-                      caps_t caps_mask, bool held, struct MemoryAccount *account) {
-    return rfork_internal(flags, entry, arg, caps_mask, NULL, held, false, account);
+                      caps_t caps_mask, bool held, struct MemoryAccount *account,
+                      const struct handle_endowment *files) {
+    return rfork_internal(flags, entry, arg, caps_mask, NULL, held, false, account, files);
 }
 
 #ifdef KERNEL_TESTS
 int rfork_spawn_held(unsigned flags, void (*entry)(void *), void *arg,
                      caps_t caps_mask) {
-    return rfork_internal(flags, entry, arg, caps_mask, NULL, true, false, NULL);
+    return rfork_internal(flags, entry, arg, caps_mask, NULL, true, false, NULL, NULL);
 }
 #endif
 
 int rfork_init(void (*entry)(void *), void *arg, caps_t caps_mask) {
     if (__atomic_exchange_n(&g_init_id_taken, true, __ATOMIC_RELAXED))
         extinction("rfork_init: init's pid is already taken");
-    return rfork_internal(RFPROC, entry, arg, caps_mask, NULL, false, true, NULL);
+    return rfork_internal(RFPROC, entry, arg, caps_mask, NULL, false, true, NULL, NULL);
 }
 
 // =============================================================================
