@@ -22,6 +22,25 @@ needed the operator.
 
 
 ---
+## 2026-12-22, evening (leda): B-4's kernel half and its Pouch half, three audit rounds, ten votes -- each round found a way out of the confinement that the one before had not asked about
+
+Third run of the day, on Opus 5.6, branch thylacine-leda, e70167cd7 to 671bd7e63. Reviewers were Opus 5.6 too, so what they brought was a fresh reading and not another family of model. Nothing is pushed and nothing is on `main`.
+
+**What landed.** `SYS_HYPHA` and `SYS_WATERHOLE` (a message channel, a memory object), `SYS_OFFER` and `SYS_CLAIM` (how a handle crosses), and `SPAWN_EXT_ROOT` (a child born with a chosen root, or with none). A child born with none is confined. `view` and `gallery` decode their pictures in such a child. In Pouch, patch 0073 makes `socketpair` a hypha and `memfd_create` a waterhole. `mycelium-probe` runs the whole of it as two real programs, and asks from inside a confined child for everything it should not reach; an ordinary child asks the same and gets it.
+
+**The confinement was found open three times.** Round 1: the child could fork, and its copies outlived the kill; it could also print on the system console. Round 2: a child that served 9P to itself never finished its last close, so its parent waited for ever; and a file it had for reading could be given another mode. Round 3: it could open the file again from its own handle, with rights the handle did not have. The reason is the same each time: the design listed what I had thought of. Round 1's lesson was to walk the whole system call table once, and the walk then done asked what each call does, not what a second handle to the same file may do. A confined process has six rules now; three are operator votes that no draft of the design had.
+
+**Two reviewers' fixes were wrong.** One would have broken the boot, and I took it unchecked: a `/srv` name stays taken until the process that posted it exits, not until the listener closes. The other would have asked every program for the write right on a shared map file. Tapestry, SDL, Mesa and Lictor all open that file for reading and write through the mapping, so every window would have gone. A full census found it before the operator was asked, though I had already announced the question. A reviewer's finding is evidence; the fix beside it is a guess like any other.
+
+**A wrong statement to the operator.** I said that no program registers a file with a Loom ring unless it is a 9P server's. `loom-smoke` did, on purpose, and the next boot stopped there. My search had been cut at 50 lines, and the line was in the part I did see, misread. A census is never cut now.
+
+**Uncounted memory was the other thread.** Channel queues, pipe rings and a ring's held operations all came from the kernel's own heap, where no budget sees them. All three come from the user pool now. A ring's largest size costs 384 pages for it, against 128.
+
+**Measured.** Round 1's 49 planted faults were each red by the test meant for them, on 36769737b; round 2's 20 on beb665011, where the suite was 2853 of 2853; five more on f4271ee97, 2854 of 2854. `loom_order.tla` gives its documented results on the code of 671bd7e63. Two reviewers of round 3 returned 1 P0, 2 P1, 1 P2 and 6 P3; all have a fix, a dated entry in the list of open bugs, or a stated reason.
+
+**Open.** No full boot has passed since beb665011: f4271ee97 stopped in `loom-smoke`, e03e7fd72 in `pouch-hello-sockets`, and what came after them has only been compiled. Round 4 reads the fixes of round 3 now. Then the SMP gate, the sanitizers, three pictures, and `main`.
+
+---
 ## 2026-12-22, later (leda): B-4 modelled before its code -- the model removed a rule the design had, and could not have found what a reviewer then added
 
 Second run of the day, on Opus 5.6, branch thylacine-leda. Models and scripture only: nothing was built or booted. TLC ran on kora beside main's jobs, with main's consent each time.
