@@ -23,6 +23,20 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 22:11Z-22:45Z): six more silent forms in the new gate, and a third of its lexing gone
+
+- **Rereading beat the corpus again.** While 2,440 faults were being planted I read the "reads nothing" arms as an attacker would. `while (*s) ((volatile struct regs *)p)->dr = *s++;` passed in silence: the reader took `(*s)(..)` for a
+  call through a pointer and never asked what stood before it. That is ordinary driver code, and none of the 15,469 old shapes has it. `*(p ?: q)` was the second (S29-331, S29-332).
+- **The check on the accessors was the weakest part, and the installed gate shares it** (S29-330): it read the first string of each `__asm__ volatile(` only. A second asm without the `volatile`, an `asm goto`, or a second string beside the
+  first could put a write-back instruction into io_read32() itself. The kernel has none. The new check wants one definition, one asm, its words and its whole template exact.
+- **Clang can judge small texts by the hundred thousand.** 275,812 generated texts, of which 30,127 are C, took 80 seconds on kora; a draft is compared with those answers in five on the Mac. Two fuzzers came with it. The one for
+  declarations found two more silent forms (`typedef __attribute__((..)) volatile u32 t;` and an old-style parameter); two more, across files and beside a literal, came from reading (S29-333).
+- **The lexing layer is written anew around refusals.** Counted first in this tree and in main's: no line splice outside a directive, none without a blank before it, no comment that runs on from a directive, no `_Pragma`, no quote right
+  after a word, no bracket that pairs in some configurations only. So all of those are refused, and what read them is gone: 990 lines are 817, without the self-test. The old shapes and the pool give the same verdicts but for the forms refused now.
+- **943 of the 2,440 faults stayed alive on the first candidate.** Too many to excuse one by one, so the runner now asks 14,741 texts of each and keeps those that tell it; what no text tells is dead code or a sentinel moved by one. Half
+  of that run is going on kora; its first 300 faults already took out duplicated word lists and a hand-made cache.
+- **Not done:** the third fuzzer, which cuts functions with random `#ifdef`s and judges both configurations, has not met clang yet. No review has read the new file, nothing is installed, and the kernel edits in eight files have still not run.
+
 ## 2026-12-22 (corona, 21:39Z-22:10Z): the new gate gets its self-test, and rereading it found what 15,469 shapes had not
 
 - **What was left unread is read.** 221 shapes held an access on a line with no report, and each goes back to a declaration the gate refuses. About 947 more, which differed in column only, came down to one by the same filter. With
