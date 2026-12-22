@@ -1899,7 +1899,7 @@ impl Net {
     fn udp_host(&self, n: u32) -> dgram::Host {
         let mut r = [0u8; 2];
         if self.udp.local(n).is_none() {
-            // Unfilled on a refusal: the port is then one that can be guessed.
+            // netd does not start without this call (main.rs).
             let _ = unsafe { libthyla_rs::t_getrandom(r.as_mut_ptr(), r.len(), 0) };
         }
         dgram::Host {
