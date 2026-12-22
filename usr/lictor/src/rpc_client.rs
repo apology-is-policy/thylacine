@@ -3,11 +3,11 @@ use alloc::{vec, vec::Vec};
 use libdriver::Error;
 use libthyla_rs::{t_open, t_close, t_read, t_write, T_WALK_OPEN_FROM_ROOT, T_OREAD, T_ORDWR};
 use crate::{framing, gpu_api::{Request, Stats}, wire::{Reader, Wire, MAX_PACKET}};
-pub struct Client { fd: i64, sequence: u64, failed: bool, stats: Stats }
+pub struct Client { fd: i64, sequence: u64, failed: bool, stats: Stats, asked: u16 }
 impl Client {
     pub fn connect() -> Result<Self, Error> {
         let fd = open(b"ctl", T_ORDWR)?;
-        Ok(Self { fd, sequence: 0, failed: false, stats: Stats::default() })
+        Ok(Self { fd, sequence: 0, failed: false, stats: Stats::default(), asked: 0 })
     }
     pub fn failed(&self) -> bool { self.failed }
     /// Lose this side's transport to the broker. The descriptor stays open, so
@@ -23,14 +23,16 @@ impl Client {
         match self.exchange(request) {
             Ok(result) => {
                 let bytes = result?;
-                let mut r = match Reader::new(&bytes) {
-                    Ok(r) => r, Err(_) => { self.failed = true; return Err(Error::BadField); }
-                };
-                let value = R::get(&mut r).and_then(|v| { r.finish()?; Ok(v) });
-                match value {
-                    Ok(v) => Ok(v),
-                    Err(_) => { self.failed = true; Err(Error::BadField) }
-                }
+                let value = Reader::new(&bytes).and_then(|mut r| { let v = R::get(&mut r)?; r.finish()?; Ok(v) });
+                value.map_err(|_| {
+                    // The two ends disagree on the answer's type, which no
+                    // compiler sees across the wire: say which answer.
+                    self.failed = true;
+                    let _ = libthyla_rs::t_putstr(&alloc::format!(
+                        "lictor client: the answer to request {} ({} bytes) does not read as it should\n",
+                        self.asked, bytes.len()));
+                    Error::BadField
+                })
             }
             Err(e) => { self.failed = true; Err(e) }
         }
@@ -38,6 +40,8 @@ impl Client {
     fn exchange(&mut self, request: Request) -> Result<Result<Vec<u8>, Error>, Error> {
         let sequence = self.sequence.checked_add(1).ok_or(Error::Hardware)?;
         let mut payload = Vec::new(); request.put(&mut payload);
+        // The version, then the request's code.
+        self.asked = payload.get(2..4).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
         let packet = framing::encode(sequence, &payload).map_err(|_| Error::BadField)?;
         let mut off = 0;
         while off < packet.len() {
@@ -82,8 +86,7 @@ impl Client {
 const READ_MAX: usize = 4096;
 /// One file of the broker's tree, on a connection of its own.
 pub fn open(name: &[u8], mode: u32) -> Result<i64, Error> {
-    let root = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/srv/lictor".as_ptr(), 11, T_OREAD) };
-    if root < 0 { let _ = libthyla_rs::t_putstr(&alloc::format!("lictor client: connect root {}\n", root)); return Err(Error::Hardware); }
+    let root = root()?;
     let fd = unsafe { t_open(root, name.as_ptr(), name.len(), mode) };
     unsafe { t_close(root); }
     if fd < 0 {
@@ -91,5 +94,18 @@ pub fn open(name: &[u8], mode: u32) -> Result<i64, Error> {
         return Err(Error::Hardware);
     }
     Ok(fd)
+}
+/// The broker's tree, on a connection of its own.
+pub fn root() -> Result<i64, Error> {
+    let root = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/srv/lictor".as_ptr(), 11, T_OREAD) };
+    if root < 0 {
+        let _ = libthyla_rs::t_putstr(&alloc::format!("lictor client: connect root {}\n", root));
+        // The broker refuses a peer by closing it at its accept, which fails this
+        // connect's 9P handshake with EIO; a broker that is gone leaves no name.
+        let refused = matches!(libthyla_rs::err::Error::from_syscall_return(root),
+                               Err(libthyla_rs::err::Error::Io));
+        return Err(if refused { Error::Refused } else { Error::Hardware });
+    }
+    Ok(root)
 }
 impl Drop for Client { fn drop(&mut self) { unsafe { t_close(self.fd); } } }

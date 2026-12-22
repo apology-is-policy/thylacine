@@ -6502,9 +6502,9 @@ impl Conn {
     /// flow on `fid` (Weft-6b; the first time the flow goes zero-copy). Resolve
     /// `fid -> connection N`, ensure N has a ring (lazily allocate + register on
     /// first use), and answer Rweft with the kernel-scoped share_id + geometry.
-    /// The share_id rides the kernel's OWN Tweft round-trip back to the kernel
-    /// (it never reaches the guest -- the RDMA-rkey shape), so a guest cannot
-    /// forge one. A weft is meaningful ONLY on an opened /net/<proto>/N/data fid
+    /// The share_id rides the kernel's OWN Tweft round-trip back to the kernel,
+    /// which takes a share only on a session its maker serves: this Proc, for a
+    /// ring it registered. A weft is meaningful ONLY on an opened /net/<proto>/N/data fid
     /// of a live connection; any other fid (ctl/listen/dir, a dead slot) is
     /// fail-closed (the guest's SYS_WEFT_MAP then returns -1 and the flow stays on
     /// the byte-copy path -- a denied ring is never fatal).

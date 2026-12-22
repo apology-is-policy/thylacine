@@ -60,6 +60,8 @@ macro_rules! say {
 mod paneplace;
 #[path = "../../halcyond/src/session_seat.rs"]
 mod session_seat;
+#[path = "../../halcyond/src/relink.rs"]
+mod relink;
 // Use the shipped pump and syscall adapter, not a probe reimplementation.
 extern crate self as halcyond;
 #[path = "../../halcyond/src/servicewire.rs"]

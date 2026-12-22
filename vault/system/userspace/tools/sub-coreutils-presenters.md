@@ -28,7 +28,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-11-11
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -203,7 +203,9 @@ as it is found, never collected, since one line can hold as many matches as
 bytes.
 
 The eight presenters that write through `OutSink` (`ls`, `pelt`, `ns`, `qid`,
-`realm`, `stat`, `ps` and `grep`) treat a reader that goes away as no error:
+`realm`, `stat`, `ps` and `grep`) write each row whole, however many pieces
+built it (the sink holds output to the line, 2026-12-14, vote M80), and
+treat a reader that goes away as no error:
 once a write finds the reader gone (EPIPE), each prints nothing to stderr and
 keeps its status.
 `grep`'s status is its verdict, so it stops at once only if a line has been

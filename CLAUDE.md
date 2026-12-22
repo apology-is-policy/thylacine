@@ -139,7 +139,7 @@ One line each. The authoritative text, with the full enforcement cells, is `ARCH
 | I-29 | Loom: exactly one terminal CQE; no stale; CQ never overfilled | `loom*.tla` |
 | I-30 | Loom submit-time capability pin; no post-check re-read of the shared ring | `loom.tla` buggy cfgs |
 | I-31 | ASID rollover: no cross-generation aliasing | `asid.tla` |
-| I-32 | Resource floor: pages/VMAs per ADDRESS SPACE (cap on the AddrSpace), threads/children per Proc; fail clean, never extinct | ARCH 28 + prose + tests |
+| I-32 | Resource floor: pages/VMAs per ADDRESS SPACE (cap on the AddrSpace), threads/children/fids per Proc; fail clean, never extinct | ARCH 28 + prose + tests |
 | I-33 | Namespace name retention is non-load-bearing (resolver never reads `->path`) | prose + tests |
 | I-34 | Driver authority bound to its warden-granted allowance (MMIO/IRQ/DMA/PCI); never widened; revoked on unbind | `allowance.tla` + tests |
 | I-35 | Mandate attenuation + revocation -- initial policy core; kernel half pending | `mandate.tla` (initial) |

@@ -321,8 +321,12 @@ bool sched_wake_preempts(u32 woken_band, u32 cur_band, bool cur_is_idle);
 // ready_on enqueue test to prove placement landed on the intended CPU.
 bool sched_in_cpu_tree(unsigned cpu, struct Thread *t);
 // Tests only: take t off `cpu`'s run tree if that tree holds it, asking no
-// other CPU's. True if it did.
+// other CPU's. True if it did, and t is then claimed as sched_claim_for_test's are.
 bool sched_remove_from_cpu_for_test(unsigned cpu, struct Thread *t);
+// Tests only: take t off the run tree that holds it, under that tree's lock, and
+// mark it claimed, so no pick or steal can find it and thread_free takes it.
+// False when no tree holds it: it is running, asleep, exited, or a peer took it.
+bool sched_claim_for_test(struct Thread *t);
 #endif // KERNEL_TESTS
 
 // Test-support accessors (gated by KERNEL_TESTS, #61): both are exercised only
@@ -336,15 +340,22 @@ bool sched_remove_from_cpu_for_test(unsigned cpu, struct Thread *t);
 //   - sched_clear_need_resched_for_test (RW-11 SA-1b): clears a CPU's
 //     need_resched so a unit test can establish a clean baseline before
 //     exercising the same-CPU wake-preempt path.
+//   - sched_cpu_has_queued_work_for_test (TI-4c): is any thread queued on
+//     `cpu`'s non-IDLE bands, pinned or not -- what the idle park's re-check
+//     and the yield hint ask.
 //   - sched_cpu_has_surplus_for_test (TI-4c): the busy-tick overload-kick
-//     decision for `cpu` -- true iff a non-IDLE run-tree band head is non-NULL
-//     (migratable surplus). The unit test asserts a queued NORMAL thread makes
-//     it true and a band-IDLE thread does not.
+//     decision for `cpu` -- true iff a non-IDLE band holds a thread that is not
+//     cpu_pinned (what a woken peer's try_steal could take). False, with
+//     *contended_out set, when a peer held the run-tree lock and nothing was
+//     looked at.
 #ifdef KERNEL_TESTS
 bool sched_need_resched_pending(unsigned cpu);
 void sched_clear_need_resched_for_test(unsigned cpu);
-bool sched_cpu_has_surplus_for_test(unsigned cpu);
+bool sched_cpu_has_queued_work_for_test(unsigned cpu);
+bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out);
 void sched_set_need_resched_for_test(unsigned cpu);   // #360 gate test
+void sched_capacity_override_for_test(const u32 *caps, unsigned n);
+bool sched_notify_enabled_for_test(void);
 #endif /* KERNEL_TESTS */
 
 // #361 (audit-360 F2): extinction tail of the EL0-return preempt-count leak
@@ -413,16 +424,11 @@ u64 sched_cpu_ctxt(unsigned cpu);
 // runnable on the calling CPU, requeue the caller (sched() with prev RUNNING
 // -- the modeled StartSwitch kind="yield") and dispatch it; if the only local
 // tree occupant is the pinned idle, return false WITHOUT switching (skipping
-// the pointless idle bounce). Lock-free advisory peek (the TI-4c
-// cpu_has_surplus_for_kick predicate); a hint, never a fairness guarantee.
+// the pointless idle bounce). Lock-free advisory peek (the
+// cpu_has_queued_work head predicate); a hint, never a fairness guarantee.
 // Returns whether it dispatched.
 bool sched_yield_hint(void);
 
-
-// Internal — called by thread_free if t->state == THREAD_RUNNABLE so the
-// run tree doesn't carry a dangling pointer. Idempotent: safe to call
-// on an already-not-in-tree thread.
-void sched_remove_if_runnable(struct Thread *t);
 
 // A thread switching in on `cpu`: its dispatch count, migrations and last
 // CPU. sched() and thread_switch call it, with IRQs masked.

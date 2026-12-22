@@ -303,7 +303,7 @@ fn grep_path(out: &mut io::OutSink, path: &str, pat: &[u8], f: &Flags, how: Oper
 /// match, as GNU's `-q` searches. With no match that reads all the command
 /// would have read for a reader; after one, no later operand (nor its error) is
 /// reached.
-fn stopped(out: &io::OutSink, found: bool) -> bool {
+fn stopped(out: &mut io::OutSink, found: bool) -> bool {
     out.failed() && (found || !out.reader_gone())
 }
 
@@ -448,7 +448,7 @@ fn run(args: Args) -> i64 {
         }
     } else {
         for path in files {
-            if stopped(&out, any_match) {
+            if stopped(&mut out, any_match) {
                 break;
             }
             let (a, e) = grep_path(&mut out, path, pat, &f, Operand::Named { prefix: show_prefix }, any_match);

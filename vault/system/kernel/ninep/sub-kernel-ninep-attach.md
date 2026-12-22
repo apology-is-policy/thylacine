@@ -12,8 +12,17 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-08
+updated: 2026-12-22
 ---
+## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
+
+`p9_attached_defer_close` hands a fid it queues to the kernel (`p9_client_fid_queue`, in the
+queuing close's class): its binder is uncharged, and a walk at its limit waits for the closer's
+push as for a staged reservation. `closer_serve` unqueues a fid whose Tclunk it never sent
+(`p9_client_fid_unqueue`, which signals progress), so nothing waits for it. `p9_attached_root_spoor`
+installs `attached_reclaim` with the orphan sink; it calls `dev9p_reclaim` with this session as the
+owner, so a reclaimed Tclunk that cannot be sent goes to this closer.
+
 ## A closer entry may be a job alone (B-3h2, 2026-10-29)
 
 `p9_attached_defer_close(a, P9_NOFID, job)` queues a job with no fid. The
@@ -29,7 +38,10 @@ it wrote for: the run is dropped and the error latches for that open's next
 write, fsync or close. A flush a death cancelled keeps its run for the close that
 follows. Test: `p9_closer.dying_lock_release_flushes_shared_run`.
 It asserts one write, the Tclunk after it, the shared fid left open,
-`jobs` +1, `sent` +1, and `dropped` and `refused` unchanged.
+`jobs` +1, `sent` +1, and `dropped` and `refused` unchanged. A dying last close of
+an open that something else still holds queues the same job, whether the holder is
+a reference or the image cache's keep: `p9_closer.dying_last_close_with_holder`
+and `p9_closer.dying_last_close_with_cache_keep`.
 
 ## The create ends are the conn's (2026-10-19, B-3e M7)
 
@@ -49,6 +61,12 @@ client. `SYS_ATTACH_9P` stamps (the attacher, PRINCIPAL_INVALID) in
 attaches through a conn whose opener, poster and attaching Proc are three
 different principals: the opener and the poster may create, the attacher may
 not.
+
+Beside the ends it stamps the serving Proc, `p9_client_set_server(client,
+srvconn_server_stripes(cn))`: the poster by its `stripes`, not its principal, which
+other Procs share. SYS_WEFT_MAP claims a share only for that Proc
+([[sub-kernel-weft]]). `SYS_ATTACH_9P` stamps none, because the kernel does not know
+who serves a caller-supplied transport.
 
 ## Purpose
 
@@ -89,6 +107,11 @@ Tclunk is sent.
   client's orphan sink (`attached_orphan_sink`), so no walk runs on the
   client without a place for a flushed walk's late fid. Every production
   publisher goes through it (SYS_ATTACH_9P, `srvconn_attach_dev9p_root`).
+- Each closer entry records its Tclunk's class (`p9_closer_entry.exempt`, FT-3a1,
+  2026-12-15): `p9_attached_defer_close` the caller's (`p9_client_caller_exempt`, the close
+  that queued it), `attached_orphan_sink` the binding walk's; `closer_send` sends it with
+  `p9_client_clunk_async_for`, so the Tclunk's reservation carries the right class at the
+  reserve boundary (ARCH 21.12 part 6).
 - The closer: `p9_attached_defer_clunk(a, fid)` queues a bound fid whose
   Tclunk the caller could not send (`-P9_E_AGAIN` from the client), taking a
   session reference; it never sleeps (a non-blocking `kmalloc`, a leaf

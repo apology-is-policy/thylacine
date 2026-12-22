@@ -1047,7 +1047,11 @@ static void pts_test_interaction_lifecycle(void) {
 // fixture: version/attach consume frozen wire replies; no walk is performed.
 // In particular, no caller supplies the
 // observer's stripes to sys_pty_register_for_proc.
-static struct p9_client pti_front_clients[2];
+static void *fx_pti_front_clients_slot;
+static struct p9_client *fx_pti_front_clients(void) {
+    return test_fixture(&fx_pti_front_clients_slot, 2 * sizeof(struct p9_client));
+}
+
 static u8 pti_front_rx[2][64];
 static void pts_test_interaction_front(void) {
     const char *failure = NULL;
@@ -1071,7 +1075,7 @@ static void pts_test_interaction_front(void) {
         srvconn_set_byte_mode(conns[i]);
         PTI_FRONT_CHECK(p9_srvconn_transport_init(&transports[i], conns[i]) == 0,
                         "HI1 front adapter initialized");
-        PTI_FRONT_CHECK(p9_client_init(&pti_front_clients[i], 0, SRVCONN_MSIZE,
+        PTI_FRONT_CHECK(p9_client_init(&fx_pti_front_clients()[i], 0, SRVCONN_MSIZE,
             p9_srvconn_transport_ops(&transports[i]), pti_front_rx[i], 64) == 0,
             "HI1 front client initialized");
         initialized[i] = true;
@@ -1083,9 +1087,9 @@ static void pts_test_interaction_front(void) {
         };
         PTI_FRONT_CHECK(srvconn_server_send(conns[i], replies, sizeof(replies)) == sizeof(replies),
                         "HI1 front handshake replies staged");
-        PTI_FRONT_CHECK(p9_client_handshake(&pti_front_clients[i], NULL, 0, NULL, 0, 1001) == 0,
+        PTI_FRONT_CHECK(p9_client_handshake(&fx_pti_front_clients()[i], NULL, 0, NULL, 0, 1001) == 0,
                         "HI1 front real transport handshake");
-        roots[i] = dev9p_attach_client(&pti_front_clients[i], 0);
+        roots[i] = dev9p_attach_client(&fx_pti_front_clients()[i], 0);
         PTI_FRONT_CHECK(roots[i], "HI1 front root attached");
     }
     roots[0]->qid.path = 940;
@@ -1182,8 +1186,8 @@ cleanup:
     for (unsigned i = 0; i < 2; ++i) {
         if (roots[i]) spoor_clunk(roots[i]);
         if (initialized[i]) {
-            (void)p9_client_close(&pti_front_clients[i]);
-            p9_client_destroy(&pti_front_clients[i]);
+            (void)p9_client_close(&fx_pti_front_clients()[i]);
+            p9_client_destroy(&fx_pti_front_clients()[i]);
         } else if (transports[i].cn) {
             struct p9_transport_ops ops = p9_srvconn_transport_ops(&transports[i]);
             (void)ops.close(ops.ctx);

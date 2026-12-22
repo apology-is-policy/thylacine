@@ -8,6 +8,8 @@
 #include <thylacine/types.h>
 
 #define ACCOUNT_VERSION 1u
+// The query's second record, `struct account_query2`; every other record is version 1.
+#define ACCOUNT_QUERY_VERSION2 2u
 
 // In place of a handle, the caller's own account. No handle is negative.
 #define ACCOUNT_SELF (-1)
@@ -79,6 +81,14 @@ struct account_query {
     struct account_class c[ACCOUNT_CLASSES];
 };
 
+// ACCOUNT_QUERY version 2: version 1's record, then the 9P fid slots of the account and its
+// descendants (section 15). Slots, not bytes; `reserved` is 0 and `limit` ACCOUNT_LIMIT_NONE
+// while the count refuses nothing.
+struct account_query2 {
+    struct account_query q;
+    struct account_class fids;
+};
+
 // ACCOUNT_CHILD: `h.incarnation` is the account being subdivided. The call returns the new
 // account's control handle and `created` carries its incarnation.
 struct account_child_rec {
@@ -116,6 +126,9 @@ _Static_assert(__builtin_offsetof(struct account_query, headroom) == 40,
 _Static_assert(__builtin_offsetof(struct account_query, awaiting_device) == 64,
                "account_query ABI: awaiting_device@64");
 _Static_assert(__builtin_offsetof(struct account_query, c) == 72, "account_query ABI: c@72");
+_Static_assert(sizeof(struct account_query2) == 192, "account_query2 ABI: 192 bytes");
+_Static_assert(__builtin_offsetof(struct account_query2, fids) == 168,
+               "account_query2 ABI: fids@168");
 _Static_assert(sizeof(struct account_child_rec) == 32, "account_child_rec ABI: 32 bytes");
 _Static_assert(__builtin_offsetof(struct account_child_rec, created) == 24,
                "account_child_rec ABI: created@24");

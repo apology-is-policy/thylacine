@@ -223,7 +223,9 @@ the H-4 file format at v1 (a save is the active workspace's tree).
     the display: with no session tile visible, the first leaf of the active
     root that is not backgrounded takes it (an empty pane, whose keys are
     dropped). **The console leaf never moves**: Super+Shift+N refuses a
-    backgrounded leaf.
+    backgrounded leaf. After a move the focus goes to the tile that has it
+    after a close: the one the moved tile's stack or split opens next. However the
+    focus moves, every stack and tab above the focused tile opens on it.
   - **The departure** (the declared seat's conn closes, or `session off`):
     the fresh panes close and the workspace holding the console renderer's
     leaf becomes the active one; the reap drops the others, now empty. So

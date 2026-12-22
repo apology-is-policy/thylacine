@@ -117,6 +117,20 @@ Old CONFIGURE serials must not resize the new generation. Same-size redraw
 notifications still invalidate the model's paint cache. Repeated visibility
 changes coalesce; an obsolete acknowledgement cannot free visible pixels.
 
+A client takes a waiting Suspend offer ahead of its other events (libtapestry's
+`poll_event`), so a size offered to a surface since hidden is acknowledged as
+dormant geometry and maps nothing. A resize maps the new generation beside the
+old one. If that does not fit, the client closes the old mapping, which the new
+generation has no use for, and maps once more. If it still does not fit, the
+surface stands without pixels: the terminal and its program are untouched, and
+the next CONFIGURE or the next reveal tries again.
+
+A session that rebuilds its layout on a restarted compositor creates each
+terminal's surface at 1x1 and lays nothing out for it until its first size
+arrives, by a CONFIGURE when it is on screen or by a Resume when it is first
+shown (COMPOSITOR-SUPERVISION.md section 10). This is the size of a surface
+not yet shown, never of a terminal: no program is told of it.
+
 ## Backend lifetime proof
 
 Invisible is not a release fence. Tapestry's current normal present dispatch

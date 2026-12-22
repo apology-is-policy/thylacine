@@ -25,6 +25,9 @@ pub(super) struct Plane {
     uploaded: bool,
     image: Option<(Shape, u16)>,
     visible: bool,
+    /// The plane may show the pointer: set before the command that shows it, and
+    /// cleared by a proven hide alone.
+    maybe_shown: bool,
     /// The outstanding chain missed its deadline (GPU-DESIGN 4.5.15): the
     /// completion pump retires it late, or abandons the lane at
     /// FENCE_ABANDON_MS, or at a waiting takeover's bound, until it does.
@@ -55,6 +58,7 @@ impl Plane {
             uploaded: false,
             image: None,
             visible: false,
+            maybe_shown: false,
             stalled: None,
             #[cfg(feature = "test-mode")]
             test_stall_next: false,
@@ -343,6 +347,7 @@ impl Gpu {
             self.cursor.image = Some((shape, scale));
             self.cursor.uploaded = true;
         }
+        self.cursor.maybe_shown = true;
         self.cursor_command(0, RESOURCE, x, y, hot, changed || !self.cursor.visible)?;
         self.cursor.visible = true;
         Ok(())
@@ -373,8 +378,13 @@ impl Gpu {
 
     /// The lane waits on a chain past its deadline. The chain need not be a device
     /// fault: it shares the host loop a client's readback holds.
-    pub(super) fn cursor_stalled(&self) -> bool {
+    pub fn cursor_stalled(&self) -> bool {
         self.cursor.stalled.is_some()
+    }
+
+    /// The pointer may be on the glass, and the lane would take the hide.
+    pub fn cursor_hideable(&self) -> bool {
+        self.cursor.maybe_shown && self.cursor.queue.idle()
     }
 
     /// Why the lane takes no chain: abandoned until a late retirement, or failed.
@@ -388,7 +398,16 @@ impl Gpu {
         }
     }
 
-    pub(super) fn cursor_hide_output(&mut self, output: u32) -> Result<(), Error> {
+    /// The device accepted, late, the clear pixels `cursor_hide_output` sent: a
+    /// repeat goes on to the lane's two commands.
+    pub fn cursor_upload_taken(&mut self) {
+        // A picture sent since then is not what was answered.
+        if self.cursor.image.is_none() {
+            self.cursor.uploaded = true;
+        }
+    }
+
+    pub fn cursor_hide_output(&mut self, output: u32) -> Result<(), Error> {
         self.cursor_prepare()?;
         // Some display listeners (notably QEMU VNC) ignore mouse visibility
         // updates. Replace their cached cursor pixels with transparent pixels
@@ -413,6 +432,7 @@ impl Gpu {
         self.cursor_command(output, 0, 0, 0, (0, 0), true)?;
         if output == 0 {
             self.cursor.visible = false;
+            self.cursor.maybe_shown = false;
         }
         Ok(())
     }

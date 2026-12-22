@@ -1,0 +1,108 @@
+#!/usr/bin/env expect
+# ls-gpu-set-aside -- what a dead compositor's device will not give back does not keep the
+# next compositor out (vote M108, docs/COMPOSITOR-SUPERVISION.md section 4).
+#
+# Two levers, both on the kernel command line. THYLACINE_TEST_GPU_SEVER=1 has a test-mode
+# tapestryd lose its broker at the create of a 61x53 surface, and end (ls-gpu-sever).
+# THYLACINE_TEST_SET_ASIDE=1 has a test-mode Lictor take one free of the boot's first
+# retire as refused by the device: the lowest resource the dead compositor had.
+#
+# After the first death Lictor must say it set that one object aside, admit the next
+# compositor, and have told it where to start: tapestryd says so, with resources past the
+# one left. A compositor that started its ids afresh would ask for that one in its
+# bring-up, be refused, and never show a screen. The console re-attaches, a new login's
+# ctl answers, and an SDL program gets a window: surfaces are made and shown.
+#
+# After the second death nothing is refused, so Lictor must say that the ledger holds
+# nothing of the compositor that just died: what the first one left is not the second
+# one's. The third compositor is still told where to start, because the first one's object
+# is still there.
+#
+# Runs under HVF on the ci image.
+
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_TEST_GPU_SEVER) 1
+set ::env(THYLACINE_TEST_SET_ASIDE) 1
+
+source [file join [file dirname [info script]] lib.exp]
+
+# The login's own mount reaches the living compositor, and its lever is armed.
+proc ctl_answers {tag what} {
+    lc_send "cat /dev/tapestry/ctl; echo ctl-$tag"
+    lc_within 30 {
+        -re "display \[0-9]+ \[0-9]+\[^\n]*\n(.|\n)*test-gpu-sever armed\[^\n]*\n(.|\n)*\nctl-$tag" { lc_step $what }
+        -re "\nctl-$tag" { lc_fail "$what: no display line, or no armed lever" }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the ctl read ($tag)" }
+        timeout { lc_fail "$what: the ctl read never returned (30s)" }
+        eof { lc_fail "unexpected EOF at the ctl read ($tag)" }
+    }
+}
+
+# The compositor dies at the create, and the lines of five processes tell the restart, in
+# any order: one alternation is asked until each of `want` has been seen. Returns the
+# resource id the retire left, or 0.
+proc restart {n want} {
+    global refused
+    lc_send "echo 'create 61 53' > /dev/tapestry/surface/new; echo create-$n"
+    set seen {}
+    while {[llength $seen] < [llength $want]} {
+        lc_within 60 {
+            -re {tapestryd: gpu client failed[^\r\n]*[\r\n]|warden: compositor (-> restart|gave up)[^\r\n]*[\r\n]|lictor: test-set-aside: [^\r\n]*[\r\n]|lictor: set aside [^\r\n]*[\r\n]|lictor: retired the gone compositor's [^\r\n]*[\r\n]|lictor: [0-9]+ objects of the gone compositor's cannot[^\r\n]*[\r\n]|lictor: accepted compositor peer|tapestryd: ids of an earlier compositor are in use: [^\r\n]*[\r\n]|aurora: (console re-attached [0-9]+x[0-9]+ cells|FAIL[^\r\n]*[\r\n])|EXTINCTION:} {
+                set m [string trim $expect_out(0,string)]
+                set k ""
+                switch -glob -- $m {
+                    "*EXTINCTION:*"           { lc_extinction_fail "kernel extinction during restart $n" }
+                    "*gpu client failed*"     { set k death }
+                    "*-> restart*"            { set k restart }
+                    "*test-set-aside:*" {
+                        if {![regexp {Unref\(([0-9]+)\) taken as refused} $m -> refused]} { lc_fail "the lever took no free: $m" }
+                        set k lever
+                    }
+                    "*set aside*" {
+                        if {![regexp {set aside 1 of the gone compositor's ([0-9]+) objects} $m -> had] || $had < 2} { lc_fail "not the one object the lever refused: $m" }
+                        set k aside
+                    }
+                    "*retired the gone*"      { set k retired }
+                    "*accepted compositor*"   { set k admitted }
+                    "*ids of an earlier*" {
+                        if {![regexp {resources start past ([0-9]+),} $m -> past] || $past < $refused} { lc_fail "the ids do not start past resource $refused: $m" }
+                        set k told
+                    }
+                    "*console re-attached*"   { set k console }
+                    default                   { lc_fail "restart $n went wrong (seen so far: $seen): $m" }
+                }
+                if {$k ne "" && $k ni $want} { lc_fail "restart $n: not expected here: $m" }
+                if {$k ne "" && $k ni $seen} { lappend seen $k; lc_step "restart $n: $m" }
+            }
+            timeout { lc_fail "restart $n stopped short: saw {$seen} of {$want} (60s without another line)" }
+            eof { lc_fail "unexpected EOF during restart $n" }
+        }
+    }
+}
+
+set refused 0
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+ctl_answers one "the first compositor answers, with the lever armed"
+
+restart 1 {death restart lever aside admitted told console}
+if {$refused == 0} { lc_fail "the lever named no resource" }
+
+lc_send "exit"
+lc_login michael correct-horse-battery-staple-v1
+ctl_answers two "a new login reaches the second compositor"
+lc_send "/bin/sdl-probe 3"
+lc_within 60 {
+    -re {sdl-probe: PASS[^\r\n]*[\r\n]} { lc_step "an SDL program ran with a window of the second compositor's" }
+    -re {sdl-probe: FAIL[^\r\n]*[\r\n]} { lc_fail "the SDL program failed on the second compositor: [string trim $expect_out(0,string)]" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the SDL program" }
+    timeout { lc_fail "the SDL program never finished (60s)" }
+    eof { lc_fail "unexpected EOF at the SDL program" }
+}
+
+restart 2 {death restart retired admitted told console}
+
+lc_send "exit"
+lc_login michael correct-horse-battery-staple-v1
+ctl_answers three "a new login reaches the third compositor"
+lc_pass "gpu-set-aside: resource $refused of the first compositor was set aside, the next two were admitted with ids past it, and the second left nothing of its own"

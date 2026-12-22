@@ -14,6 +14,7 @@ mod typography;
 pub mod skein;
 pub mod keymap;
 pub mod limits;
+pub mod extents;
 pub mod quiescence;
 pub mod fence;
 pub mod cursor_queue;
@@ -23,6 +24,7 @@ pub mod backend;
 pub mod gpu_api;
 pub mod framing;
 pub mod news;
+pub mod gap;
 #[cfg(feature = "guest")]
 pub mod rpc_client;
 #[cfg(feature = "guest")]

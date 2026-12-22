@@ -6,6 +6,7 @@ title: "The hardware allowance — which device, not just whether"
 code:
   - kernel/allowance.c
   - kernel/include/thylacine/allowance.h
+  - kernel/test/test_allowance.c
 audit: hard
 guarded-by: [inv-i34]
 validated-by: [prose, gate-smp]
@@ -13,7 +14,7 @@ locks: []
 abis: []
 design: ["docs/MENAGERIE.md section 4", "specs/allowance.tla"]
 created: 2026-08-02
-updated: 2026-12-10
+updated: 2026-12-21
 ---
 ## Purpose
 
@@ -92,7 +93,10 @@ allowance permits it — so a broad parent may confer any narrowed set, a
 narrowed parent only a subset, and a revoked parent nothing at all (because
 `allowance_permits` is false while revoked). Empty axes confer nothing and
 are trivially within; `dma_max == 0` is special-cased because
-`allowance_permits` rejects size 0 outright.
+`allowance_permits` rejects size 0 outright. For the same reason
+`SYS_MMIO_CREATE` judges the range before it asks the allowance: no bytes, or a
+range past the top, is EINVAL to a narrowed caller as to a broad one
+(`allowance.mmio_create_empty_range_is_einval`).
 
 **Drivers are leaves, and the gate that makes them leaves lives here.**
 `rfork_internal` refuses outright if `allowance_is_narrowed(parent)`. The
@@ -140,16 +144,31 @@ node ∩ manifest is the warden's policy.
 
 ## Error paths
 
-Every rejection is a boolean false or `-1`, except a full handle table at
-commit: `allowance_handle_alloc` answers -1 for a revoke that won the race and
-`handle_alloc`'s -T_E_MFILE for a full table, so a hardware create answers
-EMFILE for a full table and its gate's -1 for a revoke (operator vote M75,
-2026-12-10; the PCI IRQ create keeps its ENOMEM for a revoke). Nothing
-extincts. A NULL Proc is
+A gate's rejection is a boolean false, which each hardware create answers
+-T_E_ACCES. At the commit, `allowance_handle_alloc` answers a revoke that won
+the race -T_E_ACCES, as the gate refuses the same revoked allowance, and
+`handle_alloc`'s -T_E_MFILE for a full table; every hardware create passes
+that answer up unchanged (operator votes M75, 2026-12-10, and M83,
+2026-12-14; [[sub-kernel-syscall-dispatch]]). Nothing extincts. A NULL Proc is
 false (fail-closed). Confer rolls back cleanly: `allowance_clone_into`
 leaves the child NULL on its own allocation failure, so `proc_free`'s
 `allowance_free` is a no-op there, and a *later* spawn failure frees the
 just-cloned allowance through the same path.
+
+Under KERNEL_TESTS, `allowance_revoke_at_commit_for_test(p)` arms a revoke of
+p's allowance at p's next commit, before the re-check: the race a device
+removal wins, out of a test's reach otherwise. It is keyed on one Proc and
+spent once, so another Proc's create cannot consume it; arming NULL disarms.
+`hw_create_fault_arm_for_test(f, p)` lives beside it on the same terms: it arms
+one fault for p's next hardware create -- an allocation that fails, a PCI claim
+table with no free slot, a transport that does not reset -- and
+`hw_create_fault_take_for_test(f)`, called at that step in `mmio_handle.c`,
+`irqfwd.c`, `dma_handle.c` and `pci_handle.c`, spends it for the current Proc
+only ([[sub-kernel-hwcap]]).
+`kernel/test/test_allowance.c` drives the gate, the commit, confer, clone and
+free, and, for each hardware create, the three refusals of authority -- no
+capability, outside the allowance, a revoke at the commit -- each one
+variable away from a create that commits.
 
 ## Performance
 

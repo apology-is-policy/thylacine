@@ -482,6 +482,12 @@ expects are restored for the build. vkQuake then runs unmodified through
    validating host (the v3d fork re-run) the fixed probe measures attach
    semantics rather than manufacturing `INVALID_CONTEXT_ID` from its own
    ordering.
+   **RETIRED (2026-12-22).** Since the device moved to Lictor, a resource id
+   the compositor does not own never reaches the device, so the probe's
+   negative leg measured the broker and its line said "device wedged" on every
+   Venus host. What it measured stands above; the presentable self-test binds
+   a blob on every such boot (`bind=1`, required by the Venus gate), and the
+   SDL prove presents through the Direct arm.
 2. **W-3b — the spec extension** (the fourth class; TLC-green + the buggy
    cfg + measured additivity) — BEFORE the server code.
    **LANDED (2026-08-26):** `tapestry_present.tla` grows the presentable

@@ -10,9 +10,9 @@ validated-by: [prose, gate-interactive]
 locks: []
 hazards: []
 abis: []
-design: ["docs/MAC-RUNNER.md"]
+design: ["docs/MAC-RUNNER.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-11-14
-updated: 2026-11-14
+updated: 2026-12-21
 ---
 ## Purpose
 
@@ -30,10 +30,15 @@ program. Plan 9's newns stands in the same place, between login and rc.
 - It opens `/srv/mac`. That is a 9P-mode service, so the open is a fresh attach made with
   newns's principal, the user's. It mounts the attach's root at `/mnt/mac` (MREPL) in its own
   namespace and closes its descriptor, so the program inherits the mount and not the descriptor.
-- With no `/srv/mac` (ENOENT: not on a Mac, or the driver posted nothing) it says nothing. Any
-  other failure to open or mount is one line on stderr, `newns: /mnt/mac not mounted: <error>`,
-  and newns goes on. An open with no app on the line fails at once, because the driver hangs it
-  up ([[sub-mac-line]]).
+- It mounts `/srv/tapestry`, the compositor's tree, at `/dev/tapestry` the same way (vote M104,
+  COMPOSITOR-SUPERVISION section 10 item 7). `MOUNTS` lists both, in order. joey's mount there
+  is gone before any login (M105), so a login whose mount fails sees an empty directory.
+- With no such service (ENOENT: not on a Mac, no GPU, or nothing posted) it says nothing. Any
+  other failure to open or mount is one line on stderr, `newns: <mount point> not mounted:
+  <error>`, and newns goes on. An open of `/srv/mac` with no app on the line fails at once,
+  because the driver hangs it up ([[sub-mac-line]]). A compositor whose eight connections are
+  taken accepts and closes, which is an I/O error; one that hangs costs the kernel's 5 s attach
+  deadline (`SRVCONN_HANDSHAKE_DEADLINE_NS`), once.
 - Then it execs `<program>` with `<args>` in place. If the exec fails it says
   `newns: <program>: <error>` and exits 127 (not found) or 126, and login sees the session end.
 - The exec keeps everything login gave the session program. It keeps the Proc: the pid, the
@@ -53,8 +58,11 @@ program. Plan 9's newns stands in the same place, between login and rc.
 - login routes `mac` as a resident name of the session's `/srv` registry, so the open reaches the
   boot registry's post, and no program of the session can post a `/srv/mac` of its own to stand
   in for the line.
+- The mount point `/dev/tapestry` is devdev's own stub directory, there with or without a
+  compositor.
 - The namespace is copied at spawn, so the session's program and everything it starts have the
-  mount, and nothing outside the session does.
+  mounts, and nothing outside the session does. Each mount is one connection to its server,
+  held until the last process with the namespace ends.
 
 ## Data structures
 
@@ -69,7 +77,11 @@ One thread; the exec is its last act.
 - I-22: newns holds no authority of its own. It runs with the user's identity, the shell's cap
   mask and the perms login granted, and adds and drops none of them.
 - I-27: CONSOLE_OWNER belongs to the Proc and stays with it; newns never gains console attach.
-- I-1: the mount is made in the session's namespace, never in login's or another session's.
+- I-1: the mounts are made in the session's namespace, never in login's or another session's.
+- The compositor judges a write through the mount as the session's, `Session(principal)`
+  ([[sub-tapestryd]]), where joey's shared mount was judged as joey's. A program of the session
+  gets the same by opening `/srv/tapestry`, so the mount widens nothing for it. A process that
+  gives up the user's identity and keeps the namespace keeps both mounts.
 
 ## Error paths
 
@@ -78,7 +90,7 @@ session starts anyway, and a failed exec ends the session.
 
 ## Performance
 
-One extra exec per login and, with the line up, one attach. Not measured.
+One extra exec per login and one attach for each service posted. Not measured.
 
 ## Prosecution
 
@@ -103,8 +115,12 @@ showed the one line a session prints when the app is not on the line
 (`newns: /mnt/mac not mounted: I/O error`), and the session started. newns is not yet audited
 (round R5).
 
+The `/dev/tapestry` mount has no witness yet: the compositor-restart scenario owes it (a new
+login's `ctl` answers after a restart; without newns's mount it does not).
+
 ## Seams
 
+- [[sub-halcyond]] mounts `/dev/tapestry` again in its own namespace after it re-attaches (M106).
 - [[sub-stratum-session]] holds login's side: the spawn, the resident `mac`, the mount point.
 - The per-user attach of the pool (`docs/IDENTITY-DESIGN.md`, M7) can join the namespace here.
 
@@ -114,6 +130,8 @@ showed the one line a session prints when the app is not on the line
   program that remounts and its later children (4.4, "When the app goes away").
 - Between the spawn and the exec the Proc is newns. A Ctrl-C in that window reaches newns, the
   console owner, as it would reach ut before ut handles it, and ends the session.
+
+- A shell that was running when the compositor restarted keeps a mount naming the dead one.
 
 ## Provenance
 

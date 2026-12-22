@@ -21,6 +21,7 @@
 #include <thylacine/path.h>
 #include <thylacine/spoor.h>
 #include <thylacine/extinction.h>
+#include <thylacine/image.h>   // image_cache_reclaim_dev: the reclaim's images
 #include <thylacine/syscall.h>
 #include <thylacine/visibility.h>
 #include <thylacine/weft.h>
@@ -40,7 +41,8 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p;
 // be allocated -- comes back -P9_E_AGAIN with the fid still bound, and goes to
 // the closer through the session's owner. A fid still held by a live session
 // after that is a leak, reported; on a dead session it died with the session,
-// and a fid that was never bound (a failed walk's) had nothing to leak.
+// and a fid that was never bound (a failed walk's) had nothing to leak. A walk
+// that waits for that Tclunk is told that none is coming.
 // A thread no kill can pull out of a wait -- a kernel thread, an exit close --
 // never waits for the server here: where the clunk would wait for a tag or
 // for room in the request ring, the fid goes to the closer (ARCH 8.8.1.1).
@@ -49,6 +51,7 @@ static void dev9p_clunk_settle(struct p9_client *cl, struct p9_attached *owner,
     if (rc == 0) return;
     if (rc == -P9_E_AGAIN && owner && p9_attached_defer_clunk(owner, fid) == 0)
         return;
+    p9_client_fid_unqueue(cl, fid);
     if (p9_client_fid_held(cl, fid)) p9_clunk_refused(fid, rc);
 }
 
@@ -60,7 +63,7 @@ static void dev9p_clunk_fid(struct p9_client *cl, struct p9_attached *owner,
     dev9p_clunk_settle(cl, owner, fid, rc);
 }
 
-// A last reference's clunk (Dev.close): it can fall on any thread, so it never
+// A closing Spoor's clunk (Dev.close, at its last hold): it can fall on any thread, so it never
 // waits, even where a kill could end the wait.
 static void dev9p_close_clunk(struct p9_client *cl, struct p9_attached *owner,
                               u32 fid) {
@@ -134,6 +137,28 @@ static bool dev9p_content_versioned(struct Spoor *c) {
     struct dev9p_priv *p = priv_of(c);
     return p && p->client && !p->wb_eligible &&
            __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED);
+}
+
+// Only the image cache holds the open now (ARCH 21.12 part 7), so every fid it
+// holds is the kernel's: its own, those a lock or a Loom registration bound,
+// and, once nothing else holds the run's base, the base's. Neither co_ fid can
+// be bound after this: binding one takes a reference.
+static void dev9p_handover(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    if (!p || !p->client) return;
+    // The holder registry waits for a holder whose last reference has gone, since
+    // its close follows. A kept one's does not: content_versioned refuses it.
+    if (p->wb_eligible) extinction("dev9p: the image cache keeps an open that can stage");
+    if (p->fid_owned) (void)p9_client_fid_keep(p->client, p->fid);
+    if (!p->cached_open) return;
+    u32 rfid = __atomic_load_n(&p->co_rfid, __ATOMIC_ACQUIRE);
+    u32 kfid = __atomic_load_n(&p->co_kfid, __ATOMIC_ACQUIRE);
+    if (rfid != P9_NOFID) (void)p9_client_fid_keep(p->client, rfid);
+    if (kfid != P9_NOFID) (void)p9_client_fid_keep(p->client, kfid);
+    if (p->co_start) {
+        p->co_start_kept = true;
+        spoor_keep(p->co_start);
+    }
 }
 
 void dev9p_stamp_origin(struct Spoor *root, const struct Spoor *transport) {
@@ -221,105 +246,31 @@ static int dev9p_wire_errno(int rc) {
 
 // -- G2: the dir-fid cache (docs/FID-LIFECYCLE-DESIGN.md section 4) ------------
 //
-// The table lives on p9_client (per-session, like the Larder); ALL policy is
-// here. Parked entries hold walk-fresh (never-opened) DIRECTORY fids keyed by
-// qid.path. Ownership is exclusive at every step: take() removes the entry
-// (one Spoor per live fid -- I-11); put() parks a fid the closing priv OWNED
-// and stops owning (the clunk is elided, not deferred); any dedup/evict/drop
-// victim is returned for the CALLER to clunk OUTSIDE the leaf lock. Parked
-// fids die with the session (no destroy-time wire teardown -- the session
-// close unbinds every fid server-side).
+// The table lives on p9_client (per-session, like the Larder;
+// p9_client_dirfid_*); ALL policy is here. Parked entries hold walk-fresh
+// (never-opened) DIRECTORY fids keyed by qid.path. Ownership is exclusive at
+// every step: a take removes the entry (one Spoor per live fid -- I-11); a put
+// parks a fid the closing priv OWNED and stops owning (the clunk is elided, not
+// deferred). An entry is stamped with the Larder epoch read before its fid was
+// found good: one from before a forget may name an object an op with no owner
+// removed, so it is no answer and is clunked. A drop is the reuse-hazard defense
+// (create at a possibly-reused ino, rmdir, a rename-replace victim): the fid
+// references a dead inode, and a fresh walk re-resolving a REUSED qid.path would
+// otherwise be served a fid for the WRONG object. Parked fids die with the
+// session (no destroy-time wire teardown -- the session close unbinds every fid
+// server-side).
 
-// Take: remove + return the parked fid for `qid_path`, or -1. An entry from
-// before a Larder forget may name an object an op with no owner removed: it is
-// no answer, and goes to *stale for the caller to clunk.
-static s64 dirfid_take(struct p9_client *cl, u64 qid_path, s64 *stale) {
-    struct p9_dirfid_cache *dc = &cl->dirfid;
-    u64 epoch = larder_epoch(&cl->larder);
-    s64 fid = -1;
-    *stale = -1;
-    spin_lock(&dc->lock);
-    for (u32 i = 0; i < P9_DIRFID_ENTRIES; i++) {
-        if (dc->e[i].valid && dc->e[i].qid_path == qid_path) {
-            dc->e[i].valid = false;
-            if (dc->e[i].epoch == epoch) {
-                fid = (s64)dc->e[i].fid;
-                dc->takes++;
-            } else {
-                *stale = (s64)dc->e[i].fid;
-                dc->drops++;
-            }
-            break;
-        }
-    }
-    spin_unlock(&dc->lock);
-    return fid;
-}
-
-// Park: insert {qid_path, fid}, at the Larder epoch read before the fid was found
-// good. Returns a fid the CALLER must clunk (the incoming on dedup, an evicted
-// victim on overflow, a resident from before a forget), or -1.
-static s64 dirfid_put(struct p9_client *cl, u64 qid_path, u32 fid, u64 epoch) {
-    struct p9_dirfid_cache *dc = &cl->dirfid;
-    s64 clunk = -1;
-    s32 free_i = -1;
-    spin_lock(&dc->lock);
-    for (u32 i = 0; i < P9_DIRFID_ENTRIES; i++) {
-        if (dc->e[i].valid) {
-            if (dc->e[i].qid_path == qid_path) {
-                // Already parked: keep the resident (fids do not age), clunk
-                // the incoming. A resident from before a forget gives way.
-                s64 out = (s64)fid;
-                if (dc->e[i].epoch != epoch) {
-                    out = (s64)dc->e[i].fid;
-                    dc->e[i].fid   = fid;
-                    dc->e[i].epoch = epoch;
-                    dc->drops++;
-                } else {
-                    dc->dedup_clunks++;
-                }
-                spin_unlock(&dc->lock);
-                return out;
-            }
-        } else if (free_i < 0) {
-            free_i = (s32)i;
-        }
-    }
-    if (free_i < 0) {
-        u32 v = dc->hand;
-        dc->hand = (v + 1u) % P9_DIRFID_ENTRIES;
-        clunk = (s64)dc->e[v].fid;
-        dc->evict_clunks++;
-        free_i = (s32)v;
-    }
-    dc->e[free_i].qid_path = qid_path;
-    dc->e[free_i].fid      = fid;
-    dc->e[free_i].epoch    = epoch;
-    dc->e[free_i].valid    = true;
-    dc->donates++;
-    spin_unlock(&dc->lock);
-    return clunk;
-}
-
-// Drop (the reuse-hazard defense): remove the parked fid for `qid_path`
-// (create at a possibly-reused ino / rmdir / rename-replace victim). Returns
-// the fid for the caller to clunk, or -1. The fid MUST be clunked -- it
-// references a stale or deleted inode, and a fresh walk re-resolving a REUSED
-// qid.path would otherwise be served a fid for the WRONG (dead) object.
-static s64 dirfid_drop(struct p9_client *cl, u64 qid_path) {
-    struct p9_dirfid_cache *dc = &cl->dirfid;
-    s64 fid = -1;
-    spin_lock(&dc->lock);
-    for (u32 i = 0; i < P9_DIRFID_ENTRIES; i++) {
-        if (dc->e[i].valid && dc->e[i].qid_path == qid_path) {
-            dc->e[i].valid = false;
-            fid = (s64)dc->e[i].fid;
-            dc->drops++;
-            break;
-        }
-    }
-    spin_unlock(&dc->lock);
-    return fid;
+// Reclaim (ARCH 21.12 part 7): the idle images first, since closing one may park
+// the directory it was opened from; then every parked fid leaves the table. Each
+// Tclunk goes out in the walk's class, a dying caller's to the closer.
+int dev9p_reclaim(struct p9_client *cl, struct p9_attached *owner, bool exempt) {
+    if (!cl) return 0;
+    int closed = image_cache_reclaim_dev(dev9p.dc, cl->spoor_devno);
+    u32 fids[P9_DIRFID_ENTRIES];
+    u32 n = p9_client_dirfid_drain(cl, fids, exempt);
+    for (u32 i = 0; i < n; i++)
+        dev9p_clunk_settle(cl, owner, fids[i], p9_client_clunk_async_for(cl, fids[i], exempt));
+    return (int)n + closed;
 }
 
 // =============================================================================
@@ -1407,6 +1358,7 @@ struct Spoor *dev9p_attach_client(struct p9_client *client, u32 root_fid) {
     // called EXACTLY ONCE per session (SYS_ATTACH_9P / SYS_ATTACH_9P_SRV ->
     // p9_attached_root_spoor, both single-mint), so one devno == one session.
     c->devno = spoor_next_devno();
+    client->spoor_devno = c->devno;
     // Root is always a directory; the qid path/vers come from the
     // server but at v1.0 we don't carry them at the Spoor layer (the
     // qid is meaningful per-walk via the Dev vtable). The cached qid
@@ -1515,6 +1467,10 @@ static struct Spoor *dev9p_attach_spec(const char *spec) {
 // the kernel is missing a call: a Linux guest's T2 row reads ENOSYS as its own decline.
 _Static_assert(P9_E_NFILE == T_E_NFILE,
                "a full fid table crosses dev9p's walk by value as ENFILE (ARCH 21.12)");
+_Static_assert(P9_E_NOMEM == T_E_NOMEM,
+               "a fid table that could not grow crosses dev9p's walk as ENOMEM (ARCH 21.12)");
+_Static_assert(P9_E_MFILE == T_E_MFILE,
+               "a walk past its Proc's fid share crosses dev9p's walk as EMFILE (ARCH 21.12)");
 static int dev9p_walk_reason(int rc) {
     return (rc == -T_E_NOSYS || rc == -T_E_OPNOTSUPP) ? -T_E_IO : rc;
 }
@@ -1530,30 +1486,21 @@ static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
     if (nname < 0 || nname > (int)P9_MAX_WALK) { dev_walk_failed(-T_E_INVAL); return NULL; }
 
     // F3 close (P5-stratumd-stub-bringup audit): allocate the Walkqid
-    // carrier FIRST so a SLUB OOM here doesn't consume a fid number
-    // from the client's monotonic allocator. (The fid pool wrap-around
-    // is benign at v1.0 — the counter is monotonic over a u32 range —
-    // but the discipline of "consume resources in the order they can
-    // be released" is the right shape.)
+    // carrier FIRST, before the walk takes a fid slot: consume resources in
+    // the order they can be released.
     int max_qids = (nname == 0) ? 1 : nname;
     struct Walkqid *w = walkqid_alloc(max_qids);
     if (!w) { dev_walk_failed(-T_E_NOMEM); return NULL; }
 
-    // Allocate a fresh fid for the destination.
-    u32 new_fid = p9_client_alloc_fid(src_priv->client);
-    if (new_fid == P9_NOFID) {
-        dev_walk_failed(-T_E_MFILE);
-        walkqid_free(w);
-        return NULL;
-    }
-
-    // Issue the 9P walk. nname=0 → clone; nname>0 → walk path.
+    // Issue the 9P walk. nname=0 → clone; nname>0 → walk path. The walk takes
+    // the destination's number (ARCH 21.12 part 4).
+    u32 new_fid = P9_NOFID;
     int rc;
     if (nname == 0) {
         // Clone: walk with empty name list.
         u16 nwqid = 0;
         struct p9_qid qids[P9_MAX_WALK];
-        rc = p9_client_walk(src_priv->client, src_priv->fid, new_fid,
+        rc = p9_client_walk(src_priv->client, src_priv->fid, &new_fid,
                               0, NULL, NULL, &nwqid, qids);
         if (rc != 0) {
             dev_walk_failed(dev9p_walk_reason(rc));
@@ -1576,7 +1523,7 @@ static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
         // Cast: const char ** → const u8 *const *. The codec
         // treats names as opaque bytes (it doesn't require NUL
         // termination — the explicit length arg defines extent).
-        rc = p9_client_walk(src_priv->client, src_priv->fid, new_fid,
+        rc = p9_client_walk(src_priv->client, src_priv->fid, &new_fid,
                               (u16)nname, (const u8 *const *)name,
                               lens, &nwqid, qids);
         if (rc != 0) {
@@ -1924,10 +1871,14 @@ static struct Walkqid *walk_attrs_pass(struct Spoor *c, struct Spoor *nc,
                 // would exclude exactly that window's death events, leaning
                 // on the create/mkdir drop-hook backstop alone.
                 u64 g2gen = larder_gen_snapshot(&cl->larder);
-                s64 stale;
-                s64 cfid = dirfid_take(cl, sts[nname - 1].qid_path, &stale);
-                if (stale >= 0)
-                    dev9p_close_clunk(cl, src_priv->attached_owner, (u32)stale);
+                // The re-issued fid is this walk's, charged as its walk would
+                // be (ARCH 21.12 part 5); at the share it is clunked and the
+                // RPC below answers EMFILE.
+                s64 gone;
+                s64 cfid = p9_client_dirfid_take(cl, sts[nname - 1].qid_path,
+                                                 larder_epoch(&cl->larder), &gone);
+                if (gone >= 0)
+                    dev9p_close_clunk(cl, src_priv->attached_owner, (u32)gone);
                 if (cfid >= 0) {
                     struct Walkqid *sw = walkqid_alloc(nname);
                     if (sw) {
@@ -1970,27 +1921,18 @@ static struct Walkqid *walk_attrs_pass(struct Spoor *c, struct Spoor *nc,
         return NULL;
     }
 
-    // Bind form allocates the destination fid; query form sends P9_NOFID.
-    // A fid NUMBER consumed by a walk that then goes partial (never bound
-    // server-side) is abandoned, exactly like dev9p_walk's failure paths —
-    // benign under the monotonic-u32 allocator (numbers are never reused).
+    // Bind form takes the destination fid at the walk; query form sends
+    // P9_NOFID. A walk that goes partial bound nothing: new_fid stays
+    // P9_NOFID and its slot is free again.
     u32 new_fid = P9_NOFID;
-    if (nc) {
-        new_fid = p9_client_alloc_fid(src_priv->client);
-        if (new_fid == P9_NOFID) {
-            dev_walk_failed(-T_E_MFILE);
-            kfree(attrs);
-            walkqid_free(w);
-            return NULL;
-        }
-    }
 
     // L1c populate guard: capture the Larder gen BEFORE the RPC so a concurrent
     // own-write that invalidates during the walk skips our (now-stale) install.
     u64 wga_seq0 = larder_gen_snapshot(&src_priv->client->larder);
     u16 nwqid = 0;
     struct p9_qid qids[P9_MAX_WALK];
-    int rc = p9_client_walkgetattr(src_priv->client, src_priv->fid, new_fid,
+    int rc = p9_client_walkgetattr(src_priv->client, src_priv->fid,
+                                   nc ? &new_fid : NULL,
                                    P9_GETATTR_BASIC | P9_GETATTR_GEN, (u16)nname,
                                    (const u8 *const *)name, name_lens,
                                    &nwqid, qids, attrs);
@@ -2006,8 +1948,7 @@ static struct Walkqid *walk_attrs_pass(struct Spoor *c, struct Spoor *nc,
         // exactly what keeps them out (L1e, the cacheability gate). Latch it
         // for the session and hand the resolver the fallback sentinel -- this
         // is NOT a walk failure
-        // (nothing about the path was learned). The abandoned new_fid number
-        // is benign (monotonic allocator).
+        // (nothing about the path was learned). Nothing was bound.
         //
         // EOPNOTSUPP IS THE SECOND SPELLING, and this comment predicted it
         // before a server that used it existed: "a future foreign server
@@ -2303,13 +2244,11 @@ static struct Spoor *dev9p_open_cached(struct Spoor *c, const char *const *names
     if (!client->loose) {
         struct p9_attr *attrs = kmalloc(sizeof(struct p9_attr) * (size_t)nname, 0);
         if (!attrs) return NULL;
-        // A number a walk that fails or goes partial never binds is abandoned
-        // (the monotonic allocator never reuses one).
-        cofid = p9_client_alloc_fid(client);
-        if (cofid == P9_NOFID) { kfree(attrs); return NULL; }
+        // A walk that fails or goes partial binds nothing: cofid stays
+        // P9_NOFID.
         u16 nwqid = 0;
         struct p9_qid qids[P9_MAX_WALK];
-        int rc = p9_client_walkgetattr(client, src_priv->fid, cofid,
+        int rc = p9_client_walkgetattr(client, src_priv->fid, &cofid,
                                        P9_GETATTR_BASIC | P9_GETATTR_GEN, (u16)nname,
                                        (const u8 *const *)names, name_lens,
                                        &nwqid, qids, attrs);
@@ -2593,9 +2532,15 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
         // Directory: Tmkdir leaves p->fid at the PARENT, so after creating
         // the dir we walk parent->name into a fresh fid, swap it in, and
         // lopen it OREAD (you readdir a directory, never write it).
-        int rc = p9_client_mkdir(p->client, p->fid, (const u8 *)name, name_len,
-                                  mode, gid, &qid);
+        // That walk's slot is taken first: at the caller's share, or with the
+        // table full, the directory would be made and its open refused.
+        struct p9_walk_hold hold;
+        int rc = p9_client_walk_hold(p->client, &hold);
+        if (rc != 0) { p->create_errno = rc; return NULL; }   // nothing made
+        rc = p9_client_mkdir(p->client, p->fid, (const u8 *)name, name_len,
+                             mode, gid, &qid);
         if (rc != 0) {                            // p->fid still parent; caller clunks
+            p9_client_walk_unhold(p->client, &hold);
             p->create_errno = rc;                 // #99: record the real Rlerror errno (e.g. -EEXIST)
             p->fid_suspect = true;                // #99 F2: G2-symmetric with the lcreate arm
             if (rc == -T_E_EXIST)                 // #99: drop the stale NEG (see the file arm)
@@ -2604,22 +2549,18 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
             return NULL;
         }
 
-        u32 dir_fid = p9_client_alloc_fid(p->client);
-        if (dir_fid == P9_NOFID) {
-            p->create_errno = -T_E_NOMEM;         // #99 F3: fid pool exhausted (dir created)
-            return NULL;                          // dir created; can't open it
-        }
-
+        u32 dir_fid = P9_NOFID;
         const u8 *names[1] = { (const u8 *)name };
         size_t   lens[1]  = { name_len };
         u16 nwqid = 0;
         struct p9_qid wq[1];
-        rc = p9_client_walk(p->client, p->fid, dir_fid, 1,
-                             (const u8 *const *)names, lens, &nwqid, wq);
+        rc = p9_client_walk_held(p->client, &hold, p->fid, &dir_fid, 1,
+                                  (const u8 *const *)names, lens, &nwqid, wq);
         if (rc != 0 || nwqid != 1) {
             p->create_errno = (rc != 0) ? rc : -T_E_IO;  // #99 F3: dir created; walk-to-child failed
             p->fid_suspect = true;
-            dev9p_clunk_fid(p->client, p->attached_owner, dir_fid);
+            if (dir_fid != P9_NOFID)
+                dev9p_clunk_fid(p->client, p->attached_owner, dir_fid);
             return NULL;                          // p->fid still parent; caller clunks
         }
         // Swap: clunk the parent clone, adopt the new-dir fid. From here a
@@ -2690,7 +2631,7 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
     // qid.path now references a DEAD inode -- drop + clunk it (the fid twin
     // of the child attr/page drops around it).
     {
-        s64 g2df = dirfid_drop(p->client, c->qid.path);
+        s64 g2df = p9_client_dirfid_drop(p->client, c->qid.path);
         if (g2df >= 0) dev9p_clunk_fid(p->client, p->attached_owner, (u32)g2df);
     }
     // L1e invalidate (L1f audit F1): the reused-ino hazard applies to the
@@ -2937,9 +2878,11 @@ static int dev9p_close(struct Spoor *c) {
         __atomic_store_n(&p->weft, NULL, __ATOMIC_RELEASE);
         // G-3 (R2-F3): leave the reaper's registry FIRST -- returning from
         // the unregister guarantees no sweep still holds wb, so the reads
-        // below see either the intact binding or the reaper's disarmed one
-        // (burrow NULLed under g_weft_reap_lock; clunk_unmap's identity
-        // guard then never matches and release's unref NULL-guards).
+        // below see either the intact binding or the one the reaper left:
+        // disarmed (burrow NULLed under g_weft_reap_lock; clunk_unmap's
+        // identity guard then never matches and release's unref NULL-guards)
+        // or, for a GPU buffer or a host-visible range, armed on the client's
+        // zero pages (vote M102: the clunk unmaps them as it would the buffer).
         weft_reap_unregister(wb);
         // G-2 (TAPESTRY.md §18.1 "the weave fid's clunk drops the client
         // mapping"): a WEAVE binding additionally unmaps the client's mapping
@@ -2977,7 +2920,8 @@ static int dev9p_close(struct Spoor *c) {
             dev9p_close_clunk(p->client, p->attached_owner, p->co_kfid);
         if (p->co_names) kfree(p->co_names);
         p->co_names = NULL;
-        if (p->co_start) spoor_clunk(p->co_start);
+        if (p->co_start_kept) spoor_unkeep(p->co_start);
+        else                  spoor_clunk(p->co_start);     // NULL-safe
         p->co_start = NULL;
     }
 
@@ -3028,7 +2972,8 @@ static int dev9p_close(struct Spoor *c) {
     if (p->fid_owned && !handed) {
         // Walk-derived Spoor: clunk the fid. FID-LIFECYCLE async-clunk -- the
         // Tclunk goes fire-and-forget (no thread is parked for the clunk RTT; the
-        // fid unbinds at send + its number is never reused, and the ownerless
+        // fid unbinds at send + its number is not reused before the Rclunk is
+        // read, and the ownerless
         // Rclunk drains via a later op's reader, the #845 discipline). The clunk
         // also releases what locks the fid still holds, for a close that could
         // not wait for its unlock. This thread may be anyone's, so where the
@@ -3059,8 +3004,8 @@ static int dev9p_close(struct Spoor *c) {
             u64 epoch = larder_epoch(&p->client->larder);
             if (!larder_qid_staled_since(&p->client->larder, p->fid_gen,
                                          c->qid.path)) {
-                s64 vic = dirfid_put(p->client, c->qid.path, p->fid, epoch);
-                parked = true;
+                s64 vic = p9_client_dirfid_put(p->client, c->qid.path, p->fid, epoch);
+                parked = true;                       // or p->fid is the one to clunk
                 if (vic >= 0)
                     dev9p_close_clunk(p->client, p->attached_owner, (u32)vic);
             }
@@ -3673,13 +3618,12 @@ static int co_bind(struct dev9p_priv *p) {
     }
     struct p9_attr *attrs = kmalloc(sizeof(struct p9_attr) * (size_t)nname, 0);
     if (!attrs) return -T_E_NOMEM;
-    u32 nf = p9_client_alloc_fid(p->client);
-    if (nf == P9_NOFID) { kfree(attrs); return -T_E_NOMEM; }
+    u32 nf = P9_NOFID;
     struct larder *l = &p->client->larder;
     u64 seq0 = larder_gen_snapshot(l);
     u16 nwqid = 0;
     struct p9_qid qids[P9_MAX_WALK];
-    int rc = p9_client_walkgetattr(p->client, sp->fid, nf,
+    int rc = p9_client_walkgetattr(p->client, sp->fid, &nf,
                                    P9_GETATTR_BASIC | P9_GETATTR_GEN, (u16)nname,
                                    (const u8 *const *)names, lens, &nwqid, qids, attrs);
     if (rc != 0 || nwqid != (u16)nname) {   // nothing bound
@@ -3728,11 +3672,10 @@ static int co_read_live(struct dev9p_priv *p) {
     if (__atomic_load_n(&p->co_rfid, __ATOMIC_ACQUIRE) != P9_NOFID) return 0;
     int br = co_bind(p);
     if (br != 0) return br;
-    u32 nf = p9_client_alloc_fid(p->client);
-    if (nf == P9_NOFID) return -T_E_NOMEM;
+    u32 nf = P9_NOFID;
     u16 nwqid = 0;
     struct p9_qid qids[P9_MAX_WALK];
-    int rc = p9_client_walk(p->client, lock_fid(p), nf, 0, NULL, NULL, &nwqid, qids);
+    int rc = p9_client_walk(p->client, lock_fid(p), &nf, 0, NULL, NULL, &nwqid, qids);
     if (rc != 0) return lock_wire_errno(rc);    // nothing bound
     struct p9_qid qid;
     u32 iounit = 0;
@@ -3793,10 +3736,11 @@ static int dev9p_lock_sync(struct Spoor *c, u32 how) {
 // A thread that may not wait (a death reached it, or reaches it here) cannot
 // send, and an exit's close cannot wait for memory. With nothing else holding
 // c, its last reference follows at once and hands the run to a closer with the
-// clunk, which releases the locks. With a holder that might never let go, a
-// closer does the flush and the unlock now. Either way the run stays in the
-// holder registry until it lands (LARDER-DESIGN 12.6): c stays registered
-// while staged, and the clunk's job takes c's place.
+// clunk, which releases the locks. With a holder that might never let go (a
+// map's reference, the image cache's keep), a closer does the flush and the
+// unlock now. Either way the run stays in the holder registry until it lands
+// (LARDER-DESIGN 12.6): c stays registered while staged, and the clunk's job
+// takes c's place.
 //
 // Reads the grant after spoor_fd_drop, as a lock call reads spoor_fd_open after
 // storing it: a grant this close misses, that call sees it missed.
@@ -3846,8 +3790,7 @@ static int dev9p_fd_close(struct Spoor *c, bool heard) {
     if (granted) __atomic_store_n(&p->lock_granted, true, __ATOMIC_SEQ_CST);
     // An attach root's clunk never comes: the session owns its fid. A job that
     // cannot be had for memory leaves the locks until the last reference.
-    if (__atomic_load_n(&c->ref, __ATOMIC_ACQUIRE) > 1 ||
-        (!p->fid_owned && !p->cached_open)) {
+    if (spoor_others_hold(c) || (!p->fid_owned && !p->cached_open)) {
         int qr = dev9p_lock_flush_queue(p, c, /*release_locks=*/true, staged);
         if (qr == -T_E_NOMEM && granted &&
             p9_client_fid_held(p->client, lock_fid(p)))
@@ -3959,17 +3902,15 @@ static struct Spoor *dev9p_lock_owner(struct Spoor *c, int *err) {
     struct Spoor *nc = spoor_clone(c);
     if (!nc) return NULL;
     struct dev9p_priv *np = NULL;
-    u32 nf = p9_client_alloc_fid(p->client);
-    if (nf != P9_NOFID) {
-        u16 nwqid = 0;
-        struct p9_qid qids[P9_MAX_WALK];
-        int rc = p9_client_walk(p->client, fid, nf, 0, NULL, NULL, &nwqid, qids);
-        if (rc == 0) {
-            np = priv_alloc(p->client, nf, /*fid_owned=*/true, p->attached_owner);
-            if (!np) dev9p_clunk_fid(p->client, p->attached_owner, nf);
-        } else {
-            *err = co_bind_lock_errno(lock_wire_errno(rc));
-        }
+    u32 nf = P9_NOFID;
+    u16 nwqid = 0;
+    struct p9_qid qids[P9_MAX_WALK];
+    int rc = p9_client_walk(p->client, fid, &nf, 0, NULL, NULL, &nwqid, qids);
+    if (rc == 0) {
+        np = priv_alloc(p->client, nf, /*fid_owned=*/true, p->attached_owner);
+        if (!np) dev9p_clunk_fid(p->client, p->attached_owner, nf);
+    } else {
+        *err = co_bind_lock_errno(lock_wire_errno(rc));
     }
     if (!np) {
         nc->aux = NULL;    // still c's shallow copy: never close through it
@@ -4124,7 +4065,7 @@ static int dev9p_rename(struct Spoor *olddir, const char *oldname,
         return dev9p_wire_errno(rc);
     }
     if (g2have) {
-        s64 g2df = dirfid_drop(od->client, g2victim);
+        s64 g2df = p9_client_dirfid_drop(od->client, g2victim);
         if (g2df >= 0) dev9p_clunk_fid(od->client, od->attached_owner, (u32)g2df);
         larder_attr_invalidate(&od->client->larder, g2victim);
     }
@@ -4177,7 +4118,7 @@ static int dev9p_unlink(struct Spoor *parent, const char *name, u32 flags) {
         // invalidate the deleted object's own attr -- it names a dead inode,
         // and the invalidation EVENT is what makes a checked-out fid for this
         // qid unparkable at its close (the donate gate's ring scan).
-        s64 g2df = dirfid_drop(p->client, g2victim);
+        s64 g2df = p9_client_dirfid_drop(p->client, g2victim);
         if (g2df >= 0) dev9p_clunk_fid(p->client, p->attached_owner, (u32)g2df);
         larder_attr_invalidate(&p->client->larder, g2victim);
     }
@@ -4435,6 +4376,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .lock_held      = dev9p_lock_held,
     .remote   = dev9p_spoor_remote,   // DISTRO 4.6: served-link containment
     .content_versioned = dev9p_content_versioned,
+    .handover = dev9p_handover,
 
     .remove   = dev9p_remove,
     .wstat    = dev9p_wstat,

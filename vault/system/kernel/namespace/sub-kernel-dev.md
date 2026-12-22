@@ -12,8 +12,17 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-11-19
+updated: 2026-12-21
 ---
+## The handover slot (FT-3a3, 2026-12-15)
+
+`handover(c)`, NULL-permitted: `c`'s last reference has gone and only the kernel keeps it open
+(the image cache's keep; [[sub-kernel-spoor]]), so whatever `c` holds stops counting against
+whoever opened it (ARCH 21.12 part 7, vote M110). It runs at most once for a Spoor, on the thread
+that dropped the reference, and before `c`'s close. dev9p's hands over every fid of the open
+([[sub-kernel-ninep-dev9p]]); every other Dev leaves it NULL. It may take a leaf lock and never
+sleeps.
+
 ## The lock slots (B-3h2, 2026-10-29)
 
 Five slots serve [[sub-kernel-filelock]] (ARCH 9.6.11):
@@ -21,8 +30,9 @@ Five slots serve [[sub-kernel-filelock]] (ARCH 9.6.11):
   waits on a conflict: a conflict is `-T_E_AGAIN`. An unlock that could not be
   sent for want of memory is sent again, after a wait only a death ends, until
   the server answers it or drops the owner's locks anyway (2026-11-06). In an
-  exit's close it is sent once, and what it owes goes to a closer while another
-  reference holds the open, and otherwise with the fid's clunk (2026-11-09).
+  exit's close it is sent once, and what it owes goes to a closer while something
+  else holds the open, a reference or the image cache's keep, and otherwise with
+  the fid's clunk (2026-11-09; `spoor_others_hold`, 2026-12-21).
 - `lock_owner(c, &err)` mints an unpublished Spoor naming the same file
   through its own fid: the Proc owner.
 - `lock_same_file(a, b)` is non-blocking. It is asked only of two Spoors of
@@ -130,8 +140,8 @@ The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
-the five lock slots, `wstat_bind`, `fd_close`, `lock_held` and
-`content_versioned` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
+the five lock slots, `wstat_bind`, `fd_close`, `lock_held`,
+`content_versioned` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
 `fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL

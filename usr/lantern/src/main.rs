@@ -208,7 +208,7 @@ fn read_text(path: &str, cap: usize) -> Result<String, String> {
 }
 
 /// stdout, cooking LF to CR-LF when the line discipline has stopped doing it.
-/// Each `put` is one write.
+/// Each `put` is one write (`OutSink::put_whole`): a frame arrives whole.
 struct Out {
     sink: io::OutSink,
     cook: bool,
@@ -232,13 +232,17 @@ impl Out {
         if self.cook {
             let mut cooked = Vec::with_capacity(bytes.len() + bytes.len() / 8);
             lantern::cook(bytes, &mut |c| cooked.extend_from_slice(c));
-            self.sink.put(&cooked);
+            self.sink.put_whole(&cooked);
         } else {
-            self.sink.put(bytes);
+            self.sink.put_whole(bytes);
         }
     }
 
-    fn failed(&self) -> bool {
+    fn flush(&mut self) {
+        self.sink.flush();
+    }
+
+    fn failed(&mut self) -> bool {
         self.sink.failed()
     }
 }
@@ -547,6 +551,8 @@ fn present(dir: &str, d: &Deck, tier: Tier, foot: bool) -> i64 {
             return 0;
         }
         let mut repaint = false;
+        // Nothing held may wait out the key: the screen is what was put.
+        out.flush();
         let mut burst = src.burst(PollTimeout::Block);
         loop {
             // A read error is fatal, as it is in every kaua app -- there is no

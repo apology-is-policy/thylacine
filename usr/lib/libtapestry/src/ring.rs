@@ -4,14 +4,15 @@
 // `RingCore` owns the Loom + the session and calls in here; the routing
 // invariants live here, under test: a completion lands only in the slot AND
 // generation it was armed for; a retiring slot frees on ANY completion and
-// is never re-armed; EOF or an error ends a stream for good; a full queue
-// stops arming; the table index is the slot index.
+// is never re-armed; EOF or an error ends a stream for good, except a
+// refusal that never reached the server, which is asked again after a
+// back-off; a full queue stops arming; the table index is the slot index.
 
 use alloc::vec::Vec;
 
 use crate::{
-    Event, PopFirst, TapError, EV_CAP, EV_REGION, MAX_RING_SURFACES, SLOT_QUEUE_CAP, TEVENT_LEN,
-    TEV_LAYOUT, UD_EVENT,
+    Event, PopFirst, TapError, EV_CAP, EV_REGION, MAX_RING_SURFACES, SLOT_QUEUE_CAP,
+    STORAGE_SUSPEND, TEVENT_LEN, TEV_LAYOUT, TEV_STORAGE, UD_ASK, UD_EVENT,
 };
 
 pub(crate) struct Slot {
@@ -22,11 +23,15 @@ pub(crate) struct Slot {
     pub(crate) event_fd: i32,
     pub(crate) armed: bool,
     /// Latched when the stream ends -- EOF (the surface retired server-side)
-    /// or an error (the session's death, a refused tag): no further read is
-    /// armed. Without the latch a poll caller would re-arm through the end
+    /// or an error (the session's death): no further read is armed.
+    /// Without the latch a poll caller would re-arm through the end
     /// forever, and an errored read's inline error CQE satisfies every
     /// blocking wait at once -- a spin.
     pub(crate) closed: bool,
+    /// The kernel refused the last read before it reached the server
+    /// (`CQE_AGAIN`): the stream is intact, and the read is asked again
+    /// once the ring has waited out its back-off (`lift_refusals`).
+    pub(crate) refused: bool,
     /// Bumped per join: the tag a completion must carry to be this
     /// surface's.
     pub(crate) gen: u32,
@@ -48,6 +53,7 @@ pub(crate) fn new_slots() -> Vec<Slot> {
             event_fd: -1,
             armed: false,
             closed: false,
+            refused: false,
             gen: 0,
             pending: Vec::new(),
             drained: false,
@@ -63,6 +69,11 @@ pub(crate) fn ud(slot: usize, gen: u32) -> u64 {
     ((slot as u64) << 40) | ((gen as u64) << 8) | UD_EVENT
 }
 
+/// The completion tag of the `n`th question about the session itself.
+pub(crate) fn ud_ask(n: u32) -> u64 {
+    ((n as u64) << 8) | UD_ASK
+}
+
 /// Take a free slot for `event_fd` (the caller then rebuilds the table).
 pub(crate) fn join(slots: &mut [Slot], event_fd: i32) -> Result<u16, TapError> {
     let i = slots.iter().position(|s| !s.used).ok_or(TapError::Full)?;
@@ -72,6 +83,7 @@ pub(crate) fn join(slots: &mut [Slot], event_fd: i32) -> Result<u16, TapError> {
     s.event_fd = event_fd;
     s.armed = false;
     s.closed = false;
+    s.refused = false;
     s.gen = s.gen.wrapping_add(1);
     s.pending.clear();
     s.drained = false;
@@ -100,7 +112,9 @@ pub(crate) fn leave(slots: &mut [Slot], slot: u16) -> bool {
 }
 
 /// The registered-handle table: index == slot index -- a live slot's event
-/// fid, `placeholder` everywhere else (free, retiring, or left).
+/// fid, `placeholder` everywhere else (free, retiring, or left) -- and one
+/// more `placeholder` past the slots, for the ring's own questions, which no
+/// surface ever takes.
 pub(crate) fn table(slots: &[Slot], placeholder: i32) -> Vec<i32> {
     slots
         .iter()
@@ -111,23 +125,104 @@ pub(crate) fn table(slots: &[Slot], placeholder: i32) -> Vec<i32> {
                 placeholder
             }
         })
+        .chain(core::iter::once(placeholder))
         .collect()
 }
 
 /// Whether a read belongs on this slot now: live, idle, its stream open,
-/// its queue below the cap (a full queue leaves its events with the
-/// compositor, whose own cap then retires a consumer that never polls).
+/// no refusal's back-off pending, its queue below the cap (a full queue
+/// leaves its events with the compositor, whose own cap then retires a
+/// consumer that never polls).
 pub(crate) fn arm_wanted(s: &Slot) -> bool {
-    s.used && !s.retiring && !s.armed && !s.closed && s.pending.len() < SLOT_QUEUE_CAP
+    s.used && !s.retiring && !s.armed && !s.closed && !s.refused
+        && s.pending.len() < SLOT_QUEUE_CAP
 }
 
 pub(crate) fn any_armed(slots: &[Slot]) -> bool {
     slots.iter().any(|s| s.armed)
 }
 
+/// A read the kernel refused before it reached the server: no free tag, no
+/// async room, or a full send ring (kernel/9p_client.c,
+/// `p9_client_submit_async`: "the session is intact"). The stream survives
+/// it; the read is asked again.
+pub(crate) const CQE_AGAIN: i32 = -11;
+
+/// The longest back-off before a refused read is asked again. Only the
+/// server's progress clears the shortage, so asking at once would spin while
+/// it lasts; two frames at most leave a backed-up compositor's events late,
+/// never lost.
+pub(crate) const REFUSAL_BACKOFF_MAX_MS: u32 = 32;
+
+/// Lift every refusal, so the refused reads are armed again. True when
+/// there was one; the caller waits the back-off before it arms them.
+pub(crate) fn lift_refusals(slots: &mut [Slot]) -> bool {
+    let mut any = false;
+    for s in slots.iter_mut() {
+        any |= core::mem::take(&mut s.refused);
+    }
+    any
+}
+
+/// Pumps in a row that reaped only refusals, after one that reaped `routed`
+/// completions, `refused` of them refusals: any other completion is progress
+/// and restarts the count, and an empty reap learns nothing.
+pub(crate) fn refusal_streak(prev: u32, routed: u32, refused: u32) -> u32 {
+    if refused == 0 {
+        if routed == 0 { prev } else { 0 }
+    } else if routed > refused {
+        1
+    } else {
+        prev.saturating_add(1)
+    }
+}
+
+/// The back-off before refused reads are asked again: 1 ms after the first
+/// refusal, doubling while only refusals come back, capped.
+pub(crate) fn refusal_backoff_ms(streak: u32) -> u32 {
+    if streak == 0 {
+        return 0;
+    }
+    (1u32 << (streak - 1).min(16)).min(REFUSAL_BACKOFF_MAX_MS)
+}
+
+/// The kernel's device-gone completion (MENAGERIE.md section 10): the
+/// session's server end vanished, and every read in flight on it ends with
+/// this (kernel/9p_client.c `client_mark_dead_locked`, on the reader's clean
+/// end-of-file). A compositor never answers it itself. It ends the session,
+/// not one surface: the compositor is gone.
+pub(crate) const CQE_GONE: i32 = -19;
+
+/// Whether a completion says the compositor is gone: any event read's, on
+/// whatever slot or generation, since a session dies whole and a read whose
+/// slot has moved on still reports it; or the answer to the ring's own
+/// question.
+pub(crate) fn says_gone(user_data: u64, result: i32) -> bool {
+    matches!(user_data & 0xff, UD_EVENT | UD_ASK) && result == CQE_GONE
+}
+
+/// What an ended stream reads: `Gone` once the ring has seen the compositor
+/// go, else `Closed` (the compositor retired this surface alone).
+pub(crate) fn ended(gone: bool) -> TapError {
+    if gone { TapError::Gone } else { TapError::Closed }
+}
+
+/// A failed call's error, or `Gone` if the ring has seen the compositor go.
+/// `Busy` is the compositor's own answer and `Full` this library's refusal,
+/// so neither is asked about the ring (`gone` reaps it, and is called only
+/// when its answer could change the error).
+pub(crate) fn verdict(e: TapError, gone: impl FnOnce() -> bool) -> TapError {
+    match e {
+        TapError::Busy | TapError::Full => e,
+        _ if gone() => TapError::Gone,
+        _ => e,
+    }
+}
+
 /// Route one completion: `user_data` names the slot + generation it was
-/// armed for; `result` is the read's byte count, 0 at EOF, negative on an
-/// error; the bytes are in the slot's region of `staging`. True when the
+/// armed for; `result` is the read's byte count, 0 at EOF, `CQE_AGAIN` on
+/// a refusal, otherwise negative on an error; the bytes are in the slot's
+/// region of `staging`. True when the
 /// completion carried a TEV_LAYOUT -- also on a slot whose surface already
 /// left, whose events are dropped: the compositor fans a session's
 /// structural notice to ONE of its surfaces, whichever it picks, so the
@@ -175,6 +270,10 @@ pub(crate) fn route_completion<'a>(
         s.retiring = false;
         return layout;
     }
+    if result == CQE_AGAIN {
+        s.refused = true;
+        return false;
+    }
     if result <= 0 {
         s.closed = true;
         return false;
@@ -217,15 +316,19 @@ fn route(slots: &mut [Slot], staging: &[u8], user_data: u64, result: i32) -> boo
     route_completion(slots, user_data, result, |range| staging.get(range))
 }
 
-/// The next queued event for `slot`; `Err(Closed)` once its stream has
-/// ended and the backlog is drained.
-pub(crate) fn take_event(slots: &mut [Slot], slot: u16) -> Result<Option<Event>, TapError> {
+/// The next queued event for `slot`; once the backlog is drained,
+/// `Err(Closed)` if its stream has ended, and `Err(Gone)` if the ring has
+/// seen the compositor go (`gone`), whether or not this slot's own read has
+/// ended yet.
+pub(crate) fn take_event(
+    slots: &mut [Slot], slot: u16, gone: bool,
+) -> Result<Option<Event>, TapError> {
     let s = match slots.get_mut(slot as usize) {
         Some(s) => s,
-        None => return Err(TapError::Closed),
+        None => return Err(ended(gone)),
     };
-    if s.closed && s.pending.is_empty() {
-        return Err(TapError::Closed);
+    if s.pending.is_empty() && (s.closed || gone) {
+        return Err(ended(gone));
     }
     let ev = s.pending.pop_first();
     if ev.is_some() {
@@ -235,6 +338,18 @@ pub(crate) fn take_event(slots: &mut [Slot], slot: u16) -> Result<Option<Event>,
         s.drained = true;
     }
     Ok(ev)
+}
+
+/// The first queued offer to give `slot`'s pixels back, ahead of the events
+/// before it, whose order stands. The compositor judges an offer by its token,
+/// so one answered early says nothing new.
+pub(crate) fn take_suspend(slots: &mut [Slot], slot: u16) -> Option<Event> {
+    let s = slots.get_mut(slot as usize)?;
+    let i = s
+        .pending
+        .iter()
+        .position(|e| e.kind == TEV_STORAGE && e.code == STORAGE_SUSPEND)?;
+    Some(s.pending.remove(i))
 }
 
 /// Whether some live slot holds an event routed after its owner drained it
@@ -287,9 +402,9 @@ mod tests {
 
     #[test]
     fn an_error_completion_ends_the_stream_and_is_never_re_armed() {
-        // The H-3c-2 round F1: a dead compositor (or a refused tag) posts
-        // an error; before the fix the slot was re-armed forever and every
-        // blocking wait returned at once.
+        // The H-3c-2 round F1: a dead compositor posts an error; before the
+        // fix the slot was re-armed forever and every blocking wait returned
+        // at once. (A refusal is not an end: see CQE_AGAIN below.)
         let mut s = new_slots();
         let st = buf();
         let i = join(&mut s, 10).unwrap() as usize;
@@ -301,7 +416,7 @@ mod tests {
         assert!(!arm_wanted(&s[i]));
         assert!(!any_armed(&s));
         assert!(matches!(
-            take_event(&mut s, i as u16),
+            take_event(&mut s, i as u16, false),
             Err(TapError::Closed)
         ));
     }
@@ -319,12 +434,12 @@ mod tests {
         let t = ud(i, s[i].gen);
         route(&mut s, &st, t, 0);
         assert!(s[i].closed);
-        let a = take_event(&mut s, i as u16).unwrap().unwrap();
-        let b = take_event(&mut s, i as u16).unwrap().unwrap();
+        let a = take_event(&mut s, i as u16, false).unwrap().unwrap();
+        let b = take_event(&mut s, i as u16, false).unwrap().unwrap();
         assert_eq!((a.kind, a.tick), (1, 0));
         assert_eq!((b.kind, b.tick), (2, 1));
         assert!(matches!(
-            take_event(&mut s, i as u16),
+            take_event(&mut s, i as u16, false),
             Err(TapError::Closed)
         ));
     }
@@ -430,7 +545,7 @@ mod tests {
         assert_eq!(join(&mut s, 11).unwrap(), 1);
         assert_eq!(join(&mut s, 12).unwrap(), 2);
         let t = table(&s, ph);
-        assert_eq!(t.len(), MAX_RING_SURFACES);
+        assert_eq!(t.len(), MAX_RING_SURFACES + 1);
         assert_eq!(&t[..4], &[10, 11, 12, ph]);
         assert!(leave(&mut s, 1)); // unarmed: freed
         assert_eq!(&table(&s, ph)[..4], &[10, ph, 12, ph]);
@@ -459,8 +574,38 @@ mod tests {
         assert_eq!(s[i].pending.len(), SLOT_QUEUE_CAP);
         assert!(!arm_wanted(&s[i]));
         assert!(!s[i].closed);
-        take_event(&mut s, i as u16).unwrap().unwrap();
+        take_event(&mut s, i as u16, false).unwrap().unwrap();
         assert!(arm_wanted(&s[i]));
+    }
+
+    #[test]
+    fn a_suspend_offer_is_taken_ahead_of_a_size_offer_and_nothing_else_moves() {
+        // A tile whose workspace was left has both queued, the size first: in
+        // that order it would map pixels at a size nobody sees, only to give
+        // them back.
+        let mut s = new_slots();
+        let i = join(&mut s, 10).unwrap();
+        let ev = |kind, code| Event { kind, code, value: 0, rune: 0, mods: 0, flags: 0, tick: 0 };
+        let of = |s: &[Slot]| s[i as usize].pending.iter().map(|e| (e.kind, e.code)).collect::<Vec<_>>();
+        s[i as usize].pending = vec![
+            ev(crate::TEV_CONFIGURE, 7),
+            ev(TEV_STORAGE, crate::STORAGE_RESUME),
+            ev(crate::TEV_KEY, 1),
+            ev(TEV_STORAGE, STORAGE_SUSPEND),
+            ev(crate::TEV_KEY, 2),
+        ];
+        let got = take_suspend(&mut s, i).unwrap();
+        assert_eq!((got.kind, got.code), (TEV_STORAGE, STORAGE_SUSPEND));
+        let rest = vec![
+            (crate::TEV_CONFIGURE, 7),
+            (TEV_STORAGE, crate::STORAGE_RESUME),
+            (crate::TEV_KEY, 1),
+            (crate::TEV_KEY, 2),
+        ];
+        assert_eq!(of(&s), rest, "the rest keep their order");
+        assert!(take_suspend(&mut s, i).is_none(), "a resume offer waits its turn");
+        assert_eq!(of(&s), rest);
+        assert!(take_suspend(&mut s, MAX_RING_SURFACES as u16).is_none());
     }
 
     #[test]
@@ -533,7 +678,7 @@ mod tests {
         let a = join(&mut s, 10).unwrap() as usize;
         let b = join(&mut s, 11).unwrap() as usize;
         // b's owner drains it (empty); then a's poll reaps b's completion.
-        assert!(take_event(&mut s, b as u16).unwrap().is_none());
+        assert!(take_event(&mut s, b as u16, false).unwrap().is_none());
         arm(&mut s, b);
         let n = stage(&mut st, b, 1);
         let t = ud(b, s[b].gen);
@@ -541,23 +686,23 @@ mod tests {
         assert!(take_stranded(&mut s), "filed after b's owner passed it by");
         assert!(!take_stranded(&mut s), "reported once: the mark clears");
         // The owner's next pass takes it; nothing is stranded.
-        assert!(take_event(&mut s, b as u16).unwrap().is_some());
+        assert!(take_event(&mut s, b as u16, false).unwrap().is_some());
         assert!(!take_stranded(&mut s));
         // Taken before the check: the mark is gone, no pass is owed.
-        assert!(take_event(&mut s, b as u16).unwrap().is_none());
+        assert!(take_event(&mut s, b as u16, false).unwrap().is_none());
         arm(&mut s, b);
         let t = ud(b, s[b].gen);
         route(&mut s, &st, t, n);
-        assert!(take_event(&mut s, b as u16).unwrap().is_some());
+        assert!(take_event(&mut s, b as u16, false).unwrap().is_some());
         assert!(!take_stranded(&mut s), "the owner took it in the same pass");
         // Two filed late, the owner takes one and stops on purpose: a take
         // ran since, so the owner is servicing the slot -- no pass is owed.
-        assert!(take_event(&mut s, b as u16).unwrap().is_none());
+        assert!(take_event(&mut s, b as u16, false).unwrap().is_none());
         arm(&mut s, b);
         let n2 = stage(&mut st, b, 2);
         let t = ud(b, s[b].gen);
         route(&mut s, &st, t, n2);
-        assert!(take_event(&mut s, b as u16).unwrap().is_some());
+        assert!(take_event(&mut s, b as u16, false).unwrap().is_some());
         assert!(!take_stranded(&mut s), "a take since the route clears the mark");
         let _ = a;
     }
@@ -578,7 +723,7 @@ mod tests {
             assert!(!take_stranded(&mut s), "never drained: nothing to strand");
         }
         // Drain fully, route once, then ignore it.
-        while take_event(&mut s, i as u16).unwrap().is_some() {}
+        while take_event(&mut s, i as u16, false).unwrap().is_some() {}
         arm(&mut s, i);
         let t = ud(i, s[i].gen);
         route(&mut s, &st, t, n);
@@ -588,19 +733,185 @@ mod tests {
         route(&mut s, &st, t, n);
         assert!(!take_stranded(&mut s), "still unread: routing marks only a drained slot");
         // An EOF or an error routes no event and strands nothing.
-        while take_event(&mut s, i as u16).unwrap().is_some() {}
+        while take_event(&mut s, i as u16, false).unwrap().is_some() {}
         arm(&mut s, i);
         let t = ud(i, s[i].gen);
         route(&mut s, &st, t, 0);
         assert!(!take_stranded(&mut s));
         // A slot that leaves takes its marks with it.
         let j = join(&mut s, 12).unwrap() as usize;
-        assert!(take_event(&mut s, j as u16).unwrap().is_none());
+        assert!(take_event(&mut s, j as u16, false).unwrap().is_none());
         arm(&mut s, j);
         let nj = stage(&mut st, j, 1);
         let t = ud(j, s[j].gen);
         route(&mut s, &st, t, nj);
         leave(&mut s, j as u16);
         assert!(!take_stranded(&mut s), "a gone surface owes no pass");
+    }
+
+    #[test]
+    fn a_device_gone_completion_ends_every_stream_as_gone_after_its_backlog() {
+        // The kernel ends every read in flight on a session whose server end
+        // vanished with -ENODEV (MENAGERIE 10): the compositor is gone, and
+        // every surface on the ring with it, not only the one whose read
+        // reported it.
+        let mut s = new_slots();
+        let mut st = buf();
+        let a = join(&mut s, 10).unwrap() as usize;
+        let b = join(&mut s, 11).unwrap() as usize;
+        arm(&mut s, b);
+        let n = stage(&mut st, b, 2);
+        let t = ud(b, s[b].gen);
+        route(&mut s, &st, t, n);
+        arm(&mut s, a);
+        let t = ud(a, s[a].gen);
+        assert!(says_gone(t, CQE_GONE));
+        route(&mut s, &st, t, CQE_GONE);
+        assert!(matches!(take_event(&mut s, a as u16, true), Err(TapError::Gone)));
+        // b's backlog from before the death drains first; then b reads Gone
+        // too, though no read of its own has ended.
+        assert!(take_event(&mut s, b as u16, true).unwrap().is_some());
+        assert!(take_event(&mut s, b as u16, true).unwrap().is_some());
+        assert!(!s[b].closed);
+        assert!(matches!(take_event(&mut s, b as u16, true), Err(TapError::Gone)));
+    }
+
+    #[test]
+    fn only_the_device_gone_completion_says_gone() {
+        let t = ud(3, 7);
+        assert!(says_gone(ud(5, 99), CQE_GONE), "whatever slot or generation it names");
+        for r in [0, -5, CQE_AGAIN, -22, 16] {
+            assert!(!says_gone(t, r), "result {r} is not the compositor's death");
+        }
+        assert!(!says_gone((3u64 << 40) | (7 << 8) | 0x7, CQE_GONE), "no read of this ring's");
+        assert!(says_gone(ud_ask(4), CQE_GONE), "the answer to the ring's question");
+        assert!(!says_gone(ud_ask(4), 16) && !says_gone(ud_ask(4), CQE_AGAIN), "a live session's answer");
+        // A surface the compositor retired reads Closed while it lives.
+        let mut s = new_slots();
+        let st = buf();
+        let i = join(&mut s, 10).unwrap() as usize;
+        arm(&mut s, i);
+        let t = ud(i, s[i].gen);
+        route(&mut s, &st, t, 0);
+        assert!(matches!(take_event(&mut s, i as u16, false), Err(TapError::Closed)));
+        assert!(matches!(ended(false), TapError::Closed));
+        assert!(matches!(ended(true), TapError::Gone));
+    }
+
+    #[test]
+    fn the_rings_own_question_has_an_entry_no_surface_takes() {
+        let mut s = new_slots();
+        assert_eq!(table(&s, 99), vec![99; MAX_RING_SURFACES + 1]);
+        for i in 0..MAX_RING_SURFACES {
+            join(&mut s, i as i32).unwrap();
+        }
+        assert!(matches!(join(&mut s, 7), Err(TapError::Full)));
+        let t = table(&s, 99);
+        assert_eq!((t.len(), t[MAX_RING_SURFACES]), (MAX_RING_SURFACES + 1, 99));
+        assert!(!t[..MAX_RING_SURFACES].contains(&99));
+        // Its answer is routed to no surface, and never read as an event.
+        let st = buf();
+        assert!(!route(&mut s, &st, ud_ask(0), 24));
+        assert!(!route(&mut s, &st, ud_ask(u32::MAX), CQE_GONE));
+        assert!(s.iter().all(|s| s.pending.is_empty() && !s.closed));
+        assert_ne!(ud_ask(0), 0);
+    }
+
+    #[test]
+    fn a_failure_on_a_gone_ring_reads_gone_unless_the_compositor_answered_it() {
+        let lost = [
+            TapError::Present, TapError::Protocol, TapError::Create, TapError::Map,
+            TapError::Closed, TapError::Loom,
+        ];
+        for e in lost {
+            assert!(matches!(verdict(e, || true), TapError::Gone));
+        }
+        assert!(matches!(verdict(TapError::Present, || false), TapError::Present));
+        assert!(matches!(verdict(TapError::Busy, || true), TapError::Busy));
+        assert!(matches!(verdict(TapError::Full, || true), TapError::Full));
+        let mut asked = false;
+        let _ = verdict(TapError::Busy, || {
+            asked = true;
+            true
+        });
+        assert!(!asked, "a live answer does not reap the ring");
+    }
+
+    #[test]
+    fn a_refused_read_keeps_its_stream_and_is_asked_again_once_lifted() {
+        // The kernel refuses an async read it could not send (no free tag,
+        // no async room, a full send ring) with -EAGAIN and a live session.
+        // Ending the stream there told the client a live surface had been
+        // retired; asking again at once would spin while the shortage lasts.
+        let mut s = new_slots();
+        let st = buf();
+        let i = join(&mut s, 10).unwrap() as usize;
+        arm(&mut s, i);
+        let t = ud(i, s[i].gen);
+        route(&mut s, &st, t, CQE_AGAIN);
+        assert!(!s[i].closed, "a refusal is not the end of the stream");
+        assert!(s[i].refused && !s[i].armed);
+        assert!(!arm_wanted(&s[i]), "not asked again before the back-off");
+        assert!(matches!(take_event(&mut s, i as u16, false), Ok(None)));
+        assert!(lift_refusals(&mut s));
+        assert!(!s[i].refused);
+        assert!(arm_wanted(&s[i]), "asked again once lifted");
+        assert!(!lift_refusals(&mut s), "nothing left to lift");
+        // The next read carries on the stream.
+        arm(&mut s, i);
+        let mut st = buf();
+        let n = stage(&mut st, i, 1);
+        let t = ud(i, s[i].gen);
+        route(&mut s, &st, t, n);
+        assert!(take_event(&mut s, i as u16, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_retiring_slot_frees_on_a_refusal_too() {
+        let mut s = new_slots();
+        let st = buf();
+        let i = join(&mut s, 10).unwrap() as usize;
+        arm(&mut s, i);
+        let t = ud(i, s[i].gen);
+        assert!(leave(&mut s, i as u16));
+        route(&mut s, &st, t, CQE_AGAIN);
+        assert!(!s[i].used && !s[i].retiring && !s[i].refused);
+    }
+
+    #[test]
+    fn a_slot_joined_again_carries_no_old_refusal() {
+        let mut s = new_slots();
+        let st = buf();
+        let i = join(&mut s, 10).unwrap() as usize;
+        arm(&mut s, i);
+        let t = ud(i, s[i].gen);
+        route(&mut s, &st, t, CQE_AGAIN);
+        assert!(leave(&mut s, i as u16));
+        assert_eq!(join(&mut s, 11).unwrap() as usize, i);
+        assert!(!s[i].refused);
+        assert!(arm_wanted(&s[i]));
+    }
+
+    #[test]
+    fn the_back_off_grows_while_only_refusals_come_back_and_restarts_on_progress() {
+        assert_eq!(refusal_backoff_ms(0), 0);
+        let mut last = 0;
+        for k in 1..40 {
+            let ms = refusal_backoff_ms(k);
+            assert!(ms >= 1 && ms >= last && ms <= REFUSAL_BACKOFF_MAX_MS);
+            last = ms;
+        }
+        assert_eq!(refusal_backoff_ms(1), 1);
+        assert_eq!(refusal_backoff_ms(2), 2);
+        assert_eq!(last, REFUSAL_BACKOFF_MAX_MS);
+        let mut k = 0;
+        for _ in 0..3 {
+            k = refusal_streak(k, 2, 2);
+        }
+        assert_eq!(k, 3);
+        assert_eq!(refusal_streak(k, 0, 0), 3, "an empty reap learns nothing");
+        assert_eq!(refusal_streak(k, 3, 1), 1, "progress restarts the count");
+        assert_eq!(refusal_streak(k, 2, 0), 0);
+        assert_eq!(refusal_streak(u32::MAX, 1, 1), u32::MAX);
     }
 }

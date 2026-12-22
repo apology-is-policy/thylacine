@@ -791,8 +791,26 @@ fi
 # Test lever (ls-gpu-sever): a test-mode tapestryd loses its own transport to
 # lictor at the create of a 61x53 surface, so its GPU client latches failed with
 # no news from the broker. Gated off by default.
-if [[ "${THYLACINE_TEST_GPU_SEVER:-0}" == "1" ]]; then
-    append_tokens+=("thylacine.test-gpu-sever")
+# =boot (ls-gpu-sever-boot) also has a probes build's joey make that create just
+# before its boot check of the compositor; =away (ls-gpu-sever-away) also has it skip
+# that check, so the console renderer starts while the compositor is away.
+# =late (ls-gpu-gap-late) also has a test-mode Lictor meet a device that answers every
+# command of the gap past its deadline.
+case "${THYLACINE_TEST_GPU_SEVER:-0}" in
+    1)    append_tokens+=("thylacine.test-gpu-sever") ;;
+    boot) append_tokens+=("thylacine.test-gpu-sever" "thylacine.test-boot-sever") ;;
+    away) append_tokens+=("thylacine.test-gpu-sever" "thylacine.test-boot-sever" "thylacine.test-boot-away") ;;
+    late) append_tokens+=("thylacine.test-gpu-sever" "thylacine.test-gap-late") ;;
+esac
+# Test lever (ls-gpu-set-aside): a test-mode Lictor takes one free of its first retire of a
+# gone compositor's objects as refused by the device. Gated off by default.
+if [[ "${THYLACINE_TEST_SET_ASIDE:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-set-aside")
+fi
+# Test lever (ls-graphical-sak-client-death): a test-mode tapestryd dies, saying nothing,
+# in the boot's first trusted episode. Gated off by default.
+if [[ "${THYLACINE_TEST_EPISODE_DEATH:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-episode-death")
 fi
 # Test levers: a test-mode halcyond holds session start at each window a chord can
 # land in (ls-graphical-sak-start), or fails with its first Join unread

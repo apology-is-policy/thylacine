@@ -1,13 +1,16 @@
 // skeleton -- the pure RESTORE planner (HALCYON.md 13.7, H-4b-3b).
 //
 // A saved tree comes back as a sequence of compositor verbs. The compositor
-// offers exactly two structural primitives -- `split <leaf> h|v` (which NESTS
-// a new container when the leaf's parent has a different mode and FLATTENS
-// into the parent when the modes agree, always inserting the new empty leaf
-// right after the split one) and `mode <container> <m>` -- so a tree is built
-// leaf-first: for each container, split its first leaf N-1 times (the first
-// split nests, the rest flatten into that container), fix a tabbed/stacked
-// mode afterwards, then recurse into each child's leaf. Alternating modes
+// offers exactly two structural primitives -- `split <leaf>
+// h|v|stacked|tabbed` (which NESTS a new container when the leaf's parent has
+// a different mode and FLATTENS into the parent when the modes agree, always
+// inserting the new empty leaf right after the split one) and `mode
+// <container> <m>` -- so a tree is built leaf-first: for each container, split
+// its first leaf N-1 times (the first split nests, the rest flatten into that
+// container), then recurse into each child's leaf. A stack is split as one,
+// because grown as a row its panes would need a row's room; only a stack
+// directly under one of its own mode is split across, and given its mode
+// afterwards. Alternating modes
 // (what the compositor itself produces) nest at every level by construction;
 // a hand-written same-mode nesting flattens into its parent, which is the
 // shape the compositor would give a user splitting by hand.
@@ -35,20 +38,28 @@ pub type LeafRef = usize;
 /// A symbolic container the plan expects a nesting split to create.
 pub type ContRef = usize;
 
-/// The two directions `split` accepts.
+/// The two directions a pane divides in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SplitDir {
     H,
     V,
 }
 
+/// The argument of `split <id> h|v|stacked|tabbed` for the mode the new leaf
+/// shares with the split one.
+pub fn split_arg(mode: LayoutMode) -> &'static str {
+    match mode {
+        LayoutMode::SplitH => "h",
+        LayoutMode::SplitV => "v",
+        LayoutMode::Tabbed => "tabbed",
+        LayoutMode::Stacked => "stacked",
+    }
+}
+
 impl SplitDir {
     /// The verb argument (`split <id> h|v`).
     pub fn verb(self) -> &'static str {
-        match self {
-            SplitDir::H => "h",
-            SplitDir::V => "v",
-        }
+        split_arg(self.mode())
     }
     /// The container mode a split in this direction creates or joins.
     pub fn mode(self) -> LayoutMode {
@@ -77,13 +88,13 @@ pub enum NodeRef {
 /// One compositor verb.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Op {
-    /// `split <at> <dir>`: the compositor yields one new empty leaf
+    /// `split <at> <into>`: the compositor yields one new empty leaf
     /// (`new_leaf`); when `nests` is Some it must ALSO yield one new
     /// container (the plan's model says the parent's mode differs), and when
     /// None it must yield none (a flatten). The executor verifies both.
     Split {
         at: LeafRef,
-        dir: SplitDir,
+        into: LayoutMode,
         new_leaf: LeafRef,
         nests: Option<ContRef>,
     },
@@ -209,8 +220,17 @@ fn build(node: &LayoutNode, leaf: LeafRef, parent: Option<LayoutMode>, p: &mut P
                     node: None,
                 }; // unreachable past the parser; nothing to grow
             }
-            let dir = SplitDir::of(*mode).unwrap_or_else(|| away_from(parent));
-            let nests = parent != Some(dir.mode());
+            // Every child joins in the container's own mode, so a stack never
+            // needs the room its tiles would take side by side (vote M111). A
+            // stack inside a stack of its own mode would flatten there: its
+            // first split makes a container in a direction, which takes the
+            // mode before the others join. A row in a row does flatten.
+            let first = if SplitDir::of(*mode).is_none() && parent == Some(*mode) {
+                away_from(parent).mode()
+            } else {
+                *mode
+            };
+            let nests = parent != Some(first);
             let cont = if nests {
                 let c = p.cont_count;
                 p.cont_count += 1;
@@ -226,19 +246,15 @@ fn build(node: &LayoutNode, leaf: LeafRef, parent: Option<LayoutMode>, p: &mut P
                 p.leaf_count += 1;
                 p.ops.push(Op::Split {
                     at: prev,
-                    dir,
+                    into: if i == 1 { first } else { *mode },
                     new_leaf: r,
                     nests: if i == 1 { cont } else { None },
                 });
-                prev = r;
-                refs.push(r);
-            }
-            if *mode != dir.mode() {
-                // Tabbed/stacked: `dir` was chosen away from the parent's
-                // mode, so the first split nested and `cont` names it.
-                if let Some(c) = cont {
+                if let (1, true, Some(c)) = (i, first != *mode, cont) {
                     p.ops.push(Op::SetMode { cont: c, mode: *mode });
                 }
+                prev = r;
+                refs.push(r);
             }
             // The children live in a container of mode `mode` now (their
             // own, or the parent's when the group flattened into it -- the
@@ -295,9 +311,12 @@ mod tests {
         n
     }
     fn split(at: LeafRef, dir: SplitDir, new_leaf: LeafRef, nests: Option<ContRef>) -> Op {
+        join(at, dir.mode(), new_leaf, nests)
+    }
+    fn join(at: LeafRef, into: LayoutMode, new_leaf: LeafRef, nests: Option<ContRef>) -> Op {
         Op::Split {
             at,
-            dir,
+            into,
             new_leaf,
             nests,
         }
@@ -386,30 +405,43 @@ mod tests {
     }
 
     #[test]
-    fn a_tabbed_container_is_split_away_from_its_parent_then_moded() {
-        let t = cont(LayoutMode::Tabbed, 2, vec![leaf("a"), leaf("b"), leaf("c")]);
-        let p = plan(&t, Some(LayoutMode::SplitH));
+    fn a_stacks_tiles_join_it_one_by_one_whatever_holds_it() {
+        for mode in [LayoutMode::Tabbed, LayoutMode::Stacked] {
+            let t = cont(mode, 2, vec![leaf("a"), leaf("b"), leaf("c"), leaf("d")]);
+            for parent in [None, Some(LayoutMode::SplitH), Some(LayoutMode::SplitV)] {
+                let p = plan(&t, parent);
+                assert_eq!(
+                    p.ops,
+                    vec![join(0, mode, 1, Some(0)), join(1, mode, 2, None), join(2, mode, 3, None)],
+                    "never side by side, and no mode to set after"
+                );
+                assert_eq!(p.leaves, vec![pl(0, "a"), pl(1, "b"), pl(2, "c"), pl(3, "d")]);
+                assert_eq!(p.focus, vec![2]);
+                refs_are_a_permutation(&p);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stack_in_a_stack_of_its_mode_is_a_container_before_the_rest_join() {
+        let t = cont(LayoutMode::Stacked, 0, vec![leaf("a"), leaf("b"), leaf("c")]);
+        let p = plan(&t, Some(LayoutMode::Stacked));
         assert_eq!(
             p.ops,
             vec![
-                split(0, SplitDir::V, 1, Some(0)),
-                split(1, SplitDir::V, 2, None),
+                split(0, SplitDir::H, 1, Some(0)),
                 Op::SetMode {
                     cont: 0,
-                    mode: LayoutMode::Tabbed
+                    mode: LayoutMode::Stacked
                 },
+                join(1, LayoutMode::Stacked, 2, None),
             ]
         );
-        assert_eq!(p.leaves, vec![pl(0, "a"), pl(1, "b"), pl(2, "c")]);
-        assert_eq!(p.focus, vec![2]);
         refs_are_a_permutation(&p);
-        // Under a SplitV parent the away-direction is H.
-        let p = plan(&t, Some(LayoutMode::SplitV));
-        assert!(matches!(p.ops[0], Op::Split { dir: SplitDir::H, nests: Some(0), .. }));
-        // With no parent at all (a renderer anchoring on the root) any
-        // direction nests; H is the choice.
-        let p = plan(&t, None);
-        assert!(matches!(p.ops[0], Op::Split { dir: SplitDir::H, nests: Some(0), .. }));
+        // Another stack mode is no flatten: the first tile nests by itself.
+        let p = plan(&t, Some(LayoutMode::Tabbed));
+        assert_eq!(p.ops[0], join(0, LayoutMode::Stacked, 1, Some(0)));
+        assert_eq!(p.ops.len(), 2);
     }
 
     #[test]
@@ -426,11 +458,7 @@ mod tests {
         assert_eq!(
             p.ops,
             vec![
-                split(0, SplitDir::H, 1, Some(0)),
-                Op::SetMode {
-                    cont: 0,
-                    mode: LayoutMode::Tabbed
-                },
+                join(0, LayoutMode::Tabbed, 1, Some(0)),
                 // The inner tabbed grows from leaf 0 under a Tabbed parent:
                 // an H split nests again (Tabbed != SplitH).
                 split(0, SplitDir::H, 2, Some(1)),

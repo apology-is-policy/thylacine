@@ -32,7 +32,8 @@
 // when the mount is per-Proc or per-container. A SHARED mount (the way joey
 // mounts /net and /dev/pts once for every session) would silently report the
 // MOUNTER's identity to every reader -- exactly the shape cfg-3 hit, where the
-// shared /dev/tapestry mount's peer is joey rather than the session.
+// /dev/tapestry mount every session shared had joey for a peer (each login
+// mounts its own since vote M104).
 //
 // This is why VIVARIUM section 6 says the diorama is "mounted into the
 // container's territory only", and it is not a limitation to be engineered

@@ -19,6 +19,7 @@
 #include <thylacine/sched.h>
 #include <thylacine/thread.h>
 #include <thylacine/9p_wire.h>
+#include <thylacine/burrow.h>
 #include <thylacine/dev.h>
 #include <thylacine/dev9p.h>
 #include <thylacine/poll.h>
@@ -34,15 +35,22 @@
 #include <thylacine/path.h>
 #include <thylacine/territory.h>
 #include <thylacine/9p_attach.h>
+#include <thylacine/errno.h>
+#include <thylacine/fid_payer.h>
 #include <thylacine/image.h>
 #include <thylacine/vma.h>
 
 #include "../../mm/slub.h"             // kmalloc (the wb heap scratch)
 #include "../../arch/arm64/uart.h"
 
-// File-scope buffers — client is ~80 KiB (the embedded Larder attr+dentry+page
-// metadata), won't fit on the 16 KiB test thread stack alongside a few locals.
-static struct p9_client g_client;
+// File-scope fixtures: neither fits the 16 KiB test thread stack. The client
+// (~43 KiB, its 32 KiB inline send buffer) is on the heap, at no cost to the
+// kernel image.
+static void *fx_client_slot;
+static struct p9_client *fx_client(void) {
+    return test_fixture(&fx_client_slot, sizeof(struct p9_client));
+}
+
 static struct p9_loopback g_loopback;
 // Sized to the fixture's negotiated msize (8192): a 9P endpoint's recv/resp
 // buffers must hold a full msize frame (the task-#44 big-file Rread is the
@@ -120,11 +128,14 @@ static u32  g_tlopen_last_seq, g_tread_last_seq, g_wga_last_seq, g_tsetattr_last
 static u64  g_twalk_path_ov, g_tlopen_path_ov;   // 0: the canonical paths
 static u32  g_twrite_fail_ecode;     // != 0: the NEXT Twrite answers Rlerror(ecode), then clears
 static u32  g_tlopen_fail_ecode; // one-shot Tlopen errno control
+static u32  g_mkdir_fail_ecode;      // != 0: the NEXT Tmkdir answers Rlerror(ecode), then clears
 static u32  g_tlcreate_fail_ecode;   // #99: != 0: the NEXT Tlcreate answers Rlerror(ecode), then clears
 static u64  g_ga_valid = 0x7ffu;     // the Rgetattr valid mask (default BASIC)
 static u32  g_create_gid;            // the gid the last Tlcreate / Tmkdir carried
 static u32  g_create_mode;           // M8: the mode the last Tlcreate / Tmkdir carried
 static u32  g_create_flags;          // the open flags the last Tlcreate carried
+static u32  g_mkdir_seen;            // Tmkdirs on the wire
+static u32  g_mkdir_fids;            // fids charged to the caller as the last Tmkdir went out
 static u32  g_ga_mode = 0100644u;    // M8: the mode every attribute reply reports
 static u32  g_ga_gid = 0x5678u;      // F-5: the gid every Rgetattr reports
 static u32  g_ga_fail_ecode;         // != 0: every Tgetattr answers Rlerror(ecode)
@@ -284,13 +295,13 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
     if (g_m24_probe && g_m24_log_n < 8 &&
         (type == P9_TWRITE || type == P9_TLOPEN || type == P9_TSETATTR)) {
         g_m24_type[g_m24_log_n] = type;
-        g_m24_pins[g_m24_log_n] = dev9p_wb_pins(&g_client, g_m24_path);
+        g_m24_pins[g_m24_log_n] = dev9p_wb_pins(fx_client(), g_m24_path);
         g_m24_log_n++;
     }
     if (g_m24_event_path && type == P9_TWRITE) {
         u64 ep = g_m24_event_path;
         g_m24_event_path = 0;
-        larder_attr_invalidate(&g_client.larder, ep);
+        larder_attr_invalidate(&fx_client()->larder, ep);
     }
 
     if (type == P9_TVERSION) {
@@ -544,11 +555,20 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         return (int)total;
     }
     if (type == P9_TMKDIR) {
+        g_mkdir_seen++;
+        struct Thread *mt = current_thread();
+        struct FidPayer *mp = mt && mt->proc ? proc_fid_payer(mt->proc) : NULL;
+        g_mkdir_fids = mp ? __atomic_load_n(&mp->count, __ATOMIC_RELAXED) : 0;
         // Tmkdir body: dfid[4] name[s] mode[4] gid[4].
         if (req_len >= (size_t)P9_HDR_LEN + 6) {
             size_t go = (size_t)P9_HDR_LEN + 6 + ((u32)req[11] | ((u32)req[12] << 8)) + 4;
             if (req_len >= go + 4) g_create_gid = le32_at(req + go);
             if (req_len >= go)     g_create_mode = le32_at(req + go - 4);
+        }
+        if (g_mkdir_fail_ecode) {
+            u32 ec = g_mkdir_fail_ecode;
+            g_mkdir_fail_ecode = 0;
+            return lock_rlerror(resp, resp_cap, tag, ec);
         }
         // Rmkdir = qid(13). path 0x55 distinguishes a mkdir'd dir.
         size_t total = P9_HDR_LEN + P9_QID_LEN;
@@ -658,7 +678,7 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         if (g_ga_event_path) {
             u64 ep = g_ga_event_path;
             g_ga_event_path = 0;
-            larder_attr_invalidate(&g_client.larder, ep);
+            larder_attr_invalidate(&fx_client()->larder, ep);
         }
         if (req_len >= P9_HDR_LEN + 4) g_tgetattr_fid = le32_at(req + 7);
         if (req_len >= P9_HDR_LEN + 4 + 8) g_tgetattr_mask = le64_at(req + 11);
@@ -922,13 +942,13 @@ static struct Spoor *open_client_and_root(bool fifo) {
                                 dev9p_responder, NULL) != 0) return NULL;
         ops = p9_loopback_ops_for(&g_loopback);
     }
-    if (p9_client_init(&g_client, /*root_fid=*/0, 8192, ops,
+    if (p9_client_init(fx_client(), /*root_fid=*/0, 8192, ops,
                           g_recv_buf, sizeof(g_recv_buf)) != 0) return NULL;
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
-    if (p9_client_handshake(&g_client, uname, sizeof(uname),
+    if (p9_client_handshake(fx_client(), uname, sizeof(uname),
                               aname, sizeof(aname), 0) != 0) return NULL;
-    return dev9p_attach_client(&g_client, /*root_fid=*/0);
+    return dev9p_attach_client(fx_client(), /*root_fid=*/0);
 }
 
 static struct Spoor *make_open_client_and_root(void) {
@@ -938,7 +958,7 @@ static struct Spoor *make_open_client_and_root(void) {
 // Tear down helper: release the root Spoor + destroy the client.
 static void teardown(struct Spoor *root) {
     spoor_clunk(root);
-    p9_client_destroy(&g_client);
+    p9_client_destroy(fx_client());
     if (g_on_mq) p9_mq_loopback_destroy(&g_mq);
     else         p9_loopback_destroy(&g_loopback);
     g_on_mq = false;
@@ -974,12 +994,12 @@ void test_dev9p_content_versioned_follows_latch(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
     TEST_ASSERT(dev9p.content_versioned != NULL, "dev9p answers per session");
-    bool was = __atomic_load_n(&g_client.cacheable, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    bool was = __atomic_load_n(&fx_client()->cacheable, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     TEST_ASSERT(!dev9p.content_versioned(root), "an unproven session is not versioned content");
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
     TEST_ASSERT(dev9p.content_versioned(root), "a latched session is");
-    __atomic_store_n(&g_client.cacheable, was, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, was, __ATOMIC_RELAXED);
     teardown(root);
 }
 
@@ -1145,16 +1165,16 @@ void test_dev9p_write_failure_drops_larder(void) {
                                   sizeof(g_loopback_resp),
                                   dev9p_io_error_responder, NULL) == 0,
                  "loopback init (error responder)");
-    TEST_ASSERT(p9_client_init(&g_client, /*root_fid=*/0, 8192,
+    TEST_ASSERT(p9_client_init(fx_client(), /*root_fid=*/0, 8192,
                                 p9_loopback_ops_for(&g_loopback),
                                 g_recv_buf, sizeof(g_recv_buf)) == 0,
                  "client init");
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
-    TEST_ASSERT(p9_client_handshake(&g_client, uname, sizeof(uname),
+    TEST_ASSERT(p9_client_handshake(fx_client(), uname, sizeof(uname),
                                       aname, sizeof(aname), 0) == 0,
                  "handshake");
-    struct Spoor *root = dev9p_attach_client(&g_client, /*root_fid=*/0);
+    struct Spoor *root = dev9p_attach_client(fx_client(), /*root_fid=*/0);
     TEST_ASSERT(root != NULL, "root");
     struct Spoor *nc = spoor_clone(root);
     const char *name = "file";
@@ -1162,7 +1182,7 @@ void test_dev9p_write_failure_drops_larder(void) {
     walkqid_free(w);
     dev9p.open(nc, 0);
 
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     u64 key = nc->qid.path;
     struct t_stat st;
     for (size_t i = 0; i < sizeof(st); i++) ((u8 *)&st)[i] = 0;
@@ -1192,16 +1212,16 @@ void test_dev9p_write_read_propagate_errno(void) {
                                   sizeof(g_loopback_resp),
                                   dev9p_io_error_responder, NULL) == 0,
                  "loopback init (error responder)");
-    TEST_ASSERT(p9_client_init(&g_client, /*root_fid=*/0, 8192,
+    TEST_ASSERT(p9_client_init(fx_client(), /*root_fid=*/0, 8192,
                                 p9_loopback_ops_for(&g_loopback),
                                 g_recv_buf, sizeof(g_recv_buf)) == 0,
                  "client init");
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
-    TEST_ASSERT(p9_client_handshake(&g_client, uname, sizeof(uname),
+    TEST_ASSERT(p9_client_handshake(fx_client(), uname, sizeof(uname),
                                       aname, sizeof(aname), 0) == 0,
                  "handshake");
-    struct Spoor *root = dev9p_attach_client(&g_client, /*root_fid=*/0);
+    struct Spoor *root = dev9p_attach_client(fx_client(), /*root_fid=*/0);
     TEST_ASSERT(root != NULL, "root");
     struct Spoor *nc = spoor_clone(root);
     const char *name = "file";
@@ -1236,9 +1256,12 @@ void test_dev9p_close_clunks_owned_fid(void) {
     const char *name = "file";
     struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
     walkqid_free(w);
+    // The walk took the lowest free number: the root holds 0.
+    u32 wf = dev9p_priv_of(nc)->fid;
+    TEST_EXPECT_EQ((u64)wf, (u64)1, "the walk's fid is the lowest free slot");
 
     // Capture inflight count before close (should be 0 — walk completed).
-    size_t before = p9_session_inflight(&g_client.session);
+    size_t before = p9_session_inflight(&fx_client()->session);
     spoor_clunk(nc);
     // FID-LIFECYCLE async-clunk: dev9p_close fires the Tclunk FIRE-AND-FORGET.
     // The fid unbinds at SEND (I-11), but the Rclunk is NOT drained here -- the
@@ -1246,13 +1269,13 @@ void test_dev9p_close_clunks_owned_fid(void) {
     // #845 ownerless drain). The single-slot loopback has no later op, so the
     // deferred reply is verified by driving the reader pump explicitly (exactly
     // what the next real op does).
-    TEST_ASSERT(!p9_session_fid_bound(&g_client.session, 1),
-                 "walk-allocated fid 1 is unbound at send (async-clunk)");
-    size_t after_send = p9_session_inflight(&g_client.session);
+    TEST_ASSERT(!p9_session_fid_bound(&fx_client()->session, wf),
+                 "the walk's fid is unbound at send (async-clunk)");
+    size_t after_send = p9_session_inflight(&fx_client()->session);
     TEST_EXPECT_EQ((u64)after_send, (u64)(before + 1),
                     "async-clunk leaves the Tclunk outstanding (deferred, not synchronous)");
-    (void)p9_client_reader_pump_ready(&g_client);
-    size_t after_drain = p9_session_inflight(&g_client.session);
+    (void)p9_client_reader_pump_ready(fx_client());
+    size_t after_drain = p9_session_inflight(&fx_client()->session);
     TEST_EXPECT_EQ((u64)after_drain, (u64)before,
                     "the ownerless Rclunk drains via the reader pump (tag freed)");
 
@@ -1263,13 +1286,13 @@ void test_dev9p_close_does_not_clunk_root_fid(void) {
     struct Spoor *root = make_open_client_and_root();
     // Root's fid_owned is false; closing the root Spoor must not
     // clunk root_fid (the higher layer owns the lifecycle).
-    TEST_ASSERT(p9_session_fid_bound(&g_client.session, 0),
+    TEST_ASSERT(p9_session_fid_bound(&fx_client()->session, 0),
                  "root fid bound after handshake");
     spoor_clunk(root);
-    TEST_ASSERT(p9_session_fid_bound(&g_client.session, 0),
+    TEST_ASSERT(p9_session_fid_bound(&fx_client()->session, 0),
                  "root fid STILL bound after closing root Spoor "
                  "(close did NOT clunk; higher layer owns root_fid)");
-    p9_client_destroy(&g_client);
+    p9_client_destroy(fx_client());
     p9_loopback_destroy(&g_loopback);
 }
 
@@ -1332,10 +1355,10 @@ void test_dev9p_create_errno_propagates_eexist(void) {
     // (POSITIVE, so lookup can OBSERVE the drop; the real case is a NEGATIVE
     // Open-first miss -- the same larder_dentry_invalidate_name drops both).
     u64 parent_qid = nc->qid.path;   // nc shares root's qid; a failed Tlcreate never transitions it
-    larder_dentry_install(&g_client.larder, larder_gen_snapshot(&g_client.larder),
+    larder_dentry_install(&fx_client()->larder, larder_gen_snapshot(&fx_client()->larder),
                           parent_qid, "dup", 3, /*child=*/0xBEEFu, /*negative=*/false);
     u64 dchild = 0;
-    TEST_ASSERT(larder_dentry_lookup(&g_client.larder, parent_qid, "dup", 3, &dchild),
+    TEST_ASSERT(larder_dentry_lookup(&fx_client()->larder, parent_qid, "dup", 3, &dchild),
                 "(parent,dup) dentry present pre-create");
 
     g_tlcreate_fail_ecode = 17;   // EEXIST -- the racing/duplicate create case
@@ -1343,7 +1366,7 @@ void test_dev9p_create_errno_propagates_eexist(void) {
     TEST_ASSERT(opened == NULL, "create fails on server Rlerror(EEXIST)");
     TEST_EXPECT_EQ((u64)(s64)dev9p_create_errno(nc), (u64)(s64)(-17),
                    "the real -EEXIST is recorded + clamped for the handler (not -1)");
-    TEST_ASSERT(!larder_dentry_lookup(&g_client.larder, parent_qid, "dup", 3, &dchild),
+    TEST_ASSERT(!larder_dentry_lookup(&fx_client()->larder, parent_qid, "dup", 3, &dchild),
                 "create-EEXIST invalidates the (parent,dup) dentry (F1: retry-Open sees the file)");
 
     spoor_clunk(nc);
@@ -1373,16 +1396,16 @@ void test_dev9p_create_invalidates_reused_child(void) {
     struct t_stat stale;
     for (size_t i = 0; i < sizeof(stale); i++) ((u8 *)&stale)[i] = 0;
     stale.mode = 0644;
-    larder_attr_install(&g_client.larder, larder_gen_snapshot(&g_client.larder),
+    larder_attr_install(&fx_client()->larder, larder_gen_snapshot(&fx_client()->larder),
                         0x77, /*cvers=*/1, &stale, NULL);
     struct t_stat probe; u64 s0 = 0;
-    TEST_ASSERT(larder_attr_serve(&g_client.larder, 0x77, &probe, &s0),
+    TEST_ASSERT(larder_attr_serve(&fx_client()->larder, 0x77, &probe, &s0),
                 "stale child entry present pre-create");
 
     struct Spoor *opened = dev9p.create(nc, "newfile", 1 /*OWRITE*/, 0644u, 1000u);
     TEST_ASSERT(opened == nc, "create returns the Spoor");
     TEST_EXPECT_EQ((u64)nc->qid.path, (u64)0x77, "qid from Rlcreate");
-    TEST_ASSERT(!larder_attr_serve(&g_client.larder, 0x77, &probe, &s0),
+    TEST_ASSERT(!larder_attr_serve(&fx_client()->larder, 0x77, &probe, &s0),
                 "create invalidates the reused child's stale attr");
 
     spoor_clunk(nc);
@@ -1410,21 +1433,21 @@ void test_dev9p_create_invalidates_reused_child_pages(void) {
     // Pre-seed a stale page at qid.path 0x77, page 0, cvers 1 -- as if a prior
     // file at that reused ino had a page cached.
     static const u8 stale_pg[5] = { 'S', 'T', 'A', 'L', 'E' };
-    larder_page_install(&g_client.larder, larder_gen_snapshot(&g_client.larder),
+    larder_page_install(&fx_client()->larder, larder_gen_snapshot(&fx_client()->larder),
                         0x77, /*page_index=*/0, /*cvers=*/1, stale_pg, 5);
     u8 probe[16]; u64 s0 = 0;
-    TEST_EXPECT_EQ((u64)larder_page_serve(&g_client.larder, 0x77, 0, 0, 16,
+    TEST_EXPECT_EQ((u64)larder_page_serve(&fx_client()->larder, 0x77, 0, 0, 16,
                                           /*want_cvers=*/1, probe, &s0),
                    (u64)5, "stale child page present pre-create");
 
     struct Spoor *opened = dev9p.create(nc, "newfile", 1 /*OWRITE*/, 0644u, 1000u);
     TEST_ASSERT(opened == nc, "create returns the Spoor");
     TEST_EXPECT_EQ((u64)nc->qid.path, (u64)0x77, "qid from Rlcreate");
-    TEST_EXPECT_EQ((u64)larder_page_serve(&g_client.larder, 0x77, 0, 0, 16, 1,
+    TEST_EXPECT_EQ((u64)larder_page_serve(&fx_client()->larder, 0x77, 0, 0, 16, 1,
                                           probe, &s0),
                    (u64)0, "create invalidates the reused child's stale page");
 
-    larder_destroy(&g_client.larder);
+    larder_destroy(&fx_client()->larder);
     spoor_clunk(nc);
     teardown(root);
 }
@@ -1447,7 +1470,7 @@ void test_dev9p_create_downgrades_parent_attr(void) {
     // Seed a synthetic chain that places the REAL parent (the fixture root, the
     // dir the create below mutates) as the MID hop of a 2-hop walk: a fake base
     // 0x500 -> "r" -> root, then root -> "sib" -> a fake sibling 0x600.
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     u64 parent = root->qid.path;
     u64 seq = larder_gen_snapshot(l);
     struct t_stat pa;
@@ -1478,7 +1501,7 @@ void test_dev9p_create_downgrades_parent_attr(void) {
                 "post-create the mid-hop X-check chain still serves");
     TEST_ASSERT(!miss, "not a cached miss");
     TEST_EXPECT_EQ(sts[0].mode, 040755u, "parent perm core served");
-    TEST_EXPECT_EQ(g_client.larder.attr_downgrades, 1ull, "one downgrade counted");
+    TEST_EXPECT_EQ(fx_client()->larder.attr_downgrades, 1ull, "one downgrade counted");
 
     // ...while a stat of the parent refetches (perm_only misses attr_serve).
     struct t_stat probe; u64 s0 = 0;
@@ -1514,8 +1537,11 @@ void test_dev9p_dirfid_consume_and_recycle(void) {
     TEST_ASSERT(w1 != NULL && w1->spoor == nc1, "bind walk 1");
     TEST_EXPECT_EQ((u64)g_wga_seen, 1ull, "walk 1 wired");
     walkqid_free(w1);
+    u64 parks0 = p9_session_park_events(&fx_client()->session);
     spoor_clunk(nc1);   // unopened dir fid -> PARKED, not clunked
     TEST_EXPECT_EQ((u64)g_clunk_seen, 0ull, "donate elides the clunk");
+    TEST_EXPECT_EQ(p9_session_park_events(&fx_client()->session) - parks0, 1ull,
+                   "a walk refused a slot can tell that a reclaim would find one more");
 
     // Walk 2: consumed from the cache -- zero wire ops.
     struct Spoor *nc2 = spoor_clone(root);
@@ -1560,7 +1586,7 @@ void test_dev9p_dirfid_perm_only_leaf_consume(void) {
     spoor_clunk(nc1);   // parked
 
     // The dir mutates (a child create's parent downgrade).
-    larder_attr_downgrade(&g_client.larder, 0x20);
+    larder_attr_downgrade(&fx_client()->larder, 0x20);
 
     struct Spoor *nc2 = spoor_clone(root);
     TEST_ASSERT(nc2 != NULL, "clone 2");
@@ -1607,11 +1633,11 @@ void test_dev9p_dirfid_create_reuse_drop(void) {
     struct Spoor *opened = dev9p.create(nc2, "newfile", 1 /*OWRITE*/, 0644u, 1000u);
     TEST_ASSERT(opened == nc2, "create");
     TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "create dropped + clunked the parked fid");
-    (void)p9_client_reader_pump_ready(&g_client);   // drain the async Rclunk
+    (void)p9_client_reader_pump_ready(fx_client());   // drain the async Rclunk
 
     g_wga_type_ov = 0; g_wga_path_base = 0x20;
     spoor_clunk(nc2);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
     teardown(root);
 }
 
@@ -1646,9 +1672,9 @@ void test_dev9p_dirfid_rmdir_drop_and_no_stale_repark(void) {
     TEST_EXPECT_EQ((u64)dev9p.unlink(root, "d", SYS_UNLINK_REMOVEDIR), 0ull,
                    "rmdir d");
     TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "rmdir dropped + clunked the parked fid");
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
     struct t_stat probe; u64 s0 = 0;
-    TEST_ASSERT(!larder_attr_serve(&g_client.larder, 0x20, &probe, &s0),
+    TEST_ASSERT(!larder_attr_serve(&fx_client()->larder, 0x20, &probe, &s0),
                 "the dead object's attr invalidated (the donate-gate event)");
 
     // Leg 2: re-walk (checked out), rmdir mid-use, close -> clunk, not re-park.
@@ -1663,7 +1689,7 @@ void test_dev9p_dirfid_rmdir_drop_and_no_stale_repark(void) {
     spoor_clunk(nc2);   // staled while out -> MUST clunk, never re-park
     TEST_EXPECT_EQ((u64)g_clunk_seen, (u64)pre + 1ull,
                    "a staled checked-out fid is clunked at close");
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     g_wga_type_ov = 0;
     teardown(root);
@@ -1691,8 +1717,8 @@ void test_dev9p_dirfid_forget_outdates_parked(void) {
     spoor_clunk(nc1);   // parked
     TEST_EXPECT_EQ((u64)g_clunk_seen, 0ull, "parked, not clunked");
 
-    larder_forget_all(&g_client.larder);
-    u64 takes = g_client.dirfid.takes;
+    larder_forget_all(&fx_client()->larder);
+    u64 takes = fx_client()->dirfid.takes;
     TEST_EXPECT_EQ((u64)g_clunk_seen, 0ull, "the forget itself sends nothing");
 
     // The Larder is empty, so this one goes to the wire and fills it again. It
@@ -1709,15 +1735,15 @@ void test_dev9p_dirfid_forget_outdates_parked(void) {
     TEST_ASSERT(nc3 != NULL, "clone 3");
     struct Walkqid *w3 = dev9p.walk_attrs(root, nc3, names, lens, 1, sts);
     TEST_ASSERT(w3 != NULL && w3->spoor == nc3, "bind walk 3");
-    TEST_EXPECT_EQ(g_client.dirfid.takes, takes, "the outdated fid was not taken");
+    TEST_EXPECT_EQ(fx_client()->dirfid.takes, takes, "the outdated fid was not taken");
     TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "it was clunked");
     TEST_EXPECT_EQ((u64)g_wga_seen, 3ull, "and walk 3 wired instead");
     walkqid_free(w3);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     spoor_clunk(nc3);
     spoor_clunk(nc2);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
     g_wga_type_ov = 0; g_wga_path_base = 0x20;
     teardown(root);
 }
@@ -1751,7 +1777,7 @@ void test_dev9p_dirfid_suspect_not_reparked(void) {
     spoor_clunk(nc1);   // suspect -> clunk, never park
     TEST_EXPECT_EQ((u64)g_clunk_seen, (u64)pre + 1ull,
                    "a suspect fid is clunked at close, not re-parked");
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     g_wga_type_ov = 0;
     teardown(root);
@@ -1776,18 +1802,18 @@ void test_dev9p_create_invalidates_negative_dentry(void) {
     // dev9p_create captures parent_path = c->qid.path pre-transition; nc inherited
     // root's qid via the 0-element clone-walk, so this is the parent dir.
     u64 parent = nc->qid.path;
-    larder_dentry_install(&g_client.larder, larder_gen_snapshot(&g_client.larder),
+    larder_dentry_install(&fx_client()->larder, larder_gen_snapshot(&fx_client()->larder),
                           parent, "newfile", 7, 0, /*negative=*/true);
     const char *nm[] = { "newfile" };
     size_t      ln[] = { 7 };
     struct t_stat sts[2];
     int nres; bool miss;
-    TEST_ASSERT(larder_walk_serve(&g_client.larder, parent, nm, ln, 1, sts, &nres, &miss, NULL) &&
+    TEST_ASSERT(larder_walk_serve(&fx_client()->larder, parent, nm, ln, 1, sts, &nres, &miss, NULL) &&
                 miss, "negative dentry serves the miss pre-create");
 
     struct Spoor *opened = dev9p.create(nc, "newfile", 1 /*OWRITE*/, 0644u, 1000u);
     TEST_ASSERT(opened == nc, "create returns the Spoor");
-    TEST_ASSERT(!larder_walk_serve(&g_client.larder, parent, nm, ln, 1, sts, &nres, &miss, NULL),
+    TEST_ASSERT(!larder_walk_serve(&fx_client()->larder, parent, nm, ln, 1, sts, &nres, &miss, NULL),
                 "create invalidates the stale NEGATIVE dentry (no ENOENT for the new file)");
 
     spoor_clunk(nc);
@@ -1814,6 +1840,176 @@ void test_dev9p_create_dir(void) {
 
     spoor_clunk(nc);
     teardown(root);
+}
+
+// A Proc near its share of fids (ARCH 21.12 part 5), on a thread of a fresh Proc,
+// which is not exempt as this one's is. `leave` slots of the share are left free.
+static struct test_dying g_share_thread;
+static struct share_leg {
+    struct Spoor *root;
+    u32           leave;
+    bool          ran;       // the leg reached its call, at the count it asked for
+    bool          ok;
+    s64           err;
+    s32           grew;      // the caller's charged fids after the call, less before it
+} g_share;
+
+static u32 share_fill(struct FidPayer *fp, u32 leave) {
+    u32 n = 0;
+    while (__atomic_load_n(&fp->count, __ATOMIC_RELAXED) < PROC_FID_SHARE - leave &&
+           fid_payer_charge(fp, true) == 0) n++;
+    return n;
+}
+
+static void share_run(void (*fn)(void *arg), u32 leave, struct Spoor *root) {
+    g_share = (struct share_leg){ .root = root, .leave = leave };
+    if (!test_dying_start(&g_share_thread, fn, NULL, /*dead_now=*/false)) return;
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_share_thread));
+    if (!test_dying_done(&g_share_thread)) { g_share.ran = false; return; }
+    test_dying_reap(&g_share_thread);
+}
+
+static void share_mkdir(void *arg) {
+    (void)arg;
+    struct FidPayer *fp = proc_fid_payer(current_thread()->proc);
+    struct Spoor *nc = fp ? spoor_clone(g_share.root) : NULL;
+    if (!nc) return;
+    struct Walkqid *w = dev9p.walk(g_share.root, nc, NULL, 0);
+    if (!w) { nc->aux = NULL; spoor_unref(nc); return; }
+    walkqid_free(w);
+    u32 n = share_fill(fp, g_share.leave);
+    u32 c0 = __atomic_load_n(&fp->count, __ATOMIC_RELAXED);
+    g_share.ran = c0 == PROC_FID_SHARE - g_share.leave;
+    g_share.ok  = dev9p.create(nc, "newdir", 0 /*OREAD*/, 0x80000000u | 0755u, 1000u) == nc;
+    g_share.err = g_share.ok ? 0 : dev9p_create_errno(nc);
+    g_share.grew = (s32)(__atomic_load_n(&fp->count, __ATOMIC_RELAXED) - c0);
+    for (u32 i = 0; i < n; i++) fid_payer_uncharge(fp, true);
+    spoor_clunk(nc);
+}
+
+// mkdir needs a second fid, for the new directory, and at the caller's share it is
+// refused before the directory is made: a caller told EMFILE may close a file and
+// retry, and must not then be told EEXIST. The control has one slot free, which is
+// the directory's before the Tmkdir goes out: another thread cannot take it while
+// the server makes the directory.
+void test_dev9p_create_dir_at_the_share_makes_nothing(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    g_mkdir_seen = 0;
+    share_run(share_mkdir, 1, root);
+    struct share_leg roomy = g_share;
+    u32 made = g_mkdir_seen, fids = g_mkdir_fids;
+    share_run(share_mkdir, 0, root);
+    struct share_leg full = g_share;
+    u32 made2 = g_mkdir_seen;
+    bool live = !fx_client()->dead;
+    if (!g_share_thread.proc) teardown(root);
+
+    TEST_ASSERT(roomy.ran && full.ran, "both callers ran, one slot below their share and at it");
+    TEST_ASSERT(roomy.ok, "control: with one slot free the directory is made and opened");
+    TEST_EXPECT_EQ((u64)made, 1ull, "control: by one Tmkdir");
+    TEST_EXPECT_EQ((u64)fids, (u64)PROC_FID_SHARE, "with the last slot of its share taken before it went out");
+    TEST_ASSERT(!full.ok, "at the share it is refused");
+    TEST_EXPECT_EQ((u64)full.err, (u64)(s64)-T_E_MFILE, "EMFILE, the caller's own limit");
+    TEST_EXPECT_EQ((u64)made2, (u64)made, "and no Tmkdir was sent");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// A mkdir the server refuses gives back the slot it held for the new directory, and
+// its charge: a name that exists is the everyday case, and a slot lost to each would
+// end as EMFILE for good. The control makes the directory.
+void test_dev9p_create_dir_refused_gives_the_slot_back(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct p9_session *s = &fx_client()->session;
+    g_mkdir_seen = 0;
+    share_run(share_mkdir, 4, root);
+    struct share_leg made = g_share;
+    u64 held0 = (u64)p9_session_n_held_slots(s);
+    g_mkdir_fail_ecode = 17;    // EEXIST
+    share_run(share_mkdir, 4, root);
+    g_mkdir_fail_ecode = 0;
+    struct share_leg refused = g_share;
+    u64 held1 = (u64)p9_session_n_held_slots(s);
+    u32 seen = g_mkdir_seen;
+    bool live = !fx_client()->dead;
+    if (!g_share_thread.proc) teardown(root);
+
+    TEST_ASSERT(made.ran && refused.ran, "both callers ran");
+    TEST_EXPECT_EQ((u64)seen, 2ull, "each sent a Tmkdir");
+    TEST_ASSERT(made.ok && held0 == 0, "control: the directory is made, and nothing is held after");
+    TEST_ASSERT(!refused.ok, "the refused one");
+    TEST_EXPECT_EQ((u64)refused.err, (u64)(s64)-T_E_EXIST, "says why");
+    TEST_EXPECT_EQ(held1, 0ull, "and holds no slot");
+    TEST_EXPECT_EQ((u64)(s64)refused.grew, 0ull, "nor a charge");
+    TEST_ASSERT(live, "the session lives");
+}
+
+static void share_reissue(void *arg) {
+    (void)arg;
+    struct FidPayer *fp = proc_fid_payer(current_thread()->proc);
+    struct Spoor *nc = fp ? spoor_clone(g_share.root) : NULL;
+    if (!nc) return;
+    const char  *names[1] = { "d" };
+    const size_t lens[1]  = { 1 };
+    struct t_stat sts[1];
+    int why = 0;
+    u32 n = share_fill(fp, g_share.leave);
+    g_share.ran = __atomic_load_n(&fp->count, __ATOMIC_RELAXED) == PROC_FID_SHARE - g_share.leave;
+    struct Walkqid *w = dev_walk_attrs(g_share.root, nc, names, lens, 1, sts, &why);
+    g_share.ok  = w && w->spoor == nc;
+    g_share.err = why;
+    // The re-issued fid is one more slot of this Proc's share.
+    if (g_share.ok) g_share.ran = g_share.ran && fid_payer_at_share(fp, true);
+    if (w) walkqid_free(w);
+    if (g_share.ok) spoor_clunk(nc);
+    else            { nc->aux = NULL; spoor_unref(nc); }
+    for (u32 i = 0; i < n; i++) fid_payer_uncharge(fp, true);
+}
+
+// A directory's parked fid is re-issued to a walker with room in its share, with
+// nothing on the wire, and charged to it. At its share the walker is refused
+// EMFILE as its own walk would be, and the parked fid, taken for it, is clunked.
+void test_dev9p_dirfid_reissue_at_the_share(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    g_wga_seen = 0; g_clunk_seen = 0;
+    g_wga_type_ov = P9_QTDIR; g_wga_path_base = 0x20;
+    const char  *names[1] = { "d" };
+    const size_t lens[1]  = { 1 };
+    struct t_stat sts[1];
+    struct Spoor *nc = spoor_clone(root);
+    struct Walkqid *w = nc ? dev9p.walk_attrs(root, nc, names, lens, 1, sts) : NULL;
+    bool parked = w && w->spoor == nc;
+    if (w) walkqid_free(w);
+    if (parked) spoor_clunk(nc);                       // parks the fid
+    else if (nc) { nc->aux = NULL; spoor_unref(nc); }
+    u32 wga0 = g_wga_seen, cl0 = g_clunk_seen;
+
+    share_run(share_reissue, 1, root);
+    struct share_leg roomy = g_share;
+    u32 wga1 = g_wga_seen, cl1 = g_clunk_seen;
+    u64 kept = (u64)p9_session_n_parked_fids(&fx_client()->session);
+    share_run(share_reissue, 0, root);
+    struct share_leg full = g_share;
+    u32 wga2 = g_wga_seen, cl2 = g_clunk_seen;
+    u64 left = (u64)p9_session_n_parked_fids(&fx_client()->session);
+    bool live = !fx_client()->dead;
+    g_wga_type_ov = 0; g_wga_path_base = 0x20;
+    if (!g_share_thread.proc) teardown(root);
+
+    TEST_ASSERT(parked && wga0 == 1u && cl0 == 0u, "premise: one walk on the wire, its fid parked");
+    TEST_ASSERT(roomy.ran && full.ran, "both walkers ran, one slot below their share and at it");
+    TEST_ASSERT(roomy.ok, "control: with one slot free the parked fid is re-issued");
+    TEST_EXPECT_EQ((u64)wga1, (u64)wga0, "control: with nothing on the wire");
+    TEST_EXPECT_EQ((u64)cl1, 0ull, "control: and its close parks it again");
+    TEST_EXPECT_EQ(kept, 1ull, "control: one fid parked");
+    TEST_ASSERT(!full.ok, "at the share the walk is refused");
+    TEST_EXPECT_EQ((u64)full.err, (u64)T_E_MFILE, "EMFILE, the walker's own limit");
+    TEST_EXPECT_EQ((u64)wga2, (u64)wga0, "its own walk is refused before the wire too");
+    TEST_EXPECT_EQ((u64)cl2, 1ull, "the fid taken for it is clunked");
+    TEST_EXPECT_EQ(left, 0ull, "and no longer parked");
+    TEST_ASSERT(live, "the session lives");
 }
 
 // dev9p.fsync routes through p9_client_fsync -> Tsync; the responder Rfsync
@@ -1913,29 +2109,33 @@ void test_dev9p_rename(void) {
 }
 
 // A second dev9p session over the same responder: two p9_clients, two servers.
-static struct p9_client   g_client_b;
+static void *fx_client_b_slot;
+static struct p9_client *fx_client_b(void) {
+    return test_fixture(&fx_client_b_slot, sizeof(struct p9_client));
+}
+
 static struct p9_loopback g_loopback_b;
 static u8 g_recv_buf_b[8192];
 static u8 g_loopback_resp_b[8192];
 
 static struct Spoor *open_session_b(void) {
     // A red test returned before its close: its session is still up.
-    if (g_client_b.magic == P9_CLIENT_MAGIC) p9_client_destroy(&g_client_b);
+    if (fx_client_b()->magic == P9_CLIENT_MAGIC) p9_client_destroy(fx_client_b());
     if (g_loopback_b.magic == P9_LOOPBACK_MAGIC) p9_loopback_destroy(&g_loopback_b);
     if (p9_loopback_init(&g_loopback_b, g_loopback_resp_b, sizeof(g_loopback_resp_b),
                          dev9p_responder, NULL) != 0) return NULL;
-    if (p9_client_init(&g_client_b, /*root_fid=*/0, 8192, p9_loopback_ops_for(&g_loopback_b),
+    if (p9_client_init(fx_client_b(), /*root_fid=*/0, 8192, p9_loopback_ops_for(&g_loopback_b),
                        g_recv_buf_b, sizeof(g_recv_buf_b)) != 0) return NULL;
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
-    if (p9_client_handshake(&g_client_b, uname, sizeof(uname), aname, sizeof(aname), 0) != 0)
+    if (p9_client_handshake(fx_client_b(), uname, sizeof(uname), aname, sizeof(aname), 0) != 0)
         return NULL;
-    return dev9p_attach_client(&g_client_b, /*root_fid=*/0);
+    return dev9p_attach_client(fx_client_b(), /*root_fid=*/0);
 }
 
 static void close_session_b(struct Spoor *other) {
     spoor_clunk(other);
-    p9_client_destroy(&g_client_b);
+    p9_client_destroy(fx_client_b());
     p9_loopback_destroy(&g_loopback_b);
 }
 
@@ -1985,8 +2185,8 @@ void test_dev9p_rename_in_dirs_two_devs(void) {
     TEST_ASSERT(devramfs.rename == NULL, "devramfs has no rename slot");
     struct Proc *p = current_thread()->proc;
 
-    larder_attr_invalidate(&g_client.larder, root->qid.path);
-    larder_attr_invalidate(&g_client_b.larder, other->qid.path);
+    larder_attr_invalidate(&fx_client()->larder, root->qid.path);
+    larder_attr_invalidate(&fx_client_b()->larder, other->qid.path);
     g_ga_fail_ecode = 2;
     g_renameat_fail_ecode = 39;
     s64 rd_to_9p = spoor_rename_in_dirs(p, rd, root, "a", "b");
@@ -2167,7 +2367,11 @@ void test_dev9p_perm_enforced_deny_allow(void) {
 // netd itself (the boot probes cover netd and ptyfs).
 // =============================================================================
 
-static struct p9_client      g_np_client;
+static void *fx_np_client_slot;
+static struct p9_client *fx_np_client(void) {
+    return test_fixture(&fx_np_client_slot, sizeof(struct p9_client));
+}
+
 static struct p9_mq_loopback g_np_mq;
 static u8                    g_np_recv_buf[8192];
 
@@ -2375,14 +2579,14 @@ static struct np_fixture *np_setup(void) {
 
     if (p9_mq_loopback_init(&g_np_mq, np_responder, NULL) != 0) return NULL;
     f->mq_up = true;
-    if (p9_client_init(&g_np_client, /*root_fid=*/0, 8192, p9_mq_loopback_ops_for(&g_np_mq),
+    if (p9_client_init(fx_np_client(), /*root_fid=*/0, 8192, p9_mq_loopback_ops_for(&g_np_mq),
                        g_np_recv_buf, sizeof(g_np_recv_buf)) != 0) return NULL;
     f->client_up = true;
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
-    if (p9_client_handshake(&g_np_client, uname, sizeof(uname), aname, sizeof(aname), 0) != 0)
+    if (p9_client_handshake(fx_np_client(), uname, sizeof(uname), aname, sizeof(aname), 0) != 0)
         return NULL;
-    f->root = dev9p_attach_client(&g_np_client, /*root_fid=*/0);
+    f->root = dev9p_attach_client(fx_np_client(), /*root_fid=*/0);
     if (!f->root) return NULL;
     f->ready = spoor_clone(f->root);
     if (!f->ready) return NULL;
@@ -2433,7 +2637,7 @@ static void np_teardown(struct np_fixture *f) {
                      dev9p_poll_op_count_for_test() == f->ops0 &&
                      dev9p_poll_parked_for_test());
     if (f->client_up) {
-        p9_client_destroy(&g_np_client);
+        p9_client_destroy(fx_np_client());
         f->client_up = false;
     }
     if (f->mq_up) {
@@ -2559,7 +2763,7 @@ static void npf_teardown(void) {
 // holder registered on the shared client leaves its entry naming a client the
 // next fixture reinitialises at the same address. Returns whether it did.
 bool test_dev9p_wb_release(void) {
-    return dev9p_wb_test_purge(&g_client) != 0;
+    return dev9p_wb_test_purge(fx_client()) != 0;
 }
 
 // The runner's release, after every test (test.c): a fixture a failed test left
@@ -2609,7 +2813,7 @@ void test_dev9p_poll_regular_file_always_ready(void) {
     // once the kthread, which may be pumping it, is parked.
     spoor_clunk(root);
     TEST_YIELD_UNTIL(dev9p_poll_snap_count_for_test() == 0 && dev9p_poll_parked_for_test());
-    p9_client_destroy(&g_client);
+    p9_client_destroy(fx_client());
     p9_loopback_destroy(&g_loopback);
 
     TEST_EXPECT_EQ((u64)state, (u64)POLL_SNAP_ANSWERED, "answered in the kernel");
@@ -2686,7 +2890,7 @@ void test_dev9p_poll_snapshot_shortage_is_resent(void) {
     TEST_EXPECT_EQ((s64)pfd.revents, (s64)POLLOUT, "revents POLLOUT");
     TEST_EXPECT_EQ((u64)g_np_snaps, (u64)1, "the server saw the resend, not the refused send");
     TEST_EXPECT_EQ(poll_total_snap_failsafes(), fs0, "no fail-safe");
-    TEST_ASSERT(!g_np_client.dead, "the session survived the shortage");
+    TEST_ASSERT(!fx_np_client()->dead, "the session survived the shortage");
     np_teardown(f);
 }
 
@@ -2782,7 +2986,7 @@ void test_dev9p_poll_retry_timer_is_a_wake(void) {
                 "non-vacuous: the park was bounded by the timer, repeatedly");
     TEST_EXPECT_EQ((u64)g_np_arms, (u64)0, "no arm ever reached the server");
     TEST_EXPECT_EQ(poll_total_snap_failsafes(), fs0, "no fail-safe");
-    TEST_ASSERT(!g_np_client.dead, "the session survived every refused arm");
+    TEST_ASSERT(!fx_np_client()->dead, "the session survived every refused arm");
     np_teardown(f);
 }
 
@@ -2863,7 +3067,7 @@ void test_dev9p_poll_cancel_at_close(void) {
     // because any_outstanding_on_fid does not count a flushed op.
     TEST_ASSERT(g_np_ready_clunked,
                 "the `ready`-fd Tclunk was delivered at close (#294 leak fix)");
-    TEST_EXPECT_EQ((u64)p9_session_fid_bound(&g_np_client.session, want_fid), (u64)0,
+    TEST_EXPECT_EQ((u64)p9_session_fid_bound(&fx_np_client()->session, want_fid), (u64)0,
                    "the readiness fid is unbound after close");
     dev9p_poll_test_gc(DEV9P_POLL_GC_RUN);
     np_teardown(f);
@@ -2892,7 +3096,7 @@ void test_dev9p_poll_gc_flushes_with_the_unlink(void) {
                    "the collector took the arm off the registry");
     TEST_EXPECT_EQ((s64)handle_close(f->proc, f->fd), 0L, "close the ready fd, the kthread held");
     TEST_ASSERT(g_np_ready_clunked, "the close's Tclunk went out, not refused");
-    TEST_EXPECT_EQ((u64)p9_session_fid_bound(&g_np_client.session, want_fid), (u64)0,
+    TEST_EXPECT_EQ((u64)p9_session_fid_bound(&fx_np_client()->session, want_fid), (u64)0,
                    "the readiness fid is unbound");
     TEST_ASSERT(g_np_flushes >= 1 && g_np_flush_oldtag == arm_tag,
                 "the collector had flushed the arm in the step that unlinked it");
@@ -3298,7 +3502,7 @@ void test_dev9p_wstat_times_permission(void) {
                    "stranger with other-W: now through O_PATH");
 
     g_ga_mode = 0100644u;                     // no W for the stranger
-    larder_attr_invalidate(&g_client.larder, 0x33u);
+    larder_attr_invalidate(&fx_client()->larder, 0x33u);
     g_setattr_valid = 0xdeadbeefu;            // the O_PATH touch above reached it
     TEST_EXPECT_EQ(sys_wstat_for_proc(q, fq, now, 0, 0, 0, 0, NULL),
                    -(s64)T_E_ACCES, "stranger without W: now denied");
@@ -3348,7 +3552,7 @@ void test_dev9p_wstat_spoor_private(void) {
     TEST_EXPECT_EQ(nc->ref, ref0, "the caller's reference is still the caller's");
 
     g_ga_mode = 0100646u;                     // other W
-    larder_attr_invalidate(&g_client.larder, 0x33u);
+    larder_attr_invalidate(&fx_client()->larder, 0x33u);
     TEST_EXPECT_EQ(sys_wstat_spoor_for_proc(q, nc, now, 0, 0, 0, NULL), 0L,
                    "stranger with other-W: the touch");
     g_setattr_valid = 0xdeadbeefu;
@@ -3360,7 +3564,7 @@ void test_dev9p_wstat_spoor_private(void) {
                    -(s64)T_E_ACCES, "stranger chmod denied");
     TEST_EXPECT_EQ((u64)g_setattr_valid, 0xdeadbeefull, "no denial reached the wire");
     g_ga_mode = 0100644u;
-    larder_attr_invalidate(&g_client.larder, 0x33u);
+    larder_attr_invalidate(&fx_client()->larder, 0x33u);
 
     TEST_EXPECT_EQ(sys_wstat_spoor_for_proc(o, nc, T_WSTAT_SIZE, 0, 0, 0, NULL),
                    -(s64)T_E_INVAL, "SIZE refused: a resolved Spoor has no write envelope");
@@ -3420,7 +3624,7 @@ void test_dev9p_wstat_errnos(void) {
                    -(s64)T_E_IO, "the server's EBADF reads EIO (vote 16)");
     g_setattr_fail_ecode = 0;
 
-    larder_attr_invalidate(&g_client.larder, 0x33u);
+    larder_attr_invalidate(&fx_client()->larder, 0x33u);
     g_ga_fail_ecode = 2;
     TEST_EXPECT_EQ(sys_wstat_for_proc(p, fd, T_WSTAT_MODE, 0644u, 0, 0, 0, NULL),
                    -(s64)T_E_NOENT, "the owner stat's ENOENT");
@@ -3476,7 +3680,7 @@ void test_dev9p_walk_attrs(void) {
         // async-clunk defers the Rclunk; drain it before the next sub-test's op
         // so the single-slot loopback is not left holding a stale reply (the real
         // system drains it via the next op's reader).
-        (void)p9_client_reader_pump_ready(&g_client);
+        (void)p9_client_reader_pump_ready(fx_client());
     }
 
     // BIND form, PARTIAL walk: the responder answers one short; the session
@@ -3569,7 +3773,7 @@ void test_dev9p_wga_unsupported_latches_by_errno(void) {
             if (w != NULL) walkqid_free(w);
         }
         // Each iteration builds a fresh client + root (make_open_client_and_root
-        // re-inits the file-scope g_client/g_loopback), so each must be torn
+        // re-inits the file-scope fx_client()/g_loopback), so each must be torn
         // down before the next -- and the fresh client is also what makes the
         // "latch starts clear" assertion above meaningful per case rather than
         // only on the first.
@@ -3595,7 +3799,7 @@ void test_dev9p_page_cache_serve_and_gate(void) {
     u8 buf[64];
 
     // --- Gate OFF (cacheable=false, the default): no caching -> the re-read RPCs. ---
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     long g1 = dev9p.read(nc, buf, 64, 0);
     TEST_EXPECT_EQ((u64)g1, (u64)5, "gate-off first read");
     g_tread_req_offset = 0xDEAD;                            // sentinel
@@ -3605,7 +3809,7 @@ void test_dev9p_page_cache_serve_and_gate(void) {
                    "gate-off re-read RPCs (non-cacheable client is not page-cached)");
 
     // --- Gate ON (cacheable=true): the re-read is served from the page cache. ---
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
     long h1 = dev9p.read(nc, buf, 64, 0);                   // miss -> RPC + populate page 0
     TEST_EXPECT_EQ((u64)h1, (u64)5, "gate-on first read populates");
     TEST_ASSERT(buf[0] == 'h' && buf[4] == 'o', "populate payload correct");
@@ -3615,7 +3819,7 @@ void test_dev9p_page_cache_serve_and_gate(void) {
     TEST_ASSERT(buf[0] == 'h' && buf[4] == 'o', "served payload correct");
     TEST_EXPECT_EQ(g_tread_req_offset, 0xDEADull,
                    "gate-on re-read served from the page cache (NO second Tread)");
-    TEST_ASSERT(g_client.larder.page_hits >= 1ull, "a page hit was counted");
+    TEST_ASSERT(fx_client()->larder.page_hits >= 1ull, "a page hit was counted");
 
     // An own-write invalidates the cached page: the next read RPCs again.
     dev9p.write(nc, (const u8 *)"x", 1, 0);
@@ -3625,8 +3829,8 @@ void test_dev9p_page_cache_serve_and_gate(void) {
     TEST_EXPECT_EQ(g_tread_req_offset, 0ull,
                    "own-write invalidated the page (post-write read RPCs)");
 
-    larder_destroy(&g_client.larder);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);   // restore default for teardown
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);   // restore default for teardown
     spoor_clunk(nc);
     teardown(root);
 }
@@ -3650,7 +3854,7 @@ void test_dev9p_read_align_heals_partial(void) {
     walkqid_free(w);
     dev9p.open(nc, 0);
     g_tread_file_size = FSZ;
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
 
 
     // Pass 1 (first touch): stream to EOF. Chunk 1 wires at 0 and ends at 8169
@@ -3697,8 +3901,8 @@ void test_dev9p_read_align_heals_partial(void) {
         if (rb->pass2[o] != rb->pass1[o]) { ok = false; break; }
     TEST_ASSERT(ok, "pass-2 bytes identical to pass 1");
 
-    larder_destroy(&g_client.larder);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     g_tread_file_size = 0;
     spoor_clunk(nc);
     teardown(root);
@@ -3721,7 +3925,7 @@ void test_dev9p_read_align_short_not_eof(void) {
     walkqid_free(w);
     dev9p.open(nc, 0);
     g_tread_file_size = FSZ;
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
 
 
     // Read 1: the server short-returns 1500 mid-file (a legal partial Rread).
@@ -3751,8 +3955,8 @@ void test_dev9p_read_align_short_not_eof(void) {
         if (rb->all[o] != (u8)((o * 131u) ^ (o >> 8))) { ok = false; break; }
     TEST_ASSERT(ok, "the assembled bytes match the pattern (no zero holes)");
 
-    larder_destroy(&g_client.larder);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     g_tread_file_size = 0;
     spoor_clunk(nc);
     teardown(root);
@@ -3769,8 +3973,8 @@ void test_dev9p_open_trunc_invalidates(void) {
     walkqid_free(w);
     dev9p.open(nc, 0);
     g_tread_file_size = 20000;
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
-    struct larder *l = &g_client.larder;
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+    struct larder *l = &fx_client()->larder;
     u8 buf[64];
 
     // Cache a fresh attr + page 0 for the file.
@@ -3791,8 +3995,8 @@ void test_dev9p_open_trunc_invalidates(void) {
     TEST_ASSERT(!larder_attr_fresh_size(l, nc->qid.path, nc->qid.vers, &fsz),
                 "OTRUNC open dropped the cached attr (own-write-through)");
 
-    larder_destroy(&g_client.larder);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     g_tread_file_size = 0;
     spoor_clunk(nc2);
     spoor_clunk(nc);
@@ -3814,8 +4018,8 @@ void test_dev9p_read_eof_attr_served(void) {
         bool unnamed = i == 1;
         struct Spoor *root = make_open_client_and_root();
         if (!unnamed) {
-            g_client.loose = true;
-            __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+            fx_client()->loose = true;
+            __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
         }
         struct Spoor *nc = spoor_clone(root);
         const char *name = "file";
@@ -3823,8 +4027,8 @@ void test_dev9p_read_eof_attr_served(void) {
         walkqid_free(w);
         dev9p.open(nc, 0);
         g_tread_file_size = 20000;
-        __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
-        struct larder *l = &g_client.larder;
+        __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+        struct larder *l = &fx_client()->larder;
         struct dev9p_priv *np = dev9p_priv_of(nc);
         u8 wb = np ? np->wb_name : 0xff;
         u8 buf[64];
@@ -3861,9 +4065,9 @@ void test_dev9p_read_eof_attr_served(void) {
             TEST_EXPECT_EQ(g_tread_seen - w0, 1ull, "post-write EOF probe wires");
         }
 
-        larder_destroy(&g_client.larder);
-        g_client.loose = false;
-        __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+        larder_destroy(&fx_client()->larder);
+        fx_client()->loose = false;
+        __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
         g_tread_file_size = 0;
         spoor_clunk(nc);
         teardown(root);
@@ -3893,12 +4097,12 @@ static void co_prime(struct Spoor *root, const char *name, size_t len) {
     u32 pre_clunk = g_clunk_seen;
     spoor_clunk(nc);
     if (g_clunk_seen != pre_clunk)
-        (void)p9_client_reader_pump_ready(&g_client);
+        (void)p9_client_reader_pump_ready(fx_client());
 }
 
 void test_dev9p_cached_open(void) {
     struct Spoor *root = make_open_client_and_root();
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     const char *names[1] = { "fileA" };
     size_t lens[1] = { 5 };
     struct t_stat sts[DEV_WALK_ATTRS_MAX];
@@ -3993,7 +4197,7 @@ void test_dev9p_cached_open(void) {
         g_clunk_seen = 0; g_clunk_fid_n = 0;
         spoor_clunk(co);
         clunk_seen = g_clunk_seen; clunk_fid = g_clunk_fids[0];
-        (void)p9_client_reader_pump_ready(&g_client);
+        (void)p9_client_reader_pump_ready(fx_client());
         budget_after = dev9p_co_budget_used();
     } else if (co) {
         spoor_clunk(co);
@@ -4001,7 +4205,7 @@ void test_dev9p_cached_open(void) {
     if (miss) spoor_clunk(miss);
 
     larder_destroy(l);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 
     TEST_ASSERT(miss == NULL, "no pages cached -> hint miss -> NULL");
@@ -4055,7 +4259,7 @@ void test_dev9p_cached_open(void) {
 // pins its exactly-one-wire-op contract, which fails if loose leaks).
 void test_dev9p_cached_open_loose(void) {
     struct Spoor *root = make_open_client_and_root();
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     const char *names[1] = { "fileA" };
     size_t lens[1] = { 5 };
     struct t_stat sts[DEV_WALK_ATTRS_MAX];
@@ -4066,7 +4270,7 @@ void test_dev9p_cached_open_loose(void) {
     larder_page_install(l, larder_gen_snapshot(l), 0x20, 0, 0, data,
                         (u32)sizeof(data));
 
-    g_client.loose = true;
+    fx_client()->loose = true;
     u64 budget0 = dev9p_co_budget_used();
 
     // The loose fidless open: ZERO wire ops -- the B1 contract. The sts
@@ -4115,15 +4319,15 @@ void test_dev9p_cached_open_loose(void) {
     TEST_ASSERT(co == NULL, "own-write invalidate -> loose hint miss");
     TEST_EXPECT_EQ((u64)g_wga_seen, 0ull, "no wire op on the post-invalidate miss");
 
-    g_client.loose = false;
+    fx_client()->loose = false;
     larder_destroy(l);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 }
 
 void test_dev9p_cached_open_fallbacks(void) {
     struct Spoor *root = make_open_client_and_root();
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     const char *names[1] = { "fileB" };
     size_t lens[1] = { 5 };
     struct t_stat sts[DEV_WALK_ATTRS_MAX];
@@ -4156,7 +4360,7 @@ void test_dev9p_cached_open_fallbacks(void) {
     TEST_EXPECT_EQ(dev9p_co_budget_used(), b0, "budget balanced on the miss");
     TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "the fid the fresh walk bound goes back");
     TEST_EXPECT_EQ((u64)g_clunk_fids[0], (u64)g_wga_newfid, "that fid");
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
     g_wga_vers_ov = 0;
 
     // (c) Partial coverage: valid_len short of the required boundary (the
@@ -4207,13 +4411,13 @@ void test_dev9p_cached_open_fallbacks(void) {
     spoor_clunk(co);
     TEST_EXPECT_EQ((u64)g_lopen_seen, 0ull, "no Tlopen");
     TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "the close clunks the kept fid, and nothing else");
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
     TEST_EXPECT_EQ(dev9p_co_budget_used(), b1, "budget balanced (0-byte charge)");
     g_wga_size_ov_on = false;
     g_wga_size_ov = 0;
 
     larder_destroy(l);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 }
 
@@ -4237,8 +4441,8 @@ static int d9_close(struct Spoor *c) {
 static struct Spoor *wb_make_created(struct Spoor **out_root) {
     struct Spoor *root = make_open_client_and_root();
     if (!root) return NULL;
-    g_client.loose = true;
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    fx_client()->loose = true;
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
     struct Spoor *nc = spoor_clone(root);
     if (!nc) { teardown(root); return NULL; }
     struct Walkqid *w = dev9p.walk(root, nc, NULL, 0);
@@ -4251,8 +4455,8 @@ static struct Spoor *wb_make_created(struct Spoor **out_root) {
 }
 
 static void wb_test_end(struct Spoor *root) {
-    g_client.loose = false;
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    fx_client()->loose = false;
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 }
 
@@ -4376,8 +4580,8 @@ void test_dev9p_wb_overlay_read(void) {
 void test_dev9p_wb_flush_at_close(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
-    g_client.loose = true;
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    fx_client()->loose = true;
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
     struct Spoor *nc = spoor_clone(root);
     const char *names[1] = { "fileA" };
     struct Walkqid *w = dev9p.walk(root, nc, names, 1);
@@ -4400,8 +4604,8 @@ void test_dev9p_wb_flush_at_close(void) {
                 "flush payload correct");
     TEST_ASSERT(g_twrite_last_seq < g_clunk_last_seq,
                 "flush precedes the Tclunk (the fid was live)");
-    g_client.loose = false;
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    fx_client()->loose = false;
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 }
 
@@ -5205,7 +5409,7 @@ static void m23_changing_leg(int leg) {
     u32 holders1 = dev9p_wb_holders();
     u8  probe[16];
     u64 ps0 = 0;
-    u32 pg  = larder_page_serve(&g_client.larder, M23_PATH, 0, 0, sizeof(probe), 0,
+    u32 pg  = larder_page_serve(&fx_client()->larder, M23_PATH, 0, 0, sizeof(probe), 0,
                                 probe, &ps0);
     long w1   = dev9p.write(f, chunk + 256, 64, 256);
     u32 seen2 = g_twrite_seen;
@@ -5385,14 +5589,14 @@ void test_dev9p_m23_interrupted_leg_keeps_the_run(void) {
 // test_dev9p_cached_open_loose does, with nothing held yet.
 static bool m23_prime(struct Spoor *root, const char **names, const size_t *lens,
                       struct t_stat *sts) {
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     struct Spoor *pn = spoor_clone(root);
     struct Walkqid *pw = pn ? dev9p.walk_attrs(root, pn, names, lens, 1, sts) : NULL;
     bool primed = pw && pw->spoor == pn;
     if (pw) walkqid_free(pw);
     if (pn && primed) spoor_clunk(pn);
     else if (pn) { pn->aux = NULL; spoor_unref(pn); }   // unbound: it shares root's priv
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
     static u8 data[0x200];
     for (u32 i = 0; i < sizeof(data); i++) data[i] = (u8)(i * 3 + 1);
     larder_page_install(l, larder_gen_snapshot(l), M23_PATH, 0, 0, data,
@@ -5408,7 +5612,7 @@ void test_dev9p_m23_cached_open_of_a_held_file_falls_back(void) {
     struct Spoor *root = NULL;
     struct Spoor *f = wb_make_created(&root);
     TEST_ASSERT(f != NULL, "create");
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     g_wga_path_base = M23_PATH;
     const char *names[1] = { "wbfile" };
     size_t lens[1] = { 6 };
@@ -5453,7 +5657,7 @@ void test_dev9p_m23_cached_open_interrupted_fails(void) {
     struct Spoor *root = NULL;
     struct Spoor *f = wb_make_created(&root);
     TEST_ASSERT(f != NULL, "create");
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     g_wga_path_base = M23_PATH;
     const char *names[1] = { "wbfile" };
     size_t lens[1] = { 6 };
@@ -5544,7 +5748,7 @@ void test_dev9p_m23_leg_wait_sleeps(void) {
     wb_wire_reset();
     u64 w0 = dev9p_wb_leg_waits();
     u64 s0 = dev9p_wb_leg_sleeps();
-    dev9p_wb_test_job(&g_client, M23_PATH, true);
+    dev9p_wb_test_job(fx_client(), M23_PATH, true);
     g_m23_spoor = o;
     g_m23_rc    = 0;
     bool started = o && test_dying_start(&g_m23_thread, m23_dying_read, NULL,
@@ -5554,7 +5758,7 @@ void test_dev9p_m23_leg_wait_sleeps(void) {
     if (started) (void)tsleep(&r, m23_never, NULL, timer_now_ns() + 50000000ull);
     u64 w1 = dev9p_wb_leg_waits();
     bool done_early = started && test_dying_done(&g_m23_thread);
-    dev9p_wb_test_job(&g_client, M23_PATH, false);
+    dev9p_wb_test_job(fx_client(), M23_PATH, false);
     bool done = false;
     if (started) {
         TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_m23_thread));
@@ -5609,15 +5813,15 @@ void test_dev9p_m24_change_pins_the_file(void) {
     m24_probe_on();
     long wo = o ? dev9p.write(o, chunk + 512, 64, 512) : -1;
     u32 n1  = g_m24_log_n;
-    u32 p1  = dev9p_wb_pins(&g_client, M23_PATH);
+    u32 p1  = dev9p_wb_pins(fx_client(), M23_PATH);
     long wh = dev9p.write(f, chunk + 256, 64, 256);
     u32 n2  = g_m24_log_n;
     int sr  = o ? dev9p.wstat_native(o, T_WSTAT_MODE, 0600u, 0, 0, 0, NULL) : -1;
     u32 n3  = g_m24_log_n;
-    u32 p3  = dev9p_wb_pins(&g_client, M23_PATH);
+    u32 p3  = dev9p_wb_pins(fx_client(), M23_PATH);
     struct Spoor *t = m23_peer(root, 1 | 0x10 /*OWRITE|OTRUNC*/);
     u32 n4  = g_m24_log_n;
-    u32 p4  = dev9p_wb_pins(&g_client, M23_PATH);
+    u32 p4  = dev9p_wb_pins(fx_client(), M23_PATH);
     g_m24_probe = false;
     struct dev9p_priv *tp = t ? dev9p_priv_of(t) : NULL;
     bool t_elig = tp && tp->wb_eligible;
@@ -5665,10 +5869,10 @@ void test_dev9p_m24_pin_refuses_a_holder(void) {
     u32 hb = dev9p_wb_holders();
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
-    g_client.loose = true;
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
-    dev9p_wb_test_pin(&g_client, M23_PATH, true);
-    u32 pins0 = dev9p_wb_pins(&g_client, M23_PATH);
+    fx_client()->loose = true;
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+    dev9p_wb_test_pin(fx_client(), M23_PATH, true);
+    u32 pins0 = dev9p_wb_pins(fx_client(), M23_PATH);
     struct Spoor *f1 = m23_create(root);
     struct dev9p_priv *p1 = f1 ? dev9p_priv_of(f1) : NULL;
     bool e1 = p1 && p1->wb_eligible;
@@ -5681,9 +5885,9 @@ void test_dev9p_m24_pin_refuses_a_holder(void) {
     u32 tpins = g_m24_pins[0];
     struct dev9p_priv *tp = t ? dev9p_priv_of(t) : NULL;
     bool et = tp && tp->wb_eligible;
-    u32 pins1    = dev9p_wb_pins(&g_client, M23_PATH);
+    u32 pins1    = dev9p_wb_pins(fx_client(), M23_PATH);
     u32 holders2 = dev9p_wb_holders();
-    dev9p_wb_test_pin(&g_client, M23_PATH, false);
+    dev9p_wb_test_pin(fx_client(), M23_PATH, false);
     struct Spoor *f2 = m23_create(root);
     struct dev9p_priv *p2 = f2 ? dev9p_priv_of(f2) : NULL;
     bool e2 = p2 && p2->wb_eligible;
@@ -5724,7 +5928,7 @@ void test_dev9p_m24_guard_skips_the_own_install(void) {
     struct Spoor *root = NULL;
     struct Spoor *f = wb_make_created(&root);
     TEST_ASSERT(f != NULL, "create");
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     u8  probe[16];
     u64 ps0 = 0;
     wb_wire_reset();
@@ -5816,9 +6020,9 @@ void test_dev9p_m26_holder_changes_pin(void) {
     long w0 = dev9p.write(f, chunk, 256, 0);
     m24_probe_on();
     int  sr = dev9p.wstat_native(f, T_WSTAT_SIZE, 0, 0, 0, 128, NULL);
-    u32  p1 = dev9p_wb_pins(&g_client, M23_PATH);
+    u32  p1 = dev9p_wb_pins(fx_client(), M23_PATH);
     long wt = dev9p.write(f, chunk + 128, 64, 128);
-    u32  p2 = dev9p_wb_pins(&g_client, M23_PATH);
+    u32  p2 = dev9p_wb_pins(fx_client(), M23_PATH);
     g_m24_probe = false;
     u32 n = g_m24_log_n;
     u8  ty[3];
@@ -5849,27 +6053,27 @@ void test_dev9p_m27_lost_run_reaches_the_next_fsync(void) {
     TEST_ASSERT(root != NULL, "root");
     // A session that stages names its opens (vote M33), and told-once is a named
     // open's: an unnamed report marks nothing (m35_unnamed_report_marks_no_record_told).
-    g_client.loose = true;
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
-    dev9p_wb_test_loss(&g_client, 0x2000u, -T_E_IO);        // the oldest record
+    fx_client()->loose = true;
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+    dev9p_wb_test_loss(fx_client(), 0x2000u, -T_E_IO);        // the oldest record
     struct Spoor *a = m23_peer(root, 0 /*OREAD*/);           // before the loss
-    dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_INTR);
+    dev9p_wb_test_loss(fx_client(), M23_PATH, -T_E_INTR);
     struct Spoor *b = m23_peer(root, 0 /*OREAD*/);           // after it, nobody told
     int fa1 = a ? dev9p.fsync(a, 0) : 1;
     int fa2 = a ? dev9p.fsync(a, 0) : 1;
     int fb1 = b ? dev9p.fsync(b, 0) : 1;
     struct Spoor *c = m23_peer(root, 0 /*OREAD*/);           // after one was told
     int fc1 = c ? dev9p.fsync(c, 0) : 1;
-    dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_NOSPC);
+    dev9p_wb_test_loss(fx_client(), M23_PATH, -T_E_NOSPC);
     int fc2 = c ? dev9p.fsync(c, 0) : 1;
     int fb2 = b ? dev9p.fsync(b, 0) : 1;
     struct Spoor *d = m23_peer(root, 0 /*OREAD*/);
     struct Spoor *e = m23_peer(root, 0 /*OREAD*/);
-    dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_IO);
+    dev9p_wb_test_loss(fx_client(), M23_PATH, -T_E_IO);
     for (u32 i = 0; i + 1u < P9_WB_LOSS_MAX; i++)
-        dev9p_wb_test_loss(&g_client, 0x1000u + i, -T_E_IO);
+        dev9p_wb_test_loss(fx_client(), 0x1000u + i, -T_E_IO);
     int fe1 = e ? dev9p.fsync(e, 0) : 1;
-    dev9p_wb_test_loss(&g_client, 0x1000u + P9_WB_LOSS_MAX, -T_E_IO);
+    dev9p_wb_test_loss(fx_client(), 0x1000u + P9_WB_LOSS_MAX, -T_E_IO);
     int fd1 = d ? dev9p.fsync(d, 0) : 1;
     int ca = a ? d9_close(a) : -1, cb = b ? d9_close(b) : -1, cc = c ? d9_close(c) : -1;
     int cd = d ? d9_close(d) : -1, ce = e ? d9_close(e) : -1;
@@ -6056,8 +6260,8 @@ static void lk_drop(struct Spoor *c);
 static struct Spoor *m31_root_on(bool fifo) {
     struct Spoor *root = open_client_and_root(fifo);
     if (!root) return NULL;
-    g_client.loose = true;
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    fx_client()->loose = true;
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
     return root;
 }
 
@@ -6105,7 +6309,7 @@ void test_dev9p_m31_a_dead_files_loss_is_not_the_new_files(void) {
         bool other = i == 1, named = i != 2;
         struct Spoor *root = m31_root();
         TEST_ASSERT(root != NULL, "root");
-        dev9p_wb_test_loss_gen(&g_client, M23_PATH, 0x51u, -T_E_IO);   // the dead file's
+        dev9p_wb_test_loss_gen(fx_client(), M23_PATH, 0x51u, -T_E_IO);   // the dead file's
         struct Spoor *f = m31_create(root, named, other ? 0x52u : 0x51u);
         struct dev9p_priv *fp = f ? dev9p_priv_of(f) : NULL;
         bool e = fp && fp->wb_eligible;
@@ -6225,14 +6429,14 @@ void test_dev9p_m31_legs_skip_a_dead_holder(void) {
         u32 seen_w2 = g_twrite_seen;
         struct Spoor *co = NULL;
         if (n) {
-            struct larder *l = &g_client.larder;
+            struct larder *l = &fx_client()->larder;
             larder_page_install(l, larder_gen_snapshot(l), M23_PATH, 0, 0, data, (u32)sizeof(data));
             co = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
         }
         struct dev9p_priv *cp = co ? dev9p_priv_of(co) : NULL;
         bool cached = cp && cp->cached_open;
         u32 seen_co = g_twrite_seen;
-        if (co) { spoor_clunk(co); (void)p9_client_reader_pump_ready(&g_client); }
+        if (co) { spoor_clunk(co); (void)p9_client_reader_pump_ready(fx_client()); }
         int ncl = n ? d9_close(n) : -1;
         int c1 = f1 ? d9_close(f1) : -1;
         u32 seen_end = g_twrite_seen;
@@ -6325,7 +6529,7 @@ void test_dev9p_m27_create_samples_the_record(void) {
         bool told = i == 0;
         struct Spoor *root = m31_root();
         TEST_ASSERT(root != NULL, "root");
-        dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_IO);
+        dev9p_wb_test_loss(fx_client(), M23_PATH, -T_E_IO);
         struct Spoor *a = told ? m23_peer(root, 0 /*OREAD*/) : NULL;
         int fa = a ? dev9p.fsync(a, 0) : 1;
         struct Spoor *f = m23_create(root);
@@ -6377,9 +6581,9 @@ void test_dev9p_m27_navigation_handle_samples_at_its_walk(void) {
         bool attrs = i >= 2, told = (i & 1u) == 0;
         struct Spoor *root = make_open_client_and_root();
         TEST_ASSERT(root != NULL, "root");
-        g_client.loose = true;     // the peer is named, so its report marks the record told
-        __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
-        dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_IO);
+        fx_client()->loose = true;     // the peer is named, so its report marks the record told
+        __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+        dev9p_wb_test_loss(fx_client(), M23_PATH, -T_E_IO);
         struct Spoor *a = told ? m23_peer(root, 0 /*OREAD*/) : NULL;
         int fa = a ? dev9p.fsync(a, 0) : 1;
         struct Spoor *nav = m27_nav(root, attrs);
@@ -6418,7 +6622,7 @@ void test_dev9p_m27_told_fsync_writes_back_first(void) {
         struct Spoor *root = NULL;
         struct Spoor *f = wb_make_created(&root);
         TEST_ASSERT(f != NULL, "create");
-        if (lost) dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_IO);   // older than the run
+        if (lost) dev9p_wb_test_loss(fx_client(), M23_PATH, -T_E_IO);   // older than the run
         wb_wire_reset();
         g_tfsync_seen = 0;
         long w0  = dev9p.write(f, chunk, 256, 0);
@@ -6491,11 +6695,11 @@ void test_dev9p_m32_ring_fsync_is_told(void) {
     if (reg == 0) {
         g_tfsync_seen = 0;
         r0 = d9_ring_fsync(l, 0);
-        dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_NOSPC);
+        dev9p_wb_test_loss(fx_client(), M23_PATH, -T_E_NOSPC);
         r1 = d9_ring_fsync(l, 0);
         r2 = d9_ring_fsync(l, 0);
         fo = dev9p.fsync(o, 0);
-        dev9p_wb_test_loss(&g_client, M23_PATH, -T_E_IO);
+        dev9p_wb_test_loss(fx_client(), M23_PATH, -T_E_IO);
         g_tfsync_fail_ecode = T_E_ROFS;
         r3 = d9_ring_fsync(l, 0);
         g_tfsync_fail_ecode = 0;
@@ -6635,7 +6839,7 @@ void test_dev9p_m33_plain_walked_open_skips_a_dead_holder(void) {
         struct Spoor *f1 = m31_create(root, true, 0x51u);
         wb_wire_reset();
         long w0 = f1 ? dev9p.write(f1, chunk, 256, 0) : -1;
-        dev9p_wb_test_loss_gen(&g_client, M23_PATH, 0x51u, -T_E_IO);   // the holder's file's
+        dev9p_wb_test_loss_gen(fx_client(), M23_PATH, 0x51u, -T_E_IO);   // the holder's file's
         g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
         g_ga_gen   = reborn ? 0x52u : 0x51u;
         struct Spoor *o = f1 ? m23_peer(root, 0 /*OREAD*/) : NULL;
@@ -6691,7 +6895,7 @@ void test_dev9p_m34_dead_open_no_other_files_own_page(void) {
         u8  awb  = ap ? ap->wb_name : 0xff;
         u64 agen = ap ? ap->wb_gen : 0;
         struct Spoor *f2 = a ? m31_create(root, true, 0x52u) : NULL;
-        struct larder *l = &g_client.larder;
+        struct larder *l = &fx_client()->larder;
         wb_wire_reset();
         long w0  = f2 ? dev9p.write(f2, chunk, 256, 0) : -1;
         u64 own0 = l->page_own_installs;
@@ -6740,7 +6944,7 @@ void test_dev9p_m34_dead_open_no_other_files_attr(void) {
         g_ga_gen   = 0x51u;
         struct Spoor *a = m23_peer(root, 0 /*OREAD*/);
         g_ga_valid = 0x7ffu;
-        struct larder *l = &g_client.larder;
+        struct larder *l = &fx_client()->larder;
         struct t_stat st = {0};
         st.size     = 0x4242u;
         st.qid_path = M23_PATH;
@@ -6776,7 +6980,7 @@ void test_dev9p_m34_unnamed_file_misses_m34a_unnamed_dir_by_number(void) {
         bool dir = i == 1;
         struct Spoor *root = make_open_client_and_root();
         TEST_ASSERT(root != NULL, "root");
-        __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+        __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
         struct Spoor *nc = spoor_clone(root);
         const char *names[1] = { "x" };
         g_twalk_path_ov = M23_PATH;
@@ -6789,7 +6993,7 @@ void test_dev9p_m34_unnamed_file_misses_m34a_unnamed_dir_by_number(void) {
         struct dev9p_priv *np = nc ? dev9p_priv_of(nc) : NULL;
         u8 wb = np ? np->wb_name : 0xff;
         u8 qt = nc ? nc->qid.type : 0xff;
-        struct larder *l = &g_client.larder;
+        struct larder *l = &fx_client()->larder;
         struct t_stat st = {0};
         st.size     = 0x4242u;
         st.qid_path = M23_PATH;
@@ -6801,7 +7005,7 @@ void test_dev9p_m34_unnamed_file_misses_m34a_unnamed_dir_by_number(void) {
         u32 asked = g_tgetattr_seen - ga0;
         u32 cl0 = g_clunk_seen;
         if (nc) spoor_clunk(nc);
-        if (g_clunk_seen != cl0) (void)p9_client_reader_pump_ready(&g_client);
+        if (g_clunk_seen != cl0) (void)p9_client_reader_pump_ready(fx_client());
         larder_destroy(l);
         m23_end(root);
 
@@ -7016,11 +7220,11 @@ void test_dev9p_f3_plain_walk_note_fails_the_walk(void) {
         if (w) walkqid_free(w);
         struct dev9p_priv *np = bound ? dev9p_priv_of(nc) : NULL;
         u8 wb = np ? np->wb_name : 0xff;
-        if (clunked) (void)p9_client_reader_pump_ready(&g_client);
+        if (clunked) (void)p9_client_reader_pump_ready(fx_client());
         u32 cl1 = g_clunk_seen;
         if (bound) spoor_clunk(nc);
         else { nc->aux = NULL; spoor_unref(nc); }
-        if (g_clunk_seen != cl1) (void)p9_client_reader_pump_ready(&g_client);
+        if (g_clunk_seen != cl1) (void)p9_client_reader_pump_ready(fx_client());
         m23_end(root);
 
         TEST_EXPECT_EQ((u64)asked, 1ull, "the plain walk asked its Tgetattr");
@@ -7069,7 +7273,7 @@ void test_dev9p_m36_plain_walk_fills_the_larder(void) {
         g_ga_valid = 0x7ffu;
         g_ga_path  = 0x33u;
         int oc = o ? d9_close(o) : -1;
-        larder_destroy(&g_client.larder);
+        larder_destroy(&fx_client()->larder);
         m23_end(root);
 
         TEST_ASSERT(o != NULL, "an open through the plain walk");
@@ -7117,7 +7321,7 @@ void test_dev9p_m33_plain_walk_to_a_dir_asks_nothing(void) {
         u32 cl0 = g_clunk_seen;
         if (bound) spoor_clunk(nc);
         else { nc->aux = NULL; spoor_unref(nc); }
-        if (g_clunk_seen != cl0) (void)p9_client_reader_pump_ready(&g_client);
+        if (g_clunk_seen != cl0) (void)p9_client_reader_pump_ready(fx_client());
         m23_end(root);
 
         TEST_ASSERT(bound, "the walk binds");
@@ -7197,7 +7401,7 @@ void test_dev9p_m33_unnamed_open_writes_through(void) {
         bool failed = i == 0;
         struct Spoor *root = m31_root();
         TEST_ASSERT(root != NULL, "root");
-        dev9p_wb_test_loss_gen(&g_client, M23_PATH, 0x51u, -T_E_IO);   // before the open, unheard
+        dev9p_wb_test_loss_gen(fx_client(), M23_PATH, 0x51u, -T_E_IO);   // before the open, unheard
         g_ga_valid = P9_GETATTR_BASIC | P9_GETATTR_GEN;
         g_ga_gen   = 0x51u;
         g_ga_fail_ecode = failed ? (u32)T_E_IO : 0u;
@@ -7213,7 +7417,7 @@ void test_dev9p_m33_unnamed_open_writes_through(void) {
         long w0 = o ? dev9p.write(o, chunk, 256, 0) : -1;
         u32 seen = g_twrite_seen;
         int f1 = o ? dev9p.fsync(o, 0) : 1;
-        dev9p_wb_test_loss_gen(&g_client, M23_PATH, 0x51u, -T_E_NOSPC);   // after it
+        dev9p_wb_test_loss_gen(fx_client(), M23_PATH, 0x51u, -T_E_NOSPC);   // after it
         int f2 = o ? dev9p.fsync(o, 0) : 1;
         int f3 = o ? dev9p.fsync(o, 0) : 1;
         int oc = o ? d9_close(o) : -1;
@@ -7261,7 +7465,7 @@ void test_dev9p_m33_the_name_does_not_move(void) {
         int li = (o && locked) ? dev9p.lock_ident(o) : 0;
         u8 ident = op ? __atomic_load_n(&op->lock_ident, __ATOMIC_ACQUIRE) : 0xff;
         g_ga_valid = 0x7ffu;
-        dev9p_wb_test_loss_gen(&g_client, M23_PATH, 0x50u, -T_E_IO);   // after the open
+        dev9p_wb_test_loss_gen(fx_client(), M23_PATH, 0x50u, -T_E_IO);   // after the open
         int f1 = o ? dev9p.fsync(o, 0) : 1;
         int f2 = o ? dev9p.fsync(o, 0) : 1;
         int oc = o ? d9_close(o) : -1;
@@ -7341,7 +7545,7 @@ void test_dev9p_m32_ring_fsync_names_the_file(void) {
         }
         s64 r1 = 1, r2 = 1;
         if (reg == 0) {
-            dev9p_wb_test_loss_gen(&g_client, M23_PATH, other ? 0x52u : 0x51u, -T_E_IO);
+            dev9p_wb_test_loss_gen(fx_client(), M23_PATH, other ? 0x52u : 0x51u, -T_E_IO);
             r1 = d9_ring_fsync(l, 0);
             r2 = d9_ring_fsync(l, 0);
         }
@@ -7450,7 +7654,7 @@ void test_dev9p_m26_holder_loom_registration_pins(void) {
     spoor_ref(f);                                 // the table adopts this one
     int reg = loom_register_handles(l, &f, &rt, 1);
     if (reg != 0) spoor_clunk(f);
-    u32 p1 = dev9p_wb_pins(&g_client, M23_PATH);
+    u32 p1 = dev9p_wb_pins(fx_client(), M23_PATH);
     g_m24_probe = false;
     u32 n   = g_m24_log_n;
     u8  ty0 = g_m24_type[0];
@@ -7546,7 +7750,7 @@ void test_dev9p_mapping_keys_on_the_probe_version(void) {
     (void)image_cache_evict_idle_for_test();
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
     struct Spoor *o1 = m23_peer(root, 0 /*OREAD*/);
     g_ga_vers = 5;
     struct t_stat st;
@@ -7567,7 +7771,7 @@ void test_dev9p_mapping_keys_on_the_probe_version(void) {
     g_tlopen_vers = 0;
     int c1 = o1 ? d9_close(o1) : -1;
     int c2 = o2 ? d9_close(o2) : -1;
-    larder_destroy(&g_client.larder);
+    larder_destroy(&fx_client()->larder);
     m23_end(root);
 
     TEST_ASSERT(o1 != NULL && o2 != NULL && p != NULL, "two opens, and a Proc to map in");
@@ -7584,7 +7788,7 @@ void test_dev9p_mapping_keys_on_the_probe_version(void) {
 // file's own when it is the only one, is evicted.
 static void wb_evict_the_file(void) {
     for (u32 i = 0; i < P9_WB_LOSS_MAX; i++)
-        dev9p_wb_test_loss(&g_client, 0x1000u + i, -T_E_IO);
+        dev9p_wb_test_loss(fx_client(), 0x1000u + i, -T_E_IO);
 }
 
 // A refusal that retires between a leg's look, which found the run held, and its
@@ -7779,7 +7983,7 @@ static void co_eintr_leg(bool mark, int *err, bool *opened, u32 *lopens) {
     if (s) spoor_clunk(s);
     if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
     (void)d9_close(f);
-    larder_destroy(&g_client.larder);
+    larder_destroy(&fx_client()->larder);
     m23_end(root);
 }
 
@@ -7826,8 +8030,8 @@ static void drop_look(struct larder *l, bool *attr, u32 *page) {
 void test_dev9p_m24_failed_change_drops_what_it_staled(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
-    struct larder *l = &g_client.larder;
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+    struct larder *l = &fx_client()->larder;
     struct Spoor *o = m23_peer(root, 2 /*ORDWR*/);
     bool a0, a1, a2, a3, ap;
     u32  p0, p1, p2, p3, pp;
@@ -7881,15 +8085,15 @@ void test_dev9p_m24_strict_client_runs_no_leg(void) {
     TEST_ASSERT(chunk != NULL, "scratch");
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
     struct Spoor *o = m23_peer(root, 1 /*OWRITE*/);
     wb_wire_reset();
     m24_probe_on();
     long w0 = o ? dev9p.write(o, chunk, 64, 0) : -1;
-    g_client.loose = true;
+    fx_client()->loose = true;
     long w1 = o ? dev9p.write(o, chunk + 64, 64, 64) : -1;
     g_m24_probe = false;
-    g_client.loose = false;
+    fx_client()->loose = false;
     u32 n = g_m24_log_n;
     u8  ty0 = g_m24_type[0], ty1 = g_m24_type[1];
     u32 pn0 = g_m24_pins[0], pn1 = g_m24_pins[1];
@@ -8044,7 +8248,7 @@ void test_dev9p_wb_populate_readback(void) {
     wb_wire_reset();
     TEST_EXPECT_EQ((u64)dev9p.write(f, chunk, 512, 0), 512ull, "stage");
     TEST_EXPECT_EQ((u64)dev9p.fsync(f, 0), 0ull, "flush ok");
-    TEST_EXPECT_EQ((u64)g_client.larder.page_own_installs, 1ull,
+    TEST_EXPECT_EQ((u64)fx_client()->larder.page_own_installs, 1ull,
                    "one own page installed");
     // Same-priv read AFTER the flush (wb empty): the own pages serve; no wire.
     u8 rb[512];
@@ -8056,14 +8260,14 @@ void test_dev9p_wb_populate_readback(void) {
     TEST_ASSERT(ok, "readback bytes == the flushed run");
     // The own gate itself: a serve under an arbitrary (mismatched) cvers.
     u8 one[64];
-    u32 got = larder_page_serve(&g_client.larder, f->qid.path, 0, 0, 64,
+    u32 got = larder_page_serve(&fx_client()->larder, f->qid.path, 0, 0, 64,
                                 1234u, one, NULL);
     TEST_EXPECT_EQ((u64)got, 64ull, "own page serves past the cvers gate");
     // A normal (read-populate) install over the same key clears own: the
     // mismatched-cvers serve must now MISS.
-    larder_page_install(&g_client.larder, g_client.larder.gen, f->qid.path,
+    larder_page_install(&fx_client()->larder, fx_client()->larder.gen, f->qid.path,
                         0, 5u, chunk, 512);
-    got = larder_page_serve(&g_client.larder, f->qid.path, 0, 0, 64,
+    got = larder_page_serve(&fx_client()->larder, f->qid.path, 0, 0, 64,
                             1234u, one, NULL);
     TEST_EXPECT_EQ((u64)got, 0ull, "normal install upgrades own -> cvers gate");
     (void)d9_close(f);
@@ -8088,12 +8292,12 @@ void test_dev9p_wb_populate_append_chain(void) {
     u64 qid = f->qid.path;
     (void)d9_close(f);                      // close = flush 2 (extends page 1)
     u8 *out = wb_scratch();
-    u32 got = larder_page_serve(&g_client.larder, qid, 0, 0, 4096, 99u, out, NULL);
+    u32 got = larder_page_serve(&fx_client()->larder, qid, 0, 0, 4096, 99u, out, NULL);
     TEST_EXPECT_EQ((u64)got, 4096ull, "page 0 full");
     bool ok = true;
     for (u32 i = 0; i < 4096; i++) if (out[i] != wb_pat(i)) { ok = false; break; }
     TEST_ASSERT(ok, "page 0 bytes");
-    got = larder_page_serve(&g_client.larder, qid, 1, 0, 4096, 99u, out, NULL);
+    got = larder_page_serve(&fx_client()->larder, qid, 1, 0, 4096, 99u, out, NULL);
     TEST_EXPECT_EQ((u64)got, 3904ull, "page 1 extended to 8000-4096");
     ok = true;
     for (u32 i = 0; i < 3904; i++)
@@ -8116,10 +8320,10 @@ void test_dev9p_wb_populate_failed_flush(void) {
     g_twrite_fail_ecode = 28;   // ENOSPC on the flush Twrite
     long fe = dev9p.fsync(f, 0);
     TEST_EXPECT_EQ((u64)(-fe), 28ull, "flush fails");
-    TEST_EXPECT_EQ((u64)g_client.larder.page_own_installs, 0ull,
+    TEST_EXPECT_EQ((u64)fx_client()->larder.page_own_installs, 0ull,
                    "no own install on the failed arm");
     u8 one[64];
-    u32 got = larder_page_serve(&g_client.larder, f->qid.path, 0, 0, 64,
+    u32 got = larder_page_serve(&fx_client()->larder, f->qid.path, 0, 0, 64,
                                 0u, one, NULL);
     TEST_EXPECT_EQ((u64)got, 0ull, "nothing servable after the failed flush");
     (void)d9_close(f);
@@ -8142,17 +8346,17 @@ void test_dev9p_wb_writethrough_range_invalidate(void) {
     TEST_EXPECT_EQ((u64)dev9p.write(f, chunk, 8000, 0), 8000ull, "stage");
     TEST_EXPECT_EQ((u64)dev9p.fsync(f, 0), 0ull, "flush (own pages 0+1)");
     u8 one[64];
-    TEST_EXPECT_EQ((u64)larder_page_serve(&g_client.larder, f->qid.path, 1,
+    TEST_EXPECT_EQ((u64)larder_page_serve(&fx_client()->larder, f->qid.path, 1,
                                           0, 64, 77u, one, NULL),
                    64ull, "page 1 own-serves pre-patch");
     // The buildid-shaped patch: 100 bytes at offset 100 (page 0), NON-append
     // -> flush-then-write-through -> the range invalidate touches page 0 only.
     for (u32 i = 0; i < 100; i++) chunk[i] = 0x5A;
     TEST_EXPECT_EQ((u64)dev9p.write(f, chunk, 100, 100), 100ull, "patch");
-    TEST_EXPECT_EQ((u64)larder_page_serve(&g_client.larder, f->qid.path, 0,
+    TEST_EXPECT_EQ((u64)larder_page_serve(&fx_client()->larder, f->qid.path, 0,
                                           0, 64, 77u, one, NULL),
                    0ull, "page 0 (patched) dropped");
-    u32 got = larder_page_serve(&g_client.larder, f->qid.path, 1, 0, 64,
+    u32 got = larder_page_serve(&fx_client()->larder, f->qid.path, 1, 0, 64,
                                 77u, one, NULL);
     TEST_EXPECT_EQ((u64)got, 64ull, "page 1 survives the patch (range scope)");
     bool ok = true;
@@ -8345,7 +8549,7 @@ void test_dev9p_open_create_excl_eexist_exact(void) {
 static u32 cape_create_gid(bool cape, u32 perm, u32 gid) {
     struct Spoor *root = make_open_client_and_root();
     if (!root) return 0xBAD0u;
-    if (cape) p9_client_set_cape(&g_client, CAPE_UID, CAPE_GID);
+    if (cape) p9_client_set_cape(fx_client(), CAPE_UID, CAPE_GID);
     u32 seen = 0xBAD1u;
     struct Spoor *nc = spoor_clone(root);
     if (nc) {
@@ -8380,7 +8584,7 @@ void test_dev9p_cape(void) {
     // Caped, stamped before the first stat as the attach path stamps it.
     root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "caped client + root");
-    p9_client_set_cape(&g_client, CAPE_UID, CAPE_GID);
+    p9_client_set_cape(fx_client(), CAPE_UID, CAPE_GID);
     TEST_EXPECT_EQ((u64)dev9p.stat_native(root, &st), (u64)0, "caped stat");
     TEST_EXPECT_EQ((u64)st.uid, (u64)CAPE_UID, "caped: the attacher owns it");
     TEST_EXPECT_EQ((u64)st.gid, (u64)CAPE_GID, "caped: the attacher's primary group");
@@ -8427,7 +8631,7 @@ void test_dev9p_cape(void) {
         TEST_EXPECT_EQ((u64)sts[1].mode, (u64)0100644u, "caped walk: the server's mode");
         walkqid_free(w);
         spoor_clunk(nc);
-        (void)p9_client_reader_pump_ready(&g_client);   // drain the async Rclunk
+        (void)p9_client_reader_pump_ready(fx_client());   // drain the async Rclunk
     }
     teardown(root);
 
@@ -8531,7 +8735,7 @@ static s64 m7_create(u32 client_end, u32 server_end, u32 principal, bool absent,
     struct Proc *p = oc9_proc(root, &base);
     if (!p) { teardown(root); return 0x7BAE; }
     p->principal_id = principal;
-    p9_client_set_ends(&g_client, client_end, server_end);
+    p9_client_set_ends(fx_client(), client_end, server_end);
     struct Handle h;
     if (dev && handle_get(p, base, &h) == 0) {
         ((struct Spoor *)h.obj)->dev = dev;
@@ -8576,7 +8780,7 @@ static s64 notdir_create(bool file_base, u32 *seen) {
     hidx_t base = -1;
     struct Proc *p = oc9_proc(root, &base);
     if (!p) { teardown(root); return 0x7BAE; }
-    p9_client_set_ends(&g_client, M7_CREATOR, PRINCIPAL_INVALID);
+    p9_client_set_ends(fx_client(), M7_CREATOR, PRINCIPAL_INVALID);
     struct Spoor *bs = NULL;
     u8 was = 0;
     struct Handle h;
@@ -8654,7 +8858,7 @@ void test_dev9p_open_create_refuses_non_end(void) {
     hidx_t base = -1;
     struct Proc *p = oc9_proc(root, &base);
     TEST_ASSERT(p != NULL, "proc + start fd");
-    p9_client_set_ends(&g_client, M7_OTHER_A, M7_OTHER_B);
+    p9_client_set_ends(fx_client(), M7_OTHER_A, M7_OTHER_B);
     g_tlcreate_seen       = 0;
     g_dev9p_wga_partial_n = 1;   // the open leg misses
     g_twalk_enoent_n      = 1;   // and so does the existence probe
@@ -8693,7 +8897,7 @@ static u32 m8_wire_mode(u32 parent_mode, u32 umask, u32 perm, bool via_open,
         handle_put(&h);
     }
     (void)proc_umask_exchange(p, umask);
-    p9_client_set_ends(&g_client, M7_CREATOR, PRINCIPAL_INVALID);
+    p9_client_set_ends(fx_client(), M7_CREATOR, PRINCIPAL_INVALID);
     g_ga_mode     = parent_mode;
     g_create_mode = 0xDEADBEEFu;
     g_ga_fail_ecode = g_create_ga_fail;
@@ -8795,25 +8999,28 @@ void test_dev9p_create_group_from_parent(void) {
 }
 
 // p9_client_init clears the ends, so a client re-initialized in place (this
-// file's g_client, every test) never carries its last life's. And the
+// file's fx_client(), every test) never carries its last life's. And the
 // predicate's answers off a live session.
 void test_dev9p_client_init_clears_ends(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "client+root");
-    p9_client_set_ends(&g_client, M7_CREATOR, M7_OTHER_A);
+    p9_client_set_ends(fx_client(), M7_CREATOR, M7_OTHER_A);
+    p9_client_set_server(fx_client(), 0x57A1u);
     bool stamped = dev9p_create_admits(root, M7_CREATOR) &&
                    dev9p_create_admits(root, M7_OTHER_A) &&
                    !dev9p_create_admits(root, M7_OTHER_B);
     teardown(root);
     root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "the same client, re-initialized");
-    u32 ce = g_client.client_end, se = g_client.server_end;
+    u32 ce = fx_client()->client_end, se = fx_client()->server_end;
+    u64 server = fx_client()->server_stripes;
     bool readmits = dev9p_create_admits(root, M7_CREATOR) ||
                     dev9p_create_admits(root, M7_OTHER_A);
     teardown(root);
     TEST_ASSERT(stamped, "control: a stamped session admits its two ends and no other");
     TEST_EXPECT_EQ((u64)ce, (u64)PRINCIPAL_INVALID, "re-init clears the client end");
     TEST_EXPECT_EQ((u64)se, (u64)PRINCIPAL_INVALID, "re-init clears the server end");
+    TEST_EXPECT_EQ(server, 0ull, "re-init clears the serving Proc");
     TEST_ASSERT(!readmits, "so the next life admits no create");
 
     struct Spoor *bare = spoor_alloc(&dev9p);   // a dev9p Spoor with no priv
@@ -8910,11 +9117,11 @@ void test_dev9p_remote_format_ns(void) {
 
     root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "client + root (marked)");
-    p9_client_set_remote(&g_client);
+    p9_client_set_remote(fx_client());
     TEST_ASSERT(dev9p_spoor_remote(root), "the marked session's root is remote");
     // A priv is read only under dev9p's magic, even one naming a remote
     // session; the same priv with the magic is the control.
-    g_d9_forged.client = &g_client;
+    g_d9_forged.client = fx_client();
     g_d9_forged.magic  = DEV9P_PRIV_MAGIC ^ 1u;
     bare->aux = &g_d9_forged;
     TEST_ASSERT(!dev9p_spoor_remote(bare), "a priv without dev9p's magic is not read");
@@ -9037,7 +9244,7 @@ void test_dev9p_origin_format_ns(void) {
     d9_ns(t, buf, sizeof(buf) - 1);
     TEST_ASSERT(d9_ns_is(buf, "mount /m /srv/home-joey\nbinds: 0\n"),
                 "a stamped root reads the file its session came over");
-    p9_client_set_remote(&g_client);
+    p9_client_set_remote(fx_client());
     d9_ns(t, buf, sizeof(buf) - 1);
     TEST_ASSERT(d9_ns_is(buf, "mount /m /srv/home-joey remote\nbinds: 0\n"),
                 "the remote suffix follows the name");
@@ -9130,7 +9337,7 @@ void test_dev9p_origin_format_ns(void) {
     // the stamp. The same priv shaped as a root takes it (the control).
     d9_forged_zero();
     g_d9_forged.magic       = DEV9P_PRIV_MAGIC;
-    g_d9_forged.client      = &g_client;
+    g_d9_forged.client      = fx_client();
     g_d9_forged.fid         = P9_NOFID;
     g_d9_forged.cached_open = true;
     bare->aux = &g_d9_forged;
@@ -9154,25 +9361,27 @@ void test_dev9p_origin_format_ns(void) {
 // lock. The owner table and the call are test_filelock.c's.
 // =============================================================================
 
-// `fileA` walked and opened ORDWR on the fixture's client, or NULL.
-static struct Spoor *lk_open_file(struct Spoor *root) {
+// `fileA` walked and opened on the fixture's client, or NULL.
+static struct Spoor *lk_open_mode(struct Spoor *root, int omode) {
     struct Spoor *nc = spoor_clone(root);
     if (!nc) return NULL;
     const char *names[1] = { "fileA" };
     struct Walkqid *w = dev9p.walk(root, nc, names, 1);
     if (!w) { nc->aux = NULL; spoor_unref(nc); return NULL; }
     walkqid_free(w);
-    struct Spoor *o = dev9p.open(nc, 2 /*ORDWR*/);
+    struct Spoor *o = dev9p.open(nc, omode);
     if (!o) { spoor_clunk(nc); return NULL; }
     return o;
 }
+static struct Spoor *lk_open_file(struct Spoor *root) { return lk_open_mode(root, 2 /*ORDWR*/); }
+static struct Spoor *lk_open_read(struct Spoor *root) { return lk_open_mode(root, 0 /*OREAD*/); }
 
 // A reference goes. The async Rclunk a last one left unread: the loopback holds
 // one reply.
 static void lk_drop(struct Spoor *c) {
     u32 pre = g_clunk_seen;
     spoor_clunk(c);
-    if (g_clunk_seen != pre) (void)p9_client_reader_pump_ready(&g_client);
+    if (g_clunk_seen != pre) (void)p9_client_reader_pump_ready(fx_client());
 }
 
 // A descriptor's close.
@@ -9371,7 +9580,7 @@ void test_dev9p_lock_one_name_on_a_fid(void) {
 void test_dev9p_lock_caped_names_nothing(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
-    p9_client_set_cape(&g_client, CAPE_UID, CAPE_GID);
+    p9_client_set_cape(fx_client(), CAPE_UID, CAPE_GID);
     struct Spoor *f = lk_open_file(root);
     TEST_ASSERT(f != NULL, "open fileA");
     struct t_file_lock tl;
@@ -9393,19 +9602,19 @@ static void lk_seed(u64 q) {
     struct t_stat st;
     for (size_t i = 0; i < sizeof(st); i++) ((u8 *)&st)[i] = 0;
     st.mode = 0100644u;
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     larder_attr_install(l, larder_gen_snapshot(l), q, /*cvers=*/1, &st, NULL);
     larder_page_install(l, larder_gen_snapshot(l), q, 0, /*cvers=*/1, pg, 8);
 }
 
 static bool lk_attr_cached(u64 q) {
     struct t_stat st; u64 s0 = 0;
-    return larder_attr_serve(&g_client.larder, q, &st, &s0);
+    return larder_attr_serve(&fx_client()->larder, q, &st, &s0);
 }
 
 static bool lk_page_cached(u64 q) {
     u8 b[8]; u64 s0 = 0;
-    return larder_page_serve(&g_client.larder, q, 0, 0, 8, 1, b, &s0) == 8;
+    return larder_page_serve(&fx_client()->larder, q, 0, 0, 8, 1, b, &s0) == 8;
 }
 
 static void lock_grant_drops_larder_body(struct Spoor *f) {
@@ -9447,7 +9656,7 @@ void test_dev9p_lock_grant_drops_larder(void) {
     } else {
         test_fail("open fileA");
     }
-    larder_destroy(&g_client.larder);
+    larder_destroy(&fx_client()->larder);
     teardown(root);
 }
 
@@ -9692,25 +9901,25 @@ static void lock_owner_never_parks_body(struct Spoor *root) {
 void test_dev9p_lock_owner_never_parks(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
-    __atomic_store_n(&g_client.cacheable, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
     lock_owner_never_parks_body(root);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 }
 
 // Mint a loose cached open of fileA (the responder's qid.path 0x20) whose file
 // has generation `gen`. No wire op: the Larder's hint serves the whole open.
 static struct Spoor *co_loose_mint(struct Spoor *root, const u8 *data, u32 n, u64 gen) {
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     const char *names[1] = { "fileA" };
     size_t lens[1] = { 5 };
     struct t_stat sts[DEV_WALK_ATTRS_MAX];
     g_ga_gen = gen;
     co_prime(root, "fileA", 5);
     larder_page_install(l, larder_gen_snapshot(l), 0x20, 0, 0, data, n);
-    g_client.loose = true;
+    fx_client()->loose = true;
     struct Spoor *co = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
-    g_client.loose = false;
+    fx_client()->loose = false;
     return co;
 }
 
@@ -9783,7 +9992,7 @@ static void cached_open_loose_lock_body(struct Spoor *root) {
                 "the read fid and the bound fid");
     TEST_EXPECT_EQ((s64)root->ref, (s64)ref0, "and lets go of the base");
     TEST_EXPECT_EQ(dev9p_co_budget_used(), budget0, "and of the budget");
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 }
 
 void test_dev9p_cached_open_loose_lock(void) {
@@ -9791,8 +10000,206 @@ void test_dev9p_cached_open_loose_lock(void) {
     TEST_ASSERT(root != NULL, "root");
     cached_open_loose_lock_body(root);
     lock_wire_reset();
-    larder_destroy(&g_client.larder);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
+    teardown(root);
+}
+
+// Who a fid's slot is charged to, or NULL.
+static void *fid_payer_of(u32 fid) {
+    bool share;
+    return p9_session_fid_payer_for_test(&fx_client()->session, fid, &share);
+}
+
+static bool fid_is_bound(u32 fid) {
+    return p9_session_fid_bound(&fx_client()->session, fid);
+}
+
+// Map one page of the open file `f` through the image cache and unmap it, on a
+// session that has proven its content versioned (vote 114).
+static bool image_map_once(struct Spoor *f) {
+    struct p9_client *cl = fx_client();
+    bool was = __atomic_load_n(&cl->cacheable, __ATOMIC_RELAXED);
+    __atomic_store_n(&cl->cacheable, true, __ATOMIC_RELAXED);
+    int live = image_cache_live_count_for_test();
+    spoor_ref(f);
+    struct Burrow *b = image_lookup_or_create(f, 0, PAGE_SIZE, /*exec=*/false,
+                                              BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    __atomic_store_n(&cl->cacheable, was, __ATOMIC_RELAXED);
+    if (!b) { spoor_clunk(f); return false; }
+    bool cached = image_cache_live_count_for_test() == live + 1;
+    burrow_unref(b);
+    return cached;
+}
+
+// ARCH 21.12 parts 5 and 7 (vote M110): a mapped file's fid stays charged to the
+// Proc that opened it until nothing but the image cache holds the open.
+void test_dev9p_image_keeps_charge_while_open(void) {
+    image_cache_evict_idle_for_test();
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct Thread *t = current_thread();
+    void *own = t && t->proc ? proc_fid_payer(t->proc) : NULL;
+    u64 devno = fx_client()->spoor_devno;
+
+    // The map goes first, then the descriptor, then the entry.
+    struct Spoor *f = lk_open_read(root);
+    TEST_ASSERT(own != NULL && f != NULL, "a payer, and an open file");
+    u32 fid = dev9p_priv_of(f)->fid;
+    void *p_open = fid_payer_of(fid);
+    bool cached = image_map_once(f);
+    void *p_unmapped = fid_payer_of(fid);
+    g_clunk_seen = 0;
+    spoor_clunk(f);
+    void *p_closed = fid_payer_of(fid);
+    bool bound = fid_is_bound(fid);
+    u64 clunks = g_clunk_seen;
+    int n = image_cache_reclaim_dev(dev9p.dc, devno);
+    u64 clunks2 = g_clunk_seen;
+    bool bound2 = fid_is_bound(fid);
+    (void)p9_client_reader_pump_ready(fx_client());
+
+    // The entry goes first, while the descriptor is open.
+    struct Spoor *g = lk_open_read(root);
+    u32 gfid = g ? dev9p_priv_of(g)->fid : P9_NOFID;
+    bool cached2 = g && image_map_once(g);
+    g_clunk_seen = 0;
+    int n2 = image_cache_reclaim_dev(dev9p.dc, devno);
+    void *p_evicted = g ? fid_payer_of(gfid) : NULL;
+    u64 clunks3 = g_clunk_seen;
+    if (g) lk_drop(g);
+    u64 clunks4 = g_clunk_seen;
+    teardown(root);
+
+    TEST_ASSERT(p_open == own, "control: the open charges its Proc");
+    TEST_ASSERT(cached, "a map of it is cached");
+    TEST_ASSERT(p_unmapped == own, "mapped and unmapped, the file still open: still charged");
+    TEST_ASSERT(p_closed == NULL, "closed: only the cache is left, charged to nobody");
+    TEST_ASSERT(bound, "with the fid still bound");
+    TEST_EXPECT_EQ(clunks, 0ull, "and no Tclunk sent");
+    TEST_EXPECT_EQ(n, 1, "the reclaim gives it back");
+    TEST_EXPECT_EQ(clunks2, 1ull, "with one Tclunk");
+    TEST_ASSERT(!bound2, "which lets the fid go");
+    TEST_ASSERT(g != NULL && cached2, "a second file, mapped and cached");
+    TEST_EXPECT_EQ(n2, 0, "a reclaim under an open file gives nothing back");
+    TEST_ASSERT(p_evicted == own, "and leaves the charge where it was");
+    TEST_EXPECT_EQ(clunks3, 0ull, "and the fid alone");
+    TEST_EXPECT_EQ(clunks4, 1ull, "which the file's own close clunks");
+}
+
+// A cached open holds more fids than its own: the one a lock bound, the read
+// fid beside it, and the directory it was opened from. All go to the kernel
+// together, the directory's only once nothing else holds that either.
+static void image_every_fid_body(struct Spoor *root, bool other) {
+    static u8 data[0x200];
+    for (u32 i = 0; i < sizeof(data); i++) data[i] = (u8)(i * 11 + 3);
+    struct Thread *t = current_thread();
+    void *own = t && t->proc ? proc_fid_payer(t->proc) : NULL;
+    struct Spoor *dir = spoor_clone(root);
+    TEST_ASSERT(own != NULL && dir != NULL, "a payer, and a directory handle");
+    struct Walkqid *w = dev9p.walk(root, dir, NULL, 0);
+    if (!w) { dir->aux = NULL; spoor_unref(dir); }
+    TEST_ASSERT(w != NULL, "walked");
+    walkqid_free(w);
+    u32 dfid = dev9p_priv_of(dir)->fid;
+    struct Spoor *co = co_loose_mint(dir, data, (u32)sizeof(data), 0x77);
+    TEST_ASSERT(co != NULL, "a loose cached open from it");
+    g_ga_gen = 0x77;
+    TEST_EXPECT_EQ((s64)dev9p.lock_sync(co, DEV_LOCK_SYNC_ACQUIRE), 0ll, "a lock's ACQUIRE");
+    struct dev9p_priv *cp = dev9p_priv_of(co);
+    u32 kfid = cp->co_kfid, rfid = cp->co_rfid;
+    TEST_ASSERT(kfid != P9_NOFID && rfid != P9_NOFID && kfid != rfid, "binds two fids");
+    TEST_ASSERT(cp->co_start == dir, "and the open holds its directory");
+    TEST_ASSERT(image_map_once(co), "mapped, cached and unmapped");
+
+    // The directory's own handle closes; `other` says something else holds it.
+    if (!other) spoor_clunk(dir);
+    TEST_ASSERT(fid_payer_of(kfid) == own && fid_payer_of(rfid) == own &&
+                fid_payer_of(dfid) == own, "all three are charged while the file is open");
+    g_clunk_seen = 0;
+    u64 freed0 = spoor_total_freed();
+    spoor_clunk(co);
+    TEST_ASSERT(fid_payer_of(kfid) == NULL, "closed: the lock's fid is the kernel's");
+    TEST_ASSERT(fid_payer_of(rfid) == NULL, "and the read fid");
+    if (other) {
+        TEST_ASSERT(fid_payer_of(dfid) == own, "but not a directory something else still holds");
+        spoor_clunk(dir);
+    }
+    TEST_ASSERT(fid_payer_of(dfid) == NULL, "and the directory's, once only the file holds it");
+    TEST_ASSERT(fid_is_bound(kfid) && fid_is_bound(rfid) && fid_is_bound(dfid), "all still bound");
+    TEST_EXPECT_EQ((u64)g_clunk_seen, 0ull, "with nothing on the wire");
+    TEST_EXPECT_EQ(spoor_total_freed() - freed0, 0ull, "and both opens kept");
+    TEST_EXPECT_EQ(image_cache_reclaim_dev(dev9p.dc, fx_client()->spoor_devno), 1, "the reclaim closes the file");
+    TEST_ASSERT(!fid_is_bound(kfid) && !fid_is_bound(rfid), "and clunks its fids");
+    TEST_EXPECT_EQ(spoor_total_freed() - freed0, 2ull, "and lets go of the directory");
+    (void)p9_client_reader_pump_ready(fx_client());
+}
+
+void test_dev9p_image_hands_over_every_fid(void) {
+    for (int i = 0; i < 2; i++) {
+        image_cache_evict_idle_for_test();
+        struct Spoor *root = make_open_client_and_root();
+        TEST_ASSERT(root != NULL, "root");
+        image_every_fid_body(root, i == 1);
+        image_cache_evict_idle_for_test();
+        lock_wire_reset();
+        larder_destroy(&fx_client()->larder);
+        __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
+        teardown(root);
+    }
+}
+
+// A loose cached open owns no fid and holds the directory it was opened from: when
+// a reclaim closes the last hold on it, that directory's close parks a fid. The
+// same reclaim gives it back, so a walk that is allowed one pass is not refused
+// over a fid its own pass parked.
+static void reclaim_dir_body(struct Spoor *root) {
+    static u8 data[0x200];
+    for (u32 i = 0; i < sizeof(data); i++) data[i] = (u8)(i * 7 + 1);
+    const char  *names[1] = { "d" };
+    const size_t lens[1]  = { 1 };
+    struct t_stat sts[1];
+    g_wga_type_ov = P9_QTDIR; g_wga_path_base = 0x60;
+    struct Spoor *dir = spoor_clone(root);
+    struct Walkqid *w = dir ? dev9p.walk_attrs(root, dir, names, lens, 1, sts) : NULL;
+    bool walked = w && w->spoor == dir;
+    g_wga_type_ov = 0; g_wga_path_base = 0x20;
+    if (w) walkqid_free(w);
+    if (dir && !walked) { dir->aux = NULL; spoor_unref(dir); }
+    TEST_ASSERT(walked, "a directory, walked and not opened");
+    u32 dfid = dev9p_priv_of(dir)->fid;
+    struct Spoor *co = co_loose_mint(dir, data, (u32)sizeof(data), 0x77);
+    if (!co) spoor_clunk(dir);
+    TEST_ASSERT(co != NULL, "a loose cached open from it");
+    bool cached = image_map_once(co);
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+    spoor_clunk(co);
+    spoor_clunk(dir);
+    struct p9_session *s = &fx_client()->session;
+    u64 parked0 = (u64)p9_session_n_parked_fids(s);
+    bool bound0 = fid_is_bound(dfid);
+    g_clunk_seen = 0;
+    int n = dev9p_reclaim(fx_client(), NULL, /*exempt=*/false);
+    u64 parked1 = (u64)p9_session_n_parked_fids(s);
+    bool bound1 = fid_is_bound(dfid);
+    (void)p9_client_reader_pump_ready(fx_client());
+    TEST_ASSERT(cached, "mapped, cached and unmapped");
+    TEST_ASSERT(parked0 == 0 && bound0, "premise: only the entry holds the directory: bound, not parked");
+    TEST_EXPECT_EQ(n, 2, "the reclaim closes the file and gives back the directory's fid");
+    TEST_EXPECT_EQ(parked1, 0ull, "and leaves nothing parked");
+    TEST_ASSERT(!bound1, "the directory's fid is on its way out");
+    TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "with one Tclunk");
+}
+
+void test_dev9p_reclaim_gives_back_a_kept_opens_directory(void) {
+    image_cache_evict_idle_for_test();
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    reclaim_dir_body(root);
+    image_cache_evict_idle_for_test();
+    lock_wire_reset();
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 }
 
@@ -9853,7 +10260,7 @@ static void cached_open_loose_stale_body(struct Spoor *root) {
     TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "the walk's fid goes back");
     TEST_EXPECT_EQ((u64)g_clunk_fids[0], (u64)g_wga_newfid, "that one");
     TEST_EXPECT_EQ((u64)g_tlock_seen, 0ull, "no lock sent");
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     // A lock call's other doors answer the same.
     g_ga_gen = 0x78; g_clunk_seen = 0;
@@ -9862,7 +10269,7 @@ static void cached_open_loose_stale_body(struct Spoor *root) {
     TEST_EXPECT_EQ((s64)dev9p.lock_sync(co, DEV_LOCK_SYNC_ACQUIRE), (s64)-T_E_STALE,
                    "an ACQUIRE: ESTALE");
     TEST_EXPECT_EQ((u64)cp->co_rfid, (u64)P9_NOFID, "no read fid");
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     // A server that does not report the generation cannot prove the file.
     g_ga_gen = 0x77; g_wga_no_gen = true; g_clunk_seen = 0;
@@ -9870,7 +10277,7 @@ static void cached_open_loose_stale_body(struct Spoor *root) {
                    "no generation in the answer: ESTALE");
     TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "the fid goes back");
     g_wga_no_gen = false;
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     // Another number under the name.
     u64 path0 = cp->co_stat.qid_path;
@@ -9880,7 +10287,7 @@ static void cached_open_loose_stale_body(struct Spoor *root) {
                    "another number: ESTALE");
     TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "the fid goes back");
     cp->co_stat.qid_path = path0;
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     // The control, one variable away: the file is back, and the same call binds.
     g_tlock_seen = 0;
@@ -9889,42 +10296,42 @@ static void cached_open_loose_stale_body(struct Spoor *root) {
     TEST_EXPECT_EQ((u64)g_tlock_seen, 1ull, "on the wire");
     TEST_EXPECT_EQ((u64)g_tlock_fid, (u64)cp->co_kfid, "on the fid that walk bound");
     spoor_clunk(co);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     // No known generation: the normal path, and no wire from this one.
     const char *names[1] = { "fileA" };
     size_t lens[1] = { 5 };
     struct t_stat sts[DEV_WALK_ATTRS_MAX];
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
 
     // An opened base: a server refuses a walk from it, so a loose open could
     // never bind. The control, one variable away, mints from the same state.
     co = co_loose_mint(root, data, (u32)sizeof(data), 0x77);
     TEST_ASSERT(co != NULL, "fixture: a loose cached open primes the Larder");
     spoor_clunk(co);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
     root->flag |= COPEN;
-    g_client.loose = true;
+    fx_client()->loose = true;
     co = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
-    g_client.loose = false;
+    fx_client()->loose = false;
     root->flag &= ~(u32)COPEN;
     TEST_ASSERT(co == NULL, "an opened base mints no loose cached open");
     if (co) spoor_clunk(co);
-    g_client.loose = true;
+    fx_client()->loose = true;
     co = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
-    g_client.loose = false;
+    fx_client()->loose = false;
     TEST_ASSERT(co != NULL, "control: an unopened base does");
     if (co) spoor_clunk(co);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     g_wga_no_gen = true;
     co_prime(root, "fileA", 5);
     g_wga_no_gen = false;
     larder_page_install(l, larder_gen_snapshot(l), 0x20, 0, 0, data, (u32)sizeof(data));
     g_wga_seen = 0;
-    g_client.loose = true;
+    fx_client()->loose = true;
     co = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
-    g_client.loose = false;
+    fx_client()->loose = false;
     TEST_ASSERT(co == NULL, "a file of no known generation is not minted loose");
     TEST_EXPECT_EQ((u64)g_wga_seen, 0ull, "and costs no wire");
     if (co) spoor_clunk(co);
@@ -9936,8 +10343,8 @@ void test_dev9p_cached_open_loose_stale(void) {
     cached_open_loose_stale_body(root);
     g_wga_no_gen = false;
     lock_wire_reset();
-    larder_destroy(&g_client.larder);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 }
 
@@ -9952,21 +10359,21 @@ void test_dev9p_m31_cached_mint_samples_by_generation(void) {
         bool told = i == 0, other = i == 2;
         struct Spoor *root = make_open_client_and_root();
         TEST_ASSERT(root != NULL, "root");
-        dev9p_wb_test_loss_gen(&g_client, 0x20u, other ? 0x78u : 0x77u, -T_E_IO);
+        dev9p_wb_test_loss_gen(fx_client(), 0x20u, other ? 0x78u : 0x77u, -T_E_IO);
         struct Spoor *a = told ? co_loose_mint(root, data, (u32)sizeof(data), 0x77) : NULL;
         int fa = a ? dev9p.fsync(a, 0) : 1;
-        if (a) { spoor_clunk(a); (void)p9_client_reader_pump_ready(&g_client); }
+        if (a) { spoor_clunk(a); (void)p9_client_reader_pump_ready(fx_client()); }
         struct Spoor *co = co_loose_mint(root, data, (u32)sizeof(data), 0x77);
         struct dev9p_priv *cp = co ? dev9p_priv_of(co) : NULL;
         bool named = cp && cp->cached_open &&
                      __atomic_load_n(&cp->lock_ident, __ATOMIC_ACQUIRE) == DEV9P_IDENT_GEN;
         int f1 = co ? dev9p.fsync(co, 0) : 1;
         int f2 = co ? dev9p.fsync(co, 0) : 1;
-        if (co) { spoor_clunk(co); (void)p9_client_reader_pump_ready(&g_client); }
+        if (co) { spoor_clunk(co); (void)p9_client_reader_pump_ready(fx_client()); }
         g_wga_no_gen = false;
         lock_wire_reset();
-        larder_destroy(&g_client.larder);
-        __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+        larder_destroy(&fx_client()->larder);
+        __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
         teardown(root);
 
         TEST_ASSERT(named, "a loose cached open, named by the Larder's generation");
@@ -10015,7 +10422,7 @@ static void cached_open_loose_wstat_body(struct Spoor *root) {
     TEST_EXPECT_EQ(g_tgetattr_seen, ga0 + 1u, "asks the server");
     TEST_EXPECT_EQ(st.size, 0x200ull, "with the snapshot's size, not the server's 0x100");
     spoor_clunk(co);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 }
 
 // A wstat is judged by the file's owner now. The open-time stat a loose cached
@@ -10032,7 +10439,7 @@ static void cached_open_loose_wstat_authority_body(struct Spoor *root) {
     // Another session did the chown, so the Larder still names the former owner
     // too. Only the bind's walk knows.
     u64 former_gen = 0x77;
-    larder_attr_install(&g_client.larder, larder_gen_snapshot(&g_client.larder),
+    larder_attr_install(&fx_client()->larder, larder_gen_snapshot(&fx_client()->larder),
                         cp->co_stat.qid_path, cp->co_stat.qid_vers, &cp->co_stat, &former_gen);
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -10054,7 +10461,7 @@ static void cached_open_loose_wstat_authority_body(struct Spoor *root) {
     TEST_EXPECT_EQ(g_setattr_mode, 0640u, "and the mode reached the wire");
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 }
 
 // A close returns with its fid's locks gone: the clunk that would release them
@@ -10202,7 +10609,7 @@ void test_dev9p_wga_failure_at_an_unknown_name(void) {
     g_wga_lerror_ecode = T_E_IO;
     struct Walkqid *w = dev9p.walk_attrs(root, nc, names, lens, 2, sts);
     TEST_ASSERT(w == DEV_WALK_ATTRS_UNSUPPORTED, "two names, EIO: walk them one by one");
-    TEST_ASSERT(!g_client.wga_unsupported, "and the server's ability is not latched");
+    TEST_ASSERT(!fx_client()->wga_unsupported, "and the server's ability is not latched");
     if (w && w != DEV_WALK_ATTRS_UNSUPPORTED) walkqid_free(w);
 
     g_wga_lerror_ecode = T_E_NOENT;
@@ -10216,10 +10623,10 @@ void test_dev9p_wga_failure_at_an_unknown_name(void) {
     g_wga_lerror_ecode = T_E_NOSYS;
     w = dev9p.walk_attrs(root, nc, names, lens, 2, sts);
     TEST_ASSERT(w == DEV_WALK_ATTRS_UNSUPPORTED, "ENOSYS: the same answer");
-    TEST_ASSERT(g_client.wga_unsupported, "which does latch");
+    TEST_ASSERT(fx_client()->wga_unsupported, "which does latch");
 
     g_wga_lerror_ecode = 0;
-    g_client.wga_unsupported = false;
+    fx_client()->wga_unsupported = false;
     nc->aux = NULL;
     spoor_unref(nc);
     teardown(root);
@@ -10342,8 +10749,8 @@ void test_dev9p_lock_close_releases(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
     lock_close_releases_body(root);
-    larder_destroy(&g_client.larder);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 }
 
@@ -10353,8 +10760,8 @@ void test_dev9p_cached_open_loose_wstat(void) {
     cached_open_loose_wstat_body(root);
     cached_open_loose_wstat_authority_body(root);
     lock_wire_reset();
-    larder_destroy(&g_client.larder);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 }
 
@@ -10381,10 +10788,10 @@ void test_dev9p_cached_open_loose_fsync(void) {
     s64 back = (s64)dev9p.fsync(co, 0);
     u32 kfid = cp->co_kfid, back_seen = g_tfsync_seen, back_fid = g_tfsync_fid;
     spoor_clunk(co);                 // fixture hygiene, before any assert
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
     lock_wire_reset();
-    larder_destroy(&g_client.larder);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 
     TEST_EXPECT_EQ(gone, 0ll, "fsync when the name is gone");
@@ -10574,7 +10981,7 @@ void test_dev9p_m31_walk_names_the_file(void) {
 // snapshot still serves. The close clunks both fids.
 void test_dev9p_cached_open_lock(void) {
     struct Spoor *root = make_open_client_and_root();
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     const char *names[1] = { "fileA" };
     size_t lens[1] = { 5 };
     struct t_stat sts[DEV_WALK_ATTRS_MAX];
@@ -10637,7 +11044,7 @@ void test_dev9p_cached_open_lock(void) {
     TEST_ASSERT((g_clunk_fids[0] == rf && g_clunk_fids[1] == kept) ||
                 (g_clunk_fids[0] == kept && g_clunk_fids[1] == rf),
                 "the read fid and the kept fid");
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     // A failed ACQUIRE installs nothing: the clone goes back, and the snapshot
     // still serves.
@@ -10654,26 +11061,25 @@ void test_dev9p_cached_open_lock(void) {
     TEST_EXPECT_EQ((u64)cp->co_rfid, (u64)P9_NOFID, "installs nothing");
     TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "the clone goes back");
     TEST_EXPECT_EQ((u64)g_clunk_fids[0], (u64)g_twalk_clone_newfid, "that clone");
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
     r = dev9p.read(co, buf, (long)sizeof(buf), 0);
     TEST_ASSERT(r == 16 && buf[0] == data[0] && buf[15] == data[15], "the snapshot still serves");
     spoor_clunk(co);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     lock_wire_reset();
     larder_destroy(l);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 }
 
 // A fid as a peer's install would leave it: bound on the session, so a request
 // naming it reaches the wire and the close that clunks it is answered.
 static u32 co_peer_fid(void) {
-    u32 fid = p9_client_alloc_fid(&g_client);
-    if (fid == P9_NOFID) return P9_NOFID;
+    u32 fid = P9_NOFID;
     u16 nwqid = 0;
     struct p9_qid qids[1];
-    if (p9_client_walk(&g_client, /*root_fid=*/0, fid, 0, NULL, NULL, &nwqid, qids) != 0)
+    if (p9_client_walk(fx_client(), /*root_fid=*/0, &fid, 0, NULL, NULL, &nwqid, qids) != 0)
         return P9_NOFID;
     return fid;
 }
@@ -10683,7 +11089,7 @@ static u32 co_peer_fid(void) {
 // and none is replaced under a reader or a lock.
 void test_dev9p_cached_open_install_race(void) {
     struct Spoor *root = make_open_client_and_root();
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     const char *names[1] = { "fileA" };
     size_t lens[1] = { 5 };
     struct t_stat sts[DEV_WALK_ATTRS_MAX];
@@ -10707,7 +11113,7 @@ void test_dev9p_cached_open_install_race(void) {
     TEST_EXPECT_EQ((u64)g_clunk_seen, 1ull, "and gives its own back");
     TEST_EXPECT_EQ((u64)g_clunk_fids[0], (u64)g_twalk_clone_newfid, "the clone it opened");
     spoor_clunk(co);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     co = co_loose_mint(root, data, (u32)sizeof(data), 0x77);
     TEST_ASSERT(co != NULL, "a loose cached open");
@@ -10726,13 +11132,13 @@ void test_dev9p_cached_open_install_race(void) {
     TEST_EXPECT_EQ((u64)g_clunk_fids[0], (u64)g_wga_newfid, "the one its walk bound");
     TEST_EXPECT_EQ((u64)g_tlock_fid, (u64)peer_k, "and locks on the peer's");
     spoor_clunk(co);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     g_race_rfid_priv = NULL;
     g_race_kfid_priv = NULL;
     lock_wire_reset();
     larder_destroy(l);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 }
 
@@ -10742,7 +11148,7 @@ void test_dev9p_cached_open_install_race(void) {
 // file it can no longer reach cannot be registered.
 void test_dev9p_cached_open_loom(void) {
     struct Spoor *root = make_open_client_and_root();
-    struct larder *l = &g_client.larder;
+    struct larder *l = &fx_client()->larder;
     const char *names[1] = { "fileA" };
     size_t lens[1] = { 5 };
     struct t_stat sts[DEV_WALK_ATTRS_MAX];
@@ -10764,14 +11170,14 @@ void test_dev9p_cached_open_loom(void) {
     TEST_EXPECT_EQ((u64)g_tlopen_fid, (u64)cp->co_rfid, "opened for reading");
     TEST_EXPECT_EQ((s64)dev9p_client_fid(co, &cl, &fid), 0ll, "client_fid");
     TEST_EXPECT_EQ((u64)fid, (u64)cp->co_rfid, "the ring's ops address it");
-    TEST_ASSERT(cl == &g_client, "on the open's client");
+    TEST_ASSERT(cl == fx_client(), "on the open's client");
     spoor_clunk(co);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     larder_page_install(l, larder_gen_snapshot(l), 0x20, 0, 0, data, (u32)sizeof(data));
-    g_client.loose = true;
+    fx_client()->loose = true;
     co = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
-    g_client.loose = false;
+    fx_client()->loose = false;
     TEST_ASSERT(co != NULL, "a loose cached open");
     cp = dev9p_priv_of(co);
     TEST_ASSERT(cp != NULL && cp->fid == P9_NOFID, "keeps no fid");
@@ -10785,11 +11191,11 @@ void test_dev9p_cached_open_loom(void) {
     TEST_EXPECT_EQ((s64)dev9p_client_fid(co, &cl, &fid), 0ll, "client_fid");
     TEST_EXPECT_EQ((u64)fid, (u64)cp->co_rfid, "the ring's ops address it");
     spoor_clunk(co);
-    (void)p9_client_reader_pump_ready(&g_client);
+    (void)p9_client_reader_pump_ready(fx_client());
 
     lock_wire_reset();
     larder_destroy(l);
-    __atomic_store_n(&g_client.cacheable, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
     teardown(root);
 }
 
@@ -11044,7 +11450,7 @@ void test_dev9p_s15_leg_resumes_after_a_closer(void) {
         struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
         g_ga_fail_ecode = 0;
         struct Spoor *older = m31_create(root, true, 0x52u);
-        if (closer) dev9p_wb_test_job_gen(&g_client, M23_PATH, 0x53u, true);
+        if (closer) dev9p_wb_test_job_gen(fx_client(), M23_PATH, 0x53u, true);
         struct Spoor *newer = older ? m31_create(root, true, 0x51u) : NULL;
         struct dev9p_priv *op = older ? dev9p_priv_of(older) : NULL;
         struct dev9p_priv *np = newer ? dev9p_priv_of(newer) : NULL;
@@ -11082,7 +11488,7 @@ void test_dev9p_s15_leg_resumes_after_a_closer(void) {
             nleft_mid = np->wb_len;
             oleft_mid = op->wb_len;
         }
-        if (closer) dev9p_wb_test_job_gen(&g_client, M23_PATH, 0x53u, false);
+        if (closer) dev9p_wb_test_job_gen(fx_client(), M23_PATH, 0x53u, false);
         bool done = false;
         if (started) {
             TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_m23_thread));
@@ -11190,15 +11596,15 @@ void test_dev9p_f3_plain_walk_death_fails_the_walk(void) {
         // Tgetattr's reply and the Rflush behind it.
         u32 drained = 0;
         for (u32 k = 0; settled && k < 8u; k++) {
-            if (p9_client_reader_pump_ready(&g_client) != P9_PUMP_PROGRESS) break;
+            if (p9_client_reader_pump_ready(fx_client()) != P9_PUMP_PROGRESS) break;
             drained++;
         }
-        bool alive = !g_client.dead;
+        bool alive = !fx_client()->dead;
         u32 cl1 = g_clunk_seen;
         if (settled) {
             if (bound) spoor_clunk(g_f3_nc);
             else { g_f3_nc->aux = NULL; spoor_unref(g_f3_nc); }
-            if (g_clunk_seen != cl1) (void)p9_client_reader_pump_ready(&g_client);
+            if (g_clunk_seen != cl1) (void)p9_client_reader_pump_ready(fx_client());
             m23_end(root);
         }
 

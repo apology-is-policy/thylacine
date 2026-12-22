@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-10
+updated: 2026-12-22
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -821,7 +821,7 @@ slice reference would be redundant indirection.
 connection that minted it. Every client attaches its own session — open=
 connect on `/srv/tapestry` mints a fresh SrvConn and dev9p session per
 opener — so connection *is* client session. Procs that deliberately
-*share* a session (fd inheritance, or ops through the shared boot mount)
+*share* a session (fd inheritance, or ops through a login's `/dev/tapestry` mount)
 share its surfaces: the Plan 9 shared-mount semantic, capability-coherent
 because the session **is** the capability.
 
@@ -976,7 +976,7 @@ flight is marked `retiring` — **instantly unresolvable to every client**
 — and a per-pass pump finishes it once quiesced. Termination is the
 driver's: an unretired fence is abandoned within the bound, which
 decrements the counter, so the count always reaches zero. A wedged
-context does not free its slot either, because `dev_ctx = slot + 1`:
+context does not free its slot either, because `dev_ctx = ctx_base + slot + 1`:
 handing the slot on would hand a live device context id to the next
 client, and a stale stream would execute against a stranger's context.
 
@@ -1161,7 +1161,7 @@ needs the same.
 
 V-3b-1a's `map_blob` places a HOST3D blob in the hostmem BAR host-side; V-3b-1b
 guest-maps it so tapestryd (and later, via weft, the client) can reach those
-bytes. `HostmemAllocator` is a page-aligned **bump** allocator over
+bytes. The allocator of that time was a page-aligned **bump** allocator over
 `shm_region(1).length`, handing out non-overlapping byte offsets relative to the
 region window base — the SAME frame `map_blob(res, O)` uses, so a blob mapped at
 offset `O` is guest-reached at `O`. `hostmem_map_probe` allocates an offset,
@@ -1188,13 +1188,17 @@ libthyla-rs — V-2 built the syscall but left the wrapper to V-3.
 
 V-3b-1b's guest-map was a one-shot probe. V-3b-1c-1 makes it a reusable ENGINE —
 the substrate the client-claimable Model B ring (V-3b-1c-2) and the venus-stream
-forward (V-3b-2) build on. `HostmemAllocator` is hoisted into a persistent
-`Gpu.hostmem: Option<HostmemAllocator>` (sized once from `shm_region(1)`) and gains
-a **first-fit free-list**: `drop_host3d_ring` reclaims a retired ring's offset, so
-a persistent daemon minting/retiring rings across client sessions does not exhaust
-the 256 MiB region (bump-only would). No coalescing at v1.0 — ring blobs are
-uniform-ish (page-rounded, `<= WARP_RING_MAX`), so same-size frees exact-match
-without splitting and the list stays flat.
+forward (V-3b-2) build on. The window's offsets come from a persistent
+`Gpu.hostmem: Option<Extents>` (sized once from `shm_region(1)`; lictor's
+`extents.rs`), **first fit over a sorted list of free extents**: `drop_host3d_ring`
+gives a retired ring's offset back, and a freed extent joins its neighbours, so a
+persistent daemon that mints and retires rings and device memory of every size ends
+with one free extent again. The list's room for a free is taken at the mint, so a
+free never needs memory; an extent that is free already is refused.
+
+The engine is Lictor's since the device moved there ([[sub-lictor]]); what follows
+describes it at its source. The compositor holds a `HostObject`, a resource id and a
+size (`proxy/hostmem.rs`), and its `mint_host3d_ring` returns one already cleared.
 
 The lifecycle is a reusable pair. `mint_host3d_ring(res, ctx, len) -> HostRing`
 composes alloc-offset → `create_host3d_blob` (under a venus ctx) → `map_blob` →
@@ -1265,7 +1269,18 @@ the slot (and a vindicated slot's parked backings). A slot is minted again only
 once no destroy of it is owed, the venus one included, and `wctx_mint` never
 reissues a pub a slot still carries (live, condemned or owing a destroy;
 `warp_ctx_slot_pub`, `warp_ids::next_ctx_pub`), because Lictor's
-released-stream record names the pub. The warp ctl reports the gauges
+released-stream record names the pub.
+
+An earlier compositor may have left objects in use (vote M108; [[sub-lictor]]).
+`Comp::new` reads where to start from the proxy (`Gpu::first`): the resource and
+public context sequences start past the leftovers (`warp_ids::seq_base`), and every
+fixed device-context id (a slot's, its venus one, `COMPOSITOR_CTX`, the probes') is an
+offset from `Comp::ctx_base`, the next multiple of `CTX_BAND` (0x1000), so an offset
+reads the same in every id. With nothing left all three are the usual ones and nothing
+is said. Host tests: `a_compositor_with_nothing_left_behind_starts_where_the_first_one_does`,
+`every_id_a_compositor_uses_lies_past_what_an_earlier_one_left`.
+
+The warp ctl reports the gauges
 `ctx-owed`, `venus-owed` and `slots-condemned`, and the monotone `gpu-stalls`,
 `owed-incurred` (each debt once), `owed-ran` and `destroy-failed`, which a
 recovery inside one serve pass cannot hide, and Lictor's owed frees as
@@ -1279,16 +1294,23 @@ it parks until the free is paid, except for one window after the device was too
 slow to answer the repeat of a free that ctx holds), so the uncharge there is
 honest within that delay, however busy the ctx is kept; the readback leg's
 TAKEN, BUSY, APART and LIFT arms witness it. The test-mode
-`warp-defer-frees on|off` has the broker pass over the owed frees the caller's
-own GL device ctx can reach (the broker bounds the arms), which the BUSY, APART
-and LIFT arms use. The test-mode bo ctl verb `stall-repay` aims one stall shot at
+`warp-defer-frees on|off` has the broker pass over the owed frees and retires that
+the device ctx the caller's streams go to can reach (the broker bounds the arms),
+which the BUSY, APART and LIFT arms and `ring-xproc`'s second owed retire use. The test-mode bo ctl verb `stall-repay` aims one stall shot at
 the broker's next repeat of that BO's free, should it be owed (the broker bounds
 the shots, twelve a boot, each gone in two seconds), which the YIELD, APART and
-LIFT arms use. The test-mode `warp-stall-create`, `warp-stall-destroy` and
-`warp-stall-free` verbs arm one stall shot at the caller's own next create
-(of its GL ctx; the venus create is not aimed), its own ctx's destroy, or the
-free of the next BO it destroys (`TEST_STALL_SHOTS` per boot, one connection
-at a time), which the readback leg's CREATE, DESTROY, FREE, YIELD and APART arms use. The
+LIFT arms use. The test-mode `warp-stall-create`, `warp-stall-destroy`,
+`warp-stall-free`, `warp-stall-mint` and `warp-stall-release` verbs arm one stall shot at
+the caller's own next create (of its GL ctx; the venus create is not aimed), its own
+ctx's destroy, the free of the next BO it destroys, the device create of the next BO it
+builds, or the detach of the next import it withdraws
+(`TEST_STALL_SHOTS` per boot, one connection at a time), which the readback leg's CREATE,
+DESTROY, FREE, MINT, LINK, AGAIN, YIELD and APART arms use. A resource create that a stall failed is the
+broker's to free, not tapestryd's; an attach that a stall failed
+is detached by tapestryd, and a detach whose answer was lost is the broker's to
+make up once the resource is freed ([[sub-lictor]]). Until then the broker holds the pair
+linked and refuses to link it again, so a consent's refused attach is detached and asked
+once more (`link_res`). The
 free is the last command a BO's retire sends, so the proxy sends the shot
 just before it (`Gpu::test_stall_at_next_unref`). A client that mints
 only V-3a guest-blob rings pays no venus ctx. Section 0.6 ratifies one venus ctx
@@ -1312,14 +1334,13 @@ install `WarpRing { dma_fd: -1, host3d: Some(hr), .. }`. A venus-ctx or engine
 failure fails the mint CLEAN (the engine unwinds its own partial state; a venus
 ctx created-then-mint-fails is cleaned at `wctx_finish`).
 
-**Teardown routes to the engine.** `WarpRing` gains `host3d: Option<HostRing>`;
-`wring_teardown` moves the non-`Copy` token into `drop_host3d_ring` and `return`s
+**Teardown routes to the engine.** `WarpRing` gains `host3d: Option<HostObject>`;
+`wring_teardown` moves the non-`Copy` token into `retire_host3d_ring` and `return`s
 BEFORE the guest-blob `res_unref` / `dma_fd` path, so a host3d ring's resource is
 unref'd exactly once (by the engine) — the type system forbids a second drop, and
-the early `return` forbids a double-unref. `dma_fd: -1` is safe at every reader:
-`wring_weft_ensure` returns `None` for it (host3d weft-share is 1c-2b's
-`WEFT_BIND_HOSTMEM`, not the guest-blob `t_weft_share`), and the guest-blob detach
-is past the early `return`. `wring_teardown` is the SOLE ring-free path
+the early `return` forbids a double-unref. `dma_fd: -1` and `va: 0` are safe at every
+reader: `wring_weft_ensure` asks the broker for a host3d ring's share, `wring_kick`
+refuses one, and the guest-blob detach is past the early `return`. `wring_teardown` is the SOLE ring-free path
 (`wctx_finish`'s loop), so no free bypasses the host3d arm.
 
 **The kick fail-closed guard** — the self-audit catch. Because the flavor is
@@ -1336,12 +1357,12 @@ at V-3b-2. (The `map` path already fails cleanly via `wring_weft_ensure`; the
 **The boot self-test** (`warp_host3d_selftest`, called from `serve()` before
 READY, self-skipping like the gpu probes) mints a warp ctx under a synthetic conn
 (`u64::MAX` — unreachable by the `wrapping_add(1)`-from-0 conn counter, and torn
-down before the accept loop), mints a host3d ring, round-trips a sentinel at the
-ring VA, and finishes the ctx — exercising the venus-ctx create/destroy, the ring
+down before the accept loop), mints a host3d ring, writes a sentinel through one
+mapping and reads it through the next, and finishes the ctx — exercising the venus-ctx create/destroy, the ring
 install, and `wring_teardown`'s host3d arm end to end with NO client. One line:
 `warp host3d-ring venus-ctx=<id> MAPPED+ROUNDTRIP teardown OK` (only on a
 successful round-trip; a mismatch → `FAIL`, a 2D/no-blob/no-venus device →
-`skipped`; 1c-2b inserts a `refcount=1` field before `teardown OK`, below). It asserts the SERVER WIRING, not host distinctness — 1c-1's
+`skipped`; 1c-2b inserts a `refcount=` field before `teardown OK`, below). It asserts the SERVER WIRING, not host distinctness — 1c-1's
 `hostmem_ring_probe` already proves the physical host-backing. The `venus-verdict`
 gate gains a server-path leg (the `venus-ctx=` line present on the test boot,
 absent + a `skipped` line on the 2D control); `test-venus-verdict.sh` proves the
@@ -1369,8 +1390,9 @@ an observation.
 1c-2a left two things dead: a client could `ring/new` a host3d ring but not
 **claim** it (the weft-share fell through), and its teardown lifetime was unsolved.
 1c-2b closes both. The claim is the kernel's [[sub-kernel-weft]] F1 arm
-(`WEFT_BIND_HOSTMEM`); `wring_weft_ensure` now `t_weft_share`s the host3d ring's
-hostmem burrow instead of returning `None`, so a peer Proc can map the ring's GPA.
+(`WEFT_BIND_HOSTMEM`); `wring_weft_ensure` has the broker share the host3d ring's
+hostmem burrow (`Gpu::share_host3d_ring`; `wmem_weft_ensure` likewise for a
+device-memory blob), so a peer Proc can map the ring's GPA.
 
 The hard half is the retire, and the problem is structural: a host3d ring's host
 bytes are a QEMU subregion tapestryd owns, which lives **outside** the kernel's
@@ -1400,7 +1422,7 @@ ring.
 **Two audit rounds, both dirty, both on the reap predicate — the surface's whole
 difficulty is that predicate.** Round-1: the reap first keyed on `mapping_count==1`
 alone, which misses a client that has **claimed** but not yet mapped —
-`weft_share_claim` transfers the registration pin (a *handle* ref) before
+the kernel's claim transfers the registration pin (a *handle* ref) before
 `burrow_share_into` bumps `mapping_count` in the same `SYS_WEFT_MAP`, so a
 mapping-only read frees the offset under a pending map (a cross-client alias). The
 citation named `image.c`'s gate but dropped its handle half — *the* half that
@@ -1415,10 +1437,12 @@ the parked list strictly shrinks; a mint under pressure loops reap+alloc while a
 pass reclaims), and a crashed client's ring is reclaimed at the next mint because
 Proc death drops the mapping.
 
-GL-verified on thyla-pi KVM/V3D: the self-test line now reads `warp host3d-ring
-venus-ctx=<id> MAPPED+ROUNDTRIP refcount=1 teardown OK` — the `refcount=1` is
-`burrow_total_refs` observed at runtime, `teardown OK` is `retire_host3d_ring`
-taking its `==1 → drop` path. The client-claim cross-Proc reproduction
+The self-test line reads `warp host3d-ring venus-ctx=<id> MAPPED+ROUNDTRIP refcount=3
+teardown OK`. The `refcount=3` is `burrow_total_refs` observed while the self-test has
+the ring mapped: Lictor's mapping, the self-test's, and the pin the self-test's file
+holds. A fourth would be a mapping that outlived its file. `teardown OK` is the retire
+taking its `==1 → drop` path in Lictor, seen from here as `hostmem_park_count`
+standing still. The client-claim cross-Proc reproduction
 (`warp-prove ring-host3d`) is a tracked follow-on; the SUBMIT_CMD forward is
 V-3b-2.
 
@@ -1435,7 +1459,8 @@ page budget does not bound it), 8 connections, 32 fids, a 128-entry
 per-surface event queue, 64 rects per present.
 
 The 8 connections are one pool over both roots (`MAX_CONNS`), of which at most
-4 are warp (`MAX_WARP_CONNS`). A connect at a full pool is accepted and closed
+4 are warp (`MAX_WARP_CONNS`). Each login's `/dev/tapestry` mount ([[sub-newns]])
+holds one until the last process with its namespace ends. A connect at a full pool is accepted and closed
 at once, so the client sees EOF instead of waiting on the kernel's handshake
 deadline; a warp connect at a spent warp budget waits, because that listener is
 not polled. Both are said on the console in every build, each at powers of two
@@ -1850,8 +1875,14 @@ lose its transport (`Client::test_sever`, which keeps the descriptor open, so th
 broker sees no hang-up and sends no news) and make one call over it, so the
 client latches through its own transport-error path. tapestryd says
 `test-gpu-sever armed`, and its global ctl lists the lever until it fires
-(`tools/interactive/ls-gpu-sever.exp`: the loop's exit line, with no seat or news
-failure before it, then the ctl no longer answering). The battery and its expect
+(`tools/interactive/ls-gpu-sever.exp`, and `ls-gpu-set-aside.exp`, which needs two
+deaths of one boot: the loop's exit line, with no seat or news
+failure before it, then the ctl no longer answering). `thylacine.test-episode-death`
+arms nothing in the broker either: at the first reading of the boot's first seat
+generation as exclusive, tapestryd waits 1.5 s and ends its whole process. It says
+nothing, before or as it dies: an episode freezes the console for every process but
+the attached one, so a line would hold the dying compositor until the episode ended
+(`tools/interactive/ls-graphical-sak-client-death.exp`). The battery and its expect
 scenario (`usr/tapestry-battery/src`, `tools/interactive/ls-gfx-panes.exp`)
 are UNOWNED -- their reference lives in `docs/reference/139-tapestryd.md`
 (the gate paragraph); the coverage sweep is
@@ -1905,6 +1936,29 @@ every gate: the staging arm depended on a virglrenderer capset bit nothing in
 this tree measures, and the MSAA arm refused every multisampled BGRA target
 above 32x32 outright. A gate proves what the system DOES; an over-refusal
 shows up only as something a client can no longer do.
+
+## The trial context: where a buffer is first named (`on_trial`)
+
+The device answers every resource create with OK, including one the renderer refused and
+one it found no memory for, so a buffer that was built may name no resource, or one
+without storage. A command that names such a buffer ends the context it runs in. In the
+compositor's own context that is every client's GPU composition, for the compositor's
+life. So a surface's slot and a consented buffer are first named in `TRIAL_CTX`: linked
+there, copied from into the texture sentinel, and unlinked. A new screen makes its round
+trip there. `COMPOSITOR_CTX` links each only when the pixels came back. A look that failed
+ends the trial context at most. `trial_ready` destroys that context, makes it again and
+has it copy the compositor's own mark, because the device's OK does not say that a context
+was made; then `on_trial` asks the resource once more, and only a second failure is a
+refusal. A buffer refused so is passed over from then on (`WarpBo.comp_refused`), because
+a `create3d` is once per buffer.
+
+The link in `COMPOSITOR_CTX` is not witnessed itself; the device's OK stands for it, and
+the health verify catches a context that ended. The shape rule (`WarpBo.composable`)
+stays, because it is about what the blit was measured for and not about what exists. The
+census counts refusals as `trials-refused`, and the readback leg's SHAPE arm builds four
+buffers the renderer refuses, has each meet the trial, consents to one again, and then
+imports a sound one.
+GPU-DESIGN 4.5.10b.
 
 ## `import_skip_said` -- the one-shot half of the import rate limit
 
@@ -2104,14 +2158,21 @@ side (docs/reference/150/151); the tapestryd half is the reservation + the menu
 authority checks' `Session(p)` arms admitting the declared session.
 
 **The reap.** `reap_session_empties(principal)` closes a departed session's
-empty scaffolding when the principal's LAST live conn is gone. `retire_conn`
+empty scaffolding when the principal's last live conn that has acted is gone:
+one that has created a surface or landed a layout or pane write (`Conn.acted`,
+asked through `holds_layout_of`). A login's `/dev/tapestry` mount is a conn of its
+user until logout and usually only reads, so counting it would put the reap off
+until then (vote M104). A program that has connected but created nothing does not
+count either: if the restore tool gives up on it and exits, its leaf closes, its
+claim goes unmatched and its surface takes the focus placement, as one that
+connects after the tool exits always has. `retire_conn`
 (at teardown) already closed the dying conn's OCCUPIED leaves (`retire` closes
 each retired surface's hosting leaf), so the reap only touches leftover empty
 leaves stamped with that principal -- never another principal's tiles, never
 the environment's (owner 0). The root never leaves; a reaped root-leaf is
 handed back to the environment. Main's TWO conn-removal sites do the last-conn
 check: `conns.remove(i)` first (so `conns` holds only the survivors), then
-`conns.iter().all(|o| o.peer_principal() != gone)` -> reap. The guard rejects
+`!conns.iter().any(|o| o.holds_layout_of(gone))` -> reap. The guard rejects
 the sentinels, so a system/renderer/unknown death no-ops.
 
 REGRESSION-SAFE by construction: a single-process user is unchanged (stripes
@@ -2484,8 +2545,7 @@ against the compositor's accept set (stage 0: B8G8R8A8 only), and registers a
 AMENDED by measurement at W-3c-1 round 2: virglrenderer REFUSES
 `USE_SHAREABLE` on a HOST3D blob, so the mint is `USE_MAPPABLE` and the
 guest-invisibility comes from the server NEVER MAPPING it, not from a share
-flag. `set_scanout_blob` (gpu.rs, the verdict wrapper over the W-3a raw-resp
-probe fn -- one wire implementation, the #230 by-meaning rule) binds it.
+flag. `set_scanout_blob` (gpu.rs) binds it.
 
 **The class is defined as much by what it LACKS.** No guest mapping, hence no
 weft share, no hostmem offset, no reclaim park, no #847 dual count. Its I-7
@@ -2585,7 +2645,10 @@ vs VK verdict: GL 44.8 / VK-linear 47.6 / VK-blit 51.3 fps).
   carries `conn=selftest` for the u64::MAX self-test conn.
 - **The hostmem budget split.** `ctx_guest_backing` / `ctx_hostmem_backing`
   are separate axes (the round-7 F4 correction: hostmem has its own
-  `WARP_CTX_HOSTMEM_MAX` bound, not the guest cap).
+  `WARP_CTX_HOSTMEM_MAX` bound, not the guest cap). `ctx_hostmem_room` answers for a
+  mint, and refuses every one while the context's fence is poisoned: what it destroys
+  then stays in the window and in Lictor's ledger until the poison clears, and is
+  charged here no more.
 
 ## The menu -- the one ephemeral surface the compositor grabs and tears down (2026-09-02, H-3c THE GATE + its audit close)
 
@@ -3632,7 +3695,10 @@ one-variable control):
   `splitFocused` replaces the whole pane the same way. The stack's own mode
   joins it. The OTHER stack-like mode has no target (`None`). The walk climbs
   while the parent is stack-like, so even a pre-rule tree splits beside its
-  outermost stack.
+  outermost stack. The pane verb takes all four modes (`split <id>
+  h|v|stacked|tabbed`, vote M111; `Mode::of_split_arg`) and answers `E_INVAL`
+  where there is no target; the last two are how a restore grows a stack at a
+  size where its tiles' row does not fit.
 - **`host_for`** joins a stacked tile's stack (`stack_parent_mode`) before it
   considers an aspect split, and refuses the host like a full pane table when
   the join does not fit the minima.
@@ -4111,8 +4177,19 @@ and share: `keep_as_fresh` resets `role`, `focusable` and `backgrounded`
 `focusable` and the stale tag (round 5, F2). The seat's last tile of all still closes outright, and the
 session ends. The chord move passes `keep_place` from the same
 `rest_unusable`, and `move_focused_to_workspace` refuses a backgrounded leaf.
-The reconcile's re-home falls back to the first leaf of the active root that
-is not backgrounded (`first_unbackgrounded_leaf`).
+The move hands the focus on as a close does: to the tile the container it left
+opens next, so a stack's own tile and never one the stack keeps closed. The
+reconcile's re-home falls back to the first leaf of the active root that is not
+backgrounded. Both ask `first_unbackgrounded_leaf`, which takes each container's
+open child first.
+
+Every change of the focus now goes through one function, `set_focus`, which opens each
+container above the tile on it. Two more ways to a closed tile ended with that: a
+workspace entered at the tile that was moved there, and then stacked (Super+S), opened
+on the other tile; and a `split` of a tile its tab keeps closed left the tab as it was.
+A tile pulled out of a stack from before the open one also moved what the stack was
+open on. A host test runs random verbs under both profiles and asks, after each,
+whether every container above the focused tile is open on it.
 
 Super+N under a session on a fresh pane asks (`ask_fresh`): the mark clears
 and nothing splits. No geometry changed, so the compositor fans the

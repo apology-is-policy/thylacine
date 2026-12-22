@@ -1,0 +1,323 @@
+#!/usr/bin/expect -f
+# ls-halcyon-session-rebuild -- a restarted compositor gets the whole layout back.
+#
+# docs/COMPOSITOR-SUPERVISION.md section 10 (vote M99). ls-halcyon-session-restart shows a
+# session outliving its compositor with a few tiles on one workspace. This one asks for the
+# layout itself, at the size where a session's hidden pixels no longer fit one program's
+# budget: a full-screen tile maps 3 x 1920 x 1080 x 4 bytes, and five of them pass 128 MiB.
+#
+# ls-halcyon-session-rebuild-small is this scenario at 1280x800, where six tiles side by
+# side do not fit: a stack grown as a row comes back there as separate panes.
+#
+# Needs, in one boot at 1920x1080:
+#   before:  workspace 1, two tiles side by side in weights 1 and 3; workspace 2, six
+#            terminals stacked over the whole display. `halcyon layout save` writes each.
+#   restart: the compositor dies with workspace 2 shown. Every pane is grown again where it
+#            was, all eight terminals bind again, and none waits for a pane.
+#   after:   workspace 2 saves to the same bytes as before; each of the six stacked
+#            terminals is shown in turn, gets its pixels, and runs a command. Workspace 1
+#            saves the session's own tiles alike, order and weights, and the terminal that
+#            had the focus has it. The console's pane is there too (`env`): it is not the
+#            session's, and takes its place again when the console re-attaches.
+#   anew:    a third terminal is opened on workspace 1 and the first is sent to workspace 2,
+#            which nobody visits, so no copy of a layout names it. A second restart places it
+#            like a new window, on the workspace shown, and the focus stays with the third.
+#            All three tiles are on workspace 1 then, and nothing went to another.
+#
+# THYLACINE_TEST_GPU_SEVER=1 arms the lever ls-gpu-sever describes: the create of a 61x53
+# surface loses the compositor's transport, and its loop then ends.
+#
+# Image: THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_TEST_GPU_SEVER) 1
+if {![info exists rebuild_res]} { set rebuild_res 1920x1080 }
+set ::env(THYLACINE_GPU_RES) $rebuild_res
+set ::env(THYLACINE_SCALE) 100
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+set bake "THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+# ut joins a variable to the text after it only through ^ (UTOPIA-SHELL-DESIGN 6.7).
+proc saved {name} { return "\$home^/lib/halcyon/layouts/$name" }
+
+proc type {text} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp $text} e]} { lc_fail $e }
+}
+proc key {chord} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k $chord} e]} { lc_fail $e }
+}
+# The bar's line for a command that has ended: `want` is Ok or Err.
+proc bar_ended {want what} {
+    set status [expr {$want eq "Ok" ? "0" : "\[1-9\]\[0-9\]*"}]
+    lc_within 30 {
+        -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*condition $want \[^\\r\\n\]*exit $status \[^\\r\\n\]*running false" {}
+        -re {snare:|EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail $what }
+        eof { lc_fail "EOF: $what" }
+    }
+}
+# A shell just opened. The bar says a line only when its condition, its panes or its
+# workspaces change, which a shell in an empty pane need not do, so the shell answers for
+# itself once it is up: a failure, then a success, which leaves the bar on Ok for the next.
+proc new_shell {what} {
+    set up {}
+    while {[llength $up] < 2} {
+        lc_within 30 {
+            -re {halcyond: session tile leaf=\d+ (spawned pid|refused)[^\r\n]*[\r\n]|tapestryd: chord new-tile refused[^\r\n]*[\r\n]|ut: beacon rich \(transcript zones armed\)|EXTINCTION:} {
+                set m [string trim $expect_out(0,string)]
+                if {[string match "*EXTINCTION:*" $m]} { lc_extinction_fail $what }
+                if {[string match "*refused*" $m]} { lc_fail "$what: $m" }
+                set k [expr {[string match "*spawned*" $m] ? "spawned" : "shell"}]
+                if {$k ni $up} { lappend up $k }
+            }
+            timeout { lc_fail "$what: no shell came up (saw: $up)" }
+            eof { lc_fail "EOF: $what" }
+        }
+    }
+    after 1000
+    type "false\n"
+    bar_ended Err "$what does not take the focus and run a command"
+    type "true\n"
+    bar_ended Ok "$what runs one command and not the next"
+}
+# The focused terminal saves the workspace shown; `compare` succeeds if the save equals the
+# one from before.
+proc same_layout {n compare} {
+    global repo qmp
+    type "false\n"
+    bar_ended Err "workspace $n: its terminal runs no command after the restart"
+    type "halcyon layout save after$n; $compare\n"
+    # The bar stays on the failure above unless the two are the same.
+    set same 0
+    lc_within 30 {
+        -re {halcyond: status bar \d+ painted [^\r\n]*condition Ok [^\r\n]*exit 0 [^\r\n]*running false} { set same 1 }
+        -re {snare:|EXTINCTION:} { lc_extinction_fail "workspace $n: comparing its layout" }
+        timeout {}
+        eof { lc_fail "EOF: comparing workspace $n's layout" }
+    }
+    if {$same} { return }
+    type "cat [saved before$n] [saved after$n]\n"
+    after 1500
+    set out $repo/build/session-rebuild-workspace-$n.png
+    catch {exec $repo/tools/screendump.sh -s $qmp $out}
+    lc_fail "workspace $n came back with another layout (both saves are on screen in $out)"
+}
+
+# The command that succeeds if the workspace shown has `n` tiles of the session's: the
+# console's pane, `env` in a save, is not one.
+proc has_tiles {name n} {
+    return "halcyon layout save $name; grep leaf [saved $name] > /tmp/all; grep -v env /tmp/all > /tmp/own; grep -c leaf /tmp/own > /tmp/n; grep $n /tmp/n"
+}
+
+lc_boot
+set timeout $lc_boot_timeout
+expect {
+    -ex "Thylacine login: " {}
+    -re {EXTINCTION:} { lc_extinction_fail "boot" }
+    timeout { lc_fail "no login prompt" }
+    eof { lc_fail "EOF before the login prompt" }
+}
+lc_raw_send "michael\r" "login user"
+lc_within 30 {
+    -ex "password: " {}
+    timeout { lc_fail "no password prompt" }
+    eof { lc_fail "EOF before the password prompt" }
+}
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+lc_within 60 {
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" {
+        # A lever the image lacks is a SKIP, never a FAIL.
+        puts "\nLS-CI SKIP: console (ut) login -- this scenario drives a session. Bake with: $bake"
+        lc_quit
+        exit 77
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "login" }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at the session's start" }
+}
+lc_within 60 {
+    -re {halcyond: theme [^\r\n]*inherited\); profile (instrument|legacy) } {
+        if {$expect_out(1,string) ne "instrument"} {
+            puts "\nLS-CI SKIP: legacy status bar -- this scenario reads exit statuses from the\
+ Instrument bar's log line. Bake with: $bake"
+            lc_quit
+            exit 77
+        }
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "the session's start" }
+    timeout { lc_fail "the session did not report its profile" }
+    eof { lc_fail "EOF before the session's profile" }
+}
+# Ready: the shell and the tour are up and idle, and both terminals are bound, in either
+# order. The pane opened last is the shell's or the tour's; either can take the weight.
+set ready {}
+set leaf ""
+while {[llength $ready] < 2 || $leaf eq ""} {
+    lc_within 60 {
+        -re {halcyond: session tile leaf=([0-9]+) spawned|halcyond: status bar [^\r\n]*running false panes 2|halcyond: service-owner terminal bindings=2[\r\n]|EXTINCTION:} {
+            set m $expect_out(0,string)
+            if {[string match "*EXTINCTION:*" $m]} { lc_extinction_fail "the session" }
+            if {![regexp {leaf=([0-9]+)} $m -> leaf]} {
+                set k [expr {[string match "*bindings=*" $m] ? "bound" : "idle"}]
+                if {$k ni $ready} { lappend ready $k }
+            }
+        }
+        timeout { lc_fail "the session's two tiles did not come up bound and idle (saw: $ready)" }
+        eof { lc_fail "EOF before the session was ready" }
+    }
+}
+
+type "false\n"
+bar_ended Err "the bar did not report a failing command (`false`): nothing below could be read"
+type "mark=the-shell; echo 'weight $leaf 3' > /dev/tapestry/layout; halcyon layout save before1; grep 'w=3' [saved before1]\n"
+bar_ended Ok "workspace 1 did not take the weight, or did not save"
+lc_step "workspace 1: two tiles in weights 1 and 3, saved"
+
+key "meta_l+2"
+lc_within 30 {
+    -re {halcyond: status bar [^\r\n]*workspaces 1,2 active0 1} {}
+    -re {EXTINCTION:} { lc_extinction_fail "Super+2" }
+    timeout { lc_fail "Super+2 did not show workspace 2" }
+    eof { lc_fail "EOF at Super+2" }
+}
+for {set i 1} {$i <= 6} {incr i} {
+    key "meta_l+n"
+    new_shell "terminal $i of workspace 2's stack"
+}
+type "halcyon layout save before2; grep 'stacked n=6' [saved before2]\n"
+bar_ended Ok "workspace 2 is not one stack of six, or did not save"
+lc_step "workspace 2: six terminals stacked over $rebuild_res, saved"
+
+type "echo 'create 61 53' > /dev/tapestry/surface/new\n"
+set want {severed session asked bound mounted bar}
+set seen {}
+while {[llength $seen] < [llength $want]} {
+    lc_within 60 {
+        -re {test-gpu-sever: the transport [^\r\n]*[\r\n]|warden: compositor gave up[^\r\n]*[\r\n]|halcyond: (workspace [0-9]+ not rebuilt|workspace [0-9]+ rebuild stopped|tile [0-9]+ (waits for a pane|moved to workspace|killed|resize refused|storage refused)|[^\r\n]*placed anew|terminal [0-9]+ did not bind afresh|seat lane not rejoined|/dev/tapestry not mounted|the compositor did not come back|session logout)[^\r\n]*[\r\n]|halcyond: session re-attached \([0-9]+ tile\(s\), [0-9]+ waiting for a pane\)|halcyond: [0-9]+ terminals to bind afresh|halcyond: service-owner terminal bindings=[0-9]+[\r\n]|halcyond: /dev/tapestry mounted again|halcyond: status bar [^\r\n]*running (true|false) panes [0-9]+ workspaces [0-9,]+ active0 [0-9]|snare:|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            set k ""
+            switch -glob -- $m {
+                "*EXTINCTION:*" - "snare:*"     { lc_extinction_fail "the compositor's restart" }
+                "*and the gpu client latched*"  { set k severed }
+                "*re-attached (8 tile(s), 0 w*" { set k session }
+                "*: 8 terminals to bind*"       { set k asked }
+                "*bindings=8"                   { if {"asked" in $seen} { set k bound } }
+                "*bindings=*"                   { }
+                "*tapestry mounted again"       { set k mounted }
+                "*status bar *"                 {
+                    if {"session" in $seen && [string match "*workspaces 1,2 active0 1" $m]} { set k bar }
+                }
+                default                         { lc_fail "the layout was not rebuilt whole (seen so far: $seen): $m" }
+            }
+            if {$k ne "" && $k ni $seen} {
+                lappend seen $k
+                lc_step "restart: [expr {$k eq "bar" ? "the bar shows workspace 2 of 1,2" : $m}]"
+            }
+        }
+        timeout { lc_fail "the restart stopped short: saw {$seen} of {$want} (60s without another line)" }
+        eof { lc_fail "unexpected EOF during the restart" }
+    }
+}
+# The pane that severed it had a command that failed or not, by its race with the death: the
+# comparison starts with a failure either way. A bar already on Err would say nothing new.
+type "true\n"
+after 500
+same_layout 2 "cmp [saved before2] [saved after2]"
+lc_step "workspace 2 saves to the same bytes: six terminals stacked, the same one on top"
+
+# The one on top first, then each of the others as it is shown: `resident` is its pixels.
+set shown {}
+for {set i 1} {$i <= 6} {incr i} {
+    if {$i > 1} {
+        key "meta_l+tab"
+        lc_within 30 {
+            -re {halcyond: tile ([0-9]+) pixels resident} { lappend shown $expect_out(1,string) }
+            -re {halcyond: tile [0-9]+ (storage|resize) refused[^\r\n]*[\r\n]} { lc_fail "stacked terminal $i: [string trim $expect_out(0,string)]" }
+            -re {EXTINCTION:} { lc_extinction_fail "stacked terminal $i" }
+            timeout { lc_fail "stacked terminal $i got no pixels when it was shown" }
+            eof { lc_fail "EOF at stacked terminal $i" }
+        }
+        type "false\n"
+        bar_ended Err "stacked terminal $i (pane [lindex $shown end]) does not run after the restart"
+    }
+}
+if {[llength [lsort -unique $shown]] != 5} { lc_fail "Super+Tab went round {$shown}, not five other terminals" }
+lc_step "each of the six stacked terminals is shown with its pixels and runs a command"
+
+key "meta_l+1"
+lc_within 30 {
+    -re {halcyond: status bar [^\r\n]*workspaces 1,2 active0 0} {}
+    -re {EXTINCTION:} { lc_extinction_fail "Super+1" }
+    timeout { lc_fail "Super+1 did not show workspace 1" }
+    eof { lc_fail "EOF at Super+1" }
+}
+set own {}
+foreach s {before1 after1} { lappend own "grep leaf [saved $s] > /tmp/all; grep -v env /tmp/all > /tmp/$s" }
+same_layout 1 "[join $own {; }]; cmp /tmp/before1 /tmp/after1"
+type "false\n"
+bar_ended Err "workspace 1: its terminal stopped running commands"
+type "echo \$mark > /tmp/mark; grep the-shell /tmp/mark\n"
+bar_ended Ok "workspace 1: the focus is not on the terminal that had it"
+lc_step "workspace 1: the same two tiles in order and weight, the same terminal focused"
+
+# The third terminal joins the first one's stack. It is the one that stays, and that asks for
+# the second restart: `/dev/tapestry` reaches the compositor only in a terminal opened since
+# the first.
+key "meta_l+n"
+new_shell "a third terminal on workspace 1"
+type "mark2=it-stays\n"
+key "meta_l+tab"
+after 1000
+type "false\n"
+bar_ended Err "no terminal has the focus after Super+Tab"
+type "echo \$mark > /tmp/mark; grep the-shell /tmp/mark\n"
+bar_ended Ok "Super+Tab did not reach the first terminal"
+key "meta_l+shift+2"
+after 1500
+type "false\n"
+bar_ended Err "no terminal of workspace 1 has the focus after Super+Shift+2"
+type "echo \$mark2 > /tmp/mark2; grep it-stays /tmp/mark2\n"
+bar_ended Ok "Super+Shift+2 did not send the first terminal away: the focus is not on the third one"
+type "false\n"
+bar_ended Err "the third terminal stopped running commands after Super+Shift+2"
+type "[has_tiles two 2]\n"
+bar_ended Ok "workspace 1 is not back to two tiles after Super+Shift+2"
+type "echo 'create 61 53' > /dev/tapestry/surface/new\n"
+set want {severed session mounted bound}
+set seen {}
+while {[llength $seen] < [llength $want]} {
+    lc_within 60 {
+        -re {test-gpu-sever: the transport [^\r\n]*[\r\n]|warden: compositor gave up[^\r\n]*[\r\n]|halcyond: (workspace [0-9]+ not rebuilt|workspace [0-9]+ rebuild stopped|tile [0-9]+ (waits for a pane|moved to workspace|killed|resize refused|storage refused)|[^\r\n]*placed anew|terminal [0-9]+ did not bind afresh|the compositor did not come back|session logout)[^\r\n]*[\r\n]|halcyond: session re-attached \([0-9]+ tile\(s\), [0-9]+ waiting for a pane\)|halcyond: [0-9]+ terminals to bind afresh|halcyond: service-owner terminal bindings=[0-9]+[\r\n]|halcyond: /dev/tapestry mounted again|snare:|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            set k ""
+            switch -glob -- $m {
+                "*EXTINCTION:*" - "snare:*"     { lc_extinction_fail "the second restart" }
+                "*and the gpu client latched*"  { set k severed }
+                "*re-attached (9 tile(s), 0 w*" { set k session }
+                "*: 9 terminals to bind*"       { set asked 1 }
+                "*bindings=9"                   { if {[info exists asked]} { set k bound } }
+                "*bindings=*"                   { }
+                "*tapestry mounted again"       { set k mounted }
+                default                         { lc_fail "the second restart went wrong (seen so far: $seen): $m" }
+            }
+            if {$k ne "" && $k ni $seen} { lappend seen $k }
+        }
+        timeout { lc_fail "the second restart stopped short: saw {$seen} of {$want} (60s without another line)" }
+        eof { lc_fail "unexpected EOF during the second restart" }
+    }
+}
+after 1500
+type "false\n"
+bar_ended Err "no terminal answers after the second restart"
+type "echo \$mark2 > /tmp/mark3; grep it-stays /tmp/mark3\n"
+bar_ended Ok "the terminal placed anew took the focus from the one that had it"
+type "false\n"
+bar_ended Err "workspace 1: its terminal stopped running commands after the second restart"
+type "[has_tiles three 3]\n"
+bar_ended Ok "the terminal placed anew is not on workspace 1 beside its two tiles"
+lc_step "a terminal no layout named was placed anew on the workspace shown, and the focus stayed"
+lc_pass "session rebuild: a weighted split and a stack of six full-screen terminals came back on two workspaces, every terminal asked runs, and one placed anew left the focus alone"
+lc_quit

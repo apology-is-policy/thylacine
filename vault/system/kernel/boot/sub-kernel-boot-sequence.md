@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-11-20
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -220,7 +220,9 @@ notifications second. Until 2026-11-20 the order was the other way, and a
 secondary armed only at its idle loop's top, so a thread placed on a
 secondary between the two ran there with no tick until it blocked. This is a real narrowing
 of what the suite can observe, taken knowingly, with the multi-boot gate as the
-compensating control.
+compensating control. Placement is UP-like too: with notifications off a woken
+unpinned thread stays on the waking CPU, on a heterogeneous topology as well
+(2026-12-14).
 
 
 ### The boot-complete report carries a kernel-stack witness

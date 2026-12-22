@@ -22,10 +22,17 @@ outcome = struct.pack('<QIIQQQ', 0x6162636465666768, 1, 9, 0x7172737475767778,
 child = struct.pack('<IIIIQ', 1, 32, 0x0c, 0x0d, 0x1112131415161718) + struct.pack('<Q', 0xa1a2a3a4a5a6a7a8)
 limits = struct.pack('<IIIIQ', 1, 56, 0x0e, 0x0f, 0x2122232425262728) + struct.pack('<QQQQ', 0xb1, 0xb2, 0xb3, 0xb4)
 none = struct.pack('<Q', 0xffffffffffffffff)
+# Version 2 of the query: version 1's layout with values of its own, then the fid triple.
+hdr2 = struct.pack('<IIIIQ', 2, 192, 0x1a, 0x1b, 0xc1c2c3c4c5c6c7c8)
+classes2 = b''.join(struct.pack('<QQQ', 0x40 + i, 0x50 + i, 0x60 + i) for i in range(4))
+fids = struct.pack('<QQQ', 0x70, 0x71, 0x72)
+query2 = hdr2 + struct.pack('<QIIQQQQ', 0xd1d2d3d4d5d6d7d8, 1, 2, 0xe1e2e3e4e5e6e7e8,
+                            0xf1f2f3f4f5f6f7f8, 0x0a0b0c0d0e0f0a0b, 0x1a1b1c1d1e1f1a1b) + classes2 + fids
 assert len(query) == 168 and len(outcome) == 40 and len(child) == 32 and len(limits) == 56
-# The explicit pad keeps the records eight-aligned and every byte defined.
-constants = struct.pack('<Q25i4x', 140, 1, -1, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9)
-EXPECTED = constants + query + outcome + child + limits + none
+assert len(query2) == 192
+# Twenty-six ints after the number keep the records eight-aligned with every byte defined.
+constants = struct.pack('<Q26i', 140, 1, -1, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 2)
+EXPECTED = constants + query + outcome + child + limits + none + query2
 
 
 def values(p):
@@ -36,8 +43,8 @@ def values(p):
   {p}ACCOUNT_NORMAL, {p}ACCOUNT_WARNING, {p}ACCOUNT_CRITICAL,
   {p}REASON_ACCOUNT_LIMIT, {p}REASON_RETENTION_LIMIT, {p}REASON_PHYSICAL_PRESSURE,
   {p}REASON_CONTIGUOUS_UNAVAILABLE, {p}REASON_DEVICE_BUDGET, {p}REASON_METADATA_LIMIT,
-  {p}REASON_UNSUPPORTED_LAYOUT, {p}REASON_PERMISSION_DENIED, {p}REASON_STALE_GRANT }},
- 0,
+  {p}REASON_UNSUPPORTED_LAYOUT, {p}REASON_PERMISSION_DENIED, {p}REASON_STALE_GRANT,
+  (int){p}ACCOUNT_QUERY_VERSION2 }},
  {{ .h = {{ .version = 1, .size = 168, .flags = 0x0a, .pad = 0x0b, .incarnation = 0x0102030405060708ull }},
    .generation = 0x1112131415161718ull, .level = 2, .limiting = 3, .headroom = 0x2122232425262728ull,
    .reclaim_target = 0x3132333435363738ull, .retained_after_exit = 0x4142434445464748ull,
@@ -50,7 +57,14 @@ def values(p):
    .created = 0xa1a2a3a4a5a6a7a8ull }},
  {{ .h = {{ .version = 1, .size = 56, .flags = 0x0e, .pad = 0x0f, .incarnation = 0x2122232425262728ull }},
    .limit = {{ 0xb1, 0xb2, 0xb3, 0xb4 }} }},
- {p}ACCOUNT_LIMIT_NONE }}'''
+ {p}ACCOUNT_LIMIT_NONE,
+ {{ .q = {{ .h = {{ .version = 2, .size = 192, .flags = 0x1a, .pad = 0x1b, .incarnation = 0xc1c2c3c4c5c6c7c8ull }},
+          .generation = 0xd1d2d3d4d5d6d7d8ull, .level = 1, .limiting = 2, .headroom = 0xe1e2e3e4e5e6e7e8ull,
+          .reclaim_target = 0xf1f2f3f4f5f6f7f8ull, .retained_after_exit = 0x0a0b0c0d0e0f0a0bull,
+          .awaiting_device = 0x1a1b1c1d1e1f1a1bull,
+          .c = {{ {{.used = 0x40, .reserved = 0x50, .limit = 0x60}}, {{.used = 0x41, .reserved = 0x51, .limit = 0x61}},
+                 {{.used = 0x42, .reserved = 0x52, .limit = 0x62}}, {{.used = 0x43, .reserved = 0x53, .limit = 0x63}} }} }},
+   .fids = {{ .used = 0x70, .reserved = 0x71, .limit = 0x72 }} }} }}'''
 
 
 with tempfile.TemporaryDirectory(prefix='account-abi-') as tmp:
@@ -60,10 +74,10 @@ with tempfile.TemporaryDirectory(prefix='account-abi-') as tmp:
         ('libt', 'usr/lib/libt/include', '#include <thyla/syscall.h>\n#include <thyla/account.h>', 't_', 'T_'),
     ]:
         (tmp / 'fixture.c').write_text(f'''{headers}
-struct fixture {{ unsigned long long sysno; int constants[25]; int pad;
+struct fixture {{ unsigned long long sysno; int constants[26];
   struct {sprefix}account_query query; struct {sprefix}account_outcome outcome;
   struct {sprefix}account_child_rec child; struct {sprefix}account_limits_rec limits;
-  unsigned long long none; }};
+  unsigned long long none; struct {sprefix}account_query2 query2; }};
 __attribute__((used, section(".account_abi"))) const struct fixture fixture = {values(p)};
 ''')
         subprocess.run(cc + ['-std=c11', '-ffreestanding', '-Werror', '-I', str(root / include), '-I',
@@ -84,15 +98,15 @@ fn main() {{
  use std::io::Write;
  let mut o = std::io::stdout();
  o.write_all(&T_SYS_ACCOUNT.to_le_bytes()).unwrap();
- let constants: [i32; 25] = [ACCOUNT_VERSION as i32, ACCOUNT_SELF,
+ let constants: [i32; 26] = [ACCOUNT_VERSION as i32, ACCOUNT_SELF,
   ACCOUNT_QUERY as i32, ACCOUNT_CHILD as i32, ACCOUNT_SET_LIMITS as i32, VOUCHER_CREATE as i32, VOUCHER_CLOSE as i32, ALLOCATE_FUNDED as i32,
   CLASS_ALLOC as i32, CLASS_RETAIN as i32, CLASS_META as i32, CLASS_DEVICE as i32, ACCOUNT_CLASSES as i32,
   ACCOUNT_NORMAL as i32, ACCOUNT_WARNING as i32, ACCOUNT_CRITICAL as i32,
   REASON_ACCOUNT_LIMIT as i32, REASON_RETENTION_LIMIT as i32, REASON_PHYSICAL_PRESSURE as i32,
   REASON_CONTIGUOUS_UNAVAILABLE as i32, REASON_DEVICE_BUDGET as i32, REASON_METADATA_LIMIT as i32,
-  REASON_UNSUPPORTED_LAYOUT as i32, REASON_PERMISSION_DENIED as i32, REASON_STALE_GRANT as i32];
+  REASON_UNSUPPORTED_LAYOUT as i32, REASON_PERMISSION_DENIED as i32, REASON_STALE_GRANT as i32,
+  ACCOUNT_QUERY_VERSION2 as i32];
  for c in constants {{ o.write_all(&c.to_le_bytes()).unwrap(); }}
- o.write_all(&[0u8; 4]).unwrap();
  let c = |i: u64| AccountClass {{ used: 0x10 + i, reserved: 0x20 + i, limit: 0x30 + i }};
  let q = AccountQuery {{
   h: AccountRecHdr {{ version: 1, size: 168, flags: 0x0a, pad: 0x0b, incarnation: 0x0102030405060708 }},
@@ -110,6 +124,15 @@ fn main() {{
  o.write_all(unsafe {{ core::slice::from_raw_parts((&k as *const AccountChildRec).cast::<u8>(), 32) }}).unwrap();
  o.write_all(unsafe {{ core::slice::from_raw_parts((&l as *const AccountLimitsRec).cast::<u8>(), 56) }}).unwrap();
  o.write_all(&ACCOUNT_LIMIT_NONE.to_le_bytes()).unwrap();
+ let c2 = |i: u64| AccountClass {{ used: 0x40 + i, reserved: 0x50 + i, limit: 0x60 + i }};
+ let q2 = AccountQuery2 {{
+  q: AccountQuery {{
+   h: AccountRecHdr {{ version: 2, size: 192, flags: 0x1a, pad: 0x1b, incarnation: 0xc1c2c3c4c5c6c7c8 }},
+   generation: 0xd1d2d3d4d5d6d7d8, level: 1, limiting: 2, headroom: 0xe1e2e3e4e5e6e7e8,
+   reclaim_target: 0xf1f2f3f4f5f6f7f8, retained_after_exit: 0x0a0b0c0d0e0f0a0b, awaiting_device: 0x1a1b1c1d1e1f1a1b,
+   c: [c2(0), c2(1), c2(2), c2(3)] }},
+  fids: AccountClass {{ used: 0x70, reserved: 0x71, limit: 0x72 }} }};
+ o.write_all(unsafe {{ core::slice::from_raw_parts((&q2 as *const AccountQuery2).cast::<u8>(), 192) }}).unwrap();
 }}
 ''')
     subprocess.run(['rustc', '--edition=2021', '-A', 'dead_code', str(tmp / 'fixture.rs'), '-o', str(tmp / 'fixture')],

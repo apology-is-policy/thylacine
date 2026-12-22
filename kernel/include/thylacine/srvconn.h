@@ -545,8 +545,9 @@ long srvconn_client_send(struct SrvConn *cn, const u8 *buf, long n);
 //   n   — the whole frame was written.
 //   0   — no room (the caller fails the op + marks the session dead; no
 //         fragment is ever left on the wire).
-//  -1   — the connection is torn (EOF) or args are bad, or n > the ring (a
-//         framing-layer bug -- a frame can never exceed msize <= ring cap).
+//  -T_E_PIPE — the connection is torn (EOF).
+//  -1   — args are bad, or n > the ring (a framing-layer bug -- a frame can
+//         never exceed msize <= ring cap).
 // Non-blocking. Frame-atomicity vs concurrent senders is the caller's
 // responsibility (the kernel 9P client holds c->lock across the send).
 long srvconn_client_send_frame(struct SrvConn *cn, const u8 *buf, long n);

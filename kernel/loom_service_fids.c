@@ -23,12 +23,16 @@ static bool fid_parent(struct loom_slot_table *t,struct loom_service_node *n,
     struct loom_service_ref ref,struct loom_service_ref scope) {
     return t->slots[ref.slot].kind==LOOM_SERVICE_SCOPE ? fid_same(ref,scope) : fid_same(n->parent,scope);
 }
+// A clunking node no longer owns its number: the session hands the number out
+// again once the Rclunk is read (ARCH 21.12 part 4), which may precede this
+// ledger's commit of that clunk. Until the Tclunk's build the fid is bound in
+// the session, which hands nobody its number.
 static bool fid_duplicate(struct loom_slot_table *t,struct loom_service_node_table *n,
     struct loom_service_ref scope,u32 wire) {
     for(u32 i=0;i<LOOM_SERVICE_SLOT_COUNT;++i) {
         struct loom_service_slot *s=&t->slots[i];struct loom_service_node *p=&n->nodes[i];
         if((s->phase==LSLOT_LIVE || s->phase==LSLOT_RETIRING) &&
-           (p->fid_flags&LFID_BOUND) && p->wire_fid==wire &&
+           (p->fid_flags&LFID_BOUND) && !(p->fid_flags&LFID_CLUNKING) && p->wire_fid==wire &&
            ((s->kind==LOOM_SERVICE_SCOPE && i==scope.slot && s->incarnation==scope.incarnation) ||
             (s->kind==LOOM_SERVICE_FID && fid_same(p->parent,scope))))return true;
     }

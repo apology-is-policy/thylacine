@@ -37,7 +37,9 @@
 // specs/SPEC-TO-CODE.md's "PA stable across handle lifetime" commitment
 // for KObj_DMA.
 
+#include <thylacine/allowance.h>     // hw_create_fault_take_for_test
 #include <thylacine/dma_handle.h>
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
@@ -202,18 +204,24 @@ enum dma_subtype {
 // (KOBJ_DMA_MAX_SIZE general; KOBJ_DMA_WEAVE_MAX_SIZE / KOBJ_DMA_GPU_BO_
 // MAX_SIZE per subtype); the subtype bit is set here ONCE and never written
 // again (create-immutable, like `pa`).
+// A refusal, with its cause for a caller that asked for one.
+static struct KObj_DMA *dma_refuse(int *err, int e) {
+    if (err) *err = e;
+    return NULL;
+}
+
 static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
-                                        enum dma_subtype subtype) {
-    if (!g_dma_initialized)               return NULL;
-    if (size == 0)                        return NULL;
+                                        enum dma_subtype subtype, int *err) {
+    if (!g_dma_initialized)               return dma_refuse(err, -T_E_NODEV);
+    if (size == 0)                        return dma_refuse(err, -T_E_INVAL);
 
     // Page-align size up. Overflow-guard: size near SIZE_MAX would wrap
     // when added to PAGE_SIZE-1. Reject pathological requests rather
     // than silently producing a tiny allocation.
-    if (size > SIZE_MAX - (PAGE_SIZE - 1)) return NULL;
+    if (size > SIZE_MAX - (PAGE_SIZE - 1)) return dma_refuse(err, -T_E_INVAL);
     size_t aligned_size = (size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
 
-    if (aligned_size > max_size)           return NULL;
+    if (aligned_size > max_size)           return dma_refuse(err, -T_E_INVAL);
 
     size_t page_count = aligned_size / PAGE_SIZE;
 
@@ -252,12 +260,12 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
     // Envelope-derived, so unreachable for any admitted size -- asserted
     // rather than assumed, because the array is fixed and an overrun here
     // would be a kernel-memory write.
-    if (nblk > KOBJ_DMA_MAX_BLOCKS) return NULL;
+    if (nblk > KOBJ_DMA_MAX_BLOCKS) return dma_refuse(err, -T_E_INVAL);
 
     // Allocate the struct first. If page alloc fails below we kfree this
     // before returning NULL.
     struct KObj_DMA *k = kmalloc(sizeof(*k), KP_ZERO);
-    if (!k) return NULL;
+    if (!k) return dma_refuse(err, -T_E_NOMEM);
 
     // Allocate the backing runs. KP_ZERO so the driver sees zeroed memory
     // (matches the security expectation that DMA-reachable pages don't
@@ -283,13 +291,19 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
         unsigned order = order_for_pages(want);
 
         struct page *pages = alloc_pages(order, KP_ZERO);
+#ifdef KERNEL_TESTS
+        if (pages && hw_create_fault_take_for_test(HW_FAULT_OOM)) {
+            free_pages(pages, order);
+            pages = NULL;
+        }
+#endif
         if (!pages) {
             // Unwind the blocks already taken. Without this a mid-skein OOM
             // would strand up to 62 MiB in the buddy for the object's life --
             // and the object is never returned, so nothing would ever free it.
             dma_free_blocks(k, i);
             kfree(k);
-            return NULL;
+            return dma_refuse(err, -T_E_NOMEM);
         }
         // The whole buddy block, tail included: section 7 of
         // SHARED-MEMORY-ACCOUNTING charges what was taken, not the logical length.
@@ -308,19 +322,20 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
 
     __atomic_fetch_add(&g_dma_created, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_dma_live,    1u, __ATOMIC_RELAXED);
+    if (err) *err = 0;
     return k;
 }
 
-struct KObj_DMA *kobj_dma_create(size_t size) {
-    return dma_create_body(size, KOBJ_DMA_MAX_SIZE, DMA_SUBTYPE_PLAIN);
+struct KObj_DMA *kobj_dma_create(size_t size, int *err) {
+    return dma_create_body(size, KOBJ_DMA_MAX_SIZE, DMA_SUBTYPE_PLAIN, err);
 }
 
-struct KObj_DMA *kobj_dma_create_weave(size_t size) {
-    return dma_create_body(size, KOBJ_DMA_WEAVE_MAX_SIZE, DMA_SUBTYPE_WEAVE);
+struct KObj_DMA *kobj_dma_create_weave(size_t size, int *err) {
+    return dma_create_body(size, KOBJ_DMA_WEAVE_MAX_SIZE, DMA_SUBTYPE_WEAVE, err);
 }
 
-struct KObj_DMA *kobj_dma_create_gpu_bo(size_t size) {
-    return dma_create_body(size, KOBJ_DMA_GPU_BO_MAX_SIZE, DMA_SUBTYPE_GPU_BO);
+struct KObj_DMA *kobj_dma_create_gpu_bo(size_t size, int *err) {
+    return dma_create_body(size, KOBJ_DMA_GPU_BO_MAX_SIZE, DMA_SUBTYPE_GPU_BO, err);
 }
 
 void kobj_dma_ref(struct KObj_DMA *k) {

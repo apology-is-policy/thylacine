@@ -1758,9 +1758,10 @@ pub extern "C" fn rs_main() -> i64 {
     //
     // alloc-smoke runs WITHOUT CAP_HW_CREATE (joey grants the cap only
     // to the virtio-* family + corvus), so positive construction paths
-    // are not reachable here. Instead exercise the negative paths:
-    // every typed constructor MUST map the kernel's -1 rejection onto
-    // Err(InvalidArgument). The positive path is validated by the
+    // are not reachable here. Instead exercise the negative paths: the
+    // kernel refuses the missing authority with -EACCES, which every typed
+    // constructor MUST map onto Err(PermissionDenied). The positive path is
+    // validated by the
     // /mmio-probe + /irq-probe binaries which DO get CAP_HW_CREATE.
 
     // Mmio::new without CAP_HW_CREATE -> Err.
@@ -1773,7 +1774,7 @@ pub extern "C" fn rs_main() -> i64 {
             T_PROT_READ,
         )
     } {
-        Err(Error::InvalidArgument) => {}
+        Err(Error::PermissionDenied) => {}
         Err(_) => {
             t_putstr("alloc-smoke: Mmio::new cap-missing wrong-error FAILED\n");
             return 1;
@@ -1786,7 +1787,7 @@ pub extern "C" fn rs_main() -> i64 {
 
     // Irq::new without CAP_HW_CREATE -> Err.
     match Irq::new(96, Rights::SIGNAL) {
-        Err(Error::InvalidArgument) => {}
+        Err(Error::PermissionDenied) => {}
         Err(_) => {
             t_putstr("alloc-smoke: Irq::new cap-missing wrong-error FAILED\n");
             return 1;
@@ -1806,7 +1807,7 @@ pub extern "C" fn rs_main() -> i64 {
             T_PROT_READ | T_PROT_WRITE,
         )
     } {
-        Err(Error::InvalidArgument) => {}
+        Err(Error::PermissionDenied) => {}
         Err(_) => {
             t_putstr("alloc-smoke: Dma::new cap-missing wrong-error FAILED\n");
             return 1;

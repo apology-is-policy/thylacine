@@ -7,7 +7,7 @@ guards: [sub-kernel-thread, sub-kernel-sched, sub-kernel-proc, sub-kernel-death,
 validated-by: [spec-thread-reap, gate-smp]
 strength: spec
 created: 2026-10-22
-updated: 2026-10-22
+updated: 2026-12-14
 ---
 ## Statement
 
@@ -39,8 +39,10 @@ next spawn (`seam-exited-threads-wait-for-a-create`).
 - `wait_pid_for` reads the zombie's `thread_count` under its `threads_lock`
   before `proc_free`. `proc_exec_replace` waits for `thread_count == 1` and
   re-checks it at the swap. `proc_free` keeps its drain checks.
-- `thread_free`'s magic, state and `on_cpu` gates guard the joiner and creator
-  paths, and it extincts on an exited user thread, whose resume path frees it.
+- `thread_free`'s magic, state, queue-mark and `on_cpu` gates guard the joiner
+  and creator paths: it extincts on an exited user thread, whose resume path
+  frees it, and on a thread a run tree has taken that has not exited
+  (2026-12-14, M87), which a test must first claim off its tree.
 - Under KERNEL_TESTS every commit checks the bound: a user Proc's
   `thread_count - live_threads` never exceeds the online CPUs.
 

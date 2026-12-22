@@ -107,6 +107,14 @@ int test_probe_lookup(const char *path, const void **blob, size_t *size);
 #define TEST_SCRATCH_MAX 8u
 void *test_scratch(size_t n);
 
+// A zeroed heap block for a fixture a kernel thread may still reach after its
+// test returns (the case test_scratch bars): kept for the life of the kernel,
+// as a static would be, at no cost to the image. `slot` is the file's pointer:
+// the first call publishes a block there, every later call returns it. Never
+// NULL: the heap refusing a fixture is an extinction, since no test that
+// shares it could run.
+void *test_fixture(void **slot, size_t n);
+
 // test_probe_lookup, then a copy into test scratch: a ramfs file's bytes are
 // only 4-byte aligned, and the ELF loader wants more. -1 as test_probe_lookup;
 // -2 when the binary is present but could not be staged (the test is failed).
@@ -183,6 +191,10 @@ struct Thread;
 void test_kthread_park_terminal(volatile bool *exited);
 __attribute__((warn_unused_result))
 bool test_kthread_join_free(struct Thread *t, volatile bool *exited);
+// Frees a kernel thread a test readied: claimed off its run tree first, or
+// exited, or never readied. One that is running, or asleep without having
+// exited, is not freed: false, the test failed, and the sweep judges it.
+bool test_kthread_claim_free(struct Thread *t);
 // The join for a caller whose next steps free what t uses: on expiry the
 // caller returns, and the runner's sweep is left with t.
 #define TEST_KTHREAD_JOIN(t, exited)                                        \
@@ -201,6 +213,11 @@ struct Thread *test_kthread_create(void (*entry)(void));
 struct Thread *test_kthread_create_with_arg(void (*entry)(void *), void *arg);
 struct Thread *test_kthread_create_for(struct Proc *owner, void (*entry)(void *),
                                        void *arg);
+// For a thread that only thread_switch enters, before the first switch into it (or
+// by the thread, on arrival): no tick preempts it. A tick that did would put it on a
+// run tree. A peer may take it from there, and with it the test's own pinned thread
+// at the switch home; and thread_free refuses a thread a tree has held.
+void test_thread_direct(struct Thread *t);
 u32 test_kthreads_listed(void);
 // The runner's check (test_run_all, after test_dying_sweep). Returns the test
 // that started a thread still running or asleep, with *why saying which, and

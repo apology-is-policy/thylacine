@@ -1,8 +1,8 @@
 // halcyon (the binary) -- the syscalling half of the session tool (H-4a-2
 // save; H-4b-3b restore).
 //
-// `halcyon layout save <name>` reads the live compositor tree from
-// /dev/tapestry (the `layout` dump + each leaf's `pane/<id>/tag` +
+// `halcyon layout save <name>` reads the live compositor tree on its own
+// /srv/tapestry session (the `layout` dump + each leaf's `pane/<id>/tag` +
 // `pane/<id>/owner`), folds it into a libhalcyon::layout tree -- marking every
 // tile that is not this session's as `env` -- serializes it to
 // `halcyon-layout v1`, and writes it durably into the SESSION tier
@@ -23,10 +23,11 @@
 // opaque cookie). The tool then waits for the programs to host and replays
 // the saved focus.
 //
-// The restore drives /srv/tapestry directly, never the shared /dev/tapestry
-// mount: the mount's peer is the mounter (joey), so a mutation through it
-// would be judged as joey's, not this session's. Reads are ungated, so the
-// save side may use either.
+// Both sides open /srv/tapestry themselves, never the /dev/tapestry mount.
+// The mount is one connection the whole login shares, and the leaves a restore
+// splits are reserved to the connection that split them; and a shell that was
+// running when the compositor restarted has a mount naming the dead one
+// (docs/COMPOSITOR-SUPERVISION.md 10).
 //
 // All decision logic (dispatch, name validation, path building, the restore
 // plan) lives in pure, host-tested libs; this file is I/O only.
@@ -49,11 +50,13 @@ use halcyon::{
     session_layouts_dir, Cmd, CmdError, LintReport, ThemeFile, DEVICE_LAYOUTS_DIR, SAVE_TMP_SUFFIX,
 };
 use libhalcyon::layout::{self, LayoutMode};
-use libhalcyon::skeleton::{self, Op};
+use libhalcyon::dump::{build, new_ids, parse_dump, BuildError, Dump};
+use libhalcyon::skeleton;
 use libhalcyon::instrument;
 use libhalcyon::theme;
 use libthyla_rs::err::{Error, Result};
 use libthyla_rs::fs::{self, File};
+use libthyla_rs::handle::Rights;
 use libthyla_rs::io::{self, Write};
 use libthyla_rs::process::Command;
 use libthyla_rs::time::{sleep, Duration};
@@ -62,7 +65,6 @@ use libthyla_rs::{
     T_OWRITE, T_WALK_OPEN_FROM_ROOT,
 };
 
-const TAPESTRY_LAYOUT: &str = "/dev/tapestry/layout";
 const TAPESTRY_SRV: &str = "/srv/tapestry";
 /// The compositor tree dump is a few KB; cap generously against a runaway file.
 const LAYOUT_READ_CAP: usize = 128 * 1024;
@@ -445,18 +447,22 @@ fn layout_save(name: &str) -> i64 {
         None => return 1,
     };
 
+    let Some(tap) = Tap::open() else {
+        eprintln!("halcyon: no compositor at {}", TAPESTRY_SRV);
+        return 1;
+    };
     // The compositor tree dump. The offset-0 read snaps a consistent tree
     // (server-side), so a mutation cannot straddle the read.
-    let render = match read_capped(TAPESTRY_LAYOUT, LAYOUT_READ_CAP) {
+    let render = match tap.read_capped("layout", LAYOUT_READ_CAP) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(s) => s,
             Err(_) => {
-                eprintln!("halcyon: {}: not valid UTF-8", TAPESTRY_LAYOUT);
+                eprintln!("halcyon: {}/layout: not valid UTF-8", TAPESTRY_SRV);
                 return 1;
             }
         },
         Err(e) => {
-            eprintln!("halcyon: {}: {}", TAPESTRY_LAYOUT, e);
+            eprintln!("halcyon: {}/layout: {}", TAPESTRY_SRV, e);
             return 1;
         }
     };
@@ -464,7 +470,8 @@ fn layout_save(name: &str) -> i64 {
     // Fold it into a layout tree: each leaf's tag from pane/<id>/tag, and
     // its env marker from pane/<id>/owner against this process's principal.
     let me = identity::uid();
-    let tree = match layout::from_render_text(&render, |id| (read_tag(id), is_env_tile(id, me))) {
+    let leaf = |id| (read_tag(&tap, id), is_env_tile(&tap, id, me));
+    let tree = match layout::from_render_text(&render, leaf) {
         Ok(t) => t,
         Err(_) => {
             eprintln!("halcyon: could not parse the compositor layout");
@@ -489,9 +496,8 @@ fn layout_save(name: &str) -> i64 {
 /// Resolve a leaf pane's tag (its command line) from `pane/<id>/tag`.
 /// Fail-soft: any read/UTF-8 failure yields an empty tag, so a save never
 /// aborts on one unreadable leaf -- it becomes an empty placeholder.
-fn read_tag(id: u32) -> String {
-    let path = format!("/dev/tapestry/pane/{}/tag", id);
-    match read_capped(&path, TAG_READ_CAP) {
+fn read_tag(tap: &Tap, id: u32) -> String {
+    match tap.read_capped(&format!("pane/{}/tag", id), TAG_READ_CAP) {
         // The tag file appends exactly one '\n'; strip only the trailing
         // newline(s), never internal/leading bytes (a tag is a command line
         // whose spaces are meaningful).
@@ -508,9 +514,9 @@ fn read_tag(id: u32) -> String {
 /// the owner is not the caller (a real other principal -- the console = SYSTEM,
 /// another user -- OR the unowned principal 0 -- OR unreadable, fail-CLOSED).
 /// Only the caller's OWN tiles are respawned.
-fn is_env_tile(id: u32, me: u32) -> bool {
-    let path = format!("/dev/tapestry/pane/{}/owner", id);
-    let owner = read_capped(&path, 32).ok().and_then(|bytes| {
+fn is_env_tile(tap: &Tap, id: u32, me: u32) -> bool {
+    let owner = tap.read_capped(&format!("pane/{}/owner", id), 32);
+    let owner = owner.ok().and_then(|bytes| {
         core::str::from_utf8(&bytes)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -598,6 +604,17 @@ impl Tap {
         unsafe { t_open(self.root, rel.as_ptr(), rel.len(), omode) }
     }
 
+    /// Read `rel` to EOF; past `cap` bytes, or on any read error, an error.
+    fn read_capped(&self, rel: &str, cap: usize) -> Result<Vec<u8>> {
+        let fd = self.open_rel(rel, T_OREAD);
+        if fd < 0 {
+            return Err(Error::from(-(fd as i32)));
+        }
+        // SAFETY: a descriptor this call opened for reading; the File owns it.
+        let mut f = unsafe { File::from_raw_fd(fd as i32, Rights::READ) };
+        io::slurp_capped(&mut f, cap)
+    }
+
     /// Read `rel` to EOF (capped).
     fn read(&self, rel: &str) -> Option<String> {
         let fd = self.open_rel(rel, T_OREAD);
@@ -660,157 +677,6 @@ impl Drop for Tap {
     fn drop(&mut self) {
         unsafe { t_close(self.root) };
     }
-}
-
-/// One row of the `layout` dump, with its pane id kept (the libhalcyon fold
-/// drops ids; the executor lives on them).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DumpRow {
-    Leaf { id: u32, surface: Option<u32> },
-    Cont { id: u32, mode: LayoutMode },
-}
-
-struct Dump {
-    /// (depth, row), pre-order as printed.
-    rows: Vec<(usize, DumpRow)>,
-    /// The focused leaf, from the header (`epoch N focused M`).
-    focused: Option<u32>,
-}
-
-impl Dump {
-    /// The mode of `id`'s parent container and that container's children in
-    /// order (None: `id` is the root, or unknown).
-    fn siblings_of(&self, id: u32) -> Option<(LayoutMode, Vec<u32>)> {
-        let at = self.rows.iter().position(|(_, r)| match r {
-            DumpRow::Leaf { id: i, .. } | DumpRow::Cont { id: i, .. } => *i == id,
-        })?;
-        let depth = self.rows[at].0;
-        if depth == 0 {
-            return None;
-        }
-        let pat = self.rows[..at]
-            .iter()
-            .rposition(|(d, r)| *d + 1 == depth && matches!(r, DumpRow::Cont { .. }))?;
-        let mode = match self.rows[pat].1 {
-            DumpRow::Cont { mode, .. } => mode,
-            DumpRow::Leaf { .. } => return None,
-        };
-        let kids = self.rows[pat + 1..]
-            .iter()
-            .take_while(|(d, _)| *d > depth - 1)
-            .filter(|(d, _)| *d == depth)
-            .map(|(_, r)| match r {
-                DumpRow::Leaf { id, .. } | DumpRow::Cont { id, .. } => *id,
-            })
-            .collect();
-        Some((mode, kids))
-    }
-
-    fn leaf_ids(&self) -> Vec<u32> {
-        self.rows
-            .iter()
-            .filter_map(|(_, r)| match r {
-                DumpRow::Leaf { id, .. } => Some(*id),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn cont_ids(&self) -> Vec<u32> {
-        self.rows
-            .iter()
-            .filter_map(|(_, r)| match r {
-                DumpRow::Cont { id, .. } => Some(*id),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The leaf hosting surface `n`.
-    fn leaf_hosting(&self, n: u32) -> Option<u32> {
-        self.rows.iter().find_map(|(_, r)| match r {
-            DumpRow::Leaf {
-                id,
-                surface: Some(s),
-            } if *s == n => Some(*id),
-            _ => None,
-        })
-    }
-
-    /// The mode of `id`'s parent container (None: `id` is the root, or
-    /// unknown).
-    fn parent_mode_of(&self, id: u32) -> Option<LayoutMode> {
-        let at = self.rows.iter().position(|(_, r)| match r {
-            DumpRow::Leaf { id: i, .. } | DumpRow::Cont { id: i, .. } => *i == id,
-        })?;
-        let depth = self.rows[at].0;
-        if depth == 0 {
-            return None;
-        }
-        // The parent is the nearest earlier row one level shallower.
-        self.rows[..at].iter().rev().find_map(|(d, r)| match r {
-            DumpRow::Cont { mode, .. } if *d + 1 == depth => Some(*mode),
-            _ => None,
-        })
-    }
-}
-
-/// Parse the `layout` dump: the `epoch .. focused ..` header, then per row
-/// `<id>[*] leaf empty|surface=<n> [..]` or `<id>[*] <mode> n=.. active=.. [..]`,
-/// two spaces of indent per depth. None on any malformed row (the executor
-/// aborts rather than guess at the tree).
-fn parse_dump(text: &str) -> Option<Dump> {
-    let mut lines = text.split('\n');
-    let header = lines.next()?;
-    if !header.starts_with("epoch ") {
-        return None;
-    }
-    let mut hit = header.split_ascii_whitespace();
-    let focused = hit
-        .find(|t| *t == "focused")
-        .and_then(|_| hit.next())
-        .and_then(|t| t.parse::<u32>().ok());
-    let mut rows: Vec<(usize, DumpRow)> = Vec::new();
-    for raw in lines {
-        let line = raw.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        let spaces = line.len() - line.trim_start_matches(' ').len();
-        if !spaces.is_multiple_of(2) {
-            return None;
-        }
-        let depth = spaces / 2;
-        let mut it = line[spaces..].split(' ');
-        let id: u32 = it
-            .next()
-            .map(|t| t.strip_suffix('*').unwrap_or(t))
-            .and_then(|t| t.parse().ok())?;
-        let row = match it.next()? {
-            "leaf" => {
-                let surface = match it.next()? {
-                    "empty" => None,
-                    tok => Some(tok.strip_prefix("surface=")?.parse::<u32>().ok()?),
-                };
-                DumpRow::Leaf { id, surface }
-            }
-            tok => DumpRow::Cont {
-                id,
-                mode: LayoutMode::parse(tok)?,
-            },
-        };
-        rows.push((depth, row));
-    }
-    Some(Dump { rows, focused })
-}
-
-/// The ids in `after` that are not in `before`.
-fn new_ids(before: &[u32], after: &[u32]) -> Vec<u32> {
-    after
-        .iter()
-        .copied()
-        .filter(|id| !before.contains(id))
-        .collect()
 }
 
 /// The saved layout's text: the session tier, then the device tier.
@@ -978,7 +844,7 @@ fn layout_restore(name: &str) -> i64 {
         eprintln!("halcyon: split of the placeholder's pane refused ({})", rc);
         return 1;
     }
-    let mut prev = match tap.dump() {
+    let prev = match tap.dump() {
         Some(d) => d,
         None => {
             eprintln!("halcyon: could not read the compositor layout");
@@ -998,91 +864,28 @@ fn layout_restore(name: &str) -> i64 {
 
     // 3. The skeleton, verb by verb, each result checked against the dump.
     let plan = skeleton::plan(&tree, Some(m0.mode()));
-    let mut leaf_ids: Vec<Option<u32>> = alloc::vec![None; plan.leaf_count];
-    let mut cont_ids: Vec<Option<u32>> = alloc::vec![None; plan.cont_count];
-    leaf_ids[0] = Some(anchor);
-    for op in &plan.ops {
-        match op {
-            Op::Split {
-                at,
-                dir,
-                new_leaf,
-                nests,
-            } => {
-                let id = match leaf_ids[*at] {
-                    Some(id) => id,
-                    None => {
-                        eprintln!("halcyon: plan names an unbuilt leaf");
-                        return 1;
-                    }
-                };
-                let rc = tap.verb(&format!("split {} {}", id, dir.verb()));
-                if rc < 0 {
-                    eprintln!("halcyon: split {} {} refused ({})", id, dir.verb(), rc);
-                    return 1;
-                }
-                let now = match tap.dump() {
-                    Some(d) => d,
-                    None => {
-                        eprintln!("halcyon: could not read the compositor layout");
-                        return 1;
-                    }
-                };
-                let nl = new_ids(&prev.leaf_ids(), &now.leaf_ids());
-                let nc = new_ids(&prev.cont_ids(), &now.cont_ids());
-                let expect_cont = usize::from(nests.is_some());
-                if nl.len() != 1 || nc.len() != expect_cont {
-                    eprintln!(
-                        "halcyon: layout build diverged at pane {} ({} new leaves, {} new containers, expected 1 and {})",
-                        id,
-                        nl.len(),
-                        nc.len(),
-                        expect_cont
-                    );
-                    return 1;
-                }
-                leaf_ids[*new_leaf] = Some(nl[0]);
-                if let Some(c) = nests {
-                    cont_ids[*c] = Some(nc[0]);
-                }
-                prev = now;
+    let leaf_ids = match build(&plan, anchor, prev, |cmd| tap.verb(cmd), || tap.dump()) {
+        Ok(ids) => ids,
+        Err(e) => {
+            match e {
+                BuildError::UnbuiltLeaf => eprintln!("halcyon: plan names an unbuilt leaf"),
+                BuildError::UnbuiltCont => eprintln!("halcyon: plan names an unbuilt container"),
+                BuildError::UnbuiltNode => eprintln!("halcyon: plan weights an unbuilt node"),
+                BuildError::Refused { verb, rc } => eprintln!("halcyon: {} refused ({})", verb, rc),
+                BuildError::Unreadable => eprintln!("halcyon: could not read the compositor layout"),
+                BuildError::Diverged {
+                    at,
+                    leaves,
+                    conts,
+                    expect,
+                } => eprintln!(
+                    "halcyon: layout build diverged at pane {} ({} new leaves, {} new containers, expected 1 and {})",
+                    at, leaves, conts, expect
+                ),
             }
-            Op::SetMode { cont, mode } => {
-                let id = match cont_ids[*cont] {
-                    Some(id) => id,
-                    None => {
-                        eprintln!("halcyon: plan names an unbuilt container");
-                        return 1;
-                    }
-                };
-                let rc = tap.verb(&format!("mode {} {}", id, mode.name()));
-                if rc < 0 {
-                    eprintln!("halcyon: mode {} {} refused ({})", id, mode.name(), rc);
-                    return 1;
-                }
-            }
-            // HALCYON-INSTRUMENT 5.3: a v2 file's weights, on the nodes the
-            // splits made (the plan orders them after their nodes exist).
-            Op::Weight { target, w } => {
-                let id = match target {
-                    skeleton::NodeRef::Leaf(l) => leaf_ids[*l],
-                    skeleton::NodeRef::Cont(c) => cont_ids[*c],
-                };
-                let id = match id {
-                    Some(id) => id,
-                    None => {
-                        eprintln!("halcyon: plan weights an unbuilt node");
-                        return 1;
-                    }
-                };
-                let rc = tap.verb(&format!("weight {} {}", id, w));
-                if rc < 0 {
-                    eprintln!("halcyon: weight {} {} refused ({})", id, w, rc);
-                    return 1;
-                }
-            }
+            return 1;
         }
-    }
+    };
 
     // 4. The placeholder goes: the skeleton stands on its own, every leaf
     //    empty and this session's (stamped at each split).

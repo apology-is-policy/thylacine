@@ -5,13 +5,15 @@
 //   newns <program> [args...]
 //
 // It opens /srv/mac as the user, so the kernel attaches with the user's principal, and mounts
-// the Mac's tree at /mnt/mac in this Proc's namespace. Then it execs <program> in place. The
-// Proc stays the same, so the program keeps the perms, descriptors, session and pid login gave
-// it, and everything it starts inherits the mount. Plan 9's newns stands in the same place,
-// between login and rc.
+// the Mac's tree at /mnt/mac in this Proc's namespace. It mounts the compositor's tree,
+// /srv/tapestry, at /dev/tapestry the same way (vote M104, docs/COMPOSITOR-SUPERVISION.md 10).
+// Then it execs <program> in place. The Proc stays the same, so the program keeps the perms,
+// descriptors, session and pid login gave it, and everything it starts inherits the mounts.
+// Plan 9's newns stands in the same place, between login and rc.
 //
-// With no /srv/mac (not on a Mac) it says nothing. Any other failure to mount is one line on
-// stderr, and the program runs anyway: a session without /mnt/mac is still a session.
+// With no such service (not on a Mac, no GPU) it says nothing. Any other failure to mount is
+// one line on stderr, and the program runs anyway: a session without the mount is still a
+// session. The kernel bounds each attach, so a server that hangs cannot hold a login.
 
 #![no_std]
 #![no_main]
@@ -29,35 +31,35 @@ use libthyla_rs::{
     eprintln, t_close, t_execve, t_mount, t_open, T_MREPL, T_OREAD, T_WALK_OPEN_FROM_ROOT,
 };
 
-const SERVICE: &[u8] = b"/srv/mac";
-const MOUNT_POINT: &[u8] = b"/mnt/mac";
+/// The session's own mounts: a 9P-mode service and where its tree goes.
+const MOUNTS: [(&str, &str); 2] = [("/srv/mac", "/mnt/mac"), ("/srv/tapestry", "/dev/tapestry")];
 
 fn error(rc: i64) -> Error {
     Error::from(-(rc as i32))
 }
 
-/// Mount the Mac's tree at /mnt/mac, or say in one line why not; silent when there is no line.
-fn mount_mac() {
+/// Mount `service`'s tree at `point`, or say in one line why not; silent when nothing posts it.
+fn mount(service: &str, point: &str) {
     // A 9P-mode service opens as the root of a fresh attach, made with this Proc's principal.
     let root = unsafe {
         t_open(
             T_WALK_OPEN_FROM_ROOT,
-            SERVICE.as_ptr(),
-            SERVICE.len(),
+            service.as_ptr(),
+            service.len(),
             T_OREAD,
         )
     };
     if root < 0 {
         if error(root) != Error::NotFound {
-            eprintln!("newns: /mnt/mac not mounted: {}", error(root));
+            eprintln!("newns: {} not mounted: {}", point, error(root));
         }
         return;
     }
-    let rc = unsafe { t_mount(MOUNT_POINT.as_ptr(), MOUNT_POINT.len(), root, T_MREPL) };
+    let rc = unsafe { t_mount(point.as_ptr(), point.len(), root, T_MREPL) };
     // The mount holds its own reference; the program must not inherit this descriptor.
     let _ = unsafe { t_close(root) };
     if rc != 0 {
-        eprintln!("newns: /mnt/mac not mounted: {}", error(rc));
+        eprintln!("newns: {} not mounted: {}", point, error(rc));
     }
 }
 
@@ -68,7 +70,9 @@ pub extern "C" fn rs_main() -> i64 {
         eprintln!("newns: usage: newns <program> [args...]");
         return 2;
     }
-    mount_mac();
+    for (service, point) in MOUNTS {
+        mount(service, point);
+    }
     let mut argv: Vec<u8> = Vec::new();
     for a in &args[1..] {
         argv.extend_from_slice(a);

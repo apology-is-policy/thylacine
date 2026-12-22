@@ -825,8 +825,8 @@ int p9_parse_runlinkat(const u8 *in, size_t len, u16 *tag);
 //   Rweft body: [share_id: u64][ring_size: u32][ring_entries: u32]   (16 bytes)
 //
 // The share_id is kernel-minted (by SYS_WEFT_SHARE) and netd-echoed here; the
-// kernel honors it only when it arrives on the kernel's own Tweft to that netd
-// (the RDMA-rkey shape -- never handed to the guest, never forgeable).
+// kernel honors it only in the answer to its own Tweft, on a session that the Proc
+// which made the share serves, or relays it (weft_share_claim_offered).
 // =============================================================================
 
 // Rweft payload: the kernel-minted registration token + the ring geometry the

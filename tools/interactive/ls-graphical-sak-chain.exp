@@ -9,10 +9,12 @@
 # still bring up the trusted screen. Control: the same chord and the same empty
 # episode with no client, one variable away.
 #
-# A green needs a takeover that reached the device with chains on it, which lictor's
-# line counts. A chord that lands while the compositor's own synchronous step drains
-# the queue paints on an empty FIFO and tests nothing, so this takes chords until one
-# has found chains, and a run in which none did is inconclusive, not a pass. A stall,
+# A green needs a chord that found the client's chains on the device, which lictor counts
+# on two lines. A takeover that reaches the device at once finds them there. One that
+# meets a synchronous step of the compositor's behind them waits until it retires, and by
+# then they have drained: the line that renews the kernel's deadline says how many it
+# waits behind. A chord that found none either way tests nothing, so this takes chords
+# until one has, and a run in which none did is inconclusive, not a pass. A stall,
 # if the paint met one, is reported and forbidden in the control; the retry's own
 # witness is ls-graphical-sak-dead, by lever.
 #
@@ -93,14 +95,15 @@ proc back {name} {
 # failed too, and expect tries arms in list order over everything buffered during the
 # capture, so each failure arm comes before the line it would otherwise lose to. The
 # client's end can land anywhere in this, in no fixed order with the seat's lines, so
-# it shares their alternation. Returns the chains the takeover found; how many times it
-# met a stall is left in ::stalls.
+# it shares their alternation. Returns the most chains the chord found, waiting or at the
+# takeover; how many times the takeover met a stall is left in ::stalls.
 proc episode {leg} {
     global timeout
     key "ctrl+alt+f10"
     set timeout 20
     set stalls 0
     set chains -1
+    set behind 0
     expect {
         -re {lictor: seat failed: [^\r\n]*[\r\n]} {
             lc_fail "SAK-CHAIN RED ($leg): the seat refused the takeover: $expect_out(0,string)"
@@ -108,7 +111,7 @@ proc episode {leg} {
         -re {lictor: kernel closed trusted seat \(scanout [a-z]+\)} {
             lc_fail "SAK-CHAIN RED ($leg): the episode failed at its deadline: $expect_out(0,string)"
         }
-        -re {warp-prove: CHAIN-HOLD END [^\r\n]*[\r\n]|lictor: takeover met a stall, starting over generation=[0-9]+|lictor: trusted scanout active generation=[0-9]+ chains=([0-9]+) took_ms=([0-9]+)} {
+        -re {warp-prove: CHAIN-HOLD END [^\r\n]*[\r\n]|lictor: takeover met a stall, starting over generation=[0-9]+|lictor: takeover renewed behind a draining backlog generation=[0-9]+ chains=([0-9]+)[\r\n]|lictor: trusted scanout active generation=[0-9]+ chains=([0-9]+) took_ms=([0-9]+)[\r\n]} {
             set hit $expect_out(0,string)
             if {[string match "*CHAIN-HOLD END*" $hit]} {
                 client_ended $hit
@@ -118,8 +121,13 @@ proc episode {leg} {
                 incr stalls
                 exp_continue
             }
-            set chains $expect_out(1,string)
-            lc_pass "SAK-CHAIN $leg chains=$chains took_ms=$expect_out(2,string) stalls=$stalls"
+            if {[string match "*renewed behind*" $hit]} {
+                if {$expect_out(1,string) > $behind} { set behind $expect_out(1,string) }
+                exp_continue
+            }
+            set chains $expect_out(2,string)
+            lc_pass "SAK-CHAIN $leg chains=$chains behind=$behind took_ms=$expect_out(3,string) stalls=$stalls"
+            if {$behind > $chains} { set chains $behind }
         }
         -re {EXTINCTION:} { lc_extinction_fail "takeover ($leg)" }
         timeout { lc_fail "$leg: no takeover and no failure within 20 s of the chord" }

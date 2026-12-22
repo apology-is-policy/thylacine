@@ -1188,8 +1188,8 @@ pub fn build_rgetlock(
 // dev9p client issues Tweft(fid F) the first time a /net flow goes zero-copy;
 // netd's 9P server allocates + registers a per-flow ring and answers Rweft with
 // the kernel-scoped share_id + geometry. The share_id is a netd->kernel join key
-// (it rides the kernel's OWN Tweft round-trip), never handed to the guest -- the
-// RDMA-rkey shape (NET-THROUGHPUT.md section 4.6 / 6). Mirrors the kernel wire
+// (it rides the kernel's OWN Tweft round-trip), which claims only what the session's
+// server made (NET-THROUGHPUT.md section 6). Mirrors the kernel wire
 // codec (kernel/9p_wire.c::p9_{build,parse}_{tweft,rweft}) byte for byte.
 //
 // Tweft body: [fid: u32].  Rweft body: [share_id: u64][ring_size: u32][ring_entries: u32].

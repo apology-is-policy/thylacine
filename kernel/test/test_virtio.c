@@ -220,7 +220,7 @@ void test_virtio_proc_death_quiesces_device(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
 
-    struct KObj_MMIO *km = kobj_mmio_create(page, PAGE_SIZE);
+    struct KObj_MMIO *km = kobj_mmio_create(page, PAGE_SIZE, NULL);
     // handle_alloc(KOBJ_MMIO) consumes the create ref on success.
     hidx_t h = km ? handle_alloc(p, KOBJ_MMIO, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, km) : -1;
     if (km && h < 0) kobj_mmio_unref(km);
@@ -253,7 +253,7 @@ void test_virtio_proc_death_quiesces_vma_only_device(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
 
-    struct KObj_MMIO *km = kobj_mmio_create(page, PAGE_SIZE);
+    struct KObj_MMIO *km = kobj_mmio_create(page, PAGE_SIZE, NULL);
     struct Burrow *b = km ? burrow_create_mmio(km) : NULL;
 
     // SYS_MMIO_MAP equivalent: install the device mapping as a VMA.
@@ -311,7 +311,7 @@ static u64 departure_resets(void) {
 static void exec_quiesce_thunk(void *arg) {
     (void)arg;
     struct Proc *me = current_thread()->proc;
-    struct KObj_MMIO *km = kobj_mmio_create(g_exec_quiesce.page, PAGE_SIZE);
+    struct KObj_MMIO *km = kobj_mmio_create(g_exec_quiesce.page, PAGE_SIZE, NULL);
     if (!km) exits("setup");
     hidx_t h = handle_alloc(me, KOBJ_MMIO, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, km);
     if (h < 0) { kobj_mmio_unref(km); exits("setup"); }
@@ -401,7 +401,7 @@ void test_virtio_last_unref_quiesces_mapped_device(void) {
 
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
-    struct KObj_MMIO *km = kobj_mmio_create(page, PAGE_SIZE);
+    struct KObj_MMIO *km = kobj_mmio_create(page, PAGE_SIZE, NULL);
     struct Burrow *b = km ? burrow_create_mmio(km) : NULL;
     int rc = b ? burrow_map(p, b, 0x40000000ull, PAGE_SIZE, VMA_PROT_RW) : -1;
     if (b) burrow_unref(b);

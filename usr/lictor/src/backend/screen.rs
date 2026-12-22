@@ -13,6 +13,10 @@ const RESOURCES: [u32; 2] = crate::objects::TRUSTED_IMAGES;
 // The size taken where no other can be made is one the screen is drawn at.
 const _: () = assert!(render::fits(super::gpu::DEFAULT_DISPLAY_W, super::gpu::DEFAULT_DISPLAY_H));
 const CHUNK: usize = 1024 * 1024;
+/// The neutral field's upload (`Screen::upload_field`): gone, or not asked for;
+/// asked, with no answer yet; accepted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Upload { Not, Asked, Done }
 const BASE: u64 = 0x0400_0000;
 /// The most chunks the largest screen's image is backed by, and the address
 /// past the last of them: nothing else of the service's is mapped below it.
@@ -66,6 +70,13 @@ pub struct Screen {
     /// of, and that answered for, before it is made again, and `follow`
     /// asks for that until it is.
     spare_owed: bool,
+    /// The display may name the image outside an episode: the neutral field
+    /// between two compositors, from its bind's first command until a later
+    /// accepted bind queued behind it (`field_down`, `deactivated`, or the
+    /// exclusion `paint` makes). Nothing is remade or let go of meanwhile.
+    field: bool,
+    /// What the image holds of the neutral field.
+    upload: Upload,
     /// When the host's display is asked about again.
     follow: Follow,
     /// Stall the engine between disabling the outputs and binding the trusted
@@ -127,7 +138,7 @@ impl Screen {
         let bytes = pixels.checked_mul(4).ok_or(Error::Hardware)?;
         let raster = Raster::new((bytes + 4095) & !4095)?;
         let mut screen = Self { width, height, scale, pixels, active: false, raster, declared,
-            image: 0, spare_owed: false, follow: Follow::new(), segments: Vec::new(), _backing: Vec::new(),
+            image: 0, spare_owed: false, field: false, upload: Upload::Not, follow: Follow::new(), segments: Vec::new(), _backing: Vec::new(),
             #[cfg(feature = "test-mode")] test_stall_after_exclusion: false,
             #[cfg(feature = "test-mode")] test_hold_after_exclusion: false,
             #[cfg(feature = "test-mode")] test_refuse_bind: false,
@@ -161,7 +172,7 @@ impl Screen {
     /// for it. Nothing here is needed to enter SAK, and nothing is done while
     /// the screen is up: what cannot be made leaves the screen that stands.
     pub fn follow(&mut self, gpu: &mut Gpu) {
-        if self.active { return; }
+        if self.active || self.field { return; }
         let now_ms = libthyla_rs::time::monotonic_ns() / 1_000_000;
         if self.follow.step(gpu.display_events(), now_ms) == Step::Wait { return; }
         match gpu.engine() {
@@ -239,6 +250,7 @@ impl Screen {
         }
         self.back(bytes).map_err(|_| "no memory for its pixels")?;
         let spare = RESOURCES[1 - self.image];
+        self.upload = Upload::Not;
         if self.spare_owed && !self.release_spare(gpu) {
             return Err("the device did not answer for the image before the last");
         }
@@ -265,9 +277,17 @@ impl Screen {
         let next = self.raster.pixels(self.pixels);
         render::render(next, self.width, self.height, self.scale, backdrop, model, masked)
             .map_err(|_| Error::BadField)?;
+        // Outside an episode the image may be the neutral field's, and nothing
+        // of an episode's may reach a scanned image before the exclusion
+        // `activate` makes: the field goes first, by that same exclusion.
+        if self.field && !self.active {
+            gpu.exclude_all_outputs()?;
+            self.field = false;
+        }
         unsafe { core::ptr::copy_nonoverlapping(next.as_ptr(), BASE as *mut u32, self.pixels); }
         dsb_sy();
         let image = RESOURCES[self.image];
+        self.upload = Upload::Not;
         gpu.transfer(image, 0, 0, 0, self.width, self.height)?;
         if self.active { gpu.flush(image, 0, 0, self.width, self.height)?; }
         Ok(())
@@ -293,8 +313,51 @@ impl Screen {
         self.active = true;
         Ok(())
     }
+    /// Upload the neutral field, the trusted screen's background with nothing of
+    /// an episode's, for scanout 0 to show while no compositor presents
+    /// (COMPOSITOR-SUPERVISION.md section 4). One command, so that its answer can
+    /// come late (`gap::Gap::pass`).
+    pub fn upload_field(&mut self, gpu: &mut Gpu) -> Result<(), Error> {
+        if self.active { return Err(Error::Hardware); }
+        let field = self.raster.pixels(self.pixels);
+        field.fill(render::BG);
+        unsafe { core::ptr::copy_nonoverlapping(field.as_ptr(), BASE as *mut u32, self.pixels); }
+        dsb_sy();
+        self.upload = Upload::Asked;
+        gpu.transfer(RESOURCES[self.image], 0, 0, 0, self.width, self.height)
+    }
+    /// The device's answer to `upload_field`. The image may have been painted or
+    /// remade since.
+    pub fn field_uploaded(&mut self, accepted: bool) {
+        self.upload = if accepted && self.upload == Upload::Asked { Upload::Done } else { Upload::Not };
+    }
+    /// The image holds the field, whole and as the device has it.
+    pub fn field_ready(&self) -> bool { self.upload == Upload::Done }
+    /// Bind the uploaded field to scanout 0: one command. Accepted, the display
+    /// names nothing of a client's. Never an image that is not the field: what an
+    /// episode left in it is not shown outside one.
+    pub fn bind_field(&mut self, gpu: &mut Gpu) -> Result<(), Error> {
+        if self.active || !self.field_ready() { return Err(Error::Hardware); }
+        // From the first command the display may name the image, whatever is
+        // answered: a stall is no answer.
+        self.field = true;
+        gpu.set_scanout(RESOURCES[self.image], self.width, self.height)
+    }
+    /// Have the display show the bound field: one command. Some displays show a new
+    /// scanout only at a flush.
+    pub fn flush_field(&mut self, gpu: &mut Gpu) -> Result<(), Error> {
+        gpu.flush(RESOURCES[self.image], 0, 0, self.width, self.height)
+    }
+    /// A later accepted bind, queued behind the field's, took scanout 0, or the
+    /// field's was refused.
+    pub fn field_down(&mut self) { self.field = false; }
+    pub fn field_shown(&self) -> bool { self.field }
     pub fn deactivated(&mut self) {
         self.active = false;
+        // The restore's accepted bind is queued behind any field's, or the
+        // engine is dead.
+        self.field = false;
+        self.upload = Upload::Not;
         // The device restored normal output, or its engine died and can show
         // nothing again. Erase the private staging pixels; a later episode
         // must paint a fresh complete semantic frame.

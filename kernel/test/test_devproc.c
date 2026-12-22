@@ -481,8 +481,9 @@ void test_proc_cpu_ns_running_thread(void) {
 }
 
 // A thread freed by its joiner leaves its time in its Proc's total, as a reaped
-// one does. The worker's time is read once it has published its exit (a lower
-// bound on its final run_ns: its last switch-out may still add to it).
+// one does. The worker's time is read once it has published its exit. Pinned, it
+// has switched out of this CPU by then, which charged all of it; on a peer, which
+// has no tick in the test phase, that only charge could come after the read.
 static volatile bool g_cnf_exited;
 static void cnf_worker(void) {
     u64 t0 = timer_now_ns();
@@ -502,6 +503,7 @@ void test_proc_cpu_ns_survives_thread_free(void) {
     __atomic_store_n(&g_cnf_exited, false, __ATOMIC_RELEASE);
     struct Thread *w = test_kthread_create(cnf_worker);
     TEST_ASSERT(w != NULL, "worker created");
+    w->cpu_pinned = true;   // run here, charged here: no peer's idle steals it
     ready(w);
     u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
     while (!__atomic_load_n(&g_cnf_exited, __ATOMIC_ACQUIRE) && timer_now_ns() < dl) sched();

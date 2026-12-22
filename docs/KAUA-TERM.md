@@ -141,7 +141,8 @@ kaua-term -> halcyond (ordered):
   broke a logical line at `cols`) and continues into row `i+1`, so halcyond rejoins
   the fragments and re-wraps at word boundaries (PL-3).
 - `Control { osc1936_raw(bytes) | bell | title(str) | exit(code) | winsize_ack
-  | osc7_raw(bytes) | screen_erased | sync_begin | sync_end }`
+  | osc7_raw(bytes) | screen_erased | sync_begin | sync_end
+  | terminal_binding(id) }`
   -- the kaua-term forwards OSC 1936 (Beacon-zone frames) RAW, uninterpreted
   (halcyond keeps the Beacon parser -- R5 + its format-fuzz surface), plus BEL,
   OSC 0/2 title, the hosted child's exit code, and a winsize ack. The ack answers
@@ -196,6 +197,13 @@ halcyond -> kaua-term:
 - `Text { bytes }` (H-4d-2) -- a chosen verb's command line, written to the master
   verbatim as ONE record (the compositor's `^E ^U <cmd>\n`): a bounded down-queue
   drops it whole, never half a command.
+- `Palette { bg, fg, ansi[16] }` (HALCYON-INSTRUMENT 9.4) -- a live theme
+  change; the kaua-term re-themes its vt in place and re-emits.
+- `Rebind` (down tag 4, empty body; COMPOSITOR-SUPERVISION section 10, vote
+  M101) -- after a compositor restart the kaua-term revokes its retired
+  interaction binding, binds the pts afresh against the new compositor and
+  announces the new binding (`terminal_binding`, Control subtag 9) as at
+  spawn. A kaua-term started without `--interaction` ignores it.
 - H-4d-2b: `Osc1936Raw { serial, frame }` carries the span serial the frame
   advanced the VT to; every cell record's `Cell.span` refers to one of these
   (explicit on the wire, never counted at both ends).

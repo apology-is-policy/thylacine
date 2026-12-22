@@ -425,6 +425,15 @@ build_kernel() {
         || { echo "==> device-access form check FAILED -- reach device memory through" >&2
              echo "    io_read*/io_write* (arch/arm64/mmio.h)" >&2
              exit 1; }
+    # The fid table's cap is Stratum's STM_9P_MAX_FIDS (ARCH 21.12 part 3),
+    # compared with Stratum's header rather than copied. Textual, fatal,
+    # self-testing.
+    echo "==> fid table cap check"
+    python3 "$REPO_ROOT/tools/check-fid-cap.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-fid-cap.py" --stratum "$(stratum_src_dir)" \
+        || { echo "==> fid table cap check FAILED -- P9_SESSION_FIDS_MAX must equal" >&2
+             echo "    Stratum's STM_9P_MAX_FIDS (include/stratum/9p.h)" >&2
+             exit 1; }
     echo "==> Kernel built: $KERNEL_BUILD/thylacine.elf"
     ledger "kernel ELF: BUILT ($build_type, sanitize='${sanitize_cmake:-none}', tests=$kernel_tests)"
     ls -la "$KERNEL_BUILD/thylacine.elf"
@@ -1025,6 +1034,13 @@ DOSBOXCONF
              echo "    CLAUDE.md's condensed table must carry the same rows" >&2
              exit 1; }
 
+    # A pipe in a row's text, or a blank line inside a table, hides the rest of the
+    # row when the page is rendered, and an editor shows nothing wrong.
+    echo "==> document table check (every cell of a scripture table renders)"
+    bash "$REPO_ROOT/tools/check-doc-tables.sh" \
+        || { echo "==> document table check FAILED -- see tools/check-doc-tables.sh" >&2
+             exit 1; }
+
     # A scenario needle reading across two console writes misses when another
     # process's line lands between them, and the gate reports the wrong failure.
     echo "==> console line check (a needle reads one write)"
@@ -1038,6 +1054,14 @@ DOSBOXCONF
     python3 "$REPO_ROOT/tools/check-expect-forms.py" --self-test \
         && python3 "$REPO_ROOT/tools/check-expect-forms.py" --root "$REPO_ROOT" \
         || { echo "==> expect form check FAILED -- see tools/check-expect-forms.py" >&2
+             exit 1; }
+
+    # The scenarios that read the glass take the trusted screen's ground colour
+    # from the renderer's source; a reworded declaration fails them minutes in.
+    echo "==> trusted ground check (the glass scenarios can read lictor's colour)"
+    python3 "$REPO_ROOT/tools/interactive/sak_glass.py" "$REPO_ROOT/usr/lictor/src/render.rs" \
+        || { echo "==> trusted ground check FAILED -- tools/interactive/sak_glass.py" \
+                  "finds no BG in usr/lictor/src/render.rs" >&2
              exit 1; }
 
     # libthyla-rs runs on no host, so its errno tables are checked here: each
@@ -8599,7 +8623,7 @@ stage_clade() {
         echo "    clade stage: no osmesa-prove at $BUILD_DIR/clade/gl/ -- staging without it (CL-7b GL gate will skip)"
     fi
     # Warp-3: the triangle-on-the-GPU gate binary, on the same optional +
-    # announced terms. It only ever PASSES on a virgl host (thyla-gl); on
+    # announced terms. It only ever PASSES on a virgl host (thyla-pi); on
     # a 2D box it SKIPs itself, so staging it everywhere costs nothing
     # but the bytes.
     if [[ -f "$BUILD_DIR/clade/gl/virgl-prove" ]]; then

@@ -52,9 +52,13 @@ enum {
     SYS_PUTS        = 1,
     // P4-Ib: hardware-handle creation + IRQ wait. Caller must hold
     // CAP_HW_CREATE (proc->caps). Returns hidx_t handle index (>=0)
-    // on success, -1 on permission denied / resource exhausted / arg
-    // validation failure. Maps to specs/handles.tla HandleAlloc with
-    // k \in HwKObjs precondition.
+    // on success; -T_E_ACCES on permission denied (no CAP_HW_CREATE, a
+    // resource outside a narrowed allowance, a revoke that wins the race to
+    // the commit); -T_E_MFILE on a full handle table; otherwise an errno
+    // per cause: -T_E_INVAL for a bad argument or an inadmissible kind,
+    // -T_E_BUSY for a resource already claimed, -T_E_NOSPC for a full claim
+    // table, -T_E_NOMEM for OOM. The DMA creates answer the same.
+    // Maps to specs/handles.tla HandleAlloc with k \in HwKObjs precondition.
     SYS_MMIO_CREATE = 2,    // arg: pa (x0), size (x1), rights (x2)
     SYS_IRQ_CREATE  = 3,    // arg: intid (x0), rights (x1)
     SYS_IRQ_WAIT    = 4,    // arg: handle (x0)
@@ -1636,9 +1640,12 @@ enum {
     //   R|W|MAP (never TRANSFER -- I-5): a device owner always needs read +
     //   write + map, and the handle cannot be passed, so there is no
     //   partial-rights use case. Requires CAP_HW_CREATE (like
-    //   SYS_MMIO_CREATE). Returns -1 on: cap-missing / device-not-found (an
-    //   over-large nth included) / already-claimed / BAR-assign failure /
-    //   malformed cap list / OOM.
+    //   SYS_MMIO_CREATE). Returns -T_E_ACCES on: cap-missing / a function
+    //   outside a narrowed allowance / a revoke at the commit; -T_E_MFILE on a
+    //   full handle table; -T_E_INVAL for an id past 16 bits; -T_E_NODEV for
+    //   no such function (an over-large nth included); -T_E_BUSY for a claimed
+    //   one; -T_E_NOSPC for a full claim table or a used-up BAR window; -T_E_IO
+    //   for a function that fails its setup; -T_E_NOMEM for OOM.
     SYS_PCI_CLAIM = 76,    // arg: virtio_device_id | nth<<32 (x0)
 
     // SYS_PCI_MAP_BAR(handle, vaddr, bar_index, prot) -> 0 / -1  (pci-1c)
@@ -1696,8 +1703,9 @@ enum {
     //   whole-ring, RW / no-exec) as a flow ring. Takes the I-30 registration
     //   pin (burrow_ref) + mints a kernel-scoped share_id (never 0) the kernel
     //   echoes in Rweft and claims at SYS_WEFT_MAP. The share_id is inert in any
-    //   other hand (it only maps a ring when the kernel's own Tweft round-trip
-    //   returns it), so no capability is required to mint one. -1 on: NULL Proc /
+    //   other hand: it maps a ring only when it comes back in the Rweft of a
+    //   session this Proc serves, or that relays it (SYS_WEFT_MAP). Needs CAP_HW_CREATE, because the registry is
+    //   small and global. -1 on: NULL Proc / no CAP_HW_CREATE /
     //   ring_va not an ANON-Burrow VMA start / ring_size != the Burrow size /
     //   an exec mapping / a full registry.
     SYS_WEFT_SHARE = 81,   // arg: ring_va (x0), ring_size (x1)
@@ -1706,12 +1714,15 @@ enum {
     //   NET-THROUGHPUT.md section 6). The guest side: lazily map a /net data
     //   fd's per-flow ring into the caller. Resolves data_fd -> (client, fid F)
     //   via dev9p_client_fid, issues Tweft(F) -> Rweft(share_id) on the first
-    //   zero-copy use, claims the share_id (consume-once), burrow_share_into's
+    //   zero-copy use, claims the share_id (consume-once, and only if the Proc
+    //   that serves the session made the share or, as the seat's compositor,
+    //   passes on the seat service's), burrow_share_into's
     //   the ring, and records the binding in the data Spoor's dev9p_priv.
     //   Idempotent (a second call returns the cached ring_va without a second
     //   Tweft). hint_va is reserved (v1.0 ignores it; the kernel picks the VA in
     //   the burrow-attach window). -1 on: bad fd / not a dev9p file / Tweft
-    //   failure (e.g. a server with no Tweft handler) / a bad share_id / OOM.
+    //   failure (e.g. a server with no Tweft handler) / a bad share_id / a share
+    //   that is not the server's to offer / OOM.
     SYS_WEFT_MAP = 82,     // arg: data_fd (x0), hint_va (x1)
 
     // Overcommit / I-32 (ARCH section 6.5 "The overcommit model"). A DEDICATED
@@ -1955,7 +1966,7 @@ enum {
     //   need not be the foreground group (bg) nor stopped (POSIX SIGCONT).
     SYS_TTY_CONT = 98,     // arg: fd (x0), pgid (x1)
 
-    // SYS_DMA_CREATE_WEAVE(size, rights) -> hidx / -1  (G-2; TAPESTRY.md
+    // SYS_DMA_CREATE_WEAVE(size, rights) -> hidx / < 0  (G-2; TAPESTRY.md
     //   §18.1 + §18.12 R2-F1; the ABI addition user-signed-off 2026-07-19).
     //   Identical contract to SYS_DMA_CREATE -- CAP_HW_CREATE + the I-34
     //   allowance HW_RES_DMA gate + kernel-chosen PA -- with TWO differences:
@@ -2233,7 +2244,7 @@ enum {
     //                narrowed hardware allowance, or OOM)
     SYS_RFORK = 105,
 
-    // SYS_DMA_CREATE_GPU_BO(size, rights) -> hidx / -1  (Warp-2; GPU-DESIGN.md
+    // SYS_DMA_CREATE_GPU_BO(size, rights) -> hidx / < 0  (Warp-2; GPU-DESIGN.md
     //   §6.1; the ABI addition signed off via the Warp-0 scripture commit
     //   e29cd096). Byte-for-byte the SYS_DMA_CREATE_WEAVE contract -- the SAME
     //   CAP_HW_CREATE gate + I-34 allowance HW_RES_DMA CreateBegin/CreateCommit
@@ -2271,7 +2282,7 @@ enum {
     //   weft share -- and reclaim only at count==1 (its own sole map, no client
     //   ref of ANY kind). The SUM, not mapping_count alone, is what excludes a
     //   client that has CLAIMED (holds the transferred pin) but not yet mapped
-    //   (audit F1): weft_share_claim transfers the pin BEFORE burrow_share_into
+    //   (audit F1): the claim transfers the pin BEFORE burrow_share_into
     //   bumps mapping_count. image.c's handle_count==1 && mapping_count==0
     //   eviction gate, folded to one value. NOT general introspection: no other
     //   burrow type, no other Proc, no per-kind breakdown, no kernel address (the
@@ -2427,7 +2438,12 @@ enum {
     // Kernel-bound trusted display/input endpoint; seat.h fixes the envelope.
     SYS_TRUSTED_SEAT = 121,
     // Trusted seat imports a share-admissible DMA buffer from its accepted
-    // connection peer; no raw PA is accepted. Returns non-transferable DMA fd.
+    // connection peer; no raw PA is accepted. Returns non-transferable DMA fd;
+    // -T_E_ACCES for a caller that is not the seat service, with no
+    // CAP_HW_CREATE, over the DMA allowance, or for a revoke at the commit;
+    // -T_E_BADF for a handle that is not its connection; -T_E_NOENT for an
+    // unregistered, dead or other peer's share (never which); -T_E_INVAL for
+    // an inadmissible kind.
     SYS_SEAT_IMPORT = 122,
     // Open-file nonblocking mode, shared by duplicate handles; fd, boolean.
     SYS_SET_NONBLOCK = 123,
@@ -4539,6 +4555,7 @@ int sys_unmount_for_proc(struct Proc *p, struct Spoor *mountpoint);
 s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
                                    const char *kname, u64 klen,
                                    u64 omode_raw, u64 perm_raw);
+s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va);
 s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw);
 s64 sys_write_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len);
 s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
@@ -4577,7 +4594,6 @@ s32 viv_sock_pending_error_for_test(struct Proc *p, u64 fd);
 void viv_sock_pin_hook_for_test(void (*hook)(struct Proc *, u64));
 s64 viv_socket_for_test(struct Proc *p, u64 domain, u64 type, u64 protocol);
 s64 viv_writev_for_test(struct Proc *p, u64 fd, u64 iov_va, u64 iovcnt);
-u32 pci_irq_revokes_at_commit_for_test(u32 n);
 s64 sys_fstat_for_proc(struct Proc *p, u64 hraw, struct t_stat *out_k);
 s64 sys_fsync_for_proc(struct Proc *p, hidx_t h, u64 datasync_raw);
 s64 sys_getppid_for_test(struct Proc *p);

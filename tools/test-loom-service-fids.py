@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Actual FID module REAP of a walked FID, on the shared guest/host fixture. Hold a Yip host lease.
+"""Actual FID module REAP of a walked FID and the ledger's number rule, on the shared
+guest/host fixture. Hold a Yip host lease.
 
 Sequential state/identity checks only: no proof of caller locking, protocol
 quiescence or wire effects. Retain every mutant and require its named
@@ -37,6 +38,14 @@ MUTANTS = [
     ('walk-never', '    return fid_borrow(t,nodes,source,scope,0,true,wire);',
      '    (void)source;(void)scope;(void)wire;(void)t;(void)nodes;return -T_E_BADF;',
      'an unopened FID is a WALK source'),
+    ('ledger-clunking-counted', '(p->fid_flags&LFID_BOUND) && !(p->fid_flags&LFID_CLUNKING) && p->wire_fid==wire',
+     '(p->fid_flags&LFID_BOUND) && p->wire_fid==wire',
+     "a clunking FID's number binds a walk"),
+    ('ledger-walk-unchecked',
+     '    if(fid_duplicate(t,nodes,scope,wire))return -T_E_BUSY;\n'
+     '    n->wire_fid=wire;n->fid_iounit=0;n->fid_flags=LFID_BOUND;n->state=LOOM_SERVICE_READY;',
+     '    n->wire_fid=wire;n->fid_iounit=0;n->fid_flags=LFID_BOUND;n->state=LOOM_SERVICE_READY;',
+     "a bound FID's number refuses a walk, and the refusal changes nothing"),
 ]
 
 

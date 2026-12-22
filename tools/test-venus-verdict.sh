@@ -30,7 +30,6 @@ tapestryd: gpu blob-create skipped (F_RESOURCE_BLOB not offered)
 tapestryd: gpu host3d-map skipped (F_RESOURCE_BLOB not offered)
 tapestryd: gpu hostmem-ring skipped (F_RESOURCE_BLOB not offered)
 tapestryd: warp host3d-ring skipped (blob feature not offered)
-tapestryd: warp scanout-blob probe skipped (blob feature not offered)
 tapestryd: warp presentable self-test skipped (blob feature not offered)
 EOF
 }
@@ -48,9 +47,9 @@ tapestryd: gpu blob-create guest CREATED
 tapestryd: gpu host3d-map venus-ctx MAPPED (map_info=0x1)
 tapestryd: gpu host3d-map global create refused
 tapestryd: gpu hostmem-ring MAPPED+ROUNDTRIP x2 (off_a=0x0 off_b=0x1000 cache=CACHED) teardown+remint-reuse OK
-tapestryd: warp host3d-ring venus-ctx=512 MAPPED+ROUNDTRIP refcount=1 teardown OK
+tapestryd: warp host3d-ring venus-ctx=512 MAPPED+ROUNDTRIP refcount=3 teardown OK
 tapestryd: warp ring-recreate ridx-reuse OK (destroy -> re-mint ridx 0)
-tapestryd: warp mem-recreate handle-reuse OK (alloc -> sentinel -> destroy -> re-alloc handle 0)
+tapestryd: warp mem-recreate handle-reuse OK (alloc -> sentinel -> destroy -> re-alloc handle 0, cleared=1)
 venus-prove: device-memory sentinel OK (type 0 size 4096, zero-at-map + c0deface round-tripped)
 venus-prove: placed-map de-advertised OK (76 device exts)
 venus-prove: GPU round-trip OK (vkCmdCopyBuffer 4 KiB, fenced submit, pattern survived FIRST map -- the F1 reify-at-alloc proof)
@@ -60,7 +59,6 @@ venus-prove: cap-exhaustion cycle OK (refused after 8 x 24 MiB at the hostmem ct
 venus-prove: offscreen triangle OK (render pass + SPIR-V pipeline + draw + copy-out 64x64; center red, corner blue -- the W-1 pipeline-class witness)
 venus-prove: slot-exhaustion cycles OK (253/253/253 to refusal, steady-state equal -- the F2 discriminating no-burn proof)
 venus-prove: wsi swapchain OK (headless surface -> 3 presentables 640x400 BGRA8, clear-to-red GPU-landed in image 0 + read back, acquire/present x3 through the async-present path, bo-creates 271 -> 271 (swapchain minted 0 -- the W-3d no-eager-mint proof))
-tapestryd: warp scanout-blob probe: dispatch=present neg=0x1203 pos=0x1100 attach=0x1100 attach-neg=0x1100 (shmem-class; the venus-image-class verdict lands at W-3e)
 tapestryd: warp display unbind refusal INJECTED (self-test drill) for res 85 -- condemned, unref deferred, drain expected at the next accepted scanout
 tapestryd: warp presentable self-test: shape=1 mint=1 bind=1 unbind=ok refuse=ok disable=1 flags=mappable compose=poisoned (64x64 BGRA8 stride 256)
 tapestryd: warp display real-class compose probe DEFERRED (stand-in mint, mem_id=0 -- waiting for a client blob)
@@ -127,7 +125,7 @@ check "test leg lacks server host3d venus-ctx round-trip -> UNVERIFIED" 1 "" \
 check "test leg shows server host3d FAIL (sentinel mismatch) -> UNVERIFIED" 1 "" \
       'sed "s/warp host3d-ring venus-ctx=.*/warp host3d-ring FAIL (sentinel wrote 0x1 read 0x2)/" "$t" > "$t.x" && mv "$t.x" "$t"'
 check "control leg ALSO sees server host3d venus-ctx -> UNVERIFIED" 1 \
-      'printf "tapestryd: warp host3d-ring venus-ctx=512 MAPPED+ROUNDTRIP refcount=1 teardown OK\n" >> "$c"' ""
+      'printf "tapestryd: warp host3d-ring venus-ctx=512 MAPPED+ROUNDTRIP refcount=3 teardown OK\n" >> "$c"' ""
 check "control leg lacks server host3d skip -> UNVERIFIED"       1 \
       'grep -v "warp host3d-ring skipped" "$c" > "$c.x" && mv "$c.x" "$c"' ""
 # V-3b-3c-1: the ring-recreate ridx-reuse regression witness (F1 full fix). The
@@ -145,15 +143,18 @@ check "control leg ALSO sees ring-recreate ridx-reuse -> UNVERIFIED" 1 \
 # V-3b-3c-2: the device-memory handle-reuse witness. "mem-recreate handle-reuse
 # OK" is emitted ONLY when a device-memory blob mints, round-trips a sentinel,
 # destroys (freeing its slot), and re-mints at the same handle; a regression
-# (slot not freed, or the sentinel round-trip fails) emits the FAIL form. Two
-# test-leg arms (absent, replaced-by-FAIL) prove the gate keys on the verdict;
-# the control-leg arm proves it stays venus-scoped.
+# (slot not freed, the old bytes not cleared, or the sentinel round-trip fails)
+# emits the FAIL form. Three test-leg arms (absent, replaced-by-FAIL, the clearing
+# untested) prove the gate keys on the verdict; the control-leg arm proves it stays
+# venus-scoped.
 check "test leg lacks mem-recreate handle-reuse -> UNVERIFIED" 1 "" \
       'grep -v "warp mem-recreate handle-reuse OK" "$t" > "$t.x" && mv "$t.x" "$t"'
 check "test leg shows mem-recreate FAIL (slot not freed) -> UNVERIFIED" 1 "" \
-      'sed "s/warp mem-recreate handle-reuse OK.*/warp mem-recreate FAIL (sentinel=true destroyed=true slot_freed=false remint_ok=false)/" "$t" > "$t.x" && mv "$t.x" "$t"'
+      'sed "s/warp mem-recreate handle-reuse OK.*/warp mem-recreate FAIL (cleared=true sentinel=true destroyed=true slot_freed=false remint_ok=false past_a_ring=true)/" "$t" > "$t.x" && mv "$t.x" "$t"'
+check "test leg's clearing went untested -> UNVERIFIED" 1 "" \
+      'sed "s/cleared=1)/cleared=untested)/" "$t" > "$t.x" && mv "$t.x" "$t"'
 check "control leg ALSO sees mem-recreate handle-reuse -> UNVERIFIED" 1 \
-      'printf "tapestryd: warp mem-recreate handle-reuse OK (alloc -> sentinel -> destroy -> re-alloc handle 0)\n" >> "$c"' ""
+      'printf "tapestryd: warp mem-recreate handle-reuse OK (alloc -> sentinel -> destroy -> re-alloc handle 0, cleared=1)\n" >> "$c"' ""
 # V-3b-3c-2b: the CLIENT device-memory E2E witness. "device-memory sentinel OK"
 # is emitted by thylacine-venus-prove ONLY when the full HOST_VISIBLE
 # vkAllocateMemory+vkMapMemory path succeeds (zero-at-map + sentinel round-trip)
@@ -219,28 +220,13 @@ check "control leg ALSO sees wsi swapchain OK -> UNVERIFIED" 1 \
       'grep "wsi swapchain OK" "$t" >> "$c"' ""
 check "wsi witness replaced by its no-mint FAIL form -> UNVERIFIED" 1 "" \
       'sed "s/venus-prove: wsi swapchain OK.*/THYLACINE-VENUS-PROVE FAIL: swapchain creation minted 3 renderer bo(s) (want 0 -- the no-eager-mint marker did not route)/" "$t" > "$t.x" && mv "$t.x" "$t"'
-# vkQuake-arc W-3a: the WSI probe is a MEASUREMENT (any verdict is a valid
-# boot) but it must have REPORTED -- the absent-line arm catches the #245
-# silent-vanish; the skip arms keep the control leg's positive-skip honest.
-check "test leg: scanout-blob probe never reported -> UNVERIFIED" 1 "" \
-      'grep -v "warp scanout-blob probe" "$t" > "$t.x" && mv "$t.x" "$t"'
-# r2-F2: the token-vs-verdict discriminator (the sibling replaced-by-FAIL
-# convention). A venus test leg whose probe took a SKIP is a failed leg; a
-# gate "simplified" to grep the bare token would accept it -- this sabotage
-# is what makes that hollowing visible.
-check "test leg: probe reports a SKIP not a verdict -> UNVERIFIED" 1 "" \
-      'sed "s/warp scanout-blob probe: dispatch=.*/warp scanout-blob probe skipped (host3d mint refused e=-5) -- non-venus device/" "$t" > "$t.x" && mv "$t.x" "$t"'
-check "control leg lacks scanout-blob skip -> UNVERIFIED" 1 \
-      'grep -v "warp scanout-blob probe skipped" "$c" > "$c.x" && mv "$c.x" "$c"' ""
-check "control leg ALSO carries a scanout-blob verdict -> UNVERIFIED" 1 \
-      'grep "warp scanout-blob probe: dispatch=" "$t" >> "$c"' ""
 # CAPTURE-HALF WARNING (W-3c-1 audit F2). Every string these fixtures
 # fabricate must ALSO have an alternative in `tools/warp/boot-probe.sh`'s
 # grep, or the arm is green here and red on every real boot: this suite
 # writes the line in by hand, so it is structurally blind to a capture-filter
 # gap. When you add an arm below, add its prefix there in the same edit.
-# vkQuake-arc W-3c-1: the presentable self-test is a WITNESS, so unlike the
-# probe above its arms have required VALUES -- one sabotage per arm, because
+# vkQuake-arc W-3c-1: the presentable self-test is a WITNESS, so its arms
+# have required VALUES -- one sabotage per arm, because
 # a gate keyed on the line's PRESENCE would accept a leg reporting failure
 # in any single arm (the one-sabotage-per-CLASS rule).
 check "test leg: presentable self-test never reported -> UNVERIFIED" 1 "" \

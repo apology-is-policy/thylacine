@@ -1070,10 +1070,13 @@ hkey "meta_l+shift+q"
 set saw_hup 0; set saw_panes 0; set tries 0
 while {(!$saw_hup || !$saw_panes) && $tries < 6} {
     incr tries
+    # One pattern: a match drops everything before it, the other line too.
     expect {
-        -re "halcyond: tile $B hung up \\((\\d+) ms\\)" { set saw_hup 1; lc_step "leaf $B hung up in $expect_out(1,string) ms" }
-        -re "halcyond: tile $B killed after the hangup grace" { lc_fail "leaf $B's terminal did not come down on the hangup: killed after the grace" }
-        -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*panes $N" { set saw_panes 1 }
+        -re "halcyond: tile $B (hung up \\(\\d+ ms\\)|killed after the hangup grace)|halcyond: status bar \\d+ painted \[^\\r\\n\]*panes $N" {
+            set m $expect_out(0,string)
+            if {[string match "*killed after*" $m]} { lc_fail "leaf $B's terminal did not come down on the hangup: killed after the grace" }
+            if {[string match "*hung up*" $m]} { set saw_hup 1; lc_step $m } else { set saw_panes 1 }
+        }
         -re {EXTINCTION:} { lc_extinction_fail "extinction on Super+Q" }
         timeout { lc_fail "Super+Q did not close leaf $B (hung up=$saw_hup, the footer counted $N again=$saw_panes)" }
         eof     { lc_fail "qemu exited on Super+Q" }

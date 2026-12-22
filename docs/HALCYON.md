@@ -218,7 +218,8 @@ The layout system is a direct payoff of layout-as-9P (TAPESTRY §15):
   session startup script (§13.7, H-4c): a ut script the per-user compositor
   runs at session start (rio's `-i initcmd`), driving the compositor through
   the session tool (`halcyon layout restore <name>`) -- never through the
-  shared `/dev/tapestry` mount, whose peer is the mounter (the H-4b finding).
+  `/dev/tapestry` mount, whose one connection the whole login shares (the H-4b
+  finding; the mount is each login's own since vote M104).
 - Geometry-only restore (attach-on-next-launch) is the degenerate case of the
   same format; respawn is the ambition and the default.
 
@@ -790,8 +791,10 @@ and i3's per-window title bar are the prior art, both per-window). Concretely:
   tapestryd NOWHERE today -- so the authority needs NO new syscall, `CAP_*`,
   or `SPAWN_PERM_*`: it is tapestryd reading a field the kernel already hands
   it. Empty leaves record an `owner_principal` at split (0 = the renderer's)
-  and are reaped when the principal's last live conn is gone; anyone may still
-  close an empty (today's rule). PLACEMENT is itself a capability:
+  and are reaped when the principal's last live conn that has created a
+  surface or changed the layout is gone (a login's `/dev/tapestry` mount that
+  has only been read does not count, COMPOSITOR-SUPERVISION.md section 10
+  item 7); anyone may still close an empty (today's rule). PLACEMENT is itself a capability:
   `create ... claim=<tok>` against a one-shot random token minted by reading a
   session-owned empty leaf's `pane/<id>/claim` (the client passes an opaque
   cookie and never observes placement -- the Wayland `xdg_activation` /

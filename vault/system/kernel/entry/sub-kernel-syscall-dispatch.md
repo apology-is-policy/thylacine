@@ -23,8 +23,67 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-14
+updated: 2026-12-21
 ---
+## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
+
+Every refusal of the seven that is not one of authority answers its own errno,
+where it answered the flat -1. `kobj_mmio_create`, `kobj_irq_create`, the three
+`kobj_dma_create*` and `kobj_pci_claim` take an `int *err`, the convention of
+`srv_domain_create`, and each handler returns it unchanged ([[sub-kernel-hwcap]],
+[[sub-kernel-irqfwd]]); the handlers' own checks answer directly:
+
+- EINVAL: bad rights; a bad, out-of-bound or RAM range; a DMA size of 0 or past
+  its envelope; an SGI, a PPI or an INTID past the GIC or past 32 bits; a PCI
+  device id past 16 bits; an imported share of an inadmissible kind.
+- EBUSY: an MMIO overlap, a kernel reservation included; an INTID already claimed
+  or held by a PCI function's routing, the MSI pool or the kernel; a claimed PCI
+  function.
+- ENODEV: a PCI device id no function carries, an over-large ordinal included.
+- ENOSPC: a full claim table (32 MMIO ranges, 8 PCI functions) or a used-up BAR
+  window, as `srv_domain_create`'s limit (M89).
+- EIO: a PCI function that fails its setup -- an undecodable BAR, a malformed
+  capability list, a transport that does not reset, an MSI-X table that does
+  not read back (M90).
+- ENOMEM: an allocation that fails, a failed control mapping included.
+
+`SYS_SEAT_IMPORT` checks its role first: a Proc that is not the seat service
+answers EACCES, as a missing `CAP_HW_CREATE` does; a handle that is not its
+accepted connection EBADF; a share that is unregistered, already imported, a
+dead peer's or another peer's one ENOENT, so the import never says which.
+
+`handle_hw.<create>_answers_each_cause` (MMIO, IRQ, the three DMA mints, PCI
+claim) drives every cause through the dispatcher, each one variable from a
+create that commits, and checks the live counts. The causes no request
+reaches -- an allocation, a full PCI table, a transport reset -- are armed by
+`hw_create_fault_arm_for_test` ([[sub-kernel-allowance]]). The MMIO table is
+filled with real claims. `devsrv.seat_import_gates` asserts the import's.
+
+## The hardware creates refuse authority with EACCES (2026-12-14, operator vote M83)
+
+SYS_MMIO_CREATE, SYS_IRQ_CREATE, SYS_DMA_CREATE, SYS_DMA_CREATE_WEAVE,
+SYS_DMA_CREATE_GPU_BO, SYS_PCI_CLAIM and SYS_SEAT_IMPORT answer -T_E_ACCES, as
+SYS_PCI_IRQ_CREATE has since vote M78, at each of their three refusals of
+authority: no `CAP_HW_CREATE`, a resource outside the caller's narrowed
+allowance ([[sub-kernel-allowance]]), and a revoke of that allowance that wins
+the race to the handle's commit. They answered the flat -1, which the
+libthyla-rs typed wrappers read as `InvalidArgument`; a refusal now reads
+`PermissionDenied`. The commit's answer is `allowance_handle_alloc`'s own, so
+all eight creates pass it up unchanged and a full table stays EMFILE;
+SYS_PCI_IRQ_CREATE's per-site mapping is gone. SYS_SEAT_IMPORT's kind check
+and allowance check were one condition and are two: only the allowance
+answers EACCES. Every other refusal of the seven answers its own errno since
+votes M84, M89, M90 and M91 (above). SYS_MMIO_CREATE judges its range first: a
+size of 0 or one that wraps is -T_E_INVAL whatever the allowance, which such a
+range could never be inside (`allowance.mmio_create_empty_range_is_einval`).
+
+`allowance.<create>_refusals_are_eacces` (MMIO, IRQ, the three DMA mints, PCI
+claim) drives all three refusals: no capability from an rforked child, outside
+the allowance and the race on kproc narrowed for the call, each one variable
+away from a create that commits (the same call holding the capability under a
+broad allowance; the same narrowed call with no revoke armed), and every leg
+releases its resource. `devsrv.seat_import_gates` does the same for the import.
+
 ## Every installing call answers EMFILE for a full table (2026-12-10, operator vote M75)
 
 A call that would install a handle into a Proc whose table has no free slot
@@ -33,13 +92,10 @@ SYS_OPEN's core and SYS_WALK_CREATE's (through `sys_open_finish`, which lost its
 per-core `full_rc`), SYS_WALK_OPEN, the pty watch, SYS_PIPE, SYS_HANDLE_DUP, the
 9P attaches, the srv accept, the console and note opens, and the hardware
 creates through `allowance_handle_alloc`. They answered the flat -1, or ENOMEM
-(the #80 seam's comment at the walk-open is gone). A revoked allowance keeps
-each hardware create's own refusal. `SYS_PCI_IRQ_CREATE`'s is EACCES at its
-gate and at its commit alike: a revoke that won the race between the two
-answered ENOMEM until vote M78 (2026-12-14;
-`allowance.pci_irq_create_revoke_at_commit_is_eacces`, through
-`pci_irq_revokes_at_commit_for_test`). The spawn thunks install into a fresh
-child's table, which cannot be full, and exit on a miss.
+(the #80 seam's comment at the walk-open is gone). A revoked allowance answers
+EACCES at the commit, as at the gate (votes M78 and M83, 2026-12-14; above).
+The spawn thunks install into a fresh child's table, which cannot be full, and
+exit on a miss.
 
 The Linux phenotype's `pipe2` answers the same EMFILE for a full table, and
 ENFILE -- Linux's own answer (`create_pipe_files`) -- for a pipe that cannot
@@ -291,6 +347,8 @@ protect against concurrent close/reuse. See [[sub-kernel-syscall-abi]].
 140 is SYS_ACCOUNT ([[abi-memory-account]]), whose arm serves the query on the caller's
 own account. The empty 139 reaches the unknown arm, and `syscall.native_holes_unassigned`
 pins that, with 140 as a control that does not.
+
+A record's size picks its version (`account_record_version(op, size)`: QUERY at 168 is version 1, at 192 version 2, CHILD and SET_LIMITS only version 1 at their own size); any other size is `-EINVAL` before the record is read, and `account_rec_hdr_ok` refuses a header whose version does not pair with the size. A version-2 QUERY copies out the 192-byte record; a version-1 caller still gets 168 bytes ([[sub-kernel-accounts]]).
 
 ## Trusted-seat and nonblocking entries
 

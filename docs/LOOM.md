@@ -388,8 +388,9 @@ rule below closes it.
 - **At submit, each mutated directory is checked like the sync twin.** Stat it
   (`spoor_stat_native`), then `perm_check(identity, st, W|X)`. `RENAMEAT`
   checks both directories; `LINK` checks the directory the link lands in. A
-  stat failure answers `-EIO` and a denial `-EACCES`, inline, and nothing goes
-  on the wire. The check is gated on `perm_enforced`, as the twins are.
+  stat failure answers `-EIO`, or the reason a dead session died with (`-ENODEV`
+  when its server went), and a denial `-EACCES`, inline, and nothing goes on the
+  wire. The check is gated on `perm_enforced`, as the twins are.
 - **The identity is the Loom's creator,** stamped at `SYS_LOOM_SETUP` before
   the handle publishes. `KObj_Loom` is non-transferable and non-dup-able (I-5;
   pinned in `handle.h`), so only the creator's threads can submit, and the
@@ -408,7 +409,8 @@ rule below closes it.
   submit:
   - 0 (`GID_INVALID`) means the parent directory's group (IDENTITY-DESIGN.md
     3.5 F-5), as the sync create sends, read from the parent's stat (taken for
-    it where the Dev does not enforce rwx; `-EIO` without one). A directory
+    it where the Dev does not enforce rwx; without one, the same answer as a failed
+    check's). A directory
     whose stat names no group passes none on;
   - any other value must be a group the creator is in, unless it holds
     `CAP_HOSTOWNER` or `CAP_CHOWN`: perm_wstat_check's chgrp rule applied at

@@ -37,13 +37,13 @@ use crate::chromeset::ChromeAction;
 use halcyond::raster::GlyphSource;
 use halcyond::select::{FlatRow, Sel};
 use halcyond::transcript::Transcript;
-use libthyla_rs::time::{sleep, Duration};
+use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
     t_open, t_poll, t_read, t_write, TPollFd, T_OREAD, T_OWRITE, T_POLLIN, T_WALK_OPEN_FROM_ROOT,
 };
 use tapestry::{
-    DisplayInfo, EventRing, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FOCUS, TEV_KEY, TEV_PTR_BTN,
-    TEV_PTR_MOVE,
+    DisplayInfo, EventRing, FirstConnect, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
+    TEV_FOCUS, TEV_KEY, TEV_PTR_BTN, TEV_PTR_MOVE,
 };
 
 // The per-user SESSION compositor (the `--session` body) lives in `session.rs`
@@ -70,9 +70,6 @@ mod statusset;
 
 /// evdev BTN_LEFT (the tapestry PTR_BTN `code`).
 const BTN_LEFT: u16 = 0x110;
-
-const CONNECT_TRIES: u32 = 25;
-const CONNECT_DELAY_MS: u64 = 200;
 
 fn open_path(path: &str, omode: u32) -> i64 {
     unsafe { t_open(T_WALK_OPEN_FROM_ROOT, path.as_ptr(), path.len(), omode) }
@@ -313,39 +310,22 @@ pub extern "C" fn rs_main() -> i64 {
     // blocks in ONE poll(2) over { ring.poll_fd() | /dev/consdrain } instead
     // of the ring alone, so shell output wakes the renderer at once rather
     // than at the next compositor frame tick (the frame-coupled console
-    // latency). The console surface + the ring (bounded connect retry;
-    // aurora keeps the non-SQPOLL connect()).
-    let mut ring: Option<EventRing> = None;
-    let mut surf: Option<Surface> = None;
-    for i in 0..CONNECT_TRIES {
-        let r = match EventRing::connect_sqpoll() {
-            Ok(r) => r,
-            Err(e) => {
-                if i == CONNECT_TRIES - 1 {
-                    say!("halcyond: FAIL connect {:?}", e);
-                    return 1;
-                }
-                let _ = sleep(Duration::from_millis(CONNECT_DELAY_MS));
-                continue;
-            }
-        };
-        match Surface::fullscreen_on(&r) {
-            Ok(s) => {
-                surf = Some(s);
-                ring = Some(r);
-                break;
-            }
-            Err(e) => {
-                if i == CONNECT_TRIES - 1 {
+    // latency; aurora keeps the non-SQPOLL connect()). The compositor may be
+    // between two incarnations (COMPOSITOR-SUPERVISION 6): console output waits
+    // in the drain ring, which keeps the newest.
+    let mut patience = FirstConnect::begin(monotonic_ns());
+    let (mut ring, surf) = loop {
+        match connect_console() {
+            Ok(up) => break up,
+            Err(e) => match patience.failed(monotonic_ns(), &e) {
+                Some(ms) => { let _ = sleep(Duration::from_millis(ms)); }
+                None => {
                     say!("halcyond: FAIL connect/create {:?}", e);
                     return 1;
                 }
-                let _ = sleep(Duration::from_millis(CONNECT_DELAY_MS));
-            }
+            },
         }
-    }
-    let ring = ring.unwrap();
-    let mut surf = surf.unwrap();
+    };
     let (mut w, mut h) = (surf.w as usize, surf.h as usize);
 
     // H-3b-3: the per-leaf chrome, on the same session (its root serves the
@@ -353,7 +333,7 @@ pub extern "C" fn rs_main() -> i64 {
     // first successful present and on every structural relayout (the main
     // surface's CONFIGURE) or a tile's own CONFIGURE (a focus-only epoch),
     // and pumps its tiles' queues every pass.
-    let troot = ring.root();
+    let mut troot = ring.root();
     let mut chrome = chromeset::ChromeSet::new(ring.clone());
     let mut relayout = true;
     // H-3b-4: the exit of the last completed command, taken from the
@@ -575,8 +555,9 @@ pub extern "C" fn rs_main() -> i64 {
     } else {
         say!("halcyond: /srv/halcyon post failed (inline media off; not a MAY_POST_SERVICE holder?)");
     }
+    let mut console = Console::Up(surf);
 
-    loop {
+    'pass: loop {
         // (0) The render pass runs at the TOP: pass 1 paints + presents the
         // first frame BEFORE any wait -- the scanout is first-present-wins
         // and frame ticks reach only VISIBLE surfaces, so a renderer that
@@ -585,6 +566,73 @@ pub extern "C" fn rs_main() -> i64 {
         // loop for exactly this reason).
         // (0b) Retry held input unconditionally (#129/#135).
         feed_drain(feed, &mut feed_pending, &mut feed_dropped, &mut feed_logged);
+
+        // No compositor (COMPOSITOR-SUPERVISION 6): the console keeps
+        // draining and the place channel keeps serving, so no program blocks
+        // on a full pipe; a re-attach is tried on the keeper's pace.
+        let surf = match &mut console {
+            Console::Up(surf) => surf,
+            Console::Down(pace) => {
+                let mut wait = pace.wait_ms(monotonic_ns());
+                if wait_is_bounded(feed_pending.len()) {
+                    wait = wait.min(FEED_RETRY_MS);
+                }
+                let mut fds: Vec<TPollFd> = Vec::with_capacity(1 + 4);
+                if !drain_eof {
+                    fds.push(TPollFd { fd: drain as i32, events: T_POLLIN, revents: 0 });
+                }
+                if let Some(p) = places.as_ref() {
+                    p.push_fds(&mut fds);
+                    if p.runnable() {
+                        wait = 0;
+                    }
+                }
+                let wait = wait.min(i32::MAX as u64);
+                if fds.is_empty() {
+                    let _ = sleep(Duration::from_millis(wait));
+                } else {
+                    let _ = unsafe { t_poll(fds.as_mut_ptr(), fds.len(), wait as i32) };
+                }
+                drain_console(drain, &mut t, &mut drainbuf, &mut drain_eof, &mut pending_exit);
+                if serve_places(&mut places, place_cap_for(gs.evict_pages()), mode, &mut t,
+                                &mut flat, &mut flat_seq, &mut sel, &mut placed_quiet) {
+                    dirty = true;
+                }
+                let now = monotonic_ns();
+                if pace.due(now) {
+                    match connect_console() {
+                        Ok((r, s)) => {
+                            ring = r;
+                            troot = ring.root();
+                            chrome = chromeset::ChromeSet::new(ring.clone());
+                            menus = menuset::MenuSet::new(ring.clone());
+                            status = statusset::StatusBar::new(ring.clone());
+                            rail = railset::RailBar::new(ring.clone());
+                            let _ = session::push_theme(&ring, &sheet.bundle());
+                            w = s.w as usize;
+                            h = s.h as usize;
+                            cache.clear();
+                            report_winsize(consctl, w, h, &gs);
+                            dirty = true;
+                            relayout = true;
+                            present_fails = 0;
+                            say!("halcyond: console re-attached {}x{} px", w, h);
+                            console = Console::Up(s);
+                        }
+                        Err(_) => {
+                            if !pace.failed(now) {
+                                say!(
+                                    "halcyond: no compositor came back within {} s; exiting",
+                                    tapestry::COMPOSITOR_RETURN_MS / 1000
+                                );
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                continue 'pass;
+            }
+        };
 
         // (0b') HALCYON-SCALE 6: the display + the scale, re-read whenever
         // a relayout is pending -- BEFORE the render, not beside the chrome
@@ -922,6 +970,10 @@ pub extern "C" fn rs_main() -> i64 {
                             (h as i32 / cell_h).max(1)
                         );
                     }
+                }
+                Err(TapError::Gone) => {
+                    console = console_gone(&ring, &mut chrome, &mut menus, &mut status, &mut rail);
+                    continue 'pass;
                 }
                 Err(_) => {
                     // A dropped frame, never death (#31); the next pass
@@ -1398,8 +1450,12 @@ pub extern "C" fn rs_main() -> i64 {
                     }
                     next
                 }
+                Err(TapError::Gone) => {
+                    console = console_gone(&ring, &mut chrome, &mut menus, &mut status, &mut rail);
+                    continue 'pass;
+                }
                 Err(_) => {
-                    say!("halcyond: event stream ended (compositor gone); exiting");
+                    say!("halcyond: event stream ended; exiting");
                     return 1;
                 }
             }
@@ -1449,19 +1505,27 @@ pub extern "C" fn rs_main() -> i64 {
                         timeout
                     };
                     if unsafe { t_poll(waitfds.as_mut_ptr(), nfds, timeout) } < 0 {
-                        say!("halcyond: unified poll failed (compositor gone); exiting");
+                        say!("halcyond: unified poll failed; exiting");
                         return 1;
                     }
                     match surf.poll_event() {
                         Ok(next) => next,
+                        Err(TapError::Gone) => {
+                            console = console_gone(&ring, &mut chrome, &mut menus, &mut status, &mut rail);
+                            continue 'pass;
+                        }
                         Err(_) => {
-                            say!("halcyond: event stream ended (compositor gone); exiting");
+                            say!("halcyond: event stream ended; exiting");
                             return 1;
                         }
                     }
                 }
+                Err(TapError::Gone) => {
+                    console = console_gone(&ring, &mut chrome, &mut menus, &mut status, &mut rail);
+                    continue 'pass;
+                }
                 Err(_) => {
-                    say!("halcyond: event stream ended (compositor gone); exiting");
+                    say!("halcyond: event stream ended; exiting");
                     return 1;
                 }
             }
@@ -1836,6 +1900,10 @@ pub extern "C" fn rs_main() -> i64 {
                             relayout = true;
                         }
                         Err(TapError::Busy) => {}
+                        Err(TapError::Gone) => {
+                            console = console_gone(&ring, &mut chrome, &mut menus, &mut status, &mut rail);
+                            continue 'pass;
+                        }
                         Err(e2) => {
                             say!("halcyond: reweave failed {:?}; exiting", e2);
                             return 1;
@@ -1851,8 +1919,12 @@ pub extern "C" fn rs_main() -> i64 {
             }
             ev = match surf.poll_event() {
                 Ok(next) => next,
+                Err(TapError::Gone) => {
+                    console = console_gone(&ring, &mut chrome, &mut menus, &mut status, &mut rail);
+                    continue 'pass;
+                }
                 Err(_) => {
-                    say!("halcyond: event stream ended (compositor gone); exiting");
+                    say!("halcyond: event stream ended; exiting");
                     return 1;
                 }
             };
@@ -1871,38 +1943,93 @@ pub extern "C" fn rs_main() -> i64 {
         // completed rasters into the transcript. One non-blocking pass per loop
         // (cheap when idle); a completed image bumps t.seq, so the top-of-loop
         // render shows it next pass -- the same one-pass latency as the drain.
-        {
-            // The place cap tracks the live atlas (F4): recompute from the
-            // current display-scaled atlas bound so a large scanout shrinks the
-            // place footprint instead of OOMing the shared heap.
-            let place_cap = place_cap_for(gs.evict_pages());
-            if let Some(p) = places.as_mut() {
-                p.set_max_pixels(place_cap);
-                p.service();
-                for img in p.take_completed() {
-                    let (iw, ih, n) = (img.w, img.h, img.argb.len());
-                    // The image freezes IN FRONT of the open block's rows --
-                    // the one insert this transcript makes mid-list. Bring
-                    // the selection current, then move the rows at or past
-                    // the insertion point down with their content.
-                    let at = match (mode, sel.is_some()) {
-                        (Mode::Normal, true) => {
-                            halcyond::select::refresh(&t, None, &mut flat, &mut flat_seq, sel.as_mut());
-                            Some(t.frozen_blocks().iter().map(|b| b.flat_rows()).sum::<usize>())
-                        }
-                        _ => None,
-                    };
-                    if t.inject_image(img.w, img.h, img.argb) {
-                        if let (Some(at), Some(s)) = (at, sel.as_mut()) {
-                            s.shift_from(at, 1);
-                        }
-                    }
-                    dirty = true;
-                    if let Some(k) = placed_quiet.next() {
-                        say!("halcyond: inline image placed ({}x{}, {} px; I-47; {} so far)", iw, ih, n, k);
-                    }
-                }
-            }
+        // The place cap tracks the live atlas (F4): recomputed from the
+        // current display-scaled atlas bound so a large scanout shrinks the
+        // place footprint instead of OOMing the shared heap.
+        if serve_places(&mut places, place_cap_for(gs.evict_pages()), mode, &mut t,
+                        &mut flat, &mut flat_seq, &mut sel, &mut placed_quiet) {
+            dirty = true;
         }
     }
+}
+
+/// One non-blocking pass of the inline-media place channel: each completed
+/// raster freezes into the transcript. True when one came (repaint).
+#[allow(clippy::too_many_arguments)]
+fn serve_places(
+    places: &mut Option<placesrv::PlaceServer>,
+    place_cap: u64,
+    mode: Mode,
+    t: &mut Transcript,
+    flat: &mut Vec<FlatRow>,
+    flat_seq: &mut u64,
+    sel: &mut Option<Sel>,
+    placed_quiet: &mut halcyond::paneroute::Quiet,
+) -> bool {
+    let Some(p) = places.as_mut() else {
+        return false;
+    };
+    p.set_max_pixels(place_cap);
+    p.service();
+    let mut came = false;
+    for img in p.take_completed() {
+        let (iw, ih, n) = (img.w, img.h, img.argb.len());
+        // The image freezes IN FRONT of the open block's rows -- the one
+        // insert this transcript makes mid-list. Bring the selection current,
+        // then move the rows at or past the insertion point down with their
+        // content.
+        let at = match (mode, sel.is_some()) {
+            (Mode::Normal, true) => {
+                halcyond::select::refresh(t, None, flat, flat_seq, sel.as_mut());
+                Some(t.frozen_blocks().iter().map(|b| b.flat_rows()).sum::<usize>())
+            }
+            _ => None,
+        };
+        if t.inject_image(img.w, img.h, img.argb) {
+            if let (Some(at), Some(s)) = (at, sel.as_mut()) {
+                s.shift_from(at, 1);
+            }
+        }
+        came = true;
+        if let Some(k) = placed_quiet.next() {
+            say!("halcyond: inline image placed ({}x{}, {} px; I-47; {} so far)", iw, ih, n, k);
+        }
+    }
+    came
+}
+
+/// The console surface, or the pace of the re-attach that replaces it after
+/// the compositor died (COMPOSITOR-SUPERVISION 6).
+enum Console {
+    Up(Surface),
+    Down(Reattach),
+}
+
+/// The compositor died. Every surface goes at once, the console's and each
+/// set's, before the kernel's orphan reaper takes their mappings; the sets
+/// stay empty on the dead ring until the re-attach hands them the new one.
+fn console_gone(
+    ring: &EventRing,
+    chrome: &mut chromeset::ChromeSet,
+    menus: &mut menuset::MenuSet,
+    status: &mut statusset::StatusBar,
+    rail: &mut railset::RailBar,
+) -> Console {
+    *chrome = chromeset::ChromeSet::new(ring.clone());
+    *menus = menuset::MenuSet::new(ring.clone());
+    *status = statusset::StatusBar::new(ring.clone());
+    *rail = railset::RailBar::new(ring.clone());
+    say!(
+        "halcyond: compositor gone; console re-attaching within {} s",
+        tapestry::COMPOSITOR_RETURN_MS / 1000
+    );
+    Console::Down(Reattach::begin(monotonic_ns()))
+}
+
+/// One try at a compositor, the first or one that came back: a new SQPOLL ring
+/// and the console's fullscreen surface on it. `Connect`: none is posted yet.
+fn connect_console() -> Result<(EventRing, Surface), TapError> {
+    let ring = EventRing::connect_sqpoll()?;
+    let surf = Surface::fullscreen_on(&ring)?;
+    Ok((ring, surf))
 }

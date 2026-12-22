@@ -26,6 +26,7 @@
 //     Closing the second fd frees the ring.
 
 #include "test.h"
+#include <thylacine/burrow.h>
 
 #include <thylacine/dev.h>
 #include <thylacine/errno.h>
@@ -35,6 +36,9 @@
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>   // #148: struct t_stat + the T_S_IF* type bits
 #include <thylacine/types.h>
+#include <thylacine/seat.h>
+#include <thylacine/vma.h>
+#include <thylacine/weft.h>
 #include <thylacine/9p_client.h>
 #include <thylacine/9p_wire.h>
 #include <thylacine/dev9p.h>
@@ -396,6 +400,60 @@ void test_sys_attach_9p_stamps_attacher_end(void) {
     TEST_ASSERT(r.ret >= 0 && r.attached, "a pipe attach attaches");
     TEST_EXPECT_EQ((u64)r.client_end, 0x1234ull, "client end = the attacher");
     TEST_EXPECT_EQ((u64)r.server_end, (u64)PRINCIPAL_INVALID, "no server end");
+}
+
+// A program can be its own 9P server, over two pipes, and then answers its own
+// Tweft with any id it likes. The kernel knows no Proc behind such a session, so
+// a live share the reply names is not claimed and stays its owner's. The control
+// is the same session, the same share and the same reply, with the owner stamped
+// in as the serving Proc. The owner is the seat service and there is no compositor,
+// so nobody's stripes, 0, are the compositor's as well as the session's: the relay
+// must not take the one for the other.
+void test_sys_attach_9p_claims_no_share(void) {
+    proc_test_seat_reset();
+    struct Proc *p = make_test_proc(), *owner = make_test_proc();
+    struct Burrow *v = burrow_create_anon(PAGE_SIZE, false);
+    hidx_t c2s_rd = -1, c2s_wr = -1, s2c_rd = -1, s2c_wr = -1;
+    s64 root = -1, guessed = 0, mapped = 0;
+    int pins = 0;
+    bool unknown = false, stamped = false;
+    if (p && owner && v && proc_set_seat_service(owner) == 0) {
+        struct p9_weft_geom geom = { weft_share_register(owner, v), (u32)PAGE_SIZE, 8 };
+        u8 rweft[64];
+        int n = p9_build_rweft(rweft, sizeof(rweft), 0, &geom);   // tag 0: one op at a time
+        if (geom.share_id != 0 && n > 0 &&
+            sys_pipe_for_proc(p, &c2s_rd, &c2s_wr) == 0 &&
+            sys_pipe_for_proc(p, &s2c_rd, &s2c_wr) == 0 &&
+            pa_stage(p, s2c_wr, P9_TVERSION, P9_NOTAG) == 0 &&
+            pa_stage(p, s2c_wr, P9_TATTACH, 0) == 0)
+            root = sys_attach_9p_for_proc(p, (u64)c2s_wr, (u64)s2c_rd, g_pa_aname, 1, 0, 0);
+        struct Handle h;
+        if (root >= 0 && handle_get(p, (hidx_t)root, &h) == 0) {
+            struct dev9p_priv *rp = dev9p_priv_of((struct Spoor *)h.obj);
+            unknown = rp != NULL && rp->client->server_stripes == 0;
+            if (unknown && sys_write_for_proc(p, s2c_wr, rweft, (u64)n) == n) {
+                guessed = sys_weft_map_for_proc(p, (hidx_t)root, 0);
+                pins = burrow_handle_count(v);
+                p9_client_set_server(rp->client, proc_stripes(owner));
+                stamped = sys_write_for_proc(p, s2c_wr, rweft, (u64)n) == n;
+                if (stamped) mapped = sys_weft_map_for_proc(p, (hidx_t)root, 0);
+            }
+            handle_put(&h);
+        }
+        if (s2c_wr >= 0) handle_close(p, s2c_wr);   // EOF, so the root's Tclunk ends
+        if (root >= 0) handle_close(p, (hidx_t)root);
+        weft_share_release_owner(owner);
+        vma_drain(p);
+    }
+    proc_test_seat_reset();
+    drop_test_proc(p);
+    drop_test_proc(owner);
+    if (v) burrow_unref(v);
+    TEST_ASSERT(unknown, "a session over the caller's pipes has no serving Proc");
+    TEST_EXPECT_EQ(guessed, -1, "a live share named by the caller's own reply is refused");
+    TEST_EXPECT_EQ(pins, 2, "and is not consumed: the test's reference and the registry's");
+    TEST_ASSERT(stamped, "premise: the same reply again");
+    TEST_ASSERT(mapped > 0, "control: with its owner as the serving Proc it maps");
 }
 
 // SYS_ATTACH_9P's refusals, each before a byte reaches the wire. The admitted

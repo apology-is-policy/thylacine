@@ -12,6 +12,7 @@
 // would then fail the exclusivity check spuriously).
 
 #include "test.h"
+#include <thylacine/errno.h>
 
 #include <thylacine/burrow.h>
 #include <thylacine/mmio_handle.h>     // kobj_mmio_pa_claimed
@@ -63,6 +64,22 @@ void test_pci_bar_decode_size(void) {
                    "unimplemented 32-bit mask must decode to 0");
     TEST_EXPECT_EQ(pci_bar_decode_size(0x00000000u, 0u, true), 0x0ull,
                    "full-width 64-bit mask (2^64) must decode to 0");
+}
+
+// A hostile size mask (bits 5..12 read-only zero) decodes to 0x1ff0, a size no
+// claim holds: the create says EINVAL, and the claim's caller, who gave a device
+// id and no range, hears EIO. The claim's other refusals keep their names.
+void test_pci_bar_claim_errno(void) {
+    u64 size = pci_bar_decode_size(0xffffe010u, 0u, false);
+    TEST_EXPECT_EQ(size, 0x1ff0ull, "premise: the mask decodes to no whole page");
+    int merr = 0;
+    struct KObj_MMIO *m = kobj_mmio_create(0xF00050000ull, (size_t)size, &merr);
+    TEST_ASSERT(m == NULL, "premise: the create refuses that size");
+    TEST_EXPECT_EQ(merr, -T_E_INVAL, "premise: and names the argument");
+    TEST_EXPECT_EQ(pci_bar_claim_errno(merr), -T_E_IO, "the claim names the device");
+    TEST_EXPECT_EQ(pci_bar_claim_errno(-T_E_BUSY), -T_E_BUSY, "a range held stays EBUSY");
+    TEST_EXPECT_EQ(pci_bar_claim_errno(-T_E_NOMEM), -T_E_NOMEM, "no memory stays ENOMEM");
+    TEST_EXPECT_EQ(pci_bar_claim_errno(0), -T_E_IO, "a refusal without a reason is EIO");
 }
 
 // --- pci_walk_caps hostile-layout rejection (deterministic, no hardware) -----
@@ -428,7 +445,7 @@ static bool rng_pci_present(void) {
 void test_pci_claim_rng(void) {
     if (!rng_pci_present()) return;
 
-    struct KObj_PCI *k = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0);
+    struct KObj_PCI *k = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0, NULL);
 
     // Capture everything we assert on, then unref, so the device is released
     // regardless of any assertion outcome.
@@ -475,7 +492,7 @@ void test_pci_claim_rng(void) {
 
 // Claiming a device-id with no matching VirtIO-PCI function returns NULL.
 void test_pci_claim_unknown(void) {
-    struct KObj_PCI *k = kobj_pci_claim(PCI_TEST_ABSENT_DEVICE_ID, 0);
+    struct KObj_PCI *k = kobj_pci_claim(PCI_TEST_ABSENT_DEVICE_ID, 0, NULL);
     if (k) kobj_pci_unref(k);            // defensive — should never happen
     TEST_ASSERT(k == NULL, "claim of an absent device-id should return NULL");
 }
@@ -485,8 +502,8 @@ void test_pci_claim_unknown(void) {
 void test_pci_claim_exclusive(void) {
     if (!rng_pci_present()) return;
 
-    struct KObj_PCI *k1 = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0);
-    struct KObj_PCI *k2 = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0);   // must fail while k1 alive
+    struct KObj_PCI *k1 = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0, NULL);
+    struct KObj_PCI *k2 = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0, NULL);   // must fail while k1 alive
 
     bool k1_ok      = (k1 != NULL);
     bool k2_blocked = (k2 == NULL);
@@ -495,7 +512,7 @@ void test_pci_claim_exclusive(void) {
     if (k1) kobj_pci_unref(k1);
 
     // After releasing k1, the function is re-claimable.
-    struct KObj_PCI *k3 = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0);
+    struct KObj_PCI *k3 = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0, NULL);
     bool k3_ok = (k3 != NULL);
     if (k3) kobj_pci_unref(k3);
 
@@ -508,7 +525,7 @@ void test_pci_claim_exclusive(void) {
 void test_pci_unref_releases_bars(void) {
     if (!rng_pci_present()) return;
 
-    struct KObj_PCI *k = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0);
+    struct KObj_PCI *k = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0, NULL);
     if (!k) { TEST_ASSERT(false, "rng-pci claim failed"); return; }
 
     u64  pa[PCI_BAR_COUNT];
@@ -540,7 +557,7 @@ void test_pci_live_count_balances(void) {
     if (!rng_pci_present()) return;
 
     u64 base = kobj_pci_live_count();
-    struct KObj_PCI *k = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0);
+    struct KObj_PCI *k = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0, NULL);
     u64 during = kobj_pci_live_count();
     if (k) kobj_pci_unref(k);
     u64 after = kobj_pci_live_count();
@@ -554,12 +571,11 @@ void test_pci_live_count_balances(void) {
 // claim slot taken, no handle leaked). Runs in kproc, which holds CAP_HW_CREATE,
 // so the cap gate passes and these reject on the *argument* checks.
 void test_pci_syscall_reject(void) {
-    // device_id wider than u32 -> rejected before any claim (no slot taken).
-    TEST_ASSERT(sys_pci_claim_handler(0x100000000ull, 0) < 0,
-                "SYS_PCI_CLAIM device_id > u32 must be rejected");
-    // an absent device-id -> no matching function -> -1 (kobj_pci_claim NULLs).
-    TEST_ASSERT(sys_pci_claim_handler(PCI_TEST_ABSENT_DEVICE_ID, 0) < 0,
-                "SYS_PCI_CLAIM of an absent device-id must fail");
+    // The high word is the ordinal: id 0, nth 1 names no function (no slot taken).
+    TEST_EXPECT_EQ(sys_pci_claim_handler(0x100000000ull, 0), -(s64)T_E_NODEV,
+                   "SYS_PCI_CLAIM of id 0, nth 1 names no function: ENODEV");
+    TEST_EXPECT_EQ(sys_pci_claim_handler(PCI_TEST_ABSENT_DEVICE_ID, 0), -(s64)T_E_NODEV,
+                   "SYS_PCI_CLAIM of an absent device-id: ENODEV");
     // MAP_BAR / INFO with a bad fd -> handle_get fails -> -1.
     TEST_ASSERT(sys_pci_map_bar_handler(99999, 0x40000000ull, 0, VMA_PROT_READ) < 0,
                 "SYS_PCI_MAP_BAR with a bad fd must fail");
@@ -632,7 +648,7 @@ void test_pci_claim_nth(void) {
     // nth 0 == the historical first match: resolve agrees with the claim.
     TEST_ASSERT(kobj_pci_resolve_bdf(VIRTIO_DEVICE_ID_RNG, 0, &b, &d, &f) == 0,
         "nth 0 resolve of a present device failed");
-    struct KObj_PCI *k = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0);
+    struct KObj_PCI *k = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0, NULL);
     bool got    = (k != NULL);
     bool agrees = k && (k->bus == b && k->dev == d && k->fn == f);
     if (k) kobj_pci_unref(k);
@@ -651,8 +667,8 @@ void test_pci_claim_nth(void) {
         "nth 0 and nth 1 must name DISTINCT functions");
 
     // Both are independently claimable at once (the dual-input shape).
-    struct KObj_PCI *k0 = kobj_pci_claim(VIRTIO_DEVICE_ID_INPUT, 0);
-    struct KObj_PCI *k1 = kobj_pci_claim(VIRTIO_DEVICE_ID_INPUT, 1);
+    struct KObj_PCI *k0 = kobj_pci_claim(VIRTIO_DEVICE_ID_INPUT, 0, NULL);
+    struct KObj_PCI *k1 = kobj_pci_claim(VIRTIO_DEVICE_ID_INPUT, 1, NULL);
     bool both     = (k0 != NULL) && (k1 != NULL);
     bool distinct = both && (k0->bus != k1->bus || k0->dev != k1->dev || k0->fn != k1->fn);
     if (k1) kobj_pci_unref(k1);
@@ -665,7 +681,7 @@ void test_pci_claim_nth(void) {
 // The retained whole BAR also keeps its excluded routing pages exclusive.
 void test_pci_mapping_holds_function(void) {
     if (!rng_pci_present()) return;
-    struct KObj_PCI *k = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0);
+    struct KObj_PCI *k = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0, NULL);
     TEST_ASSERT(k != NULL, "claim idle RNG for mapping lifetime");
     struct pci_map_window windows[PCI_MAP_WINDOW_MAX];
     u32 n = kobj_pci_map_windows(k, windows);
@@ -675,11 +691,11 @@ void test_pci_mapping_holds_function(void) {
     bool valid = b->kobj_pci == k && b->pa ==
         k->bars[windows[0].bar].pa + windows[0].offset;
     kobj_pci_unref(k); // ordinary handle closes; only the mapping pins k
-    struct KObj_PCI *second = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0);
+    struct KObj_PCI *second = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0, NULL);
     bool refused = second == NULL;
     if (second) kobj_pci_unref(second);
     burrow_unref(b);
-    second = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0);
+    second = kobj_pci_claim(VIRTIO_DEVICE_ID_RNG, 0, NULL);
     bool released = second != NULL;
     if (second) kobj_pci_unref(second);
     TEST_ASSERT(valid, "mapping retains PCI owner and range PA");

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-11-04
+updated: 2026-12-15
 ---
 ## Purpose
 
@@ -69,11 +69,22 @@ before the child is published ([[sub-kernel-proc]]), from a handle named in the 
 `SPAWN_EXT_ACCOUNT` tail ([[sub-kernel-syscall-dispatch]]). Login makes the session's account
 ([[sub-stratum-session]]) and joey the resident services' ([[sub-stratum-boot]]).
 
+Beside its classes an account counts 9P fid slots in `fids`: its own and every
+descendant's, in slots, outside the pool and the four classes (SHARED-MEMORY-ACCOUNTING
+section 15). `account_fid_charge` and `account_fid_refund` move one slot up the chain and
+pair as a page charge does, so a refund past zero and an account dying with slots counted
+go to `account_unpaired`. Section 15 charges every walk with a Proc, an exempt Proc's too
+(vote M96), and the count refuses nothing before FT-3b. `ACCOUNT_QUERY` version 2 shows it
+(vote M97): `account_query2_fill` is the version-1 fill followed by the triple, `used` the
+subtree's slots, `reserved` 0 and `limit` `ACCOUNT_LIMIT_NONE`. `account_record_version`
+gives the version each operation's record size carries and `account_rec_hdr_ok` holds a
+header to it, so a version-1 caller still gets exactly its 168 bytes ([[abi-memory-account]]).
+
 ## Data structures
 
 `struct MemoryAccount`: incarnation, parent, refs, depth, `used[ACCOUNT_CLASSES]` in
-pages, `limit[ACCOUNT_CLASSES]` in bytes with `ACCOUNT_LIMIT_NONE` for unset. Each level's
-`used` includes its descendants'. The root and the system cache are
+pages, `limit[ACCOUNT_CLASSES]` in bytes with `ACCOUNT_LIMIT_NONE` for unset, and `fids` in
+slots. Each level's `used` and `fids` include its descendants'. The root and the system cache are
 static, with incarnations 1 and 2, and start with a reference nothing drops.
 
 `struct page` keeps its 48 bytes. `holder` is a union of `slab_cache` and `sponsor`, and
@@ -83,8 +94,8 @@ never sponsored. `struct Proc` gained `account`, and `struct Thread` `pool_spons
 ## Concurrency
 
 No lock on a charge. It lands under whatever the allocator's caller holds, `as->lock` in a
-fault, and section 6 forbids taking an account lock there. Every field but `refs`, `used`
-and `limit` is immutable once the account can be reached, so the walk up needs nothing, and
+fault, and section 6 forbids taking an account lock there. Every field but `refs`, `used`,
+`fids` and `limit` is immutable once the account can be reached, so the walk up needs nothing, and
 depth bounds it. The counters are relaxed atomics: nothing decides on them yet. MM-2's
 first reservation brings section 6's transaction lock, taken before those locks.
 

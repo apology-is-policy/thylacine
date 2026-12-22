@@ -47,6 +47,13 @@ extern void THYLACINE_GL_DeleteContext(_THIS, SDL_GLContext context);
  * legible error rather than a null-call fault. */
 extern SDL_bool THYLACINE_GL_Available(void);
 
+/* The window's surface is replaced after the compositor's death
+ * (THYLACINE_Reattach): before, the current context bound to it finishes its
+ * rendering into the old pixels while they are still mapped; after, it is
+ * bound to the new pixels before the app can draw again. */
+extern void THYLACINE_GL_BeforeReattach(_THIS, SDL_Window *window);
+extern void THYLACINE_GL_AfterReattach(_THIS, SDL_Window *window);
+
 #endif /* SDL_VIDEO_DRIVER_THYLACINE */
 
 #endif /* SDL_thylacineopengl_h_ */

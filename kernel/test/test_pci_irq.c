@@ -44,7 +44,7 @@ void test_pci_irq_shared_tickets(void) {
         TEST_ASSERT(false, "two functions can subscribe to one line");
     }
     bool good = masked(&a) && masked(&b);
-    struct KObj_IRQ *raw = kobj_irq_create(intid);
+    struct KObj_IRQ *raw = kobj_irq_create(intid, NULL);
     good = good && raw == NULL;
     if (raw) kobj_irq_unref(raw);
     struct pci_irq_event ea, eb, replay;
@@ -102,7 +102,7 @@ void test_pci_msi_allocator(void) {
     struct gic_msi_route a, b;
     TEST_ASSERT(gic_msi_alloc(8, 0, &a), "firmware-selected MSI allocation");
     TEST_ASSERT(gic_msi_reserved(a.intid), "allocated SPI is reserved");
-    TEST_ASSERT(!kobj_irq_create(a.intid), "MSI SPI cannot become a raw IRQ");
+    TEST_ASSERT(!kobj_irq_create(a.intid, NULL), "MSI SPI cannot become a raw IRQ");
     TEST_ASSERT(!gic_intid_enabled(a.intid), "new vector is masked");
     TEST_ASSERT(gic_msi_set_pending(&a), "synthetic pending notification");
     TEST_ASSERT(gic_msi_retire(&a, true), "quiescent source drains controller");
@@ -137,7 +137,7 @@ void test_pci_restart_placement(void) {
     u64 pa[PCI_BAR_COUNT], size[PCI_BAR_COUNT];
     u64 before = kobj_pci_live_count();
     for (u32 round = 0; round < 16; round++) {
-        struct KObj_PCI *k = kobj_pci_claim(4, 0); // unused virtio RNG function
+        struct KObj_PCI *k = kobj_pci_claim(4, 0, NULL); // unused virtio RNG function
         TEST_ASSERT(k != NULL, "RNG claim/restart");
         bool same = true;
         for (u32 bar = 0; bar < PCI_BAR_COUNT; bar++) {
@@ -174,7 +174,7 @@ void test_pci_msix_rng(void) {
     if (!test_requires(virtio_pci_find_by_device_id(4, 0) != NULL, "thylacine.virtio-pci-rng", 0,
                        true, "no PCI function carries its DeviceID"))
         return;
-    struct KObj_PCI *pci = kobj_pci_claim(4, 0);
+    struct KObj_PCI *pci = kobj_pci_claim(4, 0, NULL);
     struct KObj_IRQ *irq = NULL;
     struct KObj_DMA *dma = NULL;
     const char *failure = NULL;
@@ -204,7 +204,7 @@ void test_pci_msix_rng(void) {
     RNG_W16(24, 8); RNG_W16(26, (u16)info.table_index);
     RNG_CHECK(RNG_R16(16) == info.table_index && RNG_R16(26) == info.table_index,
               "RNG accepts config and queue vector selection");
-    dma = kobj_dma_create(16384);
+    dma = kobj_dma_create(16384, NULL);
     RNG_CHECK(dma, "RNG test DMA allocation");
     u64 pa = kobj_dma_pa_at(dma, 0);
     volatile u8 *mem = pa_to_kva(pa);
@@ -295,7 +295,7 @@ void test_pci_msix_failures(void) {
                        true, "no PCI function carries its DeviceID"))
         return;
     u32 baseline = gic_msi_live_count();
-    struct KObj_PCI *pci = kobj_pci_claim(4, 0);
+    struct KObj_PCI *pci = kobj_pci_claim(4, 0, NULL);
     struct KObj_IRQ *a = NULL, *b = NULL;
     struct Thread *waiter = NULL;
     const char *failure = NULL;
@@ -315,7 +315,7 @@ void test_pci_msix_failures(void) {
     kobj_pci_unref(pci); pci = NULL;
     FAULT_CHECK(gic_msi_live_count() == baseline, "reset reclaims failed route quarantine");
     for (u32 phase = 0; phase < 3; phase++) {
-        pci = kobj_pci_claim(4, 0);
+        pci = kobj_pci_claim(4, 0, NULL);
         FAULT_CHECK(pci, "fresh claim after reset");
         a = pci_irq_create(pci, PCI_IRQ_MSIX, 0, &error);
         b = pci_irq_create(pci, PCI_IRQ_MSIX, 1, &error);

@@ -390,7 +390,8 @@ struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t l
     v->order         = 0;
     // Adopt the caller's ref (loom_register_handles "adopt the caller's ref"
     // discipline) — stored directly, no spoor_ref bump. burrow_free_internal
-    // spoor_clunks it on the last unref (the I-30 pin held for the Burrow's life).
+    // drops it on the last unref (the I-30 pin held for the Burrow's life):
+    // spoor_clunk, or spoor_unkeep once burrow_keep_spoor made it the cache's.
     v->spoor         = spoor;
     v->file_offset   = file_offset;
     v->file_exec     = exec;
@@ -401,6 +402,15 @@ struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t l
     v->file_qid_path = spoor->qid.path;
     g_vmo_created++;
     return v;
+}
+
+void burrow_keep_spoor(struct Burrow *v) {
+    if (!v || v->magic != VMO_MAGIC || v->type != BURROW_TYPE_FILE || !v->spoor)
+        extinction("burrow_keep_spoor of no live FILE BURROW");
+    if (v->spoor_kept) extinction("burrow_keep_spoor twice");
+    // The caller's handle reference keeps v from its free, which alone reads this.
+    v->spoor_kept = true;
+    spoor_keep(v->spoor);
 }
 
 // Overcommit / I-32: the demand-ZERO anonymous Burrow (ARCH §6.5 "The overcommit
@@ -1025,10 +1035,10 @@ static void burrow_free_internal(struct Burrow *v) {
         break;
     case BURROW_TYPE_FILE:
         // REVENANT / I-36: free every resident demand-paged page (order 0
-        // each), then the sparse array, then clunk the adopted backing Spoor.
+        // each), then the sparse array, then let the backing Spoor go.
         // Runs at {handle_count==0 && mapping_count==0}, so no VMA maps this
         // Burrow and no concurrent fault touches the pagemap -- the walk needs no
-        // lock. spoor_clunk (dev->close + unref) may sleep (a 9P Tclunk);
+        // lock. The Spoor's last drop runs dev->close, which may sleep;
         // burrow_free_internal runs OUTSIDE v->lock (leaf discipline), so the
         // sleep is safe. The spoor==NULL double-free guard mirrors MMIO/DMA.
         if (!v->spoor)
@@ -1041,7 +1051,8 @@ static void burrow_free_internal(struct Burrow *v) {
             burrow_payer_release(v);
         if (pagemap_live(&v->pm))
             pagemap_destroy(&v->pm, file_put_page, NULL);
-        spoor_clunk(v->spoor);
+        if (v->spoor_kept) spoor_unkeep(v->spoor);
+        else               spoor_clunk(v->spoor);
         v->spoor = NULL;
         break;
     case BURROW_TYPE_ANON_LAZY:

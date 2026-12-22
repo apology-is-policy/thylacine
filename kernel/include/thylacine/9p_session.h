@@ -38,9 +38,10 @@
 //         (ARCH 21.11) refuses to return a tag whose entry is currently
 //         active.
 //
-//   I-11  Per-session fid identity stable across open lifetime —
-//         fid_bind/fid_unbind are explicit; SendClunk Send-time-unbinds
-//         per spec's client discipline.
+//   I-11  Per-session fid identity stable across open lifetime — a
+//         fid's number is its slot, handed out by the walk's reservation
+//         only while FREE; SendClunk Send-time-unbinds per spec's client
+//         discipline and keeps the slot reserved until the Rclunk.
 //
 //   OutOfOrderCorrectness — dispatch_rmsg uses tag-indexed lookup
 //         (p9_session_entry), not arrival-order, to apply the state
@@ -107,16 +108,20 @@
 #define P9_OPS_MAX                  32767u
 #define P9_ASYNC_MAX                16384u
 
-// Max bound fids per session. 256 was comfortable for FS workloads but
-// bound the #198 GL client: a warp program holds one fid per live BO
-// mapping on its /srv/warp session, so Quake-class texture sets blew
-// past 256 (silently -- the refusal at 9p_session.c is kernel-side,
-// invisible to both the client's and the server's diagnostics; that
-// silence cost the hunt a full instrumented round). 1024 matches
-// PROC_HANDLE_MAX, since each bound fid wires a kernel-side handle
-// anyway; Stratum's server caps at 4096 (STM_9P_MAX_FIDS). Cost: the
-// bound_fids array grows 1 KiB -> 4 KiB per session.
-#define P9_SESSION_MAX_FIDS         1024u
+// The fid table (ARCH 21.12 parts 3, 4 and 6). A fid's number is its slot's
+// index. The table starts at one chunk and grows a chunk at a time, at a
+// walk's reservation, up to P9_SESSION_FIDS_MAX: Stratum's STM_9P_MAX_FIDS,
+// which tools/check-fid-cap.py compares with Stratum's header at build time.
+// The last P9_FID_RESERVE slots are the TCB's (proc_resource_exempt).
+#define P9_SESSION_FIDS_MAX         4096u
+#define P9_FID_CHUNK                64u
+#define P9_FID_CHUNKS               (P9_SESSION_FIDS_MAX / P9_FID_CHUNK)
+#define P9_FID_RESERVE              256u
+
+_Static_assert(P9_SESSION_FIDS_MAX % P9_FID_CHUNK == 0,
+               "the fid table grows in whole chunks up to its cap");
+_Static_assert(P9_FID_RESERVE < P9_SESSION_FIDS_MAX,
+               "the reserve leaves slots for Procs that are not exempt");
 
 // Magic for struct lifetime discipline (R9 F148 mirror — see
 // `docs/reference/39-hw-handles.md` caveat #2). Clobbered on destroy.
@@ -172,10 +177,12 @@ struct p9_outstanding {
     // task-#56 netd tail). Like awaiting_flush it is EXCLUDED from
     // any_outstanding_on_fid: the op is cancelled and will not act on its
     // fid, so it must not refuse the #294 cancel-then-close Tclunk. Its late
-    // reply's only reachable fid mutation is a walk-family fid_bind on a
-    // FRESH monotonic new_fid -- conflict-free with any post-exclusion fid
-    // op (the Rattach arm also binds, but an abandoned attach exists only on
-    // a private pre-publish client with no survivor to dispatch it).
+    // reply's only reachable fid mutation is a walk-family bind into the
+    // slot the walk still holds, whose number is handed to nobody else until
+    // that reply or teardown (ARCH 21.12 part 4) -- conflict-free with any
+    // post-exclusion fid op (the Rattach arm also binds, but an abandoned
+    // attach exists only on a private pre-publish client with no survivor to
+    // dispatch it).
     bool abandoned;
     // The request's frame reached the wire: p9_session_mark_sent at every push,
     // a blocking one in its own lock hold, the private engine's and handshake's
@@ -208,6 +215,15 @@ struct p9_outstanding {
     // (p9_session_mark_sent) or the slot is released. Counted in
     // p9_session.n_unsent_slots.
     bool slot_unsent;
+    // The held slot's request is for an exempt Proc (proc_resource_exempt):
+    // the TCB's. Meaningful only with holds_slot. A walk at the reserve
+    // boundary waits only for the others (ARCH 21.12 part 6), counted in
+    // p9_session.n_reserved_nonexempt.
+    bool slot_exempt;
+    // A Tclunk built for a fid queued to the closer, and whether a Proc that is
+    // not exempt queued it: a take-back queues the fid again.
+    bool clunk_queued;
+    bool clunk_queued_ne;
     // The client's registration for the op's reply (its struct p9_rpc), or
     // NULL. Set only on an active entry; cleared with the entry.
     void *owner;
@@ -218,6 +234,34 @@ struct p9_tag_chunk {
     struct p9_outstanding e[P9_TAG_CHUNK];
     u32                   n_active;        // active entries in this chunk
     u32                   n_sync;          // entries a sync waiter owns
+};
+
+// A chunk of the fid table: the states of P9_FID_CHUNK consecutive fid
+// numbers. FREE: no fid, the number may be handed out. RESERVED: an
+// outstanding request holds the slot -- a walk for the fid it may bind, a
+// Tclunk for the fid its build unbound -- and the number is not handed out
+// until that request ends. BOUND: the server holds the fid.
+enum p9_fid_state { P9_FID_FREE = 0, P9_FID_RESERVED = 1, P9_FID_BOUND = 2 };
+
+struct p9_fid_chunk {
+    u8  state[P9_FID_CHUNK];   // enum p9_fid_state
+    u32 n_used;                // slots not FREE
+    // Bit i: slot i's charge counts against its payer's share (a walk for a
+    // Proc that is not exempt).
+    u64 share;
+    // The record slot i is charged to (ARCH 21.12 part 5), from the walk's
+    // reservation until its Tclunk's build, its refusal, a take-back, or the
+    // session's end; NULL when the slot is charged to nobody.
+    void *payer[P9_FID_CHUNK];
+    // The kernel's hand-overs of a BOUND slot (ARCH 21.12 part 7), cleared at
+    // its Tclunk's build: `parked`, a directory fid the 9P Dev keeps for reuse;
+    // `queued`, a fid queued to the closer, and `queued_ne` when the close that
+    // queued it was for a Proc that is not exempt.
+    u64 parked;
+    u64 queued;
+    u64 queued_ne;
+    // A RESERVED slot kept for a walk not built yet (p9_session_hold_slot).
+    u64 held;
 };
 
 // =============================================================================
@@ -233,20 +277,41 @@ struct p9_session {
     u32                   msize;            // proposed at init, negotiated at Rversion
     u32                   negotiated_msize; // 0 until Rversion arrives
 
-    // Fid table — linear array of bound fid values; new entries
-    // appended at n_bound_fids; unbind compacts by swap-with-last.
-    // Per `specs/9p_client.tla`, bound_fids is a SUBSET; the order
-    // doesn't matter.
-    u32                   bound_fids[P9_SESSION_MAX_FIDS];
+    // The fid table, indexed by fid number. fids0 is chunk 0 (the root's
+    // slot is in it); fid_dir[k] is chunk k for 1 <= k < n_fid_chunks, and
+    // fid_dir stays NULL until the first growth. Chunks are kept until
+    // destroy. Every slot not FREE lies below n_fid_chunks * P9_FID_CHUNK.
+    struct p9_fid_chunk   fids0;
+    struct p9_fid_chunk **fid_dir;
+    u32                   n_fid_chunks;
+    // The slots the table may allocate: P9_SESSION_FIDS_MAX from init, or
+    // what p9_session_reserve_fids allocated. Tests lower it to stand in for
+    // a chunk allocation that fails.
+    u32                   fid_alloc_limit;
     size_t                n_bound_fids;
-    // Slots held by outstanding ops (p9_outstanding.holds_slot). A new
-    // reservation needs n_bound_fids + n_reserved_slots below
-    // P9_SESSION_MAX_FIDS, so a take-back or a walk's bind always finds room.
+    // Slots held by outstanding ops (p9_outstanding.holds_slot). A slot is
+    // reserved by number, so a take-back or a walk's bind turns it back into
+    // a bound one with no search and no capacity check.
     size_t                n_reserved_slots;
+    // The reserved slots whose requests are for Procs that are not exempt.
+    size_t                n_reserved_nonexempt;
     // The reserved slots whose frames are not on the wire yet: a sender
     // stopped, or back-pressured, between its build and its push. No reply is
     // owed for them until the push, and a take-back frees them with no frame.
     size_t                n_unsent_slots;
+    // Slots held for walks not built yet (p9_session_hold_slot): in use, and
+    // waited for by nobody, as a hold is owed no reply.
+    size_t                n_held_slots;
+    // The kernel's hand-overs (ARCH 21.12 part 7): fids the 9P Dev parks, fids
+    // queued to the closer, and those of them a Proc that is not exempt queued.
+    // park_events counts parks, so a walk can tell one made after its reclaim.
+    size_t                n_parked_fids;
+    size_t                n_queued_fids;
+    size_t                n_queued_nonexempt;
+    u64                   park_events;
+    // Drops a slot's charge (fid_payer_uncharge_slot), set by the client after
+    // p9_session_init. NULL: no slot is charged, and p9_session_charge_slot refuses.
+    void                (*fid_uncharge)(void *payer, bool share);
 
     // The tag table, indexed by tag. An entry is active iff a Tmsg was
     // built under that tag and its Rmsg hasn't been dispatched yet.
@@ -278,10 +343,10 @@ struct p9_session {
 // Lifecycle.
 // =============================================================================
 
-// Initialize a session. `root_fid` is the caller-managed fid value that
-// Tattach will bind. `msize` is the client's proposal — Rversion will
-// negotiate down if the server's cap is smaller. Returns 0 on success,
-// -1 on arg violation.
+// Initialize a session. `root_fid` is the fid number Tattach will bind; it
+// must lie in the table's first chunk (below P9_FID_CHUNK), so its slot needs
+// no growth. `msize` is the client's proposal — Rversion will negotiate down
+// if the server's cap is smaller. Returns 0 on success, -1 on arg violation.
 int  p9_session_init(struct p9_session *s, u32 root_fid, u32 msize);
 
 // Tear down: clears all state, frees the grown chunks, clobbers magic.
@@ -316,36 +381,90 @@ int p9_session_send_attach(struct p9_session *s,
                            const u8 *aname, size_t aname_len,
                            u32 n_uname);
 
-// Build a Twalk that clones / walks `src_fid` into `new_fid`. Only
-// valid in state OPEN. Preconditions:
+// Build a Twalk that clones / walks `src_fid` into a new fid, whose number
+// the walk takes here: the lowest FREE slot, which it reserves, so the Rwalk
+// binds it with no capacity check (ARCH 21.12 part 4). The number is stored
+// in *new_fid. `exempt` says whether the Proc the walk is for is exempt
+// (proc_resource_exempt). Only valid in state OPEN. Preconditions:
 //   - src_fid is bound.
-//   - new_fid is NOT bound (about to be bound on Rwalk).
-//   - new_fid is NOT the root fid.
-//   - No other in-flight op targets new_fid.
 //   - nwname <= P9_MAX_WALK.
-//   - bound + reserved fid slots are below P9_SESSION_MAX_FIDS; the walk
-//     reserves the slot new_fid will bind, so its Rwalk always finds room.
+//   - p9_session_slot_room(s, exempt) is P9_SLOT_FREE: the caller grew the
+//     table if it had to (p9_session_fid_room).
+// A FREE slot is not bound, not the root, and named by no live op: a live op
+// names only bound fids and its own reserved slot.
 // `names` is an array of pointers (nwname elements); `name_lens` is
 // the matching length array. nwname == 0 is a fid clone.
 int p9_session_send_walk(struct p9_session *s,
                          u8 *out, size_t cap,
-                         u32 src_fid, u32 new_fid,
+                         u32 src_fid, bool exempt, u32 *new_fid,
                          u16 nwname,
                          const u8 *const *names,
                          const size_t *name_lens);
 
-// Build a Twalkgetattr (POUNCE, 140): send_walk's preconditions when
-// new_fid is real; new_fid == P9_NOFID is the walk-QUERY form (no fid
-// gates on the destination, nothing binds at dispatch). Dispatch binds
-// a real new_fid ONLY on a full walk (nwqid == nwname) -- the correct
+// Build a Twalkgetattr (POUNCE, 140): send_walk's preconditions and number
+// when new_fid is non-NULL; new_fid == NULL is the walk-QUERY form (P9_NOFID
+// on the wire: no destination, no slot, nothing binds at dispatch). Dispatch
+// binds the new fid ONLY on a full walk (nwqid == nwname) -- the correct
 // partial-walk semantics the multi-name pounce requires.
 int p9_session_send_walkgetattr(struct p9_session *s,
                                 u8 *out, size_t cap,
-                                u32 src_fid, u32 new_fid,
+                                u32 src_fid, bool exempt, u32 *new_fid,
                                 u64 request_mask,
                                 u16 nwname,
                                 const u8 *const *names,
                                 const size_t *name_lens);
+
+// A walk's slot, taken before its Twalk can be built: mkdir names its new
+// directory only once the Tmkdir is answered, and must not make it if that walk
+// would find no room (ARCH 21.12 part 4). The slot is RESERVED and charged by
+// p9_session_charge_slot as a walk's is, but counted apart (n_held_slots): no
+// reply is owed for it, and its holder may be stopped while the server makes the
+// directory, so a walk at its limit is refused beside it as beside a bound fid.
+// Its number, or P9_NOFID when a walk of this class would find no slot now.
+// p9_session_send_walk_held builds the walk into it; p9_session_drop_held gives
+// it back, 0, or -1 for a slot not held.
+u32 p9_session_hold_slot(struct p9_session *s, bool exempt);
+int p9_session_drop_held(struct p9_session *s, u32 fid);
+int p9_session_send_walk_held(struct p9_session *s,
+                              u8 *out, size_t cap,
+                              u32 src_fid, bool exempt, u32 held,
+                              u16 nwname,
+                              const u8 *const *names,
+                              const size_t *name_lens);
+
+// Name the payer of the slot a walk just reserved under number `fid`, which
+// holds the reference p9_client's charge took: the session drops that charge
+// through fid_uncharge when the slot ends without binding, at its Tclunk's
+// build, and at the session's end. -1, recording nothing, with no hook, a slot
+// not RESERVED, or one already charged.
+int p9_session_charge_slot(struct p9_session *s, u32 fid, void *payer, bool share);
+
+// Drop every slot's charge: the session is dead, so its server holds no fid
+// and no Tclunk will be built. The slots keep their states.
+void p9_session_drop_charges(struct p9_session *s);
+
+// The kernel takes over the clunk of a BOUND fid (ARCH 21.12 part 7), and the
+// slot's charge is dropped: PARK, the client's table keeps a directory fid for
+// reuse, counted in park_events;
+// QUEUE, the closer will send its Tclunk, queued by a close for a Proc that is
+// (`exempt`) or is not exempt, which a walk at the cap or the reserve boundary
+// waits for as it waits for a staged reservation; KEEP, the image cache keeps
+// the file. -1, changing nothing, for the root, a slot not BOUND, one already
+// queued, or one parked unless it is now queued.
+enum p9_handover { P9_HANDOVER_PARK, P9_HANDOVER_QUEUE, P9_HANDOVER_KEEP };
+int  p9_session_fid_handover(struct p9_session *s, u32 fid, enum p9_handover how,
+                             bool exempt);
+// A parked fid goes back to use. -1 unless it was parked.
+int  p9_session_fid_unpark(struct p9_session *s, u32 fid);
+// The closer could not send a queued fid's Tclunk. -1 unless it was queued.
+int  p9_session_fid_unqueue(struct p9_session *s, u32 fid);
+// Charge a BOUND slot that is charged to nobody and neither parked nor queued,
+// as p9_session_charge_slot does a reserved one. -1, recording nothing, else.
+int  p9_session_charge_bound(struct p9_session *s, u32 fid, void *payer, bool share);
+u64    p9_session_park_events(const struct p9_session *s);
+// A walk for a Proc that is not exempt finds every slot below the reserve in use
+// (ARCH 21.12 part 6).
+bool   p9_session_at_reserve(const struct p9_session *s, bool exempt);
 
 // Build a Tclunk on `fid`. Only valid in state OPEN. Preconditions:
 //   - fid is bound.
@@ -353,10 +472,12 @@ int p9_session_send_walkgetattr(struct p9_session *s,
 //   - No other in-flight op targets fid.
 // Send-time unbinds fid (the spec's canonical client-discipline shape),
 // and keeps its slot reserved until the Rclunk, so a take-back of a
-// never-sent Tclunk can always re-bind it.
+// never-sent Tclunk can always re-bind it, and the number is not handed out
+// until the server has let the fid go. `exempt`: whether the Proc the Tclunk
+// is for is exempt (ARCH 21.12 part 6).
 int p9_session_send_clunk(struct p9_session *s,
                           u8 *out, size_t cap,
-                          u32 fid);
+                          u32 fid, bool exempt);
 
 // Build a Tflush abandoning the in-flight request bearing `oldtag` (#845).
 // Valid in state VERSIONED or OPEN. Preconditions:
@@ -624,6 +745,8 @@ struct p9_dispatch_result {
     // dispatch -- a flushed or abandoned walk's late reply -- hands it to the
     // closer: the server holds it and nobody else will clunk it.
     u32            bound_new_fid;
+    // Whether the walk that bound bound_new_fid was for an exempt Proc.
+    bool           bound_exempt;
     // For walk, the parsed qids (capacity P9_MAX_WALK).
     u16            nwqid;
     struct p9_qid  qids[P9_MAX_WALK];
@@ -714,17 +837,34 @@ size_t p9_session_inflight(const struct p9_session *s);  // outstanding count
 // growing the table if every entry is held. A grown chunk stays, so this
 // may allocate; a failed allocation reads as no free tag.
 bool   p9_session_has_free_tag(struct p9_session *s);
-// Whether a walk naming a new fid would get a slot now (ARCH 21.12): FREE; OWED,
-// none free but some slot reserved for a request on the wire, whose reply frees
-// or binds it; STAGED, none free and every reserved slot's frame still off the
-// wire, so no reply is owed until a push (or a take-back frees one with no
-// frame); FULL, every slot bound.
-enum p9_slot_room { P9_SLOT_FREE, P9_SLOT_OWED, P9_SLOT_STAGED, P9_SLOT_FULL };
-enum p9_slot_room p9_session_slot_room(const struct p9_session *s);
+// Whether a walk naming a new fid, for a Proc that is (`exempt`) or is not
+// exempt, would get a slot now (ARCH 21.12). FREE: a slot is free below the
+// walker's limit (the cap, or the reserve boundary for a Proc that is not
+// exempt). GROW: none is free, but the table may grow a chunk below the
+// limit. At the limit: OWED, a reply is owed that frees or binds a slot;
+// STAGED, a request that would be owed is still off the wire, so no reply is
+// until its push (or a take-back frees its slot with no frame); FULL, nothing
+// to wait for -- ENFILE. At the reserve boundary only requests of Procs that
+// are not exempt are waited for (part 6). NOMEM (p9_session_fid_room only):
+// the table could not grow and no reply is owed -- ENOMEM.
+enum p9_slot_room { P9_SLOT_FREE, P9_SLOT_GROW, P9_SLOT_OWED, P9_SLOT_STAGED,
+                    P9_SLOT_FULL, P9_SLOT_NOMEM };
+enum p9_slot_room p9_session_slot_room(const struct p9_session *s, bool exempt);
+// As p9_session_slot_room, but GROW is resolved here: the table grows a chunk
+// (a non-sleeping allocation, under the client's lock) and the answer is FREE,
+// or, the chunk not had, OWED or STAGED while a reply is owed, else NOMEM. The
+// reservation that follows under the same lock hold finds the slot.
+enum p9_slot_room p9_session_fid_room(struct p9_session *s, bool exempt);
 // Allocate the chunks `tags` tags need now and cap the table there, for an owner that
 // pays for its memory up front and may not allocate later. Before the session is in
 // use, no lock held. 0, or -1 if an allocation failed; destroy frees what it got.
 int    p9_session_reserve_tags(struct p9_session *s, u32 tags);
+// The fid table's twin of p9_session_reserve_tags: allocate the chunks `fids`
+// fid slots need now and cap the table there. A walk past them is refused as
+// one whose chunk could not be had (ARCH 21.12 part 3). Before the session is
+// in use, no lock held. 0, or -1 if an allocation failed; destroy frees what
+// it got.
+int    p9_session_reserve_fids(struct p9_session *s, u32 fids);
 // A Tflush would get a tag now (any free entry, growing as above).
 bool   p9_session_has_flush_tag(struct p9_session *s);
 // The async share has room (P9_ASYNC_MAX less the async ops in flight).
@@ -766,8 +906,27 @@ bool  p9_session_set_owner(struct p9_session *s, u32 tag, void *owner);
 void  p9_session_mark_async(struct p9_session *s, u16 tag);
 #ifdef KERNEL_TESTS
 size_t p9_session_n_bound_fids(const struct p9_session *s);
+size_t p9_session_n_parked_fids(const struct p9_session *s);
+// Fids queued to the closer: all, or only those queued for Procs that are not exempt.
+size_t p9_session_n_queued_fids(const struct p9_session *s, bool nonexempt);
 size_t p9_session_n_reserved_slots(const struct p9_session *s);
 size_t p9_session_n_unsent_slots(const struct p9_session *s);
+size_t p9_session_n_reserved_nonexempt(const struct p9_session *s);
+size_t p9_session_n_held_slots(const struct p9_session *s);
+// The slots the table has allocated (whole chunks).
+u32    p9_session_fid_slots(const struct p9_session *s);
+// Bind FREE slots, lowest first, growing the table as a walk would, until
+// the slots in use reach `used`: a table filled by walks, for a test that is
+// not about those walks (no server holds these fids). Returns the slots in use
+// after, below `used` when the cap or fid_alloc_limit stopped it.
+size_t p9_session_fill_fids_for_test(struct p9_session *s, size_t used);
+// Free the bound fid `fid` (not the root) as its Rclunk would: for a table
+// filled by p9_session_fill_fids_for_test. 0, or -1 if `fid` is not bound or
+// is the root.
+int    p9_session_free_fid_for_test(struct p9_session *s, u32 fid);
+// Slot `fid`'s payer, and in *share whether its charge counts against the
+// payer's share; NULL (share false) for a slot charged to nobody.
+void  *p9_session_fid_payer_for_test(const struct p9_session *s, u32 fid, bool *share);
 #endif // KERNEL_TESTS
 
 #endif  // THYLACINE_9P_SESSION_H

@@ -15,7 +15,7 @@ hazards: []
 abis: []
 design: ["docs/HALCYON.md"]
 created: 2026-09-09
-updated: 2026-11-09
+updated: 2026-12-16
 ---
 ## Purpose
 
@@ -123,6 +123,12 @@ EventRing + one Loom ring), whose ring lifecycle libtapestry owns.
 - `no compositor` (connect retries exhausted) -> exit 1.
 - `not a recognized image` / a decode error (PNG or JPEG) -> exit 1 (no fallback).
 - `present failed` / `re-present failed` / `event stream ended` -> exit 1.
+- The compositor gone (`TapError::Gone` from an event, a present, the title
+  ctl or a configure; COMPOSITOR-SUPERVISION 6) -> the pass ends, dropping the
+  surface and its mapping before the kernel's reaper, and the viewer
+  re-attaches (`Surface::fullscreen_within`, the keeper's horizon), names,
+  paints and presents its decoded raster again; `no compositor came back`
+  past the horizon -> exit 1. The present retry returns `Gone` at once.
 - usage / non-UTF-8 path -> exit 2.
 
 ## Performance

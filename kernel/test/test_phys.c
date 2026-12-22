@@ -158,9 +158,9 @@ void test_phys_drain_meets_live_owners(void) {
         t[i] = test_kthread_create_with_arg(dmo_owner, (void *)(uintptr_t)i);
         TEST_ASSERT(t[i] != NULL, "thread_create_with_arg(owner) failed");
     }
-    // In-kernel tests send no idle-peer IPIs, and sched() steals only when its
-    // own tree is empty, so a ready()d owner runs on this CPU and the secondaries
-    // stay parked. Each owner is placed on a peer, which is woken to run it.
+    // In-kernel tests send no idle-peer IPIs, so a ready()d owner is queued on this
+    // CPU and no peer is sure to wake for it. Each owner is placed on a peer, which
+    // is woken to run it.
     unsigned me = smp_cpu_idx_self(), ncpu = smp_cpu_count();
     // What a failure prints: how long after the owners were placed the first
     // drain came (or, with no drain at all, how long the drainer waited), and

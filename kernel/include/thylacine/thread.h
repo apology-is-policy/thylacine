@@ -53,6 +53,16 @@ enum caught_wait {
     CAUGHT_WAIT_HOLDS   = 2,
 };
 
+// Thread.queue_mark. NEVER: no run tree has held the thread since it was made
+// (KP_ZERO). QUEUED: a run tree took it, and it may since have run, slept or been
+// stolen. CLAIMED: a test's claim took it off the tree that held it, and nothing
+// has readied it since, so no CPU can reach it.
+enum thread_queue_mark {
+    THREAD_QUEUE_NEVER   = 0,
+    THREAD_QUEUE_QUEUED  = 1,
+    THREAD_QUEUE_CLAIMED = 2,
+};
+
 // THREAD_MAGIC — sentinel set at thread_create / thread_init; checked at
 // thread_free. At offset 0 so SLUB's freelist write naturally clobbers
 // it on kmem_cache_free; subsequent thread_free reads the clobbered
@@ -176,6 +186,11 @@ struct Thread {
     // the kstack_base gate did not exclude it). Set once at thread init; never
     // mutated. Occupies on_cpu's tail padding -- no struct-size change.
     bool               cpu_pinned;
+    // enum thread_queue_mark: QUEUED at every insert into a run tree, CLAIMED by
+    // sched_claim_for_test, each under that tree's lock. thread_free refuses a
+    // QUEUED thread that has not exited: it may be on a CPU, a wait list or a
+    // tree. Occupies the pad after cpu_pinned -- no struct-size change.
+    u8                 queue_mark;
 
     // HMP foundation (deep-smp-review #864, ARCH §8.4.4): per-task utilization
     // estimate, a PELT-style signal in [0, SCHED_CAPACITY_SCALE]. Accrued while
@@ -671,7 +686,8 @@ struct Thread {
 };
 
 _Static_assert(sizeof(struct Thread) == 1808,
-               "run_tree_owner (a pointer) went in after runnable_prev: 1792 -> "
+               "queue_mark (a u8) went into the pad after cpu_pinned -- no size change. "
+               "Before that run_tree_owner (a pointer) went in after runnable_prev: 1792 -> "
                "1808 (measured with -fdump-record-layouts); the thread cache "
                "keeps 2 objects per 4 KiB slab. "
                "Before that MM-1 appended pool_sponsor (a pointer), and item 11c appended "
@@ -1001,10 +1017,12 @@ struct Thread *thread_alloc_forked(struct Proc *proc,
                                    u64 child_sp,
                                    u64 child_tls);
 
-// Release a Thread descriptor + its kstack: a kernel thread, by its joiner, or
-// a thread that never ran, by its creator. Caller must ensure the thread is not
-// current (current_thread() != t). An exited user thread is thread_reap_dead's.
-// Extincts on violation.
+// Release a Thread descriptor + its kstack, only once the thread is dead: an
+// exited kernel thread, by its joiner, or a thread no run tree has held since it
+// was made or claimed off one (sched_claim_for_test), by its creator. Caller must
+// ensure the thread is not current (current_thread() != t). An exited user thread
+// is thread_reap_dead's. Extincts on violation, a readied thread that has not
+// exited included.
 void thread_free(struct Thread *t);
 
 // The thread list's link (ARCH 7.3.1), under the caller's hold of the Proc's
@@ -1045,6 +1063,10 @@ void thread_kthread_retire(void);
 // balanced per-thread (the saved state rides prev's kstack, restored when prev
 // is switched back to). The stale pre-#101 comment ("P2-A does NOT mask IRQs")
 // was written when preemption-via-IRQ did not yet exist.
+//
+// Between switches `next` runs with IRQs on, and a tick that ends its slice queues it
+// like any thread: thread_free refuses it from then on. A test holds it first
+// (test_thread_direct).
 void thread_switch(struct Thread *next);
 
 #ifdef KERNEL_TESTS
@@ -1063,6 +1085,9 @@ extern volatile u32 g_thread_reap_pool_at_unlink;
 // Diagnostic.
 u64 thread_total_created(void);
 u64 thread_total_destroyed(void);
+
+// thread_free's verdict on t's life, without the free (scheduler.claim_frees_only_a_dead_thread).
+bool thread_free_allowed(const struct Thread *t);
 
 // The kernel suite's list of the kproc threads its tests make (kernel/test/
 // test.c): thread_release takes each kproc thread off it before the Thread can

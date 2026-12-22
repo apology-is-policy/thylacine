@@ -640,6 +640,12 @@ Under the Instrument profile (the legacy profile's i3 tree is unchanged):
    the kit does not have, because the kit's tiles are fixtures). The new empty
    leaf joins the focused tile's stack, or turns a lone tile into a stack of
    two, and the session fills it with a shell exactly as it fills a split's.
+   The pane verbs `split <id> stacked` and `split <id> tabbed` do the same for a
+   program (operator vote M111, 2026-12-21): a tile of that kind of stack gets a
+   new one beside it, any other becomes a stack of two. On a tile of the other
+   kind the verb answers `EINVAL`: a stack holds tiles, not stacks. A layout
+   restore and a session's rebuild grow every stack this way, so a stack needs
+   its headers' room, never the room its tiles would take side by side.
    A program's window from a stacked tile already joins the stack (above).
 3. **Stacking a group that holds a split is REFUSED.** `Super+S`,
    `Super+Shift+T` and the `mode` verb act on the focused tile's parent; when

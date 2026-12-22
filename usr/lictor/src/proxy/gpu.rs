@@ -3,10 +3,11 @@
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use libdriver::Error;
-use libthyla_rs::{t_open, t_close, t_weft_map, t_burrow_detach, t_weft_share,
-    t_weft_unshare, T_WALK_OPEN_FROM_ROOT, T_OREAD};
-use crate::{rpc_client::Client, gpu_api::{Info, Stats, Frees, Request, BufferRef, RingInfo}, wire::Wire};
-pub use crate::gpu_api::{HostRing, FenceTag, FenceVindication, FencedErr, Engine, FailureCause, failure_cause};
+use libthyla_rs::{t_weft_share, t_weft_unshare};
+use super::hostmem::Rings;
+use crate::{rpc_client::Client, gpu_api::{Info, First, Stats, Frees, Request, BufferRef, RingInfo}, wire::Wire};
+pub use crate::gpu_api::{FenceTag, FenceVindication, FencedErr, Engine, FailureCause, failure_cause};
+pub use super::hostmem::{HostMap, HostObject};
 pub const PAGE_SIZE: u64 = 4096;
 pub const RING_DMA_SIZE: usize = 8192;
 pub const FENCED_SLOTS: usize = 16;
@@ -14,9 +15,6 @@ pub const COMP_FSLOT: usize = FENCED_SLOTS - 1;
 pub const FLANE_DMA_SIZE: usize = FENCED_SLOTS * 0x9000 + 4096;
 pub const BLOB_FLAG_MAPPABLE: u32 = 1;
 pub const BLOB_FLAG_SHAREABLE: u32 = 2;
-pub const GPU_RESP_OK_NODATA: u32 = 0x1100;
-pub const GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
-pub const GPU_RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 pub const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
 pub const VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM: u32 = 2;
 pub fn dsb_sy() { unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); } }
@@ -25,6 +23,8 @@ pub fn prewarm(va: u64, size: usize) {
 }
 pub struct Gpu {
     client: RefCell<Client>,
+    /// Connected at the first host object: a device without them has no use for it.
+    rings: Option<Rings>,
     pub width: u32,
     pub height: u32,
     pub virgl: bool,
@@ -56,6 +56,8 @@ pub struct Gpu {
     pub capset_id: u32,
     pub capset_ver: u32,
     pub venus_capset_blob: alloc::vec::Vec<u8>,
+    /// Where this compositor starts its ids (`First`).
+    pub first: First,
     #[cfg(feature = "test-mode")]
     test_shot_at_unref: bool,
 }
@@ -64,7 +66,7 @@ impl Gpu {
         let mut client = Client::connect()?;
         let info: Info = client.call(Request::Info).map_err(|e| { let _ = libthyla_rs::t_putstr(&alloc::format!("lictor client: Info {:?}\n", e)); e })?;
         let stats = client.stats();
-        Ok(Self { client: RefCell::new(client),
+        Ok(Self { client: RefCell::new(client), rings: None,
             width: info.width,
             height: info.height,
             virgl: info.virgl,
@@ -87,6 +89,7 @@ impl Gpu {
             capset_id: info.capset_id,
             capset_ver: info.capset_ver,
             venus_capset_blob: info.venus_capset_blob,
+            first: info.first,
             #[cfg(feature = "test-mode")]
             test_shot_at_unref: false,
         })
@@ -150,38 +153,36 @@ impl Gpu {
         unsafe { t_weft_unshare(share as u64); }
         result?
     }
-    pub fn mint_host3d_ring(&mut self, res_id: u32, ctx_id: u32, len: u32, blob_id: u64) -> Result<HostRing, Error> {
+    /// A host object, cleared. `len` is rounded up to whole pages.
+    pub fn mint_host3d_ring(&mut self, res_id: u32, ctx_id: u32, len: u32, blob_id: u64) -> Result<HostObject, Error> {
         let info: Result<RingInfo, Error> = self.invoke(Request::MintHost3dRing { res_id, ctx_id, len, blob_id })?;
         let info = info?;
-        let path = alloc::format!("/srv/lictor");
-        let root = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, path.as_ptr(), path.len(), T_OREAD) };
-        if root < 0 {
-            let _: Result<(), _> = self.invoke(Request::RetireHost3dRing { resource_id: res_id });
-            return Err(Error::Hardware);
+        let object = HostObject { res_id: info.res_id, size: info.size, soiled: info.soiled };
+        match self.map_host3d_ring(&object) {
+            Ok(mut map) => { map.clear(); Ok(object) }
+            // Not cleared, so not given out.
+            Err(e) => { self.retire_host3d_ring(object); Err(e) }
         }
-        let path = alloc::format!("rings/{}", info.res_id);
-        let fd = unsafe { t_open(root, path.as_ptr(), path.len(), T_OREAD) };
-        unsafe { t_close(root); }
-        if fd < 0 {
-            let _: Result<(), _> = self.invoke(Request::RetireHost3dRing { resource_id: res_id });
-            return Err(Error::Hardware);
-        }
-        let va = unsafe { t_weft_map(fd as u64, 0) };
-        unsafe { t_close(fd); }
-        if va <= 0 {
-            let _: Result<(), _> = self.invoke(Request::RetireHost3dRing { resource_id: res_id });
-            return Err(Error::Hardware);
-        }
-        Ok(HostRing { res_id, offset: 0, va: va as u64, size: info.size, cache: info.cache })
     }
-    pub fn retire_host3d_ring(&mut self, ring: HostRing) {
-        unsafe { t_burrow_detach(ring.va, ring.size); }
-        let _: Result<(), _> = self.invoke(Request::RetireHost3dRing { resource_id: ring.res_id });
+    /// The object's memory, for as long as the answer lives.
+    pub fn map_host3d_ring(&mut self, object: &HostObject) -> Result<HostMap, Error> {
+        if self.rings.is_none() { self.rings = Some(Rings::connect()?); }
+        self.rings.as_ref().ok_or(Error::Hardware)?.map(object)
     }
-    pub fn drop_host3d_ring(&mut self, ring: HostRing) {
-        // The service's refcount-based park path also covers a refused local
-        // unmap. Never ask it to force-free an allocation another mapping pins.
-        self.retire_host3d_ring(ring);
+    /// A share of the object for the Rweft of the one client that maps it. The
+    /// broker takes an unclaimed one back at the retire.
+    pub fn share_host3d_ring(&mut self, object: &HostObject) -> Result<u64, Error> {
+        self.invoke(Request::ShareHost3dRing { resource_id: object.res_id })?
+    }
+    /// Gives the object back: at once, or once no chain can reach it and the last
+    /// program has let go of it. The broker keeps the debt; it is not asked again.
+    pub fn retire_host3d_ring(&mut self, object: HostObject) {
+        let retired: Result<Result<(), Error>, Error> =
+            self.invoke(Request::RetireHost3dRing { resource_id: object.res_id });
+        if retired.and_then(|r| r).is_err() {
+            let _ = libthyla_rs::t_putstr(&alloc::format!(
+                "lictor client: host object {} not given back\n", object.res_id));
+        }
     }
     #[cfg(feature = "test-mode")]
     pub fn pair_protocol_selftest(&mut self) -> () {
@@ -256,11 +257,6 @@ impl Gpu {
     pub fn cursor(&mut self, shape: u8, scale: u16, x: u32, y: u32, visible: bool) -> Result<(), Error> {
         self.invoke(Request::Cursor { shape, scale, x, y, visible }).unwrap_or(Err(Error::Hardware))
     }
-    pub fn set_scanout_blob_probe(&mut self, resource_id: u32, w: u32, h: u32, format: u32, stride: u32) -> Result<u32, ()> {
-        let r: Result<u32, ()> = self.invoke(Request::SetScanoutBlobProbe { resource_id, w, h, format, stride }).unwrap_or(Err(()));
-        self.scanout_answered(r == Ok(GPU_RESP_OK_NODATA));
-        r
-    }
     pub fn set_scanout_blob(&mut self, resource_id: u32, w: u32, h: u32, format: u32, stride: u32) -> Result<(), Error> {
         let r: Result<(), Error> = self.invoke(Request::SetScanoutBlob { resource_id, w, h, format, stride }).unwrap_or(Err(Error::Hardware));
         self.scanout_answered(r.is_ok());
@@ -273,9 +269,6 @@ impl Gpu {
     }
     pub fn create_presentable(&mut self, res_id: u32, ctx_id: u32, len: u32, blob_id: u64) -> Result<(), Error> {
         self.invoke(Request::CreatePresentable { res_id, ctx_id, len, blob_id }).unwrap_or(Err(Error::Hardware))
-    }
-    pub fn ctx_attach_resource_probe(&mut self, ctx_id: u32, resource_id: u32) -> Result<u32, ()> {
-        self.invoke(Request::CtxAttachResourceProbe { ctx_id, resource_id }).unwrap_or(Err(()))
     }
     pub fn transfer(&mut self, resource_id: u32, offset: u64, x: u32, y: u32, w: u32, h: u32) -> Result<(), Error> {
         self.invoke(Request::Transfer { resource_id, offset, x, y, w, h }).unwrap_or(Err(Error::Hardware))

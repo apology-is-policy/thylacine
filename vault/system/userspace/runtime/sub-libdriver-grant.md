@@ -16,9 +16,19 @@ hazards: []
 abis: []
 design: ["docs/MENAGERIE.md section 6"]
 created: 2026-08-03
-updated: 2026-09-06
+updated: 2026-12-15
 area: userspace
 ---
+## A refused probe (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
+
+`Error::Refused` names a probe the seat broker refused: Lictor closed the
+connection at its accept, because the seat could not designate this Proc.
+`run` exits such a probe with `EXIT_REFUSED` (74), which the warden's compositor
+keeper retries without counting a crash ([[sub-warden]]); from `serve` it is
+`EXIT_SERVE` as any error, since a refusal of a Proc already admitted is a real
+failure. The variant is the last of `Error`, and Lictor's wire code for it is 11
+([[sub-lictor]]).
+
 ## Purpose
 
 The four files that decide what a driver may touch. `manifest` is the schema of

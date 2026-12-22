@@ -29,6 +29,9 @@ code:
   - kernel/test/test.c
   - kernel/loom_service_fids.c
   - kernel/include/thylacine/loom_service_fids.h
+  - kernel/test/loom_fids_fixture.h
+  - tools/host-tests/loom-service-fids.c
+  - tools/test-loom-service-fids.py
   - kernel/loom_service_operation.c
   - kernel/include/thylacine/loom_service_operation.h
   - kernel/loom_service_reply.c
@@ -82,12 +85,36 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-08
+updated: 2026-12-21
 ---
+## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
+
+`loom_private_io_prepare` records the submitter's class in the wire
+(`loom_service_wire.exempt = proc_resource_exempt(p)`), since the executor builds as
+kproc, which is exempt; a WALK's `new_fid` stays `P9_NOFID` until the wire build, which asks
+`p9_session_fid_room(s, exempt)` (NOMEM answers `-P9_E_NOMEM`) and writes the number
+`p9_session_send_walk` took back into the wire; admission no longer requires one, and
+`loom_fid_commit_walk` binds the ledger node to it after the reply. READY asks
+`p9_session_slot_room(s, exempt)`. A Tclunk's build passes the same class. The protocol
+session reserves its one fid chunk up front (`p9_session_reserve_fids(..,
+LOOM_SERVICE_SLOT_COUNT)`, beside `reserve_tags`), so a private walk never allocates.
+`fid_duplicate` no longer counts a node with `LFID_CLUNKING`: the session may hand its
+number to a new walk once the Rclunk is read, before this ledger commits the clunk; until
+the Tclunk's build the fid is bound in the session, which hands nobody its number.
+Its share (FT-3a2): only the creator submits to a private Loom, so `Loom.service_fid_payer`
+holds the creator's fid payer, taken at the first WALK's prepare and dropped at `loom_free`,
+since the executor builds after the submitting call returns; the wire borrows it
+(`loom_service_wire.payer`). The build checks the share first (`-P9_E_MFILE`), charges after
+`fid_room`, and gives the charge to the slot or undoes it.
+Witness: the number-reuse leg of `loom_fids_fixture.h` (`loom.service_fid_reap`; on the
+host `tools/test-loom-service-fids.py`, mutants `ledger-clunking-counted` and
+`ledger-walk-unchecked`): a walk committed on a clunking node's number binds, and one on a
+bound node's number is `-EBUSY` and changes nothing.
+
 ## A walk on a full fid table (FT-2, 2026-11-30; ARCH 21.12)
 
 An async walk cannot wait for a fid slot in its build. The wire build
-(`kernel/loom_service_wire.c`) asks `p9_session_slot_room`: OWED or STAGED answers the
+(`kernel/loom_service_wire.c`) asks `p9_session_fid_room`: OWED or STAGED answers the
 retryable `-P9_E_AGAIN`, and FULL answers `-P9_E_NFILE`. The READY scan
 (`kernel/loom_service_ready.c`) holds a queued `P9_TWALK` back while the room is OWED or
 STAGED, so the engine's IO action reads the reply that frees a slot instead of
@@ -143,7 +170,12 @@ submitter's, so a create from a principal at neither end would be recorded as
 an end's. `MKDIR`'s and `MKNOD`'s rwx are then `perm_create_mode(mode, is_dir,
 proc_umask(who), bound_by)` ([[sub-kernel-perm]]); `bound_by` is the parent
 stat `loom_dir_writable` took, and NULL on a Dev that enforces no rwx, so there
-the umask alone applies. The op's snapshot carries those bits, and `MKNOD`
+the umask alone applies. That stat is a sync call made for an async op, so on a
+session whose server died it answers the death's reason, as the submit itself
+would (`p9_client_async_error(cl, rc)`: `T_E_NODEV` for a device-gone session,
+else `rc`; vote M107): the six gated ops had answered EIO beside an FSYNC's
+ENODEV. Test: `9p_client.loom_dirmut_dead_server_reason` (all six, each with the
+control of a session dead for another reason). The op's snapshot carries those bits, and `MKNOD`
 keeps its type; an `MKNOD` whose type is a directory takes a directory's bound
 (the round-1 F3 close: the opcode alone had chosen the file bound, so its x
 bits passed). `SYMLINK` carries no mode. `UNLINKAT`, `RENAMEAT` and `LINK`
@@ -750,7 +782,9 @@ With nothing to read it hooks every client -- a held role on the role-waiter
 list, a free one on the transport's readiness list, never both -- then the
 completion list, and sleeps on one rendezvous over all of them. A dead client
 ends nothing: its death already posted an error completion for each of its
-operations. Only the waiter's own death or stop unwinds it. The ENTER and the
+operations, with the reason it died, and an operation submitted to it later
+completes at once with the same reason (`-ENODEV` when its server went;
+[[sub-kernel-ninep-client]]). Only the waiter's own death or stop unwinds it. The ENTER and the
 poll thread share this set; the dev9p poll pump runs the same shape
 ([[sub-kernel-ninep-dev9p-poll]]).
 

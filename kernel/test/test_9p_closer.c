@@ -54,6 +54,7 @@ struct srv_rec {
     u32 nclunk;
     u32 clunk_fid[SRV_FIDS];
     u32 nwalk;
+    u32 walk_newfid; // the last Twalk's new fid, stored before nwalk moves
     u32 nflush;
     u32 nmsg;        // every request, in arrival order
     u32 nwrite;
@@ -175,6 +176,9 @@ static int rec_responder(void *ctx, const u8 *req, size_t req_len,
             r->fsync_at = r->nmsg;
             __atomic_store_n(&r->nfsync, r->nfsync + 1, __ATOMIC_RELEASE);
         } else if (type == P9_TWALK) {
+            if (req_len >= P9_HDR_LEN + 8)
+                r->walk_newfid = (u32)req[11] | (u32)req[12] << 8 |
+                                 (u32)req[13] << 16 | (u32)req[14] << 24;
             __atomic_store_n(&r->nwalk, r->nwalk + 1, __ATOMIC_RELEASE);
         } else if (type == P9_TFLUSH) {
             __atomic_store_n(&r->nflush, r->nflush + 1, __ATOMIC_RELEASE);
@@ -320,8 +324,8 @@ void test_p9_closer_exit_close_hands_off_tclunk(void) {
     bool returned = started && test_dying_done(&g_ec_thread);
     hold_reader(a->client, false);
     if (started && !returned) {
-        (void)p9_client_walk_one(a->client, 0, p9_client_alloc_fid(a->client),
-                                 (const u8 *)"u", 1, NULL);
+        u32 nudge;
+        (void)p9_client_walk_one(a->client, 0, &nudge, (const u8 *)"u", 1, NULL);
         TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_ec_thread));
     }
     if (started && test_dying_done(&g_ec_thread)) test_dying_reap(&g_ec_thread);
@@ -414,8 +418,8 @@ static void wbc_end(struct wbc *w) {
 static void wbc_unstall(struct wbc *w) {
     p9_mq_loopback_set_eagain_budget(&g_mq_a, 0);
     hold_reader(w->a->client, false);
-    (void)p9_client_walk_one(w->a->client, 0, p9_client_alloc_fid(w->a->client),
-                             (const u8 *)"u", 1, NULL);
+    u32 nudge;
+    (void)p9_client_walk_one(w->a->client, 0, &nudge, (const u8 *)"u", 1, NULL);
 }
 
 static struct test_dying g_wbc_thread;
@@ -664,8 +668,9 @@ void test_p9_closer_kthread_close_hands_off_staged_run(void) {
 }
 
 // A dying thread's last close, with a holder that may never let go (a read-only
-// map's): it can send nothing, and no last reference is coming to hand the work
-// on. So a closer lands the run and releases the lock now, with the holder alive.
+// map's reference): it can send nothing, and no last reference is coming to hand
+// the work on. So a closer lands the run and releases the lock now, with the
+// holder alive.
 static void hc_close(void *arg) {
     (void)arg;
     g_wbc_crc = dev9p.fd_close(g_t1_spoor, true);
@@ -710,8 +715,8 @@ void test_p9_closer_dying_last_close_with_holder(void) {
         own1 = w.a->client->larder.page_own_installs;
         past = larder_page_serve(&w.a->client->larder, w.f->qid.path, 0, 0,
                                  sizeof(pg), 0, pg, NULL);
-        spoor_clunk(w.f);          // the holder's
         spoor_clunk(w.f);          // the slot's
+        spoor_clunk(w.f);
         TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
@@ -738,6 +743,70 @@ void test_p9_closer_dying_last_close_with_holder(void) {
     TEST_EXPECT_EQ(st.job_errors, base.job_errors, "and it lost nothing");
     TEST_EXPECT_EQ(budget, w.budget0, "the run's budget charge came back");
     TEST_ASSERT(clunked, "the holder's drop clunked the fid");
+}
+
+// The same with the image cache's keep, which is no reference and counts as a
+// holder all the same. The cache takes no open that can stage (its keep would
+// outlive the holder's entry in the registry), so only a lock is owed.
+void test_p9_closer_dying_last_close_with_cache_keep(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w), staging = true, plain = false, took = false, started = false;
+    struct Spoor *g = NULL;
+    u32 gfid = P9_NOFID, nlock0 = 0;
+    if (opened) {
+        staging = dev9p.content_versioned(w.f);
+        struct Spoor *nc = spoor_clone(w.root);
+        struct Walkqid *wq = nc ? dev9p.walk(w.root, nc, NULL, 0) : NULL;
+        if (wq)      { walkqid_free(wq); g = nc; }
+        else if (nc) { nc->aux = NULL; spoor_unref(nc); }
+    }
+    if (g) {
+        gfid   = ((struct dev9p_priv *)g->aux)->fid;
+        plain  = dev9p.content_versioned(g);
+        took   = dev9p.lock(g, SYS_FILE_LOCK_WR, 0, 0, NULL) == 0;
+        nlock0 = __atomic_load_n(&g_rec_a.nlock, __ATOMIC_ACQUIRE);
+        spoor_ref(g);              // the cache's
+        spoor_keep(g);
+        g_t1_spoor = g;
+        g_wbc_crc  = 1;
+        started = test_dying_start(&g_wbc_thread, hc_close, NULL, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
+            test_dying_reap(&g_wbc_thread);
+        }
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_rec_a.nlock, __ATOMIC_ACQUIRE) > nlock0);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    struct p9_closer_stats st = closer_now();
+    struct srv_rec rec = g_rec_a;   // with the keep alive
+    bool kept = false;
+    if (g) {
+        spoor_clunk(g);            // the slot's: the keep is the last hold
+        kept = p9_session_fid_bound(&w.a->client->session, gfid);
+        spoor_unkeep(g);
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, gfid));
+    }
+    bool clunked = g && srv_clunked(&g_rec_a, gfid);
+    if (opened) {
+        spoor_clunk(w.f);          // the file wbc_open staged: its own hand-off
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    wbc_end(&w);
+
+    TEST_ASSERT(opened, "a session");
+    TEST_ASSERT(!staging, "the cache takes no open that can stage");
+    TEST_ASSERT(plain, "it takes one that cannot");
+    TEST_ASSERT(took, "which has a lock");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_EXPECT_EQ((u64)(s64)g_wbc_crc, 0ull, "the close reports nothing lost");
+    TEST_EXPECT_EQ((u64)rec.nlock, (u64)nlock0 + 1, "a closer released the lock beside the keep");
+    TEST_EXPECT_EQ((u64)rec.lock_type, (u64)P9_LOCK_TYPE_UNLCK, "with an unlock");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 1, "by a job");
+    TEST_ASSERT(!srv_clunked(&rec, gfid) && kept, "the keep keeps the fid");
+    TEST_ASSERT(clunked, "and its drop clunked it");
 }
 
 // That close's job fails: write() said those bytes were written and nobody reads
@@ -2024,20 +2093,21 @@ static void stalled_body(enum stall_mode mode) {
     TEST_EXPECT_EQ(p9_mq_loopback_init(&g_mq_b, rec_responder, &g_rec_b), 0, "mq B");
     struct p9_attached *b = g_st_b = closer_session(p9_mq_loopback_ops_for(&g_mq_b));
     TEST_ASSERT(b != NULL, "session B");
-    TEST_EXPECT_EQ(p9_client_walk_one(a->client, 0, 10, (const u8 *)"a", 1, NULL), 0,
-                   "A binds fid 10");
-    TEST_EXPECT_EQ(p9_client_walk_one(b->client, 0, 20, (const u8 *)"b", 1, NULL), 0,
-                   "B binds fid 20");
+    u32 fa, fb;
+    TEST_EXPECT_EQ(p9_client_walk_one(a->client, 0, &fa, (const u8 *)"a", 1, NULL), 0,
+                   "A binds a fid");
+    TEST_EXPECT_EQ(p9_client_walk_one(b->client, 0, &fb, (const u8 *)"b", 1, NULL), 0,
+                   "B binds a fid");
 
     __atomic_store_n(&g_stall.stalled, true, __ATOMIC_RELEASE);
     if (fail) p9_closer_fail_spawns_for_test(1);
     if (hold) p9_closer_hold_spawn_for_test(true);
-    TEST_EXPECT_EQ(p9_attached_defer_clunk(a, 10), 0, "A's fid to the pool");
+    TEST_EXPECT_EQ(p9_attached_defer_clunk(a, fa), 0, "A's fid to the pool");
     if (hold) {
         // A's closer is inside its spare's spawn. B's hand-off finds no closer
         // idle and a spare starting, so it leaves the spare to that spawn.
         TEST_YIELD_UNTIL(p9_closer_spawn_held_for_test());
-        TEST_EXPECT_EQ(p9_attached_defer_clunk(b, 20), 0, "B's fid to the pool");
+        TEST_EXPECT_EQ(p9_attached_defer_clunk(b, fb), 0, "B's fid to the pool");
         struct p9_closer_stats h = closer_now();
         TEST_EXPECT_EQ((u64)h.runq, (u64)1, "B waits for a closer");
         TEST_EXPECT_EQ(h.spawned, base.spawned + (fail ? 0u : 1u),
@@ -2053,10 +2123,10 @@ static void stalled_body(enum stall_mode mode) {
             TEST_EXPECT_EQ((u64)f.threads, (u64)1, "A's closer is the only one");
             TEST_EXPECT_EQ((u64)f.idle, (u64)0, "and it is busy");
         }
-        TEST_EXPECT_EQ(p9_attached_defer_clunk(b, 20), 0, "B's fid to the pool");
+        TEST_EXPECT_EQ(p9_attached_defer_clunk(b, fb), 0, "B's fid to the pool");
     }
 
-    TEST_YIELD_UNTIL(srv_clunked(&g_rec_b, 20));
+    TEST_YIELD_UNTIL(srv_clunked(&g_rec_b, fb));
     TEST_YIELD_UNTIL(closer_now().sent == base.sent + 1);
     struct p9_closer_stats st = closer_now();
     TEST_EXPECT_EQ(st.pending, base.pending + 1, "A's entry still waits on its server");
@@ -2134,9 +2204,11 @@ static struct test_dying   g_sp_dying;
 static struct p9_attached *g_sp_a;
 static int                 g_sp_rc;
 
+static u32 g_sp_fid;
+
 static void sp_clunk(void *arg) {
     (void)arg;
-    g_sp_rc = p9_client_clunk_async(g_sp_a->client, 10);
+    g_sp_rc = p9_client_clunk_async(g_sp_a->client, g_sp_fid);
 }
 
 static void self_pump_body(void) {
@@ -2144,7 +2216,8 @@ static void self_pump_body(void) {
     struct p9_attached *a = g_sp_a = closer_session(stall_init(&g_stall, &g_rec_a));
     TEST_ASSERT(a != NULL, "session");
     struct p9_client *c = a->client;
-    TEST_EXPECT_EQ(p9_client_walk_one(c, 0, 10, (const u8 *)"a", 1, NULL), 0, "binds fid 10");
+    TEST_EXPECT_EQ(p9_client_walk_one(c, 0, &g_sp_fid, (const u8 *)"a", 1, NULL), 0,
+                   "binds a fid");
 
     __atomic_store_n(&g_stall.stalled, true, __ATOMIC_RELEASE);
     g_sp_rc = 0x7fffffff;
@@ -2152,20 +2225,20 @@ static void self_pump_body(void) {
                 "sender");
     TEST_YIELD_UNTIL(test_dying_parked(&g_sp_dying) &&
                      __atomic_load_n(&g_stall.blocked, __ATOMIC_ACQUIRE));
-    TEST_ASSERT(!p9_session_fid_bound(&c->session, 10), "the build unbound the fid");
+    TEST_ASSERT(!p9_session_fid_bound(&c->session, g_sp_fid), "the build unbound the fid");
     test_dying_kill(&g_sp_dying);
     TEST_YIELD_UNTIL(test_dying_done(&g_sp_dying));
     test_dying_reap(&g_sp_dying);
     TEST_EXPECT_EQ((u64)(s64)g_sp_rc, (u64)(s64)-P9_E_AGAIN, "taken back: -P9_E_AGAIN");
     TEST_ASSERT(!c->dead, "a killed reader is not a dead server");
     TEST_ASSERT(!c->reader_active, "the reader role was let go");
-    TEST_ASSERT(p9_session_fid_bound(&c->session, 10), "the fid is bound again");
+    TEST_ASSERT(p9_session_fid_bound(&c->session, g_sp_fid), "the fid is bound again");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&c->session), (u64)0, "the tag is free");
     TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&c->session), (u64)0, "no slot held");
 
     __atomic_store_n(&g_stall.stalled, false, __ATOMIC_RELEASE);
-    TEST_EXPECT_EQ(p9_client_clunk_async(c, 10), 0, "the closer's clunk");
-    TEST_ASSERT(srv_clunked(&g_rec_a, 10), "reaches the server");
+    TEST_EXPECT_EQ(p9_client_clunk_async(c, g_sp_fid), 0, "the closer's clunk");
+    TEST_ASSERT(srv_clunked(&g_rec_a, g_sp_fid), "reaches the server");
 }
 
 void test_p9_closer_clunk_killed_while_self_pumping(void) {
@@ -2198,9 +2271,11 @@ static struct test_dying   g_fw_dying;
 static struct p9_attached *g_fw_a;
 static int                 g_fw_rc;
 
+static u32                 g_fw_fid;
+
 static void fw_walk(void *arg) {
     (void)arg;
-    g_fw_rc = p9_client_walk_one(g_fw_a->client, 0, 30, (const u8 *)"w", 1, NULL);
+    g_fw_rc = p9_client_walk_one(g_fw_a->client, 0, &g_fw_fid, (const u8 *)"w", 1, NULL);
 }
 
 void test_p9_closer_flushed_walk_fid_clunked(void) {
@@ -2222,24 +2297,30 @@ void test_p9_closer_flushed_walk_fid_clunked(void) {
                 "walker");
     TEST_YIELD_UNTIL(test_dying_parked(&g_fw_dying) &&
                      __atomic_load_n(&g_rec_a.nwalk, __ATOMIC_ACQUIRE) == 1);
+    // The walk took its number at the build; the server saw it, and the dead
+    // walker never learns it.
+    u32 wf = g_rec_a.walk_newfid;
+    TEST_ASSERT(p9_session_n_reserved_slots(&a->client->session) == 1,
+                "the walk holds its slot");
     test_dying_kill(&g_fw_dying);
     TEST_YIELD_UNTIL(test_dying_done(&g_fw_dying));
     test_dying_reap(&g_fw_dying);
     hold_reader(a->client, false);
     TEST_EXPECT_EQ((u64)(s64)g_fw_rc, (u64)(s64)-P9_E_IO, "the dead owner's walk failed");
+    TEST_EXPECT_EQ((u64)g_fw_fid, (u64)P9_NOFID, "and bound nothing for it");
     TEST_EXPECT_EQ((u64)__atomic_load_n(&g_rec_a.nflush, __ATOMIC_ACQUIRE), (u64)1,
                    "and was flushed");
 
     // A survivor's reader drains the late Rwalk, then the Rflush.
     TEST_EXPECT_EQ(p9_client_reader_pump_ready(a->client), 1, "the late Rwalk");
     TEST_EXPECT_EQ(p9_client_reader_pump_ready(a->client), 1, "the Rflush");
-    TEST_YIELD_UNTIL(srv_clunked(&g_rec_a, 30));
+    TEST_YIELD_UNTIL(srv_clunked(&g_rec_a, wf));
     TEST_YIELD_UNTIL(closer_quiet());
     struct p9_closer_stats st = closer_now();
     TEST_EXPECT_EQ(st.sent, base.sent + 1, "a closer clunked the orphan");
     TEST_EXPECT_EQ(st.live_refusals, base.live_refusals, "no refusal line");
     TEST_EXPECT_EQ(a->client->orphan_handed, (u64)1, "the fid went to the sink");
-    TEST_ASSERT(!p9_session_fid_bound(&a->client->session, 30), "fid 30 is clunked");
+    TEST_ASSERT(!p9_session_fid_bound(&a->client->session, wf), "the orphan is clunked");
 
     spoor_clunk(root);
     p9_attached_unref(a);
@@ -2264,17 +2345,18 @@ void test_p9_closer_orphan_oom_on_dead_session_quiet(void) {
     TEST_ASSERT(root != NULL, "root Spoor");
     struct p9_client *c = a->client;
     TEST_ASSERT(c->orphan_sink != NULL, "the sink is installed");
-    TEST_EXPECT_EQ(p9_client_walk_one(c, 0, 40, (const u8 *)"o", 1, NULL), 0,
-                   "binds fid 40");
+    u32 of;
+    TEST_EXPECT_EQ(p9_client_walk_one(c, 0, &of, (const u8 *)"o", 1, NULL), 0,
+                   "binds a fid");
 
     p9_client_mark_devgone(c);
     (void)p9_closer_fail_nodes_for_test(1);
     spin_lock(&c->lock);
-    int rc = c->orphan_sink(c->orphan_sink_arg, 40);
+    int rc = c->orphan_sink(c->orphan_sink_arg, of, /*exempt=*/true);
     spin_unlock(&c->lock);
     TEST_EXPECT_EQ(p9_closer_fail_nodes_for_test(0), 0u, "the sink's node failed");
     TEST_EXPECT_EQ((u64)(s64)rc, (u64)(s64)-1, "the fid was not queued");
-    TEST_ASSERT(p9_session_fid_bound(&c->session, 40), "it stays with the session");
+    TEST_ASSERT(p9_session_fid_bound(&c->session, of), "it stays with the session");
     struct p9_closer_stats st = closer_now();
     TEST_EXPECT_EQ(st.live_refusals, base.live_refusals,
                    "no refusal line: the fid died with its session");

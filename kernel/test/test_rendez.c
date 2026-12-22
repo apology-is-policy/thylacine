@@ -176,8 +176,8 @@ void test_rendez_basic_handoff(void) {
     TEST_ASSERT(consumer->rendez_blocked_on == NULL,
         "consumer's rendez backref cleared on the owner's sleep-resume (#811)");
 
-    // thread_free unlinks consumer from run tree + reclaims stack.
-    thread_free(consumer);
+    // Claimed off its run tree, then freed.
+    (void)test_kthread_claim_free(consumer);
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after consumer freed");
 }
@@ -293,10 +293,9 @@ void test_rendez_death_interrupts_sleep(void) {
         "consumer's backref points at the never-woken rendez");
 
     // Reproduce the #811 cascade's per-sleeper effect WITHOUT the machine-wide
-    // smp_resched_others() broadcast that proc_group_terminate issues: that IPI
-    // would wake the idle secondary CPUs, which would then steal this RUNNABLE
-    // consumer and race boot's thread_free under -smp > 1 (the deterministic
-    // in-kernel harness relies on secondaries staying idle). The cascade does
+    // smp_resched_others() broadcast that proc_group_terminate issues: this test
+    // is the resume path, not the broadcast. A peer that took the woken consumer
+    // would be harmless, since it is joined, never freed queued. The cascade does
     // exactly two things to a sleeping peer: publish the Proc's group_exit_msg
     // (the set-once CAS) and wakeup() the peer's rendez_blocked_on. Do both
     // here. The full proc_group_terminate -- the p->threads walk + the

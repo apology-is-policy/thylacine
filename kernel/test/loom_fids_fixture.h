@@ -5,6 +5,39 @@
 #include <thylacine/loom_service_fids.h>
 #include <thylacine/errno.h>
 #define LF_CHECK(c,msg) do { if (!(c)) return msg; } while (0)
+// The session hands a number out again once its Rclunk is read, which may
+// precede the ledger's commit of that clunk.
+static const char *loom_fids_number_reuse(struct loom_slot_table *slots,
+    struct loom_service_node_table *nodes) {
+    for (size_t i=0;i<sizeof(*slots);++i) ((u8 *)slots)[i]=0;
+    for (size_t i=0;i<sizeof(*nodes);++i) ((u8 *)nodes)[i]=0;
+    struct loom_service_ref zero={0},scope,bound,clunking,fresh;
+    struct loom_service_ref *fid[3]={&bound,&clunking,&fresh};
+    LF_CHECK(!loom_service_node_prepare(slots,nodes,LOOM_SERVICE_SCOPE,zero,&scope) &&
+             !loom_service_node_publish(slots,nodes,scope), "reuse: scope reservation");
+    nodes->nodes[scope.slot].state=LOOM_SERVICE_READY; // stand-in for CONNECT
+    for (u32 i=0;i<3;++i)
+        LF_CHECK(!loom_service_node_prepare(slots,nodes,LOOM_SERVICE_FID,scope,fid[i]) &&
+                 !loom_service_node_publish(slots,nodes,*fid[i]) &&
+                 !loom_fid_claim_walk(slots,nodes,*fid[i],scope,40+i), "reuse: three walks claimed");
+    LF_CHECK(!loom_fid_commit_walk(slots,nodes,bound,scope,40,7) &&
+             !loom_fid_release_claim(slots,nodes,bound,40) &&
+             !loom_fid_commit_walk(slots,nodes,clunking,scope,41,8) &&
+             !loom_fid_release_claim(slots,nodes,clunking,41) &&
+             !loom_fid_begin_clunk(slots,nodes,clunking,scope,50), "reuse: one FID bound, one clunking");
+    struct loom_service_node *f=&nodes->nodes[fresh.slot];
+    LF_CHECK(loom_fid_commit_walk(slots,nodes,fresh,scope,42,7)==-T_E_BUSY &&
+             f->state==LOOM_SERVICE_RESERVED && !f->fid_flags && !f->wire_fid,
+             "a bound FID's number refuses a walk, and the refusal changes nothing");
+    LF_CHECK(!loom_fid_commit_walk(slots,nodes,fresh,scope,42,8) &&
+             f->state==LOOM_SERVICE_READY && f->fid_flags==LFID_BOUND && f->wire_fid==8,
+             "a clunking FID's number binds a walk");
+    u32 wire=0;
+    LF_CHECK(!loom_fid_clunk_wire(slots,nodes,clunking,50,&wire) && wire==8 &&
+             !loom_fid_finish_clunk(slots,nodes,clunking,50) &&
+             !loom_fid_release_claim(slots,nodes,clunking,50), "the clunk completes on its own number");
+    return NULL;
+}
 static const char *loom_fids_fixture(void) {
     static struct loom_slot_table slots;
     static struct loom_service_node_table nodes;
@@ -65,7 +98,7 @@ static const char *loom_fids_fixture(void) {
              !slots.slots[scope.slot].pins && slots.slots[walked.slot].phase==LSLOT_FREE &&
              slots.slots[borrowed.slot].phase==LSLOT_FREE && slots.slots[opened.slot].phase==LSLOT_FREE,
              "the FIDs of a retired scope reap and release it");
-    return NULL;
+    return loom_fids_number_reuse(&slots,&nodes);
 }
 #undef LF_CHECK
 #endif

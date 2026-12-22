@@ -216,7 +216,7 @@ static void run_irq_latency_bench(bool force_failure) {
 
     // Allocate shared region. kobj_dma_create returns a KObj_DMA with
     // ref=1 (construction reference held by this test).
-    struct KObj_DMA *dma = kobj_dma_create(IRQ_BENCH_SHARED_SIZE);
+    struct KObj_DMA *dma = kobj_dma_create(IRQ_BENCH_SHARED_SIZE, NULL);
     TEST_ASSERT(dma != NULL,
                 "kobj_dma_create failed for irq-bench shared region");
 

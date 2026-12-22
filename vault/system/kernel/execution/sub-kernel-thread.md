@@ -242,11 +242,16 @@ is the answer to a question the run states cannot answer: a thread that has
 already gone SLEEPING or EXITING may *still be executing*, on its own kstack,
 in the middle of the register-save half of its own switch.
 
-`thread_free` therefore gates in four stages: refuse RUNNING/current/
-uninitialized; `sched_remove_if_runnable` (walks every CPU's run tree under
-their locks); re-check RUNNING as a loud backstop (a peer transitioning `t`
-here should now be impossible, so extinct rather than free-under-run); then
-**spin on `on_cpu`**. Only then unlink and hand the stack to `kstack_free`,
+`thread_free` therefore gates in three stages: refuse RUNNING/current/
+uninitialized; refuse a thread that is not dead -- one a run tree has taken
+(its `queue_mark`, QUEUED at every insert) that has not exited, or one a tree
+still holds (operator vote M87, 2026-12-14); then **spin on `on_cpu`**. A
+readied thread may be stolen, run or put to sleep at any moment, so until
+2026-12-14's walk of every run tree a steal that took it before the walk could
+set it RUNNING after the re-check and sleep before the spin let the free go on.
+A test frees a thread it readied only after claiming it off its tree
+(`sched_claim_for_test`, which marks it CLAIMED) or after its exit.
+Only then unlink and hand the stack to `kstack_free`,
 which caches it or restores its guard and frees it. In a `KERNEL_TESTS` build a
 kproc thread is taken off the kernel suite's list of test threads
 (`test_kthread_forget`, under that list's leaf lock) between the spin and the

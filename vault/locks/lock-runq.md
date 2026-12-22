@@ -2,11 +2,11 @@
 id: lock-runq
 type: lock
 title: "CpuSched.lock — the per-CPU run-queue lock"
-kind: spin-irqsave (raw in sched(); trylock across CPUs)
+kind: spin-irqsave (raw in sched(); trylock across CPUs and on the tick)
 guards: "one CPU's run_tree[3], nr_queued[3] and vd_counter, the pending_release_lock and prev_to_clear_on_cpu handoff slots, and the wake-preempt decision (which reads current_thread() and cs->idle where they are stable)"
 orders-before: []
 created: 2026-08-01
-updated: 2026-10-27
+updated: 2026-12-14
 ---
 ## Discipline
 
@@ -19,7 +19,7 @@ The **innermost** lock of the wait chain:
 
     lock-proc-table -> lock-wait -> lock-timerwait -> lock-rendez -> lock-runq
 
-Three acquisition disciplines, deliberately different:
+Four acquisition disciplines, deliberately different:
 
 - **Own CPU, `sched()`** — acquired **raw** (`spin_lock_raw`), i.e.
   uncounted by the #360 preempt count. This is the one cross-thread lock
@@ -30,13 +30,20 @@ Three acquisition disciplines, deliberately different:
   sound because the hold is IRQ-masked from `sched()`'s entry mask
   through the release, so it is non-preemptible by masking rather than by
   counting.
-- **Own CPU, elsewhere** (`ready_on`, `sched_remove_if_runnable`, and the
-  tests' `sched_in_cpu_tree`) — ordinary `spin_lock_irqsave`, counted.
+- **Own CPU, elsewhere** (`ready_on`, and the tests' `sched_claim_for_test`
+  and `sched_in_cpu_tree`) — ordinary `spin_lock_irqsave`, counted.
+- **Own CPU, the tick** — `spin_trylock`, counted, in
+  `cpu_has_surplus_for_kick` (the busy-tick kick's walk past pinned
+  threads, in IRQ context; since 2026-12-14). Every own-CPU holder masks
+  IRQs, so the tick never interrupts one: a held lock is a peer's, and the
+  tick does not wait for it -- no kick this tick. A trylock adds no order
+  edge, so it is sound under whatever the interrupted thread holds.
 - **A peer's CPU** — `spin_trylock` only, in `try_steal`. A peer
-  mid-mutation is skipped, never waited on. The single exception is
-  `sched_remove_if_runnable`, which takes each CPU's lock in turn with a
-  full acquire because `thread_free` needs unconditional cleanup — but
-  one at a time, so it still cannot cycle.
+  mid-mutation is skipped, never waited on. The single exception is the
+  tests' `sched_claim_for_test`, which takes the lock of the tree that
+  holds its thread with a full acquire -- one lock at a time, so it still
+  cannot cycle. `thread_free` takes none since 2026-12-14: it refuses a
+  thread a tree may still hold rather than walking the trees for it.
 
 ## Held across
 
