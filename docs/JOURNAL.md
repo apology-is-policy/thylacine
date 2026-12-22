@@ -25,8 +25,8 @@ needed the operator.
 
 ## 2026-12-22 (corona, 20:15Z-20:39Z): a type is known by its name alone, and 1,840 lines of the gate go
 
-- **Draft 48 is in work** (wit38/ck48.py, md5 6d282196, untracked): 9,236 lines for 11,072, the kernel tree at 0 errors in about half the CPU time (32 s for 65, side by side with nothing else running). Not frozen,
-  not reviewed, not installed; its own rows and its docstring are still to be written.
+- **Draft 48 is in work** (wit38/ck48.py, md5 6d282196, untracked): 9,236 lines for 11,072, the kernel tree at 0 errors. Side by side it takes 56 s of CPU and 223 MB, the draft
+  before the cuts 71 s and 336 MB (a first single run read 32 s; this entry said "half" until the two were run together). Not frozen, not reviewed, not installed; its rows and docstring are still to be written.
 - **The planned cut came first.** A macro's argument that declares, or holds a brace, is refused (0 of 69,796 do); 650 lines that read one went, and the tree said 0 before and after.
 - **Then I asked the checker's own tables.** A count of what each of its 28 per-file sets holds over 415 files showed several that are empty everywhere: macros that name a type, variadic macros, macros that end
   in half a call. Each was a form nobody writes with its readers behind it. They are refused, and so are a macro that is an attribute or only its own parameter, a call whose value is called, and a member named as
@@ -34,7 +34,7 @@ needed the operator.
 - **The largest was "is this word a type here?"** The draft answered it by scopes, by bindings and by three kinds of doubt. The kernel reuses a type's name once: a local `s32` in test_dtb.c. Refused, a type
   is known by its spelling alone. The local is renamed (`size32`, with `base32`) in the gate branch's worktree, uncommitted: it lands with the gate and is not built or run yet.
 - **What the self-test caught.** Of 4,496 rows 2,962 changed: 2,941 are refused now, 12 are listed false positives that are gone, and 9 fell silent. Those were two gaps of the new rule: an enumerator, and a
-  parenthesized later declarator (`u32 a, (W);`), by a type's name. Both are closed; eight of the nine rows were run or are of the same form, one (`enum : u32 { .. }`) is still to be run.
+  parenthesized later declarator (`u32 a, (W);`), by a type's name. Both are closed; six of the nine were run again and are refused, the other three are of the same form as those.
 - **Counted for the next cut:** typeof, _Atomic, _Generic, restrict, statement expressions: 0 uses each. The comma operator: 13, all in the clauses of a `for`.
 - **Open.** The comparison with draft 44 over the older shapes, the planted faults, the freeze and round 33 wait for these cuts (wit38/o56/plan48.txt).
 
