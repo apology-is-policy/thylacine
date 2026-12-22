@@ -23,6 +23,39 @@ needed the operator.
 
 ---
 
+## 2026-12-22 -- a number issued twice, and a planted fault that stopped failing (main, Stratum)
+
+(fb) waits for GitHub's runners: its full CI (51005571411) shares them with
+Villanelle's campaigns and my own model runs. Three things came of the wait.
+
+**The review of (fe) found the second place that issues a generation.** A free
+that goes in steps raises the inode's generation, so that no old handle opens
+a file some records of which are gone. It raised it by one. A reuse of the
+number does more: it goes past every generation a rollback threw away, because
+a client may still hold one. So after a rollback a client's handle to a file
+that no longer exists could open an older file, half gone. My model said "a
+raise makes what a fid knows stale" as an assumption, and that was the false
+sentence. The rule is now one function both places use, and `inode.tla` has
+the raise as an action (`Doom`), with the floor and without it. The other
+eight findings are P3 and fixed on the branch too, but for one that is older
+than it (OPEN-BUGS (fk)). Stratum 9927262d type-checks; **none of its tests has
+run yet**, and 13 of the 33 planted faults need new anchors.
+
+**A planted fault in (ex)'s models ends without a violation.**
+`roster_leaverfirst_noj_buggy.cfg` stops after 2,027 states on main. On (fa)'s
+tree GitHub searched 4,049,221 states in an hour and found nothing. The likely
+reason is that the new rule for a cut roster change makes the wrong write
+order harmless; run 51007351248 tries the fault with each new rule switched
+off, to say which. I had missed it because the list of cfgs I ran for (ex) and
+the list of those with a verdict were never compared.
+
+**Twenty-six light cfgs moved from the Pi to GitHub.** The Pi is about 15 times
+slower on them (three had run out of 25 minutes), and aux was waiting for it.
+
+The operator is starting a fourth agent, leda, on Boosty's IPC (B-4); handoff
+067 is its task. Writing it showed that WebKit needs a semaphore shared by two
+processes, which none of our browser documents says.
+
 ## 2026-12-22 -- the line a landing would have taken back (main, Stratum)
 
 (fb) passed everything it owed on the machine: 3,477 of 3,499 tests on WIP 23
