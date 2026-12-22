@@ -534,6 +534,12 @@ venus-verdict)
         echo "TEST leg: the mem-recreate handle-reuse witness did NOT pass -- a device-memory blob's handle is not re-mintable or its backing is not writable (V-3b-3c-2 regressed)"
         vfail=1
     }
+    # Lictor's test build leaves a pattern in each new object and the compositor clears
+    # it; without the pattern the line says `cleared=untested`, which proves nothing.
+    grep -F "warp mem-recreate handle-reuse OK" "$tst" | grep -qF "cleared=1)" || {
+        echo "TEST leg: the mem-recreate witness did not see the compositor clear a new object's old bytes (cleared=1) -- is this a TEST_LEVERS image?"
+        vfail=1
+    }
     if grep -qF "warp mem-recreate handle-reuse OK" "$ctl"; then
         echo "CONTROL leg: mem-recreate handle-reuse OK under a venus-less device -- impossible, the gate is wrong"
         vfail=1
@@ -948,7 +954,7 @@ readback)
     # quotes; #186). F2B is a MEASUREMENT: printed, not required.
     grep -E "C6-RB|C6-READBACK" "$out" || true
     ok=1
-    for pat in "C6-RB ARM PASS" "C6-RB GUARD PASS" "C6-RB DEEP PASS" "C6-RB LIVE PASS" "C6-RB DEADLINE PASS" "C6-RB ABANDON PASS" "C6-RB CREATE PASS" "C6-RB DESTROY PASS" "C6-RB FREE PASS" "C6-RB MINT PASS" "C6-RB TAKEN PASS" "C6-RB BUSY PASS" "C6-RB YIELD PASS" "C6-RB APART PASS" "C6-RB LIFT PASS" "C6-RB REOPEN PASS" "C6-RB CLEAN PASS" "LS-CI PASS: warp-prove readback"; do
+    for pat in "C6-RB ARM PASS" "C6-RB GUARD PASS" "C6-RB DEEP PASS" "C6-RB LIVE PASS" "C6-RB DEADLINE PASS" "C6-RB ABANDON PASS" "C6-RB CREATE PASS" "C6-RB DESTROY PASS" "C6-RB FREE PASS" "C6-RB MINT PASS" "C6-RB LINK PASS" "C6-RB TAKEN PASS" "C6-RB BUSY PASS" "C6-RB YIELD PASS" "C6-RB APART PASS" "C6-RB LIFT PASS" "C6-RB REOPEN PASS" "C6-RB CLEAN PASS" "LS-CI PASS: warp-prove readback"; do
         if ! grep -q "$pat" "$out"; then
             echo "C-6 GATE FAIL -- missing: $pat"
             ok=0

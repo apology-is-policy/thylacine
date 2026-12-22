@@ -56,11 +56,14 @@ const TEST_LATCH_SIZE: (u32, u32) = (97, 89);
 const TEST_LATCH_TARGETS: usize = 16;
 #[cfg(feature = "test-mode")]
 const TEST_BLIND_MS: u64 = 5000;
-struct Retiring { resource: u32, ticket: Retirement, done: bool }
-/// A host object and the share given out for it, 0 before one is asked for. One
-/// whose retire was asked for while a chain could reach it names the owner that
-/// asked: the retire is owed, and nobody may share it any more.
-struct Shared { host: HostRing, share: u64, owed: Option<u64> }
+/// `done`: the device freed it. `unlinking`: it was freed with a context link
+/// left in the ledger, and the links are owed a detach (`Device::reap`).
+struct Retiring { resource: u32, ticket: Retirement, done: bool, unlinking: bool }
+impl Retiring {
+    fn new(resource: u32, ticket: Retirement) -> Self { Self { resource, ticket, done: false, unlinking: false } }
+}
+/// A host object and the share given out for it, 0 before one is asked for.
+struct Shared { host: HostRing, share: u64 }
 impl Shared {
     fn unshare(&mut self) {
         let share = core::mem::take(&mut self.share);
@@ -79,6 +82,7 @@ pub struct Device {
     pub presentation: Presentation,
     refused_retirements: u64,
     taken_frees: u64,
+    taken_rings: u64,
     /// A client's scanout bind was accepted since `take_bound` last looked.
     bound: bool,
     /// Steps not asked again, of the gone compositor's and of those set aside.
@@ -222,12 +226,14 @@ pub enum SeatShot {
 }
 /// A test build leaves a pattern at both ends of each new host object, because the
 /// host may hand its memory out zeroed: what the compositor's self-test then reads
-/// as zero is the compositor's own clearing.
-#[cfg(feature = "test-mode")]
-fn soil(va: u64, size: u64) {
+/// as zero is the compositor's own clearing. Says whether it did (`RingInfo::soiled`).
+fn soil(va: u64, size: u64) -> bool {
+    #[cfg(feature = "test-mode")]
     for at in [0, size - 8] {
         unsafe { core::ptr::write_volatile((va + at) as *mut u64, 0xA5A5_A5A5_A5A5_A5A5) };
     }
+    let _ = (va, size);
+    cfg!(feature = "test-mode")
 }
 
 impl Device {
@@ -237,7 +243,7 @@ impl Device {
         Ok(Self { gpu, objects: Objects::default(), backings: Vec::new(),
             retiring: Vec::new(), rings: Vec::new(), owner, presentation: Presentation::None,
             refused_retirements: 0,
-            taken_frees: 0,
+            taken_frees: 0, taken_rings: 0,
             bound: false,
             retire_refused: Vec::new(),
             retire_late: None,
@@ -492,19 +498,20 @@ impl Device {
                     self.presentation = Presentation::None;
                 }
                 let ticket = self.objects.retire(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
-                self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
+                self.retiring.push(Retiring::new(resource_id, ticket));
                 Ok(self.gpu.resource_unref(resource_id))
             }
             RetireStep::Ring(resource_id) => {
+                let clear = self.retirement_hold(&step.request()) == Hold::Clear;
                 self.objects.check(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
                 let i = self.rings.iter().position(|r| r.host.res_id == resource_id).ok_or(Error::BadField)?;
                 let ticket = self.objects.retire(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
-                self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
+                self.retiring.push(Retiring::new(resource_id, ticket));
                 let mut ring = self.rings.swap_remove(i);
                 // Before the count is read: a share no program claimed holds the
                 // object as a mapping does, and none may be claimed after it.
                 ring.unshare();
-                self.gpu.retire_host3d_ring(ring.host);
+                self.gpu.retire_host3d_ring(ring.host, clear);
                 Ok(Ok(()))
             }
             RetireStep::Destroy(ctx_id) => {
@@ -575,7 +582,7 @@ impl Device {
         if owed || self.left_nothing(stalls) {
             if let Ok(ticket) = self.objects.retire(self.owner, id, kind) {
                 if owed {
-                    self.retiring.push(Retiring { resource: id, ticket, done: false });
+                    self.retiring.push(Retiring::new(id, ticket));
                 } else {
                     let _ = self.objects.retired(ticket);
                 }
@@ -600,7 +607,6 @@ impl Device {
     /// stall one meets would read as that request's.
     pub fn pay_owed_frees(&mut self) {
         let deferred = self.test_owed_deferred();
-        self.pay_owed_ring(deferred);
         let aimed = self.test_owed_stall_aimed();
         let mut fired = false;
         let objects = &self.objects;
@@ -642,7 +648,7 @@ impl Device {
             let _ = self.objects.unretire(ticket);
             return false;
         }
-        self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
+        self.retiring.push(Retiring::new(resource_id, ticket));
         self.taken_frees += 1;
         if self.taken_frees.is_power_of_two() {
             crate::backend::diagnostic(&alloc::format!(
@@ -652,45 +658,28 @@ impl Device {
         true
     }
     /// Take a host object's retire that a chain which may still reach the object
-    /// stands in the way of, as a debt: its share goes now, and `pay_owed_ring`
-    /// retires it once no chain can reach it. Its owner is done with it and does
-    /// not ask again, so refused it would hold its part of the window until the
-    /// compositor died.
+    /// stands in the way of: its ledger entry retires and its share goes now, and
+    /// the unmap and the free are owed (`Gpu::retire_host3d_ring`). Its owner is
+    /// done with it and does not ask again, so refused it would hold its part of
+    /// the window until the compositor died. A dead engine refuses it as before.
     fn take_ring(&mut self, owner: u64, resource_id: u32) -> bool {
-        if self.gpu.engine_dead() || self.check(resource_id, Kind::Resource).is_err() { return false; }
-        let Some(ring) = self.rings.iter_mut().find(|r| r.host.res_id == resource_id) else { return false };
-        ring.unshare();
-        ring.owed = Some(owner);
-        crate::backend::diagnostic(&alloc::format!(
-            "lictor: host object {} retire taken while a chain can reach it -- owed until none can\n", resource_id));
-        true
-    }
-    /// One owed host object's retire, if no chain on the device can reach it now.
-    /// Never inside a request, as `pay_owed_frees`. A parked chain does not count:
-    /// one that can reach the object waits for this (`refresh_owed_reach`).
-    /// `deferred`: the defer lever's context.
-    fn pay_owed_ring(&mut self, deferred: Option<u32>) {
-        if !self.gpu.takes_commands() { return; }
-        let objects = &self.objects;
-        let due = |id| !deferred.is_some_and(|ctx| objects.holds(ctx, id))
-            && self.gpu.owed_retire_clear(id, |ctx, res| objects.holds(ctx, res));
-        let next = self.rings.iter().filter_map(|r| r.owed.map(|owner| (owner, r.host.res_id))).find(|&(_, id)| due(id));
-        let Some((owner, id)) = next else { return };
-        if self.run_step(owner, RetireStep::Ring(id)).is_ok() {
-            crate::backend::diagnostic(&alloc::format!("lictor: host object {} owed retire paid\n", id));
+        if self.gpu.engine_dead() || self.run_step(owner, RetireStep::Ring(resource_id)).is_err() { return false; }
+        self.taken_rings += 1;
+        if self.taken_rings.is_power_of_two() {
+            crate::backend::diagnostic(&alloc::format!(
+                "lictor: host object {} retire taken while a chain can reach it -- owed until none can ({} so far)\n",
+                resource_id, self.taken_rings));
         }
+        true
     }
     /// Before every completion pump, what a new chain may not go to the device
     /// past (`OwedReach`). Every serve pass begins with a pump, so a chain
     /// commits against a reach at most a pass old; a stale reach only lets a
     /// chain go to the device, where the free waits for it as for any, or
-    /// keeps one parked until the next pump. A host object's owed retire holds
-    /// chains back too. Its barrier never stands down: it is asked once, and what
-    /// a stall leaves of it is an owed free.
+    /// keeps one parked until the next pump.
     fn refresh_owed_reach(&mut self) {
         let objects = &self.objects;
-        let (mut holding, standing_down) = self.gpu.owed_barrier();
-        holding.extend(self.rings.iter().filter(|r| r.owed.is_some()).map(|r| r.host.res_id));
+        let (holding, standing_down) = self.gpu.owed_barrier();
         let reach = OwedReach::of(
             holding,
             &standing_down,
@@ -758,8 +747,16 @@ impl Device {
         }
         let mut i = 0;
         while i < self.retiring.len() {
-            let r = &self.retiring[i];
-            if r.done && self.objects.retired(r.ticket).is_ok() {
+            let r = &mut self.retiring[i];
+            // A detach the compositor asked for may have failed, or never have been
+            // asked for, and the ledger keeps an id, its entry and its pins while a
+            // link names it: for the life of the compositor's own context. So the
+            // links are owed as an owed free's are, and its free is repeated, which
+            // the device answers as no such resource.
+            if r.done && !r.unlinking && !self.objects.links(r.resource).is_empty() {
+                r.unlinking = self.gpu.owe_unsent_free(r.resource);
+            }
+            if r.done && !self.gpu.owes_free(r.resource) && self.objects.retired(r.ticket).is_ok() {
                 let resource = r.resource;
                 self.backings.retain(|b| b.resource != resource);
                 self.retiring.swap_remove(i);
@@ -930,8 +927,9 @@ impl Device {
     /// it until then, and one admitted without it (`gpu_api::admit`: a hold
     /// nothing can clear, or the park bound) is refused here before any ledger
     /// change, so no `retiring` entry is left that `reap` could never finish --
-    /// except a resource's free, which is taken as a debt the owed-free pass
-    /// pays once no chain can reach it (`take_unref`).
+    /// except a resource's free and a host object's retire, each taken as a debt
+    /// the owed-free pass pays once no chain can reach it (`take_unref`,
+    /// `take_ring`). The object's is answered Ok: its owner has given it back.
     pub fn execute(&mut self, connection: i64, request: Request) -> Result<Vec<u8>, Error> {
         let hold = self.retirement_hold(&request);
         if hold != Hold::Clear {
@@ -1061,16 +1059,15 @@ impl Device {
                 let result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id);
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
                 let result = result.map(|ring| {
-                    #[cfg(feature = "test-mode")]
-                    soil(ring.va, ring.size);
-                    let info = RingInfo { res_id: ring.res_id, size: ring.size, cache: ring.cache };
-                    self.rings.push(Shared { host: ring, share: 0, owed: None }); info
+                    let soiled = soil(ring.va, ring.size);
+                    let info = RingInfo { res_id: ring.res_id, size: ring.size, cache: ring.cache, soiled };
+                    self.rings.push(Shared { host: ring, share: 0 }); info
                 });
                 result.put(&mut out);
             }
             Request::ShareHost3dRing { resource_id } => {
                 self.check(resource_id, Kind::Resource)?;
-                let ring = self.rings.iter_mut().find(|r| r.host.res_id == resource_id && r.owed.is_none())
+                let ring = self.rings.iter_mut().find(|r| r.host.res_id == resource_id)
                     .ok_or(Error::BadField)?;
                 ring.unshare();
                 let share = unsafe { libthyla_rs::t_weft_share(ring.host.va, ring.host.size) };

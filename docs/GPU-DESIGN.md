@@ -1654,8 +1654,8 @@ afford the answer — a rare structural event, ~16 round trips — never per
 frame.
 
 **The GL adoption's import.** `present-to <n> <bo>` is the ctx handing its
-buffer to the compositor, so it is where the BO is imported: attach → the
-health copy → a **change** witness (the BO's host texel (0,0) is the client's
+buffer to the compositor, so it is where the BO is imported: the health
+copy → attach → a **change** witness (the BO's host texel (0,0) is the client's
 own rendering, unknown to us; poison the sentinel, copy BO (0,0) → sentinel,
 read back — a value other than the poison means the copy landed; two rounds
 with two distinct poisons make it exact, since the client's texel can equal
@@ -1664,7 +1664,10 @@ touched. Recorded on the BO (`WarpBo.comp_imported`), so every death path
 revokes it before the unref: `present-to off`, a replaced consent, the
 consented surface's retire (`comp_release_consents_for`), and the BO's own
 retire (`wbo_retire`), which detaches from `COMPOSITOR_CTX` before its
-`RESOURCE_UNREF`. Say line: `comp-attach ctx C bo B res R -> surface N:
+`RESOURCE_UNREF`. The health copy runs before the attach, because a context that
+cannot witness the BO needs no link to it, and an attach whose witness fails is
+detached at once. A detach the device refused is made up when the BO is freed
+(4.5.15). Say line: `comp-attach ctx C bo B res R -> surface N:
 witnessed | REFUSED | SKIPPED | attach failed`.
 
 **Revocation of the slot imports** is `release_gen` (a displaced generation)
@@ -2970,19 +2973,31 @@ block the serve loop, and seat input with it. Neither was taken.
     bring-up probe's refused free, a ring's teardown included, is said and
     leaked as before. The state machine (`gpu_api::OwedFree`) and the
     answer each response reads as (`gpu_api::unref_frees`) are host-tested.
-    The readback leg witnesses four paths: FREE, a guest-backed free a stall
+    The readback leg witnesses five paths: FREE, a guest-backed free a stall
     meets (`warp-stall-free`), repaid once the engine lives, its id retired;
     MINT, a buffer's create a stall meets (`warp-stall-mint`), its free owed
     and paid the same way;
+    LINK, a free the device ran while the compositor's context kept a link to
+    the buffer (`warp-stall-import`), the link detached and the id retired;
     TAKEN, a free a poisoned chain holds, left unpaid while the poison
     stands and paid once the vindication retires the chain, its link
     detached and its id retired; and BUSY, the same free still owed once
     its context is live again (`warp-defer-frees` has the pass skip it a
     while), paid although the context's next chain is held, because that
     chain parks behind it; APART and LIFT, which free's stall lowers that
-    chain's barrier (the retirement paragraph below). The HOST3D extent's order, a create's
-    unwind, the display drain's owing and the give-up have no leg (the
-    readback host runs virgl without venus);
+    chain's barrier (the retirement paragraph below). `ring-xproc` witnesses a mapped
+    HOST3D blob's debt on a Venus host: its extent back once the poison clears, and
+    beside a context that goes on submitting. A create's unwind, the display drain's
+    owing and the give-up have no leg;
+  - **a free the device ran leaves no link behind.** The ledger keeps an id, its
+    entry and its pins while a context link names it, and the compositor's detaches
+    are asked once: one a stall refused, before a free the revived engine then ran,
+    left the entry for as long as that context lived, and the compositor's own lives
+    as long as the compositor. So once a free is journaled and a link still stands,
+    lictor owes the detach, as an owed free of the same id: the pass sends each
+    detach, then the free again, which the device answers with "no such resource",
+    and the id retires (`Device::reap`). Each such buffer used to cost one of the
+    ledger's 4,096 entries for good;
   - a stalled CREATE consumes its id, because the reservation precedes the
     command. A resource's ends with the free owed for it (above); its number is
     never used again. A context's is never undone. A warp context's id is its slot's
@@ -3057,9 +3072,10 @@ for the short case. Another client's poison then costs a surface nothing.
 A HOST3D ring or device-memory blob (`RetireHost3dRing`, `DropHost3dRing`) is the
 exception after admission. The retirement waits for its chains as any does, but
 its free waits for the clients' mappings, not for chains: freed at once when only
-lictor maps it, otherwise parked and freed at a later mint once the last client
-mapping and claimed pin are gone, with no second look at the chains (its owed
-repeat, if one is owed, waits for them as any repeat does). Its backing is host
+lictor maps it, otherwise parked and freed at a later mint, or within a second,
+once the last client mapping and claimed pin are gone, with no second look at the
+chains. One admitted with a chain still in its way is owed at that point instead of
+freed (below), and an owed free waits for its chains as any does. Its backing is host
 memory, so a chain still running cannot write guest memory. The extent returns to
 the allocator only once the unmap and the free are both acknowledged, a re-mint
 maps a fresh blob, and the id stays named in the ledger until the free is
@@ -3069,19 +3085,27 @@ thread, but they resolve resource ids through the context's table, which the fre
 empties, so a late one misses. That thread is the trusted host half (8 and 9.2),
 and no chain gate could cover it, since it is not a chain.
 
-Admitted with a holder still there, a retirement is refused, its pins kept, except
-a host object's, which is owed whole (6.2.1), and
-a resource's free: lictor takes that as a debt. The ledger entry retires and the free
+Admitted with a holder still there, a retirement is refused, its pins kept, with two
+exceptions, a resource's free and a host object's retire (`RetireHost3dRing`): lictor
+takes each as a debt. The ledger entry retires and the free
 is owed unsent; the owed-free pass sends it once no chain on the device can reach
 the resource,
 after detaching the resource's context links, which the holder's refused
-`CtxDetachResource` left. The refused `DetachBacking` needs no repeat: QEMU's free
+`CtxDetachResource` left. A host object's debt is the same one, with the unmap and
+the extent in it: its share is disarmed and lictor's own mapping given up first, or,
+while a program maps it, once that program lets go. It is answered Ok, because its
+owner has given it back and nothing of the owner's waits on it. The refused `DetachBacking` needs no repeat: QEMU's free
 detaches the guest backing itself (QEMU v10.0 `virgl_cmd_resource_unref`). The
 answer is still a refusal, since nothing has been freed yet. A refused free used to
 be final, and no client asks again, so the entry and its pins stayed for the boot
 while tapestryd's vindication uncharged the context: a client repeating poison and
 destroy pinned a context's backing cap each time, uncharged, and spent a ledger entry
-per buffer toward `MAX_OBJECTS`. A resource on the display, a dead engine, or a debt
+per buffer toward `MAX_OBJECTS`. A taken debt is charged in the compositor for that
+reason: a buffer's bytes and its place among the context's buffers stay counted until
+the vindication (`leaked_bytes`, `leaked_count`), and a context whose fence is poisoned
+is given no new host object at all, neither a ring, nor device memory, nor a
+presentable (`ctx_hostmem_room`), so it can owe no more than the objects it had. The
+refusal is `E_NOMEM`, which tells Mesa that nothing was installed. A resource on the display, a dead engine, or a debt
 at its bound is refused as before.
 
 Once the poison clears, the context is live and may render again, and every chain
@@ -3091,8 +3115,7 @@ kept one there, while tapestryd had already uncharged it. So a chain that can re
 an owed free does not go to the device: it parks, as a readback does (4.5.13), with
 its context's later chains behind it, until the free is paid (`gpu_api::OwedReach`,
 which lictor builds before every completion pump, the only place a parked chain
-publishes). A host object's owed retire holds chains back the same way, until it is
-asked. The free then waits only on the chains already on the device, and those
+publishes). The free then waits only on the chains already on the device, and those
 end. Its repeat does not wait on a parked chain: none is on the device, none
 publishes while the pass runs, and one that can reach the free waits for it, so
 counting it would hold each on the other for good. Only frees no poisoned chain
@@ -3412,8 +3435,9 @@ uses for its memory:
   program's object in the time between its share and its claim. Lictor takes an unclaimed share back at the retire, before it reads
   the count that decides between freeing and parking. A retire asked for while a
   chain can still reach the object is taken as a debt: the share goes at once, and
-  the object is retired once no chain on the device can reach it; a chain that could
-  waits behind the debt (4.5.15). `warp-prove ring-xproc` witnesses both.
+  the unmap and the free are an owed free like any other, sent once no chain on the
+  device can reach the object; a chain that could waits behind it (4.5.15).
+  `warp-prove ring-xproc` witnesses both.
 
 So a host object costs the compositor no handle, no fid and no address space, and
 the 256 blobs and 64 rings a context may own need no bound of their own against

@@ -1161,7 +1161,7 @@ needs the same.
 
 V-3b-1a's `map_blob` places a HOST3D blob in the hostmem BAR host-side; V-3b-1b
 guest-maps it so tapestryd (and later, via weft, the client) can reach those
-bytes. `HostmemAllocator` is a page-aligned **bump** allocator over
+bytes. The allocator of that time was a page-aligned **bump** allocator over
 `shm_region(1).length`, handing out non-overlapping byte offsets relative to the
 region window base — the SAME frame `map_blob(res, O)` uses, so a blob mapped at
 offset `O` is guest-reached at `O`. `hostmem_map_probe` allocates an offset,
@@ -1300,13 +1300,15 @@ which the BUSY, APART and LIFT arms and `ring-xproc`'s second owed retire use. T
 the broker's next repeat of that BO's free, should it be owed (the broker bounds
 the shots, twelve a boot, each gone in two seconds), which the YIELD, APART and
 LIFT arms use. The test-mode `warp-stall-create`, `warp-stall-destroy`,
-`warp-stall-free` and `warp-stall-mint` verbs arm one stall shot at the caller's own
-next create (of its GL ctx; the venus create is not aimed), its own ctx's destroy, the
-free of the next BO it destroys, or the device create of the next BO it builds
+`warp-stall-free`, `warp-stall-mint` and `warp-stall-import` verbs arm one stall shot at
+the caller's own next create (of its GL ctx; the venus create is not aimed), its own
+ctx's destroy, the free of the next BO it destroys, the device create of the next BO it
+builds, or the witness of the next BO it consents to
 (`TEST_STALL_SHOTS` per boot, one connection at a time), which the readback leg's CREATE,
-DESTROY, FREE, MINT, YIELD and APART arms use. A resource create that a stall failed is the
-broker's to free, not tapestryd's; an attach that a stall failed is detached by tapestryd,
-since it may have linked. The
+DESTROY, FREE, MINT, LINK, YIELD and APART arms use. A resource create that a stall failed is the
+broker's to free, not tapestryd's; an attach that a stall failed, or whose witness
+failed, is detached by tapestryd, and a detach the device refused is the broker's to
+make up once the resource is freed ([[sub-lictor]]). The
 free is the last command a BO's retire sends, so the proxy sends the shot
 just before it (`Gpu::test_stall_at_next_unref`). A client that mints
 only V-3a guest-blob rings pays no venus ctx. Section 0.6 ratifies one venus ctx
@@ -2618,7 +2620,10 @@ vs VK verdict: GL 44.8 / VK-linear 47.6 / VK-blit 51.3 fps).
   carries `conn=selftest` for the u64::MAX self-test conn.
 - **The hostmem budget split.** `ctx_guest_backing` / `ctx_hostmem_backing`
   are separate axes (the round-7 F4 correction: hostmem has its own
-  `WARP_CTX_HOSTMEM_MAX` bound, not the guest cap).
+  `WARP_CTX_HOSTMEM_MAX` bound, not the guest cap). `ctx_hostmem_room` answers for a
+  mint, and refuses every one while the context's fence is poisoned: what it destroys
+  then stays in the window and in Lictor's ledger until the poison clears, and is
+  charged here no more.
 
 ## The menu -- the one ephemeral surface the compositor grabs and tears down (2026-09-02, H-3c THE GATE + its audit close)
 

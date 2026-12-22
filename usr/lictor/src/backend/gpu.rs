@@ -156,6 +156,13 @@ enum Teardown {
     Leaked,
 }
 
+/// A retired HOST3D ring a program still maps. `clear`: no chain could reach it
+/// when it retired, so its release frees it at once; else the release owes that.
+struct ParkedRing {
+    ring: HostRing,
+    clear: bool,
+}
+
 /// One display-condemned resource. `unref_requested` is what keeps the drain
 /// from ACCELERATING a free: an id parked at a pre-quiesce eviction whose
 /// owner has not yet asked to free it is simply un-parked by the drain, and
@@ -2340,7 +2347,7 @@ pub struct Gpu {
     /// is parked here -- lictor KEEPS its own VA mapped so `t_hostmem_refcount`
     /// can re-query it -- and reaped by `reap_hostmem_parked` once the count drops
     /// to 1. Bounded: a client that never unmaps pins only its own I-32 budget.
-    hostmem_parked: alloc::vec::Vec<HostRing>,
+    hostmem_parked: alloc::vec::Vec<ParkedRing>,
     /// V-3b-2 xproc-E2E: the host3d-ring reap ledger. `park` counts retires that
     /// PARKED (a client ref beyond lictor's own map kept the offset live);
     /// `reap` counts parked rings later RECLAIMED (the client released, so the
@@ -4026,10 +4033,13 @@ impl Gpu {
     /// sum==1 the reference set is empty of clients AND cannot grow: the share is
     /// disarmed (no claim), and there is no client ref (map OR pin) to fork.
     /// Consumes the token by value (no double-drop).
-    pub fn retire_host3d_ring(&mut self, ring: HostRing) {
+    ///
+    /// `clear`: no chain can reach the ring. Else the reclaim is owed, now or at the
+    /// reap, and the owed-free pass sends it once none can (`owe_host3d_ring`).
+    pub fn retire_host3d_ring(&mut self, ring: HostRing, clear: bool) {
         let refs = unsafe { t_hostmem_refcount(ring.va, ring.size) };
         if refs == 1 {
-            self.drop_host3d_ring(ring);
+            self.release_host3d_ring(ring, clear);
         } else {
             if refs < 1 {
                 // Impossible while tapestryd still maps it (its own map is >= 1):
@@ -4043,9 +4053,38 @@ impl Gpu {
                     refs
                 );
             }
-            self.hostmem_parked.push(ring);
+            self.hostmem_parked.push(ParkedRing { ring, clear });
             self.hostmem_park_count = self.hostmem_park_count.saturating_add(1);
         }
+    }
+
+    /// Reclaim a ring only lictor maps: at once when no chain could reach it at its
+    /// retire, else as a debt.
+    fn release_host3d_ring(&mut self, ring: HostRing, clear: bool) {
+        if clear {
+            self.drop_host3d_ring(ring);
+        } else {
+            self.owe_host3d_ring(ring);
+        }
+    }
+
+    /// Give up lictor's mapping of `ring` and owe the rest, asking the device
+    /// nothing: the unmap, the free, and the extent once both are acknowledged.
+    fn owe_host3d_ring(&mut self, ring: HostRing) {
+        if self.detach_host3d_ring(&ring) && !self.owe_free(OwedFree::new(ring.res_id, Some((ring.offset, ring.size)), false)) {
+            say!("lictor: host object {} not owed; extent reserved until restart", ring.res_id);
+        }
+    }
+
+    /// Every step is a prerequisite of address reuse. A refused detach leaks this
+    /// reserved extent until service restart/reset; logging an error is not
+    /// permission to alias it.
+    fn detach_host3d_ring(&mut self, ring: &HostRing) -> bool {
+        let rc = unsafe { t_burrow_detach(ring.va, ring.size) };
+        if rc < 0 {
+            say!("lictor: hostmem detach refused {}; extent remains reserved", rc);
+        }
+        rc >= 0
     }
 
     /// V-3b-1c-2b F2: re-check parked HOST3D rings and reclaim those whose only
@@ -4074,10 +4113,10 @@ impl Gpu {
         let mut reclaimed: u32 = 0;
         let mut i = 0;
         while i < self.hostmem_parked.len() && reclaimed < HOSTMEM_REAP_PER_PASS {
-            let (va, size) = (self.hostmem_parked[i].va, self.hostmem_parked[i].size);
+            let (va, size) = (self.hostmem_parked[i].ring.va, self.hostmem_parked[i].ring.size);
             if unsafe { t_hostmem_refcount(va, size) } == 1 {
-                let ring = self.hostmem_parked.swap_remove(i);
-                self.drop_host3d_ring(ring);
+                let ParkedRing { ring, clear } = self.hostmem_parked.swap_remove(i);
+                self.release_host3d_ring(ring, clear);
                 reclaimed += 1;
                 self.hostmem_reap_count = self.hostmem_reap_count.saturating_add(1);
                 // swap_remove moved a not-yet-checked element to i; do not advance.
@@ -4089,7 +4128,7 @@ impl Gpu {
     }
 
     /// Whether `res_id` is a ring a program still maps.
-    pub fn ring_parked(&self, res_id: u32) -> bool { self.hostmem_parked.iter().any(|r| r.res_id == res_id) }
+    pub fn ring_parked(&self, res_id: u32) -> bool { self.hostmem_parked.iter().any(|p| p.ring.res_id == res_id) }
 
     /// V-3b-2 xproc-E2E: the host3d-ring reap ledger, surfaced to the warp ctl
     /// so the cross-Proc lifecycle E2E can witness park-on-retire and
@@ -4103,8 +4142,8 @@ impl Gpu {
 
     /// V-3b-1c: the unconditional inverse of mint_host3d_ring (detach tapestryd's
     /// VA, release the hostmem subregion, drop the host resource, reclaim the
-    /// offset). Callers reach it through `retire_host3d_ring` (reap-if-safe) or
-    /// `reap_hostmem_parked` (a parked ring now unmapped) -- NEVER directly on a
+    /// offset). Callers reach it through `release_host3d_ring`, from a retire (reap
+    /// if safe) or a reap (a parked ring now unmapped) -- NEVER directly on a
     /// client-shared ring, since it reclaims the offset without checking the
     /// mapping_count. Takes the handle by value: it cannot be retired twice.
     /// A refused step retains the reserved extent; only full acknowledged
@@ -4113,15 +4152,10 @@ impl Gpu {
         // An engine that cannot take the teardown keeps the token, parked, for
         // a later reap: nothing has been asked of the device yet.
         if !self.takes_commands() {
-            self.hostmem_parked.push(ring);
+            self.hostmem_parked.push(ParkedRing { ring, clear: true });
             return;
         }
-        // Every step is a prerequisite of address reuse. A refused detach
-        // leaks this reserved extent until service restart/reset; logging an
-        // error is not permission to alias it.
-        let rc = unsafe { t_burrow_detach(ring.va, ring.size) };
-        if rc < 0 {
-            say!("lictor: hostmem detach refused {}; extent remains reserved", rc);
+        if !self.detach_host3d_ring(&ring) {
             return;
         }
         // Unlike resource_unref(), this never defers for scanout retirement:
@@ -5425,12 +5459,6 @@ impl Gpu {
     pub fn retirement_hold(&self, object: Retired, holds: impl Fn(u32, u32) -> bool) -> Hold {
         // A parked chain reaches its objects the moment it publishes.
         self.ctrl.hold(object, holds, true)
-    }
-
-    /// Whether an owed retire of host object `res` may run now: it waits for what
-    /// an owed free's repeat waits for (`Controlq::owed_free_hold`).
-    pub fn owed_retire_clear(&self, res: u32, holds: impl Fn(u32, u32) -> bool) -> bool {
-        self.ctrl.owed_free_hold(res, holds) == Hold::Clear
     }
 
     /// What each poisoned chain can reach (`OwedReach::of`).

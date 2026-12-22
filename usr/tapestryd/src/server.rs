@@ -1268,15 +1268,16 @@ const _: () = assert!(
         && COMPOSE_PROBE_CTX < tapestryd::warp_ids::CTX_BAND,
     "the compose probe ctx must clear the venus band and end this compositor's"
 );
-/// Stall shots a boot's `warp-stall-create` / `-destroy` / `-free` / `-mint` lever
-/// has. A stall is engine-wide, so the lever cannot act on its caller's ctx alone the
+/// Stall shots a boot's `warp-stall-create` / `-destroy` / `-free` / `-mint` / `-import`
+/// lever has. A stall is engine-wide, so the lever cannot act on its caller's ctx alone the
 /// way `warp-hold` does (#178); it aims at the caller's own next device-context
-/// create, its own ctx's destroy, the free of the next BO it destroys, or the device
-/// create of the next BO it builds, and is bounded in count instead, and a client
-/// spending the shots denies only the lever. Six readback arms of four attempts each:
-/// CREATE, DESTROY, FREE, MINT, YIELD, APART.
+/// create, its own ctx's destroy, the free of the next BO it destroys, the device
+/// create of the next BO it builds, or the witness of the next BO it consents to, and
+/// is bounded in count instead, and a client spending the shots denies only the lever.
+/// Seven readback arms of four attempts each: CREATE, DESTROY, FREE, MINT, LINK, YIELD,
+/// APART.
 #[cfg(feature = "test-mode")]
-const TEST_STALL_SHOTS: u8 = 24;
+const TEST_STALL_SHOTS: u8 = 28;
 /// What an armed stall shot meets.
 #[cfg(feature = "test-mode")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1285,6 +1286,7 @@ enum StallAim {
     Destroy,
     Free,
     Mint,
+    Import,
 }
 
 /// The renderer's MEASURED blit-box conventions (Warp-C C-3, GPU-DESIGN
@@ -4006,24 +4008,8 @@ impl Comp {
             );
             return;
         }
-        if self
-            .gpu
-            .ctx_attach_resource(self.comp_ctx_id(), res_id)
-            .is_err()
-        {
-            // An attach a stall met may have linked it, and a resource still
-            // linked to this context never retires.
-            let _ = self.gpu.ctx_detach_resource(self.comp_ctx_id(), res_id);
-            self.comp_attach_refused += 1;
-            say!(
-                "tapestryd: comp-attach ctx {} bo {} res {} -> surface {}: attach failed (device)",
-                ctx_pub,
-                bo_pub,
-                res_id,
-                sn
-            );
-            return;
-        }
+        // What the BO does not decide comes first: a context that cannot witness
+        // it is not given a link to it.
         if self.comp_probe.is_none() {
             self.comp_attach_refused += 1;
             say!(
@@ -4040,6 +4026,27 @@ impl Comp {
             );
             return;
         }
+        if self
+            .gpu
+            .ctx_attach_resource(self.comp_ctx_id(), res_id)
+            .is_err()
+        {
+            // An attach a stall met may have linked it. A detach the same stall
+            // refuses is the broker's to make up, once the BO is freed.
+            self.comp_detach_res(res_id);
+            self.comp_attach_refused += 1;
+            say!(
+                "tapestryd: comp-attach ctx {} bo {} res {} -> surface {}: attach failed (device)",
+                ctx_pub,
+                bo_pub,
+                res_id,
+                sn
+            );
+            return;
+        }
+        #[cfg(feature = "test-mode")]
+        self.test_stall_take(conn, StallAim::Import);
+        let stalls = self.gpu.stalls;
         let ok = self.comp_witness_bo(res_id);
         if ok {
             if let Some(b) = self
@@ -4057,10 +4064,16 @@ impl Comp {
                 sn
             );
         } else {
+            let why = match failure_cause(stalls, self.gpu.stalls, self.gpu.engine) {
+                FailureCause::Stall => "SKIPPED (a GPU stall met the witness copy)",
+                FailureCause::EngineDead => "SKIPPED (GPU engine dead)",
+                FailureCause::Answer => "REFUSED (copy did not land)",
+            };
+            self.comp_detach_res(res_id);
             self.comp_attach_refused += 1;
             say!(
-                "tapestryd: comp-attach ctx {} bo {} res {} -> surface {}: REFUSED (copy did not land)",
-                ctx_pub, bo_pub, res_id, sn
+                "tapestryd: comp-attach ctx {} bo {} res {} -> surface {}: {}",
+                ctx_pub, bo_pub, res_id, sn, why
             );
         }
     }
@@ -11540,6 +11553,14 @@ fn ctx_hostmem_backing(c: &WarpCtx) -> u64 {
     mem.saturating_add(img)
 }
 
+/// Whether `c` may be given `bytes` more of the hostmem window. Not while its fence
+/// is poisoned: what it destroys then stays in the window, and in the broker's
+/// ledger, until the poison clears (GPU-DESIGN 4.5.15), and is charged here no
+/// more, so a mint and a destroy repeated would take all of both.
+fn ctx_hostmem_room(c: &WarpCtx, bytes: u64) -> bool {
+    !c.fence_poisoned && ctx_hostmem_backing(c).saturating_add(bytes) <= WARP_CTX_HOSTMEM_MAX
+}
+
 // --- Warp-2c: the GPU-seam object lifecycle -------------------------------
 impl Comp {
     fn wctx_slot(&self, pub_id: u32) -> Option<usize> {
@@ -13477,12 +13498,13 @@ impl Comp {
         if (ridx as usize) >= WARP_RINGS_PER_CTX {
             return Err(p9::E_INVAL);
         }
-        let (over, taken) = {
+        let (over, taken, room) = {
             let c = self.wctx(ctx_pub, conn).ok_or(p9::E_NOENT)?;
             // I-32 guest-family cap (bos + rings + leaked); see ctx_guest_backing.
             (
                 ctx_guest_backing(c).saturating_add(bytes) > WARP_CTX_BACKING_MAX,
                 c.ring_slots[ridx as usize].is_some(),
+                ctx_hostmem_room(c, 0),
             )
         };
         if over {
@@ -13495,6 +13517,9 @@ impl Comp {
         // the client's venus ctx via the persistent engine -- a different
         // backing than the V-3a guest-blob path below, same budget + bounds.
         if host3d {
+            if !room {
+                return Err(p9::E_NOMEM);
+            }
             return self.wring_install_host3d(ctx_pub, conn, bytes, ridx);
         }
         let fd = unsafe { t_dma_create_gpu_bo(bytes, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
@@ -13948,10 +13973,7 @@ impl Comp {
         }
         let (over, taken) = {
             let c = self.wctx(ctx_pub, conn).ok_or(p9::E_NOENT)?;
-            (
-                ctx_hostmem_backing(c).saturating_add(bytes) > WARP_CTX_HOSTMEM_MAX,
-                c.mems[handle as usize].is_some(),
-            )
+            (!ctx_hostmem_room(c, bytes), c.mems[handle as usize].is_some())
         };
         // Order matters (V-3b-3c-2b round-3 F8): a DUPLICATE handle must answer
         // E_INVAL even when the ctx is ALSO over the hostmem budget. The mesa
@@ -14201,10 +14223,7 @@ impl Comp {
         }
         let (over, taken) = {
             let c = self.wctx(ctx_pub, conn).ok_or(p9::E_NOENT)?;
-            (
-                ctx_hostmem_backing(c).saturating_add(bytes) > WARP_CTX_HOSTMEM_MAX,
-                c.imgs[handle as usize].is_some(),
-            )
+            (!ctx_hostmem_room(c, bytes), c.imgs[handle as usize].is_some())
         };
         // Round-5 F2: the PER-OBJECT bytes cap is a RESOURCE verdict, not a
         // malformed-request one, and it is reachable from caps-conformant
@@ -15127,7 +15146,7 @@ impl Comp {
         Ok(())
     }
 
-    /// Aim the armed shot at `conn`'s create, destroy, BO free or BO build. The broker
+    /// Aim the armed shot at `conn`'s create, destroy, BO free, BO build or import. The broker
     /// binds a shot to this connection's next request and spends it there,
     /// so none is left for another command.
     #[cfg(feature = "test-mode")]
@@ -15146,6 +15165,7 @@ impl Comp {
         let what = match aim {
             StallAim::Create => "the next device ctx create",
             StallAim::Mint => "the BO's create",
+            StallAim::Import => "the import's witness",
             _ => "the ctx's destroy",
         };
         if self.gpu.test_stall_shot() {
@@ -15356,12 +15376,14 @@ impl Comp {
         // Sentinel round-trip through two mappings of the hostmem backing: proves
         // it is mapped + writable, so a pass is a real backing, not
         // bookkeeping-only. The first also reads both ends: a test-mode Lictor
-        // leaves a pattern there in every new object, so zeroes are the mint's
-        // clearing and not the host's habit.
+        // leaves a pattern there in every new object and says so, so zeroes are the
+        // mint's clearing and not the host's habit. Any other leaves none, and the
+        // line says the clearing is untested.
         const SENTINEL: u64 = 0x00C0_FFEE_5EED_5EED;
-        let mut cleared = false;
+        let (mut cleared, mut soiled) = (false, false);
         let sentinel_ok = Self::mem_among(&mut self.warp_ctxs, mem_pub, SELFTEST_CONN)
             .is_some_and(|m| {
+                soiled = m.host3d.soiled;
                 let wrote = self.gpu.map_host3d_ring(&m.host3d).is_ok_and(|map| {
                     cleared = ring_load(map.va(), 0) == 0 && ring_load(map.va(), map.size() - 8) == 0;
                     ring_store(map.va(), 0, SENTINEL);
@@ -15387,7 +15409,10 @@ impl Comp {
             .is_ok();
         self.wctx_finish(slot, false);
         if cleared && sentinel_ok && destroyed && slot_freed && remint_ok && past_a_ring {
-            say!("tapestryd: warp mem-recreate handle-reuse OK (alloc -> sentinel -> destroy -> re-alloc handle 0)");
+            say!(
+                "tapestryd: warp mem-recreate handle-reuse OK (alloc -> sentinel -> destroy -> re-alloc handle 0, cleared={})",
+                if soiled { "1" } else { "untested" }
+            );
         } else {
             say!(
                 "tapestryd: warp mem-recreate FAIL (cleared={} sentinel={} destroyed={} slot_freed={} remint_ok={} past_a_ring={})",
@@ -19059,14 +19084,16 @@ impl Conn {
                     Err(e) => self.err(tag, e),
                 };
             }
-            if matches!(s, "warp-stall-create" | "warp-stall-destroy" | "warp-stall-free" | "warp-stall-mint") {
+            if matches!(s, "warp-stall-create" | "warp-stall-destroy" | "warp-stall-free" | "warp-stall-mint" | "warp-stall-import") {
                 // The caller's own next create, which a conn with its one ctx
                 // has none of; its own ctx's destroy; the free of the next BO it
-                // destroys; or the device create of the next BO it builds.
+                // destroys; the device create of the next BO it builds; or the
+                // witness of the next BO it consents to.
                 let aim = match s {
                     "warp-stall-create" => StallAim::Create,
                     "warp-stall-destroy" => StallAim::Destroy,
                     "warp-stall-mint" => StallAim::Mint,
+                    "warp-stall-import" => StallAim::Import,
                     _ => StallAim::Free,
                 };
                 if comp.wctx_of_conn(self.conn_id).is_some() != (aim != StallAim::Create) {

@@ -1376,8 +1376,10 @@ impl From<&crate::backend::gpu::Gpu> for Stats {
 }
 /// A host allocation's description. A mapping arrives through Rweft, on the
 /// broker's ring fid or on a client's own, never as an address in a ctl reply.
-pub struct RingInfo { pub res_id: u32, pub size: u64, pub cache: u64 }
-record!(RingInfo { res_id: u32, size: u64, cache: u64 });
+/// `soiled`: a test build of the broker left a pattern in the new object, so what
+/// the compositor then reads as zero it cleared itself.
+pub struct RingInfo { pub res_id: u32, pub size: u64, pub cache: u64, pub soiled: bool }
+record!(RingInfo { res_id: u32, size: u64, cache: u64, soiled: bool });
 
 #[cfg(test)]
 mod admission_tests {

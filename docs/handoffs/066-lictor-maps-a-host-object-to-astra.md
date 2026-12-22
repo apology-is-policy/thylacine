@@ -23,6 +23,12 @@ in your crates:
   did not read.
 - `limits::CTX_HOSTMEM_MAX` (192 MiB) is the broker's bound for one host object and the
   compositor's budget for a context. It replaces 1 MiB and 64 MiB in `device.rs`.
+- A `RetireHost3dRing` that a chain stands in the way of is answered Ok and owed
+  (`Device::take_ring`): the object leaves `Device::rings`, and its unmap and free are
+  an `OwedFree` with the extent in it. `RingInfo::soiled` says that a test build left a
+  pattern in the new object.
+- `Device::reap` owes a detach for a resource that was freed with a context link still
+  in the ledger (`Retiring::unlinking`), so a lost detach no longer keeps the entry.
 
 Run `tools/warp-host.sh venus` for a change to any of this. It needs a Venus host, and
 nothing on the Mac reaches these paths.

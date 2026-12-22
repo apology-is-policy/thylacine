@@ -1620,6 +1620,11 @@ fn xproc_owed_retire() -> [u64; 2] {
         if !destroy(holder, h, 0) {
             ring_xproc_fail("owed retire: the holder's destroy was refused");
         }
+        // What it destroys now stays in the window uncharged, so it is given no more.
+        // The leg's first mint and the asker's below are the controls.
+        if mint(holder, h, 1, 1) {
+            ring_xproc_fail("owed retire: a poisoned context was given a new object");
+        }
         if live {
             lever("warp-defer-frees on");
         }
@@ -4054,8 +4059,8 @@ fn rb_abandoned_prefix(tap: i64) -> bool {
     false
 }
 
-/// The stall shots CREATE, DESTROY, FREE, MINT, YIELD and APART may spend each: a
-/// sixth of tapestryd's TEST_STALL_SHOTS.
+/// The stall shots CREATE, DESTROY, FREE, MINT, LINK, YIELD and APART may spend each: a
+/// seventh of tapestryd's TEST_STALL_SHOTS.
 const RB_STALL_ATTEMPTS: u32 = 4;
 /// How soon the broker repeats a free after a stall its pass did not meet: at
 /// the pass's next turn. A pass that stood down after every stall would wait
@@ -4432,6 +4437,114 @@ fn rb_mint_attempt(k: u32) -> Option<bool> {
         b.owed,
         n.retiring,
         b.retiring
+    ));
+    Some(ok)
+}
+
+/// A link the compositor's own context kept to a BO outlived the BO: the import was
+/// accepted, the stall that met its witness refused the detach too, and the BO's free
+/// then went through. The broker's ledger kept the id, retiring, for the compositor's
+/// life. `sn`: any surface, which need not name this ctx for the import to run.
+fn rb_linked_free(sn: u32) -> bool {
+    for k in 1..=RB_STALL_ATTEMPTS {
+        if let Some(ok) = rb_link_attempt(k, sn) {
+            return ok;
+        }
+    }
+    t_putstr(&format!(
+        "warp-prove: C6-RB LINK UNCONSTRUCTED -- in {} attempts no BO was freed with the import's link standing\n",
+        RB_STALL_ATTEMPTS
+    ));
+    false
+}
+
+/// One attempt: Some(verdict), or None when no link outlived the BO.
+fn rb_link_attempt(k: u32, sn: u32) -> Option<bool> {
+    let w = warp_connect("link");
+    let ctx = mint_ctx(w, "link");
+    // The one shape the compositor imports (`composable`).
+    let (bo, _res, _va) = mint_bo_wh(w, ctx, RB_W, RB_H, 0, "link");
+    let b = frees_settled(w).unwrap_or_else(|_| rb_incomplete("instrument:frees-owed-at-baseline"));
+    if !write_ctl(w, "ctl", "warp-stall-import") {
+        rb_incomplete("instrument:stall-import-refused");
+    }
+    if !write_ctl(w, &format!("ctx/{}/ctl", ctx), &format!("present-to {} {}", sn, bo)) {
+        rb_incomplete("instrument:link-present-to");
+    }
+    let a = frees_census(w);
+    // Until the engine lives again a free would be refused, and owed with its links,
+    // which is FREE's path. A create the stall refuses leaves nothing behind.
+    let t = libthyla_rs::time::Instant::now();
+    let create = format!(
+        "create3d {} {} {} {} {} 1 1 0 0 0 {}",
+        PIPE_TEXTURE_2D, VIRGL_FORMAT_B8G8R8A8_UNORM, VIRGL_BIND_RENDER_TARGET, RB_W, RB_H, RB_W * RB_H * 4
+    );
+    let mut lives = false;
+    while !lives && (t.elapsed().as_millis() as u64) < RB_CREATE_RECOVER_MS {
+        let next = match parse_u32_prefix(&open_read_string(w, &format!("ctx/{}/bo/new", ctx))) {
+            Some(v) => v,
+            None => rb_incomplete("instrument:link-bo-new"),
+        };
+        lives = write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, next), &create);
+        if !lives {
+            let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(50));
+        }
+    }
+    let c = frees_settled(w).unwrap_or_else(|_| rb_incomplete("instrument:link-frees-owed"));
+    let destroyed = write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, bo), "destroy");
+    let d = frees_census(w);
+    // The free is answered inside the destroy: a link that stood left the id
+    // retiring, or a debt for it.
+    let stood = d.incurred != c.incurred || d.retiring != c.retiring;
+    if a.stalls != b.stalls + 1 || !lives || !destroyed || d.stalls != a.stalls || !stood {
+        let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
+        warp_close(w);
+        t_putstr(&format!(
+            "warp-prove: C6-RB LINK attempt {} not constructed -- the consent moved the engine's stalls by {} (want 1), the engine {}, the BO destroy {}, the stalls moved by {} more, the link {}\n",
+            k,
+            a.stalls.wrapping_sub(b.stalls),
+            if lives { "lived again" } else { "never took a create" },
+            if destroyed { "was taken" } else { "was refused" },
+            d.stalls.wrapping_sub(a.stalls),
+            if stood { "stood" } else { "was gone" }
+        ));
+        return None;
+    }
+    let t = libthyla_rs::time::Instant::now();
+    let mut n = d;
+    while !(n.paid == c.paid + 1 && n.owed == c.owed && n.retiring == c.retiring)
+        && (t.elapsed().as_millis() as u64) < RB_CREATE_RECOVER_MS
+    {
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(50));
+        n = frees_census(w);
+    }
+    let ms = t.elapsed().as_millis() as u64;
+    let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
+    warp_close(w);
+    if n.stalls != d.stalls {
+        t_putstr(&format!(
+            "warp-prove: C6-RB LINK attempt {} not constructed -- the engine stalled {} more times before the detach\n",
+            k,
+            n.stalls.wrapping_sub(d.stalls)
+        ));
+        return None;
+    }
+    let ok = n.incurred == c.incurred + 1
+        && n.paid == c.paid + 1
+        && n.owed == c.owed
+        && n.leaked == c.leaked
+        && n.retiring == c.retiring;
+    t_putstr(&format!(
+        "warp-prove: C6-RB LINK {} -- a BO was freed while the compositor's context kept a link to it; frees owed +{} (want +1), paid +{} (want +1) within {} ms, given up +{} (want 0); frees-owed {} after (want {}); frees-retiring {} after (want {}, the link detached and the id retired)\n",
+        if ok { "PASS" } else { "FAIL" },
+        n.incurred.wrapping_sub(c.incurred),
+        n.paid.wrapping_sub(c.paid),
+        ms,
+        n.leaked.wrapping_sub(c.leaked),
+        n.owed,
+        c.owed,
+        n.retiring,
+        c.retiring
     ));
     Some(ok)
 }
@@ -6616,6 +6729,8 @@ fn observe_readback() {
     record(rb_stalled_free(), "free");
     // ---- MINT: a BO's create a stall met owes the free of what it may have made.
     record(rb_stalled_mint(), "mint");
+    // ---- LINK: a link the compositor's context kept to a freed BO is owed its detach.
+    record(rb_linked_free(b.id), "link");
     // ---- TAKEN: a free a poisoned chain stands in the way of is taken as a
     // debt and paid once the chain has retired.
     record(rb_taken_free(), "taken");

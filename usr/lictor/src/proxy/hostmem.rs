@@ -3,8 +3,9 @@
 //! writes or reads it, so an object costs it no handle and no fid.
 use libdriver::Error;
 use libthyla_rs::{t_close, t_open, t_weft_map, T_OREAD};
-/// A host3d ring or device-memory blob. Its retire consumes it.
-pub struct HostObject { pub res_id: u32, pub size: u64 }
+/// A host3d ring or device-memory blob. Its retire consumes it. `soiled`: it came
+/// with a test broker's pattern in it (`gpu_api::RingInfo`).
+pub struct HostObject { pub res_id: u32, pub size: u64, pub soiled: bool }
 /// The broker's `rings/`, on one connection for the compositor's life.
 pub struct Rings { root: i64 }
 impl Rings {

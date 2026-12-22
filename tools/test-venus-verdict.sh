@@ -49,7 +49,7 @@ tapestryd: gpu host3d-map global create refused
 tapestryd: gpu hostmem-ring MAPPED+ROUNDTRIP x2 (off_a=0x0 off_b=0x1000 cache=CACHED) teardown+remint-reuse OK
 tapestryd: warp host3d-ring venus-ctx=512 MAPPED+ROUNDTRIP refcount=3 teardown OK
 tapestryd: warp ring-recreate ridx-reuse OK (destroy -> re-mint ridx 0)
-tapestryd: warp mem-recreate handle-reuse OK (alloc -> sentinel -> destroy -> re-alloc handle 0)
+tapestryd: warp mem-recreate handle-reuse OK (alloc -> sentinel -> destroy -> re-alloc handle 0, cleared=1)
 venus-prove: device-memory sentinel OK (type 0 size 4096, zero-at-map + c0deface round-tripped)
 venus-prove: placed-map de-advertised OK (76 device exts)
 venus-prove: GPU round-trip OK (vkCmdCopyBuffer 4 KiB, fenced submit, pattern survived FIRST map -- the F1 reify-at-alloc proof)
@@ -143,15 +143,18 @@ check "control leg ALSO sees ring-recreate ridx-reuse -> UNVERIFIED" 1 \
 # V-3b-3c-2: the device-memory handle-reuse witness. "mem-recreate handle-reuse
 # OK" is emitted ONLY when a device-memory blob mints, round-trips a sentinel,
 # destroys (freeing its slot), and re-mints at the same handle; a regression
-# (slot not freed, or the sentinel round-trip fails) emits the FAIL form. Two
-# test-leg arms (absent, replaced-by-FAIL) prove the gate keys on the verdict;
-# the control-leg arm proves it stays venus-scoped.
+# (slot not freed, the old bytes not cleared, or the sentinel round-trip fails)
+# emits the FAIL form. Three test-leg arms (absent, replaced-by-FAIL, the clearing
+# untested) prove the gate keys on the verdict; the control-leg arm proves it stays
+# venus-scoped.
 check "test leg lacks mem-recreate handle-reuse -> UNVERIFIED" 1 "" \
       'grep -v "warp mem-recreate handle-reuse OK" "$t" > "$t.x" && mv "$t.x" "$t"'
 check "test leg shows mem-recreate FAIL (slot not freed) -> UNVERIFIED" 1 "" \
-      'sed "s/warp mem-recreate handle-reuse OK.*/warp mem-recreate FAIL (sentinel=true destroyed=true slot_freed=false remint_ok=false)/" "$t" > "$t.x" && mv "$t.x" "$t"'
+      'sed "s/warp mem-recreate handle-reuse OK.*/warp mem-recreate FAIL (cleared=true sentinel=true destroyed=true slot_freed=false remint_ok=false past_a_ring=true)/" "$t" > "$t.x" && mv "$t.x" "$t"'
+check "test leg's clearing went untested -> UNVERIFIED" 1 "" \
+      'sed "s/cleared=1)/cleared=untested)/" "$t" > "$t.x" && mv "$t.x" "$t"'
 check "control leg ALSO sees mem-recreate handle-reuse -> UNVERIFIED" 1 \
-      'printf "tapestryd: warp mem-recreate handle-reuse OK (alloc -> sentinel -> destroy -> re-alloc handle 0)\n" >> "$c"' ""
+      'printf "tapestryd: warp mem-recreate handle-reuse OK (alloc -> sentinel -> destroy -> re-alloc handle 0, cleared=1)\n" >> "$c"' ""
 # V-3b-3c-2b: the CLIENT device-memory E2E witness. "device-memory sentinel OK"
 # is emitted by thylacine-venus-prove ONLY when the full HOST_VISIBLE
 # vkAllocateMemory+vkMapMemory path succeeds (zero-at-map + sentinel round-trip)

@@ -104,10 +104,11 @@ since the episode took the image and scanout 0 for itself.
 A resource's create that a stall met is owed a free by lictor itself
 (`Device::unreserve`): it may be made yet, and its owner was told it is not. A host
 object's retire that a chain stands in the way of is owed too (`Device::take_ring`):
-its share goes at once, it is given out no more, and the owed-free pass retires it
-once no chain on the device can reach it (`pay_owed_ring`), one a pass. A new chain that
-could reach it parks behind the debt, as behind an owed free (`refresh_owed_reach`), so a
-context that renders without pause cannot hold it off. `warp-prove ring-xproc` witnesses
+its share goes at once, its ledger entry retires, and what is left, the unmap and the
+free with its extent, is an owed free like any other (`Gpu::owe_host3d_ring`), with the
+pass's stand-down and the barrier that keeps a context that renders without pause from
+holding it off. While a program still maps the object it is parked, and owed when that
+program lets go (`ParkedRing::clear`). `warp-prove ring-xproc` witnesses
 the debt paid, and paid beside such a context, on a Venus host. The window its offsets come
 from is `extents.rs`, first fit over free extents that join when freed.
 
@@ -770,7 +771,8 @@ admitted whatever the cause. Either way `Device::execute`
 refuses it before any ledger change, says so (at the 1st, 2nd, 4th, ... refusal, with
 the cause: a non-quiescent engine, or a poisoned chain that can reach the object),
 and the compositor degrades instead of blocking on a reply that never comes. A
-resource's free is the exception (`Device::take_unref`): on a live engine it is
+resource's free (`Device::take_unref`) and a host object's retire (`take_ring`, above)
+are the exceptions: on a live engine the free is
 taken as a debt, its ledger entry retired and its free owed unsent, and the owed-free
 pass below detaches its context links and frees it once no chain can reach it. The
 reply is still a refusal. A refused free used to be final, and no client asks
@@ -892,10 +894,10 @@ loop spends it at that request's end if no synchronous command took it
 (`Device::test_stall_ride`, `test_stall_settle`; forgotten with the
 connection), so neither a seat takeover nor another client can take it.
 tapestryd's test-mode `warp-stall-create`, `warp-stall-destroy`,
-`warp-stall-free` and `warp-stall-mint` verbs aim it at a client's own next
-device-context create, its own ctx's destroy, the free of the next BO it
-destroys, or the device create of the next BO it builds, and bound it to
-twenty-four per boot. Within a request a shot rides exactly the next synchronous
+`warp-stall-free`, `warp-stall-mint` and `warp-stall-import` verbs aim it at a client's
+own next device-context create, its own ctx's destroy, the free of the next BO it
+destroys, the device create of the next BO it builds, or the witness of the next BO it
+consents to, and bound it to twenty-eight per boot. Within a request a shot rides exactly the next synchronous
 submission (`Controlq::stall_shot_bound`): one refused, unfenced, or ended
 before its chain retired spends it and says `stall shot LOST`, rather than
 leaving it armed for whoever sends next. So does a command refused at staging
@@ -977,14 +979,20 @@ free up, its id, pins and extent kept; a stall or a death is never an answer
 (`gpu_api::Answer`). A mapped HOST3D blob's unmap is owed with its free, and
 its extent returns once both are acknowledged (a repeat of an unmap that ran is
 answered OK); a create whose unwind left a free owed retires its id when the
-free is paid. Only frees made while serving are owed, so a bring-up probe
+free is paid. A free the device ran while the ledger still has a context link of the
+resource's is followed by an owed free of the same id (`Device::reap`, once per
+retirement: `Retiring::unlinking`): the pass detaches the links and repeats the free,
+which the device answers as no such resource, and the id retires. The compositor asks
+for a detach once, and one that a stall refused would otherwise keep the entry for as
+long as that context lived. Only frees made while serving are owed, so a bring-up probe
 keeps its own posture, and a ring teardown at bring-up says its extent is
 leaked rather than owed. `Request::FreesOwed` (opcode 71) reports `Frees`:
 owed now, then monotone incurred, paid and given up, then `retiring`, the
 resources whose retirement has not finished. The readback leg's FREE arm
 witnesses a guest-backed free a stall met, its TAKEN arm a taken free, the
-hold on its repeat and the link detach, and its BUSY arm the owed-free barrier; the state machine's other paths (the
-HOST3D extent, a create's unwind, the display drain, the give-up) are
+hold on its repeat and the link detach, its LINK arm a link that outlived the free, and
+its BUSY arm the owed-free barrier; `ring-xproc` witnesses the HOST3D extent; the state
+machine's other paths (a create's unwind, the display drain, the give-up) are
 host-tested in `gpu_api` and witnessed by no leg. tapestryd aims connection-bound shots
 (`TestStallShot`) at the compositor context's create, at one blit-convention attempt,
 and at a composition health step once GPU composition runs, and three at binds of the

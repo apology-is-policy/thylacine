@@ -157,7 +157,7 @@ impl Gpu {
     pub fn mint_host3d_ring(&mut self, res_id: u32, ctx_id: u32, len: u32, blob_id: u64) -> Result<HostObject, Error> {
         let info: Result<RingInfo, Error> = self.invoke(Request::MintHost3dRing { res_id, ctx_id, len, blob_id })?;
         let info = info?;
-        let object = HostObject { res_id: info.res_id, size: info.size };
+        let object = HostObject { res_id: info.res_id, size: info.size, soiled: info.soiled };
         match self.map_host3d_ring(&object) {
             Ok(mut map) => { map.clear(); Ok(object) }
             // Not cleared, so not given out.

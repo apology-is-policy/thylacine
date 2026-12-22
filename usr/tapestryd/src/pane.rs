@@ -6801,18 +6801,24 @@ mod tests {
     /// Whatever verbs run, in whatever order, the focus is a live tile of the
     /// workspace on the screen and every container above it is open on it.
     ///
-    /// SABOTAGE: write `focused` alone in `switch_workspace`, in `host_for`, in either
-    /// arm of `split` or in `focus`. The other callers' leaf is open already whenever
-    /// this run reaches them, so a bare write there passes.
+    /// SABOTAGE: write `focused` alone in `switch_workspace`, in the move to a
+    /// workspace, in `host_for`, in either arm of `split` or in `focus`. The other
+    /// callers' leaf is open already whenever this run reaches them, so a bare write
+    /// there passes.
     #[test]
     fn no_run_of_verbs_hides_the_focused_tile() {
         const MODES: [Mode; 4] = [Mode::SplitH, Mode::SplitV, Mode::Tabbed, Mode::Stacked];
         const DIRS: [Dir; 4] = [Dir::Left, Dir::Right, Dir::Up, Dir::Down];
+        // A renderer beside a session, in half the runs: backgrounded wherever it goes.
+        const CONSOLE: usize = 1000;
         let m = theme::builtin().metrics.at(100);
         for profile in [Profile::Legacy, Profile::Instrument] {
             for seed in 1..=300u64 {
                 let mut x = seed;
                 let mut l = Layout::new();
+                if seed % 2 == 0 {
+                    let _ = l.host_for(CONSOLE, 0, 0);
+                }
                 l.recompute(r(0, 0, 3840, 2160), 1, m, profile);
                 let mut done: Vec<(u64, usize, usize)> = Vec::new();
                 for step in 0..80usize {
@@ -6838,6 +6844,8 @@ mod tests {
                     }
                     done.push((verb, any, arg / 64 % 4));
                     l.reap_empty_workspaces();
+                    let bg: Vec<usize> = l.live_ids().iter().map(|p| p.0).filter(|&i| l.leaf_surface(i) == Some(CONSOLE)).collect();
+                    l.apply_backgrounded(&bg);
                     l.recompute(r(0, 0, 3840, 2160), 1, m, profile);
                     let f = l.focused;
                     assert!(l.is_leaf(f) && l.in_active_root(f), "{profile:?} seed {seed}: {done:?}");
@@ -6848,7 +6856,7 @@ mod tests {
                         }
                         cur = p;
                     }
-                    if profile == Profile::Legacy {
+                    if profile == Profile::Legacy && !l.is_bg_leaf(f) {
                         assert!(l.get(f).unwrap().visible, "seed {seed}: {done:?}");
                     }
                 }
