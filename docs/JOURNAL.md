@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 11:16Z-11:50Z): eight faults that move a report's place, and five more flaws behind conditions no test told; one miss was the draft's own
+
+- **The eight place faults are settled.** Four now have a clang case each that fails with the fault in (`RD(volatile u32, gp)` through a header's macro and through two). The other four concerned one helper, which guessed where a
+  `#define hp hp` was in force. Writing their cases showed the guess wrong in 9 of 12 shapes (S29-298): leg F then reported a second time what the text legs had. Only clang's own chain knows, so F now steps over such a macro and the helper is out.
+- **S29-299, older, the installed gate too.** A pointer declared by a macro's name (`#define rg my_rg`, `volatile u32 *rg;`) and read as `my_rg[0]` was followed in the plainest shape alone; in a macro's body, by a header's macro, or as a
+  member of one, nothing was read. I did not extend the reading. Such a declaration is refused now, and about 15 lines that followed it are out. No kernel file declares one so. The other half is listed: a plain variable declared so hides nothing.
+- **S29-302 was the draft's own, and the worst of the day.** The step that blanks empty macros asked whether the macro was in force, not whether the macros it expands to still were. In a header, a pointer whose name had once been an empty macro's went
+  unread through another macro. The installed gate reads all three shapes; F reports them where a build compiles the file. Every row was green. I met it while writing a case for something else.
+- **S29-300, 301, small and older:** an enum whose tag a macro's call makes; a macro of two initializers in a declaration's list.
+- **A row that would have passed for the wrong reason.** My first wording of the new refusal held the words "pointer to volatile", which is what the rows look for as proof that an access was reported. One old row stayed green
+  on the refusal alone. I reworded it; that row failed, as it should, and now asks for the refusal.
+- **Two slips.** A new local helper had the name of an old function, and the self-test's order check caught it (every shard failed). And my script to stop an old fault run on kora did not match it, so two runs, 16 workers, ran for about
+  a minute where I had promised main 8. I stopped the old one by its process ids.
+- **Where it stands.** Draft `61001b9d` (code `3306cb20`): the self-test's 4,513 cases pass; the kernel tree: 0 errors, 162.6 s. Of 952 planted faults 755 are told; 197 are with kora, 96 of them asked of every shape before
+  and not told then. **Open:** those; the comparison of old and new code over the 4,892 older shapes; review round 33; the full chain. Nothing is installed.
+
+---
+
 ## 2026-12-22 (corona, 10:37Z-11:14Z): faults that nothing tells, read one by one, led to an old miss and a new false alarm; a control voided sixteen results
 
 - **The old way ran out.** The planted-fault run told few of its last 317 arms: 133 of the first 166 answered came back "nothing tells it". I read those lines and wrote a unit for each I could see a use for: 147 units, each compiled, each compared
