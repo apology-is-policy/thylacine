@@ -23,6 +23,21 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 14:12Z-15:07Z): the fix of the missed calls was itself wrong in seven ways, and a fuzzer judged by clang
+
+- **What this was.** S29-305 again, in the draft of the device-access form gate (patch 33w; nothing installed, nothing pushed). The gate must refuse a function-like macro's name where another macro may call it.
+- **A false alarm, seen by comparing older shapes.** `min(r->min, r->max)` was refused: a group a macro's body begins with counted as a call, whatever stood before the macro's use. The question is asked of the use now (`before()`), and of the
+  parameter's place for a group that begins an argument, so `max(min(r->min, r->max), 4)` is clean too. Both had passed the whole self-test, which held no such row.
+- **Seven misses and one hang, all in the draft.** A name in a later place of a `...`; a parameter before it that holds a list (`ONE(TW, RD)` with `#define TW 1, 2`); a list before it in its own argument; a list inside the `...`; another element of the same
+  `...` put after it; a group that reaches its macro through another; a call after a call. The hang: two variadic macros in a header that hand each other one argument more each time raised the argument's number for ever. Found by reading my own
+  code. The first two shapes for it passed, and proved nothing: an earlier pass renames such a macro in a .c file. The same macros in a header did not end.
+- **The judge.** `wit38/o56/fzc.py` makes random nets of macros that hand one name on; `clang -E` says whether the name is called. Its first version found nothing in the current draft AND nothing in the morning's draft, which is known to miss calls: the
+  nets were too simple. With chains of parameters, `...` and lists it finds 10 misses in the morning's draft (798 called nets) and found three more in the current one. Now: 0 in 2,384 called nets, three seeds.
+- **The time fix, judged the same way.** `fzu.py` calls the two rewritten questions directly on random macro tables, beside the version before the fix: 0 differences in 403,812. Its control needed macros with the same bodies; then two planted faults
+  differ 8 and 2 times.
+- **A mistake on a shared machine.** A clang of the fuzzer's first batched form grew to 8 GB on kora and the kernel ended it (14:48:44Z). Nothing else was killed; main's model checker, still running, was probably swapped out. Told main the times; every clang has a hard limit now.
+- **State.** Draft xc31, md5 e59227e7: self-test 4,600 cases, 0 failed (kora); 5,489 older shapes: only the two false alarms changed back. 53 older rows expect the new refusal, 49 before. Open: the faults of the new code, the freeze, review round 33.
+
 ## 2026-12-22 (corona, 13:24Z-14:08Z): the time fix, and a class of missed calls found by rewriting the function that was slow
 
 - **What this was.** The fix of S29-304 in the draft of the device-access form gate (patch 33w; nothing installed, nothing pushed).
