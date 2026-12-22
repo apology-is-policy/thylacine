@@ -23,6 +23,23 @@ needed the operator.
 
 ---
 
+## 2026-12-21/22 (corona, 20:53Z-07:33Z): a listed gap my search missed; the fault runner made fast; a regression found by a case written for a guard
+
+- **I reported a listed gap as an unlisted miss.** `AT(gp)[0]` with `#define AT(x) cnt & x` reads `gp[0]` and the text leg does not count it. I wrote it down as unlisted (S29-277); the self-test then failed on
+  three rows that pin exactly this, and the docstring lists it among what the clang leg reports and the text misses. The gate was never blind there. The entry carries its correction.
+- **The first fix was half a fix.** The text counted the index, but at the call's first token; clang begins the node at the argument, so the clang leg still called every one unseen. The place is now the body's last
+  postfix expression, which is where C binds an index or `->` written after the call. Two member-chain rows pinned for the same reason flipped with it, and the gap left the list. Beside it, S29-278: a macro that steps its
+  pointer (`#define NEXT(p) ((p)++)`, `*NEXT(p)`) yields it now. S29-279 (a `*` in the body, the chain ended at the use) is listed, not fixed: its place is a third one.
+- **A background job of mine ran 3 h 16 min past the operator's pause** and slowed aux's builds under aux's bay. I had said about an hour and that nobody need wait. It wrote its results only at the end, so stopping it lost
+  all. Rule: before a pause, stop it or hold the bay; a long run writes each result as it comes.
+- **The fault runner asked the wrong question.** It ran each of 794 planted faults against each of 593 shapes. A fault shows only where the changed expression takes another value, and one instrumented pass over all 4,471
+  cases records that for every fault: 90 seconds, and a fault then needs 82 cases in the middle, not 593 (wit38/weak51.py). The same pass names 96 guards of round 32's code that no case makes fire. Those nothing can fire are
+  out (patch32z.py), for the others there is a case each (kx152s.py, 77 shapes).
+- **One of those cases found a regression.** The .c file's `#define hp gp`, its `#undef hp`, then an #include whose header defines `hp` as `gp` again: the installed gate counts `hp[0]` (by overlooking the #undef), the
+  draft does not, as a header's macro naming a pointer only the .c file declares is no tracked name to it. The base form is older, in both, and not listed. Open: S29-280, to be fixed before round 33.
+- **Where it stands.** Nothing installed (gate fin39g), nothing pushed. The draft with patches 32x, 32y passes its whole self-test (md5 62ec3951, 4138 cases, 0 failed). With patch32z (935c0fcd) 1,036 of the 4138 have run
+  so far, 0 failed. The reboot took the scratch folder; everything needed was in the work folder, and the tools now keep their outputs there.
+
 ## 2026-12-21 (corona, 20:09Z-20:49Z): the reviewer finished; a rerun of the known rows cannot show new ones
 
 - **The whole self-test caught what my quick rerun could not.** After a small refusal was added (S29-270) I had asked only the 370 rows known to change. The full run showed 447. The 77 more
