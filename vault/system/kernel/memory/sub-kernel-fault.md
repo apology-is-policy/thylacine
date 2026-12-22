@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-11-14
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -603,6 +603,9 @@ the payer one page while it sleeps, under a three-page window: it lands),
 `demand_page.file_cached_image_takes_no_payer`.
 
 ### Shared anonymous memory: the payer pays the mint, a sharer pays its leaf (2026-11-14; operator votes 117 + 119)
+
+A waterhole has no arm: its leaves are all there from the map to the unmap
+([[sub-kernel-waterhole]]), so the peer probe answers whatever the prot admits.
 
 The `BURROW_TYPE_ANON_SHARED` arm is demand-zero like lazy-anonymous and runs
 entirely under the held `as->lock` (no slow path), with three differences.

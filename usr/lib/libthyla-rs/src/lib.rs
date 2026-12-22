@@ -211,6 +211,10 @@ pub const T_SYS_NOTE_DISPOSE: u64     = 139;
 pub const T_SYS_ACCOUNT: u64          = 140;
 pub const T_SYS_NOTE_WAIT: u64        = 141;
 pub const T_SYS_HYPHA: u64            = 142;
+pub const T_SYS_WATERHOLE: u64        = 143;
+pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
+/// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
+pub const T_BURROW_MAP_SHARED: u64    = 2;
 pub const T_SYS_NOTE_MASK: u64        = 48;
 
 // P5-mount-syscall + P5-chroot-syscall + P6-16c-pivot_root: namespace
@@ -1679,6 +1683,29 @@ pub unsafe fn t_hypha(flags: u64, queue_bytes: u64) -> (i64, i64) {
     asm!(svc!(), inlateout("x0") x0, inlateout("x1") x1,
          in("x8") T_SYS_HYPHA, options(nostack));
     (x0, x1)
+}
+
+/// A block of memory that is an open file: `size` bytes, up to 128 MiB, all of it
+/// there and zeroed, or 0 to give it its size once with t_wstat. `flags`:
+/// T_HANDLE_CLOSE_ON_EXEC or 0. Answers the fd, or a negative errno with nothing made.
+#[inline(always)]
+pub unsafe fn t_waterhole(size: u64, flags: u64) -> i64 {
+    let mut x0 = size as i64;
+    asm!(svc!(), inlateout("x0") x0, in("x1") flags,
+         in("x8") T_SYS_WATERHOLE, options(nostack));
+    x0
+}
+
+/// Map `length` bytes of a waterhole's own memory from `offset`, read-only (`prot` 1)
+/// or, through an fd with the write right, read-write (3). Answers the address, or a
+/// negative errno. t_burrow_detach undoes it, whole; it outlives the fd.
+#[inline(always)]
+pub unsafe fn t_map_shared(fd: i64, offset: u64, length: u64, prot: u64) -> i64 {
+    let mut x0 = fd;
+    asm!(svc!(), inlateout("x0") x0, in("x1") offset, in("x2") length, in("x3") prot,
+         in("x4") T_BURROW_MAP_SHARED, in("x5") 0u64,
+         in("x8") T_SYS_BURROW_MAP_FILE, options(nostack));
+    x0
 }
 
 /// Duplicate a descriptor with the requested subset of its current rights.

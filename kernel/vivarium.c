@@ -77,6 +77,9 @@ _Static_assert(SYS_NOTE_WAIT == 141, "revisit Linux getpriority's row on renumbe
 // Linux loses its channel and reads ENOSYS; the native call makes two files for the
 // caller alone, so nothing is exposed either way.
 _Static_assert(SYS_HYPHA == 142, "revisit Linux reboot's row on renumber");
+// SYS_WATERHOLE at 143 lifted it over 143. Linux setregid (143) has no row, so the
+// argument is SYS_HYPHA's: the native call makes one file for the caller alone.
+_Static_assert(SYS_WATERHOLE == 143, "revisit Linux setregid's row on renumber");
 // SYS_POSTNOTE_TID at 138 (vote 2026-11-02) lifted the ceiling over 135..138.
 // Linux rt_sigqueueinfo (138) collides with it. The row is VIV_ENOSYS, so a Linux
 // Proc never reaches the post (tgkill is how it names a thread). A native program

@@ -518,9 +518,16 @@ an omode bit `SYS_OPEN` alone admits, outside `SYS_WALK_OPEN_OMODE_VALID`, and i
 before a Dev sees it. `T_S_IFSOCK` 0140000 is the stat type of a socket's data or listen
 file. `SYS_POLL` admits `nfds` 0. libt and libthyla-rs have `t_note_dispose` and `T_OINTR`. Pouch's `0070` carries `__NR_note_dispose`.
 
+**The waterhole (2026-12-22, B-4 vote 5).** `SYS_WATERHOLE` = 143: `size`, `flags`
+(`SYS_HANDLE_CLOSE_ON_EXEC` or 0), one fd. `BURROW_MAP_SHARED` = 2 is a flag of
+`SYS_BURROW_MAP_FILE` (126), for a waterhole and nothing else, and does not go with
+`BURROW_MAP_FIXED`. `SYS_WSTAT` of the size sizes one made with 0. The contract is
+[[sub-kernel-waterhole]]'s. `SYS__NATIVE_TOP` is 144. libt and libthyla-rs have `t_waterhole`
+and `t_map_shared`; Pouch has nothing yet.
+
 **The hypha (2026-12-22, B-4 vote 5).** `SYS_HYPHA` = 142: `flags` (`SYS_HANDLE_CLOSE_ON_EXEC`
 or 0), `queue_bytes`; answers its two ends in x0 and x1, as `SYS_PIPE` does, but a refusal
-keeps its errno. The contract is [[sub-kernel-hypha]]'s. `SYS__NATIVE_TOP` is 143 and
+keeps its errno. The contract is [[sub-kernel-hypha]]'s. `SYS__NATIVE_TOP` was 143 then and
 `VIV_NATIVE_CEILING` 142. The same vote gives 143 to the waterhole and 144 and 145 to offer
 and claim: 144 is Linux's `setgid`, which has a row argued by the ceiling, so stage 5 owes
 that row an argument of its own. libt and libthyla-rs have `t_hypha`; Pouch has nothing yet.

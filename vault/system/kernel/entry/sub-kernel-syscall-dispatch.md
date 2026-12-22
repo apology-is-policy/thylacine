@@ -2537,6 +2537,9 @@ The pattern is reserve, do the work that can fail, install last.
   close it.
 - **hypha** (2026-12-22): `sys_hypha_for_proc` has the same order, both numbers
   reserved before the hypha is made, and passes each refusal's errno up.
+- **waterhole** (2026-12-22): `sys_waterhole_for_proc` takes the number, then the room in the
+  held count, then the memory. `map_shared_for_proc` is `SYS_BURROW_MAP_FILE`'s fourth arm;
+  `sys_wstat_for_proc` sends a waterhole's size, and only that, to `waterhole_resize_for_proc`.
 
 - **connect**: `viv_sock_connect_dial` takes the socket's ctl Spoor once and
   runs `viv_sock_connect_dial_on` on it. The dial is written to it, and

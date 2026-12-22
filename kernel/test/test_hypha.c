@@ -882,11 +882,11 @@ void test_sys_hypha_held_by_every_install(void) {
     hidx_t a = handle_reserve(p, 0), b = handle_reserve(p, 0), c = handle_reserve(p, 0);
     const struct handle_file twice[2] = { { a, RIGHT_READ, in[0] }, { b, RIGHT_READ, in[0] } };
     spoor_ref(in[0]);
-    int  grp  = handle_install_reserved_files(p, twice, 2, true);
+    int  grp  = handle_install_reserved_files(p, twice, 2, true, 0);
     bool one  = held_is(p, 2);
     int  cx   = handle_get_cloexec(p, a) + handle_get_cloexec(p, b);
     const struct handle_file more = { c, RIGHT_READ, in[1] };
-    int  no   = handle_install_reserved_files(p, &more, 1, false);
+    int  no   = handle_install_reserved_files(p, &more, 1, false, 0);
     bool kept = handle_is_reserved(p, c) && held_is(p, 2);
     handle_unreserve(p, c);
 

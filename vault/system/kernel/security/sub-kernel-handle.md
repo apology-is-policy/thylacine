@@ -107,8 +107,14 @@ system principal.
   takes the parent's count without asking, since the child has the parent's limit and files.
 - **Out.** The slot that was the last to name a file takes its pages along to
   `handle_fd_left`, which gives them back after the release. The count can run high for a
-  moment and never low. `held_leaving` is what is being released, so that a fork taken
-  meanwhile leaves it out. `handle_table_free` does no arithmetic: the count goes with the table.
+  moment and never low. `held_loose` is what no slot names, being released or being made, so
+  that a fork taken meanwhile leaves it out.
+- **Before the memory.** `handle_held_reserve` takes the room before a waterhole's pages are
+  allocated; `handle_install_reserved_files` takes it over (`paid`), or `handle_held_unreserve`
+  gives it back. `handle_held_give` is for a file that is open and has none yet: only while
+  every descriptor of it is a slot of this table, for nobody else would have been counted
+  ([[sub-kernel-waterhole]]). It walks the table once, joins the slots into a ring and is the
+  one change a file's `held_pages` may see. `handle_table_free` does no arithmetic: the count goes with the table.
 - **A child at birth.** `sys_bump_inherit_fds` asks `handle_files_pages` against the child's
   own identity and budget, in the parent: past the fork the refusal would be an exit status.
 - **What is not counted.** A spawn's endowment, if the parent closes its handle before the

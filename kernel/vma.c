@@ -226,6 +226,13 @@ struct Burrow *vma_free_deferred(struct Vma *v, bool *out_freed) {
     return vma_free_settled_deferred(v, NULL, out_freed, NULL);
 }
 
+u32 vma_shared_in_pages(const struct Vma *v) {
+    if (!(v->flags & VMA_FLAG_SHARED_IN)) return 0;
+    if (v->burrow && v->burrow->type == BURROW_TYPE_WATERHOLE)
+        return (u32)v->burrow->page_count;
+    return (u32)((v->vaddr_end - v->vaddr_start) / PAGE_SIZE);
+}
+
 // =============================================================================
 // Sorted-list operations
 // =============================================================================
@@ -298,6 +305,8 @@ static int vma_link_in(struct AddrSpace *as, bool exempt, struct Vma *v,
     // Written under as->lock; read without it, so stored whole.
     if (v->burrow && v->burrow->type == BURROW_TYPE_ANON_SHARED)
         __atomic_store_n(&as->shared_maps, as->shared_maps + 1u, __ATOMIC_RELAXED);
+    if (v->burrow && v->burrow->futex_id)
+        __atomic_store_n(&as->keyed_maps, as->keyed_maps + 1u, __ATOMIC_RELAXED);
 
     // ARCH 6.5, the merge's ONE BIAS, recorded when a mapping becomes real: a
     // VMA allocated and then refused never names its Burrow's bias.
@@ -383,6 +392,10 @@ void vma_remove_in(struct AddrSpace *as, struct Vma *v) {
                               __ATOMIC_RELAXED);
         if (as->shared_maps == 0) extinction("vma_remove_in: shared mapping count underflow");
         __atomic_store_n(&as->shared_maps, as->shared_maps - 1u, __ATOMIC_RELEASE);
+    }
+    if (sb && sb->futex_id) {
+        if (as->keyed_maps == 0) extinction("vma_remove_in: keyed mapping count underflow");
+        __atomic_store_n(&as->keyed_maps, as->keyed_maps - 1u, __ATOMIC_RELAXED);
     }
 
     if (v->prev) v->prev->next = v->next;
@@ -502,8 +515,7 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
         if (lo == v->vaddr_start && hi == v->vaddr_end) {
             // WHOLE: the mapping goes. A shared-in span's budget charge goes
             // with it (the burrow_share_into pairing, exact under this lock).
-            if (shared_in)
-                addrspace_uncharge_shared_map(as, (u32)((hi - lo) / PAGE_SIZE));
+            if (shared_in) addrspace_uncharge_shared_map(as, vma_shared_in_pages(v));
             // The eager-ANON refund (#130/#131): the charge RECORD says who
             // paid, never the region's shape. Refunded iff this drop actually
             // freed the pages -- a Loom ring, a registered buffer and a Weft
@@ -1093,9 +1105,7 @@ void vma_drain_in(struct AddrSpace *as) {
         // keeps the invariant (shared_map_pages == Σ flagged-VMA pages) exact
         // on every path, so the accounting is auditable at any point -- and it
         // is NOT moot for exec, where the Proc survives the drain.
-        if (v->flags & VMA_FLAG_SHARED_IN)
-            addrspace_uncharge_shared_map(as,
-                (u32)((v->vaddr_end - v->vaddr_start) / PAGE_SIZE));
+        addrspace_uncharge_shared_map(as, vma_shared_in_pages(v));
         vma_remove_in(as, v);
         struct Burrow *tf = vma_free_deferred(v, NULL);
         if (tf) { tf->deferred_free_next = dead; dead = tf; }

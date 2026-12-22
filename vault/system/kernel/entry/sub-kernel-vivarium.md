@@ -14,7 +14,8 @@ updated: 2026-12-22
 ---
 ## Native ceiling 142
 
-The native ceiling is SYS_HYPHA, at 142 since 2026-12-22 ([[sub-kernel-hypha]]); Linux's 142
+The native ceiling is SYS_WATERHOLE, at 143 since 2026-12-22 (Linux's 143 is setregid, no
+row; [[sub-kernel-waterhole]]). SYS_HYPHA is 142 ([[sub-kernel-hypha]]); Linux's 142
 is reboot, which has no row. SYS_NOTE_WAIT holds 141 since vote 24 (2026-11-03); Linux's 141 is
 getpriority, which has no row either. SYS_NOTE_DISPOSE takes 139 (vote 18, 2026-11-03), Linux
 rt_sigreturn's number, which viv_linux_dispatch intercepts before the table.

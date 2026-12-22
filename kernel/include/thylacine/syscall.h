@@ -2509,6 +2509,17 @@ enum {
     //   a Dev with no read (-EINVAL), an unknown file size (-EIO), a window
     //   outside the burrow window or over the length cap, no gap, OOM, the VMA
     //   cap (-ENOMEM).
+    //   With BURROW_MAP_SHARED (docs/BROWSER-IPC-DESIGN.md section 5): `length` bytes
+    //   of a waterhole's own memory from `offset`, R or RW, at an address the kernel
+    //   chooses. Only a waterhole has it, and a waterhole maps in no other way
+    //   (-ENODEV both). RW needs the handle's write right, any map its read right
+    //   (-EACCES); X is refused (-EACCES), as is a range past the waterhole's last
+    //   page, one that has no size yet, W without R, and BURROW_MAP_FIXED or an addr
+    //   (-EINVAL). The page tables are built and the whole object is counted against
+    //   the 128 MiB of shared memory one address space may map, for each mapping
+    //   (-ENOMEM, nothing mapped), so no touch of it can fail. The mapping stays as
+    //   made: SYS_BURROW_PROTECT refuses it and SYS_BURROW_DETACH takes it whole. It
+    //   outlives the handle. A fork is refused while one is mapped.
     SYS_BURROW_MAP_FILE = 126,  // arg: fd (x0), offset (x1), length (x2), prot (x3), flags (x4), addr (x5)
 
     // SYS_JIT_CREATE_SEALED(src_va, length, out_va) -> 0 / -errno. CAP_JIT-gated.
@@ -2827,6 +2838,37 @@ enum {
     // Linux's 142 is reboot, which has no row, so a Linux Proc takes ENOSYS before
     // the native switch (vivarium.c).
     SYS_HYPHA = 142,
+
+    // SYS_WATERHOLE(size, flags) -> fd: a block of memory that is an open file (ARCH
+    // 18.6; docs/BROWSER-IPC-DESIGN.md section 5). Processes that hold the file map
+    // its memory and see each other's writes. The lowest free number, readable and
+    // writable; a handle with fewer rights (SYS_DUP) gives fewer.
+    //   x0 = size   bytes, up to 128 MiB, or 0 to have it set once by SYS_WSTAT.
+    //               Every page exists, zeroed, before the call returns
+    //   x1 = flags  SYS_HANDLE_CLOSE_ON_EXEC, or 0
+    //
+    //   SYS_BURROW_MAP_FILE  with BURROW_MAP_SHARED maps it. Touching a mapped page
+    //              cannot fail: creating and mapping are what can
+    //   SYS_READ, SYS_WRITE and the positioned calls work at an offset. A read ends at
+    //              the size; a write that reaches it is short, then -T_E_NOSPC
+    //   SYS_WSTAT  of the size gives one created with 0 its size, once. Its own size
+    //              again changes nothing: 0. -T_E_INVAL: another one, or over 128
+    //              MiB. -T_E_BUSY: another process holds the file too, or a spawn is
+    //              passing it to one. -T_E_NOMEM as below. Any other field:
+    //              -T_E_OPNOTSUPP
+    //   SYS_CLOSE  of the last handle, in whatever process, frees the memory but for
+    //              what is mapped, which goes with its last mapping
+    //
+    // Returns a negative errno otherwise, with nothing made:
+    //   -T_E_INVAL  another flag, or a size over 128 MiB
+    //   -T_E_MFILE  no free handle number
+    //   -T_E_NOMEM  no memory, or more than this process may hold: a process pays for
+    //               the whole of every waterhole it has a handle to, in one count with
+    //               its hyphae (SYS_HYPHA)
+    //
+    // Linux's 143 is setregid, which has no row, so a Linux Proc takes ENOSYS before
+    // the native switch (vivarium.c).
+    SYS_WATERHOLE = 143,
 
     // NOT A SYSCALL. One past the highest assigned number, so that
     // VIV_NATIVE_CEILING can be pinned to a value the compiler recomputes
@@ -4143,8 +4185,9 @@ _Static_assert((SYS_WALK_CREATE_DMSRVREMOTE &
 #define BURROW_PROTECT_SEAL 1u
 
 // SYS_BURROW_MAP_FILE flags (x4). FIXED places the window at addr (x5), which
-// is read only under it.
+// is read only under it. SHARED does not go with it.
 #define BURROW_MAP_FIXED    1u
+#define BURROW_MAP_SHARED   2u      // the file's own memory: a waterhole's
 
 // SYS_BURROW_RESERVE align_log2 bounds: 0 means page alignment; otherwise the
 // exponent lies in [12, 30] -- a 4 KiB page up to 1 GiB. The alignment bound is
@@ -4511,6 +4554,7 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1);
 s64 sys_pci_info_handler(u64 hraw, u64 info_va);
 s64 sys_pci_map_bar_handler(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw);
 s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]);
+s64 sys_waterhole_for_proc(struct Proc *p, u64 size, u64 flags);
 int sys_pipe_for_proc(struct Proc *p, hidx_t *out_rd, hidx_t *out_wr);
 s64 sys_postnote_cross_for_test(struct Proc *caller, int target_pid,
                                 const char *name);

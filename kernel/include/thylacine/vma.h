@@ -42,7 +42,9 @@ struct Thread;
 // burrow_share_into after vma_insert (under the same as->lock hold); read at
 // the two flagged-VMA teardown sites (burrow_unmap + vma_drain) to uncharge the
 // per-client shared-mapping budget (Proc.shared_map_pages) exactly once per
-// charge. The budget invariant: shared_map_pages == Σ pages of SHARED_IN VMAs.
+// charge. The budget invariant: shared_map_pages == Σ vma_shared_in_pages.
+// burrow_map_waterhole sets it too, on every mapping of a waterhole, the maker's
+// own included: no process is the sharer.
 #define VMA_FLAG_SHARED_IN  (1u << 0)
 
 // VMA_FLAG_COW (LINEAGE L-4b; docs/LINEAGE.md section 5.4): this VMA's
@@ -129,6 +131,11 @@ _Static_assert(sizeof(struct Vma) == 64,
                "field grows the SLUB cache; update this assert deliberately.");
 _Static_assert(__builtin_offsetof(struct Vma, magic) == 0,
                "magic must be at offset 0 for SLUB freelist clobber defense");
+
+// What `v` was counted for against its space's shared-in limit, and so what its
+// teardown gives back: 0 unless VMA_FLAG_SHARED_IN. The mapping's length, but a
+// waterhole whole, whatever part of it is mapped.
+u32 vma_shared_in_pages(const struct Vma *v);
 
 static inline u32 vma_prot_max(const struct Vma *v) {
     return (v->flags & VMA_FLAG_MAX_MASK) >> VMA_FLAG_MAX_SHIFT;

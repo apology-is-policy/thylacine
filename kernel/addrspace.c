@@ -737,7 +737,7 @@ bool addrspace_charge_shared_map(struct AddrSpace *as, u32 npages, bool exempt) 
 }
 
 void addrspace_uncharge_shared_map(struct AddrSpace *as, u32 npages) {
-    if (!as) return;
+    if (!as || !npages) return;
     u32 cur = __atomic_load_n(&as->shared_map_pages, __ATOMIC_RELAXED);
     for (;;) {
         u32 nv = (cur >= npages) ? cur - npages : 0;

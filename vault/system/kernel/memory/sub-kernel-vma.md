@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-08-03
-updated: 2026-11-14
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -33,7 +33,8 @@ tearing it down.
 into an address space's sorted list or rejects an overlap (-1) or the VMA cap (`-T_E_NOMEM`, B-1a'
 round 4, F18); `vma_remove_in` unlinks, and extincts on a VMA its list does not
 hold (`vma_linked_in`, exact for a VMA in that list or in none); `vma_insert_in`
-and `vma_remove_in` keep the space's `shared_maps` count of shared anonymous
+and `vma_remove_in` keep the space's `keyed_maps` (mappings whose Burrow has a `futex_id`,
+[[sub-kernel-torpor]]) and its `shared_maps` count of shared anonymous
 mappings (votes 120 + 122; the only two places a mapping is linked or unlinked,
 and a linked VMA's Burrow never changes, so the count is exact), and before the
 count drops `vma_remove_in` folds the share family's taint into the space's
@@ -84,7 +85,9 @@ align, window_start, window_end, out)` is `vma_find_gap` with the candidate
 rounded up to a power-of-two `align` (`vma_find_gap` is now the `align = 0`
 wrapper). `VMA_FLAG_STATE_MASK` names the two STATE bits (`SHARED_IN | COW`)
 so a state test reads only those (the range detach copies `flags` whole to its
-tail piece and refuses only a CUT `SHARED_IN`).
+tail piece and refuses only a CUT `SHARED_IN`). `vma_shared_in_pages` is what such a mapping
+was counted for and its teardown gives back, at all three places: its length, or for a
+waterhole the whole object ([[sub-kernel-waterhole]]).
 
 B-1a' (2026-09-23) added the **range detach**. `vma_detach_range_in(as, exempt,
 payer, vaddr, length, extra_vmas, &dead)` removes `[vaddr, vaddr+length)` from

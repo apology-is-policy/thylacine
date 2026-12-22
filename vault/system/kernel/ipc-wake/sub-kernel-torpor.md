@@ -9,7 +9,7 @@ guarded-by: [inv-i9, inv-i24]
 validated-by: [spec-torpor, spec-tsleep, gate-smp]
 locks: [lock-torpor, lock-rendez, lock-wait, lock-timerwait]
 created: 2026-08-01
-updated: 2026-11-04
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -58,8 +58,13 @@ same metaphor, different scope.
 ## Mechanism
 
 A table of 256 buckets, each a lock and a list on its own cache line, hashed on
-`(AddrSpace*, VA)`, of doubly-linked **stack-allocated** waiters, oldest first. The key
-is the space so that Procs sharing one wake each other. Each waiter carries its own private
+the key, of doubly-linked **stack-allocated** waiters, oldest first. The key is the word
+and not who maps it: `(AddrSpace*, VA)`, so that Procs sharing a space wake each other, but in
+memory that spaces share for good (a waterhole, an ANON_SHARED Burrow) it is that memory's
+`futex_id` and the offset in it, wherever each has mapped it (`torpor_key_of`,
+`burrow_futex_key`). A space with no such mapping pays one load (`as->keyed_maps`); one that
+has some pays a mapping lookup under `as->lock` for each call that gets as far as a key,
+and a lookup walks the mapping list. Each waiter carries its own private
 `Rendez`; `tsleep` does the actual parking with `awoken` as the cond.
 
 WAIT, in order (`kernel/torpor.c::sys_torpor_wait_for_proc`):
@@ -141,8 +146,11 @@ the cond — a spurious wakeup, which every futex client already tolerates.
 
 Lock order: a bucket's lock → `w->rendez.lock` (WAKE side only — the
 sleeper releases the bucket's lock before `tsleep` takes the wait chain). Bucket locks
-never nest. A key is never dangling: every thread of a Proc is gone before an exec swaps
-its space, so a waiter's space outlives its record.
+never nest. The key is found before the bucket's lock is taken, under `as->lock`, which the
+load under the bucket's lock may take again on a fault. A key is never dangling: every thread
+of a Proc is gone before an exec swaps its space, so a waiter's space outlives its record; a
+`futex_id` is never used again, so a waiter needs no reference to the memory. It must not
+have one: the memory would outlive the process counted for it ([[sub-kernel-waterhole]]).
 The under-lock reload can still fault, in the window between the pre-fault and
 itself, and EL0 can hold that window open by keeping the bucket busy. A concurrent
 decommit re-faults into the **non-blocking** lazy-anon arm, so the edge bucket lock →
@@ -206,8 +214,8 @@ the sleep plus the tsleep machinery.
 ## Seams
 
 [[seam-torpor-reclaim-uaccess]] ·
-[[seam-torpor-cross-proc]] (the key is the space, so Procs sharing a page at their own
-VAs have no futex until Tier-2 burrows).
+[[seam-torpor-cross-proc]] (Procs that share a Weft ring or a weave at their own VAs have no
+futex through it: such a Burrow is in use before it is shared, and its key would change).
 
 ## Caveats
 

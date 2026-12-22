@@ -1046,6 +1046,42 @@ static inline long t_hypha(unsigned long flags, size_t queue_bytes, long end[2])
     return 0;
 }
 
+// t_waterhole — a block of memory that is an open file (SYS_WATERHOLE): `size`
+// bytes, up to 128 MiB, all of it there and zeroed, or 0 to give it its size once
+// with t_wstat. `flags`: T_HANDLE_CLOSE_ON_EXEC or 0. Returns the fd, or a negative
+// errno with nothing made.
+#define T_SYS_WATERHOLE 143
+__attribute__((always_inline))
+static inline long t_waterhole(size_t size, unsigned long flags) {
+    register long x0 __asm__("x0") = (long)size;
+    register long x1 __asm__("x1") = (long)flags;
+    register long x8 __asm__("x8") = T_SYS_WATERHOLE;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+// t_map_shared — map `length` bytes of a waterhole's own memory from `offset`
+// (SYS_BURROW_MAP_FILE with BURROW_MAP_SHARED), read-only or, through an fd with the
+// write right, read-write. `prot`: 1 (R) or 3 (RW). Returns the address, or a
+// negative errno. Undone whole by t_burrow_detach; it outlives the fd.
+#define T_SYS_BURROW_MAP_FILE 126
+#define T_BURROW_MAP_SHARED   2u
+__attribute__((always_inline))
+static inline long t_map_shared(long fd, unsigned long offset, size_t length,
+                                unsigned long prot) {
+    register long x0 __asm__("x0") = fd;
+    register long x1 __asm__("x1") = (long)offset;
+    register long x2 __asm__("x2") = (long)length;
+    register long x3 __asm__("x3") = (long)prot;
+    register long x4 __asm__("x4") = (long)T_BURROW_MAP_SHARED;
+    register long x5 __asm__("x5") = 0;
+    register long x8 __asm__("x8") = T_SYS_BURROW_MAP_FILE;
+    __asm__ volatile ("svc #0" : "+r"(x0)
+                      : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+                      : "memory", "cc");
+    return x0;
+}
+
 // t_read — read up to `len` bytes from `fd` into `buf`. Returns bytes
 // read (>0), 0 on EOF, or a negative errno on error (#100/ER-3: the
 // local rejects are -T_E_BADF / -T_E_INVAL / -T_E_FAULT; a Dev error

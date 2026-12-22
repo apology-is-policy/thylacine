@@ -2,14 +2,14 @@
 id: sub-kernel-burrow
 type: sub
 parent: moc-kernel-memory
-title: "The Burrow — a memory object with two refcounts and eight backings"
+title: "The Burrow — a memory object with two refcounts and nine backings"
 code: ["kernel/burrow.c", "kernel/include/thylacine/burrow.h", "kernel/test/test_burrow.c", "kernel/test/test_shared_anon.c"]
 audit: hard
 guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-11-19
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -432,6 +432,14 @@ survivor mints -- is the residue ARCH section 28 I-32 states, bounded per
 survivor by the private images and shared anonymous Burrows it maps.
 
 ### Shared anonymous memory (2026-11-14; operator votes 117 + 119)
+
+`BURROW_TYPE_WATERHOLE` is the memory behind an open file ([[sub-kernel-waterhole]]): the
+sparse pagemap with every page installed at creation, nodes charged to the pool alone, no
+payer. `burrow_map_waterhole` is its only way into a space. It installs every leaf in the
+hold that inserts the VMA, marks it `VMA_FLAG_SHARED_IN` and charges the whole object, so
+nothing is charged or allocated at a touch. `futex_id` names it and an ANON_SHARED Burrow to a
+futex ([[sub-kernel-torpor]]): a counter's next value, set while the creator's reference is
+the only one, never used again. It is not `shared_out`'s, which is set on a Burrow in use.
 
 `BURROW_TYPE_ANON_SHARED` is the memory a fork shares: the phenotype's
 `MAP_SHARED|MAP_ANONYMOUS` and a shared `/dev/zero` map through a descriptor

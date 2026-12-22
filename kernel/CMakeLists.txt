@@ -140,6 +140,7 @@ set(KERNEL_SRCS
     9p_srvconn_transport.c
     pipe.c
     hypha.c
+    waterhole.c
     poll.c
     srvconn.c
     torpor.c

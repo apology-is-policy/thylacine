@@ -173,9 +173,12 @@ today for Linux programs that fork with shared memory (OPEN-BUGS, confirmed by
 reading), and waterholes would give native programs the same trap.
 
 It is fixed in the same stage as the waterhole. The key for a shared page becomes
-the Burrow and the offset inside it. A sleeping waiter holds its own reference to the
-Burrow, so the key cannot be reused while it sleeps. Private memory and copied pages
-keep today's key.
+the memory and the offset inside it, so two processes meet on a word wherever each has
+mapped it. The memory is named by a number that is never used again. A sleeping waiter
+holds nothing: if it held the memory itself, a process could close and unmap 128 MiB,
+stop being counted for it, and keep it alive with one sleeping thread. Private memory
+and copied pages keep today's key, and so does a Weft ring, which is in use before it
+is shared: its key would change under a thread already asleep on it.
 
 ## 5. The waterhole
 
@@ -183,7 +186,9 @@ keep today's key.
 
 - **Size is set once**: at creation, or by the first truncate if created with 0.
   After that it cannot change, so a peer can never make memory disappear under a
-  reader. At most 128 MiB, which is what one process may hold (section 9).
+  reader. At most 128 MiB, which is what one process may hold (section 9). The
+  truncate is refused with `EBUSY` while another process holds the file too, because
+  that process would then hold memory it was never counted for.
 - **All pages exist from the start**, zeroed. A page that is missing would have to be
   found when the *receiver* touches it. A hostile sender could use up its own limit
   first, and the receiver would be the one to crash.
@@ -199,8 +204,10 @@ keep today's key.
   with X is refused (I-12).
 - **Read-only is a right of the handle** (I-6). A handle without the write right
   cannot write the file, cannot map it writable, and cannot raise a mapping to
-  writable later: the mapping's ceiling (ARCH 6.5) is taken from the handle. The
-  object has no name, so there is nothing to reopen.
+  writable later. A mapping stays as it was made, as every mapping of shared memory
+  does today: `SYS_BURROW_PROTECT` refuses it, and it is unmapped whole. To change it,
+  map again. That is also why a page table cannot go away under a mapping and be
+  missing at the next touch. The object has no name, so there is nothing to reopen.
 - **Mapping** uses `SYS_BURROW_MAP_FILE` with a new flag, `BURROW_MAP_SHARED`. The flag
   is required for a waterhole and refused for every other file.
 - `read` and `write` at an offset also work, for programs that do not want to map it.
@@ -385,6 +392,7 @@ holds an object while it has a handle to it or an unclaimed offer of it.**
 |---|---|
 | What counts | A waterhole: its size. An end of a hypha: the queue that end reads from |
 | How often | Once for each object and process, however many handles and offers it has |
+| When | Before the memory is allocated. Otherwise many threads could each allocate the limit and only then be refused |
 | Limit | 128 MiB held by one process, or its own `page_budget` if that is smaller. The default budget is the whole memory pool, so ordinary programs see 128 MiB; without this rule a helper given 16 MiB could hold 128, and so could each of its children. Trusted system processes are exempt, as from the other limits |
 | Where the count lives | On the process, beside its handle table. Not on the address space, because `exec` replaces that and keeps the handles |
 | Offering | Costs nothing extra while the sender keeps its handle. If it closes the handle, the offer keeps the object counted |

@@ -55,10 +55,10 @@ thread, and must not wait. `fd_close` and `lock_held` are NULL-permitted (B-3h
 audit round 3, 2026-11-02; ARCH 7.9.1).
 
 `held_pages(c)` is what a Proc pays for while a slot names `c` (I-32,
-[[sub-kernel-handle]]): fixed for `c`'s life, asked under the table lock, so it takes no
-lock. NULL counts nothing. `dev_register` refuses it without `fd_close`, which must free
-those pages: whatever refers to `c` after its last descriptor is counted nowhere. Only the
-hypha has it.
+[[sub-kernel-handle]]): fixed for `c`'s life, but that a file with none may be given some once
+(`handle_held_give`); asked under the table lock, so it takes no lock. NULL counts nothing. `dev_register` refuses it without `fd_close`, which must free
+those pages: whatever refers to `c` after its last descriptor is counted nowhere. The
+hypha and the waterhole have it.
 
 The first four are NULL-permitted together: a Dev without `lock` answers
 ENOLCK, as NFS without lockd does. `lock_ident` is NULL-permitted alone. A

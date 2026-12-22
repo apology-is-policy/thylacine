@@ -199,6 +199,13 @@ struct AddrSpace {
     // is nonzero.
     u32            shared_maps;
 
+    // The mappings linked here whose futexes are keyed by their Burrow
+    // (Burrow.futex_id), kept in the same two places. While it is 0 a futex call
+    // needs neither the lock nor the mapping: every word is keyed by this space. Read
+    // without the lock: a thread that waits on such a word had its address from the
+    // call that mapped it, so it sees that count.
+    u32            keyed_maps;
+
     // Set under lock by the device quiesce, which then walks `vmas` WITHOUT the
     // lock: from here the list is that death path's until its drain, and the
     // weft reaper, the one cross-Proc writer, no longer unmaps in it. Never
@@ -206,13 +213,13 @@ struct AddrSpace {
     bool           quiesced;
 };
 
-_Static_assert(sizeof(struct AddrSpace) == 112,
-               "AddrSpace is 112 bytes: ref+lock (8) + pgtable_root (8) + "
+_Static_assert(sizeof(struct AddrSpace) == 120,
+               "AddrSpace is 120 bytes: ref+lock (8) + pgtable_root (8) + "
                "context_id (8) + vmas (8) + the three I-32 u32 axes + "
                "page_budget + page_peak + pgtable_pages + file_pages + "
                "guards_ever (32) + id (8) + caps_ever (8) + owners + "
                "private_rings (8) + paid_burrows (8) + family (8) + "
-               "shared_maps (4) + quiesced (1, padded to 8). "
+               "shared_maps + keyed_maps (8) + quiesced (1, padded to 8). "
                "Growth is fine -- this assert is a drift alarm, not an ABI.");
 
 // Vote 122 (I-39; DEBUG-FS-DESIGN 3.4): the record of a share family, the

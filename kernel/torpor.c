@@ -7,9 +7,10 @@
 //
 // Mechanism:
 //
-//   - A table of buckets, each with its own lock, keyed by
-//     `hash(AddrSpace *, user_va)`. Each bucket is a list of
-//     `struct torpor_waiter` records, oldest first.
+//   - A table of buckets, each with its own lock, keyed by the hash of a
+//     `struct torpor_key`: the address space and the address, or, in memory
+//     that spaces share, that memory and the offset in it. Each bucket is a
+//     list of `struct torpor_waiter` records, oldest first.
 //   - Each waiter has its own `struct Rendez` for the actual sleep
 //     transition. `tsleep` provides the timed/cond-checked sleep
 //     primitive; the `awoken` flag is the cond.
@@ -19,11 +20,12 @@
 //     private rendez; on resume re-take the lock, unlink if still linked,
 //     unlock, wait for any waker still holding the record, return.
 //   - WAKE: under the bucket's lock, walk from the oldest. For each
-//     waiter whose `(as, user_va)` matches: set `awoken` and unlink it.
+//     waiter whose key matches: set `awoken` and unlink it.
 //     One found asleep is counted and joins a batch. Drop the lock, then
 //     `wakeup` the batch.
 //
-// Lock order: bucket lock -> `waiter->rendez.lock`. The consumer drops the
+// Lock order: bucket lock -> `waiter->rendez.lock`. The key is found before the
+// bucket's lock, under the address space's (torpor_key_of). The consumer drops the
 // bucket lock before entering `tsleep`, so it never holds both. Bucket locks
 // never nest.
 //
@@ -31,15 +33,43 @@
 
 #include <thylacine/torpor.h>
 
+#include <thylacine/addrspace.h>
+#include <thylacine/burrow.h>
 #include <thylacine/extinction.h>
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
+#include <thylacine/vma.h>
 
 #include "../arch/arm64/timer.h"
 #include "../arch/arm64/uaccess.h"
+
+// What a futex word is. `in` is the AddrSpace's address and `at` the word's own; in
+// memory that spaces share, `in` is that memory's futex_id and `at` the offset in it,
+// so that each space may map it where it likes (specs/torpor.tla). An id counts up
+// from 1 and a kernel address is in the upper half, so the two kinds never meet.
+struct torpor_key {
+    u64 in;
+    u64 at;
+};
+
+// The key holds no reference: a space outlives its threads' waits, and an id is never
+// used again. A waiter that held the memory instead would keep all of it from being
+// freed after the process that is counted for it had closed and unmapped it.
+//
+// The mapping is looked up only in a space that has one of that kind; everybody else
+// pays one load. A word is keyed by what is mapped at it now, so a program that puts
+// another mapping there while a thread waits has lost that wait, as on Linux.
+static struct torpor_key torpor_key_of(struct AddrSpace *as, u64 va) {
+    struct torpor_key k = { (u64)(uintptr_t)as, va };
+    if (__atomic_load_n(&as->keyed_maps, __ATOMIC_RELAXED) == 0) return k;
+    spin_lock(&as->lock);
+    (void)burrow_futex_key(vma_lookup_in(as, va), va, &k.in, &k.at);
+    spin_unlock(&as->lock);
+    return k;
+}
 
 // Per-call waiter record. Lives on the consumer's kernel stack for the
 // duration of the WAIT call; every exit path unlinks it from the
@@ -47,8 +77,7 @@
 // the "lifetime" note in WAIT below).
 struct torpor_waiter {
     struct Rendez         rendez;       // private rendez for the sleep
-    struct AddrSpace     *as;           // key component 1
-    u64                   user_va;      // address being waited on (k2)
+    struct torpor_key     key;
     struct torpor_waiter *next;         // bucket chain, or a waker's batch
     struct torpor_waiter *prev;         // bucket chain
     u32                   linked;       // on its bucket's chain; under its lock
@@ -76,8 +105,8 @@ static struct torpor_bucket torpor_buckets[TORPOR_HASH_BUCKETS];
 // The address space's pointer has its low bits fixed by the allocator, and a
 // futex word's are fixed by its alignment. A multiplicative mix moves what
 // varies into the high half, where the mask reads.
-static inline struct torpor_bucket *torpor_bucket_of(const struct AddrSpace *as, u64 user_va) {
-    u64 mix = ((u64)(uintptr_t)as ^ (user_va >> 2)) * 0x9E3779B97F4A7C15ull;
+static inline struct torpor_bucket *torpor_bucket_of(struct torpor_key k) {
+    u64 mix = (k.in ^ (k.at >> 2)) * 0x9E3779B97F4A7C15ull;
     return &torpor_buckets[(u32)(mix >> 32) & (TORPOR_HASH_BUCKETS - 1u)];
 }
 
@@ -251,19 +280,15 @@ s64 sys_torpor_wait_for_proc(struct Proc *p, u64 addr_va, u32 expected,
     // current_thread()'s frame — no other CPU can see the waiter
     // until we publish it under the bucket's lock). `p` is the caller's own,
     // and every thread of a Proc is gone before an exec swaps its space, so
-    // the key stays this record's for its whole life.
+    // a key that names the space stays this record's for its whole life.
     struct torpor_waiter w;
     rendez_init(&w.rendez);
-    w.as        = p->as;
-    w.user_va   = addr_va;
     w.next      = NULL;
     w.prev      = NULL;
     w.linked    = 0;
     w.awoken    = 0;
     w.wake_held = 0;
     w._pad      = 0;
-    struct torpor_bucket *b = torpor_bucket_of(w.as, addr_va);
-
     // REVENANT R-5 audit F1: fault the futex word in BEFORE taking the bucket's lock,
     // because a file page's demand-page does a blocking dev->read and a held lock may
     // not sleep. This makes the page resident, so the load under the lock normally
@@ -296,6 +321,8 @@ s64 sys_torpor_wait_for_proc(struct Proc *p, u64 addr_va, u32 expected,
         if (prefault != expected)
             return TORPOR_OK;
     }
+    w.key = torpor_key_of(p->as, addr_va);
+    struct torpor_bucket *b = torpor_bucket_of(w.key);
 
 #ifdef KERNEL_TESTS
     torpor_after_prefault_point();
@@ -454,8 +481,8 @@ s64 sys_torpor_wake_for_proc(struct Proc *p, u64 addr_va, u32 count) {
     // atomic-release for pure announce-without-wake semantics.
     if (count == 0)                            return 0;
 
-    const struct AddrSpace *as = p->as;
-    struct torpor_bucket   *b  = torpor_bucket_of(as, addr_va);
+    const struct torpor_key key = torpor_key_of(p->as, addr_va);
+    struct torpor_bucket   *b  = torpor_bucket_of(key);
     struct torpor_waiter   *batch = NULL, **batch_tail = &batch;
     u32 woken = 0;
 
@@ -475,8 +502,7 @@ s64 sys_torpor_wake_for_proc(struct Proc *p, u64 addr_va, u32 count) {
     // hold, so a thread re-waiting in a loop cannot keep it going.
     for (struct torpor_waiter *w = b->head, *n; w != NULL && woken < count; w = n) {
         n = w->next;
-        if (w->as != as)               continue;
-        if (w->user_va != addr_va)     continue;
+        if (w->key.in != key.in || w->key.at != key.at) continue;
         if (w->awoken)                 continue;
         bool asleep = torpor_mark_awoken(w);
         torpor_unlink_locked(b, w);

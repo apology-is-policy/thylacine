@@ -349,8 +349,9 @@ struct Dev {
     int           (*fd_close)(struct Spoor *c, bool heard);
     //   held_pages(c) -- the pages a Proc pays for, once, while a slot of its
     //     handle table names c (I-32; BROWSER-IPC-DESIGN section 9). Fixed for
-    //     c's life. Asked under the table lock, so it takes no lock and never
-    //     waits. A Dev that has it gives those pages back in fd_close, which it
+    //     c's life, but that a file with none may be given some once, through
+    //     handle_held_give. Asked under the table lock, so it takes no lock and
+    //     never waits. A Dev that has it gives those pages back in fd_close, which it
     //     must have too (dev_register): whatever else still refers to c by then
     //     (a call in flight, a mount, a Loom registration) is counted nowhere.
     //     NULL-permitted: nothing is counted.

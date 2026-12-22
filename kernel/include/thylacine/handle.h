@@ -273,11 +273,12 @@ struct HandleTable {
     // Pages the Proc pays for in the files its slots name (Dev.held_pages), each
     // file once however many slots name it (I-32). It is here and not on the
     // address space because exec replaces that and keeps the table. A file's
-    // pages stay in the count until the release that gives them back is over, so
-    // it can run high for a moment and never low; held_leaving is that part of
-    // it, whose files no slot names any more.
+    // pages stay in the count until the release that gives them back is over, and
+    // are in it before they are allocated (handle_held_reserve), so it can run high
+    // for a moment and never low; held_loose is that part of it, which no slot
+    // names: a fork's child does not get it.
     u32           held_pages;
-    u32           held_leaving;
+    u32           held_loose;
     u64           cloexec[HANDLE_CLOEXEC_WORDS];
     struct lock_owner_ent lockowners[PROC_LOCK_OWNER_MAX];
     struct Handle slots[PROC_HANDLE_MAX];
@@ -346,7 +347,8 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
 // slot that is not this call's reservation, or a file with memory to count, is a
 // kernel bug and extincts. handle_install_reserved_files takes such files, a
 // group at a time: all are installed in one hold, or -T_E_NOMEM, with every
-// reservation and every reference still the caller's.
+// reservation and every reference still the caller's. `paid` of their pages are in
+// the count already, by handle_held_reserve, and still are after a refusal.
 // handle_dup_into_reserved fills it with a dup of `src` under handle_dup_posix's
 // rules; handle_dup_posix_checked's negative errno, with the reservation kept,
 // when src is not live or may not be duplicated. handle_unreserve returns an
@@ -360,11 +362,24 @@ struct handle_file {
     struct Spoor *c;
 };
 int    handle_install_reserved_files(struct Proc *p, const struct handle_file *f,
-                                     u32 n, bool cloexec);
+                                     u32 n, bool cloexec, u32 paid);
 int    handle_dup_into_reserved(struct Proc *p, hidx_t src, hidx_t h, bool cloexec);
 void   handle_unreserve(struct Proc *p, hidx_t h);
 // The pages a Proc born with exactly these files pays for.
 u32    handle_files_pages(struct Spoor *const *c, u32 n);
+// A file's memory is counted before it is allocated, or many calls at once could
+// each allocate the limit and only then be refused. handle_held_reserve takes the
+// room, or answers -T_E_NOMEM; handle_held_unreserve gives it back.
+int    handle_held_reserve(struct Proc *p, u32 pages);
+void   handle_held_unreserve(struct Proc *p, u32 pages);
+// Gives memory to a file that is open already and had none, `pages` of it reserved
+// as above. `give` does it, under the table lock, so that Dev.held_pages answers
+// `pages` from there on; its refusal is passed up. Only while every descriptor of c
+// is a slot of p's table: another process holding c would not have been counted.
+// 0, with the reservation now the file's; -T_E_BADF when no slot names c;
+// -T_E_BUSY when somebody else's descriptor does, or a spawn's in flight.
+int    handle_held_give(struct Proc *p, struct Spoor *c, u32 pages,
+                        int (*give)(struct Spoor *c, void *arg), void *arg);
 #ifdef KERNEL_TESTS
 bool   handle_is_reserved(struct Proc *p, hidx_t h);
 // The table's count, and the same sum taken afresh from its slots; UINT32_MAX

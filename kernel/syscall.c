@@ -42,6 +42,7 @@
 #include <thylacine/pci_handle.h>   // KObj_PCI (SYS_PCI_CLAIM/MAP_BAR/INFO; pci-1c)
 #include "../arch/arm64/mmu.h"      // V-2: MAIR_IDX_* for SYS_BURROW_FROM_HOSTMEM
 #include <thylacine/hypha.h>
+#include <thylacine/waterhole.h>
 #include <thylacine/pipe.h>
 #include <thylacine/poll.h>
 #include <thylacine/perm.h>
@@ -1605,7 +1606,7 @@ s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]
     // Refused when the Proc may not hold both queues (proc_held_limit).
     rights_t r = RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER;
     const struct handle_file f[2] = { { a, r, end[0] }, { b, r, end[1] } };
-    rc = handle_install_reserved_files(p, f, 2, (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0);
+    rc = handle_install_reserved_files(p, f, 2, (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0, 0);
     if (rc < 0) {
         handle_unreserve(p, b);
         handle_unreserve(p, a);
@@ -1616,6 +1617,60 @@ s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]
     out[0] = a;
     out[1] = b;
     return 0;
+}
+
+// =============================================================================
+// SYS_WATERHOLE — a block of memory that is an open file (ARCH 18.6).
+// =============================================================================
+//
+// Counted, then allocated, then installed; a failure publishes nothing.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_waterhole_for_proc(struct Proc *p, u64 size, u64 flags) {
+    if (!p)                                          return -1;
+    if (flags & ~(u64)SYS_HANDLE_CLOSE_ON_EXEC)      return -T_E_INVAL;
+    u32 pages;
+    int rc = waterhole_pages(size, &pages);
+    if (rc < 0)                                      return rc;
+
+    hidx_t h = handle_reserve(p, 0);
+    if (h < 0)                                       return h;
+    rc = handle_held_reserve(p, pages);
+    if (rc < 0) {
+        handle_unreserve(p, h);
+        return rc;
+    }
+    struct Spoor *c;
+    rc = waterhole_create(size, proc_resource_exempt(p), &c);
+    if (rc == 0) {
+        const struct handle_file f = { h, RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER, c };
+        rc = handle_install_reserved_files(p, &f, 1,
+                                           (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0, pages);
+        if (rc == 0)                                 return h;
+        spoor_clunk(c);
+    }
+    handle_held_unreserve(p, pages);
+    handle_unreserve(p, h);
+    return rc;
+}
+
+// SYS_WSTAT of a waterhole's size, `old` now. The memory comes before the size is
+// given, so that a refusal leaves the file as it was.
+static s64 waterhole_resize_for_proc(struct Proc *p, struct Spoor *c, u64 old, u64 size) {
+    if (size == old)                                 return 0;
+    if (old != 0)                                    return -(s64)T_E_INVAL;
+    struct waterhole_gift gift = { .size = size };
+    u32 pages;
+    int rc = waterhole_pages(size, &pages);
+    if (rc < 0)                                      return rc;
+    rc = handle_held_reserve(p, pages);
+    if (rc < 0)                                      return rc;
+    gift.memory = burrow_create_waterhole((size_t)size, proc_resource_exempt(p));
+    rc = gift.memory ? handle_held_give(p, c, pages, waterhole_give, &gift) : -T_E_NOMEM;
+    if (rc < 0) {
+        if (gift.memory) burrow_unref(gift.memory);
+        handle_held_unreserve(p, pages);
+    }
+    return rc;
 }
 
 // =============================================================================
@@ -5845,7 +5900,10 @@ s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
     u32 want_rights = (valid & T_WSTAT_SIZE) ? RIGHT_WRITE : 0;
     struct Spoor *c = sys_lookup_rw_handle(p, h, want_rights);
     if (!c)                                          return -(s64)T_E_BADF;
-    s64 rc = wstat_apply(p, c, valid, mode, uid, gid, size, tvp);
+    u64 now;
+    s64 rc = valid == T_WSTAT_SIZE && waterhole_is(c, &now)
+           ? waterhole_resize_for_proc(p, c, now, size)
+           : wstat_apply(p, c, valid, mode, uid, gid, size, tvp);
     spoor_clunk(c);
     return rc;
 }
@@ -7961,6 +8019,38 @@ _Static_assert(BURROW_PROT_READ  == (u64)VIV_PROT_READ &&
                "SYS_BURROW_MAP_FILE hands its prot word to the phenotype's "
                "fixed-window cores unconverted");
 
+// SYS_BURROW_MAP_FILE under BURROW_MAP_SHARED, past the checks of its words.
+static s64 map_shared_for_proc(struct Proc *p, u64 fd_raw, u64 offset, u64 length_raw,
+                               u32 prot) {
+    if (length_raw == 0 || (offset & (PAGE_SIZE - 1))) return -(s64)T_E_INVAL;
+    bool readable = false, writable = false;
+    struct Spoor *c = sys_get_mapping_spoor(p, fd_raw, &readable, &writable);
+    if (!c)                                          return -(s64)T_E_BADF;
+    u64 size;
+    s64 rc = !readable || ((prot & VMA_PROT_WRITE) && !writable) ? -(s64)T_E_ACCES
+           : !waterhole_is(c, &size)                             ? -(s64)T_E_NODEV
+           : 0;
+    struct Burrow *v = rc == 0 ? waterhole_memory(c) : NULL;
+    spoor_clunk(c);
+    if (rc != 0)                                     return rc;
+    if (!v)                                          return -(s64)T_E_INVAL;   // no size yet
+
+    // Checked against the memory before the round-up, so it cannot wrap.
+    u64 vaddr = 0;
+    if (length_raw > burrow_get_size(v)) {
+        rc = -(s64)T_E_INVAL;
+    } else {
+        u64 length = (length_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
+        spin_lock(&p->as->lock);
+        rc = vma_find_gap(p, length, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &vaddr) != 0
+           ? -(s64)T_E_NOMEM
+           : burrow_map_waterhole(p, v, vaddr, (size_t)length, prot, offset);
+        spin_unlock(&p->as->lock);
+    }
+    burrow_unref(v);                                 // the mapping holds its own
+    return rc < 0 ? rc : (s64)vaddr;
+}
+
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_burrow_map_file_for_proc(struct Proc *p, u64 fd_raw, u64 offset,
                                  u64 length_raw, u64 prot_raw, u64 flags_raw,
@@ -7968,12 +8058,19 @@ s64 sys_burrow_map_file_for_proc(struct Proc *p, u64 fd_raw, u64 offset,
     if (!p)                                          return -(s64)T_E_INVAL;
     const u64 rwx = BURROW_PROT_READ | BURROW_PROT_WRITE | BURROW_PROT_EXEC;
     if (prot_raw & ~rwx)                             return -(s64)T_E_INVAL;
-    if (flags_raw & ~(u64)BURROW_MAP_FIXED)          return -(s64)T_E_INVAL;
+    if (flags_raw & ~(u64)(BURROW_MAP_FIXED | BURROW_MAP_SHARED)) return -(s64)T_E_INVAL;
     // W|X is unspeakable (I-12), and refused before any lookup.
     if ((prot_raw & BURROW_PROT_WRITE) && (prot_raw & BURROW_PROT_EXEC))
         return -(s64)T_E_ACCES;
     if ((prot_raw & BURROW_PROT_WRITE) && !(prot_raw & BURROW_PROT_READ))
         return -(s64)T_E_INVAL;                       // no write-only AP (RW-1 C-F3)
+
+    if (flags_raw & BURROW_MAP_SHARED) {
+        if (prot_raw & BURROW_PROT_EXEC)             return -(s64)T_E_ACCES;
+        if (!(prot_raw & BURROW_PROT_READ))          return -(s64)T_E_INVAL;
+        if (addr_raw != 0 || (flags_raw & BURROW_MAP_FIXED)) return -(s64)T_E_INVAL;
+        return map_shared_for_proc(p, fd_raw, offset, length_raw, (u32)prot_raw);
+    }
 
     const bool anon = (s64)fd_raw == -1;
     s64 rc;
@@ -18755,7 +18852,6 @@ static void syscall_native_switch(struct exception_context *ctx) {
             ctx->regs[4]);
         return;
 
-    // IM-1: the trusted EPISODE (IMPERIUM-DESIGN.md 11.3; I-27).
     case SYS_HYPHA: {
         // On failure x0 is the errno and x1 is unmodified, as SYS_PIPE's is.
         struct Thread *t = current_thread();
@@ -18763,6 +18859,13 @@ static void syscall_native_switch(struct exception_context *ctx) {
         s64 rc = sys_hypha_for_proc(t ? t->proc : NULL, ctx->regs[0], ctx->regs[1], end);
         ctx->regs[0] = rc < 0 ? (u64)rc : (u64)end[0];
         if (rc == 0) ctx->regs[1] = (u64)end[1];
+        return;
+    }
+
+    case SYS_WATERHOLE: {
+        struct Thread *t = current_thread();
+        ctx->regs[0] = (u64)sys_waterhole_for_proc(t ? t->proc : NULL, ctx->regs[0],
+                                                   ctx->regs[1]);
         return;
     }
 
@@ -18778,6 +18881,7 @@ static void syscall_native_switch(struct exception_context *ctx) {
         ctx->regs[0] = (u64)sys_trusted_seat_handler(ctx->regs[0], ctx->regs[1]);
         return;
 
+    // IM-1: the trusted EPISODE (IMPERIUM-DESIGN.md 11.3; I-27).
     case SYS_CONSOLE_EPISODE:
         ctx->regs[0] = (u64)sys_console_episode_handler(ctx->regs[0]);
         return;

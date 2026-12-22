@@ -668,7 +668,7 @@ static u32 held_leave_locked(struct HandleTable *t, hidx_t h) {
         return 0;
     }
     u32 pages = obj_held_pages(s->kind, s->obj);
-    t->held_leaving += pages;
+    t->held_loose += pages;
     return pages;
 }
 
@@ -697,7 +697,7 @@ static int handle_fd_left(struct HandleTable *t, enum kobj_kind kind, void *obj,
     if (held) {
         table_lock(t);
         held_uncharge_locked(t, held);
-        t->held_leaving -= held;
+        t->held_loose -= held;
         spin_unlock(&t->lock);
     }
     return frc ? frc : crc;
@@ -964,7 +964,7 @@ void handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
 }
 
 int handle_install_reserved_files(struct Proc *p, const struct handle_file *f,
-                                  u32 n, bool cloexec) {
+                                  u32 n, bool cloexec, u32 paid) {
     struct HandleTable *t = proc_handles_or_extinct(p);
 
     table_lock(t);
@@ -974,10 +974,13 @@ int handle_install_reserved_files(struct Proc *p, const struct handle_file *f,
         for (u32 j = 0; j < i && !again; j++) again = f[j].c == f[i].c;
         if (!again) held += held_in_locked(t, KOBJ_SPOOR, f[i].c, -1).pages;
     }
+    held_uncharge_locked(t, paid);
     if (!held_charge_locked(p, t, held)) {
+        t->held_pages += paid;
         spin_unlock(&t->lock);
         return -T_E_NOMEM;
     }
+    t->held_loose -= paid;
     for (u32 i = 0; i < n; i++) {
         if (!valid_alloc_args(KOBJ_SPOOR, f[i].rights))
             extinction("handle_install_reserved_files: invalid rights");
@@ -988,6 +991,49 @@ int handle_install_reserved_files(struct Proc *p, const struct handle_file *f,
     }
     spin_unlock(&t->lock);
     return 0;
+}
+
+int handle_held_reserve(struct Proc *p, u32 pages) {
+    struct HandleTable *t = proc_handles_or_extinct(p);
+    table_lock(t);
+    bool room = held_charge_locked(p, t, pages);
+    if (room) t->held_loose += pages;
+    spin_unlock(&t->lock);
+    return room ? 0 : -T_E_NOMEM;
+}
+
+void handle_held_unreserve(struct Proc *p, u32 pages) {
+    struct HandleTable *t = proc_handles_or_extinct(p);
+    table_lock(t);
+    held_uncharge_locked(t, pages);
+    t->held_loose -= pages;
+    spin_unlock(&t->lock);
+}
+
+int handle_held_give(struct Proc *p, struct Spoor *c, u32 pages,
+                     int (*give)(struct Spoor *c, void *arg), void *arg) {
+    struct HandleTable *t = proc_handles_or_extinct(p);
+    table_lock(t);
+    // A file with nothing to count is in no ring yet, so its slots are looked for.
+    int mine = 0;
+    for (u32 i = 0; i < PROC_HANDLE_MAX; i++)
+        if (t->slots[i].magic == HANDLE_MAGIC && t->slots[i].obj == c) mine++;
+    int rc = !mine ? -T_E_BADF
+           : __atomic_load_n(&c->fd_refs, __ATOMIC_ACQUIRE) != mine ? -T_E_BUSY
+           : give(c, arg);
+    if (rc == 0) {
+        if (obj_held_pages(KOBJ_SPOOR, c) != pages)
+            extinction("handle_held_give: the file was given another size than was counted");
+        t->held_loose -= pages;
+        hidx_t peer = -1;
+        for (u32 i = 0; i < PROC_HANDLE_MAX; i++) {
+            if (t->slots[i].magic != HANDLE_MAGIC || t->slots[i].obj != c) continue;
+            ring_join_locked(t, (hidx_t)i, peer);
+            peer = (hidx_t)i;
+        }
+    }
+    spin_unlock(&t->lock);
+    return rc;
 }
 
 u32 handle_files_pages(struct Spoor *const *c, u32 n) {
@@ -1411,7 +1457,7 @@ int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
     // The child pays for what its slots name, as the parent does, and not for what
     // the parent is still releasing. It cannot be too much: rfork gave the child
     // the parent's budget and identity, so its limit too.
-    dt->held_pages += st->held_pages - st->held_leaving;
+    dt->held_pages += st->held_pages - st->held_loose;
     // Side-table snapshots ride the same hold (see the header): whatever the
     // hook copies is coherent with the slots above, because no peer could
     // have changed a slot since the walk began.
