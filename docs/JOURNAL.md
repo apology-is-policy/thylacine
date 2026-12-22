@@ -23,6 +23,40 @@ needed the operator.
 
 ---
 
+## 2026-12-22 -- three sweeps at once (main, Stratum)
+
+- **Landed**: nothing on Stratum's main. (fb) WIP 18 70c4e323, (fa) WIP 9 b4c85b4c.
+- **What caught it**: the tests owed to round 2 were written first (56 in
+  test_fs_open, all green, every planted fault red), and the fix of the last entry
+  looked finished. Then the model of it, `specs/left_two.tla`: three sweeps, two
+  orphans, for ever. It broke that fix three times, each with a trace of 13 to 16
+  steps:
+  1. a refused op waited only for what others had in hand by the time it ran out.
+     A small sweep puts one back, another takes it: tried by nobody for that op;
+  2. a sweep that finds an orphan already freed said nothing, so a third op ended
+     between that free and its being counted;
+  3. a free that failed was timed as it was settled, not as it was begun, so an op
+     refused in between took an older failure for its own.
+  Each now has a test that fails without its line. The bound of (1) was mine, put
+  in to keep the wait finite; what keeps it finite is that each taking is offered
+  once.
+- **Wrong turns**: the first model counted ticks and never ended (100,000 states a
+  minute, no bound). Times became "the sweeps that began since": 1,609,568 states in
+  32 s. Two faults (`commit` dropped at a close, and in a small sweep) survived a test
+  on a full disk, since a delete has its own reserve there and needs no commit;
+  counting commits under a refused admission shows them.
+- **(fa) review round 2** (0 P0, 0 P1, 1 P2, 3 P3): the scan stopped at a gen because
+  of what might stand there unseen, and then mounted what it did see there, the old
+  roster's own claim, on a tree another roster had freed. The reason was computed and
+  dropped one step later. One flag; the model now starts from that history too.
+- **Lesson**: a hand-over between threads gets its model before its review. Tests and
+  planted faults ask about the lines there are; the three holes were in the lines there
+  were not.
+- **Open**: review round 3 of (fb), its sanitizers (run 50979082035) and the whole
+  suite; the other roster models under (fa)'s changed pick; (ex)'s verdicts.
+
+---
+
 ## 2026-12-22 -- the free in another's hand (main, Stratum)
 
 - **Landed**: nothing on Stratum's main. On its branches: (fb) WIP 12 b8fcb39e,
