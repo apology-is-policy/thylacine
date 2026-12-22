@@ -23,6 +23,53 @@ needed the operator.
 
 ---
 
+## 2026-12-22 -- the close nobody waits for (main, Stratum)
+
+Review round 3 of (fb) had one finding above P3, and it was about our own
+kernel. When a program closes a file, Thylacine sends the Tclunk and lets
+`close()` return without waiting for the answer (`kernel/dev9p.c:39`). If the
+file had been deleted while open, that close is what gives its space back, and
+on a full pool the program's next write reached another worker of the daemon
+first and was told that there is no room. The reviewer reproduced it 16 times
+of 20 through the daemon's pool. Before (fb) the unlink gave the space back,
+and the unlink is waited for.
+
+**Not the fix that was offered.** The reviewer's patch put a closing orphan
+where a refused op's sweep would find it. It works for a close that has begun,
+not for one the daemon has not started yet, and it moved the counter that lets
+refused ops try again at every close of a temporary file. What the program is
+owed is the order it sent things in, so the connection keeps it: a request
+refused for room, taken up while an older close of the same connection ran,
+waits for that close to end and is handled once more. A close that writes an
+attribute gives its fid up whatever happens, so it has one try, and waits
+before that instead.
+
+**Where the wait stands is the design.** Inside the file system it would
+deadlock: a close waits for the requests that still use its fid. In the pool
+the refused request has let everything go. It waits only for older requests,
+and those all have a worker, so waits cannot form a circle. A small model
+(`pool_order.tla`) holds this, and shows the four ways to get it wrong: no
+wait; looking for older closes after the refusal, when the one that mattered
+may have ended; the attribute close not held back; and waiting for newer
+closes too, which makes two attribute closes wait for each other.
+
+**The model caught the model.** The second finding was that two sweeps at once
+can push an orphan neither has tried off a list of 64. The list now remembers
+the oldest it pushed off, and a sweep scans again as long as it owes one a
+try. With closes split into two steps, `left_list.tla` went red on the clean
+code. That was the model's shortcut: it looked at the first entry of the list,
+where the code looks for the first that qualifies. The shortcut is now one of
+its nine mutants.
+
+**A fault I had not planted.** My first list of faults for the new field had
+three that no test noticed: it could have kept the newest pushed off, or the
+first, or the last. Each hides an orphan in some order of events, and the test
+had only one order. There is a test now for both.
+
+Evidence so far: 452 of 452 tests of the changed programs, 43 new or re-anchored
+planted faults caught, on commit 6b6d8d97. The whole suite, all faults, the
+sanitizers and review round 4 come next. Nothing of this is on Stratum main.
+
 ## 2026-12-22 -- the room another writer took (main, Stratum)
 
 - **Landed**: nothing on Stratum's main. (fb) WIP 19 6929fa42: the fix of (fh), an older bug.
