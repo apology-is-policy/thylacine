@@ -24,6 +24,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/memaccount.h>
+#include <thylacine/fid_payer.h>
 #include <thylacine/handle.h>
 #include <thylacine/mmio_handle.h>
 #include <thylacine/notes.h>
@@ -938,6 +939,8 @@ void proc_free(struct Proc *p) {
     // (The address space was released above, before handle_table_free -- see
     // the P3-Da comment there for why that ordering, and addrspace.h for why
     // dropping the page table needs no TLB maintenance.)
+    fid_payer_unref(p->fid_payer);
+    p->fid_payer = NULL;
     account_unref(p->account);
     kmem_cache_free(g_proc_cache, p);
     // R5-H F79: atomic counter bump.
@@ -2952,6 +2955,13 @@ bool proc_is_seat_service(struct Proc *p) {
     proc_table_lock_release(lock);
     return yes;
 }
+u64 proc_seat_relayed_stripes(u64 server) {
+    if (!server) return 0;
+    irq_state_t lock = proc_table_lock_acquire();
+    u64 service = proc_stripes(g_seat.client) == server ? proc_stripes(g_seat.service) : 0;
+    proc_table_lock_release(lock);
+    return service;
+}
 bool proc_is_seat_manager(struct Proc *p) {
     return p && (__atomic_load_n(&p->proc_flags, __ATOMIC_RELAXED) & PROC_FLAG_SEAT_MANAGER);
 }
@@ -3259,7 +3269,9 @@ int proc_set_seat_service(struct Proc *p) {
 
 // Warden designates the normal compositor at spawn. It remains untrusted:
 // this role only admits broker requests, never physical input or private frames.
-// Its one other effect is the band (ARCH 8.3), so only a designation that took sets it.
+// It has two other effects: the band (ARCH 8.3), so only a designation that took sets
+// the flag, and on a session it serves it may offer a share the seat service made
+// (proc_seat_relayed_stripes).
 int proc_set_seat_client(struct Proc *p) {
     irq_state_t lock = proc_table_lock_acquire();
     int rc = -1;

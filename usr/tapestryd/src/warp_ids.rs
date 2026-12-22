@@ -16,9 +16,45 @@ pub fn next_ctx_pub(seq: u32, held: impl Fn(u32) -> bool) -> u32 {
     }
 }
 
+/// The span one compositor's fixed device-context ids lie in: each is
+/// `ctx_base` and an offset below this.
+pub const CTX_BAND: u32 = 0x1000;
+
+/// Where a compositor's fixed device-context ids start: 0, or, past what an
+/// earlier compositor left in use (`first`, lictor's `First::context`), the next
+/// multiple of `CTX_BAND`, so an offset reads the same in every id.
+pub fn ctx_base(first: u32) -> u32 {
+    if first <= 1 { 0 } else { first.next_multiple_of(CTX_BAND) }
+}
+
+/// What a sequence that is incremented before each use starts at, so that its
+/// first id is `usual + 1`, or `first` where that is higher.
+pub fn seq_base(usual: u32, first: u32) -> u32 {
+    usual.max(first.saturating_sub(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compositor_with_nothing_left_behind_starts_where_the_first_one_does() {
+        assert_eq!((ctx_base(0), ctx_base(1)), (0, 0));
+        assert_eq!((seq_base(0x40, 0), seq_base(0x40, 1), seq_base(0, 0)), (0x40, 0x40, 0));
+        assert_eq!(seq_base(0x40, 0x41), 0x40, "a leftover below the usual start is in no one's way");
+    }
+
+    #[test]
+    fn every_id_a_compositor_uses_lies_past_what_an_earlier_one_left() {
+        for first in [2, 9, 0x101, 0x486, CTX_BAND - 1, CTX_BAND, CTX_BAND + 1, 0x1101, 1 << 30] {
+            let base = ctx_base(first);
+            assert!(base + 1 >= first, "the lowest id, at {first:#x}");
+            assert_eq!(base % CTX_BAND, 0);
+            assert!(base < first + CTX_BAND, "and no further than it must, at {first:#x}");
+        }
+        assert_eq!(seq_base(0x40, 0x47) + 1, 0x47);
+        assert_eq!(next_ctx_pub(seq_base(0, 3), |_| false), 3);
+    }
 
     #[test]
     fn the_sequence_counts_up_and_skips_zero_at_the_wrap() {

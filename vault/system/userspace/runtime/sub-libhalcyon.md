@@ -18,6 +18,7 @@ code:
   - usr/lib/libhalcyon/src/theme.rs
   - usr/lib/libhalcyon/src/layout.rs
   - usr/lib/libhalcyon/src/skeleton.rs
+  - usr/lib/libhalcyon/src/dump.rs
   - usr/lib/libhalcyon/src/place.rs
   - usr/lib/libhalcyon/src/tag.rs
   - usr/lib/libhalcyon/src/instrument.rs
@@ -38,8 +39,26 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-11-13
+updated: 2026-12-21
 ---
+## The layout dump and the skeleton's executor (December 15, M86 d2)
+
+`dump` holds the compositor's `layout` dump with its pane ids (`Dump`,
+`parse_dump`, `new_ids`) and `build`, the executor that grows a
+`skeleton::Plan` from an anchor pane: each split is written, the dump read
+again, and the new leaf and container checked against the plan's nest or
+flatten expectation, so a divergence stops the build (`BuildError`) instead of
+placing programs into the wrong panes; then the modes and the weights. It
+moved here from the `halcyon` tool, which runs `layout restore` on it with the
+same messages, so the session compositor's rebuild after a compositor restart
+(vote M99) runs the same executor. Host tests:
+`the_dump_keeps_ids_depths_and_the_focus`,
+`a_split_that_nests_resolves_its_new_leaf`,
+`a_split_the_compositor_did_otherwise_stops_the_build`,
+`a_refusal_or_an_unreadable_tree_stops_the_build`,
+`weights_and_modes_land_on_the_panes_the_splits_made` and
+`a_lone_leaf_needs_no_verb`.
+
 ## Ordered ownership codec and journal
 
 `interaction_events` defines the strict 80-byte HIO1 notification/decision record,
@@ -207,12 +226,16 @@ active index. This is what lets a restored layout omit the throwaway env
 panes without leaving a degenerate tree.
 
 **`skeleton::plan` is a MODEL of the compositor's split rule.** The compositor
-offers two structural primitives -- `split <leaf> h|v` (which NESTS a new
-container when the leaf's parent has a different mode, and FLATTENS into the
-parent when the modes agree, always inserting the new empty leaf right after
-the split one) and `mode <container> <m>` -- so the planner builds a tree
-leaf-first: for each container, split its first leaf N-1 times (the first
-nests, the rest flatten), fix a tabbed/stacked mode afterwards, then recurse.
+offers two structural primitives -- `split <leaf> h|v|stacked|tabbed` (which
+NESTS a new container when the leaf's parent has a different mode, and FLATTENS
+into the parent when the modes agree, always inserting the new empty leaf right
+after the split one) and `mode <container> <m>` -- so the planner builds a tree
+leaf-first: for each container, split its first leaf N-1 times in the
+container's own mode (the first nests, the rest flatten), then recurse. A stack
+is therefore never a row on the way, which would need its tiles' widths side by
+side (vote M111). The one use of `mode` is a stack inside a stack of its own
+mode, which would flatten: its first split goes in a direction and the new
+container takes the mode before the rest join.
 Alternating modes (what the compositor itself produces) nest at every level by
 construction; a hand-written same-mode nesting flattens into its parent, which
 is exactly the shape a user splitting by hand would get. The planner names
@@ -359,17 +382,18 @@ at and how many systems it listed. `ls-gfx-session` reads both and fails on
   temp file and the list filter share). The session path is
   `<home>/lib/halcyon/layouts/<name>` -- with the leaf constrained this way, no
   `..` or absolute name can escape it.
-- **Save is the aurora durability discipline verbatim.** Read `/dev/tapestry/layout`
-  + each `pane/<id>/tag`, fold through `from_render_text` then `serialize`, and write
+- **Save is the aurora durability discipline verbatim.** Read `layout` + each
+  `pane/<id>/tag` on the tool's own `/srv/tapestry` session (vote M104: a shell's
+  `/dev/tapestry` may name a compositor that died), fold through `from_render_text` then `serialize`, and write
   the SESSION tier with write-tmp, content fsync, atomic rename, then a STRICT
   metadata fsync on the same OWRITE fd (the [[sub-aurora]] `config::save` pattern).
   The device tier (`/lib/halcyon/layouts/`) is halcyond's / the bake's, never the
   tool's.
 - **Restore verifies the plan against the live tree and aborts rather than
   misplace.** The tool runs on its OWN `/srv/tapestry` session -- a
-  `Session(principal)` peer whose splits/tags/claims are judged as the user's (the
-  shared `/dev/tapestry` mount, whose peer is the mounter joey, is used only for
-  reads). It `prune_env`s the tree, drives the build with `skeleton::plan`, binds
+  `Session(principal)` peer whose splits/tags/claims are judged as the user's, and
+  whose split leaves are reserved to its own connection, never the login's shared
+  `/dev/tapestry` mount. It `prune_env`s the tree, drives the build with `skeleton::plan`, binds
   each symbolic ref to a real pane id by diffing the live `layout` dump, and
   **verifies each split's predicted nest/flatten against what the compositor
   actually did** -- a divergence aborts rather than placing a program into the wrong
@@ -954,7 +978,7 @@ The compositor stopped building containers inside stacks under the Instrument
 profile ([[sub-tapestryd]], "a stack's members are tiles"): a split on a
 stacked tile now splits BESIDE the whole stack. That broke an assumption
 `skeleton::plan` depends on. For a stacked container the planner emits its
-splits, then `SetMode`, then grows each child IN PLACE -- so a child that is
+splits, then grows each child IN PLACE -- so a child that is
 itself a container issues `split <stacked leaf> <dir>` and expects a nest.
 The compositor now answers by splitting the stack instead, the executor's
 per-op verification sees the wrong shape, and the restore diverges and

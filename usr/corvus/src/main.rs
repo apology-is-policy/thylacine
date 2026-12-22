@@ -3556,27 +3556,13 @@ fn bytes_text(b: &[u8]) -> &str {
     core::str::from_utf8(b).unwrap_or("?")
 }
 
-fn putbytes(b: &[u8]) {
-    t_putstr(bytes_text(b));
-}
-
-fn put_hex64(v: u64) {
-    let mut buf = [0u8; 16];
-    for i in 0..16 {
-        buf[i] = nibble_to_hex((v >> (60 - 4 * i)) as u8);
-    }
-    t_putstr(core::str::from_utf8(&buf).unwrap_or("?"));
-}
-
 // A request nobody conferred within its window -> TIMEOUT to the requester.
 unsafe fn imperium_expire(conns: &mut Vec<Conn>) {
     let (conn_id, user) = match (*core::ptr::addr_of!(IMPERIUM_PENDING)).as_ref() {
         Some(p) if monotonic_ns() >= p.deadline_ns => (p.conn_id, p.user.clone()),
         _ => return,
     };
-    t_putstr("corvus: imperium: request from ");
-    putbytes(&user);
-    t_putstr(" TIMED OUT (no SAK within 60 s)\n");
+    t_putstr(&alloc::format!("corvus: imperium: request from {} TIMED OUT (no SAK within 60 s)\n", bytes_text(&user)));
     let _ = conn_stage_deferred(conns, conn_id, STATUS_TIMEOUT, &[]);
     imperium_pending_clear();
 }
@@ -3659,16 +3645,10 @@ unsafe fn handle_imperium_request(
         deadline_ns: now.saturating_add(IMPERIUM_REQUEST_TIMEOUT_NS),
     });
     *defer = true;
-    let mut nbuf = [0u8; 12];
-    t_putstr("corvus: imperium: request from ");
-    putbytes(&urec.user);
-    t_putstr(" pid ");
-    t_putstr(usize_dec(peer.pid as usize, &mut nbuf));
-    t_putstr(" level ");
-    putbytes(lvl.name);
-    t_putstr(" caps 0x");
-    put_hex64(effective);
-    t_putstr(" -- awaiting the SAK\n");
+    t_putstr(&alloc::format!(
+        "corvus: imperium: request from {} pid {} level {} caps 0x{:016x} -- awaiting the SAK\n",
+        bytes_text(&urec.user), peer.pid, bytes_text(lvl.name), effective
+    ));
 }
 
 enum ImperiumOutcome {
@@ -4205,9 +4185,7 @@ unsafe fn episode_confer(
     let flags = if p.propagating { T_CAP_GRANT_FLAG_PROPAGATING } else { 0 };
     if !fd.grant(p.caps, peer.stripes, p.valid_for_ns, session as u64, flags) {
         verdict(fd, out, b"imperium DENIED: kernel grant refused", lictor::model::State::Failed);
-        t_putstr("corvus: imperium: kernel grant REFUSED for ");
-        putbytes(&p.user);
-        t_putstr("\n");
+        t_putstr(&alloc::format!("corvus: imperium: kernel grant REFUSED for {}\n", bytes_text(&p.user)));
         return ImperiumOutcome::Internal;
     }
     verdict(fd, out, b"Authority conferred to the requesting process.", lictor::model::State::Success);

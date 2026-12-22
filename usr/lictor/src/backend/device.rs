@@ -3,7 +3,7 @@
 //! layer resolves them into device resources and pinned backing addresses.
 use alloc::vec::Vec;
 use libdriver::Error;
-use crate::{objects::{Objects, Kind, Retirement}, gpu_api::*, wire::Wire};
+use crate::{limits::CTX_HOSTMEM_MAX, objects::{free_run, Objects, Kind, Retirement, TRUSTED_ID_START}, gpu_api::*, wire::Wire};
 use super::{gpu::Gpu, import::Pin};
 #[derive(Clone, Copy)]
 pub enum Presentation {
@@ -28,6 +28,24 @@ pub enum Unrestored {
     /// The engine is dead, or the device refused to disable the scanout.
     Lost,
 }
+/// Where the retire of a gone compositor's objects stands (`Device::retire_step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retire {
+    /// A step went to the device, a step waits on chains that end either
+    /// way, or the device has retirements to finish.
+    Going,
+    /// No compositor can use the display: the engine is dead, or scanout 0 may
+    /// still name the gone one's frame. Every pin is kept.
+    Stuck,
+    /// The owner is reset, and the next compositor may bind. This many of the
+    /// gone one's objects and links are set aside (vote M108): they keep their
+    /// ids and pins under its stripes, which no later compositor has.
+    Done(usize),
+}
+/// A retire's step that left its object in place. `answered`: the device was
+/// asked, so the answer stays the same; else a debt was full, which can change.
+#[derive(Clone, Copy)]
+struct Refused { owner: u64, step: RetireStep, answered: bool }
 struct Backing { resource: u32, _pin: Pin }
 /// The latch lever's size (`create 97 89`, tools/interactive/ls-gpu-dead.exp):
 /// only resources created at it can fire the lever, so a boot probe's
@@ -38,18 +56,49 @@ const TEST_LATCH_SIZE: (u32, u32) = (97, 89);
 const TEST_LATCH_TARGETS: usize = 16;
 #[cfg(feature = "test-mode")]
 const TEST_BLIND_MS: u64 = 5000;
-struct Retiring { resource: u32, ticket: Retirement, done: bool }
+/// `done`: the device freed it. `unlinking`: it was freed with a context link
+/// left in the ledger, and the links are owed a detach (`Device::reap`).
+struct Retiring { resource: u32, ticket: Retirement, done: bool, unlinking: bool }
+impl Retiring {
+    fn new(resource: u32, ticket: Retirement) -> Self { Self { resource, ticket, done: false, unlinking: false } }
+}
+/// A host object and the share given out for it, 0 before one is asked for.
+struct Shared { host: HostRing, share: u64 }
+impl Shared {
+    fn unshare(&mut self) {
+        let share = core::mem::take(&mut self.share);
+        // Refused when a program has claimed it: its mapping holds the object now.
+        if share != 0 { unsafe { libthyla_rs::t_weft_unshare(share); } }
+    }
+}
 pub struct Device {
     // Drop order matters: reset the GPU before releasing any imported pins.
     pub gpu: Gpu,
     objects: Objects,
     backings: Vec<Backing>,
     retiring: Vec<Retiring>,
-    rings: Vec<HostRing>,
+    rings: Vec<Shared>,
     owner: u64,
     pub presentation: Presentation,
     refused_retirements: u64,
     taken_frees: u64,
+    taken_rings: u64,
+    /// A client's scanout bind was accepted since `take_bound` last looked.
+    bound: bool,
+    /// Steps not asked again, of the gone compositor's and of those set aside.
+    retire_refused: Vec<Refused>,
+    /// The step whose answer a stall took, and that stall (`Gpu::late_answer`).
+    retire_late: Option<(u64, RetireStep, u32)>,
+    /// When the retire under way asked its first step (`RETIRE_MS`).
+    retire_began: Option<libthyla_rs::time::Instant>,
+    /// What was left at the last pass of the retire's end, and since when.
+    retire_still: Option<(usize, libthyla_rs::time::Instant)>,
+    /// Where the next compositor starts its ids, as the last retire left it.
+    first: First,
+    /// The earlier compositors with something set aside, at the last look, and
+    /// when that look found nothing to ask (`retire_leftover`).
+    leftover: usize,
+    leftover_rests: Option<libthyla_rs::time::Instant>,
     /// The kernel's command line declared this boot one whose levers may be
     /// armed (`TEST_LEVERS_WORD`). The compositor asks for the arming and is
     /// not trusted to: every shot below breaks a trusted takeover.
@@ -61,6 +110,17 @@ pub struct Device {
     /// The same for the restore shot (`TEST_RESTORE_WORD`).
     #[cfg(feature = "test-mode")]
     test_restore_declared: bool,
+    /// The first retire takes one free as refused (`TEST_SET_ASIDE_WORD`).
+    #[cfg(feature = "test-mode")]
+    test_set_aside: bool,
+    /// Every command of a gap, the field's, the pointer's and the retire's, is
+    /// answered past its deadline (`TEST_GAP_LATE_WORD`).
+    #[cfg(feature = "test-mode")]
+    pub test_gap_late: bool,
+    /// The fence hold (`Request::TestHoldCtx`) outlived its compositor: the next
+    /// one's first client context ends it, so what was held retires beside it.
+    #[cfg(feature = "test-mode")]
+    test_hold_orphaned: bool,
     /// A refused arming has been said, per lever: a client that repeats the
     /// request gets the refusal and no second line.
     #[cfg(feature = "test-mode")]
@@ -164,6 +224,18 @@ pub enum SeatShot {
     /// restore gives the frame up and the seat returns to a blank output.
     RefuseRestore,
 }
+/// A test build leaves a pattern at both ends of each new host object, because the
+/// host may hand its memory out zeroed: what the compositor's self-test then reads
+/// as zero is the compositor's own clearing. Says whether it did (`RingInfo::soiled`).
+fn soil(va: u64, size: u64) -> bool {
+    #[cfg(feature = "test-mode")]
+    for at in [0, size - 8] {
+        unsafe { core::ptr::write_volatile((va + at) as *mut u64, 0xA5A5_A5A5_A5A5_A5A5) };
+    }
+    let _ = (va, size);
+    cfg!(feature = "test-mode")
+}
+
 impl Device {
     pub fn new(mut gpu: Gpu, owner: u64) -> Result<Self, Error> {
         gpu.enable_retirement_journal();
@@ -171,10 +243,21 @@ impl Device {
         Ok(Self { gpu, objects: Objects::default(), backings: Vec::new(),
             retiring: Vec::new(), rings: Vec::new(), owner, presentation: Presentation::None,
             refused_retirements: 0,
-            taken_frees: 0,
+            taken_frees: 0, taken_rings: 0,
+            bound: false,
+            retire_refused: Vec::new(),
+            retire_late: None,
+            retire_began: None,
+            retire_still: None,
+            first: First::default(),
+            leftover: 0,
+            leftover_rests: None,
             #[cfg(feature = "test-mode")] test_declared: false,
             #[cfg(feature = "test-mode")] test_chained_declared: false,
             #[cfg(feature = "test-mode")] test_restore_declared: false,
+            #[cfg(feature = "test-mode")] test_set_aside: false,
+            #[cfg(feature = "test-mode")] test_gap_late: false,
+            #[cfg(feature = "test-mode")] test_hold_orphaned: false,
             #[cfg(feature = "test-mode")] test_refusal_said: [false; 3],
             #[cfg(feature = "test-mode")] test_latch_shots: 0,
             #[cfg(feature = "test-mode")] test_seat_shots: 0,
@@ -197,6 +280,23 @@ impl Device {
     #[cfg(feature = "test-mode")]
     pub fn test_declare_restore(&mut self, declared: bool) { self.test_restore_declared = declared; }
     #[cfg(feature = "test-mode")]
+    pub fn test_declare_set_aside(&mut self, declared: bool) { self.test_set_aside = declared; }
+    #[cfg(feature = "test-mode")]
+    pub fn test_declare_gap_late(&mut self, declared: bool) { self.test_gap_late = declared; }
+    /// The next synchronous command, one of the gap's, is answered late.
+    #[cfg(feature = "test-mode")]
+    pub fn test_gap_late_next(&mut self) { if self.test_gap_late { self.gpu.test_stall_next(); } }
+    /// It asked for none: the pointer's lane, or a free taken as a debt.
+    #[cfg(feature = "test-mode")]
+    pub fn test_gap_late_over(&mut self) { if self.test_gap_late { let _ = self.gpu.test_stall_set_aside(); } }
+    /// A late answer was taken for what the gap asked: said once for each.
+    #[cfg(feature = "test-mode")]
+    pub fn test_gap_late_said(&self, asked: impl core::fmt::Debug, accepted: bool) {
+        if self.test_gap_late {
+            super::diagnostic(&alloc::format!("lictor: test-gap-late: {:?} answered late, accepted={}\n", asked, accepted));
+        }
+    }
+    #[cfg(feature = "test-mode")]
     fn test_undeclared(&mut self, lever: usize, word: &[u8]) -> Error {
         if !core::mem::replace(&mut self.test_refusal_said[lever], true) {
             super::diagnostic(&alloc::format!(
@@ -209,14 +309,253 @@ impl Device {
         if owner == 0 || (self.owner != 0 && self.owner != owner) { return false; }
         self.owner = owner; true
     }
+    /// The stripes of the compositor the ledger's objects are held for; 0 for none.
+    pub fn owner(&self) -> u64 { self.owner }
+    /// The owner's ledger entries, retiring or not, and links.
+    pub fn owner_objects(&self) -> usize { self.objects.count_of(self.owner) }
+    /// Whether a client's scanout bind was accepted since the last call.
+    pub fn take_bound(&mut self) -> bool { core::mem::take(&mut self.bound) }
+    fn presented(&mut self, presentation: Presentation) {
+        self.presentation = presentation;
+        self.bound = true;
+    }
+    /// One step of the retire of a gone compositor's objects
+    /// (COMPOSITOR-SUPERVISION.md section 4), at seat phase 0 with no
+    /// connection served: its links, resources, contexts and host rings, in
+    /// that order, each as the compositor's own request would have run
+    /// (`run_step`), so each waits for the chains that can reach its object as
+    /// that request does, and its pins go only with the device's proven
+    /// retirement (`reap`). What it does not get to in `RETIRE_MS` is set aside.
+    /// At most one device command per call. Scanout 0 must already be off the
+    /// compositor's frame: a free of a resource the display names waits for a
+    /// later accepted bind, and none comes before the next compositor is
+    /// admitted.
+    pub fn retire_step(&mut self) -> Retire {
+        if self.owner == 0 { return Retire::Done(0); }
+        if self.gpu.engine_dead() || !matches!(self.presentation, Presentation::None) { return Retire::Stuck; }
+        self.take_late_step();
+        let owner = self.owner;
+        let order = self.retire_steps(owner);
+        #[cfg(feature = "test-mode")]
+        if self.test_set_aside {
+            // The lowest: a compositor that starts its ids afresh would ask for it.
+            if let Some(&step) = order.iter().find(|s| matches!(s, RetireStep::Unref(_))) {
+                self.test_set_aside = false;
+                super::diagnostic(&alloc::format!("lictor: test-set-aside: {:?} taken as refused\n", step));
+                self.retire_refused.push(Refused { owner, step, answered: true });
+            }
+        }
+        let began = *self.retire_began.get_or_insert_with(libthyla_rs::time::Instant::now);
+        let spent = began.elapsed().as_millis() as u64 >= RETIRE_MS;
+        match retire_pick(&order, &self.refused_of(owner), spent, |step| self.retirement_hold(&step.request())) {
+            RetirePick::Ask(step) => {
+                #[cfg(feature = "test-mode")]
+                self.test_gap_late_next();
+                self.ask_step(owner, step, order.len());
+                #[cfg(feature = "test-mode")]
+                self.test_gap_late_over();
+                Retire::Going
+            }
+            RetirePick::Wait => Retire::Going,
+            RetirePick::Settle | RetirePick::Stuck => {
+                // A program may have let go of a parked ring since.
+                if self.gpu.reap_hostmem_parked() > 0 { return Retire::Going; }
+                let left = self.objects.count_of(self.owner);
+                let working = self.retiring.iter()
+                    .filter(|r| r.ticket.owner() == self.owner && !self.gpu.ring_parked(r.resource)).count();
+                let since = match self.retire_still {
+                    Some((n, since)) if n == left => since,
+                    _ => libthyla_rs::time::Instant::now(),
+                };
+                self.retire_still = Some((left, since));
+                match settle(left, working, since.elapsed().as_millis() as u64) {
+                    Settle::Wait => return Retire::Going,
+                    Settle::Done | Settle::SetAside => {}
+                }
+                self.owner = 0;
+                let owners = self.objects.owners();
+                self.retire_refused.retain(|r| r.answered && owners.binary_search(&r.owner).is_ok());
+                self.leftover = owners.len();
+                self.retire_began = None;
+                self.retire_still = None;
+                // What the device said of the compositor's chains is for no one
+                // now. What it says later of one that has not ended names a seam
+                // context the next compositor never makes (`first`).
+                let _ = self.gpu.take_completions();
+                let _ = self.gpu.take_vindications();
+                let mut seams = self.gpu.seams_named();
+                self.first = First {
+                    resource: self.objects.free_from(Kind::Resource),
+                    context: self.objects.free_from(Kind::Context),
+                    seam: if seams.is_empty() { 0 } else { free_run(&mut seams, TRUSTED_ID_START) },
+                };
+                #[cfg(feature = "test-mode")]
+                {
+                    self.test_latch_targets.clear();
+                    self.test_owed_defer = None;
+                    self.test_owed_stall = None;
+                    self.test_hold_orphaned = self.gpu.test_hold_ctx_current().is_some();
+                }
+                Retire::Done(left)
+            }
+        }
+    }
+    /// One step for what the compositors before this one left (vote M108), at seat
+    /// phase 0, outside any request and with no retire under way: the chain that
+    /// held a context or a ring back may have ended since, a retire may have run
+    /// out of time, and a program may have let go of a parked ring, whoever it was
+    /// made under. Rests a second once there is nothing to ask, and after a stall.
+    pub fn retire_leftover(&mut self) {
+        if self.leftover_rests.is_some_and(|t| (t.elapsed().as_millis() as u64) < LEFTOVER_LOOK_MS)
+            || !self.gpu.takes_commands() { return; }
+        self.leftover_rests = None;
+        self.take_late_step();
+        let rings = self.gpu.reap_hostmem_parked();
+        if rings > 0 {
+            if self.leftover > 0 {
+                super::diagnostic(&alloc::format!("lictor: {} host ring(s) that no program maps now are freed or owed\n", rings));
+            }
+            return;
+        }
+        let mut owners = self.objects.owners();
+        owners.retain(|&o| o != self.owner);
+        if owners.len() < self.leftover {
+            super::diagnostic(&alloc::format!(
+                "lictor: all that was set aside of an earlier compositor's is gone ({} others still have some)\n", owners.len()));
+        }
+        self.leftover = owners.len();
+        for owner in owners {
+            let order = self.retire_steps(owner);
+            let step = leftover_pick(&order, &self.refused_of(owner), |step| self.retirement_hold(&step.request()));
+            if let Some(step) = step {
+                let stalls = self.gpu.stalls();
+                self.ask_step(owner, step, order.len());
+                if self.gpu.stalls() == stalls { return; }
+                break;
+            }
+        }
+        self.leftover_rests = Some(libthyla_rs::time::Instant::now());
+    }
+    fn refused_of(&self, owner: u64) -> Vec<RetireStep> {
+        self.retire_refused.iter().filter(|r| r.owner == owner).map(|r| r.step).collect()
+    }
+    /// Ask one step of `owner`'s retire, of the `left` it has, and keep what its
+    /// answer means for the next: refused, or taken by a stall.
+    fn ask_step(&mut self, owner: u64, step: RetireStep, left: usize) {
+        let stalls = self.gpu.stalls();
+        let answered = self.retirement_hold(&step.request()) == Hold::Clear;
+        if answered {
+            let _ = self.run_step(owner, step);
+        } else if let RetireStep::Unref(resource_id) = step {
+            self.take_unref(owner, resource_id);
+        }
+        if self.gpu.engine_dead() || self.retire_steps(owner).len() < left { return; }
+        if self.gpu.stalls() != stalls {
+            self.retire_late = Some((owner, step, self.gpu.stalls()));
+        } else {
+            self.retire_refused.push(Refused { owner, step, answered });
+        }
+    }
+    /// The answer a stall took from a step, now that its chain has retired: the
+    /// step is finished or refused as if it had come in time. Asked again instead,
+    /// it could come late every time.
+    fn take_late_step(&mut self) {
+        let Some((owner, step, stall)) = self.retire_late.take() else { return };
+        let answer = self.gpu.late_answer(stall);
+        #[cfg(feature = "test-mode")]
+        if let Some(accepted) = answer { self.test_gap_late_said(step, accepted); }
+        match (answer, step) {
+            (Some(true), RetireStep::Detach { ctx_id, resource_id }) => {
+                let _ = self.objects.detached(owner, ctx_id, resource_id);
+            }
+            (Some(true), RetireStep::Destroy(ctx_id)) => {
+                self.gpu.context_ended(ctx_id);
+                if let Ok(ticket) = self.objects.retire(owner, ctx_id, Kind::Context) {
+                    let _ = self.context_gone(owner, ctx_id, ticket);
+                }
+            }
+            (Some(false), step) => self.retire_refused.push(Refused { owner, step, answered: true }),
+            _ => {}
+        }
+    }
+    fn retire_steps(&self, owner: u64) -> Vec<RetireStep> {
+        let rings: Vec<u32> = self.rings.iter().map(|r| r.host.res_id)
+            .filter(|&id| self.objects.check(owner, id, Kind::Resource).is_ok()).collect();
+        retire_order(&self.objects.left_of(owner), &rings)
+    }
+    /// A request that retires one of `owner`'s objects, once no chain can reach it:
+    /// the present compositor's own, or a step of a gone one's retire. The outer
+    /// error is the broker's, made before the device was asked.
+    fn run_step(&mut self, owner: u64, step: RetireStep) -> Result<Result<(), Error>, Error> {
+        match step {
+            RetireStep::Unref(resource_id) => {
+                self.ordinary_resource(owner, resource_id)?;
+                if matches!(self.presentation, Presentation::Image { resource, .. } | Presentation::Blob { resource, .. } if resource == resource_id) {
+                    self.gpu.condemn(resource_id);
+                    // The ledger refuses a retiring id, so a takeover that ends
+                    // before the compositor binds a successor must restore to a
+                    // blank output, not fail the seat on a resource that is gone.
+                    self.presentation = Presentation::None;
+                }
+                let ticket = self.objects.retire(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
+                self.retiring.push(Retiring::new(resource_id, ticket));
+                Ok(self.gpu.resource_unref(resource_id))
+            }
+            RetireStep::Ring(resource_id) => {
+                let clear = self.retirement_hold(&step.request()) == Hold::Clear;
+                self.objects.check(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
+                let i = self.rings.iter().position(|r| r.host.res_id == resource_id).ok_or(Error::BadField)?;
+                let ticket = self.objects.retire(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
+                self.retiring.push(Retiring::new(resource_id, ticket));
+                let mut ring = self.rings.swap_remove(i);
+                // Before the count is read: a share no program claimed holds the
+                // object as a mapping does, and none may be claimed after it.
+                ring.unshare();
+                self.gpu.retire_host3d_ring(ring.host, clear);
+                Ok(Ok(()))
+            }
+            RetireStep::Destroy(ctx_id) => {
+                let ticket = self.objects.retire(owner, ctx_id, Kind::Context).map_err(|_| Error::BadField)?;
+                #[cfg(feature = "test-mode")]
+                if self.test_owed_defer.is_some_and(|(c, _)| c == ctx_id) {
+                    self.test_owed_defer = None;
+                }
+                let result = self.gpu.ctx_destroy(ctx_id);
+                if result.is_ok() {
+                    self.context_gone(owner, ctx_id, ticket)?;
+                } else if !self.gpu.engine_dead() {
+                    // Refused before staging, answered, or met by a stall: the id
+                    // stays named and may be destroyed again. A repeat of one that
+                    // ran is harmless: QEMU's CTX_DESTROY only drops the handle
+                    // from virglrenderer's table (QEMU v10.0
+                    // virgl_cmd_context_destroy, virglrenderer 1.1.0
+                    // virgl_context_remove), and no create can take the id meanwhile.
+                    let _ = self.objects.unretire(ticket);
+                }
+                Ok(result)
+            }
+            RetireStep::Detach { ctx_id, resource_id } => {
+                self.objects.check(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
+                self.objects.check(owner, ctx_id, Kind::Context).map_err(|_| Error::BadField)?;
+                let result = self.gpu.ctx_detach_resource(ctx_id, resource_id);
+                if result.is_ok() { self.objects.detached(owner, ctx_id, resource_id).map_err(|_| Error::BadField)?; }
+                Ok(result)
+            }
+        }
+    }
+    /// The device destroyed `owner`'s context: its links end, and its entry.
+    fn context_gone(&mut self, owner: u64, ctx_id: u32, ticket: Retirement) -> Result<(), Error> {
+        self.objects.context_destroyed(owner, ctx_id).map_err(|_| Error::Hardware)?;
+        self.objects.retired(ticket).map_err(|_| Error::Hardware)
+    }
     fn check(&self, id: u32, kind: Kind) -> Result<(), Error> {
         self.objects.check(self.owner, id, kind).map_err(|_| Error::BadField)
     }
-    fn ordinary_resource(&self, id: u32) -> Result<(), Error> {
-        self.check(id, Kind::Resource)?;
+    fn ordinary_resource(&self, owner: u64, id: u32) -> Result<(), Error> {
+        self.objects.check(owner, id, Kind::Resource).map_err(|_| Error::BadField)?;
         // Host-ring mappings have their own reference-counted retirement path.
         // Neither a generic unref nor scanout may bypass that ownership.
-        if self.rings.iter().any(|r| r.res_id == id) { return Err(Error::BadField); }
+        if self.rings.iter().any(|r| r.host.res_id == id) { return Err(Error::BadField); }
         Ok(())
     }
     fn reserve(&mut self, id: u32, kind: Kind) -> Result<(), Error> {
@@ -231,15 +570,19 @@ impl Device {
     fn left_nothing(&self, stalls: u32) -> bool {
         self.gpu.stalls() == stalls && !self.gpu.engine_dead()
     }
-    /// Release the reservation a create made, when its failure left nothing.
-    /// One whose unwind left a free owed retires once that free is paid,
-    /// whichever way the create went: the paid free proves the id gone.
+    /// Release the reservation a failed create made. One that left nothing goes
+    /// at once. A resource's that a stall met may be made yet, and its owner was
+    /// told it is not, so nobody would free it: its free is owed here, as an
+    /// unwind's that failed is, and the id retires once that free is paid,
+    /// whichever way the create went. A context's id stays named, for its owner's
+    /// destroy.
     fn unreserve(&mut self, id: u32, kind: Kind, stalls: u32) {
-        let owed = kind == Kind::Resource && self.gpu.owes_free(id);
+        let owed = kind == Kind::Resource
+            && (self.gpu.owes_free(id) || !self.left_nothing(stalls) && self.gpu.owe_unsent_free(id));
         if owed || self.left_nothing(stalls) {
             if let Ok(ticket) = self.objects.retire(self.owner, id, kind) {
                 if owed {
-                    self.retiring.push(Retiring { resource: id, ticket, done: false });
+                    self.retiring.push(Retiring::new(id, ticket));
                 } else {
                     let _ = self.objects.retired(ticket);
                 }
@@ -266,12 +609,12 @@ impl Device {
         let deferred = self.test_owed_deferred();
         let aimed = self.test_owed_stall_aimed();
         let mut fired = false;
-        let (objects, owner) = (&self.objects, self.owner);
+        let objects = &self.objects;
         let unlinked = self.gpu.pay_owed_frees(
             |ctx, res| objects.holds(ctx, res),
             |ctx| objects.held_by(ctx),
             |res| deferred.is_some_and(|ctx| objects.holds(ctx, res)),
-            |res| objects.links(owner, res),
+            |res| objects.links(res),
             |res| {
                 let hit = !fired && aimed == Some(res);
                 fired |= hit;
@@ -283,7 +626,7 @@ impl Device {
             self.test_owed_stall = None;
         }
         for (ctx, res) in unlinked {
-            let _ = self.objects.detached(self.owner, ctx, res);
+            let _ = self.objects.unlinked(ctx, res);
         }
         self.reap();
     }
@@ -294,23 +637,38 @@ impl Device {
     /// entry and its pins would stay for the boot, since no client asks
     /// again. A resource on the display, a dead engine or a full debt is
     /// refused as before, its pins kept.
-    fn take_unref(&mut self, resource_id: u32) -> bool {
-        if self.gpu.engine_dead() || self.ordinary_resource(resource_id).is_err()
+    fn take_unref(&mut self, owner: u64, resource_id: u32) -> bool {
+        if self.gpu.engine_dead() || self.ordinary_resource(owner, resource_id).is_err()
             || matches!(self.presentation, Presentation::Image { resource, .. } | Presentation::Blob { resource, .. } if resource == resource_id)
         {
             return false;
         }
-        let Ok(ticket) = self.objects.retire(self.owner, resource_id, Kind::Resource) else { return false };
+        let Ok(ticket) = self.objects.retire(owner, resource_id, Kind::Resource) else { return false };
         if !self.gpu.owe_unsent_free(resource_id) {
             let _ = self.objects.unretire(ticket);
             return false;
         }
-        self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
+        self.retiring.push(Retiring::new(resource_id, ticket));
         self.taken_frees += 1;
         if self.taken_frees.is_power_of_two() {
             crate::backend::diagnostic(&alloc::format!(
                 "lictor: resource {} free taken while a chain can reach it -- owed until none can (pins kept until paid; {} so far)\n",
                 resource_id, self.taken_frees));
+        }
+        true
+    }
+    /// Take a host object's retire that a chain which may still reach the object
+    /// stands in the way of: its ledger entry retires and its share goes now, and
+    /// the unmap and the free are owed (`Gpu::retire_host3d_ring`). Its owner is
+    /// done with it and does not ask again, so refused it would hold its part of
+    /// the window until the compositor died. A dead engine refuses it as before.
+    fn take_ring(&mut self, owner: u64, resource_id: u32) -> bool {
+        if self.gpu.engine_dead() || self.run_step(owner, RetireStep::Ring(resource_id)).is_err() { return false; }
+        self.taken_rings += 1;
+        if self.taken_rings.is_power_of_two() {
+            crate::backend::diagnostic(&alloc::format!(
+                "lictor: host object {} retire taken while a chain can reach it -- owed until none can ({} so far)\n",
+                resource_id, self.taken_rings));
         }
         true
     }
@@ -389,8 +747,16 @@ impl Device {
         }
         let mut i = 0;
         while i < self.retiring.len() {
-            let r = &self.retiring[i];
-            if r.done && self.objects.retired(r.ticket).is_ok() {
+            let r = &mut self.retiring[i];
+            // A detach the compositor asked for may have failed, or never have been
+            // asked for, and the ledger keeps an id, its entry and its pins while a
+            // link names it: for the life of the compositor's own context. So the
+            // links are owed as an owed free's are, and its free is repeated, which
+            // the device answers as no such resource.
+            if r.done && !r.unlinking && !self.objects.links(r.resource).is_empty() {
+                r.unlinking = self.gpu.owe_unsent_free(r.resource);
+            }
+            if r.done && !self.gpu.owes_free(r.resource) && self.objects.retired(r.ticket).is_ok() {
                 let resource = r.resource;
                 self.backings.retain(|b| b.resource != resource);
                 self.retiring.swap_remove(i);
@@ -561,14 +927,22 @@ impl Device {
     /// it until then, and one admitted without it (`gpu_api::admit`: a hold
     /// nothing can clear, or the park bound) is refused here before any ledger
     /// change, so no `retiring` entry is left that `reap` could never finish --
-    /// except a resource's free, which is taken as a debt the owed-free pass
-    /// pays once no chain can reach it (`take_unref`).
+    /// except a resource's free and a host object's retire, each taken as a debt
+    /// the owed-free pass pays once no chain can reach it (`take_unref`,
+    /// `take_ring`). The object's is answered Ok: its owner has given it back.
     pub fn execute(&mut self, connection: i64, request: Request) -> Result<Vec<u8>, Error> {
         let hold = self.retirement_hold(&request);
         if hold != Hold::Clear {
             // Answered as a refusal either way: the free has not happened.
             if let Request::ResourceUnref { resource_id } = request {
-                if self.take_unref(resource_id) { return Err(Error::Hardware); }
+                if self.take_unref(self.owner, resource_id) { return Err(Error::Hardware); }
+            }
+            if let Request::RetireHost3dRing { resource_id } = request {
+                if self.take_ring(self.owner, resource_id) {
+                    let mut out = Vec::new();
+                    Ok::<(), Error>(()).put(&mut out);
+                    return Ok(out);
+                }
             }
             self.refused_retirements += 1;
             if self.refused_retirements.is_power_of_two() {
@@ -589,7 +963,7 @@ impl Device {
                 self.gpu.cursor(shape, scale, x, y, visible).put(&mut out);
             }
             Request::Info => {
-                Info::from(&self.gpu).put(&mut out);
+                Info { first: self.first, ..Info::from(&self.gpu) }.put(&mut out);
             }
             Request::PairProtocolSelftest => {
                 // A test lever: a production service carries no selftest and
@@ -627,17 +1001,7 @@ impl Device {
                 result.put(&mut out);
             }
             Request::ResourceUnref { resource_id } => {
-                self.ordinary_resource(resource_id)?;
-                if matches!(self.presentation, Presentation::Image { resource, .. } | Presentation::Blob { resource, .. } if resource == resource_id) {
-                    self.gpu.condemn(resource_id);
-                    // The ledger refuses a retiring id, so a takeover that ends
-                    // before the compositor binds a successor must restore to a
-                    // blank output, not fail the seat on a resource that is gone.
-                    self.presentation = Presentation::None;
-                }
-                let ticket = self.objects.retire(self.owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
-                self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
-                self.gpu.resource_unref(resource_id).put(&mut out);
+                self.run_step(self.owner, RetireStep::Unref(resource_id))?.put(&mut out);
             }
             Request::Condemn { res_id } => {
                 self.check(res_id, Kind::Resource)?;
@@ -668,14 +1032,13 @@ impl Device {
                 let result = self.gpu.create_ring_blob(resource_id, pin.segments[0].pa, len);
                 if result.is_ok() || !self.left_nothing(stalls) {
                     self.backings.push(Backing { resource: resource_id, _pin: pin });
-                } else {
-                    self.unreserve(resource_id, Kind::Resource, stalls);
                 }
+                if result.is_err() { self.unreserve(resource_id, Kind::Resource, stalls); }
                 result.put(&mut out);
             }
             Request::CreateHost3dBlob { resource_id, ctx_id, blob_flags, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
-                if len == 0 || len as u64 > 64 * 1024 * 1024 { return Err(Error::BadField); }
+                if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
                 self.reserve_in(resource_id, ctx_id)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.create_host3d_blob(resource_id, ctx_id, blob_flags, len, blob_id);
@@ -690,25 +1053,30 @@ impl Device {
             }
             Request::MintHost3dRing { res_id, ctx_id, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
-                if len == 0 || len > 1024 * 1024 { return Err(Error::BadField); }
+                if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
                 self.reserve_in(res_id, ctx_id)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id);
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
                 let result = result.map(|ring| {
-                    let info = RingInfo { res_id: ring.res_id, size: ring.size, cache: ring.cache };
-                    self.rings.push(ring); info
+                    let soiled = soil(ring.va, ring.size);
+                    let info = RingInfo { res_id: ring.res_id, size: ring.size, cache: ring.cache, soiled };
+                    self.rings.push(Shared { host: ring, share: 0 }); info
                 });
                 result.put(&mut out);
             }
-            Request::RetireHost3dRing { resource_id } => {
+            Request::ShareHost3dRing { resource_id } => {
                 self.check(resource_id, Kind::Resource)?;
-                let i = self.rings.iter().position(|r| r.res_id == resource_id).ok_or(Error::BadField)?;
-                let ticket = self.objects.retire(self.owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
-                self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
-                let ring = self.rings.swap_remove(i);
-                self.gpu.retire_host3d_ring(ring);
-                ().put(&mut out);
+                let ring = self.rings.iter_mut().find(|r| r.host.res_id == resource_id)
+                    .ok_or(Error::BadField)?;
+                ring.unshare();
+                let share = unsafe { libthyla_rs::t_weft_share(ring.host.va, ring.host.size) };
+                let result = u64::try_from(share).ok().filter(|&id| id != 0).ok_or(Error::Hardware);
+                if let Ok(id) = result { ring.share = id; }
+                result.put(&mut out);
+            }
+            Request::RetireHost3dRing { resource_id } | Request::DropHost3dRing { resource_id } => {
+                self.run_step(self.owner, RetireStep::Ring(resource_id))?.put(&mut out);
             }
             Request::HostmemParkCount => {
                 let result = self.gpu.hostmem_park_count();
@@ -718,21 +1086,16 @@ impl Device {
                 let result = self.gpu.hostmem_reap_count();
                 result.put(&mut out);
             }
-            Request::DropHost3dRing { resource_id } => {
-                self.check(resource_id, Kind::Resource)?;
-                let i = self.rings.iter().position(|r| r.res_id == resource_id).ok_or(Error::BadField)?;
-                let ticket = self.objects.retire(self.owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
-                self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
-                let ring = self.rings.swap_remove(i);
-                self.gpu.retire_host3d_ring(ring);
-                ().put(&mut out);
-            }
             Request::CtxCreate { ctx_id, debug_name } => {
                 if debug_name.len() > 64 { return Err(Error::BadField); }
                 self.reserve(ctx_id, Kind::Context)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.ctx_create(ctx_id, &debug_name);
                 if result.is_err() { self.unreserve(ctx_id, Kind::Context, stalls); }
+                #[cfg(feature = "test-mode")]
+                if result.is_ok() && debug_name == b"warp" && core::mem::take(&mut self.test_hold_orphaned) {
+                    self.gpu.test_hold_ctx(None);
+                }
                 result.put(&mut out);
             }
             Request::CtxCreateVenus { ctx_id } => {
@@ -751,26 +1114,7 @@ impl Device {
                 result.put(&mut out);
             }
             Request::CtxDestroy { ctx_id } => {
-                self.check(ctx_id, Kind::Context)?;
-                #[cfg(feature = "test-mode")]
-                if self.test_owed_defer.is_some_and(|(c, _)| c == ctx_id) {
-                    self.test_owed_defer = None;
-                }
-                let ticket = self.objects.retire(self.owner, ctx_id, Kind::Context).map_err(|_| Error::BadField)?;
-                let result = self.gpu.ctx_destroy(ctx_id);
-                if result.is_ok() {
-                    self.objects.context_destroyed(self.owner, ctx_id).map_err(|_| Error::Hardware)?;
-                    self.objects.retired(ticket).map_err(|_| Error::Hardware)?;
-                } else if !self.gpu.engine_dead() {
-                    // Refused before staging, answered, or met by a stall: the id
-                    // stays named and may be destroyed again. A repeat of one that
-                    // ran is harmless: QEMU's CTX_DESTROY only drops the handle
-                    // from virglrenderer's table (QEMU v10.0
-                    // virgl_cmd_context_destroy, virglrenderer 1.1.0
-                    // virgl_context_remove), and no create can take the id meanwhile.
-                    let _ = self.objects.unretire(ticket);
-                }
-                result.put(&mut out);
+                self.run_step(self.owner, RetireStep::Destroy(ctx_id))?.put(&mut out);
             }
             Request::CtxAttachResource { ctx_id, resource_id } => {
                 self.check(resource_id, Kind::Resource)?;
@@ -786,11 +1130,7 @@ impl Device {
                 result.put(&mut out);
             }
             Request::CtxDetachResource { ctx_id, resource_id } => {
-                self.check(resource_id, Kind::Resource)?;
-                self.check(ctx_id, Kind::Context)?;
-                let result = self.gpu.ctx_detach_resource(ctx_id, resource_id);
-                if result.is_ok() { self.objects.detached(self.owner, ctx_id, resource_id).map_err(|_| Error::BadField)?; }
-                result.put(&mut out);
+                self.run_step(self.owner, RetireStep::Detach { ctx_id, resource_id })?.put(&mut out);
             }
             Request::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags } => {
                 self.reserve(resource_id, Kind::Resource)?;
@@ -800,50 +1140,30 @@ impl Device {
                 result.put(&mut out);
             }
             Request::SetScanout { resource_id, w, h } => {
-                if resource_id != 0 { self.ordinary_resource(resource_id)?; }
+                if resource_id != 0 { self.ordinary_resource(self.owner, resource_id)?; }
                 let result = self.gpu.set_scanout_client(resource_id, w, h);
-                if result.is_ok() { self.presentation = if resource_id == 0 { Presentation::None } else { Presentation::Image { resource: resource_id, width: w, height: h } }; }
-                result.put(&mut out);
-            }
-            Request::SetScanoutBlobProbe { resource_id, w, h, format, stride } => {
-                if resource_id != 0 { self.ordinary_resource(resource_id)?; }
-                let result = self.gpu.set_scanout_blob_probe(resource_id, w, h, format, stride);
-                if matches!(result, Ok(0x1100)) { self.presentation = if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }; }
+                if result.is_ok() { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Image { resource: resource_id, width: w, height: h } }); }
                 result.put(&mut out);
             }
             Request::SetScanoutBlob { resource_id, w, h, format, stride } => {
-                if resource_id != 0 { self.ordinary_resource(resource_id)?; }
+                if resource_id != 0 { self.ordinary_resource(self.owner, resource_id)?; }
                 let result = self.gpu.set_scanout_blob(resource_id, w, h, format, stride);
-                if result.is_ok() { self.presentation = if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }; }
+                if result.is_ok() { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }); }
                 result.put(&mut out);
             }
             Request::SetScanoutBlobThenFlush { resource_id, w, h, format, stride } => {
-                if resource_id != 0 { self.ordinary_resource(resource_id)?; }
+                if resource_id != 0 { self.ordinary_resource(self.owner, resource_id)?; }
                 let result = self.gpu.set_scanout_blob_then_flush(resource_id, w, h, format, stride);
-                if result.is_ok() { self.presentation = if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }; }
+                if result.is_ok() { self.presented(if resource_id == 0 { Presentation::None } else { Presentation::Blob { resource: resource_id, width: w, height: h, format, stride } }); }
                 result.put(&mut out);
             }
             Request::CreatePresentable { res_id, ctx_id, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
-                if len == 0 || len as u64 > 64 * 1024 * 1024 { return Err(Error::BadField); }
+                if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
                 self.reserve_in(res_id, ctx_id)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.create_presentable(res_id, ctx_id, len, blob_id);
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
-                result.put(&mut out);
-            }
-            Request::CtxAttachResourceProbe { ctx_id, resource_id } => {
-                self.check(resource_id, Kind::Resource)?;
-                self.check(ctx_id, Kind::Context)?;
-                // Linked before the device answers, as CtxAttachResource is:
-                // a retirement reads this ledger for what a chain can reach,
-                // so a link the device holds must never be missing from it.
-                self.objects.attach(self.owner, ctx_id, resource_id).map_err(|_| Error::BadField)?;
-                let stalls = self.gpu.stalls();
-                let result = self.gpu.ctx_attach_resource_probe(ctx_id, resource_id);
-                if !matches!(result, Ok(0x1100)) && self.left_nothing(stalls) {
-                    let _ = self.objects.detached(self.owner, ctx_id, resource_id);
-                }
                 result.put(&mut out);
             }
             Request::Transfer { resource_id, offset, x, y, w, h } => {
@@ -1052,6 +1372,6 @@ impl Device {
     }
     pub fn ring(&self, resource: u32) -> Option<&HostRing> {
         self.check(resource, Kind::Resource).ok()?;
-        self.rings.iter().find(|r| r.res_id == resource)
+        self.rings.iter().map(|r| &r.host).find(|r| r.res_id == resource)
     }
 }

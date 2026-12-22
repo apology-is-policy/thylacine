@@ -831,6 +831,8 @@ no interface. There are three pieces.
   - With no port (not on a Mac) there is no `/srv/mac`, so there is no mount, and nothing is
     said. With the port and no app on the line the open fails at once; newns says so in one
     line and starts the session program anyway.
+  - newns mounts the session's `/dev/tapestry` the same way (vote M104,
+    COMPOSITOR-SUPERVISION.md section 10 item 7).
 - **The app's 9P server** runs one 9P2000.L session for each channel.
 
 **The channel framing (ABI; version `mac1`).**

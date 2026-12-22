@@ -83,8 +83,9 @@ unmount old
 
 `bind` makes `new` appear at `old`. `mount` attaches the service posted at
 `service`, a name under `/srv`, and mounts the tree it serves at `old`; `aname`
-selects which tree, where the service exports more than one. Both take the same
-options:
+selects which tree, where the service exports more than one. Services that speak
+9P to the kernel, such as `/srv/tapestry`, serve one tree and take no `aname`.
+Both take the same options:
 
 | Option | Effect |
 | --- | --- |
@@ -123,9 +124,16 @@ they fail; run `echo $errstr` to display it. The reasons from `bind` are:
 | `bind: unknown option -X` | An option other than `-b`, `-a` and `-c`. |
 | the usage line, starting `usage: bind` | Other than two operands. |
 
-`mount` and `unmount` name their causes the same way. `unmount` reports
-`unmount: cannot unmount NAME: invalid argument` when nothing is mounted at
-NAME.
+`mount` and `unmount` name their causes the same way. `mount` has two more
+reasons:
+
+| Reason | Cause |
+| --- | --- |
+| `mount: NAME is a directory, not a service: use bind` | `service` names a directory. |
+| `mount: cannot attach NAME: the service takes no aname` | An `aname` was given for a service that serves one tree. |
+
+`unmount` reports `unmount: cannot unmount NAME: invalid argument` when nothing
+is mounted at NAME.
 
 A failed `bind` leaves the namespace unchanged.
 

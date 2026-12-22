@@ -18,8 +18,9 @@
 
 struct page;
 
-// Everything here but `refs`, `used` and `limit` is immutable once the account is reachable,
-// so a charge can walk the ancestors with no lock. The walk is bounded by ACCOUNT_MAX_DEPTH.
+// Everything here but `refs`, `used`, `fids` and `limit` is immutable once the account is
+// reachable, so a charge can walk the ancestors with no lock. The walk is bounded by
+// ACCOUNT_MAX_DEPTH.
 struct MemoryAccount {
     u64 incarnation;                // never repeats; a recycled slot gets a new one
     struct MemoryAccount *parent;   // holds a reference; NULL only at the root
@@ -27,6 +28,9 @@ struct MemoryAccount {
     u32 depth;                      // the root's is 0
     u64 used[ACCOUNT_CLASSES];      // pages, this account's and every descendant's
     u64 limit[ACCOUNT_CLASSES];     // bytes, ACCOUNT_LIMIT_NONE if unset; under the tree lock
+    // 9P fid slots charged to this account and every descendant: slots, not pages, so
+    // outside the pool and the classes (section 15).
+    u64 fids;
 };
 
 // The boot account, from which every other descends. Static, so a sponsor is never
@@ -60,10 +64,20 @@ int account_set_limits(struct MemoryAccount *a, const u64 limit[ACCOUNT_CLASSES]
 // and a block freed at another order than it has.
 void account_charge(struct MemoryAccount *a, unsigned cls, u64 pages);
 void account_refund(struct MemoryAccount *a, unsigned cls, u64 pages);
+// One fid slot on or off `a` and each ancestor, paired the same way. The count refuses
+// nothing, so an exempt payer's slot is charged like any other.
+void account_fid_charge(struct MemoryAccount *a);
+void account_fid_refund(struct MemoryAccount *a);
 // Section 13's query, in bytes. A charge can land between two figures, so this informs and
 // decides nothing: section 4's admission rechecks live state. Takes the tree lock, so the
 // limits it reports are one vector.
 void account_query_fill(const struct MemoryAccount *a, struct account_query *q);
+// Version 2: the same record followed by the fid slots.
+void account_query2_fill(const struct MemoryAccount *a, struct account_query2 *q);
+// The version `op`'s record of `size` bytes carries, or 0 when `op` has no record that size.
+u32 account_record_version(u64 op, u64 size);
+// Section 13's header rule: that version, that size, and flags and pad zero.
+bool account_rec_hdr_ok(u64 op, u64 rec_size, const struct account_rec_hdr *h);
 u64 account_unpaired(void);
 // What of the ledger the capacity pool should also read: the two share a unit and
 // differ only by the sponsored blocks outside the pool, so this equals

@@ -130,13 +130,18 @@ tools/test-host-boundaries.sh       # every checker beside tools/host-tests/*.c,
 # second. The control leg is not a bonus: a one-directional check is satisfied
 # by a host that advertises the capset unconditionally. venus needs blob AND
 # hostmem together, and QEMU refuses the device otherwise rather than degrading.
-# BOTH GL hosts pass it: thyla-pi (KVM/V3D, ~220 s per boot) and thyla-gl
-# (Parallels/TCG/lavapipe, ~350 s), and they report byte-identical feature
-# words. test-venus-verdict drives the SAME verdict verb against crafted logs,
+# thyla-pi (KVM/V3D, ~220 s per boot) is the one GL host; the Parallels VM
+# thyla-gl passed it too, with byte-identical feature words, until it was
+# removed (2026-12-21). test-venus-verdict drives the SAME verdict verb against crafted logs,
 # so the discrimination is testable without paying two boots at all (#245: a
-# checker reachable only by hand rots).
-WARP_HOST=thyla-pi WARP_ACCEL=kvm tools/warp-host.sh venus   # certify (2 boots)
-WARP_HOST=thyla-gl tools/warp-host.sh venus                  # iterate (2 boots)
+# checker reachable only by hand rots). Run it for every change to Lictor's
+# device commands (usr/lictor/src/backend/gpu.rs, src/fence.rs): no scenario on
+# the Mac has a Venus device, and with it unrun from 2026-09-21 to 2026-12-22
+# nobody saw that Lictor did not start on one. Run it for a change to the host
+# objects too (src/proxy/hostmem.rs, tapestryd's ring and mem paths). Its client
+# legs need thylacine-venus-prove and thylacine-vk-sdl-prove in the image:
+# tools/build.sh takes them from build/clade/gl/ and says so when they are absent.
+tools/warp-host.sh venus            # 2 boots, on thyla-pi under KVM
 tools/test-venus-verdict.sh         # its verdict, no boot  (or: make test-venus-verdict)
 
 # haul's npxf known-answer vectors (#245 again). Re-derives all 23 from npxf's

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compile actual Tapestry source with controlled ownership-rule mutations.
-Builds the host libhalcyon it links; hold the workstation bay.
+Builds the host libhalcyon and libdriver its tests link; hold the workstation bay.
 """
 from pathlib import Path
 import argparse,shutil,subprocess,tempfile
@@ -13,16 +13,19 @@ CASES=[
 ]
 def main():
  p=argparse.ArgumentParser();p.add_argument('--logs',type=Path,required=True);a=p.parse_args();a.logs.mkdir(parents=True,exist_ok=True)
- subprocess.run(['cargo','build','-q','-p','libhalcyon','--target','aarch64-apple-darwin'],cwd=ROOT/'usr',check=True,timeout=300)
- deps=ROOT/'build/usr-rs/aarch64-apple-darwin/debug/deps';libs=list(deps.glob('liblibhalcyon-*.rlib'));assert libs
- lib=max(libs,key=lambda p:p.stat().st_mtime_ns)
+ deps=ROOT/'build/usr-rs/aarch64-apple-darwin/debug/deps';externs=[]
+ # As the manifest links them: libdriver, a test's dependency, without its driver half.
+ for crate,flags in (('libhalcyon',[]),('libdriver',['--no-default-features'])):
+  subprocess.run(['cargo','build','-q','-p',crate,*flags,'--target','aarch64-apple-darwin'],cwd=ROOT/'usr',check=True,timeout=300)
+  libs=list(deps.glob(f'lib{crate}-*.rlib'));assert libs,crate
+  externs+=['--extern',f'{crate}={max(libs,key=lambda p:p.stat().st_mtime_ns)}']
  with tempfile.TemporaryDirectory(prefix='tapestry-borrow-') as tmp:
   root=Path(tmp)
   for name,path,old,new,test in CASES:
    dest=root/name;shutil.copytree(ROOT/'usr/lib/libtapestry/src',dest)
    p=dest/path;s=p.read_text();assert old in s;s=s.replace(old,new,1);p.write_text(s)
    exe=root/(name+'-test')
-   r=subprocess.run(['rustc','--test','--edition=2021','--crate-name','tapestry','--target','aarch64-apple-darwin',str(dest/'lib.rs'),'-L','dependency='+str(deps),'--extern','libhalcyon='+str(lib),'-o',str(exe)],capture_output=True,text=True,timeout=90)
+   r=subprocess.run(['rustc','--test','--edition=2021','--crate-name','tapestry','--target','aarch64-apple-darwin',str(dest/'lib.rs'),'-L','dependency='+str(deps),*externs,'-o',str(exe)],capture_output=True,text=True,timeout=90)
    (a.logs/(name+'-build.log')).write_text(r.stdout+r.stderr);assert r.returncode==0,r.stderr
    r=subprocess.run([str(exe),'--exact',test,'--nocapture'],capture_output=True,text=True,timeout=20)
    text=r.stdout+r.stderr;(a.logs/(name+'.log')).write_text(text)

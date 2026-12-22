@@ -15,17 +15,28 @@
  * presenting a stale surface pointer after a resize event faults its own
  * mapping (snare:segv, self-contained) — the standard SDL re-query
  * contract, stated here honestly.
+ *
+ * The compositor's death (COMPOSITOR-SUPERVISION section 10 item 6, vote
+ * M103): the pump's read finds the session dead and says so; at the next
+ * PumpEvents, present or GL swap the SDL thread drops the surface and its
+ * mapping, opens a new one at the same size on the compositor that comes back
+ * within the keeper's horizon, and invalidates SDL's window surface with a
+ * SIZE_CHANGED and an EXPOSED, so the app re-queries and repaints. The same
+ * re-query contract applies: an app that draws through its old surface after
+ * the grace (2 s, the kernel's reaper) faults its own mapping.
  */
 #include "../../SDL_internal.h"
 
 #ifdef SDL_VIDEO_DRIVER_THYLACINE
 
 #include "SDL_video.h"
+#include "SDL_keyboard.h"
 #include "../SDL_sysvideo.h"
 #include "../SDL_pixels_c.h"
 #include "../../events/SDL_events_c.h"
 #include "../../events/SDL_mouse_c.h"
 
+#include <stdio.h>
 #include <time.h>
 
 #include "SDL_thylacinevideo.h"
@@ -265,6 +276,15 @@ static void THYLACINE_SetWindowSize(_THIS, SDL_Window *window)
     if (neww == oldw && newh == oldh) {
         return;
     }
+    if (THYLACINE_Gone(wd, 0)) {
+        /* The surface is dead already: the re-attach opens it at the size
+         * the app had, and the resize then proceeds on the new compositor. */
+        if (THYLACINE_Reattach(_this, window) != 0) {
+            return;
+        }
+        oldw = wd->tap.w;
+        oldh = wd->tap.h;
+    }
     /* The compositor owns placement + scale, and a LIVE weave cannot be
      * reweaved without a compositor CONFIGURE serial (thyla_tap_reweave). But a
      * client MAY choose its surface size at open time, so honour an app-driven
@@ -286,7 +306,13 @@ static void THYLACINE_SetWindowSize(_THIS, SDL_Window *window)
             window->h = (int)oldh;
         }
     }
+    if (!ok) {
+        /* Both sizes refused: the compositor is gone. Wait for the one that
+         * comes back, as a re-attach does (section 10 item 6). */
+        ok = (thyla_tap_open_within(&wd->tap, neww, newh, THYLA_TAP_RETURN_MS) == 0);
+    }
     if (ok) {
+        wd->gen++;
         /* Reopening creates a new surface with default metadata. Restore the
          * app title, the dynamic intent and the FRAME arm before publishing
          * new frames. */
@@ -297,9 +323,65 @@ static void THYLACINE_SetWindowSize(_THIS, SDL_Window *window)
         wd->presented_seq = 0;
         THYLACINE_StartEventPump(window);
     }
-    /* !ok: the compositor refused both sizes (it is gone) -- leave the pump
-     * stopped and the tap closed; the next present returns an SDL error and the
-     * app tears the window down. */
+    /* !ok: no compositor came back within the keeper's horizon -- leave the
+     * pump stopped and the tap closed; the next present returns an SDL error
+     * and the app tears the window down. */
+}
+
+int THYLACINE_Reattach(_THIS, SDL_Window *window)
+{
+    SDL_WindowData *wd = (SDL_WindowData *)window->driverdata;
+    uint32_t w = wd->tap.w, h = wd->tap.h;
+    Uint32 buttons;
+    int i;
+
+    fprintf(stderr, "thylacine-sdl: compositor gone; re-attaching\n");
+    /* Rendering still bound to the old pixels finishes while they are mapped
+     * (the reaper takes them 2 s after the death). Then the pump, which left
+     * when it saw the death, joins at once, and the old fids go: the weave
+     * clunk drops the dead mapping. */
+    THYLACINE_GL_BeforeReattach(_this, window);
+    THYLACINE_StopEventPump(window);
+    thyla_tap_close(&wd->tap);
+    wd->q_head = 0;
+    wd->q_len = 0;
+    wd->ptr_valid = 0;
+    wd->gone = 0;
+    /* Keys and buttons held across the gap count as released (section 6). */
+    SDL_ResetKeyboard();
+    buttons = SDL_GetMouseState(NULL, NULL);
+    for (i = 1; i <= 32; i++) {
+        if (buttons & (1u << (i - 1))) {
+            SDL_SendMouseButton(window, 0, SDL_RELEASED, (Uint8)i);
+        }
+    }
+
+    if (thyla_tap_open_within(&wd->tap, w, h, THYLA_TAP_RETURN_MS) != 0) {
+        fprintf(stderr, "thylacine-sdl: no compositor came back\n");
+        SDL_SendWindowEvent(window, SDL_WINDOWEVENT_CLOSE, 0, 0);
+        return -1;
+    }
+    wd->gen++;
+    /* A new surface has default metadata, as CreateWindow's does. */
+    (void)thyla_tap_intent(&wd->tap, 1);
+    (void)thyla_tap_frame(&wd->tap, 1);
+    THYLACINE_SetWindowTitle(_this, window);
+    wd->frame_seq = 0;
+    wd->presented_seq = 0;
+    if (THYLACINE_StartEventPump(window) != 0) {
+        thyla_tap_close(&wd->tap);
+        fprintf(stderr, "thylacine-sdl: event pump restart failed\n");
+        SDL_SendWindowEvent(window, SDL_WINDOWEVENT_CLOSE, 0, 0);
+        return -1;
+    }
+    THYLACINE_GL_AfterReattach(_this, window);
+    /* SDL's window surface names the dead pixels. Invalidate it and send
+     * SIZE_CHANGED through SDL's own resize path (a same-size RESIZED is
+     * dropped by SDL), then ask for a repaint. */
+    SDL_OnWindowResized(window);
+    SDL_SendWindowEvent(window, SDL_WINDOWEVENT_EXPOSED, 0, 0);
+    fprintf(stderr, "thylacine-sdl: re-attached (%ux%u)\n", (unsigned)w, (unsigned)h);
+    return 0;
 }
 
 static int THYLACINE_CreateWindowFramebuffer(_THIS, SDL_Window *window,
@@ -308,7 +390,7 @@ static int THYLACINE_CreateWindowFramebuffer(_THIS, SDL_Window *window,
 {
     SDL_WindowData *wd = (SDL_WindowData *)window->driverdata;
 
-    if (!wd) {
+    if (!wd || wd->tap.map_va == 0) {
         return SDL_SetError("thylacine: no surface for window");
     }
     *format = SDL_PIXELFORMAT_ARGB8888;
@@ -327,6 +409,13 @@ static int THYLACINE_UpdateWindowFramebuffer(_THIS, SDL_Window *window,
 
     if (!wd) {
         return SDL_SetError("thylacine: no surface for window");
+    }
+    if (THYLACINE_Gone(wd, 0)) {
+        /* This frame was drawn into the dead surface; the app repaints on
+         * the EXPOSED the re-attach sends. */
+        return THYLACINE_Reattach(_this, window) == 0
+                   ? 0
+                   : SDL_SetError("thylacine: no compositor came back");
     }
     if (numrects > 0 && numrects <= 63) {
         int i;
@@ -356,6 +445,11 @@ static int THYLACINE_UpdateWindowFramebuffer(_THIS, SDL_Window *window,
 
     /* n == 0 (no rects, too many, or all clipped away) = full-surface. */
     if (thyla_tap_present(&wd->tap, tr, n) != 0) {
+        if (THYLACINE_Gone(wd, THYLACINE_GONE_VERDICT_MS)) {
+            return THYLACINE_Reattach(_this, window) == 0
+                       ? 0
+                       : SDL_SetError("thylacine: no compositor came back");
+        }
         return SDL_SetError("thylacine: present failed");
     }
     return 0;

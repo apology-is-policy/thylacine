@@ -311,13 +311,17 @@ static s64 sys_puts_handler(u64 buf_va, u64 len) {
 // PA-range exclusivity per specs/handles.tla::HwResourceExclusive:
 //   kobj_mmio_create rejects overlap with an existing claim.
 //
-// Returns: hidx_t (>=0) on success, -1 on EPERM / EINVAL / EBUSY /
-// table-full / OOM.
+// Returns: hidx_t (>=0) on success; -T_E_ACCES with no CAP_HW_CREATE, for a
+// range outside a narrowed allowance, or when a revoke wins the race to the
+// commit; -T_E_MFILE on a full handle table; -T_E_INVAL for bad rights or a
+// bad, out-of-IPS or RAM range; -T_E_BUSY for an overlap (a kernel
+// reservation included); -T_E_NOSPC for a full claim table; -T_E_NOMEM for
+// OOM.
 static s64 sys_mmio_create_handler(u64 pa, u64 size, u64 rights) {
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
+    if (!t)                                          return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!p)                                          return -T_E_INVAL;
 
     // P4-Ib HwHandleImpliesCap: require CAP_HW_CREATE. The bug class
     // BuggyHwCreateNoCap is rejected here.
@@ -326,22 +330,25 @@ static s64 sys_mmio_create_handler(u64 pa, u64 size, u64 rights) {
     // __atomic_fetch_or on a sibling thread's caps -- so the ACQUIRE load is
     // load-bearing, not just future-proofing. ldar is one instruction on aarch64.
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
-        return -1;
+        return -T_E_ACCES;
 
     // Validate rights early so a buggy caller doesn't allocate a KObj
     // we'll have to immediately free.
-    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -1;
+    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -T_E_INVAL;
+    // A range that is none is EINVAL whatever the caller's allowance.
+    if (size == 0 || pa + size < pa)                 return -T_E_INVAL;
 
     // I-34 CreateBegin (specs/allowance.tla): if the caller carries a NARROWED
     // hardware allowance, [pa, pa+size) must lie within it. A broad (NULL)
     // allowance -- the warden + the existing trusted servers -- passes here;
     // the kobj_mmio_create I-5 reservation below still bounds it.
-    if (!allowance_permits(p, HW_RES_MMIO, pa, size))  return -1;
+    if (!allowance_permits(p, HW_RES_MMIO, pa, size))  return -T_E_ACCES;
 
     // P4-Ib HwResourceExclusive enforced by kobj_mmio_create: returns
     // NULL on overlap, bad alignment, size 0, OOM, or table-full.
-    struct KObj_MMIO *k = kobj_mmio_create(pa, (size_t)size);
-    if (!k)                                          return -1;
+    int err = 0;
+    struct KObj_MMIO *k = kobj_mmio_create(pa, (size_t)size, &err);
+    if (!k)                                          return err;
 
     // I-34 CreateCommit: install under the allowance re-check, so a concurrent
     // proc_revoke_allowance (DeviceRemoved) aborts this create instead of
@@ -364,21 +371,26 @@ static s64 sys_mmio_create_handler(u64 pa, u64 size, u64 rights) {
 //
 // AArch64 ABI: x0 = intid, x1 = rights.
 //
-// Same cap-gating + exclusivity semantics as SYS_MMIO_CREATE.
+// Same cap-gating + exclusivity semantics as SYS_MMIO_CREATE, and the same
+// answers: -T_E_ACCES for no capability, an INTID outside a narrowed allowance
+// or a revoke at the commit, -T_E_MFILE for a full table; -T_E_INVAL for bad
+// rights, an SGI or PPI, or an INTID past the GIC; -T_E_BUSY for a line already
+// claimed or held by a PCI function's routing, the MSI pool or the kernel;
+// -T_E_NOMEM for OOM.
 static s64 sys_irq_create_handler(u64 intid, u64 rights) {
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
+    if (!t)                                          return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!p)                                          return -T_E_INVAL;
 
     // R9 F146 / RW-5 R3-F4: atomic load of p->caps. There IS a cross-thread
     // writer now -- proc_become_legate (the A-4a clearance redeem) does an
     // __atomic_fetch_or on a sibling thread's caps -- so the ACQUIRE load is
     // load-bearing, not just future-proofing. ldar is one instruction on aarch64.
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
-        return -1;
-    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -1;
-    if (intid > (u64)0xFFFFFFFFu)                    return -1;
+        return -T_E_ACCES;
+    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -T_E_INVAL;
+    if (intid > (u64)0xFFFFFFFFu)                    return -T_E_INVAL;
 
     // R9 F145 (P1) close: SGI/PPI (intid < 32) are kernel-only at
     // v1.0. SGI 0..15 carry IPIs (resched, future shootdown). PPI
@@ -390,18 +402,19 @@ static s64 sys_irq_create_handler(u64 intid, u64 rights) {
     // R9 F142 (P0) reinforcement: even with the irqfwd_init kernel
     // reservation (above), this syscall-layer check makes the
     // restriction explicit at the API boundary.
-    if (intid < 32)                                  return -1;
+    if (intid < 32)                                  return -T_E_INVAL;
 
     // I-34 CreateBegin (specs/allowance.tla): a NARROWED allowance must list
     // this INTID. A broad (NULL) allowance -- the warden + the trusted servers
     // -- passes; the kobj_irq_create reservation below still bounds it.
-    if (!allowance_permits(p, HW_RES_IRQ, intid, 0))   return -1;
+    if (!allowance_permits(p, HW_RES_IRQ, intid, 0))   return -T_E_ACCES;
 
     // INTID exclusivity enforced by kobj_irq_create's intid_try_claim
     // (P4-Ib addition); returns NULL on already-claimed / OOM /
     // gic_attach failure.
-    struct KObj_IRQ *k = kobj_irq_create((u32)intid);
-    if (!k)                                          return -1;
+    int err = 0;
+    struct KObj_IRQ *k = kobj_irq_create((u32)intid, &err);
+    if (!k)                                          return err;
 
     // I-34 CreateCommit: install under the allowance re-check (revoke race).
     hidx_t h = allowance_handle_alloc(p, KOBJ_IRQ, (rights_t)rights, k);
@@ -573,30 +586,33 @@ static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
 // chooses the PA via alloc_pages — distinct from MMIO where the caller
 // specifies the PA.
 //
-// Returns: hidx_t (>=0) on success, -1 on EPERM / EINVAL / EBUSY /
-// table-full / OOM.
+// Returns: hidx_t (>=0) on success; -T_E_ACCES with no CAP_HW_CREATE, for a
+// size over a narrowed allowance's dma_max, or when a revoke wins the race to
+// the commit; -T_E_MFILE on a full handle table; -T_E_INVAL for bad rights or a
+// size of 0 or over the envelope; -T_E_NOMEM for OOM. The weave and GPU-BO
+// mints answer the same.
 static s64 sys_dma_create_handler(u64 size, u64 rights) {
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
+    if (!t)                                          return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!p)                                          return -T_E_INVAL;
 
     // HwHandleImpliesCap: require CAP_HW_CREATE. Acquire-fence load
     // matches the R9 F146 discipline used in sys_mmio_create /
     // sys_irq_create — future-proofs against Phase 5+ paths where a
     // peer thread may mutate caps.
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
-        return -1;
+        return -T_E_ACCES;
 
     // Validate rights early. Reject empty + reject bits outside
     // RIGHT_ALL. RIGHT_DMA is the natural marker for DMA-capable
     // handles but isn't structurally required at create time — the
     // userspace driver decides what it needs at map time.
-    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -1;
+    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -T_E_INVAL;
 
     // Bound size against u64 → size_t conversion. size_t is 64-bit on
     // aarch64; the comparison is safe.
-    if (size == 0)                                   return -1;
+    if (size == 0)                                   return -T_E_INVAL;
 
     // I-34 CreateBegin (specs/allowance.tla): a NARROWED allowance bounds the
     // per-buffer DMA size (dma_max; 0 = no DMA permitted). A broad (NULL)
@@ -605,10 +621,11 @@ static s64 sys_dma_create_handler(u64 size, u64 rights) {
     // documented v1.x refinement composing with the #65 resource floor: it is
     // the resource-DoS axis, not the I-34 cross-device-authority axis (DMA
     // buffers are the driver's OWN kernel memory, never another device's regs).
-    if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -1;
+    if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -T_E_ACCES;
 
-    struct KObj_DMA *k = kobj_dma_create((size_t)size);
-    if (!k)                                          return -1;
+    int err = 0;
+    struct KObj_DMA *k = kobj_dma_create((size_t)size, &err);
+    if (!k)                                          return err;
 
     // I-34 CreateCommit: install under the allowance re-check (revoke race).
     hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)rights, k);
@@ -637,22 +654,23 @@ static s64 sys_dma_create_handler(u64 size, u64 rights) {
 // number rather than a flags widening of SYS_DMA_CREATE.
 static s64 sys_dma_create_weave_handler(u64 size, u64 rights) {
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
+    if (!t)                                          return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!p)                                          return -T_E_INVAL;
 
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
-        return -1;
-    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -1;
-    if (size == 0)                                   return -1;
+        return -T_E_ACCES;
+    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -T_E_INVAL;
+    if (size == 0)                                   return -T_E_INVAL;
 
     // I-34 CreateBegin (the sys_dma_create_handler discipline): the allowance
     // dma_max axis sees the FULL weave size — a narrowed driver cannot mint a
     // weave larger than its conferred per-buffer bound.
-    if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -1;
+    if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -T_E_ACCES;
 
-    struct KObj_DMA *k = kobj_dma_create_weave((size_t)size);
-    if (!k)                                          return -1;
+    int err = 0;
+    struct KObj_DMA *k = kobj_dma_create_weave((size_t)size, &err);
+    if (!k)                                          return err;
 
     // I-34 CreateCommit: install under the allowance re-check (revoke race).
     hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)rights, k);
@@ -674,21 +692,22 @@ static s64 sys_dma_create_weave_handler(u64 size, u64 rights) {
 // distinct device-WRITTEN safety argument.
 static s64 sys_dma_create_gpu_bo_handler(u64 size, u64 rights) {
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
+    if (!t)                                          return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!p)                                          return -T_E_INVAL;
 
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
-        return -1;
-    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -1;
-    if (size == 0)                                   return -1;
+        return -T_E_ACCES;
+    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -T_E_INVAL;
+    if (size == 0)                                   return -T_E_INVAL;
 
     // I-34 CreateBegin: the allowance dma_max axis sees the FULL BO size -- a
     // narrowed driver cannot mint a BO larger than its conferred bound.
-    if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -1;
+    if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -T_E_ACCES;
 
-    struct KObj_DMA *k = kobj_dma_create_gpu_bo((size_t)size);
-    if (!k)                                          return -1;
+    int err = 0;
+    struct KObj_DMA *k = kobj_dma_create_gpu_bo((size_t)size, &err);
+    if (!k)                                          return err;
 
     // I-34 CreateCommit: install under the allowance re-check (revoke race).
     hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)rights, k);
@@ -824,7 +843,7 @@ static s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
 // side, where the caller holds the mapping instead of the handle.
 //
 // Why the SUM, not mapping_count alone (the audit F1 correction): a client's map
-// is COMMITTED at weft_share_claim (weft.c), which consumes the share and
+// is COMMITTED at the claim (weft_share_claim_from), which consumes the share and
 // TRANSFERS the registration pin to the client -- a handle_count ref -- and
 // returns BEFORE burrow_share_into bumps mapping_count later in the same
 // SYS_WEFT_MAP. In that window a client is irrevocably going to map GPA(off) yet
@@ -1125,20 +1144,24 @@ s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
 // there is no partial-rights / transfer use case. (This is the deliberate
 // asymmetry vs SYS_MMIO_CREATE, whose rights are caller-supplied because a
 // future 9P transfer path could narrow them.) Returns hidx_t (>= 0) on
-// success, -1 on EPERM / device-not-found / already-claimed / BAR-assign
-// failure / malformed-cap-list / OOM / table-full.
+// success; -T_E_ACCES with no CAP_HW_CREATE, for a function outside a narrowed
+// allowance, or when a revoke wins the race to the commit; -T_E_MFILE on a full
+// handle table; -T_E_INVAL for a device id past 16 bits; -T_E_NODEV for no such
+// function (an over-large nth included); -T_E_BUSY for a claimed one;
+// -T_E_NOSPC for a full claim table or a used-up BAR window; -T_E_IO for a
+// function that fails its setup; -T_E_NOMEM for OOM.
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
     (void)a1;
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
+    if (!t)                                          return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!p)                                          return -T_E_INVAL;
 
     // CAP_HW_CREATE, ACQUIRE-load (proc_become_legate is a cross-thread caps
     // writer; mirrors sys_mmio_create_handler).
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
-        return -1;
+        return -T_E_ACCES;
 
     // The arg packs two fields (G-7c): low 32 = the virtio device id (a u16
     // on the wire; the id half must fit), high 32 = the 0-based INSTANCE
@@ -1148,7 +1171,7 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
     // behavior, byte-identical. An over-large nth resolves no device (-1).
     u32 id  = (u32)(virtio_device_id & 0xFFFFFFFFu); // width: the low word is the id
     u32 nth = (u32)(virtio_device_id >> 32); // width: the high word is the ordinal
-    if (id > 0xFFFFu)                                return -1;
+    if (id > 0xFFFFu)                                return -T_E_INVAL;
 
     // I-34 CreateBegin (specs/allowance.tla; build-arc step 6): SYS_PCI_CLAIM is
     // the fourth hw-handle-minting path. Resolve (id, nth) -> (bus,dev,fn)
@@ -1164,12 +1187,13 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
     // never enabled (MEM-decode + bus-master) only to be rolled back.
     u8 bus, dev, fn;
     if (kobj_pci_resolve_bdf(id, nth, &bus, &dev, &fn) != 0)
-        return -1;
+        return -T_E_NODEV;
     if (!allowance_permits(p, HW_RES_PCI, PCI_BDF_PACK(bus, dev, fn), 0))
-        return -1;
+        return -T_E_ACCES;
 
-    struct KObj_PCI *k = kobj_pci_claim(id, nth);
-    if (!k)                                          return -1;
+    int err = 0;
+    struct KObj_PCI *k = kobj_pci_claim(id, nth, &err);
+    if (!k)                                          return err;
 
     // I-34 CreateCommit: install through the allowance gate, re-checking the
     // `revoked` flag UNDER the allowance lock proc_revoke_allowance takes -- so a
@@ -1368,27 +1392,6 @@ s64 sys_pci_info_handler(u64 hraw, u64 info_va) {
     return 0;
 }
 
-#ifdef KERNEL_TESTS
-// A test's count of PCI interrupt creates whose allowance is revoked between the
-// gate and the handle's commit: the race a device removal wins, out of a test's
-// reach otherwise.
-static u32 g_pci_irq_revokes_at_commit;
-
-u32 pci_irq_revokes_at_commit_for_test(u32 n) {
-    return __atomic_exchange_n(&g_pci_irq_revokes_at_commit, n, __ATOMIC_RELAXED);
-}
-
-static bool pci_irq_revoke_at_commit_now(void) {
-    u32 n = __atomic_load_n(&g_pci_irq_revokes_at_commit, __ATOMIC_RELAXED);
-    while (n) {
-        if (__atomic_compare_exchange_n(&g_pci_irq_revokes_at_commit, &n, n - 1, false,
-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-            return true;
-    }
-    return false;
-}
-#endif
-
 // PCI IRQ authority comes from an owned writable PCI handle, never a raw
 // INTID allowance. Pin the parent across construction and recheck revocation
 // at handle publication through the existing allowance commit primitive.
@@ -1411,13 +1414,10 @@ static s64 sys_pci_irq_create_handler(u64 hraw, u64 mode, u64 ordinal) {
     struct KObj_IRQ *irq = pci_irq_create(pci, (u32)mode, (u32)ordinal, &error);
     handle_put(&hh);
     if (!irq) return error;
-#ifdef KERNEL_TESTS
-    if (pci_irq_revoke_at_commit_now()) proc_revoke_allowance(p);
-#endif
     hidx_t h = allowance_handle_alloc(p, KOBJ_IRQ, RIGHT_READ | RIGHT_WRITE | RIGHT_SIGNAL, irq);
-    // A revoke that won the race answers EACCES, as the gate above does for the
-    // same revoked allowance; a full table answers EMFILE.
-    if (h < 0) { kobj_irq_unref(irq); return h == -T_E_MFILE ? -T_E_MFILE : -T_E_ACCES; }
+    // The commit answers EACCES for a revoke that won the race, as the gate above
+    // does for the same revoked allowance, and EMFILE for a full table.
+    if (h < 0) { kobj_irq_unref(irq); return h; }
     return h;
 }
 
@@ -2868,7 +2868,9 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
 
     // The server behind a caller-supplied transport is not known to the kernel:
     // the attacher is the session's one recorded end (/ctl/9p-sessions), and the
-    // one principal its creates are admitted to (M7).
+    // one principal its creates are admitted to (M7). No serving Proc is stamped
+    // either, so nothing the far side answers claims a Weft share: it may be the
+    // attacher itself, naming another program's.
     u32 attacher = __atomic_load_n(&p->principal_id, __ATOMIC_ACQUIRE);
     p9_attached_set_ctl_owners(att, attacher, PRINCIPAL_INVALID);
     p9_client_set_ends(att->client, attacher, PRINCIPAL_INVALID);
@@ -8507,9 +8509,10 @@ static s64 sys_icache_sync_space_handler(void) {
 // Weft -- the per-flow capability network dataplane EL0 delivery (Weft-6a-2;
 // NET-THROUGHPUT.md section 6). kernel/weft.c owns the share_id registry + the
 // binding lifecycle; these two syscalls wire a /net flow's shared ring into a
-// guest. grant-is-the-share: holding the flow's data fd is the capability; the
-// share_id is a kernel-internal join key (netd->kernel via Rweft, never to the
-// guest -- the RDMA-rkey shape, section 4.6), so a guest cannot forge a mapping.
+// guest. grant-is-the-share: holding the flow's data fd is the capability. The
+// share_id is a join key, not a secret: any program can answer a Tweft on a session
+// it serves itself, so the claim asks who serves the session and takes only what
+// that Proc made (weft_share_claim_offered).
 // =============================================================================
 
 // SYS_WEFT_SHARE: register the caller's ANON ring Burrow (mapped whole at
@@ -8518,10 +8521,8 @@ VISIBLE_IF_KERNEL_TESTS
 s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     if (!p)                                          return -1;
     // Weft-7 F1: gate the share to the NIC-owning driver tier (CAP_HW_CREATE).
-    // SYS_WEFT_SHARE registers a per-flow ring + mints a share_id that ONLY netd's
-    // Rweft ever hands the kernel to claim -- a non-driver caller's share_id is
-    // never returned in any Rweft, so it is unclaimable and the call has NO
-    // legitimate non-driver use. Ungated, any EL0 Proc could loop SYS_BURROW_ATTACH
+    // the registry is small and global, and only the services that offer shares
+    // have a use for it. Ungated, any EL0 Proc could loop SYS_BURROW_ATTACH
     // + SYS_WEFT_SHARE to squat the fixed WEFT_MAX_SHARES registry (each entry held
     // until the squatter exits), starving the trusted netd's weft_ensure -> every
     // flow system-wide silently falls back to byte-copy (a cross-Proc availability
@@ -8620,9 +8621,10 @@ static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
                             u64 share_id, u32 ring_entries, u64 hint_va) {
     (void)hint_va;   // v1.0: the kernel picks the VA (hint reserved for v1.x)
 
-    struct Burrow *v = weft_share_claim(share_id);
+    struct Burrow *v = weft_share_claim_offered(share_id, priv->client->server_stripes);
     if (!v) {
-        // The id was already consumed. If a concurrent SYS_WEFT_MAP on this SAME
+        // The id was already consumed, or is not this session's server's to
+        // offer. If a concurrent SYS_WEFT_MAP on this SAME
         // data fd won the race (netd returned the same share_id idempotently for
         // the two Tweft(F)), return its cached VA; else it is a genuinely bad /
         // replayed / forged / UNREGISTERED id (SYS_WEFT_UNSHARE disarmed it --
@@ -8711,7 +8713,8 @@ static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
 
 // SYS_WEFT_MAP: lazily map a /net data fd's per-flow ring into the caller. The
 // guest side.
-static s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
     if (!p) return -1;
 
     struct Handle dh;
@@ -12562,22 +12565,34 @@ static s64 sys_set_nonblock_handler(u64 fd, u64 on) {
 
 // Visible to the tests so they drive every gate with a synthetic Proc (the
 // sys_weft_share_for_proc shape). Both identity gates run BEFORE the claim:
-// the claim consumes the share, so a stranger must never reach it.
+// the claim consumes the share, so a stranger must never reach it. No
+// capability, a buffer over the DMA allowance and a revoke that wins the race
+// to the commit answer -T_E_ACCES, as does a caller that is not the seat
+// service; a handle that is not the service's connection answers -T_E_BADF;
+// a share that is unregistered, dead or another peer's answers -T_E_NOENT and
+// never says which; a share of an inadmissible kind answers -T_E_INVAL.
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id) {
-    if (!p || conn >= PROC_HANDLE_MAX || !proc_is_seat_service(p)) return -1;
-    if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0) return -1;
+    if (!p) return -T_E_INVAL;
+    if (!proc_is_seat_service(p)) return -T_E_ACCES;
+    if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0) return -T_E_ACCES;
+    if (conn >= PROC_HANDLE_MAX) return -T_E_BADF;
     struct srv_peer_info peer;
-    if (sys_srv_peer_for_proc(p, (hidx_t)conn, &peer) != 0 || !peer.alive) return -1;
+    if (sys_srv_peer_for_proc(p, (hidx_t)conn, &peer) != 0) return -T_E_BADF;
+    // A dead peer's share answers as an unregistered one would.
+    if (!peer.alive) return -T_E_NOENT;
     struct Burrow *v = weft_share_claim_from(share_id, peer.stripes);
-    if (!v) return -1;
+    if (!v) return -T_E_NOENT;
     // Never import device MMIO, queues, ANON, hostmem or trusted private DMA.
     // Only the kernel's two explicitly share-admissible pixel/BO kinds qualify.
     struct KObj_DMA *dma = v->type == BURROW_TYPE_DMA ? v->kobj_dma : NULL;
-    if (!dma || (!dma->weave && !dma->gpu_bo) ||
-            !allowance_permits(p, HW_RES_DMA, dma->size, 0)) {
+    if (!dma || (!dma->weave && !dma->gpu_bo)) {
         burrow_unref(v);
-        return -1;
+        return -T_E_INVAL;
+    }
+    if (!allowance_permits(p, HW_RES_DMA, dma->size, 0)) {
+        burrow_unref(v);
+        return -T_E_ACCES;
     }
     kobj_dma_ref(dma);
     hidx_t fd = allowance_handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, dma);
@@ -12588,7 +12603,7 @@ s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id) {
 
 static s64 sys_seat_import_handler(u64 conn, u64 share_id) {
     struct Thread *t = current_thread();
-    if (!t || !t->proc) return -1;
+    if (!t || !t->proc) return -T_E_INVAL;
     return sys_seat_import_for_proc(t->proc, conn, share_id);
 }
 
@@ -12633,12 +12648,17 @@ static s64 sys_account_op(struct Proc *p, struct MemoryAccount *a, bool self, u6
 
     struct account_rec_hdr h;
     if (uaccess_copy_in(&h, rec_va, sizeof(h)) != 0)   return -(s64)T_E_FAULT;
-    if (h.version != ACCOUNT_VERSION || h.size != rec_size || h.flags != 0u || h.pad != 0u)
-        return -(s64)T_E_INVAL;
+    if (!account_rec_hdr_ok(op, rec_size, &h))         return -(s64)T_E_INVAL;
     if (h.incarnation == 0u && !self)                  return -(s64)T_E_INVAL;
     if (h.incarnation != 0u && h.incarnation != a->incarnation)
         return -(s64)T_E_STALE;
 
+    if (op == ACCOUNT_QUERY && rec_size == sizeof(struct account_query2)) {
+        struct account_query2 q;
+        account_query2_fill(a, &q);
+        if (uaccess_copy_out(rec_va, &q, sizeof(q)) != 0) return -(s64)T_E_FAULT;
+        return 0;
+    }
     if (op == ACCOUNT_QUERY) {
         struct account_query q;
         account_query_fill(a, &q);
@@ -12687,10 +12707,7 @@ static s64 sys_account_handler(u64 handle_raw, u64 op, u64 rec_va, u64 rec_size)
     struct Proc *p = t->proc;
     if (op < ACCOUNT_QUERY || op > ALLOCATE_FUNDED)    return -(s64)T_E_INVAL;
     if (op > ACCOUNT_SET_LIMITS)                       return -(s64)T_E_OPNOTSUPP;
-    const u64 want = op == ACCOUNT_QUERY ? sizeof(struct account_query)
-                   : op == ACCOUNT_CHILD ? sizeof(struct account_child_rec)
-                                         : sizeof(struct account_limits_rec);
-    if (rec_size != want)                              return -(s64)T_E_INVAL;
+    if (account_record_version(op, rec_size) == 0u)    return -(s64)T_E_INVAL;
 
     // A Proc's own account never changes while it runs, so its reference is held for this
     // call. The handle is the authority on any other, and no Proc holds its own: nobody

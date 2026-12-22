@@ -186,9 +186,9 @@ build on. Three deltas, all in `usr/tapestryd/src/gpu.rs`:
   `shm_region(1)` at probe, and gains a first-fit **free-list**: a torn-down
   ring's offset is reclaimed, so a persistent daemon minting and retiring rings
   across client sessions does not exhaust the 256 MiB region (bump-only would).
-  No coalescing at v1.0 -- ring blobs are uniform-ish (page-rounded, <=
-  `WARP_RING_MAX`), so same-size frees exact-match without splitting; a Vec-grow
-  failure leaks the extent (bump fallback) rather than aborting.
+  (Since 2026-12-22 the allocator is Lictor's `extents.rs`, which joins a freed
+  extent to its neighbours: device memory shares the window with the rings, in
+  every size up to 192 MiB, and without the joining it ended in pieces.)
 - **The lifecycle is a reusable pair.** `mint_host3d_ring(res_id, ctx_id, len)
   -> HostRing` composes the V-3b-1a/1b steps (alloc offset -> `create_host3d_blob`
   under a venus ctx -> `map_blob` -> `burrow_from_hostmem` at the host-dictated
@@ -455,7 +455,7 @@ because the image cache lives in the kernel. F2 needs the SAME check tapestryd-s
 
    **The SUM, not `mapping_count` alone (audit F1 correction).** The design was
    ratified with `mapping_count`; the V-3b-1c-2b holotype proved that UNSOUND. A
-   client's map is committed at `weft_share_claim` (`weft.c`), which consumes the
+   client's map is committed at the claim (`weft.c`), which consumes the
    share and TRANSFERS the registration pin -- a `handle_count` ref -- to the
    client, and returns BEFORE `burrow_share_into` bumps `mapping_count` later in
    the same `SYS_WEFT_MAP`. In that window a client is irrevocably going to map

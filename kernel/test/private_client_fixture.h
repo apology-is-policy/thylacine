@@ -193,7 +193,7 @@ static const char *pc_callback_release(void) {
     return 0;
 }
 static int pc_build_clone(struct p9_session *s,u8 *out,size_t cap,void *ctx) {
-    (void)ctx;return p9_session_send_walk(s,out,cap,0,7,0,NULL,NULL);
+    (void)ctx;u32 nf;return p9_session_send_walk(s,out,cap,0,true,&nf,0,NULL,NULL);
 }
 static const char *pc_cursor_marks_walk(void) {
     const char *err=pc_ready();if(err)return err;

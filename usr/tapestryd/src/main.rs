@@ -330,6 +330,19 @@ fn latch_restore_declared() -> bool {
 fn gpu_sever_declared() -> bool {
     bootarg_declared(b"thylacine.test-gpu-sever")
 }
+/// Test lever: `thylacine.test-episode-death` has this compositor die in the boot's first
+/// trusted episode, a while after the seat went exclusive, so the trusted panel is up. It
+/// says nothing: the console is frozen for it until the episode ends, and a line would keep
+/// it alive across that. The successor reads the same word at a later generation.
+#[cfg(feature = "test-mode")]
+fn test_die_in_episode(generation: u64, phase: u32) {
+    const EXCLUSIVE: u32 = 2;
+    if (generation, phase) == (1, EXCLUSIVE) && bootarg_declared(b"thylacine.test-episode-death") {
+        let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(1500));
+        // SAFETY: SVC wrapper; ends the whole Proc.
+        unsafe { libthyla_rs::t_exit_group(1) }
+    }
+}
 /// Test lever: `thylacine.test-seat-start`, which halcyond also reads, refuses the
 /// boot's first seat reservation, so the client's retry is reached on every run.
 #[cfg(feature = "test-mode")]
@@ -395,7 +408,11 @@ impl Tapestryd {
                 say!("tapestryd: seat back generation={}", seat.0);
                 true
             }
-            Reading::Episode => false,
+            Reading::Episode => {
+                #[cfg(feature = "test-mode")]
+                test_die_in_episode(seat.0, seat.1);
+                false
+            }
         }
     }
 }
@@ -544,19 +561,12 @@ impl Driver for Tapestryd {
         // sentinel round-trip, destroy, handle-reuse. Venus-gated + self-skipping.
         self.comp.warp_mem_selftest();
 
-        // vkQuake-arc W-3a (WARP-WSI-DESIGN section 7): the WSI host-capability
-        // probe -- SET_SCANOUT_BLOB vocabulary + cross-ctx attach, shmem-class,
-        // paired negatives. Venus-gated + self-skipping like the siblings; a
-        // measurement, not a witness (either verdict is a valid boot).
-        self.comp.warp_scanout_blob_probe();
-
         // vkQuake-arc W-3c-1 (WARP-WSI-DESIGN sections 4-6): the PRESENTABLE
         // lifecycle -- registration accept-set discrimination, the
         // `USE_MAPPABLE`-and-never-mapped HOST3D mint (4.1 as AMENDED: the
         // host refuses USE_SHAREABLE, and guest-invisibility is the absence
         // of any map, not the flag), the Direct bind, and the display-safe
-        // teardown's ordering witness (destroy WHILE BOUND). Unlike the W-3a
-        // probe above this is a WITNESS, not a measurement: its arms assert.
+        // teardown's ordering witness (destroy WHILE BOUND). Its arms assert.
         self.comp.warp_img_selftest();
 
         self.comp.start_seat_coordinator()?;
@@ -870,13 +880,14 @@ impl Driver for Tapestryd {
                 if !ok {
                     let mut c = conns.remove(i);
                     c.teardown(&mut self.comp);
-                    // H-4b-2: on the LAST conn of a real user principal, reap
+                    // H-4b-2: once no conn of a real user principal that has
+                    // acted is left (a login's mount alone has not), reap
                     // its empty layout scaffolding (occupied tiles are already
                     // gone via teardown's retire_conn). `conns` no longer holds
                     // `c`, so this scans only the survivors; reap_session_empties
                     // itself no-ops for the environment / system / unknown.
                     let gone_principal = c.peer_principal();
-                    if conns.iter().all(|o| o.peer_principal() != gone_principal) {
+                    if !conns.iter().any(|o| o.holds_layout_of(gone_principal)) {
                         self.comp.reap_session_empties(gone_principal);
                     }
                     unsafe { t_close(c.raw_fd()) };
@@ -1009,13 +1020,14 @@ impl Driver for Tapestryd {
                 {
                     let mut c = conns.remove(i);
                     c.teardown(&mut self.comp);
-                    // H-4b-2: on the LAST conn of a real user principal, reap
+                    // H-4b-2: once no conn of a real user principal that has
+                    // acted is left (a login's mount alone has not), reap
                     // its empty layout scaffolding (occupied tiles are already
                     // gone via teardown's retire_conn). `conns` no longer holds
                     // `c`, so this scans only the survivors; reap_session_empties
                     // itself no-ops for the environment / system / unknown.
                     let gone_principal = c.peer_principal();
-                    if conns.iter().all(|o| o.peer_principal() != gone_principal) {
+                    if !conns.iter().any(|o| o.holds_layout_of(gone_principal)) {
                         self.comp.reap_session_empties(gone_principal);
                     }
                     unsafe { t_close(c.raw_fd()) };

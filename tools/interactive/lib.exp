@@ -610,6 +610,8 @@ proc lc_boot {} {
             -chardev socket,id=ser0,fd={SERIALFD},server=on,wait=on,mux=on \
             -mon chardev=ser0,mode=readline \
             > $vmlog 2>@1 &]
+        # expect keeps one exit handler: a scenario's own runs after this one.
+        exit -onexit "catch {lc_vm_kill}\n[exit -onexit]"
         # This proves serial-listen.py LISTENS on the socket (it publishes the
         # path only after listen(), so the relay's connect cannot fall between
         # bind and listen) -- it no longer proves qemu came up, because the
@@ -715,7 +717,9 @@ proc lc_boot {} {
 
 # Kill the socket-transport VM if one was started (no-op otherwise). The pty
 # transport's VM dies with its spawn; the socket VM is a background process
-# that must be reaped explicitly on both the pass and fail exits.
+# that must be reaped explicitly. lc_boot registers this for the script's exit,
+# so a scenario that ends on its lc_pass leaves no VM behind it either, also
+# where no wrapper reaps (tools/warp-host.sh runs its scripts directly).
 proc lc_vm_kill {} {
     if {[info exists ::lc_vm_pid]} {
         catch {exec kill -9 $::lc_vm_pid}

@@ -62,6 +62,7 @@ typedef struct THYLACINE_GLContext
      * no matter which layer noticed the resize first. */
     uint64_t bound_va;
     uint32_t bound_w, bound_h;
+    uint32_t bound_gen;   /* the window's surface generation (a re-attach) */
     SDL_Window *window;
     /* Warp-4: the direct present is active -- the compositor displays
      * the GL color resource itself (fullscreen: SET_SCANOUT of the 3D
@@ -133,6 +134,7 @@ static int gl_bind(THYLACINE_GLContext *ctx, SDL_WindowData *wd)
     ctx->bound_va = wd->tap.map_va;
     ctx->bound_w = wd->tap.w;
     ctx->bound_h = wd->tap.h;
+    ctx->bound_gen = wd->gen;
 
     /* Warp-4: negotiate the direct present, on EVERY bind -- a reweave
      * reallocates the framebuffer, and the standing consent names one
@@ -322,6 +324,13 @@ int THYLACINE_GL_SwapWindow(_THIS, SDL_Window *window)
     if (!wd) {
         return SDL_SetError("thylacine: no surface for window");
     }
+    if (THYLACINE_Gone(wd, 0)) {
+        /* The re-attach finishes this frame into the dead surface, binds the
+         * context to the new one, and sends EXPOSED: the app repaints. */
+        return THYLACINE_Reattach(_this, window) == 0
+                   ? 0
+                   : SDL_SetError("thylacine: no compositor came back");
+    }
     ctx = (THYLACINE_GLContext *)SDL_GL_GetCurrentContext();
     if (!ctx) {
         return SDL_SetError("thylacine: no current GL context");
@@ -331,7 +340,7 @@ int THYLACINE_GL_SwapWindow(_THIS, SDL_Window *window)
      * context. Re-bind BEFORE glFinish, so the rasteriser flushes into the
      * mapping that is about to be presented rather than the retired one. */
     if (ctx->bound_va != wd->tap.map_va || ctx->bound_w != wd->tap.w ||
-        ctx->bound_h != wd->tap.h) {
+        ctx->bound_h != wd->tap.h || ctx->bound_gen != wd->gen) {
         if (gl_bind(ctx, wd) != 0) {
             return -1;
         }
@@ -362,9 +371,41 @@ int THYLACINE_GL_SwapWindow(_THIS, SDL_Window *window)
     /* Full-surface damage: GL gives no damage information, and a GL frame
      * that only touched part of the surface is not something we can know. */
     if (thyla_tap_present(&wd->tap, NULL, 0) != 0) {
+        if (THYLACINE_Gone(wd, THYLACINE_GONE_VERDICT_MS)) {
+            return THYLACINE_Reattach(_this, window) == 0
+                       ? 0
+                       : SDL_SetError("thylacine: no compositor came back");
+        }
         return SDL_SetError("thylacine: present failed");
     }
     return 0;
+}
+
+void THYLACINE_GL_BeforeReattach(_THIS, SDL_Window *window)
+{
+    THYLACINE_GLContext *ctx = (THYLACINE_GLContext *)SDL_GL_GetCurrentContext();
+
+    (void)_this;
+    /* llvmpipe rasterises on a thread pool: work the app issued may still be
+     * landing in the old pixels, which the re-attach is about to unmap. */
+    if (ctx && ctx->window == window && THYLACINE_GL_Available()) {
+        glFinish();
+    }
+}
+
+void THYLACINE_GL_AfterReattach(_THIS, SDL_Window *window)
+{
+    THYLACINE_GLContext *ctx = (THYLACINE_GLContext *)SDL_GL_GetCurrentContext();
+    SDL_WindowData *wd = (SDL_WindowData *)window->driverdata;
+
+    (void)_this;
+    /* Not at the next swap: a draw before it would rasterise into the
+     * unmapped pixels (llvmpipe flushes a full scene mid-frame). A context on
+     * /srv/warp lost its device with the compositor; binding cannot revive
+     * it, and its errors are the app's (COMPOSITOR-SUPERVISION section 10). */
+    if (ctx && ctx->window == window && wd && THYLACINE_GL_Available()) {
+        (void)gl_bind(ctx, wd);
+    }
 }
 
 void THYLACINE_GL_DeleteContext(_THIS, SDL_GLContext context)

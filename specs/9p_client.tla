@@ -51,6 +51,17 @@
 (*   no further ops should target the clunked fid even while Tclunk's      *)
 (*   Rmsg is in flight. Tclunk's Receive is a no-op on bound_fids.         *)
 (*                                                                         *)
+(*   A fid's number is recycled (ARCH 21.12 part 4): it is the index of a  *)
+(*   slot of the client's table, free again only when the request that     *)
+(*   held it has its answer. `srv` and `server_fids` are the server's      *)
+(*   side: it executes requests in any order, may refuse a walk, and       *)
+(*   answers a Tflush by not executing what it had not started. The client *)
+(*   keeps the number of a Tclunk until its Rclunk is read, and that of a  *)
+(*   walk its caller abandoned until the Rwalk or the Rflush is.           *)
+(*   NumberExclusive is the reason: no walk the server has yet to execute  *)
+(*   names a number the server has bound, so one number never names two    *)
+(*   files there.                                                          *)
+(*                                                                         *)
 (*   We track per-op `op_id` (monotonic, distinct across all sends) so     *)
 (*   the invariants can pair Send with the corresponding Receive. This     *)
 (*   captures "the Rmsg arriving under tag T must apply outstanding[T]'s   *)
@@ -70,11 +81,9 @@
 (*   The lock guards (per `kernel/9p_client.c::client_lock` + the embedded *)
 (*   session's bookkeeping arrays):                                        *)
 (*                                                                         *)
-(*     - next_fid (the monotonic fid allocator) — atomic via the lock      *)
-(*       (alternatively atomic via __atomic_fetch_add; impl uses the lock  *)
-(*       for uniformity).                                                  *)
+(*     - the fid table (which numbers are bound, reserved or free; a       *)
+(*       walk's build takes the lowest free one)                           *)
 (*     - outstanding[] (the tag-indexed in-flight table)                   *)
-(*     - bound_fids[] (the fid table)                                      *)
 (*     - out_buf (the inline Tmsg scratch buffer)                          *)
 (*     - all session counters (next_op_id, total_sent, total_completed)   *)
 (*                                                                         *)
@@ -83,9 +92,8 @@
 (*   SYS_SPAWN_WITH_FDS / SYS_SPAWN_FULL). Both Procs concurrently call    *)
 (*   into the client from different CPUs. Without the lock:                *)
 (*                                                                         *)
-(*     - Race on next_fid: both increment c->next_fid concurrently → two   *)
-(*       callers receive the same fid value. Visible at the spec level as  *)
-(*       a tag-collision-shaped invariant break (TagAndOpAccounting).      *)
+(*     - Race on the fid table: both take the lowest free number, and two  *)
+(*       walks name one new fid. NumberExclusive is what breaks.           *)
 (*                                                                         *)
 (*     - Race on outstanding[]: both find outstanding[t] = NONE, both      *)
 (*       write — second write wins; first op_id is dropped from            *)
@@ -125,6 +133,13 @@
 (*   session). Init: empty. After OpenSession: {RootFid}. Walk Receive     *)
 (*   adds the new_fid; Clunk Send removes the target fid.                  *)
 (*                                                                         *)
+(*   `srv[t]` is what the server has done with the request under tag t:    *)
+(*   "sent" (nothing yet), "done", "refused", or "cancelled" (flushed      *)
+(*   before it was executed); "idle" for a free tag. `server_fids` is the  *)
+(*   set of fids the server has bound. `abandoned` holds the tags of walks *)
+(*   whose caller gave up: a Tflush is out for each, its own tag not       *)
+(*   modelled.                                                             *)
+(*                                                                         *)
 (*   `sent_ops` and `completed_ops` are SUBSETs of 1..MaxOps. Each Send    *)
 (*   bumps op_seq and adds the new op_id to sent_ops. Each Receive adds    *)
 (*   the completing op_id (= outstanding[t].op_id) to completed_ops.       *)
@@ -161,7 +176,7 @@
 (* policy):                                                                *)
 (*                                                                         *)
 (*   9p_client.cfg                          all flags FALSE — TLC proves   *)
-(*                                          all 4 invariants.              *)
+(*                                          every invariant.               *)
 (*   9p_client_buggy_tag_collision.cfg      BUGGY_TAG_COLLISION = TRUE —   *)
 (*                                          counterexample where a tag is *)
 (*                                          allocated while still in use; *)
@@ -187,6 +202,20 @@
 (*                                          FID-LIFECYCLE async-clunk    *)
 (*                                          hazard: the fire-and-forget  *)
 (*                                          clunk's tag slot leaks).     *)
+(*   9p_client_buggy_free_at_tclunk.cfg     BUGGY_FREE_AT_TCLUNK = TRUE -- *)
+(*                                          a number is free once its      *)
+(*                                          Tclunk is sent; the next walk  *)
+(*                                          names it while the server      *)
+(*                                          still has it bound.            *)
+(*   9p_client_buggy_free_at_abandon.cfg    BUGGY_FREE_AT_ABANDON = TRUE;  *)
+(*                                          the number of an abandoned     *)
+(*                                          walk is free at once; the      *)
+(*                                          server may still bind it, and  *)
+(*                                          a second walk names it.        *)
+(*   9p_client_buggy_bind_any_answer.cfg    BUGGY_BIND_ANY_ANSWER = TRUE;  *)
+(*                                          the client binds a walk's fid  *)
+(*                                          whatever the answer was, so it *)
+(*                                          holds one the server refused.  *)
 (*                                                                         *)
 (* Invariants enforced (TLC-checked):                                      *)
 (*                                                                         *)
@@ -194,6 +223,8 @@
 (*   RootFidImmutable        — RootFid is bound iff session is open.       *)
 (*   TagAndOpAccounting      — I-10 + OutOfOrderCorrectness (compound).    *)
 (*   FidStability            — I-11.                                       *)
+(*   BoundAtServer           -- a fid the client holds is bound there.     *)
+(*   NumberExclusive         -- I-11 with recycled numbers.                *)
 (*   BoundedOutstanding      — FlowControl.                                *)
 (*                                                                         *)
 (* See ARCHITECTURE.md §10.2 (9P dialect) + §14 (Stratum integration) +    *)
@@ -211,7 +242,10 @@ CONSTANTS
     BUGGY_FID_AFTER_CLUNK,        \* BOOLEAN
     BUGGY_OOO_MATCH,              \* BOOLEAN
     BUGGY_UNBOUNDED,              \* BOOLEAN
-    BUGGY_ASYNC_CLUNK_TAG_LEAK    \* BOOLEAN
+    BUGGY_ASYNC_CLUNK_TAG_LEAK,   \* BOOLEAN
+    BUGGY_FREE_AT_TCLUNK,         \* BOOLEAN
+    BUGGY_FREE_AT_ABANDON,        \* BOOLEAN
+    BUGGY_BIND_ANY_ANSWER         \* BOOLEAN
 
 ASSUME Cardinality(TagIds) >= 2
 ASSUME Cardinality(FidIds) >= 2
@@ -223,6 +257,9 @@ ASSUME BUGGY_FID_AFTER_CLUNK \in BOOLEAN
 ASSUME BUGGY_OOO_MATCH \in BOOLEAN
 ASSUME BUGGY_UNBOUNDED \in BOOLEAN
 ASSUME BUGGY_ASYNC_CLUNK_TAG_LEAK \in BOOLEAN
+ASSUME BUGGY_FREE_AT_TCLUNK \in BOOLEAN
+ASSUME BUGGY_FREE_AT_ABANDON \in BOOLEAN
+ASSUME BUGGY_BIND_ANY_ANSWER \in BOOLEAN
 
 \* Op kinds. "walk" allocates a new fid bound to src; "clunk" releases a fid;
 \* "io" uses a fid for any of Tread/Twrite/Tgetattr/Tsetattr/Tlock/Tstatfs/
@@ -244,9 +281,16 @@ VARIABLES
     outstanding,     \* [TagIds -> Operations \cup {NONE}]
     op_seq,          \* Nat — monotonic op-id counter (bounded by MaxOps)
     sent_ops,        \* SUBSET 1..MaxOps — every op_id ever sent
-    completed_ops    \* SUBSET 1..MaxOps — every op_id whose Rmsg landed
+    completed_ops,   \* SUBSET 1..MaxOps — every op_id whose Rmsg landed
+    srv,             \* [TagIds -> ServerStates] -- what the server did with it
+    server_fids,     \* SUBSET FidIds -- fids bound at the server
+    abandoned        \* SUBSET TagIds -- walks whose caller gave up
 
-vars == <<session_open, bound_fids, outstanding, op_seq, sent_ops, completed_ops>>
+server_vars == <<srv, server_fids, abandoned>>
+vars == <<session_open, bound_fids, outstanding, op_seq, sent_ops, completed_ops,
+          srv, server_fids, abandoned>>
+
+ServerStates == {"idle", "sent", "done", "refused", "cancelled"}
 
 TypeOk ==
     /\ session_open \in BOOLEAN
@@ -255,12 +299,28 @@ TypeOk ==
     /\ op_seq \in 0..MaxOps
     /\ sent_ops \subseteq 1..MaxOps
     /\ completed_ops \subseteq sent_ops
+    /\ srv \in [TagIds -> ServerStates]
+    /\ server_fids \subseteq FidIds
+    /\ abandoned \subseteq TagIds
 
 \* The set of tags currently holding an in-flight op.
 Inflight == {t \in TagIds : outstanding[t] # NONE}
 
 \* The set of op_ids currently in the outstanding table.
 InflightOpIds == {outstanding[t].op_id : t \in Inflight}
+
+\* A number no walk may take: its slot is held by a request that has no answer
+\* yet, a Tclunk of it or a walk that will bind it (new_fid is fid for a clunk).
+Reserved(f) ==
+    \E t \in Inflight :
+        /\ outstanding[t].new_fid = f
+        /\ \/ /\ outstanding[t].kind = "walk"
+              /\ ~(BUGGY_FREE_AT_ABANDON /\ t \in abandoned)
+           \/ /\ outstanding[t].kind = "clunk"
+              /\ ~BUGGY_FREE_AT_TCLUNK
+
+\* A request goes on the wire under tag t.
+Sent(t) == srv' = [srv EXCEPT ![t] = "sent"]
 
 (***************************************************************************)
 (* Init: closed session; no fids bound; all tags free; counters zero.      *)
@@ -272,6 +332,9 @@ Init ==
     /\ op_seq = 0
     /\ sent_ops = {}
     /\ completed_ops = {}
+    /\ srv = [t \in TagIds |-> "idle"]
+    /\ server_fids = {}
+    /\ abandoned = {}
 
 (***************************************************************************)
 (* OpenSession — models the Tversion + Tattach handshake atomically.       *)
@@ -283,7 +346,8 @@ OpenSession ==
     /\ session_open' = TRUE
     /\ bound_fids' = {RootFid}
     /\ outstanding' = [t \in TagIds |-> NONE]
-    /\ UNCHANGED <<op_seq, sent_ops, completed_ops>>
+    /\ server_fids' = {RootFid}
+    /\ UNCHANGED <<op_seq, sent_ops, completed_ops, srv, abandoned>>
 
 (***************************************************************************)
 (* CloseSession — the client closes the connection. Requires every         *)
@@ -297,7 +361,8 @@ CloseSession ==
     /\ Inflight = {}
     /\ session_open' = FALSE
     /\ bound_fids' = {}
-    /\ UNCHANGED <<outstanding, op_seq, sent_ops, completed_ops>>
+    /\ server_fids' = {}
+    /\ UNCHANGED <<outstanding, op_seq, sent_ops, completed_ops, srv, abandoned>>
 
 (***************************************************************************)
 (* SendIO(t, fid) — allocate tag t, place an IO op targeting fid.          *)
@@ -318,7 +383,8 @@ SendIO(t, fid) ==
                                new_fid |-> fid]]
     /\ op_seq' = op_seq + 1
     /\ sent_ops' = sent_ops \cup {op_seq + 1}
-    /\ UNCHANGED <<session_open, bound_fids, completed_ops>>
+    /\ Sent(t)
+    /\ UNCHANGED <<session_open, bound_fids, completed_ops, server_fids, abandoned>>
 
 (***************************************************************************)
 (* SendWalk(t, src_fid, new_fid) — Twalk that clones src_fid into new_fid. *)
@@ -335,9 +401,7 @@ SendWalk(t, src_fid, new_fid) ==
     /\ new_fid \in FidIds
     /\ new_fid \notin bound_fids
     /\ new_fid # RootFid                       \* root is server-managed
-    /\ \A t2 \in TagIds :                      \* not pending in another walk
-         outstanding[t2] # NONE =>
-           ~(outstanding[t2].kind = "walk" /\ outstanding[t2].new_fid = new_fid)
+    /\ ~Reserved(new_fid)                      \* its slot is free (21.12 part 4)
     /\ op_seq < MaxOps
     /\ outstanding' = [outstanding EXCEPT
                        ![t] = [op_id |-> op_seq + 1,
@@ -346,7 +410,8 @@ SendWalk(t, src_fid, new_fid) ==
                                new_fid |-> new_fid]]
     /\ op_seq' = op_seq + 1
     /\ sent_ops' = sent_ops \cup {op_seq + 1}
-    /\ UNCHANGED <<session_open, bound_fids, completed_ops>>
+    /\ Sent(t)
+    /\ UNCHANGED <<session_open, bound_fids, completed_ops, server_fids, abandoned>>
 
 (***************************************************************************)
 (* SendClunk(t, fid) — Tclunk that releases fid. Send-time unbinds         *)
@@ -379,7 +444,8 @@ SendClunk(t, fid) ==
     /\ bound_fids' = bound_fids \ {fid}
     /\ op_seq' = op_seq + 1
     /\ sent_ops' = sent_ops \cup {op_seq + 1}
-    /\ UNCHANGED <<session_open, completed_ops>>
+    /\ Sent(t)
+    /\ UNCHANGED <<session_open, completed_ops, server_fids, abandoned>>
 
 (***************************************************************************)
 (* ReceiveOp(t) — Rmsg with tag t arrives; client matches by tag, applies  *)
@@ -388,7 +454,7 @@ SendClunk(t, fid) ==
 (* OutOfOrderCorrectness at the action level.                              *)
 (*                                                                         *)
 (* State mutation by kind:                                                 *)
-(*   "walk"  — bind new_fid into bound_fids.                               *)
+(*   "walk"  — bind new_fid into bound_fids, if the server walked.         *)
 (*   "clunk" — no-op (Send already unbound).                               *)
 (*   "io"    — no fid-table mutation.                                      *)
 (*                                                                         *)
@@ -397,13 +463,62 @@ SendClunk(t, fid) ==
 (***************************************************************************)
 ReceiveOp(t) ==
     /\ outstanding[t] # NONE
+    /\ srv[t] \in {"done", "refused", "cancelled"}
     /\ LET op == outstanding[t] IN
-         /\ bound_fids' = IF op.kind = "walk"
+         /\ bound_fids' = IF op.kind = "walk" /\ (srv[t] = "done" \/ BUGGY_BIND_ANY_ANSWER)
                           THEN bound_fids \cup {op.new_fid}
                           ELSE bound_fids
          /\ completed_ops' = completed_ops \cup {op.op_id}
     /\ outstanding' = [outstanding EXCEPT ![t] = NONE]
-    /\ UNCHANGED <<session_open, op_seq, sent_ops>>
+    /\ srv' = [srv EXCEPT ![t] = "idle"]
+    /\ abandoned' = abandoned \ {t}
+    /\ UNCHANGED <<session_open, op_seq, sent_ops, server_fids>>
+
+(***************************************************************************)
+(* ServerExecute(t), ServerRefuse(t) -- the server answers the requests it *)
+(* holds in any order. A Twalk binds its new fid, a Tclunk releases its    *)
+(* fid; a refused walk binds nothing (Stratum releases a fid even when a   *)
+(* Tclunk answers an error, so a clunk is never refused).                  *)
+(***************************************************************************)
+ServerExecute(t) ==
+    /\ srv[t] = "sent"
+    /\ srv' = [srv EXCEPT ![t] = "done"]
+    /\ server_fids' = CASE outstanding[t].kind = "walk"  -> server_fids \cup {outstanding[t].new_fid}
+                        [] outstanding[t].kind = "clunk" -> server_fids \ {outstanding[t].fid}
+                        [] OTHER -> server_fids
+    /\ UNCHANGED <<session_open, bound_fids, outstanding, op_seq, sent_ops, completed_ops,
+                   abandoned>>
+
+ServerRefuse(t) ==
+    /\ srv[t] = "sent"
+    /\ outstanding[t].kind = "walk"
+    /\ srv' = [srv EXCEPT ![t] = "refused"]
+    /\ UNCHANGED <<session_open, bound_fids, outstanding, op_seq, sent_ops, completed_ops,
+                   server_fids, abandoned>>
+
+(***************************************************************************)
+(* Abandon(t) -- the caller of a walk in flight gives up (a death, a       *)
+(* caught note) and a Tflush goes out. The tag and the new fid's number    *)
+(* stay held. ServerCancel(t) -- the Tflush reaches a walk not yet         *)
+(* executed: it never will be, and the Rflush frees the tag and the number *)
+(* (ReceiveOp on "cancelled"). A walk executed before the Tflush is        *)
+(* answered first, and its late Rwalk binds the fid, which the client then *)
+(* clunks as an orphan.                                                    *)
+(***************************************************************************)
+Abandon(t) ==
+    /\ outstanding[t] # NONE
+    /\ outstanding[t].kind = "walk"
+    /\ t \notin abandoned
+    /\ abandoned' = abandoned \cup {t}
+    /\ UNCHANGED <<session_open, bound_fids, outstanding, op_seq, sent_ops, completed_ops,
+                   srv, server_fids>>
+
+ServerCancel(t) ==
+    /\ t \in abandoned
+    /\ srv[t] = "sent"
+    /\ srv' = [srv EXCEPT ![t] = "cancelled"]
+    /\ UNCHANGED <<session_open, bound_fids, outstanding, op_seq, sent_ops, completed_ops,
+                   server_fids, abandoned>>
 
 (***************************************************************************)
 (* ======================== BUGGY VARIANTS ================================ *)
@@ -433,7 +548,8 @@ BuggyTagCollisionSend(t, fid) ==
                                new_fid |-> fid]]
     /\ op_seq' = op_seq + 1
     /\ sent_ops' = sent_ops \cup {op_seq + 1}
-    /\ UNCHANGED <<session_open, bound_fids, completed_ops>>
+    /\ Sent(t)
+    /\ UNCHANGED <<session_open, bound_fids, completed_ops, server_fids, abandoned>>
 
 (***************************************************************************)
 (* BuggyFidAfterClunkSend(t, fid) — issue IO on a fid NOT in bound_fids.   *)
@@ -462,7 +578,8 @@ BuggyFidAfterClunkSend(t, fid) ==
                                new_fid |-> fid]]
     /\ op_seq' = op_seq + 1
     /\ sent_ops' = sent_ops \cup {op_seq + 1}
-    /\ UNCHANGED <<session_open, bound_fids, completed_ops>>
+    /\ Sent(t)
+    /\ UNCHANGED <<session_open, bound_fids, completed_ops, server_fids, abandoned>>
 
 (***************************************************************************)
 (* BuggyOOOReceive(t, fake_t) — Rmsg with tag t arrives, but the client    *)
@@ -484,6 +601,7 @@ BuggyOOOReceive(t, fake_t) ==
     /\ BUGGY_OOO_MATCH
     /\ outstanding[t] # NONE
     /\ outstanding[fake_t] # NONE
+    /\ srv[t] = "done"
     /\ t # fake_t                              \* mis-pair two distinct ops
     /\ LET fake_op == outstanding[fake_t] IN
          /\ bound_fids' = IF fake_op.kind = "walk"
@@ -491,7 +609,8 @@ BuggyOOOReceive(t, fake_t) ==
                           ELSE bound_fids
          /\ completed_ops' = completed_ops \cup {fake_op.op_id}
     /\ outstanding' = [outstanding EXCEPT ![t] = NONE]
-    /\ UNCHANGED <<session_open, op_seq, sent_ops>>
+    /\ srv' = [srv EXCEPT ![t] = "idle"]
+    /\ UNCHANGED <<session_open, op_seq, sent_ops, server_fids, abandoned>>
 
 (***************************************************************************)
 (* BuggyUnboundedSend(t, fid) — Send fires past MaxWindow. Captures the   *)
@@ -516,7 +635,8 @@ BuggyUnboundedSend(t, fid) ==
                                new_fid |-> fid]]
     /\ op_seq' = op_seq + 1
     /\ sent_ops' = sent_ops \cup {op_seq + 1}
-    /\ UNCHANGED <<session_open, bound_fids, completed_ops>>
+    /\ Sent(t)
+    /\ UNCHANGED <<session_open, bound_fids, completed_ops, server_fids, abandoned>>
 
 (***************************************************************************)
 (* BuggyAsyncClunkLeakReceive(t) — the FID-LIFECYCLE async-clunk hazard    *)
@@ -527,10 +647,8 @@ BuggyUnboundedSend(t, fid) ==
 (* frees the tag. The CLEAN model needs no new action: SendClunk already   *)
 (* holds the tag until ReceiveOp(t) frees it, and the spec never modeled   *)
 (* a blocking submitter — ReceiveOp(t) on a clunk-kind tag IS the          *)
-(* ownerless drain (who drains is below the abstraction). The impl's      *)
-(* monotonic never-reused fid allocator is strictly MORE conservative     *)
-(* than the spec's finite-FidIds reuse-after-clunk traces, so the checked *)
-(* state space is a superset of the impl's.                               *)
+(* ownerless drain (who drains is below the abstraction). The number the   *)
+(* Tclunk released is held as its tag is, until that receive.              *)
 (*                                                                         *)
 (* THE BUG this action injects: the ownerless Rclunk is consumed off the   *)
 (* wire (the reply landed — completed_ops grows) but the dispatch fails    *)
@@ -549,8 +667,9 @@ BuggyAsyncClunkLeakReceive(t) ==
     /\ BUGGY_ASYNC_CLUNK_TAG_LEAK
     /\ outstanding[t] # NONE
     /\ outstanding[t].kind = "clunk"
+    /\ srv[t] = "done"
     /\ completed_ops' = completed_ops \cup {outstanding[t].op_id}
-    /\ UNCHANGED <<session_open, bound_fids, outstanding, op_seq, sent_ops>>
+    /\ UNCHANGED <<session_open, bound_fids, outstanding, op_seq, sent_ops, server_vars>>
 
 Next ==
     \/ OpenSession
@@ -559,6 +678,8 @@ Next ==
     \/ \E t \in TagIds, s \in FidIds, n \in FidIds : SendWalk(t, s, n)
     \/ \E t \in TagIds, f \in FidIds : SendClunk(t, f)
     \/ \E t \in TagIds : ReceiveOp(t)
+    \/ \E t \in TagIds : ServerExecute(t) \/ ServerRefuse(t)
+    \/ \E t \in TagIds : Abandon(t) \/ ServerCancel(t)
     \/ \E t \in TagIds, f \in FidIds : BuggyTagCollisionSend(t, f)
     \/ \E t \in TagIds, f \in FidIds : BuggyFidAfterClunkSend(t, f)
     \/ \E t \in TagIds, ft \in TagIds : BuggyOOOReceive(t, ft)
@@ -624,11 +745,36 @@ FidStability ==
 BoundedOutstanding ==
     Cardinality(Inflight) <= MaxWindow
 
+(***************************************************************************)
+(* BoundAtServer -- a fid the client holds is bound at the server: a       *)
+(* Tclunk leaves bound_fids at its send, before the server can execute it. *)
+(***************************************************************************)
+BoundAtServer ==
+    bound_fids \subseteq server_fids
+
+(***************************************************************************)
+(* NumberExclusive -- I-11 with recycled numbers. A walk the server has    *)
+(* yet to execute names a number that the server does not have bound and   *)
+(* that no other such walk names, so executing it never puts a second file *)
+(* behind a number. The order the server executes in is not the client's   *)
+(* to choose, so the rule holds of every walk on the wire, not of one      *)
+(* order.                                                                  *)
+(***************************************************************************)
+PendingWalk(t) == outstanding[t].kind = "walk" /\ srv[t] = "sent"
+
+NumberExclusive ==
+    \A t \in Inflight : PendingWalk(t) =>
+        /\ outstanding[t].new_fid \notin server_fids
+        /\ \A t2 \in Inflight \ {t} :
+             PendingWalk(t2) => outstanding[t2].new_fid # outstanding[t].new_fid
+
 Invariants ==
     /\ TypeOk
     /\ RootFidImmutable
     /\ TagAndOpAccounting
     /\ FidStability
     /\ BoundedOutstanding
+    /\ BoundAtServer
+    /\ NumberExclusive
 
 ====

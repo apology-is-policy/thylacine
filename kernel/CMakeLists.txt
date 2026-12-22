@@ -61,6 +61,7 @@ set(KERNEL_SRCS
     filelock.c
     handle.c
     account.c
+    fid_payer.c
     burrow.c
     pagemap.c
     image.c
@@ -259,6 +260,7 @@ set(KERNEL_TEST_SRCS
     test/test_stalk.c
     test/test_9p_attach.c
     test/test_9p_closer.c
+    test/test_9p_fid_table.c
     test/test_9p_spoor_transport.c
     test/test_9p_srvconn_transport.c
     test/test_territory_pivot_root.c
@@ -284,6 +286,7 @@ set(KERNEL_TEST_SRCS
     test/test_anon_merge.c
     test/test_mm0_holders.c
     test/test_account.c
+    test/test_fid_payer.c
     test/test_torpor.c
     test/test_loom.c
     test/test_weft_ring.c

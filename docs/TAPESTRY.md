@@ -656,7 +656,7 @@ create-surface ──> WOVEN (weave allocated, mapped by client via Tweft)
 - **Map (the V2 realization)**: the client opens `surface/<id>/weave` and calls
   the generalized map syscall on that fd; the kernel issues `Tweft(F)` to
   tapestryd over the mounted session, joins the returned `share_id` to the
-  registered Burrow, and `burrow_share_into`s it RW (never X — W^X). Teardown
+  Burrow that tapestryd, the session's server, registered, and `burrow_share_into`s it RW (never X — W^X). Teardown
   inherits `ShareBoundedByFlow`: the weave fid's clunk drops the client
   mapping; T-1 handles the server side (§18.8).
 - **The backing decision (the ONE kernel delta beyond syscall genericity).**
@@ -914,8 +914,10 @@ Stage 0 (V1) ships ONLY `ctl` + `surface/` with one fullscreen surface; the
 `pane/` + `layout` layer arrives at G-6 (the §15 schema otherwise stands).
 "weave" as the map-fid name is the thematic proposal of record (the woven
 picture a client maps and draws into); `fb` is the fallback if it reads as
-obscuring. The tree is served by tapestryd over `/srv` + dev9p, mounted at
-`/dev/tapestry` by the boot chain (the /net mount precedent).
+obscuring. The tree is served by tapestryd over `/srv` + dev9p. Each login
+mounts it at `/dev/tapestry` for itself (votes M104 to M106,
+COMPOSITOR-SUPERVISION.md section 10 item 7); the boot chain mounts it only for
+its own check, and unmounts it again.
 
 A hosted surface's `title TEXT` writes the hosting pane's canonical tag and
 notifies the session to repaint its header. The surface owner cannot use this
@@ -1357,7 +1359,10 @@ re-attaches `/dev/tapestry` and re-creates its surfaces (the netd Plan-9
 reconnect shape — MENAGERIE §4). The spec gains a `ServerDeath` action driving
 every generation to RETIRING with the client mapping still live, proving #847
 holds (pages alive, no UAF) while the resource is gone (§18.8; landed with this
-amendment).
+amendment). The mechanism here predates Lictor, which now holds the GPU
+resources and retires a dead compositor's; it is superseded by
+`docs/COMPOSITOR-SUPERVISION.md` (votes M86 and M92 to M94, 2026-12-15),
+which keeps this client contract.
 
 **F5 [P2] — the event never-drop set + bounded buffer.** CONFIGURE, CLOSE,
 FOCUS, and key press/release transitions are NEVER dropped; only FRAME and
@@ -1403,7 +1408,7 @@ recorded as the compositor's I-32/#65 composition point.
 **F10 [P2] — the framebuffer map path is its own branch** (not a reuse of the
 netd Tweftio path). `weft_binding_alloc` rejects `pages == NULL` (a DMA weave)
 and builds a Tweftio ring view irrelevant to a passive framebuffer. The
-framebuffer-weave map claims (`weft_share_claim`) + `burrow_share_into`s WITHOUT
+framebuffer-weave map claims (`weft_share_claim_offered`) + `burrow_share_into`s WITHOUT
 the Tweftio binding/ring-view, and reports stride/offsets from the KObj_DMA
 geometry (not `burrow->pages`). Scoped into G-2; part of the "real machinery"
 F3 corrects.
@@ -1487,6 +1492,11 @@ freed DMA pages charged to nothing live. Resolution: the crash contract adds a
 a per-client shared-mapping budget (the I-32/#65 composition axis F9 opens), so
 the pin is bounded + accounted, not an unqualified "#847 keeps pages alive"
 feature. Both land with the G-2/G-3 crash-contract impl.
+Amended 2026-12-16 (vote M102, COMPOSITOR-SUPERVISION.md section 10): for Warp
+GPU buffers and host-visible BAR ranges the reaper leaves fresh zero pages at
+the same addresses, charged to the client's own page budget, because Vulkan
+keeps a lost device's mapped memory valid for host access. Weave mappings keep
+the `snare:segv` contract.
 
 **R2-F4 [P2] — the never-drop set + bounded buffer had no overflow disposition
 (a stalled client → compositor DoS).** Bound: the droppable class is exactly

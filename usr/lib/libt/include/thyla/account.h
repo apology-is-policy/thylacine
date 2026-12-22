@@ -4,6 +4,8 @@
 #define THYLA_ACCOUNT_H
 
 #define T_ACCOUNT_VERSION 1u
+// The query's second record, `struct t_account_query2`; every other record is version 1.
+#define T_ACCOUNT_QUERY_VERSION2 2u
 
 // In place of a handle, the caller's own account. No handle is negative.
 #define T_ACCOUNT_SELF (-1)
@@ -72,6 +74,14 @@ struct t_account_query {
     struct t_account_class c[T_ACCOUNT_CLASSES];
 };
 
+// T_ACCOUNT_QUERY version 2: version 1's record, then the 9P fid slots of the account and
+// its descendants. Slots, not bytes; `reserved` is 0 and `limit` T_ACCOUNT_LIMIT_NONE while
+// the count refuses nothing.
+struct t_account_query2 {
+    struct t_account_query q;
+    struct t_account_class fids;
+};
+
 // T_ACCOUNT_CHILD: `h.incarnation` is the account being subdivided. The call returns the
 // new account's control handle and `created` carries its incarnation.
 struct t_account_child_rec {
@@ -99,6 +109,9 @@ _Static_assert(sizeof(struct t_account_rec_hdr) == 24, "t_account_rec_hdr ABI: 2
 _Static_assert(sizeof(struct t_account_class) == 24, "t_account_class ABI: 24 bytes");
 _Static_assert(sizeof(struct t_account_query) == 168, "t_account_query ABI: 168 bytes");
 _Static_assert(__builtin_offsetof(struct t_account_query, c) == 72, "t_account_query ABI: c@72");
+_Static_assert(sizeof(struct t_account_query2) == 192, "t_account_query2 ABI: 192 bytes");
+_Static_assert(__builtin_offsetof(struct t_account_query2, fids) == 168,
+               "t_account_query2 ABI: fids@168");
 _Static_assert(sizeof(struct t_account_child_rec) == 32, "t_account_child_rec ABI: 32 bytes");
 _Static_assert(sizeof(struct t_account_limits_rec) == 56, "t_account_limits_rec ABI: 56 bytes");
 _Static_assert(sizeof(struct t_account_outcome) == 40, "t_account_outcome ABI: 40 bytes");

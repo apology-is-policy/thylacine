@@ -21,6 +21,7 @@ code:
   - tools/test-configure.sh
   - tools/check-flag-words.py
   - tools/check-audit-rows.py
+  - tools/check-doc-tables.sh
   - tools/check-test-registry.py
   - tools/check-test-dying-slots.py
   - tools/test-host-boundaries.sh
@@ -35,6 +36,15 @@ design: ["docs/TOOLING.md"]
 created: 2026-08-01
 updated: 2026-12-22
 ---
+## The fid cap check (2026-12-15)
+
+`tools/check-fid-cap.py`, run in the kernel build's textual checks after the device-access
+form check: `--self-test` first, then `--stratum "$(stratum_src_dir)"` compares
+`P9_SESSION_FIDS_MAX` (`kernel/include/thylacine/9p_session.h`) with Stratum's
+`STM_9P_MAX_FIDS` (`include/stratum/9p.h`); a difference, a missing or doubled define, or
+an unreadable header stops the build (ARCH 21.12 part 3: the cap is Stratum's, compared
+rather than copied).
+
 ## Purpose
 
 Produce the bootable image: kernel ELF + flat binary, the native and Rust
@@ -1116,6 +1126,18 @@ row that opens the same way.
 `--merge REV` reads one merge of history unfiltered: at the corona main merge
 c59c2a6fb it reports the lost VMO / BURROW row and the four rows it copied.
 
+## The document table check (2026-12-21)
+
+The kernel build's textual checks run `tools/check-doc-tables.sh` after the invariant
+registry check: fatal, no skip switch, a fifth of a second. It reads ARCHITECTURE,
+AUDIT-TRIGGERS, ERRORS, SPEC-TO-CODE and CLAUDE.md for the two faults that hide text when
+a table is rendered and look right in an editor: a pipe in a row's text (backticks do not
+escape it, a backslash does), which shifts the cells and drops the last, and a blank line
+inside a table, which leaves the rows below it without a header. It had no caller until
+then, and AUDIT-TRIGGERS had 77 such places. `--all` reads every tracked page and also
+reports what is no fault: a group heading in a wide table, a line of prose that starts
+with a pipe.
+
 ## The skip verdict check (2026-11-19)
 
 `build_ramfs` runs `tools/test-skip-verdict.py` after the audit-trigger row
@@ -1173,4 +1195,6 @@ create through a parameter or a return value is past it; the one such site (`tes
 `pouch_bins` and the Pouch install loop carry `pouch-hello-fdfull`, the driver of
 `tools/interactive/ls-fid-table.exp` (ARCH 21.12). `<file> census` opens one file until an
 open is refused and reports the errno, then closes 8 and opens once more;
-`<file> duo <n>` opens n close-on-exec, runs the census as its child and waits for it.
+`<file> hold <n> <ranks>` opens n close-on-exec, runs `hold <n> <ranks - 1>` as its child, or
+the census at rank 1, and waits for it; `<file> share <n>` opens n through the cache and asks
+for one lock, which wants a second fid for each of them, so that one process meets its share.

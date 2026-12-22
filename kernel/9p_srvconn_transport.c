@@ -43,9 +43,10 @@ static int srvconn_transport_send(void *ctx, const u8 *buf, size_t len) {
     // #349: a full-but-ALIVE ring (n == 0) is transient back-pressure, NOT a
     // death -- surface it as P9_TRANSPORT_EAGAIN so client_run drains the reply
     // path + retries instead of marking the whole session dead. A genuine break
-    // (n < 0 = c2s eof / framing bug) stays fatal.
+    // (n < 0) stays fatal; a torn conn's says the peer is gone, as its EOF does.
     long n = srvconn_client_send_frame(st->cn, buf, (long)len);
-    if (n < 0)                return -1;                  // eof / framing -> fatal
+    if (n == -(long)T_E_PIPE) return P9_TRANSPORT_HUNGUP; // torn -> fatal, the peer's going
+    if (n < 0)                return -1;                  // framing -> fatal
     if (n == 0)               return P9_TRANSPORT_EAGAIN; // ring full but alive
     if ((size_t)n != len)     return -1;                 // partial (cannot happen)
     return (int)n;

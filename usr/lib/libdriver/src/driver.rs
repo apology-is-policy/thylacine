@@ -52,6 +52,9 @@ pub const EXIT_BIND: i64 = 71;
 pub const EXIT_PROBE: i64 = 72;
 /// The serve loop exited with an error.
 pub const EXIT_SERVE: i64 = 73;
+/// `probe` was refused by the seat broker (`Error::Refused`): the warden's
+/// keeper retries it without counting a crash, for a bounded time.
+pub const EXIT_REFUSED: i64 = 74;
 
 /// The base of a driver's private device-VA bump region (16 MiB). Clears the
 /// fixed VAs the existing transports hardcode (netdev's MMIO/DMA at 0x50_0000..
@@ -114,7 +117,8 @@ pub fn run<D: Driver>() -> ! {
         Ok(d) => d,
         Err(e) => {
             eprintln!("libdriver: probe failed: {:?}", e);
-            unsafe { t_exit_group(EXIT_PROBE) }
+            let code = if e == Error::Refused { EXIT_REFUSED } else { EXIT_PROBE };
+            unsafe { t_exit_group(code) }
         }
     };
     match dev.serve(&res) {

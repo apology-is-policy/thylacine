@@ -19,3 +19,8 @@ guest = ["dep:libthyla-rs"]
 [dependencies]
 libhalcyon = { path = "../libhalcyon" }
 libthyla-rs = { path = "../libthyla-rs", optional = true }
+
+[dev-dependencies]
+# The keeper's horizon, pinned against COMPOSITOR_RETURN_MS (host tests only;
+# the pure layers, no libthyla-rs).
+libdriver = { path = "../libdriver", default-features = false }

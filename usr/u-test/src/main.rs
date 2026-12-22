@@ -630,21 +630,21 @@ fn flow_ninep_roundtrip() -> Result<(), i64> {
 // u-test runs without CAP_HW_CREATE (joey grants the cap only to the
 // virtio-* family + corvus), so positive Mmio/Irq/Dma constructions
 // are not reachable. Exercise the NEGATIVE rejection paths -- proves
-// the typed wrappers map the kernel's -1 to Err(InvalidArgument).
+// the typed wrappers map the kernel's -EACCES to Err(PermissionDenied).
 // Composition value: this catches a regression in either the err
 // module's mapping OR the hardware module's error helper.
 fn flow_hardware_caps() -> Result<(), i64> {
     match unsafe {
         Mmio::new(0x0901_0000, 0x1000, Rights::READ | Rights::MAP, 0x0050_0000, T_PROT_READ)
     } {
-        Err(Error::InvalidArgument) => {}
+        Err(Error::PermissionDenied) => {}
         _ => {
             t_putstr("u-test: flow_hardware_caps: Mmio cap-missing wrong-error FAILED\n");
             return Err(1);
         }
     }
     match Irq::new(96, Rights::SIGNAL) {
-        Err(Error::InvalidArgument) => {}
+        Err(Error::PermissionDenied) => {}
         _ => {
             t_putstr("u-test: flow_hardware_caps: Irq cap-missing wrong-error FAILED\n");
             return Err(1);
@@ -653,7 +653,7 @@ fn flow_hardware_caps() -> Result<(), i64> {
     match unsafe {
         Dma::new(4096, Rights::READ | Rights::WRITE | Rights::MAP, 0x0060_0000, T_PROT_READ | T_PROT_WRITE)
     } {
-        Err(Error::InvalidArgument) => {}
+        Err(Error::PermissionDenied) => {}
         _ => {
             t_putstr("u-test: flow_hardware_caps: Dma cap-missing wrong-error FAILED\n");
             return Err(1);

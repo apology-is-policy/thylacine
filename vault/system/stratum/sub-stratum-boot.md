@@ -12,7 +12,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-11-16
+updated: 2026-12-21
 ---
 ## Session factory handoff
 
@@ -434,13 +434,27 @@ flags 0 for the same reason.
 authority lives.** This is the newest rule in the sequence and it arrived as a
 P1, so it is worth stating before the carry list rather than after.
 
-The compositor daemon posts two services. joey mounts one of them globally and
-deliberately does not mount the other:
+The compositor daemon posts two services, and joey leaves neither mounted:
 
 | service | mounted at boot | why |
 |---|---|---|
-| the compositor tree | **yes**, onto `/dev/tapestry` | a shared tree is what it is for |
+| the compositor tree | **only for joey's check**, at `/dev/tapestry`, then unmounted | a mount is one of the compositor's eight connections and names the compositor of its day, so each login makes its own ([[sub-newns]], votes M104 and M105) |
 | the GPU seam | **no** — posted only | its authority is *per-connection* |
+
+joey's check (`joey_tapestry_check`) opens the compositor's service, mounts it,
+reads `ctl` in a probes build and unmounts it. While warden is resident it keeps a
+compositor, which may be between two incarnations at that moment or die under the
+check, so the check is made again every 200 ms for up to 10 s. A failed tree counts
+against the compositor only if its root still answers a stat; one that does not is a
+compositor that died under the check, which is an absence. A tree that still
+fails at the end therefore belongs to a living compositor and is fatal. If nothing
+answers, joey says so and starts the console renderer all the same, since the renderer
+waits for the keeper's horizon itself ([[sub-aurora]]). An absent service with no resident
+warden is a machine with no display, and the renderer is skipped. Witnesses:
+`ls-gpu-sever-boot`, whose lever has joey sever the compositor just before the
+check, and `ls-gpu-sever-away`, whose lever (`thylacine.test-boot-away`, a probes build
+only) has joey sever it and make no check, so that the renderer always starts with no
+compositor there.
 
 The GPU seam's entire authority model keys on the connection: the owning
 connection gates every context and buffer resolve, and one context per
@@ -461,6 +475,10 @@ holds no standing connection to the seam afterwards, because a second listener
 sharing the daemon's connection pool had already starved the compositor's own
 listener once (eight opens against an eight-slot pool), which is now bounded by
 a per-root budget.
+
+The unmount comes before the first program joey starts after the check, because a child copies
+the namespace and would keep the mount's connection. Until 2026-12-21 the mount stayed, every
+login inherited it, and after a compositor restart it named the dead one everywhere.
 
 So the init program's mount question is not "carry it or lose it" but **"should
 this tree be global at all?"** — and the answer is no whenever the served tree's

@@ -84,13 +84,16 @@ void irqfwd_init(void);
 
 // Allocate a KObj_IRQ + register the GIC handler + enable the IRQ.
 // Returns NULL on:
-//   - SLUB / kmalloc OOM.
-//   - gic_attach failure (handler slot already in use).
-//   - gic_enable_irq failure.
+//   - a line a PCI function's routing or the MSI pool holds, or one already
+//     claimed (a kernel reservation included): -T_E_BUSY.
+//   - an INTID past the GIC's implemented lines: -T_E_INVAL.
+//   - SLUB / kmalloc OOM: -T_E_NOMEM.
+//   - gic_attach / gic_enable_irq failure: -T_E_INVAL.
+// A non-NULL err receives that cause, and 0 on success.
 // On success, the kernel will route every fire of `intid` to this
 // KObj_IRQ. Caller owns the returned reference; balance with
 // kobj_irq_unref / kobj_irq_destroy.
-struct KObj_IRQ *kobj_irq_create(u32 intid);
+struct KObj_IRQ *kobj_irq_create(u32 intid, int *err);
 
 // Refcount ops. Mirrors burrow_ref / burrow_unref.
 void kobj_irq_ref(struct KObj_IRQ *k);

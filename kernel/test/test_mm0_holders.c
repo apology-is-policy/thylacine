@@ -83,7 +83,7 @@ void test_mm0_today_alias_charges_each_mapping(void) {
 void test_mm0_today_partial_map_retains_the_whole(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
-    struct KObj_DMA *k = kobj_dma_create_weave(OBJECT_PAGES * P);
+    struct KObj_DMA *k = kobj_dma_create_weave(OBJECT_PAGES * P, NULL);
     TEST_ASSERT(k != NULL, "kobj_dma_create_weave");
     TEST_EXPECT_EQ(k->ref, 1, "the construction reference");
 
@@ -168,9 +168,9 @@ void test_mm0_today_dma_bypasses_the_pool(void) {
     TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the control returns");
 
     struct KObj_DMA *k[3] = {
-        kobj_dma_create(OBJECT_PAGES * P),
-        kobj_dma_create_weave(OBJECT_PAGES * P),
-        kobj_dma_create_gpu_bo(OBJECT_PAGES * P),
+        kobj_dma_create(OBJECT_PAGES * P, NULL),
+        kobj_dma_create_weave(OBJECT_PAGES * P, NULL),
+        kobj_dma_create_gpu_bo(OBJECT_PAGES * P, NULL),
     };
     for (u32 i = 0; i < 3; i++) {
         TEST_ASSERT(k[i] != NULL, "a DMA object");

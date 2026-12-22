@@ -3,6 +3,8 @@
 use alloc::vec::Vec;
 use crate::wire::{Wire, Reader, Malformed};
 use libdriver::Error;
+/// The broker's own mapping of a host allocation, and where it lies in the
+/// device's host-visible region.
 pub struct HostRing {
     pub res_id: u32,
     pub offset: u64,
@@ -136,6 +138,10 @@ impl Released {
     pub fn holds(&self, ctx_pub: u32) -> bool {
         self.0.iter().any(|&(_, p)| p == ctx_pub)
     }
+    /// Every seam context it holds.
+    pub fn seams(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().map(|&(_, p)| p)
+    }
 }
 /// The tag of a parked chain released unpublished (device context `dev`):
 /// refused, not abandoned, since the device never saw it; its context is
@@ -236,7 +242,7 @@ impl Wire for Error {
             Self::Parse => 0, Self::NoMatch => 1, Self::TooManyWindows => 2,
             Self::TooManyIrqs => 3, Self::BadVersion => 4, Self::BadField => 5,
             Self::BadNumber => 6, Self::TooManyResources => 7, Self::NoDescriptor => 8,
-            Self::NoSuchResource => 9, Self::Hardware => 10,
+            Self::NoSuchResource => 9, Self::Hardware => 10, Self::Refused => 11,
         }; code.put(out);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, Malformed> {
@@ -244,7 +250,8 @@ impl Wire for Error {
             0 => Self::Parse, 1 => Self::NoMatch, 2 => Self::TooManyWindows,
             3 => Self::TooManyIrqs, 4 => Self::BadVersion, 5 => Self::BadField,
             6 => Self::BadNumber, 7 => Self::TooManyResources, 8 => Self::NoDescriptor,
-            9 => Self::NoSuchResource, 10 => Self::Hardware, _ => return Err(Malformed),
+            9 => Self::NoSuchResource, 10 => Self::Hardware, 11 => Self::Refused,
+            _ => return Err(Malformed),
         })
     }
 }
@@ -253,6 +260,18 @@ impl Wire for Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferRef { pub share: u64, pub offset: u64, pub length: u64 }
 record!(BufferRef { share: u64, offset: u64, length: u64 });
+/// Where a compositor starts its ids, so that none is one an earlier compositor
+/// left in use (vote M108): each 0 when nothing of its kind was left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct First {
+    pub resource: u32,
+    pub context: u32,
+    /// The seam's public context ids. A chain left on the device is known by its
+    /// one, so a new context with the same would take that chain's late
+    /// retirement for its own, and have its readbacks wait for it.
+    pub seam: u32,
+}
+record!(First { resource: u32, context: u32, seam: u32 });
 #[derive(Clone, Debug, Default)]
 pub struct Info {
     pub width: u32,
@@ -271,8 +290,9 @@ pub struct Info {
     pub capset_id: u32,
     pub capset_ver: u32,
     pub venus_capset_blob: alloc::vec::Vec<u8>,
+    pub first: First,
 }
-record!(Info { width: u32, height: u32, virgl: bool, edid: bool, edid_mm: Option<(u32, u32)>, ctxinit: bool, blob: bool, cmd_seq: u64, last_scanout_seq: u64, last_unref_seq: u64, condemned_lost: u32, num_capsets: u32, capset_blob: alloc::vec::Vec<u8>, capset_id: u32, capset_ver: u32, venus_capset_blob: alloc::vec::Vec<u8> });
+record!(Info { width: u32, height: u32, virgl: bool, edid: bool, edid_mm: Option<(u32, u32)>, ctxinit: bool, blob: bool, cmd_seq: u64, last_scanout_seq: u64, last_unref_seq: u64, condemned_lost: u32, num_capsets: u32, capset_blob: alloc::vec::Vec<u8>, capset_id: u32, capset_ver: u32, venus_capset_blob: alloc::vec::Vec<u8>, first: First });
 #[cfg(feature = "backend")]
 impl From<&crate::backend::gpu::Gpu> for Info {
     fn from(gpu: &crate::backend::gpu::Gpu) -> Self { Self {
@@ -292,6 +312,7 @@ impl From<&crate::backend::gpu::Gpu> for Info {
         capset_id: gpu.capset_id.clone(),
         capset_ver: gpu.capset_ver.clone(),
         venus_capset_blob: gpu.venus_capset_blob.clone(),
+        first: First::default(),
     } }
 }
 
@@ -317,6 +338,9 @@ pub enum Request {
     UnmapBlob { resource_id: u32 },
     MintHost3dRing { res_id: u32, ctx_id: u32, len: u32, blob_id: u64 },
     RetireHost3dRing { resource_id: u32 },
+    /// A share of a host object, for the one program its Rweft goes to. The
+    /// broker keeps the only lasting mapping, so the share is its own to give.
+    ShareHost3dRing { resource_id: u32 },
     HostmemParkCount,
     HostmemReapCount,
     DropHost3dRing { resource_id: u32 },
@@ -328,11 +352,9 @@ pub enum Request {
     CtxDetachResource { ctx_id: u32, resource_id: u32 },
     ResourceCreate3d { resource_id: u32, target: u32, format: u32, bind: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32, flags: u32 },
     SetScanout { resource_id: u32, w: u32, h: u32 },
-    SetScanoutBlobProbe { resource_id: u32, w: u32, h: u32, format: u32, stride: u32 },
     SetScanoutBlob { resource_id: u32, w: u32, h: u32, format: u32, stride: u32 },
     SetScanoutBlobThenFlush { resource_id: u32, w: u32, h: u32, format: u32, stride: u32 },
     CreatePresentable { res_id: u32, ctx_id: u32, len: u32, blob_id: u64 },
-    CtxAttachResourceProbe { ctx_id: u32, resource_id: u32 },
     Transfer { resource_id: u32, offset: u64, x: u32, y: u32, w: u32, h: u32 },
     Flush { resource_id: u32, x: u32, y: u32, w: u32, h: u32 },
     TransferThenFlush { resource_id: u32, offset: u64, x: u32, y: u32, w: u32, h: u32 },
@@ -365,7 +387,7 @@ pub enum Request {
     /// its own, riding its connection's next request; the caller bounds how often.
     TestStallShot,
     /// Test lever: for a bounded time the owed-free pass passes over the
-    /// frees a stream on `ctx_id` can reach (`on`), or no longer (`!on`, its
+    /// frees and retires a stream on `ctx_id` can reach (`on`), or no longer (`!on`, its
     /// own only); the broker bounds how often.
     TestOwedDefer { ctx_id: u32, on: bool },
     /// Test lever: one stall shot on the owed-free pass's next command for
@@ -708,6 +730,12 @@ pub const TEST_LEVERS_WORD: &[u8] = b"thylacine.test-latch-dead";
 pub const TEST_CHAINED_WORD: &[u8] = b"thylacine.test-latch-chained";
 /// The same for the restore shot, which is armed by a request of its own.
 pub const TEST_RESTORE_WORD: &[u8] = b"thylacine.test-latch-restore";
+/// Declares a boot whose first retire of a gone compositor's objects meets a
+/// device that refuses one free (`Device::retire_step`). No request arms it.
+pub const TEST_SET_ASIDE_WORD: &[u8] = b"thylacine.test-set-aside";
+/// Declares a boot whose device answers each command of the gap after a dead
+/// compositor past its deadline. No request arms it.
+pub const TEST_GAP_LATE_WORD: &[u8] = b"thylacine.test-gap-late";
 /// Whether a kernel command line holds `word`, whole: ended by white space,
 /// a NUL (the FDT property carries one) or the line's end. The empty word is
 /// on no line: a split leaves empty pieces, and they declare nothing.
@@ -731,6 +759,190 @@ pub fn admit(request: &Request, phase: u32, hold: Hold, parked_ms: u64) -> bool 
 /// bound every fenced chain already carries (backend gpu.rs asserts the two
 /// equal), past which the device's own abandonment has given up on it too.
 pub const PARK_BOUND_MS: u64 = 30_000;
+/// One request of the retire of a gone compositor's objects
+/// (COMPOSITOR-SUPERVISION.md section 4): the request that compositor would
+/// have sent, so each waits on the chains that can reach its object as that
+/// request does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetireStep {
+    Detach { ctx_id: u32, resource_id: u32 },
+    Unref(u32),
+    Destroy(u32),
+    Ring(u32),
+}
+impl RetireStep {
+    pub fn request(self) -> Request {
+        match self {
+            Self::Detach { ctx_id, resource_id } => Request::CtxDetachResource { ctx_id, resource_id },
+            Self::Unref(resource_id) => Request::ResourceUnref { resource_id },
+            Self::Destroy(ctx_id) => Request::CtxDestroy { ctx_id },
+            Self::Ring(resource_id) => Request::DropHost3dRing { resource_id },
+        }
+    }
+}
+/// The retire in the design's device order: links detached, resources freed,
+/// contexts destroyed, host rings released. A host ring's resource is freed
+/// only by its ring's release, as a client's unref of one is refused.
+pub fn retire_order(left: &crate::objects::Left, rings: &[u32]) -> Vec<RetireStep> {
+    left.links.iter().map(|&(ctx_id, resource_id)| RetireStep::Detach { ctx_id, resource_id })
+        .chain(left.resources.iter().filter(|r| !rings.contains(r)).map(|&r| RetireStep::Unref(r)))
+        .chain(left.contexts.iter().map(|&c| RetireStep::Destroy(c)))
+        .chain(rings.iter().map(|&r| RetireStep::Ring(r)))
+        .collect()
+}
+/// What a pass of the retire does next (`retire_pick`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetirePick {
+    /// Ask the device for this step.
+    Ask(RetireStep),
+    /// A step left waits on chains that end within `PARK_BOUND_MS` either way.
+    Wait,
+    /// No step left is asked: the device refused it, only what may never end
+    /// stands in its way, or the retire's time is spent.
+    Stuck,
+    /// No step is left: what remains is the device's retirements to finish.
+    Settle,
+}
+/// The first step in `order` that nothing stands in the way of. A step the
+/// device answered with a refusal (`refused`) is not asked again: the answer
+/// would be the same. A free that only what may never end can reach is still
+/// asked, because the broker takes it as a debt (`Device::execute`), as it
+/// does a client's. A wait outranks a stuck step: what it waits on can end,
+/// and with it what holds the rest. Past its time (`spent`, `RETIRE_MS`) a
+/// retire asks only while a wait keeps the next compositor out anyway.
+pub fn retire_pick(order: &[RetireStep], refused: &[RetireStep], spent: bool, hold: impl Fn(RetireStep) -> Hold) -> RetirePick {
+    let (mut waits, mut blocked, mut ask) = (false, false, None);
+    for &step in order {
+        if refused.contains(&step) { blocked = true; continue; }
+        match hold(step) {
+            Hold::Parks => waits = true,
+            Hold::Refused if !matches!(step, RetireStep::Unref(_)) => blocked = true,
+            _ if !spent => return RetirePick::Ask(step),
+            _ => { ask.get_or_insert(step); }
+        }
+    }
+    match ask {
+        Some(step) if waits => RetirePick::Ask(step),
+        _ if waits => RetirePick::Wait,
+        None if !blocked => RetirePick::Settle,
+        _ => RetirePick::Stuck,
+    }
+}
+/// How long a retire asks before what it did not get to is set aside, for
+/// `leftover_pick` to go on with: on a device that answers every command late, a
+/// step a pass could keep the next compositor out for minutes.
+pub const RETIRE_MS: u64 = PARK_BOUND_MS;
+/// The next step for what an earlier compositor left (`Device::retire_leftover`):
+/// one no chain can reach, and nothing taken as a debt, as no one waits for it. A
+/// context first: its destroy ends all its links at once, and whatever its program
+/// still has the device do.
+pub fn leftover_pick(order: &[RetireStep], refused: &[RetireStep], hold: impl Fn(RetireStep) -> Hold) -> Option<RetireStep> {
+    let asks = |step: &RetireStep| !refused.contains(step) && hold(*step) == Hold::Clear;
+    let context = |step: &&RetireStep| matches!(step, RetireStep::Destroy(_));
+    order.iter().filter(context).chain(order.iter().filter(|s| !context(s))).copied().find(asks)
+}
+/// How long the pass over what is set aside rests once it finds nothing to ask, or
+/// meets a stall.
+pub const LEFTOVER_LOOK_MS: u64 = 1000;
+/// What a retire with no step left to ask does (`settle`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// Nothing of the owner's is left.
+    Done,
+    /// The device has retirements to finish.
+    Wait,
+    /// What is left stays in the ledger under its dead owner, and the next
+    /// compositor may be admitted (vote M108).
+    SetAside,
+}
+/// How long a retire waits, with nothing changing, for the device to finish what
+/// was asked of it. No safety rests on it: what is set aside keeps its id and its
+/// pins, and leaves the ledger if the device finishes later.
+pub const SETTLE_MS: u64 = 1000;
+/// `left` counts the owner's entries and links, `working` those of its retirements
+/// that wait on the device and not on a program's mapping, `still_ms` how long
+/// `left` has not changed.
+pub fn settle(left: usize, working: usize, still_ms: u64) -> Settle {
+    if left == 0 && working == 0 { Settle::Done }
+    else if working > 0 && still_ms < SETTLE_MS { Settle::Wait }
+    else { Settle::SetAside }
+}
+#[cfg(test)]
+mod retire_tests {
+    use super::*;
+    use crate::objects::Left;
+    #[test]
+    fn a_retire_settles_clean_waits_for_the_device_and_sets_the_rest_aside() {
+        assert_eq!(settle(0, 0, 0), Settle::Done);
+        assert_eq!(settle(0, 0, u64::MAX), Settle::Done, "a clean retire sets nothing aside");
+        assert_eq!(settle(3, 1, 0), Settle::Wait);
+        assert_eq!(settle(3, 1, SETTLE_MS - 1), Settle::Wait);
+        assert_eq!(settle(3, 1, SETTLE_MS), Settle::SetAside, "a free the device never finishes");
+        assert_eq!(settle(1, 0, 0), Settle::SetAside, "only a program can let go of what is left: no wait");
+    }
+    use RetireStep::*;
+    fn left() -> Left {
+        Left { links: Vec::from([(3, 7)]), contexts: Vec::from([3, 4]), resources: Vec::from([7, 8, 20]) }
+    }
+    #[test]
+    fn a_retire_runs_in_device_order_and_frees_a_ring_only_by_its_release() {
+        assert_eq!(retire_order(&left(), &[20]),
+            [Detach { ctx_id: 3, resource_id: 7 }, Unref(7), Unref(8), Destroy(3), Destroy(4), Ring(20)]);
+        assert!(retire_order(&Left::default(), &[]).is_empty());
+    }
+    #[test]
+    fn a_retire_asks_the_first_step_nothing_stands_in_the_way_of() {
+        let order = retire_order(&left(), &[20]);
+        assert_eq!(retire_pick(&order, &[], false, |_| Hold::Clear), RetirePick::Ask(Detach { ctx_id: 3, resource_id: 7 }));
+        // A step that waits on a chain is passed over, not waited on alone.
+        let parks = |s| if s == (Detach { ctx_id: 3, resource_id: 7 }) { Hold::Parks } else { Hold::Clear };
+        assert_eq!(retire_pick(&order, &[], false, parks), RetirePick::Ask(Unref(7)));
+        assert_eq!(retire_pick(&order, &[], false, |_| Hold::Parks), RetirePick::Wait);
+        assert_eq!(retire_pick(&[], &[], false, |_| Hold::Clear), RetirePick::Settle);
+    }
+    #[test]
+    fn a_retire_past_its_time_asks_only_beside_a_wait() {
+        let order = retire_order(&left(), &[20]);
+        assert_eq!(retire_pick(&order, &[], true, |_| Hold::Clear), RetirePick::Stuck, "what is left is set aside");
+        let parks = |s| if s == Destroy(4) { Hold::Parks } else { Hold::Clear };
+        assert_eq!(retire_pick(&order, &[], true, parks), RetirePick::Ask(Detach { ctx_id: 3, resource_id: 7 }));
+        assert_eq!(retire_pick(&order, &[], true, |_| Hold::Parks), RetirePick::Wait);
+        assert_eq!(retire_pick(&[], &[], true, |_| Hold::Clear), RetirePick::Settle);
+    }
+    #[test]
+    fn what_was_set_aside_is_asked_again_once_nothing_can_reach_it() {
+        let order = retire_order(&left(), &[20]);
+        assert_eq!(leftover_pick(&order, &[], |_| Hold::Refused), None, "a free is no debt here");
+        assert_eq!(leftover_pick(&order, &[], |_| Hold::Parks), None);
+        assert_eq!(leftover_pick(&order, &[], |_| Hold::Clear), Some(Destroy(3)), "a context first");
+        let hung = |s| if matches!(s, Destroy(3) | Ring(20)) { Hold::Refused } else { Hold::Clear };
+        assert_eq!(leftover_pick(&order, &[], hung), Some(Destroy(4)));
+        assert_eq!(leftover_pick(&order, &[Destroy(4)], hung), Some(Detach { ctx_id: 3, resource_id: 7 }));
+        assert_eq!(leftover_pick(&[Destroy(3)], &[Destroy(3)], |_| Hold::Clear), None, "what the device refused is not asked again");
+    }
+    #[test]
+    fn a_late_answer_is_one_commands_and_is_told_once() {
+        let mut l = LateAnswers::default();
+        l.keep(7, RESP_OK_NODATA);
+        l.keep(8, 0x1200);
+        assert_eq!(l.take(6), None);
+        assert_eq!(l.take(8), Some(false));
+        assert_eq!(l.take(7), Some(true));
+        assert_eq!(l.take(7), None);
+        for stall in 9..9 + LATE_KEPT as u32 + 1 { l.keep(stall, RESP_OK_NODATA); }
+        assert_eq!(l.take(9), None, "the oldest goes");
+        assert_eq!(l.take(10), Some(true));
+    }
+    #[test]
+    fn a_refused_step_is_not_asked_again_and_only_a_free_goes_past_what_may_never_end() {
+        let order = [Destroy(3), Unref(7)];
+        assert_eq!(retire_pick(&order, &[Destroy(3)], false, |_| Hold::Clear), RetirePick::Ask(Unref(7)));
+        assert_eq!(retire_pick(&order, &[Destroy(3), Unref(7)], false, |_| Hold::Clear), RetirePick::Stuck);
+        assert_eq!(retire_pick(&order, &[], false, |_| Hold::Refused), RetirePick::Ask(Unref(7)), "a free is taken as a debt");
+        assert_eq!(retire_pick(&[Destroy(3), Ring(20)], &[], false, |_| Hold::Refused), RetirePick::Stuck);
+        assert_eq!(retire_pick(&[Destroy(3), Ring(20)], &[Destroy(3)], false, |_| Hold::Parks), RetirePick::Wait);
+    }
+}
 /// A free the broker owes the device (GPU-DESIGN 4.5.15): one it could not
 /// finish, or one it took while a chain could still reach the resource.
 /// `extent` is the hostmem range a mapped HOST3D blob returns, only once both
@@ -851,6 +1063,26 @@ pub enum Met { Refused, Stalled, Dead }
 pub fn met(dead: bool, stalls_before: u32, stalls_after: u32) -> Met {
     if dead { Met::Dead } else if stalls_before != stalls_after { Met::Stalled } else { Met::Refused }
 }
+/// What the device answered commands whose deadline passed, by the number of the
+/// stall each began: a chain that retires late still says whether its command ran.
+#[derive(Default)]
+pub struct LateAnswers(Vec<(u32, u32)>);
+/// Kept unasked. A stall refuses every command until its chain retires, so stalls
+/// begin a deadline apart at least, and an asker looks again within
+/// `LEFTOVER_LOOK_MS`. An answer lost here is only asked for again.
+const LATE_KEPT: usize = 4;
+impl LateAnswers {
+    pub fn keep(&mut self, stall: u32, resp_type: u32) {
+        if self.0.len() == LATE_KEPT { self.0.remove(0); }
+        self.0.push((stall, resp_type));
+    }
+    /// Whether the command that began `stall`, one answered with no data, was
+    /// accepted. Once: `None` after, and for an answer that was not kept.
+    pub fn take(&mut self, stall: u32) -> Option<bool> {
+        let i = self.0.iter().position(|l| l.0 == stall)?;
+        Some(self.0.remove(i).1 == RESP_OK_NODATA)
+    }
+}
 /// How often a takeover held up by the device renews the kernel's deadline (vote 71).
 pub const RENEW_EVERY_MS: u64 = 1000;
 /// Whether a takeover held up by the device renews now. `last` is the generation of
@@ -939,6 +1171,7 @@ impl Wire for Request {
             Self::UnmapBlob { resource_id } => { 17u16.put(out); resource_id.put(out); },
             Self::MintHost3dRing { res_id, ctx_id, len, blob_id } => { 18u16.put(out); res_id.put(out); ctx_id.put(out); len.put(out); blob_id.put(out); },
             Self::RetireHost3dRing { resource_id } => { 19u16.put(out); resource_id.put(out); },
+            Self::ShareHost3dRing { resource_id } => { 75u16.put(out); resource_id.put(out); },
             Self::HostmemParkCount => { 20u16.put(out); },
             Self::HostmemReapCount => { 21u16.put(out); },
             Self::DropHost3dRing { resource_id } => { 22u16.put(out); resource_id.put(out); },
@@ -950,11 +1183,9 @@ impl Wire for Request {
             Self::CtxDetachResource { ctx_id, resource_id } => { 28u16.put(out); ctx_id.put(out); resource_id.put(out); },
             Self::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags } => { 29u16.put(out); resource_id.put(out); target.put(out); format.put(out); bind.put(out); width.put(out); height.put(out); depth.put(out); array_size.put(out); last_level.put(out); nr_samples.put(out); flags.put(out); },
             Self::SetScanout { resource_id, w, h } => { 30u16.put(out); resource_id.put(out); w.put(out); h.put(out); },
-            Self::SetScanoutBlobProbe { resource_id, w, h, format, stride } => { 31u16.put(out); resource_id.put(out); w.put(out); h.put(out); format.put(out); stride.put(out); },
             Self::SetScanoutBlob { resource_id, w, h, format, stride } => { 32u16.put(out); resource_id.put(out); w.put(out); h.put(out); format.put(out); stride.put(out); },
             Self::SetScanoutBlobThenFlush { resource_id, w, h, format, stride } => { 33u16.put(out); resource_id.put(out); w.put(out); h.put(out); format.put(out); stride.put(out); },
             Self::CreatePresentable { res_id, ctx_id, len, blob_id } => { 34u16.put(out); res_id.put(out); ctx_id.put(out); len.put(out); blob_id.put(out); },
-            Self::CtxAttachResourceProbe { ctx_id, resource_id } => { 35u16.put(out); ctx_id.put(out); resource_id.put(out); },
             Self::Transfer { resource_id, offset, x, y, w, h } => { 36u16.put(out); resource_id.put(out); offset.put(out); x.put(out); y.put(out); w.put(out); h.put(out); },
             Self::Flush { resource_id, x, y, w, h } => { 37u16.put(out); resource_id.put(out); x.put(out); y.put(out); w.put(out); h.put(out); },
             Self::TransferThenFlush { resource_id, offset, x, y, w, h } => { 38u16.put(out); resource_id.put(out); offset.put(out); x.put(out); y.put(out); w.put(out); h.put(out); },
@@ -1017,6 +1248,7 @@ impl Wire for Request {
             17 => Self::UnmapBlob { resource_id: <u32>::get(r)? },
             18 => Self::MintHost3dRing { res_id: <u32>::get(r)?, ctx_id: <u32>::get(r)?, len: <u32>::get(r)?, blob_id: <u64>::get(r)? },
             19 => Self::RetireHost3dRing { resource_id: <u32>::get(r)? },
+            75 => Self::ShareHost3dRing { resource_id: <u32>::get(r)? },
             20 => Self::HostmemParkCount,
             21 => Self::HostmemReapCount,
             22 => Self::DropHost3dRing { resource_id: <u32>::get(r)? },
@@ -1028,11 +1260,9 @@ impl Wire for Request {
             28 => Self::CtxDetachResource { ctx_id: <u32>::get(r)?, resource_id: <u32>::get(r)? },
             29 => Self::ResourceCreate3d { resource_id: <u32>::get(r)?, target: <u32>::get(r)?, format: <u32>::get(r)?, bind: <u32>::get(r)?, width: <u32>::get(r)?, height: <u32>::get(r)?, depth: <u32>::get(r)?, array_size: <u32>::get(r)?, last_level: <u32>::get(r)?, nr_samples: <u32>::get(r)?, flags: <u32>::get(r)? },
             30 => Self::SetScanout { resource_id: <u32>::get(r)?, w: <u32>::get(r)?, h: <u32>::get(r)? },
-            31 => Self::SetScanoutBlobProbe { resource_id: <u32>::get(r)?, w: <u32>::get(r)?, h: <u32>::get(r)?, format: <u32>::get(r)?, stride: <u32>::get(r)? },
             32 => Self::SetScanoutBlob { resource_id: <u32>::get(r)?, w: <u32>::get(r)?, h: <u32>::get(r)?, format: <u32>::get(r)?, stride: <u32>::get(r)? },
             33 => Self::SetScanoutBlobThenFlush { resource_id: <u32>::get(r)?, w: <u32>::get(r)?, h: <u32>::get(r)?, format: <u32>::get(r)?, stride: <u32>::get(r)? },
             34 => Self::CreatePresentable { res_id: <u32>::get(r)?, ctx_id: <u32>::get(r)?, len: <u32>::get(r)?, blob_id: <u64>::get(r)? },
-            35 => Self::CtxAttachResourceProbe { ctx_id: <u32>::get(r)?, resource_id: <u32>::get(r)? },
             36 => Self::Transfer { resource_id: <u32>::get(r)?, offset: <u64>::get(r)?, x: <u32>::get(r)?, y: <u32>::get(r)?, w: <u32>::get(r)?, h: <u32>::get(r)? },
             37 => Self::Flush { resource_id: <u32>::get(r)?, x: <u32>::get(r)?, y: <u32>::get(r)?, w: <u32>::get(r)?, h: <u32>::get(r)? },
             38 => Self::TransferThenFlush { resource_id: <u32>::get(r)?, offset: <u64>::get(r)?, x: <u32>::get(r)?, y: <u32>::get(r)?, w: <u32>::get(r)?, h: <u32>::get(r)? },
@@ -1144,10 +1374,12 @@ impl From<&crate::backend::gpu::Gpu> for Stats {
             restores_blank: g.restores_blank }
     }
 }
-/// A host allocation's description. The mapping arrives through authenticated
-/// 9P Rweft on its ring fid, never as a device-private address in a ctl reply.
-pub struct RingInfo { pub res_id: u32, pub size: u64, pub cache: u64 }
-record!(RingInfo { res_id: u32, size: u64, cache: u64 });
+/// A host allocation's description. A mapping arrives through Rweft, on the
+/// broker's ring fid or on a client's own, never as an address in a ctl reply.
+/// `soiled`: a test build of the broker left a pattern in the new object, so what
+/// the compositor then reads as zero it cleared itself.
+pub struct RingInfo { pub res_id: u32, pub size: u64, pub cache: u64, pub soiled: bool }
+record!(RingInfo { res_id: u32, size: u64, cache: u64, soiled: bool });
 
 #[cfg(test)]
 mod admission_tests {
@@ -1164,7 +1396,7 @@ mod admission_tests {
             Request::Flush { resource_id: 1, x: 0, y: 0, w: 1, h: 1 }, Request::EngineDead,
             Request::TestArmLatch, Request::TestArmChained, Request::TestArmRestore, Request::TestStallShot,
             Request::TestOwedDefer { ctx_id: 1, on: true }, Request::TestOwedStall { resource_id: 1 },
-            Request::FreesOwed]
+            Request::FreesOwed, Request::ShareHost3dRing { resource_id: 1 }]
     }
     fn seat() -> Vec<Request> {
         vec![Request::InputInfo { index: 0 }, Request::InputDrain { index: 0 }, Request::SeatState,

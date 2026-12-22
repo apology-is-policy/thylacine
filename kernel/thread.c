@@ -948,6 +948,15 @@ void thread_reap_dead(struct Thread *t) {
     thread_destroy(t);
 }
 
+// Only a dead thread is freed: one that has exited, or one no run tree has held
+// since it was made or claimed off one. A readied thread that has not exited may
+// be on a CPU, on a wait list or in a tree, and a free there is a use after free.
+VISIBLE_IF_KERNEL_TESTS
+bool thread_free_allowed(const struct Thread *t) {
+    return __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_EXITING ||
+           __atomic_load_n(&t->queue_mark, __ATOMIC_RELAXED) != THREAD_QUEUE_QUEUED;
+}
+
 void thread_free(struct Thread *t) {
     thread_release(t, true);
 }
@@ -982,46 +991,27 @@ static void thread_release(struct Thread *t, bool unlink) {
     // (ARCH 7.3.2); a second free here would race it.
     if (t->state == THREAD_EXITING && t->proc != kproc())
                                   extinction("thread_free of an exited user thread (its resume path frees it)");
-
-    // If t was RUNNABLE and sitting in a run tree, remove it before
-    // unlinking from the proc list. sched_remove_if_runnable walks all
-    // CPU run trees under their locks and removes if found; it is a
-    // no-op for non-RUNNABLE threads or threads not in any tree (e.g.
-    // fresh-created Threads that never had ready() called on them — a
-    // legitimate test-only pattern: thread_create then thread_free
-    // without any scheduler exposure).
-    sched_remove_if_runnable(t);
-
-    // R5-H F76: post-walk RUNNING re-check. Closes the SMP race in which
-    // pick_next on a peer CPU transitions t from RUNNABLE to RUNNING
-    // BETWEEN the line-253 state read and sched_remove_if_runnable's
-    // walk: thread_free's first check sees RUNNABLE → passes; the walk's
-    // fast-path observes RUNNING → returns without removing; thread_free
-    // would otherwise free a thread that's currently running on the
-    // peer CPU (UAF on its kstack mid-cpu_switch_context). After the
-    // walk, t is not in any tree (we held every cs->lock momentarily).
-    // #801/F2 precision: a LOCAL pick cannot then transition t (same-CPU
-    // serialization with this thread_free), but a cross-CPU try_steal that
-    // already unlinked t from a peer tree COULD still set state=RUNNING after
-    // this walk -- this re-check alone does NOT make that flavor safe. It is
-    // closed by try_steal claiming on_cpu under peer->lock (see sched.c), so
-    // the on_cpu spin below waits the steal out. This re-check stays as a loud
-    // backstop: state==RUNNING here means we lost a race that should now be
-    // impossible -- extinct rather than free-under-run.
-    if (t->state == THREAD_RUNNING)
-        extinction("thread_free: peer CPU transitioned t to RUNNING between gate and walk");
+    // A readied thread that has not exited may be stolen, run or put to sleep at
+    // any moment, and no walk of the run trees here could stop that: a steal
+    // that took it before the walk sets it RUNNING after, and it may then sleep
+    // on a wait list before the on_cpu spin below lets the free go on. Plan 9
+    // frees a Proc only once it is dead. A test that must free a queued thread
+    // claims it off its tree first (sched_claim_for_test), under that tree's lock.
+    if (!thread_free_allowed(t))  extinction("thread_free of a readied thread that has not exited");
+    if (__atomic_load_n(&t->run_tree_owner, __ATOMIC_RELAXED))
+                                  extinction("thread_free of a thread a run tree still holds");
 
     // #788: wait for any in-flight cpu_switch_context AWAY from t to finish
-    // before reclaiming its Thread slot + kstack. The state gates above prove
-    // t will not be PICKED again (not RUNNING; removed from every run tree by
-    // the walk) -- but a thread that just went SLEEPING or EXITING can still
+    // before reclaiming its Thread slot + kstack. The gates above prove t will
+    // not be PICKED again (not RUNNING; exited, or held by no run tree since it
+    // was made or claimed) -- but a thread that just went EXITING, or was
+    // claimed just after a preemption queued it, can still
     // be on_cpu==true: t's OWN sched() is mid-flight on a peer CPU, physically
     // executing on t's kstack and about to do the register-SAVE half of
     // cpu_switch_context into t->ctx. on_cpu is cleared only by the
     // destination CPU's resume frame AFTER that switch completes (sched.c
-    // prev_to_clear_on_cpu). The R5-H F76 re-check above closed the RUNNING
-    // flavor of this race (RUNNABLE->RUNNING via a peer pick) but NOT the
-    // SLEEPING/EXITING-but-still-on_cpu flavor. Freeing here returns t's SLUB
+    // prev_to_clear_on_cpu). No pick can reach t, but its own switch away may
+    // still be in flight. Freeing here returns t's SLUB
     // slot + order-3 kstack to the allocators while the peer is still writing
     // them: a buddy-LIFO recycle (the very next rfork's thread_create) aliases
     // t's slot/kstack, and the peer's stale register-save corrupts the

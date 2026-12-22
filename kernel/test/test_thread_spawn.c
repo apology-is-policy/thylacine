@@ -197,8 +197,8 @@ void test_thread_create_user_ctx_layout(void) {
     TEST_EXPECT_EQ(t->clear_child_tid, 0ull,
                    "clear_child_tid defaults to 0 (unset)");
 
-    // Cleanup — the Thread is RUNNABLE but never ready()-inserted, so
-    // sched_remove_if_runnable is a no-op. thread_free handles the rest.
+    // Cleanup — the Thread is RUNNABLE but was never readied, so no run tree
+    // holds it and thread_free takes it.
     thread_free(t);
 
     // Proc has no live threads / no children / state ALIVE — proc_free

@@ -44,12 +44,17 @@ use libthyla_rs::io::Write;
 use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
-    t_getrandom, t_poll, t_read, t_write, TPollFd, T_POLLHUP, T_POLLIN, T_POLLOUT,
+    t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
 };
 use tapestry::{
-    DisplayInfo, EventRing, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FOCUS, TEV_KEY,
-    TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_STORAGE,
+    DisplayInfo, EventRing, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FOCUS,
+    TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_STORAGE,
 };
+use halcyond::rebinds::{Rebinds, Step};
+use halcyond::relayout::{self, Copies};
+use libhalcyon::dump::{self, Dump};
+use libhalcyon::layout::LayoutNode;
+use libhalcyon::skeleton;
 
 use crate::chromeset::{self, read_file, ChromeAction};
 use crate::railset;
@@ -172,6 +177,12 @@ fn layout_verb(troot: i64, cmd: &str) -> bool {
 /// `layout_verb` on a shared retry budget: a plan of many verbs (the reset)
 /// naps at most one verb's worth across the whole pass (r2 C-F8).
 fn layout_verb_in(troot: i64, cmd: &str, budget: &mut chromeset::VerbBudget) -> bool {
+    layout_rc_in(troot, cmd, budget) >= 0
+}
+
+/// `layout_verb_in` with the compositor's rc (the budget spent reads as
+/// `E_AGAIN`), for an executor that checks every verb.
+fn layout_rc_in(troot: i64, cmd: &str, budget: &mut chromeset::VerbBudget) -> i64 {
     loop {
         // The path's LENGTH is the slice's: this said 5 for six bytes since
         // I-3 -- opening `layou` -- and no gate had written a layout verb
@@ -180,7 +191,7 @@ fn layout_verb_in(troot: i64, cmd: &str, budget: &mut chromeset::VerbBudget) -> 
         let fd = unsafe { libthyla_rs::t_open(troot, path.as_ptr(), path.len(), libthyla_rs::T_OWRITE) };
         if fd < 0 {
             say!("halcyond: layout verb \"{}\": open failed rc {}", cmd, fd);
-            return false;
+            return fd;
         }
         let rc = unsafe { t_write(fd, cmd.as_ptr(), cmd.len()) };
         unsafe { libthyla_rs::t_close(fd) };
@@ -188,11 +199,11 @@ fn layout_verb_in(troot: i64, cmd: &str, budget: &mut chromeset::VerbBudget) -> 
             if rc < 0 {
                 say!("halcyond: layout verb \"{}\" refused rc {}", cmd, rc);
             }
-            return rc >= 0;
+            return rc;
         }
         if !budget.nap() {
             say!("halcyond: layout verb \"{}\" still busy after {} tries (the pass's budget)", cmd, VERB_RETRIES);
-            return false;
+            return E_AGAIN;
         }
         let _ = sleep(Duration::from_millis(VERB_NAP_MS));
     }
@@ -253,7 +264,12 @@ fn leaf_geometry(troot: i64, id: u32) -> Option<(u32, u32)> {
 /// open), and the `Tile` grid+scrollback model fed by the child's records.
 struct SessionTile {
     leaf: u32,
-    surf: Surface,
+    /// None while the compositor is gone (COMPOSITOR-SUPERVISION 6): the
+    /// program runs on and its records are still taken in.
+    surf: Option<Surface>,
+    /// The leaf's tag when the tile was made (its command line; empty for
+    /// the shell), given to the pane a rebuild returns the tile to.
+    tag: String,
     child: Child,
     // The parent pipe ends: fd 0 = down (we write Key/Resize Input), fd 1 =
     // up (child writes Records). Held by value so the fds outlive the tile.
@@ -269,7 +285,13 @@ struct SessionTile {
     cols: u16,
     rows: u16,
     dirty: bool,
-    binding_locator: Option<u64>,
+    /// Whether `surf` has the size the compositor gave it. A rebuild mints it
+    /// at one pixel, and until its size comes nothing is laid out for it.
+    sized: bool,
+    /// The binding announcements its sealed host may still make.
+    announces: halcyond::hostbindings::Announces,
+    /// One came since the session last looked.
+    announced: bool,
     /// The one-shot "this tile presents objects" witness (test builds).
     #[cfg(feature = "test-mode")]
     objs_said: bool,
@@ -355,6 +377,7 @@ impl SessionTile {
         surf: Surface,
         geom: Geom,
         argv: &[String],
+        tag: &str,
         budget: usize,
         place_addr: Option<&str>,
         // The RESOLVED theme's terminal palette (HALCYON-THEME 3.4). The tile
@@ -442,7 +465,8 @@ impl SessionTile {
         );
         Some(SessionTile {
             leaf,
-            surf,
+            surf: Some(surf),
+            tag: String::from(tag),
             child,
             _down: down,
             _up: up,
@@ -455,7 +479,9 @@ impl SessionTile {
             cols,
             rows,
             dirty: true,
-            binding_locator: None,
+            sized: true,
+            announces: halcyond::hostbindings::Announces::at_spawn(),
+            announced: false,
             #[cfg(feature = "test-mode")]
             objs_said: false,
             #[cfg(feature = "test-mode")]
@@ -503,10 +529,11 @@ impl SessionTile {
     /// Restart (14.6): the terminal is hung up and reaped (killed past the
     /// grace); the surface stays live, so the leaf keeps its place, its
     /// weight and its frame.
-    fn into_parts(self) -> (Surface, Vec<String>) {
+    fn into_parts(self) -> (Option<Surface>, Vec<String>, String) {
         let SessionTile {
             surf,
             argv,
+            tag,
             mut child,
             _down,
             leaf,
@@ -514,7 +541,27 @@ impl SessionTile {
         } = self;
         drop(_down);
         end_terminal(&mut child, leaf);
-        (surf, argv)
+        (surf, argv, tag)
+    }
+
+    /// The surface's size in pixels; 0 while the compositor is gone, when
+    /// nothing is laid out or painted.
+    fn surf_w(&self) -> i32 {
+        self.surf.as_ref().map_or(0, |s| s.w as i32)
+    }
+
+    fn surf_h(&self) -> i32 {
+        self.surf.as_ref().map_or(0, |s| s.h as i32)
+    }
+
+    /// Whether the tile has pixels to paint into.
+    fn drawable(&self) -> bool {
+        self.sized && self.surf.as_ref().is_some_and(|s| s.is_drawable())
+    }
+
+    /// Whether the tile's surface takes input.
+    fn ready(&self) -> bool {
+        self.sized && self.surf.as_ref().is_some_and(|s| s.is_ready())
     }
 
     /// The Normal-mode cursor as `Tile::render` paints it.
@@ -595,7 +642,7 @@ impl SessionTile {
         } else {
             sb.frozen_blocks().get(index)?
         };
-        Some(halcyond::layout::layout_block_media(b, self.surf.w as i32, sheet, gs, Some(&self.tile.media)))
+        Some(halcyond::layout::layout_block_media(b, self.surf_w(), sheet, gs, Some(&self.tile.media)))
     }
 
     /// A KEY in Normal mode, or the Esc that enters it (the caller gates on
@@ -645,7 +692,7 @@ impl SessionTile {
         }
         self.refresh_flat();
         let (_, cell_h, _) = gs.mono_cell();
-        let page_rows = ((self.surf.h as i32 / cell_h) / 2).max(1);
+        let page_rows = ((self.surf_h() / cell_h) / 2).max(1);
         let act = normal_key(e.code, e.rune);
         let n = self.flat.len();
         match act {
@@ -884,8 +931,11 @@ impl SessionTile {
     /// reshapes and the Resize goes down the wire when the grid changed. A
     /// dead tile keeps its last grid (its terminal is gone).
     fn fit_to_surface(&mut self, geom: Geom, wire_out: &mut Vec<u8>) {
-        let nc = ((self.surf.w as i32 / geom.cell_w).max(1)) as u16;
-        let nr = ((self.surf.h as i32 / geom.cell_h).max(1)) as u16;
+        if self.surf.is_none() || !self.sized {
+            return;
+        }
+        let nc = ((self.surf_w() / geom.cell_w).max(1)) as u16;
+        let nr = ((self.surf_h() / geom.cell_h).max(1)) as u16;
         if (nc != self.cols || nr != self.rows) && self.exit.is_none() {
             self.cols = nc;
             self.rows = nr;
@@ -910,27 +960,27 @@ impl SessionTile {
             say!(
                 "halcyond: session tile leaf={} fit {}x{} px -> {} cols {} rows",
                 self.leaf,
-                self.surf.w,
-                self.surf.h,
+                self.surf_w(),
+                self.surf_h(),
                 nc,
                 nr
             );
         }
     }
 
-    /// Render + present the tile if dirty. Returns false on a wedge (present
-    /// failed too many times in a row -- the caller counts it globally).
+    /// Render + present the tile if dirty. A failed present is returned (the
+    /// caller counts failures globally; `Gone` says the compositor died).
     fn render_if_dirty(
         &mut self,
         cart: &mut cartoon::Cartoon,
         gs: &mut GlyphSource,
         sheet: &Sheet,
-    ) -> bool {
-        if !self.dirty || !self.surf.is_drawable() {
-            return true; // retain semantic dirtiness while pixels are absent
+    ) -> Result<(), TapError> {
+        if !self.dirty || !self.drawable() {
+            return Ok(()); // retain semantic dirtiness while pixels are absent
         }
         self.dirty = false;
-        let (sw, sh) = (self.surf.w as usize, self.surf.h as usize);
+        let (sw, sh) = (self.surf_w() as usize, self.surf_h() as usize);
         if self.mode == Mode::Normal {
             self.refresh_flat();
         }
@@ -938,25 +988,16 @@ impl SessionTile {
         let bands = self.bands();
         self.tile
             .render_selected(cart, sw, sh, gs, sheet, &mut self.scroll_up, mark, &bands);
-        {
-            let px = self.surf.pixels();
-            cartoon::execute(
-                cart,
-                &gs.packer.store,
-                &cart.blobs,
-                px,
-                sw,
-                None,
-            );
+        let Some(surf) = self.surf.as_mut() else {
+            return Ok(());
+        };
+        cartoon::execute(cart, &gs.packer.store, &cart.blobs, surf.pixels(), sw, None);
+        let presented = surf.present(None);
+        if presented.is_err() {
+            // A dropped frame, never death (#31); re-render next pass.
+            self.dirty = true;
         }
-        match self.surf.present(None) {
-            Ok(()) => true,
-            Err(_) => {
-                // A dropped frame, never death (#31); re-render next pass.
-                self.dirty = true;
-                false
-            }
-        }
+        presented
     }
 
     /// The tile's paint reached the screen: whatever its synchronized frame
@@ -1015,10 +1056,14 @@ impl SessionTile {
                 Some(Ok((tag, payload))) => match parse_record(tag, &payload) {
                     Ok(rec) => {
                         if let Record::Control(kaua_term::Control::TerminalBinding(id)) = rec {
-                            // A sealed host may announce once. Kernel observer validation follows;
-                            // this locator alone never registers a controller.
-                            if self.binding_locator.is_some() { return Ingested::Crashed; }
-                            self.binding_locator = Some(id);
+                            // A sealed host announces once at spawn and once per Rebind
+                            // (vote M101). Kernel observer validation follows; this
+                            // locator alone never registers a controller.
+                            if !self.announces.take() { return Ingested::Crashed; }
+                            self.announced = true;
+                            // A tile between panes has none to bind on: it is
+                            // asked again once it has.
+                            if relayout::is_waiting(self.leaf) { continue; }
                             // No compositor I/O on the UI owner. The executor validates
                             // this exact route and kernel binding on its ordered lane.
                             if let Some(p) = places.as_mut() {
@@ -1113,6 +1158,16 @@ impl SessionTile {
         self.down.push_palette(bytes);
     }
 
+    /// Vote M101: ask the tile's pts host to bind afresh after a compositor
+    /// restart; each Rebind queued is one more announcement accepted.
+    fn queue_rebind(&mut self) {
+        let mut rec = Vec::new();
+        encode_input(&Input::Rebind, &mut rec);
+        if self.down.push_rebind(&rec) {
+            self.announces.asked();
+        }
+    }
+
     /// Deliver queued input without ever blocking the compositor: natives
     /// cannot mark a pipe non-blocking, and a whole-key write that does not
     /// fit the ring parks the writer -- but POLLOUT means at least one free
@@ -1139,18 +1194,46 @@ impl SessionTile {
         }
     }
 
-    /// The terminal is hung up and reaped; the surface and the pipe ends
-    /// drop (Surface::drop says `destroy`).
-    fn teardown(self) {
-        let SessionTile {
-            mut child,
-            _down,
-            leaf,
-            ..
-        } = self;
+    /// Hang the terminal up: its down channel closes and its surface goes
+    /// (Surface::drop says `destroy`). The caller reaps it (`reap_dying`).
+    fn hang_up(self, now_ns: u64) -> Dying {
+        let SessionTile { child, _down, _up, surf, leaf, .. } = self;
         drop(_down);
-        end_terminal(&mut child, leaf);
+        drop(surf);
+        Dying { child, leaf, _up, since: now_ns }
     }
+}
+
+/// A terminal hung up and not yet reaped. The session runs on meanwhile: a
+/// wait of the grace's length would outlast the grace the kernel gives a dead
+/// compositor's mappings.
+struct Dying {
+    child: Child,
+    leaf: u32,
+    /// Its output end stays open, so that it can finish.
+    _up: File,
+    since: u64,
+}
+
+/// Reap the terminals that have exited, and kill those past the grace.
+fn reap_dying(dying: &mut Vec<Dying>) {
+    dying.retain_mut(|d| {
+        let ms = libthyla_rs::time::monotonic_ns().saturating_sub(d.since) / 1_000_000;
+        match d.child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                #[cfg(feature = "test-mode")]
+                say!("halcyond: tile {} hung up ({} ms)", d.leaf, ms);
+                false
+            }
+            Ok(None) if ms >= TEARDOWN_GRACE_MS => {
+                let _ = d.child.kill();
+                let _ = d.child.wait();
+                say!("halcyond: tile {} killed after the hangup grace", d.leaf);
+                false
+            }
+            Ok(None) => true,
+        }
+    });
 }
 
 /// The teardown's grace: on the down channel's EOF the kaua-term hangs its
@@ -1255,7 +1338,8 @@ fn pane_channel(places: &mut Option<PanePlaceServer>, leaf: u32) -> Option<Strin
 /// Bring the tile set in line with the layout: reap orphaned tiles (leaf
 /// gone), spawn tiles for new empty leaves we own (claim-gated). `closed` is
 /// the permanent respawn guard; `opened` holds the fresh panes the placard's
-/// Open shell asked to fill (`plan_tiles`).
+/// Open shell asked to fill (`plan_tiles`). Returns the layout it read, the
+/// session's copy of the workspace on screen (vote M99).
 fn reconcile(
     ring: &EventRing,
     troot: i64,
@@ -1269,11 +1353,9 @@ fn reconcile(
     // born in the same theme as the ones already up.
     palette: vt::Palette,
     status: &mut statusset::StatusBar,
-) {
-    let layout = match read_file(troot, "layout") {
-        Some(s) => s,
-        None => return,
-    };
+    dying: &mut Vec<Dying>,
+) -> Option<String> {
+    let layout = read_file(troot, "layout")?;
     let leaves = parse_leaves_all(&layout);
     let have: Vec<u32> = tiles.keys().copied().collect();
     let closed_v: Vec<u32> = closed.iter().copied().collect();
@@ -1281,6 +1363,10 @@ fn reconcile(
     let plan = plan_tiles(&leaves, &have, &closed_v, &opened_v);
 
     for leaf in plan.drop {
+        // A tile waiting for a pane is in no layout.
+        if relayout::is_waiting(leaf) {
+            continue;
+        }
         // HALCYON-WORKSPACES W-3: `plan.drop` is a CANDIDATE list -- it means
         // only "absent from the rows we were given", and since W-1a those rows
         // are the ACTIVE root's. Absence therefore means "not on screen", never
@@ -1318,7 +1404,7 @@ fn reconcile(
             if let Some(p) = places.as_mut() {
                 p.unregister_leaf(leaf);
             }
-            t.teardown();
+            dying.push(t.hang_up(libthyla_rs::time::monotonic_ns()));
         }
     }
     for leaf in plan.create {
@@ -1365,6 +1451,7 @@ fn reconcile(
             surf,
             geom,
             &argv,
+            tag.trim_end_matches('\n'),
             budget,
             place_addr.as_deref(),
             palette,
@@ -1387,6 +1474,7 @@ fn reconcile(
     for t in tiles.values_mut() {
         t.tile.set_content_budget(share);
     }
+    Some(layout)
 }
 
 /// HALCYON-THEME 3.4: push our RESOLVED theme to the compositor, so the
@@ -1546,23 +1634,29 @@ fn request_env_scale(ring: &EventRing) {
             (String::from("auto"), "ignored")
         }
     };
+    request_scale(ring, &arg, &format!("{} {}", HALCYON_SCALE_ENV_PATH, why));
+}
+
+/// The gated `scale` verb, retried through the per-pass verb budget; `why` says
+/// where the value came from.
+fn request_scale(ring: &EventRing, arg: &str, why: &str) {
     let cmd = format!("scale {}", arg);
     for _ in 0..VERB_RETRIES {
         match ring.global_ctl(&cmd) {
             Ok(()) => {
-                say!("halcyond: {} requested ({} {})", cmd, HALCYON_SCALE_ENV_PATH, why);
+                say!("halcyond: {} requested ({})", cmd, why);
                 return;
             }
             Err(TapError::Busy) => {
                 let _ = sleep(Duration::from_millis(VERB_NAP_MS));
             }
             Err(e) => {
-                say!("halcyond: {} refused {:?} ({} {})", cmd, e, HALCYON_SCALE_ENV_PATH, why);
+                say!("halcyond: {} refused {:?} ({})", cmd, e, why);
                 return;
             }
         }
     }
-    say!("halcyond: {} not admitted (budget) ({} {})", cmd, HALCYON_SCALE_ENV_PATH, why);
+    say!("halcyond: {} not admitted (budget) ({})", cmd, why);
 }
 
 /// Forward the motion preference to the compositor as the gated `motion`
@@ -1700,7 +1794,11 @@ fn connect() -> Option<(EventRing, Surface, bool)> {
                 false
             }
         };
-        match Surface::fullscreen_on(&r) {
+        // A display's size, and as every tile's its pixels go back while it is
+        // off screen.
+        let first = r.display_dims().ok_or(TapError::Protocol)
+            .and_then(|(w, h)| Surface::open_storage_on(&r, w, h));
+        match first {
             Ok(s) => {
                 // Re-verify now that a surface hosts: between the
                 // declaration and this mint the conn held nothing, so an
@@ -1737,11 +1835,11 @@ fn leaf_hosting(troot: i64, sid: u32) -> Option<u32> {
 }
 
 pub fn run(home: Option<String>) -> i64 {
-    let (ring, root_surf, declared) = match connect() {
+    let (mut ring, root_surf, mut declared) = match connect() {
         Some(x) => x,
         None => return 1,
     };
-    let troot = ring.root();
+    let mut troot = ring.root();
 
     // The render brain (HALCYON.md 14.12: the per-user compositor REUSES the
     // console render brain) -- ONE mono glyph source + Daylight sheet shared
@@ -1925,6 +2023,7 @@ pub fn run(home: Option<String>) -> i64 {
         root_surf,
         geom,
         &shell,
+        "",
         SESSION_SCROLLBACK_BUDGET,
         root_addr.as_deref(),
         theme.terminal,
@@ -1995,6 +2094,17 @@ pub fn run(home: Option<String>) -> i64 {
     let mut caret_announced = false;
     let mut present_fails: u32 = 0;
     let mut logout: Option<i32> = None;
+    // Some while the compositor is gone: the pace of the re-attach
+    // (COMPOSITOR-SUPERVISION 6).
+    let mut down: Option<Reattach> = None;
+    // Each workspace's tree as last seen on screen (vote M99).
+    let mut copies = Copies::new();
+    // The terminals still to bind afresh after a re-attach (vote M101), when
+    // the tiles that wait for a pane are next offered to the compositor, and
+    // the terminals hung up and not yet reaped.
+    let mut rebinds = Rebinds::new();
+    let mut waiting_due: u64 = 0;
+    let mut dying: Vec<Dying> = Vec::new();
     // The session init child (H-4c: rio's `-i` idiom), spawned once after the
     // first present; reaped at the loop top; killed at logout.
     let mut init: Option<Child> = None;
@@ -2030,942 +2140,1092 @@ pub fn run(home: Option<String>) -> i64 {
                 init = None;
             }
         }
+        reap_dying(&mut dying);
 
-        // (0b) H-4d: the menu. A choice closes it from this side and types
-        // the expanded command into the tile it was opened over (the tag
-        // line's "executes typed text" -- the gesture is the choice); the
-        // compositor's own dismiss (Esc / click-away / a chord) arrives as a
-        // closed stream. `^E ^U` first (SA-8): ut's line editor takes them as
-        // CursorEnd + KillToStart, so a half-typed draft moves to the kill
-        // buffer instead of being run INTO. One Text record: the down-queue
-        // drops it whole or not at all, never half a command.
-        match menus.service(&sheet, &mut gs) {
-            MenuEvent::Chosen(Action::Command(cmd)) => {
-                menus.close();
-                say!("halcyond: menu ran: {}", cmd);
-                if let Some(t) = menu_leaf.take().and_then(|l| tiles.get_mut(&l)) {
-                    t.leave_normal();
-                    let mut bytes: Vec<u8> = b"\x05\x15".to_vec();
-                    bytes.extend_from_slice(cmd.as_bytes());
-                    bytes.push(b'\n');
-                    wire_out.clear();
-                    encode_input(&Input::Text(bytes), &mut wire_out);
-                    t.queue_key(&wire_out);
-                }
-            }
-            MenuEvent::Chosen(Action::Internal(act)) => {
-                menus.close();
-                menu_leaf = None;
-                // HALCYON-INSTRUMENT 14.9: the tile verb menu's items are
-                // `tile <verb> <id>`, interpreted here under the session's
-                // own authority -- never a shell command.
-                if let Some(n) = act.strip_prefix("workspace ") {
-                    // 14.1: the workspace list's choice, acted on under this
-                    // session's own authority -- the compositor's `workspace`
-                    // verb on the layout file (W-2b). This used to only SAY
-                    // the choice, which read as working precisely because the
-                    // list it came from was itself hardcoded to one row.
-                    let _ = layout_verb(troot, &format!("workspace {}", n.trim()));
-                    continue;
-                }
-                match tile_verb(&act) {
-                    Some(("close", id)) => tile_actions.push(ChromeAction::Close {
-                        id,
-                        count: tile_count(troot, id),
-                    }),
-                    Some(("restart", id)) => restart_req = Some(id),
-                    Some((verb, id)) => {
-                        say!("halcyond: tile {} {} is not available yet", verb, id)
+        // (0c) The compositor is gone (COMPOSITOR-SUPERVISION 6): nothing is
+        // painted and no surface event is read, but every tile is still
+        // drained below, so no program blocks on a full pipe. A try at the
+        // compositor that came back when one is due; past the keeper's
+        // horizon the session ends.
+        let now = libthyla_rs::time::monotonic_ns();
+        if down.as_ref().is_some_and(|p| p.due(now)) {
+            match reattach_session(
+                &mut tiles,
+                &copies,
+                &mut places,
+                &mut rebinds,
+                inst_profile,
+                motion_word.as_deref(),
+                &sheet,
+                &display,
+            ) {
+                Ok(back) => {
+                    ring = back.ring;
+                    troot = ring.root();
+                    declared = back.declared;
+                    copies = back.copies;
+                    geom.disp_w = back.disp.0;
+                    geom.disp_h = back.disp.1;
+                    chrome = chromeset::ChromeSet::new(ring.clone());
+                    menus = menuset::MenuSet::new(ring.clone());
+                    status = statusset::StatusBar::new(ring.clone());
+                    rail = railset::RailBar::new(ring.clone());
+                    // The old compositor's pane ids mean nothing on this one.
+                    closed.clear();
+                    opened.clear();
+                    for t in tiles.values_mut() {
+                        t.tile.hold.cut();
+                        t.dirty = true;
                     }
-                    None => say!("halcyond: internal action {} ignored (session)", act),
-                }
-            }
-            MenuEvent::ThemeChosen(id) => {
-                // HALCYON-INSTRUMENT 9.4 (I-7): the live theme transaction.
-                menus.close();
-                menu_leaf = None;
-                match gallery_bundle(&id, sheet.bundle().profile) {
-                    Some((newb, name)) if push_theme(&ring, &newb) => {
-                        let old_term = sheet.theme.terminal;
-                        // The push was ACCEPTED by the compositor (9.4 (b)):
-                        // only now does the seat move, so the chrome and the
-                        // panes can never disagree. A refused push (the arm
-                        // below) keeps the previous bundle whole.
-                        // Rebuild the render brain at the new theme (a new
-                        // generation: every cached layout re-lays in the new
-                        // colours); the geometry does not move.
-                        let gen = sheet.gen + 1;
-                        sheet = sheet_for(&newb, sheet.scale, sheet.display_w);
-                        sheet.gen = gen;
-                        gs.set_smooth(sheet.smooth_mem);
-                        gs.set_kerning(sheet.kerning);
-                        let new_term = sheet.theme.terminal;
-                        // Re-theme every tile's retained history in place and
-                        // tell its pts host the new palette (its own re-emit
-                        // overwrites the live grid).
-                        for t in tiles.values_mut() {
-                            t.tile.set_palette(old_term, new_term);
-                            wire_out.clear();
-                            encode_input(&Input::Palette(new_term), &mut wire_out);
-                            t.queue_palette(&wire_out);
-                            t.dirty = true;
-                        }
-                        // Re-publish /env for FUTURE spawns (a running
-                        // program is not reached -- 9.4 / 13).
-                        let palette = env_palette(&newb);
-                        let _ = File::create(HALCYON_PALETTE_ENV_PATH)
-                            .and_then(|mut f| f.write_all(palette.as_bytes()));
-                        chrome.invalidate();
-                        status.invalidate();
-                        rail.invalidate();
-                        chrome_dirty = true;
-                        current_theme_id = id.clone();
-                        theme_name = if name.is_empty() { String::from("built-in") } else { name };
-                        say!("halcyond: theme {} applied", id);
-                        // Only the session seat persists the pick (9.4).
-                        if write_user_pick(home.as_deref(), &id) {
-                            say!("halcyond: theme {} written", id);
-                            status.notify(&format!("THEME \u{b7} {}", theme_name.to_uppercase()), false);
-                        } else {
-                            say!("halcyond: theme {} not written (no home or write failed)", id);
-                            status.notify(&format!("THEME \u{b7} {} (NOT SAVED)", theme_name.to_uppercase()), true);
-                        }
+                    if back.waiting > 0 {
+                        status.notify("TILES WAITING FOR ROOM", true);
                     }
-                    Some(_) => {
-                        // gallery_bundle succeeded but the compositor refused
-                        // the push (E_PERM final, or the busy cadence spent):
-                        // the previous bundle, check and colours stand (9.4 (b)).
-                        say!("halcyond: theme {} refused by the compositor -- keeping the current", id);
-                        status.notify("THEME REFUSED", true);
-                    }
-                    None => {
-                        say!("halcyond: theme {} refused (no gallery file)", id);
-                        status.notify("THEME REFUSED", true);
-                    }
-                }
-            }
-            MenuEvent::Dialog(tag) => {
-                menus.close();
-                menu_leaf = None;
-                match tag.as_str() {
-                    "reset" => {
-                        let plan = read_file(troot, "layout").map(|l| reset_plan(&l)).unwrap_or_default();
-                        say!("halcyond: reset: {} verb(s)", plan.len());
-                        let planned = plan.len();
-                        let mut landed = 0usize;
-                        let mut budget = chromeset::VerbBudget::pass();
-                        for (id, verb) in plan {
-                            let (word, args) = verb.split_once(' ').unwrap_or((verb.as_str(), ""));
-                            let cmd = if args.is_empty() {
-                                format!("{} {}", word, id)
-                            } else {
-                                format!("{} {} {}", word, id, args)
-                            };
-                            if layout_verb_in(troot, &cmd, &mut budget) {
-                                relayout = true;
-                                landed += 1;
-                            }
-                        }
-                        if planned == 0 || landed == planned {
-                            status.notify("LAYOUT RESET", false);
-                        } else if landed > 0 {
-                            status.notify("LAYOUT RESET (PARTIAL)", true);
-                        } else {
-                            status.notify("RESET REFUSED", true);
-                        }
-                    }
-                    "close" => {
-                        if let Some((id, _, protected)) = pending_close.take() {
-                            // Re-derive the count at resolution, not the snapshot
-                            // taken when the dialog opened: the final-tile
-                            // protection must hold against the CURRENT tree.
-                            // Super+Q carries no such protection (6.5): it is
-                            // the structural act, and the only reading under
-                            // which a pane holding a RETAINED tile can be
-                            // removed at all.
-                            if protected && tile_count(troot, id) <= 1 {
-                                status.notify("FINAL TILE IS PROTECTED", true);
-                            } else {
-                                layout_verb(troot, &format!("close {}", id));
-                                relayout = true;
-                            }
-                        }
-                    }
-                    _ => {
-                        // Cancel (or an unknown tag): nothing.
-                        pending_close = None;
-                    }
-                }
-            }
-            MenuEvent::HelpClosed => {
-                // The reference's own x (or Enter / Space): this side
-                // dismisses, and the tile it covered repaints.
-                menus.close();
-                say!("halcyond: help closed");
-                if let Some(t) = menu_leaf.take().and_then(|l| tiles.get_mut(&l)) {
-                    t.dirty = true;
-                }
-            }
-            MenuEvent::Closed => {
-                // A dismissed dialog is a Cancel; drop any pending close.
-                pending_close = None;
-                if let Some(t) = menu_leaf.take().and_then(|l| tiles.get_mut(&l)) {
-                    t.dirty = true;
-                }
-            }
-            MenuEvent::None => {}
-        }
-
-        // (0e) HALCYON-INSTRUMENT section 10's caret: `steps(2, start)` over
-        // 1100 ms with opacity 0 at 55 %. Resolved ONCE per pass from the
-        // monotonic clock -- the phase is free-running, as a CSS animation
-        // with no restart trigger is, so no caret carries an origin -- and
-        // PUSHED into the tiles, because a tick that marks nothing paints
-        // nothing: `render_if_dirty` returns early unless the tile is dirty,
-        // and the poll wake below would otherwise be a wake for no reason.
-        //
-        // `inst_profile`, not the sheet's, is the profile word here on
-        // purpose: it is what decides whether a dead child's tile is RETAINED
-        // (the two arms below), and `paints_caret`'s 14.6 conjunct reads the
-        // `fate` that retention sets. A caret that judged itself by a
-        // different word than the retention did could suppress on a tile the
-        // session never retained.
-        let now_ns = libthyla_rs::time::monotonic_ns();
-        let motion = libhalcyon::motion::admitted(motion_word.as_deref(), now_ns);
-        // Under reduced motion the caret is STATIC, which is painted, not
-        // absent (9.5) -- so the step's resting value is up, not down.
-        let caret_on = !motion || libhalcyon::motion::caret_visible(now_ns / 1_000_000);
-        for t in tiles.values_mut() {
-            if t.tile.set_caret_on(caret_on, inst_profile) {
-                t.dirty = true;
-                if !caret_announced {
-                    caret_announced = true;
+                    waiting_due = now + WAITING_RETRY_NS;
+                    present_fails = 0;
+                    relayout = true;
+                    chrome_dirty = true;
+                    down = None;
                     say!(
-                        "halcyond: session caret blink live (leaf {} -> {})",
-                        t.leaf,
-                        if caret_on { "on" } else { "off" }
+                        "halcyond: session re-attached ({} tile(s), {} waiting for a pane)",
+                        tiles.len(),
+                        back.waiting
                     );
+                    mount_tapestry();
                 }
-            }
-        }
-
-        // (1) Render dirty tiles at the TOP: the root's first present precedes
-        // any wait (first-present-wins scanout; frame ticks reach only visible
-        // surfaces).
-        for t in tiles.values_mut() {
-            if !t.surf.is_drawable() { continue; }
-            // HALCYON 14.3: an open synchronized frame holds this tile's
-            // paint, and only this tile's; a gone child's never waits.
-            if t.dirty && t.exit.is_none() && t.tile.hold.holds(now_ns) {
-                continue;
-            }
-            let was_dirty = t.dirty;
-            #[cfg(feature = "test-mode")]
-            let frame_start = libthyla_rs::time::monotonic_ns();
-            let ok = t.render_if_dirty(&mut cart, &mut gs, &sheet);
-            if !was_dirty {
-                continue;
-            }
-            #[cfg(feature = "test-mode")]
-            if ok {
-                let now = libthyla_rs::time::monotonic_ns();
-                if !lat.is_open() {
-                    idle.presented();
-                }
-                lat.frame(frame_start, now);
-                if t.lat_out {
-                    lat.output_presented(now);
-                    t.lat_out = false;
-                }
-                if t.lat_key_ns != 0 && t.lat_echoed {
-                    lat.answered(t.lat_key_ns, now);
-                    t.lat_key_ns = 0;
-                    t.lat_echoed = false;
-                }
-            }
-            if ok {
-                t.painted();
-                present_fails = 0;
-                // "session up" witnesses a SUCCESSFUL present (the post-present
-                // marker rule), not merely the connect -- printed once, on the
-                // first tile that presents.
-                if !up_announced {
-                    up_announced = true;
-                    say!(
-                        "halcyond: session up {}x{} px{}",
-                        disp_w,
-                        disp_h,
-                        if declared { "" } else { " (undeclared)" }
-                    );
-                }
-                if up_announced && !init_spawned {
-                    init_spawned = true;
-                    init = spawn_session_init(home.as_deref());
-                }
-            } else {
-                present_fails += 1;
-                if present_fails >= PRESENT_FAILS_FATAL {
-                    say!(
-                        "halcyond: {} consecutive present failures; exiting",
-                        present_fails
-                    );
-                    logout = Some(1);
-                }
-            }
-        }
-        if logout.is_some() {
-            break;
-        }
-
-        // (2) Drain every tile's surface events (CONFIGURE/CLOSE/KEY). A KEY
-        // reaches only the focused surface (compositor-routed), so per-surface
-        // drain is inherently focus-routed (14.11.9). A CLOSE (the user closed
-        // the leaf, or a leaf collapse) marks the tile for reap.
-        let mut reap: Vec<u32> = Vec::new();
-        let mut menu_req: Option<(u32, MenuReq)> = None;
-        for (&leaf, t) in tiles.iter_mut() {
-            loop {
-                match t.surf.poll_event() {
-                    Ok(Some(e)) => match {
-                        #[cfg(feature = "test-mode")]
-                        if !lat.is_open() {
-                            idle.event(e.kind);
-                        }
-                        e.kind
-                    } {
-                        TEV_CLOSE => reap.push(leaf),
-                        TEV_STORAGE => match t.surf.handle_storage(&e) {
-                            Ok(resumed) => {
-                                if resumed { t.fit_to_surface(geom, &mut wire_out); }
-                                t.dirty = true;
-                                t.tile.hold.cut();
-                                #[cfg(feature = "test-mode")]
-                                say!("halcyond: tile {} pixels {}", leaf,
-                                    if t.surf.is_drawable() { "resident" } else { "dormant" });
-                            }
-                            Err(TapError::Busy) => {} // superseded offer, keep the current mapping
-                            Err(e) => {
-                                say!("halcyond: tile {} storage refused {:?}", leaf, e);
-                                status.notify("Tab display unavailable; switch away and back to retry", true);
-                            }
-                        },
-                        TEV_CONFIGURE => match t.surf.handle_configure(&e) {
-                            Ok(_) => {
-                                t.fit_to_surface(geom, &mut wire_out);
-                                t.dirty = true;
-                                // A reconfigure cuts a synchronized frame's
-                                // hold short (HALCYON 14.3): the slots are new
-                                // or suspect, and the program redraws anyway.
-                                t.tile.hold.cut();
-                                // A relayout may have added or removed leaves.
-                                relayout = true;
-                            }
-                            Err(TapError::Busy) => {}
-                            Err(_) => reap.push(leaf),
-                        },
-                        // A dead tile's keys drop (its ut is gone); a live
-                        // tile only ever sees KEY when focused (compositor
-                        // routing), so this is the focus-routed input path.
-                        TEV_KEY if t.exit.is_none() && t.surf.is_ready() => {
-                            // H-4d: on the VT's normal screen, Esc enters the
-                            // transcript's Normal mode and Normal keeps every
-                            // key (the Helix-modal boundary, HALCYON.md 4); a
-                            // full-screen app (the alt screen) owns Esc, until
-                            // the normal screen's repaint is on the grid.
-                            let modal = t.tile.modal_key(t.mode == Mode::Normal, e.rune, e.value);
-                            if modal {
-                                if let Some(req) = t.normal_input(&e, &rules, &sheet, &mut gs) {
-                                    menu_req = Some((leaf, req));
-                                }
-                            } else if let Some(kev) = map_key(e.code, e.rune, e.mods, e.value) {
-                                wire_out.clear();
-                                encode_input(&Input::Key(kev), &mut wire_out);
-                                let taken = t.queue_key(&wire_out);
-                                #[cfg(feature = "test-mode")]
-                                if taken {
-                                    let now = libthyla_rs::time::monotonic_ns();
-                                    let stamped = t.lat_key_ns == 0;
-                                    if stamped {
-                                        t.lat_key_ns = now;
-                                        t.lat_echoed = false;
-                                    }
-                                    t.lat_took = true;
-                                    lat.key(now, stamped);
-                                } else {
-                                    lat.dropped();
-                                }
-                                #[cfg(not(feature = "test-mode"))]
-                                let _ = taken;
-                            }
-                        }
-                        TEV_PTR_MOVE => {
-                            t.ptr = (
-                                (e.value >> 16) as u16 as i32,
-                                (e.value & 0xffff) as u16 as i32,
-                            );
-                        }
-                        // H-4d click-a-path (HALCYON.md 5/6): a left press on
-                        // an obj run's glyphs opens its verb menu at the
-                        // pointer (the compositor focused the tile on the
-                        // press; the menu grabs input while placed).
-                        TEV_PTR_BTN if t.exit.is_none() && t.surf.is_ready() => {
-                            if e.code == BTN_LEFT && e.value == 1 {
-                                let req = t.click(&rules, &sheet, &mut gs);
-                                // The receiver's witness (the compositor says
-                                // nothing for a press it delivers to content).
-                                #[cfg(feature = "test-mode")]
-                                say!(
-                                    "halcyond: tile {} click -> {}",
-                                    leaf,
-                                    if req.is_some() { "menu" } else { "no run" }
-                                );
-                                if let Some(req) = req {
-                                    menu_req = Some((leaf, req));
-                                }
-                            }
-                        }
-                        // A focus move may follow a split of an EMPTY leaf
-                        // (nothing hosted yet, so no CONFIGURE arrives), and
-                        // a structural change with no hosted surface in it
-                        // fans only TEV_LAYOUT to the declared conn: let the
-                        // reconcile see the new leaves now, not later.
-                        TEV_FOCUS | TEV_LAYOUT => relayout = true,
-                        _ => {}
-                    },
-                    Ok(None) => break,
-                    Err(_) => {
-                        say!("halcyond: session event stream ended (compositor gone); exiting");
+                Err(e) => {
+                    if !down.as_mut().is_some_and(|p| p.failed(now)) {
+                        say!(
+                            "halcyond: the compositor did not come back within {} s ({:?}); ending the session",
+                            tapestry::COMPOSITOR_RETURN_MS / 1000,
+                            e
+                        );
                         logout = Some(1);
                         break;
+                    }
+                }
+            }
+        }
+
+        // Whether the caret blinks this pass: the wait below folds its step,
+        // and nothing blinks while the compositor is gone.
+        let mut motion = false;
+        if down.is_none() {
+            // (0b) H-4d: the menu. A choice closes it from this side and types
+            // the expanded command into the tile it was opened over (the tag
+            // line's "executes typed text" -- the gesture is the choice); the
+            // compositor's own dismiss (Esc / click-away / a chord) arrives as a
+            // closed stream. `^E ^U` first (SA-8): ut's line editor takes them as
+            // CursorEnd + KillToStart, so a half-typed draft moves to the kill
+            // buffer instead of being run INTO. One Text record: the down-queue
+            // drops it whole or not at all, never half a command.
+            match menus.service(&sheet, &mut gs) {
+                MenuEvent::Chosen(Action::Command(cmd)) => {
+                    menus.close();
+                    say!("halcyond: menu ran: {}", cmd);
+                    if let Some(t) = menu_leaf.take().and_then(|l| tiles.get_mut(&l)) {
+                        t.leave_normal();
+                        let mut bytes: Vec<u8> = b"\x05\x15".to_vec();
+                        bytes.extend_from_slice(cmd.as_bytes());
+                        bytes.push(b'\n');
+                        wire_out.clear();
+                        encode_input(&Input::Text(bytes), &mut wire_out);
+                        t.queue_key(&wire_out);
+                    }
+                }
+                MenuEvent::Chosen(Action::Internal(act)) => {
+                    menus.close();
+                    menu_leaf = None;
+                    // HALCYON-INSTRUMENT 14.9: the tile verb menu's items are
+                    // `tile <verb> <id>`, interpreted here under the session's
+                    // own authority -- never a shell command.
+                    if let Some(n) = act.strip_prefix("workspace ") {
+                        // 14.1: the workspace list's choice, acted on under this
+                        // session's own authority -- the compositor's `workspace`
+                        // verb on the layout file (W-2b). This used to only SAY
+                        // the choice, which read as working precisely because the
+                        // list it came from was itself hardcoded to one row.
+                        let _ = layout_verb(troot, &format!("workspace {}", n.trim()));
+                        continue;
+                    }
+                    match tile_verb(&act) {
+                        Some(("close", id)) => tile_actions.push(ChromeAction::Close {
+                            id,
+                            count: tile_count(troot, id),
+                        }),
+                        Some(("restart", id)) => restart_req = Some(id),
+                        Some((verb, id)) => {
+                            say!("halcyond: tile {} {} is not available yet", verb, id)
+                        }
+                        None => say!("halcyond: internal action {} ignored (session)", act),
+                    }
+                }
+                MenuEvent::ThemeChosen(id) => {
+                    // HALCYON-INSTRUMENT 9.4 (I-7): the live theme transaction.
+                    menus.close();
+                    menu_leaf = None;
+                    match gallery_bundle(&id, sheet.bundle().profile) {
+                        Some((newb, name)) if push_theme(&ring, &newb) => {
+                            let old_term = sheet.theme.terminal;
+                            // The push was ACCEPTED by the compositor (9.4 (b)):
+                            // only now does the seat move, so the chrome and the
+                            // panes can never disagree. A refused push (the arm
+                            // below) keeps the previous bundle whole.
+                            // Rebuild the render brain at the new theme (a new
+                            // generation: every cached layout re-lays in the new
+                            // colours); the geometry does not move.
+                            let gen = sheet.gen + 1;
+                            sheet = sheet_for(&newb, sheet.scale, sheet.display_w);
+                            sheet.gen = gen;
+                            gs.set_smooth(sheet.smooth_mem);
+                            gs.set_kerning(sheet.kerning);
+                            let new_term = sheet.theme.terminal;
+                            // Re-theme every tile's retained history in place and
+                            // tell its pts host the new palette (its own re-emit
+                            // overwrites the live grid).
+                            for t in tiles.values_mut() {
+                                t.tile.set_palette(old_term, new_term);
+                                wire_out.clear();
+                                encode_input(&Input::Palette(new_term), &mut wire_out);
+                                t.queue_palette(&wire_out);
+                                t.dirty = true;
+                            }
+                            // Re-publish /env for FUTURE spawns (a running
+                            // program is not reached -- 9.4 / 13).
+                            let palette = env_palette(&newb);
+                            let _ = File::create(HALCYON_PALETTE_ENV_PATH)
+                                .and_then(|mut f| f.write_all(palette.as_bytes()));
+                            chrome.invalidate();
+                            status.invalidate();
+                            rail.invalidate();
+                            chrome_dirty = true;
+                            current_theme_id = id.clone();
+                            theme_name = if name.is_empty() { String::from("built-in") } else { name };
+                            say!("halcyond: theme {} applied", id);
+                            // Only the session seat persists the pick (9.4).
+                            if write_user_pick(home.as_deref(), &id) {
+                                say!("halcyond: theme {} written", id);
+                                status.notify(&format!("THEME \u{b7} {}", theme_name.to_uppercase()), false);
+                            } else {
+                                say!("halcyond: theme {} not written (no home or write failed)", id);
+                                status.notify(&format!("THEME \u{b7} {} (NOT SAVED)", theme_name.to_uppercase()), true);
+                            }
+                        }
+                        Some(_) => {
+                            // gallery_bundle succeeded but the compositor refused
+                            // the push (E_PERM final, or the busy cadence spent):
+                            // the previous bundle, check and colours stand (9.4 (b)).
+                            say!("halcyond: theme {} refused by the compositor -- keeping the current", id);
+                            status.notify("THEME REFUSED", true);
+                        }
+                        None => {
+                            say!("halcyond: theme {} refused (no gallery file)", id);
+                            status.notify("THEME REFUSED", true);
+                        }
+                    }
+                }
+                MenuEvent::Dialog(tag) => {
+                    menus.close();
+                    menu_leaf = None;
+                    match tag.as_str() {
+                        "reset" => {
+                            let plan = read_file(troot, "layout").map(|l| reset_plan(&l)).unwrap_or_default();
+                            say!("halcyond: reset: {} verb(s)", plan.len());
+                            let planned = plan.len();
+                            let mut landed = 0usize;
+                            let mut budget = chromeset::VerbBudget::pass();
+                            for (id, verb) in plan {
+                                let (word, args) = verb.split_once(' ').unwrap_or((verb.as_str(), ""));
+                                let cmd = if args.is_empty() {
+                                    format!("{} {}", word, id)
+                                } else {
+                                    format!("{} {} {}", word, id, args)
+                                };
+                                if layout_verb_in(troot, &cmd, &mut budget) {
+                                    relayout = true;
+                                    landed += 1;
+                                }
+                            }
+                            if planned == 0 || landed == planned {
+                                status.notify("LAYOUT RESET", false);
+                            } else if landed > 0 {
+                                status.notify("LAYOUT RESET (PARTIAL)", true);
+                            } else {
+                                status.notify("RESET REFUSED", true);
+                            }
+                        }
+                        "close" => {
+                            if let Some((id, _, protected)) = pending_close.take() {
+                                // Re-derive the count at resolution, not the snapshot
+                                // taken when the dialog opened: the final-tile
+                                // protection must hold against the CURRENT tree.
+                                // Super+Q carries no such protection (6.5): it is
+                                // the structural act, and the only reading under
+                                // which a pane holding a RETAINED tile can be
+                                // removed at all.
+                                if protected && tile_count(troot, id) <= 1 {
+                                    status.notify("FINAL TILE IS PROTECTED", true);
+                                } else {
+                                    layout_verb(troot, &format!("close {}", id));
+                                    relayout = true;
+                                }
+                            }
+                        }
+                        _ => {
+                            // Cancel (or an unknown tag): nothing.
+                            pending_close = None;
+                        }
+                    }
+                }
+                MenuEvent::HelpClosed => {
+                    // The reference's own x (or Enter / Space): this side
+                    // dismisses, and the tile it covered repaints.
+                    menus.close();
+                    say!("halcyond: help closed");
+                    if let Some(t) = menu_leaf.take().and_then(|l| tiles.get_mut(&l)) {
+                        t.dirty = true;
+                    }
+                }
+                MenuEvent::Closed => {
+                    // A dismissed dialog is a Cancel; drop any pending close.
+                    pending_close = None;
+                    if let Some(t) = menu_leaf.take().and_then(|l| tiles.get_mut(&l)) {
+                        t.dirty = true;
+                    }
+                }
+                MenuEvent::None => {}
+            }
+
+            // (0e) HALCYON-INSTRUMENT section 10's caret: `steps(2, start)` over
+            // 1100 ms with opacity 0 at 55 %. Resolved ONCE per pass from the
+            // monotonic clock -- the phase is free-running, as a CSS animation
+            // with no restart trigger is, so no caret carries an origin -- and
+            // PUSHED into the tiles, because a tick that marks nothing paints
+            // nothing: `render_if_dirty` returns early unless the tile is dirty,
+            // and the poll wake below would otherwise be a wake for no reason.
+            //
+            // `inst_profile`, not the sheet's, is the profile word here on
+            // purpose: it is what decides whether a dead child's tile is RETAINED
+            // (the two arms below), and `paints_caret`'s 14.6 conjunct reads the
+            // `fate` that retention sets. A caret that judged itself by a
+            // different word than the retention did could suppress on a tile the
+            // session never retained.
+            let now_ns = libthyla_rs::time::monotonic_ns();
+            motion = libhalcyon::motion::admitted(motion_word.as_deref(), now_ns);
+            // Under reduced motion the caret is STATIC, which is painted, not
+            // absent (9.5) -- so the step's resting value is up, not down.
+            let caret_on = !motion || libhalcyon::motion::caret_visible(now_ns / 1_000_000);
+            for t in tiles.values_mut() {
+                if t.tile.set_caret_on(caret_on, inst_profile) {
+                    t.dirty = true;
+                    if !caret_announced {
+                        caret_announced = true;
+                        say!(
+                            "halcyond: session caret blink live (leaf {} -> {})",
+                            t.leaf,
+                            if caret_on { "on" } else { "off" }
+                        );
+                    }
+                }
+            }
+
+            // (1) Render dirty tiles at the TOP: the root's first present precedes
+            // any wait (first-present-wins scanout; frame ticks reach only visible
+            // surfaces).
+            // A wait since the last pass may have outlasted the mappings of a
+            // compositor that died: its word is taken in before any is touched.
+            let mut gone = ring.gone();
+            for t in tiles.values_mut() {
+                if gone { break; }
+                if !t.drawable() { continue; }
+                // HALCYON 14.3: an open synchronized frame holds this tile's
+                // paint, and only this tile's; a gone child's never waits.
+                if t.dirty && t.exit.is_none() && t.tile.hold.holds(now_ns) {
+                    continue;
+                }
+                let was_dirty = t.dirty;
+                #[cfg(feature = "test-mode")]
+                let frame_start = libthyla_rs::time::monotonic_ns();
+                let painted = t.render_if_dirty(&mut cart, &mut gs, &sheet);
+                if matches!(painted, Err(TapError::Gone)) {
+                    gone = true;
+                    break;
+                }
+                let ok = painted.is_ok();
+                if !was_dirty {
+                    continue;
+                }
+                #[cfg(feature = "test-mode")]
+                if ok {
+                    let now = libthyla_rs::time::monotonic_ns();
+                    if !lat.is_open() {
+                        idle.presented();
+                    }
+                    lat.frame(frame_start, now);
+                    if t.lat_out {
+                        lat.output_presented(now);
+                        t.lat_out = false;
+                    }
+                    if t.lat_key_ns != 0 && t.lat_echoed {
+                        lat.answered(t.lat_key_ns, now);
+                        t.lat_key_ns = 0;
+                        t.lat_echoed = false;
+                    }
+                }
+                if ok {
+                    t.painted();
+                    present_fails = 0;
+                    // "session up" witnesses a SUCCESSFUL present (the post-present
+                    // marker rule), not merely the connect -- printed once, on the
+                    // first tile that presents.
+                    if !up_announced {
+                        up_announced = true;
+                        say!(
+                            "halcyond: session up {}x{} px{}",
+                            disp_w,
+                            disp_h,
+                            if declared { "" } else { " (undeclared)" }
+                        );
+                    }
+                    if up_announced && !init_spawned {
+                        init_spawned = true;
+                        init = spawn_session_init(home.as_deref());
+                    }
+                } else {
+                    present_fails += 1;
+                    if present_fails >= PRESENT_FAILS_FATAL {
+                        say!(
+                            "halcyond: {} consecutive present failures; exiting",
+                            present_fails
+                        );
+                        logout = Some(1);
                     }
                 }
             }
             if logout.is_some() {
                 break;
             }
-        }
-        if logout.is_some() {
-            break;
-        }
-        for leaf in reap {
-            if let Some(t) = tiles.remove(&leaf) {
-                closed.insert(leaf);
-                if let Some(p) = places.as_mut() {
-                    p.unregister_leaf(leaf);
-                }
-                t.teardown();
-            }
-        }
-        if tiles.is_empty() {
-            break;
-        }
-        // (2b) H-4d: summon the requested menu at display coordinates -- the
-        // tile's content origin (its pane's `geometry`) plus the surface
-        // point; the run's display rect rides the say line for the witnesses.
-        if let Some((leaf, req)) = menu_req.take() {
-            let (gx, gy) = read_file(troot, &format!("pane/{}/geometry", leaf))
-                .and_then(|s| parse_rect(&s))
-                .map(|r| (r.0 as i32, r.1 as i32))
-                .unwrap_or((0, 0));
-            let d = |v: i32, o: i32| (v + o).max(0) as u32;
-            let run_d = (
-                d(req.run.0, gx),
-                d(req.run.1, gy),
-                req.run.2.max(0) as u32,
-                req.run.3.max(0) as u32,
-            );
-            if menus.open(req.model, d(req.ax, gx), d(req.ay, gy), run_d, &sheet, &mut gs) {
-                menu_leaf = Some(leaf);
-            }
-        }
 
-        // (3) Reconcile if a relayout happened (a split added a leaf; a close
-        // removed one). New tiles come up dirty; the loop re-renders below.
-        // The compositor's TEV_LAYOUT rides whichever of our surfaces it
-        // picks -- a chrome, the bar, a menu as often as a tile, and one we
-        // may drop before polling it -- so the ring, which sees every
-        // surface's events as they arrive, says it.
-        if ring.take_layout_hint() {
-            relayout = true;
-        }
-        if relayout {
-            relayout = false;
-            reconcile(
-                &ring,
-                troot,
-                &mut tiles,
-                &mut closed,
-                &opened,
-                geom,
-                home.as_deref(),
-                &mut places,
-                sheet.theme.terminal,
-                &mut status,
-            );
+            // (2) Drain every tile's surface events (CONFIGURE/CLOSE/KEY). A KEY
+            // reaches only the focused surface (compositor-routed), so per-surface
+            // drain is inherently focus-routed (14.11.9). A CLOSE (the user closed
+            // the leaf, or a leaf collapse) marks the tile for reap.
+            let mut reap: Vec<u32> = Vec::new();
+            let mut menu_req: Option<(u32, MenuReq)> = None;
+            for (&leaf, t) in tiles.iter_mut() {
+                loop {
+                    let Some(surf) = t.surf.as_mut() else { break };
+                    match surf.poll_event() {
+                        Ok(Some(e)) => match {
+                            #[cfg(feature = "test-mode")]
+                            if !lat.is_open() {
+                                idle.event(e.kind);
+                            }
+                            e.kind
+                        } {
+                            TEV_CLOSE => reap.push(leaf),
+                            TEV_STORAGE => match surf.handle_storage(&e) {
+                                Ok(resumed) => {
+                                    if resumed {
+                                        t.sized = true;
+                                        t.fit_to_surface(geom, &mut wire_out);
+                                    }
+                                    t.dirty = true;
+                                    t.tile.hold.cut();
+                                    #[cfg(feature = "test-mode")]
+                                    say!("halcyond: tile {} pixels {}", leaf,
+                                        if t.drawable() { "resident" } else { "dormant" });
+                                }
+                                Err(TapError::Busy) => {} // superseded offer, keep the current mapping
+                                Err(TapError::Gone) => {
+                                    gone = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    say!("halcyond: tile {} storage refused {:?}", leaf, e);
+                                    status.notify("Tab display unavailable; switch away and back to retry", true);
+                                }
+                            },
+                            TEV_CONFIGURE => match surf.handle_configure(&e) {
+                                Ok(_) => {
+                                    t.sized = true;
+                                    t.fit_to_surface(geom, &mut wire_out);
+                                    t.dirty = true;
+                                    // A reconfigure cuts a synchronized frame's
+                                    // hold short (HALCYON 14.3): the slots are new
+                                    // or suspect, and the program redraws anyway.
+                                    t.tile.hold.cut();
+                                    // A relayout may have added or removed leaves.
+                                    relayout = true;
+                                }
+                                Err(TapError::Busy) => {}
+                                Err(TapError::Gone) => {
+                                    gone = true;
+                                    break;
+                                }
+                                // The tile and its program stand: only this
+                                // size's pixels could not be had.
+                                Err(e) => {
+                                    say!("halcyond: tile {} resize refused {:?}", leaf, e);
+                                    status.notify("TILE DISPLAY UNAVAILABLE", true);
+                                    relayout = true;
+                                }
+                            },
+                            // A dead tile's keys drop (its ut is gone); a live
+                            // tile only ever sees KEY when focused (compositor
+                            // routing), so this is the focus-routed input path.
+                            TEV_KEY if t.exit.is_none() && t.ready() => {
+                                // H-4d: on the VT's normal screen, Esc enters the
+                                // transcript's Normal mode and Normal keeps every
+                                // key (the Helix-modal boundary, HALCYON.md 4); a
+                                // full-screen app (the alt screen) owns Esc, until
+                                // the normal screen's repaint is on the grid.
+                                let modal = t.tile.modal_key(t.mode == Mode::Normal, e.rune, e.value);
+                                if modal {
+                                    if let Some(req) = t.normal_input(&e, &rules, &sheet, &mut gs) {
+                                        menu_req = Some((leaf, req));
+                                    }
+                                } else if let Some(kev) = map_key(e.code, e.rune, e.mods, e.value) {
+                                    wire_out.clear();
+                                    encode_input(&Input::Key(kev), &mut wire_out);
+                                    let taken = t.queue_key(&wire_out);
+                                    #[cfg(feature = "test-mode")]
+                                    if taken {
+                                        let now = libthyla_rs::time::monotonic_ns();
+                                        let stamped = t.lat_key_ns == 0;
+                                        if stamped {
+                                            t.lat_key_ns = now;
+                                            t.lat_echoed = false;
+                                        }
+                                        t.lat_took = true;
+                                        lat.key(now, stamped);
+                                    } else {
+                                        lat.dropped();
+                                    }
+                                    #[cfg(not(feature = "test-mode"))]
+                                    let _ = taken;
+                                }
+                            }
+                            TEV_PTR_MOVE => {
+                                t.ptr = (
+                                    (e.value >> 16) as u16 as i32,
+                                    (e.value & 0xffff) as u16 as i32,
+                                );
+                            }
+                            // H-4d click-a-path (HALCYON.md 5/6): a left press on
+                            // an obj run's glyphs opens its verb menu at the
+                            // pointer (the compositor focused the tile on the
+                            // press; the menu grabs input while placed).
+                            TEV_PTR_BTN if t.exit.is_none() && t.ready() => {
+                                if e.code == BTN_LEFT && e.value == 1 {
+                                    let req = t.click(&rules, &sheet, &mut gs);
+                                    // The receiver's witness (the compositor says
+                                    // nothing for a press it delivers to content).
+                                    #[cfg(feature = "test-mode")]
+                                    say!(
+                                        "halcyond: tile {} click -> {}",
+                                        leaf,
+                                        if req.is_some() { "menu" } else { "no run" }
+                                    );
+                                    if let Some(req) = req {
+                                        menu_req = Some((leaf, req));
+                                    }
+                                }
+                            }
+                            // A focus move may follow a split of an EMPTY leaf
+                            // (nothing hosted yet, so no CONFIGURE arrives), and
+                            // a structural change with no hosted surface in it
+                            // fans only TEV_LAYOUT to the declared conn: let the
+                            // reconcile see the new leaves now, not later.
+                            TEV_FOCUS | TEV_LAYOUT => relayout = true,
+                            _ => {}
+                        },
+                        Ok(None) => break,
+                        Err(TapError::Gone) => {
+                            gone = true;
+                            break;
+                        }
+                        Err(e) => {
+                            say!("halcyond: session event stream ended ({:?}); exiting", e);
+                            logout = Some(1);
+                            break;
+                        }
+                    }
+                }
+                if logout.is_some() {
+                    break;
+                }
+            }
+            if logout.is_some() {
+                break;
+            }
+            if gone {
+                down = Some(session_gone(
+                    &ring, &mut tiles, &mut places, &mut chrome, &mut menus, &mut status, &mut rail,
+                ));
+                rebinds.clear();
+                menu_leaf = None;
+                pending_close = None;
+                restart_req = None;
+                tile_actions.clear();
+            }
+            for leaf in reap {
+                if let Some(t) = tiles.remove(&leaf) {
+                    closed.insert(leaf);
+                    if let Some(p) = places.as_mut() {
+                        p.unregister_leaf(leaf);
+                    }
+                    dying.push(t.hang_up(libthyla_rs::time::monotonic_ns()));
+                }
+            }
             if tiles.is_empty() {
                 break;
             }
-            // HALCYON-SCALE 6: the display + the scale, re-read where the
-            // layout is re-read; a change rebuilds the render brain
-            // (`rescale`) and drops what was sized beside it: a menu at the
-            // old scale, the strips and the bar (the compositor re-carved
-            // them; their CONFIGUREs deliver the new sizes).
-            if let Some(di) = ring.display_info() {
-                if (di.w, di.h) != (display.w, display.h) {
-                    display.w = di.w;
-                    display.h = di.h;
-                    gs.set_display(di.w, di.h);
-                }
-                if di.scale != sheet.scale && !scale::is_valid_pct(di.scale) {
-                    if scale_refused != Some(di.scale) {
-                        say!("halcyond: display scale {} refused (not in the table); keeping {}", di.scale, sheet.scale);
-                        scale_refused = Some(di.scale);
-                    }
-                } else if di.scale != sheet.scale {
-                    rescale(di.scale, di.w, &mut sheet, &mut gs, &mut geom, &mut tiles, &mut wire_out);
-                    display.scale = di.scale;
-                    scale_refused = None;
-                    menus.close();
-                    menu_leaf = None;
-                    chrome.invalidate();
-                    status.invalidate();
-                    rail.invalidate();
-                } else if di.w != sheet.display_w {
-                    // HALCYON-INSTRUMENT 7.5: the document's paddings and
-                    // H1 follow the DISPLAY width, so a resize at the same
-                    // scale rebuilds the sheet (a new generation) and every
-                    // tile re-lays.
-                    let gen = sheet.gen + 1;
-                    sheet = sheet_for(&sheet.bundle(), sheet.scale, di.w);
-                    sheet.gen = gen;
-                    // The source follows the sheet in force at EVERY rebuild
-                    // (r2 B-F7), not only the scale's.
-                    gs.set_smooth(sheet.smooth_mem);
-                    gs.set_kerning(sheet.kerning);
-                    for t in tiles.values_mut() {
-                        t.tile.invalidate_heights();
-                        t.dirty = true;
+            if gone {
+                continue;
+            }
+            // (2a) After a re-attach: the next terminal to bind afresh, and the
+            // tiles no pane took, offered again.
+            while let Some(step) = rebinds.step(libthyla_rs::time::monotonic_ns()) {
+                match step {
+                    Step::Ask(leaf) => match tiles.get_mut(&leaf).filter(|t| t.exit.is_none()) {
+                        Some(t) => t.queue_rebind(),
+                        None => rebinds.settled(leaf),
+                    },
+                    Step::GaveUp(leaf) => {
+                        say!("halcyond: terminal {} did not bind afresh; no clipboard or modal state there", leaf);
                     }
                 }
             }
-            hints = hints_from_chords(&read_file(troot, "chords").unwrap_or_default());
-            // A relayout re-arms the status bar's mint retry (the console
-            // path's H-3d F5 cadence): the compositor retires a bar of the
-            // old height on a scale change, and the re-mint at the new one
-            // must not wait on a further relayout if its first try raced.
-            status.rearm();
-            chrome_dirty = true;
-        }
+            if tiles.keys().any(|&k| relayout::is_waiting(k)) {
+                let now = libthyla_rs::time::monotonic_ns();
+                if now >= waiting_due {
+                    waiting_due = now + WAITING_RETRY_NS;
+                    match place_waiting(&ring, &mut tiles, &mut places, &mut rebinds) {
+                        Ok(any) => relayout |= any,
+                        Err(_) => continue, // the next pass takes the death in
+                    }
+                }
+            }
+            // (2b) H-4d: summon the requested menu at display coordinates -- the
+            // tile's content origin (its pane's `geometry`) plus the surface
+            // point; the run's display rect rides the say line for the witnesses.
+            if let Some((leaf, req)) = menu_req.take() {
+                let (gx, gy) = read_file(troot, &format!("pane/{}/geometry", leaf))
+                    .and_then(|s| parse_rect(&s))
+                    .map(|r| (r.0 as i32, r.1 as i32))
+                    .unwrap_or((0, 0));
+                let d = |v: i32, o: i32| (v + o).max(0) as u32;
+                let run_d = (
+                    d(req.run.0, gx),
+                    d(req.run.1, gy),
+                    req.run.2.max(0) as u32,
+                    req.run.3.max(0) as u32,
+                );
+                if menus.open(req.model, d(req.ax, gx), d(req.ay, gy), run_d, &sheet, &mut gs) {
+                    menu_leaf = Some(leaf);
+                }
+            }
 
-        // (3b) H-3b/H-3d: the chrome. Only once a tile is up (first-present-wins:
-        // chrome never precedes content), then per pass -- the pumps are cheap
-        // idle (CONFIGURE coalesces, FRAME never queues) and refresh repaints
-        // only on a change. A chrome CONFIGURE (a relayout or a focus move)
-        // requests a reconcile; own_surface = u32::MAX matches no leaf, so
-        // reconcile skips the console self-naming (the session's leaves are
-        // described by their tiles: the program as the name, the working
-        // directory as the trail) while still minting + keying every tag bar
-        // and reading the focused leaf. The status bar draws the focused
-        // tile's name/condition + its cwd + running-or-last command + last
-        // exit (its transcript).
-        if up_announced {
-            // The tile-status feed (H-3b-4 on the session path): a tile's
-            // transcript latches its shell's exit mark; the compositor
-            // records it as the tile's status -- the live key, the hairline
-            // and the bar's condition all read that ONE record. On the
-            // ring's conn: the conn hosting the tile is what the gate
-            // admits. Display-only: a refusal drops this exit (said once)
-            // and the next exit mark retries.
-            for (&leaf, t) in tiles.iter_mut() {
-                if let Some(code) = t.tile.scrollback.take_exit() {
-                    let st = if code == 0 { "ok" } else { "err" };
-                    match ring.global_ctl(&format!("tag {} status {}", leaf, st)) {
-                        Ok(()) => chrome_dirty = true,
-                        Err(e) => {
-                            if !status_refusal_said {
-                                status_refusal_said = true;
-                                say!(
-                                    "halcyond: tag status refused {:?}; the live-tile key lags until the next exit",
-                                    e
-                                );
-                            }
+            // (3) Reconcile if a relayout happened (a split added a leaf; a close
+            // removed one). New tiles come up dirty; the loop re-renders below.
+            // The compositor's TEV_LAYOUT rides whichever of our surfaces it
+            // picks -- a chrome, the bar, a menu as often as a tile, and one we
+            // may drop before polling it -- so the ring, which sees every
+            // surface's events as they arrive, says it.
+            if ring.take_layout_hint() {
+                relayout = true;
+            }
+            if relayout {
+                relayout = false;
+                if let Some(text) = reconcile(
+                    &ring,
+                    troot,
+                    &mut tiles,
+                    &mut closed,
+                    &opened,
+                    geom,
+                    home.as_deref(),
+                    &mut places,
+                    sheet.theme.terminal,
+                    &mut status,
+                    &mut dying,
+                ) {
+                    copies.note(&text);
+                }
+                if tiles.is_empty() {
+                    break;
+                }
+                // HALCYON-SCALE 6: the display + the scale, re-read where the
+                // layout is re-read; a change rebuilds the render brain
+                // (`rescale`) and drops what was sized beside it: a menu at the
+                // old scale, the strips and the bar (the compositor re-carved
+                // them; their CONFIGUREs deliver the new sizes).
+                if let Some(di) = ring.display_info() {
+                    if (di.w, di.h) != (display.w, display.h) {
+                        display.w = di.w;
+                        display.h = di.h;
+                        gs.set_display(di.w, di.h);
+                    }
+                    if di.scale != sheet.scale && !scale::is_valid_pct(di.scale) {
+                        if scale_refused != Some(di.scale) {
+                            say!("halcyond: display scale {} refused (not in the table); keeping {}", di.scale, sheet.scale);
+                            scale_refused = Some(di.scale);
+                        }
+                    } else if di.scale != sheet.scale {
+                        rescale(di.scale, di.w, &mut sheet, &mut gs, &mut geom, &mut tiles, &mut wire_out);
+                        display.scale = di.scale;
+                        scale_refused = None;
+                        menus.close();
+                        menu_leaf = None;
+                        chrome.invalidate();
+                        status.invalidate();
+                        rail.invalidate();
+                    } else if di.w != sheet.display_w {
+                        // HALCYON-INSTRUMENT 7.5: the document's paddings and
+                        // H1 follow the DISPLAY width, so a resize at the same
+                        // scale rebuilds the sheet (a new generation) and every
+                        // tile re-lays.
+                        let gen = sheet.gen + 1;
+                        sheet = sheet_for(&sheet.bundle(), sheet.scale, di.w);
+                        sheet.gen = gen;
+                        // The source follows the sheet in force at EVERY rebuild
+                        // (r2 B-F7), not only the scale's.
+                        gs.set_smooth(sheet.smooth_mem);
+                        gs.set_kerning(sheet.kerning);
+                        for t in tiles.values_mut() {
+                            t.tile.invalidate_heights();
+                            t.dirty = true;
                         }
                     }
                 }
-                // A `cd` moves the strip's trail with no relayout behind it.
-                if t.tile.scrollback.cwd() != t.trail_painted {
-                    chrome_dirty = true;
-                }
-            }
-            if chrome.pump(&sheet, &mut gs) {
+                hints = hints_from_chords(&read_file(troot, "chords").unwrap_or_default());
+                // A relayout re-arms the status bar's mint retry (the console
+                // path's H-3d F5 cadence): the compositor retires a bar of the
+                // old height on a scale change, and the re-mint at the new one
+                // must not wait on a further relayout if its first try raced.
+                status.rearm();
                 chrome_dirty = true;
             }
-            // HALCYON-INSTRUMENT 9.1 / 6.5 / 14.9 / 14.6: the header
-            // actions the pump collected, each a pane verb under THIS
-            // session's authority (the compositor judges every write; a
-            // refused one is a no-op here). Focus expands the tile (the
-            // container's `active` follows focus); `x` closes it through
-            // the tile's existing lifecycle unless it is its stack's final
-            // tile, which is protected (the status notice says so);
-            // a secondary press summons the tile menu; the placard's
-            // action re-admits a closed empty leaf to the spawn plan.
-            tile_actions.extend(chrome.take_actions());
-            for a in core::mem::take(&mut tile_actions) {
-                match a {
-                    ChromeAction::Focus(id) => {
-                        layout_verb(troot, &format!("focus {}", id));
-                        relayout = true;
-                    }
-                    ChromeAction::Close { id, count } => {
-                        if count <= 1 {
-                            say!("halcyond: final tile is protected (pane {})", id);
-                            status.notify("FINAL TILE IS PROTECTED", true);
-                        } else if tiles.get(&id).is_some_and(|t| t.tile.scrollback.running()) {
-                            // HALCYON-INSTRUMENT 14.5 (I-7): a tile whose last
-                            // command is RUNNING asks before closing; the
-                            // close runs on the dialog's `close` tag.
-                            let t = tiles.get(&id).unwrap();
-                            let name = if t.tile.title.trim().is_empty() {
-                                t.program.clone()
-                            } else {
-                                String::from(t.tile.title.trim())
-                            };
-                            let cmd = halcyond::rail::sanitise_cmd(t.tile.scrollback.last_command().unwrap_or(""));
-                            pending_close = Some((id, count, true));
-                            if !menus.open_dialog(halcyond::dialog::Dialog::close_running(&name, &cmd), &sheet, &mut gs) {
-                                // The confirmation surface could not be minted
-                                // (surfaces scarce): refuse rather than close a
-                                // RUNNING tile unasked (14.5 (i)); the user can
-                                // retry once a surface frees.
-                                pending_close = None;
-                                status.notify("CANNOT CONFIRM CLOSE -- TRY AGAIN", true);
-                            }
-                        } else {
-                            layout_verb(troot, &format!("close {}", id));
-                            relayout = true;
-                        }
-                    }
-                    ChromeAction::Menu { id, count, x, y } => {
-                        let (name, retained) = tiles
-                            .get(&id)
-                            .map(|t| (t.program.clone(), t.fate != Fate::Live))
-                            .unwrap_or_default();
-                        if menus.open(tile_menu(id, &name, count, retained), x, y, (x, y, 0, 0), &sheet, &mut gs) {
-                            menu_leaf = None;
-                        }
-                    }
-                    ChromeAction::OpenShell(id) => {
-                        closed.remove(&id);
-                        opened.insert(id);
-                        relayout = true;
-                    }
-                }
-            }
-            if let Some(leaf) = restart_req.take() {
-                // 14.6 Restart: a distinct NEW process in the same leaf --
-                // the surface (and so the leaf's place, weight and frame)
-                // survives; the transcript starts fresh.
-                if let Some(old) = tiles.remove(&leaf) {
-                    if old.fate == Fate::Live {
-                        say!("halcyond: tile {} is live; restart refused", leaf);
-                        tiles.insert(leaf, old);
-                    } else {
-                        let (surf, argv) = old.into_parts();
-                        let budget = SESSION_SCROLLBACK_BUDGET / tiles.len().max(1);
-                        // Restart revokes the previous program's routing token.
-                        if let Some(p) = places.as_mut() { p.unregister_leaf(leaf); }
-                        let place_addr = pane_channel(&mut places, leaf);
-                        match SessionTile::spawn(leaf, surf, geom, &argv, budget, place_addr.as_deref(), sheet.theme.terminal) {
-                            Some(t) => {
-                                say!("halcyond: tile {} restarted", leaf);
-                                tiles.insert(leaf, t);
-                            }
-                            None => {
-                                // The surface went with the failed spawn (its
-                                // drop destroys it): the leaf closes.
-                                say!("halcyond: tile {} restart failed -- closing", leaf);
-                                if let Some(p) = places.as_mut() { p.unregister_leaf(leaf); }
-                                closed.insert(leaf);
+
+            // (3b) H-3b/H-3d: the chrome. Only once a tile is up (first-present-wins:
+            // chrome never precedes content), then per pass -- the pumps are cheap
+            // idle (CONFIGURE coalesces, FRAME never queues) and refresh repaints
+            // only on a change. A chrome CONFIGURE (a relayout or a focus move)
+            // requests a reconcile; own_surface = u32::MAX matches no leaf, so
+            // reconcile skips the console self-naming (the session's leaves are
+            // described by their tiles: the program as the name, the working
+            // directory as the trail) while still minting + keying every tag bar
+            // and reading the focused leaf. The status bar draws the focused
+            // tile's name/condition + its cwd + running-or-last command + last
+            // exit (its transcript).
+            if up_announced {
+                // The tile-status feed (H-3b-4 on the session path): a tile's
+                // transcript latches its shell's exit mark; the compositor
+                // records it as the tile's status -- the live key, the hairline
+                // and the bar's condition all read that ONE record. On the
+                // ring's conn: the conn hosting the tile is what the gate
+                // admits. Display-only: a refusal drops this exit (said once)
+                // and the next exit mark retries.
+                for (&leaf, t) in tiles.iter_mut().filter(|(_, t)| t.surf.is_some()) {
+                    if let Some(code) = t.tile.scrollback.take_exit() {
+                        let st = if code == 0 { "ok" } else { "err" };
+                        match ring.global_ctl(&format!("tag {} status {}", leaf, st)) {
+                            Ok(()) => chrome_dirty = true,
+                            Err(e) => {
+                                if !status_refusal_said {
+                                    status_refusal_said = true;
+                                    say!(
+                                        "halcyond: tag status refused {:?}; the live-tile key lags until the next exit",
+                                        e
+                                    );
+                                }
                             }
                         }
+                    }
+                    // A `cd` moves the strip's trail with no relayout behind it.
+                    if t.tile.scrollback.cwd() != t.trail_painted {
                         chrome_dirty = true;
                     }
                 }
-            }
-            if chrome_dirty {
-                chrome_dirty = false;
-                // The name: what the tile's program calls itself -- ut's
-                // `mark k=prog` at every prompt (BEACON.md 12.12), or a
-                // foreign program's OSC 0/2 title, latest wins -- else the
-                // command line's program (a tile whose program has not
-                // spoken yet, or never does). The fate and the command
-                // facts ride along for the Instrument header's metadata.
-                let describe = |leaf: u32| {
-                    tiles.get(&leaf).map(|t| {
-                        let title = t.tile.title.trim();
-                        Described {
-                            name: if title.is_empty() {
-                                t.program.clone()
-                            } else {
-                                String::from(title)
-                            },
-                            trail: abbrev_home(t.tile.scrollback.cwd(), home.as_deref()),
-                            fate: t.fate,
-                            running: t.tile.scrollback.running(),
-                            last_exit: t.tile.scrollback.last_exit_code(),
-                            dirty: false,
-                        }
-                    })
-                };
-                chrome.reconcile(troot, u32::MAX, &sheet, &mut gs, &describe, true);
-                for t in tiles.values_mut() {
-                    t.trail_painted = String::from(t.tile.scrollback.cwd());
+                if chrome.pump(&sheet, &mut gs) {
+                    chrome_dirty = true;
                 }
-            }
-            // Unconditionally, like the console path (TY-6 F8): free while
-            // the bar is up, and a session whose first mint raced the
-            // console's retire must not then wait on a relayout it may
-            // never be fanned.
-            status.rearm();
-            status.ensure(&sheet);
-            status.pump();
-            let focused_leaf = chrome.focused().map(|(id, _, _)| *id);
-            let (cwd, cmd, exit_code) = focused_leaf
-                .and_then(|l| tiles.get(&l))
-                .map(|t| {
-                    (
-                        t.tile.scrollback.cwd(),
-                        t.tile.scrollback.last_command(),
-                        t.tile.scrollback.last_exit_code(),
-                    )
-                })
-                .unwrap_or(("", None, None));
-            // The context's directory folds home to `~` like the trail (the
-            // mockups' `transcript · ~/thylacine · ut ~`).
-            let cwd = abbrev_home(cwd, home.as_deref());
-            let notice = status.notice();
-            let running = focused_leaf
-                .and_then(|l| tiles.get(&l))
-                .map_or(false, |t| t.tile.scrollback.running());
-            let mut sm = statusset::model_from(
-                chrome.focused(),
-                focused_leaf,
-                &cwd,
-                cmd,
-                exit_code,
-                notice,
-                running,
-                chrome.pane_count(),
-                chrome.workspaces(),
-                hints.clone(),
-            );
-            sm.mode = focused_leaf.and_then(|leaf| tiles.get(&leaf))
-                .map(|t| halcyond::modeview::DisplayMode::transcript(
-                    t.mode == Mode::Normal,
-                    t.sel.as_ref().map_or(false, |s| s.anchor.is_some()),
-                )).unwrap_or_default();
-            status.refresh(&sm, &sheet, &mut gs);
-            // HALCYON-INSTRUMENT 8.1: the top rail -- the focused tile's
-            // directory and name, the theme in force, the minute; its
-            // buttons act under THIS session's authority (the layout
-            // file), the picker and the help say what they are not yet.
-            rail.rearm();
-            rail.ensure(&sheet);
-            let _ = rail.pump(&sheet, &mut gs);
-            let title = focused_leaf
-                .and_then(|l| tiles.get(&l))
-                .map(|t| {
-                    let title = t.tile.title.trim();
-                    if title.is_empty() {
-                        t.program.clone()
-                    } else {
-                        String::from(title)
-                    }
-                })
-                .or_else(|| chrome.focused().map(|f| f.1.clone()))
-                .unwrap_or_default();
-            let (hour, minute) = statusset::clock_hm();
-            // Round 1 F6: the rail's chips and the workspace list were BOTH
-            // pinned to a single workspace -- `RailModel::empty()` sets
-            // `workspaces: 1` and the list opened with `workspace_menu(1, 0)`
-            // -- so neither could ever show a second workspace, and the
-            // session gate's leg (the menu opens, Esc dismisses) passed
-            // either way. The real pair already existed on the ChromeSet,
-            // feeding the bar; it simply never reached here. The header's
-            // `active` is ONE-based, `RailModel.active` zero-based.
-            let (ws_list, ws_active) = chrome
-                .workspaces()
-                .unwrap_or_else(|| (alloc::vec![1], 1));
-            // S4: the model paints from POSITIONS and labels from NUMBERS, so
-            // the active number is resolved to its position here -- the same
-            // resolution `statusset::model_from` does for the bar.
-            let ws_pos = ws_list.iter().position(|&n| n == ws_active).unwrap_or(0) as u8;
-            let rm = RailModel {
-                cwd: cwd.clone(),
-                title,
-                theme: theme_name.clone(),
-                hour,
-                minute,
-                workspaces: ws_list.clone(),
-                active: ws_pos,
-                ..RailModel::empty()
-            };
-            rail.refresh(&rm, &sheet, &mut gs);
-            for a in rail.take_actions() {
-                match a {
-                    railset::RailAction::SplitH | railset::RailAction::SplitV => {
-                        let dir = if a == railset::RailAction::SplitH { "h" } else { "v" };
-                        if let Some(id) = focused_leaf {
-                            if layout_verb(troot, &format!("split {} {}", id, dir)) {
-                                relayout = true;
+                // HALCYON-INSTRUMENT 9.1 / 6.5 / 14.9 / 14.6: the header
+                // actions the pump collected, each a pane verb under THIS
+                // session's authority (the compositor judges every write; a
+                // refused one is a no-op here). Focus expands the tile (the
+                // container's `active` follows focus); `x` closes it through
+                // the tile's existing lifecycle unless it is its stack's final
+                // tile, which is protected (the status notice says so);
+                // a secondary press summons the tile menu; the placard's
+                // action re-admits a closed empty leaf to the spawn plan.
+                tile_actions.extend(chrome.take_actions());
+                for a in core::mem::take(&mut tile_actions) {
+                    match a {
+                        ChromeAction::Focus(id) => {
+                            layout_verb(troot, &format!("focus {}", id));
+                            relayout = true;
+                        }
+                        ChromeAction::Close { id, count } => {
+                            if count <= 1 {
+                                say!("halcyond: final tile is protected (pane {})", id);
+                                status.notify("FINAL TILE IS PROTECTED", true);
+                            } else if tiles.get(&id).is_some_and(|t| t.tile.scrollback.running()) {
+                                // HALCYON-INSTRUMENT 14.5 (I-7): a tile whose last
+                                // command is RUNNING asks before closing; the
+                                // close runs on the dialog's `close` tag.
+                                let t = tiles.get(&id).unwrap();
+                                let name = if t.tile.title.trim().is_empty() {
+                                    t.program.clone()
+                                } else {
+                                    String::from(t.tile.title.trim())
+                                };
+                                let cmd = halcyond::rail::sanitise_cmd(t.tile.scrollback.last_command().unwrap_or(""));
+                                pending_close = Some((id, count, true));
+                                if !menus.open_dialog(halcyond::dialog::Dialog::close_running(&name, &cmd), &sheet, &mut gs) {
+                                    // The confirmation surface could not be minted
+                                    // (surfaces scarce): refuse rather than close a
+                                    // RUNNING tile unasked (14.5 (i)); the user can
+                                    // retry once a surface frees.
+                                    pending_close = None;
+                                    status.notify("CANNOT CONFIRM CLOSE -- TRY AGAIN", true);
+                                }
                             } else {
-                                say!("halcyond: split {} on pane {} refused", dir, id);
-                                status.notify("SPLIT REFUSED", true);
+                                layout_verb(troot, &format!("close {}", id));
+                                relayout = true;
                             }
                         }
-                    }
-                    railset::RailAction::Reset => {
-                        // HALCYON-INSTRUMENT 9.5 / 14.5 (I-7): RESET asks
-                        // first now -- the plan runs on the dialog's `reset`
-                        // tag (the menu-service Dialog arm), never here.
-                        if !menus.open_dialog(halcyond::dialog::Dialog::reset(), &sheet, &mut gs) {
-                            status.notify("RESET REFUSED", true);
-                        }
-                    }
-                    railset::RailAction::Theme { x, y } => {
-                        // HALCYON-INSTRUMENT 9.4 (I-7): open the picker at the
-                        // control's anchor, focused on the current theme.
-                        let gallery = read_gallery();
-                        if gallery.is_empty() {
-                            say!("halcyond: no gallery themes to pick");
-                            status.notify("NO THEMES", true);
-                        } else {
-                            let picker = halcyond::picker::Picker::build(gallery, &current_theme_id);
-                            if menus.open_picker(picker, x, y, &sheet, &mut gs) {
+                        ChromeAction::Menu { id, count, x, y } => {
+                            let (name, retained) = tiles
+                                .get(&id)
+                                .map(|t| (t.program.clone(), t.fate != Fate::Live))
+                                .unwrap_or_default();
+                            if menus.open(tile_menu(id, &name, count, retained), x, y, (x, y, 0, 0), &sheet, &mut gs) {
                                 menu_leaf = None;
                             }
                         }
-                    }
-                    railset::RailAction::Help => {
-                        // HALCYON-INSTRUMENT 9.5 (I-7b): the keyboard
-                        // reference. Its rows are read from the compositor's
-                        // `chords` file at every open, so they name the
-                        // bindings in force -- never a literal, and a rebind
-                        // is a rebind of the reference.
-                        let text = read_file(troot, "chords").unwrap_or_default();
-                        let h = halcyond::help::Help::from_chords(&text);
-                        if h.rows.is_empty() {
-                            say!("halcyond: no chords published -- no reference to show");
-                            status.notify("NO CHORDS PUBLISHED", true);
-                        } else if menus.open_help(h, &sheet, &mut gs) {
-                            menu_leaf = None;
-                        }
-                    }
-                    railset::RailAction::CloseFocused(id) => {
-                        // 9.5 / 14.5 / 6.5 (I-7b): Super+Q, delivered here so
-                        // that a running job can be asked about -- only this
-                        // side knows there is one. NO final-tile protection
-                        // (6.5): the chord is the structural act.
-                        if let Some(t) = tiles.get(&id).filter(|t| t.tile.scrollback.running()) {
-                            let name = if t.tile.title.trim().is_empty() {
-                                t.program.clone()
-                            } else {
-                                String::from(t.tile.title.trim())
-                            };
-                            let cmd = halcyond::rail::sanitise_cmd(t.tile.scrollback.last_command().unwrap_or(""));
-                            pending_close = Some((id, 0, false));
-                            if !menus.open_dialog(halcyond::dialog::Dialog::close_running(&name, &cmd), &sheet, &mut gs) {
-                                // The same refusal the header's x makes: never
-                                // close a RUNNING tile unasked (14.5 (i)).
-                                pending_close = None;
-                                status.notify("CANNOT CONFIRM CLOSE -- TRY AGAIN", true);
-                            }
-                        } else if layout_verb(troot, &format!("close {}", id)) {
+                        ChromeAction::OpenShell(id) => {
+                            closed.remove(&id);
+                            opened.insert(id);
                             relayout = true;
+                        }
+                    }
+                }
+                if let Some(leaf) = restart_req.take() {
+                    // 14.6 Restart: a distinct NEW process in the same leaf --
+                    // the surface (and so the leaf's place, weight and frame)
+                    // survives; the transcript starts fresh.
+                    if let Some(old) = tiles.remove(&leaf) {
+                        if old.fate == Fate::Live {
+                            say!("halcyond: tile {} is live; restart refused", leaf);
+                            tiles.insert(leaf, old);
                         } else {
-                            // The compositor refused it (a pane this seat does
-                            // not own). Say so: a chord that silently does
-                            // nothing is worse than one that reports.
-                            say!("halcyond: close of pane {} refused", id);
-                            status.notify("CLOSE REFUSED", true);
-                        }
-                    }
-                    railset::RailAction::ForgetHistory(id) => {
-                        // HALCYON 14.13 / HALCYON-INSTRUMENT 9.3 (TC-1b):
-                        // Super+K forgets the history of the tile this
-                        // session hosts under `id`. Any other pane's is said
-                        // and dropped: the record is never the compositor's,
-                        // so there is nobody else to hand it to.
-                        match tiles.get_mut(&id) {
-                            Some(t) => {
-                                t.tile.forget_history();
-                                t.dirty = true;
-                                say!("halcyond: session tile leaf={} history forgotten", id);
+                            let (surf, argv, tag) = old.into_parts();
+                            let budget = SESSION_SCROLLBACK_BUDGET / tiles.len().max(1);
+                            // Restart revokes the previous program's routing token.
+                            if let Some(p) = places.as_mut() { p.unregister_leaf(leaf); }
+                            let place_addr = pane_channel(&mut places, leaf);
+                            match surf.and_then(|surf| SessionTile::spawn(leaf, surf, geom, &argv, &tag, budget, place_addr.as_deref(), sheet.theme.terminal)) {
+                                Some(t) => {
+                                    say!("halcyond: tile {} restarted", leaf);
+                                    tiles.insert(leaf, t);
+                                }
+                                None => {
+                                    // The surface went with the failed spawn (its
+                                    // drop destroys it): the leaf closes.
+                                    say!("halcyond: tile {} restart failed -- closing", leaf);
+                                    if let Some(p) = places.as_mut() { p.unregister_leaf(leaf); }
+                                    closed.insert(leaf);
+                                }
                             }
-                            None => say!(
-                                "halcyond: history chord for pane {} -- no tile here, dropped",
-                                id
-                            ),
+                            chrome_dirty = true;
+                            // The old terminal's wait may have outlasted a dead
+                            // compositor's mappings.
+                            if ring.gone() {
+                                continue;
+                            }
                         }
                     }
-                    railset::RailAction::Workspaces { x, y } => {
-                        let wm = workspace_menu(&ws_list, ws_pos);
-                        if menus.open(wm, x, y, (x, y, 0, 0), &sheet, &mut gs) {
-                            menu_leaf = None;
+                }
+                if chrome_dirty {
+                    chrome_dirty = false;
+                    // The name: what the tile's program calls itself -- ut's
+                    // `mark k=prog` at every prompt (BEACON.md 12.12), or a
+                    // foreign program's OSC 0/2 title, latest wins -- else the
+                    // command line's program (a tile whose program has not
+                    // spoken yet, or never does). The fate and the command
+                    // facts ride along for the Instrument header's metadata.
+                    let describe = |leaf: u32| {
+                        tiles.get(&leaf).map(|t| {
+                            let title = t.tile.title.trim();
+                            Described {
+                                name: if title.is_empty() {
+                                    t.program.clone()
+                                } else {
+                                    String::from(title)
+                                },
+                                trail: abbrev_home(t.tile.scrollback.cwd(), home.as_deref()),
+                                fate: t.fate,
+                                running: t.tile.scrollback.running(),
+                                last_exit: t.tile.scrollback.last_exit_code(),
+                                dirty: false,
+                            }
+                        })
+                    };
+                    chrome.reconcile(troot, u32::MAX, &sheet, &mut gs, &describe, true);
+                    for t in tiles.values_mut() {
+                        t.trail_painted = String::from(t.tile.scrollback.cwd());
+                    }
+                }
+                // Unconditionally, like the console path (TY-6 F8): free while
+                // the bar is up, and a session whose first mint raced the
+                // console's retire must not then wait on a relayout it may
+                // never be fanned.
+                status.rearm();
+                status.ensure(&sheet);
+                status.pump();
+                let focused_leaf = chrome.focused().map(|(id, _, _)| *id);
+                let (cwd, cmd, exit_code) = focused_leaf
+                    .and_then(|l| tiles.get(&l))
+                    .map(|t| {
+                        (
+                            t.tile.scrollback.cwd(),
+                            t.tile.scrollback.last_command(),
+                            t.tile.scrollback.last_exit_code(),
+                        )
+                    })
+                    .unwrap_or(("", None, None));
+                // The context's directory folds home to `~` like the trail (the
+                // mockups' `transcript · ~/thylacine · ut ~`).
+                let cwd = abbrev_home(cwd, home.as_deref());
+                let notice = status.notice();
+                let running = focused_leaf
+                    .and_then(|l| tiles.get(&l))
+                    .map_or(false, |t| t.tile.scrollback.running());
+                let mut sm = statusset::model_from(
+                    chrome.focused(),
+                    focused_leaf,
+                    &cwd,
+                    cmd,
+                    exit_code,
+                    notice,
+                    running,
+                    chrome.pane_count(),
+                    chrome.workspaces(),
+                    hints.clone(),
+                );
+                sm.mode = focused_leaf.and_then(|leaf| tiles.get(&leaf))
+                    .map(|t| halcyond::modeview::DisplayMode::transcript(
+                        t.mode == Mode::Normal,
+                        t.sel.as_ref().map_or(false, |s| s.anchor.is_some()),
+                    )).unwrap_or_default();
+                status.refresh(&sm, &sheet, &mut gs);
+                // HALCYON-INSTRUMENT 8.1: the top rail -- the focused tile's
+                // directory and name, the theme in force, the minute; its
+                // buttons act under THIS session's authority (the layout
+                // file), the picker and the help say what they are not yet.
+                rail.rearm();
+                rail.ensure(&sheet);
+                let _ = rail.pump(&sheet, &mut gs);
+                let title = focused_leaf
+                    .and_then(|l| tiles.get(&l))
+                    .map(|t| {
+                        let title = t.tile.title.trim();
+                        if title.is_empty() {
+                            t.program.clone()
+                        } else {
+                            String::from(title)
                         }
+                    })
+                    .or_else(|| chrome.focused().map(|f| f.1.clone()))
+                    .unwrap_or_default();
+                let (hour, minute) = statusset::clock_hm();
+                // Round 1 F6: the rail's chips and the workspace list were BOTH
+                // pinned to a single workspace -- `RailModel::empty()` sets
+                // `workspaces: 1` and the list opened with `workspace_menu(1, 0)`
+                // -- so neither could ever show a second workspace, and the
+                // session gate's leg (the menu opens, Esc dismisses) passed
+                // either way. The real pair already existed on the ChromeSet,
+                // feeding the bar; it simply never reached here. The header's
+                // `active` is ONE-based, `RailModel.active` zero-based.
+                let (ws_list, ws_active) = chrome
+                    .workspaces()
+                    .unwrap_or_else(|| (alloc::vec![1], 1));
+                // S4: the model paints from POSITIONS and labels from NUMBERS, so
+                // the active number is resolved to its position here -- the same
+                // resolution `statusset::model_from` does for the bar.
+                let ws_pos = ws_list.iter().position(|&n| n == ws_active).unwrap_or(0) as u8;
+                let rm = RailModel {
+                    cwd: cwd.clone(),
+                    title,
+                    theme: theme_name.clone(),
+                    hour,
+                    minute,
+                    workspaces: ws_list.clone(),
+                    active: ws_pos,
+                    ..RailModel::empty()
+                };
+                rail.refresh(&rm, &sheet, &mut gs);
+                for a in rail.take_actions() {
+                    match a {
+                        railset::RailAction::SplitH | railset::RailAction::SplitV => {
+                            let dir = if a == railset::RailAction::SplitH { "h" } else { "v" };
+                            if let Some(id) = focused_leaf {
+                                if layout_verb(troot, &format!("split {} {}", id, dir)) {
+                                    relayout = true;
+                                } else {
+                                    say!("halcyond: split {} on pane {} refused", dir, id);
+                                    status.notify("SPLIT REFUSED", true);
+                                }
+                            }
+                        }
+                        railset::RailAction::Reset => {
+                            // HALCYON-INSTRUMENT 9.5 / 14.5 (I-7): RESET asks
+                            // first now -- the plan runs on the dialog's `reset`
+                            // tag (the menu-service Dialog arm), never here.
+                            if !menus.open_dialog(halcyond::dialog::Dialog::reset(), &sheet, &mut gs) {
+                                status.notify("RESET REFUSED", true);
+                            }
+                        }
+                        railset::RailAction::Theme { x, y } => {
+                            // HALCYON-INSTRUMENT 9.4 (I-7): open the picker at the
+                            // control's anchor, focused on the current theme.
+                            let gallery = read_gallery();
+                            if gallery.is_empty() {
+                                say!("halcyond: no gallery themes to pick");
+                                status.notify("NO THEMES", true);
+                            } else {
+                                let picker = halcyond::picker::Picker::build(gallery, &current_theme_id);
+                                if menus.open_picker(picker, x, y, &sheet, &mut gs) {
+                                    menu_leaf = None;
+                                }
+                            }
+                        }
+                        railset::RailAction::Help => {
+                            // HALCYON-INSTRUMENT 9.5 (I-7b): the keyboard
+                            // reference. Its rows are read from the compositor's
+                            // `chords` file at every open, so they name the
+                            // bindings in force -- never a literal, and a rebind
+                            // is a rebind of the reference.
+                            let text = read_file(troot, "chords").unwrap_or_default();
+                            let h = halcyond::help::Help::from_chords(&text);
+                            if h.rows.is_empty() {
+                                say!("halcyond: no chords published -- no reference to show");
+                                status.notify("NO CHORDS PUBLISHED", true);
+                            } else if menus.open_help(h, &sheet, &mut gs) {
+                                menu_leaf = None;
+                            }
+                        }
+                        railset::RailAction::CloseFocused(id) => {
+                            // 9.5 / 14.5 / 6.5 (I-7b): Super+Q, delivered here so
+                            // that a running job can be asked about -- only this
+                            // side knows there is one. NO final-tile protection
+                            // (6.5): the chord is the structural act.
+                            if let Some(t) = tiles.get(&id).filter(|t| t.tile.scrollback.running()) {
+                                let name = if t.tile.title.trim().is_empty() {
+                                    t.program.clone()
+                                } else {
+                                    String::from(t.tile.title.trim())
+                                };
+                                let cmd = halcyond::rail::sanitise_cmd(t.tile.scrollback.last_command().unwrap_or(""));
+                                pending_close = Some((id, 0, false));
+                                if !menus.open_dialog(halcyond::dialog::Dialog::close_running(&name, &cmd), &sheet, &mut gs) {
+                                    // The same refusal the header's x makes: never
+                                    // close a RUNNING tile unasked (14.5 (i)).
+                                    pending_close = None;
+                                    status.notify("CANNOT CONFIRM CLOSE -- TRY AGAIN", true);
+                                }
+                            } else if layout_verb(troot, &format!("close {}", id)) {
+                                relayout = true;
+                            } else {
+                                // The compositor refused it (a pane this seat does
+                                // not own). Say so: a chord that silently does
+                                // nothing is worse than one that reports.
+                                say!("halcyond: close of pane {} refused", id);
+                                status.notify("CLOSE REFUSED", true);
+                            }
+                        }
+                        railset::RailAction::ForgetHistory(id) => {
+                            // HALCYON 14.13 / HALCYON-INSTRUMENT 9.3 (TC-1b):
+                            // Super+K forgets the history of the tile this
+                            // session hosts under `id`. Any other pane's is said
+                            // and dropped: the record is never the compositor's,
+                            // so there is nobody else to hand it to.
+                            match tiles.get_mut(&id) {
+                                Some(t) => {
+                                    t.tile.forget_history();
+                                    t.dirty = true;
+                                    say!("halcyond: session tile leaf={} history forgotten", id);
+                                }
+                                None => say!(
+                                    "halcyond: history chord for pane {} -- no tile here, dropped",
+                                    id
+                                ),
+                            }
+                        }
+                        railset::RailAction::Workspaces { x, y } => {
+                            let wm = workspace_menu(&ws_list, ws_pos);
+                            if menus.open(wm, x, y, (x, y, 0, 0), &sheet, &mut gs) {
+                                menu_leaf = None;
+                            }
+                        }
+                        railset::RailAction::Workspace(n) => {
+                            // The chip ACTS, under this session's own authority,
+                            // the way every other rail button does: the
+                            // compositor's `workspace` verb on the layout file
+                            // (W-2b). It used to only log.
+                            //
+                            // S4: `n` is already the workspace NUMBER -- railset
+                            // maps the chip's position through the model's list --
+                            // so it goes on the wire as-is. Adding one here would
+                            // switch to the wrong workspace the moment the set is
+                            // sparse.
+                            let _ = layout_verb(troot, &format!("workspace {}", n as u32));
+                        }
+                        railset::RailAction::ChipsScroll(_) => {}
                     }
-                    railset::RailAction::Workspace(n) => {
-                        // The chip ACTS, under this session's own authority,
-                        // the way every other rail button does: the
-                        // compositor's `workspace` verb on the layout file
-                        // (W-2b). It used to only log.
-                        //
-                        // S4: `n` is already the workspace NUMBER -- railset
-                        // maps the chip's position through the model's list --
-                        // so it goes on the wire as-is. Adding one here would
-                        // switch to the wrong workspace the moment the set is
-                        // sparse.
-                        let _ = layout_verb(troot, &format!("workspace {}", n as u32));
-                    }
-                    railset::RailAction::ChipsScroll(_) => {}
                 }
             }
-        }
 
-        // If any tile needs a paint (a new tile, a resize), render before we
-        // block, so no dirty tile waits on the next wake. A live tile whose
-        // paint a synchronized frame holds waits in the poll instead, for the
-        // rest of its frame or the hold's deadline; looping back for it would
-        // spin without ever reading the frame's close (14.3).
-        if tiles
-            .values()
-            .any(|t| t.surf.is_drawable() && t.dirty && !(t.exit.is_none() && t.tile.hold.waiting()))
-        {
-            continue;
-        }
-        // Likewise a TEV_LAYOUT reaped after the reconcile above (the pumps
-        // below it poll the chrome, the bar and the rail): reconcile before
-        // blocking, or the notice waits for an unrelated wake.
-        if ring.layout_hint() {
-            continue;
-        }
-        // FRAME is opt-in (TAPESTRY 18.4) and halcyond arms none, so no tick
-        // re-runs a pass any more. An event a later pump filed for a surface
-        // this pass already drained (the ring fd no longer shows it), and a
-        // notice a rail action raised after the bar's refresh, get it here.
-        if ring.take_stranded() || (up_announced && status.notice_owed()) {
-            continue;
+            // If any tile needs a paint (a new tile, a resize), render before we
+            // block, so no dirty tile waits on the next wake. A live tile whose
+            // paint a synchronized frame holds waits in the poll instead, for the
+            // rest of its frame or the hold's deadline; looping back for it would
+            // spin without ever reading the frame's close (14.3).
+            if tiles
+                .values()
+                .any(|t| t.drawable() && t.dirty && !(t.exit.is_none() && t.tile.hold.waiting()))
+            {
+                continue;
+            }
+            // Likewise a TEV_LAYOUT reaped after the reconcile above (the pumps
+            // below it poll the chrome, the bar and the rail): reconcile before
+            // blocking, or the notice waits for an unrelated wake.
+            if ring.layout_hint() {
+                continue;
+            }
+            // FRAME is opt-in (TAPESTRY 18.4) and halcyond arms none, so no tick
+            // re-runs a pass any more. An event a later pump filed for a surface
+            // this pass already drained (the ring fd no longer shows it), and a
+            // notice a rail action raised after the bar's refresh, get it here.
+            if ring.take_stranded() || (up_announced && status.notice_owed()) {
+                continue;
+            }
         }
 
         // (4) Block: poll { ring | each LIVE tile's up-pipe }. A dead/crashed
         // tile's pipe is skipped (EOF'd); its surface events still arrive via
-        // the ring.
+        // the ring. While the compositor is gone there is no ring to wait on.
         let mut fds: Vec<TPollFd> = Vec::with_capacity(1 + tiles.len());
-        fds.push(TPollFd {
-            fd: ring.poll_fd(),
-            events: T_POLLIN,
-            revents: 0,
-        });
+        if down.is_none() {
+            fds.push(TPollFd {
+                fd: ring.poll_fd(),
+                events: T_POLLIN,
+                revents: 0,
+            });
+        }
+        // up_leaves[i] <-> fds[i + base].
+        let base = fds.len();
         let mut up_leaves: Vec<u32> = Vec::with_capacity(tiles.len());
         for (&leaf, t) in tiles.iter() {
             if t.exit.is_none() {
@@ -2979,7 +3239,7 @@ pub fn run(home: Option<String>) -> i64 {
         }
         // (4a) I-47 (14.7.2): the per-pane inline-media place service joins the
         // wait so a `view` write wakes the loop. Appended AFTER the up entries
-        // (the up_leaves[i] <-> fds[i+1] map is untouched) and BEFORE the down
+        // (the up_leaves[i] <-> fds[i + base] map is untouched) and BEFORE the down
         // entries (so it counts toward the POLL_MAX_NFDS cap); serviced below by
         // its own non-blocking pass. One worker notice fd represents the whole
         // service; parsing and image delivery still run on this UI thread.
@@ -2987,7 +3247,7 @@ pub fn run(home: Option<String>) -> i64 {
             p.push_fds(&mut fds);
         }
         // Undelivered input wakes the loop when its pipe has room. Appended
-        // AFTER the up entries, so the up_leaves[i] <-> fds[i+1] map holds;
+        // AFTER the up entries, so the up_leaves[i] <-> fds[i + base] map holds;
         // capped at the kernel's set ceiling. A tile left OUT has nothing
         // watching its pipe, and a quiet session would park on it forever
         // (a lost wake: readiness the set cannot see) -- so the wait is then
@@ -3031,7 +3291,7 @@ pub fn run(home: Option<String>) -> i64 {
         // may have hidden its cursor, and then there is nothing to wake for.
         // Re-sampled here rather than reused from (0e) so the deadline is
         // measured from the wait it bounds.
-        let caret_tick = if motion && tiles.values().any(|t| t.surf.is_drawable() && t.tile.paints_caret(inst_profile)) {
+        let caret_tick = if motion && tiles.values().any(|t| t.drawable() && t.tile.paints_caret(inst_profile)) {
             Some(libhalcyon::motion::caret_next_step_ms(
                 libthyla_rs::time::monotonic_ns() / 1_000_000,
             ))
@@ -3044,10 +3304,33 @@ pub fn run(home: Option<String>) -> i64 {
         let hold_now = libthyla_rs::time::monotonic_ns();
         let hold_due = tiles
             .values()
-            .filter(|t| t.surf.is_drawable() && t.dirty && t.exit.is_none())
+            .filter(|t| t.drawable() && t.dirty && t.exit.is_none())
             .filter_map(|t| t.tile.hold.due_ms(hold_now))
             .min();
         let timeout = libhalcyon::motion::fold_timeout(timeout, hold_due);
+        // A terminal hung up is reaped soon after it exits; one to bind afresh
+        // and a tile waiting for a pane have their times.
+        let timeout = libhalcyon::motion::fold_timeout(
+            timeout,
+            (!dying.is_empty()).then_some(TEARDOWN_POLL_MS as i32),
+        );
+        let due = [
+            rebinds.deadline(),
+            (down.is_none() && tiles.keys().any(|&k| relayout::is_waiting(k))).then_some(waiting_due),
+        ];
+        let timeout = libhalcyon::motion::fold_timeout(
+            timeout,
+            due.into_iter().flatten().min().map(|t| {
+                (t.saturating_sub(hold_now).div_ceil(1_000_000)).min(i32::MAX as u64) as i32
+            }),
+        );
+        // While the compositor is gone the wait ends at the next try.
+        let timeout = libhalcyon::motion::fold_timeout(
+            timeout,
+            down.as_ref().map(|p| {
+                p.wait_ms(libthyla_rs::time::monotonic_ns()).min(i32::MAX as u64) as i32
+            }),
+        );
         // Test builds: an open latency burst says its line once it is over, so
         // the wait ends there at the latest; an idle session has none open.
         #[cfg(feature = "test-mode")]
@@ -3070,7 +3353,15 @@ pub fn run(home: Option<String>) -> i64 {
             let due = lat.due_ms(now, queued).map(|ms| ms.min(i32::MAX as u64) as i32);
             libhalcyon::motion::fold_timeout(timeout, due)
         };
-        let polled = unsafe { t_poll(fds.as_mut_ptr(), nfds, timeout) };
+        // While the compositor is gone the set can be empty (every tile
+        // retained, no media service), which the native poll refuses: the
+        // wait is then a sleep to the next try.
+        let polled = if nfds == 0 {
+            let _ = sleep(Duration::from_millis(timeout.max(0) as u64));
+            0
+        } else {
+            unsafe { t_poll(fds.as_mut_ptr(), nfds, timeout) }
+        };
         // Test builds: while no burst is open, why the loop woke.
         #[cfg(feature = "test-mode")]
         {
@@ -3082,16 +3373,16 @@ pub fn run(home: Option<String>) -> i64 {
                 }
             } else if polled >= 0 {
                 let n_up = up_leaves.len();
-                let ring_ready = fds[0].revents != 0;
-                let up_ready = fds[1..1 + n_up].iter().any(|f| f.revents != 0);
-                let other_ready = fds[1 + n_up..].iter().any(|f| f.revents != 0);
+                let ring_ready = base == 1 && fds[0].revents != 0;
+                let up_ready = fds[base..base + n_up].iter().any(|f| f.revents != 0);
+                let other_ready = fds[base + n_up..].iter().any(|f| f.revents != 0);
                 if let Some(line) = idle.polled(now, timeout, polled, ring_ready, up_ready, other_ready) {
                     say!("{}", line);
                 }
             }
         }
         if polled < 0 {
-            say!("halcyond: session poll failed (compositor gone); exiting");
+            say!("halcyond: session poll failed; exiting");
             logout = Some(1);
             break;
         }
@@ -3132,16 +3423,20 @@ pub fn run(home: Option<String>) -> i64 {
             }
         }
 
-        // (5) Ingest each readable tile's records. up_leaves[i] <-> fds[i+1].
+        // (5) Ingest each readable tile's records. up_leaves[i] <-> fds[i + base].
         let mut reap: Vec<u32> = Vec::new();
         for (i, &leaf) in up_leaves.iter().enumerate() {
-            if fds[i + 1].revents & (T_POLLIN | T_POLLHUP) == 0 {
+            if fds[i + base].revents & (T_POLLIN | T_POLLHUP) == 0 {
                 continue;
             }
             let Some(t) = tiles.get_mut(&leaf) else {
                 continue;
             };
-            match t.ingest(&mut inbuf, &mut places) {
+            let ingested = t.ingest(&mut inbuf, &mut places);
+            if core::mem::take(&mut t.announced) {
+                rebinds.settled(leaf);
+            }
+            match ingested {
                 Ingested::Live => {
                     #[cfg(feature = "test-mode")]
                     {
@@ -3169,7 +3464,11 @@ pub fn run(home: Option<String>) -> i64 {
                         // refused; the tile is reaped here.
                         t.exit = Some(code);
                         closed.insert(leaf);
-                        layout_verb(troot, &format!("close {}", leaf));
+                        // While the compositor is gone, or the tile waits for
+                        // a pane, there is none to close.
+                        if t.surf.is_some() {
+                            layout_verb(troot, &format!("close {}", leaf));
+                        }
                         relayout = true;
                         reap.push(leaf);
                     } else {
@@ -3227,7 +3526,7 @@ pub fn run(home: Option<String>) -> i64 {
                 if let Some(p) = places.as_mut() {
                     p.unregister_leaf(leaf);
                 }
-                t.teardown();
+                dying.push(t.hang_up(libthyla_rs::time::monotonic_ns()));
             }
         }
         if tiles.is_empty() {
@@ -3249,46 +3548,614 @@ pub fn run(home: Option<String>) -> i64 {
     // are waited against a single deadline, then the stragglers killed --
     // not N serial graces (up to 64 s at MAX_PANES before login could
     // start unbinding).
-    end_terminals(core::mem::take(&mut tiles).into_values().collect());
+    end_terminals(core::mem::take(&mut tiles).into_values().collect(), dying);
     code as i64
 }
 
-/// `end_terminal` over a set: every down channel closed first, one
-/// `TEARDOWN_GRACE_MS` for all, then the kill for whoever is still up.
-fn end_terminals(tiles: Vec<SessionTile>) {
-    let mut pending: Vec<(Child, u32)> = Vec::new();
-    for t in tiles {
-        let SessionTile {
-            child,
-            _down,
-            leaf,
-            ..
-        } = t;
-        drop(_down);
-        pending.push((child, leaf));
+/// The compositor died (COMPOSITOR-SUPERVISION 6, votes M98 and M100): every
+/// surface goes at once, each tile's and each set's, before the kernel's
+/// orphan reaper takes their mappings, and the seat lane set up on that
+/// compositor owes nothing now. The tiles run on; the sets stay empty on the
+/// dead ring until the re-attach hands them the new one.
+fn session_gone(
+    ring: &EventRing,
+    tiles: &mut BTreeMap<u32, SessionTile>,
+    places: &mut Option<PanePlaceServer>,
+    chrome: &mut chromeset::ChromeSet,
+    menus: &mut menuset::MenuSet,
+    status: &mut statusset::StatusBar,
+    rail: &mut railset::RailBar,
+) -> Reattach {
+    if let Some(p) = places.as_mut() {
+        p.compositor_gone();
     }
-    let mut waited = 0u64;
-    loop {
-        pending.retain_mut(|(child, leaf)| match child.try_wait() {
-            Ok(Some(_)) | Err(_) => {
-                #[cfg(feature = "test-mode")]
-                say!("halcyond: tile {} hung up ({} ms)", leaf, waited);
-                #[cfg(not(feature = "test-mode"))]
-                let _ = leaf;
-                false
+    for t in tiles.values_mut() {
+        t.surf = None;
+    }
+    *chrome = chromeset::ChromeSet::new(ring.clone());
+    *menus = menuset::MenuSet::new(ring.clone());
+    *status = statusset::StatusBar::new(ring.clone());
+    *rail = railset::RailBar::new(ring.clone());
+    say!(
+        "halcyond: compositor gone; session re-attaching within {} s",
+        tapestry::COMPOSITOR_RETURN_MS / 1000
+    );
+    Reattach::begin(libthyla_rs::time::monotonic_ns())
+}
+
+/// The size a rebuild mints every surface at. A tile's pixels are three slots of
+/// its size out of one budget that holds a display's worth for a few tiles only,
+/// so the compositor sizes each tile when it shows it.
+const UNSIZED: u32 = 1;
+
+/// One try at a compositor that came back: a new SQPOLL ring, the session
+/// declared on it again (a refusal retried as at the start, then tolerated),
+/// and the session's first surface there, which holds its place and is then
+/// the surface of the tile rebuilt in its pane.
+fn attach_once() -> Result<(EventRing, Surface, bool), TapError> {
+    let r = EventRing::connect_sqpoll()?;
+    let mut declared = false;
+    for i in 0..DECLARE_TRIES {
+        match r.global_ctl("session on") {
+            Ok(()) => {
+                declared = true;
+                break;
             }
-            Ok(None) => true,
-        });
-        if pending.is_empty() || waited >= TEARDOWN_GRACE_MS {
+            Err(TapError::Gone) => return Err(TapError::Gone),
+            Err(_) if i + 1 < DECLARE_TRIES => {
+                let _ = sleep(Duration::from_millis(CONNECT_DELAY_MS));
+            }
+            Err(e) => say!("halcyond: session declare refused {:?} -- running UNDECLARED", e),
+        }
+    }
+    let s = Surface::open_storage_on(&r, UNSIZED, UNSIZED)?;
+    let declared = declared && r.global_ctl("session on").is_ok();
+    Ok((r, s, declared))
+}
+
+/// The session's theme, scale and motion, said again to a compositor that came
+/// back before anything is laid out on it. A scale chosen while the session ran
+/// was the old compositor's: the same display coming back at another one gets
+/// it again.
+fn restate(ring: &EventRing, motion_word: Option<&str>, sheet: &Sheet, display: &DisplayInfo) {
+    let _ = push_theme(ring, &sheet.bundle());
+    request_env_scale(ring);
+    if ring
+        .display_info()
+        .is_some_and(|d| (d.w, d.h) == (display.w, display.h) && d.scale != sheet.scale)
+    {
+        request_scale(ring, &format!("{}", sheet.scale), "as before the compositor restart");
+    }
+    request_env_motion(ring, libhalcyon::motion::stated(motion_word));
+}
+
+/// Mount the compositor's tree at /dev/tapestry in this namespace, which each
+/// terminal spawned from now on copies (vote M106). The mount newns made at
+/// login named the compositor that died; terminals already running keep it.
+/// A failure is said and ends nothing.
+fn mount_tapestry() {
+    const SERVICE: &str = "/srv/tapestry";
+    const POINT: &str = "/dev/tapestry";
+    // SAFETY: SVC wrappers over static paths; the mount holds its own
+    // reference to the root, so the descriptor is closed either way.
+    let rc = unsafe {
+        let root = libthyla_rs::t_open(
+            libthyla_rs::T_WALK_OPEN_FROM_ROOT,
+            SERVICE.as_ptr(),
+            SERVICE.len(),
+            libthyla_rs::T_OREAD,
+        );
+        if root < 0 {
+            root
+        } else {
+            let rc = libthyla_rs::t_mount(POINT.as_ptr(), POINT.len(), root, T_MREPL);
+            let _ = libthyla_rs::t_close(root);
+            rc
+        }
+    };
+    if rc < 0 {
+        say!("halcyond: {} not mounted again: {}", POINT, libthyla_rs::err::Error::from(-(rc as i32)));
+    } else {
+        say!("halcyond: {} mounted again", POINT);
+    }
+}
+
+/// What a re-attach made: the new ring and the session's state on it.
+struct Reattached {
+    ring: EventRing,
+    declared: bool,
+    /// The display (the create hint for later tiles).
+    disp: (u32, u32),
+    /// Each rebuilt workspace's dump, under the new pane ids.
+    copies: Copies,
+    /// Tiles no pane took, which run on and wait for one.
+    waiting: usize,
+}
+
+/// One try at a compositor that came back (COMPOSITOR-SUPERVISION 6 and 10,
+/// votes M99 and M100): the session's theme, scale and motion are said again,
+/// every workspace's last-seen tree is rebuilt and each tile returned to its
+/// pane (`rebuild`). A tile no pane takes keeps its program and waits
+/// (`place_waiting`). Then the tiles and their routes take the new pane ids,
+/// the seat lane re-joins before any present on the new connection, and every
+/// tile's status is said again. On an error every surface the try made is
+/// dropped and nothing has moved.
+fn reattach_session(
+    tiles: &mut BTreeMap<u32, SessionTile>,
+    copies: &Copies,
+    places: &mut Option<PanePlaceServer>,
+    rebinds: &mut Rebinds,
+    instrument: bool,
+    motion_word: Option<&str>,
+    sheet: &Sheet,
+    display: &DisplayInfo,
+) -> Result<Reattached, TapError> {
+    let (ring, first, declared) = attach_once()?;
+    let disp = ring.display_dims().ok_or(TapError::Protocol)?;
+    if declared {
+        restate(&ring, motion_word, sheet, display);
+    }
+    let (mut moved, fresh) = match rebuild(&ring, first, declared, tiles, copies, instrument) {
+        Ok(x) => x,
+        Err(e) => {
+            for t in tiles.values_mut() {
+                t.surf = None;
+            }
+            return Err(e);
+        }
+    };
+    let mut waiting = 0;
+    for (old, mut t) in core::mem::take(tiles) {
+        let new = match moved.iter().find(|&&(o, _)| o == old) {
+            Some(&(_, new)) => new,
+            None => {
+                let key = relayout::waiting_key(waiting);
+                waiting += 1;
+                moved.push((old, key));
+                say!("halcyond: tile {} waits for a pane; its program runs on", old);
+                key
+            }
+        };
+        t.leaf = new;
+        t.sized = false;
+        tiles.insert(new, t);
+    }
+    if let Some(p) = places.as_mut() {
+        if !p.rekey(&moved) {
+            say!("halcyond: pane routes not moved to the new panes");
+        }
+        // Before any present on the new connection (vote M100); until the
+        // owner has joined, the lane admits nothing.
+        if let Err(e) = p.rejoin(&ring) {
+            say!("halcyond: seat lane not rejoined ({:?}); clipboard and terminal interaction unavailable", e);
+        }
+        // The old compositor's death retired every terminal's binding
+        // (vote M101): each host binds afresh against this one, in turn.
+        let mut n = 0;
+        for (&leaf, t) in tiles.iter() {
+            if t.surf.is_some() && t.exit.is_none() {
+                rebinds.add(leaf);
+                n += 1;
+            }
+        }
+        say!("halcyond: {} terminals to bind afresh", n);
+    }
+    if declared {
+        for (&leaf, t) in tiles.iter() {
+            restate_status(&ring, leaf, t);
+        }
+    }
+    Ok(Reattached {
+        ring,
+        declared,
+        disp,
+        copies: fresh,
+        waiting,
+    })
+}
+
+/// A tile's last exit, said to a compositor that has not heard it.
+fn restate_status(ring: &EventRing, leaf: u32, t: &SessionTile) {
+    if t.surf.is_none() {
+        return;
+    }
+    if let Some(code) = t.tile.scrollback.last_exit_code() {
+        let st = if code == 0 { "ok" } else { "err" };
+        let _ = ring.global_ctl(&format!("tag {} status {}", leaf, st));
+    }
+}
+
+/// How often a tile without a pane is offered to the compositor again.
+const WAITING_RETRY_NS: u64 = 1_000_000_000;
+
+/// One try for the tiles no pane took: each goes where the compositor puts any
+/// new window, on the workspace shown, until one is refused. True if any found
+/// a pane.
+fn place_waiting(
+    ring: &EventRing,
+    tiles: &mut BTreeMap<u32, SessionTile>,
+    places: &mut Option<PanePlaceServer>,
+    rebinds: &mut Rebinds,
+) -> Result<bool, TapError> {
+    let keys: Vec<u32> = tiles.keys().copied().filter(|&k| relayout::is_waiting(k)).collect();
+    let mut any = false;
+    for key in keys {
+        let surf = match Surface::open_storage_on(ring, UNSIZED, UNSIZED) {
+            Ok(s) => s,
+            Err(TapError::Gone) => return Err(TapError::Gone),
+            Err(_) => break,
+        };
+        let Some(leaf) = leaf_hosting(ring.root(), surf.id) else {
             break;
+        };
+        let Some(mut t) = tiles.remove(&key) else {
+            continue;
+        };
+        tag_pane(ring.root(), leaf, &t.tag);
+        t.leaf = leaf;
+        t.surf = Some(surf);
+        t.sized = false;
+        t.dirty = true;
+        if let Some(p) = places.as_mut() {
+            if !p.rehome(key, leaf) {
+                say!("halcyond: pane route not moved to pane {}", leaf);
+            }
+            if t.exit.is_none() {
+                rebinds.add(leaf);
+            }
+        }
+        restate_status(ring, leaf, &t);
+        tiles.insert(leaf, t);
+        any = true;
+        say!("halcyond: a waiting tile found pane {}", leaf);
+    }
+    Ok(any)
+}
+
+/// The tree under the session root, with its pane ids.
+fn read_dump(troot: i64) -> Option<Dump> {
+    read_file(troot, "layout").and_then(|t| dump::parse_dump(&t))
+}
+
+/// One write on a file under the session root; the rc.
+fn root_write(troot: i64, rel: &str, data: &str) -> i64 {
+    // SAFETY: SVC wrappers over this thread's own buffers.
+    let fd = unsafe { libthyla_rs::t_open(troot, rel.as_ptr(), rel.len(), libthyla_rs::T_OWRITE) };
+    if fd < 0 {
+        return fd;
+    }
+    let rc = unsafe { t_write(fd, data.as_ptr(), data.len()) };
+    unsafe { libthyla_rs::t_close(fd) };
+    rc
+}
+
+/// One layout verb, retried through its own budget; the rc.
+fn verb_rc(troot: i64, cmd: &str) -> i64 {
+    layout_rc_in(troot, cmd, &mut chromeset::VerbBudget::pass())
+}
+
+/// A pane's tag is its tile's command line (`tile_command`).
+fn tag_pane(troot: i64, leaf: u32, tag: &str) {
+    if !tag.is_empty() {
+        let _ = root_write(troot, &format!("pane/{}/tag", leaf), tag);
+    }
+}
+
+/// The pane a workspace a switch makes fresh starts from: its one root leaf,
+/// which is the session's (tapestryd stamps the session's principal on the
+/// roots it mints while a session is declared).
+fn fresh_root(troot: i64, n: u8) -> Option<u32> {
+    if verb_rc(troot, &format!("workspace {}", n)) < 0 {
+        return None;
+    }
+    match read_dump(troot)?.rows.as_slice() {
+        [(_, dump::DumpRow::Leaf { id, surface: None })] => Some(*id),
+        _ => None,
+    }
+}
+
+/// Close a pane of the rebuild's that ended up with no tile, so that no later
+/// reconcile fills it with a shell. Another client's window may be in it.
+fn close_empty(troot: i64, leaf: u32) {
+    let empty = dump::DumpRow::Leaf { id: leaf, surface: None };
+    if read_dump(troot).is_some_and(|d| d.rows.iter().any(|(_, r)| *r == empty)) {
+        let _ = verb_rc(troot, &format!("close {}", leaf));
+    }
+}
+
+/// Close every empty leaf on screen but `keep`, so a build that stopped part
+/// way leaves no pane a later reconcile would fill with a shell.
+fn undo_build(troot: i64, keep: &[u32]) {
+    let Some(d) = read_dump(troot) else {
+        return;
+    };
+    for (_, r) in &d.rows {
+        if let dump::DumpRow::Leaf { id, surface: None } = r {
+            if !keep.contains(id) {
+                let _ = verb_rc(troot, &format!("close {}", id));
+            }
+        }
+    }
+}
+
+/// Grow `tree` out of the pane `leaf`: the plan, and the pane of each of its
+/// leaves. A tree that moved while it grew (another client re-attached a
+/// window into it) is undone and grown once more from what stands.
+fn grow(
+    troot: i64,
+    leaf: u32,
+    tree: &LayoutNode,
+) -> Result<(skeleton::Plan, Vec<Option<u32>>), dump::BuildError> {
+    let mut again = true;
+    loop {
+        let prev = read_dump(troot).ok_or(dump::BuildError::Unreadable)?;
+        let keep = prev.leaf_ids();
+        let plan = skeleton::plan(tree, prev.parent_mode_of(leaf));
+        match dump::build(&plan, leaf, prev, |c| verb_rc(troot, c), || read_dump(troot)) {
+            Ok(ids) => return Ok((plan, ids)),
+            Err(e) => {
+                undo_build(troot, &keep);
+                if !again || !matches!(e, dump::BuildError::Diverged { .. }) {
+                    return Err(e);
+                }
+                again = false;
+            }
+        }
+    }
+}
+
+/// A surface in the empty pane `leaf`, for tile `old`. None: said.
+fn claim_pane(ring: &EventRing, leaf: u32, old: u32) -> Result<Option<Surface>, TapError> {
+    let Some(token) = mint_claim(ring.root(), leaf) else {
+        say!("halcyond: pane {} not claimable; tile {} is placed anew", leaf, old);
+        return Ok(None);
+    };
+    match Surface::open_storage_claim_on(ring, UNSIZED, UNSIZED, token) {
+        Ok(s) => Ok(Some(s)),
+        Err(TapError::Gone) => Err(TapError::Gone),
+        Err(e) => {
+            say!("halcyond: pane {} refused tile {} ({:?}); it is placed anew", leaf, old, e);
+            Ok(None)
+        }
+    }
+}
+
+/// Rebuild every workspace's last-seen tree on the session's own connection
+/// and return each tile to its pane (vote M99). The workspace the compositor
+/// opened on grows out of the pane of `first`, the session's first surface,
+/// which the tile planned there takes over; every other one out of the root a
+/// switch makes. Each is finished -- tiles hosted, focus replayed -- before the
+/// next, so the vanish rule never takes it. A tile no copy places (moved to a
+/// workspace not seen since) or whose pane could not be made goes where the
+/// compositor puts any new window: on the workspace that was on screen, which
+/// is restored last, else on one with room. Returns the new pane of each tile
+/// that has one, as (old, new), and the new copies.
+fn rebuild(
+    ring: &EventRing,
+    first: Surface,
+    declared: bool,
+    tiles: &mut BTreeMap<u32, SessionTile>,
+    copies: &Copies,
+    instrument: bool,
+) -> Result<(Vec<(u32, u32)>, Copies), TapError> {
+    let troot = ring.root();
+    let text = read_file(troot, "layout").ok_or(TapError::Protocol)?;
+    let (_, w0) = halcyond::chrome::parse_workspaces(&text).ok_or(TapError::Protocol)?;
+    let at = dump::parse_dump(&text)
+        .and_then(|d| d.leaf_hosting(first.id))
+        .ok_or(TapError::Protocol)?;
+    let mut first = Some(first);
+    let mut moved: Vec<(u32, u32)> = Vec::new();
+    // The tiles off screen at the end, which owe the compositor their pixels.
+    let mut away: Vec<u32> = Vec::new();
+    // The tile with the focus on the workspace shown at the end.
+    let mut focused: Option<u32> = None;
+    let mut fresh = Copies::new();
+    let shown = if declared { copies.active().unwrap_or(w0) } else { w0 };
+    let order = copies
+        .iter()
+        .filter(|&(n, _)| n == w0)
+        .chain(copies.iter().filter(|&(n, _)| n != w0));
+    for (n, saved) in order {
+        // An undeclared connection may not switch workspaces: its tiles are
+        // placed anew below.
+        if n != w0 && !declared {
+            continue;
+        }
+        // A stale copy may name a tile another copy already placed.
+        let live = |id: u32| tiles.get(&id).is_some_and(|t| t.surf.is_none());
+        let Some(tree) = relayout::fold(saved, live, instrument) else {
+            continue;
+        };
+        if n == shown {
+            focused = relayout::focused_tile(&tree);
+        }
+        let Some(root) = (if n == w0 { Some(at) } else { fresh_root(troot, n) }) else {
+            say!("halcyond: workspace {} not rebuilt (no pane to grow it from)", n);
+            continue;
+        };
+        let (plan, ids) = match grow(troot, root, &tree) {
+            Ok(x) => x,
+            Err(e) => {
+                say!("halcyond: workspace {} rebuild stopped ({:?}); its tiles are placed anew", n, e);
+                continue;
+            }
+        };
+        let mut placed: Vec<u32> = Vec::new();
+        for pl in &plan.leaves {
+            let (Some(Some(leaf)), Some(old)) = (ids.get(pl.leaf).copied(), relayout::tile_of(&pl.tag)) else {
+                continue;
+            };
+            let Some(t) = tiles.get_mut(&old) else {
+                close_empty(troot, leaf);
+                continue;
+            };
+            let surf = match first.take_if(|_| leaf == at) {
+                Some(s) => Some(s),
+                None => claim_pane(ring, leaf, old)?,
+            };
+            let Some(surf) = surf else {
+                close_empty(troot, leaf);
+                continue;
+            };
+            tag_pane(troot, leaf, &t.tag);
+            t.surf = Some(surf);
+            placed.push(old);
+        }
+        // The panes as they are now: what another client did to the tree
+        // meanwhile may have moved a tile, or closed it.
+        let now = read_dump(troot).ok_or(TapError::Protocol)?;
+        for old in placed {
+            let Some(t) = tiles.get_mut(&old) else { continue };
+            match t.surf.as_ref().and_then(|s| now.leaf_hosting(s.id)) {
+                Some(leaf) => {
+                    moved.push((old, leaf));
+                    if n != shown {
+                        away.push(old);
+                    }
+                }
+                None => {
+                    say!("halcyond: tile {} lost its pane; it is placed anew", old);
+                    t.surf = None;
+                }
+            }
+        }
+        for &f in &plan.focus {
+            if let Some(Some(leaf)) = ids.get(f).copied() {
+                if moved.iter().any(|&(_, l)| l == leaf) {
+                    let _ = verb_rc(troot, &format!("focus {}", leaf));
+                }
+            }
+        }
+        if let Some(t) = read_file(troot, "layout") {
+            fresh.note(&t);
+        }
+    }
+    if declared {
+        let _ = verb_rc(troot, &format!("workspace {}", shown));
+    }
+    // The first surface, if no tile took it. One placed anew may, on the
+    // workspace shown. On another it stays until a tile of the session's has a
+    // pane, because who hosts none may not switch workspaces.
+    let (mut spare, mut anchor) = if w0 == shown { (first, None) } else { (None, first.filter(|_| moved.is_empty())) };
+    let live = read_file(troot, "layout")
+        .and_then(|t| halcyond::chrome::parse_workspaces(&t))
+        .map_or(Vec::new(), |(live, _)| live);
+    let mut elsewhere = relayout::spill_order(shown, &live).filter(|_| declared);
+    let mut here = shown;
+    let strays: Vec<u32> = tiles.iter().filter(|(_, t)| t.surf.is_none()).map(|(&k, _)| k).collect();
+    let anew = !strays.is_empty();
+    'strays: for old in strays {
+        let Some(t) = tiles.get_mut(&old) else { continue };
+        loop {
+            let got = match spare.take() {
+                Some(s) => Ok(s),
+                None => Surface::open_storage_on(ring, UNSIZED, UNSIZED),
+            };
+            match got {
+                Ok(surf) => {
+                    if let Some(leaf) = leaf_hosting(troot, surf.id) {
+                        tag_pane(troot, leaf, &t.tag);
+                        t.surf = Some(surf);
+                        moved.push((old, leaf));
+                        anchor = None;
+                        if here != shown {
+                            say!("halcyond: tile {} moved to workspace {}: no room on {}", old, here, shown);
+                            away.push(old);
+                        }
+                        break;
+                    }
+                }
+                Err(TapError::Gone) => return Err(TapError::Gone),
+                Err(e) => say!("halcyond: tile {} not placed on workspace {} ({:?})", old, here, e),
+            }
+            // Full: the next workspace, for this tile and the ones after it.
+            loop {
+                let Some(n) = elsewhere.next() else { break 'strays };
+                if here != shown {
+                    if let Some(t) = read_file(troot, "layout") {
+                        fresh.note(&t);
+                    }
+                }
+                if verb_rc(troot, &format!("workspace {}", n)) >= 0 {
+                    here = n;
+                    break;
+                }
+            }
+        }
+    }
+    // A first surface nobody took leaves before the copies are.
+    drop(spare);
+    if here != shown {
+        if let Some(t) = read_file(troot, "layout") {
+            fresh.note(&t);
+        }
+        let _ = verb_rc(troot, &format!("workspace {}", shown));
+    }
+    drop(anchor);
+    // A pane made for a tile placed anew takes the focus. It goes back to the tile
+    // that had it, which may be one of those, unless that one is off screen now.
+    let had = focused.filter(|t| anew && !away.contains(t));
+    if let Some(&(_, leaf)) = had.and_then(|t| moved.iter().find(|m| m.0 == t)) {
+        let _ = verb_rc(troot, &format!("focus {}", leaf));
+    }
+    if let Some(text) = read_file(troot, "layout") {
+        fresh.note(&text);
+        let hidden = parse_leaves_all(&text);
+        away.extend(moved.iter().filter(|&&(_, l)| hidden.iter().any(|h| h.id == l && h.hidden)).map(|&(o, _)| o));
+    }
+    give_back_pixels(tiles, &away)?;
+    // Only a living compositor's answers are kept: `fresh` replaces the copies
+    // the next rebuild grows from, which a death part way through leaves
+    // short. One that died again gives them back at the next try.
+    ring.alive()?;
+    Ok((moved, fresh))
+}
+
+/// How long a rebuild waits for the compositor to ask for the pixels of the
+/// tiles it does not show.
+const GIVE_BACK_NS: u64 = 500_000_000;
+
+/// The tiles off screen give their pixels back before any tile takes its size:
+/// a size offered while a workspace was being rebuilt is then only noted, and
+/// the budget stays with what is on screen.
+fn give_back_pixels(tiles: &mut BTreeMap<u32, SessionTile>, away: &[u32]) -> Result<(), TapError> {
+    let end = libthyla_rs::time::monotonic_ns() + GIVE_BACK_NS;
+    loop {
+        let mut left = false;
+        for old in away {
+            let Some(surf) = tiles.get_mut(old).and_then(|t| t.surf.as_mut()) else {
+                continue;
+            };
+            if !surf.is_drawable() {
+                continue;
+            }
+            if let Some(ev) = surf.poll_suspend()? {
+                // Refused: a newer offer is on its way.
+                if matches!(surf.handle_storage(&ev), Err(TapError::Gone)) {
+                    return Err(TapError::Gone);
+                }
+            }
+            left |= surf.is_drawable();
+        }
+        if !left || libthyla_rs::time::monotonic_ns() >= end {
+            return Ok(());
+        }
+        let _ = sleep(Duration::from_millis(1));
+    }
+}
+
+/// Every tile's terminal at once, at the session's end: hung up together, with
+/// those hung up before, then waited for.
+fn end_terminals(tiles: Vec<SessionTile>, mut dying: Vec<Dying>) {
+    let now = libthyla_rs::time::monotonic_ns();
+    dying.extend(tiles.into_iter().map(|t| t.hang_up(now)));
+    loop {
+        reap_dying(&mut dying);
+        if dying.is_empty() {
+            return;
         }
         let _ = sleep(Duration::from_millis(TEARDOWN_POLL_MS));
-        waited += TEARDOWN_POLL_MS;
-    }
-    for (mut child, leaf) in pending {
-        let _ = child.kill();
-        let _ = child.wait();
-        say!("halcyond: tile {} killed after the hangup grace", leaf);
     }
 }
 

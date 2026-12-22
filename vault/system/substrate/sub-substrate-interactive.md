@@ -61,7 +61,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-10
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -168,6 +168,9 @@ qualify a thirty-two-controller/multiple-session allocation guarantee.
   passes an argument on to expect, or through a variable set to a literal, and its
   last line counts the ones it cannot read. It does not see a line whose text is all
   variable with its newline written separately, nor a writer helper it does not name.
+- `sak_glass.py` takes the trusted screen's ground colour from Lictor's `render.rs`, by
+  the text of `BG`'s declaration. `build.sh` runs it without a capture, so a declaration
+  it cannot find fails the build and not the four scenarios that read the glass.
 - Scenario exit 77 = SKIP (a missing optional host artifact).
 
 ## Mechanism
@@ -458,6 +461,15 @@ forked scenario inherits the tree-wide reaper and runs it on the way out.
 That is #59's cross-tree shootout reproduced *inside* one tree, presenting
 as "qemu GONE, guest healthy" — indistinguishable from a guest fault, and
 exactly the shape this project keeps mistaking for load.
+
+**A script ends its own VM, however it ends.** The serial is a socket, so the VM
+is a background process that no pty hangs up. `lc_boot` therefore puts
+`lc_vm_kill` on the script's exit handler, in front of the handler a scenario
+has set itself (expect keeps one; a scenario that sets its own AFTER `lc_boot`
+replaces both and has to call `lc_quit`). The reapers above are the wrapper's.
+`tools/warp-host.sh` runs its scripts without the wrapper, and until this rule a
+script that ended on `lc_pass` left a 2 GiB VM on the GL host for the next leg
+to meet.
 
 **In-tree concurrency with any other VM is refused up front (#217, refined by
 #224).** The `EXIT` trap is still tree-wide, so a VM this script never started —

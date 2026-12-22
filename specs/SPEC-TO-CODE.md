@@ -42,7 +42,7 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 | Spec action | Source location | Notes |
 |---|---|---|
 | `Init` | `kernel/proc.c::proc_init` + `kernel/thread.c::thread_init` + `kernel/sched.c::sched_init(0)` | Bootstrap: kproc PID 0 + kthread TID 0 RUNNING on CPU0. cond=FALSE, waiters={} initial. P2-Cd: per-CPU `g_cpu_sched[]` initialized one CPU at a time as secondaries come online. |
-| `Yield(cpu)` | `kernel/sched.c::sched()` (RUNNING-state branch). **Also: timer-IRQ-driven preempt path** (P2-Bc): `arch/arm64/timer.c::timer_irq_handler` → `sched_tick` → sets `g_need_resched[cpu_idx]` when slice expires → `preempt_check_irq` (called from `arch/arm64/vectors.S` IRQ-return) → `sched()` performs the same RUNNING → RUNNABLE+insert+pick-next transition. The spec's Yield is non-deterministic; cooperative yield (sched() called from kernel code) and involuntary preempt (sched() called from preempt_check_irq) are observably indistinguishable. The atomicity that matters for NoMissedWakeup is preserved by sleep()'s spin_lock_irqsave bracketing the WaitOnCond body — preempt cannot fire mid-WaitOnCond. |
+| `Yield(cpu)` | `kernel/sched.c::sched()` (RUNNING-state branch). **Also: timer-IRQ-driven preempt path** (P2-Bc): `arch/arm64/timer.c::timer_irq_handler` → `sched_tick` → sets `g_need_resched[cpu_idx]` when slice expires → `preempt_check_irq` (called from `arch/arm64/vectors.S` IRQ-return) → `sched()` performs the same RUNNING → RUNNABLE+insert+pick-next transition. The spec's Yield is non-deterministic; cooperative yield (sched() called from kernel code) and involuntary preempt (sched() called from preempt_check_irq) are observably indistinguishable. The atomicity that matters for NoMissedWakeup is preserved by sleep()'s spin_lock_irqsave bracketing the WaitOnCond body — preempt cannot fire mid-WaitOnCond. | |
 | `Block(cpu)` | `kernel/sched.c::sched()` (SLEEPING-state branch) | Caller-set state SLEEPING; sched() leaves prev out of run tree. P2-Bb path is via sleep(); generic Block usable for postnote stop / etc. at Phase 2 close. |
 | `Wake(t)` | (deferred — generic non-cond wake) | At P2-Bb, all wakes go through wakeup(r) → ready(t). Generic Wake(t) lands when notes / signals at Phase 5. |
 | `Resume(cpu)` | implicit in `kernel/sched.c::pick_next` + `per_cpu_main` idle loop | Idle CPU pick-up. P2-Cdc: secondaries' `for(;;){sched(); wfi;}` loop is the explicit Resume — sched() picks any runnable thread from the per-CPU run tree (pick_next) or steals from a peer (try_steal), then runs. WFI returns on IPI_RESCHED (or any architectural event) and the loop body re-enters sched(). |
@@ -52,7 +52,7 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 | `BuggySleep(cpu)` | (none) | Same as above. |
 | **`Steal(stealer, victim)`** *(P2-Cg)* | `kernel/sched.c::try_steal` | **Cross-CPU work-stealing.** Stealer holds its own `cs->lock`; calls `spin_trylock` on each peer's `cs->lock` in turn. On success, walks bands top-down, picks first non-empty band's thread, calls `unlink(peer, stolen)`, releases peer's lock, rebases `stolen->vd_t` to caller's `cs->vd_counter++`. Atomic at the spec level; the impl's two-lock window is observably indistinguishable from a single atomic step because no other CPU can read victim's tree mid-unlink (peer's spin_trylock fails). Spec omits vd_t (deferred). |
 | **`BuggySteal(stealer, victim)`** *(P2-Cg)* | (none — bug class statically prevented) | Bug = adding to stealer's runq without removing from victim. The impl's `try_steal` always calls `unlink(peer, stolen)` between read and rebase; no code path exists that adds without removing. The static prevention is the lexical structure of `try_steal`. |
-| **`IPI_Send(src, dst)`** *(P2-Cg)* | `arch/arm64/gic.c::gic_send_ipi` | **GIC SGI send.** Writes `ICC_SGI1R_EL1` with TargetList encoding `(sgi_intid << 24) | (1 << target_cpu_idx)`. Sequence-number tracking is conceptual — the GIC has per-(SGI ID, recipient) pend bits with edge-trigger semantics, which collapse multiple sends of the same SGI to one delivery. The spec models per-pair monotonic seq-numbers because IPI ordering is what matters at the protocol level; whether the underlying transport collapses or queues is an impl detail. v1.0 callers: `kernel/test/test_smp.c::smp.ipi_resched_smoke`, `smp.work_stealing_smoke`. P5+ callers: scheduler wakeup() to a sleeping CPU, TLB shootdown, etc. |
+| **`IPI_Send(src, dst)`** *(P2-Cg)* | `arch/arm64/gic.c::gic_send_ipi` | **GIC SGI send.** Writes `ICC_SGI1R_EL1` with TargetList encoding `(sgi_intid << 24) \| (1 << target_cpu_idx)`. Sequence-number tracking is conceptual — the GIC has per-(SGI ID, recipient) pend bits with edge-trigger semantics, which collapse multiple sends of the same SGI to one delivery. The spec models per-pair monotonic seq-numbers because IPI ordering is what matters at the protocol level; whether the underlying transport collapses or queues is an impl detail. v1.0 callers: `kernel/test/test_smp.c::smp.ipi_resched_smoke`, `smp.work_stealing_smoke`. P5+ callers: scheduler wakeup() to a sleeping CPU, TLB shootdown, etc. |
 | **`IPI_Deliver(src, dst)`** *(P2-Cg)* | `kernel/smp.c::ipi_resched_handler` (per-type handler dispatched by `arch/arm64/gic.c::gic_dispatch`) | **GIC SGI delivery.** `gic_dispatch` reads `ICC_IAR1_EL1` to get INTID, looks up the registered handler by INTID, invokes it, then `ICC_EOIR1_EL1`. For IPI_RESCHED at v1.0, the handler increments a per-CPU counter and returns. The "consume head of FIFO" semantics is enforced by the GIC's edge-trigger + arbitration: SGIs of the same INTID + same priority are processed in send order per ARM IHI 0069 §11.2.3. |
 | **`BuggyIPI_Deliver(src, dst)`** *(P2-Cg)* | (none — bug class statically prevented) | Bug = handler processes IPIs out of send order. The GIC SGI hardware enforces FIFO per (src, INTID, dst) at equal priority; impl-level handler does not buffer or reorder. If future IPI types are introduced at distinct priorities (TLB shootdown urgent, etc.), this static prevention degrades to "FIFO per (src, type, dst)" rather than "FIFO per (src, dst)" — the spec would need refinement to per-type queues at that point. |
 
@@ -571,7 +571,6 @@ TLC-clean at `VmoIds = {v1, v2}, MaxRefs = 2, Threads = {t1, t2}` — 100 distin
 |---|---|
 | `RefcountConsistent` (counts = 0 if not in vmos) | The impl's struct Burrow is allocated/freed via SLUB; counts are part of the struct. Before allocation: no struct Burrow exists, so counts are not addressable; "not in vmos" maps to "no Burrow struct allocated yet." After `burrow_free_internal` (counts reach 0 + magic clobbered), subsequent `burrow_ref` / `burrow_acquire_mapping` extincts via the magic check (`v->magic != VMO_MAGIC`), pinning the "freed Burrows must not be referenced" half of `RefcountConsistent`. |
 | `NoUseAfterFree` (pages alive iff at least one count > 0) | `burrow_unref` and `burrow_release_mapping` both check `(handle_count == 0 AND mapping_count == 0)` after their decrement; if true, free via `burrow_free_internal`. The dual check is the runtime enforcement of I-7. `burrow_free_internal` additionally asserts both counts == 0 at entry — defense-in-depth against a hypothetical bypassing caller. The type-dispatched switch in `burrow_free_internal` releases the per-type backing resource (free_pages / kobj_mmio_unref / kobj_dma_unref) symmetrically with `burrow_create_*`'s ref-acquire. |
-
 | `NoRecordAfterFree` (the record is only ever on a live Burrow) | No API writes a record after a drop: the claim runs inside the drop's hold, and the only other writer, `burrow_charge_record`, stamps a region nobody else can reach yet. `burrow_free_internal` clobbers `magic`, so a stray write would meet the magic checks. |
 | `RefundExactlyOnce` (no double refund; a freed Burrow's charge has been refunded) | `burrow_charge_claim_locked` is read-and-clear under the leaf lock and qualifies only for `payer`'s own address space; the settled cores return the amount once, and each caller refunds on a nonzero scalar. |
 
@@ -607,6 +606,10 @@ Pins ARCH §28 invariants:
 
 - **I-10** — Per-9P-session tag uniqueness.
 - **I-11** — Per-9P-session fid identity is stable for fid's open lifetime.
+  Since 2026-12-21 under recycled numbers (ARCH 21.12 part 4): `srv` and
+  `server_fids` model a server that executes requests in any order, and
+  `NumberExclusive` says no walk it has yet to execute names a number it has
+  bound, or one another such walk names.
 
 Plus two composition-layer properties from ROADMAP §7 + Stratum's
 `OS-INTEGRATION.md` §3 (pipelined client correctness):
@@ -628,21 +631,32 @@ Plus two composition-layer properties from ROADMAP §7 + Stratum's
 | `9p_client_buggy_fid_after_clunk.cfg` | IO on fid not in `bound_fids` (use after Tclunk) | `FidStability` (I-11) |
 | `9p_client_buggy_ooo_match.cfg` | Rmsg with tag T paired with `outstanding[fake_t]`'s op (wrong-tag mis-match) | `TagAndOpAccounting` |
 | `9p_client_buggy_unbounded.cfg` | Send fires past `MaxWindow` (no back-pressure) | `BoundedOutstanding` |
+| `9p_client_buggy_free_at_tclunk.cfg` | A number is free once its Tclunk is sent, so the next walk names it while the server still has it bound | `NumberExclusive` (I-11) |
+| `9p_client_buggy_free_at_abandon.cfg` | The number of a walk its caller abandoned is free at once, so a second walk names it while the server may still bind it | `NumberExclusive` (I-11) |
+| `9p_client_buggy_bind_any_answer.cfg` | The client binds a walk's fid whatever the answer was, so it holds a fid the server refused | `BoundAtServer` |
 
 ### TLC posture
 
-| cfg | Verdict | States generated / distinct / depth |
-|---|---|---|
-| `9p_client.cfg` (correct) | **Model checking completed. No error has been found.** | 462 / 197 / 9 |
-| `9p_client_buggy_tag_collision.cfg` | Invariant violated (expected) | 50 / 42 / depth 5 |
-| `9p_client_buggy_fid_after_clunk.cfg` | Invariant violated (expected) | 68 / 52 / depth 6 |
-| `9p_client_buggy_ooo_match.cfg` | Invariant violated (expected) | 60 / 45 / depth 5 |
-| `9p_client_buggy_unbounded.cfg` | Invariant violated (expected) | 64 / 47 / depth 5 |
+`specs/check-9p-client.sh` judges each cfg by the invariant it must report and
+pins the distinct states (`-workers 1`; TLC 2026-12-21):
 
-Bounded model: `TagIds = {t1, t2, t3}` (3 tags); `FidIds = {root, f1}`
-(2 fids); `RootFid = root`; `MaxWindow = 2`; `MaxOps = 3`. State space is
-small (<200 distinct) but every bug class reaches its violation in ≤ 6 steps
-— the spec's invariants catch each bug at the buggy-action step.
+| cfg | Verdict | Distinct states |
+|---|---|---|
+| `9p_client.cfg` (correct) | No error | 29210 |
+| `9p_client_buggy_tag_collision.cfg` | `TagAndOpAccounting` violated | 14 |
+| `9p_client_buggy_ooo_match.cfg` | `TagAndOpAccounting` violated | 112 |
+| `9p_client_buggy_async_clunk_tag_leak.cfg` | `TagAndOpAccounting` violated | 593 |
+| `9p_client_buggy_fid_after_clunk.cfg` | `FidStability` violated | 9 |
+| `9p_client_buggy_unbounded.cfg` | `BoundedOutstanding` violated | 41 |
+| `9p_client_buggy_free_at_tclunk.cfg` | `NumberExclusive` violated | 346 |
+| `9p_client_buggy_free_at_abandon.cfg` | `NumberExclusive` violated | 87 |
+| `9p_client_buggy_bind_any_answer.cfg` | `BoundAtServer` violated | 86 |
+
+The clean cfg has 3 tags, 3 fids (the root and two), `MaxWindow = 2` and
+`MaxOps = 5`; the buggy ones 2 fids and `MaxOps = 3`, which is enough for each
+to reach its violation. Until 2026-12-21 the model had no server: a walk could
+name a number whose Tclunk was still out and every invariant held (197 distinct
+states, clean).
 
 ### State machine
 
@@ -657,12 +671,15 @@ small (<200 distinct) but every bug class reaches its violation in ≤ 6 steps
 | `SendIO(t, fid)` — symlink / mknod / link / mkdir / unlinkat / renameat | Send `Tsymlink` / `Tmknod` / `Tlink` / `Tmkdir` / `Tunlinkat` / `Trenameat` (read-or-mutation-shaped; concurrent ops on same dfid permitted) | `kernel/9p_session.c::p9_session_send_symlink` / `_mknod` / `_link` / `_mkdir` / `_unlinkat` / `_renameat` (use the matching `p9_build_*`). Send-time precondition: dfid bound (+ fid bound for link). Dispatcher: qid-shape Rmsgs populate `out->created_qid`; empty-body Rmsgs are header-only validation. **Landed at P5-wire-mutation.** |
 | `SendIO(t, fid)` — readlink | Send `Treadlink` on tag `t` for `fid` (read-shaped; concurrent permitted) | `kernel/9p_session.c::p9_session_send_readlink` (uses `p9_build_treadlink`). Send-time precondition: fid bound. Dispatcher: surfaces zero-copy `out->readlink_target` + `out->readlink_target_len`. **Landed at P5-wire-mutation.** |
 | `SendIO(t, fid)` — rename | Send `Trename(fid, dfid, name)` on tag `t` (mutation-shaped; fid-exclusive — server-side identity moves) | `kernel/9p_session.c::p9_session_send_rename` (uses `p9_build_trename`). Send-time precondition: fid + dfid bound + no other in-flight op on fid. Dispatcher: Rrename is body-empty header validation. **Landed at P5-wire-mutation.** |
-| `SendClunk(t, fid)` — async | `p9_client_clunk_async` (FID-LIFECYCLE): the fire-and-forget Tclunk. The SPEC IS UNCHANGED for the clean model -- SendClunk already unbinds at send + holds the tag until `ReceiveOp(t)` frees it, and the spec never modeled a blocking submitter; `ReceiveOp` on a clunk tag IS the ownerless drain (who drains is below the abstraction; impl: a later op's elected reader via the #845 dispatch arm -> `clear_outstanding`). NEW buggy action `BuggyAsyncClunkLeakReceive` (+ `9p_client_buggy_async_clunk_tag_leak.cfg`): the ownerless Rclunk consumed off the wire WITHOUT freeing the tag -- a permanently burned `outstanding[]` slot; caught by `TagAndOpAccounting`. The impl's monotonic never-reused fid allocator makes the spec's finite-FidIds reuse traces a SUPERSET of the impl's. |
+| `SendClunk(t, fid)` — async | `p9_client_clunk_async` (FID-LIFECYCLE): the fire-and-forget Tclunk. The SPEC IS UNCHANGED for the clean model -- SendClunk already unbinds at send + holds the tag until `ReceiveOp(t)` frees it, and the spec never modeled a blocking submitter; `ReceiveOp` on a clunk tag IS the ownerless drain (who drains is below the abstraction; impl: a later op's elected reader via the #845 dispatch arm -> `clear_outstanding`). NEW buggy action `BuggyAsyncClunkLeakReceive` (+ `9p_client_buggy_async_clunk_tag_leak.cfg`): the ownerless Rclunk consumed off the wire WITHOUT freeing the tag -- a permanently burned `outstanding[]` slot; caught by `TagAndOpAccounting`. Its fid's number is held until that receive (`Reserved`), as the code holds the slot until the Rclunk (`slot_release`). | |
 | `SendIO(t, fid)` — weft | Send `Tweft(fid)` on tag `t` (Weft-6; read-shaped — queries the flow's stable share_id + ring geometry; idempotent on the netd side; concurrent ops permitted) | `kernel/9p_session.c::p9_session_send_weft` (uses `p9_build_tweft`). Send-time precondition: fid bound. Dispatcher: the `op->kind == P9_TWEFT` arm populates `out->weft_geom` by value (no rmsg alias) via `p9_parse_rweft`; no fid-table mutation. `kernel/9p_client.c::p9_client_weft` copies the geom out. **Landed at Weft-6a-1.** This composes the existing `SendIO`/`ReceiveOp` tag-and-fid machinery (no `9p_client.tla` change; the buggy cfgs re-ran green). |
 | `SendIO(t, fid)` — lock / getlock | `Tlock` / `Tgetlock` on tag `t` for `fid` (read-shaped; B-3h) | `kernel/9p_session.c::p9_session_send_lock` / `p9_session_send_getlock`, driven by `kernel/9p_client.c::p9_client_lock` / `p9_client_getlock` |
 | `SendIO(t, fid)` — other families | `Tsync` / `Treflink` / `Tfallocate` / `Tfadvise` / xattr family on tag `t` for `fid` | Wire builders deferred to P5-wire-lock / -xattr / -stratum-ext; session-side dispatch handlers extend `p9_session_dispatch_rmsg` at each landing. |
 | `SendWalk(t, src, new)` | Send `Twalk(fid=src, newfid=new, n_names=N)` on tag `t` | `kernel/9p_session.c::p9_session_send_walk` (uses `p9_build_twalk`). Send-time precondition: src bound, new not bound, new ≠ root, no other in-flight op on new. **Landed at P5-session.** |
 | `SendClunk(t, fid)` | Send `Tclunk(fid)` on tag `t`; Send-time unbind | `kernel/9p_session.c::p9_session_send_clunk` (uses `p9_build_tclunk`). Send-time-unbinds fid from `bound_fids` BEFORE storing the outstanding entry. Send-time precondition: fid bound, fid ≠ root, no other in-flight op on fid. **Landed at P5-session.** |
+| `Reserved(f)` in `SendWalk` | A walk's build takes a number no request without an answer holds | `kernel/9p_session.c::walk_slot` (the lowest FREE slot) + `slot_reserve`; for mkdir's second fid `p9_session_hold_slot` takes the number before the Tmkdir and `p9_session_send_walk_held` builds the walk into it (outside the model: no other request is handed the number meanwhile); `slot_release` frees it at the Rclunk, a refused or partial walk, a take-back that sent nothing, or the Rflush. Witnesses: `9p_fid_table.reuse_after_release`, `9p_fid_table.flushed_walk_holds_slot`. |
+| `Abandon(t)` / `ServerCancel(t)` | A walk's caller gives up and a Tflush goes out; the server answers it by never executing a walk it had not started | `kernel/9p_client.c`'s Tflush on abandon (#845): the tag waits for the Rflush (`awaiting_flush`) and the slot with it (`holds_slot`); a late Rwalk binds the fid and the orphan sink clunks it. |
+| `ServerExecute(t)` / `ServerRefuse(t)` | The server's side, in any order | Stratum and the in-tree servers: a fid is gone before its Rclunk is sent, and a refused or partial walk binds nothing. |
 | `ReceiveOp(t)` | Receive `Rmsg.tag == t`; apply mutation per stored op kind | `kernel/9p_session.c::p9_session_dispatch_rmsg` (uses `p9_peek_header` + per-type `p9_parse_*`). Tag-indexed lookup pairs Rmsg with the correct outstanding op; Rlerror handled as a generic error response without fid mutation; type-mismatch rejected. **Landed at P5-session.** The model's Send puts tag and frame on the wire in one step, so a reply always follows its request. In the code a tag is taken before its frame is on the wire, and `kernel/9p_client.c::demux_frame_locked` latches the session dead on a reply on any active tag whose frame has not reached the wire (`struct p9_outstanding::sent`, set at every push; R19 and R20, 2026-12-08), which keeps the code inside the model; the spec and its cfgs are unchanged. |
 
 ### Modeling abstractions
@@ -694,6 +711,11 @@ small (<200 distinct) but every bug class reaches its violation in ≤ 6 steps
 | Buggy: fid after clunk | `specs/9p_client_buggy_fid_after_clunk.cfg` |
 | Buggy: out-of-order match | `specs/9p_client_buggy_ooo_match.cfg` |
 | Buggy: unbounded outstanding | `specs/9p_client_buggy_unbounded.cfg` |
+| Buggy: ownerless Rclunk leaks its tag | `specs/9p_client_buggy_async_clunk_tag_leak.cfg` |
+| Buggy: number free at the Tclunk | `specs/9p_client_buggy_free_at_tclunk.cfg` |
+| Buggy: number free at the abandon | `specs/9p_client_buggy_free_at_abandon.cfg` |
+| Buggy: a refused walk binds | `specs/9p_client_buggy_bind_any_answer.cfg` |
+| Checker | `specs/check-9p-client.sh` |
 
 ### Phase 5 impl progress
 
@@ -1657,6 +1679,12 @@ C6 (spec-first) adds identity: `pidtid`, the threads whose tid is the pid
 | `ExecClaim(s)` with `BUGGY_PID_AT_CLAIM` | (none -- the execer taking the pid in the claim's hold, while the old main may still be linked and live) | `thread_reap_buggy_pid_at_claim` violates `PidNamesOne` |
 | `WaitPid` (C1: frees only the Proc, once the count read under the zombie's thread lock is zero) | `kernel/proc.c::wait_pid_for`: after `proc_unlink_child`, waits for `thread_count == 0` read under the zombie's `threads_lock`, then `proc_free` | `ProcFreedLast`, `EventuallyReaped`; `thread_reap_buggy_waitpid_unlocked` (a bare load of the count) violates `ProcFreedLast` |
 
+2026-12-14 (vote M87): `thread_release`, under `AdmitFree`'s `thread_free_unlinked` and every
+joiner's and creator's free, refuses a thread a run tree has taken that has not exited
+(`Thread.queue_mark`) instead of walking the run trees for it. The model's frees are the
+resume path's and the creator's of a thread never admitted, neither of which a run tree has
+held, so no action changes; its cfgs re-ran with the batch's TLC (thyla-pi (Raspberry Pi 5), TLC 2.19, the checker's flags `-workers 1 -deadlock -lncheck final`, 2026-12-14): thread_reap.cfg clean, 9494 distinct states, the checker's pin, and each of its 14 buggy cfgs reports the property the checker names.
+
 What the model does not see, so the green reads no larger: two Procs (the
 one-thread-lock-per-CPU rule, which the kernel asserts under KERNEL_TESTS), the
 death-wake walk itself (`death_wake.tla`), CPUs (the reaper running before its CPU
@@ -1760,7 +1788,7 @@ on_cpu handoff, stealing, and `Place`. TLC-green (2-CPU + 3-CPU cfgs).
 
 `SYS_YIELD` (#33) adds NO spec change: `sched_yield_hint`'s dispatch path IS
 `StartSwitch(kind="yield")`, and its fast path (skip `sched()` when the only
-local tree occupant is the pinned idle — the TI-4c `cpu_has_surplus_for_kick`
+local tree occupant is the pinned idle — the `cpu_has_queued_work` head
 peek) is a model *stutter* (no state change), trivially within the envelope.
 
 Pre-commit gate: `sched_alpha.cfg` + `sched_alpha_3cpu.cfg` clean on any
@@ -1787,7 +1815,7 @@ the KERNEL mechanism; the warden is the implicit actor driving Confer/Revoke.
 |---|---|---|
 | `Confer(d, N, A)` | `kernel/allowance.c::proc_confer_allowance` (the warden's set-once-at-spawn grant) | the conferred set ⊆ node (ConferredWithinNode — the warden's grant policy) |
 | `CreateBegin(d, r)` | `kernel/allowance.c::allowance_permits` (the lock-free gate) at `kernel/syscall.c::sys_{mmio,irq,dma}_create_handler` | the gate check: r ∈ allowance |
-| `CreateCommit(d)` | `kernel/allowance.c::allowance_handle_alloc` (re-check `revoked` under `allowance->lock` then `handle_alloc`) | HandlesWithinAllowance — the revoke-vs-create race loses nothing |
+| `CreateCommit(d)` | `kernel/allowance.c::allowance_handle_alloc` (re-check `revoked` under `allowance->lock` then `handle_alloc`; a revoked allowance aborts with `-T_E_ACCES`, an answer the model does not carry) | HandlesWithinAllowance — the revoke-vs-create race loses nothing |
 | `Revoke(d)` | `kernel/allowance.c::proc_revoke_allowance` (set `revoked`) + the caller's `proc_group_terminate` | RevokedFullyCleared — the handle-axis teardown |
 | (rfork inherit) | `kernel/allowance.c::allowance_clone_into` (in `rfork_internal`) | AllowanceWithinConferred — a child is never broader than its parent |
 
@@ -1817,7 +1845,9 @@ BEFORE the impl (spec `6db71fa`).
 |---|---|---|
 | `Admit(o)` | `kernel/loom.c::loom_submit_one` -> `p9_client_submit_async` (an async op goes in-flight) | (the op holds a tag; only on a live session) |
 | `ReplyComplete(o)` | `kernel/9p_client.c::demux_frame_locked` -> `loom_async_complete` -> `loom_post_cqe` (the #841 demux + the CQE post, one `c->lock` step) | (the ok terminal) |
-| `SessionDies(devgone)` | `kernel/9p_client.c::client_mark_dead_locked(c, true)` (each in-flight async op `on_complete(-P9_E_NODEV)`) -- reached automatically via `reader_recv_frame` returning `0` (peer-gone EOF) at the 3 reader sites, or explicitly via `p9_client_mark_devgone` | DeathResultFaithful (the devgone reason -> `err_devgone`), SessionDeathCompletes (no op left in-flight) |
+| `SessionDies(devgone)` | `kernel/9p_client.c::client_mark_dead_locked(c, true)` (each in-flight async op `on_complete(-P9_E_NODEV)`) -- `ReaderSeesEof`: `reader_recv_frame` returning `0` (peer-gone EOF) at the 3 reader sites; `SenderRefused`: a send refused with `P9_TRANSPORT_HUNGUP` at the 6 send sites; or explicitly via `p9_client_mark_devgone` | DeathReasonFaithful (whoever meets it), DeathResultFaithful (the devgone reason -> `err_devgone`), SessionDeathCompletes (no op left in-flight) |
+| `PeerGoes` | `kernel/srvconn.c::srvconn_teardown` (both rings' EOF in one critical section), a pipe's last reader closing | (the client has not noticed yet) |
+| `LateSubmit(o)` | `p9_client_submit_async`'s `c->dead` arm: completes at once with `client_death_status_locked` | DeathResultFaithful |
 | `SessionDies(transport)` | `client_mark_dead_locked(c, false)` (the existing ~8 protocol/error sites + `reader_recv_frame` returning `-1`) | DeathResultFaithful (a transport death -> `err_transport`, the unchanged `-EIO`) |
 | `LateReply(o)` (buggy double) | the impl forecloses it: `demux_frame_locked` drops the tag's registration BEFORE completing, so a late reply on a death-completed op dispatches OWNERLESS (no 2nd CQE) | NoDoubleTerminal |
 | `Reap(o)` | userspace advances `cq_head` | (drains the CQ) |
@@ -1828,7 +1858,9 @@ reply-vs-death race), DevgoneOnlyFromDevgoneSession, ResultSetIffTerminal,
 ViaDeathImpliesDead + the `EventuallyTerminates` liveness witness.
 
 Pre-commit gate: `loom_devgone.cfg` clean GREEN + `loom_devgone_liveness.cfg` +
-the 3 buggy cfgs (`loom_devgone_buggy_drops_reason` [-> DeathResultFaithful: the
+the 5 buggy cfgs (`loom_devgone_buggy_sender_generic` [-> DeathReasonFaithful: a send
+that meets the death first] / `loom_devgone_buggy_late_submit` [-> DeathResultFaithful:
+an op after the death] / `loom_devgone_buggy_drops_reason` [-> DeathResultFaithful: the
 pre-step-4 behavior masking devgone] / `loom_devgone_buggy_leaks_inflight` [->
 SessionDeathCompletes: an op hangs past removal] / `loom_devgone_buggy_double` [->
 NoDoubleTerminal]) confirmed failing on any change to the death-reason threading,
@@ -2009,7 +2041,7 @@ TLC 2026-10-07, `-workers 1 -lncheck final`. Checker: `specs/check-tag-pool.sh`
 (`FlushAlwaysFits`), `.async_share_leaves_sync_tags` + `.async_full_tag_pool_is_eagain`
 (the async share).
 
-## fid_table.tla — the 9P fid table: a walk that finds it full waits while a reply is owed, else ENFILE (2026-11-25; model-first; reworked at the round-1 audit; KClose's fairness dropped at round 2, every count unchanged)
+## fid_table.tla — the 9P fid table: a walk that finds it full waits while a reply is owed, else ENFILE (2026-11-25; model-first; reworked at the round-1 audit; KClose's fairness dropped at round 2, every count unchanged; remodelled 2026-12-15 for FT-3, below)
 
 Written before the code for `dec-2026-11-25-fid-table` (ARCH 21.12, votes
 M50 + M52), because the defect is a liveness failure: one process filled a
@@ -2039,12 +2071,40 @@ a slot is owed).
 
 | Cfg | Verdict | States |
 |---|---|---|
-| `fid_table.cfg` | clean: TypeOK, SlotsFit; WalkProgress | 1002 distinct |
-| `fid_table_buggy_refuse_at_once.cfg` | WalkProgress violated (the as-built kernel: EIO whenever full, nothing read) | 957 distinct |
-| `fid_table_buggy_wait_no_read.cfg` | WalkProgress violated (a waiter that does not read waits on replies nobody reads) | 957 distinct |
-| `fid_table_buggy_pump_staged.cfg` | WalkProgress violated (a waiter reads with the only reservation staged; the take-back sends no frame) | 1137 distinct |
+| `fid_table.cfg` | clean: TypeOK, SlotsFit, ReserveHolds; WalkProgress, Truthful, NeverShrinks (two exempt walkers: an exempt ENFILE is reachable) | 6351 distinct (FT-2's: 1002) |
+| `fid_table_reserve.cfg` | clean, the same checks with one exempt walker (two that are not exempt can reach the reserve) | 4765 distinct |
+| `fid_table_buggy_refuse_at_once.cfg` | WalkProgress violated (the as-built kernel: EIO whenever full, nothing read) | 6358 distinct (FT-2's: 957) |
+| `fid_table_buggy_wait_no_read.cfg` | WalkProgress violated (a waiter that does not read waits on replies nobody reads) | 4797 distinct (FT-2's: 957) |
+| `fid_table_buggy_pump_staged.cfg` | WalkProgress violated (a waiter reads with the only reservation staged; the take-back sends no frame) | 7015 distinct (FT-2's: 1137) |
+| `fid_table_buggy_enomem_while_owed.cfg` | Truthful violated (ENOMEM for want of a chunk while a reply is owed) | 34 distinct |
+| `fid_table_buggy_no_reclaim.cfg` | Truthful violated (ENFILE while the kernel parks or queues a fid it will give back) | 227 distinct |
+| `fid_table_buggy_no_reserve.cfg` | ReserveHolds violated (a walk from a Proc that is not exempt takes the reserve) | 71 distinct |
+| `fid_table_buggy_wait_on_tcb.cfg` | WalkProgress violated (the cap's wait at the reserve boundary: two exempt walks that overlap forever hold a walker that is not exempt; vote M95) | 6917 distinct |
 
-TLC 2026-11-25, `-workers 1 -lncheck final`. Checker: `specs/check-fid-table.sh`
+**The FT-3 remodel (2026-12-15, ARCH 21.12 parts 3 to 7, votes M76/M77), before its code.** The table grows `Chunk` slots at a time up to `Cap` at the reservation (`alloc`, never shrinking); a walker's limit is `Cap`, or `Cap - Reserve` unless it is in `Exempt`; a close may PARK its fid (the dir-fid cache, the image cache: bound, charged to nobody, `parked`), and a walker with no slot reclaims them all (`Reclaim`, one pass: their Tclunks on the wire, `kclN` or `kclX` by the reclaiming walker's class, read by `KReadN`/`KReadX`). At the reserve boundary (vote M95) a walker that is not exempt waits only while a request of its class is owed or queued (`ReservedNE`, `QueuedNE`), needs one reclaim pass while it waits, its own or another walk's (`swept`, set for every waiting walk by any pass), and otherwise refuses; `AtReserve` picks `Truthful`'s weaker ENFILE clause there, and `BUGGY_WAIT_ON_TCB` restores the cap's wait, which the first clean run of this remodel showed two overlapping exempt walks can hold forever. A taken-back Tclunk is QUEUED to the closer (`kbound`, sent by `KClose` under weak fairness: FID-LIFECYCLE section 9's claim, assumed) or LEAKED when no queue entry could be had. `Grow` and `NoMem` (ENOMEM) are the chunk's two outcomes. Fairness: one strong-fairness condition over a waiter's exits (`Exit`: Take, Refuse, NoMem -- each ends the wait), weak fairness on `Grow` and `Reclaim` (the header argues why neither flickers forever with no exit enabled); one strong condition per action, 25 in all, made TLC's tableau too large to build in a 2.5 GB heap. `Truthful` is an action property on the refusals; `ReserveHolds` an invariant. Cfgs: 3 walkers, `Cap = 2`, `Chunk = 1`, `Reserve = 1`, `MaxParked = 1`, two of them exempt (`fid_table.cfg` and the cfgs built on it) or one (`fid_table_reserve.cfg`, `no_reserve`): with one exempt walker the reserve keeps the others to one slot, so an exempt walker never meets a full table; with two, only one walker is held to the reserve, so nothing can break it. A first cut with 4 walkers, `Cap = 4`, `Reserve = 2` and one exempt walker left its exempt ENFILE unreachable (a probe said so) and its liveness check unfinished after an hour (193,430 states). Reachability probes (throwaway, run beside it): ENOMEM, ENFILE at the reserve boundary, an exempt ENFILE, the table fully grown, a reclaim, a wait on a reclaimed Tclunk, a wait on the closer, a leaked fid, a boundary ENFILE while an exempt reply is owed, a boundary ENFILE with a fid parked again after the walk's pass, and a boundary wait on another such Proc's request are each reached (their `Never*` invariants or action properties violated). The per-Proc share and the account's count are outside the model: the share refuses before the table is read and waits for nothing. Code sites land with FT-3's code: `Grow` (the chunk at the reservation), `NoMem`, `Reclaim` (the dir-fid cache, then idle image entries on the session), `Park` (the hand-overs that uncharge the binder), the closer's queue counted as owed, and the class each reservation records.
+
+The FT-3 code sites (FT-3a1 to FT-3a3, 2026-12-15):
+
+| Spec action / term | Implementation site |
+|---|---|
+| `Grow(s)` | `p9_session_fid_room` -> `fid_grow` (a non-sleeping chunk under `c->lock`, at the reservation) |
+| `NoMem(s)` | `p9_session_fid_room`'s `P9_SLOT_NOMEM` (no chunk, and `slot_wait` finds nothing reserved or queued) -> `-P9_E_NOMEM` |
+| `Limit(s)` / `AtReserve(s)` | `slot_room`'s limit (`P9_SESSION_FIDS_MAX - P9_FID_RESERVE` for a Proc that is not exempt) / `p9_session_at_reserve` |
+| `ReservedNE` / `QueuedNE` | `p9_session.n_reserved_nonexempt` (each reservation's `slot_exempt`) / `n_queued_nonexempt` (the slot's `queued_ne` bit) |
+| `Park(s)` | `dev9p_close` -> `p9_client_dirfid_put` (one hold of `c->lock`: the Dev's table entry and handover PARK, the slot's `parked` bit, the binder uncharged); the last reference of a file only the image cache still keeps (`spoor_keep`, vote M110) -> `Dev.handover` -> `p9_client_fid_keep` (KEEP; the fid is given back once the image is idle) |
+| `Reclaim(s)` | `client_await_slot_locked`'s pass -> the client's `reclaim` hook (`attached_reclaim` -> `dev9p_reclaim`: `image_cache_reclaim_dev`, then every parked dir fid, `p9_client_dirfid_drain`), Tclunks in the walk's class; `swept` = a pass begun since the walk asked gave a fid back (`c->reclaim_gave`). The model's pass is one step; the code's is not, so a session runs one at a time (`c->reclaiming`), and a walk is refused only once one begun since it asked has ended (`c->reclaims`); beside another walk's pass it still takes a free slot and reads an owed reply (`Take`, `Recv`). A slot held for a walk to come (`n_held_slots`) is one more bound fid here: in use, and waited for by nobody |
+| `CTakeBack(s)` -> `kbound` | `p9_attached_defer_close` / the orphan sink -> handover QUEUE (the `queued` bit); a take-back of the closer's own Tclunk queues it again (`clunk_queued`) |
+| `KClose(s)` | the closer's `p9_client_clunk_async_for`: its build clears the bit; a Tclunk never sent -> `p9_client_fid_unqueue` + a progress signal |
+| `Queued` in `Refuse`/`Recv` | `slot_wait(s, reserved, queued)`: a queued fid alone is `P9_SLOT_STAGED` (park for the closer's push), never `FULL` |
+
+Witnesses: `9p_fid_table.handover`, `9p_client.full_fid_reclaim_rescues_walk` (one pass at the boundary;
+the control is refused at once), `9p_client.full_fid_reclaim_one_pass_at_boundary` (no second pass at the
+boundary once one gave a fid back, the walk's own or another's), `9p_client.full_fid_reclaim_no_repeat`
+(a pass that gave nothing back is not repeated without a wait or a park),
+`9p_client.dev9p_reclaim_clunks_parked`, `image.reclaim_dev_takes_only_its_idle`,
+`image.reclaim_counts_what_it_closes`, `dev9p.image_keeps_charge_while_open`.
+
+TLC 2026-11-25, `-workers 1 -lncheck final`; the FT-3 remodel 2026-12-15 on thyla-pi (Raspberry Pi 5), the same flags. Checker: `specs/check-fid-table.sh`
 (verdicts by name, counts pinned; negative control: a wrong clean pin and the
 clean cfg listed as buggy each fail it). Regressions: the kernel tests
 `9p_client.full_fid_*` (`full_fid_staged_slot_parks` is `BUGGY_PUMP_STAGED`'s)
@@ -2351,7 +2411,7 @@ Spec action ↔ impl mapping (OWED — the impl lands across Weft-2..7; the plan
 sites, from the spec header):
 
 - `RebindFlowCap` ↔ a clunk + reuse / revoke-rebind of the `/net` data fid (the flow cap binding) — the `loom.tla` `UserRegister` analog.
-- `Register` ↔ `SYS_LOOM_REGISTER` of a payload page within the per-flow shared Burrow (the I-30 buffer pin) — Weft-2 (cross-Proc Burrow-share) + Weft-6 (the per-flow binding). The per-flow ring registration is **Weft-6a-2**: `SYS_WEFT_SHARE` (`kernel/syscall.c::sys_weft_share_for_proc`) takes the I-30 **registration pin** (`kernel/weft.c::weft_share_register` → `burrow_ref`) + mints the kernel-scoped `share_id`; `SYS_WEFT_MAP` (`sys_weft_map_for_proc` → `weft_map_claimed`) claims it (`weft_share_claim`, consume-once) and `burrow_share_into`s the ring into the guest, recording the binding in `dev9p_priv->weft`. The **netd side** that supplies the registered ring is **Weft-6b-1**: `usr/netd/src/server.rs::h_weft` (dispatched on `P9_TWEFT`) → `Net::weft_ensure(N)` lazily `SYS_BURROW_ATTACH`es the per-flow ring, writes its geometry mirror (`libthyla_rs::weft::init_ring`), and `SYS_WEFT_SHARE`s it — one ring + one `share_id` per flow, idempotent on a repeat `Tweft`; the kernel's claim then realizes the guest-side map above.
+- `Register` ↔ `SYS_LOOM_REGISTER` of a payload page within the per-flow shared Burrow (the I-30 buffer pin) — Weft-2 (cross-Proc Burrow-share) + Weft-6 (the per-flow binding). The per-flow ring registration is **Weft-6a-2**: `SYS_WEFT_SHARE` (`kernel/syscall.c::sys_weft_share_for_proc`) takes the I-30 **registration pin** (`kernel/weft.c::weft_share_register` → `burrow_ref`) + mints the kernel-scoped `share_id`; `SYS_WEFT_MAP` (`sys_weft_map_for_proc` → `weft_map_claimed`) claims it (`weft_share_claim_offered`, consume-once, and only for the Proc that made the share: WHO may claim is not modelled, `Init` takes the share as already in both, so that rule is prose and the tests `9p_srvconn_transport.weft_maps_the_servers_share` and `sys_attach_9p.claims_no_share`) and `burrow_share_into`s the ring into the guest, recording the binding in `dev9p_priv->weft`. The **netd side** that supplies the registered ring is **Weft-6b-1**: `usr/netd/src/server.rs::h_weft` (dispatched on `P9_TWEFT`) → `Net::weft_ensure(N)` lazily `SYS_BURROW_ATTACH`es the per-flow ring, writes its geometry mirror (`libthyla_rs::weft::init_ring`), and `SYS_WEFT_SHARE`s it — one ring + one `share_id` per flow, idempotent on a repeat `Tweft`; the kernel's claim then realizes the guest-side map above.
 - `GuestPostDesc` / `GuestMutateDesc` ↔ the guest writes/mutates a `{addr,len}` `struct weft_desc` in the shared split-ring + release-bumps `weft_ring_hdr.prod_tail` — **Weft-3** (`kernel/weft.c`; the producer is the Weft-6 guest, exercised by `kernel/test/test_weft_ring.c::weft_post`).
 - `Consume` ↔ `kernel/weft.c::weft_ring_drain` copies each in-flight descriptor to kernel memory (the snapshot) + `weft_desc_valid` bounds-validates it against the registered payload region — **Weft-3** (`DescPinnedToSnapshot` + `ActedDescValidated` realized; the `loom_drain_sq` `ksqe = sqes[i]` discipline).
 - `NetdAct` ↔ the consumer reads the payload IN PLACE at the validated `out[].addr` under the flow pin (no per-op re-check) + queues the smoltcp send — the validated snapshot is **Weft-3** (`weft_ring_drain`'s `out[]`); the F_NOTIF holder-set arm (`holders := Holders`) is **Weft-5** (`kernel/weft.c::weft_notif_arm`); the **live netd in-place read + smoltcp queue is Weft-6b-2** — `usr/netd/src/server.rs::h_weftio` reads `ring_va + payload_off + off` for `len` and calls `data_send`, driven by the `Tweftio(off,len,WRITE)` the kernel write fast-path issues (`kernel/dev9p.c::dev9p_weft_try_write` validates the syscall-arg descriptor via `kernel/weft.c::weft_binding_validate_write` against the binding's `weft_ring_view` — the synchronous sibling of the descriptor-ring `Consume`, sourced from a trusted register-passed arg). The batched descriptor-ring drive (`weft_ring_drain` live via Loom) + the F_NOTIF posting are Weft-6c/6b-3.
@@ -2470,14 +2530,25 @@ busy-side push of ALREADY-QUEUED work to an idle peer, the leg the 1 kHz periodi
 tick used to cover by pull-polling (its removal at TI-3 was the 2.4x boot
 regression). See `docs/TICKLESS-IDLE.md` §9 (TI-4) + ARCH §8.6 / §8.10 / §25.2.
 
-### Model ↔ impl (impl LANDED at TI-4c — `kernel/sched.c::sched_tick` + `cpu_has_surplus_for_kick`)
+### Model ↔ impl (impl LANDED at TI-4c — `kernel/sched.c::sched_tick` + `cpu_has_surplus_for_kick`; the predicate refined 2026-12-14)
 
-- `surplus[cpu]` ↔ `cpu_has_surplus_for_kick(cs)`: a non-NULL INTERACTIVE/NORMAL
-  `run_tree[]` head (the running thread is unlinked while running, so a queued
-  head IS the migratable surplus). Lock-free relaxed head read (the
-  `sched_has_runnable_work` discipline).
+- `surplus[cpu]` ↔ `cpu_has_surplus_for_kick(cs, NULL)` (since 2026-12-14,
+  operator vote M82): a thread in an INTERACTIVE/NORMAL `run_tree[]` band that
+  is not `cpu_pinned` -- `try_steal`'s own predicate, found by walking past the
+  pinned threads under `spin_trylock(&cs->lock)` (a held lock: no kick this
+  tick). Its pre-check is the lock-free relaxed head read `cpu_has_queued_work`
+  (the `sched_has_runnable_work` discipline). Until 2026-12-14 the head read WAS
+  the predicate, so a pinned head counted: `buggy_pinned` below.
+- `pinned[cpu]` ↔ a `cpu_pinned` thread queued in that CPU's INTERACTIVE/NORMAL
+  bands (a per-CPU kthread, a pinned test thread): `cpu_has_queued_work` sees
+  it, the kick's predicate and `try_steal` walk past it. `DrainPinned` is that
+  CPU running it, unfair like `DrainLocally`.
+- `futile` ↔ a kick whose peer's `try_steal` finds nothing to take: an IPI and a
+  wake-and-repark, every busy tick under the old predicate. The model's kick is
+  atomic; in the kernel a race (the work runs locally between the look and the
+  IPI) can still waste one kick, never one per tick.
 - `Overload(b, i)` ↔ the busy CPU's `sched_tick` tail: `if (g_sched_notify_enabled
-  && t != cs->idle && cpu_has_surplus_for_kick(cs)) sched_notify_idle_peer();` —
+  && t != cs->idle && cpu_has_surplus_for_kick(cs, NULL)) sched_notify_idle_peer();` —
   detects surplus + (inside the reused `sched_notify_idle_peer`) an idle peer
   (`idle_in_wfi`) and kicks it (`IPI_RESCHED`) to `try_steal`. The kick lifts the
   peer's park exactly as `sched_tickless`'s `PlaceWork` does (register-then-
@@ -2516,17 +2587,26 @@ regression). See `docs/TICKLESS-IDLE.md` §9 (TI-4) + ARCH §8.6 / §8.10 / §25
 - `sched_rebalance_buggy_nolift.cfg` (`BUGGY_KICK_NO_LIFT = TRUE`) ↔ the kick
   pushes work but does not lift the peer's park. `NoLostWake` (~(parked ∧
   pending)) VIOLATED — the register-then-observe obligation the kick must honor.
+- `sched_rebalance_buggy_pinned.cfg` (`BUGGY_KICK_PINNED = TRUE`) ↔ the kick's
+  predicate before 2026-12-14, the band head, which counts a pinned head: with
+  only pinned work queued the kick still wakes a peer, which takes nothing.
+  `NoFutileKick` (~futile) VIOLATED.
 
 ### TLC posture
 
 - `sched_rebalance.cfg` (clean, 3 CPUs): `TypeOK` + `NoLostWake` +
   `PendingImpliesNotRunning` + `SurplusImpliesRunning` + `ParkedImpliesRegistered`
-  + `RunningImpliesNotParked` + the `EventuallyParallelized` liveness (WF on
-  `Overload` + `Dispatch`). GREEN — 117 distinct states (295 generated; 289
-  before `Pull`, whose targets Overload + Dispatch already reach).
+  + `RunningImpliesNotParked` + `PinnedImpliesRunning` + `NoFutileKick` + the
+  `EventuallyParallelized` liveness (WF on `Overload` + `Dispatch`). GREEN — 153 distinct
+  states (419 generated) with `pinned`; 117 distinct (295 generated) before it, 289
+  generated before `Pull`, whose targets Overload + Dispatch already reach.
 - `sched_rebalance_buggy_nokick.cfg` (2 CPUs): `EventuallyParallelized` VIOLATED
-  (19 distinct with `Pull`, 15 before: an unfair pull may never fire).
-- `sched_rebalance_buggy_nolift.cfg` (2 CPUs): `NoLostWake` VIOLATED.
+  (26 distinct states, 48 generated with `pinned`; 19 distinct with `Pull`, 15 before: an unfair pull may
+  never fire).
+- `sched_rebalance_buggy_nolift.cfg` (2 CPUs): `NoLostWake` VIOLATED (24 distinct states, depth 4).
+- `sched_rebalance_buggy_pinned.cfg` (2 CPUs): `NoFutileKick` VIOLATED (24 distinct states, depth 4).
+- 2026-12-14 throwaway check on the `pinned` change: `Block` without its
+  `~pinned[c]` guard -> `PinnedImpliesRunning` VIOLATED (21 distinct states, depth 3).
 - 2026-11-20 throwaway checks on the `Pull` change: dropping `~parked[i]` ->
   `ParkedImpliesRegistered` violated (and `RunningImpliesNotParked` with that
   invariant removed); an `OnlyProducerRuns` invariant under `BUGGY_NO_KICK` ->
@@ -3579,7 +3659,7 @@ The G-2 action ↔ site map (the kernel share half):
   (`burrow_ref`) is the entry's liveness authority.
 - **`Map(g)`'s guard `armed[g] ∧ wstate[g] ∈ {woven, live}`** ↔ THREE
   composed kernel gates at `kernel/syscall.c::weft_map_claimed`:
-  (1) `weft_share_claim` — the consume-once LIVE-registry lookup (a claim
+  (1) `weft_share_claim_offered` — the consume-once LIVE-registry lookup (a claim
   after `SYS_WEFT_UNSHARE` finds nothing → fails closed; the R2-F5
   registry-removal-before-free + claim-re-check pair); (2)
   `weft_claimed_kind` — the kernel-minted-type authority + the server
@@ -3593,7 +3673,7 @@ The G-2 action ↔ site map (the kernel share half):
   land on a retiring weave — `MapStale` (the `map_after_retire`
   counterexample) is exactly the pre-G-2 gap (no unregister existed; a
   stale share stayed claimable until owner death).
-- **`Map(g)`'s `armed' = FALSE` (consume-once)** ↔ `weft_share_claim`'s slot
+- **`Map(g)`'s `armed' = FALSE` (consume-once)** ↔ `weft_share_claim_from`'s slot
   clear + pin transfer (`kernel/weft.c`; the regression
   `weft.share_register_claim` replay leg).
 - **`ClunkMap(g)`** ↔ `kernel/weft.c::weft_binding_clunk_unmap` (called from

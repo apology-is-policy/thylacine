@@ -1040,7 +1040,11 @@ void test_srvconn_client_send_blocking_backpressure(void) {
 static struct SrvConn   *g_pe_conn;
 static volatile u32      g_pe_ran_p, g_pe_ran_w;
 static volatile long     g_pe_ret_w, g_pe_drained;
-static u8                g_pe_payload[SRVCONN_RING_CAP + 256];
+#define PE_PAYLOAD_LEN (SRVCONN_RING_CAP + 256)
+static void *fx_pe_payload_slot;
+static u8 *fx_pe_payload(void) {
+    return test_fixture(&fx_pe_payload_slot, PE_PAYLOAD_LEN);
+}
 
 static int pe_cond_c2s_readable(void *arg) {
     struct SrvConn *cn = (struct SrvConn *)arg;
@@ -1083,8 +1087,8 @@ static void pe_poller(void *arg) {
 static void pe_writer(void *arg) {
     (void)arg;
     g_pe_ran_w++;
-    g_pe_ret_w = srvconn_client_send_blocking(g_pe_conn, g_pe_payload,
-                                              (long)sizeof g_pe_payload);
+    g_pe_ret_w = srvconn_client_send_blocking(g_pe_conn, fx_pe_payload(),
+                                              (long)PE_PAYLOAD_LEN);
     g_pe_ran_w++;
 }
 
@@ -1096,7 +1100,7 @@ void test_srvconn_client_send_blocking_poll_edge(void) {
     g_pe_ran_p = g_pe_ran_w = 0;
     g_pe_ret_w = -999;
     g_pe_drained = 0;
-    fill_pattern(g_pe_payload, sizeof g_pe_payload, 0x3C);
+    fill_pattern(fx_pe_payload(), PE_PAYLOAD_LEN, 0x3C);
 
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
@@ -1140,7 +1144,7 @@ void test_srvconn_client_send_blocking_poll_edge(void) {
     // #92-audit F1, the second survivor -- same reasoning as above.
     TEST_YIELD_UNTIL(g_pe_ran_w >= 2u && g_pe_ran_p >= 3u);
     TEST_EXPECT_EQ(g_pe_ran_w, 2u, "writer completed past the park");
-    TEST_EXPECT_EQ(g_pe_ret_w, (long)sizeof g_pe_payload,
+    TEST_EXPECT_EQ(g_pe_ret_w, (long)PE_PAYLOAD_LEN,
         "client_send_blocking delivered the WHOLE >cap payload");
     TEST_EXPECT_EQ(g_pe_ran_p, 3u, "poller drained after the edge");
 
@@ -1150,7 +1154,7 @@ void test_srvconn_client_send_blocking_poll_edge(void) {
     // guaranteed to be exactly c2s.cap (the smp8 gate exposed this
     // over-specification; task #28). The mechanism invariant: the poller woke
     // + drained something, and the WHOLE stream reconstructs intact.
-    TEST_ASSERT(g_pe_drained >= 1 && g_pe_drained <= (long)sizeof g_pe_payload,
+    TEST_ASSERT(g_pe_drained >= 1 && g_pe_drained <= (long)PE_PAYLOAD_LEN,
         "the poller drained a non-empty bounded prefix (SMP: not exactly cap)");
 
     // Drain the REMAINDER (sizeof payload - g_pe_drained) and byte-verify each
@@ -1160,7 +1164,7 @@ void test_srvconn_client_send_blocking_poll_edge(void) {
     // (g_pe_ret_w asserted), so every remaining byte is buffered.
     {
         long base = g_pe_drained;
-        long remaining = (long)sizeof g_pe_payload - base;
+        long remaining = (long)PE_PAYLOAD_LEN - base;
         u8 buf[1024];
         long verified = 0;
         int spins = 0;

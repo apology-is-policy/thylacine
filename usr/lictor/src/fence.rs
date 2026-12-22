@@ -1,7 +1,7 @@
-//! The GPU command fence sequence.
+//! The GPU command fence sequence, and what a synchronous answer must echo.
 //!
-//! Every command carries a fence id, and the id space is smaller than it
-//! looks: legacy virgl completion callbacks return a 32-bit id, and the device
+//! Every command but a blob's unmap (`asked`) carries a fence id, and the id
+//! space is smaller than it looks: legacy virgl completion callbacks return a 32-bit id, and the device
 //! retires a legacy-fenced command when `its id <= the signalled id`. Two
 //! rules follow. The sequence must be MONOTONE AMONG THE COMMANDS IN FLIGHT,
 //! or an early completion retires a later command; and it must never pass
@@ -38,9 +38,66 @@ pub fn rewinds(current: u64, device_idle: bool) -> bool {
     device_idle && current >= FENCE_REWIND_AT
 }
 
+/// hdr.flags bit 0 (VIRTIO 1.2 section 5.7.6.7): the device withholds the
+/// command's response until its fence signals, and echoes the flag and the id.
+pub const FLAG_FENCE: u32 = 1 << 0;
+
+/// The one command sent without a fence.
+pub const CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
+
+/// What the answer to a synchronous command must carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Echo {
+    /// The command's own fence.
+    Fence(u64),
+    /// No fence: it asked for none.
+    Plain,
+}
+
+/// Whether a synchronous command asks for a fence. An unmap must not: the
+/// device carries it out in two parts, suspending it until the mapping is no
+/// longer referenced, and QEMU looks for a suspended command among those
+/// without a fence only (`virtio_gpu_process_cmdq`, 10.0 to 11.2). With one
+/// the second part never runs, and the answer waits for some later command's
+/// fence, which a caller waiting for this answer never sends. Nothing is lost
+/// by leaving it out: a suspended command holds the whole queue. A free of a
+/// blob still mapped is suspended the same way, so a blob is unmapped first.
+pub fn asked(cmd: u32) -> bool {
+    cmd != CMD_RESOURCE_UNMAP_BLOB
+}
+
+impl Echo {
+    /// Whether an answer with these header fields is this command's.
+    pub fn matches(self, flags: u32, id: u64) -> bool {
+        let fenced = flags & FLAG_FENCE != 0;
+        match self {
+            Echo::Fence(own) => fenced && id == own,
+            Echo::Plain => !fenced,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blobs_unmap_asks_for_no_fence_and_every_other_command_does() {
+        assert!(!asked(0x0209));
+        // The 2D and 3D command ranges, the map (0x0208) beside the unmap.
+        for cmd in (0x0100..=0x010f).chain(0x0200..=0x020f).filter(|c| *c != 0x0209) {
+            assert!(asked(cmd), "command {cmd:#x}");
+        }
+    }
+
+    #[test]
+    fn an_answer_must_echo_what_its_command_asked() {
+        assert!(Echo::Fence(7).matches(FLAG_FENCE, 7));
+        assert!(!Echo::Fence(7).matches(FLAG_FENCE, 6), "another command's fence");
+        assert!(!Echo::Fence(7).matches(0, 7), "an id without the flag is no echo");
+        assert!(Echo::Plain.matches(0, 0));
+        assert!(!Echo::Plain.matches(FLAG_FENCE, 0), "a fence nobody asked for");
+    }
 
     #[test]
     fn counts_up_below_the_rewind_point_whether_or_not_the_device_is_idle() {

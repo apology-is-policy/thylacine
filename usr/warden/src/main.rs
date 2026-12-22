@@ -23,8 +23,11 @@
 // The warden holds CAP_HW_CREATE + the broad allowance (joey spawns it without a
 // narrowing), so it can confer a narrowed allowance + CAP_HW_CREATE on each driver
 // AND on the bus source. Runs PRE-pivot (so the driver + source binaries resolve
-// in devramfs by absolute path). Exit 0 = every bound driver came up (or nothing
-// matched); exit 1 = a bound driver failed.
+// in devramfs by absolute path). Exit 1 = a bound driver failed. Otherwise, when
+// it started the compositor, it stays resident to keep it (COMPOSITOR-SUPERVISION.md
+// section 3): it writes READY on its stdout, joey's readiness pipe, and restarts
+// the compositor under the driver policy until a clean stop or the budget is
+// spent, then exits 0. With no compositor it exits 0 after binding, writing nothing.
 //
 // #230: the warden runs in EVERY build shape, not only joey's THYLA_BOOT_PROBES
 // ladder. It entered the tree at 5c as a bind-loop PROOF and was gated as one;
@@ -44,18 +47,19 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use libthyla_rs::fs::OpenOptions;
-use libthyla_rs::io::{slurp_capped, Read};
+use libthyla_rs::io::{slurp_capped, Read, Write};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::process::{Child, Command, ExitStatus, Stdio};
-use libthyla_rs::time::{sleep, Duration};
+use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{T_CAP_CSPRNG_READ, T_CAP_HW_CREATE, T_SPAWN_PERM_MAY_POST_SERVICE};
 
 use libdriver::driver::to_allowance;
 use libdriver::{
     best_match, feed_ready_line, next_step, reconcile_reported_node, resolve, resolve_gathered,
     BoundResources,
-    DeviceId, DeviceNode, DiscoverySource, Disposition, DtbSource, Lifecycle, Manifest, PciSource,
-    ReadyLine, RunOutcome, SuperviseStep, READY_LINE_MAX, RESTART_LIMIT,
+    DeviceId, DeviceNode, DiscoverySource, Disposition, DtbSource, Keeper, KeeperStep, KeptExit,
+    Lifecycle, Manifest, PciSource, ReadyLine, RunOutcome, SuperviseStep, EXIT_REFUSED,
+    READY_LINE_MAX, RESTART_LIMIT,
 };
 
 #[global_allocator]
@@ -347,6 +351,7 @@ pub extern "C" fn rs_main() -> i64 {
     let mut up = 0u32;
     let mut gave_up = 0u32;
     let mut failed = 0u32;
+    let mut residents = Residents { compositor: None, services: Vec::new() };
 
     // `gather = all` manifests collect EVERY matched node into one grant/Proc
     // (TAPESTRY section 18.7: the compositor's allowance carries all its
@@ -376,7 +381,7 @@ pub extern "C" fn rs_main() -> i64 {
         };
         instance[idx] += 1;
         bound += 1;
-        match supervise(&db[idx], &grant, &node.label) {
+        match supervise(&db[idx], &grant, &node.label, &mut residents) {
             Disposition::Up => up += 1,
             Disposition::GaveUp => gave_up += 1,
             Disposition::Failed => failed += 1,
@@ -397,7 +402,7 @@ pub extern "C" fn rs_main() -> i64 {
         };
         instance[idx] += 1;
         bound += 1;
-        match supervise(&db[idx], &grant, &discovered[nodes[0]].label) {
+        match supervise(&db[idx], &grant, &discovered[nodes[0]].label, &mut residents) {
             Disposition::Up => up += 1,
             Disposition::GaveUp => gave_up += 1,
             Disposition::Failed => failed += 1,
@@ -416,9 +421,22 @@ pub extern "C" fn rs_main() -> i64 {
         failed
     );
     if failed > 0 {
-        1
-    } else {
-        0
+        return 1;
+    }
+    match residents.compositor.take() {
+        Some(kept) => {
+            // joey waits for this line, not for the warden's exit. Nothing is
+            // written to stdout after it, and closing it makes sure: joey has
+            // closed its end, and a write there would raise a pipe note.
+            let mut out = libthyla_rs::io::stdout();
+            if out.write_all(b"READY\n").is_err() {
+                say!("warden: readiness line not written");
+            }
+            // SAFETY: closes the warden's own descriptor 1; nothing holds it.
+            let _ = unsafe { libthyla_rs::t_close(1) };
+            keep_compositor(kept, &residents.services)
+        }
+        None => 0,
     }
 }
 
@@ -568,9 +586,11 @@ enum Readiness {
 /// whether a still-silent driver has exited (the pipe cannot report that; see
 /// `await_readiness`).
 const READY_POLL_MS: u32 = 100;
-/// Readiness give-up bound (`READY_POLL_MS * READY_WAIT_TRIES` total, ~10s). A
+/// Readiness give-up bound: `READY_WAIT_TRIES` polls of `READY_POLL_MS` make
+/// libdriver's `READY_WAIT_MS`, the figure the keeper's horizon is built on. A
 /// driver that neither signals nor exits within this is torn down.
-const READY_WAIT_TRIES: u32 = 100;
+const READY_WAIT_TRIES: u32 = (libdriver::supervise::READY_WAIT_MS / READY_POLL_MS as u64) as u32;
+const _: () = assert!(libdriver::supervise::READY_WAIT_MS % READY_POLL_MS as u64 == 0);
 
 /// Wait for a freshly-spawned driver to either signal readiness on its stdout
 /// pipe ("READY") or exit.
@@ -642,7 +662,8 @@ fn await_readiness(child: &mut Child) -> Readiness {
 /// `libdriver::supervise::next_step` (host-tested); this owns the impure half --
 /// the confer (grant -> allowance + descriptor), spawn, readiness, reap, sleep.
 /// Returns the device's terminal disposition for the warden's tally.
-fn supervise(m: &Manifest, grant: &BoundResources, node_name: &str) -> Disposition {
+fn supervise(m: &Manifest, grant: &BoundResources, node_name: &str,
+             residents: &mut Residents) -> Disposition {
     say!(
         "warden: bind {} ({}) -> {} inst={} [mmio={} irq={} dma={:#x} pci={:?}] restart={:?}",
         grant.compatible,
@@ -658,7 +679,7 @@ fn supervise(m: &Manifest, grant: &BoundResources, node_name: &str) -> Dispositi
 
     let mut restarts = 0u32;
     loop {
-        let outcome = run_once(m, grant);
+        let outcome = run_once(m, grant, residents);
         match next_step(outcome, m.restart, restarts) {
             SuperviseStep::Settle(d) => {
                 match d {
@@ -691,14 +712,150 @@ fn supervise(m: &Manifest, grant: &BoundResources, node_name: &str) -> Dispositi
     }
 }
 
+/// What the warden keeps after the bind phase: the compositor (its pid, when it
+/// became ready, and the grant a restart is cut from again), and the other
+/// services left running, by pid, so their exits can be named.
+struct Residents {
+    compositor: Option<Kept>,
+    services: Vec<(i32, String)>,
+}
+
+struct Kept {
+    pid: i32,
+    ready_ns: u64,
+    grant: BoundResources,
+}
+
+/// How a compositor start ended.
+enum Started {
+    /// It wrote READY and runs.
+    Ready(Child),
+    /// It exited before readiness with this code (`None`: it was killed for no
+    /// readiness, or could not be spawned).
+    Exited(Option<i32>),
+}
+
+fn kept_exit(code: Option<i32>) -> KeptExit {
+    match code {
+        Some(0) => KeptExit::Clean,
+        Some(c) if c as i64 == EXIT_REFUSED => KeptExit::Refused,
+        _ => KeptExit::Crashed,
+    }
+}
+
+/// Wait for the compositor's exit and start it again under the keeper's policy
+/// (`libdriver::Keeper`: the driver budget, cleared by an incarnation that served
+/// 60 s; a start the seat broker refused is retried apart from it for 30 s). The
+/// other services left running are the warden's children too: one that exits is
+/// reaped here and named, and none is restarted. Returns the warden's exit status
+/// once there is nothing to keep.
+fn keep_compositor(kept: Kept, services: &[(i32, String)]) -> i64 {
+    let Kept { mut pid, mut ready_ns, grant } = kept;
+    let mut keeper = Keeper::new();
+    let mut refusals = 0u32;   // in a row, so a long run of them is said sparsely
+    loop {
+        let mut word: i32 = 0;
+        // SAFETY: SVC wrapper; `word` outlives the call.
+        let got = unsafe { libthyla_rs::t_wait_pid_for(-1, libthyla_rs::T_WAIT_PACKED, &mut word) };
+        if got <= 0 {
+            say!("warden: no child left to keep (wait {}); exiting", got);
+            return 0;
+        }
+        let code = if libthyla_rs::t_wait_if_exited(word) {
+            Some(libthyla_rs::t_wait_exitstatus(word))
+        } else {
+            None
+        };
+        let signal = if libthyla_rs::t_wait_if_signaled(word) {
+            Some(libthyla_rs::t_wait_termsig(word))
+        } else {
+            None
+        };
+        if got as i32 != pid {
+            let name = services.iter().find(|s| s.0 == got as i32).map(|s| s.1.as_str());
+            say!(
+                "warden: {} pid={} exited code={:?} signal={:?} (not restarted)",
+                name.unwrap_or("child"),
+                got,
+                code,
+                signal
+            );
+            continue;
+        }
+        let mut served_ms = monotonic_ns().saturating_sub(ready_ns) / 1_000_000;
+        say!(
+            "warden: compositor pid={} exited code={:?} signal={:?} after {} ms",
+            pid,
+            code,
+            signal,
+            served_ms
+        );
+        let mut exit = kept_exit(code);
+        loop {
+            let before = keeper.restarts();
+            match keeper.next(exit, served_ms, monotonic_ns() / 1_000_000) {
+                KeeperStep::Stop => {
+                    say!("warden: compositor stopped cleanly -> not restarted");
+                    return 0;
+                }
+                KeeperStep::GiveUp => {
+                    say!(
+                        "warden: compositor gave up after {} restart(s) -- the display stays Lictor's",
+                        keeper.restarts()
+                    );
+                    return 0;
+                }
+                KeeperStep::Restart { delay_ms } => {
+                    if exit == KeptExit::Refused && keeper.restarts() == before {
+                        refusals = refusals.saturating_add(1);
+                        if refusals.is_power_of_two() {
+                            say!(
+                                "warden: compositor refused by the seat ({} so far) -> retry after {}ms, not counted",
+                                refusals,
+                                delay_ms
+                            );
+                        }
+                    } else {
+                        refusals = 0;
+                        say!(
+                            "warden: compositor -> restart {}/{} after {}ms",
+                            keeper.restarts(),
+                            RESTART_LIMIT,
+                            delay_ms
+                        );
+                    }
+                    let _ = sleep(Duration::from_millis(delay_ms as u64));
+                    match start_compositor(&grant) {
+                        Started::Ready(child) => {
+                            pid = child.pid();
+                            ready_ns = monotonic_ns();
+                            break;
+                        }
+                        Started::Exited(c) => {
+                            exit = kept_exit(c);
+                            served_ms = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The normal compositor is a separate DMA-only leaf, never a child of the
 /// hardware service. Kernel designation binds its actual process incarnation.
-fn start_compositor(grant: &BoundResources) -> bool {
+fn start_compositor(grant: &BoundResources) -> Started {
     let mut normal = grant.clone();
     normal.mmio.clear(); normal.irq.clear(); normal.pci = None; normal.pci_extra.clear();
-    let Ok(desc) = normal.to_descriptor() else { return false; };
+    let Ok(desc) = normal.to_descriptor() else {
+        say!("warden: compositor descriptor encode failed");
+        return Started::Exited(None);
+    };
     let open_null = || OpenOptions::new().read(true).write(true).open("/dev/null");
-    let (Ok(nin), Ok(nerr)) = (open_null(), open_null()) else { return false; };
+    let (Ok(nin), Ok(nerr)) = (open_null(), open_null()) else {
+        say!("warden: /dev/null open failed; cannot spawn the compositor");
+        return Started::Exited(None);
+    };
     let mut cmd = Command::new("/bin/tapestryd");
     cmd.arg(desc).caps(T_CAP_HW_CREATE | T_CAP_CSPRNG_READ)
         .allowance(to_allowance(&normal))
@@ -706,16 +863,23 @@ fn start_compositor(grant: &BoundResources) -> bool {
         .stdin(Stdio::File(nin)).stdout(Stdio::Piped).stderr(Stdio::File(nerr));
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(error) => { say!("warden: compositor spawn failed {:?}", error); return false; }
+        Err(error) => { say!("warden: compositor spawn failed {:?}", error); return Started::Exited(None); }
     };
-    if matches!(await_readiness(&mut child), Readiness::Signalled(ref line) if line == "READY") {
-        say!("warden: Tapestry pid={} READY with DMA-only allowance", child.pid());
-        true
-    } else {
-        say!("warden: compositor failed readiness");
-        let _ = child.kill();
-        let _ = child.wait();
-        false
+    match await_readiness(&mut child) {
+        Readiness::Signalled(ref line) if line == "READY" => {
+            say!("warden: Tapestry pid={} READY with DMA-only allowance", child.pid());
+            Started::Ready(child)
+        }
+        Readiness::Exited(status) => {
+            say!("warden: compositor pid={} exited code={:?} before readiness", child.pid(), status.code());
+            Started::Exited(status.code())
+        }
+        _ => {
+            say!("warden: compositor failed readiness");
+            let _ = child.kill();
+            let _ = child.wait();
+            Started::Exited(None)
+        }
     }
 }
 
@@ -728,7 +892,7 @@ fn start_compositor(grant: &BoundResources) -> bool {
 /// line) is reaped for its exit code. Returns the run's outcome;
 /// `supervise` applies the restart policy. The confer inputs are recomputed each
 /// attempt (pure functions of the grant -- cheap; a restart re-confers cleanly).
-fn run_once(m: &Manifest, grant: &BoundResources) -> RunOutcome {
+fn run_once(m: &Manifest, grant: &BoundResources, residents: &mut Residents) -> RunOutcome {
     let desc = match grant.to_descriptor() {
         Ok(d) => d,
         Err(e) => {
@@ -780,9 +944,8 @@ fn run_once(m: &Manifest, grant: &BoundResources) -> RunOutcome {
         } else { 0 };
         cmd.perm(T_SPAWN_PERM_MAY_POST_SERVICE | seat);
     }
-    // The boot-probe warden has no stdio fds of its own (joey spawns it without
-    // any), so Command's default Stdio::Inherit -- which bumps the parent's fd
-    // 0/1/2 -- would fail before the kernel even resolves the binary. stdin +
+    // Never Command's default Stdio::Inherit: the warden's own stdout is joey's
+    // readiness pipe, which no driver may write. stdin +
     // stderr are /dev/null; stdout is a PIPE: a driver writes one readiness line
     // ("READY") to it once it is up (the section-5 "serves its file" readiness
     // analog), so the warden can tell a long-lived service from a one-shot
@@ -850,23 +1013,37 @@ fn run_once(m: &Manifest, grant: &BoundResources) -> RunOutcome {
             }
             match m.lifecycle {
                 Lifecycle::Persistent => {
-                    // A standing service (netd): leave it RUNNING and walk away.
-                    // The Child is dropped un-waited -- Child::drop neither reaps
-                    // nor kills (process.rs) -- so the service keeps serving past
-                    // the bind phase and reparents to the orphan-adopter when the
-                    // warden exits. Its hardware allowance is bound to its own Proc
-                    // (confer-at-spawn, #160), not the warden's, so the warden's
-                    // exit neither revokes the device nor reaps the service.
+                    // A standing service (netd): leave it RUNNING. The Child is
+                    // dropped un-waited -- Child::drop neither reaps nor kills
+                    // (process.rs) -- so the service keeps serving past the bind
+                    // phase. While the warden keeps the compositor it reaps the
+                    // service if it exits (keep_compositor); once the warden exits
+                    // it reparents to the orphan-adopter. Its hardware allowance is
+                    // bound to its own Proc (confer-at-spawn, #160), not the
+                    // warden's, so the warden's exit neither revokes the device nor
+                    // reaps the service.
                     say!(
                         "warden: {} pid={} up (READY) -> serving (persistent; left running)",
                         m.name,
                         pid
                     );
-                    if m.name == "lictor" && !start_compositor(grant) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return RunOutcome::Exited(None);
+                    if m.name == "lictor" {
+                        match start_compositor(grant) {
+                            Started::Ready(c) => {
+                                residents.compositor = Some(Kept {
+                                    pid: c.pid(),
+                                    ready_ns: monotonic_ns(),
+                                    grant: grant.clone(),
+                                });
+                            }
+                            Started::Exited(_) => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return RunOutcome::Exited(None);
+                            }
+                        }
                     }
+                    residents.services.push((pid, m.name.clone()));
                     RunOutcome::Served
                 }
                 Lifecycle::Transient => {

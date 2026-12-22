@@ -26,10 +26,13 @@
 //     encode -> fd 1. Ends deterministically at the app's exit (drain-then-EOF).
 //   - INPUT  (spawned): fd 0 -> decode Input -> encode Key to the master;
 //     Resize -> pts winsize (kernel SIGWINCH to the fg pgrp) + flag the output
-//     thread to resize its vt.
+//     thread to resize its vt; Rebind -> a fresh interaction binding, announced
+//     on fd 1.
 // The two directions share exactly two lock-free flags (DECCKM state + a pending
 // resize), benign-racy by terminal-mux convention: a mode/size flip observed one
-// key or frame late is cosmetic and self-corrects.
+// key or frame late is cosmetic and self-corrects. Both write fd 1, each whole
+// frame under its lock, because a quiet program leaves the output thread parked
+// in its master read and a rebind's announcement cannot wait for it.
 
 #![no_std]
 #![no_main]
@@ -38,7 +41,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kaua_term::cmdline;
 use kaua_term::wire::{encode_record, parse_input, FrameDecoder, Input};
 use kaua_term::{encode_key, Control, Producer, Record};
@@ -53,19 +56,19 @@ use libthyla_rs::{
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
-// The owner revokes explicitly; copied locators never carry this lifetime.
-struct InteractionBinding(libthyla_rs::pty_observer::BindingId);
-impl InteractionBinding {
-    fn new(master: i64) -> Option<Self> {
-        let peer = libthyla_rs::fs::File::open("/srv/tapestry").ok()?;
-        libthyla_rs::pty_observer::BindingId::bind(
-            i32::try_from(master).ok()?, peer.as_raw_fd(),
-        ).ok().map(Self)
-    }
+// The binding's observer is the compositor posted at /srv/tapestry now; its
+// death retires the binding. The owner revokes explicitly; copied locators
+// never carry this lifetime.
+fn bind_interaction(master: i64) -> Option<u64> {
+    let peer = libthyla_rs::fs::File::open("/srv/tapestry").ok()?;
+    libthyla_rs::pty_observer::BindingId::bind(
+        i32::try_from(master).ok()?, peer.as_raw_fd(),
+    ).ok().map(|b| b.locator())
 }
-impl Drop for InteractionBinding {
-    fn drop(&mut self) {
-        let _ = self.0.unbind();
+
+fn unbind_interaction(id: u64) {
+    if let Ok(b) = libthyla_rs::pty_observer::BindingId::from_locator(id) {
+        let _ = b.unbind();
     }
 }
 
@@ -77,7 +80,8 @@ const PUMP_STACK: u64 = 64 * 1024;
 // no waiters, 2 = held with possible waiters. It serializes MASTER writes across
 // the two threads (see write_master). A spinlock would be wrong here -- a master
 // write can block server-side, so the holder may park mid-write; a waiter must
-// park too, not burn a core. Only the master needs it (fd 1 has a single writer).
+// park too, not burn a core. fd 1 has one too: a rebind's announcement comes
+// from the input thread.
 struct WriteLock(AtomicU32);
 
 impl WriteLock {
@@ -126,6 +130,13 @@ struct Shared {
     // written during a keystroke could interleave mid-sequence and corrupt the
     // app's stdin (ut/kaua emits [6n for its size handshake, so this is live).
     master_write: WriteLock,
+    // Whole frames on fd 1 from both threads (a rebind's announcement).
+    up_write: WriteLock,
+    // Spawned with `--interaction`: only then is a Rebind answered.
+    interaction: bool,
+    // The live interaction binding's locator, 0 for none. The input thread
+    // replaces it on a Rebind; the output thread revokes it at exit.
+    binding: AtomicU64,
 }
 
 /// A zero-count write is back-pressure, not an error: a pts master accepts
@@ -166,13 +177,47 @@ fn write_master(sh: &Shared, buf: &[u8]) {
     sh.master_write.unlock();
 }
 
-fn emit(recs: &[Record], out: &mut Vec<u8>) {
+fn write_up(sh: &Shared, buf: &[u8]) {
+    if buf.is_empty() {
+        return;
+    }
+    sh.up_write.lock();
+    write_all(UP_FD, buf);
+    sh.up_write.unlock();
+}
+
+fn emit(sh: &Shared, recs: &[Record], out: &mut Vec<u8>) {
     out.clear();
     for r in recs {
         encode_record(r, out);
     }
-    if !out.is_empty() {
-        write_all(UP_FD, out);
+    write_up(sh, out);
+}
+
+fn announce_binding(sh: &Shared, id: u64) {
+    let mut frame = Vec::new();
+    encode_record(&Record::Control(Control::TerminalBinding(id)), &mut frame);
+    write_up(sh, &frame);
+}
+
+/// The compositor restarted (vote M101): its death retired the binding, so
+/// revoke it, bind afresh against the new one and announce, as at spawn.
+fn rebind(sh: &Shared) {
+    if !sh.interaction {
+        return;
+    }
+    let old = sh.binding.swap(0, Ordering::AcqRel);
+    if old != 0 {
+        unbind_interaction(old);
+    }
+    match bind_interaction(sh.mfd) {
+        Some(id) => {
+            sh.binding.store(id, Ordering::Release);
+            announce_binding(sh, id);
+        }
+        None => {
+            t_putstr("kaua-term: interaction unavailable after the compositor restart; ordinary terminal remains active\n");
+        }
     }
 }
 
@@ -196,7 +241,7 @@ fn apply_resize(
         // the full diff: halcyond settles its own reflow's guess on them.
         prod.drain_pending(vt, recs);
         prod.resized(vt, recs);
-        emit(recs, out);
+        emit(sh, recs, out);
     }
 }
 
@@ -214,7 +259,7 @@ fn apply_palette(sh: &Shared, vt: &mut Vt, prod: &mut Producer, recs: &mut Vec<R
         vt.set_palette(vt::Palette { bg, fg, ansi });
         recs.clear();
         prod.reemit(vt, recs);
-        emit(recs, out);
+        emit(sh, recs, out);
     }
 }
 
@@ -261,6 +306,7 @@ extern "C" fn pump_in(arg: u64) {
                             .store(((cols as u32) << 16) | rows as u32, Ordering::Relaxed);
                         set_winsize(sh.n, cols, rows);
                     }
+                    Ok(Input::Rebind) => rebind(sh),
                     // halcyond is trusted; a bad frame is a bug, not an attack --
                     // drop the record rather than tearing the tile down.
                     Err(_) => {}
@@ -354,19 +400,23 @@ fn run() -> i64 {
         }
     };
     master.seed_winsize(cols, rows);
-    let binding = if cmd.interaction { InteractionBinding::new(master.mfd) } else { None };
+    let binding = if cmd.interaction { bind_interaction(master.mfd) } else { None };
     if cmd.interaction && binding.is_none() {
         t_putstr("kaua-term: interaction unavailable; ordinary terminal remains active\n");
     }
-    if let Some(binding) = &binding {
+    // No other writer of fd 1 exists yet.
+    if let Some(id) = binding {
         let mut frame = Vec::new();
-        encode_record(&Record::Control(Control::TerminalBinding(binding.0.locator())), &mut frame);
+        encode_record(&Record::Control(Control::TerminalBinding(id)), &mut frame);
         write_all(UP_FD, &frame);
     }
     let child = match master.spawn_on_slave(&argv) {
         Ok(c) => c,
         Err(_) => {
             t_putstr("kaua-term: spawn failed\n");
+            if let Some(id) = binding {
+                unbind_interaction(id);
+            }
             let _ = unsafe { t_close(master.mfd) };
             return 2;
         }
@@ -383,6 +433,9 @@ fn run() -> i64 {
         palette_pending: AtomicBool::new(false),
         pending_palette: core::array::from_fn(|_| AtomicU32::new(0)),
         master_write: WriteLock::new(),
+        up_write: WriteLock::new(),
+        interaction: cmd.interaction,
+        binding: AtomicU64::new(binding.unwrap_or(0)),
     }));
 
     // The input thread. A spawn failure degrades to output-only (the tile still
@@ -438,7 +491,7 @@ fn run() -> i64 {
             &buf[..n as usize],
             &mut recs,
             &mut |r: &mut Vec<Record>| {
-                emit(r, &mut out);
+                emit(sh, r, &mut out);
                 r.clear();
             },
         );
@@ -451,7 +504,7 @@ fn run() -> i64 {
         }
         // The aurora-config OSC channel is not a tile concern; drop it.
         vt.settings_req.clear();
-        emit(&recs, &mut out);
+        emit(sh, &recs, &mut out);
     }
 
     // Reap the app, forward its exit as a Control record, then tear down (process
@@ -462,7 +515,12 @@ fn run() -> i64 {
     let code = if reaped == pid as i64 { status } else { 2 };
     out.clear();
     encode_record(&Record::Control(Control::Exit(code)), &mut out);
-    write_all(UP_FD, &out);
+    write_up(sh, &out);
+    // A rebind racing this is retired by the process's own death.
+    let id = sh.binding.swap(0, Ordering::AcqRel);
+    if id != 0 {
+        unbind_interaction(id);
+    }
     let _ = unsafe { t_close(mfd) };
     code as i64
 }

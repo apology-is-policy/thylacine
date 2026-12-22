@@ -130,6 +130,11 @@ impl Seat {
     pub fn acknowledge_cancellation(&mut self, generation: u64) -> bool {
         self.phase == 1 && self.generation == generation && self.quiescence.acknowledge(generation)
     }
+    /// An episode is beginning and nobody has acknowledged its cancellation yet.
+    pub fn awaits_cancellation(&self) -> bool { self.phase == 1 && !self.quiescence.ready(self.generation) }
+    pub fn acknowledge_absent(&mut self, named: Option<u64>, connections: usize) -> bool {
+        self.phase == 1 && self.quiescence.absent(self.generation, named, connections)
+    }
 
     pub fn input(&mut self, inputs: &mut [Input]) {
         let mut lost = false;

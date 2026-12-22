@@ -76,7 +76,7 @@ static void busy_spin_loops(unsigned n) {
 void test_irqfwd_create_destroy(void) {
     u64 before = kobj_irq_live_count();
 
-    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST);
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
     TEST_ASSERT(k != NULL, "kobj_irq_create(SGI 1) succeeds");
 
     TEST_EXPECT_EQ(kobj_irq_live_count(), before + 1,
@@ -92,7 +92,7 @@ void test_irqfwd_create_destroy(void) {
 void test_irqfwd_refcount_lifecycle(void) {
     u64 before = kobj_irq_live_count();
 
-    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST);
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
     TEST_ASSERT(k != NULL, "create OK");
 
     kobj_irq_ref(k);
@@ -113,7 +113,7 @@ void test_irqfwd_refcount_lifecycle(void) {
 void test_irqfwd_wait_wakes_on_sgi(void) {
     u64 fires_before = kobj_irq_total_fires();
 
-    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST);
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
     TEST_ASSERT(k != NULL, "create OK");
 
     // Send SGI to self. The IRQ may fire before or after kobj_irq_wait
@@ -139,7 +139,7 @@ void test_irqfwd_wait_wakes_on_sgi(void) {
 }
 
 void test_irqfwd_collapses_concurrent_fires(void) {
-    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST);
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
     TEST_ASSERT(k != NULL, "create OK");
 
     // Send 3 IPIs in quick succession before waiting. The GIC may
@@ -170,7 +170,7 @@ void test_irqfwd_collapses_concurrent_fires(void) {
 // is the same lock-protected check either way. Pre-fix, this path reached
 // sleep() and extincted.
 void test_irqfwd_second_waiter_refused(void) {
-    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST);
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
     TEST_ASSERT(k != NULL, "create OK");
 
     k->waiting = true;          // a peer Thread "already holds" the waiter slot
@@ -191,7 +191,7 @@ void test_irqfwd_second_waiter_refused(void) {
 void test_irqfwd_level_mask_ack(void) {
     u32 intid = test_irq_choose_spi();
     TEST_ASSERT(intid != 0xffffffffu, "topology needs a synthetic test SPI");
-    struct KObj_IRQ *k = kobj_irq_create(intid);
+    struct KObj_IRQ *k = kobj_irq_create(intid, NULL);
     TEST_ASSERT(k != NULL, "kobj_irq_create(selected SPI) succeeds");
     gic_set_spi_level_triggered(intid);
     k->level = true;
@@ -229,7 +229,7 @@ void test_irqfwd_level_mask_ack(void) {
 
 // F-A1 (C): the timed wait bounds a no-IRQ wait instead of blocking forever.
 void test_irqfwd_wait_timeout(void) {
-    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST);
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
     TEST_ASSERT(k != NULL, "create OK");
 
     // Nothing fires. The wait must RETURN (count 0) near the deadline; the
@@ -248,7 +248,7 @@ void test_irqfwd_wait_timeout(void) {
 // A deliberately invalid callback argument catches the old raw-pointer path
 // even without allocator reuse or a particular interrupt/teardown race timing.
 void test_irqfwd_detached_dispatch(void) {
-    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST);
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
     TEST_ASSERT(k != NULL, "raw IRQ owner");
     u64 before = kobj_irq_total_fires();
     irqfwd_test_dispatch(IPI_IRQFWD_TEST, (void *)1);

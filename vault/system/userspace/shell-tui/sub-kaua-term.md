@@ -17,7 +17,7 @@ hazards: []
 abis: []
 design: ["docs/KAUA-TERM.md"]
 created: 2026-09-05
-updated: 2026-10-01
+updated: 2026-12-16
 ---
 ## Sealed terminal binding (October 1)
 
@@ -25,9 +25,20 @@ Halcyon starts its sealed host with `--interaction`. Before spawning the
 ordinary application, the host binds its actual master to Tapestry's exact
 poster and announces the locator on its private UP pipe. Control subtag 9
 carries version 1/reserved 0/u64 locator; 7/8 retain SyncBegin/SyncEnd. The VT
-producer cannot synthesize this record from app output. Owner Drop revokes;
-kernel process death is the backstop. Standalone hosts without the switch
-retain existing behavior. A locator alone grants no application authority.
+producer cannot synthesize this record from app output. The host revokes it
+at exit; kernel process death is the backstop. Standalone hosts without the
+switch retain existing behavior. A locator alone grants no application
+authority.
+
+The binding's observer is the compositor, so a compositor restart retires it.
+halcyond then sends a `Rebind` down record (tag 4, no body; vote M101,
+COMPOSITOR-SUPERVISION section 10 item 4). The input thread revokes the old
+locator, binds the master afresh against the compositor now posted at
+`/srv/tapestry` and announces the new locator; a failure leaves an ordinary
+terminal and says so. Both threads now write the UP pipe, each whole frame
+under a lock, because a quiet program leaves the output thread parked in its
+master read. A host started without `--interaction` ignores the record. Wire
+test `the_rebind_is_down_tag_4_with_no_payload` pins the literal.
 
 The native `kaua-term-probe --admission` also witnesses this binding through
 asynchronous Tapestry CHECKs and the actual clipboard broker/store. It copies
@@ -92,8 +103,9 @@ it hosts inherits the render tier this tile's renderer declared -- the word
 [[sub-utopia-interactive]]'s `env_beacon_tier` then reads. It opens a pts pair
 through [[sub-ptyhold]], spawns `prog` (default `/bin/ut`, `--home` forwarded
 verbatim) on the slave, and runs two threads: INPUT (fd 0 keys re-encoded to the
-master, `Input::Text` written verbatim; `Resize` -> the pts winsize) and OUTPUT
-(master -> vt -> Producer -> records -> fd 1).
+master, `Input::Text` written verbatim; `Resize` -> the pts winsize; `Rebind`
+-> a fresh binding, announced) and OUTPUT (master -> vt -> Producer -> records
+-> fd 1).
 
 ## Mechanism
 

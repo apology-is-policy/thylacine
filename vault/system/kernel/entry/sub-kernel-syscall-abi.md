@@ -24,8 +24,39 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-11-30
+updated: 2026-12-21
 ---
+## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
+
+A behaviour change on existing numbers 2, 3, 6, 76, 99, 106 and 122: every
+refusal that answered the flat -1 answers an errno -- -22 EINVAL for a bad
+argument or an inadmissible kind, -16 EBUSY for a resource another owner holds,
+-19 ENODEV for no such PCI function, -28 ENOSPC for a full claim table or BAR
+window, -5 EIO for a PCI function that fails its setup, -12 ENOMEM, and for
+the seat import -13 EACCES (not the seat service), -9 EBADF (not its
+connection) and -2 ENOENT (one answer for an unregistered, dead or other
+peer's share). An MMIO range of no bytes, or one past the top of the address
+space, is EINVAL whatever the caller's allowance, and a BAR whose size or
+address no claim can hold is EIO, the function's fault (2026-12-21). No caller changes behaviour:
+each tests `< 0`. libthyla-rs reads
+ENODEV as `Error::Other(19)`; it has no variant for it. The kernel `syscall.h`,
+libt and libthyla-rs doc comments and ERRORS.md's rows say the answers. The
+mechanism: [[sub-kernel-syscall-dispatch]].
+
+## The hardware creates answer EACCES for a refused authority (2026-12-14, operator vote M83)
+
+A behaviour change on existing numbers 2, 3, 6, 76, 99, 106 and 122 (the MMIO,
+IRQ and DMA creates, the PCI claim, the weave and GPU-BO mints, the seat
+import): no `CAP_HW_CREATE`, a resource outside the caller's narrowed
+allowance, and a revoke that wins the race to the commit answer -13
+(`T_E_ACCES`) where they answered -1, as 115 has since vote M78; a full handle
+table answers -24 since vote M75. Every caller in the tree tests `< 0` (43 raw
+call sites, 34 through the typed wrappers, Lictor's inline import), so none
+changes behaviour, and `hw_error` now yields `PermissionDenied` for a refusal
+([[sub-libthyla-rs]]). The kernel `syscall.h`, libt and libthyla-rs doc
+comments say so; ERRORS.md's EACCES row names the eight calls. The mechanism:
+[[sub-kernel-syscall-dispatch]].
+
 ## T_E_NFILE (FT-0/FT-2, 2026-11-30)
 
 `T_E_NFILE` = 23, POSIX `ENFILE`: a 9P session's fid table holds only bound fids, so a walk
@@ -769,6 +800,8 @@ hand back a budget the caller did not ask for and hide the misconfiguration".
 The CSPRNG read clamps. See Caveats.
 
 **The accounts behind `SYS_ACCOUNT` (MM-1).** `kernel/account.c` now holds the account tree and its ledger, which [[sub-kernel-accounts]] owns in substance. The call is live for `ACCOUNT_QUERY` on `ACCOUNT_SELF`, and the wrappers are `t_account` in libt and `t_account` and `t_account_query` in libthyla-rs.
+
+**The query's second version (vote M97).** `ACCOUNT_QUERY_VERSION2` (2) names a 192-byte record, the 168-byte query and one `struct account_class` for the fid count at 168 (`struct account_query2`; libt's `T_ACCOUNT_QUERY_VERSION2` and `struct t_account_query2`, libthyla-rs's `ACCOUNT_QUERY_VERSION2` and `AccountQuery2`). Every other record stays version 1. All three copies pin the size and the offset, and `tools/test-account-abi.py` compares their bytes ([[abi-memory-account]]).
 
 ## Data structures
 

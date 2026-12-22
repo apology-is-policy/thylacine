@@ -25,6 +25,7 @@
 #include <thylacine/loom_service_fids.h>
 #include <thylacine/loom_service_operation.h>
 #include <thylacine/9p_client.h>
+#include <thylacine/fid_payer.h>
 #include <thylacine/9p_session.h>
 #include <thylacine/9p_wire.h>     // WEFT_DIR_* (the Tweftio direction)
 #include <thylacine/burrow.h>
@@ -1218,6 +1219,8 @@ static void loom_free(struct Loom *l) {
         loom_drop_pin_settling(l, l->ring);
         l->ring = NULL;
     }
+    fid_payer_unref(l->service_fid_payer);
+    l->service_fid_payer = NULL;
     l->magic = 0;   // clobber before free (UAF defense, mirrors burrow_free_internal)
     kfree(l);
     __atomic_fetch_add(&g_loom_destroyed, 1, __ATOMIC_RELAXED);
@@ -2378,15 +2381,16 @@ static const struct Proc *loom_ident_live(const struct Loom *l) {
 }
 
 // The sync twins' parent check, verbatim in shape: gated on perm_enforced, no
-// stat -> -EIO, no W|X -> -EACCES. When a stat was taken, *bound_by (if asked
-// for) points at it in *st -- M8's bound; it is NULL where the Dev enforces no
-// rwx.
-static s32 loom_dir_writable(const struct Proc *who, struct Spoor *dir,
+// stat -> -EIO, or the reason the session died, no W|X -> -EACCES. When a stat
+// was taken, *bound_by (if asked for) points at it in *st -- M8's bound; it is
+// NULL where the Dev enforces no rwx.
+static s32 loom_dir_writable(const struct Proc *who, struct p9_client *cl,
+                             struct Spoor *dir,
                              struct t_stat *st, const struct t_stat **bound_by) {
     if (bound_by) *bound_by = NULL;
     if (!dir->dev)                                   return -(s32)T_E_IO;
     if (!dir->dev->perm_enforced)                    return 0;
-    if (spoor_stat_native(dir, st) != 0)             return -(s32)T_E_IO;
+    if (spoor_stat_native(dir, st) != 0)             return p9_client_async_error(cl, -T_E_IO);
     if (perm_check(who, st, PERM_W | PERM_X) != 0)   return -(s32)T_E_ACCES;
     if (bound_by) *bound_by = st;
     return 0;
@@ -2421,7 +2425,7 @@ static bool loom_op_creates(u8 opcode) {
 // decides it. M8: *mode_out is MKDIR's or MKNOD's rwx, less the creator's umask
 // and bounded by the parent where the Dev enforces rwx.
 static s32 loom_dir_mutation_gate(const struct Loom *l, const struct loom_sqe *sqe,
-                                  const struct p9_client *cl,
+                                  struct p9_client *cl,
                                   struct Spoor *dir, struct Spoor *dir2,
                                   u32 *gid_out, bool *gid_set, u32 *mode_out) {
     const struct Proc *who = loom_ident_live(l);
@@ -2432,8 +2436,8 @@ static s32 loom_dir_mutation_gate(const struct Loom *l, const struct loom_sqe *s
         return -(s32)T_E_ACCES;
     struct t_stat st, st2;
     const struct t_stat *bound_by = NULL;
-    s32 e = loom_dir_writable(who, dir, &st, &bound_by);
-    if (e == 0 && sqe->opcode == LOOM_OP_RENAMEAT)   e = loom_dir_writable(who, dir2, &st2, NULL);
+    s32 e = loom_dir_writable(who, cl, dir, &st, &bound_by);
+    if (e == 0 && sqe->opcode == LOOM_OP_RENAMEAT)   e = loom_dir_writable(who, cl, dir2, &st2, NULL);
     if (e != 0)                                      return e;
     if (!creates)                                    return 0;
     // An MKNOD whose type is a directory takes a directory's bound, as M8
@@ -2450,7 +2454,8 @@ static s32 loom_dir_mutation_gate(const struct Loom *l, const struct loom_sqe *s
         if (gid != GID_INVALID)                      return -(s32)T_E_ACCES;
         gid = P9_NOGID;
     } else if (gid == GID_INVALID) {
-        if (!bound_by && spoor_stat_native(dir, &st) != 0) return -(s32)T_E_IO;
+        if (!bound_by && spoor_stat_native(dir, &st) != 0)
+            return p9_client_async_error(cl, -T_E_IO);
         gid = st.gid;
     } else {
         // Only the owner field is read for T_WSTAT_GID.

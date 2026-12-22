@@ -13,6 +13,8 @@
 // g_mmio_lock); held only for the constant-time scan + insert/release.
 
 #include <thylacine/dtb.h>           // R10 F154: DTB compat lookup
+#include <thylacine/allowance.h>     // hw_create_fault_take_for_test
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
@@ -127,32 +129,44 @@ static int find_slot_by_owner(struct KObj_MMIO *k) {
 // claiming kernel ranges.
 #define KOBJ_MMIO_KERNEL_RESERVED  ((struct KObj_MMIO *)0x1)
 
-struct KObj_MMIO *kobj_mmio_create(u64 pa, size_t size) {
-    if (!g_mmio_initialized)              return NULL;
-    if (size == 0)                        return NULL;
-    if ((pa & (PAGE_SIZE - 1)) != 0)      return NULL;
-    if ((size & (PAGE_SIZE - 1)) != 0)    return NULL;
+// A refusal, with its cause for a caller that asked for one.
+static struct KObj_MMIO *mmio_refuse(int *err, int e) {
+    if (err) *err = e;
+    return NULL;
+}
+
+struct KObj_MMIO *kobj_mmio_create(u64 pa, size_t size, int *err) {
+    if (!g_mmio_initialized)              return mmio_refuse(err, -T_E_NODEV);
+    if (size == 0)                        return mmio_refuse(err, -T_E_INVAL);
+    if ((pa & (PAGE_SIZE - 1)) != 0)      return mmio_refuse(err, -T_E_INVAL);
+    if ((size & (PAGE_SIZE - 1)) != 0)    return mmio_refuse(err, -T_E_INVAL);
     // Overflow check: pa + size must not wrap.
-    if (size > (u64)-1 - pa)              return NULL;
+    if (size > (u64)-1 - pa)              return mmio_refuse(err, -T_E_INVAL);
     // R10 F156 (P2) close: PA range must fit in TCR.IPS = 40 bits.
     // Without this check, a userspace caller with CAP_HW_CREATE could
     // pass an out-of-IPS PA; `kobj_mmio_create` would succeed, but
     // `mmu_install_user_pte` later rejects (mmu.c:1099) on demand-page,
     // returning FAULT_UNHANDLED_USER → kernel extinction. Reject at
     // the syscall entry point instead so a malformed userspace request
-    // gets a clean -1 instead of a kernel termination. Mirrors
+    // gets a clean EINVAL instead of a kernel termination. Mirrors
     // `mmu_map_mmio`'s IPS check at mmu.c:668.
     // (2026-11-10: the bound is the size the CPU implements where that is
     // smaller, since such a leaf takes an address size fault instead.)
-    if ((pa + size - 1) >> mmu_pa_bits()) return NULL;
+    if ((pa + size - 1) >> mmu_pa_bits()) return mmio_refuse(err, -T_E_INVAL);
     // A device window is never the machine's memory bank. The reservations
     // below keep a claim off the kernel's devices; this keeps it off the
     // kernel's memory, which a holder of the broad allowance could otherwise
     // map as if it were one.
-    if (phys_range_touches_ram(pa, size)) return NULL;
+    if (phys_range_touches_ram(pa, size)) return mmio_refuse(err, -T_E_INVAL);
 
     struct KObj_MMIO *k = kmalloc(sizeof(*k), KP_ZERO);
-    if (!k) return NULL;
+#ifdef KERNEL_TESTS
+    if (k && hw_create_fault_take_for_test(HW_FAULT_OOM)) {
+        kfree(k);
+        k = NULL;
+    }
+#endif
+    if (!k) return mmio_refuse(err, -T_E_NOMEM);
 
     k->magic = KOBJ_MMIO_MAGIC;
     k->pa    = pa;
@@ -185,7 +199,7 @@ struct KObj_MMIO *kobj_mmio_create(u64 pa, size_t size) {
         spin_unlock_irqrestore(&g_mmio_lock, s);
         k->magic = 0;          // clobber to mark dead before kfree (defense)
         kfree(k);
-        return NULL;
+        return mmio_refuse(err, -T_E_BUSY);
     }
 
     int slot = find_free_slot();
@@ -193,7 +207,7 @@ struct KObj_MMIO *kobj_mmio_create(u64 pa, size_t size) {
         spin_unlock_irqrestore(&g_mmio_lock, s);
         k->magic = 0;
         kfree(k);
-        return NULL;
+        return mmio_refuse(err, -T_E_NOSPC);
     }
 
     g_mmio_claims[slot].owner = k;
@@ -204,6 +218,7 @@ struct KObj_MMIO *kobj_mmio_create(u64 pa, size_t size) {
 
     __atomic_fetch_add(&g_mmio_created, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_mmio_live,    1u, __ATOMIC_RELAXED);
+    if (err) *err = 0;
     return k;
 }
 

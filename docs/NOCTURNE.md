@@ -185,12 +185,12 @@ Everything in this section was read or run in this pass (2026-09-05).
 ### 4.1 The mechanisms Nocturne rides (all landed)
 
 - **The grant-is-the-share ring.** `SYS_WEFT_SHARE(ring_va, ring_size)`
-  registers a whole ANON Burrow (RW, no-exec) in the caller and mints a
-  kernel-scoped `share_id` that is "inert in any other hand … so no capability
-  is required to mint one"; `SYS_WEFT_MAP(data_fd, hint)` on the peer side
-  issues `Tweft(F)` to whichever 9P server serves the fid, claims the returned
-  `share_id` consume-once, and maps the ring — idempotent
-  (`kernel/include/thylacine/syscall.h:1546–1568`). A **userspace** 9P server
+  registers a whole ANON Burrow (RW, no-exec) in the caller, which needs
+  `CAP_HW_CREATE`, and mints a kernel-scoped `share_id`;
+  `SYS_WEFT_MAP(data_fd, hint)` on the peer side issues `Tweft(F)` to whichever
+  9P server serves the fid, claims the returned `share_id` consume-once and only
+  if that server made the share, and maps the ring — idempotent
+  (`kernel/include/thylacine/syscall.h`, `SYS_WEFT_SHARE` and `SYS_WEFT_MAP`). A **userspace** 9P server
   answering `Tweft` is proven: netd (Weft-6b) and tapestryd's Warp host3d ring
   (the "F1 weft arm" row in `docs/AUDIT-TRIGGERS.md`). The kernel consumer
   discipline is I-30 lifted to the descriptor: snapshot + bounds-validate every

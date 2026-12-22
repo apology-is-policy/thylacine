@@ -43,6 +43,7 @@
 #include "../../arch/arm64/mmu.h"   // V-2: MAIR_IDX_* for burrow_create_hostmem
 #include "../../mm/slub.h"          // V-2: kmalloc/kfree/KP_ZERO
 #include <thylacine/syscall.h>
+#include "../../arch/arm64/fault.h"     // M102: the refill tests' synthetic touch
 
 #define WEFT_TEST_VA 0x12000000ull
 
@@ -71,8 +72,8 @@ void test_weft_share_register_claim(void) {
         "register takes the registration pin (handle_count + 1)");
 
     // A bad / never-minted id claims nothing.
-    TEST_ASSERT(weft_share_claim(0) == NULL, "share_id 0 is never valid");
-    TEST_ASSERT(weft_share_claim(id + 1) == NULL, "an un-minted id claims nothing");
+    TEST_ASSERT(weft_share_claim_from(0, proc_stripes(netd)) == NULL, "share_id 0 is never valid");
+    TEST_ASSERT(weft_share_claim_from(id + 1, proc_stripes(netd)) == NULL, "an un-minted id claims nothing");
 
     // Reverse broker import must match the registering peer, and a forged
     // peer claim must leave the real share consumable (no theft or DoS).
@@ -88,7 +89,7 @@ void test_weft_share_register_claim(void) {
         "claim transfers the pin -- handle_count unchanged");
 
     // Consume-once: a replay of a claimed id finds nothing.
-    TEST_ASSERT(weft_share_claim(id) == NULL, "consume-once: replay claims nothing");
+    TEST_ASSERT(weft_share_claim_from(id, proc_stripes(netd)) == NULL, "consume-once: replay claims nothing");
 
     // We own the transferred pin now; drop it + the construction handle -> free.
     u64 destroyed_before = burrow_total_destroyed();
@@ -196,7 +197,7 @@ void test_weft_syscall_share(void) {
     TEST_ASSERT(id > 0, "share mints a positive share_id");
     TEST_EXPECT_EQ(burrow_handle_count(v), h_before + 1,
         "the share holds the registration pin");
-    struct Burrow *claimed = weft_share_claim((u64)id);
+    struct Burrow *claimed = weft_share_claim_from((u64)id, proc_stripes(netd));
     TEST_EXPECT_EQ(claimed, v, "claim returns the ring's Burrow");
 
     // Drop the claimed pin; vma_drain drops the mapping -> the ring frees.
@@ -227,7 +228,7 @@ void test_weft_map_binding_lifetime(void) {
     // netd registers it (the registration pin) + the kernel claims it.
     u64 id = weft_share_register(netd, v);              // {h:1, m:1}
     TEST_ASSERT(id != 0, "register");
-    struct Burrow *claimed = weft_share_claim(id);       // pin transferred to us
+    struct Burrow *claimed = weft_share_claim_from(id, proc_stripes(netd));   // pin transferred to us
     TEST_EXPECT_EQ(claimed, v, "claim");
     TEST_EXPECT_EQ(burrow_handle_count(v), 1, "the registration pin (now ours)");
 
@@ -269,8 +270,7 @@ void test_weft_map_binding_lifetime(void) {
 
 // Weft-7 F1: SYS_WEFT_SHARE is gated to the NIC-owning driver tier
 // (CAP_HW_CREATE). Ungated, any EL0 Proc could squat the fixed WEFT_MAX_SHARES
-// registry (its minted share_id is never claimable -- only netd's Rweft hands
-// the kernel an id to claim) and starve netd's weft_ensure -> every flow
+// registry and starve netd's weft_ensure -> every flow
 // system-wide degrades to byte-copy (a cross-Proc availability DoS). A Proc
 // WITHOUT the cap is refused before it touches a registry slot; the cap lets it
 // through. Fails on pre-fix code (the cap-less share returned a positive id).
@@ -301,7 +301,7 @@ void test_weft_share_cap_gate(void) {
         "the granted share holds the registration pin");
 
     // Tidy up: claim the id (transfers the pin), drop it + the mapping -> free.
-    struct Burrow *claimed = weft_share_claim((u64)id);
+    struct Burrow *claimed = weft_share_claim_from((u64)id, proc_stripes(p));
     TEST_EXPECT_EQ(claimed, v, "claim returns the ring");
     u64 destroyed_before = burrow_total_destroyed();
     burrow_unref(v);                 // the claimed pin
@@ -329,7 +329,7 @@ void test_weft_share_rejects_plain_dma(void) {
     TEST_ASSERT(server != NULL && client != NULL, "proc_alloc failed");
     server->caps = CAP_HW_CREATE;
 
-    struct KObj_DMA *k = kobj_dma_create(PAGE_SIZE);      // plain: weave == false
+    struct KObj_DMA *k = kobj_dma_create(PAGE_SIZE, NULL);      // plain: weave == false
     TEST_ASSERT(k != NULL, "kobj_dma_create");
     TEST_ASSERT(!k->weave, "plain DMA carries no weave bit");
     struct Burrow *v = burrow_create_dma(k);              // {h:1, m:0}; kobj ref +1
@@ -385,7 +385,7 @@ void test_weft_weave_share_and_claim(void) {
     TEST_ASSERT(server != NULL && client != NULL, "proc_alloc failed");
     server->caps = CAP_HW_CREATE;
 
-    struct KObj_DMA *k = kobj_dma_create_weave(2u * PAGE_SIZE);
+    struct KObj_DMA *k = kobj_dma_create_weave(2u * PAGE_SIZE, NULL);
     TEST_ASSERT(k != NULL, "kobj_dma_create_weave");
     TEST_ASSERT(k->weave, "the weave bit is kernel-minted at create");
     struct Burrow *v = burrow_create_dma(k);              // {h:1, m:0}
@@ -406,7 +406,7 @@ void test_weft_weave_share_and_claim(void) {
 
     // Claim + the kind decision: the kernel-minted type is the authority; the
     // server's declaration must AGREE (weave => ring_entries == 0).
-    struct Burrow *claimed = weft_share_claim((u64)id);
+    struct Burrow *claimed = weft_share_claim_from((u64)id, proc_stripes(server));
     TEST_EXPECT_EQ(claimed, v, "claim returns the weave");
     TEST_EXPECT_EQ(weft_claimed_kind(v, 0), (int)WEFT_BIND_WEAVE,
         "weave + entries==0 -> the weave kind");
@@ -473,11 +473,11 @@ void test_weft_gpu_bo_share_and_claim(void) {
     server->caps = CAP_HW_CREATE;
 
     // Envelope: over-bound mints must fail without allocating.
-    TEST_ASSERT(kobj_dma_create_gpu_bo(KOBJ_DMA_GPU_BO_MAX_SIZE + 1) == NULL,
+    TEST_ASSERT(kobj_dma_create_gpu_bo(KOBJ_DMA_GPU_BO_MAX_SIZE + 1, NULL) == NULL,
         "a GPU BO past its envelope must not mint");
-    TEST_ASSERT(kobj_dma_create_gpu_bo(0) == NULL, "a zero-size GPU BO must not mint");
+    TEST_ASSERT(kobj_dma_create_gpu_bo(0, NULL) == NULL, "a zero-size GPU BO must not mint");
 
-    struct KObj_DMA *k = kobj_dma_create_gpu_bo(2u * PAGE_SIZE);
+    struct KObj_DMA *k = kobj_dma_create_gpu_bo(2u * PAGE_SIZE, NULL);
     TEST_ASSERT(k != NULL, "kobj_dma_create_gpu_bo");
     TEST_ASSERT(k->gpu_bo, "the gpu_bo bit is kernel-minted at create");
     TEST_ASSERT(!k->weave, "the two subtype bits are mutually exclusive");
@@ -497,7 +497,7 @@ void test_weft_gpu_bo_share_and_claim(void) {
     TEST_EXPECT_EQ(burrow_handle_count(v), 1, "the registration pin held");
 
     // Claim + the kind decision: GPU_BO, and ONLY with entries == 0.
-    struct Burrow *claimed = weft_share_claim((u64)id);
+    struct Burrow *claimed = weft_share_claim_from((u64)id, proc_stripes(server));
     TEST_EXPECT_EQ(claimed, v, "claim returns the GPU BO");
     TEST_EXPECT_EQ(weft_claimed_kind(v, 0), (int)WEFT_BIND_GPU_BO,
         "gpu_bo + entries==0 -> the GPU-BO kind (not WEAVE, not RING)");
@@ -572,7 +572,7 @@ void test_weft_unshare_disarm(void) {
     // closed (the NoStaleMap realization).
     TEST_EXPECT_EQ(weft_share_unregister(a, id), 0, "the owner disarms");
     TEST_EXPECT_EQ(burrow_handle_count(v), h0, "the disarm drops the pin");
-    TEST_ASSERT(weft_share_claim(id) == NULL,
+    TEST_ASSERT(weft_share_claim_from(id, proc_stripes(a)) == NULL,
         "a claim after the disarm fails closed");
 
     // Idempotence-adjacent: a second unregister of the same id is -1 (gone);
@@ -581,7 +581,7 @@ void test_weft_unshare_disarm(void) {
     TEST_EXPECT_EQ(weft_share_unregister(a, id), -1, "double-disarm is -1");
     u64 id2 = weft_share_register(a, v);
     TEST_ASSERT(id2 != 0, "re-register");
-    struct Burrow *c = weft_share_claim(id2);
+    struct Burrow *c = weft_share_claim_from(id2, proc_stripes(a));
     TEST_EXPECT_EQ(c, v, "claim consumes");
     TEST_EXPECT_EQ(weft_share_unregister(a, id2), -1,
         "an unregister after the claim is -1 (already consumed)");
@@ -643,7 +643,7 @@ void test_weft_weave_clunk_unmap_guard(void) {
     TEST_ASSERT(server != NULL && client != NULL, "proc_alloc failed");
     server->caps = CAP_HW_CREATE;
 
-    struct KObj_DMA *k = kobj_dma_create_weave(PAGE_SIZE);
+    struct KObj_DMA *k = kobj_dma_create_weave(PAGE_SIZE, NULL);
     TEST_ASSERT(k != NULL, "kobj_dma_create_weave");
     struct Burrow *weave = burrow_create_dma(k);
     TEST_ASSERT(weave != NULL, "burrow_create_dma");
@@ -717,37 +717,42 @@ void test_weft_weave_clunk_unmap_guard(void) {
 // A fake serving session the tests flip: is_open reads magic + session.state,
 // so OPEN/closed is one field write (the reaper's production source is the
 // same accessor over the real client).
-static struct p9_client g_reap_fake_client;
+static void *fx_reap_fake_client_slot;
+static struct p9_client *fx_reap_fake_client(void) {
+    return test_fixture(&fx_reap_fake_client_slot, sizeof(struct p9_client));
+}
 
 static void reap_fake_session_init(bool open) {
-    // Freestanding: no libc memset. Byte-zero the static in place (BSS gives
-    // the first run zero; later runs must clear the prior state).
-    volatile u8 *raw = (volatile u8 *)&g_reap_fake_client;
-    for (size_t i = 0; i < sizeof(g_reap_fake_client); i++) raw[i] = 0;
-    g_reap_fake_client.magic = P9_CLIENT_MAGIC;
-    spin_lock_init(&g_reap_fake_client.lock);
-    g_reap_fake_client.session.magic = P9_SESSION_MAGIC;
-    g_reap_fake_client.session.state = open ? P9_SESS_OPEN : P9_SESS_CLOSED;
+    // Freestanding: no libc memset. Byte-zero the fixture in place (it starts
+    // zeroed; later runs must clear the prior state).
+    volatile u8 *raw = (volatile u8 *)fx_reap_fake_client();
+    for (size_t i = 0; i < sizeof(struct p9_client); i++) raw[i] = 0;
+    fx_reap_fake_client()->magic = P9_CLIENT_MAGIC;
+    spin_lock_init(&fx_reap_fake_client()->lock);
+    fx_reap_fake_client()->session.magic = P9_SESSION_MAGIC;
+    fx_reap_fake_client()->session.state = open ? P9_SESS_OPEN : P9_SESS_CLOSED;
 }
 
 static void reap_fake_session_kill(void) {
-    g_reap_fake_client.session.state = P9_SESS_CLOSED;
+    fx_reap_fake_client()->session.state = P9_SESS_CLOSED;
 }
 
 // Build the standard weave-share fixture: server maps + shares a 2-page
-// weave, client claims + maps it, the binding owns the pin. Out-params carry
-// the binding + burrow (the TEST_* macros return void, so the fixture is
-// void too; an assert failure leaves *out_b NULL and the caller's own
-// assert fails the test).
-static void reap_fixture(struct Proc *server,
-                         struct Proc *client,
-                         struct Burrow **out_v,
-                         struct weft_binding **out_b) {
+// weave (or GPU buffer), client claims + maps it, the binding owns the pin.
+// Out-params carry the binding + burrow (the TEST_* macros return void, so
+// the fixture is void too; an assert failure leaves *out_b NULL and the
+// caller's own assert fails the test).
+static void reap_fixture_kind(struct Proc *server,
+                              struct Proc *client,
+                              bool gpu_bo,
+                              struct Burrow **out_v,
+                              struct weft_binding **out_b) {
     *out_v = NULL;
     *out_b = NULL;
     server->caps = CAP_HW_CREATE;
-    struct KObj_DMA *k = kobj_dma_create_weave(2u * PAGE_SIZE);
-    TEST_ASSERT(k != NULL, "kobj_dma_create_weave");
+    struct KObj_DMA *k = gpu_bo ? kobj_dma_create_gpu_bo(2u * PAGE_SIZE, NULL)
+                                : kobj_dma_create_weave(2u * PAGE_SIZE, NULL);
+    TEST_ASSERT(k != NULL, "kobj_dma_create_weave / kobj_dma_create_gpu_bo");
     struct Burrow *v = burrow_create_dma(k);
     TEST_ASSERT(v != NULL, "burrow_create_dma");
     kobj_dma_unref(k);
@@ -760,7 +765,7 @@ static void reap_fixture(struct Proc *server,
 
     s64 id = sys_weft_share_for_proc(server, WEFT_TEST_VA, 2u * PAGE_SIZE);
     TEST_ASSERT(id > 0, "share registered");
-    struct Burrow *claimed = weft_share_claim((u64)id);
+    struct Burrow *claimed = weft_share_claim_from((u64)id, proc_stripes(server));
     TEST_EXPECT_EQ(claimed, v, "claimed");
 
     spin_lock(&client->as->lock);
@@ -773,6 +778,13 @@ static void reap_fixture(struct Proc *server,
     TEST_ASSERT(b != NULL, "weave binding alloc");
     *out_v = v;
     *out_b = b;
+}
+
+static void reap_fixture(struct Proc *server,
+                         struct Proc *client,
+                         struct Burrow **out_v,
+                         struct weft_binding **out_b) {
+    reap_fixture_kind(server, client, false, out_v, out_b);
 }
 
 // L-7 F5: the reaper's find callback walks the LIVE Proc table, and kproc is in
@@ -795,7 +807,7 @@ void test_weft_reap_kproc_pid_survives_walk(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     // Point the binding at kproc. This is what the G-2 bare-u32 pid wrap would
     // eventually produce on its own; here it is produced deliberately.
@@ -839,7 +851,7 @@ void test_weft_reap_orphan_reclaimed(void) {
     // link the synthetic client under kproc for the sweep's duration.
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     u64 now = 1000ull * 1000 * 1000;
 
@@ -925,7 +937,7 @@ void test_weft_reap_unmaps_the_space_it_pinned(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     u64 now = 3000ull * 1000 * 1000;
     vma_drain(server);
@@ -986,7 +998,7 @@ void test_weft_reap_skips_an_exit_closing_proc(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     u64 now = 4000ull * 1000 * 1000;
     vma_drain(server);
@@ -1031,7 +1043,7 @@ void test_weft_reap_skips_a_pinned_sole_owner(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     u64 now = 4500ull * 1000 * 1000;
     vma_drain(server);
@@ -1074,7 +1086,7 @@ void test_weft_reap_unmaps_a_shared_exit_closing_space(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     u64 now = 5000ull * 1000 * 1000;
     vma_drain(server);
@@ -1114,7 +1126,7 @@ void test_weft_reap_live_session_untouched(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     // Arbitrarily many sweeps over a LIVE session never touch the mapping;
     // a dead stamp from a transient... (a session cannot revive, but the
@@ -1147,7 +1159,7 @@ void test_weft_reap_close_unregisters(void) {
 
     proc_test_link(client);
     reap_fake_session_init(false);   // born dead -- the harshest ordering
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     // The close races ahead of the reaper: unregister FIRST (the dev9p_close
     // order), then no later sweep -- however dead + late -- touches the
@@ -1184,7 +1196,7 @@ void test_weft_reap_live_sweep_leaves_test_bindings(void) {
 
     proc_test_link(client);
     reap_fake_session_init(true);
-    weft_reap_register_for_test(b, &g_reap_fake_client);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
 
     u64 now = 5000ull * 1000 * 1000;
     vma_drain(server);
@@ -1210,6 +1222,328 @@ void test_weft_reap_live_sweep_leaves_test_bindings(void) {
     proc_test_unlink(client);
     drop_proc(server);
     drop_proc(client);
+}
+
+// =============================================================================
+// Vote M102 (COMPOSITOR-SUPERVISION.md section 10): a GPU buffer's or a
+// host-visible range's orphan is REFILLED, not unmapped -- Vulkan keeps memory
+// mapped from a lost device valid for host access. A weave's orphan is still
+// unmapped (weft.reap_orphan_reclaimed).
+// =============================================================================
+
+// A synthetic EL0 data abort at `va` (the demand-page tests' shape).
+static void reap_fi(struct fault_info *fi, u64 va, bool is_write) {
+    fi->vaddr          = va;
+    fi->elr            = 0;
+    fi->esr            = 0;
+    fi->ec             = 0x24;     // EC_DATA_ABORT_LOWER
+    fi->fsc            = 0x07;     // FSC_TRANS_FAULT_L3
+    fi->fault_level    = 3;
+    fi->from_user      = true;
+    fi->is_instruction = false;
+    fi->is_write       = is_write;
+    fi->is_translation = true;
+    fi->is_permission  = false;
+    fi->is_access_flag = false;
+    fi->is_alignment   = false;
+    fi->is_external    = false;
+}
+
+// What the client's space holds besides its page tables: the refill's pages
+// are charged here, and an uninstall may also free tables.
+static u32 reap_held(const struct Proc *p) {
+    return p->as->page_count - p->as->pgtable_pages;
+}
+
+// Past the grace the client's address is the client's own demand-zero memory,
+// at the same VA, length, prot and ceiling: the dead compositor's buffer
+// frees (no pin is left on it), the shared-in charge goes, and nothing is
+// committed until a touch, which commits one zero page charged to the client.
+// The binding is re-armed on the zero Burrow, so the clunk unmaps it as it
+// would have unmapped the buffer, and the release frees it.
+void test_weft_reap_refills_a_gpu_buffer(void) {
+    struct Proc *server = make_proc();
+    struct Proc *client = make_proc();
+    TEST_ASSERT(server != NULL && client != NULL, "proc_alloc failed");
+    struct Burrow *v = NULL;
+    struct weft_binding *b = NULL;
+    reap_fixture_kind(server, client, true, &v, &b);
+    TEST_ASSERT(b != NULL, "fixture built");
+    TEST_EXPECT_EQ((int)b->kind, (int)WEFT_BIND_GPU_BO, "(premise) a GPU-buffer binding");
+
+    proc_test_link(client);
+    reap_fake_session_init(true);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
+
+    u64 now = 4000ull * 1000 * 1000;
+    vma_drain(server);
+    reap_fake_session_kill();
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now), 0, "dead sweep 1: stamps, no reclaim");
+    TEST_EXPECT_EQ(client->as->shared_map_pages, 2u, "(premise) the share is charged");
+    u32 held0 = reap_held(client);
+    u64 destroyed_before = burrow_total_destroyed();
+    u64 live_before = kobj_dma_live_count();
+
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 1), 1,
+        "past the grace: reclaimed");
+    struct Vma *nv = vma_lookup(client, WEFT_TEST_VA);
+    TEST_ASSERT(nv != NULL, "the address stays mapped");
+    struct Burrow *z = nv->burrow;
+    TEST_ASSERT(z != NULL && z != v, "by another Burrow");
+    TEST_EXPECT_EQ((int)z->type, (int)BURROW_TYPE_ANON_LAZY,
+        "the client's own demand-zero memory");
+    TEST_EXPECT_EQ(nv->vaddr_start, WEFT_TEST_VA, "at the same address");
+    TEST_EXPECT_EQ(nv->vaddr_end, WEFT_TEST_VA + 2u * PAGE_SIZE, "over the same length");
+    TEST_EXPECT_EQ(nv->prot, (u32)VMA_PROT_RW, "with the same prot");
+    TEST_EXPECT_EQ(vma_prot_max(nv), (u32)VMA_PROT_RW, "and the same ceiling");
+    TEST_ASSERT(!(nv->flags & VMA_FLAG_SHARED_IN), "no longer a shared-in mapping");
+    TEST_EXPECT_EQ(client->as->shared_map_pages, 0u,
+        "the shared-in charge went with the buffer");
+    TEST_EXPECT_EQ(burrow_total_destroyed(), destroyed_before + 1,
+        "the dead compositor's buffer freed");
+    TEST_EXPECT_EQ(kobj_dma_live_count(), live_before - 1, "and its chunk with it");
+    TEST_EXPECT_EQ(b->burrow, z, "the binding is re-armed on the zero pages");
+    TEST_EXPECT_EQ(reap_held(client), held0, "nothing is committed before a touch");
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now + 10 * WEFT_REAP_GRACE_NS), 0,
+        "the refilled entry left the registry");
+
+    struct fault_info fi;
+    reap_fi(&fi, WEFT_TEST_VA + 64, true);
+    TEST_EXPECT_EQ(userland_demand_page(client, &fi), FAULT_HANDLED,
+        "a write to the orphaned address resolves");
+    TEST_EXPECT_EQ(reap_held(client), held0 + 1, "one page, charged to the client");
+    spin_lock(&z->lock);
+    struct page *pg = pagemap_get(&z->pm, 0);
+    spin_unlock(&z->lock);
+    TEST_ASSERT(pg != NULL, "the page is the zero Burrow's");
+    volatile u64 *w = (volatile u64 *)pa_to_kva(page_to_pa(pg));
+    bool zero = true;
+    for (size_t i = 0; i < PAGE_SIZE / sizeof(u64); i++)
+        if (w[i] != 0) zero = false;
+    TEST_ASSERT(zero, "and it reads zero");
+    w[8] = 0x5a5a5a5a5a5a5a5aull;          // where the write at +64 lands
+    reap_fi(&fi, WEFT_TEST_VA + 64, false);
+    TEST_EXPECT_EQ(userland_demand_page(client, &fi), FAULT_HANDLED, "a re-touch resolves");
+    spin_lock(&z->lock);
+    struct page *pg2 = pagemap_get(&z->pm, 0);
+    spin_unlock(&z->lock);
+    TEST_EXPECT_EQ(pg2, pg, "to the same page");
+    TEST_EXPECT_EQ(w[8], 0x5a5a5a5a5a5a5a5aull, "which keeps what was written");
+    TEST_EXPECT_EQ(reap_held(client), held0 + 1, "charged once");
+
+    weft_reap_unregister(b);
+    TEST_EXPECT_EQ(weft_binding_clunk_unmap(b, client), 0, "the clunk unmaps the zero pages");
+    TEST_ASSERT(vma_lookup(client, WEFT_TEST_VA) == NULL, "the address is free again");
+    TEST_EXPECT_EQ(reap_held(client), held0, "and its page is uncharged");
+    u64 destroyed_mid = burrow_total_destroyed();
+    weft_binding_release(b);
+    TEST_EXPECT_EQ(burrow_total_destroyed(), destroyed_mid + 1,
+        "the release frees the zero Burrow");
+
+    proc_test_unlink(client);
+    drop_proc(server);
+    drop_proc(client);
+}
+
+// The host-visible kind refills too. A synthetic KObj_PCI as
+// weft.hostmem_share builds it, kept at ref >= 1 and freed with kfree.
+void test_weft_reap_refills_a_hostmem_range(void) {
+    struct KObj_PCI *k = kmalloc(sizeof(*k), KP_ZERO);
+    TEST_ASSERT(k != NULL, "kmalloc KObj_PCI");
+    k->magic = KOBJ_PCI_MAGIC;
+    k->ref   = 1;
+    k->bars[0].present = true;
+    k->bars[0].pa      = 0x80000000ull;
+    k->bars[0].size    = 0x10000;
+    k->shm[0].present  = true;
+    k->shm[0].shmid    = 1;
+    k->shm[0].bar      = 0;
+    k->shm[0].offset   = 0x1000;
+    k->shm[0].length   = 0x4000;
+    u64 pa = k->bars[0].pa + k->shm[0].offset;
+    struct Burrow *v = burrow_create_hostmem(k, pa, 2u * PAGE_SIZE, MAIR_IDX_NORMAL_NC);
+    TEST_ASSERT(v != NULL, "burrow_create_hostmem");
+
+    struct Proc *client = make_proc();
+    TEST_ASSERT(client != NULL, "proc_alloc client");
+    spin_lock(&client->as->lock);
+    TEST_EXPECT_EQ(burrow_share_into(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
+        "the host-visible range is shared into the client");
+    spin_unlock(&client->as->lock);
+    burrow_ref(v);                       // the claim's pin, which the binding adopts
+    struct weft_binding *b =
+        weft_binding_alloc_maponly(v, WEFT_TEST_VA, 2u * PAGE_SIZE, client->pid);
+    TEST_ASSERT(b != NULL, "map-only binding over the range");
+    TEST_EXPECT_EQ((int)b->kind, (int)WEFT_BIND_HOSTMEM, "(premise) a host-visible binding");
+
+    proc_test_link(client);
+    reap_fake_session_init(true);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
+    u64 now = 5000ull * 1000 * 1000;
+    reap_fake_session_kill();
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now), 0, "dead sweep 1: stamps, no reclaim");
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 1), 1,
+        "past the grace: reclaimed");
+    struct Vma *nv = vma_lookup(client, WEFT_TEST_VA);
+    TEST_ASSERT(nv != NULL, "the address stays mapped");
+    TEST_ASSERT(nv->burrow != v, "by another Burrow");
+    TEST_EXPECT_EQ((int)nv->burrow->type, (int)BURROW_TYPE_ANON_LAZY,
+        "the client's own demand-zero memory");
+    TEST_EXPECT_EQ(client->as->shared_map_pages, 0u, "the shared-in charge went");
+    TEST_EXPECT_EQ(b->burrow, nv->burrow, "the binding is re-armed on the zero pages");
+    TEST_EXPECT_EQ(burrow_handle_count(v), 1, "the range keeps only its construction ref");
+    TEST_EXPECT_EQ(burrow_mapping_count(v), 0, "and no mapping");
+
+    weft_reap_unregister(b);
+    TEST_EXPECT_EQ(weft_binding_clunk_unmap(b, client), 0, "the clunk unmaps the zero pages");
+    weft_binding_release(b);
+    proc_test_unlink(client);
+    drop_proc(client);
+    burrow_unref(v);                     // {h:1,m:0} -> free; kobj_pci 2 -> 1
+    TEST_EXPECT_EQ((u64)k->ref, 1u, "the range's kobj_pci ref was released at free");
+    kfree(k);
+}
+
+// The refill's pages are the client's, so they meet the client's cap: at its
+// budget the touch is refused (the fault path's answer, snare:segv), and the
+// same touch under the budget resolves.
+void test_weft_reap_refill_at_cap_faults(void) {
+    struct Proc *server = make_proc();
+    struct Proc *client = make_proc();
+    TEST_ASSERT(server != NULL && client != NULL, "proc_alloc failed");
+    TEST_ASSERT(!proc_resource_exempt(client), "(premise) the client is bounded");
+    struct Burrow *v = NULL;
+    struct weft_binding *b = NULL;
+    reap_fixture_kind(server, client, true, &v, &b);
+    TEST_ASSERT(b != NULL, "fixture built");
+
+    proc_test_link(client);
+    reap_fake_session_init(true);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
+    u64 now = 6000ull * 1000 * 1000;
+    vma_drain(server);
+    reap_fake_session_kill();
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now), 0, "dead sweep 1: stamps, no reclaim");
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 1), 1,
+        "past the grace: refilled");
+
+    struct fault_info fi;
+    reap_fi(&fi, WEFT_TEST_VA, true);
+    u32 budget0 = client->as->page_budget;
+    client->as->page_budget = client->as->page_count;
+    enum fault_result at_cap = userland_demand_page(client, &fi);
+    client->as->page_budget = budget0;
+    TEST_EXPECT_EQ(at_cap, FAULT_UNHANDLED_USER, "at its budget the touch is refused");
+    TEST_EXPECT_EQ(userland_demand_page(client, &fi), FAULT_HANDLED,
+        "under it the same touch resolves");
+
+    weft_reap_unregister(b);
+    TEST_EXPECT_EQ(weft_binding_clunk_unmap(b, client), 0, "the clunk unmaps the zero pages");
+    weft_binding_release(b);
+    proc_test_unlink(client);
+    drop_proc(server);
+    drop_proc(client);
+}
+
+// A slab shortfall at the refill changes nothing: the buffer stays mapped,
+// charged and registered, the unused zero Burrow is freed, and the next sweep
+// refills. Unmapping instead would turn the kernel's own transient shortfall
+// into the client's fault.
+void test_weft_reap_refill_retries_when_short(void) {
+    struct Proc *server = make_proc();
+    struct Proc *client = make_proc();
+    TEST_ASSERT(server != NULL && client != NULL, "proc_alloc failed");
+    struct Burrow *v = NULL;
+    struct weft_binding *b = NULL;
+    reap_fixture_kind(server, client, true, &v, &b);
+    TEST_ASSERT(b != NULL, "fixture built");
+
+    proc_test_link(client);
+    reap_fake_session_init(true);
+    weft_reap_register_for_test(b, fx_reap_fake_client());
+    u64 now = 7000ull * 1000 * 1000;
+    vma_drain(server);
+    reap_fake_session_kill();
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now), 0, "dead sweep 1: stamps, no reclaim");
+
+    u64 destroyed_before = burrow_total_destroyed();
+    vma_refuse_alloc_for_test(true);
+    int short_sweep = weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 1);
+    vma_refuse_alloc_for_test(false);
+    TEST_EXPECT_EQ(short_sweep, 0, "short of slab: nothing reclaimed");
+    struct Vma *ov = vma_lookup(client, WEFT_TEST_VA);
+    TEST_ASSERT(ov != NULL && ov->burrow == v, "the buffer is still mapped");
+    TEST_EXPECT_EQ(client->as->shared_map_pages, 2u, "and still charged");
+    TEST_EXPECT_EQ(b->burrow, v, "the binding still holds the buffer");
+    TEST_EXPECT_EQ(burrow_total_destroyed(), destroyed_before + 1,
+        "the unused zero Burrow was freed, the buffer was not");
+
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 2), 1,
+        "the next sweep refills it");
+    struct Vma *nv = vma_lookup(client, WEFT_TEST_VA);
+    TEST_ASSERT(nv != NULL && nv->burrow != v &&
+                nv->burrow->type == BURROW_TYPE_ANON_LAZY, "refilled");
+
+    weft_reap_unregister(b);
+    TEST_EXPECT_EQ(weft_binding_clunk_unmap(b, client), 0, "the clunk unmaps the zero pages");
+    weft_binding_release(b);
+    proc_test_unlink(client);
+    drop_proc(server);
+    drop_proc(client);
+}
+
+// Refills short of slab, however many, do not keep a sweep from a weave behind
+// them: its unmap needs no slab and gives memory back. The registry is newest
+// first, so the weave registers first, and eight buffers fill the pass's bound
+// on pinned spaces.
+#define REAP_SHORT_N 8
+void test_weft_reap_short_refills_pass_a_weave(void) {
+    struct Proc *server = make_proc();
+    TEST_ASSERT(server != NULL, "proc_alloc failed");
+    struct Proc *client[REAP_SHORT_N + 2];
+    struct Burrow *v[REAP_SHORT_N + 2];
+    struct weft_binding *b[REAP_SHORT_N + 2];
+    reap_fake_session_init(true);
+    for (int i = 0; i < REAP_SHORT_N + 2; i++) {
+        client[i] = make_proc();
+        TEST_ASSERT(client[i] != NULL, "proc_alloc failed");
+        reap_fixture_kind(server, client[i], i > 0, &v[i], &b[i]);   // [0] is the weave
+        TEST_ASSERT(b[i] != NULL, "fixture built");
+        vma_drain(server);
+        if (i == 1) vma_drain(client[1]);   // a buffer its client unmapped, its fid still open
+        proc_test_link(client[i]);
+        weft_reap_register_for_test(b[i], fx_reap_fake_client());
+    }
+    u64 now = 8000ull * 1000 * 1000;
+    reap_fake_session_kill();
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now), 0, "dead sweep 1: stamps, no reclaim");
+
+    u64 live = kobj_dma_live_count();
+    vma_refuse_alloc_for_test(true);
+    int short_sweep = weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 1);
+    vma_refuse_alloc_for_test(false);
+    TEST_EXPECT_EQ(short_sweep, 2,
+        "short of slab: the weave is reclaimed, and the buffer nothing maps, behind them all");
+    TEST_ASSERT(vma_lookup(client[0], WEFT_TEST_VA) == NULL, "the weave is unmapped");
+    TEST_EXPECT_EQ(kobj_dma_live_count(), live - 2, "and their memory came back");
+    for (int i = 2; i < REAP_SHORT_N + 2; i++) {
+        struct Vma *ov = vma_lookup(client[i], WEFT_TEST_VA);
+        TEST_ASSERT(ov != NULL && ov->burrow == v[i], "each mapped buffer is still there");
+    }
+
+    TEST_EXPECT_EQ(weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 2), REAP_SHORT_N,
+        "with slab again the next sweep refills them all");
+    TEST_EXPECT_EQ(kobj_dma_live_count(), live - 2 - REAP_SHORT_N, "every buffer came back too");
+
+    for (int i = 0; i < REAP_SHORT_N + 2; i++) {
+        weft_reap_unregister(b[i]);
+        TEST_EXPECT_EQ(weft_binding_clunk_unmap(b[i], client[i]), i > 1 ? 0 : -1,
+            "the clunk unmaps a buffer's zero pages, and nothing for the two that had no refill");
+        weft_binding_release(b[i]);
+        proc_test_unlink(client[i]);
+        drop_proc(client[i]);
+    }
+    drop_proc(server);
 }
 
 // ---------------------------------------------------------------------------
@@ -1343,7 +1677,7 @@ void test_weft_hostmem_share(void) {
     // code (b == NULL).
     //
     // weft_binding_alloc_maponly is ref-NEUTRAL (it inherits the registration
-    // pin weft_share_claim holds in the real map path); weft_binding_release
+    // pin the claim holds in the real map path); weft_binding_release
     // DROPS that pin. Take an explicit handle ref to stand in for the claim's
     // pin, so the release balances it and leaves the construction handle for the
     // burrow_unref below -- the gpu_bo sibling gets this pin from
@@ -1428,7 +1762,7 @@ void test_weft_hostmem_refcount(void) {
 
     // The audit-F1 window: a client has CLAIMED (holds the transferred pin) but
     // not yet mapped. mapping_count is STILL 1, but the pin makes the total 2 --
-    // the reap MUST park, not reclaim. burrow_ref stands in for weft_share_claim's
+    // the reap MUST park, not reclaim. burrow_ref stands in for the claim's
     // pin transfer.
     burrow_ref(v);                                    // the transferred claim pin -> {h:1, m:1}
     TEST_EXPECT_EQ((int)burrow_mapping_count(v), 1, "mapping_count alone is still 1 -- the trap");

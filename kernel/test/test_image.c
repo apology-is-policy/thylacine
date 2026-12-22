@@ -374,6 +374,8 @@ void test_image_bypass_takes_a_payer(void) {
                                                    as, false) : NULL;
     bool priv  = x && x->payer_record;
     bool payer = x && burrow_payer_for_test(x) == as;
+    bool kept0 = n > 0 && held[0]->spoor_kept;
+    bool keptx = !x || x->spoor_kept;
     bool unregistered = true;
     for (int i = 0; i < n; i++) if (held[i] == x) unregistered = false;
     if (x) burrow_unref(x);              // the bypass's only ref: it frees here
@@ -386,6 +388,8 @@ void test_image_bypass_takes_a_payer(void) {
     TEST_ASSERT(x != NULL, "one more versioned image is served");
     TEST_ASSERT(unregistered, "by the bypass, not a cached entry");
     TEST_ASSERT(priv, "the bypass image is private");
+    TEST_ASSERT(kept0, "control: a registered image keeps its file");
+    TEST_ASSERT(!keptx, "the bypass image holds a plain reference on its own");
     TEST_ASSERT(payer, "and its payer is the space it was asked for");
 }
 
@@ -401,4 +405,171 @@ void test_image_bad_arg_retains_spoor(void) {
     TEST_ASSERT(b == NULL, "length==0 -> NULL");
     TEST_EXPECT_EQ(freed1, 0, "bad-arg path does NOT consume the spoor");
     TEST_EXPECT_EQ(freed2, 1, "caller clunks its retained spoor");
+}
+
+// ARCH 21.12 part 7: the file is handed over when only the cache holds it.
+static u32 g_image_handovers;
+static u32 g_image_keep_closes;
+static void fake_handover(struct Spoor *c) {
+    (void)c;
+    g_image_handovers++;
+}
+static int fake_keep_close(struct Spoor *c) {
+    (void)c;
+    g_image_keep_closes++;
+    return 0;
+}
+static struct Dev g_image_keep_dev = {
+    .dc   = 'K',
+    .name = "imgkeep",
+    .content_versioned = fake_content_versioned,
+    .handover = fake_handover,
+    .close = fake_keep_close,
+};
+// The same Dev for a file with no versioned content: mapped privately.
+static struct Dev g_image_keep_priv_dev = {
+    .dc   = 'K',
+    .name = "imgkeepp",
+    .handover = fake_handover,
+    .close = fake_keep_close,
+};
+static struct Spoor *mk_spoor_keep(u64 qpath, u32 qvers) {
+    struct Spoor *s = spoor_alloc(&g_image_keep_dev);
+    if (s) {
+        s->qid.path = qpath;
+        s->qid.vers = qvers;
+        s->qid.type = QTFILE;
+    }
+    return s;
+}
+
+// Map one page of the open file `fd` at `off`, and unmap it: what is left is an
+// idle entry, or nothing where the file maps privately.
+static bool map_once(struct Spoor *fd, u64 off) {
+    spoor_ref(fd);                   // the mapping's own
+    struct Burrow *b = image_lookup_or_create(fd, off, PAGE_SIZE, /*exec=*/false,
+                                              BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    if (!b) { spoor_clunk(fd); return false; }
+    burrow_unref(b);
+    return true;
+}
+
+static void keep_reset(void) {
+    image_cache_evict_idle_for_test();
+    g_image_handovers = 0;
+    g_image_keep_closes = 0;
+}
+
+void test_image_handover_when_only_the_cache_is_left(void) {
+    // An open file mapped through two windows, both gone, then closed.
+    keep_reset();
+    struct Spoor *fd = mk_spoor_keep(0xF000, 1);
+    TEST_ASSERT(fd != NULL, "an open file");
+    bool mapped = map_once(fd, 0) && map_once(fd, PAGE_SIZE);
+    u32 open_h = g_image_handovers;
+    spoor_clunk(fd);
+    u32 closed_h = g_image_handovers, closed_c = g_image_keep_closes;
+    int evicted = image_cache_evict_idle_for_test();
+    TEST_ASSERT(mapped, "two windows mapped and unmapped");
+    TEST_EXPECT_EQ((u64)open_h, 0ull, "nothing is handed over while the file is open");
+    TEST_EXPECT_EQ((u64)closed_h, 1ull, "its close hands it over, once");
+    TEST_EXPECT_EQ((u64)closed_c, 0ull, "and the cache keeps it open");
+    TEST_EXPECT_EQ(evicted, 2, "in two entries");
+    TEST_EXPECT_EQ((u64)g_image_keep_closes, 1ull, "whose eviction closes it, once");
+    TEST_EXPECT_EQ((u64)g_image_handovers, 1ull, "with nothing more handed over");
+
+    // A live mapping of the entry holds the entry, not the file.
+    keep_reset();
+    fd = mk_spoor_keep(0xF001, 1);
+    TEST_ASSERT(fd != NULL, "an open file");
+    spoor_ref(fd);
+    struct Burrow *b = image_lookup_or_create(fd, 0, PAGE_SIZE, /*exec=*/false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    if (!b) spoor_clunk(fd);
+    spoor_clunk(fd);
+    u32 live_h = g_image_handovers;
+    if (b) burrow_unref(b);
+    TEST_ASSERT(b != NULL, "mapped");
+    TEST_EXPECT_EQ((u64)live_h, 1ull, "closed while mapped: handed over at the close");
+
+    // Exec's shape: nothing but the image ever holds the file.
+    keep_reset();
+    struct Burrow *b1 = image_lookup_or_create(mk_spoor_keep(0xF002, 1), 0, PAGE_SIZE, /*exec=*/true, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    u32 installed = g_image_handovers;
+    struct Burrow *b2 = image_lookup_or_create(mk_spoor_keep(0xF002, 1), 0, PAGE_SIZE, /*exec=*/true, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    u32 hit = g_image_handovers, hit_c = g_image_keep_closes;
+    if (b1) burrow_unref(b1);
+    if (b2) burrow_unref(b2);
+    TEST_ASSERT(b1 != NULL && b2 == b1, "installed, then hit");
+    TEST_EXPECT_EQ((u64)installed, 1ull, "the install hands the file over");
+    TEST_EXPECT_EQ((u64)hit, 1ull, "a hit hands nothing over");
+    TEST_EXPECT_EQ((u64)hit_c, 1ull, "and closes the open it did not need");
+
+    // A private image is no entry: its file is the mapper's to the end.
+    keep_reset();
+    struct Spoor *p = spoor_alloc(&g_image_keep_priv_dev);
+    TEST_ASSERT(p != NULL, "a file with no versioned content");
+    struct Burrow *own = image_lookup_or_create(p, 0, PAGE_SIZE, /*exec=*/false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    if (own) burrow_unref(own);
+    else     spoor_clunk(p);
+    TEST_ASSERT(own != NULL, "mapped privately");
+    TEST_EXPECT_EQ((u64)g_image_handovers, 0ull, "never handed over");
+    TEST_EXPECT_EQ((u64)g_image_keep_closes, 1ull, "closed with its mapping");
+    keep_reset();
+    TEST_EXPECT_EQ(image_cache_live_count_for_test(), 0, "cleaned");
+}
+
+// The reclaim answers how many files it closed: an entry whose file something
+// else still holds gives a walk nothing back.
+void test_image_reclaim_counts_what_it_closes(void) {
+    keep_reset();
+    struct Spoor *fd = mk_spoor_keep(0xF010, 1);
+    TEST_ASSERT(fd != NULL, "an open file");
+    bool mapped = map_once(fd, 0);
+    int n_open = image_cache_reclaim_dev('K', 0);
+    int live = image_cache_live_count_for_test();
+    u32 open_c = g_image_keep_closes;
+    spoor_clunk(fd);
+    TEST_ASSERT(mapped, "mapped and unmapped");
+    TEST_EXPECT_EQ(n_open, 0, "an open file's entry gives nothing back");
+    TEST_EXPECT_EQ(live, 0, "though it goes");
+    TEST_EXPECT_EQ((u64)open_c, 0ull, "with the file still open");
+    TEST_EXPECT_EQ((u64)g_image_keep_closes, 1ull, "until its own close");
+    TEST_EXPECT_EQ((u64)g_image_handovers, 0ull, "which has nothing to hand over");
+
+    // Two windows of one closed file are one file.
+    keep_reset();
+    fd = mk_spoor_keep(0xF011, 1);
+    TEST_ASSERT(fd != NULL, "an open file");
+    mapped = map_once(fd, 0) && map_once(fd, PAGE_SIZE);
+    spoor_clunk(fd);
+    int n_two = image_cache_reclaim_dev('K', 0);
+    TEST_ASSERT(mapped, "two windows mapped and unmapped");
+    TEST_EXPECT_EQ(n_two, 1, "one file given back");
+    TEST_EXPECT_EQ((u64)g_image_keep_closes, 1ull, "and closed");
+    TEST_EXPECT_EQ(image_cache_live_count_for_test(), 0, "both entries gone");
+}
+
+// The reclaim for one session evicts only that device's idle entries.
+void test_image_reclaim_dev_takes_only_its_idle(void) {
+    image_cache_evict_idle_for_test();
+    struct Burrow *b1 = image_lookup_or_create(mk_spoor_dev(0xF100, 1, 7), 0, PAGE_SIZE, /*exec=*/true, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    struct Burrow *b2 = image_lookup_or_create(mk_spoor_dev(0xF101, 1, 7), 0, PAGE_SIZE, /*exec=*/true, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    struct Burrow *b3 = image_lookup_or_create(mk_spoor_dev(0xF102, 1, 8), 0, PAGE_SIZE, /*exec=*/true, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    bool created = b1 && b2 && b3;
+    if (b1) burrow_unref(b1);   // idle
+    if (b3) burrow_unref(b3);   // idle, another device
+    int n1 = image_cache_reclaim_dev('I', 7);
+    int live = image_cache_live_count_for_test();
+    int n2 = image_cache_reclaim_dev('I', 7);
+    if (b2) burrow_unref(b2);   // idle now
+    int n3 = image_cache_reclaim_dev('I', 7);
+    int n4 = image_cache_reclaim_dev('I', 8);
+    image_cache_evict_idle_for_test();
+    TEST_ASSERT(created, "three images");
+    TEST_EXPECT_EQ(n1, 1, "device 7's idle entry");
+    TEST_EXPECT_EQ(live, 2, "the one in use and the other device's stay");
+    TEST_EXPECT_EQ(n2, 0, "an image in use is not reclaimed");
+    TEST_EXPECT_EQ(n3, 1, "idle once its last holder lets go");
+    TEST_EXPECT_EQ(n4, 1, "control: device 8's own reclaim takes its entry");
+    TEST_EXPECT_EQ(image_cache_live_count_for_test(), 0, "cleaned");
 }

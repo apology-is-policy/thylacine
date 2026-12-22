@@ -16,7 +16,9 @@
 // manifest.
 
 #include <thylacine/allowance.h>
+#include <thylacine/errno.h>
 #include <thylacine/proc.h>
+#include <thylacine/thread.h>
 #include <thylacine/handle.h>
 #include "../mm/slub.h"
 
@@ -86,16 +88,50 @@ bool allowance_is_narrowed(struct Proc *p) {
 // sleeps), so holding al->lock across it is sound; lock order al->lock ->
 // handle-table lock (nothing acquires the handle-table lock then this -> the
 // order is acyclic). A NULL allowance bypasses the re-check (broad).
+#ifdef KERNEL_TESTS
+// The Proc whose next commit a test makes lose the race to a revoke: the window
+// between a create's gate and its commit, out of a test's reach otherwise. Keyed
+// on one Proc and spent once, so no other Proc's create can consume it.
+static struct Proc *g_revoke_at_commit;
+
+struct Proc *allowance_revoke_at_commit_for_test(struct Proc *p) {
+    return __atomic_exchange_n(&g_revoke_at_commit, p, __ATOMIC_RELAXED);
+}
+
+static struct Proc *g_hw_fault[HW_FAULT_COUNT];
+
+struct Proc *hw_create_fault_arm_for_test(enum hw_fault f, struct Proc *p) {
+    if ((u32)f >= (u32)HW_FAULT_COUNT) return NULL;
+    return __atomic_exchange_n(&g_hw_fault[f], p, __ATOMIC_RELAXED);
+}
+
+bool hw_create_fault_take_for_test(enum hw_fault f) {
+    struct Thread *t = current_thread();
+    struct Proc *armed = t ? t->proc : NULL;
+    if (!armed || (u32)f >= (u32)HW_FAULT_COUNT) return false;
+    return __atomic_compare_exchange_n(&g_hw_fault[f], &armed, NULL, false,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+#endif
+
 hidx_t allowance_handle_alloc(struct Proc *p, enum kobj_kind kind,
                               rights_t rights, void *obj) {
     if (!p) return -1;
+#ifdef KERNEL_TESTS
+    struct Proc *armed = p;
+    if (__atomic_compare_exchange_n(&g_revoke_at_commit, &armed, NULL, false,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        proc_revoke_allowance(p);
+#endif
     struct Allowance *al = __atomic_load_n(&p->allowance, __ATOMIC_ACQUIRE);
     if (!al) return handle_alloc(p, kind, rights, obj);   // BROAD
 
     spin_lock(&al->lock);
     if (__atomic_load_n(&al->revoked, __ATOMIC_ACQUIRE)) {
         spin_unlock(&al->lock);
-        return -1;   // revoke won the race: never -T_E_MFILE, which is a full table
+        // The revoke won the race: refused as the gate refuses the same revoked
+        // allowance, and never -T_E_MFILE, which is a full table.
+        return -T_E_ACCES;
     }
     hidx_t h = handle_alloc(p, kind, rights, obj);
     spin_unlock(&al->lock);

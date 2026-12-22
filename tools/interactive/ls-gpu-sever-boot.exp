@@ -1,0 +1,89 @@
+#!/usr/bin/env expect
+# ls-gpu-sever-boot -- a compositor that dies while the machine boots costs the
+# console nothing (docs/COMPOSITOR-SUPERVISION.md section 6).
+#
+# joey checks /srv/tapestry late in the boot and then starts the console
+# renderer. THYLACINE_TEST_GPU_SEVER=boot has it first make the create that
+# costs a test-mode tapestryd its broker (ls-gpu-sever), so the check meets a
+# compositor that is dying or gone, while warden's keeper starts another. The
+# check has to be made again until the new compositor answers it, and the
+# renderer started: a joey that asks once either skips the renderer, and the
+# console is gone until the next boot, or gives the boot up.
+#
+# ls-gpu-sever-away is this scenario with joey told not to check, so the renderer is
+# started while no compositor is there and has to wait for the next one itself. It says so
+# when its first connect finds nobody, and the run needs that line: a renderer that met the
+# next compositor at once would have waited for nothing.
+#
+# joey, tapestryd, warden and aurora say the lines below in any order, so one
+# alternation is asked until each has been seen.
+#
+# Runs under HVF on the ci image.
+
+set ::env(THYLACINE_ACCEL) hvf
+if {![info exists sever_mode]} { set sever_mode boot }
+set ::env(THYLACINE_TEST_GPU_SEVER) $sever_mode
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_boot
+
+set away [expr {$sever_mode eq "away"}]
+set want [expr {$away ? {asked away spawned severed restart waits ready painted} : {asked severed restart checked spawned painted}}]
+set seen {}
+while {[llength $seen] < [llength $want]} {
+    # The first line comes late in joey's boot, so the wait is the boot's budget.
+    lc_within $lc_boot_timeout {
+        -re {joey: test-boot-sever: [^\r\n]*[\r\n]|test-gpu-sever: the transport [^\r\n]*[\r\n]|warden: compositor (-> restart|gave up)[^\r\n]*[\r\n]|warden: Tapestry pid=[0-9]+ READY|joey: G-3 PROBE [^\r\n]*[\r\n]|joey: [^\r\n]*/dev/tapestry[^\r\n]*FAILED[^\r\n]*[\r\n]|joey: /srv/tapestry absent[^\r\n]*[\r\n]|joey: the compositor is away[^\r\n]*[\r\n]|joey: aurora spawned[^\r\n]*[\r\n]|aurora: (console up|no compositor answers yet|FAIL)[^\r\n]*[\r\n]|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            set k ""
+            switch -glob -- $m {
+                "*EXTINCTION:*"                { lc_extinction_fail "kernel extinction during the boot" }
+                "*asked to lose its broker*"   { set k asked }
+                "*gpu client latched*"         { set k severed }
+                "*-> restart 1/3*"             { set k restart }
+                "*Tapestry pid=*"              {
+                    # The first one is the boot's own.
+                    if {"asked" in $seen} {
+                        if {$away && "spawned" ni $seen} { lc_fail "the next compositor was up before the renderer was started: the premise failed" }
+                        set k ready
+                    }
+                }
+                "*compositor is away*"         {
+                    if {!$away} { lc_fail "the boot went wrong (seen so far: $seen): $m" }
+                    set k away
+                }
+                "*G-3 PROBE OK*"               {
+                    if {$away} { lc_fail "joey checked a compositor it was told to leave: $m" }
+                    set k checked
+                }
+                "*aurora spawned*"             { set k spawned }
+                "*no compositor answers yet*"  { set k waits }
+                "*console up*"                 {
+                    if {$away && "waits" ni $seen} { lc_fail "inconclusive: the renderer's first connect found the next compositor, so it waited for nothing" }
+                    set k painted
+                }
+                default                        { lc_fail "the boot went wrong (seen so far: $seen): $m" }
+            }
+            if {$k eq "checked" && "severed" ni $seen} { lc_fail "the check passed before the sever: the premise failed" }
+            if {$k ne "" && $k ni $seen} { lappend seen $k; lc_step "boot: $m" }
+        }
+        timeout { lc_fail "the boot stopped short: saw {$seen} of {$want}" }
+        eof { lc_fail "unexpected EOF during the boot" }
+    }
+}
+
+lc_login michael correct-horse-battery-staple-v1
+lc_send "cat /dev/tapestry/ctl; echo ctl-done"
+lc_within 30 {
+    -re {display [0-9]+ [0-9]+[^\n]*\n(.|\n)*\nctl-done} { lc_step "the login's /dev/tapestry answers" }
+    -re {\nctl-done} { lc_fail "the login's /dev/tapestry does not answer" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction after the login" }
+    timeout { lc_fail "the ctl read never returned (30s)" }
+    eof { lc_fail "unexpected EOF after the login" }
+}
+if {$away} {
+    lc_pass "gpu-sever-away: the console renderer was started with no compositor there, waited for the next one, and came up"
+} else {
+    lc_pass "gpu-sever-boot: the compositor died under joey's boot check, the check passed on its successor, and the console renderer came up"
+}

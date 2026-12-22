@@ -8,7 +8,9 @@
 # -lncheck final`, so each count is the one specs/SPEC-TO-CODE.md records.
 #
 # What this script CANNOT see, said so the green reads no larger: the model
-# counts slots rather than naming fids (9p_client.tla owns fid identity), takes
+# counts slots rather than naming fids (9p_client.tla owns fid identity, and
+# the recycled fid numbers), leaves the per-Proc share outside (it refuses
+# before the table is read), takes the closer to send what is queued to it, takes
 # the server to answer every walk, clunk and sync op, and leaves the tags a
 # request also needs to the tag pool's model; the kernel tests
 # 9p_client.full_fid_* hold the code to it.
@@ -21,13 +23,22 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states ("-" = do not pin)
-CLEAN="fid_table:1002"
+CLEAN="fid_table:6351
+fid_table_reserve:4765"
 
 # temporal: cfg, the property that must be the one reported, expected distinct
 # states ("-" = do not pin)
-TEMPORAL="fid_table_buggy_refuse_at_once:WalkProgress:957
-fid_table_buggy_wait_no_read:WalkProgress:957
-fid_table_buggy_pump_staged:WalkProgress:1137"
+TEMPORAL="fid_table_buggy_refuse_at_once:WalkProgress:6358
+fid_table_buggy_wait_no_read:WalkProgress:4797
+fid_table_buggy_pump_staged:WalkProgress:7015
+fid_table_buggy_wait_on_tcb:WalkProgress:6917"
+
+# safety: cfg, the invariant or action property that must be the one reported,
+# expected distinct states ("-" = do not pin). A safety violation stops the run
+# at its first bad state, so its count is the states explored until then.
+SAFETY="fid_table_buggy_enomem_while_owed:Truthful:34
+fid_table_buggy_no_reclaim:Truthful:227
+fid_table_buggy_no_reserve:ReserveHolds:71"
 
 run() {  # $1 = cfg basename -> sets RC, LOG and GOT (distinct states)
     LOG="$TMP/$1.log"
@@ -74,6 +85,18 @@ echo "$TEMPORAL" | while IFS=: read -r cfg prop want; do
         fail "FAIL $cfg: a SAFETY invariant fired -- this cfg documents a hang, not an unsafe state"
     elif ! temporal_as_claimed "$cfg" "$prop"; then
         fail "FAIL $cfg: rc=$RC, $prop not reported violated -- got: $(grep -oE 'Temporal propert[a-z]* [A-Za-z ]*violated' "$LOG" | head -1)"
+    elif [ "$want" != "-" ] && [ "$GOT" != "$want" ]; then
+        fail "FAIL $cfg: $GOT distinct states, expected $want -- the model CHANGED"
+    else
+        echo "ok   $cfg: rc=$RC, $prop violated as claimed, $GOT distinct states"
+    fi
+done
+
+echo "== safety (the named invariant or action property must fail) =="
+echo "$SAFETY" | while IFS=: read -r cfg prop want; do
+    run "$cfg"
+    if ! grep -qE "(Invariant|Action property) $prop is violated" "$LOG"; then
+        fail "FAIL $cfg: rc=$RC, $prop not reported violated -- got: $(grep -oE '(Invariant|Action property) [A-Za-z]* is violated' "$LOG" | head -1)"
     elif [ "$want" != "-" ] && [ "$GOT" != "$want" ]; then
         fail "FAIL $cfg: $GOT distinct states, expected $want -- the model CHANGED"
     else

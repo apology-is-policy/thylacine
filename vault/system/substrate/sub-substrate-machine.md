@@ -12,7 +12,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md"]
 created: 2026-08-01
-updated: 2026-12-10
+updated: 2026-12-21
 ---
 ## Purpose
 
@@ -230,7 +230,7 @@ undeclared, and count a skip on what is undeclared and absent
 ([[sub-substrate-kernel-suite]]); `tools/test.sh` mirrors the same rules from
 its own environment ([[sub-substrate-gates]]). Every other token is appended
 before the walk, so a userspace reader with a short buffer (aurora and
-debug-probe read 256 bytes) still finds its own word where it was. Six of
+debug-probe read 256 bytes) still finds its own word where it was. Seven of
 those are test levers. `THYLACINE_TEST_LATCH_DEAD=1` appends
 `thylacine.test-latch-dead`, which a test-mode tapestryd reads to arm the GPU
 broker's dead-engine latch ([[sub-lictor]]; the gate is
@@ -242,7 +242,19 @@ broker refuse the next trusted episode's rebind of the compositor's frame
 (`tools/interactive/ls-graphical-sak-blank.exp`). `THYLACINE_TEST_GPU_SEVER=1` appends
 `thylacine.test-gpu-sever`, which has a test-mode tapestryd lose its own transport to
 the broker at the create of a 61x53 surface, so its GPU client latches failed
-(`tools/interactive/ls-gpu-sever.exp`).
+(`tools/interactive/ls-gpu-sever.exp`); `=boot` also appends `thylacine.test-boot-sever`, which
+has a probes build's joey make that create just before its boot check of the compositor
+(`tools/interactive/ls-gpu-sever-boot.exp`); `=away` appends `thylacine.test-boot-away` as well,
+which has joey then make no check, so the console renderer starts with no compositor there
+(`tools/interactive/ls-gpu-sever-away.exp`); `=late` appends `thylacine.test-gap-late` to the
+first word, which has a test-mode Lictor see every command between two compositors answered
+past its deadline (`tools/interactive/ls-gpu-gap-late.exp`).
+`THYLACINE_TEST_SET_ASIDE=1` appends `thylacine.test-set-aside`, which has a test-mode
+Lictor take one free of its first retire as refused
+(`tools/interactive/ls-gpu-set-aside.exp`).
+`THYLACINE_TEST_EPISODE_DEATH=1` appends `thylacine.test-episode-death`, which has a
+test-mode tapestryd end in the boot's first trusted episode
+(`tools/interactive/ls-graphical-sak-client-death.exp`).
 `THYLACINE_TEST_SEAT_START=1` appends
 `thylacine.test-seat-start`, which holds a test-mode halcyond at each window of
 session start a chord can land in and has tapestryd refuse the first Reserve

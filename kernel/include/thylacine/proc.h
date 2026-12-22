@@ -218,6 +218,8 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // the formatters substitute "?").
 #define PROC_NAME_MAX   32u
 
+struct FidPayer;
+
 struct Proc {
     u64               magic;            // PROC_MAGIC
     int               pid;
@@ -1084,6 +1086,9 @@ struct Proc {
     // so a fork or a spawn cannot reset what a tree of Procs has used. Holds a
     // reference, released at proc_free.
     struct MemoryAccount *account;
+    // The record this Proc's fid slots are charged to (ARCH 21.12 part 5), made
+    // at its first walk (proc_fid_payer). Holds a reference, released at proc_free.
+    struct FidPayer *fid_payer;
 };
 
 #define BIRTH_HOLD_NONE    0u
@@ -1474,8 +1479,9 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
 // message prose carries only each field's landing RATIONALE. Absolute offsets
 // were deliberately stripped from that prose -- duplicating the number in a
 // comment is what made it go stale here in the first place.
-_Static_assert(sizeof(struct Proc) == 520,
- "struct Proc size: MM-1 appended account (a pointer) after M8's creation mask "
+_Static_assert(sizeof(struct Proc) == 528,
+ "struct Proc size: the fid share appended fid_payer (a pointer) after account: "
+ "520 -> 528. Before that: MM-1 appended account (a pointer) after M8's creation mask "
  "(umask u32, padded to the next 8-byte boundary): 504 -> 520. Before that: "
  "the poll hook chunk appended child_owed (a 32-byte "
  "struct poll_owed): 472 -> 504. Before that: "

@@ -1563,8 +1563,8 @@ void test_devsrv_srv_peer_bad_args(void) {
 // handle dropped ({h:0, m:1}) -- the SYS_DMA_CREATE + SYS_DMA_MAP shape.
 static struct Burrow *seat_import_mint(struct Proc *owner, u64 va, u32 pages,
                                        bool weave) {
-    struct KObj_DMA *k = weave ? kobj_dma_create_weave((u64)pages * PAGE_SIZE)
-                               : kobj_dma_create((u64)pages * PAGE_SIZE);
+    struct KObj_DMA *k = weave ? kobj_dma_create_weave((u64)pages * PAGE_SIZE, NULL)
+                               : kobj_dma_create((u64)pages * PAGE_SIZE, NULL);
     if (!k) return NULL;
     struct Burrow *v = burrow_create_dma(k);
     kobj_dma_unref(k);                  // the Burrow's kobj ref is the sole holder
@@ -1587,11 +1587,13 @@ void test_devsrv_seat_import_gates(void) {
     struct Proc *service = NULL, *peer = NULL, *stranger = NULL;
     struct Spoor *ps = NULL, *ss = NULL;
     struct Burrow *weave = NULL, *anon = NULL, *plain = NULL, *sweave = NULL, *big = NULL;
+    struct Burrow *raced_w = NULL, *kept_w = NULL;
+    struct Proc *armed = NULL, *left = NULL;
     struct Vma *avma = NULL;
     struct Handle got;
     int svc_h = -1, peer_h = -1, conn_peer = -1, stranger_h = -1, conn_stranger = -1;
     int anon_h = 0;
-    s64 id = 0, anon_va = 0, anon_id = 0, sid = 0, fd = -1, big_id = 0;
+    s64 id = 0, anon_va = 0, anon_id = 0, sid = 0, fd = -1, big_id = 0, raced_id = 0, kept_id = 0;
     u64 live0 = 0, plain_id = 0;
     bool shape = false;
 
@@ -1631,28 +1633,28 @@ void test_devsrv_seat_import_gates(void) {
     // Identity gates. Each holds a valid connection and a valid share, so only
     // the gate under test can refuse -- and none of them may CONSUME the share
     // (a stranger that could burn a share would deny the real import).
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)id), -1,
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)id), -T_E_ACCES,
         "a Proc that is not the designated seat service is refused");
     IMPORT_CHECK_EQ(burrow_handle_count(weave), 1, "undesignated: share not consumed");
     IMPORT_CHECK_EQ(proc_set_seat_service(service), 0, "designate the seat service");
     service->caps = 0;
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)id), -1,
-        "the seat service without CAP_HW_CREATE is refused");
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)id), -T_E_ACCES,
+        "the seat service without CAP_HW_CREATE is refused EACCES");
     IMPORT_CHECK_EQ(burrow_handle_count(weave), 1, "cap-less: share not consumed");
     service->caps = CAP_HW_CREATE;
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)svc_h, (u64)id), -1,
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)svc_h, (u64)id), -T_E_BADF,
         "a listener handle is not a connection");
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, PROC_HANDLE_MAX, (u64)id), -1,
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, PROC_HANDLE_MAX, (u64)id), -T_E_BADF,
         "an out-of-range connection index is refused");
     IMPORT_CHECK_EQ(burrow_handle_count(weave), 1, "bad connection: share not consumed");
 
     // The confused deputy: the stranger names the PEER's share over its own
     // connection. The owner check is the whole boundary -- without it any seat
     // client could have the service pin (and then present) another's pixels.
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_stranger, (u64)id), -1,
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_stranger, (u64)id), -T_E_NOENT,
         "a share is importable only through its owner's connection");
     IMPORT_CHECK_EQ(burrow_handle_count(weave), 1, "wrong owner: share not consumed");
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)id + 1000u), -1,
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)id + 1000u), -T_E_NOENT,
         "an unregistered share id is refused");
 
     // Inadmissible kinds reach the claim, so the refusal must drop the pin it
@@ -1667,7 +1669,7 @@ void test_devsrv_seat_import_gates(void) {
     anon_h = burrow_handle_count(anon);
     anon_id = sys_weft_share_for_proc(peer, (u64)anon_va, PAGE_SIZE);
     IMPORT_CHECK(anon_id > 0, "the peer shares the ANON region");
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)anon_id), -1,
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)anon_id), -T_E_INVAL,
         "an ANON share is never importable");
     IMPORT_CHECK_EQ(burrow_handle_count(anon), anon_h, "ANON refusal drops the claimed pin");
 
@@ -1675,7 +1677,7 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK(plain != NULL, "the peer mints + maps a plain DMA region");
     plain_id = weft_share_register(peer, plain);
     IMPORT_CHECK(plain_id != 0, "register the plain region directly");
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, plain_id), -1,
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, plain_id), -T_E_INVAL,
         "a plain (non-weave, non-BO) DMA region is never importable");
     IMPORT_CHECK_EQ(burrow_handle_count(plain), 0, "plain refusal drops the claimed pin");
 
@@ -1685,7 +1687,7 @@ void test_devsrv_seat_import_gates(void) {
     sid = sys_weft_share_for_proc(stranger, SEAT_IMPORT_VA, PAGE_SIZE);
     IMPORT_CHECK(sid > 0, "the stranger shares its weave");
     stranger->state = PROC_STATE_ZOMBIE;
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_stranger, (u64)sid), -1,
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_stranger, (u64)sid), -T_E_NOENT,
         "a dead peer's share is refused");
     IMPORT_CHECK_EQ(burrow_handle_count(sweave), 1, "dead peer: share not consumed");
     stranger->state = PROC_STATE_ALIVE;
@@ -1705,7 +1707,7 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK(shape, "KObj_DMA, R|W|MAP, over the peer's own kobj");
     IMPORT_CHECK(handle_dup(service, (hidx_t)fd, RIGHT_READ) < 0,
         "the imported handle is not duplicable");
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)id), -1,
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)id), -T_E_NOENT,
         "a share imports exactly once");
 
     // A pin, not a transfer: the peer tears its whole side down and the pixels
@@ -1725,11 +1727,42 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK(big_id > 0, "the peer shares it");
     IMPORT_CHECK_EQ(proc_confer_allowance(service, NULL, 0, NULL, 0, PAGE_SIZE, NULL, 0), 0,
         "narrow the service to a one-page DMA allowance");
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)big_id), -1,
-        "an import over the service's DMA allowance is refused");
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)big_id), -T_E_ACCES,
+        "an import over the service's DMA allowance is refused EACCES");
     IMPORT_CHECK_EQ(burrow_handle_count(big), 0, "allowance refusal drops the claimed pin");
     vma_drain(peer);
     IMPORT_CHECK_EQ(kobj_dma_live_count(), live0, "every chunk freed");
+
+    // A revoke that wins the race to the commit is refused as the allowance
+    // gate refuses, EACCES, and drops the pin it claimed. One variable away, the
+    // same import under the same allowance with no revoke armed commits.
+    raced_w = seat_import_mint(peer, SEAT_IMPORT_VA, 1, true);
+    IMPORT_CHECK(raced_w != NULL, "the peer mints a one-page weave");
+    raced_id = sys_weft_share_for_proc(peer, SEAT_IMPORT_VA, PAGE_SIZE);
+    IMPORT_CHECK(raced_id > 0, "the peer shares it");
+    armed = allowance_revoke_at_commit_for_test(service);
+    if (armed == NULL) fd = sys_seat_import_for_proc(service, (u64)conn_peer, (u64)raced_id);
+    left = allowance_revoke_at_commit_for_test(armed);
+    IMPORT_CHECK(armed == NULL, "premise: no revoke was armed before");
+    IMPORT_CHECK(left == NULL, "the armed revoke met the commit");
+    IMPORT_CHECK_EQ(fd, -T_E_ACCES, "a revoke that wins the race to the commit is refused EACCES");
+    fd = -1;
+    IMPORT_CHECK_EQ(burrow_handle_count(raced_w), 0, "the race's refusal drops the claimed pin");
+    vma_drain(peer);
+    IMPORT_CHECK_EQ(kobj_dma_live_count(), live0, "the raced import freed its chunk");
+    allowance_free(service);
+    IMPORT_CHECK_EQ(proc_confer_allowance(service, NULL, 0, NULL, 0, PAGE_SIZE, NULL, 0), 0,
+        "narrow the service to the one-page DMA allowance again");
+    kept_w = seat_import_mint(peer, SEAT_IMPORT_VA, 1, true);
+    IMPORT_CHECK(kept_w != NULL, "the peer mints another one-page weave");
+    kept_id = sys_weft_share_for_proc(peer, SEAT_IMPORT_VA, PAGE_SIZE);
+    IMPORT_CHECK(kept_id > 0, "the peer shares it");
+    fd = sys_seat_import_for_proc(service, (u64)conn_peer, (u64)kept_id);
+    IMPORT_CHECK(fd >= 0, "control: the same import commits with no revoke armed");
+    IMPORT_CHECK_EQ(handle_close(service, (hidx_t)fd), 0, "the service closes it");
+    fd = -1;
+    vma_drain(peer);
+    IMPORT_CHECK_EQ(kobj_dma_live_count(), live0, "every chunk freed after the race");
 
 cleanup:
     // Shares first (a registration pin outlives its Proc otherwise), then the

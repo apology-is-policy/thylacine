@@ -65,20 +65,20 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**754 owned · 36 unowned · 790 files (95% owned) · ~12022 unswept lines.**
+**763 owned · 36 unowned · 799 files (95% owned) · ~12604 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **101 files, ~51941 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **101 files, ~52051 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
-| usr/warp-prove | 0 | 1 | 6348 |
+| usr/warp-prove | 0 | 1 | 6930 |
 | usr/pouch-hello | 26 | 13 | 2005 |
 | usr/ports | 19 | 5 | 1691 |
-| kernel | 196 | 10 | 1237 |
+| kernel | 198 | 10 | 1237 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
 | usr/libthyla-rs | 37 | 1 | 196 |
 | arch | 41 | 2 | 146 |
-| usr/lib | 131 | 1 | 72 |
+| usr/lib | 132 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | usr/tapestryd | 18 | 1 | 2 |
 | mm | 8 | 0 | 0 |
@@ -89,7 +89,7 @@ Excluded as harness and counted here rather than dropped: **101 files, ~51941 li
 | usr/diorama | 2 | 0 | 0 |
 | usr/gallery | 2 | 0 | 0 |
 | usr/halcyon | 2 | 0 | 0 |
-| usr/halcyond | 45 | 0 | 0 |
+| usr/halcyond | 48 | 0 | 0 |
 | usr/haul | 6 | 0 | 0 |
 | usr/httpd | 1 | 0 | 0 |
 | usr/https | 1 | 0 | 0 |
@@ -97,7 +97,7 @@ Excluded as harness and counted here rather than dropped: **101 files, ~51941 li
 | usr/joey | 1 | 0 | 0 |
 | usr/kaua-term | 4 | 0 | 0 |
 | usr/lantern | 4 | 0 | 0 |
-| usr/lictor | 35 | 0 | 0 |
+| usr/lictor | 38 | 0 | 0 |
 | usr/login | 1 | 0 | 0 |
 | usr/loom-fixture | 1 | 0 | 0 |
 | usr/loom-stress | 1 | 0 | 0 |
@@ -133,7 +133,7 @@ Excluded as harness and counted here rather than dropped: **101 files, ~51941 li
 
 | file | lines |
 |---|---:|
-| usr/warp-prove/src/main.rs | 6348 |
+| usr/warp-prove/src/main.rs | 6930 |
 | usr/ports/gnumake/config.h | 1357 |
 | usr/pouch-hello/pouch-hello-net.c | 618 |
 | kernel/include/thylacine/spinlock.h | 287 |

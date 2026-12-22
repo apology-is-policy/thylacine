@@ -119,8 +119,10 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::mem::ManuallyDrop;
 
-use libthyla_rs::fs::{self, Component, Path};
+use libthyla_rs::fs::{self, Component, File, Path};
+use libthyla_rs::handle::Rights;
 use libthyla_rs::io::Read as _;
 use libthyla_rs::err::Error;
 use libthyla_rs::notes::{self, NoteTarget};
@@ -223,12 +225,13 @@ pub fn try_builtin(env: &mut Env, argv: &[String]) -> Option<EvalResult<Statemen
 // That generalises past these two verbs to every future namespace tool, and it
 // is why this sits beside `cd` rather than in coreutils. See HAUL-DESIGN.md 4.6.
 //
-// THE TWO-STEP IS NOT OPTIONAL. A /srv service CONNECTS on open, and the
+// THE TWO-STEP IS NOT OPTIONAL for a byte service. It CONNECTS on open, and the
 // resolver walks intermediates WITHOUT opening them -- so a single deep open of
 // `/srv/<name>/a/b` does not cross into the service. Open the service root to
 // connect, THEN attach. (The auxiliary track paid for this discovery on
 // `/srv/halcyon-<user>/<hex>/place` and handed it over before it cost us the
-// same afternoon.)
+// same afternoon.) A 9P service is one step: the kernel attaches it at the open,
+// which answers with the root of the tree it serves.
 
 // The grammar (`mountargs`) is pure and host-tested; its flag values are the
 // kernel's, pinned here where libthyla-rs can be named.
@@ -245,6 +248,12 @@ fn bi_mount(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
         Err(m) => return fail(env, m, 1),
     };
     plan.mountpoint = ns_name(env.cwd(), &plan.mountpoint);
+    // A service's own name is a file, whatever it serves: past here an open that
+    // answers with a directory is a tree the kernel has attached.
+    if fs::is_dir(&plan.service) {
+        let why = alloc::format!("mount: {} is a directory, not a service: use bind", plan.service);
+        return fail(env, why, 1);
+    }
 
     // 1. CONNECT. Opening a /srv name IS the attach-side connect; the resolver
     //    will not cross into the service on a deeper walk, so this must name the
@@ -275,13 +284,27 @@ fn bi_mount(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
         );
     }
 
-    // 2. ATTACH.
-    let (ap, al) = match plan.aname.as_ref() {
-        Some(s) => (s.as_ptr(), s.len()),
-        None => (core::ptr::null(), 0usize),
+    // 2. ATTACH, unless the open did.
+    // SAFETY: `conn` is open and stays this function's to close.
+    let attached = unsafe { ManuallyDrop::new(File::from_raw_fd(conn as i32, Rights::READ)) }
+        .metadata()
+        .is_ok_and(|m| m.is_dir());
+    let root = if attached {
+        if plan.aname.is_some() {
+            let _ = unsafe { libthyla_rs::t_close(conn) };
+            let why = alloc::format!("mount: cannot attach {}: the service takes no aname", plan.service);
+            return fail(env, why, 1);
+        }
+        conn
+    } else {
+        let (ap, al) = match plan.aname.as_ref() {
+            Some(s) => (s.as_ptr(), s.len()),
+            None => (core::ptr::null(), 0usize),
+        };
+        let root = unsafe { libthyla_rs::t_attach_9p_srv(conn, ap, al, 0, 0) };
+        let _ = unsafe { libthyla_rs::t_close(conn) };
+        root
     };
-    let root = unsafe { libthyla_rs::t_attach_9p_srv(conn, ap, al, 0, 0) };
-    let _ = unsafe { libthyla_rs::t_close(conn) };
     if root < 0 {
         let why = match libthyla_rs::err::Error::from_syscall_return(root) {
             Err(e) => alloc::format!("{}", e),

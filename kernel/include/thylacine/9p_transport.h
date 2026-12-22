@@ -211,12 +211,19 @@ int  p9_transport_close(struct p9_transport *t);
 // is outside {0, -1, any byte count} so no backend collides with it.
 #define P9_TRANSPORT_EAGAIN  (-11)
 
+// The peer is gone: a send the backend refused because the other end closed (a
+// torn /srv connection, a pipe with no reader). Final, as -1 is; it only names
+// the reason. The same event reaches the reader as an EOF, and which of the two
+// the client meets first is a race, so both must say the same thing (I-29).
+#define P9_TRANSPORT_HUNGUP  (-32)
+
 // Send one complete framed Tmsg. `msg` is the bytes the session module
 // produced. `len` is the total frame length (including the 7-byte
 // header; equals header.size). Returns 0 on success, -1 on error
 // (validates frame consistency before calling the backend; transitions
-// to ERROR on backend failure), or P9_TRANSPORT_EAGAIN on transient
-// all-or-nothing back-pressure (the whole frame did not fit; retryable).
+// to ERROR on backend failure), P9_TRANSPORT_HUNGUP when that failure is the
+// peer's going, or P9_TRANSPORT_EAGAIN on transient all-or-nothing
+// back-pressure (the whole frame did not fit; retryable).
 int  p9_transport_send(struct p9_transport *t,
                         const u8 *msg, size_t len);
 

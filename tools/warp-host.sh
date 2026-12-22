@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/warp-host.sh -- the Warp GL-host leg (GPU-DESIGN.md section 12,
-# Warp-1). Drives the remote GL host (docs/GPU-HOST-SETUP.md; default the
-# `thyla-gl` ssh alias) from the build host: artifact sync, a plain smoke
+# Warp-1). Drives the remote GL host (docs/agent/THYLA-PI.md; default the
+# `thyla-pi` ssh alias) from the build host: artifact sync, a plain smoke
 # boot, the llvmpipe baseline bench, and the virtio-gpu-gl capset boot.
 #
 #   tools/warp-host.sh sync      # repo (git archive HEAD) + boot artifacts + their records
@@ -17,6 +17,9 @@
 #   tools/warp-host.sh composed-stall-verdict <log>  # just the verdict (no boot)
 #   tools/warp-host.sh reject    # #240: is a REJECTED command stream observable in-guest?
 #   tools/warp-host.sh poison-retire  # does a poisoned slot stop the compositor when another client's surface retires?
+#   tools/warp-host.sh set-aside-late  # is a chain that ends after its compositor died counted by the next one?
+#   tools/warp-host.sh gap-late   # does a device that answers every command of the gap late keep the next compositor out?
+#   tools/warp-host.sh ring-late  # does a ring a program maps keep the next compositor out? (venus)
 #   tools/warp-host.sh readback  # Warp-C C-6 gate: the compositor readback arm is fenced + deferred under a deep queue (+ the F2b measurement)
 #   tools/warp-host.sh p1b       # GPU-DESIGN 4.5.4: does ctx_attach permit a cross-context blit? (host-side, no guest)
 #   tools/warp-host.sh p2        # GPU-DESIGN 4.5.4: does the blit observe the client's FINISHED frame? (host-side)
@@ -33,19 +36,19 @@
 # Verification is fail-closed: each leg greps for its own positive evidence
 # and exits non-zero without it. `bench` runs FOREGROUND (~20-45 min under
 # TCG) -- detach at the caller if needed. WARP_HOST overrides the alias;
-# WARP_ACCEL=kvm pins the expect legs' accel (default tcg) on KVM GL hosts;
+# WARP_ACCEL the expect legs' accel (default kvm; tcg for a host without it);
 # WARP_BOOT_TIMEOUT / WARP_BOOT_POLLS widen the boot budgets (slow pools).
 #
-# The build host stays the Mac: the VM has no KVM for ARM64 guests (TCG
-# only), so `sync` pushes artifacts built here; it never builds remotely.
+# The build host stays the Mac: `sync` pushes artifacts built here; it never
+# builds remotely.
 set -euo pipefail
 
-HOST="${WARP_HOST:-thyla-gl}"
+HOST="${WARP_HOST:-thyla-pi}"
+WARP_ACCEL="${WARP_ACCEL:-kvm}"
 # Remote-env prefix for the expect legs: WARP_ACCEL rides as THYLACINE_ACCEL
-# (the .exp default is tcg; KVM GL hosts like thyla-pi pass kvm) and
-# WARP_BOOT_TIMEOUT as LS_CI_BOOT_TIMEOUT (the .exp files floor it at 900;
-# a larger caller value passes through -- SD-backed pools boot slower than
-# that). boot-probe legs auto-detect accel; WARP_BOOT_POLLS is their bound.
+# (the .exp files' own default is tcg) and WARP_BOOT_TIMEOUT as
+# LS_CI_BOOT_TIMEOUT (the .exp files floor it at 900; a larger caller value
+# passes through -- SD-backed pools boot slower than that). boot-probe legs auto-detect accel; WARP_BOOT_POLLS is their bound.
 RENV="${WARP_ACCEL:+THYLACINE_ACCEL=$WARP_ACCEL }${WARP_BOOT_TIMEOUT:+LS_CI_BOOT_TIMEOUT=$WARP_BOOT_TIMEOUT }${GLQ_FPS_WAIT:+GLQ_FPS_WAIT=$GLQ_FPS_WAIT }${VKQ_FPS_WAIT:+VKQ_FPS_WAIT=$VKQ_FPS_WAIT }${WARP_DISPLAY:+WARP_GL_DISPLAY=$WARP_DISPLAY }"
 RPOLLS="${WARP_BOOT_POLLS:+WARP_BOOT_POLLS=$WARP_BOOT_POLLS }"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -531,6 +534,12 @@ venus-verdict)
         echo "TEST leg: the mem-recreate handle-reuse witness did NOT pass -- a device-memory blob's handle is not re-mintable or its backing is not writable (V-3b-3c-2 regressed)"
         vfail=1
     }
+    # Lictor's test build leaves a pattern in each new object and the compositor clears
+    # it; without the pattern the line says `cleared=untested`, which proves nothing.
+    grep -F "warp mem-recreate handle-reuse OK" "$tst" | grep -qF "cleared=1)" || {
+        echo "TEST leg: the mem-recreate witness did not see the compositor clear a new object's old bytes (cleared=1) -- is this a TEST_LEVERS image?"
+        vfail=1
+    }
     if grep -qF "warp mem-recreate handle-reuse OK" "$ctl"; then
         echo "CONTROL leg: mem-recreate handle-reuse OK under a venus-less device -- impossible, the gate is wrong"
         vfail=1
@@ -580,26 +589,9 @@ venus-verdict)
             vfail=1
         fi
     done
-    # vkQuake-arc W-3a: the WSI host-capability probe must have REPORTED on
-    # the test leg (a MEASUREMENT, so any verdict -- dispatch=present/absent/
-    # BLIND/unknown -- is a valid boot; a MISSING line means the probe
-    # silently vanished, the #245 rot). The control leg (no blob) must have
-    # taken the positive skip, and must carry no verdict line.
-    grep -qE "warp scanout-blob probe: dispatch=|warp scanout-blob probe FAIL" "$tst" || {
-        echo "TEST leg: the scanout-blob probe never reported -- the W-3a capability measurement silently vanished"
-        vfail=1
-    }
-    grep -qF "warp scanout-blob probe skipped" "$ctl" || {
-        echo "CONTROL leg: no 'scanout-blob probe skipped' -- the probe did not take the intended no-feature skip"
-        vfail=1
-    }
-    if grep -qF "warp scanout-blob probe: dispatch=" "$ctl"; then
-        echo "CONTROL leg: a scanout-blob verdict WITHOUT the blob feature -- impossible, the gate is wrong"
-        vfail=1
-    fi
-    # W-3c-1: the presentable self-test is a WITNESS, not a measurement, so
-    # unlike the probe above its arms have required VALUES: shape/mint/bind
-    # must each be 1 and unbind must be ok. Keying on the bare token would
+    # W-3c-1: the presentable self-test's arms have required VALUES:
+    # shape/mint/bind must each be 1 and unbind must be ok (bind=1 is the
+    # host's SET_SCANOUT_BLOB). Keying on the bare token would
     # accept the SKIP-shaped line (the #240 hollow shape), so the arm demands
     # the passing verdict itself; a skip on the test leg is a FAILURE there,
     # because the test leg is precisely the device that can run it.
@@ -880,7 +872,7 @@ ring-xproc)
     echo "== ring-xproc verdict =="
     # The V-3b-2 cross-Proc E2E gate: the prover's OWN pass line (park-on-mapped-
     # retire + park-held-under-refcount + reclaim-on-release + cross-conn ring
-    # isolation, all asserted in-guest via the hostmem-ring ctl ledger) AND the
+    # isolation + owed retires, all asserted in-guest via the hostmem-ring ctl ledger) AND the
     # scenario pass. Needs a VENUS device; a SKIP fails this gate loud.
     # F3: anchor on the "PASS (" paren -- present only in the guest's genuine
     # pass line, never in the harness timeout diagnostic's "[WARP-RING-XPROC PASS]".
@@ -962,7 +954,7 @@ readback)
     # quotes; #186). F2B is a MEASUREMENT: printed, not required.
     grep -E "C6-RB|C6-READBACK" "$out" || true
     ok=1
-    for pat in "C6-RB ARM PASS" "C6-RB GUARD PASS" "C6-RB DEEP PASS" "C6-RB LIVE PASS" "C6-RB DEADLINE PASS" "C6-RB ABANDON PASS" "C6-RB CREATE PASS" "C6-RB DESTROY PASS" "C6-RB FREE PASS" "C6-RB TAKEN PASS" "C6-RB BUSY PASS" "C6-RB YIELD PASS" "C6-RB APART PASS" "C6-RB LIFT PASS" "C6-RB REOPEN PASS" "C6-RB CLEAN PASS" "LS-CI PASS: warp-prove readback"; do
+    for pat in "C6-RB ARM PASS" "C6-RB GUARD PASS" "C6-RB DEEP PASS" "C6-RB LIVE PASS" "C6-RB DEADLINE PASS" "C6-RB ABANDON PASS" "C6-RB CREATE PASS" "C6-RB DESTROY PASS" "C6-RB FREE PASS" "C6-RB MINT PASS" "C6-RB LINK PASS" "C6-RB AGAIN PASS" "C6-RB SHAPE PASS" "C6-RB TAKEN PASS" "C6-RB BUSY PASS" "C6-RB YIELD PASS" "C6-RB APART PASS" "C6-RB LIFT PASS" "C6-RB REOPEN PASS" "C6-RB CLEAN PASS" "LS-CI PASS: warp-prove readback"; do
         if ! grep -q "$pat" "$out"; then
             echo "C-6 GATE FAIL -- missing: $pat"
             ok=0
@@ -1246,6 +1238,42 @@ poison-retire)
         echo "POISON-RETIRE: VERIFIED"
     else
         echo "POISON-RETIRE: UNVERIFIED (the scenario's own pass line is missing -- read $out)"
+        exit 1
+    fi
+    ;;
+set-aside-late)
+    out="$REPO_ROOT/build/warp-set-aside-late.log"
+    ssh "$HOST" "cd $RREPO && ${RENV}expect tools/warp/warp-set-aside-late.exp" | tee "$out" || true
+    echo "== set-aside-late verdict =="
+    grep -aE 'LATE-HOLD|LATE-CHECK|set aside|earlier compositor' "$out" || true
+    if grep -aq "LS-CI PASS: warp-set-aside-late" "$out"; then
+        echo "SET-ASIDE-LATE: VERIFIED"
+    else
+        echo "SET-ASIDE-LATE: UNVERIFIED (the scenario's own pass line is missing -- read $out)"
+        exit 1
+    fi
+    ;;
+ring-late)
+    out="$REPO_ROOT/build/warp-ring-late.log"
+    ssh "$HOST" "cd $RREPO && ${RENV}expect tools/warp/warp-ring-late.exp" | tee "$out" || true
+    echo "== ring-late verdict =="
+    grep -aE 'RING-LATE|set aside' "$out" || true
+    if grep -aq "LS-CI PASS: warp-ring-late" "$out"; then
+        echo "RING-LATE: VERIFIED"
+    else
+        echo "RING-LATE: UNVERIFIED (the scenario's own pass line is missing -- read $out)"
+        exit 1
+    fi
+    ;;
+gap-late)
+    out="$REPO_ROOT/build/warp-gap-late.log"
+    ssh "$HOST" "cd $RREPO && ${RENV}expect tools/warp/warp-gap-late.exp" | tee "$out" || true
+    echo "== gap-late verdict =="
+    grep -aE 'test-gap-late:|set aside|retired the gone' "$out" || true
+    if grep -aq "LS-CI PASS: warp-gap-late" "$out"; then
+        echo "GAP-LATE: VERIFIED"
+    else
+        echo "GAP-LATE: UNVERIFIED (the scenario's own pass line is missing -- read $out)"
         exit 1
     fi
     ;;

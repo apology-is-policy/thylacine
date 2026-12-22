@@ -358,18 +358,19 @@ void test_9p_transport_exchange_drives_session_walk(void) {
                                   aname, sizeof(aname), 0);
     p9_transport_exchange(&t, &s, g_send_buf, (size_t)len, &r);
 
-    // Now walk root → fid 7.
+    // Now walk root -> a new fid.
     const u8 wname[1] = { 'a' };
     const u8 *const wnames[1] = { wname };
     const size_t wlens[1] = { 1 };
+    u32 nf = P9_NOFID;
     len = p9_session_send_walk(&s, g_send_buf, sizeof(g_send_buf),
-                                /*src=*/0, /*new=*/7,
+                                /*src=*/0, true, &nf,
                                 /*nwname=*/1, wnames, wlens);
     TEST_ASSERT(len > 0, "send_walk ok");
     struct p9_dispatch_result rw;
     int rc = p9_transport_exchange(&t, &s, g_send_buf, (size_t)len, &rw);
     TEST_EXPECT_EQ(rc, 0,                          "exchange Rwalk ok");
-    TEST_ASSERT(p9_session_fid_bound(&s, 7),       "new_fid bound after Rwalk");
+    TEST_ASSERT(p9_session_fid_bound(&s, nf),      "new_fid bound after Rwalk");
     TEST_EXPECT_EQ((u64)rw.kind, (u64)P9_TWALK,    "result kind = TWALK");
     TEST_EXPECT_EQ((u64)rw.nwqid, (u64)1,          "nwqid = 1");
     TEST_EXPECT_EQ(rw.qids[0].path, (u64)99,       "walked qid.path = 99");

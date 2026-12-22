@@ -289,7 +289,7 @@ void test_sys_burrow_detach_dma_map_by_identity(void) {
     TEST_ASSERT(p != NULL, "proc_alloc failed");
 
     u64 live_before = kobj_dma_live_count();
-    struct KObj_DMA *kd = kobj_dma_create(4 * PAGE_SIZE);
+    struct KObj_DMA *kd = kobj_dma_create(4 * PAGE_SIZE, NULL);
     TEST_ASSERT(kd != NULL, "kobj_dma_create failed");
     struct Burrow *b = burrow_create_dma(kd);        // {h:1, m:0}; kd ref 2
     TEST_ASSERT(b != NULL, "burrow_create_dma failed");
@@ -331,7 +331,7 @@ void test_sys_burrow_detach_mmio_map_by_identity(void) {
     const u64 pa   = 0xE00000000ull;                // 56 GiB: no RAM, no device, inside a 36-bit PA size
     const u64 size = 512ull * 1024 * 1024;          // > BURROW_ATTACH_MAX
     TEST_ASSERT(size > BURROW_ATTACH_MAX, "the span must exceed BURROW_ATTACH_MAX");
-    struct KObj_MMIO *km = kobj_mmio_create(pa, size);
+    struct KObj_MMIO *km = kobj_mmio_create(pa, size, NULL);
     TEST_ASSERT(km != NULL, "kobj_mmio_create failed");
     struct Burrow *b = burrow_create_mmio(km);
     TEST_ASSERT(b != NULL, "burrow_create_mmio failed");
@@ -343,14 +343,14 @@ void test_sys_burrow_detach_mmio_map_by_identity(void) {
     TEST_EXPECT_EQ(rc, 0, "install a sub-window MMIO map");
     burrow_unref(b);
     kobj_mmio_unref(km);                            // the driver closed its fd
-    TEST_ASSERT(kobj_mmio_create(pa, PAGE_SIZE) == NULL,
+    TEST_ASSERT(kobj_mmio_create(pa, PAGE_SIZE, NULL) == NULL,
         "the mapping still holds the claim");
 
     TEST_EXPECT_EQ(sys_burrow_detach_for_proc(p, below, size), 0L,
         "a sub-window MMIO map detaches by identity");
     TEST_ASSERT(vma_lookup(p, below) == NULL, "the MMIO map's VMA is gone");
 
-    struct KObj_MMIO *again = kobj_mmio_create(pa, PAGE_SIZE);
+    struct KObj_MMIO *again = kobj_mmio_create(pa, PAGE_SIZE, NULL);
     TEST_ASSERT(again != NULL, "the detach released the device-register claim");
     kobj_mmio_unref(again);
 

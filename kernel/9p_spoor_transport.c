@@ -49,6 +49,7 @@ static int spoor_transport_send(void *ctx, const u8 *buf, size_t len) {
         // held lock (the round-B F1 lock-across-sleep extinction). Must precede
         // the `n < 0` arm: P9_TRANSPORT_EAGAIN == -11 would otherwise map to -1.
         if (n == P9_TRANSPORT_EAGAIN) return P9_TRANSPORT_EAGAIN;
+        if (n == -(long)T_E_PIPE) return P9_TRANSPORT_HUNGUP;
         if (n < 0) return -1;
         if (n == 0) {
             // Pipe closed mid-write. Surface 0 if nothing was written;

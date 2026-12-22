@@ -72,6 +72,10 @@ static inline void seat_copy(void *dst, const void *src, u64 n) {
 int proc_set_seat_service(struct Proc *p);
 int proc_set_seat_client(struct Proc *p);
 bool proc_is_seat_service(struct Proc *p);
+// The one server that offers shares it did not make is the seat's compositor: it
+// hands a client the host object that the seat service, which holds the device,
+// shared for it. The service's stripes when `server` is that compositor's, else 0.
+u64 proc_seat_relayed_stripes(u64 server);
 bool proc_is_seat_manager(struct Proc *p);
 void proc_mark_seat_manager(struct Proc *p);
 int proc_seat_op(struct Proc *p, u32 op, struct seat_message *msg);

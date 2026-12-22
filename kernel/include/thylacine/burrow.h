@@ -248,6 +248,9 @@ struct Burrow {
     // map + clunks the spoor (free runs at {h:0,m:0} — no mapping holds it, so
     // no concurrent faulter touches the map).
     struct Spoor     *spoor;        // NULL except FILE: the adopted+pinned backing Chan
+    // FILE: the hold on `spoor` is a keep, not a reference: the image cache
+    // registered this Burrow (burrow_keep_spoor). Only the free reads it.
+    bool              spoor_kept;
     u64               file_offset;  // FILE: segment base byte offset in the backing file
     // #194 (I-32): bytes in the backing file, sampled ONCE when the Burrow is
     // created (image_lookup_or_create stamps it from the caller's stat; the
@@ -479,6 +482,12 @@ struct Burrow *burrow_create_dma(struct KObj_DMA *kobj_dma);
 //     length overflow, SLUB OOM, or pagemap OOM.
 struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t length,
                                   bool exec);
+
+// The image cache registered v: its reference on the backing Spoor becomes a
+// keep, so the file counts against whoever opened it only while something else
+// holds it (ARCH 21.12 part 7). Once, by a caller holding a handle reference;
+// no lock held, since it can run Dev.handover.
+void burrow_keep_spoor(struct Burrow *v);
 
 // #194: `file_limit` sentinel + validity predicate. A limit in the top page's
 // worth of u64 values would wrap the fault arm's round-up, so the predicate

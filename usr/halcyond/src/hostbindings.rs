@@ -26,20 +26,41 @@ impl Desired {
             if slot.is_some_and(|h| !routes.current(h.route)) { *slot = None; }
         }
     }
-    /// Internal UI entry point. Refuse replacement of a live host announcement.
+    /// Internal UI entry point. The newest announcement of a route's own host
+    /// stands: past its first the UI lets one in only for a Rebind it asked
+    /// (`Announces`), and the host answers in order. One it answered late names
+    /// a binding the host has given up since. Another process never replaces it.
     pub fn announce(&mut self, routes: &Routes, host: Host) -> bool {
         self.retain(routes);
         if !routes.current(host.route) || host.pid == 0
             || host.binding == 0 || host.binding > i64::MAX as u64 { return false; }
-        if let Some(old) = self.slots.iter().flatten().find(|h| h.route == host.route) {
-            return *old == host;
-        }
-        if self.slots.iter().flatten().any(|h| h.binding == host.binding) { return false; }
-        let Some(slot) = self.slots.iter_mut().find(|s| s.is_none()) else { return false; };
+        if self.slots.iter().flatten().any(|h| h.binding == host.binding && h.route != host.route) { return false; }
+        let at = self.slots.iter().position(|s| s.is_some_and(|h| h.route == host.route));
+        if at.and_then(|i| self.slots[i]).is_some_and(|old| old.pid != host.pid) { return false; }
+        let Some(slot) = (match at {
+            Some(i) => self.slots.get_mut(i),
+            None => self.slots.iter_mut().find(|s| s.is_none()),
+        }) else { return false; };
         *slot = Some(host);
         true
     }
     fn contains(&self, host: Host) -> bool { self.slots.contains(&Some(host)) }
+}
+/// The binding announcements a sealed host may still make: one for its spawn
+/// and one per Rebind queued to it after a compositor restart (vote M101).
+/// Any other retires the terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Announces(u8);
+impl Announces {
+    pub fn at_spawn() -> Self { Self(1) }
+    /// A Rebind went into the host's queue.
+    pub fn asked(&mut self) { self.0 = self.0.saturating_add(1); }
+    /// An announcement arrived. False when none was owed.
+    pub fn take(&mut self) -> bool {
+        if self.0 == 0 { return false; }
+        self.0 -= 1;
+        true
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Action { pub host: Host, pub op: Op }
@@ -170,6 +191,16 @@ mod tests {
         (a, r)
     }
     #[test]
+    fn a_host_announces_once_at_spawn_and_once_per_rebind() {
+        let mut a = Announces::at_spawn();
+        let spawn = [a.take(), a.take()];
+        assert_eq!(spawn, [true, false], "a second announcement with no Rebind retires the terminal");
+        a.asked();
+        a.asked();
+        let asked = [a.take(), a.take(), a.take()];
+        assert_eq!(asked, [true, true, false], "one announcement per Rebind asked, then none");
+    }
+    #[test]
     fn ordered_foreground_before_bind_is_provisional_and_exact() {
         let mut rs = Routes::empty(); let mut d = Desired::empty(); let mut b = Bindings::new();
         let h = host(&mut rs, 1, 1); assert!(d.announce(&rs, h));
@@ -214,13 +245,41 @@ mod tests {
         let h = d.slots[0].unwrap();
         assert!(d.announce(&rs, h));
         assert!(!d.announce(&rs, Host { pid: 0, ..h }));
-        assert!(!d.announce(&rs, Host { binding: h.binding + 1, ..h }));
+        assert!(!d.announce(&rs, Host { pid: h.pid + 1, binding: 900, ..h }));
+        assert!(!d.announce(&rs, Host { binding: h.binding + 1, ..h })); // another route's
+        assert!(d.contains(h));
         rs.remove_leaf(1); d.retain(&rs);
         let replacement = host(&mut rs, 1, 1);
         assert_ne!(h.route, replacement.route);
         assert!(!d.announce(&rs, h));
         assert!(d.announce(&rs, replacement));
         assert_eq!(d.slots.iter().flatten().count(), 32);
+    }
+    /// Two compositor deaths close together: the answer to the first Rebind is
+    /// read after the second re-attach, and the answer to the second follows it.
+    #[test]
+    fn an_answer_that_came_late_gives_way_to_the_newest() {
+        for (bound_first, late) in [(false, Err(1)), (true, Ok(()))] {
+            let mut rs = Routes::empty(); let mut d = Desired::empty(); let mut b = Bindings::new();
+            let stale = host(&mut rs, 1, 1); assert!(d.announce(&rs, stale));
+            let (_, r) = start(&mut b, &d, 0, 1);
+            assert!(b.complete(r, late));
+            let fresh = Host { binding: stale.binding + 1, ..stale };
+            assert!(d.announce(&rs, fresh));
+            assert_eq!(d.slots.iter().flatten().count(), 1);
+            let mut id = 2;
+            if bound_first {
+                let (a, r) = start(&mut b, &d, 0, id);
+                assert_eq!(a, Action { host: stale, op: Op::Unbind });
+                assert!(b.complete(r, Err(2)));
+                id += 1;
+            }
+            let (a, r) = start(&mut b, &d, 0, id);
+            assert_eq!(a, Action { host: fresh, op: Op::Bind });
+            assert!(b.complete(r, Ok(())));
+            b.terminal_state(1, fresh.binding, 7);
+            assert_eq!(b.observed(&d, fresh.route), Some((fresh.binding, 7)));
+        }
     }
     #[test]
     fn late_success_keeps_cleanup_and_replacement_cannot_bypass_it() {

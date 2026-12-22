@@ -12,7 +12,7 @@ hazards: [haz-single-waiter-rendez, haz-death-path-wake]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-08
+updated: 2026-12-21
 ---
 ## Admission (October 1, D7)
 
@@ -237,7 +237,7 @@ hold for ops in flight. Witnesses ([[sub-kernel-devsrv]]):
 | Call | Blocking? | >0 | 0 | −1 |
 |---|---|---|---|---|
 | `srvconn_client_send` | no | bytes accepted | ring full | torn / bad args |
-| `srvconn_client_send_frame` | no | whole frame written | no room (all-or-nothing back-pressure) | torn / bad args / frame > ring (framing bug) |
+| `srvconn_client_send_frame` | no | whole frame written | no room (all-or-nothing back-pressure) | bad args / frame > ring (framing bug); a torn conn answers `-T_E_PIPE` (2026-12-21), which the 9P transport reads as the peer's going |
 | `srvconn_client_send_blocking` (EL0's only) | yes (c2s room) | whole n, or partial then EOF or the take | — | EOF or the take before any byte / bad args / death |
 | `srvconn_client_recv` | yes (s2c data) | bytes read | EOF (torn + drained) | deadline / death / bad args |
 | `srvconn_client_recv_user` (EL0) | yes (s2c data) | bytes read | EOF (torn + drained) | the take (s2c unread) / deadline / death / bad args |
@@ -292,7 +292,7 @@ release.
 | s2c drain | server `POLLOUT` | `srvconn_client_recv` |
 | c2s drain | client `POLLOUT` | `srvconn_server_recv` / `_recv_blocking` |
 | all four | | `srvconn_io_nonblock` |
-| teardown | both `POLLHUP|POLLERR` | `srvconn_teardown` |
+| teardown | both `POLLHUP\|POLLERR` | `srvconn_teardown` |
 
 So a walk is a real edge for some pollers on the list and noise for the
 rest. That is sound ONLY because `sys_poll_for_proc` re-arms and sleeps

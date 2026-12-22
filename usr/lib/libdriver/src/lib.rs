@@ -45,13 +45,14 @@ pub use source::{
     MAX_IDS, NODE_RECORD_VERSION,
 };
 pub use supervise::{
-    backoff_ms, next_step, Disposition, RunOutcome, SuperviseStep, BACKOFF_MAX_MS, RESTART_LIMIT,
+    backoff_ms, next_step, Disposition, KeeperStep, Keeper, KeptExit, RunOutcome, SuperviseStep,
+    BACKOFF_MAX_MS, KEEPER_REFUSED_WINDOW_MS, KEEPER_SERVED_RESET_MS, RESTART_LIMIT,
 };
 
 #[cfg(feature = "driver")]
 pub use driver::{
     alloc_dma, bind, claim_irq, map_mmio, run, to_allowance, Driver, DriverVa, EXIT_BIND, EXIT_OK,
-    EXIT_PROBE, EXIT_SERVE,
+    EXIT_PROBE, EXIT_REFUSED, EXIT_SERVE,
 };
 #[cfg(feature = "driver")]
 pub use source::{DtbSource, PciSource};
@@ -93,4 +94,8 @@ pub enum Error {
     /// outside the conferred allowance (the kernel I-34 gate), or the chosen VA
     /// collided. (`driver`.)
     Hardware,
+    /// The seat broker closed this Proc's connection at its accept: the seat
+    /// could not designate it (COMPOSITOR-SUPERVISION.md section 3). From
+    /// `probe` it exits the Proc with `EXIT_REFUSED`.
+    Refused,
 }

@@ -34,15 +34,6 @@
 
 #include "../../arch/arm64/uart.h"
 
-// The cpio newc format aligns data to 4 bytes; the kernel ELF loader
-// requires 8-byte alignment for the Ehdr cast (UBSan -fsanitize=alignment
-// would otherwise trap; see R5-G F61). Copy into an 8-aligned static
-// buffer before handing the blob to exec_setup. After the C-side
-// max-page-size=4096 linker flag (P4-image-shrink), every userspace
-// binary fits in 16 KiB with headroom; matches the P4-K convention.
-#define RAMFS_EXEC_BLOB_MAX 16384
-static _Alignas(16) u8 g_ramfs_blob[RAMFS_EXEC_BLOB_MAX];
-
 struct ramfs_exec_args {
     const void *blob;
     size_t      size;
@@ -77,33 +68,23 @@ static void ramfs_exec_thunk(void *arg) {
 // Shared body: load `name` from devramfs, exec it, verify clean exit.
 // Returns 0 on success, -1 after failing or skipping the test.
 static int run_ramfs_binary(const char *name) {
-    const void *cpio_blob = NULL;
+    const void *blob = NULL;
     size_t size = 0;
 
-    int rc = test_probe_lookup(name, &cpio_blob, &size);
+    // Staged into test scratch: cpio data is only 4-aligned, and the ELF
+    // Ehdr cast requires 8 (UBSan -fsanitize=alignment, R5-G F61).
+    int rc = test_probe_stage(name, &blob, &size);
     if (rc != 0) return -1;
-
-    if (size > RAMFS_EXEC_BLOB_MAX) {
-        test_fail("ramfs binary too large for static buffer");
-        return -1;
-    }
-
-    // Copy into 8-aligned static buffer (cpio data is only 4-aligned;
-    // ELF Ehdr cast requires 8 — UBSan -fsanitize=alignment / R5-G F61).
-    const u8 *src = (const u8 *)cpio_blob;
-    for (size_t i = 0; i < size; i++) g_ramfs_blob[i] = src[i];
 
     uart_puts("    /");
     uart_puts(name);
-    uart_puts(" cpio=");
-    uart_puthex64((u64)(uintptr_t)cpio_blob);
-    uart_puts(" → aligned=");
-    uart_puthex64((u64)(uintptr_t)g_ramfs_blob);
+    uart_puts(" aligned=");
+    uart_puthex64((u64)(uintptr_t)blob);
     uart_puts(" size=");
     uart_putdec((u64)size);
     uart_puts(" bytes\n");
 
-    struct ramfs_exec_args args = { .blob = g_ramfs_blob, .size = size };
+    struct ramfs_exec_args args = { .blob = blob, .size = size };
 
     int pid = rfork(RFPROC, ramfs_exec_thunk, &args);
     if (pid <= 0) {

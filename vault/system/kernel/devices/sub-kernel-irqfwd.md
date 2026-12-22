@@ -20,8 +20,20 @@ design:
   - "docs/ARCHITECTURE.md section 9.3"
   - "docs/ARCHITECTURE.md section 9.3.1"
 created: 2026-08-02
-updated: 2026-09-17
+updated: 2026-12-14
 ---
+## A refused INTID says why (2026-12-14, operator votes M84, M91)
+
+`kobj_irq_create(intid, err)` gives a non-NULL `err` the cause of a NULL and 0
+with an object. A line a PCI function's routing or the MSI pool holds, and one
+already claimed -- the kernel's reservations from `irqfwd_init` included --
+answer -T_E_BUSY; an INTID past the GIC's implemented lines answers
+-T_E_INVAL (`intid_try_claim` returns 0 or the cause); OOM answers -T_E_NOMEM,
+rolling the claim back; a `gic_attach` or `gic_enable_irq` failure answers
+-T_E_INVAL. `SYS_IRQ_CREATE` refuses an SGI or PPI (below 32) with EINVAL before
+any of these. `handle_hw.irq_create_answers_each_cause` drives them. The
+changes to these files since 2026-09-17 (2026-10-27) were declarations only.
+
 ## Purpose
 
 Let a driver process block on a hardware interrupt. A capability object is

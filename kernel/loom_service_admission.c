@@ -48,8 +48,7 @@ int loom_admission_enqueue_locked(struct loom_service_operation *o,
     u8 kind=o->program.operation;u32 wire=0;
     if(kind!=P9_TWALK && kind!=P9_TLOPEN && kind!=P9_TREAD &&
        kind!=P9_TWRITE && kind!=P9_TCLUNK)return -T_E_OPNOTSUPP;
-    if(kind==P9_TWALK && (o->program.wire.new_fid==P9_NOFID ||
-       admission_same(source,destination)))return -T_E_INVAL;
+    if(kind==P9_TWALK && admission_same(source,destination))return -T_E_INVAL;
     o->source=source;o->destination=destination;
     if(kind==P9_TREAD || kind==P9_TWRITE || kind==P9_TWALK) {
         rc=kind==P9_TWALK?loom_fid_borrow_walk(l->service_slots,l->service_nodes,source,scope,&wire):

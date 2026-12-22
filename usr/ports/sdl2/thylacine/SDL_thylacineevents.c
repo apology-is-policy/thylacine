@@ -10,7 +10,9 @@
  * the parked read returns 0 → the pump exits → join succeeds. (Closing
  * event_fd would NOT cancel the parked read — #844: the pump holds its own
  * ref-held Spoor across the blocking read, so a sibling close never runs
- * the Dev close hook. See THYLACINE_StopEventPump.)
+ * the Dev close hook. See THYLACINE_StopEventPump.) A read that fails on a
+ * dead session -- the compositor's death -- sets `gone` and the pump leaves;
+ * the SDL thread re-attaches (COMPOSITOR-SUPERVISION section 10 item 6).
  *
  * Translation notes:
  *   - TEV_KEY.code is a raw evdev keycode (the compositor owns the
@@ -39,19 +41,45 @@
 #include "SDL_thylacinevideo.h"
 #include "SDL_thylacineevents_c.h"
 
+#include <errno.h>
+#include <time.h>
+
 #include <thyla/syscall.h>
 
 static void *THYLACINE_PumpMain(void *arg)
 {
     SDL_WindowData *wd = (SDL_WindowData *)arg;
     ThylaEvent tmp[8];
+    long backoff_ms = 0;
 
     for (;;) {
         int n = thyla_tap_read_events(&wd->tap, tmp, 8);
         int i;
-        if (n <= 0) {
-            /* EOF (surface retired / fd closed at shutdown) or error:
-             * the pump is done. */
+        if (n == -EINTR) {
+            continue; /* a caught note unwound the read; the stream is intact */
+        }
+        if (n == -EAGAIN) {
+            /* Refused for want of a tag or ring room, the session intact: ask
+             * again after a back-off, 1 ms doubling to 32 ms. */
+            struct timespec ts;
+            backoff_ms = backoff_ms ? (backoff_ms < 32 ? backoff_ms * 2 : 32) : 1;
+            ts.tv_sec = 0;
+            ts.tv_nsec = backoff_ms * 1000000L;
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        backoff_ms = 0;
+        if (n < 0) {
+            /* The session is dead: the compositor is gone. Say so and leave;
+             * the broadcast ends a pacing wait at once. */
+            pthread_mutex_lock(&wd->lock);
+            wd->gone = 1;
+            pthread_cond_broadcast(&wd->frame_cv);
+            pthread_mutex_unlock(&wd->lock);
+            return NULL;
+        }
+        if (n == 0) {
+            /* EOF: the surface retired (StopEventPump's destroy). */
             return NULL;
         }
         pthread_mutex_lock(&wd->lock);
@@ -122,6 +150,36 @@ void THYLACINE_StopEventPump(SDL_Window *window)
     pthread_cond_destroy(&wd->frame_cv);
     pthread_mutex_destroy(&wd->lock);
     wd->pump_started = 0;
+}
+
+SDL_bool THYLACINE_Gone(SDL_WindowData *wd, int wait_ms)
+{
+    SDL_bool gone;
+
+    if (!wd->pump_started) {
+        return SDL_FALSE;
+    }
+    pthread_mutex_lock(&wd->lock);
+    if (!wd->gone && wait_ms > 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += wait_ms / 1000;
+        ts.tv_nsec += (long)(wait_ms % 1000) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        /* frame_cv also carries FRAME ticks: wait out the deadline, not one
+         * wake. */
+        while (!wd->gone) {
+            if (pthread_cond_timedwait(&wd->frame_cv, &wd->lock, &ts) == ETIMEDOUT) {
+                break;
+            }
+        }
+    }
+    gone = wd->gone ? SDL_TRUE : SDL_FALSE;
+    pthread_mutex_unlock(&wd->lock);
+    return gone;
 }
 
 /* UTF-32 -> UTF-8 (bounded 4 bytes + NUL). */
@@ -209,8 +267,11 @@ static void THYLACINE_HandleEvent(SDL_Window *window, SDL_WindowData *wd,
                 SDL_SendWindowEvent(window, SDL_WINDOWEVENT_EXPOSED, 0, 0);
             } else if (rc == -1) {
                 /* Non-Busy reweave failure is fatal for the surface (the
-                 * libtapestry contract); tell the app to close. */
-                SDL_SendWindowEvent(window, SDL_WINDOWEVENT_CLOSE, 0, 0);
+                 * libtapestry contract); tell the app to close -- unless the
+                 * compositor is gone, which PumpEvents re-attaches. */
+                if (!THYLACINE_Gone(wd, THYLACINE_GONE_VERDICT_MS)) {
+                    SDL_SendWindowEvent(window, SDL_WINDOWEVENT_CLOSE, 0, 0);
+                }
             }
             /* rc == -2: stale serial — a newer CONFIGURE is queued. */
         }
@@ -318,6 +379,11 @@ void THYLACINE_PumpEvents(_THIS)
 
     for (i = 0; i < n; i++) {
         THYLACINE_HandleEvent(window, wd, &batch[i]);
+    }
+    /* What the pump read before the death is delivered first; the rest of
+     * the old queue goes with the old surface. */
+    if (THYLACINE_Gone(wd, 0)) {
+        (void)THYLACINE_Reattach(_this, window);
     }
 }
 
