@@ -12,8 +12,8 @@
 // model — every blocking op routes through one poll()).
 //
 // CAPACITY:
-//   The kernel bounds nfds at PROC_HANDLE_MAX = 64. add() does not
-//   enforce that at runtime; the kernel rejects > 64 with -1, which
+//   The kernel bounds nfds at PROC_HANDLE_MAX = 1024. add() does not
+//   enforce that at runtime; the kernel rejects more with -1, which
 //   becomes Error::InvalidArgument on poll(). A v1.x extension could
 //   enforce capacity at add() if needed.
 //
@@ -301,7 +301,7 @@ impl PollSet {
     /// short-circuit to a more useful "nothing to do").
     ///
     /// Errors:
-    ///   - `Error::InvalidArgument` if the kernel rejects (nfds > 64,
+    ///   - `Error::InvalidArgument` if the kernel rejects (nfds > 1024,
     ///     fds out of user-VA, or other -1 return).
     pub fn poll(&mut self, timeout: PollTimeout) -> Result<PollResults<'_>> {
         if self.pollfds.is_empty() {

@@ -2169,10 +2169,9 @@ bool vivarium_ppoll_decide(u64 nfds, u64 sigmask_va, u64 sigsetsize, s32 *out_er
 //   * IT CAPS THE WRONG AXIS. It rejects any fd >= 64 with EBADF, on the stated
 //     grounds that "the handle would be unreachable through any Thylacine
 //     syscall". That was true when PROC_HANDLE_MAX was 64; commit ffcc64b7 split
-//     PROC_HANDLE_MAX (256, the fd-VALUE ceiling) from POLL_MAX_NFDS (64, the
-//     pollfd-ARRAY ceiling) and made it false. The cap belongs on the COUNT of
-//     contributing fds -- a select over fds 200 and 201 is two pollfds and is
-//     fine; a select over 65 low fds is not.
+//     the fd-VALUE ceiling from the pollfd-ARRAY ceiling and made it false. A
+//     cap belongs on the COUNT of contributing fds, if anywhere: the array now
+//     has room for every descriptor a Proc can have.
 //   * IT TRANSLATES exceptfds TO POLLPRI, which native poll has no bit for, so
 //     the request is silently dropped and the exceptfds bit can never be set. A
 //     select waiting ONLY on exceptfds therefore blocks forever instead of

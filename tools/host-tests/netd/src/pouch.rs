@@ -10,6 +10,7 @@ const EINTR: i32 = 4;
 const EAGAIN: i32 = 11;
 const EFAULT: i32 = 14;
 const ENODEV: i32 = 19;
+const EBADF: i32 = 9;
 const EINVAL: i32 = 22;
 const EMFILE: i32 = 24;
 const EPIPE: i32 = 32;
@@ -818,10 +819,84 @@ fn any_number_can_be_watched() {
         std::ptr::null_mut()
     ));
     assert_eq!((r, set), (Ok(1), want));
-    // More than the kernel's poll takes at once is refused, not cut.
-    set = [u64::MAX; 16];
-    let r = c!(ty_select(80, set.as_mut_ptr(), null(), null(), &mut now));
-    assert_eq!(r, Err(EINVAL));
+    // And any number at once, each with its own answer.
+    let mut many = [0u64; 16];
+    (b..=last).for_each(|f| many[f as usize / 64] |= 1 << (f % 64));
+    set = many;
+    set[a as usize / 64] |= 1 << (a % 64);
+    let r = c!(ty_select(
+        last + 1,
+        set.as_mut_ptr(),
+        null(),
+        null(),
+        std::ptr::null_mut()
+    ));
+    assert_eq!((r, set), (Ok((last - b + 1) as usize), many));
+    let ask = |fd| PollFd {
+        fd,
+        events: POLLIN,
+        revents: 9,
+    };
+    let mut all: Vec<PollFd> = (0..1024)
+        .map(|i| ask(if i % 2 == 1 { -1 } else { last }))
+        .collect();
+    assert_eq!(c!(ty_poll(all.as_mut_ptr(), 1024, -1)), Ok(512));
+    assert!(all
+        .iter()
+        .enumerate()
+        .all(|(i, f)| f.revents == [POLLIN, 0][i % 2]));
+    all.push(ask(last));
+    assert_eq!(c!(ty_poll(all.as_mut_ptr(), 1025, 0)), Err(EINVAL));
+    drop(p);
+}
+
+#[test]
+fn select_answers_what_was_asked() {
+    let p = one();
+    let (a, b) = connection();
+    let bit = |f: i32| 1u64 << f;
+    let mut now = [0i64; 2];
+    let null = std::ptr::null_mut;
+    assert_eq!(send(b, b"x", 0), Ok(1));
+    // The answer is a number of bits: readable and writable is two.
+    let (mut r, mut w, mut e) = (bit(a) | bit(b), bit(a), bit(a) | bit(b));
+    let n = c!(ty_select(
+        a.max(b) + 1,
+        &mut r,
+        &mut w,
+        &mut e,
+        std::ptr::null_mut()
+    ));
+    assert_eq!((n, r, w, e), (Ok(2), bit(a), bit(a), 0));
+    // No descriptor has an exceptional condition: to ask for one waits, whatever else
+    // the descriptor has to say, and the time given is the time waited.
+    let s = socket(STREAM);
+    assert_eq!(poll(s, 0, 0), POLLHUP);
+    (e, now[1]) = (bit(s), 60_000);
+    let t0 = std::time::Instant::now();
+    let n = c!(ty_select(s + 1, null(), null(), &mut e, &mut now));
+    assert_eq!((n, e), (Ok(0), 0));
+    assert!(t0.elapsed().as_millis() >= 60);
+    // A number that names nothing fails the call, and the sets stay as they were.
+    close(b);
+    (r, e) = (bit(a), bit(b));
+    let n = c!(ty_select(
+        a.max(b) + 1,
+        &mut r,
+        null(),
+        &mut e,
+        std::ptr::null_mut()
+    ));
+    assert_eq!((n, r, e), (Err(EBADF), bit(a), bit(b)));
+    (r, e) = (bit(b), 0);
+    let n = c!(ty_select(
+        b + 1,
+        &mut r,
+        null(),
+        &mut e,
+        std::ptr::null_mut()
+    ));
+    assert_eq!((n, r), (Err(EBADF), bit(b)));
     drop(p);
 }
 

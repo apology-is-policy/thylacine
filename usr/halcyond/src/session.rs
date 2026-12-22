@@ -109,8 +109,9 @@ struct Geom {
 /// tiles come and go).
 const SESSION_SCROLLBACK_BUDGET: usize = 32 << 20;
 
-/// The kernel's `POLL_MAX_NFDS` (poll.h): a larger set is refused -1 before
-/// any fd is looked at, and the loop reads -1 as "compositor gone". At most
+/// The most entries this loop gives one poll: as many as the kernel polls
+/// without a block of its heap (poll.h `POLL_FEW_NFDS`). The loop reads a
+/// refused poll as "compositor gone", and that one cannot be refused. At most
 /// 30 tiles exist (`MAX_PANES` 32 holds the root container + the console
 /// leaf), so the ring + one POLLIN + one POLLOUT per tile is 61 -- the
 /// ceiling below is a defence against a raised pane cap, not a live bound.

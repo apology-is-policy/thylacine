@@ -2465,6 +2465,7 @@ void test_poll_noise_keeps_the_deadline(void);
 void test_poll_null_obj_spoor_pollnval(void);
 void test_poll_mixed_spoor_and_srv(void);
 void test_poll_max_nfds(void);
+void test_poll_long_call_sleeps_and_wakes(void);
 void test_poll_pre_resolved_spoor(void);                            // NP-5
 void test_poll_wake_reaches_every_hook_in_batches(void);
 void test_poll_wake_batches_owe_only_older_hooks(void);
@@ -2665,6 +2666,7 @@ void test_territory_mount_nodes_follow_every_edit(void);
 void test_territory_mount_refuses_enomem(void);
 void test_territory_weak_ref_keeps_the_struct_not_the_contents(void);
 void test_handles_dup_lowest(void);
+void test_handles_move(void);
 void test_handles_status_word(void);
 void test_syscall_dispatch_symlink_reads(void);
 void test_syscall_fstat_errnos(void);

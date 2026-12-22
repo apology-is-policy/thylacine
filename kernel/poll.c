@@ -54,6 +54,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
+#include "../mm/slub.h"
 #include "../arch/arm64/timer.h"   // timer_now_ns — deadline conversion
 
 // =============================================================================
@@ -490,6 +491,12 @@ void poll_deferred_await(struct poll_deferred *d) {
 // SYS_POLL — the testable core.
 // =============================================================================
 
+_Static_assert(POLL_MAX_NFDS == PROC_HANDLE_MAX,
+               "one call can ask about every descriptor a Proc can have");
+_Static_assert(_Alignof(struct Handle) <= _Alignof(struct poll_waiter) &&
+               _Alignof(struct poll_snap) <= _Alignof(struct Handle),
+               "the per-entry arrays stand one after the other in one block");
+
 // poll_cond — `tsleep`'s wait predicate. Returns 1 iff any of the
 // poller's waiters has its `ready` flag set. Called under the poller's
 // PRIVATE rendez lock (sleep's discipline); reads pw->ready without
@@ -793,20 +800,28 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
     if (nfds == 0 || nfds > POLL_MAX_NFDS)    return -1;
     if (!kfds)                                return -1;
 
-    // The poller's private rendez and the per-fd arrays -- stack-allocated for
-    // the lifetime of this call. With nfds <= POLL_MAX_NFDS (64): waiters[]
-    // ~2.5 KiB, held[] ~1.5 KiB, snaps[] ~1.5 KiB, plus the kfds[] array the
-    // handler stack-allocates -- well within the kernel-thread stack. Sized to
-    // POLL_MAX_NFDS, NOT PROC_HANDLE_MAX, so a larger fd table cannot grow this
-    // frame past the kstack guard.
+    // The poller's private rendez and the per-fd arrays, which live exactly as
+    // long as this call: on its frame, or for more than POLL_FEW_NFDS entries in
+    // one block of the heap. The block is given back after the sweep every exit
+    // path runs, where the frame would be popped (specs/poll.tla NoStaleHook,
+    // NoSnapshotOutlivesCall).
+    //
+    // held[], RW-2 2C-F1: per-fd retained obj refs. A registering or
+    // snapshotting scan holds the obj ref past the settle and the sleep (zeroed =
+    // "nothing held"); released after the release + unregister sweep.
     struct Rendez r;
     rendez_init(&r);
-    struct poll_waiter waiters[POLL_MAX_NFDS];
-    // RW-2 2C-F1: per-fd retained obj refs. A registering or snapshotting scan
-    // holds the obj ref past the settle and the sleep (zeroed = "nothing
-    // held"); released after the release + unregister sweep.
-    struct Handle held[POLL_MAX_NFDS];
-    struct poll_snap snaps[POLL_MAX_NFDS];
+    struct poll_waiter few_waiters[POLL_FEW_NFDS], *waiters = few_waiters;
+    struct Handle      few_held[POLL_FEW_NFDS],    *held    = few_held;
+    struct poll_snap   few_snaps[POLL_FEW_NFDS],   *snaps   = few_snaps;
+    void *block = NULL;
+    if (nfds > POLL_FEW_NFDS) {
+        block = kmalloc(nfds * (sizeof(*waiters) + sizeof(*held) + sizeof(*snaps)), 0);
+        if (!block) return -(s64)T_E_NOMEM;
+        waiters = block;
+        held    = (struct Handle *)(waiters + nfds);
+        snaps   = (struct poll_snap *)(held + nfds);
+    }
     for (u64 i = 0; i < nfds; i++) {
         poll_waiter_init(&waiters[i], &r);
         held[i]  = (struct Handle){0};
@@ -907,7 +922,7 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
         // #811 (ARCH §8.8.1): death-interrupted -> the Proc is group-
         // terminating. Skip the re-sample (the Thread dies at its EL0-return
         // die-check; the result is immaterial) and fall to the sweep, which is
-        // REQUIRED -- waiters[] are stack-allocated and still listed.
+        // REQUIRED -- waiters[] are this call's memory and still listed.
         if (ts == TSLEEP_INTR) {
             ready_count = 0;
             goto unregister_and_return;
@@ -964,8 +979,9 @@ unregister_and_return:
     poll_release_snaps(held, snaps, nfds);
     poll_unhook_all(waiters, held, nfds);
     for (u64 i = 0; i < nfds; i++) {
-        waiters[i].magic = 0;   // defense-in-depth: scribble before stack pops
+        waiters[i].magic = 0;   // defense-in-depth: scribble before the memory goes
     }
+    kfree(block);
     return ready_count;
 }
 

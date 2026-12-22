@@ -15,6 +15,7 @@ typedef uint64_t u64;typedef int hidx_t;typedef unsigned rights_t;
 #define T_E_ACCES 13
 #define T_E_BUSY 16
 #define HANDLE_RESERVED 88
+#define RIGHT_NONE 0u
 #define HANDLE_DUP_TO_BUSY (-2)
 enum kobj_kind {KOBJ_INVALID,KOBJ_PROCESS,KOBJ_SRV};
 struct Object {atomic_int refs;};
@@ -65,10 +66,21 @@ int main(void){
  assert(handle_dup_to_checked(&proc,1,2,true)==-13 && !proc.table.flags[2]);
  spin_lock(&proc.table.lock);proc.table.slots[1].kind=KOBJ_PROCESS;spin_unlock(&proc.table.lock);
  assert(handle_dup_to(&proc,9,2,true)==-1);
+ { /* a move: the same reference at another number, the source free and unflagged, the occupant released, no kind refused */
+   int r0=atomic_load(&objects[0].refs),h0=atomic_load(&g_lock_hook_calls);u64 live=g_handle_allocated-g_handle_freed;
+   proc.table.flags[3]=true;assert(handle_move_to(&proc,3,5,false)==5 && !proc.table.flags[5]);
+   assert(!proc.table.slots[3].magic && !proc.table.slots[3].obj && !proc.table.flags[3] && proc.table.slots[5].obj==&objects[0] && proc.table.slots[5].rights==4);
+   assert(atomic_load(&objects[0].refs)==r0 && g_handle_allocated-g_handle_freed==live && atomic_load(&g_lock_hook_calls)==h0);
+   install(3,1);assert(handle_move_to(&proc,5,3,true)==3 && proc.table.flags[3] && !proc.table.slots[5].magic);
+   assert(atomic_load(&objects[1].refs)==0 && atomic_load(&objects[0].refs)==r0 && g_handle_allocated-g_handle_freed==live-1 && atomic_load(&g_lock_hook_calls)==h0+1);
+   proc.table.slots[3].kind=KOBJ_SRV;assert(handle_move_to(&proc,3,5,false)==5 && proc.table.slots[5].kind==KOBJ_SRV);
+   proc.table.slots[3].magic=HANDLE_RESERVED;assert(handle_move_to(&proc,5,3,false)==-T_E_BUSY && proc.table.slots[5].magic==HANDLE_MAGIC);proc.table.slots[3].magic=0;
+   assert(handle_move_to(&proc,5,5,false)==-22 && handle_move_to(&proc,9,5,false)==-9 && handle_move_to(&proc,5,1024,false)==-9 && handle_move_to(&proc,-1,5,false)==-9);
+   assert(proc.table.slots[5].magic==HANDLE_MAGIC);assert(handle_move_to(&proc,5,3,false)==3);proc.table.slots[3].kind=KOBJ_PROCESS;}
  pthread_t a,b;assert(!pthread_create(&a,0,reuse,0));assert(!pthread_create(&b,0,duplicate,0));assert(!pthread_join(a,0));assert(!pthread_join(b,0));
  for(int i=0;i<1024;i++) if(!proc.table.slots[i].magic) install(i,0);
  assert(handle_dup_to_checked(&proc,1,2,true)==2); // no free slots required
  for(int i=0;i<1024;i++)remove_slot(i);
  assert(atomic_load(&objects[0].refs)==0 && atomic_load(&objects[1].refs)==0);
- puts("PASS actual target replacement: rights, flags, errors, references, full table, 20000 concurrent close/reuse iterations");
+ puts("PASS actual target replacement and move: rights, flags, errors, references, full table, 20000 concurrent close/reuse iterations");
 }

@@ -1665,29 +1665,82 @@ void test_poll_mixed_spoor_and_srv(void) {
     drop_test_proc(corvus);
 }
 
+// The arrays of a call stand on its frame up to POLL_FEW_NFDS entries and in the
+// heap above: the last of the one, the first of the other, and the longest call.
+// Every entry must be scanned and answered, whichever holds it. All-POLLNVAL is the
+// cheapest such setup.
+static struct pollfd g_long_pfds[POLL_MAX_NFDS];
+
 void test_poll_max_nfds(void) {
-    // Boundary coverage: nfds = POLL_MAX_NFDS = 64 (the poll-at-once cap,
-    // decoupled from PROC_HANDLE_MAX so the larger fd table cannot
-    // blow the waiters[]/held[] kstack frame). Exercises the stack
-    // allocation of `waiters[64]` and the per-fd scan loop's bound.
-    // All-POLLNVAL (cheapest setup) — the sweep walks all 64.
     struct Proc *p = make_test_proc();
     TEST_ASSERT(p != NULL, "test proc");
 
-    struct pollfd pfds[POLL_MAX_NFDS];
-    for (u32 i = 0; i < POLL_MAX_NFDS; i++) {
-        pfds[i].fd      = (s32)i;       // unallocated → POLLNVAL
-        pfds[i].events  = POLLIN;
-        pfds[i].revents = 0;
+    static const u32 lengths[3] = { POLL_FEW_NFDS, POLL_FEW_NFDS + 1, POLL_MAX_NFDS };
+    for (u32 k = 0; k < 3; k++) {
+        for (u32 i = 0; i < lengths[k]; i++)
+            g_long_pfds[i] = (struct pollfd){ .fd = (s32)i, .events = POLLIN, .revents = 0 };
+        TEST_EXPECT_EQ(sys_poll_for_proc(p, g_long_pfds, lengths[k], 0), (s64)lengths[k],
+                       "every entry of a call of this length is counted");
+        u32 answered = 0;
+        for (u32 i = 0; i < lengths[k]; i++) answered += g_long_pfds[i].revents == POLLNVAL;
+        TEST_EXPECT_EQ(answered, lengths[k], "and every one of them reads POLLNVAL");
     }
-    s64 ret = sys_poll_for_proc(p, pfds, POLL_MAX_NFDS, 0);
-    TEST_EXPECT_EQ(ret, (s64)POLL_MAX_NFDS,
-        "every fd POLLNVAL → POLL_MAX_NFDS ready");
-    bool all_pollnval = true;
-    for (u32 i = 0; i < POLL_MAX_NFDS; i++) {
-        if (pfds[i].revents != POLLNVAL) { all_pollnval = false; break; }
+
+    drop_test_proc(p);
+}
+
+// A call longer than its frame holds sleeps on every one of its entries, is woken by
+// the last, and leaves no hook and no reference behind.
+#define LONG_POLL_PIPES (POLL_FEW_NFDS + 36)
+
+static void consumer_poll_long_entry(void *arg) {
+    (void)arg;
+    s64 r = sys_poll_for_proc(g_pollee_proc, g_long_pfds, LONG_POLL_PIPES, -1);
+    __atomic_store_n(&g_poll_result, r, __ATOMIC_RELEASE);
+}
+
+void test_poll_long_call_sleeps_and_wakes(void) {
+    static struct Spoor *ends[LONG_POLL_PIPES], *writers[LONG_POLL_PIPES];
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    u32 made = 0;
+    for (; made < LONG_POLL_PIPES; made++) {
+        if (pipe_create(&ends[made], &writers[made]) != 0) break;
+        hidx_t h = install_spoor(p, ends[made], RIGHT_READ);
+        (void)install_spoor(p, writers[made], RIGHT_WRITE);
+        g_long_pfds[made] = (struct pollfd){ .fd = h, .events = POLLIN, .revents = 0 };
     }
-    TEST_ASSERT(all_pollnval, "every revents = POLLNVAL");
+    if (made < LONG_POLL_PIPES) { drop_test_proc(p); TEST_ASSERT(false, "pipes"); }
+
+    g_pollee_proc = p;
+    g_poll_result = -999;
+    TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_long_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot), "asleep on all of them");
+    u32 held = 0;
+    for (u32 i = 0; i < LONG_POLL_PIPES; i++)
+        held += __atomic_load_n(&ends[i]->ref, __ATOMIC_ACQUIRE) == 2;
+    TEST_EXPECT_EQ(held, (u32)LONG_POLL_PIPES, "holding a reference to each");
+
+    static const u8 payload = 0x5A;
+    struct Spoor *last = writers[LONG_POLL_PIPES - 1];
+    TEST_EXPECT_EQ(last->dev->write(last, &payload, 1, 0), 1L, "a byte into the last pipe");
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
+    TEST_EXPECT_EQ(g_poll_result, 1L, "one entry is ready");
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
+    TEST_EXPECT_EQ((s64)g_long_pfds[LONG_POLL_PIPES - 1].revents, (s64)POLLIN, "the last one");
+    u32 quiet = 0, freed = 0;
+    for (u32 i = 0; i < LONG_POLL_PIPES; i++) {
+        quiet += g_long_pfds[i].revents == 0;
+        freed += __atomic_load_n(&ends[i]->ref, __ATOMIC_ACQUIRE) == 1;
+    }
+    TEST_EXPECT_EQ(quiet, (u32)LONG_POLL_PIPES - 1, "and no other");
+    TEST_EXPECT_EQ(freed, (u32)LONG_POLL_PIPES, "every reference was given back");
+
+    // A hook left on a list would be walked here, in memory that is gone.
+    for (u32 i = 0; i < LONG_POLL_PIPES; i++)
+        TEST_EXPECT_EQ(writers[i]->dev->write(writers[i], &payload, 1, 0), 1L, "each list is walked again");
 
     drop_test_proc(p);
 }

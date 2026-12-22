@@ -3292,7 +3292,7 @@ static int loom_cqw_cond(void *arg) {
 // clients from a rotating op cursor and rescans every LOOM_FANIN_RESCAN_NS
 // instead of sleeping until woken, since a client left out has no hook to wake
 // it. The set is ~3.5 KiB on the stack, the sys_poll precedent (poll.c's
-// waiters[POLL_MAX_NFDS]).
+// few_waiters[]).
 #define LOOM_FANIN_MAX        LOOM_MAX_REG_HANDLES
 #define LOOM_FANIN_RESCAN_NS  (10ull * 1000ull * 1000ull)   // 10 ms
 

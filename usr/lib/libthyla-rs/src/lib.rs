@@ -1743,9 +1743,10 @@ pub struct TPollFd {
 //   > 0 → block for at most `timeout_ms` milliseconds.
 //
 // Returns the number of pollfds with `revents != 0` (≥ 0), or -1 on
-// error (nfds == 0 or > 64, or fds points outside user-VA).
+// error (nfds > 1024, or fds points outside user-VA), or -T_E_NOMEM for
+// more than 64 without kernel memory.
 //
-// `nfds` is bounded by the kernel at PROC_HANDLE_MAX (64). The kernel
+// `nfds` is bounded by the kernel at PROC_HANDLE_MAX (1024). The kernel
 // writes `revents` back to each pollfd in `fds` in place.
 //
 // Safety: `fds` must point to `nfds` writable `TPollFd` records in
@@ -4337,6 +4338,9 @@ pub const T_SYS_HANDLE_FLAGS_GET: u64 = 129;
 pub const T_HANDLE_CLOSE_ON_EXEC: u64 = 1;
 /// `t_handle_dup_to` only: the target is a floor (lowest free at or above).
 pub const T_HANDLE_DUP_LOWEST: u64 = 2;
+/// `t_handle_dup_to` only, without `T_HANDLE_DUP_LOWEST`: the source number is
+/// free afterwards.
+pub const T_HANDLE_MOVE: u64 = 4;
 /// `t_handle_flags_get`'s open-file status beside bit0 (kernel SYS_HANDLE_STATUS_*).
 pub const T_HANDLE_STATUS_OMODE_SHIFT: u64 = 8;
 pub const T_HANDLE_STATUS_OMODE_MASK: u64 = 0x300;

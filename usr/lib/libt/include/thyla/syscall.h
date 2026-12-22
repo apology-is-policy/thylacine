@@ -2754,6 +2754,8 @@ static inline long t_burrow_protect(unsigned long va, unsigned long length,
 #define T_HANDLE_CLOSE_ON_EXEC 1u
 // T_SYS_HANDLE_DUP_TO only: the target is a floor (lowest free at or above).
 #define T_HANDLE_DUP_LOWEST 2u
+// T_SYS_HANDLE_DUP_TO only, without DUP_LOWEST: the source number is free afterwards.
+#define T_HANDLE_MOVE 4u
 // t_handle_flags_get's open-file status beside bit0 (kernel SYS_HANDLE_STATUS_*).
 #define T_HANDLE_STATUS_OMODE_SHIFT 8u
 #define T_HANDLE_STATUS_OMODE_MASK  0x300u

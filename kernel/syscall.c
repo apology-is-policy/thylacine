@@ -9280,7 +9280,9 @@ static s64 sys_handle_flags_set_in(struct Proc *p, u64 hraw, u64 flags) {
 // clamped to PROC_HANDLE_MAX rather than refused here, so the checked core
 // decides it AFTER the source (a closed source is EBADF whatever the floor).
 static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags) {
-    if (flags & ~(u64)(SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST))
+    if (flags & ~(u64)(SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST | SYS_HANDLE_MOVE))
+        return -(s64)T_E_INVAL;
+    if ((flags & SYS_HANDLE_DUP_LOWEST) && (flags & SYS_HANDLE_MOVE))
         return -(s64)T_E_INVAL;
     bool cloexec = (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0;
     if (old >= (u64)PROC_HANDLE_MAX) return -(s64)T_E_BADF;
@@ -9291,6 +9293,8 @@ static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags) 
     }
     if (target >= (u64)PROC_HANDLE_MAX) return -(s64)T_E_BADF;
     if (old == target) return -(s64)T_E_INVAL;
+    if (flags & SYS_HANDLE_MOVE)
+        return handle_move_to(p, (hidx_t)old, (hidx_t)target, cloexec);
     return handle_dup_to_checked(p, (hidx_t)old, (hidx_t)target, cloexec);
 }
 
@@ -12813,6 +12817,34 @@ static s64 sys_cap_grant_imperium_handler(u64 cap_mask, u64 target_stripes,
 // state.
 // =============================================================================
 
+// The kernel's copy of a caller's pollfd array: in the call's own frame up to
+// POLL_FEW_NFDS entries, in the heap above.
+struct pollfds {
+    struct pollfd *fds;
+    void          *block;
+    struct pollfd  few[POLL_FEW_NFDS];
+};
+
+// Room for nfds entries, 0 .. POLL_MAX_NFDS. False without memory.
+static bool pollfds_room(struct pollfds *a, u64 nfds) {
+    a->fds   = a->few;
+    a->block = NULL;
+    if (nfds <= POLL_FEW_NFDS) return true;
+    a->fds = a->block = kmalloc(nfds * sizeof(struct pollfd), 0);
+    return a->block != NULL;
+}
+
+// Room, and the caller's entries in it, read once: they cannot change while the
+// call sleeps. 0, -T_E_FAULT or -T_E_NOMEM; after a refusal there is nothing to free.
+static s64 pollfds_in(struct pollfds *a, u64 fds_va, u64 nfds) {
+    u64 bytes = nfds * sizeof(struct pollfd);
+    if (!sys_validate_user_buf(fds_va, bytes)) return -(s64)T_E_FAULT;
+    if (!pollfds_room(a, nfds)) return -(s64)T_E_NOMEM;
+    if (uaccess_copy_in(a->fds, fds_va, bytes) == 0) return 0;
+    kfree(a->block);
+    return -(s64)T_E_FAULT;
+}
+
 // Write back the `revents` field (2 bytes at offset 6) of each pollfd, and
 // NOTHING else -- `fd` and `events` are the caller's, and V-5c's ppoll depends
 // on that: it polls a TRANSLATED fd, so rewriting the fd field would hand the
@@ -12859,37 +12891,25 @@ static s64 sys_poll_handler(u64 fds_va, u64 nfds_raw, u64 timeout_ms_raw) {
         return sys_poll_sleep_for(sleep_ms);
     }
 
-    // nfds bound — same as the testable core's check, but also the
-    // stack-array bound on `kfds[]` below. Reject before touching
-    // user-VA. POLL_MAX_NFDS (decoupled from PROC_HANDLE_MAX) keeps the
-    // kfds[] frame bounded regardless of the open-fd table size.
+    // nfds bound — the testable core's, and what keeps the copy bounded.
+    // Reject before touching user-VA.
     if (nfds_raw > POLL_MAX_NFDS)                            return -1;
     u64 nfds = nfds_raw;
 
-    // User-VA range check on the entire pollfd[] array.
-    u64 buf_bytes = nfds * sizeof(struct pollfd);
-    if (!sys_validate_user_buf(fds_va, buf_bytes))           return -1;
-
-    // Copy in: read all 8 bytes per pollfd. The kfds[] array is the
-    // canonical fd+events the kernel operates on; this snapshot is
-    // taken once at entry so the values can't change mid-sleep under
-    // a concurrent userspace mutation.
-    struct pollfd kfds[POLL_MAX_NFDS];
-    u8 *kbytes = (u8 *)kfds;
-    for (u64 i = 0; i < buf_bytes; i++) {
-        if (uaccess_load_u8(fds_va + i, &kbytes[i]) != 0)    return -1;
-    }
+    struct pollfds a;
+    s64 result = pollfds_in(&a, fds_va, nfds);
+    if (result != 0) return result == -(s64)T_E_NOMEM ? result : -1;
 
     // timeout is an int, Linux semantics: negative = block forever,
     // 0 = non-blocking, positive = ms. Its binding sign-extends it, so a
     // negative timeout fits; anything wider than an int is refused.
     s32 timeout_ms = 0;
-    if (!sys_s32_arg(timeout_ms_raw, &timeout_ms))       return -T_E_INVAL;
-
-    s64 result = sys_poll_for_proc(p, kfds, nfds, timeout_ms);
-    if (result < 0) return result;
-
-    if (poll_writeback_revents(fds_va, kfds, nfds) != 0) return -1;
+    if (!sys_s32_arg(timeout_ms_raw, &timeout_ms))
+        result = -T_E_INVAL;
+    else
+        result = sys_poll_for_proc(p, a.fds, nfds, timeout_ms);
+    if (result >= 0 && poll_writeback_revents(fds_va, a.fds, nfds) != 0) result = -1;
+    kfree(a.block);
     return result;
 }
 
@@ -14463,12 +14483,22 @@ fault_unwind:
 static s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds,
                                s32 timeout_ms) {
     struct viv_socktab *tab = __atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE);
-    struct Spoor *ready[POLL_MAX_NFDS];   // per entry: a reference we own, or NULL
-    struct Spoor *pre[POLL_MAX_NFDS];     // ready[] in the compacted order (borrowed)
-    s32           orig[POLL_MAX_NFDS];
-    u32           src[POLL_MAX_NFDS];
+    struct Spoor *few_ready[POLL_FEW_NFDS], **ready = few_ready;  // per entry: a reference we own, or NULL
+    struct Spoor *few_pre[POLL_FEW_NFDS],   **pre   = few_pre;    // ready[] in the compacted order (borrowed)
+    s32           few_orig[POLL_FEW_NFDS],   *orig  = few_orig;
+    u32           few_src[POLL_FEW_NFDS],    *src   = few_src;
+    void         *block  = NULL;
     u32           dense  = 0;
     s64           result = 0;
+
+    if (nfds > POLL_FEW_NFDS) {
+        block = kmalloc(nfds * (sizeof(*ready) + sizeof(*pre) + sizeof(*orig) + sizeof(*src)), 0);
+        if (!block) return -(s64)T_E_NOMEM;
+        ready = block;
+        pre   = ready + nfds;
+        orig  = (s32 *)(pre + nfds);
+        src   = (u32 *)(orig + nfds);
+    }
 
     for (u64 i = 0; i < nfds; i++) {
         ready[i] = NULL;
@@ -14587,6 +14617,7 @@ out:
         spoor_clunk(ready[i]);
         kfds[i].fd = orig[i];
     }
+    kfree(block);
     return result;
 }
 
@@ -14638,23 +14669,45 @@ static s64 viv_ppoll(struct Proc *p, u64 fds_va, u64 nfds, u64 tmo_va,
         return slept;
     }
 
-    u64 buf_bytes = nfds * sizeof(struct pollfd);
-    if (!sys_validate_user_buf(fds_va, buf_bytes))      return -(s64)T_E_FAULT;
-
-    struct pollfd kfds[POLL_MAX_NFDS];
-    u8 *kbytes = (u8 *)kfds;
-    for (u64 i = 0; i < buf_bytes; i++) {
-        if (uaccess_load_u8(fds_va + i, &kbytes[i]) != 0) return -(s64)T_E_FAULT;
-    }
-
-    s64 result = viv_wait_mask_begin(sigmask_va, timeout_ms);
+    struct pollfds a;
+    s64 result = pollfds_in(&a, fds_va, nfds);
     if (result != 0) return result;
-    result = viv_poll_translated(p, kfds, nfds, timeout_ms);
-    notes_wait_mask_end(current_thread(), result);
 
-    if (result < 0) return result;
-    if (poll_writeback_revents(fds_va, kfds, nfds) != 0) return -(s64)T_E_FAULT;
+    result = viv_wait_mask_begin(sigmask_va, timeout_ms);
+    if (result == 0) {
+        result = viv_poll_translated(p, a.fds, nfds, timeout_ms);
+        notes_wait_mask_end(current_thread(), result);
+        if (result >= 0 && poll_writeback_revents(fds_va, a.fds, nfds) != 0)
+            result = -(s64)T_E_FAULT;
+    }
+    kfree(a.block);
     return result;
+}
+
+// pselect6 between its copies: the sets, which are NULL where the caller gave
+// none, become entries in `kfds` (room for nfds), are waited for, and hold the
+// answer. 0 and the count of bits, or -errno with the sets to be dropped.
+static s64 viv_pselect6_wait(struct Proc *p, struct pollfd *kfds, u32 nfds, u8 *rd,
+                             u8 *wr, u8 *ex, u64 set_va, s32 timeout_ms, u32 *bits) {
+    s32 err   = 0;
+    u32 count = 0;
+    if (!vivarium_fdset_to_pollfds(rd, wr, ex, nfds, kfds, nfds, &count, &err))
+        return -(s64)err;
+
+    s64 result = viv_wait_mask_begin(set_va, timeout_ms);
+    if (result != 0) return result;
+
+    // No fd contributes: `select(0, NULL, NULL, NULL, &tv)`, the classic portable
+    // sleep, and equally `select(n, ...)` with every set empty. The sets go back
+    // all the same, and cleared: Linux copies FDS_BYTES(n) bytes out of a buffer
+    // it zeroed, so a bit the caller set ABOVE nfds -- in range of the COPY even
+    // though out of range of the SCAN -- comes home clear. The conversion of no
+    // entries does exactly that.
+    result = count == 0 ? sys_poll_sleep_for(timeout_ms)
+                        : viv_poll_translated(p, kfds, count, timeout_ms);
+    notes_wait_mask_end(current_thread(), result);
+    if (result < 0) return result;
+    return vivarium_pollfds_to_fdset(kfds, count, rd, wr, ex, bits, &err) ? 0 : -(s64)err;
 }
 
 // pselect6(nfds, readfds, writefds, exceptfds, tmo, sigmask_and_size)
@@ -14710,45 +14763,14 @@ static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
         }
     }
 
-    struct pollfd kfds[POLL_MAX_NFDS];
-    u32 count = 0;
-    if (!vivarium_fdset_to_pollfds(rd_va ? rd : NULL, wr_va ? wr : NULL,
-                                   ex_va ? ex : NULL, nfds, kfds,
-                                   POLL_MAX_NFDS, &count, &err))
-        return -(s64)err;
-
-    s64 begun = viv_wait_mask_begin(set_va, timeout_ms);
-    if (begun != 0) return begun;
-
+    // At most one entry a number, so the numbers below nfds are room enough.
+    struct pollfds a;
+    if (!pollfds_room(&a, nfds)) return -(s64)T_E_NOMEM;
     u32 bits = 0;
-    if (count == 0) {
-        // No fd contributes: `select(0, NULL, NULL, NULL, &tv)`, the classic
-        // portable sleep, and equally `select(n, ...)` with every set empty.
-        // Nothing to poll -- but there is still something to write back.
-        s64 slept = sys_poll_sleep_for(timeout_ms);
-        notes_wait_mask_end(current_thread(), slept);
-        if (slept < 0) return slept;
-
-        // Linux writes the sets back on this path too: it copies FDS_BYTES(n)
-        // bytes out of a buffer it zeroed, so a bit the caller set ABOVE nfds --
-        // in range of the COPY even though out of range of the SCAN -- comes
-        // home clear. Falling through to the shared write-back with the buffers
-        // zeroed reproduces that. (The count > 0 path gets the same zeroing for
-        // free inside vivarium_pollfds_to_fdset.) A well-formed caller never
-        // sets such a bit; the cost of matching anyway is three memsets.
-        for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) {
-            rd[i] = 0; wr[i] = 0; ex[i] = 0;
-        }
-    } else {
-        s64 result = viv_poll_translated(p, kfds, count, timeout_ms);
-        notes_wait_mask_end(current_thread(), result);
-        if (result < 0) return result;
-
-        if (!vivarium_pollfds_to_fdset(kfds, count, rd_va ? rd : NULL,
-                                       wr_va ? wr : NULL, ex_va ? ex : NULL,
-                                       &bits, &err))
-            return -(s64)err;
-    }
+    s64 result = viv_pselect6_wait(p, a.fds, nfds, rd_va ? rd : NULL, wr_va ? wr : NULL,
+                                   ex_va ? ex : NULL, set_va, timeout_ms, &bits);
+    kfree(a.block);
+    if (result < 0) return result;
 
     // Write back last. A fault here has already consumed the wait, but the
     // caller's sets are its only channel for the answer, so there is nothing to
@@ -15828,14 +15850,10 @@ static s64 sys_note_dispose_handler(u64 name_va, u64 name_len_raw, u64 dispositi
 static s64 sys_note_wait_poll(struct Thread *t, u64 mask, u64 fds_va, s64 timeout_ns,
                               u64 nfds) {
     if (nfds > POLL_MAX_NFDS) return -(s64)T_E_INVAL;
-    u64 buf_bytes = nfds * sizeof(struct pollfd);
-    struct pollfd kfds[POLL_MAX_NFDS];
+    struct pollfds a = { .block = NULL };
     if (nfds != 0) {
-        if (!sys_validate_user_buf(fds_va, buf_bytes)) return -(s64)T_E_FAULT;
-        u8 *kbytes = (u8 *)kfds;
-        for (u64 i = 0; i < buf_bytes; i++) {
-            if (uaccess_load_u8(fds_va + i, &kbytes[i]) != 0) return -(s64)T_E_FAULT;
-        }
+        s64 in = pollfds_in(&a, fds_va, nfds);
+        if (in != 0) return in;
     }
 
     s32 timeout_ms = -1;
@@ -15845,13 +15863,15 @@ static s64 sys_note_wait_poll(struct Thread *t, u64 mask, u64 fds_va, s64 timeou
     }
 
     t->note_interruptible = true;       // as native_note_class has SYS_POLL
-    s64 begun = notes_wait_mask_begin(t, mask, timeout_ns < 0);
-    if (begun != 0) return begun;
-    s64 result = nfds != 0 ? sys_poll_for_proc(t->proc, kfds, nfds, timeout_ms)
+    s64 result = notes_wait_mask_begin(t, mask, timeout_ns < 0);
+    if (result == 0) {
+        result = nfds != 0 ? sys_poll_for_proc(t->proc, a.fds, nfds, timeout_ms)
                            : sys_poll_sleep_for(timeout_ms);
-    notes_wait_mask_end(t, result);
-    if (result < 0 || nfds == 0) return result;
-    if (poll_writeback_revents(fds_va, kfds, nfds) != 0) return -(s64)T_E_FAULT;
+        notes_wait_mask_end(t, result);
+        if (result >= 0 && nfds != 0 && poll_writeback_revents(fds_va, a.fds, nfds) != 0)
+            result = -(s64)T_E_FAULT;
+    }
+    kfree(a.block);
     return result;
 }
 

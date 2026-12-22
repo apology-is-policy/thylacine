@@ -911,6 +911,22 @@ void handle_unreserve(struct Proc *p, hidx_t h) {
     spin_unlock(&t->lock);
 }
 
+// The number is free again. What it named is the caller's to release or to have
+// put elsewhere.
+static void handle_vacate_locked(struct HandleTable *t, hidx_t h) {
+    struct Handle *slot = &t->slots[h];
+    slot->magic  = 0;
+    slot->kind   = KOBJ_INVALID;
+    slot->rights = RIGHT_NONE;
+    slot->obj    = NULL;
+    // #151: the flag dies with the descriptor. Leaving it set would make the
+    // NEXT fd to land on this index inherit a close-on-exec it never asked for
+    // -- the reused-identity class this tree keeps meeting (a reused inode
+    // serving a prior occupant's cached page, L1f F1). handle_install_locked
+    // clears it as well; see its note on why both.
+    cloexec_set_locked(t, h, false);
+}
+
 // handle_close, handle_close_report and handle_close_obj: the slot is vacated
 // only while it still names (kind, obj) when `obj` is non-NULL, decided in the
 // same hold as the vacate; *close_rc is what the object's last close reported.
@@ -935,16 +951,7 @@ static int handle_close_matching(struct Proc *p, hidx_t h, enum kobj_kind kind,
     }
     enum kobj_kind gone_kind = slot->kind;
     void          *gone_obj  = slot->obj;
-    slot->magic  = 0;
-    slot->kind   = KOBJ_INVALID;
-    slot->rights = RIGHT_NONE;
-    slot->obj    = NULL;
-    // #151: the flag dies with the descriptor. Leaving it set would make the
-    // NEXT fd to land on this index inherit a close-on-exec it never asked for
-    // -- the reused-identity class this tree keeps meeting (a reused inode
-    // serving a prior occupant's cached page, L1f F1). handle_install_locked
-    // clears it as well; see its note on why both.
-    cloexec_set_locked(t, h, false);
+    handle_vacate_locked(t, h);
     __atomic_fetch_add(&g_handle_freed, 1, __ATOMIC_RELAXED);
     spin_unlock(&t->lock);
 
@@ -1378,14 +1385,20 @@ int handle_dup_into_reserved(struct Proc *p, hidx_t src, hidx_t h, bool cloexec)
 // is not close-then-dup; the body is handle_dup_common's capture-and-acquire
 // followed by handle_replace's install-then-release-outside-the-lock, with the
 // install going to a caller-named slot that may be free.
-int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec) {
+//
+// A MOVE is the same call with the source slot vacated in the same hold. The
+// object keeps one descriptor, so nothing is acquired, its count of descriptors
+// stands, and the alias gate has nothing to refuse: it forbids a second handle.
+static int handle_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec,
+                             bool move) {
     struct HandleTable *t = proc_handles_or_extinct(p);
     if (old < 0   || old   >= PROC_HANDLE_MAX) return -T_E_BADF;
     if (new_h < 0 || new_h >= PROC_HANDLE_MAX) return -T_E_BADF;
     // Defence in depth: the caller returns EINVAL for this. Serving it here
-    // would be nearly harmless (acquire, capture the same slot, install the
-    // same values, release -- net zero) EXCEPT that it would set cloexec on a
-    // descriptor POSIX says dup2 returns untouched. Refusing is one line.
+    // would be nearly harmless for a dup (acquire, capture the same slot, install
+    // the same values, release -- net zero) EXCEPT that it would set cloexec on a
+    // descriptor POSIX says dup2 returns untouched; a move would vacate the slot it
+    // had just filled. Refusing is one line.
     if (old == new_h) return -T_E_INVAL;
 
     table_lock(t);
@@ -1396,7 +1409,7 @@ int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec
     }
     // The SAME predicate handle_dup and the fork copy use -- all three create a
     // second handle naming one object, so all three must answer identically.
-    if (!handle_slot_may_alias(src)) {
+    if (!move && !handle_slot_may_alias(src)) {
         spin_unlock(&t->lock);
         return -T_E_ACCES;
     }
@@ -1414,12 +1427,13 @@ int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec
 
     // The new descriptor is a NEW reference; its eventual close releases it.
     // Non-blocking under the lock, exactly as handle_dup does it.
-    handle_acquire_obj(kind, obj);
+    if (!move) handle_acquire_obj(kind, obj);
 
     // Capture the outgoing occupant BEFORE overwriting. `had` is what decides
     // both the release below and the counter arithmetic: a dup3 onto a LIVE
     // slot destroys one descriptor and creates one, so the live count
     // (allocated - freed) must be unchanged; onto a FREE slot it creates one.
+    // A move creates none.
     struct Handle *dst      = &t->slots[new_h];
     bool           had      = (dst->magic == HANDLE_MAGIC);
     enum kobj_kind old_kind = had ? dst->kind : KOBJ_INVALID;
@@ -1430,7 +1444,6 @@ int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec
     dst->kind   = kind;
     dst->rights = rights;
     dst->obj    = obj;
-    handle_fd_count(kind, obj);
     // #151: SET, not inherited. dup2's new descriptor is close-on-exec exactly
     // when the caller asked (dup3's O_CLOEXEC), regardless of what `old` or the
     // previous occupant of this index carried. Inheriting from `old` is the
@@ -1438,7 +1451,12 @@ int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec
     // inheriting from the OCCUPANT would be the reused-identity failure
     // handle_install_locked's clear exists to prevent.
     cloexec_set_locked(t, new_h, cloexec);
-    __atomic_fetch_add(&g_handle_allocated, 1, __ATOMIC_RELAXED);
+    if (move) {
+        handle_vacate_locked(t, old);
+    } else {
+        handle_fd_count(kind, obj);
+        __atomic_fetch_add(&g_handle_allocated, 1, __ATOMIC_RELAXED);
+    }
     if (had) __atomic_fetch_add(&g_handle_freed, 1, __ATOMIC_RELAXED);
     spin_unlock(&t->lock);
 
@@ -1448,6 +1466,14 @@ int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec
     // the same reason.
     if (had) (void)handle_fd_left(t, old_kind, old_obj, /*heard=*/false);
     return new_h;
+}
+
+int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec) {
+    return handle_to_checked(p, old, new_h, cloexec, /*move=*/false);
+}
+
+int handle_move_to(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec) {
+    return handle_to_checked(p, old, new_h, cloexec, /*move=*/true);
 }
 
 // Preserve the historical flat-error contract for existing Vivarium callers, with the

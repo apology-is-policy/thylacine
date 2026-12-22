@@ -225,3 +225,5 @@
 0079-pouch-datagram-sockets.patch
 # 0080 (operator vote 218, B-3k): a stream socket is one too; the slot table keeps AF_UNIX.
 0080-pouch-stream-sockets.patch
+# 0081 (OPEN-BUGS (ge), B-3k): poll and select take 1024 descriptors, as the kernel now does; select counts bits.
+0081-pouch-poll-every-descriptor.patch

@@ -3683,7 +3683,7 @@ void test_vivarium_fdset_bytes(void) {
 // V-5c-2: the forward conversion, three fd_sets -> a pollfd array.
 void test_vivarium_fdset_to_pollfds(void) {
     u8 rd[VIV_FD_SET_BYTES], wr[VIV_FD_SET_BYTES], ex[VIV_FD_SET_BYTES];
-    struct pollfd out[POLL_MAX_NFDS];
+    struct pollfd out[POLL_FEW_NFDS];
     u32 count = 99;
     s32 err   = -1;
 
@@ -3693,7 +3693,7 @@ void test_vivarium_fdset_to_pollfds(void) {
     // entries. That is what lets the reverse map count it twice later.
     rd[0] = (u8)(1u << 3);             // fd 3 readable
     wr[0] = (u8)((1u << 3) | (1u << 5)); // fd 3 writable, fd 5 writable
-    TEST_ASSERT(vivarium_fdset_to_pollfds(rd, wr, NULL, 8, out, POLL_MAX_NFDS,
+    TEST_ASSERT(vivarium_fdset_to_pollfds(rd, wr, NULL, 8, out, POLL_FEW_NFDS,
                                           &count, &err),
                 "a two-set scan converts");
     TEST_ASSERT(count == 2, "fd 3 (both) and fd 5 (write) are TWO pollfds, not three");
@@ -3705,7 +3705,7 @@ void test_vivarium_fdset_to_pollfds(void) {
     // NULL sets are Linux's "I do not want this direction".
     for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) { rd[i] = 0; wr[i] = 0; }
     rd[0] = (u8)(1u << 1);
-    TEST_ASSERT(vivarium_fdset_to_pollfds(rd, NULL, NULL, 8, out, POLL_MAX_NFDS,
+    TEST_ASSERT(vivarium_fdset_to_pollfds(rd, NULL, NULL, 8, out, POLL_FEW_NFDS,
                                           &count, &err),
                 "NULL write + NULL except is fine");
     TEST_ASSERT(count == 1 && out[0].fd == 1 && out[0].events == POLLIN,
@@ -3715,11 +3715,11 @@ void test_vivarium_fdset_to_pollfds(void) {
     // what makes the decide-stage clamp safe.
     for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) rd[i] = 0;
     rd[1] = (u8)(1u << 0);             // fd 8
-    TEST_ASSERT(vivarium_fdset_to_pollfds(rd, NULL, NULL, 8, out, POLL_MAX_NFDS,
+    TEST_ASSERT(vivarium_fdset_to_pollfds(rd, NULL, NULL, 8, out, POLL_FEW_NFDS,
                                           &count, &err),
                 "a bit at fd 8 with nfds 8 converts");
     TEST_ASSERT(count == 0, "and contributes nothing -- the range is [0, nfds)");
-    TEST_ASSERT(vivarium_fdset_to_pollfds(rd, NULL, NULL, 9, out, POLL_MAX_NFDS,
+    TEST_ASSERT(vivarium_fdset_to_pollfds(rd, NULL, NULL, 9, out, POLL_FEW_NFDS,
                                           &count, &err) && count == 1,
                 "the same bit with nfds 9 does contribute");
 
@@ -3729,16 +3729,16 @@ void test_vivarium_fdset_to_pollfds(void) {
     for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) rd[i] = 0;
     rd[25] = (u8)(1u << 0);            // fd 200
     TEST_ASSERT(vivarium_fdset_to_pollfds(rd, NULL, NULL, 256, out,
-                                          POLL_MAX_NFDS, &count, &err),
+                                          POLL_FEW_NFDS, &count, &err),
                 "fd 200 converts -- a high fd VALUE is not an error");
     TEST_ASSERT(count == 1 && out[0].fd == 200, "as one pollfd naming fd 200");
 
     // ... and the count ceiling really does bite, on LOW fds.
     for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) rd[i] = 0xFF;
     err = -1;
-    TEST_ASSERT(!vivarium_fdset_to_pollfds(rd, NULL, NULL, POLL_MAX_NFDS + 1, out,
-                                           POLL_MAX_NFDS, &count, &err),
-                "65 contributing fds overflows the array");
+    TEST_ASSERT(!vivarium_fdset_to_pollfds(rd, NULL, NULL, POLL_FEW_NFDS + 1, out,
+                                           POLL_FEW_NFDS, &count, &err),
+                "one contributing fd more than there is room for");
     TEST_ASSERT(err == T_E_INVAL, "as EINVAL");
 
     // EXCEPTFDS DECLINES. pouch maps it to POLLPRI, which native poll cannot
@@ -3747,7 +3747,7 @@ void test_vivarium_fdset_to_pollfds(void) {
     for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) { rd[i] = 0; ex[i] = 0; }
     ex[0] = (u8)(1u << 2);
     err = -1;
-    TEST_ASSERT(!vivarium_fdset_to_pollfds(NULL, NULL, ex, 8, out, POLL_MAX_NFDS,
+    TEST_ASSERT(!vivarium_fdset_to_pollfds(NULL, NULL, ex, 8, out, POLL_FEW_NFDS,
                                            &count, &err),
                 "a SET exceptfds bit is refused");
     TEST_ASSERT(err == T_E_NOSYS, "as ENOSYS -- there is no POLLPRI to map it to");
@@ -3756,14 +3756,14 @@ void test_vivarium_fdset_to_pollfds(void) {
     // routinely pass a zeroed set they never check.
     for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) ex[i] = 0;
     rd[0] = (u8)(1u << 2);
-    TEST_ASSERT(vivarium_fdset_to_pollfds(rd, NULL, ex, 8, out, POLL_MAX_NFDS,
+    TEST_ASSERT(vivarium_fdset_to_pollfds(rd, NULL, ex, 8, out, POLL_FEW_NFDS,
                                           &count, &err) && count == 1,
                 "an all-zero exceptfds passes through");
 
     // A set exceptfds bit ABOVE nfds is out of range and must not decline.
     for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) ex[i] = 0;
     ex[1] = (u8)(1u << 0);             // fd 8
-    TEST_ASSERT(vivarium_fdset_to_pollfds(rd, NULL, ex, 8, out, POLL_MAX_NFDS,
+    TEST_ASSERT(vivarium_fdset_to_pollfds(rd, NULL, ex, 8, out, POLL_FEW_NFDS,
                                           &count, &err),
                 "an exceptfds bit outside [0, nfds) is not a request");
 }

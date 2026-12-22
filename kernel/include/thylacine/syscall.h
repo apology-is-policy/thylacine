@@ -2577,6 +2577,9 @@ enum {
     // form, all under the lock: a non-live source (EBADF, so a closed fd
     // outranks a bad floor), the floor's bound (EINVAL), a forbidden alias
     // kind (EACCES), no free index at or above the floor (EMFILE).
+    // SYS_HANDLE_MOVE, with the exact form only (EINVAL beside DUP_LOWEST): the
+    // source's number is free when the call returns, so every kind may go (no
+    // EACCES). The other refusals are the exact form's.
     // No EPERM; no cross-Proc authority.
     SYS_HANDLE_FLAGS_SET = 130, // x0 fd, x1 flags -> 0
     SYS_HANDLE_DUP_TO = 131,    // x0 source, x1 target or floor, x2 flags -> new index
@@ -2803,6 +2806,9 @@ enum {
 _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
 // SYS_HANDLE_DUP_TO only: x1 is a floor, not a target (B-3b, vote 7).
 #define SYS_HANDLE_DUP_LOWEST    2u
+// SYS_HANDLE_DUP_TO only, without DUP_LOWEST: the source is moved, not copied
+// (operator vote 219).
+#define SYS_HANDLE_MOVE          4u
 // SYS_HANDLE_FLAGS_GET's open-file status, beside bit0 and never accepted by
 // SYS_HANDLE_FLAGS_SET. The open mode is the Spoor's OREAD/OWRITE/ORDWR/OEXEC
 // (0-3; 0-2 are byte-equal to Linux O_RDONLY/O_WRONLY/O_RDWR); NONBLOCK is the
@@ -2812,12 +2818,12 @@ _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
 #define SYS_HANDLE_STATUS_OMODE_MASK  (3u << SYS_HANDLE_STATUS_OMODE_SHIFT)
 #define SYS_HANDLE_STATUS_NONBLOCK    (1u << 10)
 #define SYS_HANDLE_STATUS_APPEND      (1u << 11)
-_Static_assert(SYS_HANDLE_DUP_LOWEST == 2u &&
+_Static_assert(SYS_HANDLE_DUP_LOWEST == 2u && SYS_HANDLE_MOVE == 4u &&
                SYS_HANDLE_STATUS_OMODE_MASK == 0x300u &&
                SYS_HANDLE_STATUS_NONBLOCK == 0x400u &&
                SYS_HANDLE_STATUS_APPEND == 0x800u,
                "handle flag ABI: mirrored by libt, libthyla-rs and Pouch");
-_Static_assert(((SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST) &
+_Static_assert(((SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST | SYS_HANDLE_MOVE) &
                 (SYS_HANDLE_STATUS_OMODE_MASK | SYS_HANDLE_STATUS_NONBLOCK |
                  SYS_HANDLE_STATUS_APPEND)) == 0,
                "the status bits never overlap a flag DUP_TO or SET accepts");

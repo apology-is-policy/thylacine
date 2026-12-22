@@ -606,6 +606,16 @@ hidx_t handle_dup_to(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec);
 // that is another call's reservation answers -T_E_BUSY.
 int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec);
 
+// The object at `old` goes to `new_h`, and `old` is a free number, in one hold of
+// the table lock: at no moment do two slots name it, and at none does neither. So
+// it is allowed for every kind, those whose second handle the alias rules refuse
+// among them; that is what it is for (operator vote 219: connect(2) puts a /srv
+// connection at the number socket(2) gave). What `new_h` named is closed. Rights go
+// along unchanged, close-on-exec is set from `cloexec`, and a call of a peer thread
+// already at work on the object goes on. Refusals as handle_dup_to_checked's, less
+// -T_E_ACCES.
+int handle_move_to(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec);
+
 // #151: read / write a slot's close-on-exec flag. Returns 0 or 1 (get) and 0
 // (set) on success; -1 if h is out of range or names a free slot.
 //

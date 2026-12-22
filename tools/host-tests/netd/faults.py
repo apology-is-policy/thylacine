@@ -309,9 +309,16 @@ POUCH = [
     ('misc/ioctl.c','FIONREAD takes', "MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT, 0);", "MSG_TRUNC | MSG_DONTWAIT, 0);"),
     ('misc/ioctl.c','nothing there is an error', "if (r < 0) r = 0;", "if (r < 0) return -1;"),
     ('misc/ioctl.c','FIONREAD of a file', "|| __pouch_conv_of(fd, &v) < 0)\n\t\t\treturn refuse_fd(fd);", "|| __pouch_conv_of(fd, &v) < 0)\n\t\t\treturn -1;"),
-    ('select/select.c','numbers past 64', "if (npfd == POUCH_POLL_NFDS_MAX) return", "if (fd >= POUCH_POLL_NFDS_MAX) return"),
-    ('select/select.c','more than the kernel takes in select', "if (npfd == POUCH_POLL_NFDS_MAX) return __syscall_ret(-EINVAL);", "if (npfd == POUCH_POLL_NFDS_MAX) break;"),
-    ('select/select.c','the number in the wrong set', "FD_SET(fd, rfds); hit = 1;", "FD_SET(i, rfds); hit = 1;"),
+    ('select/poll.c','the kernel is asked too much', "if (n > POUCH_POLL_NFDS_MAX) {", "if (n > 2 * POUCH_POLL_NFDS_MAX) {"),
+    ('select/poll.c','no more than 64', "if (n > POUCH_POLL_NFDS_MAX) {", "if (n > 64) {"),
+    ('select/poll.c','the answers one off', "fds[map[k]].revents = rev;", "fds[k].revents = rev;"),
+    ('select/poll.c','a disabled entry keeps its answer', "\t\t\tfds[i].revents = 0;\n", ""),
+    ('select/select.c','numbers past 64', "if (!events) {", "if (events && fd > 63) return __syscall_ret(-EINVAL);\n\t\tif (!events) {"),
+    ('select/select.c','the number in the wrong set', "FD_SET(pfds[i].fd, rfds);", "FD_SET(i, rfds);"),
+    ('select/select.c','descriptors are counted', "\t\t\tFD_SET(pfds[i].fd, wfds);\n\t\t\tcount++;", "\t\t\tFD_SET(pfds[i].fd, wfds);\n\t\t\tcount += !(pfds[i].events & POLLIN);"),
+    ('select/select.c','an exception is waited for', "if (!events) {", "if (!events && !(efds && FD_ISSET(fd, efds))) {"),
+    ('select/select.c','a dead number asks for exceptions', "&& fcntl(fd, F_GETFD) < 0) return -1;", "&& 0) return -1;"),
+    ('select/select.c','a dead number is not told', "if (pfds[i].revents & POLLNVAL) return __syscall_ret(-EBADF);", ""),
 ]
 
 # usr/lib/<crate>/src/lib.rs: datagram conversations, and the marks in an offset.

@@ -5088,7 +5088,7 @@ Plus Plan 9 userland: `mk`, `9` launcher (post-Helix arc).
 
 **Status**: COMMITTED. `poll` is must-have for Phase 5 (Utopia) — without it interactive bash, curl, Python asyncio, and essentially every non-trivial program are broken — and it is the wait primitive a single-threaded userspace 9P server (`corvus`, CORVUS-DESIGN.md §6.2) uses to serve N connections. It lands as the **P5-poll** chunk (sub-chunks spec / -a / -b), a prerequisite of P5-corvus-srv-impl-b.
 
-**ABI.** `SYS_POLL` (syscall 29): `poll(fds, nfds, timeout_ms) → ready-fd count` (`≥0`; `0` on timeout; `-1` on error). `fds` is a user-VA array of `nfds` (`1..64`, the per-Proc handle-table bound) `struct pollfd`:
+**ABI.** `SYS_POLL` (syscall 29): `poll(fds, nfds, timeout_ms) → ready-fd count` (`≥0`; `0` on timeout; `-1` on error). `fds` is a user-VA array of `nfds` (`1..1024`, as many as a Proc can have descriptors; more than 64 take a block of the kernel heap for the length of the call, and `-ENOMEM` without one) `struct pollfd`:
 
 ```c
 struct pollfd {       /* 8 bytes; Linux-shaped — the future musl shim is a no-op */

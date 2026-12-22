@@ -504,7 +504,13 @@ unsafe extern "C-unwind" fn k_stat(fd: i32, path: *const u8, n: usize, st: *mut 
 
 #[no_mangle]
 unsafe extern "C-unwind" fn k_poll(p: *mut PollFd, n: usize, ms: i32) -> i64 {
-    flat(here().poll(std::slice::from_raw_parts_mut(p, n), ms))
+    // No entries is a sleep, and may come with no array.
+    let p = if n == 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(p, n)
+    };
+    flat(here().poll(p, ms))
 }
 
 #[no_mangle]
