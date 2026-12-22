@@ -226,12 +226,16 @@ static bool spare_alloc(struct offered **spare, u32 n) {
 // Release.
 // =============================================================================
 
+#define RELEASE_FILE   64u      // what a file costs to give back, beside its pages
+#define RELEASE_STRIDE 4096u    // and how much of that goes between two yields
+
 // Gives back one file of an offer. If that was its last descriptor the file closes
 // here, and when it is an end, what waited at it joins `more`: its own close then
 // finds nothing left to release, so the depth never grows.
 static struct offer *file_release(struct HandleTable *by, struct Spoor *c,
-                                  struct offer *more) {
+                                  struct offer *more, u32 *work) {
     u32 pages = c->dev->held_pages(c);
+    *work += RELEASE_FILE + pages;
     if (spoor_fd_drop(c)) {
         u32 side;
         struct offer_box *b = box_of(c, &side);
@@ -251,16 +255,17 @@ static struct offer *file_release(struct HandleTable *by, struct Spoor *c,
     return more;
 }
 
-#define RELEASE_STRIDE 64u      // files between two yields
-
 void mycelium_release(struct offer *list) {
-    u32 files = 0;
+    u32 work = 0;
     while (list) {
         struct offer *o = list;
         list = o->next;
         for (u32 i = 0; i < o->n; i++) {
-            list = file_release(o->by, o->file[i].c, list);
-            if (++files % RELEASE_STRIDE == 0) (void)sched_yield_hint();
+            list = file_release(o->by, o->file[i].c, list, &work);
+            if (work >= RELEASE_STRIDE) {
+                work = 0;
+                (void)sched_yield_hint();
+            }
         }
         __atomic_fetch_sub(&g_files_live, o->n, __ATOMIC_RELAXED);
         __atomic_fetch_sub(&g_offers_live, 1u, __ATOMIC_RELAXED);

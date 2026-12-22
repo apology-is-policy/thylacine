@@ -46,6 +46,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
+#include "../mm/phys.h"
 #include "../mm/slub.h"
 
 // =============================================================================
@@ -95,10 +96,11 @@ struct pipe_endpoint {
 _Static_assert(sizeof(struct pipe_ring) == 152 + PIPE_BUF_SIZE,
                "pipe_ring size pinned (152-byte header + 4 KiB buf)");
 
-// The ring is ~4 KiB — above the SLUB max-object threshold, so kmalloc
-// routes it through alloc_pages (same path the p9_client uses). The
-// endpoint is tiny (16 bytes); we use a SLUB cache for it to keep the
-// per-pipe-create allocation footprint tight.
+// The ring is a block of pages of its own (pipe_ring_alloc). The endpoint is tiny
+// (24 bytes); we use a SLUB cache for it to keep the per-pipe allocation tight.
+#define PIPE_RING_ORDER 1u
+_Static_assert(sizeof(struct pipe_ring) > PAGE_SIZE &&
+               sizeof(struct pipe_ring) <= (PAGE_SIZE << PIPE_RING_ORDER), "the ring's block");
 static struct kmem_cache *g_endpoint_cache;
 static u64                g_pipe_allocated;
 static u64                g_pipe_freed;
@@ -207,7 +209,7 @@ static void devpipe_init_noop(void) { /* registration via pipe_init */ }
 static struct Spoor *devpipe_attach(const char *spec) {
     (void)spec;
     // attach via spec is not how pipes are constructed; tests + kernel
-    // callers use pipe_create() directly. Plan 9's `/srv` posting story
+    // callers use pipe_create_charged() directly. Plan 9's `/srv` posting story
     // (where a server creates a named pipe and clients walk to it) is
     // Phase 5+ once the syscall surface lands.
     return NULL;
@@ -282,6 +284,17 @@ static struct Spoor *devpipe_create(struct Spoor *c, const char *name, int omode
     return NULL;
 }
 
+// A ring is user memory (mm/phys.h), as a hypha's queues are: whatever keeps a pipe
+// alive without a descriptor, the pool still counts it.
+static struct pipe_ring *pipe_ring_alloc(bool exempt) {
+    struct page *pg = alloc_user_pages(PIPE_RING_ORDER, KP_ZERO, exempt);
+    return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
+}
+
+static void pipe_ring_free(struct pipe_ring *r) {
+    free_pages(pa_to_page(kva_to_pa(r)), PIPE_RING_ORDER);
+}
+
 // R15 F234 close: atomic decrement under ACQ_REL ordering. Without atomics,
 // concurrent close of two endpoints on two CPUs would race on r->ref →
 // lost-update or both-see-zero hazards. fetch_sub returns PRE; pre == 1 means
@@ -294,7 +307,7 @@ static void pipe_ring_unref(struct pipe_ring *r) {
     }
     if (pre == 1) {
         r->magic = 0;       // UAF defense — readers see magic clobber
-        kfree(r);
+        pipe_ring_free(r);
         __atomic_fetch_add(&g_pipe_freed, 1u, __ATOMIC_RELAXED);
     }
 }
@@ -702,7 +715,7 @@ void pipe_init(void) {
 }
 
 #ifdef KERNEL_TESTS
-// A test's count of pipe_create calls to refuse as a failed allocation would:
+// A test's count of creations to refuse as a failed allocation would:
 // that answer is otherwise out of reach on a boot with memory to spare.
 static u32 g_pipe_fail_creates;
 
@@ -722,11 +735,12 @@ static bool pipe_fail_create_now(void) {
 #endif
 
 // =============================================================================
-// pipe_create — the one constructor.
+// pipe_create_charged — the one constructor.
 // =============================================================================
 
-int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
-    if (!g_pipe_initialized) extinction("pipe_create before pipe_init");
+int pipe_create_charged(bool exempt, struct Spoor **out_read_end,
+                        struct Spoor **out_write_end) {
+    if (!g_pipe_initialized) extinction("pipe_create_charged before pipe_init");
     if (!out_read_end || !out_write_end) return -1;
     *out_read_end  = NULL;
     *out_write_end = NULL;
@@ -734,11 +748,11 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
     if (pipe_fail_create_now()) return -1;
 #endif
 
-    struct pipe_ring *r = kmalloc(sizeof(*r), KP_ZERO);
+    struct pipe_ring *r = pipe_ring_alloc(exempt);
     if (!r) return -1;
     r->magic     = PIPE_RING_MAGIC;
     // R15 F234 close: relaxed init — ring isn't published to other
-    // CPUs until pipe_create stores the endpoints into caller pointers.
+    // CPUs until this stores the endpoints into caller pointers.
     __atomic_store_n(&r->ref, 2, __ATOMIC_RELAXED);
     r->count     = 0;
     r->head      = 0;
@@ -755,7 +769,7 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
     struct pipe_endpoint *rd_priv = kmem_cache_alloc(g_endpoint_cache, KP_ZERO);
     if (!rd_priv) {
         r->magic = 0;
-        kfree(r);
+        pipe_ring_free(r);
         return -1;
     }
     rd_priv->magic       = PIPE_ENDPOINT_MAGIC;
@@ -767,7 +781,7 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
         rd_priv->magic = 0;
         kmem_cache_free(g_endpoint_cache, rd_priv);
         r->magic = 0;
-        kfree(r);
+        pipe_ring_free(r);
         return -1;
     }
     wr_priv->magic       = PIPE_ENDPOINT_MAGIC;
@@ -781,7 +795,7 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
         rd_priv->magic = 0;
         kmem_cache_free(g_endpoint_cache, rd_priv);
         r->magic = 0;
-        kfree(r);
+        pipe_ring_free(r);
         return -1;
     }
     struct Spoor *wr = spoor_alloc(&devpipe);
@@ -798,7 +812,7 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
         rd_priv->magic = 0;
         kmem_cache_free(g_endpoint_cache, rd_priv);
         r->magic = 0;
-        kfree(r);
+        pipe_ring_free(r);
         return -1;
     }
 
@@ -825,6 +839,10 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
 }
 
 #ifdef KERNEL_TESTS
+int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end) {
+    return pipe_create_charged(/*exempt=*/true, out_read_end, out_write_end);
+}
+
 u64 pipe_total_allocated(void) {
     return __atomic_load_n(&g_pipe_allocated, __ATOMIC_RELAXED);
 }

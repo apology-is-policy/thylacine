@@ -87,7 +87,7 @@ enum {
     SYS_DMA_CREATE  = 6,    // arg: size (x0), rights (x1)
     SYS_DMA_MAP     = 7,    // arg: handle (x0), vaddr (x1), prot (x2)
 
-    // P5-fd-pipe: create a connected Spoor pair via `pipe_create()`,
+    // P5-fd-pipe: create a connected Spoor pair via `pipe_create_charged()`,
     // install both as KOBJ_SPOOR handles in the caller's HandleTable.
     // No arguments; returns the read-end fd in x0 and the write-end fd
     // in x1. On failure (handle table full, OOM) returns x0 = -1 and
@@ -3579,16 +3579,18 @@ _Static_assert(__builtin_popcount(SPAWN_PERM_ALL) ==
 // reached from there and with "/" as its cwd. The program is looked up in the spawner's
 // namespace, its interpreter, if it names one, in the child's. Refused before any child
 // exists: -T_E_BADF for no such handle, -T_E_NOTDIR, -T_E_INVAL together with
-// SPAWN_EXT_CWD or for a root_fd beside SPAWN_ROOT_NONE. Ungated: the child can only end
-// up with less than the spawner has. docs/BROWSER-IPC-DESIGN.md section 10.
+// SPAWN_EXT_CWD or for a root_fd beside SPAWN_ROOT_NONE, and the errno of a server that
+// will not have that directory walked from. Ungated: the child can only end up with less
+// than the spawner has. docs/BROWSER-IPC-DESIGN.md section 10.
 #define SPAWN_EXT_ROOT               (1u << 4)
 #define SPAWN_EXT_FLAGS_ALL          (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT | SPAWN_EXT_ROOT)
 
 // sys_spawn_ext_root.root_flags: no root. Every lookup by path is ENOENT, and the child is
 // confined for its whole life: it cannot turn a file into code, whatever it opens later;
-// SYS_RFORK and SYS_PUTS answer it -T_E_ACCES, and so does a spawn whose program it can
-// look up at all; and it is killed when its parent ends. The threads inside it are its own
-// affair.
+// SYS_RFORK and SYS_PUTS answer it -T_E_ACCES, and so does SYS_SPAWN_FULL_ARGV for a program
+// it can look up at all (the older spawn calls answer every refusal with -1); SYS_WSTAT asks
+// for the write right whatever it sets; and it is killed when its parent ends, its last close
+// waiting for no server. The threads inside it are its own affair.
 #define SPAWN_ROOT_NONE              (1u << 0)
 #define SPAWN_ROOT_FLAGS_ALL         (SPAWN_ROOT_NONE)
 

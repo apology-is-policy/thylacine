@@ -456,8 +456,8 @@ whole ASID would not promise for the kernel's `vaae1` forms.
   wait for each table it touches. It checks every argument before the first leaf. A refusal in
   the middle leaves the ones before it installed and invalidated, and the caller clears the range.
 - `uninstall_range` waits once for each present table, before the table is reclaimed.
-- The single-leaf paths (`mmu_install_user_pte_attr`, `mmu_uninstall_user_pte`, the replace)
-  are as they were. `user_l3_grow` and `user_leaf_put` are their halves, shared with the run.
+- The single-leaf paths (`mmu_install_user_pte_attr`, `mmu_replace_user_pte_attr`) wait for
+  each leaf. There is no single-leaf uninstall: every clear is a range's. `user_l3_grow` and `user_leaf_put` are their halves, shared with the run.
 
 Tests: `waterhole.no_stale_page`, `waterhole.map_waits_by_the_run`, which counts the waits made
 on one thread.

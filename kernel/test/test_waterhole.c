@@ -688,3 +688,47 @@ void test_waterhole_two_spaces_one_memory(void) {
     TEST_ASSERT(io && gx == x && gy == y, "each sees what the other wrote");
     TEST_ASSERT(on && gz == x && gw == y, "and goes on when the maker has gone");
 }
+
+// Making a large one takes as long as its size says: it gives its CPU away as it goes,
+// and ends with a thread that is to die.
+static volatile bool g_wl[6];
+static void wl_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    const size_t few = 64 * PAGE_SIZE, many = 600 * PAGE_SIZE;
+    g_wl[0] = test_beside_start();
+    struct Burrow *v = burrow_create_waterhole(few, true);
+    g_wl[1] = v && !test_beside_ran();
+    if (v) burrow_unref(v);
+    v = burrow_create_waterhole(many, true);
+    g_wl[2] = v && test_beside_ran();
+    if (v) burrow_unref(v);
+
+    __atomic_store_n(&self->group_exit_msg, "killed", __ATOMIC_RELEASE);
+    v = burrow_create_waterhole(many, true);
+    g_wl[3] = v == NULL;
+    if (v) burrow_unref(v);
+    v = burrow_create_waterhole(few, true);
+    g_wl[4] = v != NULL;
+    if (v) burrow_unref(v);
+    __atomic_store_n(&self->group_exit_msg, NULL, __ATOMIC_RELEASE);
+    v = burrow_create_waterhole(many, true);
+    g_wl[5] = v != NULL;
+    if (v) burrow_unref(v);
+    exits("ok");
+}
+
+void test_waterhole_making_one_gives_way(void) {
+    for (u32 i = 0; i < 6; i++) g_wl[i] = false;
+    u64 live = burrow_total_created() - burrow_total_destroyed();
+    int pid = rfork(RFPROC, wl_child, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    bool beside = test_beside_end();
+    TEST_ASSERT(pid > 0 && got == pid && st == 0 && g_wl[0] && beside,
+                "a child made some, with a thread queued beside it");
+    TEST_ASSERT(g_wl[1], "control: 64 pages are made in one go");
+    TEST_ASSERT(g_wl[2], "600 let the thread beside it run");
+    TEST_ASSERT(g_wl[3], "a thread that is to die makes no 600");
+    TEST_ASSERT(g_wl[4] && g_wl[5], "control: it makes 64, and 600 when it is not");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}

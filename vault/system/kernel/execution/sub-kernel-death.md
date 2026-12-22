@@ -326,9 +326,16 @@ it ORs `PROC_FLAG_EXIT_CLOSE_FORCED` into `proc_flags` (RELEASE) before the
 wake loop.
 notes.c's `thread_death_held` then reads the hold as lifted: the final close's
 send is refused, its wait unwinds through Tflush, and what it could not finish
-goes to the closer ([[sub-kernel-ninep-dev9p]], part C). The first kill never
-forces, so an orderly exit close still has its flush reply before the parent's
-`wait` returns (I-38). `loom_free`'s SQPOLL join does not ride
+goes to the closer ([[sub-kernel-ninep-dev9p]], part C). A plain Proc's first kill
+never forces, so an orderly exit close still has its flush reply before the parent's
+`wait` returns (I-38). A confined Proc's always does: `group_terminate` forces the
+close of a `proc_confined` Proc on every `NOTE_SIG_KILL`, the launcher rule's
+included, because the server it would wait for can be itself and nobody would kill
+it twice (audit round 2, A2-1: `view` hung in its `wait`). Its own exit, and a
+hangup, leave it orderly. Witnesses: `spawn_root.goes_when_ended` (a Proc that
+serves itself a file over two pipes, holds a lock on it and answers no more, ended
+by one kill and by its parent's end; a plain one waits for the second) and
+`proc.kill_forces_final_close`. `loom_free`'s SQPOLL join does not ride
 `exit_close_active` any more: it sets its own `kthread_join_active`, which
 holds every death, forced or not ([[sub-kernel-loom]]).
 
@@ -591,8 +598,9 @@ What a change **must** re-establish:
   owner-set, bounded to the one close pass, and checked *first* in
   `thread_die_pending` (through `thread_death_held`);
 - that only a kill sets `PROC_FLAG_EXIT_CLOSE_FORCED` -- on a lost CAS or a
-  set `PROC_FLAG_EXIT_CLOSING` -- and before the wake loop (a close that
-  re-checks after the wake must see it);
+  set `PROC_FLAG_EXIT_CLOSING`, or any `NOTE_SIG_KILL` termination of a confined
+  Proc -- and before the wake loop (a close that re-checks after the wake must
+  see it);
 - death winning over both stop owners at every branch, the exit close
   included (a dying group is never asked to park).
 

@@ -53,8 +53,11 @@
 #include <thylacine/mmio_handle.h>   // P4-Ic1: kobj_mmio_ref/unref for MMIO Burrows
 #include <thylacine/dma_handle.h>    // P4-Ic5b1b: kobj_dma_ref/unref for DMA Burrows
 #include <thylacine/pci_handle.h>    // V-2: kobj_pci_ref/unref for HOSTMEM Burrows
+#include <thylacine/notes.h>         // thread_die_pending
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>         // sched_yield_hint
+#include <thylacine/thread.h>        // current_thread
 #include <thylacine/spoor.h>        // REVENANT: spoor_ref/clunk + SPOOR_MAGIC + qid for BURROW_TYPE_FILE
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
@@ -474,6 +477,8 @@ struct Burrow *burrow_create_anon_shared(size_t size, struct AddrSpace *payer,
     return v;
 }
 
+#define WATERHOLE_STRIDE 256u       // pages between two yields
+
 struct Burrow *burrow_create_waterhole(size_t size, bool exempt) {
     if (size == 0 || size > (size_t)WATERHOLE_PAGES_MAX * PAGE_SIZE) return NULL;
     struct Burrow *v = burrow_create_anon_lazy(size);
@@ -481,6 +486,14 @@ struct Burrow *burrow_create_waterhole(size_t size, bool exempt) {
     v->type = BURROW_TYPE_WATERHOLE;
     burrow_futex_id_set(v);
     for (size_t slot = 0; slot < v->page_count; slot++) {
+        // The caller holds no lock, and chooses how long this takes.
+        if (slot % WATERHOLE_STRIDE == WATERHOLE_STRIDE - 1) {
+            (void)sched_yield_hint();
+            if (thread_die_pending(current_thread())) {
+                burrow_unref(v);
+                return NULL;
+            }
+        }
         struct page *pg = alloc_user_pages(0, KP_ZERO, exempt);
         // No payer for the nodes: the pool alone counts them.
         if (!pg || pagemap_install_paid(&v->pm, &v->lock, slot, pg, NULL, exempt, NULL) != 0) {

@@ -1195,16 +1195,17 @@ void test_mycelium_system_calls(void) {
     TEST_ASSERT(my_books_are(&before), "nothing is left");
 }
 
-// Whoever closes an end releases what waited there, however much its sender arranged:
-// the call gives its CPU away as it goes.
+// Whoever closes an end releases what waited there, however much its sender arranged,
+// many files or a few large ones: the call gives its CPU away as it goes.
 #define MY_LOAD 200u
+static u32  g_my_load, g_my_pages;      // so many files, of so many pages each
 static u32  g_my_shut;
 static bool g_my_beside;
 static struct Spoor *g_my_self_file;
 static struct Proc  *g_my_self_proc;
 static u32  g_my_self_held;
 static struct offer_box g_my_self_box;
-static u32 my_dev_pages(struct Spoor *c) { return c == g_my_self_file ? 3 : 1; }
+static u32 my_dev_pages(struct Spoor *c) { return c == g_my_self_file ? 3 : g_my_pages; }
 static u32 my_dev_kind(struct Spoor *c, u64 *size) {
     (void)c;
     *size = PAGE_SIZE;
@@ -1217,7 +1218,7 @@ static int my_dev_fd_close(struct Spoor *c, bool heard) {
         return 0;
     }
     if (++g_my_shut == 1) (void)test_beside_start();
-    if (g_my_shut == MY_LOAD) g_my_beside = test_beside_ran();
+    if (g_my_shut == g_my_load) g_my_beside = test_beside_ran();
     return 0;
 }
 static int my_dev_close(struct Spoor *c) { (void)c; return 0; }
@@ -1235,33 +1236,41 @@ static void my_loaded(void *arg) {
     static struct handle_file f[MY_LOAD];
     hidx_t e[2];
     if (sys_hypha_for_proc(self, 0, 4096, e) != 0) exits("fixture");
-    for (u32 i = 0; i < MY_LOAD; i++) {
+    for (u32 i = 0; i < g_my_load; i++) {
         struct Spoor *c = spoor_alloc(&g_my_dev);
         f[i] = (struct handle_file){ .h = c ? handle_alloc(self, KOBJ_SPOOR, MY_RWT, c) : -1,
                                      .rights = RIGHT_READ };
         if (f[i].h < 0) exits("fixture");
     }
-    if (mycelium_offer(self, e[0], f, MY_LOAD) != 1) exits("offer");
-    for (u32 i = 0; i < MY_LOAD; i++)
+    if (mycelium_offer(self, e[0], f, g_my_load) != 1) exits("offer");
+    for (u32 i = 0; i < g_my_load; i++)
         if (handle_close(self, f[i].h) != 0) exits("close");
     if (g_my_shut != 0) exits("early");
     if (my_call(SYS_CLOSE, (u64)e[1], 0, 0, 0, 0) != 0) exits("the end");
     exits("ok");
 }
 
-void test_mycelium_release_gives_way(void) {
-    struct my_books before = my_read();
+static bool my_release(u32 files, u32 pages) {
     g_my_self_file = NULL;
+    g_my_load      = files;
+    g_my_pages     = pages;
     g_my_shut      = 0;
     g_my_beside    = false;
     int pid = rfork(RFPROC, my_loaded, NULL);
     int status = -1;
     int got = pid > 0 ? wait_pid(&status) : -1;
-    bool ran = test_beside_end();
-    TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran");
-    TEST_ASSERT(ran, "fixture: a thread was queued beside the first release");
-    TEST_EXPECT_EQ(g_my_shut, MY_LOAD, "the close released them all");
-    TEST_ASSERT(g_my_beside, "and let the thread beside it run before the last");
+    return test_beside_end() && pid > 0 && got == pid && status == 0 && g_my_shut == files;
+}
+
+void test_mycelium_release_gives_way(void) {
+    struct my_books before = my_read();
+    bool many = my_release(MY_LOAD, 1),   many_way  = g_my_beside;
+    bool large = my_release(2, 4096),     large_way = g_my_beside;
+    bool small = my_release(2, 1),        small_way = g_my_beside;
+    TEST_ASSERT(many && large && small, "each child ran, and its close released every file");
+    TEST_ASSERT(many_way, "many files: a thread beside it ran before the last");
+    TEST_ASSERT(large_way, "two large ones: between them");
+    TEST_ASSERT(!small_way, "control: two small ones are given back in one go");
     TEST_ASSERT(my_books_are(&before), "nothing is left");
 }
 

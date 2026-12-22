@@ -49,7 +49,9 @@ and the offer's go as they do when it is dropped.
 **Release is a loop over a list.** The last descriptor of a file may close there. When the file
 is an end, what waited at it joins the list BEFORE its `fd_close` runs, so the close finds an
 empty box and nothing nests. A program chooses how long a chain of ends inside ends is, and it
-chooses it for whoever closes the end the chain waits at, so the loop yields every 64 files.
+chooses it for whoever closes the end the chain waits at, so the loop yields: every 64 files, or
+every 4096 pages they held, whichever comes first (a file counts as 64 pages). One file is given
+back whole, 32768 pages at most.
 
 **The maker's last handle.** Every file that can carry or be an offer has `held_pages`, so its
 slots form a complete ring ([[sub-kernel-handle]]), and the slot that leaves a ring of one is

@@ -925,8 +925,10 @@ after every lower tail and resolves the directory last, holding it across the en
 for no handle or no read right, `T_E_NOTDIR` for a file, `T_E_INVAL` for a `root_fd` beside
 `SPAWN_ROOT_NONE`. The entry refuses it together with a cwd (`T_E_INVAL`), because a cwd is
 resolved in the spawner's namespace. The program is resolved there too, before the child
-exists. The directory becomes an UNOPENED Spoor first (`stalk_err` of "." with `STALK_WALK`),
-because a 9P server refuses a walk from an open file (`spawn_root.an_open_directory`).
+exists. The directory becomes an UNOPENED Spoor first (`stalk_unopened`, [[sub-kernel-stalk]]),
+because a 9P server refuses a walk from an open file (`spawn_root.an_open_directory`). That is no
+lookup: it asks the spawner for no search permission and does not cross a mount on the
+directory, which goes to the child with its `noexec` mark (`spawn_root.the_directory_itself`).
 `rfork_internal` then sets the child's own clone before it publishes the child: `territory_chroot`
 and "/" as the cwd for a directory, `proc_confine` for none ([[sub-kernel-proc]]). An interpreter
 is so looked up in the child's namespace.
@@ -935,8 +937,9 @@ is so looked up in the child's namespace.
 `-T_E_ACCES` before it looks at its arguments: it needs no name, so nothing else stands between
 such a Proc and the terminal a password is typed at. `exec_map_vouched` answers no for every file.
 `SYS_RFORK` and the spawn calls pass up `rfork_internal`'s `-T_E_ACCES`; every other failure of
-SYS_RFORK is still -EAGAIN. A new system call that reaches a console, a name or another process
-without a handle has to ask `proc_confined` too.
+SYS_RFORK is still -EAGAIN. SYS_WSTAT asks it for `RIGHT_WRITE` on every axis (below). A new
+system call that reaches a console, a name or another process without a handle has to ask
+`proc_confined` too.
 
 **A lookup by path without a root is `T_E_NOENT`** in every native call and in the
 phenotype's unlink; a `FROM_ROOT` directory argument of rename and unlink gets it from
@@ -1071,6 +1074,11 @@ carried at [[sub-pouch-fs]] and [[sub-kernel-dev]]). The old `RIGHT_WRITE` gate
 guarded nothing — the caller can re-walk the path — while breaking POSIX; the #46
 endowed-fd exception is the same rule, a rights-stripped handle passed cross-Proc
 still wstats iff the *receiver* passes the identity check.
+
+A **confined** receiver ([[dec-2026-12-22-b4-confinement]]) is asked for `RIGHT_WRITE` on
+these axes too: it has no path to walk again, so its handle is all the authority there is, and
+a file given to it for reading must not have its mode changed by it, though it runs as the
+file's owner (audit round 2, C2-4; `dev9p.wstat_readonly_fd`).
 
 **`T_WSTAT_SIZE` is the exception: a truncate is content, so it alone demands
 `RIGHT_WRITE`** — the POSIX `ftruncate` model, gated on the open-time W that the

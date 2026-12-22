@@ -1100,7 +1100,8 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot);
 // them under `exempt`'s policy, and for the page map's own nodes (one page in 512);
 // who is counted for holding them is the caller's to have decided. The caller owns
 // the one handle reference. NULL, with nothing left allocated, for a size out of
-// range or when the memory is not there.
+// range, when the memory is not there, or when the calling thread is to die. It yields as
+// it goes, so the caller holds no lock.
 #define WATERHOLE_PAGES_MAX  32768u     // 128 MiB: what one process may hold (I-32)
 struct Burrow *burrow_create_waterhole(size_t size, bool exempt);
 
@@ -1112,7 +1113,8 @@ struct Burrow *burrow_create_waterhole(size_t size, bool exempt);
 // p's space as any mapping's are.
 //   -T_E_INVAL  not a waterhole, a range outside it, unaligned, or W without R
 //   -T_E_ACCES  X
-//   -T_E_NOMEM  the shared-in limit, the mapping limit, a page table, the slab
+//   -T_E_NOMEM  the shared-in limit or p's page budget (whichever is smaller), the mapping
+//               limit, a page table, the slab
 // On a refusal nothing is mapped and nothing charged. Caller holds p->as->lock and a
 // reference to v, and found [vaddr, vaddr + length) free under that lock.
 int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,

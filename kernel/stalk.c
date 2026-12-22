@@ -538,6 +538,15 @@ bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **membe
     return true;
 }
 
+struct Spoor *stalk_unopened(struct Spoor *h, int *why) {
+    struct Spoor *d = clone_walk_zero(stalk_union_handle_walkable(h), why);
+    if (!d || !h->union_snap || !h->union_snap->point) return d;
+    d->union_snap = union_snap_point_only(h->union_snap->point, why);
+    if (d->union_snap) return d;
+    spoor_clunk(d);
+    return NULL;
+}
+
 // path_has_dotdot -- pre-scan for a ".." component. The POUNCE compresses a
 // run of components into ONE trail entry (intermediates never materialize as
 // Spoors), which is incompatible with `..`'s pop-one-component semantics --

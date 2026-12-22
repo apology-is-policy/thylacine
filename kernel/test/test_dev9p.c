@@ -3242,6 +3242,28 @@ void test_dev9p_wstat_readonly_fd(void) {
                    -(s64)T_E_ACCES,
                    "non-owner chmod denied by perm_wstat_check despite R|W (EACCES)");
 
+    // To a confined owner the handle is all there is: what it was given for reading it
+    // changes in no axis.
+    struct Spoor *nc3 = spoor_clone(root);
+    struct Walkqid *w3 = dev9p.walk(root, nc3, &name, 1);
+    TEST_ASSERT(w3 != NULL, "walk 3");
+    walkqid_free(w3);
+    hidx_t fw = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, nc3);
+    p->territory = territory_alloc();
+    TEST_ASSERT(fw >= 0 && p->territory != NULL, "handle_alloc R|W, territory_alloc");
+    proc_confine(p);
+    struct t_timespec tv[2] = { { 1, 0 }, { 2, 0 } };
+    g_setattr_valid = 0xdeadbeefu;
+    TEST_EXPECT_EQ(sys_wstat_for_proc(p, fd, T_WSTAT_MODE, 0666u, 0, 0, 0, NULL),
+                   -(s64)T_E_BADF, "a confined owner's chmod through a READ-only handle: EBADF");
+    TEST_EXPECT_EQ(sys_wstat_for_proc(p, fd, T_WSTAT_GID, 0, 0, 0x5678u, 0, NULL),
+                   -(s64)T_E_BADF, "its chgrp too");
+    TEST_EXPECT_EQ(sys_wstat_for_proc(p, fd, T_WSTAT_MTIME | T_WSTAT_MTIME_SET, 0, 0, 0, 0, tv),
+                   -(s64)T_E_BADF, "and its times");
+    TEST_EXPECT_EQ(g_setattr_valid, 0xdeadbeefu, "the server was asked nothing");
+    TEST_EXPECT_EQ(sys_wstat_for_proc(p, fw, T_WSTAT_MODE, 0640u, 0, 0, 0, NULL), 0L,
+                   "control: through one given for writing it may");
+
     q->state = PROC_STATE_ZOMBIE;
     proc_free(q);
     p->state = PROC_STATE_ZOMBIE;

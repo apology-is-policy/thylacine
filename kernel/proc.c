@@ -6124,10 +6124,14 @@ static void group_terminate(struct Proc *p, int code, int sig, const char *msg,
     }
     // A kill that finds the Proc already terminating -- its group exiting, or
     // its last thread in the final close of an exits() -- forces that close
-    // (ARCH 7.9.1 part B). Published before the wake below, so the closing
+    // (ARCH 7.9.1 part B). A confined Proc's is forced by whatever ends it from
+    // outside, at once: the server it would wait for can be itself, and nobody
+    // else would kill it again. Published before the wake below, so the closing
     // thread re-checks into it (register-then-observe, I-9).
-    if (kill && (!first || (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) &
-                            PROC_FLAG_EXIT_CLOSING)))
+    bool ended = sig == NOTE_SIG_KILL && proc_confined(p);
+    if (ended ||
+        (kill && (!first || (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) &
+                             PROC_FLAG_EXIT_CLOSING))))
         __atomic_or_fetch(&p->proc_flags, PROC_FLAG_EXIT_CLOSE_FORCED,
                           __ATOMIC_RELEASE);
 

@@ -1484,7 +1484,7 @@ static s64 sys_pci_irq_op(u64 op, u64 hraw, u64 a1, u64 a2) {
 // callers check x0 only).
 //
 // Discipline:
-//   1. pipe_create() allocates the ring + two Spoors with ref=1 each.
+//   1. pipe_create_charged() allocates the ring + two Spoors with ref=1 each.
 //   2. handle_alloc takes ownership of each Spoor's ref. On success
 //      the handle holds the ref; on Proc-exit / handle_close, the
 //      handle-release path runs spoor_clunk (P5-fd-pipe wired
@@ -1517,7 +1517,7 @@ static int sys_pipe_reserve(struct Proc *p, hidx_t *rd_h, hidx_t *wr_h,
 
     struct Spoor *rd = NULL;
     struct Spoor *wr = NULL;
-    if (pipe_create(&rd, &wr) < 0) {
+    if (pipe_create_charged(proc_resource_exempt(p), &rd, &wr) < 0) {
         handle_unreserve(p, b);
         handle_unreserve(p, a);
         return -1;
@@ -6040,7 +6040,10 @@ s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
     // omode-derived rights RIGHT_WRITE == "opened for writing", and the
     // A-2d open-time perm_check already enforced the identity W axis for
     // that open, so no perm_wstat_check applies to the size axis below.
-    u32 want_rights = (valid & T_WSTAT_SIZE) ? RIGHT_WRITE : 0;
+    // A confined Proc cannot re-walk the path, so to it the fd is not just a name:
+    // a file given to it for reading is not its to change in any axis
+    // (docs/BROWSER-IPC-DESIGN.md section 10).
+    u32 want_rights = (valid & T_WSTAT_SIZE) || proc_confined(p) ? RIGHT_WRITE : 0;
     struct Spoor *c = sys_lookup_rw_handle(p, h, want_rights);
     if (!c)                                          return -(s64)T_E_BADF;
     u64 now;
@@ -11990,9 +11993,10 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         if (!dir)                              rc = -(s64)T_E_BADF;
         else {
             // The child walks from its root, and a 9P server lets nobody walk from an
-            // open file: the root is the same directory, not opened.
+            // open file: the root is the same directory, not opened. No lookup: that
+            // would ask the spawner for search permission, and cross a mount on it.
             int why = 0;
-            root = stalk_err(p, dir, ".", 1, STALK_WALK, 0, &why);
+            root = stalk_unopened(dir, &why);
             if (!root)                             rc = -(s64)why;
             else if (!(root->qid.type & QTDIR))    rc = -(s64)T_E_NOTDIR;
             spoor_clunk(dir);

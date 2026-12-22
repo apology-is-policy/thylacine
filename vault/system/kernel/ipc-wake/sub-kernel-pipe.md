@@ -20,7 +20,7 @@ byte-transport under the 9P spoor-transport adapter.
 
 ## Contract
 
-- `pipe_create(&rd, &wr)` — all-or-nothing; both Spoors ref=1, ring
+- `pipe_create_charged(exempt, &rd, &wr)` — all-or-nothing; both Spoors ref=1, ring
   ref=2 (one per endpoint). `SYS_PIPE` installs both as `KOBJ_SPOOR`
   handles with `R|W|TRANSFER` on BOTH ends — the wrong-end gate lives
   in the Dev (`is_read_end`), not the rights.
@@ -131,7 +131,7 @@ child's EOF before its SIGCHLD, as on Linux.
 Ring ops are two-segment mod-arithmetic copies; `count`/`head`/`tail`
 only ever move under `r->lock`.
 
-`pipe_create`'s rollback ladder is deliberately asymmetric at the
+`pipe_create_charged`'s rollback ladder is deliberately asymmetric at the
 last rung: if the second Spoor alloc fails, the first Spoor's `aux`
 is DETACHED before `spoor_clunk` so `devpipe_close` sees no priv and
 never decrements the ring ref — then everything is freed manually.
@@ -147,8 +147,13 @@ blocked reader/writer — and its deferred-walk record `poll_owed` (offset
 112), which hold only the 9P transport's room hooks (vote M66). (It was an
 88-byte header with two single-waiter Rendezes until the multi-waiter lift
 replaced both with the 16-byte list; the records came in at 96, the room
-list at 152.) The ring is kmalloc'd — 4248 bytes routes through the large
-path as an **order-1 (8 KiB) allocation**, ~4 KiB slack per live pipe.
+list at 152.) The ring is a block of its own, 4248 bytes in an **order-1
+(8 KiB) allocation**, ~4 KiB slack per live pipe. It is user memory
+(`alloc_user_pages`; mm/phys.h): the pool counts it until the second end closes,
+whoever keeps the ends, and refuses it when full to all but the system's own
+(`exempt`, SYS_PIPE's caller's `proc_resource_exempt`). It was a `kmalloc` that
+nothing counted, and Loom rings that keep a pipe's ends could take the system's
+reserve with it (audit round 2, B2-1). Witness: `sys_pipe.ring_comes_out_of_the_pool`.
 `struct pipe_endpoint` — 16 B, SLUB-cached, `{magic, ring,
 is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests build only).
 
@@ -179,7 +184,8 @@ is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests buil
   write end's close's room walks owed under `c->lock`, each holding a ring
   reference); test accessors `pipe_room_hooks_for_test`,
   `pipe_bytes_for_test`, `pipe_ring_refs_for_test`; `pipe_fail_creates_for_test(n)`
-  refuses the next `n` `pipe_create` calls as a failed allocation would.
+  refuses the next `n` creations as a failed allocation would; `pipe_create`
+  is the tests' exempt form.
 - **The ring's list walk is a REF-owned deferred record** (the poll chunk,
   2026-10-28, [[chg-2026-10-28-poll-hook-walks]]): all five `r->poll_list` walks are
   `poll_wake_deferred(&r->poll_owed)`. A pipe that is a 9P transport's tx is

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-11-30
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -412,6 +412,17 @@ obligations:
    member[0], the mount the path shows -- never the union point, which would
    key an invisible member (shed r4 F4, `mount_names_base`;
    `stalk.mount_names_crossed_union_base`).
+
+### The unopened form of a handle (`stalk_unopened`)
+
+`stalk_unopened(h, &why)` gives a fresh, unopened Spoor for the directory that `h` is open on:
+`clone_walk_zero` of the handle's walkable form, and for a union handle a point-only
+`union_snap`, so the whole union stays reachable from it. It resolves nothing, so it asks for no
+search permission and crosses no mount. SYS_SPAWN_FULL_ARGV makes a child's root with it
+([[sub-kernel-syscall-dispatch]]). It once was a lookup of ".", which did both: it refused a
+directory the spawner may not search, and dropped the `noexec` mark of a mount on it, because the
+child's root was then the mounted one (audit round 2, B2-2). Witnesses: `spawn_root.a_union`,
+`spawn_root.the_directory_itself`.
 
 ### Symlink expansion (DISTRO D-1)
 

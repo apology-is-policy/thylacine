@@ -5,6 +5,7 @@
 
 #include "test.h"
 
+#include <thylacine/9p_wire.h>
 #include <thylacine/burrow.h>
 #include <thylacine/caps.h>
 #include <thylacine/dev.h>
@@ -389,6 +390,110 @@ void test_spawn_root_ends_with_its_parent(void) {
     TEST_ASSERT(!g_sr_life.told[1], "control: the plain one goes on under another parent");
 }
 
+// A Proc that serves itself a file, holds a lock on it and answers no more: its last close
+// would wait for an unlock that never comes. The file is the lowest of its handles, so the
+// pipes that carry the session are still open then.
+struct sr_own {
+    bool                  confined;
+    struct Proc *volatile proc;
+    volatile int          pid, tid;
+    volatile bool         ready;
+};
+static struct sr_own g_sr_own;
+
+static bool sr_reply(struct Proc *p, hidx_t wr, u8 type, u16 tag) {
+    u8 req[P9_HDR_LEN] = { P9_HDR_LEN, 0, 0, 0, type, (u8)tag, (u8)(tag >> 8) }, resp[64];
+    int n = canonical_responder(NULL, req, sizeof(req), resp, sizeof(resp));
+    return n > 0 && sys_write_for_proc(p, wr, resp, (u64)n) == n;
+}
+
+static void sr_self_served(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    static const u8 rlock[P9_HDR_LEN + 1] = { P9_HDR_LEN + 1, 0, 0, 0, P9_RLOCK, 0, 0, P9_LOCK_SUCCESS };
+    hidx_t low[2], ask[2], tell[2];
+    if (sys_pipe_for_proc(self, &low[0], &low[1]) != 0 ||
+        sys_pipe_for_proc(self, &ask[0], &ask[1]) != 0 ||
+        sys_pipe_for_proc(self, &tell[0], &tell[1]) != 0 ||
+        !sr_reply(self, tell[1], P9_TVERSION, P9_NOTAG) || !sr_reply(self, tell[1], P9_TATTACH, 0) ||
+        handle_close(self, low[0]) != 0 || handle_close(self, low[1]) != 0) exits("fixture");
+    s64 f = sys_attach_9p_for_proc(self, (u64)ask[1], (u64)tell[0], (const u8 *)"/", 1, 0, 0);
+    struct Handle h;
+    if (f != low[0] || sys_write_for_proc(self, tell[1], rlock, sizeof(rlock)) != sizeof(rlock) ||
+        handle_get(self, (hidx_t)f, &h) != 0) exits("fixture");
+    struct Spoor *c = h.obj;
+    int rc = c->dev->lock(c, SYS_FILE_LOCK_RD, 0, 0, NULL);
+    handle_put(&h);
+    if (rc != 0) exits("fixture");
+    if (g_sr_own.confined) proc_confine(self);
+    g_sr_own.pid  = self->pid;
+    g_sr_own.tid  = current_thread()->tid;
+    g_sr_own.proc = self;
+    __atomic_store_n(&g_sr_own.ready, true, __ATOMIC_RELEASE);
+    u64 end = timer_now_ns() + SR_BUDGET_NS;
+    while (!__atomic_load_n(&self->group_exit_msg, __ATOMIC_ACQUIRE) && timer_now_ns() < end) sched();
+    el0_return_die_check();         // killed, it does not return
+    exits("nobody ended it");
+}
+static bool sr_own_ready(void) {
+    u64 end = timer_now_ns() + SR_BUDGET_NS;
+    while (!__atomic_load_n(&g_sr_own.ready, __ATOMIC_ACQUIRE) && timer_now_ns() < end) sched();
+    return g_sr_own.ready;
+}
+static void sr_own_launcher(void *arg) {
+    (void)arg;
+    if (rfork(RFPROC, sr_self_served, NULL) <= 0 || !sr_own_ready()) exits("fixture");
+    exits("ok");
+}
+// Only the test reaps it, so it is there to be read until then.
+static void sr_own_kill(void) {
+    irq_state_t s = proc_table_lock_acquire();
+    proc_group_kill(g_sr_own.proc);
+    proc_table_lock_release(s);
+}
+static bool sr_own_waits(void) {
+    struct Proc *p = g_sr_own.proc;
+    return (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_EXIT_CLOSING) &&
+           test_thread_sleeping(p, g_sr_own.tid);
+}
+
+enum { SR_ONE_KILL, SR_PARENT_ENDS };
+struct sr_ended { bool ready, waited, gone, forced; };
+static struct sr_ended sr_end_it(bool confined, int how) {
+    struct sr_ended r = { 0 };
+    g_sr_own = (struct sr_own){ .confined = confined };
+    int st = -1, pid = rfork(RFPROC, how == SR_ONE_KILL ? sr_self_served : sr_own_launcher, NULL);
+    r.ready = pid > 0 && sr_own_ready();
+    if (!r.ready) {
+        if (pid > 0) (void)wait_pid_for(pid, 0, &st);
+        return r;
+    }
+    if (how == SR_ONE_KILL) sr_own_kill();
+    else r.ready = wait_pid_for(pid, 0, &st) == pid && st == 0;
+    if (confined) {
+        r.gone = sr_reaped(g_sr_own.pid);
+    } else {
+        u64 end = timer_now_ns() + SR_BUDGET_NS;
+        while (!sr_own_waits() && timer_now_ns() < end) sched();
+        r.waited = sr_own_waits();
+    }
+    if (!r.gone) {
+        sr_own_kill();
+        r.forced = sr_reaped(g_sr_own.pid);
+    }
+    return r;
+}
+
+void test_spawn_root_goes_when_ended(void) {
+    struct sr_ended killed = sr_end_it(true, SR_ONE_KILL), left = sr_end_it(true, SR_PARENT_ENDS);
+    struct sr_ended plain  = sr_end_it(false, SR_ONE_KILL);
+    TEST_ASSERT(killed.ready && left.ready && plain.ready, "each held a lock its own server gave");
+    TEST_ASSERT(killed.gone, "one kill is enough for a confined one");
+    TEST_ASSERT(left.gone, "and so is its parent's end");
+    TEST_ASSERT(plain.waited, "control: a plain one's last close waits for the unlock");
+    TEST_ASSERT(plain.forced, "until a second kill");
+}
+
 static volatile bool g_sr_go;
 static void sr_wait_go(void *arg) {
     (void)arg;
@@ -554,11 +659,12 @@ void test_spawn_root_the_tail(void) {
     TEST_ASSERT(r[12] > 0 && g_sr_none_ok, "and none is none");
 }
 
-// A directory of a server that, as 9P's do, lets nobody walk from an open file. It has
-// one entry, a file.
-static bool g_st_no_clone;
+// A server that, as 9P's do, lets nobody walk from an open file. Its directory 1 has one
+// entry, a file; any other is empty.
+static bool g_st_no_clone, g_st_no_open_clone;
+static u32  g_st_mode = 0755;           // its directories'
 static struct Walkqid *st_walk(struct Spoor *c, struct Spoor *nc, const char **name, int nname) {
-    if (((c->flag & COPEN) && nname > 0) || (nname == 0 && g_st_no_clone)) {
+    if (((c->flag & COPEN) && (nname > 0 || g_st_no_open_clone)) || (nname == 0 && g_st_no_clone)) {
         dev_walk_failed(-T_E_INVAL);
         return NULL;
     }
@@ -584,27 +690,36 @@ static struct Spoor *st_open(struct Spoor *c, int omode) {
 static int st_stat(struct Spoor *c, struct t_stat *out) {
     *out = (struct t_stat){ 0 };
     out->qid_path = c->qid.path;
-    out->mode     = c->qid.path == 1 ? 0040755u : 0100644u;
+    out->mode     = c->qid.path == 2 ? 0100644u : 0040000u | g_st_mode;
     return 0;
 }
 static int st_close(struct Spoor *c) { (void)c; return 0; }
 static struct Dev g_st_dev = { .dc = 'h', .name = "strict", .walk = st_walk, .open = st_open,
-                               .stat_native = st_stat, .close = st_close };
+                               .stat_native = st_stat, .close = st_close, .perm_enforced = true };
+
+// That directory, open in the caller's table at a number that is not 0, as in sr_tails;
+// and a page with "/bin/hello" in it.
+static struct Spoor *st_fixture(struct Proc *self, hidx_t *dir, u64 *page) {
+    s64 u = sys_burrow_attach_for_proc(self, PAGE_SIZE);
+    struct Spoor *top = spoor_alloc(&g_st_dev);
+    hidx_t pad = -1, wr = -1;
+    if (u <= 0 || !top || !sr_put((u64)u, "/bin/hello") ||
+        sys_pipe_for_proc(self, &pad, &wr) != 0) exits("fixture");
+    top->qid = (struct Qid){ .path = 1, .type = QTDIR };
+    struct Spoor *open = st_open(top, 0);
+    *page = (u64)u;
+    *dir  = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, open);
+    if (*dir <= 0) exits("fixture");
+    return open;
+}
 
 static volatile s64 g_st_leg[5];
 static void st_child(void *arg) {
     (void)arg;
     struct Proc *self = current_thread()->proc;
-    s64 u = sys_burrow_attach_for_proc(self, PAGE_SIZE);
-    struct Spoor *top = spoor_alloc(&g_st_dev);
-    if (u <= 0 || !top || !sr_put((u64)u, "/bin/hello")) exits("fixture");
-    top->qid = (struct Qid){ .path = 1, .type = QTDIR };
-    struct Spoor *open = st_open(top, 0);
-    // Not handle 0, as in sr_tails.
-    hidx_t pad = -1, wr = -1;
-    if (sys_pipe_for_proc(self, &pad, &wr) != 0) exits("fixture");
-    hidx_t dir = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, open);
-    if (dir <= 0) exits("fixture");
+    hidx_t dir;
+    u64    u;
+    struct Spoor *open = st_fixture(self, &dir, &u);
     const u64 at = (u64)u + 512, tail = sr_root_tail((u32)dir, 0);
     int why = 0;
     struct Spoor *w = stalk_err(self, open, "here", 4, STALK_WALK, 0, &why);
@@ -635,6 +750,116 @@ void test_spawn_root_an_open_directory(void) {
     TEST_EXPECT_EQ(g_st_leg[2], (s64)-T_E_NOENT, "control: and not what is not");
     TEST_EXPECT_EQ(g_st_leg[3], (s64)0, "and runs");
     TEST_EXPECT_EQ(g_st_leg[4], (s64)-T_E_INVAL, "a server that would not have it: no child, and its reason");
+}
+
+// The root is the directory itself and nothing that a lookup of it would add: no search
+// permission of the spawner's, and not what is mounted on it. A mount there is the child's
+// own to cross, with the mark it carries.
+static volatile s64 g_sd_leg[8];
+static void sd_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    hidx_t dir;
+    u64    u;
+    struct Spoor *open = st_fixture(self, &dir, &u), *over = spoor_alloc(&g_st_dev);
+    if (!over) exits("fixture");
+    over->qid = (struct Qid){ .path = 3, .type = QTDIR };
+    const u64 at = u + 512, tail = sr_root_tail((u32)dir, 0);
+    static struct sr_ns n;
+    int why = 0;
+
+    g_st_mode = 0;
+    struct Spoor *w = stalk_err(self, open, ".", 1, STALK_WALK, 0, &why);
+    g_sd_leg[0] = w ? 0 : -why;
+    if (w) spoor_clunk(w);
+    g_sd_leg[1] = sr_finish((int)sr_record(at, u, SPAWN_EXT_ROOT, &tail, 1, SPAWN_DEBUG_HELD));
+    g_st_mode = 0755;
+
+    if (mount(self->territory, over, open, MREPL | MNOEXEC) != 0) exits("fixture");
+    w = stalk_err(self, open, ".", 1, STALK_WALK, 0, &why);
+    g_sd_leg[2] = w ? (s64)w->qid.path : -why;
+    if (w) spoor_clunk(w);
+    s64 pid = sr_record(at, u, SPAWN_EXT_ROOT, &tail, 1, SPAWN_DEBUG_HELD);
+    struct Proc *c = pid > 0 ? proc_find_by_pid((int)pid) : NULL;
+    sr_look(c, &n);
+    g_sd_leg[3] = n.root && !n.opened ? (s64)n.qid : -1;
+    g_sd_leg[4] = n.mounts;
+    g_sd_leg[5] = sr_stat(c, "/here");
+    g_sd_leg[6] = c && mount_noexec_covers(c->territory, over->dc, over->devno);
+    g_sd_leg[7] = sr_finish((int)pid);
+    spoor_clunk(over);
+    exits("ok");
+}
+
+void test_spawn_root_the_directory_itself(void) {
+    for (int i = 0; i < 8; i++) g_sd_leg[i] = -7777;
+    int pid = rfork(RFPROC, sd_child, NULL);
+    int status = -1;
+    int got = pid > 0 ? wait_pid(&status) : -1;
+    g_st_mode = 0755;
+    TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran its calls");
+    TEST_EXPECT_EQ(g_sd_leg[0], (s64)-T_E_ACCES, "control: the spawner may not search it");
+    TEST_EXPECT_EQ(g_sd_leg[1], (s64)0, "and may make it a child's root");
+    TEST_EXPECT_EQ(g_sd_leg[2], (s64)3, "control: a lookup crosses a mount on it");
+    TEST_EXPECT_EQ(g_sd_leg[3], (s64)1, "the root is the directory under it, unopened");
+    TEST_EXPECT_EQ(g_sd_leg[4], (s64)1, "with the mount in the child's table");
+    TEST_EXPECT_EQ(g_sd_leg[5], (s64)-T_E_NOENT, "which the child crosses");
+    TEST_EXPECT_EQ(g_sd_leg[6], (s64)1, "and its noexec mark");
+    TEST_EXPECT_EQ(g_sd_leg[7], (s64)0, "and runs");
+}
+
+// A handle opened on a union: its whole union stays reachable from the unopened form, which
+// comes from the member's unopened Spoor, because a server may refuse even a copy of an
+// opened one.
+static volatile s64 g_su_leg[6];
+static void su_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    hidx_t dir;
+    u64    u;
+    int    why = 0;
+    struct Spoor *open = st_fixture(self, &dir, &u), *first = stalk_unopened(open, &why);
+    struct Spoor *lib = sr_dir(self, "/lib", STALK_OPEN), *at = sr_dir(self, "/bin", STALK_MOUNT);
+    if (!first || !lib || !at || mount(self->territory, first, at, MREPL) != 0 ||
+        mount(self->territory, lib, at, MAFTER) != 0) exits("fixture");
+    struct Spoor *h = sr_bin(self);
+    if (!h) exits("fixture");
+    g_st_no_open_clone = true;
+    struct Spoor *no = stalk_unopened(open, &why);
+    g_su_leg[0] = no ? 0 : -why;
+    struct Spoor *d = stalk_unopened(h, &why);
+    g_su_leg[1] = d ? 0 : -why;
+    g_su_leg[2] = d && d->dev == &g_st_dev && !(d->flag & COPEN);
+    static const char *const name[3] = { "here", "libc.so", "hello" };
+    static const u64         len[3]  = { 4, 7, 5 };
+    for (u32 i = 0; i < 3; i++) {
+        struct Spoor *q = d ? stalk_err(self, d, name[i], len[i], STALK_WALK, 0, &why) : NULL;
+        g_su_leg[3 + i] = q ? 0 : -why;
+        if (q) spoor_clunk(q);
+    }
+    g_st_no_open_clone = false;
+    if (no) spoor_clunk(no);
+    if (d) spoor_clunk(d);
+    spoor_clunk(h);
+    spoor_clunk(at);
+    spoor_clunk(lib);
+    spoor_clunk(first);
+    exits("ok");
+}
+
+void test_spawn_root_a_union(void) {
+    for (int i = 0; i < 6; i++) g_su_leg[i] = -7777;
+    int pid = rfork(RFPROC, su_child, NULL);
+    int status = -1;
+    int got = pid > 0 ? wait_pid(&status) : -1;
+    g_st_no_open_clone = false;
+    TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran its calls");
+    TEST_EXPECT_EQ(g_su_leg[0], (s64)-T_E_INVAL, "control: the server copies nothing opened");
+    TEST_EXPECT_EQ(g_su_leg[1], (s64)0, "a union's handle has its unopened form all the same");
+    TEST_EXPECT_EQ(g_su_leg[2], (s64)1, "which is the first member, unopened");
+    TEST_EXPECT_EQ(g_su_leg[3], (s64)0, "from it the first member's names resolve");
+    TEST_EXPECT_EQ(g_su_leg[4], (s64)0, "and the second's");
+    TEST_EXPECT_EQ(g_su_leg[5], (s64)-T_E_NOENT, "control: and not the covered directory's");
 }
 
 // =============================================================================

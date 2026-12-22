@@ -1368,9 +1368,10 @@ _Static_assert((PROC_FLAG_TEST_FIXTURE & (PROC_FLAG_NODUMP | PROC_FLAG_NOTRACE |
     PROC_FLAG_SEAT_MANAGER | PROC_FLAG_DEBUG_TAINTED)) == 0,
     "the test-fixture mark must not overlap another flag");
 
-// ARCH 7.9.1 part B: a kill found this Proc already terminating, so its final
-// close no longer waits on a server -- thread_die_pending honours the flag
-// under exit_close_active. Set once, by proc_group_kill, before its death wake.
+// ARCH 7.9.1 part B: a kill found this Proc already terminating, or the Proc is
+// confined and was ended from outside, so its final close no longer waits on a
+// server -- thread_die_pending honours the flag under exit_close_active. Set
+// once, by group_terminate, before its death wake.
 #define PROC_FLAG_EXIT_CLOSE_FORCED  (1u << 30)
 // The last thread is in the final close (proc_close_handles_at_exit), so the
 // Proc is terminating even when nothing set group_exit_msg (an exits()): a kill
@@ -1417,8 +1418,9 @@ bool proc_may_create_srv_registry(const struct Proc *p);
 #define PROC_FLAG_NOTE_TABLE         (1u << 25)
 // Born without a root (SPAWN_ROOT_NONE; docs/BROWSER-IPC-DESIGN.md section 10). Such a Proc
 // runs no code from a file (exec_map_vouched), makes no child (rfork_internal), prints
-// nothing on the system console (SYS_PUTS) and is killed when its parent ends
-// (proc_launcher_rule_locked). Set only by proc_confine, before the Proc is published, and
+// nothing on the system console (SYS_PUTS), changes no file it was given for reading
+// (SYS_WSTAT) and is killed when its parent ends (proc_launcher_rule_locked), its final close
+// forced (group_terminate). Set only by proc_confine, before the Proc is published, and
 // never cleared: a root that it takes later from a directory it holds changes nothing here.
 #define PROC_FLAG_CONFINED           (1u << 26)
 
@@ -1457,7 +1459,7 @@ bool proc_may_create_srv_registry(const struct Proc *p);
      PROC_FLAG_MAY_RAISE_PAGE_BUDGET | PROC_FLAG_TERM_TERMINATE_PENDING | \
      PROC_FLAG_PIPE_TERMINATE_PENDING | PROC_FLAG_SESSION_HANGUP | \
      PROC_FLAG_SEAT_MANAGER | PROC_FLAG_SEAT_CLIENT | PROC_FLAG_DEBUG_TAINTED | \
-     PROC_FLAG_TEST_FIXTURE | \
+     PROC_FLAG_TEST_FIXTURE | PROC_FLAG_CONFINED | \
      PROC_FLAG_EXIT_CLOSE_FORCED | PROC_FLAG_EXIT_CLOSING | PROC_FLAG_MAIN_TID | \
      PROC_FLAG_MAY_RAISE_THREAD_BUDGET | PROC_FLAG_SESSION_REGISTRY | \
      PROC_FLAG_USR1_TERMINATE_PENDING | PROC_FLAG_USR2_TERMINATE_PENDING | \
@@ -1479,6 +1481,7 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
     __builtin_popcount(PROC_FLAG_SESSION_HANGUP) + __builtin_popcount(PROC_FLAG_SEAT_MANAGER) +
     __builtin_popcount(PROC_FLAG_SEAT_CLIENT) +
     __builtin_popcount(PROC_FLAG_DEBUG_TAINTED) + __builtin_popcount(PROC_FLAG_TEST_FIXTURE) +
+    __builtin_popcount(PROC_FLAG_CONFINED) +
     __builtin_popcount(PROC_FLAG_EXIT_CLOSE_FORCED) + __builtin_popcount(PROC_FLAG_EXIT_CLOSING) +
     __builtin_popcount(PROC_FLAG_MAIN_TID) +
     __builtin_popcount(PROC_FLAG_MAY_RAISE_THREAD_BUDGET) +
@@ -2227,7 +2230,8 @@ void proc_group_terminate_code(struct Proc *p, int code, const char *msg);
 // forces p's final close (ARCH 7.9.1 part B; PROC_FLAG_EXIT_CLOSE_FORCED),
 // published before the death wake so a final close asleep on its server wakes
 // into it. Other terminations (a hangup, EXITKILL, a legate scope) never
-// force. Same lock contract as proc_group_terminate.
+// force -- except a confined p's, which every NOTE_SIG_KILL forces, the first
+// included. Same lock contract as proc_group_terminate.
 void proc_group_kill(struct Proc *p);
 
 // LINEAGE L-2 (docs/LINEAGE.md section 5.2, I-44): execve's address-space swap.
