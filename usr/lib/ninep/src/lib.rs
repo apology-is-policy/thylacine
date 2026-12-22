@@ -1464,8 +1464,8 @@ pub struct DataAsk {
     pub peek: bool,
     /// `EAGAIN` where the request would wait.
     pub nowait: bool,
-    /// A write whose first bytes were taken already: its writer is told of those and not
-    /// of what stops the rest, so the error that stands goes on standing.
+    /// What goes on with a write or a read that moved bytes already: its caller is told of
+    /// those and not of what stops the rest, so the error that stands goes on standing.
     pub rest: bool,
 }
 

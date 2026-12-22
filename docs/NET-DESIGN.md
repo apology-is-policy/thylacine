@@ -153,11 +153,12 @@ The Plan 9 `ip(3)` set, parsed by netd's `ctl`-write handler:
 - `announce [ip!]port` (or `*!port`) — take a local port and listen on it.
 - `bind [ip!]port` — set only the local address (BSD `bind()` separability, §7).
 - `hangup` — active close.
+- `shutdown read|write|both` — BSD `shutdown()`.
 - `keepalive [ms]`, `ttl n`, `tos n` — per-connection options.
 
 Section 3.6 says what each does and refuses. A `udp` conversation takes `announce`,
-`connect`, `disconnect` and `hangup` with the meaning section 3.5 gives them; `bind`
-is TCP's.
+`connect`, `disconnect`, `hangup` and `shutdown` with the meaning section 3.5 gives
+them; `bind` is TCP's.
 
 ### 3.4 The netd-internal fid state machine
 
@@ -216,6 +217,8 @@ port.
   waiting are dropped. A second `connect` changes the peer.
 - `disconnect` — no peer again; the port stays.
 - `hangup` — give up the port; reads answer end of file.
+- `shutdown both` — `hangup`, for a conversation that has a peer; `ENOTCONN` for one
+  that has none. Half of it does not exist: `read` and `write` get `EOPNOTSUPP`.
 - `headers` — Plan 9's own: every read and write of `data` carries the address
   header described below. For programs written to Plan 9's `/net`, Go's among them.
 
@@ -247,7 +250,7 @@ the request is. Below bit 58 it is the cursor of whoever reads, and ignored.
 | 59 | `P9_DATA_NOWAIT` | `EAGAIN` where the request would wait |
 | 62 | `P9_DATA_READY` | a readiness request (section 12.2): nothing is taken |
 | 58 | `P9_DATA_ASK` | nothing by itself: the file has to be a conversation |
-| 57 | `P9_DATA_REST` | beside bit 58, on a write: the rest of one that was partly taken (section 3.6) |
+| 57 | `P9_DATA_REST` | beside bit 58, on a stream: the rest of a write that was partly taken, or of a `MSG_WAITALL` read (section 3.6) |
 
 With any of them set, every bit that has no meaning must be 0, or the request is
 refused with `EINVAL`. The header is Plan 9's `Udphdr`, in network order:
@@ -309,6 +312,11 @@ on any socket, and asks again without it when the answer says this one is a stre
   conversation may dial again.
 - `hangup` — send what is queued, then FIN. On a listener: stop listening, and reset
   the calls nobody took. On a conversation that never dialed: give up the port.
+- `shutdown read|write|both` — like `bind`, a verb for the sake of BSD sockets.
+  `write` is `hangup` on a connection. After `read` a reader gets what there is and
+  then end of file, and one that waits is let go; the peer is told nothing. A listener
+  stops at `read` or `both` and a dial at any of them, and both keep the port that
+  `bind` took. Without a connection, or when it is over, it is `ENOTCONN`.
 
 | Refusal | errno |
 |---|---|
@@ -365,7 +373,8 @@ taken. With `P9_DATA_NOWAIT` it takes what fits now. Writes of one conversation 
 served in the order they came. If the rest fails, `write()` gives the count of what
 went, so nobody is told why: those requests carry `P9_DATA_REST`, and the error stands
 for the next one. Without it a program that wrote into a reset would read a clean end
-of file. The as-built answered 0 bytes for "no room", "closed" and
+of file. A C library marks what goes on with a `MSG_WAITALL` read in the same way. The
+as-built answered 0 bytes for "no room", "closed" and
 "never connected" alike, so a program could only try again for ever. `Tweftio`
 (section 11) still answers 0 for no room: its caller polls the ring.
 
@@ -379,9 +388,17 @@ and smoltcp drops unread bytes when TIME-WAIT ends. `status` then says `Closed`.
 
 **Readiness.** `POLLIN`: a read would not wait, or on a listener a call waits.
 `POLLOUT`: at least 16 KiB fit, or a write would be refused at once. `POLLERR`: an error
-stands that nobody was told. `POLLHUP`: both directions are closed, or there never was
-a connection. A dialing conversation has none of them, so the end of a dial is
+stands that nobody was told. `POLLHUP`: both directions are closed, by a FIN or by
+`shutdown`, or there never was a connection. A dialing conversation has none of them, so the end of a dial is
 `POLLOUT`, with `POLLERR` if it failed.
+
+**The other files.** `remote` is empty until the connection stands, so its reader
+learns whether a dial has succeeded. The length `stat` gives for `data` is the number
+of bytes that wait there, as in Plan 9's `ip(3)`.
+
+**Small writes** leave at once: Nagle's algorithm is off. It holds the second of two
+small writes back until the first is acknowledged, which with a peer that delays its
+acknowledgements costs every such pair 40 ms and more; what it saves is packets.
 
 **Opening `data`** never needs a connection, so `socket()` opens it at once and keeps
 only it. While a dial is under way the open is held and then answered as the dial ends:

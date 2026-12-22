@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**765 owned · 39 unowned · 804 files (95% owned) · ~14833 unswept lines.**
+**765 owned · 39 unowned · 804 files (95% owned) · ~14885 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **101 files, ~52037 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -75,7 +75,7 @@ Excluded as harness and counted here rather than dropped: **101 files, ~52037 li
 | usr/pouch-hello | 26 | 14 | 2672 |
 | usr/ports | 19 | 5 | 1691 |
 | kernel | 198 | 10 | 1237 |
-| usr/netd | 3 | 1 | 694 |
+| usr/netd | 3 | 1 | 746 |
 | usr/lib | 132 | 2 | 613 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
 | usr/libthyla-rs | 37 | 1 | 196 |
@@ -135,7 +135,7 @@ Excluded as harness and counted here rather than dropped: **101 files, ~52037 li
 |---|---:|
 | usr/warp-prove/src/main.rs | 7257 |
 | usr/ports/gnumake/config.h | 1357 |
-| usr/netd/src/stream.rs | 694 |
+| usr/netd/src/stream.rs | 746 |
 | usr/pouch-hello/pouch-hello-dgram.c | 672 |
 | usr/pouch-hello/pouch-hello-net.c | 613 |
 | usr/lib/dgram/src/lib.rs | 541 |

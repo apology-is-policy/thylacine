@@ -26,6 +26,8 @@ pub(super) struct Stream {
     pub(super) refused: Option<u32>,
     /// An error no request was told yet.
     pub(super) tell: Option<u32>,
+    /// `shutdown read`: nobody waits for bytes any more.
+    pub(super) deaf: bool,
 }
 
 #[derive(Default)]
@@ -64,7 +66,9 @@ fn endpoint(a: Addr) -> IpEndpoint {
 fn socket() -> tcp::Socket<'static> {
     let rx = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_RX_BUF]);
     let tx = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_TX_BUF]);
-    tcp::Socket::new(rx, tx)
+    let mut s = tcp::Socket::new(rx, tx);
+    s.set_nagle_enabled(false);
+    s
 }
 
 fn room(s: &tcp::Socket) -> usize {
@@ -292,6 +296,28 @@ impl Net {
                 self.slots[i].remote = None;
             }
         }
+    }
+
+    /// `shutdown read|write|both`: shutdown(2). The port stays, unlike with `hangup`.
+    pub(super) fn tcp_shutdown(&mut self, n: u32, read: bool, write: bool) -> Result<(), u32> {
+        let t = self.stream(n);
+        match t.stage {
+            Stage::Idle | Stage::Over(..) => return Err(p9::E_NOTCONN),
+            Stage::Listening if !read => {}
+            Stage::Open => {
+                t.deaf |= read;
+                if write {
+                    self.tcp_hangup(n);
+                }
+            }
+            Stage::Dialing(_) | Stage::Listening => {
+                let bound = t.bound;
+                self.tcp_hangup(n);
+                self.stream(n).bound = bound;
+                self.slots[n as usize].local = bound.map(|b| (b.ip, b.port));
+            }
+        }
+        Ok(())
     }
 
     /// Give up what the conversation holds of either stack.
@@ -584,20 +610,26 @@ impl Net {
         matches!(self.slots[n as usize].tcp.stage, Stage::Idle)
     }
 
-    /// The error no request was told yet: this one is.
-    pub(super) fn tcp_tell(&mut self, n: u32) -> Option<u32> {
-        self.stream(n).tell.take()
+    /// The error no request was told yet: this one is, unless it is the `rest` of one whose
+    /// caller hears only how far it went.
+    pub(super) fn tcp_tell(&mut self, n: u32, rest: bool) -> Option<u32> {
+        let tell = &mut self.stream(n).tell;
+        if rest {
+            *tell
+        } else {
+            tell.take()
+        }
     }
 
-    /// With `rest` nobody is told why this one fails: the error stands on.
     pub(super) fn tcp_put(&mut self, n: u32, data: &[u8], rest: bool, wait: bool) -> Put {
-        let t = self.stream(n);
-        let mut why = |e| if rest { t.tell } else { t.tell.take() }.unwrap_or(e);
-        match t.stage {
-            Stage::Open => {}
+        let why = match self.stream(n).stage {
+            Stage::Open => None,
             Stage::Dialing(_) => return Put::Full(None),
-            Stage::Over(..) => return Put::Fail(why(p9::E_PIPE)),
-            _ => return Put::Fail(why(p9::E_NOTCONN)),
+            Stage::Over(..) => Some(p9::E_PIPE),
+            _ => Some(p9::E_NOTCONN),
+        };
+        if let Some(e) = why {
+            return Put::Fail(self.tcp_tell(n, rest).unwrap_or(e));
         }
         let Some(h) = self.slot_socket(n) else {
             return Put::Fail(p9::E_PIPE);
@@ -613,7 +645,10 @@ impl Net {
         }
     }
 
-    pub(super) fn tcp_take(&mut self, n: u32, out: &mut [u8], peek: bool) -> RecvOutcome {
+    pub(super) fn tcp_take(&mut self, n: u32, out: &mut [u8], ask: p9::DataAsk) -> RecvOutcome {
+        let p9::DataAsk {
+            peek, rest: more, ..
+        } = ask;
         match &mut self.stream(n).stage {
             Stage::Open => {}
             Stage::Dialing(_) => return RecvOutcome::WouldBlock,
@@ -625,9 +660,14 @@ impl Net {
                 }
                 return RecvOutcome::Data(k);
             }
-            Stage::Over(..) => return self.tcp_tell(n).map_or(RecvOutcome::Eof, RecvOutcome::Fail),
-            _ => return RecvOutcome::Fail(self.tcp_tell(n).unwrap_or(p9::E_NOTCONN)),
+            Stage::Over(..) => {
+                return self
+                    .tcp_tell(n, more)
+                    .map_or(RecvOutcome::Eof, RecvOutcome::Fail)
+            }
+            _ => return RecvOutcome::Fail(self.tcp_tell(n, more).unwrap_or(p9::E_NOTCONN)),
         }
+        let deaf = self.stream(n).deaf;
         let Some(h) = self.slot_socket(n) else {
             return RecvOutcome::Eof;
         };
@@ -638,11 +678,22 @@ impl Net {
             s.recv_slice(out)
         };
         match got {
+            Ok(0) if deaf => RecvOutcome::Eof,
             Ok(0) => RecvOutcome::WouldBlock,
             Ok(k) => RecvOutcome::Data(k),
             Err(tcp::RecvError::Finished) => RecvOutcome::Eof,
             // Reset since the stack was last looked at: tcp_settle will say so.
             Err(tcp::RecvError::InvalidState) => RecvOutcome::WouldBlock,
+        }
+    }
+
+    /// The bytes that wait to be read.
+    pub(super) fn tcp_unread(&self, n: u32) -> usize {
+        let slot = &self.slots[n as usize];
+        match (&slot.tcp.stage, slot.socket) {
+            (Stage::Open, Some(h)) => self.set_ref(n).get::<tcp::Socket>(h).recv_queue(),
+            (Stage::Over(rest, read), _) => rest.len() - read,
+            _ => 0,
         }
     }
 
@@ -655,10 +706,11 @@ impl Net {
             (Stage::Listening, _) => self.tcp_call(n).map_or(0, |_| POLLIN),
             (Stage::Open, Some(h)) => {
                 let s = self.set_ref(n).get::<tcp::Socket>(h);
-                let ended = !matches!(
-                    s.state(),
-                    tcp::State::Established | tcp::State::FinWait1 | tcp::State::FinWait2
-                );
+                let ended = t.deaf
+                    || !matches!(
+                        s.state(),
+                        tcp::State::Established | tcp::State::FinWait1 | tcp::State::FinWait2
+                    );
                 let mute = !s.may_send();
                 let readable = if ended || s.can_recv() { POLLIN } else { 0 };
                 let writable = if mute || room(s) >= ROOM { POLLOUT } else { 0 };

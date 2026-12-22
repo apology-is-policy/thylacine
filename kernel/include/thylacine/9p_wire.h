@@ -265,9 +265,9 @@ _Static_assert((P9_POLL_SNAPSHOT & P9_POLL_MASK) == 0,
 #define P9_DATA_PEEK        (1ull << 60)  // a read that takes nothing
 #define P9_DATA_ADDR        (1ull << 61)  // the address header stands in front
 #define P9_DATA_READY       (1ull << 62)  // a readiness request (P9_POLL_* below it)
-// Beside P9_DATA_ASK, on a write whose first bytes a stream took already: the
-// writer is told of those and not of what stops the rest, so the error that
-// stands goes on standing.
+// Beside P9_DATA_ASK, on what goes on with a write or a read that moved bytes of
+// a stream already: its caller is told of those and not of what stops the rest,
+// so the error that stands goes on standing.
 #define P9_DATA_REST        (1ull << 57)
 // Plan 9's Udphdr: raddr[16] laddr[16] ifcaddr[16] rport[2] lport[2], network
 // order, IPv4 as ::ffff:a.b.c.d. A write names its destination in raddr and

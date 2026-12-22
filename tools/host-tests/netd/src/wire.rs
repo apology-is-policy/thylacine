@@ -305,6 +305,15 @@ impl Box9 {
         self.cat(&format!("{proto}/{n}/{which}")).trim().to_string()
     }
 
+    /// The length stat(2) gives.
+    pub fn size(&mut self, fid: u32) -> u64 {
+        let mut b = fid.to_le_bytes().to_vec();
+        b.extend(u64::MAX.to_le_bytes());
+        let t = self.start(p9::P9_TGETATTR, &b);
+        let r = self.wait(t).unwrap();
+        u64::from_le_bytes(r[49..57].try_into().unwrap())
+    }
+
     /// The events that stand, by a snapshot of `data`.
     pub fn ready(&mut self, fid: u32) -> u16 {
         let off = p9::P9_DATA_READY | p9::P9_POLL_SNAPSHOT | (POLLIN | POLLOUT) as u64;

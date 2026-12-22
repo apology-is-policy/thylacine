@@ -441,6 +441,7 @@ impl Slot {
                 bound: None,
                 refused: None,
                 tell: None,
+                deaf: false,
             },
             icmp_ident: 0,
             gen: 0,
@@ -2092,6 +2093,25 @@ impl Net {
         }
     }
 
+    /// The `shutdown` ctl verb.
+    fn ctl_shutdown(&mut self, n: u32, how: Option<&[u8]>) -> Result<(), u32> {
+        let (read, write) = match how {
+            Some(b"read") => (true, false),
+            Some(b"write") => (false, true),
+            Some(b"both") => (true, true),
+            _ => return Err(p9::E_INVAL),
+        };
+        match self.slot_proto(n) {
+            Some(PROTO_TCP) => self.tcp_shutdown(n, read, write),
+            Some(PROTO_UDP) if self.udp.peer(n).is_none() => Err(p9::E_NOTCONN),
+            Some(PROTO_UDP) if read && write => {
+                self.ctl_hangup(n);
+                Ok(())
+            }
+            _ => Err(p9::E_OPNOTSUPP),
+        }
+    }
+
     pub fn has_pending_accepts(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -2218,7 +2238,7 @@ impl Net {
     /// is, so it no longer stands.
     fn take_error(&mut self, n: u32) -> Option<u32> {
         match self.slot_proto(n) {
-            Some(PROTO_TCP) => self.tcp_tell(n),
+            Some(PROTO_TCP) => self.tcp_tell(n, false),
             Some(PROTO_UDP) => self.udp.take_error(n),
             _ => None,
         }
@@ -2279,7 +2299,7 @@ impl Net {
             return RecvOutcome::Fail(p9::E_OPNOTSUPP);
         }
         if self.slot_proto(n) == Some(PROTO_TCP) {
-            return self.tcp_take(n, out, ask.peek);
+            return self.tcp_take(n, out, ask);
         }
         let h = match self.slot_socket(n) {
             Some(h) => h,
@@ -2360,10 +2380,12 @@ impl Net {
             };
             return at.map(|a| (a.ip, a.port));
         }
-        if local {
-            self.slots[n as usize].local
-        } else {
-            self.slots[n as usize].remote
+        let slot = &self.slots[n as usize];
+        match slot.tcp.stage {
+            _ if local => slot.local,
+            // `remote` is how a program asks whether its dial has succeeded.
+            stream::Stage::Dialing(_) => None,
+            _ => slot.remote,
         }
     }
 
@@ -5687,7 +5709,7 @@ impl Conn {
         let asks_ready = kind == FK_READY || a.offset & p9::P9_DATA_READY != 0;
         if kind == FK_DATA && !asks_ready {
             let n = conn_n(f.path);
-            let Some(ask) = p9::data_ask(a.offset).filter(|q| !q.rest) else {
+            let Some(ask) = p9::data_ask(a.offset) else {
                 return self.err(tag, p9::E_INVAL);
             };
             let cap = (self.msize as usize)
@@ -5886,10 +5908,16 @@ impl Conn {
             // Content of file_content -- report its true length so a stat is
             // accurate (a reader that loops to EOF is unaffected either way).
             let size = if f.path == P_SUMMARY {
-                net.render_summary().len() as u64
+                net.render_summary().len()
+            } else if is_conn(f.path)
+                && conn_filekind(f.path) == FK_DATA
+                && net.slot_proto(conn_n(f.path)) == Some(PROTO_TCP)
+            {
+                net.tcp_unread(conn_n(f.path))
             } else {
-                net.file_content(f.path).as_slice().len() as u64
+                net.file_content(f.path).as_slice().len()
             };
+            let size = size as u64;
             (m, 1u64, size)
         };
         // The security trio (mode/uid/gid) MUST be filled: the kernel's A-3
@@ -6230,6 +6258,10 @@ impl Conn {
                 net.ctl_hangup(n);
                 p9::build_rwrite(&mut self.out_buf, tag, count)
             }
+            b"shutdown" => match net.ctl_shutdown(n, it.next()) {
+                Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, count),
+                Err(e) => self.err(tag, e),
+            },
             b"nonblock" => {
                 // #52: toggle nonblocking-read mode for this connection. `nonblock 1`
                 // (or bare `nonblock`) sets it; `nonblock 0` clears. An empty-but-open

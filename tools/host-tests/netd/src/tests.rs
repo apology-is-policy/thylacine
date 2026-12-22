@@ -6,6 +6,13 @@ use super::*;
 mod wire;
 use wire::*;
 
+#[cfg(feature = "pouch")]
+#[path = "pouch.rs"]
+mod pouch;
+#[cfg(feature = "pouch")]
+#[path = "proc.rs"]
+mod proc;
+
 const ASK: u64 = p9::P9_DATA_ASK;
 const NOWAIT: u64 = p9::P9_DATA_NOWAIT;
 const PEEK: u64 = p9::P9_DATA_PEEK;
@@ -190,6 +197,7 @@ fn a_call_crosses_the_cable_and_ends() {
         m[0].end("tcp", an, "status") == "Closed"
     });
     assert_eq!(a.net.retired.len(), 1);
+    assert_eq!(a.size(ad), 6);
     later(&mut a, 11);
     until(&mut [&mut a, &mut b], |m| m[0].net.tcp_transports() == 0);
     assert_eq!(a.ready(ad), POLLIN | POLLOUT | POLLHUP);
@@ -433,7 +441,6 @@ fn a_verb_says_what_is_wrong() {
     assert_eq!(m.write(d, ASK, b"x"), Err(p9::E_NOTCONN));
     assert_eq!(m.read(d, ADDR, 99), Err(p9::E_OPNOTSUPP));
     assert_eq!(m.write(d, ADDR, &[0; 60]), Err(p9::E_OPNOTSUPP));
-    assert_eq!(m.read(d, ASK | REST, 9), Err(p9::E_INVAL));
     assert_eq!(m.verb("tcp", n, "bind"), Err(p9::E_INVAL));
     assert_eq!(
         m.verb("tcp", n, "bind 10.0.0.7!80"),
@@ -623,6 +630,7 @@ fn a_reset_is_told_once_after_what_came_before_it() {
         assert_eq!(a.write(ad, ASK | REST, b"x"), Err(p9::E_CONNRESET));
         if reads {
             assert_eq!(a.read(ad, ASK, 99).unwrap(), b"last words");
+            assert_eq!(a.read(ad, ASK | REST, 99), Err(p9::E_CONNRESET));
             assert_eq!(a.read(ad, ASK, 99), Err(p9::E_CONNRESET));
         } else {
             assert_eq!(a.write(ad, ASK, b"x"), Err(p9::E_CONNRESET));
@@ -819,6 +827,108 @@ fn a_listener_that_hangs_up_lets_everyone_go() {
     b.turn();
     b.verb("tcp", ln, "hangup").unwrap();
     assert_eq!(b.wait(held), Err(p9::E_INVAL));
+}
+
+#[test]
+fn a_half_of_a_connection_is_shut() {
+    let (mut a, mut b) = two();
+    let (ln, _) = listen(&mut b, "*!80");
+    let (an, ad) = a.socket("tcp").unwrap();
+    assert_eq!(a.verb("tcp", an, "shutdown both"), Err(p9::E_NOTCONN));
+    dial_on(&mut a, an, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let (bn, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    assert_eq!(a.verb("tcp", an, "shutdown"), Err(p9::E_INVAL));
+    assert_eq!(a.verb("tcp", an, "shutdown all"), Err(p9::E_INVAL));
+    // A reader that waits is let go, and the peer hears nothing of it.
+    let held = a.start_read(ad, ASK, 9);
+    a.turn();
+    assert!(a.answer(held).is_none());
+    a.verb("tcp", an, "shutdown read").unwrap();
+    assert_eq!(count(&a.wait(held).unwrap()), 0);
+    assert_eq!(a.ready(ad), POLLIN | POLLOUT);
+    assert_eq!(b.write(bd, 0, b"late"), Ok(4));
+    assert_eq!(b.ready(bd), POLLOUT);
+    until(&mut [&mut a, &mut b], |m| m[0].size(ad) == 4);
+    assert_eq!(a.read(ad, ASK, 9).unwrap(), b"late");
+    assert_eq!(a.read(ad, ASK, 9).unwrap(), b"");
+    assert_eq!(a.write(ad, 0, b"on"), Ok(2));
+    assert_eq!(read_from(&mut b, bd, 9, &mut [&mut a]).unwrap(), b"on");
+    a.verb("tcp", an, "shutdown write").unwrap();
+    assert_eq!(a.ready(ad), POLLIN | POLLOUT | POLLHUP);
+    assert_eq!(a.write(ad, 0, b"x"), Err(p9::E_PIPE));
+    assert_eq!(read_from(&mut b, bd, 9, &mut [&mut a]).unwrap(), b"");
+    // The other end shuts its own half only, and reads on.
+    b.verb("tcp", bn, "shutdown write").unwrap();
+    until(&mut [&mut a, &mut b], |m| {
+        m[1].end("tcp", bn, "status") == "Closed"
+    });
+    assert_eq!(b.verb("tcp", bn, "shutdown read"), Err(p9::E_NOTCONN));
+}
+
+#[test]
+fn shutdown_keeps_the_port() {
+    let mut m = alone();
+    let (n, _) = m.socket("tcp").unwrap();
+    m.verb("tcp", n, "bind 127.0.0.1!7000").unwrap();
+    m.verb("tcp", n, "announce").unwrap();
+    m.verb("tcp", n, "shutdown write").unwrap();
+    assert_eq!(m.end("tcp", n, "status"), "Listen");
+    let (_, held) = m.start_open(&format!("tcp/{n}/listen"), 2).unwrap();
+    m.turn();
+    m.verb("tcp", n, "shutdown read").unwrap();
+    assert_eq!(m.wait(held), Err(p9::E_INVAL));
+    assert_eq!(
+        dial(&mut m, "127.0.0.1!7000", &mut []).err(),
+        Some(p9::E_CONNREFUSED)
+    );
+    m.verb("tcp", n, "announce").unwrap();
+    assert_eq!(m.end("tcp", n, "local"), "127.0.0.1!7000");
+    dial(&mut m, "127.0.0.1!7000", &mut []).unwrap();
+    // A dial that is shut has failed.
+    for (at, left) in [("bind *!7001", "0.0.0.0!7001"), ("", "")] {
+        let (d, _) = m.socket("tcp").unwrap();
+        if !at.is_empty() {
+            m.verb("tcp", d, at).unwrap();
+        }
+        m.verb("tcp", d, "connect 10.0.0.9!80").unwrap();
+        assert_eq!(m.end("tcp", d, "remote"), "");
+        let (_, t) = m.start_open(&format!("tcp/{d}/data"), 2).unwrap();
+        m.verb("tcp", d, "shutdown read").unwrap();
+        assert_eq!(m.wait(t), Err(p9::E_CONNABORTED));
+        assert_eq!(m.end("tcp", d, "local"), left);
+    }
+}
+
+#[test]
+fn a_datagram_socket_is_shut_whole() {
+    let mut m = alone();
+    let (n, d) = m.socket("udp").unwrap();
+    assert_eq!(m.verb("udp", n, "shutdown both"), Err(p9::E_NOTCONN));
+    m.verb("udp", n, "connect 127.0.0.1!9").unwrap();
+    assert_eq!(m.verb("udp", n, "shutdown read"), Err(p9::E_OPNOTSUPP));
+    assert_eq!(m.verb("udp", n, "shutdown write"), Err(p9::E_OPNOTSUPP));
+    m.verb("udp", n, "shutdown both").unwrap();
+    assert_eq!(m.read(d, ASK, 9).unwrap(), b"");
+}
+
+#[test]
+fn a_small_write_leaves_at_once() {
+    let (mut a, mut b) = two();
+    let (ln, _) = listen(&mut b, "*!80");
+    let (_, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    for _ in 0..3 {
+        turn(&mut [&mut a, &mut b]);
+    }
+    // Nothing of the peer's is heard between the two.
+    assert_eq!(a.write(ad, 0, b"one"), Ok(3));
+    a.turn();
+    assert_eq!(a.write(ad, 0, b"two"), Ok(3));
+    a.turn();
+    b.turn();
+    assert_eq!(b.size(bd), 6);
+    assert_eq!(b.read(bd, ASK, 9).unwrap(), b"onetwo");
+    assert_eq!(b.size(bd), 0);
 }
 
 #[test]

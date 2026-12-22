@@ -19,6 +19,10 @@ members = ["thyla"]
 name = "netd_host"
 path = "src/lib.rs"
 
+[features]
+# The C library's socket calls against this netd: build.rs, pouch/, src/pouch.rs.
+pouch = []
+
 [dependencies]
 dgram = { path = "../../../usr/lib/dgram" }
 libthyla-rs = { path = "thyla" }
