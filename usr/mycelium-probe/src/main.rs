@@ -23,7 +23,7 @@ use libthyla_rs::mycelium::{channel, Accept, Channel, Claimed, Memory};
 use libthyla_rs::notes::{self, NoteTarget};
 use libthyla_rs::poll::{AsFd, PollEvents, PollSet, PollTimeout};
 use libthyla_rs::process::{Child, Command, Stdio};
-use libthyla_rs::{println, rand, rfork_spawn, t_burrow_attach, t_exits, t_putstr, t_wait_pid_for, thread};
+use libthyla_rs::{println, rand, rfork_spawn, t_burrow_attach, t_dup, t_exits, t_putstr, t_wait_pid_for, thread};
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: ThylaAlloc = ThylaAlloc;
@@ -302,23 +302,27 @@ fn run() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The children inherit this process's environment, so it has to have one: joey's is empty.
-fn with_an_environment() -> i64 {
-    let again = Command::new(PROBE).arg("run").env("MYCELIUM", "1").spawn();
-    match again.and_then(|mut c| c.wait()) {
-        Ok(status) => status.code().unwrap_or(1) as i64,
-        Err(_) => {
-            println!("mycelium-probe: FAIL: it cannot start itself");
-            1
-        }
-    }
+/// The children inherit this process's environment and its three descriptors. joey gives an
+/// empty environment and two descriptors, so start again with the rest.
+fn with_what_a_program_has() -> Result<i64, Error> {
+    // SAFETY: a new handle, which `errors` alone owns.
+    let errors = unsafe {
+        let fd = Error::from_syscall_return(t_dup(1, Rights::WRITE.bits()))?;
+        File::from_raw_fd(fd as i32, Rights::WRITE)
+    };
+    let mut again = Command::new(PROBE);
+    again.arg("run").env("MYCELIUM", "1").stderr(Stdio::File(errors));
+    Ok(again.spawn()?.wait()?.code().unwrap_or(1) as i64)
 }
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
     let mode = env::args().get_str(1);
     if mode.is_none() {
-        return with_an_environment();
+        return with_what_a_program_has().unwrap_or_else(|why| {
+            println!("mycelium-probe: FAIL: it cannot start itself: {:?}", why);
+            1
+        });
     }
     if let Some(mode) = mode.filter(|m| *m != "run") {
         let status = child(mode);
