@@ -71,7 +71,12 @@ directly by `tools/interactive/ls-libs.exp`).
   line is `muster: <lib>: <n> of <n> passed`, or
   `muster: <lib>: <k> of <n> FAILED` with status 1. A failing test prints its
   name, the step that failed and why, and the last 1536 bytes of that step's
-  stdout and stderr. All of it
+  stdout and stderr. Each test is named when it starts and timed when it ends
+  (`muster: run <name>`, `muster: took <s>: <name>`), a step of a second or
+  more likewise, and the line before the verdict gives the time of all tests
+  and the five longest. No verdict rests on a time. When a leg outlasts
+  `ls-libs`' limit, the scenario interrupts it and prints the end of its log,
+  which names the test that was running. All of it
   goes to descriptor 1, so a shell redirect captures the run; libthyla-rs's
   `t_putstr` would not do: it is `SYS_PUTS`, which writes the console.
 - A manifest whose `count` line disagrees with the tests it holds is refused
@@ -344,8 +349,9 @@ continues. A malformed or miscounted manifest: exit 2 before any test runs.
 
 The `ls-libs` gate's eight legs (ICU's two and the six muster lists) take 336
 to 348 s with the boot, under HVF on the Mac (three runs, 2026-10-19/20); with
-B-3d's five legs it took 262 s, and B-3c's two ICU legs alone 118 s. The legs
-are not timed one by one.
+B-3d's five legs it took 262 s, and B-3c's two ICU legs alone 118 s. The
+scenario's step log has each leg's time as the host saw it, and each muster log
+its tests' as the guest did.
 
 ## Prosecution
 

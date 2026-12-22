@@ -90,9 +90,10 @@ set ::lib_red {}
 proc lib_leg {tag prog log verdict {fails {}}} {
     global lc_cmd_timeout
     set tagU [string toupper $tag]
+    set t0 [clock seconds]
     lc_send "$prog > $log; echo $tag-\$status | tr a-z A-Z"
     expect {
-        -ex "$tagU- 0\r"           { lc_step "saw: $prog exited 0" }
+        -ex "$tagU- 0\r"           { lc_step "saw: $prog exited 0 after [expr {[clock seconds] - $t0}] s" }
         -re "$tagU- (\[1-9\]\[0-9\]*)" {
             set rc $expect_out(1,string)
             set show "tail -n 40 $log"
@@ -105,7 +106,13 @@ proc lib_leg {tag prog log verdict {fails {}}} {
             return 0
         }
         -re {EXTINCTION:}          { lc_extinction_fail "kernel extinction during $prog" }
-        timeout                    { lc_fail "timeout (${lc_cmd_timeout}s) waiting for $prog's exit" }
+        timeout {
+            # Where it stood: muster names each test as it starts.
+            lc_ctrlc
+            lc_send "tail -n 5 $log"
+            expect -timeout 15 timeout {}
+            lc_fail "timeout (${lc_cmd_timeout}s) waiting for $prog's exit (the end of its log is above)"
+        }
         eof                        { lc_fail "unexpected EOF during $prog" }
     }
     lc_run_expect "grep -i '$verdict' $log | tr a-z A-Z" [string toupper $verdict]
@@ -197,6 +204,9 @@ proc lib_build_count {name} {
 foreach lib {libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl} tag {png jpg webp xml ft hb fc sql ssl} {
     set n [lib_build_count $lib.count]
     if {[lib_leg $tag "/var/lib_tests/bin/muster /var/lib_tests/$lib.manifest" /tmp/muster-$lib.log "$lib: $n of $n passed" "muster: FAIL"]} {
+        # The times, for the transcript: no verdict rests on them.
+        lc_send "grep 'longest:' /tmp/muster-$lib.log"
+        expect -timeout 5 timeout {}
         lc_pass "ls-libs($lib): muster exit 0, $n of $n passed"
     }
 }

@@ -39,9 +39,11 @@
 //   end              closes the test
 // Tests run in file order, which the translator made DEPENDS-respecting.
 //
-// A test passes when every step does. A failing test prints its name, the
-// step and why, and the tails of that step's output; the last line is the
-// verdict -- "muster: <lib>: <n> of <n> passed", or "... <k> of <n> FAILED"
+// A test passes when every step does. Each test is named when it starts and
+// timed when it ends, so a run that is cut short says where it stood, and a
+// step of a second or more has a line of its own. A failing test prints its
+// name, the step and why, and the tails of that step's output. At the end come
+// the time of all tests and the longest ones, and the last line is the verdict -- "muster: <lib>: <n> of <n> passed", or "... <k> of <n> FAILED"
 // with status 1.
 
 #![no_std]
@@ -60,6 +62,7 @@ use libthyla_rs::err::Error;
 use libthyla_rs::fs::{self, File, OpenOptions};
 use libthyla_rs::io::{Read, Write};
 use libthyla_rs::process::{Command, Stdio};
+use libthyla_rs::time::Instant;
 use sha2::{Digest, Sha256};
 
 #[global_allocator]
@@ -68,9 +71,16 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 // How much of each output a failing step prints: a failure summary, not the log.
 const TAIL: usize = 1536;
 
+// How many of the longest tests the end of a run names.
+const LONGEST: usize = 5;
+
 // To fd 1, so a shell redirect captures the run (t_putstr is the console).
 fn say(s: &str) {
     let _ = libthyla_rs::io::stdout().write_all(s.as_bytes());
+}
+
+fn secs(ms: u64) -> String {
+    format!("{}.{} s", ms / 1000, ms % 1000 / 100)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -434,6 +444,7 @@ fn steps(t: &Test, base: &str, empty: &str) -> bool {
     }
     let n = t.steps.len();
     for (k, s) in t.steps.iter().enumerate() {
+        let start = Instant::now();
         let (result, outputs) = if s.builtin != Builtin::None {
             (builtin(s), None)
         } else {
@@ -441,6 +452,10 @@ fn steps(t: &Test, base: &str, empty: &str) -> bool {
             let err = s.stderr.clone().unwrap_or_else(|| format!("{}.{}.err", base, k + 1));
             (program(s, &out, &err, empty), Some((out, err)))
         };
+        let ms = start.elapsed().as_millis() as u64;
+        if n > 1 && ms >= 1000 {
+            say(&format!("muster: took {}: {}, step {} of {}\n", secs(ms), t.name, k + 1, n));
+        }
         if let Err(why) = result {
             let which = if n > 1 { format!("step {} of {}: ", k + 1, n) } else { String::new() };
             say(&format!("muster: FAIL {}: {}{}\n", t.name, which, why));
@@ -493,12 +508,22 @@ pub extern "C" fn rs_main() -> i64 {
     }
 
     let mut failed = 0usize;
+    let mut times: Vec<(u64, &str)> = Vec::new();
     for t in &m.tests {
+        say(&format!("muster: run {}\n", t.name));
+        let start = Instant::now();
         if !run(t, &format!("{}/{}", m.logs, log_name(&t.name)), &empty) {
             failed += 1;
         }
+        let ms = start.elapsed().as_millis() as u64;
+        say(&format!("muster: took {}: {}\n", secs(ms), t.name));
+        times.push((ms, t.name.as_str()));
     }
     let n = m.tests.len();
+    let all: u64 = times.iter().map(|t| t.0).sum();
+    times.sort_by(|a, b| b.0.cmp(&a.0));
+    let longest: Vec<String> = times.iter().take(LONGEST).map(|t| format!("{} {}", t.1, secs(t.0))).collect();
+    say(&format!("muster: {}: all in {}, longest: {}\n", m.lib, secs(all), longest.join(", ")));
     if failed == 0 {
         say(&format!("muster: {}: {} of {} passed\n", m.lib, n, n));
         0
