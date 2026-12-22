@@ -23,6 +23,22 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 07:35Z-08:25): the regression was one corner of a wider gap; the fault runner had two faults of its own
+
+- **The regression (S29-280) was narrower than its cause.** A header's macro naming a pointer only the .c file declares was no tracked name; neither was ANY macro naming a local (`#define HR r`, `*HR`), which the docstring
+  listed as a gap. One rule was at fault: a macro counted as yielding a pointer only where a file-scope name was that pointer, though what a macro names is bound at each use anyway. Asked of every tracked name, and for a
+  header's macro of the names its includer declares, both go (wit38/patch33a.py), through chains, templates and other headers: 52 shapes, text and clang agreeing on the place of each access.
+- **My first version traded a false alarm for a miss.** Giving such a macro the dimensions of the array it names silenced `GA[1]` (a pointer, no access), and lost `(*GA)[1]` and `**GA`, which the installed gate counts by
+  accident. Shapes written for the direct form showed that `**ga` was missed there too. An array is now read one level at a time by an index, a star or through an offset; both directions are right.
+- **Comparing the two drafts over all 4,280 older shapes changed four answers.** Three were the fix. The fourth led to an older slip of the draft: a loop reused the variable `end`, so in a header an #undef after the
+  last #define was not seen (S29-281).
+- **A case for a guard found another regression (S29-283).** The draft blanks `#define X X`, as it changes nothing in C. It does change where clang places a node that begins at X. An access through such a name was counted,
+  but at a place the clang leg does not accept, so the site could not have been pinned; the installed gate has it right. The tree has no such #define. Fixed: patch33b.py.
+- **The fault runner had two faults.** An expression whose truth and whose value were both asked recorded only the first, so some guards read as never met. And a fault that makes a loop endless held a worker for good: all
+  six stood still at 468 of 948 faults, with the machine booked. A case now has 8 seconds. What gave it away was the count not moving between two looks; nothing would have ended it.
+- **Where it stands.** Nothing installed (gate fin39g), nothing pushed. The draft (code b93886da) passes its whole self-test: 4,138 cases, 0 failed. The planted-fault run over it has 800 of 948 answers at 08:25Z and goes on;
+  the faults no case tells yet, about 300, are each to get a case, a simplification or a written reason before the next review.
+
 ## 2026-12-21/22 (corona, 20:53Z-07:33Z): a listed gap my search missed; the fault runner made fast; a regression found by a case written for a guard
 
 - **I reported a listed gap as an unlisted miss.** `AT(gp)[0]` with `#define AT(x) cnt & x` reads `gp[0]` and the text leg does not count it. I wrote it down as unlisted (S29-277); the self-test then failed on
