@@ -1,0 +1,64 @@
+// The hypha: a two-way channel between two open files that keeps message
+// boundaries (ARCH 18.6; docs/BROWSER-IPC-DESIGN.md section 4).
+//
+// Plan 9's pipe(2) with a bound: what one end writes, the other end reads, one
+// message at a time. It backs SYS_HYPHA. It has no name and carries no peer
+// identity, because an end can be handed on.
+//
+// Semantics (specs/hypha.tla for the queue and its wakes, I-9):
+//   - a write sends the whole message or nothing. It blocks while the message
+//     does not fit, returns -T_E_MSGSIZE for one that never could, and
+//     -T_E_PIPE, posting the `pipe` note, once the other end is closed.
+//   - a read returns bytes of the first message only; a short one leaves the
+//     rest for the next. 0 means the other end is closed and all was read.
+//   - an empty message is not sent: the write returns 0.
+//   - a CNONBLOCK end returns -T_E_AGAIN where it would block.
+//   - a blocked call returns -1 when the Proc is dying, and -T_E_INTR when a
+//     caught note ends a Linux caller's wait (ARCH 8.8.3), nothing moved.
+//
+// Lifecycle: hypha_create makes one hypha and its two Spoors. Each Spoor's last
+// clunk closes its end; the second close frees the hypha.
+
+#ifndef THYLACINE_HYPHA_H
+#define THYLACINE_HYPHA_H
+
+#include <thylacine/types.h>
+
+struct Dev;
+struct Spoor;
+
+extern struct Dev devhypha;
+
+#define DEVHYPHA_DC          'y'
+#define HYPHA_MAGIC          0x48504859u     // "YHPH" little-endian
+#define HYPHA_END_MAGIC      0x444E4548u     // "HEND" little-endian
+
+#define HYPHA_QUEUE_MIN      (4u * 1024u)
+#define HYPHA_QUEUE_MAX      (256u * 1024u)
+#define HYPHA_QUEUE_DEFAULT  (64u * 1024u)
+#define HYPHA_MSG_MAX        (32u * 1024u)
+
+// Registers devhypha. Called from kernel/main.c beside pipe_init.
+void hypha_init(void);
+
+// Makes a hypha whose every direction queues `queue_bytes` (0 = the default;
+// rounded up to a power of two). All its memory exists on return. 0 on success,
+// with the caller owning both Spoors; -T_E_INVAL for a size out of range or
+// -T_E_NOMEM, with both NULL and nothing held.
+int hypha_create(u64 queue_bytes, struct Spoor **out_a, struct Spoor **out_b);
+
+// What holding this end costs (I-32): the queue it reads from. 0 for a Spoor
+// that is not a hypha's end.
+u64 hypha_end_bytes(struct Spoor *end);
+
+#ifdef KERNEL_TESTS
+u64 hypha_total_allocated(void);
+u64 hypha_total_freed(void);
+// The hooks of threads waiting through this end.
+u32 hypha_hooks_for_test(struct Spoor *end);
+// Refuse the next `n` hypha_create calls as a failed allocation would; returns
+// the count it replaces.
+u32 hypha_fail_creates_for_test(u32 n);
+#endif
+
+#endif  // THYLACINE_HYPHA_H

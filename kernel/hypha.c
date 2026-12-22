@@ -1,0 +1,447 @@
+// The hypha: see hypha.h for what it promises, docs/BROWSER-IPC-DESIGN.md
+// section 4 for why, and specs/hypha.tla for the wake discipline.
+//
+// One lock covers both directions. Every wait goes through a poll hook on the
+// list of the END the thread waits through, whether it waits to read, to write
+// or in poll, and every change wakes the whole list of the other end:
+//
+//   a write     fills the queue the other end reads        -> its readers
+//   a read      frees room in the queue the other end fills -> its writers
+//   a close     ends both                                   -> everybody there
+//
+// Nothing an end does lets a thread at the SAME end go on, so its own list is
+// never walked. Waking one writer instead of all would be wrong here even
+// though each message has one reader: the writers wait for different amounts
+// of room (hypha_buggy_wake_one_writer.cfg).
+
+#include <thylacine/dev.h>
+#include <thylacine/errno.h>
+#include <thylacine/extinction.h>
+#include <thylacine/hypha.h>
+#include <thylacine/notes.h>
+#include <thylacine/poll.h>
+#include <thylacine/proc.h>
+#include <thylacine/rendez.h>
+#include <thylacine/spinlock.h>
+#include <thylacine/spoor.h>
+#include <thylacine/syscall.h>
+#include <thylacine/thread.h>
+#include <thylacine/types.h>
+
+#include "../mm/slub.h"
+
+// Each message sits in the ring behind its length.
+#define HYPHA_HDR  ((u32)sizeof(u32))
+
+// One direction, named by the end that reads it.
+struct hypha_queue {
+    u8  *buf;       // hypha.cap bytes; only what was written is ever read out
+    u32  tail;      // next byte to read
+    u32  used;      // headers and payload in the ring
+    u32  left;      // of the first message once its header was taken; else 0
+};
+
+struct hypha {
+    u32                      magic;
+    int                      ref;           // one per open end
+    spin_lock_t              lock;          // everything below but the lists
+    u32                      cap;           // a power of two
+    u32                      msg_max;
+    bool                     closed[2];
+    struct hypha_queue       in[2];         // in[i] is what end i reads
+    struct poll_waiter_list  waiters[2];    // threads waiting through end i
+};
+
+struct hypha_end {
+    u32            magic;
+    u32            side;                    // 0 or 1
+    struct hypha  *h;
+};
+
+static struct kmem_cache *g_end_cache;
+static bool               g_hypha_initialized;
+static u64                g_hypha_allocated;
+static u64                g_hypha_freed;
+static u64                g_hypha_next_id = 1;
+
+// An emptied queue always takes the largest message, header included, so a
+// writer that waits for room never waits for ever while the reader reads.
+_Static_assert(HYPHA_QUEUE_MIN / 2 + HYPHA_HDR <= HYPHA_QUEUE_MIN, "the largest message fits");
+_Static_assert((HYPHA_QUEUE_MIN & (HYPHA_QUEUE_MIN - 1)) == 0 &&
+               (HYPHA_QUEUE_MAX & (HYPHA_QUEUE_MAX - 1)) == 0, "ring sizes are powers of two");
+
+// =============================================================================
+// The ring. All of it under h->lock.
+// =============================================================================
+
+static void ring_copy_in(struct hypha *h, struct hypha_queue *q, const void *src, u32 n) {
+    const u8 *s = src;
+    for (u32 i = 0; i < n; i++)
+        q->buf[(q->tail + q->used + i) & (h->cap - 1)] = s[i];
+    q->used += n;
+}
+
+static void ring_copy_out(struct hypha *h, struct hypha_queue *q, void *dst, u32 n) {
+    u8 *d = dst;
+    for (u32 i = 0; i < n; i++)
+        d[i] = q->buf[(q->tail + i) & (h->cap - 1)];
+    q->tail = (q->tail + n) & (h->cap - 1);
+    q->used -= n;
+}
+
+static bool queue_readable(const struct hypha_queue *q) {
+    return q->used > 0;
+}
+
+static bool queue_fits(const struct hypha *h, const struct hypha_queue *q, u32 msg) {
+    return h->cap - q->used >= msg + HYPHA_HDR;
+}
+
+// What is left of the first message, 0 when there is none. Takes nothing: a
+// stat that took the header would free room and owe the writers a wake.
+static u32 queue_first(const struct hypha *h, const struct hypha_queue *q) {
+    if (q->left || !q->used) return q->left;
+    u32 len = 0;
+    for (u32 i = 0; i < HYPHA_HDR; i++)
+        ((u8 *)&len)[i] = q->buf[(q->tail + i) & (h->cap - 1)];
+    return len;
+}
+
+static void queue_put(struct hypha *h, struct hypha_queue *q, const void *msg, u32 n) {
+    ring_copy_in(h, q, &n, HYPHA_HDR);
+    ring_copy_in(h, q, msg, n);
+}
+
+static u32 queue_take(struct hypha *h, struct hypha_queue *q, void *buf, u32 n) {
+    if (!q->left) ring_copy_out(h, q, &q->left, HYPHA_HDR);
+    if (n > q->left) n = q->left;
+    ring_copy_out(h, q, buf, n);
+    q->left -= n;
+    return n;
+}
+
+// =============================================================================
+// Lifetime.
+// =============================================================================
+
+static struct hypha_end *end_of(struct Spoor *c) {
+    if (!c || !c->aux) return NULL;
+    struct hypha_end *e = c->aux;
+    if (e->magic != HYPHA_END_MAGIC || !e->h || e->h->magic != HYPHA_MAGIC)
+        extinction("hypha: corrupted end (use-after-free?)");
+    return e;
+}
+
+static void hypha_free(struct hypha *h) {
+    h->magic = 0;
+    if (h->in[0].buf) kfree(h->in[0].buf);
+    if (h->in[1].buf) kfree(h->in[1].buf);
+    kfree(h);
+}
+
+static int devhypha_close(struct Spoor *c) {
+    struct hypha_end *e = end_of(c);
+    if (!e) return 0;
+    struct hypha *h = e->h;
+    u32 me = e->side;
+
+    // What the other end had sent goes with the end it was sent to; what this
+    // end had sent stays for the other to read.
+    spin_lock(&h->lock);
+    h->closed[me] = true;
+    h->in[me].used = 0;
+    h->in[me].left = 0;
+    spin_unlock(&h->lock);
+    poll_waiter_list_wake(&h->waiters[!me]);
+
+    c->aux = NULL;
+    e->magic = 0;
+    kmem_cache_free(g_end_cache, e);
+    int pre = __atomic_fetch_sub(&h->ref, 1, __ATOMIC_ACQ_REL);
+    if (pre <= 0) extinction("hypha: refcount underflow");
+    if (pre == 1) {
+        hypha_free(h);
+        __atomic_fetch_add(&g_hypha_freed, 1u, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+
+#ifdef KERNEL_TESTS
+static u32 g_hypha_fail_creates;
+
+u32 hypha_fail_creates_for_test(u32 n) {
+    return __atomic_exchange_n(&g_hypha_fail_creates, n, __ATOMIC_RELAXED);
+}
+
+static bool hypha_fail_create_now(void) {
+    u32 n = __atomic_load_n(&g_hypha_fail_creates, __ATOMIC_RELAXED);
+    while (n) {
+        if (__atomic_compare_exchange_n(&g_hypha_fail_creates, &n, n - 1, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return true;
+    }
+    return false;
+}
+
+u64 hypha_total_allocated(void) {
+    return __atomic_load_n(&g_hypha_allocated, __ATOMIC_RELAXED);
+}
+
+u64 hypha_total_freed(void) {
+    return __atomic_load_n(&g_hypha_freed, __ATOMIC_RELAXED);
+}
+
+u32 hypha_hooks_for_test(struct Spoor *end) {
+    struct hypha_end *e = end_of(end);
+    return e ? poll_waiter_list_count_for_test(&e->h->waiters[e->side]) : 0u;
+}
+#endif
+
+int hypha_create(u64 queue_bytes, struct Spoor **out_a, struct Spoor **out_b) {
+    if (!g_hypha_initialized) extinction("hypha_create before hypha_init");
+    *out_a = NULL;
+    *out_b = NULL;
+    if (queue_bytes == 0) queue_bytes = HYPHA_QUEUE_DEFAULT;
+    if (queue_bytes < HYPHA_QUEUE_MIN || queue_bytes > HYPHA_QUEUE_MAX) return -T_E_INVAL;
+#ifdef KERNEL_TESTS
+    if (hypha_fail_create_now()) return -T_E_NOMEM;
+#endif
+    u32 cap = HYPHA_QUEUE_MIN;
+    while (cap < queue_bytes) cap <<= 1;
+
+    struct hypha *h = kmalloc(sizeof(*h), KP_ZERO);
+    if (!h) return -T_E_NOMEM;
+    h->magic = HYPHA_MAGIC;
+    h->ref = 2;
+    h->cap = cap;
+    h->msg_max = cap / 2 < HYPHA_MSG_MAX ? cap / 2 : HYPHA_MSG_MAX;
+    spin_lock_init(&h->lock);
+
+    struct hypha_end *e[2] = { NULL, NULL };
+    struct Spoor     *c[2] = { NULL, NULL };
+    bool ok = true;
+    for (u32 i = 0; i < 2; i++) {
+        poll_waiter_list_init(&h->waiters[i]);
+        h->in[i].buf = kmalloc(cap, 0);
+        e[i] = kmem_cache_alloc(g_end_cache, KP_ZERO);
+        c[i] = spoor_alloc(&devhypha);
+        ok = ok && h->in[i].buf && e[i] && c[i];
+    }
+    if (!ok) {
+        // No Spoor has its aux yet, so its clunk closes nothing.
+        for (u32 i = 0; i < 2; i++) {
+            if (c[i]) spoor_clunk(c[i]);
+            if (e[i]) kmem_cache_free(g_end_cache, e[i]);
+        }
+        hypha_free(h);
+        return -T_E_NOMEM;
+    }
+
+    // Two ends are two files: each has its own identity in fstat.
+    u64 id = __atomic_fetch_add(&g_hypha_next_id, 1u, __ATOMIC_RELAXED);
+    for (u32 i = 0; i < 2; i++) {
+        e[i]->magic = HYPHA_END_MAGIC;
+        e[i]->side = i;
+        e[i]->h = h;
+        c[i]->aux = e[i];
+        c[i]->mode = 2;             // ORDWR
+        c[i]->qid.type = 0;
+        c[i]->qid.path = id * 2 + i;
+    }
+    __atomic_fetch_add(&g_hypha_allocated, 1u, __ATOMIC_RELAXED);
+    *out_a = c[0];
+    *out_b = c[1];
+    return 0;
+}
+
+u64 hypha_end_bytes(struct Spoor *end) {
+    if (!end || end->dev != &devhypha) return 0;
+    struct hypha_end *e = end_of(end);
+    return e ? e->h->cap : 0;
+}
+
+// =============================================================================
+// Messages.
+// =============================================================================
+
+// Ends a wait that did not end in a wake: the caller returns this.
+static long wait_verdict(int rc) {
+    return rc == SLEEP_NOTEINTR ? -T_E_INTR : -1;
+}
+
+static long devhypha_read(struct Spoor *c, void *buf, long n, s64 off) {
+    (void)off;
+    struct hypha_end *e = end_of(c);
+    if (!e)            return -1;
+    if (n < 0 || !buf) return -T_E_INVAL;
+    if (n == 0)        return 0;
+    struct hypha *h = e->h;
+    u32 me = e->side;
+    u32 want = n > (long)h->msg_max ? h->msg_max : (u32)n;
+
+    for (;;) {
+        spin_lock(&h->lock);
+        if (queue_readable(&h->in[me])) {
+            u32 got = queue_take(h, &h->in[me], buf, want);
+            spin_unlock(&h->lock);
+            // Room was freed even when part of the message stays, and a small
+            // message may fit in it (hypha_buggy_short_read_no_wake.cfg).
+            poll_waiter_list_wake(&h->waiters[!me]);
+            return got;
+        }
+        if (h->closed[!me]) {
+            spin_unlock(&h->lock);
+            return 0;
+        }
+        if (spoor_flag_get(c) & CNONBLOCK) {
+            spin_unlock(&h->lock);
+            return -T_E_AGAIN;
+        }
+        int rc = poll_block_locked(&h->waiters[me], &h->lock);
+        if (rc != SLEEP_OK) return wait_verdict(rc);
+    }
+}
+
+static long devhypha_write(struct Spoor *c, const void *buf, long n, s64 off) {
+    (void)off;
+    struct hypha_end *e = end_of(c);
+    if (!e)            return -1;
+    if (n < 0 || !buf) return -T_E_INVAL;
+    if (n == 0)        return 0;
+    struct hypha *h = e->h;
+    u32 me = e->side;
+    if (n > (long)h->msg_max) return -T_E_MSGSIZE;
+
+    for (;;) {
+        spin_lock(&h->lock);
+        if (h->closed[!me]) {
+            spin_unlock(&h->lock);
+            struct Thread *t = current_thread();
+            if (t && t->proc) notes_post_pipe(t->proc);
+            return -T_E_PIPE;
+        }
+        if (queue_fits(h, &h->in[!me], (u32)n)) {
+            queue_put(h, &h->in[!me], buf, (u32)n);
+            spin_unlock(&h->lock);
+            poll_waiter_list_wake(&h->waiters[!me]);
+            return n;
+        }
+        if (spoor_flag_get(c) & CNONBLOCK) {
+            spin_unlock(&h->lock);
+            return -T_E_AGAIN;
+        }
+        int rc = poll_block_locked(&h->waiters[me], &h->lock);
+        if (rc != SLEEP_OK) return wait_verdict(rc);
+    }
+}
+
+// Writable means that the largest message would fit, so a program that asks
+// first is never refused.
+static short devhypha_poll(struct Spoor *c, short events, struct poll_waiter *pw) {
+    struct hypha_end *e = end_of(c);
+    if (!e) return POLLERR;
+    struct hypha *h = e->h;
+    u32 me = e->side;
+    short revents = 0;
+
+    spin_lock(&h->lock);
+    if (queue_readable(&h->in[me]))                 revents |= POLLIN;
+    if (h->closed[!me])                             revents |= POLLHUP;
+    else if (queue_fits(h, &h->in[!me], h->msg_max)) revents |= POLLOUT;
+    if (pw) poll_waiter_list_register(&h->waiters[me], pw);
+    spin_unlock(&h->lock);
+    return (short)(revents & (events | POLL_OUTPUT_ONLY));
+}
+
+// The size is what is left of the first message, so a reader can size its
+// buffer; the block size is the largest message.
+static int devhypha_stat_native(struct Spoor *c, struct t_stat *out) {
+    struct hypha_end *e = end_of(c);
+    if (!e || !out) return -1;
+    for (size_t i = 0; i < sizeof(*out); i++) ((u8 *)out)[i] = 0;
+    spin_lock(&e->h->lock);
+    out->size = queue_first(e->h, &e->h->in[e->side]);
+    spin_unlock(&e->h->lock);
+    out->mode     = T_S_IFSOCK | 0600u;
+    out->nlink    = 1;
+    out->qid_path = c->qid.path;
+    out->devno    = c->devno;
+    out->blksize  = e->h->msg_max;
+    out->uid      = PRINCIPAL_SYSTEM;
+    out->gid      = GID_SYSTEM;
+    return 0;
+}
+
+// =============================================================================
+// The Dev. A hypha has no name, so nothing attaches, walks, opens or creates.
+// =============================================================================
+
+static void devhypha_nothing(void) { }
+static struct Spoor *devhypha_attach(const char *spec) { (void)spec; return NULL; }
+static struct Walkqid *devhypha_walk(struct Spoor *c, struct Spoor *nc,
+                                     const char **name, int nname) {
+    (void)c; (void)nc; (void)name; (void)nname;
+    return NULL;
+}
+static int devhypha_stat(struct Spoor *c, u8 *dp, int n) {
+    (void)c; (void)dp; (void)n;
+    return -1;
+}
+static struct Spoor *devhypha_open(struct Spoor *c, int omode) {
+    (void)c; (void)omode;
+    return NULL;
+}
+static struct Spoor *devhypha_create(struct Spoor *c, const char *name, int omode,
+                                     u32 perm, u32 gid) {
+    (void)c; (void)name; (void)omode; (void)perm; (void)gid;
+    return NULL;
+}
+static struct Block *devhypha_bread(struct Spoor *c, long n, s64 off) {
+    (void)c; (void)n; (void)off;
+    return NULL;
+}
+static long devhypha_bwrite(struct Spoor *c, struct Block *bp, s64 off) {
+    (void)c; (void)bp; (void)off;
+    return -1;
+}
+static void devhypha_remove(struct Spoor *c) { (void)c; }
+static int devhypha_wstat(struct Spoor *c, u8 *dp, int n) {
+    (void)c; (void)dp; (void)n;
+    return -1;
+}
+static struct Spoor *devhypha_power(struct Spoor *c, int on) {
+    (void)c; (void)on;
+    return NULL;
+}
+
+struct Dev devhypha = {
+    .dc             = DEVHYPHA_DC,
+    .name           = "hypha",
+    .whole_messages = true,
+    .reset          = devhypha_nothing,
+    .init           = devhypha_nothing,
+    .shutdown       = devhypha_nothing,
+    .attach         = devhypha_attach,
+    .walk           = devhypha_walk,
+    .stat           = devhypha_stat,
+    .stat_native    = devhypha_stat_native,
+    .open           = devhypha_open,
+    .create         = devhypha_create,
+    .close          = devhypha_close,
+    .read           = devhypha_read,
+    .bread          = devhypha_bread,
+    .write          = devhypha_write,
+    .bwrite         = devhypha_bwrite,
+    .poll           = devhypha_poll,
+    .remove         = devhypha_remove,
+    .wstat          = devhypha_wstat,
+    .power          = devhypha_power,
+};
+
+void hypha_init(void) {
+    if (g_hypha_initialized) return;
+    g_end_cache = kmem_cache_create("hypha_end", sizeof(struct hypha_end), 8, 0);
+    if (!g_end_cache) extinction("kmem_cache_create(hypha_end) returned NULL");
+    dev_register(&devhypha);
+    g_hypha_initialized = true;
+}
