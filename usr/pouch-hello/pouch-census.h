@@ -18,7 +18,7 @@
 #define POUCH_CENSUS_SIGNALS \
     "pouch-hello-signals: legs=handler,fp-simd,sig-ign,einval,usr-apart,term-apart,deaths,self-faults,term-death,usr-death,errnos,probe,blocked,note-wait,empty-poll: exit 0"
 #define POUCH_CENSUS_FOPEN \
-    "pouch-hello-fopen: legs=create,append-omode,truncate,excl,unlink,remove,tmpfile,scan: exit 0"
+    "pouch-hello-fopen: legs=create,append-omode,truncate,excl,unlink,remove,tmpfile-unnamed,scan: exit 0"
 #define POUCH_CENSUS_IDENTITY \
     "pouch-hello-identity: legs=getpid,proc-status,uid-agrees,gid-agrees,not-sentinel: exit 0"
 #define POUCH_CENSUS_MEM \
