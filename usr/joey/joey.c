@@ -11164,6 +11164,21 @@ static int joey_main(void) {
                                  "shutdown/sendto/recvfrom/close)\n");
                     }
 
+                    // === B-3k: datagram sockets that are their conversation's descriptor ===
+                    // /bin/pouch-hello-dgram, over netd's loopback only: names, peers,
+                    // peeks, sizes, poll and select on the socket itself, dup, a child,
+                    // a caught note, and as many sockets as netd has room for.
+                    {
+                        const char dg_name[]   = "/bin/pouch-hello-dgram";
+                        const char dg_expect[] = "pouch-hello-dgram: exit 0";
+                        if (pouch_smoke_one(dg_name, sizeof(dg_name) - 1,
+                                            dg_expect, sizeof(dg_expect) - 1) != 0) {
+                            t_putstr("joey: B-3k PROBE pouch-hello-dgram FAILED\n");
+                            return 1;
+                        }
+                        t_putstr("joey: B-3k PROBE OK (datagram sockets)\n");
+                    }
+
                     // === net-8: native libthyla-rs TCP stack over the live /net ===
                     // Spawn /bin/net-echo (native, no pouch). It is the live
                     // over-/net proving tool: net-8b (a full bind+connect+accept

@@ -44,7 +44,9 @@ use libdriver::resource::BoundResources;
 use libdriver::{DeviceId, Error};
 use libthyla_rs::io::Write;
 use libthyla_rs::time::{sleep, Duration, Instant};
-use libthyla_rs::{t_close, t_poll, t_srv_accept, TPollFd, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL};
+use libthyla_rs::{
+    t_close, t_poll, t_srv_accept, TPollFd, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL,
+};
 use netdev::{VirtioNetPci, MAX_FRAME};
 
 mod ndb;

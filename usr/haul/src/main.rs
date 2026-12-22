@@ -204,23 +204,15 @@ const HANDSHAKE_MS: i32 = 15_000;
 /// tear the mount down.
 const WRITE_STALL_MS: i32 = 30_000;
 
-/// THE READINESS FD IS NOT THE DATA FD, and using the wrong one is silent.
+/// The descriptor whose readiness is polled, kept apart from the one that carries bytes.
 ///
-/// A netd connection is two files. `data` carries bytes; `ready` carries
-/// readiness, and only `ready` is marked QTPOLL (`usr/netd/src/server.rs`
-/// `P9_QTFILE | P9_QTPOLL` -- the `data` file is not). `dev9p_poll`'s QTPOLL
-/// gate deliberately FAILS SAFE for everything else: an unmarked file is
-/// "POSIX always-ready", returning the requested bits immediately rather than
-/// probing (`kernel/dev9p_poll.c`).
+/// netd answers readiness on a connection's `data` file and on `ready` beside it
+/// (docs/NET-DESIGN.md 12.2); haul polls `ready`. A file that is not marked QTPOLL is
+/// "POSIX always-ready" (`kernel/dev9p_poll.c`): a POLLOUT wait on one is a busy spin and
+/// a POLLIN wait bounds nothing, and both look exactly like working code.
 ///
-/// So polling the DATA fd does not fail -- it succeeds, instantly, always, and
-/// says nothing. A POLLOUT wait on it becomes a busy spin; a POLLIN wait before
-/// a blocking read becomes a no-op that leaves the read unbounded. Both are
-/// bugs that look exactly like working code, which is why this type exists
-/// instead of an `i64` parameter that either fd would satisfy.
-///
-/// `Ready(fd) == the fd to poll`; for a pipe that is the pipe itself, whose
-/// POLLOUT is real (`kernel/pipe.c` sets it on `count < PIPE_BUF_SIZE`).
+/// For a pipe it is the pipe itself, whose POLLOUT is real (`kernel/pipe.c` sets it on
+/// `count < PIPE_BUF_SIZE`).
 #[derive(Copy, Clone)]
 struct Ready(i64);
 
@@ -275,10 +267,8 @@ fn read_exact_before(fd: i64, r: Ready, buf: &mut [u8], ms: i32) -> bool {
 ///
 /// The zero is ambiguous on its own: `unwrap_or(0)` swallows the error a dead
 /// socket returns too, so the count alone cannot separate "full" from "gone".
-/// Readiness can -- but only the RIGHT fd's. POLLOUT on the `ready` sibling is
-/// netd's `can_send()`, which is false for a dead socket and true once the send
-/// window has room; POLLOUT on `data` is the always-ready answer of a file that
-/// carries no readiness at all. See `Ready`.
+/// Readiness can: POLLOUT is netd's `can_send()`, which is false for a dead
+/// socket and true once the send window has room. See `Ready`.
 fn write_exact(fd: i64, r: Ready, buf: &[u8]) -> bool {
     let mut off = 0usize;
     // Bounds the CUMULATIVE time spent making no progress, reset by any byte
@@ -1013,11 +1003,8 @@ fn run(argv: Args) -> Result<(), String> {
     step!("dialing {}", addr);
     let stream = dial(addr, &args.addr)?;
     step!("connected");
-    // The connection's READINESS fd, opened while the stream still exists to
-    // name it. This is `/net/tcp/N/ready`, the QTPOLL sibling -- the only file
-    // of the pair that carries readiness at all, and therefore the only one a
-    // POLLOUT wait may be pointed at. Its own doc comment describes exactly this
-    // use: "a bulk sender polls POLLOUT before retrying a write that returned 0".
+    // `/net/tcp/N/ready`, opened while the stream still exists to name it: a bulk
+    // sender polls POLLOUT on it before it retries a write that returned 0.
     let ready_file = stream.ready_fd().map_err(|_| "cannot open the connection's ready file")?;
     let tcp_ready = Ready(ready_file.as_raw_fd() as i64);
     core::mem::forget(ready_file);

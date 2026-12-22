@@ -65,14 +65,14 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**765 owned · 37 unowned · 802 files (95% owned) · ~13463 unswept lines.**
+**765 owned · 38 unowned · 803 files (95% owned) · ~14130 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **101 files, ~52051 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
 | usr/warp-prove | 0 | 1 | 7257 |
-| usr/pouch-hello | 26 | 13 | 2005 |
+| usr/pouch-hello | 26 | 14 | 2672 |
 | usr/ports | 19 | 5 | 1691 |
 | kernel | 198 | 10 | 1237 |
 | usr/lib | 132 | 2 | 604 |
@@ -135,7 +135,8 @@ Excluded as harness and counted here rather than dropped: **101 files, ~52051 li
 |---|---:|
 | usr/warp-prove/src/main.rs | 7257 |
 | usr/ports/gnumake/config.h | 1357 |
-| usr/pouch-hello/pouch-hello-net.c | 618 |
+| usr/pouch-hello/pouch-hello-dgram.c | 672 |
+| usr/pouch-hello/pouch-hello-net.c | 613 |
 | usr/lib/dgram/src/lib.rs | 532 |
 | kernel/include/thylacine/spinlock.h | 287 |
 | usr/pouch-hello/pouch-hello.c | 277 |

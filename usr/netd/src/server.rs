@@ -1387,7 +1387,10 @@ impl Net {
         let mut oldest: Option<(usize, u64)> = None;
         for i in 0..self.retired.len() {
             let r = self.retired[i];
-            let state = self.retired_set(r.lo).get_mut::<tcp::Socket>(r.handle).state();
+            let state = self
+                .retired_set(r.lo)
+                .get_mut::<tcp::Socket>(r.handle)
+                .state();
             if state == tcp::State::TimeWait && oldest.map_or(true, |(_, d)| r.deadline_ms < d) {
                 oldest = Some((i, r.deadline_ms));
             }
@@ -2240,7 +2243,11 @@ impl Net {
             local_address: Some(addr(from.ip)),
             meta: Default::default(),
         };
-        match self.sockets.get_mut::<udp::Socket>(h).send_slice(body, meta) {
+        match self
+            .sockets
+            .get_mut::<udp::Socket>(h)
+            .send_slice(body, meta)
+        {
             Ok(()) => {
                 let now = self.now_ms();
                 let (held, since) = self.slots[i].unsent.unwrap_or((0, now));
@@ -3013,7 +3020,11 @@ impl Net {
             return None;
         }
         if self.slot_proto(n) == Some(PROTO_UDP) {
-            let at = if local { self.udp.local(n) } else { self.udp.peer(n) };
+            let at = if local {
+                self.udp.local(n)
+            } else {
+                self.udp.peer(n)
+            };
             return at.map(|a| (a.ip, a.port));
         }
         if local {
@@ -3769,9 +3780,7 @@ pub fn close_retirement_selftest(base: Instant) -> &'static str {
         None => return "yield-owed-missing",
     };
     let owed_queue = net.sockets.get::<tcp::Socket>(owed).send_queue();
-    if owed_queue == 0
-        || net.sockets.get::<tcp::Socket>(quiet).state() != tcp::State::TimeWait
-    {
+    if owed_queue == 0 || net.sockets.get::<tcp::Socket>(quiet).state() != tcp::State::TimeWait {
         return "yield-fixture";
     }
     while net.tcp_transports() < MAX_TCP_TRANSPORTS {
@@ -4166,7 +4175,11 @@ fn dial_leg_never_dialed(conn: &mut Conn, lo: &mut Net) -> Option<&'static str> 
     (got != Opened::Live).then_some("never-dialed-not-live")
 }
 
-fn dial_leg_refused_first(conn: &mut Conn, lo: &mut Net, device: &mut Loopback) -> Option<&'static str> {
+fn dial_leg_refused_first(
+    conn: &mut Conn,
+    lo: &mut Net,
+    device: &mut Loopback,
+) -> Option<&'static str> {
     let r = match dv_dial_closed(lo) {
         Some(n) => n,
         None => return Some("refused-first-dial"),
@@ -4175,7 +4188,11 @@ fn dial_leg_refused_first(conn: &mut Conn, lo: &mut Net, device: &mut Loopback) 
     let failed = lo_drive(lo, device, |lo| {
         matches!(lo.tcp_connect_state(r), ConnectState::Failed)
     });
-    let got = if failed { dv_open(conn, lo, r, 2) } else { Opened::Broken };
+    let got = if failed {
+        dv_open(conn, lo, r, 2)
+    } else {
+        Opened::Broken
+    };
     let unopened = conn.fids[DV_FID_SLOT].map(|f| !f.opened).unwrap_or(false);
     dv_done(conn, lo, r);
     if !failed {
@@ -4248,7 +4265,11 @@ fn dial_leg_swept_opened(conn: &mut Conn, lo: &mut Net) -> Option<&'static str> 
     (got != Opened::Refused(p9::E_TIMEDOUT)).then_some("swept-opened-not-etimedout")
 }
 
-fn dial_leg_established(conn: &mut Conn, lo: &mut Net, device: &mut Loopback) -> Option<&'static str> {
+fn dial_leg_established(
+    conn: &mut Conn,
+    lo: &mut Net,
+    device: &mut Loopback,
+) -> Option<&'static str> {
     let (m, cn, ln) = match lo_establish_pair(lo, device) {
         Some(t) => t,
         None => return Some("established-pair"),
@@ -4671,7 +4692,11 @@ fn lo_udp_roundtrip(lo: &mut Net, device: &mut Loopback) -> bool {
     ok
 }
 
-fn lo_udp_talk(lo: &mut Net, device: &mut Loopback, [server, client, other]: [u32; 3]) -> Option<()> {
+fn lo_udp_talk(
+    lo: &mut Net,
+    device: &mut Loopback,
+    [server, client, other]: [u32; 3],
+) -> Option<()> {
     let local = dgram::Addr::new([127, 0, 0, 1], 0);
     let ask = p9::DataAsk {
         addr: true,
@@ -6563,7 +6588,11 @@ impl Conn {
         // an empty-but-open socket DEFERS (park a PendingRead, poll_data sends
         // the held Rread when data arrives); EOF returns 0. A stream has no
         // seekable offset: the Tread's says what the read is for (NET-DESIGN 3.5).
-        let kind = if is_conn(f.path) { conn_filekind(f.path) } else { FK_DIR };
+        let kind = if is_conn(f.path) {
+            conn_filekind(f.path)
+        } else {
+            FK_DIR
+        };
         let asks_ready = kind == FK_READY || a.offset & p9::P9_DATA_READY != 0;
         if kind == FK_DATA && !asks_ready {
             let n = conn_n(f.path);

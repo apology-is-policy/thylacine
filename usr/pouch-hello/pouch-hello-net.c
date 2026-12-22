@@ -13,9 +13,10 @@
  *   listen                     -> "announce *!7701" to netd (Err -> listen() -1)
  *   getsockname                -> the bound addr reads back
  *   close                      -> slot freed, ctl/data fds closed, conn clunked
- *   poll() over /net (net-6b-3)-> a connected UDP socket is POLLOUT-ready but
- *                                 POLLIN times out (the shim targets the QTPOLL
- *                                 `ready` sibling, not the always-ready data fd)
+ *   poll() over /net (net-6b-3)-> a UDP socket is POLLOUT-ready but POLLIN times
+ *                                 out (netd answers, not "always ready")
+ *
+ * What a datagram socket is beyond this is /pouch-hello-dgram's.
  *
  * The live connect+send+recv round-trip is BEST-EFFORT (host-coupled: it
  * egresses the real NIC through slirp to the host network) -- LOGGED, never a
@@ -469,11 +470,8 @@ int main(void)
 	      "recvfrom fresh ENOTCONN");
 	CHECK(close(tfd) == 0, "close tfd");
 
-	/* UDP per-datagram sendto: targets the on-link DHCP gateway 10.0.2.2:9
-	 * (discard). netd binds a local port + records the remote + egresses the
-	 * datagram -- no peer needed (UDP is fire-and-forget). The send then
-	 * leaves the socket connected, so getpeername reads the dest back and
-	 * shutdown(SHUT_WR) drives the real `hangup` ctl write. */
+	/* UDP over the NIC: to the on-link DHCP gateway 10.0.2.2:9 (discard), where
+	 * nobody has to answer. A sendto connects nothing. */
 	int ufd = socket(AF_INET, SOCK_DGRAM, 0);
 	CHECK(ufd >= 0, "socket(AF_INET,DGRAM)");
 	struct sockaddr_in gw;
@@ -486,25 +484,28 @@ int main(void)
 	struct sockaddr_in pg;
 	socklen_t plen = sizeof(pg);
 	memset(&pg, 0, sizeof(pg));
+	errno = 0;
+	CHECK(getpeername(ufd, (struct sockaddr *)&pg, &plen) < 0 && errno == ENOTCONN,
+	      "udp sendto leaves the socket unconnected");
+	CHECK(connect(ufd, (struct sockaddr *)&gw, sizeof(gw)) == 0, "udp connect");
+	plen = sizeof(pg);
 	CHECK(getpeername(ufd, (struct sockaddr *)&pg, &plen) == 0, "udp getpeername");
 	CHECK(pg.sin_addr.s_addr == htonl(0x0a000202u) && pg.sin_port == htons(9),
 	      "udp peer readback (10.0.2.2:9)");
-	CHECK(shutdown(ufd, SHUT_WR) == 0, "udp shutdown(SHUT_WR) -> hangup");
+	CHECK(getsockname(ufd, (struct sockaddr *)&pg, &plen) == 0
+	      && pg.sin_addr.s_addr == htonl(0x0a00020fu), "udp connect picks the leased address");
+	CHECK(shutdown(ufd, SHUT_RDWR) == 0, "udp shutdown(SHUT_RDWR) -> hangup");
 	CHECK(close(ufd) == 0, "close ufd");
 
-	/* 8. poll() readiness over /net (net-6b-3): the pouch poll() shim must
-	 *    target the QTPOLL /net/<proto>/N/ready sibling, NOT the always-ready
-	 *    data fd. A UDP socket connected to the gateway is immediately
-	 *    WRITABLE (POLLOUT, no peer needed -- a datagram send never blocks)
-	 *    but has NO datagram queued, so POLLIN must DEFER and time out. The
-	 *    POLLIN-timeout is the load-bearing assertion: it proves poll()
-	 *    actually WAITED on the readiness file. Were the shim still polling
-	 *    the data fd (a regular dev9p file = always-ready), POLLIN would
-	 *    return ready instantly and this would fail. */
+	/* 8. poll() readiness over /net (net-6b-3), on a socket the NIC serves:
+	 *    WRITABLE at once (a datagram send never blocks), but no datagram is
+	 *    queued, so POLLIN must time out. That it does is the load-bearing
+	 *    half: poll() waited for netd's answer. A file that is polled as
+	 *    "always ready" would return at once. */
 	int pfd = socket(AF_INET, SOCK_DGRAM, 0);
 	CHECK(pfd >= 0, "socket(AF_INET,DGRAM) #poll");
 	CHECK(sendto(pfd, "p", 1, 0, (struct sockaddr *)&gw, sizeof(gw)) == 1,
-	      "udp connect-for-poll (binds local port -> writable)");
+	      "udp sendto before the poll");
 	struct pollfd po;
 	po.fd = pfd; po.events = POLLOUT; po.revents = 0;
 	/* WHEN, not only what: the readiness bridge's walk wakes this poll as
@@ -524,16 +525,10 @@ int main(void)
 	CHECK(pr == 0, "poll(POLLIN) times out on an empty udp socket (waited)");
 	CHECK(close(pfd) == 0, "close pfd");
 
-	/* #52 (0025): the BSD nonblocking-socket surface, proven with a REAL
-	 * datagram over netd's resident 127.0.0.1 loopback (net-8a) -- fully
-	 * in-guest, host-decoupled. Nonblocking reads are TRY-AND-EAGAIN
-	 * (netd's `nonblock` ctl verb -> E_AGAIN on an empty read), so the
-	 * read path never touches the readiness bridge. A dials 127.x once
-	 * (the throwaway send binds its local port -- the 0017 lazy bind --
-	 * and migrates its socket onto the lo stack); B then lands a datagram
-	 * on A's ephemeral port. Pre-0025, the FIONBIO CHECK failed (no
-	 * surface: the exact "UDP_Init: Unable to open control socket"
-	 * blocker). */
+	/* #52 (0025): the BSD nonblocking-socket surface, as TyrQuake's UDP_Init
+	 * uses it, with a REAL datagram over netd's resident 127.0.0.1 loopback
+	 * (net-8a). A's first send, to nobody, gives it a port; B then lands a
+	 * datagram on that port. */
 	int on52 = 1;
 	int a52 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 	CHECK(a52 >= 0, "socket(AF_INET,DGRAM,IPPROTO_UDP) #52");
@@ -547,14 +542,14 @@ int main(void)
 	lo52.sin_addr.s_addr = htonl(0x7f000001u);
 	lo52.sin_port = htons(9);   /* discard: nobody listens; the send binds A */
 	CHECK(sendto(a52, "x", 1, 0, (struct sockaddr *)&lo52, sizeof(lo52)) == 1,
-	      "udp send-to-127.x binds A on the lo stack");
+	      "udp send-to-127.x gives A a port");
 	struct sockaddr_in asin;
 	socklen_t alen52 = sizeof(asin);
 	memset(&asin, 0, sizeof(asin));
 	CHECK(getsockname(a52, (struct sockaddr *)&asin, &alen52) == 0
 	      && asin.sin_port != 0, "getsockname A (lo ephemeral bound)");
 	/* Nonblocking recvfrom on the empty socket: EWOULDBLOCK, never a park
-	 * (netd answers E_AGAIN because A is nonblock). NO readiness bridge. */
+	 * (netd answers E_AGAIN because A is nonblock). */
 	char nb52 = 0;
 	ssize_t nr52 = recvfrom(a52, &nb52, 1, 0, 0, 0);
 	CHECK(nr52 == -1 && (errno == EWOULDBLOCK || errno == EAGAIN),
@@ -567,8 +562,8 @@ int main(void)
 	/* Convergent nonblocking read: delivery rides netd's serve loop, so a
 	 * few EWOULDBLOCK misses precede the datagram. Every miss MUST be
 	 * EWOULDBLOCK (never EIO -- the tag-exhaustion regression), and the
-	 * datagram MUST arrive within the bound. This loop does NOT poll (no
-	 * bridge, no tag churn) -- it retries the nonblocking read directly. */
+	 * datagram MUST arrive within the bound. This loop does NOT poll: it
+	 * retries the nonblocking read directly. */
 	struct timespec ts52 = { 0, 10 * 1000 * 1000 };   /* 10 ms */
 	int tries52;
 	for (tries52 = 0; tries52 < 300; tries52++) {
@@ -580,7 +575,7 @@ int main(void)
 			CHECK(nb52 == 'Q', "recvfrom returns the datagram payload");
 			CHECK(src52.sin_family == AF_INET
 			      && src52.sin_addr.s_addr == htonl(0x7f000001u),
-			      "recvfrom src IP 127.0.0.1 (recorded remote)");
+			      "recvfrom src IP 127.0.0.1");
 			break;
 		}
 		CHECK(nr52 == -1 && (errno == EWOULDBLOCK || errno == EAGAIN),
