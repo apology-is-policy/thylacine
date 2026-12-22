@@ -184,10 +184,12 @@ fn start_decoder(picture: &Waterhole, end: &Hypha) -> Result<Child, Error> {
 fn take_raster(end: &Hypha) -> Result<Raster, String> {
     let mut set = PollSet::new();
     set.add(end, PollEvents::READ);
-    match set.poll(PollTimeout::Millis(DECODER_LIMIT_MS)) {
-        Ok(mut ready) if ready.next().is_some() => {}
-        Ok(_) => return Err(format!("not decoded within {} seconds", DECODER_LIMIT_MS / 1000)),
-        Err(e) => return Err(format!("cannot wait for the decoder: {}", e)),
+    let ready = set
+        .poll(PollTimeout::Millis(DECODER_LIMIT_MS))
+        .map_err(|e| format!("cannot wait for the decoder: {}", e))?
+        .count();
+    if ready == 0 {
+        return Err(format!("not decoded within {} seconds", DECODER_LIMIT_MS / 1000));
     }
     let mut buf = [0u8; ANSWER_MAX + 1];
     let n = end.receive(&mut buf).map_err(|e| format!("cannot hear the decoder: {}", e))?;

@@ -708,10 +708,18 @@ mod tests {
         let r = decode(include_bytes!("testdata/quad.jpg")).ok().unwrap();
         assert_eq!((r.w, r.h), (32, 32));
         assert_eq!(decode(b"plain text").err().unwrap(), NOT_A_PICTURE);
-        // Its header says more than the budget; the decoder does not look at the checksum.
+        // A header that says more than the budget, under a checksum that says it is whole.
         let mut big = include_bytes!("testdata/2x2.png").to_vec();
         big[16..20].copy_from_slice(&2049u32.to_be_bytes());
         big[20..24].copy_from_slice(&2048u32.to_be_bytes());
+        let mut crc = !0u32;
+        for &b in &big[12..29] {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        big[29..33].copy_from_slice(&(!crc).to_be_bytes());
         assert_eq!(png_dimensions(&big), Ok((2049, 2048)));
         assert_eq!(decode(&big).err().unwrap(), "image too large (2049x2048; over the 3 Mpx budget)");
     }
