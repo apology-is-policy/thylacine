@@ -22,6 +22,40 @@ needed the operator.
 
 
 ---
+## 2026-12-21 23:46Z to 2026-12-22 00:09Z: a guess about a damaged slot, and the evidence that was there all along
+
+**One of round 4's three fixes for Stratum's (ex) was too wide, and the next review round and I met it from two
+sides.** The scan has to know whether a roster that refuses still matters. My fix let a damaged slot say so: a device
+whose newest uberblock carries an old roster, with an unreadable slot near the newest generation, "may" have held a
+commit of it. Round 5 found the price. A device away while the pool added one disk and removed another comes back with
+one such slot, names three devices of which one is gone for good, and every open refuses, read-only ones too, though
+only one device is impaired.
+
+The question had an answer on the disks. A final follows the generation below it by one, and what stands in that slot,
+on any device, says whose the pool was: its own roster's after an ordinary commit, the old one's where the final
+changed the roster. So a roster is named by an uberblock some device still holds at that generation or above, or, where
+no device shows that generation at all, by nobody being able to tell (`9f7e1ee8`). In the replay it lets through the
+same 45 and 12 freed trees past the tolerance as the guess did, and once one commit follows a change it refuses exactly
+what it refused with no such rule. Round 5: 0 P0, 0 P1, 1 P2 (this), 5 P3 (open); the reviewer is reading the new rule.
+
+**First run of round 4's fixes as compiled code: 196 of 197** (GitHub 50929675697, job 157218560981). The one red was
+the test's: it made "another pool's device" with a call that writes no identity record, so the device was nobody's and
+the open settled it, rightly. The new rule has not run yet (50932107677).
+
+**Two controls had gone stale without a red.** `roster_two_plain_buggy` ended clean: since the pick looks one
+generation up it refuses by itself where the control relied on the scan. `roster_two_nopoison_buggy` failed only with
+another rule off, while a comment said it failed with it on; true, once one more slot is damaged. Both start from one
+set of damaged slots now, one switch away from the clean model.
+
+**A throwaway CI script hid its own results.** GitHub runs a step under `bash -e`, so a `grep` that finds nothing, or a
+planted fault turning its test red as intended, ended the job after one line. Tried under `bash -e` with stand-ins now.
+
+**(fa) has a design that does more than it asked for.** A pool at rest, its newest generation a final a quorum holds,
+can lose nothing at the next one, so it may open; an open that writes must claim two generations before it frees
+anything. The replay's control with one claim mounts 100 and 2640 freed trees on two and three disks, with two none.
+Code and tests are on branch `fa` (`f2a05d32`), type-checked and not run.
+
+---
 ## 2026-12-21 23:24Z to 2026-12-21 23:43Z: three places that relied on nobody looking up
 
 **Review round 4 of Stratum's (ex) returned no P0 or P1 and three P2s, all new with the change.** The change makes
