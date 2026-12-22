@@ -22,6 +22,40 @@ needed the operator.
 
 
 ---
+## 2026-12-22 01:06Z to 01:34Z: a rule that let the ones it happened to ask decide
+
+**The reviewer's sixth round of Stratum (ex): no P0, no P1, one P2.** The scan has a rule for a commit's final that no
+quorum is known to have held: whoever the generation under it belonged to may have gone on without it. Where nothing
+shows that generation, I had let "every roster tried" speak against it. The pool's own roster need not be among them. A
+pool of one whose add was cut, all of its own slots damaged: the pair alone was tried, off the added device, and mounted
+the add's freed tree, writable. With one, two or three slots damaged it refused, so it answered best when it could read
+least. The scan now refuses there (WIP 47, 25510984). That needs no new decision: vote 213 says refuse when it could
+matter. It is not new either, every build before did it, and my texts admitted only the remove's form of it.
+Checked: two tests red with the refusal taken out, a new control (`roster_one_below_buggy`), `roster_one` now with any of
+the device's slots damaged, and the suite, 679 green on the Mac. The model runs of the commit before were stopped as
+overtaken; the 20 long ones run again on GitHub (six runners are given, so hours).
+
+**(fa), a pool at rest: the last of its three models said something.** `ubcopies_rest` failed twice. The second time
+the invariant was mine to mend: it asked for the acknowledged claim's own generation, where the open passes over that
+claim to the tree it names. The first was real: an open cut with its claim on one device, that device then gone and the
+one with the damaged slot back, refuses for good, though everything that could stand there names one tree. So the rule is
+one step wider: the generation passed over may also SHOW a claim or a reservation, if of the resting final's own tree.
+The yardstick first, this time: needless refusals 929 -> 20 and 216 -> 90, nothing mounted wrongly, and the same set with
+a single claim in place of two 804 wrong. One part of the rule no history in the yardstick needs, that the tree be the
+same; a test forges that state, and is red without the check. 681 tests green on it, seven planted faults red in 23 s
+(each its own `sync.o` linked beside the archive: no second build tree). The review of (fa) has begun.
+
+**A parser that disagreed.** The Pi's TLA+ tools are newer than the pinned ones and refuse `UNION {...} \ T`, which ours
+reads as `(UNION {...}) \ T`. The other reading would have made the scan ask for ever. Brackets now, and the newer parser
+takes every module of (ex).
+
+**SQLite**: the image baked, and ICU, libpng, libjpeg-turbo, libwebp, freetype and harfbuzz have passed on the
+device again in the same run. SQLite's own leg had not reported when this was written.
+
+Open: (ex)'s long models, `roster_cut_level` and `quorum_ex5` against the per-push limit, then its own full CI; (fa)'s
+review; `quorum_rest` and `roster_rest_three` on the Pi; SQLite's verdict.
+
+---
 ## 2026-12-22 00:38Z to 01:04Z: a control that would not fail, and a red that meant nothing
 
 **SQLite 3.55.0 cross-built for Pouch at the first try**, and its 19 upstream tests are staged beside the other seven
