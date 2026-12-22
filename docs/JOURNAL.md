@@ -23,6 +23,22 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 21:09Z-21:33Z): the new gate reads the whole kernel, and clang judges it over the old shapes
+
+- **Draft 49 is a checker now** (wit38/ck49.py, untracked, 1,035 lines without a self-test; draft 48 had 8,674, about 4,700 of them rows). The kernel tree: 0 errors, about 7 s of CPU for 42 to 45. Not
+  frozen, not reviewed, not installed; leg F of it has not run over the kernel yet.
+- **Four test files changed for it** in the gate branch's worktree, uncommitted, each compiled with the kernel's flags, none run: macros that named a local device pointer are functions (test_pci_irq.c), a function
+  that returned a pointer to volatile returns `void *` (test_phys.c), a cast that took the volatile away is gone (test_kstack.c), the kernel's one `##` is written out (test_9p_client.c). Draft 48's two edits are reverted.
+- **Main's tree was read too**, and corrected a count of mine: "never at file scope" holds on this branch only. Main's test.c has a file-scope pointer to volatile, so the reader reads one in a .c file. What
+  main still shows is those four files and pins that differ.
+- **The old rows found real holes.** Of 4,496 trees 122 fell silent. Most were bans on general C that are gone on purpose; the real ones: a struct with an attribute between `struct` and its tag, a second declarator behind
+  an attribute or a macro's comma, a bound a macro makes under `sizeof`, a macro that hands an included header the device pointer, `ckd_add`. "Classify everything" had one silent answer left: "this makes no pointer".
+- **Then clang became the judge.** 12,656 different old shapes, each compiled with no #ifdef name set and with all; what clang sees is kept once and compared with any version in seconds. One third is compared:
+  6 silent of 4,219. Three were the reader's (a macro at the head of a member chain, `sizeof (T) & p[1]` read as an address, an offset from an array of volatile objects) and are fixed; what is left are two of clang's
+  query's own false counts, one corrected in the query.
+- **Open.** The other two thirds, the same shapes with their lists of pointers split up (2,825: the reader refuses the list, so what they ask was not reached), the sites whose place differs, the self-test (152 rows
+  drafted from C's rules, one still wrong in what it wants), docstring, faults, freeze, round 33.
+
 ## 2026-12-22 (corona, 20:43Z-21:07Z): no kernel macro touches a device pointer, so the gate's reader starts over at 192 lines
 
 - **Draft 48 went further first** (wit38/ck48.py, untracked): keywords the kernel never uses, the comma operator outside a `for`, attributes and macros in odd places are refused, each 0 in the tree.
