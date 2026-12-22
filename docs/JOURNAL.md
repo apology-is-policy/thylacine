@@ -23,6 +23,51 @@ needed the operator.
 
 ---
 
+## 2026-12-22 -- the tests that did not hold, and an area that takes twice the files (main, Stratum)
+
+**Eight planted faults had survived, and each now has a test that fails.** Five
+of them stood for (fg), and its test had stopped meaning anything once a mount
+counted the stores it loads: it passed with (fg) taken out. The new test states
+what the bug broke. Two files freed together must leave room for as many
+creates as two freed with a commit between. Without (fg)'s count that is 0
+creates against 25; with it, 40 either way. That the commits really take the
+last one's frees needed a counter of its own in the pool's statistics
+(`early_filled_nodes`), because taking nodes back early has a second cause.
+
+**A measurement that was wrong because the tree was old.** A probe on the Pi
+said that a remounted pool takes 0 creates where one that stayed mounted takes
+118, which would have undone yesterday's fix. The Pi still had the tree from
+before that fix; a patch that did not apply gave it away. With the current tree
+both take 141.
+
+**The review's third round: 0/0/0/3.** Nothing on the store copies a mount
+holds, which was the question. One finding was a real gap: a step that has no
+room for one record gave up although data blocks freed an epoch ago were still
+waiting for a commit, which shrinks the allocator's own store. It commits once
+more now, only if such blocks wait. The other two were about tests that could
+pass for the wrong reason: one now has a control leg that forces the case.
+
+**A test that ran into its time limit was good news.** In the whole suite (3,516
+of 3,539; 22 known reds) `fs_unlinked_names_give_their_space_back` was cut off
+at 300 s. Alone it takes 94 s against 63 s on main. A metadata area of 4 MiB
+takes 3,733 files where main's takes 1,954, so the test makes twice as many, at
+8.5 ms each and not 11.3. Six tests at once shared the disk they all wait for.
+
+**Seven of the 105 faults on that tree have no test, and cannot have one:** two
+mark an epoch busy that the op's own claim has marked already, one needs an
+allocation to fail, two guard states that nothing reaches, one is hidden by the
+bound's rounding, one by a flag that a window's start clears.
+
+**Also:** read leda's text for I-4 and sent four points (Yap 130). The one that
+matters: a device may opt in to being handed over only if its open file reaches
+nothing but itself. A directory served over 9P would let a confined receiver
+walk out of its own root.
+
+**Open:** the Linux sanitizers on that tree (51027754673); (fb)'s and (ex)'s
+landing CIs (51005571411, 51019252839), nothing red so far; (fa)'s model counts.
+
+---
+
 ## 2026-12-22 -- three dead mutants, and four small fixes on one tree (main, Stratum)
 
 **The dead mutants were four, with one cause.** The run on GitHub that varied
