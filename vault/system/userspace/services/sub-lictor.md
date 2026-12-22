@@ -33,6 +33,7 @@ code:
   - usr/lictor/src/news.rs
   - usr/lictor/src/objects.rs
   - usr/lictor/src/proxy/gpu.rs
+  - usr/lictor/src/proxy/hostmem.rs
   - usr/lictor/src/proxy/input.rs
   - usr/lictor/src/proxy/mod.rs
   - usr/lictor/src/proxy/news.rs
@@ -68,7 +69,7 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
 
@@ -727,6 +728,15 @@ actual peer, pins a weave/GPU-BO and returns kernel-derived scatter segments.
 Pins survive ambiguous device completion and deferred retirement. Context links
 must be gone and device retirement acknowledged before IDs or backing are freed.
 
+A host object (a ring, or a Vulkan device-memory blob) is mapped by Lictor for its
+whole life and by the compositor only while it clears it, through `rings/<id>`
+(`proxy/hostmem.rs`; GPU-DESIGN 6.2.1). `ShareHost3dRing` answers with a share of
+Lictor's own mapping, for the compositor to pass on in the `Rweft` of the client that
+maps the object. `Device::rings` keeps the share beside the mapping. The ring's retire
+disarms it first and then reads the reference count: an unclaimed share holds the
+object as a mapping does, and none may be claimed once the count is read. One object
+may be as large as `limits::CTX_HOSTMEM_MAX`, the compositor's budget for a context.
+
 A retirement (detach or unref of a resource, destroy of a context, detach of a
 context's resource, retire or drop of a host ring) runs only once every chain that
 can reach its object has really retired (GPU-DESIGN 4.5.15, vote 49). Each pending
@@ -815,6 +825,13 @@ asynchronous commands share one monotone fence sequence. Synchronous responses
 must return the requested fence; queue acceptance alone is insufficient for
 trusted takeover. Legacy Virgl callbacks bound the sequence to 32 bits; exhaustion
 fails closed rather than wrapping or using an incompatible high-bit namespace.
+
+One synchronous command asks for no fence: a blob's unmap (`fence::asked`,
+`Controlq::stamp_sync`), and its answer must carry none (`fence::Echo`). QEMU
+suspends an unmap until nothing references the mapping, and it never finishes a
+suspended command that has a fence (GPU-DESIGN 6.2). Fenced, the bring-up probe's
+unmap was not answered, and Lictor did not start on a Venus device. Only
+`warp-host.sh venus` boots one; no scenario on the Mac does.
 
 The synchronous deadline reports its own margin. Each new slowest synchronous
 command past 50 ms is said. A stall is said when it begins, and so is its end:

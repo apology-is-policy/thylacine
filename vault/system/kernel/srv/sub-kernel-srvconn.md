@@ -292,7 +292,7 @@ release.
 | s2c drain | server `POLLOUT` | `srvconn_client_recv` |
 | c2s drain | client `POLLOUT` | `srvconn_server_recv` / `_recv_blocking` |
 | all four | | `srvconn_io_nonblock` |
-| teardown | both `POLLHUP|POLLERR` | `srvconn_teardown` |
+| teardown | both `POLLHUP\|POLLERR` | `srvconn_teardown` |
 
 So a walk is a real edge for some pollers on the list and noise for the
 rest. That is sound ONLY because `sys_poll_for_proc` re-arms and sleeps

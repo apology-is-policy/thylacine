@@ -1063,6 +1063,10 @@ void thread_kthread_retire(void);
 // balanced per-thread (the saved state rides prev's kstack, restored when prev
 // is switched back to). The stale pre-#101 comment ("P2-A does NOT mask IRQs")
 // was written when preemption-via-IRQ did not yet exist.
+//
+// Between switches `next` runs with IRQs on, and a tick that ends its slice queues it
+// like any thread: thread_free refuses it from then on. A test holds it first
+// (test_thread_direct).
 void thread_switch(struct Thread *next);
 
 #ifdef KERNEL_TESTS

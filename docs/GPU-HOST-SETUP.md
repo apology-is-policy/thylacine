@@ -7,6 +7,11 @@
 > Linux host outright. This document is the runbook for standing up that host as
 > a local Parallels VM.
 >
+> **The VM described here was removed on purpose (recorded 2026-12-21).** The GL
+> and Venus host is thyla-pi (`docs/agent/THYLA-PI.md`). This runbook stays for
+> whoever stands up a VM host again; `WARP_HOST=<alias> WARP_ACCEL=tcg
+> tools/warp-host.sh` then drives it. The rest is as it was written.
+>
 > **STATUS: EXECUTED AND VERIFIED, 2026-08-07.** The host exists
 > (`Thylacine-Debian`, Debian 13 trixie ARM64, QEMU 10.0.11) and
 > `tools/gl-host-probe.sh` returns **PASS at rung 6** — QEMU realises

@@ -74,6 +74,14 @@ PATH: not a directory" (an attach root is a directory), and the kernel's flat
 -1 still reads "mount: cannot mount at PATH".
 
 
+**`mount` of a 9P-mode service (2026-12-21).** The kernel attaches such a service at
+the open (`/srv/tapestry`, `/srv/mac`), so the open answers with the tree's root and a
+second attach was refused: the shell said "cannot attach" for a service `newns` mounts
+with one call. `bi_mount` now asks what the open gave. A directory is a root, mounted as
+it is, and an aname is refused for it; a socket is a byte-mode connection, attached as
+before. A name that is itself a directory is refused before the open, so an ordinary
+directory is never taken for a root.
+
 **`bind` (B-3e, 2026-10-18).** `bind [-b|-a] [-c] new old` grafts `new`, a name
 that already resolves in the shell's namespace, over `old`: one `t_open` of `new`
 with `T_OPATH`, then `t_mount` with Plan 9's flags. It was pulled forward because

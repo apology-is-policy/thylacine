@@ -387,7 +387,7 @@ const WARP_CTX_BACKING_MAX: u64 = 64 * 1024 * 1024;
 /// window: a real game's working set (vkQuake: ~35 MB fixed + 32 MiB
 /// texture heaps) with a second client's swapchain still admissible
 /// beside it.
-const WARP_CTX_HOSTMEM_MAX: u64 = 192 * 1024 * 1024;
+const WARP_CTX_HOSTMEM_MAX: u64 = lictor::limits::CTX_HOSTMEM_MAX;
 
 /// V-3b-2 (WARP-V3-DESIGN 0.12): the byte cap on one venus SUBMIT_CMD stream
 /// (I-32). The venus ring-bootstrap commands are ~124 bytes; this bounds a
@@ -2582,10 +2582,13 @@ struct WarpRing {
     res_id: u32,
     ridx: u8,
     dma_fd: i64,
+    /// 0 for a HOST3D ring: the broker maps it, and the compositor only while it
+    /// clears it.
     va: u64,
     size: u64,
     /// The lazy Tweft mint (the weft_ensure precedent); disarmed at teardown
     /// BEFORE any backing free (I-7 #847: a client's live mapping survives).
+    /// A HOST3D ring's is the broker's, which disarms it at the retire.
     share_id: Option<u64>,
     /// Host shadow of the drained-to index (mirrors the blob's tail word).
     tail: u64,
@@ -2610,11 +2613,11 @@ struct WarpRing {
     noscan: bool,
     /// V-3b-1c-2 (Model B): the persistent-engine HOST3D ring backing, if this
     /// is a host3d-flavored ring; `None` = the V-3a guest-blob ring. Non-Copy
-    /// single-use token -- `wring_teardown` MOVES it into `drop_host3d_ring`,
-    /// which does the ENTIRE teardown (detach -> unmap -> unref -> reclaim the
-    /// hostmem offset), so the guest-blob res_unref / dma_fd path must be
-    /// skipped for it; the type system forbids a second drop.
-    host3d: Option<crate::gpu::HostRing>,
+    /// single-use token -- `wring_teardown` MOVES it into `retire_host3d_ring`,
+    /// which has the broker do the ENTIRE teardown (unshare -> detach -> unmap ->
+    /// unref -> reclaim the hostmem offset), so the guest-blob res_unref / dma_fd
+    /// path must be skipped for it; the type system forbids a second retire.
+    host3d: Option<crate::gpu::HostObject>,
 }
 
 /// V-3b-3c-2 (Model B): a HOST_VISIBLE VkDeviceMemory allocation -- a lean
@@ -2631,12 +2634,12 @@ struct WarpRing {
 /// which imposes a client-ordering contract -- see `wmem_mint` (audit F4).
 struct WarpMem {
     pub_id: u32,
-    /// The persistent-engine hostmem backing (res_id / va / size / cache live
-    /// inside the HostRing).
-    host3d: crate::gpu::HostRing,
-    /// The lazy Tweft mint (the weft_ensure precedent); disarmed at teardown
-    /// BEFORE the backing reclaim (I-7 #847: a client's live map survives via
-    /// the retire_host3d_ring park).
+    /// The persistent-engine hostmem backing: the broker's mapping, named here
+    /// by its resource id and size.
+    host3d: crate::gpu::HostObject,
+    /// The lazy Tweft mint (the weft_ensure precedent); the broker's, which
+    /// disarms it at the retire BEFORE the backing reclaim (I-7 #847: a client's
+    /// live map survives via the park there).
     share_id: Option<u64>,
 }
 
@@ -13250,17 +13253,21 @@ impl Comp {
     }
 
     fn wring_mut(&mut self, ring_pub: u32, conn: u64) -> Option<&mut WarpRing> {
-        for c in self.warp_ctxs.iter_mut().flatten() {
-            if c.owner_conn != conn || c.retiring {
-                continue;
-            }
-            for r in c.ring_slots.iter_mut().flatten() {
-                if r.pub_id == ring_pub && !r.retiring {
-                    return Some(r);
-                }
-            }
-        }
-        None
+        Self::ring_among(&mut self.warp_ctxs, ring_pub, conn)
+    }
+
+    /// `wring_mut` over the table alone, so its caller can ask the broker with
+    /// the ring in hand.
+    fn ring_among(
+        ctxs: &mut [Option<WarpCtx>],
+        ring_pub: u32,
+        conn: u64,
+    ) -> Option<&mut WarpRing> {
+        ctxs.iter_mut()
+            .flatten()
+            .filter(|c| c.owner_conn == conn && !c.retiring)
+            .flat_map(|c| c.ring_slots.iter_mut().flatten())
+            .find(|r| r.pub_id == ring_pub && !r.retiring)
     }
 
     /// V-3b-3c (F1 full fix): retire ONE ring the caller owns and FREE its ctx
@@ -13306,29 +13313,35 @@ impl Comp {
     /// The ring Tweft mint (the weft_ensure precedent): share once, echo the
     /// stored id thereafter. Lazy, exactly like `wbo_weft_ensure`.
     fn wring_weft_ensure(&mut self, ring_pub: u32, conn: u64) -> Option<(u64, u32)> {
-        let (va, size, have) = {
-            let r = self.wring_mut(ring_pub, conn)?;
-            // A guest-blob ring shares its DMA backing (dma_fd >= 0). A Model B
-            // HOST3D ring has dma_fd == -1 but a live `host3d` token, and its
-            // (va, size) name the hostmem burrow -- t_weft_share routes that to
-            // WEFT_BIND_HOSTMEM (weft.c, F1 arm), delivering the ring to the
-            // client at the host-dictated cache. A ring with neither is
-            // unshareable (nothing minted).
-            if r.dma_fd < 0 && r.host3d.is_none() {
-                return None;
+        let r = Self::ring_among(&mut self.warp_ctxs, ring_pub, conn)?;
+        if let Some(id) = r.share_id {
+            return Some((id, r.size as u32));
+        }
+        // A guest-blob ring shares its DMA backing (dma_fd >= 0). A Model B
+        // HOST3D ring's mapping is the broker's, and so is its share, which the
+        // claim routes to WEFT_BIND_HOSTMEM (weft.c, F1 arm), delivering the
+        // ring to the client at the host-dictated cache. A ring with neither is
+        // unshareable (nothing minted).
+        let id = match &r.host3d {
+            Some(object) => match self.gpu.share_host3d_ring(object) {
+                Ok(id) => id,
+                Err(e) => {
+                    say!("tapestryd: warp ring res {} not shared by the broker ({:?})", object.res_id, e);
+                    return None;
+                }
+            },
+            None if r.dma_fd < 0 => return None,
+            None => {
+                let id = unsafe { t_weft_share(r.va, r.size) };
+                if id <= 0 {
+                    say!("tapestryd: warp ring t_weft_share failed {}", id);
+                    return None;
+                }
+                id as u64
             }
-            (r.va, r.size, r.share_id)
         };
-        if let Some(id) = have {
-            return Some((id, size as u32));
-        }
-        let id = unsafe { t_weft_share(va, size) };
-        if id <= 0 {
-            say!("tapestryd: warp ring t_weft_share failed {}", id);
-            return None;
-        }
-        self.wring_mut(ring_pub, conn).unwrap().share_id = Some(id as u64);
-        Some((id as u64, size as u32))
+        r.share_id = Some(id);
+        Some((id, r.size as u32))
     }
 
     /// The `ring/new` write verb: `"<bytes> <ring_idx>"` (the V-3a guest-blob
@@ -13381,7 +13394,7 @@ impl Comp {
     /// budget-checked by `wring_mint`). Lazily creates the ctx's venus
     /// device-ctx, mints the hostmem-backed ring through the persistent engine
     /// (`mint_host3d_ring`), and installs it with `host3d: Some` so teardown
-    /// routes through `drop_host3d_ring`. A venus-ctx or engine failure fails
+    /// routes through `retire_host3d_ring`. A venus-ctx or engine failure fails
     /// the mint clean -- nothing is installed and the engine unwinds its own
     /// partial state, so no offset / resource leaks.
     fn wring_install_host3d(
@@ -13410,21 +13423,12 @@ impl Comp {
             self.warp_ring_seq = 1;
         }
         let pub_id = self.warp_ring_seq;
-        let (hva, hsize, hres) = (hr.va, hr.size, hr.res_id);
         // V-3b-1c-2 F2: the hostmem free-list reclaims a retired ring's offset
-        // and hands it back VERBATIM (drop_host3d_ring reclaims but does not
-        // scrub), so a fresh ring can carry a prior client's leftover command
-        // stream. Zero it before install -- tapestryd holds the RW mapping --
-        // so the client that maps it (1c-2b) sees a defined, disclosure-free
-        // ring, the way the guest-blob path gets from kernel-zeroed DMA pages.
-        // One memset, not a per-word SeqCst loop (audit V-3b-3c-2a F3): the
-        // codebase's disclosure-zero method (alloc_weave et al., which zero
-        // client-mappable weave memory the same way). Not elided -- the backing
-        // escaped through burrow_from_hostmem, so the compiler cannot prove it
-        // dead; per-word SeqCst bought nothing the path needs (the install below,
-        // and the client's LATER Tweft syscall, are the barrier to client
-        // visibility) while its cost scaled with the size.
-        unsafe { core::ptr::write_bytes(hva as *mut u8, 0, hsize as usize) };
+        // and hands it back VERBATIM, so a fresh ring could carry a prior
+        // client's leftover command stream. The mint cleared it, so the client
+        // that maps it (1c-2b) sees a defined, disclosure-free ring, the way the
+        // guest-blob path gets from kernel-zeroed DMA pages.
+        let (hsize, hres) = (hr.size, hr.res_id);
         match self.wctx_mut(ctx_pub, conn) {
             Some(c) => {
                 c.ring_slots[ridx as usize] = Some(WarpRing {
@@ -13432,7 +13436,7 @@ impl Comp {
                     res_id: hres,
                     ridx: ridx as u8,
                     dma_fd: -1,
-                    va: hva,
+                    va: 0,
                     size: hsize,
                     share_id: None,
                     tail: 0,
@@ -13448,7 +13452,7 @@ impl Comp {
             None => {
                 // Single-threaded -> unreachable; unwind the engine's ring
                 // rather than strand a hostmem offset + host resource.
-                self.gpu.drop_host3d_ring(hr);
+                self.gpu.retire_host3d_ring(hr);
                 Err(p9::E_NOENT)
             }
         }
@@ -13803,23 +13807,23 @@ impl Comp {
     /// below: retire_host3d_ring PARKS (never frees) while any client still
     /// references the ring.
     fn wring_teardown(gpu: &mut Gpu, win: &mut VaWindow, r: &mut WarpRing) {
-        if let Some(id) = r.share_id.take() {
-            let _ = unsafe { t_weft_unshare(id) };
-        }
         // Model B (V-3b-1c-2b F2): a HOST3D ring's backing is a hostmem burrow
         // whose HOST bytes (the QEMU subregion) live OUTSIDE the kernel #847
-        // count. The share was disarmed above (I-7 #847), so no NEW client can
-        // claim -- retire_host3d_ring then reads the TOTAL ref count (handle +
+        // count. The broker, which gave the share, disarms it first (I-7 #847),
+        // so no NEW client can claim; it then reads the TOTAL ref count (handle +
         // mapping, via SYS_HOSTMEM_REFCOUNT) and reclaims the offset only if no
-        // client still references the ring (count == 1 = our own map: no client
+        // client still references the ring (count == 1 = its own map: no client
         // map AND no claimed-but-unmapped pin), else PARKS the ring for the
-        // reaper. Reclaiming unconditionally
-        // here would re-hand the offset under a client's live PTEs (a cross-
-        // client alias). Take the token BY VALUE (non-Copy -> a double drop is a
-        // compile error) and RETURN so the guest-blob path below cannot touch it.
+        // reaper. Reclaiming unconditionally there would re-hand the offset under
+        // a client's live PTEs (a cross-client alias). Take the token BY VALUE
+        // (non-Copy -> a double retire is a compile error) and RETURN so the
+        // guest-blob path below cannot touch it.
         if let Some(hr) = r.host3d.take() {
             gpu.retire_host3d_ring(hr);
             return;
+        }
+        if let Some(id) = r.share_id.take() {
+            let _ = unsafe { t_weft_unshare(id) };
         }
         if r.res_id != 0 {
             let _ = gpu.resource_unref(r.res_id);
@@ -13856,39 +13860,38 @@ impl Comp {
         None
     }
 
-    fn wmem_mut(&mut self, mem_pub: u32, conn: u64) -> Option<&mut WarpMem> {
-        for c in self.warp_ctxs.iter_mut().flatten() {
-            if c.owner_conn != conn || c.retiring {
-                continue;
-            }
-            for m in c.mems.iter_mut().flatten() {
-                if m.pub_id == mem_pub {
-                    return Some(m);
-                }
-            }
-        }
-        None
+    /// The same over the table alone, to change: its caller asks the broker with
+    /// the blob in hand.
+    fn mem_among(
+        ctxs: &mut [Option<WarpCtx>],
+        mem_pub: u32,
+        conn: u64,
+    ) -> Option<&mut WarpMem> {
+        ctxs.iter_mut()
+            .flatten()
+            .filter(|c| c.owner_conn == conn && !c.retiring)
+            .flat_map(|c| c.mems.iter_mut().flatten())
+            .find(|m| m.pub_id == mem_pub)
     }
 
     /// The mem Tweft mint (the weft_ensure precedent): share once, echo the
     /// stored id thereafter. A device-memory blob is ALWAYS hostmem-backed, so
-    /// t_weft_share routes it to WEFT_BIND_HOSTMEM (weft.c F1 arm), delivering
-    /// it to the client at the host-dictated cache.
+    /// the share is the broker's, and the claim routes it to WEFT_BIND_HOSTMEM
+    /// (weft.c F1 arm), delivering it to the client at the host-dictated cache.
     fn wmem_weft_ensure(&mut self, mem_pub: u32, conn: u64) -> Option<(u64, u32)> {
-        let (va, size, have) = {
-            let m = self.wmem_mut(mem_pub, conn)?;
-            (m.host3d.va, m.host3d.size, m.share_id)
+        let m = Self::mem_among(&mut self.warp_ctxs, mem_pub, conn)?;
+        let id = match m.share_id {
+            Some(id) => id,
+            None => match self.gpu.share_host3d_ring(&m.host3d) {
+                Ok(id) => id,
+                Err(e) => {
+                    say!("tapestryd: warp mem res {} not shared by the broker ({:?})", m.host3d.res_id, e);
+                    return None;
+                }
+            },
         };
-        if let Some(id) = have {
-            return Some((id, size as u32));
-        }
-        let id = unsafe { t_weft_share(va, size) };
-        if id <= 0 {
-            say!("tapestryd: warp mem t_weft_share failed {}", id);
-            return None;
-        }
-        self.wmem_mut(mem_pub, conn).unwrap().share_id = Some(id as u64);
-        Some((id as u64, size as u32))
+        m.share_id = Some(id);
+        Some((id, m.host3d.size as u32))
     }
 
     /// The `mem/new` write verb: `"<bytes> <handle> <mem_id>"`. One-step mint
@@ -13981,21 +13984,11 @@ impl Comp {
             Err(_) => return Err(E_IO),
         };
         // Disclosure floor (the alloc_weave rule): the hostmem free-list hands a
-        // reclaimed offset back VERBATIM, so a fresh blob can carry a prior
-        // client's bytes. Zero it -- tapestryd holds the RW map -- before the
-        // client can map it. ONE memset, not a per-word SeqCst loop (audit
-        // V-3b-3c-2a F3): at up to WARP_CTX_HOSTMEM_MAX (192 MiB) the loop's ~25M
-        // barriered stores on the single serve thread were a client-repeatable
-        // latency lever. write_bytes is the codebase's disclosure-zero method
-        // (alloc_weave, which zeroes client-mappable memory identically) and is
-        // not elided -- the backing escaped through burrow_from_hostmem, so the
-        // compiler cannot prove it dead. The install below + the client's LATER
-        // Tweft syscall are the barrier to visibility, so no per-word ordering is
-        // needed. NOTE (audit F4): this zeroing bakes a client-ordering contract
-        // -- see wmem_mint's doc: mint at vkAllocateMemory time, before any device
-        // use of mem_id, or the mint zeroes GPU-written results.
-        let (hva, hsize) = (hr.va, hr.size);
-        unsafe { core::ptr::write_bytes(hva as *mut u8, 0, hsize as usize) };
+        // reclaimed offset back VERBATIM, so a fresh blob could carry a prior
+        // client's bytes; the mint cleared it. That clearing bakes a client-
+        // ordering contract (audit F4) -- see this function's doc: mint at
+        // vkAllocateMemory time, before any device use of mem_id, or it clears
+        // GPU-written results.
         self.warp_mem_seq = self.warp_mem_seq.wrapping_add(1);
         if self.warp_mem_seq == 0 {
             self.warp_mem_seq = 1;
@@ -14012,7 +14005,7 @@ impl Comp {
             None => {
                 // Single-threaded -> unreachable; unwind the engine's blob
                 // rather than strand a hostmem offset + host resource.
-                self.gpu.drop_host3d_ring(hr);
+                self.gpu.retire_host3d_ring(hr);
                 return Err(p9::E_NOENT);
             }
         }
@@ -14057,19 +14050,13 @@ impl Comp {
         Ok(())
     }
 
-    /// Tear down one device-memory blob: disarm the weft share BEFORE the
+    /// Tear down one device-memory blob: the broker disarms its share BEFORE the
     /// backing reclaim (I-7 #847: a live client map survives via the retire
-    /// park), then retire the hostmem backing (reap-if-safe-else-park). Consumes
-    /// the WarpMem by value -- the non-Copy HostRing moves into
-    /// retire_host3d_ring exactly once (a double-drop is a compile error).
+    /// park), then retires the hostmem backing (reap-if-safe-else-park). Consumes
+    /// the WarpMem by value -- the non-Copy HostObject moves into
+    /// retire_host3d_ring exactly once (a double retire is a compile error).
     fn wmem_teardown(gpu: &mut Gpu, m: WarpMem) {
-        let WarpMem {
-            host3d, share_id, ..
-        } = m;
-        if let Some(id) = share_id {
-            let _ = unsafe { t_weft_unshare(id) };
-        }
-        gpu.retire_host3d_ring(host3d);
+        gpu.retire_host3d_ring(m.host3d);
     }
 
     // === W-3c: the PRESENTABLE (ctx/<id>/img/<handle>) ========================
@@ -15169,7 +15156,7 @@ impl Comp {
     /// path end to end: mint a warp ctx, mint a HOST3D ring under it (lazily
     /// creating the venus device-ctx via `wctx_venus_ensure` + the persistent
     /// engine), round-trip a sentinel at the mapped ring VA, then finish the
-    /// ctx -- exercising `wring_teardown`'s host3d arm (`drop_host3d_ring`) and
+    /// ctx -- exercising `wring_teardown`'s host3d arm (`retire_host3d_ring`) and
     /// the venus-ctx destroy. A 2D / no-blob / no-venus device skips cleanly.
     /// (The 1c-1 `hostmem_ring_probe` already proves PHYSICAL host-backing at
     /// the gpu level; this line asserts the server wiring, not host distinctness.)
@@ -15201,49 +15188,79 @@ impl Comp {
             );
             return;
         }
-        let (va, venus) = {
-            let c = self.wctx(ctx_pub, SELFTEST_CONN).unwrap();
-            let r = c.ring_slots[0].as_ref().unwrap();
-            (r.va, c.venus_ctx.unwrap_or(0))
-        };
+        let venus = self
+            .wctx(ctx_pub, SELFTEST_CONN)
+            .and_then(|c| c.venus_ctx)
+            .unwrap_or(0);
         // Round-trip a sentinel PAST the ring control header, at the host-
         // dictated cache the engine mapped (CACHED on KVM): the guest-visible
-        // proof the hostmem-backed ring is mapped + writable. Read BEFORE the
-        // finish -- drop_host3d_ring detaches this VA.
+        // proof the hostmem-backed ring is mapped + writable. Written through one
+        // mapping and read through the next, so the word is the ring's and the
+        // first mapping's end took nothing with it.
         const SENT_OFF: u64 = 0x800;
-        let sentinel: u64 = 0x5657_3348_0000_0000 ^ va;
-        ring_store(va, SENT_OFF, sentinel);
-        let got = ring_load(va, SENT_OFF);
+        const SENTINEL: u64 = 0x5657_3348_5EED_0001;
+        let _ = self.selftest_ring_map(ctx_pub, SELFTEST_CONN, |m| {
+            ring_store(m.va(), SENT_OFF, SENTINEL)
+        });
         // V-3b-1c-2b F2: exercise SYS_HOSTMEM_REFCOUNT on this ring's backing.
-        // No client has claimed it (the self-test shares nothing), so the ONLY
-        // reference is tapestryd's own map (the ring burrow is {handle:0,
-        // mapping:1}) -> the total ref count MUST read exactly 1. That is the
-        // reap-if-safe precondition retire_host3d_ring checks below, so the
-        // wctx_finish that follows takes the immediate-reclaim arm (count==1),
-        // not the park arm -- the tapestryd-side witness of the syscall + the
-        // common teardown path. The claim + park + cross-client legs need a real
-        // client Proc and live in the warp-prove ring-host3d cross-Proc gate.
-        let refs = unsafe { t_hostmem_refcount(va, PAGE) };
+        // Nothing is shared yet, so while it is mapped here the references are
+        // three: the broker's mapping, this one, and the pin this one's file
+        // holds. A fourth is a mapping that outlived its file, and the retire
+        // below would park the ring for good. The claim
+        // + park + cross-client legs need a real client Proc and live in the
+        // warp-prove ring-host3d cross-Proc gate.
+        let (got, refs) = self
+            .selftest_ring_map(ctx_pub, SELFTEST_CONN, |m| {
+                (ring_load(m.va(), SENT_OFF), unsafe {
+                    t_hostmem_refcount(m.va(), m.size())
+                })
+            })
+            .unwrap_or((0, 0));
+        // Shared as for a client that never comes: the share holds the ring, so
+        // the finish frees it only if the broker disarms the share first.
+        let shared = self
+            .wctx(ctx_pub, SELFTEST_CONN)
+            .and_then(|c| c.ring_slots[0].as_ref())
+            .map(|r| r.pub_id)
+            .is_some_and(|ring| self.wring_weft_ensure(ring, SELFTEST_CONN).is_some());
+        let parked = self.gpu.hostmem_park_count();
         self.wctx_finish(slot, false);
         // F4: "teardown OK" must be OBSERVED, not assumed. wctx_finish poisons
-        // the slot iff a venus-ctx or dev-ctx CTX_DESTROY was refused (the
-        // teardown's only failure signal on a clean finish), so a poisoned slot
-        // means the teardown leg did NOT complete -- the gate must not read "OK".
-        let teardown_ok = !self.warp_ctx_slot_poisoned[slot];
-        if got == sentinel && refs == 1 && teardown_ok {
+        // the slot iff a venus-ctx or dev-ctx CTX_DESTROY was refused, so a
+        // poisoned slot means the teardown leg did NOT complete; and the broker
+        // parks a ring something still holds, so a park means this side kept a
+        // mapping or the broker its share.
+        let parked = self.gpu.hostmem_park_count().wrapping_sub(parked);
+        let teardown_ok = !self.warp_ctx_slot_poisoned[slot] && parked == 0;
+        if got == SENTINEL && refs == 3 && shared && teardown_ok {
             say!(
-                "tapestryd: warp host3d-ring venus-ctx={} MAPPED+ROUNDTRIP refcount=1 teardown OK",
+                "tapestryd: warp host3d-ring venus-ctx={} MAPPED+ROUNDTRIP refcount=3 teardown OK",
                 venus
             );
         } else {
             say!(
-                "tapestryd: warp host3d-ring FAIL (sentinel wrote {:#x} read {:#x} refcount={} teardown_ok={})",
-                sentinel,
+                "tapestryd: warp host3d-ring FAIL (sentinel wrote {:#x} read {:#x} refcount={} shared={} parked={} teardown_ok={})",
+                SENTINEL,
                 got,
                 refs,
+                shared,
+                parked,
                 teardown_ok
             );
         }
+    }
+
+    /// `look` over ring 0 of a self-test's context, mapped for that long.
+    fn selftest_ring_map<T>(
+        &mut self,
+        ctx_pub: u32,
+        conn: u64,
+        look: impl FnOnce(&crate::gpu::HostMap) -> T,
+    ) -> Option<T> {
+        let ring_pub = self.wctx(ctx_pub, conn)?.ring_slots[0].as_ref()?.pub_id;
+        let ring = Self::ring_among(&mut self.warp_ctxs, ring_pub, conn)?;
+        let map = self.gpu.map_host3d_ring(ring.host3d.as_ref()?).ok()?;
+        Some(look(&map))
     }
 
     /// V-3b-3c (F1 full-fix regression): prove a host3d ring's ridx is
@@ -15303,8 +15320,8 @@ impl Comp {
 
     /// V-3b-3c-2: witness the device-memory (mem/<handle>) lifecycle -- mint a
     /// blob at handle 0 (blob_id 0, so no VkDeviceMemory binds, like the ring
-    /// self-test), write+read a sentinel through tapestryd's own RW map (proving
-    /// the hostmem BAR backing is live + writable, not merely bookkept), destroy
+    /// self-test), write a sentinel through one mapping and read it through the
+    /// next (the hostmem BAR backing is live + writable, not merely bookkept), destroy
     /// it, assert the slot freed, and re-mint at handle 0 (the "guest handle free
     /// <=> server slot free" property, the ridx-reuse analog). Gate-wired
     /// (boot-probe + venus gate + test-venus-verdict, #245) -- a witness no gate
@@ -15327,22 +15344,27 @@ impl Comp {
             self.wctx_finish(slot, false);
             return; // non-venus device -- warp_host3d_selftest reported it
         }
-        // Sentinel round-trip through tapestryd's own RW map of the hostmem
-        // backing (zeroed at mint): proves it is mapped + writable, so a pass is
-        // a real backing, not bookkeeping-only.
-        const SENTINEL: u64 = 0x00C0_FFEE_5EED_5EED;
-        let va = self
-            .wctx(ctx_pub, SELFTEST_CONN)
-            .and_then(|c| c.mems[0].as_ref())
-            .map_or(0, |m| m.host3d.va);
-        let sentinel_ok = va != 0 && {
-            ring_store(va, 0, SENTINEL);
-            ring_load(va, 0) == SENTINEL
-        };
         let mem_pub = self
             .wctx(ctx_pub, SELFTEST_CONN)
             .and_then(|c| c.mems[0].as_ref())
             .map_or(0, |m| m.pub_id);
+        // Sentinel round-trip through two mappings of the hostmem backing (the
+        // first finds it zeroed by the mint): proves it is mapped + writable, so
+        // a pass is a real backing, not bookkeeping-only.
+        const SENTINEL: u64 = 0x00C0_FFEE_5EED_5EED;
+        let sentinel_ok = Self::mem_among(&mut self.warp_ctxs, mem_pub, SELFTEST_CONN)
+            .is_some_and(|m| {
+                let wrote = self.gpu.map_host3d_ring(&m.host3d).is_ok_and(|map| {
+                    let zeroed = ring_load(map.va(), 0) == 0;
+                    ring_store(map.va(), 0, SENTINEL);
+                    zeroed
+                });
+                wrote
+                    && self
+                        .gpu
+                        .map_host3d_ring(&m.host3d)
+                        .is_ok_and(|map| ring_load(map.va(), 0) == SENTINEL)
+            });
         let destroyed = self.wmem_destroy(mem_pub, SELFTEST_CONN).is_ok();
         let slot_freed = self
             .wctx(ctx_pub, SELFTEST_CONN)
@@ -15350,13 +15372,18 @@ impl Comp {
         // The load-bearing assertion: handle 0 re-mints now that the slot is
         // free (E_INVAL "already minted" here would be the divergence).
         let remint_ok = self.wmem_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, 0).is_ok();
+        // Device memory is minted as a ring is and is no ring: its bound is the
+        // context's budget, at the broker too.
+        let past_a_ring = self
+            .wmem_mint(ctx_pub, SELFTEST_CONN, 4 * WARP_RING_MAX, 1, 0)
+            .is_ok();
         self.wctx_finish(slot, false);
-        if sentinel_ok && destroyed && slot_freed && remint_ok {
+        if sentinel_ok && destroyed && slot_freed && remint_ok && past_a_ring {
             say!("tapestryd: warp mem-recreate handle-reuse OK (alloc -> sentinel -> destroy -> re-alloc handle 0)");
         } else {
             say!(
-                "tapestryd: warp mem-recreate FAIL (sentinel={} destroyed={} slot_freed={} remint_ok={})",
-                sentinel_ok, destroyed, slot_freed, remint_ok
+                "tapestryd: warp mem-recreate FAIL (sentinel={} destroyed={} slot_freed={} remint_ok={} past_a_ring={})",
+                sentinel_ok, destroyed, slot_freed, remint_ok, past_a_ring
             );
         }
     }

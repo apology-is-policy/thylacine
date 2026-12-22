@@ -30,9 +30,9 @@
 # compositor left (it shows one from its first frame), its retire and its
 # admission of the new peer, the console's re-attach and the SDL program's, in any order; the SDL
 # program ending in PASS. /dev/tapestry is each login's own mount (section 10
-# item 7), so in the shell that was running its ctl stays dead while `halcyon
-# layout save`, which opens /srv/tapestry itself, works; and a new login's ctl
-# answers. Before the sever, a restore tool's empty panes close when it exits,
+# item 7), so in the shell that was running its ctl stays dead until that shell
+# mounts /srv/tapestry there itself, while `halcyon layout save`, which opens
+# /srv/tapestry, works; and a new login's ctl answers. Before the sever, a restore tool's empty panes close when it exits,
 # though the login's mount still holds a connection of the same user.
 #
 # A stranger knocks at Lictor's door all the while: caps-probe, an ordinary program of
@@ -208,6 +208,14 @@ expect {
     -re {EXTINCTION:} { lc_extinction_fail "kernel extinction after the compositor stopped" }
     timeout { lc_fail "the ctl read after the exit never returned (30s)" }
     eof { lc_fail "unexpected EOF after the compositor stopped" }
+}
+lc_send "mount /srv/tapestry /dev/tapestry; cat /dev/tapestry/ctl; echo ctl-again"
+lc_within 30 {
+    -re {display [0-9]+ [0-9]+[^\n]*\n(.|\n)*\nctl-again} { lc_step "that shell mounts the new compositor itself" }
+    -re {\nctl-again} { lc_fail "the shell's own mount of /srv/tapestry does not answer" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the shell's own mount" }
+    timeout { lc_fail "the shell's own mount never returned (30s)" }
+    eof { lc_fail "unexpected EOF at the shell's own mount" }
 }
 lc_send "halcyon layout save sever-b && echo save-b-ok; echo save-b-done"
 lc_within 30 {

@@ -3,6 +3,8 @@
 use alloc::vec::Vec;
 use crate::wire::{Wire, Reader, Malformed};
 use libdriver::Error;
+/// The broker's own mapping of a host allocation, and where it lies in the
+/// device's host-visible region.
 pub struct HostRing {
     pub res_id: u32,
     pub offset: u64,
@@ -336,6 +338,9 @@ pub enum Request {
     UnmapBlob { resource_id: u32 },
     MintHost3dRing { res_id: u32, ctx_id: u32, len: u32, blob_id: u64 },
     RetireHost3dRing { resource_id: u32 },
+    /// A share of a host object, for the one program its Rweft goes to. The
+    /// broker keeps the only lasting mapping, so the share is its own to give.
+    ShareHost3dRing { resource_id: u32 },
     HostmemParkCount,
     HostmemReapCount,
     DropHost3dRing { resource_id: u32 },
@@ -1168,6 +1173,7 @@ impl Wire for Request {
             Self::UnmapBlob { resource_id } => { 17u16.put(out); resource_id.put(out); },
             Self::MintHost3dRing { res_id, ctx_id, len, blob_id } => { 18u16.put(out); res_id.put(out); ctx_id.put(out); len.put(out); blob_id.put(out); },
             Self::RetireHost3dRing { resource_id } => { 19u16.put(out); resource_id.put(out); },
+            Self::ShareHost3dRing { resource_id } => { 75u16.put(out); resource_id.put(out); },
             Self::HostmemParkCount => { 20u16.put(out); },
             Self::HostmemReapCount => { 21u16.put(out); },
             Self::DropHost3dRing { resource_id } => { 22u16.put(out); resource_id.put(out); },
@@ -1246,6 +1252,7 @@ impl Wire for Request {
             17 => Self::UnmapBlob { resource_id: <u32>::get(r)? },
             18 => Self::MintHost3dRing { res_id: <u32>::get(r)?, ctx_id: <u32>::get(r)?, len: <u32>::get(r)?, blob_id: <u64>::get(r)? },
             19 => Self::RetireHost3dRing { resource_id: <u32>::get(r)? },
+            75 => Self::ShareHost3dRing { resource_id: <u32>::get(r)? },
             20 => Self::HostmemParkCount,
             21 => Self::HostmemReapCount,
             22 => Self::DropHost3dRing { resource_id: <u32>::get(r)? },
@@ -1373,8 +1380,8 @@ impl From<&crate::backend::gpu::Gpu> for Stats {
             restores_blank: g.restores_blank }
     }
 }
-/// A host allocation's description. The mapping arrives through authenticated
-/// 9P Rweft on its ring fid, never as a device-private address in a ctl reply.
+/// A host allocation's description. A mapping arrives through Rweft, on the
+/// broker's ring fid or on a client's own, never as an address in a ctl reply.
 pub struct RingInfo { pub res_id: u32, pub size: u64, pub cache: u64 }
 record!(RingInfo { res_id: u32, size: u64, cache: u64 });
 
@@ -1393,7 +1400,7 @@ mod admission_tests {
             Request::Flush { resource_id: 1, x: 0, y: 0, w: 1, h: 1 }, Request::EngineDead,
             Request::TestArmLatch, Request::TestArmChained, Request::TestArmRestore, Request::TestStallShot,
             Request::TestOwedDefer { ctx_id: 1, on: true }, Request::TestOwedStall { resource_id: 1 },
-            Request::FreesOwed]
+            Request::FreesOwed, Request::ShareHost3dRing { resource_id: 1 }]
     }
     fn seat() -> Vec<Request> {
         vec![Request::InputInfo { index: 0 }, Request::InputDrain { index: 0 }, Request::SeatState,

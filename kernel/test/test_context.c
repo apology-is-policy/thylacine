@@ -20,14 +20,21 @@
 
 #include "test.h"
 
+#include "../../arch/arm64/timer.h"
+
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>
+#include <thylacine/smp.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
 static volatile u32   g_test_state;
 static struct Thread *g_test_main;
 
+// Held on arrival, not by its creator: context.switch_irq_safe needs a tick inside the
+// switch to be free to preempt.
 static void test_thread_entry(void) {
+    test_thread_direct(current_thread());
     g_test_state++;
     thread_switch(g_test_main);
     // Unreachable in the test — boot kthread doesn't switch back to us.
@@ -155,4 +162,34 @@ void test_context_switch_irq_safe(void) {
         "main thread state must be RUNNING after resume");
     TEST_ASSERT(t_waits,
         "second thread must be RUNNABLE after switching back");
+}
+
+// A thread entered by thread_switch that outstays its slice. The tick that ends the
+// slice asks for a preemption, and only the hold turns it down: preempted, the thread
+// would be queued, and the ask gone by the time it looked.
+#define DIRECT_SPIN_MAX_NS 1000000000ull
+
+static void direct_spins_entry(void) {
+    u64  t0  = timer_now_ns();
+    bool due = false;
+    while (!due && timer_now_ns() - t0 < DIRECT_SPIN_MAX_NS)
+        due = sched_need_resched_pending(smp_cpu_idx_self());
+    g_test_state = due ? 1u : 2u;
+    for (;;) thread_switch(g_test_main);
+}
+
+void test_context_direct_not_preempted(void) {
+    g_test_main = current_thread();
+    TEST_EXPECT_EQ(g_test_main, kthread(), "test must run from kthread");
+    g_test_state = 0;
+    struct Thread *t = test_kthread_create(direct_spins_entry);
+    TEST_ASSERT(t != NULL, "thread_create returned NULL");
+    test_thread_direct(t);
+    thread_switch(t);
+
+    u32  saw    = g_test_state;
+    bool queued = !thread_free_allowed(t);
+    if (!queued) thread_free(t);
+    TEST_ASSERT(!queued, "a tick preempted a thread entered by thread_switch, and it was queued");
+    TEST_EXPECT_EQ(saw, 1u, "its slice did not run out in a second: nothing was asked of the hold");
 }

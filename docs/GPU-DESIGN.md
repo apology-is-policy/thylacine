@@ -2897,7 +2897,7 @@ block the serve loop, and seat input with it. Neither was taken.
   the trusted image: `Objects::valid_id` refuses a trusted id on every named route,
   a ctx-0 transfer included, the trusted resource is never attached to a context, and
   only the broker binds scanouts (TRUSTED-PATH, vote 50). The trusted paint still
-  retires behind what the host has queued, since a synchronous chain is fenced, so a
+  retires behind what the host has queued, since its synchronous chains are fenced, so a
   client's backlog delays a takeover: on V3D, behind the C-6 gate's queue, synchronous
   commands retired 241 to 311 ms after their 500 ms deadline.
 - **No serving synchronous command waits past `SUBMIT_DEADLINE_MS`, readback or
@@ -3296,6 +3296,20 @@ attribute forces the weaker of the pair, and the configurations that work in the
 field are the ones where guest and host agree), and unmap before the device-side
 `UNMAP_BLOB`.
 
+**`UNMAP_BLOB` is sent without a fence, the one synchronous command that is**
+(`usr/lictor/src/fence.rs`, `asked`). The device carries it out in two parts: it takes
+the mapping away, suspends the command, and finishes when nothing references the
+mapping any more. QEMU looks for a suspended command only among those without a fence
+(`virtio_gpu_process_cmdq`; read in 10.0.11, and the same in 11.2's development tree).
+A fenced unmap goes to the list of commands waiting for a fence, and nothing has
+created its fence: its second part does not run, and it is answered only when a later
+command's fence signals. Lictor waits for the answer before it sends anything else, so
+that never comes. From 2026-09-21, when Lictor began to fence its synchronous commands,
+to 2026-12-22 it did not start on a Venus device for this reason: the bring-up probe's
+first unmap was never answered. Leaving the fence out weakens no order, since a
+suspended command holds the whole queue, and the free that follows is fenced. A free
+of a blob still mapped is suspended in the same way, so a blob is unmapped first.
+
 This is the same *shape* as §6.1 — an owner-minted, client-mappable, revocable,
 budgeted object — with MMIO pages behind it instead of RAM. **The seam carries the
 shape now; the implementation lands in the Venus chunk.** Also required was a fix to `PciDev::claim`'s eager
@@ -3364,6 +3378,39 @@ signed off:
 **Then implement** (a subsequent commit references this scripture SHA), **then the
 V-6 audit** — a new kernel memory-authority path, audit-bearing on I-45 + I-32
 independently.
+
+**Who maps a host object, and who shares it** (as built 2026-12-22). Since the
+device moved to Lictor, the PCI claim, the window's allocator and the mint are
+Lictor's, and so is the one lasting mapping of each ring and each device-memory
+blob. The compositor names an object by its resource id and size, and has two
+uses for its memory:
+
+- **It clears the object at the mint**, before any client can map it. It opens
+  `rings/<id>` in the broker's tree, maps, writes and closes. A map-only share
+  (`weft_kind_maponly`) is unmapped when the program that mapped it closes the
+  file, so the mapping and the file end together (`proxy/hostmem.rs`,
+  `HostMap`). A mapping kept past its file does not exist: until 2026-12-22 the
+  proxy closed the file first and wrote after, and the compositor died at its
+  first ring on every Venus host from the move until then.
+- **It hands the object to one client**, in the `Rweft` of that client's own
+  file. The share is Lictor's (`ShareHost3dRing`), made from its mapping; the
+  compositor passes the id on. The kernel claims an id only when it arrives on
+  its own `Tweft`, once, so the relay gives the compositor nothing it could not
+  do before. Lictor takes an unclaimed share back at the retire, before it reads
+  the count that decides between freeing and parking.
+
+So a host object costs the compositor no handle, no fid and no address space, and
+the 256 blobs and 64 rings a context may own need no bound of their own against
+its 1024 handles. *Rejected*: the compositor keeping each file open, which spends
+one of those handles and one of Lictor's fids an object and then needs such a
+bound; and Lictor clearing the object, which puts up to 192 MiB of writes on the
+thread that answers the secure key.
+
+**One object may be as large as a context's whole budget.** Lictor refuses a
+larger one (`limits::CTX_HOSTMEM_MAX`, 192 MiB, which is the compositor's
+per-context budget too), and the window's allocator bounds what is mapped at
+once. The broker's first bound for a ring, 1 MiB, also met device memory, which
+is minted the same way, and refused every allocation above it.
 
 **The host requirement chain, MEASURED on thyla-pi 2026-08-18 (Warp-6 V-0), not
 derived.** QEMU 10.0.11 refuses `venus=on` and `venus=on,blob=on` alike, and
@@ -3524,7 +3571,9 @@ silicon is real. **thyla-gl was PROMOTED 2026-08-18** — it had been checked on
 to the property/`strings` level, and V-0's remaining half was to boot it. It
 does. Both hosts return **byte-identical feature words**
 (`lo=0x30000013` without venus, `0x3000001b` with), which is a stronger
-cross-host agreement than the arc needed and worth having on record.
+cross-host agreement than the arc needed and worth having on record. The VM was
+removed on purpose (recorded 2026-12-21): thyla-pi is the one host now, and
+nothing runs the lavapipe leg.
 
 ### 9.2 virglrenderer's OpenGL path is not hardened against a hostile guest
 

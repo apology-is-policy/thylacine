@@ -60,6 +60,9 @@ static u64 sc_pair(struct Proc *first, struct Proc *second) {
     g_sc_second = second ? thread_create(second, sc_pair_second)
                          : test_kthread_create(sc_pair_second);
     if (!g_sc_first || !g_sc_second) extinction("switch-cost: thread_create failed");
+    // The pair runs for longer than a slice on a slow machine.
+    test_thread_direct(g_sc_first);
+    test_thread_direct(g_sc_second);
     g_sc_pair_best = 0;
     thread_switch(g_sc_first);
     thread_free(g_sc_first);
@@ -141,6 +144,7 @@ void test_context_switch_cost(void) {
     // The primitive and its wrapper: no pick, no run tree, no time stamps.
     struct Thread *d = test_kthread_create(sc_direct_peer);
     TEST_ASSERT(d != NULL, "thread_create failed");
+    test_thread_direct(d);
     u64 direct = ~0ull;
     for (u32 r = 0; r < SC_ROUNDS; r++) {
         u64 t0 = timer_now_ns();

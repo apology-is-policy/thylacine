@@ -236,6 +236,11 @@ struct Thread *test_kthread_create_for(struct Proc *owner, void (*entry)(void *)
     return test_kthread_enter(thread_create_kthread_for(owner, entry, arg));
 }
 
+// The count is the thread's own to change, and it is not running yet (or is the caller).
+void test_thread_direct(struct Thread *t) {
+    t->preempt_count = 1;
+}
+
 void test_kthread_forget(struct Thread *t) {
     irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
     for (u32 i = 0; i < g_nkthreads; i++) {
@@ -1019,6 +1024,7 @@ struct test_case g_tests[] = {
     { "context.create_destroy",        test_context_create_destroy,        false, NULL },
     { "context.round_trip",            test_context_round_trip,            false, NULL },
     { "context.switch_irq_safe",       test_context_switch_irq_safe,       false, NULL },
+    { "context.direct_not_preempted",  test_context_direct_not_preempted,  false, NULL },
     { "context.switch_cost",           test_context_switch_cost,           false, NULL },
     { "fp.cpacr_enabled",              test_fp_cpacr_enabled,              false, NULL },
     { "fp.round_trip_v_regs_fpsr_fpcr",

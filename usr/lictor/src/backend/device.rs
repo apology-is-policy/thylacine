@@ -3,7 +3,7 @@
 //! layer resolves them into device resources and pinned backing addresses.
 use alloc::vec::Vec;
 use libdriver::Error;
-use crate::{objects::{free_run, Objects, Kind, Retirement, TRUSTED_ID_START}, gpu_api::*, wire::Wire};
+use crate::{limits::CTX_HOSTMEM_MAX, objects::{free_run, Objects, Kind, Retirement, TRUSTED_ID_START}, gpu_api::*, wire::Wire};
 use super::{gpu::Gpu, import::Pin};
 #[derive(Clone, Copy)]
 pub enum Presentation {
@@ -57,13 +57,22 @@ const TEST_LATCH_TARGETS: usize = 16;
 #[cfg(feature = "test-mode")]
 const TEST_BLIND_MS: u64 = 5000;
 struct Retiring { resource: u32, ticket: Retirement, done: bool }
+/// A host object and the share given out for it, 0 before one is asked for.
+struct Shared { host: HostRing, share: u64 }
+impl Shared {
+    fn unshare(&mut self) {
+        let share = core::mem::take(&mut self.share);
+        // Refused when a program has claimed it: its mapping holds the object now.
+        if share != 0 { unsafe { libthyla_rs::t_weft_unshare(share); } }
+    }
+}
 pub struct Device {
     // Drop order matters: reset the GPU before releasing any imported pins.
     pub gpu: Gpu,
     objects: Objects,
     backings: Vec<Backing>,
     retiring: Vec<Retiring>,
-    rings: Vec<HostRing>,
+    rings: Vec<Shared>,
     owner: u64,
     pub presentation: Presentation,
     refused_retirements: u64,
@@ -452,7 +461,7 @@ impl Device {
         }
     }
     fn retire_steps(&self, owner: u64) -> Vec<RetireStep> {
-        let rings: Vec<u32> = self.rings.iter().map(|r| r.res_id)
+        let rings: Vec<u32> = self.rings.iter().map(|r| r.host.res_id)
             .filter(|&id| self.objects.check(owner, id, Kind::Resource).is_ok()).collect();
         retire_order(&self.objects.left_of(owner), &rings)
     }
@@ -476,11 +485,14 @@ impl Device {
             }
             RetireStep::Ring(resource_id) => {
                 self.objects.check(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
-                let i = self.rings.iter().position(|r| r.res_id == resource_id).ok_or(Error::BadField)?;
+                let i = self.rings.iter().position(|r| r.host.res_id == resource_id).ok_or(Error::BadField)?;
                 let ticket = self.objects.retire(owner, resource_id, Kind::Resource).map_err(|_| Error::BadField)?;
                 self.retiring.push(Retiring { resource: resource_id, ticket, done: false });
-                let ring = self.rings.swap_remove(i);
-                self.gpu.retire_host3d_ring(ring);
+                let mut ring = self.rings.swap_remove(i);
+                // Before the count is read: a share no program claimed holds the
+                // object as a mapping does, and none may be claimed after it.
+                ring.unshare();
+                self.gpu.retire_host3d_ring(ring.host);
                 Ok(Ok(()))
             }
             RetireStep::Destroy(ctx_id) => {
@@ -524,7 +536,7 @@ impl Device {
         self.objects.check(owner, id, Kind::Resource).map_err(|_| Error::BadField)?;
         // Host-ring mappings have their own reference-counted retirement path.
         // Neither a generic unref nor scanout may bypass that ownership.
-        if self.rings.iter().any(|r| r.res_id == id) { return Err(Error::BadField); }
+        if self.rings.iter().any(|r| r.host.res_id == id) { return Err(Error::BadField); }
         Ok(())
     }
     fn reserve(&mut self, id: u32, kind: Kind) -> Result<(), Error> {
@@ -973,7 +985,7 @@ impl Device {
             }
             Request::CreateHost3dBlob { resource_id, ctx_id, blob_flags, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
-                if len == 0 || len as u64 > 64 * 1024 * 1024 { return Err(Error::BadField); }
+                if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
                 self.reserve_in(resource_id, ctx_id)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.create_host3d_blob(resource_id, ctx_id, blob_flags, len, blob_id);
@@ -988,15 +1000,24 @@ impl Device {
             }
             Request::MintHost3dRing { res_id, ctx_id, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
-                if len == 0 || len > 1024 * 1024 { return Err(Error::BadField); }
+                if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
                 self.reserve_in(res_id, ctx_id)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id);
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
                 let result = result.map(|ring| {
                     let info = RingInfo { res_id: ring.res_id, size: ring.size, cache: ring.cache };
-                    self.rings.push(ring); info
+                    self.rings.push(Shared { host: ring, share: 0 }); info
                 });
+                result.put(&mut out);
+            }
+            Request::ShareHost3dRing { resource_id } => {
+                self.check(resource_id, Kind::Resource)?;
+                let ring = self.rings.iter_mut().find(|r| r.host.res_id == resource_id).ok_or(Error::BadField)?;
+                ring.unshare();
+                let share = unsafe { libthyla_rs::t_weft_share(ring.host.va, ring.host.size) };
+                let result = u64::try_from(share).ok().filter(|&id| id != 0).ok_or(Error::Hardware);
+                if let Ok(id) = result { ring.share = id; }
                 result.put(&mut out);
             }
             Request::RetireHost3dRing { resource_id } | Request::DropHost3dRing { resource_id } => {
@@ -1089,7 +1110,7 @@ impl Device {
             }
             Request::CreatePresentable { res_id, ctx_id, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
-                if len == 0 || len as u64 > 64 * 1024 * 1024 { return Err(Error::BadField); }
+                if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
                 self.reserve_in(res_id, ctx_id)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.create_presentable(res_id, ctx_id, len, blob_id);
@@ -1316,6 +1337,6 @@ impl Device {
     }
     pub fn ring(&self, resource: u32) -> Option<&HostRing> {
         self.check(resource, Kind::Resource).ok()?;
-        self.rings.iter().find(|r| r.res_id == resource)
+        self.rings.iter().map(|r| &r.host).find(|r| r.res_id == resource)
     }
 }

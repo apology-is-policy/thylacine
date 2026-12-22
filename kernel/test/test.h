@@ -213,6 +213,11 @@ struct Thread *test_kthread_create(void (*entry)(void));
 struct Thread *test_kthread_create_with_arg(void (*entry)(void *), void *arg);
 struct Thread *test_kthread_create_for(struct Proc *owner, void (*entry)(void *),
                                        void *arg);
+// For a thread that only thread_switch enters, before the first switch into it (or
+// by the thread, on arrival): no tick preempts it. A tick that did would put it on a
+// run tree. A peer may take it from there, and with it the test's own pinned thread
+// at the switch home; and thread_free refuses a thread a tree has held.
+void test_thread_direct(struct Thread *t);
 u32 test_kthreads_listed(void);
 // The runner's check (test_run_all, after test_dying_sweep). Returns the test
 // that started a thread still running or asleep, with *why saying which, and

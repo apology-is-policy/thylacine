@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/warp-host.sh -- the Warp GL-host leg (GPU-DESIGN.md section 12,
-# Warp-1). Drives the remote GL host (docs/GPU-HOST-SETUP.md; default the
-# `thyla-gl` ssh alias) from the build host: artifact sync, a plain smoke
+# Warp-1). Drives the remote GL host (docs/agent/THYLA-PI.md; default the
+# `thyla-pi` ssh alias) from the build host: artifact sync, a plain smoke
 # boot, the llvmpipe baseline bench, and the virtio-gpu-gl capset boot.
 #
 #   tools/warp-host.sh sync      # repo (git archive HEAD) + boot artifacts + their records
@@ -36,19 +36,19 @@
 # Verification is fail-closed: each leg greps for its own positive evidence
 # and exits non-zero without it. `bench` runs FOREGROUND (~20-45 min under
 # TCG) -- detach at the caller if needed. WARP_HOST overrides the alias;
-# WARP_ACCEL=kvm pins the expect legs' accel (default tcg) on KVM GL hosts;
+# WARP_ACCEL the expect legs' accel (default kvm; tcg for a host without it);
 # WARP_BOOT_TIMEOUT / WARP_BOOT_POLLS widen the boot budgets (slow pools).
 #
-# The build host stays the Mac: the VM has no KVM for ARM64 guests (TCG
-# only), so `sync` pushes artifacts built here; it never builds remotely.
+# The build host stays the Mac: `sync` pushes artifacts built here; it never
+# builds remotely.
 set -euo pipefail
 
-HOST="${WARP_HOST:-thyla-gl}"
+HOST="${WARP_HOST:-thyla-pi}"
+WARP_ACCEL="${WARP_ACCEL:-kvm}"
 # Remote-env prefix for the expect legs: WARP_ACCEL rides as THYLACINE_ACCEL
-# (the .exp default is tcg; KVM GL hosts like thyla-pi pass kvm) and
-# WARP_BOOT_TIMEOUT as LS_CI_BOOT_TIMEOUT (the .exp files floor it at 900;
-# a larger caller value passes through -- SD-backed pools boot slower than
-# that). boot-probe legs auto-detect accel; WARP_BOOT_POLLS is their bound.
+# (the .exp files' own default is tcg) and WARP_BOOT_TIMEOUT as
+# LS_CI_BOOT_TIMEOUT (the .exp files floor it at 900; a larger caller value
+# passes through -- SD-backed pools boot slower than that). boot-probe legs auto-detect accel; WARP_BOOT_POLLS is their bound.
 RENV="${WARP_ACCEL:+THYLACINE_ACCEL=$WARP_ACCEL }${WARP_BOOT_TIMEOUT:+LS_CI_BOOT_TIMEOUT=$WARP_BOOT_TIMEOUT }${GLQ_FPS_WAIT:+GLQ_FPS_WAIT=$GLQ_FPS_WAIT }${VKQ_FPS_WAIT:+VKQ_FPS_WAIT=$VKQ_FPS_WAIT }${WARP_DISPLAY:+WARP_GL_DISPLAY=$WARP_DISPLAY }"
 RPOLLS="${WARP_BOOT_POLLS:+WARP_BOOT_POLLS=$WARP_BOOT_POLLS }"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"

@@ -20,9 +20,10 @@ updated: 2026-12-21
 `tools/warp-host.sh` drives a REMOTE Linux host from the build host (the Mac):
 it pushes the committed tree plus the boot artifacts built here, then runs one
 verb's boot(s) there over ssh and greps its own positive evidence out of the
-log. Two hosts exist: `thyla-gl` (a Parallels VM: TCG + lavapipe) and
-`thyla-pi` (a Pi 400: KVM + a real V3D), selected by `WARP_HOST`. It never
-builds remotely. This dossier covers `sync` in depth -- the verb every other
+log. One host exists, the default: `thyla-pi` (a Pi 400: KVM + a real V3D).
+`WARP_HOST` names another and `WARP_ACCEL=tcg` is for one without KVM; the
+Parallels VM `thyla-gl` (TCG + lavapipe) was removed on purpose (2026-12-21), so
+nothing runs the lavapipe leg. It never builds remotely. This dossier covers `sync` in depth -- the verb every other
 verb, and every hand-run remote gate, stands on -- and only lists the rest.
 
 ## Contract

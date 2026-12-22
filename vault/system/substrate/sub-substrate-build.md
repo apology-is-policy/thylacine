@@ -21,6 +21,7 @@ code:
   - tools/test-configure.sh
   - tools/check-flag-words.py
   - tools/check-audit-rows.py
+  - tools/check-doc-tables.sh
   - tools/check-test-registry.py
   - tools/check-test-dying-slots.py
   - tools/test-host-boundaries.sh
@@ -1100,6 +1101,18 @@ row the resolution retitled reads as lost; the report names the merge's new
 row that opens the same way.
 `--merge REV` reads one merge of history unfiltered: at the corona main merge
 c59c2a6fb it reports the lost VMO / BURROW row and the four rows it copied.
+
+## The document table check (2026-12-21)
+
+The kernel build's textual checks run `tools/check-doc-tables.sh` after the invariant
+registry check: fatal, no skip switch, a fifth of a second. It reads ARCHITECTURE,
+AUDIT-TRIGGERS, ERRORS, SPEC-TO-CODE and CLAUDE.md for the two faults that hide text when
+a table is rendered and look right in an editor: a pipe in a row's text (backticks do not
+escape it, a backslash does), which shifts the cells and drops the last, and a blank line
+inside a table, which leaves the rows below it without a header. It had no caller until
+then, and AUDIT-TRIGGERS had 77 such places. `--all` reads every tracked page and also
+reports what is no fault: a group heading in a wide table, a line of prose that starts
+with a pipe.
 
 ## The skip verdict check (2026-11-19)
 

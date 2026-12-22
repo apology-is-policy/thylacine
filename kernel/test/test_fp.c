@@ -199,6 +199,8 @@ static void fp_round_trip(struct Proc *owner, struct Proc *other, u8 salt) {
     TEST_ASSERT(g_fp_owner != NULL, "thread_create of the owner returned NULL");
     g_fp_other = thread_create(other, fp_other_entry);
     TEST_ASSERT(g_fp_other != NULL, "thread_create of the other returned NULL");
+    test_thread_direct(g_fp_owner);
+    test_thread_direct(g_fp_other);
     thread_switch(g_fp_owner);
     TEST_EXPECT_EQ(g_fp_test_state, 3u, "the round trip did not run its three steps");
     thread_free(g_fp_owner);
@@ -278,6 +280,8 @@ void test_fp_kernel_thread_holds_no_v(void) {
     // read another CPU's.
     g_fp_owner->cpu_pinned = true;
     g_fp_other->cpu_pinned = true;
+    test_thread_direct(g_fp_owner);
+    test_thread_direct(g_fp_other);
     TEST_ASSERT(fp_context_untouched(g_fp_owner) && fp_context_untouched(g_fp_other),
         "a new kernel thread's Context starts holding FP state");
     thread_switch(g_fp_owner);
@@ -310,6 +314,8 @@ void test_fp_user_v_survives_a_kernel_thread(void) {
     g_fp_other = test_kthread_create(fp_other_entry);
     TEST_ASSERT(g_fp_other != NULL, "thread_create of the kernel thread returned NULL");
     g_fp_other->cpu_pinned = true;   // what it reads on arrival is this CPU's registers
+    test_thread_direct(g_fp_owner);
+    test_thread_direct(g_fp_other);
     thread_switch(g_fp_owner);
     // Read, free, then judge: a red leaves no thread suspended in its switch.
     u32  ran        = g_fp_test_state;
@@ -365,6 +371,7 @@ void test_context_ttbr0_follows_next(void) {
         g_tf_thread[i] = where[i] ? thread_create_with_arg(where[i], tf_entry, arg)
                                   : test_kthread_create_with_arg(tf_entry, arg);
         TEST_ASSERT(g_tf_thread[i] != NULL, "thread_create_with_arg returned NULL");
+        test_thread_direct(g_tf_thread[i]);
     }
     thread_switch(g_tf_thread[0]);
     u64 back;

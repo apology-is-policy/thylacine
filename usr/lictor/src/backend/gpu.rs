@@ -167,7 +167,7 @@ struct Condemned {
     unref_requested: bool,
 }
 const VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB: u32 = 0x0208;
-const VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
+const VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: u32 = crate::fence::CMD_RESOURCE_UNMAP_BLOB;
 
 // W-3a (WARP-WSI-DESIGN section 4.2): the 2D-group command that binds a
 // scanout to a BLOB resource, carrying the shape a blob does not have
@@ -415,7 +415,7 @@ const VIRTIO_GPU_CMD_SUBMIT_3D: u32 = 0x0207;
 // response until its fence signals, echoing flags + fence_id back -- so the
 // virtqueue used-buffer notification IS the fence completion (GPU-DESIGN
 // section 4.3: "we are labelling what we have", not building fence machinery).
-const VIRTIO_GPU_FLAG_FENCE: u32 = 1 << 0;
+const VIRTIO_GPU_FLAG_FENCE: u32 = crate::fence::FLAG_FENCE;
 // hdr.flags bit 1 (section 5.7.6.7): hdr.ring_idx (byte 20) is valid -- the
 // fence rides that per-context timeline (virglrenderer: virgl_renderer_context_
 // create_fence with ring_idx) instead of the device-global one. Venus binds a
@@ -975,8 +975,8 @@ struct Controlq {
     stalls: u32,
     /// When the engine last revived from a stall (`gpu_api::owed_stands_down`).
     revived_at: Option<Instant>,
-    /// The fence of the synchronous command last sent, for a single one's.
-    sync_fence: Option<u64>,
+    /// What the synchronous command last sent must be answered with, for a single one's.
+    sync_echo: Option<crate::fence::Echo>,
     /// What late chains answered, for whoever asked (`Gpu::late_answer`).
     late: crate::gpu_api::LateAnswers,
     /// The serve loop exists. Before it (bring-up) nothing needs to stay
@@ -1558,9 +1558,9 @@ impl Controlq {
             crate::gpu_api::Stall::Revived => {
                 self.stalled = None;
                 // Nothing was sent since the stall, so the response is the chain's own.
-                if let Some(fence) = self.sync_fence.take() {
+                if let Some(echo) = self.sync_echo.take() {
                     virtio_rmb();
-                    if self.verify_sync_fence(RESP_OFF, fence).is_err() {
+                    if self.verify_sync_echo(RESP_OFF, echo).is_err() {
                         return;
                     }
                     self.late.keep(self.stalls, unsafe { r32(self.ring_va + RESP_OFF) });
@@ -1824,7 +1824,7 @@ impl Controlq {
     /// wall-clock deadline bounds EVENT-ful non-progress. The deadline
     /// applies to THIS chain only -- fenced chains have none (a fence
     /// legitimately takes as long as its GL work). It does not stand clear of
-    /// a fence backlog: a synchronous chain is fenced too (`fence_sync`), and
+    /// a fence backlog: a synchronous chain is fenced too (`stamp_sync`), and
     /// its fence retires behind the GL work ahead of it, so this chain can miss
     /// the deadline behind a client's draws (on V3D, behind the C-6 gate's queue,
     /// such chains retired 241 to 311 ms after it). That is a stall, not a death.
@@ -1979,7 +1979,12 @@ impl Controlq {
     // One wire sequence covers synchronous and fenced commands. Legacy virgl
     // completion callbacks use 32-bit IDs; exhaustion fails closed rather
     // than wrap or create a high-bit namespace they cannot return.
-    fn fence_sync(&mut self, offset: u64, idle: bool) -> Result<u64, ()> {
+    /// Stamp the staged synchronous command with the fence it asks for, and
+    /// return what its answer must echo (`crate::fence::asked`).
+    fn stamp_sync(&mut self, offset: u64, idle: bool) -> Result<crate::fence::Echo, ()> {
+        if !crate::fence::asked(unsafe { r32(self.ring_va + offset) }) {
+            return Ok(crate::fence::Echo::Plain);
+        }
         let Some(id) = self.wire_take(idle) else {
             self.dead = true; return Err(());
         };
@@ -1987,13 +1992,13 @@ impl Controlq {
             w32(self.ring_va + offset + 4, r32(self.ring_va + offset + 4) | VIRTIO_GPU_FLAG_FENCE);
             w64(self.ring_va + offset + 8, id);
         }
-        Ok(id)
+        Ok(crate::fence::Echo::Fence(id))
     }
-    fn verify_sync_fence(&mut self, offset: u64, expected: u64) -> Result<(), ()> {
+    fn verify_sync_echo(&mut self, offset: u64, expected: crate::fence::Echo) -> Result<(), ()> {
         let at = self.ring_va + offset;
         let flags = unsafe { r32(at + 4) };
         let id = unsafe { r32(at + 8) as u64 | ((r32(at + 12) as u64) << 32) };
-        if flags & VIRTIO_GPU_FLAG_FENCE == 0 || id != expected {
+        if !expected.matches(flags, id) {
             self.dead = true;
             say!("lictor: GPU synchronous completion fence mismatch");
             return Err(());
@@ -2050,8 +2055,8 @@ impl Controlq {
             w16(desc_va + 30, 0);
         };
         let idle = self.device_idle();
-        let fence = self.fence_sync(REQ_OFF, idle)?;
-        self.sync_fence = Some(fence);
+        let echo = self.stamp_sync(REQ_OFF, idle)?;
+        self.sync_echo = Some(echo);
         self.sync_pending = true;
         self.publish(0);
         self.wait_sync_done(false)?;
@@ -2059,7 +2064,7 @@ impl Controlq {
         // VIRTIO 1.2 2.7.13.2: order the used-entry consumption before the
         // response-buffer read.
         virtio_rmb();
-        self.verify_sync_fence(RESP_OFF, fence)?;
+        self.verify_sync_echo(RESP_OFF, echo)?;
         let resp_type = unsafe { r32(self.ring_va + RESP_OFF) };
         Ok(resp_type)
     }
@@ -2128,10 +2133,10 @@ impl Controlq {
             w16(desc2_va + 30, 0);
         };
         let idle = self.device_idle();
-        let fence1 = self.fence_sync(REQ_OFF, idle)?;
-        let fence2 = self.fence_sync(REQ2_OFF, false)?;
+        let echo1 = self.stamp_sync(REQ_OFF, idle)?;
+        let echo2 = self.stamp_sync(REQ2_OFF, false)?;
         // Two answers, and no one asks for a pair's late.
-        self.sync_fence = None;
+        self.sync_echo = None;
         self.sync_pending = true;
         self.sync2_pending = true;
         // The engagement witness (once): the W-4 C measurement run could not
@@ -2150,8 +2155,8 @@ impl Controlq {
         // VIRTIO 1.2 2.7.13.2: order the used-entry consumption before the
         // response-buffer reads.
         virtio_rmb();
-        self.verify_sync_fence(RESP_OFF, fence1)?;
-        self.verify_sync_fence(RESP2_OFF, fence2)?;
+        self.verify_sync_echo(RESP_OFF, echo1)?;
+        self.verify_sync_echo(RESP2_OFF, echo2)?;
         let r1 = unsafe { r32(self.ring_va + RESP_OFF) };
         let r2 = unsafe { r32(self.ring_va + RESP2_OFF) };
         Ok((r1, r2))
@@ -2553,7 +2558,7 @@ impl Gpu {
                 stalled: None,
                 takeover_from: None,
                 stalls: 0,
-                sync_fence: None,
+                sync_echo: None,
                 late: crate::gpu_api::LateAnswers::default(),
                 revived_at: None,
                 serving: false,
@@ -2958,11 +2963,11 @@ impl Gpu {
     /// Deliberate deviation from probe_capsets/blob_probe: those propagate a
     /// latched engine death (`self.ctrl.dead`) up to fail bringup fast; this
     /// probe swallows every outcome (always returns Ok). It runs LAST and
-    /// venus/HOST3D is an optional path, so a wedge here must NOT fail the whole
-    /// compositor init -- tapestryd is the console, and a propagate would turn a
+    /// venus/HOST3D is an optional path, so a REFUSAL here must not fail the
+    /// whole bring-up: Lictor is the console, and a propagate would turn a
     /// venus-only fault into a warden restart loop with no console at all. A
-    /// wedge instead surfaces as the absent MAPPED line, which the venus gate
-    /// flags loud. Do not "fix" this into a propagate.
+    /// command the device never answers does fail it, whatever this returns:
+    /// nothing may be sent past it, and its wait outlasts warden's for readiness.
     fn host3d_probe(&mut self) -> Result<(), Error> {
         if !self.blob {
             say!("tapestryd: gpu host3d-map skipped (F_RESOURCE_BLOB not offered)");
@@ -3035,7 +3040,7 @@ impl Gpu {
     /// mint_host3d_ring / drop_host3d_ring lifecycle the Model B ring path
     /// (V-3b-1c-2) and the venus-stream forward (V-3b-2) build on. Init-time,
     /// pre-Server, like host3d_probe, and swallows every outcome (Ok) for the same
-    /// last-probe / optional-venus reason -- a wedge here never fails the console.
+    /// last-probe / optional-venus reason -- a refusal here never fails the console.
     fn hostmem_map_probe(&mut self) -> Result<(), Error> {
         if !self.blob {
             say!("tapestryd: gpu hostmem-ring skipped (F_RESOURCE_BLOB not offered)");
@@ -5502,7 +5507,7 @@ impl Gpu {
     /// Set by the seat from each STATUS it reads: held from the chord until the seat
     /// is NORMAL again, so the client chains parked meanwhile go only after the
     /// restore. The takeover's synchronous chains are fenced on the device's timeline
-    /// (`fence_sync`), so what a client put on that timeline before the chord has
+    /// (`stamp_sync`), so what a client put on that timeline before the chord has
     /// retired once the takeover is up; with this, nothing of a client's joins it until
     /// the seat returns.
     pub fn hold_parked(&mut self, hold: bool) {

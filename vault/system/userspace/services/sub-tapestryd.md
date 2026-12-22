@@ -1196,6 +1196,10 @@ the 256 MiB region (bump-only would). No coalescing at v1.0 — ring blobs are
 uniform-ish (page-rounded, `<= WARP_RING_MAX`), so same-size frees exact-match
 without splitting and the list stays flat.
 
+The engine is Lictor's since the device moved there ([[sub-lictor]]); what follows
+describes it at its source. The compositor holds a `HostObject`, a resource id and a
+size (`proxy/hostmem.rs`), and its `mint_host3d_ring` returns one already cleared.
+
 The lifecycle is a reusable pair. `mint_host3d_ring(res, ctx, len) -> HostRing`
 composes alloc-offset → `create_host3d_blob` (under a venus ctx) → `map_blob` →
 `burrow_from_hostmem` (host-dictated cache), with **full error-path unwinding** at
@@ -1323,14 +1327,13 @@ install `WarpRing { dma_fd: -1, host3d: Some(hr), .. }`. A venus-ctx or engine
 failure fails the mint CLEAN (the engine unwinds its own partial state; a venus
 ctx created-then-mint-fails is cleaned at `wctx_finish`).
 
-**Teardown routes to the engine.** `WarpRing` gains `host3d: Option<HostRing>`;
-`wring_teardown` moves the non-`Copy` token into `drop_host3d_ring` and `return`s
+**Teardown routes to the engine.** `WarpRing` gains `host3d: Option<HostObject>`;
+`wring_teardown` moves the non-`Copy` token into `retire_host3d_ring` and `return`s
 BEFORE the guest-blob `res_unref` / `dma_fd` path, so a host3d ring's resource is
 unref'd exactly once (by the engine) — the type system forbids a second drop, and
-the early `return` forbids a double-unref. `dma_fd: -1` is safe at every reader:
-`wring_weft_ensure` returns `None` for it (host3d weft-share is 1c-2b's
-`WEFT_BIND_HOSTMEM`, not the guest-blob `t_weft_share`), and the guest-blob detach
-is past the early `return`. `wring_teardown` is the SOLE ring-free path
+the early `return` forbids a double-unref. `dma_fd: -1` and `va: 0` are safe at every
+reader: `wring_weft_ensure` asks the broker for a host3d ring's share, `wring_kick`
+refuses one, and the guest-blob detach is past the early `return`. `wring_teardown` is the SOLE ring-free path
 (`wctx_finish`'s loop), so no free bypasses the host3d arm.
 
 **The kick fail-closed guard** — the self-audit catch. Because the flavor is
@@ -1347,12 +1350,12 @@ at V-3b-2. (The `map` path already fails cleanly via `wring_weft_ensure`; the
 **The boot self-test** (`warp_host3d_selftest`, called from `serve()` before
 READY, self-skipping like the gpu probes) mints a warp ctx under a synthetic conn
 (`u64::MAX` — unreachable by the `wrapping_add(1)`-from-0 conn counter, and torn
-down before the accept loop), mints a host3d ring, round-trips a sentinel at the
-ring VA, and finishes the ctx — exercising the venus-ctx create/destroy, the ring
+down before the accept loop), mints a host3d ring, writes a sentinel through one
+mapping and reads it through the next, and finishes the ctx — exercising the venus-ctx create/destroy, the ring
 install, and `wring_teardown`'s host3d arm end to end with NO client. One line:
 `warp host3d-ring venus-ctx=<id> MAPPED+ROUNDTRIP teardown OK` (only on a
 successful round-trip; a mismatch → `FAIL`, a 2D/no-blob/no-venus device →
-`skipped`; 1c-2b inserts a `refcount=1` field before `teardown OK`, below). It asserts the SERVER WIRING, not host distinctness — 1c-1's
+`skipped`; 1c-2b inserts a `refcount=` field before `teardown OK`, below). It asserts the SERVER WIRING, not host distinctness — 1c-1's
 `hostmem_ring_probe` already proves the physical host-backing. The `venus-verdict`
 gate gains a server-path leg (the `venus-ctx=` line present on the test boot,
 absent + a `skipped` line on the 2D control); `test-venus-verdict.sh` proves the
@@ -1380,8 +1383,9 @@ an observation.
 1c-2a left two things dead: a client could `ring/new` a host3d ring but not
 **claim** it (the weft-share fell through), and its teardown lifetime was unsolved.
 1c-2b closes both. The claim is the kernel's [[sub-kernel-weft]] F1 arm
-(`WEFT_BIND_HOSTMEM`); `wring_weft_ensure` now `t_weft_share`s the host3d ring's
-hostmem burrow instead of returning `None`, so a peer Proc can map the ring's GPA.
+(`WEFT_BIND_HOSTMEM`); `wring_weft_ensure` has the broker share the host3d ring's
+hostmem burrow (`Gpu::share_host3d_ring`; `wmem_weft_ensure` likewise for a
+device-memory blob), so a peer Proc can map the ring's GPA.
 
 The hard half is the retire, and the problem is structural: a host3d ring's host
 bytes are a QEMU subregion tapestryd owns, which lives **outside** the kernel's
@@ -1426,10 +1430,12 @@ the parked list strictly shrinks; a mint under pressure loops reap+alloc while a
 pass reclaims), and a crashed client's ring is reclaimed at the next mint because
 Proc death drops the mapping.
 
-GL-verified on thyla-pi KVM/V3D: the self-test line now reads `warp host3d-ring
-venus-ctx=<id> MAPPED+ROUNDTRIP refcount=1 teardown OK` — the `refcount=1` is
-`burrow_total_refs` observed at runtime, `teardown OK` is `retire_host3d_ring`
-taking its `==1 → drop` path. The client-claim cross-Proc reproduction
+The self-test line reads `warp host3d-ring venus-ctx=<id> MAPPED+ROUNDTRIP refcount=3
+teardown OK`. The `refcount=3` is `burrow_total_refs` observed while the self-test has
+the ring mapped: Lictor's mapping, the self-test's, and the pin the self-test's file
+holds. A fourth would be a mapping that outlived its file. `teardown OK` is the retire
+taking its `==1 → drop` path in Lictor, seen from here as `hostmem_park_count`
+standing still. The client-claim cross-Proc reproduction
 (`warp-prove ring-host3d`) is a tracked follow-on; the SUBMIT_CMD forward is
 V-3b-2.
 
