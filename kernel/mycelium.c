@@ -155,8 +155,8 @@ struct offer *mycelium_left_locked(struct HandleTable *t, struct Spoor *c) {
 // =============================================================================
 
 static u32 offered_bucket(const struct Spoor *c) {
-    _Static_assert(HANDLE_OFFERED_BUCKETS == 256, "the top eight bits");
-    return (u32)(((u64)(uintptr_t)c * 0x9E3779B97F4A7C15ull) >> 56);
+    _Static_assert(HANDLE_OFFERED_BUCKETS == 128, "the top seven bits");
+    return (u32)(((u64)(uintptr_t)c * 0x9E3779B97F4A7C15ull) >> 57);
 }
 
 struct offered *offered_find_locked(const struct HandleTable *t, const struct Spoor *c) {

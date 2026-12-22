@@ -246,7 +246,7 @@ struct offer;       // <thylacine/mycelium.h>
 struct offered;     // <thylacine/mycelium.h>
 
 // The files a table's own waiting offers name, by address (struct offered).
-#define HANDLE_OFFERED_BUCKETS 256u
+#define HANDLE_OFFERED_BUCKETS 128u
 
 struct lock_owner_ent {
     struct Spoor *spoor;    // ref-held by the table; NULL = free
