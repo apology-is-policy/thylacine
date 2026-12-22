@@ -23,6 +23,22 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 12:37Z-13:03Z): fourteen planted faults had been called harmless for reasons that were wrong; a shape told each
+
+- **What this was.** The same draft of the device-access form gate (nothing installed). I went to close the list of planted faults that no test tells, each with a written reason why it changes nothing. The code had one more dead condition
+  (`spell()`'s `not w`, patch 33v); the rest of the work was on the tests.
+- **The reasons were matched by prefix, and that hid errors.** One reason covered three different filters with the same text; others covered every fault of a function. I read all 93 untold faults beside the line each changes and wrote shapes
+  against every reason I could not derive from the code. Fourteen reasons were wrong: `check.1`, `check.18`, `bound.33`, `maybe_type_group.3`, `argument_is.1/.5/.8`, `drawn.55`, `per_file.2`, `may_be_called.4`, `element_cuts.2`,
+  `no_uses.24/.33/.34`. In each case the checker was right and its self-test would not have noticed the condition going. `o56/equiv.py` holds one exact reason per fault now and reports a reason that fits none or two.
+- **Faults with no reason yet were told too:** `h1` (a prototype in a macro's body after a word that may be a `;`), `pointer_uses.31` (one report of the text's counted twice would excuse a second access clang finds at the same place),
+  `branch_end.1/.2`, `body_words.3`, `no_uses.3`, `stood_in.19`.
+- **Three flaws in my own bookkeeping.** An answer carried over from an older draft had gone stale (`pointer_uses.30`: its shape is refused outright since S29-299), so the last pass asks all 946 faults afresh. Two rows came from a spelling of
+  their shape without a `;` and told nothing; one shape had two rows. And I misread a names file and printed 322 lines of nonsense before checking its format.
+- **Checked and left alone.** `(W) &*g` with `#define W myint`, a typedef's name, reads as an and: a false positive, the installed gate's too, listed now (doc60). `(u64)g->b` of an array member counts in both legs by design. A pointer to a
+  pointer to volatile is a listed gap, leg F's.
+- **Evidence.** Draft md5 ff834585 (code 52dff999). Whole self-test 4,600 cases, 0 failed (kora, 61 s): 17 rows more, one duplicate less. Older shapes, S29-303's fix to patch 33v: 0 of 5,489 changed. Kernel tree: 0 errors on the same
+  code (254.9 s). The final fault pass was under way at the time of writing; its result is the next entry's.
+
 ## 2026-12-22 (corona, 11:52Z-12:35Z): the last untold conditions read one by one: a macro after a cast macro's name read nothing, and 71 rows were owed
 
 - **What this was.** The draft of the device-access form gate (`tools/check-mmio-forms.py`, nothing installed) had 197 of 952 planted faults that no case told. Kora asked all 197 of the newest shapes and 131 stayed untold; I read those in the code,
