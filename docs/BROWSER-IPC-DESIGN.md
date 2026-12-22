@@ -1,6 +1,6 @@
 # How confined processes talk: hyphae, waterholes, and handing them over
 
-Status: RATIFIED by the operator on 2026-12-22, in twelve votes (section 1). Nothing here is
+Status: RATIFIED by the operator on 2026-12-22, in thirteen votes (section 1). Nothing here is
 built yet.
 Owner: leda. Work item: Boosty B-4 (`docs/browser-status.md`), handoff 067.
 Base: `main` at `b21eef8f1`, 2026-12-22.
@@ -21,6 +21,7 @@ Voted by the operator on 2026-12-22:
 | 3 | I-4 and ARCH section 18 | A handle crosses between processes **only at birth, or by offer and claim**. No call can put a handle into another process. 9P stays the way to publish a service |
 | 4 | A second user in this arc | A **confined image decoder**: `view`'s decoding, with only its input and one channel |
 | 5 | System calls | Four, one number each, and one flag on `SYS_BURROW_MAP_FILE` |
+| 13 | Hyphae sent into each other | Allowed. They cannot leak, because an offer ends with its maker (6.2). The first version refused them |
 | 6, 11 | The text of I-4 | As written in section 7, as one invariant. Vote 11 corrected the first text after review |
 | 7 | How a confined child gets an empty namespace | It is **born** with it: a new tail on the spawn record |
 | 8 | Names | A channel is a **hypha** and a memory object is a **waterhole**, in the kernel and the architecture. In the library they are `Channel` and `Memory` |
@@ -82,7 +83,7 @@ visible to everyone who can see `/srv`.
 | System | What it does | What we take | What we avoid |
 |---|---|---|---|
 | Fuchsia (Zircon) | Messages carry up to 64 handles; rights live on the handle; memory is a VMO | Rights on the handle, fixed size by default | A full queue raises an exception in the *writer*, which its documentation does not expect the program to handle |
-| Mach | Port rights inside messages | Refusing loops when the message is sent | Unclear ownership after a failed send |
+| Mach | Port rights inside messages | Nothing directly; it refuses loops when the message is sent, which 6.2 shows we need not | Unclear ownership after a failed send |
 | Linux | `SCM_RIGHTS`, `memfd` | Nothing directly; Pouch presents this shape to ported code | A garbage collector for sockets sent into each other; descriptors silently dropped; descriptors nobody asked for |
 | seL4 | Nothing is queued; the receiver names where a capability lands | The receiver decides | Partial delivery without an error |
 | Genode | The client pays for memory the server allocates | The payer is explicit | Destroying memory under the process that mapped it |
@@ -127,9 +128,9 @@ data that one process gives another, with no flow to outlive.
 | Property | Rule |
 |---|---|
 | Largest message | 32 KiB, or half the queue when the queue is smaller than 64 KiB. `fstat` reports it as the block size. A longer write fails with `EMSGSIZE` and sends nothing |
-| Queue | Fixed at creation, for each direction: 4 KiB to 256 KiB, 64 KiB if 0 is asked. All its memory exists from the start, so a write never fails for lack of memory |
-| Write | The whole message or nothing. A full queue blocks, or answers `EAGAIN` on a non-blocking end |
-| Read | At most one message. If the buffer is smaller, the next read continues with the rest: nothing is cut off and two messages are never joined. `fstat`'s length is what is left of the first message, so a reader can size its buffer |
+| Queue | Fixed at creation, for each direction: 4 KiB to 256 KiB, 64 KiB if 0 is asked. All its memory exists from the start, so the queue itself never runs out |
+| Write | The whole message or nothing. A full queue blocks, or answers `EAGAIN` on a non-blocking end. A message over 4 KiB passes through a kernel buffer that is counted per process (512 KiB in use at once, as for every read and write); if there is none, the call fails with `ENOMEM` and nothing is sent |
+| Read | At most one message. If the buffer is smaller, the next read continues with the rest: nothing is cut off and two messages are never joined. Without a kernel buffer the read fails with `ENOMEM` and takes nothing: other files answer with a short read there, which a reader would take for the end of a message. `fstat`'s length is what is left of the first message, so a reader can size its buffer |
 | Empty message | Not sent; the write returns 0. A read of 0 bytes therefore always means the other end is gone |
 | Other end closed | The reader first gets every message already sent, then 0. A writer gets `EPIPE` and the `pipe` note, as on a pipe |
 | Poll | Readable: a message or the end. Writable: the largest message would fit. Hang-up: the other end is closed |
@@ -269,27 +270,32 @@ direction would break programs. Weft's shares already end with their owner.
 ### 6.2 Hyphae sent into each other
 
 If end A waits inside hypha B, and an end of B waits inside A, nobody can claim
-either and the kernel would keep both for ever. Linux collects such loops with a
-garbage collector, which has been exploited in the wild (CVE-2021-0920).
+either. Linux keeps such loops alive and collects them with a garbage collector,
+which has been exploited in the wild (CVE-2021-0920).
 
-We refuse the loop when the offer is made:
+Here a loop is allowed and cannot last. Every waiting offer belongs to a living
+process that holds its own end (6.1). When that process closes the end or exits, its
+offers end, and whatever they held is released. Until then the process pays for them
+and can drop them.
 
-- An end can wait in **at most one** place at a time. A second offer of it is `EBUSY`.
-- To offer end X toward end D, the kernel walks from D to the end D is itself waiting
-  at, and so on. If it meets X, or the chain is longer than 8, the offer is `ELOOP`.
+`specs/mycelium.tla` checks this: with that rule alone nothing is ever left behind, in
+states where two processes have offered two hyphae into each other. The first version of
+this design also refused loops when the offer was made: an end could wait in one
+place only, a chain could not be longer than 8, and one lock guarded all of it. The
+operator removed that (vote 13), because the model shows it adds nothing.
 
-Every waiting end then has one parent and there is no loop, so closing the last
-usable end always releases everything under it. One lock guards the parent links. It is
-taken only when an end is offered, claimed or dropped, and when an end with offers
-waiting closes. Release goes through a list and not by recursion.
+**It has to come back if offers may ever outlive their maker** (6.1, with MM-2). The same
+model shows both halves: without either rule a loop leaks, and with the loop rule alone
+nothing leaks but nobody living pays.
 
-A simpler rule, "an end that is waiting may have no end sent toward it", was
-rejected. WebKit's web process sends the GPU process one end of a new hypha by way
-of the UI process, and at once sends another end over that hypha
-(`WebProcess.cpp`, `RemoteRenderingBackendProxy.cpp`).
+What the limit of 8 did protect was the kernel's stack (corona's review). Releasing an end
+drops the offers waiting at it, and one of those can hold the last reference to another
+end. A program can build such a chain as long as its limit allows. Therefore:
 
-This argument holds only while nothing else that can be offered can itself hold a
-hypha end. Memory cannot. Loom rings can, and never cross (I-5).
+- Release works from a **list, never by recursion**: the offers are unhooked under the
+  hypha's lock and released one by one outside it.
+- The maker's **count, and later its account, stays until the last of those releases** has
+  given its pages back. If another thread finishes the list, it holds its own reference.
 
 ### 6.3 Which devices may ever be allowed
 
@@ -305,7 +311,7 @@ Hypha ends and waterholes pass both. A file served over 9P fails both. Closing o
 a message to its server. A directory would let a confined receiver walk from it, outside
 its own root (I-28), and a file opened under a legate would outlive the legate's scope in
 another process (I-25). Moving the 9P close off the closing process would therefore not be
-enough to admit them. A 9P file whose session runs over a hypha would also break 6.2.
+enough to admit them.
 
 Letting another device opt in is a change to an audit-trigger surface.
 
@@ -352,7 +358,8 @@ The content process is assumed to be compromised. What it can do through a hypha
 | Shrink memory being read | Impossible, the size is fixed |
 | Hand over memory that faults when touched | Impossible: all pages exist, and mapping builds the page tables |
 | Keep the chrome's memory for ever | It can keep what it was given until it exits or is killed. Killing it releases everything |
-| Send hyphae into each other | Refused with `ELOOP` |
+| Send hyphae into each other | Allowed and harmless: they end when the sender closes or exits, and count against it until then |
+| Build a long chain of them, to exhaust the kernel's stack when it is released | Release works from a list (6.2) |
 | Die halfway | The messages already sent are readable, then 0. A message is never half there. Offers not yet claimed have ended, and claiming one fails |
 
 ### Taking authority back
@@ -491,7 +498,7 @@ tree with no `/srv`.
 | Stage | What | Proof |
 |---|---|---|
 | 1 | Scripture commit: this document, I-4, ARCH 6.5, 10.1 and 18, HALCYON 14.7 | the votes |
-| 2 | Models: `handles.tla` with waiting offers; a new model for ends, loops, release and wake-ups | each rule has a broken variant that fails |
+| 2 | Models: `handles.tla` with offers; `mycelium.tla` for offers, their end and their cost; `hypha.tla` for the queue and its wake-ups | each rule has a broken variant that fails |
 | 3 | Kernel: the hypha | suite; the wake-up model |
 | 4 | Kernel: the waterhole, shared mapping, shared futex key | suite; `burrow.tla`, `torpor.tla` and their broken variants |
 | 5 | Kernel: offer and claim; spawn with a root | suite |
@@ -507,8 +514,9 @@ works.
 right; offering a device that has not opted in; claiming from the wrong end, twice, or
 after a drop; claiming with the wrong kind, too large, or too few rights; writing, mapping
 or raising a read-only object; mapping one executable; changing the size twice; using an
-end after the other is closed; a peer that dies while the other waits; a loop of one, two
-and nine; an offer whose sender closes its end, and one whose sender exits, seen by a
+end after the other is closed; a peer that dies while the other waits; a loop of one and
+of two, each ended by a close and by an exit; a chain of hyphae as long as the limit allows,
+closed from one end and ended by its maker's exit; an offer whose sender closes its end, and one whose sender exits, seen by a
 parent that waited; two holders claiming one number at once; a map that runs out of memory
 partway, with the count, the mapping and the tables all given back; holding across `exec`; touching every page of a
 waterhole in a process whose own page limit is used up; each limit, at the limit and one

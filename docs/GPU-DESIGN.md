@@ -2748,8 +2748,16 @@ The census:
   update. That is not adopted here. It goes to the operator, with a measurement
   of the flush holds that remain once readbacks park. A synchronous step queued
   behind a client's backlog retires behind it through its own fence, so a flush
-  normally follows a drained queue. A flush still holds QEMU when a client
-  publishes between the step before it and the flush.
+  sent after that step's answer follows a drained queue. Lictor therefore sends
+  an upload and its flush, and a blob bind and its flush, one after the other on
+  a virgl device. W-4 C published each as a pair under one wait, which decodes
+  the flush right behind the first command, with the backlog still queued: a
+  test that filled the queue saw a present wait 1355 to 1408 ms, against 593 to
+  698 ms with no pair in the way (thyla-pi, 2026-12-22). The pair had gained
+  nothing on this host when it landed (47.6 frames a second before, 47.5
+  after), and it stays on a device without virgl, where no GPU job is queued. A
+  flush still holds QEMU when a client publishes between the step before it and
+  the flush.
 - **TRANSFER_TO_HOST_3D into a busy resource.** mesa's write map waits for the
   jobs that read the resource. Lictor cannot see which resources a chain's
   opaque stream names, so parking uploads would drain the context at every
@@ -2938,6 +2946,28 @@ block the serve loop, and seat input with it. Neither was taken.
   4). They would otherwise ask again, and on a device that is late every time they
   would never end. A free is owed instead and sent again. A compositor's own command
   was already answered as failed with its outcome unknown, and stays so.
+- **What the display missed is owed to it.** A push, a flush or a present that
+  a stall refused, or whose answer missed the deadline, leaves old pixels on the
+  display, and nothing would draw them again. The compositor keeps what did not
+  arrive (`tapestryd/src/owed.rs`) and sends it in the first pass after the
+  revival, or later at a growing pace if stalls go on meeting it:
+  - an upload of its buffer, rect by rect and never as their hull. Where the GPU
+    composes, the buffer holds no client pixels, so a hull would blank the panes
+    between two borders. A rect the GPU has drawn since is taken out;
+  - a flush of pixels the resource already holds, as one hull;
+  - a structural repaint as another structural repaint, which has every client
+    draw. More than 32 rects become one too;
+  - a present that failed as a request to its client to draw, since a client
+    need not try again of itself. The same for a Vulkan flip, or a switch to
+    another source, whose bind the stall refused: that present is answered as
+    done, so its client cannot know (`warp-prove img-direct` shows an image each
+    way behind a stall and draws only when asked).
+  One pass sends for 500 ms at most, and what is left waits for the next.
+  Only a stall owes. A command the device answered with a refusal would be
+  refused again. A renderer whose presents fail goes on for 60 s
+  (`libtapestry::PresentWatch`), past the 30 s in which a stall ends: a count of
+  failures, 240 of them until 2026-12-22, was about 4 s of a stall on direct
+  scanout, and ended the terminal or logged the session out.
 - **DEAD at `FENCE_ABANDON_MS` without a retirement.** A stall that lasts the
   fenced lane's own abandonment bound (30 s) means a dead device. The latch is
   then the old one: permanent, with every fenced slot released as abandoned.
@@ -3126,7 +3156,8 @@ block the serve loop, and seat input with it. Neither was taken.
 
 **What a stall costs tapestryd.** During a stall, every request tapestryd makes
 other than a retirement fails at once, and the present path skips frames. A
-retirement parks, and tapestryd's proxy reads its reply with no deadline, so
+retirement parks, but for the two that lictor takes as a debt (below), and
+tapestryd's proxy reads its reply with no deadline, so
 the compositor's own loop blocks on it until the engine revives, dies, or the
 30 s park bound is reached. That cost is the price of keeping every pin until
 the device has retired the chain.
@@ -3144,6 +3175,45 @@ end, so a retirement that only a poisoned holder blocks is admitted at once. One
 that a chain in flight blocks still parks, within the bound, which keeps the barrier
 for the short case. Another client's poison then costs a surface nothing.
 
+**Two of them wait for no chain** (operator vote M115, 2026-12-22, which takes them
+out of vote 49's park): a resource's free (`ResourceUnref`) and a host object's
+retire (`RetireHost3dRing`). A program may give memory back while its own job runs,
+and the compositor, blocked on the reply, stopped every program's display for as
+long as the job took. Lictor takes both as a debt at once (`Device::takes`), the
+same debt that a poisoned chain makes (below), and new chains of that context wait
+behind it, so only that program's own work waits. One that lictor cannot take (a
+resource on the display, a full debt) parks as before, because a refusal would lose
+its object.
+
+The park was also the only brake on a program that allocates and frees in a loop
+beside a long job. So lictor charges a context for the host objects it has given back
+and lictor still has, whether a chain or a mapping keeps them, until the ledger's
+entry is gone (`Objects::host_room`). A context that owes any may name at most
+`CTX_HOSTMEM_MAX` bytes and `CTX_HOST_OBJECTS` objects, those it holds included. Over
+that a mint is refused as out of memory, with nothing made. A correct program can meet
+that near its budget: memory it frees while a later frame is on the GPU counts until
+that frame ends. The destroy used to wait there instead.
+
+**A program's textures have a share of the host's memory** (operator vote M117,
+2026-12-22). A client declares the guest backing of a virgl resource, and Mesa declares
+one page for a texture that it never reads back, so the 64 MiB guest cap says nothing of
+what the host keeps. Lictor charges the size of what was asked for: every level, layer
+and sample, at the format's bytes per texel (`texture::host_bytes`). One program may have
+1 GiB (`limits::PROGRAM_TEXTURE_MAX`), and all of them 3 GiB (`TEXTURE_MAX`) with the
+compositor's own textures, which count but are never refused. A client's surface is one
+of those: as much guest memory lies behind it, and that is its bound. The payer is the
+peer process of the connection, so a second connection gives no second share. The charge ends
+with the ledger's entry, as above. Past the share a create is refused as out of memory
+before anything is made. The numbers are a start, to be set after a measurement.
+
+It is a limit on programs that go wrong, not on hostile ones. A GL stream can carry
+`VIRGL_CCMD_PIPE_RESOURCE_CREATE`, which makes a texture that no request names, and a
+Vulkan stream allocates device memory with `vkAllocateMemory`. Lictor reads no stream
+(section 2.1), so neither is counted. No driver that we ship sends the first. A texture
+that a stream still uses when its resource is freed (a sampler view holds it) stays in
+the host until the view or the context ends, and is charged no more. And a process that
+a program starts is another payer: three of them can hold the whole.
+
 A HOST3D ring or device-memory blob (`RetireHost3dRing`, `DropHost3dRing`) is the
 exception after admission. The retirement waits for its chains as any does, but
 its free waits for the clients' mappings, not for chains: freed at once when only
@@ -3160,8 +3230,8 @@ thread, but they resolve resource ids through the context's table, which the fre
 empties, so a late one misses. That thread is the trusted host half (8 and 9.2),
 and no chain gate could cover it, since it is not a chain.
 
-Admitted with a holder still there, a retirement is refused, its pins kept, with two
-exceptions, a resource's free and a host object's retire (`RetireHost3dRing`): lictor
+Admitted with a holder still there, a retirement is refused, its pins kept, but for
+a resource's free and a host object's retire (`RetireHost3dRing`): lictor
 takes each as a debt. The ledger entry retires and the free
 is owed unsent; the owed-free pass sends it once no chain on the device can reach
 the resource,

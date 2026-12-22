@@ -350,7 +350,7 @@ pub enum Request {
     CtxDestroy { ctx_id: u32 },
     CtxAttachResource { ctx_id: u32, resource_id: u32 },
     CtxDetachResource { ctx_id: u32, resource_id: u32 },
-    ResourceCreate3d { resource_id: u32, target: u32, format: u32, bind: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32, flags: u32 },
+    ResourceCreate3d { resource_id: u32, target: u32, format: u32, bind: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32, flags: u32, payer: u64 },
     SetScanout { resource_id: u32, w: u32, h: u32 },
     SetScanoutBlob { resource_id: u32, w: u32, h: u32, format: u32, stride: u32 },
     SetScanoutBlobThenFlush { resource_id: u32, w: u32, h: u32, format: u32, stride: u32 },
@@ -393,6 +393,9 @@ pub enum Request {
     /// Test lever: one stall shot on the owed-free pass's next command for
     /// `resource_id`'s free, for a bounded time; the broker bounds how often.
     TestOwedStall { resource_id: u32 },
+    /// Test lever: the engine stalls now and answers again after `ms`, as a
+    /// device busy that long does.
+    TestStallFor { ms: u32 },
     FencedHeld,
     TestFencedFree,
     CompSlotState,
@@ -402,6 +405,8 @@ pub enum Request {
     EngineDead,
     /// The frees the broker owes the device and repeats (`Frees`).
     FreesOwed,
+    /// The host memory of textures and buffers (`TextureUse`).
+    TextureUse,
     InputInfo { index: u32 },
     InputDrain { index: u32 },
     SeatState,
@@ -736,6 +741,11 @@ pub const TEST_SET_ASIDE_WORD: &[u8] = b"thylacine.test-set-aside";
 /// Declares a boot whose device answers each command of the gap after a dead
 /// compositor past its deadline. No request arms it.
 pub const TEST_GAP_LATE_WORD: &[u8] = b"thylacine.test-gap-late";
+/// The same as `TEST_LEVERS_WORD` for a stall of a chosen length (`Request::TestStallFor`).
+pub const TEST_STALL_FOR_WORD: &[u8] = b"thylacine.test-stall-for";
+/// The longest such stall: under the 30 s after which an unanswered chain is
+/// given up and the engine is dead.
+pub const TEST_STALL_FOR_MAX_MS: u32 = 20_000;
 /// Whether a kernel command line holds `word`, whole: ended by white space,
 /// a NUL (the FDT property carries one) or the line's end. The empty word is
 /// on no line: a split leaves empty pieces, and they declare nothing.
@@ -750,10 +760,13 @@ pub type Drained = (u64, u32, Vec<(u16, u16, u32)>);
 /// a seat episode ends, and in-flight chains retire. A retirement nothing can
 /// clear is admitted at once, and one parked `PARK_BOUND_MS` is admitted
 /// whatever the cause; either way `Device::execute` refuses it, keeping every
-/// pin, and the caller degrades instead of waiting forever on a reply.
-pub fn admit(request: &Request, phase: u32, hold: Hold, parked_ms: u64) -> bool {
+/// pin, and the caller degrades instead of waiting forever on a reply. `takes`:
+/// the broker takes the free as a debt (`Device::takes`, operator vote 115), so
+/// the caller waits for no chain: it serves every program, and the chain may be
+/// one program's long job.
+pub fn admit(request: &Request, phase: u32, hold: Hold, takes: bool, parked_ms: u64) -> bool {
     request.seat()
-        || (phase == 0 && (!request.retires() || hold != Hold::Parks || parked_ms >= PARK_BOUND_MS))
+        || (phase == 0 && (!request.retires() || takes || hold != Hold::Parks || parked_ms >= PARK_BOUND_MS))
 }
 /// The longest a retirement waits for quiescence before it is refused: the
 /// bound every fenced chain already carries (backend gpu.rs asserts the two
@@ -1181,7 +1194,7 @@ impl Wire for Request {
             Self::CtxDestroy { ctx_id } => { 26u16.put(out); ctx_id.put(out); },
             Self::CtxAttachResource { ctx_id, resource_id } => { 27u16.put(out); ctx_id.put(out); resource_id.put(out); },
             Self::CtxDetachResource { ctx_id, resource_id } => { 28u16.put(out); ctx_id.put(out); resource_id.put(out); },
-            Self::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags } => { 29u16.put(out); resource_id.put(out); target.put(out); format.put(out); bind.put(out); width.put(out); height.put(out); depth.put(out); array_size.put(out); last_level.put(out); nr_samples.put(out); flags.put(out); },
+            Self::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, payer } => { 29u16.put(out); resource_id.put(out); target.put(out); format.put(out); bind.put(out); width.put(out); height.put(out); depth.put(out); array_size.put(out); last_level.put(out); nr_samples.put(out); flags.put(out); payer.put(out); },
             Self::SetScanout { resource_id, w, h } => { 30u16.put(out); resource_id.put(out); w.put(out); h.put(out); },
             Self::SetScanoutBlob { resource_id, w, h, format, stride } => { 32u16.put(out); resource_id.put(out); w.put(out); h.put(out); format.put(out); stride.put(out); },
             Self::SetScanoutBlobThenFlush { resource_id, w, h, format, stride } => { 33u16.put(out); resource_id.put(out); w.put(out); h.put(out); format.put(out); stride.put(out); },
@@ -1211,6 +1224,7 @@ impl Wire for Request {
             Self::TestStallShot => { 70u16.put(out); },
             Self::TestOwedDefer { ctx_id, on } => { 72u16.put(out); ctx_id.put(out); on.put(out); },
             Self::TestOwedStall { resource_id } => { 73u16.put(out); resource_id.put(out); },
+            Self::TestStallFor { ms } => { 76u16.put(out); ms.put(out); },
             Self::FencedHeld => { 55u16.put(out); },
             Self::TestFencedFree => { 56u16.put(out); },
             Self::CompSlotState => { 57u16.put(out); },
@@ -1219,6 +1233,7 @@ impl Wire for Request {
             Self::FencedInFlight => { 60u16.put(out); },
             Self::EngineDead => { 61u16.put(out); },
             Self::FreesOwed => { 71u16.put(out); },
+            Self::TextureUse => { 77u16.put(out); },
             Self::InputInfo { index } => { 62u16.put(out); index.put(out); },
             Self::InputDrain { index } => { 63u16.put(out); index.put(out); },
             Self::SeatState => { 64u16.put(out); },
@@ -1258,7 +1273,7 @@ impl Wire for Request {
             26 => Self::CtxDestroy { ctx_id: <u32>::get(r)? },
             27 => Self::CtxAttachResource { ctx_id: <u32>::get(r)?, resource_id: <u32>::get(r)? },
             28 => Self::CtxDetachResource { ctx_id: <u32>::get(r)?, resource_id: <u32>::get(r)? },
-            29 => Self::ResourceCreate3d { resource_id: <u32>::get(r)?, target: <u32>::get(r)?, format: <u32>::get(r)?, bind: <u32>::get(r)?, width: <u32>::get(r)?, height: <u32>::get(r)?, depth: <u32>::get(r)?, array_size: <u32>::get(r)?, last_level: <u32>::get(r)?, nr_samples: <u32>::get(r)?, flags: <u32>::get(r)? },
+            29 => Self::ResourceCreate3d { resource_id: <u32>::get(r)?, target: <u32>::get(r)?, format: <u32>::get(r)?, bind: <u32>::get(r)?, width: <u32>::get(r)?, height: <u32>::get(r)?, depth: <u32>::get(r)?, array_size: <u32>::get(r)?, last_level: <u32>::get(r)?, nr_samples: <u32>::get(r)?, flags: <u32>::get(r)?, payer: <u64>::get(r)? },
             30 => Self::SetScanout { resource_id: <u32>::get(r)?, w: <u32>::get(r)?, h: <u32>::get(r)? },
             32 => Self::SetScanoutBlob { resource_id: <u32>::get(r)?, w: <u32>::get(r)?, h: <u32>::get(r)?, format: <u32>::get(r)?, stride: <u32>::get(r)? },
             33 => Self::SetScanoutBlobThenFlush { resource_id: <u32>::get(r)?, w: <u32>::get(r)?, h: <u32>::get(r)?, format: <u32>::get(r)?, stride: <u32>::get(r)? },
@@ -1288,6 +1303,7 @@ impl Wire for Request {
             70 => Self::TestStallShot,
             72 => Self::TestOwedDefer { ctx_id: <u32>::get(r)?, on: <bool>::get(r)? },
             73 => Self::TestOwedStall { resource_id: <u32>::get(r)? },
+            76 => Self::TestStallFor { ms: <u32>::get(r)? },
             55 => Self::FencedHeld,
             56 => Self::TestFencedFree,
             57 => Self::CompSlotState,
@@ -1296,6 +1312,7 @@ impl Wire for Request {
             60 => Self::FencedInFlight,
             61 => Self::EngineDead,
             71 => Self::FreesOwed,
+            77 => Self::TextureUse,
             62 => Self::InputInfo { index: <u32>::get(r)? },
             63 => Self::InputDrain { index: <u32>::get(r)? },
             64 => Self::SeatState,
@@ -1374,6 +1391,11 @@ impl From<&crate::backend::gpu::Gpu> for Stats {
             restores_blank: g.restores_blank }
     }
 }
+/// What textures and buffers take of the host's memory (`texture::host_bytes`): all now,
+/// then the most that one program and that all have had since the broker started.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureUse { pub all: u64, pub program_peak: u64, pub all_peak: u64 }
+record!(TextureUse { all: u64, program_peak: u64, all_peak: u64 });
 /// A host allocation's description. A mapping arrives through Rweft, on the
 /// broker's ring fid or on a client's own, never as an address in a ctl reply.
 /// `soiled`: a test build of the broker left a pattern in the new object, so what
@@ -1396,7 +1418,7 @@ mod admission_tests {
             Request::Flush { resource_id: 1, x: 0, y: 0, w: 1, h: 1 }, Request::EngineDead,
             Request::TestArmLatch, Request::TestArmChained, Request::TestArmRestore, Request::TestStallShot,
             Request::TestOwedDefer { ctx_id: 1, on: true }, Request::TestOwedStall { resource_id: 1 },
-            Request::FreesOwed, Request::ShareHost3dRing { resource_id: 1 }]
+            Request::TestStallFor { ms: 1 }, Request::FreesOwed, Request::TextureUse, Request::ShareHost3dRing { resource_id: 1 }]
     }
     fn seat() -> Vec<Request> {
         vec![Request::InputInfo { index: 0 }, Request::InputDrain { index: 0 }, Request::SeatState,
@@ -1446,20 +1468,27 @@ mod admission_tests {
     fn a_retirement_nothing_can_clear_runs_to_its_refusal() {
         // Parked, it would wait on what may never end, and the compositor
         // blocks on the reply for as long as the bound.
-        for r in retirements() { assert!(admit(&r, 0, Hold::Refused, 0), "{r:?} parked on what may never end"); }
+        for r in retirements() { assert!(admit(&r, 0, Hold::Refused, false, 0), "{r:?} parked on what may never end"); }
     }
     #[test]
     fn a_retirement_waits_for_a_chain_in_flight_on_a_live_engine() {
         for r in retirements() {
-            assert!(!admit(&r, 0, Hold::Parks, 0), "{r:?} ran before its chains retired");
-            assert!(admit(&r, 0, Hold::Clear, 0), "{r:?} parked with nothing in its way");
+            assert!(!admit(&r, 0, Hold::Parks, false, 0), "{r:?} ran before its chains retired");
+            assert!(admit(&r, 0, Hold::Clear, false, 0), "{r:?} parked with nothing in its way");
+        }
+    }
+    #[test]
+    fn a_free_the_broker_takes_waits_for_no_chain() {
+        for r in retirements() {
+            assert!(admit(&r, 0, Hold::Parks, true, 0), "{r:?} parked though it was taken");
+            assert!(!admit(&r, 1, Hold::Parks, true, 0), "{r:?} ran in an episode");
         }
     }
     #[test]
     fn a_retirement_parked_to_the_bound_runs_to_its_refusal() {
         for r in retirements() {
-            assert!(!admit(&r, 0, Hold::Parks, PARK_BOUND_MS - 1), "{r:?} ran before the bound");
-            assert!(admit(&r, 0, Hold::Parks, PARK_BOUND_MS), "{r:?} still parked at the bound");
+            assert!(!admit(&r, 0, Hold::Parks, false, PARK_BOUND_MS - 1), "{r:?} ran before the bound");
+            assert!(admit(&r, 0, Hold::Parks, false, PARK_BOUND_MS), "{r:?} still parked at the bound");
         }
     }
     #[test]
@@ -1545,7 +1574,9 @@ mod admission_tests {
             for r in retirements().into_iter().chain(ordinary()) {
                 for held in [Hold::Clear, Hold::Parks, Hold::Refused] {
                     for parked in [0, PARK_BOUND_MS, u64::MAX] {
-                        assert!(!admit(&r, phase, held, parked), "{r:?} ran in phase {phase}");
+                        for takes in [false, true] {
+                            assert!(!admit(&r, phase, held, takes, parked), "{r:?} ran in phase {phase}");
+                        }
                     }
                 }
             }
@@ -1632,9 +1663,9 @@ mod admission_tests {
     #[test]
     fn seat_traffic_and_ordinary_work_run_whatever_the_hold() {
         for held in [Hold::Clear, Hold::Parks, Hold::Refused] {
-            for r in ordinary() { assert!(admit(&r, 0, held, 0), "{r:?}"); }
+            for r in ordinary() { assert!(admit(&r, 0, held, false, 0), "{r:?}"); }
             for phase in [0, 1, 2, 3, 4] {
-                for r in seat() { assert!(admit(&r, phase, held, 0), "{r:?} in phase {phase}"); }
+                for r in seat() { assert!(admit(&r, phase, held, false, 0), "{r:?} in phase {phase}"); }
             }
         }
     }
@@ -2034,6 +2065,39 @@ mod cursor_wire_tests {
         }
         let alone = b"thylacine.test-latch-restore\0";
         assert!(!bootarg_declared(alone, TEST_LEVERS_WORD) && !bootarg_declared(alone, TEST_CHAINED_WORD));
+    }
+    #[test]
+    fn the_timed_stall_has_its_own_opcode_and_word() {
+        let mut bytes = Vec::new();
+        Request::TestStallFor { ms: 6000 }.put(&mut bytes);
+        assert_eq!(bytes, [1, 0, 76, 0, 0x70, 0x17, 0, 0]);
+        let mut r = Reader::new(&bytes).unwrap();
+        assert!(matches!(Request::get(&mut r).unwrap(), Request::TestStallFor { ms: 6000 }));
+        r.finish().unwrap();
+        assert!(!bootarg_declared(b"thylacine.test-latch-dead thylacine.test-gap-late\0", TEST_STALL_FOR_WORD));
+        let alone = b"thylacine.test-stall-for\0";
+        for other in [TEST_LEVERS_WORD, TEST_CHAINED_WORD, TEST_RESTORE_WORD, TEST_SET_ASIDE_WORD, TEST_GAP_LATE_WORD] {
+            assert!(!bootarg_declared(alone, other));
+        }
+    }
+    #[test]
+    fn a_texture_names_its_payer_and_the_census_has_its_own_opcode() {
+        let mut bytes = Vec::new();
+        Request::ResourceCreate3d { resource_id: 1, target: 2, format: 3, bind: 4, width: 5, height: 6, depth: 7,
+            array_size: 8, last_level: 9, nr_samples: 10, flags: 11, payer: 0x0102_0304_0506_0708 }.put(&mut bytes);
+        assert_eq!((bytes.len(), &bytes[..4], &bytes[48..]), (56, &[1, 0, 29, 0][..], &[8, 7, 6, 5, 4, 3, 2, 1][..]));
+        let mut r = Reader::new(&bytes).unwrap();
+        assert!(matches!(Request::get(&mut r).unwrap(), Request::ResourceCreate3d { nr_samples: 10, flags: 11, payer: 0x0102_0304_0506_0708, .. }));
+        r.finish().unwrap();
+        let mut bytes = Vec::new();
+        Request::TextureUse.put(&mut bytes);
+        assert_eq!(bytes, [1, 0, 77, 0]);
+        let mut r = Reader::new(&bytes).unwrap();
+        assert!(matches!(Request::get(&mut r).unwrap(), Request::TextureUse));
+        r.finish().unwrap();
+        let (mut bytes, u) = (Vec::new(), TextureUse { all: 1, program_peak: 2, all_peak: 3 });
+        u.put(&mut bytes);
+        assert_eq!(TextureUse::get(&mut Reader::new(&bytes).unwrap()).unwrap(), u);
     }
     #[test]
     fn the_owed_frees_query_has_its_own_opcode() {

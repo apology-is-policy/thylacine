@@ -325,6 +325,18 @@ pub extern "C" fn rs_main() -> i64 {
         return 0;
     }
 
+    // The display device answers nothing for that many ms, on a boot that allows
+    // it (tools/interactive/ls-gpu-stall.exp).
+    if libthyla_rs::env::args().get_str(1) == Some("stall") {
+        let ms = libthyla_rs::env::args().get_str(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let root = unsafe {
+            t_open(T_WALK_OPEN_FROM_ROOT, b"/srv/warp".as_ptr(), 9, T_OREAD)
+        };
+        let begun = root >= 0 && write_ctl(root, "ctl", &format!("warp-stall-for {}", ms));
+        t_putstr(&format!("warp-prove: stall of {} ms {}\n", ms, if begun { "begun" } else { "REFUSED" }));
+        return if begun { 0 } else { 1 };
+    }
+
     // #240 observation mode. Its own argv verb rather than a leg of the
     // battery: it spends 45 s waiting on a 30 s timeout, and the Warp-2
     // gate's whole value is being fast enough to run every time.
@@ -409,6 +421,11 @@ pub extern "C" fn rs_main() -> i64 {
     // ring-ownership isolation. Venus-gated (SKIPs on 2D / virgl-without-venus).
     if libthyla_rs::env::args().get_str(1) == Some("ring-xproc") {
         return ring_xproc_prove();
+    }
+
+    // The other program of ring-xproc's texture share: one texture, and whether it was made.
+    if libthyla_rs::env::args().get_str(1) == Some("texture-one") {
+        return texture_one();
     }
 
     // W-3c-1: the presentable ABI over the wire (walk/write/read/destroy/
@@ -1163,6 +1180,100 @@ fn img_direct_fail(msg: &str) -> ! {
     unsafe { t_exits(1) }
 }
 
+/// Whether the display is bound to this ctx's img `handle`.
+fn img_bound(warp: i64, ctx: u32, handle: u32) -> bool {
+    parse_field(&open_read_string(warp, &format!("ctx/{}/img/{}/info", ctx, handle)), "bound") == Some(1)
+}
+
+/// How a client puts its other image on the display: a swapchain's flip, or one of the two
+/// presents that complete a switch of the surface's source.
+#[derive(Clone, Copy)]
+enum Put {
+    Flip,
+    SwitchPoke,
+    SwitchPresent,
+}
+
+/// The client shows img `to` while the device answers nothing, and is told that this
+/// succeeded. So it presents nothing more by itself, and once the device answers, the
+/// compositor must ask it to draw (GPU-DESIGN.md 4.5.15).
+fn img_put_behind_stall(surf: &mut tapestry::Surface, warp: i64, ctx: u32, put: Put, what: &str, to: u32) {
+    use libthyla_rs::time::{sleep, Duration, Instant};
+    const STALL_MS: u64 = 3000;
+    let ctl = format!("ctx/{}/ctl", ctx);
+    let poke = format!("present-to {} img {}", surf.id, to);
+    let source = format!("glsrc {}", ctx);
+    // An older request to draw must not answer for this one: none for 200 ms.
+    let mut quiet = 0;
+    while quiet < 10 {
+        match surf.poll_event() {
+            Ok(Some(_)) => quiet = 0,
+            Ok(None) => {
+                quiet += 1;
+                let _ = sleep(Duration::from_millis(20));
+            }
+            Err(_) => img_direct_fail(&format!("{}: the surface ended before the stall", what)),
+        }
+    }
+    if img_bound(warp, ctx, to) || !img_bound(warp, ctx, 1 - to) {
+        img_direct_fail(&format!("{}: img {} is not the one on the display", what, 1 - to));
+    }
+    if !write_ctl(warp, "ctl", &format!("warp-stall-for {}", STALL_MS)) {
+        img_direct_fail(&format!("{}: the stall was refused: the boot does not declare it, or one stands", what));
+    }
+    let t0 = Instant::now();
+    let told = match put {
+        Put::Flip => write_ctl(warp, &ctl, &poke),
+        Put::SwitchPoke => {
+            surf.surface_ctl("glsrc off").is_ok()
+                && surf.surface_ctl(&source).is_ok()
+                && write_ctl(warp, &ctl, &poke)
+        }
+        Put::SwitchPresent => {
+            surf.surface_ctl("glsrc off").is_ok()
+                && write_ctl(warp, &ctl, &poke)
+                && surf.surface_ctl(&source).is_ok()
+                && surf.present(None).is_ok()
+        }
+    };
+    if !told {
+        img_direct_fail(&format!("{}: the client was told of the refusal, so this tests nothing", what));
+    }
+    if img_bound(warp, ctx, to) {
+        img_direct_fail(&format!("{}: the device took it: the stall was not in its way", what));
+    }
+    let asked = loop {
+        let ms = t0.elapsed().as_millis() as u64;
+        if ms > STALL_MS + 10_000 {
+            img_direct_fail(&format!("{}: a present that a stall refused was never asked for again", what));
+        }
+        match surf.poll_event() {
+            Ok(Some(ev)) if ev.kind == tapestry::TEV_CONFIGURE => {
+                if surf.handle_configure(&ev).is_err() {
+                    img_direct_fail(&format!("{}: the configure that asks for a draw failed", what));
+                }
+                break ms;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = sleep(Duration::from_millis(20));
+            }
+            Err(_) => img_direct_fail(&format!("{}: the surface ended with the stall", what)),
+        }
+    };
+    if asked + 500 < STALL_MS {
+        img_direct_fail(&format!("{}: asked to draw after {} ms, while the device answered nothing", what, asked));
+    }
+    let drawn = match put {
+        Put::SwitchPresent => surf.present(None).is_ok(),
+        _ => write_ctl(warp, &ctl, &poke),
+    };
+    if !drawn || !img_bound(warp, ctx, to) {
+        img_direct_fail(&format!("{}: what the client drew when asked is not on the display", what));
+    }
+    t_putstr(&format!("warp-prove: IMG-DIRECT {}: asked to draw after {} ms, and on the display\n", what, asked));
+}
+
 /// W-3c-2: the presentable DIRECT arm, end-to-end over the wire -- the
 /// generalized `present-to <surface> img <n>` consent, the F16 pending
 /// switch completing on SET_SCANOUT_BLOB, and the display-safe
@@ -1183,7 +1294,13 @@ fn img_direct_prove() -> i64 {
     // The surface half of the mutual adoption, DISPLAY-sized: reconcile
     // takes a surface Direct only when the one visible leaf matches the
     // head, so the zoom can only complete on this shape.
-    let mut surf = match Surface::open(dw, dh) {
+    // The waits below have a bound, so they poll, and a poll sees events only on a
+    // ring that the kernel drives.
+    let ring = match tapestry::EventRing::connect_sqpoll() {
+        Ok(r) => r,
+        Err(_) => img_direct_fail("tapestry event ring"),
+    };
+    let mut surf = match Surface::open_on(&ring, dw, dh) {
         Ok(s) => s,
         Err(_) => img_direct_fail("tapestry surface open"),
     };
@@ -1242,6 +1359,32 @@ fn img_direct_prove() -> i64 {
     }
     t_putstr(&format!("warp-prove: IMG-DIRECT bound observed (res {})\n", res));
 
+    // A second image, for the flips. On a device that answers, a flip binds at once.
+    if !write_ctl(
+        warp,
+        &format!("ctx/{}/img/new", ctx),
+        &format!("1 {} {} {} {} 0", dw, dh, VIRGL_FORMAT_B8G8R8A8_UNORM, stride),
+    ) {
+        img_direct_fail("a second display-sized presentable was refused");
+    }
+    for h in [1, 0] {
+        if !write_ctl(warp, &format!("ctx/{}/ctl", ctx), &format!("present-to {} img {}", surf.id, h))
+            || !img_bound(warp, ctx, h)
+        {
+            img_direct_fail(&format!("a flip to img {} did not bind it", h));
+        }
+    }
+    img_put_behind_stall(&mut surf, warp, ctx, Put::Flip, "a flip", 1);
+    img_put_behind_stall(&mut surf, warp, ctx, Put::SwitchPoke, "a switch by a poke", 0);
+    img_put_behind_stall(&mut surf, warp, ctx, Put::SwitchPresent, "a switch by a present", 1);
+    // Img 0 is the one destroyed on the display.
+    if !write_ctl(warp, &format!("ctx/{}/ctl", ctx), &format!("present-to {} img 0", surf.id))
+        || !img_bound(warp, ctx, 0)
+        || !write_ctl(warp, &format!("ctx/{}/img/1/ctl", ctx), "destroy")
+    {
+        img_direct_fail("the flip back to img 0, and img 1's destroy");
+    }
+
     // Destroy WHILE BOUND -- the display-safe teardown's first client-driven
     // execution: consent must clear server-side, the display must survive
     // the unbind, and the surface's own weave arm takes the scanout back at
@@ -1263,7 +1406,7 @@ fn img_direct_prove() -> i64 {
     let _ = write_ctl(warp, &format!("ctx/{}/ctl", ctx), "present-to off");
     let _ = write_ctl(warp, &format!("ctx/{}/ctl", ctx), "destroy");
     t_putstr(&format!(
-        "warp-prove: IMG-DIRECT PASS (armed -> bound -> destroyed-while-bound -> restored; ctx {} res {} {}x{})\n",
+        "warp-prove: IMG-DIRECT PASS (armed -> bound -> 3 presents behind a stall asked for again -> destroyed-while-bound -> restored; ctx {} res {} {}x{})\n",
         ctx, res, dw, dh
     ));
     0
@@ -1550,10 +1693,16 @@ fn ring_xproc_prove() -> i64 {
 
     // === Phase 3: a retire that a poisoned chain stands in the way of ===
     let [back, busy] = xproc_owed_retire();
+
+    // === Phase 4: a retire beside the program's own running job ===
+    let (took, freed) = xproc_busy_retire();
+
+    // === Phase 5: the host memory one program's textures may take ===
+    let fit = xproc_texture_share();
     unsafe { t_close(root) };
     t_putstr(&format!(
-        "WARP-RING-XPROC PASS (park-on-mapped-retire + park-held-under-refcount + reclaim-on-release + cross-conn ring isolation + owed retire paid after {} ms, and beside a live context after {} ms)\n",
-        back, busy
+        "WARP-RING-XPROC PASS (park-on-mapped-retire + park-held-under-refcount + reclaim-on-release + cross-conn ring isolation + owed retire paid after {} ms, and beside a live context after {} ms + a busy context's destroy answered in {} ms, its memory back {} ms after the job + a program's share of texture memory: {} of {} MiB and no more)\n",
+        back, busy, took, freed, fit, TEXTURE_BYTES >> 20
     ));
     0
 }
@@ -1670,6 +1819,184 @@ fn xproc_owed_retire() -> [u64; 2] {
     warp_close(asker);
     warp_close(holder);
     waited
+}
+
+/// A program gives an object back while its own job runs (GPU-DESIGN 4.5.15). The
+/// broker takes the free as a debt, so the destroy, and with it the compositor's
+/// loop, waits for no job. The memory is the program's until the job ends: with
+/// 160 MiB owed it gets 16 more and not 64, of its 192. Another program's object
+/// that needs the room is made once the job has ended. Returns how long the destroy
+/// took, and how long after the job the room came back, in ms.
+fn xproc_busy_retire() -> (u64, u64) {
+    const MIB: u64 = 1 << 20;
+    // As in `xproc_owed_retire`: a command that does nothing.
+    const NOTHING: [u32; 4] = [137, 0, 1, 0];
+    // The held chain is abandoned after 30 s; a destroy that waited would take as long.
+    const PROMPT_MS: u64 = 1000;
+    const WAIT_MS: u64 = 5000;
+    let say = |what: &str| -> ! { ring_xproc_fail(&format!("busy retire: {}", what)) };
+    let ctx_on = |conn: i64| {
+        try_open_read(conn, "ctx/new").and_then(|s| parse_u32_prefix(&s)).unwrap_or_else(|| say("no context"))
+    };
+    let (holder, asker) = (warp_connect("busy-retire holder"), warp_connect("busy-retire asker"));
+    let (h, a) = (ctx_on(holder), ctx_on(asker));
+    let mint = |conn: i64, ctx: u32, handle: u32, mib: u64| {
+        write_ctl(conn, &format!("ctx/{}/mem/new", ctx), &format!("{} {} 0", mib * MIB, handle))
+    };
+    let destroy = |conn: i64, ctx: u32, handle: u32| write_ctl(conn, &format!("ctx/{}/mem/{}/ctl", ctx, handle), "destroy");
+    if !mint(holder, h, 0, 160) {
+        say("the holder's object was refused");
+    }
+    if !write_ctl(holder, "ctl", "warp-hold on") {
+        say("`warp-hold on` refused");
+    }
+    let bytes: Vec<u8> = NOTHING.iter().flat_map(|d| d.to_le_bytes()).collect();
+    let p = format!("ctx/{}/submit", h);
+    let fd = unsafe { t_open(holder, p.as_ptr(), p.len(), T_OWRITE) };
+    let n = if fd < 0 { fd } else { unsafe { t_write(fd, bytes.as_ptr(), bytes.len()) } };
+    if fd >= 0 {
+        unsafe { t_close(fd) };
+    }
+    if n != bytes.len() as i64 {
+        say("the holder's submit was refused");
+    }
+    let t = libthyla_rs::time::Instant::now();
+    if !destroy(holder, h, 0) {
+        say("the destroy was refused");
+    }
+    let took = t.elapsed().as_millis() as u64;
+    if took > PROMPT_MS {
+        say(&format!("the destroy waited {} ms for the program's own job", took));
+    }
+    if mint(holder, h, 1, 64) {
+        say("a context was given more than its budget while it owed what it gave back");
+    }
+    if !mint(holder, h, 1, 16) {
+        say("control: a context within its budget was refused");
+    }
+    if mint(asker, a, 0, 128) {
+        say("the object went while the job could reach it, or the window holds both");
+    }
+    if !write_ctl(holder, "ctl", "warp-hold off") {
+        say("`warp-hold off` refused");
+    }
+    let t = libthyla_rs::time::Instant::now();
+    while !mint(asker, a, 0, 128) {
+        if t.elapsed().as_millis() as u64 >= WAIT_MS {
+            say("the room never came back after the job");
+        }
+        xproc_sleep_ms(20);
+    }
+    let freed = t.elapsed().as_millis() as u64;
+    if !destroy(asker, a, 0) || !destroy(holder, h, 1) {
+        say("the last destroys were refused");
+    }
+    warp_close(asker);
+    warp_close(holder);
+    (took, freed)
+}
+
+/// Wider than any GPU takes, so the host makes nothing of it and the machine keeps its
+/// memory; the broker charges what was asked for. 256 MiB.
+const TEXTURE_W: u32 = 65536;
+const TEXTURE_H: u32 = 1024;
+const TEXTURE_BYTES: u64 = TEXTURE_W as u64 * TEXTURE_H as u64 * 4;
+
+/// One such texture, its backing declared as a page. `Err`: what the create answered.
+fn texture_mint(conn: i64, ctx: u32) -> Result<u32, i64> {
+    let bo = try_open_read(conn, &format!("ctx/{}/bo/new", ctx)).and_then(|s| parse_u32_prefix(&s)).ok_or(0i64)?;
+    let create = format!(
+        "create3d {} {} {} {} {} 1 1 0 0 0 4096",
+        PIPE_TEXTURE_2D, VIRGL_FORMAT_B8G8R8A8_UNORM, VIRGL_BIND_RENDER_TARGET, TEXTURE_W, TEXTURE_H
+    );
+    match write_rc(conn, &format!("ctx/{}/bo/{}/ctl", ctx, bo), create.as_bytes()) {
+        Ok(n) if n == create.len() as i64 => Ok(bo),
+        Ok(n) | Err(n) => Err(n),
+    }
+}
+
+/// Another program's one texture: 0 when it was made.
+fn texture_one() -> i64 {
+    let conn = warp_connect("texture-one");
+    let ctx = mint_ctx(conn, "texture-one");
+    match texture_mint(conn, ctx) {
+        Ok(_) => 0,
+        Err(rc) => {
+            t_putstr(&format!("warp-prove: texture-one: the create answered {}\n", rc));
+            1
+        }
+    }
+}
+
+/// The textures of one program may take a share of the host's memory and no more (vote
+/// M117), whatever backing they declare. Past it a create is refused as out of memory, on
+/// a second connection of the program too. Another program has its own share, and what a
+/// program gives back it may have again. Returns how many textures were the share.
+fn xproc_texture_share() -> u64 {
+    const E_NOMEM: i64 = -12;
+    const WAIT_MS: u64 = 5000;
+    let say = |what: &str| -> ! { ring_xproc_fail(&format!("texture share: {}", what)) };
+    let ctx_on = |conn: i64| {
+        try_open_read(conn, "ctx/new").and_then(|s| parse_u32_prefix(&s)).unwrap_or_else(|| say("no context"))
+    };
+    let (conn, second) = (warp_connect("texture-share"), warp_connect("texture-share second"));
+    let field = |key: &str| {
+        parse_field(&open_read_all(conn, "ctl"), key).unwrap_or_else(|| say(&format!("ctl `{}` missing", key)))
+    };
+    let fit = field("tex-share") / TEXTURE_BYTES;
+    if fit == 0 {
+        say("the share holds none of the test's textures");
+    }
+    let (a, b) = (ctx_on(conn), ctx_on(second));
+    // Read once both contexts stand: the compositor makes buffers of its own for each.
+    let before = field("tex-now");
+    let refused = |conn: i64, ctx: u32, who: &str| match texture_mint(conn, ctx) {
+        Err(E_NOMEM) => {}
+        Err(rc) => say(&format!("{}: a create past the share answered {}, not out of memory", who, rc)),
+        Ok(_) => say(&format!("{} was given more than a program's share", who)),
+    };
+    let fill = |when: &str| -> Vec<u32> {
+        (0..fit)
+            .map(|i| texture_mint(conn, a).unwrap_or_else(|rc| {
+                say(&format!("{}: texture {} of the {} within the share answered {}", when, i + 1, fit, rc))
+            }))
+            .collect()
+    };
+    let bos = fill("first");
+    // The host makes nothing of this shape. One that says so ends the create, and the
+    // share is never filled: then the leg needs a shape the host does make.
+    if field("tex-now") != before + fit * TEXTURE_BYTES {
+        say(&format!("{} textures are not charged as {} bytes: {} before, {} now", fit, fit * TEXTURE_BYTES, before, field("tex-now")));
+    }
+    refused(conn, a, "one context");
+    refused(second, b, "a second connection of the program");
+    let made = libthyla_rs::process::Command::new("/bin/warp-prove").arg("texture-one").spawn().and_then(|mut c| c.wait());
+    match made {
+        Ok(s) if s.success() => {}
+        Ok(_) => say("another program was refused beside one that has its share"),
+        Err(_) => say("no other program could be started"),
+    }
+    for bo in &bos {
+        if !write_ctl(conn, &format!("ctx/{}/bo/{}/ctl", a, bo), "destroy") {
+            say("a destroy was refused");
+        }
+    }
+    // The other program's goes with its connection.
+    let t = libthyla_rs::time::Instant::now();
+    while field("tex-now") != before {
+        if t.elapsed().as_millis() as u64 >= WAIT_MS {
+            say(&format!("what was given back stays charged: {} before, {} now", before, field("tex-now")));
+        }
+        xproc_sleep_ms(20);
+    }
+    for bo in fill("again") {
+        if !write_ctl(conn, &format!("ctx/{}/bo/{}/ctl", a, bo), "destroy") {
+            say("a last destroy was refused");
+        }
+    }
+    warp_close(second);
+    warp_close(conn);
+    fit
 }
 
 /// The map fds minted under each warp connection: (root, fd). A BO's mapping

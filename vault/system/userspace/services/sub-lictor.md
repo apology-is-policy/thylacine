@@ -28,6 +28,7 @@ code:
   - usr/lictor/src/gpu_api.rs
   - usr/lictor/src/keymap.rs
   - usr/lictor/src/lib.rs
+  - usr/lictor/src/texture.rs
   - usr/lictor/src/limits.rs
   - usr/lictor/src/main.rs
   - usr/lictor/src/model.rs
@@ -742,7 +743,11 @@ must be gone and device retirement acknowledged before IDs or backing are freed.
 
 A host object (a ring, or a Vulkan device-memory blob) is mapped by Lictor for its
 whole life and by the compositor only while it clears it, through `rings/<id>`
-(`proxy/hostmem.rs`; GPU-DESIGN 6.2.1). `ShareHost3dRing` answers with a share of
+(`proxy/hostmem.rs`; GPU-DESIGN 6.2.1). A Lictor that warden restarted (its second
+argument, `RESTARTED_ARG`) uses none of the window and offers no Venus capset, so Vulkan
+is off until the machine restarts: the one before it may have left memory mapped, which a
+device reset does not take out of QEMU's window, and the next mapping of the same id ends
+the VM (vote M118). `ShareHost3dRing` answers with a share of
 Lictor's own mapping, for the compositor to pass on in the `Rweft` of the client that
 maps the object. The kernel claims a share only for the Proc that made it, and allows
 this one relay by name: the seat's compositor may offer what the seat service made
@@ -774,11 +779,37 @@ and the compositor degrades instead of blocking on a reply that never comes. A
 resource's free (`Device::take_unref`) and a host object's retire (`take_ring`, above)
 are the exceptions: on a live engine the free is
 taken as a debt, its ledger entry retired and its free owed unsent, and the owed-free
-pass below detaches its context links and frees it once no chain can reach it. The
-reply is still a refusal. A refused free used to be final, and no client asks
-again, so the entry and its pins stayed for the boot while tapestryd's vindication
-uncharged the context (vote 81 audit r6 F1). A resource on the display, a dead
-engine or a debt at its bound is refused as before.
+pass below detaches its context links and frees it once no chain can reach it. A free
+taken from behind a poisoned chain is still answered as a refusal. A refused free used
+to be final, and no client asks again, so the entry and its pins stayed for the boot
+while tapestryd's vindication uncharged the context (vote 81 audit r6 F1). A resource
+on the display, a dead engine or a debt at its bound is refused as before.
+
+Neither parks (vote M115, 2026-12-22): where `Device::takes` says that the debt can be
+recorded, `gpu_api::admit` admits the free under `Parks` too, and the debt barrier
+(`OwedReach`) keeps the context's new chains back until it is paid. While they parked,
+one program that freed a buffer under its own long job held the compositor's request,
+and with it every program's display, for the job's length. The park was also the only
+brake on a program that allocates and frees in a loop under one job, so the brake is
+now a charge: `Objects::host_room` counts a context's host objects by bytes (up to
+`limits::CTX_HOSTMEM_MAX`) and by number (`CTX_HOST_OBJECTS`) from the mint until the
+ledger entry is gone, those given back included, and refuses the next mint with
+`TooManyResources` before anything is made. A context that owes nothing is judged by
+the compositor's own budget alone. The cost: a program near its budget may be told it
+is out of memory until its frames in flight end.
+
+A virgl texture or buffer is charged too, to the program that asked for it (vote M117,
+2026-12-22). `ResourceCreate3d` names the `payer`: the peer process of the client's
+connection, or 0 for the compositor's own. `texture::host_bytes` computes what the host
+keeps from the shape, since the backing a client declares may be one page, and
+`Objects::texture_room` refuses a create past `limits::PROGRAM_TEXTURE_MAX` for one
+program or `TEXTURE_MAX` for all, with `TooManyResources` and nothing made. The
+compositor's textures count in the whole and are never refused. The charge ends with the
+ledger entry. `TextureUse` answers what all have now, and the most that one program and
+that all have had. Not counted: what a command stream makes by itself, and a freed
+texture that a stream's view still holds, because Lictor reads no stream. A process that a
+program starts pays for itself (GPU-DESIGN 4.5.15).
+
 Another client's poison reaches nothing of this one's, so it refuses and parks nothing
 here (`tools/warp/warp-poison-retire.exp`). Scoping relies on the host resolving a
 stream's ids through its context's table (I-45's trusted half).
@@ -804,7 +835,9 @@ vote 29). A chain that sees 500 ms of stale wakes STALLS the engine:
   which refuses while a synchronous chain is outstanding, because the device
   reads a chain's request only when it processes the chain and would
   otherwise run the staged bytes as the published command;
-- the serve loop stays live, and a retirement parks.
+- the serve loop stays live, and a retirement parks. What the display missed
+  meanwhile the compositor keeps and sends again ([[sub-tapestryd]], What a
+  stall keeps from the display).
 
 The completion pump settles a stall (`settle_stall`, decided by the
 host-tested `gpu_api::stall_verdict`). A late retirement, drained by the
@@ -880,6 +913,15 @@ forgets the marks made before it:
   completes, said with its pins released;
 - on the second shot the chain's retirement is withheld, so the engine dies at
   30 s and the retirement is refused.
+A stall of a chosen length is `Request::TestStallFor` (opcode 76): the same withheld
+chain, let through after `ms` by the serve loop's `reap`, at most
+`TEST_STALL_FOR_MAX_MS`, which is under the 30 s that end an engine, and one at a time.
+It stops the display for everyone, so only the boot can allow it
+(`thylacine.test-stall-for`, `TEST_STALL_FOR_WORD`); tapestryd passes it on from the warp
+ctl's `warp-stall-for MS`, which `warp-prove stall MS` writes. It is what
+`tools/interactive/ls-gpu-stall.exp` stands on: a console whose presents are all refused
+for 8 s lives, and a border drawn during a stall is on the glass after it.
+
 The compositor aims stall shots of its own (`Request::TestStallShot`, opcode
 70). Each makes the next synchronous
 command retire, then report its deadline missed (`Gpu::test_stall_next`),
@@ -952,6 +994,13 @@ met, can be sent again. The id stays named either way, and a repeat of a destroy
 that ran is harmless, since QEMU's CTX_DESTROY has no error path and
 virglrenderer only drops the handle from its table (QEMU v10.0
 `virgl_cmd_context_destroy`, virglrenderer 1.1.0 `virgl_context_remove`).
+On a virgl device `transfer_then_flush` and the blob bind with its flush are two
+commands, each sent after the last one's answer (2026-12-22). They were published as a
+pair, and a flush published beside an upload is decoded with a client's jobs still
+queued: a display backend that reads the scanout back then waits for them inside QEMU
+(GPU-DESIGN 4.5.13). Without virgl they stay a pair. The client's answer to the blob form
+is the bind's; the seat's restore waits for the flush too.
+
 A free the device has not acknowledged is owed (`Gpu::unref_or_owe`,
 `free_mapped_or_owe`): a stalled `RESOURCE_UNREF`, one refused before staging,
 or one the device refused may leave the resource on the device, so its id

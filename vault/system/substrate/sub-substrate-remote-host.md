@@ -13,7 +13,7 @@ hazards: []
 abis: []
 design: ["docs/GPU-HOST-SETUP.md", "docs/GPU-DESIGN.md"]
 created: 2026-09-21
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -147,8 +147,12 @@ compositor must not be counted by the next one's first client. `ring-late`: a pr
 that maps its Venus command ring over the compositor's death must not keep the next one
 out, and the ring must be freed once it is unmapped. `gap-late`: a device that answers
 every command between two compositors late must not keep the next one out, contexts and
-links included. `ring-late` needs Venus and the others virgl, so all four run on a GL
-host only.
+links included. `pair-restart`: the compositor ends before it serves for as long as the
+device offers Vulkan, so warden starts Lictor and it again; the second Lictor must serve
+the display and GL, and no Vulkan. `img` also begins a stall of 3 s three times and shows
+an image that the device then refuses, so its boot declares `thylacine.test-stall-for`.
+`ring-late` and `pair-restart` need Venus and the others
+virgl, so all five run on a GL host only.
 
 ## Seams
 

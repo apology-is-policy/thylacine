@@ -19,7 +19,7 @@ design:
   - "docs/MENAGERIE.md section 5 (the warden's supervision loop)"
   - "docs/MENAGERIE.md section 7 (the discovery sources)"
 created: 2026-08-03
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The compositor keeper's policy (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
 
@@ -27,7 +27,8 @@ updated: 2026-12-21
 ([[sub-warden]]): `Keeper::next(exit, served_ms, now_ms)` over `KeptExit`
 (`Clean`, `Refused`, `Crashed`) returns `KeeperStep` (`Restart { delay_ms }`,
 `Stop`, `GiveUp`). A clean exit stops. A crash spends the driver budget
-(`RESTART_LIMIT` restarts at `backoff_ms`), except that an incarnation which
+(`RESTART_LIMIT` restarts at `backoff_ms`; `RESTARTED_ARG` is what a restarted
+display broker is told), except that an incarnation which
 served `KEEPER_SERVED_RESET_MS` (60 s, vote M92) first clears the count. A
 refusal is retried at `backoff_ms` of the refusals so far without counting
 while it is within `KEEPER_REFUSED_WINDOW_MS` (30 s) of the first refusal of the
