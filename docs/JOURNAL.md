@@ -23,6 +23,21 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 13:24Z-14:08Z): the time fix, and a class of missed calls found by rewriting the function that was slow
+
+- **What this was.** The fix of S29-304 in the draft of the device-access form gate (patch 33w; nothing installed, nothing pushed).
+- **S29-304, fixed in the draft.** `takes_operand()` and `maybe_type_group()` remember what a question asked, and read at most 131,072 characters of expansions. `bound()` keeps its answers by the macros that matter to them. `may_be_called()` is a summary for
+  each macro parameter, found to a fixed point; `drawn()` is a worklist. `use_sites()` was asked again for every name and now shares one memo. Towers with two definitions or two names a level: none of 168 grows any more, and 32 levels take 0.3 to 3.8 s (installed gate: 0.1 to
+  5.1 s). Towers that use the lower macro twice still double, as C's own text does and as the installed gate does. The kernel tree: 0 errors in 77.8 s (runs of earlier drafts took 128 to 255 s; the machine's load differed, so this is no measure of the fix). Self-test: 4,600 cases, 0 failed.
+- **S29-305, found while rewriting.** The old `may_be_called()` said no where a macro's name is called after a second expansion: `ID(ID(RD))(gp)`, `P1(RD, (gp))`. The first probe missed 8 of 14 shapes in the draft and 13 of 14 in the installed gate. Asking the same question in each
+  neighbouring form found more: a header's macro that names a macro only the .c file defines, a list, a group handed on (`AP(XF, (RD, gp))`), a call another macro opens. On one of them the old draft crashed. All are refused now; a name built by `##` stays a listed gap.
+- **Cost.** 49 older rows of the self-test gain a refusal and keep what they counted. One of 5,489 older shapes changed, a real call that was missed before.
+- **Wrong turns.** (1) My first version read a call that a macro leaves open from the text's start, and lost four refusals: the self-test told. (2) It took a comma between file-scope declarators for a macro's list: a false alarm, told by an older row. (3) Four of my towers whose answer is no
+  asked nothing, because the reader decides a `*` before a pointer without the question: the planted faults told, no result did. (4) `pkill -f` on the Linux host matched its own shell and ended the command half done; I stop my runs by process id now.
+- **Open.** The draft is not frozen. 215 planted faults of the new code are being asked on kora; those nothing tells owe a shape, a deletion or a derived reason. Then review round 33.
+
+---
+
 ## 2026-12-22 (corona, 13:06Z-13:21Z): the draft's running time doubled with every level of a macro tower; the timing check had shown it and I had passed it
 
 - **What this was.** Checks on the frozen draft of the device-access form gate before its review (nothing installed). Clang agreed with the 18 new or corrected rows, one listed false positive apart.
