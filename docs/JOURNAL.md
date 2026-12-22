@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 18:12Z-18:35Z): four holes in the new rules, found by hand before the reviewer
+
+- **What this was.** Draft 38 of the device-access gate refuses the forms the kernel never writes. Before giving it to a reviewer I wrote accesses against the new rules themselves.
+- **Found, in the draft's own rules (S29-320, 321).** The rule for a macro's body took anything with a `;` in it for whole statements, so `#define TA cnt; *` passed. The rule for `##` let a name pass that is
+  an enumerator's in some file, though another file declares a pointer to volatile by it.
+- **Found, in the installed gate too (S29-322, 323).** A macro of whole statements used inside an expression (`cnt = *TB` with `#define TB gp; cnt = 1;`) was read by no text leg. Neither was most of what
+  a macro makes of a volatile type handed to it (`DVP(volatile u32, h)`): seven such gaps stood in the docstring's list.
+- **The change.** Each is refused, after a count in the tree: 4 macros of statements, each used as a statement; 28,130 macro calls, none with a bare volatile type among its arguments, 2 with a whole
+  cast. The reader of handed casts, about 100 lines with five defects of its own since round 32, is deleted.
+- **Evidence so far.** Draft 38 over 2,247 older shapes: 12 accesses clang makes and the text is silent on, each of a kind the docstring lists (31 with draft 37), and 0 errors on the kernel. Draft 42 (code
+  md5 3c2520c4) has all the rules; its run over the kernel, its self-test and the older shapes is on kora now and not read yet.
+- **The same accesses asked of both.** 108 accesses by hand in two files of shapes (k14, k16): the installed gate is silent on 48, draft 42 on 2, both of a kind the docstring lists.
+- **Tests.** Of the 504 rows drafted for the old reading 91 still test what is read; 133 are for the refusals and the plain forms beside them that stay clean.
+- **Wrong turn.** The first form of the last rule refused `ID(sizeof(volatile u32))`, a plain idiom; a probe for the rule's clean side caught it.
+- **Open.** Not frozen, not installed, not reviewed. The docstring still describes the reader that is gone.
+
+---
+
 ## 2026-12-22 (corona, 17:33Z-18:06Z): the gate's draft refuses what nobody writes, and 586 lines go
 
 - **What this was.** Tests for the planted faults of the device-access gate's draft 34. Twenty of 23 got one. Reading `whole_use()` for the next then showed that it compared the numbers of `(` and `)` in a
