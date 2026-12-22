@@ -23,6 +23,23 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 20:43Z-21:07Z): no kernel macro touches a device pointer, so the gate's reader starts over at 192 lines
+
+- **Draft 48 went further first** (wit38/ck48.py, untracked): keywords the kernel never uses, the comma operator outside a `for`, attributes and macros in odd places are refused, each 0 in the tree.
+  8,674 lines for 9,236, tree 0 errors, 42 to 45 s of CPU. Its whole self-test ran three times (4,496 rows, about 90 s each); every row that fell silent was read.
+- **The self-test found a miss the draft had**: `z * (y), *p = 1;` read `z` as a type and the store as a declaration. A comma operator is refused now.
+- **Leg F refuses variable arrays** and no longer follows what they evaluate: over 271 units the old and the new query see the same 75 accesses and 36 declarations, and no variable array.
+- **Then one count changed the plan.** The tables that follow macros are EMPTY over the kernel: no macro body reads through a pointer to volatile, yields one or is handed one it reads; all 81 reported
+  sites are plain text. A pointer to volatile is a local, a function's own parameter, a cast, one struct member, one local array, one function's result; never at file scope.
+  About 2,400 of the reader's 2,988 lines serve what nobody writes.
+- **So the reader is written anew** (wit38/rd49.py): it classifies EVERY `volatile` and EVERY use of a pointer to one as an access, as harmless or as refused, and its default is refused. The old one's
+  default was silence, which is where the misses of rounds 29 to 32 came from. First run over the tree: 1.9 s, 25 of 25 accesses through casts, 53 of 54 through names, 24 places it calls odd, each
+  understood (`&p[i]` in an atomic, asm operands, a macro of storage words, four test files).
+- **What this undoes**: most of draft 48's bans on general C are not needed; the two kernel edits made for them (test_dtb.c, srvconn.c; same code compiled) go back. NOT done: the new checker file, the rows, the
+  oracle run over all old shapes, faults, freeze, review. Nothing is installed. The plan is wit38/o56/plan49.txt.
+- **Wrong turn worth keeping**: two evenings went into refusing forms one by one before asking whether the thing the forms feed exists at all. The question that found it was about the purpose (does any macro
+  reach the hardware?), not about the code.
+
 ## 2026-12-22 (corona, 20:15Z-20:39Z): a type is known by its name alone, and 1,840 lines of the gate go
 
 - **Draft 48 is in work** (wit38/ck48.py, md5 6d282196, untracked): 9,236 lines for 11,072, the kernel tree at 0 errors. Side by side it takes 56 s of CPU and 223 MB, the draft
