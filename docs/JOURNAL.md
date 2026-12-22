@@ -22,6 +22,34 @@ needed the operator.
 
 
 ---
+## 2026-12-22 15:33Z to 16:29Z: B-3i closes, and the slow small files have one cause on both machines
+
+**B-3i is done.** One full run of the library tests on the quiet Mac (image of `281e5df04`, HVF, 1,404 s): every library passes, SQLite 19 of 19. No leg came near its 30 minutes.
+
+**The slow sequential write was the SD card.** The entry below held the Stratum fix back because the Pi wrote 8 MiB in 4.1 s with it and 1.6 s without. I put the pool in RAM, a fresh copy for each boot: 1,243 and 1,290 ms with the fix, 1,245 and 1,264 without; fsync 5,347 and 5,375 against 5,342 and 5,348. Two later boots with the fix from the card were normal as well (1,554 and 1,598 ms).
+
+**One cause, not two.** The boot probe's 200 creates of 4 KiB, with November's `stratumd`, pool and key put into today's image, and with only the fixed `stratumd` put into it:
+
+| files/s | Mac, HVF, GICv2 | Pi 400, pool in RAM |
+|---|---|---|
+| image of 11-04 | 4,695 and 4,584 | 1,106 and 1,102 |
+| today's kernel and userland, November's `stratumd` | 4,858 and 4,429 | 1,006 and 1,008 |
+| today's image | 2,099 to 2,144 | 164 and 165 |
+| today's image, fixed `stratumd` | 4,123 and 4,409 | 836 and 856 |
+
+So (fr), my a4dddc0f, halved the Mac's rate too. My earlier reading, that the Mac's step was older, rested on another tree's logs of 11-24. Those stay unexplained, but no code we have today shows them.
+
+**Two wrong turns.** I suspected QEMU's upgrade of 11-19 a second time, though this journal had already refuted it that morning; corona's logs refuted it again. And I read November's pool with a `stratumd` built from the commit I took it to hold. The image's own binary failed as well: the pool's key lies in the ramfs, and only the pair works.
+
+**GICv3, measured properly:** creates are about 1.5 times as fast with it (3,242 and 3,051 against 2,099 to 2,144; 6,909 with the fix). The withdrawn claim said twice. Still opt-in, its fleet has not run.
+
+**Found on the way.**
+- Stratum encrypts at 7 MiB/s on a CPU without AES instructions, and 88 % of a commit on the Pi is that. Its design prescribes another cipher there (about 70 MiB/s), and nobody built the choice. It changes the pool format, so it waits for the operator (OPEN-BUGS (fs)).
+- B-3j's recipe passed `LDFLAGS=-static`, and OpenSSL's Configure answers that by dropping threads: a library without locks. A rehearsal of the recipe on Kora caught it; the recipe refuses such a build now (`05a35b1ca` on `b3j`).
+- An fsync costs twice November's time on the Mac (14 ms against 7), and three quarters of it on the Pi. Not looked at yet.
+
+**Running.** The joint Stratum tree with the fix is in CI (run 51100709436). GitHub had no macOS machines for three of its jobs; they are to be repeated. `quorum_rest` stands at 5 million states without a violation, and nothing lands before it ends.
+
 ## 2026-12-22 14:55Z to 15:30Z: the cause I had named was the wrong one, and a Raspberry Pi showed the right one
 
 **The entry below blames forced commits for the device's slow small files. That is wrong.** Three facts, all within reach when I wrote it, refute it:

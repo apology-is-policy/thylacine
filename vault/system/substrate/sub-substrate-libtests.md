@@ -354,11 +354,6 @@ are not timed one by one.
   as libwebp 1.6.0 does natively, and upstream's own reference image agrees
   with that decode to within 1 per sample.
 
-- SQLite's `speedtest1` and its digest fail on the device (17 of 19 pass,
-  first run 2026-12-22): it unlinks a temporary file it holds open, and
-  Stratum frees an inode with its last name (OPEN-BUGS (fb); Stratum's plan
-  T0.28, vote 69).
-
 ## Provenance
 
 B-3d (2026-10-15), main session; libxml2 B-3e; meson, `env` and TAP B-3f
