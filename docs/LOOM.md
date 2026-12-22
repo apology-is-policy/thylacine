@@ -276,8 +276,8 @@ structured client API the design rests on):
   `LOOM_SETUP_SQPOLL` (start a `cpu_pinned`-able kernel poll-thread),
   `LOOM_SETUP_CQSIZE`, …
 - `SYS_LOOM_REGISTER(loom_fd, u32 op, const void *arg, u32 nargs) -> r`
-  — `LOOM_REGISTER_HANDLES`: install an array of `KObj_Spoor` handles into the
-  ring's fixed-handle table (the registered-fid / "fixed files" analog); each is
+  — `LOOM_REGISTER_HANDLES`: install an array of `KObj_Spoor` handles, each a
+  file of a 9P server (8.2a), into the ring's fixed-handle table (the registered-fid / "fixed files" analog); each is
   resolved once to `(p9_client *, fid)` + a rights snapshot. A dev9p Spoor's
   staged write-behind run is flushed first and the Spoor stops staging, since
   an op drives its fid straight to the wire (LARDER-DESIGN 12.2 item 4); the
@@ -312,6 +312,7 @@ handler, already gives for the same condition:
 |---|---|
 | params block or a REGISTER array the kernel cannot read or write | `-T_E_FAULT` |
 | a descriptor (the ring's, or one in a HANDLES array) that names nothing, or names something that is not a Loom (ring) or a Spoor (array) | `-T_E_BADF` |
+| a HANDLES entry that is not a file of a 9P server (a pipe, a hypha, the console, a `/srv` connection). No operation can use one, and the ring would keep it open, 64 for each ring, where no budget counts it (operator vote 2026-12-22) | `-T_E_INVAL` |
 | an unknown flag bit (SETUP, ENTER); entries 0, past `LOOM_MAX_ENTRIES` or not a power of two; nargs past the op's cap; an unknown op | `-T_E_INVAL` |
 | a buffer that does not resolve: length 0 or past 4 GiB, a wrapping range, an unmapped VA, memory that is not anonymous or not writable, a range across two VMAs | `-T_E_INVAL` |
 | a HANDLES entry whose 9P client cannot do a deadline receive, on an SQPOLL ring | `-T_E_OPNOTSUPP` |

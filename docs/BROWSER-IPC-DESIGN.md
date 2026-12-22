@@ -528,7 +528,7 @@ the spawner holds open, or none.
   four different answers (-1, `EINVAL`, `EBADF`, `EIO`); they are all `ENOENT` now.
 - Either way it stands at "/". The spawner's working directory is a name in the
   spawner's tree and means nothing in another.
-- With "none", there are three more things it may not do, and it ends with its parent
+- With "none", there are four more things it may not do, and it ends with its parent
   (10.2).
 - The program itself is looked up in the spawner's namespace, before the child exists.
 - It needs no permission: the child can only end up with less than the spawner has. The kernel
@@ -549,8 +549,8 @@ every system call (audit rounds 1 and 2 each found something missing):
   where that belongs to each holder (section 4). With the read right it can take a read lock, which
   keeps writers out while it lives, and can have the file's server write everything to disk
   (`fsync`). To be safe from all of that, give it a waterhole with a copy, as `view` does.
-- **Things of its own**: threads, memory, hyphae, waterholes, pipes and Loom rings, within its
-  limits, and accounts below its own to divide them.
+- **Things of its own**: threads, memory, hyphae, waterholes, pipes and Loom rings (which take
+  only files of a 9P server, LOOM.md 8.2a), within its limits, and accounts below its own to divide them.
 - **The capabilities it was given**, and one that was granted to it by name
   (`SYS_CAP_USE`).
 - **A little about other processes.** `SYS_GETPPID` answers its parent's number, and
@@ -561,9 +561,10 @@ every system call (audit rounds 1 and 2 each found something missing):
 - **What it is and when it is**: its user and group numbers, the clock, and the notes that
   others send it.
 
-`mycelium-probe` runs at every boot. It asks a confined child for ten things, and a plain
-one, which must reach all ten: a path, a relative path, the environment, a program, a child, a second
-thread, shared and private memory over its budget, the system console, and a capability.
+`mycelium-probe` runs at every boot. It asks a confined child for eleven things, and a plain
+one, which must reach them all: a path, a relative path, the environment, a program, a child, a second
+thread, shared and private memory over its budget, the system console, a capability, and a
+session with a file server.
 
 Plan 9 has this as `rfork(RFCNAMEG)`: the child starts with a clean name space, and
 builds a new one by mounting an open file it was given. Fuchsia gives a new
@@ -613,7 +614,7 @@ If `view` itself is killed during a decode, the decoder is killed with it (10.2)
 
 ### 10.2 What it may not do
 
-Four rules hold for a child that is started with no root. Votes 14 and 15 chose the
+Five rules hold for a child that is started with no root. Votes 14, 15 and 18 chose the
 strict side of each: it can be loosened later without breaking a program, and the other
 direction could not.
 
@@ -622,13 +623,14 @@ direction could not.
 | It cannot run code from a file | See below |
 | It cannot start child processes: `rfork` answers `EACCES`. `SYS_SPAWN_FULL_ARGV` looks its program up first, so that is `ENOENT`, and `EACCES` once the child has made a directory it holds its root. The older spawn calls answer -1, as they do to everything | It could make copies of itself, each with a budget of its own, and signal them; ending it would not end them |
 | It cannot print with `SYS_PUTS`, which answers `EACCES` | That call needs no handle and writes on the system console, which can be the user's terminal: escape sequences, or a false password prompt. The program that started the decoder checks its messages for that very reason |
+| It cannot start a session with a file server: `SYS_ATTACH_9P` and `SYS_ATTACH_9P_SRV` answer `EACCES` | It could be that server itself, over two pipes. The kernel keeps what it has read from a server, up to 128 MiB for a session, for everybody who uses it, so no budget counts that; and the server decides which files may be kept |
 | It is killed when its parent ends, by the rule that already ends a held child (`docs/DEBUG-FS-DESIGN.md`, "The orphan rule") | A decoder that a picture took over would stay, connected to nothing, with its memory and its share of the processor |
 
 **Ended, it goes at once.** When a process exits, the kernel closes its files, and that can wait
 for a file server: to write what was still buffered, or to give up a lock. Normally a first `kill`
 lets that wait go on, and only a second one ends it (ARCH 7.9.1 part B). A child with no root
-could use this to stay: it serves itself a file over two pipes, takes a lock on it, and never
-answers. So for such a child the first `kill`, and the end of its parent, end the wait too. What
+could use this to stay, with a lock on a file it was given whose server has stopped
+answering. So for such a child the first `kill`, and the end of its parent, end the wait too. What
 was left to do goes to a kernel thread, so buffered bytes still arrive if the server is an honest
 one. An exit of its own stays orderly.
 
@@ -641,7 +643,7 @@ the caller's namespace marks it `noexec` (ARCH 6.5). A child without a root has 
 so nothing marks anything for it. The decoder is handed exactly the file an attacker chose:
 once taken over, it could map that picture as code and run it, though the user's
 namespace may forbid it. A later mount or root would not help, because the child
-makes those itself. It can even serve itself a file system over two pipes.
+makes those itself.
 
 So a process confined this way is refused every file as code, for good, whatever it mounts or
 makes its root later. The program it was given runs, and `CAP_JIT` still
@@ -687,18 +689,17 @@ message cannot be sent.
 | Call | How |
 |---|---|
 | `socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` | A hypha, whose ends are plain descriptors: `read`, `write` and `poll` need nothing, and a child that inherits one can use it. The type is the size of the queues, 32 or 64 KiB, which `fstat` shows to every holder. `shutdown` is refused, because an end closes whole. Two things differ from Linux: a child's descriptor starts waiting (section 4: "do not wait" is each handle's own), and a short `read` on a packet end leaves the rest for the next call |
-| `sendmsg`, `recvmsg`, `SCM_RIGHTS` | On such a pair. A descriptor of another kind is refused at send. A program that sends one and closes the socket at once can lose it (6.1), unlike on Linux |
+| `sendmsg`, `recvmsg` | On such a pair, without `SCM_RIGHTS` (below) |
 | `memfd_create`, one `ftruncate`, `mmap(MAP_SHARED)` | A waterhole. A second size change fails |
 | Process-shared mutexes and semaphores | Work in a waterhole, on section 4.2's key |
 
-**`SCM_RIGHTS` is not built, and what this section said about it does not work.** The offer's
-number was to travel in a small header in each message. With one, a plain `read` returns the header, a short
-read leaves a rest without one, and a child that inherited the end does not know it is there. The operator
-has to decide what takes its place; until then such a `sendmsg` answers `EOPNOTSUPP`.
-
-A descriptor for an ordinary file cannot be passed at first (6.3). That will surprise
-some programs. WebKit is not one of them: outside Apple's systems it passes only
-memory, hyphae and semaphores.
+**`SCM_RIGHTS` is left out** (vote 20): a `sendmsg` with it answers `EOPNOTSUPP`. Libc alone
+cannot build it. With the offer's number in a small header in each message, a plain `read` returns the
+header, a short read leaves a rest without one, and a child that inherited the end does not know it
+is there. A mark in the kernel's own message would work, but nobody would use it yet. It could pass only
+memory and hyphae (6.3), and the ports that want it, such as `sshd`, `nginx` and `tmux`, pass
+ordinary files or terminals, and need `fork` or a socket with a name as well. WebKit goes straight to the
+native calls. A port that does need it can call offer and claim itself.
 
 **WebKit**: `Connection`, `SharedMemory` and `Semaphore` go straight to the native calls,
 under WebKit's platform layer, without the Pouch header. Unlike WebKit's Unix port,
