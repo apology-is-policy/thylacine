@@ -222,10 +222,10 @@ be added later without changing anything here.
 
 ## 6. Offer and claim
 
-`SYS_OFFER(end, record)` returns a number. The record lists up to 256 handles, each
-with the rights to pass on. The sender keeps its own handles.
+`SYS_OFFER` lists up to 256 handles, each with the rights to pass on, and returns a
+number. The sender keeps its own handles.
 
-`SYS_CLAIM(end, number, record)` takes a group, or drops it.
+`SYS_CLAIM` takes a group by its number, or drops it. 6.4 has both calls in full.
 
 | Rule | Detail |
 |---|---|
@@ -322,6 +322,58 @@ another process (I-25). Moving the 9P close off the closing process would theref
 enough to admit them.
 
 Letting another device opt in is a change to an audit-trigger surface.
+
+### 6.4 The two calls
+
+Both calls take the caller's own end. Offering is sending, so that handle needs the write
+right; claiming is receiving, so it needs the read right.
+
+`SYS_OFFER(end, files, count, flags)` returns the number, which is positive. `files` is an
+array of `count` entries, 1 to 256:
+
+| Field | Meaning |
+|---|---|
+| `fd` (32 bits) | A handle of the caller's, with `RIGHT_TRANSFER`. One file may be listed twice |
+| `rights` (32 bits) | What the other side may have: no more than that handle has, and not nothing |
+
+`flags` is 0. A number is used once on a hypha, whichever end made the offer.
+
+`SYS_CLAIM(end, number, files, count, flags)` returns 0. `count` is the size of the group, which
+the message said. `flags` may be close-on-exec for all of them. An entry says what the
+receiver accepts, and is overwritten:
+
+| Field | In | Out |
+|---|---|---|
+| `kinds` (32 bits) | The kinds accepted: hypha end, waterhole, or both | The kind it is |
+| `rights` (32 bits) | The rights wanted | The rights offered |
+| `size` (64 bits) | The largest size accepted | The size it is |
+| `fd` (32 bits) | 0 | The new handle, or -1 |
+
+- **The receiver gets the rights it asked for, exactly.** They are the least it accepts, so
+  the claim fails if one of them was not offered. A receiver that will only read asks for
+  read, and does not hold a write right it would have to think about.
+- The size is what a holder is counted for (section 9): a waterhole's own, or the queue
+  that an end reads from.
+- **On a mismatch** the answer is `EINVAL`, and every entry says what is there, with an `fd`
+  of -1. The offer still waits. A wrong `count` is `ERANGE`, and nothing is written.
+- If the array cannot be written after the claim has succeeded, because another thread
+  unmapped it in between, the new handles are closed and the answer is `EFAULT`. The group
+  is gone. Only a program that does this to itself can see it.
+
+**Dropping** is `SYS_CLAIM` with `CLAIM_DROP` alone in `flags`, no `files` and a `count` of 0. The
+receiving side needs the read right on its end, as for a claim. The process that made the
+offer names it on its own end and needs the write right; another holder of that end cannot.
+
+| Error | From | When |
+|---|---|---|
+| `EBADF` | both | The end is no handle of a hypha end, or lacks the right; a listed `fd` is no handle |
+| `EACCES` | offer | A listed handle lacks `RIGHT_TRANSFER`, or a right that is to be passed on |
+| `EOPNOTSUPP` | offer | A listed file's device may not be offered |
+| `EINVAL` | both | A bad count, flag, right or kind; a waterhole that has no size yet; a mismatch |
+| `EPIPE` | offer | The other end is closed. No `pipe` note is sent: nobody writes by accident here |
+| `EAGAIN` | offer | 1024 files already wait in this direction |
+| `ENOENT` | both | No such offer: it was claimed, dropped or has ended, or never was |
+| `EMFILE`, `ENOMEM` | claim | No room in the handle table, or in what the process may hold. The offer still waits |
 
 ## 7. The rule in the architecture
 
