@@ -155,3 +155,15 @@ TIME-WAIT retiree among them, admission succeeds, exactly that retiree is gone,
 and the retiree holding queued data is untouched. The boot probe's churn phase
 is the live witness: its longest dial drops from ~9.8 s to milliseconds.
 
+## Refinement (2026-12-22, B-3k): who holds a transport, and how many
+
+NET-DESIGN 3.6 changed three facts this document states above.
+
+- A conversation has a transport from `connect` or accept on, not from `clone` on. So
+  the admission stands before `connect` and before a listener's new ear, and answers
+  `ENOBUFS`; `clone` is refused only for want of a slot.
+- The bound is 320 transports, for 256 public slots; a listener's ears count. The two
+  64 KiB buffers of each contribute at most 40 MiB.
+- A conversation whose both FINs are exchanged hands its transport over at once, before
+  its last clunk, and keeps the bytes nobody has read. smoltcp clears a socket's receive
+  buffer when TIME-WAIT ends, so a reader ten seconds behind lost them.

@@ -150,13 +150,14 @@ The Plan 9 `ip(3)` set, parsed by netd's `ctl`-write handler:
 
 - `connect ip!port[!r] [local]` — active open; `!r` requests a restricted
   (<1024) local port; trailing `local` pins the local address.
-- `announce ip!port` (or `*!port`, `*!service`) — bind a local port to listen.
-- `bind ip!port` — set only the local address (BSD `bind()` separability, §7).
+- `announce [ip!]port` (or `*!port`) — take a local port and listen on it.
+- `bind [ip!]port` — set only the local address (BSD `bind()` separability, §7).
 - `hangup` — active close.
 - `keepalive [ms]`, `ttl n`, `tos n` — per-connection options.
 
-A `udp` conversation takes `announce`, `connect`, `disconnect` and `hangup` with
-the meaning section 3.5 gives them; `bind` is TCP's.
+Section 3.6 says what each does and refuses. A `udp` conversation takes `announce`,
+`connect`, `disconnect` and `hangup` with the meaning section 3.5 gives them; `bind`
+is TCP's.
 
 ### 3.4 The netd-internal fid state machine
 
@@ -167,10 +168,10 @@ connection fid moves through:
 
 ```
             open(clone)
-   ─────────────────────────►  ALLOCATED   (smoltcp socket reserved; N assigned)
+   ─────────────────────────►  ALLOCATED   (N assigned; no smoltcp socket yet)
    write ctl "connect a!p"  ►  CONNECTING   (smoltcp active-open issued)
    smoltcp established       ►  ESTABLISHED  (data I/O live)
-   write ctl "announce ..."  ►  ANNOUNCED    (smoltcp listen socket bound)
+   write ctl "announce ..."  ►  ANNOUNCED    (its ears listen, section 3.6)
    open(listen) + inbound    ►  (mints a NEW fid in ESTABLISHED; the listen
                                   fid stays ANNOUNCED for the next call)
    hangup / peer FIN / err   ►  CLOSING ──► CLOSED  (last clunk frees N; private TCP
@@ -178,15 +179,17 @@ connection fid moves through:
 ```
 
 Invariants the impl must uphold (the audit prosecutes these):
-- **One fid ↔ one smoltcp socket** for its open lifetime (I-11 fid identity,
-  generalized to the netd session). Last clunk releases the public connection;
+- **One conversation ↔ at most one smoltcp socket**, from `connect` or accept until
+  the conversation is over (I-11 fid identity, generalized to the netd session; a
+  listener has several, section 3.6). Last clunk releases the public connection;
   an established/closing TCP socket transfers into the bounded private owner
   specified by `NET-CLOSE-DESIGN.md` (operator approved 2026-09-17). That owner
   drains queued TX and FIN, releases Closed sockets, and aborts at a 30-second
   absolute deadline. It retains neither N nor a fid nor the Weft mapping. A
   half-open `data` read after `CLOSED` never reads a reused socket's bytes.
-- **Bounded transports:** at most 64 active plus retiring TCP sockets, admitted
-  before clone or accept replacement allocation; at most 16 public slots.
+- **Bounded transports:** at most 320 TCP sockets, a listener's ears and the
+  retiring ones included, admitted before `connect` or a new ear allocates one; at
+  most 256 public slots. A conversation that has not dialed holds no socket.
   Netd reserves retirement metadata; its heap grows (B-1c). TCP stats expose
   `transports`, `retiring`, and `close-timeouts` alongside public `active`.
 - **`N` reuse is gated on clunk** (I-10-style: the connection number is not
@@ -287,6 +290,98 @@ So a conversation on every address serves both worlds from one queue, a program
 reaches this machine by its leased address too, and a closed port is known at
 once. Conversations keep their own queues, bounded by 212,992 bytes counted with
 their overhead; a full queue drops the newcomer, and `stats` counts it.
+
+### 3.6 Stream conversations (`/net/tcp/N`, B-3k)
+
+The marks of section 3.5 mean the same on a TCP conversation's `data`, but for
+`P9_DATA_ADDR`, which is refused with `EOPNOTSUPP`: a C library asks for the sender
+on any socket, and asks again without it when the answer says this one is a stream.
+
+**Verbs.**
+
+- `bind [ip!]port` — take the local end and nothing more. Port `0` or `*` asks for a
+  free one, and `local` says which. Plan 9 has the verb for the sake of BSD sockets.
+- `announce [ip!]port` — `bind`, and listen. Without an operand it listens at the end
+  the conversation already has, or at a free port on every address; saying it again
+  changes nothing.
+- `connect ip!port` — dial. `0.0.0.0` is this machine. After a dial that failed the
+  conversation may dial again.
+- `hangup` — send what is queued, then FIN. On a listener: stop listening, and reset
+  the calls nobody took. On a conversation that never dialed: give up the port.
+
+| Refusal | errno |
+|---|---|
+| the port is bound or listened on, on that address or on every address | `EADDRINUSE` |
+| the address is not one of this machine's | `EADDRNOTAVAIL` |
+| `bind` or `announce` with an operand on a conversation that has a local end; `announce` on one that dialed | `EINVAL` |
+| `connect` on one that is connected, was connected, or listens | `EISCONN` |
+| `connect` while a dial is under way | `EALREADY` |
+| `connect` from a loopback address to the network | `EINVAL` |
+| no address leased, or no route | `ENETUNREACH` |
+| every transport is in use (3.4) | `ENOBUFS` |
+
+A port is taken by a `bind` or an `announce`, not by the connections a listener has
+accepted nor by one that is closing: this is `SO_REUSEADDR`, always.
+
+**Listening.** A listener holds up to 16 calls that nobody has taken; the backlog of
+`listen()` is a hint. smoltcp has no such queue: a listening socket becomes the
+connection of its first caller, and the next SYN for the port is refused. So a
+listener owns *ears*, sockets of its own beside the conversation's slot. One of them
+is idle on every stack it can be called on, a caller turns it into a waiting call, and
+the next idle ear is made before the next packet is looked at. `open` of `listen`
+takes the call that arrived first. An ear whose caller goes silent halfway through the
+handshake is given up after 20 seconds, and a call that is reset while it waits is
+forgotten.
+
+smoltcp hands a segment to the first socket of its set that takes it, and an idle ear
+takes every SYN for its port, also the repeated SYN of a call that is already there.
+The idle ear therefore stands behind every other socket of its port.
+
+`*` and the leased address are heard on both stacks, loopback included. A dial to this
+machine's own leased address goes by the loopback stack, as section 3.5 has it for
+datagrams; that stack answers for `127.0.0.0/8` and for the leased address.
+
+**Reading `data`.**
+
+| State | A read | A write |
+|---|---|---|
+| never connected, or listening | `ENOTCONN` | `ENOTCONN` |
+| dialing | waits | waits |
+| the dial failed | its errno, once; then `ENOTCONN` | the same |
+| connected | the bytes there are, or waits | below |
+| the peer sent FIN | what is left, then end of file | goes on |
+| hung up here | goes on until the peer's FIN | `EPIPE` |
+| the peer reset it | what is left, `ECONNRESET` once, then end of file | `ECONNRESET` once, then `EPIPE` |
+| the peer is silent for 924 seconds with bytes of ours unanswered | as reset, with `ETIMEDOUT` | the same |
+
+Where the table says *waits*, a request with `P9_DATA_NOWAIT`, or on a conversation
+the `nonblock` verb was said to, gets `EAGAIN`.
+
+**Writing `data` (operator vote 221, asked 2026-12-22).** A write that finds no room
+waits. It is answered when 16 KiB of it fit, or all of it if it is shorter, with the
+count that was taken; the kernel sends the rest of a blocking `write()` until all is
+taken. With `P9_DATA_NOWAIT` it takes what fits now. Writes of one conversation are
+served in the order they came. The as-built answered 0 bytes for "no room", "closed" and
+"never connected" alike, so a program could only try again for ever. `Tweftio`
+(section 11) still answers 0 for no room: its caller polls the ring.
+
+**A read of no bytes** with a mark is told the standing error and clears it, and takes
+nothing: `SO_ERROR`. This holds for datagrams too.
+
+**The end of a conversation.** Once both FINs are exchanged, or the connection is
+reset, the conversation keeps the bytes it has not been asked for and its transport
+goes to the private owner of section 3.4: the rest of TIME-WAIT is no business of N,
+and smoltcp drops unread bytes when TIME-WAIT ends. `status` then says `Closed`.
+
+**Readiness.** `POLLIN`: a read would not wait, or on a listener a call waits.
+`POLLOUT`: at least 16 KiB fit, or a write would be refused at once. `POLLERR`: an error
+stands that nobody was told. `POLLHUP`: both directions are closed, or there never was
+a connection. A dialing conversation has none of them, so the end of a dial is
+`POLLOUT`, with `POLLERR` if it failed.
+
+**Opening `data`** never needs a connection, so `socket()` opens it at once and keeps
+only it. While a dial is under way the open is held and then answered as the dial ends:
+the wait of a blocking `connect()`. `hangup` ends such a wait with `ECONNABORTED`.
 
 ---
 
@@ -401,17 +496,17 @@ Genode `socket_fs`-in-libc model:
 
 | BSD call | `/net` realization |
 |---|---|
-| `socket(AF_INET, SOCK_STREAM)` | `open("/net/tcp/clone")`; remember the fd + `N`. |
-| `connect(fd, a)` | write `connect a!p` to `ctl`; `open` `data`; dup `data` onto the socket fd. |
-| `bind(fd, a)` | write `bind a!p` to `ctl`. |
-| `listen(fd, backlog)` | write `announce` to `ctl`; the backlog is netd's accept queue depth. |
-| `accept(fd)` | `open` `listen` (blocking) or Loom-multishot (non-blocking); return the new conn's `data` fd. |
-| `send`/`recv` | `write`/`read` on `data`. |
+| `socket(AF_INET, …)` | `open` `clone`, read `N`, `open` `data`, close `clone`: the socket *is* the `data` descriptor (3.5, 3.6). |
+| `connect(fd, a)` on a stream | write `connect a!p` to `ctl`, opened by name; then `open` `data` once more and close it, which waits for the end of the dial. With `O_NONBLOCK`: `EINPROGRESS`, and `POLLOUT` when it ends. |
+| `bind(fd, a)` on a stream | write `bind a!p` to `ctl`. |
+| `listen(fd, backlog)` | write `announce` to `ctl`; the backlog is a hint (3.6). |
+| `accept(fd)` | `open` `listen`, read `M`, `open` `/net/tcp/M/data`; that is the new socket. With `O_NONBLOCK` the `open` does not wait (operator vote 220, asked 2026-12-22). |
+| `send`/`recv` | a marked `pwrite`/`pread` of `data`. |
 | `getsockname`/`getpeername` | read `local`/`remote`. |
-| `socket(AF_INET, SOCK_DGRAM)` | `open` `clone`, read `N`, `open` `data`, close `clone`: the socket *is* the `data` descriptor (3.5). |
+| `SO_ERROR` | a marked read of no bytes. |
 | `bind`, `connect`, `connect(AF_UNSPEC)` on a datagram socket | `announce`, `connect`, `disconnect` to `ctl`, opened by name for the one write. |
 | `sendto`/`recvfrom`/`sendmsg`/`recvmsg` on a datagram socket | one marked `pwrite`/`pread` of `data`, with the address header where an address is given or wanted. |
-| `poll`/`select`, `O_NONBLOCK`, `dup`, `fork` on a datagram socket | the kernel's, as for any descriptor (12.2, 3.5). |
+| `poll`/`select`, `O_NONBLOCK`, `dup`, `fork` | the kernel's, as for any descriptor (12.2, 3.5). |
 | `setsockopt(SO_*, TCP_*)` | write the matching `ctl` verb (`keepalive`, `ttl`, …); unsupported options return a documented errno (P-3 "no silently-wrong surface"). |
 
 **This reconciles W4-F2** (ARCH §11.5/§16 vs ROADMAP §9.1): the socket calls
@@ -427,8 +522,8 @@ standard native-vs-ported boundary (CLAUDE.md "Native vs ported userspace").
 **A socket is its descriptor (B-3k).** The first form of this patch gave a socket a
 number of its own above every descriptor, and kept eight slots of state behind such
 numbers. `dup`, `select`, `fork` and close-on-exec stop at a number the kernel does
-not know. A datagram socket has no such state: what it is, `fstat` says; where it is
-bound and to whom it is connected, netd says. TCP and `AF_UNIX` follow.
+not know. An internet socket has no such state: what it is, `fstat` says; where it is
+bound and to whom it is connected, netd says. `AF_UNIX` follows.
 
 **`AF_UNIX` is unaffected**: the existing `/srv` SrvConn path (the
 `0006-pouch-sockets.patch`) already serves Unix-domain sockets and is a
