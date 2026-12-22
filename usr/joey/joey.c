@@ -13729,9 +13729,9 @@ static int joey_main(void) {
         // Task #50: the create-mode fopen / unlink-family prover
         // (0024-pouch-fopen-create). Spawn /bin/pouch-hello-fopen -- it
         // drives fopen("w"/"a") create + O_TRUNC truncation + O_EXCL +
-        // unlink/remove + tmpfile (delete-on-close: the name is gone after
-        // fclose and after a child's exit; an open file does NOT outlive its
-        // last name on Stratum, so there is no unlink-at-creation) + the
+        // unlink/remove + tmpfile (no name from the start; the file lives while
+        // the stream, a dup or a child holds it, for an open file outlives its
+        // last name on Stratum) + the
         // O_APPEND omode + the fscanf refill passes, POST-PIVOT on the
         // Stratum FS, the surface Quake's config.cfg rides. /tmp exists
         // by this point (the go-arc env block creates it). Boot-fatal.
