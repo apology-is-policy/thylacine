@@ -7985,6 +7985,9 @@ build_openssl() {
         grep -Eq "^ +U $fn\$" "$base/symbols" \
             || { echo "==> $name: the libraries do not call $fn: a patch of the port has no effect" >&2; exit 1; }
     done
+    if grep -Eq "^ +U (send|recv)m?msg\$" "$base/symbols"; then
+        echo "==> $name: the libraries call sendmsg or a relative of it, which Pouch answers ENOSYS" >&2; exit 1
+    fi
     "$onebin" --build "$base/build" --recording "$rec" --cc "$cc" --lld "$LLD_PREFIX/bin/ld.lld" \
         --objcopy "$LLVM_PREFIX/bin/llvm-objcopy" --jobs "$jobs" --log "$base/tests.log" \
         || { echo "==> $name: the test programs did not link -- see $base/tests.log" >&2; exit 1; }

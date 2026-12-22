@@ -34,6 +34,7 @@ code:
   - usr/ports/openssl/patches/0002-rand-unix-seed-from-getrandom.patch
   - usr/ports/openssl/patches/0003-rio-notifier-wake-quic-through-a-pipe.patch
   - usr/ports/openssl/patches/0004-test-drbgtest-has-no-fork-on-thylacine.patch
+  - usr/ports/openssl/patches/0005-bss-dgram-send-with-sendto-on-thylacine.patch
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -955,7 +956,7 @@ builds it alone and `tools/forage.sh sqlite` gathers the zip.
 **OpenSSL (B-3j).** `build_openssl` builds OpenSSL 3.5.10, the long-term
 release line (`[cache.openssl]`, whose sha256 is the one published beside the
 release), by upstream's own `Configure` and Makefile, for the target
-`linux-aarch64` with `no-shared no-module no-dso no-async no-afalgeng`. Four
+`linux-aarch64` with `no-shared no-module no-dso no-async no-afalgeng`. Five
 patches in `usr/ports/openssl` cover what upstream does only on the systems it
 knows, and what this one lacks. `0001` reads the CPU's features from `getauxval`: elsewhere a
 constructor runs one instruction of each extension and catches the SIGILL,
@@ -968,9 +969,12 @@ program that links libcrypto would die before `main`. `0002` calls
 wakes QUIC's `poll` through a pipe where upstream takes a `socketpair`
 ([[seam-pouch-sendmsg]]): without it a QUIC connection that several blocking
 threads use, or OpenSSL's own assisting thread, cannot be made. `0004` leaves
-the fork test out of `drbgtest`, as no program forks here. Nothing on the build
-host would miss the first three, so the recipe looks for their references
-(`getauxval`, `getrandom`, `pipe2`) in the two archives. The device's paths are compiled in
+the fork test out of `drbgtest`, as no program forks here. `0005` has datagram
+BIOs use `sendto` and `recvfrom`: upstream takes `sendmmsg` where the headers
+have `MSG_WAITFORONE`, as musl's do, and Pouch answers it `ENOSYS`, so no DTLS
+or QUIC packet would leave a UDP socket. Nothing on the build host would miss
+these, so the recipe looks in the two archives for a reference to `getauxval`,
+`getrandom` and `pipe2`, and for none to `sendmmsg` or `sendmsg`. The device's paths are compiled in
 (`/etc/ssl`, `/usr/lib`), so the install goes to `build/pouch/openssl/stage/usr`
 through `DESTDIR`.
 
