@@ -11,6 +11,9 @@
 # reaches its first violation in the same order every run, so the invariant
 # reported is a property of the model, not of which worker won a race.
 #
+# usage: check-territory.sh [clean|buggy] -- the two halves do not depend on each
+# other, so they can run side by side; without an argument both run.
+#
 # territory.cfg is the long run: 31 minutes on 16 workers of a 32-core
 # host (2026-09-25); hours on the 8-core Mac.
 set -u
@@ -48,13 +51,6 @@ territory_buggy_cover_file:NoCoveredFile
 territory_buggy_emount:NoMemberAtFile
 territory_buggy_drop_keeps_mounts:DropShedsAll"
 
-run() {  # $1 = cfg basename, $2 = workers -> sets RC and LOG
-    LOG="$TMP/$1.log"
-    java ${JAVA_OPTS:-} -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers "$2" -deadlock \
-        -metadir "$TMP/$1.meta" -config "$1.cfg" territory.tla > "$LOG" 2>&1
-    RC=$?
-}
-
 # Every cfg on disk must be judged here: one added without a line would
 # otherwise pass by never running.
 for f in territory*.cfg; do
@@ -66,8 +62,24 @@ for f in territory*.cfg; do
     fi
 done
 
+case "${1:-all}" in
+    all) ;;
+    clean) BUGGY="" ;;
+    buggy) CLEAN="" ;;
+    *) echo "usage: $0 [clean|buggy]" >&2; exit 2 ;;
+esac
+
+run() {  # $1 = cfg basename, $2 = workers -> sets RC and LOG
+    LOG="$TMP/$1.log"
+    java ${JAVA_OPTS:-} -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers "$2" -deadlock \
+        -metadir "$TMP/$1.meta" -config "$1.cfg" territory.tla > "$LOG" 2>&1
+    RC=$?
+}
+
+
 echo "== clean (must run to completion) =="
 echo "$CLEAN" | while IFS=: read -r cfg want; do
+    [ -n "$cfg" ] || continue
     run "$cfg" "${WORKERS:-auto}"
     got=$(grep -o '[0-9]* distinct states found' "$LOG" | tail -1 | awk '{print $1}')
     if [ "$RC" -ne 0 ]; then
@@ -83,6 +95,7 @@ done
 
 echo "== buggy (must violate, and violate the NAMED invariant) =="
 echo "$BUGGY" | while IFS=: read -r cfg want; do
+    [ -n "$cfg" ] || continue
     run "$cfg" 1
     if [ "$RC" -eq 0 ]; then
         echo "FAIL $cfg: rc=0 -- the counterexample did NOT fire; $want is unguarded"
@@ -102,5 +115,5 @@ find . -maxdepth 1 -name 'territory_TTrace_*' -newer "$STAMP" -exec rm -f {} +
 fail=0
 [ -f "$TMP/failed" ] && fail=1
 echo
-if [ "$fail" -eq 0 ]; then echo "territory: ALL CFGS AS CLAIMED"; else echo "territory: FAILURES ABOVE"; fi
+if [ "$fail" -eq 0 ]; then echo "territory (${1:-all}): ALL CFGS AS CLAIMED"; else echo "territory: FAILURES ABOVE"; fi
 exit $fail
