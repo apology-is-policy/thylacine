@@ -44,7 +44,11 @@ needed the operator.
 - **A wrong turn**: thirteen models "ran" in zero seconds. `java` was not on that
   shell's path, and the script printed an empty verdict instead of failing. It
   refuses to start without java now. The rerun moved one count nobody had listed.
-- **Open**: tests, models and three 9P handlers of this round; a third review, for
+- **Then** (WIPs 13 and 14, b1ce8e1e): a reflink, a fallocate and the clunk that
+  writes an attribute no longer hold their session's lock while the pool looks
+  for room; the test parks each in the middle and opens another file beside it.
+  Four tests of the list itself: hands, ticks, epochs, a scan that fails.
+- **Open**: the file system tests and the models of this round; a third review, for
   the hand list is new mechanism; full CI. (fe), an orphan too large to free in
   one step, is designed.
 ## 2026-12-22 03:55Z to 04:21Z: a small model finds the gap, and a full pool finds a file nobody can delete
