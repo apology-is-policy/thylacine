@@ -660,7 +660,7 @@ message cannot be sent.
 
 | Call | How |
 |---|---|
-| `socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` | A hypha, whose ends are plain descriptors: `read`, `write` and `poll` need nothing, and a child that inherits one can use it. The type is the size of the queues, 32 or 64 KiB, which `fstat` shows to every holder. `shutdown` is refused, because an end closes whole |
+| `socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` | A hypha, whose ends are plain descriptors: `read`, `write` and `poll` need nothing, and a child that inherits one can use it. The type is the size of the queues, 32 or 64 KiB, which `fstat` shows to every holder. `shutdown` is refused, because an end closes whole. Two things differ from Linux: a child's descriptor starts waiting (section 4: "do not wait" is each handle's own), and a short `read` on a packet end leaves the rest for the next call |
 | `sendmsg`, `recvmsg`, `SCM_RIGHTS` | On such a pair. A descriptor of another kind is refused at send. A program that sends one and closes the socket at once can lose it (6.1), unlike on Linux |
 | `memfd_create`, one `ftruncate`, `mmap(MAP_SHARED)` | A waterhole. A second size change fails |
 | Process-shared mutexes and semaphores | Work in a waterhole, on section 4.2's key |

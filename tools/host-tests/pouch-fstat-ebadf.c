@@ -34,8 +34,14 @@ static struct kfd g_kfds[16];
 static int g_nkfds, g_fstat_calls, g_fstat_tagged, g_other_calls;
 static int g_nowait_calls, g_nowait_fd, g_nowait_on;
 
+#define SYS_thyla_fd_devclass 80
+enum { FD_DEAD = 7, FD_FILE, FD_OLD, FD_MASTER, FD_SLAVE, FD_CONS, FD_EACCES, FD_EFAULT, FD_EIO, FD_PAIR, FD_ACCEPTED };
 static long harness_sys(long n, long a, long b, long c) {
     (void)c;
+    if (n == SYS_thyla_fd_devclass) {
+        if (a >= 0 && (a & POUCH_SOCK_TAG)) ++g_fstat_tagged;
+        return a == FD_PAIR ? 'y' : 's';
+    }
     if (n == SYS_thyla_set_nonblock) { ++g_nowait_calls; g_nowait_fd = (int)a; g_nowait_on = (int)b; return 0; }
     if (n != SYS_fstat) { ++g_other_calls; return -EINVAL; }
     ++g_fstat_calls;
@@ -99,7 +105,6 @@ static int mock_close(int fd) { (void)fd; return 0; }
 #undef write
 #undef close
 
-enum { FD_DEAD = 7, FD_FILE, FD_OLD, FD_MASTER, FD_SLAVE, FD_CONS, FD_EACCES, FD_EFAULT, FD_EIO, FD_PAIR };
 #define S_CHR 0020000u
 #define S_REG 0100000u
 #define S_SOCK 0140000u
@@ -185,6 +190,7 @@ int main(void) {
     kfd(FD_EFAULT, -EFAULT, 0, 0);
     kfd(FD_EIO, -EIO, 0, 0);       /* a live fd whose Dev failed, a server EBADF included */
     kfd(FD_PAIR, 0, S_SOCK | 0600, 0x77);
+    kfd(FD_ACCEPTED, 0, S_SOCK | 0666, 0x78);
     g_unix_slot.in_use = 1; g_unix_slot.family = POUCH_SOCK_FAM_UNIX; g_unix_slot.ctl_fd = -1;
     g_inet_slot.in_use = 1; g_inet_slot.family = POUCH_SOCK_FAM_INET; g_inet_slot.ctl_fd = -1;
 
@@ -229,6 +235,7 @@ int main(void) {
     ioctl_null_case("fionread-null-pair", FD_PAIR, FIONREAD, EFAULT, 1);
     ioctl_null_case("fionbio-null-dead", FD_DEAD, FIONBIO, EBADF, 2);
     ioctl_null_case("fionread-null-file", FD_FILE, FIONREAD, ENOTTY, 2);
+    ioctl_case("fionread-accepted", FD_ACCEPTED, FIONREAD, -1, ENOTTY, 2);
     ioctl_case("tcgets-pair", FD_PAIR, TCGETS, -1, ENOTTY, 2);
     ioctl_case("ptn-master", FD_MASTER, TIOCGPTN, 0, EDOM, 1);
     ioctl_case("ptn-slave", FD_SLAVE, TIOCGPTN, -1, ENOTTY, 2);

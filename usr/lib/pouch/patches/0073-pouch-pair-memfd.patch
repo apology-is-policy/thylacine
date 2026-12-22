@@ -15,6 +15,9 @@ descriptors that ported programs know.
       answered ENOSYS; one that is no socket is ENOTSOCK now. SCM_RIGHTS is EOPNOTSUPP.
   src/network/{getsockopt,setsockopt,getsockname,getpeername,shutdown}.c, src/misc/ioctl.c
       The same for the calls that ask. shutdown is refused: an end closes whole.
+      What accept(2) returns for AF_UNIX is a plain descriptor too, and a socket: a stream of
+      bytes, told from a hypha by the device behind it (SYS_FD_DEVCLASS). MSG_DONTWAIT is
+      refused on it, because it has no second descriptor.
   src/unistd/write.c            EMSGSIZE from a stream pair is a long write, sent in pieces.
   src/unistd/_pouch_iov.c, src/internal/_pouch_fd.h  Two helpers get a name for it.
   src/linux/memfd_create.c      SYS_WATERHOLE without a size; the first ftruncate gives it.
@@ -55,16 +58,21 @@ diff --color -ruN a/src/internal/_pouch_mman.h b/src/internal/_pouch_mman.h
 diff --color -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
 --- a/src/internal/_pouch_pair.h
 +++ b/src/internal/_pouch_pair.h
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,54 @@
 +#ifndef _POUCH_PAIR_H
 +#define _POUCH_PAIR_H
 +
-+/* pouch -- the two ends of a socketpair(2).
++/* pouch -- a socket that is a plain descriptor: an end of a socketpair(2), and what
++ * accept(2) returns for AF_UNIX.
 + *
-+ * Each is an end of a hypha (kernel SYS_HYPHA; docs/BROWSER-IPC-DESIGN.md sections 4
-+ * and 11) and a plain descriptor. Nothing about it is kept here: read, write, poll,
-+ * dup, close-on-exec and handing it to a child are the kernel's. What a socket has
-+ * beyond a file is in _pouch_pair.c and _pouch_pair_msg.c.
++ * An end of a pair is an end of a hypha (kernel SYS_HYPHA; docs/BROWSER-IPC-DESIGN.md
++ * sections 4 and 11). Nothing about it is kept here: read, write, poll, dup,
++ * close-on-exec and handing it to a child are the kernel's. What a socket has beyond a
++ * file is in _pouch_pair.c and _pouch_pair_msg.c. "Do not wait" is each descriptor's
++ * own, and the one a child is born with waits: Linux shares the flag instead.
++ *
++ * An accepted connection is a /srv byte stream. It has no messages, so none of the
++ * rules for one apply.
 + *
 + * A hypha keeps message boundaries, and a short read leaves the rest for the next one.
 + * That is a byte stream already, but for a write longer than one message. For
@@ -78,6 +86,8 @@ diff --color -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
 +
 +#define SYS_thyla_hypha      142  /* (flags, queue bytes) -> fds in x0 and x1 | -errno */
 +#define SYS_thyla_waterhole  143  /* (size, flags) -> fd | -errno */
++#define SYS_thyla_fd_devclass 80  /* fd -> the letter of the device behind it | -errno */
++#define POUCH_DEVCLASS_HYPHA 'y'
 +
 +/* The type of a pair is the size of its queues. fstat shows every holder the largest
 + * message, half a queue of up to 64 KiB, so a child that inherited an end can tell. */
@@ -86,7 +96,9 @@ diff --color -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
 +
 +struct pouch_pair {
 +	int    type;      /* SOCK_STREAM or SOCK_SEQPACKET */
++	int    accepted;  /* a connection, and not an end of a pair: no messages */
 +	size_t largest;   /* message */
++	size_t waiting;   /* what is left of the first message that came */
 +};
 +
 +/* 0 and *p, or -1 with EBADF, or ENOTSOCK for a descriptor that is none. */
@@ -168,10 +180,10 @@ diff --color -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
  		 * netd round trip per call; documented in
  		 * _pouch_socket.h). */
  		struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
-+		struct stat st;   /* a socketpair(2) end: what is left of its first message */
-+		if (!(fd & POUCH_SOCK_TAG) && fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
++		struct pouch_pair p;
++		if (!(fd & POUCH_SOCK_TAG) && __pouch_pair_of(fd, &p) == 0 && !p.accepted) {
 +			if (!arg) { errno = EFAULT; return -1; }
-+			*(int *)arg = (int)st.st_size;
++			*(int *)arg = (int)p.waiting;
 +			return 0;
 +		}
  		if (!slot || slot->family != POUCH_SOCK_FAM_INET)
@@ -222,9 +234,9 @@ diff --color -ruN a/src/mman/mmap.c b/src/mman/mmap.c
 diff --color -ruN a/src/network/_pouch_pair.c b/src/network/_pouch_pair.c
 --- a/src/network/_pouch_pair.c
 +++ b/src/network/_pouch_pair.c
-@@ -0,0 +1,37 @@
-+/* pouch -- a socketpair(2) end: which type, and a long write. See _pouch_pair.h. Apart
-+ * from _pouch_pair_msg.c because every program links write(2). */
+@@ -0,0 +1,42 @@
++/* pouch -- a socket that is a plain descriptor: which kind, and a long write. See
++ * _pouch_pair.h. Apart from _pouch_pair_msg.c because every program links write(2). */
 +#include <errno.h>
 +#include <sys/socket.h>
 +#include <sys/stat.h>
@@ -239,8 +251,13 @@ diff --color -ruN a/src/network/_pouch_pair.c b/src/network/_pouch_pair.c
 +		errno = ENOTSOCK;
 +		return -1;
 +	}
++	long kind = __syscall(SYS_thyla_fd_devclass, fd);
++	if (kind < 0) return __syscall_ret(kind);
++	p->accepted = kind != POUCH_DEVCLASS_HYPHA;
 +	p->largest = (size_t)st.st_blksize;
-+	p->type = p->largest == POUCH_PAIR_STREAM_QUEUE / 2 ? SOCK_STREAM : SOCK_SEQPACKET;
++	p->waiting = (size_t)st.st_size;
++	p->type = p->accepted || p->largest == POUCH_PAIR_STREAM_QUEUE / 2 ? SOCK_STREAM
++	                                                                  : SOCK_SEQPACKET;
 +	return 0;
 +}
 +
@@ -263,8 +280,8 @@ diff --color -ruN a/src/network/_pouch_pair.c b/src/network/_pouch_pair.c
 diff --color -ruN a/src/network/_pouch_pair_msg.c b/src/network/_pouch_pair_msg.c
 --- a/src/network/_pouch_pair_msg.c
 +++ b/src/network/_pouch_pair_msg.c
-@@ -0,0 +1,157 @@
-+/* pouch -- send and receive on a socketpair(2) end. See _pouch_pair.h. */
+@@ -0,0 +1,158 @@
++/* pouch -- send and receive on a socket that is a plain descriptor. See _pouch_pair.h. */
 +#include <errno.h>
 +#include <fcntl.h>
 +#include <poll.h>
@@ -281,12 +298,13 @@ diff --color -ruN a/src/network/_pouch_pair_msg.c b/src/network/_pouch_pair_msg.
 +
 +/* MSG_DONTWAIT is one call's. "Do not wait" is a descriptor's, on a hypha each
 + * descriptor's own, so the call goes through a second one and no other thread's call
-+ * changes. The descriptor to use, or -errno. */
-+static int undelayed(int fd)
++ * changes. An accepted connection has no second one. The descriptor to use, or -errno. */
++static int undelayed(int fd, const struct pouch_pair *p)
 +{
 +	long f = pouch_descriptor_result(__syscall(SYS_thyla_handle_flags_get, fd));
 +	if (f < 0) return (int)f;
 +	if (f & POUCH_HANDLE_NONBLOCK) return fd;
++	if (p->accepted) return -EOPNOTSUPP;
 +	int own = fcntl(fd, F_DUPFD_CLOEXEC, 0);
 +	if (own < 0) return -errno;
 +	long r = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, own, 1));
@@ -326,7 +344,7 @@ diff --color -ruN a/src/network/_pouch_pair_msg.c b/src/network/_pouch_pair_msg.
 +	pthread_testcancel();
 +	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
 +	ssize_t r = -1;
-+	int own = undelayed(fd);
++	int own = undelayed(fd, &p);
 +	if (own < 0) {
 +		errno = own == -EMFILE ? ENOBUFS : -own;
 +	} else {
@@ -404,7 +422,7 @@ diff --color -ruN a/src/network/_pouch_pair_msg.c b/src/network/_pouch_pair_msg.
 +	if (flags & MSG_DONTWAIT) {
 +		pthread_testcancel();
 +		pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
-+		own = undelayed(fd);
++		own = undelayed(fd, &p);
 +	}
 +	ssize_t r = -1;
 +	if (own < 0)
@@ -437,7 +455,7 @@ diff --color -ruN a/src/network/getpeername.c b/src/network/getpeername.c
  		return -1;
  	}
 -	return socketcall(getpeername, fd, addr, len, 0, 0, 0);
-+	/* A socketpair(2) end: the family, and no name. */
++	/* A socket that is a plain descriptor: the family, and no name. */
 +	struct pouch_pair p;
 +	if (__pouch_pair_of(fd, &p) < 0) return -1;
 +	if (!addr || !len) {
@@ -465,7 +483,7 @@ diff --color -ruN a/src/network/getsockname.c b/src/network/getsockname.c
  		return -1;
  	}
 -	return socketcall(getsockname, fd, addr, len, 0, 0, 0);
-+	/* A socketpair(2) end: the family, and no name. */
++	/* A socket that is a plain descriptor: the family, and no name. */
 +	struct pouch_pair p;
 +	if (__pouch_pair_of(fd, &p) < 0) return -1;
 +	if (!addr || !len) {
@@ -488,16 +506,21 @@ diff --color -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
  
  /* Mirrors kernel/include/thylacine/syscall.h::srv_peer_info — 40-byte
   * record (A-1a appended identity after `alive`). A-3: the uid/gid marshal
-@@ -84,8 +85,34 @@
+@@ -83,9 +84,43 @@
+ 		errno = ENOPROTOOPT;
  		return -1;
  	}
++	struct pouch_pair p;
  	if (optname != SO_PEERCRED) {
 -		errno = ENOPROTOOPT;
 -		return -1;
-+		/* A socketpair(2) end. It never has a pending error; and SO_PEERCRED below is
-+		 * refused on it, because a hypha does not say who holds the other end. */
-+		struct pouch_pair p;
++		/* A socket that is a plain descriptor: it never has a pending error. An AF_UNIX
++		 * slot has none of these yet. */
 +		int val;
++		if (fd & POUCH_SOCK_TAG) {
++			errno = ENOPROTOOPT;
++			return -1;
++		}
 +		if (__pouch_pair_of(fd, &p) < 0) return -1;
 +		switch (optname) {
 +		case SO_TYPE:       val = p.type; break;
@@ -507,6 +530,10 @@ diff --color -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
 +		case SO_ERROR:      val = 0; break;
 +		case SO_SNDBUF:
 +		case SO_RCVBUF:
++			if (p.accepted) {   /* the service chose it, and nobody can ask */
++				errno = ENOPROTOOPT;
++				return -1;
++			}
 +			val = p.type == SOCK_STREAM ? POUCH_PAIR_STREAM_QUEUE
 +			                            : POUCH_PAIR_PACKET_QUEUE;
 +			break;
@@ -525,6 +552,16 @@ diff --color -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
  	}
  	if (!optval || !optlen) {
  		errno = EFAULT;
+@@ -113,7 +148,8 @@
+ 	struct pouch_srv_peer_info info = {0};
+ 	long r = __syscall(SYS_srv_peer, kfd, &info);
+ 	if (r < 0) {
+-		errno = ENOTSOCK;
++		/* An end of a pair is a socket, but a hypha does not say who holds the other. */
++		errno = !tagged && __pouch_pair_of(fd, &p) == 0 ? ENOPROTOOPT : ENOTSOCK;
+ 		return -1;
+ 	}
+ 
 diff --color -ruN a/src/network/recvfrom.c b/src/network/recvfrom.c
 --- a/src/network/recvfrom.c
 +++ b/src/network/recvfrom.c
@@ -771,7 +808,7 @@ diff --color -ruN a/src/network/setsockopt.c b/src/network/setsockopt.c
 -				optname, optval, optlen, 0);
 -			break;
 -		}
-+	/* A socketpair(2) end. The buffer sizes are advice, and a hypha's are fixed. */
++	/* A socket that is a plain descriptor. The buffer sizes are advice, and its are fixed. */
 +	struct pouch_pair p;
 +	if (__pouch_pair_of(fd, &p) < 0) return -1;
 +	if (level != SOL_SOCKET || (optname != SO_SNDBUF && optname != SO_RCVBUF)) {

@@ -23,8 +23,9 @@ MUTANTS = {
                           'arg && __pouch_pair_of(fd, &p) == 0) {\n')],
     'pair-any-file': [('_pouch_pair.c', '\tif (!S_ISSOCK(st.st_mode)) {\n', '\tif (0) {\n')],
     'pair-inverted': [('ioctl.c', 'fd, *(int *)arg != 0);\n\t\t}\n', 'fd, *(int *)arg == 0);\n\t\t}\n')],
-    'pair-unread-truth': [('ioctl.c', '\t\t\t*(int *)arg = (int)st.st_size;\n', '\t\t\t*(int *)arg = st.st_size != 0;\n')],
-    'pair-tag-asks-kernel': [('ioctl.c', 'if (!(fd & POUCH_SOCK_TAG) && fstat(fd, &st) == 0', 'if (__syscall(SYS_fstat, fd, &st) == 0')],
+    'pair-unread-truth': [('ioctl.c', '\t\t\t*(int *)arg = (int)p.waiting;\n', '\t\t\t*(int *)arg = p.waiting != 0;\n')],
+    'pair-tag-asks-kernel': [('ioctl.c', 'if (!(fd & POUCH_SOCK_TAG) && __pouch_pair_of(fd, &p) == 0 && !p.accepted', 'if (__pouch_pair_of(fd, &p) == 0 && !p.accepted')],
+    'pair-accepted-too': [('ioctl.c', ' && !p.accepted)', ')')],
     'fstat-flat': [('fstat.c', '\tif (rc < 0)    return __syscall_ret(rc);\n', '\tif (rc < 0)    return __syscall_ret(-1);\n')],
 }
 p = argparse.ArgumentParser(description=__doc__)

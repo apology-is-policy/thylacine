@@ -164,12 +164,24 @@ an end are the kernel's. What a socket has beyond a file is in `_pouch_pair.c` a
 
 Refused aloud: `SOCK_DGRAM` (a datagram socket never reads an end), `SCM_RIGHTS`,
 `MSG_PEEK` and `shutdown` (an end closes whole) with `EOPNOTSUPP`, `SO_PEERCRED` (a hypha does
-not say who holds the other side), a destination with `EISCONN`. send and recv on a plain
-descriptor that is no socket are `ENOTSOCK`; they were `ENOSYS`. That includes an accepted
-AF_UNIX connection, which reads as `S_IFREG`.
+not say who holds the other side; `ENOPROTOOPT`), a destination with `EISCONN`. send and recv
+on a plain descriptor that is no socket are `ENOTSOCK`; they were `ENOSYS`.
 
-Tests: `tools/test-pouch-pair.py`, the files against a model of a hypha on the host, with 28
-planted faults; `/bin/pouch-hello-pair` at every boot, between processes. The `ioctl` half is
+**An accepted AF_UNIX connection is the third kind.** `accept` returns the kernel's own
+descriptor, which stats as a socket like a hypha's. `__pouch_pair_of` asks `SYS_FD_DEVCLASS`
+which it is. A connection is a stream of bytes: none of the rules for messages apply, and the
+block size says nothing about it. (The first form of 0073 took it for a packet end, so a
+`recv` of a header threw the rest of the stream away: audit round 2, C2-2.) `MSG_DONTWAIT` is
+`EOPNOTSUPP` on it unless the descriptor does not wait anyway, because the kernel lets nobody
+double a connection and the flag is the file's. `FIONREAD` stays `ENOTTY`.
+
+**Different from Linux, and silent.** An end's `O_NONBLOCK` is the descriptor's, so a child is
+born with an end that waits, and `F_SETFL` on one duplicate does not reach another. A short
+`read` or `readv` on a packet end leaves the rest, which the next `recv` takes for a message.
+A native hypha with a queue of 17 to 32 KiB, handed to a ported program, reads as a stream.
+
+Tests: `tools/test-pouch-pair.py`, the files against a model of a hypha on the host, with 33
+planted faults (with an accepted connection beside the pair); `/bin/pouch-hello-pair` at every boot, between processes. The `ioctl` half is
 in `tools/test-pouch-fstat-ebadf.py`, which runs the real `ioctl.c`.
 
 ## Data structures

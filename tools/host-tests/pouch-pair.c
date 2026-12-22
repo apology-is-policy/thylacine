@@ -1,6 +1,7 @@
 /* The two ends of a Pouch socketpair, over a small model of a hypha: messages in a bounded
  * queue for each direction, a short read that leaves the rest, "do not wait" for each
- * descriptor, and the pipe note. The libc files are the series' own (tools/test-pouch-pair.py). */
+ * descriptor, and the pipe note. Beside them an accepted AF_UNIX connection: bytes with no
+ * messages, one descriptor that no call doubles, and a flag that is the file's. The libc files are the series' own (tools/test-pouch-pair.py). */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -15,8 +16,9 @@
 #include <unistd.h>
 #include "syscall.h"
 #include "_pouch_pair.h"
+#include "_pouch_socket.h"
 
-enum { NONE, END, PIPE };
+enum { NONE, END, PIPE, CONN };
 #define FDS 16
 static struct { int kind, side, nowait, cloexec; } fds[FDS];
 #define QMAX 64
@@ -27,6 +29,7 @@ static int notes, stuck, polls;
 static int fail_nonblock_at;     /* this SYS_set_nonblock answers fail_with */
 static long fail_with;
 static int fail_dup, fail_read_after = -1;
+static unsigned char came[64]; static size_t ncame;   /* on the connection */
 /* What the other side does while a call waits. */
 static int drains; static unsigned char sink[1 << 18]; static size_t sunk;
 static int feeds; static size_t fed;
@@ -68,6 +71,7 @@ static long k_close(int fd) {
 static long k_write(int fd, const void *p, size_t n) {
  if (!live(fd)) return -EBADF;
  if (fds[fd].kind == PIPE) return (long)n;
+ if (fds[fd].kind == CONN) { sunk += n; return (long)n; }
  int to = !fds[fd].side;
  if (n == 0) return 0;
  if (n > largest()) return -EMSGSIZE;
@@ -85,6 +89,11 @@ static long k_read(int fd, void *p, size_t n) {
  if (n == 0) return 0;
  if (fail_read_after == 0) { fail_read_after = -1; return -EINTR; }
  if (fail_read_after > 0) fail_read_after--;
+ if (fds[fd].kind == CONN) {
+  if (!ncame) { if (fds[fd].nowait) return -EAGAIN; stuck++; return -EINTR; }
+  if (n > ncame) n = ncame;
+  memcpy(p, came, n); ncame -= n; memmove(came, came + n, ncame); return (long)n;
+ }
  if (!in[s].n) {
   if (feeds) { unsigned char c[10]; for (int i = 0; i < 10; i++) c[i] = (unsigned char)('0' + (fed + (size_t)i) % 10); put(s, c, 10); fed += 10; feeds--; }
   else if (!ends[!s]) return 0;
@@ -104,6 +113,10 @@ long mock_syscall(long nr, ...) {
   if (fail_nonblock_at && --fail_nonblock_at == 0) return fail_with;
   if (!live((int)a)) return -EBADF;
   fds[a].nowait = b != 0; return 0;
+ case SYS_thyla_fd_devclass: return !live((int)a) ? -EBADF : fds[a].kind == END ? 'y' : fds[a].kind == CONN ? 's' : '|';
+ case SYS_srv_peer:
+  if (!live((int)a) || fds[a].kind != CONN) return -EINVAL;
+  ((unsigned long *)b)[0] = 77; ((unsigned *)b)[6] = 1000; ((unsigned *)b)[7] = 1001; return 0;
  }
  stuck++; return -ENOSYS;
 }
@@ -121,12 +134,14 @@ void mock_hypha(long *x0, long *x1) {
 int mock_fstat(int fd, struct stat *st) {
  if (!live(fd)) { errno = EBADF; return -1; }
  memset(st, 0, sizeof *st);
- st->st_mode = fds[fd].kind == END ? S_IFSOCK | 0600 : S_IFIFO | 0600;
+ st->st_mode = fds[fd].kind == END ? S_IFSOCK | 0600 : fds[fd].kind == CONN ? S_IFSOCK | 0666 : S_IFIFO | 0600;
+ st->st_size = fds[fd].kind == END ? (off_t)head_left(fds[fd].side) : 0;
  st->st_blksize = (blksize_t)(fds[fd].kind == END ? largest() : 4096);
  return 0;
 }
 int mock_fcntl(int fd, int cmd, ...) {
  if (cmd != F_DUPFD_CLOEXEC) { stuck++; return -1; }
+ if (fds[fd].kind == CONN) { errno = EACCES; return -1; }
  int n = fail_dup ? -1 : fresh(fd);
  if (n < 0) { errno = EMFILE; return -1; }
  fds[n].cloexec = 1; return n;
@@ -138,18 +153,22 @@ int mock_poll(struct pollfd *p, nfds_t n, int ms) {
  return p->revents != 0;
 }
 
+static struct pouch_sock_slot slot;
+struct pouch_sock_slot *pouch_sock_resolve(int fd) { return fd == (POUCH_SOCK_TAG | 1) ? &slot : 0; }
+
 static int failures, checks;
 #define CASE(name, expr) do { ++checks; int ok = (expr); printf("%s %s\n", ok ? "PASS" : "FAIL", name); failures += !ok; } while (0)
 static int count_fds(void) { int n = 0; for (int i = 0; i < FDS; i++) n += fds[i].kind != NONE; return n; }
 static void reset(void) {
  for (int s = 0; s < 2; s++) while (in[s].n) { unsigned char c[64]; take(s, c, sizeof c); }
- memset(fds, 0, sizeof fds); ends[0] = ends[1] = 0; notes = stuck = polls = drains = feeds = 0; sunk = fed = 0;
+ memset(fds, 0, sizeof fds); ends[0] = ends[1] = 0; notes = stuck = polls = drains = feeds = 0; sunk = fed = ncame = 0;
  fail_nonblock_at = fail_dup = 0; fail_read_after = -1; memset(__pouch_sigtab, 0, sizeof __pouch_sigtab); errno = EDOM;
 }
 static int p[2];
 static int pair(int type) { reset(); return t_socketpair(AF_UNIX, type, 0, p) == 0; }
 static int is(ssize_t r, int e) { return r == -1 && errno == e; }
 static void on_pipe(int s) { (void)s; }
+static int option(int fd, int name) { int v = -9; socklen_t n = sizeof v; return t_getsockopt(fd, SOL_SOCKET, name, &v, &n) == 0 && n == sizeof v ? v : -1; }
 static unsigned char big[100000], got[100000];
 
 int main(void) {
@@ -244,6 +263,29 @@ int main(void) {
  int q = 9; fds[q].kind = PIPE;
  CASE("not-a-socket", is(__pouch_pair_send(q, &one, 1, 0), ENOTSOCK) && is(__pouch_pair_recv(q, &v, 1, 0, &cut), ENOTSOCK));
  CASE("no-descriptor", is(__pouch_pair_send(14, &one, 1, 0), EBADF) && is(t_write(14, big, 1), EBADF));
+ reset(); fds[5].kind = CONN; memcpy(came, "0123456789abcdefghijklmnopq", ncame = 27); v.iov_len = 4;
+ CASE("accepted-kind", __pouch_pair_of(5, &t) == 0 && t.accepted && t.type == SOCK_STREAM);
+ CASE("accepted-short-keeps-rest", __pouch_pair_recv(5, &v, 1, 0, &cut) == 4 && !cut && !memcmp(got, "0123", 4) && ncame == 23);
+ CASE("accepted-dontwait", is(__pouch_pair_recv(5, &v, 1, MSG_DONTWAIT, &cut), EOPNOTSUPP) && ncame == 23 && !fds[5].nowait);
+ CASE("accepted-dontwait-send", is(__pouch_pair_send(5, &one, 1, MSG_DONTWAIT), EOPNOTSUPP) && !sunk);
+ CASE("accepted-no-real-length", is(__pouch_pair_recv(5, &v, 1, MSG_TRUNC, &cut), EOPNOTSUPP) && ncame == 23);
+ v.iov_len = 23;
+ CASE("accepted-waitall", __pouch_pair_recv(5, &v, 1, MSG_WAITALL, &cut) == 23 && !memcmp(got, "456789abcdefghijklmnopq", 23) && !stuck);
+ fds[5].nowait = 1;
+ CASE("accepted-dontwait-already", is(__pouch_pair_recv(5, &v, 1, MSG_DONTWAIT, &cut), EAGAIN) && !stuck);
+ CASE("accepted-send", __pouch_pair_send(5, &(struct iovec){ big, sizeof big }, 1, 0) == (ssize_t)sizeof big);
+ CASE("accepted-options", option(5, SO_TYPE) == SOCK_STREAM && option(5, SO_ERROR) == 0 && option(5, SO_SNDBUF) == -1 && errno == ENOPROTOOPT);
+ struct { int pid; unsigned uid, gid; } who = { 0 }; socklen_t wl = sizeof who;
+ CASE("accepted-peer", t_getsockopt(5, SOL_SOCKET, SO_PEERCRED, &who, &wl) == 0 && who.pid == 77 && who.uid == 1000 && who.gid == 1001);
+
+ pair(SOCK_SEQPACKET);
+ CASE("pair-options", option(p[0], SO_TYPE) == SOCK_SEQPACKET && option(p[0], SO_SNDBUF) == 65536 && option(p[0], SO_DOMAIN) == AF_UNIX);
+ pair(SOCK_STREAM); wl = sizeof who;
+ CASE("pair-peer", option(p[0], SO_RCVBUF) == 32768 && is(t_getsockopt(p[0], SOL_SOCKET, SO_PEERCRED, &who, &wl), ENOPROTOOPT));
+ fds[q].kind = PIPE;
+ CASE("options-no-socket", option(q, SO_TYPE) == -1 && errno == ENOTSOCK && is(t_getsockopt(q, SOL_SOCKET, SO_PEERCRED, &who, &wl), ENOTSOCK));
+ slot = (struct pouch_sock_slot){ .family = POUCH_SOCK_FAM_UNIX, .state = 0, .kernel_fd = 5 };
+ CASE("slot-options", option(POUCH_SOCK_TAG | 1, SO_TYPE) == -1 && errno == ENOPROTOOPT && is(t_getsockopt(POUCH_SOCK_TAG | 1, SOL_SOCKET, SO_PEERCRED, &who, &wl), ENOTCONN));
  reset();
  printf("tests=%d failures=%d\n", checks, failures); return !!failures;
 }

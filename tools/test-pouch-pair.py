@@ -3,9 +3,14 @@
 if not __debug__:raise SystemExit(__file__+': run without -O or PYTHONOPTIMIZE: its verdicts are asserts')
 import argparse,hashlib,json,platform,re,subprocess
 from pathlib import Path
-P='src/network/_pouch_pair.c';M='src/network/_pouch_pair_msg.c'
+P='src/network/_pouch_pair.c';M='src/network/_pouch_pair_msg.c';G='src/network/getsockopt.c'
 MUTANTS={
- 'type-swapped':(P,'? SOCK_STREAM : SOCK_SEQPACKET','? SOCK_SEQPACKET : SOCK_STREAM'),
+ 'type-swapped':(P,'p->largest == POUCH_PAIR_STREAM_QUEUE / 2','p->largest != POUCH_PAIR_STREAM_QUEUE / 2'),
+ 'kind-unasked':(P,'p->accepted = kind != POUCH_DEVCLASS_HYPHA;','p->accepted = 0 * kind;'),
+ 'accepted-doubled':(M,'\tif (p->accepted) return -EOPNOTSUPP;\n',''),
+ 'accepted-has-a-size':(G,'if (p.accepted) {','if (0) {'),
+ 'slot-is-a-pair':(G,'\t\tif (fd & POUCH_SOCK_TAG) {','\t\tif (0) {'),
+ 'pair-peer-no-socket':(G,'!tagged && __pouch_pair_of(fd, &p) == 0 ? ENOPROTOOPT : ENOTSOCK','ENOTSOCK'),
  'any-file-is-a-pair':(P,'!S_ISSOCK(st.st_mode)','0'),
  'packet-split':(P,' || p.type != SOCK_STREAM',''),
  'long-write-once':(P,'while (done < len) {','if (done < len) {'),
@@ -38,7 +43,7 @@ p=argparse.ArgumentParser(description=__doc__);p.add_argument('musl',type=Path);
 a.output.mkdir(parents=True,exist_ok=False);o=a.output.resolve();test=r/'tools/host-tests/pouch-pair.c';inputs=[Path(__file__),test]
 # The kernel boundary: every call that leaves the files under test, by the model's name. The
 # numbers are arbitrary; __syscall widens its arguments as the libc's own macro does.
-names=['write','read','readv','writev','sendmsg','recvmsg','socketpair']
+names=['write','read','readv','writev','sendmsg','recvmsg','socketpair','getsockopt']
 (o/'syscall.h').write_text('''#ifndef HOST_SYSCALL_H
 #define HOST_SYSCALL_H
 #include <unistd.h>
@@ -59,7 +64,12 @@ names=['write','read','readv','writev','sendmsg','recvmsg','socketpair']
 #define SOCK_CLOEXEC 02000000
 #define SOCK_NONBLOCK 04000
 #endif
-enum { SYS_read = 1, SYS_write, SYS_close, SYS_thyla_handle_flags_get, SYS_thyla_handle_flags_set, SYS_thyla_set_nonblock };
+#ifndef SO_PEERCRED
+#define SO_PEERCRED 0x7001
+#define SO_DOMAIN 0x7002
+#define SO_PROTOCOL 0x7003
+#endif
+enum { SYS_read = 1, SYS_write, SYS_close, SYS_thyla_handle_flags_get, SYS_thyla_handle_flags_set, SYS_thyla_set_nonblock, SYS_srv_peer };
 long mock_syscall(long, ...);
 long mock_ret(long);
 void mock_hypha(long *, long *);
@@ -85,11 +95,12 @@ ssize_t t_writev(int, const struct iovec *, int);
 ssize_t t_sendmsg(int, const struct msghdr *, int);
 ssize_t t_recvmsg(int, struct msghdr *, int);
 int t_socketpair(int, int, int, int[2]);
+int t_getsockopt(int, int, int, void *restrict, socklen_t *restrict);
 #endif
 ''')
-(o/'_pouch_socket.h').write_text('#pragma once\n#define POUCH_SOCK_TAG 0x40000000\nstatic inline void *pouch_sock_resolve(int fd) { (void)fd; return 0; }\nstatic inline int pouch_sock_kernel_fd(int fd) { (void)fd; return -1; }\n')
+(o/'_pouch_socket.h').write_text('#pragma once\n#define POUCH_SOCK_TAG 0x40000000\nenum { POUCH_SOCK_FAM_UNIX, POUCH_SOCK_FAM_INET, POUCH_NET_UDP, POUCH_SOCK_CONNECTED };\nstruct pouch_sock_slot { int family, net_proto, state, kernel_fd; };\nstruct pouch_sock_slot *pouch_sock_resolve(int fd);\nstatic inline int pouch_sock_kernel_fd(int fd) { (void)fd; return -1; }\n')
 (o/'_pouch_signal.h').write_text('#pragma once\n#include <signal.h>\nextern struct sigaction __pouch_sigtab[];\n')
-files=[P,M,'src/network/sendmsg.c','src/network/recvmsg.c','src/network/socketpair.c','src/unistd/write.c','src/unistd/read.c','src/unistd/readv.c','src/unistd/writev.c','src/unistd/_pouch_iov.c']
+files=[P,M,G,'src/network/sendmsg.c','src/network/recvmsg.c','src/network/socketpair.c','src/unistd/write.c','src/unistd/read.c','src/unistd/readv.c','src/unistd/writev.c','src/unistd/_pouch_iov.c']
 mutant=MUTANTS.get(a.mutant);cs=[]
 for f in files+['src/internal/_pouch_pair.h','src/internal/_pouch_fd.h','src/internal/_pouch_descriptor.h']:
  path=a.musl/f;inputs.append(path);s=path.read_text()
