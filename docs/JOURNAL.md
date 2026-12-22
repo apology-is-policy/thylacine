@@ -22,6 +22,31 @@ needed the operator.
 
 
 ---
+
+## 2026-12-22 -- the free in another's hand (main, Stratum)
+
+- **Landed**: nothing on Stratum's main. On its branches: (fb) WIP 12 b8fcb39e,
+  (ex) WIP 49 2189ecdd.
+- **Review round 2 of (fb)** (0 P0, 0 P1, 2 P2, 6 P3). The one that counts: after
+  a crash on a full disk eight clients write at once, all are refused, and the
+  first one's sweep takes the big orphan off the list and frees it. The other
+  seven find an empty list and answer "no space" while the space is on its way:
+  7 of 7 runs, nothing injected. Round 1's model had said so in its header, as
+  "its op answers for that moment". That sentence was true and priced wrong: the
+  moment is the only one that matters, and it is every client but one.
+- **The fix**: an orphan stays visible while a sweep has it in hand. A refused op
+  with nothing else to try is offered the same one, waits for the free at the
+  inode's pin, and tries again. A counter read before the op covers a free that
+  ends just before the sweep looks.
+- **The other P2**: my round 1 fix gave a creator's hold a generation, and the
+  one caller that gives up read the generation at the moment it released it, so
+  the check compared a number with itself.
+- **A wrong turn**: thirteen models "ran" in zero seconds. `java` was not on that
+  shell's path, and the script printed an empty verdict instead of failing. It
+  refuses to start without java now. The rerun moved one count nobody had listed.
+- **Open**: tests, models and three 9P handlers of this round; a third review, for
+  the hand list is new mechanism; full CI. (fe), an orphan too large to free in
+  one step, is designed.
 ## 2026-12-22 03:55Z to 04:21Z: a small model finds the gap, and a full pool finds a file nobody can delete
 
 **The review fixes of Stratum's (fb), an open file that outlives its last name, are tested, their faults planted and
