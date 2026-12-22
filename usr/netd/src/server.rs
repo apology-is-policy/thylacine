@@ -7171,3 +7171,8 @@ impl Conn {
         }
     }
 }
+
+// tools/host-tests/netd compiles this file for the development machine.
+#[cfg(test)]
+#[path = "../../../tools/host-tests/netd/src/tests.rs"]
+mod tests;

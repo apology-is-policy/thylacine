@@ -1,0 +1,35 @@
+# netd-host -- netd's server, compiled for the development machine and tested there.
+#
+# src/lib.rs takes usr/netd/src/server.rs as it is. `thyla/` stands in for
+# libthyla-rs with the few system calls the server makes; a call it does not have is
+# a build error here, never a silent stub. Run by tools/test-rust.sh, or by
+# `cargo test` in this directory.
+
+[package]
+name = "netd-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+members = ["thyla"]
+
+[lib]
+name = "netd_host"
+path = "src/lib.rs"
+
+[dependencies]
+dgram = { path = "../../../usr/lib/dgram" }
+libthyla-rs = { path = "thyla" }
+# As in usr/netd/Cargo.toml.
+smoltcp = { version = "0.12", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "socket-dhcpv4",
+    "socket-tcp",
+    "socket-udp",
+    "socket-icmp",
+    "socket-dns",
+] }

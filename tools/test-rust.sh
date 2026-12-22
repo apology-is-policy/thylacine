@@ -89,8 +89,11 @@ FEATURE_PASSES=(
 # run in its own harness, every target, as `cargo test` in its directory runs
 # them. macrunner/app is the Mac app (AppKit, Metal): only a Mac builds it. Until
 # 2026-11-14 nothing here ran it, and one of its tests stood red for a day unseen.
+# tools/host-tests/netd is netd's own server over stand-ins for its system calls;
+# an empty host is every host.
 OUTSIDE=(
     "macrunner/app:apple-darwin"
+    "tools/host-tests/netd:"
 )
 
 # libthyla-rs itself has no pass WITHOUT the stubs (its `_start` is guest

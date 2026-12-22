@@ -1,0 +1,131 @@
+//! What netd's server takes from libthyla-rs, on a development machine.
+#![allow(clippy::missing_safety_doc)]
+
+pub use ninep;
+
+#[path = "../../../../../usr/lib/libthyla-rs/src/weft.rs"]
+pub mod weft;
+
+pub mod time {
+    pub use core::time::Duration;
+
+    #[derive(Copy, Clone)]
+    pub struct Instant(std::time::Instant);
+
+    impl Instant {
+        pub fn now() -> Instant {
+            Instant(std::time::Instant::now())
+        }
+
+        pub fn elapsed(&self) -> Duration {
+            self.0.elapsed()
+        }
+    }
+
+    pub fn sleep(d: Duration) -> Result<(), ()> {
+        std::thread::sleep(d);
+        Ok(())
+    }
+}
+
+mod c {
+    extern "C" {
+        pub fn pipe(fds: *mut i32) -> i32;
+        pub fn close(fd: i32) -> i32;
+        pub fn read(fd: i32, buf: *mut u8, len: usize) -> isize;
+        pub fn write(fd: i32, buf: *const u8, len: usize) -> isize;
+    }
+}
+
+const ENOSYS: i64 = -38;
+const PAGE: usize = 4096;
+
+pub const T_BURROW_PROT_READ: u64 = 1;
+pub const T_BURROW_PROT_WRITE: u64 = 2;
+pub const T_GID_SYSTEM: u32 = 0;
+pub const T_PRINCIPAL_SYSTEM: u32 = 0;
+pub const T_OPATH: u32 = 0x80;
+pub const T_OREAD: u32 = 0;
+pub const T_WALK_OPEN_FROM_ROOT: i64 = -1;
+
+pub unsafe fn t_pipe() -> (i64, i64) {
+    let mut fds = [-1i32; 2];
+    if c::pipe(fds.as_mut_ptr()) != 0 {
+        return (-1, -1);
+    }
+    (fds[0] as i64, fds[1] as i64)
+}
+
+pub unsafe fn t_close(fd: i64) -> i64 {
+    c::close(fd as i32) as i64
+}
+
+pub unsafe fn t_read(fd: i64, buf: *mut u8, len: usize) -> i64 {
+    c::read(fd as i32, buf, len) as i64
+}
+
+pub unsafe fn t_write(fd: i64, buf: *const u8, len: usize) -> i64 {
+    c::write(fd as i32, buf, len) as i64
+}
+
+pub unsafe fn t_getrandom(buf: *mut u8, len: usize, _flags: u32) -> i64 {
+    use std::hash::{BuildHasher, Hasher};
+    for i in 0..len {
+        let h = std::collections::hash_map::RandomState::new();
+        *buf.add(i) = h.build_hasher().finish() as u8;
+    }
+    len as i64
+}
+
+fn pages(len: u64) -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(len as usize, PAGE).unwrap()
+}
+
+static MAPPED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+pub unsafe fn t_burrow_attach(len: u64) -> i64 {
+    let va = std::alloc::alloc_zeroed(pages(len)) as u64;
+    MAPPED.lock().unwrap().push((va, len));
+    va as i64
+}
+
+/// As the kernel's: a range that maps nothing is 0 too.
+pub unsafe fn t_burrow_detach(va: u64, len: u64) -> i64 {
+    let mut m = MAPPED.lock().unwrap();
+    if let Some(i) = m.iter().position(|r| *r == (va, len)) {
+        m.swap_remove(i);
+        std::alloc::dealloc(va as *mut u8, pages(len));
+    }
+    0
+}
+
+/// 0 for a live mapping, ENOMEM for a hole: the server's self-test asks it so.
+pub unsafe fn t_burrow_protect(va: u64, len: u64, _prot: u64, _flags: u64) -> i64 {
+    let live = MAPPED.lock().unwrap().contains(&(va, len));
+    if live {
+        0
+    } else {
+        -12
+    }
+}
+
+pub unsafe fn t_weft_share(_va: u64, _len: u64) -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static NEXT: AtomicI64 = AtomicI64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Nothing here posts a service.
+pub unsafe fn t_open(_base: i64, _path: *const u8, _len: usize, _mode: u32) -> i64 {
+    ENOSYS
+}
+
+pub unsafe fn t_walk_create(
+    _at: i64,
+    _name: *const u8,
+    _len: usize,
+    _mode: u32,
+    _perm: u32,
+) -> i64 {
+    ENOSYS
+}
