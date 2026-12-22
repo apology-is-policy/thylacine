@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 08:27Z-08:51): reading 280 untold faults; a condition that looked dead was not; a neighbour's bug was mine
+
+- **A planted fault no case tells is a question, and I answered most by reading.** 888 of the 948 faults had an answer; 277 were told by nothing. I went through them by function: a case, a
+  simplification, or a reason. 128 cases came out of it (kx156s), and 47 edits took redundant conditions out of the draft (wit38/patch33c.py).
+- **The cases found one more regression (S29-284).** A name that is a pointer to volatile, and after its declaration also a function-like macro, handed by name to a macro that both calls it and names it alone: one pass
+  gives the variable a stand-in, the next decides the name is the macro's alone, and the access is lost. The installed gate counts it, and so does the clang leg. The second pass now asks the first.
+- **One condition I had judged dead was alive.** "A body used nowhere is asked where it is written": I read it as having no effect, and 4,727 cases agreed. The older shapes did not: with it out, kx71s.PC1 went from refused
+  to silent, because the body is used by a HEADER's macro, which the file's own text does not show. It is back, and the shape is owed as a row. Reading found the reason only after the shape had found the fact.
+- **The fault runs had been asking the six newest shape files alone.** 3,361 older shapes tell six faults no newer case does (236 of the 272 asked). Few, but one of them is the condition above.
+- **Released the machine early.** Three agents had been waiting up to 68 minutes for a lease I had estimated at 15. The code had just changed, so the last 60 faults of the old draft were worth less than their time.
+- **Two of my notes were out of date, and another agent nearly got them as facts.** leda asked who pays for shared memory between ordinary programs. My memory said the four open points of the next memory step were unvoted;
+  votes 76 and 77 had settled three on November 6, and scripture section 13 still said open. Corrected in both places (99b61c8b4).
+- **leda found a fault in what I built (votes 117 to 119).** A Linux futex in memory shared across a fork never wakes the other process: the wait and the wake are keyed by address space, and the code's own comment gives the
+  reason that my chunk made untrue. Read on both sides, not run; in OPEN-BUGS with what the fix must respect.
+- **Where it stands.** Nothing installed (gate fin39g), nothing pushed. The draft (whole md5 79105761, code 4d8a85e8): the recent shape files (1,103 shapes) were compared
+  with the draft before it on an earlier form of the patch, and only the two intended answers and one already refused changed. The same over every shape, on the final form, and the whole self-test
+  were still running when this was written (08:51Z): neither is a result yet.
+
 ## 2026-12-22 (corona, 07:35Z-08:25): the regression was one corner of a wider gap; the fault runner had two faults of its own
 
 - **The regression (S29-280) was narrower than its cause.** A header's macro naming a pointer only the .c file declares was no tracked name; neither was ANY macro naming a local (`#define HR r`, `*HR`), which the docstring
