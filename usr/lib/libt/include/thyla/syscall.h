@@ -1022,7 +1022,8 @@ static inline long t_unmount(const char *path, unsigned long path_len) {
 
 // t_pipe — create a connected Spoor pair, install both as KOBJ_SPOOR
 // handles in the calling process's table. Returns 0 on success with
-// *out_rd_fd / *out_wr_fd populated; -1 on table-full / OOM.
+// *out_rd_fd / *out_wr_fd populated; -EMFILE for a full table, -ENOMEM when
+// there is no memory for the pipe.
 __attribute__((always_inline))
 static inline long t_pipe(long *out_rd_fd, long *out_wr_fd) {
     register long x0 __asm__("x0");
@@ -1034,7 +1035,7 @@ static inline long t_pipe(long *out_rd_fd, long *out_wr_fd) {
         : "r"(x8)
         : "memory", "cc"
     );
-    if (x0 < 0) return -1;
+    if (x0 < 0) return x0;
     *out_rd_fd = x0;
     *out_wr_fd = x1;
     return 0;

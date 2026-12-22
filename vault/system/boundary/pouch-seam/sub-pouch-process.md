@@ -403,7 +403,8 @@ A failed spawn returns the kernel's errno as it is: the walk's reason for the bi
 `ENOENT` only for a real miss (ERRORS.md ER-2), and `ENOEXEC` for a file that is no image
 (operator vote 26). `posix_spawnp`'s `PATH` search goes on past
 `ENOENT`, `ENOTDIR` and `EACCES`, as upstream's `__execvpe` does, and any other failure is its
-answer. `E2BIG` for argv overflow; `EMFILE` for fd-list overflow and for pipe failure.
+answer. `E2BIG` for argv overflow; `EMFILE` for fd-list overflow. `pipe` answers `EMFILE` for a full table
+and `ENFILE`, as Linux does, when the kernel had no memory for the pipe (vote 22, patch 0073).
 A refused env tail returns the kernel's errno as it is too: `EINVAL` for a record
 with no `=`, an empty name, a name of 64 bytes or more, a `/` in a name, or
 a name that is `.` or `..`;

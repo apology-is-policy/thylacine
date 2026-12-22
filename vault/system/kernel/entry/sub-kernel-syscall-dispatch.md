@@ -102,7 +102,8 @@ answers -T_E_NOMEM, and every spawn that takes files passes it up (I-32,
 
 The Linux phenotype's `pipe2` answers the same EMFILE for a full table, and
 ENFILE -- Linux's own answer (`create_pipe_files`) -- for a pipe that cannot
-be made, which the native `SYS_PIPE` passes up as -1
+be made, which the native `SYS_PIPE` answers with ENOMEM (vote 22,
+[[dec-2026-12-22-b4-same-file-again]]; it was -1)
 (`vivarium.pipe2_full_table_and_failed_pipe_answer_apart`, through
 `pipe_fail_creates_for_test`).
 
@@ -940,9 +941,22 @@ answer it too ([[dec-2026-12-22-b4-sessions-and-rings]]): such a Proc could be t
 over two pipes, and what a client keeps of a server's files is kernel memory in no budget
 ([[sub-kernel-ninep-client]]; witness `spawn_root.no_server_of_its_own`). `exec_map_vouched` answers no for every file.
 `SYS_RFORK` and the spawn calls pass up `rfork_internal`'s `-T_E_ACCES`; every other failure of
-SYS_RFORK is still -EAGAIN. SYS_WSTAT asks it for `RIGHT_WRITE` on every axis (below). A new
-system call that reaches a console, a name or another process without a handle has to ask
-`proc_confined` too.
+SYS_RFORK is still -EAGAIN. SYS_WSTAT asks it for `RIGHT_WRITE` on every axis (below).
+`sys_tty_fd_op_for_proc` answers `-T_E_ACCES` for ACQUIRE, SET_FG and CONT, before the fd is looked
+at: the Proc is in its parent's session (vote 23, [[dec-2026-12-22-b4-same-file-again]]; witness
+`pts.syscall_gates`). A new system call that reaches a console, a name or another process without a
+handle has to ask `proc_confined` too.
+
+**A file it was given stays as it was given.** The rights are on the handle, and a second handle to
+the same file would have rights of its own. Three calls could make one, and each is closed:
+SYS_OPEN and SYS_OPEN_CREATE from a file (for every Proc, below); SYS_MOUNT, whose source may be a
+file for the read right, answers a confined Proc `-T_E_ACCES`, because a mounted file has a name and
+a name opens with the user's authority; and SYS_WEFT_MAP, whose mapping can be written, asks it for
+`RIGHT_WRITE`. SYS_WEFT_MAP asks no right of anybody else ON PURPOSE: libtapestry, SDL, Mesa and
+Lictor open the map file for reading and write through the mapping (witness
+`9p_srvconn_transport.weft_map_of_a_confined`, both ways). SYS_WALK_OPEN refuses an empty name and a
+file, SYS_CHROOT a file. An `O_PATH` handle is born with the write right, so SYS_WSTAT through one is
+allowed: a parent that hands one over gives that.
 
 **A lookup by path without a root is `T_E_NOENT`** in every native call and in the
 phenotype's unlink; a `FROM_ROOT` directory argument of rename and unlink gets it from
@@ -2195,6 +2209,12 @@ policy, returning a referenced Spoor and the rights an fd for it would carry.
 arms call the resolve half only, so a file they hold privately passes the same
 walk and the same gates a guest open would.
 
+**Only a directory is a base** (vote 21, [[dec-2026-12-22-b4-same-file-again]]). A starting handle
+that is not one answers `-T_E_NOTDIR` before the walk, whatever the path, here and in the create
+core. The walk refused every real name, `.` and `..` already; a path made of slashes has no
+component, so it ended on the base itself, cloned it and opened the clone with the rights of the new
+open (audit round 3 of B-4, A3-1). Witness: `spawn_root.no_path_resolves`.
+
 **The two halves of a read and a write.** `sys_lookup_rw_file` answers a `struct rw_file`: the
 Spoor, ref-held, and whether THIS handle's calls do not wait, both from one lock hold
 (`handle_get_nowait`). `rw_file_read` / `rw_file_write` are every gate after the handle lookup
@@ -2324,7 +2344,8 @@ caller, and the Linux phenotype's arms keep EPERM.
 target through `proc_group_kill`. On a target already terminating that sets
 `PROC_FLAG_EXIT_CLOSE_FORCED` before the death wake, so a final close waiting
 on a 9P server stops waiting and hands the rest to the closer (ARCH 7.9.1 part
-B, [[sub-kernel-death]]); a first kill terminates exactly as before.
+B, [[sub-kernel-death]]); a first kill terminates exactly as before, except that a confined
+Proc's final close is forced by the first one too.
 
 ## SYS_POSTNOTE's walk serves the phenotype's kill family (2026-10-13, S-2)
 

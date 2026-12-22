@@ -47,6 +47,7 @@
 #include <thylacine/pipe.h>
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
+#include <thylacine/territory.h>
 #include <thylacine/pts.h>
 #include <thylacine/rendez.h>
 #include <thylacine/sched.h>
@@ -2269,7 +2270,8 @@ struct wc_seen {
     bool freed;
 };
 
-static struct wc_seen wc_map(bool server_shares, enum wc_seat seat) {
+static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t rights,
+                                bool confined) {
     struct wc_seen r = { false, 0, 0, 0, false, false };
     srv_registry_reset();
     proc_test_seat_reset();
@@ -2294,7 +2296,9 @@ static struct wc_seen wc_map(bool server_shares, enum wc_seat seat) {
             sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0 &&
             sc_stage_reply(cn, P9_TATTACH, 0) == 0)
             root = srvconn_attach_dev9p_root(cn, NULL, 0, client, 0, &err);
-        int root_h = root ? handle_alloc(client, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, root) : -1;
+        int root_h = root ? handle_alloc(client, KOBJ_SPOOR, rights, root) : -1;
+        if (confined && !client->territory) client->territory = territory_alloc();
+        if (confined) proc_confine(client);
         u8 rweft[64];
         int n = p9_build_rweft(rweft, sizeof(rweft), 0, &geom);   // tag 0: the only op
         r.ready = root_h >= 0 && n > 0 && srvconn_server_send(cn, rweft, n) == (long)n;
@@ -2319,6 +2323,10 @@ static struct wc_seen wc_map(bool server_shares, enum wc_seat seat) {
     return r;
 }
 
+static struct wc_seen wc_map(bool server_shares, enum wc_seat seat) {
+    return wc_map_as(server_shares, seat, RIGHT_READ | RIGHT_WRITE, false);
+}
+
 // Two references while it is mapped, the test's and the binding's; two while it
 // is refused, the test's and the registry's.
 #define WC_MAPS(leg, what) do {                                                  \
@@ -2330,10 +2338,11 @@ static struct wc_seen wc_map(bool server_shares, enum wc_seat seat) {
     TEST_ASSERT(!w_.kept, "the claim consumed the share: " what);                \
     TEST_ASSERT(w_.freed, "nothing is left of it: " what);                       \
 } while (0)
-#define WC_REFUSED(leg, what) do {                                               \
+#define WC_REFUSED(leg, what) WC_REFUSED_WITH(leg, -1, what)
+#define WC_REFUSED_WITH(leg, errno_, what) do {                                  \
     struct wc_seen w_ = (leg);                                                   \
     TEST_ASSERT(w_.ready, "premise, a live share is offered: " what);            \
-    TEST_EXPECT_EQ(w_.va, -1, "refused: " what);                                 \
+    TEST_EXPECT_EQ(w_.va, (errno_), "refused: " what);                           \
     TEST_EXPECT_EQ(w_.pins, 2, "the registry still holds the pin: " what);       \
     TEST_ASSERT(w_.kept, "the share is still its sharer's: " what);              \
     TEST_ASSERT(w_.freed, "nothing is left of it: " what);                       \
@@ -2346,6 +2355,16 @@ void test_9p_srvconn_transport_weft_maps_the_servers_share(void) {
     WC_REFUSED(wc_map(false, WC_SERVER_IS_SERVICE), "the compositor's, through the seat service");
     WC_REFUSED(wc_map(false, WC_SHARER_UNSEATED), "a third program's, through the compositor");
     WC_REFUSED(wc_map(false, WC_SERVER_UNSEATED), "the seat service's, through any other server");
+}
+
+// The mapping can be written. The programs that draw open its file for reading, so it asks
+// no right of them; a confined one may do no more with a file than its rights say.
+void test_9p_srvconn_transport_weft_map_of_a_confined(void) {
+    WC_MAPS(wc_map_as(true, WC_NO_SEAT, RIGHT_READ, false), "opened for reading, to a plain Proc");
+    WC_REFUSED_WITH(wc_map_as(true, WC_NO_SEAT, RIGHT_READ, true), -T_E_ACCES,
+                    "opened for reading, to a confined one");
+    WC_MAPS(wc_map_as(true, WC_NO_SEAT, RIGHT_READ | RIGHT_WRITE, true),
+            "opened for both, to a confined one");
 }
 
 // =============================================================================

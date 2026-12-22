@@ -275,6 +275,19 @@ static s64 sr_child(void) {
     return pid > 0 && wait_pid_for(pid, 0, &st) == pid ? st : pid;
 }
 
+// A path of slashes has no name in it, so from a file it would be that file again, with the
+// rights of the new open. And a mounted file has a name. Plain, then confined.
+enum { SR_AGAIN_R, SR_AGAIN_W, SR_AGAIN_PATH, SR_AGAIN_NEW, SR_AGAIN_DIR, SR_AGAIN_N };
+static volatile s64 g_sr_again[2][SR_AGAIN_N], g_sr_file_mount[3];
+
+static void sr_again(u64 u, hidx_t dir, hidx_t f, volatile s64 *r) {
+    r[SR_AGAIN_R]    = sr_call(SYS_OPEN, (u64)f, u, 1, 0, 0, 0);
+    r[SR_AGAIN_W]    = sr_call(SYS_OPEN, (u64)f, u, 1, 1, 0, 0);
+    r[SR_AGAIN_PATH] = sr_call(SYS_OPEN, (u64)f, u, 1, SYS_WALK_OPEN_OPATH, 0, 0);
+    r[SR_AGAIN_NEW]  = sr_call(SYS_OPEN_CREATE, (u64)f, u, 4, 1 | SYS_WALK_OPEN_OEXCL, 0644, 0);
+    r[SR_AGAIN_DIR]  = sr_call(SYS_OPEN, (u64)dir, u, 1, 0, 0, 0);
+}
+
 static void sr_pathless(void *arg) {
     (void)arg;
     struct Proc *self = current_thread()->proc;
@@ -289,18 +302,24 @@ static void sr_pathless(void *arg) {
     (void)territory_setdot(self->territory, "/bin");
     g_sr_leg[7] = sr_console();
     g_sr_leg[8] = sr_child();
+    hidx_t f0 = (hidx_t)sr_call(SYS_OPEN, (u64)dir, (u64)u + 5, 5, 0, 0, 0);
+    sr_again((u64)u, dir, f0, g_sr_again[0]);
+    g_sr_file_mount[0] = sr_call(SYS_MOUNT, (u64)u, 10, (u64)f0, MREPL, 0, 0);
+    g_sr_file_mount[1] = sr_call(SYS_UNMOUNT, (u64)u, 10, 0, 0, 0, 0);
     proc_confine(self);
     sr_all_paths(self, (u64)u, lib, g_sr_bare);
 
     // A directory it was given is still one: from there, by its handle.
     g_sr_leg[0] = sr_call(SYS_OPEN, (u64)dir, (u64)u + 5, 5, 0, 0, 0);
     hidx_t f    = (hidx_t)g_sr_leg[0];
+    sr_again((u64)u, dir, f, g_sr_again[1]);
     const u64 rx = BURROW_PROT_READ | BURROW_PROT_EXEC;
     g_sr_leg[1] = sr_call(SYS_BURROW_MAP_FILE, (u64)f, 0, PAGE_SIZE, BURROW_PROT_READ, 0, 0);
     g_sr_leg[2] = sr_call(SYS_BURROW_MAP_FILE, (u64)f, 0, PAGE_SIZE, rx, 0, 0);
     // It may make that its root, and has names again, but no code.
     g_sr_leg[3] = sr_call(SYS_CHROOT, (u64)dir, 0, 0, 0, 0, 0);
     g_sr_leg[4] = sr_call(SYS_STAT, (u64)u + 4, 6, (u64)u + 512, 0, 0, 0);
+    g_sr_file_mount[2] = sr_call(SYS_MOUNT, (u64)u + 4, 6, (u64)f, MREPL, 0, 0);
     g_sr_leg[5] = sr_call(SYS_BURROW_MAP_FILE, (u64)f, 0, PAGE_SIZE, rx, 0, 0);
     struct sys_spawn_args a = { .name_va = (u64)u + 4, .name_len = 6 };
     g_sr_leg[6] = uaccess_copy_out((u64)u + 512, &a, sizeof(a)) != 0 ? -7777
@@ -313,6 +332,8 @@ static void sr_pathless(void *arg) {
 void test_spawn_root_no_path_resolves(void) {
     for (int i = 0; i < SR_NPATHS; i++) g_sr_rooted[i] = g_sr_bare[i] = -7777;
     for (int i = 0; i < 12; i++) g_sr_leg[i] = -7777;
+    for (int i = 0; i < 2 * SR_AGAIN_N; i++) g_sr_again[i / SR_AGAIN_N][i % SR_AGAIN_N] = -7777;
+    for (int i = 0; i < 3; i++) g_sr_file_mount[i] = -7777;
     int pid = rfork(RFPROC, sr_pathless, NULL);
     int status = -1;
     int got = pid > 0 ? wait_pid(&status) : -1;
@@ -334,6 +355,15 @@ void test_spawn_root_no_path_resolves(void) {
     TEST_ASSERT(g_sr_leg[7] == 0 && g_sr_leg[8] == 0, "control: before, it may print and have a child");
     TEST_EXPECT_EQ(g_sr_leg[9], (s64)-T_E_ACCES, "it prints nothing on the system console");
     TEST_EXPECT_EQ(g_sr_leg[10], (s64)-T_E_ACCES, "and has no child");
+    for (int c = 0; c < 2; c++) {
+        TEST_ASSERT(g_sr_again[c][SR_AGAIN_DIR] >= 0, "control: from a directory, / is that directory");
+        TEST_EXPECT_EQ(g_sr_again[c][SR_AGAIN_R], (s64)-T_E_NOTDIR, "from a file it is nothing: to read");
+        TEST_EXPECT_EQ(g_sr_again[c][SR_AGAIN_W], (s64)-T_E_NOTDIR, "to write");
+        TEST_EXPECT_EQ(g_sr_again[c][SR_AGAIN_PATH], (s64)-T_E_NOTDIR, "as a place");
+        TEST_EXPECT_EQ(g_sr_again[c][SR_AGAIN_NEW], (s64)-T_E_NOTDIR, "and nothing is made there");
+    }
+    TEST_ASSERT(g_sr_file_mount[0] == 0 && g_sr_file_mount[1] == 0, "control: a plain one mounts a file");
+    TEST_EXPECT_EQ(g_sr_file_mount[2], (s64)-T_E_ACCES, "a confined one gives a file no name");
 }
 
 // =============================================================================
@@ -591,7 +621,7 @@ void test_spawn_root_no_code(void) {
 // The record's tail.
 // =============================================================================
 
-#define SR_TAILS 13
+#define SR_TAILS 14
 static volatile s64 g_sr_tail[SR_TAILS];
 static volatile bool g_sr_all_ok, g_sr_none_ok, g_sr_childless;
 
@@ -637,6 +667,11 @@ static void sr_tails(void *arg) {
     r[3] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
     t[0] = sr_root_tail((u32)file, 0);
     r[4] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
+    // Nor what cannot be walked at all.
+    hidx_t rd = -1, wr = -1;
+    if (sys_pipe_for_proc(self, &rd, &wr) != 0) exits("fixture");
+    t[0] = sr_root_tail((u32)rd, 0);
+    r[13] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
     t[0] = sr_root_tail((u32)dirW, 0);
     r[5] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
     t[0] = sr_root_tail((u32)ah, 0);
@@ -685,7 +720,7 @@ void test_spawn_root_the_tail(void) {
     TEST_ASSERT(r[0] == -1 && r[9] == -1, "a flag, or a tail, that nobody knows");
     TEST_EXPECT_EQ(r[1], (s64)-T_E_INVAL, "a directory together with none");
     TEST_ASSERT(r[2] == -T_E_BADF && r[3] == -T_E_BADF, "no such handle");
-    TEST_EXPECT_EQ(r[4], (s64)-T_E_NOTDIR, "a file is no root");
+    TEST_ASSERT(r[4] == -T_E_NOTDIR && r[13] == -T_E_NOTDIR, "a file is no root, nor is a pipe");
     TEST_ASSERT(r[5] == -T_E_BADF && r[6] == -T_E_BADF, "nor a directory it may not read, nor an account");
     TEST_EXPECT_EQ(r[7], (s64)-T_E_FAULT, "a tail that is not there");
     TEST_EXPECT_EQ(r[8], (s64)-T_E_INVAL, "a cwd in the spawner's tree, and another tree");

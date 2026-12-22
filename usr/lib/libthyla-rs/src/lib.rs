@@ -1674,11 +1674,11 @@ pub unsafe fn t_dma_segments(handle: i64, out: &mut [TDmaSeg]) -> i64 {
 // (5fd72f6/3948bd4).
 
 // t_pipe — create a connected Spoor pair. On success, returns the
-// (rd_fd, wr_fd) tuple. On failure (table full / OOM), returns
-// (-1, 0).
+// (rd_fd, wr_fd) tuple. On failure rd is -EMFILE (the table is full) or
+// -ENOMEM (no memory for the pipe), and wr is 0.
 //
 // Both fds are KOBJ_SPOOR handles installed in the caller's table.
-// The 4 KiB ring buffer is shared between them; spoor_clunk on either
+// The ring is shared between them; spoor_clunk on either
 // side propagates EOF to the other.
 #[inline(always)]
 pub unsafe fn t_pipe() -> (i64, i64) {

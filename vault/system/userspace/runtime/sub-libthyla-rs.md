@@ -588,8 +588,9 @@ None crossing a boundary; every ABI record belongs to
   `SpawnRecord`, in bit order. Without the call, the child is on the caller's account.
 - `Command::root(dir)` and `Command::no_root()` -- the child's root, an open directory of the
   caller's or none, sent as the `T_SPAWN_EXT_ROOT` tail. Not with `current_dir`. Without a root
-  the child finds nothing by path, turns no file into code, starts no child, cannot use
-  `SYS_PUTS`, and is killed when its parent ends.
+  the child finds nothing by path, turns no file into code, starts no child and no session with
+  a file server, cannot use `SYS_PUTS` or control a terminal, and is killed when its parent ends.
+  Its standard files are the parent's where nothing else is said (`Stdio::Inherit`).
 - `Command::page_budget(pages)` and `Command::thread_budget(n)` -- the record's `page_budget`
   and the `T_SPAWN_EXT_THREADS` tail; 0 is the caller's own. A page budget over the caller's
   comes back as the kernel's -1, `Error::Io`.

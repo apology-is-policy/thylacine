@@ -701,8 +701,7 @@ struct Dev devpipe = {
 void pipe_init(void) {
     if (g_pipe_initialized) return;
 
-    // Ring is allocated via kmalloc (routes through alloc_pages for the
-    // ~4 KiB size). Only the endpoint gets a SLUB cache.
+    // Only the endpoint gets a SLUB cache: a ring is two pages of the user pool.
     g_endpoint_cache = kmem_cache_create("pipe_endpoint",
                                          sizeof(struct pipe_endpoint),
                                          8,

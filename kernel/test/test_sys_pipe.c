@@ -152,7 +152,7 @@ void test_sys_pipe_ring_comes_out_of_the_pool(void) {
 
     TEST_ASSERT(warm && mk == 0 && two == 2, "a ring is two pages of the pool");
     TEST_ASSERT(one == 2 && none == 0, "they go back when the second end closes");
-    TEST_EXPECT_EQ(full, -1, "with one page left in the pool: refused");
+    TEST_EXPECT_EQ(full, -T_E_NOMEM, "with one page left in the pool: ENOMEM");
     TEST_ASSERT(kept, "and nothing was made, charged or reserved");
     TEST_EXPECT_EQ(tcb, 0, "the system's own is never refused");
     TEST_EXPECT_EQ(room, 0, "control: with room, nobody is");

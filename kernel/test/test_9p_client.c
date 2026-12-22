@@ -8708,6 +8708,7 @@ void test_9p_client_async_share_leaves_sync_tags(void) {
 // the wire -- and so are the same ops with the FIRST handle on another Dev
 // (F8). The controls are the same ops with both handles on one session, and the
 // other Dev's directory paired with itself (one device, not dev9p: EINVAL).
+// SYS_LOOM_REGISTER takes no other Dev's file: those legs hold the backstop at submit.
 void test_9p_client_loom_two_sessions_exdev(void) {
     loom_ga_reset();
     loom_ga_dir(0755u, 0x1234u, 0x5678u);

@@ -31,6 +31,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/exec.h>
 #include <thylacine/handle.h>
+#include <thylacine/image.h>   // image_cache_evict_idle_for_test: the pool measured quiet
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
@@ -39,6 +40,7 @@
 #include <thylacine/thread.h>  // THREAD_SLEEPING -- the F2 park observation
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
+#include "../../mm/phys.h"
 #include "../../mm/slub.h"   // kmalloc/kfree: the metadata charge asked of the allocator
 
 static struct Proc *test_proc_make(void) {
@@ -1604,6 +1606,109 @@ void test_loom_enter_cq_admission_backpressure(void) {
     loom_unref(l);
 }
 
+#define LOOM_HELD_PAGES_8 1u   // what holds the ops of an 8-entry ring back: 16 entries, one page
+
+// A LINK or DRAIN op that has to wait is held in the ring's own pages: as many as the CQ
+// has entries, and then the SQE stays in the ring. Holding takes no memory, and whatever was
+// held is run in order once there is room.
+void test_loom_held_ops_are_the_rings(void) {
+    enum { SQ = 256, CQ = 512 };
+    struct Loom *l = loom_create(SQ, CQ, false);
+    TEST_ASSERT(l != NULL, "loom_create(256,512)");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+    u32 tail = 0, took[5];
+    #define PUT(n, flags) do {                                                             \
+        for (u32 i_ = 0; i_ < (n); i_++, tail++)                                           \
+            loom_stage_sqe(l, tail % SQ, LOOM_OP_NOP, (flags), 0, 0, (u64)tail);           \
+        __atomic_store_n(&h->sq_tail, tail, __ATOMIC_RELEASE);                             \
+    } while (0)
+    // A CQ with room for one: every held op but the first has to wait.
+    PUT(SQ, 0);
+    took[0] = (u32)loom_enter(l, SQ, 0, LOOM_ENTER_NONBLOCK);
+    PUT(SQ - 1, 0);
+    took[1] = (u32)loom_enter(l, SQ, 0, LOOM_ENTER_NONBLOCK);
+    u64 before = phys_free_pages();
+    PUT(SQ, LOOM_SQE_LINK);
+    took[2] = (u32)loom_enter(l, SQ, 0, LOOM_ENTER_NONBLOCK);
+    __atomic_store_n(&h->cq_head, 1u, __ATOMIC_RELEASE);
+    PUT(SQ, LOOM_SQE_LINK);
+    took[3] = (u32)loom_enter(l, SQ, 0, LOOM_ENTER_NONBLOCK);
+    u32 held = l->chain_len;
+    bool full = l->chain_free == NULL;
+    const u8 *pool = (const u8 *)l->chain_pool, *end = pool + (size_t)loom_chain_pages(l) * PAGE_SIZE;
+    bool ours = (const u8 *)l->chain >= pool && (const u8 *)l->chain < end &&
+                (const u8 *)l->chain_tail >= pool && (const u8 *)l->chain_tail < end;
+    // One more, with room in the CQ again: no entry is free, so it stays where it is.
+    __atomic_store_n(&h->cq_head, 2u, __ATOMIC_RELEASE);
+    PUT(1, LOOM_SQE_LINK);
+    took[4] = (u32)loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+    u32 head = l->sq_head;
+    u64 spent = before - phys_free_pages();
+
+    // Take everything out, as its user would.
+    u32 seen = 2, wrong = 0, rounds = 0;
+    while (seen < tail && rounds++ < 64) {
+        for (; seen < l->cq_tail; seen++)
+            if (cqes[seen % CQ].user_data != seen || cqes[seen % CQ].result != 0) wrong++;
+        __atomic_store_n(&h->cq_head, seen, __ATOMIC_RELEASE);
+        (void)loom_enter(l, SQ, 0, LOOM_ENTER_NONBLOCK);
+    }
+    bool empty = l->chain == NULL && l->chain_len == 0 && l->chain_free != NULL;
+    u64  lost  = h->overflow;
+    // And the ring goes on.
+    PUT(1, 0);
+    u32 again = (u32)loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+    #undef PUT
+    loom_unref(l);
+
+    TEST_ASSERT(took[0] == SQ && took[1] == SQ - 1, "the CQ has room for one");
+    TEST_ASSERT(took[2] == SQ && took[3] == SQ, "two whole batches are taken and held");
+    TEST_ASSERT(held == CQ && full, "as many ops as the CQ has entries");
+    TEST_ASSERT(ours, "in the ring's own pages");
+    TEST_ASSERT(took[4] == 0 && head == 4 * SQ - 1, "with none free the SQE stays in the ring");
+    TEST_ASSERT((s64)spent < 8, "holding 512 ops took no memory");
+    TEST_ASSERT(seen == tail && wrong == 0 && lost == 0, "all of them ran, in order, none lost");
+    TEST_ASSERT(empty && again == 1, "and nothing is held any more");
+}
+
+// The entries come out of the user pool with the ring. Without room for them there is no
+// ring, and nothing is left of the try.
+void test_loom_held_ops_need_room(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    p->principal_id = 1000u;
+    (void)image_cache_evict_idle_for_test();
+    struct loom_params kp = { 0 };
+    hidx_t fd = -1;
+    #define DROP() (sys_burrow_detach_for_proc(p, kp.ring_va, kp.ring_size) == 0 && handle_close(p, fd) == 0)
+    bool warm  = sys_loom_setup_for_proc(p, 8, 0, &kp, &fd) == 0 && DROP();
+    u32  was   = capacity_pool_charged(), mine = p->as->page_count;
+    bool made  = sys_loom_setup_for_proc(p, 8, 0, &kp, &fd) == 0;
+    u32  pages = capacity_pool_charged() - was, paid = p->as->page_count - mine;
+    bool gone  = made && DROP();
+    u32  after = capacity_pool_charged() - was;
+    u32  ring  = (u32)burrow_backing_pages((size_t)kp.ring_size);
+
+    u32  park = capacity_pool_pages() - was - ring;
+    capacity_pool_park_for_test(park);
+    u64  c0 = loom_total_created(), d0 = loom_total_destroyed();
+    int  no = sys_loom_setup_for_proc(p, 8, 0, &kp, &fd);
+    bool clean = loom_total_created() - c0 == loom_total_destroyed() - d0 &&
+                 capacity_pool_charged() == was + park && p->as->page_count == mine;
+    capacity_pool_unpark_for_test(LOOM_HELD_PAGES_8);
+    int  yes = sys_loom_setup_for_proc(p, 8, 0, &kp, &fd);
+    capacity_pool_unpark_for_test(park - LOOM_HELD_PAGES_8);
+    #undef DROP
+    test_proc_drop(p);
+
+    TEST_ASSERT(warm && made && gone && after == 0, "control: a ring comes and goes");
+    TEST_ASSERT(pages == ring + LOOM_HELD_PAGES_8 && paid == pages, "its entries are pages of the pool, and paid for");
+    TEST_EXPECT_EQ(no, -T_E_NOMEM, "room for the ring alone: ENOMEM");
+    TEST_ASSERT(clean, "and nothing is left, taken or charged");
+    TEST_EXPECT_EQ(yes, 0, "control: with a page more it is made");
+}
+
 // Exact concurrent admission (the Loom-5 audit F2 residual, closed with LOOM.md
 // 8.5.1). A sibling driver between its consume and its disposition holds its CQ
 // slot in `admitting`, so this driver's admission counts it -- simulated white-box
@@ -2162,6 +2267,7 @@ void test_loom_ring_charge_balance(void) {
 
     u32 ring_pages = (u32)burrow_backing_pages((size_t)kp.ring_size);
     TEST_ASSERT(ring_pages > 0, "the ring occupies at least one page");
+    ring_pages += LOOM_HELD_PAGES_8;
     TEST_EXPECT_EQ((u64)__atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE),
                    (u64)(base + ring_pages), "setup charged the ring's occupancy");
 
@@ -2231,7 +2337,7 @@ void test_loom_regbuf_charge_balance(void) {
     // Detach the ring too, so the close faces the FULL production teardown
     // order: every VA released first (what Ring::drop does), then the fd. Both
     // objects are then charged-but-unmapped, and the close must settle both.
-    u32 ring_pages = (u32)burrow_backing_pages((size_t)kp.ring_size);
+    u32 ring_pages = (u32)burrow_backing_pages((size_t)kp.ring_size) + LOOM_HELD_PAGES_8;
     TEST_EXPECT_EQ(sys_burrow_detach_for_proc(p, kp.ring_va, kp.ring_size), 0L,
                    "detach the ring VA too");
     TEST_EXPECT_EQ((u64)__atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE),

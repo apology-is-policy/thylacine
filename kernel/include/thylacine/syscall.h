@@ -90,8 +90,8 @@ enum {
     // P5-fd-pipe: create a connected Spoor pair via `pipe_create_charged()`,
     // install both as KOBJ_SPOOR handles in the caller's HandleTable.
     // No arguments; returns the read-end fd in x0 and the write-end fd
-    // in x1. On failure (handle table full, OOM) returns x0 = -1 and
-    // both Spoors are clunked on the way out.
+    // in x1. On failure x0 is -T_E_MFILE (handle table full) or -T_E_NOMEM
+    // (no memory for the pipe) and nothing is held.
     //
     // This is the first userspace consumer of KOBJ_SPOOR. The handle-
     // table release path (handle_release_obj at P5-fd-pipe) calls
@@ -1497,7 +1497,8 @@ enum {
     // '.'/'..' contained at the base; one Dev at v1.0 -- mount-crossing is
     // stalk-2). Supersedes SYS_WALK_OPEN going forward (which remains as the
     // single-component fast path until its callers migrate).
-    //   x0 = start_fd : a KOBJ_SPOOR handle (RIGHT_READ) OR
+    //   x0 = start_fd : a KOBJ_SPOOR handle (RIGHT_READ) on a directory
+    //                   (-T_E_NOTDIR otherwise, whatever the path) OR
     //                   SYS_WALK_OPEN_FROM_ROOT ((u64)-1) for the Territory root.
     //                   With the sentinel, a RELATIVE path is first joined
     //                   against the LS-4 cwd (`territory_join_cwd`) -- i.e.
@@ -1723,7 +1724,8 @@ enum {
     //   Tweft). hint_va is reserved (v1.0 ignores it; the kernel picks the VA in
     //   the burrow-attach window). -1 on: bad fd / not a dev9p file / Tweft
     //   failure (e.g. a server with no Tweft handler) / a bad share_id / a share
-    //   that is not the server's to offer / OOM.
+    //   that is not the server's to offer / OOM. The mapping can be written; no
+    //   right is asked for, except of a confined Proc: -T_E_ACCES without the write right.
     SYS_WEFT_MAP = 82,     // arg: data_fd (x0), hint_va (x1)
 
     // Overcommit / I-32 (ARCH section 6.5 "The overcommit model"). A DEDICATED
@@ -1936,7 +1938,8 @@ enum {
     //   controlled by another session is never stolen (-T_E_ACCES); re-
     //   acquiring one's own answers 0 (the second open inherits). A MASTER-
     //   side fd answers -T_E_INVAL. O_NOCTTY lives in the Pouch boundary-
-    //   line (PTY-3): acquisition here is always explicit.
+    //   line (PTY-3): acquisition here is always explicit. ACQUIRE, SET_FG and
+    //   CONT answer -T_E_ACCES in a confined Proc (BROWSER-IPC-DESIGN 10.2).
     SYS_TTY_ACQUIRE = 95,  // arg: slave fd (x0)
 
     // SYS_TTY_SET_FG(fd, pgid) -> 0 / -T_E_ACCES / -T_E_INVAL / -T_E_NOENT
@@ -2351,7 +2354,7 @@ enum {
     //   DMDIR create returns the dir opened OREAD per the SYS_WALK_CREATE
     //   contract) or -errno: -T_E_INVAL (bad omode/perm/path shape),
     //   -T_E_FAULT (path_va), -T_E_ISDIR (the leaf rows), -T_E_NOENT (parent
-    //   prefix missing), -T_E_NOTDIR (prefix component not a dir), -T_E_ACCES
+    //   prefix missing), -T_E_NOTDIR (start_fd or a prefix component not a dir), -T_E_ACCES
     //   (per-component X / parent W|X denial), -T_E_EEXIST (OEXCL/DMDIR loser,
     //   or the bounded-loop exit), -T_E_LOOP (NOFOLLOW final symlink),
     //   -T_E_OPNOTSUPP (parent Dev cannot create / /srv registry parent),

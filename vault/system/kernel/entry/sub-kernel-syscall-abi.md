@@ -1529,7 +1529,8 @@ bounded low half is dropped by a defined conversion.
 ## Descriptor numbers in a failed call (2026-10-14, vote 10)
 
 No answer a native caller sees changed. A failed pipe never installs a
-descriptor, and SYS_PIPE answers -1 exactly as before. For the Linux
+descriptor, and SYS_PIPE answered -1 as before (ENOMEM since vote 22 of 2026-12-22, EMFILE
+for a full table). For the Linux
 phenotype, four answers follow Linux more closely:
 - dup3 onto a number another thread's call holds reserved answers EBUSY
   (Linux's own dup2/dup3 errno for that race).

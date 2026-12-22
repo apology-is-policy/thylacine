@@ -194,7 +194,7 @@ fn resolve_stdio(stdio: &mut Stdio, slot_index: u32) -> Result<PreparedStdio> {
             // Create a pipe; decide which end goes to the child based
             // on the slot (0 = stdin -> child reads; 1/2 = stdout/err
             // -> child writes).
-            // SAFETY: t_pipe is a SVC wrapper; failure returns (-1, 0).
+            // SAFETY: t_pipe is a SVC wrapper; on failure rd is a negative errno.
             let (rd, wr) = unsafe { t_pipe() };
             if rd < 0 {
                 return Err(Error::from_syscall_return(rd)
@@ -534,8 +534,11 @@ impl Command {
     /// Start the child without a root. It finds nothing by path, so it has what it was
     /// given and no more: its fds, its capabilities, and memory within its budget. It cannot
     /// turn a file into code, so a program that names an interpreter does not start; it
-    /// cannot start children or print on the system console (`t_putstr`); and it is killed
-    /// when this process ends. Not together with `current_dir`.
+    /// cannot start children, start a session with a file server, print on the system console
+    /// (`t_putstr`) or control a terminal; and it is killed when this process ends. A file it
+    /// has for reading it cannot open again or change. It gets this process's standard files
+    /// where nothing else is said, and an `O_PATH` handle or a directory gives it more than a
+    /// file opened for reading does. Not together with `current_dir`.
     #[inline]
     pub fn no_root(&mut self) -> &mut Command {
         self.root = Some(ChildRoot::Nowhere);
@@ -925,7 +928,7 @@ impl ExitStatus {
 /// EOFs the other. Useful for explicit inter-process byte streams
 /// in addition to the `Command`'s `Stdio::Piped` automation.
 pub fn pipe() -> Result<(File, File)> {
-    // SAFETY: SVC wrapper; failure returns (-1, 0).
+    // SAFETY: SVC wrapper; on failure rd is a negative errno.
     let (rd, wr) = unsafe { t_pipe() };
     if rd < 0 {
         return Err(Error::from_syscall_return(rd)

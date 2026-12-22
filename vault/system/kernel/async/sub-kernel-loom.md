@@ -496,8 +496,19 @@ consumed while the chain is non-empty — is held rather than dispatched, and an
 admission pass walks the chain dispatching whatever is now legal: a linked
 successor after its predecessor succeeded, a barrier after everything before it
 finished. A failed link cancels its successors, each getting exactly one
-cancellation completion. The chain is length-capped so a barrier-blocked burst
-cannot grow it without bound.
+cancellation completion.
+
+**What is held lives in the ring's own pages** (audit round 3 of B-4, B3-3). `with_chain`
+gives a ring `cq_entries` entries in one block of the user pool (`chain_pool`, a free list from
+`chain_free`), and `SYS_LOOM_SETUP` charges `loom_chain_pages` in the same record as the ring, so
+`loom_free` frees the block no later than the charge ends. Holding an op takes an entry off the
+list and allocates nothing; with none free the drain leaves the SQE in the ring. Each entry used to
+be a `kmalloc`, up to 8192 of 128 bytes in one ring, which no budget counted: two pages for each
+page the ring was charged. The number stays `cq_entries`: with fewer, a batch as long as the SQ
+could split behind a full one that is held, and a linked successor would then run without its
+predecessor's result. A ring of 4096 costs 384 pages and not 128. The drain gates are asked in one
+walk (`chain_pass`), where each held entry used to walk the chain again. A private ring has no
+chain. Witnesses: `loom.held_ops_are_the_rings`, `loom.held_ops_need_room`, `loom.ring_charge_balance`.
 
 ### The poll thread
 

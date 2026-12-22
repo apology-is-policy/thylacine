@@ -49,6 +49,7 @@
 #include <thylacine/vma.h>        // vma_lookup / VMA_PROT_* (Loom-6 registered buffers)
 #include <thylacine/weft.h>       // weft_binding / weft_binding_validate_rw (Weft-6c)
 
+#include "../mm/phys.h"
 #include "../mm/slub.h"
 #include "../arch/arm64/timer.h"  // timer_now_ns (the fan-in waiter's partial-set rescan)
 
@@ -345,13 +346,36 @@ static struct Loom *loom_create_layout(u32 sq_entries, u32 cq_entries, bool exem
     return l;
 }
 
+static unsigned chain_order(u32 entries) {
+    size_t bytes = (size_t)entries * sizeof(struct loom_chain_op);
+    unsigned order = 0;
+    while (((size_t)PAGE_SIZE << order) < bytes) order++;
+    return order;
+}
+
+u32 loom_chain_pages(const struct Loom *l) {
+    return l->chain_pool ? 1u << chain_order(l->cq_entries) : 0;
+}
+
+// cq_entries of them, so that a batch as long as the SQ fits behind a full one that is held.
+static struct Loom *with_chain(struct Loom *l, bool exempt) {
+    if (!l) return NULL;
+    u32 n = l->cq_entries;
+    struct page *pg = alloc_user_pages(chain_order(n), KP_ZERO, exempt);
+    if (!pg) { loom_unref(l); return NULL; }
+    l->chain_pool = pa_to_kva(page_to_pa(pg));
+    for (u32 i = 0; i + 1u < n; i++) l->chain_pool[i].chain_next = &l->chain_pool[i + 1u];
+    l->chain_free = l->chain_pool;
+    return l;
+}
+
 struct Loom *loom_create(u32 sq_entries, u32 cq_entries, bool exempt) {
-    return loom_create_layout(sq_entries, cq_entries, exempt, false);
+    return with_chain(loom_create_layout(sq_entries, cq_entries, exempt, false), exempt);
 }
 
 #ifdef KERNEL_TESTS
 struct Loom *loom_create_with_receipts(u32 sq_entries, u32 cq_entries, bool exempt) {
-    return loom_create_layout(sq_entries, cq_entries, exempt, true);
+    return with_chain(loom_create_layout(sq_entries, cq_entries, exempt, true), exempt);
 }
 #endif // KERNEL_TESTS
 
@@ -1177,16 +1201,11 @@ static void loom_free(struct Loom *l) {
     // silently (the ring is dying; userspace will not read its CQE). An INFLIGHT
     // entry's backing loom_async_op was already abandoned + freed above; the chain
     // entry never references it (only op->chain points the other way), so freeing
-    // the entry now is safe.
-    struct loom_chain_op *ce = l->chain;
-    l->chain = NULL;
-    l->chain_tail = NULL;
+    // the block they are all in is safe now. The ring's charge covers it, and is
+    // settled with the ring below, or later by a mapping that outlives this.
+    if (l->chain_pool) free_pages(pa_to_page(kva_to_pa(l->chain_pool)), chain_order(l->cq_entries));
+    l->chain = l->chain_tail = l->chain_pool = l->chain_free = NULL;
     l->chain_len = 0;
-    while (ce) {
-        struct loom_chain_op *cnext = ce->chain_next;
-        kfree(ce);
-        ce = cnext;
-    }
 
     for (u32 i = 0; i < LOOM_MAX_REG_HANDLES; i++) {
         if (l->reg[i].spoor) {
@@ -3094,15 +3113,24 @@ static void loom_rearm_pending(struct Loom *l) {
 //     ops route to it, so async_inflight, when every chain-before-e is done,
 //     counts only ops submitted BEFORE the chain started. Together: a drain
 //     executes only after ALL prior submitted ops are done (the full barrier).
-static bool loom_chain_drain_admits(struct Loom *l, struct loom_chain_op *e) {
+static bool chain_entry_done(const struct loom_chain_op *e) {
+    return e->state == LOOM_CHAIN_DONE_OK || e->state == LOOM_CHAIN_DONE_FAIL ||
+           e->state == LOOM_CHAIN_CANCELLED;
+}
+
+// What the entries before one say to its DRAIN gates, gathered as the walk passes them.
+struct chain_prior { bool undone, barrier; };
+static void chain_pass(struct chain_prior *before, const struct loom_chain_op *e) {
+    if (!e || chain_entry_done(e)) return;
+    before->undone = true;
+    if (e->drain) before->barrier = true;
+}
+
+static bool loom_chain_drain_admits(struct Loom *l, const struct loom_chain_op *e,
+                                    const struct chain_prior *before) {
     bool e_is_drain = e->drain;
-    for (struct loom_chain_op *j = l->chain; j && j != e; j = j->chain_next) {
-        bool j_done = (j->state == LOOM_CHAIN_DONE_OK ||
-                       j->state == LOOM_CHAIN_DONE_FAIL ||
-                       j->state == LOOM_CHAIN_CANCELLED);
-        if (j->drain && !j_done)   return false;   // after-drain: wait behind an earlier barrier
-        if (e_is_drain && !j_done) return false;   // drain-self: wait for every chain-before op
-    }
+    if (before->barrier)              return false;   // after-drain: wait behind an earlier barrier
+    if (e_is_drain && before->undone) return false;   // drain-self: wait for every chain-before op
     // Drain-self: wait for the prior FAST async ops. async_inflight counts ops with
     // an outstanding request; rearm_pending counts a FAST MULTISHOT op that posted a
     // MORE shot and is awaiting re-issue (a multishot op is never in the chain, so a
@@ -3134,10 +3162,9 @@ static bool loom_chain_drain_admits(struct Loom *l, struct loom_chain_op *e) {
 // was already admitted (its gates satisfied) and never re-consults predecessors,
 // so freeing the terminal entries is safe. (A non-empty chain is the routing
 // signal -- so this also lets the ring return to fast-path dispatch once the
-// chain fully settles.) Frees the loom_chain_op structs; the backing
+// chain fully settles.) Gives the entries back to the ring; the backing
 // loom_async_op of an INFLIGHT entry is reaped separately by loom_reap_terminal.
 static void loom_reclaim_chain(struct Loom *l) {
-    struct loom_chain_op *freelist = NULL;
     spin_lock(&l->lock);
     bool any_held = false;
     for (struct loom_chain_op *e = l->chain; e; e = e->chain_next) {
@@ -3148,14 +3175,11 @@ static void loom_reclaim_chain(struct Loom *l) {
         l->chain_tail = NULL;
         while (*pp) {
             struct loom_chain_op *e = *pp;
-            bool terminal = (e->state == LOOM_CHAIN_DONE_OK ||
-                             e->state == LOOM_CHAIN_DONE_FAIL ||
-                             e->state == LOOM_CHAIN_CANCELLED);
-            if (terminal) {
+            if (chain_entry_done(e)) {
                 *pp = e->chain_next;          // unlink
                 if (l->chain_len > 0) l->chain_len--;
-                e->chain_next = freelist;
-                freelist = e;
+                e->chain_next = l->chain_free;
+                l->chain_free = e;
             } else {
                 l->chain_tail = e;            // last surviving (INFLIGHT) entry
                 pp = &e->chain_next;
@@ -3163,11 +3187,6 @@ static void loom_reclaim_chain(struct Loom *l) {
         }
     }
     spin_unlock(&l->lock);
-    while (freelist) {
-        struct loom_chain_op *next = freelist->chain_next;
-        kfree(freelist);
-        freelist = next;
-    }
 }
 
 // Walk the LINK/DRAIN chain head->tail and take ONE action per pass (dispatch an
@@ -3210,7 +3229,9 @@ static void loom_admit_chain(struct Loom *l) {
             break;
         }
         struct loom_chain_op *prev = NULL;
+        struct chain_prior before = { false, false };
         for (struct loom_chain_op *e = l->chain; e; prev = e, e = e->chain_next) {
+            chain_pass(&before, prev);
             if (e->state != LOOM_CHAIN_HELD) continue;
             // Link cancel-cascade: an immediate LINKED predecessor that finished
             // non-ok (fail / cancelled) cancels this op (loom_order.tla
@@ -3229,7 +3250,7 @@ static void loom_admit_chain(struct Loom *l) {
             // leaves this open.
             if (prev && prev->link && prev->state != LOOM_CHAIN_DONE_OK) continue;
             // Drain gates (loom_order.tla DrainAdmits).
-            if (!loom_chain_drain_admits(l, e)) continue;
+            if (!loom_chain_drain_admits(l, e, &before)) continue;
             // Gates open -> claim INFLIGHT (so a concurrent admit never double-
             // dispatches); loom_submit_one overwrites with the real state.
             e->state    = LOOM_CHAIN_INFLIGHT;
@@ -3698,12 +3719,12 @@ static u32 loom_drain_sq(struct Loom *l, u32 budget) {
         bool have;
         bool to_chain;
         spin_lock(&l->lock);
-        // Loom-5b chain back-pressure: a non-empty chain at the length cap holds
-        // further consumes until it drains (admit + reclaim free entries between
-        // drain calls). The head op is always eventually admittable, so the chain
-        // shrinks -> no deadlock. Checked before claiming a slot so sq_head is not
-        // advanced past an SQE we decline to consume.
-        if (l->chain != NULL && l->chain_len >= l->cq_entries) {
+        // Loom-5b chain back-pressure: with no entry free nothing more is consumed
+        // until the chain drains (admit + reclaim give entries back between drain
+        // calls). The head op is always eventually admittable, so the chain shrinks
+        // -> no deadlock. Checked before claiming a slot so sq_head is not advanced
+        // past an SQE we decline to consume.
+        if (!l->chain_free) {
             spin_unlock(&l->lock);
             break;
         }
@@ -3737,23 +3758,14 @@ static u32 loom_drain_sq(struct Loom *l, u32 budget) {
         to_chain = have && ((ksqe.flags & (LOOM_SQE_LINK | LOOM_SQE_DRAIN)) != 0 ||
                             l->chain != NULL);
         if (have) l->admitting++;                           // reserve until disposition
+        struct loom_chain_op *ce = to_chain ? l->chain_free : NULL;
+        if (ce) l->chain_free = ce->chain_next;
         spin_unlock(&l->lock);
         if (!have) continue;                                // bad indirection -> dropped
 
         if (to_chain) {
             // Ordering-relevant: enqueue HELD; loom_admit_chain dispatches it once
-            // its gates open. The allocation is OUTSIDE l->lock (kmalloc may
-            // sleep); the append re-takes the lock. An OOM here posts -ENOMEM for
-            // this op (it was consumed); a LINK predecessor that fails to enqueue
-            // leaves its successor to route as the new chain head (best-effort
-            // under memory pressure).
-            struct loom_chain_op *ce = kmalloc(sizeof(*ce), KP_ZERO);
-            if (!ce) {
-                loom_complete_inline(l, ksqe.user_data, -(s32)T_E_NOMEM);
-                loom_admitted(l);
-                submitted++;
-                continue;
-            }
+            // its gates open.
             ce->sqe   = ksqe;
             ce->link  = (ksqe.flags & LOOM_SQE_LINK)  != 0;
             ce->drain = (ksqe.flags & LOOM_SQE_DRAIN) != 0;

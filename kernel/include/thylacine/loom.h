@@ -533,14 +533,16 @@ struct Loom {
     // once its ordering gates open (a linked successor after its predecessor is
     // done ok; a drain barrier after all prior are done), cancelling the rest of
     // a chain when a link member fails (each cancelled op posts exactly one
-    // -ECANCELED CQE -- EveryDoneOpPosted). The chain is bounded (chain_len capped
-    // at cq_entries) so a drain-blocked burst can't grow it unbounded. All three
-    // fields are mutated under `lock`. chain_tail gives O(1) append; chain_len
-    // is the back-pressure bound. Invariants LinkOrdered / DrainOrdered /
+    // -ECANCELED CQE -- EveryDoneOpPosted). The entries are the ring's own, cq_entries
+    // of them, made with it and charged with it (loom_chain_pages), so a held burst
+    // takes no memory: with none free the drain leaves the SQE where it is. All of it
+    // is mutated under `lock`. chain_tail gives O(1) append. Invariants LinkOrdered / DrainOrdered /
     // EveryDoneOpPosted / NoOrphanCancel.
     struct loom_chain_op *chain;
     struct loom_chain_op *chain_tail;
     u32                   chain_len;
+    struct loom_chain_op *chain_pool;   // the block; NULL for a private ring
+    struct loom_chain_op *chain_free;
     // Loom-4 (LOOM.md 8.6): the CQ wait-list. A thread in SYS_LOOM_ENTER with
     // min_complete >= 1 that finds a sibling thread already holding the elected-
     // reader role installs a poll_waiter here and sleeps; loom_post_cqe wakes the
@@ -615,6 +617,8 @@ _Static_assert(__builtin_offsetof(struct Loom, magic) == 0,
 // Returns NULL on bad args / OOM. `exempt` is the creator's I-32 exemption:
 // the ring is a user allocation, refused past the user pool unless exempt.
 struct Loom *loom_create(u32 sq_entries, u32 cq_entries, bool exempt);
+// The pages of the ring's held-op entries, which its creator is charged beside the ring's.
+u32 loom_chain_pages(const struct Loom *l);
 #ifdef KERNEL_TESTS
 // Internal layout constructor for the private service owner. Geometry only:
 // no identity, charge, mapping, authority or public setup-feature activation.

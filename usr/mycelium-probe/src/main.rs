@@ -24,7 +24,7 @@ use libthyla_rs::mycelium::{channel, Accept, Channel, Claimed, Memory};
 use libthyla_rs::notes::{self, NoteTarget};
 use libthyla_rs::poll::{AsFd, PollEvents, PollSet, PollTimeout};
 use libthyla_rs::process::{pipe, Child, Command, Stdio};
-use libthyla_rs::{println, rand, rfork_spawn, t_attach_9p, t_burrow_attach, t_dup, t_exits, t_putstr, t_wait_pid_for, thread};
+use libthyla_rs::{println, rand, rfork_spawn, t_attach_9p, t_burrow_attach, t_dup, t_exits, t_open, t_putstr, t_wait_pid_for, thread, T_OPATH};
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: ThylaAlloc = ThylaAlloc;
@@ -53,6 +53,7 @@ const EVERYTHING: u32 = (1 << 11) - 1;
 const WRITE_WHAT_IT_READS: u32 = 1 << 16;
 const PASS_ON_WHAT_IT_READS: u32 = 1 << 17;
 const LOST_WHAT_IT_READS: u32 = 1 << 18;
+const OPEN_AGAIN_WHAT_IT_READS: u32 = 1 << 19;
 
 /// How long the end of a child is waited for that should have come at once.
 const SOON_MS: u32 = 20_000;
@@ -110,7 +111,17 @@ fn serves_itself() -> Result<(), Error> {
     Ok(())
 }
 
-fn reached(given: &Memory, end: &Channel) -> u32 {
+/// The same file again, from its handle: a path with no name in it.
+fn again(file: &File) -> Result<File, Error> {
+    // SAFETY: the path is read while the call runs and not after; the handle is new, and
+    // the File alone owns it.
+    unsafe {
+        let fd = Error::from_syscall_return(t_open(file.as_raw_fd() as i64, b"/".as_ptr(), 1, T_OPATH))?;
+        Ok(File::from_raw_fd(fd as i32, RW))
+    }
+}
+
+fn reached(given: &Memory, end: &Channel, program: &File) -> u32 {
     let mut could = 0;
     let mut note = |what: u32, yes: bool| could |= if yes { what } else { 0 };
     note(A_PATH, File::open("/bin/hello").is_ok());
@@ -138,14 +149,15 @@ fn reached(given: &Memory, end: &Channel) -> u32 {
     note(WRITE_WHAT_IT_READS, given.write_at(&[0], 0).is_ok());
     note(PASS_ON_WHAT_IT_READS, end.offer(&[(given, Rights::READ)]).is_ok());
     note(LOST_WHAT_IT_READS, given.size() != Ok(GIVEN) || !holds(given, GIVEN));
+    note(OPEN_AGAIN_WHAT_IT_READS, again(program).err() != Some(Error::NotADirectory));
     could
 }
 
 /// Offer some memory and say so: what could be reached, then the offer's number.
-fn answer(given: &Memory, end: &Channel) -> Result<(), Error> {
+fn answer(given: &Memory, end: &Channel, program: &File) -> Result<(), Error> {
     let made = Memory::new(MADE)?;
     fill(&made, MADE)?;
-    let could = reached(given, end);
+    let could = reached(given, end, program);
     let number = end.offer(&[(&made, Rights::READ)])?;
     let mut m = vec![];
     m.extend_from_slice(&could.to_le_bytes());
@@ -154,8 +166,10 @@ fn answer(given: &Memory, end: &Channel) -> Result<(), Error> {
 }
 
 fn child(mode: &str) -> i64 {
-    // SAFETY: `start` gives these two, and nothing else here closes them.
-    let (given, end) = unsafe { (Memory::from_raw_fd(0, Rights::READ), Channel::from_raw_fd(3, RW)) };
+    // SAFETY: `start` gives these three, and nothing else here closes them.
+    let (given, end, program) = unsafe {
+        (Memory::from_raw_fd(0, Rights::READ), Channel::from_raw_fd(3, RW), File::from_raw_fd(4, Rights::READ))
+    };
     if mode == "between" {
         // Its own child answers for it, and has the only other handle to this end.
         let started = Memory::new(GIVEN)
@@ -167,7 +181,7 @@ fn child(mode: &str) -> i64 {
         }
         return 1;
     }
-    if answer(&given, &end).is_err() {
+    if answer(&given, &end, &program).is_err() {
         return 1;
     }
     match mode {
@@ -185,9 +199,10 @@ fn child(mode: &str) -> i64 {
 // ---- the parent ----
 
 fn launch(mode: &str, confined: bool, given: &Memory, its: &Channel) -> Result<Child, Error> {
-    let its = its.share(RW)?;
+    let (its, program) = (its.share(RW)?, File::open(PROBE)?);
     let mut c = Command::new(PROBE);
-    c.arg(mode).stdin(Stdio::File(given.share(Rights::READ)?.into_file())).inherit_fd(its.as_raw_fd());
+    c.arg(mode).stdin(Stdio::File(given.share(Rights::READ)?.into_file()));
+    c.inherit_fd(its.as_raw_fd()).inherit_fd(program.as_raw_fd());
     if confined {
         c.no_root().caps(0).env_clear().thread_budget(1).page_budget(BUDGET_PAGES);
     }
@@ -288,6 +303,8 @@ fn messages() -> Result<(), Error> {
 
 fn run() -> Result<(), &'static str> {
     messages().map_err(|_| "messages")?;
+    // From a directory the same path is that directory; the children try it from a file.
+    File::open_with_opath("/bin").and_then(|bin| again(&bin)).map_err(|_| "a directory does not open again")?;
     reaches(false, EVERYTHING)?;
     reaches(true, 0)?;
 

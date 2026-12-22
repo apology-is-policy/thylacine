@@ -641,7 +641,9 @@ What a change **must** re-establish:
 - **The re-admitted strand breaks on a second kill, not on the first.**
   `exit_close_active` suppresses both death legs, so a server that never
   answers holds the final close until a kill forces it (part B); the first
-  kill, an `exit_group`, a hangup or `EXITKILL` never force. A forced exit's
+  kill, an `exit_group`, a hangup or `EXITKILL` never force. A confined Proc is
+  the exception: every `NOTE_SIG_KILL` forces its close, the first one too, whoever
+  sends it (`proc_confined`; above). A forced exit's
   parent can read the file before the closer's write lands: the I-38 window
   the second kill buys.
 - The interrupt-terminate wake deliberately omits `smp_resched_others`,

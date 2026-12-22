@@ -580,10 +580,11 @@ every system call (audit rounds 1 to 3 each found something missing):
 - **What it is and when it is**: its user and group numbers, the clock, and the notes that
   others send it.
 
-`mycelium-probe` runs at every boot. It asks a confined child for twelve things, and a plain
+`mycelium-probe` runs at every boot. It asks a confined child for eleven things, and a plain
 one, which must reach them all: a path, a relative path, the environment, a program, a child, a second
-thread, shared and private memory over its budget, the system console, a capability, a session
-with a file server, and to write a file it was given for reading.
+thread, shared and private memory over its budget, the system console, a capability, and a
+session with a file server. Neither may write or pass on the memory it was given for reading,
+nor open a file again that it was given.
 
 Plan 9 has this as `rfork(RFCNAMEG)`: the child starts with a clean name space, and
 builds a new one by mounting an open file it was given. Fuchsia gives a new

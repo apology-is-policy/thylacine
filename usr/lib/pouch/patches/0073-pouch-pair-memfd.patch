@@ -24,6 +24,9 @@ descriptors that ported programs know.
   src/mman/mmap.c, src/internal/_pouch_mman.h  MAP_SHARED of such a descriptor. For any other
       file the kernel answers ENODEV, where this file answered ENOSYS.
 
+  src/process/_pouch_process.c  pipe: EMFILE for a full table, ENFILE when the kernel has no
+      memory for the pipe (vote 22). It was EMFILE for both.
+
 Process-shared mutexes and semaphores work in such a mapping with no change here: the
 kernel's futex key is the memory and not the address.
 
@@ -920,6 +923,22 @@ diff --color -ruN a/src/network/socketpair.c b/src/network/socketpair.c
 +	fd[1] = p[1];
 +	return 0;
  }
+diff --color -ruN a/src/process/_pouch_process.c b/src/process/_pouch_process.c
+--- a/src/process/_pouch_process.c
++++ b/src/process/_pouch_process.c
+@@ -19,9 +19,9 @@
+ 		: "r"(x8)
+ 		: "memory");
+ 	if (x0 < 0) {
+-		/* The kernel returns a flat -1 (per-Proc fd/table exhaustion or
+-		 * OOM); EMFILE is the closest POSIX errno for pipe(2). */
+-		errno = EMFILE;
++		/* A full table is EMFILE. The other is no memory for the pipe, which
++		 * pipe(2) calls ENFILE, as Linux does. */
++		errno = x0 == -EMFILE ? EMFILE : ENFILE;
+ 		return -1;
+ 	}
+ 	fd[0] = (int)x0;
 diff --color -ruN a/src/unistd/_pouch_iov.c b/src/unistd/_pouch_iov.c
 --- a/src/unistd/_pouch_iov.c
 +++ b/src/unistd/_pouch_iov.c

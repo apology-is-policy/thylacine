@@ -1145,7 +1145,8 @@ difference is a target already terminating: there the kill sets
 `PROC_FLAG_EXIT_CLOSE_FORCED` before its death wake, so a final close waiting
 on a 9P server stops waiting and hands the rest to the closer (ARCH 7.9.1 part
 B, [[sub-kernel-death]]). The debugger-exited and launcher-exited (`exitkill`)
-terminations keep the wrapper: only an explicit kill forces.
+terminations keep the wrapper: only an explicit kill forces, except in a confined
+target, where they force too ([[sub-kernel-death]]).
 
 ## `maps` withholds where the code aliases lie (2026-10-07; B-2b audit F2)
 

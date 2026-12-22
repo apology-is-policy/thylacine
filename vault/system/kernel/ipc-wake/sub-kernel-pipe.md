@@ -153,8 +153,9 @@ list at 152.) The ring is a block of its own, 4248 bytes in an **order-1
 whoever keeps the ends, and refuses it when full to all but the system's own
 (`exempt`, SYS_PIPE's caller's `proc_resource_exempt`). It was a `kmalloc` that
 nothing counted, and Loom rings that keep a pipe's ends could take the system's
-reserve with it (audit round 2, B2-1). Witness: `sys_pipe.ring_comes_out_of_the_pool`.
-`struct pipe_endpoint` — 16 B, SLUB-cached, `{magic, ring,
+reserve with it (audit round 2, B2-1). SYS_PIPE answers a refusal with ENOMEM (vote 22). Witness:
+`sys_pipe.ring_comes_out_of_the_pool`.
+`struct pipe_endpoint` — 24 B, SLUB-cached, `{magic, ring,
 is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests build only).
 
 ## Concurrency

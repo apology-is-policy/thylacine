@@ -1503,8 +1503,8 @@ static s64 sys_pci_irq_op(u64 op, u64 hraw, u64 a1, u64 a2) {
 // gating; handle rights are an additional gate, not the primary one.
 
 // Reserve two numbers (lowest first) and create the pipe; nothing is
-// installed. On failure nothing is held: -T_E_MFILE for a full table, -1 when
-// the pipe cannot be made.
+// installed. On failure nothing is held: -T_E_MFILE for a full table, -T_E_NOMEM
+// when there is no memory for the pipe.
 static int sys_pipe_reserve(struct Proc *p, hidx_t *rd_h, hidx_t *wr_h,
                             struct Spoor **rd_out, struct Spoor **wr_out) {
     hidx_t a = handle_reserve(p, 0);
@@ -1520,7 +1520,7 @@ static int sys_pipe_reserve(struct Proc *p, hidx_t *rd_h, hidx_t *wr_h,
     if (pipe_create_charged(proc_resource_exempt(p), &rd, &wr) < 0) {
         handle_unreserve(p, b);
         handle_unreserve(p, a);
-        return -1;
+        return -T_E_NOMEM;
     }
 
     // Pipe endpoints never traverse open(), so `mode` (the F_GETFL access mode)
@@ -4334,6 +4334,8 @@ s64 sys_tty_signal_for_proc(struct Proc *p, u64 pts_id, u64 sig_class) {
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_tty_fd_op_for_proc(struct Proc *p, u64 fd_raw, u64 op_num, u64 arg) {
     if (!p) return -T_E_INVAL;
+    // It is in its parent's session, whose terminal and jobs these would control.
+    if (op_num != SYS_TTY_GET_FG && proc_confined(p)) return -T_E_ACCES;
     struct Spoor *sp = sys_lookup_spoor(p, sys_hidx_arg(fd_raw), RIGHT_READ);
     if (!sp) return -T_E_INVAL;
     struct SrvConn *cn = NULL;
@@ -4561,6 +4563,9 @@ static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
     } else {
         start = sys_lookup_spoor(p, sys_hidx_arg(start_fd_raw), RIGHT_READ);   // ref-held
         if (!start)                                  return -1;
+        // Only a directory is a base. "/" from a file would name the file, and open it with
+        // rights that its handle does not have.
+        if (!(start->qid.type & QTDIR)) { spoor_clunk(start); return -(s64)T_E_NOTDIR; }
     }
 
     const char *path_scratch = kpath;
@@ -5271,6 +5276,7 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
     } else {
         start = sys_lookup_spoor(p, sys_hidx_arg(start_fd_raw), RIGHT_READ);
         if (!start)                                 return -T_E_BADF;
+        if (!(start->qid.type & QTDIR)) { spoor_clunk(start); return -T_E_NOTDIR; }
     }
 
     s64 rc;
@@ -9060,6 +9066,11 @@ s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
     struct dev9p_priv *priv = dev9p_priv_of(spoor);
     if (!priv) { handle_put(&dh); return -1; }   // not a dev9p file
 
+    // The mapping can be written whatever the file was opened for, and the clients of the
+    // compositor and the GPU open it for reading. To a confined Proc a file is no more
+    // than its rights (docs/BROWSER-IPC-DESIGN.md section 10).
+    if (proc_confined(p) && !(dh.rights & RIGHT_WRITE)) { handle_put(&dh); return -T_E_ACCES; }
+
     // Idempotent fast path: already mapped -> return the cached VA (no Tweft).
     struct weft_binding *existing = __atomic_load_n(&priv->weft, __ATOMIC_ACQUIRE);
     if (existing) {
@@ -9161,7 +9172,8 @@ int sys_loom_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
     // carries, and the record -- never a size recomputed at a detach -- is what
     // the drop that frees the ring claims back: loom_free's, or the detach of a
     // mapping that outlived the Loom.
-    u32 ring_pages = (u32)burrow_backing_pages((size_t)l->ring_size);
+    // The entries for its held ops are charged in the same record, and freed no later.
+    u32 ring_pages = (u32)burrow_backing_pages((size_t)l->ring_size) + loom_chain_pages(l);
     u32 ring_size  = l->ring_size;
 
     // Map the ring RW into the burrow-attach window. burrow_map takes its OWN
@@ -9747,6 +9759,12 @@ int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
     if (source_dir != point_dir || (!point_dir && !(flags & (u32)MREPL))) {
         spoor_clunk(source);
         return -T_E_NOTDIR;
+    }
+    // Mounted, a file has a name, and a name opens with the user's authority and not with
+    // the rights of the handle it was given (BROWSER-IPC-DESIGN 10).
+    if (!source_dir && proc_confined(p)) {
+        spoor_clunk(source);
+        return -T_E_ACCES;
     }
 
     // territory.c::mount handles: idempotency (no-op on duplicate), MREPL
@@ -11995,14 +12013,16 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
     if (root_set && !(root_ext.root_flags & SPAWN_ROOT_NONE)) {
         struct Spoor *dir = sys_lookup_spoor(p, sys_hidx_arg(root_ext.root_fd), RIGHT_READ);
         if (!dir)                              rc = -(s64)T_E_BADF;
-        else {
+        else if (!(dir->qid.type & QTDIR)) {   // asked first: a pipe has no walk to fail with it
+            rc = -(s64)T_E_NOTDIR;
+            spoor_clunk(dir);
+        } else {
             // The child walks from its root, and a 9P server lets nobody walk from an
             // open file: the root is the same directory, not opened. No lookup: that
             // would ask the spawner for search permission, and cross a mount on it.
             int why = 0;
             root = stalk_unopened(dir, &why);
             if (!root)                             rc = -(s64)why;
-            else if (!(root->qid.type & QTDIR))    rc = -(s64)T_E_NOTDIR;
             spoor_clunk(dir);
         }
     }

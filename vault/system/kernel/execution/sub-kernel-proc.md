@@ -652,7 +652,8 @@ The top two bits are the final close's (2026-10-07, ARCH 7.9.1 part B,
 idempotent and nothing clears it), so a kill finds an
 `exits()` close terminating although it set no group exit message; and
 `PROC_FLAG_EXIT_CLOSE_FORCED` (bit 30), set by `proc_group_kill` when it finds
-the Proc terminating, which lifts the final close's hold on death. Neither is
+the Proc terminating, and by `group_terminate` for a confined Proc on every
+`NOTE_SIG_KILL`, which lifts the final close's hold on death. Neither is
 inherited or ever cleared: both mark a Proc that is going.
 
 Bit 11 is `PROC_FLAG_TERM_TERMINATE_PENDING` (2026-10-13), `term`'s terminate

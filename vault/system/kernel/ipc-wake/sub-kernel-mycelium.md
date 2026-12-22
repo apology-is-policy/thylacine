@@ -132,7 +132,8 @@ confined (no root, no capabilities, no environment, one thread, a page budget) a
 eleven things: a path, a relative path, the environment, a program, a child, a second thread,
 shared and private memory over its budget, the system console, a capability, and a session with a
 file server that it plays itself over two pipes. The plain one must reach them all and the
-confined one none. A third leg kills a parent and waits for its confined child to
+confined one none. Neither may write or pass on the memory it was given for reading, nor open the
+file it was given again, whose control is a directory in the parent. A third leg kills a parent and waits for its confined child to
 be gone.
 The probe starts itself once with a variable in its environment, so that the confined
 child has something to be without, and also sends files with the library's combined calls,
