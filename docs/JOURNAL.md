@@ -22,6 +22,37 @@ needed the operator.
 
 
 ---
+## 2026-12-22 12:02Z to 12:49Z: a test that ran out of time, and a theory about it that a table refuted
+
+**SQLite's step hit its limit on the device (1800 s); nothing in it failed.** The image is b3i 281e5df04 with Stratum
+b4d5301a, whose (fb) SQLite's `speedtest1` had waited for. The log has no clock but the compositor's `quiet_ms` lines.
+By them `mptester` had started its first client after 833 s and 378 clients at the end.
+
+**First theory, a restart loop: wrong.** 378 starts looked like too many against about 240 tasks in the scripts. The
+recipes pass `--repeat 20`, so 570 are right. **Second theory, file removal slower since (fb): wrong too**, and it was
+mine to fear, since (fb) landed this morning. The journal mode that deletes a file for each transaction costs what the
+two others do: 25 to 32 s, 24 to 34 s, 32 s for two repeats.
+
+**What is left is stranger.** Alone in a fresh guest the part before `mptester` takes 104 s, not 833, and `speedtest1`
+passes in 8.8 s. The Mac was busy (load average 88), but qemu got about one CPU each time it was looked at, and that part is one
+thread's work. So the guest may have spent the CPU on something an earlier library's tests left behind. Not known; it
+is OPEN-BUGS (fo), and the experiment (one fixed piece of work after each library, and with the host loaded on
+purpose) is written and waits for the machine.
+
+**OpenSSL's recipe, read before it was built, gave two faults.** Upstream calls `getentropy` through a weak reference,
+which takes nothing out of a static libc: the seed would have come from `/dev/urandom` without `getrandom` being asked.
+My first explanation in the patch said `getrandom` is always there; the kernel's code says it needs
+`CAP_CSPRNG_READ`, so the text was wrong and the second source stays. And five of the browser's archives are not
+position independent, against the port policy of October (OPEN-BUGS (fn)): the compiler's default for this target is a
+fixed address and nothing looked. The linker looks now, on branch b3j, not built yet.
+
+**A test that caught its author.** The manifest tool learned to stage a program the build has as a link. `islink` on
+`run/../../test/x` is false while `run` does not exist, which is every run directory. The new case went red at once.
+
+**Open:** (fo); Stratum's joint tree (8 of 64 groups of models clean on Kora, two long ones to come), then its one CI;
+OpenSSL's recording on the Pi.
+
+---
 ## 2026-12-22 -- an open file outlives its name, and a planted fault that had stopped failing (main, Stratum)
 
 **(fb) is on Stratum's main** as b4d5301a, 66 of 66 jobs green on that tree. A
