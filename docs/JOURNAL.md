@@ -23,6 +23,22 @@ needed the operator.
 
 ---
 
+## 2026-12-22 (corona, 17:04Z-17:31Z): sixty ordinary idioms and seventy odd ones found seven defects the fuzzer could not
+
+- **What this was.** The device-access gate's draft 33 was green: 4,668 self-test cases, 1,715 pairs, 2,169 fuzzed nets with no missed call. Seven planted faults had no test. Settling them led to reading the
+  code against C written by hand, and that found more than the fuzz had.
+- **The seven faults.** One was told by an older shape, two by shapes written now, three were guards that could no longer matter and are gone (`binds()`'s own name among the names being expanded;
+  `body_postfix()`'s "is it the body's first"), one only saves time.
+- **Refused though harmless.** `#define read(o, r) call(o, read, r)`: C never expands a macro's name inside its own expansion (S29-307). A use of another file's macro of the same name (S29-309). `struct list list`
+  beside a macro `list` (S29-310). All three were in the draft alone.
+- **Missed.** The rule behind S29-307 has a limit: a call a body leaves open is expanded after that body's macro is free again, and `by_place()` had taken the nesting of the bodies for the nesting of the
+  expansions (S29-308). A name before one a `##` makes (S29-311), and one before or in `__VA_OPT__( )` (S29-313). The installed gate misses these three too.
+- **Listed, not fixed.** A macro reached only by a name a `##` makes is read by no text leg, whatever it does (S29-312: 9 of 9 shapes). The docstring said "a pasted name"; it gives the example now. clang's
+  leg counts it in every unit a build compiles. A rule that would close it is written down for the operator.
+- **Why the fuzzer missed them.** Its grammar had one file of macros, no `##`, no `__VA_OPT__`, and names no variable shares. A fuzzer finds the bugs of its grammar. It makes pastes now: 681 called nets, none missed.
+- **State.** Draft 34 (code md5 eb0286db) is not frozen and not installed. Its self-test, the kernel tree and the faults run on kora in the capped group; I stopped my run of all 1,103 faults of draft 33 there at
+  1,084 and carry its answers over where the code did not change. Round 33 comes after the freeze. The operator made no decision in this stretch.
+
 ## 2026-12-22 (corona, 15:09Z-16:05Z): I ran kora out of memory a second time and it cost the operator their desktop session there
 
 - **What happened.** At 15:10:31Z six `clang-query` runs of mine on kora read shapes whose macros expand to 2^24 arguments. The machine ran out of memory; by 15:11:42Z the kernel had killed about 16 small processes, among them
