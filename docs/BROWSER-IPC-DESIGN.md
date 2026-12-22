@@ -683,6 +683,18 @@ run loop waits with `poll` until the end is ready. It has no thread that sleeps 
 Closing its descriptor would not end such a read as long as somebody else holds the same
 end, and a hostile sender can keep a duplicate of the end that it gave away.
 
+WebKit closes a connection right after it has sent something, and expects that to arrive. By
+6.1 its files would not. So a connection that has ever offered a file closes in order: it
+finishes the message it was sending, sends a header alone, which means that it is closing,
+and throws away what still comes in until the other side has closed as well. That waits for
+the other side's connection queue, not for its main thread, and nobody waits for it. A
+hostile peer can hold it up for as long as it lives, which costs what an open connection does.
+
+A message that cannot be sent, or whose claim fails, is the end of its connection: what was sent
+before it arrives, and nothing after it does. A process can die at any moment, so every receiver
+copes with a stream that stops early. None copes with one that has a gap, and the messages after
+a gap can look like an attack. (WebKit's Unix port drops such a message and goes on.)
+
 **9P over a hypha** is not part of B-4. The kernel's 9P client accepts only pipes
 today, and uses four pipe-specific hooks that the hypha would have to provide. It
 is the natural next step, because it would let a parent give a confined child a file
@@ -716,6 +728,21 @@ parent that waited; two holders claiming one number at once; a map that runs out
 partway, with the count, the mapping and the tables all given back; holding across `exec`; touching every page of a
 waterhole in a process whose own page limit is used up; each limit, at the limit and one
 past it.
+
+**Stage 8 before WebKit is built.** The backend runs on Linux with WebKit's own tests of
+connections, events and streams, over a stand-in for the four calls, plain and under the address,
+undefined-behaviour and thread sanitizers; planted faults show that the tests notice. WebKit builds those
+tests for Apple's systems alone. One of them cannot hold here: it wants an end that dies
+unopened to go unnoticed. Its tests of shared memory check two Mach calls that other systems answer
+with "not supported", so ours take their place. What waits for B-5:
+
+| What | Why it waits |
+|---|---|
+| The same tests on the device, between two processes | They need the test program, which links WebCore. The stand-in has the calls' rules but not the kernel's locks, limits and exits |
+| A process that sends files and exits | Its offers end with it (6.1). WebKit's helper processes close their connection and leave at once. They have to wait, for a limited time, until it is closed |
+| Starting a process with its end of a connection and no root | WebKit's launcher does not exist here yet |
+| Descriptors and threads | A connection has a thread and three descriptors, its end and the two of its run loop's wake-up pipe; a process has 1024. One of WebKit's tests opens 800 connections and has to be cut down |
+| Very large messages | A body over 32 KiB goes in shared memory, of which an address space may map 128 MiB in all. One that does not fit ends the connection |
 
 One defect in the same code is fixed on the way: spawn lets a parent pass a `/srv` connection
 to a child, which `dup` and fork refuse and `specs/handles.tla` says cannot happen (OPEN-BUGS
