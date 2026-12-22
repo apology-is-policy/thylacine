@@ -36,9 +36,12 @@ needed the operator.
   directive inside a statement (S29-315: 25 of 25 forms), a header that uses its includer's macro (S29-317), a name a `##` makes (S29-318), and a body that is not one whole phrase (S29-319; all 2,219 of
   the kernel's are).
 - **Evidence so far.** On 834 older shapes draft 36 lost one refusal, and there clang makes no access. Over 2,247 shapes clang's own answer stands beside draft 37's silence: 31 silent accesses, each of
-  a kind the docstring lists, about 20 of which the last rule refuses. Draft 38 (code md5 92c82df7) has all the rules and none fires on the kernel tree.
+  a kind the docstring lists, about 20 of which the last rule refuses. Draft 38 (code md5 e963736d) has all the rules and reads the kernel tree with
+  0 errors, in 97 s of CPU for 120 before.
 - **Wrong turns.** I first meant to repair the two counts; five more probes showed that would not do. A narrower rule, for bodies that close a group, was dropped when nine accesses through macros that open
   a call were missed too. About sixty older tests expected such macros to be read: they will expect the refusal.
+- **A claim of mine that was wrong for a few minutes.** I wrote here that no rule fires on the tree after a check of four of the rules. The full run gave 2 errors: the fifth asked only for headers every
+  configuration includes, and `kernel/fault_test.c` includes `smp.h` under an #ifdef. The deleted pass had asked for any. Fixed, with two shapes; the figure above is of the full run.
 - **Open.** Draft 38 has no tests of its own in the file yet, is not frozen and not installed. The comparison over every older shape runs on kora. It narrows what kernel C may say, though nothing written
   today changes. The operator made no decision in this stretch.
 
