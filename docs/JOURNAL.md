@@ -23,6 +23,42 @@ needed the operator.
 
 ---
 
+## 2026-12-22 -- the planted fault that had stopped failing (main, Stratum)
+
+Round 4's six findings on (fb) are fixed (Stratum, branch fb, WIP 23
+4bb6c871 and WIP 24 997a8590; not landed). An anonymous create that never
+fits frees what it made and is tried once. A Tsetattr that sets several
+things has one try, after the closes sent before it. A sweep of left orphans
+reads the dataset's records twice at most: 65 that stay cost 64 scans before.
+A refused op is tried again for another op's commit, not for its own. Five of
+the ten faults no test caught were one rule written in five places, so the
+rule is one function now (`fs_try_reclaiming`) and one test holds it. 22 new
+planted faults, all red; the whole suite and the other 182 are still to run
+on this code as this is written.
+
+Two of my tests were wrong before they were right, and the planted fault said
+so each time. The one for "an op measures its extents again after a commit"
+passed with the fault in at nine sizes. I had taken a full pool for a large
+tree. Printed, the claim cost 15 nodes either way: the tree had no more than
+that to rewrite. With 300 small attributes beside the file it is 18 nodes with
+the measure and 71 without.
+
+A red that looked like (fa)'s was (ex)'s, and older. One of (fa)'s 82 model
+runs came back wrong: `roster_today_buggy`, a planted fault, ended clean. My
+note blamed (fa)'s new rule. Taking that rule out changed nothing, and ex's
+own model gave the same 2,349 states. Going through ex's commits, three
+seconds each, put it at WIP 32: the scan looks one generation further since
+then, which repairs the old code that this fault stands for. It names the old
+pick now and is red again in 12 states (ex WIP 51, c3eb5298). It had no line
+in ex's list of verdicts, and neither had 38 other light configurations. The
+landing's own CI would have found it, after 62 jobs. They run on the Pi first.
+
+Open: the suite, the faults, the sanitizers (GitHub 50999348985) and
+left_list's new counts for (fb); those 39 and the last seven large models for
+(ex).
+
+---
+
 ## 2026-12-22 -- the retry that found its own room (main, Stratum)
 
 Review round 4 of (fb) came back 0/0/1/5, and its one P2 is mine from the
