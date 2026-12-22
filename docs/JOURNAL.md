@@ -23,6 +23,42 @@ needed the operator.
 
 ---
 
+## 2026-12-22 -- the line a landing would have taken back (main, Stratum)
+
+(fb) passed everything it owed on the machine: 3,477 of 3,499 tests on WIP 23
+(the 22 that fail are the known ones), 507 of 507 in the seven programs WIP 24
+could touch, 212 of 212 planted faults, four sanitizers of four. Its own full
+CI runs (51005571411, branch ci/fb-land-2, tip df2ac4f7). Not landed.
+
+(ex) was built on history that main holds squashed, and land.sh lands a tree,
+not a merge. So whatever ex's tree lacked would have gone from main without a
+conflict. I compared the trees: one line, T1.1 of docs/PRODUCTION-PLAN.md,
+written into eq's landing after ex had merged eq. Restored (WIP 52). The check
+is cheap and belongs before every landing of that kind: the tree that was
+merged against the tree that landed.
+
+Reading fallocate for (fi), a refusal nobody meets, I found that it also shows
+wrong bytes: write 50 bytes, truncate to 10, fallocate 50, and a read gives
+the 40 bytes the truncate removed. Shown on the old code on the Pi (0x5A where
+zero belongs), fixed on branch fi (5ae5b263), 85 of 85 tests there. My first
+run of the fixed code came out red three times of three, and I had almost
+looked for the fault in the fix: rsync keeps file times, so make had rebuilt
+nothing and the old library had run again.
+
+(fe) has its model, free_steps.tla: 1,304 states, seven mutants each red on
+its own property. One of them was red on the wrong property at first. The
+model let the file's creator learn its number again after the generation had
+been raised, which the code does not; the model was wrong, not the
+expectation. A reviewer reads (fe) now.
+
+A merge of ex into fa was committed with its conflict markers in it (my script
+stopped at an assertion, and the commit after it ran all the same). Local
+only, repaired in the next commit (27735855).
+
+Open: (fb)'s CI; (ex)'s last two models, 11 faults and its own CI, before
+Sunday 2026-12-27 03:17Z; (fa)'s model counts; (fe)'s suite and review; (fi)'s
+planted faults and suite.
+
 ## 2026-12-22 -- the planted fault that had stopped failing (main, Stratum)
 
 Round 4's six findings on (fb) are fixed (Stratum, branch fb, WIP 23
