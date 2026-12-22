@@ -10,7 +10,7 @@ import argparse,json,os,shlex,subprocess,tempfile,importlib.util
 ROOT=Path(__file__).resolve().parent.parent
 spec=importlib.util.spec_from_file_location('progress_fixture',ROOT/'tools/test-9p-client-progress.py');helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
 spec=importlib.util.spec_from_file_location('host_sanitizer_cc',ROOT/'tools/host-sanitizer-cc.py');sanitizer_cc=importlib.util.module_from_spec(spec);spec.loader.exec_module(sanitizer_cc)
-NAMES=['align_up_u32','is_pow2_u32','loom_measure','loom_create_layout','loom_create','loom_create_with_receipts','loom_drive_moved_locked','loom_post_cqe']
+NAMES=['align_up_u32','is_pow2_u32','loom_measure','loom_create_layout','chain_order','with_chain','loom_create','loom_create_with_receipts','loom_drive_moved_locked','loom_post_cqe']
 PROVIDED=['provided_same','provided_pool','provided_cell','loom_provided_deliver']
 LEDGERS=['kernel/loom_service_pool.c','kernel/loom_service_pool_table.c','kernel/loom_service_slots.c','kernel/loom_service_requests.c']
 OBSERVED='publication pairs payload receipt and lease before tail'
@@ -38,8 +38,10 @@ def main():
  p=argparse.ArgumentParser();p.add_argument('--logs',type=Path,required=True);p.add_argument('--mutants',action='store_true');a=p.parse_args();a.logs.mkdir(parents=True,exist_ok=True)
  source=(ROOT/'kernel/loom.c').read_text();actual='\n\n'.join(helper.function(source,n) for n in NAMES)
  # loom_measure writes through a struct loom_layout, so the type has to come
- # across with it or the extracted translation unit does not compile.
- _s=source.index('struct loom_layout {');actual=source[_s:source.index('};',_s)+2]+'\n'+actual
+ # across with it or the extracted translation unit does not compile. The same goes
+ # for the held-op entries that loom_create makes with the ring.
+ for _t in ('struct loom_layout {','struct loom_chain_op {','enum loom_chain_state {'):
+  _s=source.index(_t);actual=source[_s:source.index('};',_s)+2]+'\n'+actual
  actual=actual.replace('__asm__ __volatile__("dsb ish" ::: "memory");','__atomic_thread_fence(__ATOMIC_SEQ_CST);')
  provided=(ROOT/'kernel/loom_service_provided.c').read_text()
  actual+='\n\n'+'\n\n'.join(helper.function(provided,n) for n in PROVIDED)

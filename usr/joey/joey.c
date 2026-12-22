@@ -7842,12 +7842,11 @@ static int joey_main(void) {
 
     // === /loom-smoke orchestration (Loom-6d-1) ===
     // First EL0 consumer of the native libthyla_rs::loom ring API: a NOP
-    // round-trip + register a buffer + a /bin/system.key handle + a byte-correct
-    // READ over the ring + an FSYNC-on-read-only rejection (the I-30 gate from
-    // userspace). Proves SYS_LOOM_SETUP/REGISTER/ENTER drive end-to-end from a
-    // native binary -- the ring memory model, the registered-handle/buffer pin,
-    // and the async 9P dispatch. On success "loom-smoke: PASS" + exit 0; any
-    // failed check prints a tagged FAIL + exits 1 (gates the boot).
+    // round-trip, a registered buffer, the refusal of a file that is not a 9P
+    // server's, an FSYNC on an empty slot, and a poll of an SQPOLL ring. Proves
+    // SYS_LOOM_SETUP/REGISTER/ENTER from a native binary; the async 9P dispatch
+    // is loom-stress's, after the pivot. On success "loom-smoke: PASS" + exit 0;
+    // any failed check prints a tagged FAIL + exits 1 (gates the boot).
     const char loom_smoke_name[] = "loom-smoke";
     long ls_pid = t_spawn(loom_smoke_name, sizeof(loom_smoke_name) - 1);
     if (ls_pid <= 0) {

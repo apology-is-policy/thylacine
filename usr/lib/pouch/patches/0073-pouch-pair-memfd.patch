@@ -926,6 +926,17 @@ diff --color -ruN a/src/network/socketpair.c b/src/network/socketpair.c
 diff --color -ruN a/src/process/_pouch_process.c b/src/process/_pouch_process.c
 --- a/src/process/_pouch_process.c
 +++ b/src/process/_pouch_process.c
+@@ -7,8 +7,8 @@
+ 
+ /* __pouch_pipe -- SYS_PIPE returns two fds (read in x0, write in x1), which
+  * musl's __syscall (single x0 result) cannot capture, so this is a bespoke
+- * 2-register svc shim (the native t_pipe shape). On failure the kernel puts
+- * -1 in x0 and leaves x1 unmodified. */
++ * 2-register svc shim (the native t_pipe shape). On failure x0 is the errno and
++ * x1 is unmodified. */
+ hidden int __pouch_pipe(int fd[2])
+ {
+ 	register long x8 __asm__("x8") = SYS_thyla_pipe;
 @@ -19,9 +19,9 @@
  		: "r"(x8)
  		: "memory");

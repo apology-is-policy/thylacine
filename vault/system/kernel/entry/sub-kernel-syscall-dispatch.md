@@ -107,6 +107,11 @@ be made, which the native `SYS_PIPE` answers with ENOMEM (vote 22,
 (`vivarium.pipe2_full_table_and_failed_pipe_answer_apart`, through
 `pipe_fail_creates_for_test`).
 
+`syscall_dispatch`'s own arm for SYS_PIPE turned every refusal into -1 again until audit round 4 of
+B-4 saw it: the kernel tests call `sys_pipe_for_proc` and cannot. A new errno needs a witness that
+makes the system call: `sys_pipe.a_program_reads_the_errno` goes through the dispatcher, and
+`pipe-probe` (through libt) and `pouch-hello-fd` (leg `pipe-full`) fill a real program's table.
+
 ## SYS_WALK_OPEN's crossings answer the Dev's reason (FT-2, 2026-11-30)
 
 `sys_walk_open_handler` crosses a mount at its source and at the Spoor it reaches with
@@ -944,15 +949,17 @@ over two pipes, and what a client keeps of a server's files is kernel memory in 
 SYS_RFORK is still -EAGAIN. SYS_WSTAT asks it for `RIGHT_WRITE` on every axis (below).
 `sys_tty_fd_op_for_proc` answers `-T_E_ACCES` for ACQUIRE, SET_FG and CONT, before the fd is looked
 at: the Proc is in its parent's session (vote 23, [[dec-2026-12-22-b4-same-file-again]]; witness
-`pts.syscall_gates`). A new system call that reaches a console, a name or another process without a
+`pts.syscall_gates`), and the phenotype's TCSETS on the console answers it EPERM, as it does a Proc of
+another session (`vivarium.ioctl_cons_identity_and_gate`). A new system call that reaches a console, a name or another process without a
 handle has to ask `proc_confined` too.
 
 **A file it was given stays as it was given.** The rights are on the handle, and a second handle to
-the same file would have rights of its own. Three calls could make one, and each is closed:
+the same file would have rights of its own. Four calls could make one, and each is closed:
 SYS_OPEN and SYS_OPEN_CREATE from a file (for every Proc, below); SYS_MOUNT, whose source may be a
 file for the read right, answers a confined Proc `-T_E_ACCES`, because a mounted file has a name and
-a name opens with the user's authority; and SYS_WEFT_MAP, whose mapping can be written, asks it for
-`RIGHT_WRITE`. SYS_WEFT_MAP asks no right of anybody else ON PURPOSE: libtapestry, SDL, Mesa and
+a name opens with the user's authority; Loom's `LINK`, which gives it a second name, asks for the
+write right on it ([[sub-kernel-loom]]); and SYS_WEFT_MAP, whose mapping is read and written, asks for
+both rights. SYS_WEFT_MAP asks no right of anybody else ON PURPOSE: libtapestry, SDL, Mesa and
 Lictor open the map file for reading and write through the mapping (witness
 `9p_srvconn_transport.weft_map_of_a_confined`, both ways). SYS_WALK_OPEN refuses an empty name and a
 file, SYS_CHROOT a file. An `O_PATH` handle is born with the write right, so SYS_WSTAT through one is

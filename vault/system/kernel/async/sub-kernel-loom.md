@@ -402,6 +402,10 @@ The gate now does what the sync twins do:
   the section at the top);
 - stat each mutated directory and `perm_check` it for W|X (`RENAMEAT` both,
   `LINK` only where the link lands; `-EIO` with no stat, `-EACCES` denied);
+- ask a confined Proc for the write right on `LINK`'s source (`-EACCES`; since
+  2026-12-23, audit round 4 of B-4). The new name opens with the user's authority, so
+  with a file held for reading and any directory of the same session such a Proc could
+  write the file. Nobody else is asked, as POSIX has it;
 - check against the ring creator's LIVE identity. `ident` is stamped at setup
   before the handle publishes; the ring is non-transferable, so the creator is
   every submitter;
@@ -508,7 +512,15 @@ page the ring was charged. The number stays `cq_entries`: with fewer, a batch as
 could split behind a full one that is held, and a linked successor would then run without its
 predecessor's result. A ring of 4096 costs 384 pages and not 128. The drain gates are asked in one
 walk (`chain_pass`), where each held entry used to walk the chain again. A private ring has no
-chain. Witnesses: `loom.held_ops_are_the_rings`, `loom.held_ops_need_room`, `loom.ring_charge_balance`.
+chain.
+
+An entry that is done can go back to the list at any moment, by another thread's pass, and be taken
+again at once. So nobody touches an entry after marking it done: `loom_submit_one`, whose `sqe` may be
+the entry's own, reads what it needs first, and a cancelled entry is CANCELLING until its completion is
+in the ring. That state also keeps `loom_reclaim_chain` away, because the victim is HELD again when
+userspace has moved `cq_head` back in between, and must then still find its failed predecessor. Both
+were a use after free when each entry was a `kmalloc` (audit round 4 of B-4; two threads that drive one
+ring, so no test). Witnesses: `loom.held_ops_are_the_rings`, `loom.held_ops_need_room`, `loom.ring_charge_balance`.
 
 ### The poll thread
 

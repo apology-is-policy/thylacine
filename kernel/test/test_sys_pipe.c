@@ -36,8 +36,11 @@
 #include <thylacine/proc.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>   // #148: struct t_stat + the T_S_IF* type bits
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/seat.h>
+
+#include "../../arch/arm64/exception.h"
 #include <thylacine/vma.h>
 #include <thylacine/weft.h>
 #include <thylacine/9p_client.h>
@@ -156,6 +159,46 @@ void test_sys_pipe_ring_comes_out_of_the_pool(void) {
     TEST_ASSERT(kept, "and nothing was made, charged or reserved");
     TEST_EXPECT_EQ(tcb, 0, "the system's own is never refused");
     TEST_EXPECT_EQ(room, 0, "control: with room, nobody is");
+}
+
+// What a program reads in x0 and x1, through the dispatcher.
+static volatile s64 g_sp_said[4][2];
+static void sp_pipe(volatile s64 *r) {
+    struct exception_context x;
+    for (int i = 0; i < 31; i++) x.regs[i] = 0;
+    x.regs[1] = 77;
+    x.regs[8] = SYS_PIPE;
+    TEST_SYSCALL_DISPATCH(&x);
+    r[0] = (s64)x.regs[0];
+    r[1] = (s64)x.regs[1];
+}
+static void sp_asks(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    sp_pipe(g_sp_said[0]);
+    u32 was = pipe_fail_creates_for_test(1);
+    sp_pipe(g_sp_said[1]);
+    (void)pipe_fail_creates_for_test(was);
+    hidx_t last = 0, h;
+    while ((h = handle_dup(self, (hidx_t)g_sp_said[0][0], RIGHT_READ)) >= 0) last = h;
+    sp_pipe(g_sp_said[2]);
+    (void)handle_close(self, last);
+    sp_pipe(g_sp_said[3]);
+    exits("ok");
+}
+
+void test_sys_pipe_a_program_reads_the_errno(void) {
+    for (int i = 0; i < 8; i++) g_sp_said[i / 2][i % 2] = -7777;
+    int pid = rfork(RFPROC, sp_asks, NULL), status = -1;
+    int got = pid > 0 ? wait_pid(&status) : -1;
+    TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran its calls");
+    TEST_ASSERT(g_sp_said[0][0] >= 0 && g_sp_said[0][1] >= 0 && g_sp_said[0][0] != g_sp_said[0][1],
+                "control: two ends in x0 and x1");
+    TEST_EXPECT_EQ(g_sp_said[1][0], (s64)-T_E_NOMEM, "no memory for the pipe");
+    TEST_EXPECT_EQ(g_sp_said[2][0], (s64)-T_E_MFILE, "a full table");
+    TEST_EXPECT_EQ(g_sp_said[3][0], (s64)-T_E_MFILE, "or one with a single number left");
+    TEST_ASSERT(g_sp_said[1][1] == 77 && g_sp_said[2][1] == 77 && g_sp_said[3][1] == 77,
+                "a refusal leaves x1 alone");
 }
 
 void test_sys_rw_write_then_read_round_trip(void) {

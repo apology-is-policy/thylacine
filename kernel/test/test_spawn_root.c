@@ -277,7 +277,10 @@ static s64 sr_child(void) {
 
 // A path of slashes has no name in it, so from a file it would be that file again, with the
 // rights of the new open. And a mounted file has a name. Plain, then confined.
-enum { SR_AGAIN_R, SR_AGAIN_W, SR_AGAIN_PATH, SR_AGAIN_NEW, SR_AGAIN_DIR, SR_AGAIN_N };
+enum {
+    SR_AGAIN_R, SR_AGAIN_W, SR_AGAIN_PATH, SR_AGAIN_NEW, SR_AGAIN_NEW_ROOT, SR_AGAIN_DIR,
+    SR_AGAIN_DIR_ROOT, SR_AGAIN_N
+};
 static volatile s64 g_sr_again[2][SR_AGAIN_N], g_sr_file_mount[3];
 
 static void sr_again(u64 u, hidx_t dir, hidx_t f, volatile s64 *r) {
@@ -286,6 +289,8 @@ static void sr_again(u64 u, hidx_t dir, hidx_t f, volatile s64 *r) {
     r[SR_AGAIN_PATH] = sr_call(SYS_OPEN, (u64)f, u, 1, SYS_WALK_OPEN_OPATH, 0, 0);
     r[SR_AGAIN_NEW]  = sr_call(SYS_OPEN_CREATE, (u64)f, u, 4, 1 | SYS_WALK_OPEN_OEXCL, 0644, 0);
     r[SR_AGAIN_DIR]  = sr_call(SYS_OPEN, (u64)dir, u, 1, 0, 0, 0);
+    r[SR_AGAIN_NEW_ROOT] = sr_call(SYS_OPEN_CREATE, (u64)f, u, 1, 1, 0644, 0);
+    r[SR_AGAIN_DIR_ROOT] = sr_call(SYS_OPEN_CREATE, (u64)dir, u, 1, 1, 0644, 0);
 }
 
 static void sr_pathless(void *arg) {
@@ -293,7 +298,9 @@ static void sr_pathless(void *arg) {
     struct Proc *self = current_thread()->proc;
     s64 u = sys_burrow_attach_for_proc(self, PAGE_SIZE);
     struct Spoor *bin = sr_bin(self), *slib = sr_dir(self, "/lib", STALK_OPEN);
+    const u64 point = (u64)u + 1024;    // another file, for a file to be mounted on
     if (u <= 0 || !bin || !slib || !sr_put((u64)u, "/bin/hello") ||
+        !sr_put(point, "/bin/pipe-probe") ||
         territory_setdot(self->territory, "/bin") != 0) exits("fixture");
     hidx_t dir = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, bin);
     hidx_t lib = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, slib);
@@ -304,8 +311,8 @@ static void sr_pathless(void *arg) {
     g_sr_leg[8] = sr_child();
     hidx_t f0 = (hidx_t)sr_call(SYS_OPEN, (u64)dir, (u64)u + 5, 5, 0, 0, 0);
     sr_again((u64)u, dir, f0, g_sr_again[0]);
-    g_sr_file_mount[0] = sr_call(SYS_MOUNT, (u64)u, 10, (u64)f0, MREPL, 0, 0);
-    g_sr_file_mount[1] = sr_call(SYS_UNMOUNT, (u64)u, 10, 0, 0, 0, 0);
+    g_sr_file_mount[0] = sr_call(SYS_MOUNT, point, 15, (u64)f0, MREPL, 0, 0);
+    g_sr_file_mount[1] = sr_call(SYS_UNMOUNT, point, 15, 0, 0, 0, 0);
     proc_confine(self);
     sr_all_paths(self, (u64)u, lib, g_sr_bare);
 
@@ -319,7 +326,7 @@ static void sr_pathless(void *arg) {
     // It may make that its root, and has names again, but no code.
     g_sr_leg[3] = sr_call(SYS_CHROOT, (u64)dir, 0, 0, 0, 0, 0);
     g_sr_leg[4] = sr_call(SYS_STAT, (u64)u + 4, 6, (u64)u + 512, 0, 0, 0);
-    g_sr_file_mount[2] = sr_call(SYS_MOUNT, (u64)u + 4, 6, (u64)f, MREPL, 0, 0);
+    g_sr_file_mount[2] = sr_call(SYS_MOUNT, point + 4, 11, (u64)f, MREPL, 0, 0);
     g_sr_leg[5] = sr_call(SYS_BURROW_MAP_FILE, (u64)f, 0, PAGE_SIZE, rx, 0, 0);
     struct sys_spawn_args a = { .name_va = (u64)u + 4, .name_len = 6 };
     g_sr_leg[6] = uaccess_copy_out((u64)u + 512, &a, sizeof(a)) != 0 ? -7777
@@ -361,6 +368,8 @@ void test_spawn_root_no_path_resolves(void) {
         TEST_EXPECT_EQ(g_sr_again[c][SR_AGAIN_W], (s64)-T_E_NOTDIR, "to write");
         TEST_EXPECT_EQ(g_sr_again[c][SR_AGAIN_PATH], (s64)-T_E_NOTDIR, "as a place");
         TEST_EXPECT_EQ(g_sr_again[c][SR_AGAIN_NEW], (s64)-T_E_NOTDIR, "and nothing is made there");
+        TEST_EXPECT_EQ(g_sr_again[c][SR_AGAIN_NEW_ROOT], (s64)-T_E_NOTDIR, "whatever the path");
+        TEST_EXPECT_EQ(g_sr_again[c][SR_AGAIN_DIR_ROOT], (s64)-T_E_ISDIR, "control: from a directory");
     }
     TEST_ASSERT(g_sr_file_mount[0] == 0 && g_sr_file_mount[1] == 0, "control: a plain one mounts a file");
     TEST_EXPECT_EQ(g_sr_file_mount[2], (s64)-T_E_ACCES, "a confined one gives a file no name");

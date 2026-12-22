@@ -530,6 +530,6 @@ hybrid split the orthodox 9P transport uses.
 
 `SYS_WEFT_MAP` maps the region for reading and writing whatever the file was opened for, and the
 graphical programs rely on it: libtapestry, SDL, Mesa and Lictor open the map file for reading. So
-the call asks nobody for the write right, except a confined Proc (`-T_E_ACCES`), to which a file is
-no more than its rights ([[dec-2026-12-22-b4-same-file-again]]). Witness, both ways:
+the call asks nobody for the write right. Of a confined Proc it asks for both rights (`-T_E_ACCES`),
+because to such a Proc a file is no more than its rights ([[dec-2026-12-22-b4-same-file-again]]). Witness, both ways:
 `9p_srvconn_transport.weft_map_of_a_confined`.

@@ -441,6 +441,10 @@ rule below closes it.
   its file type, and one whose type is a directory takes a directory's bound.
   A symlink has no mode to bound. `LINK` makes no new file and
   takes neither rule, like `RENAMEAT`.
+- **From a confined process, `LINK` needs the write right on its source** (`-EACCES`;
+  2026-12-23, BROWSER-IPC-DESIGN 10), and an `O_PATH` handle's does not count. POSIX does not ask for it, and nobody else is asked. But
+  such a process has a file only as far as its handle's rights go, and the new name would open
+  with the user's authority.
 - **Names are checked like the sync twins', on the copy the wire carries.**
   Each child name must be 1 to 255 bytes, hold no `/` or NUL, and not be `.`
   or `..` (`sys_copy_component`'s rule); a bad one answers `-EINVAL` before

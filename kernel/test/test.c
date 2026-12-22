@@ -4322,6 +4322,7 @@ struct test_case g_tests[] = {
     { "sys_pipe.dup_spoor_handle_acquires_ref",        test_sys_pipe_dup_spoor_handle_acquires_ref,        false, NULL },
     { "sys_pipe.full_table_publishes_nothing",         test_sys_pipe_full_table_publishes_nothing,         false, NULL },
     { "sys_pipe.ring_comes_out_of_the_pool",          test_sys_pipe_ring_comes_out_of_the_pool,          false, NULL },
+    { "sys_pipe.a_program_reads_the_errno",           test_sys_pipe_a_program_reads_the_errno,           false, NULL },
     { "userspace.pipe_probe_round_trip",               test_pipe_probe_round_trip,                         false, NULL },
     { "sys_attach_9p.rejection_paths",                 test_sys_attach_9p_rejection_paths,                 false, NULL },
     { "sys_attach_9p.names_root_by_its_pipe",          test_sys_attach_9p_names_root_by_its_pipe,          false, NULL },

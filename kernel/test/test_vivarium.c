@@ -6484,6 +6484,16 @@ void test_vivarium_ioctl_cons_identity_and_gate(void) {
     TEST_EXPECT_EQ(r_get, -(s64)T_E_FAULT,
                    "TIOCGWINSZ ungated: reaches copy_out (EFAULT), not EPERM");
 
+    // The owner itself gets past the gate, to the unmapped argp; confined, it does not.
+    struct Proc *was = proc_test_console_owner();
+    proc_set_console_owner(p);
+    s64 r_own = viv_ioctl_for_test(p, (u64)fd, VIV_TCSETS, user_ok);
+    proc_confine(p);
+    s64 r_conf = viv_ioctl_for_test(p, (u64)fd, VIV_TCSETS, user_ok);
+    proc_set_console_owner(was);
+    TEST_EXPECT_EQ(r_own, -(s64)T_E_FAULT, "control: TCSETS from the owner reaches copy_in");
+    TEST_EXPECT_EQ(r_conf, -(s64)T_E_PERM, "a confined Proc controls no terminal");
+
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
 }

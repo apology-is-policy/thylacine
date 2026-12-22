@@ -5215,6 +5215,10 @@ s64 sys_open_create_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
                                      perm_raw, NULL);
 }
 
+static s64 sys_open_create_from(struct Proc *p, struct Spoor *start, u64 start_fd_raw,
+                                const char *kpath, u64 klen, u64 omode_raw, u64 perm_raw,
+                                const struct sys_open_finish *how);
+
 static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
                                      const char *kpath, u64 klen,
                                      u64 omode_raw, u64 perm_raw,
@@ -5227,6 +5231,31 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
     // only (spoor_create_install re-refuses the /srv-registry parent too;
     // this is the cheap loud reject before any resolution).
     if (perm_raw & SYS_WALK_CREATE_DMSRV_BITS)          return -T_E_INVAL;
+
+    // Resolve the navigation base exactly as SYS_OPEN's core does (FROM_ROOT
+    // -> pivoted-root ref under ns_lock; else a KOBJ_SPOOR RIGHT_READ base --
+    // see open_create_try_create's envelope note for why READ is the gate).
+    // It comes before the path is looked at: a base that is no directory is
+    // ENOTDIR whatever the path says.
+    struct Spoor *start;
+    if (start_fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
+        if (!p->territory)                          return -T_E_INVAL;
+        start = territory_root_ref(p->territory);
+        if (!start)                                 return -T_E_NOENT;
+    } else {
+        start = sys_lookup_spoor(p, sys_hidx_arg(start_fd_raw), RIGHT_READ);
+        if (!start)                                 return -T_E_BADF;
+        if (!(start->qid.type & QTDIR)) { spoor_clunk(start); return -T_E_NOTDIR; }
+    }
+    s64 rc = sys_open_create_from(p, start, start_fd_raw, kpath, klen, omode_raw, perm_raw, how);
+    spoor_clunk(start);
+    return rc;
+}
+
+// The rest, from a base the caller holds.
+static s64 sys_open_create_from(struct Proc *p, struct Spoor *start, u64 start_fd_raw,
+                                const char *kpath, u64 klen, u64 omode_raw, u64 perm_raw,
+                                const struct sys_open_finish *how) {
     u32  perm  = (u32)perm_raw;
     bool excl  = (omode_raw & SYS_WALK_OPEN_OEXCL) != 0;
     bool isdir = (perm & SYS_WALK_CREATE_DMDIR) != 0;
@@ -5265,39 +5294,23 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
     for (u64 i = 0; i < leaf_len; i++) leaf_scratch[i] = leaf[i];
     leaf_scratch[leaf_len] = '\0';
 
-    // Resolve the navigation base exactly as SYS_OPEN's core does (FROM_ROOT
-    // -> pivoted-root ref under ns_lock; else a KOBJ_SPOOR RIGHT_READ base —
-    // see open_create_try_create's envelope note for why READ is the gate).
-    struct Spoor *start;
-    if (start_fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
-        if (!p->territory)                          return -T_E_INVAL;
-        start = territory_root_ref(p->territory);
-        if (!start)                                 return -T_E_NOENT;
-    } else {
-        start = sys_lookup_spoor(p, sys_hidx_arg(start_fd_raw), RIGHT_READ);
-        if (!start)                                 return -T_E_BADF;
-        if (!(start->qid.type & QTDIR)) { spoor_clunk(start); return -T_E_NOTDIR; }
-    }
-
-    s64 rc;
     if (excl || isdir) {
         // Exclusive create (and mkdir, which IS the exclusive arm with
         // DMDIR): ONE create attempt, atomic at the server. EEXIST is the
         // honest answer — the lockfile primitive. OTRUNC is meaningless on a
         // fresh object and OEXCL is not a Plan 9 dev bit; both stripped.
-        rc = open_create_try_create(p, start, rpath, leaf_start,
-                                    leaf_scratch, leaf_len,
-                                    omode_raw & ~(u64)(SYS_WALK_OPEN_OEXCL |
-                                                       SYS_WALK_OPEN_OTRUNC),
-                                    perm, how);
-        spoor_clunk(start);
-        return rc;
+        return open_create_try_create(p, start, rpath, leaf_start,
+                                      leaf_scratch, leaf_len,
+                                      omode_raw & ~(u64)(SYS_WALK_OPEN_OEXCL |
+                                                         SYS_WALK_OPEN_OTRUNC),
+                                      perm, how);
     }
 
     // Plain create: open-first (the common existing-file case pays one RPC;
     // OTRUNC applies on THIS leg), create on NOENT, retry the open when the
     // create loses an exists-race. Bounded at 2 rounds, then the last real
     // error — the Plan 9 namec(Acreate) / Linux v9fs idiom.
+    s64 rc;
     for (int attempt = 0; ; attempt++) {
         rc = sys_open_kpath_how(p, start_fd_raw, rpath, rlen,
                                 omode_raw & ~(u64)SYS_WALK_OPEN_OEXCL, how);
@@ -5314,7 +5327,6 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
         // O_CREAT never answers EEXIST, so the answer is the open's.
         if (attempt >= 1) { rc = -(s64)T_E_NOENT; break; }
     }
-    spoor_clunk(start);
     return rc;
 }
 
@@ -9066,10 +9078,11 @@ s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
     struct dev9p_priv *priv = dev9p_priv_of(spoor);
     if (!priv) { handle_put(&dh); return -1; }   // not a dev9p file
 
-    // The mapping can be written whatever the file was opened for, and the clients of the
+    // The mapping is read and written whatever the file was opened for, and the clients of the
     // compositor and the GPU open it for reading. To a confined Proc a file is no more
     // than its rights (docs/BROWSER-IPC-DESIGN.md section 10).
-    if (proc_confined(p) && !(dh.rights & RIGHT_WRITE)) { handle_put(&dh); return -T_E_ACCES; }
+    const rights_t both = RIGHT_READ | RIGHT_WRITE;
+    if (proc_confined(p) && (dh.rights & both) != both) { handle_put(&dh); return -T_E_ACCES; }
 
     // Idempotent fast path: already mapped -> return the cached VA (no Tweft).
     struct weft_binding *existing = __atomic_load_n(&priv->weft, __ATOMIC_ACQUIRE);
@@ -15484,7 +15497,10 @@ static s64 viv_ioctl_cons(struct Proc *p, enum viv_ioctl_op op, u64 argp) {
         // proc, and every proc after a SAK (owner=NULL), is refused -- so a
         // lingering phenotype cannot flip ECHO on during corvus's trusted
         // passphrase prompt. Checked BEFORE any argp access (early, cheap reject).
-        if (!proc_console_owner_in_session(p))               return -(s64)T_E_PERM;
+        // A confined Proc is in its parent's session, and controls no terminal
+        // (BROWSER-IPC-DESIGN 10.2).
+        if (!proc_console_owner_in_session(p) || proc_confined(p))
+            return -(s64)T_E_PERM;
         struct viv_linux_termios tio;
         if (!sys_validate_user_buf(argp, sizeof(tio)))       return -(s64)T_E_FAULT;
         if (uaccess_copy_in(&tio, argp, sizeof(tio)) != 0)   return -(s64)T_E_FAULT;
@@ -18505,13 +18521,12 @@ static void syscall_native_switch(struct exception_context *ctx) {
         return;
 
     case SYS_PIPE: {
-        // sys_pipe_handler writes the read-end fd to *out_rd and the
-        // write-end fd to *out_wr on success. On error, returns -1 and
-        // both Spoors are clunked; ctx->regs[1] is unmodified.
+        // The read end in x0 and the write end in x1; on failure x0 is the errno
+        // and x1 is unmodified.
         u64 rd_fd = 0, wr_fd = 0;
         s64 rc = sys_pipe_handler(&rd_fd, &wr_fd);
         if (rc < 0) {
-            ctx->regs[0] = (u64)(s64)-1;
+            ctx->regs[0] = (u64)rc;
         } else {
             ctx->regs[0] = rd_fd;
             ctx->regs[1] = wr_fd;

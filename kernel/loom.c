@@ -153,8 +153,8 @@ _Static_assert(__builtin_offsetof(struct loom_async_op, rpc) == 0,
                "container by casting the struct p9_rpc * the engine hands it");
 
 // =============================================================================
-// One LINK/DRAIN chain entry (Loom-5b; specs/loom_order.tla). Heap-allocated per
-// ordering-relevant SQE; owned by the Loom (linked into l->chain). Layered ON TOP
+// One LINK/DRAIN chain entry (Loom-5b; specs/loom_order.tla), one per ordering-
+// relevant SQE, out of the ring's own block (chain_pool). Layered ON TOP
 // of the audited loom_async_op lifecycle -- NOT unified with it: an ordering-
 // relevant op is HELD here until its admission gates open, THEN dispatched via
 // loom_submit_one (which, for an async op, creates a loom_async_op carrying a
@@ -172,6 +172,7 @@ _Static_assert(__builtin_offsetof(struct loom_async_op, rpc) == 0,
 enum loom_chain_state {
     LOOM_CHAIN_HELD = 0,    // submitted; ordering gates not yet open
     LOOM_CHAIN_INFLIGHT,    // dispatched (async reply pending) / the dispatch claim
+    LOOM_CHAIN_CANCELLING,  // the cancel's claim until its CQE is posted; HELD again if there is no room
     LOOM_CHAIN_DONE_OK,     // completed ok; its CQE posted
     LOOM_CHAIN_DONE_FAIL,   // completed with -errno; its CQE posted
     LOOM_CHAIN_CANCELLED,   // a linked predecessor failed; one -ECANCELED CQE posted
@@ -2433,7 +2434,10 @@ static bool loom_op_creates(u8 opcode) {
 // an SQPOLL ring already, because its kthread must never block on a wire RPC (a
 // hung server would keep it from its stop flag and loom_free's join would hang
 // the owner's exit). `dir2` is RENAMEAT's newdir; LINK's second handle is its
-// SOURCE, which POSIX link does not ask to be writable, so it is not checked.
+// SOURCE, which POSIX link does not ask to be writable, so it is not checked, but for a
+// confined Proc: the new name would open with the user's authority, and to it a file is
+// no more than its handle's rights (`rights2`; BROWSER-IPC-DESIGN 10). The write right of
+// an O_PATH handle is hollow: it never wrote the file.
 // For the create ops, *gid_out is the resolved group: SQE gid 0 (GID_INVALID) is
 // the parent directory's group (IDENTITY-DESIGN 3.5 F-5), as the sync create
 // sends, read from the parent's stat (taken for it where the Dev enforces no rwx
@@ -2451,10 +2455,13 @@ static bool loom_op_creates(u8 opcode) {
 // and bounded by the parent where the Dev enforces rwx.
 static s32 loom_dir_mutation_gate(const struct Loom *l, const struct loom_sqe *sqe,
                                   struct p9_client *cl,
-                                  struct Spoor *dir, struct Spoor *dir2,
+                                  struct Spoor *dir, struct Spoor *dir2, rights_t rights2,
                                   u32 *gid_out, bool *gid_set, u32 *mode_out) {
     const struct Proc *who = loom_ident_live(l);
     if (!who)                                        return -(s32)T_E_ACCES;
+    if (sqe->opcode == LOOM_OP_LINK && proc_confined(who) &&
+        (!(rights2 & RIGHT_WRITE) || (dir2->flag & CWALKONLY)))
+        return -(s32)T_E_ACCES;
     bool creates = loom_op_creates(sqe->opcode);
     if (creates && !dev9p_create_admits(dir, __atomic_load_n(&who->principal_id,
                                                              __ATOMIC_ACQUIRE)))
@@ -2699,7 +2706,7 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
         if (!op)                                        { err = -(s32)T_E_NOMEM;     goto fail; }
         loom_bufcopy(op->names, buf_kva, nlen);
         if (!loom_names_ok(sqe, op->names, count))      { err = -(s32)T_E_INVAL;     goto fail; }
-        err = loom_dir_mutation_gate(l, sqe, cl, sp, sp2, &cgid, &cgid_set, &cmode);
+        err = loom_dir_mutation_gate(l, sqe, cl, sp, sp2, rt2, &cgid, &cgid_set, &cmode);
         if (err != 0) goto fail;
     }
     // Weft-6c fast-path (NET-THROUGHPUT 6; I-37): a READ/WRITE whose pinned /net
@@ -2800,6 +2807,7 @@ fail:
 static void loom_submit_one(struct Loom *l, const struct loom_sqe *sqe,
                             struct loom_chain_op *chain) {
     u64 ud = sqe->user_data;
+    s32 why;
 
     // Accept the multishot + ordering flags; LINK/DRAIN are consumed by the chain
     // scheduler (loom_drain_sq routes them) and IGNORED here. Reject CQE_SKIP
@@ -2958,11 +2966,9 @@ static void loom_submit_one(struct Loom *l, const struct loom_sqe *sqe,
         // direct-descriptor analog) + its own audit: a documented post-6b seam
         // (LOOM.md, task #916). WIRE_PASSTHROUGH stays reserved (LOOM.md 7). All
         // post -ENOSYS; out-of-range opcodes are -EINVAL.
-        loom_chain_done(l, chain, false);
-        if (sqe->opcode < LOOM_OP_COUNT)
-            loom_complete_inline(l, ud, -(s32)T_E_NOSYS);
-        else
-            loom_complete_inline(l, ud, -(s32)T_E_INVAL);
+        why = sqe->opcode < LOOM_OP_COUNT ? -(s32)T_E_NOSYS : -(s32)T_E_INVAL;
+        loom_chain_done(l, chain, false);   // `sqe` is the entry's own: gone with it
+        loom_complete_inline(l, ud, why);
         return;
     }
 }
@@ -3154,7 +3160,8 @@ static bool loom_chain_drain_admits(struct Loom *l, const struct loom_chain_op *
     return true;
 }
 
-// Reclaim terminal chain entries. SAFE only when NO entry is HELD: a HELD entry
+// Reclaim terminal chain entries. SAFE only when NO entry is HELD (or CANCELLING, which may be
+// HELD again): a HELD entry
 // may still read a predecessor's terminal result (the link gate admits on DONE_OK
 // / cancels on DONE_FAIL; the drain gate counts prior-done), so reclaiming a
 // terminal predecessor under a live HELD successor would lose the dependency.
@@ -3168,7 +3175,7 @@ static void loom_reclaim_chain(struct Loom *l) {
     spin_lock(&l->lock);
     bool any_held = false;
     for (struct loom_chain_op *e = l->chain; e; e = e->chain_next) {
-        if (e->state == LOOM_CHAIN_HELD) { any_held = true; break; }
+        if (e->state == LOOM_CHAIN_HELD || e->state == LOOM_CHAIN_CANCELLING) { any_held = true; break; }
     }
     if (!any_held) {
         struct loom_chain_op **pp = &l->chain;
@@ -3240,7 +3247,7 @@ static void loom_admit_chain(struct Loom *l) {
             if (prev && prev->link &&
                 (prev->state == LOOM_CHAIN_DONE_FAIL ||
                  prev->state == LOOM_CHAIN_CANCELLED)) {
-                e->state  = LOOM_CHAIN_CANCELLED;
+                e->state  = LOOM_CHAIN_CANCELLING;
                 to_cancel = e;
                 cancel_ud = e->sqe.user_data;
                 break;
@@ -3262,19 +3269,15 @@ static void loom_admit_chain(struct Loom *l) {
 
         if (to_cancel) {
             int pr = loom_post_cqe(l, cancel_ud, -(s32)T_E_CANCELED, 0);
+            // No room after all: userspace moved cq_head back since the check above. Do
+            // NOT drop the -ECANCELED: the victim is HELD again, so a later admit pass
+            // re-cancels + retries the post once a slot is reaped (EveryDoneOpPosted --
+            // a cancel is never lost, only deferred). audit F2 (cancel leg).
+            spin_lock(&l->lock);
+            to_cancel->state = pr == 0 ? LOOM_CHAIN_CANCELLED : LOOM_CHAIN_HELD;
+            spin_unlock(&l->lock);
             loom_admitted(l);
-            if (pr != 0) {
-                // The CQ filled between the top-of-loop room check and this post
-                // (a concurrent driver consumed the reserved slot -- the inherited
-                // Loom-3 over-admit window). Do NOT drop the -ECANCELED: revert the
-                // victim to HELD so a later admit pass re-cancels + retries the post
-                // once userspace reaps a slot (EveryDoneOpPosted -- a cancel is
-                // never lost, only deferred). audit F2 (cancel leg).
-                spin_lock(&l->lock);
-                to_cancel->state = LOOM_CHAIN_HELD;
-                spin_unlock(&l->lock);
-                break;
-            }
+            if (pr != 0) break;
             continue;
         }
         if (to_dispatch) {

@@ -2363,6 +2363,8 @@ void test_9p_srvconn_transport_weft_map_of_a_confined(void) {
     WC_MAPS(wc_map_as(true, WC_NO_SEAT, RIGHT_READ, false), "opened for reading, to a plain Proc");
     WC_REFUSED_WITH(wc_map_as(true, WC_NO_SEAT, RIGHT_READ, true), -T_E_ACCES,
                     "opened for reading, to a confined one");
+    WC_REFUSED_WITH(wc_map_as(true, WC_NO_SEAT, RIGHT_WRITE, true), -T_E_ACCES,
+                    "opened for writing, to a confined one");
     WC_MAPS(wc_map_as(true, WC_NO_SEAT, RIGHT_READ | RIGHT_WRITE, true),
             "opened for both, to a confined one");
 }

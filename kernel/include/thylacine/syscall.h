@@ -2305,7 +2305,8 @@ enum {
     //   bounded retry loop. This syscall is that composition, kernel-side.
     //
     //   x0 = start_fd  (hidx_t KOBJ_SPOOR with RIGHT_READ -- a NAVIGATION
-    //                   base, exactly SYS_OPEN's gate; the write-side gate is
+    //                   base, exactly SYS_OPEN's gate, a directory or
+    //                   -T_E_NOTDIR whatever the path; the write-side gate is
     //                   the A-2d W|X check on the RESOLVED parent directory,
     //                   identical to the two-step SYS_OPEN(OPATH) +
     //                   SYS_WALK_CREATE envelope -- OR the FROM_ROOT sentinel

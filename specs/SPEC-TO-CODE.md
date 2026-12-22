@@ -1634,7 +1634,7 @@ Liveness: TLC-clean (`EverySubmittedPosts`) — 1505 states.
 | Spec action | Source location (Loom-5 impl, #909) | Notes |
 |---|---|---|
 | `Submit` / `Start` | `kernel/loom.c::loom_submit_one` (the `LOOM_SQE_LINK` / `LOOM_SQE_DRAIN` flags) + the admission gate | a linked successor is held until its predecessor's terminal CQE; a drain barrier until all prior terminal (`LinkOrdered` / `DrainOrdered`). |
-| `Complete` / `CancelVictim` | `kernel/loom.c::loom_async_complete` (on a link member's terminal CQE: dispatch the next link, or cancel the chain) | a non-ok link member cancels its successors, each posting one -ECANCELED CQE (`EveryDoneOpPosted` / `NoOrphanCancel`); no successor strands (`EverySubmittedPosts`). |
+| `Complete` / `CancelVictim` | `kernel/loom.c::loom_async_complete` (on a link member's terminal CQE: dispatch the next link, or cancel the chain) | a non-ok link member cancels its successors, each posting one -ECANCELED CQE (`EveryDoneOpPosted` / `NoOrphanCancel`); no successor strands (`EverySubmittedPosts`). The code cancels in two steps: `LOOM_CHAIN_CANCELLING` from the claim until the CQE is posted, and HELD again when the ring had no room after all. No entry goes back to the ring while one is in that state, so the failed predecessor is still there for the next try. |
 | the four `BUGGY_*` flags | (none — disciplines the impl upholds) | link-ordering; drain-ordering; a-cancelled-op-still-posts-a-CQE; the-cancel-actually-fires (no strand). |
 
 cfgs run with `-deadlock`; each module's `Done` self-loop keeps the

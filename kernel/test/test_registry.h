@@ -2599,6 +2599,7 @@ void test_sys_prw_rights_and_walkonly(void);
 void test_sys_pipe_dup_spoor_handle_acquires_ref(void);
 void test_sys_pipe_full_table_publishes_nothing(void);
 void test_sys_pipe_ring_comes_out_of_the_pool(void);
+void test_sys_pipe_a_program_reads_the_errno(void);
 void test_pipe_probe_round_trip(void);
 void test_sys_attach_9p_rejection_paths(void);
 void test_sys_attach_9p_names_root_by_its_pipe(void);

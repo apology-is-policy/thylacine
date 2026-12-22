@@ -16,11 +16,13 @@
 //      (handle_acquire_obj → spoor_ref) wired at P5-fd-pipe.
 //   6. t_close(dup_fd) — releases the second handle. The Spoor
 //      stays alive (rd still holds a ref).
-//   7. t_close(rd); t_close(wr) — releases both endpoints. The
+//   7. Fill the handle table: t_pipe is -EMFILE, and works again with
+//      two numbers free.
+//   8. t_close(rd); t_close(wr) — releases both endpoints. The
 //      Spoors + ring buffer are freed.
-//   8. t_putstr("pipe-probe: PASS\n") — boot-log success marker
+//   9. t_putstr("pipe-probe: PASS\n") — boot-log success marker
 //      that tools/test.sh can grep for.
-//   9. t_exits(0).
+//  10. t_exits(0).
 //
 // On any failure: t_putstr a diagnostic + t_exits(1).
 
@@ -88,6 +90,30 @@ int main(void) {
         t_putstr("pipe-probe: t_close(rd_dup) failed\n");
         return 1;
     }
+
+    // A full table is EMFILE, with one number left too; with two there is a pipe.
+    enum { MOST = 1024, FULL = -24 };
+    static long held[MOST];
+    long n = 0, last = 0, rd2 = -1, wr2 = -1;
+    while (n < MOST && (last = t_dup(rd, T_RIGHT_READ)) >= 0) held[n++] = last;
+    if (n < 2 || last != FULL) {
+        t_putstr("pipe-probe: the table did not fill\n");
+        return 1;
+    }
+    long none = t_pipe(&rd2, &wr2);
+    t_close(held[--n]);
+    long one = t_pipe(&rd2, &wr2);
+    if (none != FULL || one != FULL || rd2 != -1 || wr2 != -1) {
+        t_putstr("pipe-probe: a full table is not EMFILE\n");
+        return 1;
+    }
+    t_close(held[--n]);
+    if (t_pipe(&rd2, &wr2) != 0 || t_close(rd2) != 0 || t_close(wr2) != 0) {
+        t_putstr("pipe-probe: no pipe with two numbers free\n");
+        return 1;
+    }
+    while (n > 0) t_close(held[--n]);
+
     if (t_close(rd) != 0) {
         t_putstr("pipe-probe: t_close(rd) failed\n");
         return 1;

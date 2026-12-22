@@ -552,9 +552,10 @@ every system call (audit rounds 1 to 3 each found something missing):
 - **The files it was given**, as far as their rights go. To change a file's mode, group or
   times it needs the write right here, though a process with a root does not: that one could
   open the file by its name anyway, and this one cannot. It cannot get the same file again with
-  more rights: only a directory can be the starting point of an open (vote 21), it cannot mount a file
-  (a mounted file has a name), and `SYS_WEFT_MAP`, whose mapping can be written, asks for the write
-  right here. Two kinds of handle give more than they seem to. A **directory** can become its
+  more rights: only a directory can be the starting point of an open (vote 21), and it cannot give the
+  file a name to open it by, neither by mounting it nor by a hard link in a directory it has (a Loom
+  `LINK` asks for the write right on the file here, and not that of an `O_PATH` handle). `SYS_WEFT_MAP`, whose mapping can be read and
+  written, asks for both rights here. Two kinds of handle give more than they seem to. A **directory** can become its
   root (`SYS_CHROOT` asks only for the read right), and then it creates, renames and removes
   there with the user's full authority: a directory given to such a child is that directory given
   whole. And a handle opened with **`O_PATH`** always has the write right, so the child can change that
@@ -644,7 +645,7 @@ direction could not.
 | It cannot start child processes: `rfork` answers `EACCES`. `SYS_SPAWN_FULL_ARGV` looks its program up first, so that is `ENOENT`, and `EACCES` once the child has made a directory it holds its root. The older spawn calls answer -1, as they do to everything | It could make copies of itself, each with a budget of its own, and signal them; ending it would not end them |
 | It cannot print with `SYS_PUTS`, which answers `EACCES` | That call needs no handle and writes on the system console, which can be the user's terminal: escape sequences, or a false password prompt. The program that started the decoder checks its messages for that very reason |
 | It cannot start a session with a file server: `SYS_ATTACH_9P` and `SYS_ATTACH_9P_SRV` answer `EACCES` | It could be that server itself, over two pipes. The kernel keeps what it has read from a server, up to 128 MiB for a session, for everybody who uses it, so no budget counts that; and the server decides which files may be kept |
-| It cannot control a terminal: `SYS_TTY_ACQUIRE`, `SYS_TTY_SET_FG` and `SYS_TTY_CONT` answer `EACCES` | It is in its parent's session, and gets the parent's terminal when nothing else is said. It could take the foreground from the shell, and set stopped jobs going |
+| It cannot control a terminal: `SYS_TTY_ACQUIRE`, `SYS_TTY_SET_FG` and `SYS_TTY_CONT` answer `EACCES`, and a Linux program's `TCSETS` answers `EPERM` | It is in its parent's session, and gets the parent's terminal when nothing else is said. It could take the foreground from the shell, and set stopped jobs going |
 | It is killed when its parent ends, by the rule that already ends a held child (`docs/DEBUG-FS-DESIGN.md`, "The orphan rule") | A decoder that a picture took over would stay, connected to nothing, with its memory and its share of the processor |
 
 **Ended, it goes at once.** When a process exits, the kernel closes its files, and that can wait

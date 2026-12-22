@@ -50,6 +50,8 @@
 //                   a floor past the table or negative is EINVAL, but a
 //                   closed fd is EBADF whatever the floor; dup2 and dup3 land
 //                   on their target.
+//   pipe-full     : pipe in a full table is EMFILE and touches nothing, and
+//                   works with two numbers free.
 //   getfl         : F_GETFL reports exactly the access mode, O_APPEND and
 //                   O_NONBLOCK; restating O_APPEND in F_SETFL is accepted,
 //                   flipping it is EINVAL.
@@ -388,6 +390,26 @@ static int leg_dupfd(void) {
     return 0;
 }
 
+static int leg_pipe_full(void) {
+    static int held[1024];
+    int n = 0, p[2] = { -1, -1 };
+    int fd = open(PROBE, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return fail("pipe-full open");
+    while (n < 1024 && (held[n] = dup(fd)) >= 0) n++;
+    int full = n >= 2 && errno == EMFILE;
+    errno = 0;
+    int said = refused(pipe(p), EMFILE) && p[0] == -1 && p[1] == -1;
+    for (int k = 0; k < 2 && n > 0; k++) close(held[--n]);
+    int again = pipe(p) == 0;
+    if (again) { close(p[0]); close(p[1]); }
+    while (n > 0) close(held[--n]);
+    close(fd);
+    if (!full) return fail("pipe-full: the table did not fill with EMFILE");
+    if (!said) return fail("pipe in a full table not EMFILE");
+    if (!again) return fail("pipe with two numbers free");
+    return 0;
+}
+
 static int leg_getfl(void) {
     int w = open(PROBE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     int r = open(PROBE, O_RDONLY);
@@ -568,6 +590,7 @@ int main(void) {
         { "iov-errnos", leg_iov_errnos }, { "v2", leg_v2 },
         { "sock-seek", leg_sock_seek },   { "sock-fstat", leg_sock_fstat },
         { "dup", leg_dup },               { "dupfd", leg_dupfd },
+        { "pipe-full", leg_pipe_full },
         { "getfl", leg_getfl },           { "setfl", leg_setfl },
         { "cloexec", leg_cloexec },       { "fdopendir", leg_fdopendir },
         { "umask", leg_umask },         { "fstat-ebadf", leg_fstat_ebadf },

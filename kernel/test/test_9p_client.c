@@ -3109,6 +3109,12 @@ static void loom_install_test_handle(struct Loom *l, u32 idx, struct Spoor *sp,
     spin_unlock(&l->lock);
 }
 
+static void loom_set_test_rights(struct Loom *l, u32 idx, rights_t rights) {
+    spin_lock(&l->lock);
+    l->reg[idx].rights = rights;
+    spin_unlock(&l->lock);
+}
+
 // Stage a mutation SQE: the full field set incl. the reserved-tail scalars +
 // name sub-lengths (_resv1[1]/_resv1[2]) + the second-handle index (_resv1[3]).
 static void cl_stage_mut(struct Loom *l, u32 slot, u8 opcode, u32 handle_idx,
@@ -3769,6 +3775,19 @@ void test_9p_client_loom_dirmut_dac(void) {
     g_loom_ga_fail = true;
     DM_UNLINKAT(l, -(s32)T_E_IO, "parent stat refused -> -EIO, nothing on the wire");
     g_loom_ga_fail = false;
+
+    // (9) A file held for reading gets a second name from a plain Proc, and none from a
+    // confined one, which would open it for writing by that name.
+    loom_set_test_rights(l, 1, RIGHT_READ);
+    DM_LINK(l, 0, "LINK of a file held for reading -> reaches the wire");
+    proc_confine(who);
+    DM_LINK(l, -(s32)T_E_ACCES, "the same from a confined Proc -> -EACCES");
+    DM_MKDIR(l, 0, "whose other ops go on");
+    loom_set_test_rights(l, 1, RIGHT_READ | RIGHT_WRITE);
+    DM_LINK(l, 0, "and with the write right it links");
+    sub->flag |= CWALKONLY;
+    DM_LINK(l, -(s32)T_E_ACCES, "but not by the write right of an O_PATH handle");
+    sub->flag &= ~CWALKONLY;
 
     TEST_EXPECT_EQ((u64)l->async_inflight, (u64)0, "every op reaped");
     burrow_unref(b);
