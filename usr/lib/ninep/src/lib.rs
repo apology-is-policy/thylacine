@@ -1486,16 +1486,47 @@ mod tests {
         assert_eq!(data_ask(P9_DATA_ASK), Some(plain));
         assert_eq!(
             data_ask(P9_DATA_ASK | P9_DATA_NOWAIT),
-            Some(DataAsk { nowait: true, ..plain })
+            Some(DataAsk {
+                nowait: true,
+                ..plain
+            })
         );
         assert_eq!(
             data_ask(P9_DATA_ADDR | P9_DATA_PEEK | P9_DATA_NOWAIT),
-            Some(DataAsk { addr: true, peek: true, nowait: true })
+            Some(DataAsk {
+                addr: true,
+                peek: true,
+                nowait: true
+            })
         );
-        assert_eq!(data_ask(P9_DATA_ADDR), Some(DataAsk { addr: true, ..plain }));
-        assert_eq!(data_ask(P9_DATA_PEEK), Some(DataAsk { peek: true, ..plain }));
-        assert_eq!(data_ask(P9_DATA_NOWAIT), Some(DataAsk { nowait: true, ..plain }));
-        for bad in [P9_DATA_ADDR | 1, P9_DATA_ASK | 1, P9_DATA_READY, P9_DATA_READY | P9_DATA_ADDR, 1 << 63] {
+        assert_eq!(
+            data_ask(P9_DATA_ADDR),
+            Some(DataAsk {
+                addr: true,
+                ..plain
+            })
+        );
+        assert_eq!(
+            data_ask(P9_DATA_PEEK),
+            Some(DataAsk {
+                peek: true,
+                ..plain
+            })
+        );
+        assert_eq!(
+            data_ask(P9_DATA_NOWAIT),
+            Some(DataAsk {
+                nowait: true,
+                ..plain
+            })
+        );
+        for bad in [
+            P9_DATA_ADDR | 1,
+            P9_DATA_ASK | 1,
+            P9_DATA_READY,
+            P9_DATA_READY | P9_DATA_ADDR,
+            1 << 63,
+        ] {
             assert_eq!(data_ask(bad), None, "{bad:#x}");
         }
     }
