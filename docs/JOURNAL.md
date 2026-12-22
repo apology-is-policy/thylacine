@@ -23,6 +23,34 @@ needed the operator.
 
 ---
 
+## 2026-12-22 -- the room another writer took (main, Stratum)
+
+- **Landed**: nothing on Stratum's main. (fb) WIP 19 6929fa42: the fix of (fh), an older bug.
+  Whole Mac suite 3452 of 3474; the 22 reds are the known ones (Linux or ctest only).
+- **What caught it**: one red in one job, the plain gcc one, of the (fb) sanitizer run
+  50979082035: `per_inode_rename_overwrite_cross_parent_disjoint` answered ENOSPC once.
+  200 repeats on the Mac, four at once, were all green, which is where "flaky" would
+  have ended it. With 24 at once: 591 of 600 red, and 144 of 144 on main.
+- **The bug**: an op the metadata epoch has no room for commits, which starts an empty
+  epoch, and asks again. It let the lock go in between. Kept off its CPU there, it
+  finds the new epoch filled by the writer beside it, and answers that a nearly empty
+  pool is full. Its trace is two lines: "refuse epoch 4 ... after rc -28 at 4".
+- **The fix**: it asks again under the lock it committed under, and keeps that lock as
+  its span: 0 of 600. The same shape stood in three more places (a cold migrate, a
+  create that clears a reused inode number, a data write refused beside another's
+  reclaim), each fixed with it. `specs/admit_room.tla`: 27,642 states, five mutants.
+- **Wrong turns**: the first tests were green for no reason. The writer meant to take
+  the room made its files in the directory whose pin the refused op held, so it could
+  not have run with or without the fix; a slow test gave it away. Two planted faults
+  were "red" only because the test failed on its own. A mutant without the lock's gate
+  for writers did not fail: liveness does not rest on it, and it went.
+- **(fb) review round 3** (0 P0, 0 P1, 1 P2, 3 P3): `close()` in our kernel sends its
+  Tclunk and does not wait, so a write right after it can be refused while that close
+  is still giving the room back: 16 of 20 through the daemon's pool. The comment that
+  excused it ("that close has not answered") was about another client than ours. Not
+  fixed yet.
+- **Decisions of the operator**: none asked for.
+
 ## 2026-12-22 -- three sweeps at once (main, Stratum)
 
 - **Landed**: nothing on Stratum's main. (fb) WIP 18 70c4e323, (fa) WIP 9 b4c85b4c.
