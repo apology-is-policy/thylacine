@@ -18,7 +18,7 @@ abis: []
 design:
   - docs/NET-DESIGN.md sections 13, 17
 created: 2026-08-04
-updated: 2026-09-17
+updated: 2026-12-23
 ---
 ## Purpose
 
@@ -42,6 +42,9 @@ durable in both directions.
 
 ## Contract
 
+- **`can_send() -> bool`** (the PCI driver). Whether the transmit ring has room for one
+  more, after a reclaim attempt. A caller that holds its frames asks this first, and
+  none is lost to a full ring; netd's `transmit()` does.
 - **`send(frame) -> bool`.** False for an empty frame, one over the maximum,
   or a ring still full after a reclaim attempt. A false is back-pressure, not
   an error: the caller retries after the device makes progress. The frame is
@@ -202,8 +205,8 @@ lies persistently starves its own receive path — safe, deliberate, and
 recorded in the code as the closure of an earlier audit finding.
 
 **Back-pressure is not an error path.** A full transmit ring self-drains once
-and then returns false; the frame is dropped and the caller retries. The
-stack above treats that as normal because it retransmits.
+and then returns false; the frame is dropped and the caller retries. netd asks
+`can_send` before it makes one, so its own frames wait in their sockets instead.
 
 ## Performance
 

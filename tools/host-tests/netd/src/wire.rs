@@ -4,6 +4,7 @@ use super::*;
 use crate::{cable, NicDevice};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 
 pub type R<T> = Result<T, u32>;
@@ -14,8 +15,9 @@ const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 pub struct Box9 {
     pub net: Net,
     pub nic: NicDevice,
-    conn: Conn,
-    _server_end: UnixStream,
+    pub clients: Clients,
+    /// netd's end of this program's connection.
+    own: i64,
     end: UnixStream,
     input: Vec<u8>,
     answers: HashMap<u16, Vec<u8>>,
@@ -37,16 +39,13 @@ pub fn machine(ip: [u8; 4], mut nic: NicDevice, base: Instant) -> Box9 {
     let mut net = Net::new(iface, SocketSet::new(Vec::new()), base, ifc, None);
     net.enable_loopback();
     net.ifc_set_static(ip, 24, None);
-    let (server_end, end) = UnixStream::pair().unwrap();
-    end.set_nonblocking(true).unwrap();
-    use std::os::fd::AsRawFd;
-    server_end.set_nonblocking(true).unwrap();
-    roomy(server_end.as_raw_fd());
+    let mut clients = Clients::new(-1);
+    let (own, end) = connect(&mut clients);
     let mut m = Box9 {
         net,
         nic,
-        conn: Conn::new(server_end.as_raw_fd() as i64),
-        _server_end: server_end,
+        clients,
+        own,
         end,
         input: Vec::new(),
         answers: HashMap::new(),
@@ -67,8 +66,19 @@ pub fn machine(ip: [u8; 4], mut nic: NicDevice, base: Instant) -> Box9 {
     m
 }
 
-/// Buffers that hold a few of the largest frames.
-pub fn roomy(fd: i32) {
+/// A connection to netd: its end's handle and the program's end.
+pub fn connect(clients: &mut Clients) -> (i64, UnixStream) {
+    let (theirs, ours) = UnixStream::pair().unwrap();
+    ours.set_nonblocking(true).unwrap();
+    as_the_kernels(theirs.as_raw_fd());
+    as_the_kernels(ours.as_raw_fd());
+    let handle = theirs.into_raw_fd() as i64;
+    clients.take(handle);
+    (handle, ours)
+}
+
+/// The room of a connection of the kernel's, each way.
+fn as_the_kernels(fd: i32) {
     extern "C" {
         fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
     }
@@ -78,7 +88,7 @@ pub fn roomy(fd: i32) {
         (1, [7, 8])
     };
     for name in names {
-        let r = unsafe { setsockopt(fd, level, name, &(256 * 1024), 4) };
+        let r = unsafe { setsockopt(fd, level, name, &(64 * 1024), 4) };
         assert_eq!(r, 0);
     }
 }
@@ -125,24 +135,43 @@ pub fn turn(all: &mut [&mut Box9]) {
     }
 }
 
+impl Drop for Box9 {
+    fn drop(&mut self) {
+        for c in &self.clients.conns {
+            unsafe { libthyla_rs::t_close(c.handle()) };
+        }
+    }
+}
+
 impl Box9 {
-    /// One pass of netd's serve loop.
-    pub fn turn(&mut self) {
+    /// The loop in usr/netd/src/main.rs, once.
+    pub fn round(&mut self) {
         self.net.poll(&mut self.nic);
-        self.accepts();
-        assert!(self.conn.poll_data(&mut self.net));
-        assert!(self.conn.poll_writes(&mut self.net));
-        assert!(self.conn.poll_ready(&mut self.net));
-        assert!(self.conn.poll_connects(&mut self.net));
+        self.net.poll_dhcp();
+        self.clients.answer(&mut self.net);
+        if self.clients.wait(&mut self.net) {
+            self.net.poll(&mut self.nic);
+        }
+    }
+
+    /// A round, and what it made leaves whether or not somebody asked.
+    pub fn turn(&mut self) {
+        self.round();
         self.net.poll(&mut self.nic);
         self.collect();
     }
 
-    /// The part of a pass that hands out the calls.
-    pub fn accepts(&mut self) {
-        for d in self.net.poll_accepts() {
-            assert!(self.conn.complete_accept(&mut self.net, d));
-        }
+    /// One of netd's connections, if it still has it.
+    pub fn conn(&self, handle: i64) -> Option<&Conn> {
+        self.clients.conns.iter().find(|c| c.handle() == handle)
+    }
+
+    /// Whether netd can do more for that program without the network.
+    pub fn busy(&self, handle: i64) -> bool {
+        let Some(c) = self.conn(handle) else {
+            return false;
+        };
+        unread(handle) > 0 || c.has_request() || c.held_up()
     }
 
     fn collect(&mut self) {
@@ -176,13 +205,17 @@ impl Box9 {
         while sent < f.len() {
             match self.end.write(&f[sent..]) {
                 Ok(n) => sent += n,
-                Err(_) => assert!(self.conn.service(&mut self.net)),
+                Err(_) => {
+                    self.clients.wait(&mut self.net);
+                    self.collect();
+                }
             }
         }
-        while unread(self.conn.handle()) > 0 || self.conn.held_up() {
-            assert!(self.conn.service(&mut self.net));
+        while self.busy(self.own) {
+            self.clients.wait(&mut self.net);
             self.collect();
         }
+        assert!(self.conn(self.own).is_some(), "netd hung up");
         self.tag
     }
 

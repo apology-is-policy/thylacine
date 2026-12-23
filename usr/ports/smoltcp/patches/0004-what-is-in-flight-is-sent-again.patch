@@ -1,29 +1,100 @@
-What is in flight is sent again until it is acknowledged.
+What is in flight is sent again when it is lost, and only then.
 
-An acknowledgment that did not cover everything stopped the retransmission timer in CLOSE-WAIT,
-CLOSING and LAST-ACK, and so did the peer's FIN in any state. So once the peer had shut down its
-half, as a client does that sends its request and reads until the end, one lost segment of the
-answer was never sent again, and neither was a lost FIN. 0.14.0 keeps the timer, as this does.
+The retransmission timer goes by RFC 6298 now, as in 0.14.0: it runs whenever something is in
+flight, starts anew with every acknowledgment of something new, and stops when all of it is
+acknowledged. Before, an acknowledgment that did not cover everything
 
-With a keep-alive interval set it was worse: when the timer was idle, a keep-alive went out under
-the number of the last byte sent, or of the FIN. If the peer had not got that one, it read a zero
-byte in its place, and acknowledged with it an end it never saw. A keep-alive now goes only with
-nothing in flight. That takes a rule of its own here: with more to send than went out at once no
-timer is set, and a window that closes just then leaves what went out without one.
+- did not start it anew: with newer data always in flight the first timer ran out and the window
+  went out again, though nothing was lost (512 KiB over 100 ms of round trip: 4 to 11 percent more);
+- stopped it in CLOSE-WAIT, CLOSING and LAST-ACK, and so did the peer's FIN in any state. Once the
+  peer had shut down its half, as a client does that sends its request and reads until the end,
+  one lost segment of the answer was never sent again, and neither was a lost FIN.
+
+Nor did it run while there was more to send than went out at once. So a keep-alive could go out
+with something in flight, under the number of the last byte sent, or of the FIN. If the peer had
+not got that one, it read a zero byte in its place, and acknowledged with it an end it never saw.
+
+Three duplicate acknowledgments bring the first segment in flight again and no other (0.14.0
+too, but it forgets one that finds no room in the device). All of them went out again before, and
+the peer, which had them, answered each with one more duplicate acknowledgment. One lost segment
+cost a window and up to 0.9 s of standing still; now it costs the segment.
 
 diff -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
 --- a/src/socket/tcp.rs	2026-12-23 04:54:39
-+++ b/src/socket/tcp.rs	2026-12-23 04:54:39
-@@ -1860,18 +1860,14 @@
++++ b/src/socket/tcp.rs	2026-12-23 05:31:32
+@@ -339,19 +339,12 @@
  
-             // ACK packets in ESTABLISHED state reset the retransmit timer,
-             // except for duplicate ACK packets which preserve it.
+     fn set_for_retransmit(&mut self, timestamp: Instant, delay: Duration) {
+         match *self {
+-            Timer::Idle { .. } | Timer::FastRetransmit { .. } => {
++            Timer::Idle { .. } | Timer::FastRetransmit | Timer::Retransmit { .. } => {
+                 *self = Timer::Retransmit {
+                     expires_at: timestamp + delay,
+                     delay,
+                 }
+             }
+-            Timer::Retransmit { expires_at, delay } if timestamp >= expires_at => {
+-                *self = Timer::Retransmit {
+-                    expires_at: timestamp + delay,
+-                    delay: delay * 2,
+-                }
+-            }
+-            Timer::Retransmit { .. } => (),
+             Timer::Close { .. } => (),
+         }
+     }
+@@ -367,10 +360,7 @@
+     }
+ 
+     fn is_retransmit(&self) -> bool {
+-        match *self {
+-            Timer::Retransmit { .. } | Timer::FastRetransmit => true,
+-            _ => false,
+-        }
++        matches!(*self, Timer::Retransmit { .. })
+     }
+ }
+ 
+@@ -1719,7 +1709,7 @@
+                         ack_of_fin = true;
+                     }
+ 
+-                    ack_all = self.remote_last_seq == ack_number
++                    ack_all = self.remote_last_seq <= ack_number
+                 }
+ 
+                 self.rtte.on_ack(cx.now(), ack_number);
+@@ -1804,7 +1794,6 @@
+             // ACK packets in the SYN-RECEIVED state change it to ESTABLISHED.
+             (State::SynReceived, TcpControl::None) => {
+                 self.set_state(State::Established);
+-                self.timer.set_for_idle(cx.now(), self.keep_alive);
+             }
+ 
+             // FIN packets in the SYN-RECEIVED state change it to CLOSE-WAIT.
+@@ -1814,7 +1803,6 @@
+                 self.remote_seq_no += 1;
+                 self.rx_fin_received = true;
+                 self.set_state(State::CloseWait);
+-                self.timer.set_for_idle(cx.now(), self.keep_alive);
+             }
+ 
+             // SYN|ACK packets in the SYN-SENT state change it to ESTABLISHED.
+@@ -1855,34 +1843,23 @@
+                 } else {
+                     self.set_state(State::SynReceived);
+                 }
+-                self.timer.set_for_idle(cx.now(), self.keep_alive);
+             }
+ 
+-            // ACK packets in ESTABLISHED state reset the retransmit timer,
+-            // except for duplicate ACK packets which preserve it.
 -            (State::Established, TcpControl::None) => {
 -                if !self.timer.is_retransmit() || ack_all {
 -                    self.timer.set_for_idle(cx.now(), self.keep_alive);
 -                }
 -            }
-+            (State::Established, TcpControl::None) => self.set_for_idle(cx.now(), ack_all),
++            (State::Established, TcpControl::None) => {}
  
              // FIN packets in ESTABLISHED state indicate the remote side has closed.
              (State::Established, TcpControl::Fin) => {
@@ -31,72 +102,246 @@ diff -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
                  self.rx_fin_received = true;
                  self.set_state(State::CloseWait);
 -                self.timer.set_for_idle(cx.now(), self.keep_alive);
-+                self.set_for_idle(cx.now(), ack_all);
              }
  
              // ACK packets in FIN-WAIT-1 state change it to FIN-WAIT-2, if we've already
-@@ -1895,7 +1891,7 @@
+-            // sent everything in the transmit buffer. If not, they reset the retransmit timer.
++            // sent everything in the transmit buffer.
+             (State::FinWait1, TcpControl::None) => {
+                 if ack_of_fin {
+                     self.set_state(State::FinWait2);
+                 }
+-                if ack_all {
+-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
+-                }
+             }
+ 
+             // FIN packets in FIN-WAIT-1 state change it to CLOSING, or to TIME-WAIT
+@@ -1895,14 +1872,10 @@
                      self.timer.set_for_close(cx.now());
                  } else {
                      self.set_state(State::Closing);
 -                    self.timer.set_for_idle(cx.now(), self.keep_alive);
-+                    self.set_for_idle(cx.now(), ack_all);
                  }
              }
  
-@@ -1918,14 +1914,12 @@
+-            // Data packets in FIN-WAIT-2 reset the idle timer.
+-            (State::FinWait2, TcpControl::None) => {
+-                self.timer.set_for_idle(cx.now(), self.keep_alive);
+-            }
++            (State::FinWait2, TcpControl::None) => {}
+ 
+             // FIN packets in FIN-WAIT-2 state change it to TIME-WAIT.
+             (State::FinWait2, TcpControl::Fin) => {
+@@ -1917,15 +1890,10 @@
+                 if ack_of_fin {
                      self.set_state(State::TimeWait);
                      self.timer.set_for_close(cx.now());
-                 } else {
+-                } else {
 -                    self.timer.set_for_idle(cx.now(), self.keep_alive);
-+                    self.set_for_idle(cx.now(), ack_all);
                  }
              }
  
-             // ACK packets in CLOSE-WAIT state reset the retransmit timer.
+-            // ACK packets in CLOSE-WAIT state reset the retransmit timer.
 -            (State::CloseWait, TcpControl::None) => {
 -                self.timer.set_for_idle(cx.now(), self.keep_alive);
 -            }
-+            (State::CloseWait, TcpControl::None) => self.set_for_idle(cx.now(), ack_all),
++            (State::CloseWait, TcpControl::None) => {}
  
              // ACK packets in LAST-ACK state change it to CLOSED.
              (State::LastAck, TcpControl::None) => {
-@@ -1934,7 +1928,7 @@
+@@ -1933,8 +1901,6 @@
+                     // Clear the remote endpoint, or we'll send an RST there.
                      self.set_state(State::Closed);
                      self.tuple = None;
-                 } else {
+-                } else {
 -                    self.timer.set_for_idle(cx.now(), self.keep_alive);
-+                    self.set_for_idle(cx.now(), ack_all);
                  }
              }
  
-@@ -2263,6 +2257,14 @@
+@@ -2045,6 +2011,19 @@
+             self.last_remote_tsval = timestamp.tsval;
          }
-     }
  
-+    /// After a segment of the peer's: the timer of what is in flight goes on until all of it
-+    /// is acknowledged (RFC 6298 5.2).
-+    fn set_for_idle(&mut self, timestamp: Instant, ack_all: bool) {
-+        if !self.timer.is_retransmit() || ack_all {
-+            self.timer.set_for_idle(timestamp, self.keep_alive);
-+        }
-+    }
-+
-     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
-     where
-         F: FnOnce(&mut Context, (IpRepr, TcpRepr)) -> Result<(), E>,
-@@ -2315,6 +2317,14 @@
-                     .inner_mut()
-                     .on_retransmit(cx.now());
-             }
++        match self.timer {
++            // RFC 6298 5.2, 5.3: it stops when nothing is in flight, and starts anew with every
++            // acknowledgment of something new.
++            Timer::Retransmit { .. } | Timer::FastRetransmit if ack_all => {
++                self.timer.set_for_idle(cx.now(), self.keep_alive)
++            }
++            Timer::Retransmit { .. } | Timer::FastRetransmit if ack_len > 0 => self
++                .timer
++                .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout()),
++            Timer::Idle { .. } => self.timer.set_for_idle(cx.now(), self.keep_alive),
++            _ => {}
 +        }
 +
-+        // A keep-alive has the number before the next, and a peer that lacks what we sent
-+        // under that number takes it for that. So it goes with nothing in flight: what is,
-+        // and has no timer because the window closed over the rest, is sent again.
-+        if self.timer.should_keep_alive(cx.now()) && self.remote_last_seq > self.local_seq_no {
+         let payload_len = payload.len();
+         if payload_len == 0 {
+             return None;
+@@ -2286,39 +2265,43 @@
+             .inner_mut()
+             .pre_transmit(cx.now());
+ 
++        // Three duplicate acknowledgments ask for the first segment in flight, and for no other:
++        // the peer has what came after it, and would answer each of those with one more.
++        let first_again = matches!(self.timer, Timer::FastRetransmit);
++
+         // Check if any state needs to be changed because of a timer.
+         if self.timed_out(cx.now()) {
+             // If a timeout expires, we should abort the connection.
+             net_debug!("timeout exceeded");
+             self.set_state(State::Closed);
+-        } else if !self.seq_to_transmit(cx) {
+-            if let Some(retransmit_delta) = self.timer.should_retransmit(cx.now()) {
+-                // If a retransmit timer expired, we should resend data starting at the last ACK.
+-                net_debug!("retransmitting at t+{}", retransmit_delta);
++        } else if let (Some(retransmit_delta), false) =
++            (self.timer.should_retransmit(cx.now()), first_again)
++        {
++            // If a retransmit timer expired, we should resend data starting at the last ACK.
++            net_debug!("retransmitting at t+{}", retransmit_delta);
+ 
+-                // Rewind "last sequence number sent", as if we never
+-                // had sent them. This will cause all data in the queue
+-                // to be sent again.
+-                self.remote_last_seq = self.local_seq_no;
++            // Rewind "last sequence number sent", as if we never
++            // had sent them. This will cause all data in the queue
++            // to be sent again.
 +            self.remote_last_seq = self.local_seq_no;
+ 
+-                // Clear the `should_retransmit` state. If we can't retransmit right
+-                // now for whatever reason (like zero window), this avoids an
+-                // infinite polling loop where `poll_at` returns `Now` but `dispatch`
+-                // can't actually do anything.
+-                self.timer.set_for_idle(cx.now(), self.keep_alive);
++            // Clear the `should_retransmit` state. If we can't retransmit right
++            // now for whatever reason (like zero window), this avoids an
++            // infinite polling loop where `poll_at` returns `Now` but `dispatch`
++            // can't actually do anything.
++            self.timer.set_for_idle(cx.now(), self.keep_alive);
+ 
+-                // Inform RTTE, so that it can avoid bogus measurements.
+-                self.rtte.on_retransmit();
++            // Inform RTTE, so that it can avoid bogus measurements.
 +            self.rtte.on_retransmit();
+ 
+-                // Inform the congestion controller that we're retransmitting.
+-                self.congestion_controller
+-                    .inner_mut()
+-                    .on_retransmit(cx.now());
+-            }
++            // Inform the congestion controller that we're retransmitting.
++            self.congestion_controller
++                .inner_mut()
++                .on_retransmit(cx.now());
          }
  
          // Decide whether we're sending a packet.
+-        if self.seq_to_transmit(cx) {
++        if first_again || self.seq_to_transmit(cx) {
+             // If we have data to transmit and it fits into partner's window, do it.
+             tcp_trace!("outgoing segment will send data or flags");
+         } else if self.ack_to_transmit() && self.delayed_ack_expired(cx.now()) {
+@@ -2416,7 +2399,10 @@
+                 let win_right_edge = self.local_seq_no + self.remote_win_len;
+ 
+                 // Max amount of octets we're allowed to send according to the remote window.
+-                let win_limit = if win_right_edge >= self.remote_last_seq {
++                let win_limit = if first_again {
++                    repr.seq_number = self.local_seq_no;
++                    self.remote_last_seq - self.local_seq_no
++                } else if win_right_edge >= self.remote_last_seq {
+                     win_right_edge - self.remote_last_seq
+                 } else {
+                     // This can happen if we've sent some data and later the remote side
+@@ -2435,7 +2421,7 @@
+                     .min(self.remote_mss)
+                     .min(cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN);
+ 
+-                let offset = self.remote_last_seq - self.local_seq_no;
++                let offset = repr.seq_number - self.local_seq_no;
+                 repr.payload = self.tx_buffer.get_allocated(offset, size);
+ 
+                 // If we've sent everything we had in the buffer, follow it with the PSH or FIN
+@@ -2532,7 +2518,16 @@
+         }
+ 
+         // We've sent a packet successfully, so we can update the internal state now.
+-        self.remote_last_seq = repr.seq_number + repr.segment_len();
++        self.remote_last_seq = self
++            .remote_last_seq
++            .max(repr.seq_number + repr.segment_len());
++        if first_again {
++            self.timer.set_for_idle(cx.now(), self.keep_alive);
++            self.rtte.on_retransmit();
++            self.congestion_controller
++                .inner_mut()
++                .on_retransmit(cx.now());
++        }
+         self.remote_last_ack = repr.ack_number;
+         self.remote_last_win = repr.window_len;
+ 
+@@ -2544,9 +2539,8 @@
+                 .post_transmit(cx.now(), repr.segment_len());
+         }
+ 
+-        if !self.seq_to_transmit(cx) && repr.segment_len() > 0 {
+-            // If we've transmitted all data we could (and there was something at all,
+-            // data or flag, to transmit, not just an ACK), wind up the retransmit timer.
++        if repr.segment_len() > 0 && !self.timer.is_retransmit() {
++            // RFC 6298 5.1: with something in flight the timer runs.
+             self.timer
+                 .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+         }
+@@ -4861,6 +4855,9 @@
+             }
+         );
+         assert_eq!(s.state, State::Closing);
++        // Our FIN is in flight.
++        assert!(s.timer.is_retransmit());
++        s.timer = Timer::new();
+         sanity!(s, socket_closing());
+     }
+ 
+@@ -6033,27 +6030,10 @@
+             ..RECV_TEMPL
+         }));
+ 
+-        recv!(s, time 1105, Ok(TcpRepr {
+-            seq_number: LOCAL_SEQ + 1 + 6,
+-            ack_number: Some(REMOTE_SEQ + 1),
+-            payload:    &b"yyyyyy"[..],
+-            ..RECV_TEMPL
+-        }));
+-        recv!(s, time 1110, Ok(TcpRepr {
+-            seq_number: LOCAL_SEQ + 1 + (6 * 2),
+-            ack_number: Some(REMOTE_SEQ + 1),
+-            payload:    &b"wwwwww"[..],
+-            ..RECV_TEMPL
+-        }));
+-        recv!(s, time 1115, Ok(TcpRepr {
+-            seq_number: LOCAL_SEQ + 1 + (6 * 3),
+-            ack_number: Some(REMOTE_SEQ + 1),
+-            payload:    &b"zzzzzz"[..],
+-            ..RECV_TEMPL
+-        }));
++        // The peer has the others.
++        recv_nothing!(s, time 1105);
+ 
+-        // After all was send out, enter *normal* retransmission,
+-        // don't stay in fast retransmission.
++        // Enter *normal* retransmission, don't stay in fast retransmission.
+         assert!(match s.timer {
+             Timer::Retransmit { expires_at, .. } => expires_at > Instant::from_millis(1115),
+             _ => false,
+@@ -7810,7 +7790,7 @@
+         assert_eq!(r.should_retransmit(Instant::from_millis(1200)), None);
+         assert_eq!(
+             r.should_retransmit(Instant::from_millis(1301)),
+-            Some(Duration::from_millis(300))
++            Some(Duration::from_millis(200))
+         );
+         r.set_for_idle(Instant::from_millis(1301), None);
+         assert_eq!(r.should_retransmit(Instant::from_millis(1350)), None);

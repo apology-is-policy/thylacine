@@ -852,9 +852,7 @@ fn a_look_that_fails() {
     let listens = || option(l, SOL_SOCKET, SO_ACCEPTCONN).map(|_| 0);
     type Call<'a> = &'a dyn Fn() -> Result<usize, i32>;
     let calls: [(&'static str, Option<&'static str>, Call); 5] = [
-        ("nonblock", None, &|| {
-            c!(ty_socket(2, STREAM | NONBLOCK, 0))
-        }),
+        ("nonblock", None, &|| c!(ty_socket(2, STREAM | NONBLOCK, 0))),
         ("nonblock", None, &|| {
             c!(ty_accept4(l, null(), std::ptr::null_mut(), NONBLOCK))
         }),
@@ -1003,7 +1001,10 @@ fn a_thread_is_cancelled() {
         assert_eq!(c!(ty_pthread_setcancelstate(1, &mut was)), Ok(0));
         here().lock().0.before = Some(("read", Box::new(|p| p.cancel())));
         let first = may!(ty_recv(b, m.as_mut_ptr(), 9, WAITALL));
-        assert_eq!((c!(ty_pthread_setcancelstate(0, &mut was)), was), (Ok(0), 1));
+        assert_eq!(
+            (c!(ty_pthread_setcancelstate(0, &mut was)), was),
+            (Ok(0), 1)
+        );
         (first, m, may!(ty_accept(l, 0, 0)))
     });
     std::thread::sleep(Wait::from_millis(20));
@@ -1013,7 +1014,14 @@ fn a_thread_is_cancelled() {
     let r = ended(&p, move || {
         let (mut m, mut from, mut n) = (vec![0u8; 9000], [0u8; 16], 16u32);
         let n = &mut n as *mut u32;
-        may!(ty_recvfrom(u, m.as_mut_ptr(), 9000, 0, from.as_mut_ptr(), n))
+        may!(ty_recvfrom(
+            u,
+            m.as_mut_ptr(),
+            9000,
+            0,
+            from.as_mut_ptr(),
+            n
+        ))
     });
     assert_eq!((r, p.lock().0.mapped), (None, 0));
     // Of many it tells those that came.

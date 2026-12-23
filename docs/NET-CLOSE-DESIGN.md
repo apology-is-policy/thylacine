@@ -177,3 +177,9 @@ that was accepted from our side (Linux resets at once, and an answer sent just b
 close can be lost with it). Bytes that had arrived before the close are still discarded
 without a word, as the contract above says; a peer that sends nothing more sees a clean
 end of file. A peer that has sent its own FIN writes no more, and is not reset.
+
+**Who is given up is told.** At the deadline a transport was aborted and removed in one
+step, so its reset never left and a peer that only listens waited for ever. It stays one
+second more now, as one that has only a reset to send does. And a retiree that is owed an
+answer is asked about every ten seconds, as a conversation is: a close in the same breath as
+the last write came before the first such question was set.

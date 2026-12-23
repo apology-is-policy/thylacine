@@ -9,6 +9,17 @@ pub mod weft;
 pub mod time {
     pub use core::time::Duration;
 
+    thread_local! {
+        static STOPPED: std::cell::Cell<Option<std::time::Instant>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// From now on this thread's time stands still but for what this passes of it.
+    pub fn pass(ms: u64) {
+        let now = Instant::now().0;
+        STOPPED.set(Some(now + std::time::Duration::from_millis(ms)));
+    }
+
     #[derive(Copy, Clone)]
     pub struct Instant(std::time::Instant);
 
@@ -19,11 +30,11 @@ pub mod time {
         }
 
         pub fn now() -> Instant {
-            Instant(std::time::Instant::now())
+            Instant(STOPPED.get().unwrap_or_else(std::time::Instant::now))
         }
 
         pub fn elapsed(&self) -> Duration {
-            self.0.elapsed()
+            Instant::now().0 - self.0
         }
     }
 
@@ -35,6 +46,9 @@ pub mod time {
 
 mod c {
     extern "C" {
+        pub fn accept(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
+        pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        pub fn poll(fds: *mut super::TPollFd, n: usize, ms: i32) -> i32;
         pub fn pipe(fds: *mut i32) -> i32;
         pub fn close(fd: i32) -> i32;
         pub fn read(fd: i32, buf: *mut u8, len: usize) -> isize;
@@ -80,6 +94,46 @@ pub unsafe fn t_read(fd: i64, buf: *mut u8, len: usize) -> i64 {
 
 pub unsafe fn t_write(fd: i64, buf: *const u8, len: usize) -> i64 {
     told(c::write(fd as i32, buf, len))
+}
+
+pub unsafe fn t_set_nonblock(fd: i64, on: bool) -> i64 {
+    let flag = if cfg!(target_os = "macos") { 4 } else { 0o4000 };
+    c::fcntl(fd as i32, 4, if on { flag } else { 0 }) as i64
+}
+
+pub unsafe fn t_srv_accept(fd: i64) -> i64 {
+    told(c::accept(fd as i32, std::ptr::null_mut(), std::ptr::null_mut()) as isize)
+}
+
+/// As poll(2)'s own.
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct TPollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+pub const T_POLLIN: i16 = 0x001;
+pub const T_POLLOUT: i16 = 0x004;
+pub const T_POLLERR: i16 = 0x008;
+pub const T_POLLHUP: i16 = 0x010;
+pub const T_POLLNVAL: i16 = 0x020;
+
+thread_local! {
+    static SLEPT: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// How long the last poll of this thread would have slept.
+pub fn slept() -> i32 {
+    SLEPT.get()
+}
+
+/// It never sleeps: a test passes the time itself.
+pub unsafe fn t_poll(fds: *mut TPollFd, n: usize, ms: i32) -> i64 {
+    let r = c::poll(fds, n, 0);
+    SLEPT.set(if r == 0 { ms } else { 0 });
+    r as i64
 }
 
 thread_local! {

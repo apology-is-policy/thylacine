@@ -52,10 +52,14 @@ use smoltcp::wire::{
 mod stream;
 use stream::{Listener, Stage, Stream};
 
+#[path = "clients.rs"]
+mod clients;
+pub use clients::Clients;
+
 /// Max concurrent 9P connections the accept loop tracks. In practice the dev9p
 /// mount drives ONE kernel-client session; the headroom covers a future direct
 /// open=connect consumer (a native /net client that does not cross the mount).
-pub const MAX_CONNS: usize = 8;
+const MAX_CONNS: usize = 8;
 
 /// Fids one 9P connection may hold. DERIVED from the slot bound, so that the slot
 /// table, not this one, is what a busy box runs out of. The whole box reaches /net
@@ -516,15 +520,26 @@ struct PendingAccept {
 /// poll_data sends the held Rread when bytes arrive (or 0 on EOF). This makes
 /// `recv()` block (the net-5 audit F2 seam) over the existing dev9p client
 /// (match-by-tag, no per-op deadline, death-interruptible) -- no kernel surface.
-/// One per outstanding blocked read; multiple on one fid (a multi-thread Proc
-/// reading a shared fd) are FIFO-delivered. Bounded by MAX_FIDS per connection.
+/// One per outstanding blocked read, those of one conversation answered in the order
+/// they came. Bounded by MAX_HELD per connection and MAX_HELD_ONE per conversation.
+///
+/// A blocking Tweftio(READ) is held here too: it receives IN PLACE into the flow's shared
+/// ring and its reply is the byte count (a count of 0 would look like EOF to the guest).
 #[derive(Copy, Clone)]
 struct PendingRead {
     fid: u32,    // the fid the read is on (cancelled on its clunk)
     slot_n: u32, // the connection slot to recv from when ready
-    tag: u16,    // the held Tread tag (cancelled by a Tflush on it)
-    cap: usize,  // the negotiated max bytes to return
-    ask: p9::DataAsk,
+    tag: u16,    // the held tag (cancelled by a Tflush on it)
+    cap: usize,  // the most bytes to return
+    into: ReadInto,
+}
+
+/// Where the bytes of a read go.
+#[derive(Copy, Clone)]
+enum ReadInto {
+    Reply(p9::DataAsk),
+    /// The ring of a mapped conversation, at this offset of its payload.
+    Ring(u32),
 }
 
 /// A write that waits for room, on its way to the network or in a stream.
@@ -580,25 +595,6 @@ struct PendingReady {
     len: usize,  // the reply's bytes: the u32 revents cut to the Tread count + msize
 }
 
-/// A blocking weft `data` read holding its Rweftio (Weft-6b-3, RX). The kernel
-/// issues Tweftio(READ) on a weft-bound flow's data fd; netd recvs IN PLACE into
-/// the flow's shared ring at `[off, off+len)`. If the socket's rx is empty but the
-/// connection is still open, the read DEFERS (park this, return Disp::Deferred)
-/// instead of replying Rweftio(0) -- a 0 would look like EOF to the guest's
-/// `recv()`. poll_weftio re-resolves the ring + recvs when bytes arrive (or 0 on
-/// EOF), then sends the held Rweftio. This is the weft twin of PendingRead: the
-/// recv target is the shared ring (not a 9P-body scratch) and the reply is the
-/// byte count (not the bytes). Cancelled by the fid's clunk / a Tflush on its tag
-/// / teardown / Tversion, exactly like PendingRead. Bounded by MAX_FIDS (#65).
-#[derive(Copy, Clone)]
-struct PendingWeftRead {
-    fid: u32,    // the data fid the read is on (cancelled on its clunk)
-    slot_n: u32, // the connection slot to recv from + whose ring to write into
-    tag: u16,    // the held Tweftio tag (cancelled by a Tflush on it)
-    off: u32,    // the ring payload offset to recv into (validated at park time)
-    len: u32,    // the recv window length (the Tweftio len; the recv cap)
-}
-
 /// The result of a non-blocking dequeue from a connection's rx (net-6a). The
 /// blocking read path needs to distinguish "no data yet, the connection is open"
 /// (DEFER) from "end of stream" (return 0) -- a distinction the older `data_recv`
@@ -645,7 +641,7 @@ fn udp_why(e: u32) -> &'static str {
 /// the window on every call, so a slot freed/re-minted mid-defer is safe -- a
 /// vanished or shrunk ring yields Eof, never an OOB write (the net-3d slot-reuse
 /// discipline). On Data(k) the k bytes are already in the guest's shared mapping
-/// (zero-copy). Used by both h_weftio's first attempt and poll_weftio's deferred
+/// (zero-copy). Used by both h_weftio's first attempt and poll_data's deferred
 /// delivery. SAFETY: ring_va is netd's live mapping of the flow's ring (held
 /// while the slot is live); `[payload_off+off, +len)` is bounds-checked here
 /// before the &mut slice is built, against geometry derived from the flow's own
@@ -671,7 +667,7 @@ fn weft_recv_into_ring(net: &mut Net, n: u32, off: u32, len: u32) -> RecvOutcome
     // the &mut net for data_recv_outcome does not alias it. INVARIANT (Weft-7 F4):
     // ring_va's liveness against a concurrent slot_unref -> t_burrow_detach rests
     // on netd being SINGLE-THREADED -- this runs synchronously inside the serve
-    // loop (h_weftio / poll_weftio), so no slot_unref can interleave. The VALUE
+    // loop (h_weftio / poll_data), so no slot_unref can interleave. The VALUE
     // safety (a vanished/shrunk ring yields Eof above, never an OOB) already holds
     // unconditionally; only the mapping LIVENESS needs single-threadedness, so a
     // future netd-concurrency lift (A-5b per-user-netd) MUST add a per-slot guard
@@ -1299,6 +1295,7 @@ impl Net {
                 .stack_mut(retired.lo)
                 .get_mut::<tcp::Socket>(retired.handle);
             retired.lost |= discard_rx(socket);
+            stream::ask_what_is_owed(socket);
             // FIN-WAIT-2: every byte of ours and our FIN are acknowledged.
             if retired.lost && socket.state() == tcp::State::FinWait2 {
                 socket.abort();
@@ -1306,17 +1303,17 @@ impl Net {
             }
             // A socket that has a reset to send still knows its ends.
             let closed = socket.state() == tcp::State::Closed && socket.local_endpoint().is_none();
-            let expired = !closed && now_ms >= retired.deadline_ms;
-            if expired {
-                socket.abort();
-            }
-            if closed || expired {
+            let over = now_ms >= retired.deadline_ms;
+            if closed || (over && socket.state() == tcp::State::Closed) {
                 self.stack_mut(retired.lo).remove(retired.handle);
                 self.retired.swap_remove(i);
-                if expired {
+            } else {
+                if over {
+                    // The peer hears of it, if the next pass can still reach it.
+                    socket.abort();
+                    retired.deadline_ms = now_ms.saturating_add(TCP_RESET_MS);
                     self.tcp_retire_expired = self.tcp_retire_expired.saturating_add(1);
                 }
-            } else {
                 self.retired[i] = retired;
                 i += 1;
             }
@@ -2583,7 +2580,10 @@ impl Net {
         if !is_conn(path) {
             return path;
         }
-        let number = self.slots.get(conn_n(path) as usize).map_or(0, |s| s.number);
+        let number = self
+            .slots
+            .get(conn_n(path) as usize)
+            .map_or(0, |s| s.number);
         make_conn(conn_proto(path), number, conn_filekind(path))
     }
 
@@ -3220,6 +3220,11 @@ pub fn close_retirement_selftest(base: Instant) -> &'static str {
     }
     net.free_orphan_mint(dialer);
     net.reap_retired(retiring.deadline_ms);
+    if net.retired.len() != 1 || net.tcp_retire_expired != 1 {
+        return "deadline-abort";
+    }
+    // Its reset has a while to leave, and here it cannot.
+    net.reap_retired(retiring.deadline_ms + TCP_RESET_MS);
     if !net.retired.is_empty() || net.tcp_retire_expired != 1 {
         return "deadline-reap";
     }
@@ -3637,7 +3642,7 @@ fn dv_reply(r: &[u8]) -> Opened {
 /// Reads only after the held entry is gone, so a handler that sent nothing
 /// fails the leg instead of blocking the boot on an empty pipe.
 fn dv_answer_held(conn: &mut Conn, net: &mut Net, rd: i64) -> Opened {
-    if !conn.poll_connects(net) || conn.has_pending_connects() {
+    if !conn.poll_connects(net) || !conn.pending_connects.is_empty() {
         conn.pending_connects.clear();
         return Opened::Broken;
     }
@@ -4888,11 +4893,6 @@ pub struct Conn {
     // reaches ESTABLISHED (or fails / times out). Makes the data open block to
     // ESTABLISHED, as TcpStream::connect documents -- the outbound NIC path.
     pending_connects: Vec<PendingConnect>,
-    // Blocking weft `data` reads holding their Rweftio (Weft-6b-3, RX): each
-    // parked on an empty rx, completed by poll_weftio (recv IN PLACE into the
-    // flow's shared ring) when bytes arrive (or 0 on EOF). The weft twin of
-    // pending_reads -- the recv target is the ring, the reply is the byte count.
-    pending_weftio: Vec<PendingWeftRead>,
     // The peer is gone (a write failed, or the serve loop saw its hang-up): no
     // reply is written again and no listen open waits for a call, and its other
     // requests still run until the read finds its end.
@@ -4900,6 +4900,8 @@ pub struct Conn {
     // What the peer has had no room for yet. Nothing else is done for it meanwhile, so
     // that this stays one answer and the few words of the calls that came.
     unsent: Vec<u8>,
+    // The kind of held request whose turn is next (answer_held).
+    next_kind: usize,
 }
 
 impl Conn {
@@ -4919,9 +4921,9 @@ impl Conn {
             pending_writes: Vec::new(),
             pending_ready: Vec::new(),
             pending_connects: Vec::new(),
-            pending_weftio: Vec::new(),
             gone: false,
             unsent: Vec::new(),
+            next_kind: 0,
         }
     }
 
@@ -5102,12 +5104,6 @@ impl Conn {
         }
     }
 
-    /// Any session holding a deferred read (the serve loop clamps its poll delay
-    /// to the floor so an in-flight DNS query completes promptly).
-    pub fn has_pending_dns(&self) -> bool {
-        self.queries.iter().any(|q| q.deferred.is_some())
-    }
-
     /// Complete any blocking `data` reads whose socket now has bytes (or EOF):
     /// the serve-loop analog of poll_dns/poll_accepts, called per-Conn after
     /// net.poll() (so RX delivered this tick is visible). For each parked read,
@@ -5125,30 +5121,35 @@ impl Conn {
         let mut i = 0;
         while i < self.pending_reads.len() && !self.held_up() {
             let pr = self.pending_reads[i];
-            let cap = pr.cap.min(DATA_CHUNK);
-            match net.data_take(pr.slot_n, &mut scratch[..cap], pr.ask) {
-                RecvOutcome::WouldBlock => i += 1, // still empty; check next tick
-                RecvOutcome::Fail(e) => {
-                    self.pending_reads.remove(i);
-                    if !self.deliver_err(pr.tag, e) {
-                        return false;
-                    }
+            let got = match pr.into {
+                ReadInto::Reply(ask) => {
+                    net.data_take(pr.slot_n, &mut scratch[..pr.cap.min(DATA_CHUNK)], ask)
                 }
-                RecvOutcome::Data(k) => {
-                    self.pending_reads.remove(i);
-                    if !self.deliver_read(pr.tag, &scratch[..k]) {
-                        return false;
-                    }
+                ReadInto::Ring(off) => weft_recv_into_ring(net, pr.slot_n, off, pr.cap as u32),
+            };
+            let sent = match got {
+                RecvOutcome::WouldBlock => {
+                    i += 1; // still empty; check next tick
+                    continue;
                 }
-                RecvOutcome::Eof => {
-                    self.pending_reads.remove(i);
-                    if !self.deliver_read(pr.tag, &[]) {
-                        return false;
-                    }
-                }
+                RecvOutcome::Fail(e) => self.deliver_err(pr.tag, e),
+                RecvOutcome::Data(k) => self.deliver_got(&pr, &scratch, k),
+                RecvOutcome::Eof => self.deliver_got(&pr, &scratch, 0),
+            };
+            self.pending_reads.remove(i);
+            if !sent {
+                return false;
             }
         }
         true
+    }
+
+    /// The answer of a held read that got `k` bytes, in `scratch` or in the ring.
+    fn deliver_got(&mut self, pr: &PendingRead, scratch: &[u8], k: usize) -> bool {
+        match pr.into {
+            ReadInto::Reply(_) => self.deliver_read(pr.tag, &scratch[..k]),
+            ReadInto::Ring(_) => self.deliver_weftio(pr.tag, k as u32),
+        }
     }
 
     /// Build + send the held Rread for a now-ready blocking data read. False when
@@ -5201,53 +5202,6 @@ impl Conn {
         true
     }
 
-    /// As [`Conn::has_pending_reads`]: room comes from the NIC, not from a 9P fd.
-    pub fn has_pending_writes(&self) -> bool {
-        !self.pending_writes.is_empty()
-    }
-
-    /// Any blocking data read is parked (the serve loop clamps its poll delay to
-    /// the floor so RX-driven completion stays prompt -- RX arrives on the NIC,
-    /// not a pollable 9P fd, so only a timeout-driven net.poll catches it).
-    pub fn has_pending_reads(&self) -> bool {
-        !self.pending_reads.is_empty()
-    }
-
-    /// Complete any blocking weft `data` reads whose bytes arrived (Weft-6b-3,
-    /// RX): recv IN PLACE into the flow's shared ring + send the held Rweftio
-    /// (the byte count). False when a reply cannot be built (tear the connection down). The
-    /// weft twin of poll_data -- register-then-observe holds the same way (net.poll
-    /// runs before this pass, and netd is single-threaded, so no readiness edge is
-    /// lost between h_weftio's empty dequeue and the park).
-    pub fn poll_weftio(&mut self, net: &mut Net) -> bool {
-        let mut i = 0;
-        while i < self.pending_weftio.len() && !self.held_up() {
-            let pw = self.pending_weftio[i];
-            match weft_recv_into_ring(net, pw.slot_n, pw.off, pw.len) {
-                RecvOutcome::WouldBlock => i += 1, // still empty; check next tick
-                RecvOutcome::Data(k) => {
-                    self.pending_weftio.remove(i);
-                    if !self.deliver_weftio(pw.tag, k as u32) {
-                        return false;
-                    }
-                }
-                RecvOutcome::Fail(e) => {
-                    self.pending_weftio.remove(i);
-                    if !self.deliver_err(pw.tag, e) {
-                        return false;
-                    }
-                }
-                RecvOutcome::Eof => {
-                    self.pending_weftio.remove(i);
-                    if !self.deliver_weftio(pw.tag, 0) {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
     /// Build + send the held Rweftio for a now-ready blocking weft read. False when
     /// the reply cannot be built (tear the connection down). Mirrors deliver_read.
     fn deliver_weftio(&mut self, tag: u16, count: u32) -> bool {
@@ -5260,13 +5214,6 @@ impl Conn {
             }
             Err(()) => false,
         }
-    }
-
-    /// Any parked weft read clamps the serve-loop poll delay to the floor (RX
-    /// arrives on the NIC, not a pollable 9P fd) -- the same property as
-    /// has_pending_reads for the byte-copy stream.
-    pub fn has_pending_weftio(&self) -> bool {
-        !self.pending_weftio.is_empty()
     }
 
     /// Answer the opens of `data` whose dial has ended (#257; the serve-loop pass,
@@ -5328,10 +5275,6 @@ impl Conn {
         }
     }
 
-    pub fn has_pending_connects(&self) -> bool {
-        !self.pending_connects.is_empty()
-    }
-
     /// Complete any held readiness arms whose socket now satisfies the mask
     /// (the net-6b analog of poll_data): the serve-loop pass, called per-Conn
     /// after net.poll() (so a transition this tick is visible). For each held
@@ -5357,13 +5300,6 @@ impl Conn {
             }
         }
         true
-    }
-
-    /// Any readiness arm is held (the serve loop clamps its poll
-    /// delay to the floor so a socket transition driven by NIC RX -- not a
-    /// pollable 9P fd -- completes the held readiness read promptly).
-    pub fn has_pending_ready(&self) -> bool {
-        !self.pending_ready.is_empty()
     }
 
     /// Whether the cs/dns session for `fid` currently holds a deferred (in-flight)
@@ -5453,7 +5389,6 @@ impl Conn {
             self.pending_writes.retain(|w| w.fid != fid);
             self.pending_reads.retain(|pr| pr.fid != fid); // drop blocked reads (net-6a)
             self.pending_ready.retain(|pr| pr.fid != fid); // drop readiness arms (net-6b)
-            self.pending_weftio.retain(|pw| pw.fid != fid); // drop blocked weft reads (Weft-6b-3)
             self.pending_connects.retain(|pc| pc.fid != fid); // drop deferred connects (#257)
             if let Some(n) = path_conn_n(f.path) {
                 net.slot_unref(n);
@@ -5463,15 +5398,53 @@ impl Conn {
         false
     }
 
-    /// Go on with this peer, which has bytes for us or room for more of ours: send what is
-    /// left of the last answers, then answer every COMPLETE 9P frame. Returns false
+    /// Whether a request is held here until the network answers it.
+    pub fn holds(&self) -> bool {
+        !self.pending_reads.is_empty()
+            || !self.pending_writes.is_empty()
+            || !self.pending_ready.is_empty()
+            || !self.pending_connects.is_empty()
+            || self.queries.iter().any(|q| q.deferred.is_some())
+    }
+
+    /// Answer the held requests whose time has come, kind by kind and those of one kind in the
+    /// order they came, while the peer has room. The next pass goes on with the kind after the
+    /// last, so none waits for ever behind another. False when a reply cannot be built (tear
+    /// the connection down).
+    pub fn answer_held(&mut self, net: &mut Net) -> bool {
+        const KINDS: [fn(&mut Conn, &mut Net) -> bool; 5] = [
+            Conn::poll_dns,
+            Conn::poll_data,
+            Conn::poll_writes,
+            Conn::poll_ready,
+            Conn::poll_connects,
+        ];
+        for _ in 0..KINDS.len() {
+            if self.held_up() {
+                break;
+            }
+            let kind = self.next_kind;
+            self.next_kind = (kind + 1) % KINDS.len();
+            if !KINDS[kind](self, net) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Go on with this peer, which has requests for us or room for more of ours: send what is
+    /// left of the last answers, and no more in this call, for the held requests have their
+    /// turn before new ones; or answer every COMPLETE 9P frame. Returns false
     /// to close the connection (EOF, read error, framing violation, or a reply
     /// that cannot be built). A peer gone still has its requests run, its replies
     /// dropped (send_all), until the read finds its end. One
     /// `t_read` per call (the caller re-enters via the poll loop), so a partial
     /// frame waits for the next readable event rather than blocking mid-frame.
     pub fn service(&mut self, net: &mut Net) -> bool {
-        self.send_more();
+        if self.held_up() {
+            self.send_more();
+            return true;
+        }
         if !self.serve_frames(net) {
             return false;
         }
@@ -5499,29 +5472,39 @@ impl Conn {
     /// room for. False on a framing violation or an answer that cannot be built.
     fn serve_frames(&mut self, net: &mut Net) -> bool {
         while !self.held_up() {
-            if self.in_buf.len() < p9::P9_HDR_LEN {
-                return true; // need more header bytes
-            }
-            let hdr = match p9::peek_header(&self.in_buf) {
-                Ok(h) => h,
-                Err(_) => return false,
+            let hdr = match self.request() {
+                Ok(Some(hdr)) => hdr,
+                Ok(None) => break,
+                Err(()) => return false,
             };
-            let size = hdr.size as usize;
-            if !(p9::P9_HDR_LEN..=SRV_MSIZE_USIZE).contains(&size) {
-                return false; // framing violation
-            }
-            if self.in_buf.len() < size {
-                return true; // incomplete frame; wait for more
-            }
-            let frame: Vec<u8> = self.in_buf[..size].to_vec();
+            let rest = self.in_buf.split_off(hdr.size as usize);
+            let frame = core::mem::replace(&mut self.in_buf, rest);
             match self.dispatch(net, &frame, hdr) {
                 Disp::Fatal => return false, // unrecoverable build failure
                 Disp::Deferred => {}         // reply held (a blocking listen open)
                 Disp::Reply(rlen) => self.send_all(rlen),
             }
-            self.in_buf.drain(..size);
         }
         true
+    }
+
+    /// The first request that is here, if it is here whole. An error for bytes that are none.
+    fn request(&self) -> Result<Option<p9::Header>, ()> {
+        if self.in_buf.len() < p9::P9_HDR_LEN {
+            return Ok(None);
+        }
+        let hdr = p9::peek_header(&self.in_buf).map_err(|_| ())?;
+        let size = hdr.size as usize;
+        if !(p9::P9_HDR_LEN..=SRV_MSIZE_USIZE).contains(&size) {
+            return Err(());
+        }
+        Ok((self.in_buf.len() >= size).then_some(hdr))
+    }
+
+    /// Whether there is something to answer without another read: what the peer had no room
+    /// for the answers of. No poll tells of it, its bytes are here already.
+    pub fn has_request(&self) -> bool {
+        !self.held_up() && !matches!(self.request(), Ok(None))
     }
 
     /// The peer has not taken the last answers yet: wait for room, not for requests.
@@ -5689,7 +5672,6 @@ impl Conn {
         self.pending_writes.clear();
         self.pending_reads.clear();
         self.pending_ready.clear();
-        self.pending_weftio.clear();
         self.pending_connects.clear();
     }
 
@@ -5984,7 +5966,12 @@ impl Conn {
             // Heap scratch (a 32 KiB DATA_CHUNK stack array would overflow the
             // 256 KiB stack); cap-sized, one allocation per data Tread.
             let mut scratch = alloc::vec![0u8; cap];
-            match net.data_take(n, &mut scratch[..cap], ask) {
+            let got = if self.read_waits(n) {
+                RecvOutcome::WouldBlock
+            } else {
+                net.data_take(n, &mut scratch[..cap], ask)
+            };
+            match got {
                 RecvOutcome::Fail(e) => return self.err(tag, e),
                 // Data now: the fast path -- a recv that finds bytes never blocks.
                 RecvOutcome::Data(k) => {
@@ -6002,19 +5989,13 @@ impl Conn {
                     if ask.nowait || net.slot_nonblock(n) {
                         return self.err(tag, p9::E_AGAIN);
                     }
-                    let same = self.pending_reads.iter().filter(|p| p.slot_n == n).count();
-                    if self.pending_reads.len() >= MAX_HELD || same >= MAX_HELD_ONE {
-                        return self.err(tag, p9::E_NOBUFS);
-                    }
-                    self.pending_reads.push(PendingRead {
+                    return self.hold_read(PendingRead {
                         fid: a.fid,
                         slot_n: n,
                         tag,
                         cap,
-                        ask,
+                        into: ReadInto::Reply(ask),
                     });
-                    self.defer = true;
-                    return Ok(0); // ignored: dispatch returns Disp::Deferred
                 }
             }
         }
@@ -6084,6 +6065,22 @@ impl Conn {
         let cap = (self.msize as usize).saturating_sub(p9::P9_HDR_LEN + 4);
         let want = (a.count as usize).min(cap).min(avail.len());
         p9::build_rread(&mut self.out_buf, tag, &avail[..want])
+    }
+
+    /// Whether a read of conversation `n` is held: what comes next is its, not a later one's.
+    fn read_waits(&self, n: u32) -> bool {
+        self.pending_reads.iter().any(|p| p.slot_n == n)
+    }
+
+    /// Hold a read until something comes, or say that too many are.
+    fn hold_read(&mut self, r: PendingRead) -> Result<usize, ()> {
+        let same = self.pending_reads.iter().filter(|p| p.slot_n == r.slot_n);
+        if self.pending_reads.len() >= MAX_HELD || same.count() >= MAX_HELD_ONE {
+            return self.err(r.tag, p9::E_NOBUFS);
+        }
+        self.pending_reads.push(r);
+        self.defer = true;
+        Ok(0) // ignored: dispatch returns Disp::Deferred
     }
 
     fn h_readdir(&mut self, net: &mut Net, tmsg: &[u8], tag: u16) -> Result<usize, ()> {
@@ -6228,7 +6225,6 @@ impl Conn {
         self.pending_writes.retain(|w| w.tag != a.oldtag);
         self.pending_reads.retain(|pr| pr.tag != a.oldtag); // net-6a: drop a blocked read
         self.pending_ready.retain(|pr| pr.tag != a.oldtag); // net-6b: drop a readiness arm
-        self.pending_weftio.retain(|pw| pw.tag != a.oldtag); // Weft-6b-3: drop a blocked weft read
         self.pending_connects.retain(|pc| pc.tag != a.oldtag); // #257: drop a deferred connect
         p9::build_rflush(&mut self.out_buf, tag)
     }
@@ -6343,28 +6339,25 @@ impl Conn {
         }
         // RX (WEFT_DIR_READ): recv from the socket directly INTO the ring at
         // [off, off+len). Bytes now -> reply the count (already in the guest's
-        // shared mapping, zero-copy). An empty-but-open socket DEFERS (park a
-        // PendingWeftRead; poll_weftio recvs + replies when bytes arrive) -- a 0
-        // would look like EOF to the guest's recv() (the net-6a-1 distinction).
-        // EOF -> Rweftio(0).
-        match weft_recv_into_ring(net, n, req.off, req.len) {
+        // shared mapping, zero-copy). An empty-but-open socket DEFERS (poll_data
+        // recvs + replies when bytes arrive) -- a 0 would look like EOF to the
+        // guest's recv() (the net-6a-1 distinction). EOF -> Rweftio(0).
+        let got = if self.read_waits(n) {
+            RecvOutcome::WouldBlock
+        } else {
+            weft_recv_into_ring(net, n, req.off, req.len)
+        };
+        match got {
             RecvOutcome::Data(k) => p9::build_rweftio(&mut self.out_buf, tag, k as u32),
             RecvOutcome::Eof => p9::build_rweftio(&mut self.out_buf, tag, 0),
             RecvOutcome::Fail(e) => self.err(tag, e),
-            RecvOutcome::WouldBlock => {
-                if self.pending_weftio.len() >= MAX_FIDS {
-                    return self.err(tag, p9::E_PROTO);
-                }
-                self.pending_weftio.push(PendingWeftRead {
-                    fid: req.fid,
-                    slot_n: n,
-                    tag,
-                    off: req.off,
-                    len: req.len,
-                });
-                self.defer = true;
-                Ok(0) // ignored: dispatch returns Disp::Deferred
-            }
+            RecvOutcome::WouldBlock => self.hold_read(PendingRead {
+                fid: req.fid,
+                slot_n: n,
+                tag,
+                cap: len,
+                into: ReadInto::Ring(req.off),
+            }),
         }
     }
 

@@ -79,6 +79,23 @@ fn room(s: &tcp::Socket) -> usize {
     s.send_capacity() - s.send_queue()
 }
 
+/// Let smoltcp ask a peer for what it owes us an answer to, and give it up when it stays
+/// silent. It counts a peer's silence also when nothing is asked of it. Nor does it ask a peer
+/// without room for more: only a probe tells one that does not read from one that is gone, and
+/// brings a lost window.
+pub(super) fn ask_what_is_owed(s: &mut tcp::Socket) {
+    // An unanswered FIN is owed an answer like any byte.
+    let fin = matches!(
+        s.state(),
+        tcp::State::FinWait1 | tcp::State::Closing | tcp::State::LastAck
+    );
+    let owes = s.send_queue() > 0 || fin;
+    if owes != s.timeout().is_some() {
+        s.set_timeout(owes.then_some(SILENCE));
+        s.set_keep_alive(owes.then_some(PROBE));
+    }
+}
+
 /// Put `s` into the first free place of `set` behind `last`.
 fn add_behind(
     set: &mut SocketSet<'static>,
@@ -589,12 +606,6 @@ impl Net {
         let now = self.now_ms();
         let s = self.set_mut(n).get_mut::<tcp::Socket>(h);
         let state = s.state();
-        // An unanswered FIN is owed an answer like any byte.
-        let fin = matches!(
-            state,
-            tcp::State::FinWait1 | tcp::State::Closing | tcp::State::LastAck
-        );
-        let owes = s.send_queue() > 0 || fin;
         if let Stage::Dialing(until) = self.slots[i].tcp.stage {
             match state {
                 tcp::State::Closed => return self.tcp_dial_failed(n, p9::E_CONNREFUSED),
@@ -611,14 +622,7 @@ impl Net {
         match state {
             tcp::State::Closed | tcp::State::TimeWait => self.tcp_over(n, late),
             _ => {
-                // smoltcp counts a peer's silence also when nothing is asked of it.
-                let s = self.set_mut(n).get_mut::<tcp::Socket>(h);
-                // Nor does it ask a peer without room for more: only a probe tells one
-                // that does not read from one that is gone, and brings a lost window.
-                if owes != s.timeout().is_some() {
-                    s.set_timeout(owes.then_some(SILENCE));
-                    s.set_keep_alive(owes.then_some(PROBE));
-                }
+                ask_what_is_owed(self.set_mut(n).get_mut::<tcp::Socket>(h));
             }
         }
     }

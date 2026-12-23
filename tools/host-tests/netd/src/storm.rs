@@ -3,7 +3,7 @@
 //! an assumption that does not hold are panics, and a panic is the end of /net), and when
 //! they are gone nothing of theirs is left.
 use super::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -83,76 +83,127 @@ fn dotted(ip: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
 }
 
-/// A program that uses /net, over a 9P connection of its own.
+struct Asked {
+    /// How many bytes it may be answered with.
+    most: u32,
+    fid: u32,
+    /// The how manieth request it was.
+    nth: u64,
+}
+
+/// A program that uses /net, over a 9P connection of its own. It asks and goes on: netd
+/// serves it in its rounds.
 struct Program {
-    conn: Conn,
-    _theirs: UnixStream,
+    /// netd's end.
+    conn: i64,
     ours: UnixStream,
+    /// What its connection has had no room for.
+    unsent: Vec<u8>,
     input: Vec<u8>,
     tag: u16,
-    /// The requests nobody has answered, by tag: how many bytes each may be answered with.
-    open: HashMap<u16, u32>,
+    /// The requests nobody has answered, by tag.
+    open: HashMap<u16, Asked>,
+    asked: u64,
+    /// The answers in the order they came: the tag and how the body begins.
+    heard: Vec<(u16, Vec<u8>)>,
     /// What each Tflush let go of.
     flushed: HashMap<u16, u16>,
     /// It takes no answers.
     deaf: bool,
+    /// It has sent what is no request.
+    broken: bool,
 }
 
 impl Program {
-    fn new(net: &mut Net) -> Program {
-        let (theirs, ours) = UnixStream::pair().unwrap();
-        ours.set_nonblocking(true).unwrap();
-        theirs.set_nonblocking(true).unwrap();
-        roomy(theirs.as_raw_fd());
-        roomy(ours.as_raw_fd());
+    fn new(m: &mut Box9) -> Program {
+        let (conn, ours) = connect(&mut m.clients);
         let mut p = Program {
-            conn: Conn::new(theirs.as_raw_fd() as i64),
-            _theirs: theirs,
+            conn,
             ours,
+            unsent: Vec::new(),
             input: Vec::new(),
             tag: 0,
             open: HashMap::new(),
+            asked: 0,
+            heard: Vec::new(),
             flushed: HashMap::new(),
             deaf: false,
+            broken: false,
         };
         let mut v = SRV_MSIZE.to_le_bytes().to_vec();
         text(&mut v, b"9P2000.L");
-        assert!(p.ask(net, p9::P9_TVERSION, &v, SRV_MSIZE));
-        assert!(p.attach(net));
-        p
-    }
-
-    fn attach(&mut self, net: &mut Net) -> bool {
+        p.ask(p9::P9_TVERSION, &v, SRV_MSIZE);
         let mut a = 1u32.to_le_bytes().to_vec();
         a.extend(p9::P9_NOFID.to_le_bytes());
         a.extend([0; 8]);
-        self.ask(net, p9::P9_TATTACH, &a, 99)
+        p.ask(p9::P9_TATTACH, &a, 99);
+        p.settle(m);
+        assert!(p.open.is_empty());
+        p
     }
 
-    /// Whether netd keeps the connection.
-    fn send(&mut self, net: &mut Net, frame: &[u8]) -> bool {
-        assert_eq!(self.ours.write(frame).unwrap(), frame.len());
-        self.serve(net)
-    }
-
-    /// netd goes on with this program as far as it can.
-    fn serve(&mut self, net: &mut Net) -> bool {
-        while unread(self.conn.handle()) > 0 || self.conn.held_up() {
-            if !self.conn.service(net) {
-                return false;
-            }
-            self.hear();
-            if self.deaf && self.conn.held_up() {
-                break;
+    fn send(&mut self, bytes: &[u8]) {
+        self.unsent.extend(bytes);
+        while !self.unsent.is_empty() {
+            match self.ours.write(&self.unsent) {
+                Ok(n) => drop(self.unsent.drain(..n)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                // netd let go of it.
+                Err(_) => self.unsent.clear(),
             }
         }
-        self.hear();
-        true
     }
 
-    fn ask(&mut self, net: &mut Net, kind: u8, body: &[u8], most: u32) -> bool {
+    fn ask(&mut self, kind: u8, body: &[u8], most: u32) -> u16 {
         let f = self.request(kind, body, most);
-        self.send(net, &f)
+        self.send(&f);
+        self.tag
+    }
+
+    /// Its part of a round: it takes the answers and sends on. Whether netd still has it.
+    fn go_on(&mut self, m: &Box9) -> bool {
+        self.hear();
+        self.send(&[]);
+        m.conn(self.conn).is_some()
+    }
+
+    /// Rounds until two of them have found nothing more to do for it. Whether netd still
+    /// has it.
+    fn settle(&mut self, m: &mut Box9) -> bool {
+        let mut quiet = 0;
+        for _ in 0..10_000 {
+            m.round();
+            if !self.go_on(m) {
+                return false;
+            }
+            let busy = !self.unsent.is_empty() || m.busy(self.conn);
+            quiet = if busy { 0 } else { quiet + 1 };
+            if quiet == 2 {
+                return true;
+            }
+        }
+        panic!("netd never comes to an end with it");
+    }
+
+    /// Every request has its answer but those that wait in netd for theirs.
+    fn none_forgotten(&mut self, m: &mut Box9) {
+        assert!(!self.deaf);
+        if !self.settle(m) {
+            return;
+        }
+        let c = m.conn(self.conn).unwrap();
+        let mut held: Vec<u16> = Vec::new();
+        held.extend(c.pending_reads.iter().map(|p| p.tag));
+        held.extend(c.pending_writes.iter().map(|p| p.tag));
+        held.extend(c.pending_ready.iter().map(|p| p.tag));
+        held.extend(c.pending_connects.iter().map(|p| p.tag));
+        held.extend(c.queries.iter().filter_map(|q| Some(q.deferred?.0)));
+        let calls = m.net.pending.iter().filter(|p| p.conn_id == self.conn);
+        held.extend(calls.map(|p| p.tag));
+        held.sort();
+        let mut open: Vec<u16> = self.open.keys().copied().collect();
+        open.sort();
+        assert_eq!(held, open, "held and unanswered");
     }
 
     fn request(&mut self, kind: u8, body: &[u8], most: u32) -> Vec<u8> {
@@ -160,7 +211,10 @@ impl Program {
         while self.open.contains_key(&self.tag) {
             self.tag += 1;
         }
-        self.open.insert(self.tag, most);
+        self.asked += 1;
+        let fid = body.first_chunk().map_or(0, |b| u32::from_le_bytes(*b));
+        let nth = self.asked;
+        self.open.insert(self.tag, Asked { most, fid, nth });
         let mut f = (7 + body.len() as u32).to_le_bytes().to_vec();
         f.push(kind);
         f.extend(self.tag.to_le_bytes());
@@ -174,8 +228,7 @@ impl Program {
             return;
         }
         let mut b = [0u8; 65536];
-        while let Ok(n) = self.ours.read(&mut b) {
-            assert!(n > 0);
+        while let Ok(n @ 1..) = self.ours.read(&mut b) {
             self.input.extend(&b[..n]);
         }
         while self.input.len() >= 7 {
@@ -186,11 +239,21 @@ impl Program {
             }
             let f: Vec<u8> = self.input.drain(..len).collect();
             let tag = u16::from_le_bytes([f[5], f[6]]);
+            self.heard.push((tag, f[7..len.min(23)].to_vec()));
             let most = self.open.remove(&tag);
-            assert!(most.is_some(), "an answer nobody waits for: {:?}", &f[..11.min(len)]);
+            assert!(
+                most.is_some(),
+                "an answer nobody waits for: {:?}",
+                &f[..11.min(len)]
+            );
             if [p9::P9_TREAD + 1, p9::P9_TREADDIR + 1].contains(&f[4]) {
                 let n = u32::from_le_bytes(f[7..11].try_into().unwrap());
-                assert!(n <= most.unwrap() && n as usize == len - 11);
+                assert!(n <= most.unwrap().most && n as usize == len - 11);
+            } else if f[4] == p9::P9_TCLUNK + 1 {
+                // What waited on the fid is dropped with it: the kernel has nothing under
+                // way on a file it lets go of.
+                let c = most.unwrap();
+                self.open.retain(|_, a| a.fid != c.fid || a.nth > c.nth);
             }
             if let Some(old) = self.flushed.remove(&tag) {
                 self.open.remove(&old);
@@ -199,8 +262,10 @@ impl Program {
     }
 
     /// One of the files it has, as netd knows them.
-    fn file(&self, d: &mut Dice) -> (u32, u64) {
-        let mut all: Vec<_> = self.conn.fids.iter().map(|(k, f)| (*k, f.path)).collect();
+    fn file(&self, m: &Box9, d: &mut Dice) -> (u32, u64) {
+        let fids = m.conn(self.conn).map(|c| c.fids.iter());
+        let fids = fids.into_iter().flatten();
+        let mut all: Vec<_> = fids.map(|(k, f)| (*k, f.path)).collect();
         all.sort();
         match all.len() {
             0 => (0, 0),
@@ -208,10 +273,15 @@ impl Program {
         }
     }
 
-    /// One request, mostly one that makes sense. False when netd ends the connection.
-    fn act(&mut self, net: &mut Net, d: &mut Dice) -> bool {
-        let (fid, path) = self.file(d);
-        let kind = if is_conn(path) { conn_filekind(path) } else { 99 };
+    /// One request, mostly one that makes sense.
+    fn act(&mut self, m: &Box9, d: &mut Dice) {
+        let net = &m.net;
+        let (fid, path) = self.file(m, d);
+        let kind = if is_conn(path) {
+            conn_filekind(path)
+        } else {
+            99
+        };
         let mut b = fid.to_le_bytes().to_vec();
         match d.n(100) {
             0..30 => {
@@ -221,12 +291,10 @@ impl Program {
                 w.extend(new.to_le_bytes());
                 w.extend((names.len() as u16).to_le_bytes());
                 names.iter().for_each(|n| text(&mut w, n));
-                if !self.ask(net, p9::P9_TWALK, &w, 999) {
-                    return false;
-                }
+                self.ask(p9::P9_TWALK, &w, 999);
                 let mut o = new.to_le_bytes().to_vec();
                 o.extend(d.of(&[0u32, 1, 2, 2, 2, 0o4002, 0x8000_0000]).to_le_bytes());
-                self.ask(net, p9::P9_TLOPEN, &o, 99)
+                self.ask(p9::P9_TLOPEN, &o, 99);
             }
             30..62 => {
                 let data = what_to_write(net, d, path);
@@ -234,49 +302,55 @@ impl Program {
                 b.extend(at.to_le_bytes());
                 b.extend((data.len() as u32).to_le_bytes());
                 b.extend(data);
-                self.ask(net, p9::P9_TWRITE, &b, 99)
+                self.ask(p9::P9_TWRITE, &b, 99);
             }
             62..80 => {
                 let n = d.of(&[0, 1, 4, 51, 52, 1452, 8192, 32757, 32768, u32::MAX]);
                 b.extend(an_offset(d).to_le_bytes());
                 b.extend(n.to_le_bytes());
-                self.ask(net, p9::P9_TREAD, &b, n)
+                self.ask(p9::P9_TREAD, &b, n);
             }
             80..83 => {
                 b.extend(u64::MAX.to_le_bytes());
-                self.ask(net, p9::P9_TGETATTR, &b, 999)
+                self.ask(p9::P9_TGETATTR, &b, 999);
             }
             83..85 => {
                 let n = d.of(&[0, 1, 30, 300, 32757, u32::MAX]);
                 b.extend((d.edge() as u64 % 400).to_le_bytes());
                 b.extend(n.to_le_bytes());
-                self.ask(net, p9::P9_TREADDIR, &b, n)
+                self.ask(p9::P9_TREADDIR, &b, n);
             }
-            85..89 => fid == 1 || self.ask(net, p9::P9_TCLUNK, &b, 9),
+            85..89 if fid == 1 => {}
+            85..89 => {
+                self.ask(p9::P9_TCLUNK, &b, 9);
+            }
             89..92 => {
                 let mut old: Vec<u16> = self.open.keys().copied().collect();
                 old.sort();
                 let Some(&old) = old.get(d.n(9) as usize) else {
-                    return true;
+                    return;
                 };
                 self.tag = if self.tag == 60000 { 1 } else { self.tag };
                 self.flushed.insert(self.next_tag(), old);
-                self.ask(net, p9::P9_TFLUSH, &old.to_le_bytes(), 9)
+                self.ask(p9::P9_TFLUSH, &old.to_le_bytes(), 9);
             }
             92..94 => {
-                let kept = self.ask(net, p9::P9_TWEFT, &b, 99);
                 let n = path_conn_n(path).map(|n| &net.slots[n as usize].weft);
                 if let Some(Some(w)) = n {
                     // The bytes that add up to the most.
                     let ring = (w.ring_va as usize + 4096) as *mut u8;
                     unsafe { ring.write_bytes(0xff, w.ring_size as usize - 4096) };
                 }
-                kept
+                self.ask(p9::P9_TWEFT, &b, 99);
             }
             94..97 => {
                 let (at, n) = (d.edge() >> d.n(24), d.edge() >> d.n(24));
-                b.extend([at, n, d.of(&[0u32, 1, 1, 2, 9])].map(u32::to_le_bytes).concat());
-                self.ask(net, p9::P9_TWEFTIO, &b, 99)
+                b.extend(
+                    [at, n, d.of(&[0u32, 1, 1, 2, 9])]
+                        .map(u32::to_le_bytes)
+                        .concat(),
+                );
+                self.ask(p9::P9_TWEFTIO, &b, 99);
             }
             97 => {
                 let (kind, n) = (d.n(256) as u8, d.n(60) as usize);
@@ -284,21 +358,74 @@ impl Program {
                 junk[..n.min(4)].copy_from_slice(&fid.to_le_bytes()[..n.min(4)]);
                 // A new version lets go of everything.
                 if kind == p9::P9_TVERSION {
-                    return true;
+                    return;
                 }
-                self.ask(net, kind, &junk, u32::MAX)
+                self.ask(kind, &junk, u32::MAX);
             }
             98 if d.one_in(20) => {
                 // No frame at all.
                 let n = 7 + d.n(40) as usize;
                 let mut f = d.bytes(n);
                 f[..4].copy_from_slice(&d.of(&[0, 6, 32769, u32::MAX]).to_le_bytes());
-                let kept = self.send(net, &f);
-                assert!(!kept);
-                kept
+                self.send(&f);
+                self.broken = true;
             }
-            _ => true,
+            _ => {}
         }
+    }
+
+    /// Open `path` as `fid`.
+    fn open_as(&mut self, m: &mut Box9, fid: u32, path: &str) {
+        let names: Vec<&str> = path.split('/').collect();
+        let mut w = 1u32.to_le_bytes().to_vec();
+        w.extend(fid.to_le_bytes());
+        w.extend((names.len() as u16).to_le_bytes());
+        names.iter().for_each(|n| text(&mut w, n.as_bytes()));
+        self.ask(p9::P9_TWALK, &w, 999);
+        let mut o = fid.to_le_bytes().to_vec();
+        o.extend(2u32.to_le_bytes());
+        let t = self.ask(p9::P9_TLOPEN, &o, 99);
+        self.settle(m);
+        assert!(!self.open.contains_key(&t), "{path}");
+    }
+
+    fn read(&mut self, fid: u32, at: u64, n: u32) -> u16 {
+        let mut b = fid.to_le_bytes().to_vec();
+        b.extend(at.to_le_bytes());
+        b.extend(n.to_le_bytes());
+        self.ask(p9::P9_TREAD, &b, n)
+    }
+
+    fn write(&mut self, fid: u32, at: u64, data: &[u8]) -> u16 {
+        let mut b = fid.to_le_bytes().to_vec();
+        b.extend(at.to_le_bytes());
+        b.extend((data.len() as u32).to_le_bytes());
+        b.extend(data);
+        self.ask(p9::P9_TWRITE, &b, 99)
+    }
+
+    /// A datagram conversation of its own on 127.0.0.1!`port`: its number, `fid` its `data`
+    /// and `fid` + 1 its `ctl`.
+    fn datagrams(&mut self, m: &mut Box9, fid: u32, port: u16) {
+        self.open_as(m, fid, "udp/socket");
+        let path = m.conn(self.conn).unwrap().fids[&fid].path;
+        let n = m.net.slots[conn_n(path) as usize].number;
+        self.open_as(m, fid + 1, &format!("udp/{n}/ctl"));
+        self.write(fid + 1, 0, format!("announce 127.0.0.1!{port}").as_bytes());
+        self.settle(m);
+        assert!(self.open.is_empty());
+    }
+
+    /// Send `n` bytes to 127.0.0.1!`port`.
+    fn throw(&mut self, fid: u32, port: u16, n: usize) -> u16 {
+        let mut b = header([127, 0, 0, 1], port);
+        b.resize(b.len() + n, 7);
+        self.write(fid, ADDR, &b)
+    }
+
+    /// Which answer the one to `tag` was, counted from the first.
+    fn place(&self, tag: u16) -> Option<usize> {
+        self.heard.iter().position(|h| h.0 == tag)
     }
 
     fn next_tag(&self) -> u16 {
@@ -308,23 +435,15 @@ impl Program {
         }
         t
     }
-
-    /// Its part of a pass of the serve loop.
-    fn pass(&mut self, net: &mut Net) {
-        assert!(self.serve(net));
-        assert!(self.conn.poll_dns(net));
-        assert!(self.conn.poll_data(net));
-        assert!(self.conn.poll_writes(net));
-        assert!(self.conn.poll_weftio(net));
-        assert!(self.conn.poll_ready(net));
-        assert!(self.conn.poll_connects(net));
-        self.hear();
-    }
 }
 
 /// A file of /net: mostly one that is there.
 fn a_path(net: &Net, d: &mut Dice) -> Vec<Vec<u8>> {
-    let s = |all: &[&str]| all.iter().map(|n| n.as_bytes().to_vec()).collect::<Vec<_>>();
+    let s = |all: &[&str]| {
+        all.iter()
+            .map(|n| n.as_bytes().to_vec())
+            .collect::<Vec<_>>()
+    };
     let proto = d.of(&["tcp", "tcp", "tcp", "udp", "udp", "icmp"]);
     match d.n(16) {
         0..4 => s(&[proto, d.of(&["clone", "socket", "stats"])]),
@@ -351,7 +470,16 @@ fn a_path(net: &Net, d: &mut Dice) -> Vec<Vec<u8>> {
 }
 
 fn an_offset(d: &mut Dice) -> u64 {
-    let marks = [ASK, NOWAIT, PEEK, ADDR, REST, ENDS, p9::P9_DATA_READY, p9::P9_POLL_SNAPSHOT];
+    let marks = [
+        ASK,
+        NOWAIT,
+        PEEK,
+        ADDR,
+        REST,
+        ENDS,
+        p9::P9_DATA_READY,
+        p9::P9_POLL_SNAPSHOT,
+    ];
     match d.n(8) {
         0 => d.edge() as u64,
         1 => u64::MAX - d.n(3) as u64,
@@ -368,9 +496,14 @@ fn what_to_write(net: &Net, d: &mut Dice, path: u64) -> Vec<u8> {
         P_CS => match d.n(4) {
             0 => format!("tcp!{host}!{port}"),
             1 => "tcp!localhost!http".into(),
-            _ => format!("net!{}.example.org!80", ["a", "bb"][d.n(2) as usize].repeat(d.n(40) as usize)),
+            _ => format!(
+                "net!{}.example.org!80",
+                ["a", "bb"][d.n(2) as usize].repeat(d.n(40) as usize)
+            ),
         },
-        P_DNS => ["example.org", "a.b", "", ".", "x.local", "example.org ip"][d.n(6) as usize].into(),
+        P_DNS => {
+            ["example.org", "a.b", "", ".", "x.local", "example.org ip"][d.n(6) as usize].into()
+        }
         P_IPIFC_0_CTL if !d.one_in(8) => return Vec::new(),
         P_IPIFC_0_CTL => match d.n(4) {
             0 => format!("add {host} {} {}", d.n(34), dotted(d.host())),
@@ -380,12 +513,19 @@ fn what_to_write(net: &Net, d: &mut Dice, path: u64) -> Vec<u8> {
         },
         _ if is_conn(path) && conn_filekind(path) == FK_CTL => match d.n(24) {
             0..7 => format!("connect {host}!{port}"),
-            7 | 8 => format!("connect {host}!{port} {}!{}", ["*", &host][d.n(2) as usize], d.port()),
+            7 | 8 => format!(
+                "connect {host}!{port} {}!{}",
+                ["*", &host][d.n(2) as usize],
+                d.port()
+            ),
             9..13 => format!("announce *!{port}"),
             13 => format!("announce {host}!{port}"),
             14 => format!("bind {}!{port}", ["*", &host][d.n(2) as usize]),
             15 => "hangup".into(),
-            16..19 => format!("shutdown {}", ["read", "write", "write", "both", "x"][d.n(5) as usize]),
+            16..19 => format!(
+                "shutdown {}",
+                ["read", "write", "write", "both", "x"][d.n(5) as usize]
+            ),
             19 => format!("nonblock {}", d.n(2)),
             20 => ["headers", "disconnect", "announce", "connect", "ttl 5"][d.n(5) as usize].into(),
             _ => return Vec::new(),
@@ -505,10 +645,15 @@ impl Network {
                     _ => Some(asked.to_vec()),
                 };
                 let Some(said) = said else { return };
-                let mut u = [dp, sp, 8 + said.len() as u16, 0].map(u16::to_be_bytes).concat();
+                let mut u = [dp, sp, 8 + said.len() as u16, 0]
+                    .map(u16::to_be_bytes)
+                    .concat();
                 u.extend(said);
                 let (who, whom) = if dp == 67 {
-                    ([10, 0, 0, 2], d.of(&[[255; 4], [10, 0, 0, 1], [10, 0, 0, 7]]))
+                    (
+                        [10, 0, 0, 2],
+                        d.of(&[[255; 4], [10, 0, 0, 1], [10, 0, 0, 7]]),
+                    )
                 } else {
                     (to, from)
                 };
@@ -520,7 +665,14 @@ impl Network {
 
     /// The other end of a TCP connection, which has no memory but for windows: what it says
     /// next is in what it is told.
-    fn segment(&mut self, d: &mut Dice, f: &[u8], from: [u8; 4], to: [u8; 4], out: &mut Vec<Vec<u8>>) {
+    fn segment(
+        &mut self,
+        d: &mut Dice,
+        f: &[u8],
+        from: [u8; 4],
+        to: [u8; 4],
+        out: &mut Vec<Vec<u8>>,
+    ) {
         let (sp, dp, seq, ack, flags) = (half(f, 34), half(f, 36), word(f, 38), word(f, 42), f[47]);
         let head = (f[46] >> 4) as usize * 4;
         let len = half(f, 16) as usize - 20 - head;
@@ -587,7 +739,9 @@ impl Network {
     /// A stranger's call.
     fn call(&mut self, d: &mut Dice, out: &mut Vec<Vec<u8>>) {
         let who = [10, 0, 0, 2 + d.n(4) as u8];
-        let mut b = [1024 + d.n(4000) as u16, 80 + d.n(4) as u16].map(u16::to_be_bytes).concat();
+        let mut b = [1024 + d.n(4000) as u16, 80 + d.n(4) as u16]
+            .map(u16::to_be_bytes)
+            .concat();
         b.extend(d.edge().to_be_bytes());
         b.extend([0; 4]);
         let options = options(d);
@@ -611,7 +765,11 @@ fn options(d: &mut Dice) -> Vec<u8> {
         o.extend([4, 2, 1, 1]);
     }
     if !d.one_in(4) {
-        let by = if d.one_in(4) { d.n(256) as u8 } else { d.n(15) as u8 };
+        let by = if d.one_in(4) {
+            d.n(256) as u8
+        } else {
+            d.n(15) as u8
+        };
         o.extend([1, 3, 3, by]);
     }
     if d.one_in(4) {
@@ -640,7 +798,11 @@ fn lease(d: &mut Dice, asked: &[u8]) -> Option<Vec<u8>> {
         }
         o = &o[2 + o[1] as usize..];
     }
-    let mine = if d.one_in(12) { d.host() } else { [10, 0, 0, d.of(&[1, 1, 7])] };
+    let mine = if d.one_in(12) {
+        d.host()
+    } else {
+        [10, 0, 0, d.of(&[1, 1, 7])]
+    };
     q[0] = 2;
     q[16..20].copy_from_slice(&mine);
     q.extend([99, 130, 83, 99, 53, 1]);
@@ -650,10 +812,18 @@ fn lease(d: &mut Dice, asked: &[u8]) -> Option<Vec<u8>> {
         _ => 5,
     });
     q.extend([54, 4, 10, 0, 0, 2, 1, 4]);
-    q.extend(if d.one_in(12) { d.edge().to_be_bytes() } else { [255, 255, 255, 0] });
+    q.extend(if d.one_in(12) {
+        d.edge().to_be_bytes()
+    } else {
+        [255, 255, 255, 0]
+    });
     for code in [51, 58, 59] {
         if code == 51 || d.one_in(2) {
-            let secs = if d.one_in(6) { d.edge() } else { d.of(&[60, 100, 600, 1000]) };
+            let secs = if d.one_in(6) {
+                d.edge()
+            } else {
+                d.of(&[60, 100, 600, 1000])
+            };
             q.extend([code, 4]);
             q.extend(secs.to_be_bytes());
         }
@@ -706,7 +876,11 @@ fn names(d: &mut Dice, asked: &[u8]) -> Option<Vec<u8>> {
         };
         q.extend([kind, 1].map(u16::to_be_bytes).concat());
         q.extend(d.edge().to_be_bytes());
-        let len = if d.one_in(12) { d.edge() as u16 } else { data.len() as u16 };
+        let len = if d.one_in(12) {
+            d.edge() as u16
+        } else {
+            data.len() as u16
+        };
         q.extend(len.to_be_bytes());
         q.extend(data);
     }
@@ -765,7 +939,11 @@ impl End {
             match m.read(self.d, ASK | NOWAIT, 1 + d.n(20_000)) {
                 Ok(b) => {
                     let good = |(k, b): (usize, &u8)| *b == byte(other.0, self.read + k);
-                    assert!(b.iter().enumerate().all(good), "other bytes at {}", self.read);
+                    assert!(
+                        b.iter().enumerate().all(good),
+                        "other bytes at {}",
+                        self.read
+                    );
                     self.read += b.len();
                     self.ended = b.is_empty();
                 }
@@ -840,53 +1018,303 @@ fn a_bad_cable_changes_nothing() {
     }
 }
 
+/// A look at a datagram that stays: as many answers of the largest size as one asks for.
+const LOOK: u64 = ASK | PEEK;
+
 #[test]
 fn who_takes_no_answers_holds_up_nobody() {
-    let net = &mut alone().net;
-    let (mut p, mut other) = (Program::new(net), Program::new(net));
-    let mut call = |p: &mut Program, kind: u8, body: &[&[u8]]| {
-        assert!(p.ask(net, kind, &body.concat(), 32768));
-    };
-    let fid = |n: u32| n.to_le_bytes();
-    let name = |s: &str| [&(s.len() as u16).to_le_bytes()[..], s.as_bytes()].concat();
-    // A datagram to itself, looked at a hundred times.
-    for (n, file) in [(2, "socket"), (3, "1")] {
-        let more: &[&str] = if n == 3 { &["ctl"] } else { &[] };
-        let names = [&["udp", file][..], more].concat();
-        let many = (names.len() as u16).to_le_bytes();
-        let all: Vec<u8> = names.iter().flat_map(|s| name(s)).collect();
-        call(&mut p, p9::P9_TWALK, &[&fid(1), &fid(n), &many, &all]);
-        call(&mut p, p9::P9_TLOPEN, &[&fid(n), &2u32.to_le_bytes()]);
-    }
-    let verb = b"announce 127.0.0.1!5000";
-    call(&mut p, p9::P9_TWRITE, &[&fid(3), &[0; 8], &(verb.len() as u32).to_le_bytes(), verb]);
-    let mut m = header([127, 0, 0, 1], 5000);
-    m.resize(52 + 32000, 7);
-    let len = (m.len() as u32).to_le_bytes();
-    call(&mut p, p9::P9_TWRITE, &[&fid(2), &ADDR.to_le_bytes(), &len, &m]);
+    let m = &mut alone();
+    let (mut p, mut other) = (Program::new(m), Program::new(m));
+    p.datagrams(m, 2, 5000);
+    p.throw(2, 5000, 32000);
+    p.settle(m);
     assert!(p.open.is_empty());
+    // It looks at its datagram a hundred times and takes no answer.
     p.deaf = true;
-    let look = [(ASK | PEEK).to_le_bytes().to_vec(), 32000u32.to_le_bytes().to_vec()].concat();
-    let look = [&fid(2)[..], &look].concat();
-    let many: Vec<u8> = (0..100).flat_map(|_| p.request(p9::P9_TREAD, &look, 32768)).collect();
-    assert!(p.send(net, &many));
-    assert!(p.conn.held_up() && p.conn.unsent.len() <= SRV_MSIZE_USIZE);
-    assert!(other.ask(net, p9::P9_TGETATTR, &[&fid(1)[..], &[0; 8]].concat(), 999));
+    (0..100).for_each(|_| drop(p.read(2, LOOK, 32000)));
+    (0..20).for_each(|_| m.round());
+    let c = m.conn(p.conn).unwrap();
+    assert!(c.held_up() && c.unsent.len() <= SRV_MSIZE_USIZE);
+    let mut b = 1u32.to_le_bytes().to_vec();
+    b.extend([0; 8]);
+    other.ask(p9::P9_TGETATTR, &b, 999);
+    other.settle(m);
     assert!(other.open.is_empty());
     // It gets every one of them once it takes them.
     p.deaf = false;
-    assert!(p.serve(net));
+    p.settle(m);
     assert!(p.open.is_empty());
     // One that goes is gone, whatever it left.
     p.deaf = true;
-    let many: Vec<u8> = (0..100).flat_map(|_| p.request(p9::P9_TREAD, &look, 32768)).collect();
-    assert!(p.send(net, &many));
-    drop(std::mem::replace(&mut p.ours, UnixStream::pair().unwrap().0));
-    p.conn.hung_up(net);
-    while p.conn.service(net) {}
-    assert!(!p.conn.held_up());
-    p.conn.teardown(net);
-    assert!(net.slots.iter().all(|s| !s.used));
+    (0..100).for_each(|_| drop(p.read(2, LOOK, 32000)));
+    (0..20).for_each(|_| m.round());
+    assert!(m.conn(p.conn).unwrap().held_up());
+    let conn = p.conn;
+    drop(p);
+    (0..20).for_each(|_| m.round());
+    assert!(m.conn(conn).is_none());
+    assert!(m.net.slots.iter().all(|s| !s.used));
+}
+
+/// The whole machine is one connection to netd. A program that asks and asks, and has every
+/// answer at once, does not keep another's request from its answer.
+#[test]
+fn who_asks_without_end_holds_up_nobody() {
+    let m = &mut alone();
+    let (mut p, mut other) = (Program::new(m), Program::new(m));
+    p.datagrams(m, 2, 5000);
+    p.datagrams(m, 4, 5001);
+    p.throw(2, 5000, 32000);
+    p.settle(m);
+    let waits = p.read(4, ASK, 99);
+    p.settle(m);
+    assert_eq!(p.open.len(), 1);
+    other.open_as(m, 2, "udp/socket");
+    let mut came = None;
+    for round in 0..60 {
+        while p.open.len() < 60 {
+            p.read(2, LOOK, 32000);
+        }
+        if round == 20 {
+            assert!(m.conn(p.conn).unwrap().has_request() || m.conn(p.conn).unwrap().held_up());
+            other.throw(2, 5001, 3);
+        }
+        m.round();
+        other.hear();
+        p.go_on(m);
+        came = came.or(p.place(waits).map(|_| round));
+    }
+    assert!(came.is_some_and(|r| r < 30), "{came:?}");
+}
+
+/// Nor do many held requests of one kind that come true together keep one of another kind.
+#[test]
+fn every_kind_of_request_has_its_turn() {
+    let m = &mut alone();
+    let (mut p, mut other) = (Program::new(m), Program::new(m));
+    p.datagrams(m, 2, 5000);
+    (0..12).for_each(|_| drop(p.read(2, LOOK, 32000)));
+    let arm = p.read(2, p9::P9_DATA_READY | POLLIN as u64, 4);
+    p.settle(m);
+    assert_eq!(p.open.len(), 13);
+    p.heard.clear();
+    other.open_as(m, 2, "udp/socket");
+    other.throw(2, 5000, 32000);
+    other.settle(m);
+    p.settle(m);
+    assert_eq!(p.heard.len(), 13);
+    assert!(p.place(arm).unwrap() < 6, "{:?}", p.place(arm));
+}
+
+/// What netd had no room for the answers of is answered once there is, with no word more from
+/// the program: also when another answer, a call that came, has left in between.
+#[test]
+fn a_request_that_is_here_is_not_forgotten() {
+    let m = &mut alone();
+    let (mut p, mut other) = (Program::new(m), Program::new(m));
+    p.datagrams(m, 2, 5000);
+    p.throw(2, 5000, 32000);
+    p.open_as(m, 4, "tcp/clone");
+    p.write(4, 0, b"announce 127.0.0.1!80");
+    p.settle(m);
+    assert!(p.open.is_empty());
+    let path = m.conn(p.conn).unwrap().fids[&4].path;
+    let n = m.net.slots[conn_n(path) as usize].number.to_string();
+    let mut w = 1u32.to_le_bytes().to_vec();
+    w.extend(5u32.to_le_bytes());
+    w.extend(3u16.to_le_bytes());
+    ["tcp", &n, "listen"].map(|s| text(&mut w, s.as_bytes()));
+    p.ask(p9::P9_TWALK, &w, 999);
+    let mut o = 5u32.to_le_bytes().to_vec();
+    o.extend(2u32.to_le_bytes());
+    let call = p.ask(p9::P9_TLOPEN, &o, 99);
+    p.settle(m);
+    assert_eq!(p.open.len(), 1);
+    other.open_as(m, 2, "tcp/clone");
+    p.deaf = true;
+    p.heard.clear();
+    (0..20).for_each(|_| drop(p.read(2, LOOK, 32000)));
+    (0..20).for_each(|_| m.round());
+    assert!(m.conn(p.conn).unwrap().held_up());
+    // It takes what is there at the moment the call comes.
+    other.write(2, 0, b"connect 127.0.0.1!80");
+    m.clients.wait(&mut m.net);
+    p.deaf = false;
+    p.hear();
+    p.deaf = true;
+    m.net.poll(&mut m.nic);
+    m.net.poll(&mut m.nic);
+    m.clients.answer(&mut m.net);
+    assert!(!m.conn(p.conn).unwrap().held_up(), "the call came before");
+    m.clients.wait(&mut m.net);
+    assert_eq!(libthyla_rs::slept(), 0);
+    p.deaf = false;
+    for _ in 0..40 {
+        m.round();
+        p.hear();
+    }
+    assert!(p.place(call).is_some());
+    assert!(p.open.is_empty(), "{} have no answer", p.open.len());
+}
+
+/// Two reads of one conversation in flight get what comes in their order, whatever comes
+/// between them in one breath, and wherever the bytes go.
+#[test]
+fn reads_in_flight_keep_their_order() {
+    let m = &mut alone();
+    let mut p = Program::new(m);
+    p.datagrams(m, 2, 5000);
+    p.ask(p9::P9_TWEFT, &2u32.to_le_bytes(), 99);
+    p.settle(m);
+    let ring = |p: &mut Program| {
+        let b = [2, 0, 64, p9::WEFT_DIR_READ].map(u32::to_le_bytes).concat();
+        p.ask(p9::P9_TWEFTIO, &b, 99)
+    };
+    let plain = |p: &mut Program| p.read(2, ASK, 99);
+    let kinds: [&dyn Fn(&mut Program) -> u16; 2] = [&plain, &ring];
+    for (first, second) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let one = kinds[first](&mut p);
+        p.settle(m);
+        assert_eq!(p.open.len(), 1);
+        p.throw(2, 5000, 1);
+        let two = kinds[second](&mut p);
+        let none = p.read(2, ASK | NOWAIT, 99);
+        p.throw(2, 5000, 2);
+        p.settle(m);
+        assert!(p.open.is_empty());
+        let got = |t| u32::from_le_bytes(p.heard[p.place(t).unwrap()].1[..4].try_into().unwrap());
+        assert_eq!((got(one), got(two), got(none)), (1, 2, p9::E_AGAIN));
+        p.heard.clear();
+    }
+}
+
+/// How long netd sleeps, and that it takes no more connections than it has room for.
+#[test]
+fn it_sleeps_while_nobody_wants_anything() {
+    let dir = std::env::temp_dir().join(format!("netd-{}", std::process::id()));
+    let _ = std::fs::remove_file(&dir);
+    let listener = std::os::unix::net::UnixListener::bind(&dir).unwrap();
+    let m = &mut alone();
+    let own = std::mem::replace(&mut m.clients, Clients::new(listener.as_raw_fd() as i64));
+    m.round();
+    assert!(libthyla_rs::slept() >= 50);
+    let mut callers: Vec<_> = (0..MAX_CONNS + 2)
+        .map(|_| UnixStream::connect(&dir).unwrap())
+        .collect();
+    std::fs::remove_file(&dir).unwrap();
+    for _ in 0..30 {
+        m.round();
+    }
+    assert_eq!(m.clients.conns.len(), MAX_CONNS);
+    assert!(!m.clients.wait(&mut m.net), "somebody was served");
+    assert!(libthyla_rs::slept() >= 50);
+    callers.drain(..3);
+    for _ in 0..30 {
+        m.round();
+    }
+    assert_eq!(m.clients.conns.len(), MAX_CONNS - 1);
+    drop(std::mem::replace(&mut m.clients, own).conns);
+    // A held request keeps it on its toes.
+    let mut p = Program::new(m);
+    p.datagrams(m, 2, 5000);
+    p.read(2, ASK, 9);
+    p.settle(m);
+    m.round();
+    assert!((1..=2).contains(&libthyla_rs::slept()));
+    p.throw(2, 5000, 1);
+    p.settle(m);
+    m.round();
+    assert!(p.open.is_empty() && libthyla_rs::slept() >= 50);
+}
+
+/// Send `all` bytes from one machine to another `ms` milliseconds away. The bytes of data that
+/// left, and the milliseconds it took. The card takes `room` frames at a time and the line
+/// `rate` a millisecond; it loses those that `loses` says, by their number. `half` for a
+/// receiver that has shut down its own half before.
+fn send_far(
+    all: usize,
+    room: usize,
+    (ms, rate): (u64, u64),
+    half: bool,
+    loses: impl Fn(usize) -> bool,
+) -> (usize, u64) {
+    let (mut a, mut b) = two();
+    let (ln, _) = listen(&mut b, "*!80");
+    let (_, from) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let (bn, to) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    a.nic.room = room;
+    libthyla_rs::time::pass(0);
+    if half {
+        b.verb("tcp", bn, "shutdown write").unwrap();
+        turn(&mut [&mut b, &mut a]);
+        assert_eq!(a.read(from, ASK, 9).unwrap(), []);
+    }
+    // What is on its way to each of them, and when it is there.
+    let (mut to_a, mut to_b) = (VecDeque::new(), VecDeque::new());
+    let (mut now, mut put, mut got, mut sent, mut frames) = (0, 0, 0, 0, 0);
+    // When the line has sent the last of them, in parts of a frame's time.
+    let mut line = 0;
+    let due = |line: &mut VecDeque<(u64, Vec<u8>)>, m: &Box9, now| {
+        while line.front().is_some_and(|(t, _)| *t <= now) {
+            m.nic.bring(line.pop_front().unwrap().1);
+        }
+    };
+    while got < all {
+        assert!(now < 60_000, "{got} of {all} came");
+        now += 1;
+        libthyla_rs::time::pass(1);
+        due(&mut to_a, &a, now);
+        while put < all {
+            let n = (all - put).min(32000);
+            match a.write(from, ASK | NOWAIT, &vec![7; n]) {
+                Ok(k) => put += k,
+                Err(e) => {
+                    assert_eq!(e, p9::E_AGAIN);
+                    break;
+                }
+            }
+        }
+        a.turn();
+        for f in b.nic.rx.take() {
+            // What a segment carries, if it is one.
+            let head = 34 + 4 * (f[46..].first().map_or(0, |b| b >> 4) as usize);
+            if f[12..14] == [8, 0] && f.len() > head {
+                frames += 1;
+                sent += f.len() - head;
+                if loses(frames) {
+                    continue;
+                }
+            }
+            line = line.max(now * rate) + 1;
+            to_b.push_back((line / rate + ms, f));
+        }
+        due(&mut to_b, &b, now);
+        b.turn();
+        while let Ok(v) = b.read(to, ASK | NOWAIT, 32000) {
+            got += v.len();
+        }
+        b.turn();
+        to_a.extend(a.nic.rx.take().into_iter().map(|f| (now + ms, f)));
+    }
+    (sent, now)
+}
+
+/// Nothing is sent twice that came, over any distance, and a lost segment costs little more
+/// than itself; also to a peer that has shut down its own half, as one does that has asked for
+/// something and reads until the end.
+#[test]
+fn a_long_answer_is_sent_once() {
+    let all = 256 << 10;
+    for (half, room) in [(false, 1000), (true, 1000), (false, 3)] {
+        assert_eq!(send_far(all, room, (50, 8), half, |_| false).0, all);
+        let clean = send_far(all, room, (5, 8), half, |_| false);
+        assert_eq!(clean.0, all);
+        for lost in [60, 101] {
+            let lossy = send_far(all, room, (5, 8), half, |n| n == lost);
+            assert!(lossy.0 <= all + 4 * 1460, "{} for {all}", lossy.0);
+            assert!(lossy.1 <= clean.1 + 50, "{clean:?} {lossy:?}");
+        }
+    }
 }
 
 #[test]
@@ -895,14 +1323,13 @@ fn a_storm_leaves_nothing_behind() {
     let seed: u64 = std::env::var("NETD_SEED").map_or(1, |v| v.parse().unwrap());
     let d = &mut Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let (mut m, far) = on_a_cable();
-    let net = &mut m.net;
-    net.ifc_clear();
-    net.dhcp = Some(net.sockets.add(dhcpv4::Socket::new()));
+    m.net.ifc_clear();
+    m.net.dhcp = Some(m.net.sockets.add(dhcpv4::Socket::new()));
     let mut world = Network {
         last: Vec::new(),
         windows: HashMap::new(),
     };
-    let mut programs: Vec<Program> = (0..3).map(|_| Program::new(net)).collect();
+    let mut programs: Vec<Program> = (0..3).map(|_| Program::new(&mut m)).collect();
     let mut seen = HashSet::new();
     for _ in 0..passes {
         // What the network says to what it heard, and unasked.
@@ -919,7 +1346,10 @@ fn a_storm_leaves_nothing_behind() {
             out.push(world.last[i].clone());
         }
         if d.one_in(8) && out.len() > 1 {
-            let (a, b) = (d.n(out.len() as u32) as usize, d.n(out.len() as u32) as usize);
+            let (a, b) = (
+                d.n(out.len() as u32) as usize,
+                d.n(out.len() as u32) as usize,
+            );
             out.swap(a, b);
         }
         for mut f in out {
@@ -929,7 +1359,11 @@ fn a_storm_leaves_nothing_behind() {
             if d.one_in(20) && f.len() > 14 {
                 for _ in 0..1 + d.n(3) {
                     let at = 12 + d.n(f.len().min(110) as u32 - 12) as usize;
-                    f[at] = if d.one_in(2) { d.n(256) as u8 } else { f[at] ^ 1 << d.n(8) };
+                    f[at] = if d.one_in(2) {
+                        d.n(256) as u8
+                    } else {
+                        f[at] ^ 1 << d.n(8)
+                    };
                 }
                 if d.one_in(6) {
                     f.truncate(d.n(f.len() as u32) as usize);
@@ -952,28 +1386,29 @@ fn a_storm_leaves_nothing_behind() {
             _ => {}
         }
         let i = d.n(3) as usize;
-        programs[i].deaf = if programs[i].deaf { !d.one_in(100) } else { d.one_in(1000) };
-        // One pass of the loop in usr/netd/src/main.rs.
-        let net = &mut m.net;
-        net.poll(&mut m.nic);
-        net.poll_dhcp();
-        for a in net.poll_accepts() {
-            match programs.iter_mut().find(|p| p.conn.handle() == a.conn_id()) {
-                Some(p) => assert!(p.conn.complete_accept(net, a)),
-                None => net.discard_accept(a),
-            }
-        }
-        programs.iter_mut().for_each(|p| p.pass(net));
-        net.poll_delay_ms();
-        for i in 0..programs.len() {
-            let kept = (0..d.n(4)).all(|_| programs[i].act(net, d));
+        programs[i].deaf = if programs[i].deaf {
+            !d.one_in(100)
+        } else {
+            d.one_in(1000)
+        };
+        for p in &mut programs {
+            let kept = p.go_on(&m);
+            assert!(kept || p.broken);
             if !kept || d.one_in(400) {
-                programs[i].conn.hung_up(net);
-                programs[i].conn.teardown(net);
-                programs[i] = Program::new(net);
+                // It goes, whatever it left.
+                *p = Program::new(&mut m);
+            }
+            for _ in 0..d.n(4) {
+                if p.unsent.is_empty() && !p.broken {
+                    p.act(&m, d);
+                }
             }
         }
-        net.poll(&mut m.nic);
+        m.round();
+        if !programs[i].deaf && !programs[i].broken && d.one_in(20) {
+            programs[i].none_forgotten(&mut m);
+        }
+        let net = &m.net;
         for s in net.slots.iter().filter(|s| s.used) {
             let sock = s.socket.map(|h| match (s.proto, s.lo, &net.lo) {
                 (PROTO_TCP, false, _) => net.sockets.get::<tcp::Socket>(h).state() as u8,
@@ -984,22 +1419,24 @@ fn a_storm_leaves_nothing_behind() {
         }
     }
     // They all go, and the time an end may take passes.
-    let net = &mut m.net;
-    for mut p in programs {
-        p.conn.hung_up(net);
-        p.conn.teardown(net);
-    }
+    drop(programs);
     for _ in 0..200 {
         later(&mut m, 5);
-        m.net.poll(&mut m.nic);
-        m.net.poll_dhcp();
+        m.round();
         far.lose();
     }
+    assert_eq!(m.clients.conns.len(), 1);
     let net = &m.net;
     println!("{} kinds of socket seen: {seen:?}", seen.len());
-    assert!(net.slots.iter().all(|s| !s.used && s.refs == 0 && s.socket.is_none()));
+    assert!(net
+        .slots
+        .iter()
+        .all(|s| !s.used && s.refs == 0 && s.socket.is_none()));
     assert_eq!((net.tcp_active, net.udp_active, net.icmp_active), (0, 0, 0));
-    assert_eq!((net.listeners.len(), net.pending.len(), net.retired.len()), (0, 0, 0));
+    assert_eq!(
+        (net.listeners.len(), net.pending.len(), net.retired.len()),
+        (0, 0, 0)
+    );
     assert_eq!(net.udp_leaving.len(), 0);
     assert_eq!(net.lo.as_ref().unwrap().sockets.iter().count(), 0);
     let own = 1 + net.dns.is_some() as usize;

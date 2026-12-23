@@ -20,6 +20,8 @@ type Wire = Rc<RefCell<VecDeque<Vec<u8>>>>;
 pub struct NicDevice {
     rx: Wire,
     tx: Wire,
+    /// How many frames may wait for the other end.
+    pub room: usize,
 }
 
 /// Both ends of one cable.
@@ -28,8 +30,10 @@ pub fn cable() -> (NicDevice, NicDevice) {
     let far = NicDevice {
         rx: b.clone(),
         tx: a.clone(),
+        room: usize::MAX,
     };
-    (NicDevice { rx: a, tx: b }, far)
+    let room = usize::MAX;
+    (NicDevice { rx: a, tx: b, room }, far)
 }
 
 impl NicDevice {
@@ -80,7 +84,8 @@ impl Device for NicDevice {
     }
 
     fn transmit(&mut self, _: Instant) -> Option<Tx> {
-        Some(Tx(self.tx.clone()))
+        let room = self.tx.borrow().len() < self.room;
+        room.then(|| Tx(self.tx.clone()))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {

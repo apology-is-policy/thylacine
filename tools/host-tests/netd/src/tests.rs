@@ -244,7 +244,7 @@ fn a_listener_keeps_the_calls_in_their_order() {
     a.verb("tcp", n, "connect 10.0.0.2!80").unwrap();
     a.turn();
     b.start_open(&format!("tcp/{ln}/listen"), 2).unwrap();
-    b.accepts();
+    b.clients.answer(&mut b.net);
     until(&mut [&mut b, &mut a], |m| {
         m[1].end("tcp", n, "status") == "Established"
     });
@@ -1282,7 +1282,8 @@ fn a_dial_says_where_it_comes_from() {
     // A datagram socket moves from peer to peer, with the end it has.
     let (n, _) = m.socket("udp").unwrap();
     for (to, local) in [(7, "*!5010"), (7, "*!5010"), (8, "*!0"), (8, "5010")] {
-        m.verb("udp", n, &format!("connect 127.0.0.1!{to} {local}")).unwrap();
+        m.verb("udp", n, &format!("connect 127.0.0.1!{to} {local}"))
+            .unwrap();
         assert_eq!(m.end("udp", n, "local"), "127.0.0.1!5010");
     }
     for local in ["*!5011", "127.0.0.1!5010"] {
@@ -1375,7 +1376,13 @@ fn a_number_is_not_soon_given_again() {
     // The slot is taken again at once, and the name is nobody's.
     let (k, d) = m.socket("udp").unwrap();
     assert_eq!((n, k, m.slot(k)), (1, 2, 0));
-    for gone in ["tcp/1/accept", "udp/1/ctl", "tcp/2/ctl", "tcp/0/ctl", "udp/0/ctl"] {
+    for gone in [
+        "tcp/1/accept",
+        "udp/1/ctl",
+        "tcp/2/ctl",
+        "tcp/0/ctl",
+        "udp/0/ctl",
+    ] {
         assert_eq!(m.open(gone), Err(p9::E_NOENT), "{gone}");
     }
     // Whoever tells the number tells the same one: stat, a listing, `ctl`, `summary`.
@@ -1711,17 +1718,73 @@ fn what_is_lost_is_sent_again() {
         let soon = pass(3);
         let again = soon.iter().find(|s| s.0 == next).expect(&is);
         let all = pass(9);
-        assert!(owed.starts_with(&again.1) && (again.2 || !again.1.is_empty()), "{is}");
+        assert!(
+            owed.starts_with(&again.1) && (again.2 || !again.1.is_empty()),
+            "{is}"
+        );
         // Nothing goes under a number whose byte or end the peer may lack but that itself.
         for (at, data, _) in all {
             let have = &what[(at - ours - 1).min(what.len() as u32) as usize..];
-            assert!(have.starts_with(&data), "{is}: {data:?} at {}", at - ours - 1);
+            assert!(
+                have.starts_with(&data),
+                "{is}: {data:?} at {}",
+                at - ours - 1
+            );
         }
     }
 }
 
-/// A window that closes over half of what was sent leaves it without a timer. What asks the
-/// peer whether it is open again may not stand for a byte the peer lacks.
+/// A program writes more than its peer has room for and closes in the same breath. The rest
+/// goes when the peer has room again, though its word of that is lost; and a peer that never
+/// has any hears that the connection is over.
+#[test]
+fn what_is_left_behind_is_asked_about() {
+    for reads in [true, false] {
+        let (mut a, mut b) = two();
+        let (ln, _) = listen(&mut b, "*!80");
+        let (_, d) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+        let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+        let all = pattern(96000);
+        assert_eq!(a.write(d, ASK, &all[..32000]), Ok(32000));
+        (0..4).for_each(|_| turn(&mut [&mut a, &mut b]));
+        let last = [32000, 64000].map(|k| a.start_write(d, ASK, &all[k..k + 32000]));
+        a.close(d);
+        last.map(|t| assert_eq!(count(&a.answer(t).unwrap().unwrap()), 32000));
+        (0..4).for_each(|_| turn(&mut [&mut a, &mut b]));
+        let mut got = Vec::new();
+        if reads {
+            while let Ok(v) = b.read(bd, ASK | NOWAIT, 32000) {
+                got.extend(v);
+            }
+            assert!(got.len() < all.len());
+            b.net.poll(&mut b.nic);
+            assert!(a.nic.lose() > 0);
+        }
+        for _ in 0..3 {
+            [&mut a, &mut b].map(|m| later(m, 11));
+            (0..4).for_each(|_| turn(&mut [&mut a, &mut b]));
+        }
+        // A second for the reset to leave, and then nothing of it is left here.
+        later(&mut a, 2);
+        a.turn();
+        assert!(a.net.retired.is_empty() || reads);
+        let end = loop {
+            match b.read(bd, ASK | NOWAIT, 32000) {
+                Ok(v) if !v.is_empty() => got.extend(v),
+                end => break end,
+            }
+        };
+        if reads {
+            assert_eq!((got.len(), end), (all.len(), Ok(Vec::new())));
+        } else {
+            assert_eq!(end, Err(p9::E_CONNRESET));
+        }
+        assert_eq!(got, all[..got.len()]);
+    }
+}
+
+/// A window that closes over half of what was sent is asked about again and
+/// again. What asks may not stand for a byte the peer lacks.
 #[test]
 fn a_probe_is_no_byte_of_the_stream() {
     let (mut m, far) = on_a_cable();
@@ -1737,6 +1800,10 @@ fn a_probe_is_no_byte_of_the_stream() {
     m.nic.bring(shut.frame());
     m.turn();
     far.lose();
+    // First the time runs out that what went has for its answer.
+    later(&mut m, 11);
+    m.turn();
+    assert_eq!(carried(&far), []);
     later(&mut m, 11);
     m.turn();
     assert_eq!(carried(&far), [(ours, vec![0], false)]);
@@ -1761,7 +1828,8 @@ fn a_clock_that_was_left_running_ends_nobody() {
             m.turn();
         }
         let (ours, last) = (segments(&far).last().unwrap().0, 9 + stream::BACKLOG as u8);
-        m.nic.bring(Seg::new([10, 0, 0, last], 8, ours.wrapping_add(1), RST | ACK).frame());
+        m.nic
+            .bring(Seg::new([10, 0, 0, last], 8, ours.wrapping_add(1), RST | ACK).frame());
         m.turn();
         for _ in 0..4 {
             later(&mut m, month / 4);
@@ -1775,15 +1843,20 @@ fn a_clock_that_was_left_running_ends_nobody() {
         far.lose();
         later(&mut m, 2);
         m.turn();
-        assert_eq!(carried(&far), [(ours.wrapping_add(1), b"hi".to_vec(), false)]);
+        assert_eq!(
+            carried(&far),
+            [(ours.wrapping_add(1), b"hi".to_vec(), false)]
+        );
         // The machine sleeps for a month before the answer is looked at.
         later(&mut m, month);
-        m.nic.bring(Seg::new(peer, 8, ours.wrapping_add(3), ACK).frame());
+        m.nic
+            .bring(Seg::new(peer, 8, ours.wrapping_add(3), ACK).frame());
         m.turn();
         assert_eq!(m.write(d, ASK, b"ho"), Ok(2));
         m.turn();
         later(&mut m, month);
-        m.nic.bring(Seg::new(peer, 8, ours.wrapping_add(5), ACK).frame());
+        m.nic
+            .bring(Seg::new(peer, 8, ours.wrapping_add(5), ACK).frame());
         m.turn();
         m.close(d);
         far.lose();
@@ -1797,7 +1870,10 @@ fn a_flood_leaves_the_programs_their_turn() {
         m.nic.bring(ping([10, 0, 0, 2]));
     }
     m.net.poll(&mut m.nic);
-    assert_eq!((m.nic.waiting(), m.net.behind()), (1000 - INGRESS_STEPS, true));
+    assert_eq!(
+        (m.nic.waiting(), m.net.behind()),
+        (1000 - INGRESS_STEPS, true)
+    );
     while m.net.behind() {
         m.net.poll(&mut m.nic);
     }
@@ -1837,7 +1913,9 @@ fn an_echo_has_its_size() {
         unsafe { bytes.write_bytes(0xff, ring.ring_size as usize - 4096) };
         let t = m.start(
             p9::P9_TWEFTIO,
-            &[d, 4096, 200_000, p9::WEFT_DIR_WRITE].map(u32::to_le_bytes).concat(),
+            &[d, 4096, 200_000, p9::WEFT_DIR_WRITE]
+                .map(u32::to_le_bytes)
+                .concat(),
         );
         assert_eq!(m.wait(t), Err(p9::E_MSGSIZE));
     }
@@ -2130,10 +2208,19 @@ fn nothing_that_comes_ends_the_machine() {
             3 => later(&mut m, r(20) as u64),
             _ => {}
         }
-        if let Some(f) = far.rx.borrow().iter().rfind(|f| f[12..14] == [8, 0] && f[23] == 6) {
+        if let Some(f) = far
+            .rx
+            .borrow()
+            .iter()
+            .rfind(|f| f[12..14] == [8, 0] && f[23] == 6)
+        {
             told = u16::from_be_bytes([f[48], f[49]]) as u32 * 2;
         }
-        call = Some(segments(&far).last().map_or((d, next, ours), |s| (d, s.1, s.0)));
+        call = Some(
+            segments(&far)
+                .last()
+                .map_or((d, next, ours), |s| (d, s.1, s.0)),
+        );
         far.lose();
         if r(200) == 0 || m.ready(d) & POLLHUP != 0 {
             m.close(d);

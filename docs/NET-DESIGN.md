@@ -429,6 +429,16 @@ answered. So a client that reads nothing costs netd one answer, not its other cl
 their network. In the same way one pass takes at most 64 frames from the network card,
 however fast they come.
 
+**A request that waits goes before a new one.** The whole box is one client of netd, so
+one program's requests stand beside another's in the same connection. After each pass
+over the network the held requests that came true are answered, kind by kind in turn and
+those of one kind in the order they came; new requests are looked at after them. So a
+program that asks without end does not keep another's request from its answer.
+
+**Reads of one conversation are answered in the order they came**, those into a mapped
+ring too: a later one does not get the bytes an older one waits for. One that may not
+wait is `EAGAIN` meanwhile.
+
 **What one conversation can hold.** 64 writes that wait, 1,024 reads and as many
 readiness requests; one more is `ENOBUFS`. The whole box shares one session with netd,
 so without that bound one stuck connection would use up everybody's. It is a bound for
@@ -1134,12 +1144,17 @@ and exercised by the `usr/virtio-net-*` probes:
   - The answer to a FIN is awaited from the moment it is queued, not from the
     connection's last packet: a half that was shut down after a long quiet became a
     reset.
-  - What is in flight is sent again until all of it is acknowledged, after the peer's
-    end too. An acknowledgment of a part stopped the timer there, so one lost segment
-    cut the answer to a client that had shut down its half, and with netd's probes the
-    client read a zero byte in the place of the end. `a_bad_cable_changes_nothing`
-    compares every byte and both ends over a cable that loses, repeats and exchanges
-    frames.
+  - What is in flight is sent again when it is lost, and only then: the timer goes by RFC
+    6298 (it runs while anything is in flight and starts anew with every acknowledgment of
+    something new), and three duplicate acknowledgments bring the first segment again, not
+    the window. Before, an acknowledgment of a part stopped the timer after the peer's end,
+    so one lost segment cut the answer to a client that had shut down its half, and with
+    netd's probes the client read a zero byte in the place of the end; and one lost segment
+    cost a whole window and up to 0.9 s. `a_bad_cable_changes_nothing` compares every byte
+    and both ends over a cable that loses, repeats and exchanges frames;
+    `a_long_answer_is_sent_once` counts what goes over a long one.
+  The crate's own tests pass on the patched tree (596, run by hand: they want packages that
+  are not in `third_party`).
 - **Fallback** (ROADMAP §9.5 risk): if smoltcp can't cover a needed surface, a
   Plan 9 IP-stack port is the recorded fallback; the fid state machine (§3.4) is
   stack-agnostic by design (it wraps *a* socket abstraction), so the fallback

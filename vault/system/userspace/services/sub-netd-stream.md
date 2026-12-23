@@ -70,15 +70,18 @@ bytes when TIME-WAIT ends. A reset leaves its errno in `tell`, `ETIMEDOUT` when 
 clock ended it (`late`), `ECONNRESET` when a packet did. A reset after the peer's FIN
 leaves none: the end was told already, reads stay at end of file and writes get `EPIPE`.
 
-**A peer that owes an answer** (`tcp_settle_one`): while bytes of ours or our FIN are
+**A peer that owes an answer** (`ask_what_is_owed`, from `tcp_settle_one`): while bytes of ours or our FIN are
 unanswered, `SILENCE` runs and `PROBE` asks every 10 seconds. smoltcp has no probe of a
 closed window, and without one a reader that pauses looks like a peer that is gone.
 
 A question is one byte under the number before the next one to be acknowledged. smoltcp sent
 it under the last number used, which after a lost FIN is the FIN's: the peer read a zero byte
-and acknowledged the end with it (audit round 4 of B-3k). Patch 0004 of the crate asks only
-with nothing in flight, and keeps the timer of what is, in CLOSE-WAIT, CLOSING and LAST-ACK
-too, where an acknowledgment of a part used to stop it.
+and acknowledged the end with it (audit round 4 of B-3k). With patch 0004 of the crate the
+retransmission timer runs whenever something is in flight (RFC 6298), so a question goes
+only when nothing is.
+
+`ask_what_is_owed` sets both clocks; `reap_retired` calls it too, for a transport whose
+conversation was closed in the same breath as its last write, before any settling.
 
 **Both ends on loopback** (`tcp_connect`, `tcp_ports_used`): the end that closed first
 outlives the other in the same socket set, in front of the listener's ear. A dial

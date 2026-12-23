@@ -53,9 +53,10 @@ Rlopen qid); reading ctl yields N. A connection is refcounted by the
 fids naming its subtree; the LAST clunk frees N and detaches its Weft mapping.
 An established/closing TCP socket transfers to private retirement metadata,
 carrying only its handle, NIC/loopback stack identity and an absolute
-deadline: 30 seconds, or one second for a socket that has only a reset to send. The serve loop discards abandoned RX, drives queued TX/FIN and
-TIME-WAIT, then removes Closed sockets. Expiry aborts/removes and increments
-`close-timeouts`; it never counts as delivery proof. At most `MAX_TCP_TRANSPORTS` = 320 TCP sockets
+deadline: 30 seconds, or one second for a socket that has only a reset to send. The serve loop discards abandoned RX, asks about what is owed
+(`ask_what_is_owed`, [[sub-netd-stream]]), drives queued TX/FIN and
+TIME-WAIT, then removes Closed sockets. Expiry aborts, increments
+`close-timeouts` and leaves the reset its second; it never counts as delivery proof. At most `MAX_TCP_TRANSPORTS` = 320 TCP sockets
 (the conversations', the listeners' ears and the retirees) and `MAX_SLOTS` = 256
 public slots of all protocols exist. A clone allocates no socket: `connect` and a
 new ear do, after admission, so a conversation that never dials costs a slot
@@ -206,16 +207,15 @@ FK_LISTEN busy-mark (`opened=true` blocks walk-from/double-defer while
 `complete_accept`'s rebind deliberately ignores `opened`), and the
 teardown/Tversion `cancel_accepts_for_conn`.
 
-**The six deferred-reply engines** (+ the cs/dns deferred read):
+**The five deferred-reply engines** (+ the cs/dns deferred read):
 
 | pending | parked when | delivered by | reply |
 |---|---|---|---|
 | `PendingAccept` | `open(listen)` on a listening slot | `poll_accepts` → `tcp_accept` mints M around the ear whose call came first → `complete_accept` rebinds the fid onto M/ctl; a listener hung up meanwhile → `E_INVAL` | held Rlopen |
-| `PendingRead` | `data` Tread that would wait | `poll_data` re-attempts the dequeue with the same `DataAsk` | held Rread (bytes; 0 on EOF) / Rlerror |
+| `PendingRead` | `data` Tread or `Tweftio(READ)` that would wait, or that finds an older read of the same conversation held (`read_waits`) | `poll_data`, those of one conversation in the order they came: the dequeue again, with the same `DataAsk` or in place into the ring (`ReadInto`) | held Rread (bytes; 0 on EOF) or Rweftio (count) / Rlerror |
 | `PendingWrite` | `data` Twrite with no room: a stream without 16 KiB free (or the whole write), a datagram whose way out is full | `poll_writes`, the writes of one conversation in the order they came | held Rwrite (what was taken) / Rlerror |
 | `PendingReady` | a readiness arm, mask unsatisfied | `poll_ready` re-runs `check_ready` | held Rread (revents u32) |
 | `PendingConnect` | `data` Tlopen while the conversation dials (**#257** — an immediate Rlopen let clients write into a SynSent socket; loopback's ~0 RTT masked it) | `poll_connects`: connected → Rlopen; failed → the errno the dial left (`E_CONNREFUSED`, `E_TIMEDOUT`); hung up → `E_CONNABORTED` | held Rlopen / Rlerror |
-| `PendingWeftRead` | `Tweftio(READ)`, rx empty but open | `poll_weftio` recvs in place into the ring | held Rweftio (count) |
 | `Query.deferred` | cs/dns Tread while the DNS query is in flight | `poll_dns` | held Rread (the formatted answer) |
 
 Each engine is bounded (`MAX_PENDING_ACCEPTS` = `MAX_SLOTS`; the others by
@@ -289,14 +289,24 @@ would leave no turn to a program or a timer. `behind()` says that some were left
 the serve loop comes back without waiting.
 
 **A peer that takes no answers** (`Conn::unsent`, `held_up`). The 9P handles do not
-wait. What a peer has no room for is kept, and until it is gone its `service` reads and
-answers nothing, and the `poll_*` passes leave its held requests alone (they take
+wait. What a peer has no room for is kept, and until it is gone its `service` only sends
+it, and the `poll_*` passes leave its held requests alone (they take
 nothing from a socket for it either). So the peer costs one answer of memory, plus a
 few bytes for each call that is handed to it meanwhile. Until 2026-12-23 `send_all`
 waited in the kernel, in netd's only thread, for a peer that need not read: a Loom read
 without a wait was enough to stop `/net`, DHCP and every timer.
 
-**Frame handling.** `Conn::service` sends what is left, serves what is buffered,
+**Whose turn it is** (`answer_held`, `service`). The held requests go before new ones:
+a `service` that has sent the rest of the last answers returns, and the loop answers the
+held ones first. The five passes take turns (`next_kind`): when one fills the peer's room
+the next round begins with the one after it, and within a pass the oldest goes first, so a
+held request is behind a bounded number of others. `has_request` tells the loop of a whole
+request in `in_buf`, which no poll does. Host tests: `who_asks_without_end_holds_up_nobody`,
+`every_kind_of_request_has_its_turn`, `a_request_that_is_here_is_not_forgotten`,
+`reads_in_flight_keep_their_order`; the storm asks after every program now and then whether
+each of its requests is answered or held.
+
+**Frame handling.** `Conn::service` serves what is buffered,
 reads once, assembles COMPLETE frames (header-checked; size outside
 `[P9_HDR_LEN, msize]` or a full buffered msize with no frame = framing
 violation → close), and dispatches; `Disp::Deferred` (the `defer` flag
@@ -331,7 +341,7 @@ the 11-byte Rreaddir overhead — the net-2d F1 parity with `h_read`).
   accepts, the DNS and DHCP sockets, `ifc: IfConfig`, the per-protocol counters.
 - `Conn { handle, version_done, msize, fids: a map of at most MAX_FIDS,
   in_buf, out_buf, defer, queries: Vec<Query>, pending_reads,
-  pending_writes, pending_ready, pending_connects, pending_weftio }`; `Fid { fid, path,
+  pending_writes, pending_ready, pending_connects, unsent, next_kind }`; `Fid { fid, path,
   opened }`.
 - Buffers: `SRV_MSIZE=32 KiB` (Weft-0), TCP rx/tx 64 KiB (the window),
   UDP 4 KiB in and 24 KiB out of 16 datagrams, ICMP 4×2 KiB, `DATA_CHUNK=32 KiB` recv

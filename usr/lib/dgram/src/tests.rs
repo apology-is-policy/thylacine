@@ -244,7 +244,12 @@ fn the_end_a_conversation_has() {
     assert!(!t.has(0, Addr::NONE));
     on(&mut t, 0, ANY, 9000);
     t.connect(0, FAR, &HOST).unwrap();
-    for (ip, port, has) in [(ANY, 9000, true), (ANY, 0, true), (ANY, 9001, false), (NIC, 9000, false)] {
+    for (ip, port, has) in [
+        (ANY, 9000, true),
+        (ANY, 0, true),
+        (ANY, 9001, false),
+        (NIC, 9000, false),
+    ] {
         assert_eq!(t.has(0, Addr::new(ip, port)), has, "{ip:?} {port}");
     }
 }
