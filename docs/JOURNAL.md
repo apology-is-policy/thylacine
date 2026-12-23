@@ -23,6 +23,19 @@ needed the operator.
 
 ---
 
+## 2026-12-22/23 (corona, 23:43Z-00:34Z): the token beside the pointer may be a macro, and a fuzzer that mutates
+
+- **One more reading of the draft, with nothing else in mind, found seven silent forms in ten minutes (S29-341 to S29-347).** Every fuzzer had been quiet. Four of them are one mistake: a rule looks at the token beside the pointer, and that token
+  is a macro which is an operator, or nothing. `#define NIL` makes `*(gp ? NIL : q)` GNU's `gp ?: q`, which yields the pointer. One needed no macro: in `(u32){ 1 } & gp[1]` the `&` after a `}` was taken for an address.
+- **One rule instead of seven patches.** I counted first: in four kernel trees no statement that uses such a pointer holds a macro whose body is no plain operand. So all of those are refused there, and three older special cases went away.
+- **The fuzzers were quiet because I had written their grammars.** They build only what I had thought of. A new one swaps, drops and inserts tokens in known texts and asks clang about whatever the checker lets through. As a control, with only the old
+  tests as seeds, it finds two of the seven in the old draft within minutes, and one report a column off (S29-348). On the new draft it then found one I had fixed too narrowly: clang also knows `__attribute` without its last underscores (S29-344, S29-350).
+- **A cut that was nearly wrong.** 164 of 1,861 planted faults changed nothing, down from 252. One such condition looked dead, and removing it made a test fail: it guarded C23's `[[..]]` attributes, and beside it stood another silent form (S29-349). They
+  are refused in any file now. The same reading showed 23 tests that wanted words every refusal contains; 20 now name the one they mean.
+- **Hosts.** The operator switched kora off for the night. The long runs moved to the Pi, which was free, and to two quiet lanes on the Mac; a fault now stops at its first failing test, 1.2 seconds instead of about 4.
+- **Where it stands:** 782 lines without the self-test, 994 with it; clang agrees with its 533 texts. Still to do before the freeze: `&(p->a)`, told though it reads nothing, and the runs on the Pi. No review has read it, nothing is installed, the
+  kernel edits have not run.
+
 ## 2026-12-22 (corona, 23:16Z-23:42Z): what the planted faults had to say, and a comma inside braces
 
 - **252 of 1,869 planted faults changed nothing any test saw.** Each was read. Many stood in conditions that no valid C can tell apart, and those are gone: a pointer beside a comparison or a minus reads nothing whatever else stands
