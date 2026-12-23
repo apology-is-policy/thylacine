@@ -26,7 +26,7 @@ needed the operator.
 ## 2026-12-23 (corona, 01:09Z-01:39Z): the freeze did not hold an hour
 
 - **The reviewer of round 33 has twelve silent forms in the frozen file, after 33 minutes, and is still reading.** Each was run beside clang; I have repeated none of them yet. They are logged open before any triage (S29-354 to S29-366, the last a false
-  alarm). Six pass in the installed gate too. They have one thing in common with mine of this week: an arm that says `reads nothing` trusts a neighbour it has not asked about: a call after an address, a comma before a member, a colon, a brace.
+  alarm). Four of them pass in the installed gate too, by the report. They have one thing in common with mine of this week: an arm that says `reads nothing` trusts a neighbour it has not asked about: a call after an address, a comma before a member, a colon, a brace.
 - **Two more were mine, from the last fuzz run (S29-352, S29-353).** Both are an `#if` whose branches give one name or one brace two meanings. `struct` / `#ifdef` / `r` / `#else` / `s9; void f(void)` / `#endif` / `{ volatile u32 *base; }` is valid C both ways, a struct in one and a
   function in the other, and the gate read only the function. No declaration in the kernel holds a directive before its brace: refused in any file. The other check was asked only where a use had been recognised; it is asked wherever the name stands now.
 - **The same packing mistake twice in one night.** The grammar fuzzers reported 910 misses. A piece that refuses its whole file was packed with 299 others. I had repaired that in one tool an hour before and not looked for its siblings. All four pack
