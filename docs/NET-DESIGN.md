@@ -251,6 +251,7 @@ the request is. Below bit 58 it is the cursor of whoever reads, and ignored.
 | 62 | `P9_DATA_READY` | a readiness request (section 12.2): nothing is taken |
 | 58 | `P9_DATA_ASK` | nothing by itself: the file has to be a conversation |
 | 57 | `P9_DATA_REST` | beside bit 58, on a stream: the rest of a write that was partly taken, or of a `MSG_WAITALL` read (section 3.6) |
+| 56 | `P9_DATA_ENDS` | beside bit 58, on a read: the address header alone, with both ends of the conversation and sixteen zero bytes for the one it has not; nothing is taken and nothing waits |
 
 With any of them set, every bit that has no meaning must be 0, or the request is
 refused with `EINVAL`. The header is Plan 9's `Udphdr`, in network order:
@@ -286,7 +287,14 @@ whose `/net` is another one must not reach a stranger's conversation N.
 
 **Authority.** A `data` fid that somebody inherited must not become the right to
 talk to anyone (section 8). A connected conversation writes to its peer only, and
-no offset reaches `ctl`: verbs go through the name.
+no offset reaches `ctl`: verbs go through the name. Which two ends it has is no such
+right, so bit 56 answers it to any holder.
+
+**One open for a socket.** `/net/tcp/socket` and `/net/udp/socket` are `clone`, but for
+what the opened descriptor becomes: the new conversation's `data` instead of its `ctl`.
+`socket()` is that one open. With `clone` it was four requests and two descriptors, so a
+process with one number left got no socket, and one that was interrupted halfway kept
+half of one.
 
 **Local datagrams never enter smoltcp.** A datagram for one of this machine's own
 addresses goes from netd's send straight into the receiving conversation's queue.
@@ -308,8 +316,11 @@ on any socket, and asks again without it when the answer says this one is a stre
 - `announce [ip!]port` — `bind`, and listen. Without an operand it listens at the end
   the conversation already has, or at a free port on every address; saying it again
   changes nothing.
-- `connect ip!port` — dial. `0.0.0.0` is this machine. After a dial that failed the
-  conversation may dial again.
+- `connect ip!port [[ip!]port]` — dial, from the second operand's end if there is one, as
+  `bind` would take it. `0.0.0.0` is this machine. After a dial that failed the
+  conversation may dial again; if nobody was told how that dial ended, the next
+  `connect` is told, and dials nothing. Plan 9's `!r`, a port only the machine's owner
+  may have, is `EINVAL`: there are no such ports.
 - `hangup` — send what is queued, then FIN. On a listener: stop listening, and reset
   the calls nobody took. On a conversation that never dialed: give up the port.
 - `shutdown read|write|both` — like `bind`, a verb for the sake of BSD sockets.
@@ -346,6 +357,20 @@ smoltcp hands a segment to the first socket of its set that takes it, and an idl
 takes every SYN for its port, also the repeated SYN of a call that is already there.
 The idle ear therefore stands behind every other socket of its port.
 
+`/net/tcp/N/accept` is `listen` in the same way: it takes the call that arrived first,
+and the opened descriptor is that call's `data`. It never waits. Without a call it is
+`EAGAIN`, with a call and no slot for it `ENOBUFS`, and the call goes on waiting. A
+blocking `accept()` waits before the open, in a readiness request on the listener's own
+`data` (section 12.2), where it holds nothing: whatever ends that wait, a signal handler
+that jumps out of it included, there is nothing to give back. An open that waits for a
+call could not serve a socket with `O_NONBLOCK`: between `poll` and the open the caller
+may leave, or another process take the call.
+
+A caller on the network with an address of this machine is forged, and its ear is taken
+away without an answer. On loopback both ends of a connection are here, so one that is
+closed on one side only still has a socket that would take a new caller's SYN: `connect`
+releases it if it sits out its TIME-WAIT, and is refused with `EADDRINUSE` if not.
+
 `*` and the leased address are heard on both stacks, loopback included. A dial to this
 machine's own leased address goes by the loopback stack, as section 3.5 has it for
 datagrams; that stack answers for `127.0.0.0/8` and for the leased address.
@@ -362,7 +387,7 @@ datagrams; that stack answers for `127.0.0.0/8` and for the leased address.
 | hung up here | goes on until the peer's FIN | `EPIPE` |
 | the peer reset it | what is left, `ECONNRESET` once, then end of file | `ECONNRESET` once, then `EPIPE` |
 | the peer sent FIN, then reset it: its program closed, and we wrote on | what is left, then end of file | `EPIPE` |
-| the peer is silent for 924 seconds with bytes of ours unanswered | as reset, with `ETIMEDOUT` | the same |
+| the peer is silent for 924 seconds with bytes of ours, or our FIN, unanswered | as reset, with `ETIMEDOUT` | the same |
 
 Where the table says *waits*, a request with `P9_DATA_NOWAIT`, or on a conversation
 the `nonblock` verb was said to, gets `EAGAIN`.
@@ -378,6 +403,14 @@ of file. A C library marks what goes on with a `MSG_WAITALL` read in the same wa
 as-built answered 0 bytes for "no room", "closed" and
 "never connected" alike, so a program could only try again for ever. `Tweftio`
 (section 11) still answers 0 for no room: its caller polls the ring.
+
+A peer that has bytes to take and says nothing is asked every 10 seconds, so one whose
+program does not read keeps its connection for as long as it answers. smoltcp has no
+probe of a closed window; its keep-alive is one.
+
+**What one conversation can hold.** 64 writes that wait, 1,024 reads and as many
+readiness requests; one more is `ENOBUFS`. The whole box shares one session with netd,
+so without that bound one stuck connection would use up everybody's.
 
 **A read of no bytes** with a mark is told the standing error and clears it, and takes
 nothing: `SO_ERROR`. This holds for datagrams too.
@@ -488,7 +521,8 @@ is genuinely live; only the static host/service half is compiled-in.
 
 Interface configuration is `ctl` writes on `/net/ipifc/N/`, the Plan 9 idiom:
 
-- `add ip mask [gw]` — assign a static address.
+- `add ip mask [gw]` — assign a static address. An address no single machine has
+  (multicast, broadcast, loopback, zero), as `ip` or as `gw`, and a `/0` are `EINVAL`.
 - `bind ether <devpath>` — bind the interface to the NIC.
 - `unbind`, `remove ip` — teardown.
 
@@ -518,13 +552,14 @@ Genode `socket_fs`-in-libc model:
 
 | BSD call | `/net` realization |
 |---|---|
-| `socket(AF_INET, …)` | `open` `clone`, read `N`, `open` `data`, close `clone`: the socket *is* the `data` descriptor (3.5, 3.6). |
-| `connect(fd, a)` on a stream | write `connect a!p` to `ctl`, opened by name; then `open` `data` once more and close it, which waits for the end of the dial. With `O_NONBLOCK`: `EINPROGRESS`, and `POLLOUT` when it ends. |
+| `socket(AF_INET, …)` | `open` `socket`: the socket *is* the `data` descriptor (3.5, 3.6). |
+| `connect(fd, a)` on a stream | write `connect a!p` to `ctl`, opened by name; then a readiness request for `POLLOUT` on the socket, which is answered when the dial ends, and a read of the error. With `O_NONBLOCK`: `EINPROGRESS`, and `POLLOUT` when it ends. |
 | `bind(fd, a)` on a stream | write `bind a!p` to `ctl`. |
 | `listen(fd, backlog)` | write `announce` to `ctl`; the backlog is a hint (3.6). |
-| `accept(fd)` | `open` `listen`, read `M`, `open` `/net/tcp/M/data`; that is the new socket. With `O_NONBLOCK` the `open` does not wait (operator vote 220, asked 2026-12-22). |
+| `accept(fd)` | `open` `accept`, which is the new socket. On `EAGAIN`, and without `O_NONBLOCK`, a readiness request for `POLLIN` on the listener, and again. |
 | `send`/`recv` | a marked `pwrite`/`pread` of `data`. |
-| `getsockname`/`getpeername` | read `local`/`remote`. |
+| `getsockname`/`getpeername` | a read with `P9_DATA_ENDS`. |
+| any verb | after `ctl` is open, and before the write, the descriptor is asked again which conversation it is: another thread may have closed it, and N be a stranger's by now. `EBADF` then. |
 | `SO_ERROR` | a marked read of no bytes. |
 | `bind`, `connect`, `connect(AF_UNSPEC)` on a datagram socket | `announce`, `connect`, `disconnect` to `ctl`, opened by name for the one write. |
 | `sendto`/`recvfrom`/`sendmsg`/`recvmsg` on a datagram socket | one marked `pwrite`/`pread` of `data`, with the address header where an address is given or wanted. |

@@ -28,7 +28,7 @@
 // every Proc in the namespace is multiplexed. The codec is libthyla_rs::ninep.
 
 use crate::NicDevice;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use libthyla_rs::ninep as p9;
 use libthyla_rs::time::{sleep, Duration, Instant};
@@ -125,6 +125,22 @@ const TCP_TX_BUF: usize = 65536;
 /// hop) before it and those behind it are given up: smoltcp would ask for that
 /// neighbour for ever, and its one ARP clock holds up every other lookup.
 const UDP_UNSENT_MS: u64 = 3_000;
+/// Sockets of conversations that ended, or moved to loopback, with something unsent. Past
+/// it the oldest is given up.
+const MAX_UDP_LEAVING: usize = 64;
+
+struct UdpLeaving {
+    socket: SocketHandle,
+    end: u64,
+    /// What it owes has no bytes, so nobody can tell when it has left.
+    empty: bool,
+}
+
+/// Held reads, and held readiness requests, of the box; the most one conversation has of
+/// either; and the held writes of one, which keep their bytes here.
+const MAX_HELD: usize = 4096;
+const MAX_HELD_ONE: usize = 1024;
+const MAX_HELD_WRITES_ONE: usize = 64;
 /// Packets a socket may send in one pass over the stack.
 const EGRESS_STEPS: usize = 32;
 /// The IPv4 and UDP headers of a datagram.
@@ -267,6 +283,8 @@ const P_IPIFC_0_CTL: u64 = 15; //    /net/ipifc/0/ctl (add/remove static config)
 const P_IPIFC_0_STATUS: u64 = 16; // /net/ipifc/0/status (the live config view)
 const P_IPIFC_0_LOCAL: u64 = 17; //  /net/ipifc/0/local (the interface address)
 const P_SUMMARY: u64 = 18; //   /net/summary (net-7b: the observability rollup)
+const P_TCP_SOCKET: u64 = 19; // /net/tcp/socket (as clone, but the fid becomes `data`)
+const P_UDP_SOCKET: u64 = 20; // /net/udp/socket
 
 const CONN_FLAG: u64 = 1 << 40;
 const PROTO_SHIFT: u64 = 32;
@@ -291,6 +309,7 @@ const FK_STATUS: u64 = 5; // /net/tcp/N/status
 const FK_ERR: u64 = 6; //    /net/tcp/N/err
 const FK_LISTEN: u64 = 7; // /net/tcp/N/listen (the server accept file; net-3a)
 const FK_READY: u64 = 8; //  /net/tcp/N/ready (the dev9p.poll readiness file; net-6b)
+const FK_ACCEPT: u64 = 9; // /net/tcp/N/accept (as listen, but the fid becomes `data`; no wait)
 
 // The poll event bits the `ready` file speaks (net-6b). A read on
 // /net/<proto>/N/ready carries the requested mask in its Tread OFFSET (POLLIN |
@@ -844,7 +863,7 @@ pub struct Net {
     // Sockets whose conversation is gone but whose datagrams are not out yet,
     // each with the time it is given up. What the network still brings them is
     // for whoever has the port now.
-    udp_leaving: Vec<(SocketHandle, u64)>,
+    udp_leaving: VecDeque<UdpLeaving>,
     // The resident loopback stack (net-8a). None until enable_loopback (the
     // resident netd opts in; the E2E selftests leave it None). A slot's socket
     // lives here iff its `lo` flag is set (a 127.x dial migrated it).
@@ -895,7 +914,7 @@ impl Net {
             dhcp,
             ifc,
             udp: dgram::Table::new(),
-            udp_leaving: Vec::new(),
+            udp_leaving: VecDeque::new(),
             lo: None,
         }
     }
@@ -921,7 +940,7 @@ impl Net {
         match ev {
             Some(dhcpv4::Event::Configured(cfg)) => {
                 let cidr = cfg.address;
-                let router = cfg.router;
+                let router = cfg.router.filter(|r| is_host(r.octets()));
                 let new_dns = cfg.dns_servers.first().map(|d| d.octets());
                 let dns_changed = new_dns != self.ifc.dns;
                 self.iface.update_ip_addrs(|a| {
@@ -1746,10 +1765,40 @@ impl Net {
         }
     }
 
+    /// `connect ip!port [local]`: the second operand is the end to dial from, as `bind`
+    /// would take it. A dial that is refused leaves the conversation as it was.
+    fn dial_from(
+        &mut self,
+        n: u32,
+        ip: [u8; 4],
+        port: u16,
+        local: Option<dgram::Addr>,
+    ) -> Result<(), u32> {
+        let Some(at) = local else {
+            return self.ctl_connect(n, ip, port);
+        };
+        if self.slot_proto(n) == Some(PROTO_UDP) {
+            self.udp_verb(n, |t, host| t.announce(n, at, host))?;
+            return self.ctl_connect(n, ip, port);
+        }
+        self.tcp_bind(n, at)?;
+        let r = self.ctl_connect(n, ip, port);
+        if r.is_err() {
+            self.tcp_unbind(n);
+        }
+        r
+    }
+
     /// ICMP `connect` (net-3c): record the ping target. ICMP is portless and has
     /// no handshake (the socket was bound to its Echo ident at clone), so this
     /// only fixes the destination subsequent `data` echo-requests are sent to.
     fn icmp_connect(&mut self, n: u32, ip: [u8; 4]) -> Result<(), u32> {
+        // As for the other protocols 0.0.0.0 is this machine; smoltcp has no way there.
+        let ip = if ip == dgram::ANY {
+            dgram::LOCALHOST
+        } else {
+            ip
+        };
         // The loopback stack answers an echo-request to this machine by itself.
         if !self.icmp_move(n, self.by_lo(ip)) {
             return Err(p9::E_INVAL);
@@ -1789,6 +1838,11 @@ impl Net {
                     Some(g) => Some(parse_ipv4(g).ok_or(())?),
                     None => None,
                 };
+                // smoltcp panics on an address that is no host's, and on a gateway that
+                // is none once a packet goes there. Everything is on a /0.
+                if !is_host(ip) || prefix == 0 || !gw.is_none_or(is_host) {
+                    return Err(());
+                }
                 self.ifc_set_static(ip, prefix, gw);
                 Ok(())
             }
@@ -1970,12 +2024,20 @@ impl Net {
 
     /// Remove a datagram conversation's socket, at once or when it owes nothing.
     fn udp_drop(&mut self, h: SocketHandle, owes: bool) {
-        if owes {
-            let end = self.now_ms() + UDP_UNSENT_MS;
-            self.udp_leaving.push((h, end));
-        } else {
+        if !owes {
             let _ = self.sockets.remove(h);
+            return;
         }
+        if self.udp_leaving.len() >= MAX_UDP_LEAVING {
+            if let Some(oldest) = self.udp_leaving.pop_front() {
+                let _ = self.sockets.remove(oldest.socket);
+            }
+        }
+        self.udp_leaving.push_back(UdpLeaving {
+            socket: h,
+            end: self.now_ms() + UDP_UNSENT_MS,
+            empty: self.sockets.get::<udp::Socket>(h).send_queue() == 0,
+        });
     }
 
     /// Whether the network has a way to `ip`.
@@ -2027,14 +2089,15 @@ impl Net {
             local_address: Some(addr(from.ip)),
             meta: Default::default(),
         };
-        match self
-            .sockets
-            .get_mut::<udp::Socket>(h)
-            .send_slice(body, meta)
-        {
+        let sock = self.sockets.get_mut::<udp::Socket>(h);
+        let waited = sock.send_queue() > 0;
+        match sock.send_slice(body, meta) {
             Ok(()) => {
                 let now = self.now_ms();
-                let (held, since) = self.slots[i].unsent.unwrap_or((0, now));
+                // smoltcp counts bytes: that an empty datagram left nobody can tell, so
+                // its time is not that of what comes after it.
+                let before = self.slots[i].unsent.filter(|_| waited);
+                let (held, since) = before.unwrap_or((0, now));
                 self.slots[i].unsent = Some((held + body.len(), since));
                 Put::Taken(body.len())
             }
@@ -2050,7 +2113,7 @@ impl Net {
         let host = self.here();
         let ears = self.slots.iter().filter(|s| s.proto == PROTO_UDP);
         let ears = ears.filter_map(|s| s.socket);
-        for h in ears.chain(self.udp_leaving.iter().map(|l| l.0)) {
+        for h in ears.chain(self.udp_leaving.iter().map(|l| l.socket)) {
             let sock = self.sockets.get_mut::<udp::Socket>(h);
             let port = sock.endpoint().port;
             while let Ok((body, meta)) = sock.recv() {
@@ -2068,10 +2131,11 @@ impl Net {
     fn udp_tend(&mut self) {
         let now = self.now_ms();
         let sockets = &mut self.sockets;
-        self.udp_leaving.retain(|&(h, end)| {
-            let owes = sockets.get::<udp::Socket>(h).send_queue() > 0 && now < end;
+        self.udp_leaving.retain(|l| {
+            let queue = sockets.get::<udp::Socket>(l.socket).send_queue();
+            let owes = (queue > 0 || l.empty) && now < l.end;
             if !owes {
-                let _ = sockets.remove(h);
+                let _ = sockets.remove(l.socket);
             }
             owes
         });
@@ -2407,6 +2471,32 @@ impl Net {
         }
     }
 
+    /// Both ends as the address header (NET-DESIGN 3.5): all zero for the one that is not
+    /// there.
+    fn ends(&self, n: u32) -> [u8; dgram::Header::LEN] {
+        let at = |local| {
+            let end = self.slot_endpoint(n, local);
+            end.map_or(dgram::Addr::new(dgram::ANY, 0), |(ip, port)| {
+                dgram::Addr::new(ip, port)
+            })
+        };
+        let (remote, local) = (at(false), at(true));
+        let mut b = [0; dgram::Header::LEN];
+        dgram::Header {
+            remote,
+            local,
+            iface: local.ip,
+        }
+        .put(&mut b);
+        if self.slot_endpoint(n, false).is_none() {
+            b[..16].fill(0);
+        }
+        if self.slot_endpoint(n, true).is_none() {
+            b[16..48].fill(0);
+        }
+        b
+    }
+
     fn slot_err(&self, n: u32) -> Option<&'static str> {
         if self.slot_live(n) {
             self.slots[n as usize].err
@@ -2433,8 +2523,8 @@ impl Net {
         } else {
             match path {
                 P_TCP | P_UDP | P_ICMP | P_CS | P_DNS | P_IPIFC | P_NDB | P_SUMMARY => P_ROOT,
-                P_TCP_CLONE | P_TCP_STATS => P_TCP,
-                P_UDP_CLONE | P_UDP_STATS => P_UDP,
+                P_TCP_CLONE | P_TCP_SOCKET | P_TCP_STATS => P_TCP,
+                P_UDP_CLONE | P_UDP_SOCKET | P_UDP_STATS => P_UDP,
                 P_ICMP_CLONE | P_ICMP_STATS => P_ICMP,
                 P_IPIFC_0 => P_IPIFC,
                 P_IPIFC_0_CTL | P_IPIFC_0_STATUS | P_IPIFC_0_LOCAL => P_IPIFC_0,
@@ -2457,8 +2547,8 @@ impl Net {
             return Some(self.parent_of(dir));
         }
         if is_conn(dir) {
-            // Inside /net/<proto>/N/: the fixed file set. `listen` is TCP-only
-            // (UDP has no accept), so it is unresolvable under a UDP conn dir.
+            // Inside /net/<proto>/N/: the fixed file set. `listen` and `accept` are
+            // TCP-only, so they are unresolvable under a UDP conn dir.
             let (proto, n) = (conn_proto(dir), conn_n(dir));
             let fk = match name {
                 b"ctl" => FK_CTL,
@@ -2469,6 +2559,7 @@ impl Net {
                 b"err" => FK_ERR,
                 b"ready" => FK_READY, // the dev9p.poll readiness file (net-6b)
                 b"listen" if proto == PROTO_TCP => FK_LISTEN,
+                b"accept" if proto == PROTO_TCP => FK_ACCEPT,
                 _ => return None,
             };
             return Some(make_conn(proto, n, fk));
@@ -2497,6 +2588,7 @@ impl Net {
             },
             P_TCP => match name {
                 b"clone" => Some(P_TCP_CLONE),
+                b"socket" => Some(P_TCP_SOCKET),
                 b"stats" => Some(P_TCP_STATS),
                 // A numeric name resolves only if that slot is a live TCP conn.
                 _ => parse_dec(name)
@@ -2505,6 +2597,7 @@ impl Net {
             },
             P_UDP => match name {
                 b"clone" => Some(P_UDP_CLONE),
+                b"socket" => Some(P_UDP_SOCKET),
                 b"stats" => Some(P_UDP_STATS),
                 _ => parse_dec(name)
                     .filter(|&n| self.slot_proto(n) == Some(PROTO_UDP))
@@ -2530,9 +2623,9 @@ impl Net {
             let (proto, n) = (conn_proto(dir), conn_n(dir));
             push(b"ctl", make_conn(proto, n, FK_CTL), false);
             push(b"data", make_conn(proto, n, FK_DATA), false);
-            // `listen` (the accept file) exists only on a TCP conn dir.
             if proto == PROTO_TCP {
                 push(b"listen", make_conn(proto, n, FK_LISTEN), false);
+                push(b"accept", make_conn(proto, n, FK_ACCEPT), false);
             }
             push(b"local", make_conn(proto, n, FK_LOCAL), false);
             push(b"remote", make_conn(proto, n, FK_REMOTE), false);
@@ -2554,11 +2647,13 @@ impl Net {
             }
             P_TCP => {
                 push(b"clone", P_TCP_CLONE, false);
+                push(b"socket", P_TCP_SOCKET, false);
                 push(b"stats", P_TCP_STATS, false);
                 self.push_conn_slots(PROTO_TCP, &mut push);
             }
             P_UDP => {
                 push(b"clone", P_UDP_CLONE, false);
+                push(b"socket", P_UDP_SOCKET, false);
                 push(b"stats", P_UDP_STATS, false);
                 self.push_conn_slots(PROTO_UDP, &mut push);
             }
@@ -4307,13 +4402,17 @@ fn first_ipv4(addr: &IpAddress) -> Option<[u8; 4]> {
 fn parse_dial(arg: &[u8]) -> Option<([u8; 4], u16)> {
     let bang = arg.iter().position(|&b| b == b'!')?;
     let ip = parse_ipv4(&arg[..bang])?;
-    let rest = &arg[bang + 1..];
-    let pend = rest.iter().position(|&b| b == b'!').unwrap_or(rest.len());
-    let port = parse_u16(&rest[..pend])?;
+    // Plan 9's `!r` asks for a port only the machine's owner may have: there are none.
+    let port = parse_u16(&arg[bang + 1..])?;
     if port == 0 {
         return None;
     }
     Some((ip, port))
+}
+
+/// Whether one machine on a network can have this address.
+pub fn is_host(ip: [u8; 4]) -> bool {
+    (1..224).contains(&ip[0]) && !is_loopback_v4(ip)
 }
 
 fn parse_ipv4(s: &[u8]) -> Option<[u8; 4]> {
@@ -5626,6 +5725,29 @@ impl Conn {
             return Ok(0); // the 0 is ignored (defer is set)
         }
 
+        // `accept` and `socket`, for BSD sockets (NET-DESIGN 3.6): one open gives the
+        // new conversation's `data`, so its caller never holds half of a socket.
+        if is_conn(f.path) && conn_filekind(f.path) == FK_ACCEPT {
+            if self.gone {
+                return self.err(tag, p9::E_IO); // as for `listen`
+            }
+            return match net.tcp_accept_now(conn_n(f.path)) {
+                Ok(m) => self.open_data(net, a.fid, tag, PROTO_TCP, m),
+                Err(e) => self.err(tag, e),
+            };
+        }
+        let made = match f.path {
+            P_TCP_SOCKET => Some((PROTO_TCP, net.tcp_clone())),
+            P_UDP_SOCKET => Some((PROTO_UDP, net.udp_clone())),
+            _ => None,
+        };
+        if let Some((proto, n)) = made {
+            return match n {
+                Some(n) => self.open_data(net, a.fid, tag, proto, n),
+                None => self.err(tag, p9::E_NOBUFS),
+            };
+        }
+
         // The Plan 9 clone idiom: opening `clone` (TCP or UDP) MINTS a connection
         // and rebinds THIS fid onto the new connection's `ctl` (the kernel dev9p
         // client accepts the differing Rlopen qid). Ref-before-build so a build
@@ -5700,6 +5822,27 @@ impl Conn {
         }
     }
 
+    /// Answer the open of `fid` with `data` of the new conversation `n`, which has no
+    /// other owner.
+    fn open_data(
+        &mut self,
+        net: &mut Net,
+        fid: u32,
+        tag: u16,
+        proto: u64,
+        n: u32,
+    ) -> Result<usize, ()> {
+        let data = make_conn(proto, n, FK_DATA);
+        let q = self.qid_of(net, data);
+        let built = p9::build_rlopen(&mut self.out_buf, tag, &q, 0);
+        if built.is_ok() {
+            let _ = self.fid_set(net, fid, data, true); // the fid is there
+        } else {
+            net.free_orphan_mint(n);
+        }
+        built
+    }
+
     fn h_read(&mut self, net: &mut Net, tmsg: &[u8], tag: u16) -> Result<usize, ()> {
         let a = match p9::parse_tread(tmsg) {
             Ok(a) => a,
@@ -5735,6 +5878,10 @@ impl Conn {
                 .saturating_sub(p9::P9_HDR_LEN + 4)
                 .min(a.count as usize)
                 .min(DATA_CHUNK);
+            if ask.ends {
+                let ends = net.ends(n);
+                return p9::build_rread(&mut self.out_buf, tag, &ends[..cap.min(ends.len())]);
+            }
             // A read of no bytes never waits. With a mark it asks for the error that
             // stands (NET-DESIGN 3.6): SO_ERROR.
             if cap == 0 {
@@ -5765,8 +5912,9 @@ impl Conn {
                     if ask.nowait || net.slot_nonblock(n) {
                         return self.err(tag, p9::E_AGAIN);
                     }
-                    if self.pending_reads.len() >= MAX_FIDS {
-                        return self.err(tag, p9::E_PROTO);
+                    let same = self.pending_reads.iter().filter(|p| p.slot_n == n).count();
+                    if self.pending_reads.len() >= MAX_HELD || same >= MAX_HELD_ONE {
+                        return self.err(tag, p9::E_NOBUFS);
                     }
                     self.pending_reads.push(PendingRead {
                         fid: a.fid,
@@ -5799,8 +5947,9 @@ impl Conn {
                 }
                 p9::ReadyAnswer::Refuse(ecode) => self.err(tag, ecode),
                 p9::ReadyAnswer::Defer { mask, len } => {
-                    if self.pending_ready.len() >= MAX_FIDS {
-                        return self.err(tag, p9::E_PROTO);
+                    let same = self.pending_ready.iter().filter(|p| p.slot_n == n).count();
+                    if self.pending_ready.len() >= MAX_HELD || same >= MAX_HELD_ONE {
+                        return self.err(tag, p9::E_NOBUFS);
                     }
                     self.pending_ready.push(PendingReady {
                         fid: a.fid,
@@ -5907,7 +6056,8 @@ impl Conn {
             (DIR_MODE, 2u64, 0u64)
         } else {
             let m = match f.path {
-                P_TCP_CLONE | P_UDP_CLONE | P_ICMP_CLONE | P_CS | P_DNS | P_IPIFC_0_CTL => FILE_RW,
+                P_TCP_CLONE | P_UDP_CLONE | P_ICMP_CLONE | P_TCP_SOCKET | P_UDP_SOCKET | P_CS
+                | P_DNS | P_IPIFC_0_CTL => FILE_RW,
                 _ if is_conn(f.path) => match conn_filekind(f.path) {
                     // FK_LISTEN is opened ORDWR by the accept (net-3a): its fid is
                     // REBOUND onto the accepted connection's ctl (rw -- `shutdown`
@@ -5917,7 +6067,7 @@ impl Conn {
                     // It stays a plain file: accept reads the connection number
                     // from this fid, and a note unwinding that read would lose
                     // the connection it names.
-                    FK_CTL | FK_LISTEN => FILE_RW,
+                    FK_CTL | FK_LISTEN | FK_ACCEPT => FILE_RW,
                     FK_DATA => SOCK_RW,
                     _ => FILE_RO,
                 },
@@ -6174,7 +6324,7 @@ impl Conn {
         match conn_filekind(f.path) {
             FK_CTL => self.ctl_write(net, n, a.data, a.count, tag),
             FK_DATA => {
-                let Some(ask) = p9::data_ask(a.offset).filter(|q| !q.peek) else {
+                let Some(ask) = p9::data_ask(a.offset).filter(|q| !q.peek && !q.ends) else {
                     return self.err(tag, p9::E_INVAL);
                 };
                 let wait = !(ask.nowait || net.slot_nonblock(n));
@@ -6190,7 +6340,11 @@ impl Conn {
                     Put::Taken(k) => p9::build_rwrite(&mut self.out_buf, tag, k as u32),
                     Put::Fail(e) => self.err(tag, e),
                     Put::Full(_) if !wait => self.err(tag, p9::E_AGAIN),
-                    Put::Full(_) if self.pending_writes.len() >= MAX_FIDS => {
+                    Put::Full(_)
+                        if self.pending_writes.len() >= MAX_FIDS
+                            || self.pending_writes.iter().filter(|w| w.slot_n == n).count()
+                                >= MAX_HELD_WRITES_ONE =>
+                    {
                         self.err(tag, p9::E_NOBUFS)
                     }
                     Put::Full(ends) => {
@@ -6245,9 +6399,9 @@ impl Conn {
                         None => return self.err(tag, p9::E_INVAL),
                     }
                 } else {
-                    match parse_dial(arg) {
-                        Some((ip, port)) => net.ctl_connect(n, ip, port),
-                        None => return self.err(tag, p9::E_INVAL),
+                    match (parse_dial(arg), it.next().map(parse_local)) {
+                        (None, _) | (_, Some(None)) => return self.err(tag, p9::E_INVAL),
+                        (Some((ip, port)), local) => net.dial_from(n, ip, port, local.flatten()),
                     }
                 };
                 match r {

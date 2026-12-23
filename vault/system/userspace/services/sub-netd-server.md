@@ -63,6 +63,20 @@ only. Metadata is preallocated; public slot reuse cannot reach an old transport.
 `stats` distinguishes `active`, `transports`, `retiring`, `close-timeouts` and
 `timewait-yielded`.
 
+**BSD sockets in one open** (`FK_ACCEPT`, `P_TCP_SOCKET`, `P_UDP_SOCKET`,
+`open_data`): `socket` is `clone`, and `N/accept` is `listen`, whose fid becomes the new
+conversation's `data`. `accept` never holds its reply (`tcp_accept_now`): `EAGAIN`
+without a call, `ENOBUFS` without a slot. `P9_DATA_ENDS` on a read gives both ends
+(`Net::ends`), so whoever holds only the descriptor needs no name for them.
+
+**No address reaches smoltcp that would panic it** (`is_host`): it asserts that an
+interface address and a next hop are unicast, and netd is one process for the box.
+`ipifc` refuses others, and a lease's router that is none is dropped.
+
+**What a client leaves in netd is bounded per conversation and in all**:
+`MAX_HELD_WRITES_ONE`, `MAX_HELD_ONE` and `MAX_HELD` for held requests,
+`MAX_UDP_LEAVING` for datagram sockets that still owe a packet.
+
 **A retiree's peer that writes on is reset** (`reap_retired`, `RetiredTcp.lost`):
 bytes that come after the last owner left are thrown away, and once the retiree is in
 FIN-WAIT-2 (all of ours and our FIN acknowledged) the socket is aborted, so the writer

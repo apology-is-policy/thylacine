@@ -135,7 +135,7 @@ low 16 bits, bit 16 asking for a snapshot the server answers at once,
 **What the offset of a request on a conversation's `data` says** (B-3k,
 operator vote 218; `docs/NET-DESIGN.md` 3.5). A conversation has no position, so
 the top of the offset is free, and it lies under bit 63 because an offset is
-signed. `P9_DATA_REST` (57), `P9_DATA_ASK` (58, nothing by itself),
+signed. `P9_DATA_ENDS` (56: a read of both ends, beside `ASK`), `P9_DATA_REST` (57), `P9_DATA_ASK` (58, nothing by itself),
 `P9_DATA_NOWAIT` (59), `P9_DATA_PEEK` (60), `P9_DATA_ADDR` (61: Plan 9's
 52-byte `Udphdr` stands in front), `P9_DATA_READY` (62). The kernel sends a
 marked offset only to a file whose qid carries `QTPOLL` and answers ENOTSOCK for

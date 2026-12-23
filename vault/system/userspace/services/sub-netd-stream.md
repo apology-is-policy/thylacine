@@ -70,6 +70,17 @@ bytes when TIME-WAIT ends. A reset leaves its errno in `tell`, `ETIMEDOUT` when 
 clock ended it (`late`), `ECONNRESET` when a packet did. A reset after the peer's FIN
 leaves none: the end was told already, reads stay at end of file and writes get `EPIPE`.
 
+**A peer that owes an answer** (`tcp_settle_one`): while bytes of ours or our FIN are
+unanswered, `SILENCE` runs and `PROBE` asks every 10 seconds. smoltcp has no probe of a
+closed window, and without one a reader that pauses looks like a peer that is gone.
+
+**Both ends on loopback** (`tcp_connect`, `tcp_ports_used`): the end that closed first
+outlives the other in the same socket set, in front of the listener's ear. A dial
+releases it if it is in TIME-WAIT, and no free port is picked that such an end names.
+
+**A forged caller** (`tcp_arm`): one from the network with an address of this machine
+loses its ear without a reset, as `dgram` drops its datagrams.
+
 **`tell` is told once** (`tcp_tell`), by whichever request asks first, `SO_ERROR`
 included. A request marked `P9_DATA_REST` is refused with it and leaves it standing:
 its caller hears only how much went.

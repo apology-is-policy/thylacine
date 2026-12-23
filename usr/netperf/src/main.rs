@@ -577,9 +577,10 @@ fn connect_with_admission(addr: SocketAddrV4) -> Result<TcpStream, &'static str>
                 }
                 return Ok(stream);
             }
-            Err(libthyla_rs::err::Error::NoMemory) => {
+            // No slot is ENOMEM, no transport ENOBUFS.
+            Err(libthyla_rs::err::Error::NoMemory | libthyla_rs::err::Error::Other(105)) => {
                 if refused == 0 {
-                    t_putstr("netperf: admission resource exhaustion (ENOMEM); waiting for transport retirement\n");
+                    t_putstr("netperf: admission resource exhaustion; waiting for transport retirement\n");
                 }
                 refused += 1;
                 if start.elapsed() >= Duration::from_secs(35) {

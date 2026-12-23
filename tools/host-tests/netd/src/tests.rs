@@ -18,6 +18,7 @@ const NOWAIT: u64 = p9::P9_DATA_NOWAIT;
 const PEEK: u64 = p9::P9_DATA_PEEK;
 const ADDR: u64 = p9::P9_DATA_ADDR;
 const REST: u64 = p9::P9_DATA_REST;
+const ENDS: u64 = p9::P9_DATA_ENDS;
 
 #[test]
 fn self_tests() {
@@ -520,10 +521,13 @@ fn a_dial_that_fails_is_told_once_and_may_be_repeated() {
     m.turn();
     later(&mut m, 16);
     assert_eq!(m.wait(held), Err(p9::E_TIMEDOUT));
-    // A dial that comes to something: the failure before it is forgotten, told or not.
+    // Who dials again to learn how the last dial ended is told, and nothing is dialed.
     m.verb("tcp", n, "connect 127.0.0.1!80").unwrap();
     until(&mut [&mut m], |m| m[0].ready(d) & POLLERR != 0);
     let (ln, _) = listen(&mut m, "*!80");
+    let again = m.verb("tcp", n, "connect 127.0.0.1!80");
+    assert_eq!(again, Err(p9::E_CONNREFUSED));
+    assert_eq!(m.end("tcp", n, "status"), "Closed");
     dial_on(&mut m, n, "127.0.0.1!80", &mut []).unwrap();
     accept(&mut m, ln, &mut []).unwrap();
     assert_eq!(m.ready(d), POLLOUT);
@@ -1006,4 +1010,313 @@ fn a_box_has_room_for_many() {
         m.close(d);
     }
     assert_eq!(m.net.slots.len(), 1);
+}
+
+// ---- what a client, or the network, can do to netd
+
+#[test]
+fn only_a_machines_address_goes_onto_the_interface() {
+    let mut m = alone();
+    for bad in [
+        "add 224.0.0.1 24",
+        "add 255.255.255.255 24",
+        "add 0.0.0.0 24",
+        "add 127.0.0.1 8",
+        "add 10.0.0.7 0",
+        "add 10.0.0.7 24 0.0.0.0",
+        "add 10.0.0.7 24 239.1.1.1",
+    ] {
+        let ctl = m.open("ipifc/0/ctl").unwrap();
+        assert_eq!(m.write(ctl, 0, bad.as_bytes()), Err(p9::E_INVAL), "{bad}");
+        m.close(ctl);
+    }
+    assert!(m.cat("ipifc/0/local").contains("10.0.0.1"));
+    // Nobody's address is this machine to a ping as well.
+    let (n, d) = m.socket("icmp").unwrap();
+    m.verb("icmp", n, "connect 0.0.0.0").unwrap();
+    assert_eq!(m.write(d, 0, b"self"), Ok(4));
+    let t = m.start_read(d, 0, 9);
+    assert_eq!(&m.wait(t).unwrap()[4..], b"self");
+}
+
+#[test]
+fn a_look_at_the_end_is_the_end() {
+    let (mut a, mut b) = two();
+    let (ln, _) = listen(&mut b, "*!80");
+    let (_, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let (bn, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    assert_eq!(b.write(bd, 0, b"end"), Ok(3));
+    b.verb("tcp", bn, "shutdown write").unwrap();
+    until(&mut [&mut a, &mut b], |m| m[0].size(ad) == 3);
+    assert_eq!(a.read(ad, PEEK, 9).unwrap(), b"end");
+    assert_eq!(a.read(ad, ASK, 9).unwrap(), b"end");
+    let t = a.start_read(ad, PEEK, 9);
+    assert_eq!(count(&wait_with(&mut a, t, &mut [&mut b]).unwrap()), 0);
+    assert_eq!(a.read(ad, PEEK | NOWAIT, 9).unwrap(), b"");
+    assert_eq!(a.ready(ad), POLLIN | POLLOUT);
+}
+
+#[test]
+fn a_reader_that_pauses_keeps_its_connection() {
+    let (mut a, mut b) = two();
+    let (ln, _) = listen(&mut b, "*!80");
+    let (_, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    let sent = fill(&mut a, ad, &mut b);
+    for _ in 0..8 {
+        later(&mut a, 300);
+        later(&mut b, 300);
+        for _ in 0..4 {
+            turn(&mut [&mut a, &mut b]);
+        }
+    }
+    assert_eq!(a.ready(ad), 0);
+    let mut got = 0;
+    while got < sent {
+        got += read_from(&mut b, bd, 9000, &mut [&mut a]).unwrap().len();
+    }
+    assert_eq!(got, sent);
+    assert_eq!(a.write(ad, 0, b"on"), Ok(2));
+}
+
+#[test]
+fn an_unanswered_end_is_given_up() {
+    let (mut a, mut b) = two();
+    let (ln, _) = listen(&mut b, "*!80");
+    let (an, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    accept(&mut b, ln, &mut [&mut a]).unwrap();
+    // The other end is gone, and never answers the FIN.
+    a.verb("tcp", an, "shutdown write").unwrap();
+    a.turn();
+    let held = a.start_read(ad, ASK, 9);
+    a.turn();
+    assert!(a.answer(held).is_none());
+    later(&mut a, 930);
+    assert_eq!(a.wait(held), Err(p9::E_TIMEDOUT));
+}
+
+#[test]
+fn what_a_datagram_leaves_behind_is_bounded() {
+    let mut m = alone();
+    let (n, d) = m.socket("udp").unwrap();
+    let before = m.net.sockets.iter().count();
+    for _ in 0..3 * MAX_UDP_LEAVING {
+        m.verb("udp", n, "connect 10.0.0.9!9").unwrap();
+        assert_eq!(m.write(d, ASK, b"x"), Ok(1));
+        m.verb("udp", n, "connect 127.0.0.1!9").unwrap();
+    }
+    assert_eq!(m.net.udp_leaving.len(), MAX_UDP_LEAVING);
+    assert_eq!(m.net.sockets.iter().count(), before + MAX_UDP_LEAVING);
+    later(&mut m, 4);
+    m.turn();
+    assert_eq!(m.net.sockets.iter().count(), before);
+}
+
+#[test]
+fn an_empty_datagram_has_its_own_time() {
+    let mut m = alone();
+    let (n, d) = m.socket("udp").unwrap();
+    m.verb("udp", n, "connect 10.0.0.9!5000").unwrap();
+    assert_eq!(m.write(d, ASK, b""), Ok(0));
+    later(&mut m, 2);
+    m.turn();
+    assert_eq!(m.write(d, ASK, b"x"), Ok(1));
+    later(&mut m, 2);
+    m.turn();
+    m.turn();
+    assert_eq!(m.read(d, ASK | NOWAIT, 9), Err(p9::E_AGAIN));
+    later(&mut m, 2);
+    m.turn();
+    assert_eq!(m.read(d, ASK | NOWAIT, 9), Err(p9::E_HOSTUNREACH));
+    // One that is closed at once still has its time to leave.
+    assert_eq!(m.write(d, ASK, b""), Ok(0));
+    m.close(d);
+    assert_eq!(m.net.udp_leaving.len(), 1);
+    m.turn();
+    assert_eq!(m.net.udp_leaving.len(), 1);
+    later(&mut m, 4);
+    m.turn();
+    assert_eq!(m.net.udp_leaving.len(), 0);
+}
+
+#[test]
+fn a_dial_does_not_meet_the_other_end_of_the_last_one() {
+    let mut m = alone();
+    let (ln, _) = listen(&mut m, "*!80");
+    for round in 0..3 {
+        let (n, d) = m.socket("tcp").unwrap();
+        m.verb("tcp", n, "bind 127.0.0.1!5000").unwrap();
+        dial_on(&mut m, n, "127.0.0.1!80", &mut []).unwrap();
+        let (_, s) = accept(&mut m, ln, &mut []).unwrap();
+        // The server ends it first, so its end sits out the TIME-WAIT.
+        m.close(s);
+        let t = m.start_read(d, ASK, 9);
+        assert_eq!(count(&m.wait(t).unwrap()), 0, "{round}");
+        m.close(d);
+        until(&mut [&mut m], |m| {
+            let r = m[0].net.retired.iter();
+            let set = &m[0].net;
+            r.clone().count() == 1
+                && r.clone().all(|r| {
+                    let s = set.stack(r.lo).get::<tcp::Socket>(r.handle);
+                    s.state() == tcp::State::TimeWait
+                })
+        });
+    }
+    // Nor is its port picked for a dial that names none.
+    let waits = m.net.tcp_ports_used();
+    assert!(waits.contains(&5000));
+}
+
+#[test]
+fn a_caller_from_the_network_is_not_this_machine() {
+    let (mut a, mut b) = two();
+    let (ln, ld) = listen(&mut b, "*!80");
+    for forged in [[127, 0, 0, 1], [10, 0, 0, 2]] {
+        let buffer = || tcp::SocketBuffer::new(vec![0u8; 100]);
+        let mut s = tcp::Socket::new(buffer(), buffer());
+        let end =
+            |ip: [u8; 4], port| IpEndpoint::new(IpAddress::v4(ip[0], ip[1], ip[2], ip[3]), port);
+        let to = end([10, 0, 0, 2], 80);
+        s.connect(a.net.iface.context(), to, end(forged, 4000))
+            .unwrap();
+        let h = a.net.sockets.add(s);
+        for _ in 0..50 {
+            turn(&mut [&mut a, &mut b]);
+        }
+        assert_eq!(
+            a.net.sockets.get::<tcp::Socket>(h).state(),
+            tcp::State::SynSent
+        );
+        a.net.sockets.remove(h);
+        assert_eq!(b.ready(ld), 0);
+        assert_eq!(b.net.listeners[0].ears.len(), 2);
+    }
+    dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    accept(&mut b, ln, &mut [&mut a]).unwrap();
+}
+
+#[test]
+fn a_dial_says_where_it_comes_from() {
+    let mut m = alone();
+    let (ln, _) = listen(&mut m, "*!80");
+    for proto in ["tcp", "udp"] {
+        let (n, _) = m.socket(proto).unwrap();
+        let named = format!("connect 127.0.0.1!80 127.0.0.1!{}", 5000);
+        m.verb(proto, n, &named).unwrap();
+        assert_eq!(m.end(proto, n, "local"), "127.0.0.1!5000");
+        let (n, _) = m.socket(proto).unwrap();
+        for bad in ["connect 127.0.0.1!80!r", "connect 127.0.0.1!80 5000x"] {
+            assert_eq!(m.verb(proto, n, bad), Err(p9::E_INVAL), "{proto} {bad}");
+        }
+    }
+    accept(&mut m, ln, &mut []).unwrap();
+    // A refused dial leaves the conversation without an end.
+    let (n, _) = m.socket("tcp").unwrap();
+    let r = m.verb("tcp", n, "connect 192.0.2.1!80 127.0.0.1!5001");
+    assert_eq!(r, Err(p9::E_INVAL));
+    assert_eq!(m.end("tcp", n, "local"), "");
+    m.verb("tcp", n, "bind *!5001").unwrap();
+}
+
+#[test]
+fn one_conversation_does_not_hold_every_request() {
+    let (mut a, mut b) = two();
+    let (ln, _) = listen(&mut b, "*!80");
+    let mut ends = Vec::new();
+    for _ in 0..2 {
+        let (_, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+        accept(&mut b, ln, &mut [&mut a]).unwrap();
+        fill(&mut a, ad, &mut b);
+        ends.push(ad);
+    }
+    let held: Vec<u16> = (0..MAX_HELD_WRITES_ONE)
+        .map(|_| a.start_write(ends[0], ASK, b"x"))
+        .collect();
+    assert!(held.iter().all(|&t| a.answer(t).is_none()));
+    assert_eq!(a.write(ends[0], ASK, b"x"), Err(p9::E_NOBUFS));
+    let other = a.start_write(ends[1], ASK, b"x");
+    a.turn();
+    assert!(a.answer(other).is_none());
+}
+
+// ---- BSD sockets in one open (NET-DESIGN 3.6)
+
+fn ends(m: &mut Box9, d: u32) -> (Option<String>, Option<String>) {
+    let b = m.read(d, ASK | ENDS, 99).unwrap();
+    assert_eq!(b.len(), 52);
+    let end = |ip: &[u8], port: &[u8]| {
+        let at = (ip[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]).then(|| {
+            let port = u16::from_be_bytes([port[0], port[1]]);
+            format!("{}.{}.{}.{}!{port}", ip[12], ip[13], ip[14], ip[15])
+        });
+        assert!(at.is_some() || (ip.iter().chain(port)).all(|&b| b == 0));
+        at
+    };
+    (end(&b[16..32], &b[50..52]), end(&b[..16], &b[48..50]))
+}
+
+#[test]
+fn one_open_makes_a_socket_and_one_takes_a_call() {
+    let (mut a, mut b) = two();
+    let socket = |m: &mut Box9, proto: &str| m.open(&format!("{proto}/socket")).unwrap();
+    let ld = socket(&mut b, "tcp");
+    assert_eq!(ends(&mut b, ld), (None, None));
+    let take = |m: &mut Box9| m.open("tcp/0/accept");
+    assert_eq!(take(&mut b), Err(p9::E_INVAL));
+    b.verb("tcp", 0, "announce *!80").unwrap();
+    assert_eq!(ends(&mut b, ld), (Some("0.0.0.0!80".into()), None));
+    assert_eq!(take(&mut b), Err(p9::E_AGAIN));
+    let ad = socket(&mut a, "tcp");
+    dial_on(&mut a, 0, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    until(&mut [&mut a, &mut b], |m| m[1].ready(ld) == POLLIN);
+    let bd = take(&mut b).unwrap();
+    assert_eq!(take(&mut b), Err(p9::E_AGAIN));
+    let (here, there) = ends(&mut a, ad);
+    assert_eq!(there.as_deref(), Some("10.0.0.2!80"));
+    assert_eq!(ends(&mut b, bd), (there, here));
+    // The mark also goes with what the kernel adds for O_NONBLOCK, and takes nothing.
+    assert_eq!(a.read(ad, ASK | NOWAIT | ENDS, 16).unwrap().len(), 16);
+    assert_eq!(a.write(ad, ASK | ENDS, b"x"), Err(p9::E_INVAL));
+    assert_eq!(a.write(ad, 0, b"over"), Ok(4));
+    assert_eq!(read_from(&mut b, bd, 9, &mut [&mut a]).unwrap(), b"over");
+    // Each holds its conversation, and nothing else does.
+    b.close(bd);
+    b.close(ld);
+    assert_eq!(b.net.slots.iter().filter(|s| s.used).count(), 0);
+    let (d, e) = (socket(&mut a, "udp"), a.open("udp/1/accept"));
+    assert_eq!(e, Err(p9::E_NOENT));
+    a.verb("udp", 1, "connect 10.0.0.2!53").unwrap();
+    let (here, there) = ends(&mut a, d);
+    assert_eq!(there.as_deref(), Some("10.0.0.2!53"));
+    assert!(here.unwrap().starts_with("10.0.0.1!"));
+}
+
+#[test]
+fn a_call_that_cannot_be_taken_is_no_reason_to_wait() {
+    let (mut a, mut b) = two();
+    let (ln, ld) = listen(&mut b, "*!80");
+    let take = |m: &mut Box9| m.open(&format!("tcp/{ln}/accept"));
+    let mut rest = Vec::new();
+    while let Ok(d) = b.open("tcp/socket") {
+        rest.push(d);
+    }
+    assert_eq!(b.net.slots.iter().filter(|s| s.used).count(), MAX_SLOTS);
+    assert_eq!(b.open("tcp/socket"), Err(p9::E_NOBUFS));
+    let (_, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    until(&mut [&mut a, &mut b], |m| m[1].ready(ld) == POLLIN);
+    assert_eq!(take(&mut b), Err(p9::E_NOBUFS));
+    // The call still waits, and the next free slot is its own.
+    b.close(rest.pop().unwrap());
+    let bd = take(&mut b).unwrap();
+    assert_eq!(a.write(ad, 0, b"hello"), Ok(5));
+    assert_eq!(read_from(&mut b, bd, 9, &mut [&mut a]).unwrap(), b"hello");
+    // A caller that left before it was taken is forgotten.
+    let (an, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    until(&mut [&mut a, &mut b], |m| m[1].ready(ld) == POLLIN);
+    let h = a.net.slot_socket(an).unwrap();
+    a.net.set_mut(an).get_mut::<tcp::Socket>(h).abort();
+    until(&mut [&mut a, &mut b], |m| m[1].ready(ld) == 0);
+    assert_eq!(take(&mut b), Err(p9::E_AGAIN));
+    a.close(ad);
 }

@@ -280,7 +280,8 @@ impl Driver for NetD {
                     addrs.clear();
                     let _ = addrs.push(IpCidr::Ipv4(cfg.address));
                 });
-                if let Some(router) = cfg.router {
+                let router = cfg.router.filter(|r| server::is_host(r.octets()));
+                if let Some(router) = router {
                     let _ = iface.routes_mut().add_default_ipv4_route(router);
                 }
                 // Fold the lease into the ipifc/ndb snapshot (the dynamic path):
@@ -288,7 +289,7 @@ impl Driver for NetD {
                 // stale (NET-DESIGN section 6, the DHCP-into-config path).
                 ifc.addr = cfg.address.address().octets();
                 ifc.prefix = cfg.address.prefix_len();
-                ifc.gw = cfg.router.map(|r| r.octets());
+                ifc.gw = router.map(|r| r.octets());
                 ifc.dns = cfg.dns_servers.first().map(|d| d.octets());
                 ifc.up = true;
                 ifc.dynamic = true;

@@ -11,6 +11,8 @@ pub(super) const BACKLOG: usize = 16;
 const HALF_OPEN: SmolDuration = SmolDuration::from_secs(20);
 /// How long a peer may be silent with bytes of ours unanswered: Linux's patience.
 const SILENCE: SmolDuration = SmolDuration::from_secs(924);
+/// How often a peer is asked that has bytes to take and says nothing.
+const PROBE: SmolDuration = SmolDuration::from_secs(10);
 /// The room a write waits for, unless it is shorter itself; `POLLOUT` promises it.
 pub(super) const ROOM: usize = 16_384;
 /// How long a reset may take to leave: smoltcp sends it when it next looks at the socket.
@@ -128,8 +130,8 @@ impl Net {
         !self.slots.iter().filter_map(|s| s.tcp.bound).any(same)
     }
 
-    /// A port no TCP socket of this machine has, from an unpredictable start.
-    fn tcp_pick(&self) -> Result<u16, u32> {
+    /// Every port a TCP socket of this machine has.
+    pub(super) fn tcp_ports_used(&self) -> Vec<u16> {
         let slots = self.slots.iter().filter(|s| s.proto == PROTO_TCP);
         let mut used: Vec<u16> = slots.filter_map(|s| s.local).map(|l| l.1).collect();
         let retired = self.retired.iter().filter_map(|r| {
@@ -137,6 +139,19 @@ impl Net {
             s.local_endpoint()
         });
         used.extend(retired.map(|e| e.port));
+        // Both ends of a loopback connection are here, and the one that outlives the
+        // other still answers for its port.
+        let lo = self.lo.iter().flat_map(|l| l.sockets.iter());
+        used.extend(lo.filter_map(|(_, s)| match s {
+            Socket::Tcp(s) => s.remote_endpoint().map(|e| e.port),
+            _ => None,
+        }));
+        used
+    }
+
+    /// A port none of them has, from an unpredictable start.
+    fn tcp_pick(&self) -> Result<u16, u32> {
+        let used = self.tcp_ports_used();
         let mut r = [0u8; 2];
         // Unfilled on a refusal: the port is then one that can be guessed.
         let _ = unsafe { libthyla_rs::t_getrandom(r.as_mut_ptr(), r.len(), 0) };
@@ -166,7 +181,7 @@ impl Net {
         Ok(())
     }
 
-    fn tcp_unbind(&mut self, n: u32) {
+    pub(super) fn tcp_unbind(&mut self, n: u32) {
         self.stream(n).bound = None;
         self.slots[n as usize].local = None;
     }
@@ -205,10 +220,15 @@ impl Net {
         Ok(())
     }
 
-    /// `connect ip!port`.
+    /// `connect ip!port`. Who asks again to learn how the last dial ended is told that,
+    /// if nobody was yet, and nothing is dialed.
     pub(super) fn tcp_connect(&mut self, n: u32, ip: [u8; 4], port: u16) -> Result<(), u32> {
         match self.stream(n).stage {
-            Stage::Idle => {}
+            Stage::Idle => {
+                if let Some(e) = self.tcp_tell(n, false) {
+                    return Err(e);
+                }
+            }
             Stage::Dialing(_) => return Err(p9::E_ALREADY),
             _ => return Err(p9::E_ISCONN),
         }
@@ -226,6 +246,11 @@ impl Net {
         };
         let lo = self.by_lo(to.ip);
         self.tcp_yield_tuple(lo, from, to)?;
+        if lo {
+            // The other end of the last connection between these two is here as well, and
+            // would take the new one's SYN.
+            self.tcp_yield_tuple(lo, to, from)?;
+        }
         if !self.tcp_admit() {
             return Err(p9::E_NOBUFS);
         }
@@ -369,6 +394,8 @@ impl Net {
             return;
         }
         let mut ears = core::mem::take(&mut self.listeners[k].ears);
+        let here = self.here();
+        let apart = !lo && self.lo.is_some();
         let set = self.stack_mut(lo);
         let newest = ears.iter().filter(|e| e.lo == lo).next_back().map(|e| e.h);
         let mut idle = false;
@@ -377,7 +404,12 @@ impl Net {
                 return true;
             }
             let s = set.get_mut::<tcp::Socket>(e.h);
+            // A caller on the network that has an address of this machine is forged.
+            let forged = apart
+                && s.remote_endpoint()
+                    .is_some_and(|r| here.is_local(endpoint_octets(r).0));
             let keep = match s.state() {
+                _ if forged => false,
                 tcp::State::Closed => false,
                 tcp::State::Listen => Some(e.h) == newest,
                 tcp::State::SynReceived => true,
@@ -464,6 +496,17 @@ impl Net {
         Some(m)
     }
 
+    /// The same for an open that does not wait.
+    pub(super) fn tcp_accept_now(&mut self, n: u32) -> Result<u32, u32> {
+        if !self.tcp_listens(n) {
+            return Err(p9::E_INVAL);
+        }
+        if self.tcp_call(n).is_none() {
+            return Err(p9::E_AGAIN);
+        }
+        self.tcp_accept(n).ok_or(p9::E_NOBUFS)
+    }
+
     /// Answer the held opens of `listen`: with a call each, or with the news that their
     /// listener was hung up.
     pub fn poll_accepts(&mut self) -> Vec<AcceptDone> {
@@ -515,7 +558,12 @@ impl Net {
         let now = self.now_ms();
         let s = self.set_mut(n).get_mut::<tcp::Socket>(h);
         let state = s.state();
-        let owes = s.send_queue() > 0;
+        // An unanswered FIN is owed an answer like any byte.
+        let fin = matches!(
+            state,
+            tcp::State::FinWait1 | tcp::State::Closing | tcp::State::LastAck
+        );
+        let owes = s.send_queue() > 0 || fin;
         if let Stage::Dialing(until) = self.slots[i].tcp.stage {
             match state {
                 tcp::State::Closed => return self.tcp_dial_failed(n, p9::E_CONNREFUSED),
@@ -531,8 +579,11 @@ impl Net {
             _ => {
                 // smoltcp counts a peer's silence also when nothing is asked of it.
                 let s = self.set_mut(n).get_mut::<tcp::Socket>(h);
+                // Nor does it ask a peer without room for more: only a probe tells one
+                // that does not read from one that is gone, and brings a lost window.
                 if owes != s.timeout().is_some() {
                     s.set_timeout(owes.then_some(SILENCE));
+                    s.set_keep_alive(owes.then_some(PROBE));
                 }
             }
         }
@@ -672,10 +723,11 @@ impl Net {
             return RecvOutcome::Eof;
         };
         let s = self.set_mut(n).get_mut::<tcp::Socket>(h);
-        let got = if peek {
-            s.peek_slice(out)
-        } else {
-            s.recv_slice(out)
+        let got = match peek.then(|| s.peek_slice(out)) {
+            // A peek does not say whether more can come.
+            Some(Ok(0)) | None if peek => s.recv_slice(&mut []),
+            Some(seen) => seen,
+            None => s.recv_slice(out),
         };
         match got {
             Ok(0) if deaf => RecvOutcome::Eof,

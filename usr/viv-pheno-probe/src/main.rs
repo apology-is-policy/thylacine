@@ -2612,10 +2612,10 @@ unsafe fn run_linux() -> ! {
         svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 0, ts_zero.as_ptr() as u64, 0, 8, 0) == 0,
         b"L97\n"
     );
-    // Over the native cap: a genuinely out-of-range argument, so EINVAL.
+    // One entry more than there can be descriptors: EINVAL, before any is read.
     leg!(
         rep,
-        svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 65, ts_zero.as_ptr() as u64, 0, 8, 0) == -22,
+        svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 1025, ts_zero.as_ptr() as u64, 0, 8, 0) == -22,
         b"L98\n"
     );
     // A mask with a zero timeout changes nothing about the answer. What the mask

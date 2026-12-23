@@ -77,7 +77,8 @@ acceptable because smoltcp retransmits).
 polls): `iface.poll` + drain the `dhcpv4::Socket` for
 `Event::Configured`, then install the address + default route and fold
 the lease into the `IfConfig` snapshot (address/prefix/gateway/primary
-resolver + `dynamic=true`) — the net-4c "lease into ipifc/ndb" path. The
+resolver + `dynamic=true`) — the net-4c "lease into ipifc/ndb" path. A router no
+machine can be (`server::is_host`) is dropped: smoltcp panics at the first packet for it. The
 interface seed (`config.random_seed`, the source of the DHCP and DNS transaction
 ids and of TCP's initial sequence numbers) comes from the kernel CSPRNG, and
 netd does not start without it. The call needs `CAP_CSPRNG_READ`, which the
