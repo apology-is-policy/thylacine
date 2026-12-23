@@ -68,7 +68,7 @@ def path(root, name):
     return root/(f'usr/lib/{name}/src/lib.rs' if a.set == 'dgram' else f'usr/netd/src/{name}')
 
 
-def run(name):
+def run(name, limit):
     cmd = ['cargo', 'test', '--offline', '-q']
     if a.set == 'pouch':
         cmd += ['--features', 'pouch', 'pouch::']
@@ -78,7 +78,7 @@ def run(name):
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     hang = False
     try:
-        out, _ = t.communicate(timeout=60)
+        out, _ = t.communicate(timeout=limit)
     except subprocess.TimeoutExpired:
         os.killpg(t.pid, signal.SIGKILL)
         out, _ = t.communicate()
@@ -94,10 +94,14 @@ def run(name):
 
 
 bad = 0
+limits = {}
 for name in ('dgram', 'ninep') if a.set == 'dgram' else ('',):
     t0 = time.time()
-    verdict, red = run(name)
-    print(f'unchanged {name}: {verdict} {red} {time.time()-t0:.1f} s', flush=True)
+    verdict, red = run(name, 600)
+    took = time.time()-t0
+    print(f'unchanged {name}: {verdict} {red} {took:.1f} s', flush=True)
+    # Three times that is no slow run of this lane any more: it never ends.
+    limits[name] = max(60, 3*took)
     if verdict != 'GREEN':
         sys.exit('the tests fail with no fault planted')
 for name, what, old, new in todo:
@@ -106,7 +110,7 @@ for name, what, old, new in todo:
         verdict, red = '??', [f'its text is there {good.count(old)} times']
     else:
         path(W, name).write_text(good.replace(old, new))
-        verdict, red = run(name)
+        verdict, red = run(name, limits.get(name, limits.get('')))
         path(W, name).write_text(good)
     bad += verdict != 'red'
     print(f'{verdict:7} {what}: {" ".join(red)[:170]}', flush=True)
