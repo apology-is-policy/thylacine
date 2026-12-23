@@ -40,12 +40,13 @@ that would catch it — has the owning dossier been updated since the row last
 changed on main? — is the next increment, tracked as task #169.
 
 <!-- generated:begin -->
-**261 declared surfaces · 252 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 0 unparsed · 27 cited path(s) that do not resolve.**
+**262 declared surfaces · 253 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 0 unparsed · 28 cited path(s) that do not resolve.**
 
 ### Cited paths that do not resolve
 
 | declared surface | cited path | |
 |---|---|---|
+| **A server's answers are always read: the starved mark, its bell, the … | `specs/srv_drain.tla` | no such file in the tree |
 | **B-1b: the Pouch memory seam -- `mmap` at the asked prot over `SYS_BU… | `arch/aarch64/bits/syscall.h.in` | no such file in the tree |
 | **HALCYON-INSTRUMENT I-1: the second theme schema + the dispatching lo… | `usr/lib/halcyon/themes/{13` | no such file in the tree |
 | **HALCYON-INSTRUMENT I-8c-3a: the `motion` verb -- a fifth member of t… | `lib/halcyon` | no such file in the tree |
