@@ -1814,6 +1814,132 @@ fn a_probe_is_no_byte_of_the_stream() {
     assert_eq!((all[0].0, &all[0].1[..]), (ours + 1, &pattern(536)[..]));
 }
 
+/// What the network answers no poll tells of: netd looks again soon, whatever is held.
+#[test]
+fn it_looks_again_soon_while_anything_is_held() {
+    for kind in 0..6 {
+        let (mut m, far) = on_a_cable();
+        let (ln, _) = listen(&mut m, "*!80");
+        let (d, _) = called_by_hand(&mut m, &far, ln, [10, 0, 0, 2], 6);
+        m.net.reseed_resolver(Some([10, 0, 0, 2]));
+        m.round();
+        assert!(libthyla_rs::slept() >= 50);
+        let t = match kind {
+            0 => m.start_read(d, ASK, 9),
+            1 => m.start_read(d, p9::P9_DATA_READY | POLLIN as u64, 4),
+            2 => {
+                while m.write(d, ASK | NOWAIT, &[7; 32000]).is_ok() {}
+                m.start_write(d, ASK, &[7; 32000])
+            }
+            3 => {
+                let (n, _) = m.socket("tcp").unwrap();
+                m.verb("tcp", n, "connect 10.0.0.2!9").unwrap();
+                m.start_open(&format!("tcp/{n}/data"), 2).unwrap().1
+            }
+            4 => m.start_open(&format!("tcp/{ln}/listen"), 2).unwrap().1,
+            _ => {
+                let dns = m.open("dns").unwrap();
+                assert_eq!(m.write(dns, 0, b"a.test"), Ok(6));
+                m.start_read(dns, 0, 99)
+            }
+        };
+        // Several passes, for what one does not send.
+        (0..5).for_each(|_| m.turn());
+        m.round();
+        let ms = libthyla_rs::slept();
+        assert!(m.answer(t).is_none(), "{kind}");
+        assert!((1..=2).contains(&ms), "{kind}: {ms}");
+    }
+}
+
+/// The card takes two frames at a time, and two programs always have one more: a third one's
+/// leaves too.
+#[test]
+fn a_full_card_gives_everyone_a_turn() {
+    let (mut m, far) = on_a_cable();
+    m.nic.bring(arp_reply([10, 0, 0, 2]));
+    m.turn();
+    let all = [5001, 5002, 5003].map(|port| {
+        let (n, d) = m.socket("udp").unwrap();
+        m.verb("udp", n, &format!("connect 10.0.0.2!{port}"))
+            .unwrap();
+        d
+    });
+    m.nic.room = 2;
+    for d in [all[0], all[1]].repeat(9) {
+        assert_eq!(m.write(d, ASK, b"x"), Ok(1));
+    }
+    assert_eq!(m.write(all[2], ASK, b"x"), Ok(1));
+    let mut to = Vec::new();
+    for _ in 0..3 {
+        to.extend(far.rx.take().iter().map(|f| [f[36], f[37]]));
+        m.net.poll(&mut m.nic);
+    }
+    assert!(to.contains(&5003u16.to_be_bytes()), "{to:?}");
+}
+
+/// What the card has no room for waits for the card and not for the idle time, and what is
+/// more than one pass sends does not wait.
+#[test]
+fn it_does_not_sleep_over_what_is_to_be_sent() {
+    let (mut m, far) = on_a_cable();
+    let (ln, _) = listen(&mut m, "*!80");
+    let (d, _) = called_by_hand(&mut m, &far, ln, [10, 0, 0, 2], 6);
+    m.nic.room = 0;
+    assert_eq!(m.write(d, ASK, &pattern(40 * 536)), Ok(40 * 536));
+    m.round();
+    assert!((1..=2).contains(&libthyla_rs::slept()));
+    m.nic.room = usize::MAX;
+    m.round();
+    assert_eq!((carried(&far).len(), libthyla_rs::slept()), (32, 0));
+    m.round();
+    assert_eq!(carried(&far).len(), 40);
+    assert!(libthyla_rs::slept() >= 50);
+}
+
+/// A peer is asked whether it is there while it owes an answer, and not once more after it.
+#[test]
+fn who_has_answered_is_not_asked() {
+    let (mut m, far) = on_a_cable();
+    let (ln, _) = listen(&mut m, "*!80");
+    let peer = [10, 0, 0, 2];
+    let (d, ours) = called_by_hand(&mut m, &far, ln, peer, 6);
+    assert_eq!(m.write(d, ASK, b"all of it"), Ok(9));
+    m.turn();
+    assert!(far.lose() > 0);
+    m.nic.bring(Seg::new(peer, 7, ours + 1 + 9, ACK).frame());
+    m.turn();
+    for _ in 0..3 {
+        later(&mut m, 11);
+        m.turn();
+        assert_eq!(far.waiting(), 0);
+    }
+}
+
+/// The peer has every byte and our FIN, and has not hung up: when its time is over the socket
+/// goes without a word.
+#[test]
+fn who_has_everything_is_not_reset() {
+    let (mut m, far) = on_a_cable();
+    let (ln, _) = listen(&mut m, "*!80");
+    let peer = [10, 0, 0, 2];
+    let (d, ours) = called_by_hand(&mut m, &far, ln, peer, 6);
+    assert_eq!(m.write(d, ASK, b"all of it"), Ok(9));
+    m.close(d);
+    m.turn();
+    assert!(far.lose() > 0);
+    m.nic
+        .bring(Seg::new(peer, 7, ours + 1 + 9 + 1, ACK).frame());
+    m.turn();
+    assert_eq!(m.net.retired.len(), 1);
+    for _ in 0..4 {
+        later(&mut m, 11);
+        m.turn();
+    }
+    assert_eq!((m.net.retired.len(), m.net.tcp_retire_expired), (0, 1));
+    assert_eq!(far.waiting(), 0);
+}
+
 /// Three duplicate acknowledgments ask for a segment again while the card has no room: it
 /// leaves when there is, and no other does.
 #[test]
@@ -1914,6 +2040,22 @@ fn a_count_that_is_full_stays_full() {
     accept(&mut m, ln, &mut []).unwrap();
     let all = m.cat("tcp/stats") + &m.cat("udp/stats") + &m.cat("icmp/stats");
     assert_eq!(all.matches("4294967295").count(), 3, "{all}");
+}
+
+/// This machine's own requests come back to who sent them, and are not what a read waits for.
+#[test]
+fn echoes_are_read_in_their_order() {
+    let mut m = alone();
+    let (n, d) = m.socket("icmp").unwrap();
+    m.verb("icmp", n, "connect 127.0.0.1").unwrap();
+    let reads = [(); 2].map(|_| m.start_read(d, ASK, 99));
+    for (t, what) in reads.into_iter().zip([b"one", b"two"]) {
+        assert_eq!(m.write(d, ASK, what), Ok(3));
+        assert_eq!(m.wait(t).unwrap()[4..], what[..]);
+    }
+    assert_eq!(m.write(d, ASK, b"three"), Ok(5));
+    m.turn();
+    assert_eq!(m.read(d, ASK | NOWAIT, 99).unwrap(), b"three");
 }
 
 /// An echo request goes whole or not at all, and through a mapped ring there comes more in

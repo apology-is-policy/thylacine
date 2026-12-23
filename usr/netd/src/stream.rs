@@ -79,17 +79,21 @@ fn room(s: &tcp::Socket) -> usize {
     s.send_capacity() - s.send_queue()
 }
 
+/// Whether our FIN is still to be sent or to be acknowledged, and every byte before it.
+pub(super) fn fin_is_owed(s: &tcp::Socket) -> bool {
+    matches!(
+        s.state(),
+        tcp::State::FinWait1 | tcp::State::Closing | tcp::State::LastAck
+    )
+}
+
 /// Let smoltcp ask a peer for what it owes us an answer to, and give it up when it stays
 /// silent. It counts a peer's silence also when nothing is asked of it. Nor does it ask a peer
 /// without room for more: only a probe tells one that does not read from one that is gone, and
 /// brings a lost window.
 pub(super) fn ask_what_is_owed(s: &mut tcp::Socket) {
     // An unanswered FIN is owed an answer like any byte.
-    let fin = matches!(
-        s.state(),
-        tcp::State::FinWait1 | tcp::State::Closing | tcp::State::LastAck
-    );
-    let owes = s.send_queue() > 0 || fin;
+    let owes = s.send_queue() > 0 || fin_is_owed(s);
     if owes != s.timeout().is_some() {
         s.set_timeout(owes.then_some(SILENCE));
         s.set_keep_alive(owes.then_some(PROBE));

@@ -53,10 +53,13 @@ Rlopen qid); reading ctl yields N. A connection is refcounted by the
 fids naming its subtree; the LAST clunk frees N and detaches its Weft mapping.
 An established/closing TCP socket transfers to private retirement metadata,
 carrying only its handle, NIC/loopback stack identity and an absolute
-deadline: 30 seconds, or one second for a socket that has only a reset to send. The serve loop discards abandoned RX, asks about what is owed
-(`ask_what_is_owed`, [[sub-netd-stream]]), drives queued TX/FIN and
-TIME-WAIT, then removes Closed sockets. Expiry aborts, increments
-`close-timeouts` and leaves the reset its second; it never counts as delivery proof. At most `MAX_TCP_TRANSPORTS` = 320 TCP sockets
+deadline: 30 seconds, or one second for a socket that has only a reset to send. The serve
+loop discards abandoned RX, asks about what is owed (`ask_what_is_owed`,
+[[sub-netd-stream]]), drives queued TX/FIN and TIME-WAIT, then removes Closed sockets.
+Expiry increments `close-timeouts`. It aborts a socket whose peer is still owed a byte or
+our FIN (`fin_is_owed`) and leaves the reset its second; one in FIN-WAIT-2 or TIME-WAIT
+goes without a word, for its peer has everything and may still be reading. Expiry never
+counts as delivery proof. At most `MAX_TCP_TRANSPORTS` = 320 TCP sockets
 (the conversations', the listeners' ears and the retirees) and `MAX_SLOTS` = 256
 public slots of all protocols exist. A clone allocates no socket: `connect` and a
 new ear do, after admission, so a conversation that never dials costs a slot
@@ -285,8 +288,9 @@ taken gets a new one before the next SYN is looked at (`tcp_tend`). Then
 quiet, its packets having arrived when they are sent.
 
 It takes `INGRESS_STEPS` (64) at most: frames that come as fast as they are taken
-would leave no turn to a program or a timer. `behind()` says that some were left, and
-the serve loop comes back without waiting.
+would leave no turn to a program or a timer. `behind()` says that some were left, or that
+the `EGRESS_STEPS` rounds were not enough for what is to be sent, and the serve loop comes
+back without waiting.
 
 **A peer that takes no answers** (`Conn::unsent`, `held_up`). The 9P handles do not
 wait. What a peer has no room for is kept, and until it is gone its `service` only sends

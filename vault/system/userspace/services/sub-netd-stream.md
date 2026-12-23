@@ -80,8 +80,11 @@ and acknowledged the end with it (audit round 4 of B-3k). With patch 0004 of the
 retransmission timer runs whenever something is in flight (RFC 6298), so a question goes
 only when nothing is.
 
-`ask_what_is_owed` sets both clocks; `reap_retired` calls it too, for a transport whose
+`ask_what_is_owed` sets both clocks, and stops both when all is answered (patch 0006: smoltcp
+sent one more question all the same); `reap_retired` calls it too, for a transport whose
 conversation was closed in the same breath as its last write, before any settling.
+`fin_is_owed` tells whether our end is answered: at its deadline only a transport that still
+owes it is reset ([[sub-netd-server]]).
 
 **Both ends on loopback** (`tcp_connect`, `tcp_ports_used`): the end that closed first
 outlives the other in the same socket set, in front of the listener's ear. A dial

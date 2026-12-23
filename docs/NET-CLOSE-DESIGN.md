@@ -179,7 +179,9 @@ without a word, as the contract above says; a peer that sends nothing more sees 
 end of file. A peer that has sent its own FIN writes no more, and is not reset.
 
 **Who is given up is told.** At the deadline a transport was aborted and removed in one
-step, so its reset never left and a peer that only listens waited for ever. It stays one
-second more now, as one that has only a reset to send does. And a retiree that is owed an
-answer is asked about every ten seconds, as a conversation is: a close in the same breath as
-the last write came before the first such question was set.
+step, so its reset never left and a peer that only listens waited for ever. While a byte or
+our FIN is owed to the peer it stays one second more now, as one that has only a reset to
+send does. In FIN-WAIT-2 and TIME-WAIT nothing is owed: the peer has everything, and a reset
+would take from it what it has not read yet, so such a transport goes without a word. And a
+retiree that is owed an answer is asked about every ten seconds, as a conversation is: a
+close in the same breath as the last write came before the first such question was set.

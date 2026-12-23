@@ -73,6 +73,9 @@ clamps `len` to `MAX_FRAME`. `transmit()` is None while the TX ring is full
 the next pass; only the answer to a frame, whose token comes with it, can still
 find the ring full and is dropped. Until 2026-12-23 every frame past the sixteenth
 of a burst was, when the host was slower than the pass, and TCP had to send it again.
+The next pass begins with the socket that found no room (smoltcp patch 0005): from the
+first of the set again, sixteen senders would keep every later socket from sending.
+Meanwhile the loop looks again after 1 ms, held request or not (`delay_ms`).
 
 **DHCP bring-up.** A bounded sleep-poll loop (`POLL_MS`=10 ×
 `MAX_POLLS`=500 ≈ 5 s fail-closed backstop; slirp answers in a few

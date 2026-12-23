@@ -1123,7 +1123,7 @@ and exercised by the `usr/virtio-net-*` probes:
   correctness is smoltcp's responsibility" stands).
 - Where it is wrong for a machine with many conversations, netd builds it
   patched: `usr/ports/smoltcp/patches` over the published crate, which stays as
-  it is in `third_party/rust` (`tools/patch-crates.py`, 2026-12-23). Four patches:
+  it is in `third_party/rust` (`tools/patch-crates.py`, 2026-12-23). Six patches:
   - A hardware address is asked for once a second **for each address** (RFC 1122
     2.3.2.1), not once a second for the interface. With one clock for all, a
     half-open call from an address nobody has, or a peer that left the network,
@@ -1153,6 +1153,12 @@ and exercised by the `usr/virtio-net-*` probes:
     cost a whole window and up to 0.9 s. `a_bad_cable_changes_nothing` compares every byte
     and both ends over a cable that loses, repeats and exchanges frames;
     `a_long_answer_is_sent_once` counts what goes over a long one.
+  - Every socket has its turn when the card is full: a pass goes on with the socket that
+    found no room, not with the first of the set, which with fifteen others could have kept
+    every later one from sending.
+  - A keep-alive that was turned off is not sent once more: netd asks a peer whether it is
+    there while an answer is owed, and every exchange had one more question ten seconds after
+    its end.
   The crate's own tests pass on the patched tree (596, run by hand: they want packages that
   are not in `third_party`).
 - **Fallback** (ROADMAP §9.5 risk): if smoltcp can't cover a needed surface, a

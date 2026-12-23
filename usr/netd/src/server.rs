@@ -1169,13 +1169,10 @@ impl Net {
             }
         }
         self.tcp_settle(false, false);
-        // One step sends one packet a socket, and the loop sleeps between passes.
-        for _ in 0..EGRESS_STEPS {
-            let step = self.iface.poll_egress(ts, device, &mut self.sockets);
-            if step == PollResult::None {
-                break;
-            }
-        }
+        // One step sends one packet a socket.
+        let sent_all = (0..EGRESS_STEPS)
+            .any(|_| self.iface.poll_egress(ts, device, &mut self.sockets) == PollResult::None);
+        self.behind |= !sent_all;
         self.tcp_settle(false, true);
         self.udp_tend();
         self.poll_lo(ts);
@@ -1183,7 +1180,7 @@ impl Net {
         self.reap_retired(self.now_ms());
     }
 
-    /// Whether the last pass took its share of the network's frames and more may wait.
+    /// Whether the last pass took or sent its share of frames and there may be more.
     pub fn behind(&self) -> bool {
         self.behind
     }
@@ -1304,16 +1301,22 @@ impl Net {
             // A socket that has a reset to send still knows its ends.
             let closed = socket.state() == tcp::State::Closed && socket.local_endpoint().is_none();
             let over = now_ms >= retired.deadline_ms;
-            if closed || (over && socket.state() == tcp::State::Closed) {
+            let expired = over && socket.state() != tcp::State::Closed;
+            // Whom we owe something hears that no more comes, if the next pass can still reach
+            // it. Who has everything, our FIN too, waits for nothing: a reset would cost it
+            // what it has not read yet.
+            let told = over && stream::fin_is_owed(socket);
+            if told {
+                socket.abort();
+                retired.deadline_ms = now_ms.saturating_add(TCP_RESET_MS);
+            }
+            if expired {
+                self.tcp_retire_expired = self.tcp_retire_expired.saturating_add(1);
+            }
+            if closed || (over && !told) {
                 self.stack_mut(retired.lo).remove(retired.handle);
                 self.retired.swap_remove(i);
             } else {
-                if over {
-                    // The peer hears of it, if the next pass can still reach it.
-                    socket.abort();
-                    retired.deadline_ms = now_ms.saturating_add(TCP_RESET_MS);
-                    self.tcp_retire_expired = self.tcp_retire_expired.saturating_add(1);
-                }
                 self.retired[i] = retired;
                 i += 1;
             }
@@ -2423,33 +2426,26 @@ impl Net {
         };
         match self.slot_proto(n) {
             Some(PROTO_ICMP) => {
-                // recv_slice gives a whole ICMP packet (smoltcp already filtered
-                // it to this socket's bound ident + verified the checksum). On an
-                // EchoReply, copy the payload. A non-reply / parse error consumed
-                // a non-matching packet -> WouldBlock (keep waiting for the reply;
-                // ICMP is connectionless -- a blocked ping read never EOFs, it
-                // waits for a reply or the fid's clunk/flush).
-                let mut pkt_buf = [0u8; ICMP_RX_BUF];
-                let k = match self
-                    .set_mut(n)
-                    .get_mut::<icmp::Socket>(h)
-                    .recv_slice(&mut pkt_buf)
-                {
-                    Ok((k, _from)) => k,
-                    Err(icmp::RecvError::Exhausted) => return RecvOutcome::WouldBlock,
-                    Err(_) => return RecvOutcome::WouldBlock,
-                };
-                let pkt = match Icmpv4Packet::new_checked(&pkt_buf[..k]) {
-                    Ok(p) => p,
-                    Err(_) => return RecvOutcome::WouldBlock,
-                };
-                match Icmpv4Repr::parse(&pkt, &ChecksumCapabilities::ignored()) {
-                    Ok(Icmpv4Repr::EchoReply { data, .. }) => {
+                // Whole packets for this conversation's ident, checked by smoltcp. On the
+                // loopback our own requests are among them, and are nobody's answer. A read
+                // finds no end here: it waits for a reply, or until its fid goes.
+                let socket = self.set_mut(n).get_mut::<icmp::Socket>(h);
+                let mut buf = [0u8; ICMP_RX_BUF];
+                loop {
+                    let k = match socket.recv_slice(&mut buf) {
+                        Ok((k, _from)) => k,
+                        Err(icmp::RecvError::Exhausted) => return RecvOutcome::WouldBlock,
+                        Err(icmp::RecvError::Truncated) => continue,
+                    };
+                    let Ok(pkt) = Icmpv4Packet::new_checked(&buf[..k]) else {
+                        continue;
+                    };
+                    let repr = Icmpv4Repr::parse(&pkt, &ChecksumCapabilities::ignored());
+                    if let Ok(Icmpv4Repr::EchoReply { data, .. }) = repr {
                         let m = data.len().min(out.len());
                         out[..m].copy_from_slice(&data[..m]);
-                        RecvOutcome::Data(m)
+                        return RecvOutcome::Data(m);
                     }
-                    _ => RecvOutcome::WouldBlock,
                 }
             }
             _ => RecvOutcome::Eof,

@@ -113,9 +113,10 @@ impl Clients {
         if net.behind() || self.conns.iter().any(Conn::has_request) {
             return 0; // only see who else wants something
         }
+        // Due now, after a pass: a frame the card had no room for. It soon has, but not at once.
         let hint = net.poll_delay_ms();
-        // Not 0: what is due now, the pass before has done as far as it could.
-        if net.has_pending_accepts() || self.conns.iter().any(Conn::holds) {
+        let full = hint == Some(0);
+        if full || net.has_pending_accepts() || self.conns.iter().any(Conn::holds) {
             hint.unwrap_or(ACTIVE_POLL_MAX_MS)
                 .clamp(1, ACTIVE_POLL_MAX_MS)
         } else {
