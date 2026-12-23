@@ -39,8 +39,8 @@ static void handle_fd_count(enum kobj_kind k,void *o){assert(locked && k==KOBJ_P
 static int handle_fd_drop(struct HandleTable *t,enum kobj_kind k,void *o,bool heard){assert(!locked && t==&proc.table && k==KOBJ_PROCESS && o && !heard);return 0;} /* a replace hands the answer to no program */
 static void table_lock(struct HandleTable *t){spin_lock(&t->lock);}
 static int handle_release_owner(enum kobj_kind k,void *o){return handle_release_obj(k,o);}
-static _Thread_local int g_noted=-1; /* the last number a walk was told of: in place already, still under the lock */
-__attribute__((unused)) static void lock_walks_note_locked(struct HandleTable *t,int slot,enum kobj_kind k,void *o){assert(locked && t->slots[slot].magic==HANDLE_MAGIC && t->slots[slot].kind==k && t->slots[slot].obj==o);g_noted=slot;}
+static _Thread_local int g_noted=-1,g_from=-1; /* the last number a walk was told of, in place already and still under the lock, and the one it comes from */
+__attribute__((unused)) static void lock_walks_note_locked(struct HandleTable *t,int from,int slot,enum kobj_kind k,void *o){assert(locked && t->slots[slot].magic==HANDLE_MAGIC && t->slots[slot].kind==k && t->slots[slot].obj==o);g_from=from;g_noted=slot;}
 #include "target-under-test.c"
 static void install(int fd,int object){spin_lock(&proc.table.lock);assert(!proc.table.slots[fd].magic);proc.table.slots[fd]=(struct Handle){HANDLE_MAGIC,KOBJ_PROCESS,4,&objects[object]};handle_acquire_obj(KOBJ_PROCESS,&objects[object]);spin_unlock(&proc.table.lock);}
 static void remove_slot(int fd){spin_lock(&proc.table.lock);struct Handle h=proc.table.slots[fd];proc.table.slots[fd].magic=0;spin_unlock(&proc.table.lock);if(h.magic)handle_release_obj(h.kind,h.obj);}
@@ -48,7 +48,7 @@ static void *reuse(void *unused){(void)unused;for(int i=0;i<20000;i++){remove_sl
 static void *duplicate(void *unused){(void)unused;do{int v=handle_dup_to_checked(&proc,1,2,true);assert(v==2 || v==-9);spin_lock(&proc.table.lock);assert(proc.table.slots[2].magic==HANDLE_MAGIC && proc.table.slots[2].rights==4);spin_unlock(&proc.table.lock);}while(!atomic_load(&stop));return 0;}
 int main(void){
  assert(!pthread_mutex_init(&proc.table.lock,0));install(1,0);install(2,1);
- assert(handle_dup_to_checked(&proc,1,2,true)==2 && proc.table.flags[2] && g_noted==2);
+ assert(handle_dup_to_checked(&proc,1,2,true)==2 && proc.table.flags[2] && g_noted==2 && g_from==1);
  assert(atomic_load(&objects[0].refs)==2 && atomic_load(&objects[1].refs)==0);
  assert(g_handle_allocated==1 && g_handle_freed==1 && atomic_load(&g_lock_hook_calls)==1);
  assert(handle_dup_to_checked(&proc,1,2,false)==2 && !proc.table.flags[2]);
@@ -70,7 +70,7 @@ int main(void){
  assert(handle_dup_to(&proc,9,2,true)==-1);
  { /* a move: the same reference at another number, the source free and unflagged, the occupant released, no kind refused */
    int r0=atomic_load(&objects[0].refs),h0=atomic_load(&g_lock_hook_calls);u64 live=g_handle_allocated-g_handle_freed;
-   proc.table.flags[3]=true;assert(handle_move_to(&proc,3,5,false)==5 && !proc.table.flags[5] && g_noted==5);
+   proc.table.flags[3]=true;assert(handle_move_to(&proc,3,5,false)==5 && !proc.table.flags[5] && g_noted==5 && g_from==3);
    assert(!proc.table.slots[3].magic && !proc.table.slots[3].obj && !proc.table.flags[3] && proc.table.slots[5].obj==&objects[0] && proc.table.slots[5].rights==4);
    assert(atomic_load(&objects[0].refs)==r0 && g_handle_allocated-g_handle_freed==live && atomic_load(&g_lock_hook_calls)==h0);
    install(3,1);assert(handle_move_to(&proc,5,3,true)==3 && proc.table.flags[3] && !proc.table.slots[5].magic);
