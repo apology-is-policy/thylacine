@@ -1814,6 +1814,29 @@ fn a_probe_is_no_byte_of_the_stream() {
     assert_eq!((all[0].0, &all[0].1[..]), (ours + 1, &pattern(536)[..]));
 }
 
+/// Three duplicate acknowledgments ask for a segment again while the card has no room: it
+/// leaves when there is, and no other does.
+#[test]
+fn what_found_no_room_leaves_when_there_is() {
+    let (mut m, far) = on_a_cable();
+    let (ln, _) = listen(&mut m, "*!80");
+    let peer = [10, 0, 0, 2];
+    let (d, ours) = called_by_hand(&mut m, &far, ln, peer, 6);
+    assert_eq!(m.write(d, ASK, &pattern(4 * 536)), Ok(4 * 536));
+    m.net.poll(&mut m.nic);
+    assert_eq!(carried(&far).len(), 4);
+    far.lose();
+    m.nic.room = 0;
+    (0..3).for_each(|_| m.nic.bring(Seg::new(peer, 7, ours + 1, ACK).frame()));
+    m.net.poll(&mut m.nic);
+    assert_eq!(far.waiting(), 0);
+    m.nic.room = 9;
+    m.net.poll(&mut m.nic);
+    let again = carried(&far);
+    assert_eq!(again.len(), 1);
+    assert_eq!((again[0].0, &again[0].1[..]), (ours + 1, &pattern(536)[..]));
+}
+
 /// A caller hangs up before it is heard; the next one on that ear is heard weeks later.
 #[test]
 fn a_clock_that_was_left_running_ends_nobody() {
