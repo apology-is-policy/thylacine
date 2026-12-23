@@ -23,6 +23,22 @@ needed the operator.
 
 ---
 
+## 2026-12-23 (corona, 01:41Z-02:18Z): count the arms, not only the forms
+
+- **Round 33 is in: 12 silent forms, one gap for inline assembly, seven minor points; the close is dirty.** I repeated every form beside clang before fixing any: all silent in my draft too. Nine of the thirteen pass in the installed gate as well, by the
+  report. None stands in the kernel.
+- **What fixed them was a count I had not made.** I had counted how often the trees write a FORM before teaching the checker to read it. I had not counted how often they use an ARM I had already written. Over four trees, seven arms that say `reads
+  nothing` had no user at all: sizeof, a for's header, a label, an initializer's element, `?:`, a designator, the type of a function pointer. Each trusted a neighbour. They are refused now, and the arms that stay ask what stands on both sides.
+- **Three rules for any file replaced five narrow ones.** A `{` that begins no block, no struct and no initializer is refused (none in 415 files); a directive stands only between whole statements or declarations (two exceptions, one of them in a file
+  with no volatile); a macro in a file-scope declaration is nothing, `static`, or a whole function. The old-style function, the enum with a type of its own and the `#if` inside a typedef need no rule of their own any more. The reader is 773 lines with a longer
+  docstring, from 793.
+- **The one exception was worth moving.** `kernel/exec.c` had VISIBLE_IF_KERNEL_TESTS before an `#ifdef`, so with the tests built in it applied to a test variable and not to the function below it. It was harmless. I moved the line; the preprocessed code is the same
+  token by token in both configurations, so tonight's kernel run stands.
+- **Checked on this text:** 585 self-test texts (277 through clang) and 41 trees as expected; ow's tree 0 errors; all 33 units of the report refused; my own 136 fresh forms: no miss but one documented. A fuzz run on the Pi is still going: so far eleven misses,
+  all a volatile array in RAM read through its own address, which the gate leaves out by design.
+- **Wrong turn:** I first refused every macro with `...` in any file. That would have hit logging macros that have nothing to do with a volatile; it is taken back, and <stdarg.h> is allowed now.
+- **Open:** planted faults over the changed functions, foreign C again, fresh fuzz, then the pin and round 34. Nothing is installed or pushed.
+
 ## 2026-12-23 (corona, 01:09Z-01:39Z): the freeze did not hold an hour
 
 - **The reviewer of round 33 has twelve silent forms in the frozen file, after 33 minutes, and is still reading.** Each was run beside clang; I have repeated none of them yet. They are logged open before any triage (S29-354 to S29-366, the last a false
