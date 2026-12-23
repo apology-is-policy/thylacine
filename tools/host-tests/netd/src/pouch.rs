@@ -625,7 +625,8 @@ fn a_number_that_changed_hands() {
         ));
         assert_eq!(accept(l), Err(EBADF), "{reused:?}");
         assert_eq!(p.lock().0.open_fds(), 1);
-        if let Some(n) = his.lock().unwrap().take() {
+        let his = his.lock().unwrap().take();
+        if let Some(n) = his {
             let call = p.lock().0.us.open(&format!("tcp/{n}/accept"));
             assert_eq!(call.is_ok(), reused == Some(false));
         }
@@ -1055,13 +1056,14 @@ fn a_thread_is_cancelled() {
     assert_eq!(recv(u, 9, DONTWAIT), Ok(b"one".to_vec()));
     assert_eq!(recv(u, 9, DONTWAIT), Err(EAGAIN));
     // Nothing to do is no failure, and nothing done is one.
-    let null = std::ptr::null_mut;
-    assert_eq!(c!(ty_recvmmsg(u, null(), 0, 0, null())), Ok(0));
+    let forever = std::ptr::null_mut();
+    let r = c!(ty_recvmmsg(u, std::ptr::null_mut(), 0, 0, forever));
+    assert_eq!(r, Ok(0));
     let mut one = Many {
         msg: msg(&mut []),
         len: 99,
     };
-    let r = c!(ty_recvmmsg(u, &mut one, 1, DONTWAIT as u32, null()));
+    let r = c!(ty_recvmmsg(u, &mut one, 1, DONTWAIT as u32, forever));
     assert_eq!(r, Err(EAGAIN));
 }
 
