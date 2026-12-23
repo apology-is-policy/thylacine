@@ -444,7 +444,7 @@ impl Ring {
 
     /// Enter the kernel: consume up to `to_submit` queued SQEs, then block until
     /// at least `min_complete` CQEs are available (unless [`ENTER_NONBLOCK`]).
-    /// Returns the number of SQEs consumed. The wait is death-interruptible.
+    /// Returns the number of SQEs accepted. The wait is death-interruptible.
     pub fn enter(&self, to_submit: u32, min_complete: u32, flags: u32) -> Result<i64> {
         let rc = unsafe {
             t_loom_enter(

@@ -557,7 +557,7 @@ under ThreadSanitizer. Its server answers nothing while a driver of the ring cou
 its sleeper looks again only when it is woken, so a driver that sleeps over an entry, a stream's next shot or
 room it was not told of is a stall. `tools/test-loom-ops.py` runs one driver against the order rules, with no
 exception for when an entry was taken, and counts the op and chain lists after every step. Both run on every
-build; ten planted faults each in `tools/test-host-boundaries.sh`. Neither has the real 9P client or ARM's
+build; planted faults for each in `tools/test-host-boundaries.sh`. Neither has the real 9P client or ARM's
 weaker ordering. A cut function that is renamed, or a new one that a cut one calls, needs its name in the
 driver's list.
 
@@ -1060,8 +1060,8 @@ an exec never refunds against the successor's space (the audit's F4;
   is deliberate; re-checking is the bug the model has a counterexample for.
 - **The completion callback must not sleep or re-enter the engine.** New work
   added there has to be flagged and deferred, like re-arm and chain admission.
-- **The ring lock stays a leaf**, taken under the client lock and never the
-  reverse.
+- **The ring lock is taken under the client lock, never the reverse.** Under it nest only the CQ wait
+  list's lock and a waiter's Rendez, for the wake that has to be owed in the hold that records.
 - **The borrow guard must be held across any pump** that dereferences a
   borrowed client, and across every hook filed on it until the hook is off.
 - **A waiter may sleep only over hooks on every client it waits on**, each
@@ -1101,9 +1101,14 @@ an exec never refunds against the successor's space (the audit's F4;
   `burrow_unref_charged` decides both in one hold of the Burrow's lock.
 - **`NEED_WAKEUP` is the poll thread's to clear.** `sleep()` goes on sleeping when its condition is
   still false, so an ENTER that cleared the flag left the thread asleep and unasked for
-  (`loom.sqpoll_flag_outlives_an_idle_enter`).
+  (`loom.sqpoll_flag_outlives_an_idle_enter`). A private ring's executor is the same.
+- **An ENTER that sleeps over held work on an SQPOLL ring kicks the poll thread first**, with its hook filed.
+  The thread parks over held work while the CQ is full, a reap is no event of the kernel's, and the kick at the
+  ENTER's start may have come before it (`loom.sqpoll_wait_tells_of_room`). `min_complete` is cut to the CQ's
+  entries for the same reason: a full CQ holds back what the wait would need
+  (`loom.wait_is_bounded_by_the_cq`).
 - **A chain that is only done is not outstanding.** An ENTER on an SQPOLL ring waits while there is a chain;
-  the poll thread gives done entries back before it parks, and giving entries back wakes the waiters.
+  its kick lets the poll thread give done entries back, and giving entries back wakes the waiters.
 - **Settle the thread budget on the flag, never on the thread pointer.** A
   charge whose thread never started still owes its refund.
 

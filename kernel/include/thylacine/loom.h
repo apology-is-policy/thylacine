@@ -350,7 +350,9 @@ enum {
 #define LOOM_HANDLE_RAW     0xFFFFFFFFu
 
 // Ring runtime flags (loom_ring_hdr.flags). SQ_NEED_WAKEUP: the SQPOLL thread
-// idled; userspace must SYS_LOOM_ENTER to wake it (Loom-4).
+// idled; userspace must SYS_LOOM_ENTER to wake it (Loom-4). A program that goes by
+// the flag loads it after its sq_tail (or cq_head) store is visible: a release store
+// and an acquire load do that on ARM64, plain or relaxed accesses do not.
 #define LOOM_RING_SQ_NEED_WAKEUP  (1u << 0)
 
 // =============================================================================
@@ -879,7 +881,8 @@ extern u32 g_loom_fanin_test_cap;
 
 // Test knob: while nonzero, a fan-in ENTER that has hooked its clients stops
 // before it hooks the CQ, raising g_loom_fanin_test_stalled, so a test can put
-// a sibling's submit in that window. 0 in production.
+// a sibling's submit in that window; on an SQPOLL ring an ENTER stops between its
+// kick and its look. 0 in production.
 extern volatile u32 g_loom_fanin_test_stall;
 extern volatile u32 g_loom_fanin_test_stalled;
 
@@ -944,7 +947,7 @@ int sys_loom_register_buffers_for_proc(struct Proc *p, hidx_t loom_fd,
 // of them and on the ring's CQ wait-list (LOOM.md 8.6; death-interruptible,
 // #811); on an SQPOLL ring it sleeps on the CQ wait-list while the kthread
 // reads. Waits until at least min_complete CQEs are available OR no async op
-// remains in flight. While it waits it also takes what is left of `to_submit` as
+// remains in flight; more than the CQ holds means as many as it holds. While it waits it also takes what is left of `to_submit` as
 // room comes (slots, a dropped one too: never more than the caller offered), until
 // there is what it waits for. Finally reap completed-op containers. Returns the
 // number of SQEs accepted (>= 0), or -1 on bad args

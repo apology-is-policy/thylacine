@@ -4,7 +4,7 @@ type: chg
 title: "Loom's ring code runs under real threads on the host, on every build"
 date: 2026-12-23
 arc: arc-boosty
-commits: ["*(pending)*"]
+commits: ["7de0e0f38"]
 touched:
   - sub-kernel-loom
 established: []

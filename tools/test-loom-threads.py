@@ -63,7 +63,8 @@ MUTANTS=[
  ('reaps-unseen','address',0,STATS,[('        loom_note_reaps(l);\n','')]),
  ('reaps-unwoken','address',0,STATS,[('    if (moved) poll_wake_deferred(&l->cq_owed);\n','')]),
  ('chain-end-unwoken','address',40,LINKED,[('    if (gave) poll_wake_deferred(&l->cq_owed);\n','')]),
- ('chain-left','address',100,LINKED,[('            loom_reclaim_chain(l);\n','')]),
+ ('kick-once','address',100,ANY,[('            if (held) wakeup(&l->sqpoll_park);\n','')]),
+ ('min-unbounded','address',100,ANY,[('    if (min_complete > l->cq_entries) min_complete = l->cq_entries;\n','')]),
  ('flag-cleared','address',100,ANY,[(KICK,'        struct loom_ring_hdr *mh = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);\n'
    '        __atomic_fetch_and(&mh->flags, ~(u32)LOOM_RING_SQ_NEED_WAKEUP, __ATOMIC_RELEASE);\n'+KICK)]),
 ]

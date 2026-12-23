@@ -309,7 +309,9 @@ structured client API the design rests on):
   room for are taken while it waits, as room comes, and counted in `n`: asleep over them
   it could wait for a completion that depends on one. `to_submit` counts slots of the ring,
   a dropped one (a bad index) too, so what lies behind them is not touched; and with
-  `min_complete` met nothing more is taken. Room that the program makes itself, by reaping, is
+  `min_complete` met nothing more is taken. An op that was accepted and is held for its order
+  is still started when its turn comes. A `min_complete` above the CQ's entries means as many as
+  it holds. Room that the program makes itself, by reaping, is
   seen when a thread enters: that ENTER tells the ones asleep. A `LINK` binds the next SQE of
   the ring, whenever it is taken, in the same ENTER or in a later one. With SQPOLL,
   submission is automatic; `ENTER` is used only to wake an idled poll-thread or
@@ -677,14 +679,17 @@ wakes the wait-list so no waiter strands.
 **`SYS_LOOM_ENTER` on an SQPOLL ring** does **not** submit (the kthread owns
 submission); it wakes the idled kthread and,
 if `min_complete > 0`, sleeps on the CQ wait-list (death-interruptible, #811)
-until the target is met or nothing more can complete.
+until the target is met or nothing more can complete. It wakes the kthread again before each
+such sleep if work is held: the kthread parks over held work while the CQ is full, and the
+program may have reaped between the first wake and the look.
 
 `LOOM_RING_SQ_NEED_WAKEUP` is the kthread's: it sets the flag before it parks and clears it
 when it is awake. Until 2026-12-23 `ENTER` cleared it, and an `ENTER` with nothing new
 for the kthread left it asleep with the flag gone, so that a program going by the flag never
 woke it for its next SQE. And the kthread parked over a chain whose last entry had ended after its
 pass, when the CQ was full: `ENTER` takes a chain that is there for one that can still
-complete, and slept for good. Both were there since the poll thread was, and no program in the
+complete, and slept for good. The wake before the sleep ends that too: the kthread gives the entries
+back, which wakes the waiters. Both were there since the poll thread was, and no program in the
 tree went by the flag.
 
 **Invariant.** The CQ wait-list adds **I-9 specialized to the CQ wait-list** —

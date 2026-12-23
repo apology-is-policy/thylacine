@@ -412,9 +412,7 @@ static bool takeable(struct Loom *l, bool only_sleepers) {
     return yes;
 }
 
-// The server answers nothing of a ring while a driver of it could still take something, so a
-// driver asleep over either is a stall and not a delay.
-static bool withheld(struct p9_rpc *r) { return takeable(((struct loom_async_op *)r)->loom, false); }
+static bool withheld(struct p9_rpc *r);
 static bool g_stop;
 static void *server(void *arg) {
     u32 me = (u32)(uintptr_t)arg;
@@ -489,12 +487,18 @@ static struct {
     u8 *mem;
     enum shape shape;
     u32 sq, cq, want, link_percent;
-    bool polled, by_flag;
+    bool polled, by_flag, one_waiter;
     spin_lock_t handle, user;
     bool open;
     u32 users, published, sq_tail, cq_head, ended;
     u32 posted[MAX_OPS], more[MAX_OPS], limit[MAX_OPS];
 } R;
+// The server answers nothing of a ring while a driver of it could still take something, so a
+// driver asleep over either is a stall and not a delay. Not where the others only reap: room made
+// under a sleeper is seen at the next ENTER (LOOM.md 8.2), and there none has to come.
+static bool withheld(struct p9_rpc *r) {
+    return !(R.polled && R.one_waiter) && takeable(((struct loom_async_op *)r)->loom, false);
+}
 static u64 n_rings, n_polled, n_ops, n_streams, n_more, n_stats, n_stats_held;
 
 // A directory op asks its parent's mode first: a round trip with nothing but the op's reservation
@@ -595,6 +599,7 @@ static void new_ring(void) {
     R.want = shape == SHAPE_STATS ? MAX_OPS : 1 + rnd() % (rnd() % 4 ? 12 : MAX_OPS);
     R.link_percent = shape == SHAPE_LINKED ? 50 : rnd() % 3 ? 0 : rnd() % 30;
     R.by_flag = rnd() % 2;
+    R.one_waiter = rnd() % 2;
     R.polled = rnd() % 100 < g_polled_percent;
     __atomic_store_n(&g_loom_fanin_test_cap, rnd() % 4 ? 0u : 1u, __ATOMIC_RELAXED);
     if (R.polled) {
@@ -687,7 +692,10 @@ static void use_ring(void) {
             // A program on a polled ring goes by the kthread's flag; by_flag: by that alone while
             // the SQ holds something, so a flag that lies leaves the ring deaf.
             bool parked = __atomic_load_n(&h->flags, __ATOMIC_SEQ_CST) & LOOM_RING_SQ_NEED_WAKEUP;
-            if (!parked && ((n && R.by_flag) || rnd() % 3)) {
+            // one_waiter: the others make no call while they have nothing to submit, so nothing they
+            // do tells the kernel of the room their reaping made. User 0's ENTER has to see it.
+            bool only_reaps = R.one_waiter && t_me != 0 && !n;
+            if (only_reaps || (!parked && ((n && R.by_flag) || rnd() % 3))) {
                 sched_yield();
                 continue;
             }
@@ -702,7 +710,7 @@ static void use_ring(void) {
         spin_unlock(&R.handle);
         if (!open) return;
         t_offer = offered;
-        int rc = loom_enter(l, n, rnd() % 5 ? 1 : rnd() % (R.cq + 1), rnd() % 6 ? 0 : LOOM_ENTER_NONBLOCK);
+        int rc = loom_enter(l, n, rnd() % 5 ? 1 : rnd() % (R.cq + 3), rnd() % 6 ? 0 : LOOM_ENTER_NONBLOCK);
         if (rc < 0) die("an ENTER returned %d", rc);
         if (rc) progress();
         loom_unref(l);

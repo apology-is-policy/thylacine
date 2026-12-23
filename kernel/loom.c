@@ -3097,9 +3097,8 @@ static u32 loom_cq_reserved(struct Loom *l) {
 }
 
 // Release one `admitting` reservation once the op's disposition landed: a posted
-// CQE (now in cq_ready), an in-flight op (now in async_inflight), or a HELD chain
-// entry (whose slot is re-reserved at admit). `spare` is the op the disposition did
-// not need, or NULL.
+// CQE (now in cq_ready) or an in-flight op (now in async_inflight). `spare` is the op
+// the disposition did not need, or NULL.
 static void loom_admitted(struct Loom *l, struct loom_async_op *spare) {
     spin_lock(&l->lock);
     if (spare) loom_op_put_locked(l, spare);
@@ -3107,8 +3106,8 @@ static void loom_admitted(struct Loom *l, struct loom_async_op *spare) {
     loom_drive_moved_locked(l);
     spin_unlock(&l->lock);
     // A waiter asleep only because this op could still post re-samples: the op
-    // posted (it was woken then too), went in flight (it may need to pump), or
-    // parked HELD. After the unlock, as loom_post_cqe wakes (I-9).
+    // posted (it was woken then too) or went in flight (it may need to pump). After the
+    // unlock, as loom_post_cqe wakes (I-9).
     poll_wake_deferred(&l->cq_owed);
 }
 
@@ -3670,6 +3669,7 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
         // the ENTER caller must sleep on it, not give up). Reads under l->lock are
         // race-free vs the kthread's own l->lock-held chain/rearm writes.
         if (l->sqpoll) {
+            loom_fanin_test_stall_point();
             spin_lock(&l->lock);
             u32 sq_ready    = loom_cq_ready(l);
             bool sq_more    = (l->async_inflight > 0) || l->admitting > 0
@@ -3687,8 +3687,15 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
                        || __atomic_load_n(&l->rearm_pending, __ATOMIC_ACQUIRE) != 0u
                        || l->chain != NULL;
             sq_sleep = (loom_cq_ready(l) < min_complete) && sq_more;
+            const struct loom_ring_hdr *sqh = (const struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+            bool held = __atomic_load_n(&l->rearm_pending, __ATOMIC_ACQUIRE) != 0u || l->chain != NULL ||
+                        __atomic_load_n(&sqh->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;
             spin_unlock(&l->lock);
             if (!sq_sleep) { poll_waiter_list_unregister(&pw); continue; }
+            // The kthread may have parked over this work with the CQ full, and the program have
+            // reaped since, which nobody tells it. This look saw the CQ short of min_complete, so
+            // there is room now: say so. With the hook filed, so what it posts wakes this thread.
+            if (held) wakeup(&l->sqpoll_park);
             int ss = sleep(&r, loom_cqw_cond, &pw);
             poll_waiter_list_unregister(&pw);
             if (ss == SLEEP_INTR) break;   // #811: ENTER caller's Proc group-terminating
@@ -3710,8 +3717,9 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
         // in-flight + the inflight==0 arm does not abandon a chain mid-dispatch.
         // Dispatch is outside l->lock (the seam contract). Then what is still owed
         // from the SQ, after the pass that gives held-op entries back; what it takes
-        // may be for the chain, so round again. Not once there is what the caller waits
-        // for: a dispatch can take a server's round trip (LOOM.md 8.5.1).
+        // may be for the chain, so round again. No more SQEs once there is what the caller
+        // waits for: a dispatch can take a server's round trip (LOOM.md 8.5.1), and the next
+        // ENTER takes them. A HELD op was accepted, so it goes when its gates open.
         for (;;) {
             loom_admit_chain(l);
             if (!owed || loom_cq_has(l, min_complete)) break;
@@ -3854,12 +3862,10 @@ void loom_sq_release(struct Loom *l, struct loom_ring_hdr *h) {
 // Loom-5b chain routing: an SQE is ORDERING-RELEVANT -- it goes HELD in l->chain
 // rather than dispatching immediately -- iff it sets LINK/DRAIN, OR the chain is
 // already non-empty (a pending drain/link forces every subsequent op to order
-// after it; an independent op so routed just admits immediately). The chain only
-// GROWS during a drain call (loom_admit_chain/reclaim run between calls, not
-// inside), so the routing is monotone within a batch: once non-empty, every
-// later SQE in the batch joins it -- which keeps a LINK group together even when
-// split across concurrent drainers (each op's own link flag + chain order encode
-// the dependency). Independent fast-path ops (chain empty, no flags) dispatch
+// after it; an independent op so routed just admits immediately). A drain call takes
+// nothing off the chain itself, but a sibling's reclaim can empty it meanwhile. That
+// loses no order: what was in it is done, and `link_failed` keeps the one thing the
+// next SQE still has to know of it. Independent fast-path ops (chain empty, no flags) dispatch
 // exactly as Loom-3. A drain-blocked chain is bounded at cq_entries entries so a
 // flood cannot grow it without bound (held ops don't count in async_inflight, so
 // the CQ admission alone would not bound them).
@@ -3922,7 +3928,7 @@ static u32 loom_drain_sq(struct Loom *l, u32 *budget) {
         loom_sq_release(l, h);                              // only after the copy
         (*budget)--;
         // Route under the SAME lock so the chain-non-empty test is consistent with
-        // the snapshot we just took (the chain only grows during this call).
+        // the snapshot we just took.
         to_chain = have && ((ksqe.flags & (LOOM_SQE_LINK | LOOM_SQE_DRAIN)) != 0 ||
                             l->chain != NULL || l->link_failed);
         struct loom_async_op *op = NULL;
@@ -3987,6 +3993,10 @@ int loom_enter(struct Loom *l, u32 to_submit, u32 min_complete, u32 flags) {
         spin_unlock(&l->lock);
         return closed ? -T_E_CANCELED : -T_E_OPNOTSUPP;
     }
+
+    // The CQ never holds more than its entries, and full it holds back what could still
+    // complete: a wait for more would not end.
+    if (min_complete > l->cq_entries) min_complete = l->cq_entries;
 
     // --- SUBMIT phase. ---
     // On an SQPOLL ring the poll-thread OWNS submission (LOOM.md 8.6): ENTER does
@@ -4230,12 +4240,6 @@ static void loom_sqpoll_main(void *arg) {
             // (register-then-observe) so an SQE produced + ENTER-woken in the
             // announce..sleep window is not missed. kproc never group-terminates,
             // so this never returns SLEEP_INTR -- only stopping / new SQEs wake it.
-            //
-            // First the entries of what ended since the pass above go back. The cond
-            // waits for CQ room, which a chain that is only done does not need: the
-            // program may have read its last CQE, and an ENTER takes a chain that is
-            // there for one that can still complete something.
-            loom_reclaim_chain(l);
             __atomic_fetch_or(&h->flags, LOOM_RING_SQ_NEED_WAKEUP, __ATOMIC_RELEASE);
             (void)sleep(&l->sqpoll_park, loom_sqpoll_park_cond, l);
             __atomic_fetch_and(&h->flags, ~(u32)LOOM_RING_SQ_NEED_WAKEUP, __ATOMIC_RELEASE);

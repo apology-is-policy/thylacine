@@ -1749,8 +1749,8 @@ void test_loom_admission_counts_admitting(void) {
     TEST_EXPECT_EQ((u64)l->admitting, (u64)0, "fast path: every reservation returned");
     __atomic_store_n(&h->cq_head, 4u, __ATOMIC_RELEASE);
 
-    // A DRAIN entry goes HELD at consume (its reservation returned there) and is
-    // re-reserved when the admit pass dispatches it.
+    // A DRAIN entry goes HELD in the hold that takes it, without a reservation, and
+    // reserves its slot when the admit pass dispatches it.
     loom_stage_sqe(l, 0, LOOM_OP_NOP, LOOM_SQE_DRAIN, 0, 0, 0x400u);
     __atomic_store_n(&h->sq_tail, 5u, __ATOMIC_RELEASE);
     TEST_EXPECT_EQ(loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK), 1, "drain entry consumed");
@@ -2590,7 +2590,7 @@ void test_loom_wait_counts_admitting(void) {
 }
 
 // An ENTER whose SQE had no room takes it as soon as there is some, in its own wait. Siblings
-// hold every slot, and give them back without a completion, as an SQE that goes to the chain does.
+// hold every slot, and give them back without a completion.
 void test_loom_wait_takes_what_it_owes(void) {
     struct Loom *l = loom_create(4, 4, false);
     TEST_ASSERT(l != NULL, "loom_create");
@@ -2675,6 +2675,101 @@ void test_loom_mid_submit_sleep_sees_room(void) {
     loom_unref(l);
     TEST_ASSERT(looked && head == 0, "the waiter had looked, and found no room");
     TEST_ASSERT(done && took == 1, "it takes its SQE while a sibling is still mid-submit");
+}
+
+// An SQPOLL ring of 4 and 8 whose kthread sleeps over two HELD ops with the CQ full.
+static struct Loom *lsh_ring(struct Proc *p, struct Handle *hd) {
+    struct loom_params kp;
+    hidx_t fd = -1;
+    if (sys_loom_setup_for_proc(p, 4, LOOM_SETUP_SQPOLL, &kp, &fd) != 0) return NULL;
+    if (handle_get(p, fd, hd) != 0) return NULL;
+    struct Loom *l = (struct Loom *)hd->obj;
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    static const u32 batch[3] = { 4, 2, 4 };
+    u32 tail = 0;
+    for (u32 b = 0; b < 3; b++) {
+        for (u32 i = 0; i < batch[b]; i++)
+            loom_stage_sqe(l, (tail + i) & 3u, LOOM_OP_NOP, b == 2 && i < 3 ? LOOM_SQE_LINK : 0, 0, 0,
+                           0x5E00u + tail + i);
+        tail += batch[b];
+        __atomic_store_n(&h->sq_tail, tail, __ATOMIC_RELEASE);
+        (void)loom_enter(l, 0, 0, 0);
+        u32 want = tail < 8 ? tail : 8;
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE) == want &&
+                              __atomic_load_n(&l->sqpoll->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
+    }
+    return l;
+}
+static bool lsh_held(struct Loom *l) {
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    spin_lock(&l->lock);
+    bool held = l->chain != NULL && l->async_inflight == 0;
+    spin_unlock(&l->lock);
+    return held && __atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE) == 8u &&
+           __atomic_load_n(&l->sqpoll->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+}
+// Everything reaped and the kthread told: what is held ends, and any wait with it.
+static bool lsh_rescue(struct Loom *l, struct Thread *t) {
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    __atomic_store_n(&h->cq_head, 8u, __ATOMIC_RELEASE);
+    (void)loom_enter(l, 0, 0, 0);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE));
+    g_lwa_min = 1;
+    if (!__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE)) return false;
+    thread_free(t);
+    return true;
+}
+
+// The program reaps between a waiter's kick and its look. Nobody tells the kthread, asleep over
+// held ops, of the room, so the waiter kicks it again before it sleeps on what those ops will post.
+void test_loom_sqpoll_wait_tells_of_room(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    struct Handle hd;
+    struct Loom *l = lsh_ring(p, &hd);
+    TEST_ASSERT(l != NULL, "an SQPOLL ring");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    bool held = lsh_held(l);
+    __atomic_store_n(&g_loom_fanin_test_stall, 1u, __ATOMIC_RELEASE);
+    g_lwa_ring = l;
+    struct Thread *t = lwa_spawn();
+    if (t) TEST_YIELD_UNTIL_SOFT((__atomic_load_n(&g_loom_fanin_test_stalled, __ATOMIC_ACQUIRE) && lsh_held(l)) ||
+                                 __atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
+    bool kicked = __atomic_load_n(&g_loom_fanin_test_stalled, __ATOMIC_ACQUIRE) != 0u && lsh_held(l);
+    __atomic_store_n(&h->cq_head, 8u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_loom_fanin_test_stall, 0u, __ATOMIC_RELEASE);
+    if (t) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
+    bool done = __atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE);
+    TEST_ASSERT(t != NULL && lsh_rescue(l, t), "the wait ended");
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE) == 10u);
+    u32 tail = __atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE);
+    handle_put(&hd);
+    test_proc_drop(p);
+    TEST_ASSERT(held, "two ops held, the CQ full, the kthread asleep");
+    TEST_ASSERT(kicked, "a kick with the CQ still full leaves it asleep");
+    TEST_ASSERT(done, "the wait gets what the held ops post");
+    TEST_EXPECT_EQ(tail, 10u, "both of them ended");
+}
+
+// A wait for more completions than the CQ holds is one for as many as it holds: full, it holds
+// back the rest.
+void test_loom_wait_is_bounded_by_the_cq(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    struct Handle hd;
+    struct Loom *l = lsh_ring(p, &hd);
+    TEST_ASSERT(l != NULL, "an SQPOLL ring");
+    bool held = lsh_held(l);
+    g_lwa_ring = l;
+    g_lwa_min  = 9;
+    struct Thread *t = lwa_spawn();
+    if (t) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
+    bool done = __atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE);
+    TEST_ASSERT(t != NULL && lsh_rescue(l, t), "the wait ended");
+    handle_put(&hd);
+    test_proc_drop(p);
+    TEST_ASSERT(held, "two ops held, the CQ full, the kthread asleep");
+    TEST_ASSERT(done, "a full CQ is all there can be");
 }
 
 // A program makes room by its own hand, and the kernel learns of it when a thread enters: one

@@ -2157,6 +2157,8 @@ struct test_case g_tests[] = {
     { "loom.sqpoll_flag_outlives_an_idle_enter",
                                        test_loom_sqpoll_flag_outlives_an_idle_enter, false, NULL },
     { "loom.mid_submit_sleep_sees_room",   test_loom_mid_submit_sleep_sees_room, false, NULL },
+    { "loom.sqpoll_wait_tells_of_room",    test_loom_sqpoll_wait_tells_of_room, false, NULL },
+    { "loom.wait_is_bounded_by_the_cq",    test_loom_wait_is_bounded_by_the_cq, false, NULL },
     { "loom.enter_tells_a_sleeper_of_reaps", test_loom_enter_tells_a_sleeper_of_reaps, false, NULL },
     { "loom.enter_with_enough_takes_no_more", test_loom_enter_with_enough_takes_no_more, false, NULL },
     { "loom.enter_takes_no_more_than_offered", test_loom_enter_takes_no_more_than_offered, false, NULL },

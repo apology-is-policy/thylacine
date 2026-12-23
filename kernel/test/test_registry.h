@@ -830,6 +830,8 @@ void test_loom_wait_counts_admitting(void);
 void test_loom_wait_takes_what_it_owes(void);
 void test_loom_sqpoll_flag_outlives_an_idle_enter(void);
 void test_loom_mid_submit_sleep_sees_room(void);
+void test_loom_sqpoll_wait_tells_of_room(void);
+void test_loom_wait_is_bounded_by_the_cq(void);
 void test_loom_enter_tells_a_sleeper_of_reaps(void);
 void test_loom_enter_with_enough_takes_no_more(void);
 void test_loom_enter_takes_no_more_than_offered(void);
