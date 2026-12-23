@@ -1830,8 +1830,10 @@ fn nothing_that_comes_ends_the_machine() {
     let (_, u) = m.socket("udp").unwrap();
     // The conversation with `peer`: its `data`, the peer's next number, and ours.
     let mut call: Option<(u32, u32, u32)> = None;
-    // Whether the program behind it reads nothing, so that the window closes.
+    // Whether the program behind it reads nothing, so that the window closes, and what was
+    // told of it last: a peer that goes by that sends up to there, or a little more.
     let mut deaf = false;
+    let mut told = 65535;
     let mut done = 0;
     while done < frames {
         if call.is_none() {
@@ -1891,7 +1893,12 @@ fn nothing_that_comes_ends_the_machine() {
                     s.data = vec![b'x'; r(1400) as usize * r(2) as usize];
                     if deaf && r(8) != 0 {
                         s = Seg::new(peer, next, ours, ACK);
-                        s.data = vec![b'x'; r(1400) as usize];
+                        let n = if told < 1400 && r(4) != 0 {
+                            told + r(3)
+                        } else {
+                            r(1400)
+                        };
+                        s.data = vec![b'x'; n as usize];
                         next = next.wrapping_add(s.data.len() as u32);
                     }
                     s.frame()
@@ -1915,6 +1922,9 @@ fn nothing_that_comes_ends_the_machine() {
             2 => drop(m.read(u, ADDR | NOWAIT, 99)),
             3 => later(&mut m, r(20) as u64),
             _ => {}
+        }
+        if let Some(f) = far.rx.borrow().iter().rfind(|f| f[12..14] == [8, 0] && f[23] == 6) {
+            told = u16::from_be_bytes([f[48], f[49]]) as u32 * 2;
         }
         call = Some(segments(&far).last().map_or((d, next, ours), |s| (d, s.1, s.0)));
         far.lose();
