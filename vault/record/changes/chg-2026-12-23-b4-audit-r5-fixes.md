@@ -4,7 +4,7 @@ type: chg
 title: "B-4 audit round 5: a ring's driver sees what a sibling gave back, and an ENTER does not sleep over its own entries"
 date: 2026-12-23
 arc: arc-boosty
-commits: ["*(pending)*"]
+commits: ["39a5c7d7b"]
 touched:
   - sub-kernel-loom
 established: []

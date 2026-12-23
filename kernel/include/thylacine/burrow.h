@@ -797,6 +797,12 @@ void burrow_charge_record(struct Burrow *v, const struct Proc *p, u32 pages);
 // settle then, because the surviving foreign mapping cannot name the payer);
 // shared_out is observed under that same lock, and being monotonic false->true
 // a later observation can only ADD a reason to settle.
+//
+// burrow_unref_charged: the same drop for a caller that cannot hold the payer's space
+// still. The drop that frees the region hands its record out (zero pages: nothing was
+// owed), and the caller finds the space it names (proc_page_refund).
+struct burrow_charge { u64 as_id; u32 pages; };
+bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out);
 bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
                              u32 *out_refund);
 bool burrow_unref_settled(struct Burrow *v, const struct Proc *payer,

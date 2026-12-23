@@ -1554,7 +1554,9 @@ enum {
     //   x0 = loom_fd      : a KObj_Loom handle.
     //   x1 = to_submit    : consume up to this many SQEs from the SQ (in SQ-index
     //                       order), dispatch each to the 9P engine (async submit
-    //                       + the submit-time pin, docs/LOOM.md 8.5).
+    //                       + the submit-time pin, docs/LOOM.md 8.5). One that
+    //                       finds no room stays in the ring, and is taken in the
+    //                       wait below when there is some.
     //   x2 = min_complete : after submitting, drive the engine reader until at
     //                       least this many CQEs are available to reap (bounded
     //                       by in-flight ops -- never blocks for completions that

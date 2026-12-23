@@ -1776,6 +1776,10 @@ bool proc_resource_exempt(const struct Proc *p);
 //   overflow. uncharge clamp-subtracts (never underflows past 0).
 bool proc_page_charge(struct Proc *p, u32 npages);
 void proc_page_uncharge(struct Proc *p, u32 npages);
+// The refund of a caller that may be no thread of `p`'s, so an exec may be swapping the
+// space beside it: `npages` back to `p`'s space if that is the one named `as_id`, which
+// paid them, and to nobody if it is not. Takes g_proc_table_lock.
+void proc_page_refund(struct Proc *p, u64 as_id, u32 npages);
 
 #ifdef KERNEL_TESTS
 // proc_vma_charge / proc_vma_uncharge -- the live-VMA counter (I-32 FOURTH axis;

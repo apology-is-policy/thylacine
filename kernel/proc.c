@@ -1342,6 +1342,15 @@ void proc_page_uncharge(struct Proc *p, u32 npages) {
     addrspace_uncharge_pages(p->as, npages);
 }
 
+// Exec swaps p->as under this lock and drops the old space after it, so the one found
+// here stays whole until the release.
+void proc_page_refund(struct Proc *p, u64 as_id, u32 npages) {
+    if (!p) return;
+    irq_state_t s = proc_table_lock_acquire();
+    if (p->as && p->as->id == as_id) addrspace_uncharge_pages(p->as, npages);
+    proc_table_lock_release(s);
+}
+
 #ifdef KERNEL_TESTS
 bool proc_vma_charge(struct Proc *p) {
     if (!p || !p->as) return false;   // no address space: nothing to charge

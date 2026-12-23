@@ -250,6 +250,10 @@ buddy-rounded count actually billed), and `shared_out`.
   can never be refunded twice — the direction that would inflate a Proc's
   budget. It is reachable **only** from inside a settled drop: there is no
   stand-alone claim and no restore.
+- **The drop that hands its record out** — `burrow_unref_charged`: the same drop for a caller that cannot
+  hold the payer's space still (a Loom's poll thread beside its owner's exec). It returns whose pages and
+  how many, and `proc_page_refund` looks for that space under the process table's lock. The two below are
+  built on it.
 - **The settled drops** — `burrow_unref_settled` / `burrow_unref_settled_in`
   (a handle drop) and `burrow_release_mapping_settled_deferred` (a mapping
   drop, deferred like its unsettled twin) — run the decrement, the `{0,0}` dual

@@ -535,7 +535,11 @@ whether an op is free, and not whether it reaped one: a sibling may have reaped 
 and this one, and an answer of "nothing finished" left the entry in the ring with an op free (round 5,
 R5-4). Everything that comes back and an admission check counts moves `drive_gen`, and an ENTER takes the
 entries it still owes inside its wait (`loom.wait_takes_what_it_owes`), since a completion it waits for may
-depend on one. The completion callback posts and records in one hold (R5-5), and owes the waiters' wake
+depend on one. What it owes is slots of the ring and not accepted entries, and it takes no more once it has
+what it waits for. Both of its sleeps test `drive_gen`: the one for a sibling that is mid-submit did not until
+round 6, and that sibling can be at a server for as long as the server likes. Room the program makes by reaping
+is no event of the kernel's, so each ENTER compares `cq_head` with what the last one saw and tells the sleepers
+(`loom_note_reaps`). A host model with real threads, cut out of this file, stalls without either. The completion callback posts and records in one hold (R5-5), and owes the waiters' wake
 inside it: once the op is terminal another thread can reap it, close the ring and free it, and
 `loom_free` waits only for a walk that is owed already. A mutation
 op's names are the submitter's `kmalloc` and end with its submit, because the frame is built by then.
@@ -545,7 +549,10 @@ Witnesses: `9p_client.loom_streams_keep_their_ops`, `9p_client.loom_held_op_reap
 An entry that is done can go back to the list at any moment, by another thread's pass, and be taken
 again at once. So nobody touches an entry after marking it done: `loom_submit_one`, whose `sqe` may be
 the entry's own, reads what it needs first, and a cancelled entry is CANCELLING until its completion is
-in the ring. That state also keeps `loom_reclaim_chain` away, because the victim is HELD again when
+in the ring. A failed op that links to an entry not taken yet leaves its failure in `link_failed` when its
+own entry goes back, and the next entry taken is cancelled for it: a LINK binds the next entry of the ring
+whenever that comes. The flag is set there and cleared only by that entry, because an older op still in flight
+can be the chain's next tail (`9p_client.loom_link_outlives_its_entry`). That state also keeps `loom_reclaim_chain` away, because the victim is HELD again when
 userspace has moved `cq_head` back in between, and must then still find its failed predecessor. Both
 were a use after free when each entry was a `kmalloc` (audit round 4 of B-4; two threads that drive one
 ring, so no test). Witnesses: `loom.held_ops_are_the_rings`, `loom.held_ops_need_room`, `loom.ring_charge_balance`.
@@ -651,8 +658,12 @@ paid for returns zero, so nothing is refunded. The clear is what makes the
 refund exactly-once: two paths racing to settle cannot both win.
 
 The claim happens **inside the drop**, under the Burrow's own lock, through
-`burrow_unref_settled` ([[sub-kernel-burrow]]). A drop that does not end the
-occupancy leaves the record alone; the drop that does takes it.
+`burrow_unref_charged` ([[sub-kernel-burrow]]). A drop that does not end the
+occupancy leaves the record alone; the drop that does takes it out, with the name of the space
+that paid. `proc_page_refund` then gives it to the owner's space if that is the one, looking
+under `g_proc_table_lock`, where exec swaps it. An SQPOLL ring's kthread settles its ops' pins
+and is no thread of the owner's, so an exec does not wait for it: following `owner->as` from there
+read a freed space or refunded one that never paid (round 6, one round after the pins began to settle).
 
 This dossier previously recorded the older arrangement — claim, drop, and
 restore the claim if the drop turned out not to free — and said "the window
@@ -1072,7 +1083,12 @@ an exec never refunds against the successor's space (the audit's F4;
   region, so a claim after a freeing drop reads nothing and silently loses the
   charge; a claim before a non-final drop, restored after it, writes through a
   freed Burrow when a sibling's final drop lands in between (AS-R9).
-  `burrow_unref_settled` decides both in one hold of the Burrow's lock.
+  `burrow_unref_charged` decides both in one hold of the Burrow's lock.
+- **`NEED_WAKEUP` is the poll thread's to clear.** `sleep()` goes on sleeping when its condition is
+  still false, so an ENTER that cleared the flag left the thread asleep and unasked for
+  (`loom.sqpoll_flag_outlives_an_idle_enter`).
+- **A chain that is only done is not outstanding.** An ENTER on an SQPOLL ring waits while there is a chain;
+  the poll thread gives done entries back before it parks, and giving entries back wakes the waiters.
 - **Settle the thread budget on the flag, never on the thread pointer.** A
   charge whose thread never started still owes its refund.
 

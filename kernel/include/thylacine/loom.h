@@ -547,6 +547,11 @@ struct Loom {
     struct loom_chain_op *chain;
     struct loom_chain_op *chain_tail;
     u32                   chain_len;
+    // A LINK binds the next SQE of the ring, whenever that is taken. When the entry of the
+    // last one taken goes back first, this is what its successor has to know: it failed.
+    bool                  link_failed;
+    // The program's cq_head as the last ENTER found it: room no kernel event made.
+    u32                   cq_head_seen;
     struct loom_chain_op *chain_pool;   // the block; NULL for a private ring
     struct loom_chain_op *chain_free;
     // Loom-4 (LOOM.md 8.6): the CQ wait-list. A thread in SYS_LOOM_ENTER with
@@ -925,7 +930,7 @@ int sys_loom_register_buffers_for_proc(struct Proc *p, hidx_t loom_fd,
                                        const struct loom_buf_reg *bufs, u32 n);
 #endif // KERNEL_TESTS
 
-// Loom-3 batch-enter core. Consume up to `to_submit` SQEs from the SQ index ring
+// Loom-3 batch-enter core. Consume up to `to_submit` slots of the SQ index ring
 // (in SQ-index order), copy each to kernel memory (ring TOCTOU), and dispatch:
 //   - LOOM_OP_NOP completes inline (CQE result 0);
 //   - LOOM_OP_FSYNC resolves handle_idx -> the registered Spoor, snapshots+pins
@@ -939,8 +944,10 @@ int sys_loom_register_buffers_for_proc(struct Proc *p, hidx_t loom_fd,
 // of them and on the ring's CQ wait-list (LOOM.md 8.6; death-interruptible,
 // #811); on an SQPOLL ring it sleeps on the CQ wait-list while the kthread
 // reads. Waits until at least min_complete CQEs are available OR no async op
-// remains in flight. Finally reap completed-op containers. Returns the number
-// of SQEs consumed (>= 0), or -1 on bad args
+// remains in flight. While it waits it also takes what is left of `to_submit` as
+// room comes (slots, a dropped one too: never more than the caller offered), until
+// there is what it waits for. Finally reap completed-op containers. Returns the
+// number of SQEs accepted (>= 0), or -1 on bad args
 // (NULL/corrupt l, invalid flags). The caller (SYS_LOOM_ENTER handler) holds a
 // loom ref across this call, so loom_free cannot run concurrently.
 int loom_enter(struct Loom *l, u32 to_submit, u32 min_complete, u32 flags);

@@ -307,7 +307,11 @@ structured client API the design rests on):
   each, then block until at least `min_complete` CQEs are available (or return
   per `LOOM_ENTER_NONBLOCK`; the wait is death-interruptible, #811). SQEs there was no
   room for are taken while it waits, as room comes, and counted in `n`: asleep over them
-  it could wait for a completion that depends on one. With SQPOLL,
+  it could wait for a completion that depends on one. `to_submit` counts slots of the ring,
+  a dropped one (a bad index) too, so what lies behind them is not touched; and with
+  `min_complete` met nothing more is taken. Room that the program makes itself, by reaping, is
+  seen when a thread enters: that ENTER tells the ones asleep. A `LINK` binds the next SQE of
+  the ring, whenever it is taken, in the same ENTER or in a later one. With SQPOLL,
   submission is automatic; `ENTER` is used only to wake an idled poll-thread or
   to wait for completions (the zero-syscall steady state).
 
@@ -609,7 +613,7 @@ loop:
   if stopping: exit
   sample sq_tail, cq_head, drive_gen  (what the in-flight park must notice)
   drain SQ -> loom_submit_one      (zero-syscall submit; NOP inline, FSYNC async)
-  re-arm MORE-pending multishot ops; admit unblocked chain ops
+  re-arm MORE-pending multishot ops; admit unblocked chain ops, give done ones back
   if async_inflight > 0:
      scan: pump_ready each in-flight client
        a frame read  -> loom_async_complete posted a CQE + woke the CQ
@@ -620,6 +624,7 @@ loop:
                         kthread's Rendez until a hook flag, the CQ flag,
                         sq_tail or cq_head moved since the sample, or stop
   else:
+     give back the chain entries of what ended meanwhile
      set LOOM_RING_SQ_NEED_WAKEUP; park on the kthread's Rendez until work
        the CQ has room for (an SQE, a held re-arm or chain op), or stop (an
        ENTER wake-up re-checks)
@@ -642,18 +647,22 @@ hooks and its CQ hook. And a waiter that was refused something, a CQ slot, an op
 entry, can find that it came back between its look and its sleep. Each ring keeps a
 generation, `drive_gen`, bumped under `l->lock` by the CQE post, by the completion's state
 update, by every op that goes in flight (a submit's link, a re-arm claimed), and by
-everything that comes back (a reservation, an op, a held-op entry). Two CQE posters skip
+everything that comes back (a reservation, an op, a held-op entry, and the CQ slots the
+program reaped, at the next ENTER: `loom_note_reaps`). Two CQE posters skip
 it, both private-ring only (`loom_private_post_terminal`,
 `loom_provided_deliver`): no `drive_gen` waiter runs on a private ring, whose
 `ENTER` is `loom_private_enter` and whose kthread parks on its own engine
 wait. The `ENTER`'s sleep and the kthread's in-flight park sample it at the
 loop top and sleep only if it has not moved, re-reading it under `l->lock`
-after the CQ hook is filed: a completion after that read flags the hook.
+after the CQ hook is filed: a completion after that read flags the hook. That holds
+for both sleeps of an `ENTER`, the one with ops in flight and the one for a sibling that is
+mid-submit, which may be at a server for as long as that likes (audit round 6 of B-4).
 
 A completion posts its CQE and records what it changes for the ring (its reservation, a
 re-arm, a chain result) in one hold. Until 2026-12-23 there were two, and a program that
 polled `cq_tail`, took the CQE and entered again between them was refused for a slot
-that was already free, and slept over its own SQE. No test reproduces that window; it is gone.
+that was already free, and slept over its own SQE. A host model of the ring with real threads
+finds it in a second; no kernel test does.
 The submit half has one that stalls the waiter in it
 (`9p_client.loom_enter_sees_a_sibling_submit`), and so has an op that a sibling reaps between a
 driver's look and its own reap (`9p_client.loom_held_op_reaps_for_its_own`).
@@ -666,9 +675,17 @@ recv (it reads with `recv_now`), so the wake always reaches it. A CQ waiter hold
 wakes the wait-list so no waiter strands.
 
 **`SYS_LOOM_ENTER` on an SQPOLL ring** does **not** submit (the kthread owns
-submission); it wakes the idled kthread (clearing `LOOM_RING_SQ_NEED_WAKEUP`) and,
+submission); it wakes the idled kthread and,
 if `min_complete > 0`, sleeps on the CQ wait-list (death-interruptible, #811)
 until the target is met or nothing more can complete.
+
+`LOOM_RING_SQ_NEED_WAKEUP` is the kthread's: it sets the flag before it parks and clears it
+when it is awake. Until 2026-12-23 `ENTER` cleared it, and an `ENTER` with nothing new
+for the kthread left it asleep with the flag gone, so that a program going by the flag never
+woke it for its next SQE. And the kthread parked over a chain whose last entry had ended after its
+pass, when the CQ was full: `ENTER` takes a chain that is there for one that can still
+complete, and slept for good. Both were there since the poll thread was, and no program in the
+tree went by the flag.
 
 **Invariant.** The CQ wait-list adds **I-9 specialized to the CQ wait-list** —
 no wakeup lost between a waiter's CQ check and its sleep (`CqFlagTracksCq` +

@@ -1946,6 +1946,48 @@ static void cl_stage_sqe_flags(struct Loom *l, u32 slot, u8 opcode, u8 flags,
     sqa[slot] = slot;
 }
 
+// The failure of the last op taken is remembered for the next SQE while an older op of the
+// chain is still in flight, and is not forgotten when that one goes back after it.
+void test_9p_client_loom_link_outlives_its_entry(void) {
+    drive_client_open(fx_client(), &g_loopback);
+    struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
+    TEST_ASSERT(sp != NULL, "dev9p_attach_client");
+    struct Loom *l = loom_create(4, 8, false);
+    TEST_ASSERT(l != NULL, "loom_create(4,8)");
+    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+    TEST_ASSERT(loom_register_handles(l, &sp, &rt, 1) == 0, "register dev9p handle");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+
+    // A NOP opens the chain, an FSYNC goes in flight in it, and one of no handle fails at once.
+    cl_stage_sqe_flags(l, 0, LOOM_OP_NOP, LOOM_SQE_LINK, 0, 0x11E0u);
+    cl_stage_sqe_flags(l, 1, LOOM_OP_FSYNC, 0, 0, 0x11E1u);
+    cl_stage_sqe_flags(l, 2, LOOM_OP_FSYNC, LOOM_SQE_LINK, 1, 0x11E2u);
+    __atomic_store_n(&h->sq_tail, 3u, __ATOMIC_RELEASE);
+    int  took   = loom_enter(l, 3, 0, LOOM_ENTER_NONBLOCK);
+    u32  posted = l->cq_tail, flight = l->async_inflight, held = l->chain_len;
+    s32  failed = cqes[1].result;
+    bool read   = p9_client_reader_pump_ready(fx_client()) == (int)P9_PUMP_PROGRESS;
+    (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+    bool gone = loom_idle_for_test(l);
+    cl_stage_sqe_flags(l, 3, LOOM_OP_NOP, 0, 0, 0x11E3u);
+    cl_stage_sqe_flags(l, 0, LOOM_OP_NOP, 0, 0, 0x11E4u);
+    __atomic_store_n(&h->sq_tail, 5u, __ATOMIC_RELEASE);
+    int  more = loom_enter(l, 2, 0, LOOM_ENTER_NONBLOCK);
+    u32  tail = l->cq_tail;
+    s32  next = cqes[3].result, after = cqes[4].result;
+    loom_unref(l);
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+    TEST_ASSERT(took == 3 && posted == 2 && flight == 1 && held == 1,
+                "the failed op's entry goes back before the older one's");
+    TEST_EXPECT_EQ((u64)(s64)failed, (u64)(s64)(-(s32)T_E_BADF), "it failed");
+    TEST_ASSERT(read && gone, "then the older one ends, and the chain is empty");
+    TEST_ASSERT(more == 2 && tail == 5, "two more");
+    TEST_EXPECT_EQ((u64)(s64)next, (u64)(s64)(-(s32)T_E_CANCELED), "what is linked to the failed op is cancelled");
+    TEST_EXPECT_EQ((u64)(s64)after, (u64)0, "and nothing behind it");
+}
+
 // LINK cancel-cascade (LinkOrdered + EveryDoneOpPosted + NoOrphanCancel): a chain
 // [FSYNC(neither right, LINK)][NOP] -- the head fails inline (-EACCES), so the linked
 // NOP successor is CANCELLED with exactly ONE -ECANCELED CQE and is NEVER
@@ -2407,6 +2449,77 @@ void test_9p_client_loom_read_e2e(void) {
     loom_unref(l);                  // releases the table pin -> the buffer frees
     p9_client_destroy(fx_client());
     p9_loopback_destroy(&g_loopback);
+}
+
+// An op's pin can be the last hold on its buffer, and then its drop settles what the ring's
+// owner paid for the pages: with the space that paid, or with nobody. `exec` gives the owner
+// another space while the op is out, as an exec does beside an SQPOLL ring's kthread; the new
+// one bought nothing. Leaves the counts of both in left[].
+static const char *loom_op_pin_settle(struct Spoor *sp, struct Proc *p, bool exec, u32 left[2]) {
+    enum { LEN = 2 * PAGE_SIZE, PAGES = 2, OTHER = 5 };
+    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+    struct Loom *l = loom_create(1, 1, false);
+    if (!l) return "a ring";
+    spoor_ref(sp);
+    if (loom_register_handles(l, &sp, &rt, 1) != 0) { spoor_clunk(sp); loom_unref(l); return "register"; }
+    l->owner     = p;
+    l->owner_pid = p->pid;
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct Burrow *b; u8 *kva;
+    loom_install_test_buf(l, 0, LEN, &b, &kva);
+    struct AddrSpace *paid = p->as, *next = NULL;
+    const char *error = NULL;
+    #define PO(cond, msg) do { if (!error && !(cond)) error = msg; } while (0)
+    PO(proc_page_charge(p, PAGES), "the owner pays");
+    burrow_charge_record(b, p, PAGES);
+    cl_stage_rw(l, 0, LOOM_OP_READ, 0, 0, 5, 0, 0, 0x5E77u);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    PO(loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK) == 1 && l->async_inflight == 1, "a READ is out");
+    // The table and the mapping let go: the pin is the last.
+    PO(loom_register_buffers(l, p, NULL, 0) == 0, "the table is cleared");
+    PO(burrow_handle_count(b) == 2, "the op and this test hold the buffer");
+    burrow_unref(b);
+    PO(p9_client_reader_pump_ready(fx_client()) == (int)P9_PUMP_PROGRESS, "its reply is read elsewhere");
+    if (exec) {
+        next = addrspace_alloc(proc_default_page_budget());
+        PO(next != NULL, "another space");
+        if (next) { p->as = next; PO(proc_page_charge(p, OTHER), "with pages of its own"); }
+    }
+    (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+    PO(loom_idle_for_test(l), "the op is reaped");
+    left[0] = paid->page_count;
+    left[1] = next ? next->page_count : 0;
+    if (next) {
+        proc_page_uncharge(p, next->page_count);
+        p->as = paid;
+        addrspace_unref(next);
+        addrspace_uncharge_pages(paid, PAGES);      // what an exec leaves with the old space
+    }
+    l->owner = NULL;
+    loom_unref(l);
+    #undef PO
+    return error;
+}
+
+void test_9p_client_loom_op_pin_settles(void) {
+    drive_client_open(fx_client(), &g_loopback);
+    struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
+    TEST_ASSERT(sp != NULL, "dev9p_attach_client");
+    struct Proc *p = proc_alloc();
+    u32 base = p ? p->as->page_count : 0, stay[2] = { 0, 0 }, gone[2] = { 0, 0 };
+    const char *one = p ? loom_op_pin_settle(sp, p, false, stay) : "proc_alloc";
+    const char *two = one ? NULL : loom_op_pin_settle(sp, p, true, gone);
+    u32 end = p ? p->as->page_count : 0;
+    if (p) test_proc_free_drained(p);
+    spoor_clunk(sp);
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+    TEST_ASSERT(one == NULL, one);
+    TEST_ASSERT(two == NULL, two);
+    TEST_EXPECT_EQ((u64)stay[0], (u64)base, "the reap gives the owner its pages back");
+    TEST_EXPECT_EQ((u64)gone[1], (u64)5, "a space that did not pay gets nothing");
+    TEST_EXPECT_EQ((u64)gone[0], (u64)base + 2u, "and the one that did is not the owner's any more");
+    TEST_EXPECT_EQ((u64)end, (u64)base, "nothing is left behind");
 }
 
 // WRITE end-to-end: the SQE dispatches a Twrite whose data is read FROM the

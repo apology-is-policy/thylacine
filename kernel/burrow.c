@@ -1364,9 +1364,8 @@ static u32 burrow_charge_claim_locked(struct Burrow *v, const struct AddrSpace *
 // record -- the window that made the old claim-drop-restore sequence a
 // use-after-free write (see the contract in burrow.h). The free runs outside
 // the lock, leaf discipline as everywhere else, and `v` is not touched after it.
-bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
-                             u32 *out_refund) {
-    if (out_refund) *out_refund = 0;
+bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out) {
+    *out = (struct burrow_charge){ 0, 0 };
     if (!v) return false;                      // NULL-safe, mirroring burrow_unref_freed
     if (v->magic != VMO_MAGIC)
         extinction("burrow_unref of corrupted BURROW (use-after-free?)");
@@ -1377,17 +1376,28 @@ bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
     }
     v->handle_count--;
     bool should_free = (v->handle_count == 0 && v->mapping_count == 0);
-    // Claim ONLY on the drop that ends the occupancy. A nonfinal drop leaves the
-    // record in place for whoever does end it -- the old code cleared it here
+    // Take the record ONLY on the drop that ends the occupancy. A nonfinal drop
+    // leaves it in place for whoever does end it -- the old code cleared it here
     // and put it back afterwards, which is exactly how a racing final holder
     // came to read an empty record and refund nothing.
-    u32 refund = should_free ? burrow_charge_claim_locked(v, payer) : 0;
+    if (should_free) {
+        *out = (struct burrow_charge){ v->charge_as_id, v->charge_pages };
+        v->charge_as_id = 0;
+        v->charge_pages = 0;
+    }
     spin_unlock(&v->lock);
 
     if (should_free)
         burrow_free_internal(v);
-    if (out_refund) *out_refund = refund;
     return should_free;
+}
+
+bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
+                             u32 *out_refund) {
+    struct burrow_charge paid;
+    bool freed = burrow_unref_charged(v, &paid);
+    if (out_refund) *out_refund = payer && paid.as_id == payer->id ? paid.pages : 0;
+    return freed;
 }
 
 bool burrow_unref_settled(struct Burrow *v, const struct Proc *payer, u32 *out_refund) {
