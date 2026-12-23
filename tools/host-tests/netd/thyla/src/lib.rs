@@ -20,6 +20,11 @@ pub mod time {
         STOPPED.set(Some(now + std::time::Duration::from_millis(ms)));
     }
 
+    /// It goes on by itself again.
+    pub fn go_on() {
+        STOPPED.set(None);
+    }
+
     #[derive(Copy, Clone)]
     pub struct Instant(std::time::Instant);
 
@@ -39,7 +44,10 @@ pub mod time {
     }
 
     pub fn sleep(d: Duration) -> Result<(), ()> {
-        std::thread::sleep(d);
+        match STOPPED.get() {
+            Some(t) => STOPPED.set(Some(t + d)),
+            None => std::thread::sleep(d),
+        }
         Ok(())
     }
 }
@@ -143,7 +151,14 @@ thread_local! {
 
 /// From now on this thread's random bytes follow from `seed`, which is not 0.
 pub fn random_from(seed: u64) {
+    ALWAYS.set(None);
     FROM.set(Some(seed));
+}
+
+/// Its random bytes are the machine's again.
+pub fn random_from_the_machine() {
+    ALWAYS.set(None);
+    FROM.set(None);
 }
 
 /// From now on every random byte of this thread is `b`: two random picks then meet.

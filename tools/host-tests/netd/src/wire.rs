@@ -9,7 +9,8 @@ use std::os::unix::net::UnixStream;
 
 pub type R<T> = Result<T, u32>;
 
-const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+/// Milliseconds of the test's own time.
+const PATIENCE: usize = 20_000;
 
 /// One machine: its netd, its network card, and a program that uses /net.
 pub struct Box9 {
@@ -93,13 +94,22 @@ fn as_the_kernels(fd: i32) {
     }
 }
 
+/// From here on the time of this thread is the test's own, and what netd takes for chance:
+/// how much a test sees is not for the machine it runs on to say.
+pub fn on_our_own() {
+    libthyla_rs::time::pass(0);
+    libthyla_rs::random_from(1);
+}
+
 /// A machine whose cable ends nowhere.
 pub fn alone() -> Box9 {
+    on_our_own();
     machine([10, 0, 0, 1], cable().0, Instant::now())
 }
 
 /// Two on one cable: 10.0.0.1 and 10.0.0.2.
 pub fn two() -> (Box9, Box9) {
+    on_our_own();
     let (a, b) = cable();
     let base = Instant::now();
     (
@@ -379,24 +389,25 @@ pub fn count(body: &[u8]) -> usize {
 
 /// Wait for an answer while others' time passes too.
 pub fn wait_with(m: &mut Box9, tag: u16, others: &mut [&mut Box9]) -> R<Vec<u8>> {
-    let t0 = std::time::Instant::now();
-    loop {
+    for _ in 0..PATIENCE {
         if let Some(r) = m.answer(tag) {
             return r;
         }
-        assert!(t0.elapsed() < PATIENCE, "no answer");
         m.turn();
         turn(others);
-        std::thread::sleep(std::time::Duration::from_micros(200));
+        libthyla_rs::time::pass(1);
     }
+    panic!("no answer");
 }
 
 /// Pass the time until `f` holds.
 pub fn until(all: &mut [&mut Box9], mut f: impl FnMut(&mut [&mut Box9]) -> bool) {
-    let t0 = std::time::Instant::now();
-    while !f(all) {
-        assert!(t0.elapsed() < PATIENCE, "it never came true");
+    for _ in 0..PATIENCE {
+        if f(all) {
+            return;
+        }
         turn(all);
-        std::thread::sleep(std::time::Duration::from_micros(200));
+        libthyla_rs::time::pass(1);
     }
+    panic!("it never came true");
 }

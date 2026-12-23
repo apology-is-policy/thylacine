@@ -974,8 +974,8 @@ impl End {
 fn a_bad_cable_changes_nothing() {
     let rounds: u32 = std::env::var("NETD_ROUNDS").map_or(12, |v| v.parse().unwrap());
     let seed: u64 = std::env::var("NETD_SEED").map_or(1, |v| v.parse().unwrap());
-    let d = &mut dice(seed);
     let (mut a, mut b) = two();
+    let d = &mut dice(seed);
     let (ln, _) = listen(&mut b, "*!80");
     for round in 0..rounds {
         let near = End::new(d, dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap());
@@ -1246,7 +1246,6 @@ fn send_far(
     let (_, from) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
     let (bn, to) = accept(&mut b, ln, &mut [&mut a]).unwrap();
     a.nic.room = room;
-    libthyla_rs::time::pass(0);
     if half {
         b.verb("tcp", bn, "shutdown write").unwrap();
         turn(&mut [&mut b, &mut a]);
@@ -1263,7 +1262,7 @@ fn send_far(
         }
     };
     while got < all {
-        assert!(now < 60_000, "{got} of {all} came");
+        assert!(now < 10_000, "{got} of {all} came");
         now += 1;
         libthyla_rs::time::pass(1);
         due(&mut to_a, &a, now);
@@ -1318,6 +1317,9 @@ fn a_long_answer_is_sent_once() {
             assert!(lossy.1 <= clean.1 + 50, "{clean:?} {lossy:?}");
         }
     }
+    // It goes on for longer than the timer of its first byte would run.
+    let long = send_far(4 * all, 1000, (50, 8), false, |_| false);
+    assert!(long.0 == 4 * all && long.1 > 1500, "{long:?}");
 }
 
 #[test]
@@ -1335,19 +1337,18 @@ fn a_seed_is_one_storm() {
     assert_ne!(all[0], all[2]);
 }
 
-/// The dice of `seed`, which this thread's time and random bytes come from too.
+/// The dice of `seed`, which netd's random bytes come from too.
 fn dice(seed: u64) -> Dice {
     let d = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    libthyla_rs::time::pass(0);
     libthyla_rs::random_from(d.0);
     d
 }
 
 /// Where the dice stand in the end, and the sum of all that netd said to the card.
 fn storm(seed: u64, passes: u32) -> (u64, u64) {
+    let (mut m, far) = on_a_cable();
     let d = &mut dice(seed);
     let mut said = std::hash::DefaultHasher::new();
-    let (mut m, far) = on_a_cable();
     m.net.ifc_clear();
     m.net.dhcp = Some(m.net.sockets.add(dhcpv4::Socket::new()));
     let mut world = Network {

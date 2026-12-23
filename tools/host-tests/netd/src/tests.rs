@@ -1597,6 +1597,7 @@ fn called_by_hand(m: &mut Box9, far: &NicDevice, ln: u32, ip: [u8; 4], seq: u32)
 
 /// A machine, and the other end of its cable.
 fn on_a_cable() -> (Box9, crate::NicDevice) {
+    on_our_own();
     let (near, far) = crate::cable();
     (machine([10, 0, 0, 1], near, Instant::now()), far)
 }
@@ -2220,7 +2221,7 @@ fn more_strangers_than_can_be_remembered_hold_up_nobody() {
             a.turn();
         }
         // The next are asked for later than these.
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        libthyla_rs::time::pass(2);
         b.nic.asked()
     };
     for ks in [0..200, 200..300] {

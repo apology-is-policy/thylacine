@@ -128,7 +128,10 @@ impl Kernel {
 }
 
 impl Proc {
+    /// Each of its threads passes netd's time, so that is everybody's.
     pub fn new(us: Box9, them: Option<Box9>) -> Proc {
+        libthyla_rs::time::go_on();
+        libthyla_rs::random_from_the_machine();
         let k = Kernel {
             us,
             them,
