@@ -122,7 +122,7 @@ python3 -I tools/test-magazines.py --mutants --logs <dir>
 # (tools/build.sh sysroot). Red-checked 2026-10-19: a planted
 # VIV_NATIVE_CEILING 132 fails the build at the check, and a sabotaged kill.c
 # in a musl copy fails exactly the three kill-probe legs that read it.
-tools/test-host-boundaries.sh       # every checker beside tools/host-tests/*.c, 8 at once: 27 checkers, 174 legs, 167 s
+tools/test-host-boundaries.sh       # every checker beside tools/host-tests/*.c, 8 at once: 30 checkers, 225 legs, about 5 minutes
 
 # Loom's ring code under real threads (loom.c and poll.c, cut out), and one driver
 # against the order rules. Clean on every build; run the long form after any change
