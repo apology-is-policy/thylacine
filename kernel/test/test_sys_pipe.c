@@ -33,6 +33,9 @@
 #include <thylacine/handle.h>
 #include <thylacine/pipe.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>
+#include <thylacine/smp.h>
+#include <thylacine/thread.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>   // #148: struct t_stat + the T_S_IF* type bits
 #include <thylacine/types.h>
@@ -714,6 +717,108 @@ void test_sys_prw_no_room_for_the_stage(void) {
     TEST_EXPECT_EQ(bounce_end, (u64)PROC_BOUNCE_MAX, "no budget was taken past its bound");
     TEST_EXPECT_EQ(closed, -(s64)T_E_BADF, "a number that is not open");
     TEST_EXPECT_EQ(staged, before, "a negative offset is what it is without a stage");
+}
+
+// A Dev that moves one byte of whatever it is asked for. A write goes on after it, a
+// read only of a stored file; and with O_NONBLOCK the count is the answer, for the Dev
+// may not know the flag and hold the next one. A file's write is whole there too.
+#define SA_LEN 8u
+static u32  g_sa_calls;
+static bool g_sa_stored, g_sa_ask;
+static u8   g_sa_buf[SA_LEN];
+
+static long sa_io(void) {
+    g_sa_calls++;
+    if (g_sa_ask) sched_set_need_resched_for_test(smp_cpu_idx_self());
+    return 1;
+}
+static long sa_read(struct Spoor *c, void *buf, long n, s64 off) {
+    (void)c; (void)n; (void)off;
+    *(u8 *)buf = 0x5A;
+    return sa_io();
+}
+static long sa_write(struct Spoor *c, const void *buf, long n, s64 off) {
+    (void)c; (void)buf; (void)n; (void)off;
+    return sa_io();
+}
+static bool sa_stored(struct Spoor *c) { (void)c; return g_sa_stored; }
+static struct Dev g_sa_dev = { .dc = 'b', .name = "byter", .read = sa_read, .write = sa_write,
+                               .stored = sa_stored };
+
+void test_sys_prw_a_short_answer_goes_on(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    struct Spoor *c = spoor_alloc(&g_sa_dev);
+    hidx_t fd = c ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, c) : -1;
+    s64 rc[8] = { 0 };
+    u32 calls[8] = { 0 };
+    for (u32 k = 0; fd >= 0 && k < 8; k++) {
+        g_sa_stored = (k & 4u) != 0;
+        if (k & 2u) spoor_flag_set(c, CNONBLOCK);
+        else        spoor_flag_clear(c, CNONBLOCK);
+        g_sa_calls = 0;
+        rc[k] = (k & 1u) ? sys_write_staged(p, fd, (u64)g_sa_buf, SA_LEN, false, 0)
+                         : sys_read_staged(p, fd, (u64)g_sa_buf, SA_LEN, false, 0);
+        calls[k] = g_sa_calls;
+    }
+    drop_test_proc(p);
+
+    TEST_ASSERT(fd >= 0, "a Spoor of that Dev");
+    static const u32 want[8] = { 1, SA_LEN, 1, 1, SA_LEN, SA_LEN, SA_LEN, SA_LEN };
+    static const char *const what[8] = {
+        "a read is one question", "a write goes on to its end",
+        "a read with O_NONBLOCK too", "a write with it ends where the room did",
+        "a stored file's read goes on", "and its write",
+        "O_NONBLOCK is nothing to a file's read", "nor to its write",
+    };
+    for (u32 k = 0; k < 8; k++) {
+        TEST_EXPECT_EQ(rc[k], (s64)want[k], what[k]);
+        TEST_EXPECT_EQ(calls[k], want[k], what[k]);
+    }
+}
+
+// A call of many steps that never sleeps gives way between them when its CPU is asked
+// to reschedule: a syscall body is not preempted (ARCH 8.12), and one call may move
+// 2 GiB. The peer is pinned here, so it runs only if the call lets it.
+static volatile u32  g_gw_ran;
+static volatile bool g_gw_stop, g_gw_exited;
+
+static void gw_peer(void) {
+    while (!__atomic_load_n(&g_gw_stop, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&g_gw_ran, 1u, __ATOMIC_RELAXED);
+        sched();
+    }
+    test_kthread_park_terminal(&g_gw_exited);
+}
+
+void test_sys_prw_a_long_call_gives_way(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    struct Spoor *c = spoor_alloc(&g_sa_dev);
+    hidx_t fd = c ? handle_alloc(p, KOBJ_SPOOR, RIGHT_WRITE, c) : -1;
+    struct Thread *k = fd >= 0 ? test_kthread_create(gw_peer) : NULL;
+    if (!k) drop_test_proc(p);
+    TEST_ASSERT(k != NULL, "a Spoor and a peer");
+    struct Thread *me = current_thread();
+    const bool was_pinned = me->cpu_pinned;
+    me->cpu_pinned = true;
+    k->cpu_pinned  = true;
+    g_gw_ran    = 0;
+    g_gw_stop   = g_gw_exited = false;
+    g_sa_stored = false;
+    g_sa_ask    = true;
+    me->in_syscall = 1u;                // no preemption from here on
+    ready_on(smp_cpu_idx_self(), k);
+    s64 rc  = sys_write_staged(p, fd, (u64)g_sa_buf, SA_LEN, false, 0);
+    u32 ran = __atomic_load_n(&g_gw_ran, __ATOMIC_RELAXED);
+    me->in_syscall = 0u;
+    g_sa_ask = false;
+    me->cpu_pinned = was_pinned;
+    __atomic_store_n(&g_gw_stop, true, __ATOMIC_RELEASE);
+    TEST_KTHREAD_JOIN(k, &g_gw_exited);
+    drop_test_proc(p);
+    TEST_EXPECT_EQ(rc, (s64)SA_LEN, "the write is whole");
+    TEST_ASSERT(ran > 0, "a thread that waits for this CPU ran beside it");
 }
 
 // A buffer outside the user half is EFAULT for the positioned twins exactly as

@@ -742,12 +742,6 @@ static struct Spoor *devramfs_power(struct Spoor *c, int on) {
     return NULL;
 }
 
-// Dev.stored: the image is memory.
-static bool devramfs_stored(struct Spoor *c) {
-    (void)c;
-    return true;
-}
-
 struct Dev devramfs = {
     // #217 F1: serves real file content -- may back executable pages.
     .may_back_exec = true,
@@ -770,7 +764,7 @@ struct Dev devramfs = {
     .stat     = devramfs_stat,
     .stat_native = devramfs_stat_native,
     .seekable = true,   // file content: read/write honor the byte offset (RW-4 R2-F2)
-    .stored   = devramfs_stored,
+    .stored   = dev_all_stored,
 
     .open     = devramfs_open,
     .create   = devramfs_create,

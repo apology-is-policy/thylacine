@@ -563,12 +563,15 @@ static long devpipe_write(struct Spoor *c, const void *buf, long n, s64 off) {
         // hangup when its wake re-samples here.
         if (r->read_eof || r->write_eof) {
             spin_unlock(&r->lock);
+            if (done > 0) return done;
             // P6-pouch-signals-impl (sub-chunk 13a): synthesize the `pipe`
             // note to the writing Proc. Tolerant of NULL current thread
             // (defense-in-depth — write should only run on a userspace
             // path that always has a current Thread/Proc). notes_post_pipe
             // is synthetic=true so a queue-full Proc still observes "pipe
-            // happened" via coalesce.
+            // happened" via coalesce. It goes with the refusal: a write that had
+            // put bytes in answers with their count, and the caller, which asks
+            // for the rest (spoor_rw_user), is refused then and told once.
             //
             // The note is informational; the RETURN is the load-bearing
             // EPIPE signal. #100 (ER-3): it used to be a flat -1, under a
@@ -587,7 +590,7 @@ static long devpipe_write(struct Spoor *c, const void *buf, long n, s64 off) {
                     notes_post_pipe(t->proc);
                 }
             }
-            return done > 0 ? done : -T_E_PIPE;
+            return -T_E_PIPE;
         }
         // POSIX pipe(7): a write of n <= PIPE_BUF is ATOMIC -- it must not tear
         // across a full boundary, so it proceeds only when the WHOLE n fits and

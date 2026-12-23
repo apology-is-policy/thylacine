@@ -3196,6 +3196,12 @@ void preempt_check_irq(void) {
     sched();
 }
 
+// The switch a tick or a placement has asked for, which preempt_check_irq left to
+// the EL0 return.
+void sched_yield_if_asked(void) {
+    if (need_resched_pending(smp_cpu_idx_self())) sched();
+}
+
 // The thread-context twin, for a preempt hold that drops with IRQs on (the
 // console gate's per-byte hold): a preempt deferred while the hold was up fires
 // here, not at whichever IRQ happens to land between two holds. An IRQ taken on

@@ -3197,6 +3197,12 @@ static long dev9p_read(struct Spoor *c, void *buf, long n, s64 off) {
     if (cacheable && count > LARDER_PAGE_SIZE) {
         u32 mis = (u32)(offset % LARDER_PAGE_SIZE);
         if (mis) { wire_off = offset - mis; lead = mis; }
+        // What one message cannot carry ends on a page boundary, for the caller asks for
+        // the rest at once (spoor_rw_user). A rest of a few bytes behind a partial page
+        // would take a wire read by itself, on the exact path, which fills no page; and
+        // the next call starts past it, so that hole would never heal.
+        u32 most = p9_client_read_most(p->client);
+        if (count > most && most > LARDER_PAGE_SIZE) count = most - most % LARDER_PAGE_SIZE;
     }
     u32 got = 0;
     int rc = p9_client_read(p->client, rfid, wire_off, count, (u8 *)buf, &got);

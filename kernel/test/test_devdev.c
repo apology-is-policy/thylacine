@@ -75,6 +75,23 @@ void test_devdev_walk_to_each_leaf(void) {
     }
 }
 
+// Dev.stored, which lets a read(2) go on to the end of a long buffer: the leaves whose
+// bytes are made up, and none that may wait or that takes what it reads away.
+void test_devdev_made_up_bytes_are_stored(void) {
+    static const struct { const char *name; bool stored; } leaf[] = {
+        { "zero", true }, { "full", true }, { "random", true }, { "urandom", true },
+        { "null", false }, { "cons", false }, { "consctl", false }, { "consdrain", false },
+        { "winsize", false },
+    };
+    for (size_t i = 0; i < sizeof(leaf) / sizeof(leaf[0]); i++) {
+        struct Spoor *c = walk_to(leaf[i].name);
+        TEST_ASSERT(c != NULL, "walk to leaf succeeds");
+        bool is = devdev.stored(c);
+        spoor_unref(c);
+        TEST_ASSERT(is == leaf[i].stored, leaf[i].name);
+    }
+}
+
 void test_devdev_walk_unknown_misses(void) {
     struct Spoor *root = devdev.attach("");
     const char *names[1] = { "does-not-exist" };

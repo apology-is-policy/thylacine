@@ -754,6 +754,9 @@ int  p9_client_lcreate(struct p9_client *c, u32 fid,
 int  p9_client_read(struct p9_client *c, u32 fid, u64 offset,
                      u32 count, u8 *out_data, u32 *out_count);
 
+// The most one of them reads: what a message of the negotiated size carries.
+u32  p9_client_read_most(const struct p9_client *c);
+
 // Write `count` bytes from `data` to `fid` at `offset`. `*out_accepted`
 // is set to the server-reported accepted count (may be < count under
 // back-pressure).

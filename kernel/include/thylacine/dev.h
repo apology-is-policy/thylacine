@@ -113,11 +113,11 @@ struct Dev {
     // flag decouples "can fstat" from "can seek".
     bool         seekable;
 
-    // Optional: whether `c` is a file whose bytes are stored. A read of one never makes
-    // the caller wait and ends short at a page's or a message's end as well as at the
-    // file's, so a read of the user's goes on until it has all it asked for or gets
-    // nothing. Without the hook, or with a no, it is one question: the next could sleep
-    // with bytes in hand.
+    // Optional: whether `c` is a file whose bytes are there to be read: stored, or made
+    // up by the kernel (/dev/zero). A read of one never makes the caller wait and ends
+    // short at a page's or a message's end as well as at the file's, so a read of the
+    // user's goes on until it has all it asked for or gets nothing. Without the hook, or
+    // with a no, it is one question: the next could sleep with bytes in hand.
     bool  (*stored)(struct Spoor *c);
 
     // May this Dev's files back EXECUTABLE pages -- exec resolution, or a
@@ -614,8 +614,10 @@ bool devramfs_truncated(void);         // the archive overflowed the entry table
 //
 // dev_simple_close: clear COPEN. Per-Dev close hooks that need to
 // release aux state should call dev_simple_close last.
+// dev_all_stored: the .stored of a Dev that has no file of another kind.
 struct Spoor *dev_simple_attach(struct Dev *d, u8 qtype);
 struct Spoor *dev_simple_open(struct Spoor *c, int omode);
+bool          dev_all_stored(struct Spoor *c);
 void          dev_simple_close(struct Spoor *c);
 
 // Bring up the device subsystem. Sequence:

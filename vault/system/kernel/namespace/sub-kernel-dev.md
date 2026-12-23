@@ -318,14 +318,15 @@ phenotype maps executables through the mapping cores. `dev.mapping_is_opt_in`
 holds the registered set to exactly dev9p and devramfs, holds that no Dev
 outside it answers `content_versioned`, and that devramfs files answer yes.
 
-`stored` (B-3k audit R2K-1, 2026-12-23) answers per file whether its bytes are stored:
-a read of it never makes the caller wait and may end short at a page's or a message's
+`stored` (B-3k audit R2K-1, 2026-12-23) answers per file whether its bytes are there to
+be read, stored or made up by the kernel: a read of it never makes the caller wait and may end short at a page's or a message's
 end. A user's read of such a file goes on until it has all it asked for or gets
 nothing ([[sub-kernel-syscall-dispatch]]). NULL means no: the read is one question.
 devramfs answers yes; dev9p yes for a plain file of a session that versions content, no
 for a directory, a `QTPOLL` file and every file of a server that streams (netd, ptyfs).
 It is not `seekable` by another name: every dev9p file is that, a terminal among them.
-`dev.mapping_is_opt_in` holds that only those two answer it.
+`/dev/zero`, `full`, `random` and `urandom` answer yes, in [[sub-kernel-devdev]] and as
+Devs of their own (`dev_all_stored`); `dev.mapping_is_opt_in` holds that nobody else does.
 
 `bestiary[]` is `BESTIARY_MAX + 1` (33) pointers with a NULL sentinel
 at `dev_count`. `g_dev_count` and `g_dev_init_done` are plain statics.

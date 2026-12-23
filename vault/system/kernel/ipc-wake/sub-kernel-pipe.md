@@ -48,7 +48,9 @@ byte-transport under the 9P spoor-transport adapter.
   `-EAGAIN` instead of the wait when `CNONBLOCK`; `-T_E_PIPE` (EPIPE) when `read_eof`
   or `write_eof` (a hung-up write end refuses like a closed read end: EOF is
   final, so no byte may follow it), and it synthesizes the `pipe` note to
-  the writing Proc (13a; the note is
+  the writing Proc (with the refusal only, never beside a count: write(2)
+  asks for the rest of a long write, and two refusals of one call were two
+  notes; 13a; the note is
   informational, and the return is the load-bearing EPIPE, a flat -1 that
   reached a guest as EIO or EPERM until #100). A mounted queue posts no
   note: the `CNBFRAME` arm, which only the 9P transport's tx takes, refuses

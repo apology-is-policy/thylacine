@@ -18,7 +18,8 @@
 //
 //   pipe.a_long_write_is_whole
 //     A blocking write of three rings returns once all of it is in; the
-//     reader's close or a caught note leaves it with what went in.
+//     reader's close or a caught note leaves it with what went in. A
+//     write(2) the reader's close cut has one `pipe` note.
 //
 //   pipe.wraparound
 //     Write half, read half, write more (head wraps), read all → bytes
@@ -195,16 +196,20 @@ void test_pipe_write_short_when_partially_full(void) {
 
 // A blocking write of more than the ring holds goes on until all of it is in, as the
 // reader makes room (write(2); Plan 9's pipe). What stops it before that, the reader's
-// close or a note the writer catches, leaves it with the count of what went in.
+// close or a note the writer catches, leaves it with the count of what went in. The
+// `pipe` note comes with the refusal of the rest, which write(2) asks for (`g_wl_fd`):
+// one, though the Dev was asked twice.
 #define WL_LEN (3u * PIPE_BUF_SIZE + 100u)
 static u8            g_wl_out[WL_LEN], g_wl_in[WL_LEN];
 static u32           g_wl_got, g_wl_notes;
 static struct Spoor *g_wl_rd, *g_wl_wr;
 static struct Proc  *g_wl_proc;
+static hidx_t        g_wl_fd;
 
 static long wl_write(void *arg) {
     (void)arg;
-    return dev_write(g_wl_wr, g_wl_out, (long)WL_LEN);
+    return g_wl_fd < 0 ? dev_write(g_wl_wr, g_wl_out, (long)WL_LEN)
+                       : sys_write_staged(g_wl_proc, g_wl_fd, (u64)g_wl_out, WL_LEN, false, 0);
 }
 static void wl_drain(void *arg) {
     (void)arg;
@@ -223,11 +228,11 @@ static void wl_hang_up(void *arg) {
 }
 
 void test_pipe_a_long_write_is_whole(void) {
-    enum { WHOLE, CLOSED, CAUGHT, LEGS };
+    enum { WHOLE, CLOSED, CAUGHT, CALL, LEGS };
     for (u32 i = 0; i < WL_LEN; i++) g_wl_out[i] = (u8)(i ^ (i >> 8));
     struct test_caught_leg leg[LEGS];
     bool up = true, same = true;
-    u32  noted = 0;
+    u32  noted[LEGS] = { 0 };
     g_wl_got = 0;
     for (u32 k = 0; k < LEGS; k++) {
         leg[k] = (struct test_caught_leg){ .rc = -99 };
@@ -235,9 +240,16 @@ void test_pipe_a_long_write_is_whole(void) {
         if (pipe_create(&g_wl_rd, &g_wl_wr) != 0) { up = false; break; }
         g_wl_proc = test_caught_proc(/*linux_pheno=*/k == CAUGHT);
         if (!g_wl_proc) { up = false; break; }
+        g_wl_fd = -1;
+        if (k == CALL) {
+            spoor_ref(g_wl_wr);
+            g_wl_fd = handle_alloc(g_wl_proc, KOBJ_SPOOR, RIGHT_WRITE, g_wl_wr);
+            if (g_wl_fd < 0) { up = false; break; }
+        }
+        const bool hang_up = k == CLOSED || k == CALL;
         leg[k] = test_caught_run(g_wl_proc, wl_write, NULL,
-                                 k == CLOSED ? wl_hang_up : wl_drain, NULL, false);
-        if (k == CLOSED) noted = g_wl_proc->notes->count - g_wl_notes;
+                                 hang_up ? wl_hang_up : wl_drain, NULL, false);
+        if (hang_up) noted[k] = g_wl_proc->notes->count - g_wl_notes;
         test_caught_proc_free(g_wl_proc, &leg[k]);
         if (leg[k].stranded) { up = false; break; }        // it still uses the pipe
         if (g_wl_rd) spoor_clunk(g_wl_rd);
@@ -245,7 +257,7 @@ void test_pipe_a_long_write_is_whole(void) {
     }
     for (u32 i = 0; i < WL_LEN; i++) same &= g_wl_in[i] == g_wl_out[i];
 
-    TEST_ASSERT(up, "three pipes, each with a writer that came back");
+    TEST_ASSERT(up, "four pipes, each with a writer that came back");
     for (u32 k = 0; k < LEGS; k++)
         TEST_ASSERT(leg[k].parked, "a write of three rings waits for a reader");
     TEST_ASSERT(leg[WHOLE].rode_out, "a native writer is not woken for a note");
@@ -253,7 +265,9 @@ void test_pipe_a_long_write_is_whole(void) {
     TEST_EXPECT_EQ(g_wl_got, WL_LEN, "which the reader got");
     TEST_ASSERT(same, "in order");
     TEST_EXPECT_EQ(leg[CLOSED].rc, (long)PIPE_BUF_SIZE, "the reader's close: what went in");
-    TEST_EXPECT_EQ(noted, 1u, "and the `pipe` note beside it");
+    TEST_EXPECT_EQ(noted[CLOSED], 0u, "and no `pipe` note: nothing was refused yet");
+    TEST_EXPECT_EQ(leg[CALL].rc, (long)PIPE_BUF_SIZE, "a write(2) of it: the same count");
+    TEST_EXPECT_EQ(noted[CALL], 1u, "and one note, for the rest that was refused");
     TEST_ASSERT(leg[CAUGHT].on_post, "a caught note ends a guest's write");
     TEST_EXPECT_EQ(leg[CAUGHT].rc, (long)PIPE_BUF_SIZE, "with what went in, not EINTR");
 }

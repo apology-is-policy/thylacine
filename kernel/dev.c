@@ -213,6 +213,11 @@ struct Spoor *dev_simple_open(struct Spoor *c, int omode) {
     return c;
 }
 
+bool dev_all_stored(struct Spoor *c) {
+    (void)c;
+    return true;
+}
+
 // dev_simple_close: clear COPEN. Per-Dev close hooks that need to
 // release aux state should call dev_simple_close last (or first;
 // order doesn't matter at v1.0 since aux is dev-private).

@@ -6351,7 +6351,7 @@ void test_vivarium_readv_writev_guard_iovec_array(void) {
 #define VT_CONV  ((s64)P9_DATA_ADDR_LEN + P9_DATAGRAM_MAX + 1)
 #define VT_GOES_ON  ((s64)(P9_DATA_ASK | P9_DATA_REST))
 enum { VT_GATHER, VT_SCATTER, VT_WLONG, VT_RLONG, VT_WPIECES, VT_RPIECES, VT_RONCE, VT_CWLONG,
-       VT_CRLONG, VT_LATE_EIO, VT_EIO, VT_WSHRUNK, VT_RSHRUNK, VT_CRSHRUNK, VT_RNOWHERE,
+       VT_CRLONG, VT_LATE_EIO, VT_EIO, VT_WSHRUNK, VT_RSHRUNK, VT_TSHRUNK, VT_CRSHRUNK, VT_RNOWHERE,
        VT_WMOVED, VT_DOOMED, VT_EMPTY, VT_KBASE, VT_PIPE, VT_LEGS };
 static struct {
     struct Proc  *p;
@@ -6452,8 +6452,10 @@ static void vt_entry(void) {
     vc_reset(); vt_long_vec(); g_vc.poke_va = base1; g_vc.poke = (u64)g_vt_kernel;
     vt_vec(1, area, sizeof(g_vt_kernel)); vt_vec(0, area, SYS_RW_MAX);
     vt_run(VT_WMOVED, true, g_vt.fd, 2);
-    vc_reset(); vt_long_vec(); g_vc.poke_va = len1;
+    vc_reset(); vt_long_vec(); g_vc.poke_va = len1; g_vc.stored = true;
     vt_run(VT_RSHRUNK, false, g_vt.fd, 2);
+    vc_reset(); vt_long_vec(); g_vc.poke_va = len1;
+    vt_run(VT_TSHRUNK, false, g_vt.fd, 2);
     vc_reset(); vt_long_vec(); g_vc.poke_va = g_vt.va + offsetof(struct viv_linux_iovec, len);
     g_vc.poke = 10;
     vt_run(VT_CRSHRUNK, false, g_vt.conv, 1);
@@ -6584,6 +6586,9 @@ void test_vivarium_a_vector_is_one_transfer(void) {
     TEST_EXPECT_EQ(g_vt.calls[VT_WMOVED], 1u, "gives nothing of it");
     TEST_EXPECT_EQ(g_vt.rc[VT_RSHRUNK], (s64)(100 * VT_K), "of a file's bytes those that had room count");
     TEST_EXPECT_EQ(g_vt.moved[VT_RSHRUNK], (s64)(100 * VT_K), "and the cursor stands behind them");
+    TEST_EXPECT_EQ(g_vt.rc[VT_TSHRUNK], -(s64)T_E_FAULT, "of a terminal's, which is as seekable, none does");
+    TEST_EXPECT_EQ(g_vt.calls[VT_TSHRUNK], 1u, "for the rest of them are gone");
+    TEST_EXPECT_EQ(g_vt.moved[VT_TSHRUNK], 0, "and the cursor goes by what was answered");
     TEST_EXPECT_EQ(g_vt.rc[VT_CRSHRUNK], -(s64)T_E_FAULT, "a conversation's are gone, which is a fault");
     TEST_EXPECT_EQ(g_vt.calls[VT_CRSHRUNK], 1u, "found when they had come");
     TEST_EXPECT_EQ(g_vt.rc[VT_RNOWHERE], -(s64)T_E_FAULT, "with room for none a file's read is one");

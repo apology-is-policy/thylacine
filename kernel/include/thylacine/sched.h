@@ -221,6 +221,11 @@ void sched_kick_thread(struct Thread *t);
 // (timer IRQ injects sched() when a slice expires).
 void sched(void);
 
+// The voluntary switch of a syscall body that may run for long without a sleep: calls
+// sched() if this CPU was asked to reschedule. A body is never switched out otherwise
+// (ARCH 8.12). The caller holds no lock.
+void sched_yield_if_asked(void);
+
 // Mark `t` runnable and insert into its band's run tree.
 //
 // Preconditions:

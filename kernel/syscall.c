@@ -1833,8 +1833,9 @@ s64 sys_pwrite_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len,
 
 // spoor_write_on's twin, same contract: the gates a read passes once the Spoor is
 // in hand, on a borrowed Spoor. devsrv_read picks the server arm
-// (srvconn_server_recv*) or the CSRVCLIENT client arm (srvconn_client_recv).
-static s64 spoor_read_on(struct Spoor *c, u8 *kbuf, u64 len, bool positioned,
+// (srvconn_server_recv*) or the CSRVCLIENT client arm (srvconn_client_recv). It leaves
+// the cursor where it is; what was delivered goes to spoor_read_done.
+static s64 spoor_read_at(struct Spoor *c, u8 *kbuf, u64 len, bool positioned,
                          s64 off) {
     // #81: a T_OPATH navigation handle is NOT a byte-I/O channel -- reject every
     // read (the perm_check-exempt O_PATH open would otherwise be a read-bypass,
@@ -1854,9 +1855,21 @@ static s64 spoor_read_on(struct Spoor *c, u8 *kbuf, u64 len, bool positioned,
     // #3 (Area F errno-rollout): propagate a Dev's real -errno (dev9p now
     // returns -T_E_*) instead of collapsing to -1; clamp an out-of-window
     // negative to keep pouch's [-4095,-1] error window safe (see the write twin).
-    if (n < 0) return (n < -4095) ? (s64)(-T_E_IO) : (s64)n;
-    if (!positioned) __atomic_add_fetch(&c->offset, (s64)n, __ATOMIC_RELEASE);
-    return (s64)n;
+    return (n < -4095) ? (s64)(-T_E_IO) : (s64)n;
+}
+
+static s64 spoor_read_done(struct Spoor *c, s64 n, bool positioned) {
+    if (n > 0 && !positioned) __atomic_add_fetch(&c->offset, n, __ATOMIC_RELEASE);
+    return n;
+}
+
+static s64 spoor_read_on(struct Spoor *c, u8 *kbuf, u64 len, bool positioned, s64 off) {
+    return spoor_read_done(c, spoor_read_at(c, kbuf, len, positioned, off), positioned);
+}
+
+// Dev.stored of a Spoor's file.
+static bool spoor_is_stored(struct Spoor *c) {
+    return c->dev && c->dev->stored && c->dev->stored(c);
 }
 
 #ifdef KERNEL_TESTS
@@ -1937,8 +1950,9 @@ static s64 spoor_write_staged(struct Proc *p, struct Spoor *c, const struct sys_
 }
 
 // The read twin: read into kernel memory and copy out. A fault on the way out is
-// EFAULT. A file has its bytes still: the cursor goes back over those the caller did
-// not get, and the ones it did are the answer. Any other's are LOST.
+// EFAULT. A stored file has its bytes still, so those the caller did get are the
+// answer; any other's are LOST. The cursor goes by the answer, in one step: one that
+// went by what was read and came back would meet a peer thread's lseek in between.
 static s64 spoor_read_staged(struct Proc *p, struct Spoor *c, const struct sys_user *u,
                              u64 len, bool positioned, s64 off) {
     u8 frame[SYS_RW_STACK];
@@ -1949,17 +1963,14 @@ static s64 spoor_read_staged(struct Proc *p, struct Spoor *c, const struct sys_u
         scratch = frame;
         len     = SYS_RW_STACK;
     }
-    s64 got = spoor_read_on(c, scratch, len, positioned, off);
+    s64 got = spoor_read_at(c, scratch, len, positioned, off);
     if (got > 0) {
-        s64  moved = (s64)sys_user_move(u, scratch, (u64)got, /*in=*/false);
-        bool keeps = c->dev->seekable && !(c->qid.type & QTPOLL);
-        if (moved < got && keeps && !positioned)
-            __atomic_sub_fetch(&c->offset, got - moved, __ATOMIC_RELEASE);
+        s64 moved = (s64)sys_user_move(u, scratch, (u64)got, /*in=*/false);
         if (moved < got)                                  // #100 (ER-3): as the copy-in twin
-            got = (keeps && moved > 0) ? moved : -T_E_FAULT;
+            got = (moved > 0 && spoor_is_stored(c)) ? moved : -T_E_FAULT;
     }
     sys_stage_drop(p, &st);
-    return got;
+    return spoor_read_done(c, got, positioned);
 }
 
 // The most a step moves to or from a conversation: its largest datagram behind its
@@ -1978,11 +1989,14 @@ static s64 spoor_read_staged(struct Proc *p, struct Spoor *c, const struct sys_u
 // a message's end too, and never makes the caller wait. Every other read is one
 // question: the next one could sleep with bytes in hand. Bytes that moved win over
 // what stopped the rest, POSIX's rule: they cannot be undone.
+//
+// With O_NONBLOCK a short write is the answer, but for a file's: a server that does
+// not know the flag (ptyfs) takes what fits and would hold the next one.
 static s64 spoor_rw_user(struct Proc *p, struct Spoor *c, struct sys_user u, u64 total,
                          bool write, bool positioned, s64 off) {
     const bool conv = (c->qid.type & QTPOLL) != 0;
     const u64  most = conv ? SYS_RW_CONV : SYS_RW_MAX;
-    const bool on   = write || (c->dev && c->dev->stored && c->dev->stored(c));
+    const bool file = spoor_is_stored(c);
     u64 done = 0;
     s64 n;
     if (total > SYS_RW_CALL) total = SYS_RW_CALL;
@@ -2001,8 +2015,11 @@ static s64 spoor_rw_user(struct Proc *p, struct Spoor *c, struct sys_user u, u64
         } else if (positioned) {
             off += n;
         }
-        // Nothing here has to sleep, so a caller that is to die is asked for.
-    } while (on && done < total && !thread_die_pending(current_thread()));
+        if (!file && (!write || ((u64)n < step && (spoor_flag_get(c) & CNONBLOCK)))) break;
+        // Nothing here has to sleep, and the entries may all name the same memory, so
+        // a call can go on for 2 GiB on no more than its own CPU.
+        sched_yield_if_asked();
+    } while (done < total && !thread_die_pending(current_thread()));
     return done > 0 ? (s64)done : n;
 }
 

@@ -2819,7 +2819,7 @@ int p9_client_lcreate(struct p9_client *c, u32 fid,
 // client clamps and returns the SHORT count -- the protocol's own contract
 // (a 9P client never emits an op exceeding the negotiated msize); callers
 // loop per the POSIX short-read/short-write discipline.
-static u32 client_max_read_count(const struct p9_client *c) {
+u32 p9_client_read_most(const struct p9_client *c) {
     u32 ms = c->session.negotiated_msize ? c->session.negotiated_msize
                                          : c->session.msize;
     // Rread reply framing: hdr(7) + count(4).
@@ -2843,7 +2843,7 @@ int p9_client_read(struct p9_client *c, u32 fid, u64 offset,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    u32 rmax = client_max_read_count(c);
+    u32 rmax = p9_client_read_most(c);
     // Audit F2: a degenerate negotiated msize (<= the framing overhead)
     // would clamp every op to 0 -- a spurious EOF a looping reader spins
     // on. Unreachable from any v1.0 mount (all >= 4096); fail closed.

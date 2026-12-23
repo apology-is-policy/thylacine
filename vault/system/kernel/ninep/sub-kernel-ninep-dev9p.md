@@ -581,7 +581,11 @@ thread-local errno state is introduced.
    — RETRIES UNSHIFTED at the original offset and returns that verbatim,
    because a single Rread may legitimately short-return mid-file and
    returning 0 manufactured a false mid-file EOF (the D44-F1 P1:
-   zero-filled REVENANT text pages).
+   zero-filled REVENANT text pages). A read of more than one message carries is
+   cut to whole pages (31 of them, of 131061 bytes): a user's read goes on
+   after a short answer, and its rest of a few bytes would take a wire read by
+   itself, fill no page, and leave the hole for good, as the next call starts
+   behind it (B-3k audit R3K-4; `dev9p.read_past_a_message_fills_pages`).
 
 ### write, fsync, wstat_native
 

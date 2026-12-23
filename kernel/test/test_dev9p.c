@@ -3990,9 +3990,9 @@ void test_dev9p_page_cache_serve_and_gate(void) {
     teardown(root);
 }
 
-// Task-#44 aligned wire read: the msize payload (8169 here; 131049 in
-// production) is not a page multiple, so a big sequential stream's chunks each
-// end in a PARTIAL page. Pre-fix, the partial-front page could never be
+// Task-#44 aligned wire read: a reader whose buffer is no page multiple (5000
+// bytes here, all of which one message carries) ends each chunk in a PARTIAL
+// page. Pre-fix, the partial-front page could never be
 // re-populated (populate starts at aligned starts >= the read offset), so the
 // hole persisted and EVERY re-read of the stream pv-missed at it and re-paid
 // the wire for the whole tail. The fix wires a big unaligned read at the
@@ -4000,7 +4000,7 @@ void test_dev9p_page_cache_serve_and_gate(void) {
 // rewrites its predecessor's partial tail, so pass 2 serves from pages.
 void test_dev9p_read_align_heals_partial(void) {
     enum { FSZ = 20000 };
-    struct { u8 buf[16384]; u8 pass1[FSZ]; u8 pass2[FSZ]; } *rb = test_scratch(sizeof *rb);
+    struct { u8 buf[5000]; u8 pass1[FSZ]; u8 pass2[FSZ]; } *rb = test_scratch(sizeof *rb);
     if (!rb) return;
     struct Spoor *root = make_open_client_and_root();
     struct Spoor *nc = spoor_clone(root);
@@ -4012,9 +4012,9 @@ void test_dev9p_read_align_heals_partial(void) {
     __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
 
 
-    // Pass 1 (first touch): stream to EOF. Chunk 1 wires at 0 and ends at 8169
-    // (page 1 partial, valid_len 4073); chunk 2 MUST wire at the ALIGNED 4096
-    // (healing page 1), not the caller's 8169.
+    // Pass 1 (first touch): stream to EOF. Chunk 1 wires at 0 and ends at 5000
+    // (page 1 partial, valid_len 904); chunk 2 MUST wire at the ALIGNED 4096
+    // (healing page 1), not the caller's 5000.
     u64 off = 0; long n;
     u64 chunk2_wire = 0; int chunk_i = 0;
     while ((n = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, (s64)off)) > 0) {
@@ -4027,7 +4027,7 @@ void test_dev9p_read_align_heals_partial(void) {
     }
     TEST_EXPECT_EQ(off, (u64)FSZ, "pass 1 read the whole file");
     TEST_EXPECT_EQ(chunk2_wire, 4096ull,
-                   "chunk 2 wired at the ALIGNED offset (4096, not 8169)");
+                   "chunk 2 wired at the ALIGNED offset (4096, not 5000)");
     bool ok = true;
     for (u64 o = 0; o < (u64)FSZ; o++)
         if (rb->pass1[o] != (u8)((o * 131u) ^ (o >> 8))) { ok = false; break; }
@@ -4061,6 +4061,51 @@ void test_dev9p_read_align_heals_partial(void) {
     g_tread_file_size = 0;
     spoor_clunk(nc);
     teardown(root);
+}
+
+// A read(2) goes on after a short answer of the Dev, so a chunk of more than one message
+// carries comes in two reads here (8192 bytes, the payload is 8181). The first has to end
+// on a page boundary. If it took all the message holds, the second would be for 11 bytes:
+// a wire read that fills no page, and in every pass, since the next chunk starts behind.
+void test_dev9p_read_past_a_message_fills_pages(void) {
+    enum { FSZ = 4 * 8192, CHUNK = 8192 };
+    struct { u8 buf[CHUNK]; } *rb = test_scratch(sizeof *rb);
+    if (!rb) return;
+    struct Spoor *root = make_open_client_and_root();
+    struct Spoor *nc = spoor_clone(root);
+    const char *name = "file";
+    walkqid_free(dev9p.walk(root, nc, &name, 1));
+    dev9p.open(nc, 0);
+    g_tread_file_size = FSZ;
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+    const u32 most = p9_client_read_most(fx_client());
+    bool full = true, same = true, aligned = true;
+    u64  wires[2];
+    for (u32 pass = 0; pass < 2; pass++) {
+        const u64 before = g_tread_seen;
+        for (u64 at = 0; at < FSZ; at += CHUNK) {
+            long got = 0;
+            for (long n = 1; got < CHUNK && n > 0; got += n > 0 ? n : 0) {
+                n = dev9p.read(nc, rb->buf + got, CHUNK - got, (s64)(at + (u64)got));
+                if (pass == 0) aligned &= g_tread_req_offset % 4096u == 0;
+            }
+            full &= got == CHUNK;
+            for (u64 i = 0; i < CHUNK; i++)
+                same &= rb->buf[i] == (u8)(((at + i) * 131u) ^ ((at + i) >> 8));
+        }
+        wires[pass] = g_tread_seen - before;
+    }
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
+    g_tread_file_size = 0;
+    spoor_clunk(nc);
+    teardown(root);
+
+    TEST_ASSERT(most > 4096u && most < CHUNK, "premise: a message holds a page, not a chunk");
+    TEST_ASSERT(full && same, "both passes read the file");
+    TEST_ASSERT(aligned, "every wire read starts a page");
+    TEST_EXPECT_EQ(wires[0], (u64)(FSZ / 4096), "and none is for a few bytes");
+    TEST_EXPECT_EQ(wires[1], 0ull, "so the second pass is served from pages");
 }
 
 // D44-audit F1 [P1] regression: a single Rread may legitimately short-return

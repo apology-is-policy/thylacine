@@ -552,6 +552,17 @@ static struct Block *devdev_bread(struct Spoor *c, long n, s64 off) {
     return NULL;
 }
 
+// Dev.stored: the leaves whose bytes are made up. A read of any other may wait.
+static bool devdev_stored(struct Spoor *c) {
+    switch ((u32)c->qid.path) {
+    case DEV_KIND_ZERO:
+    case DEV_KIND_FULL:
+    case DEV_KIND_RANDOM:
+    case DEV_KIND_URANDOM: return true;
+    default:               return false;
+    }
+}
+
 static long devdev_write(struct Spoor *c, const void *buf, long n, s64 off) {
     (void)off;
     if (!c) return -1;
@@ -669,6 +680,7 @@ struct Dev devdev = {
     .read     = devdev_read,
     .bread    = devdev_bread,
     .write    = devdev_write,
+    .stored   = devdev_stored,
     .bwrite   = devdev_bwrite,
     .poll     = devdev_poll,
 

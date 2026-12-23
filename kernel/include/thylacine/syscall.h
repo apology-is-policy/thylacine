@@ -109,7 +109,8 @@ enum {
     //
     // A write returns once all of `len` is taken, as write(2) has it. It is
     // short only where something stopped it after bytes had moved: O_NONBLOCK
-    // with no more room, a peer that went away, an error, a caught note, death.
+    // with no more room, a peer that went away, an error, a caught note, death;
+    // and from a mapped Weft ring, where it is as much as the server took.
     // A read of a file whose bytes are stored (Dev.stored) goes on to `len` or
     // the file's end. Any other read is one question, and may be short.
     //

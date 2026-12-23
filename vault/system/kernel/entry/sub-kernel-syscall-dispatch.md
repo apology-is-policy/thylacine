@@ -1249,15 +1249,20 @@ the handle up first) and a guest's readv and writev:
   but the first at `P9_DATA_ASK | P9_DATA_REST`, so that an error that stops the
   rest stays standing for the next call (NET-DESIGN 3.5).
 - **A write goes on until all of it is taken**, as write(2) has it. A Dev that took
-  some is asked again, and waits, or says why it takes no more.
+  some is asked again, and waits, or says why it takes no more. With `O_NONBLOCK` a
+  short step is the answer, unless the file is stored: only pipes, `/srv` connections
+  and conversations know the flag, and a terminal's server takes what fits and would
+  hold the next step.
 - **A read goes on only where the bytes are stored** (`Dev.stored`,
   [[sub-kernel-dev]]): a page of a cached file, or a 9P message, ends such a read
   short of what it asked for, with more behind it. Every other read is one question.
   The next one could sleep with bytes in hand: musl's stdio reads a terminal with a
   readv of two entries, and one that went on would wait for the second line. That
   is why the rule is not "seekable", which a terminal behind ptyfs is too.
-- Bytes that moved win over what stopped the rest. A caller that is to die is asked
-  for between two steps, since nothing there has to sleep.
+- Bytes that moved win over what stopped the rest. Between two steps the call looks
+  whether its thread is to die, and gives way if its CPU was asked to reschedule
+  (`sched_yield_if_asked`): nothing there has to sleep, and a syscall body is not
+  preempted, so 2 GiB to `/dev/null` would hold the CPU for as long as the copies take.
 - One call moves 0x7ffff000 bytes at most, as on Linux, so none is without end.
 
 Until 2026-12-23 each call was one step, clamped to 128 KiB, and a vector ended at
@@ -1265,7 +1270,8 @@ its first short step: a writev of 8 KiB on a pipe stopped at 4, one of more than
 9P message at a message's end, and a readv of a warm cached file after one page
 (B-3k audit R2K-1). Programs that take a short write for a full disk or a dead peer
 lost the rest. Tests: `vivarium.a_vector_is_one_transfer` (steps, offsets, cursor),
-`pipe.a_long_write_is_whole`, `sys_prw.no_room_for_the_stage`.
+`pipe.a_long_write_is_whole`, `sys_prw.no_room_for_the_stage`,
+`sys_prw.a_short_answer_goes_on`, `sys_prw.a_long_call_gives_way`.
 
 (A call with both a dead
 descriptor and an unmapped buffer is EBADF, as on Linux; until 2026-12-23 the
@@ -1277,9 +1283,12 @@ guest's vector from some byte of it on. `sys_user_move` copies between it and th
 stage and answers how many bytes went. It reads a vector's entries again, whatever
 judged them before, and checks each one's range right before it is used. A gather
 that comes up short is a fault, because it would send what the heap block held
-before. On the way out a fault costs a file nothing: what the caller did get is the
-answer, and the cursor goes back over the rest (R2K-2). A conversation's, a pipe's
-or a terminal's bytes are gone, and the call is EFAULT. The vector calls are
+before. On the way out a fault costs a stored file nothing: what the caller did get is
+the answer. A conversation's, a pipe's or a terminal's bytes are gone, and the call is
+EFAULT. The cursor goes by the answer, once, after the copy (`spoor_read_at`, then
+`spoor_read_done`). Until round 3 of the audit it went by what was read and came back
+(R2K-2), so a peer thread's lseek in between left it negative; and it asked `seekable`,
+which a terminal is (R3K-2). The vector calls are
 [[sub-kernel-vivarium]]'s (`viv_vector_io`).
 
 ### The copy happens before the lock, on purpose

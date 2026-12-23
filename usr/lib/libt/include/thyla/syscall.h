@@ -1034,9 +1034,9 @@ static inline long t_pipe(long *out_rd_fd, long *out_wr_fd) {
 // read (>0), 0 on EOF, or a negative errno on error (#100/ER-3: the
 // local rejects are -T_E_BADF / -T_E_INVAL / -T_E_FAULT; a Dev error
 // carries the Dev's own code -- e.g. -T_E_PIPE on a closed pipe).
-// Test with `< 0`, never `== -1`. Per-call cap is 128 KiB
-// (kernel-side SYS_RW_MAX, CF-3 A; a single 9P RPC's payload is still
-// msize-clamped, so short reads stay normal); userspace loops.
+// Test with `< 0`, never `== -1`. Of a stored file it reads all of `len`
+// or to the end; of anything else it is one question, which may answer
+// with less. At most 0x7ffff000 bytes a call.
 __attribute__((always_inline))
 static inline long t_read(long fd, void *buf, size_t len) {
     register long x0 __asm__("x0") = fd;
@@ -1075,7 +1075,7 @@ static inline long t_write(long fd, const void *buf, size_t len) {
 // concurrent positioned ops on one fd share no mutable state (the POSIX
 // pread contract). Returns bytes read (>0), 0 on EOF, -1 on error --
 // including off < 0 and a non-seekable Dev (the ESPIPE shape: pread on
-// a pipe fails). Per-call cap is SYS_RW_MAX (128 KiB, CF-3 A).
+// a pipe fails). How much one call reads: as t_read.
 __attribute__((always_inline))
 static inline long t_pread(long fd, void *buf, size_t len, long off) {
     register long x0 __asm__("x0") = fd;

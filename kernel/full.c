@@ -122,6 +122,7 @@ struct Dev devfull = {
     .read     = devfull_read,
     .bread    = devfull_bread,
     .write    = devfull_write,
+    .stored   = dev_all_stored,
     .bwrite   = devfull_bwrite,
 
     .remove   = devfull_remove,
