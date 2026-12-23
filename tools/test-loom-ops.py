@@ -11,7 +11,7 @@ def load(name,path):
 helper=load('progress_fixture','tools/test-9p-client-progress.py')
 sanitizer_cc=load('host_sanitizer_cc','tools/host-sanitizer-cc.py')
 
-POST=['with_ops','loom_cq_ready','loom_post_cqe_locked','loom_post_cqe']
+POST=['chain_order','with_chain','with_ops','loom_cq_ready','loom_post_cqe_locked','loom_post_cqe']
 REST=['loom_op_take_locked','loom_op_put_locked','loom_op_adopt','loom_complete_inline','loom_chain_done','loom_sq_release',
  'chain_entry_done','chain_entry_failed','chain_pass','loom_chain_drain_admits','loom_cq_reserved','loom_admitted',
  'loom_reap_terminal','loom_rearm_pending','loom_reclaim_chain','loom_admit_chain','loom_drain_sq']
@@ -28,7 +28,15 @@ MUTANTS=[
  ('link-overwritten',FAILED_TAIL,'if (!e->chain_next) l->link_failed = e->link && chain_entry_failed(e);','had not ended well'),
  ('link-unread','            ce->broken     = l->link_failed;\n','            ce->broken     = false;\n','had not ended well'),
  ('link-kept','            l->link_failed = false;\n','','nothing it is linked to had failed'),
+ ('gate-barrier','    if (e->drain) before->barrier = true;\n','','started past the DRAIN'),
+ ('chain-exempt','alloc_user_pages(chain_order(n), KP_ZERO, exempt)','alloc_user_pages(chain_order(n), KP_ZERO, true)','past the pool'),
+ ('ops-exempt','alloc_user_pages(0, KP_ZERO, exempt)','alloc_user_pages(0, KP_ZERO, true)','past the pool'),
 ]
+# A gate that says DrainAdmits of specs/loom_order.tla directly and that the counts cover today: an op of the
+# chain that is not done is in async_inflight or admitting, or waits behind a barrier, or the same walk starts
+# or cancels it before it comes to the DRAIN. The code without it must stay clean; a report means the counts no
+# longer cover it, and then it belongs above, with a test in the kernel.
+COVERED=[('gate-undone','    before->undone = true;\n','')]
 RINGS,SEEDS=250,8
 
 def source(edit):
@@ -49,7 +57,7 @@ def main():
     p.add_argument('--rings',type=int,default=RINGS);p.add_argument('--seed',type=int,default=1);a=p.parse_args();a.logs.mkdir(parents=True,exist_ok=True)
     cc,cc_extra=sanitizer_cc.select(a.logs);bad=0
     with tempfile.TemporaryDirectory(prefix='loom-ops-') as tmp:
-        for name,old,new,want in [('clean',None,None,None)]+(MUTANTS if a.mutants else []):
+        for name,old,new,want in [('clean',None,None,None)]+([*MUTANTS,*((*c,None) for c in COVERED)] if a.mutants else []):
             f=Path(tmp)/(name+'.c');f.write_text(source((old,new) if old else None));exe=f.with_suffix('')
             cmd=[cc,'-std=c11','-O1','-Wall','-Wextra',*([] if old else ['-Werror']),'-Wno-unused-function',*sanitizer_cc.SANITIZE,
                  '-I',str(ROOT/'kernel/include'),str(f),'-o',str(exe)]+cc_extra+shlex.split(os.environ.get('CFLAGS',''))
@@ -62,6 +70,8 @@ def main():
                 sanitizer_cc.check(name,r,None);met=json.loads(r.stdout);assert all(met.values()),('the clean run never met',met)
                 print(f'PASS clean: {met["ops"]} ops, {met["cancelled"]} cancelled, a batch met no free op {met["no_free_op"]} times',flush=True);continue
             said=next((l for l in r.stderr.splitlines() if l.startswith('FAIL ') or sanitizer_cc.REPORT.search(l)),'')
+            if want is None:
+                bad+=r.returncode!=0;print(('PASS ' if r.returncode==0 else 'FAIL ')+f'{name}: '+(said[:150] or f'clean without it, {SEEDS} seeds'),flush=True);continue
             ok=r.returncode!=0 and said and want in said;bad+=not ok
             print(('PASS ' if ok else 'FAIL ')+f'{name}: '+(said[:150] or f'exit {r.returncode}, {SEEDS} seeds, and the model saw nothing'),flush=True)
     if bad:sys.exit(1)

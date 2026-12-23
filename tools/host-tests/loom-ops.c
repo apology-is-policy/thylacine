@@ -71,7 +71,7 @@ void loom_unref(struct Loom *l) { die("the ring's reference %p dropped", (void *
 static struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
     void *p = aligned_alloc(PAGE_SIZE, (size_t)PAGE_SIZE << order);
     (void)flags;
-    (void)exempt;
+    if (exempt) die("a user's ring took pages past the pool's bound");
     if (p) memset(p, 0, (size_t)PAGE_SIZE << order);
     return p;
 }
@@ -251,8 +251,7 @@ static void one_ring(void) {
     u32 tail = 0, head = 0, finished = 0, want = 200 + rnd() % 800;
     u32 async = rnd() % 60, stream = rnd() % 50, link = rnd() % 60, drain = rnd() % 20;
     u8 *mem = calloc(1, RING_SIZE);
-    struct loom_chain_op *pool = calloc(cq, sizeof *pool);
-    if (!mem || !pool) die("no memory for a ring");
+    if (!mem) die("no memory for a ring");
     memset(l, 0, sizeof *l);
     l->magic = LOOM_MAGIC;
     l->sq_entries = sq;
@@ -261,9 +260,7 @@ static void one_ring(void) {
     l->sq_array_off = SQ_ARRAY;
     l->sqe_off = SQES;
     l->cqe_off = CQES;
-    for (u32 i = 0; i + 1 < cq; i++) pool[i].chain_next = &pool[i + 1];
-    l->chain_pool = l->chain_free = pool;
-    with_ops(l, false);
+    with_ops(with_chain(l, false), false);
     struct loom_op_page *pages = l->op_pages;
     struct loom_ring_hdr *h = (struct loom_ring_hdr *)mem;
     struct loom_sqe *sqes = (struct loom_sqe *)(mem + SQES);
@@ -346,7 +343,7 @@ static void one_ring(void) {
         free(pages);
         pages = next;
     }
-    free(pool);
+    free(l->chain_pool);
     free(mem);
 }
 

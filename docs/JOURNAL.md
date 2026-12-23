@@ -22,6 +22,21 @@ needed the operator.
 
 
 ---
+## 2026-12-23, late night (leda): B-4's first green boot since round 3, a clean audit round, and two planted faults that no boot can see
+
+Fifth run, on Opus 5.6, branch thylacine-leda, 5cc089797 to the commit that adds this entry. Nothing is pushed or on `main`.
+
+**The boot.** The first full boot of the fixes of rounds 3 to 7 ended with 2870 of 2871 kernel tests. The red one was the test's own fault: `loom.held_ops_are_the_rings` counted its last request among those that were held. With that corrected (5cc089797) it was 2871 of 2871, both new programs, every leg of `pouch-hello`, and the login prompt; the host gate passed 225 legs of 225.
+
+**Round 8 is clean**, with six small findings. Two are worth keeping. The threaded model claimed to see every lost wake, and could not see one half of round 7's fix, because every thread of its program published requests; a model proves only what its program does. And the header told programs that a release store and an acquire load order the submit index before the wake flag. From ARMv8.3 on that is not enough; it takes a sequentially consistent pair or a full fence. Our own Rust library had it wrong too (7b66f281d).
+
+**60 planted faults, 58 red by the test meant for them.** The two others were asked one by one instead of being called equivalent at sight. One lets a ring's block of held entries pass the memory pool's bound: the pages asked for next are refused anyway, so a boot sees no difference, but the pool is overdrawn for a moment. The one-driver model now makes its rings with the kernel's own functions and refuses exempt pages, and it is red. The other takes away one of two gates that hold a DRAIN back. I found no order in which that gate alone decides, and neither does the model in eight seeds. It stays, because it is the specification's sentence, and the model runs without it on every full host gate: the day that is red, the counts no longer cover it.
+
+**A mistake on the shared Mac.** I asked `tools/ci-smp-gate.sh` for its `--help`. It has none and started the gate: two minutes of kernel compile (01:56:28Z to about 01:58:30Z) while another agent held the machine for a timing. They were told the exact window. Read a script before running it to learn its options.
+
+**Open.** The SMP gate, the sanitizers and three pictures, on the merge with `main`. The Loom specs again on kora, which does not answer. Two older gaps of rings with a poll thread, queued for after the landing (R8-4, R8-5).
+
+---
 ## 2026-12-23, night (leda): B-4, audit rounds 4 to 7 -- each round's worst finding was in the fixes of the one before, until a model with real threads read them too
 
 Fourth run, on Opus 5.6, branch thylacine-leda, 671bd7e63 to 143abb2a8. The Mac belonged to others for all of it, so nothing here was built into an image or booted when this was written; the last green full boot is beb665011. Reviewers were Opus 5.6, reading only.

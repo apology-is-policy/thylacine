@@ -558,7 +558,11 @@ its sleeper looks again only when it is woken, so a driver that sleeps over an e
 held op whose turn has come or room it was not told of is a stall. It does not ask whether LINK and DRAIN keep
 their order. `tools/test-loom-ops.py` runs one driver against the order rules, with no
 exception for when an entry was taken, and counts the op and chain lists after every step. Both run on every
-build; planted faults for each in `tools/test-host-boundaries.sh`. Neither has the real 9P client or ARM's
+build; planted faults for each in `tools/test-host-boundaries.sh`. The second also makes the ring's pools with
+the kernel's own `with_chain` and `with_ops`, and refuses a user's ring a page that is exempt from the pool's
+bound: in a boot the op pages are refused right after, so only a passing overdraft would tell. It runs the code
+without `chain_pass`'s `undone` too, and that must stay clean: `async_inflight`, `admitting`, the barrier and the
+walk's order cover that gate today, which stays because it is `DrainAdmits` said directly. Neither has the real 9P client or ARM's
 weaker ordering. A cut function that is renamed, or a new one that a cut one calls, needs its name in the
 driver's list.
 
