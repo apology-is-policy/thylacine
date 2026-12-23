@@ -23,6 +23,26 @@ needed the operator.
 
 ---
 
+## 2026-12-23 (corona, 04:21Z-07:35Z): round 35, and a gate that asks the build what it reads
+
+- **Round 35: P0 0, P1 3, P2 1, P3 5; not clean, so round 36 follows.** The file it read was never installed. By the reviewer's own words two of the P1s need something no tree has (a macro on the compiler's command line, a linked folder); the third needs a header named like
+  one of clang's own. The author found six more beside it (S29-388, 389, 392, 393, 397, 400).
+- **Every mask of the text legs had one root: the gate ASSUMED which files the compiler reads.** `#include <x.h>` was looked for in the file's own folder, where C never looks (S29-390). A `..` after a folder's name was taken away as text (S29-392). A linked folder was not entered (S29-398).
+  Each has its own rule now, but the answer to the class is another: clang names every file it opens for a unit (`-H`), and one the text legs did not read is an error; every `.c` the build compiles is read, wherever it lies; and each argument of the command must be one the gate knows.
+- **The new question found something on its first run:** `build/kernel/generated/halls_symtab.c`, the symbol table the build generates and links into the kernel, had been read by no text leg (S29-400), nor by the installed gate's, as far as I read it. It holds numbers only.
+- **A gap closed by refusing instead of describing.** The docstring listed "what a macro of the command line does" as seen by clang's half alone, and two findings were holes of that half there. The build defines numbers, strings and bare names, so anything else is refused, and the sentence is gone.
+- **Zero of a thing again: no tree has a `#pragma`.** One of them silences the compiler's error for a dropped `volatile`, on which the docstring relies. All are refused, and the special case for one of them went.
+- **Wrong turns, each caught by a run or by reading once more:**
+  - My mend of the atomic query would have lost `__atomic_load_n(array, 0)` (S29-393). I saw it rereading the draft before it had ever run; no row held it, one does now.
+  - Two enumerations died at their first clang call and my summary said "0 misses", since I had counted the word in an empty log. The word to look for is `complete`. I set the wrong variable once more before reading how the scripts find clang.
+  - Three rows of mine were wrong and not the gate: a text whose shared head already held a `volatile`, one that held none, and a tree whose arguments clang refused three times for three reasons, until I asked clang for its message instead of guessing.
+  - An old script of mine named `nt.py` in the scratch folder was loaded in place of Python's own module. It stopped before it wrote anything.
+- **Planted faults in the clang half cost a tenth of the time:** clang's answers are kept by query, arguments and the bytes of the tree, so a fault that changes none of them asks clang nothing.
+- **What the machine allowed.** From 04:47Z to 06:48Z nothing of mine ran: aux hunted a guest CPU that stands on one store for up to two minutes, below our kernel. I wrote the mends and the closing texts meanwhile. A search of mine in that window read the disk for a minute, and twice three processes ran where
+  two were allowed; aux has the times.
+- **Checked on the draft:** 680 texts and 48 trees at 07:21Z (310 texts through clang), the kernel's 272 units with every file and argument asked: 0 errors, 73 accesses, 22 declarations; 63,888 small texts to four tokens and the older pools: no new silent difference.
+- **Open:** the last planted faults, then round 36 on the pinned draft. Nothing is installed or pushed.
+
 ## 2026-12-23 (corona, 03:11Z-04:21Z): round 34 reads the gate, and two of its finds were outside the file
 
 - **Round 34: P0 0, P1 3, P3 5 (S29-380..387); not clean, so round 35 reads the mended file since 04:21Z.** The gate it read was never installed. All eight are mended or written down.
