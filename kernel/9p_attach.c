@@ -671,7 +671,9 @@ static int closes_wait_cond(void *arg) {
 
 // The entry may stand behind closers that all wait on servers which never answer,
 // their last spare refused for want of memory. Nobody else looks at that again
-// while no close comes and no closer finishes, so the wait does, at every nap.
+// while no close comes and no closer finishes, so the wait does, at every nap. It
+// gives up only while its own session waits for a closer: one that is being served
+// gets its room when its server answers, whatever other session is refused one.
 int p9_attached_closes_wait(struct p9_attached *a, u64 upto) {
     struct Rendez      r;
     struct poll_waiter pw;
@@ -689,9 +691,12 @@ int p9_attached_closes_wait(struct p9_attached *a, u64 upto) {
         if (!done) {
             spin_lock(&g_closer_lock);
             if (first) g_closer_st.room_waits++;
+            bool waits = a->closer_queued;
             bool spawn = closer_wanted_locked();
             spin_unlock(&g_closer_lock);
-            if (spawn) refused = closer_spawn() ? 0 : refused + 1u;
+            bool got = spawn && closer_spawn();
+            if (got || !waits) refused = 0;
+            else if (spawn)    refused++;
             if (refused < CLOSER_RETRIES)
                 sr = tsleep_noteintr(&r, closes_wait_cond, &pw, timer_now_ns() + nap);
             if (nap < CLOSES_NAP_NS_MAX) nap *= 2u;

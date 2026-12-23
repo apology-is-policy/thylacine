@@ -1589,9 +1589,9 @@ static s64 sys_pipe_handler(u64 *out_rd, u64 *out_wr) {
 //            routes through dev->write. Returns bytes written (>=0),
 //            -1 on error.
 //
-// Length is capped at SYS_RW_MAX per call (128 KiB since CF-3 A; ops
-// above SYS_RW_STACK take a transient heap bounce, struct sys_stage; smaller
-// ops stay on the 4 KiB stack scratch). Userspace loops for larger transfers.
+// A call goes in steps of SYS_RW_MAX at most (spoor_rw_user; 128 KiB since CF-3 A;
+// steps above SYS_RW_STACK take a transient heap bounce, struct sys_stage; smaller
+// ones stay on the 4 KiB stack scratch).
 //
 // Rights gate: SYS_READ requires RIGHT_READ on the handle; SYS_WRITE
 // requires RIGHT_WRITE.
@@ -1653,36 +1653,36 @@ static void sys_stage_drop(struct Proc *p, struct sys_stage *st) {
 }
 
 // The caller's side of a staged transfer: the buffer at `va`, or, with iovcnt set,
-// the vector whose array is there, from `skip` bytes into its entries on.
+// the entries of the vector whose array is there; from `skip` bytes into it on.
 struct sys_user {
     u64 va;
     u64 skip;
     u32 iovcnt;
 };
 
-// Move `len` bytes between the stage and the caller's memory. False on a fault. A
-// vector was judged before the call, but a peer thread may have rewritten it since,
-// so each entry is read once here and what it says is checked again. One that no
-// longer has room for `len` bytes is a fault too: what a gather leaves of the stage
-// is the heap's old content.
-static bool sys_user_move(const struct sys_user *u, u8 *stage, u64 len, bool in) {
+// Move `len` bytes between the stage and the caller's memory, and say how many went:
+// fewer after a fault, by whole entries. A vector was judged before the call, but a
+// peer thread may have rewritten it since, so each entry is read once here and what it
+// says is checked again. One that no longer has room for `len` bytes is a fault too:
+// what a gather leaves of the stage is the heap's old content.
+static u64 sys_user_move(const struct sys_user *u, u8 *stage, u64 len, bool in) {
     if (u->iovcnt == 0)
-        return (in ? uaccess_copy_in(stage, u->va, len)
-                   : uaccess_copy_out(u->va, stage, len)) == 0;
+        return (in ? uaccess_copy_in(stage, u->va + u->skip, len)
+                   : uaccess_copy_out(u->va + u->skip, stage, len)) == 0 ? len : 0;
     u64 skip = u->skip, done = 0;
     for (u32 i = 0; i < u->iovcnt && done < len; i++) {
         struct viv_linux_iovec e;
-        if (uaccess_copy_in(&e, u->va + (u64)i * sizeof(e), sizeof(e)) != 0) return false;
+        if (uaccess_copy_in(&e, u->va + (u64)i * sizeof(e), sizeof(e)) != 0) break;
         if (skip >= e.len) { skip -= e.len; continue; }
         u64 at = e.base + skip, n = e.len - skip;
         if (n > len - done) n = len - done;
-        if (!sys_validate_user_buf(at, n))           return false;
+        if (!sys_validate_user_buf(at, n))           break;
         if ((in ? uaccess_copy_in(stage + done, at, n)
-                : uaccess_copy_out(at, stage + done, n)) != 0) return false;
+                : uaccess_copy_out(at, stage + done, n)) != 0) break;
         done += n;
         skip  = 0;
     }
-    return done == len;
+    return done;
 }
 
 // Helper: look up an open KOBJ_SPOOR handle, validate rights. Returns a
@@ -1909,10 +1909,9 @@ static s64 sys_write_weft_fastpath(struct Proc *p, hidx_t h, u64 buf_va,
     return r;
 }
 
-// The byte-copy tail of a user write: stage the user bytes in kernel memory and
-// write them to `c`, which the caller holds, at its cursor or at `off`: one write,
-// however many pieces they are in. `len` is already capped at SYS_RW_MAX, and the
-// caller judged the range or the vector.
+// One step of a user write: stage the user bytes in kernel memory and write them to
+// `c`, which the caller holds, at its cursor or at `off`: one write, however many
+// pieces they are in. The caller judged the range or the vector.
 //
 // With no room for a stage the transfer goes on with what the frame holds, as a
 // file's may end early. A conversation's may not (QTPOLL): its bytes can be one
@@ -1931,15 +1930,15 @@ static s64 spoor_write_staged(struct Proc *p, struct Spoor *c, const struct sys_
     // #100 (ER-3): a copy-in fault is EFAULT. This is the arm that actually
     // fires on a genuinely unmapped page -- the caller's sys_validate_user_buf is
     // only a range check.
-    s64 wr = sys_user_move(u, scratch, len, /*in=*/true)
+    s64 wr = sys_user_move(u, scratch, len, /*in=*/true) == len
                  ? spoor_write_on(c, scratch, len, positioned, off) : -T_E_FAULT;
     sys_stage_drop(p, &st);
     return wr;
 }
 
 // The read twin: read into kernel memory and copy out. A fault on the way out is
-// EFAULT; at the cursor the bytes read are then LOST, at `off` the caller can ask
-// for them again.
+// EFAULT. A file has its bytes still: the cursor goes back over those the caller did
+// not get, and the ones it did are the answer. Any other's are LOST.
 static s64 spoor_read_staged(struct Proc *p, struct Spoor *c, const struct sys_user *u,
                              u64 len, bool positioned, s64 off) {
     u8 frame[SYS_RW_STACK];
@@ -1951,10 +1950,60 @@ static s64 spoor_read_staged(struct Proc *p, struct Spoor *c, const struct sys_u
         len     = SYS_RW_STACK;
     }
     s64 got = spoor_read_on(c, scratch, len, positioned, off);
-    if (got > 0 && !sys_user_move(u, scratch, (u64)got, /*in=*/false))
-        got = -T_E_FAULT;   // #100 (ER-3): see the copy-in twin
+    if (got > 0) {
+        s64  moved = (s64)sys_user_move(u, scratch, (u64)got, /*in=*/false);
+        bool keeps = c->dev->seekable && !(c->qid.type & QTPOLL);
+        if (moved < got && keeps && !positioned)
+            __atomic_sub_fetch(&c->offset, got - moved, __ATOMIC_RELEASE);
+        if (moved < got)                                  // #100 (ER-3): as the copy-in twin
+            got = (keeps && moved > 0) ? moved : -T_E_FAULT;
+    }
     sys_stage_drop(p, &st);
     return got;
+}
+
+// The most a step moves to or from a conversation: its largest datagram behind its
+// header, and a byte more, for a longer one is the server's to refuse. A stream's
+// frame carries no more either.
+#define SYS_RW_CONV  ((u64)P9_DATA_ADDR_LEN + P9_DATAGRAM_MAX + 1u)
+
+// The most one call moves, Linux's MAX_RW_COUNT.
+#define SYS_RW_CALL  0x7ffff000ull
+
+// One call's transfer on a Spoor the caller holds, in steps each staged by itself.
+//
+// A write goes on until everything is taken, as write(2) has it: a Dev that took some
+// is asked again, and waits, or says why it takes no more. A read goes on only where
+// the bytes are stored, for such a file is short of what it was asked for at a page's or
+// a message's end too, and never makes the caller wait. Every other read is one
+// question: the next one could sleep with bytes in hand. Bytes that moved win over
+// what stopped the rest, POSIX's rule: they cannot be undone.
+static s64 spoor_rw_user(struct Proc *p, struct Spoor *c, struct sys_user u, u64 total,
+                         bool write, bool positioned, s64 off) {
+    const bool conv = (c->qid.type & QTPOLL) != 0;
+    const u64  most = conv ? SYS_RW_CONV : SYS_RW_MAX;
+    const bool on   = write || (c->dev && c->dev->stored && c->dev->stored(c));
+    u64 done = 0;
+    s64 n;
+    if (total > SYS_RW_CALL) total = SYS_RW_CALL;
+    do {
+        u64 step = (total - done < most) ? total - done : most;
+        n = write ? spoor_write_staged(p, c, &u, step, positioned, off)
+                  : spoor_read_staged(p, c, &u, step, positioned, off);
+        if (n <= 0) break;
+        done   += (u64)n;
+        u.skip += (u64)n;
+        if (conv) {
+            // What stops the rest is not this caller's to hear (9p_wire.h).
+            if (!positioned || (u64)off < P9_DATA_ASK) off = 0;
+            off       |= (s64)(P9_DATA_ASK | P9_DATA_REST);
+            positioned = true;
+        } else if (positioned) {
+            off += n;
+        }
+        // Nothing here has to sleep, so a caller that is to die is asked for.
+    } while (on && done < total && !thread_die_pending(current_thread()));
+    return done > 0 ? (s64)done : n;
 }
 
 // Both through handle `h`: the lookup's three rejects are EBADF, and #844's
@@ -1965,8 +2014,7 @@ s64 sys_write_staged(struct Proc *p, hidx_t h, u64 buf_va, u64 len, bool positio
     if (positioned && off < 0)                       return -T_E_INVAL;
     struct Spoor *c = sys_lookup_rw_handle(p, h, RIGHT_WRITE);
     if (!c)                                          return -T_E_BADF;
-    const struct sys_user u = { .va = buf_va };
-    s64 wr = spoor_write_staged(p, c, &u, len, positioned, off);
+    s64 wr = spoor_rw_user(p, c, (struct sys_user){ .va = buf_va }, len, true, positioned, off);
     spoor_clunk(c);
     return wr;
 }
@@ -1977,8 +2025,7 @@ s64 sys_read_staged(struct Proc *p, hidx_t h, u64 buf_va, u64 len, bool position
     if (positioned && off < 0)                       return -T_E_INVAL;
     struct Spoor *c = sys_lookup_rw_handle(p, h, RIGHT_READ);
     if (!c)                                          return -T_E_BADF;
-    const struct sys_user u = { .va = buf_va };
-    s64 got = spoor_read_staged(p, c, &u, len, positioned, off);
+    s64 got = spoor_rw_user(p, c, (struct sys_user){ .va = buf_va }, len, false, positioned, off);
     spoor_clunk(c);
     return got;
 }
@@ -1999,8 +2046,6 @@ static s64 sys_write_handler(u64 hraw, u64 buf_va, u64 len) {
         s64 wr = sys_write_weft_fastpath(p, sys_hidx_arg(hraw), buf_va, len, &weft_handled);
         if (weft_handled) return wr;
     }
-
-    if (len > SYS_RW_MAX) len = SYS_RW_MAX;
 
     if (len == 0) {
         // Validate the handle even for zero-length writes (POSIX
@@ -2068,8 +2113,6 @@ static s64 sys_read_handler(u64 hraw, u64 buf_va, u64 len) {
         if (weft_handled) return rd;
     }
 
-    if (len > SYS_RW_MAX) len = SYS_RW_MAX;
-
     if (len == 0) {
         struct Spoor *c0 = sys_lookup_rw_handle(p, sys_hidx_arg(hraw), RIGHT_READ);
         if (!c0)                              return -T_E_BADF;   // #844: validate + release
@@ -2088,8 +2131,7 @@ static s64 sys_read_handler(u64 hraw, u64 buf_va, u64 len) {
 // =============================================================================
 //
 // Thin twins of sys_read_handler / sys_write_handler: the same user-buffer
-// validation + SYS_RW_MAX clamp + per-byte uaccess staging, routed to the
-// positioned inners. Deliberately NO weft fast-path -- a weft flow is a
+// validation and staged steps, routed to the positioned inners. Deliberately NO weft fast-path -- a weft flow is a
 // stream, so positioned I/O on it has no meaning; the byte path's
 // dev->seekable gate rejects nothing there (dev9p is seekable) but netd's
 // data files are the only weft-bound fids and no consumer preads them, while
@@ -2103,8 +2145,6 @@ static s64 sys_pread_in(struct Proc *p, u64 hraw, u64 buf_va, u64 len,
     // A range check only (the copy below catches an unmapped page), but a bad
     // buffer is EFAULT here exactly as in SYS_READ (#100).
     if (!sys_validate_user_buf(buf_va, len))         return -T_E_FAULT;
-    if (len > SYS_RW_MAX) len = SYS_RW_MAX;
-
     return sys_read_staged(p, sys_hidx_arg(hraw), buf_va, len, /*positioned=*/true, (s64)off_raw);
 }
 
@@ -2113,8 +2153,6 @@ static s64 sys_pwrite_in(struct Proc *p, u64 hraw, u64 buf_va, u64 len,
     // A range check only (the copy below catches an unmapped page), but a bad
     // buffer is EFAULT here exactly as in SYS_WRITE (#100).
     if (!sys_validate_user_buf(buf_va, len))         return -T_E_FAULT;
-    if (len > SYS_RW_MAX) len = SYS_RW_MAX;
-
     return sys_write_staged(p, sys_hidx_arg(hraw), buf_va, len, /*positioned=*/true, (s64)off_raw);
 }
 
@@ -14355,20 +14393,35 @@ static s64 viv_sock_recvfrom(struct Proc *p, u64 fd_raw, u64 buf_va, u64 len,
 static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
     struct viv_socktab *tab = __atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE);
     struct viv_sock     e;
-    { s64 lr = viv_sock_row(p, tab, fd_raw, &e); if (lr < 0) return lr; }
-    { s64 fr = viv_sock_finish_connect(p, tab, fd_raw, &e); if (fr < 0) return fr; }
-
-    s32 derr = 0;
-    if (!vivarium_recvmsg_decide(e.state, flags, e.remote_port != 0, &derr))
-        return -(s64)derr;
+    struct Spoor *ctl = NULL, *dsp = NULL;
+    struct sys_stage st = { .heap = NULL, .budget = 0 };
+    s64 rc;
+    // An unconnected socket's `data` is opened by its number below, and the number is
+    // this socket's only while a file of it is open: its ctl, held to the end as the
+    // send holds it. A peer thread's connect may win the socket first; it is read as
+    // what it is then.
+    for (;;) {
+        rc = viv_sock_row(p, tab, fd_raw, &e);
+        if (rc < 0) return rc;
+        rc = viv_sock_finish_connect(p, tab, fd_raw, &e);
+        if (rc < 0) return rc;
+        s32 derr = 0;
+        if (!vivarium_recvmsg_decide(e.state, flags, e.remote_port != 0, &derr))
+            return -(s64)derr;
+        if (e.state == (u8)VIV_SOCK_CONNECTED) break;
+        bool connected;
+        ctl = viv_sock_pin_ctl(p, tab, fd_raw, &e, RIGHT_READ, &connected, &rc);
+        if (ctl) break;
+        if (!connected) return rc;
+    }
 
     // Copy the whole msghdr in (validated). No uaccess_load_u64 exists, and one
     // staged copy is easier to reason about than seven field loads; the fault
     // fixup makes a read of memory a peer thread unmapped a clean -EFAULT.
-    if (!sys_validate_user_buf(msg_va, sizeof(struct viv_linux_msghdr)))
-        return -(s64)T_E_FAULT;
     struct viv_linux_msghdr mh;
-    if (uaccess_copy_in(&mh, msg_va, sizeof(mh)) != 0) return -(s64)T_E_FAULT;
+    rc = -(s64)T_E_FAULT;
+    if (!sys_validate_user_buf(msg_va, sizeof(mh)) ||
+        uaccess_copy_in(&mh, msg_va, sizeof(mh)) != 0) goto out;
 
     // The socktab fields this path reads (e.state, e.remote_*) came from ONE
     // snapshot under the lock (viv_socktab_get above) -- N-3's socktab lock -- so
@@ -14383,13 +14436,13 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
     // without eating a datagram (which the netd read below cannot un-consume).
     if (mh.msg_name != 0 && mh.msg_namelen > 0) {
         u32 want = (mh.msg_namelen < 16u) ? mh.msg_namelen : 16u;
-        if (!sys_validate_user_buf(mh.msg_name, want)) return -(s64)T_E_FAULT;
+        if (!sys_validate_user_buf(mh.msg_name, want)) goto out;
     }
 
     struct sys_user u = { .va = mh.msg_iov };
     u64 total;
-    s64 rc = viv_iov_check(mh.msg_iov, mh.msg_iovlen, &u.iovcnt, &total);
-    if (rc < 0) return rc;
+    rc = viv_iov_check(mh.msg_iov, mh.msg_iovlen, &u.iovcnt, &total);
+    if (rc < 0) goto out;
 
     // What is read: as much as there is room for, and of a datagram one byte more,
     // which comes when it is longer than that. A datagram is taken even with no
@@ -14398,16 +14451,22 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
     const bool dgram = e.proto == (u8)VIV_NET_UDP;
     const bool heard = e.state != (u8)VIV_SOCK_CONNECTED;
     const u32  hdr   = heard ? P9_DATA_ADDR_LEN : 0;
-    const u64  most  = dgram ? (u64)P9_DATAGRAM_MAX : (u64)SYS_RW_MAX;
+    const u64  most  = dgram ? (u64)P9_DATAGRAM_MAX : SYS_RW_CONV;
     const u64  room  = (total < most) ? total : most;
-    const u64  ask   = hdr + room + (dgram ? 1u : 0u);
+    u64        ask   = hdr + room + (dgram ? 1u : 0u);
 
-    // One netd read is one datagram, so it is staged whole or not at all.
-    struct sys_stage st;
-    struct Spoor *dsp = NULL;
+    // One netd read is one datagram, so it is staged whole or not at all. Of a stream
+    // a page will do.
     u8 *msg = sys_stage_take(p, &st, NULL, ask);
+    if (!msg && !dgram && ask > PAGE_SIZE) {
+        ask = PAGE_SIZE;
+        msg = sys_stage_take(p, &st, NULL, ask);
+    }
     s64 got = 0;
-    if (!msg)                                        return -(s64)T_E_NOMEM;
+    if (!msg) {
+        rc = -(s64)T_E_NOMEM;
+        goto out;
+    }
     // An unconnected socket's fd is still `ctl`: a private data Spoor for this read.
     if (heard)
         rc = viv_sock_resolve(p, (enum viv_net_proto)e.proto, e.n, "data", &dsp);
@@ -14441,7 +14500,7 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
     }
 
     rc = -(s64)T_E_FAULT;
-    if (!sys_user_move(&u, msg + hdr, (u64)got, /*in=*/false)) goto out;
+    if (sys_user_move(&u, msg + hdr, (u64)got, /*in=*/false) != (u64)got) goto out;
 
     // The value-result fields, on every success, as Linux writes them: the length
     // of the name is its own, however much of it the buffer took, and is written
@@ -14469,6 +14528,7 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
 out:
     spoor_clunk(dsp);
     sys_stage_drop(p, &st);
+    spoor_clunk(ctl);
     return rc;
 }
 
@@ -15277,16 +15337,11 @@ static s64 viv_wait4(u64 pid_u, u64 wstatus_va, u64 options, u64 rusage_va) {
     return (s64)reaped;
 }
 
-// writev (#150) and readv (65), one call each way over the staged transfer the
-// plain write and read end in. What the entries hold together is ONE write, and
-// what they have room for ONE read: a datagram goes out whole, a short vector on a
-// pipe is as atomic as a write of its bytes, and a pipe that holds just the first
-// entry's bytes answers with those instead of waiting for the second's.
-//
-// Past SYS_RW_MAX the call goes on in steps of it, each only after a full one. So a
-// read never waits once it has something: nothing that can make it wait hands over
-// that much at once (a pipe holds 4 KiB, netd's read 32). Bytes that moved win over
-// what stops the rest, POSIX's rule: they cannot be undone.
+// writev (#150) and readv (65), one call each way over the transfer the plain write
+// and read are (spoor_rw_user). What the entries hold together is ONE write, and what
+// they have room for ONE read: a datagram goes out whole, a short vector on a pipe is
+// as atomic as a write of its bytes, and a pipe that holds just the first entry's
+// bytes answers with those instead of waiting for the second's.
 //
 // The file is looked up once, before the vector as on Linux, and held: a peer
 // thread that closes the number and opens another file on it meets no later step.
@@ -15298,19 +15353,10 @@ static s64 viv_vector_io(struct Proc *p, u64 fd, u64 iov_va, u64 iovcnt_raw, boo
     // #81: an O_PATH handle does no byte I/O, also none of no bytes.
     s64 rc = (c->flag & CWALKONLY) ? -(s64)T_E_BADF
                                    : viv_iov_check(iov_va, iovcnt_raw, &u.iovcnt, &total);
-    while (rc == 0 && u.skip < total) {
-        u64 step = total - u.skip;
-        if (step > SYS_RW_MAX) step = SYS_RW_MAX;
-        s64 n = write ? spoor_write_staged(p, c, &u, step, /*positioned=*/false, 0)
-                      : spoor_read_staged(p, c, &u, step, /*positioned=*/false, 0);
-        if (n < 0) { rc = n; break; }
-        u.skip += (u64)n;
-        // The entries may all name the same memory, so their sum bounds nothing:
-        // a caller that is to die does so between two steps.
-        if ((u64)n < step || thread_die_pending(current_thread())) break;
-    }
+    if (rc == 0 && total > 0)
+        rc = spoor_rw_user(p, c, u, total, write, /*positioned=*/false, 0);
     spoor_clunk(c);
-    return u.skip > 0 ? (s64)u.skip : rc;
+    return rc;
 }
 
 // C2-k1b: emit one "+name "/"-name " token of the consctl grammar. Returns the

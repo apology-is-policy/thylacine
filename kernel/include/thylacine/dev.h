@@ -113,6 +113,13 @@ struct Dev {
     // flag decouples "can fstat" from "can seek".
     bool         seekable;
 
+    // Optional: whether `c` is a file whose bytes are stored. A read of one never makes
+    // the caller wait and ends short at a page's or a message's end as well as at the
+    // file's, so a read of the user's goes on until it has all it asked for or gets
+    // nothing. Without the hook, or with a no, it is one question: the next could sleep
+    // with bytes in hand.
+    bool  (*stored)(struct Spoor *c);
+
     // May this Dev's files back EXECUTABLE pages -- exec resolution, or a
     // file-backed PROT_EXEC mapping? An ALLOWLIST: devramfs + dev9p (the two
     // Devs that serve real file content) set it true; every other Dev leaves the

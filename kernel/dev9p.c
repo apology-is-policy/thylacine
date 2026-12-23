@@ -165,6 +165,14 @@ static bool dev9p_content_versioned(struct Spoor *c) {
            __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED);
 }
 
+// Dev.stored: a plain file of a server that versions content (Stratum). One that streams
+// (netd, ptyfs) may hold a read for as long as it likes.
+static bool dev9p_stored(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    return p && p->client && c->qid.type == 0 &&
+           __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED);
+}
+
 // Only the image cache holds the open now (ARCH 21.12 part 7), so every fid it
 // holds is the kernel's: its own, those a lock or a Loom registration bound,
 // and, once nothing else holds the run's base, the base's. Neither co_ fid can
@@ -4452,6 +4460,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .stat     = dev9p_stat,
     .stat_native = dev9p_stat_native,
     .seekable = true,   // file content: read/write honor the byte offset (RW-4 R2-F2)
+    .stored   = dev9p_stored,
 
     .open     = dev9p_open,
     .create   = dev9p_create,

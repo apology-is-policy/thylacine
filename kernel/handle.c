@@ -484,15 +484,17 @@ struct lock_walk {
     int               again;    // the lowest one below `at` to look at again
 };
 
-// Under t->lock: an open that a number names already gets one more, `slot`, by a
-// dup or a move. A walk past `slot` that has not come to the old number would miss
-// the open if that number is given up before it gets there, so it goes back.
-static void lock_walks_note_locked(struct HandleTable *t, int slot,
+// Under t->lock: the open that `old` names gets one more number, `slot`, by a dup or
+// a move. A walk that has still to come to `old` but not to `slot` would miss the open
+// if `old` is given up before it gets there, so it goes back. An open whose old number
+// it has passed was looked at there.
+static void lock_walks_note_locked(struct HandleTable *t, int old, int slot,
                                    enum kobj_kind kind, void *obj) {
     if (kind != KOBJ_SPOOR) return;
     struct Spoor *c = (struct Spoor *)obj;
     for (struct lock_walk *w = t->walks; w; w = w->next) {
-        if (slot < w->at && slot < w->again && c && c->dev == w->owner->dev &&
+        int due = w->at < w->again ? w->at : w->again;      // from here on it has to look
+        if (slot < due && old >= due && c && c->dev == w->owner->dev &&
             c->dev->lock_same_file(w->owner, c))
             w->again = slot;
     }
@@ -1390,7 +1392,7 @@ static int handle_dup_common(struct Proc *p, hidx_t h, rights_t new_rights,
     } else {
         child = handle_install_locked(t, kind, new_rights, obj, min_idx, cloexec);
     }
-    if (child >= 0) lock_walks_note_locked(t, child, kind, obj);
+    if (child >= 0) lock_walks_note_locked(t, (int)h, child, kind, obj);
     spin_unlock(&t->lock);
 
     if (child < 0) {
@@ -1507,7 +1509,7 @@ static int handle_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloe
         __atomic_fetch_add(&g_handle_allocated, 1, __ATOMIC_RELAXED);
     }
     if (had) __atomic_fetch_add(&g_handle_freed, 1, __ATOMIC_RELAXED);
-    lock_walks_note_locked(t, new_h, kind, obj);
+    lock_walks_note_locked(t, old, new_h, kind, obj);
     spin_unlock(&t->lock);
 
     // May sleep (spoor_clunk's Dev close hook) -- outside the lock, and AFTER

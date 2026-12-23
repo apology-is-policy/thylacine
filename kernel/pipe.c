@@ -546,13 +546,16 @@ static long devpipe_write(struct Spoor *c, const void *buf, long n, s64 off) {
         return -T_E_AGAIN;                                  // whole frame won't fit
     }
 
-    // Blocking write. Loop:
+    // Blocking write. Loop until all of it is in the ring, as write(2) has it and
+    // Plan 9's pipe does:
     //   - take lock; if readEof -> drop lock + return -T_E_PIPE.
-    //   - if space -> append + drop lock + wake every waiter + return.
+    //   - if space -> append + drop lock + wake every waiter.
     //   - else -> register on poll_list in the same hold + sleep; re-sample.
+    // Bytes the ring took win over what stops the rest: `done` is the answer then.
     //
     // Discipline matches devpipe_read's read side; specs/pipe.tla
     // NoStuckWriter (multi-waiter form) is the invariant.
+    long done = 0;
     for (;;) {
         spin_lock(&r->lock);
         // A hung-up write end refuses like a closed read end: EOF is final, so
@@ -584,13 +587,13 @@ static long devpipe_write(struct Spoor *c, const void *buf, long n, s64 off) {
                     notes_post_pipe(t->proc);
                 }
             }
-            return -T_E_PIPE;
+            return done > 0 ? done : -T_E_PIPE;
         }
         // POSIX pipe(7): a write of n <= PIPE_BUF is ATOMIC -- it must not tear
         // across a full boundary, so it proceeds only when the WHOLE n fits and
-        // otherwise blocks (holotype F4). A write of n > PIPE_BUF may fill what
-        // space there is and return short (POSIX permits the split; the caller
-        // loops). Before the multi-waiter fix a second blocking writer on one
+        // otherwise blocks (holotype F4). A write of n > PIPE_BUF goes in as the
+        // readers make room, and others' writes may come between its parts (POSIX
+        // permits that). Before the multi-waiter fix a second blocking writer on one
         // pipe crashed the kernel, so a torn <= PIPE_BUF write was unreachable
         // from EL0; now two writers sharing a pipe (make -j | tee) make it
         // observable, and a partial <= PIPE_BUF write would let the peer's line
@@ -600,14 +603,13 @@ static long devpipe_write(struct Spoor *c, const void *buf, long n, s64 off) {
         bool   fits  = (n <= (long)PIPE_BUF_SIZE) ? (avail >= (size_t)n)
                                                   : (avail > 0);
         if (fits) {
-            long put = ring_write(r, (const u8 *)buf, n);
+            done += ring_write(r, (const u8 *)buf + done, n - done);
             spin_unlock(&r->lock);
-            if (put > 0) {
-                // A non-empty ring has just become readable: wake every hook
-                // -- a reader blocked on empty, a poller on the read end.
-                poll_wake_deferred(&r->poll_owed);
-            }
-            return put;
+            // A non-empty ring has just become readable: wake every hook
+            // -- a reader blocked on empty, a poller on the read end.
+            poll_wake_deferred(&r->poll_owed);
+            if (done == n) return done;
+            continue;
         }
         // O_NONBLOCK (CNONBLOCK): the write would block -- the ring is full, or
         // it holds n > PIPE_BUF but is partially full (n > PIPE_BUF took the
@@ -621,16 +623,15 @@ static long devpipe_write(struct Spoor *c, const void *buf, long n, s64 off) {
         // `flag` is an atomic read (RMW'd from other lock domains -- see spoor.h).
         if (spoor_flag_get(c) & CNONBLOCK) {
             spin_unlock(&r->lock);
-            return -T_E_AGAIN;
+            return done > 0 ? done : -T_E_AGAIN;
         }
         // #811 (ARCH section 8.8.1): death-interrupted -> Proc group-
         // terminating; return so the Thread unwinds to its EL0-return
-        // die-check. A caught note returns EINTR having written nothing: a
-        // write blocks only before it moves a byte. Registered under the lock
-        // we still hold.
+        // die-check. A caught note returns EINTR only if nothing was written.
+        // Registered under the lock we still hold.
         int rc = pipe_block_locked(r);
-        if (rc == SLEEP_INTR)     return -1;
-        if (rc == SLEEP_NOTEINTR) return -T_E_INTR;
+        if (rc == SLEEP_INTR)     return done > 0 ? done : -1;
+        if (rc == SLEEP_NOTEINTR) return done > 0 ? done : -T_E_INTR;
     }
 }
 
