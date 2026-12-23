@@ -1656,6 +1656,7 @@ void test_loom_held_ops_are_the_rings(void) {
     }
     bool empty = loom_idle_for_test(l);
     u64  lost  = h->overflow;
+    bool all   = seen == tail;
     // And the ring goes on.
     PUT(1, 0);
     u32 again = (u32)loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
@@ -1668,7 +1669,7 @@ void test_loom_held_ops_are_the_rings(void) {
     TEST_ASSERT(ours, "in the ring's own pages");
     TEST_ASSERT(took[4] == 0 && head == 4 * SQ - 1, "with none free the SQE stays in the ring");
     TEST_ASSERT((s64)spent < 8, "holding 512 ops took no memory");
-    TEST_ASSERT(seen == tail && wrong == 0 && lost == 0, "all of them ran, in order, none lost");
+    TEST_ASSERT(all && wrong == 0 && lost == 0, "all of them ran, in order, none lost");
     TEST_ASSERT(empty && again == 1, "nothing is held any more, and every entry and op is free");
 }
 
