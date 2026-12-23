@@ -156,6 +156,12 @@ struct p9_transport_ops {
     // or take a lock.
     u64 (*deadline)(void *ctx);
 
+    // Whether the server is held up in a write because its answers fill the
+    // backend and nobody reads them. NULL-permitted: the backend cannot say.
+    // Called under the session registry's lock, so it must not sleep or take
+    // a lock.
+    bool (*server_starved)(void *ctx);
+
     // Opaque pointer the backend uses for its state (e.g., a pointer
     // to a `struct p9_loopback`).
     void *ctx;
@@ -244,6 +250,9 @@ bool p9_transport_recv_ready(struct p9_transport *t, struct poll_waiter *pw);
 // CLOSED transport is ready: its next send fails at once.
 bool p9_transport_send_ready(struct p9_transport *t, size_t need,
                              struct poll_waiter *pw);
+
+// The backend's server_starved, false when it has none.
+bool p9_transport_server_starved(const struct p9_transport *t);
 
 // The backend's hangup, unless the transport is CLOSED: a closed backend has
 // already let go of what it would hang up. p9_client_close closes under the

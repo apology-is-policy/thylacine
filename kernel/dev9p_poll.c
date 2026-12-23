@@ -64,6 +64,7 @@
 #include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
+#include <thylacine/srvconn.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
@@ -167,6 +168,8 @@ static void dpl_unlock(void) {
     poll_defer_exit();
 }
 
+static void dev9p_poll_kick(void);
+
 void dev9p_poll_init(void) {
     if (g_dev9p_poll_inited) return;
     spin_lock_init(&g_dev9p_poll_lock);
@@ -175,6 +178,7 @@ void dev9p_poll_init(void) {
     g_dev9p_poll_op_count = 0;
     g_dev9p_poll_snaps = NULL;
     g_dev9p_poll_snap_live = 0;
+    srvconn_set_starved_bell(dev9p_poll_kick);
     g_dev9p_poll_inited = true;
 }
 
@@ -496,9 +500,20 @@ static void dev9p_poll_collect_one(struct p9_client *client, struct p9_attached 
     *head = client;
 }
 
+// The same for a session whose server waits for a reader; `a` comes with a
+// reference. Under the registry's lock, where no last reference may go: this
+// one never is, the entry holds its own by now.
+static void dev9p_poll_collect_starved(struct p9_client *client, struct p9_attached *a,
+                                       void *head) {
+    dev9p_poll_collect_one(client, a, (struct p9_client **)head);
+    if (client->poll_pin) p9_attached_unref(a);
+    else                  client->poll_pin = a;
+}
+
 // Collect EVERY distinct client with a read out -- a non-terminal arm or a live
 // snapshot -- whose replies the kthread must read (F1; no cap, so no client
-// starves). *arm_out says whether a non-terminal arm is linked, which bounds the
+// starves), and every one whose server waits for a reader because nobody else
+// is there (docs/SRV-DRAIN-DESIGN.md). *arm_out says whether a non-terminal arm is linked, which bounds the
 // park for the stranded-arm GC. Takes g_dev9p_poll_lock.
 static struct p9_client *dev9p_poll_collect_clients(bool *arm_out) {
     struct p9_client *head = NULL;
@@ -514,6 +529,8 @@ static struct p9_client *dev9p_poll_collect_clients(bool *arm_out) {
         dev9p_poll_collect_one(sn->client, sn->attached_owner, &head);
     }
     dpl_unlock();
+    if (srvconn_any_starved())
+        p9_attached_each_starved(dev9p_poll_collect_starved, &head);
     *arm_out = arm;
     return head;
 }
@@ -554,8 +571,8 @@ static void dev9p_poll_service_once(void) {
     struct dev9p_poll_op *reap = NULL;       // terminal -> walk poll_list + free
     struct dev9p_poll_op *abandon = NULL;    // stranded -> Tflush + free
     int gc_mode = __atomic_load_n(&g_dev9p_poll_test_gc, __ATOMIC_ACQUIRE);
-    // A kick from here on (an arm or snapshot sent, an arm answered) ends the
-    // park below.
+    // A kick from here on (an arm or snapshot sent, an arm answered, a server
+    // starved or let go) ends the park below.
     u32 gen0 = __atomic_load_n(&g_dev9p_poll_gen, __ATOMIC_ACQUIRE);
 
     // Phase 1 (under g_lock): collect terminal + stranded arms. The empty-check is
@@ -623,7 +640,7 @@ static void dev9p_poll_service_once(void) {
         abandon = next;
     }
 
-    // Phase 3: read for EVERY distinct client with a read out, over a ready
+    // Phase 3: read for EVERY distinct client that needs it, over a ready
     // stream only; with nothing to read, hook every one and park. Each session
     // ref keeps its client alive across its pump and its hook.
     bool arm_out;

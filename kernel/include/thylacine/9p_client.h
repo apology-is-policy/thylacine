@@ -572,6 +572,10 @@ struct p9_client_ctl {
 // c->lock already held.
 void p9_client_ctl_snapshot(struct p9_client *c, struct p9_client_ctl *out);
 
+// Whether the session's server waits for somebody to read its answers
+// (p9_transport_ops.server_starved). No lock.
+bool p9_client_server_starved(const struct p9_client *c);
+
 // =============================================================================
 // Handshake.
 // =============================================================================

@@ -27,7 +27,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 ## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -818,6 +818,11 @@ test clients carry the counters unlisted.
 Since 2026-10-06 a listed session's counters and tags read as numbers only to
 the principals at its two ends, the system principal and a hostowner
 ([[sub-kernel-devctl]], [[dec-2026-10-06-9p-sessions-ends]]).
+
+`p9_client_server_starved` says whether the session's server waits for somebody
+to read its answers (the transport's `server_starved`, no lock). The elected
+reader exists only while a caller waits; a server held up while nobody does gets
+the poll pump thread ([[sub-kernel-ninep-dev9p-poll]], docs/SRV-DRAIN-DESIGN.md).
 
 ## Data structures
 

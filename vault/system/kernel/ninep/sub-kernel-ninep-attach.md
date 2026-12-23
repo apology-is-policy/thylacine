@@ -299,6 +299,12 @@ the list is itself the liveness proof: a session the walker can reach has not
 begun tearing down, and a session that has begun tearing down is already
 unreachable. No reference is taken and none is needed.
 
+`p9_attached_each_starved` walks the same list for the poll pump thread, which
+keeps what it finds beyond the walk: it takes a reference with
+`attached_tryref`, so a session whose count has reached 0 and which waits for
+this lock to unlink itself is passed over. Its teardown hangs the connection up,
+and that ends the server's wait.
+
 Reverse either half and it breaks. A walker that dropped the lock mid-walk could
 resume into a freed entry; an unlink placed after any teardown step would leave a
 window where the walker reaches a half-destroyed session and snapshots it.

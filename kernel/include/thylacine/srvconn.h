@@ -178,6 +178,10 @@ struct srvconn_chan {
                                   // Held across the WHOLE buffer delivery so
                                   // bytes of one call never interleave with
                                   // another producer's (frame atomicity).
+    bool           starved;       // the producer waits for room and nobody has
+                                  // read for a while (srvconn_server_starved).
+                                  // Written by the holder of `writing` alone;
+                                  // read without the lock (atomic).
     struct Rendez  rendez;        // the role-holding consumer waits here
     struct Rendez  wrendez;       // the role-holding producer waits here, for
                                   // ring room (FULL -> has-room). A SEPARATE
@@ -636,7 +640,31 @@ long srvconn_server_send(struct SrvConn *cn, const u8 *buf, long n);
 // after a death-interrupt is safe-by-construction (audit F2): the dying
 // Proc unwinds at its next EL0 return before any write_full retry can
 // re-enter, so the partial count is never re-driven from a live caller.
+//
+// WHO READS (docs/SRV-DRAIN-DESIGN.md). The kernel's 9P client has no reader
+// of its own: a caller that waits for an answer reads for all, so answers that
+// nobody waits for stay in the ring, and a server that answers from one thread
+// would stand here for every client it has. On a conn the kernel's client has
+// taken, a wait longer than SRVCONN_STARVED_GRACE_NS therefore marks the conn
+// starved and rings the bell; the poll pump thread reads for it.
 long srvconn_server_send_blocking(struct SrvConn *cn, const u8 *buf, long n);
+
+// How long a full ring is left to a reader that is at work before the server
+// asks for one.
+#define SRVCONN_STARVED_GRACE_NS 1000000ull
+
+// Whether the server waits for room and has asked for a reader. No lock.
+bool srvconn_server_starved(const struct SrvConn *cn);
+
+// Whether any server does: a reader looks for the conn only then.
+bool srvconn_any_starved(void);
+
+// Whom to tell when a conn becomes starved, or no longer is: `bell` is called
+// after the change, with no lock held. Set once at boot, before any conn is.
+void srvconn_set_starved_bell(void (*bell)(void));
+#ifdef KERNEL_TESTS
+void srvconn_mark_starved_for_test(struct SrvConn *cn, bool starved);
+#endif
 
 // srvconn_server_recv — corvus reads up to `n` bytes from the kernel
 // client (the c2s ring). Non-blocking — corvus polls. Returns:

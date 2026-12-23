@@ -12,7 +12,7 @@ hazards: [haz-single-waiter-rendez, haz-death-path-wake]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-21
+updated: 2026-12-23
 ---
 ## Admission (October 1, D7)
 
@@ -379,7 +379,17 @@ must never return 0 on a live connection):
   kernel client's recv drain wakes it. Closed the go-build snare:bus:
   stratumd's Rread replies filled s2c under a concurrent-fault Tread
   burst, its `write_full` saw 0 → EPIPE → closed the kernel-attached
-  mount mid-build.
+  mount mid-build. **A server that waits for a reader** (2026-12-23,
+  docs/SRV-DRAIN-DESIGN.md, `specs/srv_drain.tla`): the kernel's client
+  has no reader of its own, so answers nobody waits for (a Loom ring that
+  is never entered, threads killed or stopped inside a read) stay in the
+  ring, and a server with one thread stood here for every client it has.
+  On a kernel-attached conn a wait longer than `SRVCONN_STARVED_GRACE_NS`
+  (1 ms) now marks the ring `starved`, adds to the global count and rings
+  the bell that the poll layer registered (`srvconn_set_starved_bell`);
+  [[sub-kernel-ninep-dev9p-poll]]'s thread reads for it. The mark comes
+  down when the delivery ends, however it ends, and the bell rings again.
+  A byte-mode conn never asks: its reader is a program.
 - `srvconn_client_send_blocking` (CF-3 B) — the byte-mode CLIENT write
   (`devsrv_write`'s CSRVCLIENT arm; the per-user stratumd proxy forwards
   whole Tmsg frames upstream with `write_full`). Parks on `c2s.wrendez`;
@@ -479,7 +489,8 @@ post) · `msize`
 `cape` (release/acquire; one-way, set at mint).
 
 `struct srvconn_chan`: `lock`, `cap`, `count`/`head`/`tail`, `eof`,
-`reading`/`writing` (the roles), `rendez` (consumer) + `wrendez`
+`reading`/`writing` (the roles), `starved` (atomic; written by the holder
+of `writing` alone), `rendez` (consumer) + `wrendez`
 (producer — physically separate so reader and writer never share a
 single-waiter slot), `role_waiters`, `buf` (heap, `cap` bytes, owned by
 the SrvConn).
@@ -515,10 +526,11 @@ the conn `state` lock. Rendez/list locks never nest inside a chan lock
 (wakes after release); registers nest by design (register-then-observe).
 No lock is held across any sleep.
 
-Deadlock-freedom of the blocking mesh: a full `s2c` always has a
-guaranteed drainer (the kernel client's elected reader drops `c->lock`
-across every recv; when the client is itself back-pressured on c2s, the
-#349 self-pump drains s2c); a full `c2s` is drained by the server's read
+Deadlock-freedom of the blocking mesh: a full `s2c` always gets a reader
+(the kernel client's elected reader drops `c->lock` across every recv; when
+the client is itself back-pressured on c2s, the #349 self-pump drains s2c;
+when nobody waits for an answer, the starved mark brings the poll pump
+thread); a full `c2s` is drained by the server's read
 loop. The one un-drained composition — BOTH rings full with a peer that
 never reads — is the classic full-duplex application deadlock POSIX
 AF_UNIX shares; teardown / #811 death still unwinds both parked parties.
@@ -588,6 +600,9 @@ What an auditor attacks here (the CLAUDE.md CF-3 B row absorbed):
 - **Teardown atomicity**: the dual-lock EOF latch (a poller observing
   HUP-without-ERR is the bug); the wake set must stay COMPLETE (a missed
   wrendez/role/poll wake strands a parked party forever).
+- **The starved mark**: the change first, the bell after it, both ways. A
+  mark without a bell strands the server; an end without one leaves the pump
+  thread parked with a reference, and the session outlives its last user.
 - **The one-way flags**: `kernel_attached`'s release/acquire pairing vs
   the userspace-close race (the close either sees the flag or the
   syscall has not yet returned the fd); `set_byte_mode` on a published

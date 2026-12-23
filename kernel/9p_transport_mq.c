@@ -188,6 +188,7 @@ struct p9_transport_ops p9_mq_loopback_ops_for(struct p9_mq_loopback *mq) {
     ops.send_ready        = NULL;
     ops.hangup            = NULL;
     ops.deadline          = NULL;
+    ops.server_starved    = NULL;
     ops.ctx               = mq;
     return ops;
 }

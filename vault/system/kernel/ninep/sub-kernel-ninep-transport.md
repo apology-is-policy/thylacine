@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-21
+updated: 2026-12-23
 ---
 ## Purpose
 
@@ -40,6 +40,7 @@ struct p9_transport_ops {
     bool (*send_ready)(void *ctx, size_t need, struct poll_waiter *pw); // NULL-permitted
     void (*hangup)(void *ctx);                              // NULL-permitted
     u64  (*deadline)(void *ctx);                            // NULL-permitted
+    bool (*server_starved)(void *ctx);                      // NULL-permitted
     void *ctx;
 };
 ```
@@ -114,6 +115,12 @@ struct p9_transport_ops {
   `p9_transport_deadline` answers 0 for a NULL op and for a CLOSED transport,
   whose next send fails at once. Only srvconn has one; spoor, loopback and mq
   set NULL, and the designated-initializer tables zero it.
+- `server_starved` (2026-12-23; NULL-permitted): whether the server is held up
+  in a write because nobody reads its answers. Called under the session
+  registry's lock: no sleep and no lock. Only srvconn has one
+  (`srvconn_server_starved`, one atomic read). The four builders fill their
+  table field by field over an uninitialised struct, so a new op must be set in
+  each.
 - Core API: `p9_transport_init/destroy/close` (close idempotent; destroy
   clobbers `P9_TRANSPORT_MAGIC` and does NOT call the backend close),
   `p9_transport_send` (validates `header.size == len` first),
