@@ -318,8 +318,11 @@ on any socket, and asks again without it when the answer says this one is a stre
   changes nothing.
 - `connect ip!port [[ip!]port]` — dial, from the second operand's end if there is one, as
   `bind` would take it. `0.0.0.0` is this machine. After a dial that failed the
-  conversation may dial again; if nobody was told how that dial ended, the next
-  `connect` is told, and dials nothing. Plan 9's `!r`, a port only the machine's owner
+  conversation may dial again, from the same end too; if nobody was told how that dial
+  ended, the next `connect` is told, and dials nothing. So is one after a dial that went
+  through: it succeeds until some request was told, which a write, an open of `data` and a
+  read of no bytes with a mark are. A `connect(2)` that a signal cut short and that is
+  made again therefore succeeds, as on Linux. Plan 9's `!r`, a port only the machine's owner
   may have, is `EINVAL`: there are no such ports.
 - `hangup` — send what is queued, then FIN. On a listener: stop listening, and reset
   the calls nobody took. On a conversation that never dialed: give up the port.
@@ -334,7 +337,7 @@ on any socket, and asks again without it when the answer says this one is a stre
 | the port is bound or listened on, on that address or on every address | `EADDRINUSE` |
 | the address is not one of this machine's | `EADDRNOTAVAIL` |
 | `bind` or `announce` with an operand on a conversation that has a local end; `announce` on one that dialed | `EINVAL` |
-| `connect` on one that is connected, was connected, or listens | `EISCONN` |
+| `connect` on one that is connected and was told so, was connected, or listens | `EISCONN` |
 | `connect` while a dial is under way | `EALREADY` |
 | `connect` from a loopback address to the network | `EINVAL` |
 | no address leased, or no route | `ENETUNREACH` |
@@ -410,7 +413,9 @@ probe of a closed window; its keep-alive is one.
 
 **What one conversation can hold.** 64 writes that wait, 1,024 reads and as many
 readiness requests; one more is `ENOBUFS`. The whole box shares one session with netd,
-so without that bound one stuck connection would use up everybody's.
+so without that bound one stuck connection would use up everybody's. It is a bound for
+mishaps, not for malice: four conversations with every read held still fill the 4,096 the
+box has. netd cannot tell one client from another before its sessions are separate.
 
 **A read of no bytes** with a mark is told the standing error and clears it, and takes
 nothing: `SO_ERROR`. This holds for datagrams too.
@@ -979,8 +984,9 @@ syscall are added, and the 2026-06-18 terms hold:
   `mask | P9_POLL_SNAPSHOT` (bit 16, the first bit above the 16-bit event mask) is
   answered **at once** with the current revents as a u32. The answer may be 0, and
   the read is never deferred. It is the kernel's only way to sample a `QTPOLL`
-  file: the per-Spoor cached bitmap and its consume-on-return are retired. A server
-  answers an offset carrying any other bit above the mask with `Rlerror`, so a
+  file: the per-Spoor cached bitmap and its consume-on-return are retired.
+  `P9_DATA_NOWAIT`, which the kernel sets on every request of a descriptor with
+  `O_NONBLOCK`, makes a snapshot of the request too. A server answers an offset carrying any other bit above the mask with `Rlerror`, so a
   future bit is never silently read as a mask.
 - **The arm is the deferred read, and nothing else.** It is sent only when a poll is
   about to park, for each `QTPOLL` fd whose snapshot said not-ready, after that
@@ -1085,12 +1091,20 @@ and exercised by the `usr/virtio-net-*` probes:
   correctness is smoltcp's responsibility" stands).
 - Where it is wrong for a machine with many conversations, netd builds it
   patched: `usr/ports/smoltcp/patches` over the published crate, which stays as
-  it is in `third_party/rust` (`tools/patch-crates.py`, 2026-12-23). One patch:
-  a hardware address is asked for once a second **for each address** (RFC 1122
-  2.3.2.1), not once a second for the interface. With one clock for all, a
-  half-open call from an address nobody has, or a peer that left the network,
-  kept every other address from being found, the router's too. netd holds 256
-  neighbours, as many as it has conversations.
+  it is in `third_party/rust` (`tools/patch-crates.py`, 2026-12-23). Three patches:
+  - A hardware address is asked for once a second **for each address** (RFC 1122
+    2.3.2.1), not once a second for the interface. With one clock for all, a
+    half-open call from an address nobody has, or a peer that left the network,
+    kept every other address from being found, the router's too. netd holds 256
+    neighbours, as many as it has conversations.
+  - Four packets that ended netd, and `/net` with it, end nothing: a SYN from
+    `0.0.0.0`, a segment out of order where the sequence numbers begin anew, a lease
+    renewed after its end, a lease from a server at `0.0.0.0`. Most are upstream's own
+    fixes. `nothing_that_comes_ends_the_machine` (the host tests) sends what a stranger
+    might; `NETD_FRAMES` and `NETD_SEED` make it longer.
+  - The answer to a FIN is awaited from the moment it is queued, not from the
+    connection's last packet: a half that was shut down after a long quiet became a
+    reset.
 - **Fallback** (ROADMAP §9.5 risk): if smoltcp can't cover a needed surface, a
   Plan 9 IP-stack port is the recorded fallback; the fid state machine (§3.4) is
   stack-agnostic by design (it wraps *a* socket abstraction), so the fallback

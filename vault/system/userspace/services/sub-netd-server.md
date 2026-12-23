@@ -71,7 +71,9 @@ without a call, `ENOBUFS` without a slot. `P9_DATA_ENDS` on a read gives both en
 
 **No address reaches smoltcp that would panic it** (`is_host`): it asserts that an
 interface address and a next hop are unicast, and netd is one process for the box.
-`ipifc` refuses others, and a lease's router that is none is dropped.
+`ipifc` refuses others, a lease of one is no lease (`is_ours`), and a lease's router that is
+none is dropped. What packets could end the stack otherwise is patched in the crate
+(NET-DESIGN 14).
 
 **What a client leaves in netd is bounded per conversation and in all**:
 `MAX_HELD_WRITES_ONE`, `MAX_HELD_ONE` and `MAX_HELD` for held requests,

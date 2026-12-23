@@ -1096,6 +1096,31 @@ fn an_unanswered_end_is_given_up() {
 }
 
 #[test]
+fn an_end_after_a_long_quiet_is_an_end() {
+    for half_closed in [false, true] {
+        let (mut a, mut b) = two();
+        let (ln, _) = listen(&mut b, "*!80");
+        let (an, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+        let (bn, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+        if half_closed {
+            b.verb("tcp", bn, "shutdown write").unwrap();
+            assert_eq!(read_from(&mut a, ad, 9, &mut [&mut b]).unwrap(), b"");
+        }
+        turn(&mut [&mut a, &mut b]);
+        later(&mut a, 1000);
+        later(&mut b, 1000);
+        turn(&mut [&mut a, &mut b]);
+        // The peer's silence counts from the FIN.
+        a.verb("tcp", an, "shutdown write").unwrap();
+        assert_eq!(read_from(&mut b, bd, 9, &mut [&mut a]).unwrap(), b"");
+        let answer = b.write(bd, ASK, b"heard");
+        assert_eq!(answer, if half_closed { Err(p9::E_PIPE) } else { Ok(5) });
+        let rest: &[u8] = if half_closed { b"" } else { b"heard" };
+        assert_eq!(read_from(&mut a, ad, 9, &mut [&mut b]).unwrap(), rest);
+    }
+}
+
+#[test]
 fn what_a_datagram_leaves_behind_is_bounded() {
     let mut m = alone();
     let (n, d) = m.socket("udp").unwrap();
@@ -1217,6 +1242,71 @@ fn a_dial_says_where_it_comes_from() {
     assert_eq!(r, Err(p9::E_INVAL));
     assert_eq!(m.end("tcp", n, "local"), "");
     m.verb("tcp", n, "bind *!5001").unwrap();
+    let (n, _) = m.socket("udp").unwrap();
+    let r = m.verb("udp", n, "connect 192.0.2.1!80 127.0.0.1!5001");
+    assert_eq!(r, Err(p9::E_INVAL));
+    assert_eq!(m.end("udp", n, "local"), "");
+    // One that failed may be repeated as it was, told of the failure first.
+    for (local, port) in [("5002", 5002), ("127.0.0.1!0", 0)] {
+        let (n, d) = m.socket("tcp").unwrap();
+        let dial = format!("connect 127.0.0.1!81 {local}");
+        m.verb("tcp", n, &dial).unwrap();
+        assert_eq!(m.verb("tcp", n, &dial), Err(p9::E_ALREADY));
+        until(&mut [&mut m], |m| m[0].ready(d) & POLLERR != 0);
+        let mine = m.end("tcp", n, "local");
+        assert_eq!(m.verb("tcp", n, &dial), Err(p9::E_CONNREFUSED));
+        m.verb("tcp", n, &dial).unwrap();
+        assert_eq!(
+            m.end("tcp", n, "local").rsplit('!').next(),
+            mine.rsplit('!').next()
+        );
+        assert!(port == 0 || mine.ends_with("!5002"));
+        until(&mut [&mut m], |m| m[0].ready(d) & POLLERR != 0);
+        assert_eq!(m.read(d, ASK, 0), Err(p9::E_CONNREFUSED));
+        let other = "connect 127.0.0.1!81 127.0.0.1!5003";
+        assert_eq!(m.verb("tcp", n, other), Err(p9::E_INVAL));
+        dial_on(&mut m, n, "127.0.0.1!80", &mut []).unwrap();
+        assert_eq!(m.verb("tcp", n, &dial), Err(p9::E_ISCONN));
+    }
+}
+
+#[test]
+fn a_dial_that_went_through_is_told_once() {
+    let mut m = alone();
+    listen(&mut m, "*!80");
+    let again = "connect 127.0.0.1!80";
+    for ask in 0..4 {
+        let (n, d) = m.socket("tcp").unwrap();
+        m.verb("tcp", n, again).unwrap();
+        until(&mut [&mut m], |m| m[0].ready(d) == POLLOUT);
+        // Nobody was told: neither by a look nor by a dial that says yes.
+        m.verb("tcp", n, again).unwrap();
+        m.verb("tcp", n, again).unwrap();
+        assert_eq!(m.ready(d), POLLOUT);
+        match ask {
+            0 => assert_eq!(m.read(d, ASK, 0).unwrap(), b""),
+            1 => assert_eq!(m.write(d, ASK, b"x"), Ok(1)),
+            2 => m.verb("tcp", n, "hangup").unwrap(),
+            _ => drop(m.open(&format!("tcp/{n}/data")).unwrap()),
+        }
+        assert_eq!(m.verb("tcp", n, again), Err(p9::E_ISCONN), "{ask}");
+    }
+    // An open that waited for the dial was told by its answer.
+    let (n, _) = dial(&mut m, "127.0.0.1!80", &mut []).unwrap();
+    assert_eq!(m.verb("tcp", n, again), Err(p9::E_ISCONN));
+}
+
+#[test]
+fn a_question_that_may_not_wait_is_answered() {
+    let mut m = alone();
+    let (_, d) = m.socket("udp").unwrap();
+    let ask = |events: u16| p9::P9_DATA_READY | events as u64;
+    let held = m.start_read(d, ask(POLLIN), 4);
+    assert!(m.answer(held).is_none());
+    let none = m.read(d, ask(POLLIN) | NOWAIT, 4);
+    assert_eq!(none.unwrap(), [0; 4]);
+    let out = m.read(d, ask(POLLIN | POLLOUT) | NOWAIT, 4);
+    assert_eq!(out.unwrap(), [POLLOUT as u8, 0, 0, 0]);
 }
 
 #[test]
@@ -1337,24 +1427,224 @@ fn arp_reply(ip: [u8; 4]) -> Vec<u8> {
     frame(ip, [8, 6], &b)
 }
 
-/// An echo request, which this machine answers.
-fn ping(ip: [u8; 4]) -> Vec<u8> {
-    let sum = |b: &[u8]| {
-        let s: u32 = b
-            .chunks(2)
-            .map(|w| u16::from_be_bytes([w[0], w[1]]) as u32)
-            .sum();
-        (!((s & 0xffff) + (s >> 16)) as u16).to_be_bytes()
-    };
-    let mut b = vec![0x45, 0, 0, 28, 0, 0, 0, 0, 64, 1, 0, 0];
-    b.extend(ip);
-    b.extend([10, 0, 0, 1]);
+fn sum(b: &[u8]) -> [u8; 2] {
+    let words = b.chunks(2).map(|w| [w[0], *w.get(1).unwrap_or(&0)]);
+    let mut s: u32 = words.map(|w| u16::from_be_bytes(w) as u32).sum();
+    while s >> 16 != 0 {
+        s = (s & 0xffff) + (s >> 16);
+    }
+    (!s as u16).to_be_bytes()
+}
+
+/// A packet of protocol `kind` from `ip` to `to` in its frame. The checksum in its body, at
+/// `at`, is filled in.
+fn packet(ip: [u8; 4], to: [u8; 4], kind: u8, mut body: Vec<u8>, at: usize) -> Vec<u8> {
+    let len = body.len() as u16;
+    let mut pseudo = [ip, to, [0, kind, (len >> 8) as u8, len as u8]].concat();
+    if kind == 1 {
+        pseudo.clear();
+    }
+    pseudo.extend(&body);
+    body[at..at + 2].copy_from_slice(&sum(&pseudo));
+    let mut b = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, kind, 0, 0];
+    b[2..4].copy_from_slice(&(20 + len).to_be_bytes());
+    b.extend([ip, to].concat());
     let head = sum(&b);
     b[10..12].copy_from_slice(&head);
-    b.extend([8, 0, 0, 0, 0, 7, 0, 1]);
-    let body = sum(&b[20..]);
-    b[22..24].copy_from_slice(&body);
+    b.extend(body);
     frame(ip, [8, 0], &b)
+}
+
+/// An echo request, which this machine answers.
+fn ping(ip: [u8; 4]) -> Vec<u8> {
+    packet(ip, [10, 0, 0, 1], 1, vec![8, 0, 0, 0, 0, 7, 0, 1], 2)
+}
+
+const FIN: u8 = 1;
+const SYN: u8 = 2;
+const ACK: u8 = 16;
+
+/// A segment from port 4000 of `ip` to port 80 here.
+struct Seg {
+    ip: [u8; 4],
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    /// In whole words.
+    options: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl Seg {
+    fn new(ip: [u8; 4], seq: u32, ack: u32, flags: u8) -> Self {
+        let (options, data) = Default::default();
+        Seg {
+            ip,
+            seq,
+            ack,
+            flags,
+            window: 60000,
+            options,
+            data,
+        }
+    }
+
+    fn frame(&self) -> Vec<u8> {
+        let mut b = vec![4000u16.to_be_bytes(), 80u16.to_be_bytes()].concat();
+        b.extend(self.seq.to_be_bytes());
+        b.extend(self.ack.to_be_bytes());
+        b.extend([(5 + self.options.len() as u8 / 4) << 4, self.flags]);
+        b.extend(self.window.to_be_bytes());
+        b.extend([0; 4]);
+        b.extend(&self.options);
+        b.extend(&self.data);
+        packet(self.ip, [10, 0, 0, 1], 6, b, 16)
+    }
+}
+
+/// The segments among the frames that wait at `nic`: sequence number, acknowledgment,
+/// flags and options.
+fn segments(nic: &NicDevice) -> Vec<(u32, u32, u8, Vec<u8>)> {
+    let rx = nic.rx.borrow();
+    let tcp = rx.iter().filter(|f| f[12..14] == [8, 0] && f[23] == 6);
+    tcp.map(|f| {
+        let word = |at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
+        let head = (f[46] >> 4) as usize * 4;
+        (word(38), word(42), f[47], f[54..34 + head].to_vec())
+    })
+    .collect()
+}
+
+/// Port 80 here is called from `ip` by hand, with `seq` as the caller's first number: the
+/// call as accepted, and the number our side began with.
+fn called_by_hand(m: &mut Box9, far: &NicDevice, ln: u32, ip: [u8; 4], seq: u32) -> (u32, u32) {
+    m.nic.bring(arp_reply(ip));
+    let mut syn = Seg::new(ip, seq, 0, SYN);
+    syn.options = vec![4, 2, 1, 1]; // SACK is understood
+    m.nic.bring(syn.frame());
+    m.turn();
+    let ours = segments(far).last().unwrap().0;
+    m.nic
+        .bring(Seg::new(ip, seq.wrapping_add(1), ours.wrapping_add(1), ACK).frame());
+    m.turn();
+    far.lose();
+    (accept(m, ln, &mut []).unwrap().1, ours)
+}
+
+/// A machine, and the other end of its cable.
+fn on_a_cable() -> (Box9, crate::NicDevice) {
+    let (near, far) = crate::cable();
+    (machine([10, 0, 0, 1], near, Instant::now()), far)
+}
+
+#[test]
+fn a_caller_without_an_address_is_no_caller() {
+    let (mut m, far) = on_a_cable();
+    let (ln, ld) = listen(&mut m, "*!80");
+    m.nic.bring(Seg::new([0; 4], 7, 0, SYN).frame());
+    m.turn();
+    m.turn();
+    assert_eq!((m.ready(ld), far.waiting()), (0, 0));
+    assert_eq!(m.net.listeners[0].ears.len(), 2);
+    called_by_hand(&mut m, &far, ln, [10, 0, 0, 2], 7);
+}
+
+#[test]
+fn a_hole_where_the_numbers_begin_anew_is_reported() {
+    let (mut m, far) = on_a_cable();
+    let (ln, _) = listen(&mut m, "*!80");
+    let peer = [10, 0, 0, 2];
+    let first = u32::MAX - 4;
+    let (d, ours) = called_by_hand(&mut m, &far, ln, peer, first - 1);
+    let send = |m: &mut Box9, at: u32, data: &[u8]| {
+        let mut s = Seg::new(peer, first.wrapping_add(at), ours + 1, ACK);
+        s.data = data.to_vec();
+        m.nic.bring(s.frame());
+        m.turn();
+    };
+    send(&mut m, 10, b"klmno");
+    let got = segments(&far);
+    let edges = [5u32.to_be_bytes(), 10u32.to_be_bytes()].concat();
+    let sack = got.iter().find(|s| s.3.windows(8).any(|w| w == edges));
+    assert_eq!(sack.map(|s| s.1), Some(first), "{got:?}");
+    send(&mut m, 0, b"abcdefghij");
+    assert_eq!(m.read(d, ASK, 99).unwrap(), b"abcdefghijklmno");
+}
+
+/// Answer what the machine asks of a DHCP server for `secs` seconds. The server speaks from
+/// `source` and gives `address`, for ten minutes; `times` are its T1 and T2.
+fn served(source: [u8; 4], address: [u8; 4], times: [Option<u32>; 2], secs: u64) -> Box9 {
+    let (mut m, far) = on_a_cable();
+    m.net.ifc_clear();
+    m.net.dhcp = Some(m.net.sockets.add(dhcpv4::Socket::new()));
+    for _ in 0..secs / 10 {
+        for _ in 0..4 {
+            m.turn();
+            // It is renewed before it ends.
+            let up = m.net.ifc.up;
+            assert!(!(matches!(m.net.poll_dhcp(), DhcpDelta::Lost) && up));
+            for f in far.rx.borrow_mut().drain(..) {
+                if f[12..14] != [8, 0] || f[23] != 17 {
+                    continue;
+                }
+                // Op, hardware, xid, and the client's hardware address stay as they were.
+                let mut q = f[42..42 + 236].to_vec();
+                let option = |code: u8| {
+                    let mut o = &f[42 + 240..];
+                    while o[0] != code {
+                        o = &o[2 + o[1] as usize..];
+                    }
+                    o[2]
+                };
+                let kind = if option(53) == 1 { 2 } else { 5 };
+                q[0] = 2;
+                q[16..20].copy_from_slice(&address);
+                q.extend([99, 130, 83, 99, 53, 1, kind, 54, 4, 10, 0, 0, 2]);
+                q.extend([1, 4, 255, 255, 255, 0, 51, 4, 0, 0, 2, 88]);
+                for (code, t) in [58, 59].into_iter().zip(times) {
+                    if let Some(t) = t {
+                        q.extend([code, 4]);
+                        q.extend(t.to_be_bytes());
+                    }
+                }
+                q.push(255);
+                let mut u = [67u16, 68, 8 + q.len() as u16, 0]
+                    .map(u16::to_be_bytes)
+                    .concat();
+                u.extend(q);
+                let mut answer = packet(source, [255; 4], 17, u, 6);
+                answer[..6].copy_from_slice(&[255; 6]);
+                m.nic.bring(answer);
+            }
+        }
+        later(&mut m, 10);
+    }
+    m
+}
+
+#[test]
+fn no_lease_ends_the_machine() {
+    let server = [10, 0, 0, 2];
+    let mine = [10, 0, 0, 7];
+    let leased = |m: &Box9| m.net.ifc.up.then_some(m.net.ifc.addr);
+    let good = [[None, None], [Some(100), None], [Some(100), Some(500)]];
+    // Times that are not in their order are not used.
+    let odd = [
+        [Some(700), None],
+        [None, Some(700)],
+        [Some(500), Some(100)],
+        [Some(u32::MAX), Some(u32::MAX)],
+        [Some(0), Some(0)],
+    ];
+    for times in good.into_iter().chain(odd) {
+        let m = served(server, mine, times, 1200);
+        assert_eq!(leased(&m), Some(mine), "{times:?}");
+    }
+    assert_eq!(leased(&served([0; 4], mine, [None; 2], 700)), None);
+    for address in [[127, 0, 0, 1], [240, 0, 0, 1], [0, 0, 0, 9]] {
+        assert_eq!(leased(&served(server, address, [None; 2], 700)), None);
+    }
 }
 
 fn start_dial(m: &mut Box9, to: &str) {
@@ -1424,6 +1714,132 @@ fn every_neighbour_has_its_place() {
         a.turn();
     }
     assert_eq!((b.nic.asked().len(), b.nic.waiting()), (0, 200));
+}
+
+/// Whatever comes from the network, netd goes on: every sum in the stack that overflows and
+/// every assumption that does not hold is a panic, and a panic is the end of /net.
+#[test]
+fn nothing_that_comes_ends_the_machine() {
+    let frames: u32 = std::env::var("NETD_FRAMES").map_or(30_000, |v| v.parse().unwrap());
+    let seed: u64 = std::env::var("NETD_SEED").map_or(1, |v| v.parse().unwrap());
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut r = move |n: u32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 32) as u32 % n
+    };
+    // Numbers at which a sum goes wrong, or that are only odd.
+    let edge = |r: &mut dyn FnMut(u32) -> u32| match r(6) {
+        0 => 0,
+        1 => u32::MAX,
+        2 => 1 << 31,
+        3 => (1 << 31) - 1,
+        4 => r(70_000),
+        _ => r(u32::MAX),
+    };
+    let peer = [10, 0, 0, 2];
+    let (mut m, far) = on_a_cable();
+    let (ln, _) = listen(&mut m, "*!80");
+    let (_, u) = m.socket("udp").unwrap();
+    // The conversation with `peer`: its `data`, the peer's next number, and ours.
+    let mut call: Option<(u32, u32, u32)> = None;
+    let mut done = 0;
+    while done < frames {
+        if call.is_none() {
+            // The last one's remains are gone before the next.
+            for _ in 0..3 {
+                later(&mut m, 30);
+                m.turn();
+            }
+            while m
+                .open(&format!("tcp/{ln}/accept"))
+                .map(|d| m.close(d))
+                .is_ok()
+            {}
+            let first = if r(2) == 0 {
+                u32::MAX - r(200)
+            } else {
+                edge(&mut r)
+            };
+            let (d, ours) = called_by_hand(&mut m, &far, ln, peer, first);
+            call = Some((d, first.wrapping_add(1), ours.wrapping_add(1)));
+        }
+        let (d, next, ours) = call.unwrap();
+        for _ in 0..r(8) + 1 {
+            done += 1;
+            let ip = match r(12) {
+                0 => [0; 4],
+                1 => [255; 4],
+                2 => [10, 0, 0, 1],
+                3 => [127, 0, 0, 1],
+                4 => [10, 0, 0, 255],
+                5 => [224, 0, 0, 1],
+                _ => peer,
+            };
+            let mut f = match r(10) {
+                0 => ping(ip),
+                1 => arp_reply(ip),
+                2 => {
+                    let mut u = [r(3) as u16 * 67, 68, 8 + 40, 0]
+                        .map(u16::to_be_bytes)
+                        .concat();
+                    u.extend((0..40).map(|_| r(256) as u8));
+                    packet(ip, [10, 0, 0, 1], 17, u, 6)
+                }
+                _ => {
+                    let near = |r: &mut dyn FnMut(u32) -> u32, x: u32| match r(8) {
+                        0 => edge(r),
+                        1 | 2 => x,
+                        3 => x.wrapping_sub(r(3000)),
+                        _ => x.wrapping_add(r(70_000)),
+                    };
+                    let flags = if r(3) == 0 { r(64) as u8 } else { ACK };
+                    let mut s = Seg::new(ip, near(&mut r, next), ours, flags);
+                    s.ack = if r(2) == 0 { ours } else { near(&mut r, ours) };
+                    s.window = edge(&mut r) as u16;
+                    s.options = (0..r(3) * 4).map(|_| r(12) as u8).collect();
+                    s.data = vec![b'x'; r(1400) as usize * r(2) as usize];
+                    s.frame()
+                }
+            };
+            // Damage the sums do not show, and some that they do.
+            if r(8) == 0 {
+                let at = r(f.len() as u32) as usize;
+                f[at] = r(256) as u8;
+            }
+            if r(40) == 0 {
+                f.truncate(r(f.len() as u32) as usize);
+            }
+            m.nic.bring(f);
+        }
+        m.turn();
+        // What a program does meanwhile.
+        match r(8) {
+            0 => drop(m.write(d, ASK | NOWAIT, &vec![7; r(5000) as usize])),
+            1 => drop(m.read(d, ASK | NOWAIT, r(9000))),
+            2 => drop(m.read(u, ADDR | NOWAIT, 99)),
+            3 => later(&mut m, r(20) as u64),
+            _ => {}
+        }
+        if let Some(s) = segments(&far).last() {
+            call = Some((d, s.1, s.0));
+        }
+        far.lose();
+        if r(200) == 0 || m.ready(d) & POLLHUP != 0 {
+            m.close(d);
+            call = None;
+        }
+    }
+    // It still serves.
+    while m
+        .open(&format!("tcp/{ln}/accept"))
+        .map(|d| m.close(d))
+        .is_ok()
+    {}
+    later(&mut m, 60);
+    m.turn();
+    called_by_hand(&mut m, &far, ln, [10, 0, 0, 77], 5);
 }
 
 /// What is tested here is what netd is built with.

@@ -1,0 +1,120 @@
+No packet ends the network server.
+
+smoltcp panics on packets that anyone on the network can send, and a panic ends netd and
+with it /net for the whole machine:
+
+- a SYN from 0.0.0.0 to a port that listens: the answer has nobody to go to;
+- a segment out of order while the peer's sequence number is about to pass 2^32: the edges of
+  its SACK block were added up as 64-bit numbers. A peer picks that number, and any long
+  transfer comes past it;
+- a DHCP lease whose renewal time (option 58) is longer than the lease itself;
+- a DHCP offer from 0.0.0.0: the renewal goes to the server's address.
+
+All but the offer are upstream's own fixes: ffeaf62943 and 25d4f7c51a (0.13.1) and pull
+request 1029 (0.13.0). The offer is as it was in 0.14.0.
+
+diff --color -ruN a/src/iface/interface/tcp.rs b/src/iface/interface/tcp.rs
+--- a/src/iface/interface/tcp.rs	2026-12-23 02:52:08
++++ b/src/iface/interface/tcp.rs	2026-12-23 02:52:30
+@@ -10,6 +10,13 @@
+         ip_payload: &'frame [u8],
+     ) -> Option<Packet<'frame>> {
+         let (src_addr, dst_addr) = (ip_repr.src_addr(), ip_repr.dst_addr());
++
++        // RFC 1122 3.2.1.3: nobody has the unspecified address, and an answer to it would
++        // panic on egress. Only a datagram may come from there (DHCP).
++        if src_addr.is_unspecified() || dst_addr.is_unspecified() {
++            return None;
++        }
++
+         let tcp_packet = check!(TcpPacket::new_checked(ip_payload));
+         let tcp_repr = check!(TcpRepr::parse(
+             &tcp_packet,
+diff --color -ruN a/src/socket/dhcpv4.rs b/src/socket/dhcpv4.rs
+--- a/src/socket/dhcpv4.rs	2026-12-23 02:52:08
++++ b/src/socket/dhcpv4.rs	2026-12-23 02:52:30
+@@ -310,6 +310,10 @@
+         payload: &[u8],
+     ) {
+         let src_ip = ip_repr.src_addr;
++        // The lease is renewed there, and a packet to the unspecified address would panic.
++        if !src_ip.x_is_unicast() {
++            return;
++        }
+ 
+         // This is enforced in interface.rs.
+         assert!(repr.src_port == self.server_port && repr.dst_port == self.client_port);
+@@ -510,8 +514,11 @@
+                 .rebind_duration
+                 .map(|d| Duration::from_secs(d as u64)),
+         ) {
+-            (Some(renew_duration), Some(rebind_duration)) => (renew_duration, rebind_duration),
+-            (None, None) => (lease_duration / 2, lease_duration * 7 / 8),
++            (Some(renew_duration), Some(rebind_duration))
++                if renew_duration < rebind_duration && rebind_duration < lease_duration =>
++            {
++                (renew_duration, rebind_duration)
++            }
+             // RFC 2131 does not say what to do if only one value is
+             // provided, so:
+ 
+@@ -519,7 +526,7 @@
+             // between T1 and the duration of the lease. If T1 is set to
+             // the default (0.5 * duration_of_lease), then T2 will also
+             // be set to the default (0.875 * duration_of_lease).
+-            (Some(renew_duration), None) => (
++            (Some(renew_duration), None) if renew_duration < lease_duration => (
+                 renew_duration,
+                 renew_duration + (lease_duration - renew_duration) * 3 / 4,
+             ),
+@@ -527,9 +534,12 @@
+             // If only T2 is provided, then T1 will be set to be
+             // whichever is smaller of the default (0.5 *
+             // duration_of_lease) or T2.
+-            (None, Some(rebind_duration)) => {
++            (None, Some(rebind_duration)) if rebind_duration < lease_duration => {
+                 ((lease_duration / 2).min(rebind_duration), rebind_duration)
+             }
++
++            // Neither is given, or they are not in the order T1 < T2 < lease.
++            _ => (lease_duration / 2, lease_duration * 7 / 8),
+         };
+         let renew_at = now + renew_duration;
+         let rebind_at = now + rebind_duration;
+diff --color -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
+--- a/src/socket/tcp.rs	2026-12-23 02:52:08
++++ b/src/socket/tcp.rs	2026-12-23 02:52:30
+@@ -1401,12 +1401,15 @@
+             // Acknowledgment Number field in the header.
+             reply_repr.sack_ranges[0] = None;
+ 
+-            if let Some(last_seg_seq) = self.local_rx_last_seq.map(|s| s.0 as u32) {
++            let ack = reply_repr.ack_number.unwrap_or(TcpSeqNumber(0));
++
++            if let Some(last_seg_seq) = self.local_rx_last_seq {
+                 reply_repr.sack_ranges[0] = self
+                     .assembler
+-                    .iter_data(reply_repr.ack_number.map(|s| s.0 as usize).unwrap_or(0))
+-                    .map(|(left, right)| (left as u32, right as u32))
+-                    .find(|(left, right)| *left <= last_seg_seq && *right >= last_seg_seq);
++                    .iter_data(0)
++                    .map(|(left, right)| (ack + left, ack + right))
++                    .find(|&(left, right)| left <= last_seg_seq && right >= last_seg_seq)
++                    .map(|(left, right)| (left.0 as u32, right.0 as u32));
+             }
+ 
+             if reply_repr.sack_ranges[0].is_none() {
+@@ -1419,9 +1422,10 @@
+                 // most quickly advance the acknowledgement number.
+                 reply_repr.sack_ranges[0] = self
+                     .assembler
+-                    .iter_data(reply_repr.ack_number.map(|s| s.0 as usize).unwrap_or(0))
+-                    .map(|(left, right)| (left as u32, right as u32))
+-                    .next();
++                    .iter_data(0)
++                    .map(|(left, right)| (ack + left, ack + right))
++                    .next()
++                    .map(|(left, right)| (left.0 as u32, right.0 as u32));
+             }
+         }
+ 

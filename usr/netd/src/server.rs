@@ -471,6 +471,7 @@ impl Slot {
                 bound: None,
                 refused: None,
                 tell: None,
+                news: false,
                 deaf: false,
             },
             icmp_ident: 0,
@@ -938,7 +939,7 @@ impl Net {
         };
         let ev = self.sockets.get_mut::<dhcpv4::Socket>(h).poll();
         match ev {
-            Some(dhcpv4::Event::Configured(cfg)) => {
+            Some(dhcpv4::Event::Configured(cfg)) if is_ours(cfg.address) => {
                 let cidr = cfg.address;
                 let router = cfg.router.filter(|r| is_host(r.octets()));
                 let new_dns = cfg.dns_servers.first().map(|d| d.octets());
@@ -980,7 +981,7 @@ impl Net {
                 self.lo_follow();
                 DhcpDelta::Lost
             }
-            None => DhcpDelta::None,
+            _ => DhcpDelta::None,
         }
     }
 
@@ -1774,19 +1775,23 @@ impl Net {
         port: u16,
         local: Option<dgram::Addr>,
     ) -> Result<(), u32> {
-        let Some(at) = local else {
-            return self.ctl_connect(n, ip, port);
-        };
-        if self.slot_proto(n) == Some(PROTO_UDP) {
-            self.udp_verb(n, |t, host| t.announce(n, at, host))?;
-            return self.ctl_connect(n, ip, port);
+        match (self.slot_proto(n), local) {
+            (Some(PROTO_TCP), at) => self.tcp_connect_from(n, at, ip, port),
+            (Some(PROTO_UDP), Some(at)) if self.udp.local(n) != Some(at) => {
+                // What the dial would say, before the end is taken.
+                self.udp_verb(n, |_, host| {
+                    let to = if ip == dgram::ANY {
+                        dgram::LOCALHOST
+                    } else {
+                        ip
+                    };
+                    host.source(at.ip, to).map(|_| ())
+                })?;
+                self.udp_verb(n, |t, host| t.announce(n, at, host))?;
+                self.udp_connect(n, ip, port)
+            }
+            _ => self.ctl_connect(n, ip, port),
         }
-        self.tcp_bind(n, at)?;
-        let r = self.ctl_connect(n, ip, port);
-        if r.is_err() {
-            self.tcp_unbind(n);
-        }
-        r
     }
 
     /// ICMP `connect` (net-3c): record the ping target. ICMP is portless and has
@@ -1838,9 +1843,8 @@ impl Net {
                     Some(g) => Some(parse_ipv4(g).ok_or(())?),
                     None => None,
                 };
-                // smoltcp panics on an address that is no host's, and on a gateway that
-                // is none once a packet goes there. Everything is on a /0.
-                if !is_host(ip) || prefix == 0 || !gw.is_none_or(is_host) {
+                let at = Ipv4Cidr::new(ip.into(), prefix);
+                if !is_ours(at) || !gw.is_none_or(is_host) {
                     return Err(());
                 }
                 self.ifc_set_static(ip, prefix, gw);
@@ -2320,7 +2324,10 @@ impl Net {
     /// is, so it no longer stands.
     fn take_error(&mut self, n: u32) -> Option<u32> {
         match self.slot_proto(n) {
-            Some(PROTO_TCP) => self.tcp_tell(n, false),
+            Some(PROTO_TCP) => {
+                self.tcp_told(n);
+                self.tcp_tell(n, false)
+            }
             Some(PROTO_UDP) => self.udp.take_error(n),
             _ => None,
         }
@@ -4410,9 +4417,16 @@ fn parse_dial(arg: &[u8]) -> Option<([u8; 4], u16)> {
     Some((ip, port))
 }
 
-/// Whether one machine on a network can have this address.
+/// Whether one machine on a network can have this address. smoltcp panics on a gateway that
+/// is no host's, once a packet goes there.
 pub fn is_host(ip: [u8; 4]) -> bool {
     (1..224).contains(&ip[0]) && !is_loopback_v4(ip)
+}
+
+/// Whether the network card can be given this address, by a lease or by hand. smoltcp panics
+/// on one that is no host's, and everything is on a /0.
+pub fn is_ours(at: Ipv4Cidr) -> bool {
+    is_host(at.address().octets()) && at.prefix_len() != 0
 }
 
 fn parse_ipv4(s: &[u8]) -> Option<[u8; 4]> {
@@ -5230,6 +5244,7 @@ impl Conn {
                     self.deliver_err(pc.tag, p9::E_CONNABORTED)
                 }
                 DataOpen::Open => {
+                    net.tcp_told(pc.slot_n);
                     let q = self.qid_of(net, pc.path);
                     self.deliver_open(pc.tag, &q)
                 }
@@ -5793,7 +5808,8 @@ impl Conn {
             // ALREADY failed is refused here, with the ecode poll_connects would
             // have sent had the open arrived first: the order of a RST and a Tlopen
             // is a race, and the answer must not be.
-            let verdict = if is_conn(f.path) && conn_filekind(f.path) == FK_DATA {
+            let data = is_conn(f.path) && conn_filekind(f.path) == FK_DATA;
+            let verdict = if data {
                 net.data_open_verdict(conn_n(f.path))
             } else {
                 DataOpen::Open
@@ -5815,6 +5831,9 @@ impl Conn {
                 });
                 self.defer = true; // dispatch emits no reply for this frame
                 return Ok(0); // the 0 is ignored (defer is set)
+            }
+            if data {
+                net.tcp_told(conn_n(f.path));
             }
             self.fids.insert(a.fid, Fid { opened: true, ..f });
             let q = self.qid_of(net, f.path);

@@ -81,6 +81,10 @@ releases it if it is in TIME-WAIT, and no free port is picked that such an end n
 **A forged caller** (`tcp_arm`): one from the network with an address of this machine
 loses its ear without a reset, as `dgram` drops its datagrams.
 
+**`news` is the same for a dial that went through**: until a request was told, another
+`connect` succeeds and dials nothing (a `connect(2)` made again after `EINTR`). A write, an
+open of `data`, a hangup and a read of no bytes with a mark tell it (`tcp_told`).
+
 **`tell` is told once** (`tcp_tell`), by whichever request asks first, `SO_ERROR`
 included. A request marked `P9_DATA_REST` is refused with it and leaves it standing:
 its caller hears only how much went.
@@ -94,7 +98,7 @@ is set (`SILENCE` = 924 s, Linux's patience) only while bytes of ours are unansw
 
 ## Data structures
 
-`Stream { stage, bound, refused, tell, deaf }` in every `Slot`; `Listener { n, at,
+`Stream { stage, bound, refused, tell, news, deaf }` in every `Slot`; `Listener { n, at,
 ears }` in `Net.listeners`, the ears in the order they were made and so in the order
 the calls came; `Ear { h, lo }`.
 

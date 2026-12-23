@@ -247,9 +247,9 @@ struct p9_qid {
 // them P9_POLL_SNAPSHOT. With it, the server answers at once with the current
 // revents (0 included) and never holds the read: the sample. Without it, the
 // read is the arm, held until the file is ready for the mask and answered at
-// once if it already is. P9_DATA_READY goes with both. A server refuses any other bit with Rlerror, so a
-// future bit is never read as part of a mask. The reply is the revents as a
-// u32 LE.
+// once if it already is. P9_DATA_READY goes with both, and P9_DATA_NOWAIT makes a
+// sample of an arm. A server refuses any other bit with Rlerror, so a future bit is
+// never read as part of a mask. The reply is the revents as a u32 LE.
 #define P9_POLL_MASK        0xFFFFull
 #define P9_POLL_SNAPSHOT    (1ull << 16)
 _Static_assert((P9_POLL_SNAPSHOT & P9_POLL_MASK) == 0,

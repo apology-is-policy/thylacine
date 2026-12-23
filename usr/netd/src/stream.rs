@@ -28,6 +28,8 @@ pub(super) struct Stream {
     pub(super) refused: Option<u32>,
     /// An error no request was told yet.
     pub(super) tell: Option<u32>,
+    /// The dial went through, and no request was told yet.
+    pub(super) news: bool,
     /// `shutdown read`: nobody waits for bytes any more.
     pub(super) deaf: bool,
 }
@@ -220,18 +222,46 @@ impl Net {
         Ok(())
     }
 
-    /// `connect ip!port`. Who asks again to learn how the last dial ended is told that,
-    /// if nobody was yet, and nothing is dialed.
     pub(super) fn tcp_connect(&mut self, n: u32, ip: [u8; 4], port: u16) -> Result<(), u32> {
-        match self.stream(n).stage {
+        self.tcp_connect_from(n, None, ip, port)
+    }
+
+    /// `connect ip!port [at]`. Who asks again to learn how the last dial ended is told
+    /// that, if nobody was yet, and nothing is dialed. A dial that is refused gives up the
+    /// local end it took.
+    pub(super) fn tcp_connect_from(
+        &mut self,
+        n: u32,
+        at: Option<Addr>,
+        ip: [u8; 4],
+        port: u16,
+    ) -> Result<(), u32> {
+        let t = self.stream(n);
+        match t.stage {
             Stage::Idle => {
                 if let Some(e) = self.tcp_tell(n, false) {
                     return Err(e);
                 }
             }
             Stage::Dialing(_) => return Err(p9::E_ALREADY),
+            _ if t.news => return Ok(()),
             _ => return Err(p9::E_ISCONN),
         }
+        let bound = self.stream(n).bound;
+        // A free port is any, also the one an earlier dial got.
+        let has = |at: Addr| bound.is_some_and(|b| at == b || at == Addr::new(b.ip, 0));
+        let Some(at) = at.filter(|&at| !has(at)) else {
+            return self.tcp_dial(n, ip, port);
+        };
+        self.tcp_bind(n, at)?;
+        let r = self.tcp_dial(n, ip, port);
+        if r.is_err() {
+            self.tcp_unbind(n);
+        }
+        r
+    }
+
+    fn tcp_dial(&mut self, n: u32, ip: [u8; 4], port: u16) -> Result<(), u32> {
         let to = Addr::new(if ip == ANY { LOCALHOST } else { ip }, port);
         let bound = self.stream(n).bound;
         let here = self.here();
@@ -308,6 +338,7 @@ impl Net {
         let i = n as usize;
         match self.stream(n).stage {
             Stage::Open => {
+                self.tcp_told(n);
                 if let Some(h) = self.slots[i].socket {
                     let lo = self.slots[i].lo;
                     self.stack_mut(lo).get_mut::<tcp::Socket>(h).close();
@@ -571,7 +602,10 @@ impl Net {
                 tcp::State::SynSent | tcp::State::SynReceived => {
                     return self.tcp_dial_failed(n, p9::E_TIMEDOUT)
                 }
-                _ => self.slots[i].tcp.stage = Stage::Open,
+                _ => {
+                    self.slots[i].tcp.stage = Stage::Open;
+                    self.slots[i].tcp.news = true;
+                }
             }
         }
         match state {
@@ -671,6 +705,11 @@ impl Net {
         }
     }
 
+    /// A request that says so was told that the dial went through.
+    pub(super) fn tcp_told(&mut self, n: u32) {
+        self.stream(n).news = false;
+    }
+
     pub(super) fn tcp_put(&mut self, n: u32, data: &[u8], rest: bool, wait: bool) -> Put {
         let why = match self.stream(n).stage {
             Stage::Open => None,
@@ -681,6 +720,7 @@ impl Net {
         if let Some(e) = why {
             return Put::Fail(self.tcp_tell(n, rest).unwrap_or(e));
         }
+        self.tcp_told(n);
         let Some(h) = self.slot_socket(n) else {
             return Put::Fail(p9::E_PIPE);
         };

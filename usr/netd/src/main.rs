@@ -273,8 +273,9 @@ impl Driver for NetD {
             let ts = now(&base);
             iface.poll(ts, &mut device, &mut sockets);
 
-            if let Some(dhcpv4::Event::Configured(cfg)) =
-                sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll()
+            let event = sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll();
+            if let Some(dhcpv4::Event::Configured(cfg)) = event
+                .filter(|e| matches!(e, dhcpv4::Event::Configured(c) if server::is_ours(c.address)))
             {
                 iface.update_ip_addrs(|addrs| {
                     addrs.clear();

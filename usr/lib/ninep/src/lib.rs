@@ -1421,14 +1421,16 @@ pub enum ReadyAnswer {
 /// snapshot may predate the rise, and an arm that waited for a later one would
 /// park its poller on readiness that already happened. A refused offset is not
 /// evaluated at all. `P9_DATA_READY` only says that this is a readiness Tread,
-/// which the caller knows by now.
+/// which the caller knows by now. `P9_DATA_NOWAIT`, which the kernel sets on every
+/// request of a descriptor that does not wait, makes a snapshot of it.
 pub fn ready_answer(
     offset: u64,
     count: u32,
     msize: u32,
     level: impl FnOnce(u16) -> u16,
 ) -> ReadyAnswer {
-    if offset & !(P9_POLL_MASK | P9_POLL_SNAPSHOT | P9_DATA_READY) != 0 {
+    let now = P9_POLL_SNAPSHOT | P9_DATA_NOWAIT;
+    if offset & !(P9_POLL_MASK | now | P9_DATA_READY) != 0 {
         return ReadyAnswer::Refuse(E_INVAL);
     }
     let mask = (offset & P9_POLL_MASK) as u16;
@@ -1437,7 +1439,7 @@ pub fn ready_answer(
         .min(count as usize)
         .min(4);
     let revents = level(mask);
-    if revents != 0 || offset & P9_POLL_SNAPSHOT != 0 {
+    if revents != 0 || offset & now != 0 {
         ReadyAnswer::Reply { revents, len }
     } else {
         ReadyAnswer::Defer { mask, len }
@@ -2285,15 +2287,14 @@ mod tests {
             assert_eq!(a, ReadyAnswer::Refuse(E_INVAL), "offset {off:#x}");
             assert!(!evaluated, "offset {off:#x}");
         }
-        // One variable away: the snapshot bit alone is part of the protocol.
-        let a = ready_answer(P9_POLL_SNAPSHOT | POLLOUT as u64, 4, MSIZE, |m| m);
-        assert_eq!(
-            a,
-            ReadyAnswer::Reply {
-                revents: POLLOUT,
-                len: 4
+        // One variable away: these bits alone are part of the protocol, and both of them
+        // are answered at once.
+        for now in [P9_POLL_SNAPSHOT, P9_DATA_READY | P9_DATA_NOWAIT] {
+            for revents in [0, POLLOUT] {
+                let a = ready_answer(now | POLLOUT as u64, 4, MSIZE, |_| revents);
+                assert_eq!(a, ReadyAnswer::Reply { revents, len: 4 });
             }
-        );
+        }
     }
 
     #[test]
