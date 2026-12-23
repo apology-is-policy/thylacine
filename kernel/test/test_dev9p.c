@@ -7852,6 +7852,36 @@ static void m29_proc_end(struct Proc *p) {
     proc_free(p);
 }
 
+// Dev.stored, which lets a read of the user's go on after a short count: yes for a
+// plain file of a server that versions content, and for nothing else such a server or
+// another has. A terminal behind ptyfs is a seekable dev9p file that may hold a read.
+void test_dev9p_stored_is_a_plain_versioned_file(void) {
+    struct Spoor *root = NULL;
+    struct Spoor *f    = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    bool was = __atomic_load_n(&fx_client()->cacheable, __ATOMIC_RELAXED);
+    const u8 type = f->qid.type;
+    bool r[2][3];
+    for (u32 on = 0; on < 2; on++) {
+        __atomic_store_n(&fx_client()->cacheable, on != 0, __ATOMIC_RELAXED);
+        r[on][0] = dev9p.stored(f);
+        f->qid.type = QTPOLL;
+        r[on][1] = dev9p.stored(f);
+        f->qid.type = type;
+        r[on][2] = dev9p.stored(root);
+    }
+    __atomic_store_n(&fx_client()->cacheable, was, __ATOMIC_RELAXED);
+    int fc = d9_close(f);
+    m23_end(root);
+
+    TEST_EXPECT_EQ(type, QTFILE, "a plain file");
+    TEST_ASSERT(r[1][0], "of a server that versions content is stored");
+    TEST_ASSERT(!r[0][0], "of any other it is not known to be");
+    TEST_ASSERT(!r[0][1] && !r[1][1], "a conversation never is");
+    TEST_ASSERT(!r[0][2] && !r[1][2], "nor is a directory");
+    TEST_EXPECT_EQ(fc, 0, "close");
+}
+
 void test_dev9p_m29_holder_maps_privately(void) {
     (void)image_cache_evict_idle_for_test();
     struct Spoor *root = NULL;

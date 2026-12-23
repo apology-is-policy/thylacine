@@ -1574,17 +1574,23 @@ never the kernel's memory and never the stage's old content on the wire.
   is), and the Spoor is held for the whole call. The loops looked it up by number
   for each entry, so a peer thread's close and open could put the second half of a
   writev into another file.
-- Past `SYS_RW_MAX` it goes on in steps, each only after a full one. Whatever can
-  make a reader wait hands over far less than a step, so a read never waits with
-  bytes in hand. Bytes that moved win over a later error.
-- The entries may all name the same memory, so their sum bounds nothing. A caller
-  that is to die does so between two steps.
+- The steps, and when one follows another, are `spoor_rw_user`'s, the plain calls'
+  own ([[sub-kernel-syscall-dispatch]]): a writev goes on until all of it is taken, a
+  readv only in a stored file. In its first form (the same day) a call ended at its
+  first short step, which cut a writev of four 2 KiB entries on a pipe to 4 KiB and
+  a readv of two warm pages to one (B-3k audit R2K-1).
+- The entries may all name the same memory, so their sum bounds nothing: a call moves
+  0x7ffff000 bytes at most, and a caller that is to die does so between two steps.
 
 `viv_sock_recvmsg` asks the conversation for the room there is and, of a datagram,
 one byte more: when that byte comes, the datagram was longer, the count is the room
 and `msg_flags` says `MSG_TRUNC`. A datagram socket with no entries still takes its
-datagram, as on Linux. The stage is the caller's to pay for like any other
-(ENOMEM without room, never a cut). `msg_controllen` and `msg_flags` are written on
+datagram, as on Linux. The stage is the caller's to pay for like any other: without
+room a datagram is ENOMEM, never a cut, and a stream does with a page. An unconnected
+socket's `data` is opened by the conversation's number, so the call first pins the ctl
+its row names, as the send does, and holds it to the end: the number stays this
+socket's. A peer thread that closed the socket before the pin makes it EBADF; one that
+connected it, a read of the connected socket (R2K-7). `msg_controllen` and `msg_flags` are written on
 every success, the end of a stream included, where they used to keep what the
 caller had put there; `msg_namelen` only beside a `msg_name`, and as the address's
 own length. A stream names nobody, as on Linux; it used to name the peer.
@@ -1596,6 +1602,7 @@ Witnesses: `vivarium.a_vector_is_one_transfer` runs the real arms on a thread wi
 user pages against a file that counts its calls and, from inside one, plays the
 peer thread that shrinks the vector or points it at the kernel;
 `vivsock.recvmsg_scatters_one_datagram` does the same for `recvmsg` over the `/net`
-stub; `vivarium.readv_writev_guard_iovec_array` keeps the array's own span and the
-order of the refusals. On the device viv-pheno-probe's L300b to L300h: the pipe, one
-datagram of three entries, and two answers of which the first is cut.
+stub, with a peer at the pin; `vivarium.readv_writev_guard_iovec_array` keeps the
+array's own span and the order of the refusals. On the device viv-pheno-probe's L300b to
+L300h: the pipe, one longer than the ring, 200 KiB to a file and back, the most a call
+moves, one datagram of three entries, and two answers of which the first is cut.

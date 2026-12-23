@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-12-21
+updated: 2026-12-23
 ---
 ## The handover slot (FT-3a3, 2026-12-15)
 
@@ -135,13 +135,13 @@ bestiary, a `.wstat_native` slot on a Dev that does not set
 are structural gates rather than hygiene checks, and the first of them
 is the most interesting line in the file (Mechanism).
 
-**Sixteen of the 40 slots are mandatory; twenty-four are NULL-permitted.**
+**Sixteen of the 41 slots are mandatory; twenty-five are NULL-permitted.**
 The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
 the five lock slots, `wstat_bind`, `fd_close`, `lock_held`,
-`content_versioned` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
+`content_versioned`, `stored` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
 `fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL
@@ -317,6 +317,15 @@ privately, its own Burrow, never cached, freed with its last mapping. `dev_regis
 phenotype maps executables through the mapping cores. `dev.mapping_is_opt_in`
 holds the registered set to exactly dev9p and devramfs, holds that no Dev
 outside it answers `content_versioned`, and that devramfs files answer yes.
+
+`stored` (B-3k audit R2K-1, 2026-12-23) answers per file whether its bytes are stored:
+a read of it never makes the caller wait and may end short at a page's or a message's
+end. A user's read of such a file goes on until it has all it asked for or gets
+nothing ([[sub-kernel-syscall-dispatch]]). NULL means no: the read is one question.
+devramfs answers yes; dev9p yes for a plain file of a session that versions content, no
+for a directory, a `QTPOLL` file and every file of a server that streams (netd, ptyfs).
+It is not `seekable` by another name: every dev9p file is that, a terminal among them.
+`dev.mapping_is_opt_in` holds that only those two answer it.
 
 `bestiary[]` is `BESTIARY_MAX + 1` (33) pointers with a NULL sentinel
 at `dev_count`. `g_dev_count` and `g_dev_init_done` are plain statics.

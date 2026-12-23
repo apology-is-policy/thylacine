@@ -3262,6 +3262,66 @@ void test_p9_closer_refused_op_gets_itself_a_closer(void) {
     TEST_EXPECT_EQ((u64)o.rc, (u64)(s64)-T_E_NOSPC, "the server's refusal stands");
 }
 
+// The op's own session is being served, behind the gate, while another session's
+// close finds no closer and none can be made. The op's room is on its way, so the
+// refusals are not its own to give up for (R2K-4): it looks more often than the ten
+// refusals that would end a wait for a closer, and goes on.
+void test_p9_closer_refused_op_outlasts_another_sessions_refusals(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    g_rec_b = (struct srv_rec){0};
+    struct p9_attached *s = closer_session(stall_init(&g_stall, &g_rec_b));
+    u32  fs     = P9_NOFID, looks = 0;
+    bool served = false, other = false, started = false, held = false, done = false;
+    long rc     = 1;
+    bool opened = rr_open(RR_UNLINK) && s &&
+                  p9_client_walk_one(s->client, 0, &fs, (const u8 *)"s", 1, NULL) == 0;
+    if (opened) {
+        (void)p9_closer_fail_spawns_for_test(0xffffffffu);
+        if (rr_owe(g_rr.a, rr_type[RR_UNLINK], /*for_good=*/false))
+            TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_rr.a->closer_busy, __ATOMIC_ACQUIRE));
+        served = g_rr.a->closer_busy && !g_rr.a->closer_queued;
+        other  = served && p9_attached_defer_clunk(s, fs) == 0 && s->closer_queued;
+    }
+    if (other) {
+        const u64 failed = closer_now().spawn_failed;       // each look adds three
+        started = test_dying_start(&g_rr_thread, rr_entry, NULL, /*dead_now=*/false);
+        TEST_YIELD_UNTIL_SOFT(!started || test_dying_done(&g_rr_thread) ||
+                              closer_now().spawn_failed >= failed + 3u * 12u);
+        looks = (u32)((closer_now().spawn_failed - failed) / 3u);
+        held  = started && !test_dying_done(&g_rr_thread);
+    }
+    (void)p9_closer_fail_spawns_for_test(0);
+    rr_gate_open();
+    if (started) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
+        done = test_dying_done(&g_rr_thread);
+        rc   = g_rr.rc;
+        if (!done) test_dying_kill(&g_rr_thread);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
+        if (test_dying_done(&g_rr_thread)) test_dying_reap(&g_rr_thread);
+    }
+    if (g_stall.inited) stall_release(&g_stall);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    bool quiet = closer_quiet();
+    g_rec_a.room_type = 0;
+    if (!g_rr_thread.proc && quiet) {
+        rr_end();
+        if (s) p9_attached_unref(s);
+        p9_mq_loopback_destroy(&g_stall.mq);
+    }
+
+    TEST_ASSERT(opened, "two sessions");
+    TEST_ASSERT(served, "the only closer serves the op's own");
+    TEST_ASSERT(other, "and a close of the other waits for one");
+    TEST_ASSERT(started && looks >= 11u, "the op looks more than ten times");
+    TEST_ASSERT(held, "and waits on");
+    TEST_ASSERT(done, "until its own session's close is sent");
+    TEST_EXPECT_EQ((u64)rc, 0ull, "which gives it its room");
+    TEST_ASSERT(quiet, "the other's close is served in the end");
+    TEST_ASSERT(closer_now().spawn_failed > base.spawn_failed, "with refusals on the way");
+}
+
 static void rr_release(void *arg) { (void)arg; rr_gate_open(); }
 
 // A caught note ends the wait, and the call answers EINTR with nothing applied.

@@ -43,11 +43,13 @@ spare refused for want of memory. Without a new close or a closer that finishes 
 try again, so the waiter looks itself, in naps from 1 ms doubling to 100 ms, and spawns a
 closer where one is wanted (`closer_wanted_locked`, the hand-off's own test). After
 `CLOSER_RETRIES` refusals in a row it gives up with `-T_E_NOSPC`, and what the server refused
-stays refused (B-3k audit K-F4).
+stays refused (B-3k audit K-F4). The test is the pool's and not the session's, so a refusal
+counts only while this session itself waits for a closer (`closer_queued`): one that is being
+served gets its room when its server answers, whatever other session finds no closer (R2K-4).
 
 The closer serving a session is told that nothing is owed (`closer_thread`): what came before
 its entry has been sent, and what is behind it only it can send, so a wait would be for itself.
-`room_waits` in the stats counts the ops that waited. Tests: `p9_closer.refused_*` (six).
+`room_waits` in the stats counts the ops that waited. Tests: `p9_closer.refused_*` (eight).
 
 ## A closer entry may be a job alone (B-3h2, 2026-10-29)
 

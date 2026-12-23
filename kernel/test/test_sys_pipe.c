@@ -605,18 +605,20 @@ void test_sys_prw_pipe_not_seekable(void) {
 
 // A long transfer whose Proc has used up its bounce budget (K-F2). It is staged out
 // of the user pool, whole, for a file and for a conversation. With the pool full a
-// file's is cut to the frame, and a conversation's, which may be one datagram, is
-// refused before the Dev sees it: cut, its tail would be lost and the caller told
-// that all went. The buffers are the kernel's, which uaccess copies as it is told.
+// file's goes in pieces of the frame's size, a write to its end and a read, which is
+// one question here, to the first. A conversation's may be one datagram and is refused
+// before the Dev sees it: cut, its tail would be lost and the caller told that all
+// went. The buffers are the kernel's, which uaccess copies as it is told.
 #define NR_LEN  ((u64)P9_DATAGRAM_MAX + P9_DATA_ADDR_LEN)
 static u8   g_nr_buf[NR_LEN];
 static u32  g_nr_calls, g_nr_charged;
-static long g_nr_len;
+static long g_nr_len, g_nr_most;
 static s64  g_nr_off;
 
 static long nr_io(void *buf, long n, s64 off, bool fill) {
     g_nr_calls++;
     g_nr_len     = n;
+    if (n > g_nr_most) g_nr_most = n;
     g_nr_off     = off;
     g_nr_charged = capacity_pool_charged();
     if (fill) ((u8 *)buf)[n - 1] = 0x5A;
@@ -633,7 +635,7 @@ static struct Dev g_nr_dev = { .dc = 'n', .name = "noroom", .read = nr_read, .wr
 // The four calls on `fd`: SYS_READ, SYS_PREAD, SYS_WRITE, SYS_PWRITE's stages.
 static s64 nr_call(struct Proc *p, hidx_t fd, u32 k) {
     g_nr_calls = 0;
-    g_nr_len   = 0;
+    g_nr_len   = g_nr_most = 0;
     bool at = (k & 1u) != 0;
     return k < 2 ? sys_read_staged(p, fd, (u64)g_nr_buf, NR_LEN, at, at ? 7 : 0)
                  : sys_write_staged(p, fd, (u64)g_nr_buf, NR_LEN, at, at ? 7 : 0);
@@ -652,10 +654,12 @@ void test_sys_prw_no_room_for_the_stage(void) {
     bool open = fd[0] >= 0 && fd[1] >= 0;
     (void)image_cache_evict_idle_for_test();
     const u32 pool0 = capacity_pool_charged();
-    const u32 block = 32u;               // 64 KiB and the header: a block of 128 KiB
+    const u32 block = 8u;                // the largest datagram and its header: 32 KiB
+    _Static_assert(NR_LEN > 4u * PAGE_SIZE && NR_LEN <= 8u * PAGE_SIZE, "that block");
+    const u32 pieces = (u32)((NR_LEN + SYS_RW_STACK - 1u) / SYS_RW_STACK);
     s64  budgeted[4], pooled[2][4], full[2][4];
     u32  budget_held = 0, pool_held = 0, pool_back = 0, cut = 0, unseen = 0, whole = 0;
-    bool past = true, last = true;
+    bool past = true, last = true, on = true;
     for (u32 k = 0; open && k < 4; k++) {
         budgeted[k]  = nr_call(p, fd[1], k);
         budget_held += g_nr_charged == pool0 && p->bounce_bytes == 0;
@@ -676,8 +680,10 @@ void test_sys_prw_no_room_for_the_stage(void) {
     for (u32 i = 0; open && i < 2; i++)
         for (u32 k = 0; k < 4; k++) {
             full[i][k] = nr_call(p, fd[i], k);
-            if (i == 0) cut    += g_nr_calls == 1 && g_nr_len == (long)SYS_RW_STACK;
+            if (i == 0) cut    += g_nr_calls == (k < 2 ? 1u : pieces) &&
+                                  g_nr_most == (long)SYS_RW_STACK;
             else        unseen += g_nr_calls == 0;
+            if (i == 0 && k == 3) on = g_nr_off == 7 + (s64)(pieces - 1u) * SYS_RW_STACK;
         }
     capacity_pool_unpark_for_test(room);
     const u64 bounce_end = p->bounce_bytes;
@@ -692,7 +698,8 @@ void test_sys_prw_no_room_for_the_stage(void) {
         TEST_EXPECT_EQ(budgeted[k], (s64)NR_LEN, "within its budget a transfer is whole");
         TEST_EXPECT_EQ(pooled[0][k], (s64)NR_LEN, "past it a file's is whole");
         TEST_EXPECT_EQ(pooled[1][k], (s64)NR_LEN, "and a conversation's");
-        TEST_EXPECT_EQ(full[0][k], (s64)SYS_RW_STACK, "with the pool full a file's ends early");
+        TEST_EXPECT_EQ(full[0][k], k < 2 ? (s64)SYS_RW_STACK : (s64)NR_LEN,
+                       "with the pool full a file is read in part and written whole");
         TEST_EXPECT_EQ(full[1][k], -(s64)T_E_NOMEM, "and a conversation's is refused");
     }
     TEST_EXPECT_EQ(budget_held, 4u, "the budget pays, the pool does not, and it is given back");
@@ -701,7 +708,8 @@ void test_sys_prw_no_room_for_the_stage(void) {
     TEST_EXPECT_EQ(whole, 8u, "the Dev is asked once, for all of it");
     TEST_ASSERT(past, "at the caller's offset");
     TEST_ASSERT(last, "the last byte read reaches the caller");
-    TEST_EXPECT_EQ(cut, 4u, "the file's Dev is asked for what the frame holds");
+    TEST_EXPECT_EQ(cut, 4u, "the file's Dev is asked for no more than the frame holds");
+    TEST_ASSERT(on, "each piece where the last one ended");
     TEST_EXPECT_EQ(unseen, 4u, "the conversation's sees nothing");
     TEST_EXPECT_EQ(bounce_end, (u64)PROC_BOUNCE_MAX, "no budget was taken past its bound");
     TEST_EXPECT_EQ(closed, -(s64)T_E_BADF, "a number that is not open");

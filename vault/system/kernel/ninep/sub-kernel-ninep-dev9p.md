@@ -347,7 +347,10 @@ fd would and no mapper reads another's rendering (round 31 F1). A Haul or
 host-share export, which never latches, still maps and executes, unshared.
 An open that can stage answers no on any session (vote M29; **A holder's
 mappings are private**, below).
-`dev9p.content_versioned_follows_latch` holds the answer to the latch. The wire
+`dev9p.content_versioned_follows_latch` holds the answer to the latch.
+`dev9p_stored` ([[sub-kernel-dev]] `stored`) asks the same latch, of a plain file only
+(`qid.type` 0), and does not ask whether the open can stage: a holder's bytes are no less
+stored. `dev9p.stored_is_a_plain_versioned_file`. The wire
 qid's append bit reaches the Spoor as `QTAPPEND` (round 31 F5), so both mapping
 cores refuse a Plan 9 server's append-only file; `dev9p.qid_type_from_wire` pins
 the translation.

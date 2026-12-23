@@ -107,11 +107,16 @@ enum {
     // SYS_READ(fd, buf_va, len)  → bytes read (>=0), 0 on EOF, -1 on error
     // SYS_WRITE(fd, buf_va, len) → bytes written (>=0), -1 on error
     //
-    // Length is capped at SYS_RW_MAX (128 KiB since CF-3 A) per call —
-    // userspace loops for larger transfers. Ops <= SYS_RW_STACK bounce
-    // through the 4 KiB kernel stack scratch; larger ops take a
-    // transient kmalloc bounce. uaccess_copy_in / uaccess_copy_out do
-    // the bulk user-VA copy with fault-fixup.
+    // A write returns once all of `len` is taken, as write(2) has it. It is
+    // short only where something stopped it after bytes had moved: O_NONBLOCK
+    // with no more room, a peer that went away, an error, a caught note, death.
+    // A read of a file whose bytes are stored (Dev.stored) goes on to `len` or
+    // the file's end. Any other read is one question, and may be short.
+    //
+    // The kernel does either in steps of SYS_RW_MAX at most, each staged in
+    // kernel memory: up to SYS_RW_STACK on the kernel stack, above it in a
+    // transient kmalloc bounce. uaccess_copy_in / uaccess_copy_out do the bulk
+    // user-VA copy with fault-fixup. No call moves more than 0x7ffff000 bytes.
     SYS_READ        = 9,    // arg: fd (x0), buf_va (x1), len (x2)
     SYS_WRITE       = 10,   // arg: fd (x0), buf_va (x1), len (x2)
 
@@ -1775,7 +1780,7 @@ enum {
     //              rejected, as SYS_READ.)
     //   x1 = buf  (user VA; staged like SYS_READ: a buffer that fails
     //              validation or faults in the copy is -T_E_FAULT.)
-    //   x2 = len  (clamped to SYS_RW_MAX per call; short reads are normal.)
+    //   x2 = len  (as SYS_READ: whole from a stored file, else maybe short.)
     //   x3 = off  (s64 absolute byte offset. off < 0 -> -T_E_INVAL; off + len
     //              past INT64_MAX -> -T_E_INVAL. Requires dev->seekable (the
     //              SYS_LSEEK gate) -- positioned I/O on a pipe/cons/srv stream
@@ -3824,9 +3829,8 @@ _Static_assert(__builtin_offsetof(struct t_kernel_regs, tpidr_el0) == 104, "t_ke
 // declares (DMSRVREMOTE), as with the cape.
 #define SYS_ATTACH_9P_REMOTE  0x4u
 
-// Maximum bytes transferred per SYS_READ / SYS_WRITE / SYS_PREAD /
-// SYS_PWRITE call. Userspace still loops for larger transfers (short
-// reads/writes are normal -- the POSIX contract is unchanged).
+// Maximum bytes one step of SYS_READ / SYS_WRITE / SYS_PREAD / SYS_PWRITE
+// stages. A longer call goes on in further steps (spoor_rw_user).
 //
 // CF-3 A lifted this from 4096 to 128 KiB: the 4 KiB stack scratch was
 // the binding constraint on every bulk read RPC -- 67% of a go build's

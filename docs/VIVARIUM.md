@@ -601,8 +601,10 @@ the Spoor it pinned is that one before it writes (`ENOTSOCK` otherwise, `EBADF` 
 closed number). connect's swap and its CONNECTED transition run in one handle-table hold
 (`handle_replace_hooked`), so the check never refuses a peer's legitimate verb while the
 fd moves to data, and the transition lands on a row a peer re-made with the same identity
-(a dup dup3'd back onto the number). The arms that open a /net file by path from the
-row's `N` (`accept`, `recvmsg`) still trust the row, so for them the F2 gap above stands.
+(a dup dup3'd back onto the number). `recvmsg` on an unconnected socket opens `N/data` by
+its number and holds that same ctl from before the open to its end. `accept` opens the
+listen file by path from the row's `N` and still trusts the row, so for it the F2 gap
+above stands.
 
 It is unavoidable, and the alternatives were measured rather than assumed:
 

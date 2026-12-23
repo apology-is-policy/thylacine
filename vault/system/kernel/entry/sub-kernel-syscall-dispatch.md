@@ -1223,13 +1223,13 @@ the bulk-read ceiling — two thirds of a compiler build's reads were exactly on
 The heap tier is user-drivable kernel memory held across a potentially
 indefinite device operation, so somebody pays for it (`struct sys_stage`,
 `sys_stage_take` / `sys_stage_drop`). First the process's bounce budget
-(`PROC_BOUNCE_MAX`, 512 KiB), charged with the block's real size, which for a
-64 KiB datagram and its header is 128 KiB. Past that the user pool
+(`PROC_BOUNCE_MAX`, 512 KiB), charged with the block's real size, which for the
+largest datagram and its header is 32 KiB. Past that the user pool
 ([[sub-kernel-mm-slub]] `kmalloc_user`), as for a thread's stack. The trusted boot
 chain is exempt from both.
 
-What happens when neither has room depends on the file. A read or a write of a
-file may end early, so it goes on with the 4 KiB of the frame. A conversation's
+What happens when neither has room depends on the file. A file's step may be
+smaller, so it goes on with the 4 KiB of the frame. A conversation's
 (`QTPOLL` on the qid) may not: its bytes can be one datagram, and a cut one is
 lost in part while the caller reads success. That one answers `-T_E_NOMEM` and the
 Dev is not asked. Judge and transfer have the same Spoor in hand, so a number that
@@ -1238,20 +1238,49 @@ over-budget transfer was cut for every file, and sixteen threads in
 `recvfrom(64K)` were enough to cut a datagram (B-3k audit K-F2).
 
 There is one staging function each way, `spoor_write_staged` and `spoor_read_staged`,
-on a Spoor the caller holds, at the cursor or at an offset; SYS_READ, SYS_PREAD,
-SYS_WRITE and SYS_PWRITE end in them by way of `sys_write_staged` /
-`sys_read_staged`, which look the handle up first. (So a call with both a dead
+on a Spoor the caller holds, at the cursor or at an offset. Each is one STEP of a
+transfer, and `spoor_rw_user` is the one loop over steps, for SYS_READ, SYS_PREAD,
+SYS_WRITE, SYS_PWRITE (by way of `sys_write_staged` / `sys_read_staged`, which look
+the handle up first) and a guest's readv and writev:
+
+- A step stages `SYS_RW_MAX` (128 KiB) at most, and to or from a conversation
+  `SYS_RW_CONV`: its largest datagram behind the header, and a byte more for netd to
+  refuse. A long stream write to netd therefore goes in steps of 32 KiB, every one
+  but the first at `P9_DATA_ASK | P9_DATA_REST`, so that an error that stops the
+  rest stays standing for the next call (NET-DESIGN 3.5).
+- **A write goes on until all of it is taken**, as write(2) has it. A Dev that took
+  some is asked again, and waits, or says why it takes no more.
+- **A read goes on only where the bytes are stored** (`Dev.stored`,
+  [[sub-kernel-dev]]): a page of a cached file, or a 9P message, ends such a read
+  short of what it asked for, with more behind it. Every other read is one question.
+  The next one could sleep with bytes in hand: musl's stdio reads a terminal with a
+  readv of two entries, and one that went on would wait for the second line. That
+  is why the rule is not "seekable", which a terminal behind ptyfs is too.
+- Bytes that moved win over what stopped the rest. A caller that is to die is asked
+  for between two steps, since nothing there has to sleep.
+- One call moves 0x7ffff000 bytes at most, as on Linux, so none is without end.
+
+Until 2026-12-23 each call was one step, clamped to 128 KiB, and a vector ended at
+its first short step: a writev of 8 KiB on a pipe stopped at 4, one of more than a
+9P message at a message's end, and a readv of a warm cached file after one page
+(B-3k audit R2K-1). Programs that take a short write for a full disk or a dead peer
+lost the rest. Tests: `vivarium.a_vector_is_one_transfer` (steps, offsets, cursor),
+`pipe.a_long_write_is_whole`, `sys_prw.no_room_for_the_stage`.
+
+(A call with both a dead
 descriptor and an unmapped buffer is EBADF, as on Linux; until 2026-12-23 the
 copy came first and it was EFAULT.) `viv_sock_dgram_send` and `viv_sock_recvmsg`
 take their message's room from the same `sys_stage`.
 
 The caller's side of a transfer is a `struct sys_user`: one buffer, or a Linux
 guest's vector from some byte of it on. `sys_user_move` copies between it and the
-stage. It reads a vector's entries again, whatever judged them before, checks each
-one's range right before it is used, and calls a vector that has no room for the
-whole transfer any more a fault, because a gather that comes up short would send
-what the heap block held before. The vector calls are [[sub-kernel-vivarium]]'s
-(`viv_vector_io`).
+stage and answers how many bytes went. It reads a vector's entries again, whatever
+judged them before, and checks each one's range right before it is used. A gather
+that comes up short is a fault, because it would send what the heap block held
+before. On the way out a fault costs a file nothing: what the caller did get is the
+answer, and the cursor goes back over the rest (R2K-2). A conversation's, a pipe's
+or a terminal's bytes are gone, and the call is EFAULT. The vector calls are
+[[sub-kernel-vivarium]]'s (`viv_vector_io`).
 
 ### The copy happens before the lock, on purpose
 

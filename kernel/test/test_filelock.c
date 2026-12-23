@@ -1503,6 +1503,57 @@ static void walk_meets_body(struct lk_fix *f, int a, int c) {
     TEST_ASSERT(f->p->handles->walks == NULL, "no walk stays listed");
 }
 
+// An open whose number the walk has passed was flushed there. One more number for it
+// sends no walk back, or a thread that goes on duplicating would keep it at work for
+// good (R2K-5). Under the walk's own flush of WM_AT that number is passed.
+static void wm_dup_passed(void) {
+    g_wm_got = handle_dup_to_checked(g_wm_proc, WM_AT, 7, false);
+}
+
+// The far open moves twice: behind the walk, which is to go back there, and from that
+// number further down. The second hop starts where the walk has been, but has to be
+// again, so it counts as well.
+static void wm_hop_twice(void) {
+    if (handle_move_to(g_wm_proc, WM_FAR, 10, false) == 10)
+        g_wm_got = handle_move_to(g_wm_proc, 10, 7, false);
+}
+
+void test_filelock_walk_goes_back_for_what_it_missed(void) {
+    for (u32 leg = 0; leg < 2; leg++) {
+        struct lk_fix f;
+        lk_fix_init(&f);
+        g_wm_got = -1;
+        int  a  = lk_open(&f, &g_lk_dev, 1, RW);
+        int  c  = lk_open(&f, &g_lk_dev, leg == 0 ? 2 : 1, RW);
+        int  rc = -1;
+        bool at = a >= 0 && c >= 0 && f.p->handles->slots[7].magic == 0 &&
+                  f.p->handles->slots[10].magic == 0 &&
+                  handle_move_to(f.p, f.fd[a], WM_AT, false) == (int)WM_AT &&
+                  handle_move_to(f.p, f.fd[c], WM_FAR, false) == (int)WM_FAR;
+        if (at) {
+            f.fd[a] = WM_AT;
+            f.fd[c] = WM_FAR;
+            lk_sync_reset();
+            g_wm_proc    = f.p;
+            g_lk_sync_do = leg == 0 ? wm_dup_passed : wm_hop_twice;
+            rc = handle_lock_sync_file(f.p, f.sp[a], DEV_LOCK_SYNC_RELEASE, false);
+            if (leg == 1 && g_wm_got == 7) f.fd[c] = 7;
+        }
+        u32  syncs = g_lk_sync_n;
+        bool sa = at && lk_synced(f.sp[a]), sc = at && lk_synced(f.sp[c]);
+        g_lk_sync_do = NULL;
+        if (leg == 0 && g_wm_got >= 0) (void)handle_close(f.p, g_wm_got);
+        lk_teardown(&f, 2);
+
+        TEST_ASSERT(at, "two opens, one in the middle and one near the end");
+        TEST_EXPECT_EQ(rc, 0, "the walk");
+        TEST_EXPECT_EQ(g_wm_got, 7, "during which a number below it was given");
+        TEST_ASSERT(sa, "the open the walk met first is flushed");
+        if (leg == 0) TEST_EXPECT_EQ(syncs, 1u, "once: a dup of it brings no second time");
+        else          TEST_ASSERT(sc, "the one that hopped twice is found where it went");
+    }
+}
+
 void test_filelock_walk_meets_an_open_that_moves(void) {
     for (u32 way = 0; way < WM_WAYS; way++)
         for (u64 path = 1; path <= 2; path++) {

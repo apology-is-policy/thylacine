@@ -40,6 +40,7 @@
                                     //       against the REAL constants, not copies
 #include <thylacine/vivarium.h>
 #include <thylacine/burrow.h>       // vote 115: the /dev/zero mapping's type
+#include <thylacine/9p_wire.h>      // the marks of a conversation
 #include <thylacine/dev.h>          // devzero, devnull
 #include <thylacine/exec.h>         // EXEC_USER_BURROW_BASE / TOP
 #include <thylacine/page.h>
@@ -6218,15 +6219,19 @@ void test_vivarium_getdents64_guards_uaccess(void) {
     proc_free(p);
 }
 
-// A conversation that counts what it is asked: a vector is one read or one write
-// of it however many entries there are. It stands in for a peer thread too, which
-// changes the vector, or ends the Proc, while the call is inside the Dev.
+// A Dev that counts what it is asked: a vector is one read or one write of it however
+// many entries there are. It stands in for a peer thread too, which changes the
+// vector, or ends the Proc, while the call is inside the Dev.
+#define VC_CALLS 6u
 static struct {
     u32  calls;
-    long len[4];
-    u8   first[4], last[4], head[16];
+    long len[VC_CALLS];
+    u8   first[VC_CALLS], last[VC_CALLS], head[16];
     u64  moved;              // the stream's position: what a read's bytes say
+    s64  off[VC_CALLS];      // the offset each call was asked at
     long take;               // != 0: each call moves so many at most
+    u64  size;               // != 0: a read ends there
+    bool stored;             // what the Dev says of its files (Dev.stored)
     u32  fail_at;            // this call answers EIO (1: the first)
     u64  poke_va, poke;      // != 0: the first call stores `poke` there
     bool kill;               // the first call dooms the caller's Proc
@@ -6234,16 +6239,18 @@ static struct {
 
 static u8 vc_byte(u64 q) { return (u8)(q ^ (q >> 8) ^ (q >> 16)); }
 
-static long vc_io(u8 *in, const u8 *out, long n) {
+static long vc_io(u8 *in, const u8 *out, long n, s64 off) {
     u32 k = g_vc.calls++;
     if (k == 0 && g_vc.poke_va)
         (void)uaccess_copy_out(g_vc.poke_va, &g_vc.poke, sizeof(g_vc.poke));
     if (k == 0 && g_vc.kill) current_thread()->proc->group_exit_msg = "vector";
+    if (k < VC_CALLS) g_vc.off[k] = off;
     if (g_vc.fail_at == k + 1u) return -T_E_IO;
     if (g_vc.take && n > g_vc.take) n = g_vc.take;
+    if (in && g_vc.size && (u64)n > g_vc.size - g_vc.moved) n = (long)(g_vc.size - g_vc.moved);
     for (long i = 0; in && i < n; i++) in[i] = vc_byte(g_vc.moved + (u64)i);
     const u8 *b = in ? in : out;
-    if (k < 4u && n > 0) {
+    if (k < VC_CALLS && n > 0) {
         g_vc.len[k]   = n;
         g_vc.first[k] = b[0];
         g_vc.last[k]  = b[n - 1];
@@ -6253,23 +6260,25 @@ static long vc_io(u8 *in, const u8 *out, long n) {
     return n;
 }
 static long vc_read(struct Spoor *c, void *buf, long n, s64 off) {
-    (void)c; (void)off;
-    return vc_io((u8 *)buf, NULL, n);
+    (void)c;
+    return vc_io((u8 *)buf, NULL, n, off);
 }
 static long vc_write(struct Spoor *c, const void *buf, long n, s64 off) {
-    (void)c; (void)off;
-    return vc_io(NULL, (const u8 *)buf, n);
+    (void)c;
+    return vc_io(NULL, (const u8 *)buf, n, off);
 }
-static struct Dev g_vc_dev = { .dc = 'v', .name = "vec", .read = vc_read, .write = vc_write };
+static bool vc_stored(struct Spoor *c) { (void)c; return g_vc.stored; }
+static struct Dev g_vc_dev = { .dc = 'v', .name = "vec", .read = vc_read, .write = vc_write,
+                               .seekable = true, .stored = vc_stored };
 
 static void vc_reset(void) {
     for (size_t i = 0; i < sizeof(g_vc); i++) ((u8 *)&g_vc)[i] = 0;
 }
 
-static hidx_t vc_open(struct Proc *p, rights_t rights, u32 flag) {
+static hidx_t vc_open(struct Proc *p, u8 type, rights_t rights, u32 flag) {
     struct Spoor *c = spoor_alloc(&g_vc_dev);
     if (!c) return -1;
-    c->qid.type = QTPOLL;
+    c->qid.type = type;
     c->flag |= flag;
     hidx_t h = handle_alloc(p, KOBJ_SPOOR, rights, c);
     if (h < 0) spoor_clunk(c);
@@ -6287,9 +6296,10 @@ void test_vivarium_readv_writev_guard_iovec_array(void) {
     TEST_ASSERT(p != NULL, "proc_alloc");
     p->phenotype = PHENO_LINUX;
     vc_reset();
-    const u64 fd  = (u64)vc_open(p, RIGHT_READ | RIGHT_WRITE, 0);
-    const u64 nav = (u64)vc_open(p, RIGHT_READ | RIGHT_WRITE, CWALKONLY);   // O_PATH
-    const u64 rd  = (u64)vc_open(p, RIGHT_READ, 0), wronly = (u64)vc_open(p, RIGHT_WRITE, 0);
+    const u64 fd  = (u64)vc_open(p, QTFILE, RIGHT_READ | RIGHT_WRITE, 0);
+    const u64 nav = (u64)vc_open(p, QTFILE, RIGHT_READ | RIGHT_WRITE, CWALKONLY);   // O_PATH
+    const u64 rd  = (u64)vc_open(p, QTFILE, RIGHT_READ, 0);
+    const u64 wronly = (u64)vc_open(p, QTFILE, RIGHT_WRITE, 0);
 
     // user_ok passes the range check and need not be mapped: here it is not, so its
     // copy_in faults and lands in the fixup. kern_va is the first rejected address
@@ -6333,21 +6343,27 @@ void test_vivarium_readv_writev_guard_iovec_array(void) {
 // with pages of its own. First page: the array at 0, small buffers from 0x400 on.
 // Behind it VT_AREA bytes, which the long vectors take as two entries, the second
 // half first: {area + 50K, 100K}, {area, 50K}, so that a step of SYS_RW_MAX ends
-// 28K into the second entry.
+// 28K into the second entry. `fd` is a file, `conv` a conversation, whose steps hold
+// one datagram.
 #define VT_K     1024ull
 #define VT_AREA  (150u * VT_K)
 #define VT_STEP  ((s64)SYS_RW_MAX)
-enum { VT_GATHER, VT_SCATTER, VT_WLONG, VT_RLONG, VT_SHORT, VT_LATE_EIO, VT_EIO, VT_WSHRUNK,
-       VT_RSHRUNK, VT_WMOVED, VT_DOOMED, VT_EMPTY, VT_KBASE, VT_PIPE, VT_LEGS };
+#define VT_CONV  ((s64)P9_DATA_ADDR_LEN + P9_DATAGRAM_MAX + 1)
+#define VT_GOES_ON  ((s64)(P9_DATA_ASK | P9_DATA_REST))
+enum { VT_GATHER, VT_SCATTER, VT_WLONG, VT_RLONG, VT_WPIECES, VT_RPIECES, VT_RONCE, VT_CWLONG,
+       VT_CRLONG, VT_LATE_EIO, VT_EIO, VT_WSHRUNK, VT_RSHRUNK, VT_CRSHRUNK, VT_RNOWHERE,
+       VT_WMOVED, VT_DOOMED, VT_EMPTY, VT_KBASE, VT_PIPE, VT_LEGS };
 static struct {
     struct Proc  *p;
-    u64           va, fd, pipe_rd;
+    u64           va, fd, conv, pipe_rd;
     volatile u32  done;
     volatile bool exited;
     s64           rc[VT_LEGS];
     u32           calls[VT_LEGS];
-    long          len[VT_LEGS][2];
-    u8            first[VT_LEGS][2], last[VT_LEGS][2], head[8];
+    long          len[VT_LEGS][VC_CALLS];
+    s64           off[VT_LEGS][VC_CALLS];
+    s64           moved[VT_LEGS];       // how far the call took the file's cursor
+    u8            first[VT_LEGS][VC_CALLS], last[VT_LEGS][VC_CALLS], head[8];
     u8            seen[VT_LEGS][8];     // of the small buffers, or of the area
     bool          filled;
 } g_vt;
@@ -6362,15 +6378,28 @@ static void vt_long_vec(void) {
     vt_vec(0, area + 50 * VT_K, 100 * VT_K);
     vt_vec(1, area, 50 * VT_K);
 }
-static void vt_run(u32 leg, bool write, u64 fd, u64 count) {
-    g_vt.rc[leg]    = write ? viv_writev_for_test(g_vt.p, fd, g_vt.va, count)
-                            : viv_readv_for_test(g_vt.p, fd, g_vt.va, count);
+static s64 vt_cursor(u64 fd) {
+    struct Handle h;
+    if (handle_get(g_vt.p, (hidx_t)fd, &h) < 0) return -1;
+    s64 at = ((struct Spoor *)h.obj)->offset;
+    handle_put(&h);
+    return at;
+}
+static void vt_saw(u32 leg, u64 fd, s64 rc, s64 at) {
+    g_vt.rc[leg]    = rc;
+    g_vt.moved[leg] = vt_cursor(fd) - at;
     g_vt.calls[leg] = g_vc.calls;
-    for (u32 k = 0; k < 2; k++) {
+    for (u32 k = 0; k < VC_CALLS; k++) {
         g_vt.len[leg][k]   = g_vc.len[k];
+        g_vt.off[leg][k]   = g_vc.off[k];
         g_vt.first[leg][k] = g_vc.first[k];
         g_vt.last[leg][k]  = g_vc.last[k];
     }
+}
+static void vt_run(u32 leg, bool write, u64 fd, u64 count) {
+    const s64 at = vt_cursor(fd);
+    vt_saw(leg, fd, write ? viv_writev_for_test(g_vt.p, fd, g_vt.va, count)
+                          : viv_readv_for_test(g_vt.p, fd, g_vt.va, count), at);
 }
 static u8 vt_peek(u64 at) {
     u8 b = 0xEE;
@@ -6403,8 +6432,10 @@ static void vt_entry(void) {
     vc_reset();
     vt_long_vec();
     vt_run(VT_WLONG, true, g_vt.fd, 2);
-    vc_reset(); g_vc.take = 100;
-    vt_run(VT_SHORT, true, g_vt.fd, 2);
+    vc_reset(); g_vc.take = 50 * VT_K;
+    vt_run(VT_WPIECES, true, g_vt.fd, 2);
+    vc_reset();
+    vt_run(VT_CWLONG, true, g_vt.conv, 2);
     vc_reset(); g_vc.fail_at = 2;
     vt_run(VT_LATE_EIO, true, g_vt.fd, 2);
     vc_reset(); g_vc.fail_at = 1;
@@ -6423,8 +6454,22 @@ static void vt_entry(void) {
     vt_run(VT_WMOVED, true, g_vt.fd, 2);
     vc_reset(); vt_long_vec(); g_vc.poke_va = len1;
     vt_run(VT_RSHRUNK, false, g_vt.fd, 2);
+    vc_reset(); vt_long_vec(); g_vc.poke_va = g_vt.va + offsetof(struct viv_linux_iovec, len);
+    g_vc.poke = 10;
+    vt_run(VT_CRSHRUNK, false, g_vt.conv, 1);
+    // One buffer, which the range check passes and nothing is mapped at.
+    vc_reset();
+    const s64 at0 = vt_cursor(g_vt.fd);
+    vt_saw(VT_RNOWHERE, g_vt.fd,
+           sys_read_staged(g_vt.p, (hidx_t)g_vt.fd, 0x40000ull, 100, false, 0), at0);
 
     vc_reset(); vt_long_vec();
+    vt_run(VT_RONCE, false, g_vt.fd, 2);
+    vc_reset();
+    vt_run(VT_CRLONG, false, g_vt.conv, 2);
+    vc_reset(); g_vc.stored = true; g_vc.take = 50 * VT_K; g_vc.size = 120 * VT_K;
+    vt_run(VT_RPIECES, false, g_vt.fd, 2);
+    vc_reset(); g_vc.stored = true;
     vt_run(VT_RLONG, false, g_vt.fd, 2);
     const u64 al[5] = { area + 50 * VT_K, area + 150 * VT_K - 1, area, area + 28 * VT_K,
                         area + 50 * VT_K - 1 };
@@ -6452,14 +6497,17 @@ void test_vivarium_a_vector_is_one_transfer(void) {
     TEST_ASSERT(p != NULL, "proc_alloc");
     p->phenotype = PHENO_LINUX;
     g_vt.p = p;
-    hidx_t fd = vc_open(p, RIGHT_READ | RIGHT_WRITE, 0), rd = -1, wr = -1;
+    hidx_t fd   = vc_open(p, QTFILE, RIGHT_READ | RIGHT_WRITE, 0), rd = -1, wr = -1;
+    hidx_t conv = vc_open(p, QTPOLL, RIGHT_READ | RIGHT_WRITE, 0);
     s64  va   = sys_burrow_attach_for_proc(p, PAGE_SIZE + ((VT_AREA + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)));
     bool pipe = sys_pipe_for_proc(p, &rd, &wr) == 0 &&
                 sys_write_for_proc(p, wr, (const u8 *)"WXYZ", 4) == 4;
     g_vt.fd = (u64)fd;
+    g_vt.conv = (u64)conv;
     g_vt.va = (u64)va;
     g_vt.pipe_rd = (u64)rd;
-    struct Thread *t = (fd >= 0 && va > 0 && pipe) ? thread_create(p, vt_entry) : NULL;
+    struct Thread *t = (fd >= 0 && conv >= 0 && va > 0 && pipe) ? thread_create(p, vt_entry)
+                                                               : NULL;
     bool slept = false;
     if (t) {
         ready(t);
@@ -6471,7 +6519,7 @@ void test_vivarium_a_vector_is_one_transfer(void) {
     }
     test_proc_free_drained(p);
 
-    TEST_ASSERT(t != NULL, "a file, pages, a pipe with four bytes and a thread");
+    TEST_ASSERT(t != NULL, "two files, pages, a pipe with four bytes and a thread");
     TEST_ASSERT(g_vt.filled, "the vectors and the buffers were there");
     TEST_EXPECT_EQ(g_vt.rc[VT_GATHER], 8, "three entries, one of them empty");
     TEST_EXPECT_EQ(g_vt.calls[VT_GATHER], 1u, "are one write");
@@ -6489,6 +6537,8 @@ void test_vivarium_a_vector_is_one_transfer(void) {
         TEST_EXPECT_EQ(g_vt.calls[leg], 2u, "in two steps");
         TEST_EXPECT_EQ((s64)g_vt.len[leg][0], VT_STEP, "of what one call can stage");
         TEST_EXPECT_EQ((s64)g_vt.len[leg][1], (s64)VT_AREA - VT_STEP, "and the rest");
+        TEST_EXPECT_EQ(g_vt.off[leg][1] - g_vt.off[leg][0], VT_STEP, "from where that step ended");
+        TEST_EXPECT_EQ(g_vt.moved[leg], (s64)VT_AREA, "and the cursor stands behind it");
     }
     TEST_EXPECT_EQ(g_vt.first[VT_WLONG][0], vc_byte(50 * VT_K), "written from the first entry's start");
     TEST_EXPECT_EQ(g_vt.last[VT_WLONG][0], vc_byte(28 * VT_K - 1), "into the second");
@@ -6501,8 +6551,27 @@ void test_vivarium_a_vector_is_one_transfer(void) {
     TEST_EXPECT_EQ(rl[3], vc_byte(128 * VT_K), "going on where the step ended");
     TEST_EXPECT_EQ(rl[4], vc_byte(150 * VT_K - 1), "to its end");
 
-    TEST_EXPECT_EQ(g_vt.rc[VT_SHORT], 100, "a short step is the answer");
-    TEST_EXPECT_EQ(g_vt.calls[VT_SHORT], 1u, "and the last");
+    TEST_EXPECT_EQ(g_vt.rc[VT_WPIECES], (s64)VT_AREA, "a file that takes less at a time gets all");
+    TEST_EXPECT_EQ(g_vt.calls[VT_WPIECES], 3u, "in as many steps as that needs");
+    TEST_EXPECT_EQ(g_vt.first[VT_WPIECES][1], vc_byte(100 * VT_K), "each from where the last ended");
+    TEST_EXPECT_EQ(g_vt.first[VT_WPIECES][2], vc_byte(0), "the third in the second entry");
+    TEST_EXPECT_EQ(g_vt.rc[VT_RPIECES], (s64)(120 * VT_K), "a stored file is read to its end");
+    TEST_EXPECT_EQ(g_vt.calls[VT_RPIECES], 4u, "past every short count but the last, of nothing");
+    TEST_EXPECT_EQ(g_vt.moved[VT_RPIECES], (s64)(120 * VT_K), "where the cursor stands");
+    TEST_EXPECT_EQ(g_vt.rc[VT_RONCE], VT_STEP, "any other is asked for what one step holds");
+    TEST_EXPECT_EQ(g_vt.calls[VT_RONCE], 1u, "once, as the next could sleep");
+
+    const u32 cs = (u32)((VT_AREA + (u64)VT_CONV - 1u) / (u64)VT_CONV);
+    TEST_EXPECT_EQ(g_vt.rc[VT_CWLONG], (s64)VT_AREA, "a conversation takes a long write whole");
+    TEST_EXPECT_EQ(g_vt.calls[VT_CWLONG], cs, "in steps of one datagram's worth");
+    TEST_ASSERT(cs <= VC_CALLS, "of which all are seen");
+    for (u32 k = 0; k < cs && k < VC_CALLS; k++) {
+        const s64 left = (s64)VT_AREA - (s64)k * VT_CONV;
+        TEST_EXPECT_EQ((s64)g_vt.len[VT_CWLONG][k], left < VT_CONV ? left : VT_CONV, "each full");
+        TEST_EXPECT_EQ(g_vt.off[VT_CWLONG][k], k ? VT_GOES_ON : 0, "each but the first marked as the rest");
+    }
+    TEST_EXPECT_EQ(g_vt.rc[VT_CRLONG], VT_CONV, "and is read in one question");
+    TEST_EXPECT_EQ(g_vt.calls[VT_CRLONG], 1u, "of that size");
     TEST_EXPECT_EQ(g_vt.rc[VT_LATE_EIO], VT_STEP, "bytes that moved win over a later error");
     TEST_EXPECT_EQ(g_vt.calls[VT_LATE_EIO], 2u, "which did happen");
     TEST_EXPECT_EQ(g_vt.rc[VT_EIO], -(s64)T_E_IO, "the first step's error is the call's");
@@ -6513,7 +6582,13 @@ void test_vivarium_a_vector_is_one_transfer(void) {
     TEST_EXPECT_EQ(g_vt.calls[VT_WSHRUNK], 1u, "gathers no second step");
     TEST_EXPECT_EQ(g_vt.rc[VT_WMOVED], VT_STEP, "one it pointed at the kernel");
     TEST_EXPECT_EQ(g_vt.calls[VT_WMOVED], 1u, "gives nothing of it");
-    TEST_EXPECT_EQ(g_vt.rc[VT_RSHRUNK], -(s64)T_E_FAULT, "bytes with nowhere to go are a fault");
+    TEST_EXPECT_EQ(g_vt.rc[VT_RSHRUNK], (s64)(100 * VT_K), "of a file's bytes those that had room count");
+    TEST_EXPECT_EQ(g_vt.moved[VT_RSHRUNK], (s64)(100 * VT_K), "and the cursor stands behind them");
+    TEST_EXPECT_EQ(g_vt.rc[VT_CRSHRUNK], -(s64)T_E_FAULT, "a conversation's are gone, which is a fault");
+    TEST_EXPECT_EQ(g_vt.calls[VT_CRSHRUNK], 1u, "found when they had come");
+    TEST_EXPECT_EQ(g_vt.rc[VT_RNOWHERE], -(s64)T_E_FAULT, "with room for none a file's read is one");
+    TEST_EXPECT_EQ(g_vt.calls[VT_RNOWHERE], 1u, "though the file answered");
+    TEST_EXPECT_EQ(g_vt.moved[VT_RNOWHERE], 0, "and the cursor is where it was");
 
     TEST_EXPECT_EQ(g_vt.rc[VT_EMPTY], 0, "entries of no bytes name no memory");
     TEST_EXPECT_EQ(g_vt.rc[VT_KBASE], -(s64)T_E_FAULT, "one byte of the kernel");

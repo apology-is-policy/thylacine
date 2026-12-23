@@ -3766,6 +3766,95 @@ unsafe fn run_linux() -> ! {
     svc3(NR_CLOSE, vp[0] as u64, 0, 0);
     svc3(NR_CLOSE, vp[1] as u64, 0, 0);
 
+    // A write goes on until all of it is taken. Four entries of 2 KiB on a pipe that
+    // holds 4 KiB: the child reads them, and answers how many bytes came and whether
+    // they came in order.
+    const BIG_LEN: u64 = 2 * 1024 * 1024 + 4096;
+    static mut WV: [u8; 256 * 1024] = [0; 256 * 1024];
+    let wv = core::ptr::addr_of_mut!(WV) as u64;
+    let mut i = 0usize;
+    while i < 256 * 1024 {
+        core::ptr::write((wv as *mut u8).add(i), (i ^ (i >> 8)) as u8);
+        i += 1;
+    }
+    let four: [u64; 8] = [wv, 2048, wv + 2048, 2048, wv + 4096, 2048, wv + 6144, 2048];
+    let up = svc3(NR_PIPE2, vp.as_mut_ptr() as u64, 0, 0) == 0;
+    let kid = if up { svc6(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0) } else { -1 };
+    if kid == 0 {
+        svc3(NR_CLOSE, vp[1] as u64, 0, 0);
+        let (mut got, mut same) = (0usize, true);
+        loop {
+            let mut b = [0u8; 1000];
+            let n = svc3(NR_READ, vp[0] as u64, b.as_mut_ptr() as u64, b.len() as u64);
+            if n <= 0 {
+                break;
+            }
+            for &c in &b[..n as usize] {
+                same &= c == (got ^ (got >> 8)) as u8;
+                got += 1;
+            }
+        }
+        linux_exit(if got == 8192 && same { 0 } else { 1 });
+    }
+    let wrote = if kid > 0 { svc3(NR_WRITEV, vp[1] as u64, four.as_ptr() as u64, 4) } else { -1 };
+    svc3(NR_CLOSE, vp[0] as u64, 0, 0);
+    svc3(NR_CLOSE, vp[1] as u64, 0, 0);
+    let mut wst: i32 = -1;
+    leg!(
+        rep,
+        kid > 0
+            && wait4_r(kid as u64, &mut wst as *mut i32 as u64, 0) == kid
+            && wrote == 8192
+            && wst == 0,
+        b"L300b2\n"
+    );
+
+    // A file: 200 KiB in one writev, which is more than one step and more than one 9P
+    // message; then all of it in one readv, page by page out of the cache.
+    let two: [u64; 4] = [wv, 100 * 1024, wv + 100 * 1024, 100 * 1024];
+    // The report file serves, behind its first page: it is made anew for every run.
+    let vf = svc4(NR_OPENAT, AT_FDCWD, SCRATCH_PATH.as_ptr() as u64, 2, 0);
+    svc3(NR_LSEEK, vf as u64, 4096, 0);
+    let wrote = svc3(NR_WRITEV, vf as u64, two.as_ptr() as u64, 2);
+    i = 0;
+    while i < 200 * 1024 {
+        core::ptr::write((wv as *mut u8).add(i), 0);
+        i += 1;
+    }
+    svc3(NR_LSEEK, vf as u64, 4096, 0);
+    let read = svc3(NR_READV, vf as u64, two.as_ptr() as u64, 2);
+    let mut same = true;
+    i = 0;
+    while i < 200 * 1024 {
+        same &= core::ptr::read((wv as *const u8).add(i)) == (i ^ (i >> 8)) as u8;
+        i += 1;
+    }
+    let end = svc3(NR_READV, vf as u64, two.as_ptr() as u64, 2);
+    svc3(NR_CLOSE, vf as u64, 0, 0);
+    leg!(rep, vf >= 0 && wrote == 200 * 1024, b"L300b3\n");
+    leg!(rep, read == 200 * 1024 && same && end == 0, b"L300b4\n");
+
+    // The most one call moves, Linux's MAX_RW_COUNT: 1024 entries of 2 MiB and a page,
+    // which are one buffer, on a file that takes anything.
+    let big = svc6(NR_MMAP, 0, BIG_LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+                   (-1i64) as u64, 0);
+    static mut MANY: [u64; 2048] = [0; 2048];
+    let many = core::ptr::addr_of_mut!(MANY) as *mut u64;
+    i = 0;
+    while i < 1024 {
+        core::ptr::write(many.add(2 * i), big as u64);
+        core::ptr::write(many.add(2 * i + 1), BIG_LEN);
+        i += 1;
+    }
+    let nul = svc4(NR_OPENAT, AT_FDCWD, b"/dev/null\0".as_ptr() as u64, 2, 0);
+    leg!(
+        rep,
+        big > 0 && nul >= 0 && svc3(NR_WRITEV, nul as u64, many as u64, 1024) == 0x7fff_f000,
+        b"L300b5\n"
+    );
+    svc3(NR_CLOSE, nul as u64, 0, 0);
+    svc3(NR_MUNMAP, big as u64, BIG_LEN, 0);
+
     let vs_ctl = svc4(NR_OPENAT, AT_FDCWD, b"/net/udp/clone\0".as_ptr() as u64, 2, 0);
     let mut path = *b"/net/udp/\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
     let mut num = [0u8; 8];

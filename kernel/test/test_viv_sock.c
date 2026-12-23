@@ -24,6 +24,7 @@
 #include <thylacine/dev9p.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/image.h>
 #include <thylacine/page.h>
 #include <thylacine/pipe.h>
 #include <thylacine/proc.h>
@@ -38,6 +39,7 @@
 
 #include "../../arch/arm64/exception.h"
 #include "../../arch/arm64/uaccess.h"
+#include "../../mm/phys.h"
 #include "../../mm/slub.h"
 
 // ---------------------------------------------------------------------------
@@ -94,6 +96,9 @@ static struct {
     u32  dgram_len;
     u32  data_reads, data_asked;
     u32  data_clunks;
+    // != NULL: how many references `watch` has at the NEXT data Tlopen
+    const struct Spoor *watch;
+    int  watch_ref;
 } g_ns;
 
 static void ns_put32(u8 *b, u32 v) {
@@ -166,6 +171,10 @@ static int ns_lerror(u8 *resp, size_t cap, u16 tag, u32 ecode) {
     if (ns_hdr(resp, cap, P9_HDR_LEN + 4, P9_RLERROR, tag) < 0) return -1;
     ns_put32(resp + P9_HDR_LEN, ecode);
     return (int)(P9_HDR_LEN + 4);
+}
+
+static int ns_ref(const struct Spoor *s) {
+    return s ? __atomic_load_n(&s->ref, __ATOMIC_ACQUIRE) : -1;
 }
 
 static u8 ns_payload(u32 i) { return (u8)(i * 7u + 1u); }
@@ -261,6 +270,10 @@ static int ns_responder(void *ctx, const u8 *req, size_t req_len,
         } else if (f->kind == NS_DATA) {
             g_ns.data_opens++;
             g_ns.data_intr = intr;
+            if (g_ns.watch) {
+                g_ns.watch_ref = ns_ref(g_ns.watch);
+                g_ns.watch     = NULL;
+            }
             if (g_ns.swap_in) {
                 (void)handle_close(g_ns.swap_p, (hidx_t)g_ns.swap_fd);
                 g_ns.swap_got = handle_alloc(g_ns.swap_p, KOBJ_SPOOR, RIGHT_READ,
@@ -1260,10 +1273,6 @@ static const struct Spoor *ns_row_ctl(const struct viv_socktab *tab, s64 fd) {
     return NULL;
 }
 
-static int ns_ref(const struct Spoor *s) {
-    return s ? __atomic_load_n(&s->ref, __ATOMIC_ACQUIRE) : -1;
-}
-
 // A peer thread's dup3(file, sockfd) installs the file BEFORE it drops the
 // socket's row, so for a moment the number's row says "socket" while its slot
 // holds the file. An arm that read the row in that moment pins the file; each arm
@@ -1656,11 +1665,13 @@ void test_vivsock_connect_commits_a_realiased_row(void) {
 // two buffers at 0x200 and 0x300, a long one in the pages behind.
 // ---------------------------------------------------------------------------
 enum { RM_CUT, RM_FITS, RM_FULL, RM_NO_ROOM, RM_LONG, RM_PEER, RM_EMPTY, RM_STREAM, RM_END,
-       RM_NO_NAME, RM_TOO_MANY, RM_LEGS };
+       RM_NO_NAME, RM_TOO_MANY, RM_CLOSED, RM_CONNECTED, RM_POOR, RM_POOR_DGRAM, RM_LEGS };
 static struct {
     struct Proc  *p;
     u64           va;
-    s64           udp, conn, tcp;
+    s64           udp, conn, tcp, closes, connects;
+    int           refs, held;                        // on udp's ctl: before, and at `data`'s open
+    bool          met[2];
     volatile u32  done;
     volatile bool exited;
     bool          there;
@@ -1722,6 +1733,39 @@ static void rm_entry(void) {
         u8 b = 0;
         if (uaccess_copy_in(&b, va + PAGE_SIZE + i, 1) == 0 && b == ns_payload(i)) g_rm.long_ok++;
     }
+
+    // A peer thread between the look at the row and the pin of its ctl.
+    rm_vec(0, va + 0x200, 10); rm_vec(1, 0, 0); rm_vec(2, va + 0x300, 30);
+    viv_sock_pin_hook_for_test(ns_peer_at_pin);
+    if (ns_peer_arm(g_rm.p, VIV_NET_UDP, 6, PEER_CLOSES))
+        rm_run(RM_CLOSED, g_rm.closes, 25, 3, 16, true);
+    g_rm.met[0] = g_peer.done;
+    ns_peer_settle();
+    if (ns_peer_arm(g_rm.p, VIV_NET_UDP, 7, PEER_CONNECTS))
+        rm_run(RM_CONNECTED, g_rm.connects, 25, 3, 16, true);
+    g_rm.met[1] = g_peer.done;
+    ns_peer_settle();
+    viv_sock_pin_hook_for_test(NULL);
+    g_peer.p = NULL;
+
+    const struct Spoor *ctl = ns_row_ctl(g_rm.p->socktab, g_rm.udp);
+    g_rm.refs = ctl ? ns_ref(ctl) : 0;
+    g_ns.watch     = ctl;
+    g_ns.watch_ref = 0;
+    rm_run(RM_FITS, g_rm.udp, 25, 3, 16, true);
+    g_rm.held  = g_ns.watch_ref;
+    g_ns.watch = NULL;
+
+    // No budget, and one page left in the pool.
+    rm_vec(0, va + PAGE_SIZE, 2 * PAGE_SIZE);
+    (void)image_cache_evict_idle_for_test();
+    g_rm.p->bounce_bytes = PROC_BOUNCE_MAX;
+    const u32 room = capacity_pool_pages() - capacity_pool_charged() - 1u;
+    capacity_pool_park_for_test(room);
+    rm_run(RM_POOR,       g_rm.tcp, 6000, 1, 16, true);
+    rm_run(RM_POOR_DGRAM, g_rm.udp, 6000, 1, 16, true);
+    capacity_pool_unpark_for_test(room);
+    g_rm.p->bounce_bytes = 0;
     g_rm.done = 1;
     test_thread_park_terminal(&g_rm.exited);
 }
@@ -1755,8 +1799,11 @@ void test_vivsock_recvmsg_scatters_one_datagram(void) {
     g_rm.udp  = ns_socket(p, VIV_NET_UDP, 3, VIV_SOCK_FRESH);
     g_rm.conn = rm_connected(p, VIV_NET_UDP, 4);
     g_rm.tcp  = rm_connected(p, VIV_NET_TCP, 5);
+    g_rm.closes   = ns_socket(p, VIV_NET_UDP, 6, VIV_SOCK_FRESH);
+    g_rm.connects = ns_socket(p, VIV_NET_UDP, 7, VIV_SOCK_FRESH);
     // It has sent once, to a server that is not the one that answers.
     bool ok = ns_row(p, g_rm.udp, &e) && g_rm.conn >= 0 && g_rm.tcp >= 0 &&
+              g_rm.closes >= 0 && g_rm.connects >= 0 &&
               viv_socktab_record_remote(p->socktab, (s32)g_rm.udp, e.epoch, 0x0A000002u, 80);
     s64 va = sys_burrow_attach_for_proc(p, 3 * PAGE_SIZE);
     g_rm.va = (u64)va;
@@ -1768,7 +1815,7 @@ void test_vivsock_recvmsg_scatters_one_datagram(void) {
     }
     ns_free(p);
 
-    TEST_ASSERT(t != NULL, "three sockets, pages and a thread");
+    TEST_ASSERT(t != NULL, "five sockets, pages and a thread");
     TEST_ASSERT(g_rm.there, "the message was there");
     TEST_EXPECT_EQ(g_rm.rc[RM_CUT], 40, "a longer datagram fills the vector");
     TEST_EXPECT_EQ(g_rm.mh[RM_CUT].msg_flags, VIV_MSG_TRUNC, "and says that it was longer");
@@ -1815,4 +1862,17 @@ void test_vivsock_recvmsg_scatters_one_datagram(void) {
     TEST_EXPECT_EQ(g_rm.mh[RM_NO_NAME].msg_namelen, 16u, "its length is not touched");
     TEST_EXPECT_EQ(g_rm.rc[RM_TOO_MANY], -(s64)T_E_INVAL, "one entry too many");
     TEST_EXPECT_EQ(g_rm.reads[RM_TOO_MANY], 0u, "takes no datagram");
+
+    TEST_ASSERT(g_rm.met[0] && g_rm.met[1], "a peer closed one socket and connected another");
+    TEST_EXPECT_EQ(g_rm.rc[RM_CLOSED], -(s64)T_E_BADF, "the closed one is no descriptor");
+    TEST_EXPECT_EQ(g_rm.reads[RM_CLOSED], 0u, "and nobody's datagram is taken");
+    TEST_EXPECT_EQ(g_rm.rc[RM_CONNECTED], 25, "the connected one is read");
+    TEST_EXPECT_EQ(g_rm.asked[RM_CONNECTED], 41u, "as such, with no header before it");
+    TEST_ASSERT(rm_sockaddr_is(g_rm.name[RM_CONNECTED], 16, g_ns_peer, 80), "from its peer");
+    TEST_ASSERT(g_rm.refs > 0, "an unconnected socket has its ctl");
+    TEST_EXPECT_EQ(g_rm.held, g_rm.refs + 1, "which the call holds while it opens `data` by number");
+    TEST_EXPECT_EQ(g_rm.rc[RM_POOR], (s64)PAGE_SIZE, "with a page left a stream gives a page");
+    TEST_EXPECT_EQ(g_rm.asked[RM_POOR], (u32)PAGE_SIZE, "of which it was asked");
+    TEST_EXPECT_EQ(g_rm.rc[RM_POOR_DGRAM], -(s64)T_E_NOMEM, "a datagram is refused");
+    TEST_EXPECT_EQ(g_rm.reads[RM_POOR_DGRAM], 0u, "and still there");
 }

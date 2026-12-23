@@ -1689,9 +1689,8 @@ pub unsafe fn t_dup(oldfd: i64, rights: u32) -> i64 {
 //   = 0  : EOF (peer closed write side)
 //   < 0  : error (-1 on invalid fd / bad buf / fault)
 //
-// Per-call cap is 128 KiB (kernel-side SYS_RW_MAX, CF-3 A; the 9P
-// transport clamps a single RPC's payload below that, so short reads
-// stay normal); userspace loops for larger transfers.
+// A file whose bytes are stored is read to `len` or its end. A pipe, a
+// terminal, a socket or a served file gives what it has: loop for more.
 //
 // Safety: caller must ensure `buf` points to at least `len` writable
 // bytes in valid user-VA memory.
@@ -3488,7 +3487,7 @@ pub unsafe fn t_lseek(spoor_fd: i64, offset: i64, whence: u32) -> i64 {
 // offset `off` (#37). The per-Spoor cursor is neither read nor advanced.
 // Returns bytes read (>0), 0 at EOF, -1 / -errno on error -- including
 // off < 0 and a non-seekable Dev (the POSIX ESPIPE shape: pread on a
-// pipe fails). Per-call cap is SYS_RW_MAX (128 KiB, CF-3 A); loop for more.
+// pipe fails). As t_read for how much one call gives.
 #[inline(always)]
 pub unsafe fn t_pread(spoor_fd: i64, buf: *mut u8, len: usize, off: i64) -> i64 {
     let mut x0: i64 = spoor_fd;

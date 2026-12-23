@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -792,9 +792,11 @@ else on the surface, and nothing but that comment binds them.
 Oversize arguments get one of two dispositions, and the file is explicit about
 which is right for which kind of call.
 
-**Clamp** is correct for byte I/O: read, write, pread and pwrite clamp to the
-128 KiB transfer maximum and return the count, because a short transfer is what
-POSIX promises and the caller loops.
+**Go on** is correct for byte I/O: read, write, pread and pwrite move a longer call
+in steps of the 128 KiB transfer maximum ([[sub-kernel-syscall-dispatch]]). A write
+returns once all of it is taken. Only the call's whole length is clamped, at
+0x7ffff000 as on Linux. Until 2026-12-23 one step was the call, and the caller was to
+loop, which a program that takes a short write for a full disk does not.
 
 **Refuse** is correct where a short result is meaningless or dangerous, and the
 header argues this twice, in two separate chunks, about two different fields.
@@ -833,7 +835,7 @@ assertion naming it, but the descriptor that contains an array of eight of them
 asserts that the following field sits at offset 128, which forces each window to
 be exactly 16 bytes. That is real pinning, just indirect.
 
-The bounds constants are the other half of the ABI: a 128 KiB transfer maximum,
+The bounds constants are the other half of the ABI: a 128 KiB transfer step,
 a 4 KiB stack-scratch bound that three calls are deliberately held at, a 1 KiB
 path maximum, a 256-byte binary name, 512 argv entries in 64 KiB of data, 16
 inheritable descriptors.
