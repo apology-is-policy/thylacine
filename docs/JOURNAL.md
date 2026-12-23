@@ -23,6 +23,22 @@ needed the operator.
 
 ---
 
+## 2026-12-23 (corona, 02:22Z-03:11Z): two conditions that each looked dead
+
+- **The rebuilt reader had a silent form of its own (S29-376), and a random mutant found it.** With `#define T9(x) *`, the line `cnt = T9((u32){ 1 }) gp;` reads the device and the draft said nothing. Two causes in series: the search for a macro beside the
+  pointer took the brace of a compound literal for the start of the statement, and `((u32){ 1 })` passed for a cast because only its words were read. Where a statement ends is computed once for a file now, and an initializer's braces end none.
+- **Then I opened one myself, by tidying (S29-377).** Planted faults had called two conditions of one test dead: with either gone, nothing changed. I cut both. Each was dead only while the other stood, and `*(volatile u32 *restrict){ 0 }` passed in silence. The
+  comparison with 30,127 known texts showed it a minute later. A third cut of the same step was wrong in the same way and I put it back by reasoning, before any run. A fault run plants one fault at a time, so it cannot see this: cut one, ask the oracle, then the next.
+- **A generator that does not sample.** My fuzzers draw at random. The new one writes EVERY expression of up to n tokens around the pointer, with macros and compound literals as tokens, in six kinds of statement. Up to four tokens, around a name, a cast, a member
+  and an array's element: 213,888 texts, no difference from clang. Up to five around a name: 1,907,364 texts in 15 minutes on the Pi, on a draft three small edits older: nothing silent, two forms told some columns off. One of the two is mended (S29-379), the other
+  is in the docstring.
+- **Two smaller ones:** a cast that a macro makes took the volatile away unseen (S29-378); a `++` ended a cast's operand too early (S29-379).
+- **Checked on the pinned file** (1,033 lines with its self-test, md5 aa5adeb8): 647 texts, 296 of them through clang, and 41 trees; the kernel's 415 files, 0 errors; round 33's units all refused; 515 foreign files as they stand and preprocessed, three differences,
+  all a volatile array in RAM by its own address. Not run on it yet: the clang half over the kernel, green on the draft of 01:08Z.
+- **A correction:** I told the operator at 02:47Z that six of the four-token texts were told some columns off. Those six came from the five-token run, then under way. At four tokens there is no difference.
+- **I blurred a neighbour's figures.** My planted faults ran on the Mac while aux, who held it, measured how fast a guest runs. They were low-priority and allowed, and still in the way. I stopped them when aux asked, gave the times, and moved the work to the Pi.
+- **Open:** round 34 reads the pinned file since 03:11Z. Nothing is installed or pushed.
+
 ## 2026-12-23 (corona, 01:41Z-02:18Z): count the arms, not only the forms
 
 - **Round 33 is in: 12 silent forms, one gap for inline assembly, seven minor points; the close is dirty.** I repeated every form beside clang before fixing any: all silent in my draft too. Nine of the thirteen pass in the installed gate as well, by the
