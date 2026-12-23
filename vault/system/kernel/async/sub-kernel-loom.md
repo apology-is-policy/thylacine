@@ -554,8 +554,9 @@ Witnesses: `9p_client.loom_streams_keep_their_ops`, `9p_client.loom_held_op_reap
 the reap, the re-arm, the chain, the free, the poll thread and the deferred wakes out of `loom.c` and
 `poll.c` and runs them with two or three program threads, two servers and the poll thread, under ASan and
 under ThreadSanitizer. Its server answers nothing while a driver of the ring could still take something, and
-its sleeper looks again only when it is woken, so a driver that sleeps over an entry, a stream's next shot or
-room it was not told of is a stall. `tools/test-loom-ops.py` runs one driver against the order rules, with no
+its sleeper looks again only when it is woken, so a driver that sleeps over an entry, a stream's next shot, a
+held op whose turn has come or room it was not told of is a stall. It does not ask whether LINK and DRAIN keep
+their order. `tools/test-loom-ops.py` runs one driver against the order rules, with no
 exception for when an entry was taken, and counts the op and chain lists after every step. Both run on every
 build; planted faults for each in `tools/test-host-boundaries.sh`. Neither has the real 9P client or ARM's
 weaker ordering. A cut function that is renamed, or a new one that a cut one calls, needs its name in the

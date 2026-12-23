@@ -5,9 +5,10 @@ under ASan+UBSan and under ThreadSanitizer. A lost wake shows as a stall: the do
 answers nothing while a driver of the ring could still take something, and a sleeper looks again
 only when it is woken. Not an ARM memory model.
 
-The clean leg runs a few seconds per sanitizer and has to have met every situation it is for.
+The clean leg runs a few seconds per sanitizer and has to have met every situation in MET.
 Each mutant takes one wake, one re-check or one count out, and runs seed after seed until the
-model refuses it; one that no seed refuses fails the driver.
+model refuses it; one that no seed refuses fails the driver. The unchanged code runs under each
+mutant's own settings too: a model that stalls there by itself would refuse everything.
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -51,6 +52,7 @@ ADAPT=[
 ANY,LINKED,STATS=0,1,2
 WAKE='    if (posted == 0) poll_wake_deferred(&l->cq_owed);\n    spin_unlock(&l->lock);\n'
 KICK='        wakeup(&l->sqpoll_park);\n    } else {\n'
+HELD_SQE=' || l->chain != NULL ||\n                        __atomic_load_n(&sqh->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;\n'
 # name, sanitizer, percent of polled rings, shape of ring and program, edits. Which of its symptoms
 # a mutant shows first is chance, so a stall, a failed check and a sanitizer's report all count.
 MUTANTS=[
@@ -64,17 +66,20 @@ MUTANTS=[
  ('reaps-unwoken','address',0,STATS,[('    if (moved) poll_wake_deferred(&l->cq_owed);\n','')]),
  ('chain-end-unwoken','address',40,LINKED,[('    if (gave) poll_wake_deferred(&l->cq_owed);\n','')]),
  ('kick-once','address',100,ANY,[('            if (held) wakeup(&l->sqpoll_park);\n','')]),
+ ('kick-no-sqe','address',100,ANY,[(HELD_SQE,' || l->chain != NULL;\n')]),
+ ('kick-no-rearm','address',100,ANY,[('            bool held = __atomic_load_n(&l->rearm_pending, __ATOMIC_ACQUIRE) != 0u || ','            bool held = ')]),
+ ('kick-no-chain','address',100,LINKED,[(HELD_SQE,' ||\n                        __atomic_load_n(&sqh->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;\n')]),
  ('min-unbounded','address',100,ANY,[('    if (min_complete > l->cq_entries) min_complete = l->cq_entries;\n','')]),
  ('flag-cleared','address',100,ANY,[(KICK,'        struct loom_ring_hdr *mh = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);\n'
    '        __atomic_fetch_and(&mh->flags, ~(u32)LOOM_RING_SQ_NEED_WAKEUP, __ATOMIC_RELEASE);\n'+KICK)]),
 ]
-CLEAN_SECONDS,CLEAN_RINGS=3,60
-MUTANT_SECONDS,MUTANT_SEEDS,MUTANT_JOBS=5,24,3
+CLEAN_SECONDS,CLEAN_RINGS=3,100
+MUTANT_SECONDS,MUTANT_RINGS,MUTANT_SEEDS,MUTANT_JOBS=5,300,24,3
 # Watchdog turns of 20 ms without progress. A clean ring waits half a minute's worth before it is
 # called a stall; a mutant's is called sooner, for there the stall is what we look for.
 CLEAN_PATIENCE,MUTANT_PATIENCE=1500,150
 # A run that never met these proves nothing about them.
-MET=['rings','polled','ops','streams','more','pumped','by_another_reader','refused','withheld','sleeps','stats']
+MET=['rings','polled','one_waiter','links','kicks','ops','streams','more','pumped','by_another_reader','refused','withheld','sleeps','stats']
 
 def cut(src,names):
     found=sorted((src.index(f),f) for f in (helper.function(src,n) for n in names))
@@ -125,7 +130,7 @@ def main():
             name,sanitizer,polled,shape,edits=m
             exe=build(tmp,name,sanitizer,edits)
             for seed in range(a.seed,a.seed+MUTANT_SEEDS):
-                r=run(exe,name,MUTANT_SECONDS,0,seed,3,polled,shape,MUTANT_PATIENCE)
+                r=run(exe,name,MUTANT_SECONDS,MUTANT_RINGS,seed,3,polled,shape,MUTANT_PATIENCE)
                 if r.returncode:break
             else:return False,f'{name}: {MUTANT_SEEDS} seeds of {MUTANT_SECONDS} s each and the model saw nothing'
             why=next((l for l in r.stderr.splitlines() if l.startswith('FAIL ') or sanitizer_cc.REPORT.search(l)),None)
@@ -133,7 +138,15 @@ def main():
         chosen=[m for m in MUTANTS if m[0]==a.only] if a.only else MUTANTS if a.mutants else []
         assert chosen or not a.only,('no such mutant',a.only)
         bad=0
+        settings=sorted({m[1:4] for m in chosen})
+        def control(k):
+            sanitizer,polled,shape=k;name=f'control-{sanitizer}-{polled}-{shape}'
+            return k,run(controls[sanitizer],name,MUTANT_SECONDS,MUTANT_RINGS,a.seed,3,polled,shape,MUTANT_PATIENCE)
+        controls={s:build(tmp,'control',s,[]) for s in sorted({k[0] for k in settings})}
         with ThreadPoolExecutor(MUTANT_JOBS) as ex:
+            for k,r in ex.map(control,settings):
+                sanitizer_cc.check(f'control {k}',r,None)
+                print(f'PASS control: the unchanged code, {k[0]} sanitizer, {k[1]} percent polled, shape {k[2]}',flush=True)
             for ok,line in ex.map(refuse,chosen):
                 bad+=not ok;print(('PASS ' if ok else 'FAIL ')+line,flush=True)
         if bad:sys.exit(1)

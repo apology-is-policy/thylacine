@@ -351,8 +351,9 @@ enum {
 
 // Ring runtime flags (loom_ring_hdr.flags). SQ_NEED_WAKEUP: the SQPOLL thread
 // idled; userspace must SYS_LOOM_ENTER to wake it (Loom-4). A program that goes by
-// the flag loads it after its sq_tail (or cq_head) store is visible: a release store
-// and an acquire load do that on ARM64, plain or relaxed accesses do not.
+// the flag loads it after its sq_tail (or cq_head) store is visible: both sequentially
+// consistent, or a full fence between them. A release store and an acquire load are not
+// enough: from ARMv8.3 a compiler may let the load (LDAPR) pass the store.
 #define LOOM_RING_SQ_NEED_WAKEUP  (1u << 0)
 
 // =============================================================================

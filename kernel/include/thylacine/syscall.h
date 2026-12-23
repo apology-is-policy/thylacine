@@ -1564,7 +1564,8 @@ enum {
     //                       death-interruptible (#811).
     //   x3 = flags        : LOOM_ENTER_* (LOOM_ENTER_GETEVENTS / _NONBLOCK).
     // Returns the number of SQEs accepted (>= 0; a slot with a bad index is consumed,
-    // counted in `dropped` and not here), -T_E_BADF when loom_fd names
+    // counted in `dropped` and not here; always 0 on an SQPOLL ring; a private ring
+    // counts what it consumed, ASYNC-SERVICE-ABI.md), -T_E_BADF when loom_fd names
     // no ring (a descriptor wider than an index names none), or -T_E_INVAL
     // for an unknown flag; to_submit, min_complete and flags are refused
     // (-T_E_INVAL), never truncated, when they do not fit 32 bits. Per-op

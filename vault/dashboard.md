@@ -128,8 +128,8 @@ Generated — do not edit between the markers (`quaestor render`).
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r5-fixes]] — B-4 audit round 5: a ring's driver sees what a sibling gave back, and an ENTER does not sleep over its own entries
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r6-fixes]] — B-4 audit round 6: the poll thread does not follow its owner's address space, and no ENTER sleeps over what it could take
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r7-fixes]] — B-4 audit round 7: an ENTER on a polled ring tells the poll thread of room before it sleeps
+- 2026-12-23 [[chg-2026-12-23-b4-audit-r8]] — B-4 audit round 8: clean; the threaded ring model sees every reason for the second kick
 - 2026-12-23 [[chg-2026-12-23-loom-host-models]] — Loom's ring code runs under real threads on the host, on every build
 - 2026-12-23 [[chg-2026-12-23-loom-ring-ops]] — A Loom ring's operations are its own, and as many as its completion queue has entries
 - 2026-12-15 [[chg-2026-12-15-account-query-fids]] — The memory account counts its fid slots, and ACCOUNT_QUERY version 2 reports them
-- 2026-12-14 [[chg-2026-12-14-hw-creates-answer-eacces]] — The hardware creates refuse authority with EACCES, the commit's answer given once
 <!-- generated:end -->

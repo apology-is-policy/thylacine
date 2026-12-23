@@ -4,7 +4,7 @@ type: chg
 title: "B-4 audit round 7: an ENTER on a polled ring tells the poll thread of room before it sleeps"
 date: 2026-12-23
 arc: arc-boosty
-commits: ["*(pending)*"]
+commits: ["143abb2a8"]
 touched:
   - sub-kernel-loom
 established: []

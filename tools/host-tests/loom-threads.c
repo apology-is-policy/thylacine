@@ -1,12 +1,14 @@
 // A Loom ring under real threads. The functions at ACTUAL_LOOM are cut out of kernel/loom.c and
 // kernel/poll.c, so what runs here is the kernel's own drain, wait, fan-in, chain, re-arm and SQPOLL
-// code. Stand-ins: the 9P client (a lock, a reader role, requests out, frames in), sleep and wakeup
-// (a sleeper looks again only when it is woken, so a missing wake is a stall), memory (malloc, so
-// the sanitizer sees a use after free), and a program whose threads share one ring.
+// code. Stand-ins: the 9P client (a lock, a reader role, requests out, frames in), loom_submit_one
+// (what an op pins, and its submit), sleep and wakeup (a sleeper looks again only when it is woken,
+// so a missing wake is a stall), memory (malloc, so the sanitizer sees a use after free), and a
+// program whose threads share one ring.
 //
 // What it can show: a sleeper left over something it could take, an op ended twice or never, an
 // overfilled CQ, a lock held across a call that may sleep, a use after free, a data race.
-// What it cannot: ARM ordering weaker than the host's, and anything of the real 9P client.
+// What it cannot: ARM ordering weaker than the host's, anything of the real 9P client, and whether
+// LINK and DRAIN keep their order (loom-ops.c asks that, of one driver).
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -120,24 +122,26 @@ static u64 now(void) {
 }
 #define timer_now_ns now
 
-static u64 g_progress, n_sleeps;
+static u64 g_progress, n_sleeps, n_kicks;
 static void count(u64 *c) { __atomic_fetch_add(c, 1, __ATOMIC_RELAXED); }
 static void progress(void) { count(&g_progress); }
 
 // Who sleeps in an ENTER, and up to which SQ position it offered slots that it still owes.
 #define MAX_USERS 3
 #define KTHREAD   MAX_USERS
-static _Thread_local u32 t_owed, t_offer, t_me;
+// And the cq_head it can have seen: the one of a moment before its last look.
+static _Thread_local u32 t_owed, t_offer, t_me, t_head;
 static struct {
     spin_lock_t lock;
     bool asleep[MAX_USERS + 1], owes[MAX_USERS + 1];
-    u32 offer[MAX_USERS + 1];
+    u32 offer[MAX_USERS + 1], head[MAX_USERS + 1];
 } g_sleepers;
 static void note_asleep(bool on) {
     spin_lock(&g_sleepers.lock);
     g_sleepers.asleep[t_me] = on;
     g_sleepers.owes[t_me] = on && t_owed;
     g_sleepers.offer[t_me] = t_offer;
+    g_sleepers.head[t_me] = t_head;
     spin_unlock(&g_sleepers.lock);
 }
 
@@ -181,7 +185,9 @@ int tsleep(struct Rendez *r, int (*cond)(void *), void *arg, u64 deadline) {
     return 0;
 }
 int sleep(struct Rendez *r, int (*cond)(void *), void *arg) { return tsleep(r, cond, arg, ~0ull); }
+static void note_kick(const struct Rendez *r);
 int wakeup(struct Rendez *r) {
+    note_kick(r);
     spin_lock(&r->lock);
     struct Thread *t = r->waiter;
     r->waiter = NULL;
@@ -225,7 +231,7 @@ static u64 g_loom_destroyed;
 static u32 g_loom_sqpoll_exit_hold;
 u32 g_loom_fanin_test_cap;
 static void loom_no_op_point(struct Loom *l) { (void)l; }
-static void loom_fanin_test_stall_point(void) {}
+static void loom_fanin_test_stall_point(void);    // on an SQPOLL ring: just before a look
 bool loom_is_private(const struct Loom *l) {
     (void)l;
     return false;
@@ -384,7 +390,22 @@ static void p9_client_reader_unhook(struct p9_client *c, struct p9_reader_hook *
     h->place = P9_HOOK_NONE;
 }
 
-// Whether a driver could take something now: an SQE there is room for, or a stream's next shot.
+// Whether a held op could go now, its gates as loom_admit_chain has them; `lock` held.
+static bool chain_can_go(struct Loom *l, bool op) {
+    struct chain_prior before = {false, false};
+    struct loom_chain_op *prev = NULL;
+    for (struct loom_chain_op *e = l->chain; e; prev = e, e = e->chain_next) {
+        chain_pass(&before, prev);
+        if (e->state != LOOM_CHAIN_HELD) continue;
+        if (e->broken || (prev && prev->link && chain_entry_failed(prev))) return true;
+        if (prev && prev->link && prev->state != LOOM_CHAIN_DONE_OK) continue;
+        if (loom_chain_drain_admits(l, e, &before)) return op;
+    }
+    return false;
+}
+
+// Whether a driver could take something now: an SQE there is room for, a stream's next shot, or an
+// op held for its order whose turn has come.
 // With only_sleepers the question is about threads already asleep in an ENTER: an SQE counts only
 // when one of them offered its slot and still owes it, for nobody has to notice an SQE that was
 // published after it slept.
@@ -407,7 +428,7 @@ static bool takeable(struct Loom *l, bool only_sleepers) {
         spin_unlock(&g_sleepers.lock);
         room = room && any;
     }
-    bool yes = room && ((sqe && l->chain_free && op) || l->rearm_pending != 0);
+    bool yes = room && ((sqe && l->chain_free && op) || l->rearm_pending != 0 || chain_can_go(l, op));
     spin_unlock(&l->lock);
     return yes;
 }
@@ -494,12 +515,31 @@ static struct {
     u32 posted[MAX_OPS], more[MAX_OPS], limit[MAX_OPS];
 } R;
 // The server answers nothing of a ring while a driver of it could still take something, so a
-// driver asleep over either is a stall and not a delay. Not where the others only reap: room made
-// under a sleeper is seen at the next ENTER (LOOM.md 8.2), and there none has to come.
+// driver asleep over that is a stall and not a delay. One limit is allowed for: room made under a
+// sleeper, after its last look, is seen at the next ENTER (LOOM.md 8.2), and where the others only
+// reap none has to come. So there the server waits only while user 0 is about to enter, or somebody
+// sleeps whose last look had all the room there is.
 static bool withheld(struct p9_rpc *r) {
-    return !(R.polled && R.one_waiter) && takeable(((struct loom_async_op *)r)->loom, false);
+    struct Loom *l = ((struct loom_async_op *)r)->loom;
+    if (!takeable(l, false)) return false;
+    if (!R.polled || !R.one_waiter) return true;
+    u32 head = __atomic_load_n(&((struct loom_ring_hdr *)R.mem)->cq_head, __ATOMIC_SEQ_CST);
+    spin_lock(&g_sleepers.lock);
+    bool told = !g_sleepers.asleep[0];
+    for (u32 i = 0; i < MAX_USERS; i++) told = told || (g_sleepers.asleep[i] && g_sleepers.head[i] == head);
+    spin_unlock(&g_sleepers.lock);
+    return told;
 }
-static u64 n_rings, n_polled, n_ops, n_streams, n_more, n_stats, n_stats_held;
+static _Thread_local bool t_looks;
+static void loom_fanin_test_stall_point(void) {
+    t_head = __atomic_load_n(&((struct loom_ring_hdr *)R.mem)->cq_head, __ATOMIC_SEQ_CST);
+    t_looks = true;
+}
+// An ENTER's kick of the poll thread from its wait, not the one it begins with.
+static void note_kick(const struct Rendez *r) {
+    if (t_looks && t_me != KTHREAD && R.l && r == &R.l->sqpoll_park) count(&n_kicks);
+}
+static u64 n_rings, n_polled, n_one_waiter, n_links, n_ops, n_streams, n_more, n_stats, n_stats_held;
 
 // A directory op asks its parent's mode first: a round trip with nothing but the op's reservation
 // to show for it. This server answers it late, never while a sibling sleeps over what it could take.
@@ -609,6 +649,7 @@ static void new_ring(void) {
         if (!t || pthread_create(&pt, NULL, kthread, l)) die("no kthread");
         t->pt = pt;
         n_polled++;
+        n_one_waiter += R.one_waiter;
     }
 }
 
@@ -653,7 +694,10 @@ static void publish(void) {
             e.offset = R.limit[id];
             n_streams++;
         }
-        if (rnd() % 100 < R.link_percent) e.flags |= rnd() % 2 ? LOOM_SQE_LINK : LOOM_SQE_DRAIN;
+        if (rnd() % 100 < R.link_percent) {
+            e.flags |= rnd() % 2 ? LOOM_SQE_LINK : LOOM_SQE_DRAIN;
+            n_links++;
+        }
         sqes[slot] = e;
         __atomic_store_n(&array[slot], slot, __ATOMIC_RELEASE);
         R.published++;
@@ -683,7 +727,10 @@ static void use_ring(void) {
     for (;;) {
         spin_lock(&R.user);
         bool reaped = reap();
-        if (rnd() % 4) publish();
+        // one_waiter: user 0 alone publishes and enters, the others reap and make no call, so
+        // nothing they do tells the kernel of the room they make. User 0's ENTER has to see it.
+        bool only_reaps = R.polled && R.one_waiter && t_me != 0;
+        if (!only_reaps && rnd() % 4) publish();
         bool done = R.ended == R.want;
         u32 offered = R.sq_tail, n = offered - __atomic_load_n(&h->sq_head, __ATOMIC_ACQUIRE);
         spin_unlock(&R.user);
@@ -692,9 +739,6 @@ static void use_ring(void) {
             // A program on a polled ring goes by the kthread's flag; by_flag: by that alone while
             // the SQ holds something, so a flag that lies leaves the ring deaf.
             bool parked = __atomic_load_n(&h->flags, __ATOMIC_SEQ_CST) & LOOM_RING_SQ_NEED_WAKEUP;
-            // one_waiter: the others make no call while they have nothing to submit, so nothing they
-            // do tells the kernel of the room their reaping made. User 0's ENTER has to see it.
-            bool only_reaps = R.one_waiter && t_me != 0 && !n;
             if (only_reaps || (!parked && ((n && R.by_flag) || rnd() % 3))) {
                 sched_yield();
                 continue;
@@ -710,6 +754,7 @@ static void use_ring(void) {
         spin_unlock(&R.handle);
         if (!open) return;
         t_offer = offered;
+        t_looks = false;
         int rc = loom_enter(l, n, rnd() % 5 ? 1 : rnd() % (R.cq + 3), rnd() % 6 ? 0 : LOOM_ENTER_NONBLOCK);
         if (rc < 0) die("an ENTER returned %d", rc);
         if (rc) progress();
@@ -828,7 +873,9 @@ int main(int argc, char **argv) {
     __atomic_store_n(&g_stop, true, __ATOMIC_RELEASE);
     for (u32 i = 0; i < CLIENTS; i++) pthread_join(servers[i], NULL);
     pthread_join(dog, NULL);
-    printf("{\"rings\": %llu, \"polled\": %llu, \"ops\": %llu, \"streams\": %llu, \"more\": %llu, "
+    printf("{\"one_waiter\": %llu, \"links\": %llu, \"kicks\": %llu, ", (unsigned long long)n_one_waiter,
+           (unsigned long long)n_links, (unsigned long long)n_kicks);
+    printf("\"rings\": %llu, \"polled\": %llu, \"ops\": %llu, \"streams\": %llu, \"more\": %llu, "
            "\"replies\": %llu, \"pumped\": %llu, \"by_another_reader\": %llu, \"refused\": %llu, "
            "\"withheld\": %llu, \"sleeps\": %llu, \"stats\": %llu, \"stats_held\": %llu}\n",
            (unsigned long long)n_rings, (unsigned long long)n_polled, (unsigned long long)n_ops,

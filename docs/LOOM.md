@@ -626,7 +626,6 @@ loop:
                         kthread's Rendez until a hook flag, the CQ flag,
                         sq_tail or cq_head moved since the sample, or stop
   else:
-     give back the chain entries of what ended meanwhile
      set LOOM_RING_SQ_NEED_WAKEUP; park on the kthread's Rendez until work
        the CQ has room for (an SQE, a held re-arm or chain op), or stop (an
        ENTER wake-up re-checks)
@@ -681,7 +680,11 @@ submission); it wakes the idled kthread and,
 if `min_complete > 0`, sleeps on the CQ wait-list (death-interruptible, #811)
 until the target is met or nothing more can complete. It wakes the kthread again before each
 such sleep if work is held: the kthread parks over held work while the CQ is full, and the
-program may have reaped between the first wake and the look.
+program may have reaped between the first wake and the look. What can still complete is an op in
+flight, a held re-arm or a held chain op. An SQE the kthread has not taken yet is not counted, so
+an `ENTER` right after publishing one can return at once with nothing, and the program asks again.
+`poll(2)` on the ring only waits: a program that reaped while `NEED_WAKEUP` is set enters before it
+polls.
 
 `LOOM_RING_SQ_NEED_WAKEUP` is the kthread's: it sets the flag before it parks and clears it
 when it is awake. Until 2026-12-23 `ENTER` cleared it, and an `ENTER` with nothing new
