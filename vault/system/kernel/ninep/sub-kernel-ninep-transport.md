@@ -115,8 +115,11 @@ struct p9_transport_ops {
   `p9_transport_deadline` answers 0 for a NULL op and for a CLOSED transport,
   whose next send fails at once. Only srvconn has one; spoor, loopback and mq
   set NULL, and the designated-initializer tables zero it.
-- `server_starved` (2026-12-23; NULL-permitted): whether the server is held up
-  in a write because nobody reads its answers. Called under the session
+- `server_starved` (2026-12-23; NULL-permitted): whether bytes stand in the
+  backend that a server waited in vain to have read. True from the end of its
+  grace over a full backend until the last byte is read or the backend hangs
+  up, also after the server's own write has ended: the pump thread takes the
+  false for "nothing left to read" and lets the session go. Called under the session
   registry's lock: no sleep and no lock. Only srvconn has one
   (`srvconn_server_starved`, one atomic read). The four builders fill their
   table field by field over an uninitialised struct, so a new op must be set in

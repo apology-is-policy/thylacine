@@ -2762,6 +2762,7 @@ static struct SrvConn *volatile g_sd_cn;
 static u8             *g_sd_frame;       // SRVCONN_MSIZE bytes, allocated once
 static u32             g_sd_count;       // each read's length
 static volatile u32    g_sd_want;        // answers owed
+static u32             g_sd_cut;         // of the last one only so many bytes are sent; 0: all
 static volatile u32    g_sd_sent;        // answers delivered whole
 static volatile bool   g_sd_done, g_sd_exited;
 static struct sd_async g_sd_async[SD_READS];
@@ -2820,6 +2821,7 @@ static void sd_server(void) {
         for (u32 i = 0; i < 4u; i++) g_sd_frame[i] = (u8)(len >> (8u * i));
         g_sd_frame[5] = rq[5];
         g_sd_frame[6] = rq[6];
+        if (g_sd_cut && g_sd_sent + 1u == g_sd_want) len = g_sd_cut;
         if (srvconn_server_send_blocking(cn, g_sd_frame, (long)len) != (long)len) break;
         g_sd_sent++;
     }
@@ -2832,7 +2834,7 @@ static bool sd_setup(struct sd_rig *r) {
     if (!g_sd_frame) g_sd_frame = kzalloc(SRVCONN_MSIZE, 0);
     if (!g_sd_frame) return false;
     for (size_t i = 0; i < sizeof(g_sd_async); i++) ((u8 *)g_sd_async)[i] = 0;
-    g_sd_want = g_sd_sent = 0;
+    g_sd_want = g_sd_sent = g_sd_cut = 0;
     g_sd_done = g_sd_exited = false;
     r->who = make_test_proc();
     if (!r->who) return false;
@@ -2877,6 +2879,26 @@ static bool sd_serve(struct sd_rig *r, u32 answers) {
     r->server = test_kthread_create(sd_server);
     if (r->server) ready(r->server);
     return r->server != NULL;
+}
+
+// The reader's role, held by a reader that is not reading.
+static void sd_role_hold(struct sd_rig *r) {
+    spin_lock(&r->client->lock);
+    r->client->reader_active = true;
+    spin_unlock(&r->client->lock);
+}
+
+static void sd_role_leave(struct sd_rig *r) {
+    spin_lock(&r->client->lock);
+    r->client->reader_active = false;
+    spin_unlock(&r->client->lock);
+    p9_client_handoff_reader(r->client);
+}
+
+// The server has asked, and the pump thread sleeps on the role held above.
+static bool sd_role_awaited(struct sd_rig *r) {
+    return srvconn_server_starved(r->cn) && dev9p_poll_parked_for_test() &&
+           __atomic_load_n(&r->client->poll_hook.place, __ATOMIC_ACQUIRE) == P9_HOOK_ROLE;
 }
 
 // The session's last file closed. Every read is off the session by then.
@@ -2935,32 +2957,50 @@ void test_9p_srvconn_transport_orphaned_answers_free_the_server(void) {
     TEST_ASSERT(!srvconn_any_starved(), "no mark is left behind");
 }
 
-// The pump thread holds a reference on a session it reads for. Here the answer
-// that waits for room is the last: the thread reads it with all the others, and
-// after it no byte comes that would wake a thread parked over the empty ring. It
-// must let the session go by itself, or the session outlives its last user.
+// The pump thread holds a reference on a session it reads for, and must let it
+// go by itself once it has emptied the ring. The last answer here ends half-way,
+// so no byte ever comes that would wake a thread parked over the empty ring, and
+// the session would outlive its last user. One whole answer is taken by hand
+// before the thread may read: the server's wait ends, and the mark stands over
+// what is left, or the thread would drop the session with its ring unread.
 void test_9p_srvconn_transport_emptied_session_is_let_go(void) {
     struct sd_rig r;
-    bool premise = sd_setup(&r), done = false, empty = false, went = false;
+    bool premise = sd_setup(&r), awaited = false, done = false, stands = false;
+    bool empty = false, went = false;
     u32 marks = srvconn_marks_for_test();
     if (premise) {
-        u32 n = r.cn->s2c.cap / (P9_HDR_LEN + 4u + g_sd_count) + 1u;
-        premise = n <= SD_READS && sd_submit(&r, n) && sd_serve(&r, n);
-    }
-    if (premise) {
-        TEST_YIELD_UNTIL_SOFT(sd_done() && r.cn->s2c.count == 0);
-        done  = sd_done();
+        u32 len = P9_HDR_LEN + 4u + g_sd_count, cap = r.cn->s2c.cap;
+        u32 whole = cap / len, room = cap % len;
+        g_sd_cut = room + (len - room) / 2u;
+        sd_role_hold(&r);
+        premise = whole < SD_READS && sd_submit(&r, whole + 1u) && sd_serve(&r, whole + 1u);
+        if (premise) TEST_YIELD_UNTIL_SOFT(sd_role_awaited(&r));
+        awaited = sd_role_awaited(&r) && !sd_done();
+        u8 by_hand[256];
+        for (u32 got = 0; awaited && got < len;) {
+            u32 n = len - got < sizeof(by_hand) ? len - got : (u32)sizeof(by_hand);
+            long k = srvconn_client_recv_now(r.cn, by_hand, (long)n);
+            if (k <= 0) awaited = false;
+            else got += (u32)k;
+        }
+        if (awaited) TEST_YIELD_UNTIL_SOFT(sd_done());
+        done   = sd_done();
+        stands = srvconn_server_starved(r.cn);
+        marks  = srvconn_marks_for_test() - marks;
+        sd_role_leave(&r);
+        TEST_YIELD_UNTIL_SOFT(r.cn->s2c.count == 0);
         empty = r.cn->s2c.count == 0;
-        marks = srvconn_marks_for_test() - marks;
         TEST_YIELD_UNTIL_SOFT(dev9p_poll_parked_for_test());
         sd_close(&r);
         TEST_YIELD_UNTIL_SOFT(!srvconn_is_live(r.cn));
         went = !srvconn_is_live(r.cn);
     }
     bool gone = sd_teardown(&r);
-    TEST_ASSERT(premise, "premise: a session with one answer more than its ring holds");
-    TEST_ASSERT(done, "the server delivered them all");
-    TEST_EXPECT_EQ((u64)marks, 1ull, "it asked once");
+    TEST_ASSERT(premise, "premise: a session with half an answer more than its ring holds");
+    TEST_ASSERT(awaited, "premise: the pump thread sleeps on the held role, and one answer is taken");
+    TEST_ASSERT(done, "that let the server deliver the rest");
+    TEST_ASSERT(stands, "the mark stands over what is left");
+    TEST_EXPECT_EQ((u64)marks, 1ull, "the server asked once");
     TEST_ASSERT(empty, "the ring was read to its end");
     TEST_ASSERT(went, "the session was torn down at its last close");
     TEST_ASSERT(gone, "the rig went");
@@ -3021,19 +3061,12 @@ void test_9p_srvconn_transport_starved_server_waits_out_a_held_role(void) {
     struct sd_rig r;
     bool premise = sd_setup(&r) && sd_submit(&r, SD_READS), hooked = false, held = false;
     if (premise) {
-        spin_lock(&r.client->lock);
-        r.client->reader_active = true;
-        spin_unlock(&r.client->lock);
+        sd_role_hold(&r);
         premise = sd_serve(&r, SD_READS);
-        TEST_YIELD_UNTIL_SOFT(srvconn_server_starved(r.cn) && dev9p_poll_parked_for_test() &&
-                              __atomic_load_n(&r.client->poll_hook.place, __ATOMIC_ACQUIRE) ==
-                                  P9_HOOK_ROLE);
-        hooked = r.client->poll_hook.place == P9_HOOK_ROLE;
+        TEST_YIELD_UNTIL_SOFT(sd_role_awaited(&r));
+        hooked = sd_role_awaited(&r);
         held   = !sd_done();
-        spin_lock(&r.client->lock);
-        r.client->reader_active = false;
-        spin_unlock(&r.client->lock);
-        p9_client_handoff_reader(r.client);
+        sd_role_leave(&r);
         TEST_YIELD_UNTIL_SOFT(sd_done());
     }
     u32  sent = g_sd_sent;

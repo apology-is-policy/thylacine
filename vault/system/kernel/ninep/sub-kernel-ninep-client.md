@@ -819,8 +819,8 @@ Since 2026-10-06 a listed session's counters and tags read as numbers only to
 the principals at its two ends, the system principal and a hostowner
 ([[sub-kernel-devctl]], [[dec-2026-10-06-9p-sessions-ends]]).
 
-`p9_client_server_starved` says whether the session's server waits for somebody
-to read its answers (the transport's `server_starved`, no lock). The elected
+`p9_client_server_starved` says whether the session's server asked for a reader
+and has answers left unread (the transport's `server_starved`, no lock). The elected
 reader exists only while a caller waits; a server held up while nobody does gets
 the poll pump thread ([[sub-kernel-ninep-dev9p-poll]], docs/SRV-DRAIN-DESIGN.md).
 
