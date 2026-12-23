@@ -1307,6 +1307,7 @@ void test_vivarium_renameat_domain(void);
 void test_vivarium_dirent64_encode(void);
 void test_vivarium_getdents64_guards_uaccess(void);
 void test_vivarium_readv_writev_guard_iovec_array(void);
+void test_vivarium_a_vector_is_one_transfer(void);
 void test_vivarium_intr_class(void);
 void test_vivarium_fd_is_slow_cached(void);
 void test_vivarium_call_restartable(void);
@@ -1344,6 +1345,7 @@ void test_vivsock_ctl_verbs_meet_a_racing_peer(void);
 void test_vivsock_ctl_identity_travels_with_the_fd(void);
 void test_vivsock_connect_finished_by_a_peer(void);
 void test_vivsock_connect_commits_a_realiased_row(void);
+void test_vivsock_recvmsg_scatters_one_datagram(void);
 void test_vivarium_socktab_reset(void);                             // Design D audit F2
 void test_vivarium_socktab_clone_into(void);                        // socktab across images: fork
 void test_vivarium_socktab_alias(void);                             // socktab across images: alias

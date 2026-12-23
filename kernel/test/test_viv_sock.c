@@ -24,6 +24,7 @@
 #include <thylacine/dev9p.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/page.h>
 #include <thylacine/pipe.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
@@ -36,6 +37,7 @@
 #include <thylacine/vivarium.h>
 
 #include "../../arch/arm64/exception.h"
+#include "../../arch/arm64/uaccess.h"
 #include "../../mm/slub.h"
 
 // ---------------------------------------------------------------------------
@@ -86,6 +88,11 @@ static struct {
     s64           realias_fd, realias_got;
     bool          realias_done;
     u32  file_writes;     // Twrites to a non-/net-verb file (a `remote`)
+    // dgram_len != 0: the NEXT Tread of data takes one datagram of so many bytes
+    // (ns_payload) from g_ns_other:53, cut to what the read asks for. Asked with
+    // P9_DATA_ADDR, the sender stands in front. With none there it reads 0 bytes.
+    u32  dgram_len;
+    u32  data_reads, data_asked;
     u32  data_clunks;
 } g_ns;
 
@@ -160,6 +167,9 @@ static int ns_lerror(u8 *resp, size_t cap, u16 tag, u32 ecode) {
     ns_put32(resp + P9_HDR_LEN, ecode);
     return (int)(P9_HDR_LEN + 4);
 }
+
+static u8 ns_payload(u32 i) { return (u8)(i * 7u + 1u); }
+static const u8 g_ns_other[4] = { 10, 0, 0, 9 };
 
 static void ns_qid(u8 *b, u8 kind, u64 qpath) {
     // netd answers for the readiness of its data, and reads the marks in an offset.
@@ -309,6 +319,22 @@ static int ns_responder(void *ctx, const u8 *req, size_t req_len,
         struct ns_fid *f = (req_len >= P9_HDR_LEN + 16) ? ns_find(ns_get32(req + 7)) : NULL;
         if (!f) return ns_lerror(resp, resp_cap, tag, 9);
         u64  offset = (u64)ns_get32(req + 11) | ((u64)ns_get32(req + 15) << 32);
+        if (f->kind == NS_DATA) {
+            const u32 asked = ns_get32(req + 19);
+            const u32 head  = (offset & P9_DATA_ADDR) ? P9_DATA_ADDR_LEN : 0;
+            u8  from[P9_DATA_ADDR_LEN];
+            vivarium_dgram_header_put(from, g_ns_other, 53);
+            u32 n = g_ns.dgram_len ? head + g_ns.dgram_len : 0;
+            if (n > asked) n = asked;
+            g_ns.data_reads++;
+            g_ns.data_asked = asked;
+            g_ns.dgram_len  = 0;
+            int t = ns_hdr(resp, resp_cap, P9_HDR_LEN + 4 + (size_t)n, P9_RREAD, tag);
+            if (t < 0) return -1;
+            ns_put32(resp + 7, n);
+            for (u32 i = 0; i < n; i++) resp[11 + i] = i < head ? from[i] : ns_payload(i - head);
+            return t;
+        }
         char dec[16] = { 0 };
         u32  dn = 0;
         if (f->kind == NS_STATUS) {
@@ -488,7 +514,6 @@ static bool ns_verb_is(const char *lit) {
 }
 
 static const u8 g_ns_peer[4]  = { 10, 0, 0, 2 };
-static const u8 g_ns_other[4] = { 10, 0, 0, 9 };
 
 // ---------------------------------------------------------------------------
 // accept: the listen open is the wait; everything after it is a dequeued
@@ -1622,4 +1647,172 @@ void test_vivsock_connect_commits_a_realiased_row(void) {
     TEST_ASSERT(rid == NULL, "which gave its ctl identity up");
     TEST_EXPECT_EQ(again, -(s64)T_E_ISCONN, "so the number answers as the connected socket");
     TEST_ASSERT(drow && did == id, "control: the dup keeps the ctl its slot still holds");
+}
+
+// ---------------------------------------------------------------------------
+// recvmsg: one read of the conversation, scattered over the guest's vector. The
+// vector has to be readable, so the calls run on a thread of the fixture's Proc
+// with pages of its own: the msghdr at 0, the vector at 0x80, the name at 0x100,
+// two buffers at 0x200 and 0x300, a long one in the pages behind.
+// ---------------------------------------------------------------------------
+enum { RM_CUT, RM_FITS, RM_FULL, RM_NO_ROOM, RM_LONG, RM_PEER, RM_EMPTY, RM_STREAM, RM_END,
+       RM_NO_NAME, RM_TOO_MANY, RM_LEGS };
+static struct {
+    struct Proc  *p;
+    u64           va;
+    s64           udp, conn, tcp;
+    volatile u32  done;
+    volatile bool exited;
+    bool          there;
+    s64           rc[RM_LEGS];
+    u32           reads[RM_LEGS], asked[RM_LEGS];
+    struct viv_linux_msghdr mh[RM_LEGS];
+    u8            name[RM_LEGS][16];
+    u8            a[RM_LEGS][12], b[RM_LEGS][32];    // the two buffers' first bytes
+    u32           long_ok;
+} g_rm;
+
+static void rm_run(u32 leg, s64 fd, u32 dgram, u64 count, u32 namelen, bool name) {
+    const u64 va = g_rm.va;
+    u8 clean[32];
+    for (u32 i = 0; i < sizeof(clean); i++) clean[i] = 0xEE;
+    struct viv_linux_msghdr mh = {
+        .msg_name = name ? va + 0x100 : 0, .msg_namelen = namelen,
+        .msg_iov = va + 0x80, .msg_iovlen = count,
+        .msg_control = 0, .msg_controllen = 99, .msg_flags = 0x7777,
+    };
+    g_rm.there &= uaccess_copy_out(va, &mh, sizeof(mh)) == 0 &&
+                  uaccess_copy_out(va + 0x100, clean, 16) == 0 &&
+                  uaccess_copy_out(va + 0x200, clean, 12) == 0 &&
+                  uaccess_copy_out(va + 0x300, clean, 32) == 0;
+    g_ns.data_reads = 0;
+    g_ns.data_asked = 0;
+    g_ns.dgram_len  = dgram;
+    g_rm.rc[leg]    = viv_recvmsg_for_test(g_rm.p, (u64)fd, va);
+    g_rm.reads[leg] = g_ns.data_reads;
+    g_rm.asked[leg] = g_ns.data_asked;
+    g_rm.there &= uaccess_copy_in(&g_rm.mh[leg], va, sizeof(mh)) == 0 &&
+                  uaccess_copy_in(g_rm.name[leg], va + 0x100, 16) == 0 &&
+                  uaccess_copy_in(g_rm.a[leg], va + 0x200, 12) == 0 &&
+                  uaccess_copy_in(g_rm.b[leg], va + 0x300, 32) == 0;
+}
+
+static void rm_vec(u32 i, u64 base, u64 len) {
+    struct viv_linux_iovec e = { .base = base, .len = len };
+    g_rm.there &= uaccess_copy_out(g_rm.va + 0x80 + i * sizeof(e), &e, sizeof(e)) == 0;
+}
+
+static void rm_entry(void) {
+    const u64 va = g_rm.va;
+    g_rm.there = true;
+    rm_vec(0, va + 0x200, 10); rm_vec(1, 0, 0); rm_vec(2, va + 0x300, 30);
+    rm_run(RM_CUT,     g_rm.udp,  100, 3, 16, true);
+    rm_run(RM_FITS,    g_rm.udp,  25,  3, 16, true);
+    rm_run(RM_FULL,    g_rm.udp,  40,  3, 16, true);
+    rm_run(RM_NO_ROOM, g_rm.udp,  100, 0, 16, true);
+    rm_run(RM_PEER,    g_rm.conn, 100, 3, 8,  true);
+    rm_run(RM_EMPTY,   g_rm.conn, 0,   3, 16, true);
+    rm_run(RM_STREAM,  g_rm.tcp,  40,  3, 16, true);
+    rm_run(RM_END,     g_rm.tcp,  0,   3, 16, true);
+    rm_run(RM_NO_NAME, g_rm.udp,  25,  3, 16, false);
+    rm_run(RM_TOO_MANY, g_rm.udp, 25,  VIV_UIO_MAXIOV + 1u, 16, true);
+    rm_vec(0, va + PAGE_SIZE, 2 * PAGE_SIZE);
+    rm_run(RM_LONG,    g_rm.udp,  6000, 1, 16, true);
+    for (u32 i = 0; i < 6000; i += 1u) {
+        u8 b = 0;
+        if (uaccess_copy_in(&b, va + PAGE_SIZE + i, 1) == 0 && b == ns_payload(i)) g_rm.long_ok++;
+    }
+    g_rm.done = 1;
+    test_thread_park_terminal(&g_rm.exited);
+}
+
+static bool rm_sockaddr_is(const u8 *sa, u32 n, const u8 ip4[4], u16 port) {
+    const u8 want[16] = { 2 /* AF_INET */, 0, (u8)(port >> 8), (u8)port, ip4[0], ip4[1], ip4[2], ip4[3] };
+    for (u32 i = 0; i < 16; i++) if (sa[i] != (i < n ? want[i] : 0xEE)) return false;
+    return true;
+}
+
+// A socket past its connect: the fd is data, its row knows the peer.
+static s64 rm_connected(struct Proc *p, enum viv_net_proto proto, u32 n) {
+    int err = 0;
+    struct viv_sock e;
+    struct Spoor *s = ns_open(p, proto, n, "data", &err);
+    if (!s) return -1;
+    hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, s);
+    if (fd < 0) { spoor_clunk(s); return -1; }
+    if (!viv_socktab_claim(p->socktab, (s32)fd, proto, n, VIV_SOCK_CONNECTED, NULL) ||
+        !ns_row(p, fd, &e) ||
+        !viv_socktab_record_remote(p->socktab, (s32)fd, e.epoch, 0x0A000002u, 80)) return -1;
+    return (s64)fd;
+}
+
+void test_vivsock_recvmsg_scatters_one_datagram(void) {
+    for (size_t i = 0; i < sizeof(g_rm); i++) ((u8 *)&g_rm)[i] = 0;
+    struct Proc *p = ns_proc();
+    TEST_ASSERT(p != NULL, "fixture: a /net stub over dev9p");
+    struct viv_sock e;
+    g_rm.p    = p;
+    g_rm.udp  = ns_socket(p, VIV_NET_UDP, 3, VIV_SOCK_FRESH);
+    g_rm.conn = rm_connected(p, VIV_NET_UDP, 4);
+    g_rm.tcp  = rm_connected(p, VIV_NET_TCP, 5);
+    // It has sent once, to a server that is not the one that answers.
+    bool ok = ns_row(p, g_rm.udp, &e) && g_rm.conn >= 0 && g_rm.tcp >= 0 &&
+              viv_socktab_record_remote(p->socktab, (s32)g_rm.udp, e.epoch, 0x0A000002u, 80);
+    s64 va = sys_burrow_attach_for_proc(p, 3 * PAGE_SIZE);
+    g_rm.va = (u64)va;
+    struct Thread *t = (ok && va > 0) ? thread_create(p, rm_entry) : NULL;
+    if (t) {
+        ready(t);
+        TEST_YIELD_UNTIL_SOFT(g_rm.done == 1);
+        test_thread_join_last(p, &g_rm.exited);
+    }
+    ns_free(p);
+
+    TEST_ASSERT(t != NULL, "three sockets, pages and a thread");
+    TEST_ASSERT(g_rm.there, "the message was there");
+    TEST_EXPECT_EQ(g_rm.rc[RM_CUT], 40, "a longer datagram fills the vector");
+    TEST_EXPECT_EQ(g_rm.mh[RM_CUT].msg_flags, VIV_MSG_TRUNC, "and says that it was longer");
+    TEST_EXPECT_EQ(g_rm.reads[RM_CUT], 1u, "from one read");
+    TEST_EXPECT_EQ(g_rm.asked[RM_CUT], P9_DATA_ADDR_LEN + 41u, "of a byte more than there is room for");
+    for (u32 i = 0; i < 10; i++)
+        TEST_EXPECT_EQ(g_rm.a[RM_CUT][i], ns_payload(i), "the first entry");
+    for (u32 i = 0; i < 30; i++)
+        TEST_EXPECT_EQ(g_rm.b[RM_CUT][i], ns_payload(10 + i), "the last");
+    TEST_ASSERT(g_rm.a[RM_CUT][10] == 0xEE && g_rm.b[RM_CUT][30] == 0xEE, "and nothing past them");
+    TEST_ASSERT(rm_sockaddr_is(g_rm.name[RM_CUT], 16, g_ns_other, 53), "it names who sent it");
+    TEST_EXPECT_EQ(g_rm.mh[RM_CUT].msg_namelen, 16u, "in a whole sockaddr_in");
+    TEST_EXPECT_EQ(g_rm.mh[RM_CUT].msg_controllen, 0ull, "with no control data");
+
+    TEST_EXPECT_EQ(g_rm.rc[RM_FITS], 25, "a shorter one is all there");
+    TEST_EXPECT_EQ(g_rm.mh[RM_FITS].msg_flags, 0, "and whole");
+    TEST_EXPECT_EQ(g_rm.b[RM_FITS][15], 0xEE, "the rest of the vector is as it was");
+    TEST_EXPECT_EQ(g_rm.rc[RM_FULL], 40, "one that just fits");
+    TEST_EXPECT_EQ(g_rm.mh[RM_FULL].msg_flags, 0, "is whole too");
+    TEST_EXPECT_EQ(g_rm.rc[RM_NO_ROOM], 0, "with no entries");
+    TEST_EXPECT_EQ(g_rm.reads[RM_NO_ROOM], 1u, "the datagram is taken all the same");
+    TEST_EXPECT_EQ(g_rm.mh[RM_NO_ROOM].msg_flags, VIV_MSG_TRUNC, "and lost, as it says");
+    TEST_EXPECT_EQ(g_rm.rc[RM_LONG], 6000, "a datagram of more than a page");
+    TEST_EXPECT_EQ(g_rm.long_ok, 6000u, "arrives whole");
+    TEST_EXPECT_EQ(g_rm.mh[RM_LONG].msg_flags, 0, "and says so");
+
+    TEST_EXPECT_EQ(g_rm.rc[RM_PEER], 40, "a connected socket's datagram");
+    TEST_EXPECT_EQ(g_rm.asked[RM_PEER], 41u, "is asked for in the same way");
+    TEST_EXPECT_EQ(g_rm.mh[RM_PEER].msg_flags, VIV_MSG_TRUNC, "cut in the same way");
+    TEST_ASSERT(rm_sockaddr_is(g_rm.name[RM_PEER], 8, g_ns_peer, 80), "from its peer, as far as the buffer goes");
+    TEST_EXPECT_EQ(g_rm.mh[RM_PEER].msg_namelen, 16u, "whose name is longer than that");
+    TEST_EXPECT_EQ(g_rm.rc[RM_EMPTY], 0, "an empty datagram");
+    TEST_ASSERT(rm_sockaddr_is(g_rm.name[RM_EMPTY], 16, g_ns_peer, 80), "comes from somebody");
+    TEST_EXPECT_EQ(g_rm.mh[RM_EMPTY].msg_flags, 0, "and is whole");
+
+    TEST_EXPECT_EQ(g_rm.rc[RM_STREAM], 40, "a stream's bytes");
+    TEST_EXPECT_EQ(g_rm.asked[RM_STREAM], 40u, "are asked for as they fit");
+    TEST_EXPECT_EQ(g_rm.mh[RM_STREAM].msg_flags, 0, "are never cut");
+    TEST_EXPECT_EQ(g_rm.mh[RM_STREAM].msg_namelen, 0u, "and have no sender");
+    TEST_EXPECT_EQ(g_rm.rc[RM_END], 0, "its end");
+    TEST_EXPECT_EQ(g_rm.mh[RM_END].msg_flags, 0, "leaves nothing of the caller's in the message");
+    TEST_EXPECT_EQ(g_rm.mh[RM_END].msg_controllen, 0ull, "not there either");
+    TEST_EXPECT_EQ(g_rm.rc[RM_NO_NAME], 25, "with no buffer for the name");
+    TEST_EXPECT_EQ(g_rm.mh[RM_NO_NAME].msg_namelen, 16u, "its length is not touched");
+    TEST_EXPECT_EQ(g_rm.rc[RM_TOO_MANY], -(s64)T_E_INVAL, "one entry too many");
+    TEST_EXPECT_EQ(g_rm.reads[RM_TOO_MANY], 0u, "takes no datagram");
 }

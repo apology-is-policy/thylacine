@@ -1232,14 +1232,26 @@ What happens when neither has room depends on the file. A read or a write of a
 file may end early, so it goes on with the 4 KiB of the frame. A conversation's
 (`QTPOLL` on the qid) may not: its bytes can be one datagram, and a cut one is
 lost in part while the caller reads success. That one answers `-T_E_NOMEM` and the
-Dev is not asked (`sys_rw_cut_to_frame`, which hands back the very Spoor it judged,
-so a number that changes hands in between decides nothing). Until 2026-12-23 the
+Dev is not asked. Judge and transfer have the same Spoor in hand, so a number that
+changes hands in between decides nothing. Until 2026-12-23 the
 over-budget transfer was cut for every file, and sixteen threads in
 `recvfrom(64K)` were enough to cut a datagram (B-3k audit K-F2).
 
-There is one staging function each way, `sys_write_staged` and `sys_read_staged`,
-at the cursor or at an offset; SYS_READ, SYS_PREAD, SYS_WRITE and SYS_PWRITE end in
-them. `viv_sock_dgram_send` takes its message's room from the same `sys_stage`.
+There is one staging function each way, `spoor_write_staged` and `spoor_read_staged`,
+on a Spoor the caller holds, at the cursor or at an offset; SYS_READ, SYS_PREAD,
+SYS_WRITE and SYS_PWRITE end in them by way of `sys_write_staged` /
+`sys_read_staged`, which look the handle up first. (So a call with both a dead
+descriptor and an unmapped buffer is EBADF, as on Linux; until 2026-12-23 the
+copy came first and it was EFAULT.) `viv_sock_dgram_send` and `viv_sock_recvmsg`
+take their message's room from the same `sys_stage`.
+
+The caller's side of a transfer is a `struct sys_user`: one buffer, or a Linux
+guest's vector from some byte of it on. `sys_user_move` copies between it and the
+stage. It reads a vector's entries again, whatever judged them before, checks each
+one's range right before it is used, and calls a vector that has no room for the
+whole transfer any more a fault, because a gather that comes up short would send
+what the heap block held before. The vector calls are [[sub-kernel-vivarium]]'s
+(`viv_vector_io`).
 
 ### The copy happens before the lock, on purpose
 
@@ -2180,12 +2192,12 @@ policy, returning a referenced Spoor and the rights an fd for it would carry.
 arms call the resolve half only, so a file they hold privately passes the same
 walk and the same gates a guest open would.
 
-**I/O on a Spoor no fd names.** `spoor_read_on` / `spoor_write_on` are the
-Spoor halves of `spoor_read_common` / `spoor_write_common`: every gate after the
-handle lookup (CWALKONLY, the positioned seekability and overflow checks, the
-zero length, the missing method, the errno clamp, the cursor advance), in the
-same order. The `_common` forms are now the fd checks, `sys_lookup_rw_handle`,
-the `_on` body and the clunk.
+**I/O on a Spoor no fd names.** `spoor_read_on` / `spoor_write_on` hold every gate
+after the handle lookup (CWALKONLY, the positioned seekability and overflow checks,
+the zero length, the missing method, the errno clamp, the cursor advance). The
+native calls reach them through the stage, the vivarium's private Spoors directly,
+and the kernel tests' `sys_{read,write,pread,pwrite}_for_proc` (built with the tests
+only since 2026-12-23) with a lookup and no stage.
 
 **The arms.** `viv_poll_translated` polls each socket through the readiness
 Spoor its socktab row caches (resolved on the socket's first poll; polled via
@@ -2195,7 +2207,7 @@ that reference to `handle_replace_hooked`. `accept` resolves `listen`, `remote` 
 `data` privately and installs only `data`, with `handle_alloc` (a full table
 is EMFILE, as Linux answers it; it was ECONNABORTED). An unconnected UDP
 `sendto` and `recvmsg` resolve `data` per call (`viv_sock_resolve`) and move the
-datagram through `sys_write_staged` / `spoor_read_on`.
+datagram through `spoor_write_on` / `spoor_read_on`.
 
 **NP-5c, the nonblocking verb.** netd, not the Spoor, decides whether an empty
 `data` read parks or answers EAGAIN, by its per-connection `nonblock` ctl verb,

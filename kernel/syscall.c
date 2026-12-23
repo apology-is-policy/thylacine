@@ -1652,6 +1652,39 @@ static void sys_stage_drop(struct Proc *p, struct sys_stage *st) {
     if (st->budget != 0) sys_bounce_uncharge(p, st->budget);
 }
 
+// The caller's side of a staged transfer: the buffer at `va`, or, with iovcnt set,
+// the vector whose array is there, from `skip` bytes into its entries on.
+struct sys_user {
+    u64 va;
+    u64 skip;
+    u32 iovcnt;
+};
+
+// Move `len` bytes between the stage and the caller's memory. False on a fault. A
+// vector was judged before the call, but a peer thread may have rewritten it since,
+// so each entry is read once here and what it says is checked again. One that no
+// longer has room for `len` bytes is a fault too: what a gather leaves of the stage
+// is the heap's old content.
+static bool sys_user_move(const struct sys_user *u, u8 *stage, u64 len, bool in) {
+    if (u->iovcnt == 0)
+        return (in ? uaccess_copy_in(stage, u->va, len)
+                   : uaccess_copy_out(u->va, stage, len)) == 0;
+    u64 skip = u->skip, done = 0;
+    for (u32 i = 0; i < u->iovcnt && done < len; i++) {
+        struct viv_linux_iovec e;
+        if (uaccess_copy_in(&e, u->va + (u64)i * sizeof(e), sizeof(e)) != 0) return false;
+        if (skip >= e.len) { skip -= e.len; continue; }
+        u64 at = e.base + skip, n = e.len - skip;
+        if (n > len - done) n = len - done;
+        if (!sys_validate_user_buf(at, n))           return false;
+        if ((in ? uaccess_copy_in(stage + done, at, n)
+                : uaccess_copy_out(at, stage + done, n)) != 0) return false;
+        done += n;
+        skip  = 0;
+    }
+    return done == len;
+}
+
 // Helper: look up an open KOBJ_SPOOR handle, validate rights. Returns a
 // REF-HELD Spoor on success (NULL on bad fd / wrong kind / missing rights).
 //
@@ -1724,10 +1757,24 @@ static bool off_asks_a_stranger(const struct Spoor *c, s64 off) {
     return (u64)off >= P9_DATA_ASK && !(c->qid.type & QTPOLL);
 }
 
-// The Spoor half of spoor_write_common: every gate a write passes once the
-// Spoor is in hand, on a Spoor the caller holds (borrowed; the caller releases
-// it). The vivarium's private /net Spoors (NP-5) write through it directly, so
-// a Spoor no guest fd names still meets the gates an fd write would.
+// Every gate a write passes once the Spoor is in hand, on a Spoor the caller holds
+// (borrowed; the caller releases it), behind SYS_WRITE (the cursor) and SYS_PWRITE
+// (`positioned`) alike (#37). At the cursor it reads the per-Spoor offset and
+// advances it by the accepted count. At `off` (>= 0, the caller's check) it NEVER
+// reads or advances the cursor -- the POSIX pwrite contract: concurrent positioned
+// ops on one fd share no mutable state -- and gates on no s64 overflow at off + len
+// and on dev->seekable (the SYS_LSEEK gate, RW-4 R2-F2), so positioned I/O on a
+// pipe/cons/srv stream fails up front (the POSIX ESPIPE shape) instead of silently
+// acting as a cursor-free write. The vivarium's private /net Spoors (NP-5) write
+// through it directly, so a Spoor no guest fd names still meets the gates an fd
+// write would.
+//
+// The write routes through the Dev `.write` vtable, whose offset parameter has
+// always been explicit (the Plan 9 shape) -- the cursor is syscall-layer sugar. A
+// byte-mode /srv connection endpoint is itself a KOBJ_SPOOR conn Spoor, so its
+// bytes ride this path too -- devsrv_write picks the server arm
+// (srvconn_server_send_blocking, #348) or the CSRVCLIENT client arm
+// (srvconn_client_send_blocking, CF-3 B) by the conn direction.
 static s64 spoor_write_on(struct Spoor *c, const u8 *kbuf, u64 len,
                           bool positioned, s64 off) {
     // #81: a T_OPATH navigation handle is NOT a byte-I/O channel (it is born R|W
@@ -1758,63 +1805,35 @@ static s64 spoor_write_on(struct Spoor *c, const u8 *kbuf, u64 len,
     return (s64)n;
 }
 
-// Shared body behind SYS_WRITE (cursor) and SYS_PWRITE (positioned) -- #37.
-// positioned=false reads the per-Spoor cursor and advances it by the accepted
-// count, byte-identical to the pre-#37 sys_write_for_proc. positioned=true
-// writes at the caller's absolute `off` and NEVER reads or advances the
-// cursor -- the POSIX pwrite contract: concurrent positioned ops on one fd
-// share no mutable state. The positioned arm adds three gates: off >= 0, no
-// s64 overflow at off + len, and dev->seekable (the SYS_LSEEK gate, RW-4
-// R2-F2) so positioned I/O on a pipe/cons/srv stream fails up front (the
-// POSIX ESPIPE shape) instead of silently acting as a cursor-free write.
-//
-// Only KOBJ_SPOOR is writable (sys_lookup_rw_handle filters): the write
-// routes through the Dev `.write` vtable, whose offset parameter has always
-// been explicit (the Plan 9 shape) -- the cursor is syscall-layer sugar. A
-// byte-mode /srv connection endpoint is itself a KOBJ_SPOOR conn Spoor, so
-// its bytes ride this path too -- devsrv_write picks the server arm
-// (srvconn_server_send_blocking, #348) or the CSRVCLIENT client arm
-// (srvconn_client_send_blocking, CF-3 B) by the conn direction. The
-// client-side KObj_Srv conn handle that once
-// routed here was retired with SYS_SRV_CONNECT (stalk-3c); the
-// kernel-attached no-direct-I/O guard moved with it into devsrv_write.
+#ifdef KERNEL_TESTS
+// SYS_WRITE and SYS_PWRITE on a kernel buffer: the handle's lookup and the gates,
+// without the stage. The lookup folds three rejects into one NULL -- no such
+// handle, wrong kobj kind, missing RIGHT_WRITE. All three are EBADF in POSIX terms
+// (a write to a fd not open for writing is EBADF, not EACCES).
 static s64 spoor_write_common(struct Proc *p, hidx_t h, const u8 *kbuf,
                               u64 len, bool positioned, s64 off) {
-    // #100 (ER-3): the local rejects name their reason. `!p`/`!kbuf` stay a flat
-    // -1 per the ERRORS.md preamble-guard rule -- they are internal-invariant
-    // violations reachable only from a kernel caller (the EL0 handler always
-    // passes its own scratch buffer), not caller errors.
     if (!p || (!kbuf && len > 0))                    return -1;
     if (positioned && off < 0)                       return -T_E_INVAL;
-    // #844: c is a REF-HELD Spoor (the lookup transferred the ref); it keeps c
-    // alive across the blocking dev->write even if a sibling closes the fd.
     struct Spoor *c = sys_lookup_rw_handle(p, h, RIGHT_WRITE);
-    // The lookup folds three rejects into one NULL -- no such handle, wrong kobj
-    // kind, missing RIGHT_WRITE. All three are EBADF in POSIX terms (a write to
-    // a fd not open for writing is EBADF, not EACCES), so one code covers them.
     if (!c)                                          return -T_E_BADF;
     s64 r = spoor_write_on(c, kbuf, len, positioned, off);
     spoor_clunk(c);
     return r;
 }
 
-// Inner — testable with kernel-side buf. Returns bytes written (>=0)
-// or -1 on bad handle / wrong kind / missing rights / dev error.
-VISIBLE_IF_KERNEL_TESTS
 s64 sys_write_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len) {
     return spoor_write_common(p, h, kbuf, len, /*positioned=*/false, 0);
 }
 
-// SYS_PWRITE inner (#37) — testable with kernel-side buf. The cursor is
-// untouched on every path.
-VISIBLE_IF_KERNEL_TESTS
 s64 sys_pwrite_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len,
                         s64 off) {
     return spoor_write_common(p, h, kbuf, len, /*positioned=*/true, off);
 }
+#endif
 
-// The Spoor half of spoor_read_common -- spoor_write_on's twin, same contract:
-// the gates a read passes once the Spoor is in hand, on a borrowed Spoor.
+// spoor_write_on's twin, same contract: the gates a read passes once the Spoor is
+// in hand, on a borrowed Spoor. devsrv_read picks the server arm
+// (srvconn_server_recv*) or the CSRVCLIENT client arm (srvconn_client_recv).
 static s64 spoor_read_on(struct Spoor *c, u8 *kbuf, u64 len, bool positioned,
                          s64 off) {
     // #81: a T_OPATH navigation handle is NOT a byte-I/O channel -- reject every
@@ -1840,27 +1859,12 @@ static s64 spoor_read_on(struct Spoor *c, u8 *kbuf, u64 len, bool positioned,
     return (s64)n;
 }
 
-// Shared body behind SYS_READ (cursor) and SYS_PREAD (positioned) -- #37.
-// The read twin of spoor_write_common; see its comment for the positioned
-// gates (off >= 0, off + len overflow, dev->seekable) and the cursor
-// contract. positioned=false is the pre-#37 sys_read_for_proc, with the cursor
-// read by an acquire load and advanced by a release add (the ordering a Dev
-// publishing beside the cursor relies on; see the dossier).
-//
-// Only KOBJ_SPOOR is readable (sys_lookup_rw_handle filters): the read
-// routes through the Dev `.read` vtable. A byte-mode /srv connection
-// endpoint is itself a KOBJ_SPOOR conn Spoor -- devsrv_read picks the server
-// arm (srvconn_server_recv*) or the CSRVCLIENT client arm
-// (srvconn_client_recv) by the conn direction. The client-side KObj_Srv conn
-// handle that once routed here was retired with SYS_SRV_CONNECT (stalk-3c).
+#ifdef KERNEL_TESTS
+// SYS_READ and SYS_PREAD on a kernel buffer; see the write twins.
 static s64 spoor_read_common(struct Proc *p, hidx_t h, u8 *kbuf, u64 len,
                              bool positioned, s64 off) {
-    // #100 (ER-3): see the spoor_write_common twin for the disposition of each
-    // reject, including why the non-seekable arm stays a flat -1.
     if (!p || (!kbuf && len > 0))                    return -1;
     if (positioned && off < 0)                       return -T_E_INVAL;
-    // #844: c is a REF-HELD Spoor; it stays alive across the blocking
-    // dev->read even if a sibling closes the fd.
     struct Spoor *c = sys_lookup_rw_handle(p, h, RIGHT_READ);
     if (!c)                                          return -T_E_BADF;
     s64 r = spoor_read_on(c, kbuf, len, positioned, off);
@@ -1868,20 +1872,14 @@ static s64 spoor_read_common(struct Proc *p, hidx_t h, u8 *kbuf, u64 len,
     return r;
 }
 
-// Inner — testable with kernel-side buf. Returns bytes read (>=0; 0
-// on EOF), -1 on bad handle / wrong kind / missing rights, or the Dev's
-// negative -errno on a dev error (#3 -- dev9p now surfaces -T_E_IO etc.).
-VISIBLE_IF_KERNEL_TESTS
 s64 sys_read_for_proc(struct Proc *p, hidx_t h, u8 *kbuf, u64 len) {
     return spoor_read_common(p, h, kbuf, len, /*positioned=*/false, 0);
 }
 
-// SYS_PREAD inner (#37) — testable with kernel-side buf. The cursor is
-// untouched on every path.
-VISIBLE_IF_KERNEL_TESTS
 s64 sys_pread_for_proc(struct Proc *p, hidx_t h, u8 *kbuf, u64 len, s64 off) {
     return spoor_read_common(p, h, kbuf, len, /*positioned=*/true, off);
 }
+#endif
 
 // Weft-6b-2 data drive: the zero-copy write fast-path. A large write whose user
 // buffer points INTO a weft-bound /net data fd's shared ring moves through the
@@ -1911,78 +1909,77 @@ static s64 sys_write_weft_fastpath(struct Proc *p, hidx_t h, u64 buf_va,
     return r;
 }
 
-// A transfer longer than its frame, and no room for it. A read or a write of a
-// file may end early, so it goes on with what the frame holds. A conversation's
-// may not (QTPOLL): its bytes can be one datagram, and what is cut off a datagram
-// is lost while the caller reads success. So that one is refused.
-// Returns the Spoor to go on with, ref-held, so that what was judged is what is
-// written or read; else NULL, and the call's answer in *err.
-static struct Spoor *sys_rw_cut_to_frame(struct Proc *p, hidx_t h, rights_t right, s64 *err) {
-    struct Spoor *c = sys_lookup_rw_handle(p, h, right);
-    if (!c) { *err = -T_E_BADF; return NULL; }
-    if (!(c->qid.type & QTPOLL)) return c;
-    spoor_clunk(c);
-    *err = -T_E_NOMEM;
-    return NULL;
-}
-
 // The byte-copy tail of a user write: stage the user bytes in kernel memory and
-// write them through handle `h`, at its cursor or at `off`. `len` is already
-// capped at SYS_RW_MAX, and the range was validated by the caller.
-VISIBLE_IF_KERNEL_TESTS
-s64 sys_write_staged(struct Proc *p, hidx_t h, u64 buf_va, u64 len, bool positioned,
-                     s64 off) {
-    if (positioned && off < 0)                       return -T_E_INVAL;
+// write them to `c`, which the caller holds, at its cursor or at `off`: one write,
+// however many pieces they are in. `len` is already capped at SYS_RW_MAX, and the
+// caller judged the range or the vector.
+//
+// With no room for a stage the transfer goes on with what the frame holds, as a
+// file's may end early. A conversation's may not (QTPOLL): its bytes can be one
+// datagram, and what is cut off a datagram is lost while the caller reads success.
+// So that one is refused.
+static s64 spoor_write_staged(struct Proc *p, struct Spoor *c, const struct sys_user *u,
+                              u64 len, bool positioned, s64 off) {
     u8 frame[SYS_RW_STACK];
     struct sys_stage st;
-    struct Spoor *cut = NULL;
     u8 *scratch = sys_stage_take(p, &st, frame, len);
     if (!scratch) {
-        s64 err;
-        cut = sys_rw_cut_to_frame(p, h, RIGHT_WRITE, &err);
-        if (!cut) return err;
+        if (c->qid.type & QTPOLL)                    return -T_E_NOMEM;
         scratch = frame;
         len     = SYS_RW_STACK;
     }
     // #100 (ER-3): a copy-in fault is EFAULT. This is the arm that actually
     // fires on a genuinely unmapped page -- the caller's sys_validate_user_buf is
     // only a range check.
-    s64 wr;
-    if (uaccess_copy_in(scratch, buf_va, len) != 0) wr = -T_E_FAULT;
-    else if (cut)        wr = spoor_write_on(cut, scratch, len, positioned, off);
-    else if (positioned) wr = sys_pwrite_for_proc(p, h, scratch, len, off);
-    else                 wr = sys_write_for_proc(p, h, scratch, len);
+    s64 wr = sys_user_move(u, scratch, len, /*in=*/true)
+                 ? spoor_write_on(c, scratch, len, positioned, off) : -T_E_FAULT;
     sys_stage_drop(p, &st);
-    spoor_clunk(cut);
     return wr;
 }
 
 // The read twin: read into kernel memory and copy out. A fault on the way out is
 // EFAULT; at the cursor the bytes read are then LOST, at `off` the caller can ask
 // for them again.
+static s64 spoor_read_staged(struct Proc *p, struct Spoor *c, const struct sys_user *u,
+                             u64 len, bool positioned, s64 off) {
+    u8 frame[SYS_RW_STACK];
+    struct sys_stage st;
+    u8 *scratch = sys_stage_take(p, &st, frame, len);
+    if (!scratch) {
+        if (c->qid.type & QTPOLL)                    return -T_E_NOMEM;
+        scratch = frame;
+        len     = SYS_RW_STACK;
+    }
+    s64 got = spoor_read_on(c, scratch, len, positioned, off);
+    if (got > 0 && !sys_user_move(u, scratch, (u64)got, /*in=*/false))
+        got = -T_E_FAULT;   // #100 (ER-3): see the copy-in twin
+    sys_stage_drop(p, &st);
+    return got;
+}
+
+// Both through handle `h`: the lookup's three rejects are EBADF, and #844's
+// reference keeps the Spoor alive across the blocking call.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_write_staged(struct Proc *p, hidx_t h, u64 buf_va, u64 len, bool positioned,
+                     s64 off) {
+    if (positioned && off < 0)                       return -T_E_INVAL;
+    struct Spoor *c = sys_lookup_rw_handle(p, h, RIGHT_WRITE);
+    if (!c)                                          return -T_E_BADF;
+    const struct sys_user u = { .va = buf_va };
+    s64 wr = spoor_write_staged(p, c, &u, len, positioned, off);
+    spoor_clunk(c);
+    return wr;
+}
+
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_read_staged(struct Proc *p, hidx_t h, u64 buf_va, u64 len, bool positioned,
                     s64 off) {
     if (positioned && off < 0)                       return -T_E_INVAL;
-    u8 frame[SYS_RW_STACK];
-    struct sys_stage st;
-    struct Spoor *cut = NULL;
-    u8 *scratch = sys_stage_take(p, &st, frame, len);
-    if (!scratch) {
-        s64 err;
-        cut = sys_rw_cut_to_frame(p, h, RIGHT_READ, &err);
-        if (!cut) return err;
-        scratch = frame;
-        len     = SYS_RW_STACK;
-    }
-    s64 got;
-    if (cut)             got = spoor_read_on(cut, scratch, len, positioned, off);
-    else if (positioned) got = sys_pread_for_proc(p, h, scratch, len, off);
-    else                 got = sys_read_for_proc(p, h, scratch, len);
-    if (got > 0 && uaccess_copy_out(buf_va, scratch, (u64)got) != 0)
-        got = -T_E_FAULT;   // #100 (ER-3): see the copy-in twin
-    sys_stage_drop(p, &st);
-    spoor_clunk(cut);
+    struct Spoor *c = sys_lookup_rw_handle(p, h, RIGHT_READ);
+    if (!c)                                          return -T_E_BADF;
+    const struct sys_user u = { .va = buf_va };
+    s64 got = spoor_read_staged(p, c, &u, len, positioned, off);
+    spoor_clunk(c);
     return got;
 }
 
@@ -2015,7 +2012,7 @@ static s64 sys_write_handler(u64 hraw, u64 buf_va, u64 len) {
         struct Spoor *c0 = sys_lookup_rw_handle(p, sys_hidx_arg(hraw), RIGHT_WRITE);
         if (!c0)                                     return -T_E_BADF;
         // #81 F1: the gate must cover the len==0 fast-path too (it short-circuits
-        // before sys_write_for_proc) -- an O_PATH handle does NO byte I/O, incl. 0.
+        // before spoor_write_on) -- an O_PATH handle does NO byte I/O, incl. 0.
         if (c0->flag & CWALKONLY)                  { spoor_clunk(c0); return -T_E_BADF; }
         spoor_clunk(c0);
         return 0;
@@ -2077,7 +2074,7 @@ static s64 sys_read_handler(u64 hraw, u64 buf_va, u64 len) {
         struct Spoor *c0 = sys_lookup_rw_handle(p, sys_hidx_arg(hraw), RIGHT_READ);
         if (!c0)                              return -T_E_BADF;   // #844: validate + release
         // #81 F1: the gate must cover the len==0 fast-path too (it short-circuits
-        // before sys_read_for_proc) -- an O_PATH handle does NO byte I/O, incl. 0.
+        // before spoor_read_on) -- an O_PATH handle does NO byte I/O, incl. 0.
         if (c0->flag & CWALKONLY)                  { spoor_clunk(c0); return -T_E_BADF; }
         spoor_clunk(c0);
         return 0;
@@ -14197,6 +14194,31 @@ static s64 viv_sock_getsockopt(struct Proc *p, u64 fd_raw, u64 level,
     return 0;
 }
 
+// A Linux guest's vector, judged whole before a byte moves, as Linux's
+// import_iovec does: 0 with the entry count and the room of all entries together,
+// else EINVAL (too many entries, or lengths past SSIZE_MAX) or EFAULT. The array's
+// own span is checked before it is read: the uaccess fixup recovers a fault in the
+// user half only, so a kernel address there would end the kernel. An entry of no
+// bytes names no memory, and its base is not looked at.
+//
+// Nothing is kept of the entries (1024 of them are a kernel stack's worth), so
+// sys_user_move reads them again and trusts none.
+static s64 viv_iov_check(u64 iov_va, u64 iovcnt_raw, u32 *count, u64 *total) {
+    *total = 0;
+    if (vivarium_writev_decide(iovcnt_raw, count) != VIV_TRANSLATED)
+        return -(s64)T_E_INVAL;
+    if (!sys_validate_user_buf(iov_va, (u64)*count * sizeof(struct viv_linux_iovec)))
+        return -(s64)T_E_FAULT;
+    for (u32 i = 0; i < *count; i++) {
+        struct viv_linux_iovec e;
+        if (uaccess_copy_in(&e, iov_va + (u64)i * sizeof(e), sizeof(e)) != 0)
+            return -(s64)T_E_FAULT;
+        if (!vivarium_writev_accumulate(total, e.len)) return -(s64)T_E_INVAL;
+        if (!sys_validate_user_buf(e.base, e.len))   return -(s64)T_E_FAULT;
+    }
+    return 0;
+}
+
 // The datagram send past the destination's parse, given it as a kernel address:
 // one write of the header that names it and the payload behind (NET-DESIGN 3.5).
 // The pin on the socket's own ctl -- the guest fd, still ctl for a FRESH socket,
@@ -14322,15 +14344,14 @@ static s64 viv_sock_recvfrom(struct Proc *p, u64 fd_raw, u64 buf_va, u64 len,
     return sys_read_handler(fd_raw, buf_va, len);
 }
 
-// recvmsg(fd, msghdr, flags) (N-2b). Reads ONE datagram and, when msg_name is
-// non-NULL, writes back its sender as a byte-exact sockaddr_in -- the recorded
-// remote of a CONNECTED socket, the datagram's own header otherwise -- the
-// shape musl's res_msend memcmp's against the nameserver it queried
-// (res_msend.c:216), so any deviation makes DNS silently drop the reply. This is
-// the audit-critical copy-out surface (the getdents64 P0 class): EVERY user
-// access -- the msghdr read, each iovec read, each scatter write, and the
-// msg_name/namelen/controllen/flags writeback -- is bounded by
-// sys_validate_user_buf before it runs.
+// recvmsg(fd, msghdr, flags) (N-2b): one read of the conversation, scattered over
+// the guest's vector. A datagram names its sender in msg_name as a byte-exact
+// sockaddr_in -- the recorded remote of a CONNECTED socket, the datagram's own
+// header otherwise -- the shape musl's res_msend memcmp's against the nameserver
+// it queried (res_msend.c:216), so any deviation makes DNS silently drop the
+// reply. A stream has no sender to name, as on Linux. Every user access (the
+// msghdr, each entry, the scatter, the fields written back) is bounded by
+// sys_validate_user_buf before it runs: the getdents64 P0 class.
 static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
     struct viv_socktab *tab = __atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE);
     struct viv_sock     e;
@@ -14349,8 +14370,6 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
     struct viv_linux_msghdr mh;
     if (uaccess_copy_in(&mh, msg_va, sizeof(mh)) != 0) return -(s64)T_E_FAULT;
 
-    if (mh.msg_iovlen > VIV_UIO_MAXIOV) return -(s64)T_E_INVAL;
-
     // The socktab fields this path reads (e.state, e.remote_*) came from ONE
     // snapshot under the lock (viv_socktab_get above) -- N-3's socktab lock -- so
     // a peer thread's concurrent sendto/connect on this fd cannot tear them
@@ -14367,131 +14386,90 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
         if (!sys_validate_user_buf(mh.msg_name, want)) return -(s64)T_E_FAULT;
     }
 
-    // Pass 1: read + validate every iovec, summing the scatter capacity capped at
-    // one datagram. A zero-length entry names no memory (no range check -- Linux
-    // skips them, and sys_validate_user_buf would reject base==0).
-    u64 cap = 0;
-    for (u64 i = 0; i < mh.msg_iovlen; i++) {
-        struct viv_linux_iovec kiov;
-        u64 ent = mh.msg_iov + i * sizeof(kiov);
-        // F1: the iovec-ARRAY pointer needs its own range check -- uaccess_copy_in
-        // relies on the fault fixup, which does not fault an EL1 read of a mapped
-        // kernel VA, so validate the entry span before reading it (memory-safe
-        // without this, since kiov.base is validated before any copy-out, but the
-        // uaccess contract wants the source bounded).
-        if (!sys_validate_user_buf(ent, sizeof(kiov))) return -(s64)T_E_FAULT;
-        if (uaccess_copy_in(&kiov, ent, sizeof(kiov)) != 0) return -(s64)T_E_FAULT;
-        if (kiov.len != 0 && !sys_validate_user_buf(kiov.base, kiov.len))
-            return -(s64)T_E_FAULT;
-        if (cap < (u64)VIV_RECV_DGRAM_MAX) {
-            u64 room = (u64)VIV_RECV_DGRAM_MAX - cap;
-            cap += (kiov.len < room) ? kiov.len : room;
-        }
-    }
+    struct sys_user u = { .va = mh.msg_iov };
+    u64 total;
+    s64 rc = viv_iov_check(mh.msg_iov, mh.msg_iovlen, &u.iovcnt, &total);
+    if (rc < 0) return rc;
 
-    // The data file: a CONNECTED socket's guest fd IS `data`; a FRESH datagram
-    // socket's guest fd is `ctl`, so a private data Spoor is opened for this one
-    // read (released below; NULL means read the guest's own fd).
+    // What is read: as much as there is room for, and of a datagram one byte more,
+    // which comes when it is longer than that. A datagram is taken even with no
+    // room at all; a stream with no room is not asked. An unconnected socket hears
+    // anybody, so its datagram brings its sender, in the header before it.
+    const bool dgram = e.proto == (u8)VIV_NET_UDP;
+    const bool heard = e.state != (u8)VIV_SOCK_CONNECTED;
+    const u32  hdr   = heard ? P9_DATA_ADDR_LEN : 0;
+    const u64  most  = dgram ? (u64)P9_DATAGRAM_MAX : (u64)SYS_RW_MAX;
+    const u64  room  = (total < most) ? total : most;
+    const u64  ask   = hdr + room + (dgram ? 1u : 0u);
+
+    // One netd read is one datagram, so it is staged whole or not at all.
+    struct sys_stage st;
     struct Spoor *dsp = NULL;
-    if (e.state != (u8)VIV_SOCK_CONNECTED) {
-        s64 drc = viv_sock_resolve(p, (enum viv_net_proto)e.proto, e.n, "data", &dsp);
-        if (drc < 0) return drc;
-    }
-
-    // An unconnected socket hears anybody: its datagram brings its sender.
-    u32 hdr = dsp ? P9_DATA_ADDR_LEN : 0;
-
-    // Read ONE datagram into a zeroed kernel bounce (cap up to 4 KiB is too big
-    // for the kernel stack; zeroed so no uninitialised kernel byte can ever reach
-    // the guest). One netd read == one UDP datagram, so all scatter comes from
-    // this single read -- a second read would consume a second datagram.
-    s64 got     = 0;
-    u8 *bounce  = NULL;
-    if (cap > 0) {
-        bounce = (u8 *)kzalloc(hdr + cap, 0);
-        if (!bounce) {
-            spoor_clunk(dsp);
-            return -(s64)T_E_NOMEM;
-        }
-        got = dsp ? spoor_read_on(dsp, bounce, hdr + cap, true, (s64)P9_DATA_ADDR)
-                  : spoor_read_common(p, (hidx_t)fd_raw, bounce, cap, false, 0);
-    }
-    spoor_clunk(dsp);
-    if (got < 0) { if (bounce) kfree(bounce); return got; }
+    u8 *msg = sys_stage_take(p, &st, NULL, ask);
+    s64 got = 0;
+    if (!msg)                                        return -(s64)T_E_NOMEM;
+    // An unconnected socket's fd is still `ctl`: a private data Spoor for this read.
+    if (heard)
+        rc = viv_sock_resolve(p, (enum viv_net_proto)e.proto, e.n, "data", &dsp);
+    else if (!(dsp = sys_lookup_rw_handle(p, sys_hidx_arg(fd_raw), RIGHT_READ)))
+        rc = -(s64)T_E_BADF;
+    if (rc < 0) goto out;
+    if (ask != 0) got = spoor_read_on(dsp, msg, ask, heard, (s64)P9_DATA_ADDR);
+    // A nonblocking socket's empty read is netd's own EAGAIN: its connection is in
+    // netd's nonblocking mode (NP-5c). So 0 bytes is the end of a stream or an
+    // empty datagram, whatever the socket's mode.
+    if (got < 0) { rc = got; goto out; }
 
     u32 name_addr = e.remote_addr;
-    u16 name_port = e.remote_port;
-    bool named    = false;                     // an empty datagram has a sender
-    if (hdr != 0 && got > 0) {
+    u16 name_port = dgram ? e.remote_port : 0;       // 0: nobody to name
+    if (heard && got == 0) {
+        name_port = 0;                               // no header: no datagram
+    } else if (heard) {
         u8 from[4];
-        if (got < (s64)hdr || !vivarium_dgram_header_get(bounce, from, &name_port)) {
-            kfree(bounce);
-            return -(s64)T_E_IO;               // not netd's own form
+        if (got < (s64)hdr || !vivarium_dgram_header_get(msg, from, &name_port)) {
+            rc = -(s64)T_E_IO;                       // not netd's own form
+            goto out;
         }
         name_addr = ((u32)from[0] << 24) | ((u32)from[1] << 16)
                   | ((u32)from[2] << 8)  |  (u32)from[3];
-        got  -= (s64)hdr;
-        named = true;
+        got -= (s64)hdr;
     }
-
-    // A nonblocking socket's empty read already came back as netd's own EAGAIN
-    // (got < 0, above): its connection is in netd's nonblocking mode (NP-5c), and
-    // a blocking one parked at netd until a datagram arrived. So 0 bytes is the
-    // end of the stream or an empty datagram, whatever the socket's mode -- never
-    // EAGAIN, which on a closed peer would read as "try again" forever.
-    if (got == 0 && !named) {
-        if (bounce) kfree(bounce);
-        return 0;
-    }
-
-    // Pass 2: scatter the datagram across the iovecs (validated copy-out per
-    // entry -- the array is re-read, and a peer rewrite yields values that are
-    // themselves validated before use, degrading only to a short scatter).
-    u64 off = 0;
-    for (u64 i = 0; i < mh.msg_iovlen && off < (u64)got; i++) {
-        struct viv_linux_iovec kiov;
-        u64 ent = mh.msg_iov + i * sizeof(kiov);
-        if (!sys_validate_user_buf(ent, sizeof(kiov))) { kfree(bounce); return -(s64)T_E_FAULT; }   // F1
-        if (uaccess_copy_in(&kiov, ent, sizeof(kiov)) != 0) { kfree(bounce); return -(s64)T_E_FAULT; }
-        if (kiov.len == 0) continue;
-        u64 take = (u64)got - off;
-        if (take > kiov.len) take = kiov.len;
-        if (!sys_validate_user_buf(kiov.base, take)) { kfree(bounce); return -(s64)T_E_FAULT; }
-        if (uaccess_copy_out(kiov.base, bounce + hdr + off, take) != 0) { kfree(bounce); return -(s64)T_E_FAULT; }
-        off += take;
-    }
-    kfree(bounce);
-
-    // msg_name writeback: the sender as a byte-exact sockaddr_in, but
-    // only when the guest supplied a buffer. A CONNECTED socket with no recorded
-    // remote (remote_port == 0) reports a zero-length name, which is Linux's
-    // shape for a connected recvmsg the caller did not need the peer from.
-    u32 out_namelen = 0;
-    if (mh.msg_name != 0 && mh.msg_namelen > 0 && name_port != 0) {
-        u8  ip4[4] = { (u8)(name_addr >> 24), (u8)(name_addr >> 16),
-                       (u8)(name_addr >> 8),  (u8)(name_addr) };
-        u8  sabuf[16];
-        u32 salen = vivarium_sockaddr_in_build(sabuf, sizeof(sabuf), ip4, name_port);
-        if (salen == 0) return -(s64)T_E_INVAL;           // unreachable (16-byte buf)
-        u32 copy = (mh.msg_namelen < salen) ? mh.msg_namelen : salen;
-        if (!sys_validate_user_buf(mh.msg_name, copy)) return -(s64)T_E_FAULT;
-        if (uaccess_copy_out(mh.msg_name, sabuf, copy) != 0) return -(s64)T_E_FAULT;
-        out_namelen = salen;   // Linux reports the FULL addr size, even on truncation
-    }
-    if (uaccess_copy_out(msg_va + offsetof(struct viv_linux_msghdr, msg_namelen),
-                         &out_namelen, sizeof(out_namelen)) != 0) return -(s64)T_E_FAULT;
-
-    // No ancillary data served; report an empty control buffer + clean flags.
-    // (MSG_TRUNC detection would need netd to report the discarded tail size,
-    // which it does not, so flags stay 0 -- a DNS reply fits VIV_RECV_DGRAM_MAX.)
-    u64 zero64  = 0;
-    if (uaccess_copy_out(msg_va + offsetof(struct viv_linux_msghdr, msg_controllen),
-                         &zero64, sizeof(zero64)) != 0) return -(s64)T_E_FAULT;
     s32 outflags = 0;
-    if (uaccess_copy_out(msg_va + offsetof(struct viv_linux_msghdr, msg_flags),
-                         &outflags, sizeof(outflags)) != 0) return -(s64)T_E_FAULT;
+    if ((u64)got > room) {
+        got      = (s64)room;
+        outflags = VIV_MSG_TRUNC;
+    }
 
-    return got;
+    rc = -(s64)T_E_FAULT;
+    if (!sys_user_move(&u, msg + hdr, (u64)got, /*in=*/false)) goto out;
+
+    // The value-result fields, on every success, as Linux writes them: the length
+    // of the name is its own, however much of it the buffer took, and is written
+    // only beside a buffer. No ancillary data is served.
+    if (mh.msg_name != 0) {
+        u8  sabuf[16];
+        u32 salen = 0;
+        if (name_port != 0) {
+            const u8 ip4[4] = { (u8)(name_addr >> 24), (u8)(name_addr >> 16),
+                                (u8)(name_addr >> 8),  (u8)(name_addr) };
+            salen = vivarium_sockaddr_in_build(sabuf, sizeof(sabuf), ip4, name_port);
+        }
+        u32 copy = (mh.msg_namelen < salen) ? mh.msg_namelen : salen;
+        if (!sys_validate_user_buf(mh.msg_name, copy) ||
+            uaccess_copy_out(mh.msg_name, sabuf, copy) != 0 ||
+            uaccess_copy_out(msg_va + offsetof(struct viv_linux_msghdr, msg_namelen),
+                             &salen, sizeof(salen)) != 0) goto out;
+    }
+    const u64 no_control = 0;
+    if (uaccess_copy_out(msg_va + offsetof(struct viv_linux_msghdr, msg_controllen),
+                         &no_control, sizeof(no_control)) != 0 ||
+        uaccess_copy_out(msg_va + offsetof(struct viv_linux_msghdr, msg_flags),
+                         &outflags, sizeof(outflags)) != 0) goto out;
+    rc = got;
+out:
+    spoor_clunk(dsp);
+    sys_stage_drop(p, &st);
+    return rc;
 }
 
 static s64 viv_sock_listen(struct Proc *p, u64 fd_raw, u64 backlog) {
@@ -15299,166 +15277,40 @@ static s64 viv_wait4(u64 pid_u, u64 wstatus_va, u64 options, u64 rusage_va) {
     return (s64)reaped;
 }
 
-// writev (#150). The row the L-6c gate was blocked on -- busybox's `echo` writes
-// through it, so with no translator the shell ran perfectly and printed nothing.
+// writev (#150) and readv (65), one call each way over the staged transfer the
+// plain write and read end in. What the entries hold together is ONE write, and
+// what they have room for ONE read: a datagram goes out whole, a short vector on a
+// pipe is as atomic as a write of its bytes, and a pipe that holds just the first
+// entry's bytes answers with those instead of waiting for the second's.
 //
-// LOOPS THE EXISTING BYTE-I/O CORE rather than growing a vectored one. Each
-// entry goes through sys_write_handler, which is the whole audited staging path
-// -- the weft fast-path, the CF-3 two-tier bounce, the SYS_RW_MAX clamp, the #100
-// errno translation -- so this function adds a decode and nothing else. A
-// vectored core would have had to reproduce all of it.
+// Past SYS_RW_MAX the call goes on in steps of it, each only after a full one. So a
+// read never waits once it has something: nothing that can make it wait hands over
+// that much at once (a pipe holds 4 KiB, netd's read 32). Bytes that moved win over
+// what stops the rest, POSIX's rule: they cannot be undone.
 //
-// TWO PASSES, and the reason is Linux's ERROR semantics rather than memory
-// safety. Linux validates the whole array up front (import_iovec) and answers
-// EINVAL/EFAULT having written NOTHING; a single-pass loop that validated entry
-// k just before writing it would leave entries 0..k-1 already written when it
-// found a bad one. Memory safety does not depend on this -- pass 2 re-validates
-// every buffer through sys_write_handler's own checks -- so the re-read is
-// benign: a peer thread rewriting the array between passes yields values that
-// are themselves validated before use, and the outcome degrades to a short
-// write, which is a legal writev result.
-//
-// The storage cost is O(1) deliberately. UIO_MAXIOV is 1024 and an iovec is 16
-// bytes, so buffering the array would want 16 KiB -- the entire kernel stack.
-static s64 viv_writev(u64 fd, u64 iov_va, u64 iovcnt_raw) {
-    u32 count = 0;
-    if (vivarium_writev_decide(iovcnt_raw, &count) != VIV_TRANSLATED)
-        return -(s64)T_E_INVAL;
-
-    // A zero count still validates the fd -- Linux resolves the descriptor
-    // before it looks at the array, so writev(badfd, x, 0) is EBADF, not 0.
-    // Issuing the zero-length write reproduces that through the same core
-    // rather than by re-deriving the handle check here.
-    if (count == 0) return sys_write_handler(fd, 0, 0);
-
-    // The iovec ARRAY must lie wholly in the user half before any copy_in of
-    // it. The uaccess fault-fixup recovers ONLY a user-half fault
-    // (exception.c, the `fi.vaddr < UACCESS_USER_VA_TOP` gate), so a
-    // kernel-range iov_va does NOT "land in the fixup" -- an unmapped one
-    // extincts the kernel (an unprivileged DoS) and a mapped one reads kernel
-    // memory. One span check bounds every `ent` in both passes: count <=
-    // VIV_UIO_MAXIOV makes count*16 <= 16 KiB (no overflow), and
-    // sys_validate_user_buf rejects NULL, the wrap, and any span reaching
-    // UACCESS_USER_VA_TOP. viv_sock_recvmsg guards the same class per-entry;
-    // Linux import_iovec access_oks the whole array identically.
-    if (!sys_validate_user_buf(iov_va, (u64)count * sizeof(struct viv_linux_iovec)))
-        return -(s64)T_E_FAULT;
-
-    // PASS 1 -- read and validate every entry, writing nothing.
+// The file is looked up once, before the vector as on Linux, and held: a peer
+// thread that closes the number and opens another file on it meets no later step.
+static s64 viv_vector_io(struct Proc *p, u64 fd, u64 iov_va, u64 iovcnt_raw, bool write) {
+    struct Spoor *c = sys_lookup_rw_handle(p, sys_hidx_arg(fd), write ? RIGHT_WRITE : RIGHT_READ);
+    if (!c)                                          return -(s64)T_E_BADF;
+    struct sys_user u = { .va = iov_va };
     u64 total = 0;
-    for (u32 i = 0; i < count; i++) {
-        struct viv_linux_iovec kiov;
-        u64 ent = iov_va + (u64)i * sizeof(struct viv_linux_iovec);
-        // copy_in rather than paired 32-bit loads: it handles an unaligned
-        // iov_va (a hostile guest is not obliged to pass an 8-aligned array,
-        // and Linux reads one regardless); the array's user-half range was
-        // validated just above, so a fault here is only an unmapped user page
-        // and lands cleanly in the fixup -> -EFAULT.
-        if (uaccess_copy_in(&kiov, ent, sizeof(kiov)) != 0) return -(s64)T_E_FAULT;
-        if (!vivarium_writev_accumulate(&total, kiov.len)) return -(s64)T_E_INVAL;
-        // A zero-length entry names no memory, so it gets no range check --
-        // Linux skips them, and sys_validate_user_buf would reject base==0.
-        if (kiov.len != 0 && !sys_validate_user_buf(kiov.base, kiov.len))
-            return -(s64)T_E_FAULT;
+    // #81: an O_PATH handle does no byte I/O, also none of no bytes.
+    s64 rc = (c->flag & CWALKONLY) ? -(s64)T_E_BADF
+                                   : viv_iov_check(iov_va, iovcnt_raw, &u.iovcnt, &total);
+    while (rc == 0 && u.skip < total) {
+        u64 step = total - u.skip;
+        if (step > SYS_RW_MAX) step = SYS_RW_MAX;
+        s64 n = write ? spoor_write_staged(p, c, &u, step, /*positioned=*/false, 0)
+                      : spoor_read_staged(p, c, &u, step, /*positioned=*/false, 0);
+        if (n < 0) { rc = n; break; }
+        u.skip += (u64)n;
+        // The entries may all name the same memory, so their sum bounds nothing:
+        // a caller that is to die does so between two steps.
+        if ((u64)n < step || thread_die_pending(current_thread())) break;
     }
-
-    // PASS 2 -- write, stopping at the first short or failing entry.
-    u64 written = 0;
-    for (u32 i = 0; i < count; i++) {
-        struct viv_linux_iovec kiov;
-        u64 ent = iov_va + (u64)i * sizeof(struct viv_linux_iovec);
-        if (uaccess_copy_in(&kiov, ent, sizeof(kiov)) != 0)
-            return (written > 0) ? (s64)written : -(s64)T_E_FAULT;
-
-        s64 wr = sys_write_handler(fd, kiov.base, kiov.len);
-
-        // POSIX: bytes already transferred WIN over a later error. Reporting the
-        // errno instead would tell the guest nothing was written when part of
-        // its data is gone -- the write is not undoable, so the count is the
-        // only honest answer once it is non-zero.
-        if (wr < 0) return (written > 0) ? (s64)written : wr;
-
-        written += (u64)wr;
-
-        // A short entry ends the call. This is also what bounds a single entry
-        // larger than SYS_RW_MAX: the core clamps, reports the clamped count,
-        // and the guest's libc reissues from where it stopped.
-        if ((u64)wr < kiov.len) break;
-    }
-    return (s64)written;
-}
-
-// readv (65): the read twin of viv_writev above. git protocol v2 over smart-http
-// drives the transport through the helper's stateless-connect pipe, and the
-// parent reads that pipe with readv (musl's vectored read); with no translator
-// readv ENOSYSed and the v2 clone aborted SILENTLY right after it had read the
-// whole capability advertisement -- "reads the caps, writes nothing back" -- so
-// git could not issue ls-refs and fell over. v0's inline advertisement is read
-// with plain read(), which is why v0 clones and v2 did not.
-//
-// The mirror of writev is exact. readv and writev share the identical
-// iovec-array judgement -- Linux answers EINVAL for an iovcnt past UIO_MAXIOV or
-// negative, and for lengths summing past SSIZE_MAX, for BOTH -- so this reuses
-// vivarium_writev_decide / vivarium_writev_accumulate rather than cloning them
-// (the names carry writev only because it landed first, #150). Each entry
-// delegates to sys_read_handler, whose own sys_validate_user_buf guards the
-// COPY-OUT -- readv WRITES into the user's iovecs, so this is the getdents64 P0
-// class, and the guard lives in the callee exactly as writev's copy-IN validate
-// lives in sys_write_handler. Pass 1 range-checks every entry up front (Linux's
-// all-or-nothing EFAULT/EINVAL); pass 2 reads, and a short read ends the call --
-// the same first-short-op stop as writev, differing only in meaning (the source
-// is drained -- EOF or would-block -- where writev's sink was full), and POSIX's
-// bytes-transferred-win-over-a-later-error rule is identical.
-static s64 viv_readv(u64 fd, u64 iov_va, u64 iovcnt_raw) {
-    u32 count = 0;
-    if (vivarium_writev_decide(iovcnt_raw, &count) != VIV_TRANSLATED)
-        return -(s64)T_E_INVAL;
-
-    // A zero count still validates the fd (readv(badfd, x, 0) is EBADF, not 0):
-    // sys_read_handler's len==0 fast-path resolves the descriptor, same as writev.
-    if (count == 0) return sys_read_handler(fd, 0, 0);
-
-    // The iovec ARRAY must lie wholly in the user half before any copy_in of
-    // it -- see viv_writev: the uaccess fixup recovers only a user-half fault,
-    // so an unvalidated kernel-range iov_va extincts the kernel (an
-    // unprivileged DoS). One span check bounds every `ent` in both passes.
-    if (!sys_validate_user_buf(iov_va, (u64)count * sizeof(struct viv_linux_iovec)))
-        return -(s64)T_E_FAULT;
-
-    // PASS 1 -- read and validate every entry, reading nothing.
-    u64 total = 0;
-    for (u32 i = 0; i < count; i++) {
-        struct viv_linux_iovec kiov;
-        u64 ent = iov_va + (u64)i * sizeof(struct viv_linux_iovec);
-        if (uaccess_copy_in(&kiov, ent, sizeof(kiov)) != 0) return -(s64)T_E_FAULT;
-        if (!vivarium_writev_accumulate(&total, kiov.len)) return -(s64)T_E_INVAL;
-        // A zero-length entry names no memory, so it gets no range check --
-        // Linux skips them, and sys_validate_user_buf would reject base==0.
-        if (kiov.len != 0 && !sys_validate_user_buf(kiov.base, kiov.len))
-            return -(s64)T_E_FAULT;
-    }
-
-    // PASS 2 -- read, stopping at the first short (drained) or failing entry.
-    u64 nread = 0;
-    for (u32 i = 0; i < count; i++) {
-        struct viv_linux_iovec kiov;
-        u64 ent = iov_va + (u64)i * sizeof(struct viv_linux_iovec);
-        if (uaccess_copy_in(&kiov, ent, sizeof(kiov)) != 0)
-            return (nread > 0) ? (s64)nread : -(s64)T_E_FAULT;
-
-        s64 rd = sys_read_handler(fd, kiov.base, kiov.len);
-
-        // POSIX: bytes already read WIN over a later error, same as writev.
-        if (rd < 0) return (nread > 0) ? (s64)nread : rd;
-
-        nread += (u64)rd;
-
-        // A short read (incl. rd==0 EOF) ends the call: the source had no more,
-        // and this also bounds a single entry larger than SYS_RW_MAX (the core
-        // clamps and the guest's libc reissues from where it stopped).
-        if ((u64)rd < kiov.len) break;
-    }
-    return (s64)nread;
+    spoor_clunk(c);
+    return u.skip > 0 ? (s64)u.skip : rc;
 }
 
 // C2-k1b: emit one "+name "/"-name " token of the consctl grammar. Returns the
@@ -17100,7 +16952,7 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // recvmsg(fd, msghdr, flags): x0 fd, x1 msghdr, x2 flags. The msghdr's
         // iovecs + msg_name are read/written by the shell (N-2b); this is the
         // receive half of the DNS datagram path.
-        return viv_sock_recvmsg(p, args[0], args[1], args[2]);
+        return viv_sock_recvmsg(p, (u64)(u32)args[0], args[1], args[2]);   // int fd
 
     case VIV_LINUX_PPOLL:
         // ppoll(fds, nfds, tmo_p, sigmask, sigsetsize): x0..x4. Linux skips the size
@@ -17174,11 +17026,11 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
 
     case VIV_LINUX_READV:
         // readv(fd, iov, iovcnt): x0..x2. N-5: writev's read twin.
-        return viv_readv((u64)(u32)args[0], args[1], args[2]);   // fdget_pos(unsigned int)
+        return viv_vector_io(p, (u64)(u32)args[0], args[1], args[2], false);  // fdget_pos(unsigned int)
 
     case VIV_LINUX_WRITEV:
         // writev(fd, iov, iovcnt): x0..x2.
-        return viv_writev((u64)(u32)args[0], args[1], args[2]);  // fdget_pos(unsigned int)
+        return viv_vector_io(p, (u64)(u32)args[0], args[1], args[2], true);   // fdget_pos(unsigned int)
 
     case VIV_LINUX_IOCTL:
         // ioctl(fd, request, argp): x0..x2. C2-k1b: terminal control on a cons

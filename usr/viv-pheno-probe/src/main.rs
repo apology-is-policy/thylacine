@@ -3736,6 +3736,133 @@ unsafe fn run_linux() -> ! {
     svc3(NR_CLOSE, cli4 as u64, 0, 0);
     svc3(NR_CLOSE, lsn4 as u64, 0, 0);
 
+    // --- L300b-L300h: a vector is one transfer -------------------------------
+    //
+    // readv and writev went entry by entry until 2026-12-23: a pipe that held just
+    // the first entry's bytes put readv to sleep for the second's, and each entry of
+    // a writev on a datagram socket went out as a datagram of its own. recvmsg took
+    // what the vector had no room for off a datagram and did not say so. The other
+    // end here is a conversation this program holds as files, reading and writing
+    // with the address header in front (NET-DESIGN 3.5): it answers whoever asked.
+    // Every wait on it is a poll of two seconds first, so that a loss is a leg.
+    const NR_READV: u64 = 65;
+    const NR_WRITEV: u64 = 66;
+    const NR_PREAD64: u64 = 67;
+    const NR_PWRITE64: u64 = 68;
+    const DATA_ADDR: u64 = 1 << 61;
+    const HDR: usize = 52;
+    const MSG_TRUNC: u64 = 0x20;
+    let mut vp = [0i32; 2];
+    let (mut v1, mut v2) = ([0u8; 4], [0u8; 40]);
+    let short_iov: [u64; 4] = [v1.as_mut_ptr() as u64, 4, v2.as_mut_ptr() as u64, 4];
+    leg!(
+        rep,
+        svc3(NR_PIPE2, vp.as_mut_ptr() as u64, 0, 0) == 0
+            && svc3(NR_WRITE, vp[1] as u64, b"abcd".as_ptr() as u64, 4) == 4
+            && svc3(NR_READV, vp[0] as u64, short_iov.as_ptr() as u64, 2) == 4
+            && v1 == *b"abcd",
+        b"L300b\n"
+    );
+    svc3(NR_CLOSE, vp[0] as u64, 0, 0);
+    svc3(NR_CLOSE, vp[1] as u64, 0, 0);
+
+    let vs_ctl = svc4(NR_OPENAT, AT_FDCWD, b"/net/udp/clone\0".as_ptr() as u64, 2, 0);
+    let mut path = *b"/net/udp/\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    let mut num = [0u8; 8];
+    let got = svc3(NR_READ, vs_ctl as u64, num.as_mut_ptr() as u64, num.len() as u64);
+    let mut at = 9;
+    for &c in num.iter().take(if got > 0 { got as usize } else { 0 }) {
+        if c.is_ascii_digit() {
+            path[at] = c;
+            at += 1;
+        }
+    }
+    path[at..at + 5].copy_from_slice(b"/data");
+    let verb = b"announce 127.0.0.1!7795";
+    let vs = if svc3(NR_WRITE, vs_ctl as u64, verb.as_ptr() as u64, verb.len() as u64) > 0 {
+        svc4(NR_OPENAT, AT_FDCWD, path.as_ptr() as u64, 2, 0)
+    } else {
+        -1
+    };
+    leg!(rep, vs_ctl >= 0 && at > 9 && vs >= 0, b"L300c\n");
+    let vs_sa: [u8; 16] = [
+        AF_INET as u8, 0, // sin_family
+        0x1E, 0x73, // sin_port = 7795, network order
+        127, 0, 0, 1, // sin_addr
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let mut dg = [0u8; HDR + 64];
+    let mut ps = [PollFd { fd: vs as i32, events: POLLIN, revents: 0 }];
+
+    // One vector of three entries, one of them empty: one datagram.
+    let du = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+    let out_iov: [u64; 6] = [b"one ".as_ptr() as u64, 4, 0, 0, b"datagram".as_ptr() as u64, 8];
+    leg!(
+        rep,
+        du >= 0
+            && svc3(NR_CONNECT, du as u64, vs_sa.as_ptr() as u64, vs_sa.len() as u64) == 0
+            && svc3(NR_WRITEV, du as u64, out_iov.as_ptr() as u64, 3) == 12
+            && svc6(NR_PPOLL, ps.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1
+            && svc4(NR_PREAD64, vs as u64, dg.as_mut_ptr() as u64, dg.len() as u64, DATA_ADDR)
+                == HDR as i64 + 12
+            && dg[HDR..HDR + 12] == *b"one datagram",
+        b"L300d\n"
+    );
+    svc3(NR_CLOSE, du as u64, 0, 0);
+
+    // An unconnected socket asks; the answers are 40 bytes and 14, the room is 14.
+    let du = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+    ps[0].revents = 0;
+    leg!(
+        rep,
+        du >= 0
+            && svc6(NR_SENDTO, du as u64, b"ask".as_ptr() as u64, 3, 0,
+                    vs_sa.as_ptr() as u64, vs_sa.len() as u64) == 3
+            && svc6(NR_PPOLL, ps.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1
+            && svc4(NR_PREAD64, vs as u64, dg.as_mut_ptr() as u64, dg.len() as u64, DATA_ADDR)
+                == HDR as i64 + 3,
+        b"L300e\n"
+    );
+    let mut i = 0;
+    while i < 40 {
+        dg[HDR + i] = 0x40 + i as u8;
+        i += 1;
+    }
+    leg!(
+        rep,
+        svc4(NR_PWRITE64, vs as u64, dg.as_ptr() as u64, HDR as u64 + 40, DATA_ADDR)
+            == HDR as i64 + 40
+            && svc4(NR_PWRITE64, vs as u64, dg.as_ptr() as u64, HDR as u64 + 14, DATA_ADDR)
+                == HDR as i64 + 14,
+        b"L300f\n"
+    );
+    let mut from = [0u8; 16];
+    let in_iov: [u64; 6] =
+        [v1.as_mut_ptr() as u64, 4, 0, 0, v2.as_mut_ptr() as u64, 10];
+    let mut pd = [PollFd { fd: du as i32, events: POLLIN, revents: 0 }];
+    let mut k = 0;
+    while k < 2 {
+        let mut mv: [u64; 7] = [from.as_mut_ptr() as u64, 16, in_iov.as_ptr() as u64, 3, 0, 9, 0x7777];
+        from = [0; 16];
+        v2 = [0; 40];
+        pd[0].revents = 0;
+        let ok = svc6(NR_PPOLL, pd.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1
+            && svc3(NR_RECVMSG, du as u64, mv.as_mut_ptr() as u64, 0) == 14
+            && v1 == [0x40, 0x41, 0x42, 0x43]
+            && v2[0] == 0x44
+            && v2[9] == 0x4D
+            && v2[10] == 0
+            && from == vs_sa
+            && mv[1] as u32 == 16
+            && mv[5] == 0
+            && mv[6] as u32 as u64 == if k == 0 { MSG_TRUNC } else { 0 };
+        leg!(rep, ok, if k == 0 { b"L300g\n" } else { b"L300h\n" });
+        k += 1;
+    }
+    svc3(NR_CLOSE, du as u64, 0, 0);
+    svc3(NR_CLOSE, vs as u64, 0, 0);
+    svc3(NR_CLOSE, vs_ctl as u64, 0, 0);
+
     // --- L170-L176 (LINEAGE L-6b): wait4 -------------------------------------
     //
     // Two zombies are outstanding here by construction -- `fpid` from the L156

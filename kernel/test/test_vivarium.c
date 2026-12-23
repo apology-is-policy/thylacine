@@ -36,6 +36,7 @@
 #include <thylacine/notes.h>        // V-6b: the canonical note-name literals
 #include <thylacine/proc.h>         // L-6b: WAIT_*, so the collision is asserted
 #include <thylacine/rendez.h>       // the TSLEEP_* outcomes a sleep row judges
+#include <thylacine/sched.h>
                                     //       against the REAL constants, not copies
 #include <thylacine/vivarium.h>
 #include <thylacine/burrow.h>       // vote 115: the /dev/zero mapping's type
@@ -53,6 +54,7 @@
 #include "../../mm/phys.h"
 #include "../../mm/slub.h"          // #127: a real sigtab, so proc_free frees it
 #include "../../arch/arm64/exception.h"
+#include "../../arch/arm64/uaccess.h"  // a vector in real user pages
 #include "../../arch/arm64/uart.h"
 #include <thylacine/errno.h>
 #include <thylacine/thread.h>
@@ -6216,58 +6218,310 @@ void test_vivarium_getdents64_guards_uaccess(void) {
     proc_free(p);
 }
 
-// N-5 F1: viv_readv AND viv_writev copy_in the iovec ARRAY at iov_va before
-// touching any entry, and the uaccess fault-fixup recovers ONLY a user-half
-// fault -- so an unvalidated kernel-range iov_va extincted the kernel (an
-// unprivileged DoS, the getdents64 P0 class on the array read). The fix is a
-// whole-span sys_validate_user_buf(iov_va, count*16) before pass 1, in BOTH
-// twins. Driven through the REAL arms (viv_readv_for_test / viv_writev_for_test
-// -> viv_tier2). Fails-without-fix is BOOT-FATAL: with the guard removed, the
-// count>=1 kern_va legs reach copy_in at 2^47 (unmapped, kernel-half) -> the
-// fixup gate (fi.vaddr < UACCESS_USER_VA_TOP) is false -> extinction, so the
-// harness dies rather than returning. The EFAULT here pins the guard's presence;
-// the count==0 control isolates it (same kern_va, EBADF not EFAULT).
+// A conversation that counts what it is asked: a vector is one read or one write
+// of it however many entries there are. It stands in for a peer thread too, which
+// changes the vector, or ends the Proc, while the call is inside the Dev.
+static struct {
+    u32  calls;
+    long len[4];
+    u8   first[4], last[4], head[16];
+    u64  moved;              // the stream's position: what a read's bytes say
+    long take;               // != 0: each call moves so many at most
+    u32  fail_at;            // this call answers EIO (1: the first)
+    u64  poke_va, poke;      // != 0: the first call stores `poke` there
+    bool kill;               // the first call dooms the caller's Proc
+} g_vc;
+
+static u8 vc_byte(u64 q) { return (u8)(q ^ (q >> 8) ^ (q >> 16)); }
+
+static long vc_io(u8 *in, const u8 *out, long n) {
+    u32 k = g_vc.calls++;
+    if (k == 0 && g_vc.poke_va)
+        (void)uaccess_copy_out(g_vc.poke_va, &g_vc.poke, sizeof(g_vc.poke));
+    if (k == 0 && g_vc.kill) current_thread()->proc->group_exit_msg = "vector";
+    if (g_vc.fail_at == k + 1u) return -T_E_IO;
+    if (g_vc.take && n > g_vc.take) n = g_vc.take;
+    for (long i = 0; in && i < n; i++) in[i] = vc_byte(g_vc.moved + (u64)i);
+    const u8 *b = in ? in : out;
+    if (k < 4u && n > 0) {
+        g_vc.len[k]   = n;
+        g_vc.first[k] = b[0];
+        g_vc.last[k]  = b[n - 1];
+    }
+    for (long i = 0; k == 0 && i < n && i < (long)sizeof(g_vc.head); i++) g_vc.head[i] = b[i];
+    g_vc.moved += (u64)n;
+    return n;
+}
+static long vc_read(struct Spoor *c, void *buf, long n, s64 off) {
+    (void)c; (void)off;
+    return vc_io((u8 *)buf, NULL, n);
+}
+static long vc_write(struct Spoor *c, const void *buf, long n, s64 off) {
+    (void)c; (void)off;
+    return vc_io(NULL, (const u8 *)buf, n);
+}
+static struct Dev g_vc_dev = { .dc = 'v', .name = "vec", .read = vc_read, .write = vc_write };
+
+static void vc_reset(void) {
+    for (size_t i = 0; i < sizeof(g_vc); i++) ((u8 *)&g_vc)[i] = 0;
+}
+
+static hidx_t vc_open(struct Proc *p, rights_t rights, u32 flag) {
+    struct Spoor *c = spoor_alloc(&g_vc_dev);
+    if (!c) return -1;
+    c->qid.type = QTPOLL;
+    c->flag |= flag;
+    hidx_t h = handle_alloc(p, KOBJ_SPOOR, rights, c);
+    if (h < 0) spoor_clunk(c);
+    return h;
+}
+
+// N-5 F1: the iovec ARRAY's own span is checked before any copy_in of it, in both
+// twins. The uaccess fixup recovers ONLY a user-half fault, so an unvalidated
+// kernel-range iov_va ended the kernel (an unprivileged DoS, the getdents64 P0
+// class on the array read), and without the check this test does not fail but
+// extinct: the count>=1 kern_va legs reach copy_in at 2^47. Before the vector comes
+// the descriptor, as on Linux: a bad one is EBADF whatever the vector is.
 void test_vivarium_readv_writev_guard_iovec_array(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
     p->phenotype = PHENO_LINUX;
+    vc_reset();
+    const u64 fd  = (u64)vc_open(p, RIGHT_READ | RIGHT_WRITE, 0);
+    const u64 nav = (u64)vc_open(p, RIGHT_READ | RIGHT_WRITE, CWALKONLY);   // O_PATH
+    const u64 rd  = (u64)vc_open(p, RIGHT_READ, 0), wronly = (u64)vc_open(p, RIGHT_WRITE, 0);
 
-    // Same VAs as the getdents/getsockopt guard tests: user_ok passes the pure
-    // validate (in range, non-NULL, need not be mapped); kern_va is the first
-    // rejected VA (== UACCESS_USER_VA_TOP).
+    // user_ok passes the range check and need not be mapped: here it is not, so its
+    // copy_in faults and lands in the fixup. kern_va is the first rejected address
+    // (== UACCESS_USER_VA_TOP).
     const u64 user_ok = 0x40000ull;
     const u64 kern_va = 0x0000800000000000ull;
-
-    // count>=1 so pass 1 runs and reaches the array copy_in. Kernel-range array
-    // -> the span guard rejects it -EFAULT before any copy_in, in BOTH twins.
-    s64 rd_fault = viv_readv_for_test(p, 3, kern_va, 1);
-    TEST_EXPECT_EQ(rd_fault, -(s64)T_E_FAULT,
-                   "readv: kernel-range iovec array rejected EFAULT before copy_in");
-    s64 wr_fault = viv_writev_for_test(p, 3, kern_va, 1);
-    TEST_EXPECT_EQ(wr_fault, -(s64)T_E_FAULT,
-                   "writev: kernel-range iovec array rejected EFAULT before copy_in");
-
-    // Discriminating control: the SAME kern_va with count==0 never reads the
-    // array -- it validates the fd instead (EBADF on the unhandled fd 3). So a
-    // kern_va yields EFAULT ONLY when count>=1, i.e. ONLY via the span guard;
-    // the guard is the cause, not a blanket kern_va reject. (Pre-fix this same
-    // count==0 leg already returned EBADF -- the array was never touched -- so
-    // it is the invariant half of the pair.)
-    s64 rd_zero = viv_readv_for_test(p, 3, kern_va, 0);
-    TEST_EXPECT_EQ(rd_zero, -(s64)T_E_BADF,
-                   "readv: count==0 validates the fd (EBADF), never reads the array");
-
-    // Positive: a user-range array PASSES the span guard and reaches the
-    // per-entry copy_in, which faults on the unmapped page and lands cleanly in
-    // the fixup -> EFAULT. Same code as the guard reject, but the guard admitted
-    // it (proving the fix does not reject a legitimate user-range array up
-    // front); the git-net v2 clone E2E exercises the mapped-array happy path.
-    s64 rd_user = viv_readv_for_test(p, 3, user_ok, 1);
-    TEST_EXPECT_EQ(rd_user, -(s64)T_E_FAULT,
-                   "readv: user-range array passes the span guard, faults at copy_in");
-
+    const u64 closed  = 60;
+    s64 r[2][9];
+    for (u32 w = 0; w < 2; w++) {
+        s64 (*io)(struct Proc *, u64, u64, u64) = w ? viv_writev_for_test : viv_readv_for_test;
+        r[w][0] = io(p, fd, kern_va, 1);
+        r[w][1] = io(p, fd, user_ok, 1);
+        r[w][2] = io(p, fd, kern_va, 0);
+        r[w][3] = io(p, fd, user_ok, VIV_UIO_MAXIOV + 1u);
+        r[w][4] = io(p, closed, kern_va, 1);
+        r[w][5] = io(p, closed, user_ok, VIV_UIO_MAXIOV + 1u);
+        r[w][6] = io(p, closed, 0, 0);
+        r[w][7] = io(p, w ? rd : wronly, kern_va, 1);
+        r[w][8] = io(p, nav, 0, 0);
+    }
+    const u32 calls = g_vc.calls;
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
+
+    TEST_ASSERT((s64)fd >= 0 && (s64)nav >= 0 && (s64)rd >= 0 && (s64)wronly >= 0, "four files");
+    for (u32 w = 0; w < 2; w++) {
+        TEST_EXPECT_EQ(r[w][0], -(s64)T_E_FAULT, "a kernel-range array, before any copy_in");
+        TEST_EXPECT_EQ(r[w][1], -(s64)T_E_FAULT, "an unmapped one, at its copy_in");
+        TEST_EXPECT_EQ(r[w][2], 0, "with no entries the array is not looked at");
+        TEST_EXPECT_EQ(r[w][3], -(s64)T_E_INVAL, "one entry too many");
+        TEST_EXPECT_EQ(r[w][4], -(s64)T_E_BADF, "a closed number comes before a bad array");
+        TEST_EXPECT_EQ(r[w][5], -(s64)T_E_BADF, "and before a bad count");
+        TEST_EXPECT_EQ(r[w][6], -(s64)T_E_BADF, "and with no entries at all");
+        TEST_EXPECT_EQ(r[w][7], -(s64)T_E_BADF, "so does a file not open for it");
+        TEST_EXPECT_EQ(r[w][8], -(s64)T_E_BADF, "and one open for its name alone");
+    }
+    TEST_EXPECT_EQ(calls, 0u, "none of it reached the file");
+}
+
+// The rest needs a vector that can be read, so it runs on a thread of a Linux Proc
+// with pages of its own. First page: the array at 0, small buffers from 0x400 on.
+// Behind it VT_AREA bytes, which the long vectors take as two entries, the second
+// half first: {area + 50K, 100K}, {area, 50K}, so that a step of SYS_RW_MAX ends
+// 28K into the second entry.
+#define VT_K     1024ull
+#define VT_AREA  (150u * VT_K)
+#define VT_STEP  ((s64)SYS_RW_MAX)
+enum { VT_GATHER, VT_SCATTER, VT_WLONG, VT_RLONG, VT_SHORT, VT_LATE_EIO, VT_EIO, VT_WSHRUNK,
+       VT_RSHRUNK, VT_WMOVED, VT_DOOMED, VT_EMPTY, VT_KBASE, VT_PIPE, VT_LEGS };
+static struct {
+    struct Proc  *p;
+    u64           va, fd, pipe_rd;
+    volatile u32  done;
+    volatile bool exited;
+    s64           rc[VT_LEGS];
+    u32           calls[VT_LEGS];
+    long          len[VT_LEGS][2];
+    u8            first[VT_LEGS][2], last[VT_LEGS][2], head[8];
+    u8            seen[VT_LEGS][8];     // of the small buffers, or of the area
+    bool          filled;
+} g_vt;
+static u8 g_vt_kernel[64];              // what no entry may name
+
+static void vt_vec(u32 i, u64 base, u64 len) {
+    struct viv_linux_iovec e = { .base = base, .len = len };
+    if (uaccess_copy_out(g_vt.va + i * sizeof(e), &e, sizeof(e)) != 0) g_vt.filled = false;
+}
+static void vt_long_vec(void) {
+    const u64 area = g_vt.va + PAGE_SIZE;
+    vt_vec(0, area + 50 * VT_K, 100 * VT_K);
+    vt_vec(1, area, 50 * VT_K);
+}
+static void vt_run(u32 leg, bool write, u64 fd, u64 count) {
+    g_vt.rc[leg]    = write ? viv_writev_for_test(g_vt.p, fd, g_vt.va, count)
+                            : viv_readv_for_test(g_vt.p, fd, g_vt.va, count);
+    g_vt.calls[leg] = g_vc.calls;
+    for (u32 k = 0; k < 2; k++) {
+        g_vt.len[leg][k]   = g_vc.len[k];
+        g_vt.first[leg][k] = g_vc.first[k];
+        g_vt.last[leg][k]  = g_vc.last[k];
+    }
+}
+static u8 vt_peek(u64 at) {
+    u8 b = 0xEE;
+    if (uaccess_copy_in(&b, at, 1) != 0) g_vt.filled = false;
+    return b;
+}
+
+static void vt_entry(void) {
+    const u64 va = g_vt.va, area = va + PAGE_SIZE, a = va + 0x400, b = va + 0x500;
+    static u8 fill[1024];
+    g_vt.filled = true;
+
+    if (uaccess_copy_out(a, "abc", 3) != 0 || uaccess_copy_out(b, "defgh", 5) != 0)
+        g_vt.filled = false;
+    vc_reset();
+    vt_vec(0, a, 3); vt_vec(1, 0, 0); vt_vec(2, b, 5);
+    vt_run(VT_GATHER, true, g_vt.fd, 3);
+    for (u32 i = 0; i < 8; i++) g_vt.head[i] = g_vc.head[i];
+
+    vc_reset();
+    g_vc.moved = 0x21;                                  // the bytes are 21 to 28
+    vt_run(VT_SCATTER, false, g_vt.fd, 3);
+    const u64 at[6] = { a, a + 2, a + 3, b, b + 4, b + 5 };
+    for (u32 i = 0; i < 6; i++) g_vt.seen[VT_SCATTER][i] = vt_peek(at[i]);
+
+    for (u64 q = 0; q < VT_AREA; q += sizeof(fill)) {
+        for (u32 i = 0; i < sizeof(fill); i++) fill[i] = vc_byte(q + i);
+        if (uaccess_copy_out(area + q, fill, sizeof(fill)) != 0) g_vt.filled = false;
+    }
+    vc_reset();
+    vt_long_vec();
+    vt_run(VT_WLONG, true, g_vt.fd, 2);
+    vc_reset(); g_vc.take = 100;
+    vt_run(VT_SHORT, true, g_vt.fd, 2);
+    vc_reset(); g_vc.fail_at = 2;
+    vt_run(VT_LATE_EIO, true, g_vt.fd, 2);
+    vc_reset(); g_vc.fail_at = 1;
+    vt_run(VT_EIO, true, g_vt.fd, 2);
+    vc_reset(); g_vc.kill = true;
+    vt_run(VT_DOOMED, true, g_vt.fd, 2);
+    g_vt.p->group_exit_msg = NULL;
+
+    // A peer thread: entry 1 has no length any more, or names kernel memory.
+    const u64 base1 = va + sizeof(struct viv_linux_iovec);
+    const u64 len1  = base1 + offsetof(struct viv_linux_iovec, len);
+    vc_reset(); g_vc.poke_va = len1;
+    vt_run(VT_WSHRUNK, true, g_vt.fd, 2);
+    vc_reset(); vt_long_vec(); g_vc.poke_va = base1; g_vc.poke = (u64)g_vt_kernel;
+    vt_vec(1, area, sizeof(g_vt_kernel)); vt_vec(0, area, SYS_RW_MAX);
+    vt_run(VT_WMOVED, true, g_vt.fd, 2);
+    vc_reset(); vt_long_vec(); g_vc.poke_va = len1;
+    vt_run(VT_RSHRUNK, false, g_vt.fd, 2);
+
+    vc_reset(); vt_long_vec();
+    vt_run(VT_RLONG, false, g_vt.fd, 2);
+    const u64 al[5] = { area + 50 * VT_K, area + 150 * VT_K - 1, area, area + 28 * VT_K,
+                        area + 50 * VT_K - 1 };
+    for (u32 i = 0; i < 5; i++) g_vt.seen[VT_RLONG][i] = vt_peek(al[i]);
+
+    vc_reset();
+    vt_vec(0, 0, 0); vt_vec(1, (u64)g_vt_kernel, 0);
+    vt_run(VT_EMPTY, true, g_vt.fd, 2);
+    vt_vec(0, a, 3); vt_vec(1, (u64)g_vt_kernel, 1);
+    vt_run(VT_KBASE, false, g_vt.fd, 2);
+
+    // Last, as it sleeps for good in a kernel that asks once for each entry.
+    vt_vec(0, a, 4); vt_vec(1, b, 4);
+    g_vt.done = 1;
+    vt_run(VT_PIPE, false, g_vt.pipe_rd, 2);
+    g_vt.seen[VT_PIPE][0] = vt_peek(a);
+    g_vt.seen[VT_PIPE][1] = vt_peek(a + 3);
+    g_vt.done = 2;
+    test_thread_park_terminal(&g_vt.exited);
+}
+
+void test_vivarium_a_vector_is_one_transfer(void) {
+    for (size_t i = 0; i < sizeof(g_vt); i++) ((u8 *)&g_vt)[i] = 0;
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    p->phenotype = PHENO_LINUX;
+    g_vt.p = p;
+    hidx_t fd = vc_open(p, RIGHT_READ | RIGHT_WRITE, 0), rd = -1, wr = -1;
+    s64  va   = sys_burrow_attach_for_proc(p, PAGE_SIZE + ((VT_AREA + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)));
+    bool pipe = sys_pipe_for_proc(p, &rd, &wr) == 0 &&
+                sys_write_for_proc(p, wr, (const u8 *)"WXYZ", 4) == 4;
+    g_vt.fd = (u64)fd;
+    g_vt.va = (u64)va;
+    g_vt.pipe_rd = (u64)rd;
+    struct Thread *t = (fd >= 0 && va > 0 && pipe) ? thread_create(p, vt_entry) : NULL;
+    bool slept = false;
+    if (t) {
+        ready(t);
+        TEST_YIELD_UNTIL_SOFT(g_vt.done == 2);
+        // The end of the pipe lets go of a read that waits for the second entry.
+        slept = g_vt.done == 1;
+        if (slept) (void)handle_close(p, wr);
+        test_thread_join_last(p, &g_vt.exited);
+    }
+    test_proc_free_drained(p);
+
+    TEST_ASSERT(t != NULL, "a file, pages, a pipe with four bytes and a thread");
+    TEST_ASSERT(g_vt.filled, "the vectors and the buffers were there");
+    TEST_EXPECT_EQ(g_vt.rc[VT_GATHER], 8, "three entries, one of them empty");
+    TEST_EXPECT_EQ(g_vt.calls[VT_GATHER], 1u, "are one write");
+    for (u32 i = 0; i < 8; i++)
+        TEST_EXPECT_EQ(g_vt.head[i], (u8)('a' + (char)i), "of their bytes in order");
+    TEST_EXPECT_EQ(g_vt.rc[VT_SCATTER], 8, "and one read");
+    TEST_EXPECT_EQ(g_vt.calls[VT_SCATTER], 1u, "fills them");
+    const u8 *sc = g_vt.seen[VT_SCATTER];
+    TEST_ASSERT(sc[0] == 0x21 && sc[1] == 0x23 && sc[2] == 0, "the first to its end, not past it");
+    TEST_ASSERT(sc[3] == 0x24 && sc[4] == 0x28 && sc[5] == 0, "the last from its start");
+
+    for (u32 k = 0; k < 2; k++) {
+        const u32 leg = k ? VT_RLONG : VT_WLONG;
+        TEST_EXPECT_EQ(g_vt.rc[leg], (s64)VT_AREA, "a long vector is moved whole");
+        TEST_EXPECT_EQ(g_vt.calls[leg], 2u, "in two steps");
+        TEST_EXPECT_EQ((s64)g_vt.len[leg][0], VT_STEP, "of what one call can stage");
+        TEST_EXPECT_EQ((s64)g_vt.len[leg][1], (s64)VT_AREA - VT_STEP, "and the rest");
+    }
+    TEST_EXPECT_EQ(g_vt.first[VT_WLONG][0], vc_byte(50 * VT_K), "written from the first entry's start");
+    TEST_EXPECT_EQ(g_vt.last[VT_WLONG][0], vc_byte(28 * VT_K - 1), "into the second");
+    TEST_EXPECT_EQ(g_vt.first[VT_WLONG][1], vc_byte(28 * VT_K), "going on where that step ended");
+    TEST_EXPECT_EQ(g_vt.last[VT_WLONG][1], vc_byte(50 * VT_K - 1), "to the second's end");
+    const u8 *rl = g_vt.seen[VT_RLONG];
+    TEST_EXPECT_EQ(rl[0], vc_byte(0), "read into the first entry's start");
+    TEST_EXPECT_EQ(rl[1], vc_byte(100 * VT_K - 1), "to its end");
+    TEST_EXPECT_EQ(rl[2], vc_byte(100 * VT_K), "into the second");
+    TEST_EXPECT_EQ(rl[3], vc_byte(128 * VT_K), "going on where the step ended");
+    TEST_EXPECT_EQ(rl[4], vc_byte(150 * VT_K - 1), "to its end");
+
+    TEST_EXPECT_EQ(g_vt.rc[VT_SHORT], 100, "a short step is the answer");
+    TEST_EXPECT_EQ(g_vt.calls[VT_SHORT], 1u, "and the last");
+    TEST_EXPECT_EQ(g_vt.rc[VT_LATE_EIO], VT_STEP, "bytes that moved win over a later error");
+    TEST_EXPECT_EQ(g_vt.calls[VT_LATE_EIO], 2u, "which did happen");
+    TEST_EXPECT_EQ(g_vt.rc[VT_EIO], -(s64)T_E_IO, "the first step's error is the call's");
+    TEST_EXPECT_EQ(g_vt.rc[VT_DOOMED], VT_STEP, "a caller that is to die");
+    TEST_EXPECT_EQ(g_vt.calls[VT_DOOMED], 1u, "does so between two steps");
+
+    TEST_EXPECT_EQ(g_vt.rc[VT_WSHRUNK], VT_STEP, "an entry a peer thread shrank");
+    TEST_EXPECT_EQ(g_vt.calls[VT_WSHRUNK], 1u, "gathers no second step");
+    TEST_EXPECT_EQ(g_vt.rc[VT_WMOVED], VT_STEP, "one it pointed at the kernel");
+    TEST_EXPECT_EQ(g_vt.calls[VT_WMOVED], 1u, "gives nothing of it");
+    TEST_EXPECT_EQ(g_vt.rc[VT_RSHRUNK], -(s64)T_E_FAULT, "bytes with nowhere to go are a fault");
+
+    TEST_EXPECT_EQ(g_vt.rc[VT_EMPTY], 0, "entries of no bytes name no memory");
+    TEST_EXPECT_EQ(g_vt.rc[VT_KBASE], -(s64)T_E_FAULT, "one byte of the kernel");
+    TEST_EXPECT_EQ(g_vt.calls[VT_KBASE], 0u, "stops the whole vector beforehand");
+
+    TEST_ASSERT(!slept, "a pipe with the first entry's bytes does not wait for the second's");
+    TEST_EXPECT_EQ(g_vt.rc[VT_PIPE], 4, "it gives what it has");
+    TEST_ASSERT(g_vt.seen[VT_PIPE][0] == 'W' && g_vt.seen[VT_PIPE][1] == 'Z', "all of it");
 }
 
 // C2-k1b: the phenotype terminal ioctl shell (interactive git + `viv sh`). The

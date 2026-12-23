@@ -2944,12 +2944,6 @@ _Static_assert(sizeof(struct viv_linux_msghdr) == 56,
 // supplied buffer and the tail was discarded). arch-independent value.
 enum { VIV_MSG_TRUNC = 0x20 };
 
-// The largest datagram recvmsg reads in one call -- netd's per-connection UDP rx
-// buffer (UDP_RX_BUF, server.rs). A DNS reply (<= 512, or <= 4096 with EDNS0)
-// fits; a datagram past this is truncated + MSG_TRUNC. Bounds the recv bounce so
-// a guest cannot ask the kernel to stage an unbounded buffer.
-enum { VIV_RECV_DGRAM_MAX = 4096 };
-
 // Linux `struct timeval` on aarch64: {s64 tv_sec; s64 tv_usec} (suseconds_t is
 // `long`, hence 64-bit). It has NO native `struct t_*` twin -- Thylacine has no
 // gettimeofday syscall -- so this is the only place its 16-byte size is pinned;

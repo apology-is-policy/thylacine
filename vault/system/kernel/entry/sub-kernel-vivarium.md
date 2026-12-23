@@ -1042,7 +1042,7 @@ an unconnected UDP `sendto` and `recvmsg` each opened `data` as a transient fd.
 Each is now a private Spoor (`viv_sock_resolve`), and its I/O goes through
 `spoor_read_on` / `spoor_write_on` (the Spoor halves of `spoor_read_common` /
 `spoor_write_common`, so a Spoor no fd names meets the same gates in the same
-order) and `sys_write_staged` (SYS_WRITE's bounce and copy-in tail). accept's
+order) out of a `sys_stage`. accept's
 final install answers a full table EMFILE, as Linux does (it was ECONNABORTED).
 
 **NP-5c, the nonblocking mode reaches netd.** Found hunting the hang the NP-5b
@@ -1545,3 +1545,57 @@ The pipe2 (59) paragraph in `vivarium.h` proves a mis-declared native
 SYS_WSTAT call cannot pass pipe2's flag check: every legal wstat mask is
 now in [1, 0x1BF] (bits 0-5 and 7-8, `T_WSTAT_VALID`), and pipe2's domain is
 still only {0, O_CLOEXEC = 0x80000}, so the proof holds with the time bits.
+
+## A vector is one transfer (2026-12-23, B-3k)
+
+`writev` and `readv` were loops over the plain write and read, one per entry, and
+`recvmsg` had a loop of its own. Three things were wrong with that, all of them
+quiet:
+
+- **readv on a pipe could sleep for good.** The loop ended at a short entry. A pipe
+  that held exactly the first entry's bytes filled it, and the second read waited
+  for a writer that had nothing more to say. Linux returns what is there.
+- **writev on a datagram socket sent one datagram per entry**, where Linux sends
+  one; on a pipe, a writev within PIPE_BUF was not atomic.
+- **recvmsg cut a datagram without `MSG_TRUNC`**, at the vector's room or at 4 KiB,
+  whichever came first. The program read a success.
+
+Now what the entries hold together is one write and what they have room for one
+read. `viv_iov_check` judges the whole array before a byte moves, as Linux's
+`import_iovec` does (its span, the count, the sum, each entry's range), and keeps
+nothing: 1024 entries are a kernel stack's worth. `sys_user_move`
+([[sub-kernel-syscall-dispatch]], "Staging") reads them again and trusts none, so a
+peer thread that rewrites the array between the two gets EFAULT or a short count,
+never the kernel's memory and never the stage's old content on the wire.
+
+`viv_vector_io` is both calls:
+
+- The descriptor comes before the vector (a dead one is EBADF whatever the vector
+  is), and the Spoor is held for the whole call. The loops looked it up by number
+  for each entry, so a peer thread's close and open could put the second half of a
+  writev into another file.
+- Past `SYS_RW_MAX` it goes on in steps, each only after a full one. Whatever can
+  make a reader wait hands over far less than a step, so a read never waits with
+  bytes in hand. Bytes that moved win over a later error.
+- The entries may all name the same memory, so their sum bounds nothing. A caller
+  that is to die does so between two steps.
+
+`viv_sock_recvmsg` asks the conversation for the room there is and, of a datagram,
+one byte more: when that byte comes, the datagram was longer, the count is the room
+and `msg_flags` says `MSG_TRUNC`. A datagram socket with no entries still takes its
+datagram, as on Linux. The stage is the caller's to pay for like any other
+(ENOMEM without room, never a cut). `msg_controllen` and `msg_flags` are written on
+every success, the end of a stream included, where they used to keep what the
+caller had put there; `msg_namelen` only beside a `msg_name`, and as the address's
+own length. A stream names nobody, as on Linux; it used to name the peer.
+
+Known differences: more than 1024 entries in a `recvmsg` is EINVAL where Linux says
+EMSGSIZE (not in the errno registry), and no flag of `recvmsg` is served.
+
+Witnesses: `vivarium.a_vector_is_one_transfer` runs the real arms on a thread with
+user pages against a file that counts its calls and, from inside one, plays the
+peer thread that shrinks the vector or points it at the kernel;
+`vivsock.recvmsg_scatters_one_datagram` does the same for `recvmsg` over the `/net`
+stub; `vivarium.readv_writev_guard_iovec_array` keeps the array's own span and the
+order of the refusals. On the device viv-pheno-probe's L300b to L300h: the pipe, one
+datagram of three entries, and two answers of which the first is cut.
