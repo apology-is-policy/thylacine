@@ -65,12 +65,21 @@ pub unsafe fn t_close(fd: i64) -> i64 {
     c::close(fd as i32) as i64
 }
 
+/// EAGAIN has Thylacine's number; no other failure is told apart here.
+fn told(n: isize) -> i64 {
+    let again = std::io::ErrorKind::WouldBlock;
+    if n < 0 && std::io::Error::last_os_error().kind() == again {
+        return -11;
+    }
+    n as i64
+}
+
 pub unsafe fn t_read(fd: i64, buf: *mut u8, len: usize) -> i64 {
-    c::read(fd as i32, buf, len) as i64
+    told(c::read(fd as i32, buf, len))
 }
 
 pub unsafe fn t_write(fd: i64, buf: *const u8, len: usize) -> i64 {
-    c::write(fd as i32, buf, len) as i64
+    told(c::write(fd as i32, buf, len))
 }
 
 thread_local! {

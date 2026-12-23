@@ -250,10 +250,6 @@ fn iov(b: &mut [u8]) -> Iov {
         len: b.len(),
     }
 }
-fn pattern(n: usize) -> Vec<u8> {
-    (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
-}
-
 fn one() -> Proc {
     Proc::new(alone(), None)
 }
@@ -1002,15 +998,15 @@ fn a_thread_is_cancelled() {
     assert_eq!((waiting(a), waiting(b)), (Ok(0), Ok(0)));
     // A thread that cannot be cancelled now goes on, and stays so.
     assert_eq!(send(a, b"abc", 0), Ok(3));
-    let (q, t) = p.thread(move || {
+    let (_, t) = p.thread(move || {
         let (mut m, mut was) = ([0u8; 9], 9);
         assert_eq!(c!(ty_pthread_setcancelstate(1, &mut was)), Ok(0));
+        here().lock().0.before = Some(("read", Box::new(|p| p.cancel())));
         let first = may!(ty_recv(b, m.as_mut_ptr(), 9, WAITALL));
         assert_eq!((c!(ty_pthread_setcancelstate(0, &mut was)), was), (Ok(0), 1));
         (first, m, may!(ty_accept(l, 0, 0)))
     });
     std::thread::sleep(Wait::from_millis(20));
-    q.cancel();
     assert_eq!(send(a, b"defghi", 0), Ok(6));
     assert_eq!(t.join().unwrap(), (Some(Ok(9)), *b"abcdefghi", None));
     // The stage of a long datagram goes with the thread.
@@ -1172,6 +1168,11 @@ fn an_error_after_some_bytes_is_told_next() {
     assert_eq!(x, Ok(b"last words".to_vec()));
     assert_eq!((y, z), (Err(ECONNRESET), Ok(vec![])));
     assert_eq!(send(a, b"x", 0), Err(EPIPE));
+    // After an end there is no more to wait for.
+    let (a, b) = connection();
+    assert_eq!(send(b, b"last words", 0), Ok(10));
+    assert_eq!(c!(ty_shutdown(b, 1)), Ok(0));
+    assert_eq!(recv(a, 99, WAITALL), Ok(b"last words".to_vec()));
     // A long send that is cut short says how far it came, and why with the next call.
     let (a, b) = connection();
     PORT.with(|v| v.set(me(a).unwrap().1));
@@ -1512,6 +1513,16 @@ fn a_file_is_no_socket() {
             std::ptr::null_mut()
         ));
         assert_eq!(r, nothing);
+    }
+    // One of another family is a socket until it is closed.
+    let s = c!(ty_socket(1, STREAM, 0)).unwrap() as i32;
+    for want in [Ok(0), Err(EBADF)] {
+        let null = std::ptr::null_mut();
+        assert_eq!(c!(ty_sendmmsg(s, std::ptr::null_mut(), 0, 0)), want);
+        assert_eq!(c!(ty_recvmmsg(s, std::ptr::null_mut(), 0, 0, null)), want);
+        if want.is_ok() {
+            close(s);
+        }
     }
     assert_eq!(p.lock().0.open_fds(), 2);
 }
@@ -1858,6 +1869,23 @@ fn a_connected_datagram_socket() {
     for mut odd in [[0, 1_000_000_000], [-1, 0], [0, -1]] {
         assert_eq!(c!(ty_recvmmsg(a, null, 1, 0, &mut odd)), Err(EINVAL));
     }
+    // An error that comes after the first is the next call's.
+    let (x, y) = (socket(DGRAM), socket(DGRAM));
+    bind(x, HERE, 0).unwrap();
+    bind(y, HERE, 0).unwrap();
+    connect(x, HERE, me(y).unwrap().1).unwrap();
+    connect(y, HERE, me(x).unwrap().1).unwrap();
+    assert_eq!(send(y, b"last", 0), Ok(4));
+    close(y);
+    let second: Box<dyn FnOnce(&Proc)> = Box::new(move |p| {
+        assert_eq!(send(x, b"n", 0), Ok(1));
+        p.turns(3);
+    });
+    let first = Box::new(|p: &Proc| p.lock().0.before = Some(("read", second)));
+    p.lock().0.before = Some(("read", first));
+    let forever = std::ptr::null_mut();
+    let r = c!(ty_recvmmsg(x, many.as_mut_ptr(), 2, 0, forever));
+    assert_eq!((r, recv(x, 9, DONTWAIT)), (Ok(1), Err(ECONNREFUSED)));
     assert_eq!(recv(b, 9, 0), Err(EAGAIN));
     // Shut, it has no peer and nothing comes any more.
     c!(ty_shutdown(b, 2)).unwrap();

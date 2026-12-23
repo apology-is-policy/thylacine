@@ -40,7 +40,7 @@ pub fn machine(ip: [u8; 4], mut nic: NicDevice, base: Instant) -> Box9 {
     let (server_end, end) = UnixStream::pair().unwrap();
     end.set_nonblocking(true).unwrap();
     use std::os::fd::AsRawFd;
-    // netd writes an answer to its end, and only this thread would make room there.
+    server_end.set_nonblocking(true).unwrap();
     roomy(server_end.as_raw_fd());
     let mut m = Box9 {
         net,
@@ -68,7 +68,7 @@ pub fn machine(ip: [u8; 4], mut nic: NicDevice, base: Instant) -> Box9 {
 }
 
 /// Buffers that hold a few of the largest frames.
-fn roomy(fd: i32) {
+pub fn roomy(fd: i32) {
     extern "C" {
         fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
     }
@@ -98,7 +98,22 @@ pub fn two() -> (Box9, Box9) {
     )
 }
 
-fn text(b: &mut Vec<u8>, s: &[u8]) {
+/// The request bytes netd has not read yet from its end of a connection.
+pub fn unread(end: i64) -> usize {
+    extern "C" {
+        fn ioctl(fd: i32, req: u64, ...) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    const FIONREAD: u64 = 0x4004_667f;
+    #[cfg(not(target_os = "macos"))]
+    const FIONREAD: u64 = 0x541b;
+    let mut n = 0i32;
+    let r = unsafe { ioctl(end as i32, FIONREAD, &mut n) };
+    assert_eq!(r, 0);
+    n as usize
+}
+
+pub fn text(b: &mut Vec<u8>, s: &[u8]) {
     b.extend((s.len() as u16).to_le_bytes());
     b.extend(s);
 }
@@ -164,25 +179,11 @@ impl Box9 {
                 Err(_) => assert!(self.conn.service(&mut self.net)),
             }
         }
-        while self.unread() > 0 {
+        while unread(self.conn.handle()) > 0 || self.conn.held_up() {
             assert!(self.conn.service(&mut self.net));
+            self.collect();
         }
         self.tag
-    }
-
-    /// The request bytes netd has not read yet.
-    fn unread(&self) -> usize {
-        extern "C" {
-            fn ioctl(fd: i32, req: u64, ...) -> i32;
-        }
-        #[cfg(target_os = "macos")]
-        const FIONREAD: u64 = 0x4004_667f;
-        #[cfg(not(target_os = "macos"))]
-        const FIONREAD: u64 = 0x541b;
-        let mut n = 0i32;
-        let r = unsafe { ioctl(self.conn.handle() as i32, FIONREAD, &mut n) };
-        assert_eq!(r, 0);
-        n as usize
     }
 
     /// The answer, if it is there: its body, or the server's errno.

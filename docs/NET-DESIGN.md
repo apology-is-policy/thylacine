@@ -258,7 +258,7 @@ the request is. Below bit 58 it is the cursor of whoever reads, and ignored.
 | 59 | `P9_DATA_NOWAIT` | `EAGAIN` where the request would wait |
 | 62 | `P9_DATA_READY` | a readiness request (section 12.2): nothing is taken |
 | 58 | `P9_DATA_ASK` | nothing by itself: the file has to be a conversation |
-| 57 | `P9_DATA_REST` | beside bit 58, on a stream: the rest of a write that was partly taken, or of a `MSG_WAITALL` read (section 3.6) |
+| 57 | `P9_DATA_REST` | beside bit 58: the rest of a write that was partly taken, of a `MSG_WAITALL` read, or a datagram after the first of `recvmmsg` (section 3.6) |
 | 56 | `P9_DATA_ENDS` | beside bit 58, on a read: the address header alone, with both ends of the conversation and sixteen zero bytes for the one it has not; nothing is taken and nothing waits |
 
 With any of them set, every bit that has no meaning must be 0, or the request is
@@ -410,14 +410,24 @@ taken. With `P9_DATA_NOWAIT` it takes what fits now. Writes of one conversation 
 served in the order they came. If the rest fails, `write()` gives the count of what
 went, so nobody is told why: those requests carry `P9_DATA_REST`, and the error stands
 for the next one. Without it a program that wrote into a reset would read a clean end
-of file. A C library marks what goes on with a `MSG_WAITALL` read in the same way. The
+of file. A C library marks what goes on with a `MSG_WAITALL` read in the same way, and
+the datagrams `recvmmsg` takes after its first. The
 as-built answered 0 bytes for "no room", "closed" and
 "never connected" alike, so a program could only try again for ever. `Tweftio`
 (section 11) still answers 0 for no room: its caller polls the ring.
 
 A peer that has bytes to take and says nothing is asked every 10 seconds, so one whose
 program does not read keeps its connection for as long as it answers. smoltcp has no
-probe of a closed window; its keep-alive is one.
+probe of a closed window; its keep-alive is one. It stands under the number of a byte
+the peer has acknowledged, never of one that is on its way: a peer that lacks that one
+would take the probe for it.
+
+**What a client does not take waits in netd, and that client with it.** netd has one
+thread, so it never waits for room in a 9P connection: what does not fit is kept, and
+until it is gone no other request of that connection is looked at and no held one
+answered. So a client that reads nothing costs netd one answer, not its other clients
+their network. In the same way one pass takes at most 64 frames from the network card,
+however fast they come.
 
 **What one conversation can hold.** 64 writes that wait, 1,024 reads and as many
 readiness requests; one more is `ENOBUFS`. The whole box shares one session with netd,
@@ -1103,25 +1113,33 @@ and exercised by the `usr/virtio-net-*` probes:
   correctness is smoltcp's responsibility" stands).
 - Where it is wrong for a machine with many conversations, netd builds it
   patched: `usr/ports/smoltcp/patches` over the published crate, which stays as
-  it is in `third_party/rust` (`tools/patch-crates.py`, 2026-12-23). Three patches:
+  it is in `third_party/rust` (`tools/patch-crates.py`, 2026-12-23). Four patches:
   - A hardware address is asked for once a second **for each address** (RFC 1122
     2.3.2.1), not once a second for the interface. With one clock for all, a
     half-open call from an address nobody has, or a peer that left the network,
     kept every other address from being found, the router's too. netd holds 256
     neighbours, as many as it has conversations.
-  - Five packets that ended netd, and `/net` with it, end nothing: a SYN from
+  - Six packets that ended netd, and `/net` with it, end nothing: a SYN from
     `0.0.0.0`, a segment out of order where the sequence numbers begin anew, a lease
-    renewed after its end, a lease from a server at `0.0.0.0`, and bytes that fit the
-    receive buffer but not the window that was told last. The first three are upstream's
-    own fixes. The last was a difference of two sequence numbers below zero, which smoltcp
-    answers with a panic; in a release build it is 0 now, so the next wrong difference is
-    one connection's loss. `nothing_that_comes_ends_the_machine` (the host tests) sends
-    what a stranger might, also into a window that closes; `NETD_FRAMES` and `NETD_SEED`
-    make it longer. A sum that overflows still ends netd: the device's programs are built
-    with overflow checks.
+    renewed after its end, a lease from a server at `0.0.0.0`, bytes that fit the
+    receive buffer but not the window that was told last, and an acknowledgment 25 days
+    late. The first three are upstream's own fixes. The window was a difference of two
+    sequence numbers below zero, which smoltcp answers with a panic; in a release build it
+    is 0 now, so the next wrong difference is one connection's loss. A sum that overflows
+    still ends netd: the device's programs are built with overflow checks. Two host tests
+    look for the next one: `nothing_that_comes_ends_the_machine` sends what a stranger
+    might, and `a_storm_leaves_nothing_behind` lets programs ask anything while the
+    network answers anything, and counts what is left (`NETD_FRAMES`, `NETD_PASSES`,
+    `NETD_SEED`).
   - The answer to a FIN is awaited from the moment it is queued, not from the
     connection's last packet: a half that was shut down after a long quiet became a
     reset.
+  - What is in flight is sent again until all of it is acknowledged, after the peer's
+    end too. An acknowledgment of a part stopped the timer there, so one lost segment
+    cut the answer to a client that had shut down its half, and with netd's probes the
+    client read a zero byte in the place of the end. `a_bad_cable_changes_nothing`
+    compares every byte and both ends over a cable that loses, repeats and exchanges
+    frames.
 - **Fallback** (ROADMAP §9.5 risk): if smoltcp can't cover a needed surface, a
   Plan 9 IP-stack port is the recorded fallback; the fid state machine (§3.4) is
   stack-agnostic by design (it wraps *a* socket abstraction), so the fallback

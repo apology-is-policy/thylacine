@@ -490,10 +490,20 @@ impl Table {
     /// One read, one datagram, cut to `out`. With `header` the addresses stand
     /// before it; `peek` leaves it where it is.
     pub fn recv(&mut self, n: u32, out: &mut [u8], header: bool, peek: bool) -> Recv {
+        let got = self.recv_rest(n, out, header, peek);
+        if let Recv::Fail(_) = got {
+            self.take_error(n);
+        }
+        got
+    }
+
+    /// The same for a request that has something to tell already: an error that stands goes
+    /// on standing, for the next one.
+    pub fn recv_rest(&mut self, n: u32, out: &mut [u8], header: bool, peek: bool) -> Recv {
         let Some(c) = self.conv_mut(n) else {
             return Recv::End;
         };
-        if let Some(e) = c.failed.take() {
+        if let Some(e) = c.failed {
             return Recv::Fail(e);
         }
         if c.hung_up {

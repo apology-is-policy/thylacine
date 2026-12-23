@@ -33,7 +33,8 @@ tested on the host; netd owns the one `Table` and the network
 - `arrive(from, to, data, host)`: what the network delivered.
 - `has(n, at)`: whether the conversation has that end already, as it was announced; a
   `connect` from it takes no other.
-- `recv(n, out, header, peek)`, `level(n)`, `take_error(n)`; `nic_port(n)` says which
+- `recv(n, out, header, peek)`, and `recv_rest`, which leaves an error standing (for a
+  request that has something to tell already); `level(n)`, `take_error(n)`; `nic_port(n)` says which
   port the network has to deliver here, `None` for a conversation only this machine can
   reach.
 

@@ -5,6 +5,8 @@ use super::*;
 #[path = "wire.rs"]
 mod wire;
 use wire::*;
+#[path = "storm.rs"]
+mod storm;
 
 #[cfg(feature = "pouch")]
 #[path = "pouch.rs"]
@@ -121,6 +123,10 @@ fn a_flushed_read_takes_nothing() {
 }
 
 // ---- streams (NET-DESIGN 3.6)
+
+fn pattern(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
+}
 
 fn listen(m: &mut Box9, at: &str) -> (u32, u32) {
     let (n, d) = m.socket("tcp").unwrap();
@@ -1511,6 +1517,7 @@ fn ping(ip: [u8; 4]) -> Vec<u8> {
 
 const FIN: u8 = 1;
 const SYN: u8 = 2;
+const RST: u8 = 4;
 const ACK: u8 = 16;
 
 /// A segment from port 4000 of `ip` to port 80 here.
@@ -1634,6 +1641,206 @@ fn more_than_the_window_that_was_told_is_taken() {
         all += m.read(d, ASK, 8192).unwrap().len();
     }
     assert_eq!(all, 65536);
+}
+
+/// The segments that wait at `nic` and carry something: the number of each, its data, and
+/// whether it is the end.
+fn carried(nic: &NicDevice) -> Vec<(u32, Vec<u8>, bool)> {
+    let mut all = Vec::new();
+    for f in nic.rx.borrow().iter() {
+        if f[12..14] != [8, 0] || f[23] != 6 {
+            continue;
+        }
+        let head = 34 + (f[46] >> 4) as usize * 4;
+        let end = 14 + u16::from_be_bytes([f[16], f[17]]) as usize;
+        let seq = u32::from_be_bytes(f[38..42].try_into().unwrap());
+        if end > head || f[47] & FIN != 0 {
+            all.push((seq, f[head..end].to_vec(), f[47] & FIN != 0));
+        }
+    }
+    all
+}
+
+/// A client sends its request, shuts down its half and reads until the end, and one segment
+/// of ours is lost, in each state that has something in flight.
+#[test]
+fn what_is_lost_is_sent_again() {
+    let peer = [10, 0, 0, 2];
+    let long = [b'h'; 3000];
+    // What we write, whether the peer's end comes before it, whether we close or only shut
+    // down, and up to where the peer has it: the segment after that was lost.
+    for (what, first, closed, had) in [
+        (&b"hi"[..], true, Some(true), 2),
+        (b"hi", true, Some(false), 2),
+        (b"hi", false, Some(false), 2),
+        (b"h", true, Some(true), 0),
+        (b"hi", false, None, 0),
+        (&long, true, None, 536),
+        (&long, true, Some(true), 2680),
+    ] {
+        let (mut m, far) = on_a_cable();
+        let (ln, _) = listen(&mut m, "*!80");
+        let (d, ours) = called_by_hand(&mut m, &far, ln, peer, 6);
+        let n = ln + 1;
+        if first {
+            m.nic.bring(Seg::new(peer, 7, ours + 1, ACK | FIN).frame());
+            m.turn();
+        }
+        assert_eq!(m.write(d, ASK, what), Ok(what.len()));
+        m.turn();
+        match closed {
+            Some(true) => m.close(d),
+            Some(false) => m.verb("tcp", n, "shutdown write").unwrap(),
+            None => {}
+        }
+        m.turn();
+        far.lose();
+        let (seq, flags) = if first { (8, ACK) } else { (7, ACK | FIN) };
+        let next = ours + 1 + had;
+        m.nic.bring(Seg::new(peer, seq, next, flags).frame());
+        let mut pass = |secs: u64| {
+            for _ in 0..secs {
+                m.turn();
+                later(&mut m, 1);
+            }
+            carried(&far)
+        };
+        let is = format!("{:?} {first} {closed:?} {had}", what.len());
+        let owed = &what[had as usize..];
+        // Its own timer brings it, long before the first question whether the peer is there.
+        let soon = pass(3);
+        let again = soon.iter().find(|s| s.0 == next).expect(&is);
+        let all = pass(9);
+        assert!(owed.starts_with(&again.1) && (again.2 || !again.1.is_empty()), "{is}");
+        // Nothing goes under a number whose byte or end the peer may lack but that itself.
+        for (at, data, _) in all {
+            let have = &what[(at - ours - 1).min(what.len() as u32) as usize..];
+            assert!(have.starts_with(&data), "{is}: {data:?} at {}", at - ours - 1);
+        }
+    }
+}
+
+/// A window that closes over half of what was sent leaves it without a timer. What asks the
+/// peer whether it is open again may not stand for a byte the peer lacks.
+#[test]
+fn a_probe_is_no_byte_of_the_stream() {
+    let (mut m, far) = on_a_cable();
+    let (ln, _) = listen(&mut m, "*!80");
+    let peer = [10, 0, 0, 2];
+    let (d, ours) = called_by_hand(&mut m, &far, ln, peer, 6);
+    assert_eq!(m.write(d, ASK, &pattern(32000)), Ok(32000));
+    m.net.poll(&mut m.nic);
+    let went = far.lose() as u32;
+    assert!((1..32000 / 536).contains(&went));
+    let mut shut = Seg::new(peer, 7, ours + 1, ACK);
+    shut.window = 0;
+    m.nic.bring(shut.frame());
+    m.turn();
+    far.lose();
+    later(&mut m, 11);
+    m.turn();
+    assert_eq!(carried(&far), [(ours, vec![0], false)]);
+    far.lose();
+    m.nic.bring(Seg::new(peer, 7, ours + 1, ACK).frame());
+    m.turn();
+    let all = carried(&far);
+    assert_eq!((all[0].0, &all[0].1[..]), (ours + 1, &pattern(536)[..]));
+}
+
+/// A caller hangs up before it is heard; the next one on that ear is heard weeks later.
+#[test]
+fn a_clock_that_was_left_running_ends_nobody() {
+    let (mut m, far) = on_a_cable();
+    let (ln, _) = listen(&mut m, "*!80");
+    let month = 26 * 86400;
+    for round in 0..4 {
+        for k in 0..stream::BACKLOG as u8 {
+            let ip = [10, 0, 0, 10 + k];
+            m.nic.bring(arp_reply(ip));
+            m.nic.bring(Seg::new(ip, 7, 0, SYN).frame());
+            m.turn();
+        }
+        let (ours, last) = (segments(&far).last().unwrap().0, 9 + stream::BACKLOG as u8);
+        m.nic.bring(Seg::new([10, 0, 0, last], 8, ours.wrapping_add(1), RST | ACK).frame());
+        m.turn();
+        for _ in 0..4 {
+            later(&mut m, month / 4);
+            m.turn();
+        }
+        // Nor does the next one wait for what is lost as if the network were that slow.
+        let peer = [10, 0, 0, 60 + round];
+        let (d, ours) = called_by_hand(&mut m, &far, ln, peer, 7);
+        assert_eq!(m.write(d, ASK, b"hi"), Ok(2));
+        m.turn();
+        far.lose();
+        later(&mut m, 2);
+        m.turn();
+        assert_eq!(carried(&far), [(ours.wrapping_add(1), b"hi".to_vec(), false)]);
+        // The machine sleeps for a month before the answer is looked at.
+        later(&mut m, month);
+        m.nic.bring(Seg::new(peer, 8, ours.wrapping_add(3), ACK).frame());
+        m.turn();
+        assert_eq!(m.write(d, ASK, b"ho"), Ok(2));
+        m.turn();
+        later(&mut m, month);
+        m.nic.bring(Seg::new(peer, 8, ours.wrapping_add(5), ACK).frame());
+        m.turn();
+        m.close(d);
+        far.lose();
+    }
+}
+
+#[test]
+fn a_flood_leaves_the_programs_their_turn() {
+    let (mut m, _far) = on_a_cable();
+    for _ in 0..1000 {
+        m.nic.bring(ping([10, 0, 0, 2]));
+    }
+    m.net.poll(&mut m.nic);
+    assert_eq!((m.nic.waiting(), m.net.behind()), (1000 - INGRESS_STEPS, true));
+    while m.net.behind() {
+        m.net.poll(&mut m.nic);
+    }
+    assert_eq!(m.nic.waiting(), 0);
+}
+
+#[test]
+fn a_count_that_is_full_stays_full() {
+    let mut m = alone();
+    (m.net.tcp_opened, m.net.udp_opened, m.net.icmp_opened) = (u32::MAX, u32::MAX, u32::MAX);
+    let (ln, _) = listen(&mut m, "127.0.0.1!80");
+    m.socket("udp").unwrap();
+    m.open("icmp/clone").unwrap();
+    dial(&mut m, "127.0.0.1!80", &mut []).unwrap();
+    accept(&mut m, ln, &mut []).unwrap();
+    let all = m.cat("tcp/stats") + &m.cat("udp/stats") + &m.cat("icmp/stats");
+    assert_eq!(all.matches("4294967295").count(), 3, "{all}");
+}
+
+/// An echo request goes whole or not at all, and through a mapped ring there comes more in
+/// one write than any packet holds.
+#[test]
+fn an_echo_has_its_size() {
+    let mut m = on_a_cable().0;
+    for (to, most) in [("127.0.0.1", 2040), ("10.0.0.2", 1472)] {
+        let ctl = m.open("icmp/clone").unwrap();
+        let n = String::from_utf8(m.read(ctl, 0, 16).unwrap()).unwrap();
+        let n: u32 = n.trim().parse().unwrap();
+        m.verb("icmp", n, &format!("connect {to}")).unwrap();
+        let d = m.open(&format!("icmp/{n}/data")).unwrap();
+        assert_eq!(m.write(d, 0, &vec![7; most]), Ok(most));
+        assert_eq!(m.write(d, 0, &vec![7; most + 1]), Err(p9::E_MSGSIZE));
+        let t = m.start(p9::P9_TWEFT, &d.to_le_bytes());
+        m.wait(t).unwrap();
+        let ring = m.net.slots[m.slot(n) as usize].weft.unwrap();
+        let bytes = (ring.ring_va as usize + 4096) as *mut u8;
+        unsafe { bytes.write_bytes(0xff, ring.ring_size as usize - 4096) };
+        let t = m.start(
+            p9::P9_TWEFTIO,
+            &[d, 4096, 200_000, p9::WEFT_DIR_WRITE].map(u32::to_le_bytes).concat(),
+        );
+        assert_eq!(m.wait(t), Err(p9::E_MSGSIZE));
+    }
 }
 
 #[test]

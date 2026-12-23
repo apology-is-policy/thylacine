@@ -12,17 +12,20 @@ with it /net for the whole machine:
 - bytes that fit the receive buffer and not the window that was told last. That one is rounded
   down by the window scale, and is not told anew after every read, so a peer that fills the
   buffer, or probes a closed window with a byte, is past it; what was left of the window came
-  out below zero.
+  out below zero;
+- an acknowledgment that comes 25 days late: the round trip was summed up in 32 bits of
+  milliseconds. A caller that hangs up before it is heard leaves its clock running in the
+  socket that listens, for the next one's acknowledgment to stop.
 
 The first three are upstream's own fixes: ffeaf62943 and 25d4f7c51a (0.13.1) and pull request
-1029 (0.13.0). The offer and the window are in 0.14.0 as they were.
+1029 (0.13.0). The offer, the window and the round trip are in 0.14.0 as they were.
 
-The last was a difference of two sequence numbers, which panics when it is negative. In a
+The window was a difference of two sequence numbers, which panics when it is negative. In a
 release build it is now 0 instead: whatever sum is wrong next is one connection's loss.
 
 diff -ruN a/src/iface/interface/tcp.rs b/src/iface/interface/tcp.rs
---- a/src/iface/interface/tcp.rs	2026-12-23 04:28:21
-+++ b/src/iface/interface/tcp.rs	2026-12-23 04:28:21
+--- a/src/iface/interface/tcp.rs	2026-12-23 04:53:49
++++ b/src/iface/interface/tcp.rs	2026-12-23 04:53:50
 @@ -10,6 +10,13 @@
          ip_payload: &'frame [u8],
      ) -> Option<Packet<'frame>> {
@@ -38,8 +41,8 @@ diff -ruN a/src/iface/interface/tcp.rs b/src/iface/interface/tcp.rs
          let tcp_repr = check!(TcpRepr::parse(
              &tcp_packet,
 diff -ruN a/src/socket/dhcpv4.rs b/src/socket/dhcpv4.rs
---- a/src/socket/dhcpv4.rs	2026-12-23 04:28:21
-+++ b/src/socket/dhcpv4.rs	2026-12-23 04:28:21
+--- a/src/socket/dhcpv4.rs	2026-12-23 04:53:49
++++ b/src/socket/dhcpv4.rs	2026-12-23 04:53:50
 @@ -310,6 +310,10 @@
          payload: &[u8],
      ) {
@@ -89,9 +92,20 @@ diff -ruN a/src/socket/dhcpv4.rs b/src/socket/dhcpv4.rs
          let renew_at = now + renew_duration;
          let rebind_at = now + rebind_duration;
 diff -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
---- a/src/socket/tcp.rs	2026-12-23 04:28:21
-+++ b/src/socket/tcp.rs	2026-12-23 04:28:21
-@@ -695,7 +695,10 @@
+--- a/src/socket/tcp.rs	2026-12-23 04:53:49
++++ b/src/socket/tcp.rs	2026-12-23 04:53:50
+@@ -217,7 +217,9 @@
+     fn on_ack(&mut self, timestamp: Instant, seq: TcpSeqNumber) {
+         if let Some((sent_timestamp, sent_seq)) = self.timestamp {
+             if seq >= sent_seq {
+-                self.sample((timestamp - sent_timestamp).total_millis() as u32);
++                // An answer may be weeks late, and the sums below are 32 bits wide.
++                let rtt = (timestamp - sent_timestamp).total_millis();
++                self.sample(rtt.min(RTTE_MAX_RTO as u64) as u32);
+                 self.timestamp = None;
+             }
+         }
+@@ -695,7 +697,10 @@
          let next_ack = self.remote_seq_no + self.rx_buffer.len();
  
          let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
@@ -103,7 +117,7 @@ diff -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
  
          Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
      }
-@@ -1401,12 +1404,15 @@
+@@ -1401,12 +1406,15 @@
              // Acknowledgment Number field in the header.
              reply_repr.sack_ranges[0] = None;
  
@@ -123,7 +137,7 @@ diff -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
              }
  
              if reply_repr.sack_ranges[0].is_none() {
-@@ -1419,9 +1425,10 @@
+@@ -1419,9 +1427,10 @@
                  // most quickly advance the acknowledgement number.
                  reply_repr.sack_ranges[0] = self
                      .assembler
@@ -137,9 +151,18 @@ diff -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
              }
          }
  
+@@ -1771,6 +1780,8 @@
+                 self.local_seq_no = Self::random_seq_no(cx);
+                 self.remote_seq_no = repr.seq_number + 1;
+                 self.remote_last_seq = self.local_seq_no;
++                // Of a caller that hung up before it was heard nothing is left.
++                self.rtte = RttEstimator::default();
+                 self.remote_has_sack = repr.sack_permitted;
+                 self.remote_win_scale = repr.window_scale;
+                 // Remote doesn't support window scaling, don't do it.
 diff -ruN a/src/wire/tcp.rs b/src/wire/tcp.rs
---- a/src/wire/tcp.rs	2026-12-23 04:28:21
-+++ b/src/wire/tcp.rs	2026-12-23 04:28:21
+--- a/src/wire/tcp.rs	2026-12-23 04:53:49
++++ b/src/wire/tcp.rs	2026-12-23 04:53:50
 @@ -77,10 +77,10 @@
  
      fn sub(self, rhs: SeqNumber) -> usize {

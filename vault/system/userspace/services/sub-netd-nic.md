@@ -248,7 +248,9 @@ The serve loop is the whole concurrency story:
   `Error::Hardware` (both logged).
 - `serve`: no DHCP lease after the bound → `Error::Hardware`;
   `post_srv_net` Err → `Error::Hardware` (no READY).
-- Loop: `t_poll` rc<0 → backoff sleep + continue (never exit, never
+- Accept: a handle that cannot be made non-blocking is closed again.
+- Loop: a Conn whose peer is full is asked for room (`T_POLLOUT`) instead of requests;
+  after a pass that left frames behind the poll does not wait. `t_poll` rc<0 → backoff sleep + continue (never exit, never
   spin); a Conn's end, a read error, a framing violation or a reply
   that cannot be built → that Conn torn down + closed + removed (never
   fatal to netd); a write failure only marks its peer gone; selftest FAIL → logged line,

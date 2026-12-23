@@ -74,6 +74,12 @@ leaves none: the end was told already, reads stay at end of file and writes get 
 unanswered, `SILENCE` runs and `PROBE` asks every 10 seconds. smoltcp has no probe of a
 closed window, and without one a reader that pauses looks like a peer that is gone.
 
+A question is one byte under the number before the next one to be acknowledged. smoltcp sent
+it under the last number used, which after a lost FIN is the FIN's: the peer read a zero byte
+and acknowledged the end with it (audit round 4 of B-3k). Patch 0004 of the crate asks only
+with nothing in flight, and keeps the timer of what is, in CLOSE-WAIT, CLOSING and LAST-ACK
+too, where an acknowledgment of a part used to stop it.
+
 **Both ends on loopback** (`tcp_connect`, `tcp_ports_used`): the end that closed first
 outlives the other in the same socket set, in front of the listener's ear. A dial
 releases it if it is in TIME-WAIT, and no free port is picked that such an end names.

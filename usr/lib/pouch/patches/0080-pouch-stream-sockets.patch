@@ -50,7 +50,7 @@ diff -ruN a/src/internal/_pouch_net.h b/src/internal/_pouch_net.h
   *
   * Nothing about it is kept here. What it is, fstat says; where it is bound and to
   * whom it is connected, netd; whether it waits, the kernel. So poll, select, dup,
-@@ -16,35 +16,60 @@
+@@ -16,35 +16,64 @@
  #include <sys/types.h>
  #include <sys/uio.h>
  
@@ -69,10 +69,14 @@ diff -ruN a/src/internal/_pouch_net.h b/src/internal/_pouch_net.h
 +#define POUCH_ASK_READY   (1LL << 62)   /* beside poll(2)'s events: four bytes, once one is there */
  
 -#define POUCH_DGRAM_QUEUE 212992   /* what netd keeps unread for one conversation */
++/* POUCH_ASK_REST among the flags of a receive, for what recvmmsg(2) takes after the first.
++ * Linux has the bit for itself as well. */
++#define POUCH_MSG_REST    0x8000000
+ 
 +/* What netd keeps unread for one conversation. */
 +#define POUCH_DGRAM_QUEUE  212992
 +#define POUCH_STREAM_QUEUE 65536        /* and as much unsent */
- 
++
  struct pouch_conv {
 -	int   proto;   /* POUCH_NET_TCP or POUCH_NET_UDP */
 -	int   n;       /* /net/<proto>/N */
@@ -125,7 +129,7 @@ diff -ruN a/src/internal/_pouch_net.h b/src/internal/_pouch_net.h
  
  /* A caller's address, or -1 with EINVAL or EAFNOSUPPORT; and one for a caller, cut
   * to *len, which then says how long it is. */
-@@ -53,20 +78,28 @@
+@@ -53,20 +82,28 @@
  hidden void __pouch_name_out(struct sockaddr *addr, socklen_t *len,
                               const struct sockaddr_in *sin);
  
@@ -447,8 +451,13 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
 diff -ruN a/src/network/_pouch_dgram.c b/src/network/_pouch_dgram.c
 --- a/src/network/_pouch_dgram.c
 +++ b/src/network/_pouch_dgram.c
-@@ -39,16 +39,21 @@
- 	       (flags & MSG_PEEK ? POUCH_ASK_PEEK : 0);
+@@ -36,19 +36,25 @@
+ static off_t asks(int flags)
+ {
+ 	return POUCH_ASK | (flags & MSG_DONTWAIT ? POUCH_ASK_NOWAIT : 0) |
+-	       (flags & MSG_PEEK ? POUCH_ASK_PEEK : 0);
++	       (flags & MSG_PEEK ? POUCH_ASK_PEEK : 0) |
++	       (flags & POUCH_MSG_REST ? POUCH_ASK_REST : 0);
  }
  
 -/* IPv4 as ::ffff:a.b.c.d; the null address is all zero, which means "not named". */
@@ -471,7 +480,7 @@ diff -ruN a/src/network/_pouch_dgram.c b/src/network/_pouch_dgram.c
  	memset(m, 0, HDR);
  	if (x->to) {
  		put_ip(m, x->to->sin_addr);
-@@ -122,12 +127,11 @@
+@@ -122,12 +128,11 @@
  		return -1;
  	}
  	ssize_t len = __pouch_iov_total(iov, cnt);
@@ -485,7 +494,13 @@ diff -ruN a/src/network/_pouch_dgram.c b/src/network/_pouch_dgram.c
  	if (!to && !from && cnt == 1 && len > 0)
  		return pwrite(fd, iov->iov_base, (size_t)len, asks(flags));
  	struct xfer x = {
-@@ -148,7 +152,7 @@
+@@ -143,12 +148,12 @@
+ 	if (info) memset(info, 0, sizeof *info);
+ 	/* A datagram comes whole, so there is nothing for MSG_WAITALL to wait for. */
+ 	if (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL |
+-	              MSG_CMSG_CLOEXEC)) {
++	              MSG_CMSG_CLOEXEC | POUCH_MSG_REST)) {
+ 		errno = EOPNOTSUPP;
  		return -1;
  	}
  	ssize_t len = __pouch_iov_total(iov, cnt);
@@ -1328,7 +1343,7 @@ diff -ruN a/src/network/_pouch_socket.c b/src/network/_pouch_socket.c
 diff -ruN a/src/network/_pouch_stream.c b/src/network/_pouch_stream.c
 --- a/src/network/_pouch_stream.c
 +++ b/src/network/_pouch_stream.c
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,138 @@
 +/* pouch -- bytes out and in on a connection, whose socket is its `data` file. See
 + * _pouch_net.h.
 + *
@@ -1422,7 +1437,8 @@ diff -ruN a/src/network/_pouch_stream.c b/src/network/_pouch_stream.c
 +	return (struct run){
 +		.fd = fd, .cnt = cnt, .iov = iov, .left = len,
 +		.ask = POUCH_ASK | (flags & MSG_DONTWAIT ? POUCH_ASK_NOWAIT : 0) |
-+		       (flags & MSG_PEEK ? POUCH_ASK_PEEK : 0),
++		       (flags & MSG_PEEK ? POUCH_ASK_PEEK : 0) |
++		       (flags & POUCH_MSG_REST ? POUCH_ASK_REST : 0),
 +	};
 +}
 +
@@ -1450,7 +1466,7 @@ diff -ruN a/src/network/_pouch_stream.c b/src/network/_pouch_stream.c
 +hidden ssize_t __pouch_stream_recv(int fd, const struct iovec *iov, int cnt, int flags)
 +{
 +	if (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT | MSG_PEEK | MSG_WAITALL |
-+	              MSG_CMSG_CLOEXEC)) {
++	              MSG_CMSG_CLOEXEC | POUCH_MSG_REST)) {
 +		errno = EOPNOTSUPP;
 +		return -1;
 +	}
@@ -2169,10 +2185,12 @@ diff -ruN a/src/network/recvmmsg.c b/src/network/recvmmsg.c
 +++ b/src/network/recvmmsg.c
 @@ -1,11 +1,16 @@
  /* pouch -- recvmmsg(2): recvmsg(2) until the vector is full. The rules are Linux's: a
-  * failure after the first datagram is the end of a success, MSG_WAITFORONE waits for the
+- * failure after the first datagram is the end of a success, MSG_WAITFORONE waits for the
 - * first only, and `timeout` is looked at after a datagram, never while one is awaited. */
-+ * first only, and `timeout` is looked at after a datagram, never while one is awaited. A
-+ * cancellation after the first is the next call's: it would take what came with it. */
++ * failure after the first datagram is the end of a success, and the next call's to tell;
++ * MSG_WAITFORONE waits for the first only, and `timeout` is looked at after a datagram,
++ * never while one is awaited. A cancellation after the first is the next call's too: it
++ * would take what came with it. */
  #define _GNU_SOURCE
  #include <errno.h>
  #include <limits.h>
@@ -2180,7 +2198,6 @@ diff -ruN a/src/network/recvmmsg.c b/src/network/recvmmsg.c
  #include <sys/socket.h>
  #include <time.h>
 +#include "syscall.h"
-+#include "_pouch_fd.h"
 +#include "_pouch_net.h"
  
  static long long now(void)
@@ -2195,11 +2212,11 @@ diff -ruN a/src/network/recvmmsg.c b/src/network/recvmmsg.c
  	if (timeout) {
  		if (timeout->tv_sec < 0 || (unsigned long)timeout->tv_nsec >= 1000000000UL) {
  			errno = EINVAL;
-@@ -27,17 +33,20 @@
+@@ -27,17 +33,21 @@
  		end = timeout->tv_sec > LLONG_MAX / 1000000000 / 2
  		    ? LLONG_MAX : now() + timeout->tv_sec * 1000000000LL + timeout->tv_nsec;
  	}
-+	if (!vlen) return __pouch_fd_is_sock(fd) ? 0 : __pouch_conv_any(fd);
++	if (!vlen) return __pouch_conv_any(fd);
  	if (vlen > IOV_MAX) vlen = IOV_MAX;
 -	for (i = 0; i < vlen; i++) {
 +	while (i < vlen) {
@@ -2209,6 +2226,7 @@ diff -ruN a/src/network/recvmmsg.c b/src/network/recvmmsg.c
 +		if (r < 0) break;
 +		msgvec[i++].msg_len = (unsigned int)r;
 +		if (cs < 0) cs = __pouch_cancel_later();
++		flags |= POUCH_MSG_REST;
  		if (flags & MSG_WAITFORONE) flags |= MSG_DONTWAIT;
  		if (!timeout) continue;
  		long long left = end - now();
@@ -2284,18 +2302,17 @@ diff -ruN a/src/network/recvmsg.c b/src/network/recvmsg.c
 diff -ruN a/src/network/sendmmsg.c b/src/network/sendmmsg.c
 --- a/src/network/sendmmsg.c
 +++ b/src/network/sendmmsg.c
-@@ -2,7 +2,10 @@
+@@ -2,7 +2,9 @@
  #include <sys/socket.h>
  #include <limits.h>
  #include <errno.h>
 +#include <pthread.h>
  #include "syscall.h"
-+#include "_pouch_fd.h"
 +#include "_pouch_net.h"
  
  int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, unsigned int flags)
  {
-@@ -10,9 +13,10 @@
+@@ -10,9 +12,10 @@
  	/* Can't use the syscall directly because the kernel has the wrong
  	 * idea for the types of msg_iovlen, msg_controllen, and cmsg_len,
  	 * and the cmsg blocks cannot be modified in-place. */
@@ -2304,11 +2321,11 @@ diff -ruN a/src/network/sendmmsg.c b/src/network/sendmmsg.c
  	if (vlen > IOV_MAX) vlen = IOV_MAX; /* This matches the kernel. */
 -	if (!vlen) return 0;
 +	/* pouch: a descriptor that is no socket is said also with nothing to send. */
-+	if (!vlen) return __pouch_fd_is_sock(fd) ? 0 : __pouch_conv_any(fd);
++	if (!vlen) return __pouch_conv_any(fd);
  	for (i=0; i<vlen; i++) {
  		/* As an unfortunate inconsistency, the sendmmsg API uses
  		 * unsigned int for the resulting msg_len, despite sendmsg
-@@ -21,8 +25,11 @@
+@@ -21,8 +24,11 @@
  		ssize_t r = sendmsg(fd, &msgvec[i].msg_hdr, flags);
  		if (r < 0) goto error;
  		msgvec[i].msg_len = r;

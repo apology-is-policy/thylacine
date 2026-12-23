@@ -1,0 +1,102 @@
+What is in flight is sent again until it is acknowledged.
+
+An acknowledgment that did not cover everything stopped the retransmission timer in CLOSE-WAIT,
+CLOSING and LAST-ACK, and so did the peer's FIN in any state. So once the peer had shut down its
+half, as a client does that sends its request and reads until the end, one lost segment of the
+answer was never sent again, and neither was a lost FIN. 0.14.0 keeps the timer, as this does.
+
+With a keep-alive interval set it was worse: when the timer was idle, a keep-alive went out under
+the number of the last byte sent, or of the FIN. If the peer had not got that one, it read a zero
+byte in its place, and acknowledged with it an end it never saw. A keep-alive now goes only with
+nothing in flight. That takes a rule of its own here: with more to send than went out at once no
+timer is set, and a window that closes just then leaves what went out without one.
+
+diff -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
+--- a/src/socket/tcp.rs	2026-12-23 04:54:39
++++ b/src/socket/tcp.rs	2026-12-23 04:54:39
+@@ -1860,18 +1860,14 @@
+ 
+             // ACK packets in ESTABLISHED state reset the retransmit timer,
+             // except for duplicate ACK packets which preserve it.
+-            (State::Established, TcpControl::None) => {
+-                if !self.timer.is_retransmit() || ack_all {
+-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
+-                }
+-            }
++            (State::Established, TcpControl::None) => self.set_for_idle(cx.now(), ack_all),
+ 
+             // FIN packets in ESTABLISHED state indicate the remote side has closed.
+             (State::Established, TcpControl::Fin) => {
+                 self.remote_seq_no += 1;
+                 self.rx_fin_received = true;
+                 self.set_state(State::CloseWait);
+-                self.timer.set_for_idle(cx.now(), self.keep_alive);
++                self.set_for_idle(cx.now(), ack_all);
+             }
+ 
+             // ACK packets in FIN-WAIT-1 state change it to FIN-WAIT-2, if we've already
+@@ -1895,7 +1891,7 @@
+                     self.timer.set_for_close(cx.now());
+                 } else {
+                     self.set_state(State::Closing);
+-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
++                    self.set_for_idle(cx.now(), ack_all);
+                 }
+             }
+ 
+@@ -1918,14 +1914,12 @@
+                     self.set_state(State::TimeWait);
+                     self.timer.set_for_close(cx.now());
+                 } else {
+-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
++                    self.set_for_idle(cx.now(), ack_all);
+                 }
+             }
+ 
+             // ACK packets in CLOSE-WAIT state reset the retransmit timer.
+-            (State::CloseWait, TcpControl::None) => {
+-                self.timer.set_for_idle(cx.now(), self.keep_alive);
+-            }
++            (State::CloseWait, TcpControl::None) => self.set_for_idle(cx.now(), ack_all),
+ 
+             // ACK packets in LAST-ACK state change it to CLOSED.
+             (State::LastAck, TcpControl::None) => {
+@@ -1934,7 +1928,7 @@
+                     self.set_state(State::Closed);
+                     self.tuple = None;
+                 } else {
+-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
++                    self.set_for_idle(cx.now(), ack_all);
+                 }
+             }
+ 
+@@ -2263,6 +2257,14 @@
+         }
+     }
+ 
++    /// After a segment of the peer's: the timer of what is in flight goes on until all of it
++    /// is acknowledged (RFC 6298 5.2).
++    fn set_for_idle(&mut self, timestamp: Instant, ack_all: bool) {
++        if !self.timer.is_retransmit() || ack_all {
++            self.timer.set_for_idle(timestamp, self.keep_alive);
++        }
++    }
++
+     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
+     where
+         F: FnOnce(&mut Context, (IpRepr, TcpRepr)) -> Result<(), E>,
+@@ -2315,6 +2317,14 @@
+                     .inner_mut()
+                     .on_retransmit(cx.now());
+             }
++        }
++
++        // A keep-alive has the number before the next, and a peer that lacks what we sent
++        // under that number takes it for that. So it goes with nothing in flight: what is,
++        // and has no timer because the window closed over the rest, is sent again.
++        if self.timer.should_keep_alive(cx.now()) && self.remote_last_seq > self.local_seq_no {
++            self.remote_last_seq = self.local_seq_no;
++            self.rtte.on_retransmit();
+         }
+ 
+         // Decide whether we're sending a packet.

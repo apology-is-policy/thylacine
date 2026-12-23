@@ -522,7 +522,7 @@ impl Net {
             ..Slot::empty()
         };
         self.tcp_active += 1;
-        self.tcp_opened += 1;
+        self.tcp_opened = self.tcp_opened.saturating_add(1);
         self.tcp_arm(k, ear.lo);
         Some(m)
     }

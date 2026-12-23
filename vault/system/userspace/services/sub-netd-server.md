@@ -284,8 +284,20 @@ taken gets a new one before the next SYN is looked at (`tcp_tend`). Then
 `EGRESS_STEPS` rounds, and the loopback stack goes through the same until it is
 quiet, its packets having arrived when they are sent.
 
-**Frame handling.** `Conn::service` reads once per readable event,
-assembles COMPLETE frames (header-checked; size outside
+It takes `INGRESS_STEPS` (64) at most: frames that come as fast as they are taken
+would leave no turn to a program or a timer. `behind()` says that some were left, and
+the serve loop comes back without waiting.
+
+**A peer that takes no answers** (`Conn::unsent`, `held_up`). The 9P handles do not
+wait. What a peer has no room for is kept, and until it is gone its `service` reads and
+answers nothing, and the `poll_*` passes leave its held requests alone (they take
+nothing from a socket for it either). So the peer costs one answer of memory, plus a
+few bytes for each call that is handed to it meanwhile. Until 2026-12-23 `send_all`
+waited in the kernel, in netd's only thread, for a peer that need not read: a Loom read
+without a wait was enough to stop `/net`, DHCP and every timer.
+
+**Frame handling.** `Conn::service` sends what is left, serves what is buffered,
+reads once, assembles COMPLETE frames (header-checked; size outside
 `[P9_HDR_LEN, msize]` or a full buffered msize with no frame = framing
 violation → close), and dispatches; `Disp::Deferred` (the `defer` flag
 set by a holding handler, cleared by dispatch) emits nothing;
@@ -378,7 +390,7 @@ construction. Three obligations a concurrency lift must re-establish
   refuse in each state: NET-DESIGN 3.5 and 3.6, whose tables are the contract.
 - cs/dns: unresolvable → the EMPTY answer (0-byte read), by design not
   an error.
-- A reply write failure (inline or held) marks the Conn's peer gone: srvconn
+- A reply write that fails, except for want of room, marks the Conn's peer gone: srvconn
   answers EPIPE once the peer hung up. Its later replies are dropped and its
   requests still run, as Plan 9's lib9p serves each request it read before EOF
   (vote M58, 2026-12-01); the serve loop tears the Conn down when its read finds
@@ -465,8 +477,10 @@ net-2d/3d/4d/8d/weft-7):
   walk filter re-validates), a dir-read atomicity snapshot is v1.x.
 - **The dns `queries` Vec** is a bounded reused high-water
   (≤ MAX_CONNS×MAX_FIDS entries), not a leak (net-4d F3).
-- **ICMP data is bounded by the socket tx buffer** (oversize →
-  send_slice Err → 0, fail-closed); a non-EchoReply consumed while
+- **An echo request goes whole or is refused** (`E_MSGSIZE`: over the link's packet, or
+  2 KiB on loopback), before a packet is made of it: through a mapped ring one write
+  brings up to 255 KiB, more than smoltcp's checksum can add up in 32 bits, and that
+  overflow was the end of netd; a non-EchoReply consumed while
   waiting reads as WouldBlock (keep waiting). The client-side consequence
   is `ping`'s seam #256: an ICMP *error* (Destination Unreachable) that
   quotes our ident also makes the socket readable, so a `recv` that

@@ -143,6 +143,9 @@ const MAX_HELD_ONE: usize = 1024;
 const MAX_HELD_WRITES_ONE: usize = 64;
 /// Packets a socket may send in one pass over the stack.
 const EGRESS_STEPS: usize = 32;
+/// The most frames one pass takes from the network, however fast they come: the programs
+/// and the timers have their turn.
+const INGRESS_STEPS: usize = 64;
 /// The IPv4 and UDP headers of a datagram.
 const UDP_OVERHEAD: usize = 28;
 
@@ -161,6 +164,8 @@ const UDP_TX_BUF: usize = 24_576;
 const ICMP_META_SLOTS: usize = 4;
 const ICMP_RX_BUF: usize = 2048;
 const ICMP_TX_BUF: usize = 2048;
+const ICMP_HDR: usize = 8;
+const IP_HDR: usize = 20;
 
 /// The largest `data` chunk a single Tread drains from a socket's rx buffer.
 /// 32 KiB (Weft-0) matches SRV_MSIZE so one Tread moves a full msize payload.
@@ -868,6 +873,8 @@ pub struct Net {
     // resident netd opts in; the E2E selftests leave it None). A slot's socket
     // lives here iff its `lo` flag is set (a 127.x dial migrated it).
     lo: Option<LoStack>,
+    // The last pass left frames behind.
+    behind: bool,
 }
 
 impl Net {
@@ -916,6 +923,7 @@ impl Net {
             udp: dgram::Table::new(),
             udp_leaving: VecDeque::new(),
             lo: None,
+            behind: false,
         }
     }
 
@@ -1147,12 +1155,16 @@ impl Net {
     pub fn poll<D: Device + ?Sized>(&mut self, device: &mut D) {
         self.reap_retired(self.now_ms());
         let ts = self.now();
-        loop {
+        self.behind = true;
+        for _ in 0..INGRESS_STEPS {
             let step = self
                 .iface
                 .poll_ingress_single(ts, device, &mut self.sockets);
             match step {
-                PollIngressSingleResult::None => break,
+                PollIngressSingleResult::None => {
+                    self.behind = false;
+                    break;
+                }
                 PollIngressSingleResult::PacketProcessed => {}
                 PollIngressSingleResult::SocketStateChanged => {
                     self.udp_take();
@@ -1173,6 +1185,11 @@ impl Net {
         self.poll_lo(ts);
         self.tcp_tend(false);
         self.reap_retired(self.now_ms());
+    }
+
+    /// Whether the last pass took its share of the network's frames and more may wait.
+    pub fn behind(&self) -> bool {
+        self.behind
     }
 
     /// The same for the loopback stack, whose packets have arrived when they are sent.
@@ -1532,7 +1549,7 @@ impl Net {
             ..Slot::empty()
         };
         self.tcp_active += 1;
-        self.tcp_opened += 1;
+        self.tcp_opened = self.tcp_opened.saturating_add(1);
         Some(n)
     }
 
@@ -1549,7 +1566,7 @@ impl Net {
         };
         self.udp.open(n);
         self.udp_active += 1;
-        self.udp_opened += 1;
+        self.udp_opened = self.udp_opened.saturating_add(1);
         Some(n)
     }
 
@@ -1586,7 +1603,7 @@ impl Net {
             ..Slot::empty()
         };
         self.icmp_active += 1;
-        self.icmp_opened += 1;
+        self.icmp_opened = self.icmp_opened.saturating_add(1);
         Some(n)
     }
 
@@ -2286,13 +2303,21 @@ impl Net {
             Some(r) => r,
             None => return Put::Taken(0), // no target: `connect` first
         };
+        // Before anything is made of it: the ring of a mapped conversation holds more than
+        // a checksum can add up.
+        let link = match self.ifc.mtu as usize {
+            mtu if mtu > IP_HDR && !self.slot_on_lo(n) => mtu - IP_HDR,
+            _ => ICMP_TX_BUF,
+        };
+        if data.len() + ICMP_HDR > ICMP_TX_BUF.min(link) {
+            return Put::Fail(p9::E_MSGSIZE);
+        }
         let ident = self.slots[n as usize].icmp_ident;
         let seq = self.icmp_seq;
         self.icmp_seq = self.icmp_seq.wrapping_add(1);
         // Build the echo-request packet from `data` (the payload). The
-        // socket re-parses the queued bytes and the iface recomputes the
-        // checksum on egress, so emit with default caps; the packet only
-        // needs valid EchoRequest structure.
+        // socket re-parses the queued bytes and the iface computes the checksum
+        // on egress; the packet only needs valid EchoRequest structure.
         let repr = Icmpv4Repr::EchoRequest {
             ident,
             seq_no: seq,
@@ -2300,7 +2325,7 @@ impl Net {
         };
         let mut pkt_buf = alloc::vec![0u8; repr.buffer_len()];
         let mut pkt = Icmpv4Packet::new_unchecked(&mut pkt_buf[..]);
-        repr.emit(&mut pkt, &ChecksumCapabilities::default());
+        repr.emit(&mut pkt, &ChecksumCapabilities::ignored());
         let dst = IpAddress::v4(ip[0], ip[1], ip[2], ip[3]);
         let sock = self.set_mut(n).get_mut::<icmp::Socket>(h);
         match sock.send_slice(&pkt_buf, dst) {
@@ -2377,7 +2402,12 @@ impl Net {
     fn data_take(&mut self, n: u32, out: &mut [u8], ask: p9::DataAsk) -> RecvOutcome {
         if self.slot_proto(n) == Some(PROTO_UDP) {
             let header = ask.addr || self.slots[n as usize].headers;
-            return match self.udp.recv(n, out, header, ask.peek) {
+            let got = if ask.rest {
+                self.udp.recv_rest(n, out, header, ask.peek)
+            } else {
+                self.udp.recv(n, out, header, ask.peek)
+            };
+            return match got {
                 dgram::Recv::Data(k) => RecvOutcome::Data(k),
                 dgram::Recv::Empty => RecvOutcome::WouldBlock,
                 dgram::Recv::End => RecvOutcome::Eof,
@@ -4867,9 +4897,14 @@ pub struct Conn {
     // reply is written again and no listen open waits for a call, and its other
     // requests still run until the read finds its end.
     gone: bool,
+    // What the peer has had no room for yet. Nothing else is done for it meanwhile, so
+    // that this stays one answer and the few words of the calls that came.
+    unsent: Vec<u8>,
 }
 
 impl Conn {
+    /// `handle` does not wait, neither for a request nor for room: netd has one thread, and
+    /// a peer that takes no answers would stop it for everybody.
     pub fn new(handle: i64) -> Conn {
         Conn {
             handle,
@@ -4886,6 +4921,7 @@ impl Conn {
             pending_connects: Vec::new(),
             pending_weftio: Vec::new(),
             gone: false,
+            unsent: Vec::new(),
         }
     }
 
@@ -5008,6 +5044,9 @@ impl Conn {
     /// connection down).
     pub fn poll_dns(&mut self, net: &mut Net) -> bool {
         for idx in 0..self.queries.len() {
+            if self.held_up() {
+                break;
+            }
             let (tag, cap) = match self.queries[idx].deferred {
                 Some(d) => d,
                 None => continue,
@@ -5084,7 +5123,7 @@ impl Conn {
         // pending reads.
         let mut scratch = alloc::vec![0u8; DATA_CHUNK];
         let mut i = 0;
-        while i < self.pending_reads.len() {
+        while i < self.pending_reads.len() && !self.held_up() {
             let pr = self.pending_reads[i];
             let cap = pr.cap.min(DATA_CHUNK);
             match net.data_take(pr.slot_n, &mut scratch[..cap], pr.ask) {
@@ -5130,7 +5169,7 @@ impl Conn {
     /// the order they came. False when a reply cannot be built.
     pub fn poll_writes(&mut self, net: &mut Net) -> bool {
         let mut i = 0;
-        while i < self.pending_writes.len() {
+        while i < self.pending_writes.len() && !self.held_up() {
             let w = &self.pending_writes[i];
             let mut before = self.pending_writes[..i].iter();
             let put = match w.ends {
@@ -5182,7 +5221,7 @@ impl Conn {
     /// lost between h_weftio's empty dequeue and the park).
     pub fn poll_weftio(&mut self, net: &mut Net) -> bool {
         let mut i = 0;
-        while i < self.pending_weftio.len() {
+        while i < self.pending_weftio.len() && !self.held_up() {
             let pw = self.pending_weftio[i];
             match weft_recv_into_ring(net, pw.slot_n, pw.off, pw.len) {
                 RecvOutcome::WouldBlock => i += 1, // still empty; check next tick
@@ -5235,7 +5274,7 @@ impl Conn {
     /// a reply cannot be built (tear the connection down). Mirrors poll_data.
     pub fn poll_connects(&mut self, net: &mut Net) -> bool {
         let mut i = 0;
-        while i < self.pending_connects.len() {
+        while i < self.pending_connects.len() && !self.held_up() {
             let pc = self.pending_connects[i];
             let sent = match net.data_open_verdict(pc.slot_n) {
                 DataOpen::Hold => {
@@ -5304,7 +5343,7 @@ impl Conn {
     /// and the park (the poll_data/poll_dns reasoning).
     pub fn poll_ready(&mut self, net: &mut Net) -> bool {
         let mut i = 0;
-        while i < self.pending_ready.len() {
+        while i < self.pending_ready.len() && !self.held_up() {
             let pr = self.pending_ready[i];
             let revents = net.check_ready(pr.slot_n, pr.mask);
             if revents != 0 {
@@ -5424,13 +5463,21 @@ impl Conn {
         false
     }
 
-    /// Read available bytes and dispatch every COMPLETE 9P frame. Returns false
+    /// Go on with this peer, which has bytes for us or room for more of ours: send what is
+    /// left of the last answers, then answer every COMPLETE 9P frame. Returns false
     /// to close the connection (EOF, read error, framing violation, or a reply
     /// that cannot be built). A peer gone still has its requests run, its replies
     /// dropped (send_all), until the read finds its end. One
     /// `t_read` per call (the caller re-enters via the poll loop), so a partial
     /// frame waits for the next readable event rather than blocking mid-frame.
     pub fn service(&mut self, net: &mut Net) -> bool {
+        self.send_more();
+        if !self.serve_frames(net) {
+            return false;
+        }
+        if self.held_up() {
+            return true;
+        }
         let cur = self.in_buf.len();
         if cur >= SRV_MSIZE_USIZE {
             // A full msize buffered with no complete frame -> oversized/malformed.
@@ -5440,13 +5487,18 @@ impl Conn {
         self.in_buf.resize(cur + want, 0);
         let n =
             unsafe { libthyla_rs::t_read(self.handle, self.in_buf.as_mut_ptr().add(cur), want) };
-        if n <= 0 {
-            self.in_buf.truncate(cur);
-            return false; // EOF (0) or error (<0): tear the connection down.
+        self.in_buf.truncate(cur + n.max(0) as usize);
+        if n == -(p9::E_AGAIN as i64) {
+            return true;
         }
-        self.in_buf.truncate(cur + n as usize);
+        // EOF (0) or error (<0): tear the connection down.
+        n > 0 && self.serve_frames(net)
+    }
 
-        loop {
+    /// Answer the whole requests that are here, up to the one whose answer the peer has no
+    /// room for. False on a framing violation or an answer that cannot be built.
+    fn serve_frames(&mut self, net: &mut Net) -> bool {
+        while !self.held_up() {
             if self.in_buf.len() < p9::P9_HDR_LEN {
                 return true; // need more header bytes
             }
@@ -5469,6 +5521,12 @@ impl Conn {
             }
             self.in_buf.drain(..size);
         }
+        true
+    }
+
+    /// The peer has not taken the last answers yet: wait for room, not for requests.
+    pub fn held_up(&self) -> bool {
+        !self.unsent.is_empty()
     }
 
     fn dispatch(&mut self, net: &mut Net, tmsg: &[u8], hdr: p9::Header) -> Disp {
@@ -5515,25 +5573,38 @@ impl Conn {
     /// the next pass's accepts, so no inbound call goes to a peer that cannot take it.
     pub fn hung_up(&mut self, net: &mut Net) {
         self.gone = true;
+        self.unsent.clear();
         net.cancel_accepts_for_conn(self.handle);
     }
 
-    /// Write `rlen` bytes from out_buf to the 9P connection, unless its peer is
-    /// gone. A write fails once the peer hung up (EPIPE); what it sent before still
-    /// runs, as Plan 9's lib9p serves each request it read before EOF, and the read
-    /// finds the end after it. Used by the inline replies and every held one.
+    /// Send `rlen` bytes of out_buf to the peer, now or as it makes room, unless it is gone.
+    /// A write fails once the peer hung up (EPIPE); what it sent before still runs, as Plan
+    /// 9's lib9p serves each request it read before EOF, and the read finds the end after
+    /// it. Used by the inline replies and every held one.
     fn send_all(&mut self, rlen: usize) {
+        if self.gone {
+            return;
+        }
+        self.unsent.extend_from_slice(&self.out_buf[..rlen]);
+        self.send_more();
+    }
+
+    fn send_more(&mut self) {
         let mut sent = 0usize;
-        while sent < rlen && !self.gone {
-            let w = unsafe {
-                libthyla_rs::t_write(self.handle, self.out_buf.as_ptr().add(sent), rlen - sent)
-            };
+        while sent < self.unsent.len() {
+            let b = &self.unsent[sent..];
+            let w = unsafe { libthyla_rs::t_write(self.handle, b.as_ptr(), b.len()) };
+            if w == -(p9::E_AGAIN as i64) {
+                break;
+            }
             if w <= 0 {
                 self.gone = true;
-            } else {
-                sent += w as usize;
+                self.unsent.clear();
+                return;
             }
+            sent += w as usize;
         }
+        self.unsent.drain(..sent);
     }
 
     /// Deliver the end of a held listen open (called from the serve loop): rebind the

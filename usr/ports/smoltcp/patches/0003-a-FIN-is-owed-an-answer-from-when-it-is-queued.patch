@@ -8,10 +8,10 @@ timeout got a reset instead of a FIN, and so did the peer.
 
 0.14.0 is the same.
 
-diff -ruN b/src/socket/tcp.rs c/src/socket/tcp.rs
---- b/src/socket/tcp.rs	2026-12-23 04:28:21
-+++ c/src/socket/tcp.rs	2026-12-23 04:28:21
-@@ -1001,6 +1001,11 @@
+diff -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
+--- a/src/socket/tcp.rs	2026-12-23 04:53:50
++++ b/src/socket/tcp.rs	2026-12-23 04:54:39
+@@ -1003,6 +1003,11 @@
      /// connection; only the remote end can close it. If you no longer wish to receive any
      /// data and would like to reuse the socket right away, use [abort](#method.abort).
      pub fn close(&mut self) {

@@ -45,7 +45,8 @@ use libdriver::{DeviceId, Error};
 use libthyla_rs::io::Write;
 use libthyla_rs::time::{sleep, Duration, Instant};
 use libthyla_rs::{
-    t_close, t_poll, t_srv_accept, TPollFd, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL,
+    t_close, t_poll, t_set_nonblock, t_srv_accept, TPollFd, T_POLLERR, T_POLLHUP, T_POLLIN,
+    T_POLLNVAL, T_POLLOUT,
 };
 use netdev::{VirtioNetPci, MAX_FRAME};
 
@@ -648,7 +649,9 @@ impl Driver for NetD {
                         || c.has_pending_ready()
                         || c.has_pending_connects()
                 });
-            let delay = if pending {
+            let delay = if net.behind() {
+                0 // frames wait: only see who else wants something
+            } else if pending {
                 // clamp(1, ..): floor at 1ms so a poll_delay of Some(0) (work due
                 // now, which net.poll already drained) cannot become a 0ms t_poll
                 // busy-spin -- the same anti-spin intent as the idle branch's floor.
@@ -674,7 +677,11 @@ impl Driver for NetD {
             for i in 0..nc {
                 pollfds[1 + i] = TPollFd {
                     fd: conns[i].handle() as i32,
-                    events: T_POLLIN,
+                    events: if conns[i].held_up() {
+                        T_POLLOUT
+                    } else {
+                        T_POLLIN
+                    },
                     revents: 0,
                 };
             }
@@ -694,8 +701,10 @@ impl Driver for NetD {
             // re-fires next iteration if more are pending).
             if room && pollfds[0].revents & T_POLLIN != 0 {
                 let h = unsafe { t_srv_accept(listener) };
-                if h >= 0 {
+                if h >= 0 && unsafe { t_set_nonblock(h, true) } == 0 {
                     conns.push(server::Conn::new(h));
+                } else if h >= 0 {
+                    let _ = unsafe { t_close(h) };
                 }
             }
 
@@ -713,7 +722,7 @@ impl Driver for NetD {
                     conns[i].hung_up(&mut net);
                 }
                 let close = pf.revents & T_POLLNVAL != 0
-                    || (pf.revents & (T_POLLIN | T_POLLHUP | T_POLLERR) != 0
+                    || (pf.revents & (T_POLLIN | T_POLLOUT | T_POLLHUP | T_POLLERR) != 0
                         && !conns[i].service(&mut net));
                 if close {
                     // Drop this session's connection refs before the Conn dies,
