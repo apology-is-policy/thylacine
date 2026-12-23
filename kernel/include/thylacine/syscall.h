@@ -4507,6 +4507,8 @@ s64 sys_pty_register_for_proc(struct Proc *p, u64 op, u64 a1, u64 a2, u64 a3);
 s64 sys_pwrite_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len,
                         s64 off);
 s64 sys_read_for_proc(struct Proc *p, hidx_t h, u8 *kbuf, u64 len);
+s64 sys_read_staged(struct Proc *p, hidx_t h, u64 buf_va, u64 len, bool positioned,
+                    s64 off);
 s64 sys_rfork_handler(struct exception_context *ctx);
 s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id);
 int sys_set_dumpable_for_proc(struct Proc *p, u32 dumpable);
@@ -4587,6 +4589,8 @@ s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
 s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va);
 s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw);
 s64 sys_write_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len);
+s64 sys_write_staged(struct Proc *p, hidx_t h, u64 buf_va, u64 len, bool positioned,
+                     s64 off);
 s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
                        u32 uid, u32 gid, u64 size,
                        const struct t_timespec *times);
@@ -4600,6 +4604,8 @@ u64 viv_dirent64_encode_run(const u8 *src, u64 src_len,
 s64 viv_dup3_for_test(struct Proc *p, u64 oldfd, u64 newfd, u64 flags);
 s64 viv_dup_for_test(struct Proc *p, u64 fd);
 s64 viv_fcntl_for_test(struct Proc *p, u64 fd, u64 cmd, u64 arg);
+struct pollfd;
+s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s32 timeout_ms);
 bool file_is_slow_for_test(struct Proc *p, u64 fd);
 struct Thread;
 void native_note_class_for_test(struct Thread *t, struct Proc *p,

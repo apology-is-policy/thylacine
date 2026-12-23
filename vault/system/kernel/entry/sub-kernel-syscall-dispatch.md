@@ -23,7 +23,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -1221,16 +1221,25 @@ the bulk-read ceiling — two thirds of a compiler build's reads were exactly on
 4 KiB chunk against a much larger negotiated message size.
 
 The heap tier is user-drivable kernel memory held across a potentially
-indefinite device operation, so it is budgeted per process. Charge precedes the
-allocation, uncharge accompanies every free, and an over-budget request degrades
-to the stack tier rather than failing — a short transfer is a correct answer.
-The trusted boot chain is exempt.
+indefinite device operation, so somebody pays for it (`struct sys_stage`,
+`sys_stage_take` / `sys_stage_drop`). First the process's bounce budget
+(`PROC_BOUNCE_MAX`, 512 KiB), charged with the block's real size, which for a
+64 KiB datagram and its header is 128 KiB. Past that the user pool
+([[sub-kernel-mm-slub]] `kmalloc_user`), as for a thread's stack. The trusted boot
+chain is exempt from both.
 
-The balance is worth stating because it reads wrong at a glance: the length
-variable is *reassigned* to the stack bound when the heap tier is not taken, so
-charge and uncharge appear to use different values. They cannot — the
-reassignment happens only when no allocation is held, and every uncharge is
-guarded on holding one. All four staging sites are structurally identical.
+What happens when neither has room depends on the file. A read or a write of a
+file may end early, so it goes on with the 4 KiB of the frame. A conversation's
+(`QTPOLL` on the qid) may not: its bytes can be one datagram, and a cut one is
+lost in part while the caller reads success. That one answers `-T_E_NOMEM` and the
+Dev is not asked (`sys_rw_cut_to_frame`, which hands back the very Spoor it judged,
+so a number that changes hands in between decides nothing). Until 2026-12-23 the
+over-budget transfer was cut for every file, and sixteen threads in
+`recvfrom(64K)` were enough to cut a datagram (B-3k audit K-F2).
+
+There is one staging function each way, `sys_write_staged` and `sys_read_staged`,
+at the cursor or at an offset; SYS_READ, SYS_PREAD, SYS_WRITE and SYS_PWRITE end in
+them. `viv_sock_dgram_send` takes its message's room from the same `sys_stage`.
 
 ### The copy happens before the lock, on purpose
 
@@ -2176,16 +2185,12 @@ Spoor halves of `spoor_read_common` / `spoor_write_common`: every gate after the
 handle lookup (CWALKONLY, the positioned seekability and overflow checks, the
 zero length, the missing method, the errno clamp, the cursor advance), in the
 same order. The `_common` forms are now the fd checks, `sys_lookup_rw_handle`,
-the `_on` body and the clunk. `sys_write_staged(p, h, via, buf_va, len)` is
-SYS_WRITE's staging tail (the two-tier bounce and the copy-in) with the target
-chosen by the caller: `via == NULL` writes fd `h`, as `sys_write_handler` does;
-a Spoor writes that Spoor.
+the `_on` body and the clunk.
 
 **The arms.** `viv_poll_translated` polls each socket through the readiness
 Spoor its socktab row caches (resolved on the socket's first poll; polled via
-`sys_poll_for_proc_spoors`, [[sub-kernel-poll]]); its borrowed `pre[]` follows
-the V-5d F1 compaction while the owning `ready[]` array stays in caller order
-and is released on every return. `connect` resolves `data` privately and hands
+`sys_poll_for_proc_spoors`, [[sub-kernel-poll]]); its `ready[]` array of owned
+references follows the V-5d F1 compaction and is released on every return. `connect` resolves `data` privately and hands
 that reference to `handle_replace_hooked`. `accept` resolves `listen`, `remote` and
 `data` privately and installs only `data`, with `handle_alloc` (a full table
 is EMFILE, as Linux answers it; it was ECONNABORTED). An unconnected UDP

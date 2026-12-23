@@ -707,6 +707,7 @@ void test_capacity_death_returns_charges_to_pool(void);
 void test_capacity_fork_clone_charges_pages_and_nodes(void);
 void test_capacity_page_tables_charged_and_reclaimed(void);
 void test_capacity_memory_bomb_leaves_the_reserve(void);
+void test_capacity_kmalloc_user_is_the_pools(void);
 void test_capacity_fork_costs_the_pool_only_its_nodes(void);
 void test_mm0_today_alias_charges_each_mapping(void);
 void test_mm0_today_partial_map_retains_the_whole(void);
@@ -1346,6 +1347,7 @@ void test_vivsock_connect_commits_a_realiased_row(void);
 void test_vivarium_socktab_reset(void);                             // Design D audit F2
 void test_vivarium_socktab_clone_into(void);                        // socktab across images: fork
 void test_vivarium_socktab_alias(void);                             // socktab across images: alias
+void test_vivarium_poll_translated_long_and_short(void);
 void test_vivarium_socktab_ready_cache(void);                       // NP-5 readiness cache
 void test_vivarium_socktab_ready_release_paths(void);               // NP-5: fork/exec/exit release
 void test_vivarium_dup3_alias(void);                                // ...at the dup3 arm
@@ -1960,6 +1962,7 @@ void test_9p_client_loom_independent_past_held(void);
 void test_9p_client_loom_drain_waits_for_rearm_pending(void);
 void test_9p_client_loom_read_e2e(void);
 void test_9p_client_loom_write_e2e(void);
+void test_9p_client_loom_marked_offset(void);
 void test_9p_client_loom_weft_read_e2e(void);
 void test_9p_client_loom_weft_write_e2e(void);
 void test_9p_client_loom_weft_hybrid_fallback(void);
@@ -2323,6 +2326,7 @@ void test_p9_closer_lock_ident_waits_out_a_reply_oom(void);
 void test_p9_closer_unlock_ends_when_its_session_dies(void);
 void test_p9_closer_refused_op_waits_for_the_closes_before_it(void);
 void test_p9_closer_refused_op_is_refused_in_the_end(void);
+void test_p9_closer_refused_op_gets_itself_a_closer(void);
 void test_p9_closer_refused_op_wait_ends_for_a_caught_note(void);
 void test_p9_closer_refused_flush_gives_up_its_place(void);
 void test_p9_closer_refused_ring_op_may_be_sent_again(void);
@@ -2470,6 +2474,7 @@ void test_poll_noise_keeps_the_deadline(void);
 void test_poll_null_obj_spoor_pollnval(void);
 void test_poll_mixed_spoor_and_srv(void);
 void test_poll_max_nfds(void);
+void test_poll_long_call_is_paid_for(void);
 void test_poll_long_call_sleeps_and_wakes(void);
 void test_poll_pre_resolved_spoor(void);                            // NP-5
 void test_poll_wake_reaches_every_hook_in_batches(void);
@@ -2505,6 +2510,7 @@ void test_sys_rw_zero_length_validates_fd(void);
 void test_sys_rw_read_after_close_returns_eof(void);
 void test_sys_rw_write_after_read_close_returns_epipe(void);
 void test_sys_prw_pipe_not_seekable(void);
+void test_sys_prw_no_room_for_the_stage(void);
 void test_sys_pread_devramfs_offset_and_cursor(void);
 void test_sys_prw_rights_and_walkonly(void);
 void test_sys_pipe_dup_spoor_handle_acquires_ref(void);
@@ -2680,6 +2686,7 @@ void test_filelock_file_owner(void);
 void test_filelock_proc_owner(void);
 void test_filelock_close_drops(void);
 void test_filelock_wait(void);
+void test_filelock_walk_meets_an_open_that_moves(void);
 void test_filelock_failed_take_spends_no_slot(void);
 void test_filelock_bound(void);
 void test_filelock_close_mid_call(void);

@@ -560,6 +560,9 @@ struct p9_closer {
 // the fid is reported as a live leak.
 #define CLOSER_RETRY_NS_MIN   1000000ull      // 1 ms, doubling
 #define CLOSER_RETRIES        10u             // ~1 s in all
+// The longest nap of an op that waits for room (p9_attached_closes_wait), which
+// begins at CLOSER_RETRY_NS_MIN and doubles; it is woken at once by its close.
+#define CLOSES_NAP_NS_MAX     100000000ull    // 100 ms
 // How soon the idle closer looks again for a retired peer that had not yet
 // reached its terminal switch when it was kicked.
 #define CLOSER_REAP_NS        10000000ull     // 10 ms
@@ -621,6 +624,16 @@ static void closer_enqueue_locked(struct p9_attached *a,
     if (g_closer_idle) closer_kick_locked(g_closer_idle);
 }
 
+// Under g_closer_lock. A session waits, no closer is idle and none is starting:
+// the spare the last busy closer spawned failed, and that closer may be waiting
+// on a server that never answers. True: the caller spawns one, once it has let go
+// of the lock, so that no session waits on another session's server.
+static bool closer_wanted_locked(void) {
+    if (!g_closer_runq_head || g_closer_idle || g_closer_spawning) return false;
+    g_closer_spawning = true;
+    return true;
+}
+
 int p9_attached_defer_close(struct p9_attached *a, u32 fid,
                             struct p9_close_job *job) {
     if (!a || a->magic != P9_ATTACHED_MAGIC) return -1;
@@ -635,12 +648,7 @@ int p9_attached_defer_close(struct p9_attached *a, u32 fid,
     p9_attached_ref(a);          // the entry's; the caller's own keeps it above 0
     spin_lock(&g_closer_lock);
     closer_enqueue_locked(a, e);
-    // A session waits, no closer is idle and none is starting: the spare the
-    // last busy closer spawned failed, and that closer may be waiting on a
-    // server that never answers. Spawn the spare now, so no session waits on
-    // another session's server.
-    bool spawn = g_closer_runq_head && !g_closer_idle && !g_closer_spawning;
-    if (spawn) g_closer_spawning = true;
+    bool spawn = closer_wanted_locked();
     spin_unlock(&g_closer_lock);
     if (spawn) (void)closer_spawn();
     return 0;
@@ -661,28 +669,38 @@ static int closes_wait_cond(void *arg) {
     return ((const struct poll_waiter *)arg)->ready ? 1 : 0;
 }
 
+// The entry may stand behind closers that all wait on servers which never answer,
+// their last spare refused for want of memory. Nobody else looks at that again
+// while no close comes and no closer finishes, so the wait does, at every nap.
 int p9_attached_closes_wait(struct p9_attached *a, u64 upto) {
     struct Rendez      r;
     struct poll_waiter pw;
     rendez_init(&r);
     poll_waiter_init(&pw, &r);
-    for (;;) {
+    u64 nap     = CLOSER_RETRY_NS_MIN;
+    u32 refused = 0;
+    for (bool first = true;; first = false) {
         // The hook first, then the count: closer_serve moves the count and then
         // walks the list.
         pw.ready = false;
         poll_waiter_list_register(&a->closes_waiters, &pw);
-        int sr = SLEEP_OK;
+        int  sr   = TSLEEP_AWOKEN;
         bool done = __atomic_load_n(&a->closes_done, __ATOMIC_ACQUIRE) >= upto;
         if (!done) {
             spin_lock(&g_closer_lock);
-            g_closer_st.room_waits++;
+            if (first) g_closer_st.room_waits++;
+            bool spawn = closer_wanted_locked();
             spin_unlock(&g_closer_lock);
-            sr = sleep_noteintr(&r, closes_wait_cond, &pw);
+            if (spawn) refused = closer_spawn() ? 0 : refused + 1u;
+            if (refused < CLOSER_RETRIES)
+                sr = tsleep_noteintr(&r, closes_wait_cond, &pw, timer_now_ns() + nap);
+            if (nap < CLOSES_NAP_NS_MAX) nap *= 2u;
         }
         poll_waiter_list_unregister(&pw);
-        if (done)                  return 0;
-        if (sr == SLEEP_INTR)      return -T_E_IO;
-        if (sr == SLEEP_NOTEINTR)  return -T_E_INTR;
+        if (done)                      return 0;
+        if (sr == TSLEEP_INTR)         return -T_E_IO;
+        if (sr == TSLEEP_NOTEINTR)     return -T_E_INTR;
+        if (refused >= CLOSER_RETRIES) return -T_E_NOSPC;
     }
 }
 

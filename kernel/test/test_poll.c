@@ -38,6 +38,9 @@
 #include <thylacine/srvconn.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
+#include <thylacine/image.h>
+
+#include "../../mm/phys.h"
 
 // V-5c-2: poll.sleep_for_waits MEASURES the sleep, so it needs the clock.
 #include "../../arch/arm64/timer.h"
@@ -1670,6 +1673,9 @@ void test_poll_mixed_spoor_and_srv(void) {
 // Every entry must be scanned and answered, whichever holds it. All-POLLNVAL is the
 // cheapest such setup.
 static struct pollfd g_long_pfds[POLL_MAX_NFDS];
+static u32 g_long_charged;
+
+static void long_scan(u64 i) { if (i == 0) g_long_charged = capacity_pool_charged(); }
 
 void test_poll_max_nfds(void) {
     struct Proc *p = make_test_proc();
@@ -1687,6 +1693,50 @@ void test_poll_max_nfds(void) {
     }
 
     drop_test_proc(p);
+}
+
+// What a call keeps past its frame is the user pool's (K-F1): it can sleep for ever,
+// and thousands of such calls would else hold memory that nobody answers for.
+void test_poll_long_call_is_paid_for(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    (void)image_cache_evict_idle_for_test();
+    const u32 pool0 = capacity_pool_charged();
+    for (u32 i = 0; i < POLL_MAX_NFDS; i++)
+        g_long_pfds[i] = (struct pollfd){ .fd = -1, .events = POLLIN, .revents = 0 };
+
+    static const u32 lengths[3] = { POLL_FEW_NFDS, POLL_FEW_NFDS + 1, POLL_MAX_NFDS };
+    u32 held[3];
+    s64 r[3];
+    g_poll_scan_hook = long_scan;
+    for (u32 k = 0; k < 3; k++) {
+        r[k]    = sys_poll_for_proc(p, g_long_pfds, lengths[k], 0);
+        held[k] = g_long_charged - pool0;
+    }
+    g_poll_scan_hook = NULL;
+    const u32 back = capacity_pool_charged();
+
+    // One page short of the longest call's.
+    const u32 room = capacity_pool_pages() - pool0 - (held[2] - 1u);
+    capacity_pool_park_for_test(room);
+    const u32 parked   = capacity_pool_charged();
+    s64       refused  = sys_poll_for_proc(p, g_long_pfds, POLL_MAX_NFDS, 0);
+    const u32 after    = capacity_pool_charged();
+    s64       few      = sys_poll_for_proc(p, g_long_pfds, POLL_FEW_NFDS, 0);
+    p->principal_id    = PRINCIPAL_SYSTEM;
+    s64       tcb      = sys_poll_for_proc(p, g_long_pfds, POLL_MAX_NFDS, 0);
+    capacity_pool_unpark_for_test(room);
+    drop_test_proc(p);
+
+    for (u32 k = 0; k < 3; k++) TEST_EXPECT_EQ(r[k], (s64)lengths[k], "the call is served");
+    TEST_EXPECT_EQ(held[0], 0u, "a short call stands on its frame");
+    TEST_EXPECT_EQ(held[1], 1u, "one entry more is one page");
+    TEST_ASSERT(held[2] >= 20u && held[2] <= 24u, "the longest call holds its 84 KiB in the pool");
+    TEST_EXPECT_EQ(back, pool0, "and gives them back");
+    TEST_EXPECT_EQ(refused, -(s64)T_E_NOMEM, "without room it is refused");
+    TEST_EXPECT_EQ(after, parked, "holding nothing");
+    TEST_EXPECT_EQ(few, (s64)POLL_FEW_NFDS, "a short one needs none");
+    TEST_EXPECT_EQ(tcb, (s64)POLL_MAX_NFDS, "and the TCB is not refused");
 }
 
 // A call longer than its frame holds sleeps on every one of its entries, is woken by

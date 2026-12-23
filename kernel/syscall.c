@@ -1590,8 +1590,8 @@ static s64 sys_pipe_handler(u64 *out_rd, u64 *out_wr) {
 //            -1 on error.
 //
 // Length is capped at SYS_RW_MAX per call (128 KiB since CF-3 A; ops
-// above SYS_RW_STACK take a transient kmalloc bounce, smaller ops stay
-// on the 4 KiB stack scratch). Userspace loops for larger transfers.
+// above SYS_RW_STACK take a transient heap bounce, struct sys_stage; smaller
+// ops stay on the 4 KiB stack scratch). Userspace loops for larger transfers.
 //
 // Rights gate: SYS_READ requires RIGHT_READ on the handle; SYS_WRITE
 // requires RIGHT_WRITE.
@@ -1601,9 +1601,7 @@ static s64 sys_pipe_handler(u64 *out_rd, u64 *out_wr) {
 // kernel memory a Proc can hold across an indefinitely-blocking
 // dev->read/write (a held-open pipe, an idle /net socket, a hung server)
 // -- unbudgeted, threads x SYS_RW_MAX of order-5 heap per Proc, fork-
-// aggregable and buddy-fragmenting. Charge before the kmalloc, uncharge
-// at the free on every path; over-budget ops degrade to the stack tier
-// (a short op -- correct, never failed). PRINCIPAL_SYSTEM is exempt (the
+// aggregable and buddy-fragmenting. PRINCIPAL_SYSTEM is exempt (the
 // TCB pattern shared with page/thread/child caps); charge and uncharge
 // gate on the same predicate, so the counter stays balanced.
 static bool sys_bounce_charge(struct Proc *p, u64 n) {
@@ -1620,6 +1618,38 @@ static bool sys_bounce_charge(struct Proc *p, u64 n) {
 static void sys_bounce_uncharge(struct Proc *p, u64 n) {
     if (proc_resource_exempt(p)) return;
     __atomic_fetch_sub(&p->bounce_bytes, n, __ATOMIC_RELAXED);
+}
+
+// Where the bytes of one transfer stand in the kernel while the call sleeps in a
+// Dev: in the call's own frame up to SYS_RW_STACK, above it in one block of the
+// heap. The block is paid for either way: out of the Proc's bounce budget, by its
+// real size, or once that is used up out of the user pool, as a thread's stack is.
+struct sys_stage {
+    void *heap;
+    u64   budget;    // bytes of the bounce budget it holds; 0: the pool's, or none
+};
+
+// Room for `len` bytes. NULL, with nothing held, when neither has any or the
+// buddy has no such block. `frame` is the caller's SYS_RW_STACK bytes, or NULL.
+static u8 *sys_stage_take(struct Proc *p, struct sys_stage *st, u8 *frame, u64 len) {
+    st->heap   = NULL;
+    st->budget = 0;
+    if (frame && len <= SYS_RW_STACK) return frame;
+    u64 block = PAGE_SIZE;
+    while (block < len) block <<= 1;
+    if (sys_bounce_charge(p, block)) {
+        st->heap = kmalloc(block, 0);
+        if (st->heap) st->budget = block;
+        else          sys_bounce_uncharge(p, block);
+    } else {
+        st->heap = kmalloc_user(block, /*exempt=*/false);
+    }
+    return st->heap;
+}
+
+static void sys_stage_drop(struct Proc *p, struct sys_stage *st) {
+    kfree(st->heap);
+    if (st->budget != 0) sys_bounce_uncharge(p, st->budget);
 }
 
 // Helper: look up an open KOBJ_SPOOR handle, validate rights. Returns a
@@ -1881,42 +1911,79 @@ static s64 sys_write_weft_fastpath(struct Proc *p, hidx_t h, u64 buf_va,
     return r;
 }
 
+// A transfer longer than its frame, and no room for it. A read or a write of a
+// file may end early, so it goes on with what the frame holds. A conversation's
+// may not (QTPOLL): its bytes can be one datagram, and what is cut off a datagram
+// is lost while the caller reads success. So that one is refused.
+// Returns the Spoor to go on with, ref-held, so that what was judged is what is
+// written or read; else NULL, and the call's answer in *err.
+static struct Spoor *sys_rw_cut_to_frame(struct Proc *p, hidx_t h, rights_t right, s64 *err) {
+    struct Spoor *c = sys_lookup_rw_handle(p, h, right);
+    if (!c) { *err = -T_E_BADF; return NULL; }
+    if (!(c->qid.type & QTPOLL)) return c;
+    spoor_clunk(c);
+    *err = -T_E_NOMEM;
+    return NULL;
+}
+
 // The byte-copy tail of a user write: stage the user bytes in kernel memory and
-// write them through handle `h` -- or through `via`, a Spoor the caller holds
-// (borrowed), when no guest fd names it (the vivarium's private /net Spoors,
-// NP-5). `len` is already capped at SYS_RW_MAX and non-zero, and the range was
-// validated by the caller.
-static s64 sys_write_staged(struct Proc *p, hidx_t h, struct Spoor *via,
-                            u64 buf_va, u64 len) {
-    // CF-3 A: two-tier bounce. Ops <= SYS_RW_STACK stay on the stack (the
-    // metadata-storm path -- zero new cost; 4 KiB frame vs the 16 KiB kernel
-    // stack); bulk ops take a transient kmalloc so ONE syscall stages up to
-    // SYS_RW_MAX. kmalloc failure degrades to the stack tier -- memory
-    // pressure shortens a write (POSIX short writes are normal), never
-    // fails it. uaccess_copy_in replaces the per-byte load loop.
-    u8 stack_scratch[SYS_RW_STACK];
-    u8 *scratch = stack_scratch;
-    void *heap_scratch = NULL;
-    if (len > SYS_RW_STACK) {
-        if (sys_bounce_charge(p, len)) {
-            heap_scratch = kmalloc(len, 0);
-            if (heap_scratch) scratch = heap_scratch;
-            else              sys_bounce_uncharge(p, len);
-        }
-        if (!heap_scratch) len = SYS_RW_STACK;
+// write them through handle `h`, at its cursor or at `off`. `len` is already
+// capped at SYS_RW_MAX, and the range was validated by the caller.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_write_staged(struct Proc *p, hidx_t h, u64 buf_va, u64 len, bool positioned,
+                     s64 off) {
+    if (positioned && off < 0)                       return -T_E_INVAL;
+    u8 frame[SYS_RW_STACK];
+    struct sys_stage st;
+    struct Spoor *cut = NULL;
+    u8 *scratch = sys_stage_take(p, &st, frame, len);
+    if (!scratch) {
+        s64 err;
+        cut = sys_rw_cut_to_frame(p, h, RIGHT_WRITE, &err);
+        if (!cut) return err;
+        scratch = frame;
+        len     = SYS_RW_STACK;
     }
     // #100 (ER-3): a copy-in fault is EFAULT. This is the arm that actually
-    // fires on a genuinely unmapped page -- sys_validate_user_buf above is only
-    // a range check, so fixing that one and leaving this is exactly the
-    // "the fix on site N stops you asking about site N+1" shape.
-    if (uaccess_copy_in(scratch, buf_va, len) != 0) {
-        if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
-        return -T_E_FAULT;
-    }
-    s64 wr = via ? spoor_write_on(via, scratch, len, /*positioned=*/false, 0)
-                 : sys_write_for_proc(p, h, scratch, len);
-    if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
+    // fires on a genuinely unmapped page -- the caller's sys_validate_user_buf is
+    // only a range check.
+    s64 wr;
+    if (uaccess_copy_in(scratch, buf_va, len) != 0) wr = -T_E_FAULT;
+    else if (cut)        wr = spoor_write_on(cut, scratch, len, positioned, off);
+    else if (positioned) wr = sys_pwrite_for_proc(p, h, scratch, len, off);
+    else                 wr = sys_write_for_proc(p, h, scratch, len);
+    sys_stage_drop(p, &st);
+    spoor_clunk(cut);
     return wr;
+}
+
+// The read twin: read into kernel memory and copy out. A fault on the way out is
+// EFAULT; at the cursor the bytes read are then LOST, at `off` the caller can ask
+// for them again.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_read_staged(struct Proc *p, hidx_t h, u64 buf_va, u64 len, bool positioned,
+                    s64 off) {
+    if (positioned && off < 0)                       return -T_E_INVAL;
+    u8 frame[SYS_RW_STACK];
+    struct sys_stage st;
+    struct Spoor *cut = NULL;
+    u8 *scratch = sys_stage_take(p, &st, frame, len);
+    if (!scratch) {
+        s64 err;
+        cut = sys_rw_cut_to_frame(p, h, RIGHT_READ, &err);
+        if (!cut) return err;
+        scratch = frame;
+        len     = SYS_RW_STACK;
+    }
+    s64 got;
+    if (cut)             got = spoor_read_on(cut, scratch, len, positioned, off);
+    else if (positioned) got = sys_pread_for_proc(p, h, scratch, len, off);
+    else                 got = sys_read_for_proc(p, h, scratch, len);
+    if (got > 0 && uaccess_copy_out(buf_va, scratch, (u64)got) != 0)
+        got = -T_E_FAULT;   // #100 (ER-3): see the copy-in twin
+    sys_stage_drop(p, &st);
+    spoor_clunk(cut);
+    return got;
 }
 
 static s64 sys_write_handler(u64 hraw, u64 buf_va, u64 len) {
@@ -1954,7 +2021,7 @@ static s64 sys_write_handler(u64 hraw, u64 buf_va, u64 len) {
         return 0;
     }
 
-    return sys_write_staged(p, sys_hidx_arg(hraw), NULL, buf_va, len);
+    return sys_write_staged(p, sys_hidx_arg(hraw), buf_va, len, /*positioned=*/false, 0);
 }
 
 // Weft-6b-3 data drive (RX): the zero-copy read fast-path. A large read whose
@@ -2016,29 +2083,7 @@ static s64 sys_read_handler(u64 hraw, u64 buf_va, u64 len) {
         return 0;
     }
 
-    // CF-3 A: two-tier bounce (see sys_write_handler). Pre-CF-3 the 4 KiB
-    // stack scratch capped every bulk read RPC at 4 KiB against a 32 KiB
-    // negotiated msize -- 67% of a go build's Treads were exactly-4096
-    // userspace chunks (the CF3 Tread-stream measurement).
-    u8 stack_scratch[SYS_RW_STACK];
-    u8 *scratch = stack_scratch;
-    void *heap_scratch = NULL;
-    if (len > SYS_RW_STACK) {
-        if (sys_bounce_charge(p, len)) {
-            heap_scratch = kmalloc(len, 0);
-            if (heap_scratch) scratch = heap_scratch;
-            else              sys_bounce_uncharge(p, len);
-        }
-        if (!heap_scratch) len = SYS_RW_STACK;
-    }
-    s64 got = sys_read_for_proc(p, sys_hidx_arg(hraw), scratch, len);
-    // Bulk copy-out; on fault, return -1 — partial bytes already in
-    // user-VA are not "uncopied" but bytes consumed beyond the fault are
-    // LOST. Documented caveat (unchanged from the per-byte era).
-    if (got > 0 && uaccess_copy_out(buf_va, scratch, (u64)got) != 0)
-        got = -T_E_FAULT;   // #100 (ER-3): see the copy-in twin
-    if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
-    return got;
+    return sys_read_staged(p, sys_hidx_arg(hraw), buf_va, len, /*positioned=*/false, 0);
 }
 
 // =============================================================================
@@ -2063,26 +2108,7 @@ static s64 sys_pread_in(struct Proc *p, u64 hraw, u64 buf_va, u64 len,
     if (!sys_validate_user_buf(buf_va, len))         return -T_E_FAULT;
     if (len > SYS_RW_MAX) len = SYS_RW_MAX;
 
-    // CF-3 A: two-tier bounce (see sys_read_handler).
-    u8 stack_scratch[SYS_RW_STACK];
-    u8 *scratch = stack_scratch;
-    void *heap_scratch = NULL;
-    if (len > SYS_RW_STACK) {
-        if (sys_bounce_charge(p, len)) {
-            heap_scratch = kmalloc(len, 0);
-            if (heap_scratch) scratch = heap_scratch;
-            else              sys_bounce_uncharge(p, len);
-        }
-        if (!heap_scratch) len = SYS_RW_STACK;
-    }
-    s64 got = sys_pread_for_proc(p, sys_hidx_arg(hraw), scratch, len, (s64)off_raw);
-    // Bulk copy-out; the SYS_READ partial-copy caveat applies -- but unlike
-    // SYS_READ nothing is LOST on a fault: the cursor never moved, so the
-    // caller can simply repeat the pread.
-    if (got > 0 && uaccess_copy_out(buf_va, scratch, (u64)got) != 0)
-        got = -T_E_FAULT;   // #100 (ER-3): see the copy-in twin
-    if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
-    return got;
+    return sys_read_staged(p, sys_hidx_arg(hraw), buf_va, len, /*positioned=*/true, (s64)off_raw);
 }
 
 static s64 sys_pwrite_in(struct Proc *p, u64 hraw, u64 buf_va, u64 len,
@@ -2092,29 +2118,7 @@ static s64 sys_pwrite_in(struct Proc *p, u64 hraw, u64 buf_va, u64 len,
     if (!sys_validate_user_buf(buf_va, len))         return -T_E_FAULT;
     if (len > SYS_RW_MAX) len = SYS_RW_MAX;
 
-    // CF-3 A: two-tier bounce (see sys_write_handler).
-    u8 stack_scratch[SYS_RW_STACK];
-    u8 *scratch = stack_scratch;
-    void *heap_scratch = NULL;
-    if (len > SYS_RW_STACK) {
-        if (sys_bounce_charge(p, len)) {
-            heap_scratch = kmalloc(len, 0);
-            if (heap_scratch) scratch = heap_scratch;
-            else              sys_bounce_uncharge(p, len);
-        }
-        if (!heap_scratch) len = SYS_RW_STACK;
-    }
-    // #100 (ER-3): a copy-in fault is EFAULT. This is the arm that actually
-    // fires on a genuinely unmapped page -- sys_validate_user_buf above is only
-    // a range check, so fixing that one and leaving this is exactly the
-    // "the fix on site N stops you asking about site N+1" shape.
-    if (uaccess_copy_in(scratch, buf_va, len) != 0) {
-        if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
-        return -T_E_FAULT;
-    }
-    s64 wr = sys_pwrite_for_proc(p, sys_hidx_arg(hraw), scratch, len, (s64)off_raw);
-    if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
-    return wr;
+    return sys_write_staged(p, sys_hidx_arg(hraw), buf_va, len, /*positioned=*/true, (s64)off_raw);
 }
 
 static s64 sys_pread_handler(u64 hraw, u64 buf_va, u64 len, u64 off_raw) {
@@ -13100,7 +13104,8 @@ static s64 sys_cap_grant_imperium_handler(u64 cap_mask, u64 target_stripes,
 // =============================================================================
 
 // The kernel's copy of a caller's pollfd array: in the call's own frame up to
-// POLL_FEW_NFDS entries, in the heap above.
+// POLL_FEW_NFDS entries, above that in one or two pages of the user pool, for the
+// call may sleep for ever.
 struct pollfds {
     struct pollfd *fds;
     void          *block;
@@ -13108,20 +13113,20 @@ struct pollfds {
 };
 
 // Room for nfds entries, 0 .. POLL_MAX_NFDS. False without memory.
-static bool pollfds_room(struct pollfds *a, u64 nfds) {
+static bool pollfds_room(struct Proc *p, struct pollfds *a, u64 nfds) {
     a->fds   = a->few;
     a->block = NULL;
     if (nfds <= POLL_FEW_NFDS) return true;
-    a->fds = a->block = kmalloc(nfds * sizeof(struct pollfd), 0);
+    a->fds = a->block = kmalloc_user(nfds * sizeof(struct pollfd), proc_resource_exempt(p));
     return a->block != NULL;
 }
 
 // Room, and the caller's entries in it, read once: they cannot change while the
 // call sleeps. 0, -T_E_FAULT or -T_E_NOMEM; after a refusal there is nothing to free.
-static s64 pollfds_in(struct pollfds *a, u64 fds_va, u64 nfds) {
+static s64 pollfds_in(struct Proc *p, struct pollfds *a, u64 fds_va, u64 nfds) {
     u64 bytes = nfds * sizeof(struct pollfd);
     if (!sys_validate_user_buf(fds_va, bytes)) return -(s64)T_E_FAULT;
-    if (!pollfds_room(a, nfds)) return -(s64)T_E_NOMEM;
+    if (!pollfds_room(p, a, nfds)) return -(s64)T_E_NOMEM;
     if (uaccess_copy_in(a->fds, fds_va, bytes) == 0) return 0;
     kfree(a->block);
     return -(s64)T_E_FAULT;
@@ -13179,7 +13184,7 @@ static s64 sys_poll_handler(u64 fds_va, u64 nfds_raw, u64 timeout_ms_raw) {
     u64 nfds = nfds_raw;
 
     struct pollfds a;
-    s64 result = pollfds_in(&a, fds_va, nfds);
+    s64 result = pollfds_in(p, &a, fds_va, nfds);
     if (result != 0) return result == -(s64)T_E_NOMEM ? result : -1;
 
     // timeout is an int, Linux semantics: negative = block forever,
@@ -13605,9 +13610,10 @@ static s64 viv_sock_resolve(struct Proc *p, enum viv_net_proto proto, u32 n,
 // Put connection N in the read mode the socket's O_NONBLOCK names (NP-5c).
 //
 // The mode has two homes. The socket's Spoor carries CNONBLOCK, which F_GETFL
-// reports -- but dev9p never reads CNONBLOCK. netd decides whether an empty
-// `data` read parks or answers EAGAIN, per connection, by its `nonblock` ctl
-// verb (#52, the verb pouch's FIONBIO writes). So the verb follows every change
+// reports and dev9p says in each request on `data` (P9_DATA_NOWAIT). A guest's
+// socket is not always the Spoor that is read or written, though: it is `ctl`
+// until it is connected. netd keeps the mode per connection too, by its `nonblock`
+// ctl verb (#52), and answers EAGAIN where either says so. So the verb follows every change
 // to the Spoor's bit, carrying the bit as READ BACK from the Spoor rather than
 // the caller's argument, and the bit is read once more after the write lands:
 // if a peer thread moved it meanwhile, the verb goes again. Every pass re-reads
@@ -14215,7 +14221,8 @@ static s64 viv_sock_dgram_send(struct Proc *p, struct viv_socktab *tab,
 
     // Staged whole or not at all: a datagram is never cut to the memory at hand.
     u64 total = P9_DATA_ADDR_LEN + len;
-    u8 *msg   = (u8 *)kmalloc(total, 0);
+    struct sys_stage st;
+    u8 *msg = sys_stage_take(p, &st, NULL, total);
     struct Spoor *dsp = NULL;
     if (!msg) {
         rc = -(s64)T_E_NOMEM;
@@ -14232,7 +14239,7 @@ static s64 viv_sock_dgram_send(struct Proc *p, struct viv_socktab *tab,
     if (rc >= 0) rc = (rc == (s64)total) ? (s64)len : -(s64)T_E_IO;
 out:
     spoor_clunk(dsp);
-    kfree(msg);
+    sys_stage_drop(p, &st);
     spoor_clunk(ctl);
     if (rc < 0) return rc;
 
@@ -14755,24 +14762,23 @@ fault_unwind:
 // its readiness Spoor, run the native poll over the pairs, and return with
 // kfds[] holding the caller's own fds -- load-bearing for pselect6, which uses
 // kfds[i].fd as the BIT INDEX to set in the caller's fd_set.
-static s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds,
-                               s32 timeout_ms) {
+VISIBLE_IF_KERNEL_TESTS
+s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s32 timeout_ms) {
     struct viv_socktab *tab = __atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE);
     struct Spoor *few_ready[POLL_FEW_NFDS], **ready = few_ready;  // per entry: a reference we own, or NULL
-    struct Spoor *few_pre[POLL_FEW_NFDS],   **pre   = few_pre;    // ready[] in the compacted order (borrowed)
-    s32           few_orig[POLL_FEW_NFDS],   *orig  = few_orig;
-    u32           few_src[POLL_FEW_NFDS],    *src   = few_src;
-    void         *block  = NULL;
-    u32           dense  = 0;
+    s32           few_orig[POLL_FEW_NFDS],   *orig  = few_orig;   // per entry: the caller's fd
+    u64           dense  = 0;
     s64           result = 0;
 
     if (nfds > POLL_FEW_NFDS) {
-        block = kmalloc(nfds * (sizeof(*ready) + sizeof(*pre) + sizeof(*orig) + sizeof(*src)), 0);
-        if (!block) return -(s64)T_E_NOMEM;
-        ready = block;
-        pre   = ready + nfds;
-        orig  = (s32 *)(pre + nfds);
-        src   = (u32 *)(orig + nfds);
+        bool exempt = proc_resource_exempt(p);
+        ready = kmalloc_user(nfds * sizeof(*ready), exempt);
+        orig  = kmalloc_user(nfds * sizeof(*orig), exempt);
+        if (!ready || !orig) {
+            kfree(ready);
+            kfree(orig);
+            return -(s64)T_E_NOMEM;
+        }
     }
 
     for (u64 i = 0; i < nfds; i++) {
@@ -14856,13 +14862,15 @@ static s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds,
     // all. `orig` is the discriminator that makes this exact: orig[i] < 0 is
     // the CALLER's disable, while orig[i] >= 0 with kfds[i].fd < 0 is OURS
     // (a readiness file that would not open), and that one is still owed its
-    // POLLNVAL. Compaction only ever moves an entry DOWN, so src[j] >= j and
-    // the scatter can run high-to-low in place without clobbering.
+    // POLLNVAL. Compaction only ever moves an entry DOWN, its reference with
+    // it, so the scatter can run high-to-low in place without clobbering.
     for (u64 i = 0; i < nfds; i++) {
-        if (orig[i] < 0) continue;              // inert, per POSIX
-        if (dense != (u32)i) kfds[dense] = kfds[i];
-        src[dense] = (u32)i;
-        pre[dense] = ready[i];
+        if (orig[i] < 0) continue;              // inert, per POSIX: it has no reference
+        if (dense != i) {
+            kfds[dense]  = kfds[i];
+            ready[dense] = ready[i];
+            ready[i]     = NULL;
+        }
         dense++;
     }
 
@@ -14872,11 +14880,14 @@ static s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds,
         // the same primitive rather than returning early.
         result = sys_poll_sleep_for(timeout_ms);
     } else {
-        result = sys_poll_for_proc_spoors(p, kfds, dense, timeout_ms, pre);
+        result = sys_poll_for_proc_spoors(p, kfds, dense, timeout_ms, ready);
 
-        // Scatter the answers back to the slots the caller used. High-to-low:
-        // src[j] >= j, so every write lands at or above the read.
-        for (u32 j = dense; j-- > 0; ) kfds[src[j]] = kfds[j];
+        // Scatter the answers back to the slots the caller used, high-to-low:
+        // the last of them belongs to the last entry that was not inert, and
+        // every write lands at or above the read.
+        u64 j = dense;
+        for (u64 i = nfds; i-- > 0; )
+            if (orig[i] >= 0) kfds[i] = kfds[--j];
     }
 
     // The inert entries report zero, which is the whole of Linux's contract for
@@ -14892,7 +14903,10 @@ out:
         spoor_clunk(ready[i]);
         kfds[i].fd = orig[i];
     }
-    kfree(block);
+    if (nfds > POLL_FEW_NFDS) {
+        kfree(ready);
+        kfree(orig);
+    }
     return result;
 }
 
@@ -14945,7 +14959,7 @@ static s64 viv_ppoll(struct Proc *p, u64 fds_va, u64 nfds, u64 tmo_va,
     }
 
     struct pollfds a;
-    s64 result = pollfds_in(&a, fds_va, nfds);
+    s64 result = pollfds_in(p, &a, fds_va, nfds);
     if (result != 0) return result;
 
     result = viv_wait_mask_begin(sigmask_va, timeout_ms);
@@ -15040,7 +15054,7 @@ static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
 
     // At most one entry a number, so the numbers below nfds are room enough.
     struct pollfds a;
-    if (!pollfds_room(&a, nfds)) return -(s64)T_E_NOMEM;
+    if (!pollfds_room(p, &a, nfds)) return -(s64)T_E_NOMEM;
     u32 bits = 0;
     s64 result = viv_pselect6_wait(p, a.fds, nfds, rd_va ? rd : NULL, wr_va ? wr : NULL,
                                    ex_va ? ex : NULL, set_va, timeout_ms, &bits);
@@ -16025,9 +16039,9 @@ static s64 sys_note_wait_poll(struct Thread *t, u64 mask, u64 fds_va, s64 timeou
                               u64 nfds) {
     if (nfds > POLL_MAX_NFDS) return -(s64)T_E_INVAL;
     struct pollfds a;
-    (void)pollfds_room(&a, 0);
+    (void)pollfds_room(t->proc, &a, 0);
     if (nfds != 0) {
-        s64 in = pollfds_in(&a, fds_va, nfds);
+        s64 in = pollfds_in(t->proc, &a, fds_va, nfds);
         if (in != 0) return in;
     }
 

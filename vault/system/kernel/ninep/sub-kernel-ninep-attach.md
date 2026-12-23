@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -38,9 +38,16 @@ An op that may need room asks before it is sent. When the server answers ENOSPC,
 `closer_serve` moves the count and then walks the list, holding the entry's reference (I-9).
 A death ends the wait with `-T_E_IO`, a caught note with `-T_E_INTR`.
 
+The entry may stand behind closers that all wait on servers which never answer, their last
+spare refused for want of memory. Without a new close or a closer that finishes nobody would
+try again, so the waiter looks itself, in naps from 1 ms doubling to 100 ms, and spawns a
+closer where one is wanted (`closer_wanted_locked`, the hand-off's own test). After
+`CLOSER_RETRIES` refusals in a row it gives up with `-T_E_NOSPC`, and what the server refused
+stays refused (B-3k audit K-F4).
+
 The closer serving a session is told that nothing is owed (`closer_thread`): what came before
 its entry has been sent, and what is behind it only it can send, so a wait would be for itself.
-`room_waits` in the stats counts the sleeps. Tests: `p9_closer.refused_*` (five).
+`room_waits` in the stats counts the ops that waited. Tests: `p9_closer.refused_*` (six).
 
 ## A closer entry may be a job alone (B-3h2, 2026-10-29)
 

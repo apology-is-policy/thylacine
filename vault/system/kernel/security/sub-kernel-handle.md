@@ -70,6 +70,13 @@ because the handle table already has the right lifetime and sharing.
   file. A dead entry is never found again.
 - `lock_sync_table` walks slot by slot: a cached open minted after the walk passed
   its slot and before a take's grant keeps its snapshot under the lock (ARCH 9.6.11).
+  An open that was there before is met whatever number it has meanwhile. A walk
+  stands in the table's `walks` list while it is at work, and a dup or a move that
+  gives an open of the walk's file a number behind it (`lock_walks_note_locked`)
+  sends it back to that number: the old one may be gone before the walk gets there,
+  and the open's staged writes would then miss the unlock (B-3k audit K-F5). Each
+  return yields the CPU, for a program that keeps moving its open keeps its own walk
+  going. `filelock.walk_meets_an_open_that_moves`.
   A take's release (`handle_lock_sync_file` with `stop_cancelled`) stops at a flush
   a caught note cancelled and answers `-T_E_INTR` with the call's mark still set,
   since one more answered RPC would clear it; an unlock and the close paths walk to

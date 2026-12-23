@@ -50,6 +50,7 @@
 #include <thylacine/mmio_handle.h>
 #include <thylacine/pci_handle.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>      // sched_yield_hint
 #include <thylacine/spoor.h>
 #include <thylacine/srvconn.h>
 #include <thylacine/syscall.h>
@@ -474,11 +475,42 @@ void handle_lock_owner_retire(struct Proc *p, struct Spoor *owner) {
     spin_unlock(&t->lock);
 }
 
+// A walk of the table, on its caller's frame and listed in the table while it is
+// at work.
+struct lock_walk {
+    struct lock_walk *next;
+    struct Spoor     *owner;
+    int               at;       // the slot it looks at next
+    int               again;    // the lowest one below `at` to look at again
+};
+
+// Under t->lock: an open that a number names already gets one more, `slot`, by a
+// dup or a move. A walk past `slot` that has not come to the old number would miss
+// the open if that number is given up before it gets there, so it goes back.
+static void lock_walks_note_locked(struct HandleTable *t, int slot,
+                                   enum kobj_kind kind, void *obj) {
+    if (kind != KOBJ_SPOOR) return;
+    struct Spoor *c = (struct Spoor *)obj;
+    for (struct lock_walk *w = t->walks; w; w = w->next) {
+        if (slot < w->at && slot < w->again && c && c->dev == w->owner->dev &&
+            c->dev->lock_same_file(w->owner, c))
+            w->again = slot;
+    }
+}
+
+static void lock_walk_end_locked(struct HandleTable *t, struct lock_walk *w) {
+    struct lock_walk **at = &t->walks;
+    while (*at != w) at = &(*at)->next;
+    *at = w->next;
+}
+
 // The per-slot walk: one slot per lock hold, so no sync runs under the lock.
 // A slot closed or reused mid-walk is either seen or not. A descriptor of the
 // file opened after the walk passed its slot was opened during the event that
 // asked for it: a cached open minted before a take's grant keeps its snapshot
-// under the lock (ARCH 9.6.11).
+// under the lock (ARCH 9.6.11). One that was open before is seen whatever number
+// it has moved to meanwhile (lock_walks_note_locked); a program that keeps moving
+// it can keep its own walk going, so a walk that goes back lets others run.
 //
 // A take's release (stop_cancelled) ends at a flush a caught note cancelled, the
 // mark still set: one more RPC answered in time would clear it (client_run), and
@@ -488,10 +520,26 @@ static int lock_sync_table(struct HandleTable *t, struct Spoor *owner, u32 how,
                            bool stop_cancelled) {
     struct Dev *d = owner->dev;
     if (!d || !d->lock_sync || !d->lock_same_file) return 0;
-    for (int i = 0; i < PROC_HANDLE_MAX; i++) {
+    struct lock_walk w = { .owner = owner, .at = 0, .again = PROC_HANDLE_MAX };
+    table_lock(t);
+    w.next   = t->walks;
+    t->walks = &w;
+    spin_unlock(&t->lock);
+    int ended = 0;
+    for (;;) {
         struct Spoor *sp = NULL;
         table_lock(t);
-        struct Handle *h = &t->slots[i];
+        bool back = w.at >= PROC_HANDLE_MAX && w.again < PROC_HANDLE_MAX;
+        if (back) {
+            w.at    = w.again;
+            w.again = PROC_HANDLE_MAX;
+        }
+        if (ended != 0 || w.at >= PROC_HANDLE_MAX) {
+            lock_walk_end_locked(t, &w);
+            spin_unlock(&t->lock);
+            return ended;
+        }
+        struct Handle *h = &t->slots[w.at++];
         if (h->magic == HANDLE_MAGIC && h->kind == KOBJ_SPOOR && h->obj) {
             struct Spoor *c = (struct Spoor *)h->obj;
             if (c->dev == d && d->lock_same_file(owner, c)) {
@@ -500,6 +548,7 @@ static int lock_sync_table(struct HandleTable *t, struct Spoor *owner, u32 how,
             }
         }
         spin_unlock(&t->lock);
+        if (back) (void)sched_yield_hint();
         if (sp) {
             int rc = d->lock_sync(sp, how);
             spoor_clunk(sp);
@@ -510,13 +559,12 @@ static int lock_sync_table(struct HandleTable *t, struct Spoor *owner, u32 how,
             // the descriptor that can reach it stands. A dead file refuses that
             // descriptor's own sync first.
             if (rc != 0 && rc != -T_E_STALE && how == DEV_LOCK_SYNC_ACQUIRE)
-                return rc;
+                ended = rc;
             struct Thread *self = current_thread();
             if (stop_cancelled && rc == -T_E_INTR && self && self->note_call_unwound)
-                return rc;
+                ended = rc;
         }
     }
-    return 0;
 }
 
 int handle_lock_sync_file(struct Proc *p, struct Spoor *owner, u32 how,
@@ -1342,6 +1390,7 @@ static int handle_dup_common(struct Proc *p, hidx_t h, rights_t new_rights,
     } else {
         child = handle_install_locked(t, kind, new_rights, obj, min_idx, cloexec);
     }
+    if (child >= 0) lock_walks_note_locked(t, child, kind, obj);
     spin_unlock(&t->lock);
 
     if (child < 0) {
@@ -1458,6 +1507,7 @@ static int handle_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloe
         __atomic_fetch_add(&g_handle_allocated, 1, __ATOMIC_RELAXED);
     }
     if (had) __atomic_fetch_add(&g_handle_freed, 1, __ATOMIC_RELAXED);
+    lock_walks_note_locked(t, new_h, kind, obj);
     spin_unlock(&t->lock);
 
     // May sleep (spoor_clunk's Dev close hook) -- outside the lock, and AFTER

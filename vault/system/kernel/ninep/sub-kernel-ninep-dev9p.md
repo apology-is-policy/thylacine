@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 ## An op refused for want of room goes out once more (vote 214, 2026-12-22)
 
@@ -28,7 +28,8 @@ Trenameat, Tunlinkat, Tsetattr, Tfsync. An op with nothing owed, or not refused,
 of a counter.
 
 - A Tsetattr of several things (`setattr_things`) may have set the first of them when it is
-  refused, and its second try be refused for that. It waits before its one try.
+  refused, and its second try be refused for that. It waits before its one try. When the
+  wait gives up for want of a closer it has that try all the same.
 - A flush does not wait as the file's one flusher. `wb_flush_try_locked` leaves the run staged
   with nothing latched and answers `WB_FLUSH_AGAIN`; `wb_flush_locked` waits without `wb_lock`
   and tries again. One of the entries it waits for may be a job that flushes the same open file

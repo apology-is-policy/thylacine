@@ -114,6 +114,13 @@ void *kcalloc(size_t n, size_t size, unsigned flags);
 #endif // KERNEL_TESTS
 void  kfree(void *p);
 
+// Kernel memory that a call holds for a user Proc while it sleeps: whole pages,
+// charged to the user pool like the Proc's own (alloc_user_pages; `exempt` as
+// there), so that sleeping calls cannot add up to memory nobody answers for.
+// NULL, with nothing charged, when the pool or the buddy refuses. kfree returns
+// the block and its charge. Same calling context as alloc_user_pages.
+void *kmalloc_user(size_t n, bool exempt);
+
 
 #ifdef KERNEL_TESTS
 // Live (currently-allocated) object count for one cache.

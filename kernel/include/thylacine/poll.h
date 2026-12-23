@@ -41,7 +41,7 @@
 // HOOK LIFETIME — STACK-ALLOCATED FOR ONE poll CALL
 //
 //   One hook per pollfd, `nfds ≤ POLL_MAX_NFDS`: on the frame of
-//   `sys_poll_for_proc` up to POLL_FEW_NFDS of them, in a block of the
+//   `sys_poll_for_proc` up to POLL_FEW_NFDS of them, in pages of the
 //   call's own above that. The hook MUST be unregistered before the
 //   poll returns; a leftover hook is a dangling pointer the next
 //   readiness event will walk. specs/poll.tla `NoStaleHook` is the
@@ -248,10 +248,10 @@ _Static_assert(__builtin_offsetof(struct pollfd, revents) == 6,
 // It is on the array's length, so an entry named twice counts twice.
 #define POLL_MAX_NFDS        1024
 
-// As many are polled out of the call's own frame: the per-entry arrays are ~88
-// bytes an entry, so 64 of them are 5.5 KiB of a 32 KiB kernel stack and 1024
-// would be 88. A longer call takes one block of the heap for its length and may
-// so answer -T_E_NOMEM.
+// As many are polled out of the call's own frame: what it keeps for an entry is
+// ~88 bytes, so 64 of them are 5.5 KiB of the 16 KiB of a kernel stack and 1024
+// would be 88. A longer call takes the rest in pages of the user pool
+// (kmalloc_user) and may so answer -T_E_NOMEM.
 #define POLL_FEW_NFDS        64
 
 // =============================================================================

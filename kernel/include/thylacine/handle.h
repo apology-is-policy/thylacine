@@ -243,6 +243,8 @@ struct lock_owner_ent {
     u16           dead;     // retired: never found, removed when unused
 };
 
+struct lock_walk;
+
 struct HandleTable {
     // #844: serializes all slot ops (alloc / close / get / dup) -- the Plan 9
     // Fgrp lock. Peer threads of a multi-threaded Proc share one HandleTable,
@@ -263,6 +265,9 @@ struct HandleTable {
     // reservation is not an install, so a call that fails after reserving
     // leaves it unchanged: the tests' witness that nothing was published.
     u64           installs;
+    // The walks at work over the slots (under `lock`), each on its caller's frame
+    // (lock_sync_table).
+    struct lock_walk *walks;
     u64           cloexec[HANDLE_CLOEXEC_WORDS];
     struct lock_owner_ent lockowners[PROC_LOCK_OWNER_MAX];
     struct Handle slots[PROC_HANDLE_MAX];
@@ -270,10 +275,10 @@ struct HandleTable {
 
 _Static_assert(sizeof(struct lock_owner_ent) == 16, "lock_owner_ent: 16 bytes");
 _Static_assert(sizeof(struct HandleTable) ==
-                   16 + 8 * HANDLE_CLOEXEC_WORDS + 16 * PROC_LOCK_OWNER_MAX +
+                   24 + 8 * HANDLE_CLOEXEC_WORDS + 16 * PROC_LOCK_OWNER_MAX +
                    24 * PROC_HANDLE_MAX,
                "HandleTable size pinned at 8 (lock + count) + the install count "
-               "+ the cloexec bitmap + the lock owners + PROC_HANDLE_MAX * "
+               "+ the walks + the cloexec bitmap + the lock owners + PROC_HANDLE_MAX * "
                "sizeof(Handle)");
 _Static_assert(sizeof(struct HandleTable) <= 32768,
                "the table stays one order-3 allocation");

@@ -3195,6 +3195,73 @@ void test_p9_closer_refused_op_is_refused_in_the_end(void) {
     TEST_EXPECT_EQ(closer_now().room_waits, waits0, "and no wait");
 }
 
+// The op's close stands behind closers that cannot serve it: the only one waits on
+// a server that never answers, and every spare was refused for want of memory. No
+// close comes that would try again, so the op's own wait does (K-F4). `fails`: the
+// refusals to come. The spare of the stuck closer takes one, each of the two
+// hand-offs three, and a look of the wait three.
+struct rs_out {
+    bool opened, stuck, owed, done, clunked;
+    u64  failed;
+    long rc;
+};
+
+static void rs_run(u32 fails, struct rs_out *o) {
+    *o = (struct rs_out){ .rc = 1 };
+    struct p9_closer_stats base = closer_now();
+    g_rec_b = (struct srv_rec){0};
+    struct p9_attached *s = closer_session(stall_init(&g_stall, &g_rec_b));
+    u32 fs = P9_NOFID;
+    o->opened = rr_open(RR_UNLINK) && s &&
+                p9_client_walk_one(s->client, 0, &fs, (const u8 *)"s", 1, NULL) == 0;
+    if (o->opened) {
+        __atomic_store_n(&g_stall.stalled, true, __ATOMIC_RELEASE);
+        (void)p9_closer_fail_spawns_for_test(fails);
+        if (p9_attached_defer_clunk(s, fs) == 0)
+            TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_stall.blocked, __ATOMIC_ACQUIRE));
+        o->stuck = closer_now().idle == 0 && closer_now().threads == 1;
+    }
+    if (o->stuck) o->owed = rr_owe(g_rr.a, rr_type[RR_UNLINK], /*for_good=*/false);
+    rr_gate_open();                          // only a closer is missing
+    if (o->owed && test_dying_start(&g_rr_thread, rr_entry, NULL, /*dead_now=*/false)) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
+        o->done = test_dying_done(&g_rr_thread);
+        o->rc   = g_rr.rc;
+        if (!o->done) test_dying_kill(&g_rr_thread);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
+        if (test_dying_done(&g_rr_thread)) test_dying_reap(&g_rr_thread);
+    }
+    o->clunked = g_rec_a.nclunk > 0;
+    (void)p9_closer_fail_spawns_for_test(0);
+    o->failed = closer_now().spawn_failed - base.spawn_failed;
+    if (g_stall.inited) stall_release(&g_stall);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    g_rec_a.room_type = 0;
+    if (!g_rr_thread.proc && closer_quiet()) {
+        rr_end();
+        if (s) p9_attached_unref(s);
+        p9_mq_loopback_destroy(&g_stall.mq);
+    }
+}
+
+void test_p9_closer_refused_op_gets_itself_a_closer(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct rs_out o;
+    rs_run(/*fails=*/10, &o);
+    TEST_ASSERT(o.opened && o.stuck && o.owed, "a close behind the only closer, which is stuck");
+    TEST_EXPECT_EQ(o.failed, 10ull, "every spare refused, the wait's own first one too");
+    TEST_ASSERT(o.done, "the op returns with the other server still silent");
+    TEST_ASSERT(o.clunked, "once the closer it spawned has sent the close");
+    TEST_EXPECT_EQ((u64)o.rc, 0ull, "and succeeds");
+
+    TEST_ASSERT(closer_quiet(), "the pool is quiet again");
+    rs_run(/*fails=*/0xffffffffu, &o);
+    TEST_ASSERT(o.opened && o.stuck && o.owed, "the same, and no memory to come");
+    TEST_ASSERT(o.done, "the op does not wait for ever");
+    TEST_ASSERT(!o.clunked, "for a close that nobody sends");
+    TEST_EXPECT_EQ((u64)o.rc, (u64)(s64)-T_E_NOSPC, "the server's refusal stands");
+}
+
 static void rr_release(void *arg) { (void)arg; rr_gate_open(); }
 
 // A caught note ends the wait, and the call answers EINTR with nothing applied.

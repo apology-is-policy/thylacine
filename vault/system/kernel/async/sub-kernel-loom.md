@@ -85,7 +85,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -349,6 +349,14 @@ a run with no whole record: EIO), `9p_client.loom_readdir_refusal_cancels_chain`
 The registered buffer's kernel address is taken from the backing region's
 direct-map base rather than the user virtual address, so the pin survives the
 caller unmapping its own view.
+
+**A READ's or a WRITE's offset passes the gates of the synchronous calls.** One that
+runs past `INT64_MAX` is EINVAL. An offset mark (`P9_DATA_ASK` and above, NET-DESIGN
+3.5) on a file whose qid has no `QTPOLL` is ENOTSOCK, before anything is sent: to such
+a file it is a position, and the write would extend it by 2^58 bytes (B-3k audit
+K-F3). On a conversation it goes out as it is. A marked op whose buffer is the flow's
+ring takes the byte path, since a Tweftio's offset is the ring's and cannot say what
+the mark asks. `9p_client.loom_marked_offset`.
 
 **`SETATTR` is where the submit-time snapshot meets its limit, and the async
 path fail-closes rather than guess.** A `SETATTR` operation's authority is not

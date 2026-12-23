@@ -42,6 +42,9 @@
 #include <thylacine/9p_client.h>
 #include <thylacine/9p_wire.h>
 #include <thylacine/dev9p.h>
+#include <thylacine/image.h>
+
+#include "../../mm/phys.h"
 
 // The boot ramfs Dev — the seekable known-content FS the #37 positioned-I/O
 // tests read (/welcome is pinned by tools/build.sh).
@@ -598,6 +601,111 @@ void test_sys_prw_pipe_not_seekable(void) {
     TEST_ASSERT(got[0] == 1 && got[3] == 4, "payload intact");
 
     drop_test_proc(p);
+}
+
+// A long transfer whose Proc has used up its bounce budget (K-F2). It is staged out
+// of the user pool, whole, for a file and for a conversation. With the pool full a
+// file's is cut to the frame, and a conversation's, which may be one datagram, is
+// refused before the Dev sees it: cut, its tail would be lost and the caller told
+// that all went. The buffers are the kernel's, which uaccess copies as it is told.
+#define NR_LEN  ((u64)P9_DATAGRAM_MAX + P9_DATA_ADDR_LEN)
+static u8   g_nr_buf[NR_LEN];
+static u32  g_nr_calls, g_nr_charged;
+static long g_nr_len;
+static s64  g_nr_off;
+
+static long nr_io(void *buf, long n, s64 off, bool fill) {
+    g_nr_calls++;
+    g_nr_len     = n;
+    g_nr_off     = off;
+    g_nr_charged = capacity_pool_charged();
+    if (fill) ((u8 *)buf)[n - 1] = 0x5A;
+    return n;
+}
+static long nr_read(struct Spoor *c, void *buf, long n, s64 off) { (void)c; return nr_io(buf, n, off, true); }
+static long nr_write(struct Spoor *c, const void *buf, long n, s64 off) {
+    (void)c;
+    return nr_io((void *)buf, n, off, false);
+}
+static struct Dev g_nr_dev = { .dc = 'n', .name = "noroom", .read = nr_read, .write = nr_write,
+                               .seekable = true };
+
+// The four calls on `fd`: SYS_READ, SYS_PREAD, SYS_WRITE, SYS_PWRITE's stages.
+static s64 nr_call(struct Proc *p, hidx_t fd, u32 k) {
+    g_nr_calls = 0;
+    g_nr_len   = 0;
+    bool at = (k & 1u) != 0;
+    return k < 2 ? sys_read_staged(p, fd, (u64)g_nr_buf, NR_LEN, at, at ? 7 : 0)
+                 : sys_write_staged(p, fd, (u64)g_nr_buf, NR_LEN, at, at ? 7 : 0);
+}
+
+void test_sys_prw_no_room_for_the_stage(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    hidx_t fd[2] = { -1, -1 };          // a file, a conversation
+    for (u32 i = 0; i < 2; i++) {
+        struct Spoor *c = spoor_alloc(&g_nr_dev);
+        if (!c) break;
+        c->qid.type = i == 0 ? QTFILE : QTPOLL;
+        fd[i] = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, c);
+    }
+    bool open = fd[0] >= 0 && fd[1] >= 0;
+    (void)image_cache_evict_idle_for_test();
+    const u32 pool0 = capacity_pool_charged();
+    const u32 block = 32u;               // 64 KiB and the header: a block of 128 KiB
+    s64  budgeted[4], pooled[2][4], full[2][4];
+    u32  budget_held = 0, pool_held = 0, pool_back = 0, cut = 0, unseen = 0, whole = 0;
+    bool past = true, last = true;
+    for (u32 k = 0; open && k < 4; k++) {
+        budgeted[k]  = nr_call(p, fd[1], k);
+        budget_held += g_nr_charged == pool0 && p->bounce_bytes == 0;
+    }
+    p->bounce_bytes = PROC_BOUNCE_MAX;
+    for (u32 i = 0; open && i < 2; i++)
+        for (u32 k = 0; k < 4; k++) {
+            g_nr_buf[NR_LEN - 1] = 0;
+            pooled[i][k] = nr_call(p, fd[i], k);
+            pool_held += g_nr_charged == pool0 + block;
+            pool_back += capacity_pool_charged() == pool0;
+            whole     += (u64)g_nr_len == NR_LEN;
+            past      &= g_nr_off == ((k & 1u) ? 7 : g_nr_off);
+            last      &= k >= 2 || g_nr_buf[NR_LEN - 1] == 0x5A;
+        }
+    const u32 room = capacity_pool_pages() - pool0 - (block - 1u);
+    capacity_pool_park_for_test(room);
+    for (u32 i = 0; open && i < 2; i++)
+        for (u32 k = 0; k < 4; k++) {
+            full[i][k] = nr_call(p, fd[i], k);
+            if (i == 0) cut    += g_nr_calls == 1 && g_nr_len == (long)SYS_RW_STACK;
+            else        unseen += g_nr_calls == 0;
+        }
+    capacity_pool_unpark_for_test(room);
+    const u64 bounce_end = p->bounce_bytes;
+    p->bounce_bytes = 0;
+    s64 closed = sys_write_staged(p, 60, (u64)g_nr_buf, NR_LEN, false, 0);
+    s64 before = sys_pread_for_proc(p, fd[0], g_nr_buf, 8, -1);
+    s64 staged = sys_read_staged(p, fd[0], (u64)g_nr_buf, 8, true, -1);
+    drop_test_proc(p);
+
+    TEST_ASSERT(open, "a file and a conversation");
+    for (u32 k = 0; k < 4; k++) {
+        TEST_EXPECT_EQ(budgeted[k], (s64)NR_LEN, "within its budget a transfer is whole");
+        TEST_EXPECT_EQ(pooled[0][k], (s64)NR_LEN, "past it a file's is whole");
+        TEST_EXPECT_EQ(pooled[1][k], (s64)NR_LEN, "and a conversation's");
+        TEST_EXPECT_EQ(full[0][k], (s64)SYS_RW_STACK, "with the pool full a file's ends early");
+        TEST_EXPECT_EQ(full[1][k], -(s64)T_E_NOMEM, "and a conversation's is refused");
+    }
+    TEST_EXPECT_EQ(budget_held, 4u, "the budget pays, the pool does not, and it is given back");
+    TEST_EXPECT_EQ(pool_held, 8u, "the pool pays for the block while the Dev has it");
+    TEST_EXPECT_EQ(pool_back, 8u, "and gets it back");
+    TEST_EXPECT_EQ(whole, 8u, "the Dev is asked once, for all of it");
+    TEST_ASSERT(past, "at the caller's offset");
+    TEST_ASSERT(last, "the last byte read reaches the caller");
+    TEST_EXPECT_EQ(cut, 4u, "the file's Dev is asked for what the frame holds");
+    TEST_EXPECT_EQ(unseen, 4u, "the conversation's sees nothing");
+    TEST_EXPECT_EQ(bounce_end, (u64)PROC_BOUNCE_MAX, "no budget was taken past its bound");
+    TEST_EXPECT_EQ(closed, -(s64)T_E_BADF, "a number that is not open");
+    TEST_EXPECT_EQ(staged, before, "a negative offset is what it is without a stage");
 }
 
 // A buffer outside the user half is EFAULT for the positioned twins exactly as

@@ -48,6 +48,9 @@
 #include <thylacine/spoor.h>         // C2-k1b F1: struct Spoor for the identity test
 #include <thylacine/dev.h>           // C2-k1b F1: devcons/devramfs + spoor_is_console
 
+#include <thylacine/image.h>
+#include <thylacine/poll.h>
+#include "../../mm/phys.h"
 #include "../../mm/slub.h"          // #127: a real sigtab, so proc_free frees it
 #include "../../arch/arm64/exception.h"
 #include "../../arch/arm64/uart.h"
@@ -6947,4 +6950,91 @@ void test_vivarium_call_restartable(void) {
     TEST_ASSERT(!vivarium_call_restartable(VIV_LINUX_FCNTL, args), "F_GETFD does not");
 
     TEST_ASSERT(!vivarium_call_restartable(VIV_LINUX_READ, NULL), "no arguments, no answer");
+}
+
+// The guest's poll around the native one, on a call its frame holds and on one it
+// does not (K-F6): a disabled entry is inert, a socket is asked through its
+// readiness Spoor, and every answer comes back to the entry it belongs to with the
+// caller's fd in it. The socket's own fd is a pipe with nothing in it, so an entry
+// that lost its readiness Spoor on the way reads 0.
+#define VPT_MAX 100u
+static struct pollfd g_vpt[VPT_MAX];
+
+static void vpt_fill(u32 n, hidx_t idle, hidx_t full, hidx_t sock) {
+    for (u32 i = 0; i < n; i++)
+        g_vpt[i] = (struct pollfd){ .fd = i % 7u == 3u ? -1 - (s32)i : idle, .events = POLLIN,
+                                    .revents = 0x55 };
+    g_vpt[8].fd      = full;
+    g_vpt[n - 6].fd  = sock;
+    g_vpt[n - 1].fd  = 500;                       // not open
+}
+
+void test_vivarium_poll_translated_long_and_short(void) {
+    static const u32 lengths[2] = { POLL_FEW_NFDS, VPT_MAX };
+    struct Proc  *p = proc_alloc();
+    struct Spoor *rd[3] = { 0 }, *wr[3] = { 0 };   // idle, with a byte, the socket's readiness
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    p->phenotype = PHENO_LINUX;
+    p->socktab   = (struct viv_socktab *)kzalloc(sizeof(struct viv_socktab), 0);
+    bool made = p->socktab != NULL;
+    for (u32 k = 0; made && k < 3; k++) made = pipe_create(&rd[k], &wr[k]) == 0;
+    hidx_t fd[3] = { -1, -1, -1 };
+    s64  r[2] = { 0 }, refused = 0;
+    u32  wrong[2] = { 0 }, back[2] = { 0 }, kept = 0, pool0 = 0, pool1 = 0;
+    int  refs = 0;
+    if (made) {
+        for (u32 i = 0; i < VIV_SOCK_MAX; i++) p->socktab->s[i].fd = -1;
+        for (u32 k = 0; k < 2; k++) {
+            spoor_ref(rd[k]);
+            fd[k] = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, rd[k]);
+        }
+        spoor_ref(rd[0]);
+        fd[2] = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, rd[0]);
+        static const u8 byte = 1;
+        (void)wr[1]->dev->write(wr[1], &byte, 1, 0);
+        (void)wr[2]->dev->write(wr[2], &byte, 1, 0);
+        struct viv_sock e;
+        viv_socktab_claim(p->socktab, (s32)fd[2], VIV_NET_TCP, 9, VIV_SOCK_CONNECTED, NULL);
+        viv_socktab_ready_get(p->socktab, (s32)fd[2], &e, NULL);
+        spoor_ref(rd[2]);                          // the table's
+        made = viv_socktab_ready_install(p->socktab, (s32)fd[2], e.epoch, rd[2]);
+        (void)image_cache_evict_idle_for_test();
+        pool0 = capacity_pool_charged();
+        for (u32 k = 0; k < 2; k++) {
+            const u32 n = lengths[k];
+            vpt_fill(n, fd[0], fd[1], fd[2]);
+            r[k] = viv_poll_translated(p, g_vpt, n, 0);
+            for (u32 i = 0; i < n; i++) {
+                s16 want = i == 8u || i == n - 6u ? POLLIN : i == n - 1u ? POLLNVAL : 0;
+                s32 mine = i == 8u ? fd[1] : i == n - 6u ? fd[2] : i == n - 1u ? 500
+                                   : i % 7u == 3u ? -1 - (s32)i : fd[0];
+                wrong[k] += g_vpt[i].revents != want;
+                back[k]  += g_vpt[i].fd == mine;
+            }
+        }
+        refs  = viv_ready_refs(rd[2]);
+        pool1 = capacity_pool_charged();
+        const u32 room = capacity_pool_pages() - pool0;
+        capacity_pool_park_for_test(room);
+        vpt_fill(VPT_MAX, fd[0], fd[1], fd[2]);
+        refused = viv_poll_translated(p, g_vpt, VPT_MAX, 0);
+        capacity_pool_unpark_for_test(room);
+        for (u32 i = 0; i < VPT_MAX; i++) kept += g_vpt[i].revents == 0x55;
+    }
+    int refs_end = made ? viv_ready_refs(rd[2]) : 0;
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    for (u32 k = 0; k < 3; k++) { spoor_clunk(rd[k]); spoor_clunk(wr[k]); }
+
+    TEST_ASSERT(made, "three pipes and a socket");
+    for (u32 k = 0; k < 2; k++) {
+        TEST_EXPECT_EQ(r[k], 3ll, "the pipe with a byte, the ready socket, the number not open");
+        TEST_EXPECT_EQ(wrong[k], 0u, "each answer at its own entry, the disabled ones 0");
+        TEST_EXPECT_EQ(back[k], lengths[k], "and every fd as the caller gave it");
+    }
+    TEST_EXPECT_EQ(refs, 2, "the readiness Spoor: the table's reference and this test's");
+    TEST_EXPECT_EQ(pool1, pool0, "nothing of the pool is kept");
+    TEST_EXPECT_EQ(refused, -(s64)T_E_NOMEM, "without room for its arrays a call is refused");
+    TEST_EXPECT_EQ(kept, VPT_MAX, "with the caller's entries untouched");
+    TEST_EXPECT_EQ(refs_end, 2, "and no reference taken");
 }

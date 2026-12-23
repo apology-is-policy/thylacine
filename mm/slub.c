@@ -436,6 +436,13 @@ void *kmalloc(size_t n, unsigned flags) {
     return pa_to_kva(page_to_pa(p));
 }
 
+void *kmalloc_user(size_t n, bool exempt) {
+    if (n == 0 || n > (~(size_t)0) - (PAGE_SIZE - 1)) return NULL;
+    unsigned order = (unsigned)ceil_log2_u64((u64)((n + PAGE_SIZE - 1) >> PAGE_SHIFT));
+    struct page *p = alloc_user_pages(order, 0, exempt);
+    return p ? pa_to_kva(page_to_pa(p)) : NULL;
+}
+
 void *kzalloc(size_t n, unsigned flags) {
     return kmalloc(n, flags | KP_ZERO);
 }

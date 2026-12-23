@@ -86,7 +86,8 @@ static struct room_try room_try_begin(const struct dev9p_priv *p) {
 }
 
 // The op answered *rc: whether to send it once more, after the wait. A wait that
-// a death or a caught note ended puts that in *rc: the op applied nothing.
+// a death or a caught note ended puts that in *rc: the op applied nothing. One
+// that gave up leaves the server's ENOSPC.
 static bool room_try_again(struct room_try *t, int *rc) {
     if (*rc != -T_E_NOSPC || t->owed == 0) return false;
     int wr = p9_attached_closes_wait(t->owner, t->owed);
@@ -4348,7 +4349,7 @@ static int dev9p_wstat_on(struct dev9p_priv *p, struct Spoor *c, u32 valid, u32 
     struct room_try room = room_try_begin(p);
     if (room.owed != 0 && setattr_things(valid) > 1u) {
         int wr = p9_attached_closes_wait(room.owner, room.owed);
-        if (wr != 0) return wr;
+        if (wr != 0 && wr != -T_E_NOSPC) return wr;    // given up: it has its try all the same
         room.owed = 0;
     }
     int rc;

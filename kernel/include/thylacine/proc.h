@@ -184,8 +184,10 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // build workloads (84% of ops run at in-flight depth 1) while bounding
 // the order-5 heap a Proc's BLOCKED ops can pin (a held-open pipe / idle
 // socket / hung server holds its bounce for the block's duration) at
-// 64x below the unbudgeted threads x SYS_RW_MAX. Over-budget ops degrade
-// to the 4-KiB stack tier -- shorter, never failed.
+// 64x below the unbudgeted threads x SYS_RW_MAX. An op past the budget takes its
+// block out of the user pool; if that refuses too, a file's op goes on with the
+// 4-KiB stack tier (shorter, never failed) and a conversation's, whose bytes may
+// be one datagram, is refused with ENOMEM.
 #define PROC_BOUNCE_MAX (512u * 1024u)
 #define PROC_CHILD_MAX  256
 // PROC_VMA_MAX -- live VMAs (the I-32 FOURTH axis; overcommit, ARCH section 6.5).

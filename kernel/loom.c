@@ -2624,6 +2624,15 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
          sqe->opcode == LOOM_OP_READDIR) && (sp->flag & CWALKONLY)) {
         err = -(s32)T_E_INVAL; goto fail;
     }
+    // The offset gates of the synchronous calls (spoor_write_on). An offset mark
+    // (9p_wire.h P9_DATA_*) asks something of a conversation; to any other file it
+    // is a position, and a write there would extend the file by 2^58 bytes.
+    if (sqe->opcode == LOOM_OP_READ || sqe->opcode == LOOM_OP_WRITE) {
+        if (sqe->offset > (u64)INT64_MAX - count)   { err = -(s32)T_E_INVAL;   goto fail; }
+        if (sqe->offset >= P9_DATA_ASK && !(sp->qid.type & QTPOLL)) {
+            err = -(s32)T_E_NOTSOCK; goto fail;
+        }
+    }
     // T_WSTAT_SIZE audit F1/F2: LOOM_OP_SETATTR is NOT a create-from-O_PATH-base op
     // (those create a CHILD; handled above) -- it MUTATES the TARGET the fid points
     // at, so its authority splits by axis exactly as the sync SYS_WSTAT path
@@ -2709,7 +2718,10 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
     // The weft binding is read __atomic-acquire (a /net data fid is handle_dup-
     // shareable, so SYS_WEFT_MAP installs it via CAS; the sync path reads it the
     // same way). buf is non-NULL here (the buf_bad check above already fired).
-    if ((sqe->opcode == LOOM_OP_READ || sqe->opcode == LOOM_OP_WRITE) && buf) {
+    // A marked request takes the byte path too: a Tweftio's offset is the ring's
+    // and has no room for what the mark asks.
+    if ((sqe->opcode == LOOM_OP_READ || sqe->opcode == LOOM_OP_WRITE) && buf &&
+        sqe->offset < P9_DATA_ASK) {
         struct dev9p_priv *priv = dev9p_priv_of(sp);
         struct weft_binding *wb = priv
             ? __atomic_load_n(&priv->weft, __ATOMIC_ACQUIRE) : NULL;

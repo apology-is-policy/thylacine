@@ -75,6 +75,7 @@
 #include "../../arch/arm64/fault.h"
 #include "../../arch/arm64/mmu.h"
 #include "../../mm/phys.h"
+#include "../../mm/slub.h"
 
 #include <thylacine/addrspace.h>
 #include <thylacine/burrow.h>
@@ -1144,4 +1145,39 @@ void test_vma_range_is_mapped(void) {
     TEST_EXPECT_EQ(sys_burrow_decommit_for_proc(p, lo, 4 * P), (s64)-1,
                    "the native 84 flattens the refusal to -1");
     drop(p);
+}
+
+// Kernel memory a sleeping call holds: whole pages on the pool, back at kfree.
+void test_capacity_kmalloc_user_is_the_pools(void) {
+    (void)image_cache_evict_idle_for_test();
+    const u32 pool0 = capacity_pool_charged();
+    static const struct { u64 n; u32 pages; } want[] = {
+        { 1, 1 }, { PAGE_SIZE, 1 }, { PAGE_SIZE + 1, 2 }, { 5 * PAGE_SIZE, 8 },
+    };
+    for (u32 i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        void *m = kmalloc_user(want[i].n, false);
+        TEST_ASSERT(m != NULL, "a block");
+        u32 held = capacity_pool_charged() - pool0;
+        kfree(m);
+        TEST_EXPECT_EQ(held, want[i].pages, "is charged by its real size");
+        TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "and returned by kfree");
+    }
+    TEST_ASSERT(kmalloc_user(0, false) == NULL, "nothing is no block");
+    TEST_ASSERT(kmalloc_user(~(size_t)0, false) == NULL, "nor is what wraps");
+
+    const u32 room = capacity_pool_pages() - pool0 - 1u;
+    capacity_pool_park_for_test(room);
+    void *two   = kmalloc_user(PAGE_SIZE + 1, false);
+    u32   after = capacity_pool_charged();
+    void *one   = kmalloc_user(PAGE_SIZE, false);
+    void *tcb   = kmalloc_user(PAGE_SIZE + 1, true);
+    kfree(two);
+    kfree(one);
+    kfree(tcb);
+    capacity_pool_unpark_for_test(room);
+    TEST_ASSERT(two == NULL, "two pages where one is left are refused");
+    TEST_EXPECT_EQ(after, pool0 + room, "with nothing charged");
+    TEST_ASSERT(one != NULL, "one is given");
+    TEST_ASSERT(tcb != NULL, "and the TCB is not refused");
+    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
 }

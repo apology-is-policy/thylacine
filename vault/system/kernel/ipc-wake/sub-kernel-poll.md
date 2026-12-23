@@ -80,12 +80,16 @@ client's lock are deferred past it (Concurrency below).
   (1024, `_Static_assert`): one call can ask about every descriptor a Proc can
   have, which is Linux's bound too. The bound is on the array's LENGTH, so an
   entry named twice counts twice.
-- Two homes for the per-entry arrays (`waiters[]`, `held[]`, `snaps[]`, and the
-  handler's copy of the caller's `pollfd`s): the call's own frame up to
-  `POLL_FEW_NFDS` = 64 entries, one block of the heap above that. The frame
+- What a call keeps for an entry is one `struct poll_slot` (its waiter, the held
+  reference, the snapshot), reached by `slot_of`. The first `POLL_FEW_NFDS` = 64
+  stand on the call's own frame, the others in single pages, 46 a page. The frame
   bound is what the stack allows: ~88 bytes an entry, so 1024 of them would walk
-  through a kernel stack into its guard. A longer call may answer
-  `-T_E_NOMEM`, before it has hooked anything. The block goes back after the
+  through a 16 KiB kernel stack into its guard. The pages, and the handler's copy
+  of the caller's `pollfd`s above 64 entries, are the user pool's (`kmalloc_user`,
+  [[inv-i32]]): the call may sleep for ever, and 4096 threads each in the longest
+  poll would else hold half a GiB that nobody answers for (B-3k audit K-F1). A
+  longer call may answer
+  `-T_E_NOMEM`, before it has hooked anything. The pages go back after the
   sweep that every exit path runs, exactly where the frame would be popped, so
   `NoStaleHook` reads the same for both homes. From 2026-06-24 until B-3k the
   bound was 64 for every call ([[chg-2026-06-24-355-poll-decouple]]).
@@ -418,7 +422,7 @@ and `NoSnapshotOutlivesCall`. The list-choosing half of re-registration is
 ## Error paths
 
 -1 for `p`/`kfds` NULL or `nfds` > `POLL_MAX_NFDS`; `-T_E_NOMEM` when a call of
-more than `POLL_FEW_NFDS` entries finds no memory for its block. `SYS_POLL` with `nfds` 0 does not read `x0` and
+more than `POLL_FEW_NFDS` entries finds no memory for its pages. `SYS_POLL` with `nfds` 0 does not read `x0` and
 sleeps for the timeout, `-T_E_INTR` for a caught note; before item 11c it refused. Per-fd
 failures are
 `POLLNVAL` in revents, never a call failure. The user-VA wrapper
@@ -431,8 +435,8 @@ and snapshots are swept as on every other exit.
 
 A walk's longest hold is `POLL_WAKE_BATCH` hooks whatever the list's length; the
 total stays O(hooks), each hook a pool-charged thread's. O(nfds) lock pairs per scan; no allocation for a call of up to
-`POLL_FEW_NFDS` entries, one for a longer one (~88 bytes an entry, 88 KiB at the
-bound) and one more for its copy of the `pollfd`s. A pass with remote fds costs one server round trip whatever their
+`POLL_FEW_NFDS` entries, a page for each 46 of a longer one (21 at the bound) and
+one block of one or two for its copy of the `pollfd`s. A pass with remote fds costs one server round trip whatever their
 number: every snapshot is sent before the settle waits.
 
 ## Prosecution
@@ -568,4 +572,5 @@ B-3k (2026-12): calls of up to 1024 entries. `poll.max_nfds` answers every entry
 the longest call on the frame, the shortest in the heap and the longest there is;
 `poll.long_call_sleeps_and_wakes` parks a call of 100 pipes, wakes it by the last,
 and then writes into each pipe again, so a hook left behind would be walked in
-memory that is gone.
+memory that is gone. `poll.long_call_is_paid_for` counts the pool's pages during a
+call, after it, and with one too few of them.

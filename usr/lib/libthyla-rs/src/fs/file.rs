@@ -16,7 +16,8 @@
 // (#79/#81/#82), the per-component X-search (#84), the rules for the last
 // component and the real -errno all come from there. Nothing in userspace pops a
 // `..` or drops a dot: doing so bypassed the kernel's gates (#87).
-//   - Empty path -> Error::InvalidArgument.
+//   - Empty path -> Error::InvalidArgument from an open or a create here;
+//     Error::NotFound, the kernel's answer, from a removal, a rename or a mkdir.
 //
 // CREATE SEMANTICS (U-6d-b create-or-open + append; #50 one-syscall):
 //   - `File::create` is create-or-open-with-truncate (std::fs::File::create

@@ -93,6 +93,38 @@ fn read_all(path: &str) -> Option<Vec<u8>> {
     Some(v)
 }
 
+const EMFILE: i64 = -24;
+
+// What a one-step walk-and-open with OTRUNC of B answers with the table full, and
+// the dup that filled it.
+fn no_number_left() -> Option<(i64, i64)> {
+    let dir = File::open(SUB).ok()?;
+    let mut taken = Vec::with_capacity(1024);
+    let last = loop {
+        let fd = unsafe { libthyla_rs::t_dup(dir.as_raw_fd() as i64, libthyla_rs::T_RIGHT_READ) };
+        if fd < 0 || taken.len() >= 1024 {
+            break fd;
+        }
+        taken.push(fd);
+    };
+    let name = b"b.txt";
+    let got = unsafe {
+        libthyla_rs::t_walk_open(
+            dir.as_raw_fd() as i64,
+            name.as_ptr(),
+            name.len(),
+            libthyla_rs::T_OWRITE | libthyla_rs::T_OTRUNC,
+        )
+    };
+    if got >= 0 {
+        taken.push(got);
+    }
+    for fd in taken {
+        unsafe { libthyla_rs::t_close(fd) };
+    }
+    Some((last, got))
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
     let mut c = Checker { fails: 0, checks: 0 };
@@ -307,6 +339,11 @@ pub extern "C" fn rs_main() -> i64 {
     c.ok("rename", fs::rename(A, B).is_ok());
     c.ok("renamed content intact", read_all(B).as_deref() == Some(PAYLOAD));
     c.ok("rename source gone", File::open(A).is_err());
+
+    // An open that finds every number taken is refused before it reaches the
+    // server, so the truncate it asked for has not happened.
+    c.ok("no number left", no_number_left() == Some((EMFILE, EMFILE)));
+    c.ok("a refused open truncates nothing", read_all(B).as_deref() == Some(PAYLOAD));
 
     // remove the file, then the (now-empty) dirs.
     c.ok("remove_file", fs::remove_file(B).is_ok());

@@ -1014,8 +1014,11 @@ could hold 64 netd fids by polling a socket's 63 dups, and netd's fid table is
 one pool for the whole box ([[sub-netd-server]]); the probe's L299/L300 are
 that case. The poll core receives the Spoors pre-resolved
 (`sys_poll_for_proc_spoors`, [[sub-kernel-poll]]); `kfds[i].fd` keeps the
-guest's own number throughout, and V-5d F1's compaction moves the borrowed
-`pre[]` with `kfds[]` while the owning `ready[]` stays in caller order. A
+guest's own number throughout, and V-5d F1's compaction moves the owned
+`ready[]` with `kfds[]`, each reference to its entry's new place. The answers go
+back high to low over `orig[]`, the caller's fds: its entries that are not
+negative are the compacted ones in order. Above 64 entries the two arrays are the
+user pool's (`kmalloc_user`). `vivarium.poll_translated_long_and_short`. A
 resolve that fails `T_E_NOMEM` fails the call ENOMEM; any other failure marks
 that entry POLLNVAL. A full netd fid table lands in the second arm, because
 stalk reports a failed device walk as ENOENT (a queued P3).
