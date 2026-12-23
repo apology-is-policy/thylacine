@@ -38,6 +38,20 @@ impl NicDevice {
         self.rx.borrow().len()
     }
 
+    /// Whose address the ARP requests among them ask for.
+    pub fn asked(&self) -> Vec<[u8; 4]> {
+        let rx = self.rx.borrow();
+        let arp = rx
+            .iter()
+            .filter(|f| f[12..14] == [8, 6] && f[20..22] == [0, 1]);
+        arp.map(|f| f[38..42].try_into().unwrap()).collect()
+    }
+
+    /// Bring one more.
+    pub fn bring(&self, frame: Vec<u8>) {
+        self.rx.borrow_mut().push_back(frame);
+    }
+
     /// Bring each of them twice.
     pub fn repeat(&self) {
         let mut rx = self.rx.borrow_mut();

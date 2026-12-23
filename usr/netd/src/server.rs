@@ -123,7 +123,7 @@ const TCP_TX_BUF: usize = 65536;
 
 /// How long the network may hold a datagram back (nobody answers for the next
 /// hop) before it and those behind it are given up: smoltcp would ask for that
-/// neighbour for ever, and its one ARP clock holds up every other lookup.
+/// neighbour for ever.
 const UDP_UNSENT_MS: u64 = 3_000;
 /// Sockets of conversations that ended, or moved to loopback, with something unsent. Past
 /// it the oldest is given up.
@@ -3442,8 +3442,8 @@ fn lo_recv_n(lo: &mut Net, device: &mut Loopback, n: u32, want: usize, out: &mut
 /// the rendered bytes out), `remove`, and the malformed-input rejects. No NIC,
 /// no host -> fully deterministic, so the caller ASSERTS it (a PASS/FAIL line).
 /// #293: a dial nobody answers ends with its socket REMOVED. The live bug was that
-/// `abort()` left it re-ARPing an unreachable peer forever, which, via smoltcp's single
-/// global ARP rate-limit, starved DNS at the 60s neighbor-cache expiry.
+/// `abort()` left it re-ARPing an unreachable peer forever, which starved DNS at the 60s
+/// neighbor-cache expiry: smoltcp had one ARP clock for all (usr/ports/smoltcp).
 pub fn connect_sweep_selftest(base: Instant) -> bool {
     let mut device = Loopback::new(Medium::Ethernet);
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress([

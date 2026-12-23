@@ -36,4 +36,9 @@ smoltcp = { version = "0.12", default-features = false, features = [
     "socket-udp",
     "socket-icmp",
     "socket-dns",
+    "iface-neighbor-cache-count-256",
 ] }
+
+# As in usr/Cargo.toml: tools/patch-crates.py writes it.
+[patch.crates-io]
+smoltcp = { path = "../../../build/crates/smoltcp" }

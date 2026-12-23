@@ -183,8 +183,17 @@ replacement.
 | Contents | one directory per crate release, exactly as `cargo vendor` wrote it |
 | Integrity | per-crate `.cargo-checksum.json` (per-file sha256; cargo REFUSES a tampered tree) |
 | Licenses | per-crate (each carries its upstream license files) |
-| Patch series | none — **never hand-edit a vendored crate**; any edit is a checksum failure by design |
+| Patch series | `usr/ports/smoltcp/patches/` for smoltcp, none for the others — **never hand-edit a vendored crate**; any edit is a checksum failure by design |
 | Regenerate | edit the consumer's `Cargo.toml`, then from `usr/`: `cargo vendor ../third_party/rust` (network); commit the regenerated tree + `Cargo.lock` |
+
+A patched crate is built from `build/crates/CRATE`, which `tools/patch-crates.py`
+writes: the published files, checked against their checksums, with the series
+applied. `[patch.crates-io]` in `usr/Cargo.toml` and
+`tools/host-tests/netd/Cargo.toml` names that directory. `cargo vendor` does not
+see the published crate behind such an entry and **removes it from the tree**:
+take the `[patch.crates-io]` section out while it runs. `Cargo.lock` has no
+checksum for a patched crate, so `tools/patch-crates.py` keeps that of the
+release.
 
 Unlike the tarball vendors above there is no single upstream checksum:
 `usr/Cargo.lock` is the pin (crate versions + registry checksums), and

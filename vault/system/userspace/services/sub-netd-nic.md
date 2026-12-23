@@ -3,7 +3,7 @@ id: sub-netd-nic
 type: sub
 title: "netd/nic — the driver, the stack bring-up, and the serve loop"
 parent: moc-userspace-netd
-code: [usr/netd/src/main.rs, usr/netd/Cargo.toml]
+code: [usr/netd/src/main.rs, usr/netd/Cargo.toml, usr/ports/smoltcp/patches/0001-one-request-a-second-for-each-address.patch]
 audit: hard
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -88,6 +88,21 @@ warden confers on a driver whose manifest says `caps = ["csprng"]`. Until
 for the call always answers.
 
 **DHCP re-apply (the resident twin — #293-adjacent, landed with it).**
+**Neighbours.** netd builds smoltcp patched (`usr/ports/smoltcp/patches`, applied by
+`tools/patch-crates.py`; the crate in `third_party/rust` stays as published). The
+published one asks for a hardware address once a second for the WHOLE interface, and the
+first waiting socket of the set gets that request. So one address nobody answers for, a
+half-open call's for 20 s or a vanished peer's for 924, kept every other from being found,
+and at the 60 s expiry of its entry the router's too: DNS died of it once (#293, where
+only the dials were cured), and the first audit round of B-3k found the other two ways
+in. The clock is now kept for each address. Its list has the cache's size; when full, the
+address asked for longest ago gives way, because a refusal would let 256 strangers who
+ping from addresses nobody has do what one could before. What bounds the requests then is
+that every socket still waits a second after each, and that a stranger's packet brings one
+at most. The cache itself holds 256 neighbours (`iface-neighbor-cache-count-256`, in both
+manifests: a host test compares them), one for each conversation; with the crate's eight,
+nine busy peers on one network push each other out, and each then waits out its second.
+
 The DHCP socket stays in the set, and smoltcp drives the RENEW/REBIND
 exchange inside `iface.poll` — but the resulting `Configured`/
 `Deconfigured` EVENTS are only delivered via the socket's `poll()`, and

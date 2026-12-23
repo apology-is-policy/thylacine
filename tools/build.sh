@@ -1466,6 +1466,7 @@ emit_corvus_recovery_header() {
 # stub cargo.
 build_userspace_rust() {
     echo "==> Building userspace Rust (target=$USR_RS_TARGET, dir=$USR_RS_BUILD)"
+    python3 "$REPO_ROOT/tools/patch-crates.py" || return 1
     # TEST_LEVERS=n (BUILD-CONFIG-DESIGN.md 4.2): the workspace build
     # leaves out the lever crates, which take test-mode by default, and
     # one stripped invocation builds them without it. Leaving them out

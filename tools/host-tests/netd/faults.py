@@ -156,6 +156,14 @@ NETD = [
     ('server.rs', 'no local end reads as 0.0.0.0', "b[16..48].fill(0);", ""),
     ('server.rs', 'a write asks for the ends', "filter(|q| !q.peek && !q.ends)", "filter(|q| !q.peek)"),
     ('server.rs', 'a taken call has no owner', "let _ = self.fid_set(net, fid, data, true); // the fid is there", "self.fids.insert(fid, Fid { path: data, opened: true });"),
+
+    # The patched crate, usr/ports/smoltcp.
+    ('../../../build/crates/smoltcp/src/iface/neighbor.rs', 'one clock for every neighbour', "match self.silent_until.get(protocol_addr) {", "match self.silent_until.values().max() {"),
+    ('../../../build/crates/smoltcp/src/iface/neighbor.rs', 'a neighbour is asked for without end', "Some(&silent_until) if timestamp < silent_until => Answer::RateLimited,", ""),
+    ('../../../build/crates/smoltcp/src/iface/neighbor.rs', 'a full list refuses', "            _ => Answer::NotFound,", "            _ if self.silent_until.len() == IFACE_NEIGHBOR_CACHE_COUNT => Answer::RateLimited,\n            _ => Answer::NotFound,"),
+    ('../../../build/crates/smoltcp/src/iface/neighbor.rs', 'the last asked for gives way', ".min_by_key(|(_, silent_until)|", ".max_by_key(|(_, silent_until)|"),
+    ('../Cargo.toml', 'netd has eight neighbours', '    "iface-neighbor-cache-count-256",\n', ''),
+    ('../../../tools/host-tests/netd/Cargo.toml', 'eight neighbours', '    "iface-neighbor-cache-count-256",\n', ''),
 ]
 
 # src of the patched musl tree: internet sockets.

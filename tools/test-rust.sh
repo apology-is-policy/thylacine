@@ -65,6 +65,9 @@ USR_DIR="$REPO_ROOT/usr"
 HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
 [[ -n "$HOST_TRIPLE" ]] || { echo "test-rust: could not read the host triple from rustc -vV" >&2; exit 2; }
 
+# cargo resolves the whole workspace for any one crate of it.
+python3 "$REPO_ROOT/tools/patch-crates.py"
+
 # Extra `--features` passes, for a crate whose tests sit on both sides of a
 # feature: `cornucopia` tests its `scale` bakes only WITH the feature and their
 # absence only WITHOUT it, so any single pass strands one of the pair. Each entry

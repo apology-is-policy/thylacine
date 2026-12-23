@@ -10,6 +10,7 @@ code:
   - third_party/libsodium/builds/msvc/build/buildall.bat
   - third_party/libsodium/builds/msvc/build/buildbase.bat
   - tools/build.sh
+  - tools/patch-crates.py
   - tools/mkcpio.py
   - tools/mkdisk.py
   - tools/build-config.sh
@@ -42,7 +43,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 ## The fid cap check (2026-12-15)
 
@@ -80,6 +81,25 @@ was BUILT / REUSED / PRESERVED.** That block is the contract: read it to
 know the resulting state rather than inferring it from the target name.
 
 ## Mechanism
+
+### Patched crates (`patch-crates.py`)
+
+`third_party/rust` stays as published, and a change to a crate is a patch series in
+`usr/ports/CRATE/patches`, as for every other port. `patch-crates.py` writes
+`build/crates/CRATE` from both, and `[patch.crates-io]` in `usr/Cargo.toml` (and in
+`tools/host-tests/netd/Cargo.toml`) names that directory. So **cargo needs it to exist
+before any command in `usr/`**, a `cargo check -p` of another crate too: `build.sh`,
+`test-rust.sh`, `test-loom-client.sh`, `test-pouch-net.py` and `test-netd-faults.py` run it
+first, and a person who gets "failed to load source for dependency" runs it by hand. It is
+stateless: it makes the whole crate again in a temporary directory (0.1 s), moves over what
+differs and removes what does not belong, so a fault planted in the copy does not outlive
+the next run, and an unchanged crate is not built again.
+
+Cargo stops checking the vendored copy of a crate that is patched, and drops its checksum
+from `Cargo.lock`. The script does both: the release's registry checksum stands in it, and
+every published file is hashed against `.cargo-checksum.json`. Patches apply as
+`apply_patch_exact` has it, without fuzz or offset. A crate by path shows its own warnings,
+where cargo hides a registry crate's, so the copy's manifest is given `warnings = "allow"`.
 
 ### Fresh-checkout vendor integrity
 

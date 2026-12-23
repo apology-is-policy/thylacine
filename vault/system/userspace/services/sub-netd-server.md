@@ -245,7 +245,8 @@ port is immaterial, precisely to stay on the numeric path.
 keeps of both: one dial has one answer, whether the client's Tlopen of `data`
 comes before or after its end (`data_open_verdict`); and a dial nobody answers is
 REMOVED, never aborted, because smoltcp would ask for ever for the neighbour it
-needs for the reset, and its one ARP clock holds up every other lookup (#293).
+needs for the reset (#293; what that did to every other lookup, and why it no
+longer does: [[sub-netd-nic]], "Neighbours").
 
 **The resident loopback routing (net-8a).** `Net.lo:
 Option<LoStack>` is a second, isolated smoltcp stack (own `Loopback`

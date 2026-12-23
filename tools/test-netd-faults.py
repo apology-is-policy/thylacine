@@ -46,7 +46,8 @@ def copy(src, dst):
         shutil.copyfile(src, dst)
 
 
-for d in (HOST, 'tools/host-tests/pouch-net.c', 'usr/netd', 'usr/lib/dgram', 'usr/lib/ninep',
+subprocess.run([sys.executable, ROOT/'tools/patch-crates.py'], check=True)
+for d in (HOST, 'tools/host-tests/pouch-net.c', 'build/crates/smoltcp', 'usr/netd', 'usr/lib/dgram', 'usr/lib/ninep',
           'usr/lib/libthyla-rs/src', 'kernel/include/thylacine/9p_wire.h'):
     copy(ROOT/d, W/d)
 (W/'usr/Cargo.toml').write_text('[workspace]\nresolver = "2"\nmembers = ["lib/ninep", "lib/dgram"]\n'

@@ -590,8 +590,7 @@ impl Net {
     }
 
     /// The dial ended without a connection. Its socket goes at once, and not by `abort`:
-    /// to send the reset smoltcp would ask for ever for a neighbour nobody answers for,
-    /// and its one ARP clock holds up every other lookup.
+    /// to send the reset smoltcp would ask for ever for a neighbour nobody answers for.
     fn tcp_dial_failed(&mut self, n: u32, e: u32) {
         let slot = &mut self.slots[n as usize];
         slot.tcp.stage = Stage::Idle;

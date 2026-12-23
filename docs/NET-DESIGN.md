@@ -1083,6 +1083,14 @@ and exercised by the `usr/virtio-net-*` probes:
 - netd's fid state machine (§3.4) wraps smoltcp sockets; smoltcp owns the wire
   protocol correctness (its authors spec'd it — ROADMAP §9.3's "protocol
   correctness is smoltcp's responsibility" stands).
+- Where it is wrong for a machine with many conversations, netd builds it
+  patched: `usr/ports/smoltcp/patches` over the published crate, which stays as
+  it is in `third_party/rust` (`tools/patch-crates.py`, 2026-12-23). One patch:
+  a hardware address is asked for once a second **for each address** (RFC 1122
+  2.3.2.1), not once a second for the interface. With one clock for all, a
+  half-open call from an address nobody has, or a peer that left the network,
+  kept every other address from being found, the router's too. netd holds 256
+  neighbours, as many as it has conversations.
 - **Fallback** (ROADMAP §9.5 risk): if smoltcp can't cover a needed surface, a
   Plan 9 IP-stack port is the recorded fallback; the fid state machine (§3.4) is
   stack-agnostic by design (it wraps *a* socket abstraction), so the fallback

@@ -1320,3 +1320,119 @@ fn a_call_that_cannot_be_taken_is_no_reason_to_wait() {
     assert_eq!(take(&mut b), Err(p9::E_AGAIN));
     a.close(ad);
 }
+
+/// A frame from `ip` to 10.0.0.1, of this type.
+fn frame(ip: [u8; 4], kind: [u8; 2], body: &[u8]) -> Vec<u8> {
+    let mut f = vec![2, 0, 0, 0, 0, 1, 2, 0, 1, ip[1], ip[2], ip[3]];
+    f.extend(kind);
+    f.extend(body);
+    f
+}
+
+/// Its answer to an ARP request.
+fn arp_reply(ip: [u8; 4]) -> Vec<u8> {
+    let mut b = vec![0, 1, 8, 0, 6, 4, 0, 2, 2, 0, 1, ip[1], ip[2], ip[3]];
+    b.extend(ip);
+    b.extend([2, 0, 0, 0, 0, 1, 10, 0, 0, 1]);
+    frame(ip, [8, 6], &b)
+}
+
+/// An echo request, which this machine answers.
+fn ping(ip: [u8; 4]) -> Vec<u8> {
+    let sum = |b: &[u8]| {
+        let s: u32 = b
+            .chunks(2)
+            .map(|w| u16::from_be_bytes([w[0], w[1]]) as u32)
+            .sum();
+        (!((s & 0xffff) + (s >> 16)) as u16).to_be_bytes()
+    };
+    let mut b = vec![0x45, 0, 0, 28, 0, 0, 0, 0, 64, 1, 0, 0];
+    b.extend(ip);
+    b.extend([10, 0, 0, 1]);
+    let head = sum(&b);
+    b[10..12].copy_from_slice(&head);
+    b.extend([8, 0, 0, 0, 0, 7, 0, 1]);
+    let body = sum(&b[20..]);
+    b[22..24].copy_from_slice(&body);
+    frame(ip, [8, 0], &b)
+}
+
+fn start_dial(m: &mut Box9, to: &str) {
+    let (n, _) = m.socket("tcp").unwrap();
+    m.verb("tcp", n, &format!("connect {to}")).unwrap();
+    m.turn();
+}
+
+#[test]
+fn an_address_nobody_has_holds_up_no_other() {
+    let (mut a, mut b) = two();
+    let gone = [10, 0, 0, 9];
+    start_dial(&mut a, "10.0.0.9!80");
+    assert_eq!(b.nic.asked(), [gone]);
+    // One request a second, whoever else wants that address.
+    start_dial(&mut a, "10.0.0.9!81");
+    assert_eq!(b.nic.asked(), [gone]);
+    b.nic.lose();
+    start_dial(&mut a, "10.0.0.2!80");
+    assert_eq!(b.nic.asked(), [[10, 0, 0, 2]]);
+    turn(&mut [&mut b, &mut a]);
+    b.nic.lose();
+    later(&mut a, 1);
+    a.turn();
+    assert_eq!(b.nic.asked(), [gone]);
+}
+
+#[test]
+fn more_strangers_than_can_be_remembered_hold_up_nobody() {
+    let (mut a, b) = two();
+    a.net.ifc_set_static([10, 0, 0, 1], 16, None);
+    let stranger = |k: usize| [10, 0, 1 + (k / 200) as u8, 1 + (k % 200) as u8];
+    let mut ping_from = |ks: std::ops::Range<usize>| {
+        b.nic.lose();
+        ks.for_each(|k| a.nic.bring(ping(stranger(k))));
+        while a.nic.waiting() > 0 {
+            a.turn();
+        }
+        // The next are asked for later than these.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        b.nic.asked()
+    };
+    for ks in [0..200, 200..300] {
+        assert_eq!(ping_from(ks.clone()), ks.map(stranger).collect::<Vec<_>>());
+    }
+    // The oldest have given way, the last are not asked for again so soon.
+    assert_eq!(ping_from(299..300), Vec::<[u8; 4]>::new());
+    assert_eq!(ping_from(0..1), [stranger(0)]);
+    b.nic.lose();
+    start_dial(&mut a, "10.0.0.2!80");
+    assert_eq!(b.nic.asked(), [[10, 0, 0, 2]]);
+}
+
+#[test]
+fn every_neighbour_has_its_place() {
+    let (mut a, b) = two();
+    let (_, d) = a.socket("udp").unwrap();
+    let all = || (10..210u8).map(|k| [10, 0, 0, k]);
+    all().for_each(|ip| a.nic.bring(arp_reply(ip)));
+    while a.nic.waiting() > 0 {
+        a.turn();
+    }
+    for ip in all() {
+        let mut m = header(ip, 5000);
+        m.push(b'x');
+        assert_eq!(a.write(d, ADDR, &m), Ok(53));
+        a.turn();
+    }
+    assert_eq!((b.nic.asked().len(), b.nic.waiting()), (0, 200));
+}
+
+/// What is tested here is what netd is built with.
+#[test]
+fn netd_has_the_same_stack() {
+    let stack = |toml: &'static str| {
+        let at = toml.find("\nsmoltcp = {").unwrap();
+        toml[at..].split("] }").next().unwrap()
+    };
+    let netd = include_str!("../../../../usr/netd/Cargo.toml");
+    assert_eq!(stack(include_str!("../Cargo.toml")), stack(netd));
+}

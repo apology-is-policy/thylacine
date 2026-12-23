@@ -487,7 +487,8 @@ userspace ran only when someone transcribed a command out of a `Cargo.toml`
 comment. `test-rust.sh` runs every workspace crate's lib tests on the host --
 `cargo test -p <crate> --lib --no-default-features --target <host>`, the triple
 read from `rustc -vV`, the crate list from `cargo metadata` so a new crate is
-picked up without an edit -- and puts each crate in ONE of five buckets: PASS,
+picked up without an edit, the patched crates written first ([[sub-substrate-build]]) --
+and puts each crate in ONE of five buckets: PASS,
 FAIL, NO-LIB (bin-only: every probe, smoke and bench), NO-HOST (links
 `libthyla-rs` unconditionally: a Mach-O host cannot assemble its `_start`, and an
 ELF host refuses its panic handler beside std's in the harness), NO-TESTS. Only

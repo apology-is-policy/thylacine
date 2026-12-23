@@ -34,6 +34,7 @@ if a.mutant:
     s = (musl/'src'/file).read_text()
     assert s.count(old) == 1, (a.mutant, old)
     (musl/'src'/file).write_text(s.replace(old, new))
+subprocess.run([sys.executable, r/'tools/patch-crates.py'], check=True)
 t = subprocess.run(['cargo', 'test', '--offline', '--features', 'pouch', 'pouch::'], cwd=r/'tools/host-tests/netd',
                    env=dict(os.environ, POUCH_MUSL=str(musl), CC=a.cc), text=True, stdout=subprocess.PIPE,
                    stderr=subprocess.STDOUT, timeout=300)
