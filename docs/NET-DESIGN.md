@@ -193,9 +193,14 @@ Invariants the impl must uphold (the audit prosecutes these):
   most 256 public slots. A conversation that has not dialed holds no socket.
   Netd reserves retirement metadata; its heap grows (B-1c). TCP stats expose
   `transports`, `retiring`, and `close-timeouts` alongside public `active`.
-- **`N` reuse is gated on clunk** (I-10-style: the connection number is not
-  reusable until its directory is fully torn down), so a late reply on an old
-  `N` is never mis-attributed.
+- **`N` is given in turn, as process numbers are**: 1, 2, 3, and round after 2^24,
+  past the ones in use (B-3k). `N` is a name, and a client that read it opens files by
+  it later. The connection it named may have ended by then, if another thread closed the
+  last descriptor, and a call that `accept` takes cannot be given back. With the lowest
+  free number given first, as Plan 9 does, the name would be a stranger's at once. A
+  number is free only when its directory is fully torn down, so a late reply on an old
+  `N` is never mis-attributed. Inside netd a connection is its slot, one of 256, which
+  is used again at once.
 - **A connection fid is per-session state**; multi-thread-Proc sharing of a
   `/net` fd is governed by the existing handle-table lock (#844) — netd sees
   one 9P session per attach and serializes its own connection table.
@@ -558,13 +563,14 @@ Genode `socket_fs`-in-libc model:
 | BSD call | `/net` realization |
 |---|---|
 | `socket(AF_INET, …)` | `open` `socket`: the socket *is* the `data` descriptor (3.5, 3.6). |
-| `connect(fd, a)` on a stream | write `connect a!p` to `ctl`, opened by name; then a readiness request for `POLLOUT` on the socket, which is answered when the dial ends, and a read of the error. With `O_NONBLOCK`: `EINPROGRESS`, and `POLLOUT` when it ends. |
+| `connect(fd, a)` on a stream | write `connect a!p` to `ctl`, opened by name; then a readiness request for `POLLOUT` on the socket, which is answered when the dial ends, and a read of the error. With `O_NONBLOCK` the readiness request is answered at once: `EINPROGRESS` if the dial has not ended, and `POLLOUT` when it does. How it ended is told once, to whoever asks first; a success to the next `connect()` too, which is `EISCONN` after that. |
 | `bind(fd, a)` on a stream | write `bind a!p` to `ctl`. |
 | `listen(fd, backlog)` | write `announce` to `ctl`; the backlog is a hint (3.6). |
-| `accept(fd)` | `open` `accept`, which is the new socket. On `EAGAIN`, and without `O_NONBLOCK`, a readiness request for `POLLIN` on the listener, and again. |
+| `accept(fd)` | `open` `accept`, which is the new socket. On `EAGAIN` a readiness request for `POLLIN` on the listener, and again. With `O_NONBLOCK` that request is answered at once, and `EAGAIN` stands if no call is there. |
 | `send`/`recv` | a marked `pwrite`/`pread` of `data`. |
 | `getsockname`/`getpeername` | a read with `P9_DATA_ENDS`. |
-| any verb | after `ctl` is open, and before the write, the descriptor is asked again which conversation it is: another thread may have closed it, and N be a stranger's by now. `EBADF` then. |
+| any verb | after `ctl` is open, and before the write, the descriptor is asked again which conversation it is: another thread may have closed it. `EBADF` then. Numbers are given in turn (3.4), so N is a stranger's only once all the others were given. |
+| `pthread_cancel` | a call ends where it waits, which is one read or write that holds nothing; `accept` and `connect` look for it at their start as well. A call of several steps that has something to tell ends its step and tells it, and the thread ends at its next call. |
 | `SO_ERROR` | a marked read of no bytes. |
 | `bind`, `connect`, `connect(AF_UNSPEC)` on a datagram socket | `announce`, `connect`, `disconnect` to `ctl`, opened by name for the one write. |
 | `sendto`/`recvfrom`/`sendmsg`/`recvmsg` on a datagram socket | one marked `pwrite`/`pread` of `data`, with the address header where an address is given or wanted. |

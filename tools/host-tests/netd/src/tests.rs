@@ -417,7 +417,7 @@ fn every_address_of_this_machine_is_heard() {
         let (_, sd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
         assert_eq!(b.write(d, 0, to.as_bytes()), Ok(to.len()));
         assert_eq!(read_from(&mut b, sd, 99, &mut []).unwrap(), to.as_bytes());
-        assert!(b.net.slot_on_lo(n));
+        assert!(b.net.slot_on_lo(b.slot(n)));
     }
     dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
     // Loopback is not the network, and the network is not loopback.
@@ -626,6 +626,7 @@ fn a_reset_is_told_once_after_what_came_before_it() {
         let (bn, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
         assert_eq!(b.write(bd, 0, b"last words"), Ok(10));
         until(&mut [&mut a, &mut b], |m| m[0].ready(ad) & POLLIN != 0);
+        let bn = b.slot(bn);
         let h = b.net.slot_socket(bn).unwrap();
         b.net.set_mut(bn).get_mut::<tcp::Socket>(h).abort();
         until(&mut [&mut a, &mut b], |m| m[0].ready(ad) & POLLERR != 0);
@@ -654,6 +655,7 @@ fn a_reset_is_told_once_after_what_came_before_it() {
     let held = a.start_write(ad, ASK | REST, b"x");
     a.turn();
     assert!(a.answer(held).is_none());
+    let bn = b.slot(bn);
     let h = b.net.slot_socket(bn).unwrap();
     b.net.set_mut(bn).get_mut::<tcp::Socket>(h).abort();
     let r = wait_with(&mut a, held, &mut [&mut b]);
@@ -778,7 +780,7 @@ fn a_little_room_is_no_room() {
         if let Some(r) = a.answer(held) {
             break count(&r.unwrap());
         }
-        let h = a.net.slot_socket(n).unwrap();
+        let h = a.net.slot_socket(a.slot(n)).unwrap();
         let s = a.net.stack(false).get::<tcp::Socket>(h);
         little |= s.send_queue() < s.send_capacity();
         assert_eq!(a.ready(d), 0);
@@ -1347,18 +1349,54 @@ fn ends(m: &mut Box9, d: u32) -> (Option<String>, Option<String>) {
 }
 
 #[test]
+fn a_number_is_not_soon_given_again() {
+    let mut m = alone();
+    let (n, d) = m.socket("tcp").unwrap();
+    m.close(d);
+    // The slot is taken again at once, and the name is nobody's.
+    let (k, d) = m.socket("udp").unwrap();
+    assert_eq!((n, k, m.slot(k)), (1, 2, 0));
+    for gone in ["tcp/1/accept", "udp/1/ctl", "tcp/2/ctl", "tcp/0/ctl", "udp/0/ctl"] {
+        assert_eq!(m.open(gone), Err(p9::E_NOENT), "{gone}");
+    }
+    // Whoever tells the number tells the same one: stat, a listing, `ctl`, `summary`.
+    let number = |path: &[u8]| u64::from_le_bytes(path.try_into().unwrap()) >> 8 & N_MASK;
+    let mut ask = d.to_le_bytes().to_vec();
+    ask.extend(u64::MAX.to_le_bytes());
+    let t = m.start(p9::P9_TGETATTR, &ask);
+    assert_eq!(number(&m.wait(t).unwrap()[13..21]), 2);
+    let (dir, t) = m.start_open("udp", 0).unwrap();
+    m.wait(t).unwrap();
+    let mut ask = dir.to_le_bytes().to_vec();
+    ask.extend([0; 8]);
+    ask.extend(4096u32.to_le_bytes());
+    let t = m.start(p9::P9_TREADDIR, &ask);
+    let all = m.wait(t).unwrap();
+    // The last entry: qid[13] cookie[8] kind[1] name[s].
+    let last = &all[all.len() - 25..];
+    assert_eq!((number(&last[5..13]), &last[22..]), (2, &b"\x01\x002"[..]));
+    assert_eq!(m.cat("udp/2/ctl").trim(), "2");
+    assert!(m.cat("summary").contains("\nudp 2 "));
+    // They come round, past the ones in use and past 0.
+    m.net.last_number = N_MASK as u32 - 1;
+    let more = [(); 3].map(|_| m.socket("tcp").unwrap().0);
+    assert_eq!(more, [N_MASK as u32, 1, 3]);
+    assert_eq!(m.end("tcp", N_MASK as u32, "status"), "Closed");
+}
+
+#[test]
 fn one_open_makes_a_socket_and_one_takes_a_call() {
     let (mut a, mut b) = two();
     let socket = |m: &mut Box9, proto: &str| m.open(&format!("{proto}/socket")).unwrap();
     let ld = socket(&mut b, "tcp");
     assert_eq!(ends(&mut b, ld), (None, None));
-    let take = |m: &mut Box9| m.open("tcp/0/accept");
+    let take = |m: &mut Box9| m.open("tcp/1/accept");
     assert_eq!(take(&mut b), Err(p9::E_INVAL));
-    b.verb("tcp", 0, "announce *!80").unwrap();
+    b.verb("tcp", 1, "announce *!80").unwrap();
     assert_eq!(ends(&mut b, ld), (Some("0.0.0.0!80".into()), None));
     assert_eq!(take(&mut b), Err(p9::E_AGAIN));
     let ad = socket(&mut a, "tcp");
-    dial_on(&mut a, 0, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    dial_on(&mut a, 1, "10.0.0.2!80", &mut [&mut b]).unwrap();
     until(&mut [&mut a, &mut b], |m| m[1].ready(ld) == POLLIN);
     let bd = take(&mut b).unwrap();
     assert_eq!(take(&mut b), Err(p9::E_AGAIN));
@@ -1374,9 +1412,9 @@ fn one_open_makes_a_socket_and_one_takes_a_call() {
     b.close(bd);
     b.close(ld);
     assert_eq!(b.net.slots.iter().filter(|s| s.used).count(), 0);
-    let (d, e) = (socket(&mut a, "udp"), a.open("udp/1/accept"));
+    let (d, e) = (socket(&mut a, "udp"), a.open("udp/2/accept"));
     assert_eq!(e, Err(p9::E_NOENT));
-    a.verb("udp", 1, "connect 10.0.0.2!53").unwrap();
+    a.verb("udp", 2, "connect 10.0.0.2!53").unwrap();
     let (here, there) = ends(&mut a, d);
     assert_eq!(there.as_deref(), Some("10.0.0.2!53"));
     assert!(here.unwrap().starts_with("10.0.0.1!"));
@@ -1404,6 +1442,7 @@ fn a_call_that_cannot_be_taken_is_no_reason_to_wait() {
     // A caller that left before it was taken is forgotten.
     let (an, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
     until(&mut [&mut a, &mut b], |m| m[1].ready(ld) == POLLIN);
+    let an = a.slot(an);
     let h = a.net.slot_socket(an).unwrap();
     a.net.set_mut(an).get_mut::<tcp::Socket>(h).abort();
     until(&mut [&mut a, &mut b], |m| m[1].ready(ld) == 0);

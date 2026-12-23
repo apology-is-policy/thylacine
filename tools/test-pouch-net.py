@@ -16,8 +16,8 @@ sys.dont_write_bytecode = True
 import faults
 
 # One of each kind; tools/test-netd-faults.py plants them all.
-FEW = ('the other net is not looked at', 'a verb to a stranger', 'everyone waits', 'accept gives up',
-       'the rest of a send takes the error', 'no byte more', 'the mapping stays', 'numbers past 64')
+FEW = ('the other net is not looked at', 'a verb to a stranger', 'accept is no cancellation point', 'accept gives up',
+       'the rest takes the error', 'no byte more', 'the mapping stays', 'numbers past 64')
 MUTANTS = {f[1].replace(' ', '-'): f for f in faults.POUCH if f[1] in FEW}
 assert len(MUTANTS) == len(FEW)
 p = argparse.ArgumentParser(description=__doc__)

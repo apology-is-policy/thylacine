@@ -17,6 +17,7 @@
 #define poll ty_poll
 #define pread ty_pread
 #define pthread_setcancelstate ty_pthread_setcancelstate
+#define pthread_testcancel ty_pthread_testcancel
 #define pwrite ty_pwrite
 #define read ty_read
 #define readv ty_readv
@@ -38,5 +39,7 @@
 #define __fstat ty___fstat
 #define __mmap ty___mmap
 #define __munmap ty___munmap
+#define __pthread_setcancelstate ty___pthread_setcancelstate
+#define __pthread_testcancel ty___pthread_testcancel
 #define _pthread_cleanup_pop ty_cleanup_pop
 #define _pthread_cleanup_push ty_cleanup_push

@@ -106,7 +106,7 @@ extincted.
 
 The approved lifecycle decision is [[dec-2026-09-17-tcp-transport-retirement]].
 The extended resident loopback selftest covers queued TX before last close,
-unread RX, FIN, same-number/new-generation reuse, immediate Weft detach and
+unread RX, FIN, reuse of the slot under a new number, immediate Weft detach and
 normal TIME-WAIT reaping. A separate bound control verifies both admission
 paths, retained queued bytes, capacity recovery, exact expiry and handshake
 close. These are real smoltcp sockets, with isolated test clock advancement.
@@ -170,8 +170,18 @@ byte read when empty.
 **qid encoding.** Static nodes occupy `[0, 19)`; a connection node is
 `CONN_FLAG(bit 40) | proto<<32 | N<<8 | filekind` — one stable qid per
 node, and a walk resolves a connection qid ONLY while its slot is live
-and of the matching proto (`walk_child` filters numeric names per
-protocol dir), so a stale or forged connection qid is unreachable.
+and of the matching proto (`conn_named` looks for the number among the
+protocol's connections), so a stale or forged connection qid is unreachable.
+
+**N is a number, not a slot.** Inside this file a path has the SLOT where the
+qid has N. `seen()` turns one into the other for every qid that leaves
+(`qid_of`, the listing), `conn_named` for every name that comes in; `ctl`,
+the listing and `/net/summary` print `Slot.number`. Numbers are given in turn
+from 1, past the ones in use, and come round after 2^24 (`next_number`). A slot
+is used again at once. Until B-3k N was the slot, so the lowest free number was
+given first, and a client that had read N and opened `N/accept` a moment after
+its listener was closed by another thread took a stranger's call, which cannot be
+given back. A new site that prints or parses N must go through these.
 
 **The slot pool.** One shared `slots: [Slot; MAX_SLOTS]` array
 serves all three protocols; `Slot.proto` is the discriminator every
@@ -184,14 +194,13 @@ sites enumerated + matched at net-3d/net-4d). Mint sites: `tcp_clone` and
 `sockets.add`, so a bind failure leaks nothing) and `tcp_accept`. `clone_rollback` undoes a
 mint whose Rlopen build failed (unref + uncount `opened`).
 
-**The mint-generation guard (net-3d F1).** Every mint stamps
-`Slot.gen` from a monotonic `next_gen()` (never 0 — 0 marks a free
-slot); a deferred accept records its listener's gen, and `poll_accepts`
-drops any pending whose slot is no longer the SAME live TCP slot
-(proto arm: no typed-get panic on a cross-proto re-mint; gen arm: no
-same-proto re-mint confusion). An accept leaves the listener's slot and its gen
+**The number guard (net-3d F1).** Every mint gives `Slot.number` (never 0 — 0
+marks a free slot); a deferred accept records its listener's number, and
+`poll_accepts` drops any pending whose slot is no longer the SAME live TCP slot
+(proto arm: no typed-get panic on a cross-proto re-mint; number arm: no
+same-proto re-mint confusion). An accept leaves the listener's slot and its number
 alone: the call was an ear's, never the slot's own socket. Four complementary layers close the F1 strand
-class: the gen+proto guard, `cancel_accept_fid` on clunk, the
+class: the number+proto guard, `cancel_accept_fid` on clunk, the
 FK_LISTEN busy-mark (`opened=true` blocks walk-from/double-defer while
 `complete_accept`'s rebind deliberately ignores `opened`), and the
 teardown/Tversion `cancel_accepts_for_conn`.
@@ -346,7 +355,7 @@ construction. Three obligations a concurrency lift must re-establish
   (either the inline build or the one delivery site).
 - **Connection identity (the I-10/I-11 analog).** The last clunk is
   the only free path; a freed N is unnameable (the walk filter) and a
-  re-minted N cannot satisfy a stale pending (the gen guard); a held
+  re-minted slot cannot satisfy a stale pending (the number guard); a held
   fid pins its slot live.
 - **Proto-dispatch completeness** — no typed smoltcp access without a
   matching discriminator (the panic = network-DoS class).
@@ -404,8 +413,8 @@ net-2d/3d/4d/8d/weft-7):
   construction (enumerate; a miss is a remote panic → network DoS).
 - **The pending lifecycle**: every engine cancelled at all FOUR sites
   (clunk/teardown/Tversion/Tflush); exactly one reply per held tag; no
-  stray frame on the Deferred path; the gen+proto guard intact; the
-  listener's slot and gen untouched by an accept.
+  stray frame on the Deferred path; the number+proto guard intact; the
+  listener's slot and number untouched by an accept.
 - **Refcount balance**: `fid_set` ref-new-before-unref-old;
   `slot_unref` the only free; `free_orphan_mint`/`discard_accept` only
   on refs==0; `clone_rollback` uncounts; the accept moves the count

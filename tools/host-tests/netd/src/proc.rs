@@ -9,7 +9,6 @@ use std::time::Duration as Wait;
 
 const ASK: u64 = p9::P9_DATA_ASK;
 const NOWAIT: u64 = p9::P9_DATA_NOWAIT;
-const RW_MAX: usize = 128 << 10;
 /// What a frame of 32 KiB carries, after the header of an Rread and of a Twrite.
 const READ_MAX: usize = 32768 - 11;
 const WRITE_MAX: usize = 32768 - 23;
@@ -58,7 +57,7 @@ pub struct Kernel {
     pub mapped: i32,
     pub calls: Vec<&'static str>,
     /// What another thread does just before the next open of a path with this end, or the
-    /// next "read".
+    /// next "read", "write", "stat" of a descriptor, or "nonblock".
     pub before: Option<(&'static str, Box<dyn FnOnce(&Proc)>)>,
 }
 
@@ -71,13 +70,16 @@ pub struct Proc {
     whole: Arc<Mutex<Whole>>,
     /// A note is there for this thread.
     pub note: Arc<AtomicBool>,
+    /// Somebody asked for its end: pthread_cancel(3).
+    pub cancelled: Arc<AtomicBool>,
 }
 
 thread_local! {
     static HERE: RefCell<Option<Proc>> = const { RefCell::new(None) };
 }
 
-fn here() -> Proc {
+/// This thread's own.
+pub fn here() -> Proc {
     HERE.with(|h| h.borrow().clone())
         .expect("this thread is of no process")
 }
@@ -143,6 +145,7 @@ impl Proc {
         let p = Proc {
             whole: Arc::new(Mutex::new(Whole(k))),
             note: Arc::default(),
+            cancelled: Arc::default(),
         };
         p.enter();
         p
@@ -160,6 +163,7 @@ impl Proc {
         let p = Proc {
             whole: self.whole.clone(),
             note: Arc::default(),
+            cancelled: Arc::default(),
         };
         let q = p.clone();
         let t = std::thread::spawn(move || {
@@ -167,6 +171,12 @@ impl Proc {
             f()
         });
         (p, t)
+    }
+
+    /// The flag, and a signal that ends a wait.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.note.store(true, Ordering::SeqCst);
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Whole> {
@@ -324,6 +334,7 @@ impl Proc {
     }
 
     fn write(&self, fd: i32, b: &[u8], at: Option<u64>) -> Result<i64, i64> {
+        self.between("write");
         let f = self.file(fd)?;
         let (fid, asks, mut off) = {
             let o = f.lock().unwrap();
@@ -332,7 +343,6 @@ impl Proc {
             }
             (o.fid, o.asks, Proc::offset(&o, at, b.len())?.unwrap())
         };
-        let b = &b[..b.len().min(RW_MAX)];
         let mut done = 0;
         loop {
             let piece = &b[done..b.len().min(done + WRITE_MAX)];
@@ -358,12 +368,18 @@ impl Proc {
     }
 
     fn stat(&self, fd: i32, path: Option<&str>, st: &mut [u8; 88]) -> Result<i64, i64> {
+        if path.is_none() {
+            self.between("stat");
+        }
         let file = match path {
             None => Some(self.file(fd)?),
             Some(_) => None,
         };
         let k = &mut self.lock().0;
         k.calls.push("stat");
+        if k.dead {
+            return Err(EIO);
+        }
         let fid = match (&file, path) {
             (Some(f), _) => f.lock().unwrap().fid,
             (_, p) => {
@@ -475,6 +491,7 @@ unsafe extern "C-unwind" fn k_open(path: *const u8, n: usize, omode: u32) -> i64
 extern "C-unwind" fn k_close(fd: i32) -> i64 {
     let p = here();
     let k = &mut p.lock().0;
+    k.calls.push("close");
     let f = usize::try_from(fd)
         .ok()
         .and_then(|i| k.fds.get_mut(i)?.take());
@@ -533,6 +550,7 @@ unsafe extern "C-unwind" fn k_poll(p: *mut PollFd, n: usize, ms: i32) -> i64 {
 
 #[no_mangle]
 extern "C-unwind" fn k_nonblock(fd: i32, on: i32) -> i64 {
+    here().between("nonblock");
     match here().file(fd) {
         Ok(f) => {
             f.lock().unwrap().nonblock = on != 0;
@@ -562,6 +580,11 @@ extern "C-unwind" fn k_flags(fd: i32, set: i64) -> i64 {
     }
     let o = o.lock().unwrap();
     f.cloexec as i64 | (o.omode as i64) << 8 | if o.nonblock { 0x400 } else { 0 }
+}
+
+#[no_mangle]
+extern "C-unwind" fn k_cancelled() -> i32 {
+    here().cancelled.load(Ordering::SeqCst) as i32
 }
 
 #[no_mangle]

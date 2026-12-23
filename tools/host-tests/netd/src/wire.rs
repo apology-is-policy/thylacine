@@ -285,6 +285,12 @@ impl Box9 {
         Ok((n, data))
     }
 
+    /// The slot of conversation `n`.
+    pub fn slot(&self, n: u32) -> u32 {
+        let at = self.net.slots.iter().position(|s| s.number == n);
+        at.expect("no such conversation") as u32
+    }
+
     /// One verb to the conversation's `ctl`, opened for it by name.
     pub fn verb(&mut self, proto: &str, n: u32, cmd: &str) -> R<()> {
         let ctl = self.open(&format!("{proto}/{n}/ctl"))?;

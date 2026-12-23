@@ -506,7 +506,7 @@ impl Net {
         let ear = self.listeners[k].ears.remove(j);
         let s = self.stack(ear.lo).get::<tcp::Socket>(ear.h);
         let (local, remote) = (s.local_endpoint(), s.remote_endpoint());
-        let gen = self.next_gen();
+        let number = self.next_number();
         self.slots[m as usize] = Slot {
             used: true,
             proto: PROTO_TCP,
@@ -514,7 +514,7 @@ impl Net {
             lo: ear.lo,
             local: local.map(endpoint_octets),
             remote: remote.map(endpoint_octets),
-            gen,
+            number,
             tcp: Stream {
                 stage: Stage::Open,
                 ..Stream::default()
@@ -546,9 +546,9 @@ impl Net {
         while i < self.pending.len() {
             let p = self.pending[i];
             // A held open refs its listener, so its slot is still the same one; the
-            // generation says so if that ever stops being true.
+            // number says so if that ever stops being true.
             let there = self.tcp_listens(p.listening_n)
-                && self.slots[p.listening_n as usize].gen == p.listening_gen;
+                && self.slots[p.listening_n as usize].number == p.listening_number;
             let new_n = if there {
                 let Some(m) = self.tcp_accept(p.listening_n) else {
                     i += 1;

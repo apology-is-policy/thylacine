@@ -29,6 +29,10 @@ extern long k_flags(int fd, long set);
 extern long k_unknown(long n);
 extern long long k_now(void);
 extern void k_mapped(int by);
+extern int k_cancelled(void);
+/* The host's own, whose jmp_buf is not musl's; 512 bytes hold any. */
+extern int _setjmp(void *) __attribute__((__returns_twice__));
+extern void _longjmp(void *, int) __attribute__((__noreturn__));
 
 long host_call(long n, long a, long b, long c, long d, long e)
 {
@@ -52,9 +56,58 @@ long host_call(long n, long a, long b, long c, long d, long e)
 	return k_unknown(n);
 }
 
+/* ---- cancellation, as src/thread/pthread_cancel.c has it. Whether somebody asked for it
+ * is k_cancelled's to say; a thread that ends so does it out of ty_try. */
+
+static _Thread_local struct {
+	int state;
+	struct __ptcb *cleanup;
+	long out[64] __attribute__((__aligned__(16)));
+} self;
+
+static long cancel(void)
+{
+	if (self.state != PTHREAD_CANCEL_ENABLE) {
+		self.state = PTHREAD_CANCEL_DISABLE;
+		return -ECANCELED;
+	}
+	while (self.cleanup) {
+		struct __ptcb *cb = self.cleanup;
+		self.cleanup = cb->__next;
+		cb->__f(cb->__x);
+	}
+	_longjmp(self.out, 1);
+}
+
 long (__syscall_cp)(long n, long a, long b, long c, long d, long e, long f)
 {
-	return host_call(n, a, b, c, d, e);
+	if (self.state == PTHREAD_CANCEL_DISABLE) return host_call(n, a, b, c, d, e);
+	if (k_cancelled()) return cancel();
+	long r = host_call(n, a, b, c, d, e);
+	return r == -EINTR && k_cancelled() ? cancel() : r;
+}
+
+void __pthread_testcancel(void)
+{
+	if (self.state == PTHREAD_CANCEL_ENABLE && k_cancelled()) cancel();
+}
+
+int __pthread_setcancelstate(int new, int *old)
+{
+	if (old) *old = self.state;
+	self.state = new;
+	return 0;
+}
+
+int pthread_setcancelstate(int new, int *old) { return __pthread_setcancelstate(new, old); }
+
+/* *r = f(a[0], ...), or 1 if the thread was cancelled in it. */
+int ty_try(long (*f)(long, long, long, long, long, long), const long *a, long *r)
+{
+	self.cleanup = 0;
+	if (_setjmp(self.out)) return 1;
+	*r = f(a[0], a[1], a[2], a[3], a[4], a[5]);
+	return 0;
 }
 
 static _Thread_local int err;
@@ -92,17 +145,14 @@ void _pthread_cleanup_push(struct __ptcb *cb, void (*f)(void *), void *x)
 {
 	cb->__f = f;
 	cb->__x = x;
+	cb->__next = self.cleanup;
+	self.cleanup = cb;
 }
 
 void _pthread_cleanup_pop(struct __ptcb *cb, int run)
 {
+	self.cleanup = cb->__next;
 	if (run) cb->__f(cb->__x);
-}
-
-int pthread_setcancelstate(int new, int *old)
-{
-	if (old) *old = 0;
-	return 0;
 }
 
 int clock_gettime(clockid_t which, struct timespec *t)

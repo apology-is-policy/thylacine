@@ -75,7 +75,7 @@ const MAX_SLOTS: usize = 256;
 // owns both; admission counts every TCP socket before allocation, a listener's
 // ears included (stream.rs). A last clunk
 // transfers a handle, never buffers, into preallocated retirement metadata.
-// No slot/generation/Weft mapping survives this transfer. See NET-CLOSE-DESIGN.
+// No slot, number or Weft mapping survives this transfer. See NET-CLOSE-DESIGN.
 const MAX_TCP_TRANSPORTS: usize = 320;
 const TCP_RETIRE_MS: u64 = 30_000;
 /// How long a reset may take to leave: smoltcp sends it when it next looks at the socket.
@@ -257,7 +257,8 @@ const P9_GETATTR_SIZE: u64 = 0x200;
 //   - Static skeleton nodes occupy the small fixed range [0, STATIC_MAX).
 //   - A live connection N under protocol `proto` encodes as
 //       CONN_FLAG | (proto << PROTO_SHIFT) | (n << FILE_BITS) | filekind
-//     so a connection's directory and its files are each one stable qid.
+//     so a connection's directory and its files are each one stable qid. In a qid
+//     n is the connection's number; the paths in here have its slot there (`seen`).
 //
 // The ranges never collide (CONN_FLAG is bit 40; STATIC_MAX is small). A walk
 // only resolves a connection node when its slot is LIVE, so a stale/forged
@@ -395,13 +396,12 @@ struct Slot {
     // request carries it so the matching reply routes back to this slot.
     // Meaningless unless proto == PROTO_ICMP.
     icmp_ident: u16,
-    // A monotonic mint generation (net-3d): every mint of this slot index stamps
-    // a fresh value from `Net.mint_seq`. A deferred accept records its listener's
-    // gen at registration; poll_accepts drops the pending if the slot's CURRENT
-    // gen differs (the slot was freed + re-minted out from under the pending), so
-    // a re-used index can never type-confuse the listener's `get::<tcp::Socket>`.
-    // 0 == a free / never-minted slot (next_gen never returns 0).
-    gen: u32,
+    // The connection's number, which is its name in /net/<proto>; 0 for a free slot. A
+    // slot is soon used again, a number is not (next_number). A deferred accept records
+    // its listener's, and poll_accepts drops the pending if the slot's is another by
+    // then, so a re-used index can never type-confuse the listener's
+    // `get::<tcp::Socket>`.
+    number: u32,
     // Which smoltcp stack this slot's socket lives in (net-8a). false == the NIC
     // stack (`Net.sockets`/`Net.iface`); true == the resident loopback stack
     // (`Net.lo`), where a dial to this machine goes. The set a slot's
@@ -475,7 +475,7 @@ impl Slot {
                 deaf: false,
             },
             icmp_ident: 0,
-            gen: 0,
+            number: 0,
             lo: false,
             weft: None,
             nonblock: false,
@@ -499,7 +499,7 @@ struct PendingAccept {
     tag: u16,         // the held Tlopen tag to reply to
     fid: u32,         // the fid to rebind onto the accepted connection's ctl
     listening_n: u32, // the ANNOUNCED connection whose socket accepts the call
-    listening_gen: u32, // the listener slot's mint generation at registration;
+    listening_number: u32, // the listener's number at registration;
                       // poll_accepts drops the pending if it no longer matches
                       // (the slot was freed + re-minted), so a re-used index
                       // cannot type-confuse the listener's get::<tcp::Socket>.
@@ -838,8 +838,7 @@ pub struct Net {
     icmp_opened: u32,     // total ICMP connections ever minted
     next_icmp_ident: u16, // rotating Echo identifier for the next icmp_clone
     icmp_seq: u16,        // rotating echo sequence number across all icmp sends
-    mint_seq: u32,        // monotonic slot mint generation (net-3d; stamped at
-    // every clone/accept_swap; the deferred-accept guard)
+    last_number: u32,     // the number given last (next_number)
     // Deferred accepts: held listen Rlopens awaiting an inbound call (net-3a).
     pending: Vec<PendingAccept>,
     // The shared DNS resolver socket (net-4b): one smoltcp dns::Socket seeded
@@ -909,7 +908,7 @@ impl Net {
             icmp_opened: 0,
             next_icmp_ident: ICMP_IDENT_BASE,
             icmp_seq: 0,
-            mint_seq: 0,
+            last_number: 0,
             pending: Vec::new(),
             dns,
             dhcp,
@@ -1119,15 +1118,16 @@ impl Net {
         self.stack_mut(self.slots.get(n as usize).map_or(false, |s| s.lo))
     }
 
-    /// Stamp the next monotonic mint generation (net-3d). Never 0 (0 marks a free
-    /// / never-minted slot), so a freed slot's gen can never match a pending's
-    /// recorded generation by accident.
-    fn next_gen(&mut self) -> u32 {
-        self.mint_seq = self.mint_seq.wrapping_add(1);
-        if self.mint_seq == 0 {
-            self.mint_seq = 1;
+    /// The number of a new conversation. They are given in turn, as process numbers are,
+    /// and come round after 2^24: a name read before its conversation ended is not soon
+    /// another's (NET-DESIGN 3.4). Never 0, which a free slot has.
+    fn next_number(&mut self) -> u32 {
+        loop {
+            self.last_number = self.last_number % N_MASK as u32 + 1;
+            if self.slots.iter().all(|s| s.number != self.last_number) {
+                return self.last_number;
+            }
         }
-        self.mint_seq
     }
 
     /// smoltcp's monotonic timestamp (ms since `base`).
@@ -1499,7 +1499,7 @@ impl Net {
         result
     }
 
-    /// The lowest free conversation number, its slot empty.
+    /// The first free slot, empty.
     fn free_slot(&mut self) -> Option<u32> {
         let n = match self.slots.iter().position(|s| !s.used) {
             Some(n) => n,
@@ -1524,11 +1524,11 @@ impl Net {
     /// frees). It has no transport until it dials or a listener takes a call for it.
     fn tcp_clone(&mut self) -> Option<u32> {
         let n = self.free_slot()?;
-        let gen = self.next_gen();
+        let number = self.next_number();
         self.slots[n as usize] = Slot {
             used: true,
             proto: PROTO_TCP,
-            gen,
+            number,
             ..Slot::empty()
         };
         self.tcp_active += 1;
@@ -1540,11 +1540,11 @@ impl Net {
     /// has no smoltcp socket until the network has something to bring it.
     fn udp_clone(&mut self) -> Option<u32> {
         let n = self.free_slot()?;
-        let gen = self.next_gen();
+        let number = self.next_number();
         self.slots[n as usize] = Slot {
             used: true,
             proto: PROTO_UDP,
-            gen,
+            number,
             ..Slot::empty()
         };
         self.udp.open(n);
@@ -1575,14 +1575,14 @@ impl Net {
             return None;
         }
         self.next_icmp_ident = self.next_icmp_ident.wrapping_add(1);
-        let gen = self.next_gen();
+        let number = self.next_number();
         let h = self.sockets.add(sock);
         self.slots[n as usize] = Slot {
             used: true,
             proto: PROTO_ICMP,
             socket: Some(h),
             icmp_ident: ident,
-            gen,
+            number,
             ..Slot::empty()
         };
         self.icmp_active += 1;
@@ -1617,8 +1617,8 @@ impl Net {
 
     /// Drop one reference to connection N. When the last reference goes, the
     /// connection is freed (the I-10/I-11 invariant: clunk is the only free
-    /// path; N is reusable once public ownership is fully torn down). TCP's
-    /// private retirement owner cannot access N, its generation or its Weft.
+    /// path; the slot is reusable once public ownership is fully torn down). TCP's
+    /// private retirement owner cannot access N or its Weft.
     fn slot_unref(&mut self, n: u32) {
         let i = n as usize;
         if self.slot_live(n) && self.slots[i].refs > 0 {
@@ -2211,13 +2211,13 @@ impl Net {
         }
         // The slot is live: the listen fid refs it. Gen 0 is no live slot's.
         let slot = self.slots.get(listening_n as usize);
-        let listening_gen = slot.map_or(0, |s| s.gen);
+        let listening_number = slot.map_or(0, |s| s.number);
         self.pending.push(PendingAccept {
             conn_id,
             tag,
             fid,
             listening_n,
-            listening_gen,
+            listening_number,
         });
         true
     }
@@ -2540,9 +2540,26 @@ impl Net {
         }
     }
 
+    /// The directory of the live conversation that has `name` for its number.
+    fn conn_named(&self, proto: u64, name: &[u8]) -> Option<u64> {
+        let number = parse_dec(name)?;
+        let named = |s: &Slot| s.used && s.proto == proto && s.number == number;
+        let i = self.slots.iter().position(named)?;
+        Some(make_conn(proto, i as u32, FK_DIR))
+    }
+
+    /// `path` as a qid has it: with the conversation's number in place of its slot.
+    fn seen(&self, path: u64) -> u64 {
+        if !is_conn(path) {
+            return path;
+        }
+        let number = self.slots.get(conn_n(path) as usize).map_or(0, |s| s.number);
+        make_conn(conn_proto(path), number, conn_filekind(path))
+    }
+
     /// Resolve one walk component from `dir` (which must be a directory) to a
     /// child path. None == ENOENT. A numeric name under /net/tcp resolves to a
-    /// connection directory only if that slot is live.
+    /// connection directory only if there is such a connection.
     fn walk_child(&self, dir: u64, name: &[u8]) -> Option<u64> {
         if !self.is_dir(dir) {
             return None;
@@ -2597,25 +2614,18 @@ impl Net {
                 b"clone" => Some(P_TCP_CLONE),
                 b"socket" => Some(P_TCP_SOCKET),
                 b"stats" => Some(P_TCP_STATS),
-                // A numeric name resolves only if that slot is a live TCP conn.
-                _ => parse_dec(name)
-                    .filter(|&n| self.slot_proto(n) == Some(PROTO_TCP))
-                    .map(|n| make_conn(PROTO_TCP, n, FK_DIR)),
+                _ => self.conn_named(PROTO_TCP, name),
             },
             P_UDP => match name {
                 b"clone" => Some(P_UDP_CLONE),
                 b"socket" => Some(P_UDP_SOCKET),
                 b"stats" => Some(P_UDP_STATS),
-                _ => parse_dec(name)
-                    .filter(|&n| self.slot_proto(n) == Some(PROTO_UDP))
-                    .map(|n| make_conn(PROTO_UDP, n, FK_DIR)),
+                _ => self.conn_named(PROTO_UDP, name),
             },
             P_ICMP => match name {
                 b"clone" => Some(P_ICMP_CLONE),
                 b"stats" => Some(P_ICMP_STATS),
-                _ => parse_dec(name)
-                    .filter(|&n| self.slot_proto(n) == Some(PROTO_ICMP))
-                    .map(|n| make_conn(PROTO_ICMP, n, FK_DIR)),
+                _ => self.conn_named(PROTO_ICMP, name),
             },
             _ => None,
         }
@@ -2687,7 +2697,7 @@ impl Net {
         for i in 0..self.slots.len() {
             if self.slots[i].used && self.slots[i].proto == proto {
                 let mut name = DecName::new();
-                name.set(i as u32);
+                name.set(self.slots[i].number);
                 push(name.as_slice(), make_conn(proto, i as u32, FK_DIR), true);
             }
         }
@@ -2700,7 +2710,7 @@ impl Net {
         if is_conn(path) {
             let n = conn_n(path);
             match conn_filekind(path) {
-                FK_CTL => c.push_dec(n),
+                FK_CTL => c.push_dec(self.slots.get(n as usize).map_or(0, |s| s.number)),
                 FK_STATUS => c.push(self.state_str(n).as_bytes()),
                 FK_LOCAL => {
                     if let Some((ip, port)) = self.slot_endpoint(n, true) {
@@ -2812,7 +2822,7 @@ impl Net {
             let mut line = Content::new();
             line.push(proto_name(proto));
             line.push(b" ");
-            line.push_dec(n);
+            line.push_dec(self.slots[i].number);
             line.push(b" ");
             if let Some((ip, port)) = self.slot_endpoint(n, true) {
                 if proto == PROTO_ICMP {
@@ -3019,7 +3029,7 @@ fn close_retirement_legs(
     ln: u32,
 ) -> &'static str {
     let payload = alloc::vec![0xa5; TCP_TX_BUF];
-    let old_gen = net.slots[cn as usize].gen;
+    let old_number = net.slots[cn as usize].number;
     let old_handle = net.slots[cn as usize].socket.unwrap();
     let on_lo = net.slots[cn as usize].lo;
     // Fill unread client RX before dropping it, forcing retired RX drainage.
@@ -3071,7 +3081,7 @@ fn close_retirement_legs(
     };
     net.slot_ref(replacement);
     if replacement != cn
-        || net.slots[cn as usize].gen == old_gen
+        || net.slots[cn as usize].number == old_number
         || net.slots[cn as usize].weft.is_some()
         || net.retired[0].handle != old_handle
         || net.retired[0].lo != on_lo
@@ -4364,8 +4374,8 @@ fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static 
     }
 }
 
-/// Parse a non-empty all-ASCII-decimal name into a connection number, bounded
-/// to the slot range. None on any non-digit, empty, or out-of-range name.
+/// Parse a non-empty all-ASCII-decimal name into a connection number. None on any
+/// non-digit, empty, or out-of-range name.
 fn parse_dec(name: &[u8]) -> Option<u32> {
     if name.is_empty() || name.len() > 8 {
         return None;
@@ -4377,11 +4387,7 @@ fn parse_dec(name: &[u8]) -> Option<u32> {
         }
         v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
     }
-    if (v as usize) < MAX_SLOTS {
-        Some(v)
-    } else {
-        None
-    }
+    (u64::from(v) <= N_MASK).then_some(v)
 }
 
 /// Extract (octets, port) from a smoltcp IPv4 endpoint. A non-v4 address ->
@@ -5581,7 +5587,7 @@ impl Conn {
         p9::Qid {
             kind,
             version: 0,
-            path,
+            path: net.seen(path),
         }
     }
 
@@ -6051,7 +6057,7 @@ impl Conn {
             let q = p9::Qid {
                 kind: if is_dir { p9::P9_QTDIR } else { p9::P9_QTFILE },
                 version: 0,
-                path: child,
+                path: net.seen(child),
             };
             let dtype = if is_dir { p9::DT_DIR } else { p9::DT_REG };
             if let Ok(used) = p9::pack_dirent(&mut scratch, 0, &q, ord, dtype, name) {

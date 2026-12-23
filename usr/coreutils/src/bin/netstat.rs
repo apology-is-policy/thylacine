@@ -87,7 +87,7 @@ fn run(args: Args) -> i64 {
 
     // The live connection table, as a boxed card. The header is a DIM row; each
     // connection is a colored row. An empty table is a card with just the header.
-    let header = format!("{:<5} {:<5} {:<21} {:<21} {}", "proto", "conn", "local", "remote", "status");
+    let header = format!("{:<5} {:<8} {:<21} {:<21} {}", "proto", "conn", "local", "remote", "status");
     let mut rows: Vec<ui::Row> = Vec::new();
     rows.push(ui::Row::new(header.clone(), format!("{}{}{}", dim, header, rst)));
     let mut nconn = 0u32;
@@ -120,7 +120,7 @@ fn cat(out: &mut impl Write, path: &str) -> i64 {
 
 /// Enumerate the live /net/<proto>/N connection dirs and append one colored card
 /// row each. `clone`/`stats` are non-numeric and filtered out; only live numbered
-/// slots (netd resolves a numeric name only while its slot is live) are listed.
+/// connections (netd resolves a number only while its connection is there) are listed.
 fn collect(proto: &str, on: bool, rows: &mut Vec<ui::Row>, nconn: &mut u32) {
     let dir = format!("/net/{}", proto);
     let rd = match fs::read_dir(&dir) {
@@ -151,11 +151,11 @@ fn collect(proto: &str, on: bool, rows: &mut Vec<ui::Row>, nconn: &mut u32) {
         let remote = field(proto, n, "remote");
         let status = field(proto, n, "status");
         let (ld, rd_, sd) = (dash(&local), dash(&remote), dash(&status));
-        let plain = format!("{:<5} {:<5} {:<21} {:<21} {}", proto, n, ld, rd_, sd);
+        let plain = format!("{:<5} {:<8} {:<21} {:<21} {}", proto, n, ld, rd_, sd);
         // Color each cell AFTER padding the plain value, so the SGR spans stay
         // zero-width and the columns align (the boxd compute-on-plain rule).
         let colored = format!(
-            "{}{:<5}{} {}{:<5}{} {}{:<21}{} {}{:<21}{} {}{}{}",
+            "{}{:<5}{} {}{:<8}{} {}{:<21}{} {}{:<21}{} {}{}{}",
             slate, proto, rst, gold, n, rst, gold, ld, rst, gold, rd_, rst, grn, sd, rst
         );
         rows.push(ui::Row::new(plain, colored));

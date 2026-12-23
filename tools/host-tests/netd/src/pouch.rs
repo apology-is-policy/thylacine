@@ -132,6 +132,8 @@ extern "C-unwind" {
     fn ty_select(n: i32, r: *mut u64, w: *mut u64, e: *mut u64, tv: *mut [i64; 2]) -> i32;
     fn ty_ioctl(fd: i32, req: i32, ...) -> i32;
     fn ty_fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn ty_pthread_setcancelstate(new: i32, old: *mut i32) -> i32;
+    fn ty_try(f: *const (), a: *const i64, r: *mut i64) -> i32;
     fn ty_ask(ip: *const u8, q: *const u8, ql: i32, a: *mut u8, room: i32) -> i32;
 }
 
@@ -148,6 +150,17 @@ macro_rules! c {
     ($e:expr) => {
         got(unsafe { $e } as i64)
     };
+}
+
+/// A call that the thread may be cancelled in: `None` if it was.
+macro_rules! may {
+    ($f:ident($($a:expr),*)) => {{
+        let mut a = vec![$($a as i64),*];
+        a.resize(6, 0);
+        let mut r = 0i64;
+        let ended = unsafe { ty_try($f as *const (), a.as_ptr(), &mut r) };
+        (ended == 0).then(|| got(r as i32 as i64))
+    }};
 }
 
 fn addr(ip: [u8; 4], port: u16) -> [u8; 16] {
@@ -527,6 +540,11 @@ fn two_that_wait_for_calls() {
     assert_eq!(from, want);
 }
 
+/// The next conversation gets the number of the last one again, as after 2^24 of them.
+fn again(p: &Proc) {
+    p.lock().0.us.net.last_number -= 1;
+}
+
 /// Another thread closes the socket while a call is on its way to the conversation by name,
 /// and a stranger gets the number.
 #[test]
@@ -544,7 +562,7 @@ fn a_number_that_changed_hands() {
         }),
     ];
     for (file, call) in calls {
-        for again in [None, Some(false), Some(true)] {
+        for reused in [None, Some(false), Some(true)] {
             let s = socket(STREAM);
             let stranger = Arc::new(Mutex::new(None));
             let his = stranger.clone();
@@ -552,18 +570,19 @@ fn a_number_that_changed_hands() {
                 file,
                 Box::new(move |p| {
                     close(s);
-                    if again.is_some() {
+                    if reused.is_some() {
+                        again(p);
                         *his.lock().unwrap() = Some(p.lock().0.us.socket("tcp").unwrap());
                     }
                     // The same descriptor may be another socket by now.
-                    if again == Some(true) {
+                    if reused == Some(true) {
                         assert_eq!(socket(STREAM), s);
                     }
                 }),
             ));
-            assert_eq!(call(s), Err(EBADF), "{file} {again:?}");
+            assert_eq!(call(s), Err(EBADF), "{file} {reused:?}");
             assert!(p.lock().0.before.is_none());
-            if again == Some(true) {
+            if reused == Some(true) {
                 close(s);
             }
             assert_eq!(p.lock().0.open_fds(), 1);
@@ -576,17 +595,23 @@ fn a_number_that_changed_hands() {
             }
         }
     }
-    // The same with a call: it is the stranger's, and nobody here may have it.
-    for stranger in [false, true] {
+    // The same with a call: it is the stranger's, and nobody here may have it. It is lost
+    // only where the numbers have gone round.
+    for reused in [None, Some(false), Some(true)] {
         let (l, _) = listener();
         port.set(port.get() + 1);
         let at = port.get();
+        let his = Arc::new(Mutex::new(None));
+        let set = his.clone();
         p.lock().0.before = Some((
             "/accept",
             Box::new(move |p| {
                 close(l);
+                if reused == Some(true) {
+                    again(p);
+                }
                 let us = &mut p.lock().0.us;
-                if stranger {
+                if reused.is_some() {
                     let (n, _) = us.socket("tcp").unwrap();
                     us.verb("tcp", n, &format!("announce 127.0.0.1!{at}"))
                         .unwrap();
@@ -594,13 +619,26 @@ fn a_number_that_changed_hands() {
                     us.verb("tcp", m, &format!("connect 127.0.0.1!{at}"))
                         .unwrap();
                     (0..20).for_each(|_| us.turn());
+                    *set.lock().unwrap() = Some(n);
                 }
             }),
         ));
-        assert_eq!(accept(l), Err(EBADF), "{stranger}");
+        assert_eq!(accept(l), Err(EBADF), "{reused:?}");
         assert_eq!(p.lock().0.open_fds(), 1);
+        if let Some(n) = his.lock().unwrap().take() {
+            let call = p.lock().0.us.open(&format!("tcp/{n}/accept"));
+            assert_eq!(call.is_ok(), reused == Some(false));
+        }
     }
     close(odd);
+}
+
+/// A dial on a descriptor that does not wait, which is not over when connect(2) returns:
+/// the other machine stands still until then.
+fn dial(p: &Proc, s: i32) {
+    p.lock().0.still = true;
+    assert_eq!(connect(s, THERE, 80), Err(EINPROGRESS));
+    p.lock().0.still = false;
 }
 
 #[test]
@@ -610,8 +648,6 @@ fn a_dial_that_does_not_wait() {
     bind(l, [0; 4], 90).unwrap();
     c!(ty_listen(l, 5)).unwrap();
     assert_eq!(accept(l), Err(EAGAIN));
-    // Nor is the server asked to wait, only to say no.
-    assert!(!p.lock().0.calls.contains(&"read"));
     let s = socket(STREAM | NONBLOCK);
     p.lock().0.still = true;
     assert_eq!(connect(s, THERE, 80), Err(EINPROGRESS));
@@ -634,7 +670,7 @@ fn a_dial_that_does_not_wait() {
         let (n, _) = t.socket("tcp").unwrap();
         t.verb("tcp", n, "announce *!80").unwrap();
     }
-    assert_eq!(connect(s, THERE, 80), Err(EINPROGRESS));
+    dial(&p, s);
     assert_eq!(poll(s, POLLOUT, 5000), POLLOUT);
     assert_eq!(option(s, SOL_SOCKET, SO_ERROR), Ok(0));
     assert_eq!(peer(s), Ok((THERE, 80)));
@@ -674,7 +710,7 @@ fn a_failure_is_told_once() {
     let s = socket(STREAM | NONBLOCK);
     let (null, mut n) = (std::ptr::null_mut(), 4);
     for how in 0..3 {
-        assert_eq!(connect(s, THERE, 80), Err(EINPROGRESS));
+        dial(&p, s);
         assert_eq!(poll(s, POLLOUT, 5000), POLLOUT | POLLERR | POLLHUP);
         // By SO_ERROR, unless there is nowhere to put it; or by the next connect, which
         // dials nothing then.
@@ -688,6 +724,25 @@ fn a_failure_is_told_once() {
             assert_eq!(connect(s, THERE, 80), Err(ECONNREFUSED));
         }
         assert_eq!(poll(s, POLLOUT, 0), POLLOUT | POLLHUP);
+    }
+    // That it went well is told once too: by SO_ERROR, or by the next connect, whoever
+    // waited in between. The one after that finds the socket connected.
+    {
+        let k = &mut p.lock().0;
+        let t = k.them.as_mut().unwrap();
+        let (n, _) = t.socket("tcp").unwrap();
+        t.verb("tcp", n, "announce *!80").unwrap();
+    }
+    for by_option in [true, false] {
+        let s = socket(STREAM | NONBLOCK);
+        dial(&p, s);
+        assert_eq!(poll(s, POLLOUT, 5000), POLLOUT);
+        if by_option {
+            assert_eq!(option(s, SOL_SOCKET, SO_ERROR), Ok(0));
+        } else {
+            assert_eq!(connect(s, THERE, 80), Ok(0));
+        }
+        assert_eq!(connect(s, THERE, 80), Err(EISCONN));
     }
     // One that is ended from here has no error of its own.
     p.lock().0.still = true;
@@ -733,6 +788,70 @@ fn a_dial_that_waits() {
     p.lock().0.still = false;
     assert_eq!(t.join().unwrap(), (Err(EINTR), Ok(0), Err(EISCONN)));
     assert_eq!(p.lock().0.open_fds(), 1);
+    // It may also have ended between the two.
+    let s = socket(STREAM);
+    p.lock().0.still = true;
+    let (q, t) = p.thread(move || connect(s, THERE, 80));
+    std::thread::sleep(Wait::from_millis(20));
+    q.note.store(true, Ordering::SeqCst);
+    assert_eq!(t.join().unwrap(), Err(EINTR));
+    p.lock().0.still = false;
+    assert_eq!(poll(s, POLLOUT, 5000), POLLOUT);
+    assert_eq!(connect(s, THERE, 80), Ok(0));
+    assert_eq!(connect(s, THERE, 80), Err(EISCONN));
+}
+
+/// What went wrong is told as it is, and a number is given back only while it is ours.
+#[test]
+fn a_look_that_fails() {
+    let p = one();
+    // The server dies while a command is on its way: at the look at the new file, and at
+    // the second look at the socket.
+    for looks in [1, 2] {
+        let s = socket(STREAM);
+        p.lock().0.before = Some(("/ctl", Box::new(move |p| dies_after(p, looks))));
+        assert_eq!(bind(s, HERE, 99), Err(5), "{looks}");
+        assert_eq!(p.lock().0.open_fds(), 1);
+        p.lock().0.dead = false;
+        close(s);
+    }
+    // Another thread closes a new number before the call that made it is done with it. By
+    // now it may be anybody's.
+    let (l, port) = listener();
+    connect(socket(STREAM), HERE, port).unwrap();
+    let null = std::ptr::null_mut;
+    let calls: [(&'static str, &dyn Fn() -> Result<usize, i32>); 3] = [
+        ("nonblock", &|| c!(ty_socket(2, STREAM | NONBLOCK, 0))),
+        ("nonblock", &|| {
+            c!(ty_accept4(l, null(), std::ptr::null_mut(), NONBLOCK))
+        }),
+        ("/ctl", &|| c!(ty_listen(l, 5))),
+    ];
+    for (at, call) in calls {
+        p.lock().0.calls.clear();
+        p.lock().0.before = Some((
+            at,
+            Box::new(move |p| {
+                if at == "/ctl" {
+                    p.lock().0.before = Some(("stat", Box::new(|_| close(2))));
+                } else {
+                    close(2);
+                }
+            }),
+        ));
+        assert_eq!(call(), Err(EBADF), "{at}");
+        let calls = std::mem::take(&mut p.lock().0.calls);
+        assert_eq!(calls.iter().filter(|c| **c == "close").count(), 1);
+        assert_eq!(p.lock().0.open_fds(), 2);
+    }
+}
+
+fn dies_after(p: &Proc, looks: i32) {
+    let next: Box<dyn FnOnce(&Proc)> = match looks {
+        1 => Box::new(|p| p.lock().0.dead = true),
+        _ => Box::new(move |p| dies_after(p, looks - 1)),
+    };
+    p.lock().0.before = Some(("stat", next));
 }
 
 #[test]
@@ -753,6 +872,139 @@ fn a_wait_for_a_call_is_interrupted() {
     assert_eq!(send(a, b"x", 0), Ok(1));
     assert_eq!(recv(s, 9, 0), Ok(b"x".to_vec()));
     assert_eq!(p.lock().0.open_fds(), 3);
+}
+
+/// What `f` answers in a thread that was cancelled before.
+fn doomed<T: Send + 'static>(p: &Proc, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (_, t) = p.thread(move || {
+        here().cancel();
+        f()
+    });
+    t.join().unwrap()
+}
+
+/// What `f` answers in a thread that is cancelled while it waits.
+fn ended<T: Send + 'static>(p: &Proc, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (q, t) = p.thread(f);
+    std::thread::sleep(Wait::from_millis(20));
+    assert!(!t.is_finished());
+    q.cancel();
+    t.join().unwrap()
+}
+
+#[test]
+fn a_thread_is_cancelled() {
+    let p = pair();
+    let (l, port) = listener();
+    let to = addr(HERE, port);
+    // Where it waits: nothing stays open, and a dial goes on.
+    assert_eq!(ended(&p, move || may!(ty_accept(l, 0, 0))), None);
+    assert_eq!(p.lock().0.open_fds(), 1);
+    {
+        let k = &mut p.lock().0;
+        let t = k.them.as_mut().unwrap();
+        let (n, _) = t.socket("tcp").unwrap();
+        t.verb("tcp", n, "announce *!80").unwrap();
+        k.still = true;
+    }
+    let s = socket(STREAM);
+    let far = addr(THERE, 80);
+    let r = ended(&p, move || may!(ty_connect(s, far.as_ptr(), 16)));
+    assert_eq!((r, p.lock().0.open_fds()), (None, 2));
+    assert_eq!(c!(ty_ioctl(s, FIONBIO, &mut 1i32 as *mut i32)), Ok(0));
+    assert_eq!(connect(s, THERE, 80), Err(EALREADY));
+    p.lock().0.still = false;
+    // Before what would not have waited: the call, the peer and the bytes are left alone.
+    let (a, u) = (socket(STREAM), socket(DGRAM));
+    for fd in [a, u] {
+        let r = doomed(&p, move || may!(ty_connect(fd, to.as_ptr(), 16)));
+        assert_eq!((r, peer(fd)), (None, Err(ENOTCONN)));
+    }
+    assert_eq!(poll(l, POLLIN, 0), 0);
+    connect(a, HERE, port).unwrap();
+    assert_eq!(poll(l, POLLIN, 5000), POLLIN);
+    assert_eq!(doomed(&p, move || may!(ty_accept(l, 0, 0))), None);
+    let b = accept(l).unwrap();
+    assert_eq!(send(a, b"abc", 0), Ok(3));
+    assert_eq!(poll(b, POLLIN, 5000), POLLIN);
+    let r = doomed(&p, move || {
+        let mut m = [0u8; 9];
+        (may!(ty_recv(b, m.as_mut_ptr(), 9, 0)), m)
+    });
+    assert_eq!(r, (None, [0; 9]));
+    assert_eq!(
+        doomed(&p, move || may!(ty_send(b, b"x".as_ptr(), 1, 0))),
+        None
+    );
+    assert_eq!(waiting(b), Ok(3));
+    // With some bytes in its hand it tells them first, and ends at its next call.
+    let r = ended(&p, move || {
+        let mut m = [0u8; 9];
+        let first = may!(ty_recv(b, m.as_mut_ptr(), 9, WAITALL));
+        (first, m, may!(ty_recv(b, m.as_mut_ptr(), 9, WAITALL)))
+    });
+    assert_eq!(r, (Some(Ok(3)), *b"abc\0\0\0\0\0\0", None));
+    let sent = move || {
+        let mut long = pattern(100_000);
+        let (x, y) = long.split_at_mut(10);
+        let mut v = [iov(x), iov(y)];
+        let m = msg(&mut v);
+        // It is cancelled while the first of two steps is under way.
+        let now: Box<dyn FnOnce(&Proc)> = Box::new(|p| p.cancelled.store(true, Ordering::SeqCst));
+        here().lock().0.before = Some(("write", now));
+        let first = may!(ty_sendmsg(a, &m as *const Msg, 0));
+        (first, may!(ty_send(a, b"x".as_ptr(), 1, 0)))
+    };
+    assert_eq!(p.thread(sent).1.join().unwrap(), (Some(Ok(4096)), None));
+    assert_eq!(recv(b, 4096, WAITALL).unwrap(), &pattern(100_000)[..4096]);
+    p.turns(5);
+    assert_eq!((waiting(a), waiting(b)), (Ok(0), Ok(0)));
+    // A thread that cannot be cancelled now goes on, and stays so.
+    assert_eq!(send(a, b"abc", 0), Ok(3));
+    let (q, t) = p.thread(move || {
+        let (mut m, mut was) = ([0u8; 9], 9);
+        assert_eq!(c!(ty_pthread_setcancelstate(1, &mut was)), Ok(0));
+        let first = may!(ty_recv(b, m.as_mut_ptr(), 9, WAITALL));
+        assert_eq!((c!(ty_pthread_setcancelstate(0, &mut was)), was), (Ok(0), 1));
+        (first, m, may!(ty_accept(l, 0, 0)))
+    });
+    std::thread::sleep(Wait::from_millis(20));
+    q.cancelled.store(true, Ordering::SeqCst);
+    assert_eq!(send(a, b"defghi", 0), Ok(6));
+    assert_eq!(t.join().unwrap(), (Some(Ok(9)), *b"abcdefghi", None));
+    // The stage of a long datagram goes with the thread.
+    let r = ended(&p, move || {
+        let (mut m, mut from, mut n) = (vec![0u8; 9000], [0u8; 16], 16u32);
+        let n = &mut n as *mut u32;
+        may!(ty_recvfrom(u, m.as_mut_ptr(), 9000, 0, from.as_mut_ptr(), n))
+    });
+    assert_eq!((r, p.lock().0.mapped), (None, 0));
+    // Of many it tells those that came.
+    bind(u, HERE, 0).unwrap();
+    let (w, to) = (socket(DGRAM), me(u).unwrap());
+    connect(w, to.0, to.1).unwrap();
+    assert_eq!(send(w, b"me", 0), Ok(2));
+    let r = ended(&p, move || {
+        let mut b2 = [[0u8; 4]; 2];
+        let mut v = b2.each_mut().map(|m| iov(m));
+        let mut many = v.each_mut().map(|i| Many {
+            msg: msg(std::slice::from_mut(i)),
+            len: 99,
+        });
+        let first = may!(ty_recvmmsg(u, many.as_mut_ptr(), 2, 0, 0));
+        let again = may!(ty_recvmmsg(u, many.as_mut_ptr(), 2, 0, 0));
+        (first, many.map(|m| m.len), again)
+    });
+    assert_eq!(r, (Some(Ok(1)), [2, 99], None));
+    // Nothing to do is no failure, and nothing done is one.
+    let null = std::ptr::null_mut;
+    assert_eq!(c!(ty_recvmmsg(u, null(), 0, 0, null())), Ok(0));
+    let mut one = Many {
+        msg: msg(&mut []),
+        len: 99,
+    };
+    let r = c!(ty_recvmmsg(u, &mut one, 1, DONTWAIT as u32, null()));
+    assert_eq!(r, Err(EAGAIN));
 }
 
 #[test]
@@ -873,6 +1125,26 @@ fn an_error_after_some_bytes_is_told_next() {
     let (x, y, z) = t.join().unwrap();
     assert!((1..500_000).contains(&x.unwrap()));
     assert_eq!((y, z), (Err(ECONNRESET), Ok(vec![])));
+    // The same if it comes between two steps.
+    let (a, b) = connection();
+    PORT.with(|v| v.set(me(a).unwrap().1));
+    let _ = b;
+    let mut long = pattern(500_000);
+    let (x, y) = long.split_at_mut(10);
+    let mut v = [iov(x), iov(y)];
+    let second: Box<dyn FnOnce(&Proc)> = Box::new(move |p| {
+        reset(p, a);
+        p.turns(5);
+    });
+    p.lock().0.before = Some((
+        "write",
+        Box::new(|p| p.lock().0.before = Some(("write", second))),
+    ));
+    assert_eq!(c!(ty_sendmsg(a, &msg(&mut v), 0)), Ok(4096));
+    assert_eq!(
+        (recv(a, 9, 0), recv(a, 9, 0)),
+        (Err(ECONNRESET), Ok(vec![]))
+    );
     // One of several steps that moves nothing is told it, and takes it.
     for out in [true, false] {
         let (a, _b) = connection();
@@ -892,7 +1164,7 @@ fn an_error_after_some_bytes_is_told_next() {
 fn a_note_cuts_a_long_send() {
     let p = one();
     let (a, b) = connection();
-    // It stops in the middle of what the kernel takes at once, 128 KiB.
+    // It stops in the middle of the kernel's one write.
     assert_eq!(send(a, &pattern(50_000), 0), Ok(50_000));
     let (q, t) = p.thread(move || send(a, &pattern(500_000), 0));
     std::thread::sleep(Wait::from_millis(100));
@@ -1133,6 +1405,31 @@ fn a_file_is_no_socket() {
         assert_eq!(send(fd, b"x", OOB), Err(e));
         assert_eq!(recv(fd, 9, OOB), Err(e));
     }
+    // So with what the C library refuses by itself; a socket is told that.
+    let u = socket(DGRAM);
+    let v6 = [10u8, 0, 0, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (fd, own) in [(55, Some(EBADF)), (f, Some(ENOTSOCK)), (u, None)] {
+        let is = |e| Err(own.unwrap_or(e));
+        let (mut m, mut odd) = ([0u8; 1], [0u8; 32]);
+        odd[0] = 28;
+        let (many, all) = (usize::MAX, m.as_mut_ptr());
+        assert_eq!(c!(ty_send(fd, all, many, 0)), is(EINVAL));
+        assert_eq!(c!(ty_recv(fd, all, many, 0)), is(EINVAL));
+        let r = c!(ty_sendto(fd, all, 1, 0, v6.as_ptr(), 16));
+        assert_eq!(r, is(EAFNOSUPPORT));
+        assert_eq!(c!(ty_sendmsg(fd, std::ptr::null(), 0)), is(EFAULT));
+        assert_eq!(c!(ty_recvmsg(fd, std::ptr::null_mut(), 0)), is(EFAULT));
+        let mut v = [iov(&mut m)];
+        let mut h = msg(&mut v);
+        (h.name, h.namelen) = (v6.as_ptr() as *mut u8, 16);
+        assert_eq!(c!(ty_sendmsg(fd, &h, 0)), is(EAFNOSUPPORT));
+        (h.namelen, h.control, h.controllen) = (0, odd.as_mut_ptr(), 32);
+        assert_eq!(c!(ty_sendmsg(fd, &h, 0)), is(EINVAL));
+        h.iovlen = 1025;
+        assert_eq!(c!(ty_sendmsg(fd, &h, 0)), is(EMSGSIZE));
+        assert_eq!(c!(ty_recvmsg(fd, &mut h, 0)), is(EMSGSIZE));
+    }
+    assert_eq!(p.lock().0.open_fds(), 2);
 }
 
 #[test]
@@ -1256,6 +1553,7 @@ fn what_a_socket_says_of_itself() {
     assert_eq!(option(echo, SOL_SOCKET, SO_TYPE), Err(EOPNOTSUPP));
     assert_eq!(recv(echo, 9, WAITALL | PEEK), Err(EOPNOTSUPP));
     assert_eq!(send(echo, &[0; 40000], 0), Err(EMSGSIZE));
+    assert_eq!(c!(ty_sendmsg(echo, std::ptr::null(), 0)), Err(EFAULT));
     assert_eq!(p.lock().0.open_fds(), 4);
 }
 
