@@ -2784,6 +2784,9 @@ static int sd_build_read(struct p9_session *s, u8 *out, size_t cap, void *ctx) {
     return p9_session_send_read(s, out, cap, *(const u32 *)ctx, 0, g_sd_count);
 }
 
+// The server ended: what it counted is there to read.
+static bool sd_done(void) { return __atomic_load_n(&g_sd_done, __ATOMIC_ACQUIRE); }
+
 // `n` bytes of c2s, or false at its EOF.
 static bool sd_take(struct SrvConn *cn, u8 *buf, u32 n) {
     for (u32 got = 0; got < n;) {
@@ -2820,7 +2823,7 @@ static void sd_server(void) {
         if (srvconn_server_send_blocking(cn, g_sd_frame, (long)len) != (long)len) break;
         g_sd_sent++;
     }
-    g_sd_done = true;
+    __atomic_store_n(&g_sd_done, true, __ATOMIC_RELEASE);
     test_kthread_park_terminal(&g_sd_exited);
 }
 
@@ -2851,9 +2854,9 @@ static bool sd_setup(struct sd_rig *r) {
     return SD_READS * g_sd_count > r->cn->s2c.cap + 2u * ms;
 }
 
-static bool sd_submit(struct sd_rig *r) {
+static bool sd_submit(struct sd_rig *r, u32 reads) {
     u32 fid = dev9p_priv_of(r->root)->fid;
-    for (; r->submitted < SD_READS; r->submitted++) {
+    for (; r->submitted < reads; r->submitted++) {
         struct sd_async *a = &g_sd_async[r->submitted];
         a->rpc.on_complete = sd_complete;
         if (p9_client_submit_async(r->client, &a->rpc, sd_build_read, &fid) != 0) return false;
@@ -2903,8 +2906,8 @@ static bool sd_teardown(struct sd_rig *r) {
 // enters again.
 void test_9p_srvconn_transport_unread_answers_free_the_server(void) {
     struct sd_rig r;
-    bool premise = sd_setup(&r) && sd_submit(&r) && sd_serve(&r, SD_READS);
-    if (premise) TEST_YIELD_UNTIL_SOFT(g_sd_done);
+    bool premise = sd_setup(&r) && sd_submit(&r, SD_READS) && sd_serve(&r, SD_READS);
+    if (premise) TEST_YIELD_UNTIL_SOFT(sd_done());
     u32  sent = g_sd_sent, landed = 0;
     for (u32 i = 0; i < SD_READS; i++) landed += g_sd_async[i].done ? 1u : 0u;
     bool gone = sd_teardown(&r);
@@ -2918,12 +2921,12 @@ void test_9p_srvconn_transport_unread_answers_free_the_server(void) {
 // The answers of threads that were killed inside their calls.
 void test_9p_srvconn_transport_orphaned_answers_free_the_server(void) {
     struct sd_rig r;
-    bool premise = sd_setup(&r) && sd_submit(&r);
+    bool premise = sd_setup(&r) && sd_submit(&r, SD_READS);
     if (premise) {
         sd_abandon(&r);
         premise = sd_serve(&r, 2u * SD_READS);
     }
-    if (premise) TEST_YIELD_UNTIL_SOFT(g_sd_done);
+    if (premise) TEST_YIELD_UNTIL_SOFT(sd_done());
     u32  sent = g_sd_sent;
     bool gone = sd_teardown(&r);
     TEST_ASSERT(premise, "premise: a session with more orphans in flight than its ring holds");
@@ -2932,42 +2935,130 @@ void test_9p_srvconn_transport_orphaned_answers_free_the_server(void) {
     TEST_ASSERT(!srvconn_any_starved(), "no mark is left behind");
 }
 
-// The pump thread holds a reference on a session it reads for. A server whose
-// wait ends with nothing more to say sends no byte to wake that thread: the
-// end of the mark must, or the session outlives its last user.
-void test_9p_srvconn_transport_starved_mark_keeps_no_session(void) {
+// The pump thread holds a reference on a session it reads for. Here the answer
+// that waits for room is the last: the thread reads it with all the others, and
+// after it no byte comes that would wake a thread parked over the empty ring. It
+// must let the session go by itself, or the session outlives its last user.
+void test_9p_srvconn_transport_emptied_session_is_let_go(void) {
     struct sd_rig r;
-    bool premise = sd_setup(&r), held = false, went = false;
+    bool premise = sd_setup(&r), done = false, empty = false, went = false;
+    u32 marks = srvconn_marks_for_test();
     if (premise) {
-        srvconn_mark_starved_for_test(r.cn, true);
-        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&r.client->poll_listed, __ATOMIC_ACQUIRE) &&
-                              dev9p_poll_parked_for_test());
-        held = __atomic_load_n(&r.client->poll_listed, __ATOMIC_ACQUIRE);
-        srvconn_mark_starved_for_test(r.cn, false);
+        u32 n = r.cn->s2c.cap / (P9_HDR_LEN + 4u + g_sd_count) + 1u;
+        premise = n <= SD_READS && sd_submit(&r, n) && sd_serve(&r, n);
+    }
+    if (premise) {
+        TEST_YIELD_UNTIL_SOFT(sd_done() && r.cn->s2c.count == 0);
+        done  = sd_done();
+        empty = r.cn->s2c.count == 0;
+        marks = srvconn_marks_for_test() - marks;
+        TEST_YIELD_UNTIL_SOFT(dev9p_poll_parked_for_test());
         sd_close(&r);
         TEST_YIELD_UNTIL_SOFT(!srvconn_is_live(r.cn));
         went = !srvconn_is_live(r.cn);
     }
     bool gone = sd_teardown(&r);
-    TEST_ASSERT(premise, "premise: an attached session");
-    TEST_ASSERT(held, "premise: the pump thread sleeps holding the marked session");
+    TEST_ASSERT(premise, "premise: a session with one answer more than its ring holds");
+    TEST_ASSERT(done, "the server delivered them all");
+    TEST_EXPECT_EQ((u64)marks, 1ull, "it asked once");
+    TEST_ASSERT(empty, "the ring was read to its end");
     TEST_ASSERT(went, "the session was torn down at its last close");
     TEST_ASSERT(gone, "the rig went");
 }
 
+// What one wait of the grace buys: the whole ring, not one answer. The answers
+// are small and late ones, to a read that was given up, whose flush is never
+// answered; the client takes any number of them. With a grace for each, one ring
+// that is never entered would hold the server up for seconds at a time.
+#define SD_LATE  12000u          // Rreads of no bytes, 11 each: twice what s2c holds
+
+static void sd_late_server(void) {
+    struct SrvConn *cn = g_sd_cn;
+    u8 rq[256], late[P9_HDR_LEN + 4u] = { P9_HDR_LEN + 4u, 0, 0, 0, P9_RREAD };
+    for (;;) {                   // the read's tag
+        if (!sd_take(cn, rq, P9_HDR_LEN)) break;
+        u32 size = (u32)rq[0] | ((u32)rq[1] << 8);
+        if (size < P9_HDR_LEN || size > sizeof(rq) ||
+            !sd_take(cn, rq + P9_HDR_LEN, size - P9_HDR_LEN)) break;
+        if (rq[4] != P9_TREAD) continue;
+        late[5] = rq[5];
+        late[6] = rq[6];
+        while (g_sd_sent < g_sd_want &&
+               srvconn_server_send_blocking(cn, late, (long)sizeof(late)) == (long)sizeof(late))
+            g_sd_sent++;
+        break;
+    }
+    __atomic_store_n(&g_sd_done, true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_sd_exited);
+}
+
+void test_9p_srvconn_transport_one_mark_buys_a_ring(void) {
+    struct sd_rig r;
+    bool premise = sd_setup(&r) && sd_submit(&r, 1u);
+    u32 marks = srvconn_marks_for_test(), most = 0;
+    if (premise) {
+        sd_abandon(&r);
+        most      = SD_LATE * (P9_HDR_LEN + 4u) / r.cn->s2c.cap + 1u;
+        g_sd_want = SD_LATE;
+        r.server  = test_kthread_create(sd_late_server);
+        premise   = r.server != NULL;
+        if (r.server) ready(r.server);
+    }
+    if (premise) TEST_YIELD_UNTIL_SOFT(sd_done());
+    marks = srvconn_marks_for_test() - marks;
+    u32  sent = g_sd_sent;
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session with a read that was given up");
+    TEST_EXPECT_EQ((u64)sent, (u64)SD_LATE, "the server delivered every late answer");
+    TEST_ASSERT(marks >= 1u, "premise: the ring was full");
+    TEST_ASSERT(marks <= most, "it asked once for each ring of them");
+    TEST_ASSERT(gone, "the server thread exited");
+}
+
+// Somebody holds the reader's role when the server asks, and leaves over a full
+// ring: the pump thread waits for the role, not only for bytes.
+void test_9p_srvconn_transport_starved_server_waits_out_a_held_role(void) {
+    struct sd_rig r;
+    bool premise = sd_setup(&r) && sd_submit(&r, SD_READS), hooked = false, held = false;
+    if (premise) {
+        spin_lock(&r.client->lock);
+        r.client->reader_active = true;
+        spin_unlock(&r.client->lock);
+        premise = sd_serve(&r, SD_READS);
+        TEST_YIELD_UNTIL_SOFT(srvconn_server_starved(r.cn) && dev9p_poll_parked_for_test() &&
+                              __atomic_load_n(&r.client->poll_hook.place, __ATOMIC_ACQUIRE) ==
+                                  P9_HOOK_ROLE);
+        hooked = r.client->poll_hook.place == P9_HOOK_ROLE;
+        held   = !sd_done();
+        spin_lock(&r.client->lock);
+        r.client->reader_active = false;
+        spin_unlock(&r.client->lock);
+        p9_client_handoff_reader(r.client);
+        TEST_YIELD_UNTIL_SOFT(sd_done());
+    }
+    u32  sent = g_sd_sent;
+    bool gone = sd_teardown(&r);
+    TEST_ASSERT(premise, "premise: a session with more answers in flight than its ring holds");
+    TEST_ASSERT(hooked, "premise: the pump thread sleeps on the held role");
+    TEST_ASSERT(held, "premise: the server waits meanwhile");
+    TEST_EXPECT_EQ((u64)sent, (u64)SD_READS, "the server delivered every answer");
+    TEST_ASSERT(gone, "the server thread exited");
+}
+
 // Its last file closes while the server is held up: whoever drops the last
-// reference, the server's wait ends and the connection goes.
+// reference, the server's wait ends and the connection goes. (The close alone
+// frees the server; this is about the references, not about who reads.)
 void test_9p_srvconn_transport_starved_session_may_go(void) {
     bool premise = true, ended = true, went = true, gone = true;
     for (u32 round = 0; round < SD_ROUNDS && premise && ended && went && gone; round++) {
         struct sd_rig r;
-        premise = sd_setup(&r) && sd_submit(&r) && sd_serve(&r, 2u * SD_READS);
+        premise = sd_setup(&r) && sd_submit(&r, SD_READS) && sd_serve(&r, 2u * SD_READS);
         if (premise) {
             // The close meets the server at another answer each time.
-            TEST_YIELD_UNTIL_SOFT(g_sd_sent >= round || g_sd_done);
+            TEST_YIELD_UNTIL_SOFT(g_sd_sent >= round || sd_done());
             sd_close(&r);
-            TEST_YIELD_UNTIL_SOFT(g_sd_done && !srvconn_is_live(r.cn));
-            ended = g_sd_done;
+            TEST_YIELD_UNTIL_SOFT(sd_done() && !srvconn_is_live(r.cn));
+            ended = sd_done();
             went  = !srvconn_is_live(r.cn);
         }
         gone = sd_teardown(&r);

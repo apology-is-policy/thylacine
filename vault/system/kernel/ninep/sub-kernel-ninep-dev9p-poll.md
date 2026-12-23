@@ -152,8 +152,12 @@ the poller looks, so the woken poller samples again.
   moved since the cycle sampled it (before Phase 1), or a hook flagged.
   Every change to the reads out kicks -- a generation bump, then a wake --
   at an arm sent or answered, a snapshot sent or released, an arm
-  cancelled at close, and a server's starved mark put up or taken down
-  (`dev9p_poll_kick` is the bell given to `srvconn_set_starved_bell`). The kthread holds a ref and a hook on every listed
+  cancelled at close, and a server's starved mark put up
+  (`dev9p_poll_kick` is the bell given to `srvconn_set_starved_bell`). Its
+  fall kicks nobody: a client listed for its server alone
+  (`poll_for_server`) whose mark no longer stands once the hook is in place
+  ends the pass instead of the park. Checked before the hook, a caller could
+  empty the ring and leave in between, and the thread would keep the session. The kthread holds a ref and a hook on every listed
   client across the park, so a read that leaves must end it, or both
   outlive the reads that named the client. With a non-terminal arm linked
   the park is bounded by the 20 ms collector sweep (`DEV9P_POLL_GC_NS`): a

@@ -492,6 +492,7 @@ static void dev9p_poll_collect_one(struct p9_client *client, struct p9_attached 
                                    struct p9_client **head) {
     if (client->poll_listed) return;
     client->poll_listed = true;
+    client->poll_for_server = false;
     client->poll_pin    = owner;
     if (owner) p9_attached_ref(owner);
     poll_waiter_init(&client->poll_hook.pw, &g_dev9p_poll_rendez);
@@ -505,7 +506,9 @@ static void dev9p_poll_collect_one(struct p9_client *client, struct p9_attached 
 // one never is, the entry holds its own by now.
 static void dev9p_poll_collect_starved(struct p9_client *client, struct p9_attached *a,
                                        void *head) {
+    bool first = !client->poll_listed;
     dev9p_poll_collect_one(client, a, (struct p9_client **)head);
+    client->poll_for_server = first;
     if (client->poll_pin) p9_attached_unref(a);
     else                  client->poll_pin = a;
 }
@@ -572,7 +575,7 @@ static void dev9p_poll_service_once(void) {
     struct dev9p_poll_op *abandon = NULL;    // stranded -> Tflush + free
     int gc_mode = __atomic_load_n(&g_dev9p_poll_test_gc, __ATOMIC_ACQUIRE);
     // A kick from here on (an arm or snapshot sent, an arm answered, a server
-    // starved or let go) ends the park below.
+    // starved) ends the park below.
     u32 gen0 = __atomic_load_n(&g_dev9p_poll_gen, __ATOMIC_ACQUIRE);
 
     // Phase 1 (under g_lock): collect terminal + stranded arms. The empty-check is
@@ -656,8 +659,14 @@ static void dev9p_poll_service_once(void) {
     }
     if (!moved) {
         bool hooked = true;
-        for (struct p9_client *c = head; c && hooked; c = c->poll_next)
+        for (struct p9_client *c = head; c && hooked; c = c->poll_next) {
             if (p9_client_reader_hook(c, &c->poll_hook) == 0) hooked = false;
+            // Listed for its server alone, and the mark fell: its ring is empty,
+            // and no byte need ever come to end a park over it, which would keep
+            // the session. Asked once the hook is in place: a caller that empties
+            // the ring later still holds the role, whose release wakes us.
+            else if (c->poll_for_server && !p9_client_server_starved(c)) hooked = false;
+        }
         if (hooked) {
             // kproc never group-terminates, so SLEEP_INTR (a defensive
             // death-interrupt) just re-loops: there is no caller state to unwind.

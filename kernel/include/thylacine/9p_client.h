@@ -390,6 +390,7 @@ struct p9_client {
     struct p9_attached     *poll_pin;
     struct p9_reader_hook   poll_hook;
     bool                    poll_listed;
+    bool                    poll_for_server;   // listed for its starved server alone
     // Most-recently-completed op's reply buffer, kept alive past client_run's
     // return. The read/readdir/readlink dispatch results ZERO-COPY ALIAS into
     // it (out->read_data / readdir_data / readlink_target point inside the

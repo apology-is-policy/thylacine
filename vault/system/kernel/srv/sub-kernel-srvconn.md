@@ -385,11 +385,12 @@ must never return 0 on a live connection):
   is never entered, threads killed or stopped inside a read) stay in the
   ring, and a server with one thread stood here for every client it has.
   On a kernel-attached conn a wait longer than `SRVCONN_STARVED_GRACE_NS`
-  (1 ms) now marks the ring `starved`, adds to the global count and rings
-  the bell that the poll layer registered (`srvconn_set_starved_bell`);
-  [[sub-kernel-ninep-dev9p-poll]]'s thread reads for it. The mark comes
-  down when the delivery ends, however it ends, and the bell rings again.
-  A byte-mode conn never asks: its reader is a program.
+  (1 ms) now marks a ring that is still full `starved`, adds to the global
+  count and rings the bell that the poll layer registered
+  (`srvconn_set_starved_bell`); [[sub-kernel-ninep-dev9p-poll]]'s thread
+  reads for it. The mark falls in `chan_ring_read` with the last byte,
+  whoever reads it, or at the teardown: one grace buys a whole ring, not
+  one answer. A byte-mode conn never asks: its reader is a program.
 - `srvconn_client_send_blocking` (CF-3 B) — the byte-mode CLIENT write
   (`devsrv_write`'s CSRVCLIENT arm; the per-user stratumd proxy forwards
   whole Tmsg frames upstream with `write_full`). Parks on `c2s.wrendez`;
@@ -489,8 +490,8 @@ post) · `msize`
 `cape` (release/acquire; one-way, set at mint).
 
 `struct srvconn_chan`: `lock`, `cap`, `count`/`head`/`tail`, `eof`,
-`reading`/`writing` (the roles), `starved` (atomic; written by the holder
-of `writing` alone), `rendez` (consumer) + `wrendez`
+`reading`/`writing` (the roles), `starved` (written under `lock`, read
+without it), `rendez` (consumer) + `wrendez`
 (producer — physically separate so reader and writer never share a
 single-waiter slot), `role_waiters`, `buf` (heap, `cap` bytes, owned by
 the SrvConn).
@@ -600,9 +601,10 @@ What an auditor attacks here (the CLAUDE.md CF-3 B row absorbed):
 - **Teardown atomicity**: the dual-lock EOF latch (a poller observing
   HUP-without-ERR is the bug); the wake set must stay COMPLETE (a missed
   wrendez/role/poll wake strands a parked party forever).
-- **The starved mark**: the change first, the bell after it, both ways. A
-  mark without a bell strands the server; an end without one leaves the pump
-  thread parked with a reference, and the session outlives its last user.
+- **The starved mark** stands only over bytes: up over a full ring, down with
+  the last byte or the conn, both under the ring's lock, the bell after it. A
+  mark without a bell strands the server; one that outlives its bytes would
+  send the pump thread round an empty ring.
 - **The one-way flags**: `kernel_attached`'s release/acquire pairing vs
   the userspace-close race (the close either sees the flag or the
   syscall has not yet returned the fd); `set_byte_mode` on a published
