@@ -3,7 +3,7 @@
 //! layer resolves them into device resources and pinned backing addresses.
 use alloc::vec::Vec;
 use libdriver::Error;
-use crate::{limits::CTX_HOSTMEM_MAX, objects::{free_run, Objects, Kind, Retirement, TRUSTED_ID_START}, gpu_api::*, wire::Wire};
+use crate::{limits::CTX_HOSTMEM_MAX, texture::{host_bytes, Shape}, objects::{free_run, Objects, Kind, Retirement, TRUSTED_ID_START}, gpu_api::*, wire::Wire};
 use super::{gpu::Gpu, import::Pin};
 #[derive(Clone, Copy)]
 pub enum Presentation {
@@ -117,6 +117,12 @@ pub struct Device {
     /// answered past its deadline (`TEST_GAP_LATE_WORD`).
     #[cfg(feature = "test-mode")]
     pub test_gap_late: bool,
+    /// The same for a stall of a chosen length (`TEST_STALL_FOR_WORD`).
+    #[cfg(feature = "test-mode")]
+    test_stall_for_declared: bool,
+    /// Such a stall stands: when it began, and how long it is.
+    #[cfg(feature = "test-mode")]
+    test_stall_for: Option<(libthyla_rs::time::Instant, u32)>,
     /// The fence hold (`Request::TestHoldCtx`) outlived its compositor: the next
     /// one's first client context ends it, so what was held retires beside it.
     #[cfg(feature = "test-mode")]
@@ -124,7 +130,7 @@ pub struct Device {
     /// A refused arming has been said, per lever: a client that repeats the
     /// request gets the refusal and no second line.
     #[cfg(feature = "test-mode")]
-    test_refusal_said: [bool; 3],
+    test_refusal_said: [bool; 4],
     /// Latch lever shots left: 2 = the revive shot is next, 1 = the hold.
     #[cfg(feature = "test-mode")]
     test_latch_shots: u8,
@@ -258,7 +264,7 @@ impl Device {
             #[cfg(feature = "test-mode")] test_set_aside: false,
             #[cfg(feature = "test-mode")] test_gap_late: false,
             #[cfg(feature = "test-mode")] test_hold_orphaned: false,
-            #[cfg(feature = "test-mode")] test_refusal_said: [false; 3],
+            #[cfg(feature = "test-mode")] test_refusal_said: [false; 4],
             #[cfg(feature = "test-mode")] test_latch_shots: 0,
             #[cfg(feature = "test-mode")] test_seat_shots: 0,
             #[cfg(feature = "test-mode")] test_chained_shots: 0,
@@ -268,6 +274,8 @@ impl Device {
             #[cfg(feature = "test-mode")] test_stall_shot_for: None,
             #[cfg(feature = "test-mode")] test_owed_defer: None,
             #[cfg(feature = "test-mode")] test_owed_defers: TEST_OWED_DEFERS,
+            #[cfg(feature = "test-mode")] test_stall_for_declared: false,
+            #[cfg(feature = "test-mode")] test_stall_for: None,
             #[cfg(feature = "test-mode")] test_owed_stall: None,
             #[cfg(feature = "test-mode")] test_owed_stalls: TEST_OWED_STALLS,
             #[cfg(feature = "test-mode")] test_latch_targets: Vec::new(),
@@ -283,6 +291,8 @@ impl Device {
     pub fn test_declare_set_aside(&mut self, declared: bool) { self.test_set_aside = declared; }
     #[cfg(feature = "test-mode")]
     pub fn test_declare_gap_late(&mut self, declared: bool) { self.test_gap_late = declared; }
+    #[cfg(feature = "test-mode")]
+    pub fn test_declare_stall_for(&mut self, declared: bool) { self.test_stall_for_declared = declared; }
     /// The next synchronous command, one of the gap's, is answered late.
     #[cfg(feature = "test-mode")]
     pub fn test_gap_late_next(&mut self) { if self.test_gap_late { self.gpu.test_stall_next(); } }
@@ -561,8 +571,16 @@ impl Device {
     fn reserve(&mut self, id: u32, kind: Kind) -> Result<(), Error> {
         self.objects.reserve(self.owner, id, kind).map_err(|_| Error::BadField)
     }
-    fn reserve_in(&mut self, id: u32, ctx: u32) -> Result<(), Error> {
-        self.objects.reserve_in(self.owner, id, ctx).map_err(|_| Error::BadField)
+    fn reserve_in(&mut self, id: u32, ctx: u32, len: u32) -> Result<(), Error> {
+        // Nothing is made: the compositor answers its client "out of memory".
+        if !self.objects.host_room(ctx, len.into()) { return Err(Error::TooManyResources); }
+        self.objects.reserve_in(self.owner, id, ctx, len.into()).map_err(|_| Error::BadField)
+    }
+    /// Room for a texture or a buffer that the device keeps in the host's memory (vote M117).
+    fn reserve_texture(&mut self, id: u32, payer: u64, shape: Shape) -> Result<(), Error> {
+        let bytes = host_bytes(&shape);
+        if !self.objects.texture_room(payer, bytes) { return Err(Error::TooManyResources); }
+        self.objects.reserve_texture(self.owner, id, payer, bytes).map_err(|_| Error::BadField)
     }
     /// A failed command left nothing on the device when no stall began
     /// across it and the engine lives: refused before staging, or refused by
@@ -638,11 +656,7 @@ impl Device {
     /// again. A resource on the display, a dead engine or a full debt is
     /// refused as before, its pins kept.
     fn take_unref(&mut self, owner: u64, resource_id: u32) -> bool {
-        if self.gpu.engine_dead() || self.ordinary_resource(owner, resource_id).is_err()
-            || matches!(self.presentation, Presentation::Image { resource, .. } | Presentation::Blob { resource, .. } if resource == resource_id)
-        {
-            return false;
-        }
+        if !self.takes_unref(owner, resource_id) { return false; }
         let Ok(ticket) = self.objects.retire(owner, resource_id, Kind::Resource) else { return false };
         if !self.gpu.owe_unsent_free(resource_id) {
             let _ = self.objects.unretire(ticket);
@@ -656,6 +670,21 @@ impl Device {
                 resource_id, self.taken_frees));
         }
         true
+    }
+    fn takes_unref(&self, owner: u64, resource_id: u32) -> bool {
+        !self.gpu.engine_dead() && self.ordinary_resource(owner, resource_id).is_ok() && self.gpu.may_owe(resource_id)
+            && !matches!(self.presentation, Presentation::Image { resource, .. } | Presentation::Blob { resource, .. } if resource == resource_id)
+    }
+    /// Whether `request`, a retirement, would be taken as a debt now. Asked before
+    /// it is admitted: one that would not be waits for its chains instead, since
+    /// refused at once its object would be lost.
+    pub fn takes(&self, request: &Request) -> bool {
+        match *request {
+            Request::ResourceUnref { resource_id } => self.takes_unref(self.owner, resource_id),
+            Request::RetireHost3dRing { resource_id } => !self.gpu.engine_dead() && self.gpu.may_owe(resource_id)
+                && self.check(resource_id, Kind::Resource).is_ok() && self.rings.iter().any(|r| r.host.res_id == resource_id),
+            _ => false,
+        }
     }
     /// Take a host object's retire that a chain which may still reach the object
     /// stands in the way of: its ledger entry retires and its share goes now, and
@@ -739,7 +768,18 @@ impl Device {
     pub fn test_stall_forget(&mut self, connection: i64) {
         if self.test_stall_shot_for == Some(connection) { self.test_stall_shot_for = None; }
     }
+    /// The timed stall is over: the answer it withheld is let through, and the
+    /// completions that follow revive the engine.
+    #[cfg(feature = "test-mode")]
+    fn test_stall_for_ends(&mut self) {
+        if self.test_stall_for.is_some_and(|(began, ms)| began.elapsed().as_millis() as u64 >= ms as u64) {
+            self.test_stall_for = None;
+            self.gpu.test_stall_release();
+        }
+    }
     pub fn reap(&mut self) {
+        #[cfg(feature = "test-mode")]
+        self.test_stall_for_ends();
         self.refresh_owed_reach();
         self.gpu.poll_completions();
         for resource in self.gpu.take_retired_resources() {
@@ -983,7 +1023,9 @@ impl Device {
             }
             Request::ResourceCreate2d { resource_id, w, h } => {
                 if w == 0 || h == 0 || w > 8192 || h > 8192 { return Err(Error::BadField); }
-                self.reserve(resource_id, Kind::Resource)?;
+                // Four bytes a pixel, on the compositor's account. A client's surface is
+                // one of these too, and as much guest memory behind it is what bounds it.
+                self.reserve_texture(resource_id, 0, Shape { target: 2, format: 1, width: w, height: h, ..Shape::default() })?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.resource_create_2d(resource_id, w, h);
                 if result.is_err() { self.unreserve(resource_id, Kind::Resource, stalls); }
@@ -1039,7 +1081,7 @@ impl Device {
             Request::CreateHost3dBlob { resource_id, ctx_id, blob_flags, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
                 if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
-                self.reserve_in(resource_id, ctx_id)?;
+                self.reserve_in(resource_id, ctx_id, len)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.create_host3d_blob(resource_id, ctx_id, blob_flags, len, blob_id);
                 if result.is_err() { self.unreserve(resource_id, Kind::Resource, stalls); }
@@ -1054,7 +1096,7 @@ impl Device {
             Request::MintHost3dRing { res_id, ctx_id, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
                 if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
-                self.reserve_in(res_id, ctx_id)?;
+                self.reserve_in(res_id, ctx_id, len)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id);
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
@@ -1132,8 +1174,8 @@ impl Device {
             Request::CtxDetachResource { ctx_id, resource_id } => {
                 self.run_step(self.owner, RetireStep::Detach { ctx_id, resource_id })?.put(&mut out);
             }
-            Request::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags } => {
-                self.reserve(resource_id, Kind::Resource)?;
+            Request::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, payer } => {
+                self.reserve_texture(resource_id, payer, Shape { target, format, width, height, depth, array_size, last_level, nr_samples })?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.resource_create_3d(resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags);
                 if result.is_err() { self.unreserve(resource_id, Kind::Resource, stalls); }
@@ -1160,7 +1202,7 @@ impl Device {
             Request::CreatePresentable { res_id, ctx_id, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
                 if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
-                self.reserve_in(res_id, ctx_id)?;
+                self.reserve_in(res_id, ctx_id, len)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.create_presentable(res_id, ctx_id, len, blob_id);
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
@@ -1332,6 +1374,16 @@ impl Device {
                 }
                 #[cfg(not(feature = "test-mode"))] { let _ = resource_id; return Err(Error::BadField); }
             }
+            Request::TestStallFor { ms } => {
+                #[cfg(feature = "test-mode")] {
+                    if !self.test_stall_for_declared { return Err(self.test_undeclared(3, crate::gpu_api::TEST_STALL_FOR_WORD)); }
+                    if ms == 0 || ms > crate::gpu_api::TEST_STALL_FOR_MAX_MS || self.test_stall_for.is_some() || !self.gpu.test_latch_now(true) {
+                        return Err(Error::BadField);
+                    }
+                    self.test_stall_for = Some((libthyla_rs::time::Instant::now(), ms)); ().put(&mut out);
+                }
+                #[cfg(not(feature = "test-mode"))] { let _ = ms; return Err(Error::BadField); }
+            }
             Request::CompSlotState => {
                 let result = self.gpu.comp_slot_state();
                 result.put(&mut out);
@@ -1356,6 +1408,10 @@ impl Device {
             Request::FreesOwed => {
                 let retiring = u32::try_from(self.retiring.len()).unwrap_or(u32::MAX);
                 Frees { retiring, ..self.gpu.frees_owed() }.put(&mut out);
+            }
+            Request::TextureUse => {
+                let (all, program_peak, all_peak) = self.objects.texture_census();
+                TextureUse { all, program_peak, all_peak }.put(&mut out);
             }
             Request::InputInfo { .. } => {
                 return Err(Error::BadField);

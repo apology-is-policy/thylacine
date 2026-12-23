@@ -323,6 +323,12 @@ fn latch_chained_declared() -> bool {
 fn latch_restore_declared() -> bool {
     bootarg_declared(lictor::gpu_api::TEST_RESTORE_WORD)
 }
+/// Test lever: `thylacine.test-bringup-death` ends this compositor before it serves for
+/// as long as the device offers Vulkan, so its warden restarts the broker with it.
+#[cfg(feature = "test-mode")]
+fn bringup_death_declared() -> bool {
+    bootarg_declared(b"thylacine.test-bringup-death")
+}
 /// Test lever: `thylacine.test-gpu-sever` has the create of a 61x53 surface lose
 /// this compositor's transport to the broker, so its Gpu client latches failed
 /// with no news from the broker. Nothing in the broker is armed.
@@ -568,6 +574,12 @@ impl Driver for Tapestryd {
         // of any map, not the flag), the Direct bind, and the display-safe
         // teardown's ordering witness (destroy WHILE BOUND). Its arms assert.
         self.comp.warp_img_selftest();
+
+        #[cfg(feature = "test-mode")]
+        if bringup_death_declared() && !self.comp.gpu.venus_capset_blob.is_empty() {
+            say!("tapestryd: test-bringup-death: ending before it serves, the device offers Vulkan");
+            return Err(Error::Hardware);
+        }
 
         self.comp.start_seat_coordinator()?;
 
@@ -870,6 +882,8 @@ impl Driver for Tapestryd {
             // Bind the screen if that is owed, then follow the host's display
             // if it changed and has stood.
             self.comp.bind_pump();
+            // Then what a stall kept from the display, on the scanout just bound.
+            self.comp.owed_pump();
             self.comp.display_pump();
             let mut i = conns.len();
             while i > 0 {

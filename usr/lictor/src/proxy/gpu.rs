@@ -5,7 +5,7 @@ use core::cell::RefCell;
 use libdriver::Error;
 use libthyla_rs::{t_weft_share, t_weft_unshare};
 use super::hostmem::Rings;
-use crate::{rpc_client::Client, gpu_api::{Info, First, Stats, Frees, Request, BufferRef, RingInfo}, wire::Wire};
+use crate::{rpc_client::Client, gpu_api::{Info, First, Stats, Frees, TextureUse, Request, BufferRef, RingInfo}, wire::Wire};
 pub use crate::gpu_api::{FenceTag, FenceVindication, FencedErr, Engine, FailureCause, failure_cause};
 pub use super::hostmem::{HostMap, HostObject};
 pub const PAGE_SIZE: u64 = 4096;
@@ -153,7 +153,8 @@ impl Gpu {
         unsafe { t_weft_unshare(share as u64); }
         result?
     }
-    /// A host object, cleared. `len` is rounded up to whole pages.
+    /// A host object, cleared. `len` is rounded up to whole pages. `TooManyResources`:
+    /// nothing was made, because the context has not yet got rid of what it gave back.
     pub fn mint_host3d_ring(&mut self, res_id: u32, ctx_id: u32, len: u32, blob_id: u64) -> Result<HostObject, Error> {
         let info: Result<RingInfo, Error> = self.invoke(Request::MintHost3dRing { res_id, ctx_id, len, blob_id })?;
         let info = info?;
@@ -246,8 +247,12 @@ impl Gpu {
     pub fn ctx_detach_resource(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Error> {
         self.invoke(Request::CtxDetachResource { ctx_id, resource_id }).unwrap_or(Err(Error::Hardware))
     }
-    pub fn resource_create_3d(&mut self, resource_id: u32, target: u32, format: u32, bind: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32, flags: u32) -> Result<(), Error> {
-        self.invoke(Request::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags }).unwrap_or(Err(Error::Hardware))
+    /// `payer`: who answers for the host memory (`texture::payer`), 0 for the
+    /// compositor's own. `TooManyResources`: that program, or all, has its share;
+    /// nothing was made.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resource_create_3d(&mut self, payer: u64, resource_id: u32, target: u32, format: u32, bind: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32, flags: u32) -> Result<(), Error> {
+        self.invoke(Request::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, payer }).unwrap_or_else(Err)
     }
     pub fn set_scanout(&mut self, resource_id: u32, w: u32, h: u32) -> Result<(), Error> {
         let r: Result<(), Error> = self.invoke(Request::SetScanout { resource_id, w, h }).unwrap_or(Err(Error::Hardware));
@@ -267,8 +272,9 @@ impl Gpu {
         self.scanout_answered(r.is_ok());
         r
     }
+    /// Refused as `mint_host3d_ring` is.
     pub fn create_presentable(&mut self, res_id: u32, ctx_id: u32, len: u32, blob_id: u64) -> Result<(), Error> {
-        self.invoke(Request::CreatePresentable { res_id, ctx_id, len, blob_id }).unwrap_or(Err(Error::Hardware))
+        self.invoke(Request::CreatePresentable { res_id, ctx_id, len, blob_id }).unwrap_or_else(Err)
     }
     pub fn transfer(&mut self, resource_id: u32, offset: u64, x: u32, y: u32, w: u32, h: u32) -> Result<(), Error> {
         self.invoke(Request::Transfer { resource_id, offset, x, y, w, h }).unwrap_or(Err(Error::Hardware))
@@ -337,6 +343,11 @@ impl Gpu {
     pub fn test_arm_restore(&mut self) -> bool {
         self.invoke::<()>(Request::TestArmRestore).is_ok()
     }
+    /// The engine stalls now, for `ms`.
+    #[cfg(feature = "test-mode")]
+    pub fn test_stall_for(&mut self, ms: u32) -> bool {
+        self.invoke::<()>(Request::TestStallFor { ms }).is_ok()
+    }
     /// Lose the transport, then make one call over it, so the client latches
     /// through its own transport-error path. True once it has.
     #[cfg(feature = "test-mode")]
@@ -387,6 +398,10 @@ impl Gpu {
     }
     pub fn ctx_has_poisoned_slot(&self, ctx_pub: u32) -> bool {
         self.query(Request::CtxHasPoisonedSlot { ctx_pub }).unwrap_or(true)
+    }
+    /// The host memory of textures; an unanswered query reads `all` u64::MAX.
+    pub fn texture_use(&self) -> TextureUse {
+        self.query(Request::TextureUse).unwrap_or(TextureUse { all: u64::MAX, ..TextureUse::default() })
     }
     /// The broker's owed frees; an unanswered query reads `owed` u32::MAX.
     pub fn frees_owed(&self) -> Frees {

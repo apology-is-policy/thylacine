@@ -788,6 +788,16 @@ fi
 if [[ "${THYLACINE_TEST_LATCH_RESTORE:-0}" == "1" ]]; then
     append_tokens+=("thylacine.test-latch-restore")
 fi
+# Test lever (ls-gpu-stall): a test-mode Lictor stalls its engine for as long as
+# `warp-prove stall MS` asks. Gated off by default.
+if [[ "${THYLACINE_TEST_STALL_FOR:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-stall-for")
+fi
+# Test lever (tools/warp/warp-pair-restart.exp): a test-mode tapestryd ends before it
+# serves while the device offers Vulkan. Gated off by default.
+if [[ "${THYLACINE_TEST_BRINGUP_DEATH:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-bringup-death")
+fi
 # Test lever (ls-gpu-sever): a test-mode tapestryd loses its own transport to
 # lictor at the create of a 61x53 surface, so its GPU client latches failed with
 # no news from the broker. Gated off by default.

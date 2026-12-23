@@ -63,7 +63,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -233,7 +233,9 @@ s): a new SQPOLL ring and the fullscreen console surface. On success the sets
 are made on the new ring, the theme is pushed again, the size is adopted (the
 layout cache dropped, the window size written) and a relayout and a repaint
 are due. Past the horizon it exits 1; any other stream error exits as before.
-The session's own re-attach is the section above. No host test reaches the loop, and no
+The session's own re-attach is the section above. Both renderers end on presents that
+fail without a break for 60 s (libtapestry's `PresentWatch`; in a session the watch is one
+for all its tiles, and its end is a logout). No host test reaches the loop, and no
 scenario runs this renderer across a restart: `ls-gpu-sever`'s console is aurora
 ([[sub-aurora]]), which shares the pace but not the code. The boot's first connect
 is the same step (`connect_console`) on libtapestry's `FirstConnect`, which waits

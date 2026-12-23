@@ -47,8 +47,8 @@ use libthyla_rs::{
     t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
 };
 use tapestry::{
-    DisplayInfo, EventRing, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FOCUS,
-    TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_STORAGE,
+    DisplayInfo, EventRing, PresentWatch, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
+    TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_STORAGE,
 };
 use halcyond::rebinds::{Rebinds, Step};
 use halcyond::relayout::{self, Copies};
@@ -92,9 +92,6 @@ const CONNECT_DELAY_MS: u64 = 25;
 /// A layout verb (`close`) can be refused E_AGAIN by the compositor's
 /// per-pass mutation budget; retry through it, as the restore tool does.
 use crate::chromeset::{E_AGAIN, VERB_NAP_MS, VERB_RETRIES};
-/// A never-succeeding present is a wedge, not a dropped frame (#31); this many
-/// consecutive failures on any tile ends the session rather than spinning.
-const PRESENT_FAILS_FATAL: u32 = 240;
 const INGEST_BUF: usize = 8192;
 
 /// The shared geometry: the mono cell size (for cols/rows) and the display
@@ -2092,7 +2089,9 @@ pub fn run(home: Option<String>) -> i64 {
     // that parsed and then animated nothing -- the whole chain (clock ->
     // phase -> `paints_caret` -> dirty) has to have run for it to print.
     let mut caret_announced = false;
-    let mut present_fails: u32 = 0;
+    // A present that never succeeds is a wedge, not a dropped frame: it ends
+    // the session rather than spinning, whichever tiles it fails on.
+    let mut presents = PresentWatch::new();
     let mut logout: Option<i32> = None;
     // Some while the compositor is gone: the pace of the re-attach
     // (COMPOSITOR-SUPERVISION 6).
@@ -2181,7 +2180,7 @@ pub fn run(home: Option<String>) -> i64 {
                         status.notify("TILES WAITING FOR ROOM", true);
                     }
                     waiting_due = now + WAITING_RETRY_NS;
-                    present_fails = 0;
+                    presents.landed();
                     relayout = true;
                     chrome_dirty = true;
                     down = None;
@@ -2473,7 +2472,7 @@ pub fn run(home: Option<String>) -> i64 {
                 }
                 if ok {
                     t.painted();
-                    present_fails = 0;
+                    presents.landed();
                     // "session up" witnesses a SUCCESSFUL present (the post-present
                     // marker rule), not merely the connect -- printed once, on the
                     // first tile that presents.
@@ -2491,11 +2490,10 @@ pub fn run(home: Option<String>) -> i64 {
                         init = spawn_session_init(home.as_deref());
                     }
                 } else {
-                    present_fails += 1;
-                    if present_fails >= PRESENT_FAILS_FATAL {
+                    if presents.failed(libthyla_rs::time::monotonic_ns()) {
                         say!(
                             "halcyond: {} consecutive present failures; exiting",
-                            present_fails
+                            presents.fails()
                         );
                         logout = Some(1);
                     }

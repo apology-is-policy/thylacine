@@ -412,7 +412,7 @@ interactive REPL, which suppresses it), evaluates the whole source in one
 `eval_source` multi-statement parse (after `adopt_kernel_cwd`, since a
 shebang spawn passes no `--home`), and returns the exit code (an explicit
 `exit N` wins, else the last statement's `$status`; a parse/eval error is
-reported to the UART and yields non-zero). The `ut` binary's `parse_script`
+reported on stderr and yields non-zero). The `ut` binary's `parse_script`
 picks the first non-flag operand as the script, and a `#!/bin/ut` spawn arrives
 here the same way — `ut <script> <args>` with no flags — so the shell-side
 shebang ([[sub-utopia-eval]]) and script mode compose into a working `./s.ut`.

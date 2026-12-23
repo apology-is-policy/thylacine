@@ -111,6 +111,7 @@ use libthyla_rs::{
 };
 use tapestryd::skein::{self, Seg};
 use tapestryd::motion::AbsBase;
+use tapestryd::owed::{Debt, Owed, Push};
 use tapestryd::va::VaWindow;
 
 /// Present-pressure window for the idle throttle (#164): two adjacent
@@ -306,6 +307,15 @@ const MAX_WARP_MEMS_PER_CTX: usize = 256;
 /// errno discrimination is shared. Raisable; the row is a HEAP allocation
 /// per ctx.
 const MAX_WARP_IMGS_PER_CTX: usize = 16;
+const _: () = assert!(MAX_WARP_MEMS_PER_CTX + WARP_RINGS_PER_CTX + MAX_WARP_IMGS_PER_CTX == lictor::limits::CTX_HOST_OBJECTS);
+/// A client's answer when Lictor did not make a host object. Out of memory says
+/// that nothing was installed, and the client may use its handle again.
+fn host_mint_errno(e: Error) -> u32 {
+    if e == Error::TooManyResources { p9::E_NOMEM } else { E_IO }
+}
+/// How long one pass goes on sending what a stall kept: the length of one command's
+/// deadline at the broker.
+const OWED_PASS_MS: u128 = 500;
 
 /// W-3c: the accepted presentable shape bound. A declared width/height must
 /// fit this, and `stride * h` must fit the blob -- the registration-time
@@ -1071,6 +1081,9 @@ struct Surface {
     /// staleness a property of the SLOT, and a single flag would report slot
     /// 0's history for slot 2's resource.
     res_stale: [bool; WEAVE_SLOTS as usize],
+    /// A stall refused its last present: it is asked to draw once the engine
+    /// answers, since a client need not try again of itself.
+    draw_owed: bool,
     /// Warp-C C-2c (GPU-DESIGN 4.5.10): the CURRENT generation's slot
     /// resources are imported into COMPOSITOR_CTX AND that import was
     /// witnessed by a pixel copy through the compositor's context. False on
@@ -1961,6 +1974,12 @@ pub struct Comp {
     /// Paces `bind_pump` while the device is not known to scan what is
     /// shown.
     bind_again: display::Backoff,
+    /// What a stall kept from the display, and the pace `owed_pump` sends
+    /// it at while stalls go on meeting it.
+    owed: Owed,
+    owe_again: display::Backoff,
+    /// Some surface's `draw_owed` is set.
+    draws_owed: bool,
     /// Said once per stretch in which a direct scanout is not known to be
     /// scanned.
     direct_unsettled_said: bool,
@@ -2904,6 +2923,9 @@ impl Comp {
             scanout: Scanout::Boot,
             bound_res: 0,
             bind_again: display::Backoff::new(),
+            owed: Owed::new(),
+            owe_again: display::Backoff::new(),
+            draws_owed: false,
             direct_unsettled_said: false,
             edid_stale: false,
             scale_derived: scale,
@@ -3067,6 +3089,7 @@ impl Comp {
             res_ids: [0; WEAVE_SLOTS as usize], // minted with the first generation
             old_weave: None,
             res_stale: [false; WEAVE_SLOTS as usize],
+            draw_owed: false,
             chrome_bind: None,
             is_menu: false,
             is_status: false,
@@ -4894,6 +4917,7 @@ impl Comp {
             let flags = if kind == 2 { VIRGL_RESOURCE_Y_0_TOP } else { 0 };
             self.gpu
                 .resource_create_3d(
+                    0,
                     res,
                     PIPE_TEXTURE_2D,
                     VIRGL_FORMAT_B8G8R8A8_UNORM,
@@ -6361,6 +6385,7 @@ impl Comp {
             let created = self
                 .gpu
                 .resource_create_3d(
+                    0,
                     res,
                     PIPE_TEXTURE_2D,
                     VIRGL_FORMAT_B8G8R8A8_UNORM,
@@ -6692,7 +6717,7 @@ impl Comp {
         self.bound_res = res;
         // After the bind, as in `reconcile` (#57): a flush reaches only a
         // scanout bound to the resource.
-        let _ = self.gpu.flush(res, 0, 0, w, h);
+        self.screen_show(res, Rect { x: 0, y: 0, w, h });
         if after_blank {
             say!("tapestryd: scanout composed ({}x{}) res {} bound again: the seat returned to a blank output", w, h, res);
         } else {
@@ -6748,6 +6773,136 @@ impl Comp {
             }
             _ => {
                 let _ = self.composed_bind_holds();
+            }
+        }
+    }
+
+    /// Did a stall keep the last request from the device, or its answer from
+    /// us? A request the device answered owes nothing, whatever it said.
+    fn stall_kept(&self) -> bool {
+        failure_cause(self.gpu.stalls_begun, self.gpu.stalls, self.gpu.engine) == FailureCause::Stall
+    }
+
+    /// Flush `r` of the screen `res`, whose pixels the resource has.
+    fn screen_show(&mut self, res: u32, r: Rect) {
+        if self.gpu.flush(res, r.x, r.y, r.w, r.h).is_err() && self.stall_kept() {
+            self.owed.show(r);
+        }
+    }
+
+    /// Flush `r` of client resource `res`, scanned directly. Another slot's
+    /// flush reaches no display, so a stall that keeps one owes nothing.
+    fn direct_show(&mut self, res: u32, r: Rect) {
+        let kept = self.gpu.flush(res, r.x, r.y, r.w, r.h).is_err() && self.stall_kept();
+        if kept && res == self.bound_res {
+            self.owed.direct(res);
+        }
+    }
+
+    /// Once a pass, while the engine is live: send the display what a stall
+    /// kept from it, and ask the clients whose presents one refused to draw.
+    /// What a stall meets again is owed again, and tried at `owe_again`'s
+    /// pace. What the display is not showing waits until it is shown.
+    pub fn owed_pump(&mut self) {
+        let shown = match self.scanout {
+            Scanout::Composed => self.owed.owes_composed() && self.composed_bound(),
+            Scanout::Direct(_) => self.owed.owes_direct(self.bound_res) && self.scans(self.bound_res),
+            Scanout::Boot | Scanout::Off => false,
+        };
+        if !shown && !self.draws_owed {
+            self.owe_again.reset();
+            return;
+        }
+        if !self.owe_again.ready(libthyla_rs::time::monotonic_ns() / 1_000_000)
+            || self.engine_as_it_stands() != Engine::Live
+        {
+            return;
+        }
+        let stalls = self.gpu.stalls;
+        if shown {
+            self.pay_display();
+        }
+        if self.gpu.stalls == stalls && self.gpu.engine == Engine::Live {
+            self.ask_for_owed_draws();
+            self.owe_again.reset();
+        } else {
+            self.owe_again.failed(libthyla_rs::time::monotonic_ns() / 1_000_000);
+        }
+    }
+
+    fn pay_display(&mut self) {
+        if self.scanout != Scanout::Composed {
+            if let Some(res) = self.owed.take_direct() {
+                let (w, h) = (self.gpu.width, self.gpu.height);
+                self.direct_show(res, Rect { x: 0, y: 0, w, h });
+            }
+            return;
+        }
+        match self.owed.take_composed() {
+            Debt::Whole => {
+                say!("tapestryd: the screen is drawn again: a stall kept it from the display");
+                self.geom_sig = self.geom_sig.wrapping_add(1);
+                self.reconcile();
+            }
+            Debt::Rects(push, show) => {
+                say!(
+                    "tapestryd: {} rects a stall kept from the display are sent again{}",
+                    push.len(),
+                    if show.is_some() { ", and a flush" } else { "" }
+                );
+                // The stall's cause may still be busy, and then each push waits for it.
+                // What a pass has no time for stays owed: the serve loop has other work.
+                let began = Instant::now();
+                let mut push = push.into_iter();
+                while began.elapsed().as_millis() < OWED_PASS_MS {
+                    let Some(r) = push.next() else { break };
+                    self.upload(r, true);
+                }
+                if push.len() > 0 {
+                    push.for_each(|r| self.owed.push(r));
+                    if let Some(r) = show {
+                        self.owed.show(r);
+                    }
+                    return;
+                }
+                if let (Some(r), Some(res)) = (show, self.screen.as_ref().map(|s| s.res)) {
+                    self.screen_show(res, r);
+                }
+            }
+        }
+    }
+
+    /// The switch or the flip that `n`'s present asked for was refused. The client is
+    /// told that its present succeeded, so when a stall refused it (the last request),
+    /// it is asked to draw once the engine answers.
+    fn bind_kept(&mut self, n: usize) {
+        if self.stall_kept() {
+            if let Some(s) = self.surf_mut(n) {
+                s.draw_owed = true;
+                self.draws_owed = true;
+            }
+        }
+    }
+
+    /// Ask every client whose last present a stall refused to draw.
+    fn ask_for_owed_draws(&mut self) {
+        if !core::mem::take(&mut self.draws_owed) {
+            return;
+        }
+        for n in 0..MAX_SURFACES {
+            if !self.surf_mut(n).map_or(false, |s| core::mem::take(&mut s.draw_owed)) {
+                continue;
+            }
+            let target = match self.scanout {
+                Scanout::Direct(d) if d == n => Some((self.gpu.width, self.gpu.height)),
+                _ if self.pending_direct == Some(n) => Some((self.gpu.width, self.gpu.height)),
+                // Hidden: it is asked when it is shown.
+                _ => self.surface_target(n).map(|t| (t.w, t.h)),
+            };
+            if let Some((w, h)) = target {
+                if !self.emit_configure_to(n, w, h) {
+                    self.retire(n);
+                }
             }
         }
     }
@@ -6912,6 +7067,7 @@ impl Comp {
         // never bound (Boot/Off/Direct) -- either way safe to free.
         let old = self.screen.take();
         self.screen = Some(new);
+        self.owed.settled();
         self.gpu.width = w;
         self.gpu.height = h;
         if let Some(o) = old {
@@ -8437,7 +8593,13 @@ impl Comp {
     /// standing card laid over it on the way, like every upload.
     fn screen_flush_full(&mut self) {
         let (dw, dh) = (self.gpu.width, self.gpu.height);
-        self.upload(Rect { x: 0, y: 0, w: dw, h: dh }, false);
+        match self.upload(Rect { x: 0, y: 0, w: dw, h: dh }, false) {
+            Push::Landed => self.owed.settled(),
+            // Not the rect alone: a client whose answer to this pass the same
+            // stall refuses is asked again by the next one.
+            Push::Kept => self.owed.whole(),
+            Push::Refused => {}
+        }
     }
 
     /// Reconcile scanout + chrome with the layout (run after every layout
@@ -8908,7 +9070,7 @@ impl Comp {
                     // dirties on replace, which masked this headless).
                     // The post-bind flush makes the switch self-healing
                     // on every frontend.
-                    let _ = self.gpu.flush(sres, 0, 0, dw, dh);
+                    self.screen_show(sres, Rect { x: 0, y: 0, w: dw, h: dh });
                     self.scanout = Scanout::Composed;
                 }
                 if structural {
@@ -9084,16 +9246,38 @@ impl Comp {
     /// composed path a GL blit's frame exists only host-side, so its
     /// placement is flushed but never transferred over -- except where the
     /// card itself stands on it, since the card's pixels are guest pixels.
-    fn upload(&mut self, r: Rect, carve_gl: bool) {
+    ///
+    /// A push a stall kept from the display is owed to it (`owed_pump`).
+    fn upload(&mut self, r: Rect, carve_gl: bool) -> Push {
         let (dw, dh) = (self.gpu.width, self.gpu.height);
         let r = r.intersect(Rect { x: 0, y: 0, w: dw, h: dh });
         if r.is_empty() {
-            return;
+            return Push::Landed;
         }
         let res = match &self.screen {
             Some(s) => s.res,
-            None => return,
+            None => return Push::Refused,
         };
+        let sent = self.upload_to(res, r, carve_gl);
+        match sent {
+            Push::Landed => self.owed.landed(r),
+            Push::Kept => self.owed.push(r),
+            Push::Refused => {}
+        }
+        sent
+    }
+
+    /// The last display command's outcome, as a push's.
+    fn pushed(&self, answer: Result<(), Error>) -> Push {
+        match answer {
+            Ok(()) => Push::Landed,
+            Err(_) if self.stall_kept() => Push::Kept,
+            Err(_) => Push::Refused,
+        }
+    }
+
+    fn upload_to(&mut self, res: u32, r: Rect, carve_gl: bool) -> Push {
+        let (dw, dh) = (self.gpu.width, self.gpu.height);
         let menu = self.menu;
         let fx = menu.as_ref().and_then(|m| self.menu_effects_for(m));
         let card = menu.as_ref().map_or(Rect::ZERO, |m| self.menu_card_shown(m));
@@ -9108,8 +9292,8 @@ impl Comp {
         };
         let offset = |q: Rect| ((q.y as u64) * (dw as u64) + q.x as u64) * 4;
         if plan.is_none() && holes.is_empty() {
-            let _ = self.gpu.transfer_then_flush(res, offset(r), r.x, r.y, r.w, r.h);
-            return;
+            let answer = self.gpu.transfer_then_flush(res, offset(r), r.x, r.y, r.w, r.h);
+            return self.pushed(answer);
         }
         // Nothing is laid on without a save to take it off again.
         let laid = match plan {
@@ -9127,8 +9311,10 @@ impl Comp {
                 m.reach = rect_union(m.reach, p.touch);
             }
         }
+        let mut sent = Push::Landed;
         if holes.is_empty() {
-            let _ = self.gpu.transfer_then_flush(res, offset(r), r.x, r.y, r.w, r.h);
+            let answer = self.gpu.transfer_then_flush(res, offset(r), r.x, r.y, r.w, r.h);
+            sent = self.pushed(answer);
         } else {
             let mut pieces = pane::subtract_rects(r, &holes);
             if laid.is_some() {
@@ -9140,13 +9326,16 @@ impl Comp {
                 }
             }
             for q in pieces {
-                let _ = self.gpu.transfer(res, offset(q), q.x, q.y, q.w, q.h);
+                let answer = self.gpu.transfer(res, offset(q), q.x, q.y, q.w, q.h);
+                sent = self.pushed(answer).worse(sent);
             }
-            let _ = self.gpu.flush(res, r.x, r.y, r.w, r.h);
+            let answer = self.gpu.flush(res, r.x, r.y, r.w, r.h);
+            sent = self.pushed(answer).worse(sent);
         }
         if let Some(p) = laid {
             self.fx_save_restore(p.save);
         }
+        sent
     }
 
     /// Copy screen-BUFFER rect `s` into the save scratch, row after row.
@@ -9268,7 +9457,7 @@ impl Comp {
             let _ = self.restore_under(r);
             self.upload(r, false);
         } else {
-            let _ = self.gpu.flush(res, r.x, r.y, r.w, r.h);
+            self.screen_show(res, r);
         }
         self.cost_add(Cost::Flush, t0);
     }
@@ -9306,7 +9495,7 @@ impl Comp {
                     };
                     for (i, r) in rects.iter().enumerate() {
                         if !r.is_empty() {
-                            let _ = self.gpu.flush(ids[i], r.x, r.y, r.w, r.h);
+                            self.direct_show(ids[i], *r);
                         }
                     }
                 }
@@ -11651,10 +11840,10 @@ fn ctx_hostmem_backing(c: &WarpCtx) -> u64 {
     mem.saturating_add(img)
 }
 
-/// Whether `c` may be given `bytes` more of the hostmem window. Not while its fence
-/// is poisoned: what it destroys then stays in the window, and in the broker's
-/// ledger, until the poison clears (GPU-DESIGN 4.5.15), and is charged here no
-/// more, so a mint and a destroy repeated would take all of both.
+/// Whether `c` may be given `bytes` more of the hostmem window. What it destroyed is
+/// charged here no more. The broker still has it until no chain can reach it, and
+/// charges the context meanwhile (`lictor::objects::Objects::host_room`). Nothing at
+/// all while its fence is poisoned: that may never end (GPU-DESIGN 4.5.15).
 fn ctx_hostmem_room(c: &WarpCtx, bytes: u64) -> bool {
     !c.fence_poisoned && ctx_hostmem_backing(c).saturating_add(bytes) <= WARP_CTX_HOSTMEM_MAX
 }
@@ -11873,13 +12062,14 @@ impl Comp {
             AdoptSrc::Bo => {
                 let k = self.gpu.set_scanout(g.res_id, w, h).is_ok();
                 if k {
-                    let _ = self.gpu.flush(g.res_id, 0, 0, w, h);
+                    self.bound_res = g.res_id;
+                    self.direct_show(g.res_id, Rect { x: 0, y: 0, w, h });
                 }
                 k
             }
             // W-4 C: the Img arm IS the vk steady state (a rotating
             // swapchain makes this the per-frame path), so its bind+flush
-            // pair rides one wait. The Bo arm stays sequential -- it runs
+            // pair is one request. The Bo arm stays sequential -- it runs
             // once per source switch, never per frame.
             AdoptSrc::Img { stride } => self
                 .gpu
@@ -11888,6 +12078,11 @@ impl Comp {
         };
         if ok {
             self.bound_res = g.res_id;
+            // The answer is the bind's. A stall inside an accepted pair met
+            // its flush.
+            if self.stall_kept() {
+                self.owed.direct(g.res_id);
+            }
         }
         ok
     }
@@ -11943,6 +12138,10 @@ impl Comp {
         if !matches!(g.kind, AdoptSrc::Img { .. }) {
             return;
         }
+        // It has drawn again, which is what it was asked for.
+        if let Some(s) = self.surf_mut(n) {
+            s.draw_owed = false;
+        }
         let (w, h) = (g.w, g.h); // == the surface's (gl_adoption pins it)
         let mut presented = false;
         // Timed as its own census row (round-6 F7): this is the
@@ -11957,6 +12156,9 @@ impl Comp {
             #[cfg(feature = "test-mode")]
             {
                 self.poke_hist_bind[Self::poke_hist_slot(bns)] += 1;
+            }
+            if !bound {
+                self.bind_kept(n);
             }
             if bound {
                 say!(
@@ -11999,11 +12201,12 @@ impl Comp {
                     self.poke_hist_bind[Self::poke_hist_slot(bns)] += 1;
                 }
                 if !ok {
+                    self.bind_kept(n);
                     return; // refused flip: keep the old frame on screen
                 }
             } else {
                 let tf = Instant::now();
-                let _ = self.gpu.flush(g.res_id, 0, 0, w, h);
+                self.direct_show(g.res_id, Rect { x: 0, y: 0, w, h });
                 let fns = tf.elapsed().as_nanos() as u64;
                 self.cost_add_ns(Cost::PokeFlush, fns);
                 #[cfg(feature = "test-mode")]
@@ -12347,6 +12550,7 @@ impl Comp {
         };
         let created = if buffer {
             self.gpu.resource_create_3d(
+                0,
                 res_id,
                 PIPE_BUFFER,
                 VIRGL_FORMAT_R8_UNORM,
@@ -12361,6 +12565,7 @@ impl Comp {
             )
         } else {
             self.gpu.resource_create_3d(
+                0,
                 res_id,
                 PIPE_TEXTURE_2D,
                 VIRGL_FORMAT_B8G8R8A8_UNORM,
@@ -12793,6 +12998,7 @@ impl Comp {
     const WDIAG_CTL_NO_RECORD: u32 = 14;
     const WDIAG_CTL_NOT_VIRGL: u32 = 15;
     const WDIAG_RECORD_VANISHED: u32 = 16;
+    const WDIAG_HOST_SHARE: u32 = 17;
 
     /// #218 one-shot diagnostic: the FIRST refused build per ctx names the
     /// failing arm + its parameters. Gated on the ctx latch, never the
@@ -12847,7 +13053,7 @@ impl Comp {
     /// reverse unwind on any failure. Size is the client's declared backing
     /// length; the kernel envelope + the client's own shared-map budget
     /// bound it -- the server checks only page alignment and non-zero.
-    /// A `false` return leaves the mint record untouched HERE: the create3d
+    /// An `Err` leaves the mint record untouched HERE: the create3d
     /// ctl arm consumes it (#218), so every refusal family -- including the
     /// parse arms that never reach this function -- reclaims the slot at
     /// one chokepoint.
@@ -12857,6 +13063,7 @@ impl Comp {
         ctx_pub: u32,
         bo_pub: u32,
         conn: u64,
+        payer: u64,
         target: u32,
         format: u32,
         bind: u32,
@@ -12868,7 +13075,7 @@ impl Comp {
         samples: u32,
         flags: u32,
         size: u64,
-    ) -> bool {
+    ) -> Result<(), u32> {
         if size == 0 || size % PAGE != 0 {
             self.wbo_diag_once(
                 ctx_pub,
@@ -12882,7 +13089,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(E_IO);
         }
         // The backing is CLIENT-DECLARED, and nothing downstream charges
         // it: the kernel mint is tapestryd's (TCB, I-32-exempt) and the
@@ -12913,7 +13120,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(E_IO);
         }
         let px = (w as u64)
             .checked_mul(h.max(1) as u64)
@@ -12942,7 +13149,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(E_IO);
         }
         // NO create-time lower bound on the backing, and this is deliberate --
         // a brace here was added with the F1 [P0] fix and REMOVED by the
@@ -12992,7 +13199,7 @@ impl Comp {
                         last_level,
                         size,
                     );
-                    return false;
+                    return Err(E_IO);
                 }
             };
             // I-32 guest-family cap (bos + rings + leaked; see
@@ -13045,7 +13252,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(E_IO);
         }
         if count_fail {
             self.wbo_diag_once(
@@ -13060,7 +13267,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(E_IO);
         }
         if no_mint {
             self.wbo_diag_once(
@@ -13075,7 +13282,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(E_IO);
         }
         // Already built? create3d is once per BO -- benign, but SAY so:
         // this was the one silent refusal arm, and a silent arm is where
@@ -13094,7 +13301,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(E_IO);
         }
 
         let fd = unsafe { t_dma_create_gpu_bo(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
@@ -13111,7 +13318,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(E_IO);
         }
         let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
         let (va, nsegs) = self
@@ -13131,7 +13338,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(E_IO);
         }
 
         // Every failure arm from here unwinds the DEVICE state in reverse
@@ -13158,19 +13365,16 @@ impl Comp {
         let res_id = self.res_seq;
         #[cfg(feature = "test-mode")]
         self.test_stall_take(conn, StallAim::Mint);
-        if self
-            .gpu
-            .resource_create_3d(
-                res_id, target, format, bind, w, h, d, array, last_level, samples, flags,
-            )
-            .is_err()
-        {
+        if let Err(e) = self.gpu.resource_create_3d(
+            payer, res_id, target, format, bind, w, h, d, array, last_level, samples, flags,
+        ) {
             unwind(&mut self.gpu, &mut self.va, 0, res_id);
+            let share = e == Error::TooManyResources;
             self.wbo_diag_once(
                 ctx_pub,
                 conn,
-                Self::WDIAG_DEV_CREATE,
-                "dev-create",
+                if share { Self::WDIAG_HOST_SHARE } else { Self::WDIAG_DEV_CREATE },
+                if share { "host-share" } else { "dev-create" },
                 target as i64,
                 format,
                 w,
@@ -13178,7 +13382,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(host_mint_errno(e));
         }
         if self.gpu.ctx_attach_resource(dev_ctx, res_id).is_err() {
             // A stalled attach may have linked host-side: detach too.
@@ -13195,7 +13399,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(E_IO);
         }
         if self
             .gpu
@@ -13215,7 +13419,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(E_IO);
         }
 
         let c = self.wctx_mut(ctx_pub, conn).unwrap();
@@ -13261,7 +13465,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return false;
+            return Err(E_IO);
         }
         // #204 census: track the backed high-water on BOTH axes -- count
         // (what MAX_WARP_BOS_PER_CTX gates) and bytes (what
@@ -13288,7 +13492,7 @@ impl Comp {
         if ctx_bytes_peak > self.warp_bo_bytes_peak {
             self.warp_bo_bytes_peak = ctx_bytes_peak;
         }
-        true
+        Ok(())
     }
 
     /// #218 server half: remove a minted-but-unbuilt BO record whose
@@ -13537,7 +13741,7 @@ impl Comp {
         let res_id = self.res_seq;
         let hr = match self.gpu.mint_host3d_ring(res_id, venus_ctx, len, 0) {
             Ok(hr) => hr,
-            Err(_) => return Err(E_IO),
+            Err(e) => return Err(host_mint_errno(e)),
         };
         self.warp_ring_seq = self.warp_ring_seq.wrapping_add(1);
         if self.warp_ring_seq == 0 {
@@ -14105,7 +14309,7 @@ impl Comp {
         let res_id = self.res_seq;
         let hr = match self.gpu.mint_host3d_ring(res_id, venus_ctx, len, mem_id) {
             Ok(hr) => hr,
-            Err(_) => return Err(E_IO),
+            Err(e) => return Err(host_mint_errno(e)),
         };
         // Disclosure floor (the alloc_weave rule): nothing says the host cleared
         // the memory behind a fresh blob, so it could carry a prior client's
@@ -14348,12 +14552,8 @@ impl Comp {
             self.res_seq = 1;
         }
         let res_id = self.res_seq;
-        if self
-            .gpu
-            .create_presentable(res_id, venus_ctx, len, mem_id)
-            .is_err()
-        {
-            return Err(E_IO);
+        if let Err(e) = self.gpu.create_presentable(res_id, venus_ctx, len, mem_id) {
+            return Err(host_mint_errno(e));
         }
         self.warp_img_seq = self.warp_img_seq.wrapping_add(1);
         if self.warp_img_seq == 0 {
@@ -18275,6 +18475,17 @@ impl Conn {
                     comp.rb_last_parked_ms, comp.rb_last_exec_ms
                 ),
             );
+            // The host memory of textures and buffers, whatever backing was declared
+            // (vote M117): a program's share and the whole, what all have now, and
+            // the most that one program and that all have had.
+            let t = comp.gpu.texture_use();
+            let _ = core::fmt::write(
+                &mut s,
+                format_args!(
+                    "tex-share {} tex-whole {} tex-now {} tex-peak {} tex-peak-all {}\n",
+                    lictor::limits::PROGRAM_TEXTURE_MAX, lictor::limits::TEXTURE_MAX, t.all, t.program_peak, t.all_peak
+                ),
+            );
             // ROUND-3 F4: the per-ctx ctl got a runtime width report and its
             // global sibling -- widened by six lines in the same arc -- got
             // only an ordering convention. Same check, same reason: a
@@ -19221,6 +19432,19 @@ impl Conn {
                     self.err(tag, p9::E_AGAIN)
                 };
             }
+            // The whole engine stalls for that many ms, so no gate on the caller
+            // could bound it: the broker takes it only on a boot whose command
+            // line declares it, which no client writes.
+            if let Some(ms) = s.strip_prefix("warp-stall-for ") {
+                let Ok(ms) = ms.parse::<u32>() else {
+                    return self.err(tag, p9::E_INVAL);
+                };
+                return if comp.gpu.test_stall_for(ms) {
+                    p9::build_rwrite(&mut self.out_buf, tag, a.count)
+                } else {
+                    self.err(tag, p9::E_AGAIN)
+                };
+            }
             if s == "warp-hold on" || s == "warp-hold off" || s == "warp-abandon" {
                 // #178: both levers act ONLY on the caller's own ctx. They
                 // ship (`default = ["test-mode"]`) and this ctl is mode
@@ -19430,7 +19654,16 @@ impl Conn {
                 // the arm it took (`present` records the arm).
                 let t0 = Instant::now();
                 comp.cost_arm = Cost::PresentOther;
+                let stalls = comp.gpu.stalls;
+                if let Some(s) = comp.surf_mut(n) {
+                    s.draw_owed = false;
+                }
                 let r = self.present(comp, n, a.data);
+                let kept = r.is_err() && failure_cause(stalls, comp.gpu.stalls, comp.gpu.engine) == FailureCause::Stall;
+                if let Some(s) = comp.surf_mut(n) {
+                    s.draw_owed |= kept;
+                    comp.draws_owed |= kept;
+                }
                 let arm = comp.cost_arm;
                 comp.cost_add(arm, t0);
                 if repainting {
@@ -19896,10 +20129,11 @@ impl Conn {
             .wbo(id, self.conn_id)
             .map(|(c, _)| c.pub_id)
             .ok_or(p9::E_NOENT)?;
-        if comp.wbo_create(
+        comp.wbo_create(
             ctx_pub,
             id,
             self.conn_id,
+            lictor::texture::payer(self.peer_stripes),
             target,
             format,
             bind,
@@ -19911,11 +20145,7 @@ impl Conn {
             samples,
             flags,
             size,
-        ) {
-            Ok(())
-        } else {
-            Err(E_IO)
-        }
+        )
     }
 
     /// The W2d transfer verb tail: `<level> <x> <y> <z> <w> <h> <d>
@@ -21102,7 +21332,11 @@ impl Conn {
                     AdoptSrc::Bo => "GL",
                     AdoptSrc::Img { .. } => "img",
                 };
-                if comp.direct_bind_adopted(&g, w, h) {
+                let bound = comp.direct_bind_adopted(&g, w, h);
+                if !bound {
+                    comp.bind_kept(n);
+                }
+                if bound {
                     // Verdict-gated (round-4 F4): this line is the gate's
                     // bind WITNESS, so it reports the EVENT -- SET_SCANOUT's
                     // response consults the renderer, and a refusal used to
@@ -21176,8 +21410,8 @@ impl Conn {
                     // replace renders nothing -- without this the display
                     // keeps the stale composed frame until later client
                     // damage covers it (the lingering-dead-pane symptom).
-                    let _ = comp.gpu.flush(res, 0, 0, w, h);
                     comp.bound_res = res;
+                    comp.direct_show(res, Rect { x: 0, y: 0, w, h });
                     comp.scanout = Scanout::Direct(n);
                     comp.pending_direct = None;
                     comp.pending_bind_refused_said = false;
@@ -21390,6 +21624,7 @@ impl Conn {
                                     return Err(E_IO);
                                 }
                                 if comp.comp_health_tick() {
+                                    comp.owed.landed(op.dst);
                                     comp.screen_flush_rect(op.dst);
                                     comp.composed_gpu += 1;
                                     comp.cost_arm = Cost::PresentComposedBo;
@@ -21526,6 +21761,7 @@ impl Conn {
                     if comp.comp_health_tick() {
                         took_gpu = true;
                         for op in &ops {
+                            comp.owed.landed(op.dst);
                             acc_gpu = Some(rect_union(acc_gpu.unwrap_or(Rect::ZERO), op.dst));
                         }
                     }

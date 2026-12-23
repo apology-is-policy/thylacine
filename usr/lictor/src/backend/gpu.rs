@@ -2368,11 +2368,18 @@ impl Gpu {
     /// `flane_va` is the fenced lane's mapping slot -- allocated only when
     /// VIRGL negotiates (a 2D device never sees a fence-bearing command;
     /// the seam answers E_OPNOTSUPP), so plain boots pay nothing (Warp-2d).
+    /// `host_memory`: the device's host memory window may be used. Not after an
+    /// earlier broker of this boot ended without unmapping what it had there: a
+    /// device reset leaves those regions in QEMU's window, over memory it has
+    /// freed, and QEMU aborts, and the VM with it, when a new one takes the
+    /// same name. Vulkan needs the window, so it is not offered then either
+    /// (vote M118).
     pub fn probe(
         bar_window_va: u64,
         ring_va: u64,
         flane_va: u64,
         blob_probe_va: u64,
+        host_memory: bool,
     ) -> Result<Gpu, Error> {
         let pci = unsafe { PciDev::claim(VIRTIO_DEVICE_ID_GPU, bar_window_va) }.map_err(|e| {
             say!("tapestryd: gpu PCI claim/map failed {:?}", e);
@@ -2452,8 +2459,15 @@ impl Gpu {
         };
         let flane_pa = flane.as_ref().map_or(0, |f| f.paddr());
         // V-3b-1c: the persistent hostmem ring-offset allocator, sized to the
-        // hostmem BAR's shm region (shm id 1). None on a device without it.
-        let hostmem = pci.shm_region(1).map(|(_, len)| crate::extents::Extents::new(len));
+        // hostmem BAR's shm region (shm id 1). None on a device without it, and
+        // where it may not be used.
+        let hostmem = pci
+            .shm_region(1)
+            .filter(|_| host_memory)
+            .map(|(_, len)| crate::extents::Extents::new(len));
+        if !host_memory && pci.shm_region(1).is_some() {
+            say!("lictor: Vulkan is off until the machine restarts: an earlier lictor may have left host memory mapped");
+        }
 
         if irq.mode() == PciIrqMode::Intx { unsafe { let _ = r8(isr_va); } }
         dsb_sy();
@@ -2713,8 +2727,10 @@ impl Gpu {
         // caps-venus file) for the vn_renderer backend's instance gate -- the
         // ranked virgl blob above is the wrong shape for it. Fetch only a
         // populated enumerated venus capset (size 0 = a listed-but-absent id).
+        // Not where the host memory window may not be used: a client that read it
+        // would find every ring and every mapping refused.
         if let Some((vver, vsize)) = venus_info {
-            if vsize > 0 {
+            if vsize > 0 && (self.hostmem.is_some() || self.pci.shm_region(1).is_none()) {
                 match self.get_capset(VIRTIO_GPU_CAPSET_VENUS, vver, vsize) {
                     Ok(blob) => {
                         self.venus_capset_blob = blob;
@@ -2895,7 +2911,7 @@ impl Gpu {
             say!("tapestryd: gpu host3d-map skipped (F_RESOURCE_BLOB not offered)");
             return Ok(());
         }
-        if self.pci.shm_region(1).is_none() {
+        if self.hostmem.is_none() {
             say!("tapestryd: gpu host3d-map skipped (no hostmem shm region)");
             return Ok(());
         }
@@ -3609,6 +3625,12 @@ impl Gpu {
             return false;
         }
         self.owe_free(OwedFree::new(resource_id, None, true))
+    }
+
+    /// Whether `owe_unsent_free` would take the free of `resource_id`.
+    pub fn may_owe(&self, resource_id: u32) -> bool {
+        !self.condemned_overflowed && !self.condemned[..self.condemned_n].iter().any(|e| e.res == resource_id)
+            && self.owed_frees.len() < crate::objects::MAX_OBJECTS
     }
 
     /// A free of `resource_id` is owed: the resource may still be on the device.
@@ -4481,9 +4503,9 @@ impl Gpu {
         }
     }
 
-    /// W-4 C: the steady-state rotated-poke paint as ONE wait -- the blob
-    /// bind and its display flush queued back-to-back before waiting either,
-    /// so the pair completes in one pacing quantum. The bind's verdict is the
+    /// W-4 C: the steady-state rotated-poke paint as one request -- the blob
+    /// bind and its display flush, each waited for on a virgl device (the only
+    /// one with a blob scanout). The bind's verdict is the
     /// return (a refusal latches exactly as `set_scanout_blob`'s does, and
     /// makes the already-queued flush a harmless no-op on a resource the
     /// display does not reference); the flush's verdict has no consumer at
@@ -4522,6 +4544,20 @@ impl Gpu {
         stride: u32,
         drain: bool,
     ) -> Result<(), Error> {
+        // As `transfer_then_flush`: not a pair where the flush may read back
+        // behind a client's queue.
+        if self.virgl {
+            if self.scanout_blob_answer(resource_id, w, h, format, stride) != Ok(VIRTIO_GPU_RESP_OK_NODATA) {
+                return Err(Error::Hardware);
+            }
+            if drain {
+                self.drain_condemned(resource_id);
+            }
+            let shown = self.flush(resource_id, 0, 0, w, h);
+            // The client's answer is the bind's, and it reads a stall that met
+            // the flush from the reply's Stats. The restore waits for both.
+            return if drain { Ok(()) } else { shown };
+        }
         let req_va = self.req(REQ_OFF)?;
         let req2_va = self.req(REQ2_OFF)?;
         unsafe {
@@ -4641,7 +4677,13 @@ impl Gpu {
     /// rect, queued before waiting either (one pacing quantum, not two).
     /// The controlq is consumed in submission order, so the flush paints
     /// the bytes the transfer just landed, exactly as the sequential form.
-    /// Both call sites discard the pair's verdicts; anomalies are said.
+    ///
+    /// On a virgl device the two are sent one after the other. A display
+    /// backend that reads the scanout back does so while the flush is
+    /// decoded, behind every GPU job queued before it, and holds the whole
+    /// VM meanwhile. A command's answer comes after the jobs queued before
+    /// it, so a flush sent after the upload's answer finds them done; one
+    /// queued beside the upload is decoded at once.
     pub fn transfer_then_flush(
         &mut self,
         resource_id: u32,
@@ -4651,6 +4693,10 @@ impl Gpu {
         w: u32,
         h: u32,
     ) -> Result<(), Error> {
+        if self.virgl {
+            self.transfer(resource_id, offset, x, y, w, h)?;
+            return self.flush(resource_id, x, y, w, h);
+        }
         let req_va = self.req(REQ_OFF)?;
         let req2_va = self.req(REQ2_OFF)?;
         unsafe {

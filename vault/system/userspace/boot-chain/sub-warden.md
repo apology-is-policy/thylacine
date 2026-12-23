@@ -16,7 +16,7 @@ design:
   - docs/MENAGERIE.md sections 3-6
   - docs/COMPOSITOR-SUPERVISION.md section 3
 created: 2026-08-04
-updated: 2026-12-15
+updated: 2026-12-22
 ---
 ## Trusted graphical seat bootstrap
 
@@ -41,6 +41,8 @@ crash restarts it with `start_compositor` under the driver budget
 the count (vote M92); an exit `EXIT_REFUSED` (the seat broker refused its
 connect, so the seat could not designate it) is retried on the same back-off
 without counting, for 30 s from the first refusal of a run, then counted once.
+A Lictor started after one that crashed, or that warden ended with a compositor which
+never became ready, is told so by a second argument (`RESTARTED_ARG`; [[sub-lictor]]).
 Each restart cuts the descriptor and DMA-only allowance from the gathered grant
 again, and the kernel designates the new incarnation only while the seat is
 NORMAL with no client. When the budget is spent the warden says so and exits 0:

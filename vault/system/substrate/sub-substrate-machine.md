@@ -12,7 +12,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md"]
 created: 2026-08-01
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -226,7 +226,7 @@ undeclared, and count a skip on what is undeclared and absent
 ([[sub-substrate-kernel-suite]]); `tools/test.sh` mirrors the same rules from
 its own environment ([[sub-substrate-gates]]). Every other token is appended
 before the walk, so a userspace reader with a short buffer (aurora and
-debug-probe read 256 bytes) still finds its own word where it was. Seven of
+debug-probe read 256 bytes) still finds its own word where it was. Some of
 those are test levers. `THYLACINE_TEST_LATCH_DEAD=1` appends
 `thylacine.test-latch-dead`, which a test-mode tapestryd reads to arm the GPU
 broker's dead-engine latch ([[sub-lictor]]; the gate is
@@ -248,6 +248,12 @@ past its deadline (`tools/interactive/ls-gpu-gap-late.exp`).
 `THYLACINE_TEST_SET_ASIDE=1` appends `thylacine.test-set-aside`, which has a test-mode
 Lictor take one free of its first retire as refused
 (`tools/interactive/ls-gpu-set-aside.exp`).
+`THYLACINE_TEST_STALL_FOR=1` appends `thylacine.test-stall-for`, which allows
+`warp-prove stall MS` to have a test-mode Lictor stall its engine for that long
+(`tools/interactive/ls-gpu-stall.exp`, `ls-halcyon-session-stall.exp`).
+`THYLACINE_TEST_BRINGUP_DEATH=1` appends `thylacine.test-bringup-death`, which has a
+test-mode tapestryd end before it serves while the device offers Vulkan
+(`tools/warp/warp-pair-restart.exp`).
 `THYLACINE_TEST_EPISODE_DEATH=1` appends `thylacine.test-episode-death`, which has a
 test-mode tapestryd end in the boot's first trusted episode
 (`tools/interactive/ls-graphical-sak-client-death.exp`).

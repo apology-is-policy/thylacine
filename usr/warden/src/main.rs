@@ -679,7 +679,7 @@ fn supervise(m: &Manifest, grant: &BoundResources, node_name: &str,
 
     let mut restarts = 0u32;
     loop {
-        let outcome = run_once(m, grant, residents);
+        let outcome = run_once(m, grant, residents, restarts > 0);
         match next_step(outcome, m.restart, restarts) {
             SuperviseStep::Settle(d) => {
                 match d {
@@ -892,7 +892,8 @@ fn start_compositor(grant: &BoundResources) -> Started {
 /// line) is reaped for its exit code. Returns the run's outcome;
 /// `supervise` applies the restart policy. The confer inputs are recomputed each
 /// attempt (pure functions of the grant -- cheap; a restart re-confers cleanly).
-fn run_once(m: &Manifest, grant: &BoundResources, residents: &mut Residents) -> RunOutcome {
+/// `again`: an earlier run of this driver crashed or was ended.
+fn run_once(m: &Manifest, grant: &BoundResources, residents: &mut Residents, again: bool) -> RunOutcome {
     let desc = match grant.to_descriptor() {
         Ok(d) => d,
         Err(e) => {
@@ -926,6 +927,9 @@ fn run_once(m: &Manifest, grant: &BoundResources, residents: &mut Residents) -> 
 
     let mut cmd = Command::new(bin.as_str());
     cmd.arg(desc).caps(T_CAP_HW_CREATE | extra).allowance(allow);
+    if again && m.name == "lictor" {
+        cmd.arg(libdriver::supervise::RESTARTED_ARG);
+    }
     // A persistent service serves a namespace -- it posts a /srv listener (netd
     // posts /srv/net for joey to mount at /net), which requires
     // PROC_FLAG_MAY_POST_SERVICE. The warden confers it here, one hop: joey

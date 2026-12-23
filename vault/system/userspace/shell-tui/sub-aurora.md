@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/AURORA-CONFIG.md", "docs/HALCYON.md section 14.3"]
 created: 2026-08-04
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## Compositor gone: the console re-attaches (December 15, M86 d)
 
@@ -217,8 +217,8 @@ persisted setting back to automatic, a failed window-size write degrades
 clients to their own probe.
 
 **A present failure is a dropped frame, not a death.** The dirty rows stay
-set so the next pass re-renders and re-presents; only a long run of
-consecutive failures exits. A dead compositor answers `Gone`, and aurora
+set so the next pass re-renders and re-presents; only failures without a break
+for 60 s exit (libtapestry's `PresentWatch`, longer than any GPU stall). A dead compositor answers `Gone`, and aurora
 re-attaches instead of exiting (the first section).
 
 **A too-large font steps down rather than failing.** A persisted size that

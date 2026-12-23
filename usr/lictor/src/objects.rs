@@ -3,6 +3,7 @@
 //! command streams are additionally scoped by the backend's context attachments;
 //! this ledger is not a claim to validate an arbitrary GPU command language.
 use alloc::vec::Vec;
+use crate::limits::{CTX_HOSTMEM_MAX, CTX_HOST_OBJECTS, PROGRAM_TEXTURE_MAX, TEXTURE_MAX};
 
 pub const TRUSTED_ID_START: u32 = 0x8000_0000;
 /// The service's own resources. No client names one (`valid_id`), and each has
@@ -31,7 +32,7 @@ pub enum Kind { Resource, Context }
 pub enum Error { Invalid, Missing, Busy, Full, WrongOwner }
 
 #[derive(Clone, Copy)]
-struct Object { owner: u64, id: u32, kind: Kind, retiring: bool, serial: u64, born_in: u32 }
+struct Object { owner: u64, id: u32, kind: Kind, retiring: bool, serial: u64, born_in: u32, bytes: u64, payer: u64, texture: u64 }
 #[derive(Clone, Copy)]
 struct Attachment { owner: u64, ctx: u32, res: u32 }
 
@@ -67,6 +68,8 @@ pub struct Objects {
     next_serial: u64,
     entries: Vec<Object>,
     attachments: Vec<Attachment>,
+    /// The most texture memory one program has had, and all of them with the compositor.
+    texture_peak: (u64, u64),
 }
 impl Objects {
     fn valid_id(id: u32) -> bool { id != 0 && id < TRUSTED_ID_START }
@@ -76,14 +79,58 @@ impl Objects {
         if self.entries.len() == MAX_OBJECTS { return Err(Error::Full); }
         let serial = self.next_serial.checked_add(1).ok_or(Error::Full)?;
         self.next_serial = serial;
-        self.entries.push(Object { owner, id, kind, retiring: false, serial, born_in: 0 });
+        self.entries.push(Object { owner, id, kind, retiring: false, serial, born_in: 0, bytes: 0, payer: 0, texture: 0 });
         Ok(())
     }
-    /// A host blob is minted under a context, with or without a later attach.
-    pub fn reserve_in(&mut self, owner: u64, id: u32, ctx: u32) -> Result<(), Error> {
+    /// A host blob of `bytes` is minted under a context, with or without a later attach.
+    pub fn reserve_in(&mut self, owner: u64, id: u32, ctx: u32, bytes: u64) -> Result<(), Error> {
         self.reserve(owner, id, Kind::Resource)?;
-        self.entries.last_mut().unwrap().born_in = ctx;
+        let o = self.entries.last_mut().unwrap();
+        (o.born_in, o.bytes) = (ctx, bytes);
         Ok(())
+    }
+    /// Whether `ctx` may be given a host object of `bytes`. The compositor charges
+    /// a context for the objects it has; one it gave back is charged here, until
+    /// the device has let go of it and the entry is gone. Its free is a debt for as
+    /// long as the context's own work runs, and nothing else would stop a program
+    /// that allocates and frees meanwhile. A context that owes nothing is the
+    /// compositor's to judge.
+    pub fn host_room(&self, ctx: u32, bytes: u64) -> bool {
+        let (mut count, mut held, mut owes) = (0, bytes, false);
+        for o in self.entries.iter().filter(|o| o.born_in == ctx) {
+            count += 1;
+            held = held.saturating_add(o.bytes);
+            owes |= o.retiring;
+        }
+        !owes || (held <= CTX_HOSTMEM_MAX && count < CTX_HOST_OBJECTS)
+    }
+    /// A texture or a buffer of `bytes` in the host's memory (`texture::host_bytes`),
+    /// charged to `payer` (`texture::payer`; 0 is the compositor) until the entry is gone.
+    pub fn reserve_texture(&mut self, owner: u64, id: u32, payer: u64, bytes: u64) -> Result<(), Error> {
+        self.reserve(owner, id, Kind::Resource)?;
+        let o = self.entries.last_mut().unwrap();
+        (o.payer, o.texture) = (payer, bytes);
+        let (own, all) = self.textures(payer);
+        if payer != 0 { self.texture_peak.0 = self.texture_peak.0.max(own); }
+        self.texture_peak.1 = self.texture_peak.1.max(all);
+        Ok(())
+    }
+    /// The texture memory `payer` has, and all of it. One given back counts until the
+    /// device has let go of it, as in `host_room`.
+    fn textures(&self, payer: u64) -> (u64, u64) {
+        self.entries.iter().fold((0u64, 0u64), |(own, all), o| {
+            (own.saturating_add(if o.payer == payer { o.texture } else { 0 }), all.saturating_add(o.texture))
+        })
+    }
+    /// Whether `payer` may be given `bytes` more. The compositor always may: its screens
+    /// count in the whole, so what they take is refused to a program and never to them.
+    pub fn texture_room(&self, payer: u64, bytes: u64) -> bool {
+        let (own, all) = self.textures(payer);
+        payer == 0 || (own.saturating_add(bytes) <= PROGRAM_TEXTURE_MAX && all.saturating_add(bytes) <= TEXTURE_MAX)
+    }
+    /// All the texture memory now, then the most one program and all have had.
+    pub fn texture_census(&self) -> (u64, u64, u64) {
+        (self.textures(0).1, self.texture_peak.0, self.texture_peak.1)
     }
     /// Whether a stream on `ctx` can reach `res`. Asked of retiring objects too:
     /// the link outlives the retirement until the device has dropped it. Only a
@@ -254,6 +301,60 @@ mod tests {
         }
     }
     #[test]
+    fn what_a_context_gave_back_is_charged_until_the_entry_is_gone() {
+        const MIB: u64 = 1 << 20;
+        let mut o = Objects::default();
+        o.reserve(1, 3, Kind::Context).unwrap();
+        o.reserve_in(1, 7, 3, 160 * MIB).unwrap();
+        assert!(o.host_room(3, 64 * MIB), "a context that owes nothing is the compositor's to judge");
+        let ticket = o.retire(1, 7, Kind::Resource).unwrap();
+        assert!(!o.host_room(3, 64 * MIB), "160 owed and 64 more pass the budget");
+        assert!(o.host_room(3, 32 * MIB), "160 owed and 32 more are the budget");
+        assert!(o.host_room(4, 192 * MIB), "another context pays for none of it");
+        o.retired(ticket).unwrap();
+        assert!(o.host_room(3, 192 * MIB), "the entry is gone, and the charge with it");
+    }
+    #[test]
+    fn a_context_that_owes_is_bounded_by_number_too() {
+        let mut o = Objects::default();
+        for id in 1..CTX_HOST_OBJECTS as u32 { o.reserve_in(1, id, 3, 4096).unwrap(); }
+        o.retire(1, 1, Kind::Resource).unwrap();
+        assert!(o.host_room(3, 4096), "one short of the bound");
+        o.reserve_in(1, CTX_HOST_OBJECTS as u32, 3, 4096).unwrap();
+        assert!(!o.host_room(3, 4096), "at the bound, whatever the bytes");
+    }
+    #[test]
+    fn a_programs_textures_have_a_share_and_a_freed_one_counts_until_it_is_gone() {
+        const QUARTER: u64 = PROGRAM_TEXTURE_MAX / 4;
+        let mut o = Objects::default();
+        for id in 1..=4 {
+            assert!(o.texture_room(7, QUARTER), "{id}");
+            o.reserve_texture(1, id, 7, QUARTER).unwrap();
+        }
+        assert!(!o.texture_room(7, 4096), "the share is spent");
+        assert!(o.texture_room(8, PROGRAM_TEXTURE_MAX), "another program pays for none of it");
+        assert!(o.texture_room(0, TEXTURE_MAX), "the compositor's own is never refused");
+        let ticket = o.retire(1, 2, Kind::Resource).unwrap();
+        assert!(!o.texture_room(7, 4096), "given back, and the device still has it");
+        o.retired(ticket).unwrap();
+        assert!(o.texture_room(7, QUARTER) && !o.texture_room(7, QUARTER + 1), "gone, and its charge with it");
+        assert_eq!(o.texture_census(), (3 * QUARTER, PROGRAM_TEXTURE_MAX, PROGRAM_TEXTURE_MAX));
+    }
+    #[test]
+    fn every_program_and_the_compositor_share_one_whole() {
+        let mut o = Objects::default();
+        o.reserve_texture(1, 1, 0, 1 << 20).unwrap();
+        assert_eq!(o.texture_census(), (1 << 20, 0, 1 << 20), "a screen is no program's");
+        let mut id = 1;
+        while o.texture_room(100 + u64::from(id), PROGRAM_TEXTURE_MAX) {
+            id += 1;
+            o.reserve_texture(1, id, 99 + u64::from(id), PROGRAM_TEXTURE_MAX).unwrap();
+        }
+        assert_eq!(u64::from(id), TEXTURE_MAX / PROGRAM_TEXTURE_MAX, "the screen's mebibyte leaves one program short");
+        assert!(o.texture_room(200, PROGRAM_TEXTURE_MAX - (1 << 20)) && !o.texture_room(200, PROGRAM_TEXTURE_MAX - (1 << 20) + 1));
+        assert!(o.texture_room(0, PROGRAM_TEXTURE_MAX), "and the compositor may pass the whole");
+    }
+    #[test]
     fn a_retirement_that_left_nothing_is_undone_and_only_by_its_own_ticket() {
         let mut o = Objects::default();
         o.reserve(1, 3, Kind::Context).unwrap();
@@ -339,18 +440,18 @@ mod tests {
     fn a_blob_is_held_by_the_context_it_was_minted_under_with_no_attach() {
         let mut o = Objects::default();
         o.reserve(1, 3, Kind::Context).unwrap();
-        o.reserve_in(1, 7, 3).unwrap();
+        o.reserve_in(1, 7, 3, 0).unwrap();
         assert!(o.holds(3, 7));
         assert!(!o.holds(4, 7));
         o.retire(1, 7, Kind::Resource).unwrap();
         assert!(o.holds(3, 7), "still, while it retires");
-        assert_eq!(o.reserve_in(1, 7, 3), Err(Error::Busy));
+        assert_eq!(o.reserve_in(1, 7, 3, 0), Err(Error::Busy));
     }
     #[test]
     fn a_blob_born_in_a_destroyed_context_is_held_by_no_context_given_its_id() {
         let mut o = Objects::default();
         o.reserve(1, 3, Kind::Context).unwrap();
-        o.reserve_in(1, 7, 3).unwrap();
+        o.reserve_in(1, 7, 3, 0).unwrap();
         o.retire(1, 7, Kind::Resource).unwrap();
         let ticket = o.retire(1, 3, Kind::Context).unwrap();
         assert!(o.holds(3, 7), "a destroy not yet answered proves nothing");
@@ -417,7 +518,7 @@ mod tests {
         o.reserve(1, 7, Kind::Context).unwrap();
         o.reserve(1, 3, Kind::Context).unwrap();
         assert!(!o.holds(3, 7), "7 here is a context");
-        o.reserve_in(1, 7, 3).unwrap();
+        o.reserve_in(1, 7, 3, 0).unwrap();
         assert!(o.holds(3, 7));
     }
     #[test]
@@ -426,7 +527,7 @@ mod tests {
         for ctx in [3, 4, 5] { o.reserve(1, ctx, Kind::Context).unwrap(); }
         o.reserve(1, 10, Kind::Resource).unwrap();
         o.reserve(1, 11, Kind::Resource).unwrap();
-        o.reserve_in(1, 12, 5).unwrap();
+        o.reserve_in(1, 12, 5, 0).unwrap();
         o.attach(1, 3, 10).unwrap();
         o.attach(1, 4, 11).unwrap();
         o.attach(1, 4, 10).unwrap();
@@ -459,7 +560,7 @@ mod tests {
         o.reserve(1, 3, Kind::Context).unwrap();
         o.reserve(1, 4, Kind::Context).unwrap();
         for res in [7, 8, 9] { o.reserve(1, res, Kind::Resource).unwrap(); }
-        o.reserve_in(1, 10, 4).unwrap();
+        o.reserve_in(1, 10, 4, 0).unwrap();
         o.reserve(2, 5, Kind::Context).unwrap();
         o.reserve(2, 11, Kind::Resource).unwrap();
         o.attach(1, 3, 7).unwrap();

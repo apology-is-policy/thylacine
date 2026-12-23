@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## The re-attach's pace (December 15, M86 d)
 
@@ -35,6 +35,13 @@ same pace with a sleep between tries. Host tests
 `the_last_try_falls_on_the_bound_and_then_it_ends`,
 `a_poll_for_wait_ms_never_wakes_before_the_try` and
 `the_keepers_horizon_bounds_the_default_re_attach`.
+
+`PresentWatch` is the patience of a renderer whose presents fail (2026-12-22).
+`failed(now)` says to give up once at least 240 have failed and `PRESENT_GIVE_UP_MS` (60 s)
+has passed since the first; `landed` starts it afresh. A GPU stall refuses every direct
+present for up to 30 s, and the bare count of 240 it replaces was about 4 s of one. Host
+tests `a_stall_the_broker_ends_never_ends_a_renderer` and
+`presents_that_never_succeed_end_it_after_the_bound`.
 
 `FirstConnect` is the patience of a console renderer's first connect, which may
 come while the keeper is between two incarnations. `failed(now, &e)` gives the

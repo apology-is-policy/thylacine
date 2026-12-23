@@ -7,3 +7,11 @@ pub const COMPOSITOR_CTX: u32 = 0x100;
 /// may hold, in bytes. The compositor charges a client by it; the broker takes
 /// no single host object larger.
 pub const CTX_HOSTMEM_MAX: u64 = 192 * 1024 * 1024;
+/// The most host objects one rendering context may name at once: 256 of device
+/// memory, 64 rings, 16 images (the compositor asserts the sum).
+pub const CTX_HOST_OBJECTS: usize = 336;
+/// The most host GPU memory that the textures and buffers of one program may take, and
+/// that those of every program may take beside the compositor's own (vote M117).
+pub const PROGRAM_TEXTURE_MAX: u64 = 1 << 30;
+pub const TEXTURE_MAX: u64 = 3 << 30;
+const _: () = assert!(PROGRAM_TEXTURE_MAX < TEXTURE_MAX);

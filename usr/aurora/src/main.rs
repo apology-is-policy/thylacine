@@ -55,7 +55,8 @@ use libthyla_rs::{
 };
 use render::{render_rows, Metrics};
 use tapestry::{
-    FirstConnect, Reattach, Rect, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FRAME, TEV_KEY,
+    FirstConnect, PresentWatch, Reattach, Rect, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
+    TEV_FRAME, TEV_KEY,
 };
 use vt::Vt;
 
@@ -641,8 +642,7 @@ pub extern "C" fn rs_main() -> i64 {
     // set so the next pass re-renders + re-presents. Real compositor death
     // ends the event stream (the wait_event exit above); this backstop only
     // catches a live-stream-but-presents-never-succeed wedge.
-    let mut present_fails: u32 = 0;
-    const PRESENT_FAILS_FATAL: u32 = 240;
+    let mut presents = PresentWatch::new();
     // #55: a reweave hands the damage pass one FULL frame (BG-fill the whole
     // slot + render every row + present(None)) instead of the rect path --
     // the new generation's slots are zeroed, so the margins need the fill.
@@ -1083,7 +1083,7 @@ pub extern "C" fn rs_main() -> i64 {
                             full_fill = true;
                             prev_cursor = None;
                             hold.cut();
-                            present_fails = 0;
+                            presents.landed();
                             dmg_seen = 0;
                             say!("aurora: console re-attached {}x{} cells ({}x{} px)", cols, rows, w, h);
                             console = Console::Up(s);
@@ -1171,18 +1171,18 @@ pub extern "C" fn rs_main() -> i64 {
                     console = console_gone();
                     continue 'pass;
                 }
-                present_fails += 1;
-                if present_fails <= 3 || present_fails % 64 == 0 {
-                    say!("aurora: FAIL present {:?} ({} consecutive); frame dropped", e, present_fails);
+                let wedged = presents.failed(monotonic_ns());
+                if presents.fails() <= 3 || presents.fails() % 64 == 0 {
+                    say!("aurora: FAIL present {:?} ({} consecutive); frame dropped", e, presents.fails());
                 }
-                if present_fails >= PRESENT_FAILS_FATAL {
+                if wedged {
                     say!("aurora: presents failing persistently; exiting");
                     return 1;
                 }
                 // full_fill + dirty (rows AND ui) stay set: the retry
                 // re-fills + re-composes the next slot.
             } else {
-                present_fails = 0;
+                presents.landed();
                 hold.painted();
                 full_fill = false;
                 ui.dirty = false;
@@ -1230,18 +1230,18 @@ pub extern "C" fn rs_main() -> i64 {
                     console = console_gone();
                     continue 'pass;
                 }
-                present_fails += 1;
-                if present_fails <= 3 || present_fails % 64 == 0 {
-                    say!("aurora: FAIL present {:?} ({} consecutive); frame dropped", e, present_fails);
+                let wedged = presents.failed(monotonic_ns());
+                if presents.fails() <= 3 || presents.fails() % 64 == 0 {
+                    say!("aurora: FAIL present {:?} ({} consecutive); frame dropped", e, presents.fails());
                 }
-                if present_fails >= PRESENT_FAILS_FATAL {
+                if wedged {
                     say!("aurora: presents failing persistently; exiting");
                     return 1;
                 }
                 // Keep the dirty rows + prev_cursor: slots rotate per
                 // present, so the retry MUST re-render before re-presenting.
             } else {
-                present_fails = 0;
+                presents.landed();
                 hold.painted();
                 for d in term.dirty[r0..r1].iter_mut() {
                     *d = false;

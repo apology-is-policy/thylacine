@@ -28,7 +28,7 @@ abis: []
 design:
   - "docs/UTOPIA-SHELL-DESIGN.md sections 5-10"
 created: 2026-08-03
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## October 1 spawn and foreground recheck
 
@@ -124,7 +124,7 @@ is not an error. ls-3b leg (o) witnesses both removals and both successes.
 **Haul and Imperium (2026-09-17).** `mount /srv/NAME PATH [ANAME]` connects
 a byte service, attaches it through SYS_ATTACH_9P_SRV, and mounts the returned
 root in the calling shell's Territory. `unmount PATH` removes that entry.
-Failures set `$status` and `$errstr`; they are not automatically printed.
+Failures set `$status` and `$errstr`; like any built-in's they are not printed.
 `abdicate` exits the elevated shell, allowing the imperium root to revoke the
 whole scope. Foreground external execution passes console bytes through while
 the child owns input, so the imperium key reaches the trusted episode.
@@ -521,9 +521,18 @@ level up.
 Two dispositions, deliberately separated. A *command's* failure — a bad
 argument, a missing file, a failed spawn — is not an error: it sets `$status`
 (127 for a spawn failure, the bash convention) plus `$errstr` and returns
-`Ok(Normal)`, so the implicit-fail discipline decides what happens next. An
+`Ok(Normal)`, so the implicit-fail discipline decides what happens next. A
+command that was not started also gets one line on the shell's stderr
+(`say_not_started`, vote M119), since it can say nothing itself: in front, behind
+(`&`), in a pipeline, in a command substitution, and when a redirect's target
+does not open (`not_run_line`, which shows a control character as `?`). An
 *evaluator* error — non-numeric arithmetic, division by zero, an unimplemented
 form, recursion exhaustion — is an `Err` carrying a span.
+
+`Env::emit_err` is the shell's stderr, as `emit_line` is its stdout: fd 2 where the
+shell holds one, the UART otherwise. A script's own error and the trace go there too.
+Both went to the UART until 2026-12-22, so on a pts they came out on the machine's
+console and not on the user's terminal.
 
 Depth exhaustion goes through the ordinary error channel, so a runaway
 recursion is a message and a prompt rather than a dead shell.
