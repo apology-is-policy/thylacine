@@ -124,6 +124,13 @@ python3 -I tools/test-magazines.py --mutants --logs <dir>
 # in a musl copy fails exactly the three kill-probe legs that read it.
 tools/test-host-boundaries.sh       # every checker beside tools/host-tests/*.c, 8 at once: 27 checkers, 174 legs, 167 s
 
+# Loom's ring code under real threads (loom.c and poll.c, cut out), and one driver
+# against the order rules. Clean on every build; run the long form after any change
+# to the drain, the wait, the fan-in, the chain or the SQPOLL loop: a stall there
+# is a lost wake, and seconds of it say more than a boot does.
+python3 -I tools/test-loom-threads.py --logs <dir> --seconds 60 --mutants     # --only NAME for one fault
+python3 -I tools/test-loom-ops.py --logs <dir> --rings 5000 --mutants
+
 # Warp-6 V-0 (the Venus gate). `warp-host.sh venus` boots the remote GL host
 # TWICE -- once with `venus=on,blob=on,hostmem=256M` and once WITHOUT -- and
 # passes only if capset id=4 (VENUS) is present in the first and ABSENT in the

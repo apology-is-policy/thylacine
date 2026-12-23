@@ -4,7 +4,7 @@ type: chg
 title: "B-4 audit round 6: the poll thread does not follow its owner's address space, and no ENTER sleeps over what it could take"
 date: 2026-12-23
 arc: arc-boosty
-commits: ["*(pending)*"]
+commits: ["973214c0c"]
 touched:
   - sub-kernel-loom
   - sub-kernel-burrow

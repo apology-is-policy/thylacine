@@ -72,6 +72,10 @@ code:
   - kernel/test/loom_private_fixture.h
   - tools/host-tests/loom-receipts.c
   - tools/test-loom-receipts.py
+  - tools/host-tests/loom-threads.c
+  - tools/test-loom-threads.py
+  - tools/host-tests/loom-ops.c
+  - tools/test-loom-ops.py
   - kernel/include/thylacine/loom.h
   - kernel/include/thylacine/loom_service_abi.h
   - tools/check-loom-service-abi.py
@@ -539,12 +543,23 @@ depend on one. What it owes is slots of the ring and not accepted entries, and i
 what it waits for. Both of its sleeps test `drive_gen`: the one for a sibling that is mid-submit did not until
 round 6, and that sibling can be at a server for as long as the server likes. Room the program makes by reaping
 is no event of the kernel's, so each ENTER compares `cq_head` with what the last one saw and tells the sleepers
-(`loom_note_reaps`). A host model with real threads, cut out of this file, stalls without either. The completion callback posts and records in one hold (R5-5), and owes the waiters' wake
+(`loom_note_reaps`). The completion callback posts and records in one hold (R5-5), and owes the waiters' wake
 inside it: once the op is terminal another thread can reap it, close the ring and free it, and
 `loom_free` waits only for a walk that is owed already. A mutation
 op's names are the submitter's `kmalloc` and end with its submit, because the frame is built by then.
 Witnesses: `9p_client.loom_streams_keep_their_ops`, `9p_client.loom_held_op_reaps_for_its_own`,
 `loom.held_ops_need_room`, and `loom_idle_for_test`, which counts both free lists.
+
+**The two host models.** `tools/test-loom-threads.py` cuts the ENTER, its wait, the fan-in, the completion,
+the reap, the re-arm, the chain, the free, the poll thread and the deferred wakes out of `loom.c` and
+`poll.c` and runs them with two or three program threads, two servers and the poll thread, under ASan and
+under ThreadSanitizer. Its server answers nothing while a driver of the ring could still take something, and
+its sleeper looks again only when it is woken, so a driver that sleeps over an entry, a stream's next shot or
+room it was not told of is a stall. `tools/test-loom-ops.py` runs one driver against the order rules, with no
+exception for when an entry was taken, and counts the op and chain lists after every step. Both run on every
+build; ten planted faults each in `tools/test-host-boundaries.sh`. Neither has the real 9P client or ARM's
+weaker ordering. A cut function that is renamed, or a new one that a cut one calls, needs its name in the
+driver's list.
 
 An entry that is done can go back to the list at any moment, by another thread's pass, and be taken
 again at once. So nobody touches an entry after marking it done: `loom_submit_one`, whose `sqe` may be
