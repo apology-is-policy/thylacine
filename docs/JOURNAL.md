@@ -22,6 +22,27 @@ needed the operator.
 
 
 ---
+## 2026-12-23, night (leda): B-4, audit rounds 4 to 7 -- each round's worst finding was in the fixes of the one before, until a model with real threads read them too
+
+Fourth run, on Opus 5.6, branch thylacine-leda, 671bd7e63 to 143abb2a8. The Mac belonged to others for all of it, so nothing here was built into an image or booted when this was written; the last green full boot is beb665011. Reviewers were Opus 5.6, reading only.
+
+**What the rounds found.** Round 4 (on 671bd7e63): the tree could not be built at all, because a host driver slices a function I had changed, and a third way round the confinement, a hard link made through a Loom ring. Round 5: three more reasons why the build or the first boot would have stopped. Round 6: a use of freed memory that round 5's own fix had made (the poll thread followed its owner's address space beside an exec). Round 7: nothing serious in round 6's fixes, and one older hang.
+
+**A ring's operations had no bound.** The reviewer said "outside the budget". Asking of each state of an operation what counts it gave the worse answer: a stream between two shots had no slot in the completion queue, was not finished, and was never given back, so one program could take the kernel's memory. It is as old as the streams and is on `main` (OPEN-BUGS B4-3). A ring has a fixed number of operations now, in pages of its own, paid for by its maker (4ad6817f0).
+
+**Vote 22 had done nothing.** A pipe that finds no memory was to answer ENOMEM. The dispatcher still flattened it to -1; the test sat below the dispatcher. Fixed in 38d493db6, with a program that makes the call.
+
+**The model.** From round 4 on every fix touched the same few sleeps and wakes, and each fix by reading was wrong or not enough. So the ring's functions were cut out of the kernel's sources and run with real threads on the host, with a server that answers nothing while a driver could still take something. It stalled at once on the code of rounds 4 and 5, and on round 5 with the reviewer's own one-line repair. It also found two bugs of the poll thread as old as the thread: an ENTER cleared the flag that asks for a wake, and the thread parked over work that was only finished. Both are on `main`; no program in the tree goes by that flag.
+
+**The model was wrong four times.** Its sleeper looked again by itself, which hid every missing wake. An excuse for one known gap hid that my fix for the gap was wrong. Two "ok" lines came from binaries of the build before. And every thread of its program went on calling ENTER, so it could not see round 7's hang, which needs a thread that only reads its completions. Each was found by asking why a planted fault survived. The models are drivers of every build now (7de0e0f38).
+
+**A fix that a later fix made useless.** Round 7's second kick made round 6's extra pass before the park redundant: 24 seeds could not tell whether it was there. It is out again.
+
+**Decided without a vote.** A LINK binds the next request of the ring whenever that is taken; until now it was forgotten if the first request's entry had already gone back. A wait for more completions than the queue holds is one for as many as it holds. A held request is still started when the caller already has what it waits for (LOOM.md 8.2).
+
+**Open.** The first boot of all of this, with 60 planted faults. A ring's charge does not follow its owner through exec (B4-6). The Loom specs have to be run again on kora, which did not answer this night.
+
+---
 ## 2026-12-22, evening (leda): B-4's kernel half and its Pouch half, three audit rounds, ten votes -- each round found a way out of the confinement that the one before had not asked about
 
 Third run of the day, on Opus 5.6, branch thylacine-leda, e70167cd7 to 671bd7e63. Reviewers were Opus 5.6 too, so what they brought was a fresh reading and not another family of model. Nothing is pushed and nothing is on `main`.
