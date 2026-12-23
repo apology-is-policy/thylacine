@@ -358,9 +358,9 @@ spawn-environment witness read `environ` to the end. The host test
 first window of such a file.
 
 A read longer than the kernel's 4 KiB stack scratch (`SYS_RW_STACK`) goes
-through a transient bounce buffer charged to the caller, and when that charge
-or its allocation is refused the kernel shortens the read to 4 KiB instead of
-failing it (`sys_read_handler`). 4 KiB still holds any whole rendering today's
+through a transient bounce buffer charged to the caller, or past its budget to the
+user pool, and when neither has room the kernel shortens the read to 4 KiB instead
+of failing it (`sys_read_staged`; a conversation's read is refused). 4 KiB still holds any whole rendering today's
 buffers produce. A render buffer grown past 4 KiB would break that: a
 shortened read would return a cut rendering that does not fill the 8 KiB
 buffer, so the refusal would not see it.
