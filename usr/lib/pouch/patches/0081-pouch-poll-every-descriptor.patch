@@ -4,11 +4,12 @@ The kernel's poll took 64 entries at most and now takes 1024 (POLL_MAX_NFDS), as
 process can have descriptors, which is Linux's bound too.
 
   src/select/poll.c     The same bound; the scratch arrays are as long as the caller's.
+      POLLRDNORM and POLLWRNORM mean POLLIN and POLLOUT: they asked for nothing.
   src/select/select.c   No bound of its own. Two answers were wrong: it counted descriptors
       where POSIX and Linux count bits, and a descriptor named only in the third set was
       waited for, so that its hangup ended the call and read as a timeout. No descriptor
       here has an exceptional condition: one named there has to be open, and is not waited
-      for.
+      for. And it cleared whole sets, where a caller's may be only as long as it needs.
 
 Witnesses: tools/test-pouch-net.py (any_number_can_be_watched, select_answers_what_was_asked)
 and its faults in tools/host-tests/netd/faults.py; the kernel's poll.max_nfds and
@@ -44,7 +45,18 @@ diff -ruN a/src/select/poll.c b/src/select/poll.c
   *
   * Fast path: when no tagged fd is present, the original pristine
   * shape is preserved -- SYS_poll runs against the caller's array
-@@ -66,11 +64,6 @@
+@@ -55,6 +53,10 @@
+  * POLLHUP (the service was tombstoned) is not an EOF and is not touched. An
+  * AF_INET socket is an untagged fd, and netd answers for it.
+  *
++ * POLLRDNORM and POLLWRNORM are POLLIN and POLLOUT by other names (POSIX: all
++ * data here is normal data). The kernel knows the one name, so whoever asks by
++ * the other goes the way of the tagged ones too, and is answered as asked.
++ *
+  * Reference: docs/POUCH-DESIGN.md sec 14 row 16c-pre, 0015-pouch-
+  * poll-tag.patch. */
+ #include <poll.h>
+@@ -66,10 +68,7 @@
  #include "_pouch_socket.h"
  #include "_pouch_signal.h"
  
@@ -52,11 +64,25 @@ diff -ruN a/src/select/poll.c b/src/select/poll.c
 - * already rejects nfds > 64 at sys_poll_for_proc; we mirror to bound
 - * the stack allocation. */
 -#define POUCH_POLL_NFDS_MAX 64u
--
++#define NORMAL (POLLRDNORM | POLLWRNORM)
+ 
  /* A mask means SYS_NOTE_WAIT's poll form: the swap and the wait are one step, which is
   * what ppoll is for (ARCHITECTURE 8.8.3). */
- hidden int __pouch_poll_wait(struct pollfd *k, nfds_t n, int ms, const sigset_t *mask)
-@@ -125,9 +118,9 @@
+@@ -108,10 +107,11 @@
+ 	 * also force the slow path: the fast path would hand it to the kernel,
+ 	 * which returns POLLNVAL for fd < 0 (counted ready), defeating the
+ 	 * timeout and busy-spinning the caller. A tagged fd needs translation
+-	 * (R5-F3). */
++	 * (R5-F3), and so do the other names of POLLIN and POLLOUT. */
+ 	int needs_slow = 0;
+ 	for (nfds_t i = 0; i < n; i++) {
+-		if (fds[i].fd < 0 || (fds[i].fd & POUCH_SOCK_TAG) != 0) {
++		if (fds[i].fd < 0 || (fds[i].fd & POUCH_SOCK_TAG) != 0 ||
++		    (fds[i].events & NORMAL)) {
+ 			needs_slow = 1;
+ 			break;
+ 		}
+@@ -125,9 +125,9 @@
  	 * is EXCLUDED from the kernel array entirely (not merely set to -1) so it
  	 * cannot make the kernel return immediately -- only the live fds drive
  	 * the blocking poll, and the ignored entry reads revents 0. */
@@ -69,6 +95,28 @@ diff -ruN a/src/select/poll.c b/src/select/poll.c
  	nfds_t nk = 0;
  	for (nfds_t i = 0; i < n; i++) {
  		if (fds[i].fd < 0) {
+@@ -149,7 +149,8 @@
+ 			kfd = fds[i].fd;
+ 		}
+ 		kfds[nk].fd      = kfd;
+-		kfds[nk].events  = fds[i].events;
++		kfds[nk].events  = fds[i].events | (fds[i].events & POLLRDNORM ? POLLIN : 0) |
++		                   (fds[i].events & POLLWRNORM ? POLLOUT : 0);
+ 		kfds[nk].revents = 0;
+ 		map[nk] = i;
+ 		nk++;
+@@ -171,7 +172,10 @@
+ 			rev |= kfds[k].events & (POLLIN | POLLOUT);
+ 			rev &= ~POLLERR;
+ 		}
+-		fds[map[k]].revents = rev;
++		short asked = fds[map[k]].events;
++		if (rev & POLLIN) rev |= asked & POLLRDNORM;
++		if (rev & POLLOUT) rev |= asked & POLLWRNORM;
++		fds[map[k]].revents = rev & (asked | ~(POLLIN | POLLOUT));
+ 	}
+ 
+ 	return r;
 diff -ruN a/src/select/select.c b/src/select/select.c
 --- a/src/select/select.c
 +++ b/src/select/select.c
@@ -162,7 +210,20 @@ diff -ruN a/src/select/select.c b/src/select/select.c
  	if (rc < 0) return rc;
  
  	/* POLLNVAL anywhere fails the whole call, with the sets as they were: select has no
-@@ -95,24 +88,15 @@
+@@ -89,30 +82,25 @@
+ 		if (pfds[i].revents & POLLNVAL) return __syscall_ret(-EBADF);
+ 	}
+ 
+-	if (rfds) FD_ZERO(rfds);
+-	if (wfds) FD_ZERO(wfds);
+-	if (efds) FD_ZERO(efds);
++	/* The words that hold the first n bits and no more: a caller may have made its sets
++	 * only as long as it needs. */
++	for (int fd = 0; fd < n; fd += 8 * sizeof(long)) {
++		if (rfds) rfds->fds_bits[fd / (8 * sizeof(long))] = 0;
++		if (wfds) wfds->fds_bits[fd / (8 * sizeof(long))] = 0;
++		if (efds) efds->fds_bits[fd / (8 * sizeof(long))] = 0;
++	}
  
  	int count = 0;
  	for (int i = 0; i < npfd; i++) {

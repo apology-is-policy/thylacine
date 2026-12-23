@@ -4,6 +4,7 @@ use super::proc::*;
 use super::wire::*;
 use super::*;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration as Wait;
 
 const EINTR: i32 = 4;
@@ -24,6 +25,8 @@ const EADDRINUSE: i32 = 98;
 const EADDRNOTAVAIL: i32 = 99;
 const ENETDOWN: i32 = 100;
 const ECONNRESET: i32 = 104;
+const ECONNABORTED: i32 = 103;
+const ENOBUFS: i32 = 105;
 const EISCONN: i32 = 106;
 const ENOTCONN: i32 = 107;
 const ECONNREFUSED: i32 = 111;
@@ -35,7 +38,9 @@ const DGRAM: i32 = 2;
 const NONBLOCK: i32 = 0o4000;
 const CLOEXEC: i32 = 0o2000000;
 
+const OOB: i32 = 1;
 const PEEK: i32 = 2;
+const CTRUNC: i32 = 8;
 const TRUNC: i32 = 0x20;
 const DONTWAIT: i32 = 0x40;
 const WAITALL: i32 = 0x100;
@@ -50,6 +55,7 @@ const SO_BROADCAST: i32 = 6;
 const SO_SNDBUF: i32 = 7;
 const SO_RCVBUF: i32 = 8;
 const SO_KEEPALIVE: i32 = 9;
+const SO_REUSEPORT: i32 = 15;
 const SO_ACCEPTCONN: i32 = 30;
 const SO_PROTOCOL: i32 = 38;
 const SO_DOMAIN: i32 = 39;
@@ -63,6 +69,9 @@ const TCP_NODELAY: i32 = 1;
 const FIONREAD: i32 = 0x541B;
 const FIONBIO: i32 = 0x5421;
 const F_GETFL: i32 = 3;
+
+const RDNORM: u16 = 0x40;
+const WRNORM: u16 = 0x100;
 
 const HERE: [u8; 4] = [127, 0, 0, 1];
 const THERE: [u8; 4] = [10, 0, 0, 2];
@@ -325,7 +334,7 @@ fn a_stream_socket_is_born() {
 #[test]
 fn no_descriptor_is_left_behind() {
     let p = one();
-    p.lock().0.limit = 2;
+    p.lock().0.limit = 1;
     let s = socket(STREAM);
     assert_eq!(c!(ty_socket(2, STREAM, 0)), Err(EMFILE));
     assert_eq!(p.lock().0.open_fds(), 1);
@@ -444,13 +453,11 @@ fn accept_takes_flags_and_loses_no_call() {
         c!(ty_accept4(l, null(), std::ptr::null_mut(), 1)),
         Err(EINVAL)
     );
-    // With no descriptor to spare the call stays where it is.
+    // With no descriptor to spare the call stays where it is, and one is enough.
     p.lock().0.limit = 2;
     assert_eq!(accept(l), Err(EMFILE));
-    p.lock().0.limit = 3;
-    assert_eq!(accept(l), Err(EMFILE));
     assert_eq!(send(a, b"still here", 0), Ok(10));
-    p.lock().0.limit = 4;
+    p.lock().0.limit = 3;
     let s = c!(ty_accept4(
         l,
         null(),
@@ -472,6 +479,130 @@ fn accept_takes_flags_and_loses_no_call() {
     assert_eq!(c!(ty_fcntl(4, F_GETFL)), Ok(2));
 }
 
+/// With every conversation of the machine in use, whoever waits is told so and does not wait.
+#[test]
+fn a_call_with_no_place_for_it() {
+    let p = one();
+    let (l, port) = listener();
+    let a = socket(STREAM);
+    connect(a, HERE, port).unwrap();
+    let mut last = a;
+    let full = loop {
+        match c!(ty_socket(2, DGRAM, 0)) {
+            Ok(s) => last = s as i32,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(full, ENOBUFS);
+    for off in [0i32, 1] {
+        c!(ty_ioctl(l, FIONBIO, &mut { off } as *mut i32)).unwrap();
+        assert_eq!(poll(l, POLLIN, 0), POLLIN);
+        assert_eq!(accept(l), Err(ENOBUFS));
+    }
+    close(last);
+    assert_eq!(accept(l), Ok(last));
+    assert_eq!(accept(l), Err(EAGAIN));
+    drop(p);
+}
+
+#[test]
+fn two_that_wait_for_calls() {
+    let p = one();
+    let (l, port) = listener();
+    let (_, t) = p.thread(move || accept(l).unwrap());
+    let (_, u) = p.thread(move || accept(l).unwrap());
+    std::thread::sleep(Wait::from_millis(20));
+    let a = socket(STREAM);
+    connect(a, HERE, port).unwrap();
+    p.until("one has the call", |_| t.is_finished() || u.is_finished());
+    std::thread::sleep(Wait::from_millis(20));
+    assert!(t.is_finished() != u.is_finished());
+    let b = socket(STREAM);
+    connect(b, HERE, port).unwrap();
+    let (s, r) = (t.join().unwrap(), u.join().unwrap());
+    let mut from = [peer(s).unwrap(), peer(r).unwrap()];
+    let mut want = [me(a).unwrap(), me(b).unwrap()];
+    from.sort();
+    want.sort();
+    assert_eq!(from, want);
+}
+
+/// Another thread closes the socket while a call is on its way to the conversation by name,
+/// and a stranger gets the number.
+#[test]
+fn a_number_that_changed_hands() {
+    let p = one();
+    let odd = p.open_plain("/net/tcp/stats");
+    let port = std::cell::Cell::new(4000);
+    let calls: [(&'static str, &dyn Fn(i32) -> Result<usize, i32>); 5] = [
+        ("/ctl", &|s| bind(s, HERE, 99)),
+        ("/ctl", &|s| c!(ty_listen(s, 5))),
+        ("/ctl", &|s| connect(s, HERE, 99)),
+        ("/ctl", &|s| c!(ty_shutdown(s, 2))),
+        ("/status", &|s| {
+            option(s, SOL_SOCKET, SO_ACCEPTCONN).map(|_| 0)
+        }),
+    ];
+    for (file, call) in calls {
+        for again in [None, Some(false), Some(true)] {
+            let s = socket(STREAM);
+            let stranger = Arc::new(Mutex::new(None));
+            let his = stranger.clone();
+            p.lock().0.before = Some((
+                file,
+                Box::new(move |p| {
+                    close(s);
+                    if again.is_some() {
+                        *his.lock().unwrap() = Some(p.lock().0.us.socket("tcp").unwrap());
+                    }
+                    // The same descriptor may be another socket by now.
+                    if again == Some(true) {
+                        assert_eq!(socket(STREAM), s);
+                    }
+                }),
+            ));
+            assert_eq!(call(s), Err(EBADF), "{file} {again:?}");
+            assert!(p.lock().0.before.is_none());
+            if again == Some(true) {
+                close(s);
+            }
+            assert_eq!(p.lock().0.open_fds(), 1);
+            let his = stranger.lock().unwrap().take();
+            if let Some((n, fid)) = his {
+                let k = &mut p.lock().0;
+                assert!(k.us.cat(&format!("tcp/{n}/status")).starts_with("Closed"));
+                assert_eq!(k.us.end("tcp", n, "local"), "");
+                k.us.close(fid);
+            }
+        }
+    }
+    // The same with a call: it is the stranger's, and nobody here may have it.
+    for stranger in [false, true] {
+        let (l, _) = listener();
+        port.set(port.get() + 1);
+        let at = port.get();
+        p.lock().0.before = Some((
+            "/accept",
+            Box::new(move |p| {
+                close(l);
+                let us = &mut p.lock().0.us;
+                if stranger {
+                    let (n, _) = us.socket("tcp").unwrap();
+                    us.verb("tcp", n, &format!("announce 127.0.0.1!{at}"))
+                        .unwrap();
+                    let (m, _) = us.socket("tcp").unwrap();
+                    us.verb("tcp", m, &format!("connect 127.0.0.1!{at}"))
+                        .unwrap();
+                    (0..20).for_each(|_| us.turn());
+                }
+            }),
+        ));
+        assert_eq!(accept(l), Err(EBADF), "{stranger}");
+        assert_eq!(p.lock().0.open_fds(), 1);
+    }
+    close(odd);
+}
+
 #[test]
 fn a_dial_that_does_not_wait() {
     let p = pair();
@@ -479,6 +610,8 @@ fn a_dial_that_does_not_wait() {
     bind(l, [0; 4], 90).unwrap();
     c!(ty_listen(l, 5)).unwrap();
     assert_eq!(accept(l), Err(EAGAIN));
+    // Nor is the server asked to wait, only to say no.
+    assert!(!p.lock().0.calls.contains(&"read"));
     let s = socket(STREAM | NONBLOCK);
     p.lock().0.still = true;
     assert_eq!(connect(s, THERE, 80), Err(EINPROGRESS));
@@ -509,9 +642,60 @@ fn a_dial_that_does_not_wait() {
     // The flag can go, and a call can be taken without waiting.
     c!(ty_ioctl(s, FIONBIO, &mut 0i32 as *mut i32)).unwrap();
     assert_eq!(c!(ty_fcntl(s, F_GETFL)), Ok(2));
+    // Or come while a call is about to wait.
+    let (d, e) = (socket(STREAM), socket(STREAM));
+    bind(e, [0; 4], 0).unwrap();
+    c!(ty_listen(e, 5)).unwrap();
+    let stop = |fd, call: &dyn Fn() -> Result<i32, i32>| {
+        p.lock().0.still = true;
+        p.lock().0.before = Some((
+            "read",
+            Box::new(move |_| {
+                c!(ty_ioctl(fd, FIONBIO, &mut 1i32 as *mut i32)).unwrap();
+            }),
+        ));
+        let r = call();
+        p.lock().0.still = false;
+        r
+    };
+    assert_eq!(
+        stop(d, &|| connect(d, THERE, 81).map(|_| 0)),
+        Err(EINPROGRESS)
+    );
+    assert_eq!(stop(e, &|| accept(e)), Err(EAGAIN));
     connect(socket(STREAM), [10, 0, 0, 1], 90).unwrap();
     assert!(accept(l).is_ok());
     assert_eq!(accept(l), Err(EAGAIN));
+}
+
+#[test]
+fn a_failure_is_told_once() {
+    let p = pair();
+    let s = socket(STREAM | NONBLOCK);
+    let (null, mut n) = (std::ptr::null_mut(), 4);
+    for how in 0..3 {
+        assert_eq!(connect(s, THERE, 80), Err(EINPROGRESS));
+        assert_eq!(poll(s, POLLOUT, 5000), POLLOUT | POLLERR | POLLHUP);
+        // By SO_ERROR, unless there is nowhere to put it; or by the next connect, which
+        // dials nothing then.
+        if how == 0 {
+            let r = c!(ty_getsockopt(s, SOL_SOCKET, SO_ERROR, null, &mut n));
+            assert_eq!(r, Err(EFAULT));
+        }
+        if how < 2 {
+            assert_eq!(option(s, SOL_SOCKET, SO_ERROR), Ok(ECONNREFUSED));
+        } else {
+            assert_eq!(connect(s, THERE, 80), Err(ECONNREFUSED));
+        }
+        assert_eq!(poll(s, POLLOUT, 0), POLLOUT | POLLHUP);
+    }
+    // One that is ended from here has no error of its own.
+    p.lock().0.still = true;
+    let d = socket(STREAM);
+    let (_, t) = p.thread(move || connect(d, THERE, 80));
+    std::thread::sleep(Wait::from_millis(20));
+    assert_eq!(c!(ty_shutdown(d, 2)), Ok(0));
+    assert_eq!(t.join().unwrap(), Err(ECONNABORTED));
 }
 
 #[test]
@@ -557,6 +741,8 @@ fn a_wait_for_a_call_is_interrupted() {
     let (l, port) = listener();
     let (q, t) = p.thread(move || (accept(l), accept(l)));
     std::thread::sleep(Wait::from_millis(20));
+    // It holds nothing that a handler which jumps out of it would leave behind.
+    assert_eq!(p.lock().0.open_fds(), 1);
     q.note.store(true, Ordering::SeqCst);
     p.until("the note is taken", |_| !q.note.load(Ordering::SeqCst));
     let a = socket(STREAM);
@@ -778,10 +964,14 @@ fn the_other_end_of_a_name_must_be_the_same_net() {
     p.lock().0.mount = Some(8);
     assert_eq!(accept(l), Err(ENETDOWN));
     assert_eq!(c!(ty_listen(l, 1)), Err(ENETDOWN));
-    assert_eq!(me(l), Err(ENETDOWN));
     p.lock().0.mount = None;
-    assert_eq!(me(l), Err(ENETDOWN));
     assert_eq!(accept(l), Err(ENETDOWN));
+    assert_eq!(c!(ty_listen(l, 1)), Err(ENETDOWN));
+    // Its own ends the descriptor knows by itself, and with no other number to spare.
+    p.lock().0.limit = 2;
+    assert_eq!(me(l), Ok((HERE, port)));
+    assert_eq!(peer(l), Err(ENOTCONN));
+    p.lock().0.limit = 9;
     assert_eq!(p.lock().0.open_fds(), 2);
     p.lock().0.mount = Some(7);
     assert!(accept(l).is_ok());
@@ -847,6 +1037,14 @@ fn any_number_can_be_watched() {
         .all(|(i, f)| f.revents == [POLLIN, 0][i % 2]));
     all.push(ask(last));
     assert_eq!(c!(ty_poll(all.as_mut_ptr(), 1025, 0)), Err(EINVAL));
+    // POLLIN and POLLOUT have a second name each, and whoever asks by it is answered by it.
+    assert_eq!(poll(a, RDNORM, 0), 0);
+    assert_eq!(poll(b, RDNORM, 0), RDNORM);
+    assert_eq!(poll(b, RDNORM | POLLIN, 0), RDNORM | POLLIN);
+    assert_eq!(poll(b, RDNORM | POLLOUT, 0), RDNORM | POLLOUT);
+    assert_eq!(poll(a, RDNORM | WRNORM, 0), WRNORM);
+    assert_eq!(poll(a, POLLIN | WRNORM, 0), WRNORM);
+    assert_eq!(poll(socket(STREAM), WRNORM, 0), WRNORM | POLLHUP);
     drop(p);
 }
 
@@ -868,6 +1066,18 @@ fn select_answers_what_was_asked() {
         std::ptr::null_mut()
     ));
     assert_eq!((n, r, w, e), (Ok(2), bit(a), bit(a), 0));
+    // A set need not be longer than the number says.
+    let (mut r, mut w, mut e) = ([bit(a), !0], [0, !0], [bit(b), !0]);
+    let n = c!(ty_select(
+        64,
+        r.as_mut_ptr(),
+        w.as_mut_ptr(),
+        e.as_mut_ptr(),
+        &mut now
+    ));
+    assert_eq!(n, Ok(1));
+    assert_eq!((r, w, e), ([bit(a), !0], [0, !0], [0, !0]));
+    let (mut r, mut e): (u64, u64);
     // No descriptor has an exceptional condition: to ask for one waits, whatever else
     // the descriptor has to say, and the time given is the time waited.
     let s = socket(STREAM);
@@ -916,6 +1126,13 @@ fn a_file_is_no_socket() {
     assert_eq!(waiting(55), Err(9));
     assert_eq!(accept(55), Err(9));
     assert_eq!(accept(-1), Err(9));
+    // What is wrong with the transfer comes after what is wrong with the descriptor.
+    let long = [0u8; 40000];
+    for (fd, e) in [(55, EBADF), (f, ENOTSOCK)] {
+        assert_eq!(send(fd, &long, 0), Err(e));
+        assert_eq!(send(fd, b"x", OOB), Err(e));
+        assert_eq!(recv(fd, 9, OOB), Err(e));
+    }
 }
 
 #[test]
@@ -985,6 +1202,15 @@ fn what_a_socket_says_of_itself() {
     assert_eq!(option(u, TCP, TCP_NODELAY), Err(ENOPROTOOPT));
     assert_eq!(set(u, TCP, TCP_NODELAY, 1), Err(ENOPROTOOPT));
     assert_eq!(set(u, SOL_SOCKET, SO_BROADCAST, 1), Ok(0));
+    // What it can only be, it says that it is.
+    for fd in [s, u] {
+        for what in [SO_REUSEADDR, SO_REUSEPORT, SO_BROADCAST] {
+            assert_eq!(option(fd, SOL_SOCKET, what), Ok(1));
+        }
+    }
+    let ip = |fd| (option(fd, IP, IP_PKTINFO), option(fd, IP, IP_MTU_DISCOVER));
+    assert_eq!(ip(u), (Ok(1), Ok(2)));
+    assert_eq!(ip(s), (Err(ENOPROTOOPT), Err(ENOPROTOOPT)));
     assert_eq!(set(u, SOL_SOCKET, SO_RCVBUF, 1 << 20), Ok(0));
     assert_eq!(set(u, IP, IP_PKTINFO, 1), Ok(0));
     assert_eq!(set(s, IP, IP_PKTINFO, 1), Err(ENOPROTOOPT));
@@ -1029,6 +1255,7 @@ fn what_a_socket_says_of_itself() {
     assert_eq!(me(echo), Err(EOPNOTSUPP));
     assert_eq!(option(echo, SOL_SOCKET, SO_TYPE), Err(EOPNOTSUPP));
     assert_eq!(recv(echo, 9, WAITALL | PEEK), Err(EOPNOTSUPP));
+    assert_eq!(send(echo, &[0; 40000], 0), Err(EMSGSIZE));
     assert_eq!(p.lock().0.open_fds(), 4);
 }
 
@@ -1124,13 +1351,31 @@ fn a_datagram_in_pieces() {
     ));
     assert_eq!(r, Ok(9000));
     assert!(m[..9000] == whole[..] && m[9000..].iter().all(|&b| b == 0xaa));
-    // Room for control data that is too short is left alone.
-    assert_eq!(say(&[0, 9], &mut []), Ok(9));
-    let mut control = [0xaau8; 32];
-    let mut h = msg(&mut []);
-    (h.control, h.controllen) = (control.as_mut_ptr(), 31);
-    assert_eq!(c!(ty_recvmsg(a, &mut h, 0)), Ok(0));
-    assert_eq!((h.controllen, control), (0, [0xaa; 32]));
+    // Room for control data that is too short is left alone, and that is told. Its
+    // padding is not asked for.
+    for room in [0u32, 1, 27, 28, 31, 32, 64] {
+        assert_eq!(say(&[0, 9], &mut []), Ok(9));
+        let mut control = [0xaau8; 64];
+        let mut h = msg(&mut []);
+        (h.control, h.controllen) = (control.as_mut_ptr(), room);
+        assert_eq!(c!(ty_recvmsg(a, &mut h, 0)), Ok(0));
+        let fits = room >= 28;
+        let cut = if room > 0 && !fits { CTRUNC } else { 0 };
+        assert_eq!(h.flags, TRUNC | cut, "{room}");
+        let used = if fits { room.min(32) } else { 0 };
+        assert_eq!(h.controllen, used);
+        assert_eq!(control[used as usize..], [0xaa; 64][used as usize..]);
+        if fits {
+            assert_eq!((control[0], &control[24..28]), (28, &HERE[..]));
+        }
+    }
+    // Nor more pieces than there may be.
+    for n in [1025, -1] {
+        let mut h = msg(&mut []);
+        h.iovlen = n;
+        assert_eq!(c!(ty_recvmsg(a, &mut h, 0)), Err(EMSGSIZE));
+        assert_eq!(c!(ty_sendmsg(a, &h, 0)), Err(EMSGSIZE));
+    }
     // No room at all takes it too, and the answer may be its real length.
     assert_eq!(say(&[0, 9], &mut []), Ok(9));
     let r = take(a, &[]).unwrap();

@@ -52,6 +52,7 @@ static int mock_fstat(int fd, struct stat *st) { (void)fd; fstat_calls++; memset
 #define fstat mock_fstat
 #define __fstat mock_fstat
 #define openat tested_openat
+#include "fs-under-test.c"
 #include "descriptor-under-test.h"
 #include "openat-under-test.c"
 #undef openat

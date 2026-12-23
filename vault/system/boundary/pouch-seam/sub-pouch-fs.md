@@ -104,7 +104,8 @@ on it, and any flag is `EINVAL`. Otherwise the path opens `O_PATH` as
 `fchmodat`'s does, with `O_NOFOLLOW` under `AT_SYMLINK_NOFOLLOW`, which sets a
 link's own times. `AT_EMPTY_PATH` with `""` names the descriptor itself, or
 the working directory for `AT_FDCWD`, as Linux's `LOOKUP_EMPTY` does. A null
-path is `EFAULT` and a real dirfd with a name is `ENOTSUP` (P-3).
+path is `EFAULT`, and a dirfd beside a name goes by the rule of every `*at` call
+(`__pouch_path_len`, below).
 
 The kernel answers `EACCES` for every refusal, because -EPERM is the flat -1
 the seam reads as EIO. Only the touch (both times to the server's clock) is
@@ -235,7 +236,7 @@ the most: `openat.c` alone has three generations.
   open and closes the descriptor, except on EBADF: a peer thread closed it
   first and the number may already be another thread's (round 2). The
   helper is every successful exit's (plain, create, exists-already);
-  `tools/test-pouch-open-cloexec.py` pins each. A real dirfd is `ENOTSUP`;
+  `tools/test-pouch-open-cloexec.py` pins each. The dirfd: `__pouch_path_len`;
   `O_TMPFILE` is `ENOTSUP`.
 - The open flags for links (0059): `O_NOFOLLOW` and `O_PATH` are omode bits
   (`SYS_WALK_OPEN_NOFOLLOW` 0x20, `SYS_WALK_OPEN_OPATH` 0x80). A final link
@@ -257,7 +258,7 @@ the most: `openat.c` alone has three generations.
   descriptor or `-errno` and leaves `errno` as it found it (the `O_DIRECTORY`
   arm's `__fstat`, its one call that sets `errno`, is saved and restored
   around it; the hidden name, so a program's own `fstat` never runs inside
-  libc's open). `openat()` is the wrapper: a real dirfd is `ENOTSUP`, and otherwise it
+  libc's open). `openat()` is the wrapper: it checks a dirfd (`__pouch_path_len`), and otherwise it
   sets `errno` once from the body's answer. The macros' users are
   `__map_file` (the time zone, locale and catalog loaders), `fopen`,
   `__fopen_rb_ca` (`/etc/passwd`, `/etc/group`, `/etc/hosts` and the other
@@ -339,9 +340,13 @@ opened with the caller's omode, and the real `-errno` comes back. CL-1a
 kernel's calls take a directory, and the path as the caller gave it. The kernel
 joins the cwd, finds the parent and answers for the last component; the library
 checks only that there is a path, that it is not empty or past 1024 bytes, and
-that the directory descriptor is `AT_FDCWD`. Until 0082 it split the path itself
-and opened the parent `O_PATH`, so a process with no descriptor left could not
-remove its own temporary files, and `renameat` needed two.
+that the directory descriptor is `AT_FDCWD` or has no use: an absolute path takes
+any, a closed number included, as POSIX has it. A relative one beside a real
+directory is `ENOTSUP`, beside a file `ENOTDIR`, beside a closed number `EBADF`.
+Every `*at` call that exists here asks this one function. Until 0082 the library
+split the path itself and opened the parent `O_PATH`, so a process with no
+descriptor left could not remove its own temporary files, and `renameat` needed
+two.
 
 ### The trailing slash is the kernel's to judge
 
@@ -601,7 +606,7 @@ kernel resolves the path as Linux does for `AT_FDCWD`.
   0009 → 0021 change was a correctness fix and not just a simplification:
   the per-component loop was doing resolution work that belongs to the
   resolver.
-- **P-3** — every unsupported form fails loud: a real dirfd `ENOTSUP`,
+- **P-3** — every unsupported form fails loud: a relative path beside a real dirfd `ENOTSUP`,
   `O_TMPFILE` `ENOTSUP`, a trailing-slash create `EISDIR` (#86), an over-long
   path `ENAMETOOLONG`.
 

@@ -92,6 +92,7 @@ static char so_path[64];
 long __pouch_sys_open(const char *path, int flags, unsigned mode) {
  so_calls++; so_flags = flags; so_mode = mode; snprintf(so_path, sizeof so_path, "%s", path); return so_ret;
 }
+#include "fs-under-test.c"
 #include "descriptor-under-test.h"
 /* The helper itself, under its own name, beside the mock. */
 #define __pouch_sys_open tested_pouch_sys_open
@@ -176,7 +177,7 @@ int main(void) {
  /* openat() is the helper behind errno. */
  reset(); r_open = -ENOENT; CASE("wrapper-errno", tested_openat(AT_FDCWD, "/nope", O_RDONLY) == -1 && errno == ENOENT);
  reset(); CASE("wrapper-ok", tested_openat(AT_FDCWD, "/f", O_RDONLY) == 7 && errno == EDOM);
- reset(); CASE("wrapper-dirfd", tested_openat(3, "f", O_RDONLY) == -1 && errno == ENOTSUP && calls == 0);
+ reset(); fstat_mode = S_IFDIR; CASE("wrapper-dirfd", tested_openat(3, "f", O_RDONLY) == -1 && errno == ENOTSUP && calls == 0);
  reset(); r_create = 8; CASE("wrapper-mode", tested_openat(AT_FDCWD, "/f", O_WRONLY | O_CREAT, 0640) == 8 && (i = at(SYS_thyla_open_create)) >= 0 && args[i][4] == 0640);
 
  /* __map_file: one raw open, then a private read-only map of the whole file; the descriptor is closed either way. */

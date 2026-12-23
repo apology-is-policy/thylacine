@@ -101,6 +101,7 @@ static int mock_fstat(int fd, struct pouch_stat *st) {
 }
 #define fstat mock_fstat
 #define __fstat mock_fstat
+#include "fs-under-test.c"
 #include "descriptor-under-test.h"
 #define openat tested_openat
 #include "openat-under-test.c"
@@ -195,7 +196,15 @@ int main(void) {
  reset(); r_readlink = -EINVAL; CASE("readlink-not-link", tested_readlinkat(AT_FDCWD, "/f", buf, sizeof buf) == -1 && errno == EINVAL);
  reset(); r_readlink = -ENOENT; CASE("readlink-absent", tested_readlinkat(AT_FDCWD, "/nope", buf, sizeof buf) == -1 && errno == ENOENT);
  reset(); CASE("readlink-too-long", tested_readlinkat(AT_FDCWD, over, buf, sizeof buf) == -1 && errno == ENAMETOOLONG && calls == 0);
- reset(); CASE("readlink-dirfd", tested_readlinkat(3, "l", buf, sizeof buf) == -1 && errno == ENOTSUP && calls == 0);
+ reset(); fstat_mode = S_IFDIR; CASE("readlink-dirfd", tested_readlinkat(3, "l", buf, sizeof buf) == -1 && errno == ENOTSUP && calls == 0 && fstat_fd == 3);
+ /* An absolute path has no use for the descriptor, whatever it is. */
+ reset(); rl_target = "t"; CASE("readlink-absolute", tested_readlinkat(-9, "/l", buf, sizeof buf) == 1 && strcmp(paths[0], "/l") == 0 && fstat_calls == 0);
+ reset(); CASE("open-absolute", tested_openat(-9, "/f", O_RDONLY) == 7 && strcmp(paths[0], "/f") == 0 && fstat_calls == 0);
+ reset(); fstat_errno = EBADF; CASE("open-closed-dirfd", tested_openat(3, "f", O_RDONLY) == -1 && errno == EBADF && calls == 0);
+ reset(); CASE("chmod-absolute", tested_fchmodat(-9, "/f", 0600, 0) == 0 && strcmp(paths[0], "/f") == 0 && fstat_calls == 0);
+ reset(); fstat_mode = S_IFREG; CASE("chmod-file-dirfd", tested_fchmodat(3, "f", 0600, 0) == -1 && errno == ENOTDIR && calls == 0);
+ reset(); CASE("fstatat-absolute", __fstatat(-9, "/f", &st, 0) == 0 && strcmp(paths[0], "/f") == 0 && fstat_calls == 0);
+ reset(); fstat_mode = S_IFDIR; CASE("fstatat-dirfd", __fstatat(3, "f", &st, 0) == -1 && errno == ENOTSUP && calls == 0);
  /* The /proc whitelist still answers first, from the file's contents. */
  reset(); CASE("readlink-proc-first", tested_readlinkat(AT_FDCWD, "/proc/self/exe", buf, sizeof buf) == 10 && memcmp(buf, "/bin/hello", 10) == 0 && count(SYS_thyla_readlink) == 0 && (i = at(SYS_thyla_open)) >= 0 && strcmp(paths[i], "/proc/42/exe") == 0);
  printf("tests=%d failures=%d\n", checks, failures); return !!failures;

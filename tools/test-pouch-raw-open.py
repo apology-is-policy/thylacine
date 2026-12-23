@@ -55,7 +55,7 @@ disp=re.findall(r'(?m)^#define __SYSCALL_(?:NARGS_X|NARGS|CONCAT_X|CONCAT|DISP)\
 block=re.findall(r'(?s)\n#define SIOCGSTAMPNS_OLD 0x8907\n#endif\n(.*?)\n#ifdef SYS_wait4\n',sh);assert len(block)==1,'open block not found'
 assert block[0].count('#define sys_open(...)')==1 and block[0].count('#define sys_open_cp(...)')==1,block[0]
 (a.output/'rawopen-under-test.h').write_text('\n'.join(disp)+'\n'+block[0]+'\n')
-for source,dest in [('src/internal/_pouch_fs.h','fs-under-test.h'),('src/internal/_pouch_descriptor.h','descriptor-under-test.h'),('src/fcntl/openat.c','openat-under-test.c'),('src/time/__map_file.c','map-file-under-test.c'),('src/stdio/fopen.c','fopen-under-test.c')]:
+for source,dest in [('src/internal/_pouch_fs.h','fs-under-test.h'),('src/fcntl/_pouch_fs.c','fs-under-test.c'),('src/internal/_pouch_descriptor.h','descriptor-under-test.h'),('src/fcntl/openat.c','openat-under-test.c'),('src/time/__map_file.c','map-file-under-test.c'),('src/stdio/fopen.c','fopen-under-test.c')]:
  s=text(source)
  for h in ['syscall.h','_pouch_descriptor.h','_pouch_socket.h','_pouch_fs.h','stdio_impl.h']:s=re.sub(r'(?m)^#include "'+re.escape(h)+'"','/* host boundary */',s)
  (a.output/dest).write_text(s)

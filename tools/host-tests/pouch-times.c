@@ -68,7 +68,9 @@ static int mock_fstat(int fd, struct pouch_stat *st) {
  if (fstat_errno) { errno = fstat_errno; return -1; }
  st->st_mode = fstat_mode; return 0;
 }
+#define __fstat mock_fstat
 #define fstat mock_fstat
+#include "fs-under-test.c"
 #define utimensat tested_utimensat
 #include "utimensat-under-test.c"
 #undef utimensat
@@ -141,7 +143,8 @@ int main(void) {
  reset(); CASE("bad-flag-beside-nofollow", refused(tested_utimensat(AT_FDCWD, "/f", 0, AT_BOGUS | AT_SYMLINK_NOFOLLOW), EINVAL));
  reset(); CASE("bad-flag-before-efault", refused(tested_utimensat(AT_FDCWD, 0, 0, AT_BOGUS), EINVAL));
  reset(); CASE("cwd-null-path-efault", refused(tested_utimensat(AT_FDCWD, 0, 0, 0), EFAULT));
- reset(); CASE("dirfd-enotsup", refused(tested_utimensat(3, "f", 0, 0), ENOTSUP));
+ reset(); CASE("dirfd-absolute", tested_utimensat(-9, "/f", 0, 0) == 0 && strcmp(paths[0], "/f") == 0 && fstat_calls == 0);
+ reset(); fstat_mode = S_IFDIR; CASE("dirfd-enotsup", refused(tested_utimensat(3, "f", 0, 0), ENOTSUP));
  reset(); CASE("empty-path", refused(tested_utimensat(AT_FDCWD, "", 0, 0), ENOENT));
  reset(); CASE("too-long", refused(tested_utimensat(AT_FDCWD, over, 0, 0), ENAMETOOLONG));
  reset(); CASE("longest-path", tested_utimensat(AT_FDCWD, full, 0, 0) == 0 && args[0][2] == (long)POUCH_PATH_MAX);
@@ -153,7 +156,7 @@ int main(void) {
  reset(); CASE("empty-path-cwd", tested_utimensat(AT_FDCWD, "", 0, AT_EMPTY_PATH) == 0 && nums[0] == SYS_thyla_open && strcmp(paths[0], ".") == 0 &&
                 args[0][2] == 1 && args[0][3] == (long)POUCH_OPATH && wstat_is(7, A | M, 0) && closed(7));
  reset(); CASE("empty-flag-cwd-name", tested_utimensat(AT_FDCWD, "/f", 0, AT_EMPTY_PATH) == 0 && strcmp(paths[0], "/f") == 0 && wstat_is(7, A | M, 0));
- reset(); CASE("empty-flag-dirfd-name", refused(tested_utimensat(3, "f", 0, AT_EMPTY_PATH), ENOTSUP));
+ reset(); fstat_mode = S_IFDIR; CASE("empty-flag-dirfd-name", refused(tested_utimensat(3, "f", 0, AT_EMPTY_PATH), ENOTSUP));
  reset(); r_open = -ENOENT; CASE("absent", tested_utimensat(AT_FDCWD, "/nope", 0, 0) == -1 && errno == ENOENT && count(SYS_thyla_wstat) == 0 && count(SYS_close) == 0);
 
  /* The descriptor form: a null path with a real descriptor, no open, flags 0 only. */

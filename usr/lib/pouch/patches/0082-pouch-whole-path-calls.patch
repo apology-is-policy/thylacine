@@ -12,13 +12,22 @@ process with no descriptor left could not remove its own temporary files.
   src/fcntl/openat.c   O_CREAT is one SYS_OPEN_CREATE; the descriptor it answers with is the
       only one it takes.
 
+  src/unistd/{faccessat,readlinkat}.c, src/stat/{fstatat,fchmodat,utimensat}.c   The same
+      check as the calls above. An absolute path has no use for the directory descriptor,
+      whatever it is; it was refused beside a real one. A relative path beside one is
+      ENOTSUP for a directory, ENOTDIR for a file and EBADF for a closed number.
+
 Witnesses: tools/test-pouch-path-calls.py, -raw-open.py, -open-cloexec.py, -symlinks.py; on the
 device usr/pouch-hello/pouch-hello-fs.c (last component, full).
 
 diff -ruN a/src/fcntl/_pouch_fs.c b/src/fcntl/_pouch_fs.c
 --- a/src/fcntl/_pouch_fs.c
 +++ b/src/fcntl/_pouch_fs.c
-@@ -5,94 +5,12 @@
+@@ -2,97 +2,20 @@
+ #include <fcntl.h>
+ #include <errno.h>
+ #include <string.h>
++#include <sys/stat.h>
  #include "syscall.h"
  #include "_pouch_fs.h"
  
@@ -30,7 +39,6 @@ diff -ruN a/src/fcntl/_pouch_fs.c b/src/fcntl/_pouch_fs.c
 -	if (atfd != AT_FDCWD) return -ENOTSUP;   /* AT_FDCWD only at v1.0 (P-3) */
 -
 +	if (!path) return -EFAULT;
-+	if (atfd != AT_FDCWD) return -ENOTSUP;
  	size_t len = strnlen(path, POUCH_PATH_MAX + 1);
  	if (len == 0) return -ENOENT;
  	if (len > POUCH_PATH_MAX) return -ENAMETOOLONG;
@@ -52,7 +60,11 @@ diff -ruN a/src/fcntl/_pouch_fs.c b/src/fcntl/_pouch_fs.c
 -		 * to EISDIR at v1.0 -- the pre-#86 answer was EINVAL for all
 -		 * four, so this is strictly closer for two and no worse). */
 -		return -EISDIR;
--	}
++	if (path[0] != '/' && atfd != AT_FDCWD) {
++		struct stat st;
++		if (__fstat(atfd, &st) < 0) return -errno;
++		return S_ISDIR(st.st_mode) ? -ENOTSUP : -ENOTDIR;
+ 	}
 -
 -	/* Find the last '/' before the stripped end. Its right side is the
 -	 * leaf; its left side (or "." when there is none) is the parent
@@ -205,6 +217,17 @@ diff -ruN a/src/fcntl/openat.c b/src/fcntl/openat.c
  	}
  
  	/* Non-create open: one stalk-resolved open from the Territory root
+@@ -219,6 +189,9 @@
+ 		va_end(ap);
+ 	}
+ 
+-	if (fd != AT_FDCWD) { errno = ENOTSUP; return -1; }   /* AT_FDCWD only */
++	if (fd != AT_FDCWD) {
++		long len = __pouch_path_len(fd, filename);
++		if (len < 0) return __syscall_ret(len);
++	}
+ 	return __syscall_ret(__pouch_sys_open(filename, flags, mode));
+ }
 diff -ruN a/src/internal/_pouch_fs.h b/src/internal/_pouch_fs.h
 --- a/src/internal/_pouch_fs.h
 +++ b/src/internal/_pouch_fs.h
@@ -252,7 +275,7 @@ diff -ruN a/src/internal/_pouch_fs.h b/src/internal/_pouch_fs.h
  
  /* SYS_wstat valid-mask bits. A time bit alone is the file server's clock;
   * with its _SET bit, the struct timespec at x6 (atime, then mtime). */
-@@ -60,29 +64,9 @@
+@@ -60,29 +64,10 @@
  
  #define POUCH_PATH_MAX    1024u        /* SYS_OPEN_PATH_MAX */
  
@@ -281,11 +304,81 @@ diff -ruN a/src/internal/_pouch_fs.h b/src/internal/_pouch_fs.h
 - * is the discriminator. */
 -hidden int __pouch_leaf_is_dir_errno(const char *path);
 +/* The length of a path for the calls above, or -errno: EFAULT for no path,
-+ * ENOENT for an empty one, ENAMETOOLONG past the kernel's bound, ENOTSUP for a
-+ * real directory descriptor (AT_FDCWD only). */
++ * ENOENT for an empty one, ENAMETOOLONG past the kernel's bound. An absolute path
++ * has no use for atfd. A relative one starts at the current directory only:
++ * ENOTSUP for a descriptor of another one, EBADF or ENOTDIR for what is none. */
 +hidden long __pouch_path_len(int atfd, const char *path);
  
  #endif
+diff -ruN a/src/stat/fchmodat.c b/src/stat/fchmodat.c
+--- a/src/stat/fchmodat.c
++++ b/src/stat/fchmodat.c
+@@ -3,8 +3,8 @@
+  * wstat's authority is identity not rights, #47) then set the MODE axis.
+  * AT_SYMLINK_NOFOLLOW opens the final component without following it; if that
+  * is a symlink the answer is EOPNOTSUPP, as musl and glibc answer on Linux,
+- * because a link's mode is not changeable. Any other flag is EINVAL. A real
+- * dirfd -> ENOTSUP (P-3). The wstat's EACCES is chmod's EPERM, as in fchmod;
++ * because a link's mode is not changeable. Any other flag is EINVAL. The
++ * dirfd: _pouch_fs.h. The wstat's EACCES is chmod's EPERM, as in fchmod;
+  * the open's EACCES (a component's search denied) stays EACCES. */
+ #include <sys/stat.h>
+ #include <fcntl.h>
+@@ -15,13 +15,9 @@
+ 
+ int fchmodat(int fd, const char *path, mode_t mode, int flag)
+ {
+-	if (!path) return __syscall_ret(-EFAULT);
+ 	if (flag & ~AT_SYMLINK_NOFOLLOW) return __syscall_ret(-EINVAL);
+-	if (fd != AT_FDCWD) return __syscall_ret(-ENOTSUP);
+-
+-	size_t len = strnlen(path, POUCH_PATH_MAX + 1);
+-	if (!len) return __syscall_ret(-ENOENT);
+-	if (len > POUCH_PATH_MAX) return __syscall_ret(-ENAMETOOLONG);
++	long len = __pouch_path_len(fd, path);
++	if (len < 0) return __syscall_ret(len);
+ 
+ 	unsigned long omode = POUCH_OPATH;
+ 	if (flag & AT_SYMLINK_NOFOLLOW) omode |= POUCH_ONOFOLLOW;
+diff -ruN a/src/stat/fstatat.c b/src/stat/fstatat.c
+--- a/src/stat/fstatat.c
++++ b/src/stat/fstatat.c
+@@ -16,7 +16,7 @@
+  *     rather than its target. The kernel joins a relative path with the
+  *     Territory cwd (LS-4) -- exactly AT_FDCWD's meaning.
+  *   - an absolute path with any dirfd: the dirfd is ignored per POSIX.
+- *   - a RELATIVE path against a real dirfd: -ENOSYS (fail-closed; the
++ *   - a RELATIVE path against a real dirfd: _pouch_fs.h (fail-closed; the
+  *     kernel has no dirfd-relative stat surface).
+  *   - AT_EMPTY_PATH with an empty path: delegate to fstat(dirfd) (the
+  *     0010-patched SYS_fstat path).
+@@ -66,7 +66,7 @@
+ int __fstatat(int fd, const char *restrict path, struct stat *restrict st, int flag)
+ {
+ 	struct t_stat t;
+-	size_t len;
++	long len;
+ 	long rc;
+ 	unsigned i;
+ 
+@@ -80,15 +80,8 @@
+ 	if ((flag & AT_EMPTY_PATH) && !path[0])
+ 		return fstat(fd, st);
+ 
+-	/* A relative path against a real dirfd needs a kernel surface
+-	 * Thylacine does not have at v1.0; fail closed exactly as the
+-	 * pre-patch ENOSYS did. Absolute paths ignore the dirfd (POSIX). */
+-	if (path[0] != '/' && fd != AT_FDCWD)
+-		return __syscall_ret(-ENOSYS);
+-
+-	len = strnlen(path, POUCH_PATH_MAX + 1);
+-	if (!len) return __syscall_ret(-ENOENT);
+-	if (len > POUCH_PATH_MAX) return __syscall_ret(-ENAMETOOLONG);
++	len = __pouch_path_len(fd, path);
++	if (len < 0) return __syscall_ret(len);
+ 
+ 	for (i = 0; i < sizeof(t); i++) ((unsigned char *)&t)[i] = 0;
+ 
 diff -ruN a/src/stat/mkdirat.c b/src/stat/mkdirat.c
 --- a/src/stat/mkdirat.c
 +++ b/src/stat/mkdirat.c
@@ -333,6 +426,82 @@ diff -ruN a/src/stat/mkdirat.c b/src/stat/mkdirat.c
 +	                               path, len, POUCH_OREAD,
 +	                               ((unsigned)mode & 0777u) | POUCH_DMDIR));
  }
+diff -ruN a/src/stat/utimensat.c b/src/stat/utimensat.c
+--- a/src/stat/utimensat.c
++++ b/src/stat/utimensat.c
+@@ -69,11 +69,9 @@
+ 			return answer(__syscall(SYS_thyla_wstat, fd, valid, 0, 0, 0, 0UL, times), valid);
+ 		path = ".";
+ 	}
+-	if (fd != AT_FDCWD) return __syscall_ret(-ENOTSUP);
+ 
+-	size_t len = strnlen(path, POUCH_PATH_MAX + 1);
+-	if (!len) return __syscall_ret(-ENOENT);
+-	if (len > POUCH_PATH_MAX) return __syscall_ret(-ENAMETOOLONG);
++	long len = __pouch_path_len(fd, path);
++	if (len < 0) return __syscall_ret(len);
+ 
+ 	unsigned long omode = POUCH_OPATH;
+ 	if (flags & AT_SYMLINK_NOFOLLOW) omode |= POUCH_ONOFOLLOW;
+diff -ruN a/src/unistd/faccessat.c b/src/unistd/faccessat.c
+--- a/src/unistd/faccessat.c
++++ b/src/unistd/faccessat.c
+@@ -2,8 +2,8 @@
+  * a SYS_STAT (88) probe. Thylacine has no setuid, so euid == uid always
+  * and musl's privilege-drop clone dance is dead code -- this rewrite drops
+  * it (and its __clone/pipe2 dependencies, which are CL-1b). F_OK = the stat
+- * succeeds; R/W/X_OK = the owner rwx bits of the returned mode. A real
+- * dirfd -> ENOTSUP (P-3). */
++ * succeeds; R/W/X_OK = the owner rwx bits of the returned mode. The
++ * dirfd: _pouch_fs.h. */
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <errno.h>
+@@ -15,13 +15,9 @@
+  * need st_mode, so read the 88-byte struct and pull the u32 at +40. */
+ int faccessat(int fd, const char *path, int amode, int flag)
+ {
+-	if (!path) return __syscall_ret(-EFAULT);
+-	if (fd != AT_FDCWD) return __syscall_ret(-ENOTSUP);
+ 	if (flag & ~AT_EACCESS) return __syscall_ret(-EINVAL);
+-
+-	size_t len = strnlen(path, POUCH_PATH_MAX + 1);
+-	if (!len) return __syscall_ret(-ENOENT);
+-	if (len > POUCH_PATH_MAX) return __syscall_ret(-ENAMETOOLONG);
++	long len = __pouch_path_len(fd, path);
++	if (len < 0) return __syscall_ret(len);
+ 
+ 	unsigned char t[88];
+ 	for (unsigned i = 0; i < sizeof t; i++) t[i] = 0;
+diff -ruN a/src/unistd/readlinkat.c b/src/unistd/readlinkat.c
+--- a/src/unistd/readlinkat.c
++++ b/src/unistd/readlinkat.c
+@@ -125,20 +125,17 @@
+ {
+ 	char dummy[1];
+ 	char lp[PROC_LINK_MAX];
+-	size_t len, lplen;
+-	long r;
++	size_t lplen;
++	long len, r;
+ 
+ 	if (!bufsize) {
+ 		buf = dummy;
+ 		bufsize = 1;
+ 	}
+ 
+-	if (fd != AT_FDCWD) return __syscall_ret(-ENOTSUP);
+-	if (!path || !buf)  return __syscall_ret(-EFAULT);
+-
+-	len = strnlen(path, POUCH_PATH_MAX + 1);
+-	if (!len) return __syscall_ret(-ENOENT);
+-	if (len > POUCH_PATH_MAX) return __syscall_ret(-ENAMETOOLONG);
++	len = __pouch_path_len(fd, path);
++	if (len < 0) return __syscall_ret(len);
++	if (!buf) return __syscall_ret(-EFAULT);
+ 
+ 	lplen = proc_link_path(path, lp);
+ 	if (lplen) {
 diff -ruN a/src/unistd/renameat.c b/src/unistd/renameat.c
 --- a/src/unistd/renameat.c
 +++ b/src/unistd/renameat.c

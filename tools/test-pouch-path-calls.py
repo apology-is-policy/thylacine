@@ -14,7 +14,10 @@ MUTANTS={
  'rename-swapped':[('POUCH_NAME_IS_PATH, old, olen,','POUCH_NAME_IS_PATH, new, nlen,'),('POUCH_NAME_IS_PATH, new, nlen))','POUCH_NAME_IS_PATH, old, olen))')],
  'rename-from-root':[('POUCH_NAME_IS_PATH, new, nlen))','POUCH_FROM_ROOT, new, nlen))')],
  'rename-new-unchecked':[('\tif (nlen < 0) return __syscall_ret(nlen);\n','')],
- 'dirfd-ignored':[('\tif (atfd != AT_FDCWD) return -ENOTSUP;\n','\t(void)atfd;\n')],
+ 'dirfd-ignored':[("path[0] != '/' && atfd != AT_FDCWD",'0 && atfd')],
+ 'dirfd-absolute':[("path[0] != '/' && atfd != AT_FDCWD",'atfd != AT_FDCWD')],
+ 'dirfd-closed':[('if (__fstat(atfd, &st) < 0) return -errno;','if (__fstat(atfd, &st) < 0) return -ENOTSUP;')],
+ 'dirfd-file':[('S_ISDIR(st.st_mode) ? -ENOTSUP : -ENOTDIR','-ENOTSUP')],
  'bound-off-by-one':[('if (len > POUCH_PATH_MAX)','if (len >= POUCH_PATH_MAX)')],
 }
 FILES=[('src/internal/_pouch_fs.h','fs-under-test.h'),('src/fcntl/_pouch_fs.c','fs-under-test.c'),('src/unistd/unlinkat.c','unlinkat-under-test.c'),('src/stat/mkdirat.c','mkdirat-under-test.c'),('src/unistd/renameat.c','renameat-under-test.c')]

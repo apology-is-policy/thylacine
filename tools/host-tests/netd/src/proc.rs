@@ -46,6 +46,8 @@ pub struct Kernel {
     pub them: Option<Box9>,
     pub still: bool,
     fds: Vec<Option<Fd>>,
+    /// The numbers of opens that are under way.
+    taken: Vec<usize>,
     /// How many descriptors the process may have.
     pub limit: usize,
     /// The device number of what is mounted at /net.
@@ -55,6 +57,9 @@ pub struct Kernel {
     /// Mappings and system calls, for the tests that count them.
     pub mapped: i32,
     pub calls: Vec<&'static str>,
+    /// What another thread does just before the next open of a path with this end, or the
+    /// next "read".
+    pub before: Option<(&'static str, Box<dyn FnOnce(&Proc)>)>,
 }
 
 /// Its parts share memory without locks; they never leave the one mutex.
@@ -91,7 +96,8 @@ impl Kernel {
     }
 
     fn free(&mut self, from: usize) -> Option<usize> {
-        let i = (from..self.limit).find(|&i| self.fds.get(i).is_none_or(|f| f.is_none()))?;
+        let i = (from..self.limit)
+            .find(|i| !self.taken.contains(i) && self.fds.get(*i).is_none_or(|f| f.is_none()))?;
         while self.fds.len() <= i {
             self.fds.push(None);
         }
@@ -126,11 +132,13 @@ impl Proc {
             them,
             still: false,
             fds: (0..3).map(|_| None).collect(),
+            taken: Vec::new(),
             limit: 1024,
             mount: Some(7),
             dead: false,
             mapped: 0,
             calls: Vec::new(),
+            before: None,
         };
         let p = Proc {
             whole: Arc::new(Mutex::new(Whole(k))),
@@ -222,29 +230,38 @@ impl Proc {
         self.lock().0.open_of(fd).ok_or(EBADF)
     }
 
+    fn between(&self, what: &str) {
+        let f = {
+            let k = &mut self.lock().0;
+            let now = matches!(&k.before, Some((end, _)) if what.ends_with(end));
+            k.before.take_if(|_| now)
+        };
+        if let Some((_, f)) = f {
+            f(self);
+        }
+    }
+
+    /// An open has its number before the server hears of it.
     fn open(&self, path: &str, omode: u32) -> Result<i64, i64> {
+        self.between(path);
         let mut w = self.lock();
         w.0.calls.push("open");
+        let slot = w.0.free(0).ok_or(EMFILE)?;
         let rel = path.strip_prefix("/net/").ok_or(ENOENT)?;
         let dev = w.0.mount.ok_or(ENOENT)?;
         if w.0.dead {
             return Err(EIO);
         }
         let (fid, tag) = w.0.us.start_open(rel, omode & 3).map_err(|e| -(e as i64))?;
+        w.0.taken.push(slot);
         drop(w);
         let r = self.answer(tag, omode & OINTR != 0);
         let k = &mut self.lock().0;
-        let slot = match &r {
-            Ok(_) => k.free(0).ok_or(EMFILE),
-            Err(e) => Err(*e),
-        };
-        let slot = match slot {
-            Ok(s) => s,
-            Err(e) => {
-                k.us.close(fid);
-                return Err(e);
-            }
-        };
+        k.taken.retain(|&t| t != slot);
+        if let Err(e) = r {
+            k.us.close(fid);
+            return Err(e);
+        }
         let open = Open {
             fid,
             asks: r.unwrap()[0] & p9::P9_QTPOLL != 0,
@@ -281,6 +298,7 @@ impl Proc {
     }
 
     fn read(&self, fd: i32, b: &mut [u8], at: Option<u64>) -> Result<i64, i64> {
+        self.between("read");
         let f = self.file(fd)?;
         let (fid, asks, off) = {
             let o = f.lock().unwrap();

@@ -31,6 +31,15 @@ static long sys(long n, long a, long b, long c, long d, long e, long f) {
 #define sc6(n,a,b,c,d,e,f) sys(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e),__scc(f))
 /* The series' own decoder (src/internal/syscall_ret.c): a -1 reads EIO, as on the device. */
 #include "syscall-ret-under-test.c"
+/* What a real start descriptor is. */
+static int fst_calls, fst_errno;
+static unsigned fst_mode;
+static int mock_fstat(int fd, struct stat *st) {
+ fst_calls++;
+ if (fst_errno) { errno = fst_errno; return -1; }
+ memset(st, 0, sizeof *st); st->st_mode = (mode_t)(fd == 3 ? fst_mode : 0); return 0;
+}
+#define __fstat mock_fstat
 #define unlinkat tested_unlinkat
 #define mkdirat tested_mkdirat
 #define renameat tested_renameat
@@ -44,7 +53,7 @@ static int one(long n, const char *path) {
 }
 static int refused(int r, int e) { return r == -1 && errno == e && calls == 0; }
 #define CASE(name, expr) do { ++checks; int ok = (expr); printf("%s %s\n", ok ? "PASS" : "FAIL", name); failures += !ok; } while (0)
-#define RESET(r) do { ret = (r); calls = 0; memset(args, 0, sizeof args); errno = EDOM; } while (0)
+#define RESET(r) do { ret = (r); calls = 0; fst_calls = fst_errno = 0; fst_mode = S_IFDIR; memset(args, 0, sizeof args); errno = EDOM; } while (0)
 int main(void) {
  static const char p[] = "a/b/", q[] = "/x/../y";
  memset(over, 'n', sizeof over - 1); memset(most, 'n', sizeof most - 1);
@@ -64,7 +73,10 @@ int main(void) {
  RESET(0); CASE("unlink-flag", refused(tested_unlinkat(AT_FDCWD, p, AT_REMOVEDIR | 1), EINVAL));
  RESET(0); CASE("unlink-dirfd", refused(tested_unlinkat(3, p, 0), ENOTSUP));
  RESET(0); CASE("mkdir-dirfd", refused(tested_mkdirat(3, p, 0755), ENOTSUP));
- RESET(0); CASE("rename-dirfd", refused(tested_renameat(AT_FDCWD, p, 3, q), ENOTSUP) && refused(tested_renameat(3, p, AT_FDCWD, q), ENOTSUP));
+ RESET(0); CASE("rename-dirfd", refused(tested_renameat(AT_FDCWD, q, 3, p), ENOTSUP) && refused(tested_renameat(3, p, AT_FDCWD, q), ENOTSUP));
+ RESET(0); fst_errno = EBADF; CASE("unlink-dirfd-closed", refused(tested_unlinkat(3, p, 0), EBADF));
+ RESET(0); fst_mode = S_IFREG; CASE("mkdir-dirfd-file", refused(tested_mkdirat(3, p, 0755), ENOTDIR));
+ RESET(0); CASE("rename-dirfd-absolute", tested_renameat(-9, q, -9, q) == 0 && calls == 1 && args[0][1] == (long)q && args[0][4] == (long)q && fst_calls == 0);
  RESET(0); CASE("unlink-null", refused(tested_unlinkat(AT_FDCWD, NULL, 0), EFAULT));
  RESET(0); CASE("unlink-empty", refused(tested_unlinkat(AT_FDCWD, "", 0), ENOENT));
  RESET(0); CASE("rename-empty", refused(tested_renameat(AT_FDCWD, p, AT_FDCWD, ""), ENOENT));

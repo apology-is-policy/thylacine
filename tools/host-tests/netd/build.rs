@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 const FILES: &[&str] = &[
+    "fcntl/_pouch_fs",
     "fcntl/fcntl",
     "internal/syscall_ret",
     "misc/ioctl",
