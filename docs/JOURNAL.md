@@ -23,6 +23,23 @@ needed the operator.
 
 ---
 
+## 2026-12-23 (corona, 00:36Z-01:08Z): C nobody here wrote
+
+- **One question found what five fuzzers and 1,861 planted faults had not: which constructs of C does nothing of mine ever write?** The first answer was a function in the old style. In `void f(a, p) u32 a; volatile u32 p[4]; {` the array `p` is a
+  pointer, and the draft read an array in RAM: silent (S29-351). The draft had half a check, for the first such declaration only. None of the 8,859 function bodies in the kernel is written so; the gate refuses the form in any file, and the half check is gone.
+- **So the next judge had to be text I did not write.** clang's own test suite is on this disk: 419 files with a volatile, plus 96 from musl, SDL2, libsodium, compiler-rt and Mesa. Each went through the gate and clang as it stands and with its macros
+  expanded. In no accepted file did an access go untold outside the docstring's gaps; each one untold in a refused file goes back to a refusal of that very pointer. The kernel's own files with their macros expanded: 127 accesses, all told.
+- **A smaller rule for the last wrong report.** `&(p->a)` was told as an access though it only takes an address, and `(&(p->a))[1]` was told at the wrong place. Following the parentheses was the plan. Counting showed that none of 389 accesses in four
+  trees stands so: an access in parentheses after an `&` is refused, in six lines.
+- **My own comparison went wrong first.** The new refusal applies to a whole file, and the pool packs 400 texts into one: 11 known misses became 15,985. Each text is now judged alone before it is packed, there and in the fault runner.
+- **The planted faults once more, on the draft one edit older:** 1,840, of which 106 change nothing (164 before). 96 are bounds and sentinels no text reaches. The other ten were told by a text of the pool: six new rows. One showed why
+  a guard is there that I had taken for spare: `memcpy(p = gp, q, 4)` writes through gp.
+- **The kernel half ran, eight minutes of the Mac.** The eight edited files build; the gate over that build: 272 units, 73 accesses, 22 declarations, all told. The first boots showed 4 failures of 2,626 under both interrupt controllers. Not mine to
+  wave off, and not a guess either: the same kernel (654ddde39174) with a boot image of this month passes 2,626 of 2,626 under GICv2 and GICv3. Mine was of 2 November and lacks three files those tests open. Seven planted faults, one for each new or
+  rewritten check: each adds exactly one failure, its own message.
+- **Where it stands:** the file is frozen (1,009 lines with its self-test, 547 texts, 306 of them through clang; 9,012 lines are installed today), and review round 33 is reading it. Of the clang half's 155 planted faults 26 change nothing, none of
+  them a verdict. A last fuzz run is on the Pi. Nothing is installed or pushed.
+
 ## 2026-12-22/23 (corona, 23:43Z-00:34Z): the token beside the pointer may be a macro, and a fuzzer that mutates
 
 - **One more reading of the draft, with nothing else in mind, found seven silent forms in ten minutes (S29-341 to S29-347).** Every fuzzer had been quiet. Four of them are one mistake: a rule looks at the token beside the pointer, and that token
