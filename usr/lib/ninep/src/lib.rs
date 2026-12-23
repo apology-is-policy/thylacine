@@ -1422,7 +1422,9 @@ pub enum ReadyAnswer {
 /// park its poller on readiness that already happened. A refused offset is not
 /// evaluated at all. `P9_DATA_READY` only says that this is a readiness Tread,
 /// which the caller knows by now. `P9_DATA_NOWAIT`, which the kernel sets on every
-/// request of a descriptor that does not wait, makes a snapshot of it.
+/// request of a descriptor that does not wait, makes a snapshot of it. Without
+/// `P9_DATA_READY` beside it the mask is not there: the kernel took the offset for the
+/// cursor of such a descriptor. That is refused, or it would always say "not ready".
 pub fn ready_answer(
     offset: u64,
     count: u32,
@@ -1430,7 +1432,8 @@ pub fn ready_answer(
     level: impl FnOnce(u16) -> u16,
 ) -> ReadyAnswer {
     let now = P9_POLL_SNAPSHOT | P9_DATA_NOWAIT;
-    if offset & !(P9_POLL_MASK | now | P9_DATA_READY) != 0 {
+    let lost = offset & (P9_DATA_NOWAIT | P9_DATA_READY) == P9_DATA_NOWAIT;
+    if lost || offset & !(P9_POLL_MASK | now | P9_DATA_READY) != 0 {
         return ReadyAnswer::Refuse(E_INVAL);
     }
     let mask = (offset & P9_POLL_MASK) as u16;
@@ -2277,6 +2280,8 @@ mod tests {
             1 << 32 | POLLIN as u64,
             1 << 63,
             u64::MAX,
+            // The kernel's word for a descriptor that does not wait, and no mask.
+            P9_DATA_NOWAIT,
         ];
         for off in offsets {
             let mut evaluated = false;

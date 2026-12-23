@@ -8,14 +8,21 @@ with it /net for the whole machine:
   its SACK block were added up as 64-bit numbers. A peer picks that number, and any long
   transfer comes past it;
 - a DHCP lease whose renewal time (option 58) is longer than the lease itself;
-- a DHCP offer from 0.0.0.0: the renewal goes to the server's address.
+- a DHCP offer from 0.0.0.0: the renewal goes to the server's address;
+- bytes that fit the receive buffer and not the window that was told last. That one is rounded
+  down by the window scale, and is not told anew after every read, so a peer that fills the
+  buffer, or probes a closed window with a byte, is past it; what was left of the window came
+  out below zero.
 
-All but the offer are upstream's own fixes: ffeaf62943 and 25d4f7c51a (0.13.1) and pull
-request 1029 (0.13.0). The offer is as it was in 0.14.0.
+The first three are upstream's own fixes: ffeaf62943 and 25d4f7c51a (0.13.1) and pull request
+1029 (0.13.0). The offer and the window are in 0.14.0 as they were.
 
-diff --color -ruN a/src/iface/interface/tcp.rs b/src/iface/interface/tcp.rs
---- a/src/iface/interface/tcp.rs	2026-12-23 02:52:08
-+++ b/src/iface/interface/tcp.rs	2026-12-23 02:52:30
+The last was a difference of two sequence numbers, which panics when it is negative. In a
+release build it is now 0 instead: whatever sum is wrong next is one connection's loss.
+
+diff -ruN a/src/iface/interface/tcp.rs b/src/iface/interface/tcp.rs
+--- a/src/iface/interface/tcp.rs	2026-12-23 04:28:21
++++ b/src/iface/interface/tcp.rs	2026-12-23 04:28:21
 @@ -10,6 +10,13 @@
          ip_payload: &'frame [u8],
      ) -> Option<Packet<'frame>> {
@@ -30,9 +37,9 @@ diff --color -ruN a/src/iface/interface/tcp.rs b/src/iface/interface/tcp.rs
          let tcp_packet = check!(TcpPacket::new_checked(ip_payload));
          let tcp_repr = check!(TcpRepr::parse(
              &tcp_packet,
-diff --color -ruN a/src/socket/dhcpv4.rs b/src/socket/dhcpv4.rs
---- a/src/socket/dhcpv4.rs	2026-12-23 02:52:08
-+++ b/src/socket/dhcpv4.rs	2026-12-23 02:52:30
+diff -ruN a/src/socket/dhcpv4.rs b/src/socket/dhcpv4.rs
+--- a/src/socket/dhcpv4.rs	2026-12-23 04:28:21
++++ b/src/socket/dhcpv4.rs	2026-12-23 04:28:21
 @@ -310,6 +310,10 @@
          payload: &[u8],
      ) {
@@ -81,10 +88,22 @@ diff --color -ruN a/src/socket/dhcpv4.rs b/src/socket/dhcpv4.rs
          };
          let renew_at = now + renew_duration;
          let rebind_at = now + rebind_duration;
-diff --color -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
---- a/src/socket/tcp.rs	2026-12-23 02:52:08
-+++ b/src/socket/tcp.rs	2026-12-23 02:52:30
-@@ -1401,12 +1401,15 @@
+diff -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
+--- a/src/socket/tcp.rs	2026-12-23 04:28:21
++++ b/src/socket/tcp.rs	2026-12-23 04:28:21
+@@ -695,7 +695,10 @@
+         let next_ack = self.remote_seq_no + self.rx_buffer.len();
+ 
+         let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
+-        let last_win_adjusted = last_ack + last_win - next_ack;
++        // Bytes that fit the buffer are taken past the window that was told, too: that one is
++        // rounded down, and may be older than the last read. Then nothing is left of it.
++        let edge = last_ack + last_win;
++        let last_win_adjusted = if edge > next_ack { edge - next_ack } else { 0 };
+ 
+         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
+     }
+@@ -1401,12 +1404,15 @@
              // Acknowledgment Number field in the header.
              reply_repr.sack_ranges[0] = None;
  
@@ -104,7 +123,7 @@ diff --color -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
              }
  
              if reply_repr.sack_ranges[0].is_none() {
-@@ -1419,9 +1422,10 @@
+@@ -1419,9 +1425,10 @@
                  // most quickly advance the acknowledgement number.
                  reply_repr.sack_ranges[0] = self
                      .assembler
@@ -117,4 +136,22 @@ diff --color -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
 +                    .map(|(left, right)| (left.0 as u32, right.0 as u32));
              }
          }
+ 
+diff -ruN a/src/wire/tcp.rs b/src/wire/tcp.rs
+--- a/src/wire/tcp.rs	2026-12-23 04:28:21
++++ b/src/wire/tcp.rs	2026-12-23 04:28:21
+@@ -77,10 +77,10 @@
+ 
+     fn sub(self, rhs: SeqNumber) -> usize {
+         let result = self.0.wrapping_sub(rhs.0);
+-        if result < 0 {
+-            panic!("attempt to subtract sequence numbers with underflow")
+-        }
+-        result as usize
++        // One connection with a wrong sum is not the end of all the others: only a build that
++        // checks itself stops here.
++        debug_assert!(result >= 0, "attempt to subtract sequence numbers with underflow");
++        result.max(0) as usize
+     }
+ }
  

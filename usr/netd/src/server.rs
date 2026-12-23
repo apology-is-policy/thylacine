@@ -1777,7 +1777,7 @@ impl Net {
     ) -> Result<(), u32> {
         match (self.slot_proto(n), local) {
             (Some(PROTO_TCP), at) => self.tcp_connect_from(n, at, ip, port),
-            (Some(PROTO_UDP), Some(at)) if self.udp.local(n) != Some(at) => {
+            (Some(PROTO_UDP), Some(at)) if !self.udp.has(n, at) => {
                 // What the dial would say, before the end is taken.
                 self.udp_verb(n, |_, host| {
                     let to = if ip == dgram::ANY {
@@ -5556,14 +5556,8 @@ impl Conn {
         // The fid exists, so fid_set cannot fail.
         let ctl = make_conn(PROTO_TCP, m, FK_CTL);
         let _ = self.fid_set(net, d.fid, ctl, true);
-        self.deliver_open(
-            d.tag,
-            &p9::Qid {
-                kind: p9::P9_QTFILE,
-                version: 0,
-                path: ctl,
-            },
-        )
+        let qid = self.qid_of(net, ctl);
+        self.deliver_open(d.tag, &qid)
     }
 
     fn err(&mut self, tag: u16, code: u32) -> Result<usize, ()> {

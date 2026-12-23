@@ -215,9 +215,12 @@ port.
 **Verbs.**
 
 - `announce [ip!]port` — take a local port; datagrams from any sender arrive
-  from then on. No `ip`, `*` or `0.0.0.0` means every local address, loopback
+  from then on, but none that claims to come from an address of this machine, or from one
+  no host has: an answer to `0.0.0.0` would go to a program here. No `ip`, `*` or
+  `0.0.0.0` means every local address, loopback
   included. Port `0` or `*` asks netd to pick a free one, and `local` says which.
-- `connect ip!port` — fix the peer. A conversation with no port gets a free one.
+- `connect ip!port [[ip!]port]` — fix the peer. A conversation with no port gets a free
+  one, or the second operand's, which may also be the end it has already, as was announced.
   From here on only the peer's datagrams are taken, and those of others already
   waiting are dropped. A second `connect` changes the peer.
 - `disconnect` — no peer again; the port stays.
@@ -566,11 +569,11 @@ Genode `socket_fs`-in-libc model:
 | `connect(fd, a)` on a stream | write `connect a!p` to `ctl`, opened by name; then a readiness request for `POLLOUT` on the socket, which is answered when the dial ends, and a read of the error. With `O_NONBLOCK` the readiness request is answered at once: `EINPROGRESS` if the dial has not ended, and `POLLOUT` when it does. How it ended is told once, to whoever asks first; a success to the next `connect()` too, which is `EISCONN` after that. |
 | `bind(fd, a)` on a stream | write `bind a!p` to `ctl`. |
 | `listen(fd, backlog)` | write `announce` to `ctl`; the backlog is a hint (3.6). |
-| `accept(fd)` | `open` `accept`, which is the new socket. On `EAGAIN` a readiness request for `POLLIN` on the listener, and again. With `O_NONBLOCK` that request is answered at once, and `EAGAIN` stands if no call is there. |
+| `accept(fd)` | `open` `accept`, which is the new socket. On `EAGAIN` a readiness request for `POLLIN` on the listener, and again. With `O_NONBLOCK` that request is answered at once, and `EAGAIN` stands if no call is there. After a wait the descriptor is asked again which conversation it is, here and in `connect`: `EBADF` if another thread closed it meanwhile, also when its number is another socket's by now. |
 | `send`/`recv` | a marked `pwrite`/`pread` of `data`. |
 | `getsockname`/`getpeername` | a read with `P9_DATA_ENDS`. |
 | any verb | after `ctl` is open, and before the write, the descriptor is asked again which conversation it is: another thread may have closed it. `EBADF` then. Numbers are given in turn (3.4), so N is a stranger's only once all the others were given. |
-| `pthread_cancel` | a call ends where it waits, which is one read or write that holds nothing; `accept` and `connect` look for it at their start as well. A call of several steps that has something to tell ends its step and tells it, and the thread ends at its next call. |
+| `pthread_cancel` | looked for when a call begins, and before each of its steps: a thread that has done nothing yet ends there, `accept` and `connect` also where nothing is waited for. A call of several steps that has something to tell (`sendmmsg` and `recvmmsg` too) ends there instead and tells it, and the thread ends at its next call. A thread that waits already is **not** woken: `SIGCANCEL` has no note (POUCH-DESIGN 6.4), so `pthread_cancel` sets the flag and answers `EINVAL`. If a caught signal ends the wait, the thread ends. A signal handler that leaves a later step by `siglongjmp` leaves the thread in the state of that step, in which a cancellation is an error (`ECANCELED`) once. |
 | `SO_ERROR` | a marked read of no bytes. |
 | `bind`, `connect`, `connect(AF_UNSPEC)` on a datagram socket | `announce`, `connect`, `disconnect` to `ctl`, opened by name for the one write. |
 | `sendto`/`recvfrom`/`sendmsg`/`recvmsg` on a datagram socket | one marked `pwrite`/`pread` of `data`, with the address header where an address is given or wanted. |
@@ -992,8 +995,11 @@ syscall are added, and the 2026-06-18 terms hold:
   the read is never deferred. It is the kernel's only way to sample a `QTPOLL`
   file: the per-Spoor cached bitmap and its consume-on-return are retired.
   `P9_DATA_NOWAIT`, which the kernel sets on every request of a descriptor with
-  `O_NONBLOCK`, makes a snapshot of the request too. A server answers an offset carrying any other bit above the mask with `Rlerror`, so a
-  future bit is never silently read as a mask.
+  `O_NONBLOCK`, makes a snapshot of the request too. Beside it `P9_DATA_READY` has to
+  stand, as it does in every request of the kernel's and of the C library's: a plain read
+  of `ready` on such a descriptor loses its mask, which the kernel takes for a cursor, and
+  is refused. A server answers an offset carrying any other bit above the mask with
+  `Rlerror`, so a future bit is never silently read as a mask.
 - **The arm is the deferred read, and nothing else.** It is sent only when a poll is
   about to park, for each `QTPOLL` fd whose snapshot said not-ready, after that
   poller's hook is installed. The server evaluates it on arrival, level-triggered,
@@ -1103,11 +1109,16 @@ and exercised by the `usr/virtio-net-*` probes:
     half-open call from an address nobody has, or a peer that left the network,
     kept every other address from being found, the router's too. netd holds 256
     neighbours, as many as it has conversations.
-  - Four packets that ended netd, and `/net` with it, end nothing: a SYN from
+  - Five packets that ended netd, and `/net` with it, end nothing: a SYN from
     `0.0.0.0`, a segment out of order where the sequence numbers begin anew, a lease
-    renewed after its end, a lease from a server at `0.0.0.0`. Most are upstream's own
-    fixes. `nothing_that_comes_ends_the_machine` (the host tests) sends what a stranger
-    might; `NETD_FRAMES` and `NETD_SEED` make it longer.
+    renewed after its end, a lease from a server at `0.0.0.0`, and bytes that fit the
+    receive buffer but not the window that was told last. The first three are upstream's
+    own fixes. The last was a difference of two sequence numbers below zero, which smoltcp
+    answers with a panic; in a release build it is 0 now, so the next wrong difference is
+    one connection's loss. `nothing_that_comes_ends_the_machine` (the host tests) sends
+    what a stranger might, also into a window that closes; `NETD_FRAMES` and `NETD_SEED`
+    make it longer. A sum that overflows still ends netd: the device's programs are built
+    with overflow checks.
   - The answer to a FIN is awaited from the moment it is queued, not from the
     connection's last packet: a half that was shut down after a long quiet became a
     reset.

@@ -173,10 +173,9 @@ impl Proc {
         (p, t)
     }
 
-    /// The flag, and a signal that ends a wait.
+    /// The flag and nothing else: the kernel has no note for SIGCANCEL, so a wait goes on.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        self.note.store(true, Ordering::SeqCst);
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Whole> {
@@ -580,6 +579,12 @@ extern "C-unwind" fn k_flags(fd: i32, set: i64) -> i64 {
     }
     let o = o.lock().unwrap();
     f.cloexec as i64 | (o.omode as i64) << 8 | if o.nonblock { 0x400 } else { 0 }
+}
+
+/// Who is at the other end: the kernel says -1 to whatever is no /srv connection.
+#[no_mangle]
+extern "C-unwind" fn k_peer(_: i32, _: *mut [u32; 10]) -> i64 {
+    -1
 }
 
 #[no_mangle]

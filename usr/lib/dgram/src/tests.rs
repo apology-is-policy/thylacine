@@ -229,9 +229,24 @@ fn a_datagram_that_forges_this_machine_is_dropped() {
     t.arrive(Addr::new(LOCALHOST, 1), at, b"x", &HOST);
     t.arrive(Addr::new(NIC, 1), at, b"x", &HOST);
     t.arrive(FAR, Addr::new(LOCALHOST, 9000), b"x", &HOST);
+    // An answer to nobody would go to a program of this machine's.
+    for ip in [ANY, [0, 0, 0, 9], [224, 0, 0, 1], [255; 4]] {
+        t.arrive(Addr::new(ip, 1), at, b"x", &HOST);
+    }
     assert!(!t.level(0).readable);
     t.arrive(FAR, at, b"x", &HOST);
     assert!(t.level(0).readable);
+}
+
+#[test]
+fn the_end_a_conversation_has() {
+    let mut t = table(1);
+    assert!(!t.has(0, Addr::NONE));
+    on(&mut t, 0, ANY, 9000);
+    t.connect(0, FAR, &HOST).unwrap();
+    for (ip, port, has) in [(ANY, 9000, true), (ANY, 0, true), (ANY, 9001, false), (NIC, 9000, false)] {
+        assert_eq!(t.has(0, Addr::new(ip, port)), has, "{ip:?} {port}");
+    }
 }
 
 #[test]

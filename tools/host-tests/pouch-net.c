@@ -26,6 +26,7 @@ extern long k_poll(struct pollfd *p, size_t n, int ms);
 extern long k_nonblock(int fd, int on);
 extern long k_dup(int fd, long to, long flags);
 extern long k_flags(int fd, long set);
+extern long k_peer(int fd, void *info);
 extern long k_unknown(long n);
 extern long long k_now(void);
 extern void k_mapped(int by);
@@ -52,6 +53,7 @@ long host_call(long n, long a, long b, long c, long d, long e)
 	case SYS_thyla_handle_dup_to:    return k_dup((int)a, b, c);
 	case SYS_thyla_handle_flags_get: return k_flags((int)a, -1);
 	case SYS_thyla_handle_flags_set: return k_flags((int)a, b);
+	case SYS_srv_peer:               return k_peer((int)a, (void *)b);
 	}
 	return k_unknown(n);
 }

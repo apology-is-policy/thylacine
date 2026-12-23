@@ -234,12 +234,23 @@ impl Box9 {
     pub fn open(&mut self, path: &str) -> R<u32> {
         let (fid, t) = self.start_open(path, 2)?;
         match self.wait(t) {
-            Ok(_) => Ok(fid),
+            Ok(r) => {
+                assert_eq!(r[..13], self.qid(fid), "an open and a stat of {path}");
+                Ok(fid)
+            }
             Err(e) => {
                 self.close(fid);
                 Err(e)
             }
         }
+    }
+
+    /// What an open file is, by a stat.
+    pub fn qid(&mut self, fid: u32) -> [u8; 13] {
+        let mut ask = fid.to_le_bytes().to_vec();
+        ask.extend(u64::MAX.to_le_bytes());
+        let t = self.start(p9::P9_TGETATTR, &ask);
+        self.wait(t).unwrap()[8..21].try_into().unwrap()
     }
 
     pub fn close(&mut self, fid: u32) {

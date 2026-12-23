@@ -11680,9 +11680,9 @@ static int joey_main(void) {
                         const short P_IN = 0x001, P_OUT = 0x004;
                         long pa = t_open(T_WALK_OPEN_FROM_ROOT, "/net/udp/clone",
                                          14, T_ORDWR);
-                        char nb[8];
-                        long pn = (pa >= 0) ? t_read(pa, nb, sizeof(nb) - 1) : -1;
-                        if (pa < 0 || pn < 1 || pn > 2) {
+                        unsigned char nb[16];
+                        long pn = (pa >= 0) ? t_read(pa, nb, sizeof(nb)) : -1;
+                        if (!net_is_number(nb, pn)) {
                             t_putstr("joey: net-6b PROBE udp clone FAILED\n");
                             return 1;
                         }
@@ -11691,17 +11691,7 @@ static int joey_main(void) {
                             t_putstr("joey: net-6b PROBE udp connect FAILED\n");
                             return 1;
                         }
-                        // Build "/net/udp/<N>/ready" (N = the just-minted slot).
-                        char rpath[24];
-                        int rl = 0;
-                        const char *pfx = "/net/udp/";
-                        for (int i = 0; pfx[i]; i++) rpath[rl++] = pfx[i];
-                        for (long i = 0; i < pn; i++) rpath[rl++] = nb[i];
-                        const char *sfx = "/ready";
-                        for (int i = 0; sfx[i]; i++) rpath[rl++] = sfx[i];
-                        rpath[rl] = '\0';
-                        long rf = t_open(T_WALK_OPEN_FROM_ROOT, rpath,
-                                         (unsigned long)rl, T_OREAD);
+                        long rf = net_open("udp", nb, pn, "/ready", T_OREAD);
                         if (rf < 0) {
                             t_putstr("joey: net-6b PROBE open ready FAILED\n");
                             return 1;

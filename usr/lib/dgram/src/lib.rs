@@ -298,6 +298,12 @@ impl Table {
         Some(Addr::new(ip, c.port))
     }
 
+    /// Whether it was announced as `at`, or got that end by itself. A free port is any port.
+    pub fn has(&self, n: u32, at: Addr) -> bool {
+        self.conv(n)
+            .is_some_and(|c| c.port != 0 && c.bound == at.ip && [0, c.port].contains(&at.port))
+    }
+
     pub fn peer(&self, n: u32) -> Option<Addr> {
         self.conv(n)?.peer
     }
@@ -446,9 +452,11 @@ impl Table {
     }
 
     /// A datagram from the network. One that claims to come from this machine is
-    /// forged, and so is one for a loopback address.
+    /// forged, and so is one for a loopback address, and one from an address no host
+    /// has: an answer to `0.0.0.0` would stay in this machine.
     pub fn arrive(&mut self, from: Addr, to: Addr, data: &[u8], host: &Host) {
-        if host.is_local(from.ip) || is_loopback(to.ip) {
+        let nobody = from.ip[0] == 0 || from.ip[0] >= 224;
+        if nobody || host.is_local(from.ip) || is_loopback(to.ip) {
             return;
         }
         self.deliver(from, to, host.nic.unwrap_or(ANY), data);

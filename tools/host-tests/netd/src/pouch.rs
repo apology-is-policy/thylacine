@@ -633,6 +633,38 @@ fn a_number_that_changed_hands() {
     close(odd);
 }
 
+/// A call that waited is about the socket it was given, whatever has its number by now.
+#[test]
+fn a_number_that_changed_hands_in_a_wait() {
+    let p = pair();
+    let (l, port) = listener();
+    let (_, t) = p.thread(move || accept(l));
+    std::thread::sleep(Wait::from_millis(20));
+    close(l);
+    let (other, his) = listener();
+    assert_eq!(other, l);
+    connect(socket(STREAM), HERE, his).unwrap();
+    assert_eq!(poll(other, POLLIN, 5000), POLLIN);
+    // The call that ends the wait is lost with its listener; the other one's stays.
+    let _ = connect(socket(STREAM), HERE, port);
+    assert_eq!(t.join().unwrap(), Err(EBADF));
+    assert!(accept(other).is_ok());
+
+    p.lock().0.still = true;
+    let s = socket(STREAM);
+    let (_, t) = p.thread(move || connect(s, THERE, 80));
+    std::thread::sleep(Wait::from_millis(20));
+    close(s);
+    let u = socket(DGRAM);
+    assert_eq!(u, s);
+    connect(u, HERE, 9).unwrap();
+    assert_eq!(send(u, b"x", 0), Ok(1));
+    p.lock().0.still = false;
+    assert_eq!(t.join().unwrap(), Err(EBADF));
+    // What went wrong with this one is still to be told.
+    assert_eq!(option(u, SOL_SOCKET, SO_ERROR), Ok(ECONNREFUSED));
+}
+
 /// A dial on a descriptor that does not wait, which is not over when connect(2) returns:
 /// the other machine stands still until then.
 fn dial(p: &Proc, s: i32) {
@@ -820,26 +852,32 @@ fn a_look_that_fails() {
     let (l, port) = listener();
     connect(socket(STREAM), HERE, port).unwrap();
     let null = std::ptr::null_mut;
-    let calls: [(&'static str, &dyn Fn() -> Result<usize, i32>); 3] = [
-        ("nonblock", &|| c!(ty_socket(2, STREAM | NONBLOCK, 0))),
-        ("nonblock", &|| {
+    let listens = || option(l, SOL_SOCKET, SO_ACCEPTCONN).map(|_| 0);
+    type Call<'a> = &'a dyn Fn() -> Result<usize, i32>;
+    let calls: [(&'static str, Option<&'static str>, Call); 5] = [
+        ("nonblock", None, &|| {
+            c!(ty_socket(2, STREAM | NONBLOCK, 0))
+        }),
+        ("nonblock", None, &|| {
             c!(ty_accept4(l, null(), std::ptr::null_mut(), NONBLOCK))
         }),
-        ("/ctl", &|| c!(ty_listen(l, 5))),
+        ("/ctl", Some("stat"), &|| c!(ty_listen(l, 5))),
+        ("/ctl", Some("write"), &|| c!(ty_listen(l, 5))),
+        ("/status", Some("read"), &listens),
     ];
-    for (at, call) in calls {
+    for (at, then, call) in calls {
         p.lock().0.calls.clear();
         p.lock().0.before = Some((
             at,
             Box::new(move |p| {
-                if at == "/ctl" {
-                    p.lock().0.before = Some(("stat", Box::new(|_| close(2))));
+                if let Some(then) = then {
+                    p.lock().0.before = Some((then, Box::new(|_| close(2))));
                 } else {
                     close(2);
                 }
             }),
         ));
-        assert_eq!(call(), Err(EBADF), "{at}");
+        assert_eq!(call(), Err(EBADF), "{at} {then:?}");
         let calls = std::mem::take(&mut p.lock().0.calls);
         assert_eq!(calls.iter().filter(|c| **c == "close").count(), 1);
         assert_eq!(p.lock().0.open_fds(), 2);
@@ -883,12 +921,15 @@ fn doomed<T: Send + 'static>(p: &Proc, f: impl FnOnce() -> T + Send + 'static) -
     t.join().unwrap()
 }
 
-/// What `f` answers in a thread that is cancelled while it waits.
+/// What `f` answers in a thread that is cancelled while it waits, and then gets a signal:
+/// the cancellation alone does not wake it.
 fn ended<T: Send + 'static>(p: &Proc, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (q, t) = p.thread(f);
     std::thread::sleep(Wait::from_millis(20));
-    assert!(!t.is_finished());
     q.cancel();
+    std::thread::sleep(Wait::from_millis(20));
+    assert!(!t.is_finished());
+    q.note.store(true, Ordering::SeqCst);
     t.join().unwrap()
 }
 
@@ -950,8 +991,7 @@ fn a_thread_is_cancelled() {
         let mut v = [iov(x), iov(y)];
         let m = msg(&mut v);
         // It is cancelled while the first of two steps is under way.
-        let now: Box<dyn FnOnce(&Proc)> = Box::new(|p| p.cancelled.store(true, Ordering::SeqCst));
-        here().lock().0.before = Some(("write", now));
+        here().lock().0.before = Some(("write", Box::new(|p| p.cancel())));
         let first = may!(ty_sendmsg(a, &m as *const Msg, 0));
         (first, may!(ty_send(a, b"x".as_ptr(), 1, 0)))
     };
@@ -969,7 +1009,7 @@ fn a_thread_is_cancelled() {
         (first, m, may!(ty_accept(l, 0, 0)))
     });
     std::thread::sleep(Wait::from_millis(20));
-    q.cancelled.store(true, Ordering::SeqCst);
+    q.cancel();
     assert_eq!(send(a, b"defghi", 0), Ok(6));
     assert_eq!(t.join().unwrap(), (Some(Ok(9)), *b"abcdefghi", None));
     // The stage of a long datagram goes with the thread.
@@ -996,6 +1036,24 @@ fn a_thread_is_cancelled() {
         (first, many.map(|m| m.len), again)
     });
     assert_eq!(r, (Some(Ok(1)), [2, 99], None));
+    // And of many to send those that went, with none behind them.
+    let sent = move || {
+        let mut b2 = [*b"one", *b"two"];
+        let mut v = b2.each_mut().map(|m| iov(m));
+        let mut many = v.each_mut().map(|i| Many {
+            msg: msg(std::slice::from_mut(i)),
+            len: 99,
+        });
+        here().lock().0.before = Some(("write", Box::new(|p| p.cancel())));
+        let first = may!(ty_sendmmsg(w, many.as_mut_ptr(), 2, 0));
+        let again = may!(ty_sendmmsg(w, many.as_mut_ptr(), 2, 0));
+        (first, many.map(|m| m.len), again)
+    };
+    let r = p.thread(sent).1.join().unwrap();
+    assert_eq!(r, (Some(Ok(1)), [3, 99], None));
+    p.turns(5);
+    assert_eq!(recv(u, 9, DONTWAIT), Ok(b"one".to_vec()));
+    assert_eq!(recv(u, 9, DONTWAIT), Err(EAGAIN));
     // Nothing to do is no failure, and nothing done is one.
     let null = std::ptr::null_mut;
     assert_eq!(c!(ty_recvmmsg(u, null(), 0, 0, null())), Ok(0));
@@ -1428,6 +1486,30 @@ fn a_file_is_no_socket() {
         h.iovlen = 1025;
         assert_eq!(c!(ty_sendmsg(fd, &h, 0)), is(EMSGSIZE));
         assert_eq!(c!(ty_recvmsg(fd, &mut h, 0)), is(EMSGSIZE));
+        let none = std::ptr::null_mut;
+        let r = c!(ty_accept4(fd, none(), std::ptr::null_mut(), 1));
+        assert_eq!(r, is(EINVAL));
+        for room in [none(), odd.as_mut_ptr()] {
+            let r = c!(ty_getsockopt(
+                fd,
+                SOL_SOCKET,
+                17, // SO_PEERCRED
+                room.cast(),
+                &mut 12
+            ));
+            assert_eq!(r, is(ENOPROTOOPT));
+        }
+        // Nothing to send or take is nothing to refuse, but for that.
+        let nothing = own.map_or(Ok(0), Err);
+        assert_eq!(c!(ty_sendmmsg(fd, std::ptr::null_mut(), 0, 0)), nothing);
+        let r = c!(ty_recvmmsg(
+            fd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            std::ptr::null_mut()
+        ));
+        assert_eq!(r, nothing);
     }
     assert_eq!(p.lock().0.open_fds(), 2);
 }

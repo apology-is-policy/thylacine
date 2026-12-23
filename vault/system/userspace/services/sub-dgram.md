@@ -31,6 +31,8 @@ tested on the host; netd owns the one `Table` and the network
 - `send(n, header, data, host)` → `Way::Done` (it was for this machine and is dealt
   with) or `Way::Out { from, to }` (the caller hands it to the network).
 - `arrive(from, to, data, host)`: what the network delivered.
+- `has(n, at)`: whether the conversation has that end already, as it was announced; a
+  `connect` from it takes no other.
 - `recv(n, out, header, peek)`, `level(n)`, `take_error(n)`; `nic_port(n)` says which
   port the network has to deliver here, `None` for a conversation only this machine can
   reach.
@@ -75,7 +77,8 @@ None: one `&mut Table` in a single-threaded server.
   for it, up to `QUEUE_BYTES` = 212,992; empty datagrams cost memory too. A full queue
   drops the newcomer and `stats` counts it.
 - **No forged local sender**: a datagram from the network that claims one of this
-  machine's addresses, or is sent to a loopback one, is dropped.
+  machine's addresses, or one no host has (0/8, 224/3), or is sent to a loopback one, is
+  dropped. An answer to `0.0.0.0` would go to a program of this machine's.
 - **An error is told once**, to a connected conversation only, as with BSD sockets.
 - **A refused write takes no port.**
 - **A picked port cannot be guessed**: `ports` starts at `Host.random`; half of a forged

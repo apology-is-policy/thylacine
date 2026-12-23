@@ -145,9 +145,12 @@ fn dial(m: &mut Box9, to: &str, others: &mut [&mut Box9]) -> R<(u32, u32)> {
 /// accept(2): the new conversation and its `data`.
 fn accept(m: &mut Box9, n: u32, others: &mut [&mut Box9]) -> R<(u32, u32)> {
     let (fid, t) = m.start_open(&format!("tcp/{n}/listen"), 2)?;
-    if let Err(e) = wait_with(m, t, others) {
-        m.close(fid);
-        return Err(e);
+    match wait_with(m, t, others) {
+        Ok(open) => assert_eq!(open[..13], m.qid(fid)),
+        Err(e) => {
+            m.close(fid);
+            return Err(e);
+        }
     }
     let new = String::from_utf8(m.read(fid, 0, 16).unwrap()).unwrap();
     let new = new.trim().parse().unwrap();
@@ -1270,6 +1273,16 @@ fn a_dial_says_where_it_comes_from() {
         dial_on(&mut m, n, "127.0.0.1!80", &mut []).unwrap();
         assert_eq!(m.verb("tcp", n, &dial), Err(p9::E_ISCONN));
     }
+    // A datagram socket moves from peer to peer, with the end it has.
+    let (n, _) = m.socket("udp").unwrap();
+    for (to, local) in [(7, "*!5010"), (7, "*!5010"), (8, "*!0"), (8, "5010")] {
+        m.verb("udp", n, &format!("connect 127.0.0.1!{to} {local}")).unwrap();
+        assert_eq!(m.end("udp", n, "local"), "127.0.0.1!5010");
+    }
+    for local in ["*!5011", "127.0.0.1!5010"] {
+        let dial = format!("connect 127.0.0.1!7 {local}");
+        assert_eq!(m.verb("udp", n, &dial), Err(p9::E_INVAL), "{local}");
+    }
 }
 
 #[test]
@@ -1361,10 +1374,7 @@ fn a_number_is_not_soon_given_again() {
     }
     // Whoever tells the number tells the same one: stat, a listing, `ctl`, `summary`.
     let number = |path: &[u8]| u64::from_le_bytes(path.try_into().unwrap()) >> 8 & N_MASK;
-    let mut ask = d.to_le_bytes().to_vec();
-    ask.extend(u64::MAX.to_le_bytes());
-    let t = m.start(p9::P9_TGETATTR, &ask);
-    assert_eq!(number(&m.wait(t).unwrap()[13..21]), 2);
+    assert_eq!(number(&m.qid(d)[5..]), 2);
     let (dir, t) = m.start_open("udp", 0).unwrap();
     m.wait(t).unwrap();
     let mut ask = dir.to_le_bytes().to_vec();
@@ -1560,7 +1570,7 @@ fn segments(nic: &NicDevice) -> Vec<(u32, u32, u8, Vec<u8>)> {
 fn called_by_hand(m: &mut Box9, far: &NicDevice, ln: u32, ip: [u8; 4], seq: u32) -> (u32, u32) {
     m.nic.bring(arp_reply(ip));
     let mut syn = Seg::new(ip, seq, 0, SYN);
-    syn.options = vec![4, 2, 1, 1]; // SACK is understood
+    syn.options = vec![4, 2, 1, 1, 3, 3, 0, 1]; // SACK and a window scale are understood
     m.nic.bring(syn.frame());
     m.turn();
     let ours = segments(far).last().unwrap().0;
@@ -1587,6 +1597,43 @@ fn a_caller_without_an_address_is_no_caller() {
     assert_eq!((m.ready(ld), far.waiting()), (0, 0));
     assert_eq!(m.net.listeners[0].ears.len(), 2);
     called_by_hand(&mut m, &far, ln, [10, 0, 0, 2], 7);
+}
+
+/// The buffer has room the window does not tell: that is counted in units of two bytes, and
+/// not told anew after each read.
+#[test]
+fn more_than_the_window_that_was_told_is_taken() {
+    let (mut m, far) = on_a_cable();
+    let (ln, _) = listen(&mut m, "*!80");
+    let peer = [10, 0, 0, 2];
+    let (d, ours) = called_by_hand(&mut m, &far, ln, peer, 6);
+    let mut at = 7;
+    // Data, time for a late acknowledgment, and the window that one tells.
+    let mut send = |m: &mut Box9, many: &[usize]| {
+        for &n in many {
+            let mut s = Seg::new(peer, at, ours + 1, ACK);
+            s.data = vec![b'x'; n];
+            at += n as u32;
+            m.nic.bring(s.frame());
+            m.turn();
+        }
+        later(m, 1);
+        m.turn();
+        let last = far.rx.borrow().back().unwrap()[48..50].to_vec();
+        far.lose();
+        u16::from_be_bytes(last.try_into().unwrap())
+    };
+    let fill = [&[1460; 44][..], &[295]].concat();
+    assert_eq!(send(&mut m, &fill), 500);
+    assert_eq!((send(&mut m, &[1001]), m.size(d)), (0, 65536));
+    // A byte into a window that is closed, as some probe it, once a byte was read.
+    assert_eq!(m.read(d, ASK, 1).unwrap(), b"x");
+    assert_eq!((send(&mut m, &[1]), m.size(d)), (0, 65536));
+    let mut all = 0;
+    while m.size(d) > 0 {
+        all += m.read(d, ASK, 8192).unwrap().len();
+    }
+    assert_eq!(all, 65536);
 }
 
 #[test]
@@ -1783,6 +1830,8 @@ fn nothing_that_comes_ends_the_machine() {
     let (_, u) = m.socket("udp").unwrap();
     // The conversation with `peer`: its `data`, the peer's next number, and ours.
     let mut call: Option<(u32, u32, u32)> = None;
+    // Whether the program behind it reads nothing, so that the window closes.
+    let mut deaf = false;
     let mut done = 0;
     while done < frames {
         if call.is_none() {
@@ -1803,8 +1852,9 @@ fn nothing_that_comes_ends_the_machine() {
             };
             let (d, ours) = called_by_hand(&mut m, &far, ln, peer, first);
             call = Some((d, first.wrapping_add(1), ours.wrapping_add(1)));
+            deaf = r(3) == 0;
         }
-        let (d, next, ours) = call.unwrap();
+        let (d, mut next, ours) = call.unwrap();
         for _ in 0..r(8) + 1 {
             done += 1;
             let ip = match r(12) {
@@ -1839,6 +1889,11 @@ fn nothing_that_comes_ends_the_machine() {
                     s.window = edge(&mut r) as u16;
                     s.options = (0..r(3) * 4).map(|_| r(12) as u8).collect();
                     s.data = vec![b'x'; r(1400) as usize * r(2) as usize];
+                    if deaf && r(8) != 0 {
+                        s = Seg::new(peer, next, ours, ACK);
+                        s.data = vec![b'x'; r(1400) as usize];
+                        next = next.wrapping_add(s.data.len() as u32);
+                    }
                     s.frame()
                 }
             };
@@ -1856,14 +1911,12 @@ fn nothing_that_comes_ends_the_machine() {
         // What a program does meanwhile.
         match r(8) {
             0 => drop(m.write(d, ASK | NOWAIT, &vec![7; r(5000) as usize])),
-            1 => drop(m.read(d, ASK | NOWAIT, r(9000))),
+            1 if !deaf => drop(m.read(d, ASK | NOWAIT, r(9000))),
             2 => drop(m.read(u, ADDR | NOWAIT, 99)),
             3 => later(&mut m, r(20) as u64),
             _ => {}
         }
-        if let Some(s) = segments(&far).last() {
-            call = Some((d, s.1, s.0));
-        }
+        call = Some(segments(&far).last().map_or((d, next, ours), |s| (d, s.1, s.0)));
         far.lose();
         if r(200) == 0 || m.ready(d) & POLLHUP != 0 {
             m.close(d);

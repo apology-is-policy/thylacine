@@ -175,7 +175,8 @@ protocol's connections), so a stale or forged connection qid is unreachable.
 
 **N is a number, not a slot.** Inside this file a path has the SLOT where the
 qid has N. `seen()` turns one into the other for every qid that leaves
-(`qid_of`, the listing), `conn_named` for every name that comes in; `ctl`,
+(`qid_of`, also in the answer to an open of `listen`, and the listing), `conn_named`
+for every name that comes in; `ctl`,
 the listing and `/net/summary` print `Slot.number`. Numbers are given in turn
 from 1, past the ones in use, and come round after 2^24 (`next_number`). A slot
 is used again at once. Until B-3k N was the slot, so the lowest free number was
