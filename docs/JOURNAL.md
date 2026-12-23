@@ -23,6 +23,21 @@ needed the operator.
 
 ---
 
+## 2026-12-23 (corona, 07:39Z-08:50Z): round 36, and an #include that C finds first
+
+- **Round 36: P0 0, P1 1, P2 0, P3 9; not clean, so round 37 follows.** The file it read was never installed. Two of the ten the author had found too, or beside it (S29-405, S29-406); S29-404 came before the round.
+- **The P1 is the fourth door of the room rounds 34 and 35 opened (S29-407).** The gate asked whether ANY of three folders holds an `#include`'s name among the files it read; C takes the FIRST that holds it. With `"../inc/x9.h"` the includer's own folder can lead out of the kernel's sources while an `-I` folder leads to a file inside: the compiler opens the one nobody read.
+  Refusing `..` was no way out (408 lines of the kernel use it). `check()` asks the disk now as the compiler does, in its order, and the two rules made for the doors before are gone, since they follow.
+- **What the build is assumed to be is checked:** each unit has the same two `-I` folders in one order (276 of 276 commands, and the four trees' CMake files), one compiler, and no `compile_flags.txt`, which clang's tools would take before the list of commands; the macros the command line defines are known to the text legs.
+- **Attributes are a list now (S29-405).** A `transparent_union` parameter takes a `volatile void *` and hands on a `u32 *` with no word from clang. The four trees use eight attributes between them; seventeen names that change no type are known, any other is refused.
+- **A pointer's own address goes to `__atomic_load_n` and `__atomic_store_n` alone (S29-406).** The generic forms and compare-and-exchange can write the pointer into another variable through a `(void *)`. Four lines of main's and leda's `test.c` use the two; nobody the others.
+- **1,130 planted faults over the frozen file, 569 more over what changed since.** What lived got a row, or lost its condition, or has a reason. The reviewer planted ten of kinds the tool does not plant and six lived: rows for all six.
+- **Wrong turns, each caught by a run:**
+  - The generator of round 35 (where an `#include` leads) had asked 30,240 lines of the frozen file and seen nothing: none of its folders lay beside `kernel/`. With the folders added it still found nothing, since it planted too few files and most of its trees had a link and were refused for that. Only when it found the known fault in the old file (18 times in 12 trees) did its zero over the new one count.
+  - My count of attributes took the first name of each list and missed `may_alias`; the gate over the trees found it at once.
+  - A planted fault was counted as alive because clang's answer for it had not been recorded; run by hand the self-test tells it.
+- **Open:** round 37 on the next form; clean means rounds 29 to 37 close together. Nothing is installed or pushed.
+
 ## 2026-12-23 (corona, 04:21Z-07:35Z): round 35, and a gate that asks the build what it reads
 
 - **Round 35: P0 0, P1 3, P2 1, P3 5; not clean, so round 36 follows.** The file it read was never installed. By the reviewer's own words two of the P1s need something no tree has (a macro on the compiler's command line, a linked folder); the third needs a header named like
