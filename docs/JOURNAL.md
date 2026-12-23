@@ -23,6 +23,21 @@ needed the operator.
 
 ---
 
+## 2026-12-23 (corona, 03:11Z-04:21Z): round 34 reads the gate, and two of its finds were outside the file
+
+- **Round 34: P0 0, P1 3, P3 5 (S29-380..387); not clean, so round 35 reads the mended file since 04:21Z.** The gate it read was never installed. All eight are mended or written down.
+- **Both real masks came from outside the text I had been testing.** `<stdint.h>`'s `INT32_C(v)` hands back its argument, so `*INT32_C(p) = 1` read as "p is given to a function"; my comment on the list of standard headers said no macro of theirs does that, and I had
+  never asked the headers. And a header may stop in the middle of a declaration (`typedef`, end of file) and the file that includes it goes on. Every generator of mine wrote ONE file and none wrote a standard macro. Both forms are refused now; no tree uses either.
+- **The third is a gap, now listed:** `*(c ? q : &object)` is an access through a pointer to volatile, but the volatile is the other arm's and the address is a plain pointer's, whose own `*q` the gate never claimed to see. Clang's half tells it.
+- **The oracle for a miss is the generator that would have made it.** Two new ones, each shown to fail on the old file first: known texts cut into a header and a .c at every token (8 silent in an eighth of the texts over round 34's file, 0 over the new one), and broken text
+  under a CPU limit (one endless loop in 240,000 over the old file, none in 501,787 over the new). My first version of the splitter could not have seen the fault: it skipped the texts the gate refuses whole, and those are the ones a cut rescues. The unfixed file read green, and that gave it away.
+- **An endless loop for the second time (S29-383, after S29-374).** Both stepped past a bracket's mate where the mate lay behind. One helper now takes every step forward and cannot go back.
+- **What planted faults said of the clang half:** 87 of 242 lived. The self-test asked clang only about forms the text legs accept, while clang's half is there for what they cannot see. A tree of macros that only the compiler's command line defines asks that now, each memory
+  function has a row, and the parts of the query nothing needed are gone, each cut tested alone.
+- **Checked on the pinned file** (1,046 lines with its self-test, md5 f25a26ba): 669 texts, 304 through clang, 43 trees; the kernel's 415 files and, through clang, its 272 units: 0 errors; 213,888 expressions, 44,408 declarations and 19,480 sequences of scopes: no silent
+  difference; before the last steps also 413,840 declarations and 632,680 sequences. The reviewer's own whole-program generator: 2 silent programs of 5,557 over round 34's file, none over this one.
+- **Open:** round 35's findings; the planted faults of the new query are still running. Nothing is installed or pushed.
+
 ## 2026-12-23 (corona, 02:22Z-03:11Z): two conditions that each looked dead
 
 - **The rebuilt reader had a silent form of its own (S29-376), and a random mutant found it.** With `#define T9(x) *`, the line `cnt = T9((u32){ 1 }) gp;` reads the device and the draft said nothing. Two causes in series: the search for a macro beside the
