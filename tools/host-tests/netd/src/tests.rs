@@ -1182,7 +1182,11 @@ fn a_dial_does_not_meet_the_other_end_of_the_last_one() {
     for round in 0..3 {
         let (n, d) = m.socket("tcp").unwrap();
         m.verb("tcp", n, "bind 127.0.0.1!5000").unwrap();
+        let t0 = m.net.now_ms();
         dial_on(&mut m, n, "127.0.0.1!80", &mut []).unwrap();
+        // Heard by the listener at once. The other end of the last one would have made it
+        // wait until its SYN went out again.
+        assert!(m.net.now_ms() - t0 < 100, "{round}");
         let (_, s) = accept(&mut m, ln, &mut []).unwrap();
         // The server ends it first, so its end sits out the TIME-WAIT.
         m.close(s);
@@ -2117,10 +2121,10 @@ fn served(source: [u8; 4], address: [u8; 4], times: [Option<u32>; 2], secs: u64)
     m.net.dhcp = Some(m.net.sockets.add(dhcpv4::Socket::new()));
     for _ in 0..secs / 10 {
         for _ in 0..4 {
+            let up = m.net.ifc.up;
             m.turn();
             // It is renewed before it ends.
-            let up = m.net.ifc.up;
-            assert!(!(matches!(m.net.poll_dhcp(), DhcpDelta::Lost) && up));
+            assert!(m.net.ifc.up || !up, "{times:?}");
             for f in far.rx.borrow_mut().drain(..) {
                 if f[12..14] != [8, 0] || f[23] != 17 {
                     continue;
