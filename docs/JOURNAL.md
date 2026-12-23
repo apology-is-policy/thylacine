@@ -37,6 +37,9 @@ needed the operator.
 - **Checked on this text:** 585 self-test texts (277 through clang) and 41 trees as expected; ow's tree 0 errors; all 33 units of the report refused; my own 136 fresh forms: no miss but one documented. A fuzz run on the Pi is still going: so far eleven misses,
   all a volatile array in RAM read through its own address, which the gate leaves out by design.
 - **Wrong turn:** I first refused every macro with `...` in any file. That would have hit logging macros that have nothing to do with a volatile; it is taken back, and <stdarg.h> is allowed now.
+- **And one of my own, an hour old: the new code could loop for ever (S29-374).** A comparison run did not end, with ten CPU minutes in each of two lanes on a busy Mac. It was not the Mac. The walk over a declaration's list goes past a bracket by its partner,
+  and the partner of a closing bracket lies before it: `struct r { volatile u32 *a = 0 };` went round for ever, and the gate would have hung where it should answer. Two fuzz lanes on the Pi were stuck in it too, so their run counts for nothing and
+  goes again. Fixed, with three texts in the self-test (588 now) and sixteen cut-off texts run under an alarm. The fuzzers never asked whether the checker ends; they will.
 - **Open:** planted faults over the changed functions, foreign C again, fresh fuzz, then the pin and round 34. Nothing is installed or pushed.
 
 ## 2026-12-23 (corona, 01:09Z-01:39Z): the freeze did not hold an hour
