@@ -4,6 +4,7 @@
 //! they are gone nothing of theirs is left.
 use super::*;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hasher;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -796,7 +797,8 @@ fn lease(d: &mut Dice, asked: &[u8]) -> Option<Vec<u8>> {
         if o[0] == 53 {
             kind = o[2];
         }
-        o = &o[2 + o[1] as usize..];
+        // A program may send anything to this port.
+        o = o.get(2 + o[1] as usize..)?;
     }
     let mine = if d.one_in(12) {
         d.host()
@@ -972,7 +974,7 @@ impl End {
 fn a_bad_cable_changes_nothing() {
     let rounds: u32 = std::env::var("NETD_ROUNDS").map_or(12, |v| v.parse().unwrap());
     let seed: u64 = std::env::var("NETD_SEED").map_or(1, |v| v.parse().unwrap());
-    let d = &mut Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let d = &mut dice(seed);
     let (mut a, mut b) = two();
     let (ln, _) = listen(&mut b, "*!80");
     for round in 0..rounds {
@@ -984,6 +986,7 @@ fn a_bad_cable_changes_nothing() {
         while !ends.iter().all(|e| e.closed) {
             passes += 1;
             assert!(passes < 20_000, "round {round} never ends");
+            libthyla_rs::time::pass(d.n(4) as u64);
             let of = [0, 1].map(|i: usize| (ends[i].salt, ends[i].all));
             ends[0].act(&mut a, d, of[1]);
             ends[1].act(&mut b, d, of[0]);
@@ -1321,7 +1324,29 @@ fn a_long_answer_is_sent_once() {
 fn a_storm_leaves_nothing_behind() {
     let passes: u32 = std::env::var("NETD_PASSES").map_or(1_000, |v| v.parse().unwrap());
     let seed: u64 = std::env::var("NETD_SEED").map_or(1, |v| v.parse().unwrap());
-    let d = &mut Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    storm(seed, passes);
+}
+
+/// A storm that found something finds it again. (These two notice a clock that is not theirs.)
+#[test]
+fn a_seed_is_one_storm() {
+    let all = [16, 16, 20, 20].map(|seed| storm(seed, 300));
+    assert_eq!((all[0], all[2]), (all[1], all[3]));
+    assert_ne!(all[0], all[2]);
+}
+
+/// The dice of `seed`, which this thread's time and random bytes come from too.
+fn dice(seed: u64) -> Dice {
+    let d = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    libthyla_rs::time::pass(0);
+    libthyla_rs::random_from(d.0);
+    d
+}
+
+/// Where the dice stand in the end, and the sum of all that netd said to the card.
+fn storm(seed: u64, passes: u32) -> (u64, u64) {
+    let d = &mut dice(seed);
+    let mut said = std::hash::DefaultHasher::new();
     let (mut m, far) = on_a_cable();
     m.net.ifc_clear();
     m.net.dhcp = Some(m.net.sockets.add(dhcpv4::Socket::new()));
@@ -1334,8 +1359,10 @@ fn a_storm_leaves_nothing_behind() {
     for _ in 0..passes {
         // What the network says to what it heard, and unasked.
         let heard: Vec<_> = far.rx.borrow_mut().drain(..).collect();
+        libthyla_rs::time::pass(d.n(8) as u64);
         let mut out = Vec::new();
         for f in &heard {
+            said.write(f);
             world.answer(d, f, &mut out);
         }
         if d.one_in(4) {
@@ -1441,4 +1468,5 @@ fn a_storm_leaves_nothing_behind() {
     assert_eq!(net.lo.as_ref().unwrap().sockets.iter().count(), 0);
     let own = 1 + net.dns.is_some() as usize;
     assert_eq!(net.sockets.iter().count(), own);
+    (d.0, said.finish())
 }

@@ -138,6 +138,12 @@ pub unsafe fn t_poll(fds: *mut TPollFd, n: usize, ms: i32) -> i64 {
 
 thread_local! {
     static ALWAYS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    static FROM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// From now on this thread's random bytes follow from `seed`, which is not 0.
+pub fn random_from(seed: u64) {
+    FROM.set(Some(seed));
 }
 
 /// From now on every random byte of this thread is `b`: two random picks then meet.
@@ -150,6 +156,14 @@ pub unsafe fn t_getrandom(buf: *mut u8, len: usize, _flags: u32) -> i64 {
     for i in 0..len {
         if let Some(b) = ALWAYS.get() {
             *buf.add(i) = b;
+            continue;
+        }
+        if let Some(mut x) = FROM.get() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            FROM.set(Some(x));
+            *buf.add(i) = (x >> 32) as u8;
             continue;
         }
         let h = std::collections::hash_map::RandomState::new();
