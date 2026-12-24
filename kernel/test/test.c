@@ -3409,6 +3409,15 @@ struct test_case g_tests[] = {
     { "9p_client.mkdir",               test_9p_client_mkdir,               false, NULL },
     { "9p_client.unlinkat",            test_9p_client_unlinkat,            false, NULL },
     { "9p_client.readlink",            test_9p_client_readlink,            false, NULL },
+    { "9p_client.waiting_call_holds_no_memory",
+                                       test_9p_client_waiting_call_holds_no_memory,
+                                                                            false, NULL },
+    { "9p_client.reply_stays_in_what_was_asked",
+                                       test_9p_client_reply_stays_in_what_was_asked,
+                                                                            false, NULL },
+    { "9p_client.reader_delivers_anothers_bytes",
+                                       test_9p_client_reader_delivers_anothers_bytes,
+                                                                            false, NULL },
     { "9p_client.rlerror_propagates_to_negative_errno",
                                        test_9p_client_rlerror_propagates_to_negative_errno,
                                                                            false, NULL },
@@ -5297,12 +5306,12 @@ void test_run_all(void) {
                 test_fail("test left a closer or write-behind test knob set (see CLOSER-KNOB)");
         }
 
-        // And the 9P client's back-pressure window hook: left armed, every later
-        // back-pressured send on its client would run a frame that has returned.
+        // And the 9P client's send knobs: the back-pressure hook, left armed, would run a
+        // frame that has returned, and an unsent client never sends again.
         if (p9_client_test_backpressure_hook_release()) {
             uart_puts("P9-KNOB(backpressure) ");
             if (!current_test->failed)
-                test_fail("test left the 9P back-pressure hook armed (see P9-KNOB)");
+                test_fail("test left a 9P send knob armed (see P9-KNOB)");
         }
 
         // And the 9P client suite's Loom fan-in knobs: a thread held at the

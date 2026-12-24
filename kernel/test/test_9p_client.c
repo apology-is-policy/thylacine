@@ -39,6 +39,7 @@
 #include <thylacine/thread.h>     // flush(5) legs: current_thread()->note_interruptible
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>  // flush(5) legs: a Linux sigtab row catches child_exit
+#include "../../mm/phys.h"       // phys_free_pages: what a waiting call holds
 #include "../../mm/slub.h"       // flush(5) legs: kzalloc a sigtab proc_free frees
 
 // The pool as it was before ARCH 21.11. A test that needs a full pool sets it
@@ -821,6 +822,108 @@ void test_9p_client_readlink(void) {
     p9_loopback_destroy(&g_loopback);
 }
 
+// While the server has a request, the call that waits for it holds no memory for
+// the answer, however long an answer the session may carry: a program chooses how
+// many calls wait. Nor does a finished call leave any behind.
+static u64 g_metered_free;
+static int metered_responder(void *ctx, const u8 *req, size_t req_len,
+                             u8 *resp, size_t resp_cap) {
+    g_metered_free = phys_free_pages();
+    return canonical_responder(ctx, req, req_len, resp, resp_cap);
+}
+
+void test_9p_client_waiting_call_holds_no_memory(void) {
+    enum { FRAME = 128 * 1024, FRAME_PAGES = FRAME / 4096 };
+    u8 *frame = test_scratch(FRAME);
+    if (!frame) return;
+    TEST_EXPECT_EQ(p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+                                    metered_responder, NULL), 0, "loopback");
+    TEST_EXPECT_EQ(p9_client_init(fx_client(), 0, FRAME, p9_loopback_ops_for(&g_loopback),
+                                  frame, FRAME), 0, "a session of long frames");
+    const u8 uname[] = {'r','o','o','t'};
+    const u8 aname[] = {'/'};
+    TEST_EXPECT_EQ(p9_client_handshake(fx_client(), uname, sizeof(uname),
+                                       aname, sizeof(aname), 0), 0, "handshake");
+    u64 before = phys_free_pages();
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(p9_client_walk_one(fx_client(), 0, &fid, (const u8 *)"f", 1, NULL), 0, "walk");
+    TEST_ASSERT(g_metered_free + FRAME_PAGES / 2 > before, "a walk holds no frame while it waits");
+    TEST_ASSERT(phys_free_pages() + FRAME_PAGES / 2 > before, "and leaves none");
+    before = phys_free_pages();
+    u8 data[8];
+    u32 n = 0;
+    TEST_EXPECT_EQ(p9_client_read(fx_client(), fid, 0, sizeof(data), data, &n), 0, "read");
+    TEST_EXPECT_EQ((u64)n, (u64)5, "hello");
+    TEST_ASSERT(g_metered_free + FRAME_PAGES / 2 > before, "a read holds no frame while it waits");
+    TEST_ASSERT(phys_free_pages() + FRAME_PAGES / 2 > before, "and leaves none");
+
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+}
+
+// A server that answers a read or a readdir with more than was asked for. The
+// bytes go straight to the caller's memory, so what does not fit there is dropped
+// before the count is refused.
+static u32 g_long_reply_by;
+static int long_reply_responder(void *ctx, const u8 *req, size_t req_len,
+                                u8 *resp, size_t resp_cap) {
+    u32 size; u8 type; u16 tag;
+    if (p9_peek_header(req, req_len, &size, &type, &tag) < 0 ||
+        (type != P9_TREAD && type != P9_TREADDIR))
+        return canonical_responder(ctx, req, req_len, resp, resp_cap);
+    u32 n = (u32)req[P9_HDR_LEN + 12] + g_long_reply_by;   // the legs ask for under 256
+    u32 total = P9_HDR_LEN + 4 + n;
+    if (n > 255 || resp_cap < total) return -1;
+    for (u32 i = 0; i < total; i++) resp[i] = 0;
+    resp[0]  = (u8)total;
+    resp[4]  = (u8)(type + 1);
+    resp[5]  = (u8)tag;
+    resp[6]  = (u8)(tag >> 8);
+    resp[7]  = (u8)n;
+    for (u32 i = 0; i < n; i++) resp[P9_HDR_LEN + 4 + i] = 'Z';
+    return (int)total;
+}
+
+void test_9p_client_reply_stays_in_what_was_asked(void) {
+    TEST_EXPECT_EQ(p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+                                    long_reply_responder, NULL), 0, "loopback");
+    TEST_EXPECT_EQ(p9_client_init(fx_client(), 0, 8192, p9_loopback_ops_for(&g_loopback),
+                                  g_recv_buf, sizeof(g_recv_buf)), 0, "client");
+    const u8 uname[] = {'r','o','o','t'};
+    const u8 aname[] = {'/'};
+    TEST_EXPECT_EQ(p9_client_handshake(fx_client(), uname, sizeof(uname),
+                                       aname, sizeof(aname), 0), 0, "handshake");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(p9_client_walk_one(fx_client(), 0, &fid, (const u8 *)"f", 1, NULL), 0, "walk");
+
+    for (u32 leg = 0; leg < 4; leg++) {
+        bool dir = (leg & 1u) != 0, too_long = (leg & 2u) != 0;
+        struct { u8 asked[8]; u8 after[24]; } b;
+        for (u32 i = 0; i < sizeof(b); i++) ((u8 *)&b)[i] = 0xA5;
+        g_long_reply_by = too_long ? sizeof(b.after) : 0;
+        u32 n = 0;
+        int rc = dir ? p9_client_readdir(fx_client(), fid, 0, sizeof(b.asked), b.asked, &n)
+                     : p9_client_read(fx_client(), fid, 0, sizeof(b.asked), b.asked, &n);
+        bool filled = true, intact = true;
+        for (u32 i = 0; i < sizeof(b.asked); i++) filled = filled && b.asked[i] == 'Z';
+        for (u32 i = 0; i < sizeof(b.after); i++) intact = intact && b.after[i] == 0xA5;
+        TEST_EXPECT_EQ((s64)rc, too_long ? (s64)-P9_E_IO : (s64)0, "a reply past the count is refused");
+        TEST_EXPECT_EQ((u64)n, too_long ? (u64)0 : (u64)sizeof(b.asked), "its count reaches no caller");
+        TEST_ASSERT(too_long || filled, "control: what was asked for arrives");
+        TEST_ASSERT(intact, "and nothing past it is written");
+    }
+
+    // A link's target longer than the room for it: what fits, and its true length.
+    u8 target[4] = { 0xA5, 0xA5, 0xA5, 0xA5 };
+    u16 target_len = 2;
+    TEST_EXPECT_EQ(p9_client_readlink(fx_client(), fid, target, &target_len), -P9_E_INVAL, "too short");
+    TEST_EXPECT_EQ((u64)target_len, (u64)4, "the target's length");
+    TEST_ASSERT(target[0] == '/' && target[1] == 't' && target[2] == 0xA5, "what fits of it");
+
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+}
+
 // Rlerror responder returns ecode=2 (ENOENT) for every op except
 // version/attach. The client must surface -2.
 void test_9p_client_rlerror_propagates_to_negative_errno(void) {
@@ -1314,13 +1417,13 @@ void test_9p_client_async_handoff_skips_async(void) {
     // the target.
     struct p9_rpc async_rpc = { 0 };
     async_rpc.tag = ta; async_rpc.done = false; async_rpc.dead = false;
-    async_rpc.be_reader = false; async_rpc.reply_len = 0; async_rpc.reply_buf = NULL;
+    async_rpc.be_reader = false;
     async_rpc.on_complete = test_handoff_async_recorder;   // async -> must be skipped
     rendez_init(&async_rpc.rendez);
 
     struct p9_rpc sync_rpc = { 0 };
     sync_rpc.tag = ts; sync_rpc.done = false; sync_rpc.dead = false;
-    sync_rpc.be_reader = false; sync_rpc.reply_len = 0; sync_rpc.reply_buf = NULL;
+    sync_rpc.be_reader = false;
     sync_rpc.on_complete = NULL;                      // sync -> the handoff target
     rendez_init(&sync_rpc.rendez);
 
@@ -6154,6 +6257,32 @@ void test_9p_client_clunk_dying_keeps_fid_bound(void) {
     TEST_ASSERT(!p9_session_fid_bound(&fx_client()->session, fids[0]) &&
                 !p9_session_fid_bound(&fx_client()->session, fids[1]), "both clunked");
     TEST_EXPECT_EQ((u64)rec_count(P9_TCLUNK), (u64)2, "the server saw both Tclunks");
+    dy_client_close();
+}
+
+// One thread's reply read by another: it is in the waiter's memory before the
+// reader's own reply, or any later one, lands on the frame it came in.
+void test_9p_client_reader_delivers_anothers_bytes(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(dy_bind(&fid), 1u, "a fid");
+    dy_hold_reader(true);
+    TEST_ASSERT(dy_start(DY_READ, fid, /*dying=*/false), "a reading thread");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_dy) &&
+                     p9_session_inflight(&fx_client()->session) == 1);
+    TEST_EXPECT_EQ((u64)rec_count(P9_TREAD), (u64)1, "its Tread is answered, and nobody reads");
+    dy_hold_reader(false);
+
+    u8 target[8] = { 0 };
+    u16 target_len = sizeof(target);
+    int rc = p9_client_readlink(fx_client(), fid, target, &target_len);
+    TEST_YIELD_UNTIL(test_dying_done(&g_dy));
+    test_dying_reap(&g_dy);
+    TEST_EXPECT_EQ(rc, 0, "the reader's own call");
+    TEST_ASSERT(target_len == 4 && target[0] == '/' && target[3] == 'p', "with its own bytes");
+    TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, (u64)5, "the other's read ends with its count");
+    TEST_ASSERT(g_dyop.data[0] == 'h' && g_dyop.data[1] == 'e' && g_dyop.data[4] == 'o' &&
+                g_dyop.data[5] == 0, "and its bytes, not the later frame's");
     dy_client_close();
 }
 

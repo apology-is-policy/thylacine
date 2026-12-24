@@ -794,7 +794,7 @@ struct p9_dispatch_result {
     // fixed-stride (P9_WGA_BODY_LEN) Rgetattr bodies aliasing the input
     // rmsg (frame validated by p9_parse_rwalkgetattr; the qids land in
     // `qids` above). The caller extracts each element via
-    // p9_parse_getattr_body while rmsg stays alive (done_reply_buf).
+    // p9_parse_getattr_body while rmsg stays alive.
     const u8      *wga_data;
 };
 

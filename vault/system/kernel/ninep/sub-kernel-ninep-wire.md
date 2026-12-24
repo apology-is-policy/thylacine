@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: [docs/9P-EXTENSIONS.md]
 created: 2026-07-31
-updated: 2026-11-19
+updated: 2026-12-24
 ---
 ## Tlock and Tgetlock (B-3h, 2026-10-29)
 
@@ -92,9 +92,9 @@ P9_WGA_BODY_LEN` (153 — one Rgetattr body per walked component).
 Zero-copy outputs (`p9_unpack_str`'s `out_ptr`, Rread/Rreaddir's `data_ptr`,
 Rreadlink's target, Rwalkgetattr's `body`) alias the INPUT buffer — the
 caller must not free or reuse the receive buffer while consuming them. In
-practice every consumer parses out of the client's per-rpc reply buffer,
-whose lifetime the client manages (the #841 `done_reply_buf` discipline
-lives in [[sub-kernel-ninep-client]]).
+practice every consumer parses out of the transport's receive buffer, under the
+client's lock, and copies what it keeps before the next frame is read
+([[sub-kernel-ninep-client]]).
 
 ## Data structures
 

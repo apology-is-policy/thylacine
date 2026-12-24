@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -594,10 +594,10 @@ input.)
 sabotage). The unlock legs (2026-11-06, bounded 2026-11-09; [[sub-kernel-ninep-client]]'s
 `p9_client_unlock`): `unlock_waits_out_a_reply_oom`,
 `close_unlock_waits_out_a_reply_oom` and `closer_unlock_waits_out_a_reply_oom`. Each
-starves the reply buffer by raising `recv_cap` past any buddy order. The control in the
+refuses the session's sends (`p9_client_test_set_unsent`). The control in the
 first: `p9_client_lock`'s unlock fails, never reaches the server, and the fid stays
 bound. In each, the sender is still waiting after two refused sends, with nothing on the
-wire. Once `recv_cap` is put back, exactly one UNLCK reaches the server. The senders are
+wire. Once sends go out again, exactly one UNLCK reaches the server. The senders are
 dev9p's unlock on a kernel thread, a last close on a kernel thread, and a closer's job
 for a close on a dying thread whose open another reference keeps alive.
 `exit_close_unlock_sends_once`: a close under `exit_close_active` returns while the
