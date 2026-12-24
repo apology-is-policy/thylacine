@@ -351,6 +351,12 @@ void kobj_dma_ref(struct KObj_DMA *k) {
     }
 }
 
+struct retainee kobj_dma_retainee(struct KObj_DMA *k) {
+    u64 pages = 0;
+    for (u32 i = 0; i < k->nblk; i++) pages += 1ull << k->blk[i].order;
+    return (struct retainee){ &k->retain, pages };
+}
+
 static void kobj_dma_free_internal(struct KObj_DMA *k) {
     if (k->magic != KOBJ_DMA_MAGIC)
         extinction("kobj_dma_free_internal of corrupted KObj_DMA");
@@ -362,6 +368,7 @@ static void kobj_dma_free_internal(struct KObj_DMA *k) {
         extinction("kobj_dma_free_internal with NULL pages (double-free?)");
 
     dma_free_blocks(k, k->nblk);
+    retain_object_gone(&k->retain);
 
     // Defensive: clobber magic before kfree so any stale-pointer
     // dereference between free and SLUB-list-write extincts on the

@@ -23,8 +23,9 @@ memory accounts in `docs/SHARED-MEMORY-ACCOUNTING.md` have a measured starting p
 and every behaviour they change is changed on purpose.
 
 The accounts exist and only watch: [[sub-kernel-accounts]]. `kernel/retain.c` is the claim that
-will replace today's limit, section 16 of the design. No holder takes one yet, so everything the
-pins say below is still what decides.
+will replace today's limit, section 16 of the design. Mappings, DMA handles and Weft shares take
+one; Loom buffers, waterholes, hyphae and a fork's copies do not yet. Nothing is refused by it,
+so everything the pins say below is still what decides.
 
 ## Contract
 
@@ -56,8 +57,11 @@ The claim (`retain.h`), written December 24 and not yet booted:
 - Letting go is `retain_name`, then the reference, then `retain_settle`. The account pays until
   the last, so there is no instant in which the pages are held and nobody is charged.
 - A claim past a limit is counted (`retain_over_limit`) and granted.
-- A settle nobody took, and a take that names another size for an object, are counted in
-  `account_unpaired`, which reddens the test it happens under.
+- A settle nobody took is counted in `account_unpaired`, which reddens the test it happens under.
+- An object that has grown is charged at its new size to everyone who still has a claim on it.
+- A hold (`retain_hold_new`) is one claim that several references share and the last settles. An
+  address space keeps its mappings' holds in `AddrSpace.holds`: a removal under `as->lock` leaves
+  the claim owed, and `addrspace_settle` settles it once the lock is dropped.
 
 ## Mechanism
 
@@ -87,7 +91,11 @@ pointer to its unit, NULL until the first claim. `struct retain_spares` and
 Everything is under the account tree lock (`account_tree_lock`), a leaf with IRQs masked. It
 allocates and frees nothing inside: records come from the spares, and emptied memberships are
 freed after the unlock, because an account's last reference takes the slab's and the pool's
-locks. Callers hold no Burrow, VMA, handle-table or driver lock at a take, a name or a settle.
+locks. Callers hold no Burrow, VMA, handle-table or driver lock at a take or a settle.
+
+A unit's count is atomic, so naming a claim and freeing the object take no lock and may run under
+any: a name because the object, held by the caller, keeps its unit; the free because nobody else
+can reach the object's pointer any more. A list of holds is under its owner's lock.
 
 The pins' tests run one at a time on the kernel test thread, and read
 `capacity_pool_charged` before and after, as `test_capacity.c` does.

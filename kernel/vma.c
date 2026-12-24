@@ -391,6 +391,16 @@ int vma_insert_after_in(struct AddrSpace *as, bool exempt, struct Vma *v, struct
 }
 
 
+void vma_retain_in(struct AddrSpace *as, u64 vaddr, const struct Burrow *b,
+                   struct retain_hold *h) {
+    if (!h) return;
+    struct Vma *v = vma_lookup_in(as, vaddr);
+    if (!v || v->vaddr_start != vaddr || v->burrow != b || (v->flags & VMA_FLAG_RETAINS))
+        extinction("vma_retain_in: not the mapping the caller just made");
+    v->flags |= VMA_FLAG_RETAINS;
+    retain_list_file(&as->holds, h, b);
+}
+
 void vma_remove_in(struct AddrSpace *as, struct Vma *v) {
     if (!as || !v)               extinction("vma_remove_in(NULL)");
     if (v->magic != VMA_MAGIC)   extinction("vma_remove_in of corrupted Vma");
@@ -431,6 +441,7 @@ void vma_remove_in(struct AddrSpace *as, struct Vma *v) {
         __atomic_store_n(&as->shared_maps, as->shared_maps - 1u, __ATOMIC_RELEASE);
     }
     if (vma_is_keyed(v)) vma_keyed_unlink(as, v);
+    if (v->flags & VMA_FLAG_RETAINS) retain_list_less(as->holds, v->burrow);
 
     if (v->prev) v->prev->next = v->next;
     else         as->vmas      = v->next;
@@ -595,6 +606,7 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
             v->vaddr_end = lo;
             if (vma_insert_in(as, exempt, piece) != 0)
                 extinction("vma_detach_range: the tail piece was refused after the headroom check");
+            if (piece->flags & VMA_FLAG_RETAINS) retain_list_more(as->holds, b);
             piece = NULL;
         }
     }
@@ -1169,6 +1181,7 @@ void vma_drain_in(struct AddrSpace *as) {
     }
     spin_unlock(&as->lock);
     burrow_free_deferred(dead);          // the whole chain, no lock held
+    addrspace_settle(as);
 }
 
 // =============================================================================

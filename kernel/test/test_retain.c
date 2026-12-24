@@ -1,6 +1,6 @@
 // The retention claim, docs/SHARED-MEMORY-ACCOUNTING.md section 16: what an account pays for
-// an object it can keep alive. No holder in the kernel takes one yet, so these objects are a
-// pointer to a unit and nothing else.
+// an object it can keep alive. The objects here are a pointer to a unit and nothing else; the
+// holders have tests of their own, each beside its owner.
 //
 // The suite runs alone, so the live counts read across one test are that test's.
 
@@ -19,28 +19,31 @@ static u64 kept(const struct MemoryAccount *a) { return account_used(a, CLASS_RE
 static unsigned take(struct retain_unit **obj, u64 pages, struct MemoryAccount *a) {
     struct retain_spares s;
     if (!retain_prepare(&s, a)) return ~0u;
-    unsigned over = retain_take(obj, pages, a, &s);
+    unsigned over = retain_take((struct retainee){ obj, pages }, a, &s);
     retain_spares_free(&s);
     return over;
 }
+static struct retain_claim name(struct retain_unit **obj, struct MemoryAccount *a) {
+    return retain_name((struct retainee){ obj, 1 }, a);
+}
 static void drop(struct retain_unit **obj, struct MemoryAccount *a) {
-    struct retain_claim c = retain_name(obj, a);
+    struct retain_claim c = name(obj, a);
     retain_settle(&c);
 }
 
 // An account costs the root a page of CLASS_META until its last reference goes.
-struct live { u64 units, members, unpaired, accounts; };
+struct live { u64 units, members, holds, unpaired, accounts; };
 static struct live live_now(void) {
     struct live l;
-    retain_live_for_test(&l.units, &l.members);
+    retain_live_for_test(&l.units, &l.members, &l.holds);
     l.unpaired = account_unpaired();
     l.accounts = account_used(account_root(), CLASS_META);
     return l;
 }
 static bool live_same(const struct live *was) {
     struct live is = live_now();
-    return is.units == was->units && is.members == was->members && is.unpaired == was->unpaired &&
-           is.accounts == was->accounts;
+    return is.units == was->units && is.members == was->members && is.holds == was->holds &&
+           is.unpaired == was->unpaired && is.accounts == was->accounts;
 }
 
 void test_retain_an_alias_costs_nothing(void) {
@@ -105,7 +108,7 @@ void test_retain_settles_after_the_object_is_gone(void) {
     struct retain_unit *obj = NULL;
     take(&obj, 7, a);
 
-    struct retain_claim c = retain_name(&obj, a);
+    struct retain_claim c = name(&obj, a);
     retain_object_gone(&obj);
     TEST_ASSERT(obj == NULL, "the object has let its unit go");
     TEST_EXPECT_EQ(kept(a), 7ull, "the account pays until the claim is settled");
@@ -210,16 +213,10 @@ void test_retain_an_unpaired_drop_is_counted(void) {
     u64 root1 = kept(account_root()) - root0;
     drop(&bare, a);
     u64 none = account_unpaired() - was.unpaired;
-    take(&obj, 6, a);
-    u64 grown = account_unpaired() - was.unpaired;
-    u64 paid = kept(a);
-    drop(&obj, a);
     account_unpaired_rewind_for_test(was.unpaired);
     TEST_EXPECT_EQ(stranger, 1ull, "an account that never held it");
     TEST_EXPECT_EQ(root1, 4ull, "leaves the root's share alone");
     TEST_EXPECT_EQ(none, 2ull, "and an object nobody ever claimed");
-    TEST_EXPECT_EQ(grown, 3ull, "a claim that names another size for the object");
-    TEST_EXPECT_EQ(paid, 4ull, "which stays charged at its first");
 
     drop(&obj, a);
     retain_object_gone(&obj);
@@ -249,8 +246,8 @@ void test_retain_prepare_sets_aside_all_or_nothing(void) {
     }
     struct retain_spares s;
     bool ok = retain_prepare(&s, a);
-    u64 units, members;
-    retain_live_for_test(&units, &members);
+    u64 units, members, holds;
+    retain_live_for_test(&units, &members, &holds);
     if (ok) retain_spares_free(&s);
     account_unref(a);
     TEST_EXPECT_EQ(asked, 3u, "each allocation was the one refused");
@@ -259,5 +256,162 @@ void test_retain_prepare_sets_aside_all_or_nothing(void) {
     TEST_ASSERT(ok, "control: with memory it succeeds");
     TEST_EXPECT_EQ(units - was.units, 1ull, "one unit");
     TEST_EXPECT_EQ(members - was.members, 2ull, "and a membership for each level");
+    TEST_ASSERT(live_same(&was), "all given back");
+}
+
+// Private memory can grow once nobody else holds it, while the last claim on it is still
+// being settled. Everyone charged for it is charged for what it is now.
+void test_retain_a_grown_object_is_charged_at_its_size(void) {
+    struct live was = live_now();
+    struct MemoryAccount *p = account_child(account_root());
+    TEST_ASSERT(p != NULL, "a parent");
+    struct MemoryAccount *a = account_child(p), *b = account_child(p);
+    TEST_ASSERT(a != NULL && b != NULL, "two children");
+    struct retain_unit *obj = NULL;
+    take(&obj, 4, a);
+    struct retain_claim late = name(&obj, a);
+
+    take(&obj, 6, b);
+    TEST_EXPECT_EQ(kept(b), 6ull, "the new claim is for six pages");
+    TEST_EXPECT_EQ(kept(a), 6ull, "so is the one still to be settled");
+    TEST_EXPECT_EQ(kept(p), 6ull, "and the parent's");
+    retain_settle(&late);
+    TEST_EXPECT_EQ(kept(a), 0ull, "which gives back all it was charged");
+    TEST_EXPECT_EQ(kept(p), 6ull, "and leaves the other's");
+    drop(&obj, b);
+    take(&obj, 2, b);
+    TEST_EXPECT_EQ(kept(p), 2ull, "a smaller object with nobody left to charge");
+    late = name(&obj, b);
+    take(&obj, 1, a);
+    TEST_EXPECT_EQ(kept(b), 1ull, "and smaller again with somebody");
+    retain_settle(&late);
+    TEST_EXPECT_EQ(kept(p), 1ull, "who gives back that much");
+    drop(&obj, a);
+    TEST_EXPECT_EQ(kept(p), 0ull, "nothing held, nothing paid");
+    retain_object_gone(&obj);
+    account_unref(a);
+    account_unref(b);
+    account_unref(p);
+    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+}
+
+// A close can name a claim and then find that the account goes on holding the object.
+void test_retain_a_name_can_be_taken_back(void) {
+    struct live was = live_now();
+    struct MemoryAccount *a = account_child(account_root());
+    TEST_ASSERT(a != NULL, "an account");
+    struct retain_unit *obj = NULL;
+    take(&obj, 5, a);
+    struct retain_claim c = name(&obj, a);
+    retain_unname(&c);
+    TEST_EXPECT_EQ(kept(a), 5ull, "the claim stands");
+    c = name(&obj, a);
+    retain_object_gone(&obj);
+    retain_settle(&c);
+    TEST_EXPECT_EQ(kept(a), 0ull, "and is settled once");
+    retain_unname(&c);
+    retain_settle(&c);
+    account_unref(a);
+    TEST_ASSERT(live_same(&was), "a claim settled twice or unnamed after is nothing");
+}
+
+void test_retain_a_hold_is_one_claim_for_many(void) {
+    struct live was = live_now();
+    struct MemoryAccount *a = account_child(account_root());
+    TEST_ASSERT(a != NULL, "an account");
+    struct retain_unit *obj = NULL;
+    struct retainee r = { &obj, 8 };
+    struct retain_hold *h = NULL, *none = NULL;
+
+    TEST_ASSERT(retain_hold_new(r, a, &h) && h != NULL, "a hold");
+    TEST_EXPECT_EQ(kept(a), 8ull, "is a claim");
+    TEST_ASSERT(retain_hold_get(h) == h && retain_hold_get(h) == h, "two more references");
+    retain_hold_put(h);
+    retain_hold_put(h);
+    TEST_EXPECT_EQ(kept(a), 8ull, "one is left, so the account pays");
+    retain_object_gone(&obj);
+    retain_hold_put(h);
+    TEST_EXPECT_EQ(kept(a), 0ull, "and with the last it stops");
+
+    // A device window: true, and no claim.
+    TEST_ASSERT(retain_hold_new((struct retainee){ 0 }, a, &none), "nothing to pay for");
+    TEST_ASSERT(none == NULL && retain_hold_get(none) == NULL, "is no hold");
+    retain_hold_put(none);
+    TEST_ASSERT(retain((struct retainee){ 0 }, a), "and no claim");
+    struct retain_claim c = retain_name((struct retainee){ 0 }, a);
+    retain_settle(&c);
+    account_unref(a);
+    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+}
+
+// What an address space keeps for its mappings: the last piece of one goes under the space's
+// lock, and the claim is settled after it.
+void test_retain_a_list_owes_what_lost_its_last(void) {
+    struct live was = live_now();
+    struct MemoryAccount *a = account_child(account_root());
+    TEST_ASSERT(a != NULL, "an account");
+    struct retain_unit *x = NULL, *y = NULL;
+    struct retain_hold *list = NULL, *h[5] = { NULL };
+    // Two maps of x, one of y, and z at x's address after x has gone.
+    TEST_ASSERT(retain_hold_new((struct retainee){ &x, 3 }, a, &h[0]) &&
+                retain_hold_new((struct retainee){ &x, 3 }, a, &h[1]) &&
+                retain_hold_new((struct retainee){ &y, 4 }, a, &h[2]), "three holds");
+    for (unsigned i = 0; i < 3; i++) retain_list_file(&list, h[i], i < 2 ? &x : &y);
+    TEST_EXPECT_EQ(kept(a), 7ull, "for two objects");
+
+    retain_list_more(list, &x);
+    retain_list_less(list, &x);
+    retain_list_less(list, &x);
+    retain_settle_owed(retain_list_owed(&list));
+    TEST_EXPECT_EQ(kept(a), 7ull, "one of three mappings of x is left");
+    retain_list_less(list, &y);
+    retain_list_less(list, &x);
+    retain_object_gone(&x);
+    TEST_EXPECT_EQ(kept(a), 7ull, "both are owed and paid for");
+
+    TEST_ASSERT(retain_hold_new((struct retainee){ &x, 9 }, a, &h[3]), "another object there");
+    retain_list_file(&list, h[3], &x);
+    retain_list_more(list, &x);
+    retain_list_less(list, &x);
+    struct retain_hold *owed = retain_list_owed(&list);
+    TEST_ASSERT(list == h[3], "the live hold stays");
+    retain_settle_owed(owed);
+    TEST_EXPECT_EQ(kept(a), 9ull, "and the owed two are settled");
+    TEST_ASSERT(retain_list_owed(&list) == NULL, "once");
+    // An owed hold in front of a live one for the same object is passed over.
+    TEST_ASSERT(retain_hold_new((struct retainee){ &x, 9 }, a, &h[4]), "a second map of it");
+    retain_list_file(&list, h[4], &x);
+    retain_list_less(list, &x);
+    retain_list_less(list, &x);
+    retain_settle_owed(retain_list_owed(&list));
+    TEST_ASSERT(list == NULL, "an empty list");
+    TEST_EXPECT_EQ(kept(a), 0ull, "and nothing paid");
+    retain_object_gone(&x);
+    retain_object_gone(&y);
+    account_unref(a);
+    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+}
+
+void test_retain_a_hold_refused_leaves_nothing(void) {
+    struct live was = live_now();
+    struct MemoryAccount *a = account_child(account_root());
+    TEST_ASSERT(a != NULL, "an account two levels deep");
+    struct live with = live_now();
+    static const char *const at[] = { "retain_hold", "retain_unit", "retain_member" };
+    struct retain_unit *obj = NULL;
+    unsigned asked = 0, refused = 0, clean = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        struct retain_hold *h = NULL;
+        kmem_cache_test_refuse(at[i], 0);
+        bool ok = retain_hold_new((struct retainee){ &obj, 2 }, a, &h);
+        if (kmem_cache_test_refused()) asked++;
+        if (!ok && !h && !obj) refused++;
+        retain_hold_put(h);
+        if (live_same(&with) && kept(a) == 0u) clean++;
+    }
+    account_unref(a);
+    TEST_EXPECT_EQ(asked, 3u, "each allocation was the one refused");
+    TEST_EXPECT_EQ(refused, 3u, "and refused the whole");
+    TEST_EXPECT_EQ(clean, 3u, "with nothing charged or left behind");
     TEST_ASSERT(live_same(&was), "all given back");
 }

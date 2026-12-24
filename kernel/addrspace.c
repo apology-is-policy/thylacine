@@ -180,6 +180,7 @@ static void addrspace_lifetime_put(struct AddrSpace *as) {
     if (as->vmas || as->keyed)
         extinction("AddrSpace final lifetime drop before mapping drain");
     if (as->private_rings) extinction("AddrSpace final lifetime drop with private rings");
+    if (as->holds) extinction("AddrSpace final lifetime drop with a claim unsettled");
 
     // B-1a': nothing returns to the pool here. The pool is physical -- every
     // page the drain just freed returned its charge at free_pages, and the
@@ -264,6 +265,15 @@ void addrspace_destroy(struct AddrSpace *as) {
     // descriptor outlive every owner.
     burrow_payers_lapse(as);
     addrspace_lifetime_put(as);
+}
+
+void addrspace_settle(struct AddrSpace *as) {
+    // What this thread removed it sees here; what a peer is removing, the peer settles.
+    if (!__atomic_load_n(&as->holds, __ATOMIC_RELAXED)) return;
+    spin_lock(&as->lock);
+    struct retain_hold *owed = retain_list_owed(&as->holds);
+    spin_unlock(&as->lock);
+    retain_settle_owed(owed);
 }
 
 void addrspace_unpin(struct AddrSpace *as) {

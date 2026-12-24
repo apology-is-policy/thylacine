@@ -341,15 +341,26 @@ static void handle_acquire_obj(enum kobj_kind kind, void *obj) {
     }
 }
 
+// The memory a slot keeps alive by naming obj: one claim for each slot, taken before the slot
+// is filled and settled after its reference is gone. Only a DMA buffer. No call puts a
+// Burrow in a handle; the first that does owes it a claim here, at a dup and at a fork.
+static struct retainee slot_retainee(enum kobj_kind kind, void *obj) {
+    if (kind == KOBJ_DMA && obj) return kobj_dma_retainee((struct KObj_DMA *)obj);
+    return (struct retainee){ 0 };
+}
+
 // The release path for a handle that is genuinely CLOSING, as distinct from
 // handle_put's return of a borrowed reference: a private Loom latches shut and
 // wakes its waiters here, so a poller sees POLLHUP at the close of the fd and
 // not only at the last reference. Borrow returns and rolled-back dup acquires
 // deliberately keep the plain release -- no handle ceases to exist on those, and
 // latching there would mark a live ring closing on every borrow.
-static int handle_release_owner(enum kobj_kind kind, void *obj) {
+static int handle_release_owner(struct HandleTable *t, enum kobj_kind kind, void *obj) {
     if (kind == KOBJ_LOOM && obj) loom_handle_closed((struct Loom *)obj);
-    return handle_release_obj(kind, obj);
+    struct retain_claim own = retain_name(slot_retainee(kind, obj), t->account);
+    int rc = handle_release_obj(kind, obj);
+    retain_settle(&own);
+    return rc;
 }
 
 void handle_private_exec_latch(struct Proc *p) {
@@ -747,7 +758,7 @@ static int handle_fd_left(struct HandleTable *t, enum kobj_kind kind, void *obj,
     lock_owners_on_close(t, kind, obj);
     int frc = handle_fd_drop(t, kind, obj, heard);
     mycelium_release(out.ended);
-    int crc = handle_release_owner(kind, obj);
+    int crc = handle_release_owner(t, kind, obj);
     if (out.pages) handle_held_gone(t, out.pages);
     return frc ? frc : crc;
 }
@@ -798,7 +809,7 @@ void handle_table_free(struct HandleTable *t) {
                 mycelium_release(ended);
             }
             (void)handle_fd_drop(t, t->slots[i].kind, t->slots[i].obj, /*heard=*/false);
-            handle_release_owner(t->slots[i].kind, t->slots[i].obj);
+            handle_release_owner(t, t->slots[i].kind, t->slots[i].obj);
             t->slots[i].magic  = 0;
             t->slots[i].kind   = KOBJ_INVALID;
             t->slots[i].rights = RIGHT_NONE;
@@ -982,6 +993,8 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
 
     if (!valid_alloc_args(kind, rights)) return -1;
     alloc_obj_accounted(kind, obj);
+    struct retainee own = slot_retainee(kind, obj);
+    if (!retain(own, p->account)) return -T_E_NOMEM;
 
     // #844 audit F1: scan + install UNDER the table lock, via the same
     // handle_install_locked that handle_dup uses. Without the lock, two peer
@@ -993,16 +1006,22 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
     // get/close/dup. The g_handle_allocated bump inside handle_install_locked
     // is atomic (closes the F4 diagnostics race too).
     table_lock(t);
+    if (own.pages) t->account = p->account;
     struct held_in in = held_in_locked(t, kind, obj, -1);
-    if (!held_charge_locked(p, t, in.pages)) {
-        spin_unlock(&t->lock);
-        return -T_E_NOMEM;
+    hidx_t h = -T_E_NOMEM;
+    if (held_charge_locked(p, t, in.pages)) {
+        h = handle_install_locked(t, kind, rights, obj, 0, cloexec, /*nowait=*/false, in.peer);
+        if (h < 0) {
+            held_uncharge_locked(t, in.pages);
+            h = -T_E_MFILE;
+        }
     }
-    hidx_t h = handle_install_locked(t, kind, rights, obj, 0, cloexec,
-                                     /*nowait=*/false, in.peer);
-    if (h < 0) held_uncharge_locked(t, in.pages);
     spin_unlock(&t->lock);
-    return h < 0 ? -T_E_MFILE : h;
+    if (h < 0) {                    // the caller has the object, and no slot does
+        struct retain_claim none = retain_name(own, p->account);
+        retain_settle(&none);
+    }
+    return h;
 }
 
 hidx_t handle_reserve(struct Proc *p, hidx_t from) {
@@ -1036,8 +1055,8 @@ void handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
     struct HandleTable *t = proc_handles_or_extinct(p);
     if (!valid_alloc_args(kind, rights))
         extinction("handle_install_reserved: invalid kind or rights");
-    if (obj_held_pages(kind, obj))
-        extinction("handle_install_reserved: a file whose memory is counted can be refused");
+    if (obj_held_pages(kind, obj) || slot_retainee(kind, obj).pages)
+        extinction("handle_install_reserved: an object whose memory is counted can be refused");
     alloc_obj_accounted(kind, obj);
 
     table_lock(t);

@@ -282,6 +282,10 @@ struct HandleTable {
     // has gone. Atomic; the rest of the table ends with the Proc's.
     int           ref;
     u32           offering;     // files in its own offers that are not released yet
+    // Whom the slots' retention claims are on (retain.h): the Proc's account, written with
+    // the first claim. A claim keeps it alive, so a table that has one may read this after
+    // its Proc has gone, and one that has none may not.
+    struct MemoryAccount *account;
     struct offered *offered[HANDLE_OFFERED_BUCKETS];
     u64           cloexec[HANDLE_CLOEXEC_WORDS];
     // The handles whose calls do not wait, of files whose Dev keeps that for each
@@ -295,10 +299,10 @@ struct HandleTable {
 _Static_assert(PROC_HANDLE_MAX <= 65536, "a slot's ring links are 16 bits");
 _Static_assert(sizeof(struct lock_owner_ent) == 16, "lock_owner_ent: 16 bytes");
 _Static_assert(sizeof(struct HandleTable) ==
-                   32 + 8 * HANDLE_OFFERED_BUCKETS + 2 * 8 * HANDLE_CLOEXEC_WORDS +
+                   40 + 8 * HANDLE_OFFERED_BUCKETS + 2 * 8 * HANDLE_CLOEXEC_WORDS +
                    16 * PROC_LOCK_OWNER_MAX + 24 * PROC_HANDLE_MAX,
                "HandleTable size pinned at 8 (lock + count) + the install count "
-               "+ the held pages + the references + its offers + the two bitmaps + "
+               "+ the held pages + the references + the account + its offers + the two bitmaps + "
                "the lock owners + PROC_HANDLE_MAX * sizeof(Handle)");
 _Static_assert(sizeof(struct HandleTable) <= 32768,
                "the table stays one order-3 allocation");

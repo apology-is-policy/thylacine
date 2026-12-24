@@ -259,6 +259,22 @@ struct Burrow *burrow_create_pci_mmio(struct KObj_PCI *pci, u32 bar,
 // underlying KObj_DMA so the pinned page chunk survives the caller's
 // eventual handle_close on their KObj_DMA handle. Mirrors
 // burrow_create_mmio's construction-reference pattern.
+struct retainee burrow_retainee(struct Burrow *v) {
+    switch (v->type) {
+    case BURROW_TYPE_ANON:
+        return (struct retainee){ &v->retain, 1ull << v->order };
+    case BURROW_TYPE_DMA:
+        return kobj_dma_retainee(v->kobj_dma);
+    case BURROW_TYPE_ANON_LAZY:
+    case BURROW_TYPE_ANON_SHARED:
+    case BURROW_TYPE_CODE:
+    case BURROW_TYPE_WATERHOLE:
+        return (struct retainee){ &v->retain, v->page_count };
+    default:
+        return (struct retainee){ 0 };
+    }
+}
+
 struct Burrow *burrow_create_dma(struct KObj_DMA *kobj_dma) {
     if (!g_vmo_cache) extinction("burrow_create_dma before burrow_init");
     if (!kobj_dma) return NULL;
@@ -1163,6 +1179,7 @@ static void burrow_free_internal(struct Burrow *v) {
     // magic = 0 the same UAF extincts loudly.
     v->magic = 0;
 
+    retain_object_gone(&v->retain);
     kmem_cache_free(g_vmo_cache, v);
     g_vmo_destroyed++;
 }

@@ -22,6 +22,7 @@
 
 struct Proc;
 struct Burrow;
+struct retain_hold;
 struct AddrSpace;   // LINEAGE L-1/L-2: the *_in forms address by address space
 struct Thread;
 
@@ -81,6 +82,11 @@ struct Thread;
 // fork's child does not get it (clone_one_vma keeps only the ceiling), and
 // it is never derived onto an existing mapping, whose leaves were charged.
 #define VMA_FLAG_PAYER   (1u << 3)
+// VMA_FLAG_RETAINS (MM-2; docs/SHARED-MEMORY-ACCOUNTING.md section 16): this mapping can keep
+// memory alive that its space's page count does not pay for, a shared-in object or the
+// Proc's own DMA buffer, and a hold in AddrSpace.holds claims it. Set by vma_retain_in alone.
+// A cut's tail shares the hold; a fork refuses every kind that carries one.
+#define VMA_FLAG_RETAINS (1u << 4)
 
 
 // The permission CEILING (B-1a; ARCH 6.5 "The permission ceiling"; I-12): bits
@@ -104,7 +110,7 @@ struct Thread;
 #define VMA_FLAG_MAX_SHIFT  8
 #define VMA_FLAG_MAX_MASK   (7u << VMA_FLAG_MAX_SHIFT)
 #define VMA_FLAG_STATE_MASK (VMA_FLAG_SHARED_IN | VMA_FLAG_COW | VMA_FLAG_PRIVATE_RING | \
-                             VMA_FLAG_PAYER)
+                             VMA_FLAG_PAYER | VMA_FLAG_RETAINS)
 
 // VMA_MAGIC at offset 0 — SLUB freelist clobber defense (mirrors
 // struct Proc / struct Thread / struct Burrow / struct Handle pattern).
@@ -388,6 +394,12 @@ int         vma_insert_in(struct AddrSpace *as, bool exempt, struct Vma *v);
 int         vma_insert_after_in(struct AddrSpace *as, bool exempt, struct Vma *v,
                                 struct Vma *prev);
 void        vma_remove_in(struct AddrSpace *as, struct Vma *v);
+
+// The mapping of `b` that starts at vaddr, just made in this hold of as->lock, keeps `h`, the
+// caller's claim on b (NULL: b costs nothing). Its removal puts the claim among what the
+// space owes, and whoever removed it calls addrspace_settle once the lock is dropped.
+void        vma_retain_in(struct AddrSpace *as, u64 vaddr, const struct Burrow *b,
+                          struct retain_hold *h);
 #ifdef KERNEL_TESTS
 // Every list node an insert's walk visits (vma_insert_in; the cursor form walks
 // none), counted only on the owner thread, so no other Proc's insert moves it.

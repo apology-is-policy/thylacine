@@ -55,6 +55,7 @@
 #define THYLACINE_DMA_HANDLE_H
 
 #include <thylacine/page.h>    // PAGE_SIZE — SKEIN_BLOCK_PAGES is in terms of it
+#include <thylacine/retain.h>
 #include <thylacine/types.h>
 
 struct page;
@@ -191,6 +192,7 @@ struct KObj_DMA {
     // kobj_dma_create_gpu_bo (SYS_DMA_CREATE_GPU_BO); create-immutable;
     // mutually exclusive with `weave` by construction (each mint sets one).
     bool          gpu_bo;
+    struct retain_unit *retain;   // the claims of whoever can keep it alive (retain.h)
 };
 
 // Bring up the DMA-handle subsystem. Atomic init guard extincts on
@@ -262,6 +264,9 @@ void kobj_dma_ref(struct KObj_DMA *k);
 //
 // NULL-safe.
 void kobj_dma_unref(struct KObj_DMA *k);
+
+// What a holder keeps alive: every page the buddy gave, rounding included.
+struct retainee kobj_dma_retainee(struct KObj_DMA *k);
 
 #ifdef KERNEL_TESTS
 // Convenience: drop the caller's reference + ensure the PA range is

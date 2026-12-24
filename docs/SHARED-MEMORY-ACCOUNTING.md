@@ -751,9 +751,14 @@ Counted again on December 24 at 0d9ba435c, with section 12's census. B-4 added t
 | --- | --- | --- | --- | --- |
 | Waterhole | `struct waterhole.memory`, from its size to its last descriptor | whole Burrow | the per-Proc held count, once per object and Proc | R claim for each Proc's account that has a descriptor, as a DMA handle's |
 | Unclaimed offer | `struct offer_box`, until claimed, withdrawn or shut | the offered file, so its object | the maker's held count | the maker's claim, kept until the receiver's exists |
-| Hypha queue | the end that reads it | its pages, from the user pool | the held count of a Proc with that end | `CLASS_META`, and no R: nobody maps it |
+| Hypha queue | the end that reads it | its pages, from the user pool | the held count of a Proc with that end | R claim, as a waterhole's |
 
 `waterhole_memory` and `hole_io` take a reference across one call, section 12's last row.
+
+The queue was first put down as `CLASS_META`, because nobody maps it. But its maker's account
+already pays for its pages as the blocks they are, and whoever holds the end keeps them after
+the maker has gone, which is what R measures. (e) also retires the held count whole only if
+everything it counts has a claim.
 
 ### One record per object, one membership per account
 
@@ -768,10 +773,14 @@ charged when its count leaves zero and refunded when it returns there. So a seco
 a mapping beside a handle, costs nothing more, and a parent's figure is the union of what its
 subtree retains without anything having to compute a union.
 
-A holder stores no claim. Its container names the account: a handle table its Proc, a VMA its
-address space, a Loom ring the account that made it, an offer its maker. A Proc's account is
+A holder that can be asked for its object when it lets go stores no claim: its container
+names the account, a handle table its Proc's, a share slot its owner's. A Proc's account is
 set at birth and never again, and `RFMEM` children inherit it, so an address space has one
 account from its first Proc to its last.
+
+A **hold** is a claim that is stored, named from birth and counted. Several references that
+end apart, in no order, and in places that may take no account lock, share one: the pieces of
+one mapping, a registered buffer and the operations still using it. The last to go settles it.
 
 ### The unit outlives the object
 
@@ -782,13 +791,23 @@ charged. So the unit is an allocation of its own with a count: one for the objec
 each membership, one for each claim being settled. Dropping is three steps, and the order is
 the point:
 
-1. name the claim: under the tree lock, take a reference on the unit;
+1. name the claim: take a reference on the unit, which the object's own keeps meanwhile, so
+   this needs no lock;
 2. drop the object's reference, wherever that must happen and under whatever lock;
 3. settle: under the tree lock, take one from every membership on the chain, refund those
    that reach zero, and let the unit go.
 
 A unit is made at an object's first claim and not with the object, so private memory, which
-nobody else can hold, costs nothing.
+nobody else can hold, costs nothing. The object's own reference goes with it, under whatever
+lock it dies.
+
+A claim's membership keeps the unit by itself, so the reference a name takes looks spare. It
+is for the path that forgot to claim: its settle is then counted as unpaired, and without the
+reference it could read a freed unit. `specs/retain.tla` shows both.
+
+Shared objects do not grow (section 3), but private memory that was registered once may, and
+be registered again while the first claim is still being settled. The new size is then charged
+to everyone with a membership, and that is what they get back.
 
 ### Taking a claim
 
@@ -799,9 +818,13 @@ needs and leaves the rest to be freed outside. The claim stands before the refer
 reachable; if the operation fails later, it is dropped by the three steps.
 
 The tree lock is a leaf and nothing takes it under a Burrow, VMA, handle-table or driver lock
-(section 6). Steps 1 and 3 run outside those locks too. A holder that drops its reference
-under one, as an unmap does under `as->lock`, names its claims before the lock and settles
-them after it.
+(section 6). Step 3 runs outside those locks too. An unmap drops its references under
+`as->lock` and learns only there which mappings go, so it cannot name their claims first. The
+address space keeps the holds of its mappings in a list, by object: `vma_remove_in` takes one
+from the hold, one with none left is *owed*, and `addrspace_settle` settles what is owed once
+the lock is dropped and the removed Burrows are freed. A caller that forgot it would leave an
+account charged until the next, never the other way round. A cut's tail piece shares its
+mapping's hold, which is why a mapping's claim is a hold at all.
 
 A membership is found by walking the unit's list, which holds one entry for each account on
 the chains of its holders. That is as long as the number of Procs sharing the object in the
@@ -819,3 +842,23 @@ worst case, under one lock. Section 6 asks for a measurement before finer lockin
 Section 10's mutants, for the model and for the source: the refund before the drop, a claim
 left behind by a dead holder, an alias charged twice, a fork whose child starts from zero; and
 two of this section's own: a claim kept in the object, and a chain charged only at its foot.
+
+### Step (b), row by row
+
+| Holder | Claim | State on December 24 |
+| --- | --- | --- |
+| Shared-in VMA, waterhole mapping | hold in `AddrSpace.holds`, the mapping Proc's account | written |
+| Own DMA map | the same, by the DMA object's identity | written |
+| DMA handle, imported or created | `handle_alloc` to `handle_release_owner`, one for each slot | written |
+| Weft share slot | the sharer's, from `weft_share_register` until the claimant has its own | written |
+| Weft binding | hold in the binding, the mapper's account | written |
+| Loom registered buffer, private fixed buffer, pool member, per-operation pin | one hold for each table entry, which the operations share | owed |
+| Waterhole and hypha descriptors, unclaimed offers | on the events of the held count: a file entering a table, and `handle_held_gone` | owed |
+| A fork's copy of a table, an endowed child | taken for the child's table before the child can run | owed |
+| Shared anonymous memory in more than one space | with the fork that shares it | step (d) |
+| Burrow handle | no call makes one; its first maker owes it | none |
+| Exec image cache, vDSO, file pages | none: the system cache account pays (section 3) | none |
+| Device window (`HOSTMEM`, `MMIO`) | none: no RAM (section 7) | none |
+
+A reaper's zero Burrow, which a binding pins in place of a dead server's buffer, has no claim:
+it is the client's private memory, and unmapping it frees its pages whoever pins it.

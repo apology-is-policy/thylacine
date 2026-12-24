@@ -2307,7 +2307,7 @@ static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t 
             r.pins = burrow_handle_count(v);
             if (r.va > 0) r.again = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
         }
-        struct Burrow *left = weft_share_claim_from(geom.share_id, proc_stripes(sharer));
+        struct Burrow *left = weft_share_claim_from(geom.share_id, proc_stripes(sharer), NULL);
         r.kept = left == v;
         if (left) burrow_unref(left);
         srvconn_teardown(cn);          // the root's Tclunk then fails fast

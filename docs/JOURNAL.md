@@ -22,6 +22,17 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 17:44Z-18:02Z): the first holders pay for what they keep
+
+- **MM-2b, first half, written and not booted.** A mapping of somebody else's memory, a driver's own DMA map, a DMA handle, a Weft share and its binding each take a claim. Loom buffers, waterholes, hyphae, unclaimed offers and a fork's copies are still owed; section 16 has the table row by row.
+- **The plan of an hour earlier did not survive the unmap path.** It said an unmap names its claims before `as->lock`. It cannot: which mappings go is known only under the lock. So a space keeps its mappings' claims in a list, a removal marks one owed, and whoever dropped the lock settles it.
+- **`struct Vma` stays at 64 bytes.** The claim is found in the space's list by the mapped object, not through a new field in each of up to 65,536 mappings.
+- **The hypha queue changed class.** I had put it down as metadata because nobody maps it; but whoever holds the end keeps the pages after the maker has gone, which is what retention means.
+- **The host tests' random runs had a hole.** They never reached a size change under a pending claim; a planted fault showed it by surviving. They now count such changes (284 in 300 runs), and all 37 planted faults are red.
+- **`specs/retain.tla` is written and parses; TLC has not run**, because it needs the machine. Fifteen configurations: ten faults, two states that must be reached, three clean.
+- **Not run: any build of the whole kernel, any boot.** 105 files pass the compiler's syntax check with the kernel's flags, 34 without the tests.
+
+---
 ## 2026-12-24 (corona, 17:27Z-17:39Z): the claim that will replace the 128 MiB limit
 
 - **leda's B-4 reached main (`0d9ba435c`), and both my branches took it.** `corona/async-memory` conflicted in this journal alone and its code is main's. The device-access gate (`e097bc3e7`) refused 68 places in B-4's three new kernel tests; each was read, all are ordinary memory, and they are pinned by count. Neither merge has booted.

@@ -988,9 +988,20 @@ static s64 sys_dma_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     if (!kd)                               { handle_put(&hh); return -1; }
     if (kd->magic != KOBJ_DMA_MAGIC)       { handle_put(&hh); return -1; }
 
+    // The mapping can outlive the handle, so it has a claim of its own (retain.h).
+    struct retain_hold *hold;
+    if (!retain_hold_new(kobj_dma_retainee(kd), p->account, &hold)) {
+        handle_put(&hh);
+        return -T_E_NOMEM;
+    }
+
     // Create the Burrow. handle_count=1 is the construction reference.
     struct Burrow *b = burrow_create_dma(kd);
-    if (!b)                                { handle_put(&hh); return -1; }
+    if (!b) {
+        retain_hold_put(hold);
+        handle_put(&hh);
+        return -1;
+    }
 
     // Install the VMA via burrow_map. On success, mapping_count++. We
     // then drop the construction reference, transferring ownership to
@@ -1007,9 +1018,11 @@ static s64 sys_dma_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     if (rc < 0) {
         burrow_unref(b);
         spin_unlock(&p->as->lock);
+        retain_hold_put(hold);
         handle_put(&hh);
         return -1;
     }
+    vma_retain_in(p->as, vaddr, b, hold);
     burrow_unref(b);
     spin_unlock(&p->as->lock);
 
@@ -7327,6 +7340,7 @@ s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
     // D-3c F1: the possibly-sleeping frees (a FILE Burrow's spoor_clunk) run
     // with no lock held.
     burrow_free_deferred(dead);
+    addrspace_settle(p->as);
     return rc == 0 ? 0 : -1;
 }
 
@@ -7349,6 +7363,7 @@ s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
                                  vaddr_raw, length, 0, &dead);
     spin_unlock(&p->as->lock);
     burrow_free_deferred(dead);
+    addrspace_settle(p->as);
     return (s64)rc;
 }
 
@@ -7938,6 +7953,7 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
     int rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &fx_free);
     spin_unlock(&p->as->lock);
     if (fx_free) burrow_free_deferred(fx_free);
+    addrspace_settle(p->as);
     // OUTSIDE the lock, unlike the D-3a arm (task #193): the mapping holds the
     // Burrow alive on success, and on failure this is the last ref and dropping
     // it can reach the allocator.
@@ -7995,6 +8011,7 @@ s64 sys_mmap_fixed_anon_core(struct Proc *p, u64 addr, u64 length_raw, u32 pr,
     }
     spin_unlock(&p->as->lock);
     if (fx_free) burrow_free_deferred(fx_free);
+    addrspace_settle(p->as);
     if (b) burrow_unref(b);                          // refused: the last ref
     if (rc != 0)                                     return (s64)rc;   // the surgery's -T_E_* (B-1a')
     return (s64)addr;
@@ -8209,15 +8226,20 @@ static s64 map_shared_for_proc(struct Proc *p, u64 fd_raw, u64 offset, u64 lengt
 
     // Checked against the memory before the round-up, so it cannot wrap.
     u64 vaddr = 0;
+    struct retain_hold *hold;
     if (length_raw > burrow_get_size(v)) {
         rc = -(s64)T_E_INVAL;
+    } else if (!retain_hold_new(burrow_retainee(v), p->account, &hold)) {
+        rc = -(s64)T_E_NOMEM;
     } else {
         u64 length = (length_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
         spin_lock(&p->as->lock);
         rc = vma_find_gap(p, length, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &vaddr) != 0
            ? -(s64)T_E_NOMEM
            : burrow_map_waterhole(p, v, vaddr, (size_t)length, prot, offset);
+        if (rc == 0) vma_retain_in(p->as, vaddr, v, hold);
         spin_unlock(&p->as->lock);
+        if (rc != 0) retain_hold_put(hold);
     }
     burrow_unref(v);                                 // the mapping holds its own
     return rc < 0 ? rc : (s64)vaddr;
@@ -8975,7 +8997,8 @@ static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
                             u64 share_id, u32 ring_entries, u64 hint_va) {
     (void)hint_va;   // v1.0: the kernel picks the VA (hint reserved for v1.x)
 
-    struct Burrow *v = weft_share_claim_offered(share_id, priv->client->server_stripes);
+    struct retain_claim sharer;
+    struct Burrow *v = weft_share_claim_offered(share_id, priv->client->server_stripes, &sharer);
     if (!v) {
         // The id was already consumed, or is not this session's server's to
         // offer. If a concurrent SYS_WEFT_MAP on this SAME
@@ -8994,9 +9017,16 @@ static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     // entries == 0), else fail closed dropping the claimed pin -- a mismatch
     // means the server's declaration contradicts its own registered region.
     int kind = weft_claimed_kind(v, ring_entries);
-    if (kind < 0) {
+    // The mapping and the binding's pin are two ways to keep the memory, and neither ends
+    // with the other: a claim for each. The sharer's ends when these stand.
+    struct retain_hold *mapped = NULL, *pinned = NULL;
+    bool paid = kind >= 0 && retain_hold_new(burrow_retainee(v), p->account, &mapped) &&
+                retain_hold_new(burrow_retainee(v), p->account, &pinned);
+    retain_settle(&sharer);
+    if (!paid) {
         burrow_unref(v);
-        return -1;
+        retain_hold_put(mapped);
+        return kind < 0 ? -1 : -T_E_NOMEM;
     }
 
     size_t bsize = burrow_get_size(v);
@@ -9012,13 +9042,18 @@ static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     if (vma_find_gap(p, bsize, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &va) != 0) {
         spin_unlock(&p->as->lock);
         burrow_unref(v);                 // drop the claimed registration pin
+        retain_hold_put(mapped);
+        retain_hold_put(pinned);
         return -1;
     }
     if (burrow_share_into(p, v, va, VMA_PROT_RW) != 0) {
         spin_unlock(&p->as->lock);
         burrow_unref(v);
+        retain_hold_put(mapped);
+        retain_hold_put(pinned);
         return -1;
     }
+    vma_retain_in(p->as, va, v, mapped);
     spin_unlock(&p->as->lock);
 
     // Build the binding -- it will OWN the registration pin (transferred from
@@ -9036,8 +9071,11 @@ static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
         unmap_if_still_ours(p, v, va, bsize);
         spin_unlock(&p->as->lock);
         burrow_unref(v);
+        addrspace_settle(p->as);
+        retain_hold_put(pinned);
         return -1;
     }
+    b->hold = pinned;
 
     // Install atomically. A concurrent SYS_WEFT_MAP on this SAME fd (a
     // multi-thread guest) that ALSO built a binding (its own ring, a DISTINCT
@@ -9051,6 +9089,7 @@ static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
         unmap_if_still_ours(p, v, va, bsize);
         spin_unlock(&p->as->lock);
         weft_binding_release(b);         // unrefs b->burrow (the pin) + frees b
+        addrspace_settle(p->as);
         return (s64)expected->guest_va;  // expected == the winner's live binding
     }
     // G-3 (R2-F3): a WEAVE binding enters the orphan reaper's registry so a
@@ -12848,24 +12887,27 @@ s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id) {
     if (sys_srv_peer_for_proc(p, (hidx_t)conn, &peer) != 0) return -T_E_BADF;
     // A dead peer's share answers as an unregistered one would.
     if (!peer.alive) return -T_E_NOENT;
-    struct Burrow *v = weft_share_claim_from(share_id, peer.stripes);
+    struct retain_claim sharer;
+    struct Burrow *v = weft_share_claim_from(share_id, peer.stripes, &sharer);
     if (!v) return -T_E_NOENT;
     // Never import device MMIO, queues, ANON, hostmem or trusted private DMA.
     // Only the kernel's two explicitly share-admissible pixel/BO kinds qualify.
     struct KObj_DMA *dma = v->type == BURROW_TYPE_DMA ? v->kobj_dma : NULL;
+    s64 fd;
     if (!dma || (!dma->weave && !dma->gpu_bo)) {
-        burrow_unref(v);
-        return -T_E_INVAL;
+        fd = -T_E_INVAL;
+    } else if (!allowance_permits(p, HW_RES_DMA, dma->size, 0)) {
+        fd = -T_E_ACCES;
+    } else {
+        kobj_dma_ref(dma);
+        fd = allowance_handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, dma);
+        if (fd < 0) kobj_dma_unref(dma);
     }
-    if (!allowance_permits(p, HW_RES_DMA, dma->size, 0)) {
-        burrow_unref(v);
-        return -T_E_ACCES;
-    }
-    kobj_dma_ref(dma);
-    hidx_t fd = allowance_handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, dma);
-    if (fd < 0) kobj_dma_unref(dma);
+    // The handle has its claim, or there is none: either way the sharer's ends here, after
+    // the reference that it stood for.
     burrow_unref(v);
-    return (s64)fd;
+    retain_settle(&sharer);
+    return fd;
 }
 
 static s64 sys_seat_import_handler(u64 conn, u64 share_id) {

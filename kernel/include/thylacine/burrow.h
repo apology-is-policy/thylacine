@@ -58,6 +58,7 @@
 
 #include <thylacine/page.h>         // #194: PAGE_SIZE (burrow_file_limit_known)
 #include <thylacine/pagemap.h>      // B-1a': the charged sparse slot table (FILE / ANON_LAZY)
+#include <thylacine/retain.h>
 #include <thylacine/spinlock.h>     // #847: per-Burrow lock (spin_lock_t)
 #include <thylacine/types.h>
 
@@ -380,6 +381,10 @@ struct Burrow {
     u64              lazy_va0;
     bool             lazy_va0_set;
     bool             lazy_multi_bias;
+
+    // Who can keep this Burrow alive pays through here (retain.h). NULL for memory that
+    // nobody has shared or registered, and for a DMA wrapper, whose object has the record.
+    struct retain_unit *retain;
 };
 
 _Static_assert(__builtin_offsetof(struct Burrow, magic) == 0,
@@ -1069,6 +1074,11 @@ u32 burrow_image_strip(struct Burrow *v, u32 want);
 // burrow_create_code refuse to produce a Burrow at all). Full rationale,
 // including why the underlying waste is deliberate, at the definition.
 size_t burrow_backing_pages(size_t size);
+
+// What a holder of `v` keeps alive and pays for (docs/SHARED-MEMORY-ACCOUNTING.md section
+// 16): the whole object, a DMA wrapper's being the DMA object's own. Nothing for a device
+// window, and nothing for file pages, which the system cache account pays for.
+struct retainee burrow_retainee(struct Burrow *v);
 
 // =============================================================================
 // Weft-2 / I-37: cross-Proc Burrow share (the per-flow dataplane ring).

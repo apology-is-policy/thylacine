@@ -21,6 +21,13 @@ struct retain_spares {
     struct retain_member *members;
 };
 
+// What an object keeps alive, and where the pointer to its unit is. No pages when it keeps
+// none that anybody pays for: a device window, or shared file backing.
+struct retainee {
+    struct retain_unit **slot;
+    u64                  pages;
+};
+
 // A claim named for settling. It keeps the unit, not the object.
 struct retain_claim {
     struct retain_unit   *unit;
@@ -33,25 +40,47 @@ void retain_init(void);             // after account_init
 bool retain_prepare(struct retain_spares *s, const struct MemoryAccount *a);
 void retain_spares_free(struct retain_spares *s);
 
-// `slot` is the object's pointer to its unit, NULL until its first claim and then only
-// touched here. The caller holds a reference to the object, and no Burrow, VMA, handle-table
-// or driver lock. `pages` is what the object keeps alive, never 0 and never another number
-// for the same object. Returns how many accounts on the chain it put past their limit.
-unsigned retain_take(struct retain_unit **slot, u64 pages, struct MemoryAccount *a,
-                     struct retain_spares *s);
+// The slot is NULL until the object's first claim and then only touched here. The caller
+// holds a reference to the object, and no Burrow, VMA, handle-table or driver lock. An
+// object that has grown is charged at its new size from here on. Returns how many accounts
+// on the chain it put past their limit.
+unsigned retain_take(struct retainee r, struct MemoryAccount *a, struct retain_spares *s);
+// The two together. True, with nothing taken, for an object with no pages.
+bool retain(struct retainee r, struct MemoryAccount *a);
 
 // The three steps of letting go: name the claim while the object is still held, drop the
-// reference, settle. The claim keeps `a` alive until then.
-struct retain_claim retain_name(struct retain_unit **slot, struct MemoryAccount *a);
+// reference, settle. The claim keeps `a` alive until then. Naming takes no lock. Settling
+// takes the tree lock, so the caller holds none of those above.
+struct retain_claim retain_name(struct retainee r, struct MemoryAccount *a);
 void retain_settle(struct retain_claim *c);
+// A claim named and then kept after all.
+void retain_unname(struct retain_claim *c);
 
-// The object is being freed. Claims named before may still be settled afterwards.
+// The object is being freed, under any lock. Claims named before may still be settled.
 void retain_object_gone(struct retain_unit **slot);
+
+// One claim that several references share: a registered buffer and the operations still
+// using it, or the pieces of one mapping. NULL stands for no claim, and get and put take it.
+struct retain_hold;
+// False, with nothing taken, for want of memory. *out is NULL for an object with no pages.
+bool retain_hold_new(struct retainee r, struct MemoryAccount *a, struct retain_hold **out);
+struct retain_hold *retain_hold_get(struct retain_hold *h);     // under any lock
+// One reference fewer, after the reference to the object it stood for. The last settles.
+void retain_hold_put(struct retain_hold *h);
+
+// A list of holds under a lock of the caller's, each found by the object it is for. Filing
+// a hold hands its one reference to the list. A hold that has lost its last stays listed,
+// owed, until the caller takes the owed ones off and settles them with the lock dropped.
+void retain_list_file(struct retain_hold **list, struct retain_hold *h, const void *of);
+void retain_list_more(struct retain_hold *list, const void *of);
+void retain_list_less(struct retain_hold *list, const void *of);
+struct retain_hold *retain_list_owed(struct retain_hold **list);
+void retain_settle_owed(struct retain_hold *owed);
 
 u64 retain_over_limit(void);        // claims a limit would have refused, since boot
 
 #ifdef KERNEL_TESTS
-void retain_live_for_test(u64 *units, u64 *members);
+void retain_live_for_test(u64 *units, u64 *members, u64 *holds);
 #endif
 
 #endif // THYLACINE_RETAIN_H
