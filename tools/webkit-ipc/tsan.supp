@@ -7,7 +7,8 @@ race:^isOpen$
 race:WaitForMessageMixin
 # So does our own test that counts them.
 race:openDescriptors
-# Two of WebKit's tests, of one name, ask for the size of a set that another thread adds to.
+# Two of WebKit's tests ask for the size of a set that another thread adds to.
 race:SendWithAsyncReplyOnDispatcher
+race:RunLoopSendAsyncOnTarget
 # WebKit's stream tests give the server its handler while its thread already runs.
 race:MockStreamServerConnectionClient::didReceiveStreamMessage
