@@ -246,6 +246,7 @@ const P9_VERSION_9P2000_L: &[u8] = b"9P2000.L";
 // accessing principal, and the /net firewall is namespace reachability (section
 // 8), NOT file mode -- so a Proc that can name /net can dial. World-rw on
 // clone/ctl/data is the intended "anyone with /net dials" semantics.
+const S_IFCHR: u32 = 0o020000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
 const S_IFSOCK: u32 = 0o140000;
@@ -255,6 +256,11 @@ const FILE_RO: u32 = S_IFREG | 0o444;
 // The kernel reads a socket's file type to learn a read or write here may wait
 // on a peer, so a caught note may unwind it (ARCHITECTURE 8.8.3).
 const SOCK_RW: u32 = S_IFSOCK | 0o666;
+// The same for `cs` and `dns`, whose answer may be seconds away. They are no sockets:
+// Pouch takes one under /net for a conversation. Nor are they terminals: their qid paths
+// have neither bit 40 (a pts) nor bit 41 (the console).
+const ASK_RW: u32 = S_IFCHR | 0o666;
+const _: () = assert!((P_CS | P_DNS) >> 40 == 0);
 
 /// Tgetattr request-mask: size. ninep exports MODE/NLINK/UID/GID; STATX_SIZE is
 /// 0x200 (Linux v9fs), filled so a stat reports a file's length.
@@ -2540,6 +2546,29 @@ impl Net {
             conn_filekind(path) == FK_DIR
         } else {
             matches!(path, P_ROOT | P_TCP | P_UDP | P_ICMP | P_IPIFC | P_IPIFC_0)
+        }
+    }
+
+    fn mode(&self, path: u64) -> u32 {
+        match path {
+            _ if self.is_dir(path) => DIR_MODE,
+            P_CS | P_DNS => ASK_RW,
+            P_TCP_CLONE | P_UDP_CLONE | P_ICMP_CLONE | P_TCP_SOCKET | P_UDP_SOCKET
+            | P_IPIFC_0_CTL => FILE_RW,
+            _ if is_conn(path) => match conn_filekind(path) {
+                // FK_LISTEN is opened ORDWR by the accept (net-3a): its fid is
+                // REBOUND onto the accepted connection's ctl (rw -- `shutdown`
+                // writes it), so it MUST be writable, else the kernel's A-3
+                // dev9p perm_check denies the W and the open fails before the
+                // Tlopen ever reaches h_lopen (the #239 live-accept break).
+                // It stays a plain file: accept reads the connection number
+                // from this fid, and a note unwinding that read would lose
+                // the connection it names.
+                FK_CTL | FK_LISTEN | FK_ACCEPT => FILE_RW,
+                FK_DATA => SOCK_RW,
+                _ => FILE_RO,
+            },
+            _ => FILE_RO, // stats + summary
         }
     }
 
@@ -6091,7 +6120,8 @@ impl Conn {
                 version: 0,
                 path: net.seen(child),
             };
-            let dtype = if is_dir { p9::DT_DIR } else { p9::DT_REG };
+            // A directory entry's type is the file type of st_mode, 12 bits down.
+            let dtype = (net.mode(child) >> 12) as u8;
             if let Ok(used) = p9::pack_dirent(&mut scratch, 0, &q, ord, dtype, name) {
                 data.extend_from_slice(&scratch[..used]);
             } else {
@@ -6109,27 +6139,10 @@ impl Conn {
         let Some(&f) = self.fids.get(&fid) else {
             return self.err(tag, p9::E_BADF);
         };
-        let (mode, nlink, size) = if net.is_dir(f.path) {
-            (DIR_MODE, 2u64, 0u64)
+        let mode = net.mode(f.path);
+        let (nlink, size) = if net.is_dir(f.path) {
+            (2u64, 0u64)
         } else {
-            let m = match f.path {
-                P_TCP_CLONE | P_UDP_CLONE | P_ICMP_CLONE | P_TCP_SOCKET | P_UDP_SOCKET | P_CS
-                | P_DNS | P_IPIFC_0_CTL => FILE_RW,
-                _ if is_conn(f.path) => match conn_filekind(f.path) {
-                    // FK_LISTEN is opened ORDWR by the accept (net-3a): its fid is
-                    // REBOUND onto the accepted connection's ctl (rw -- `shutdown`
-                    // writes it), so it MUST be writable, else the kernel's A-3
-                    // dev9p perm_check denies the W and the open fails before the
-                    // Tlopen ever reaches h_lopen (the #239 live-accept break).
-                    // It stays a plain file: accept reads the connection number
-                    // from this fid, and a note unwinding that read would lose
-                    // the connection it names.
-                    FK_CTL | FK_LISTEN | FK_ACCEPT => FILE_RW,
-                    FK_DATA => SOCK_RW,
-                    _ => FILE_RO,
-                },
-                _ => FILE_RO, // stats + summary
-            };
             // P_SUMMARY's bytes come from render_summary (a Vec), not the fixed
             // Content of file_content -- report its true length so a stat is
             // accurate (a reader that loops to EOF is unaffected either way).
@@ -6143,8 +6156,7 @@ impl Conn {
             } else {
                 net.file_content(f.path).as_slice().len()
             };
-            let size = size as u64;
-            (m, 1u64, size)
+            (1u64, size as u64)
         };
         // The security trio (mode/uid/gid) MUST be filled: the kernel's A-3
         // dev9p per-component X-search reads them, and an unfilled trio fails

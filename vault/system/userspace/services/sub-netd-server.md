@@ -350,7 +350,12 @@ newfid; a partial walk binds nothing; first-component miss → ENOENT.
 fails closed on an unfilled trio → the whole /net walk would be
 DENIED) + size (`render_summary().len()` for the summary — its body is
 a per-read Vec render, since a multi-connection table exceeds the
-256-byte `Content` cap). `h_readdir` uses the ordinal resume cookie
+256-byte `Content` cap). The file type in the mode is what the kernel goes by
+when a note comes during a read or a write (ARCHITECTURE 8.8.3): `data` is a
+socket and `cs` and `dns` are character devices, where a wait may end;
+everything else is a regular file, where it may not. `Net::mode` is the one
+place that says so, and a listing's entry type is the same type.
+`h_readdir` uses the ordinal resume cookie
 (first entry 1, never 0) under `rreaddir_budget` (count ∧ msize minus
 the 11-byte Rreaddir overhead — the net-2d F1 parity with `h_read`).
 

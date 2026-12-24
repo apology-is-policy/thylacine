@@ -2190,6 +2190,7 @@ fn a_connected_datagram_socket() {
 
 const EAI_NONAME: i32 = -2;
 const EAI_AGAIN: i32 = -3;
+const EAI_FAIL: i32 = -4;
 const EAI_NODATA: i32 = -5;
 const EAI_SYSTEM: i32 = -11;
 const AI_CANONNAME: i32 = 2;
@@ -2355,6 +2356,16 @@ fn a_program_that_waits_for_a_host_is_disturbed() {
     bring(&p, answer(&asked, 0, &[("a.test", Ok([1, 2, 3, 4]))]));
     assert_eq!(t.join().unwrap().unwrap().0, [([1, 2, 3, 4], 443)]);
 
+    // Before the question is sent, too.
+    p.lock().0.full = true;
+    let (q, t) = p.thread(|| resolve("b.test", 0));
+    q.note.store(true, Ordering::SeqCst);
+    p.until("the note is taken", |_| !q.note.load(Ordering::SeqCst));
+    p.lock().0.full = false;
+    let asked = next(&p, &far);
+    bring(&p, answer(&asked, 0, &[("b.test", Ok([5, 6, 7, 8]))]));
+    assert_eq!(t.join().unwrap().unwrap().0, [([5, 6, 7, 8], 443)]);
+
     let (q, t) = p.thread(move || {
         let (host, mut res) = (zero("a.test"), std::ptr::null::<Info>());
         let none = std::ptr::null::<u8>();
@@ -2369,6 +2380,28 @@ fn a_program_that_waits_for_a_host_is_disturbed() {
     q.cancel();
     q.note.store(true, Ordering::SeqCst);
     assert_eq!(t.join().unwrap(), None);
+    assert_eq!(p.lock().0.open_fds(), 0);
+}
+
+/// A name space may have another server's file there. It is read from its beginning, though
+/// the question was written there, and an answer without one address in it is no "no".
+#[test]
+fn an_answer_that_is_none() {
+    let (p, _far) = asking();
+    let one = Ok([([1, 2, 3, 4], 443)].to_vec());
+    for (text, want) in [
+        (&b"who knows\n"[..], Err(EAI_FAIL)),
+        (b"1.2.3.4", Err(EAI_FAIL)),
+        (b"\n", Err(EAI_FAIL)),
+        (b"1.2.3.4.5\n1.2.3.400\n::1\n", Err(EAI_FAIL)),
+        (b"who knows\n1.2.3.4\n", one.clone()),
+        (b"1.2.3.4\n1.2.3", one),
+        (b"", Err(EAI_NONAME)),
+    ] {
+        p.lock().0.other = Some(text);
+        let got = resolve("a.test", 0).map(|(at, _)| at);
+        assert_eq!(got, want, "{:?}", text.escape_ascii().to_string());
+    }
     assert_eq!(p.lock().0.open_fds(), 0);
 }
 

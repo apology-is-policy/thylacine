@@ -289,12 +289,21 @@ impl Box9 {
         }
     }
 
-    /// What an open file is, by a stat.
-    pub fn qid(&mut self, fid: u32) -> [u8; 13] {
+    /// valid[8] qid[13] mode uid gid nlink[8] rdev[8] size[8]
+    pub fn stat(&mut self, fid: u32) -> Vec<u8> {
         let mut ask = fid.to_le_bytes().to_vec();
         ask.extend(u64::MAX.to_le_bytes());
         let t = self.start(p9::P9_TGETATTR, &ask);
-        self.wait(t).unwrap()[8..21].try_into().unwrap()
+        self.wait(t).unwrap()
+    }
+
+    /// What an open file is.
+    pub fn qid(&mut self, fid: u32) -> [u8; 13] {
+        self.stat(fid)[8..21].try_into().unwrap()
+    }
+
+    pub fn mode(&mut self, fid: u32) -> u32 {
+        u32::from_le_bytes(self.stat(fid)[21..25].try_into().unwrap())
     }
 
     pub fn close(&mut self, fid: u32) {
@@ -368,11 +377,7 @@ impl Box9 {
 
     /// The length stat(2) gives.
     pub fn size(&mut self, fid: u32) -> u64 {
-        let mut b = fid.to_le_bytes().to_vec();
-        b.extend(u64::MAX.to_le_bytes());
-        let t = self.start(p9::P9_TGETATTR, &b);
-        let r = self.wait(t).unwrap();
-        u64::from_le_bytes(r[49..57].try_into().unwrap())
+        u64::from_le_bytes(self.stat(fid)[49..57].try_into().unwrap())
     }
 
     /// The events that stand, by a snapshot of `data`.

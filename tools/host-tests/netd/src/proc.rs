@@ -41,6 +41,8 @@ struct Open {
     end: Option<End>,
     /// The server answers for its readiness (QTPOLL).
     asks: bool,
+    /// A note may end a read or write of it, once that is known.
+    slow: Option<bool>,
     omode: u32,
     nonblock: bool,
     at: u64,
@@ -58,6 +60,10 @@ pub struct Kernel {
     /// The machine at the other end of the cable, and whether it stands still.
     pub them: Option<Box9>,
     pub still: bool,
+    /// The kernel cannot send another read or write to the server for now.
+    pub full: bool,
+    /// What stands at /net/dns is another server's, and says this.
+    pub other: Option<&'static [u8]>,
     fds: Vec<Option<Fd>>,
     /// The numbers of opens that are under way.
     taken: Vec<usize>,
@@ -153,6 +159,8 @@ impl Proc {
             us,
             them,
             still: false,
+            full: false,
+            other: None,
             fds: (0..3).map(|_| None).collect(),
             taken: Vec::new(),
             limit: 1024,
@@ -223,6 +231,28 @@ impl Proc {
         }
     }
 
+    /// The kernel's file_is_slow: by its type, the file is a socket, a FIFO or a
+    /// character device.
+    fn slow(&self, f: &Mutex<Open>) -> bool {
+        let mut o = f.lock().unwrap();
+        let fid = o.fid;
+        *o.slow.get_or_insert_with(|| {
+            let mode = self.lock().0.us.mode(fid);
+            [0o140000, 0o010000, 0o020000].contains(&(mode & 0o170000))
+        })
+    }
+
+    /// Wait until a request can be sent.
+    fn room(&self, notes: bool) -> Result<(), i64> {
+        while self.lock().0.full {
+            if notes && self.note.swap(false, Ordering::SeqCst) {
+                return Err(EINTR);
+            }
+            std::thread::sleep(Wait::from_micros(100));
+        }
+        Ok(())
+    }
+
     /// The answer of a request that may take a while. A note ends the wait by a flush,
     /// unless the answer beat it.
     fn answer(&self, tag: u16, notes: bool) -> Result<Vec<u8>, i64> {
@@ -258,6 +288,7 @@ impl Proc {
             fid: u32::MAX,
             end: Some(end),
             asks: false,
+            slow: None,
             omode: 2,
             nonblock: false,
             at: 0,
@@ -323,6 +354,7 @@ impl Proc {
             fid,
             end: None,
             asks: r.unwrap()[0] & p9::P9_QTPOLL != 0,
+            slow: None,
             omode: omode & 3,
             nonblock: false,
             at: 0,
@@ -380,13 +412,21 @@ impl Proc {
             }
             (o.fid, o.asks, off)
         };
+        if let Some(text) = self.lock().0.other {
+            let rest = &text[text.len().min(off as usize)..];
+            let n = rest.len().min(b.len());
+            b[..n].copy_from_slice(&rest[..n]);
+            return Ok(n as i64);
+        }
         let n = b.len().min(READ_MAX) as u32;
+        let slow = self.slow(&f);
+        self.room(slow)?;
         let tag = {
             let k = &mut self.lock().0;
             k.calls.push("read");
             k.us.start_read(fid, off, n)
         };
-        let r = self.answer(tag, true)?;
+        let r = self.answer(tag, slow)?;
         let got = &r[4..];
         assert!(got.len() <= n as usize);
         b[..got.len()].copy_from_slice(got);
@@ -415,6 +455,8 @@ impl Proc {
             }
             (o.fid, o.asks, off)
         };
+        let slow = self.slow(&f);
+        self.room(slow)?;
         let mut done = 0;
         loop {
             let piece = &b[done..b.len().min(done + WRITE_MAX)];
@@ -423,7 +465,7 @@ impl Proc {
                 k.calls.push("write");
                 k.us.start_write(fid, off, piece)
             };
-            match self.answer(tag, asks) {
+            match self.answer(tag, slow) {
                 Ok(r) => done += count(&r),
                 Err(e) if done == 0 => return Err(e),
                 Err(_) => break,
@@ -472,11 +514,7 @@ impl Proc {
                 k.us.walk(rel).map_err(|e| -(e as i64))?
             }
         };
-        let mut b = fid.to_le_bytes().to_vec();
-        b.extend(u64::MAX.to_le_bytes());
-        let t = k.us.start(p9::P9_TGETATTR, &b);
-        let r = k.us.wait(t).unwrap();
-        // valid[8] qid[13] mode uid gid nlink[8] rdev[8] size[8]
+        let r = k.us.stat(fid);
         st[..8].copy_from_slice(&r[49..57]);
         st[8..16].copy_from_slice(&r[13..21]);
         st[40..44].copy_from_slice(&r[21..25]);

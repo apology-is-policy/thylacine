@@ -128,7 +128,7 @@ diff -ruN a/src/network/lookup_name.c b/src/network/lookup_name.c
  #include "lookup.h"
  #include "stdio_impl.h"
  #include "syscall.h"
-@@ -98,139 +97,53 @@
+@@ -98,139 +97,52 @@
  	return cnt ? cnt : badfam;
  }
  
@@ -228,12 +228,11 @@ diff -ruN a/src/network/lookup_name.c b/src/network/lookup_name.c
 -		if (alens[i] < 4 || (abuf[i][3] & 15) == 2) return EAI_AGAIN;
 -		if ((abuf[i][3] & 15) == 3) return 0;
 -		if ((abuf[i][3] & 15) != 0) return EAI_FAIL;
-+	while ((fd = open("/net/dns", O_RDWR|O_CLOEXEC)) < 0 && errno == EINTR);
-+	if (fd < 0) return EAI_SYSTEM;
++	if ((fd = open("/net/dns", O_RDWR|O_CLOEXEC)) < 0) return EAI_SYSTEM;
 +	pthread_cleanup_push(hang_up, &fd);
 +	while ((r = write(fd, canon, l)) < 0 && errno == EINTR);
 +	while (r > 0 && n < sizeof got - 1) {
-+		r = read(fd, got+n, sizeof got - 1 - n);
++		r = pread(fd, got+n, sizeof got - 1 - n, n);
 +		if (r > 0) n += r;
 +		/* The question stays asked when a signal ends the wait for its answer. */
 +		else if (r < 0 && errno == EINTR) r = 1;
@@ -303,7 +302,7 @@ diff -ruN a/src/network/lookup_name.c b/src/network/lookup_name.c
  static const struct policy {
  	unsigned char addr[16];
  	unsigned char len, mask;
-@@ -331,7 +244,7 @@
+@@ -331,7 +243,7 @@
  	if (!cnt) cnt = name_from_numeric(buf, name, family);
  	if (!cnt && !(flags & AI_NUMERICHOST)) {
  		cnt = name_from_hosts(buf, canon, name, family);

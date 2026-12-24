@@ -1411,6 +1411,57 @@ fn a_number_is_not_soon_given_again() {
     assert_eq!(m.end("tcp", N_MASK as u32, "status"), "Closed");
 }
 
+/// A note may end a read or write only where it can wait, and the kernel knows that by the
+/// file's type. A listing gives the same type as a stat.
+#[test]
+fn a_file_that_can_wait_says_so() {
+    let mut m = alone();
+    m.socket("tcp").unwrap();
+    m.socket("udp").unwrap();
+    let mut can = Vec::new();
+    let mut dirs = vec![String::new()];
+    let mut seen = 0;
+    while let Some(dir) = dirs.pop() {
+        let (fid, t) = m.start_open(&dir, 0).unwrap();
+        m.wait(t).unwrap();
+        let mut ask = fid.to_le_bytes().to_vec();
+        ask.extend([0; 8]);
+        ask.extend(4096u32.to_le_bytes());
+        let t = m.start(p9::P9_TREADDIR, &ask);
+        let all = m.wait(t).unwrap();
+        let mut at = 4;
+        while at < all.len() {
+            // qid[13] cookie[8] kind[1] name[s]
+            let kind = all[at + 21] as u32;
+            let n = u16::from_le_bytes([all[at + 22], all[at + 23]]) as usize;
+            let name = std::str::from_utf8(&all[at + 24..at + 24 + n]).unwrap();
+            let path = format!("{dir}{name}");
+            at += 24 + n;
+            seen += 1;
+            let fid = m.walk(&path).unwrap();
+            let mode = m.mode(fid);
+            assert_eq!(kind, mode >> 12, "{path}");
+            match kind {
+                4 => dirs.push(path + "/"),
+                8 => {}
+                _ => can.push((path, mode)),
+            }
+        }
+    }
+    can.sort();
+    let is = |path: &str, mode| (path.to_string(), mode);
+    assert_eq!(
+        can,
+        [
+            is("cs", 0o020666),
+            is("dns", 0o020666),
+            is("tcp/1/data", 0o140666),
+            is("udp/2/data", 0o140666),
+        ]
+    );
+    assert!(seen > 25, "{seen}");
+}
+
 #[test]
 fn one_open_makes_a_socket_and_one_takes_a_call() {
     let (mut a, mut b) = two();

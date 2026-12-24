@@ -209,8 +209,9 @@ system has not, and wait for `127.0.0.1` until it gave up. The numeric forms and
 
 `AF_INET6` is `EAI_NODATA` without a question, netd having no such address, and
 a name with a blank is `EAI_NONAME`, a blank being what ends the name in a
-question. A signal whose handler returns does not end the wait: the question
-stays asked and the read goes on. `getaddrinfo` is a cancellation point; the
+question. A signal's handler runs during the wait, `/net/dns` being a character
+device, and does not end the lookup: the question stays asked and the read is
+made again. `getaddrinfo` is a cancellation point; the
 descriptor goes with a cancelled thread. `getnameinfo` gives the number at once
 (`NI_NAMEREQD`: `EAI_NONAME`), netd having no `ptr`. `res_query` and its
 relatives are musl's and still look for a server that is not there.

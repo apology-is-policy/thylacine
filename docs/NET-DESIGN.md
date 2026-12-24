@@ -522,8 +522,10 @@ lifecycle through Loom (§12) instead of blocking opens.
   before an address, `ENETUNREACH` no resolver is known. (Until B-3l all of
   these read empty.) The lines are read through once, whatever the offset, and
   an error is told to each read. One reader waits at a time, and a second is
-  told `EBUSY`. A signal that ends the wait does not end the question; the next
-  read waits on. Names are compared without case, in `ndb` and in answers.
+  told `EBUSY`. Both files are character devices to `stat`, which is what lets a
+  signal end a wait on them (ARCHITECTURE 8.8.3). It does not end the question;
+  the next read waits on. Names are compared without case, in `ndb` and in
+  answers.
 - **As built, short of the text above:** `netd` asks the lease's first resolver
   only, keeps no cache, and answers type `a` alone: no `ptr`, no `aaaa` (§18).
 - **Its random numbers** are ChaCha20 under a key of 32 bytes from the kernel's

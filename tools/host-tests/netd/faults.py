@@ -222,6 +222,10 @@ NETD = [
     ('server.rs', 'no local end reads as 0.0.0.0', "b[16..48].fill(0);", ""),
     ('server.rs', 'a write asks for the ends', "filter(|q| !q.peek && !q.ends)", "filter(|q| !q.peek)"),
     ('server.rs', 'a taken call has no owner', "let _ = self.fid_set(net, fid, data, true); // the fid is there", "self.fids.insert(fid, Fid { path: data, opened: true });"),
+    ('server.rs', 'no signal ends the wait for an answer', "P_CS | P_DNS => ASK_RW,", "P_CS | P_DNS => FILE_RW,"),
+    ('server.rs', 'no signal ends the wait for a peer', "FK_DATA => SOCK_RW,", "FK_DATA => FILE_RW,"),
+    ('server.rs', 'a signal ends the wait for a call and loses it', "FK_CTL | FK_LISTEN | FK_ACCEPT => FILE_RW,", "FK_CTL | FK_LISTEN | FK_ACCEPT => SOCK_RW,"),
+    ('server.rs', 'a listing shows plain files only', "let dtype = (net.mode(child) >> 12) as u8;", "let dtype = if is_dir { p9::DT_DIR } else { p9::DT_REG };"),
 
     # The patched crate, usr/ports/smoltcp.
     ('../../../build/crates/smoltcp/src/iface/interface/tcp.rs', 'a caller from nowhere', "if src_addr.is_unspecified() || dst_addr.is_unspecified() {", "if false {"),
@@ -534,7 +538,7 @@ POUCH = [
     ('network/lookup_name.c', 'a last dot is part of a name', "\tif (name[l-1] == '.') l--;\n", ''),
     ('network/lookup_name.c', 'a blank goes into the question', "\tfor (i=0; i<l; i++) if ((unsigned char)name[i] <= ' ') return EAI_NONAME;\n", '\t(void)i;\n'),
     ('network/lookup_name.c', 'an address of another kind is asked for', '\tif (family == AF_INET6) return EAI_NODATA;\n', ''),
-    ('network/lookup_name.c', 'a signal ends the opening', 'while ((fd = open("/net/dns", O_RDWR|O_CLOEXEC)) < 0 && errno == EINTR);', 'fd = open("/net/dns", O_RDWR|O_CLOEXEC);'),
+    ('network/lookup_name.c', 'the answer is read from where the question ended', 'r = pread(fd, got+n, sizeof got - 1 - n, n);', 'r = read(fd, got+n, sizeof got - 1 - n);'),
     ('network/lookup_name.c', 'no file to ask is no such name', 'if (fd < 0) return EAI_SYSTEM;', 'if (fd < 0) return 0;'),
     ('network/lookup_name.c', "the question's file stays open", '\tclose(*(int *)fd);', '\t(void)fd;'),
     ('network/lookup_name.c', 'a signal ends the question', 'while ((r = write(fd, canon, l)) < 0 && errno == EINTR);', 'r = write(fd, canon, l);'),
