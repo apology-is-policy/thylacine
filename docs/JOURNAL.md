@@ -23,6 +23,15 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 09:56Z-10:07Z): the device-access gate is closed, rounds 29 to 37 together
+
+- **Landed on the gate's branch, `corona/mmio-forms-leg` 39e98332c, not on main and not pushed.** `tools/check-mmio-forms.py` is 1,134 lines with its self-test, where the installed one had 9,012. It says of every `volatile`, and of every use of a pointer to one, that it is an access, that it reads nothing, or that it is refused. S29-150 to S29-425 are closed by it.
+- **What a kernel change meets now.** A pointer to volatile is a plain local or a parameter, spelled `volatile u32 *p` where it is used. No typedef for its type, no macro that names it, no comma, `?:` or function pointer on the way. In any kernel file: no `typeof`, `_Generic`, `##`, `#pragma` or statement expression, and no directive in the middle of a declaration at file scope. The message names the spelling to use instead. Nine kernel files changed for it, none in what the kernel does.
+- **Before the install, 243 more planted faults** in the two functions changed last. 21 lived; four of those a text can tell, so they have rows now (S29-425), and one condition no C can reach is cut. The other 16 change nothing a text could show: an offset of 0, the order of messages, a guard whose answer is the same either way, a misspelt word nobody writes.
+- **On the final form:** self-test 739 texts, 331 of them through clang, 59 trees; the kernel 0 errors over 272 units, 73 accesses and 22 declarations; the kernel's own functions with one pointer each made volatile, 6,616 functions and 13,792 accesses, none passed over.
+- **What 37 rounds cost, and what ended them.** 32 rounds went into teaching a reader forms the kernel does not write, each fix opening the next. It ended when I counted those forms in the tree and found none. Round 33 then found twelve more in arms of the new gate that no kernel file uses, and those arms went too. Rounds 34 to 37 found one other kind: things from outside the text that no generator of mine had varied (a header, a linked folder, the command line, an attribute's name made a macro).
+- **Open:** the merge into main. Its test files need the same edits (32 errors there today, 36 on leda's branch) and pins of their own. No full CI gate has run on this branch (operator, 11-02); the suite ran under GICv2 and GICv3, 2626 tests.
+
 ## 2026-12-24 (corona, 12-23 08:51Z-09:35Z and 12-24 09:34Z-09:54Z): round 37 is clean, and the battery ran out in the middle
 
 - **Round 37 of the device-access gate: P0 0, P1 0, P2 0, P3 6: clean.** Rounds 29 to 37 can close together. The reviewer wrote a generator of its own (21,912 texts that are C, with the kinds of code the author's never wrote) and found no access passed over. It read the frozen file of 12-23; what follows was mended after it and gets its own planted faults before the install.
