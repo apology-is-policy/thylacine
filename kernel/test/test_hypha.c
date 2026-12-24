@@ -1273,6 +1273,13 @@ static void hs_shorten_child(void *arg) {
     hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 33 * KIB));        // 13
     hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 14
     hs_note((s64)__atomic_load_n(&self->bounce_bytes, __ATOMIC_RELAXED));   // 15
+
+    // The budget alone used up: the pool has room for the call.
+    __atomic_store_n(&self->bounce_bytes, (u64)PROC_BOUNCE_MAX, __ATOMIC_RELAXED);
+    hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 8 * KIB));         // 16
+    hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 17
+    hs_note((s64)__atomic_load_n(&self->bounce_bytes, __ATOMIC_RELAXED));   // 18
+    __atomic_store_n(&self->bounce_bytes, 0, __ATOMIC_RELAXED);
     self->principal_id = PRINCIPAL_SYSTEM;
     exits("ok");
 }
@@ -1295,6 +1302,9 @@ void test_sys_hypha_calls_are_never_shortened(void) {
     TEST_EXPECT_EQ(g_hs[13], (s64)-T_E_MSGSIZE, "past the largest message: EMSGSIZE");
     TEST_EXPECT_EQ(g_hs[14], (s64)-T_E_AGAIN, "nothing was sent");
     TEST_EXPECT_EQ(g_hs[15], (s64)0, "and every charge was given back");
+    TEST_EXPECT_EQ(g_hs[16], (s64)8192, "with the budget used up and room in the pool it goes");
+    TEST_EXPECT_EQ(g_hs[17], (s64)8192, "as one message, and is read as one");
+    TEST_EXPECT_EQ(g_hs[18], (s64)PROC_BOUNCE_MAX, "the budget counts none of it");
 }
 
 // readv and writev of a Linux Proc: one call, one transfer.
