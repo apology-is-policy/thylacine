@@ -63,7 +63,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -741,6 +741,14 @@ returns. `owed-tiles` counts open stamps and `queued-tiles` the tiles still
 holding a taken key; a key riding behind an answered one is not checked one by
 one. The line:
 `halcyond: latency: keys= dropped= answered= owed-tiles= queued-tiles= first-output-us p50= p99= max= settle-us= frames= frame-us p50= p99= max= busy-max-us= wakes= span-ms= cut= over=`.
+Before it, in the same console write, stands the split: every frame's render
+(pixels) and present (the compositor's write) apart, and the legs of the slowest
+first output and of the slowest frame. An output's legs are `queue` (until halcyond's
+queue to the program emptied), `echo` (until the program's next output was read),
+`wait` (until the answering frame began), `render` and `present`; a leg whose marks
+are missing or out of order reads `-` (an older key's output can come before the
+queue empties). The line:
+`halcyond: latency split: render-us p50= p99= max= present-us p50= p99= max= slowest-output us= nth= at-ms= queue= echo= wait= render= present= slowest-frame us= at-ms= render= present=`.
 While a burst is open its end is folded into the loop's wait, the only change the
 record makes to the loop. The segment measured starts when halcyond queues the
 key: tapestryd's routing from the device is outside it, and an event can sit
@@ -775,7 +783,8 @@ tapestryd or the system services, which it counts as `skipped`).
 without the interaction work (checked against halcyond's own interaction line),
 says every number as an `LS-CI RECORD:` line in the transcript (lc_step reaches
 only the steps file), gives every wait one deadline fixed when it starts, and
-fails only on a record that is missing or does not add up. A command typed just
+fails only on a record that is missing or does not add up (a burst without its split,
+or a split naming another maximum than the burst's line, included). A command typed just
 before a judged burst has its own burst line seen through first, so the two cannot
 merge (they did under a 150 ms per-key stall: one 114-key burst). Its ut paste checks the
 content end to end: the probe's `mark` line is typed first, the 4,000-capital

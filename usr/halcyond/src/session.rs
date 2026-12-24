@@ -313,6 +313,10 @@ struct SessionTile {
     lat_out: bool,
     #[cfg(feature = "test-mode")]
     lat_took: bool,
+    /// The stamped key's leg marks so far, and when this tile's last render
+    /// finished its pixels (test builds).
+    #[cfg(feature = "test-mode")]
+    lat_legs: halcyond::latency::Legs,
     /// H-4d: the Helix-modal transcript mode (HALCYON.md 4): Esc leaves
     /// Insert for Normal, where the cursor walks the rows and `w`/`b` walk
     /// the obj runs; Enter opens the run's verb menu; `i` returns.
@@ -495,6 +499,8 @@ impl SessionTile {
             lat_out: false,
             #[cfg(feature = "test-mode")]
             lat_took: false,
+            #[cfg(feature = "test-mode")]
+            lat_legs: halcyond::latency::Legs::default(),
             mode: Mode::Insert,
             flat: Vec::new(),
             flat_seq: u64::MAX,
@@ -989,6 +995,10 @@ impl SessionTile {
             return Ok(());
         };
         cartoon::execute(cart, &gs.packer.store, &cart.blobs, surf.pixels(), sw, None);
+        #[cfg(feature = "test-mode")]
+        {
+            self.lat_legs.rendered = libthyla_rs::time::monotonic_ns();
+        }
         let presented = surf.present(None);
         if presented.is_err() {
             // A dropped frame, never death (#31); re-render next pass.
@@ -2459,13 +2469,14 @@ pub fn run(home: Option<String>) -> i64 {
                     if !lat.is_open() {
                         idle.presented();
                     }
-                    lat.frame(frame_start, now);
+                    lat.frame(frame_start, t.lat_legs.rendered, now);
                     if t.lat_out {
                         lat.output_presented(now);
                         t.lat_out = false;
                     }
                     if t.lat_key_ns != 0 && t.lat_echoed {
-                        lat.answered(t.lat_key_ns, now);
+                        t.lat_legs.frame = frame_start;
+                        lat.answered(t.lat_key_ns, t.lat_legs, now);
                         t.lat_key_ns = 0;
                         t.lat_echoed = false;
                     }
@@ -2593,6 +2604,7 @@ pub fn run(home: Option<String>) -> i64 {
                                         if stamped {
                                             t.lat_key_ns = now;
                                             t.lat_echoed = false;
+                                            t.lat_legs = Default::default();
                                         }
                                         t.lat_took = true;
                                         lat.key(now, stamped);
@@ -3335,8 +3347,9 @@ pub fn run(home: Option<String>) -> i64 {
         let timeout = {
             let now = libthyla_rs::time::monotonic_ns();
             let queued = tiles.values().filter(|t| t.lat_took && !t.down.is_empty()).count() as u32;
-            if let Some(line) = lat.end(now, queued) {
-                say!("{}", line);
+            if let Some(burst) = lat.end(now, queued) {
+                // One write: no other program's line falls between the two.
+                say!("{}\n{}", burst.split, burst.line);
                 if let Some(line) = idle_line.take() {
                     say!("{}", line);
                 }
@@ -3387,6 +3400,10 @@ pub fn run(home: Option<String>) -> i64 {
         for t in tiles.values_mut() {
             if t.exit.is_none() && !t.down.is_empty() {
                 t.drain_down();
+                #[cfg(feature = "test-mode")]
+                if t.lat_key_ns != 0 && t.lat_legs.written == 0 && t.down.is_empty() {
+                    t.lat_legs.written = libthyla_rs::time::monotonic_ns();
+                }
             }
         }
 
@@ -3439,6 +3456,9 @@ pub fn run(home: Option<String>) -> i64 {
                     #[cfg(feature = "test-mode")]
                     {
                         if t.lat_key_ns != 0 {
+                            if !t.lat_echoed {
+                                t.lat_legs.echoed = libthyla_rs::time::monotonic_ns();
+                            }
                             t.lat_echoed = true;
                         }
                         if lat.is_open() && t.lat_took {

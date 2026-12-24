@@ -23,6 +23,12 @@
 //     sit unread across the tail of one stretch and the head of the next, so for at
 //     most twice that;
 //   - wakes: how often the loop's wait returned while the burst was open.
+// A line before it, `latency split:`, says where the time went: each frame's render
+// (pixels) and present (the compositor's write) apart, and for the slowest
+// first-output sample and the slowest frame, their legs -- queue (until halcyond's
+// queue to the program emptied), echo (until the program's next output was read),
+// wait (until the answering frame began), render, present. A leg whose marks are
+// missing or out of order reads `-`.
 // `owed-tiles` counts first unanswered keys never answered (a tile that left takes
 // its stamp with it, and still counts); `queued-tiles` the tiles still holding a taken
 // key in halcyond's queue at the end; a riding key is not checked one by one. Nothing
@@ -58,6 +64,51 @@ fn us(ns: u64) -> u32 {
     (ns / 1000).min(u32::MAX as u64) as u32
 }
 
+/// Microseconds from `a` to `b`, or `-` when a mark is missing or out of order.
+fn leg(a: u64, b: u64) -> String {
+    if a == 0 || b == 0 || b < a {
+        String::from("-")
+    } else {
+        format!("{}", us(b - a))
+    }
+}
+
+/// Where one answered key's time went, as monotonic ns marks (0 = not seen).
+#[derive(Clone, Copy, Default)]
+pub struct Legs {
+    /// halcyond's queue to the program emptied.
+    pub written: u64,
+    /// The program's first output after the key was read.
+    pub echoed: u64,
+    /// The answering frame began.
+    pub frame: u64,
+    /// That frame's pixels were done, before its present.
+    pub rendered: u64,
+}
+
+/// What a burst says once it is over: the split first, so that whoever has read the
+/// burst's line has read its split.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Burst {
+    pub split: String,
+    pub line: String,
+}
+
+#[derive(Clone, Copy)]
+struct Slowest {
+    stamped: u64,
+    now: u64,
+    nth: u32,
+    legs: Legs,
+}
+
+#[derive(Clone, Copy)]
+struct SlowFrame {
+    start: u64,
+    rendered: u64,
+    now: u64,
+}
+
 fn spread(samples: &mut [u32], max: u64) -> String {
     samples.sort_unstable();
     match (percentile(samples, 50), percentile(samples, 99)) {
@@ -82,6 +133,12 @@ pub struct Latency {
     frames: u32,
     frame_us: Vec<u32>,
     frame_max_ns: u64,
+    render_us: Vec<u32>,
+    render_max_ns: u64,
+    present_us: Vec<u32>,
+    present_max_ns: u64,
+    slowest: Option<Slowest>,
+    slow_frame: Option<SlowFrame>,
     over: u32,
     busy_max_ns: u64,
     wakes: u32,
@@ -138,28 +195,81 @@ impl Latency {
         self.last_output_ns = self.last_output_ns.max(now);
     }
 
-    /// The first present after the output answering a key stamped at `stamped_at`.
-    pub fn answered(&mut self, stamped_at: u64, now: u64) {
+    /// The first present after the output answering a key stamped at `stamped_at`,
+    /// with the marks its legs are measured between.
+    pub fn answered(&mut self, stamped_at: u64, legs: Legs, now: u64) {
         if !self.open {
             return;
         }
         let ns = now.saturating_sub(stamped_at);
         self.answered = self.answered.saturating_add(1);
         self.stamps = self.stamps.saturating_sub(1);
+        if self.slowest.is_none() || ns > self.key_max_ns {
+            self.slowest = Some(Slowest { stamped: stamped_at, now, nth: self.answered, legs });
+        }
         self.key_max_ns = self.key_max_ns.max(ns);
         self.keep(true, ns);
         self.last_ns = self.last_ns.max(now);
     }
 
-    /// One tile's render + present, started at `start`, returned at `now`.
-    pub fn frame(&mut self, start: u64, now: u64) {
+    /// One tile's render + present, started at `start`, its pixels done at
+    /// `rendered`, its present returned at `now`.
+    pub fn frame(&mut self, start: u64, rendered: u64, now: u64) {
         if !self.open {
             return;
         }
         let ns = now.saturating_sub(start);
+        let rendered = rendered.clamp(start, now.max(start));
+        let (render, present) = (rendered - start, now.saturating_sub(rendered));
         self.frames = self.frames.saturating_add(1);
+        if self.slow_frame.is_none() || ns > self.frame_max_ns {
+            self.slow_frame = Some(SlowFrame { start, rendered, now });
+        }
         self.frame_max_ns = self.frame_max_ns.max(ns);
+        self.render_max_ns = self.render_max_ns.max(render);
+        self.present_max_ns = self.present_max_ns.max(present);
+        if self.frame_us.len() < SAMPLES_MAX {
+            self.render_us.push(us(render));
+            self.present_us.push(us(present));
+        }
         self.keep(false, ns);
+    }
+
+    fn split_line(&mut self) -> String {
+        let render = spread(&mut self.render_us, self.render_max_ns);
+        let present = spread(&mut self.present_us, self.present_max_ns);
+        let output = match self.slowest {
+            Some(s) => {
+                let l = s.legs;
+                let from = if l.written >= s.stamped { l.written } else { s.stamped };
+                format!(
+                    "us={} nth={} at-ms={} queue={} echo={} wait={} render={} present={}",
+                    us(s.now.saturating_sub(s.stamped)),
+                    s.nth,
+                    s.stamped.saturating_sub(self.first_ns) / 1_000_000,
+                    leg(s.stamped, l.written),
+                    leg(from, l.echoed),
+                    leg(l.echoed, l.frame),
+                    leg(l.frame, l.rendered),
+                    leg(l.rendered, s.now)
+                )
+            }
+            None => String::from("-"),
+        };
+        let frame = match self.slow_frame {
+            Some(f) => format!(
+                "us={} at-ms={} render={} present={}",
+                us(f.now.saturating_sub(f.start)),
+                f.start.saturating_sub(self.first_ns) / 1_000_000,
+                us(f.rendered.saturating_sub(f.start)),
+                us(f.now.saturating_sub(f.rendered))
+            ),
+            None => String::from("-"),
+        };
+        format!(
+            "halcyond: latency split: render-us {} present-us {} slowest-output {} slowest-frame {}",
+            render, present, output, frame
+        )
     }
 
     /// The loop's wait returned at `now`.
@@ -203,9 +313,9 @@ impl Latency {
         Some(at.saturating_sub(now).div_ceil(1_000_000).max(1))
     }
 
-    /// The burst's line, once it is over, and a fresh record (the caller forgets
-    /// every tile's stamp when a line comes back).
-    pub fn end(&mut self, now: u64, queued: u32) -> Option<String> {
+    /// The burst's two lines, once it is over, and a fresh record (the caller forgets
+    /// every tile's stamp when they come back).
+    pub fn end(&mut self, now: u64, queued: u32) -> Option<Burst> {
         if !self.open {
             return None;
         }
@@ -238,8 +348,9 @@ impl Latency {
             cut as u8,
             self.over
         );
+        let split = self.split_line();
         *self = Self::default();
-        Some(line)
+        Some(Burst { split, line })
     }
 }
 
@@ -581,8 +692,8 @@ mod tests {
     fn nothing_but_a_key_opens_a_burst() {
         let mut l = Latency::new();
         l.woke(MS);
-        l.frame(MS, 2 * MS);
-        l.answered(MS, 3 * MS);
+        l.frame(MS, 2 * MS, 2 * MS);
+        l.answered(MS, Legs::default(), 3 * MS);
         l.output_presented(3 * MS);
         l.waiting(4 * MS);
         assert!(!l.is_open());
@@ -595,14 +706,14 @@ mod tests {
         let mut l = Latency::new();
         l.woke(100 * MS);
         l.key(100 * MS, true);
-        l.frame(101 * MS, 103 * MS);
+        l.frame(101 * MS, 103 * MS, 103 * MS);
         l.waiting(104 * MS);
         l.woke(110 * MS);
-        l.answered(100 * MS, 112 * MS);
+        l.answered(100 * MS, Legs::default(), 112 * MS);
         l.waiting(113 * MS);
         assert_eq!(l.due_ms(112 * MS, 0), Some(600));
         assert_eq!(l.end(711 * MS, 0), None);
-        let line = l.end(712 * MS, 0).expect("quiet for QUIET_NS");
+        let line = l.end(712 * MS, 0).expect("quiet for QUIET_NS").line;
         assert_eq!(
             line,
             "halcyond: latency: keys=1 dropped=0 answered=1 owed-tiles=0 queued-tiles=0 first-output-us p50=12000 p99=12000 max=12000 settle-us=- frames=1 frame-us p50=2000 p99=2000 max=2000 busy-max-us=4000 wakes=1 span-ms=12 cut=0 over=0"
@@ -614,12 +725,12 @@ mod tests {
     #[test]
     fn frames_before_the_first_key_are_not_the_bursts() {
         let mut l = Latency::new();
-        l.frame(0, 9 * MS);
-        l.answered(0, 9 * MS);
+        l.frame(0, 9 * MS, 9 * MS);
+        l.answered(0, Legs::default(), 9 * MS);
         l.key(10 * MS, true);
-        l.frame(11 * MS, 12 * MS);
-        l.answered(10 * MS, 12 * MS);
-        let line = l.end(12 * MS + QUIET_NS, 0).unwrap();
+        l.frame(11 * MS, 12 * MS, 12 * MS);
+        l.answered(10 * MS, Legs::default(), 12 * MS);
+        let line = l.end(12 * MS + QUIET_NS, 0).unwrap().line;
         assert!(line.contains("keys=1 dropped=0 answered=1 owed-tiles=0 queued-tiles=0 first-output-us p50=2000 "), "{}", line);
         assert!(line.contains("frames=1 frame-us p50=1000 p99=1000 max=1000 "), "{}", line);
     }
@@ -628,15 +739,15 @@ mod tests {
     fn the_next_burst_starts_from_nothing() {
         let mut l = Latency::new();
         l.key(0, true);
-        l.frame(0, 50 * MS);
-        l.answered(0, 50 * MS);
+        l.frame(0, 50 * MS, 50 * MS);
+        l.answered(0, Legs::default(), 50 * MS);
         l.woke(51 * MS);
         l.waiting(80 * MS);
         assert!(l.end(50 * MS + QUIET_NS, 0).is_some());
         let t = 10_000 * MS;
         l.key(t, true);
-        l.answered(t, t + 2 * MS);
-        let line = l.end(t + 2 * MS + QUIET_NS, 0).unwrap();
+        l.answered(t, Legs::default(), t + 2 * MS);
+        let line = l.end(t + 2 * MS + QUIET_NS, 0).unwrap().line;
         assert_eq!(
             line,
             "halcyond: latency: keys=1 dropped=0 answered=1 owed-tiles=0 queued-tiles=0 first-output-us p50=2000 p99=2000 max=2000 settle-us=- frames=0 frame-us p50=- p99=- max=- busy-max-us=0 wakes=0 span-ms=2 cut=0 over=0"
@@ -649,7 +760,7 @@ mod tests {
         l.key(0, true);
         assert_eq!(l.end(QUIET_NS + MS, 0), None);
         assert_eq!(l.due_ms(0, 0), Some(GIVE_UP_NS / MS));
-        let line = l.end(GIVE_UP_NS, 0).expect("give up");
+        let line = l.end(GIVE_UP_NS, 0).expect("give up").line;
         assert!(line.contains("keys=1 dropped=0 answered=0 owed-tiles=1 queued-tiles=0 first-output-us p50=- p99=- max=- settle-us=-"), "{}", line);
         assert!(line.contains(" cut=0 "), "{}", line);
     }
@@ -661,7 +772,7 @@ mod tests {
         assert_eq!(l.end(QUIET_NS, 1), None);
         assert_eq!(l.due_ms(0, 1), Some(GIVE_UP_NS / MS));
         assert_eq!(l.end(GIVE_UP_NS - 1, 1), None);
-        let line = l.end(GIVE_UP_NS, 1).expect("give up");
+        let line = l.end(GIVE_UP_NS, 1).expect("give up").line;
         assert!(line.contains("owed-tiles=0 queued-tiles=1 "), "{}", line);
     }
 
@@ -670,8 +781,8 @@ mod tests {
         let mut l = Latency::new();
         l.key(0, true);
         assert_eq!(l.end(2_000 * MS, 0), None);
-        l.answered(0, 2_000 * MS);
-        let line = l.end(2_000 * MS + QUIET_NS, 0).expect("quiet");
+        l.answered(0, Legs::default(), 2_000 * MS);
+        let line = l.end(2_000 * MS + QUIET_NS, 0).expect("quiet").line;
         assert!(line.contains("first-output-us p50=2000000 p99=2000000 max=2000000"), "{}", line);
     }
 
@@ -679,12 +790,12 @@ mod tests {
     fn output_on_a_keyed_tile_holds_the_burst_for_output_quiet() {
         let mut l = Latency::new();
         l.key(0, true);
-        l.answered(0, MS);
+        l.answered(0, Legs::default(), MS);
         l.output_presented(MS);
         assert_eq!(l.end(MS + QUIET_NS, 0), None, "keys are quiet, output is not");
         assert_eq!(l.due_ms(MS + QUIET_NS, 0), Some((OUTPUT_QUIET_NS - QUIET_NS) / MS));
         assert_eq!(l.end(MS + OUTPUT_QUIET_NS - 1, 0), None);
-        let line = l.end(MS + OUTPUT_QUIET_NS, 0).expect("output quiet");
+        let line = l.end(MS + OUTPUT_QUIET_NS, 0).expect("output quiet").line;
         assert!(line.contains(" settle-us=1000 "), "{}", line);
     }
 
@@ -692,16 +803,16 @@ mod tests {
     fn settle_runs_from_the_last_key_to_the_last_output_and_holds_the_burst() {
         let mut l = Latency::new();
         l.key(0, true);
-        l.answered(0, 5 * MS); // an early answer: output for this key or any other
+        l.answered(0, Legs::default(), 5 * MS); // an early answer: output for this key or any other
         l.key(30 * MS, true);
         l.key(60 * MS, false); // the last key rides; a backlog keeps the program writing
-        l.answered(30 * MS, 70 * MS);
+        l.answered(30 * MS, Legs::default(), 70 * MS);
         l.output_presented(400 * MS);
         assert_eq!(l.end(400 * MS + OUTPUT_QUIET_NS - 1, 0), None, "output keeps the burst open");
         l.output_presented(900 * MS);
         l.dropped();
         assert_eq!(l.end(2_899 * MS, 0), None);
-        let line = l.end(900 * MS + OUTPUT_QUIET_NS, 0).expect("quiet after the last output");
+        let line = l.end(900 * MS + OUTPUT_QUIET_NS, 0).expect("quiet after the last output").line;
         assert!(line.contains("keys=3 dropped=1 answered=2 owed-tiles=0 queued-tiles=0 first-output-us p50=5000 "), "{}", line);
         assert!(line.contains("settle-us=840000 "), "{}", line);
         assert!(line.contains("span-ms=900 cut=0 "), "{}", line);
@@ -714,7 +825,7 @@ mod tests {
         l.dropped();
         assert!(!l.is_open());
         l.key(10 * MS, true);
-        let line = l.end(GIVE_UP_NS + 10 * MS, 0).unwrap();
+        let line = l.end(GIVE_UP_NS + 10 * MS, 0).unwrap().line;
         assert!(line.contains("keys=1 dropped=0 "), "{}", line);
         assert!(line.contains("settle-us=- "), "{}", line);
     }
@@ -730,7 +841,7 @@ mod tests {
             assert_eq!(l.end(t, 0), None);
         }
         assert_eq!(l.due_ms(t, 0), Some(100));
-        let line = l.end(SPAN_MAX_NS, 0).expect("cut");
+        let line = l.end(SPAN_MAX_NS, 0).expect("cut").line;
         assert!(line.contains(" cut=1 "), "{}", line);
     }
 
@@ -738,8 +849,8 @@ mod tests {
     fn a_burst_that_quieted_is_not_cut_however_late_it_is_ended() {
         let mut l = Latency::new();
         l.key(0, true);
-        l.answered(0, MS);
-        let line = l.end(SPAN_MAX_NS + 7_000 * MS, 0).expect("quiet long ago");
+        l.answered(0, Legs::default(), MS);
+        let line = l.end(SPAN_MAX_NS + 7_000 * MS, 0).expect("quiet long ago").line;
         assert!(line.contains(" span-ms=1 cut=0 "), "{}", line);
     }
 
@@ -748,9 +859,9 @@ mod tests {
         let mut l = Latency::new();
         l.key(0, false);
         for i in 0..(SAMPLES_MAX as u64 + 3) {
-            l.frame(0, (i + 1) * 1000);
+            l.frame(0, (i + 1) * 1000, (i + 1) * 1000);
         }
-        let line = l.end(QUIET_NS, 0).unwrap();
+        let line = l.end(QUIET_NS, 0).unwrap().line;
         assert!(line.contains(&format!("frames={}", SAMPLES_MAX + 3)), "{}", line);
         assert!(line.contains(&format!("max={} ", SAMPLES_MAX + 3)), "{}", line);
         assert!(line.ends_with("over=3"), "{}", line);
@@ -765,8 +876,8 @@ mod tests {
         l.key(61 * MS, true);
         l.waiting(70 * MS); // the key's own iteration: 10 ms
         l.waiting(500 * MS); // no wake in between: nothing to pair
-        l.answered(61 * MS, 65 * MS);
-        let line = l.end(70 * MS + QUIET_NS, 0).unwrap();
+        l.answered(61 * MS, Legs::default(), 65 * MS);
+        let line = l.end(70 * MS + QUIET_NS, 0).unwrap().line;
         assert!(line.contains("busy-max-us=10000 wakes=0"), "{}", line);
     }
 
@@ -775,8 +886,8 @@ mod tests {
         let mut l = Latency::new();
         l.output_presented(1_000 * MS);
         l.key(1_500 * MS, true);
-        l.answered(1_500 * MS, 1_510 * MS);
-        let line = l.end(1_510 * MS + QUIET_NS, 0).unwrap();
+        l.answered(1_500 * MS, Legs::default(), 1_510 * MS);
+        let line = l.end(1_510 * MS + QUIET_NS, 0).unwrap().line;
         assert!(line.contains(" settle-us=- "), "{}", line);
     }
 
@@ -788,5 +899,37 @@ mod tests {
         }
         let line = t.polled(IDLE_SAY_NS, -1, 1, true, false, false).unwrap();
         assert!(line.ends_with(" said=polls"), "{}", line);
+    }
+
+    #[test]
+    fn the_split_names_the_slowest_sample_and_frame_with_their_legs() {
+        let mut l = Latency::new();
+        l.key(MS, true);
+        l.frame(2 * MS, 3 * MS, 4 * MS);
+        let slow = Legs { written: 2 * MS, echoed: 5 * MS, frame: 6 * MS, rendered: 7 * MS };
+        l.answered(MS, slow, 9 * MS);
+        l.key(20 * MS, true);
+        let quick = Legs { written: 21 * MS, echoed: 22 * MS, frame: 23 * MS, rendered: 24 * MS };
+        l.answered(20 * MS, quick, 25 * MS);
+        l.frame(23 * MS, 24 * MS, 30 * MS);
+        l.frame(31 * MS, 32 * MS, 33 * MS);
+        let split = l.end(25 * MS + QUIET_NS, 0).unwrap().split;
+        assert!(split.starts_with("halcyond: latency split: render-us p50=1000 p99=1000 max=1000 present-us p50=1000 p99=6000 max=6000 "), "{}", split);
+        assert!(split.contains(" slowest-output us=8000 nth=1 at-ms=0 queue=1000 echo=3000 wait=1000 render=1000 present=2000 "), "{}", split);
+        assert!(split.ends_with(" slowest-frame us=7000 at-ms=22 render=1000 present=6000"), "{}", split);
+    }
+
+    #[test]
+    fn a_leg_without_its_marks_reads_a_dash() {
+        let mut l = Latency::new();
+        l.key(0, true);
+        l.answered(MS, Legs::default(), 3 * MS);
+        let split = l.end(3 * MS + QUIET_NS, 0).unwrap().split;
+        assert!(split.contains(" slowest-output us=2000 nth=1 at-ms=1 queue=- echo=- wait=- render=- present=- "), "{}", split);
+        l.key(0, true);
+        assert_eq!(
+            l.end(GIVE_UP_NS, 0).unwrap().split,
+            "halcyond: latency split: render-us p50=- p99=- max=- present-us p50=- p99=- max=- slowest-output - slowest-frame -"
+        );
     }
 }
