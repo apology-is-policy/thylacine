@@ -104,7 +104,6 @@ struct p9_attached {
     u8                          *recv_buf;     // heap-allocated; sized to msize
     size_t                       recv_cap;
     u32                          root_fid;     // the bound fid from Tattach
-    u32                          msize;        // negotiated
     bool                         handshake_ok; // true once create succeeds; gates destroy's clunk
     // F2 (SYS_ATTACH_9P-path transport ownership). NULL for test-loopback.
     struct p9_spoor_transport   *adapter;
