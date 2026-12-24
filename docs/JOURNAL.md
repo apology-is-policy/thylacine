@@ -22,7 +22,7 @@ needed the operator.
 
 
 ---
-## 2026-12-24 (corona, 20:37Z-20:51Z): the vouchers' second half, and a step that was not there
+## 2026-12-24 (corona, 20:37Z-20:59Z): the vouchers' second half, a step that was not there, and the refusal
 
 Third in the queue for the Mac, so everything here is outside the tree (`work/nov03-mm1/mm2c`,
 `mm2d`), and **none of it has run in a kernel**.
@@ -47,6 +47,16 @@ Third in the queue for the Mac, so everything here is outside the tree (`work/no
 - For step (e): a refusal belongs in `retain_take`, before anything changes. The 128 MiB limit and the
   held count stay beside it until the activation gates pass, as the operator's decision of October 4
   says; section 16 still says that (e) retires them, and that sentence is wrong.
+- **Step (e), the refusal, is written as well** (until 20:59Z, `mm2e`, outside the tree). On the host the
+  real code gives the model's answer for 13,258 claims under limits that change as it runs, 3,686 of
+  them refusals, and 14 planted faults are red. An account that pays for an object already is never
+  asked again, so a lowered limit does not take the second handle to something it has.
+- My own pass over the three steps found two things. A voucher whose number could not be written to the
+  caller's record was closed through the descriptor, which a sibling thread may have pointed at
+  another connection meanwhile; it is closed on the connection it was made on now. And a server refused by its own
+  account's limit was told of a full table; the outcome names the limit now, with a test.
+- One of my checks said "0 not red" when it had not linked at all. It was run again after the repair:
+  15 of 15 red, and the clean run green.
 
 ---
 ## 2026-12-24 (corona, 20:15Z-20:24Z): round 2's leftovers (S29-464)
