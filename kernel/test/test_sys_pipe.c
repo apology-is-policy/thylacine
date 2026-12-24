@@ -663,7 +663,12 @@ static long nr_legs(void *arg) {
     const u32 pool0 = capacity_pool_charged();
     const u32 block = 8u;                // the largest datagram and its header: 32 KiB
     _Static_assert(NR_LEN > 4u * PAGE_SIZE && NR_LEN <= 8u * PAGE_SIZE, "that block");
-    const u32 pieces = (u32)((NR_LEN + SYS_RW_STACK - 1u) / SYS_RW_STACK);
+    // One page short of that block: a write goes on by the frame until what is left
+    // fits the next smaller one, and that goes in one.
+    const u64 half   = 4u * PAGE_SIZE;
+    const u32 frames = (u32)((NR_LEN - half + SYS_RW_STACK - 1u) / SYS_RW_STACK);
+    const u64 rest   = NR_LEN - (u64)frames * SYS_RW_STACK;
+    _Static_assert(NR_LEN > 4u * PAGE_SIZE + SYS_RW_STACK, "more than one frame before it");
     for (u32 k = 0; k < 4; k++) {
         g_nr.budgeted[k]  = nr_call(g_nr.fd[1], k);
         g_nr.budget_held += g_nr_charged == pool0 && p->bounce_bytes == 0;
@@ -686,11 +691,11 @@ static long nr_legs(void *arg) {
     for (u32 i = 0; i < 2; i++)
         for (u32 k = 0; k < 4; k++) {
             g_nr.full[i][k] = nr_call(g_nr.fd[i], k);
-            if (i == 0) g_nr.cut    += g_nr_calls == (k < 2 ? 1u : pieces) &&
-                                       g_nr_most == (long)SYS_RW_STACK;
+            if (i == 0) g_nr.cut    += g_nr_calls == (k < 2 ? 1u : frames + 1u) &&
+                                       g_nr_most == (long)(k < 2 ? SYS_RW_STACK : rest);
             else        g_nr.unseen += g_nr_calls == 0;
             if (i == 0 && k == 3)
-                g_nr.on = g_nr_off == 7 + (s64)(pieces - 1u) * SYS_RW_STACK;
+                g_nr.on = g_nr_off == 7 + (s64)frames * SYS_RW_STACK;
         }
     capacity_pool_unpark_for_test(room);
     g_nr.bounce_end = p->bounce_bytes;
@@ -732,7 +737,7 @@ void test_sys_prw_no_room_for_the_stage(void) {
     TEST_EXPECT_EQ(g_nr.whole, 8u, "the Dev is asked once, for all of it");
     TEST_ASSERT(g_nr.past, "at the caller's offset");
     TEST_ASSERT(g_nr.last, "the last byte read reaches the caller");
-    TEST_EXPECT_EQ(g_nr.cut, 4u, "the file's Dev is asked for no more than the frame holds");
+    TEST_EXPECT_EQ(g_nr.cut, 4u, "the file's Dev is asked for no more than there is room for");
     TEST_ASSERT(g_nr.on, "each piece where the last one ended");
     TEST_EXPECT_EQ(g_nr.unseen, 4u, "the conversation's sees nothing");
     TEST_EXPECT_EQ(g_nr.bounce_end, (u64)PROC_BOUNCE_MAX, "no budget was taken past its bound");

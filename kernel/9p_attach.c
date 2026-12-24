@@ -132,7 +132,7 @@ void p9_attached_ctl_iterate(p9_attached_ctl_cb cb, void *arg) {
     for (struct p9_attached *a = g_p9_ctl_head; a; a = a->ctl_next) {
         struct p9_client_ctl snap;
         p9_client_ctl_snapshot(a->client, &snap);
-        if (!cb(a->ctl_label, a->ctl_id, a->msize, a->ctl_owner, a->ctl_server,
+        if (!cb(a->ctl_label, a->ctl_id, snap.msize, a->ctl_owner, a->ctl_server,
                 &snap, arg)) break;
     }
     spin_unlock(&g_p9_ctl_lock);
@@ -208,7 +208,6 @@ struct p9_attached *p9_attached_create(
     a->ref          = 1;           // F2: construction reference (caller's hold)
     a->recv_cap     = recv_cap;
     a->root_fid     = root_fid;
-    a->msize        = msize;
     a->handshake_ok = true;
     poll_waiter_list_init(&a->closes_waiters);
     // F2: adapter / transport_tx / transport_rx already NULL via KP_ZERO;

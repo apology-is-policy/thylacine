@@ -2357,6 +2357,7 @@ void p9_client_ctl_snapshot(struct p9_client *c, struct p9_client_ctl *out) {
     out->total_errors  = c->total_errors;
     out->reader_active = c->reader_active;
     out->dead          = c->dead;
+    out->msize         = c->session.negotiated_msize;
     out->send_waiters  = c->send_waiters;
     struct p9_outstanding *e;
     for (u32 t = 0; (e = p9_session_next_active(&c->session, &t)) != NULL; t++) {

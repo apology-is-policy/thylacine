@@ -556,6 +556,7 @@ struct p9_client_ctl {
          demux_orphan_flush, demux_orphan_late, demux_wakes;
     u32  total_ops, total_errors;
     bool reader_active, dead;
+    u32  msize;                    // the one in force: what the server agreed to
     u32  send_waiters;
     u32  n_inflight;               // live tags found (may exceed the array)
     struct {

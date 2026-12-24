@@ -6620,27 +6620,27 @@ static int probe100_errno(void) {
     return bad ? -1 : 0;
 }
 
-// CF-3 A+B always-run regression: bulk byte-I/O through the two-tier
-// syscall bounce + uaccess_copy_in/out + the 9P client payload clamp, on
-// the BULK-negotiated FS mount (CF-3 B: stratumd posts /srv/stratum-fs
-// with the DMSRVBULK ring class, so the kernel client proposes -- and
-// stratumd's STM_9P_MSIZE_DEFAULT accepts -- a 128 KiB msize). The
-// 160 KiB pattern crosses the EXACT clamp boundary of the negotiated
-// session (the audit-F3 discipline, moved up from the CF-3 A 40 KiB /
-// 32 KiB-msize shape): the first t_write is clamped by the syscall tier
-// to SYS_RW_MAX (131072) and then by the Twrite payload bound to
-// EXACTLY 131072 - 23 = 131049 -- so asserting the exact count IS the
-// end-to-end proof that the 128 KiB msize negotiated (a fallback to the
-// old 32 KiB class would return 32745 here and fail loudly). The first
-// t_read is likewise exactly msize - 11 = 131061. Byte-verify
-// everything + a 4 KiB t_pread cross-check (stack tier + positioned
-// path). Boot-fatal.
+// CF-3 A+B always-run regression: bulk byte-I/O through the syscall stage and the
+// 9P client's payload clamp, on the FS mount whose service has the bulk ring class
+// (CF-3 B: DMSRVBULK, a 128 KiB msize proposed and by stratumd accepted). 160 KiB is
+// more than one step of the call and more than one message, so it goes in several of
+// each, and the FIRST call of either kind has all of it: a write goes on until
+// everything is taken, and so does a read of a stored file. The counts therefore say
+// nothing of the message size, and /ctl/9p-sessions has the one in force: a session
+// that fell back to the 32 KiB class shows it there. Byte-verify everything, and a
+// 4 KiB t_pread beside it (the frame's stage, positioned). Boot-fatal.
+static int cf3_msize_is_bulk(void) {
+    static unsigned char rows[4096];
+    static const char want[] = "sess - id=- msize=131072 ";     // joey's attach has no aname
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/ctl/9p-sessions", 16, T_OREAD);
+    long n  = fd >= 0 ? t_read(fd, rows, sizeof(rows)) : -1;
+    if (fd >= 0) (void)t_close(fd);
+    return n > 0 && mem_contains(rows, (size_t)n, want, sizeof(want) - 1);
+}
 static int probe_cf3_bulk_io(void) {
     char nb[24];
     static const char nm[] = "cf3-bulk-probe";
     enum { CF3_LEN = 163840 };                 /* 160 KiB */
-    enum { CF3_W0  = 131049 };                 /* min(SYS_RW_MAX, msize) - 23 */
-    enum { CF3_R0  = 131061 };                 /* min(SYS_RW_MAX, msize) - 11 */
     static unsigned char pat[CF3_LEN];
     static unsigned char rdb[CF3_LEN];
     for (unsigned int i = 0; i < sizeof(pat); i++)
@@ -6670,13 +6670,7 @@ static int probe_cf3_bulk_io(void) {
             if (w <= 0) { bad = 1; break; }
             off += (unsigned long)w;
         }
-        // The first call must be EXACTLY the bulk-session Twrite payload
-        // max: the syscall tier clamps 160 KiB -> SYS_RW_MAX, the 9P clamp
-        // then returns SHORT at msize - 23. The exact value pins the
-        // NEGOTIATED 128 KiB msize end to end -- a fallback to the 32 KiB
-        // class reads 32745 here; a wrong clamp EIOs (the audit-F3
-        // cascade). Boot-fatal either way.
-        if (wn0 != (long)CF3_W0) bad = 1;
+        if (wn0 != (long)CF3_LEN) bad = 1;
     }
     (void)t_close(fd);
     long rfd = t_open(pd, nm, sizeof(nm) - 1, T_OREAD);
@@ -6689,7 +6683,7 @@ static int probe_cf3_bulk_io(void) {
             if (g <= 0) { bad = 2; break; }
             off += (unsigned long)g;
         }
-        if (got0 != (long)CF3_R0) bad = 2;   // the exact bulk Rread payload max
+        if (got0 != (long)CF3_LEN) bad = 2;
         if (!bad) {
             for (unsigned int i = 0; i < sizeof(pat); i++)
                 if (rdb[i] != pat[i]) { bad = 3; break; }
@@ -6705,6 +6699,7 @@ static int probe_cf3_bulk_io(void) {
     } else if (rfd < 0) {
         bad = 6;
     }
+    if (!bad && !cf3_msize_is_bulk()) bad = 7;
     if (rfd >= 0) (void)t_close(rfd);
     (void)t_unlink(pd, nm, sizeof(nm) - 1, 0);
     (void)t_close(pd);
@@ -6718,11 +6713,7 @@ static int probe_cf3_bulk_io(void) {
         t_putstr("\n");
         return -1;
     }
-    t_putstr("joey: cf3-bulk OK (160 KiB round-trip on the 128 KiB-msize mount; first write ");
-    t_putstr(itoa_dec(wn0, nb, sizeof(nb)));
-    t_putstr(" first read ");
-    t_putstr(itoa_dec(got0, nb, sizeof(nb)));
-    t_putstr(" bytes; clamp short, bytes verified)\n");
+    t_putstr("joey: cf3-bulk OK (160 KiB in one write and one read on the 128 KiB-msize mount, bytes verified)\n");
     return 0;
 }
 
