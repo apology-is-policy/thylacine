@@ -1223,13 +1223,32 @@ static bool hs_run(void (*child)(void *)) {
     return false;
 }
 
+// No kernel buffer past a page for p's calls: its budget is used up, and the pool
+// they would then come out of has one page left. The caller touched its memory before.
+static u32 g_hs_parked;
+static bool hs_room_end(struct Proc *p) {
+    (void)image_cache_evict_idle_for_test();
+    u32 used = capacity_pool_charged(), all = capacity_pool_pages();
+    if (all < used + 2u) return false;
+    g_hs_parked = all - used - 1u;
+    capacity_pool_park_for_test(g_hs_parked);
+    __atomic_store_n(&p->bounce_bytes, (u64)PROC_BOUNCE_MAX, __ATOMIC_RELAXED);
+    return true;
+}
+static void hs_room_back(struct Proc *p) {
+    capacity_pool_unpark_for_test(g_hs_parked);
+    g_hs_parked = 0;
+    __atomic_store_n(&p->bounce_bytes, 0, __ATOMIC_RELAXED);
+}
+
 static void hs_shorten_child(void *arg) {
     (void)arg;
     struct Proc *self = current_thread()->proc;
     hidx_t e[2], rd = -1, wr = -1;
     s64 va = sys_burrow_attach_for_proc(self, 64 * KIB);
     if (va <= 0 || sys_hypha_for_proc(self, 0, 0, e) != 0 ||
-        sys_pipe_for_proc(self, &rd, &wr) != 0 ||
+        sys_pipe_for_proc(self, &rd, &wr) != 0 || !test_user_pages_in((u64)va, 64 * KIB) ||
+        handle_set_nonblock(self, wr, true) != 0 ||
         handle_set_nonblock(self, e[1], true) != 0) exits("fixture");
     self->principal_id = 0x1234u;
     const u64 u = (u64)va;
@@ -1237,7 +1256,7 @@ static void hs_shorten_child(void *arg) {
     hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 8 * KIB));         // 0  with a buffer
     hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 1
 
-    __atomic_store_n(&self->bounce_bytes, (u64)PROC_BOUNCE_MAX, __ATOMIC_RELAXED);
+    if (!hs_room_end(self)) exits("fixture");
     hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 8 * KIB));         // 2  without one
     hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 3
     hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 4 * KIB));         // 4  needs none
@@ -1249,7 +1268,7 @@ static void hs_shorten_child(void *arg) {
     hs_note(hs_call(SYS_WRITE, 900, u, 8 * KIB));               // 10 no file
     hs_note(hs_call(SYS_READ, 900, u, 8 * KIB));                // 11
     hs_note((s64)__atomic_load_n(&self->bounce_bytes, __ATOMIC_RELAXED));   // 12
-    __atomic_store_n(&self->bounce_bytes, 0, __ATOMIC_RELAXED);
+    hs_room_back(self);
 
     hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 33 * KIB));        // 13
     hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 14
@@ -1295,7 +1314,7 @@ static s64 hv_call(u64 linux_nr, hidx_t fd, u64 u, u32 count) {
     return hs_call(linux_nr, (u64)fd, u + HV_ARRAY, count);
 }
 
-// A read that always fills what it is given. With `seekable` unset it stands for a
+// A read that always fills what it is given. With `stored` unset it stands for a
 // file that can make its reader wait, and a second read of it might never return.
 static u32 g_hv_reads;
 static long hv_dev_read(struct Spoor *c, void *buf, long n, s64 off) {
@@ -1305,9 +1324,10 @@ static long hv_dev_read(struct Spoor *c, void *buf, long n, s64 off) {
     return n;
 }
 static int hv_dev_close(struct Spoor *c) { (void)c; return 0; }
+static bool hv_dev_stored(struct Spoor *c) { (void)c; return true; }
 static struct Dev g_hv_dev[2] = {
     { .dc = 'h', .name = "waits", .read = hv_dev_read, .close = hv_dev_close },
-    { .dc = 'h', .name = "seeks", .read = hv_dev_read, .close = hv_dev_close, .seekable = true },
+    { .dc = 'h', .name = "stored", .read = hv_dev_read, .close = hv_dev_close, .stored = hv_dev_stored },
 };
 
 static void hv_child(void *arg) {
@@ -1316,7 +1336,8 @@ static void hv_child(void *arg) {
     hidx_t e[2], rd = -1, wr = -1;
     s64 va = sys_burrow_attach_for_proc(self, 256 * KIB);
     if (va <= 0 || sys_hypha_for_proc(self, 0, 0, e) != 0 ||
-        sys_pipe_for_proc(self, &rd, &wr) != 0) exits("fixture");
+        sys_pipe_for_proc(self, &rd, &wr) != 0 ||
+        !test_user_pages_in((u64)va, 256 * KIB)) exits("fixture");
     if (handle_set_nonblock(self, e[1], true) != 0 || handle_set_nonblock(self, rd, true) != 0 ||
         handle_set_nonblock(self, wr, true) != 0) exits("fixture");
     const u64 u = (u64)va, d = u + HV_DATA;
@@ -1383,7 +1404,7 @@ static void hv_child(void *arg) {
     // No kernel buffer for more than 4 KiB: a message is refused, never cut.
     hs_note(sys_write_for_proc(self, e[0], g_out, 150));        // 24
     self->principal_id = 0x1234u;
-    __atomic_store_n(&self->bounce_bytes, (u64)PROC_BOUNCE_MAX, __ATOMIC_RELAXED);
+    if (!hs_room_end(self)) exits("fixture");
     hv_entry(0, d, 5000);
     hv_entry(1, d, 3000);
     hs_note(hv_call(VIV_LINUX_WRITEV, e[0], u, 2));             // 25
@@ -1402,7 +1423,7 @@ static void hv_child(void *arg) {
         reads[i] = g_hv_reads;
         (void)handle_close(self, h);
     }
-    __atomic_store_n(&self->bounce_bytes, 0, __ATOMIC_RELAXED);
+    hs_room_back(self);
     hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 29
     hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 30
     hs_note(hv_call(VIV_LINUX_WRITEV, e[0], u, 2));             // 31
