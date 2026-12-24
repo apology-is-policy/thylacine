@@ -142,6 +142,14 @@ Thirteenth run, on Opus 5.6, branch thylacine-leda, ed477fecb to the commit that
 
 **Open.** The follow-ups at a91d02348 compile and have not booted (2,910 tests expected); the Pi is next. After them, WebKit's half.
 
+**Audit round 19 read the waiting as rewritten (Opus on Opus, static: 0 P0, 0 P1, 3 P2, 6 P3).** The ordered turns held in every order it tried. What was wrong lay beside them: one kind of reply had no turn, what waits to be sent had no limit, and the side that claims files early left no room for a reply's own. All nine findings were answered in code, with 14 tests and 25 planted faults (leda-webkit c34536816).
+
+**Two mistakes of my own came out while I wrote those tests, neither from the audit.** A reply that is dropped because a message before it was lost reached its handler with a connection and without a message, which an assert build does not survive. And both test tools called a program green that exits with 0 in the middle of a test: they looked at the exit status and not at gtest's last line.
+
+**The first run did not wait for the Mac.** The Mac was taken for hours, so the Pi compiled the 27 files that had changed, against the Mac's finished objects (7 minutes): 287 tests green, all 135 of ours. One of WebKit's own is red, and rightly: it sends 60 invalid messages and waits for 60 reports, and our connection ends with the first, as the FIXME in that test says it should. The test is to be adapted, not the code.
+
+**Audit round 20 read the cures (Opus on Opus, static: 0 P0, 0 P1, 3 P2, 8 P3), and two of the three P2 say that a cure of mine answered the test and not the promise.** A reply waited until no turn was left, so that what came after it overtook it; before, it had overtaken what came before it. The limit on unread answers stopped new requests, while one request can bring any number of answers. The third left an ended connection out of the sum although its messages were still in memory. The better answers are smaller. A reply needs a place only where the handler runs on the connection's own thread, because nowhere else did an order ever exist, so the ten-second hold is gone. And messages for another thread stay with the connection until that thread takes them, so that ending the connection frees them and nothing has to be left out of a count. They are written (leda-webkit 471ea5a2e) and compile; they are neither built nor run, and 15 planted faults do not fit them yet.
+
 ---
 ## 2026-12-24, 16:45Z to 17:05Z (leda): the follow-ups boot green, a cure is turned down, and the last review finds what a fraction of a small table is
 
