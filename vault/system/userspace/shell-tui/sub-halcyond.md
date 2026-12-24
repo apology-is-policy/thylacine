@@ -26,6 +26,8 @@ code:
   - usr/halcyond/src/raster.rs
   - usr/halcyond/src/input.rs
   - usr/halcyond/src/select.rs
+  - usr/halcyond/src/inspect.rs
+  - usr/halcyond/src/extent.rs
   - usr/halcyond/src/chrome.rs
   - usr/halcyond/src/chromeset.rs
   - usr/halcyond/src/menu.rs
@@ -61,7 +63,7 @@ validated-by: [prose, gate-interactive]
 locks: []
 hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
-design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
+design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md", "docs/HALCYON-INTERACTION-TRANSCRIPT.md"]
 created: 2026-09-05
 updated: 2026-12-24
 ---
@@ -1132,6 +1134,34 @@ in an aside is letterboxed into the frame's inner width and centred there
 that straddles the scrollback edge is laid as two frames, because the history's
 block and the live block are laid apart; a `pre` always was. A byte-fed aside cut
 by the cap's continuation is likewise two frames, one per block.
+
+### The frozen view, and where its characters are (HI-3; not wired in yet)
+
+`inspect.rs` and `extent.rs` are the text a caret will move through and its place
+on the screen. Neither renderer uses them yet: what runs is the row selection
+described around this section, which they replace.
+
+**`Inspection` freezes a view instead of following a moving one.** It copies the
+open block and one block that stands for what follows it (a tile's live grid, the
+console's pending line) and remembers how many frozen blocks existed. Its row list
+is made once, so a position is a (row, column) that never has to be moved. The
+budget still drops whole blocks from the transcript's front; `rows_dropped` and
+`blocks_dropped` say how many since entry, and rows below that have no text.
+`settle` moves a caret off a dropped row to the oldest one left, clears a selection
+that lost an end, and says so once.
+
+**A row is one logical line.** A `pre` is one row per line now, in the old row
+selection too; `Item::flat_rows` is the one rule the list and the drop count share.
+A table row reads as it stood on the terminal, its cells at their source columns.
+An image is one position with no text. Word motion is [[sub-textnav]]'s.
+
+**`extent.rs` reads the pen positions the layout recorded** and adds no second
+measurement. It goes from a row and column to the laid line and pixels, and back
+from an x to a column. The columns between two table cells share the gap between
+them. What lies past the last glyph is one blank as wide as a space: the row's end,
+or the part of a `pre` line cut at its box. `LaidLine` carries `x0`, where a position
+stands on a line with no glyph, and an inline image now lays a line of its own
+(`image_w`), so a vertical motion can stop on it.
 
 ### The session tile: Normal mode, selection, and the tile menu (H-4d)
 

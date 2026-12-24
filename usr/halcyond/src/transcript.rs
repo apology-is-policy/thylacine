@@ -144,7 +144,7 @@ pub enum LineClass {
 
 /// A presented object (BEACON.md 12.2 `obj`): `ty` is the type token,
 /// `refv` the canonical ref (`ref` is a keyword).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Obj {
     pub ty: String,
     pub refv: String,
@@ -163,6 +163,7 @@ pub struct TCell {
     pub style: u16,
 }
 
+#[derive(Clone)]
 pub struct Line {
     pub cells: Vec<TCell>,
     pub class: LineClass,
@@ -190,6 +191,7 @@ impl Line {
 /// A captured Beacon table: `cols` holds the alignment spec bytes
 /// (b'l'/b'r'/b'c'), `rows` -> cells -> styled content. Inter-cell padding
 /// (the plain realization) is dropped -- rich layout re-derives geometry.
+#[derive(Clone)]
 pub struct TableModel {
     pub cols: Vec<u8>,
     pub hdr: bool,
@@ -220,6 +222,7 @@ fn plain_starts(row: &[Vec<TCell>]) -> Vec<usize> {
     out
 }
 
+#[derive(Clone)]
 pub enum Item {
     Line(Line),
     Table(TableModel),
@@ -240,18 +243,21 @@ pub enum Item {
 }
 
 impl Item {
-    /// The rows this item contributes to the flat selection list
-    /// (`select::flatten`): a table one per row, a rule none, any other item
-    /// one. The transcript counts the rows it drops by the same rule.
+    /// The rows this item contributes to an inspected view
+    /// (`inspect::Inspection`): a table one per row, a `pre` one per line, a
+    /// rule none, any other item one. The transcript counts the rows it drops
+    /// by the same rule.
     pub fn flat_rows(&self) -> usize {
         match self {
             Item::Table(t) => t.rows.len(),
+            Item::Pre(lines) => lines.len(),
             Item::Rule => 0,
-            _ => 1,
+            Item::Line(_) | Item::Image { .. } => 1,
         }
     }
 }
 
+#[derive(Clone)]
 pub struct Block {
     /// Stable identity for layout caching (survives freeze; never reused).
     pub id: u64,
@@ -297,6 +303,31 @@ impl Block {
 
     fn has_content(&self) -> bool {
         !self.items.is_empty() || self.exit.is_some()
+    }
+
+    /// Every resolved colour that is one of `old`'s becomes `new`'s.
+    pub fn remap_palette(&mut self, old: Palette, new: Palette) {
+        for st in self.styles.iter_mut() {
+            st.fg = vt::remap_color(old, new, st.fg);
+            st.bg = vt::remap_color(old, new, st.bg);
+        }
+    }
+
+    /// The bytes a copy of this block takes.
+    pub fn footprint(&self) -> usize {
+        let line = |cells: &[TCell]| ITEM_OVERHEAD + core::mem::size_of_val(cells);
+        let items: usize = self
+            .items
+            .iter()
+            .map(|i| match i {
+                Item::Line(l) => line(&l.cells),
+                Item::Pre(lines) => lines.iter().map(|l| line(&l.cells)).sum(),
+                Item::Table(t) => t.rows.iter().flatten().map(|c| line(c)).sum(),
+                Item::Rule => ITEM_OVERHEAD,
+                Item::Image { argb, .. } => ITEM_OVERHEAD + core::mem::size_of_val(&argb[..]),
+            })
+            .sum();
+        items + core::mem::size_of_val(&self.styles[..]) + retained_cost(self)
     }
 
     /// The rows this block contributes to the flat selection list.
@@ -890,6 +921,8 @@ pub struct Transcript {
     /// eviction and every forget). Monotonic: a selection rebases by the
     /// difference since it last looked (`select::Sel::rebase`).
     rows_dropped: u64,
+    /// The frozen blocks dropped from the front so far (monotonic).
+    blocks_dropped: u64,
     /// The rows `push_scrolled_rows` has taken off a tile's grid so far
     /// (monotonic). Each moved every live-grid row up one, whatever the
     /// transcript made of it: a soft-wrapped half is held, a pre line joins
@@ -1070,6 +1103,7 @@ impl Transcript {
             next_id: 1,
             husks: VecDeque::new(),
             rows_dropped: 0,
+            blocks_dropped: 0,
             rows_scrolled: 0,
             rows_shed: 0,
             rows_left: 0,
@@ -1102,15 +1136,9 @@ impl Transcript {
         }
         let map = |c: u32| vt::remap_color(old, new, c);
         for b in self.frozen.iter_mut() {
-            for st in b.styles.iter_mut() {
-                st.fg = map(st.fg);
-                st.bg = map(st.bg);
-            }
+            b.remap_palette(old, new);
         }
-        for st in self.open.styles.iter_mut() {
-            st.fg = map(st.fg);
-            st.bg = map(st.bg);
-        }
+        self.open.remap_palette(old, new);
         self.pen.fg = map(self.pen.fg);
         self.pen.bg = map(self.pen.bg);
         self.pal = new;
@@ -1833,6 +1861,7 @@ impl Transcript {
             if let Some(dead) = self.frozen.pop_front() {
                 self.stored_cost = self.stored_cost.saturating_sub(dead.cost);
                 self.rows_dropped += dead.flat_rows() as u64;
+                self.blocks_dropped += 1;
             } else {
                 break;
             }
@@ -1939,6 +1968,12 @@ impl Transcript {
     /// The flat selection rows dropped from the front so far (monotonic).
     pub fn rows_dropped(&self) -> u64 {
         self.rows_dropped
+    }
+
+    /// The frozen blocks the budget dropped from the front so far (monotonic;
+    /// a forget is not counted: it ends whatever was looking at them).
+    pub fn blocks_dropped(&self) -> u64 {
+        self.blocks_dropped
     }
 
     /// The rows that have left a tile's grid so far: scrolled into this

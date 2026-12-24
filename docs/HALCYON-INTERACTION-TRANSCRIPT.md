@@ -47,12 +47,11 @@ as it arrives, goes into the transcript, and is shown when inspection ends.
 
 ## 3. Positions
 
-    Pos { row: u64, col: usize }        ordered by row, then column
+    Pos = (row, column)                 ordered by row, then column
 
-`row` counts rows since the transcript began: the rows dropped before entry plus the
-index in the list. A row is gone exactly when its number is below the transcript's
-count of dropped rows, and a drop never renumbers the others. A row is one logical
-line: an unwrapped line, one line of a `pre` (today a whole `pre` is one row), one
+`row` is the index in the list of rows made at entry. The list is never rebuilt, so the
+number never changes; a row is gone exactly when it is below the count of rows the
+transcript has dropped since. A row is one logical line: an unwrapped line, one line of a `pre` (today a whole `pre` is one row), one
 table row, or an image. The transcript counts dropped rows by the same rule.
 
 `col` counts characters of the row's text; the row's length is the position at its end.

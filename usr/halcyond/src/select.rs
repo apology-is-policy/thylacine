@@ -86,18 +86,16 @@ pub fn refresh(
 
 /// A block's rows: as many per item as `Item::flat_rows` says -- the rule the
 /// transcript counts its dropped rows by, so a rebase and a flatten agree. A
-/// table addresses its rows; a line, a `pre` (PL-1b: one unit -- its laid
-/// lines all carry src_row=MAX, so a mark bands the whole fence) and an
-/// inline image (I-47: addressable for the obj-verb menu) are one row each;
-/// a rule has none.
+/// table addresses its rows and a `pre` its lines; a line and an inline image
+/// (I-47: addressable for the obj-verb menu) are one row each; a rule has none.
 fn push_block_rows(out: &mut Vec<FlatRow>, block: usize, items: &[Item]) {
     for (ii, item) in items.iter().enumerate() {
-        let table = matches!(item, Item::Table(_));
+        let lines = matches!(item, Item::Table(_) | Item::Pre(_));
         for r in 0..item.flat_rows() {
             out.push(FlatRow {
                 block,
                 item: ii,
-                row: if table { r } else { usize::MAX },
+                row: if lines { r } else { usize::MAX },
             });
         }
     }
@@ -131,20 +129,9 @@ pub fn row_text(t: &Transcript, fr: FlatRow) -> String {
             }
             None => String::new(),
         },
-        // PL-1b: a pre yanks its literal content (lines joined by newlines --
-        // the plain realization, verbatim).
-        Some(Item::Pre(lines)) => {
-            let mut s = String::new();
-            for (i, l) in lines.iter().enumerate() {
-                if i > 0 {
-                    s.push('\n');
-                }
-                for c in l.cells.iter() {
-                    s.push(c.ch);
-                }
-            }
-            s
-        }
+        Some(Item::Pre(lines)) => lines
+            .get(fr.row)
+            .map_or(String::new(), |l| l.cells.iter().map(|c| c.ch).collect()),
         _ => String::new(),
     }
 }

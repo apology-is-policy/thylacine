@@ -29,6 +29,7 @@ pub mod indicator;
 pub mod inlineaccum;
 pub mod inlinecache;
 pub mod input;
+pub mod inspect;
 #[cfg(any(test, feature = "test-mode"))]
 pub mod latency;
 pub mod layout;
@@ -36,6 +37,7 @@ pub mod menu;
 pub mod modeview;
 pub mod picker;
 pub mod dialog;
+pub mod extent;
 pub mod outline;
 pub mod rail;
 pub mod rebinds;

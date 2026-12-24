@@ -703,6 +703,11 @@ pub struct LaidLine {
     /// share their item's address -- selection is row-wise over items.
     pub src_item: usize,
     pub src_row: usize,
+    /// Where a position stands on a line that laid no glyph: the text inset,
+    /// or an inline image's left edge.
+    pub x0: i32,
+    /// An inline image's width, on the line that is one; 0 on a line of text.
+    pub image_w: i32,
 }
 
 /// A rectangle the block wants painted UNDER its text (SGR backgrounds,
@@ -1208,6 +1213,8 @@ impl<'a> LineBuilder<'a> {
             segs,
             src_item: usize::MAX,
             src_row: usize::MAX,
+            x0: self.x0,
+            image_w: 0,
         });
         self.y_q = self.y_q.saturating_add(pitch_q);
         self.pen_x = self.x0;
@@ -1713,8 +1720,19 @@ fn lay_inline_image(lb: &mut LineBuilder<'_>, left: i32, right: i32, cached: Opt
             }
         };
         let x = left + (avail - dw) / 2;
-        lb.images.push(LaidImage { blob, x, y: lb.y() });
+        let y = lb.y();
+        lb.images.push(LaidImage { blob, x, y });
         lb.advance(dh);
+        lb.lines.push(LaidLine {
+            y,
+            h: lb.y() - y,
+            baseline: y,
+            segs: Vec::new(),
+            src_item: usize::MAX,
+            src_row: usize::MAX,
+            x0: x,
+            image_w: dw,
+        });
     }
 }
 
@@ -2437,8 +2455,7 @@ pub fn caret_in_block(
 /// The visual span (block-relative y, height) of one source row -- a Line
 /// item, one row of a table, one line of a pre -- across its (possibly
 /// wrapped) laid lines. `row == usize::MAX` names the whole item (a Line's
-/// only row; every line of a pre, the one selectable unit `select::flatten`
-/// makes of it). None when the row laid nothing.
+/// only row; every line of a pre). None when the row laid nothing.
 pub fn laid_line_for(laid: &LaidBlock, item: usize, row: usize) -> Option<(i32, i32)> {
     let mut y0: Option<i32> = None;
     let mut y1 = 0;
