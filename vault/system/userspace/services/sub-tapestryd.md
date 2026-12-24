@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -2702,7 +2702,8 @@ E_NOENT -> owned by the caller's PROCESS via `owner_peer == peer_stripes`
 E_PERM; clamp; replace; forces Composed; redraw CONFIGURE) and `menu dismiss`.
 
 **THE GRAB.** `key_event` (Esc press = compositor dismiss + swallow the
-release/repeats), `ptr_route` (MOVE/SCROLL menu-relative), `ptr_btn` (press
+release/repeats), `ptr_route` (MOVE/SCROLL menu-relative; then the surface that
+holds the pointer, "A press holds the pointer" below), `ptr_btn` (press
 outside = click-away: dismiss, press AND release swallowed; the no-menu arm =
 click-to-focus on a focusable unfocused hosted leaf, press passed through),
 `chord_key` (dismiss before `chord_action`). The swallow bookkeeping is the
@@ -4521,3 +4522,30 @@ tablet position on each side of an episode (OPEN-BUGS 2026-11-12). The mode's
 rule has its host test only: `mode W H` is the renderer's to say, so the
 battery cannot change the mode, and the line of `ptr_move` that hands the
 base the mode is read and compiled, not run against a change of mode.
+
+## A press holds the pointer (2026-12-24)
+
+The hosted surface that took a press receives the motion, the wheel and every further
+press until its buttons are up (`ptr_held`, first in `ptr_route` after a placed menu,
+and in `ptr_btn` before the divider tracks and click-to-focus). Before this a drag that
+left its pane was told nothing, and the pane it entered was told of motion it had no
+part in. There is no state of its own: `btn_owner` already says where each button's
+press went, so whatever ends that record (the release, a retired slot, the
+SYN_DROPPED sweep, an episode's end) ends the hold with it. `Layout::content_of`
+says where the holder shows; a hidden one holds nothing until it shows again, so
+switching tabs under a held button leaves the pointer live. The chrome strips never
+hold: a header's hover and its `x` are judged on places inside it, and a clamped place
+would light the `x` for a pointer far away. A track under a held pointer does not light
+(`hover_update`), and is looked at again when the button is up.
+
+`libhalcyon::place::surface_point` turns the display point into the surface's, for a
+point on it and for one on any side of it, which counts as the nearest on its edge. So
+no client is handed a place outside its surface, and none is told how far away the
+pointer is.
+
+**Every press is preceded by its place** (OPEN-BUGS S29-428). `TEV_PTR_BTN` carries
+none, and a client paired it with the last `TEV_PTR_MOVE` it had heard. A pane that came
+under a resting pointer, because its neighbour closed or a tab was switched, had heard
+none, or an old one: halcyond tested the press against a point where the pointer was
+not. `ptr_btn` now sends the crossing and a MOVE before each press it delivers, a
+menu's and a header's too.

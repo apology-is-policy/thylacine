@@ -8263,10 +8263,12 @@ impl Comp {
         }
     }
 
-    /// The hover follows the pointer: under no grab and no drag, the track
-    /// under it lights and the one it left goes back to rest.
+    /// The hover follows the pointer: under no grab and no drag, and while no
+    /// surface holds the pointer, the track under it lights and the one it
+    /// left goes back to rest.
     fn hover_update(&mut self) {
-        let now = if self.menu.is_none() && self.drag.is_none() {
+        let held = self.ptr_held(self.ptr_x, self.ptr_y).is_some();
+        let now = if self.menu.is_none() && self.drag.is_none() && !held {
             self.track_under(self.ptr_x, self.ptr_y)
         } else {
             None
@@ -10793,30 +10795,33 @@ impl Comp {
     /// keeping drag/mouse-look deltas alive at the boundary.
     fn ptr_hit(&self, px: u32, py: u32) -> Option<(usize, u16, u16)> {
         let (n, c) = self.layout.surface_at(px, py)?;
+        self.ptr_on(n, c, px, py)
+    }
+
+    /// Display point (px, py) on hosted surface `n`, which shows in `c`.
+    fn ptr_on(&self, n: usize, c: Rect, px: u32, py: u32) -> Option<(usize, u16, u16)> {
         let s = self.surf(n)?;
-        if s.w == 0 || s.h == 0 || c.w == 0 || c.h == 0 {
-            return None;
-        }
-        if s.patchwork {
-            // Latched accumulator = the CROP placement (see
-            // blit_composed_pixels): surface (0,0) at the content
-            // origin, damage-clipped. The inverse is the plain subtract
-            // + far-edge clamp (which also covers a patchwork surface
-            // SMALLER than its pane: a point past the surface extent
-            // clamps to the far edge, keeping deltas alive).
-            let sx = (px - c.x).min(s.w - 1).min(0xFFFF) as u16;
-            let sy = (py - c.y).min(s.h - 1).min(0xFFFF) as u16;
-            return Some((n, sx, sy));
-        }
-        let (ox, oy, dw2, dh2) = Self::letterbox(s.w, s.h, c.w, c.h);
-        // Content-relative, clamped into the letterbox rect, unscaled.
-        let lx = (px - c.x).saturating_sub(ox).min(dw2 - 1);
-        let ly = (py - c.y).saturating_sub(oy).min(dh2 - 1);
-        let sx = (((lx as u64) * (s.w as u64)) / (dw2 as u64)) as u32;
-        let sy = (((ly as u64) * (s.h as u64)) / (dh2 as u64)) as u32;
-        let sx = sx.min(s.w - 1).min(0xFFFF) as u16;
-        let sy = sy.min(s.h - 1).min(0xFFFF) as u16;
-        Some((n, sx, sy))
+        // A latched accumulator is cropped, not scaled (blit_composed_pixels).
+        let at = libhalcyon::place::surface_point(
+            (px, py),
+            (c.x, c.y, c.w, c.h),
+            (s.w, s.h),
+            s.patchwork,
+        )?;
+        Some((n, at.0, at.1))
+    }
+
+    /// The hosted surface that holds the pointer, and the pointer's place on
+    /// it: the one a press went to, until the release. Motion, the wheel and
+    /// further presses are its own meanwhile, wherever the pointer is, so a
+    /// drag goes on past the edge it leaves by. One that is hidden holds
+    /// nothing until it shows again; the compositor's strips never do.
+    fn ptr_held(&self, px: u32, py: u32) -> Option<(usize, u16, u16)> {
+        self.btn_owner.iter().find_map(|&v| {
+            let (n, gen) = owner_unpack(v)?;
+            self.surf(n).filter(|s| s.gen == gen)?;
+            self.ptr_on(n, self.layout.content_of(n)?, px, py)
+        })
     }
 
     /// HALCYON-INSTRUMENT 9.1 (I-3): the chrome surface under a display
@@ -10970,8 +10975,8 @@ impl Comp {
     /// an overflowing queue evicts it, never a control event, so a motion
     /// burst cannot WEDGE a surface.
     /// H-3c: where pointer events go -- the placed menu (menu-relative,
-    /// clamped: the grab owns the whole display while it is up) or the
-    /// surface under the pointer.
+    /// clamped: the grab owns the whole display while it is up), the surface
+    /// that holds the pointer, or the one under it.
     fn ptr_route(&self, px: u32, py: u32) -> Option<(usize, u16, u16)> {
         match self.menu {
             Some(m) => {
@@ -10985,7 +10990,23 @@ impl Comp {
                     .min(0xFFFF) as u16;
                 Some((m.n, sx, sy))
             }
-            None => self.ptr_target(px, py),
+            None => self.ptr_held(px, py).or_else(|| self.ptr_target(px, py)),
+        }
+    }
+
+    /// Tell surface `n` where on it the pointer is.
+    fn push_move(&mut self, (n, sx, sy): (usize, u16, u16), mods: u16) {
+        let ev = Tevent {
+            kind: TEV_PTR_MOVE,
+            code: 0,
+            value: ((sx as u32) << 16) | sy as u32,
+            rune: 0,
+            mods,
+            flags: 0,
+            tick: self.tick,
+        };
+        if !self.push_event(n, ev) {
+            self.retire(n);
         }
     }
 
@@ -11066,19 +11087,8 @@ impl Comp {
         // pointer is left as it was (the crossing is judged on the routed
         // target, so it hears LEAVE the moment routing goes elsewhere).
         self.ptr_crossing(route.map(|(n, _, _)| n), mods);
-        if let Some((n, sx, sy)) = route {
-            let ev = Tevent {
-                kind: TEV_PTR_MOVE,
-                code: 0,
-                value: ((sx as u32) << 16) | sy as u32,
-                rune: 0,
-                mods,
-                flags: 0,
-                tick: self.tick,
-            };
-            if !self.push_event(n, ev) {
-                self.retire(n);
-            }
+        if let Some(at) = route {
+            self.push_move(at, mods);
         }
     }
 
@@ -11131,6 +11141,8 @@ impl Comp {
             if let Some((n, gen)) = owner_unpack(v) {
                 if self.surf(n).map_or(false, |s| s.gen == gen) {
                     self.push_btn(n, code, false, mods);
+                    // What the pointer crossed while it was held shows now.
+                    self.hover_update();
                 } else {
                     #[cfg(feature = "test-mode")]
                     say!(
@@ -11148,6 +11160,7 @@ impl Comp {
         // (rio: a click outside a menu cancels, never acts -- it must not
         // reach the pane under the pointer, where it would act). A press
         // inside routes to the menu.
+        let held = self.ptr_held(self.ptr_x, self.ptr_y);
         let target = match self.menu {
             Some(m) => {
                 if pressed && !m.rect.contains(self.ptr_x, self.ptr_y) {
@@ -11159,8 +11172,10 @@ impl Comp {
                     }
                     return;
                 }
-                Some(m.n)
+                self.ptr_route(self.ptr_x, self.ptr_y)
             }
+            // Another button of the surface that holds the pointer.
+            None if held.is_some() => held,
             None => {
                 // 9.2 (I-6): a divider track is the compositor's own target.
                 // The primary press captures the pointer for that split (or,
@@ -11205,7 +11220,8 @@ impl Comp {
                 }
                 // 9.1: a header under the point takes the press (its owner
                 // decides by x); a content surface takes it as before.
-                let hit = self.ptr_target(self.ptr_x, self.ptr_y).map(|(n, _, _)| n);
+                let at = self.ptr_target(self.ptr_x, self.ptr_y);
+                let hit = at.map(|(n, _, _)| n);
                 #[cfg(feature = "test-mode")]
                 match hit {
                     Some(n) => {
@@ -11240,13 +11256,17 @@ impl Comp {
                         }
                     }
                 }
-                hit
+                at
             }
         };
-        if let Some(n) = target {
+        if let Some(at @ (n, _, _)) = target {
             if pressed {
                 let gen = self.surf(n).map_or(0, |s| s.gen);
                 self.btn_owner[bi] = owner_pack(n, gen);
+                // The button's event has no place in it, and a surface that
+                // came under a resting pointer was never told one.
+                self.ptr_crossing(Some(n), mods);
+                self.push_move(at, mods);
             }
             self.push_btn(n, code, pressed, mods);
         }

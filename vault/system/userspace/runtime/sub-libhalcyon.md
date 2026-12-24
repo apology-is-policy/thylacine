@@ -39,7 +39,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-21
+updated: 2026-12-24
 ---
 ## The layout dump and the skeleton's executor (December 15, M86 d2)
 
@@ -349,6 +349,10 @@ the whole scaled rect. Because `scaled_clip` is built on the same `nearest_src`
 the compose samples by, a clipped compose is pixel-identical to a whole one with
 no seam -- the host tests prove exactly that (`scaled_clip_covers_every_pixel_
 the_damage_reaches`, the letterbox identity/pillarbox/never-empty cases).
+`surface_point` is the way back, from a display point to a surface's pixel, for a
+surface shown by `letterbox` or cropped (a latched patchwork); a point beside what is
+shown, on any side, is on its nearest edge, and one past the pane is never on a pixel
+the crop cuts off.
 Pure math, host-tested; the drift it exists to prevent is a compositor that
 scales one way and a test that expects another. See [[sub-tapestryd]]'s
 fullscreen-zoom section and [[haz-latch-keyed-on-proxy]].

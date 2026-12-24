@@ -804,10 +804,20 @@ struct tevent {              /* little-endian, 24 bytes, version-pinned wire */
   a tapestryd config concern.
 - **Pointer coords are surface-relative** — absolute screen coords would leak
   placement through the D5 wall.
+- **A press holds the pointer.** The hosted surface a button's press went to
+  receives every PTR_MOVE, SCROLL and further press until the last of its
+  buttons is up, wherever the pointer is; a place outside it counts as the
+  nearest one on it. So a drag goes on past the edge it leaves by, and what it
+  passes over is not told. A placed menu and a divider drag come first; a
+  surface that is hidden holds nothing until it shows again; the compositor's
+  strips (headers, rails) never hold. PTR_BTN carries no place, so a PTR_MOVE
+  goes before every press: a surface that came under a resting pointer was
+  told nothing until then.
 - **PTR_REL is the mouse-look stream** (the relative-mouse arc): every
   pointer motion reaches the FOCUSED surface as signed display-pixel deltas
   (a focus companion like KEY — decoupled from the pointer position;
-  PTR_MOVE keeps the under-pointer rule). Deltas are EXACT from a relative
+  PTR_MOVE is for the surface under the pointer, or the one that holds
+  it). Deltas are EXACT from a relative
   device (virtio-mouse) and SYNTHESIZED from consecutive absolute motion —
   load-bearing under abs-only frontends (QEMU cocoa with a tablet present
   never produces host rel events; the edge-stall at the host window
