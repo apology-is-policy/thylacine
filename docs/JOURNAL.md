@@ -22,6 +22,22 @@ needed the operator.
 
 
 ---
+## 2026-12-24, late afternoon (leda): the follow-ups' review finds two costs that no test had asked about, and a model that was green for the wrong reason
+
+Eighth run, on Opus 5.6, branch thylacine-leda, 8799daa81 to the commit that adds this entry, which is the only change to the branch. Everything below is on a private branch over it (parked-blocks 13ea2450e, clone ~/leda-host/next/mag); nothing is pushed or on `main`. The Mac still belongs to others, and B-4 waits there for the SMP gate and three pictures.
+
+**Four of my own, before the reviewer.** Reading round 9's fixes against each other showed that the pool took cached pages from the newest session first, so a hoard in an old one outlived everybody's few; that a session the system attaches and itself calls foreign still cached in the reserve; that a charge was handed over behind a test that could skip it; and that the new yield in the ring's wait gave the CPU away on the wake that had brought the answer.
+
+**The parked blocks, fixed.** Free 2 MiB blocks sit in per-CPU magazines, up to 256 MiB on 8 CPUs, and no allocation of another size could have them. An allocation now empties the magazines before it is refused. dac4ab504, with the four and round 9's fixes, built and booted on the Pi at the first try: 2880 of 2880 (kernel 7ae50a41, 202 s).
+
+**Round 10** (static, one reviewer, the author's own family) returned 0 P0, 0 P1, 2 P2, 4 P3 on that tree. Neither P2 is a wrong answer; each is something I had not thought to ask. One page taken back from a cache could cost 65,536 looks under the one lock, because the table is walked by index and a session read while the pool is full uses every slot and keeps no page. My tests had three pages. And of two CPUs that run short together the second was refused with everything free: it asked the buddy again only if its own drain had moved something, and the first one's drain had. Now the slots with a page stand in a ring and the others on a list, and while an allocator is on its last try no CPU parks anything.
+
+**A model that was green for the wrong reason, three times.** The host model of the magazines got a zone that runs short, where nobody may be refused, and three planted faults. One went unseen: the model's standing drainer emptied the magazines for everybody. Without it all three did, because three refills of 8 make 24, the number I had each owner go for, and nothing was left parked. With 21 the old defect showed once or not at all, because an owner takes back what he has just freed. With permits, as many as pages, and random goals, the zone does run out: the right code is refused 0 times in 3 runs of 20,000 rounds, each fault at every seed (21 times at the least), and the version round 10 faulted 320 to 329 times in 4,000. The clean run had looked the same in all four forms.
+
+**Enqueued, older than all of this.** Each waiting 9P call holds a reply buffer of the session's whole size, 128 KiB on a bulk one, and nobody counts it (OPEN-BUGS, read and not run).
+
+**Open when this was written.** The control boot and 32 planted faults of round 10's fixes run on the Pi; the ring model has to run again, for its fixture did not compile at first; the changed mechanisms owe a round 11.
+
 ## 2026-12-24, afternoon (leda): the merged B-4 kernel boots 50 times of 50 on the Pi, and its two follow-ups are built, booted and reviewed there
 
 Seventh run, on Opus 5.6, branch thylacine-leda, 3371eb40b to the commit that adds this entry, which is the only change to the branch. Nothing is pushed or on `main`. The Mac belonged to others all day; what is left there before the landing is the SMP gate (50 boots) and three pictures.
