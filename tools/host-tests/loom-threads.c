@@ -198,8 +198,7 @@ int wakeup(struct Rendez *r) {
 }
 static bool irqs_masked(void) { return false; }
 static bool thread_die_pending(const struct Thread *t) { (void)t; return false; }
-static bool proc_stop_requested(const struct Proc *p) { (void)p; return false; }
-static int proc_stop_sleeper_park(struct Thread *t) { (void)t; return 0; }
+int proc_stop_sleeper_park(struct Thread *t) { (void)t; return 0; }
 static bool sched_yield_hint(void) {
     sched_yield();
     return true;
