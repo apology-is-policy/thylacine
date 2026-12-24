@@ -4744,8 +4744,9 @@ static s64 sys_open_finish(struct Proc *p, struct Spoor *sp, rights_t r,
         return 0;
     }
     if (how && how->reserved) {
-        handle_install_reserved(p, how->fd, KOBJ_SPOOR, r, sp, how->cloexec);
-        return (s64)how->fd;
+        int rc = handle_install_reserved_file(p, how->fd, r, sp, how->cloexec);
+        if (rc != 0) spoor_clunk(sp);
+        return rc != 0 ? (s64)rc : (s64)how->fd;
     }
     hidx_t fd = handle_alloc_cloexec(p, KOBJ_SPOOR, r, sp, how && how->cloexec);
     if (fd < 0) {
@@ -4769,7 +4770,8 @@ static s64 sys_open_kpath_how(struct Proc *p, u64 start_fd_raw,
     return sys_open_number_end(p, &mine, own, rc);
 }
 
-static s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
                                    const char *kpath, u64 klen, u64 omode_raw) {
     return sys_open_kpath_how(p, start_fd_raw, kpath, klen, omode_raw, NULL);
 }
@@ -5621,18 +5623,22 @@ VISIBLE_IF_KERNEL_TESTS
 s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                       u64 in_ordinal) {
     if (!p || !c->union_snap)                        return -T_E_IO;
-    // The members are the OPENED snapshot captured at STALK_OPEN (UM-8
-    // F1/F4/F7): each is already OREAD -- dev9p readdir issues Treaddir on the
-    // fid, which Stratum's h_readdir accepts only for an opened fid -- the set
-    // is immutable for the fd's life (a stable listing), and every entry is
-    // BORROWED (owned by the fd, freed at spoor_free_internal). So this runs no
-    // re-cross and no per-call ref work, and NEVER clunks a member.
-    struct union_snap  *snap    = c->union_snap;
-    const struct union_member *members = snap->m;
-    int                  nmembers = snap->n;
+    // The members are the OPENED list captured at STALK_OPEN (UM-8 F1/F4/F7): each is
+    // already OREAD -- dev9p readdir issues Treaddir on the fid, which Stratum's
+    // h_readdir accepts only for an opened fid -- and the set is immutable (a stable
+    // listing). So this runs no re-cross and no per-member ref work. It holds the list
+    // itself, for a peer thread may close the last descriptor meanwhile; when that came
+    // first, there is no descriptor to list.
+    struct union_list *list = union_list_ref(c);
+    if (!list)                                       return -T_E_BADF;
+    const struct union_member *members = list->m;
+    int                  nmembers = list->n;
 
     u8 *tmp = proc_call_alloc(p, UNION_RD_TMP);
-    if (!tmp)                                        return -T_E_NOMEM;
+    if (!tmp) {
+        union_list_unref(list);
+        return -T_E_NOMEM;
+    }
 
     u64  idx    = 0;      // 0-based index into the merged-dedup sequence
     long outlen = 0;      // bytes written to `out`
@@ -5704,7 +5710,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     }
 
     proc_call_free(p, tmp, UNION_RD_TMP);
-    // members[] are the fd-owned opened snapshot (borrowed) -- NOT clunked here.
+    union_list_unref(list);
     // `full` with nothing emitted means the FIRST eligible entry did not fit in
     // `want` -- report EINVAL ("buffer can't hold one record", the getdents64
     // stance) rather than 0, which a paginating reader would read as EOD and

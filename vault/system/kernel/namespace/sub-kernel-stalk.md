@@ -361,6 +361,14 @@ member SET at one identity, added under `ns_lock`); stalk only *resolves* across
 it. `union_snap_point_only` (UM-8c R2-F2) is the point-only retained snapshot a
 union DIRFD holds so the union can be re-reached off the handle.
 
+`stalk_build_union_snap` adds the list of opened members for an OREAD open. What the list costs
+(`union_list_pages`) is counted on the caller's calls before the first member is opened, and stays
+so until the resolution ends: the members' server may be slow to answer, and many threads could
+stand there. From then on the table that names the handle pays ([[inv-i32]]). No room is
+`T_E_NOMEM`, with nothing opened. `union_snap_attach` also keeps, apart from the list, the unopened
+twin of the member the handle was opened on: the handle resolves from it once its union has
+dissolved, also when the list is gone.
+
 **The POINT is consulted in exactly two places, and each carries two
 obligations** (2026-09-21; ARCH 9.6.10). The places: the base-set `union_base`
 (the first component off a union base is searched through the members keyed at

@@ -87,18 +87,57 @@ struct Spoor *spoor_alloc(struct Dev *d) {
     return spoor_alloc_internal(d);
 }
 
-// UM (union mounts): clunk every opened member of a union fd's snapshot + kfree
-// the array. NULL-safe. Each m[i] is a distinct opened member Spoor (never this
-// fd itself -- the fd is member[0]'s cross, held separately), so this is not a
-// self-clunk. spoor_clunk is declared in spoor.h; a member clunk's Dev close
-// hook may sleep, so callers must not hold a spinlock (spoor_free_internal and
-// the STALK_OPEN union cleanup both satisfy this).
+// Every union_snap.list and union_list.refs. A listing takes the list while another
+// thread may close the last descriptor. Held for a few loads, never across a clunk.
+static spin_lock_t g_union_lists = SPIN_LOCK_INIT;
+
+u32 union_list_pages(u32 n) {
+    u64 bytes = sizeof(struct union_list) +
+                (u64)n * (sizeof(struct union_member) + 2u * sizeof(struct Spoor));
+    return (u32)((bytes + PAGE_SIZE - 1u) / PAGE_SIZE);
+}
+
+struct union_list *union_list_ref(struct Spoor *c) {
+    struct union_snap *snap = c->union_snap;
+    if (!snap) return NULL;
+    spin_lock(&g_union_lists);
+    struct union_list *list = snap->list;
+    if (list) list->refs++;
+    spin_unlock(&g_union_lists);
+    return list;
+}
+
+// Each member is a distinct Spoor, never the handle itself (which is member[0]'s cross,
+// held apart), so this is no self-clunk. A member's Dev close hook may sleep: callers
+// hold no spinlock.
+void union_list_unref(struct union_list *list) {
+    if (!list) return;
+    spin_lock(&g_union_lists);
+    int left = --list->refs;
+    spin_unlock(&g_union_lists);
+    if (left < 0) extinction("union_list_unref: a list that nobody held");
+    if (left > 0) return;
+    for (int i = 0; i < list->n; i++) {
+        if (list->m[i].opened)   spoor_clunk(list->m[i].opened);    // readdir fid
+        if (list->m[i].walkable) spoor_clunk(list->m[i].walkable);  // R2-F1 dedup fid
+    }
+    kfree(list);
+}
+
+void spoor_union_left(struct Spoor *c) {
+    struct union_snap *snap = c->union_snap;
+    if (!snap) return;
+    spin_lock(&g_union_lists);
+    struct union_list *list = snap->list;
+    snap->list = NULL;
+    spin_unlock(&g_union_lists);
+    union_list_unref(list);
+}
+
 void union_snap_free(struct union_snap *snap) {
     if (!snap) return;
-    for (int i = 0; i < snap->n; i++) {
-        if (snap->m[i].opened)   spoor_clunk(snap->m[i].opened);    // readdir fid
-        if (snap->m[i].walkable) spoor_clunk(snap->m[i].walkable);  // R2-F1 dedup fid
-    }
+    union_list_unref(snap->list);
+    if (snap->self)  spoor_clunk(snap->self);
     if (snap->point) spoor_clunk(snap->point);   // UM-8c (F5): the retained point
     kfree(snap);
 }
@@ -120,12 +159,10 @@ static void spoor_free_internal(struct Spoor *c) {
     path_unref(c->path);
     c->path = NULL;
 
-    // UM: free the union member snapshot a STALK_OPEN of a union directory
-    // attached here (Chan.umh). Each entry is a DISTINCT opened member Spoor
-    // (this Spoor is member[0]'s cross; the snapshot holds every member OREAD),
-    // so clunking them is not a self-clunk; the array itself is kfree'd. A member
-    // clunk's Dev close hook may sleep -- spoor_free_internal is never called
-    // under a spinlock (spoor_clunk is the release seam), so this is safe here.
+    // UM: the snapshot a STALK_OPEN of a union directory attached here (Chan.umh), with
+    // its list when no descriptor ever named c. A member clunk's Dev close hook may
+    // sleep -- spoor_free_internal is never called under a spinlock (spoor_clunk is the
+    // release seam), so this is safe here.
     union_snap_free(c->union_snap);
     c->union_snap = NULL;
 

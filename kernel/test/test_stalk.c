@@ -2429,6 +2429,11 @@ void test_stalk_union_xskip(void) {
     spoor_unref(root);
 }
 
+// How many members the open of a union directory opened, -1 for any other handle.
+static int union_opened(const struct Spoor *c) {
+    return c && c->union_snap && c->union_snap->list ? c->union_snap->list->n : -1;
+}
+
 // =============================================================================
 // UM (union mounts) -- union READDIR merge/dedup/pagination (UM-5).
 //
@@ -2818,7 +2823,7 @@ void test_stalk_union_past_the_inline_snapshot(void) {
     u64 holder = hm ? hm->qid.path : 0;
     if (hm) spoor_clunk(hm);
     struct Spoor *d = stalk(&p, root, "umpt", 4, STALK_OPEN, 0);
-    int opened = (d && d->union_snap) ? d->union_snap->n : -1;
+    int opened = union_opened(d);
     if (d) spoor_clunk(d);
     u64 live_after = spoor_total_allocated() - spoor_total_freed();
 
@@ -3031,7 +3036,8 @@ void test_stalk_union_opath_base(void) {
     struct Spoor *op = stalk(&p, root, "umpt", 4, STALK_WALK, 0);
     TEST_ASSERT(op != NULL, "O_PATH-resolve the union");
     TEST_ASSERT(op->union_snap != NULL, "O_PATH union base carries a union_snap (R2-F2)");
-    TEST_EXPECT_EQ((long)op->union_snap->n, (long)0, "point-only snap: no member opens");
+    TEST_ASSERT(op->union_snap->list == NULL && op->union_snap->pages == 0,
+                "point-only snap: no member opens");
     TEST_ASSERT(op->union_snap->point != NULL &&
                 (u64)op->union_snap->point->qid.path == (u64)28,
                 "point-only snap retains the mount point (qid 28)");
@@ -6637,7 +6643,7 @@ void test_stalk_union_note_ends_the_search(void) {
         struct Spoor *o = stalk_err(&p, root, "umpt", 4, STALK_OPEN, 0, &eo);
         t->note_call_unwound = false;
         g_fix_stat_err_qid = 0;
-        int on = (o && o->union_snap) ? o->union_snap->n : -1;
+        int on = union_opened(o);
         if (o) spoor_clunk(o);
 
         g_fix_walk0_fail_qid = 25;                     // um2, the last member, cannot be crossed
@@ -6815,7 +6821,7 @@ void test_stalk_union_shortage_is_no_hole(void) {
             if (w == 1) g_fix_stat_err_qid = 25;
             else { g_fix_walk0_fail_qid = 25; g_fix_walk0_fail_rc = rcs[r]; g_fix_walk0_fail_skip = (int)w / 2; }
             struct Spoor *o = stalk_err(&p, root, "umpt", 4, STALK_OPEN, 0, &open_e[r][w]);
-            open_n[r][w] = o && o->union_snap ? o->union_snap->n : -1;
+            open_n[r][w] = union_opened(o);
             if (o) spoor_clunk(o);
             g_fix_walk0_fail_qid = 0; g_fix_walk0_fail_rc = 0; g_fix_walk0_fail_skip = 0;
             g_fix_stat_err_qid   = 0; g_fix_err_rc        = 0;
@@ -6933,6 +6939,86 @@ void test_stalk_a_walks_memory_is_counted(void) {
     TEST_EXPECT_EQ(g_wb.sound, 3u, "below that the walk says that it had no memory");
     TEST_EXPECT_EQ(g_wb.left, 0u, "and none stays counted");
     TEST_EXPECT_EQ(live1, live0, "nor any Spoor behind");
+}
+
+// What an open of a union keeps for its listings is paid for (I-32): on the opener's
+// calls while it is made, on the table that names it afterwards, once however many
+// descriptors do. It ends with the last of them -- but for a listing in flight -- though
+// something else, as a mount would, keeps the handle; and the handle of a union that has
+// dissolved still resolves in its member[0] then.
+void test_stalk_an_open_union_is_counted(void) {
+    enum { MEMBERS = 18 };
+    struct Proc *p = ocp_proc("/");
+    TEST_ASSERT(p != NULL, "proc + territory");
+    struct Spoor *root = p->territory->root_spoor;
+    struct Spoor *pt = stalk(p, root, "umpt", 4, STALK_MOUNT, 0), *um[MEMBERS];
+    int mounted = 0;
+    for (int i = 0; i < MEMBERS; i++) {
+        um[i] = stalk(p, root, i < MEMBERS - 1 ? "um1" : "um2", 3, STALK_WALK, 0);
+        mounted += pt && um[i] && mount(p->territory, um[i], pt, i == 0 ? MREPL : MAFTER) == 0;
+    }
+    const u32 each = union_list_pages(MEMBERS), budget = p->page_budget;
+    const u64 live0 = spoor_total_allocated() - spoor_total_freed();
+    p->principal_id = 1000;
+
+    // Its members are listed in a page of their own while it is built.
+    p->page_budget = each;
+    const s64 few = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
+    const u32 few_calls = p->call_pages, few_held = handle_held_pages(p);
+    p->page_budget = each + 1;
+    const s64 a = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
+    const u32 a_calls = p->call_pages, a_held = handle_held_pages(p);
+    const u64 live1 = spoor_total_allocated() - spoor_total_freed();
+    const s64 second = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
+    const u32 second_calls = p->call_pages, second_held = handle_held_pages(p);
+    const u64 live2 = spoor_total_allocated() - spoor_total_freed();
+    const hidx_t b = a >= 0 ? handle_dup(p, (hidx_t)a, RIGHT_READ) : -1;
+    const u32 b_held = handle_held_pages(p), b_again = handle_held_recount(p);
+
+    struct Handle got = { 0 };
+    struct Spoor *c = a >= 0 && handle_get(p, (hidx_t)a, &got) == 0 ? (struct Spoor *)got.obj : NULL;
+    const int close_a = a >= 0 ? handle_close(p, (hidx_t)a) : -1;
+    const u32 one_held = handle_held_pages(p);
+    struct union_list *listing = c ? union_list_ref(c) : NULL;
+    const int close_b = b >= 0 ? handle_close(p, b) : -1;
+    const u32 none_held = handle_held_pages(p);
+    const bool left = c && c->union_snap && !c->union_snap->list;
+    const int n = listing ? listing->n : -1;
+    const u64 live3 = spoor_total_allocated() - spoor_total_freed();
+    static u8 buf[256];
+    const s64 late = c ? union_readdir_run(p, c, buf, (long)sizeof(buf), 0) : 0;
+    union_list_unref(listing);
+    const u64 live4 = spoor_total_allocated() - spoor_total_freed();
+
+    p->principal_id = PRINCIPAL_SYSTEM;
+    p->page_budget  = budget;
+    int gone = 0, why = 0;
+    while (pt && gone < MEMBERS && unmount(p->territory, pt) == 0) gone++;
+    struct Spoor *m0 = NULL;
+    const bool dissolved = c && stalk_union_dissolved(p, c, &m0, &why);
+    const u64 at = m0 ? m0->qid.path : 0;
+    if (m0) spoor_clunk(m0);
+    if (c) spoor_clunk(c);
+    if (pt) spoor_clunk(pt);
+    for (int i = 0; i < MEMBERS; i++) if (um[i]) spoor_clunk(um[i]);
+    ocp_teardown(p);
+
+    TEST_ASSERT(mounted == MEMBERS && each > 1, "a union of eighteen, more than a page");
+    TEST_EXPECT_EQ(few, -(s64)T_E_NOMEM, "one page short: its calls may not hold it");
+    TEST_EXPECT_EQ(few_calls + few_held, 0u, "and nothing stays counted");
+    TEST_ASSERT(a >= 0, "with that page it opens");
+    TEST_EXPECT_EQ(a_held, each, "the table pays for the members");
+    TEST_EXPECT_EQ(a_calls, 0u, "and the call no longer");
+    TEST_EXPECT_EQ(second, -(s64)T_E_NOMEM, "a second is past what the Proc may hold");
+    TEST_ASSERT(second_held == each && second_calls == 0 && live2 == live1, "and leaves nothing");
+    TEST_ASSERT(b >= 0 && b_held == each && b_again == each, "a second descriptor costs nothing");
+    TEST_ASSERT(close_a == 0 && one_held == each, "a close of one of two gives nothing back");
+    TEST_ASSERT(close_b == 0 && none_held == 0, "the last gives all back");
+    TEST_ASSERT(left && n == MEMBERS, "the handle, kept, has no list; the listing in flight has");
+    TEST_EXPECT_EQ(late, -(s64)T_E_BADF, "none begins any more");
+    TEST_EXPECT_EQ(live3 - live4, (u64)(2 * MEMBERS - 1), "every member goes, but for one's twin");
+    TEST_EXPECT_EQ(live4 - live0, 2ull, "which the handle keeps");
+    TEST_ASSERT(gone > 0 && dissolved && at == 22, "and resolves in, its union dissolved (22)");
 }
 
 // A create by the handle of a dissolved union binds a fid for the handle's member[0]:
