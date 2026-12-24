@@ -11,6 +11,8 @@ code:
   - usr/ports/webkit/patches/0004-thylacine-jsc-dfg-b2d.patch
   - usr/ports/webkit/patches/0005-thylacine-jsc-ftl-b2e1.patch
   - usr/ports/webkit/patches/0006-thylacine-jsc-wasm-b2e3.patch
+  - usr/ports/webkit/patches/0007-thylacine-wtf-hypha-b4.patch
+  - usr/ports/webkit/patches/0008-thylacine-webkit-ipc-b4.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -23,9 +25,9 @@ validated-by: [prose, gate-interactive]
 locks: []
 hazards: []
 abis: []
-design: [docs/BROWSER-DESIGN.md]
+design: [docs/BROWSER-DESIGN.md, docs/BROWSER-IPC-DESIGN.md]
 created: 2026-09-21
-updated: 2026-10-13
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -41,6 +43,10 @@ region whose writer is reachable only through a sealed write thunk, and since
 B-2d the DFG, since B-2e1 the FTL, and since B-2e3 Wasm's BBQ and OMG: every
 tier upstream builds, each held off at run time until its own chunk opened it
 ([[dec-2026-10-08-jsc-tiers-run-time]]).
+
+Since B-4 the series also carries the first part of the engine above it: how WebKit's
+processes talk (patches 0007 and 0008). `jsc` contains 0007. Nothing builds 0008 until
+WebCore is here (B-5).
 
 The source is NOT vendored. WebKit is about 13 GB; it lives in a sparse,
 partial clone beside the other forks (`~/projects/webkit-thylacine`, branch
@@ -411,6 +417,32 @@ exit status 0 as well as its reading: with upstream's thread walk restored,
 those two printed their readings and then died of `snare:abort` at a
 background BBQ install, and passed. `tiers` reads every tier on.
 
+**The run loop waits on descriptors (B-4, patch 0007, six files in WTF).** WebKit's
+JSCOnly port has a run loop that sleeps on a condition and cannot see a file. A
+`DescriptorMonitor` (`wtf/generic/DescriptorMonitor.h`, GLib's `GSocketMonitor` in its
+place) registers a descriptor with one loop. A loop with no monitor sleeps as before,
+which is every loop `jsc` has. One with a monitor calls `poll` over them and over a pipe
+of its own; a thread that changes the loop's state writes one byte there, under the
+loop's lock and only while the loop polls. Readiness is a level: the callback runs on each
+turn until it has read, or stopped the monitor. A nested loop leaves out the source whose
+callback started it. `wtf/thylacine/HyphaCalls.{h,cpp}` holds the native calls that Pouch
+has no function for: make a hypha with a chosen queue, offer, claim, drop, and duplicate
+with fewer rights.
+
+**WebKit's messages over hyphae (B-4, patch 0008, eight files).**
+`ConnectionThylacine.cpp` stands where `ConnectionUnix.cpp` stands elsewhere.
+One IPC message is one message of a hypha: a 24-byte header, a byte of rights for each
+attachment, and the body, which goes in shared memory when the whole exceeds the block
+size of the end (32 KiB). The files are offered first and the header carries the offer's
+number. A connection reads and writes without waiting, on its own queue. It ends in order: one that
+has offered files says that it is closing and keeps its end until the other side is
+closed, because its offers end with it. A message that cannot be sent, or whose files
+cannot be claimed, ends the connection, so a receiver can see a stream stop early and
+never one with a gap. `IPCSemaphoreThylacine.cpp` is a hypha with the smallest queue, a
+signal one byte; the side that made it keeps both ends and signals both ways.
+`SharedMemoryUnix.cpp` makes a read-only handle by taking the write right off, which
+upstream's Unix ports leave open (their bug 131542).
+
 ## Data structures
 
 None of its own.
@@ -571,6 +603,12 @@ gain needs a longer benchmark.
   that publishes BBQ or OMG code or retargets a call to it reaches the space
   sync after the write and before the publishing store; no tier drops a null
   check on a fault; a refused stub reaches a `CompileError` on every route.
+- The message layer (patches 0007 and 0008) has its own row. The other side may be
+  hostile: every field of a header can hold any value, a claim names exact rights and
+  kinds, and a body in shared memory is copied before it is read. Prosecute also that a
+  monitor is stopped before its descriptor closes, that no wake is lost between the
+  loop's lock and `poll`, and that a claimed end is made not to wait by the side that
+  claimed it.
 - Writer-address residue beyond the scrubbed struct and array (compiler
   temporaries, the kernel's out-struct copy) and a `CAP_JIT` that is never
   dropped are recorded (Fable r1 F4); the answer is a kernel-emitted thunk
@@ -600,6 +638,9 @@ check with no fault handler and the exit stubs that crashed on a full pool
 - `tools/forage.sh webkit` widens an existing checkout's sparse cone with
   `sparse-checkout add`, never `set`, so a directory added by hand survives
   a re-forage.
+- Patch 0008 has never been compiled for the device as part of WebKit. Its evidence is
+  WebKit's own tests on Linux over a stand-in for the calls; `docs/BROWSER-IPC-DESIGN.md`
+  section 12 lists what waits for B-5.
 - A long BBQ or OMG loop polls no trap, upstream too (the signal path of
   `VMTraps` handles JS only), so once they run the only way to stop one is to
   kill the process.

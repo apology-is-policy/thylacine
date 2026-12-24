@@ -19,7 +19,7 @@ tools/test-interactive.sh ls-jsc       # the device gate
 |---|---|
 | Upstream | https://github.com/WebKit/WebKit.git |
 | Pin | tag `webkitgtk-2.54.0` = `5220e80b97a253c60ed899361654142ab5021998` (2026-09-16) |
-| Checkout | `~/projects/webkit-thylacine` (branch `thylacine`), sparse cone: `Source/JavaScriptCore Source/WTF Source/bmalloc Source/cmake Tools/Scripts PerformanceTests/SunSpider/tests/sunspider-1.0.2` |
+| Checkout | `~/projects/webkit-thylacine` (branch `thylacine`), sparse cone: `Source/JavaScriptCore Source/WTF Source/bmalloc Source/cmake Tools/Scripts PerformanceTests/SunSpider/tests/sunspider-1.0.2 Source/WebCore/platform/unix Source/WebKit/Platform/IPC` |
 | ICU | 78.3, `icu4c-78.3-sources.tgz`, sha256 `3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0` |
 
 Recreate the checkout by hand (what `tools/forage.sh webkit` does):
@@ -28,7 +28,8 @@ Recreate the checkout by hand (what `tools/forage.sh webkit` does):
 git clone --filter=blob:none --no-checkout --depth 1 --branch webkitgtk-2.54.0 \
     https://github.com/WebKit/WebKit.git ~/projects/webkit-thylacine
 cd ~/projects/webkit-thylacine && git sparse-checkout init --cone
-git sparse-checkout set Source/JavaScriptCore Source/WTF Source/bmalloc Source/cmake Tools/Scripts PerformanceTests/SunSpider/tests/sunspider-1.0.2
+git sparse-checkout set Source/JavaScriptCore Source/WTF Source/bmalloc Source/cmake Tools/Scripts PerformanceTests/SunSpider/tests/sunspider-1.0.2 \
+    Source/WebCore/platform/unix Source/WebKit/Platform/IPC
 git checkout webkitgtk-2.54.0 && git checkout -b thylacine
 git am /path/to/thylacine/usr/ports/webkit/patches/*.patch
 ```
@@ -48,4 +49,10 @@ What `build_icu` + `build_jsc` do, as first measured by hand:
 3. `ninja -j5 jsc` (the host has 8 GiB of RAM). Result: a 60 MB static `ET_EXEC`, no
    `PT_DYNAMIC`, no writable+executable segment.
 
-What the one patch changes, and why, is recorded in `docs/browser-status.md`.
+What each patch changes, and why, is recorded in `docs/browser-status.md`.
+
+| Patches | What | Built by |
+|---|---|---|
+| 0001 to 0006 | JavaScriptCore on Pouch, its collector's scan and its compilers | `jsc` |
+| 0007 | WTF: the generic run loop also waits on file descriptors; the native calls for hyphae, offers and claims | `jsc` |
+| 0008 | WebKit: connections, semaphores and shared memory over hyphae and waterholes (`docs/BROWSER-IPC-DESIGN.md` section 11) | nothing yet: it needs WebCore, which is B-5's |
