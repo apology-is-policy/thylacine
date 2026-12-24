@@ -342,7 +342,12 @@ pub extern "C" fn rs_main() -> i64 {
 
     // An open that finds every number taken is refused before it reaches the
     // server, so the truncate it asked for has not happened.
-    c.ok("no number left", no_number_left() == Some((EMFILE, EMFILE)));
+    // The native dup says no more than -1, whatever it refuses for.
+    let full = no_number_left();
+    c.ok("no number left", full == Some((-1, EMFILE)));
+    if full != Some((-1, EMFILE)) {
+        t_putstr(&format!("fs-mut-smoke: the dup and the open answered {:?}\n", full));
+    }
     c.ok("a refused open truncates nothing", read_all(B).as_deref() == Some(PAYLOAD));
 
     // remove the file, then the (now-empty) dirs.
