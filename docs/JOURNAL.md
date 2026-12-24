@@ -23,6 +23,20 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 13:18Z-13:37Z): what a line of accents could do
+
+- **The self-audit before HI-3's audit round found five defects, all mine, all fixed** in a629bd6c6 (`corona/transcript-text`; OPEN-BUGS S29-429).
+- **The worst was quadratic word motion.** textnav asked every character for the base it is drawn over. One letter with 4,000 combining accents cost 3.3 s for one double click and a 64,000-cell table row 58 s, in an unoptimised host build. A program decides that text and the process is the whole session. A walk already knows the class of the character before, and an accent's is the same.
+- **How it was found**: by writing the audit row first. It was to say that no key costs more than the text it passes, so I timed 23 operations on seven hostile shapes at two sizes, on both sheets. The generators of every earlier test held one thing fixed: no run of accents longer than two.
+- **The others**: `]o` with a count listed the row again at every step; a counted `n` whose first match the budget dropped went round 100,000 times with the tile's keys waiting; the memory set aside for copies on the way counted two texts where three can exist; two searches in the geometry were linear inside loops.
+- **A suspicion that did not hold**: `col_at` subtracts one from a column count that would be 0 on an empty line in the middle of a row, and an underflow there kills the session. Layout never makes such a line: every character has an advance.
+- **A control that was red read as success.** The first textnav fault run reported ten of ten red in 2 s. Its control was red too: cargo had never found the vendored crates. The runner now needs a green control and a named test.
+- **24 planted faults**: four lived at first and three tests came of them. All are red now.
+- **The witness scenario ran against a scripted guest**, a model of the session behind a fake serial: clean once, and red under each of 17 faults. It is still to run in a real one.
+- **Three audit rows named code that is gone** (`select.rs` and what followed a selection over the live grid). They say what is there now, and three rows are new.
+- **Audit round 1 began at 13:36Z** (Opus reviewing Opus, told to re-derive). Found beside it: while a surface holds the pointer, the pointer takes the resize shape over a divider it cannot grab (S29-430, not fixed yet, the reviewer is reading that file).
+- **Evidence**: 660 halcyond, 7 textnav, 272 Nora, 163 tapestryd and 263 libhalcyon host tests; three guest shapes compile. **Not run in a guest.**
+
 ## 2026-12-24 (corona, 12:58Z-13:16Z): copying out of a tile, and reading a full-screen program
 
 - **Copying**, `corona/transcript-text` 3079a83fb: Space `y` copies the selection or the caret's line to the session clipboard; Space `p` returns to the prompt and sends ut its own paste key (vote 52), so none of the text crosses the terminal. A copy is measured first and is whole, or refused above 1 MiB.
