@@ -13,6 +13,7 @@
 #include <thylacine/devproc.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
@@ -25,6 +26,7 @@
 
 #include "../../arch/arm64/mmu.h"
 #include "../../arch/arm64/uaccess.h"
+#include "../../mm/slub.h"
 
 #define WH_R   BURROW_PROT_READ
 #define WH_RW  (BURROW_PROT_READ | BURROW_PROT_WRITE)
@@ -71,7 +73,7 @@ static bool wh_no_leaf(struct AddrSpace *as, u64 va, u32 pages) {
 
 // What a refused or finished call must leave as it was.
 struct wh_books {
-    u64 holes, burrows, spoors;
+    u64 holes, burrows, spoors, retained;
     u32 held, shared, keyed, vmas, pages, tables;
 };
 static struct wh_books wh_read(struct Proc *p) {
@@ -79,6 +81,7 @@ static struct wh_books wh_read(struct Proc *p) {
         .holes   = waterhole_total_allocated() - waterhole_total_freed(),
         .burrows = burrow_total_created() - burrow_total_destroyed(),
         .spoors  = spoor_total_allocated() - spoor_total_freed(),
+        .retained = account_used(account_root(), CLASS_RETAIN),
         .held    = handle_held_pages(p),
         .shared  = p->as->shared_map_pages,
         .keyed   = vma_keyed_count_for_test(p->as),
@@ -90,6 +93,7 @@ static struct wh_books wh_read(struct Proc *p) {
 static bool wh_books_are(struct Proc *p, const struct wh_books *b) {
     struct wh_books n = wh_read(p);
     return n.holes == b->holes && n.burrows == b->burrows && n.spoors == b->spoors &&
+           n.retained == b->retained &&
            n.held == b->held && n.shared == b->shared && n.keyed == b->keyed &&
            n.vmas == b->vmas && n.pages == b->pages && n.tables == b->tables &&
            handle_held_recount(p) == b->held;
@@ -534,6 +538,45 @@ void test_waterhole_map_outlives_the_handle(void) {
     TEST_ASSERT(live == 0 && wr == 4 && rd == 4 && got == v, "and still works");
     TEST_ASSERT(un == 0 && dead == 1, "the last mapping takes the memory with it");
     TEST_ASSERT(back >= n, "and its pages are free");
+}
+
+// What a mapping costs its account: the whole waterhole, once, while any part is mapped.
+void test_waterhole_map_pays_retention(void) {
+    struct test_retained was = test_retained_now();
+    struct MemoryAccount *mine = account_child(account_root());
+    struct Proc *p = wh_proc(1000);
+    if (p && mine) test_proc_adopt(p, mine);
+    s64 h = p && mine ? sys_waterhole_for_proc(p, 5ull * PAGE_SIZE, 0) : -1;
+    u64 base = mine ? account_used(mine, CLASS_RETAIN) : 0u;
+    static const char *const step[] = { "retain_hold", "retain_unit", "retain_member" };
+    unsigned refused = 0;
+    for (unsigned i = 0; h >= 0 && i < 3; i++) {
+        struct test_retained now = test_retained_now();
+        struct wh_books books = wh_read(p);
+        kmem_cache_test_refuse(step[i], 0);
+        s64 no = wh_map(p, (hidx_t)h, 0, PAGE_SIZE, WH_RW);
+        if (kmem_cache_test_refused() && no == -T_E_NOMEM && wh_books_are(p, &books) &&
+            test_retained_same(&now)) refused++;
+    }
+    s64 a = h >= 0 ? wh_map(p, (hidx_t)h, 0, PAGE_SIZE, WH_RW) : -1;
+    u64 one = mine ? account_used(mine, CLASS_RETAIN) : 0u;
+    s64 b = h >= 0 ? wh_map(p, (hidx_t)h, 2ull * PAGE_SIZE, 2ull * PAGE_SIZE, WH_R) : -1;
+    bool shut = h >= 0 && handle_close(p, (hidx_t)h) == 0;
+    u64 two = mine ? account_used(mine, CLASS_RETAIN) : 0u;
+    s64 ua = a > 0 ? sys_burrow_detach_for_proc(p, (u64)a, PAGE_SIZE) : -1;
+    u64 left = mine ? account_used(mine, CLASS_RETAIN) : 0u;
+    s64 ub = b > 0 ? sys_burrow_detach_for_proc(p, (u64)b, 2ull * PAGE_SIZE) : -1;
+    u64 none = mine ? account_used(mine, CLASS_RETAIN) : 1u;
+    wh_drop(p);
+    if (mine) account_unref(mine);
+
+    TEST_ASSERT(h >= 0 && base == 0u, "a waterhole of five pages, its descriptor's claim still owed");
+    TEST_EXPECT_EQ(refused, 3u, "a mapping whose claim is refused changes nothing");
+    TEST_ASSERT(a > 0 && one == 5u, "a page of it pays for five");
+    TEST_ASSERT(b > 0 && shut && two == 5u, "a second part costs nothing more");
+    TEST_ASSERT(ua == 0 && left == 5u, "nor does the first going give anything back");
+    TEST_ASSERT(ub == 0 && none == 0u, "the last does");
+    TEST_ASSERT(test_retained_same(&was), "and nothing is left");
 }
 
 // The second page table is refused: the leaves so far, the first tables, the count and

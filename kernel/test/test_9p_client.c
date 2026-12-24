@@ -2506,6 +2506,29 @@ static const char *loom_op_pin_settle(struct Spoor *sp, struct Proc *p, bool exe
     return error;
 }
 
+// The ring ends with the op still out: the abandon drops its pin, and its share of the claim.
+static const char *loom_op_abandoned(struct Spoor *sp, struct Proc *p) {
+    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+    struct Loom *l = loom_create(1, 1, false);
+    if (!l) return "a ring";
+    spoor_ref(sp);
+    if (loom_register_handles(l, &sp, &rt, 1) != 0) { spoor_clunk(sp); loom_unref(l); return "register"; }
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct Burrow *b; u8 *kva;
+    loom_install_test_buf(l, 0, PAGE_SIZE, &b, &kva);
+    burrow_unref(b);
+    bool claimed = retain_hold_new(burrow_retainee(b), p->account, &l->reg_buf[0].hold);
+    cl_stage_rw(l, 0, LOOM_OP_READ, 0, 0, 5, 0, 0, 0x5E78u);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    bool out  = loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK) == 1 && l->async_inflight == 1;
+    bool bare = loom_register_buffers(l, p, NULL, 0) == 0;
+    bool paid = account_used(p->account, CLASS_RETAIN) == 1u;
+    loom_unref(l);
+    if (!claimed || !out || !bare) return "a READ is out on a buffer of an emptied table";
+    if (!paid) return "its pin pays";
+    return account_used(p->account, CLASS_RETAIN) == 0u ? NULL : "the ring's end gives it back";
+}
+
 void test_9p_client_loom_op_pin_settles(void) {
     drive_client_open(fx_client(), &g_loopback);
     struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
@@ -2517,6 +2540,7 @@ void test_9p_client_loom_op_pin_settles(void) {
     u32 base = p ? p->as->page_count : 0, stay[2] = { 0, 0 }, gone[2] = { 0, 0 };
     const char *one = p && mine ? loom_op_pin_settle(sp, p, false, stay) : "a Proc and its account";
     const char *two = one ? NULL : loom_op_pin_settle(sp, p, true, gone);
+    if (!one && !two) two = loom_op_abandoned(sp, p);
     u32 end = p ? p->as->page_count : 0;
     if (p) test_proc_free_drained(p);
     if (mine) account_unref(mine);

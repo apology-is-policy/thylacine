@@ -949,10 +949,8 @@ static s64 sys_hostmem_refcount_handler(u64 va, u64 len) {
 // NOT a failure case, listed here because it is the one non-obvious return:
 //   - the object is a skein (nblk > 1) -> SYS_DMA_MAP_PA_SCATTERED. The map
 //     happened; only the PA is unrepresentable. Use SYS_DMA_SEGMENTS.
-static s64 sys_dma_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
-    struct Thread *t = current_thread();
-    if (!t)                                          return -1;
-    struct Proc *p = t->proc;
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     if (!p)                                          return -1;
 
     // Defense-in-depth — hw-handle ownership implies CAP_HW_CREATE per
@@ -1058,6 +1056,11 @@ static s64 sys_dma_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     s64 pa = (s64)kd->blk[0].pa;
     handle_put(&hh);
     return pa;
+}
+
+static s64 sys_dma_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
+    struct Thread *t = current_thread();
+    return t ? sys_dma_map_for_proc(t->proc, hraw, vaddr, prot_raw) : -1;
 }
 
 // Forward decl: the common user-VA range check (defined below) -- both
@@ -8993,7 +8996,8 @@ static void unmap_if_still_ours(struct Proc *p, struct Burrow *b, u64 va, size_t
 // Claims the share (consume-once -> the registration pin transfers to us), maps
 // the ring whole into the guest, records the binding. Returns the guest ring VA,
 // dropping every ref it took on any failure.
-static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
+VISIBLE_IF_KERNEL_TESTS
+s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
                             u64 share_id, u32 ring_entries, u64 hint_va) {
     (void)hint_va;   // v1.0: the kernel picks the VA (hint reserved for v1.x)
 

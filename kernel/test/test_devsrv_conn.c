@@ -73,6 +73,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/poll.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
 #include <thylacine/sched.h>
@@ -1596,6 +1597,7 @@ void test_devsrv_seat_import_gates(void) {
     s64 id = 0, anon_va = 0, anon_id = 0, sid = 0, fd = -1, big_id = 0, raced_id = 0, kept_id = 0;
     u64 live0 = 0, plain_id = 0;
     bool shape = false;
+    struct MemoryAccount *sa = account_child(account_root()), *pa = account_child(account_root());
 
     srv_registry_reset();
     proc_test_seat_reset();
@@ -1603,7 +1605,9 @@ void test_devsrv_seat_import_gates(void) {
     service  = make_marked_test_proc();     // lictor's role
     peer     = make_linked_test_proc();     // the compositor's role
     stranger = make_linked_test_proc();     // a second client
-    IMPORT_CHECK(service && peer && stranger, "procs");
+    IMPORT_CHECK(service && peer && stranger && sa && pa, "procs");
+    test_proc_adopt(service, sa);
+    test_proc_adopt(peer, pa);
     service->caps = CAP_HW_CREATE;
     peer->caps = CAP_HW_CREATE;                          // SYS_WEFT_SHARE's gate
     stranger->caps = CAP_HW_CREATE;
@@ -1680,6 +1684,8 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, plain_id), -T_E_INVAL,
         "a plain (non-weave, non-BO) DMA region is never importable");
     IMPORT_CHECK_EQ(burrow_handle_count(plain), 0, "plain refusal drops the claimed pin");
+    IMPORT_CHECK_EQ(account_used(sa, CLASS_RETAIN), 0u, "and the service pays for neither");
+    IMPORT_CHECK_EQ(account_used(pa, CLASS_RETAIN), 2u, "nor the peer, but for the share it has left");
 
     // A dead peer imports nothing, and its share survives for the owner GC.
     sweave = seat_import_mint(stranger, SEAT_IMPORT_VA, 1, true);
@@ -1699,6 +1705,8 @@ void test_devsrv_seat_import_gates(void) {
     fd = sys_seat_import_for_proc(service, (u64)conn_peer, (u64)id);
     IMPORT_CHECK(fd >= 0, "the designated service imports its peer's weave");
     IMPORT_CHECK_EQ(burrow_handle_count(weave), 0, "the registration pin was consumed");
+    IMPORT_CHECK_EQ(account_used(sa, CLASS_RETAIN), 2u, "the service pays to keep the weave");
+    IMPORT_CHECK_EQ(account_used(pa, CLASS_RETAIN), 0u, "and its peer no longer does");
     IMPORT_CHECK_EQ(handle_get(service, (hidx_t)fd, &got), 0, "the imported handle resolves");
     shape = got.kind == KOBJ_DMA &&
                  got.rights == (RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) &&
@@ -1718,6 +1726,7 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK_EQ(handle_close(service, (hidx_t)fd), 0, "the service closes the import");
     fd = -1;
     IMPORT_CHECK_EQ(kobj_dma_live_count(), live0, "closing the import frees the chunk");
+    IMPORT_CHECK_EQ(account_used(sa, CLASS_RETAIN), 0u, "and what it cost");
 
     // I-34 still binds the exception: a NARROWED seat service imports nothing
     // larger than its DMA allowance.
@@ -1730,6 +1739,8 @@ void test_devsrv_seat_import_gates(void) {
     IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)conn_peer, (u64)big_id), -T_E_ACCES,
         "an import over the service's DMA allowance is refused EACCES");
     IMPORT_CHECK_EQ(burrow_handle_count(big), 0, "allowance refusal drops the claimed pin");
+    IMPORT_CHECK_EQ(account_used(sa, CLASS_RETAIN) + account_used(pa, CLASS_RETAIN), 0u,
+        "and nobody pays for it");
     vma_drain(peer);
     IMPORT_CHECK_EQ(kobj_dma_live_count(), live0, "every chunk freed");
 
@@ -1785,6 +1796,10 @@ cleanup:
     drop_linked_test_proc(stranger);
     drop_linked_test_proc(peer);
     drop_test_proc(service);
+    if (!err && account_used(sa, CLASS_RETAIN) + account_used(pa, CLASS_RETAIN) != 0u)
+        err = "a claim outlives the service and its peer";
+    if (sa) account_unref(sa);
+    if (pa) account_unref(pa);
     (void)big; (void)sweave; (void)plain; (void)svc_h;
     TEST_ASSERT(err == NULL, err ? err : "seat import gates");
 }

@@ -2574,6 +2574,12 @@ static const char *loom_buffer_retention(bool priv) {
     RB(va > 0, "a page of its own");
     struct loom_buf_reg own = { (u64)va, PAGE_SIZE };
     RB(!reg(l, p, &own, 1) && kept(mine) == 1u, "its own memory costs it the same way");
+    if (priv) {                         // and a live pool of it, left for the ring's end
+        struct loom_service_pool_create in = { .size = sizeof(in), .version = 1, .count = 1 };
+        in.members[0].length = 64;
+        struct loom_service_ref pool = { 0 };
+        RB(!loom_private_pool_prepare(l, p, &in, &pool) && !loom_private_pool_publish(l, pool), "a pool");
+    }
 done:
     if (l) loom_unref(l);
     if (!lp_wait(goal) && !error) error = "the private ring did not retire";

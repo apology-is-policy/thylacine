@@ -4690,6 +4690,7 @@ s64 sys_open_finish_for_test(struct Proc *p, const char *kpath, u64 klen,
 s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1);
 s64 sys_pci_info_handler(u64 hraw, u64 info_va);
 s64 sys_pci_map_bar_handler(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw);
+s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw);
 s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]);
 s64 sys_waterhole_for_proc(struct Proc *p, u64 size, u64 flags);
 s64 sys_offer_for_proc(struct Proc *p, hidx_t end, const struct t_offer_file *files,
@@ -4791,6 +4792,9 @@ s64 sys_write_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len);
 s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
                        u32 uid, u32 gid, u64 size,
                        const struct t_timespec *times);
+struct dev9p_priv;
+s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
+                     u64 share_id, u32 ring_entries, u64 hint_va);
 s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                       u64 in_ordinal);
 s64 viv_accept_for_test(struct Proc *p, u64 fd);

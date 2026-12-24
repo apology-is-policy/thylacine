@@ -16,16 +16,21 @@
 
 #include "test.h"
 
+#include <thylacine/addrspace.h>
 #include <thylacine/burrow.h>
+#include <thylacine/caps.h>
 #include <thylacine/dma_handle.h>
 #include <thylacine/handle.h>   // handle_alloc/close for the SYS_DMA_SEGMENTS legs
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
 
 #include "../../arch/arm64/uart.h"
+#include "../../mm/slub.h"
 #include "../../mm/phys.h"   // alloc_pages/free_pages for the hand-built skein
 #include <thylacine/syscall.h>
 
@@ -252,6 +257,87 @@ void test_dma_map_proc_free_releases_kobj(void) {
     proc_free(p);
     TEST_EXPECT_EQ(kobj_dma_live_count(), live_before,
                    "kobj freed after proc_free walks VMAs + Burrows");
+}
+
+// A driver's buffer costs its account once, whatever names it: a handle, a mapping, the
+// pieces a mapping is cut into (SHARED-MEMORY-ACCOUNTING.md section 16).
+static const char *dma_retention(struct Proc *p, const struct MemoryAccount *mine) {
+    const char *error = NULL;
+    const u64 at = 0x140000000ull, len = TEST_DMA_SIZE_4PAGE;
+    struct KObj_DMA *kd = kobj_dma_create(len, NULL);
+#define DR(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
+#define PAID account_used(mine, CLASS_RETAIN)
+    DR(kd, "a buffer");
+    static const char *const step[] = { "retain_unit", "retain_member", "retain_hold" };
+    for (unsigned i = 0; i < 2; i++) {
+        struct test_retained now = test_retained_now();
+        kmem_cache_test_refuse(step[i], 0);
+        hidx_t no = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd);
+        DR(kmem_cache_test_refused() && no == -T_E_NOMEM, "a handle whose claim is refused is not made");
+        DR(PAID == 0u && test_retained_same(&now), "and leaves nothing");
+    }
+    u32 slots = 0;
+    for (hidx_t at_h = 0; at_h < PROC_HANDLE_MAX; at_h++) slots += handle_reserve(p, at_h) == at_h;
+    struct test_retained full = test_retained_now();
+    hidx_t h = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd);
+    bool even = PAID == 0u;
+    for (hidx_t at_h = 0; at_h < PROC_HANDLE_MAX; at_h++) handle_unreserve(p, at_h);
+    DR(slots == PROC_HANDLE_MAX && h == -T_E_MFILE && even, "a handle with no slot left costs nothing");
+    DR(test_retained_now().members == full.members, "nor stays in a list");
+    h = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd);
+    DR(h >= 0, "a handle");
+    kd = NULL;                                          // the handle's now
+    DR(PAID == 4u, "pays for the whole buffer");
+    for (unsigned i = 0; i < 3; i++) {
+        struct test_retained now = test_retained_now();
+        kmem_cache_test_refuse(step[i], 0);
+        s64 no = sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW);
+        DR(kmem_cache_test_refused() && no == -T_E_NOMEM, "a mapping whose claim is refused is not made");
+        DR(!vma_lookup(p, at) && PAID == 4u && test_retained_same(&now), "and leaves nothing");
+    }
+    DR(sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) >= 0, "mapped");
+    DR(PAID == 4u, "a mapping beside the handle costs nothing more");
+    struct test_retained mapped = test_retained_now();
+    DR(sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) == -1, "a second at its address is refused");
+    DR(PAID == 4u && test_retained_same(&mapped), "and its claim goes back");
+    DR(handle_close(p, h) == 0 && PAID == 4u, "without the handle the mapping pays");
+    DR(!sys_burrow_detach_for_proc(p, at + PAGE_SIZE, PAGE_SIZE), "a hole in the middle");
+    DR(vma_lookup(p, at) && vma_lookup(p, at + 2u * PAGE_SIZE), "two pieces are left");
+    DR(PAID == 4u, "which still keep all of it");
+    DR(!sys_burrow_detach_for_proc(p, at, PAGE_SIZE) && PAID == 4u, "one goes, the other pays");
+    DR(!sys_burrow_detach_for_proc(p, at + 2u * PAGE_SIZE, 2u * PAGE_SIZE) && PAID == 0u,
+       "the last piece gives it back");
+
+    // And with the Proc: a handle, a whole mapping and the pieces of another buffer.
+    kd = kobj_dma_create(len, NULL);
+    DR(kd, "a second buffer");
+    h = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd);
+    DR(h >= 0, "its handle");
+    kd = NULL;
+    DR(sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) >= 0 &&
+       sys_dma_map_for_proc(p, (u64)h, at + len, VMA_PROT_RW) >= 0, "mapped twice");
+    DR(!sys_burrow_detach_for_proc(p, at + PAGE_SIZE, PAGE_SIZE) && PAID == 4u, "one in pieces");
+done:
+    if (kd) kobj_dma_unref(kd);
+#undef PAID
+#undef DR
+    return error;
+}
+void test_dma_buffer_pays_retention(void) {
+    struct test_retained was = test_retained_now();
+    u64 live = kobj_dma_live_count();
+    struct MemoryAccount *mine = account_child(account_root());
+    struct Proc *p = proc_alloc();
+    if (p && mine) test_proc_adopt(p, mine);
+    if (p) p->caps = CAP_HW_CREATE;
+    const char *error = p && mine ? dma_retention(p, mine) : "a Proc and its account";
+    if (p) test_proc_free_drained(p);
+    u64 left = mine ? account_used(mine, CLASS_RETAIN) : 0u;
+    if (mine) account_unref(mine);
+    TEST_ASSERT(error == NULL, error);
+    TEST_EXPECT_EQ(left, 0ull, "a Proc's end gives back what it held");
+    TEST_EXPECT_EQ(kobj_dma_live_count(), live, "and no buffer outlives it");
+    TEST_ASSERT(test_retained_same(&was), "nor a claim, a record or the account");
 }
 
 // =============================================================================

@@ -34,7 +34,10 @@
 #include <thylacine/addrspace.h>   // the exec-swap reap test
 #include <thylacine/burrow.h>
 #include <thylacine/caps.h>
+#include <thylacine/dev9p.h>        // struct dev9p_priv: a data fd's binding slot
 #include <thylacine/dma_handle.h>   // G-2: the weave mint + kobj live count
+#include <thylacine/errno.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/proc.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
@@ -1222,6 +1225,270 @@ void test_weft_reap_live_sweep_leaves_test_bindings(void) {
     proc_test_unlink(client);
     drop_proc(server);
     drop_proc(client);
+}
+
+// =============================================================================
+// Who pays to keep a share alive (SHARED-MEMORY-ACCOUNTING.md section 16): the sharer until
+// its share is claimed, withdrawn or orphaned; the client for its mapping and for the pin of
+// its binding, each of which can outlive the other.
+// =============================================================================
+
+struct share_pay {
+    struct test_retained  was;
+    struct MemoryAccount *maker, *taker;
+    struct Proc          *server, *client;
+};
+static u64 kept(const struct MemoryAccount *a) { return account_used(a, CLASS_RETAIN); }
+static bool share_pay_begin(struct share_pay *f) {
+    f->was    = test_retained_now();
+    f->maker  = account_child(account_root());
+    f->taker  = account_child(account_root());
+    f->server = make_proc();
+    f->client = make_proc();
+    if (!f->maker || !f->taker || !f->server || !f->client) return false;
+    test_proc_adopt(f->server, f->maker);
+    test_proc_adopt(f->client, f->taker);
+    f->server->caps = CAP_HW_CREATE;
+    return true;
+}
+// Both Procs end here, whatever they still hold. True when nothing is left of either.
+static bool share_pay_end(struct share_pay *f) {
+    drop_proc(f->client);
+    drop_proc(f->server);
+    bool none = (!f->maker || kept(f->maker) == 0u) && (!f->taker || kept(f->taker) == 0u);
+    if (f->maker) account_unref(f->maker);
+    if (f->taker) account_unref(f->taker);
+    return test_retained_same(&f->was) && none;
+}
+
+static const char *share_retention(const struct share_pay *f) {
+    const char *error = NULL;
+    struct Proc *s = f->server;
+    struct Burrow *small = NULL;
+    u64 id[64] = { 0 };
+#define SR(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
+    s64 va = sys_burrow_attach_for_proc(s, 3u * PAGE_SIZE);      // a block of four pages
+    SR(va > 0, "a region");
+    struct Burrow *v = vma_lookup(s, (u64)va)->burrow;
+    static const char *const step[] = { "retain_unit", "retain_member" };
+    for (unsigned i = 0; i < 2; i++) {
+        struct test_retained now = test_retained_now();
+        int pins = burrow_handle_count(v);
+        kmem_cache_test_refuse(step[i], 0);
+        u64 no = weft_share_register(s, v);
+        SR(kmem_cache_test_refused() && no == 0u, "a share whose claim is refused is not made");
+        SR(burrow_handle_count(v) == pins && kept(f->maker) == 0u && test_retained_same(&now),
+           "and leaves nothing");
+    }
+    id[0] = weft_share_register(s, v);
+    SR(id[0] && kept(f->maker) == 4u, "a share pays for the whole block");
+    SR(weft_share_unregister(f->client, id[0]) == -1 && kept(f->maker) == 4u, "a stranger cannot end that");
+    SR(!weft_share_unregister(s, id[0]) && kept(f->maker) == 0u, "withdrawn, it is given back");
+
+    // A full table: the pin and the claim it had taken both go.
+    small = burrow_create_anon(PAGE_SIZE, false);
+    SR(small, "a page");
+    for (unsigned i = 0; i < 64; i++) SR((id[i] = weft_share_register(s, v)) != 0u, "64 shares of one region");
+    SR(kept(f->maker) == 4u, "cost it once");
+    struct test_retained full = test_retained_now();
+    SR(!weft_share_register(s, small) && kept(f->maker) == 4u && burrow_handle_count(small) == 1,
+       "the 65th is refused and pays nothing");
+    burrow_unref(small);                 // the record it was given stays with it, and goes with it
+    small = NULL;
+    SR(test_retained_same(&full), "and leaves nothing");
+    for (unsigned i = 1; i < 64; i++) SR(!weft_share_unregister(s, id[i]), "63 withdrawn");
+    SR(kept(f->maker) == 4u, "the last still pays");
+
+    // Claimed: the claim comes with the pin, for the claimant to settle after its own.
+    struct retain_claim sharer;
+    SR(!sys_burrow_detach_for_proc(s, (u64)va, 3u * PAGE_SIZE) && kept(f->maker) == 4u,
+       "without its mapping the share pays");
+    SR(weft_share_claim_from(id[0], proc_stripes(s), &sharer) == v, "claimed");
+    SR(kept(f->maker) == 4u, "and still paid for");
+    burrow_unref(v);                     // the last reference: the region is freed
+    SR(kept(f->maker) == 4u, "even by the time it is gone");
+    retain_settle(&sharer);
+    SR(kept(f->maker) == 0u, "until the claimant settles");
+
+    // The owner dies: the registry drops the pin for it.
+    va = sys_burrow_attach_for_proc(s, PAGE_SIZE);
+    SR(va > 0, "another region");
+    v = vma_lookup(s, (u64)va)->burrow;
+    SR(weft_share_register(s, v) && weft_share_register(s, v) && kept(f->maker) == 1u, "shared twice");
+    weft_share_release_owner(s);
+    SR(kept(f->maker) == 0u, "a dead owner's shares are paid for by nobody");
+done:
+    if (small) burrow_unref(small);
+#undef SR
+    return error;
+}
+void test_weft_share_pays_retention(void) {
+    struct share_pay f;
+    const char *error = share_pay_begin(&f) ? share_retention(&f) : "two Procs and their accounts";
+    if (f.server) weft_share_release_owner(f.server);
+    bool none = share_pay_end(&f);
+    TEST_ASSERT(error == NULL, error);
+    TEST_ASSERT(none, "no claim, record or account is left");
+}
+
+static void *fx_pay_priv_slot;
+// A data fd's private part and its session, zeroed but for what SYS_WEFT_MAP reads.
+static struct dev9p_priv *pay_priv(struct Proc *server) {
+    struct dev9p_priv *priv = test_fixture(&fx_pay_priv_slot, sizeof(*priv));
+    volatile u8 *raw = (volatile u8 *)priv;
+    for (size_t i = 0; i < sizeof(*priv); i++) raw[i] = 0;
+    reap_fake_session_init(true);
+    priv->client = fx_reap_fake_client();
+    priv->client->server_stripes = proc_stripes(server);
+    return priv;
+}
+// The server's buffer of two pages at WEFT_TEST_VA, shared; its id.
+static u64 pay_share(struct Proc *server, bool gpu_bo) {
+    struct KObj_DMA *k = gpu_bo ? kobj_dma_create_gpu_bo(2u * PAGE_SIZE, NULL)
+                                : kobj_dma_create_weave(2u * PAGE_SIZE, NULL);
+    struct Burrow *v = k ? burrow_create_dma(k) : NULL;
+    if (k) kobj_dma_unref(k);
+    if (!v) return 0;
+    spin_lock(&server->as->lock);
+    int rc = burrow_map(server, v, WEFT_TEST_VA, 2u * PAGE_SIZE, VMA_PROT_RW);
+    spin_unlock(&server->as->lock);
+    burrow_unref(v);
+    s64 id = rc ? 0 : sys_weft_share_for_proc(server, WEFT_TEST_VA, 2u * PAGE_SIZE);
+    return id > 0 ? (u64)id : 0;
+}
+// What dev9p_close does with a binding.
+static void pay_close(struct dev9p_priv *priv, struct Proc *client) {
+    struct weft_binding *b = priv->weft;
+    priv->weft = NULL;
+    weft_reap_unregister(b);
+    (void)weft_binding_clunk_unmap(b, client);
+    weft_binding_release(b);
+}
+
+static const char *map_retention(const struct share_pay *f, struct dev9p_priv *priv) {
+    const char *error = NULL;
+    struct Proc *s = f->server, *c = f->client;
+#define MR(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
+    u64 id = pay_share(s, false);
+    MR(id && kept(f->maker) == 2u, "a weave, shared");
+    struct Burrow *v = vma_lookup(s, WEFT_TEST_VA)->burrow;
+
+    // Each allocation of the client's two claims, refused in turn. The share is consumed.
+    static const struct { const char *name; u32 skip; } step[] = {
+        { "retain_hold", 0 }, { "retain_unit", 0 }, { "retain_member", 0 }, { "retain_member", 1 },
+        { "retain_hold", 1 }, { "retain_unit", 1 }, { "retain_member", 2 }, { "retain_member", 3 },
+    };
+    for (unsigned i = 0; i < sizeof(step) / sizeof(step[0]); i++) {
+        kmem_cache_test_refuse(step[i].name, step[i].skip);
+        s64 no = weft_map_claimed(c, priv, id, 0, 0);
+        MR(kmem_cache_test_refused() && no == -T_E_NOMEM, "a map whose claim is refused is not made");
+        MR(!priv->weft && burrow_handle_count(v) == 0 && burrow_mapping_count(v) == 1 &&
+           kept(f->maker) == 0u && kept(f->taker) == 0u, "and nobody pays for it");
+        s64 again = sys_weft_share_for_proc(s, WEFT_TEST_VA, 2u * PAGE_SIZE);
+        MR(again > 0, "shared again");
+        id = (u64)again;
+    }
+    u32 count = c->as->shared_map_pages;
+    c->as->shared_map_pages = PROC_SHARED_MAP_MAX_PAGES;
+    s64 no = weft_map_claimed(c, priv, id, 0, 0);
+    c->as->shared_map_pages = count;
+    MR(no == -1 && !priv->weft && kept(f->maker) == 0u && kept(f->taker) == 0u,
+       "a map past the client's limit costs neither side");
+
+    // Mapped: the server's own mapping, made without a claim here, is not what pays.
+    s64 again = sys_weft_share_for_proc(s, WEFT_TEST_VA, 2u * PAGE_SIZE);
+    MR(again > 0 && kept(f->maker) == 2u, "shared again");
+    s64 va = weft_map_claimed(c, priv, (u64)again, 0, 0);
+    MR(va > 0 && priv->weft, "mapped");
+    MR(kept(f->maker) == 0u && kept(f->taker) == 2u, "the client pays, once, and the server no more");
+
+    // A second map on the same fd loses to the first and gives its own claims back.
+    u64 other = 0;
+    struct Burrow *one = burrow_create_anon(PAGE_SIZE, false);
+    if (one) { other = weft_share_register(s, one); burrow_unref(one); }
+    MR(other && weft_map_claimed(c, priv, other, 8, 0) == va, "the loser answers the winner's address");
+    MR(kept(f->maker) == 0u && kept(f->taker) == 2u, "and what it had claimed is given back");
+
+    MR(!sys_burrow_detach_for_proc(c, (u64)va, 2u * PAGE_SIZE) && kept(f->taker) == 2u,
+       "without its mapping the binding's pin pays");
+    pay_close(priv, c);
+    MR(kept(f->taker) == 0u, "and the close gives it back");
+
+    again = sys_weft_share_for_proc(s, WEFT_TEST_VA, 2u * PAGE_SIZE);
+    va = again > 0 ? weft_map_claimed(c, priv, (u64)again, 0, 0) : -1;
+    MR(va > 0 && kept(f->taker) == 2u, "mapped again");
+    pay_close(priv, c);
+    MR(!vma_lookup(c, (u64)va) && kept(f->taker) == 0u, "a close unmaps it, and gives back both");
+
+    again = sys_weft_share_for_proc(s, WEFT_TEST_VA, 2u * PAGE_SIZE);
+    va = again > 0 ? weft_map_claimed(c, priv, (u64)again, 0, 0) : -1;
+    MR(va > 0 && kept(f->taker) == 2u, "and once more");
+    struct weft_binding *b = priv->weft;
+    priv->weft = NULL;
+    weft_reap_unregister(b);
+    weft_binding_release(b);
+    MR(kept(f->taker) == 2u, "without the binding the mapping pays");
+    MR(vma_lookup(c, (u64)va) != NULL, "and the Proc's end is left to unmap it");
+done:
+    if (priv->weft) pay_close(priv, c);
+#undef MR
+    return error;
+}
+void test_weft_map_pays_retention(void) {
+    struct share_pay f;
+    const char *error = share_pay_begin(&f) ? map_retention(&f, pay_priv(f.server))
+                                            : "two Procs and their accounts";
+    if (f.server) weft_share_release_owner(f.server);
+    bool none = share_pay_end(&f);
+    TEST_ASSERT(error == NULL, error);
+    TEST_ASSERT(none, "no claim, record or account is left");
+}
+
+// The reaper takes a dead server's buffer away: from a weave's client the mapping too, from
+// a GPU buffer's the pages under it. Either way nobody pays for the buffer any more, and the
+// zero pages put in its place are the client's private memory, which no claim is for.
+static const char *reap_retention(const struct share_pay *f, struct dev9p_priv *priv, bool gpu_bo) {
+    const char *error = NULL;
+    struct Proc *c = f->client;
+    bool linked = false;
+#define MR(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
+    u64 id = pay_share(f->server, gpu_bo);
+    s64 va = id ? weft_map_claimed(c, priv, id, 0, 0) : -1;
+    MR(va > 0 && kept(f->taker) == 2u, "mapped and paid for");
+    struct weft_binding *b = priv->weft;
+    weft_reap_unregister(b);                             // from the live sweep to the test's
+    weft_reap_register_for_test(b, priv->client);
+    proc_test_link(c);
+    linked = true;
+    vma_drain(f->server);
+    reap_fake_session_kill();
+    u64 now = 7000ull * 1000 * 1000, live = kobj_dma_live_count();
+    MR(weft_reap_sweep_for_test(now) == 0 && kept(f->taker) == 2u, "within the grace the client pays");
+    MR(weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 1) == 1, "reclaimed");
+    MR(kobj_dma_live_count() == live - 1 && kept(f->taker) == 0u, "the buffer and its price are gone");
+    MR((vma_lookup(c, (u64)va) != NULL) == gpu_bo, "a GPU buffer's address stays mapped");
+    pay_close(priv, c);
+    MR(kept(f->taker) == 0u && account_unpaired() == f->was.unpaired, "and the close settles nothing twice");
+done:
+    if (priv->weft) pay_close(priv, c);
+    if (linked) proc_test_unlink(c);
+#undef MR
+    return error;
+}
+void test_weft_reap_settles_retention(void) {
+    const char *error[2] = { NULL, NULL };
+    bool none[2] = { false, false };
+    for (unsigned i = 0; i < 2; i++) {
+        struct share_pay f;
+        error[i] = share_pay_begin(&f) ? reap_retention(&f, pay_priv(f.server), i == 1)
+                                       : "two Procs and their accounts";
+        if (f.server) weft_share_release_owner(f.server);
+        none[i] = share_pay_end(&f);
+    }
+    TEST_ASSERT(error[0] == NULL, error[0]);
+    TEST_ASSERT(none[0], "a weave's client leaves no claim");
+    TEST_ASSERT(error[1] == NULL, error[1]);
+    TEST_ASSERT(none[1], "nor a GPU buffer's");
 }
 
 // =============================================================================
