@@ -4688,6 +4688,8 @@ struct srv_route;
 bool apply_spawn_perms(struct Proc *p, u32 perm_flags);
 u64 burrow_lazy_len_from_args(u64 x0, u64 x1, u64 flags, u64 fd_raw);
 s64 exec_claim_or_drop_for_test(struct Proc *p, struct AddrSpace *nas, struct Spoor *exe);
+// Set, it stands for an execve's load: called with the turn held, its answer the loader's.
+extern int (*volatile g_exec_build_for_test)(struct Proc *p);
 s64 hostmem_refcount_query(struct Proc *p, u64 va, u64 len);
 int hostmem_resolve_subrange(const struct KObj_PCI *k, u64 shmid, u64 offset,
                              u64 length, u64 *base_pa_out);
@@ -4754,6 +4756,8 @@ s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
 int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
                        struct Spoor *mountpoint, u32 flags);
 s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
+s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
+                            const char *kpath, u64 klen, u64 omode_raw);
 s64 sys_open_create_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
                                    const char *kpath, u64 klen,
                                    u64 omode_raw, u64 perm_raw);

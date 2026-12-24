@@ -1669,12 +1669,17 @@ s64 sys_waterhole_for_proc(struct Proc *p, u64 size, u64 flags) {
 // SYS_OFFER, SYS_CLAIM — how an open file crosses between processes (I-4).
 // =============================================================================
 
+// The records of a call that names at most this many files stay on its stack. More are call
+// pages: a copy from or to user memory may sleep on a page's server with them in hand.
+#define SYS_OFFER_FEW 8u
+
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_offer_for_proc(struct Proc *p, hidx_t end, const struct t_offer_file *files,
                        u64 count, u64 flags) {
     if (!p)                                                  return -1;
     if (flags || count == 0 || count > SYS_OFFER_FILES_MAX)  return -T_E_INVAL;
-    struct handle_file *f = kmalloc((size_t)count * sizeof(*f), 0);
+    struct handle_file few[SYS_OFFER_FEW], *f = few;
+    if (count > SYS_OFFER_FEW) f = proc_call_alloc(p, (size_t)count * sizeof(*f));
     if (!f)                                                  return -T_E_NOMEM;
     s64 rc = 0;
     for (u32 i = 0; i < count; i++) {
@@ -1683,7 +1688,7 @@ s64 sys_offer_for_proc(struct Proc *p, hidx_t end, const struct t_offer_file *fi
                                      .rights = files[i].rights };
     }
     if (rc == 0) rc = mycelium_offer(p, end, f, (u32)count);
-    kfree(f);
+    if (f != few) proc_call_free(p, f, (size_t)count * sizeof(*f));
     return rc;
 }
 
@@ -1692,12 +1697,13 @@ static s64 sys_offer_handler(u64 end, u64 files_va, u64 count, u64 flags) {
     if (!t || !t->proc)                                      return -1;
     if (flags || count == 0 || count > SYS_OFFER_FILES_MAX)  return -T_E_INVAL;
     size_t bytes = (size_t)count * sizeof(struct t_offer_file);
-    struct t_offer_file *files = kmalloc(bytes, 0);
+    struct t_offer_file few[SYS_OFFER_FEW], *files = few;
+    if (count > SYS_OFFER_FEW) files = proc_call_alloc(t->proc, bytes);
     if (!files)                                              return -T_E_NOMEM;
     s64 rc = uaccess_copy_in(files, files_va, bytes) != 0
            ? -T_E_FAULT
            : sys_offer_for_proc(t->proc, sys_hidx_arg(end), files, count, flags);
-    kfree(files);
+    if (files != few) proc_call_free(t->proc, files, bytes);
     return rc;
 }
 
@@ -1733,8 +1739,12 @@ static s64 sys_claim_handler(u64 end, u64 number, u64 files_va, u64 count, u64 f
     if (count == 0 || count > SYS_OFFER_FILES_MAX)           return -T_E_INVAL;
 
     size_t bytes = (size_t)count * sizeof(struct t_claim_file);
-    struct t_claim_file *files = kmalloc(bytes, 0);
-    struct Spoor       **got   = kmalloc((size_t)count * sizeof(*got), 0);
+    struct t_claim_file few[SYS_OFFER_FEW], *files = few;
+    struct Spoor       *few_got[SYS_OFFER_FEW], **got = few_got;
+    if (count > SYS_OFFER_FEW) {
+        files = proc_call_alloc(p, bytes);
+        got   = proc_call_alloc(p, (size_t)count * sizeof(*got));
+    }
     s64 rc = -T_E_NOMEM;
     if (files && got) {
         rc = -T_E_FAULT;
@@ -1752,8 +1762,10 @@ static s64 sys_claim_handler(u64 end, u64 number, u64 files_va, u64 count, u64 f
             for (u32 i = 0; have && i < count; i++) spoor_clunk(got[i]);
         }
     }
-    kfree(got);
-    kfree(files);
+    if (count > SYS_OFFER_FEW) {
+        proc_call_free(p, got, (size_t)count * sizeof(*got));
+        proc_call_free(p, files, bytes);
+    }
     return rc;
 }
 
@@ -4732,8 +4744,9 @@ static s64 sys_open_finish(struct Proc *p, struct Spoor *sp, rights_t r,
         return 0;
     }
     if (how && how->reserved) {
-        handle_install_reserved(p, how->fd, KOBJ_SPOOR, r, sp, how->cloexec);
-        return (s64)how->fd;
+        int rc = handle_install_reserved_file(p, how->fd, r, sp, how->cloexec);
+        if (rc != 0) spoor_clunk(sp);
+        return rc != 0 ? (s64)rc : (s64)how->fd;
     }
     hidx_t fd = handle_alloc_cloexec(p, KOBJ_SPOOR, r, sp, how && how->cloexec);
     if (fd < 0) {
@@ -4757,7 +4770,8 @@ static s64 sys_open_kpath_how(struct Proc *p, u64 start_fd_raw,
     return sys_open_number_end(p, &mine, own, rc);
 }
 
-static s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
                                    const char *kpath, u64 klen, u64 omode_raw) {
     return sys_open_kpath_how(p, start_fd_raw, kpath, klen, omode_raw, NULL);
 }
@@ -5609,18 +5623,22 @@ VISIBLE_IF_KERNEL_TESTS
 s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                       u64 in_ordinal) {
     if (!p || !c->union_snap)                        return -T_E_IO;
-    // The members are the OPENED snapshot captured at STALK_OPEN (UM-8
-    // F1/F4/F7): each is already OREAD -- dev9p readdir issues Treaddir on the
-    // fid, which Stratum's h_readdir accepts only for an opened fid -- the set
-    // is immutable for the fd's life (a stable listing), and every entry is
-    // BORROWED (owned by the fd, freed at spoor_free_internal). So this runs no
-    // re-cross and no per-call ref work, and NEVER clunks a member.
-    struct union_snap  *snap    = c->union_snap;
-    const struct union_member *members = snap->m;
-    int                  nmembers = snap->n;
+    // The members are the OPENED list captured at STALK_OPEN (UM-8 F1/F4/F7): each is
+    // already OREAD -- dev9p readdir issues Treaddir on the fid, which Stratum's
+    // h_readdir accepts only for an opened fid -- and the set is immutable (a stable
+    // listing). So this runs no re-cross and no per-member ref work. It holds the list
+    // itself, for a peer thread may close the last descriptor meanwhile; when that came
+    // first, there is no descriptor to list.
+    struct union_list *list = union_list_ref(c);
+    if (!list)                                       return -T_E_BADF;
+    const struct union_member *members = list->m;
+    int                  nmembers = list->n;
 
     u8 *tmp = proc_call_alloc(p, UNION_RD_TMP);
-    if (!tmp)                                        return -T_E_NOMEM;
+    if (!tmp) {
+        union_list_unref(list);
+        return -T_E_NOMEM;
+    }
 
     u64  idx    = 0;      // 0-based index into the merged-dedup sequence
     long outlen = 0;      // bytes written to `out`
@@ -5692,7 +5710,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     }
 
     proc_call_free(p, tmp, UNION_RD_TMP);
-    // members[] are the fd-owned opened snapshot (borrowed) -- NOT clunked here.
+    union_list_unref(list);
     // `full` with nothing emitted means the FIRST eligible entry did not fit in
     // `want` -- report EINVAL ("buffer can't hold one record", the getdents64
     // stance) rather than 0, which a paginating reader would read as EOD and
@@ -8099,19 +8117,19 @@ static s64 mmap_fixed_window(u64 addr, u64 length_raw, u32 pr,
 // read as zero, which is exactly what the untouched KP_ZERO slots already are.
 // Only a NEGATIVE read (I/O error, or a death-interruptible unwind) fails.
 //
-// Give back a populate's I-32 page charge and drop the Burrow. The exec twin is
-// lazy_populate_unwind (kernel/exec.c); the pairing lives beside the populate
-// rather than in each caller for the same #106/#130 reason it does there.
+// Give back what a populate charged and drop the Burrow: its footprint, which is the pages
+// and the pagemap nodes that index them, and which nothing but the populate has added to while
+// the Burrow is unmapped. The exec twin is lazy_populate_unwind (kernel/exec.c), whose address
+// space goes with the failure; the pairing lives beside the populate rather than in each caller
+// for the same #106/#130 reason it does there.
 // `exempt` is deliberately absent: addrspace_charge_pages COUNTS regardless of
 // exemption (exemption bypasses the CAP, not the accounting), so the uncharge
 // must be unconditional to stay paired.
-static void mmap_eager_unwind(struct AddrSpace *as, struct Burrow *b,
-                              size_t npages) {
-    if (npages > 0) {
-        spin_lock(&as->lock);            // the stated precondition of the counter ops
-        addrspace_uncharge_pages(as, (u32)npages);
-        spin_unlock(&as->lock);
-    }
+static void mmap_eager_unwind(struct AddrSpace *as, struct Burrow *b) {
+    u32 paid = burrow_lazy_footprint(b);
+    spin_lock(&as->lock);                // the stated precondition of the counter ops
+    addrspace_uncharge_pages(as, paid);
+    spin_unlock(&as->lock);
     burrow_unref(b);
 }
 
@@ -8142,14 +8160,14 @@ static struct Burrow *mmap_eager_copy(struct AddrSpace *as, bool exempt,
     // maps it, so the raw slot pointer cannot be freed under us.
     for (size_t slot = 0; slot < npages; slot++) {
         u8 *kva = (u8 *)burrow_lazy_slot_kva(b, slot);
-        if (!kva) { mmap_eager_unwind(as, b, npages); return NULL; }
+        if (!kva) { mmap_eager_unwind(as, b); return NULL; }
         size_t got = 0;
         while (got < (size_t)PAGE_SIZE) {
             long n = sp->dev->read(sp, kva + got, (long)(PAGE_SIZE - got),
                                    (s64)(offset + slot * PAGE_SIZE + got));
             // The reachable failure: a 9P I/O error, or a death-interruptible
             // unwind partway through a multi-page copy.
-            if (n < 0) { mmap_eager_unwind(as, b, npages); return NULL; }
+            if (n < 0) { mmap_eager_unwind(as, b); return NULL; }
             if (n == 0) goto eof;                          // past the data
             got += (size_t)n;
         }
@@ -8287,7 +8305,7 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
     // not, so the writable arm unwinds it here; the Image-cache arm populated
     // nothing and owes nothing.
     if (rc != 0 && writable) {
-        mmap_eager_unwind(p->as, b, (size_t)(length / PAGE_SIZE));
+        mmap_eager_unwind(p->as, b);
         return (s64)rc;                              // the surgery's -T_E_* (B-1a')
     }
     burrow_unref(b);
@@ -11474,20 +11492,8 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     // (flag RMWs; no charge, no mapping), so nothing observes the inherited
     // value except a /proc reader.
     //
-    // NOTE the ordering argument, precisely: exec is NOT the first charger.
-    // kernel/exec.c calls proc_page_charge ZERO times -- exec's segments and
-    // stack are eager burrow_create_anon, which the #65 posture deliberately
-    // leaves uncharged ("exec-image one-shot bounded"). The only four chargers
-    // are SYS_BURROW_ATTACH, SYS_JIT_CREATE, the Loom ring, and the lazy-anon
-    // fault arm, all of which are post-userland_enter. So the stamp is safe with
-    // MORE margin than "before exec" claims -- and stamping before exec anyway
-    // means a FUTURE exec-time charge (the recorded REVENANT per-page I-32 seam)
-    // is bounded automatically rather than needing this ordering revisited.
-    // (The count was "three" until CL-7k added the JIT; keep it current -- this
-    // is the census #106 had to redo from scratch to find every charge site.)
-    //
-    // Corollary worth not misreading: a REDUCED budget does not today bound a
-    // child's exec-image anon. That gap is the seam's, not this mechanism's.
+    // Before exec, which is the first to charge: the image's segments, its stack and
+    // the buffers of the load are paid from this budget.
     // Atomic store -- devproc reads this lockless cross-Proc (the page_count /
     // page_peak / vma_count discipline).
     __atomic_store_n(&p->page_budget, page_budget, __ATOMIC_RELEASE);
@@ -12537,6 +12543,8 @@ static s64 exec_claim_or_drop(struct Proc *p, struct AddrSpace *nas, struct Spoo
 s64 exec_claim_or_drop_for_test(struct Proc *p, struct AddrSpace *nas, struct Spoor *exe) {
     return exec_claim_or_drop(p, nas, exe);
 }
+
+int (*volatile g_exec_build_for_test)(struct Proc *p);
 #endif
 
 static s64 sys_execve_core(struct exception_context *ctx,
@@ -12618,9 +12626,17 @@ static s64 sys_execve_core(struct exception_context *ctx,
     //    point until the commit touches `p`.
     // I-32 (A): exec builds a DETACHED space for the new image; cap it from
     // this Proc's authorization, the same source proc_alloc used. exec does
-    // not change what the Proc is allowed, only what it is running.
+    // not change what the Proc is allowed, only what it is running. The cap is
+    // each space's own and the load asks the file's server with the pages in
+    // hand, so the Proc's threads build one at a time (proc_exec_turn_take).
+    int turn = proc_exec_turn_take(p);
+    if (turn != 0) {
+        spoor_clunk(exe);
+        return (s64)turn;
+    }
     struct AddrSpace *nas = addrspace_alloc(p->page_budget);
     if (!nas) {
+        proc_exec_turn_give(p);
         spoor_clunk(exe);
         return -(s64)T_E_NOMEM;
     }
@@ -12629,18 +12645,24 @@ static s64 sys_execve_core(struct exception_context *ctx,
                                            territory_root_pheno(p->territory));
 
     u64 entry = 0, sp = 0;
-    int rc = exec_load_into(nas, proc_resource_exempt(p), p, exe, exe_size,
-                            path, (u32)path_len,
-                            argv_kbuf, (u32)argv_data_len, (u32)argc,
-                            env_kbuf, (u32)env_data_len, (u32)envc,
-                            &entry, &sp);
+    int rc;
+#ifdef KERNEL_TESTS
+    if (g_exec_build_for_test) rc = g_exec_build_for_test(p);
+    else
+#endif
+    rc = exec_load_into(nas, proc_resource_exempt(p), p, exe, exe_size,
+                        path, (u32)path_len,
+                        argv_kbuf, (u32)argv_data_len, (u32)argc,
+                        env_kbuf, (u32)env_data_len, (u32)envc,
+                        &entry, &sp);
     if (rc != 0) {
         // The target may be partially populated; we own its teardown, and are
         // its only reference (nothing has been published), so this unref is the
         // last one and drains whatever got mapped. The caller's own address
         // space was never touched, which is the whole point of building
-        // detached.
+        // detached. Its pages go before the turn does.
         addrspace_unref(nas);
+        proc_exec_turn_give(p);
         spoor_clunk(exe);
         // The loader says why. A shell reads ENOEXEC as "run it as a script", so
         // the loader answers it for the file alone, and a refused allocation or a
@@ -12655,11 +12677,15 @@ static s64 sys_execve_core(struct exception_context *ctx,
     //    means this thread is dying too: the error never reaches EL0, and
     //    nothing of the old image has been touched.
     s64 cr = exec_claim_or_drop(p, nas, exe);
-    if (cr != 0) return cr;
+    if (cr != 0) {
+        proc_exec_turn_give(p);
+        return cr;
+    }
 
     // 4. COMMIT. Infallible from here -- there is no path back to the caller's
     //    old image, and none is needed.
     proc_exec_replace(p, nas, new_pheno);
+    proc_exec_turn_give(p);      // nobody waits for it: the claim left one thread
 
     // The Proc-side stamps the spawn path applies inside exec_setup_from_spoor.
     // They land HERE instead, after the commit, for the reason exec_load_into's

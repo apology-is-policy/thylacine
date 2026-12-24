@@ -1054,7 +1054,8 @@ struct Proc {
     u32                umask;
 
     // I-32: pages of the user pool that this Proc's calls hold while they sleep
-    // (proc_call_alloc): a transfer's stage past the bounce budget, poll's arrays.
+    // (proc_call_alloc): a transfer's stage past the bounce budget, poll's arrays, what a
+    // spawn, an exec or a walk keeps of its arguments and answers.
     // At most page_budget, and a count of its own: a Proc that has used up its
     // memory must still be able to read, write and close. __atomic, no lock. An
     // exempt Proc's are not counted. KP_ZERO-fresh, never rfork-inherited.
@@ -1107,6 +1108,12 @@ struct Proc {
     // The record this Proc's fid slots are charged to (ARCH 21.12 part 5), made
     // at its first walk (proc_fid_payer). Holds a reference, released at proc_free.
     struct FidPayer *fid_payer;
+
+    // exec's turn (I-32): the thread that builds this Proc's next image, or NULL, and
+    // those that wait for it. Taken by compare-and-swap (proc_exec_turn_take), compared
+    // and never dereferenced.
+    struct Thread          *exec_builder;
+    struct poll_waiter_list exec_waiters;
 };
 
 #define BIRTH_HOLD_NONE    0u
@@ -1506,8 +1513,9 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
 // message prose carries only each field's landing RATIONALE. Absolute offsets
 // were deliberately stripped from that prose -- duplicating the number in a
 // comment is what made it go stale here in the first place.
-_Static_assert(sizeof(struct Proc) == 528,
- "struct Proc size: the fid share appended fid_payer (a pointer) after account: "
+_Static_assert(sizeof(struct Proc) == 552,
+ "struct Proc size: exec's turn appended exec_builder (a pointer) and exec_waiters (a "
+ "16-byte list): 528 -> 552. Before that: the fid share appended fid_payer (a pointer) after account: "
  "520 -> 528. Before that: MM-1 appended account (a pointer) after M8's creation mask "
  "(umask u32, padded to the next 8-byte boundary): 504 -> 520. Before that: "
  "the poll hook chunk appended child_owed (a 32-byte "
@@ -1784,6 +1792,11 @@ bool proc_resource_exempt(const struct Proc *p);
 // the same n; NULL is no block.
 void *proc_call_alloc(struct Proc *p, size_t n);
 void  proc_call_free(struct Proc *p, void *block, size_t n);
+
+// The same count for memory that a call takes by other means. False, with nothing
+// counted, past page_budget or without a Proc.
+bool  proc_call_charge(struct Proc *p, u32 pages);
+void  proc_call_uncharge(struct Proc *p, u32 pages);
 
 // proc_page_charge / proc_page_uncharge -- the SYS_BURROW_ATTACH anon-page
 //   counter. The CALLER MUST HOLD p->as->lock (the lock that serializes the
@@ -2269,6 +2282,18 @@ void proc_group_kill(struct Proc *p);
 
 // LINEAGE L-2 (docs/LINEAGE.md section 5.2, I-44): execve's address-space swap.
 //
+// proc_exec_turn_take -- the right to build a new image for `p`, one thread at a time
+// (I-32), as Linux's cred_guard_mutex gives it: the image is charged to a space of its
+// own with the whole page budget, and it is built asleep on the file's server, so threads
+// building at once would each hold a budget. Taken once the program is found, given back
+// when the load or the claim fails and after the swap. 0, or -T_E_INTR for a thread that
+// is dying: an exec that got its image ends the ones that wait. A caught note does not
+// end the wait, as it ends no other wait of an exec. A thread that serves the file
+// another one executes must not exec meanwhile: it would wait for its own answer, until
+// the Proc is killed (Linux's would too).
+int  proc_exec_turn_take(struct Proc *p);
+void proc_exec_turn_give(struct Proc *p);
+
 // proc_exec_claim -- exec's claim on `p` (ARCH 7.3.3, LINEAGE L-2b), taken by
 // the calling thread once its new image has loaded: dooms every other thread
 // of `p`, wakes them as group termination does, and sleeps until the caller

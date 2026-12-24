@@ -18,6 +18,7 @@
 #include <thylacine/proc.h>      // PROC_VMA_MAX / PROC_SHARED_MAP_MAX_PAGES
 #include <thylacine/spinlock.h>
 #include <thylacine/types.h>
+#include <thylacine/vdso.h>        // the one shared page nobody pays for
 #include <thylacine/vma.h>       // L-3: the last-reference drain lives here now
 
 #include "../arch/arm64/mmu.h"   // proc_pgtable_create / proc_pgtable_destroy
@@ -325,6 +326,7 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
     struct Burrow *backing = src_vma->burrow;
     struct Burrow *minted  = NULL;      // a clone we own until the mapping ref lands
     u32            flags   = 0;
+    u32            whole   = 0;         // pages of a shared block the child holds too
 
     switch (backing->type) {
     case BURROW_TYPE_ANON_LAZY:
@@ -374,6 +376,12 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         // addrspace_clone refuses every REAL fork and succeeds only on the
         // synthetic spaces the unit tests build for themselves.
         if (vma_prot_max(src_vma) & VMA_PROT_WRITE) return false;
+        // The other such block is an executable segment no file page can back, which
+        // its space paid for (exec_segment_whole). The child holds it as well, after
+        // the parent has gone too: it pays the same, as for its COW pages below. The
+        // clock page is the kernel's.
+        if (backing != vdso_clock_burrow())
+            whole = (u32)burrow_backing_pages(backing->size);
         break;
     case BURROW_TYPE_ANON_SHARED:
         // Votes 117 + 119 (ARCH 28 I-44): shared, writable or not -- sharing
@@ -413,6 +421,13 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         return false;
     }
     *tail = nv;
+
+    if (whole) {
+        spin_lock(&dst->lock);
+        bool charged = addrspace_charge_pages(dst, whole, exempt);
+        spin_unlock(&dst->lock);
+        if (!charged) return false;     // the count goes with the space
+    }
 
     if (minted) {
         // The child maps these pages too, so it counts them too (the Linux RSS

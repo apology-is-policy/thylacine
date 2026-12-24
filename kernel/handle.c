@@ -887,6 +887,7 @@ static int handle_fd_drop(struct HandleTable *t, enum kobj_kind kind, void *obj,
     if (kind != KOBJ_SPOOR || !obj) return 0;
     struct Spoor *c = (struct Spoor *)obj;
     if (!spoor_fd_drop(c)) return 0;
+    spoor_union_left(c);
     struct Dev *d = c->dev;
     if (!d || !d->fd_close) return 0;
     if (d->lock_held && d->lock_held(c))
@@ -897,10 +898,13 @@ static int handle_fd_drop(struct HandleTable *t, enum kobj_kind kind, void *obj,
 // The held count (HandleTable.held_pages; I-32) and the rings that make it cheap:
 // a table may be long, and no close or dup may walk it. All under t->lock.
 
+// What naming obj costs: its Dev's answer, and the members that the open of a union
+// keeps for its listings (union_snap.pages). Both stay the same while a slot names it.
 static u32 obj_held_pages(enum kobj_kind kind, void *obj) {
     if (kind != KOBJ_SPOOR || !obj) return 0;
     struct Spoor *c = (struct Spoor *)obj;
-    return c->dev && c->dev->held_pages ? c->dev->held_pages(c) : 0;
+    u32 pages = c->dev && c->dev->held_pages ? c->dev->held_pages(c) : 0;
+    return pages + (c->union_snap ? c->union_snap->pages : 0);
 }
 
 // Slot h, just filled, joins `peer`'s ring; its own when peer is -1. It then pays for
@@ -1298,6 +1302,12 @@ void handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
     (void)reserved_slot_locked(t, h, "handle_install_reserved: slot not reserved");
     handle_fill_locked(t, h, kind, rights, obj, cloexec, /*nowait=*/false, -1);
     spin_unlock(&t->lock);
+}
+
+int handle_install_reserved_file(struct Proc *p, hidx_t h, rights_t rights,
+                                 struct Spoor *c, bool cloexec) {
+    struct handle_file f = { .c = c, .rights = rights, .h = h };
+    return handle_install_reserved_files(p, &f, 1, cloexec, /*paid=*/0);
 }
 
 int handle_install_reserved_files(struct Proc *p, const struct handle_file *f,

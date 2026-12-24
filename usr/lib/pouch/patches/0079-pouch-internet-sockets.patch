@@ -177,6 +177,20 @@ diff -ruN a/src/internal/_pouch_net.h b/src/internal/_pouch_net.h
 +hidden ssize_t __pouch_stream_recv(int fd, const struct iovec *iov, int cnt, int flags);
 +
 +#endif
+diff -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
+--- a/src/internal/_pouch_pair.h
++++ b/src/internal/_pouch_pair.h
+@@ -48,7 +48,9 @@
+ hidden ssize_t __pouch_pair_recv(int fd, const struct iovec *iov, int cnt, int flags,
+                                  int *cut);
+ 
+-/* write(2) after EMSGSIZE: all of it, a message at a time, if fd is a stream. */
++/* write(2) after EMSGSIZE: all of it, a message at a time, if fd is an end of a
++ * SOCK_STREAM pair. No other socket's message may be cut: a datagram that is too long
++ * (_pouch_net.h) is refused whole. */
+ hidden ssize_t __pouch_pair_write_long(int fd, const void *buf, size_t len);
+ 
+ #endif
 diff -ruN a/src/internal/_pouch_socket.h b/src/internal/_pouch_socket.h
 --- a/src/internal/_pouch_socket.h
 +++ b/src/internal/_pouch_socket.h
@@ -1072,6 +1086,18 @@ diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
 +	}
 +	return all ? __pouch_dgram_recv(fd, iov, cnt, flags, info) : -1;
 +}
+diff -ruN a/src/network/_pouch_pair.c b/src/network/_pouch_pair.c
+--- a/src/network/_pouch_pair.c
++++ b/src/network/_pouch_pair.c
+@@ -28,7 +28,7 @@
+ {
+ 	struct pouch_pair p;
+ 	size_t done = 0;
+-	if (__pouch_pair_of(fd, &p) < 0 || p.type != SOCK_STREAM) {
++	if (__pouch_pair_of(fd, &p) < 0 || p.accepted || p.type != SOCK_STREAM) {
+ 		errno = EMSGSIZE;
+ 		return -1;
+ 	}
 diff -ruN a/src/network/_pouch_socket.c b/src/network/_pouch_socket.c
 --- a/src/network/_pouch_socket.c
 +++ b/src/network/_pouch_socket.c
@@ -2485,7 +2511,7 @@ diff -ruN a/src/network/recvmmsg.c b/src/network/recvmmsg.c
 diff -ruN a/src/network/recvmsg.c b/src/network/recvmsg.c
 --- a/src/network/recvmsg.c
 +++ b/src/network/recvmsg.c
-@@ -1,23 +1,50 @@
+@@ -1,23 +1,51 @@
 -/* pouch -- recvmsg(2) on a socketpair(2) end. The other side has no name, and no control
 - * data comes with a message. A slot socket has no recvmsg yet. */
 +/* pouch -- recvmsg(2). Who sent a datagram (_pouch_net.h) goes to msg_name, and the address
@@ -2518,7 +2544,8 @@ diff -ruN a/src/network/recvmsg.c b/src/network/recvmsg.c
 +	ssize_t r = __pouch_conv_recv(fd, msg->msg_iov, msg->msg_iovlen, flags, &d);
 +	if (r < 0 && errno == ENOTSOCK) {
 +		d.known = 0;
-+		r = __pouch_pair_recv(fd, msg->msg_iov, msg->msg_iovlen, flags, &d.cut);
++		r = __pouch_pair_recv(fd, msg->msg_iov, msg->msg_iovlen, flags & ~POUCH_MSG_REST,
++		                      &d.cut);
  	}
 -	ssize_t r = __pouch_pair_recv(fd, msg->msg_iov, msg->msg_iovlen, flags, &cut);
  	if (r < 0) return -1;

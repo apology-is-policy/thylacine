@@ -261,7 +261,7 @@ struct loom_async_op {
     struct Burrow *pinned_buf;
     u64 user_data;
     u32 shots, shot_limit;
-    bool multishot, rearm, terminal;
+    bool multishot, rearm, terminal, closes_owed;
     struct loom_chain_op *chain;
     struct loom_async_op *next;
     u8 pad[150];
@@ -273,9 +273,22 @@ struct p9_reader_hook {
 };
 #define P9_PUMP_PROGRESS 1
 #define P9_TAG_LIMIT     64
+// While a close handed to a closer is not sent yet, a server's "no room" is no answer: the
+// submitter hears "again" instead. The double never says "again" itself.
+struct p9_attached { int unused; };
+struct dev9p_priv { struct p9_attached *attached_owner; };
+static struct dev9p_priv *dev9p_priv_of(struct Spoor *s) {
+    static struct dev9p_priv priv;
+    return s ? &priv : NULL;
+}
+static u64 p9_attached_closes_owed(struct p9_attached *a) {
+    (void)a;
+    return rnd() % 2;
+}
 static s32 loom_payload_result(struct loom_async_op *op, int status, struct p9_dispatch_result *dr) {
-    (void)op;
     (void)dr;
+    if (status == -T_E_NOSPC && op->closes_owed) die("no room was said while a close was owed");
+    if (status == -T_E_AGAIN && !op->closes_owed) die("again was said while no close was owed");
     return status;
 }
 static int p9_client_submit_async(struct p9_client *c, struct p9_rpc *r, p9_session_build_fn b, void *ctx);
@@ -327,7 +340,7 @@ static void complete(struct p9_rpc *r, int status) {
     count(&n_replies);
     progress();
 }
-static int some_status(void) { return rnd() % 8 ? 0 : -T_E_IO; }
+static int some_status(void) { return rnd() % 8 ? 0 : rnd() % 2 ? -T_E_IO : -T_E_NOSPC; }
 
 static int p9_client_submit_async(struct p9_client *c, struct p9_rpc *r, p9_session_build_fn b, void *ctx) {
     (void)b;

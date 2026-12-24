@@ -387,6 +387,10 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
 hidx_t handle_reserve(struct Proc *p, hidx_t from);
 void   handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
                                rights_t rights, void *obj, bool cloexec);
+// One file, fresh or not, into a reserved slot. 0, or -T_E_NOMEM with the slot still
+// reserved when p may not hold the file's memory (proc_held_limit): an open's own.
+int    handle_install_reserved_file(struct Proc *p, hidx_t h, rights_t rights,
+                                    struct Spoor *c, bool cloexec);
 struct handle_file {
     hidx_t        h;
     rights_t      rights;

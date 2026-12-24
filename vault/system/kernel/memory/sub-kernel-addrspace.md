@@ -94,7 +94,9 @@ ALLOCATION and tags the head page `PG_USER`, and `free_pages` -- the one place
 a page can leave -- returns the charge, whoever frees it. This file's counters
 keep the HOLDER reading under the space's cap: `addrspace_charge_pages` and
 `_uncharge_pages` are per-space only (the CAS loops and the clamp unchanged), a
-COW-shared page is charged to both sharers and a fork is bounded by the cap,
+COW-shared page is charged to both sharers and a fork is bounded by the cap
+(an executable segment, one eager block that parent and child map, as well: `clone_one_vma`
+charges the child for the whole block, but for the kernel's own clock page),
 which is the Linux memcg shape; and `addrspace_charge_table` /
 `addrspace_uncharge_table` are the same pair for a page table, with
 `pgtable_pages` beside `page_count` as telemetry, and `addrspace_charge_file`

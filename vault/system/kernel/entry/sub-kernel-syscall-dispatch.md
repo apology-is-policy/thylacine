@@ -1318,7 +1318,12 @@ in `viv_poll_translated` are call pages too. So is what `SYS_SPAWN_FULL_ARGV`,
 while they look the program up, which a file server of the caller's own can make last for
 ever. Until 2026-12-24 it came from the kernel heap and was counted on nobody, up to
 100 KiB a thread. The child's environment is built only after that lookup, and the
-argument block the child takes along is the user pool's, one a child.
+argument block the child takes along is the user pool's, one a child. `SYS_OFFER` and
+`SYS_CLAIM` keep the records of up to eight files on the stack and of more in call pages, since
+a copy from or to user memory can sleep on a page's server.
+
+`sys_execve_core` builds one image at a time for a Proc: it takes exec's turn
+([[sub-kernel-proc]]) between the lookup and the detached space.
 
 What happens when neither has room depends on the file. A file's step may be
 smaller, so it goes on with the 4 KiB of the frame. A message's
@@ -2118,7 +2123,10 @@ a span past `EXEC_USER_BURROW_TOP` (`-T_E_NOMEM`); the W-to-RW promotion
 `sys_mmap_fixed_anon_for_proc` return `burrow_map_fixed`'s `-T_E_*` (INVAL for
 the shape, ACCES for a CODE alias or a cut shared-in mapping, NOMEM for
 headroom or slab) where they answered a flat ENOMEM, and the anon arm's
-replaced Burrows are a chain, freed past the unlock.
+replaced Burrows are a chain, freed past the unlock. A writable file arm that
+fails after its copy gives back the copy's footprint, pages and pagemap nodes
+(`mmap_eager_unwind`; `demand_page.eager_copy_charge_pairing` asks it of a
+run with nodes and of one without).
 
 **The other window bounds.** `sys_burrow_attach_lazy_for_proc` and
 `sys_burrow_reserve_for_proc` admit any length up to the window: a lazy

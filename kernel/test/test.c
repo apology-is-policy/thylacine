@@ -32,6 +32,8 @@
 #include <thylacine/extinction.h>   // #109: terminal-park safety net
 #include <thylacine/sched.h>   // DEBUG (#857): sched_dump_runnable on any test failure
 #include <thylacine/spinlock.h>     // #109: preempt-mask across the terminal-park handshake
+#include <thylacine/spoor.h>
+#include <thylacine/territory.h>    // test_caught_root
 #include "../../mm/magazines.h"  // test_free_pages_settled
 #include "../../mm/phys.h"   // the pool park a failing test leaves behind
 #include <thylacine/memaccount.h>   // the ledger reddens a test that breaks its pairing
@@ -857,6 +859,14 @@ void test_proc_free_drained(struct Proc *p) {
     if (!p || !test_proc_threads_freed(p)) return;
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
+}
+
+bool test_caught_root(struct Proc *p) {
+    p->territory = territory_alloc();
+    struct Spoor *root = territory_root_ref(current_thread()->proc->territory);
+    const bool ok = p->territory && root && territory_chroot(p->territory, root) == 0;
+    if (root) spoor_clunk(root);
+    return ok;
 }
 
 void test_caught_proc_free(struct Proc *p, const struct test_caught_leg *leg) {
@@ -1751,6 +1761,8 @@ struct test_case g_tests[] = {
     { "exec.setup_smoke",              test_exec_setup_smoke,              false, NULL },
     { "exec.setup_says_nomem_on_a_refused_vma", test_exec_setup_says_nomem_on_a_refused_vma, false, NULL },
     { "exec.interp_argv_shape",        test_exec_interp_argv_shape,        false, NULL },
+    { "exec.a_loads_memory_is_counted", test_exec_a_loads_memory_is_counted, false, NULL },
+    { "exec.a_segment_taken_whole_is_charged", test_exec_a_segment_taken_whole_is_charged, false, NULL },
     { "exec.from_spoor_rodata_dispatch", test_exec_from_spoor_rodata_dispatch, false, NULL },
     // #149: a non-page-aligned PT_LOAD vaddr. One test per obligation, so no
     // single fix satisfies all four: the eager arm's bytes + zero slack, the
@@ -4534,6 +4546,7 @@ struct test_case g_tests[] = {
     { "spawn_env.child_gets_block",            test_spawn_env_child_gets_block,            false, NULL },
     { "spawn_env.refusals",                    test_spawn_env_refusals,                    false, NULL },
     { "spawn_env.copies_are_counted_on_the_proc", test_spawn_env_copies_are_counted_on_the_proc, false, NULL },
+    { "spawn_env.one_image_at_a_time", test_spawn_env_one_image_at_a_time, false, NULL },
     { "spawn_env.account_tail",                test_spawn_env_account_tail,                false, NULL },
     { "spawn_root.a_directory",                test_spawn_root_a_directory,                false, NULL },
     { "spawn_root.none",                       test_spawn_root_none,                       false, NULL },
@@ -4852,6 +4865,8 @@ struct test_case g_tests[] = {
     { "stalk.create_refuses_on_a_failed_walk", test_stalk_create_refuses_on_a_failed_walk, false, NULL },
     { "stalk.union_walk_failure",      test_stalk_union_walk_failure,      false, NULL },
     { "stalk.union_shortage_is_no_hole", test_stalk_union_shortage_is_no_hole, false, NULL },
+    { "stalk.a_walks_memory_is_counted", test_stalk_a_walks_memory_is_counted, false, NULL },
+    { "stalk.an_open_union_is_counted", test_stalk_an_open_union_is_counted, false, NULL },
     { "stalk.no_memory_is_no_miss",    test_stalk_no_memory_is_no_miss,    false, NULL },
     { "stalk.guest_poll_at_the_share", test_stalk_guest_poll_at_the_share, false, NULL },
     { "stalk.union_dissolved_at_the_share", test_stalk_union_dissolved_at_the_share, false, NULL },

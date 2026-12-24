@@ -1294,6 +1294,12 @@ fn a_datagram_goes_and_comes() {
     connect(b, to.0, to.1).unwrap();
     assert_eq!(send(b, b"two", 0), Ok(3));
     assert_eq!(recv(a, 9, WAITALL), Ok(b"two".to_vec()));
+    // write(2) has the same bound, and what is too long is refused whole.
+    let long = pattern(32513);
+    assert_eq!(c!(ty_write(b, long.as_ptr(), 32512)), Ok(32512));
+    assert_eq!(c!(ty_write(b, long.as_ptr(), 32513)), Err(EMSGSIZE));
+    assert!(recv(a, 40000, 0).unwrap() == pattern(32512));
+    assert_eq!(recv(a, 9, DONTWAIT), Err(EAGAIN));
     close(a);
     assert_eq!(send(b, b"nobody", 0), Ok(6));
     p.turns(3);
@@ -1670,6 +1676,17 @@ fn an_end_of_a_pair_is_told_from_a_conversation() {
             put(b"llo");
             assert_eq!(recv(s, 5, WAITALL), Ok(b"hello".to_vec()));
         }
+        put(b"one");
+        put(b"three");
+        let mut b2 = [[0u8; 9]; 2];
+        let mut v = b2.each_mut().map(|m| iov(m));
+        let mut many = v.each_mut().map(|i| Many {
+            msg: msg(std::slice::from_mut(i)),
+            len: 99,
+        });
+        let r = c!(ty_recvmmsg(s, many.as_mut_ptr(), 2, 0, std::ptr::null_mut()));
+        assert_eq!((r, many.map(|m| m.len)), (Ok(2), [3, 5]));
+        assert_eq!((&b2[0][..3], &b2[1][..5]), (&b"one"[..], &b"three"[..]));
         assert_eq!(recv(s, 9, PEEK), Err(EOPNOTSUPP));
         let empty = recv(s, 9, DONTWAIT);
         assert_eq!(empty, Err(if accepted { EOPNOTSUPP } else { EAGAIN }));

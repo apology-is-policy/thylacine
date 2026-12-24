@@ -4371,8 +4371,8 @@ fn lo_establish_pair(lo: &mut Net, device: &mut Loopback) -> Option<(u32, u32, u
 /// The readiness legs over an established loopback connection (server `m`, client
 /// `cn`). Established yields POLLOUT set and POLLIN clear; after the peer sends,
 /// POLLIN sets; after the peer closes and the FIN drains, POLLIN stays set (EOF
-/// reads as readable); after the server's own close it is writable and the write is EPIPE,
-/// with POLLHUP once both have closed. Returns "ok" or the failing stage (so a FAIL
+/// reads as readable); from the server's own close on, both directions are shut: POLLHUP, and
+/// writable, and the write is EPIPE, before the client has confirmed it and after. Returns "ok" or the failing stage (so a FAIL
 /// boot line pinpoints where readiness broke).
 fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static str {
     let put = |lo: &mut Net, n, data: &[u8]| lo.data_put(n, data, p9::DataAsk::default(), false);
@@ -4404,17 +4404,21 @@ fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static 
     }) {
         return "leg3-eof-readable";
     }
-    // (4) The server closes too. From its FIN on a poller that asks about writing is told that
-    //     it may, and the write says EPIPE: POLLHUP alone sets no bit of a select, and a count
-    //     of 0 is a full window's, which a writer waits out.
+    if hung_up(lo) {
+        return "leg3-half-closed";
+    }
+    // (4) The server closes too. From its FIN on nothing moves either way, which is POLLHUP
+    //     (Linux's rule), and a poller that asks about writing is told that it may, and the
+    //     write says EPIPE: POLLHUP alone sets no bit of a select, and a count of 0 is a full
+    //     window's, which a writer waits out.
     lo.ctl_hangup(m);
-    if hung_up(lo) || lo.check_ready(m, POLLOUT) != POLLOUT {
+    if lo.tcp_state(m) == "Closed" || lo.check_ready(m, POLLOUT) != POLLOUT | POLLHUP {
         return "leg4-closing-writable";
     }
     if !matches!(put(lo, m, b"x"), Put::Fail(p9::E_PIPE)) {
         return "leg4-closing-write";
     }
-    if !lo_drive(lo, device, |lo| hung_up(lo)) {
+    if !lo_drive(lo, device, |lo| lo.tcp_state(m) == "Closed") {
         return "leg4-closed";
     }
     if lo.check_ready(m, POLLOUT) != POLLOUT | POLLHUP {

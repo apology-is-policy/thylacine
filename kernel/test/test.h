@@ -341,6 +341,8 @@ struct test_caught_leg {
     long rc;         // what the call returned
 };
 struct Proc *test_caught_proc(bool linux_pheno);
+// A territory for it, with the caller's root. proc_free drops both.
+bool test_caught_root(struct Proc *p);
 // Pages of `p` for a call that names its caller's memory, 0 without room. A thread
 // of `p` makes the call: uaccess moves bytes with the caller's rights, for which
 // kernel memory faults, and a fault at a kernel address ends the kernel. _in has
