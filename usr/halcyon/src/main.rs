@@ -736,8 +736,8 @@ impl Placeholder {
                 return None;
             }
         };
-        let cmd = format!("create {} {}", PLACEHOLDER_W, PLACEHOLDER_H);
-        let rc = unsafe { t_write(ctl, cmd.as_ptr(), cmd.len()) };
+        let mut cmd = format!("create {} {}", PLACEHOLDER_W, PLACEHOLDER_H);
+        let rc = tapestry::send_funded(ctl, PLACEHOLDER_W, PLACEHOLDER_H, &mut cmd);
         if rc < 0 {
             eprintln!("halcyon: placeholder create refused ({})", rc);
             unsafe { t_close(ctl) };

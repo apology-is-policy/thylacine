@@ -389,9 +389,10 @@ fn errno_to_taperror(rc: i64) -> TapError {
 /// are set aside on this program's account, the line names the voucher, and what the compositor did
 /// not take comes back with the answer. Returns the write's result, or the errno of a reservation
 /// that was refused, past a limit or for want of memory: then nothing is sent, because the
-/// compositor would pay for what this program may not have.
+/// compositor would pay for what this program may not have. Public for a program that speaks the ctl
+/// itself; `Surface` pays for its own.
 #[cfg(feature = "guest")]
-fn send_funded(ctl: i64, w: u32, h: u32, line: &mut alloc::string::String) -> i64 {
+pub fn send_funded(ctl: i64, w: u32, h: u32, line: &mut alloc::string::String) -> i64 {
     let mut id = 0u64;
     let rc = t_voucher_create(ACCOUNT_SELF, 0, ctl as i32, libhalcyon::fund::weave_bytes(w, h), &mut id);
     match rc {

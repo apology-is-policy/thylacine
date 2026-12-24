@@ -1065,8 +1065,8 @@ once its archives are built again: until then its lines come without the word.
 
 ### Owed
 
-What a line without a voucher may get. `halcyon layout restore` still sends one, for a placeholder that
-lives for a moment, and the test programs send some. Two forms, neither decided: tapestryd refuses
+What a line without a voucher may get. No program of the system sends one where a voucher can be had,
+once Mesa's archives are built again; the test programs send some. Two forms, neither decided: tapestryd refuses
 such a line, which is plain, and lets a session whose programs fill their connection with 64
 vouchers stop its own windows; or a connection has a small allowance of pixels nobody paid for,
 which serves those lines and needs a number.

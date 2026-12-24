@@ -210,6 +210,9 @@ A refused reservation is returned and nothing is sent. Only `EBADF` (no /srv con
 session), `ENOSPC` (the connection carries its 64, or the program its eight) and `EAGAIN` (no random numbers yet) send the line without
 the word, and the compositor pays as it did for everybody before. TAPESTRY.md 18.3a has the contract, [[sub-kernel-voucher]] the kernel's side.
 
+It is public for a program that speaks the ctl itself: `halcyon layout restore` makes its placeholder
+with it. No program of the system sends an unpaid line where a voucher can be had; the test programs do.
+
 A resume is paid for at the size last acknowledged. If the pane has another by then the answer is
 `Busy`, which `handle_storage` always could say, and another offer comes behind the new size.
 
