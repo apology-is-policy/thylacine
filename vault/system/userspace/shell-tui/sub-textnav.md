@@ -45,7 +45,9 @@ A character that takes no place of its own, a combining accent, is drawn over th
 one before it. The two are one group of the first one's class, so an accent never
 ends a word. `group_start` and `group_end` give the columns a caret and a selection
 must stop at. Which characters those are is [[sub-lib-vt]]'s table, the one that
-decides what gets a cell. Nora's word motions follow this; its `h` and `l` still
+decides what gets a cell. `joins` answers it for one character, for a caller that
+walks its own cells: the transcript begins an object's run at the first column with a
+character of its own. Nora's word motions follow this; its `h` and `l` still
 step over an accent as a character of its own.
 
 `REST` (NUL) is what a `Lines` says of a column that has no character, as the second
