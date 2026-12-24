@@ -1458,13 +1458,16 @@ void test_larder_a_write_finds_its_pages(void) {
 
 // A full table where everything was just used: one more entry looks at so many and takes the
 // oldest, in each of the three. Looking for one that nobody used would go round all of it and
-// leave no mark of use standing.
-static void eb_put(u32 k) {
+// leave no mark of use standing. The next takes the oldest of those not looked at yet, and none
+// of those the first one spared. `small` is the key in the two smaller tables, 0 for none.
+static void eb_put(u32 k, u32 small) {
     struct t_stat st = mk_stat(0644);
-    char name[2] = { (char)('0' + k % 64u), (char)('0' + k / 64u) };
+    char name[2] = { (char)('0' + small % 64u), (char)('0' + small / 64u) };
     u64  seq = larder_gen_snapshot(&g_larder);
-    if (k <= LARDER_ATTR_ENTRIES)   larder_attr_install(&g_larder, seq, 100 + k, 1, &st, NULL);
-    if (k <= LARDER_DENTRY_ENTRIES) larder_dentry_install(&g_larder, seq, 1, name, 2, 100 + k, false);
+    if (k == 0 || small) {
+        larder_attr_install(&g_larder, seq, 100 + small, 1, &st, NULL);
+        larder_dentry_install(&g_larder, seq, 1, name, 2, 100 + small, false);
+    }
     put_page_in(&g_larder, k);
 }
 static u32 eb_there(u32 k) {
@@ -1479,15 +1482,19 @@ void test_larder_an_eviction_is_bounded(void) {
                    LARDER_DENTRY_ENTRIES == LARDER_ATTR_ENTRIES, "two letters name every key");
     larder_reset();
     fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
-    for (u32 k = 0; k <= LARDER_PAGE_ENTRIES; k++) eb_put(k);
+    for (u32 k = 0; k <= LARDER_PAGE_ENTRIES; k++) eb_put(k, k <= LARDER_ATTR_ENTRIES ? k : 0);
     u64 gone[3] = { g_larder.attr_evictions, g_larder.dentry_evictions, g_larder.page_evictions };
     const u32 last = LARDER_CHANCES - 1u;
     bool looked = !g_larder.attr[last].ref && !g_larder.dentry[last].ref && !g_larder.page[last].ref;
     bool unseen = g_larder.attr[last + 1u].ref && g_larder.dentry[last + 1u].ref && g_larder.page[last + 1u].ref;
     u32 oldest = eb_there(0), others = eb_there(1) & eb_there(last) & eb_there(last + 1u);
+    eb_put(LARDER_PAGE_ENTRIES + 1u, LARDER_ATTR_ENTRIES + 1u);
+    u32 next = eb_there(last + 1u), spared = eb_there(1) & eb_there(2) & eb_there(last);
     larder_reset();
     TEST_ASSERT(gone[0] == 1 && gone[1] == 1 && gone[2] == 1, "control: one more than fits, in each");
     TEST_ASSERT(looked && unseen, "the hand looked at so many, and at no more");
     TEST_EXPECT_EQ(oldest, 0u, "the oldest went");
     TEST_EXPECT_EQ(others, 7u, "and nothing else did");
+    TEST_EXPECT_EQ(next, 0u, "then the oldest past those it had looked at");
+    TEST_EXPECT_EQ(spared, 7u, "and none that it had spared");
 }

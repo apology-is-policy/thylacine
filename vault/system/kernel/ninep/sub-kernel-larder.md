@@ -173,7 +173,8 @@ NOTHING), a chained hash (pow2 buckets ≈ 2×cap, intrusive `hnext`), a
 free-cursor for the fill phase, and CLOCK second-chance eviction once
 full (`ref` set on serve/install; the hand clears-and-advances, at most
 `LARDER_CHANCES` times in one hold, then takes the first it passed over, the
-oldest). The install slot chooser is
+oldest, and goes on from where it stopped looking: left at its victim it would take the entries
+it has just spared, one for each fill). The install slot chooser is
 overwrite-existing (revalidate-by-overwrite, key/bucket kept) > the oldest slot of
 a full chain > free cursor > CLOCK victim (unlinked from its OLD key's bucket before the
 re-key, all under one lock hold — no serve can observe a
@@ -192,9 +193,11 @@ when it is not** (`page_link_locked`, `page_unlink_locked`).
 Every walk through the mount waits for that lock, and so does the pool's reclaim, which may
 come from any process. So no cost may follow from what a server, a program or a file's size
 puts into the tables. A key's hash chain holds at most `LARDER_CHAIN_MAX` (16) slots: a key
-whose chain is full takes its oldest slot. At half load honest keys do not get there, and who
-picks `qid.path`s or names that collide drives out their own entries (before, 4,096 of them in
-one chain made a 16-part walk hold the lock for milliseconds). A write drops its pages by key,
+whose chain is full takes its oldest slot. At half load honest keys do not get there. Who
+picks `qid.path`s or names that collide drives out what that one chain holds: their own
+entries, and in a session that several users share perhaps another's, which then costs that
+one a request for each sixteen of theirs (before, 4,096 of them in one chain made a 16-part
+walk hold the lock for milliseconds). A write drops its pages by key,
 up to `LARDER_RANGE_FINDS`, and does not walk the file's chain. The hand's step is bounded as
 above. What is left: dropping a whole file unlinks each of its cached pages in one hold, up to
 32,768.

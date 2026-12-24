@@ -248,8 +248,8 @@ _Static_assert(sizeof(struct larder_page_ent) == 64, "the page table is one 2 Mi
 //   a used one: a fill the first of them, a reclaim those that follow.
 #define LARDER_CHANCES       1024u
 // - No hash chain of a key grows longer: a key whose chain is full takes its oldest slot. At
-//   half load honest keys do not meet (16 to a bucket: less than one in 10^18), and who picks
-//   keys that collide drives out their own.
+//   half load honest keys do not meet (16 to a bucket: less than one in 10^18). Who picks keys
+//   that collide drives out what that one chain holds, for a fetch of its own each.
 #define LARDER_CHAIN_MAX     16u
 // - A write's pages are looked up one by one, up to this many (a write is one message, 33
 //   pages at most). Only a wider range walks the file's chain, as a whole file's does.

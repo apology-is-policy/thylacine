@@ -191,15 +191,16 @@ static struct larder_attr_ent *attr_find_locked(struct larder *l, u64 qid_path) 
 
 // CLOCK over a full table: a slot used since the hand last came by gets a second chance. One
 // hold of the lock gives at most LARDER_CHANCES of them, then takes the first it passed over,
-// the oldest there; those behind it have spent theirs.
+// the oldest there. The hand goes on from where it stopped looking: left at the victim, it
+// would take the ones it has just spared one by one, however often they are used.
 static s32 attr_clock_evict_locked(struct larder *l) {
     u32 first = l->attr_hand, h = first;
     for (u32 looks = 0; looks < LARDER_CHANCES; looks++, h = (h + 1u) % l->attr_cap) {
         struct larder_attr_ent *e = &l->attr[h];
-        if (!attr_live(l, e) || !e->ref) { first = h; break; }
+        if (!attr_live(l, e) || !e->ref) { first = h; h = (h + 1u) % l->attr_cap; break; }
         e->ref = false;
     }
-    l->attr_hand = (first + 1u) % l->attr_cap;
+    l->attr_hand = h;
     return (s32)first;
 }
 
@@ -480,10 +481,10 @@ static s32 dentry_clock_evict_locked(struct larder *l) {
     u32 first = l->dentry_hand, h = first;
     for (u32 looks = 0; looks < LARDER_CHANCES; looks++, h = (h + 1u) % l->dentry_cap) {
         struct larder_dentry_ent *e = &l->dentry[h];
-        if (!dentry_live(l, e) || !e->ref) { first = h; break; }
+        if (!dentry_live(l, e) || !e->ref) { first = h; h = (h + 1u) % l->dentry_cap; break; }
         e->ref = false;
     }
-    l->dentry_hand = (first + 1u) % l->dentry_cap;
+    l->dentry_hand = h;
     return (s32)first;
 }
 
@@ -805,13 +806,13 @@ static struct larder_page_ent *page_find_locked(struct larder *l, u64 qid_path,
 // the first not read since the hand last came by, or empty, else as attr_clock_evict_locked.
 // l->lock held, the ring not empty.
 static s32 page_clock_evict_locked(struct larder *l) {
-    s32 first = l->page[l->page_hand].bnext, si = first;
-    for (u32 looks = 0; looks < LARDER_CHANCES; looks++, si = l->page[si].bnext) {
+    s32 first = l->page[l->page_hand].bnext;
+    for (u32 looks = 0; looks < LARDER_CHANCES; looks++) {
+        s32 si = l->page_hand = l->page[l->page_hand].bnext;
         struct larder_page_ent *e = &l->page[si];
         if (!page_live(l, e) || !e->ref) { first = si; break; }
         e->ref = false;
     }
-    l->page_hand = first;
     return first;
 }
 
