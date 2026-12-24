@@ -523,7 +523,6 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
     // PHASE 1 -- decide every refusal, mutate nothing. One scan from the head,
     // then successors: the list is sorted (B-1a audit F2).
     struct Vma *first = vma_next_overlap_in(as, vaddr, end);
-    if (!first)                                         return 0;   // nothing mapped
     struct Vma *last = first;
     u32 whole_n = 0;
     for (struct Vma *v = first; v && v->vaddr_start < end; v = v->next) {
@@ -548,13 +547,16 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
     // inserts that follow cannot fail once the headroom -- for the piece AND
     // for whatever the caller inserts next -- clears against the count AFTER
     // the removals.
-    bool middle = (first == last) &&
+    bool middle = first && first == last &&
                   first->vaddr_start < vaddr && first->vaddr_end > end;
-    if (!exempt) {
-        u32 cnt   = __atomic_load_n(&as->vma_count, __ATOMIC_RELAXED);
-        u32 after = cnt - whole_n + (middle ? 1u : 0u) + extra_vmas;
-        if (after > PROC_VMA_MAX)                       return -(int)T_E_NOMEM;
+    u32 adding = (middle ? 1u : 0u) + extra_vmas;
+    if (!exempt && adding) {
+        u32 cnt = __atomic_load_n(&as->vma_count, __ATOMIC_RELAXED);
+        if (cnt - whole_n + adding > PROC_VMA_MAX)      return -(int)T_E_NOMEM;
     }
+    // Asked after the headroom: a caller with a mapping of its own to insert needs a slot for
+    // it in free space most of all, where nothing goes to make room.
+    if (!first)                                         return 0;
     struct Vma *piece = NULL;
     if (middle) {
         piece = vma_alloc_piece(first, end, first->vaddr_end);

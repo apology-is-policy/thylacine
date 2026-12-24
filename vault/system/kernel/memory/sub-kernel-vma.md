@@ -185,11 +185,13 @@ touches: a Burrow with a bad magic or a `BURROW_TYPE_CODE` alias anywhere in the
 range refuses the whole call (`-T_E_ACCES` -- the I-42 pair is one charge and
 two aliases, this path has no concept of the pair, and the JIT syscalls own
 that lifetime), and so does a `SHARED_IN` mapping the range would CUT (its
-exact span is what the sharer's teardown matches; a whole one is fine). No
-mapping at all answers 0. Only a range strictly inside ONE mapping adds a
-mapping (its tail), so the I-32 headroom is `vma_count - whole_n + (middle ? 1
-: 0) + extra_vmas > PROC_VMA_MAX` -> `-T_E_NOMEM`, computed against the count
-AFTER the removals the range will make (exempt address spaces skip it). The
+exact span is what the sharer's teardown matches; a whole one is fine). What
+the call adds is one mapping for a range strictly inside ONE mapping (its tail)
+and the caller's `extra_vmas`; when that is not zero, the I-32 headroom is
+`vma_count - whole_n + adding > PROC_VMA_MAX` -> `-T_E_NOMEM`, computed against
+the count AFTER the removals the range will make (exempt address spaces skip
+it). Only then does a range that meets no mapping answer 0: free space is where
+nothing goes to make room for what the caller inserts next. The
 tail piece is allocated here (`-T_E_NOMEM` on a slab shortfall), carrying its
 parent's `prot`, its `flags` WHOLE -- the ceiling and the COW routing bit,
 since the per-page share counts are per page and a cut is sound for a forked
@@ -856,6 +858,18 @@ refused with the range's PTEs already gone (the documented re-fault cost).
 no-op short-circuit and before the uninstall; `vma_reprotect_range_in` keeps
 its own check under the same lock hold. The only refusal that can follow the
 uninstall is a slab shortfall for a piece.
+
+**A fixed mapping into free space did not ask for its slot (S29-462, P0,
+2026-12-24).** The answer for a range that meets no mapping came before the
+headroom check, the only reader of `extra_vmas`. `vma_replace_range_in` took
+the 0 as a slot reserved, its insert was refused at `PROC_VMA_MAX`, and the
+insert that cannot fail is an extinction: any program could stop the machine
+with single pages at two prots in turn and one MAP_FIXED. The check now comes
+first, and is asked only of a call that adds something, so a removal is never
+refused for a count that is already at or past the cap.
+`detach.range_refusals_change_nothing` has both ways to meet it (a range all
+free, and one that begins free and ends in a mapping's head) beside the last
+free slot, a replacement at the cap and a removal of nothing.
 
 ## The round-2 close: the range clear per mapping (2026-09-23; B-1a' audit F8)
 
