@@ -808,19 +808,20 @@ struct tevent {              /* little-endian, 24 bytes, version-pinned wire */
   receives every PTR_MOVE, SCROLL and further press until the last of its
   buttons is up, wherever the pointer is; a place outside it counts as the
   nearest one on it. So a drag goes on past the edge it leaves by, and what it
-  passes over is not told. A placed menu and a divider drag come first; a
-  surface that is hidden holds nothing until it shows again; the compositor's
-  strips (headers, rails) never hold. PTR_BTN carries no place, so a PTR_MOVE
+  passes over is not told. A placed menu and a divider drag come first; the
+  hold ends when the surface leaves the screen; the compositor's strips
+  (headers, rails) never hold. PTR_BTN carries no place, so a PTR_MOVE
   goes before every press: a surface that came under a resting pointer was
-  told nothing until then. A surface's full queue does not part the two: of the
-  PTR_MOVEs only one that a newer one follows, with no button or wheel step
-  between them, is dropped to make room.
+  told nothing until then. A surface's full queue does not part the two: a
+  PTR_MOVE goes to make room only when a newer one follows it with no button
+  between them, and one that a wheel step acts at goes last.
 - **A release that nobody made says so.** A button's release goes where its
   press went. When its own was lost (SYN_DROPPED, a trusted-path episode, or a
-  second press of a button that is down), or when the surface is not on the
-  screen any more, PTR_LEAVE goes before it: the press is over, and it was no
-  click and no end of a drag. A second press then goes to what is under the
-  pointer now. Chrome surfaces hear PTR_LEAVE as well when the pointer leaves
+  second press of a button that is down), or when the surface leaves the
+  screen with the button down, one is made, and PTR_LEAVE goes before it: the
+  press is over, and it was no click and no end of a drag. A second press then
+  goes to what is under the pointer now; a release that comes after a made one
+  goes nowhere. Chrome surfaces hear PTR_LEAVE as well when the pointer leaves
   them; hosted ones hear it for this alone.
 - **PTR_REL is the mouse-look stream** (the relative-mouse arc): every
   pointer motion reaches the FOCUSED surface as signed display-pixel deltas
@@ -1519,7 +1520,7 @@ the `snare:segv` contract.
 
 **R2-F4 [P2] — the never-drop set + bounded buffer had no overflow disposition
 (a stalled client → compositor DoS).** Bound: the droppable class is exactly
-{FRAME, PTR_MOVE, PTR_REL}, less the PTR_MOVE that a PTR_BTN or SCROLL acts at;
+{FRAME, PTR_MOVE, PTR_REL}, less the PTR_MOVE that a PTR_BTN acts at;
 keys/PTR_BTN/SCROLL/CONFIGURE/CLOSE/FOCUS are non-droppable and a stalled client fills the bounded buffer with them. Resolution: (a)
 **present and event ride SEPARATE rings** (resolving the §18.11-F5 A/B — event
 back-pressure then never touches the present recycle gate); (b) when the

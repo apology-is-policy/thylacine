@@ -1717,10 +1717,12 @@ Relative pointer motion coalesces by **summation**, not replacement,
 because replacing deltas loses motion. `CONFIGURE` coalesces wholesale —
 only the latest serial matters. On overflow with a non-droppable event
 pending, `pointer::room` says which entry goes: a MOVE that a newer one
-follows before any button or wheel step, else the oldest FRAME or REL. A
-MOVE that something acts at stays, and so does the newest one: a press was
-delivered without its place when its own MOVE was the oldest entry (S29-437).
-A droppable event that finds no room is itself dropped. If nothing may go
+follows before any button or wheel step, else the oldest FRAME or REL, else
+the oldest MOVE that only the wheel acts at. A MOVE that a button acts at
+stays, and so does the newest one: a press was delivered without its place
+when its own MOVE was the oldest entry (S29-437). Holding the wheel's MOVEs
+back too would let motion halve the wheel steps a slow client survives
+(S29-450). A droppable event that finds no room is itself dropped. If nothing may go
 for a control event the client is dead or stalled and the surface **wedges**
 (force-retire and close). It never blocks and never drops a control
 event for a live client.
@@ -4539,8 +4541,9 @@ left its pane was told nothing, and the pane it entered was told of motion it ha
 part in. There is no state of its own: `btn_owner` already says where each button's
 press went, so whatever ends that record (the release, a retired slot, the
 SYN_DROPPED sweep, an episode's end) ends the hold with it. `Layout::content_of`
-says where the holder shows; a hidden one holds nothing until it shows again, so
-switching tabs under a held button leaves the pointer live. The chrome strips never
+says where the holder shows; a hidden one holds nothing, so switching tabs under a held
+button leaves the pointer live, and `holds_sync`, asked at each frame tick, ends its
+press. The chrome strips never
 hold: a header's hover and its `x` are judged on places inside it, and a clamped place
 would light the `x` for a pointer far away. A track under a held pointer does not light
 (`hover_update`), and is looked at again when the button is up.
@@ -4561,7 +4564,9 @@ menu's and a header's too.
 `btn_owner` ends). The holder hears `TEV_PTR_LEAVE` and then the release, when the
 release is made up (`buttons_dropped`: SYN_DROPPED, a trusted episode's end) or when its
 surface has no place on the screen (`surface_target`), as after a change of workspace
-under a held button. halcyond ends the press on the LEAVE, so the release opens no menu
+under a held button. That is not left until the button comes up: a drag held at the
+edge of a tile went on there unseen (S29-453), so `holds_sync` makes the release and
+marks the button swallowed, and its own release goes nowhere. halcyond ends the press on the LEAVE, so the release opens no menu
 and selects nothing. The LEAVE used to go to chrome alone; every other client in the
 tree (aurora, gallery, the SDL port) passes over a kind it does not know. A press of a
 button that is on record as down means its release was lost: the old holder is let go of

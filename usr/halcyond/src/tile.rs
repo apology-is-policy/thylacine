@@ -5279,6 +5279,31 @@ mod tests {
         !t.modal_key(key.0, key.1, key.2, key.3) && crate::input::map_key(key.0, key.1, key.2, key.3).is_some()
     }
 
+    /// Objects that stand side by side, whose text begins with what belongs to
+    /// the character before: the cell a wide glyph left over, an accent.
+    #[test]
+    fn every_object_on_a_row_is_reached_whatever_it_begins_with() {
+        use crate::inspect::Motion;
+        let o = |r: &str, s: &str| alloc::format!("\x1b]1936;v1;obj;type=path;ref={r}\x1b\\{s}\x1b]1936;v1;/obj\x1b\\");
+        for (cols, first, second) in [(4, "abc", "\u{65e5}\u{672c}"), (40, "abc", "\u{65e5}\u{672c}"), (4, "ab", "cde")] {
+            let row = [o("/a", first), o("/b", second), alloc::string::String::from(" "), o("/c", "cc")].concat();
+            let text = alloc::format!("\x1b]1936;v1;zone;k=output\x1b\\{row}\r\n\x1b]1936;v1;/zone\x1b\\$");
+            let (mut t, ..) = seam_tile(cols, 6, text.as_bytes());
+            t.inspect();
+            let i = t.insp.as_mut().unwrap();
+            i.go_row(&t.scrollback, 1);
+            for (m, want) in [(Motion::NextObject, ["/a", "/b", "/c"]), (Motion::PrevObject, ["/c", "/b", "/a"])] {
+                for (k, name) in want.iter().enumerate() {
+                    if k > 0 {
+                        i.go(&t.scrollback, m, 1);
+                    }
+                    assert_eq!(i.object(&t.scrollback).map(|o| o.3), Some(*name), "{cols} columns, {m:?}");
+                    assert!(i.on_objects_start(&t.scrollback));
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_held_key_that_ends_an_inspection_reaches_no_program() {
         let sheet = &inst_sheet();

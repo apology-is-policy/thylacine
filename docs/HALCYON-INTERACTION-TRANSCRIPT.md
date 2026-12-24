@@ -187,10 +187,11 @@ As built (`usr/halcyond/src/mouse.rs`, `Tile::{pointer, press, drag, release}`):
 - Entering or leaving NOR by a key, a resize or another theme ends the press. So does a
   surface of another size, though the grid stays as it was, and the compositor's word
   that the pointer left (TEV_PTR_LEAVE): it stands before every release that nobody made
-  on the tile, after which the release does nothing.
-- A press waits while a program holds its frame (a synchronized update), as a key that
-  begins an inspection does, and so does what follows it on that tile. The view it
-  freezes is a whole one.
+  on the tile, after which the release does nothing, and comes as soon as the tile leaves
+  the screen, so a drag held at its edge does not go on there unseen.
+- A press waits while a program holds its frame (a synchronized update), as a key or the
+  `inspect` action that begins an inspection does, and so does what follows it on that
+  tile. The view it freezes is a whole one.
 - No program is told of the mouse yet: the terminal knows no mouse reports. In a
   full-screen program's screen a drag does nothing.
 

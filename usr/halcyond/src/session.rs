@@ -320,6 +320,9 @@ struct SessionTile {
     /// An event that waits for the program's frame to be shown whole, as do
     /// the ones after it (`too_early`).
     behind: Option<tapestry::Event>,
+    /// The `inspect` action came while the program held its frame. It is
+    /// carried out, and the tile's events go on, when that is shown.
+    asked: bool,
     /// What the bar is to say of the tile, inspected or not.
     note: Option<Note>,
     /// The view's offset from the content bottom (pixels); the caret of an
@@ -498,6 +501,7 @@ impl SessionTile {
             program: program_name(argv.first().map(|s| s.as_str()).unwrap_or("")),
             trail_painted: String::new(),
             behind: None,
+            asked: false,
             note: None,
             scroll_up: 0,
             exit: None,
@@ -660,16 +664,16 @@ impl SessionTile {
             #[cfg(feature = "test-mode")]
             Act::Move(Motion::NextObject | Motion::PrevObject, _) => {
                 if let Some(i) = self.tile.insp.as_ref() {
-                    let (from, to) = i.caret_cols(&self.tile.scrollback);
-                    match i.object(&self.tile.scrollback) {
-                        Some((first, _, ty, refv)) if (from..to).contains(&first) => say!(
+                    let begins = i.on_objects_start(&self.tile.scrollback);
+                    match i.object(&self.tile.scrollback).filter(|_| begins) {
+                        Some((_, _, ty, refv)) => say!(
                             "halcyond: session tile leaf={} object -> row {} {} {}",
                             self.leaf,
                             i.caret().0,
                             ty,
                             refv
                         ),
-                        _ => say!(
+                        None => say!(
                             "halcyond: session tile leaf={} no object that way from row {}",
                             self.leaf,
                             i.caret().0
@@ -701,7 +705,22 @@ impl SessionTile {
             TEV_KEY => self.tile.begins(e.code, e.rune, e.mods, e.value),
             _ => false,
         };
-        about && self.exit.is_none() && self.drawable() && self.tile.waits()
+        about && self.unsettled()
+    }
+
+    /// Whether the tile holds part of a frame that the screen does not show.
+    fn unsettled(&self) -> bool {
+        self.exit.is_none() && self.drawable() && self.tile.waits()
+    }
+
+    /// The `inspect` action, now or as soon as there is a whole frame.
+    fn asked(&mut self) {
+        self.asked = self.unsettled();
+        if !self.asked && self.tile.insp.is_none() {
+            self.tile.inspect();
+            self.say_normal();
+            self.dirty = true;
+        }
     }
 
     /// The mouse did something to the tile; `was` it inspected before that.
@@ -2052,10 +2071,10 @@ pub fn run(home: Option<String>) -> i64 {
             match menus.service(&sheet, &mut gs) {
                 MenuEvent::Chosen(Action::Command(cmd)) => {
                     menus.close();
-                    say!("halcyond: menu ran: {}", cmd);
                     // The program may have changed since the menu came up.
                     let t = menu_leaf.take().and_then(|l| tiles.get_mut(&l));
                     if let Some(t) = t.and_then(|t| t.runs_verbs().then_some(t)) {
+                        say!("halcyond: menu ran: {}", cmd);
                         t.leave_normal();
                         let mut bytes: Vec<u8> = b"\x05\x15".to_vec();
                         bytes.extend_from_slice(cmd.as_bytes());
@@ -2348,9 +2367,13 @@ pub fn run(home: Option<String>) -> i64 {
             let mut reap: Vec<u32> = Vec::new();
             let mut menu_req: Option<(u32, MenuReq)> = None;
             for (&leaf, t) in tiles.iter_mut() {
+                if t.asked {
+                    t.asked();
+                }
                 loop {
-                    // The keys typed behind a search begin where it ends.
-                    if t.tile.insp.as_ref().is_some_and(|i| i.keeps_keys_waiting()) {
+                    // The keys typed behind a search begin where it ends, and
+                    // those behind the `inspect` action are the reader's.
+                    if t.asked || t.tile.insp.as_ref().is_some_and(|i| i.keeps_keys_waiting()) {
                         break;
                     }
                     let next = match (t.behind.take(), t.surf.as_mut()) {
@@ -3016,12 +3039,7 @@ pub fn run(home: Option<String>) -> i64 {
                             }
                         }
                         railset::RailAction::Inspect(id) => match tiles.get_mut(&id) {
-                            Some(t) if t.tile.insp.is_none() => {
-                                t.tile.inspect();
-                                t.say_normal();
-                                t.dirty = true;
-                            }
-                            Some(_) => {}
+                            Some(t) => t.asked(),
                             None => say!("halcyond: inspect chord for pane {} -- no tile here, dropped", id),
                         },
                         railset::RailAction::Workspaces { x, y } => {
@@ -3455,6 +3473,7 @@ fn session_gone(
         t.surf = None;
         // No release comes from the compositor that saw the press.
         t.behind = None;
+        t.asked = false;
         t.tile.let_go();
     }
     *chrome = chromeset::ChromeSet::new(ring.clone());

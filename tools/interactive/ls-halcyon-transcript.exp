@@ -24,8 +24,8 @@
 #   - `y` and `p` alone name the keys that do it.
 #   - A click after the tile beside closed under a resting pointer lands where the pointer
 #     is, not at the last place the tile was told (S29-428).
-#   - A button let go while its tile is on another workspace, or pressed again with no
-#     release between, ends the drag and is no click there.
+#   - A drag ends when its tile goes to another workspace, and so does one whose button is
+#     pressed again with no release between; neither is a click in the tile.
 #   - Ctrl+Shift+Escape reads a full-screen program, whose own Escape stays its own.
 #   - History that goes while it is read says so, and the reader stays in Normal mode.
 #
@@ -313,8 +313,8 @@ to $X $Y
 button down
 to $X [expr {$Y + 60}]
 key "meta_l+2"
+want {tapestryd: ptr btn code 272 let go, surface [0-9]+ left \(made 0\)} "a button still down when its tile leaves the screen"
 button up
-want {tapestryd: ptr btn code 272 let go, surface [0-9]+ left \(made 1\)} "a button let go on another workspace"
 key "meta_l+1"
 never "halcyond: session tile leaf=$S selected row" "a release on another workspace ended the drag as a click here" 2
 to $X $Y

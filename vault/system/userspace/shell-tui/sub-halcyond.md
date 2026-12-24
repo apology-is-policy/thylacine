@@ -1167,7 +1167,10 @@ what there is to say of it.
 
 **A row is one logical line.** A `pre` is one row per line; `Item::flat_rows` is the one rule the list and the drop count share.
 A table row reads as it stood on the terminal, its cells at their source columns.
-An image is one position with no text. `TCell.rest` marks a terminal's column with no
+An image is one position with no text. An object is come to at the first character of
+its own (`View::runs`): one whose text begins with an accent, or with the column a wide
+glyph left over, begins within the character before it, which may be another object's.
+`TCell.rest` marks a terminal's column with no
 character of its own (`vt::no_text`, [[sub-lib-vt]]), and a view says `textnav::REST` of
 it: `walk`, `Scan` and the word rules pass it by, and the layout and the hits, which
 count columns, do not. Without it a copied Japanese file name had a space after every
@@ -1200,7 +1203,8 @@ tile ([[sub-tapestryd]], "A press holds the pointer"). A drag at the edge takes 
 step only when the last one is on the screen. While a program holds a synchronized
 frame, a left press or a key that begins an inspection is kept back with all that
 follows it (`SessionTile::{behind, too_early}`), or the view would freeze a grid half
-drawn. A block that froze behind an image has a lower id than the image's, so the block
+drawn. The `inspect` action comes by the rail and not by the tile's own events; it is
+kept as `SessionTile.asked` in the same way, and the tile's events wait behind it. A block that froze behind an image has a lower id than the image's, so the block
 under a press is looked for by its id and not by order.
 
 **`extent.rs` reads the pen positions the layout recorded** and adds no second

@@ -50,7 +50,7 @@ pub fn group_end<L: Lines + ?Sized>(l: &L, (r, mut c): Pos) -> Pos {
 /// second one of a wide glyph in a terminal: it belongs to the one before it.
 pub const REST: char = '\0';
 
-fn joins(ch: char) -> bool {
+pub fn joins(ch: char) -> bool {
     vt::char_width(ch) == 0
 }
 

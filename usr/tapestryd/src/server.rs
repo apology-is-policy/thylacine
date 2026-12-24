@@ -929,13 +929,14 @@ impl Tevent {
     }
     /// R2-F4: the droppable class is exactly {FRAME, PTR_MOVE, PTR_REL} --
     /// lossy-under-stall streams; a motion burst must never WEDGE
-    /// (force-retire) a slow client. A MOVE that a button or the wheel acts
-    /// at is no part of it.
+    /// (force-retire) a slow client. A MOVE that a button acts at is no part
+    /// of it.
     fn queued(&self) -> Queued {
         match self.kind {
             TEV_FRAME | TEV_PTR_REL => Queued::Spare,
             TEV_PTR_MOVE => Queued::Place,
-            TEV_PTR_BTN | TEV_SCROLL => Queued::Acts,
+            TEV_PTR_BTN => Queued::Press,
+            TEV_SCROLL => Queued::Step,
             _ => Queued::Kept,
         }
     }
@@ -10577,6 +10578,7 @@ impl Comp {
         // per frame -- the motion between ticks coalesces to its last
         // position; the release and Escape apply the final one themselves.
         self.drag_apply();
+        self.holds_sync();
         self.cursor_sync();
         // Warp-C C-3: a GPU-composition latch asked for a structural repaint
         // (chrome + the redraw CONFIGURE fan). Run it HERE, at the tick,
@@ -10830,7 +10832,7 @@ impl Comp {
     /// it: the one a press went to, until the release. Motion, the wheel and
     /// further presses are its own meanwhile, wherever the pointer is, so a
     /// drag goes on past the edge it leaves by. One that is hidden holds
-    /// nothing until it shows again; the compositor's strips never do.
+    /// nothing (`holds_sync` ends its press); the compositor's strips never do.
     fn ptr_held(&self, px: u32, py: u32) -> Option<(usize, u16, u16)> {
         self.btn_owner.iter().find_map(|&v| {
             let (n, gen) = owner_unpack(v)?;
@@ -11253,6 +11255,20 @@ impl Comp {
         }
     }
 
+    /// A press is over once its surface is off the screen, whatever took it
+    /// off: another workspace, a tab, a carve to nothing. A drag held at its
+    /// edge would go on there unseen. The button's own release, when it
+    /// comes, is nobody's. Asked each frame, as the shape is.
+    fn holds_sync(&mut self) {
+        for bi in 0..BTNCODE_SPAN {
+            let holder = owner_unpack(self.btn_owner[bi]).filter(|&(n, gen)| self.surf(n).is_some_and(|s| s.gen == gen));
+            if holder.is_some_and(|(n, _)| self.surface_target(n).is_none()) {
+                self.btn_let_go(BTN_BASE + bi as u16, false, 0);
+                self.btn_owner[bi] = OWNER_SWALLOWED;
+            }
+        }
+    }
+
     /// Button `code` is up. The release FOLLOWS ITS PRESS (the H-3c round
     /// F1): to the surface that saw it -- a menu that has since been
     /// dismissed drops it -- or, for a click-away's, to the compositor, which
@@ -11260,9 +11276,10 @@ impl Comp {
     /// record.
     ///
     /// `made` is false when nobody let the button go: its release was lost,
-    /// or the trusted screen came between. The surface then hears
-    /// TEV_PTR_LEAVE first, and so does one that is not on the screen any
-    /// more, so it ends the press and does not act on it as a click.
+    /// the trusted screen came between, or the surface left the screen. The
+    /// surface then hears TEV_PTR_LEAVE first, and so does one that left it
+    /// since the last frame, so it ends the press and does not act on it as a
+    /// click.
     fn btn_let_go(&mut self, code: u16, made: bool, mods: u16) -> bool {
         let bi = btn_idx(code);
         let v = core::mem::take(&mut self.btn_owner[bi]);

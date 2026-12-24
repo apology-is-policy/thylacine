@@ -300,9 +300,11 @@ impl View<'_> {
         style.and_then(|s| b.styles.get(s as usize)).map_or(0, |s| s.obj)
     }
 
-    /// The first columns of the object runs on a row, those from `from` up
-    /// to `to`. Read as they are asked for: a count of steps over them reads
-    /// the row once, not once for each.
+    /// Where the object runs on a row begin, those from `from` up to `to`: at
+    /// the first character of its own that a run has, as an accent or a column
+    /// that a wide glyph left over is part of what stands before the run; or
+    /// at its first column if it has none. Read as they are asked for: a count
+    /// of steps over them reads the row once, not once for each.
     fn runs(&self, row: usize, from: usize, to: usize) -> impl DoubleEndedIterator<Item = usize> + '_ {
         let place = self.i.place(self.t, row);
         let block = place.and_then(|(part, item, sub)| Some((self.i.block(self.t, part)?, item, sub)));
@@ -310,9 +312,19 @@ impl View<'_> {
             Some((b, item, sub)) if !b.objs.is_empty() => Text::of(b, item, sub).len(),
             _ => 0,
         };
+        let joins = move |c: usize| self.at(row, c).is_some_and(textnav::joins);
         (from.min(n)..to.min(n)).filter(move |&c| {
             let o = self.obj((row, c));
-            o != 0 && (c == 0 || self.obj((row, c - 1)) != o)
+            if o == 0 {
+                return false;
+            }
+            let mine = |c: &usize| self.obj((row, *c)) == o;
+            if joins(c) {
+                // Nothing before it in its run, and nothing but its like after.
+                (c == 0 || !mine(&(c - 1))) && (c..n).take_while(mine).all(joins)
+            } else {
+                (0..c).rev().take_while(mine).all(joins)
+            }
         })
     }
 }
@@ -1026,6 +1038,12 @@ impl Inspection {
         Ok(out)
     }
 
+    /// Whether the caret is where an object's run begins.
+    pub fn on_objects_start(&self, t: &Transcript) -> bool {
+        let (from, to) = self.caret_cols(t);
+        View { i: self, t }.runs(self.caret.0, from, to).next().is_some()
+    }
+
     /// The object at the caret, else the first on its row: its first and last
     /// column there, its type and its ref.
     pub fn object<'a>(&'a self, t: &'a Transcript) -> Option<(usize, usize, &'a str, &'a str)> {
@@ -1572,9 +1590,29 @@ mod tests {
             i.go(&t, m, 1);
             at.push((i.caret(), i.object(&t).map(|o| (o.0, o.1, String::from(o.3)))));
         }
-        let two = ((0, 4), Some((5, 7, String::from("/two"))));
+        let two = ((0, 7), Some((5, 7, String::from("/two"))));
         let three = ((0, 9), Some((9, 13, String::from("/three"))));
         assert_eq!(at, [two.clone(), three.clone(), three, two, ((0, 0), Some((0, 2, String::from("/one"))))]);
+        // One that is nothing but an accent is where its letter is, and one
+        // that ends in an accent begins where it does.
+        let mut u = Transcript::new(libhalcyon::theme::daylight_palette());
+        u.feed(&zone("output", |b| {
+            b.extend_from_slice(b"x e");
+            obj(b, "/accent", "\u{301}");
+            b.extend_from_slice(b" ");
+            obj(b, "/ends", "ab\u{301}");
+            b.extend_from_slice(b" z\n");
+        }));
+        let mut j = inspect(&u);
+        j.stand(&u, (0, 0));
+        for (m, col, name) in [(Motion::NextObject, 2, "/accent"), (Motion::NextObject, 5, "/ends"), (Motion::LineEnd, 10, ""), (Motion::PrevObject, 5, "/ends"), (Motion::PrevObject, 2, "/accent")] {
+            j.go(&u, m, 1);
+            assert_eq!(j.caret(), (0, col), "{m:?}");
+            if !name.is_empty() {
+                assert_eq!(j.object(&u).map(|o| o.3), Some(name));
+                assert!(j.on_objects_start(&u));
+            }
+        }
         // The mark is under the object the caret is on, and under none beside it.
         let sheet = &crate::layout::daylight_sheet(100);
         let mut gs = GlyphSource::new_vendored(512);
