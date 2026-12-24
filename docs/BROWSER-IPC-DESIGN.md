@@ -139,7 +139,7 @@ data that one process gives another, with no flow to outlive.
 |---|---|
 | Largest message | 32 KiB, or half the queue when the queue is smaller than 64 KiB. `fstat` reports it as the block size. A longer write fails with `EMSGSIZE` and sends nothing |
 | Queue | Fixed at creation, for each direction: 4 KiB to 256 KiB, 64 KiB if 0 is asked. All its memory exists from the start, so the queue itself never runs out. It comes out of the memory pool for programs, not out of what the kernel keeps for itself |
-| Write | The whole message or nothing. A full queue blocks, or answers `EAGAIN` through a handle that does not wait. A message over 4 KiB passes through a kernel buffer that is counted per process (512 KiB in use at once, as for every read and write); if there is none, the call fails with `ENOMEM` and nothing is sent |
+| Write | The whole message or nothing. A full queue blocks, or answers `EAGAIN` through a handle that does not wait. A message over 4 KiB passes through a kernel buffer, as for every read and write: 512 KiB in use at once are counted to each process, and what is over that comes out of the memory pool. If neither has room, the call fails with `ENOMEM` and nothing is sent |
 | Read | At most one message. If the buffer is smaller, the next read continues with the rest: nothing is cut off and two messages are never joined. Without a kernel buffer the read fails with `ENOMEM` and takes nothing: other files answer with a short read there, which a reader would take for the end of a message. `fstat`'s length is what is left of the first message, so a reader can size its buffer |
 | Empty message | Not sent; the write returns 0. A read of 0 bytes therefore always means the other end is gone |
 | Other end closed | The reader first gets every message already sent, then 0. A writer gets `EPIPE` and the `pipe` note, as on a pipe |
@@ -495,14 +495,29 @@ an offerer, or one that has it mapped. There is no payer who can die and leave m
 behind, and no payer record. The creator is not special: once it has let go, it stops
 paying and the holders go on.
 
-A page budget of N pages therefore bounds three counts, each at N: what the process holds, what
-it has mapped, and the memory of its own address space. A child that means harm can use all
-three, so its parent has to reckon with three times the budget it gave.
+A page budget of N pages therefore bounds four counts, each at N: what the process holds, what
+it has mapped, the memory of its own address space, and what its system calls hold while they
+sleep. The last is the kernel's side of a transfer longer than 4 KiB, once the 512 KiB that every
+process has for that are in use, the arrays of a poll of more than 64 files, the arguments and the
+program header of a spawn or an exec, the records of an offer or a claim of more than 8 files, and
+what a path walk keeps for a symlink or for a union of more than 16 members. It is counted by
+itself because a process that has used up its memory must still be able to read, write and close.
+Past it a call is refused as it is with the memory pool full: a message is not sent or received
+(`ENOMEM`, and the queue is as it was), a file is read or written in smaller pieces.
 
-Some kernel memory is in none of the three, under limits of its own. The 4096 handles of a
+`exec` adds a fifth while it lasts: the new image is built in an address space of its own, with the
+same budget. A process builds one at a time, as on Linux; its other threads wait their turn. Until
+2026-12-24 each thread could build one at once, asleep on a file server that never answers.
+
+A child that means harm can use all five, so its parent has to reckon with five times the budget
+it gave (four if it is confined, since it cannot `exec`), and 16 KiB of kernel stack for each thread
+it allowed.
+
+Some kernel memory is in none of these, under limits of its own. The 4096 handles of a
 process (1024 for a Linux program) bound its pipes, 8 KiB each from the user pool, and the kernel's
 record of a Loom ring, one or two pages: together at most 32 MiB. Each thread has a kernel stack of
-16 KiB. A ring's operations, held
+16 KiB. A 9P session has its buffers and tables: ARCH 21.10 and 21.12 have those. A thread that waits
+for a file server's answer adds nothing to them. A ring's operations, held
 back or under way, are made with the ring and counted with it. That count is on the address
 space, so a ring kept across `exec` is no longer counted (an open bug; a confined child cannot
 `exec`).

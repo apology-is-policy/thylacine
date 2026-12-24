@@ -272,7 +272,12 @@ void test_mycelium_groups(void) {
         my_accept(i, SYS_OFFER_HYPHA, i % 2 ? MY_R : MY_RW, 4096);
     }
     g_my_of[7].fd = (u32)h[3];
+    const u32 whole = s.a->page_budget;
+    s.a->page_budget = 0;                              // more records than the stack has room for
+    s64  shut = sys_offer_for_proc(s.a, s.ea, g_my_of, SYS_OFFER_FILES_MAX, 0);
+    s.a->page_budget = whole;
     s64  n    = sys_offer_for_proc(s.a, s.ea, g_my_of, SYS_OFFER_FILES_MAX, 0);
+    const u32 left = s.a->call_pages;
     bool free1 = my_held(s.a, 257) && my_held(s.b, 2);
     s64  c    = my_claim(s.b, s.eb, (u64)n, SYS_OFFER_FILES_MAX, 0);
     bool all  = c == 0, order = true, low = g_my_cf[0].fd == gap;
@@ -293,6 +298,8 @@ void test_mycelium_groups(void) {
     my_two_end(&s);
 
     TEST_ASSERT(made && was5 >= 0, "128 hyphae");
+    TEST_EXPECT_EQ(shut, -(s64)T_E_NOMEM, "its records are counted while the call reads them");
+    TEST_EXPECT_EQ(left, 0u, "and no longer");
     TEST_ASSERT(n == 1 && free1, "the largest group is offered, for nothing more");
     TEST_ASSERT(all, "and claimed: each handle is the file its entry said, with its rights");
     TEST_ASSERT(low && order, "at the lowest free numbers");

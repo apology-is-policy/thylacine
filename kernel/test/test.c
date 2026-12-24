@@ -32,6 +32,8 @@
 #include <thylacine/extinction.h>   // #109: terminal-park safety net
 #include <thylacine/sched.h>   // DEBUG (#857): sched_dump_runnable on any test failure
 #include <thylacine/spinlock.h>     // #109: preempt-mask across the terminal-park handshake
+#include <thylacine/spoor.h>
+#include <thylacine/territory.h>    // test_caught_root
 #include "../../mm/magazines.h"  // test_free_pages_settled
 #include "../../mm/phys.h"   // the pool park a failing test leaves behind
 #include <thylacine/memaccount.h>   // the ledger reddens a test that breaks its pairing
@@ -46,6 +48,7 @@
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>     // test_caught: a Linux Proc's handler row
 #include "../../mm/slub.h"          // test_caught: the sigtab proc_free frees
+#include "../../arch/arm64/uaccess.h"   // a caller's memory, by its own rights
 
 // ---------------------------------------------------------------------------
 // Terminal park + reap for in-kernel test kthreads (#108/#109).
@@ -840,10 +843,30 @@ struct Proc *test_caught_proc(bool linux_pheno) {
     return p;
 }
 
+u64 test_user_pages(struct Proc *p, u64 len) {
+    s64 va = sys_burrow_attach_for_proc(p, (len + PAGE_SIZE - 1) & ~(u64)(PAGE_SIZE - 1));
+    return va > 0 ? (u64)va : 0;
+}
+
+bool test_user_pages_in(u64 va, u64 len) {
+    const u8 zero = 0;
+    for (u64 at = 0; at < len; at += PAGE_SIZE)
+        if (uaccess_copy_out(va + at, &zero, 1) != 0) return false;
+    return true;
+}
+
 void test_proc_free_drained(struct Proc *p) {
     if (!p || !test_proc_threads_freed(p)) return;
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
+}
+
+bool test_caught_root(struct Proc *p) {
+    p->territory = territory_alloc();
+    struct Spoor *root = territory_root_ref(current_thread()->proc->territory);
+    const bool ok = p->territory && root && territory_chroot(p->territory, root) == 0;
+    if (root) spoor_clunk(root);
+    return ok;
 }
 
 void test_caught_proc_free(struct Proc *p, const struct test_caught_leg *leg) {
@@ -1466,6 +1489,7 @@ struct test_case g_tests[] = {
     { "handles.dup_to",                test_handles_dup_to,                false, NULL },
     { "handles.reservation",           test_handles_reservation,           false, NULL },
     { "handles.dup_lowest",            test_handles_dup_lowest,            false, NULL },
+    { "handles.move",                  test_handles_move,                  false, NULL },
     { "handles.status_word",           test_handles_status_word,           false, NULL },
     { "handles.grow_lowest_first", test_handles_grow_lowest_first, false, NULL },
     { "handles.grow_far_number", test_handles_grow_far_number, false, NULL },
@@ -1738,6 +1762,7 @@ struct test_case g_tests[] = {
     { "exec.setup_smoke",              test_exec_setup_smoke,              false, NULL },
     { "exec.setup_says_nomem_on_a_refused_vma", test_exec_setup_says_nomem_on_a_refused_vma, false, NULL },
     { "exec.interp_argv_shape",        test_exec_interp_argv_shape,        false, NULL },
+    { "exec.a_loads_memory_is_counted", test_exec_a_loads_memory_is_counted, false, NULL },
     { "exec.from_spoor_rodata_dispatch", test_exec_from_spoor_rodata_dispatch, false, NULL },
     // #149: a non-page-aligned PT_LOAD vaddr. One test per obligation, so no
     // single fix satisfies all four: the eager arm's bytes + zero slack, the
@@ -1823,6 +1848,8 @@ struct test_case g_tests[] = {
     { "filelock.proc_owner", test_filelock_proc_owner, false, NULL },
     { "filelock.close_drops", test_filelock_close_drops, false, NULL },
     { "filelock.wait", test_filelock_wait, false, NULL },
+    { "filelock.walk_meets_an_open_that_moves", test_filelock_walk_meets_an_open_that_moves, false, NULL },
+    { "filelock.walk_goes_back_for_what_it_missed", test_filelock_walk_goes_back_for_what_it_missed, false, NULL },
     { "filelock.failed_take_spends_no_slot", test_filelock_failed_take_spends_no_slot, false, NULL },
     { "filelock.bound", test_filelock_bound, false, NULL },
     { "filelock.close_mid_call", test_filelock_close_mid_call, false, NULL },
@@ -2036,6 +2063,8 @@ struct test_case g_tests[] = {
     { "capacity.page_tables_charged_and_reclaimed", test_capacity_page_tables_charged_and_reclaimed, false, NULL },
     { "capacity.memory_bomb_leaves_the_reserve",   test_capacity_memory_bomb_leaves_the_reserve,   false, NULL },
     { "capacity.fork_costs_the_pool_only_its_nodes", test_capacity_fork_costs_the_pool_only_its_nodes, false, NULL },
+    { "capacity.kmalloc_user_is_the_pools", test_capacity_kmalloc_user_is_the_pools, false, NULL },
+    { "capacity.call_pages_are_the_procs", test_capacity_call_pages_are_the_procs, false, NULL },
     { "mm0.today_alias_charges_each_mapping", test_mm0_today_alias_charges_each_mapping, false, NULL },
     { "mm0.today_partial_map_retains_the_whole", test_mm0_today_partial_map_retains_the_whole, false, NULL },
     { "mm0.today_orphan_pin_charges_no_proc", test_mm0_today_orphan_pin_charges_no_proc, false, NULL },
@@ -2687,6 +2716,7 @@ struct test_case g_tests[] = {
     { "vivarium.dirent64_encode",      test_vivarium_dirent64_encode,      false, NULL },
     { "vivarium.getdents64_guards_uaccess", test_vivarium_getdents64_guards_uaccess, false, NULL },
     { "vivarium.readv_writev_guard_iovec_array", test_vivarium_readv_writev_guard_iovec_array, false, NULL },
+    { "vivarium.a_vector_is_one_transfer", test_vivarium_a_vector_is_one_transfer, false, NULL },
     { "vivarium.intr_class",            test_vivarium_intr_class,            false, NULL },
     { "vivarium.fd_is_slow_cached",     test_vivarium_fd_is_slow_cached,     false, NULL },
     { "vivarium.call_restartable", test_vivarium_call_restartable, false, NULL },
@@ -2723,10 +2753,12 @@ struct test_case g_tests[] = {
     { "vivsock.ctl_identity_travels_with_the_fd", test_vivsock_ctl_identity_travels_with_the_fd, false, NULL },
     { "vivsock.connect_finished_by_a_peer",  test_vivsock_connect_finished_by_a_peer,  false, NULL },
     { "vivsock.connect_commits_a_realiased_row", test_vivsock_connect_commits_a_realiased_row, false, NULL },
+    { "vivsock.recvmsg_scatters_one_datagram", test_vivsock_recvmsg_scatters_one_datagram, false, NULL },
     { "vivarium.socktab_reset",        test_vivarium_socktab_reset,        false, NULL },
     { "vivarium.socktab_clone_into",   test_vivarium_socktab_clone_into,   false, NULL },
     { "vivarium.socktab_alias",        test_vivarium_socktab_alias,        false, NULL },
     { "vivarium.socktab_ready_cache",  test_vivarium_socktab_ready_cache,  false, NULL },
+    { "vivarium.poll_translated_long_and_short", test_vivarium_poll_translated_long_and_short, false, NULL },
     { "vivarium.socktab_ready_release_paths", test_vivarium_socktab_ready_release_paths, false, NULL },
     { "vivarium.dup3_alias",           test_vivarium_dup3_alias,           false, NULL },
     { "vivarium.socktab_arm_refusals", test_vivarium_socktab_arm_refusals, false, NULL },
@@ -2776,6 +2808,7 @@ struct test_case g_tests[] = {
     { "devdev.bestiary_smoke",         test_devdev_bestiary_smoke,         false, NULL },
     { "devdev.attach_returns_dir",     test_devdev_attach_returns_dir,     false, NULL },
     { "devdev.walk_to_each_leaf",      test_devdev_walk_to_each_leaf,      false, NULL },
+    { "devdev.made_up_bytes_are_stored", test_devdev_made_up_bytes_are_stored, false, NULL },
     { "devdev.walk_unknown_misses",    test_devdev_walk_unknown_misses,    false, NULL },
     { "devdev.walk_pts_dir",           test_devdev_walk_pts_dir,           false, NULL },
     { "devdev.trivial_leaves",         test_devdev_trivial_leaves,         false, NULL },
@@ -3522,6 +3555,7 @@ struct test_case g_tests[] = {
                                        test_9p_client_loom_link_outlives_its_entry, false, NULL },
     { "9p_client.loom_read_e2e",       test_9p_client_loom_read_e2e,       false, NULL },
     { "9p_client.loom_write_e2e",      test_9p_client_loom_write_e2e,      false, NULL },
+    { "9p_client.loom_marked_offset",  test_9p_client_loom_marked_offset,  false, NULL },
     { "9p_client.weft_sync_says_the_servers_errno", test_9p_client_weft_sync_says_the_servers_errno, false, NULL },
     { "9p_client.loom_weft_read_e2e",  test_9p_client_loom_weft_read_e2e,  false, NULL },
     { "9p_client.loom_weft_write_e2e", test_9p_client_loom_weft_write_e2e, false, NULL },
@@ -3747,6 +3781,7 @@ struct test_case g_tests[] = {
     { "dev9p.registered",              test_dev9p_registered,              false, NULL },
     { "dev9p.qid_type_from_wire",      test_dev9p_qid_type_from_wire,      false, NULL },
     { "dev9p.content_versioned_follows_latch", test_dev9p_content_versioned_follows_latch, false, NULL },
+    { "dev9p.stored_is_a_plain_versioned_file", test_dev9p_stored_is_a_plain_versioned_file, false, NULL },
     { "dev9p.attach_client_root_spoor",test_dev9p_attach_client_root_spoor,false, NULL },
     { "dev9p.walk_one_component",      test_dev9p_walk_one_component,      false, NULL },
     { "dev9p.walk_clone",              test_dev9p_walk_clone,              false, NULL },
@@ -3847,6 +3882,9 @@ struct test_case g_tests[] = {
                                        test_dev9p_wstat_native_drives_setattr, false, NULL },
     { "dev9p.prw_wire_offset_and_cursor",
                                        test_dev9p_prw_wire_offset_and_cursor, false, NULL },
+    { "dev9p.prw_conversation_marks",
+                                       test_dev9p_prw_conversation_marks, false, NULL },
+    { "dev9p.write_goes_on",           test_dev9p_write_goes_on,              false, NULL },
     { "dev9p.wstat_readonly_fd",       test_dev9p_wstat_readonly_fd,          false, NULL },
     { "dev9p.wstat_size",              test_dev9p_wstat_size,                 false, NULL },
     { "dev9p.wstat_times_wire",        test_dev9p_wstat_times_wire,           false, NULL },
@@ -3910,6 +3948,7 @@ struct test_case g_tests[] = {
     { "dev9p.page_cache_serve_and_gate", test_dev9p_page_cache_serve_and_gate, false, NULL },
     { "dev9p.read_align_heals_partial", test_dev9p_read_align_heals_partial,    false, NULL },
     { "dev9p.read_align_short_not_eof", test_dev9p_read_align_short_not_eof,    false, NULL },
+    { "dev9p.read_past_a_message_fills_pages", test_dev9p_read_past_a_message_fills_pages, false, NULL },
     { "dev9p.open_trunc_invalidates",   test_dev9p_open_trunc_invalidates,      false, NULL },
     { "dev9p.read_eof_attr_served",     test_dev9p_read_eof_attr_served,        false, NULL },
     { "dev9p.cached_open",             test_dev9p_cached_open,                 false, NULL },
@@ -4176,6 +4215,22 @@ struct test_case g_tests[] = {
                                        test_p9_closer_lock_ident_waits_out_a_reply_oom, false, NULL },
     { "p9_closer.unlock_ends_when_its_session_dies",
                                        test_p9_closer_unlock_ends_when_its_session_dies, false, NULL },
+    { "p9_closer.refused_op_waits_for_the_closes_before_it",
+                                       test_p9_closer_refused_op_waits_for_the_closes_before_it, false, NULL },
+    { "p9_closer.refused_op_is_refused_in_the_end",
+                                       test_p9_closer_refused_op_is_refused_in_the_end, false, NULL },
+    { "p9_closer.refused_op_gets_itself_a_closer",
+                                       test_p9_closer_refused_op_gets_itself_a_closer, false, NULL },
+    { "p9_closer.refused_op_outlasts_another_sessions_refusals",
+                                       test_p9_closer_refused_op_outlasts_another_sessions_refusals, false, NULL },
+    { "p9_closer.refused_op_wait_ends_for_a_caught_note",
+                                       test_p9_closer_refused_op_wait_ends_for_a_caught_note, false, NULL },
+    { "p9_closer.refused_flush_gives_up_its_place",
+                                       test_p9_closer_refused_flush_gives_up_its_place, false, NULL },
+    { "p9_closer.refused_job_waits_for_no_close",
+                                       test_p9_closer_refused_job_waits_for_no_close, false, NULL },
+    { "p9_closer.refused_ring_op_may_be_sent_again",
+                                       test_p9_closer_refused_ring_op_may_be_sent_again, false, NULL },
     { "sys_walk_open.max_length_name_nul_terminated",
                                        test_sys_walk_open_max_length_name_nul_terminated,
                                                                            false, NULL },
@@ -4239,6 +4294,7 @@ struct test_case g_tests[] = {
     { "pipe.read_on_empty_returns_zero",                    test_pipe_read_on_empty_returns_zero,                    false, NULL },
     { "pipe.write_to_full_returns_zero",                    test_pipe_write_to_full_returns_zero,                    false, NULL },
     { "pipe.write_short_when_partially_full",               test_pipe_write_short_when_partially_full,               false, NULL },
+    { "pipe.a_long_write_is_whole",                         test_pipe_a_long_write_is_whole,                         false, NULL },
     { "pipe.nonblock_returns_eagain",                       test_pipe_nonblock_returns_eagain,                       false, NULL },
     { "pipe.wraparound",                                    test_pipe_wraparound,                                    false, NULL },
     { "pipe.read_on_write_end_rejected",                    test_pipe_read_on_write_end_rejected,                    false, NULL },
@@ -4294,6 +4350,7 @@ struct test_case g_tests[] = {
     { "sys_hypha.a_full_pool",                               test_sys_hypha_a_full_pool,                         false, NULL },
     { "sys_hypha.held_once_for_each_file",                   test_sys_hypha_held_once_for_each_file,             false, NULL },
     { "sys_hypha.held_by_every_install",                     test_sys_hypha_held_by_every_install,               false, NULL },
+    { "sys_hypha.held_moved", test_sys_hypha_held_moved, false, NULL },
     { "sys_hypha.held_until_released",                       test_sys_hypha_held_until_released,                 false, NULL },
     { "sys_hypha.held_ends_with_the_last_handle",            test_sys_hypha_held_ends_with_the_last_handle,      false, NULL },
     { "sys_hypha.held_by_a_child",                           test_sys_hypha_held_by_a_child,                     false, NULL },
@@ -4305,6 +4362,7 @@ struct test_case g_tests[] = {
     { "sys_hypha.no_call_waits_when_told",                   test_sys_hypha_no_call_waits_when_told,             false, NULL },
     { "sys_hypha.long_vectored_call_ends",                   test_sys_hypha_long_vectored_call_ends,             false, NULL },
     { "waterhole.bytes_at_offsets",                           test_waterhole_bytes_at_offsets,                   false, NULL },
+    { "waterhole.a_long_read_is_whole", test_waterhole_a_long_read_is_whole, false, NULL },
     { "waterhole.size_is_set_once",                           test_waterhole_size_is_set_once,                   false, NULL },
     { "waterhole.refusals_publish_nothing",                   test_waterhole_refusals_publish_nothing,           false, NULL },
     { "waterhole.goes_with_the_last_handle",                  test_waterhole_goes_with_the_last_handle,          false, NULL },
@@ -4383,6 +4441,9 @@ struct test_case g_tests[] = {
     { "poll.null_obj_spoor_pollnval",           test_poll_null_obj_spoor_pollnval,           false, NULL },
     { "poll.mixed_spoor_and_srv",               test_poll_mixed_spoor_and_srv,               false, NULL },
     { "poll.max_nfds",                          test_poll_max_nfds,                          false, NULL },
+    { "poll.long_call_sleeps_and_wakes",        test_poll_long_call_sleeps_and_wakes,        false, NULL },
+    { "poll.long_call_is_paid_for",             test_poll_long_call_is_paid_for,             false, NULL },
+    { "poll.arrays_are_counted_on_the_proc", test_poll_arrays_are_counted_on_the_proc, false, NULL },
     { "poll.pre_resolved_spoor",                test_poll_pre_resolved_spoor,                false, NULL },
     { "poll.wake_reaches_every_hook_in_batches", test_poll_wake_reaches_every_hook_in_batches, false, NULL },
     { "poll.wake_batches_owe_only_older_hooks", test_poll_wake_batches_owe_only_older_hooks, false, NULL },
@@ -4421,6 +4482,9 @@ struct test_case g_tests[] = {
     { "sys_prw.pread_devramfs_offset_and_cursor",       test_sys_pread_devramfs_offset_and_cursor,           false, NULL },
     { "sys_prw.rights_and_walkonly",                    test_sys_prw_rights_and_walkonly,                    false, NULL },
     { "sys_prw.bad_buffer_is_efault",                   test_sys_prw_bad_buffer_is_efault,                   false, NULL },
+    { "sys_prw.no_room_for_the_stage",                  test_sys_prw_no_room_for_the_stage,                  false, NULL },
+    { "sys_prw.a_short_answer_goes_on",                 test_sys_prw_a_short_answer_goes_on,                 false, NULL },
+    { "sys_prw.a_long_call_gives_way",                  test_sys_prw_a_long_call_gives_way,                  false, NULL },
     { "sys_pipe.dup_spoor_handle_acquires_ref",        test_sys_pipe_dup_spoor_handle_acquires_ref,        false, NULL },
     { "sys_pipe.full_table_publishes_nothing",         test_sys_pipe_full_table_publishes_nothing,         false, NULL },
     { "sys_pipe.ring_comes_out_of_the_pool",          test_sys_pipe_ring_comes_out_of_the_pool,          false, NULL },
@@ -4535,6 +4599,8 @@ struct test_case g_tests[] = {
     { "spawn_env.install_refills",             test_spawn_env_install_refills,             false, NULL },
     { "spawn_env.child_gets_block",            test_spawn_env_child_gets_block,            false, NULL },
     { "spawn_env.refusals",                    test_spawn_env_refusals,                    false, NULL },
+    { "spawn_env.copies_are_counted_on_the_proc", test_spawn_env_copies_are_counted_on_the_proc, false, NULL },
+    { "spawn_env.one_image_at_a_time", test_spawn_env_one_image_at_a_time, false, NULL },
     { "spawn_env.account_tail",                test_spawn_env_account_tail,                false, NULL },
     { "spawn_root.a_directory",                test_spawn_root_a_directory,                false, NULL },
     { "spawn_root.none",                       test_spawn_root_none,                       false, NULL },
@@ -4852,6 +4918,12 @@ struct test_case g_tests[] = {
     { "stalk.walk_failure_keeps_its_errno", test_stalk_walk_failure_keeps_its_errno, false, NULL },
     { "stalk.create_refuses_on_a_failed_walk", test_stalk_create_refuses_on_a_failed_walk, false, NULL },
     { "stalk.union_walk_failure",      test_stalk_union_walk_failure,      false, NULL },
+    { "stalk.union_shortage_is_no_hole", test_stalk_union_shortage_is_no_hole, false, NULL },
+    { "stalk.a_walks_memory_is_counted", test_stalk_a_walks_memory_is_counted, false, NULL },
+    { "stalk.no_memory_is_no_miss",    test_stalk_no_memory_is_no_miss,    false, NULL },
+    { "stalk.guest_poll_at_the_share", test_stalk_guest_poll_at_the_share, false, NULL },
+    { "stalk.union_dissolved_at_the_share", test_stalk_union_dissolved_at_the_share, false, NULL },
+    { "dev9p.no_memory_is_told",       test_dev9p_no_memory_is_told,       false, NULL },
     { "stalk.walk_failure_on_the_rewalk", test_stalk_walk_failure_on_the_rewalk, false, NULL },
     { "stalk.spawn_reports_the_walk_reason", test_stalk_spawn_reports_the_walk_reason, false, NULL },
     { "stalk.fused_failure_keeps_the_x_gate", test_stalk_fused_failure_keeps_the_x_gate, false, NULL },
@@ -4859,6 +4931,11 @@ struct test_case g_tests[] = {
     { "stalk.open_create_leaf_rows",   test_stalk_open_create_leaf_rows,   false, NULL },
     { "stalk.open_create_containment_and_denials", test_stalk_open_create_containment_and_denials, false, NULL },
     { "stalk.open_create_exists_before_access", test_stalk_open_create_exists_before_access, false, NULL },
+    { "stalk.path_unlink", test_stalk_path_unlink, false, NULL },
+    { "stalk.path_rename", test_stalk_path_rename, false, NULL },
+    { "stalk.path_names_in_unions_and_mounts", test_stalk_path_names_in_unions_and_mounts, false, NULL },
+    { "stalk.path_calls_need_no_handle", test_stalk_path_calls_need_no_handle, false, NULL },
+    { "stalk.path_too_long", test_stalk_path_too_long, false, NULL },
     { NULL, NULL, false, NULL },          // sentinel
 };
 

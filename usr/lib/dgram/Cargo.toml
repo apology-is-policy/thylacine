@@ -1,0 +1,19 @@
+# dgram -- the datagram conversations behind /net/udp (docs/NET-DESIGN.md 3.5).
+#
+# Ports, peers, queues and the address header, with no network stack and no
+# system calls, so `tools/test-rust.sh` runs its tests on the host. netd owns the
+# one table and carries what leaves this machine to smoltcp.
+
+[package]
+name = "dgram"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+name = "dgram"
+path = "src/lib.rs"
+
+[dependencies]
+ninep = { path = "../ninep" }

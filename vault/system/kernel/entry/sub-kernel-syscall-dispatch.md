@@ -130,6 +130,24 @@ the Dev's recorded walk refusal (`ENFILE` for a full fid table, ARCH 21.12), els
 `kernel/test/test_exec_namespace.c`, which tests `exec_resolve_from_namespace`, passes NULL
 for the reason.
 
+## Unlink, rename and mkdir by a whole path (2026-12-22, vote 216; not yet run on a device)
+
+`SYS_NAME_IS_PATH` (`(u64)-2`) in the directory argument of SYS_UNLINK, SYS_RENAME (either side) and SYS_WALK_CREATE
+says that the name beside it is a whole path (IDENTITY-DESIGN 9.3.1), so the call needs no free handle. Both forms
+fill one `struct dir_entry` (`dir_entry_at`): the directory, the name, whether the path ended in `/`, and whether the
+last component was the root, `.` or `..`. For a path that is `dir_entry_of_kpath`: the cwd join, the lexical split,
+`stalk_remove_parent` for the parent, and only then what is wrong with the last component. `entry_dir` picks the
+member in a union, for a path as for a directory handle; `rename_entry` and `unlink_entry` hold Linux's answers;
+`entry_is_dir` settles an ending `/` by an lstat of the entry in its directory, which asks for search permission
+there first. mkdir (`sys_mkdir_path`) is SYS_OPEN_CREATE's exclusive arm with the Spoor kept and dropped instead of
+installed. The phenotype's unlinkat, renameat and mkdirat are the same functions, after their decide.
+
+A path has no handle, so no RIGHT_WRITE is asked; W|X on the parent is, in `spoor_unlink_in_dir`,
+`spoor_rename_in_dirs` and `spoor_create_install`, as for a handle. The functions that hold a path buffer are out of
+line: a rename resolves two paths, one after the other, with no buffer of the first left on the stack.
+Tests: `stalk.path_unlink`, `path_rename`, `path_names_in_unions_and_mounts`, `path_calls_need_no_handle`,
+`path_too_long`; on the device pouch-hello-fs and fs-mut-smoke.
+
 ## SYS_RENAME answers EXDEV across devices; a readdir run's names are checked; fsync takes either right (2026-11-14, votes M15, M22, M22a)
 
 `spoor_rename_in_dirs` (SYS_RENAME and the phenotype's renameat) first asks whether the two directories are one
@@ -909,16 +927,16 @@ and the thread tail's 8 when their bits are set. It checks the fields before it
 allocates anything: an unreadable tail is `T_E_FAULT`, a nonzero `env_flags`
 -1 (the unknown-bits rule), an `env_len` past `SYS_SPAWN_ENV_DATA_MAX`
 `T_E_2BIG`, a block that is not user memory `T_E_FAULT`. After the cwd copy it
-copies the records once into a kmalloc'd buffer, and nothing reads the user
+copies the records once into pages of the call, and nothing reads the user
 block again, so a peer thread rewriting it cannot change a record between the
 check and the use. The gate site is now `sys_spawn_full_argv_env_for_proc`
 (`sys_spawn_full_argv_cwd_for_proc` became the kernel-test wrapper with no
-environment). After every gate and the cwd it builds the child's environment
-with `env_from_block` ([[sub-kernel-content]]), so a malformed block fails the
-spawn with that errno before any child exists. The body hands the built group
+environment). After every gate, the cwd and the lookup of the program the body
+builds the child's environment with `env_from_block` ([[sub-kernel-content]]), so a malformed block fails the
+spawn with that errno before any child exists. It hands the built group
 to the child in the spawn args and forks with `RFCENVG`, so the child is born
 with no environment rather than a copy of the spawner's; a refused spawn
-returns the group to the gate site, which frees it. A static assert pins the
+frees the group. A static assert pins the
 offset arithmetic to the cwd and thread tails, so a tail on another lower bit
 fails the build until the handler counts it. The thunk installs it first, before the cwd and before
 `exec_setup_from_spoor` projects `/env` onto the new stack: an install cannot
@@ -1256,6 +1274,9 @@ of M15, F1; the test's `n_kid` leg). A union's merged readdir ends the same
 way: a member's readdir failing while the call's note mark is set, or a dedup
 probe answering -T_E_INTR, stops the merge, which returns the entries it has
 gathered, else EINTR ([[sub-kernel-stalk]]; `stalk.union_note_ends_the_search`).
+A shortage of the caller's (EMFILE, ENFILE, ENOMEM) in either stops it too, with that
+reason: a probe not made would move every later ordinal by one
+(`stalk.union_shortage_is_no_hole`).
 
 ### The hardware-mint sequence, and where the same idea is factored and where it is copied
 
@@ -1290,16 +1311,101 @@ the bulk-read ceiling — two thirds of a compiler build's reads were exactly on
 4 KiB chunk against a much larger negotiated message size.
 
 The heap tier is user-drivable kernel memory held across a potentially
-indefinite device operation, so it is budgeted per process. Charge precedes the
-allocation, uncharge accompanies every free, and an over-budget request degrades
-to the stack tier rather than failing — a short transfer is a correct answer.
-The trusted boot chain is exempt.
+indefinite device operation, so somebody pays for it (`struct sys_stage`,
+`sys_stage_take` / `sys_stage_drop`). First the process's bounce budget
+(`PROC_BOUNCE_MAX`, 512 KiB), charged with the block's real size, which for the
+largest datagram and its header is 32 KiB. Past that the user pool, counted as
+the Proc's call pages (`proc_call_alloc`, [[inv-i32]]) and refused past its
+`page_budget`. The trusted boot chain is exempt from both.
 
-The balance is worth stating because it reads wrong at a glance: the length
-variable is *reassigned* to the stack bound when the heap tier is not taken, so
-charge and uncharge appear to use different values. They cannot — the
-reassignment happens only when no allocation is held, and every uncharge is
-guarded on holding one. All four staging sites are structurally identical.
+`struct pollfds`, a long poll's copy of the caller's entries, and the guest's two arrays
+in `viv_poll_translated` are call pages too. So is what `SYS_SPAWN_FULL_ARGV`,
+`SYS_EXECVE` and a Linux `execve` copy of their caller's (`struct call_copy`): they hold it
+while they look the program up, which a file server of the caller's own can make last for
+ever. Until 2026-12-24 it came from the kernel heap and was counted on nobody, up to
+100 KiB a thread. The child's environment is built only after that lookup, and the
+argument block the child takes along is the user pool's, one a child. `SYS_OFFER` and
+`SYS_CLAIM` keep the records of up to eight files on the stack and of more in call pages, since
+a copy from or to user memory can sleep on a page's server.
+
+`sys_execve_core` builds one image at a time for a Proc: it takes exec's turn
+([[sub-kernel-proc]]) between the lookup and the detached space.
+
+What happens when neither has room depends on the file. A file's step may be
+smaller, so it goes on with the 4 KiB of the frame. A message's
+may not (`spoor_keeps_messages`): a Dev may keep whole messages
+([[sub-kernel-dev]], `whole_messages`), and a conversation's bytes (`QTPOLL` on the qid)
+can be one datagram. A cut one is lost in part while the caller reads success. Such a
+call answers `-T_E_NOMEM` and the
+Dev is not asked. Judge and transfer have the same Spoor in hand, so a number that
+changes hands in between decides nothing. Until 2026-12-23 the
+over-budget transfer was cut for every file, and sixteen threads in
+`recvfrom(64K)` were enough to cut a datagram (B-3k audit K-F2).
+
+A step that may be smaller asks for a block that is there (`KP_NOWAIT` for the kernel's
+heap, `proc_call_try` for the pool; [[sub-kernel-mm-phys]]): 128 KiB in pieces of 4 KiB is 32
+steps, and each would ask the machine for its last try. A message is asked for with that
+try, since its refusal reaches the program.
+
+There is one staging function each way, `spoor_write_staged` and `spoor_read_staged`,
+on a file the caller holds, at the cursor or at an offset. Each is one STEP of a
+transfer, and `spoor_rw_user` is the one loop over steps, for SYS_READ, SYS_PREAD,
+SYS_WRITE, SYS_PWRITE (by way of `sys_write_staged` / `sys_read_staged`, which look
+the handle up first) and a guest's readv and writev:
+
+- A step stages `SYS_RW_MAX` (128 KiB) at most, and to or from a conversation
+  `SYS_RW_CONV`: its largest datagram behind the header, and a byte more for netd to
+  refuse. A long stream write to netd therefore goes in steps of 32 KiB, every one
+  but the first at `P9_DATA_ASK | P9_DATA_REST`, so that an error that stops the
+  rest stays standing for the next call (NET-DESIGN 3.5).
+- No message a Dev keeps whole is split: the largest is under `SYS_RW_MAX`, so a longer
+  write reaches the Dev as a first step that is no message, and it refuses that. A read
+  of such a file stages at most the largest message: the stage is the caller's budget for
+  as long as the read waits, and readers that offer long buffers to a channel would
+  otherwise use it up asleep (`sys_hypha.a_read_holds_one_message`).
+- **A write goes on until all of it is taken**, as write(2) has it. A Dev that took
+  some is asked again, and waits, or says why it takes no more. With `O_NONBLOCK` (the
+  handle's on a Dev with `read_now`, the open file's on every other) a
+  short step is the answer, unless the file is stored: only pipes, `/srv` connections
+  and conversations know the flag, and a terminal's server takes what fits and would
+  hold the next step.
+- **A read goes on only where the bytes are stored** (`Dev.stored`,
+  [[sub-kernel-dev]]): a page of a cached file, or a 9P message, ends such a read
+  short of what it asked for, with more behind it. Every other read is one question.
+  The next one could sleep with bytes in hand: musl's stdio reads a terminal with a
+  readv of two entries, and one that went on would wait for the second line. That
+  is why the rule is not "seekable", which a terminal behind ptyfs is too.
+- Bytes that moved win over what stopped the rest. Between two steps the call looks
+  whether its thread is to die, and gives way if its CPU was asked to reschedule
+  (`sched_yield_if_asked`): nothing there has to sleep, and a syscall body is not
+  preempted, so 2 GiB to `/dev/null` would hold the CPU for as long as the copies take.
+- One call moves 0x7ffff000 bytes at most, as on Linux, so none is without end.
+
+Until 2026-12-23 each call was one step, clamped to 128 KiB, and a vector ended at
+its first short step: a writev of 8 KiB on a pipe stopped at 4, one of more than a
+9P message at a message's end, and a readv of a warm cached file after one page
+(B-3k audit R2K-1). Programs that take a short write for a full disk or a dead peer
+lost the rest. Tests: `vivarium.a_vector_is_one_transfer` (steps, offsets, cursor),
+`pipe.a_long_write_is_whole`, `sys_prw.no_room_for_the_stage`,
+`sys_prw.a_short_answer_goes_on`, `sys_prw.a_long_call_gives_way`.
+
+(A call with both a dead
+descriptor and an unmapped buffer is EBADF, as on Linux; until 2026-12-23 the
+copy came first and it was EFAULT.) `viv_sock_dgram_send` and `viv_sock_recvmsg`
+take their message's room from the same `sys_stage`.
+
+The caller's side of a transfer is a `struct sys_user`: one buffer, or a Linux
+guest's vector from some byte of it on. `sys_user_move` copies between it and the
+stage and answers how many bytes went. It reads a vector's entries again, whatever
+judged them before, and checks each one's range right before it is used. A gather
+that comes up short is a fault, because it would send what the heap block held
+before. On the way out a fault costs a stored file nothing: what the caller did get is
+the answer. A conversation's, a pipe's or a terminal's bytes are gone, and the call is
+EFAULT. The cursor goes by the answer, once, after the copy (`rw_file_read_at`, then
+`spoor_read_done`). Until round 3 of the audit it went by what was read and came back
+(R2K-2), so a peer thread's lseek in between left it negative; and it asked `seekable`,
+which a terminal is (R3K-2). The vector calls are
+[[sub-kernel-vivarium]]'s (`viv_vector_io`).
 
 ### The copy happens before the lock, on purpose
 
@@ -2254,27 +2360,25 @@ core. The walk refused every real name, `.` and `..` already; a path made of sla
 component, so it ended on the base itself, cloned it and opened the clone with the rights of the new
 open (audit round 3 of B-4, A3-1). Witness: `spawn_root.no_path_resolves`.
 
-**The two halves of a read and a write.** `sys_lookup_rw_file` answers a `struct rw_file`: the
+**One file in a read or a write.** `sys_lookup_rw_file` answers a `struct rw_file`: the
 Spoor, ref-held, and whether THIS handle's calls do not wait, both from one lock hold
-(`handle_get_nowait`). `rw_file_read` / `rw_file_write` are every gate after the handle lookup
+(`handle_get_nowait`). `rw_file_read_at` / `rw_file_write` are every gate after the handle lookup
 (CWALKONLY, the positioned seekability and overflow checks, the zero length, the missing method,
-the errno clamp, the cursor advance), and the one place that chooses between the Dev's `read` and
-`read_now` ([[sub-kernel-dev]]). The `_common` forms are the fd checks, the lookup, that body and
-the clunk. `spoor_read_on` / `spoor_write_on` are the same body for a Spoor no fd names, and always wait. `sys_write_staged(p, h, via, buf_va, len)` is
-SYS_WRITE's staging tail (the two-tier bounce and the copy-in) with the target
-chosen by the caller: `via == NULL` writes fd `h`, as `sys_write_handler` does;
-a Spoor writes that Spoor.
+the errno clamp), and the one place that chooses between the Dev's `read` and `read_now`
+([[sub-kernel-dev]]). The native calls reach them through the stage (above), the kernel tests'
+`sys_{read,write,pread,pwrite}_for_proc` (built with the tests only since 2026-12-23) with a
+lookup and no stage. `spoor_read_on` / `spoor_write_on` are the same body for a Spoor no fd
+names, the vivarium's private ones, and always wait.
 
 **The arms.** `viv_poll_translated` polls each socket through the readiness
 Spoor its socktab row caches (resolved on the socket's first poll; polled via
-`sys_poll_for_proc_spoors`, [[sub-kernel-poll]]); its borrowed `pre[]` follows
-the V-5d F1 compaction while the owning `ready[]` array stays in caller order
-and is released on every return. `connect` resolves `data` privately and hands
+`sys_poll_for_proc_spoors`, [[sub-kernel-poll]]); its `ready[]` array of owned
+references follows the V-5d F1 compaction and is released on every return. `connect` resolves `data` privately and hands
 that reference to `handle_replace_hooked`. `accept` resolves `listen`, `remote` and
 `data` privately and installs only `data`, with `handle_alloc` (a full table
 is EMFILE, as Linux answers it; it was ECONNABORTED). An unconnected UDP
 `sendto` and `recvmsg` resolve `data` per call (`viv_sock_resolve`) and move the
-datagram through `sys_write_staged` / `spoor_read_on`.
+datagram through `spoor_write_on` / `spoor_read_on`.
 
 **NP-5c, the nonblocking verb.** netd, not the Spoor, decides whether an empty
 `data` read parks or answers EAGAIN, by its per-connection `nonblock` ctl verb,
@@ -2660,22 +2764,6 @@ The pattern is reserve, do the work that can fail, install last.
   (`handle_locked_unless_reserved`, [[sub-kernel-handle]]).
 
 The phenotype sites are in [[sub-kernel-vivarium]].
-
-## A shortened call, and the file that refuses one (2026-12-22)
-
-SYS_READ and SYS_WRITE stage a call past `SYS_RW_STACK` in a heap buffer charged to the Proc
-(`sys_bounce_take`, `sys_bounce_give`). With none to be had they go on with 4 KiB of stack, a
-short op. One whose Dev keeps whole messages ([[sub-kernel-dev]]) answers `-T_E_NOMEM`, and any
-other goes on with the file that was asked rather than the number, which a peer thread may have
-pointed at a message file since. A call that may be shortened asks for a buffer that is there
-(`KP_NOWAIT`, [[sub-kernel-mm-phys]]): 128 KiB in pieces of 4 KiB is 32 calls, and each would
-ask the machine for its last try. A write does not know its file yet, so it asks that way
-first, and only a file of whole messages is asked for again with the last try
-(`sys_write_staged`). A read past 4 KiB looks its file up before it stages, and stages at most
-the Dev's largest message: the buffer is the caller's budget for as long as the read waits, and
-a reader that offers a long buffer to a channel would otherwise use the budget up asleep
-(`sys_hypha.a_read_holds_one_message`). SYS_PREAD and SYS_PWRITE do not ask: no seekable Dev keeps
-whole messages. Test: `sys_hypha.calls_are_never_shortened`.
 
 ## The socket verb arms prove their ctl (2026-10-19, 17:09Z)
 

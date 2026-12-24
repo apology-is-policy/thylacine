@@ -102,6 +102,7 @@ struct Dev devzero = {
     .read     = devzero_read,
     .bread    = devzero_bread,
     .write    = devzero_write,
+    .stored   = dev_all_stored,
     .bwrite   = devzero_bwrite,
 
     .remove   = devzero_remove,

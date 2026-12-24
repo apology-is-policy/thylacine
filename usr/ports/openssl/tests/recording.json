@@ -1,0 +1,842 @@
+{
+ "version": "3.5.10",
+ "sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+ "options": [
+  "linux-aarch64",
+  "no-shared",
+  "no-module",
+  "no-dso",
+  "no-async",
+  "no-afalgeng"
+ ],
+ "env": {
+  "CTLOG_FILE": "{S}/test/ct/log_list.cnf",
+  "HARNESS_OSSL_LEVEL": "1",
+  "HARNESS_OSSL_PREFIX": "# ",
+  "OPENSSL_CONF": "{S}/apps/openssl.cnf",
+  "OPENSSL_CONF_INCLUDE": "{B}/test",
+  "OPENSSL_ENGINES": "{B}/engines",
+  "OPENSSL_MODULES": "{B}/providers"
+ },
+ "left_out": {
+  "no program": [
+   "01-test_fipsmodule_cnf: skipped: Test only supported in a fips build",
+   "01-test_symbol_presence",
+   "02-test_ordinals",
+   "02-test_windows_registry: skipped: Windows registry tests are only available on windows",
+   "03-test_fipsinstall: skipped: Test only supported in a fips build",
+   "04-test_bio_tfo: skipped: This test requires enable-tfo",
+   "05-test_rc5: skipped: rc5 is not supported by this OpenSSL build",
+   "07-test_bio_comp: skipped: No compression algorithms",
+   "20-test_cli_fips: skipped: Test only supported in a fips build with security checks",
+   "30-test_acvp: skipped: ACVP is not supported by this test",
+   "30-test_afalg: skipped: test_afalg not supported for this build",
+   "30-test_pairwise_fail: skipped: These tests are unsupported in a non fips build",
+   "70-test_certtypeext: skipped: test_certtypeext needs the dynamic engine feature enabled",
+   "70-test_comp: skipped: test_comp needs the dynamic engine feature enabled",
+   "70-test_key_share: skipped: test_key_share needs the dynamic engine feature enabled",
+   "70-test_npn: skipped: test_npn needs the dynamic engine feature enabled",
+   "70-test_renegotiation: skipped: test_renegotiation needs the dynamic engine feature enabled",
+   "70-test_sslcbcpadding: skipped: test_sslcbcpadding needs the dynamic engine feature enabled",
+   "70-test_sslcertstatus: skipped: test_sslcertstatus needs the dynamic engine feature enabled",
+   "70-test_sslextension: skipped: test_sslextension needs the dynamic engine feature enabled",
+   "70-test_sslkeylogfile: skipped: test_sslkeylogfile requires SSLKEYLOGFILE support",
+   "70-test_sslmessages: skipped: test_sslmessages needs the dynamic engine feature enabled",
+   "70-test_sslrecords: skipped: test_sslrecords needs the dynamic engine feature enabled",
+   "70-test_sslsessiontick: skipped: test_sslsessiontick needs the dynamic engine feature enabled",
+   "70-test_sslsigalgs: skipped: test_sslsigalgs needs the dynamic engine feature enabled",
+   "70-test_sslsignature: skipped: test_sslsignature needs the dynamic engine feature enabled",
+   "70-test_sslskewith0p: skipped: test_sslskewith0p needs the dynamic engine feature enabled",
+   "70-test_sslversions: skipped: test_sslversions needs the dynamic engine feature enabled",
+   "70-test_sslvertol: skipped: test_sslvertol needs the dynamic engine feature enabled",
+   "70-test_tls13alerts: skipped: test_tls13alerts needs the dynamic engine feature enabled",
+   "70-test_tls13certcomp: skipped: test_tls13certcomp needs the dynamic engine feature enabled",
+   "70-test_tls13cookie: skipped: test_tls13cookie needs the dynamic engine feature enabled",
+   "70-test_tls13downgrade: skipped: test_tls13downgrade needs the dynamic engine feature enabled",
+   "70-test_tls13hrr: skipped: test_tls13hrr needs the dynamic engine feature enabled",
+   "70-test_tls13kexmodes: skipped: test_tls13kexmodes needs the dynamic engine feature enabled",
+   "70-test_tls13messages: skipped: test_tls13messages needs the dynamic engine feature enabled",
+   "70-test_tls13psk: skipped: test_tls13psk needs the dynamic engine feature enabled",
+   "70-test_tlsextms: skipped: test_tlsextms needs the dynamic engine feature enabled",
+   "80-test_cmp_http: skipped: Tests involving local HTTP server not available in cross-compile builds",
+   "82-test_ocsp_cert_chain",
+   "82-test_tfo_cli: skipped: test_tfo_cli needs tfo enabled",
+   "90-test_async: skipped: async is not supported by this OpenSSL build",
+   "90-test_cert_comp: skipped: Certificate compression is disabled in this OpenSSL build",
+   "90-test_fipsload: skipped: Test is disabled with disabled fips",
+   "90-test_shlibload: skipped: Test only supported in a shared build",
+   "90-test_tls13secrets: skipped: test_tls13secrets is not supported in this build",
+   "95-test_external_cf_quiche: skipped: No external tests in this configuration",
+   "95-test_external_gost_engine: skipped: No external tests in this configuration",
+   "95-test_external_krb5: skipped: No external tests in this configuration",
+   "95-test_external_oqsprovider: skipped: No external tests in this configuration",
+   "95-test_external_pkcs11_provider: skipped: No external tests in this configuration",
+   "95-test_external_pyca: skipped: No external tests in this configuration",
+   "95-test_external_tlsfuzzer: skipped: No external tests in this configuration",
+   "99-test_ecstress",
+   "99-test_fuzz_acert",
+   "99-test_fuzz_asn1",
+   "99-test_fuzz_asn1parse",
+   "99-test_fuzz_bignum",
+   "99-test_fuzz_bndiv",
+   "99-test_fuzz_client",
+   "99-test_fuzz_cmp",
+   "99-test_fuzz_cms",
+   "99-test_fuzz_conf",
+   "99-test_fuzz_crl",
+   "99-test_fuzz_ct",
+   "99-test_fuzz_decoder",
+   "99-test_fuzz_dtlsclient",
+   "99-test_fuzz_dtlsserver",
+   "99-test_fuzz_hashtable",
+   "99-test_fuzz_ml-dsa",
+   "99-test_fuzz_ml-kem",
+   "99-test_fuzz_pem",
+   "99-test_fuzz_provider",
+   "99-test_fuzz_punycode",
+   "99-test_fuzz_quic_client",
+   "99-test_fuzz_quic_lcidm",
+   "99-test_fuzz_quic_rcidm",
+   "99-test_fuzz_quic_server",
+   "99-test_fuzz_quic_srtm",
+   "99-test_fuzz_server",
+   "99-test_fuzz_sl-dsa",
+   "99-test_fuzz_smime",
+   "99-test_fuzz_v3name",
+   "99-test_fuzz_x509"
+  ],
+  "the openssl app": [
+   "02-test_errstr",
+   "04-test_asn1_parse",
+   "04-test_pem_reading",
+   "15-test_dsa",
+   "15-test_dsaparam",
+   "15-test_ec",
+   "15-test_ecparam",
+   "15-test_gendh",
+   "15-test_gendhparam",
+   "15-test_gendsa",
+   "15-test_genec",
+   "15-test_genpkey",
+   "15-test_genrsa",
+   "15-test_gensm2",
+   "15-test_ml_dsa_codecs",
+   "15-test_ml_kem_codecs",
+   "15-test_mp_rsa",
+   "15-test_out_option",
+   "15-test_pkey",
+   "15-test_rsa",
+   "15-test_rsaoaep",
+   "15-test_rsapss",
+   "15-test_rsax931",
+   "20-test_app",
+   "20-test_app_s_client",
+   "20-test_cli_list",
+   "20-test_dgst",
+   "20-test_dhparam",
+   "20-test_dhparam_check",
+   "20-test_enc",
+   "20-test_enc_more",
+   "20-test_kdf",
+   "20-test_legacy_okay",
+   "20-test_mac",
+   "20-test_nocache",
+   "20-test_passwd",
+   "20-test_pkeyutl",
+   "20-test_rand_config",
+   "20-test_speed",
+   "20-test_spkac",
+   "25-test_crl",
+   "25-test_eai_data",
+   "25-test_pkcs7",
+   "25-test_pkcs8",
+   "25-test_req",
+   "25-test_rusext",
+   "25-test_sid",
+   "25-test_verify",
+   "25-test_verify_store",
+   "25-test_x509",
+   "30-test_ml_dsa",
+   "40-test_rehash",
+   "60-test_x509_store",
+   "61-test_bio_readbuffer",
+   "79-test_http",
+   "80-test_ca",
+   "80-test_cms",
+   "80-test_ocsp",
+   "80-test_pkcs12",
+   "80-test_policy_tree",
+   "80-test_ssl_old",
+   "80-test_tsa",
+   "81-test_cmp_cli",
+   "90-test_store",
+   "90-test_store_cases",
+   "91-test_pkey_check"
+  ],
+  "another program": []
+ },
+ "recipes": [
+  {"name": "01-test_abort", "runs": [
+   {"argv": ["{B}/test/aborttest"], "fails": true}]},
+  {"name": "01-test_sanity", "runs": [
+   {"argv": ["{B}/test/sanitytest"]}]},
+  {"name": "01-test_test", "runs": [
+   {"argv": ["{B}/test/test_test"]}]},
+  {"name": "02-test_byteorder", "runs": [
+   {"argv": ["{B}/test/byteorder_test"]}]},
+  {"name": "02-test_conf_parse_list", "runs": [
+   {"argv": ["{B}/test/conf_parse_list_test"]}]},
+  {"name": "02-test_internal_context", "runs": [
+   {"argv": ["{B}/test/context_internal_test"]}]},
+  {"name": "02-test_internal_ctype", "runs": [
+   {"argv": ["{B}/test/ctype_internal_test"]}]},
+  {"name": "02-test_internal_exts", "runs": [
+   {"argv": ["{B}/test/ext_internal_test"]}]},
+  {"name": "02-test_internal_keymgmt", "runs": [
+   {"argv": ["{B}/test/keymgmt_internal_test", "{S}/test/certs/ee-cert.pem"], "env": {"OPENSSL_MODULES": "{B}/test"}}]},
+  {"name": "02-test_internal_provider", "runs": [
+   {"argv": ["{B}/test/provider_internal_test"], "env": {"OPENSSL_CONF": "{B}/test/provider_internal_test.cnf", "OPENSSL_MODULES": "{B}/test"}}]},
+  {"name": "02-test_lhash", "runs": [
+   {"argv": ["{B}/test/lhash_test"]}]},
+  {"name": "02-test_list", "runs": [
+   {"argv": ["{B}/test/list_test"]}]},
+  {"name": "02-test_localetest", "runs": [
+   {"argv": ["{B}/test/evp_pkey_ctx_new_from_name"]},
+   {"argv": ["{B}/test/localetest"]},
+   {"argv": ["{B}/test/localetest"], "env": {"LANG": "tr_TR.UTF-8"}}]},
+  {"name": "02-test_priority_queue", "runs": [
+   {"argv": ["{B}/test/priority_queue_test"]}]},
+  {"name": "02-test_rbtree", "runs": [
+   {"argv": ["{B}/test/ossl_rbtree_test"]}]},
+  {"name": "02-test_safe_math", "runs": [
+   {"argv": ["{B}/test/safe_math_test"]},
+   {"argv": ["{B}/test/safe_math_test_no_builtin"]}]},
+  {"name": "02-test_sparse_array", "runs": [
+   {"argv": ["{B}/test/sparse_array_test"]}]},
+  {"name": "02-test_stack", "runs": [
+   {"argv": ["{B}/test/stack_test"]}]},
+  {"name": "02-test_strtoul", "runs": [
+   {"argv": ["{B}/test/strtoultest"]}]},
+  {"name": "02-test_time", "runs": [
+   {"argv": ["{B}/test/time_test"]}]},
+  {"name": "03-test_evp_extra_ml_kem", "runs": [
+   {"argv": ["{B}/test/ml_kem_evp_extra_test"]},
+   {"argv": ["{B}/test/ml_kem_evp_extra_test", "-test-rand"]}]},
+  {"name": "03-test_exdata", "runs": [
+   {"argv": ["{B}/test/exdatatest"]}]},
+  {"name": "03-test_internal_asn1", "runs": [
+   {"argv": ["{B}/test/asn1_internal_test"]}]},
+  {"name": "03-test_internal_asn1_dsa", "runs": [
+   {"argv": ["{B}/test/asn1_dsa_internal_test"]}]},
+  {"name": "03-test_internal_bn", "runs": [
+   {"argv": ["{B}/test/bn_internal_test"]}]},
+  {"name": "03-test_internal_chacha", "runs": [
+   {"argv": ["{B}/test/chacha_internal_test"]}]},
+  {"name": "03-test_internal_curve448", "runs": [
+   {"argv": ["{B}/test/curve448_internal_test"]}]},
+  {"name": "03-test_internal_ec", "runs": [
+   {"argv": ["{B}/test/ec_internal_test"]}]},
+  {"name": "03-test_internal_ffc", "runs": [
+   {"argv": ["{B}/test/ffc_internal_test"]}]},
+  {"name": "03-test_internal_mdc2", "runs": [
+   {"argv": ["{B}/test/mdc2_internal_test"]}]},
+  {"name": "03-test_internal_ml_kem", "runs": [
+   {"argv": ["{B}/test/ml_kem_internal_test"]}]},
+  {"name": "03-test_internal_modes", "runs": [
+   {"argv": ["{B}/test/modes_internal_test"]}]},
+  {"name": "03-test_internal_namemap", "runs": [
+   {"argv": ["{B}/test/namemap_internal_test"]}]},
+  {"name": "03-test_internal_poly1305", "runs": [
+   {"argv": ["{B}/test/poly1305_internal_test"]}]},
+  {"name": "03-test_internal_rsa_sp800_56b", "runs": [
+   {"argv": ["{B}/test/rsa_sp800_56b_test"]}]},
+  {"name": "03-test_internal_siphash", "runs": [
+   {"argv": ["{B}/test/siphash_internal_test"]}]},
+  {"name": "03-test_internal_sm2", "runs": [
+   {"argv": ["{B}/test/sm2_internal_test"]}]},
+  {"name": "03-test_internal_sm3", "runs": [
+   {"argv": ["{B}/test/sm3_internal_test"]}]},
+  {"name": "03-test_internal_sm4", "runs": [
+   {"argv": ["{B}/test/sm4_internal_test"]}]},
+  {"name": "03-test_internal_ssl_cert_table", "runs": [
+   {"argv": ["{B}/test/ssl_cert_table_internal_test"]}]},
+  {"name": "03-test_internal_x509", "runs": [
+   {"argv": ["{B}/test/x509_internal_test"]}]},
+  {"name": "03-test_params_api", "runs": [
+   {"argv": ["{B}/test/params_api_test"]}]},
+  {"name": "03-test_property", "runs": [
+   {"argv": ["{B}/test/property_test"]},
+   {"argv": ["{B}/test/user_property_test"]}]},
+  {"name": "03-test_ui", "runs": [
+   {"argv": ["{B}/test/uitest"]}]},
+  {"name": "04-test_asn1_decode", "runs": [
+   {"argv": ["{B}/test/asn1_decode_test"]}]},
+  {"name": "04-test_asn1_encode", "runs": [
+   {"argv": ["{B}/test/asn1_encode_test"]}]},
+  {"name": "04-test_asn1_stable_parse", "runs": [
+   {"argv": ["{B}/test/asn1_stable_parse_test", "-config", "{S}/test/recipes/04-test_asn1_stable_parse_data/asn1_stable_parse.cnf"]}]},
+  {"name": "04-test_asn1_string_table", "runs": [
+   {"argv": ["{B}/test/asn1_string_table_test"]}]},
+  {"name": "04-test_bio_callback", "runs": [
+   {"argv": ["{B}/test/bio_callback_test"]}]},
+  {"name": "04-test_bio_core", "runs": [
+   {"argv": ["{B}/test/bio_core_test"]}]},
+  {"name": "04-test_bio_dgram", "runs": [
+   {"argv": ["{B}/test/bio_dgram_test"]}]},
+  {"name": "04-test_bioprint", "runs": [
+   {"argv": ["{B}/test/bioprinttest"]}]},
+  {"name": "04-test_conf", "runs": [
+   {"argv": ["{B}/test/confdump", "{S}/test/recipes/04-test_conf_data/dollarid_off.cnf"], "stdout": "{S}/test/recipes/04-test_conf_data/dollarid_off.txt"},
+   {"argv": ["{B}/test/confdump", "{S}/test/recipes/04-test_conf_data/dollarid_on.cnf"], "stdout": "{S}/test/recipes/04-test_conf_data/dollarid_on.txt"},
+   {"argv": ["{B}/test/confdump", "{S}/test/recipes/04-test_conf_data/oversized_line.cnf"], "stdout": "{S}/test/recipes/04-test_conf_data/oversized_line.txt"}]},
+  {"name": "04-test_encoder_decoder", "runs": [
+   {"argv": ["{B}/test/endecode_test", "-rsa", "{S}/test/certs/ee-key.pem", "-pss", "{S}/test/certs/ca-pss-key.pem", "-config", "{S}/test/default.cnf", "-provider", "default"]},
+   {"argv": ["{B}/test/endecode_test", "-rsa", "{S}/test/certs/ee-key.pem", "-pss", "{S}/test/certs/ca-pss-key.pem", "-context", "-config", "{S}/test/default.cnf", "-provider", "default"]}]},
+  {"name": "04-test_encoder_decoder_legacy", "runs": [
+   {"argv": ["{B}/test/endecoder_legacy_test", "{S}/test/certs/ee-key.pem", "{S}/test/certs/dhk2048.pem"], "env": {"OPENSSL_CONF": "{S}/test/default.cnf"}}]},
+  {"name": "04-test_err", "runs": [
+   {"argv": ["{B}/test/errtest"]}]},
+  {"name": "04-test_hexstring", "runs": [
+   {"argv": ["{B}/test/hexstr_test"]}]},
+  {"name": "04-test_membio", "runs": [
+   {"argv": ["{B}/test/membio_test"]}]},
+  {"name": "04-test_nodefltctx", "runs": [
+   {"argv": ["{B}/test/nodefltctxtest"], "env": {"OPENSSL_CONF": "{S}/test/null.cnf"}}]},
+  {"name": "04-test_param_build", "runs": [
+   {"argv": ["{B}/test/param_build_test"]}]},
+  {"name": "04-test_params", "runs": [
+   {"argv": ["{B}/test/params_test"]}]},
+  {"name": "04-test_params_conversion", "runs": [
+   {"argv": ["{B}/test/params_conversion_test", "{S}/test/recipes/04-test_params_conversion_data/native_types.txt"]}]},
+  {"name": "04-test_pem_read_depr", "runs": [
+   {"argv": ["{B}/test/pem_read_depr_test", "{S}/test/recipes/04-test_pem_read_depr_data"]}]},
+  {"name": "04-test_provfetch", "runs": [
+   {"argv": ["{B}/test/provfetchtest"]}]},
+  {"name": "04-test_provider", "runs": [
+   {"argv": ["{B}/test/provider_test"]},
+   {"argv": ["{B}/test/provider_test", "-loaded"], "env": {"OPENSSL_MODULES": "{B}/test"}}]},
+  {"name": "04-test_provider_default_search_path", "runs": [
+   {"argv": ["{B}/test/provider_default_search_path_test"], "env": {"OPENSSL_CONF": "/dev/null"}}]},
+  {"name": "04-test_provider_fallback", "runs": [
+   {"argv": ["{B}/test/provider_fallback_test"], "env": {"OPENSSL_CONF": "/dev/null"}}]},
+  {"name": "04-test_provider_pkey", "runs": [
+   {"argv": ["{B}/test/provider_pkey_test"], "env": {"OPENSSL_CONF": "/dev/null"}}]},
+  {"name": "04-test_punycode", "runs": [
+   {"argv": ["{B}/test/punycode_test"]}]},
+  {"name": "04-test_upcalls", "runs": [
+   {"argv": ["{B}/test/upcallstest"]}]},
+  {"name": "05-test_bf", "runs": [
+   {"argv": ["{B}/test/bftest"]}]},
+  {"name": "05-test_cast", "runs": [
+   {"argv": ["{B}/test/casttest"]}]},
+  {"name": "05-test_cmac", "runs": [
+   {"argv": ["{B}/test/cmactest"]}]},
+  {"name": "05-test_des", "runs": [
+   {"argv": ["{B}/test/destest"]}]},
+  {"name": "05-test_hmac", "runs": [
+   {"argv": ["{B}/test/hmactest"]}]},
+  {"name": "05-test_idea", "runs": [
+   {"argv": ["{B}/test/ideatest"]}]},
+  {"name": "05-test_pbe", "runs": [
+   {"argv": ["{B}/test/pbetest"], "env": {"OPENSSL_CONF": "{S}/test/default-and-legacy.cnf"}}]},
+  {"name": "05-test_rand", "runs": [
+   {"argv": ["{B}/test/rand_test", "{S}/test/default.cnf"]},
+   {"argv": ["{B}/test/drbgtest"]},
+   {"argv": ["{B}/test/rand_status_test"]}]},
+  {"name": "05-test_rc2", "runs": [
+   {"argv": ["{B}/test/rc2test"]}]},
+  {"name": "05-test_rc4", "runs": [
+   {"argv": ["{B}/test/rc4test"]}]},
+  {"name": "06-test_algorithmid", "runs": [
+   {"argv": ["{B}/test/algorithmid_test", "-x509", "{S}/test/certs/ee-cert.pem", "{S}/test/certs/ca-cert.pem"]},
+   {"argv": ["{B}/test/algorithmid_test", "-x509", "{S}/test/certs/ee-cert-ec-explicit.pem", "{S}/test/certs/ca-cert-ec-named.pem"]},
+   {"argv": ["{B}/test/algorithmid_test", "-x509", "{S}/test/certs/ee-cert-ec-named-explicit.pem", "{S}/test/certs/ca-cert-ec-explicit.pem"]},
+   {"argv": ["{B}/test/algorithmid_test", "-x509", "{S}/test/certs/ee-cert-ec-named-named.pem", "{S}/test/certs/ca-cert-ec-named.pem"]},
+   {"argv": ["{B}/test/algorithmid_test", "-x509", "{S}/test/certs/ee-cert2.pem", "{S}/test/certs/ca-cert2.pem"]},
+   {"argv": ["{B}/test/algorithmid_test", "-x509", "{S}/test/certs/server-ecdsa-brainpoolP256r1-cert.pem", "{S}/test/certs/rootcert.pem"]},
+   {"argv": ["{B}/test/algorithmid_test", "-spki", "{S}/test/testdsapub.pem"]},
+   {"argv": ["{B}/test/algorithmid_test", "-spki", "{S}/test/testecpub-p256.pem"]},
+   {"argv": ["{B}/test/algorithmid_test", "-spki", "{S}/test/tested25519pub.pem"]},
+   {"argv": ["{B}/test/algorithmid_test", "-spki", "{S}/test/tested448pub.pem"]},
+   {"argv": ["{B}/test/algorithmid_test", "-spki", "{S}/test/testrsapub.pem"]}]},
+  {"name": "06-test_rdcpu_sanity", "runs": [
+   {"argv": ["{B}/test/rdcpu_sanitytest"]}]},
+  {"name": "10-test_bn", "runs": [
+   {"argv": ["{B}/test/bntest", "{S}/test/recipes/10-test_bn_data/bnexp.txt"]},
+   {"argv": ["{B}/test/bntest", "{S}/test/recipes/10-test_bn_data/bnmod.txt"]},
+   {"argv": ["{B}/test/bntest", "{S}/test/recipes/10-test_bn_data/bnmul.txt"]},
+   {"argv": ["{B}/test/bntest", "{S}/test/recipes/10-test_bn_data/bnshift.txt"]},
+   {"argv": ["{B}/test/bntest", "{S}/test/recipes/10-test_bn_data/bnsum.txt"]},
+   {"argv": ["{B}/test/bntest", "{S}/test/recipes/10-test_bn_data/bngcd.txt"]},
+   {"argv": ["{B}/test/bntest"]}]},
+  {"name": "10-test_exp", "runs": [
+   {"argv": ["{B}/test/exptest"]}]},
+  {"name": "15-test_dh", "runs": [
+   {"argv": ["{B}/test/dhtest"]}]},
+  {"name": "15-test_ecdsa", "runs": [
+   {"argv": ["{B}/test/ecdsatest"]}]},
+  {"name": "15-test_sha", "runs": [
+   {"argv": ["{B}/test/sha_test"]}]},
+  {"name": "25-test_d2i", "runs": [
+   {"argv": ["{B}/test/d2i_test", "X509", "decode", "{S}/test/d2i-tests/bad_cert.der"]},
+   {"argv": ["{B}/test/d2i_test", "GENERAL_NAME", "decode", "{S}/test/d2i-tests/bad_generalname.der"]},
+   {"argv": ["{B}/test/d2i_test", "ASN1_ANY", "BIO", "{S}/test/d2i-tests/bad_bio.der"]},
+   {"argv": ["{B}/test/d2i_test", "ASN1_ANY", "OK", "{S}/test/d2i-tests/high_tag.der"]},
+   {"argv": ["{B}/test/d2i_test", "ASN1_INTEGER", "decode", "{S}/test/d2i-tests/high_tag.der"]},
+   {"argv": ["{B}/test/d2i_test", "ASN1_INTEGER", "OK", "{S}/test/d2i-tests/int0.der"]},
+   {"argv": ["{B}/test/d2i_test", "ASN1_INTEGER", "OK", "{S}/test/d2i-tests/int1.der"]},
+   {"argv": ["{B}/test/d2i_test", "ASN1_INTEGER", "OK", "{S}/test/d2i-tests/intminus1.der"]},
+   {"argv": ["{B}/test/d2i_test", "ASN1_ANY", "OK", "{S}/test/d2i-tests/int0.der"]},
+   {"argv": ["{B}/test/d2i_test", "ASN1_ANY", "OK", "{S}/test/d2i-tests/int1.der"]},
+   {"argv": ["{B}/test/d2i_test", "ASN1_ANY", "OK", "{S}/test/d2i-tests/intminus1.der"]},
+   {"argv": ["{B}/test/d2i_test", "ASN1_INTEGER", "decode", "{S}/test/d2i-tests/bad-int-pad0.der"]},
+   {"argv": ["{B}/test/d2i_test", "ASN1_INTEGER", "decode", "{S}/test/d2i-tests/bad-int-padminus1.der"]},
+   {"argv": ["{B}/test/d2i_test", "CMS_ContentInfo", "decode", "{S}/test/d2i-tests/bad-cms.der"]}]},
+  {"name": "30-test_aesgcm", "runs": [
+   {"argv": ["{B}/test/aesgcmtest"]}]},
+  {"name": "30-test_defltfips", "runs": [
+   {"argv": ["{B}/test/defltfips_test"], "env": {"OPENSSL_CONF": "{S}/test/default.cnf"}}]},
+  {"name": "30-test_engine", "runs": [
+   {"argv": ["{B}/test/enginetest", "{S}/test/certs/root-cert.pem"]}]},
+  {"name": "30-test_evp", "runs": [
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_aes_ccm_cavs.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_aes_common.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_aes_cts.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_aes_wrap.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_aes_stitched.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_des3_common.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_hkdf.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_kbkdf_counter.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_kbkdf_kmac.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_pbkdf1.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_pbkdf2.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_ss.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_ssh.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_tls12_prf.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_tls13_kdf.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_x942.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_x963.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmac_common.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmd_sha.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppbe_pbkdf2.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_kdf_hkdf.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_kdf_tls1_prf_fips.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_rsa.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_rsa_common.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_rsa_kem.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_rsa_sigalg.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evprand.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ffdhe.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_dh.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_x942_des.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmac_cmac_des.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_slh_dsa_keygen.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_slh_dsa_siggen.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_slh_dsa_sigver.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_dsa.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_dsa_sigalg.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ecx.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ecx_sigalg.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_mismatch_ecx.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ecc.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ecdh.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ecdsa.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ecdsa_sigalg.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_kas.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_mismatch.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_dsa_keygen.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_dsa_siggen.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_dsa_sigver.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_dsa_44_wycheproof_sign.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_dsa_44_wycheproof_verify.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_dsa_65_wycheproof_sign.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_dsa_65_wycheproof_verify.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_dsa_87_wycheproof_sign.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_dsa_87_wycheproof_verify.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_kem_512_keygen.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_kem_512_encap.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_kem_512_decap.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_kem_768_keygen.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_kem_768_encap.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_kem_768_decap.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_kem_1024_keygen.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_kem_1024_encap.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_kem_1024_decap.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_kem_keygen.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ml_kem_encap_decap.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_mlx_kem_ecx.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_mlx_kem_ec.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_aes_ocb.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_aria.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_bf.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_camellia.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_camellia_cts.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_cast5.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_chacha.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_des.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_idea.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_rc2.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_rc4.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_rc4_stitched.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_rc5.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_seed.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_sm4.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpencod.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_krb5.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_scrypt.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_tls11_prf.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_hmac_drbg.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmac_blake.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmac_poly1305.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmac_siphash.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmac_sm3.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmd_blake.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmd_md.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmd_mdc2.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmd_ripemd.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmd_sm3.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpmd_whirlpool.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppbe_scrypt.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppbe_pkcs12.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_kdf_scrypt.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_kdf_tls1_prf.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_brainpool.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ecdsa_rfc6979.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_ecx_kem.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_dsa_rfc6979.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evppkey_sm2.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_aes_gcm_siv.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpciph_aes_siv.txt"]},
+   {"argv": ["{B}/test/evp_test", "-config", "{S}/test/default-and-legacy.cnf", "{S}/test/recipes/30-test_evp_data/evpkdf_argon2.txt"]}]},
+  {"name": "30-test_evp_byname", "runs": [
+   {"argv": ["{B}/test/evp_byname_test"]}]},
+  {"name": "30-test_evp_extra", "runs": [
+   {"argv": ["{B}/test/evp_extra_test"]},
+   {"argv": ["{B}/test/evp_extra_test", "-config", "{S}/test/default-for-evptest.cnf"], "env": {"OPENSSL_CONF": "{S}/test/default-for-evptest.cnf"}},
+   {"argv": ["{B}/test/evp_extra_test", "-context"]},
+   {"argv": ["{B}/test/evp_extra_test2"]}]},
+  {"name": "30-test_evp_fetch_prov", "runs": [
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-defaultctx"]},
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-type", "digest", "-config", "{S}/test/default.cnf"], "env": {"OPENSSL_CONF": ""}},
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-type", "digest", "-config", "{S}/test/default.cnf", "default"], "env": {"OPENSSL_CONF": ""}},
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-type", "digest", "-config", "{S}/test/default.cnf", "-property", "provider=default", "default"], "env": {"OPENSSL_CONF": ""}},
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-type", "digest", "-config", "{S}/test/default.cnf", "-property", "provider!=fips", "default"], "env": {"OPENSSL_CONF": ""}},
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-type", "digest", "-config", "{S}/test/default.cnf", "-property", "provider!=default", "-fetchfail", "default"], "env": {"OPENSSL_CONF": ""}},
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-type", "digest", "-config", "{S}/test/default.cnf", "-property", "provider=fips", "-fetchfail", "default"], "env": {"OPENSSL_CONF": ""}},
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-type", "cipher", "-config", "{S}/test/default.cnf"], "env": {"OPENSSL_CONF": ""}},
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-type", "cipher", "-config", "{S}/test/default.cnf", "default"], "env": {"OPENSSL_CONF": ""}},
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-type", "cipher", "-config", "{S}/test/default.cnf", "-property", "provider=default", "default"], "env": {"OPENSSL_CONF": ""}},
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-type", "cipher", "-config", "{S}/test/default.cnf", "-property", "provider!=fips", "default"], "env": {"OPENSSL_CONF": ""}},
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-type", "cipher", "-config", "{S}/test/default.cnf", "-property", "provider!=default", "-fetchfail", "default"], "env": {"OPENSSL_CONF": ""}},
+   {"argv": ["{B}/test/evp_fetch_prov_test", "-type", "cipher", "-config", "{S}/test/default.cnf", "-property", "provider=fips", "-fetchfail", "default"], "env": {"OPENSSL_CONF": ""}}]},
+  {"name": "30-test_evp_kdf", "runs": [
+   {"argv": ["{B}/test/evp_kdf_test"]}]},
+  {"name": "30-test_evp_libctx", "runs": [
+   {"argv": ["{B}/test/evp_libctx_test", "-config", "{S}/test/default.cnf"]},
+   {"argv": ["{B}/test/evp_libctx_test", "-config", "{S}/test/default-and-legacy.cnf"]}]},
+  {"name": "30-test_evp_pkey_dhkem", "runs": [
+   {"argv": ["{B}/test/evp_pkey_dhkem_test"]}]},
+  {"name": "30-test_evp_pkey_dparam", "runs": [
+   {"argv": ["{B}/test/evp_pkey_dparams_test"]}]},
+  {"name": "30-test_evp_pkey_provided", "runs": [
+   {"argv": ["{B}/test/evp_pkey_provided_test", "{S}/test/recipes/30-test_evp_pkey_provided"]}]},
+  {"name": "30-test_evp_skey", "runs": [
+   {"argv": ["{B}/test/evp_skey_test"]}]},
+  {"name": "30-test_evp_xof", "runs": [
+   {"argv": ["{B}/test/evp_xof_test"]}]},
+  {"name": "30-test_hpke", "runs": [
+   {"argv": ["{B}/test/hpke_test"]}]},
+  {"name": "30-test_pbelu", "runs": [
+   {"argv": ["{B}/test/pbelutest"]}]},
+  {"name": "30-test_pkey_meth", "runs": [
+   {"argv": ["{B}/test/pkey_meth_test"]}]},
+  {"name": "30-test_pkey_meth_kdf", "runs": [
+   {"argv": ["{B}/test/pkey_meth_kdf_test"]}]},
+  {"name": "30-test_prov_config", "runs": [
+   {"argv": ["{B}/test/prov_config_test", "{S}/test/default.cnf", "{S}/test/recursive.cnf", "{S}/test/pathed.cnf"]}]},
+  {"name": "30-test_provider_status", "runs": [
+   {"argv": ["{B}/test/provider_status_test", "-provider_name", "null"]},
+   {"argv": ["{B}/test/provider_status_test", "-provider_name", "base"]},
+   {"argv": ["{B}/test/provider_status_test", "-provider_name", "default"]},
+   {"argv": ["{B}/test/provider_status_test", "-provider_name", "legacy"]}]},
+  {"name": "30-test_slh_dsa", "runs": [
+   {"argv": ["{B}/test/slh_dsa_test"]}]},
+  {"name": "60-test_x509_acert", "runs": [
+   {"argv": ["{B}/test/x509_acert_test", "{S}/test/certs/acert.pem", "{S}/test/certs/acert_ietf.pem", "{S}/test/certs/acert_bc1.pem", "{S}/test/certs/acert_bc2.pem"]}]},
+  {"name": "60-test_x509_check_cert_pkey", "runs": [
+   {"argv": ["{B}/test/x509_check_cert_pkey_test", "{S}/test/certs/servercert.pem", "{S}/test/certs/serverkey.pem", "cert", "ok"]},
+   {"argv": ["{B}/test/x509_check_cert_pkey_test", "{S}/test/certs/servercert.pem", "{S}/test/certs/wrongkey.pem", "cert", "failed"]},
+   {"argv": ["{B}/test/x509_check_cert_pkey_test", "{S}/test/certs/server-dsa-cert.pem", "{S}/test/certs/server-dsa-key.pem", "cert", "ok"]},
+   {"argv": ["{B}/test/x509_check_cert_pkey_test", "{S}/test/certs/server-ecdsa-cert.pem", "{S}/test/certs/server-ecdsa-key.pem", "cert", "ok"]},
+   {"argv": ["{B}/test/x509_check_cert_pkey_test", "{S}/test/certs/ec_privkey_with_chain.pem", "5"]},
+   {"argv": ["{B}/test/x509_check_cert_pkey_test", "{S}/test/certs/x509-check.csr", "{S}/test/certs/x509-check-key.pem", "req", "ok"]},
+   {"argv": ["{B}/test/x509_check_cert_pkey_test", "{S}/test/certs/x509-check.csr", "{S}/test/certs/wrongkey.pem", "req", "failed"]},
+   {"argv": ["{B}/test/x509_check_cert_pkey_test", "{S}/test/certs/root-cert.pem", "1"]},
+   {"argv": ["{B}/test/x509_check_cert_pkey_test", "{S}/test/certs/root-key.pem", "1"]},
+   {"argv": ["{B}/test/x509_check_cert_pkey_test", "{S}/test/certs/key-pass-12345.pem", "1"]},
+   {"argv": ["{B}/test/x509_check_cert_pkey_test", "{S}/test/certs/cyrillic_crl.utf8", "1"]}]},
+  {"name": "60-test_x509_dup_cert", "runs": [
+   {"argv": ["{B}/test/x509_dup_cert_test", "{S}/test/certs/leaf.pem"]}]},
+  {"name": "60-test_x509_load_cert_file", "runs": [
+   {"argv": ["{B}/test/x509_load_cert_file_test", "{S}/test/certs/leaf-chain.pem", "{S}/test/certs/cyrillic_crl.pem"]}]},
+  {"name": "60-test_x509_req", "runs": [
+   {"argv": ["{B}/test/x509_req_test", "{S}/test/certs"]}]},
+  {"name": "60-test_x509_time", "runs": [
+   {"argv": ["{B}/test/x509_time_test"]}]},
+  {"name": "61-test_bio_addr", "runs": [
+   {"argv": ["{B}/test/bio_addr_test"]}]},
+  {"name": "61-test_bio_meth", "runs": [
+   {"argv": ["{B}/test/bio_meth_test"]}]},
+  {"name": "61-test_bio_prefix", "runs": [
+   {"argv": ["{B}/test/bio_prefix_text", "-n", "2", "-i", "1:32", "-p", "1:FOO", "-i", "0:3"], "stdin": "{S}/test/recipes/61-test_bio_prefix_data/in1.txt", "stdout": "{S}/test/recipes/61-test_bio_prefix_data/out1.txt"},
+   {"argv": ["{B}/test/bio_prefix_text", "-n", "1"], "stdin": "{S}/test/recipes/61-test_bio_prefix_data/in2.txt", "stdout": "{S}/test/recipes/61-test_bio_prefix_data/in2.txt"}]},
+  {"name": "61-test_bio_pw_callback", "runs": [
+   {"argv": ["{B}/test/bio_pw_callback_test", "-keyfile", "{S}/test/recipes/61-test_bio_pw_callback_data/private_key.pem"]}]},
+  {"name": "65-test_cmp_asn", "runs": [
+   {"argv": ["{B}/test/cmp_asn_test"]}]},
+  {"name": "65-test_cmp_client", "runs": [
+   {"argv": ["{B}/test/cmp_client_test", "{S}/test/recipes/65-test_cmp_client_data/server.key", "{S}/test/recipes/65-test_cmp_client_data/server.crt", "{S}/test/recipes/65-test_cmp_client_data/client.key", "{S}/test/recipes/65-test_cmp_client_data/client.crt", "{S}/test/recipes/65-test_cmp_client_data/client.csr", "none"]},
+   {"argv": ["{B}/test/cmp_client_test", "{S}/test/recipes/65-test_cmp_client_data/server.key", "{S}/test/recipes/65-test_cmp_client_data/server.crt", "{S}/test/recipes/65-test_cmp_client_data/client.key", "{S}/test/recipes/65-test_cmp_client_data/client.crt", "{S}/test/recipes/65-test_cmp_client_data/client.csr", "default", "{S}/test/default.cnf"]}]},
+  {"name": "65-test_cmp_ctx", "runs": [
+   {"argv": ["{B}/test/cmp_ctx_test"]}]},
+  {"name": "65-test_cmp_hdr", "runs": [
+   {"argv": ["{B}/test/cmp_hdr_test"]}]},
+  {"name": "65-test_cmp_msg", "runs": [
+   {"argv": ["{B}/test/cmp_extracerts_dos_test"]},
+   {"argv": ["{B}/test/cmp_msg_test", "{S}/test/recipes/65-test_cmp_msg_data/new.key", "{S}/test/recipes/65-test_cmp_msg_data/server.crt", "{S}/test/recipes/65-test_cmp_msg_data/pkcs10.der", "none"]},
+   {"argv": ["{B}/test/cmp_msg_test", "{S}/test/recipes/65-test_cmp_msg_data/new.key", "{S}/test/recipes/65-test_cmp_msg_data/server.crt", "{S}/test/recipes/65-test_cmp_msg_data/pkcs10.der", "default", "{S}/test/default.cnf"]}]},
+  {"name": "65-test_cmp_protect", "runs": [
+   {"argv": ["{B}/test/cmp_protect_test", "{S}/test/recipes/65-test_cmp_protect_data/prot_RSA.pem", "{S}/test/recipes/65-test_cmp_protect_data/IR_protected.der", "{S}/test/recipes/65-test_cmp_protect_data/prot_Ed.pem", "{S}/test/recipes/65-test_cmp_protect_data/GENM_protected_Ed.der", "{S}/test/recipes/65-test_cmp_protect_data/IR_unprotected.der", "{S}/test/recipes/65-test_cmp_protect_data/IP_PBM.der", "{S}/test/recipes/65-test_cmp_protect_data/server.crt", "{S}/test/recipes/65-test_cmp_protect_data/server.pem", "{S}/test/recipes/65-test_cmp_protect_data/EndEntity1.crt", "{S}/test/recipes/65-test_cmp_protect_data/EndEntity2.crt", "{S}/test/recipes/65-test_cmp_protect_data/Root_CA.crt", "{S}/test/recipes/65-test_cmp_protect_data/Intermediate_CA.crt", "none"]},
+   {"argv": ["{B}/test/cmp_protect_test", "{S}/test/recipes/65-test_cmp_protect_data/prot_RSA.pem", "{S}/test/recipes/65-test_cmp_protect_data/IR_protected.der", "{S}/test/recipes/65-test_cmp_protect_data/prot_Ed.pem", "{S}/test/recipes/65-test_cmp_protect_data/GENM_protected_Ed.der", "{S}/test/recipes/65-test_cmp_protect_data/IR_unprotected.der", "{S}/test/recipes/65-test_cmp_protect_data/IP_PBM.der", "{S}/test/recipes/65-test_cmp_protect_data/server.crt", "{S}/test/recipes/65-test_cmp_protect_data/server.pem", "{S}/test/recipes/65-test_cmp_protect_data/EndEntity1.crt", "{S}/test/recipes/65-test_cmp_protect_data/EndEntity2.crt", "{S}/test/recipes/65-test_cmp_protect_data/Root_CA.crt", "{S}/test/recipes/65-test_cmp_protect_data/Intermediate_CA.crt", "default", "{S}/test/default.cnf"]}]},
+  {"name": "65-test_cmp_server", "runs": [
+   {"argv": ["{B}/test/cmp_server_test", "{S}/test/recipes/65-test_cmp_server_data/CR_protected_PBM_1234.der", "none"]},
+   {"argv": ["{B}/test/cmp_server_test", "{S}/test/recipes/65-test_cmp_server_data/CR_protected_PBM_1234.der", "default", "{S}/test/default.cnf"]}]},
+  {"name": "65-test_cmp_status", "runs": [
+   {"argv": ["{B}/test/cmp_status_test"]}]},
+  {"name": "65-test_cmp_vfy", "runs": [
+   {"argv": ["{B}/test/cmp_vfy_test", "{S}/test/recipes/65-test_cmp_vfy_data/server.crt", "{S}/test/recipes/65-test_cmp_vfy_data/client.crt", "{S}/test/recipes/65-test_cmp_vfy_data/EndEntity1.crt", "{S}/test/recipes/65-test_cmp_vfy_data/EndEntity2.crt", "{S}/test/recipes/65-test_cmp_vfy_data/Root_CA.crt", "{S}/test/recipes/65-test_cmp_vfy_data/Intermediate_CA.crt", "{S}/test/recipes/65-test_cmp_vfy_data/IR_protected.der", "{S}/test/recipes/65-test_cmp_vfy_data/IR_unprotected.der", "{S}/test/recipes/65-test_cmp_vfy_data/IP_waitingStatus_PBM.der", "{S}/test/recipes/65-test_cmp_vfy_data/IR_rmprotection.der", "{S}/test/recipes/65-test_cmp_vfy_data/insta.cert.pem", "{S}/test/recipes/65-test_cmp_vfy_data/insta_ca.cert.pem", "{S}/test/recipes/65-test_cmp_vfy_data/IR_protected_0_extraCerts.der", "{S}/test/recipes/65-test_cmp_vfy_data/IR_protected_2_extraCerts.der", "none"]},
+   {"argv": ["{B}/test/cmp_vfy_test", "{S}/test/recipes/65-test_cmp_vfy_data/server.crt", "{S}/test/recipes/65-test_cmp_vfy_data/client.crt", "{S}/test/recipes/65-test_cmp_vfy_data/EndEntity1.crt", "{S}/test/recipes/65-test_cmp_vfy_data/EndEntity2.crt", "{S}/test/recipes/65-test_cmp_vfy_data/Root_CA.crt", "{S}/test/recipes/65-test_cmp_vfy_data/Intermediate_CA.crt", "{S}/test/recipes/65-test_cmp_vfy_data/IR_protected.der", "{S}/test/recipes/65-test_cmp_vfy_data/IR_unprotected.der", "{S}/test/recipes/65-test_cmp_vfy_data/IP_waitingStatus_PBM.der", "{S}/test/recipes/65-test_cmp_vfy_data/IR_rmprotection.der", "{S}/test/recipes/65-test_cmp_vfy_data/insta.cert.pem", "{S}/test/recipes/65-test_cmp_vfy_data/insta_ca.cert.pem", "{S}/test/recipes/65-test_cmp_vfy_data/IR_protected_0_extraCerts.der", "{S}/test/recipes/65-test_cmp_vfy_data/IR_protected_2_extraCerts.der", "default", "{S}/test/default.cnf"]}]},
+  {"name": "66-test_ossl_store", "runs": [
+   {"argv": ["{B}/test/ossl_store_test", "-dir", "{S}/test", "-in", "testrsa.pem", "-sm2", "certs/sm2-root.crt", "-data", "{S}/test/recipes/66-test_ossl_store_data"]}]},
+  {"name": "70-test_asyncio", "runs": [
+   {"argv": ["{B}/test/asynciotest", "{S}/apps/server.pem", "{S}/apps/server.pem"]}]},
+  {"name": "70-test_bad_dtls", "runs": [
+   {"argv": ["{B}/test/bad_dtls_test"]}]},
+  {"name": "70-test_clienthello", "runs": [
+   {"argv": ["{B}/test/clienthellotest"]}]},
+  {"name": "70-test_packet", "runs": [
+   {"argv": ["{B}/test/packettest"]}]},
+  {"name": "70-test_quic_cfq", "runs": [
+   {"argv": ["{B}/test/quic_cfq_test"]}]},
+  {"name": "70-test_quic_fc", "runs": [
+   {"argv": ["{B}/test/quic_fc_test"]}]},
+  {"name": "70-test_quic_fifd", "runs": [
+   {"argv": ["{B}/test/quic_fifd_test"]}]},
+  {"name": "70-test_quic_lcidm", "runs": [
+   {"argv": ["{B}/test/quic_lcidm_test"]}]},
+  {"name": "70-test_quic_multistream", "runs": [
+   {"argv": ["{B}/test/quic_multistream_test", "{S}/test/certs/servercert.pem", "{S}/test/certs/serverkey.pem"], "env": {"OSSL_QFILTER": "* -quic:unknown_event quic:another_unknown_event", "QLOGDIR": "qlog-output"}}]},
+  {"name": "70-test_quic_qlog", "runs": [
+   {"argv": ["{B}/test/quic_qlog_test"]}]},
+  {"name": "70-test_quic_radix", "runs": [
+   {"argv": ["{B}/test/quic_radix_test", "{S}/test/certs/servercert.pem", "{S}/test/certs/serverkey.pem"]}]},
+  {"name": "70-test_quic_rcidm", "runs": [
+   {"argv": ["{B}/test/quic_rcidm_test"]}]},
+  {"name": "70-test_quic_record", "runs": [
+   {"argv": ["{B}/test/quic_record_test"]}]},
+  {"name": "70-test_quic_srtm", "runs": [
+   {"argv": ["{B}/test/quic_srtm_test"]}]},
+  {"name": "70-test_quic_stream", "runs": [
+   {"argv": ["{B}/test/quic_stream_test"]}]},
+  {"name": "70-test_quic_tserver", "runs": [
+   {"argv": ["{B}/test/quic_tserver_test", "{S}/test/certs/servercert.pem", "{S}/test/certs/serverkey.pem"]}]},
+  {"name": "70-test_quic_txp", "runs": [
+   {"argv": ["{B}/test/quic_txp_test"]}]},
+  {"name": "70-test_quic_txpim", "runs": [
+   {"argv": ["{B}/test/quic_txpim_test"]}]},
+  {"name": "70-test_quic_wire", "runs": [
+   {"argv": ["{B}/test/quic_wire_test"]}]},
+  {"name": "70-test_recordlen", "runs": [
+   {"argv": ["{B}/test/recordlentest", "{S}/apps/server.pem", "{S}/apps/server.pem"]}]},
+  {"name": "70-test_rio_poll_builder", "runs": [
+   {"argv": ["{B}/test/rio_poll_builder_test"]}]},
+  {"name": "70-test_servername", "runs": [
+   {"argv": ["{B}/test/servername_test", "{S}/apps/server.pem", "{S}/apps/server.pem"]}]},
+  {"name": "70-test_tls13groupselection", "runs": [
+   {"argv": ["{B}/test/tls13groupselection_test", "{S}/apps/server.pem", "{S}/apps/server.pem"]}]},
+  {"name": "70-test_tls13ticket", "runs": [
+   {"argv": ["{B}/test/tls13ticket_test", "{S}/apps/server.pem", "{S}/apps/server.pem"]}]},
+  {"name": "70-test_verify_extra", "runs": [
+   {"argv": ["{B}/test/verify_extra_test", "{S}/test/certs"]}]},
+  {"name": "70-test_wpacket", "runs": [
+   {"argv": ["{B}/test/wpackettest"]}]},
+  {"name": "71-test_ssl_ctx", "runs": [
+   {"argv": ["{B}/test/ssl_ctx_test"]}]},
+  {"name": "75-test_json_enc", "runs": [
+   {"argv": ["{B}/test/json_test"]}]},
+  {"name": "75-test_quic_ackm", "runs": [
+   {"argv": ["{B}/test/quic_ackm_test"]}]},
+  {"name": "75-test_quic_cc", "runs": [
+   {"argv": ["{B}/test/quic_cc_test"]}]},
+  {"name": "75-test_quic_srt_gen", "runs": [
+   {"argv": ["{B}/test/quic_srt_gen_test"]}]},
+  {"name": "75-test_quicapi", "runs": [
+   {"argv": ["{B}/test/quicapitest", "default", "{S}/test/default-recordpadding.cnf", "{S}/test/certs", "{S}/test/recipes/75-test_quicapi_data"]}]},
+  {"name": "80-test_ca_internals", "runs": [
+   {"argv": ["{B}/test/ca_internals_test", "do_updatedb", "index.txt", "990101000000Z", "0"], "env": {"HARNESS_OSSL_PREFIX": null}, "makes": {"index.txt": "{S}/test/recipes/80-test_ca_internals_data/index.txt"}, "stdout": "{D}/57787d4d217c3173"},
+   {"argv": ["{B}/test/ca_internals_test", "do_updatedb", "index.txt", "991201000000Z", "0"], "env": {"HARNESS_OSSL_PREFIX": null}, "stdout": "{D}/d52db7ac6fe6fd86"},
+   {"argv": ["{B}/test/ca_internals_test", "do_updatedb", "index.txt", "211201000000Z", "0"], "env": {"HARNESS_OSSL_PREFIX": null}, "stdout": "{D}/0926ecb00825f38f"},
+   {"argv": ["{B}/test/ca_internals_test", "do_updatedb", "index.txt", "491201000000Z", "1"], "env": {"HARNESS_OSSL_PREFIX": null}, "stdout": "{D}/ab5840cee2d20df9"},
+   {"argv": ["{B}/test/ca_internals_test", "do_updatedb", "index.txt", "20500101000000Z", "1"], "env": {"HARNESS_OSSL_PREFIX": null}, "stdout": "{D}/57787d4d217c3173"},
+   {"argv": ["{B}/test/ca_internals_test", "do_updatedb", "index.txt", "20501201000000Z", "1"], "env": {"HARNESS_OSSL_PREFIX": null}, "stdout": "{D}/795a93c4a8372148"},
+   {"argv": ["{B}/test/ca_internals_test", "do_updatedb", "index.txt", "20501201000000Z", "1"], "env": {"HARNESS_OSSL_PREFIX": null}, "makes": {"index.txt": "{S}/test/recipes/80-test_ca_internals_data/index.txt"}, "stdout": "{D}/781fff42e0503271"},
+   {"argv": ["{B}/test/ca_internals_test", "unsupported"], "stdout": "{D}/e3b0c44298fc1c14", "fails": true}]},
+  {"name": "80-test_cipherbytes", "runs": [
+   {"argv": ["{B}/test/cipherbytes_test"]}]},
+  {"name": "80-test_cipherlist", "runs": [
+   {"argv": ["{B}/test/versions"], "env": {"HARNESS_OSSL_PREFIX": null}},
+   {"argv": ["{B}/test/cipherlist_test"]}]},
+  {"name": "80-test_ciphername", "runs": [
+   {"argv": ["{B}/test/ciphername_test"]}]},
+  {"name": "80-test_cmsapi", "runs": [
+   {"argv": ["{B}/test/cmsapitest", "{S}/test/certs/servercert.pem", "{S}/test/certs/serverkey.pem", "{S}/test/recipes/80-test_cmsapi_data/encryptedData.der", "{S}/test/recipes/80-test_cmsapi_data/encDataWithTooLongIV.pem", "{S}/test/recipes/80-test_cmsapi_data/cms_pwri_kek_oob.der", "{S}/test/recipes/80-test_cmsapi_data/cms_pwri_kek_NoIV.der", "{S}/test/smime-certs/smec1.pem", "{S}/test/certs/root-cert.pem"]}]},
+  {"name": "80-test_ct", "runs": [
+   {"argv": ["{B}/test/ct_test"], "env": {"CERTS_DIR": "{S}/test/certs", "CT_DIR": "{S}/test/ct"}}]},
+  {"name": "80-test_dane", "runs": [
+   {"argv": ["{B}/test/danetest", "example.com", "{S}/test/danetest.pem", "{S}/test/danetest.in"]},
+   {"argv": ["{B}/test/danetest", "server.example", "{S}/test/certs/cross-root.pem", "{S}/test/dane-cross.in"]}]},
+  {"name": "80-test_dtls", "runs": [
+   {"argv": ["{B}/test/dtlstest", "{S}/apps/server.pem", "{S}/apps/server.pem"]}]},
+  {"name": "80-test_dtls_mtu", "runs": [
+   {"argv": ["{B}/test/dtls_mtu_test"]}]},
+  {"name": "80-test_dtlsv1listen", "runs": [
+   {"argv": ["{B}/test/dtlsv1listentest"]}]},
+  {"name": "80-test_ssl_new", "runs": [
+   {"argv": ["{B}/test/ssl_test", "01-simple.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"01-simple.cnf.none": "{S}/test/ssl-tests/01-simple.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "01-simple.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"01-simple.cnf.default": "{S}/test/ssl-tests/01-simple.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "02-protocol-version.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"02-protocol-version.cnf.none": "{S}/test/ssl-tests/02-protocol-version.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "02-protocol-version.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"02-protocol-version.cnf.default": "{S}/test/ssl-tests/02-protocol-version.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "03-custom_verify.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"03-custom_verify.cnf.none": "{S}/test/ssl-tests/03-custom_verify.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "03-custom_verify.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"03-custom_verify.cnf.default": "{S}/test/ssl-tests/03-custom_verify.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "04-client_auth.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"04-client_auth.cnf.none": "{S}/test/ssl-tests/04-client_auth.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "04-client_auth.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"04-client_auth.cnf.default": "{S}/test/ssl-tests/04-client_auth.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "05-sni.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"05-sni.cnf.none": "{S}/test/ssl-tests/05-sni.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "05-sni.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"05-sni.cnf.default": "{S}/test/ssl-tests/05-sni.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "06-sni-ticket.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"06-sni-ticket.cnf.none": "{S}/test/ssl-tests/06-sni-ticket.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "06-sni-ticket.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"06-sni-ticket.cnf.default": "{S}/test/ssl-tests/06-sni-ticket.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "07-dtls-protocol-version.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"07-dtls-protocol-version.cnf.none": "{S}/test/ssl-tests/07-dtls-protocol-version.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "07-dtls-protocol-version.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"07-dtls-protocol-version.cnf.default": "{S}/test/ssl-tests/07-dtls-protocol-version.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "08-npn.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"08-npn.cnf.none": "{S}/test/ssl-tests/08-npn.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "08-npn.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"08-npn.cnf.default": "{S}/test/ssl-tests/08-npn.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "09-alpn.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"09-alpn.cnf.none": "{S}/test/ssl-tests/09-alpn.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "09-alpn.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"09-alpn.cnf.default": "{S}/test/ssl-tests/09-alpn.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "10-resumption.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"10-resumption.cnf.none": "{S}/test/ssl-tests/10-resumption.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "10-resumption.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"10-resumption.cnf.default": "{S}/test/ssl-tests/10-resumption.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "11-dtls_resumption.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"11-dtls_resumption.cnf.none": "{S}/test/ssl-tests/11-dtls_resumption.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "11-dtls_resumption.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"11-dtls_resumption.cnf.default": "{S}/test/ssl-tests/11-dtls_resumption.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "12-ct.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"12-ct.cnf.none": "{S}/test/ssl-tests/12-ct.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "12-ct.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"12-ct.cnf.default": "{S}/test/ssl-tests/12-ct.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "13-fragmentation.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"13-fragmentation.cnf.none": "{S}/test/ssl-tests/13-fragmentation.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "13-fragmentation.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"13-fragmentation.cnf.default": "{S}/test/ssl-tests/13-fragmentation.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "14-curves.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"14-curves.cnf.none": "{S}/test/ssl-tests/14-curves.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "14-curves.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"14-curves.cnf.default": "{S}/test/ssl-tests/14-curves.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "15-certstatus.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"15-certstatus.cnf.none": "{S}/test/ssl-tests/15-certstatus.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "15-certstatus.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"15-certstatus.cnf.default": "{S}/test/ssl-tests/15-certstatus.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "16-dtls-certstatus.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"16-dtls-certstatus.cnf.none": "{S}/test/ssl-tests/16-dtls-certstatus.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "16-dtls-certstatus.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"16-dtls-certstatus.cnf.default": "{S}/test/ssl-tests/16-dtls-certstatus.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "17-renegotiate.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"17-renegotiate.cnf.none": "{S}/test/ssl-tests/17-renegotiate.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "17-renegotiate.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"17-renegotiate.cnf.default": "{S}/test/ssl-tests/17-renegotiate.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "18-dtls-renegotiate.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"18-dtls-renegotiate.cnf.none": "{S}/test/ssl-tests/18-dtls-renegotiate.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "18-dtls-renegotiate.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"18-dtls-renegotiate.cnf.default": "{S}/test/ssl-tests/18-dtls-renegotiate.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "19-mac-then-encrypt.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"19-mac-then-encrypt.cnf.none": "{S}/test/ssl-tests/19-mac-then-encrypt.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "19-mac-then-encrypt.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"19-mac-then-encrypt.cnf.default": "{S}/test/ssl-tests/19-mac-then-encrypt.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "20-cert-select.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"20-cert-select.cnf.none": "{S}/test/ssl-tests/20-cert-select.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "20-cert-select.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"20-cert-select.cnf.default": "{D}/4ac6b2acbb33892f"}},
+   {"argv": ["{B}/test/ssl_test", "21-key-update.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"21-key-update.cnf.none": "{S}/test/ssl-tests/21-key-update.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "21-key-update.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"21-key-update.cnf.default": "{S}/test/ssl-tests/21-key-update.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "23-srp.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"22-compression.cnf.default": "{S}/test/ssl-tests/22-compression.cnf", "22-compression.cnf.none": "{S}/test/ssl-tests/22-compression.cnf", "23-srp.cnf.none": "{S}/test/ssl-tests/23-srp.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "23-srp.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"23-srp.cnf.default": "{S}/test/ssl-tests/23-srp.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "24-padding.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"24-padding.cnf.none": "{S}/test/ssl-tests/24-padding.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "24-padding.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"24-padding.cnf.default": "{S}/test/ssl-tests/24-padding.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "25-cipher.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"25-cipher.cnf.none": "{S}/test/ssl-tests/25-cipher.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "25-cipher.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"25-cipher.cnf.default": "{S}/test/ssl-tests/25-cipher.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "26-tls13_client_auth.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"26-tls13_client_auth.cnf.none": "{S}/test/ssl-tests/26-tls13_client_auth.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "26-tls13_client_auth.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"26-tls13_client_auth.cnf.default": "{S}/test/ssl-tests/26-tls13_client_auth.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "27-ticket-appdata.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"27-ticket-appdata.cnf.none": "{S}/test/ssl-tests/27-ticket-appdata.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "27-ticket-appdata.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"27-ticket-appdata.cnf.default": "{S}/test/ssl-tests/27-ticket-appdata.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "28-seclevel.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"28-seclevel.cnf.none": "{S}/test/ssl-tests/28-seclevel.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "28-seclevel.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"28-seclevel.cnf.default": "{S}/test/ssl-tests/28-seclevel.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "30-extended-master-secret.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"29-dtls-sctp-label-bug.cnf.default": "{S}/test/ssl-tests/29-dtls-sctp-label-bug.cnf", "29-dtls-sctp-label-bug.cnf.none": "{S}/test/ssl-tests/29-dtls-sctp-label-bug.cnf", "30-extended-master-secret.cnf.none": "{S}/test/ssl-tests/30-extended-master-secret.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "30-extended-master-secret.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"30-extended-master-secret.cnf.default": "{S}/test/ssl-tests/30-extended-master-secret.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "32-compressed-certificate.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"32-compressed-certificate.cnf.none": "{S}/test/ssl-tests/32-compressed-certificate.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "32-compressed-certificate.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"32-compressed-certificate.cnf.default": "{S}/test/ssl-tests/32-compressed-certificate.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "33-compressed-spki.cnf.none", "none"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"33-compressed-spki.cnf.none": "{S}/test/ssl-tests/33-compressed-spki.cnf"}},
+   {"argv": ["{B}/test/ssl_test", "33-compressed-spki.cnf.default", "default"], "env": {"HARNESS_OSSL_LEVEL": "2", "TEST_CERTS_DIR": "{S}/test/certs"}, "makes": {"33-compressed-spki.cnf.default": "{S}/test/ssl-tests/33-compressed-spki.cnf"}}]},
+  {"name": "80-test_ssl_test_ctx", "runs": [
+   {"argv": ["{B}/test/ssl_test_ctx_test", "{S}/test/ssl_test_ctx_test.cnf"]}]},
+  {"name": "80-test_sslcorrupt", "runs": [
+   {"argv": ["{B}/test/sslcorrupttest", "{S}/apps/server.pem", "{S}/apps/server.pem"]}]},
+  {"name": "80-test_x509aux", "runs": [
+   {"argv": ["{B}/test/x509aux", "{S}/test/certs/roots.pem", "{S}/test/certs/root+anyEKU.pem", "{S}/test/certs/root-anyEKU.pem", "{S}/test/certs/root-cert.pem", "{S}/test/certs/invalid-cert.pem"]}]},
+  {"name": "90-test_asn1_time", "runs": [
+   {"argv": ["{B}/test/asn1_time_test"]}]},
+  {"name": "90-test_bio_base64", "runs": [
+   {"argv": ["{B}/test/bio_base64_test"]}]},
+  {"name": "90-test_bio_enc", "runs": [
+   {"argv": ["{B}/test/bio_enc_test"]}]},
+  {"name": "90-test_bio_memleak", "runs": [
+   {"argv": ["{B}/test/bio_memleak_test"]}]},
+  {"name": "90-test_constant_time", "runs": [
+   {"argv": ["{B}/test/constant_time_test"]}]},
+  {"name": "90-test_fatalerr", "runs": [
+   {"argv": ["{B}/test/fatalerrtest", "{S}/apps/server.pem", "{S}/apps/server.pem"]}]},
+  {"name": "90-test_gmdiff", "runs": [
+   {"argv": ["{B}/test/gmdifftest"]}]},
+  {"name": "90-test_ige", "runs": [
+   {"argv": ["{B}/test/igetest"]}]},
+  {"name": "90-test_includes", "runs": [
+   {"argv": ["{B}/test/conf_include_test", "{S}/test/recipes/90-test_includes_data/includes.cnf"], "env": {"OPENSSL_CONF_INCLUDE": null}},
+   {"argv": ["{B}/test/conf_include_test", "{S}/test/recipes/90-test_includes_data/includes-file.cnf"], "env": {"OPENSSL_CONF_INCLUDE": null}},
+   {"argv": ["{B}/test/conf_include_test", "{S}/test/recipes/90-test_includes_data/includes-eq.cnf"], "env": {"OPENSSL_CONF_INCLUDE": null}},
+   {"argv": ["{B}/test/conf_include_test", "{S}/test/recipes/90-test_includes_data/includes-eq-ws.cnf"], "env": {"OPENSSL_CONF_INCLUDE": null}},
+   {"argv": ["{B}/test/conf_include_test", "-f", "{S}/test/recipes/90-test_includes_data/includes-broken.cnf"], "env": {"OPENSSL_CONF_INCLUDE": null}},
+   {"argv": ["{B}/test/conf_include_test", "-f", "{S}/test/recipes/90-test_includes_data/incdir.cnf"], "env": {"OPENSSL_CONF_INCLUDE": null}},
+   {"argv": ["{B}/test/conf_include_test", "-providers", "{S}/test/recipes/90-test_includes_data/includes-prov-dir.cnf"], "env": {"OPENSSL_CONF_INCLUDE": null}}]},
+  {"name": "90-test_memleak", "runs": [
+   {"argv": ["{B}/test/memleaktest"], "fails": true},
+   {"argv": ["{B}/test/memleaktest", "freeit"]}]},
+  {"name": "90-test_overhead", "runs": [
+   {"argv": ["{B}/test/cipher_overhead_test"]}]},
+  {"name": "90-test_quicfaults", "runs": [
+   {"argv": ["{B}/test/quicfaultstest", "{S}/test/certs"]},
+   {"argv": ["{B}/test/quic_newcid_test", "{S}/test/certs"]}]},
+  {"name": "90-test_rpk", "runs": [
+   {"argv": ["{B}/test/rpktest", "{S}/test/certs"]}]},
+  {"name": "90-test_secmem", "runs": [
+   {"argv": ["{B}/test/secmemtest"]}]},
+  {"name": "90-test_srp", "runs": [
+   {"argv": ["{B}/test/srptest"]}]},
+  {"name": "90-test_sslapi", "runs": [
+   {"argv": ["{B}/test/sslapitest", "{S}/test/certs", "{S}/test/recipes/90-test_sslapi_data/passwd.txt", "{R}/tmpfile", "default", "{S}/test/default.cnf", "{S}/test/recipes/90-test_sslapi_data/dhparams.pem", "{S}/test/recipes/90-test_sslapi_data"]},
+   {"argv": ["{B}/test/ssl_handshake_rtt_test"]}]},
+  {"name": "90-test_sslbuffers", "runs": [
+   {"argv": ["{B}/test/sslbuffertest", "{S}/apps/server.pem", "{S}/apps/server.pem"]}]},
+  {"name": "90-test_sysdefault", "runs": [
+   {"argv": ["{B}/test/sysdefaulttest"], "env": {"OPENSSL_CONF": "{S}/test/recipes/90-test_sysdefault_data/sysdefault.cnf"}},
+   {"argv": ["{B}/test/sysdefaulttest", "-f"], "env": {"OPENSSL_CONF": "{S}/test/recipes/90-test_sysdefault_data/sysdefault-bad.cnf"}},
+   {"argv": ["{B}/test/sysdefaulttest"], "env": {"OPENSSL_CONF": "{S}/test/recipes/90-test_sysdefault_data/sysdefault-ignore.cnf"}}]},
+  {"name": "90-test_threads", "runs": [
+   {"argv": ["{B}/test/threadstest", "-config", "{S}/test/default.cnf", "{S}/test/recipes/90-test_threads_data"]},
+   {"argv": ["{B}/test/threadpool_test"]},
+   {"argv": ["{B}/test/threadstest_fips"], "env": {"OPENSSL_CONF": "thread.cnf"}, "makes": {"thread.cnf": "{D}/bdafb5c2c988167c"}}]},
+  {"name": "90-test_time_offset", "runs": [
+   {"argv": ["{B}/test/time_offset_test"]}]},
+  {"name": "90-test_tls13ccs", "runs": [
+   {"argv": ["{B}/test/tls13ccstest", "{S}/apps/server.pem", "{S}/apps/server.pem"]}]},
+  {"name": "90-test_tls13encryption", "runs": [
+   {"argv": ["{B}/test/tls13encryptiontest"]}]},
+  {"name": "90-test_trace_api", "runs": [
+   {"argv": ["{B}/test/trace_api_test"]}]},
+  {"name": "90-test_v3name", "runs": [
+   {"argv": ["{B}/test/v3nametest"]}]}
+]}

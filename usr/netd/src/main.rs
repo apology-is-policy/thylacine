@@ -44,7 +44,6 @@ use libdriver::resource::BoundResources;
 use libdriver::{DeviceId, Error};
 use libthyla_rs::io::Write;
 use libthyla_rs::time::{sleep, Duration, Instant};
-use libthyla_rs::{t_close, t_poll, t_srv_accept, TPollFd, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL};
 use netdev::{VirtioNetPci, MAX_FRAME};
 
 mod ndb;
@@ -77,28 +76,6 @@ const ETHERNET_HEADER: usize = 14;
 /// converges in a few polls; the bound (~5s) is the fail-closed backstop.
 const POLL_MS: u64 = 10;
 const MAX_POLLS: u32 = 500;
-
-/// The resident loop's idle poll bounds (ms). netd honors smoltcp's poll-delay
-/// hint clamped to [MIN, MAX]: the MIN floor forecloses a 0ms spin if the stack
-/// ever asks for an immediate re-poll (no busy-spin, #108); the MAX ceiling keeps
-/// netd responsive and bounds the idle-wakeup rate. Post-lease with no active
-/// sockets the hint is the DHCP renew deadline (minutes), so idle netd wakes
-/// ~once/sec. net-2b-2 replaces this loop with the IRQ + 9P-accept event loop.
-const IDLE_POLL_MIN_MS: u64 = 50;
-/// #291: the re-poll cap while a connection has a pending probe (a deferred read /
-/// readiness / accept / connect). On loopback the TCP window-update / delayed-ACK
-/// that unblocks a parked bulk sender is driven by `net.poll` with NO 9P frame to
-/// wake on, and smoltcp does not expose a prompt-enough timer for it via
-/// `poll_delay` (honoring the hint alone only lifted bulk loopback throughput
-/// ~1.6x; this cap lifts it ~6x, to ~14 MiB/s). We still honor a SOONER `poll_delay`
-/// hint, so this is a ceiling, not a fixed spin. TRADEOFF: while a probe is pending
-/// netd re-polls at up to ~500 Hz, so a long-lived idle blocked-reader connection
-/// polls faster than the old 50 ms -- bounded by MAX_CONNS and benign at v1.0
-/// (transient /net clients; no idle-blocked-reader server in the workload). The
-/// v1.x refinement is a loopback-vs-NIC-aware cap (only the lo stack needs the
-/// fast re-poll; a NIC read is RX-latency-bounded at IDLE_POLL_MIN_MS as before).
-const ACTIVE_POLL_MAX_MS: u64 = 2;
-const IDLE_POLL_MAX_MS: u64 = 1000;
 
 // =============================================================================
 // smoltcp phy::Device over the virtio-net-pci NIC.
@@ -144,8 +121,10 @@ impl Device for NicDevice {
         }
     }
 
+    /// None while the ring is full: what would leave stays where it is until the next pass.
     fn transmit(&mut self, _t: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(NicTxToken { nic: &mut self.nic })
+        let room = self.nic.can_send();
+        room.then_some(NicTxToken { nic: &mut self.nic })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -176,8 +155,8 @@ impl phy::TxToken for NicTxToken<'_> {
         let n = len.min(MAX_FRAME);
         let mut buf = [0u8; MAX_FRAME];
         let r = f(&mut buf[..n]);
-        // Back-pressure-tolerant: `send` self-drains the TX ring and drops the
-        // frame only if still full -- acceptable, since smoltcp retransmits.
+        // Dropped only when the ring is full, as the answer to a frame may find it: the
+        // peer asks again.
         let _ = self.nic.send(&buf[..n]);
         r
     }
@@ -235,8 +214,15 @@ impl Driver for NetD {
         // The interface: Ethernet medium, the NIC's MAC, a random transaction
         // seed (the DHCP xid + TCP ISN source; from the kernel CSPRNG).
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+        // Without it whoever guesses them forges an answer, so netd does not run.
         let mut seed = [0u8; 8];
-        let _ = libthyla_rs::rand::fill_bytes(&mut seed);
+        libthyla_rs::rand::fill_bytes(&mut seed).map_err(|e| {
+            say!(
+                "netd: no random numbers ({:?}; needs caps = [\"csprng\"]) -- refusing",
+                e
+            );
+            Error::Hardware
+        })?;
         config.random_seed = u64::from_le_bytes(seed);
 
         // smoltcp's clock: a monotonic millisecond count off a base Instant.
@@ -264,14 +250,16 @@ impl Driver for NetD {
             let ts = now(&base);
             iface.poll(ts, &mut device, &mut sockets);
 
-            if let Some(dhcpv4::Event::Configured(cfg)) =
-                sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll()
+            let event = sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll();
+            if let Some(dhcpv4::Event::Configured(cfg)) = event
+                .filter(|e| matches!(e, dhcpv4::Event::Configured(c) if server::is_ours(c.address)))
             {
                 iface.update_ip_addrs(|addrs| {
                     addrs.clear();
                     let _ = addrs.push(IpCidr::Ipv4(cfg.address));
                 });
-                if let Some(router) = cfg.router {
+                let router = cfg.router.filter(|r| server::is_host(r.octets()));
+                if let Some(router) = router {
                     let _ = iface.routes_mut().add_default_ipv4_route(router);
                 }
                 // Fold the lease into the ipifc/ndb snapshot (the dynamic path):
@@ -279,7 +267,7 @@ impl Driver for NetD {
                 // stale (NET-DESIGN section 6, the DHCP-into-config path).
                 ifc.addr = cfg.address.address().octets();
                 ifc.prefix = cfg.address.prefix_len();
-                ifc.gw = cfg.router.map(|r| r.octets());
+                ifc.gw = router.map(|r| r.octets());
                 ifc.dns = cfg.dns_servers.first().map(|d| d.octets());
                 ifc.up = true;
                 ifc.dynamic = true;
@@ -528,19 +516,12 @@ impl Driver for NetD {
         let mut out = libthyla_rs::io::stdout();
         let _ = out.write_all(b"READY\n");
 
-        // The resident event loop multiplexes the stack with the /net 9P server.
-        // `t_poll` over [listener] + connections wakes on a 9P request; its
-        // timeout is smoltcp's poll-delay hint (clamped), so on an idle tick the
-        // stack is still serviced (DHCP renew, ARP) at least that often. With an
-        // active TCP socket smoltcp's hint is short, so the clamp floor governs
-        // (<=50ms RX latency under load). A pollable NIC-IRQ fd for RX-driven
-        // wakeups would need a kernel ABI surface (SYS_IRQ_WAIT blocks; it is not
-        // pollable) -- deferred; the timeout poll is correct, just not minimal.
-        let mut conns: Vec<server::Conn> = Vec::new();
-        // `net` (the section-3.4 fid state machine, owning the smoltcp interface
-        // + socket set) was built above, after DHCP, so the net-3b UDP probe
-        // could run through it; `device` stays local (only `net.poll` borrows it).
-        let mut pollfds = [TPollFd::default(); 1 + server::MAX_CONNS];
+        // The resident event loop multiplexes the stack with the /net 9P server
+        // (clients.rs): a pass over the network, the answers it brought, then a sleep
+        // that a 9P request or smoltcp's own deadline ends. A pollable NIC-IRQ fd for
+        // RX-driven wakeups would need a kernel ABI surface (SYS_IRQ_WAIT blocks; it is
+        // not pollable) -- deferred; the timeout poll is correct, just not minimal.
+        let mut clients = server::Clients::new(listener);
         loop {
             net.poll(&mut device);
 
@@ -572,155 +553,11 @@ impl Driver for NetD {
                 server::DhcpDelta::None => {}
             }
 
-            // #293: abort any TCP connect stuck SynSent past CONNECT_TIMEOUT_MS, so
-            // an abandoned dial to an UNREACHABLE host stops re-ARPing forever
-            // (which starves DNS via smoltcp's global ARP rate-limit). Cheap scan.
-            net.sweep_stale_connects();
-
-            // Deliver any deferred accepts whose inbound call has landed: rebind
-            // the blocked listen fid onto the accepted connection's ctl and send
-            // the held Rlopen (NET-DESIGN 3.4 server side). A reply that cannot be
-            // built tears that connection down.
-            for d in net.poll_accepts() {
-                match conns.iter().position(|c| c.handle() == d.conn_id()) {
-                    Some(idx) => {
-                        if !conns[idx].complete_accept(&mut net, d) {
-                            conns[idx].teardown(&mut net);
-                            let _ = unsafe { t_close(conns[idx].handle()) };
-                            conns.remove(idx);
-                        }
-                    }
-                    // The issuing connection already closed: free the minted
-                    // connection (it has no owner).
-                    None => net.discard_accept(d),
-                }
+            clients.answer(&mut net);
+            if clients.wait(&mut net) {
+                // What the requests just made leaves before the next pass may sleep.
+                net.poll(&mut device);
             }
-
-            // Deliver any deferred cs/dns reads whose DNS query resolved (net-4b)
-            // + any blocking `data` reads whose bytes arrived (net-6a): send the
-            // held Rread. A reply that cannot be built tears that connection
-            // down. Iterate backward so a remove() does not shift an unvisited
-            // lower index. The `||` short-circuits, so poll_data never runs on a
-            // conn poll_dns already condemned.
-            {
-                let mut i = conns.len();
-                while i > 0 {
-                    i -= 1;
-                    if !conns[i].poll_dns(&mut net)
-                        || !conns[i].poll_data(&mut net)
-                        || !conns[i].poll_weftio(&mut net)
-                        || !conns[i].poll_ready(&mut net)
-                        || !conns[i].poll_connects(&mut net)
-                    {
-                        conns[i].teardown(&mut net);
-                        let _ = unsafe { t_close(conns[i].handle()) };
-                        conns.remove(i);
-                    }
-                }
-            }
-
-            // With a pending accept OR a deferred DNS read OR a blocking data
-            // read OR a deferred connect, the event that unblocks it (an inbound
-            // SYN / a DNS reply / RX data / a connect SYN-ACK) arrives on the
-            // NIC, not a pollable fd -- only a timeout-driven net.poll catches it.
-            //
-            // #291: while a probe is pending, re-poll at up to ACTIVE_POLL_MAX_MS
-            // (honoring a SOONER poll_delay hint), not the flat 50ms the old code
-            // forced. On loopback the TCP window-update that unblocks a parked bulk
-            // sender is net.poll-driven with no 9P frame to wake on, and smoltcp
-            // exposes no prompt timer for it -- so only frequent re-polling catches
-            // it. This lifts bulk loopback ~6x (~2.4 -> ~14 MiB/s). See the
-            // ACTIVE_POLL_MAX_MS doc for the idle-wakeup tradeoff + the v1.x
-            // loopback-vs-NIC-aware refinement.
-            let pending = net.has_pending_accepts()
-                || conns.iter().any(|c| {
-                    c.has_pending_dns()
-                        || c.has_pending_reads()
-                        || c.has_pending_weftio()
-                        || c.has_pending_ready()
-                        || c.has_pending_connects()
-                });
-            let delay = if pending {
-                // clamp(1, ..): floor at 1ms so a poll_delay of Some(0) (work due
-                // now, which net.poll already drained) cannot become a 0ms t_poll
-                // busy-spin -- the same anti-spin intent as the idle branch's floor.
-                net.poll_delay_ms()
-                    .unwrap_or(ACTIVE_POLL_MAX_MS)
-                    .clamp(1, ACTIVE_POLL_MAX_MS)
-            } else {
-                net.poll_delay_ms()
-                    .unwrap_or(IDLE_POLL_MAX_MS)
-                    .clamp(IDLE_POLL_MIN_MS, IDLE_POLL_MAX_MS)
-            };
-
-            // The listener is asked about only while there is room to accept:
-            // at a full pool a waiting connect would keep it readable with the
-            // accept skipped, and every poll would return at once.
-            let room = conns.len() < server::MAX_CONNS;
-            pollfds[0] = TPollFd {
-                fd: listener as i32,
-                events: if room { T_POLLIN } else { 0 },
-                revents: 0,
-            };
-            let nc = conns.len().min(server::MAX_CONNS);
-            for i in 0..nc {
-                pollfds[1 + i] = TPollFd {
-                    fd: conns[i].handle() as i32,
-                    events: T_POLLIN,
-                    revents: 0,
-                };
-            }
-            let nfds = 1 + nc;
-            let rc = unsafe { t_poll(pollfds.as_mut_ptr(), nfds, delay as i32) };
-            if rc < 0 {
-                // Unexpected poll error on otherwise-valid fds: back off so a
-                // persistent error cannot become a busy-spin (#108 discipline).
-                let _ = sleep(Duration::from_millis(IDLE_POLL_MAX_MS));
-                continue;
-            }
-            if rc == 0 {
-                continue; // timeout: re-service the stack
-            }
-
-            // Accept a new connection (one per tick is enough; the listener
-            // re-fires next iteration if more are pending).
-            if room && pollfds[0].revents & T_POLLIN != 0 {
-                let h = unsafe { t_srv_accept(listener) };
-                if h >= 0 {
-                    conns.push(server::Conn::new(h));
-                }
-            }
-
-            // Service ready connections backward, so a remove() of a closed
-            // connection does not shift an unvisited lower index (the accept
-            // above only appended, leaving [0, nc) stable for this pass).
-            let mut i = nc;
-            while i > 0 {
-                i -= 1;
-                let pf = pollfds[1 + i];
-                // A peer that hung up still has every request it sent run, read to its end
-                // (the read finds 0 after its bytes), but no listen open of its waits for a
-                // call; only a bad handle goes at once.
-                if pf.revents & (T_POLLHUP | T_POLLERR) != 0 {
-                    conns[i].hung_up(&mut net);
-                }
-                let close = pf.revents & T_POLLNVAL != 0
-                    || (pf.revents & (T_POLLIN | T_POLLHUP | T_POLLERR) != 0
-                        && !conns[i].service(&mut net));
-                if close {
-                    // Drop this session's connection refs before the Conn dies,
-                    // so any /net/tcp/N/ it alone held open is freed (the only
-                    // free path besides an explicit clunk).
-                    conns[i].teardown(&mut net);
-                    let _ = unsafe { t_close(conns[i].handle()) };
-                    conns.remove(i);
-                }
-            }
-
-            // Flush any connect/send the dispatch just enqueued before sleeping,
-            // so a SYN/data egresses this tick rather than waiting for the next
-            // poll timeout.
-            net.poll(&mut device);
         }
     }
 }

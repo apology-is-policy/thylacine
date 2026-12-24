@@ -34,6 +34,7 @@
 #include <thylacine/handle.h>
 #include <thylacine/proc.h>
 #include <thylacine/spoor.h>
+#include <thylacine/waterhole.h>
 #include <thylacine/types.h>
 #include <thylacine/syscall.h>
 
@@ -554,14 +555,18 @@ void test_spoor_alloc_10k_no_leak(void) {
 // devramfs serve sized content. A Dev added to that set is argued for here, in
 // the same change. Every Dev that backs exec backs mappings (dev_register
 // refuses the other shape at boot). Sharing an Image is asked per file
-// (content_versioned, vote 114), so only the mapping Devs may answer it.
+// (content_versioned, vote 114), so only the mapping Devs may answer it. A Dev whose
+// files say that they are stored without that makes their bytes up (/dev/zero), or maps
+// its object itself (devwaterhole).
 void test_dev_mapping_is_opt_in(void) {
-    int opted = 0, stray = 0, exec_only = 0, unmapped_versioned = 0;
+    int opted = 0, stray = 0, exec_only = 0, unmapped_versioned = 0, unmapped_stored = 0;
     for (int i = 0; i < BESTIARY_MAX + 1; i++) {
         struct Dev *d = bestiary[i];
         if (!d) break;
         if (d->may_back_exec && !d->may_back_mapping) exec_only++;
         if (d->content_versioned && !d->may_back_mapping) unmapped_versioned++;
+        if (d->stored && !d->may_back_mapping && d != &devzero && d != &devfull &&
+            d != &devrandom && d != &devdev && d != &devwaterhole) unmapped_stored++;
         if (!d->may_back_mapping) continue;
         opted++;
         if (d != &dev9p && d != &devramfs) stray++;
@@ -573,6 +578,7 @@ void test_dev_mapping_is_opt_in(void) {
     TEST_EXPECT_EQ(exec_only, 0, "every Dev that backs exec backs file mappings");
     TEST_EXPECT_EQ(unmapped_versioned, 0,
                    "only a Dev that backs mappings answers content_versioned");
+    TEST_EXPECT_EQ(unmapped_stored, 0, "and only one whose bytes are there says they are stored");
     // The baked archive's images stay shared (exec text, vote 114).
     struct Spoor *r = devramfs.attach("");
     TEST_ASSERT(r != NULL, "devramfs root");

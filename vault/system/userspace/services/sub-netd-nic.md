@@ -3,7 +3,7 @@ id: sub-netd-nic
 type: sub
 title: "netd/nic — the driver, the stack bring-up, and the serve loop"
 parent: moc-userspace-netd
-code: [usr/netd/src/main.rs, usr/netd/Cargo.toml]
+code: [usr/netd/src/main.rs, usr/netd/src/clients.rs, usr/netd/Cargo.toml, usr/ports/smoltcp/patches/0001-one-request-a-second-for-each-address.patch]
 audit: hard
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/NET-DESIGN.md", "docs/NET-THROUGHPUT.md", "docs/NET-CLOSE-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-01
+updated: 2026-12-23
 ---
 ## Purpose
 
@@ -68,20 +68,46 @@ one `&mut self`. `capabilities()` reports `Medium::Ethernet` and
 `max_transmission_unit = netdev::MAX_FRAME` — the largest L2 frame
 `nic.send` accepts, so smoltcp never builds a frame the NIC would drop
 and the derived IP MTU (`MAX_FRAME − 14`) is exact. `TxToken::consume`
-clamps `len` to `MAX_FRAME`; `nic.send` is back-pressure-tolerant (it
-self-drains the TX ring and drops the frame only if still full —
-acceptable because smoltcp retransmits).
+clamps `len` to `MAX_FRAME`. `transmit()` is None while the TX ring is full
+(`can_send`, which reclaims first), so what would leave stays in its socket until
+the next pass; only the answer to a frame, whose token comes with it, can still
+find the ring full and is dropped. Until 2026-12-23 every frame past the sixteenth
+of a burst was, when the host was slower than the pass, and TCP had to send it again.
+The next pass begins with the socket that found no room (smoltcp patch 0005): from the
+first of the set again, sixteen senders would keep every later socket from sending.
+Meanwhile the loop looks again after 1 ms, held request or not (`delay_ms`).
 
 **DHCP bring-up.** A bounded sleep-poll loop (`POLL_MS`=10 ×
 `MAX_POLLS`=500 ≈ 5 s fail-closed backstop; slirp answers in a few
 polls): `iface.poll` + drain the `dhcpv4::Socket` for
 `Event::Configured`, then install the address + default route and fold
 the lease into the `IfConfig` snapshot (address/prefix/gateway/primary
-resolver + `dynamic=true`) — the net-4c "lease into ipifc/ndb" path. The
-interface seed (`config.random_seed`, the DHCP xid + TCP ISN source)
-comes from the kernel CSPRNG.
+resolver + `dynamic=true`) — the net-4c "lease into ipifc/ndb" path. A router no
+machine can be (`server::is_host`) is dropped: smoltcp panics at the first packet for it. The
+interface seed (`config.random_seed`, the source of the DHCP and DNS transaction
+ids and of TCP's initial sequence numbers) comes from the kernel CSPRNG, and
+netd does not start without it. The call needs `CAP_CSPRNG_READ`, which the
+warden confers on a driver whose manifest says `caps = ["csprng"]`. Until
+2026-12-22 the manifest did not say it and the refusal was dropped, so the seed was
+0 on every boot of every device; host tests could not see it, since their stand-in
+for the call always answers.
 
 **DHCP re-apply (the resident twin — #293-adjacent, landed with it).**
+**Neighbours.** netd builds smoltcp patched (`usr/ports/smoltcp/patches`, applied by
+`tools/patch-crates.py`; the crate in `third_party/rust` stays as published). The
+published one asks for a hardware address once a second for the WHOLE interface, and the
+first waiting socket of the set gets that request. So one address nobody answers for, a
+half-open call's for 20 s or a vanished peer's for 924, kept every other from being found,
+and at the 60 s expiry of its entry the router's too: DNS died of it once (#293, where
+only the dials were cured), and the first audit round of B-3k found the other two ways
+in. The clock is now kept for each address. Its list has the cache's size; when full, the
+address asked for longest ago gives way, because a refusal would let 256 strangers who
+ping from addresses nobody has do what one could before. What bounds the requests then is
+that every socket still waits a second after each, and that a stranger's packet brings one
+at most. The cache itself holds 256 neighbours (`iface-neighbor-cache-count-256`, in both
+manifests: a host test compares them), one for each conversation; with the crate's eight,
+nine busy peers on one network push each other out, and each then waits out its second.
+
 The DHCP socket stays in the set, and smoltcp drives the RENEW/REBIND
 exchange inside `iface.poll` — but the resulting `Configured`/
 `Deconfigured` EVENTS are only delivered via the socket's `poll()`, and
@@ -97,47 +123,42 @@ ctl verb → `ipconfig renew`) forces a fresh DISCOVER by resetting the
 client; the next `poll_dhcp` re-applies the result.
 
 **The resident serve loop** (the order is load-bearing — it IS the
-no-lost-wakeup argument, see Concurrency):
+no-lost-wakeup argument, see Concurrency). `main.rs` holds the network and the
+lease; the programs' side is `Clients` in `clients.rs`, a part of the server
+module, which the host tests run as it is (`Box9::round` is the same four calls):
 
 1. `net.poll(device)` — TX flush + RX drain on BOTH stacks (NIC + the
-   net-8a resident loopback).
+   net-8a resident loopback). Dials past their deadline are seen to here
+   ([[sub-netd-stream]]).
 2. `net.poll_dhcp()` — the lease re-apply above (delta logged).
-3. `net.sweep_stale_connects()` — the #293 ARP-storm bound: any TCP slot
-   still handshaking past its connect deadline is DROPPED (socket
-   REMOVED, not aborted — [[sub-netd-server]] owns the mechanism).
-4. `net.poll_accepts()` — completed deferred accepts, routed to the
-   issuing `Conn` by handle; a vanished issuer's mint is discarded
-   (`discard_accept`); a delivery write failure marks that Conn's peer
-   gone ([[sub-netd-server]]), and its read then finds the end.
-5. Per-Conn delivery passes, iterated BACKWARD so a teardown-remove
-   cannot shift an unvisited index, with `||` short-circuit so no pass
-   runs on a condemned Conn: `poll_dns` → `poll_data` → `poll_weftio` →
-   `poll_ready` → `poll_connects` (each delivers held replies whose
-   condition landed this tick; a reply that cannot be built condemns the
-   Conn).
-6. The poll-delay decision (below), then `t_poll` over
-   `[listener] + conns` with that timeout. The listener is asked about
-   (`POLLIN`) only while the table has room: at `MAX_CONNS` a connect
-   waiting on the accept backlog would otherwise end every poll at once
-   with nothing accepted, and the loop -- stack service included -- would
-   run without sleeping until a slot freed. Unasked, the waiting connect
-   is not an event; a Conn that closes ends the poll through its own
-   entry and the next pass asks again. `/bin/srvfull-probe` holds this on
-   the device ([[sub-stratum-boot]]); `rc < 0` → a
-   full-idle-period backoff sleep (a persistent poll error cannot
-   busy-spin — the #108 discipline); `rc == 0` → loop (re-service the
-   stack).
-7. Accept at most one new 9P connection per tick, reached only with
-   room (the listener re-fires next iteration; `MAX_CONNS` bounds the
-   table).
-8. Service readable Conns BACKWARD (`Conn::service` — reads + dispatches
-   complete frames); a `false` return tears the Conn down (`teardown` +
-   `t_close` + remove). A Conn whose peer hung up (POLLHUP, POLLERR) is
-   first marked gone, its held listen opens let go (vote M63), and is then
-   serviced too, so every request its peer sent runs before the read finds
-   the end (vote M58); only POLLNVAL tears it down at once.
-9. `net.poll(device)` again — flush anything the dispatch just enqueued
-   so a SYN/data egresses THIS tick.
+3. `clients.answer(net)`: `poll_accepts()`, each completed accept routed to the
+   issuing `Conn` by handle (a vanished issuer's mint is discarded,
+   `discard_accept`); then `Conn::answer_held` for each Conn, iterated BACKWARD so
+   a removal cannot shift an unvisited index: the held requests whose condition
+   landed this tick ([[sub-netd-server]]). A reply that cannot be built ends the Conn.
+4. `clients.wait(net)`: the poll-delay decision (below), then `t_poll` over
+   `[listener] + conns`. A Conn is asked for requests (`POLLIN`), or for room
+   (`POLLOUT`) while its peer has none. The listener is asked about only while
+   the table has room: at `MAX_CONNS` a waiting connect would otherwise end every
+   poll at once with nothing accepted. `/bin/srvfull-probe` holds this on the
+   device ([[sub-stratum-boot]]). `rc < 0` → a full-idle-period sleep (a
+   persistent poll error cannot busy-spin, the #108 discipline). Then at most one
+   new connection is accepted, and each Conn that came up is serviced, BACKWARD.
+   **A Conn with a whole request in its buffer counts as come up** (`has_request`):
+   its bytes are here already, so no poll tells of them; it is what the peer had no
+   room for the answers of. The timeout is 0 while there is one.
+   A Conn whose peer hung up (POLLHUP, POLLERR) is first marked gone, its held
+   listen opens let go (vote M63), and is then serviced too, so every request its
+   peer sent runs before the read finds the end (vote M58); only POLLNVAL ends it at
+   once.
+5. `net.poll(device)` again if anybody was served — flush what the dispatch just
+   enqueued so a SYN/data egresses THIS tick.
+
+Held requests before new ones is the fairness of `/net`: the kernel's one
+connection carries every program, and `service` alone could fill the reply ring for
+ever. For some hours on 2026-12-23 it did, in the first form of the handles that do not
+wait: the passes of step 3 skipped a full Conn, and `service` filled it again before
+they came round.
 
 **The poll-cadence policy (#221 trim / the in-code #291 constant).**
 The `t_poll` timeout is smoltcp's `poll_delay` hint clamped into one of
@@ -228,7 +249,9 @@ The serve loop is the whole concurrency story:
   `Error::Hardware` (both logged).
 - `serve`: no DHCP lease after the bound → `Error::Hardware`;
   `post_srv_net` Err → `Error::Hardware` (no READY).
-- Loop: `t_poll` rc<0 → backoff sleep + continue (never exit, never
+- `Clients::take`: a handle that cannot be made non-blocking is closed again.
+- Loop: a Conn whose peer is full is asked for room (`T_POLLOUT`) instead of requests;
+  after a pass that left frames behind the poll does not wait. `t_poll` rc<0 → backoff sleep + continue (never exit, never
   spin); a Conn's end, a read error, a framing violation or a reply
   that cannot be built → that Conn torn down + closed + removed (never
   fatal to netd); a write failure only marks its peer gone; selftest FAIL → logged line,

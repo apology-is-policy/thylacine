@@ -1,0 +1,614 @@
+pouch boundary-line patch 0082 - unlink, mkdir, rename and open(O_CREAT) take no descriptor of their own.
+
+The kernel's calls that remove, rename and make a name take a whole path now (SYS_NAME_IS_PATH,
+operator vote 216, IDENTITY-DESIGN 9.3.1). The library opened the parent directory first, so a
+process with no descriptor left could not remove its own temporary files.
+
+  src/internal/_pouch_fs.h, src/fcntl/_pouch_fs.c   __pouch_open_parent and
+      __pouch_leaf_is_dir_errno go; __pouch_path_len checks a path before the call.
+  src/unistd/unlinkat.c, src/unistd/renameat.c, src/stat/mkdirat.c   One call each. The kernel
+      answers for a last component that is ".", ".." or the root, or that ends in '/'.
+      rmdir's EEXIST reads ENOTEMPTY, Linux's name for it.
+  src/fcntl/openat.c   O_CREAT is one SYS_OPEN_CREATE; the descriptor it answers with is the
+      only one it takes.
+
+  src/unistd/{faccessat,readlinkat}.c, src/stat/{fstatat,fchmodat,utimensat}.c   The same
+      check as the calls above. An absolute path has no use for the directory descriptor,
+      whatever it is; it was refused beside a real one. A relative path beside one is
+      ENOTSUP for a directory, ENOTDIR for a file and EBADF for a closed number.
+
+Witnesses: tools/test-pouch-path-calls.py, -raw-open.py, -open-cloexec.py, -symlinks.py; on the
+device usr/pouch-hello/pouch-hello-fs.c (last component, full).
+
+diff -ruN a/src/fcntl/_pouch_fs.c b/src/fcntl/_pouch_fs.c
+--- a/src/fcntl/_pouch_fs.c
++++ b/src/fcntl/_pouch_fs.c
+@@ -2,97 +2,20 @@
+ #include <fcntl.h>
+ #include <errno.h>
+ #include <string.h>
++#include <sys/stat.h>
+ #include "syscall.h"
+ #include "_pouch_fs.h"
+ 
+-int __pouch_open_parent(int atfd, const char *path, const char **leaf,
+-                        size_t *leaf_len, int *dir_required)
++long __pouch_path_len(int atfd, const char *path)
+ {
+-	if (!path || !leaf || !leaf_len || !dir_required) return -EFAULT;
+-	if (atfd != AT_FDCWD) return -ENOTSUP;   /* AT_FDCWD only at v1.0 (P-3) */
+-
++	if (!path) return -EFAULT;
+ 	size_t len = strnlen(path, POUCH_PATH_MAX + 1);
+ 	if (len == 0) return -ENOENT;
+ 	if (len > POUCH_PATH_MAX) return -ENAMETOOLONG;
+-
+-	/* #86: strip the trailing '/' run and REPORT it instead of rejecting.
+-	 * POSIX 4.13: a trailing slash asserts the leaf names a directory.
+-	 * The pre-#86 blanket -EINVAL was wrong in BOTH directions --
+-	 * unlink("f/") wants ENOTDIR and rmdir("d/") must SUCCEED -- so each
+-	 * caller applies its own POSIX row via *dir_required; the shared
+-	 * existence/dir-ness discriminator is __pouch_leaf_is_dir_errno
+-	 * below (the kernel's #82 gate), never re-derived here. */
+-	size_t elen = len;
+-	while (elen > 0 && path[elen - 1] == '/') elen--;
+-	*dir_required = (elen != len);
+-	if (elen == 0) {
+-		/* All slashes: the path names the root, and no leaf-name op
+-		 * applies to it. Linux answers EISDIR for unlink/open-O_CREAT
+-		 * (rmdir("/") is EBUSY and mkdir("/") EEXIST there; collapsed
+-		 * to EISDIR at v1.0 -- the pre-#86 answer was EINVAL for all
+-		 * four, so this is strictly closer for two and no worse). */
+-		return -EISDIR;
++	if (path[0] != '/' && atfd != AT_FDCWD) {
++		struct stat st;
++		if (__fstat(atfd, &st) < 0) return -errno;
++		return S_ISDIR(st.st_mode) ? -ENOTSUP : -ENOTDIR;
+ 	}
+-
+-	/* Find the last '/' before the stripped end. Its right side is the
+-	 * leaf; its left side (or "." when there is none) is the parent
+-	 * directory to open. The leaf can never be empty here: elen > 0 and
+-	 * path[elen-1] != '/', so any slash found sits at index <= elen-2. */
+-	const char *slash = 0;
+-	for (size_t i = 0; i < elen; i++)
+-		if (path[i] == '/') slash = path + i;
+-
+-	char dir[POUCH_PATH_MAX + 1];
+-	size_t dlen;
+-	if (!slash) {
+-		/* No '/': parent is the cwd. */
+-		dir[0] = '.';
+-		dlen = 1;
+-		*leaf = path;
+-		*leaf_len = elen;
+-	} else {
+-		*leaf = slash + 1;
+-		*leaf_len = (size_t)((path + elen) - (slash + 1));
+-		if (slash == path) {
+-			/* Leaf directly under root ("/foo"). */
+-			dir[0] = '/';
+-			dlen = 1;
+-		} else {
+-			dlen = (size_t)(slash - path);
+-			memcpy(dir, path, dlen);
+-		}
+-	}
+-	dir[dlen] = '\0';
+-
+-	/* Open the parent O_PATH: born R|W (the A-1.7 navigation base the
+-	 * FS-mutation primitives accept), resolved through stalk (cwd-join
+-	 * for a relative dir). */
+-	long fd = __syscall(SYS_thyla_open, POUCH_FROM_ROOT, dir, dlen, POUCH_OPATH);
+-	if (fd < 0) return (int)fd;
+-	return (int)fd;
+-}
+-
+-int __pouch_leaf_is_dir_errno(const char *path)
+-{
+-	/* #86: 0 iff `path` (slash-terminated; one is appended when absent)
+-	 * names an existing directory, else the kernel's own -errno. SYS_STAT
+-	 * of a slash-terminated path runs the kernel's audited trailing-slash
+-	 * gate (#82): 0 only for a directory, ENOTDIR for a non-directory,
+-	 * ENOENT for a miss, EACCES for a denied search -- exactly the POSIX
+-	 * discrimination, enforced where it is audited rather than re-derived
+-	 * in userspace. Callers: unlinkat (the unlink("x/") row) + renameat
+-	 * (the Linux "unless the source is a directory, trailing slashes give
+-	 * -ENOTDIR" rule from fs/namei.c do_renameat2). */
+-	size_t len = strnlen(path, POUCH_PATH_MAX + 1);
+-	if (len == 0) return -ENOENT;
+-	if (len > POUCH_PATH_MAX) return -ENAMETOOLONG;
+-
+-	char buf[POUCH_PATH_MAX + 2];
+-	memcpy(buf, path, len);
+-	if (buf[len - 1] != '/') buf[len++] = '/';
+-
+-	unsigned char t[88];   /* struct t_stat (88 B, patch 0019); scratch */
+-	for (unsigned i = 0; i < sizeof t; i++) t[i] = 0;
+-	long rc = __syscall(SYS_thyla_stat, buf, len, t);
+-	return rc < 0 ? (int)rc : 0;
++	return (long)len;
+ }
+diff -ruN a/src/fcntl/openat.c b/src/fcntl/openat.c
+--- a/src/fcntl/openat.c
++++ b/src/fcntl/openat.c
+@@ -1,5 +1,5 @@
+ /* pouch boundary-line: openat() over Thylacine's stalk resolution + the
+- * CL-1a O_CREAT arm (SYS_WALK_CREATE).
++ * O_CREAT arm (SYS_OPEN_CREATE).
+  *
+  * History: 0009 walked per-component; 0021 moved to SYS_open (65, stalk:
+  * ONE syscall, per-component X-search + mount-crossing + the real -errno).
+@@ -9,10 +9,10 @@
+  * temps via open(O_CREAT|O_EXCL), so a compile cannot write output without
+  * it (LLVM-DESIGN.md §16). File creation is per-compile load-bearing.
+  *
+- * Create arm: split the path into (parent-dir, leaf) via __pouch_open_parent,
+- * then SYS_WALK_CREATE the leaf (perm = mode & 0777, a regular file -- no
+- * DMDIR). O_EXCL surfaces the kernel's EEXIST verbatim; without O_EXCL an
+- * EEXIST falls back to opening the existing file (+OTRUNC if O_TRUNC).
++ * Create arm: one SYS_OPEN_CREATE with the whole path. The kernel opens the
++ * file, creates it if it is not there and opens it again if another creator
++ * was faster; with O_EXCL it creates once, and EEXIST is its answer. The one
++ * descriptor taken is the one returned.
+  *
+  * Relative paths are now resolved (CL-1a wired chdir/getcwd): SYS_open's
+  * FROM_ROOT arm cwd-joins a relative path (LS-4), so the old "absolute
+@@ -37,8 +37,7 @@
+  * anything else ENOTDIR, as on Linux, and no refusal costs a file its bytes.
+  *
+  * A dangling final symlink is not created through: with O_CREAT and without
+- * O_EXCL the create answers EEXIST and the open after it ENOENT, where Linux
+- * creates the target.
++ * O_EXCL the answer is ENOENT, where Linux creates the target.
+  *
+  * The body is __pouch_sys_open, which answers a descriptor or -errno and
+  * leaves errno as it found it: openat() sets errno from its answer, and
+@@ -55,9 +54,6 @@
+ #include "_pouch_fs.h"
+ #include "_pouch_descriptor.h"
+ 
+-/* SYS_open +OTRUNC (SYS_WALK_OPEN_OMODE_VALID includes OTRUNC = 0x10). */
+-#define POUCH_OTRUNC  0x10u
+-
+ /* O_APPEND, in two halves.
+  *
+  * (1) The omode bit. The open syscalls carry an append bit (OAPPEND 0x40,
+@@ -141,37 +137,11 @@
+ 	if (len > POUCH_PATH_MAX) return -ENAMETOOLONG;
+ 
+ 	if (flags & O_CREAT) {
+-		const char *leaf;
+-		size_t llen;
+-		int dirreq;
+-		int p = __pouch_open_parent(AT_FDCWD, filename, &leaf, &llen, &dirreq);
+-		if (p < 0) return p;
+-
+-		if (dirreq) {
+-			/* #86: Linux answers EISDIR for O_CREAT on ANY
+-			 * slash-terminated name, existing or not -- a regular
+-			 * file cannot be created at a directory-asserting name,
+-			 * and an existing directory cannot be opened O_CREAT.
+-			 * (The non-create arm below is untouched: the kernel's
+-			 * #82 gate already handles a plain open of "x/".) */
+-			__syscall(SYS_close, p);
+-			return -EISDIR;
+-		}
+-
+-		long r = __syscall(SYS_thyla_walk_create, p, leaf, llen,
+-		                   omode, (unsigned)mode & 0777u);
+-		if (r >= 0) { __syscall(SYS_close, p); return pouch_open_ret(r, flags); }
+-
+-		/* Exists + no O_EXCL: open the existing file (+OTRUNC on O_TRUNC).
+-		 * Any other create error propagates. */
+-		if (r == -EEXIST && !(flags & O_EXCL)) {
+-			unsigned long om = omode | ((flags & O_TRUNC) ? POUCH_OTRUNC : 0u);
+-			long o = __syscall(SYS_thyla_open, (long)p, leaf, llen, om);
+-			__syscall(SYS_close, p);
+-			return pouch_open_ret(o, flags);
+-		}
+-		__syscall(SYS_close, p);
+-		return r;
++		unsigned long om = omode | ((flags & O_TRUNC) ? POUCH_OTRUNC : 0u)
++		                         | ((flags & O_EXCL) ? POUCH_OEXCL : 0u);
++		return pouch_open_ret(__syscall(SYS_thyla_open_create, POUCH_FROM_ROOT,
++		                                filename, len, om,
++		                                (unsigned)mode & 0777u), flags);
+ 	}
+ 
+ 	/* Non-create open: one stalk-resolved open from the Territory root
+@@ -219,6 +189,9 @@
+ 		va_end(ap);
+ 	}
+ 
+-	if (fd != AT_FDCWD) { errno = ENOTSUP; return -1; }   /* AT_FDCWD only */
++	if (fd != AT_FDCWD) {
++		long len = __pouch_path_len(fd, filename);
++		if (len < 0) return __syscall_ret(len);
++	}
+ 	return __syscall_ret(__pouch_sys_open(filename, flags, mode));
+ }
+diff -ruN a/src/internal/_pouch_fs.h b/src/internal/_pouch_fs.h
+--- a/src/internal/_pouch_fs.h
++++ b/src/internal/_pouch_fs.h
+@@ -5,13 +5,13 @@
+ 
+ /* pouch boundary-line shared FS substrate (CL-1a; docs/LLVM-DESIGN.md §12).
+  *
+- * Thylacine's FS-mutation kernel syscalls (SYS_RENAME 57 / SYS_UNLINK 58 /
+- * SYS_WALK_CREATE 54) are PARENT-FD + leaf-name primitives, not path-based
+- * like their POSIX/Linux counterparts. The POSIX *at functions therefore
+- * split their path into (parent-dir, leaf), open the parent O_PATH (which
+- * SYS_open resolves through the full stalk walk -- per-component X-search,
+- * cwd-join for a relative path, LS-4), and hand (parent_fd, leaf) to the
+- * kernel primitive. __pouch_open_parent is that shared split-and-open.
++ * Thylacine's calls that remove, rename and make a name (SYS_UNLINK 58,
++ * SYS_RENAME 57, SYS_WALK_CREATE 54) take a directory and a name in it, or,
++ * with POUCH_NAME_IS_PATH for the directory, a whole path. The library passes
++ * the caller's path as it is: the kernel joins the current directory, finds
++ * the parent, and answers for a last component that is ".", ".." or the root,
++ * or that ends in '/' (IDENTITY-DESIGN 9.3.1). No descriptor is taken, so a
++ * process that has used up its own can still clean up after itself.
+  *
+  * The including .c file must `#include "syscall.h"` BEFORE this header:
+  * that pulls musl's internal src/include/features.h, where the `hidden`
+@@ -26,6 +26,7 @@
+ #define SYS_thyla_rename       57   /* (olddir_fd, old, oldlen, newdir_fd, new, newlen) */
+ #define SYS_thyla_unlink       58   /* (parent_fd, name, len, flags) */
+ #define SYS_thyla_walk_create  54   /* (parent_fd, name, len, omode, perm) */
++#define SYS_thyla_open_create 109   /* (start_fd, path, len, omode, perm) -> fd */
+ #define SYS_thyla_fsync        55   /* (fd, datasync) -> 0 / -1 */
+ #define SYS_thyla_chdir        69   /* (path, len) */
+ #define SYS_thyla_getcwd       70   /* (buf, len) -> len */
+@@ -39,12 +40,15 @@
+ 
+ /* SYS_open sentinels / omode (mirror kernel/include/thylacine/syscall.h). */
+ #define POUCH_FROM_ROOT   ((long)-1)   /* SYS_WALK_OPEN_FROM_ROOT */
++#define POUCH_NAME_IS_PATH ((long)-2)  /* SYS_NAME_IS_PATH */
+ #define POUCH_OREAD       0u
+ #define POUCH_OWRITE      1u
+ #define POUCH_ORDWR       2u
+ #define POUCH_OEXEC       3u           /* refused unless the file may be executed */
+ #define POUCH_OPATH       0x80u        /* SYS_WALK_OPEN_OPATH: walk-only, born R|W */
++#define POUCH_OTRUNC      0x10u        /* SYS_WALK_OPEN_OTRUNC */
+ #define POUCH_ONOFOLLOW   0x20u        /* SYS_WALK_OPEN_NOFOLLOW: a final link is not followed */
++#define POUCH_OEXCL       0x1000u      /* SYS_WALK_OPEN_OEXCL: SYS_open_create only */
+ 
+ /* SYS_wstat valid-mask bits. A time bit alone is the file server's clock;
+  * with its _SET bit, the struct timespec at x6 (atime, then mtime). */
+@@ -61,29 +65,10 @@
+ 
+ #define POUCH_PATH_MAX    1024u        /* SYS_OPEN_PATH_MAX */
+ 
+-/* Open the PARENT directory of `path` (O_PATH, born R|W) and set *leaf /
+- * *leaf_len to the final component within `path`. Returns the parent fd
+- * (>= 0) or a negative -errno. AT_FDCWD only (a real dirfd -> -ENOTSUP);
+- * a relative path resolves against the Territory cwd via SYS_open's
+- * FROM_ROOT arm.
+- *
+- * #86: a trailing '/' run is STRIPPED (the leaf is always slash-free --
+- * pass *leaf_len to the kernel, NOT strlen(*leaf), which would run into
+- * the stripped separators) and *dir_required reports it. POSIX 4.13 makes
+- * a trailing slash assert "the leaf names a directory"; each caller
+- * applies its own row (unlink: EISDIR/ENOTDIR/ENOENT via the probe below;
+- * rmdir: nothing -- REMOVEDIR already enforces; mkdir: nothing -- it
+- * CREATES the directory; open(O_CREAT): EISDIR; rename: the do_renameat2
+- * source-must-be-a-directory rule). A path that is ALL slashes (the root)
+- * returns -EISDIR. */
+-hidden int __pouch_open_parent(int atfd, const char *path, const char **leaf,
+-                               size_t *leaf_len, int *dir_required);
+-
+-/* #86: 0 iff `path` (a '/' is appended when it lacks one) names an
+- * existing DIRECTORY; else the kernel's own -errno (ENOTDIR for a file,
+- * ENOENT for a miss, EACCES for a denied search). Rides SYS_STAT of the
+- * slash-terminated path -- the kernel's audited #82 trailing-slash gate
+- * is the discriminator. */
+-hidden int __pouch_leaf_is_dir_errno(const char *path);
++/* The length of a path for the calls above, or -errno: EFAULT for no path,
++ * ENOENT for an empty one, ENAMETOOLONG past the kernel's bound. An absolute path
++ * has no use for atfd. A relative one starts at the current directory only:
++ * ENOTSUP for a descriptor of another one, EBADF or ENOTDIR for what is none. */
++hidden long __pouch_path_len(int atfd, const char *path);
+ 
+ #endif
+diff -ruN a/src/stat/fchmodat.c b/src/stat/fchmodat.c
+--- a/src/stat/fchmodat.c
++++ b/src/stat/fchmodat.c
+@@ -3,8 +3,8 @@
+  * wstat's authority is identity not rights, #47) then set the MODE axis.
+  * AT_SYMLINK_NOFOLLOW opens the final component without following it; if that
+  * is a symlink the answer is EOPNOTSUPP, as musl and glibc answer on Linux,
+- * because a link's mode is not changeable. Any other flag is EINVAL. A real
+- * dirfd -> ENOTSUP (P-3). The wstat's EACCES is chmod's EPERM, as in fchmod;
++ * because a link's mode is not changeable. Any other flag is EINVAL. The
++ * dirfd: _pouch_fs.h. The wstat's EACCES is chmod's EPERM, as in fchmod;
+  * the open's EACCES (a component's search denied) stays EACCES. */
+ #include <sys/stat.h>
+ #include <fcntl.h>
+@@ -15,13 +15,9 @@
+ 
+ int fchmodat(int fd, const char *path, mode_t mode, int flag)
+ {
+-	if (!path) return __syscall_ret(-EFAULT);
+ 	if (flag & ~AT_SYMLINK_NOFOLLOW) return __syscall_ret(-EINVAL);
+-	if (fd != AT_FDCWD) return __syscall_ret(-ENOTSUP);
+-
+-	size_t len = strnlen(path, POUCH_PATH_MAX + 1);
+-	if (!len) return __syscall_ret(-ENOENT);
+-	if (len > POUCH_PATH_MAX) return __syscall_ret(-ENAMETOOLONG);
++	long len = __pouch_path_len(fd, path);
++	if (len < 0) return __syscall_ret(len);
+ 
+ 	unsigned long omode = POUCH_OPATH;
+ 	if (flag & AT_SYMLINK_NOFOLLOW) omode |= POUCH_ONOFOLLOW;
+diff -ruN a/src/stat/fstatat.c b/src/stat/fstatat.c
+--- a/src/stat/fstatat.c
++++ b/src/stat/fstatat.c
+@@ -16,7 +16,7 @@
+  *     rather than its target. The kernel joins a relative path with the
+  *     Territory cwd (LS-4) -- exactly AT_FDCWD's meaning.
+  *   - an absolute path with any dirfd: the dirfd is ignored per POSIX.
+- *   - a RELATIVE path against a real dirfd: -ENOSYS (fail-closed; the
++ *   - a RELATIVE path against a real dirfd: _pouch_fs.h (fail-closed; the
+  *     kernel has no dirfd-relative stat surface).
+  *   - AT_EMPTY_PATH with an empty path: delegate to fstat(dirfd) (the
+  *     0010-patched SYS_fstat path).
+@@ -66,7 +66,7 @@
+ int __fstatat(int fd, const char *restrict path, struct stat *restrict st, int flag)
+ {
+ 	struct t_stat t;
+-	size_t len;
++	long len;
+ 	long rc;
+ 	unsigned i;
+ 
+@@ -80,15 +80,8 @@
+ 	if ((flag & AT_EMPTY_PATH) && !path[0])
+ 		return fstat(fd, st);
+ 
+-	/* A relative path against a real dirfd needs a kernel surface
+-	 * Thylacine does not have at v1.0; fail closed exactly as the
+-	 * pre-patch ENOSYS did. Absolute paths ignore the dirfd (POSIX). */
+-	if (path[0] != '/' && fd != AT_FDCWD)
+-		return __syscall_ret(-ENOSYS);
+-
+-	len = strnlen(path, POUCH_PATH_MAX + 1);
+-	if (!len) return __syscall_ret(-ENOENT);
+-	if (len > POUCH_PATH_MAX) return __syscall_ret(-ENAMETOOLONG);
++	len = __pouch_path_len(fd, path);
++	if (len < 0) return __syscall_ret(len);
+ 
+ 	for (i = 0; i < sizeof(t); i++) ((unsigned char *)&t)[i] = 0;
+ 
+diff -ruN a/src/stat/mkdirat.c b/src/stat/mkdirat.c
+--- a/src/stat/mkdirat.c
++++ b/src/stat/mkdirat.c
+@@ -1,35 +1,16 @@
+-/* pouch boundary-line (CL-1a): mkdirat -> Thylacine SYS_WALK_CREATE (54)
+- * with the DMDIR bit -- (parent_fd, leaf, len, omode, perm). make creates
+- * output directories, so mkdir is build-load-bearing. The parent is opened
+- * O_PATH (born R|W; SYS_WALK_CREATE needs RIGHT_WRITE on the parent, which
+- * the born-R|W navigation base provides). The returned dir fd is closed
+- * (mkdir does not keep it open). AT_FDCWD only. */
++/* pouch boundary-line (CL-1a): mkdirat -> Thylacine SYS_WALK_CREATE (54) with
++ * a whole path and the DMDIR bit (_pouch_fs.h), which answers 0 and no
++ * descriptor. AT_FDCWD only. */
+ #include <sys/stat.h>
+ #include <fcntl.h>
+-#include <errno.h>
+-#include <string.h>
+ #include "syscall.h"
+ #include "_pouch_fs.h"
+ 
+ int mkdirat(int fd, const char *path, mode_t mode)
+ {
+-	const char *leaf;
+-	size_t llen;
+-	int dirreq;
+-	int p = __pouch_open_parent(fd, path, &leaf, &llen, &dirreq);
+-	if (p < 0) return __syscall_ret(p);
+-	/* #86: mkdir("d/") CREATES d -- stripping the trailing slash IS the
+-	 * POSIX row (the to-be-created leaf is a directory by definition), so
+-	 * dirreq needs no action here. mkdir("existing-file/") still answers
+-	 * EEXIST from the kernel create, matching Linux. */
+-	(void)dirreq;
+-
+-	/* perm: the 9 rwx bits (DMDIR selects directory creation; a new dir is
+-	 * opened OREAD kernel-side). omode is ignored for a DMDIR create. */
+-	unsigned perm = ((unsigned)mode & 0777u) | POUCH_DMDIR;
+-	long r = __syscall(SYS_thyla_walk_create, p, leaf, llen,
+-	                   POUCH_OREAD, perm);
+-	if (r >= 0) __syscall(SYS_close, (int)r);   /* mkdir keeps no fd */
+-	__syscall(SYS_close, p);
+-	return __syscall_ret(r < 0 ? r : 0);
++	long len = __pouch_path_len(fd, path);
++	if (len < 0) return __syscall_ret(len);
++	return __syscall_ret(__syscall(SYS_thyla_walk_create, POUCH_NAME_IS_PATH,
++	                               path, len, POUCH_OREAD,
++	                               ((unsigned)mode & 0777u) | POUCH_DMDIR));
+ }
+diff -ruN a/src/stat/utimensat.c b/src/stat/utimensat.c
+--- a/src/stat/utimensat.c
++++ b/src/stat/utimensat.c
+@@ -69,11 +69,9 @@
+ 			return answer(__syscall(SYS_thyla_wstat, fd, valid, 0, 0, 0, 0UL, times), valid);
+ 		path = ".";
+ 	}
+-	if (fd != AT_FDCWD) return __syscall_ret(-ENOTSUP);
+ 
+-	size_t len = strnlen(path, POUCH_PATH_MAX + 1);
+-	if (!len) return __syscall_ret(-ENOENT);
+-	if (len > POUCH_PATH_MAX) return __syscall_ret(-ENAMETOOLONG);
++	long len = __pouch_path_len(fd, path);
++	if (len < 0) return __syscall_ret(len);
+ 
+ 	unsigned long omode = POUCH_OPATH;
+ 	if (flags & AT_SYMLINK_NOFOLLOW) omode |= POUCH_ONOFOLLOW;
+diff -ruN a/src/unistd/faccessat.c b/src/unistd/faccessat.c
+--- a/src/unistd/faccessat.c
++++ b/src/unistd/faccessat.c
+@@ -2,8 +2,8 @@
+  * a SYS_STAT (88) probe. Thylacine has no setuid, so euid == uid always
+  * and musl's privilege-drop clone dance is dead code -- this rewrite drops
+  * it (and its __clone/pipe2 dependencies, which are CL-1b). F_OK = the stat
+- * succeeds; R/W/X_OK = the owner rwx bits of the returned mode. A real
+- * dirfd -> ENOTSUP (P-3). */
++ * succeeds; R/W/X_OK = the owner rwx bits of the returned mode. The
++ * dirfd: _pouch_fs.h. */
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <errno.h>
+@@ -15,13 +15,9 @@
+  * need st_mode, so read the 88-byte struct and pull the u32 at +40. */
+ int faccessat(int fd, const char *path, int amode, int flag)
+ {
+-	if (!path) return __syscall_ret(-EFAULT);
+-	if (fd != AT_FDCWD) return __syscall_ret(-ENOTSUP);
+ 	if (flag & ~AT_EACCESS) return __syscall_ret(-EINVAL);
+-
+-	size_t len = strnlen(path, POUCH_PATH_MAX + 1);
+-	if (!len) return __syscall_ret(-ENOENT);
+-	if (len > POUCH_PATH_MAX) return __syscall_ret(-ENAMETOOLONG);
++	long len = __pouch_path_len(fd, path);
++	if (len < 0) return __syscall_ret(len);
+ 
+ 	unsigned char t[88];
+ 	for (unsigned i = 0; i < sizeof t; i++) t[i] = 0;
+diff -ruN a/src/unistd/readlinkat.c b/src/unistd/readlinkat.c
+--- a/src/unistd/readlinkat.c
++++ b/src/unistd/readlinkat.c
+@@ -125,20 +125,17 @@
+ {
+ 	char dummy[1];
+ 	char lp[PROC_LINK_MAX];
+-	size_t len, lplen;
+-	long r;
++	size_t lplen;
++	long len, r;
+ 
+ 	if (!bufsize) {
+ 		buf = dummy;
+ 		bufsize = 1;
+ 	}
+ 
+-	if (fd != AT_FDCWD) return __syscall_ret(-ENOTSUP);
+-	if (!path || !buf)  return __syscall_ret(-EFAULT);
+-
+-	len = strnlen(path, POUCH_PATH_MAX + 1);
+-	if (!len) return __syscall_ret(-ENOENT);
+-	if (len > POUCH_PATH_MAX) return __syscall_ret(-ENAMETOOLONG);
++	len = __pouch_path_len(fd, path);
++	if (len < 0) return __syscall_ret(len);
++	if (!buf) return __syscall_ret(-EFAULT);
+ 
+ 	lplen = proc_link_path(path, lp);
+ 	if (lplen) {
+diff -ruN a/src/unistd/renameat.c b/src/unistd/renameat.c
+--- a/src/unistd/renameat.c
++++ b/src/unistd/renameat.c
+@@ -1,45 +1,18 @@
+-/* pouch boundary-line (CL-1a): renameat -> Thylacine SYS_RENAME (57), a
+- * (olddir_fd, old_leaf, newdir_fd, new_leaf) primitive. clang writes every
+- * .o via temp + atomic rename, so rename is PER-COMPILE load-bearing
+- * (CL-0 §16.1). AT_FDCWD only; both endpoints resolved via __pouch_open_parent
+- * (POSIX rename requires both to be in the same filesystem, which the kernel
+- * SYS_RENAME's same-session check enforces). */
++/* pouch boundary-line (CL-1a): renameat -> Thylacine SYS_RENAME (57) with two
++ * whole paths (_pouch_fs.h). An existing destination is replaced atomically:
++ * clang writes every .o as a temporary file and renames it. AT_FDCWD only. */
+ #include <stdio.h>
+ #include <fcntl.h>
+-#include <errno.h>
+-#include <string.h>
+ #include "syscall.h"
+ #include "_pouch_fs.h"
+ 
+ int renameat(int oldfd, const char *old, int newfd, const char *new)
+ {
+-	const char *oleaf, *nleaf;
+-	size_t olen, nlen;
+-	int odir, ndir;
+-	int op = __pouch_open_parent(oldfd, old, &oleaf, &olen, &odir);
+-	if (op < 0) return __syscall_ret(op);
+-	int np = __pouch_open_parent(newfd, new, &nleaf, &nlen, &ndir);
+-	if (np < 0) { __syscall(SYS_close, op); return __syscall_ret(np); }
+-
+-	if (odir || ndir) {
+-		/* #86: the Linux rule, verbatim from fs/namei.c do_renameat2 --
+-		 * "unless the source is a directory, trailing slashes give
+-		 * -ENOTDIR" -- on EITHER name, with a missing source ENOENT
+-		 * first. One probe answers all of it: the kernel #82 gate on
+-		 * the slash-terminated SOURCE (0 iff old names an existing
+-		 * directory). The new side's own existence is NOT pre-judged;
+-		 * the kernel rename keeps its normal semantics for it. */
+-		int e = __pouch_leaf_is_dir_errno(old);
+-		if (e != 0) {
+-			__syscall(SYS_close, np);
+-			__syscall(SYS_close, op);
+-			return __syscall_ret(e);
+-		}
+-	}
+-
+-	long r = __syscall(SYS_thyla_rename, op, oleaf, olen,
+-	                   np, nleaf, nlen);
+-	__syscall(SYS_close, np);
+-	__syscall(SYS_close, op);
+-	return __syscall_ret(r);
++	long olen = __pouch_path_len(oldfd, old);
++	if (olen < 0) return __syscall_ret(olen);
++	long nlen = __pouch_path_len(newfd, new);
++	if (nlen < 0) return __syscall_ret(nlen);
++	return __syscall_ret(__syscall(SYS_thyla_rename,
++	                               POUCH_NAME_IS_PATH, old, olen,
++	                               POUCH_NAME_IS_PATH, new, nlen));
+ }
+diff -ruN a/src/unistd/unlinkat.c b/src/unistd/unlinkat.c
+--- a/src/unistd/unlinkat.c
++++ b/src/unistd/unlinkat.c
+@@ -1,36 +1,21 @@
+-/* pouch boundary-line (CL-1a): unlinkat -> Thylacine SYS_UNLINK (58), a
+- * (parent_fd, leaf, len, flags) primitive. AT_REMOVEDIR maps to the kernel
+- * REMOVEDIR flag. AT_FDCWD only. */
++/* pouch boundary-line (CL-1a): unlinkat -> Thylacine SYS_UNLINK (58) with a
++ * whole path (_pouch_fs.h). AT_REMOVEDIR is the kernel's REMOVEDIR flag.
++ * AT_FDCWD only. */
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <errno.h>
+-#include <string.h>
+ #include "syscall.h"
+ #include "_pouch_fs.h"
+ 
+ int unlinkat(int fd, const char *path, int flag)
+ {
+ 	if (flag & ~AT_REMOVEDIR) return __syscall_ret(-EINVAL);
+-	const char *leaf;
+-	size_t llen;
+-	int dirreq;
+-	int p = __pouch_open_parent(fd, path, &leaf, &llen, &dirreq);
+-	if (p < 0) return __syscall_ret(p);
+-
+-	if (dirreq && !(flag & AT_REMOVEDIR)) {
+-		/* #86 unlink("x/"): Linux do_unlinkat's `slashes:` label -- x
+-		 * missing -> ENOENT, x a directory -> EISDIR, else -> ENOTDIR.
+-		 * Must NEVER reach SYS_UNLINK: stripped, a plain unlink would
+-		 * DELETE the very file the trailing slash says must not be
+-		 * touched. rmdir("x/") (AT_REMOVEDIR) needs nothing extra --
+-		 * REMOVEDIR itself enforces directory-ness (ENOTDIR on a file). */
+-		__syscall(SYS_close, p);
+-		int e = __pouch_leaf_is_dir_errno(path);
+-		return __syscall_ret(e == 0 ? -EISDIR : e);
+-	}
+-
+-	unsigned kflag = (flag & AT_REMOVEDIR) ? POUCH_REMOVEDIR : 0u;
+-	long r = __syscall(SYS_thyla_unlink, p, leaf, llen, kflag);
+-	__syscall(SYS_close, p);
++	long len = __pouch_path_len(fd, path);
++	if (len < 0) return __syscall_ret(len);
++	long r = __syscall(SYS_thyla_unlink, POUCH_NAME_IS_PATH, path, len,
++	                   (flag & AT_REMOVEDIR) ? POUCH_REMOVEDIR : 0u);
++	/* rmdir: POSIX has two names for a directory that is not empty, and the
++	 * kernel says EEXIST for "..". Programs look for Linux's. */
++	if (r == -EEXIST && (flag & AT_REMOVEDIR)) r = -ENOTEMPTY;
+ 	return __syscall_ret(r);
+ }

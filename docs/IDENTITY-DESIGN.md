@@ -1433,6 +1433,72 @@ focused adversarial audit** (the first end-to-end exercise of
 cross-Dev + same-session reject; fid lifecycle on every error path).
 **Then A-1b** builds corvus persistence on the atomic-swap substrate.
 
+#### 9.3.1 A whole path in place of a directory and a name (vote 216, 2026-12-22)
+
+**The gap.** `unlink(2)`, `mkdir(2)`, `rmdir(2)` and `rename(2)` need no
+descriptor anywhere else. Here the C library and `libthyla-rs` had to open the
+parent directory first, because 57, 58 and 54 take a directory handle and one
+component. A process whose handles are used up therefore could not remove its
+own temporary files, make a directory or rename (OPEN-BUGS (fv): with 3,000
+threads, 97 temporary files stayed behind). The library's way also cost two
+more calls for each operation, and left a window in which the parent it had
+opened was moved away.
+
+**The rule.** The sentinel `SYS_NAME_IS_PATH` (`(u64)-2`) in a directory
+argument says: the name beside it is a whole path, 1 .. `SYS_OPEN_PATH_MAX`
+bytes, absolute or relative to the caller's current directory, and the kernel
+finds the directory itself. Plan 9's `remove(2)` and `create(2)` take a path and
+no descriptor; Linux's `unlinkat(AT_FDCWD, path)` is the same shape.
+
+- `SYS_UNLINK(SYS_NAME_IS_PATH, path, len, flags)`.
+- `SYS_RENAME`: each side on its own. One may be a path and the other a
+  directory handle with a name.
+- `SYS_WALK_CREATE(SYS_NAME_IS_PATH, path, len, 0, DMDIR | mode)` is mkdir: it
+  answers 0 and installs **no handle**. `perm` without `DMDIR`, or an `omode`
+  other than 0, is `EINVAL`: `SYS_OPEN_CREATE` (109) is the call that makes a
+  file by its path and opens it, and with `DMDIR` it still makes a directory and
+  keeps it open.
+
+The sentinel sits in the directory argument because all six of `SYS_RENAME`'s
+arguments are in use, so there is no flag word for it; `(u64)-1` keeps meaning
+"one name in the root". Loom's ring forms of these operations take registered
+handles and are unchanged.
+
+**One resolver, three callers.** The path form, Pouch and the phenotype's
+`unlinkat` / `renameat` / `mkdirat` run one kernel function (`dir_entry_of_kpath`)
+for the parent, then the same mechanics as the handle form. The parent is
+resolved by `stalk` like the prefix of an open: containment (I-28), the X-search
+of every component, mounts, links in the prefix. The write and search
+permission on the parent is checked where it always was
+(`spoor_unlink_in_dir`, `spoor_rename_in_dirs`, `spoor_create_install`). A path
+has no handle, so there is no `RIGHT_WRITE` to ask; that is `SYS_OPEN_CREATE`'s
+envelope, and the library's own way had none either (an `O_PATH` parent is born
+with it). No authority is added.
+
+**The last component** is never followed, and these are Linux's answers. The
+parent is resolved first, so a missing or unsearchable parent is reported before
+what is wrong with the last component.
+
+| Last component | unlink | rmdir (`REMOVEDIR`) | mkdir | rename, either side |
+|---|---|---|---|---|
+| the root | `EISDIR` | `EBUSY` | `EEXIST` | `EBUSY` |
+| `.` | `EISDIR` | `EINVAL` | `EEXIST` | `EBUSY` |
+| `..` | `EISDIR` | `EEXIST` (Linux: `ENOTEMPTY`) | `EEXIST` | `EBUSY` |
+| ends in `/` | `EISDIR` for a directory, `ENOTDIR` for anything else, `ENOENT` for nothing | as without it | as without it | allowed when the source is a directory, else `ENOTDIR`; `ENOENT` for no source |
+
+`rmdir("..")`: POSIX allows `EEXIST` and `ENOTEMPTY` alike; the errno registry has
+no name for the second (ERRORS.md), and only a server's crosses by value.
+A rename whose two directories are on different devices answers `EXDEV` before
+the rule about the ending `/`. An empty path is `ENOENT`; a path over
+`SYS_OPEN_PATH_MAX`, or a last component over `SYS_WALK_OPEN_NAME_MAX`, is
+`ENAMETOOLONG`; an unreadable one `EFAULT`; one with a NUL inside `EINVAL`. The
+handle form's answers do not change.
+
+**What it does not cover.** A walk still takes a fid while it runs, so a process
+at its fid share can still be refused (aux's half of (fv)). `open(O_CREAT)` in
+Pouch goes through `SYS_OPEN_CREATE` for the same reason and with the same gain:
+only the descriptor it answers with is needed.
+
 ### 9.4 FS-delta -- O_PATH walkable directory handles (RESOLVED 2026-05-29; precedes A-1.7)
 
 **The gap (empirically surfaced building A-1.7).** `SYS_WALK_OPEN` and

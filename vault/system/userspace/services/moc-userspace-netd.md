@@ -4,7 +4,7 @@ type: moc
 title: "netd — the network daemon"
 parent: moc-userspace
 created: 2026-07-31
-updated: 2026-07-31
+updated: 2026-12-23
 ---
 netd (`usr/netd`) is the NIC-owning network stack Proc — the #68
 charter's center: the Menagerie warden binds it NARROWED to the
@@ -31,9 +31,12 @@ concurrency lift must re-establish).
   poll-cadence policy + the delivery passes).
 - [[sub-netd-server]] — the `/net` 9P server half (`server.rs` +
   `ndb.rs`): the qid-encoded tree, the refcounted connection table over
-  the shared TCP/UDP/ICMP slot pool, the five deferred-reply engines,
-  cs/dns/ndb/ipifc, the readiness (`ready`) file, and the weft zero-copy
-  drive.
+  the shared TCP/UDP/ICMP slot pool, the six deferred-reply engines,
+  cs/dns/ndb/ipifc, readiness, and the weft zero-copy drive.
+- [[sub-netd-stream]] — TCP conversations (`stream.rs`): the verbs, the
+  listeners and their ears, what a read, a write and a poll get.
+- [[sub-dgram]] — the datagram conversations (`usr/lib/dgram`), a crate
+  without I/O.
 
 - [[sub-netperf]] — native measurements and admission/backpressure diagnostics.
 

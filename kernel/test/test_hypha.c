@@ -1000,6 +1000,38 @@ static struct Dev g_held_dev = {
     .held_pages = held_dev_pages,
 };
 
+// A move leaves the file with as many names as it had, so the count stands, whatever the
+// target was: free, another counted file, or a second name of the same one.
+void test_sys_hypha_held_moved(void) {
+    struct Proc *p = held_proc(60);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    hidx_t e[2], f[2];
+    bool made = sys_hypha_for_proc(p, 0, 0, e) == 0 && sys_hypha_for_proc(p, 0, 4096, f) == 0;
+    const bool c0 = held_is(p, 34);
+    const int  nb = made ? handle_set_nonblock(p, e[0], true) : -1;
+    struct handle_status st = { 0 };
+    int  free_slot = handle_move_to(p, e[0], 20, false);
+    bool c1    = held_is(p, 34) && handle_get_status(p, 20, &st) == 0 && st.nonblock;
+    bool gone  = handle_get_status(p, e[0], &st) != 0;
+    int  taken = handle_move_to(p, 20, f[0], false);        // a one-page end leaves
+    bool c2    = held_is(p, 33) && handle_get_status(p, f[0], &st) == 0 && st.nonblock;
+    hidx_t two = handle_dup(p, f[0], RIGHT_READ | RIGHT_WRITE);
+    bool c3    = held_is(p, 33);
+    int  own   = handle_move_to(p, f[0], two, false);       // onto its own second name
+    bool c4    = held_is(p, 33) && handle_get_status(p, two, &st) == 0 && st.nonblock;
+    int  shut  = handle_close(p, two);
+    bool c5    = held_is(p, 17);
+    held_proc_free(p);
+
+    TEST_ASSERT(made && c0 && nb == 0, "two hyphae, one end of which does not wait");
+    TEST_ASSERT(free_slot == 20 && c1, "onto a free number: counted once, and it still does not wait");
+    TEST_ASSERT(gone, "the old number is free");
+    TEST_ASSERT(taken == f[0] && c2, "onto a counted file: that one's page goes back and no more");
+    TEST_ASSERT(two >= 0 && c3, "control: a second name costs nothing");
+    TEST_ASSERT(own == two && c4, "onto its own second name: still counted once");
+    TEST_ASSERT(shut == 0 && c5, "and it goes back with the last name");
+}
+
 void test_sys_hypha_held_until_released(void) {
     struct Proc  *p = held_proc(5), *kid = held_proc(5), *kid2 = held_proc(5);
     struct Spoor *c = spoor_alloc(&g_held_dev);
@@ -1226,6 +1258,24 @@ static bool hs_run(void (*child)(void *)) {
     return false;
 }
 
+// No kernel buffer past a page for p's calls: its budget is used up, and the pool
+// they would then come out of has one page left. The caller touched its memory before.
+static u32 g_hs_parked;
+static bool hs_room_end(struct Proc *p) {
+    (void)image_cache_evict_idle_for_test();
+    u32 used = capacity_pool_charged(), all = capacity_pool_pages();
+    if (all < used + 2u) return false;
+    g_hs_parked = all - used - 1u;
+    capacity_pool_park_for_test(g_hs_parked);
+    __atomic_store_n(&p->bounce_bytes, (u64)PROC_BOUNCE_MAX, __ATOMIC_RELAXED);
+    return true;
+}
+static void hs_room_back(struct Proc *p) {
+    capacity_pool_unpark_for_test(g_hs_parked);
+    g_hs_parked = 0;
+    __atomic_store_n(&p->bounce_bytes, 0, __ATOMIC_RELAXED);
+}
+
 static void hs_shorten_child(void *arg) {
     (void)arg;
     struct Proc *self = current_thread()->proc;
@@ -1233,7 +1283,8 @@ static void hs_shorten_child(void *arg) {
     const u64 freed = hypha_total_freed();
     s64 va = sys_burrow_attach_for_proc(self, 64 * KIB);
     if (va <= 0 || sys_hypha_for_proc(self, 0, 0, e) != 0 ||
-        sys_pipe_for_proc(self, &rd, &wr) != 0 ||
+        sys_pipe_for_proc(self, &rd, &wr) != 0 || !test_user_pages_in((u64)va, 64 * KIB) ||
+        handle_set_nonblock(self, wr, true) != 0 ||
         handle_set_nonblock(self, e[1], true) != 0) exits("fixture");
     self->principal_id = 0x1234u;
     const u64 u = (u64)va;
@@ -1241,7 +1292,7 @@ static void hs_shorten_child(void *arg) {
     hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 8 * KIB));         // 0  with a buffer
     hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 1
 
-    __atomic_store_n(&self->bounce_bytes, (u64)PROC_BOUNCE_MAX, __ATOMIC_RELAXED);
+    if (!hs_room_end(self)) exits("fixture");
     hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 8 * KIB));         // 2  without one
     hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 3
     hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 4 * KIB));         // 4  needs none
@@ -1253,26 +1304,33 @@ static void hs_shorten_child(void *arg) {
     hs_note(hs_call(SYS_WRITE, 900, u, 8 * KIB));               // 10 no file
     hs_note(hs_call(SYS_READ, 900, u, 8 * KIB));                // 11
     hs_note((s64)__atomic_load_n(&self->bounce_bytes, __ATOMIC_RELAXED));   // 12
-    __atomic_store_n(&self->bounce_bytes, 0, __ATOMIC_RELAXED);
+    hs_room_back(self);
 
     hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 33 * KIB));        // 13
     hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 14
     hs_note((s64)__atomic_load_n(&self->bounce_bytes, __ATOMIC_RELAXED));   // 15
 
+    // The budget alone used up: the pool has room for the call.
+    __atomic_store_n(&self->bounce_bytes, (u64)PROC_BOUNCE_MAX, __ATOMIC_RELAXED);
+    hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 8 * KIB));         // 16
+    hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 17
+    hs_note((s64)__atomic_load_n(&self->bounce_bytes, __ATOMIC_RELAXED));   // 18
+    __atomic_store_n(&self->bounce_bytes, 0, __ATOMIC_RELAXED);
+
     // An end is shut with its last handle, whoever still refers to it. What a failed call
     // had kept shows in the hypha, which is then never freed.
-    hs_note(hs_call(SYS_CLOSE, (u64)e[0], 0, 0));               // 16
-    hs_note(hs_call(SYS_READ, (u64)e[1], u, 4 * KIB));          // 17
-    hs_note(hs_call(SYS_CLOSE, (u64)e[1], 0, 0));               // 18
-    hs_note((s64)(hypha_total_freed() - freed));                // 19
-    hs_note(sys_hypha_for_proc(self, 0, 0, e));                 // 20
-    __atomic_store_n(&self->bounce_bytes, (u64)PROC_BOUNCE_MAX, __ATOMIC_RELAXED);
-    hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 21
-    __atomic_store_n(&self->bounce_bytes, 0, __ATOMIC_RELAXED);
-    hs_note(hs_call(SYS_CLOSE, (u64)e[1], 0, 0));               // 22
-    hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 1));               // 23
-    hs_note(hs_call(SYS_CLOSE, (u64)e[0], 0, 0));               // 24
-    hs_note((s64)(hypha_total_freed() - freed));                // 25
+    hs_note(hs_call(SYS_CLOSE, (u64)e[0], 0, 0));               // 19
+    hs_note(hs_call(SYS_READ, (u64)e[1], u, 4 * KIB));          // 20
+    hs_note(hs_call(SYS_CLOSE, (u64)e[1], 0, 0));               // 21
+    hs_note((s64)(hypha_total_freed() - freed));                // 22
+    hs_note(sys_hypha_for_proc(self, 0, 0, e));                 // 23
+    if (!hs_room_end(self)) exits("fixture");
+    hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 24
+    hs_room_back(self);
+    hs_note(hs_call(SYS_CLOSE, (u64)e[1], 0, 0));               // 25
+    hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 1));               // 26
+    hs_note(hs_call(SYS_CLOSE, (u64)e[0], 0, 0));               // 27
+    hs_note((s64)(hypha_total_freed() - freed));                // 28
     self->principal_id = PRINCIPAL_SYSTEM;
     exits("ok");
 }
@@ -1295,16 +1353,19 @@ void test_sys_hypha_calls_are_never_shortened(void) {
     TEST_EXPECT_EQ(g_hs[13], (s64)-T_E_MSGSIZE, "past the largest message: EMSGSIZE");
     TEST_EXPECT_EQ(g_hs[14], (s64)-T_E_AGAIN, "nothing was sent");
     TEST_EXPECT_EQ(g_hs[15], (s64)0, "and every charge was given back");
-    TEST_EXPECT_EQ(g_hs[16], (s64)0, "the end that the failed write went to closes");
-    TEST_EXPECT_EQ(g_hs[17], (s64)0, "and the other reads the end");
-    TEST_EXPECT_EQ(g_hs[18], (s64)0, "which closes too");
-    TEST_EXPECT_EQ(g_hs[19], (s64)1, "and the hypha is freed: the write kept nothing");
-    TEST_EXPECT_EQ(g_hs[20], (s64)0, "a second hypha");
-    TEST_EXPECT_EQ(g_hs[21], (s64)-T_E_NOMEM, "whose read finds no buffer");
-    TEST_EXPECT_EQ(g_hs[22], (s64)0, "that end closes");
-    TEST_EXPECT_EQ(g_hs[23], (s64)-T_E_PIPE, "and the other can write no more");
-    TEST_EXPECT_EQ(g_hs[24], (s64)0, "it closes too");
-    TEST_EXPECT_EQ(g_hs[25], (s64)2, "and that hypha is freed: nor did the read");
+    TEST_EXPECT_EQ(g_hs[16], (s64)8192, "with the budget used up and room in the pool it goes");
+    TEST_EXPECT_EQ(g_hs[17], (s64)8192, "as one message, and is read as one");
+    TEST_EXPECT_EQ(g_hs[18], (s64)PROC_BOUNCE_MAX, "the budget counts none of it");
+    TEST_EXPECT_EQ(g_hs[19], (s64)0, "the end that the failed write went to closes");
+    TEST_EXPECT_EQ(g_hs[20], (s64)0, "and the other reads the end");
+    TEST_EXPECT_EQ(g_hs[21], (s64)0, "which closes too");
+    TEST_EXPECT_EQ(g_hs[22], (s64)1, "and the hypha is freed: the write kept nothing");
+    TEST_EXPECT_EQ(g_hs[23], (s64)0, "a second hypha");
+    TEST_EXPECT_EQ(g_hs[24], (s64)-T_E_NOMEM, "whose read finds no buffer");
+    TEST_EXPECT_EQ(g_hs[25], (s64)0, "that end closes");
+    TEST_EXPECT_EQ(g_hs[26], (s64)-T_E_PIPE, "and the other can write no more");
+    TEST_EXPECT_EQ(g_hs[27], (s64)0, "it closes too");
+    TEST_EXPECT_EQ(g_hs[28], (s64)2, "and that hypha is freed: nor did the read");
 }
 
 // readv and writev of a Linux Proc: one call, one transfer.
@@ -1324,7 +1385,7 @@ static s64 hv_call(u64 linux_nr, hidx_t fd, u64 u, u32 count) {
     return hs_call(linux_nr, (u64)fd, u + HV_ARRAY, count);
 }
 
-// A read that always fills what it is given. With `seekable` unset it stands for a
+// A read that always fills what it is given. With `stored` unset it stands for a
 // file that can make its reader wait, and a second read of it might never return.
 static u32 g_hv_reads;
 static long hv_dev_read(struct Spoor *c, void *buf, long n, s64 off) {
@@ -1334,9 +1395,10 @@ static long hv_dev_read(struct Spoor *c, void *buf, long n, s64 off) {
     return n;
 }
 static int hv_dev_close(struct Spoor *c) { (void)c; return 0; }
+static bool hv_dev_stored(struct Spoor *c) { (void)c; return true; }
 static struct Dev g_hv_dev[2] = {
     { .dc = 'h', .name = "waits", .read = hv_dev_read, .close = hv_dev_close },
-    { .dc = 'h', .name = "seeks", .read = hv_dev_read, .close = hv_dev_close, .seekable = true },
+    { .dc = 'h', .name = "stored", .read = hv_dev_read, .close = hv_dev_close, .stored = hv_dev_stored },
 };
 
 static void hv_child(void *arg) {
@@ -1345,7 +1407,8 @@ static void hv_child(void *arg) {
     hidx_t e[2], rd = -1, wr = -1;
     s64 va = sys_burrow_attach_for_proc(self, 256 * KIB);
     if (va <= 0 || sys_hypha_for_proc(self, 0, 0, e) != 0 ||
-        sys_pipe_for_proc(self, &rd, &wr) != 0) exits("fixture");
+        sys_pipe_for_proc(self, &rd, &wr) != 0 ||
+        !test_user_pages_in((u64)va, 256 * KIB)) exits("fixture");
     if (handle_set_nonblock(self, e[1], true) != 0 || handle_set_nonblock(self, rd, true) != 0 ||
         handle_set_nonblock(self, wr, true) != 0) exits("fixture");
     const u64 u = (u64)va, d = u + HV_DATA;
@@ -1412,7 +1475,7 @@ static void hv_child(void *arg) {
     // No kernel buffer for more than 4 KiB: a message is refused, never cut.
     hs_note(sys_write_for_proc(self, e[0], g_out, 150));        // 24
     self->principal_id = 0x1234u;
-    __atomic_store_n(&self->bounce_bytes, (u64)PROC_BOUNCE_MAX, __ATOMIC_RELAXED);
+    if (!hs_room_end(self)) exits("fixture");
     hv_entry(0, d, 5000);
     hv_entry(1, d, 3000);
     hs_note(hv_call(VIV_LINUX_WRITEV, e[0], u, 2));             // 25
@@ -1431,7 +1494,7 @@ static void hv_child(void *arg) {
         reads[i] = g_hv_reads;
         (void)handle_close(self, h);
     }
-    __atomic_store_n(&self->bounce_bytes, 0, __ATOMIC_RELAXED);
+    hs_room_back(self);
     hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 29
     hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 30
     hs_note(hv_call(VIV_LINUX_WRITEV, e[0], u, 2));             // 31
@@ -1537,9 +1600,9 @@ void test_sys_hypha_long_vectored_call_ends(void) {
     bool beside = test_beside_end();
     TEST_ASSERT(ran, "the child ran its calls");
     TEST_ASSERT(beside, "fixture: a thread was queued beside the first call");
-    TEST_EXPECT_EQ(g_hs[0], (s64)(VIV_UIO_MAXIOV * (u64)SYS_RW_MAX),
-                   "256 MiB in one call: it ends at 1024 full buffers");
-    TEST_EXPECT_EQ(g_hs[1], (s64)VIV_UIO_MAXIOV, "each of them one write");
+    TEST_EXPECT_EQ(g_hs[0], (s64)(VIV_UIO_MAXIOV * (u64)HW_ENTRY), "256 MiB in one call");
+    TEST_EXPECT_EQ(g_hs[1], (s64)(VIV_UIO_MAXIOV * (u64)HW_ENTRY / SYS_RW_MAX),
+                   "in steps of a full buffer, each of them one write");
     TEST_EXPECT_EQ(g_hs[2], (s64)1, "and it gives its CPU to a thread that waits for it");
     TEST_EXPECT_EQ(g_hs[3], (s64)(5 * (u64)SYS_RW_MAX), "killed in its fifth write, it says what went out");
     TEST_EXPECT_EQ(g_hs[4], (s64)5, "and makes no sixth");

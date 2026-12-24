@@ -1,0 +1,44 @@
+From: Michal Frdlik <noreply@example.invalid>
+Subject: [PATCH] rand_unix: ask getrandom for the seed on Thylacine
+
+The generic path calls getentropy() through a weak reference, so that it can
+run where libc has none. A weak reference takes nothing out of a static
+archive: with a static libc the function is there, and the test for it says it
+is not. OpenSSL then goes to its second source, /dev/urandom, without having
+asked the first. A confined process may have the right to random numbers
+(CAP_CSPRNG_READ, which getrandom() needs) and no /dev in its namespace, and
+could not be seeded at all. The call is made by an ordinary reference now.
+/dev/urandom stays the second source, for a process that has the name and not
+the capability.
+
+--- a/providers/implementations/rands/seeding/rand_unix.c
++++ b/providers/implementations/rands/seeding/rand_unix.c
+@@ -42,6 +42,9 @@
+ #endif
+ #if defined(__DragonFly__)
+ #include <sys/param.h>
++#include <sys/random.h>
++#endif
++#if defined(__thylacine__)
+ #include <sys/random.h>
+ #endif
+ #endif
+@@ -351,7 +354,7 @@
+      * Note: Sometimes getentropy() can be provided but not implemented
+      * internally. So we need to check errno for ENOSYS
+      */
+-#if !defined(__DragonFly__) && !defined(__NetBSD__) && !defined(__FreeBSD__)
++#if !defined(__DragonFly__) && !defined(__NetBSD__) && !defined(__FreeBSD__) && !defined(__thylacine__)
+ #if defined(__GNUC__) && __GNUC__ >= 2 && defined(__ELF__) && !defined(__hpux)
+     extern int getentropy(void *buffer, size_t length) __attribute__((weak));
+ 
+@@ -390,7 +393,8 @@
+     return syscall(__NR_getrandom, buf, buflen, 0);
+ #elif (defined(__DragonFly__) && __DragonFly_version >= 500700) \
+     || (defined(__NetBSD__) && __NetBSD_Version >= 1000000000)  \
+-    || (defined(__FreeBSD__) && __FreeBSD_version >= 1200061)
++    || (defined(__FreeBSD__) && __FreeBSD_version >= 1200061) \
++    || defined(__thylacine__)
+     return getrandom(buf, buflen, 0);
+ #elif (defined(__FreeBSD__) || defined(__NetBSD__)) && defined(KERN_ARND)
+     return sysctl_random(buf, buflen);

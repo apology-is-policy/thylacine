@@ -8,38 +8,16 @@
 //
 // Foundation chunk: U-2c-io per docs/UTOPIA-SHELL-DESIGN.md §15.
 //
-// PATH RESOLUTION (#87 -- the kernel resolves; userspace only splits):
-//   - A PLAIN open hands the WHOLE path (absolute or relative) to the
-//     kernel stalk resolver in one SYS_OPEN: the cwd join for a relative
-//     path (#83, verbatim), real `.` / `..` resolution with I-28
-//     containment, the #79/#81/#82 ENOTDIR gates, per-component X-search
-//     (#84), and the real -errno all come from the kernel.
-//   - The CREATE legs hand the kernel the WHOLE path too, since #50:
-//     SYS_OPEN_CREATE (t_open_create) joins the cwd, splits the leaf, and
-//     applies the Linux O_CREAT leaf rows kernel-side (the same
-//     kpath_split_leaf discipline: classify, never resolve). `create_dir`
-//     rides the same syscall (DMDIR). The remaining fs:: mutations
-//     (remove_file / remove_dir / rename) still hand the kernel a
-//     (parent_fd, leaf) pair (SYS_UNLINK / SYS_RENAME are parent-fd +
-//     leaf-name primitives), so THEIR paths are split LEXICALLY AT THE
-//     LAST COMPONENT ONLY (`split_parent_leaf`): the parent prefix --
-//     verbatim, slash-terminated by construction -- is opened via the same
-//     stalk resolver (`with_parent_fd`, T_OPATH), and the leaf rows
-//     (trailing slash, `.`, `..`) are applied per POSIX by each caller,
-//     whose rows are FINER than the kernel path-shells' (remove_dir's
-//     Busy/EINVAL/ENOTEMPTY trio). Nothing in userspace pops a `..` or
-//     drops a dot: pre-resolving here bypassed the kernel gates (#87 --
-//     the userspace twin of the kernel #83 join fix and the pouch #86
-//     splitter fix).
-//   - The parent is opened T_OPATH -- the navigation / capability base,
-//     born RIGHT_READ | RIGHT_WRITE (kernel A-3b). Two reasons it must be
-//     T_OPATH and not T_OREAD: (1) traversal is the POSIX X-search
-//     (T_OPATH is exempt from the R/W perm gate, so a path through a
-//     `--x` dir resolves), and (2) the parent must carry RIGHT_WRITE for
-//     a create/unlink/rename -- those handlers gate the parent on
-//     RIGHT_WRITE, which a T_OREAD (RIGHT_READ-only since A-3b) handle
-//     would fail.
-//   - Empty path -> Error::InvalidArgument.
+// PATH RESOLUTION: the kernel's, whole (#87, #50, vote 216). Every call here and
+// in fs:: hands over the path as the caller gave it, absolute or relative: a plain
+// open to SYS_OPEN, a create to SYS_OPEN_CREATE, a removal, rename or mkdir to
+// SYS_UNLINK / SYS_RENAME / SYS_WALK_CREATE with T_NAME_IS_PATH. The cwd join
+// (#83), real `.` / `..` resolution with I-28 containment, the ENOTDIR gates
+// (#79/#81/#82), the per-component X-search (#84), the rules for the last
+// component and the real -errno all come from there. Nothing in userspace pops a
+// `..` or drops a dot: doing so bypassed the kernel's gates (#87).
+//   - Empty path -> Error::InvalidArgument from an open or a create here;
+//     Error::NotFound, the kernel's answer, from a removal, a rename or a mkdir.
 //
 // CREATE SEMANTICS (U-6d-b create-or-open + append; #50 one-syscall):
 //   - `File::create` is create-or-open-with-truncate (std::fs::File::create
@@ -68,7 +46,6 @@ use crate::io::{Read, Seek, SeekFrom, Write};
 use crate::{
     t_close, t_lseek, t_open, t_read, t_write, T_ONOFOLLOW, T_OPATH,
     T_OREAD, T_OTRUNC, T_OWRITE, T_SEEK_CUR, T_SEEK_END, T_SEEK_SET, T_WALK_OPEN_FROM_ROOT,
-    T_WALK_OPEN_NAME_MAX,
 };
 use super::path::Path;
 
@@ -420,120 +397,6 @@ impl File {
         );
         Ok(File { handle })
     }
-}
-
-/// The final component of a split path (`split_parent_leaf`).
-///
-/// The lexical split classifies -- it never resolves. A `Dot` / `DotDot` /
-/// `Root` leaf reaches the CALLER, which applies its own POSIX row (the
-/// kernel mutation syscalls reject `.` / `..` names outright, so a leaked
-/// dot would fail closed with a generic EINVAL -- the rows exist to answer
-/// the REAL errno first). #87: the pre-split code popped `..` and dropped
-/// `.` lexically, acting on the wrong object entirely.
-pub(crate) enum Leaf<'a> {
-    /// An ordinary final component (non-empty, within
-    /// `T_WALK_OPEN_NAME_MAX`).
-    Name(&'a str),
-    /// The final component was `.`.
-    Dot,
-    /// The final component was `..`.
-    DotDot,
-    /// The path was all separators (`/`, `//`, ...): it names the root,
-    /// and there is no leaf.
-    Root,
-}
-
-/// A path split lexically at its LAST component -- and nowhere else.
-pub(crate) struct SplitPath<'a> {
-    /// The parent-directory prefix, verbatim, INCLUDING the final
-    /// separator: `"a/b/"` for `"a/b/f"`, `"/"` for `"/f"`, `""` for a
-    /// bare relative `"f"` (the parent is the cwd). Handed to the kernel
-    /// resolver untouched -- the trailing slash makes the kernel's #82
-    /// gate answer `NotADirectory` when a prefix component is not a
-    /// directory (exactly Linux's parent-walk semantics), and any `.` /
-    /// `..` INSIDE the prefix resolves kernel-side with I-28 containment.
-    pub parent: &'a str,
-    pub leaf: Leaf<'a>,
-    /// The original path carried a trailing separator run (`"f/"`,
-    /// `"d//"`): POSIX 4.13 -- the path asserts its leaf names a
-    /// directory. Each caller applies its row (#86's per-caller table,
-    /// one layer up).
-    pub dir_required: bool,
-}
-
-/// Split `path` at its last component. Pure and lexical: no syscall, no
-/// cleaning, no dot resolution -- the ONLY lexical act is locating the
-/// final separator (and trimming the trailing run into `dir_required`).
-/// Errors: empty path or a `Name` leaf over `T_WALK_OPEN_NAME_MAX` ->
-/// `InvalidArgument`.
-pub(crate) fn split_parent_leaf(path: &Path) -> Result<SplitPath<'_>> {
-    let s = path.as_str();
-    if s.is_empty() {
-        return Err(Error::InvalidArgument);
-    }
-    let trimmed = s.trim_end_matches(super::path::SEPARATOR);
-    let dir_required = trimmed.len() != s.len();
-    if trimmed.is_empty() {
-        // All separators: the root.
-        return Ok(SplitPath { parent: "/", leaf: Leaf::Root, dir_required });
-    }
-    let (parent, name) = match trimmed.rfind(super::path::SEPARATOR) {
-        // The parent slice comes from the ORIGINAL string so it keeps its
-        // own trailing separator; `name` is non-empty because `trimmed`
-        // does not end in a separator.
-        Some(idx) => (&s[..idx + 1], &trimmed[idx + 1..]),
-        None => ("", trimmed),
-    };
-    let leaf = match name {
-        "." => Leaf::Dot,
-        ".." => Leaf::DotDot,
-        n => {
-            if n.len() > T_WALK_OPEN_NAME_MAX {
-                return Err(Error::InvalidArgument);
-            }
-            Leaf::Name(n)
-        }
-    };
-    Ok(SplitPath { parent, leaf, dir_required })
-}
-
-/// Open the parent-directory prefix from `split_parent_leaf` and invoke
-/// `f(parent_fd)`. The foundation for the path-based mutation
-/// free-functions (`fs::create_dir` / `remove_file` / `remove_dir` /
-/// `rename`) and the create legs of `open_create_at_path`, which act on a
-/// parent dir fd + a single-component name -- the SYS_WALK_CREATE /
-/// SYS_UNLINK / SYS_RENAME shape.
-///
-/// The prefix is resolved by the KERNEL stalk resolver (one SYS_OPEN,
-/// T_OPATH -- see the module header for why T_OPATH): a relative prefix
-/// joins the per-Proc cwd kernel-side (#83, verbatim), `.` / `..` resolve
-/// with I-28 containment, and the slash-terminated prefix carries the #82
-/// dir-ness gate, so `f` only ever runs under a real, searchable parent
-/// directory. `""` (a bare relative leaf) opens `"."` -- the cwd, which
-/// must still exist and be searchable (#81's dot gate). An all-separator
-/// prefix (`"/"`) uses the `T_WALK_OPEN_FROM_ROOT` sentinel directly (the
-/// mutation syscalls resolve it to the Territory root; nothing to open).
-///
-/// The opened fd is closed after `f` returns -- on success OR error -- so
-/// `f` must not retain it past its own return.
-pub(crate) fn with_parent_fd<T>(
-    parent: &str,
-    f: impl FnOnce(i64) -> Result<T>,
-) -> Result<T> {
-    if !parent.is_empty() && parent.bytes().all(|b| b == b'/') {
-        return f(T_WALK_OPEN_FROM_ROOT);
-    }
-    let pstr: &str = if parent.is_empty() { "." } else { parent };
-    // SAFETY: pstr is a valid &str (ptr+len); FROM_ROOT is the kernel
-    // sentinel start; T_OPATH is in the SYS_OPEN omode-valid mask.
-    let rc = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, pstr.as_ptr(), pstr.len(), T_OPATH) };
-    let parent_fd = Error::from_syscall_return(rc)?;
-    let result = f(parent_fd);
-    // SAFETY: parent_fd is a live Spoor handle this Proc owns.
-    unsafe {
-        let _ = t_close(parent_fd);
-    }
-    result
 }
 
 impl Read for File {

@@ -2,12 +2,12 @@
 id: seam-220-netd-listener-poll
 type: seam
 title: "netd check_ready: a poll on a listener never reports accept-readiness"
-status: open
+status: closed
 surface: [sub-netd-server]
 opened-by: chg-2026-06-18-net6b-poll-bridge
 tracker: "task #220"
 created: 2026-07-31
-updated: 2026-07-31
+updated: 2026-12-23
 ---
 ## Owed
 
@@ -31,3 +31,9 @@ A poll()-multiplexing server over /net cannot wait on its listener
 (it must dedicate a blocked open(listen) instead). No v1.0 in-VM
 consumer polls a listener; correctness of the blocking path is
 unaffected.
+
+## Closed (2026-12-22, B-3k)
+
+On a listener `POLLIN` says that a call waits (`Net::tcp_events`: an ear whose
+handshake is done), on `data` as on `ready`. Host test and planted fault in
+`tools/host-tests/netd`.

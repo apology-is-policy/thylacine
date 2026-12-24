@@ -149,13 +149,13 @@ bestiary, a `.wstat_native` slot on a Dev that does not set
 are structural gates rather than hygiene checks, and the first of them
 is the most interesting line in the file (Mechanism).
 
-**Sixteen of the 46 slots are mandatory; thirty are NULL-permitted.**
+**Sixteen of the 47 slots are mandatory; thirty-one are NULL-permitted.**
 The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
 the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held_pages`,
-`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
+`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
 `fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL
@@ -340,6 +340,16 @@ phenotype maps executables through the mapping cores. `dev.mapping_is_opt_in`
 holds the registered set to exactly dev9p and devramfs, holds that no Dev
 outside it answers `content_versioned`, and that devramfs files answer yes.
 
+`stored` (B-3k audit R2K-1, 2026-12-23) answers per file whether its bytes are there to
+be read, stored or made up by the kernel: a read of it never makes the caller wait and may end short at a page's or a message's
+end. A user's read of such a file goes on until it has all it asked for or gets
+nothing ([[sub-kernel-syscall-dispatch]]). NULL means no: the read is one question.
+devramfs answers yes; dev9p yes for a plain file of a session that versions content, no
+for a directory, a `QTPOLL` file and every file of a server that streams (netd, ptyfs).
+It is not `seekable` by another name: every dev9p file is that, a terminal among them.
+`/dev/zero`, `full`, `random` and `urandom` answer yes, in [[sub-kernel-devdev]] and as
+Devs of their own (`dev_all_stored`); `dev.mapping_is_opt_in` holds that nobody else does.
+
 `whole_messages` (2026-12-22) says that a write to this Dev's files is one message and a
 read returns bytes of one, so a call's length is part of its meaning. The syscall layer
 shortens a byte stream's call when it has no kernel buffer; on such a file it answers
@@ -347,12 +357,13 @@ shortens a byte stream's call when it has no kernel buffer; on such a file it an
 read is staged as one of that size. Opt-in, and only [[sub-kernel-hypha]] sets it
 (`hypha.whole_messages_is_opt_in`). `dev_register` refuses it beside `seekable`, which is
 what lets the positioned calls shorten without asking. The Dev's largest message must be
-under `SYS_RW_MAX`: a longer write is clamped to that and must still be refused.
+under `SYS_RW_MAX`, the most one step of a call moves: a longer write arrives as a first
+step of that size and must be refused.
 
 `read_now` and `write_now` (2026-12-22) are `read` and `write` for a handle that does not wait:
 `-T_E_AGAIN` where the others sleep. A Dev that has them keeps "do not wait" for each handle
 ([[sub-kernel-handle]], `nowait[]`) and never reads `CNONBLOCK`, because processes that share one
-of its files need not trust each other. The syscall layer chooses the pair (`rw_file_read`,
+of its files need not trust each other. The syscall layer chooses the pair (`rw_file_read_at`,
 `rw_file_write`). `dev_register` refuses one without the other. Only the hypha has them.
 
 `bestiary[]` is `BESTIARY_MAX + 1` (33) pointers with a NULL sentinel

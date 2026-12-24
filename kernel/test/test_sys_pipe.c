@@ -34,6 +34,9 @@
 #include <thylacine/image.h>
 #include <thylacine/pipe.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>
+#include <thylacine/smp.h>
+#include <thylacine/thread.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>   // #148: struct t_stat + the T_S_IF* type bits
 #include <thylacine/thread.h>
@@ -46,6 +49,10 @@
 #include <thylacine/9p_client.h>
 #include <thylacine/9p_wire.h>
 #include <thylacine/dev9p.h>
+#include <thylacine/image.h>
+
+#include "../../mm/phys.h"
+#include "../../arch/arm64/uaccess.h"   // a caller's memory, by its own rights
 
 #include "../../mm/phys.h"
 
@@ -713,6 +720,11 @@ void test_sys_prw_pipe_not_seekable(void) {
     // zero-length probe reports the ESPIPE-shaped reject.
     TEST_EXPECT_EQ(sys_pwrite_for_proc(p, fd_wr, NULL, 0, 0), -1L,
         "zero-length pwrite on a pipe still rejected");
+    // A request to a conversation: a pipe is none, and says so rather than ESPIPE.
+    TEST_EXPECT_EQ(sys_pwrite_for_proc(p, fd_wr, buf, 8, (s64)P9_DATA_ASK), (s64)(-T_E_NOTSOCK),
+        "a marked pwrite on a pipe");
+    TEST_EXPECT_EQ(sys_pread_for_proc(p, fd_rd, buf, 8, (s64)P9_DATA_ASK), (s64)(-T_E_NOTSOCK),
+        "a marked pread on a pipe");
 
     // The rejects perturbed nothing: the cursor path round-trips.
     const u8 payload[4] = { 1, 2, 3, 4 };
@@ -722,6 +734,287 @@ void test_sys_prw_pipe_not_seekable(void) {
     TEST_ASSERT(got[0] == 1 && got[3] == 4, "payload intact");
 
     drop_test_proc(p);
+}
+
+// A long transfer whose Proc has used up its bounce budget (K-F2). It is staged out
+// of the user pool, whole, for a file and for a conversation. With the pool full a
+// file's goes in pieces of the frame's size, a write to its end and a read, which is
+// one question here, to the first. A conversation's may be one datagram and is refused
+// before the Dev sees it: cut, its tail would be lost and the caller told that all
+// went.
+#define NR_LEN  ((u64)P9_DATAGRAM_MAX + P9_DATA_ADDR_LEN)
+static struct {
+    struct Proc *p;
+    u64    va;
+    hidx_t fd[2];                       // a file, a conversation
+    s64    budgeted[4], pooled[2][4], full[2][4], few[2][4], closed, before, staged;
+    u32    budget_held, pool_held, pool_back, cut, unseen, whole, counted, fits, call_end;
+    u64    bounce_end;
+    bool   there, past, last, on;
+} g_nr;
+static u32  g_nr_calls, g_nr_charged, g_nr_pages;
+static long g_nr_len, g_nr_most;
+static s64  g_nr_off;
+
+static long nr_io(void *buf, long n, s64 off, bool fill) {
+    g_nr_calls++;
+    g_nr_len     = n;
+    if (n > g_nr_most) g_nr_most = n;
+    g_nr_off     = off;
+    g_nr_charged = capacity_pool_charged();
+    g_nr_pages   = __atomic_load_n(&g_nr.p->call_pages, __ATOMIC_RELAXED);
+    if (fill) ((u8 *)buf)[n - 1] = 0x5A;
+    return n;
+}
+static long nr_read(struct Spoor *c, void *buf, long n, s64 off) { (void)c; return nr_io(buf, n, off, true); }
+static long nr_write(struct Spoor *c, const void *buf, long n, s64 off) {
+    (void)c;
+    return nr_io((void *)buf, n, off, false);
+}
+static struct Dev g_nr_dev = { .dc = 'n', .name = "noroom", .read = nr_read, .write = nr_write,
+                               .seekable = true };
+
+// The four calls on `fd`: SYS_READ, SYS_PREAD, SYS_WRITE, SYS_PWRITE's stages.
+static s64 nr_call(hidx_t fd, u32 k) {
+    g_nr_calls = 0;
+    g_nr_len   = g_nr_most = 0;
+    bool at = (k & 1u) != 0;
+    return k < 2 ? sys_read_staged(g_nr.p, fd, g_nr.va, NR_LEN, at, at ? 7 : 0)
+                 : sys_write_staged(g_nr.p, fd, g_nr.va, NR_LEN, at, at ? 7 : 0);
+}
+
+static long nr_legs(void *arg) {
+    (void)arg;
+    struct Proc *p = g_nr.p;
+    const u64 end = g_nr.va + NR_LEN - 1u;
+    g_nr.there = test_user_pages_in(g_nr.va, NR_LEN);
+    g_nr.past = g_nr.last = g_nr.on = true;
+    (void)image_cache_evict_idle_for_test();
+    const u32 pool0 = capacity_pool_charged();
+    const u32 block = 8u;                // the largest datagram and its header: 32 KiB
+    _Static_assert(NR_LEN > 4u * PAGE_SIZE && NR_LEN <= 8u * PAGE_SIZE, "that block");
+    // One page short of that block: a write goes on by the frame until what is left
+    // fits the next smaller one, and that goes in one.
+    const u64 half   = 4u * PAGE_SIZE;
+    const u32 frames = (u32)((NR_LEN - half + SYS_RW_STACK - 1u) / SYS_RW_STACK);
+    const u64 rest   = NR_LEN - (u64)frames * SYS_RW_STACK;
+    _Static_assert(NR_LEN > 4u * PAGE_SIZE + SYS_RW_STACK, "more than one frame before it");
+    for (u32 k = 0; k < 4; k++) {
+        g_nr.budgeted[k]  = nr_call(g_nr.fd[1], k);
+        g_nr.budget_held += g_nr_charged == pool0 && p->bounce_bytes == 0;
+    }
+    p->bounce_bytes = PROC_BOUNCE_MAX;
+    for (u32 i = 0; i < 2; i++)
+        for (u32 k = 0; k < 4; k++) {
+            u8 z = 0;
+            g_nr.there &= uaccess_copy_out(end, &z, 1) == 0;
+            g_nr.pooled[i][k] = nr_call(g_nr.fd[i], k);
+            g_nr.pool_held += g_nr_charged == pool0 + block;
+            g_nr.counted   += g_nr_pages == block && p->call_pages == 0;
+            g_nr.pool_back += capacity_pool_charged() == pool0;
+            g_nr.whole     += (u64)g_nr_len == NR_LEN;
+            g_nr.past      &= g_nr_off == ((k & 1u) ? 7 : g_nr_off);
+            g_nr.there     &= uaccess_copy_in(&z, end, 1) == 0;
+            g_nr.last      &= k >= 2 || z == 0x5A;
+        }
+    const u32 room = capacity_pool_pages() - pool0 - (block - 1u);
+    capacity_pool_park_for_test(room);
+    for (u32 i = 0; i < 2; i++)
+        for (u32 k = 0; k < 4; k++) {
+            g_nr.full[i][k] = nr_call(g_nr.fd[i], k);
+            if (i == 0) g_nr.cut    += g_nr_calls == (k < 2 ? 1u : frames + 1u) &&
+                                       g_nr_most == (long)(k < 2 ? SYS_RW_STACK : rest);
+            else        g_nr.unseen += g_nr_calls == 0;
+            if (i == 0 && k == 3)
+                g_nr.on = g_nr_off == 7 + (s64)frames * SYS_RW_STACK;
+        }
+    capacity_pool_unpark_for_test(room);
+    // Room in the pool, and the Proc's calls allowed the block and no more; then less.
+    const u32 whole = p->page_budget;
+    for (u32 i = 0; i < 2; i++)
+        for (u32 k = 0; k < 4; k++) {
+            p->page_budget = block;
+            g_nr.fits += nr_call(g_nr.fd[i], k) == (s64)NR_LEN && g_nr_calls == 1;
+            p->page_budget = block - 1u;
+            g_nr.few[i][k] = nr_call(g_nr.fd[i], k);
+            g_nr.unseen   += i == 1 && g_nr_calls == 0;
+        }
+    p->page_budget  = whole;
+    g_nr.call_end   = p->call_pages;
+    g_nr.bounce_end = p->bounce_bytes;
+    p->bounce_bytes = 0;
+    u8 b[8];
+    g_nr.closed = sys_write_staged(p, 60, g_nr.va, NR_LEN, false, 0);
+    g_nr.before = sys_pread_for_proc(p, g_nr.fd[0], b, sizeof(b), -1);
+    g_nr.staged = sys_read_staged(p, g_nr.fd[0], g_nr.va, sizeof(b), true, -1);
+    return 0;
+}
+
+void test_sys_prw_no_room_for_the_stage(void) {
+    for (size_t i = 0; i < sizeof(g_nr); i++) ((u8 *)&g_nr)[i] = 0;
+    struct Proc *p = g_nr.p = test_caught_proc(/*linux_pheno=*/false);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    bool open = (g_nr.va = test_user_pages(p, NR_LEN)) != 0;
+    for (u32 i = 0; open && i < 2; i++) {
+        struct Spoor *c = spoor_alloc(&g_nr_dev);
+        if (c) c->qid.type = i == 0 ? QTFILE : QTPOLL;
+        g_nr.fd[i] = c ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, c) : -1;
+        open = g_nr.fd[i] >= 0;
+    }
+    struct test_caught_leg leg = test_caught_run(open ? p : NULL, nr_legs, NULL, NULL, NULL, false);
+    test_caught_proc_free(p, &leg);
+
+    TEST_ASSERT(open, "a file and a conversation, and pages");
+    TEST_ASSERT(leg.joined && g_nr.there, "a thread of the Proc's own on them");
+    for (u32 k = 0; k < 4; k++) {
+        TEST_EXPECT_EQ(g_nr.budgeted[k], (s64)NR_LEN, "within its budget a transfer is whole");
+        TEST_EXPECT_EQ(g_nr.pooled[0][k], (s64)NR_LEN, "past it a file's is whole");
+        TEST_EXPECT_EQ(g_nr.pooled[1][k], (s64)NR_LEN, "and a conversation's");
+        TEST_EXPECT_EQ(g_nr.full[0][k], k < 2 ? (s64)SYS_RW_STACK : (s64)NR_LEN,
+                       "with the pool full a file is read in part and written whole");
+        TEST_EXPECT_EQ(g_nr.full[1][k], -(s64)T_E_NOMEM, "and a conversation's is refused");
+        TEST_EXPECT_EQ(g_nr.few[0][k], g_nr.full[0][k],
+                       "past what the Proc's calls may hold a file's is as with the pool full");
+        TEST_EXPECT_EQ(g_nr.few[1][k], g_nr.full[1][k], "and so is a conversation's");
+    }
+    TEST_EXPECT_EQ(g_nr.counted, 8u, "the block is counted on the Proc for as long as the Dev has it");
+    TEST_EXPECT_EQ(g_nr.fits, 8u, "a page budget of just that block is enough");
+    TEST_EXPECT_EQ(g_nr.call_end, 0u, "and none of it stays counted");
+    TEST_EXPECT_EQ(g_nr.budget_held, 4u, "the budget pays, the pool does not, and it is given back");
+    TEST_EXPECT_EQ(g_nr.pool_held, 8u, "the pool pays for the block while the Dev has it");
+    TEST_EXPECT_EQ(g_nr.pool_back, 8u, "and gets it back");
+    TEST_EXPECT_EQ(g_nr.whole, 8u, "the Dev is asked once, for all of it");
+    TEST_ASSERT(g_nr.past, "at the caller's offset");
+    TEST_ASSERT(g_nr.last, "the last byte read reaches the caller");
+    TEST_EXPECT_EQ(g_nr.cut, 4u, "the file's Dev is asked for no more than there is room for");
+    TEST_ASSERT(g_nr.on, "each piece where the last one ended");
+    TEST_EXPECT_EQ(g_nr.unseen, 8u, "the conversation's sees nothing");
+    TEST_EXPECT_EQ(g_nr.bounce_end, (u64)PROC_BOUNCE_MAX, "no budget was taken past its bound");
+    TEST_EXPECT_EQ(g_nr.closed, -(s64)T_E_BADF, "a number that is not open");
+    TEST_EXPECT_EQ(g_nr.staged, g_nr.before, "a negative offset is what it is without a stage");
+}
+
+// A Dev that moves one byte of whatever it is asked for. A write goes on after it, a
+// read only of a stored file; and with O_NONBLOCK the count is the answer, for the Dev
+// may not know the flag and hold the next one. A file's write is whole there too.
+#define SA_LEN 8u
+static u32  g_sa_calls;
+static bool g_sa_stored, g_sa_ask;
+static struct {
+    struct Proc  *p;
+    struct Spoor *c;
+    hidx_t        fd;
+    u64           va;
+    s64           rc[8];
+    u32           calls[8];
+} g_sa;
+
+static long sa_io(void) {
+    g_sa_calls++;
+    if (g_sa_ask) sched_set_need_resched_for_test(smp_cpu_idx_self());
+    return 1;
+}
+static long sa_read(struct Spoor *c, void *buf, long n, s64 off) {
+    (void)c; (void)n; (void)off;
+    *(u8 *)buf = 0x5A;
+    return sa_io();
+}
+static long sa_write(struct Spoor *c, const void *buf, long n, s64 off) {
+    (void)c; (void)buf; (void)n; (void)off;
+    return sa_io();
+}
+static bool sa_stored(struct Spoor *c) { (void)c; return g_sa_stored; }
+static struct Dev g_sa_dev = { .dc = 'b', .name = "byter", .read = sa_read, .write = sa_write,
+                               .stored = sa_stored };
+
+static bool sa_open(void) {
+    for (size_t i = 0; i < sizeof(g_sa); i++) ((u8 *)&g_sa)[i] = 0;
+    g_sa.p  = test_caught_proc(/*linux_pheno=*/false);
+    g_sa.c  = g_sa.p ? spoor_alloc(&g_sa_dev) : NULL;
+    g_sa.fd = g_sa.c ? handle_alloc(g_sa.p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, g_sa.c) : -1;
+    g_sa.va = g_sa.fd >= 0 ? test_user_pages(g_sa.p, SA_LEN) : 0;
+    return g_sa.va != 0;
+}
+
+static long sa_legs(void *arg) {
+    (void)arg;
+    for (u32 k = 0; k < 8; k++) {
+        g_sa_stored = (k & 4u) != 0;
+        if (k & 2u) spoor_flag_set(g_sa.c, CNONBLOCK);
+        else        spoor_flag_clear(g_sa.c, CNONBLOCK);
+        g_sa_calls = 0;
+        g_sa.rc[k] = (k & 1u) ? sys_write_staged(g_sa.p, g_sa.fd, g_sa.va, SA_LEN, false, 0)
+                              : sys_read_staged(g_sa.p, g_sa.fd, g_sa.va, SA_LEN, false, 0);
+        g_sa.calls[k] = g_sa_calls;
+    }
+    return 0;
+}
+
+void test_sys_prw_a_short_answer_goes_on(void) {
+    const bool up = sa_open();
+    struct test_caught_leg leg = test_caught_run(up ? g_sa.p : NULL, sa_legs, NULL, NULL, NULL, false);
+    test_caught_proc_free(g_sa.p, &leg);
+
+    TEST_ASSERT(up && leg.joined, "a Spoor of that Dev, a page and a thread");
+    static const u32 want[8] = { 1, SA_LEN, 1, 1, SA_LEN, SA_LEN, SA_LEN, SA_LEN };
+    static const char *const what[8] = {
+        "a read is one question", "a write goes on to its end",
+        "a read with O_NONBLOCK too", "a write with it ends where the room did",
+        "a stored file's read goes on", "and its write",
+        "O_NONBLOCK is nothing to a file's read", "nor to its write",
+    };
+    for (u32 k = 0; k < 8; k++) {
+        TEST_EXPECT_EQ(g_sa.rc[k], (s64)want[k], what[k]);
+        TEST_EXPECT_EQ(g_sa.calls[k], want[k], what[k]);
+    }
+}
+
+// A call of many steps that never sleeps gives way between them when its CPU is asked
+// to reschedule: a syscall body is not preempted (ARCH 8.12), and one call may move
+// 2 GiB. The peer is pinned here, so it runs only if the call lets it.
+static volatile u32   g_gw_ran;
+static volatile bool  g_gw_stop, g_gw_exited;
+static struct Thread *g_gw_peer;
+static u32            g_gw_seen;
+
+static void gw_peer(void) {
+    while (!__atomic_load_n(&g_gw_stop, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&g_gw_ran, 1u, __ATOMIC_RELAXED);
+        sched();
+    }
+    test_kthread_park_terminal(&g_gw_exited);
+}
+
+static long gw_call(void *arg) {
+    (void)arg;
+    struct Thread *me = current_thread();
+    const bool there = test_user_pages_in(g_sa.va, SA_LEN);   // no fault may let it in
+    me->cpu_pinned        = true;
+    g_gw_peer->cpu_pinned = true;
+    g_sa_ask       = true;
+    me->in_syscall = 1u;                // no preemption from here on
+    ready_on(smp_cpu_idx_self(), g_gw_peer);
+    s64 rc = sys_write_staged(g_sa.p, g_sa.fd, g_sa.va, SA_LEN, false, 0);
+    g_gw_seen = __atomic_load_n(&g_gw_ran, __ATOMIC_RELAXED);
+    me->in_syscall = 0u;
+    g_sa_ask       = false;
+    me->cpu_pinned = false;
+    __atomic_store_n(&g_gw_stop, true, __ATOMIC_RELEASE);
+    return there ? (long)rc : -99;
+}
+
+void test_sys_prw_a_long_call_gives_way(void) {
+    const bool up = sa_open();
+    g_gw_ran    = g_gw_seen = 0;
+    g_gw_stop   = g_gw_exited = false;
+    g_sa_stored = false;
+    g_gw_peer   = up ? test_kthread_create(gw_peer) : NULL;
+    struct test_caught_leg leg = test_caught_run(g_gw_peer ? g_sa.p : NULL, gw_call, NULL, NULL, NULL, false);
+    if (leg.joined) TEST_KTHREAD_JOIN(g_gw_peer, &g_gw_exited);
+    test_caught_proc_free(g_sa.p, &leg);
+    TEST_ASSERT(up && leg.joined, "a Spoor, a page, a peer and a thread");
+    TEST_EXPECT_EQ(leg.rc, (long)SA_LEN, "the write is whole");
+    TEST_ASSERT(g_gw_seen > 0, "a thread that waits for this CPU ran beside it");
 }
 
 // A buffer outside the user half is EFAULT for the positioned twins exactly as
@@ -779,6 +1072,8 @@ void test_sys_pread_devramfs_offset_and_cursor(void) {
     TEST_EXPECT_EQ(sys_pread_for_proc(p, fd, buf, 8,
                                       (s64)0x7FFFFFFFFFFFFFFCLL), (s64)(-T_E_INVAL),
         "off+len past INT64_MAX rejected with -T_E_INVAL");
+    TEST_EXPECT_EQ(sys_pread_for_proc(p, fd, buf, 8, (s64)P9_DATA_ASK), (s64)(-T_E_NOTSOCK),
+        "a request to a conversation finds none here");
 
     // The cursor is untouched by everything above: a cursor read still
     // starts at byte 0, and a pread BETWEEN cursor reads does not move it.

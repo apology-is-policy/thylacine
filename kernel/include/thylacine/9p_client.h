@@ -196,6 +196,7 @@ struct p9_rpc {
     // snapshot): it has a tag of the op share, as a sync op has, and requests parked
     // on the server cannot hold them all.
     bool           awaited;
+    bool           no_mem;     // never sent for want of memory for its frame
 };
 
 // Receives a fid the server holds and nobody owns. Called under c->lock, so it
@@ -575,6 +576,7 @@ struct p9_client_ctl {
          demux_orphan_flush, demux_orphan_late, demux_wakes;
     u32  total_ops, total_errors;
     bool reader_active, dead;
+    u32  msize;                    // the one in force: what the server agreed to
     u32  send_waiters;
     u32  n_inflight;               // live tags found (may exceed the array)
     struct {
@@ -778,6 +780,9 @@ int  p9_client_lcreate(struct p9_client *c, u32 fid,
 // the caller doesn't need to know about the recv-buffer lifetime.
 int  p9_client_read(struct p9_client *c, u32 fid, u64 offset,
                      u32 count, u8 *out_data, u32 *out_count);
+
+// The most one of them reads: what a message of the negotiated size carries.
+u32  p9_client_read_most(const struct p9_client *c);
 
 // Write `count` bytes from `data` to `fid` at `offset`. `*out_accepted`
 // is set to the server-reported accepted count (may be < count under

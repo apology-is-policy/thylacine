@@ -64,6 +64,7 @@
 #define THYLACINE_9P_ATTACH_H
 
 #include <thylacine/9p_transport.h>
+#include <thylacine/poll.h>
 #include <thylacine/types.h>
 
 struct p9_client;
@@ -114,7 +115,6 @@ struct p9_attached {
     u8                          *recv_buf;     // heap-allocated; sized to msize
     size_t                       recv_cap;
     u32                          root_fid;     // the bound fid from Tattach
-    u32                          msize;        // negotiated
     bool                         handshake_ok; // true once create succeeds; gates destroy's clunk
     // F2 (SYS_ATTACH_9P-path transport ownership). NULL for test-loopback.
     struct p9_spoor_transport   *adapter;
@@ -144,6 +144,15 @@ struct p9_attached {
     struct p9_attached          *closer_next;
     bool                         closer_queued;
     bool                         closer_busy;
+    // The closer serving the session, or NULL: compared only with the reader's
+    // own thread.
+    struct Thread               *closer_thread;
+    // Entries ever queued, and how many of them the closers are done with, in
+    // order. Written under the closer lock, read without it. An op the server
+    // refused for want of room waits on the list (p9_attached_closes_wait).
+    u64                          closes_queued;
+    u64                          closes_done;
+    struct poll_waiter_list      closes_waiters;
 };
 
 // The session now returns `c` itself.
@@ -254,6 +263,20 @@ struct p9_close_job {
 int p9_attached_defer_close(struct p9_attached *a, u32 fid,
                             struct p9_close_job *job);
 
+// An op refused for want of room may be owed room by a close that is still with
+// the closer (FID-LIFECYCLE-DESIGN section 9). Asked before the op is sent: the
+// number of the newest entry queued and not yet done with, or 0 for none. 0 too
+// for the closer serving the session, which has sent all that came before its
+// own entry and alone can send what is behind it.
+u64 p9_attached_closes_owed(struct p9_attached *a);
+
+// Wait until the closer is done with entry `upto`: 0, or -T_E_IO when a death
+// and -T_E_INTR when a caught note ended the wait. -T_E_NOSPC when every closer
+// is busy and there is no memory for another: the close may never be sent, so
+// what the server refused stays refused. The caller holds a reference on `a` and
+// nothing a closer waits for.
+int p9_attached_closes_wait(struct p9_attached *a, u64 upto);
+
 // Print `9p: close: clunk of fid N refused rc R` and count it. Only for a fid
 // that stays live on a live session: tools/test.sh fails on the line.
 void p9_clunk_refused(u32 fid, int rc);
@@ -305,6 +328,7 @@ struct p9_closer_stats {
     u64 reaped;
     u64 live_refusals;   // p9_clunk_refused lines, from every caller
     u64 unlocks_lost;    // p9_close_unlock_lost reports, from every caller
+    u64 room_waits;      // ops refused for room that waited (p9_attached_closes_wait)
 };
 #ifdef KERNEL_TESTS
 void p9_closer_stats(struct p9_closer_stats *out);

@@ -25,6 +25,7 @@
 #include <thylacine/loom_service_nodes.h>
 #include <thylacine/loom_service_fids.h>
 #include <thylacine/loom_service_operation.h>
+#include <thylacine/9p_attach.h>
 #include <thylacine/9p_client.h>
 #include <thylacine/fid_payer.h>
 #include <thylacine/9p_session.h>
@@ -132,6 +133,9 @@ struct loom_async_op {
     // release) is the v1.x true-zero-copy seam: it needs a netd-holds-the-page TX
     // path + a netd->kernel holder-clear channel, neither of which exists at v1.0.
     bool                   weft;
+    // A close handed to a closer before this op was sent was not yet sent itself
+    // (FID-LIFECYCLE-DESIGN 9): a server's ENOSPC is then no answer yet.
+    bool                   closes_owed;
     bool                   terminal;    // CQE posted (set under l->lock by completion)
     // Loom-5b: when this async op backs a LINK/DRAIN chain entry, `chain` points
     // at it (NULL for a fast-path op). On the op's TERMINAL, loom_async_complete
@@ -2190,6 +2194,10 @@ static void loom_async_complete(struct p9_rpc *rpc, int status,
     struct loom_async_op *op = (struct loom_async_op *)rpc;   // rpc at offset 0
     struct Loom *l = op->loom;
 
+    // No thread of the ring's can wait for that close here, so the submitter is
+    // told to send the op again, as for one the session had no room to send.
+    if (status == -T_E_NOSPC && op->closes_owed) status = -T_E_AGAIN;
+
     // Compute the CQE result + (READ) copy the reply payload into the pinned
     // buffer NOW, while `dr` is valid (it aliases the recv buffer for this call
     // only). For a multishot stream this runs once per shot. Scalar ops (NOP /
@@ -2245,6 +2253,15 @@ static void loom_async_complete(struct p9_rpc *rpc, int status,
     // already, and could not see one about to be.
     if (posted == 0) poll_wake_deferred(&l->cq_owed);
     spin_unlock(&l->lock);
+}
+
+// Send an op, for the first time or re-armed. The caller has linked and counted
+// it: a synchronous failure completes it before this returns, and the op may be
+// gone by then.
+static void loom_op_send(struct loom_async_op *op) {
+    struct dev9p_priv *p = dev9p_priv_of(op->pinned);
+    op->closes_owed = p && p9_attached_closes_owed(p->attached_owner) != 0;
+    (void)p9_client_submit_async(op->client, &op->rpc, op->build, op);
 }
 
 // Tmsg builder thunk for LOOM_OP_FSYNC. Invoked by p9_client_submit_async under
@@ -2738,6 +2755,15 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
          sqe->opcode == LOOM_OP_READDIR) && (sp->flag & CWALKONLY)) {
         err = -(s32)T_E_INVAL; goto fail;
     }
+    // The offset gates of the synchronous calls (spoor_write_on). An offset mark
+    // (9p_wire.h P9_DATA_*) asks something of a conversation; to any other file it
+    // is a position, and a write there would extend the file by 2^58 bytes.
+    if (sqe->opcode == LOOM_OP_READ || sqe->opcode == LOOM_OP_WRITE) {
+        if (sqe->offset > (u64)INT64_MAX - count)   { err = -(s32)T_E_INVAL;   goto fail; }
+        if (sqe->offset >= P9_DATA_ASK && !(sp->qid.type & QTPOLL)) {
+            err = -(s32)T_E_NOTSOCK; goto fail;
+        }
+    }
     // T_WSTAT_SIZE audit F1/F2: LOOM_OP_SETATTR is NOT a create-from-O_PATH-base op
     // (those create a CHILD; handled above) -- it MUTATES the TARGET the fid points
     // at, so its authority splits by axis exactly as the sync SYS_WSTAT path
@@ -2823,7 +2849,10 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
     // The weft binding is read __atomic-acquire (a /net data fid is handle_dup-
     // shareable, so SYS_WEFT_MAP installs it via CAS; the sync path reads it the
     // same way). buf is non-NULL here (the buf_bad check above already fired).
-    if ((sqe->opcode == LOOM_OP_READ || sqe->opcode == LOOM_OP_WRITE) && buf) {
+    // A marked request takes the byte path too: a Tweftio's offset is the ring's
+    // and has no room for what the mark asks.
+    if ((sqe->opcode == LOOM_OP_READ || sqe->opcode == LOOM_OP_WRITE) && buf &&
+        sqe->offset < P9_DATA_ASK) {
         struct dev9p_priv *priv = dev9p_priv_of(sp);
         struct weft_binding *wb = priv
             ? __atomic_load_n(&priv->weft, __ATOMIC_ACQUIRE) : NULL;
@@ -2881,7 +2910,7 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
     l->async_inflight++;
     loom_drive_moved_locked(l);           // a client a waiter may not have hooked
     spin_unlock(&l->lock);
-    (void)p9_client_submit_async(cl, &op->rpc, op->build, op);
+    loom_op_send(op);
     kfree(names);                         // by the local: the op may be another's by now
     return;
 
@@ -3022,7 +3051,7 @@ static void loom_submit_one(struct Loom *l, const struct loom_sqe *sqe,
         // Hands ownership of &op->rpc to the engine: exactly one on_complete will
         // fire (now, on failure, or later at demux). No further touch of `op`
         // here -- a fast failure may already have marked it terminal.
-        (void)p9_client_submit_async(cl, &op->rpc, loom_build_fsync, op);
+        loom_op_send(op);
         return;
     }
 
@@ -3230,7 +3259,7 @@ static void loom_rearm_pending(struct Loom *l) {
         }
         spin_unlock(&l->lock);
         if (!op) break;                 // nothing admittable -> held (or none pending)
-        (void)p9_client_submit_async(op->client, &op->rpc, op->build, op);
+        loom_op_send(op);
     }
 }
 
@@ -3471,7 +3500,7 @@ static int loom_cqw_cond(void *arg) {
 // clients from a rotating op cursor and rescans every LOOM_FANIN_RESCAN_NS
 // instead of sleeping until woken, since a client left out has no hook to wake
 // it. The set is ~3.5 KiB on the stack, the sys_poll precedent (poll.c's
-// waiters[POLL_MAX_NFDS]).
+// few_waiters[]).
 #define LOOM_FANIN_MAX        LOOM_MAX_REG_HANDLES
 #define LOOM_FANIN_RESCAN_NS  (10ull * 1000ull * 1000ull)   // 10 ms
 

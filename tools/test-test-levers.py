@@ -223,6 +223,7 @@ class Run:
             def tmp(args):
                 rc, out, _ = self.bash("test_mode_packages %s" % args, stub=False, root=real)
                 return rc, out.split()
+            subprocess.run([sys.executable, os.path.join(real, "tools/patch-crates.py")], check=True)
             for name, args, want in (
                     ("R1", "", ["halcyond", "lictor", "tapestryd"]),
                     ("R2", "--workspace --exclude tapestryd --exclude halcyond --exclude lictor", []),

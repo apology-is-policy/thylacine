@@ -1007,7 +1007,14 @@ void test_exec_stage_env_bounds(void) {
     TEST_EXPECT_EQ((u64)len, 4ull, "\"K=v\\0\" is four bytes");
     TEST_EXPECT_EQ((u64)count, 1ull, "one record");
     TEST_EXPECT_EQ((u64)d[3], 0ull, "the block ends in a NUL");
-    kfree(d);
+    TEST_EXPECT_EQ(p->call_pages, 1u, "and is one page of the call's");
+    proc_call_free(p, d, len);
+    TEST_EXPECT_EQ(p->call_pages, 0u, "until it is given back");
+    const u32 whole = p->page_budget;
+    p->page_budget = 0;
+    TEST_EXPECT_EQ(exec_stage_env(p, &d, &len, &count), -(int)T_E_NOMEM, "past the budget there is none");
+    p->page_budget = whole;
+    TEST_ASSERT(d == NULL && p->call_pages == 0u, "and nothing is held");
 
     // Now overflow it. Nine values of ENV_VALUE_MAX bytes is ~36 KiB of
     // records against a 32 KiB bound.
@@ -1614,6 +1621,49 @@ static size_t nx_dynamic(const char *path) {
     ph[1].p_memsz  = len + 1u;
     ph[1].p_align  = 1;
     return size;
+}
+
+// What a load keeps while the file's server answers is counted on the Proc whose thread
+// loads (I-32), by the smallest budget that serves it: the header's 16 KiB, and beside it
+// the arguments rewritten for the interpreter, here a little over a page.
+static struct { struct Proc *p; char *arg; u32 least[2], sound, left; int rc[2]; } g_xc;
+#define XC_ARG 5000u
+
+static long xc_legs(void *arg) {
+    (void)arg;
+    const u32 whole = g_xc.p->page_budget;
+    for (u32 k = 0; k < 2; k++)
+        for (u32 b = 1; b <= 16u; b++) {
+            const size_t size = k == 0 ? nx_good() : nx_dynamic("/bin/hello");
+            g_xc.p->page_budget = b;
+            int rc = g_xc.rc[k] = k == 0 ? nx_check(size)
+                                         : nx_load(g_xc.p, size, "prog", 4, g_xc.arg, XC_ARG, 1);
+            g_xc.left += g_xc.p->call_pages;
+            if (rc == 0) { g_xc.least[k] = b; break; }
+            g_xc.sound += rc == -(int)T_E_NOMEM;
+        }
+    g_xc.p->page_budget = whole;
+    return 0;
+}
+
+void test_exec_a_loads_memory_is_counted(void) {
+    for (size_t i = 0; i < sizeof(g_xc); i++) ((u8 *)&g_xc)[i] = 0;
+    struct Proc *p = g_xc.p = test_caught_proc(/*linux_pheno=*/false);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    g_xc.arg = kmalloc(XC_ARG, 0);
+    for (u32 i = 0; g_xc.arg && i < XC_ARG; i++) g_xc.arg[i] = i + 1u < XC_ARG ? 'a' : '\0';
+    const bool rooted = g_xc.arg && test_caught_root(p);
+    struct test_caught_leg leg = test_caught_run(rooted ? p : NULL, xc_legs, NULL, NULL, NULL, false);
+    test_caught_proc_free(p, &leg);
+    if (!leg.stranded) kfree(g_xc.arg);
+
+    TEST_ASSERT(rooted && leg.joined, "a thread of the Proc's own, and a root");
+    TEST_EXPECT_EQ(g_xc.rc[0], 0, "the spawner's look at a good image passes");
+    TEST_EXPECT_EQ(g_xc.least[0], 4u, "with room for the header");
+    TEST_EXPECT_EQ(g_xc.rc[1], 0, "an interpreter's load goes through");
+    TEST_EXPECT_EQ(g_xc.least[1], 4u + 2u, "with room for its header and the new arguments");
+    TEST_EXPECT_EQ(g_xc.sound + 2u, g_xc.least[0] + g_xc.least[1], "below that each says ENOMEM");
+    TEST_EXPECT_EQ(g_xc.left, 0u, "and none stays counted");
 }
 
 // execve(2): ENOENT for "the file or a script or ELF interpreter does not exist". The

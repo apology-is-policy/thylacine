@@ -65,20 +65,20 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**776 owned · 36 unowned · 812 files (95% owned) · ~13582 unswept lines.**
+**779 owned · 39 unowned · 818 files (95% owned) · ~14718 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **102 files, ~52605 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **102 files, ~52860 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
 | usr/warp-prove | 0 | 1 | 7728 |
-| usr/pouch-hello | 27 | 13 | 2012 |
+| usr/pouch-hello | 27 | 16 | 3148 |
 | usr/ports | 19 | 5 | 1864 |
 | kernel | 204 | 10 | 1237 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
 | usr/libthyla-rs | 38 | 1 | 196 |
 | arch | 41 | 2 | 146 |
-| usr/lib | 132 | 1 | 72 |
+| usr/lib | 133 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | usr/tapestryd | 20 | 1 | 2 |
 | mm | 8 | 0 | 0 |
@@ -104,7 +104,7 @@ Excluded as harness and counted here rather than dropped: **102 files, ~52605 li
 | usr/manual | 7 | 0 | 0 |
 | usr/muster | 2 | 0 | 0 |
 | usr/net-echo | 1 | 0 | 0 |
-| usr/netd | 3 | 0 | 0 |
+| usr/netd | 5 | 0 | 0 |
 | usr/netdev-driver | 1 | 0 | 0 |
 | usr/newns | 1 | 0 | 0 |
 | usr/nocturne-vol | 1 | 0 | 0 |
@@ -135,7 +135,9 @@ Excluded as harness and counted here rather than dropped: **102 files, ~52605 li
 |---|---:|
 | usr/warp-prove/src/main.rs | 7728 |
 | usr/ports/gnumake/config.h | 1357 |
-| usr/pouch-hello/pouch-hello-net.c | 618 |
+| usr/pouch-hello/pouch-hello-net.c | 592 |
+| usr/pouch-hello/pouch-hello-dgram.c | 572 |
+| usr/pouch-hello/pouch-hello-stream.c | 464 |
 | kernel/include/thylacine/spinlock.h | 287 |
 | usr/pouch-hello/pouch-hello.c | 277 |
 | kernel/include/thylacine/smp.h | 274 |
@@ -147,6 +149,7 @@ Excluded as harness and counted here rather than dropped: **102 files, ~52605 li
 | usr/ports/gnumake/generated/glob.h | 163 |
 | kernel/cpio.c | 154 |
 | usr/pouch-hello/pouch-hello-reentry.c | 133 |
+| usr/pouch-hello/hello-sock.h | 126 |
 | usr/pouch-hello/pouch-hello-mallocng-torture.c | 126 |
 | kernel/include/thylacine/9p_transport_loopback.h | 102 |
 | kernel/include/thylacine/9p_transport_mq.h | 99 |

@@ -436,6 +436,23 @@ void *kmalloc(size_t n, unsigned flags) {
     return pa_to_kva(page_to_pa(p));
 }
 
+static unsigned kmalloc_user_order(size_t n) {
+    if (n == 0 || n > (~(size_t)0) - (PAGE_SIZE - 1)) return MAX_ORDER + 1u;
+    return (unsigned)ceil_log2_u64((u64)((n + PAGE_SIZE - 1) >> PAGE_SHIFT));
+}
+
+u32 kmalloc_user_pages(size_t n) {
+    unsigned order = kmalloc_user_order(n);
+    return order > MAX_ORDER ? 0 : 1u << order;
+}
+
+void *kmalloc_user(size_t n, unsigned flags, bool exempt) {
+    unsigned order = kmalloc_user_order(n);
+    if (order > MAX_ORDER) return NULL;
+    struct page *p = alloc_user_pages(order, flags, exempt);
+    return p ? pa_to_kva(page_to_pa(p)) : NULL;
+}
+
 void *kzalloc(size_t n, unsigned flags) {
     return kmalloc(n, flags | KP_ZERO);
 }

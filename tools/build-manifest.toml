@@ -253,6 +253,26 @@ sha256     = "fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7"
 feeds      = "CHUNK_LIBTESTS (/lib/font: DejaVu Sans, Serif and Sans Mono, the release the vendored third_party/dejavu-fonts Condensed faces came from, byte-identical)"
 forageable = "download"
 
+# sqlite.org lists the zip's SHA3-256 (1f452f4e...c193f0f), checked against the
+# download this sha256 was taken from.
+[cache.sqlite]
+file       = "sqlite-src-3550000.zip"
+dir        = "build/cache"
+url        = "https://www.sqlite.org/2026/sqlite-src-3550000.zip"
+sha256     = "253298b330bb5c78035db3334610b7aad3f03f92f6079a667ab22d58e3c91a8f"
+feeds      = "CHUNK_LIBTESTS (SQLite 3.55.0 static, EXCLUSIVE locking for the browser; fuzzcheck, sessionfuzz, mptester and speedtest1 run by muster)"
+forageable = "download"
+
+# The long-term release line. The sha256 equals the .sha256 file published
+# beside the release.
+[cache.openssl]
+file       = "openssl-3.5.10.tar.gz"
+dir        = "build/cache"
+url        = "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz"
+sha256     = "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+feeds      = "CHUNK_LIBTESTS (OpenSSL 3.5.10 static for WebKit's curl; upstream's compiled test programs run by muster from a recording of the suite)"
+forageable = "download"
+
 # --- network: build.sh fetches it itself at build time -----------------------
 
 [network.quake]

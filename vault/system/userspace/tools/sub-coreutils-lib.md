@@ -194,12 +194,12 @@ compare, a broken list, the cut list, the four escapes and what is not one,
 and an escaped name's realm; sabotaging the covered skip and the cut detection
 each turned them red.
 
-**`netpump` encodes one non-obvious fact about the network daemon**: its data
-write is non-blocking, so a full send window returns a zero-count write rather
-than deferring. A naive write-everything loop fails the instant the first
-window fills -- which is exactly the bulk transfer these tools exist to
-perform. The pumps wait on a writability signal and retry, one in-flight
-chunk per direction.
+**`netpump` serves both directions of a connection from one thread**, so it must
+never wait for one of them alone: a peer that writes before it reads would wait
+for this end, and this end for the peer. It writes with `try_write` once POLLOUT
+says there is room, and keeps one chunk in flight per direction. A program that
+only sends just writes: a write to a full connection waits (B-3k), so
+`send_all` is gone.
 
 **A refused write ends its own direction alone.** A connection that sends no
 more may still hold what the other side sent before it hung up, so

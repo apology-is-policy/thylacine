@@ -184,8 +184,10 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // build workloads (84% of ops run at in-flight depth 1) while bounding
 // the order-5 heap a Proc's BLOCKED ops can pin (a held-open pipe / idle
 // socket / hung server holds its bounce for the block's duration) at
-// 64x below the unbudgeted threads x SYS_RW_MAX. Over-budget ops degrade
-// to the 4-KiB stack tier -- shorter, never failed.
+// 64x below the unbudgeted threads x SYS_RW_MAX. An op past the budget takes its
+// block out of the user pool; if that refuses too, a file's op goes on with the
+// 4-KiB stack tier (shorter, never failed) and a conversation's, whose bytes may
+// be one datagram, is refused with ENOMEM.
 #define PROC_BOUNCE_MAX (512u * 1024u)
 #define PROC_CHILD_MAX  256
 // PROC_VMA_MAX -- live VMAs (the I-32 FOURTH axis; overcommit, ARCH section 6.5).
@@ -1050,6 +1052,15 @@ struct Proc {
     // copies the parent's, SYS_UMASK exchanges it. Atomic (proc_umask /
     // proc_umask_exchange): any thread may exchange it while another creates.
     u32                umask;
+
+    // I-32: pages of the user pool that this Proc's calls hold while they sleep
+    // (proc_call_alloc): a transfer's stage past the bounce budget, poll's arrays, what a
+    // spawn, an exec or a walk keeps of its arguments and answers.
+    // At most page_budget, and a count of its own: a Proc that has used up its
+    // memory must still be able to read, write and close. __atomic, no lock. An
+    // exempt Proc's are not counted. KP_ZERO-fresh, never rfork-inherited.
+    u32                call_pages;
+
     // What the threads thread_reap_dead has freed leave behind, so the Proc's
     // on-CPU time (proc_cpu_ns) and its kernel-stack watermark
     // (proc_kstack_peak, ARCH 8.12: the deepest any of its threads EVER
@@ -1097,6 +1108,12 @@ struct Proc {
     // The record this Proc's fid slots are charged to (ARCH 21.12 part 5), made
     // at its first walk (proc_fid_payer). Holds a reference, released at proc_free.
     struct FidPayer *fid_payer;
+
+    // exec's turn (I-32): the thread that builds this Proc's next image, or NULL, and
+    // those that wait for it. Taken by compare-and-swap (proc_exec_turn_take), compared
+    // and never dereferenced.
+    struct Thread          *exec_builder;
+    struct poll_waiter_list exec_waiters;
 };
 
 #define BIRTH_HOLD_NONE    0u
@@ -1496,8 +1513,9 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
 // message prose carries only each field's landing RATIONALE. Absolute offsets
 // were deliberately stripped from that prose -- duplicating the number in a
 // comment is what made it go stale here in the first place.
-_Static_assert(sizeof(struct Proc) == 528,
- "struct Proc size: the fid share appended fid_payer (a pointer) after account: "
+_Static_assert(sizeof(struct Proc) == 552,
+ "struct Proc size: exec's turn appended exec_builder (a pointer) and exec_waiters (a "
+ "16-byte list): 528 -> 552. Before that: the fid share appended fid_payer (a pointer) after account: "
  "520 -> 528. Before that: MM-1 appended account (a pointer) after M8's creation mask "
  "(umask u32, padded to the next 8-byte boundary): 504 -> 520. Before that: "
  "the poll hook chunk appended child_owed (a 32-byte "
@@ -1647,8 +1665,10 @@ _Static_assert(__builtin_offsetof(struct Proc, umask) == 424,
  "M8's creation mask appends after D7's 16-byte posting ledger; the thread "
  "reap's block follows it at the next 8-byte boundary.");
 _Static_assert(__builtin_offsetof(struct Proc, reaped_run_ns) == 432,
- "the thread reap's block starts at the 8-byte boundary after umask; the "
- "4 bytes between them are pad.");
+ "the thread reap's block starts at the 8-byte boundary after umask and "
+ "call_pages.");
+_Static_assert(__builtin_offsetof(struct Proc, call_pages) == 428,
+ "call_pages fills the 4 bytes after umask: no growth, nothing moves.");
 // CL-5 page_budget, placed by the aux-2 merge. On main it sat at 392 in a
 // 400-byte Proc; aux's L-1 had moved the whole address-space block OUT of Proc
 // (pgtable_root, vma_lock, vma_count, page_count, shared_map_pages,
@@ -1765,6 +1785,16 @@ void proc_free(struct Proc *p);
 //   principal_id is immutable on a running Proc, so a plain read is sound. A
 //   NULL p is treated as non-exempt (fail-closed).
 bool proc_resource_exempt(const struct Proc *p);
+
+// Kernel memory that a call of p's holds while it may sleep: a kmalloc_user block of n
+// bytes, counted on p->call_pages for as long. NULL, with nothing held or counted, when
+// p's calls hold page_budget already or the pool or the buddy refuses. The free is told
+// the same n; NULL is no block.
+// proc_call_try is for a call that can do without: a buddy with no such block
+// refuses at once (KP_NOWAIT).
+void *proc_call_alloc(struct Proc *p, size_t n);
+void *proc_call_try(struct Proc *p, size_t n);
+void  proc_call_free(struct Proc *p, void *block, size_t n);
 
 // proc_page_charge / proc_page_uncharge -- the SYS_BURROW_ATTACH anon-page
 //   counter. The CALLER MUST HOLD p->as->lock (the lock that serializes the
@@ -2250,6 +2280,18 @@ void proc_group_kill(struct Proc *p);
 
 // LINEAGE L-2 (docs/LINEAGE.md section 5.2, I-44): execve's address-space swap.
 //
+// proc_exec_turn_take -- the right to build a new image for `p`, one thread at a time
+// (I-32), as Linux's cred_guard_mutex gives it: the image is charged to a space of its
+// own with the whole page budget, and it is built asleep on the file's server, so threads
+// building at once would each hold a budget. Taken once the program is found, given back
+// when the load or the claim fails and after the swap. 0, or -T_E_INTR for a thread that
+// is dying: an exec that got its image ends the ones that wait. A caught note does not
+// end the wait, as it ends no other wait of an exec. A thread that serves the file
+// another one executes must not exec meanwhile: it would wait for its own answer, until
+// the Proc is killed (Linux's would too).
+int  proc_exec_turn_take(struct Proc *p);
+void proc_exec_turn_give(struct Proc *p);
+
 // proc_exec_claim -- exec's claim on `p` (ARCH 7.3.3, LINEAGE L-2b), taken by
 // the calling thread once its new image has loaded: dooms every other thread
 // of `p`, wakes them as group termination does, and sleeps until the caller

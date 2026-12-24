@@ -191,6 +191,7 @@ echo "  freestanding: control -- at -O0 the same link fails on memcpy"
 
 # Rust. The declared count comes from the crate, so a test compiled out or
 # filtered away cannot leave a green summary.
+python3 "$ROOT/tools/patch-crates.py"
 HOST_TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}')
 RUST_SRC="$ROOT/usr/lib/loom-client/src"
 declared=$(/usr/bin/grep -rhcE '^[[:space:]]*#\[test\]' "$RUST_SRC" | awk '{s+=$1} END {print s+0}')

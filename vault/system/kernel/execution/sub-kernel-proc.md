@@ -40,7 +40,12 @@ Live reads and writes go through `proc_umask` (a relaxed load) and
 `proc_umask_exchange` (a relaxed exchange). The mask is the whole payload, so
 no ordering against another field is owed, and a thread exchanging it while a
 peer creates or forks hands the creator or the child one value the Proc held.
-No lock covers it. The writers are `SYS_UMASK` and the phenotype's umask; the
+
+`u32 call_pages` fills the pad after the mask: the pool pages the Proc's calls hold while they
+sleep, bounded by `page_budget` (`proc_call_alloc` / `proc_call_free`; [[inv-i32]] has the rule).
+`proc_free` checks that none is left.
+
+No lock covers the mask. The writers are `SYS_UMASK` and the phenotype's umask; the
 readers are `rfork_internal`, `spoor_create_install`
 ([[sub-kernel-syscall-dispatch]]) and Loom's directory-mutation gate
 ([[sub-kernel-loom]]).
@@ -471,6 +476,14 @@ governing everything it clears is one sentence: **the image is gone, so anything
 holding an address into it, or a disposition installed by it, is now a pointer
 into someone else's program.**
 
+**One image at a time** (2026-12-24, [[inv-i32]]). Before it makes the detached space,
+exec takes the Proc's turn (`proc_exec_turn_take`: a compare-and-swap of `exec_builder`
+from NULL; Linux's `cred_guard_mutex`), and gives it back after a failed load, a refused
+claim or the swap. Who finds it taken waits on `exec_waiters` with a hook and a rendez of
+its own, registered before the condition is read (I-9), and comes round again. The wait is a
+plain `sleep`: a death ends it, among them the claim below of the thread that held the turn,
+and a caught note does not. `proc_free` ends the kernel if a turn was left taken.
+
 **With live peers, exec first claims the process** (thread-model C5, LINEAGE
 L-2b; before it, execve refused with EAGAIN). `proc_exec_claim` runs after the
 new image is loaded and before the swap: in one thread-lock hold it refuses if
@@ -625,7 +638,7 @@ and 424 with the reaper's folds: `reaped_run_ns`, `reaped_kstack_peak`,
 `proc_cpu_ns` and `proc_kstack_peak` start from; 432 with thread-model C3's
 `threads_lock` and `live_threads`; 456 with C5's `exec_task` and `exec_rendez`,
 and still 456 with C6's `thread_budget`, in the pad after `page_budget` at
-offset 364). Worth naming because the struct is
+offset 364; 552 with exec's turn, `exec_builder` and `exec_waiters`, at the end). Worth naming because the struct is
 otherwise grown strictly by appending, with **every** load-bearing offset
 individually `_Static_assert`ed and each assert carrying the reason its field
 landed where it did. `magic` is at offset 0 so SLUB's

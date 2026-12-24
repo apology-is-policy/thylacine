@@ -137,6 +137,7 @@ void test_devramfs_read_welcome(void) {
 
     struct Spoor *c = open_ramfs_file("welcome");
     TEST_ASSERT(c != NULL, "open welcome");
+    TEST_ASSERT(devramfs.stored && devramfs.stored(c), "its bytes are stored");
 
     char buf[128];
     long got = devramfs.read(c, buf, 128, 0);

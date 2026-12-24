@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md", "docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-03
-updated: 2026-11-04
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -46,13 +46,19 @@ count:
 | `exec_setup_with_argv` | same, plus argv | the Proc | nothing today |
 | `exec_setup_from_spoor` | a pinned file, header only | the Proc | every `SYS_SPAWN_*` |
 | `exec_load_into` | a pinned file, header only | **a detached address space** | `execve` |
-| `exec_stage_env` | the caller's own environment | a kernel buffer | `execve`'s native front end |
+| `exec_stage_env` | the caller's own environment | call pages of that Proc, as long as the environment ([[inv-i32]]) | `execve`'s native front end and every spawn thunk |
 
 The fourth is the fork arc's addition and it is what closed the
 replace-in-place seam — see Mechanism. The fifth is not a loader at all: it
 projects a process's environment into kernel memory so the *new* image's stack
 can carry it, which has to happen before the commit that would otherwise make
 the source unreachable.
+
+What a load holds while the file's server answers is call pages of the Proc whose thread loads
+([[inv-i32]]): the 16 KiB of `exec_read_header`, freed by `exec_drop_header`, also for the
+spawner's own look (`exec_image_check`), and the argument block `exec_interp_argv` builds for an
+interpreter, which `exec_load_into` frees by its length. Both came from the kernel heap, counted
+on nobody, until 2026-12-24.
 
 The header describes the blob path as *"retained for the kernel test suite"*, and
 the audit-trigger row calls it *"kept test-only"*. Both are wrong: `kernel/joey.c`

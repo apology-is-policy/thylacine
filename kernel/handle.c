@@ -46,7 +46,7 @@
 #include <thylacine/page.h>
 #include <thylacine/pci_handle.h>
 #include <thylacine/proc.h>
-#include <thylacine/sched.h>
+#include <thylacine/sched.h>      // sched_yield_hint
 #include <thylacine/spoor.h>
 #include <thylacine/srvconn.h>
 #include <thylacine/syscall.h>
@@ -225,10 +225,8 @@ static void nowait_set_locked(struct HandleTable *t, hidx_t h, bool on) {
 
 // A live or reserved number becomes free. Its flags go with the descriptor, so
 // the next one at this number does not start with them.
-static void slot_vacate_locked(struct HandleTable *t, hidx_t h) {
+static void slot_clear_locked(struct HandleTable *t, hidx_t h) {
     struct Handle *s = slot_at(t, h);
-    if (s->magic == HANDLE_MAGIC)
-        __atomic_fetch_add(&g_handle_freed, 1, __ATOMIC_RELAXED);
     s->magic  = 0;
     s->kind   = KOBJ_INVALID;
     s->rights = RIGHT_NONE;
@@ -236,6 +234,12 @@ static void slot_vacate_locked(struct HandleTable *t, hidx_t h) {
     cloexec_set_locked(t, h, false);
     nowait_set_locked(t, h, false);
     block_at(t, (u32)h / HANDLE_BLOCK_SLOTS)->taken--;
+}
+
+// The same for a number whose descriptor ends with it: all but a move's.
+static void slot_vacate_locked(struct HandleTable *t, hidx_t h) {
+    if (live_at(t, h)) __atomic_fetch_add(&g_handle_freed, 1, __ATOMIC_RELAXED);
+    slot_clear_locked(t, h);
 }
 
 struct Handle *handle_next_live(struct HandleTable *t, hidx_t *h) {
@@ -697,11 +701,44 @@ void handle_lock_owner_retire(struct Proc *p, struct Spoor *owner) {
     spin_unlock(&t->lock);
 }
 
+// A walk of the table, on its caller's frame and listed in the table while it is
+// at work.
+struct lock_walk {
+    struct lock_walk *next;
+    struct Spoor     *owner;
+    hidx_t            at;       // it looks at the live slots from here on
+    hidx_t            again;    // the lowest one below `at` to look at again
+};
+
+// Under t->lock: the open that `old` names gets one more number, `slot`, by a dup or
+// a move. A walk that has still to come to `old` but not to `slot` would miss the open
+// if `old` is given up before it gets there, so it goes back. An open whose old number
+// it has passed was looked at there.
+static void lock_walks_note_locked(struct HandleTable *t, int old, int slot,
+                                   enum kobj_kind kind, void *obj) {
+    if (kind != KOBJ_SPOOR) return;
+    struct Spoor *c = (struct Spoor *)obj;
+    for (struct lock_walk *w = t->walks; w; w = w->next) {
+        int due = w->at < w->again ? w->at : w->again;      // from here on it has to look
+        if (slot < due && old >= due && c && c->dev == w->owner->dev &&
+            c->dev->lock_same_file(w->owner, c))
+            w->again = slot;
+    }
+}
+
+static void lock_walk_end_locked(struct HandleTable *t, struct lock_walk *w) {
+    struct lock_walk **at = &t->walks;
+    while (*at != w) at = &(*at)->next;
+    *at = w->next;
+}
+
 // The walk: one live slot per lock hold, so no sync runs under the lock.
 // A slot closed or reused mid-walk is either seen or not. A descriptor of the
 // file opened after the walk passed its slot was opened during the event that
 // asked for it: a cached open minted before a take's grant keeps its snapshot
-// under the lock (ARCH 9.6.11).
+// under the lock (ARCH 9.6.11). One that was open before is seen whatever number
+// it has moved to meanwhile (lock_walks_note_locked); a program that keeps moving
+// it can keep its own walk going, so a walk that goes back lets others run.
 //
 // A take's release (stop_cancelled) ends at a flush a caught note cancelled, the
 // mark still set: one more RPC answered in time would clear it (client_run), and
@@ -711,14 +748,29 @@ static int lock_sync_table(struct HandleTable *t, struct Spoor *owner, u32 how,
                            bool stop_cancelled) {
     struct Dev *d = owner->dev;
     if (!d || !d->lock_sync || !d->lock_same_file) return 0;
-    for (hidx_t i = 0;; i++) {
+    struct lock_walk w = { .owner = owner, .at = 0, .again = HANDLE_NUMBER_MAX };
+    table_lock(t);
+    w.next   = t->walks;
+    t->walks = &w;
+    spin_unlock(&t->lock);
+    int ended = 0;
+    for (;;) {
         struct Spoor *sp = NULL;
         table_lock(t);
-        struct Handle *h = handle_next_live(t, &i);
-        if (!h) {
-            spin_unlock(&t->lock);
-            break;
+        hidx_t at = w.at;
+        struct Handle *h = handle_next_live(t, &at);
+        bool back = !h && w.again < HANDLE_NUMBER_MAX;
+        if (back) {
+            at      = w.again;
+            w.again = HANDLE_NUMBER_MAX;
+            h       = handle_next_live(t, &at);
         }
+        if (ended != 0 || !h) {
+            lock_walk_end_locked(t, &w);
+            spin_unlock(&t->lock);
+            return ended;
+        }
+        w.at = at + 1;
         if (h->kind == KOBJ_SPOOR && h->obj) {
             struct Spoor *c = (struct Spoor *)h->obj;
             if (c->dev == d && d->lock_same_file(owner, c)) {
@@ -727,6 +779,7 @@ static int lock_sync_table(struct HandleTable *t, struct Spoor *owner, u32 how,
             }
         }
         spin_unlock(&t->lock);
+        if (back) (void)sched_yield_hint();
         if (sp) {
             int rc = d->lock_sync(sp, how);
             spoor_clunk(sp);
@@ -737,13 +790,12 @@ static int lock_sync_table(struct HandleTable *t, struct Spoor *owner, u32 how,
             // the descriptor that can reach it stands. A dead file refuses that
             // descriptor's own sync first.
             if (rc != 0 && rc != -T_E_STALE && how == DEV_LOCK_SYNC_ACQUIRE)
-                return rc;
+                ended = rc;
             struct Thread *self = current_thread();
             if (stop_cancelled && rc == -T_E_INTR && self && self->note_call_unwound)
-                return rc;
+                ended = rc;
         }
     }
-    return 0;
 }
 
 int handle_lock_sync_file(struct Proc *p, struct Spoor *owner, u32 how,
@@ -1095,17 +1147,17 @@ static bool valid_alloc_args(enum kobj_kind kind, rights_t rights) {
 
 // Number h comes to name obj, under the table lock: a free number, this call's
 // own reservation, or (dup3) a live one whose occupant the caller has taken. The
-// one place a slot is filled. It takes no reference on obj; the caller accounts
-// for that.
+// one place a slot is written. A move is this and no more: the file keeps the
+// descriptor it had.
 //
 // The close-on-exec bit is written here for every install, never inherited: a
 // reused number must not carry the flag of the descriptor that had it before.
 //
 // `nowait` is written with it: true only for a second handle to a file whose first
 // one does not wait. `peer` is a number that names obj already, or -1 (struct held_in).
-static void handle_fill_locked(struct HandleTable *t, hidx_t h, enum kobj_kind kind,
-                               rights_t rights, void *obj, bool cloexec, bool nowait,
-                               hidx_t peer) {
+static void slot_name_locked(struct HandleTable *t, hidx_t h, enum kobj_kind kind,
+                             rights_t rights, void *obj, bool cloexec, bool nowait,
+                             hidx_t peer) {
     struct Handle *s = slot_at(t, h);
     if (s->magic == 0) block_at(t, (u32)h / HANDLE_BLOCK_SLOTS)->taken++;
     t->installs++;
@@ -1114,9 +1166,17 @@ static void handle_fill_locked(struct HandleTable *t, hidx_t h, enum kobj_kind k
     s->rights = rights;
     s->obj    = obj;
     ring_join_locked(t, h, peer);
-    handle_fd_count(kind, obj);
     cloexec_set_locked(t, h, cloexec);
     nowait_set_locked(t, h, nowait);
+}
+
+// Every other fill makes a descriptor. It takes no reference on obj; the caller
+// accounts for that.
+static void handle_fill_locked(struct HandleTable *t, hidx_t h, enum kobj_kind kind,
+                               rights_t rights, void *obj, bool cloexec, bool nowait,
+                               hidx_t peer) {
+    slot_name_locked(t, h, kind, rights, obj, cloexec, nowait, peer);
+    handle_fd_count(kind, obj);
     __atomic_fetch_add(&g_handle_allocated, 1, __ATOMIC_RELAXED);
 }
 
@@ -1933,6 +1993,7 @@ again:
     handle_acquire_obj(parent->kind, parent->obj);
     handle_fill_locked(t, child, parent->kind, new_rights, parent->obj, cloexec,
                        nowait_get_locked(t, h), h);
+    lock_walks_note_locked(t, h, child, parent->kind, parent->obj);
     spin_unlock(&t->lock);
     return child;
 }
@@ -1968,14 +2029,20 @@ int handle_dup_into_reserved(struct Proc *p, hidx_t src, hidx_t h, bool cloexec)
 // is not close-then-dup; the body is handle_dup_common's capture-and-acquire
 // followed by handle_replace's install-then-release-outside-the-lock, with the
 // install going to a caller-named slot that may be free.
-int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec) {
+//
+// A MOVE is the same call with the source slot vacated in the same hold. The
+// object keeps one descriptor, so nothing is acquired, its count of descriptors
+// stands, and the alias gate has nothing to refuse: it forbids a second handle.
+static int handle_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec,
+                             bool move) {
     struct HandleTable *t = proc_handles_or_extinct(p);
     refuse_under_lock();
     if (new_h < 0 || (u32)new_h >= handle_limit(p, t)) return -T_E_BADF;
     // Defence in depth: the caller returns EINVAL for this. Serving it here
-    // would be nearly harmless (acquire, capture the same slot, install the
-    // same values, release -- net zero) EXCEPT that it would set cloexec on a
-    // descriptor POSIX says dup2 returns untouched. Refusing is one line.
+    // would be nearly harmless for a dup (acquire, capture the same slot, install
+    // the same values, release -- net zero) EXCEPT that it would set cloexec on a
+    // descriptor POSIX says dup2 returns untouched; a move would vacate the slot it
+    // had just filled. Refusing is one line.
     if (old == new_h) return -T_E_INVAL;
 
 again:
@@ -1987,7 +2054,7 @@ again:
     }
     // The SAME predicate handle_dup and the fork copy use -- all three create a
     // second handle naming one object, so all three must answer identically.
-    if (!handle_slot_may_alias(src)) {
+    if (!move && !handle_slot_may_alias(src)) {
         spin_unlock(&t->lock);
         return -T_E_ACCES;
     }
@@ -2014,14 +2081,15 @@ again:
     void          *obj    = src->obj;
 
     // The new descriptor is a NEW reference; its eventual close releases it.
-    // Non-blocking under the lock, exactly as handle_dup does it. No dup adds to
-    // the held count: `old` names the object already.
-    handle_acquire_obj(kind, obj);
+    // Non-blocking under the lock, exactly as handle_dup does it. Neither a dup nor a
+    // move adds to the held count: `old` names the object already.
+    if (!move) handle_acquire_obj(kind, obj);
 
     // Capture the outgoing occupant BEFORE overwriting. `had` is what decides
     // both the release below and the counter arithmetic: a dup3 onto a LIVE
     // slot destroys one descriptor and creates one, so the live count
     // (allocated - freed) must be unchanged; onto a FREE slot it creates one.
+    // A move creates none.
     bool            had      = (dst->magic == HANDLE_MAGIC);
     enum kobj_kind  old_kind = had ? dst->kind : KOBJ_INVALID;
     void           *old_obj  = had ? dst->obj  : NULL;
@@ -2031,8 +2099,18 @@ again:
     // Close-on-exec is what the caller asked (dup3's O_CLOEXEC), whatever `old`
     // or the outgoing descriptor carried: POSIX is explicit that dup2 clears it.
     // Nowait is copied: both numbers are this holder's, and dup keeps O_NONBLOCK.
-    handle_fill_locked(t, new_h, kind, rights, obj, cloexec, nowait_get_locked(t, old), old);
+    const bool nowait = nowait_get_locked(t, old);
+    if (move) {
+        // new_h names the file before old leaves it, so that ends no offer and gives
+        // no page back.
+        slot_name_locked(t, new_h, kind, rights, obj, cloexec, nowait, old);
+        (void)held_leave_locked(t, old);
+        slot_clear_locked(t, old);
+    } else {
+        handle_fill_locked(t, new_h, kind, rights, obj, cloexec, nowait, old);
+    }
     if (had) __atomic_fetch_add(&g_handle_freed, 1, __ATOMIC_RELAXED);
+    lock_walks_note_locked(t, old, new_h, kind, obj);
     spin_unlock(&t->lock);
 
     // May sleep (spoor_clunk's Dev close hook) -- outside the lock, and AFTER
@@ -2041,6 +2119,14 @@ again:
     // the same reason.
     if (had) (void)handle_fd_left(t, old_kind, old_obj, /*heard=*/false, out);
     return new_h;
+}
+
+int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec) {
+    return handle_to_checked(p, old, new_h, cloexec, /*move=*/false);
+}
+
+int handle_move_to(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec) {
+    return handle_to_checked(p, old, new_h, cloexec, /*move=*/true);
 }
 
 // Preserve the historical flat-error contract for existing Vivarium callers, with the

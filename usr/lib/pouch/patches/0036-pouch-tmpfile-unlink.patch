@@ -1,0 +1,50 @@
+tmpfile() removes its name at once, as upstream does
+
+Upstream tmpfile() creates the file, unlinks it and uses the descriptor. Its
+unlink is a raw SYS_unlinkat, here the 0xFFFF sentinel, and its result is
+ignored, so nothing was unlinked: every tmpfile() left /tmp/tmpfile_XXXXXX on
+the persistent root (measured 2026-09-21; B-0 audit r1 F2). It calls the wired
+unlink() now, as 0027 does for remove().
+
+Until Stratum's T0.28 this could not be done. Stratum refused I/O on a file
+whose last name was gone, so 0036 kept the name until fclose() or exit() with a
+list, a lock and a sweep behind a weak hook in __stdio_exit. An open file
+outlives its last name now (operator vote 69), so all of that is gone, and with
+it what it could not do:
+  - a process that dies without exit() (_exit, abort, a kill) leaves no name;
+  - a child that was given the descriptor, by posix_spawn's dup2 or by dup(),
+    keeps the file when the parent calls fclose();
+  - no name is resolved a second time, in another /tmp, at fclose().
+
+The one window left is upstream's: a death between open() and unlink().
+
+This needs a server under /tmp that keeps an open file past its last name. The
+root file system is Stratum. A tmpfs served by something else has to keep that
+rule too (POSIX unlink()).
+
+Device pin: pouch-hello-fopen's tmpfile legs.
+
+--- a/src/stdio/tmpfile.c
++++ b/src/stdio/tmpfile.c
+@@ -1,6 +1,7 @@
+ #include <stdio.h>
+ #include <fcntl.h>
+ #include <stdlib.h>
++#include <unistd.h>
+ #include "stdio_impl.h"
+ 
+ #define MAXTRIES 100
+@@ -16,11 +17,8 @@
+ 		/* pouch: route through the patched open() -- see fopen.c. */
+ 		fd = open(s, O_RDWR|O_CREAT|O_EXCL, 0600);
+ 		if (fd >= 0) {
+-#ifdef SYS_unlink
+-			__syscall(SYS_unlink, s);
+-#else
+-			__syscall(SYS_unlinkat, AT_FDCWD, s, 0);
+-#endif
++			/* pouch: SYS_unlinkat is a sentinel, so the wired unlink(). */
++			unlink(s);
+ 			f = __fdopen(fd, "w+");
+ 			if (!f) __syscall(SYS_close, fd);
+ 			return f;

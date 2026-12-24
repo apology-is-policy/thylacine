@@ -312,6 +312,12 @@ static inline long t_torpor_wake(unsigned int *addr_va, unsigned int count) {
 // P5-stratumd-stub-bringup-e2. Matches SYS_WALK_OPEN_FROM_ROOT.
 #define T_WALK_OPEN_FROM_ROOT  ((long)(-1))
 
+// For t_unlink, t_rename (either side) and t_walk_create in place of the directory:
+// the name beside it is a whole path, absolute or relative to the current directory
+// (SYS_NAME_IS_PATH; IDENTITY-DESIGN.md 9.3.1). t_walk_create is then mkdir: omode
+// 0, perm with T_WALK_CREATE_DMDIR, and it answers 0 instead of a handle.
+#define T_NAME_IS_PATH         ((long)(-2))
+
 // SYS_WALK_OPEN omode bits — must mirror SYS_WALK_OPEN_OMODE_VALID in
 // kernel/include/thylacine/syscall.h. Plan-9 modes: OREAD=0, OWRITE=1,
 // ORDWR=2, OEXEC=3 in the low 2 bits, optional OTRUNC=0x10 modifier.
@@ -1184,9 +1190,9 @@ static inline long t_map_shared(long fd, unsigned long offset, size_t length,
 // read (>0), 0 on EOF, or a negative errno on error (#100/ER-3: the
 // local rejects are -T_E_BADF / -T_E_INVAL / -T_E_FAULT; a Dev error
 // carries the Dev's own code -- e.g. -T_E_PIPE on a closed pipe).
-// Test with `< 0`, never `== -1`. Per-call cap is 128 KiB
-// (kernel-side SYS_RW_MAX, CF-3 A; a single 9P RPC's payload is still
-// msize-clamped, so short reads stay normal); userspace loops.
+// Test with `< 0`, never `== -1`. Of a stored file it reads all of `len`
+// or to the end; of anything else it is one question, which may answer
+// with less. At most 0x7ffff000 bytes a call.
 __attribute__((always_inline))
 static inline long t_read(long fd, void *buf, size_t len) {
     register long x0 __asm__("x0") = fd;
@@ -1225,7 +1231,7 @@ static inline long t_write(long fd, const void *buf, size_t len) {
 // concurrent positioned ops on one fd share no mutable state (the POSIX
 // pread contract). Returns bytes read (>0), 0 on EOF, -1 on error --
 // including off < 0 and a non-seekable Dev (the ESPIPE shape: pread on
-// a pipe fails). Per-call cap is SYS_RW_MAX (128 KiB, CF-3 A).
+// a pipe fails). How much one call reads: as t_read.
 __attribute__((always_inline))
 static inline long t_pread(long fd, void *buf, size_t len, long off) {
     register long x0 __asm__("x0") = fd;
@@ -2912,6 +2918,8 @@ static inline long t_burrow_protect(unsigned long va, unsigned long length,
 #define T_HANDLE_CLOSE_ON_EXEC 1u
 // T_SYS_HANDLE_DUP_TO only: the target is a floor (lowest free at or above).
 #define T_HANDLE_DUP_LOWEST 2u
+// T_SYS_HANDLE_DUP_TO only, without DUP_LOWEST: the source number is free afterwards.
+#define T_HANDLE_MOVE 4u
 // t_handle_flags_get's open-file status beside bit0 (kernel SYS_HANDLE_STATUS_*).
 #define T_HANDLE_STATUS_OMODE_SHIFT 8u
 #define T_HANDLE_STATUS_OMODE_MASK  0x300u

@@ -9,7 +9,7 @@ guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
 validated-by: [spec-scheduler, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-16
+updated: 2026-12-23
 ---
 ## Purpose
 
@@ -41,6 +41,11 @@ machinery around it.
   to the caller's CPU.
 - `sched_yield_hint()` — `SYS_YIELD`'s body. Yields only if a non-idle
   thread is queued locally; returns whether it dispatched.
+- `sched_yield_if_asked()` — for a syscall body that may run for long without
+  a sleep: takes the switch a tick or a placement has requested on this CPU,
+  which `preempt_check_irq` leaves to the EL0 return (ARCH 8.12). The loop
+  over a transfer's steps calls it, since one call moves up to 2 GiB
+  ([[sub-kernel-syscall-dispatch]]). Test: `sys_prw.a_long_call_gives_way`.
 - `sched_tick()` — called from every timer IRQ. Ages the slice and, at
   expiry, requests preemption.
 - `preempt_check_irq()` — called from the IRQ-return and syscall-return

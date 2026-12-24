@@ -1026,9 +1026,98 @@ void test_handles_dup_lowest(void) {
                    "LOWEST permits source == floor");
     TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, (u64)src, 0),
                    -(s64)T_E_INVAL, "an exact target equal to the source is EINVAL");
-    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, 31, 4), -(s64)T_E_INVAL,
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, 31, 8), -(s64)T_E_INVAL,
                    "an unknown flag bit is EINVAL");
     TEST_ASSERT(handle_get(p, 31, &got) != 0, "and the refusal installed nothing");
+
+    test_proc_drop(p);
+}
+
+// SYS_HANDLE_DUP_TO + SYS_HANDLE_MOVE (operator vote 219): the object changes its
+// number and nothing else does. A pipe end is the subject because both its counts can
+// be read, and the other end tells whether it was closed on the way.
+void test_handles_move(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    const u64 mv = SYS_HANDLE_MOVE;
+    const u64 cx = SYS_HANDLE_CLOSE_ON_EXEC;
+
+    hidx_t rd = -1, wr = -1, rd2 = -1, wr2 = -1;
+    TEST_ASSERT(sys_pipe_for_proc(p, &rd, &wr) == 0, "pipe");
+    TEST_ASSERT(sys_pipe_for_proc(p, &rd2, &wr2) == 0, "a second pipe");
+    struct Spoor *ws = (struct Spoor *)handle_peek_for_test(p, wr)->obj;
+    struct Spoor *rs2 = (struct Spoor *)handle_peek_for_test(p, rd2)->obj;
+    rights_t wr_rights = handle_peek_for_test(p, wr)->rights;
+    int ref0 = __atomic_load_n(&ws->ref, __ATOMIC_ACQUIRE);
+    int fds0 = __atomic_load_n(&ws->fd_refs, __ATOMIC_ACQUIRE);
+
+    // (1) INTO A FREE NUMBER: one descriptor before, one after.
+    int n0 = handle_table_count(p->handles);
+    u64 a0 = handle_total_allocated(), f0 = handle_total_freed();
+    TEST_ASSERT(handle_set_cloexec(p, wr, true) == 0, "flag the source");
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)wr, 40, mv), (s64)40, "moved to 40");
+    struct Handle got;
+    TEST_ASSERT(handle_get(p, wr, &got) != 0, "the old number names nothing");
+    TEST_ASSERT(handle_get(p, 40, &got) == 0, "the new one is live");
+    TEST_ASSERT(got.obj == (void *)ws, "and names the same object");
+    TEST_EXPECT_EQ((u64)got.rights, (u64)wr_rights, "with its rights unchanged (I-6)");
+    handle_put(&got);
+    TEST_EXPECT_EQ(handle_get_cloexec(p, 40), 0, "close-on-exec is the argument's, not the source's");
+    TEST_EXPECT_EQ(__atomic_load_n(&ws->ref, __ATOMIC_ACQUIRE), ref0, "no reference was taken or lost");
+    TEST_EXPECT_EQ(__atomic_load_n(&ws->fd_refs, __ATOMIC_ACQUIRE), fds0, "nor a descriptor counted");
+    TEST_EXPECT_EQ(handle_table_count(p->handles), n0, "the table holds as many handles");
+    TEST_EXPECT_EQ((handle_total_allocated() - a0) - (handle_total_freed() - f0), (u64)0,
+                   "and so do the counters");
+
+    // (2) THE NUMBER LEFT BEHIND IS FREE AND CLEAN: the next descriptor takes it, without
+    // the flag that stood there.
+    hidx_t next = handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    TEST_EXPECT_EQ((int)next, (int)wr, "the next descriptor takes the old number");
+    TEST_EXPECT_EQ(handle_get_cloexec(p, next), 0, "and does not inherit its flag");
+
+    // (3) ONTO A LIVE NUMBER: its occupant is closed, once. The occupant is the reading end
+    // of the second pipe, so its writer sees the end.
+    int  n1 = handle_table_count(p->handles);
+    u64  a1 = handle_total_allocated(), f1 = handle_total_freed();
+    spoor_ref(rs2);                                     // to look at it after its close
+    int  rs2_ref = __atomic_load_n(&rs2->ref, __ATOMIC_ACQUIRE);
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, 40, (u64)rd2, mv | cx), (s64)rd2, "moved onto it");
+    int  rs2_left = __atomic_load_n(&rs2->ref, __ATOMIC_ACQUIRE);
+    int  rs2_fds  = __atomic_load_n(&rs2->fd_refs, __ATOMIC_ACQUIRE);
+    spoor_clunk(rs2);
+    TEST_EXPECT_EQ(rs2_left, rs2_ref - 1, "the occupant lost its descriptor's reference");
+    TEST_EXPECT_EQ(rs2_fds, 0, "and has no descriptor left");
+    TEST_ASSERT(handle_peek_for_test(p, rd2)->obj == (void *)ws, "the number names what was moved");
+    TEST_EXPECT_EQ(handle_get_cloexec(p, rd2), 1, "close-on-exec as asked");
+    TEST_ASSERT(handle_get(p, 40, &got) != 0, "and 40 is free again");
+    TEST_EXPECT_EQ(__atomic_load_n(&ws->fd_refs, __ATOMIC_ACQUIRE), fds0, "still one descriptor");
+    TEST_EXPECT_EQ(handle_table_count(p->handles), n1 - 1, "one handle fewer");
+    TEST_EXPECT_EQ((handle_total_freed() - f1) - (handle_total_allocated() - a1), (u64)1,
+                   "one descriptor died and none was born");
+
+    // (4) A KIND THAT MAY HAVE NO SECOND HANDLE MAY BE MOVED: that is what this is for.
+    hidx_t srv = handle_alloc(p, KOBJ_SRV, RIGHT_READ, NULL);
+    TEST_ASSERT(srv >= 0, "srv alloc failed");
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)srv, 41, 0), -(s64)T_E_ACCES, "a dup is refused");
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)srv, 41, mv), (s64)41, "a move is not");
+    TEST_EXPECT_EQ((int)handle_peek_for_test(p, 41)->kind, (int)KOBJ_SRV, "and it is the same kind there");
+    TEST_ASSERT(handle_get(p, srv, &got) != 0, "with one handle still");
+
+    // (5) REFUSALS LEAVE BOTH NUMBERS ALONE.
+    hidx_t held = handle_reserve(p, 0);
+    s64 busy = sys_handle_dup_to_for_test(p, 41, (u64)held, mv);
+    bool still = handle_is_reserved(p, held);
+    if (still) handle_unreserve(p, held);
+    TEST_EXPECT_EQ(busy, -(s64)T_E_BUSY, "another call's number is EBUSY");
+    TEST_ASSERT(still, "and stays that call's");
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, 41, 41, mv), -(s64)T_E_INVAL, "onto itself is EINVAL");
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, 45, 41, mv), -(s64)T_E_BADF, "a free source is EBADF");
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, 41, (u64)HANDLE_NUMBER_MAX, mv), -(s64)T_E_BADF,
+                   "a target past the table is EBADF");
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, 41, 50, mv | SYS_HANDLE_DUP_LOWEST), -(s64)T_E_INVAL,
+                   "a move names its target");
+    TEST_ASSERT(handle_peek_for_test(p, 41) &&
+                handle_peek_for_test(p, 41)->kind == KOBJ_SRV, "the source stands after every refusal");
 
     test_proc_drop(p);
 }

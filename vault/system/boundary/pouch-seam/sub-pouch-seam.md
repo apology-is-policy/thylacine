@@ -10,7 +10,7 @@ code:
   - usr/lib/pouch/patches/0032-pouch-sysconf-nprocs.patch
   - usr/lib/pouch/patches/0034-pouch-sysconf-physpages.patch
   - usr/lib/pouch/patches/0035-pouch-stdio-read-refill.patch
-  - usr/lib/pouch/patches/0036-pouch-tmpfile-delete-on-close.patch
+  - usr/lib/pouch/patches/0036-pouch-tmpfile-unlink.patch
   - usr/lib/pouch/patches/0037-pouch-unchecked-sentinel-wrappers.patch
   - usr/pouch-hello/pouch-hello-malloc.c
   - usr/pouch-hello/pouch-hello-fopen.c
@@ -22,7 +22,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## 0078: ioctl's descriptor requests (2026-12-22)
 
@@ -430,73 +430,23 @@ cache it, and nothing hot asks.
   it misses none. The prover does not compare it with the number typed again:
   joey runs it as a system service, a copy asked for at the last number must
   land there, and a floor one past it must be `EINVAL`.
-- **`tmpfile()` is delete-on-close (0036), because an open file does not
-  outlive its last name on this root filesystem.** Upstream creates the
-  file, issues a raw `SYS_unlinkat` and ignores the result; that number is
-  a sentinel, so NO unlink happened and every `tmpfile()` left
-  `/tmp/tmpfile_XXXXXX` on the persistent root (measured: `during=1 nlink=1
-  after_close=1`, then 2 on the second run). The audit's suggested fix —
-  the public `unlink()` — was tried first and the boot went RED:
-  `raw read=-1 errno=2` at EOF of the now genuinely unlinked file.
-  `dev9p_read` only forwards it; the refusal is Stratum's and is by design
-  (its fid model's IOReject gate, `specs/fid.tla`;
-  `verify_fresh_snapshot` in `src/9p/server.c`). The data bytes had come
-  from the Larder's own-write pages, so the first WIRE read was the EOF
-  probe — which is why a short read-back passed and only the scan leg
-  failed. The prover's "the fid survives the unlink" leg had been green
-  since 0024 because no unlink was ever issued: one false green hid both
-  defects. Now the name lives as long as the stream: `fclose()` removes it
-  through `f->close` (close first, then unlink), and streams still open at
-  a normal `exit()` are swept by `__stdio_exit` through a weak hook. The
-  prover writes three pages, reads them back to a clean EOF over the wire,
-  and COUNTS `tmpfile_*` names before / WHILE OPEN (the positive control:
-  before + 1, or the counter is blind) / after `fclose` / after a
-  self-respawned child — which returns 42, so the parent knows the arm ran
-  — exits with a tmpfile still open.
-  **The locking was wrong in the first version, twice (audit r2 F3 + F4).**
-  It held `tmp_lock` across close + unlink — four 9P round trips, each a
-  note-delivery point — so a handler calling `exit()` there met its own
-  lock in a threaded program and, single-threaded, found the node unlisted
-  with the name still on disk. And its exit sweep took the lock and kept
-  it, so a thread that had just `open()`ed blocked for ever holding a name
-  the sweep never saw, under a comment saying that could not happen. Now
-  the lock is never held across a syscall: `fclose()` closes and unlinks
-  while the node is STILL LISTED and unlists last; the sweep sets an
-  `exiting` flag, drops the lock, and walks a list that is frozen from
-  then on (`fclose()` leaves its node, `tmpfile()` removes its own new file
-  instead of listing it). The DESCRIPTOR has exactly one closer (r3 F6):
-  whoever takes it out of the node under `tmp_lock` (`tmp_take_fd`) closes
-  it — `fclose()`, the `__fdopen`-failure arm, or the sweep, never two. A
-  repeated UNLINK is harmless (`ENOENT`); a repeated CLOSE in a threaded
-  program can land on a descriptor another thread was handed in between,
-  and the first version's "harmless (EBADF / ENOENT)" covered both with one
-  word. `tmpfile.o` also references
-  `__stdio_exit_needed` itself — otherwise only `__toread.o` /
-  `__towrite.o` pull it, and a program using `tmpfile()` through `fileno()`
-  alone exited through the dummy (r2 F5; verified by `llvm-nm`, which is
-  the only witness: any prover that prints links `__towrite.o`). It is
-  best effort by nature — `_exit`, `abort`, a kill, or an `exit()` landing
-  between `open()` returning and the listing leave the name — and the
-  backstop is a boot-time `/tmp` sweep, OWED.
-  **Couplings** (r2 F8; r3 F5 found the one that is LIVE TODAY):
-  **`posix_spawn` file actions** — a `dup2(fileno(t), 0)` action is resolved
-  into the child's fd list, so the child holds the SAME fid: `tmpfile()`,
-  fill, rewind, spawn with it as stdin, `fclose()` unlinks under the child,
-  whose first uncached read meets Stratum's IOReject. It worked before 0036
-  only because nothing was ever unlinked; no in-tree consumer; a port that
-  hands a tmpfile to a child must keep the stream open until the child is
-  reaped. `freopen()` replaces `f->close`, orphaning the node (swept at
-  exit instead) — latent behind `dup3`. And for whoever wires the missing
-  calls: `fork` — a
-  child would inherit the list and its `exit()` would unlink the PARENT's
-  live files (needs a child-side reset + `tmp_lock` in the atfork set);
-  `dup` — make's `os_anontmp` is `tmpfile()` → `dup(fileno)` → `fclose`,
-  which would delete the file under the fd make keeps; the name is
-  re-resolved at `fclose()`, so a pivot or a bind over `/tmp` in between
-  unlinks in the wrong place; and `getdtablesize()` answers 16384 while
-  `sysconf(_SC_OPEN_MAX)` answers -1 — deliberately: the first has no error
-  channel and a close-all loop needs a bound, the second has one and the
-  kernel exposes no limit to read.
+- **`tmpfile()` has no name from the start (0036).** Upstream creates the
+  file, issues a raw `SYS_unlinkat` and ignores the result; that number is a
+  sentinel here, so nothing was unlinked and every `tmpfile()` left
+  `/tmp/tmpfile_XXXXXX` on the persistent root (B-0 audit r1 F2). 0036 calls the
+  wired `unlink()` at the same place. The file then lives as long as anyone
+  holds it: the stream, a `dup()` of it after `fclose()` (GNU make's
+  `os_anontmp`), a child it was handed to by `posix_spawn`. A process that dies
+  without `exit()` leaves no name; only a death between `open()` and `unlink()`
+  does, as on every system. **It rests on the server under `/tmp`**: an open
+  file must outlive its last name. Stratum keeps that since T0.28; before it,
+  0036 kept the name until `fclose()` or `exit()`, with a list, a lock and an
+  exit sweep. The prover COUNTS `tmpfile_*` names (with a control: a named file
+  the counter must see), reads three pages back to a clean EOF over the wire,
+  and drives the dup, the child and the `_exit()`.
+- `getdtablesize()` answers 16384 while `sysconf(_SC_OPEN_MAX)` answers -1, on
+  purpose: the first has no error channel and a close-all loop needs a bound,
+  the second has one and the kernel exposes no limit to read.
 - `__stdio_read` must keep BOTH properties: one `SYS_read` per call, and
   the returned byte at `rpos[-1]` after every buffered-arm read — at EVERY
   buffer size, including one byte. `pouch-hello-fopen`'s `scan` leg pins
@@ -570,15 +520,6 @@ per-call errno approximation built on top of it.
   its own copy (`src/janus/janusd.c`) — true on every libc, new here, and
   OPEN on the Stratum side (`setvbuf(_IONBF)` before the read, or wipe and
   close the stream).
-- **OPEN, and bigger than `tmpfile()`: unlink-while-open loses the file.**
-  POSIX postpones removal until the last reference closes; Stratum rejects
-  I/O on the fid at once (IOReject, deliberate). Every ported program that
-  uses the private-scratch idiom (`open`, `unlink`, keep using the fd) and
-  every VIVARIUM guest that does is affected. A filesystem-semantics
-  question for the operator, not a libc patch; Stratum's anonymous inodes
-  (`stm_fs_create_anon`, its `O_TMPFILE`) are the natural substrate, and the
-  kernel has no create flag for them. Also owed: a boot-time `/tmp` sweep —
-  a process that dies without `exit()` leaves its `tmpfile_*` names.
 - **OPEN: tty type-ahead is swallowed, and 0035 is what makes it visible.**
   A canonical-mode read must return at most one line; neither tty layer
   bounds it (`kernel/cons.c`'s read and ptyfs' `ring_drain` both drain past

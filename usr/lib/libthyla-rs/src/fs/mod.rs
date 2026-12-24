@@ -87,25 +87,17 @@ pub fn is_dir<P: AsRef<Path>>(path: P) -> bool {
 }
 
 // =============================================================================
-// Mutation free functions (mirror std::fs). `create_dir` is one
-// SYS_OPEN_CREATE since #50 (the kernel splits + applies the leaf rows).
-// The others each split `path` lexically at its LAST component
-// (`file::split_parent_leaf` -- nothing else is resolved in userspace, #87),
-// open the parent prefix through the kernel stalk resolver
-// (`file::with_parent_fd`, T_OPATH, so the parent carries the RIGHT_WRITE
-// the SYS_UNLINK / SYS_RENAME handlers gate on and every `.` / `..` /
-// non-directory prefix is gated kernel-side), apply their POSIX leaf row
-// (trailing slash / `.` / `..` -- Linux-shaped, the #86 per-caller table one
-// layer up; FINER than the kernel path-shells' rows, which is why these are
-// not #50-rewired), and drive the raw syscall on the (parent_fd, leaf)
-// pair. NB: devramfs (the read-only boot FS) leaves the .create / .unlink /
-// .rename Dev slots NULL, so these succeed only on the Stratum-backed
-// (dev9p) FS reachable after the pivot.
+// Mutation free functions (mirror std::fs). Each hands the kernel the whole path
+// (T_NAME_IS_PATH; `create_dir_open` SYS_OPEN_CREATE) and nothing is resolved or
+// split here. The kernel joins the cwd, finds the parent, and answers for a last
+// component that is `.`, `..` or the root, or that ends in a slash, as Linux
+// does (IDENTITY-DESIGN 9.3.1). None but `create_dir_open` takes a handle, so a
+// process that has used up its own can still clean up. NB: devramfs (the
+// read-only boot FS) leaves the .create / .unlink / .rename Dev slots NULL, so
+// these succeed only on the Stratum-backed (dev9p) FS reachable after the pivot.
 // =============================================================================
 
-use self::file::Leaf;
 use crate::handle::{Handle, Rights};
-use alloc_crate::string::String;
 
 /// Default POSIX mode for a directory created via `create_dir`: `rwxr-xr-x`.
 const CREATE_DIR_MODE: u32 = 0o755;
@@ -130,18 +122,26 @@ pub fn create_dir<P: AsRef<Path>>(path: P) -> Result<()> {
 /// [`create_dir`] with the permission bits given (under the umask), as
 /// `mkdir(2)` takes them.
 pub fn create_dir_mode<P: AsRef<Path>>(path: P, mode: u32) -> Result<()> {
-    create_dir_open(path, mode).map(|_| ())
+    let s = path.as_ref().as_str();
+    // SAFETY: s is a valid &str (ptr+len).
+    let rc = unsafe {
+        crate::t_walk_create(
+            crate::T_NAME_IS_PATH,
+            s.as_ptr(),
+            s.len(),
+            crate::T_OREAD,
+            crate::T_WALK_CREATE_DMDIR | (mode & 0o777),
+        )
+    };
+    Error::from_syscall_return(rc).map(|_| ())
 }
 
 /// [`create_dir_mode`], keeping the directory: a reading open of the very
 /// directory this call created, so a caller asks what it made of the handle
 /// rather than of whatever the path names by then.
 pub fn create_dir_open<P: AsRef<Path>>(path: P, mode: u32) -> Result<File> {
-    // #50: one SYS_OPEN_CREATE with DMDIR replaces the split + parent-T_OPATH
-    // + t_walk_create dance. The kernel's own leaf rows match this function's
-    // documented ones exactly: a root / `.` / `..` leaf answers EEXIST (the
-    // Linux filename_create row), a trailing slash strips (the created leaf
-    // IS a directory), and DMDIR is create-only (exclusive) opened OREAD.
+    // SYS_OPEN_CREATE with DMDIR: exclusive, opened OREAD, the answers for the last
+    // component the same as create_dir's.
     let p = path.as_ref();
     if p.is_empty() {
         return Err(Error::InvalidArgument);
@@ -171,61 +171,33 @@ pub fn create_dir_open<P: AsRef<Path>>(path: P, mode: u32) -> Result<File> {
 /// `NotFound` if absent; the kernel rejects a directory target here (use
 /// `remove_dir`).
 ///
-/// Leaf rows (#87, Linux `do_unlinkat`): a `.` / `..` leaf (and `/` itself)
-/// answers `IsADirectory` -- the parent open has already answered
-/// `NotADirectory` when the prefix walks through a non-directory, matching
-/// Linux's parent-walk-first ordering. A trailing slash must NEVER reach
-/// SYS_UNLINK (stripped, it would delete the very file the slash asserts is
-/// a directory): one stat of the slash-terminated path -- the kernel's
-/// audited #82 gate -- discriminates. `Ok` means it IS a directory
-/// (`IsADirectory`, the unlink-of-a-directory answer); an error is the real
-/// `NotADirectory` / `NotFound` / `PermissionDenied`.
+/// A last component that is `.`, `..` or the root answers `IsADirectory`. So does
+/// a directory with an ending slash; any other file with one answers
+/// `NotADirectory` and stays.
 pub fn remove_file<P: AsRef<Path>>(path: P) -> Result<()> {
-    let path = path.as_ref();
-    let sp = file::split_parent_leaf(path)?;
-    file::with_parent_fd(sp.parent, |parent| {
-        let name = match sp.leaf {
-            Leaf::Root | Leaf::Dot | Leaf::DotDot => return Err(Error::IsADirectory),
-            Leaf::Name(n) => n,
-        };
-        if sp.dir_required {
-            return match metadata(path) {
-                Ok(_) => Err(Error::IsADirectory),
-                Err(e) => Err(e),
-            };
-        }
-        // SAFETY: name is a valid &str (ptr+len); parent is FROM_ROOT or an
-        // owned dir handle carrying RIGHT_WRITE.
-        let rc = unsafe { crate::t_unlink(parent, name.as_ptr(), name.len(), 0) };
-        Error::from_syscall_return(rc).map(|_| ())
-    })
+    unlink(path.as_ref(), 0)
+}
+
+fn unlink(path: &Path, flags: u32) -> Result<()> {
+    let s = path.as_str();
+    // SAFETY: s is a valid &str (ptr+len).
+    let rc = unsafe { crate::t_unlink(crate::T_NAME_IS_PATH, s.as_ptr(), s.len(), flags) };
+    Error::from_syscall_return(rc).map(|_| ())
 }
 
 /// Remove the empty directory `path`. Mirrors `std::fs::remove_dir`. The
 /// directory must be empty (the kernel/9P rmdir rejects a non-empty dir);
 /// recursive removal is the caller's walk (e.g. a coreutil `rm -r`).
 ///
-/// Leaf rows (#87): `rmdir("/")` -> `Busy` (Linux EBUSY); a `.` leaf ->
-/// `InvalidArgument` (POSIX-mandated EINVAL); a `..` leaf ->
-/// `DirectoryNotEmpty` (Linux ENOTEMPTY). A trailing slash strips silently:
-/// REMOVEDIR itself enforces dir-ness (the server answers `NotADirectory`
-/// for a file; #80 carries the real errno across).
+/// The root answers `Busy`, a `.` leaf `InvalidArgument`, a `..` leaf
+/// `DirectoryNotEmpty`; a file `NotADirectory`, with or without an ending slash.
 pub fn remove_dir<P: AsRef<Path>>(path: P) -> Result<()> {
-    let sp = file::split_parent_leaf(path.as_ref())?;
-    file::with_parent_fd(sp.parent, |parent| {
-        let name = match sp.leaf {
-            Leaf::Root => return Err(Error::Busy),
-            Leaf::Dot => return Err(Error::InvalidArgument),
-            Leaf::DotDot => return Err(Error::DirectoryNotEmpty),
-            Leaf::Name(n) => n,
-        };
-        // SAFETY: name is a valid &str (ptr+len); parent is FROM_ROOT or an
-        // owned dir handle carrying RIGHT_WRITE.
-        let rc = unsafe {
-            crate::t_unlink(parent, name.as_ptr(), name.len(), crate::T_UNLINK_REMOVEDIR)
-        };
-        Error::from_syscall_return(rc).map(|_| ())
-    })
+    // POSIX has two names for a directory that is not empty, and the kernel says
+    // the other one for "..".
+    match unlink(path.as_ref(), crate::T_UNLINK_REMOVEDIR) {
+        Err(Error::Exists) => Err(Error::DirectoryNotEmpty),
+        r => r,
+    }
 }
 
 /// Rename `from` to `to`, atomically replacing an existing `to` (POSIX rename
@@ -233,53 +205,23 @@ pub fn remove_dir<P: AsRef<Path>>(path: P) -> Result<()> {
 ///
 /// Both paths must resolve within the SAME Dev and, for 9P, the same server:
 /// a 9P renameat is within a single session, so the kernel answers any other
-/// rename `CrossesDevices` (EXDEV), and `mv` copies, then removes. `from`'s
-/// and `to`'s parent directories are held open simultaneously for the rename.
+/// rename `CrossesDevices` (EXDEV), and `mv` copies, then removes.
 ///
-/// Leaf rows (#87, Linux `do_renameat2`): renaming `/` or a `.` / `..` leaf
-/// (either side) answers `Busy` (the LAST_NORM rule). A trailing slash on
-/// EITHER name rides the verbatim rule -- "unless the source is a directory,
-/// trailing slashes give -ENOTDIR" -- via ONE stat of the slash-terminated
-/// SOURCE (the kernel's audited #82 gate): `Ok` means the source is a
-/// directory, so the stripped names proceed; an error is the real
-/// `NotADirectory` (a file) / `NotFound` (absent, which precedes the
-/// slash verdict, as in Linux) / `PermissionDenied`.
+/// The root, `.` or `..` as the last component of either path answers `Busy`.
+/// An ending slash on either path says that the source is a directory:
+/// `NotADirectory` when it is not one, `NotFound` when there is none.
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Result<()> {
-    let from = from.as_ref();
-    let f_sp = file::split_parent_leaf(from)?;
-    let t_sp = file::split_parent_leaf(to.as_ref())?;
-    file::with_parent_fd(f_sp.parent, |old_parent| {
-        let old_name = match f_sp.leaf {
-            Leaf::Root | Leaf::Dot | Leaf::DotDot => return Err(Error::Busy),
-            Leaf::Name(n) => n,
-        };
-        file::with_parent_fd(t_sp.parent, |new_parent| {
-            let new_name = match t_sp.leaf {
-                Leaf::Root | Leaf::Dot | Leaf::DotDot => return Err(Error::Busy),
-                Leaf::Name(n) => n,
-            };
-            if f_sp.dir_required || t_sp.dir_required {
-                let mut probe = String::from(from.as_str());
-                if !probe.ends_with(SEPARATOR) {
-                    probe.push(SEPARATOR);
-                }
-                metadata(&probe)?;
-            }
-            // SAFETY: both names are valid &str (ptr+len); both parents are
-            // FROM_ROOT or owned dir handles carrying RIGHT_WRITE, held open
-            // across the rename (the inner with_parent_fd nests inside the
-            // outer's still-open parent).
-            let rc = unsafe {
-                crate::t_rename(
-                    old_parent,
-                    old_name.as_ptr(),
-                    old_name.len(),
-                    new_parent,
-                    new_name.as_ptr(),
-                    new_name.len(),
-                )
-            };
-            Error::from_syscall_return(rc).map(|_| ())
-        })
-    })
+    let (from, to) = (from.as_ref().as_str(), to.as_ref().as_str());
+    // SAFETY: both are valid &str (ptr+len).
+    let rc = unsafe {
+        crate::t_rename(
+            crate::T_NAME_IS_PATH,
+            from.as_ptr(),
+            from.len(),
+            crate::T_NAME_IS_PATH,
+            to.as_ptr(),
+            to.len(),
+        )
+    };
+    Error::from_syscall_return(rc).map(|_| ())
 }

@@ -319,8 +319,10 @@ while [[ $(date +%s) -lt $deadline ]]; do
             # failed sends the reader to the wrong subsystem (#112's family).
             gpu_gate_ok=0
             for _try in $(seq 1 20); do
-                if "$REPO_ROOT/tools/screendump.sh" -s "$QMP_GATE_SOCK" -c \
-                       "$BUILD_DIR/pattern-gate.png" \
+                # PPM: a QEMU built without libpng writes no PNG, and the gate
+                # reads pixels, not a picture.
+                if "$REPO_ROOT/tools/screendump.sh" -s "$QMP_GATE_SOCK" -c -P \
+                       "$BUILD_DIR/pattern-gate.ppm" \
                        >"$BUILD_DIR/gpu-gate-verify.log" 2>&1; then
                     gpu_gate_ok=1
                     break
@@ -332,10 +334,10 @@ while [[ $(date +%s) -lt $deadline ]]; do
                 gpu_gate_ok=0
                 for _try in $(seq 1 6); do
                     sleep 0.7
-                    if "$REPO_ROOT/tools/screendump.sh" -s "$QMP_GATE_SOCK" \
-                           "$BUILD_DIR/pattern-gate2.png" >/dev/null 2>&1; then
-                        if ! cmp -s "$BUILD_DIR/pattern-gate.png" \
-                                    "$BUILD_DIR/pattern-gate2.png"; then
+                    if "$REPO_ROOT/tools/screendump.sh" -s "$QMP_GATE_SOCK" -P \
+                           "$BUILD_DIR/pattern-gate2.ppm" >/dev/null 2>&1; then
+                        if ! cmp -s "$BUILD_DIR/pattern-gate.ppm" \
+                                    "$BUILD_DIR/pattern-gate2.ppm"; then
                             gpu_gate_ok=1
                             break
                         fi

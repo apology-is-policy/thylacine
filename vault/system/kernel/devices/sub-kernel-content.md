@@ -24,7 +24,7 @@ design:
   - "docs/ARCHITECTURE.md section 9.7"
   - "docs/PORTABILITY.md section 6"
 created: 2026-08-02
-updated: 2026-10-29
+updated: 2026-12-23
 ---
 ## Purpose
 
@@ -43,6 +43,8 @@ the qid type in byte 0 ([[sub-kernel-spoor]]): every `/env` entry is
   root holds directories only: the synthetic mount points, `bin/` (every program
   and data file, joey among them) and `lib/` (the dynamic loader's)
   ([[dec-2026-09-25-initrd-bin-directory]]).
+  Its bytes are memory, so `stored` answers yes and a user's read of a file goes
+  to the length it asked for ([[sub-kernel-dev]]).
 - **`/env`** — a directory of the calling process's environment variables. Read
   a name for its value, write or create to set, remove to unset, enumerate for
   the names. The mount is global; the names are always the caller's own. An

@@ -234,8 +234,9 @@ struct p9_qid {
 #define P9_QTAUTH       0x08u
 #define P9_QTTMP        0x04u         // O_TMPFILE-shape
 // Thylacine extension (net-6b-2b; NET-DESIGN section 12.2): a "pollable" file --
-// one whose server (netd's per-connection `ready`, ptyfs's `<n>ready`) answers
-// non-consuming readiness reads (P9_POLL_* below). 0x01 is unused in 9P2000.L.
+// one whose server (netd's per-connection `data` and `ready`, ptyfs's `<n>ready`)
+// answers non-consuming readiness reads (P9_POLL_* below) and reads the marks at the
+// top of an offset (P9_DATA_* below), which the kernel sends to no other file. 0x01 is unused in 9P2000.L.
 // dev9p.poll reads ONLY a file whose cached qid.type carries this bit; an
 // unmarked file is POSIX always-ready (a regular file is never read by poll()).
 // Additive; no server that omits it is affected. dev9p_poll fails SAFE
@@ -246,13 +247,40 @@ struct p9_qid {
 // them P9_POLL_SNAPSHOT. With it, the server answers at once with the current
 // revents (0 included) and never holds the read: the sample. Without it, the
 // read is the arm, held until the file is ready for the mask and answered at
-// once if it already is. A server refuses any other bit with Rlerror, so a
-// future bit is never read as part of a mask. The reply is the revents as a
-// u32 LE.
+// once if it already is. P9_DATA_READY goes with both, and P9_DATA_NOWAIT makes a
+// sample of an arm. A server refuses any other bit with Rlerror, so a future bit is
+// never read as part of a mask. The reply is the revents as a u32 LE.
 #define P9_POLL_MASK        0xFFFFull
 #define P9_POLL_SNAPSHOT    (1ull << 16)
 _Static_assert((P9_POLL_SNAPSHOT & P9_POLL_MASK) == 0,
                "the snapshot bit lies above the event mask");
+
+// The offset of a Tread or Twrite on a conversation's `data` file (netd;
+// NET-DESIGN section 3.5) says what the request is. Below P9_DATA_ASK it is
+// the reader's cursor, which a conversation ignores. A server refuses a
+// combination it does not know. They lie under bit 63 so that a positioned read
+// or write can carry them: an offset is signed there.
+#define P9_DATA_ASK         (1ull << 58)  // nothing by itself: a conversation has to be there
+#define P9_DATA_NOWAIT      (1ull << 59)  // EAGAIN where it would wait
+#define P9_DATA_PEEK        (1ull << 60)  // a read that takes nothing
+#define P9_DATA_ADDR        (1ull << 61)  // the address header stands in front
+#define P9_DATA_READY       (1ull << 62)  // a readiness request (P9_POLL_* below it)
+// Beside P9_DATA_ASK, on what goes on with a write or a read that moved bytes of
+// a stream already: its caller is told of those and not of what stops the rest,
+// so the error that stands goes on standing.
+#define P9_DATA_REST        (1ull << 57)
+// Beside P9_DATA_ASK, on a read: the conversation's two ends as the address header
+// alone, ours in laddr and lport. It takes nothing and never waits.
+#define P9_DATA_ENDS        (1ull << 56)
+// Plan 9's Udphdr: raddr[16] laddr[16] ifcaddr[16] rport[2] lport[2], network
+// order, IPv4 as ::ffff:a.b.c.d. A write names its destination in raddr and
+// rport (all zero: the peer); a read is told the sender there.
+#define P9_DATA_ADDR_LEN    52u
+// The largest datagram a server takes. One byte more still fits a frame, so a
+// larger one is refused by the server and never cut on the way to it.
+#define P9_DATAGRAM_MAX     32512u
+_Static_assert((P9_POLL_MASK | P9_POLL_SNAPSHOT) < P9_DATA_ENDS,
+               "a readiness request's own bits lie below the marks");
 
 // =============================================================================
 // Primitive packers — write a value at `out`, return bytes written, or

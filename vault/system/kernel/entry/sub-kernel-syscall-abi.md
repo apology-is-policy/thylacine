@@ -118,6 +118,14 @@ A Dev's -EBADF reads -EIO too, since the handle is live, so -EBADF from
 SYS_FSTAT always means the handle names nothing. No number, record or layout
 changes.
 
+`SYS_NAME_IS_PATH` (`(u64)-2`, beside `SYS_WALK_OPEN_FROM_ROOT`'s `-1`) in the
+directory argument of 54, 57 and 58 makes the name a whole path (vote 216,
+2026-12-22; IDENTITY-DESIGN 9.3.1); 54 is then mkdir and answers 0, no handle.
+Mirrors: `T_NAME_IS_PATH` in libt and libthyla-rs, `POUCH_NAME_IS_PATH` in
+Pouch's `_pouch_fs.h` (0082). An older kernel answers `EINVAL` or `EBADF`. No
+number, record or layout changes. SYS_OPEN_CREATE answers `ENOENT` for an empty
+path and `ENAMETOOLONG` for one too long, where it said `EINVAL`.
+
 A 9P server's EBADF reads -EIO on every call that reaches a server (operator
 vote 2026-10-21 #16; `docs/ERRORS.md`: only the kernel's handle gate answers
 EBADF). The 9P client folds it where an Rlerror ecode becomes an errno, so
@@ -841,9 +849,11 @@ else on the surface, and nothing but that comment binds them.
 Oversize arguments get one of two dispositions, and the file is explicit about
 which is right for which kind of call.
 
-**Clamp** is correct for byte I/O: read, write, pread and pwrite clamp to the
-128 KiB transfer maximum and return the count, because a short transfer is what
-POSIX promises and the caller loops.
+**Go on** is correct for byte I/O: read, write, pread and pwrite move a longer call
+in steps of the 128 KiB transfer maximum ([[sub-kernel-syscall-dispatch]]). A write
+returns once all of it is taken. Only the call's whole length is clamped, at
+0x7ffff000 as on Linux. Until 2026-12-23 one step was the call, and the caller was to
+loop, which a program that takes a short write for a full disk does not.
 
 **Refuse** is correct where a short result is meaningless or dangerous, and the
 header argues this twice, in two separate chunks, about two different fields.
@@ -882,7 +892,7 @@ assertion naming it, but the descriptor that contains an array of eight of them
 asserts that the following field sits at offset 128, which forces each window to
 be exactly 16 bytes. That is real pinning, just indirect.
 
-The bounds constants are the other half of the ABI: a 128 KiB transfer maximum,
+The bounds constants are the other half of the ABI: a 128 KiB transfer step,
 a 4 KiB stack-scratch bound that three calls are deliberately held at, a 1 KiB
 path maximum, a 256-byte binary name, 512 argv entries in 64 KiB of data, 16
 inheritable descriptors.

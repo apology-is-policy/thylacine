@@ -38,8 +38,8 @@ MUTANTS={
 ENV_MUTANTS={'no-bsd-source'}
 # Each patched object's undefined symbols, all libc's own: a new one (a codegen
 # libcall, a helper the series does not build) fails here, not on the device.
-UNDEF={'utimensat.c':{'__syscall_ret','___errno_location','strnlen'},'fchmod.c':{'__syscall_ret','___errno_location'},
-       'fchmodat.c':{'__syscall_ret','___errno_location','fstat','strnlen'}}
+UNDEF={'utimensat.c':{'__syscall_ret','___errno_location','__pouch_path_len'},'fchmod.c':{'__syscall_ret','___errno_location'},
+       'fchmodat.c':{'__syscall_ret','___errno_location','fstat','__pouch_path_len'}}
 MUSL_CFLAGS=['--target=aarch64-thylacine','-std=c99','-nostdinc','-ffreestanding','-fexcess-precision=standard','-frounding-math',
  '-fno-strict-aliasing','-D_XOPEN_SOURCE=700','-O2','-fomit-frame-pointer','-fno-unwind-tables','-fno-asynchronous-unwind-tables',
  '-ffunction-sections','-fdata-sections','-Werror=implicit-function-declaration','-Werror=implicit-int','-Werror=pointer-sign',
@@ -69,7 +69,7 @@ for k in range(8):
 bits=a.musl/'arch/aarch64/bits/syscall.h.in';inputs.append(bits)
 defs.append('-DSYS_close=%d'%one(bits,r'(?m)^#define __NR_close\s+(\d+)$'))
 seen=set();menv=a.output/'musl-env';(menv/'include/bits').mkdir(parents=True);(menv/'src/internal').mkdir(parents=True)
-for source,dest in [('src/internal/_pouch_fs.h','fs-under-test.h'),('src/stat/utimensat.c','utimensat-under-test.c'),('src/stat/fchmod.c','fchmod-under-test.c'),('src/stat/fchmodat.c','fchmodat-under-test.c')]:
+for source,dest in [('src/internal/_pouch_fs.h','fs-under-test.h'),('src/fcntl/_pouch_fs.c','fs-under-test.c'),('src/stat/utimensat.c','utimensat-under-test.c'),('src/stat/fchmod.c','fchmod-under-test.c'),('src/stat/fchmodat.c','fchmodat-under-test.c')]:
  f=a.musl/source;inputs.append(f);s=f.read_text()
  for file,old,new in MUTANTS.get(a.mutant,[]):
   if source.endswith('/'+file) and (file,old) not in seen:

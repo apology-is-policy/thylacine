@@ -107,11 +107,17 @@ enum {
     // SYS_READ(fd, buf_va, len)  → bytes read (>=0), 0 on EOF, -1 on error
     // SYS_WRITE(fd, buf_va, len) → bytes written (>=0), -1 on error
     //
-    // Length is capped at SYS_RW_MAX (128 KiB since CF-3 A) per call —
-    // userspace loops for larger transfers. Ops <= SYS_RW_STACK bounce
-    // through the 4 KiB kernel stack scratch; larger ops take a
-    // transient kmalloc bounce. uaccess_copy_in / uaccess_copy_out do
-    // the bulk user-VA copy with fault-fixup.
+    // A write returns once all of `len` is taken, as write(2) has it. It is
+    // short only where something stopped it after bytes had moved: O_NONBLOCK
+    // with no more room, a peer that went away, an error, a caught note, death;
+    // and from a mapped Weft ring, where it is as much as the server took.
+    // A read of a file whose bytes are stored (Dev.stored) goes on to `len` or
+    // the file's end. Any other read is one question, and may be short.
+    //
+    // The kernel does either in steps of SYS_RW_MAX at most, each staged in
+    // kernel memory: up to SYS_RW_STACK on the kernel stack, above it in a
+    // transient kmalloc bounce. uaccess_copy_in / uaccess_copy_out do the bulk
+    // user-VA copy with fault-fixup. No call moves more than 0x7ffff000 bytes.
     SYS_READ        = 9,    // arg: fd (x0), buf_va (x1), len (x2)
     SYS_WRITE       = 10,   // arg: fd (x0), buf_va (x1), len (x2)
 
@@ -461,7 +467,7 @@ enum {
     // P5-poll-a: SYS_POLL(fds_va, nfds, timeout_ms) → ready-fd count / -1
     //   x0 = fds_va        user-VA pointer to a `struct pollfd[nfds]` array
     //                      (8 B each; layout pinned by <thylacine/poll.h>)
-    //   x1 = nfds          0..POLL_MAX_NFDS = 64. 0 sleeps for the timeout, and
+    //   x1 = nfds          0..POLL_MAX_NFDS. 0 sleeps for the timeout, and
     //                      x0 is not read: a caught note ends it with -T_E_INTR.
     //   x2 = timeout_ms    s32: <0 = block indefinitely, 0 = non-blocking,
     //                           >0 = block at most this many milliseconds
@@ -471,7 +477,8 @@ enum {
     // (≥ 0) or -1 on error. `revents` is written back to the user array
     // per pollfd; a partial write fault scrubs already-written bytes.
     //
-    // Returns -1 on:
+    // Returns -T_E_NOMEM without memory for a call of more than POLL_FEW_NFDS
+    // entries, and -1 on:
     //   - nfds > POLL_MAX_NFDS
     //   - fds_va outside the user-VA bound (or fds_va == 0 with nfds > 0)
     //   - a partial-write fault on the revents writeback
@@ -1234,7 +1241,9 @@ enum {
     //   opened KOBJ_SPOOR fd referring to the created object (file OR dir).
     //   x0 = parent_fd  (hidx_t; KOBJ_SPOOR with RIGHT_WRITE -- create mutates
     //                    the directory -- OR the SYS_WALK_OPEN_FROM_ROOT
-    //                    sentinel (u64)-1 for the caller's Territory root.)
+    //                    sentinel (u64)-1 for the caller's Territory root --
+    //                    OR SYS_NAME_IS_PATH: mkdir of a whole path, which
+    //                    answers 0 and installs no handle.)
     //   x1 = name_va    (user-VA of the single component name.)
     //   x2 = name_len   (bytes; > 0, <= SYS_WALK_OPEN_NAME_MAX; reject '/' '\0'
     //                    + the "." / ".." entries, same shape as SYS_WALK_OPEN.)
@@ -1310,12 +1319,14 @@ enum {
     //   DB-swap relies on).
     //   x0 = olddir_fd  (hidx_t; KOBJ_SPOOR directory with RIGHT_WRITE -- OR the
     //                    SYS_WALK_OPEN_FROM_ROOT sentinel (u64)-1 for the
-    //                    Territory root. Both directories are mutated.)
+    //                    Territory root -- OR SYS_NAME_IS_PATH: x1 and x2 are
+    //                    a whole path. Both directories are mutated.)
     //   x1 = oldname_va (user-VA of the source single-component name.)
     //   x2 = oldname_len(1 .. SYS_WALK_OPEN_NAME_MAX; reject '/' '\0' "." "..".)
     //   x3 = newdir_fd  (hidx_t; KOBJ_SPOOR directory with RIGHT_WRITE -- OR
-    //                    FROM_ROOT. Must be the SAME Dev as olddir_fd -- a 9P
-    //                    renameat is within one server; cross-Dev -> -1.)
+    //                    FROM_ROOT, OR SYS_NAME_IS_PATH for x4 and x5. Must
+    //                    be the SAME device as olddir_fd -- a 9P renameat is
+    //                    within one server; else -T_E_XDEV.)
     //   x4 = newname_va (user-VA of the destination single-component name.)
     //   x5 = newname_len(1 .. SYS_WALK_OPEN_NAME_MAX; reject '/' '\0' "." "..".)
     //   Returns 0 on success, -1 on: either fd not KOBJ_SPOOR / missing
@@ -1330,7 +1341,8 @@ enum {
     //   non-directory, or (with SYS_UNLINK_REMOVEDIR) an EMPTY directory. 9P
     //   Tunlinkat.
     //   x0 = parent_fd  (hidx_t; KOBJ_SPOOR directory with RIGHT_WRITE -- OR
-    //                    FROM_ROOT.)
+    //                    FROM_ROOT -- OR SYS_NAME_IS_PATH: x1 and x2 are a
+    //                    whole path.)
     //   x1 = name_va    (user-VA of the single-component name to remove.)
     //   x2 = name_len   (1 .. SYS_WALK_OPEN_NAME_MAX; reject '/' '\0' "." "..".)
     //   x3 = flags      (u32; 0 = unlink a non-directory; SYS_UNLINK_REMOVEDIR
@@ -1777,7 +1789,7 @@ enum {
     //              rejected, as SYS_READ.)
     //   x1 = buf  (user VA; staged like SYS_READ: a buffer that fails
     //              validation or faults in the copy is -T_E_FAULT.)
-    //   x2 = len  (clamped to SYS_RW_MAX per call; short reads are normal.)
+    //   x2 = len  (as SYS_READ: whole from a stored file, else maybe short.)
     //   x3 = off  (s64 absolute byte offset. off < 0 -> -T_E_INVAL; off + len
     //              past INT64_MAX -> -T_E_INVAL. Requires dev->seekable (the
     //              SYS_LSEEK gate) -- positioned I/O on a pipe/cons/srv stream
@@ -2359,9 +2371,11 @@ enum {
     //
     //   Returns: opened KOBJ_SPOOR fd (rights_for_omode + RIGHT_TRANSFER; a
     //   DMDIR create returns the dir opened OREAD per the SYS_WALK_CREATE
-    //   contract) or -errno: -T_E_INVAL (bad omode/perm/path shape),
-    //   -T_E_FAULT (path_va), -T_E_ISDIR (the leaf rows), -T_E_NOENT (parent
-    //   prefix missing), -T_E_NOTDIR (start_fd or a prefix component not a dir), -T_E_ACCES
+    //   contract) or -errno: -T_E_INVAL (bad omode/perm, a NUL in the path),
+    //   -T_E_FAULT (path_va), -T_E_NAMETOOLONG (the path, or its last
+    //   component), -T_E_ISDIR (the leaf rows), -T_E_NOENT (an empty path, or a
+    //   parent prefix missing), -T_E_NOTDIR (start_fd or a prefix component not a
+    //   dir), -T_E_ACCES
     //   (per-component X / parent W|X denial), -T_E_EEXIST (OEXCL/DMDIR loser,
     //   or the bounded-loop exit), -T_E_LOOP (NOFOLLOW final symlink),
     //   -T_E_OPNOTSUPP (parent Dev cannot create / /srv registry parent),
@@ -2603,6 +2617,9 @@ enum {
     // form, all under the lock: a non-live source (EBADF, so a closed fd
     // outranks a bad floor), the floor's bound (EINVAL), a forbidden alias
     // kind (EACCES), no free index at or above the floor (EMFILE).
+    // SYS_HANDLE_MOVE, with the exact form only (EINVAL beside DUP_LOWEST): the
+    // source's number is free when the call returns, so every kind may go (no
+    // EACCES). The other refusals are the exact form's.
     // No EPERM; no cross-Proc authority.
     SYS_HANDLE_FLAGS_SET = 130, // x0 fd, x1 flags -> 0
     SYS_HANDLE_DUP_TO = 131,    // x0 source, x1 target or floor, x2 flags -> new index
@@ -2995,6 +3012,9 @@ _Static_assert(SYS_OFFER_FILES_MAX == 256u && SYS_OFFER_HYPHA == 1u &&
 _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
 // SYS_HANDLE_DUP_TO only: x1 is a floor, not a target (B-3b, vote 7).
 #define SYS_HANDLE_DUP_LOWEST    2u
+// SYS_HANDLE_DUP_TO only, without DUP_LOWEST: the source is moved, not copied
+// (operator vote 219).
+#define SYS_HANDLE_MOVE          4u
 // SYS_HANDLE_FLAGS_GET's open-file status, beside bit0 and never accepted by
 // SYS_HANDLE_FLAGS_SET. The open mode is the Spoor's OREAD/OWRITE/ORDWR/OEXEC
 // (0-3; 0-2 are byte-equal to Linux O_RDONLY/O_WRONLY/O_RDWR); NONBLOCK is what
@@ -3004,12 +3024,12 @@ _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
 #define SYS_HANDLE_STATUS_OMODE_MASK  (3u << SYS_HANDLE_STATUS_OMODE_SHIFT)
 #define SYS_HANDLE_STATUS_NONBLOCK    (1u << 10)
 #define SYS_HANDLE_STATUS_APPEND      (1u << 11)
-_Static_assert(SYS_HANDLE_DUP_LOWEST == 2u &&
+_Static_assert(SYS_HANDLE_DUP_LOWEST == 2u && SYS_HANDLE_MOVE == 4u &&
                SYS_HANDLE_STATUS_OMODE_MASK == 0x300u &&
                SYS_HANDLE_STATUS_NONBLOCK == 0x400u &&
                SYS_HANDLE_STATUS_APPEND == 0x800u,
                "handle flag ABI: mirrored by libt, libthyla-rs and Pouch");
-_Static_assert(((SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST) &
+_Static_assert(((SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST | SYS_HANDLE_MOVE) &
                 (SYS_HANDLE_STATUS_OMODE_MASK | SYS_HANDLE_STATUS_NONBLOCK |
                  SYS_HANDLE_STATUS_APPEND)) == 0,
                "the status bits never overlap a flag DUP_TO or SET accepts");
@@ -3307,6 +3327,18 @@ _Static_assert(__builtin_offsetof(struct t_pci_info, shm)         == 208, "t_pci
 // instead of looking up a handle. (u64)-1 chosen because hidx_t fds are
 // non-negative; the cast is unambiguous.
 #define SYS_WALK_OPEN_FROM_ROOT  ((u64)(-1))
+
+// The directory argument of SYS_UNLINK, SYS_RENAME (either side) and SYS_WALK_CREATE
+// that says: the name beside it is a WHOLE PATH, 1 .. SYS_OPEN_PATH_MAX bytes,
+// absolute or relative to the caller's current directory. The kernel finds the
+// directory itself, so the call needs no free handle (IDENTITY-DESIGN 9.3.1, vote
+// 216, with the answers for a last component that is the root, "." or "..", or ends
+// in '/'). SYS_WALK_CREATE is then mkdir: `omode` 0, `perm` with DMDIR, and it
+// answers 0 instead of a handle.
+#define SYS_NAME_IS_PATH         ((u64)(-2))
+_Static_assert(SYS_NAME_IS_PATH != SYS_WALK_OPEN_FROM_ROOT &&
+               SYS_NAME_IS_PATH > 0xFFFFFFFFull,
+               "SYS_NAME_IS_PATH is neither the root sentinel nor any handle number");
 
 // SYS_SPAWN_WITH_PERMS perm_flags bits — must mirror the libt / libthyla-rs
 // constants. New bits add atomically without an ABI break (a Proc spawned
@@ -4024,9 +4056,8 @@ _Static_assert(__builtin_offsetof(struct t_kernel_regs, tpidr_el0) == 104, "t_ke
 // declares (DMSRVREMOTE), as with the cape.
 #define SYS_ATTACH_9P_REMOTE  0x4u
 
-// Maximum bytes transferred per SYS_READ / SYS_WRITE / SYS_PREAD /
-// SYS_PWRITE call. Userspace still loops for larger transfers (short
-// reads/writes are normal -- the POSIX contract is unchanged).
+// Maximum bytes one step of SYS_READ / SYS_WRITE / SYS_PREAD / SYS_PWRITE
+// stages. A longer call goes on in further steps (spoor_rw_user).
 //
 // CF-3 A lifted this from 4096 to 128 KiB: the 4 KiB stack scratch was
 // the binding constraint on every bulk read RPC -- 67% of a go build's
@@ -4657,6 +4688,8 @@ struct srv_route;
 bool apply_spawn_perms(struct Proc *p, u32 perm_flags);
 u64 burrow_lazy_len_from_args(u64 x0, u64 x1, u64 flags, u64 fd_raw);
 s64 exec_claim_or_drop_for_test(struct Proc *p, struct AddrSpace *nas, struct Spoor *exe);
+// Set, it stands for an execve's load: called with the turn held, its answer the loader's.
+extern int (*volatile g_exec_build_for_test)(struct Proc *p);
 s64 hostmem_refcount_query(struct Proc *p, u64 va, u64 len);
 int hostmem_resolve_subrange(const struct KObj_PCI *k, u64 shmid, u64 offset,
                              u64 length, u64 *base_pa_out);
@@ -4664,6 +4697,10 @@ struct Burrow *mmap_eager_copy_for_test(struct AddrSpace *as, bool exempt,
                                         struct Spoor *sp, u64 offset, u64 length);
 int spawn_perm_grant_check(struct Proc *p, u32 perm_flags);
 int spoor_devclass(struct Spoor *c);
+s64 sys_unlink_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen, u32 flags);
+s64 sys_rename_kpath_for_proc(struct Proc *p, const char *old, u64 old_len,
+                              const char *new, u64 new_len);
+s64 sys_mkdir_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen, u64 perm_raw);
 s64 spoor_rename_in_dirs(struct Proc *p, struct Spoor *od, struct Spoor *nd,
                          const char *old_name, const char *new_name);
 s64 spoor_readdir_run(struct Spoor *c, u8 *scratch, long want,
@@ -4747,6 +4784,8 @@ s64 sys_pty_register_for_proc(struct Proc *p, u64 op, u64 a1, u64 a2, u64 a3);
 s64 sys_pwrite_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len,
                         s64 off);
 s64 sys_read_for_proc(struct Proc *p, hidx_t h, u8 *kbuf, u64 len);
+s64 sys_read_staged(struct Proc *p, hidx_t h, u64 buf_va, u64 len, bool positioned,
+                    s64 off);
 s64 sys_rfork_handler(struct exception_context *ctx);
 s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id);
 int sys_set_dumpable_for_proc(struct Proc *p, u32 dumpable);
@@ -4828,6 +4867,8 @@ s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
 s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va);
 s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw);
 s64 sys_write_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len);
+s64 sys_write_staged(struct Proc *p, hidx_t h, u64 buf_va, u64 len, bool positioned,
+                     s64 off);
 s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
                        u32 uid, u32 gid, u64 size,
                        const struct t_timespec *times);
@@ -4841,6 +4882,8 @@ u64 viv_dirent64_encode_run(const u8 *src, u64 src_len,
 s64 viv_dup3_for_test(struct Proc *p, u64 oldfd, u64 newfd, u64 flags);
 s64 viv_dup_for_test(struct Proc *p, u64 fd);
 s64 viv_fcntl_for_test(struct Proc *p, u64 fd, u64 cmd, u64 arg);
+struct pollfd;
+s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s32 timeout_ms);
 bool file_is_slow_for_test(struct Proc *p, u64 fd);
 struct Thread;
 void native_note_class_for_test(struct Thread *t, struct Proc *p,

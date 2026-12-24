@@ -40,11 +40,12 @@
 //
 // HOOK LIFETIME — STACK-ALLOCATED FOR ONE poll CALL
 //
-//   The hook is stack-allocated in `sys_poll_for_proc` — one slot per
-//   pollfd, `nfds ≤ POLL_MAX_NFDS = 64`. The hook MUST be
-//   unregistered before the poll returns; a leftover hook is a
-//   dangling stack pointer the next readiness event will walk.
-//   specs/poll.tla `NoStaleHook` is the invariant.
+//   One hook per pollfd, `nfds ≤ POLL_MAX_NFDS`: on the frame of
+//   `sys_poll_for_proc` up to POLL_FEW_NFDS of them, in pages of the
+//   call's own above that. The hook MUST be unregistered before the
+//   poll returns; a leftover hook is a dangling pointer the next
+//   readiness event will walk. specs/poll.tla `NoStaleHook` is the
+//   invariant.
 //
 // PER-OBJECT LIST OWNS ITS OWN LOCK
 //
@@ -247,13 +248,17 @@ _Static_assert(__builtin_offsetof(struct pollfd, revents) == 6,
 #define POLL_REQUESTABLE     (POLLIN | POLLOUT)
 #define POLL_OUTPUT_ONLY     (POLLERR | POLLHUP | POLLNVAL)
 
-// Max fds polled in ONE poll() call. DECOUPLED from how many handles a Proc
-// may hold: sys_poll_for_proc stack-allocates `waiters[]` + `held[]` of this
-// size, so it must stay small enough that the frame fits the kernel stack -- a
-// thousand of them would be ~56 KiB against a 32-KiB kstack. A poll with more
-// fds returns -1; lifting it past a stack-frame's worth needs a heap-backed
-// waiter array.
-#define POLL_MAX_NFDS        64
+// Entries of ONE poll() call: as many as a Linux Proc can have descriptors, which is
+// Linux's bound too, its RLIMIT_NOFILE. A native Proc may hold more and asks about
+// them in several calls (poll.c pins it between the two limits). It is on the array's
+// length, so an entry named twice counts twice.
+#define POLL_MAX_NFDS        1024
+
+// As many are polled out of the call's own frame: what it keeps for an entry is
+// ~88 bytes, so 64 of them are 5.5 KiB of the 16 KiB of a kernel stack and 1024
+// would be 88. A longer call takes the rest in pages of the user pool, counted on
+// its Proc (proc_call_alloc), and may so answer -T_E_NOMEM.
+#define POLL_FEW_NFDS        64
 
 // =============================================================================
 // kernel-internal poll_waiter hook + per-object hook list.
@@ -520,6 +525,7 @@ struct poll_snap {
 // in, then back). Returns:
 //   ≥ 0 — number of pollfds with revents != 0
 //   -1  — error (nfds out of range; p NULL).
+//   -T_E_NOMEM — no memory for a call of more than POLL_FEW_NFDS entries.
 //
 // `timeout_ms`:
 //   < 0 — block indefinitely (no deadline).
@@ -527,9 +533,8 @@ struct poll_snap {
 //         readiness probe). No tsleep.
 //   > 0 — block for at most `timeout_ms` milliseconds.
 //
-// `nfds` MUST be 1..POLL_MAX_NFDS = 64 — the bound is on the ARRAY LENGTH, not
-// on the fd VALUES in it, which may be any handle the Proc holds. The `struct
-// poll_waiter waiters[64]` array lives on this routine's kernel stack. specs/
+// `nfds` MUST be 1..POLL_MAX_NFDS — the bound is on the ARRAY LENGTH, not on the
+// fd VALUES in it, which may be any handle the Proc holds. specs/
 // poll.tla `Register` ↔ the first scan; `TSleepCommit` ↔ the flag-
 // check + tsleep; `Rearm` / `LoopCheck` / `Resample` ↔ each loop pass;
 // `MakeReady` ↔ a producer's `poll_waiter_list_wake`; `Point` ↔ the

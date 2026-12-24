@@ -65,6 +65,9 @@ USR_DIR="$REPO_ROOT/usr"
 HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
 [[ -n "$HOST_TRIPLE" ]] || { echo "test-rust: could not read the host triple from rustc -vV" >&2; exit 2; }
 
+# cargo resolves the whole workspace for any one crate of it.
+python3 "$REPO_ROOT/tools/patch-crates.py"
+
 # Extra `--features` passes, for a crate whose tests sit on both sides of a
 # feature: `cornucopia` tests its `scale` bakes only WITH the feature and their
 # absence only WITHOUT it, so any single pass strands one of the pair. Each entry
@@ -89,8 +92,11 @@ FEATURE_PASSES=(
 # run in its own harness, every target, as `cargo test` in its directory runs
 # them. macrunner/app is the Mac app (AppKit, Metal): only a Mac builds it. Until
 # 2026-11-14 nothing here ran it, and one of its tests stood red for a day unseen.
+# tools/host-tests/netd is netd's own server over stand-ins for its system calls;
+# an empty host is every host.
 OUTSIDE=(
     "macrunner/app:apple-darwin"
+    "tools/host-tests/netd:"
 )
 
 # libthyla-rs itself has no pass WITHOUT the stubs (its `_start` is guest

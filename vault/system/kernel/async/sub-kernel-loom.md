@@ -372,6 +372,14 @@ The registered buffer's kernel address is taken from the backing region's
 direct-map base rather than the user virtual address, so the pin survives the
 caller unmapping its own view.
 
+**A READ's or a WRITE's offset passes the gates of the synchronous calls.** One that
+runs past `INT64_MAX` is EINVAL. An offset mark (`P9_DATA_ASK` and above, NET-DESIGN
+3.5) on a file whose qid has no `QTPOLL` is ENOTSOCK, before anything is sent: to such
+a file it is a position, and the write would extend it by 2^58 bytes (B-3k audit
+K-F3). On a conversation it goes out as it is. A marked op whose buffer is the flow's
+ring takes the byte path, since a Tweftio's offset is the ring's and cannot say what
+the mark asks. `9p_client.loom_marked_offset`.
+
 **`SETATTR` is where the submit-time snapshot meets its limit, and the async
 path fail-closes rather than guess.** A `SETATTR` operation's authority is not
 uniform. The SIZE axis — a truncate — is authorized by `RIGHT_WRITE` on the fd,
@@ -487,6 +495,16 @@ claim, until the op's CQE posts, the op is in flight, or it parks HELD.
 on every path.
 
 The wait side counts `admitting` too. A blocking `ENTER` no longer gives up while a sibling is mid-submit; with nothing in flight it sleeps rather than pumps, and only while that is still the state. Every release of a reservation wakes the CQ waiters, so an op that went in flight meanwhile finds a thread to pump it. `loom.wait_counts_admitting` holds it. A `DRAIN` counts `admitting` too: an op a sibling consumed and has not disposed of is a prior op the drain must wait for, and `loom.drain_waits_for_admitting` holds that.
+
+### A refusal for room behind an unsent close is no answer yet
+
+`loom_op_send` is the one way an op reaches the client, first sent or re-armed. It notes
+whether a close handed to the session's closer is still to be sent (`closes_owed`). A server's
+ENOSPC for such an op completes as `-EAGAIN`, since that close may give the room back
+(FID-LIFECYCLE-DESIGN section 9, vote 214). A sync op waits for the close and is sent again; a
+ring's op has no thread that may wait, so its submitter sends it again, as it does for an op the
+session had no room to take. In a LINK chain it fails the chain, as that refusal does.
+`p9_closer.refused_ring_op_may_be_sent_again` holds it.
 
 ### What the completion callback may not do
 
