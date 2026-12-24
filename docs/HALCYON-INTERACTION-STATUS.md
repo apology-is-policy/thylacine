@@ -20,6 +20,27 @@ see ASYNC-SERVICE-BUFFERS.md and AS-R7/AS-R8 in the async status. No async priva
 scopes, new memory accounts or clipboard client activation are claimed implemented.
 The existing storage repair and its verified matrix remain separate evidence.
 
+## Text selection in a transcript, HI-3 (December 24, built, not yet proven in a guest)
+
+Design: [HALCYON-INTERACTION-TRANSCRIPT](HALCYON-INTERACTION-TRANSCRIPT.md), on
+`corona/transcript-text`, off main 46bbaa84f. A tile's text can be read with a character caret,
+selected with keys or the mouse, searched, copied to the clipboard and pasted at a prompt, and a
+full-screen program's screen can be read with Ctrl+Shift+Escape. Both audit rounds are closed.
+Section 10 holds three questions for the operator.
+
+First guest run, at 118e8ec08, one image for each scenario, no kernel fault in any:
+
+| Scenario | Result |
+| --- | --- |
+| `ls-gfx-session` | 12 checks passed |
+| `ls-halcyon-manual` | 33 passed |
+| `ls-halcyon-lantern` | 11 passed |
+| `ls-halcyon` (console) | 42 passed, then red on a fault of the scenario (S29-460), fixed in bc66e034b |
+| `ls-halcyon-transcript` | red at the login on a fault of the scenario (S29-461), fixed in 0f3b4be17: **none of its own checks has run** |
+
+The first four say that nothing around the feature broke. The fifth is the feature's own proof, and
+is owed, with the console's again. The clipboard stays nondefault either way.
+
 ## Hidden terminal storage (October 4, matrix verified)
 
 HI1-R30: the original full-width mapping-pressure workload now passes with the
