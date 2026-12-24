@@ -2353,21 +2353,12 @@ fn lay_exit_badge(lb: &mut LineBuilder, code: i64, sheet: &Sheet, gs: &mut Glyph
     lb.break_line(gs);
 }
 
-/// Lay the OPEN block's un-frozen tail line (the prompt under the
-/// cursor). Cells reference the open block's style table, so both come
-/// in; the temp block is layout furniture (never cached, id-less).
-pub fn layout_pending(
-    cells: &[TCell],
-    styles: &[Style],
-    width: i32,
-    sheet: &Sheet,
-    gs: &mut GlyphSource,
-) -> LaidBlock {
-    gs.set_kerning(sheet.kerning);
-    // The pending line IS the prompt under the cursor (the console flow), so
-    // it takes the prompt class -- never the raw mono of an un-annotated
-    // foreign block.
-    let b = Block {
+/// The OPEN block's un-frozen tail line (the prompt under the cursor) as a
+/// block of its own. Cells reference the open block's style table, so both
+/// come in. It is the prompt under the cursor (the console flow), so it takes
+/// the prompt class -- never the raw mono of an un-annotated foreign block.
+pub fn pending_block(cells: &[TCell], styles: &[Style]) -> Block {
+    Block {
         id: u64::MAX,
         kind: BlockKind::Prompt,
         continuation: false,
@@ -2380,8 +2371,7 @@ pub fn layout_pending(
         objs: Vec::new(),
         cost: 0,
         annotated_own: styles.iter().any(|s| s.annotated()),
-    };
-    layout_block(&b, width, sheet, gs)
+    }
 }
 
 /// The cursor's pixel position on a laid single-item block: the x of
@@ -2450,24 +2440,6 @@ pub fn caret_in_block(
         end = Some((x, line.y, box_h(line.h)));
     }
     end.unwrap_or((0, 0, sheet.ipx(FALLBACK_LINE_H)))
-}
-
-/// The visual span (block-relative y, height) of one source row -- a Line
-/// item, one row of a table, one line of a pre -- across its (possibly
-/// wrapped) laid lines. `row == usize::MAX` names the whole item (a Line's
-/// only row; every line of a pre). None when the row laid nothing.
-pub fn laid_line_for(laid: &LaidBlock, item: usize, row: usize) -> Option<(i32, i32)> {
-    let mut y0: Option<i32> = None;
-    let mut y1 = 0;
-    for l in laid.lines.iter() {
-        if l.src_item == item && (row == usize::MAX || l.src_row == row) {
-            if y0.is_none() {
-                y0 = Some(l.y);
-            }
-            y1 = l.y + l.h;
-        }
-    }
-    y0.map(|y| (y, y1 - y))
 }
 
 /// Emit a laid block into the cartoon at (0, y0): background rects first,

@@ -199,20 +199,33 @@ it, and clicking the mark at the left end of the rail lists the workspaces.
 ### Scroll back through a tile
 
 Output that has scrolled off the top of a tile is kept in the tile's history,
-which is reached through Normal mode. Press Escape to enter Normal mode; a
-marker appears on the row of the shell's prompt, and the keyboard now moves
-the marker instead of typing into the shell. `k` or the up arrow moves up a
-line, `u` or Page Up moves up half the tile's height, and `g` or Home moves to
-the oldest line; `j`, `d`, `G` and their counterparts move down. The view
-follows the marker. `i` returns to the prompt and to typing.
+which is reached through Normal mode. Press Escape to enter Normal mode: the
+view stops where it is, and a block appears over the character at the shell's
+cursor. The keyboard now moves that block instead of typing into the shell. The
+program goes on running, and what it prints is shown when you return. `i`
+returns to the prompt and to typing.
 
-`v` starts a selection at the marker, which then extends the selection as it
+`h`, `j`, `k`, `l` or the arrow keys move by a character or a line, and `w`, `b`
+and `e` move by a word. Page Up and Ctrl-U move up half the tile's height, and
+`gg` goes to the oldest line; Page Down, Ctrl-D and `G` go the other way. A
+number typed first repeats a movement: `12k` moves up twelve lines. The view
+follows the block.
+
+`v` starts a selection at the block, which then extends the selection as it
 moves; `v` again, or Escape, ends it. A selection cannot be copied in a
-session tile: `y` only ends it, and `p` returns to typing without pasting.
+session tile yet: `y` only ends it, and `p` returns to typing without pasting.
+The text cannot be edited, and a key that edits in Nora shows `READ ONLY` in the
+status bar.
 
-Escape enters Normal mode only while the tile shows its ordinary screen. A
-full-screen program receives Escape itself, and a tile that switches to such a
-program leaves Normal mode. The mouse wheel does not scroll a tile's history.
+A tile keeps a limited amount of history, and the oldest goes first. When output
+that arrives in the meantime pushes out the line you are on, the block moves to
+the oldest line left and the status bar shows `HISTORY EXPIRED`.
+
+Escape enters Normal mode only while the tile shows its ordinary screen; a
+full-screen program receives Escape itself. If a program takes over the screen
+while you are in Normal mode, you see it when you return. The text of a tile
+whose program has ended can be read in the same way. The mouse wheel does not
+scroll a tile's history.
 
 ### Read the mode indicator
 
@@ -242,9 +255,9 @@ Ctrl-Y still brings back the last text you cut in that shell.
 ### Open a menu on an object
 
 Programs that write Beacon mark some of what they print as objects: a file
-name printed by `ls` is a path object, for example. In Normal mode, `w` and `b`
-move the marker to the next and the previous object, and Enter opens a menu of
-commands for the selected object; a left click on an object opens the same
+name printed by `ls` is a path object, for example. In Normal mode, `]o` and `[o`
+go to the next and the previous object, which is underlined, and Enter opens a
+menu of commands for it; a left click on an object opens the same
 menu. Choosing a command types it into the tile's shell, in place of anything
 partly typed there, and runs it on exactly the object the menu names.
 
@@ -354,14 +367,20 @@ To arrange tiles at every login, put the commands in `~/lib/halcyon.rc`.
 | Key | Action |
 |---|---|
 | Escape (while typing) | Enter Normal mode |
-| `k` or Up, `j` or Down | Move up or down a line |
-| `u`, Page Up, Ctrl-U | Move up half the tile's height |
-| `d`, Page Down, Ctrl-D | Move down half the tile's height |
-| `g` or Home, `G` or End | Move to the oldest or the newest line |
+| `h` or Left, `l` or Right | Move back or forward a character |
+| `k` or Up, `j` or Down | Move up or down a line as displayed |
+| `w`, `b` | Move to the next or the previous word |
+| `W` | Move to the next word, counting only blanks as breaks |
+| `e` | Move to the end of the word |
+| `0` or Home, `$` or End | Move to the start or the end of the line |
+| Page Up or Ctrl-U, Page Down or Ctrl-D | Move up or down half the tile's height |
+| `gg`, `G` | Move to the oldest or the newest line |
+| A number and `G` | Move to that line, counting from the oldest |
+| A number and a movement | Repeat the movement |
 | `v` | Start or end a selection |
 | Escape (in Normal mode) | End the selection |
-| `w`, `b` | Select the next or the previous object |
-| Enter | Open the menu for the selected object |
+| `]o`, `[o` | Go to the next or the previous object |
+| Enter | Open the menu for the object, or for the first on the line |
 | `i` | Return to the prompt |
 
 ### Files

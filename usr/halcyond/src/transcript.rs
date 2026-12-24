@@ -211,7 +211,7 @@ pub struct TableModel {
 }
 
 /// The plain realization's cell offsets for a byte-fed table row (cells
-/// joined by two spaces -- `select::row_text`'s currency).
+/// joined by two spaces).
 fn plain_starts(row: &[Vec<TCell>]) -> Vec<usize> {
     let mut out = Vec::with_capacity(row.len());
     let mut off = 0usize;
@@ -330,7 +330,7 @@ impl Block {
         items + core::mem::size_of_val(&self.styles[..]) + retained_cost(self)
     }
 
-    /// The rows this block contributes to the flat selection list.
+    /// The rows of text this block has (`Item::flat_rows`).
     pub fn flat_rows(&self) -> usize {
         self.items.iter().map(Item::flat_rows).sum()
     }
@@ -917,46 +917,14 @@ pub struct Transcript {
     /// selected; charged to the budget and evicted before any frozen block
     /// (every one is older than all of them).
     husks: VecDeque<Husk>,
-    /// The flat selection rows dropped from the FRONT so far (every budget
-    /// eviction and every forget). Monotonic: a selection rebases by the
-    /// difference since it last looked (`select::Sel::rebase`).
+    /// The rows and the frozen blocks the budget has dropped from the front so
+    /// far. Monotonic: an inspection takes the difference since it began
+    /// (`inspect`). A forget is not counted: it ends the inspection.
     rows_dropped: u64,
-    /// The frozen blocks dropped from the front so far (monotonic).
     blocks_dropped: u64,
-    /// The rows `push_scrolled_rows` has taken off a tile's grid so far
-    /// (monotonic). Each moved every live-grid row up one, whatever the
-    /// transcript made of it: a soft-wrapped half is held, a pre line joins
-    /// its fence, so the transcript's rows are no count of them.
-    rows_scrolled: u64,
-    /// Rows a resize's reflow dropped off the grid that no ScrollOff has
-    /// carried here yet: they left the grid at the resize, so
-    /// `rows_scrolled()` counts them from then, and each row that arrives
-    /// takes one back rather than leaving twice -- until the producer's
-    /// repaint of the whole grid settles what never comes (`settle_grid_shed`).
-    rows_shed: u64,
-    /// The rows that had left a tile's grid as it last showed it: what a
-    /// selection counts. A row that scrolls here is still on the grid until
-    /// the producer's repaint shows it gone (`note_grid_moved`); a resize's
-    /// reflow takes its rows off at once.
-    rows_left: u64,
-    /// Odd while the rows arriving may be cut at a width the grid does not
-    /// show: from a width change of a tile's grid, or a reply to a resize at
-    /// another width, until the producer's repaint at the grid's dims. Rows
-    /// cut at another width are no count of how far the grid's rows moved.
-    rewraps: u64,
-    /// The producer's repaints of a tile's grid so far, one per CellDiff: a
-    /// run a re-cut holds in place goes once the grid is repainted under it.
-    repaints: u64,
-    /// One entry per logical line a scroll-off finalized, oldest first, the
-    /// last `SCROLL_LINES_MAX`: where a selection on a grid row that left the
-    /// grid finds the history row its text joined (`scrolled_row`).
-    scroll_lines: VecDeque<ScrollLine>,
-    /// Where the oldest remembered line's rows start, in `rows_scrolled`'s
-    /// numbering.
-    scroll_base: u64,
-    /// Where the newest finalized line's rows end: every scrolled row past it
-    /// is still held in `scroll_pending`.
-    scroll_end: u64,
+    /// What an inspection of this transcript holds beside it, counted
+    /// against the same budget (`set_held`).
+    held: usize,
     stored_cost: usize,
     max_blocks: usize,
     max_cost: usize,
@@ -1013,35 +981,6 @@ const HUSK_OVERHEAD: usize = core::mem::size_of::<Block>();
 /// zero, so a stream of bare `obj` frames cannot grow a table the budget does
 /// not see.
 const OBJ_OVERHEAD: usize = core::mem::size_of::<Obj>();
-/// How many lines a scroll-off finalized the transcript remembers. A
-/// selection that looks less often than this falls back to counting every
-/// scrolled row as one history row.
-const SCROLL_LINES_MAX: usize = 1024;
-
-/// One logical line a scroll-off finalized: where its rows end in
-/// `rows_scrolled`'s numbering, and the flat rows it added -- 0 when it joined
-/// the last row (a pre line into its fence).
-#[derive(Clone, Copy)]
-struct ScrollLine {
-    end: u64,
-    added: u32,
-}
-
-/// Where the text of a row a scroll-off took lies now (`scrolled_row`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ScrolledRow {
-    /// This history row.
-    History(usize),
-    /// Still held, half of a line the grid's first row goes on with.
-    Held,
-    /// Not here yet: counted as gone before it arrived.
-    Ahead,
-    /// Dropped: the budget or a forget took its row.
-    Gone,
-    /// Older than the lines remembered.
-    Unknown,
-}
-
 impl Transcript {
     pub fn new(pal: Palette) -> Transcript {
         Transcript::with_caps(
@@ -1104,14 +1043,7 @@ impl Transcript {
             husks: VecDeque::new(),
             rows_dropped: 0,
             blocks_dropped: 0,
-            rows_scrolled: 0,
-            rows_shed: 0,
-            rows_left: 0,
-            rewraps: 0,
-            repaints: 0,
-            scroll_lines: VecDeque::new(),
-            scroll_base: 0,
-            scroll_end: 0,
+            held: 0,
             stored_cost: 0,
             max_blocks,
             max_cost,
@@ -1213,7 +1145,7 @@ impl Transcript {
     /// non-Line item, so the block's `class()` is Doc (the PROSE margins the
     /// Role::Image arm wants) with no styles table needed.
     /// Returns whether it placed one: the image freezes in FRONT of the open
-    /// block's rows, and a selection there must move with them.
+    /// block's rows.
     pub fn inject_image(&mut self, w: u32, h: u32, argb: Vec<u32>) -> bool {
         if w == 0 || h == 0 || argb.len() != (w as usize).saturating_mul(h as usize) {
             return false;
@@ -1845,14 +1777,18 @@ impl Transcript {
         self.hdr = 0;
     }
 
+    /// Whether what is stored, and held beside it, is over the byte budget.
+    fn over_budget(&self) -> bool {
+        self.stored_cost.saturating_add(self.held) > self.max_cost
+    }
+
     fn enforce_budget(&mut self) {
         while self.frozen.len() > self.max_blocks
-            || (self.stored_cost > self.max_cost
-                && (self.frozen.len() > 1 || !self.husks.is_empty()))
+            || (self.over_budget() && (self.frozen.len() > 1 || !self.husks.is_empty()))
         {
             // Over on bytes, the husks go first: each is older than every
             // frozen block, and none holds anything a view shows.
-            if self.stored_cost > self.max_cost {
+            if self.over_budget() {
                 if let Some(h) = self.husks.pop_front() {
                     self.stored_cost = self.stored_cost.saturating_sub(h.block.cost);
                     continue;
@@ -1868,6 +1804,13 @@ impl Transcript {
         }
     }
 
+    /// Count `bytes` held beside the transcript, by an inspection of it,
+    /// against its budget from now on; 0 when that ends.
+    pub fn set_held(&mut self, bytes: usize) {
+        self.held = bytes;
+        self.enforce_budget();
+    }
+
     /// TC-1b (HALCYON 14.13): forget the history -- every frozen block, the
     /// open block's items, the half-rejoined scrolled-off line, and the lines
     /// a byte-fed zone's open pre has gathered and the rows its open table
@@ -1881,7 +1824,6 @@ impl Transcript {
     /// obj 0 for the block's
     /// class alone -- survives as a husk.
     pub fn forget(&mut self, named: &BTreeSet<(u64, u16)>) {
-        let mut rows = self.open.flat_rows();
         for h in core::mem::take(&mut self.husks) {
             if named
                 .range((h.block.id, 0)..=(h.block.id, u16::MAX))
@@ -1892,7 +1834,6 @@ impl Transcript {
             }
         }
         for b in core::mem::take(&mut self.frozen) {
-            rows += b.flat_rows();
             if named.range((b.id, 0)..=(b.id, u16::MAX)).next().is_some() {
                 self.husks.push_back(Husk::of(b, named));
             }
@@ -1904,10 +1845,7 @@ impl Transcript {
         self.open.annotated_own = self.open.annotated();
         self.open.items.clear();
         // The held half ends here: no later row joins a line it began.
-        if !self.scroll_pending.is_empty() {
-            self.scroll_pending.clear();
-            self.note_scroll_line(0);
-        }
+        self.scroll_pending.clear();
         // A byte-fed zone gathers an open pre's lines and an open table's
         // finished rows itself: they are history. The row still being written
         // stays, as the pending line does -- and with it the column a tile's
@@ -1959,101 +1897,19 @@ impl Transcript {
         // The bar's `exit N` names a command the history held.
         self.last_exit_code = None;
         self.stored_cost = self.open.cost + self.husks.iter().map(|h| h.block.cost).sum::<usize>();
-        self.rows_dropped += rows as u64;
         // A husk can cost more than the block it was.
         self.enforce_budget();
         self.seq = self.seq.wrapping_add(1);
     }
 
-    /// The flat selection rows dropped from the front so far (monotonic).
+    /// The rows the budget has dropped from the front so far.
     pub fn rows_dropped(&self) -> u64 {
         self.rows_dropped
     }
 
-    /// The frozen blocks the budget dropped from the front so far (monotonic;
-    /// a forget is not counted: it ends whatever was looking at them).
+    /// The frozen blocks it has dropped, whose rows those were.
     pub fn blocks_dropped(&self) -> u64 {
         self.blocks_dropped
-    }
-
-    /// The rows that have left a tile's grid so far: scrolled into this
-    /// transcript, or dropped by a resize and still on their way. It goes
-    /// down only when a resize's repaint settles rows the producer kept.
-    pub fn rows_scrolled(&self) -> u64 {
-        self.rows_scrolled.saturating_add(self.rows_shed)
-    }
-
-    /// The rows that had left a tile's grid as it last showed it -- the
-    /// count a selection follows (`select::Stamp`). It moves when the grid
-    /// does: at a resize's reflow, and at each repaint of the producer's.
-    pub fn rows_left(&self) -> u64 {
-        self.rows_left
-    }
-
-    /// A resize's reflow dropped `n` rows off the top of the grid
-    /// (`Grid::resize`). The grid's top rows that scrolled here before the
-    /// repaint that shows them gone are here already; the producer's
-    /// ScrollOff delivers the rest later.
-    pub fn note_grid_shed(&mut self, n: usize) {
-        if n > 0 {
-            let here = self.rows_scrolled().saturating_sub(self.rows_left);
-            self.rows_shed = self.rows_shed.saturating_add((n as u64).saturating_sub(here));
-            self.rows_left = self.rows_left.saturating_add(n as u64);
-            self.seq = self.seq.wrapping_add(1);
-        }
-    }
-
-    /// The producer's repaint is on the grid: the rows that left its grid
-    /// before it are gone from what the grid shows (one cut before a resize
-    /// can show rows the reflow dropped; they stay counted). While a re-cut
-    /// is unsettled every repaint is a change, count or none: it paints over
-    /// rows the re-cut holds in place.
-    pub fn note_grid_moved(&mut self) {
-        self.repaints = self.repaints.wrapping_add(1);
-        let left = self.rows_scrolled();
-        if left != self.rows_left || self.rewraps % 2 == 1 {
-            self.rows_left = left;
-            self.seq = self.seq.wrapping_add(1);
-        }
-    }
-
-    /// The producer has repainted the whole grid at its present dims, which
-    /// it does after applying a resize and its ScrollOff: a dropped row
-    /// nothing carried here is on the grid again, and the grid is the
-    /// producer's cut again. The producer sheds fewer than the mirror when
-    /// it applies only the last of several resizes, or when the mirror was
-    /// behind it.
-    pub fn settle_grid_shed(&mut self) {
-        if self.rows_shed > 0 {
-            self.rows_shed = 0;
-            self.seq = self.seq.wrapping_add(1);
-        }
-        if self.rewraps % 2 == 1 {
-            self.rewraps += 1;
-            self.seq = self.seq.wrapping_add(1);
-        }
-    }
-
-    /// The grid's width changed, or a reply to a resize arrived at another
-    /// width: the producer re-cuts its main screen at every width it
-    /// applies, beneath the alt screen too, so until its repaint at the
-    /// grid's dims settles it, rows arrive cut at widths the grid does not
-    /// show.
-    pub fn note_grid_recut(&mut self) {
-        if self.rewraps % 2 == 0 {
-            self.rewraps += 1;
-            self.seq = self.seq.wrapping_add(1);
-        }
-    }
-
-    /// Odd while a re-cut is unsettled (`rewraps`).
-    pub fn rewraps(&self) -> u64 {
-        self.rewraps
-    }
-
-    /// The producer's repaints of the grid so far.
-    pub fn repaints(&self) -> u64 {
-        self.repaints
     }
 
     /// The per-block caps: an endless un-zoned stream must not grow one
@@ -2474,8 +2330,6 @@ impl Transcript {
     /// console's invariant every run/menu consumer relies on).
     pub fn push_scrolled_rows(&mut self, rows: &[Vec<vt::Cell>], wrapped: &[bool], spans: &SpanMap) {
         for (i, row) in rows.iter().enumerate() {
-            self.rows_scrolled += 1;
-            self.rows_shed = self.rows_shed.saturating_sub(1);
             // PL-3: a soft-wrapped grid row is half of a logical line the grid
             // broke at `cols` (often mid-word, s5). Accumulate the raw cells
             // until a row that did NOT wrap ends the logical line, then
@@ -2495,59 +2349,9 @@ impl Transcript {
                 self.finalize_scroll_pending(spans);
             }
         }
-        // The flat list changed -- rows arrived, and a freeze or an eviction
-        // they caused moved the blocks under it -- so a Normal-mode selection
-        // must re-read it.
         if !rows.is_empty() {
             self.seq = self.seq.wrapping_add(1);
         }
-    }
-
-    /// Record a logical line a scroll-off finalized: its rows end at the
-    /// present `rows_scrolled`, and it added `added` flat rows.
-    fn note_scroll_line(&mut self, added: usize) {
-        self.scroll_lines.push_back(ScrollLine {
-            end: self.rows_scrolled,
-            added: u32::try_from(added).unwrap_or(u32::MAX),
-        });
-        self.scroll_end = self.rows_scrolled;
-        if self.scroll_lines.len() > SCROLL_LINES_MAX {
-            if let Some(old) = self.scroll_lines.pop_front() {
-                self.scroll_base = old.end;
-            }
-        }
-    }
-
-    /// Where the text of the scrolled row numbered `a` (in `rows_scrolled`'s
-    /// numbering) lies in a flat list whose history holds `hist` rows. Every
-    /// row a tile's transcript holds came off the grid through a line
-    /// recorded here, so counting back from the end finds it: its line's row
-    /// is the last one, less what every later line added.
-    pub fn scrolled_row(&self, a: u64, hist: usize) -> ScrolledRow {
-        if a >= self.rows_scrolled {
-            return ScrolledRow::Ahead;
-        }
-        if a >= self.scroll_end {
-            return ScrolledRow::Held;
-        }
-        if a < self.scroll_base {
-            return ScrolledRow::Unknown;
-        }
-        let mut later = 0usize;
-        for (i, line) in self.scroll_lines.iter().enumerate().rev() {
-            let start = match i {
-                0 => self.scroll_base,
-                _ => self.scroll_lines[i - 1].end,
-            };
-            if a >= start {
-                return match hist.checked_sub(later.saturating_add(1)) {
-                    Some(r) => ScrolledRow::History(r),
-                    None => ScrolledRow::Gone,
-                };
-            }
-            later = later.saturating_add(line.added as usize);
-        }
-        ScrolledRow::Unknown
     }
 
     /// Intern the pending soft-wrapped logical line into the open block as one
@@ -2618,10 +2422,6 @@ impl Transcript {
         } else {
             foreign_class.unwrap_or(LineClass::Inherit)
         };
-        // The line lands at the end: a new item, or the last one grown (a pre
-        // line, a table row). What it added is the tail's growth.
-        let before = self.open.items.len();
-        let tail = self.open.items.last().map_or(0, Item::flat_rows);
         let _ = place_tagged_line(
             &mut self.open.items,
             cells,
@@ -2633,11 +2433,6 @@ impl Transcript {
             spans,
             &mut last_rule,
         );
-        let grown = self.open.items[before.saturating_sub(1)..]
-            .iter()
-            .map(Item::flat_rows)
-            .sum::<usize>();
-        self.note_scroll_line(grown - if before > 0 { tail } else { 0 });
         self.last_rule_serial = last_rule;
         self.enforce_block_cap();
     }
@@ -2687,7 +2482,7 @@ impl Transcript {
     /// into the transient block's own tables, and returns it plus, per grid row,
     /// the `(logical-line item index, starting column in that line)` so the
     /// caller maps a grid row / cursor / obj-run back to its proportional
-    /// position (the caret + the live selection, PL-4b). READ-ONLY -- a
+    /// position (the caret, and where an inspection starts). READ-ONLY -- a
     /// per-frame render, never history, so nothing here mutates the transcript
     /// (the obj-copy and style-intern build fresh transient tables, unlike
     /// `finalize_scroll_pending` which writes into the open block).
@@ -4553,40 +4348,6 @@ mod tests {
     }
 
     #[test]
-    fn a_shed_counts_only_the_rows_still_on_their_way() {
-        // Two rows arrived and the repaint that shows them gone did not: they
-        // are the grid's top rows, here already. A reflow that drops one of
-        // them sends nothing on its way; of three more it drops, the one here
-        // already is not counted either.
-        let mut t = Transcript::with_caps(daylight(), 1000, 1 << 20, 10_000);
-        t.push_scrolled_rows(&[wrow("a"), wrow("b")], &[false, false], &SpanMap::new());
-        assert_eq!((t.rows_scrolled(), t.rows_left()), (2, 0), "premise: two rows here, none shown gone");
-        t.note_grid_shed(1);
-        assert_eq!((t.rows_scrolled(), t.rows_left()), (2, 1), "a dropped row that arrived counts once");
-        t.note_grid_shed(3);
-        assert_eq!((t.rows_scrolled(), t.rows_left()), (4, 4), "two of the three are on their way");
-        t.push_scrolled_rows(&[wrow("c"), wrow("d")], &[false, false], &SpanMap::new());
-        assert_eq!(t.rows_scrolled(), 4, "and arrive once");
-        t.note_grid_moved();
-        assert_eq!(t.rows_left(), 4, "a repaint shows nothing more gone");
-    }
-
-    #[test]
-    fn a_repaint_inside_an_open_re_cut_is_a_change() {
-        // Outside a re-cut a repaint that shows no row gone changes nothing a
-        // selection reads; inside one it paints over rows the re-cut holds.
-        let mut t = Transcript::with_caps(daylight(), 1000, 1 << 20, 10_000);
-        let seq = t.seq;
-        t.note_grid_moved();
-        assert_eq!((t.seq, t.repaints()), (seq, 1), "counted, and no change");
-        t.note_grid_recut();
-        let seq = t.seq;
-        t.note_grid_moved();
-        assert_ne!(t.seq, seq, "inside a re-cut every repaint is a change");
-        assert_eq!(t.repaints(), 2);
-    }
-
-    #[test]
     fn a_pending_soft_wrapped_line_spans_push_calls() {
         // The last row of a batch may soft-wrap (its continuation is still on
         // the live grid); the fragment carries to the next call and rejoins,
@@ -5260,7 +5021,7 @@ mod tests {
     fn live_block_joins_soft_wrapped_grid_rows() {
         // PL-4b: "abc"(wrapped) + "def"(not) on a 3x2 grid -> ONE logical line
         // "abcdef"; the provenance maps grid row 1 to column 3 of line 0, the
-        // key the caret + live selection need.
+        // key the caret needs.
         let t = Transcript::with_caps(daylight(), 1000, 1 << 20, 10_000);
         let grid = wrow("abcdef");
         let (b, prov) = t.live_block(&grid, 3, 2, &[true, false], &SpanMap::new(), false);
@@ -5875,7 +5636,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_dropped_counts_the_budget_and_the_forget_by_the_selection_rule() {
+    fn rows_dropped_counts_what_the_budget_drops_and_not_a_forget() {
         let mut t = Transcript::with_caps(daylight(), 2, 1 << 20, 10_000);
         let zone = |t: &mut Transcript, lines: &str| {
             t.feed(&frames(&[
@@ -5898,11 +5659,7 @@ mod tests {
             F::Text("g\n"),
         ]));
         t.forget(&BTreeSet::new());
-        assert_eq!(
-            t.rows_dropped(),
-            3 + 1 + 2 + 1,
-            "every frozen row and the open zone's"
-        );
+        assert_eq!((t.rows_dropped(), t.blocks_dropped()), (3, 1), "a forget drops none");
     }
 
     #[test]
@@ -6085,48 +5842,6 @@ mod tests {
     }
 
     #[test]
-    fn a_scrolled_row_is_found_in_the_history_row_its_line_joined() {
-        let mut c = Tc1b::new();
-        let s = c.zone();
-        let rows = |texts: &[&str]| texts.iter().map(|t| Tc1b::cells(t, s)).collect::<Vec<_>>();
-        c.t.push_scrolled_rows(&rows(&["before"]), &[false], &c.spans);
-        // Rows 1-2 are one line wrapped over two rows, 3 a plain line, and 4
-        // half a line still held.
-        c.t.push_scrolled_rows(
-            &rows(&["long ", "line", "plain", "held "]),
-            &[true, false, false, true],
-            &c.spans,
-        );
-        let hist = c.t.open_block().flat_rows();
-        assert_eq!(hist, 3, "before, the joined line, plain");
-        assert_eq!(c.t.scrolled_row(0, hist), ScrolledRow::History(0));
-        assert_eq!(
-            c.t.scrolled_row(1, hist),
-            ScrolledRow::History(1),
-            "the first half"
-        );
-        assert_eq!(
-            c.t.scrolled_row(2, hist),
-            ScrolledRow::History(1),
-            "the second half"
-        );
-        assert_eq!(c.t.scrolled_row(3, hist), ScrolledRow::History(2));
-        assert_eq!(c.t.scrolled_row(4, hist), ScrolledRow::Held);
-        assert_eq!(c.t.scrolled_row(5, hist), ScrolledRow::Ahead, "no row this far is here");
-        c.t.forget(&BTreeSet::new());
-        assert_eq!(
-            c.t.scrolled_row(1, 0),
-            ScrolledRow::Gone,
-            "a forget takes the row"
-        );
-        assert_eq!(
-            c.t.scrolled_row(4, 0),
-            ScrolledRow::Gone,
-            "and ends the held half"
-        );
-    }
-
-    #[test]
     fn a_forget_takes_the_last_exit_label_with_its_command() {
         let mut t = Transcript::new(daylight());
         t.feed(&frames(&[
@@ -6192,10 +5907,8 @@ mod tests {
 
     #[test]
     fn a_tile_block_frozen_mid_pre_adds_no_row_and_keeps_the_pre() {
-        // The block cap freezing a tile's open block mid-pre adds no item (an
-        // empty fence was a history row no scrolled line added, so every row
-        // before it resolved one row off), and the pre goes on in the
-        // continuation: the frames after the freeze still tag it.
+        // The block cap freezing a tile's open block mid-pre adds no item, and
+        // the pre goes on in the continuation: the frames after the freeze still tag it.
         let mut c = Tc1b::new();
         c.t = Transcript::with_caps(daylight(), 1000, 1 << 20, 2);
         c.t.set_cells_mode(true);
@@ -6220,9 +5933,6 @@ mod tests {
         );
         let hist: usize = blocks.iter().map(|b| b.flat_rows()).sum();
         assert_eq!(hist, 3, "one, the fence holding pre a, the fence holding pre b");
-        assert_eq!(c.t.scrolled_row(0, hist), ScrolledRow::History(0), "one");
-        assert_eq!(c.t.scrolled_row(1, hist), ScrolledRow::History(1), "pre a");
-        assert_eq!(c.t.scrolled_row(2, hist), ScrolledRow::History(2), "pre b");
         let Some(Item::Pre(lines)) = c.t.open_block().items.last() else {
             panic!("pre b is a pre line: the pre went on past the freeze")
         };
@@ -6369,6 +6079,36 @@ mod tests {
     }
 
     #[test]
+    fn bytes_held_beside_the_transcript_count_against_its_budget() {
+        let mut c = Tc1b::new();
+        for i in 0..8 {
+            let z = c.zone();
+            c.row(&alloc::format!("row {i}"), z);
+            c.close();
+        }
+        let (blocks, stored) = (c.t.frozen_blocks().len(), c.t.stored_cost());
+        let first = c.t.frozen_blocks()[0].cost;
+        // Room for the first block's bytes, and no more.
+        c.t.set_max_cost(stored + first);
+        c.t.set_held(first);
+        assert_eq!(c.t.frozen_blocks().len(), blocks, "just fits");
+        c.t.set_held(first + 1);
+        assert_eq!(c.t.frozen_blocks().len(), blocks - 1, "the oldest block makes room");
+        assert_eq!((c.t.blocks_dropped(), c.t.stored_cost()), (1, stored - first));
+        // Until it is let go, everything that lands makes room for it too.
+        let before = c.t.frozen_blocks().len();
+        let z = c.zone();
+        c.row(&"x".repeat(200), z);
+        c.close();
+        assert!(c.t.frozen_blocks().len() <= before, "the new block cost older ones");
+        assert!(c.t.stored_cost() + first < stored + first, "held stays counted");
+        c.t.set_held(0);
+        let n = c.t.frozen_blocks().len();
+        c.row("y", z);
+        assert_eq!(c.t.frozen_blocks().len(), n, "and is not once it is gone");
+    }
+
+    #[test]
     fn a_dropped_block_takes_its_charges_out_of_the_budget() {
         // A zone-less byte-fed block holding objects and no line is dropped
         // at its freeze; what it was charged goes with it.
@@ -6388,51 +6128,6 @@ mod tests {
         t.feed(&frames(&[F::Open(Op::Zone, &[("k", "output")])]));
         assert!(t.frozen_blocks().is_empty(), "premise: the block was dropped");
         assert_eq!(t.stored_cost, live(&t));
-    }
-
-    #[test]
-    fn past_the_scroll_line_ring_a_row_falls_back_and_the_oldest_remembered_resolves() {
-        // More lines than the ring remembers within one refresh window.
-        // Each line its own zone, so the budget evicts the oldest meanwhile.
-        use crate::select::{flatten_with_grid, Sel, Stamp};
-        let mut c = Tc1b::new();
-        c.t = Transcript::with_caps(daylight(), SCROLL_LINES_MAX + 66, 1 << 20, 10_000);
-        c.t.set_cells_mode(true);
-        let flat = flatten_with_grid(&c.t, 16);
-        let mut sel = Sel::at(12, Stamp::of(&c.t, &flat));
-        let n = SCROLL_LINES_MAX + 76;
-        for i in 0..n {
-            let z = c.zone();
-            c.row(&alloc::format!("r{}", i), z);
-            c.close();
-        }
-        let hist: usize = c
-            .t
-            .frozen_blocks()
-            .iter()
-            .chain(core::iter::once(c.t.open_block()))
-            .map(|b| b.flat_rows())
-            .sum();
-        assert_eq!(hist, n - 10, "premise: the budget evicted the ten oldest lines");
-        assert_eq!(c.t.scrolled_row(75, hist), ScrolledRow::Unknown, "older than the ring");
-        assert_eq!(
-            c.t.scrolled_row(76, hist),
-            ScrolledRow::History(66),
-            "the oldest remembered, less the ten evicted"
-        );
-        assert_eq!(
-            c.t.scrolled_row(n as u64 - 1, hist),
-            ScrolledRow::History(hist - 1),
-            "the newest"
-        );
-        // A selection that last looked before all of it, brought current at
-        // the repaint that shows the rows gone: one history row per scrolled
-        // row, less what went from the front -- exact here, where no line
-        // wrapped.
-        c.t.note_grid_moved();
-        let flat = flatten_with_grid(&c.t, 16);
-        sel.rebase(&c.t, Stamp::of(&c.t, &flat), flat.len());
-        assert_eq!(sel.cursor, 2, "grid row 12 became r12, history row 2 once r0-r9 went");
     }
 
     #[test]

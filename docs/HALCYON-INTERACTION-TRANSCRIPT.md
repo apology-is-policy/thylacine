@@ -153,6 +153,9 @@ Steps a to d below depend on neither.
 Each step is its own commit with its host tests, and each new test is shown to fail
 against a planted fault.
 
+Steps a and b are built (2026-12-24); b has not run in a guest yet. A tile whose
+program has ended is inspected since b.
+
 | Step | What |
 |---|---|
 | a | `textnav`; Nora on it |

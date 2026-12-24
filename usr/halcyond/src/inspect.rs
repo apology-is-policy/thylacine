@@ -16,8 +16,13 @@ use alloc::vec::Vec;
 use textnav::Lines;
 pub use textnav::Pos;
 
+use cartoon::{Cartoon, Op};
+
 use crate::extent;
+use crate::input::{Act, Keys};
 use crate::layout::{LaidBlock, Sheet};
+use crate::menu::Placed;
+use crate::modeview::DisplayMode;
 use crate::raster::GlyphSource;
 use crate::transcript::{Block, Item, TCell, Transcript};
 
@@ -66,12 +71,18 @@ pub struct Inspection {
     frozen_rows: usize,
     open: Block,
     tail: Block,
-    /// The tile's view was pinned under a cleared screen at entry.
+    /// What a tile showed around the text at entry: a cleared screen pinned to
+    /// the top, the line that says its program has ended.
     pub pinned: bool,
+    pub ended: bool,
+    /// The count and the prefix typed so far.
+    pub keys: Keys,
     caret: Pos,
     anchor: Option<Pos>,
     /// The x a vertical motion started from, kept while they follow each other.
     goal: Option<i32>,
+    /// The budget dropped something the reader held, and nobody has said so.
+    expired: bool,
 }
 
 /// One row's text.
@@ -198,7 +209,7 @@ impl Inspection {
     /// Freeze the view of `t` followed by `tail`, the caret at column `col` of
     /// line `sub` of the tail's item `item` (its last row when there is none
     /// such).
-    pub fn new(t: &Transcript, tail: Block, (item, sub, col): (usize, usize, usize), pinned: bool) -> Inspection {
+    pub fn new(t: &Transcript, tail: Block, (item, sub, col): (usize, usize, usize)) -> Inspection {
         let frozen = t.frozen_blocks().len();
         let mut i = Inspection {
             rows: Vec::new(),
@@ -208,10 +219,13 @@ impl Inspection {
             frozen_rows: 0,
             open: t.open_block().clone(),
             tail,
-            pinned,
+            pinned: false,
+            ended: false,
+            keys: Keys::default(),
             caret: (0, 0),
             anchor: None,
             goal: None,
+            expired: false,
         };
         for (n, b) in t.frozen_blocks().iter().enumerate() {
             push_rows(&mut i.rows, n, b);
@@ -327,18 +341,46 @@ impl Inspection {
 
     /// Let go of what the budget has dropped since the last look: the caret
     /// moves to the oldest row left, and a selection with an end that went is
-    /// no selection. True when either happened.
-    pub fn settle(&mut self, t: &Transcript) -> bool {
+    /// no selection.
+    pub fn settle(&mut self, t: &Transcript) {
         let gone = self.gone(t);
-        let lost = self.caret.0 < gone || self.anchor.is_some_and(|a| a.0 < gone);
-        if lost {
+        if self.caret.0 < gone || self.anchor.is_some_and(|a| a.0 < gone) {
             self.anchor = None;
+            self.expired = true;
             if self.caret.0 < gone {
                 self.goal = None;
                 self.stand(t, (gone, 0));
             }
         }
-        lost
+    }
+
+    /// Whether `settle` let go of anything since this was last asked.
+    pub fn take_expired(&mut self) -> bool {
+        core::mem::take(&mut self.expired)
+    }
+
+    /// Do what a key asked for, as far as it is the view's to do: the rest is
+    /// the host's. `half` is half a page in displayed lines; `lay` as
+    /// `go_lines` takes it.
+    pub fn act(
+        &mut self,
+        t: &Transcript,
+        act: Act,
+        half: i32,
+        sheet: &Sheet,
+        gs: &mut GlyphSource,
+        lay: impl FnMut(&Block, &mut GlyphSource) -> LaidBlock,
+    ) {
+        self.settle(t);
+        match act {
+            Act::Move(m, n) => self.go(t, m, n),
+            Act::Row(n) => self.go_row(t, n),
+            Act::Lines(n) => self.go_lines(t, n, sheet, gs, lay),
+            Act::HalfPages(n) => self.go_lines(t, n.saturating_mul(half), sheet, gs, lay),
+            Act::Select => self.toggle_select(),
+            Act::Escape => self.deselect(),
+            Act::Nothing | Act::Yank | Act::Paste | Act::Insert | Act::Open | Act::ReadOnly => {}
+        }
     }
 
     /// Move the caret `n` times by `m`.
@@ -529,6 +571,22 @@ impl Inspection {
         Some((a, z, &obj.ty, &obj.refv))
     }
 
+    /// `object` on the screen: the part it is in, and where in that, laid by
+    /// `lay` as the view shows it.
+    pub fn object_box(
+        &self,
+        t: &Transcript,
+        sheet: &Sheet,
+        gs: &mut GlyphSource,
+        lay: impl FnOnce(&Block, &mut GlyphSource) -> LaidBlock,
+    ) -> Option<(Part, Placed)> {
+        let (a, z, ty, refv) = self.object(t)?;
+        let (part, item, sub) = self.place(t, self.caret.0)?;
+        let laid = lay(self.block(t, part)?, gs);
+        let r = extent::bounds(&laid, (item, sub), (a, z + 1), sheet, gs)?;
+        Some((part, (r, ty.into(), refv.into())))
+    }
+
     /// The columns of a row the selection covers; past its end when the
     /// selection goes on to the next row.
     pub fn selected(&self, t: &Transcript, row: usize) -> Option<(usize, usize)> {
@@ -546,6 +604,86 @@ impl Inspection {
     pub fn caret_cols(&self, t: &Transcript) -> (usize, usize) {
         (self.caret.1, textnav::group_end(&View { i: self, t }, self.caret).1 + 1)
     }
+
+    /// The part of the view the caret is in.
+    pub fn caret_part(&self, t: &Transcript) -> Option<Part> {
+        self.place(t, self.caret.0).map(|p| p.0)
+    }
+
+    /// The displayed line the caret is on, in its part laid as `laid`: its top
+    /// and its height.
+    pub fn caret_line(&self, t: &Transcript, laid: &LaidBlock, sheet: &Sheet) -> Option<(i32, i32)> {
+        let (_, item, sub) = self.place(t, self.caret.0)?;
+        Some(extent::line_box(laid, extent::line_of(laid, item, sub, self.caret.1)?, sheet))
+    }
+
+    /// Paint the selection, the caret and the mark under an object the caret
+    /// is on over `part`, which lies at `y` of a view `h` high as `laid`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &self,
+        t: &Transcript,
+        part: Part,
+        cart: &mut Cartoon,
+        laid: &LaidBlock,
+        y: i32,
+        h: i32,
+        sheet: &Sheet,
+        gs: &mut GlyphSource,
+    ) {
+        let (select, on_select) = DisplayMode::Visual.colors(&sheet.theme);
+        let (block, on_block) = DisplayMode::Normal.colors(&sheet.theme);
+        let caret = self.caret_cols(t);
+        let object = self.object(t).filter(|o| (o.0..=o.1).contains(&self.caret.1));
+        for (i, l) in laid.lines.iter().enumerate() {
+            let (ly, lh) = extent::line_box(laid, i, sheet);
+            if y + ly + lh <= 0 || y + ly >= h {
+                continue;
+            }
+            let Some(row) = self.row_of(t, part, l.src_item, extent::sub_of(l)) else {
+                continue;
+            };
+            if let Some((a, b)) = self.selected(t, row) {
+                if let Some(s) = extent::span_on(laid, i, a, b, sheet, gs) {
+                    extent::paint_span(cart, laid, y, &s, select, on_select, sheet, gs);
+                }
+            }
+            if row != self.caret.0 {
+                continue;
+            }
+            if let Some(s) = extent::span_on(laid, i, caret.0, caret.1, sheet, gs) {
+                if self.anchor.is_some() {
+                    extent::outline(cart, y, &s, on_select, sheet);
+                } else {
+                    extent::paint_span(cart, laid, y, &s, block, on_block, sheet, gs);
+                }
+            }
+            if let Some(s) = object.and_then(|(a, z, ..)| extent::span_on(laid, i, a, z + 1, sheet, gs)) {
+                cart.ops.push(Op::Rect {
+                    x: s.x,
+                    y: y + s.y + s.h - sheet.mark_w,
+                    w: s.w as u32,
+                    h: sheet.mark_w as u32,
+                    color: sheet.accent,
+                });
+            }
+        }
+    }
+}
+
+/// The distance from the content's bottom at which a view `viewh` high shows
+/// the line at `y`, `h` high, of content `content_h` high: `up` where it does
+/// already, else the nearest that does.
+pub fn follow(up: i32, content_h: i32, viewh: i32, (y, h): (i32, i32)) -> i32 {
+    let below = content_h - y - h;
+    if below < up {
+        below
+    } else if below > up + viewh - h {
+        below - (viewh - h).max(0)
+    } else {
+        up
+    }
+
 }
 
 /// The rows of a block, as `Item::flat_rows` counts them.
@@ -657,7 +795,7 @@ mod tests {
     ];
 
     fn inspect(t: &Transcript) -> Inspection {
-        Inspection::new(t, tail(&["", "$ typed"]), (1, 0, 7), false)
+        Inspection::new(t, tail(&["", "$ typed"]), (1, 0, 7))
     }
 
     fn row(i: &Inspection, t: &Transcript, r: usize) -> Option<String> {
@@ -736,14 +874,16 @@ mod tests {
                         gone = gone.max(r + 1);
                     }
                 }
-                let lost = i.settle(&t);
+                i.settle(&t);
+                let lost = i.take_expired();
                 if lost {
                     said += 1;
                     assert_eq!(i.caret(), (gone, 0), "the oldest row left");
                     assert_eq!(i.selection(), None);
                 }
                 assert!(i.caret().0 >= gone);
-                assert!(!i.settle(&t), "said once");
+                i.settle(&t);
+                assert!(!i.take_expired(), "said once");
                 if at >= gone {
                     assert_eq!(i.yank(&t), ROWS[at], "still selected, after {z}");
                 }
@@ -769,7 +909,8 @@ mod tests {
         t.feed(&zone("output", |b| b.extend_from_slice(b"later\n")));
         assert!(i.place(&t, 0).is_none(), "premise: row 0 went");
         let caret = i.caret();
-        assert!(i.settle(&t));
+        i.settle(&t);
+        assert!(i.take_expired());
         assert_eq!((i.selection(), i.caret()), (None, caret), "the caret had not lost its row");
     }
 
@@ -805,7 +946,7 @@ mod tests {
     #[test]
     fn a_word_that_ends_in_an_accent_is_left_behind() {
         let t = fed(None);
-        let mut i = Inspection::new(&t, tail(&["cafe\u{301} ole\u{301}"]), (0, 0, 0), false);
+        let mut i = Inspection::new(&t, tail(&["cafe\u{301} ole\u{301}"]), (0, 0, 0));
         let mut at = Vec::new();
         for _ in 0..3 {
             i.go(&t, Motion::WordEnd, 1);
@@ -969,6 +1110,113 @@ mod tests {
         }
     }
 
+    /// The boxes filled in `color` when every part is painted, one under the
+    /// other from `y`, in a view `h` high.
+    fn painted(i: &Inspection, t: &Transcript, w: i32, (mut y, h): (i32, i32), sheet: &Sheet, gs: &mut GlyphSource, color: u32) -> Vec<(i32, i32, i32, i32)> {
+        let mut cart = Cartoon::new();
+        for part in (0..i.frozen_left(t)).map(Part::Frozen).chain([Part::Open, Part::Tail]) {
+            let laid = layout_block(i.block(t, part).unwrap(), w, sheet, gs);
+            i.paint(t, part, &mut cart, &laid, y, h, sheet, gs);
+            y += laid.height;
+        }
+        cart.ops
+            .iter()
+            .filter_map(|o| match *o {
+                cartoon::Op::Rect { x, y, w, h, color: c } if c == color => Some((x, y, w as i32, h as i32)),
+                _ => None,
+            })
+            // The mark under an object has NOR's colour.
+            .filter(|r| r.3 != sheet.mark_w)
+            .collect()
+    }
+
+    #[test]
+    fn every_place_shows_its_caret_once() {
+        let mut t = fed(None);
+        t.feed(b"a line long enough to be wrapped at this width, more than once if it can be\n");
+        t.inject_image(3, 3, alloc::vec![0; 9]);
+        let mut gs = GlyphSource::new_vendored(512);
+        for sheet in sheets().iter() {
+            let i = &mut inspect(&t);
+            let ((nor, _), (vis, edge)) = (DisplayMode::Normal.colors(&sheet.theme), DisplayMode::Visual.colors(&sheet.theme));
+            let mut last = None;
+            for r in 0..i.row_count() {
+                for c in 0..=(View { i, t: &t }.len(r)) {
+                    i.stand(&t, (r, c));
+                    if i.caret() != (r, c) {
+                        continue;
+                    }
+                    let is_image = View { i, t: &t }.is_image(r);
+                    let fill = painted(i, &t, 230, (0, 9999), sheet, &mut gs, nor);
+                    assert_eq!(fill.len(), if is_image { 4 } else { 1 }, "{r} {c}");
+                    let (x, y, w, h) = fill[0];
+                    assert!(w > 0 && h > 0);
+                    // Down the page, and along a line.
+                    if let Some((ly, lx)) = last.filter(|_| !is_image) {
+                        assert!(y > ly || (y == ly && x > lx), "{r} {c}: {fill:?} after {ly} {lx}");
+                    }
+                    last = Some((y, x));
+                    // Selecting, the same place in an outline over the fill.
+                    i.toggle_select();
+                    let fills = painted(i, &t, 230, (0, 9999), sheet, &mut gs, vis);
+                    assert_eq!(fills.len(), fill.len(), "{r} {c}");
+                    assert_eq!(fills[0], fill[0]);
+                    let frame = painted(i, &t, 230, (0, 9999), sheet, &mut gs, edge);
+                    assert_eq!(frame.len(), 4, "{r} {c}");
+                    assert!(frame.iter().all(|f| f.2 == w || f.3 == h || is_image));
+                    assert!(painted(i, &t, 230, (0, 9999), sheet, &mut gs, nor).is_empty());
+                    i.deselect();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_selection_fills_every_line_it_covers_and_only_what_is_in_view() {
+        let mut t = fed(None);
+        t.feed(b"a line long enough to be wrapped at this width, more than once if it can be\n");
+        let mut gs = GlyphSource::new_vendored(512);
+        for sheet in sheets().iter() {
+            let i = &mut inspect(&t);
+            let vis = DisplayMode::Visual.colors(&sheet.theme).0;
+            i.go(&t, Motion::Top, 1);
+            i.go(&t, Motion::LineStart, 1);
+            i.toggle_select();
+            i.go(&t, Motion::Bottom, 1);
+            let all = painted(i, &t, 230, (0, 9999), sheet, &mut gs, vis);
+            let mut lines = 0;
+            for part in [Part::Frozen(0), Part::Frozen(1), Part::Open, Part::Tail] {
+                let laid = layout_block(i.block(&t, part).unwrap(), 230, sheet, &mut gs);
+                lines += laid.lines.iter().filter(|l| i.row_of(&t, part, l.src_item, extent::sub_of(l)).is_some()).count();
+            }
+            assert_eq!(all.len(), lines);
+            assert!(all.windows(2).all(|p| p[0].1 + p[0].3 <= p[1].1), "one under the other: {all:?}");
+            // A view of the same from 40 px further down, and 60 high.
+            let seen: Vec<_> = all
+                .iter()
+                .map(|&(x, y, w, h)| (x, y - 40, w, h))
+                .filter(|r| r.1 + r.3 > 0 && r.1 < 60)
+                .collect();
+            assert!(seen.len() > 1 && seen.len() < all.len(), "premise");
+            assert_eq!(painted(i, &t, 230, (-40, 60), sheet, &mut gs, vis), seen);
+        }
+    }
+
+    #[test]
+    fn a_view_follows_a_line_no_further_than_it_must() {
+        // 1000 of content, 100 of it seen; `up` counts from the bottom.
+        let f = |up, y, h| follow(up, 1000, 100, (y, h));
+        assert_eq!(f(0, 900, 20), 0, "the top line of the view");
+        assert_eq!(f(0, 980, 20), 0, "the bottom one");
+        assert_eq!(f(0, 899, 20), 1, "one above it");
+        assert_eq!(f(300, 700, 20), 280, "below");
+        assert_eq!(f(300, 100, 20), 800, "far above: the line at the top");
+        // A line higher than the view shows its end, and stays.
+        assert_eq!(f(0, 500, 150), 350);
+        assert_eq!(f(350, 500, 150), 350);
+        assert_eq!(f(900, 500, 150), 350);
+    }
+
     #[test]
     fn a_sideways_motion_forgets_the_kept_x() {
         let t = fed(None);
@@ -988,7 +1236,7 @@ mod tests {
     #[test]
     fn an_empty_view_has_one_place() {
         let t = Transcript::new(libhalcyon::theme::daylight_palette());
-        let mut i = Inspection::new(&t, tail(&[]), (0, 0, 0), false);
+        let mut i = Inspection::new(&t, tail(&[]), (0, 0, 0));
         let mut gs = GlyphSource::new_vendored(64);
         let sheet = &sheets()[0];
         for m in [Motion::Left, Motion::Right, Motion::WordForward, Motion::WordEnd, Motion::WordBack,
@@ -999,7 +1247,8 @@ mod tests {
         i.go_row(&t, 4);
         i.go_lines(&t, 2, sheet, &mut gs, |b, gs| layout_block(b, 300, sheet, gs));
         i.toggle_select();
-        assert_eq!((i.caret(), i.yank(&t).as_str(), i.settle(&t)), ((0, 0), "", false));
+        i.settle(&t);
+        assert_eq!((i.caret(), i.yank(&t).as_str(), i.take_expired()), ((0, 0), "", false));
         assert_eq!(i.object(&t), None);
         assert_eq!(i.selected(&t, 0), Some((0, 1)));
     }
@@ -1007,8 +1256,8 @@ mod tests {
     #[test]
     fn the_copies_are_counted_and_follow_a_theme() {
         let t = fed(None);
-        let bare = Inspection::new(&t, tail(&[]), (0, 0, 0), false).cost();
-        let more = Inspection::new(&t, tail(&["0123456789".repeat(40).as_str()]), (0, 0, 0), false).cost();
+        let bare = Inspection::new(&t, tail(&[]), (0, 0, 0)).cost();
+        let more = Inspection::new(&t, tail(&["0123456789".repeat(40).as_str()]), (0, 0, 0)).cost();
         assert!(more >= bare + 400 * core::mem::size_of::<TCell>(), "{bare} {more}");
         let mut i = inspect(&t);
         let old = libhalcyon::theme::daylight_palette();

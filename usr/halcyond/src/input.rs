@@ -1,5 +1,5 @@
-// Input policy: the held-feed queue + key translation + the modal key
-// map. The feed machinery is aurora's #129/#135/#136 discipline carried
+// Input policy: the held-feed queue + key translation + the keys of a
+// transcript under inspection. The feed machinery is aurora's #129/#135/#136 discipline carried
 // over WITH its policy selftest arms -- here they are real host tests
 // (the lib+bin split's whole point; aurora could only self-test in-guest).
 //
@@ -14,6 +14,8 @@
 
 use alloc::vec::Vec;
 use kaua::{KeyCode, KeyEvent, Mods};
+
+use crate::inspect::Motion;
 
 /// The held-input bound: ~8x the kernel ring; far past any human burst.
 pub const FEED_PENDING_MAX: usize = 4096;
@@ -148,73 +150,129 @@ pub fn map_key(code: u16, rune: u32, mods: u16, value: u32) -> Option<KeyEvent> 
     Some(KeyEvent::new(kc))
 }
 
-/// The transcript's two keyboard modes (HALCYON.md section 4: the
-/// Helix-modal transcript). Esc leaves Insert; `i` returns to the
-/// writable prompt (jumping the view to the bottom).
+/// What a key asks of an inspected transcript (NOR and VIS,
+/// docs/HALCYON-INTERACTION.md section 5).
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
-pub enum Mode {
-    Insert,
-    Normal,
-}
-
-/// What a Normal-mode key asks of the view. Selection verbs arrive at
-/// H-2d-4; v0 is navigation.
-#[derive(PartialEq, Eq, Clone, Copy, Debug)]
-pub enum NormalAct {
-    None,
-    ScrollLines(i32),
-    ScrollHalfPage(i32),
-    Top,
-    Bottom,
-    ToInsert,
-    /// `v`: toggle the selection anchor.
-    ToggleSelect,
-    /// `y`: yank the selected rows.
+pub enum Act {
+    Nothing,
+    /// Move so many times.
+    Move(Motion, usize),
+    /// To this row, counting from 1.
+    Row(usize),
+    /// So many displayed lines, or half pages of them, down when positive.
+    Lines(i32),
+    HalfPages(i32),
+    /// Start or end a selection.
+    Select,
+    /// Let go of the selection.
+    Escape,
     Yank,
-    /// `p`: paste the yank register into the prompt (returns to Insert).
     Paste,
-    /// Esc in Normal: collapse the selection to the cursor.
-    Collapse,
-    /// `w` / `b`: select the next / previous obj run (H-3c).
-    NextRun,
-    PrevRun,
-    /// Enter: open the verb menu for the selected obj run (H-3c).
-    Act,
+    /// Back to the live prompt.
+    Insert,
+    /// The menu of the object at the caret.
+    Open,
+    /// A key that edits, and this text cannot be edited.
+    ReadOnly,
 }
 
-/// Map a Normal-mode key (rune-first, then code) to its action.
-/// Positive scroll = toward older content (up).
-pub fn normal_key(code: u16, rune: u32) -> NormalAct {
-    match rune {
-        0x6a => NormalAct::ScrollLines(-1),           // j: down (newer)
-        0x6b => NormalAct::ScrollLines(1),            // k: up (older)
-        0x64 | 0x04 => NormalAct::ScrollHalfPage(-1), // d / ctrl-d
-        0x75 | 0x15 => NormalAct::ScrollHalfPage(1),  // u / ctrl-u
-        0x67 => NormalAct::Top,                       // g (gg collapsed to one press in v0)
-        0x47 => NormalAct::Bottom,                    // G
-        0x69 => NormalAct::ToInsert,                  // i
-        0x76 => NormalAct::ToggleSelect,              // v
-        0x79 => NormalAct::Yank,                      // y
-        0x70 => NormalAct::Paste,                     // p
-        0x1b => NormalAct::Collapse,                  // Esc
-        0x77 => NormalAct::NextRun,                   // w
-        0x62 => NormalAct::PrevRun,                   // b
-        0x0d | 0x0a => NormalAct::Act,                // Enter
-        _ => match code {
-            103 => NormalAct::ScrollLines(1),     // Up
-            108 => NormalAct::ScrollLines(-1),    // Down
-            104 => NormalAct::ScrollHalfPage(1),  // PgUp
-            109 => NormalAct::ScrollHalfPage(-1), // PgDn
-            102 => NormalAct::Top,                // Home
-            107 => NormalAct::Bottom,             // End
-            _ => NormalAct::None,
-        },
+/// The most a count can say, Nora's.
+const COUNT_MAX: u32 = 100_000;
+/// Stands for the Home key, whose `0` would be a digit after another: a
+/// character no key types.
+const HOME: char = '\u{10fffe}';
+
+/// The count and the prefix typed so far.
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
+pub struct Keys {
+    /// 0: none.
+    count: u32,
+    prefix: Option<char>,
+}
+
+impl Keys {
+    /// One KEY event. A motion repeats while its key is held; every other key
+    /// acts, and counts, once per press.
+    pub fn feed(&mut self, code: u16, rune: u32, mods: u16, value: u32) -> Act {
+        let c = match (char::from_u32(rune), code) {
+            _ if value == 0 => return Act::Nothing,
+            // Nothing is bound to Alt.
+            _ if mods & MOD_ALT != 0 => '\0',
+            (None | Some('\0'), 105) => 'h',
+            (None | Some('\0'), 108) => 'j',
+            (None | Some('\0'), 103) => 'k',
+            (None | Some('\0'), 106) => 'l',
+            (None | Some('\0'), 102) => HOME,
+            (None | Some('\0'), 107) => '$',
+            (None | Some('\0'), 104) => '\x15',
+            (None | Some('\0'), 109) => '\x04',
+            (c, _) => c.unwrap_or('\0'),
+        };
+        if value > 1 && (self.prefix.is_some() || !repeats(c)) {
+            return Act::Nothing;
+        }
+        if let Some(p) = self.prefix.take() {
+            let n = core::mem::take(&mut self.count).max(1) as usize;
+            return match (p, c) {
+                ('g', 'g') => Act::Move(Motion::Top, 1),
+                (']', 'o') => Act::Move(Motion::NextObject, n),
+                ('[', 'o') => Act::Move(Motion::PrevObject, n),
+                _ => Act::Nothing,
+            };
+        }
+        if let Some(d) = c.to_digit(10).filter(|&d| d != 0 || self.count != 0) {
+            self.count = (self.count * 10 + d).min(COUNT_MAX);
+            return Act::Nothing;
+        }
+        if matches!(c, ']' | '[') || (c == 'g' && self.count == 0) {
+            self.prefix = Some(c);
+            return Act::Nothing;
+        }
+        let count = core::mem::take(&mut self.count);
+        let n = count.max(1) as usize;
+        let mv = |m| Act::Move(m, n);
+        match c {
+            'h' => mv(Motion::Left),
+            'l' => mv(Motion::Right),
+            'j' => Act::Lines(n as i32),
+            'k' => Act::Lines(-(n as i32)),
+            '\x04' => Act::HalfPages(n as i32),
+            '\x15' => Act::HalfPages(-(n as i32)),
+            'w' => mv(Motion::WordForward),
+            'W' => mv(Motion::LongWordForward),
+            'e' => mv(Motion::WordEnd),
+            'b' => mv(Motion::WordBack),
+            '0' | HOME => mv(Motion::LineStart),
+            '$' => mv(Motion::LineEnd),
+            // A count goes to that row, at once: `42g`, `42G`.
+            'g' => Act::Row(n),
+            'G' if count != 0 => Act::Row(n),
+            'G' => mv(Motion::Bottom),
+            'v' => Act::Select,
+            'y' => Act::Yank,
+            'p' => Act::Paste,
+            'i' => Act::Insert,
+            '\r' | '\n' => Act::Open,
+            // With a count typed, Escape only drops the count.
+            '\x1b' if count == 0 => Act::Escape,
+            _ if EDITS.contains(c) => Act::ReadOnly,
+            _ => Act::Nothing,
+        }
     }
 }
+
+/// Whether the key goes on acting while it is held.
+fn repeats(c: char) -> bool {
+    "hjkl\x04\x15wWeb".contains(c)
+}
+
+/// The keys that edit in Nora or in Helix.
+const EDITS: &str = "aAcCdDIJoOrRsuUxX~<>";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
     use alloc::vec::Vec;
 
     // Aurora's #129/#135/#136 selftest arms (a)-(f), as host tests.
@@ -319,21 +377,128 @@ mod tests {
         assert_eq!(out.as_slice(), "\u{e9}".as_bytes(), "runes feed as UTF-8");
     }
 
+    /// What typing `keys` asks for, key by key; a tuple's second is the evdev
+    /// code of a key without a rune.
+    fn typed(keys: &str) -> Vec<Act> {
+        let mut k = Keys::default();
+        keys.chars().map(|c| k.feed(0, c as u32, 0, 1)).collect()
+    }
+    fn last(keys: &str) -> Act {
+        *typed(keys).last().unwrap()
+    }
+
     #[test]
-    fn normal_mode_map() {
-        assert_eq!(normal_key(0, 0x6b), NormalAct::ScrollLines(1));
-        assert_eq!(normal_key(0, 0x6a), NormalAct::ScrollLines(-1));
-        assert_eq!(normal_key(0, 0x69), NormalAct::ToInsert);
-        assert_eq!(normal_key(0, 0x77), NormalAct::NextRun);
-        assert_eq!(normal_key(0, 0x62), NormalAct::PrevRun);
-        assert_eq!(normal_key(28, 0x0d), NormalAct::Act);
-        assert_eq!(normal_key(0, 0x47), NormalAct::Bottom);
-        assert_eq!(normal_key(104, 0), NormalAct::ScrollHalfPage(1));
-        assert_eq!(normal_key(0, 0x76), NormalAct::ToggleSelect);
-        assert_eq!(normal_key(0, 0x79), NormalAct::Yank);
-        assert_eq!(normal_key(0, 0x70), NormalAct::Paste);
-        assert_eq!(normal_key(0, 0x1b), NormalAct::Collapse);
-        assert_eq!(normal_key(0, 0x7a), NormalAct::None);
+    fn the_keys_of_an_inspected_transcript() {
+        use Motion::*;
+        for (key, act) in [
+            ("h", Act::Move(Left, 1)),
+            ("l", Act::Move(Right, 1)),
+            ("j", Act::Lines(1)),
+            ("k", Act::Lines(-1)),
+            ("w", Act::Move(WordForward, 1)),
+            ("W", Act::Move(LongWordForward, 1)),
+            ("e", Act::Move(WordEnd, 1)),
+            ("b", Act::Move(WordBack, 1)),
+            ("0", Act::Move(LineStart, 1)),
+            ("$", Act::Move(LineEnd, 1)),
+            ("G", Act::Move(Bottom, 1)),
+            ("gg", Act::Move(Top, 1)),
+            ("]o", Act::Move(NextObject, 1)),
+            ("[o", Act::Move(PrevObject, 1)),
+            ("\x04", Act::HalfPages(1)),
+            ("\x15", Act::HalfPages(-1)),
+            ("v", Act::Select),
+            ("y", Act::Yank),
+            ("p", Act::Paste),
+            ("i", Act::Insert),
+            ("\r", Act::Open),
+            ("\n", Act::Open),
+            ("\x1b", Act::Escape),
+        ] {
+            let all = typed(key);
+            assert_eq!(all.last(), Some(&act), "{key:?}");
+            assert!(all[..all.len() - 1].iter().all(|a| *a == Act::Nothing), "{key:?}");
+        }
+        // The keys without a rune, by their codes.
+        for (code, rune) in [(105, 'h'), (108, 'j'), (103, 'k'), (106, 'l'), (102, '0'), (107, '$'), (104, '\x15'), (109, '\x04')] {
+            assert_eq!(Keys::default().feed(code, 0, 0, 1), Keys::default().feed(0, rune as u32, 0, 1), "{code}");
+        }
+        // Editing keys say so; the rest do nothing.
+        let any: String = (' '..='~').filter(|&c| last(&String::from(c)) == Act::ReadOnly).collect();
+        assert_eq!(any, "<>ACDIJORUXacdorsux~");
+        for c in ['z', ' ', '\t', 'q', ':', 'E', 'B', '\x03', '\u{e9}'] {
+            assert_eq!(last(&String::from(c)), Act::Nothing, "{c:?}");
+        }
+        assert_eq!(Keys::default().feed(999, 0, 0, 1), Act::Nothing);
+    }
+
+    #[test]
+    fn a_count_goes_with_the_next_key_and_no_further() {
+        use Motion::*;
+        assert_eq!(typed("12jj")[2..], [Act::Lines(12), Act::Lines(1)]);
+        assert_eq!(last("3w"), Act::Move(WordForward, 3));
+        assert_eq!(last("10l"), Act::Move(Right, 10), "0 is a digit after another");
+        assert_eq!(last("2\x15"), Act::HalfPages(-2));
+        assert_eq!(last("42G"), Act::Row(42));
+        assert_eq!(last("42g"), Act::Row(42), "at once, as in Nora");
+        assert_eq!(last("3]o"), Act::Move(NextObject, 3));
+        assert_eq!(last("4294967296999j"), Act::Lines(100_000));
+        assert_eq!(typed("5vj")[1..], [Act::Select, Act::Lines(1)]);
+        // Home is not a digit.
+        let mut k = Keys::default();
+        k.feed(0, '5' as u32, 0, 1);
+        assert_eq!(k.feed(102, 0, 0, 1), Act::Move(LineStart, 5));
+    }
+
+    #[test]
+    fn an_unfinished_prefix_or_count_goes_with_whatever_does_not_complete_it() {
+        // The key that drops a prefix does nothing else.
+        for keys in ["gw", "g\x1b", "]i", "[y", "]g", "g5"] {
+            assert_eq!(typed(keys), [Act::Nothing; 2], "{keys:?}");
+            let mut k = Keys::default();
+            keys.chars().for_each(|c| {
+                k.feed(0, c as u32, 0, 1);
+            });
+            assert_eq!(k, Keys::default(), "{keys:?}");
+        }
+        // Escape with a count typed drops that and leaves the selection.
+        assert_eq!(typed("7\x1b\x1b")[1..], [Act::Nothing, Act::Escape]);
+        assert_eq!(typed("3]xj")[2..], [Act::Nothing, Act::Lines(1)], "the prefix takes its count along");
+    }
+
+    #[test]
+    fn a_held_key_repeats_motions_and_nothing_else() {
+        let mut moves = String::new();
+        for c in ('\x01'..='~').filter(|c| !"g[]".contains(*c)) {
+            let mut k = Keys::default();
+            k.feed(0, c as u32, 0, 1);
+            let before = k;
+            if k.feed(0, c as u32, 0, 2) != Act::Nothing {
+                moves.push(c);
+            }
+            assert_eq!(k, before, "{c:?}: a repeat types no digit");
+        }
+        assert_eq!(moves, "\x04\x15Wbehjklw");
+        // A held prefix is not typed twice, and waits.
+        let mut k = Keys::default();
+        k.feed(0, 'g' as u32, 0, 1);
+        assert_eq!(k.feed(0, 'g' as u32, 0, 2), Act::Nothing);
+        assert_eq!(k.feed(0, 'g' as u32, 0, 1), Act::Move(Motion::Top, 1));
+        // A release says nothing and drops nothing.
+        k.feed(0, '3' as u32, 0, 1);
+        assert_eq!(k.feed(0, '3' as u32, 0, 0), Act::Nothing);
+        assert_eq!(k.feed(0, 'j' as u32, 0, 1), Act::Lines(3));
+    }
+
+    #[test]
+    fn a_key_with_alt_is_no_key_of_the_transcript() {
+        for c in ['j', 'i', 'd', '5', '\x1b'] {
+            let mut k = Keys::default();
+            assert_eq!(k.feed(0, c as u32, MOD_ALT, 1), Act::Nothing, "{c:?}");
+            assert_eq!(k, Keys::default());
+        }
+        assert_eq!(Keys::default().feed(105, 0, MOD_ALT, 1), Act::Nothing);
+        assert_eq!(Keys::default().feed(0, 'G' as u32, 1, 1), Act::Move(Motion::Bottom, 1), "Shift is in the rune");
     }
 
     // map_key: the tile down-channel translation (14.11.9). A rune passes

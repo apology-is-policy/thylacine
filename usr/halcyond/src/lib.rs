@@ -45,7 +45,6 @@ pub mod relayout;
 pub mod relink;
 pub mod paneroute;
 pub mod raster;
-pub mod select;
 pub mod session_init;
 pub mod servicewire;
 pub mod servicepool;

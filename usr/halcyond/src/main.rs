@@ -23,19 +23,20 @@ use alloc::vec::Vec;
 
 use beacon::verbs::{parse as parse_verbs, Rule};
 use halcyond::input::{
-    feed_drain_with, key_bytes, normal_key, wait_is_bounded, FeedLoss, Mode, NormalAct,
-    FEED_PENDING_MAX, FEED_RETRY_MS,
+    feed_drain_with, key_bytes, wait_is_bounded, Act, FeedLoss, FEED_PENDING_MAX, FEED_RETRY_MS,
 };
+#[cfg(feature = "test-mode")]
+use halcyond::inspect::Motion;
+use halcyond::inspect::{follow, Inspection, Part};
 use halcyond::layout::{
-    cursor_pos, layout_block, layout_pending, render_block, sheet_for, LaidBlock, LayoutCache,
-    Sheet,
+    cursor_pos, layout_block, pending_block, render_block, sheet_for, LayoutCache, Sheet,
 };
 use halcyond::chrome::Described;
-use halcyond::menu::{build_menu, hit_run, obj_of, run_rect, runs_on_row, step_run, tile_menu, workspace_menu, Action, Menu};
+use halcyond::menu::{build_menu, obj_under, tile_menu, workspace_menu, Action, Menu, Placed};
+use halcyond::modeview::DisplayMode;
 use halcyond::rail::{hints_from_chords, reset_plan, RailModel};
 use crate::chromeset::ChromeAction;
 use halcyond::raster::GlyphSource;
-use halcyond::select::{FlatRow, Sel};
 use halcyond::transcript::Transcript;
 use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
@@ -107,13 +108,6 @@ fn write_ctl(fd: i64, s: &str) -> bool {
     unsafe { t_write(fd, s.as_ptr(), s.len()) == s.len() as i64 }
 }
 
-/// A source (item, row)'s visual extent within a laid block: the union of
-/// its (possibly wrapped) lines as (y, h). None when the item laid no line
-/// (evicted / empty).
-fn laid_line_for(laid: &LaidBlock, item: usize, row: usize) -> Option<(i32, i32)> {
-    halcyond::layout::laid_line_for(laid, item, row)
-}
-
 /// Drain the console mirror, non-blocking, bounded: at most 8 reads per
 /// call. Feeds the transcript and latches the exit mark.
 fn drain_console(
@@ -153,26 +147,32 @@ fn drain_console(
     }
 }
 
-/// H-3c: the selected obj run's rect within a laid block, when the Normal
-/// cursor row lives in block `bi` (usize::MAX = the open block) and a run is
-/// selected there -- the ember underline's geometry.
-fn run_mark(
-    mode: Mode,
-    sel: Option<&Sel>,
-    flat: &[FlatRow],
-    bi: usize,
-    laid: &LaidBlock,
-) -> Option<(i32, i32, i32, i32)> {
-    if mode != Mode::Normal {
-        return None;
-    }
-    let s = sel?;
-    let obj = s.obj?;
-    let fr = flat.get(s.cursor)?;
-    if fr.block != bi {
-        return None;
-    }
-    run_rect(laid, fr.item, fr.row, obj)
+/// Where the console's surface begins on the display.
+fn own_origin(troot: i64, own_pane: Option<u32>) -> (i32, i32) {
+    own_pane
+        .and_then(|id| chromeset::read_file(troot, &alloc::format!("pane/{}/geometry", id)))
+        .and_then(|s| halcyond::chrome::parse_rect(&s))
+        .map_or((0, 0), |r| (r.0 as i32, r.1 as i32))
+}
+
+/// The object at the caret, or the first on its row, on the surface as the
+/// last frame laid it.
+fn caret_object(
+    t: &Transcript,
+    i: &Inspection,
+    frame: &[(u64, i32, i32)],
+    lay_w: i32,
+    sheet: &Sheet,
+    gs: &mut GlyphSource,
+) -> Option<Placed> {
+    let (part, ((x, y, w, h), ty, refv)) =
+        i.object_box(t, sheet, gs, |b, gs| layout_block(b, lay_w, sheet, gs))?;
+    let id = match part {
+        Part::Frozen(_) => i.block(t, part)?.id,
+        _ => u64::MAX,
+    };
+    let by = frame.iter().find(|f| f.0 == id)?.1;
+    Some(((x, by + y, w, h), ty, refv))
 }
 
 /// H-3c: summon the verb menu for an obj at surface point (ax, ay) -- the
@@ -191,11 +191,7 @@ fn summon(
     sheet: &Sheet,
     gs: &mut GlyphSource,
 ) {
-    let (gx, gy) = own_pane
-        .and_then(|id| chromeset::read_file(troot, &alloc::format!("pane/{}/geometry", id)))
-        .and_then(|s| halcyond::chrome::parse_rect(&s))
-        .map(|r| (r.0 as i32, r.1 as i32))
-        .unwrap_or((0, 0));
+    let (gx, gy) = own_origin(troot, own_pane);
     let d = |v: i32, o: i32| (v + o).max(0) as u32;
     let run_d = (
         d(run.0, gx),
@@ -371,7 +367,6 @@ pub extern "C" fn rs_main() -> i64 {
     let mut rail = railset::RailBar::new(ring.clone());
     let mut hints: Vec<(alloc::string::String, alloc::string::String)> = Vec::new();
     let mut frame: Vec<(u64, i32, i32)> = Vec::new();
-    let mut last_open_laid: Option<LaidBlock> = None;
     let mut ptr: (i32, i32) = (0, 0);
 
     let mut gs = GlyphSource::new_vendored(512);
@@ -517,19 +512,19 @@ pub extern "C" fn rs_main() -> i64 {
     };
     report_winsize(consctl, w, h, &gs);
 
-    let mut mode = Mode::Insert;
+    // The frozen view a reader moves through in NOR and VIS (`inspect`), and
+    // the width the last frame laid text at.
+    let mut insp: Option<Inspection> = None;
+    let mut lay_w = w as i32;
+    // Say where the object the caret went to is, once a frame shows it.
+    #[cfg(feature = "test-mode")]
+    let mut say_object = false;
     let mut scroll_up: i32 = 0; // px above the bottom anchor (0 = anchored)
     // 7.7: whether the last frame reserved the indicator's lane (the
     // content overflowed the view); the layout width follows it.
     let mut lane_reserved = false;
     let mut last_seq: u64 = u64::MAX;
     let mut dirty = true;
-    // Helix-modal selection (v0, row-wise): the flat row list + the
-    // selection state live only while in Normal mode; new output while
-    // selecting re-flattens + clamps (the transcript keeps moving).
-    let mut flat: Vec<halcyond::select::FlatRow> = Vec::new();
-    let mut flat_seq: u64 = u64::MAX;
-    let mut sel: Option<halcyond::select::Sel> = None;
     let mut yank_buf: Vec<u8> = Vec::new();
     let mut feed_pending: Vec<u8> = Vec::new();
     let mut feed_dropped: u64 = 0;
@@ -593,8 +588,7 @@ pub extern "C" fn rs_main() -> i64 {
                     let _ = unsafe { t_poll(fds.as_mut_ptr(), fds.len(), wait as i32) };
                 }
                 drain_console(drain, &mut t, &mut drainbuf, &mut drain_eof, &mut pending_exit);
-                if serve_places(&mut places, place_cap_for(gs.evict_pages()), mode, &mut t,
-                                &mut flat, &mut flat_seq, &mut sel, &mut placed_quiet) {
+                if serve_places(&mut places, place_cap_for(gs.evict_pages()), &mut t, &mut placed_quiet) {
                     dirty = true;
                 }
                 let now = monotonic_ns();
@@ -668,7 +662,6 @@ pub extern "C" fn rs_main() -> i64 {
                     display.scale = di.scale;
                     cache.clear();
                     frame.clear();
-                    last_open_laid = None;
                     menus.close();
                     chrome.invalidate();
                     status.invalidate();
@@ -691,7 +684,6 @@ pub extern "C" fn rs_main() -> i64 {
                     gs.set_kerning(sheet.kerning);
                     cache.clear();
                     frame.clear();
-                    last_open_laid = None;
                     dirty = true;
                 }
             }
@@ -702,11 +694,24 @@ pub extern "C" fn rs_main() -> i64 {
         if t.seq != last_seq || dirty {
             last_seq = t.seq;
             dirty = false;
-            // The selection paints from the list the frame lays: bring it
-            // current first (between a key and the next, output moves rows).
-            if mode == Mode::Normal {
-                halcyond::select::refresh(&t, None, &mut flat, &mut flat_seq, sel.as_mut());
+            if let Some(i) = insp.as_mut() {
+                i.settle(&t);
+                if i.take_expired() {
+                    status.notify("HISTORY EXPIRED", true);
+                }
             }
+            // What is shown: all there is, or the view an inspection froze.
+            let ins = insp.as_ref();
+            let blocks = ins.map_or(t.frozen_blocks().len(), |i| i.frozen_left(&t));
+            let open_b = ins.and_then(|i| i.block(&t, Part::Open)).unwrap_or(t.open_block());
+            let pending;
+            let tail_b = match ins.and_then(|i| i.block(&t, Part::Tail)) {
+                Some(b) => b,
+                None => {
+                    pending = pending_block(t.pending_line(), &t.open_block().styles);
+                    &pending
+                }
+            };
             // The atlas bound, between frames. The layout cache does NOT
             // key on the generation: a laid block holds codepoints, not
             // atlas ids, so an eviction re-resolves only what the frame
@@ -732,10 +737,11 @@ pub extern "C" fn rs_main() -> i64 {
                 if lh == 0 {
                     return 0;
                 }
-                let frozen = t.frozen_blocks();
-                let this = frozen.get(i).map(|b| b.kind).unwrap_or(t.open_block().kind);
-                let next = frozen.get(i + 1).map(|b| b.kind).unwrap_or(t.open_block().kind);
-                halcyond::layout::block_gap_between(this, next, &sheet)
+                let kind = |i: usize| match t.frozen_blocks().get(i) {
+                    Some(b) if i < blocks => b.kind,
+                    _ => open_b.kind,
+                };
+                halcyond::layout::block_gap_between(kind(i), kind(i + 1), &sheet)
             };
             // 7.7: the indicator's lane is reserved INSIDE the viewport on
             // overflow; the layout width follows the last frame's decision
@@ -748,20 +754,14 @@ pub extern "C" fn rs_main() -> i64 {
                 let widthi = w as i32 - if lane_reserved { lane } else { 0 };
                 let mut heights: Vec<(u64, i32, i32)> = Vec::new(); // (id, h, rel_y)
                 let mut total: i32 = sheet.pad_top;
-                for (i, b) in t.frozen_blocks().iter().enumerate() {
+                for (i, b) in t.frozen_blocks().iter().take(blocks).enumerate() {
                     let lh = cache.get(b, widthi, &sheet, &mut gs).height;
                     heights.push((b.id, lh, total));
                     total += lh + gap_after(i, lh);
                 }
                 let open_rel = total;
-                let open_laid = layout_block(t.open_block(), widthi, &sheet, &mut gs);
-                let pending_laid = layout_pending(
-                    t.pending_line(),
-                    &t.open_block().styles,
-                    widthi,
-                    &sheet,
-                    &mut gs,
-                );
+                let open_laid = layout_block(open_b, widthi, &sheet, &mut gs);
+                let pending_laid = layout_block(tail_b, widthi, &sheet, &mut gs);
                 let open_h = open_laid.height + pending_laid.height;
                 total += open_h + sheet.pad_bottom;
                 let overflow = total > h as i32;
@@ -789,38 +789,23 @@ pub extern "C" fn rs_main() -> i64 {
 
             let viewh = h as i32;
             let max_up = (total - viewh).max(0);
-            // The selection cursor drags the view (Helix: the view follows
-            // the cursor, not the wheel): locate the cursor row's rel_y and
-            // adjust scroll_up so it is visible BEFORE anchoring.
-            if mode == Mode::Normal {
-                if let Some(s) = sel.as_ref() {
-                    if let Some(fr) = flat.get(s.cursor).copied() {
-                        let (rel, lh) = if fr.block == usize::MAX {
-                            match laid_line_for(&open_laid, fr.item, fr.row) {
-                                Some((ly, lh)) => (open_rel + ly, lh),
-                                None => (open_rel, open_laid.height.max(1)),
-                            }
-                        } else if let (Some(b), Some(&(_, bh, rel))) =
-                            (t.frozen_blocks().get(fr.block), heights.get(fr.block))
-                        {
-                            let laid = cache.get(b, widthi, &sheet, &mut gs);
-                            match laid_line_for(laid, fr.item, fr.row) {
-                                Some((ly, lh)) => (rel + ly, lh),
-                                None => (rel, bh.max(1)),
-                            }
-                        } else {
-                            (0, 1)
-                        };
-                        // The row's distance from the content BOTTOM decides
-                        // scroll_up directly: visible iff
-                        //   scroll_up <= (total - rel - lh) <= scroll_up + viewh - lh
-                        let from_bottom = total - rel - lh;
-                        if from_bottom < scroll_up {
-                            scroll_up = from_bottom;
-                        } else if from_bottom > scroll_up + viewh - lh {
-                            scroll_up = from_bottom - (viewh - lh).max(0);
+            lay_w = widthi;
+            // The reader's caret drags the view (Helix: the view follows the
+            // cursor, not the wheel): find its displayed line in the content
+            // and bring that into view.
+            if let Some((i, part)) = ins.and_then(|i| Some((i, i.caret_part(&t)?))) {
+                let (top, line) = match part {
+                    Part::Frozen(n) => match (t.frozen_blocks().get(n), heights.get(n)) {
+                        (Some(b), Some(&(_, _, rel))) => {
+                            (rel, i.caret_line(&t, cache.get(b, widthi, &sheet, &mut gs), &sheet))
                         }
-                    }
+                        _ => (0, None),
+                    },
+                    Part::Open => (open_rel, i.caret_line(&t, &open_laid, &sheet)),
+                    Part::Tail => (open_rel + open_laid.height, i.caret_line(&t, &pending_laid, &sheet)),
+                };
+                if let Some((y, h)) = line {
+                    scroll_up = follow(scroll_up, total, viewh, (top + y, h));
                 }
             }
             if scroll_up > max_up {
@@ -837,98 +822,45 @@ pub extern "C" fn rs_main() -> i64 {
                 viewh - total + scroll_up
             };
 
-            // The selection band set, grouped for the emit pass.
-            let sel_rows: Vec<halcyond::select::FlatRow> = match (mode, sel.as_ref()) {
-                (Mode::Normal, Some(s)) => {
-                    let (lo, hi) = s.range();
-                    flat.iter().skip(lo).take(hi - lo + 1).copied().collect()
-                }
-                _ => Vec::new(),
-            };
-
             let mut cart = cartoon::Cartoon::new();
             cart.ops.push(cartoon::Op::Clear {
                 color: sheet.ground,
             });
             let mut y = y0 + sheet.pad_top;
             frame.clear();
-            for (bi, b) in t.frozen_blocks().iter().enumerate() {
-                let lh = heights
-                    .iter()
-                    .find(|(id, _, _)| *id == b.id)
-                    .map(|(_, h, _)| *h)
-                    .unwrap_or(0);
+            for (bi, (b, &(_, lh, _))) in t.frozen_blocks().iter().zip(heights.iter()).enumerate() {
                 frame.push((b.id, y, lh));
                 if y + lh >= 0 && y <= viewh {
-                    // Bands under the block's selected rows, then the text.
-                    for fr in sel_rows.iter().filter(|fr| fr.block == bi) {
-                        let laid = cache.get(b, widthi, &sheet, &mut gs);
-                        if let Some(line) = laid_line_for(laid, fr.item, fr.row) {
-                            cart.ops.push(cartoon::Op::Rect {
-                                x: 0,
-                                y: y + line.0,
-                                w: w as u32,
-                                h: line.1 as u32,
-                                color: sheet.sel_bg,
-                            });
-                        }
-                    }
                     let laid = cache.get(b, widthi, &sheet, &mut gs);
                     render_block(&mut cart, laid, y, &mut gs);
-                    if let Some(r) = run_mark(mode, sel.as_ref(), &flat, bi, laid) {
-                        cart.ops.push(cartoon::Op::Rect {
-                            x: r.0,
-                            y: y + r.1 + r.3 - sheet.mark_w,
-                            w: r.2.max(1) as u32,
-                            h: sheet.mark_w as u32,
-                            color: sheet.accent,
-                        });
+                    if let Some(i) = ins {
+                        i.paint(&t, Part::Frozen(bi), &mut cart, laid, y, viewh, &sheet, &mut gs);
                     }
                 }
                 y += lh + gap_after(bi, lh);
             }
             frame.push((u64::MAX, y, open_h));
-            if y + open_h >= 0 && y <= viewh {
-                for fr in sel_rows.iter().filter(|fr| fr.block == usize::MAX) {
-                    if let Some(line) = laid_line_for(&open_laid, fr.item, fr.row) {
-                        cart.ops.push(cartoon::Op::Rect {
-                            x: 0,
-                            y: y + line.0,
-                            w: w as u32,
-                            h: line.1 as u32,
-                            color: sheet.sel_bg,
-                        });
+            let py = y + open_laid.height;
+            for (part, laid, y) in [(Part::Open, &open_laid, y), (Part::Tail, &pending_laid, py)] {
+                if y + laid.height >= 0 && y <= viewh {
+                    render_block(&mut cart, laid, y, &mut gs);
+                    if let Some(i) = ins {
+                        i.paint(&t, part, &mut cart, laid, y, viewh, &sheet, &mut gs);
                     }
                 }
-                render_block(&mut cart, &open_laid, y, &mut gs);
-                if let Some(r) = run_mark(mode, sel.as_ref(), &flat, usize::MAX, &open_laid) {
-                    cart.ops.push(cartoon::Op::Rect {
-                        x: r.0,
-                        y: y + r.1 + r.3 - sheet.mark_w,
-                        w: r.2.max(1) as u32,
-                        h: sheet.mark_w as u32,
-                        color: sheet.accent,
-                    });
-                }
             }
-            let py = y + open_laid.height;
-            last_open_laid = Some(open_laid);
-            render_block(&mut cart, &pending_laid, py, &mut gs);
-            // The cursor: a beam at the pending column (Insert ink; Normal
-            // renders it hollow-dim -- the mode is visible at a glance).
-            let (cx, cy, ch2) = cursor_pos(&pending_laid, t.pending_col(), &sheet);
-            let ccol = if mode == Mode::Insert {
-                sheet.ink
-            } else {
-                sheet.dim
-            };
-            cart.ops.push(cartoon::Op::Rect {
-                x: cx,
-                y: py + cy,
-                w: sheet.mark_w as u32,
-                h: ch2.max(sheet.ipx(4)) as u32,
-                color: ccol,
-            });
+            // The cursor: a beam at the pending column, unless a reader's
+            // caret is shown.
+            if ins.is_none() {
+                let (cx, cy, ch2) = cursor_pos(&pending_laid, t.pending_col(), &sheet);
+                cart.ops.push(cartoon::Op::Rect {
+                    x: cx,
+                    y: py + cy,
+                    w: sheet.mark_w as u32,
+                    h: ch2.max(sheet.ipx(4)) as u32,
+                    color: sheet.ink,
+                });
+            }
             // 7.7: the position indicator, over everything, only while the
             // content overflows (its lane is already reserved).
             if lane_reserved {
@@ -943,6 +875,16 @@ pub extern "C" fn rs_main() -> i64 {
                         h: th as u32,
                         color: sheet.inst.dim,
                     });
+                }
+            }
+
+            #[cfg(feature = "test-mode")]
+            if core::mem::take(&mut say_object) {
+                if let Some(((rx, ry, rw, rh), _, refv)) =
+                    ins.and_then(|i| caret_object(&t, i, &frame, lay_w, &sheet, &mut gs))
+                {
+                    let (gx, gy) = own_origin(troot, chrome.own_pane());
+                    say!("halcyond: object at {} {} {} {} {}", gx + rx, gy + ry, rw, rh, refv);
                 }
             }
 
@@ -1110,7 +1052,7 @@ pub extern "C" fn rs_main() -> i64 {
             status.ensure(&sheet);
             status.pump();
             let notice = status.notice();
-            let sm = statusset::model_from(
+            let mut sm = statusset::model_from(
                 chrome.focused(),
                 chrome.own_pane(),
                 t.cwd(),
@@ -1121,6 +1063,10 @@ pub extern "C" fn rs_main() -> i64 {
                 chrome.pane_count(),
                 chrome.workspaces(),
                 hints.clone(),
+            );
+            sm.mode = DisplayMode::transcript(
+                insp.is_some(),
+                insp.as_ref().is_some_and(|i| i.selection().is_some()),
             );
             status.refresh(&sm, &sheet, &mut gs);
             // HALCYON-INSTRUMENT 8.1: the top rail -- its context is the
@@ -1216,10 +1162,13 @@ pub extern "C" fn rs_main() -> i64 {
                         // still live is the pending line, whose tables the
                         // open block keeps, so no husk is owed.
                         if Some(id) == chrome.own_pane() {
+                            if insp.take().is_some() {
+                                t.set_held(0);
+                                scroll_up = 0;
+                            }
                             t.forget(&alloc::collections::BTreeSet::new());
                             // The last frame's geometry places what is gone.
                             frame.clear();
-                            last_open_laid = None;
                             dirty = true;
                             say!("halcyond: history of pane {} forgotten", id);
                         } else {
@@ -1256,8 +1205,8 @@ pub extern "C" fn rs_main() -> i64 {
             menuset::MenuEvent::Chosen(Action::Command(cmd)) => {
                 menus.close();
                 say!("halcyond: menu ran: {}", cmd);
-                mode = Mode::Insert;
-                sel = None;
+                insp = None;
+                t.set_held(0);
                 scroll_up = 0;
                 dirty = true;
                 // ^E ^U first (SA-8): ut's line editor takes them as
@@ -1351,9 +1300,11 @@ pub extern "C" fn rs_main() -> i64 {
                         // The console renders its own Transcript directly (no
                         // pts host to re-emit): re-theme it in place.
                         t.remap_palette(old_term, sheet.theme.terminal);
+                        if let Some(i) = insp.as_mut() {
+                            i.remap_palette(old_term, sheet.theme.terminal);
+                        }
                         cache.clear();
                         frame.clear();
-                        last_open_laid = None;
                         chrome.invalidate();
                         status.invalidate();
                         rail.invalidate();
@@ -1532,246 +1483,64 @@ pub extern "C" fn rs_main() -> i64 {
             match e.kind {
                 TEV_KEY => {
                     if e.value >= 1 {
-                        if mode == Mode::Normal {
-                            // Keep the flat list current before acting: new
-                            // output during Normal mode moves the rows.
-                            halcyond::select::refresh(&t, None, &mut flat, &mut flat_seq, sel.as_mut());
-                            let page_rows = ((h as i32 / gs.mono_cell().1) / 2).max(1);
-                            let act = normal_key(e.code, e.rune);
+                        if let Some(mut i) = insp.take() {
+                            let half = ((h as i32 / gs.mono_cell().1) / 2).max(1);
+                            let act = i.keys.feed(e.code, e.rune, e.mods, e.value);
+                            i.act(&t, act, half, &sheet, &mut gs, |b, gs| {
+                                layout_block(b, lay_w, &sheet, gs)
+                            });
+                            dirty = true;
                             match act {
-                                NormalAct::ScrollLines(n) => {
-                                    // The cursor moves; the view follows at
-                                    // render (Helix, not a scroll wheel).
-                                    if let Some(s) = sel.as_mut() {
-                                        s.mv(-n, flat.len());
-                                    }
-                                    dirty = true;
+                                Act::Yank => {
+                                    yank_buf = i.yank(&t).into_bytes();
+                                    say!("halcyond: yanked {} bytes", yank_buf.len());
+                                    i.deselect();
                                 }
-                                NormalAct::ScrollHalfPage(n) => {
-                                    if let Some(s) = sel.as_mut() {
-                                        s.mv(-n * page_rows, flat.len());
-                                    }
-                                    dirty = true;
-                                }
-                                NormalAct::Top => {
-                                    if let Some(s) = sel.as_mut() {
-                                        s.cursor = 0;
-                                    }
-                                    dirty = true;
-                                }
-                                NormalAct::Bottom => {
-                                    if let Some(s) = sel.as_mut() {
-                                        s.cursor = flat.len().saturating_sub(1);
-                                    }
-                                    dirty = true;
-                                }
-                                NormalAct::ToggleSelect if e.value == 1 => {
-                                    if let Some(s) = sel.as_mut() {
-                                        s.toggle_anchor();
-                                    }
-                                    dirty = true;
-                                }
-                                NormalAct::Yank => {
-                                    if let Some(s) = sel.as_ref() {
-                                        let text = s.yank(&t, &flat);
-                                        yank_buf.clear();
-                                        yank_buf.extend_from_slice(text.as_bytes());
-                                        say!("halcyond: yanked {} bytes", yank_buf.len());
-                                    }
-                                    if let Some(s) = sel.as_mut() {
-                                        s.anchor = None;
-                                    }
-                                    dirty = true;
-                                }
-                                NormalAct::Paste if e.value == 1 => {
-                                    // Paste = type the register into the
-                                    // prompt: back to Insert, re-anchored.
-                                    mode = Mode::Insert;
-                                    sel = None;
-                                    scroll_up = 0;
-                                    if !yank_buf.is_empty() {
-                                        feed_pending.extend_from_slice(&yank_buf);
-                                        feed_drain(
-                                            feed,
-                                            &mut feed_pending,
-                                            &mut feed_dropped,
-                                            &mut feed_logged,
-                                        );
-                                    }
-                                    dirty = true;
-                                }
-                                NormalAct::Collapse => {
-                                    if let Some(s) = sel.as_mut() {
-                                        s.anchor = None;
-                                    }
-                                    dirty = true;
-                                }
-                                NormalAct::ToInsert => {
-                                    mode = Mode::Insert;
-                                    sel = None;
-                                    scroll_up = 0;
-                                    dirty = true;
-                                }
-                                NormalAct::NextRun | NormalAct::PrevRun => {
-                                    // H-3c: step the obj-run selection
-                                    // (across rows); the view follows.
-                                    let fwd = act == NormalAct::NextRun;
-                                    if let Some(s) = sel.as_mut() {
-                                        if let Some((row, obj)) =
-                                            step_run(&t, &flat, s.cursor, s.obj, fwd)
-                                        {
-                                            s.cursor = row;
-                                            s.anchor = None;
-                                            s.obj = Some(obj);
-                                        }
-                                    }
-                                    dirty = true;
-                                    // Test builds: say the selected run's
-                                    // CURRENT display rect + the mono row
-                                    // height -- the lever's click leg aims
-                                    // at it (this line itself scrolls the
-                                    // transcript by one such row; the
-                                    // witness subtracts it).
-                                    #[cfg(feature = "test-mode")]
-                                    {
-                                        let at = sel.as_ref().and_then(|s| {
-                                            flat.get(s.cursor).map(|fr| (*fr, s.obj))
-                                        });
-                                        if let Some((fr, Some(obj))) = at {
-                                            let key = if fr.block == usize::MAX {
-                                                Some(u64::MAX)
-                                            } else {
-                                                t.frozen_blocks().get(fr.block).map(|b| b.id)
-                                            };
-                                            let by = key.and_then(|k| {
-                                                frame.iter().find(|f| f.0 == k).map(|f| f.1)
-                                            });
-                                            let rect = if fr.block == usize::MAX {
-                                                last_open_laid
-                                                    .as_ref()
-                                                    .and_then(|l| run_rect(l, fr.item, fr.row, obj))
-                                            } else {
-                                                t.frozen_blocks().get(fr.block).and_then(|b| {
-                                                    let laid =
-                                                        cache.get(b, w as i32, &sheet, &mut gs);
-                                                    run_rect(laid, fr.item, fr.row, obj)
-                                                })
-                                            };
-                                            if let (Some(by), Some((rx, ry, rw, rh))) = (by, rect) {
-                                                let (gx, gy) = chrome
-                                                    .own_pane()
-                                                    .and_then(|id| {
-                                                        chromeset::read_file(
-                                                            troot,
-                                                            &alloc::format!("pane/{}/geometry", id),
-                                                        )
-                                                    })
-                                                    .and_then(|s| halcyond::chrome::parse_rect(&s))
-                                                    .map(|r| (r.0 as i32, r.1 as i32))
-                                                    .unwrap_or((0, 0));
-                                                say!(
-                                                    "halcyond: run at {} {} {} {} rowh {}",
-                                                    gx + rx,
-                                                    gy + by + ry,
-                                                    rw,
-                                                    rh,
-                                                    gs.mono_cell().1
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                NormalAct::Act if e.value == 1 => {
-                                    // H-3c: the verb menu for the selected
-                                    // run (the row's first when none is),
-                                    // anchored under the run as the last
-                                    // frame laid it.
-                                    let at = sel
-                                        .as_ref()
-                                        .and_then(|s| flat.get(s.cursor).map(|fr| (*fr, s.obj)));
-                                    if let Some((fr, cur)) = at {
-                                        let obj = cur
-                                            .or_else(|| runs_on_row(&t, fr).first().map(|r| r.obj));
-                                        // Nothing to act on is said in test
-                                        // builds: a silent no-op is not a
-                                        // diagnosable outcome on a lever run.
+                                // Type the register into the prompt.
+                                Act::Paste => feed_pending.extend_from_slice(&yank_buf),
+                                Act::ReadOnly => status.notify("READ ONLY", true),
+                                // The menu of the object at the caret, or of
+                                // the first on its row, under it as the last
+                                // frame laid it.
+                                Act::Open => match caret_object(&t, &i, &frame, lay_w, &sheet, &mut gs) {
+                                    Some((r, ty, refv)) => summon(
+                                        troot,
+                                        chrome.own_pane(),
+                                        &mut menus,
+                                        build_menu(&rules, &ty, &refv),
+                                        r.0,
+                                        r.1 + r.3,
+                                        r,
+                                        &sheet,
+                                        &mut gs,
+                                    ),
+                                    None => {
                                         #[cfg(feature = "test-mode")]
-                                        if obj.is_none() {
-                                            say!("halcyond: act: no obj run on row {}/{} (block {} item {})",
-                                                 sel.as_ref().map_or(0, |s| s.cursor), flat.len(), fr.block, fr.item);
-                                        }
-                                        if let Some(obj) = obj {
-                                            if let Some(s) = sel.as_mut() {
-                                                s.obj = Some(obj);
-                                            }
-                                            dirty = true;
-                                            let key = if fr.block == usize::MAX {
-                                                Some(u64::MAX)
-                                            } else {
-                                                t.frozen_blocks().get(fr.block).map(|b| b.id)
-                                            };
-                                            let by = key.and_then(|k| {
-                                                frame.iter().find(|f| f.0 == k).map(|f| f.1)
-                                            });
-                                            let rect = if fr.block == usize::MAX {
-                                                last_open_laid
-                                                    .as_ref()
-                                                    .and_then(|l| run_rect(l, fr.item, fr.row, obj))
-                                            } else {
-                                                match t.frozen_blocks().get(fr.block) {
-                                                    Some(b) => {
-                                                        let laid =
-                                                            cache.get(b, w as i32, &sheet, &mut gs);
-                                                        run_rect(laid, fr.item, fr.row, obj)
-                                                    }
-                                                    None => None,
-                                                }
-                                            };
-                                            #[cfg(feature = "test-mode")]
-                                            if by.is_none() || rect.is_none() {
-                                                say!("halcyond: act: obj {} unplaced (frame-y {:?} rect {:?})", obj, by, rect);
-                                            }
-                                            if let (Some(by), Some((rx, ry, rw, rh))) = (by, rect) {
-                                                if let Some((ty, refv)) = obj_of(&t, fr.block, obj)
-                                                {
-                                                    let model = build_menu(&rules, ty, refv);
-                                                    summon(
-                                                        troot,
-                                                        chrome.own_pane(),
-                                                        &mut menus,
-                                                        model,
-                                                        rx,
-                                                        by + ry + rh,
-                                                        (rx, by + ry, rw, rh),
-                                                        &sheet,
-                                                        &mut gs,
-                                                    );
-                                                }
-                                            }
-                                        }
+                                        say!("halcyond: act: no object on row {}/{}", i.caret().0, i.row_count());
                                     }
-                                }
-                                // An autorepeat of a one-shot is not another
-                                // press: the press acted (a held Enter would
-                                // re-summon the menu at the repeat rate -- the
-                                // H-3c-2 round F6); movement keys repeat.
-                                NormalAct::None
-                                | NormalAct::Act
-                                | NormalAct::Paste
-                                | NormalAct::ToggleSelect => {}
+                                },
+                                #[cfg(feature = "test-mode")]
+                                Act::Move(Motion::NextObject | Motion::PrevObject, _) => say_object = true,
+                                _ => {}
+                            }
+                            if matches!(act, Act::Insert | Act::Paste) {
+                                t.set_held(0);
+                                scroll_up = 0;
+                                feed_drain(feed, &mut feed_pending, &mut feed_dropped, &mut feed_logged);
+                            } else {
+                                insp = Some(i);
                             }
                         } else if e.rune == 0x1b {
-                            // Esc enters Normal (the Helix-modal boundary;
-                            // full-screen ESC consumers live in raw-VT
-                            // panes, H-3). The cursor starts on the newest
-                            // row -- of everything printed so far: the
-                            // console mirror is drained FIRST, so output the
-                            // shell has already written (and the user has
-                            // seen on any other path) is in the rows the
-                            // cursor lands on. Keys are serviced before the
-                            // drain within a pass; without this, an Esc sent
-                            // right after a command's output froze the view
-                            // one command behind (the H-3c lever caught it).
+                            // Esc begins an inspection (the Helix-modal
+                            // boundary; full-screen ESC consumers live in
+                            // raw-VT panes, H-3) of everything printed so
+                            // far: the console mirror is drained FIRST, so
+                            // output the shell has already written (and the
+                            // user has seen on any other path) is in it. Keys
+                            // are serviced before the drain within a pass;
+                            // without this, an Esc sent right after a
+                            // command's output froze the view one command
+                            // behind (the H-3c lever caught it).
                             drain_console(
                                 drain,
                                 &mut t,
@@ -1779,13 +1548,10 @@ pub extern "C" fn rs_main() -> i64 {
                                 &mut drain_eof,
                                 &mut pending_exit,
                             );
-                            mode = Mode::Normal;
-                            flat_seq = t.seq;
-                            flat = halcyond::select::flatten(&t);
-                            sel = Some(halcyond::select::Sel::at_end(
-                                flat.len(),
-                                halcyond::select::Stamp::of(&t, &flat),
-                            ));
+                            let tail = pending_block(t.pending_line(), &t.open_block().styles);
+                            let i = Inspection::new(&t, tail, (0, 0, t.pending_col()));
+                            t.set_held(i.cost());
+                            insp = Some(i);
                             dirty = true;
                         } else {
                             keybuf.clear();
@@ -1813,55 +1579,31 @@ pub extern "C" fn rs_main() -> i64 {
                     // obj run's glyphs -- as the last frame laid them --
                     // opens its verb menu at the pointer.
                     if e.code == BTN_LEFT && e.value == 1 {
+                        let hit = frame.iter().find(|f| ptr.1 >= f.1 && ptr.1 < f.1 + f.2);
+                        let found = hit.and_then(|&(id, by, _)| {
+                            let b = match (id, insp.as_ref()) {
+                                (u64::MAX, Some(i)) => i.block(&t, Part::Open)?,
+                                (u64::MAX, None) => t.open_block(),
+                                _ => t.frozen_blocks().iter().find(|b| b.id == id)?,
+                            };
+                            let laid = layout_block(b, lay_w, &sheet, &mut gs);
+                            let ((rx, ry, rw, rh), ty, refv) = obj_under(b, &laid, ptr.0, ptr.1 - by)?;
+                            Some(((rx, by + ry, rw, rh), ty, refv))
+                        });
                         #[cfg(feature = "test-mode")]
-                        let mut opened: Option<alloc::string::String> = None;
-                        let hit = frame
-                            .iter()
-                            .find(|f| ptr.1 >= f.1 && ptr.1 < f.1 + f.2)
-                            .copied();
-                        if let Some((id, by, _)) = hit {
-                            let block = if id == u64::MAX {
-                                Some(usize::MAX)
-                            } else {
-                                t.frozen_blocks().iter().position(|b| b.id == id)
-                            };
-                            let found = match block {
-                                Some(usize::MAX) => last_open_laid.as_ref().and_then(|l| {
-                                    hit_run(l, ptr.0, ptr.1 - by)
-                                        .map(|(i, r, o)| (i, r, o, run_rect(l, i, r, o)))
-                                }),
-                                Some(bi) => match t.frozen_blocks().get(bi) {
-                                    Some(b) => {
-                                        let laid = cache.get(b, w as i32, &sheet, &mut gs);
-                                        hit_run(laid, ptr.0, ptr.1 - by)
-                                            .map(|(i, r, o)| (i, r, o, run_rect(laid, i, r, o)))
-                                    }
-                                    None => None,
-                                },
-                                None => None,
-                            };
-                            if let (Some(bi), Some((_, _, obj, Some((rx, ry, rw, rh))))) =
-                                (block, found)
-                            {
-                                if let Some((ty, refv)) = obj_of(&t, bi, obj) {
-                                    #[cfg(feature = "test-mode")]
-                                    {
-                                        opened = Some(alloc::format!("{} {}", ty, refv));
-                                    }
-                                    let model = build_menu(&rules, ty, refv);
-                                    summon(
-                                        troot,
-                                        chrome.own_pane(),
-                                        &mut menus,
-                                        model,
-                                        ptr.0,
-                                        ptr.1,
-                                        (rx, by + ry, rw, rh),
-                                        &sheet,
-                                        &mut gs,
-                                    );
-                                }
-                            }
+                        let opened = found.as_ref().map(|(_, ty, refv)| alloc::format!("{} {}", ty, refv));
+                        if let Some((run, ty, refv)) = found {
+                            summon(
+                                troot,
+                                chrome.own_pane(),
+                                &mut menus,
+                                build_menu(&rules, &ty, &refv),
+                                ptr.0,
+                                ptr.1,
+                                run,
+                                &sheet,
+                                &mut gs,
+                            );
                         }
                         // The receiver's witness: the compositor says
                         // nothing for a press it delivers to content, and
@@ -1944,8 +1686,7 @@ pub extern "C" fn rs_main() -> i64 {
         // The place cap tracks the live atlas (F4): recomputed from the
         // current display-scaled atlas bound so a large scanout shrinks the
         // place footprint instead of OOMing the shared heap.
-        if serve_places(&mut places, place_cap_for(gs.evict_pages()), mode, &mut t,
-                        &mut flat, &mut flat_seq, &mut sel, &mut placed_quiet) {
+        if serve_places(&mut places, place_cap_for(gs.evict_pages()), &mut t, &mut placed_quiet) {
             dirty = true;
         }
     }
@@ -1953,15 +1694,10 @@ pub extern "C" fn rs_main() -> i64 {
 
 /// One non-blocking pass of the inline-media place channel: each completed
 /// raster freezes into the transcript. True when one came (repaint).
-#[allow(clippy::too_many_arguments)]
 fn serve_places(
     places: &mut Option<placesrv::PlaceServer>,
     place_cap: u64,
-    mode: Mode,
     t: &mut Transcript,
-    flat: &mut Vec<FlatRow>,
-    flat_seq: &mut u64,
-    sel: &mut Option<Sel>,
     placed_quiet: &mut halcyond::paneroute::Quiet,
 ) -> bool {
     let Some(p) = places.as_mut() else {
@@ -1972,22 +1708,7 @@ fn serve_places(
     let mut came = false;
     for img in p.take_completed() {
         let (iw, ih, n) = (img.w, img.h, img.argb.len());
-        // The image freezes IN FRONT of the open block's rows -- the one
-        // insert this transcript makes mid-list. Bring the selection current,
-        // then move the rows at or past the insertion point down with their
-        // content.
-        let at = match (mode, sel.is_some()) {
-            (Mode::Normal, true) => {
-                halcyond::select::refresh(t, None, flat, flat_seq, sel.as_mut());
-                Some(t.frozen_blocks().iter().map(|b| b.flat_rows()).sum::<usize>())
-            }
-            _ => None,
-        };
-        if t.inject_image(img.w, img.h, img.argb) {
-            if let (Some(at), Some(s)) = (at, sel.as_mut()) {
-                s.shift_from(at, 1);
-            }
-        }
+        t.inject_image(img.w, img.h, img.argb);
         came = true;
         if let Some(k) = placed_quiet.next() {
             say!("halcyond: inline image placed ({}x{}, {} px; I-47; {} so far)", iw, ih, n, k);

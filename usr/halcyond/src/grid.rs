@@ -197,10 +197,8 @@ impl Grid {
     /// Without it (the alt screen, which the TUI repaints, and either screen's
     /// last frame while the other's first paint is on its way) the overlapping
     /// top-left block is preserved, the grown region blanked, and the
-    /// cursor clamped into the new dims. Returns how many rows the reflow
-    /// dropped off the top (0 without it): they have left the grid, but no
-    /// ScrollOff has carried them yet.
-    pub fn resize(&mut self, cols: usize, rows: usize, reflow: bool) -> usize {
+    /// cursor clamped into the new dims.
+    pub fn resize(&mut self, cols: usize, rows: usize, reflow: bool) {
         if reflow && cols > 0 && rows > 0 {
             let (cr, cc, cv) = self.cursor();
             let rf = vt::reflow(
@@ -220,7 +218,7 @@ impl Grid {
             self.rows = rows;
             self.cursor = (rf.cursor.1 as u16, rf.cursor.0.min(cols - 1) as u16, cv);
             self.top_continues = rf.scrolled.is_empty() && rf.top_continues;
-            return rf.scrolled.len();
+            return;
         }
         let blank = self.blank();
         let mut next = vec![blank; cols * rows];
@@ -247,7 +245,6 @@ impl Grid {
             cc.min(cols.saturating_sub(1) as u16),
             cv,
         );
-        0
     }
 }
 

@@ -365,7 +365,7 @@ expect {
 #
 # The shell tile (A, focused) lists /lib/halcyon: its path objects land in
 # its transcript ("presents objs", A's first -- the prompt presents none). Esc enters the transcript's
-# Normal mode, `b` selects the previous obj run (the last listed entry), Enter
+# Normal mode, `[o` steps to the previous object (the last listed entry), Enter
 # summons its verb menu -- placed by the SESSION compositor (the menu role +
 # the place verb now admit the declared seat) -- and Enter on the menu's first
 # item (`ls`) types `ls -l -- '<path>'` into the tile as ONE Text record.
@@ -396,17 +396,17 @@ expect {
     timeout { lc_fail "H-4d menu: Esc did not enter Normal mode in tile $A (the key never reached the tile, or its VT is on the alt screen)" }
     eof { lc_fail "qemu exited on Esc" }
 }
-if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k b} err]} {
-    lc_fail "qmp-sendtext menu key b failed: $err"
+if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp {[o}} err]} {
+    lc_fail "qmp-sendtext menu keys \[o failed: $err"
 }
 expect {
-    -re "halcyond: session tile leaf=$A run -> row (\[0-9\]+) obj (\[0-9\]+)" {
-        lc_step "H-4d menu: b selected obj $expect_out(2,string) on row $expect_out(1,string)"
+    -re "halcyond: session tile leaf=$A object -> row (\[0-9\]+) path (\[^\r\n\]+)\[\r\n\]" {
+        lc_step "H-4d menu: \[o went to $expect_out(2,string) on row $expect_out(1,string)"
     }
-    -re "halcyond: session tile leaf=$A no run back" { lc_fail "H-4d menu: b found no obj run before the cursor (the ls objects are not in the flat rows)" }
-    -re {EXTINCTION:} { lc_extinction_fail "extinction on b" }
-    timeout { lc_fail "H-4d menu: no run-step line after b (Normal mode did not take the key)" }
-    eof { lc_fail "qemu exited on b" }
+    -re "halcyond: session tile leaf=$A no object that way" { lc_fail "H-4d menu: \[o found no object before the caret (the ls objects are not in the inspected rows)" }
+    -re {EXTINCTION:} { lc_extinction_fail "extinction on \[o" }
+    timeout { lc_fail "H-4d menu: no object line after \[o (Normal mode did not take the keys)" }
+    eof { lc_fail "qemu exited on \[o" }
 }
 if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k ret} err]} {
     lc_fail "qmp-sendtext menu key ret failed: $err"
@@ -418,7 +418,7 @@ expect {
     -re {halcyond: menu (surface failed|place refused)} { lc_fail "H-4d menu: the session compositor could not summon a menu: $expect_out(0,string) (the menu role / place verb refused the declared seat)" }
     -re {halcyond: session tile leaf=[0-9]+ act: } { lc_fail "H-4d menu: Enter found no obj run to act on: $expect_out(0,string)" }
     -re {EXTINCTION:} { lc_extinction_fail "extinction summoning the menu" }
-    timeout { lc_fail "H-4d menu: no menu placement after Esc, b, Enter in the shell tile" }
+    timeout { lc_fail "H-4d menu: no menu placement after Esc, \[o, Enter in the shell tile" }
     eof { lc_fail "qemu exited summoning the menu" }
 }
 after 800

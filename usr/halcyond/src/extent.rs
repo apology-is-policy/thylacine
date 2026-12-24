@@ -133,39 +133,51 @@ pub struct Span {
     pub h: i32,
 }
 
-/// The pieces of columns `a..b` of a row, one per laid line it wrapped onto.
-/// What lies past the last glyph -- the row's end, the part of a `pre` line cut
-/// at its box -- is one blank there. An image is one piece, whatever the columns.
-#[allow(clippy::too_many_arguments)]
-pub fn spans(
+/// What columns `a..b` of the row on line `i` cover there, if anything. What
+/// lies past the last glyph -- the row's end, the part of a `pre` line cut at
+/// its box -- is one blank on the row's last line. An image is one piece,
+/// whatever the columns.
+pub fn span_on(
     laid: &LaidBlock,
-    item: usize,
-    sub: usize,
+    i: usize,
     a: usize,
     b: usize,
     sheet: &Sheet,
     gs: &mut GlyphSource,
-) -> Vec<Span> {
-    let mut out = Vec::new();
-    for (i, l) in laid.lines.iter().enumerate() {
-        if !shows(l, item, sub) {
-            continue;
-        }
-        let (lo, hi) = columns(l);
-        let (from, to) = if ends_row(laid, i) {
-            (a.max(lo).min(hi), b.min(hi + 1))
-        } else {
-            (a.max(lo), b.min(hi))
-        };
-        if a >= b || from >= to {
-            continue;
-        }
-        let blank = blank_w(l, sheet, gs);
-        let (x0, x1) = (col_x(l, from, blank).0, col_x(l, to - 1, blank).1);
-        let (y, h) = line_box(laid, i, sheet);
-        out.push(Span { line: i, a: from, b: to, x: x0, y, w: (x1 - x0).max(1), h });
+) -> Option<Span> {
+    let l = &laid.lines[i];
+    let (lo, hi) = columns(l);
+    let (from, to) = if ends_row(laid, i) {
+        (a.max(lo).min(hi), b.min(hi + 1))
+    } else {
+        (a.max(lo), b.min(hi))
+    };
+    if a >= b || from >= to {
+        return None;
     }
-    out
+    let blank = blank_w(l, sheet, gs);
+    let (x0, x1) = (col_x(l, from, blank).0, col_x(l, to - 1, blank).1);
+    let (y, h) = line_box(laid, i, sheet);
+    Some(Span { line: i, a: from, b: to, x: x0, y, w: (x1 - x0).max(1), h })
+}
+
+/// The box around columns `a..b` of a row, over every line it wrapped onto:
+/// x, y, width and height, block-relative.
+pub fn bounds(
+    laid: &LaidBlock,
+    (item, sub): (usize, usize),
+    (a, b): (usize, usize),
+    sheet: &Sheet,
+    gs: &mut GlyphSource,
+) -> Option<(i32, i32, i32, i32)> {
+    let mut all: Option<(i32, i32, i32, i32)> = None;
+    for i in (0..laid.lines.len()).filter(|&i| shows(&laid.lines[i], item, sub)) {
+        if let Some(s) = span_on(laid, i, a, b, sheet, gs) {
+            let (x0, y0, x1, y1) = all.unwrap_or((s.x, s.y, s.x + s.w, s.y + s.h));
+            all = Some((x0.min(s.x), y0.min(s.y), x1.max(s.x + s.w), y1.max(s.y + s.h)));
+        }
+    }
+    all.map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Fill `s` in `bg` and draw its characters again in `ink`. An image is
@@ -228,6 +240,29 @@ mod tests {
 
     use beacon::wire::{self, Op as BOp};
     use libhalcyon::instrument::{Bundle, Profile};
+
+    /// The pieces of columns `a..b` of a row, one per laid line it wrapped onto.
+    fn spans(
+        laid: &LaidBlock,
+        item: usize,
+        sub: usize,
+        a: usize,
+        b: usize,
+        sheet: &Sheet,
+        gs: &mut GlyphSource,
+    ) -> Vec<Span> {
+        let on = (0..laid.lines.len()).filter(|&i| shows(&laid.lines[i], item, sub));
+        let all: Vec<Span> = on.filter_map(|i| span_on(laid, i, a, b, sheet, gs)).collect();
+        let boxed = all.iter().fold(None, |acc: Option<(i32, i32, i32, i32)>, s| {
+            let (x0, y0, x1, y1) = acc.unwrap_or((i32::MAX, i32::MAX, i32::MIN, i32::MIN));
+            Some((x0.min(s.x), y0.min(s.y), x1.max(s.x + s.w), y1.max(s.y + s.h)))
+        });
+        assert_eq!(
+            bounds(laid, (item, sub), (a, b), sheet, gs),
+            boxed.map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0)),
+        );
+        all
+    }
 
     fn sheets() -> [Sheet; 2] {
         [daylight_sheet(100), sheet_for(&Bundle::builtin(Profile::Instrument), 100, 1280)]

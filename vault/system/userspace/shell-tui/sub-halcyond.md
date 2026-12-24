@@ -25,7 +25,6 @@ code:
   - usr/halcyond/src/layout.rs
   - usr/halcyond/src/raster.rs
   - usr/halcyond/src/input.rs
-  - usr/halcyond/src/select.rs
   - usr/halcyond/src/inspect.rs
   - usr/halcyond/src/extent.rs
   - usr/halcyond/src/chrome.rs
@@ -985,62 +984,13 @@ grid, and the accumulators hold only the state cells are tagged under -- and an
 empty accumulator finalizes to nothing (an empty fence would be a history row
 that no line added).
 
-**The Normal-mode selection follows its rows (TC-1b, HALCYON 14.11.5).** `Sel`'s
-cursor and anchor are flat positions, and both hosts used to clamp them after a
-re-flatten, so a budget eviction moved the selection onto other rows, and yank
-and Enter acted on those. `Sel` now keeps a `select::Stamp` of the list it
-indexes: the transcript's `rows_dropped` (front drops, budget evictions and
-forgets alike, counted by `Item::flat_rows`, the one row rule `select::flatten`
-uses), `rows_left`, `rewraps` and `repaints` (below), and how many leading rows
-were the transcript's. `Sel::rebase` moves a transcript row up by the front
-drops. A live-grid row follows its text. It moves up one per row the grid has
-SHOWN leaving, and one that left is found through the transcript's record of
-the lines scroll-off completed (`ScrollLine { end, added }`, a ring of
-`SCROLL_LINES_MAX` = 1024). `Transcript::scrolled_row` counts back from the end
-to the history row its line joined (`ScrolledRow::History`: both halves of a
-wrapped line, a pre line joining its fence), the grid's first row while its
-line is still held (`Held`), nothing once forgotten or evicted (`Gone`), the old
-end-anchored estimate past the ring (`Unknown`), or, for a number no row has
-reached yet, `Ahead`, which the rebase reports and the tile restarts at the
-prompt. Counting back is exact only because every history row a tile holds
-arrives through such a line.
-
-The count is two counters. `rows_scrolled()` is the live count: the rows
-`push_scrolled_rows` took off the grid, plus `rows_shed`, the rows the mirror's
-own reflow dropped at a resize that have not arrived yet (a ScrollOff consumes
-`rows_shed` before it raises the count). `rows_left` is the published count the
-stamp reads: `note_grid_moved` sets it to `rows_scrolled()` at the end of every
-CellDiff, and `note_grid_shed` moves it at the mirror's reflow. A ScrollOff and
-its repaint can straddle reads, and the session paints between them, so rows
-alone move no end until the repaint shows them gone. A shed of n adds n to
-`rows_left` but only n - min(n, k) to `rows_shed`, where k = `rows_scrolled()` -
-`rows_left` counts the rows that arrived ahead of their repaint (the grid's top
-k rows, here already). So `rows_shed` > 0 implies k = 0, and every grid end's
-`rows_left` + g is its text's number in the ring. The producer answers each
-resize it applies with a `WinsizeAck` and then a full repaint
-([[sub-kaua-term]]). That acknowledged repaint at the grid's dims settles the
-mirror's guess (`settle_grid_shed`: kaua-term coalesces resizes and can be ahead
-of the mirror): the ends move DOWN by the rows the producer kept, and one moved
-past the grid's last row is reported. A width change, on either screen (the
-producer re-cuts its main screen beneath the alt screen), opens a re-cut window
-(`rewraps` odd) until that repaint. Rows cut at other widths are no distance, so
-the grid ends keep their places, a run goes at the grid's first repaint
-(`repaints`; every repaint in the window bumps `seq`), and the settle restarts
-the ends at the prompt. An acknowledged reply at another width opens the window
-again, because the ack names no resize. `Tile::resize_selected` slides the grid
-ends with their rows at a height change (by the `rows_left` delta), restarts at
-the prompt those on rows it slid past or cut off, and restarts all of them at a
-width change. A selection whose row went moves to the oldest row left; a grid
-end that left the grid drops its run.
-
 After a full-screen app exits, the mode flip arrives ahead of the main screen's
 repaint, and until that repaint lands (`Tile::screen_pending`, set at a flip and
 cleared by the next CellDiff) the grid holds the app's last frame.
 `Tile::normal_screen_shown` is false then, so the session's Esc gate
-(`Tile::modal_key`; an Esc press enters Normal mode, and a held Esc's repeats
-in Insert are the program's) leaves Esc to the app, and a resize crops the
-frame rather than reflowing it: a reflow would count rows that never left the
-normal screen. Starting an app is the mirror of it: the flip to the alt screen
+(`Tile::modal_key`; an Esc press begins an inspection, and a held Esc's repeats
+before one are the program's) leaves Esc to the app, and a resize crops the
+frame rather than reflowing it. Starting an app is the mirror of it: the flip to the alt screen
 arrives ahead of the app's first paint, and until that lands the grid still
 holds the shell's screen, while keys and a resize are already the app's. The
 render paints what the grid holds (`Tile::holds_normal_frame`, true when the
@@ -1049,14 +999,7 @@ and the shell's last frame as it was, proportional on the sheet's ground. The
 producer's diff of that frame carries the main screen's wrap flags
 ([[sub-kaua-term]]), so its soft-wrapped rows stay joined. The held-fragment
 flush and the ScreenErased pin still ask the mode, since they read the
-producer's state. The
-console's one mid-list insert (a placed inline image freezes in front of the
-open block's rows) is followed by `Sel::shift_from`. `select::refresh` is the
-one re-flatten and rebase: both hosts call it before a key and before a paint,
-and it re-reads on a `seq` change or a grid height change. Every transcript
-entry point that changes the flat list bumps `seq`; before TC-1b, scroll-off, a
-held half's flush and a budget re-share did not, so a tile's list could index
-blocks the budget had already dropped until the next Beacon frame arrived.
+producer's state.
 
 **Beacon presentation rides the span serial, parser-free (H-4d).** A tile renders
 obj/em/hdr markup over its cell grid without a second Beacon parser: the producer
@@ -1074,9 +1017,7 @@ the alt screen where no span is read). `push_scrolled_rows(rows, &spans)` carrie
 the tags into scrollback, and `local_obj` copies the open block's obj into the
 landing block -- through a `BTreeMap` remap cache (B-F3) -- so a scrolled row keeps
 its reference. `Transcript::{span_tag, block_by_id, obj_in_block}` and
-`Tile::{grid_runs, grid_run, grid_run_obj, grid_hit}` (the GRID_KEY render arms)
-are the readers; `select::flatten_with_grid` folds the grid tail into selection as
-a `GRID_BLOCK`.
+`Tile::{grid_run, grid_run_obj, grid_hit}` are the readers, for a click.
 
 **An aside is a frame the layout draws, not an item (2026-09-29; BEACON.md 12.2,
 HALCYON-VISUAL 8.4, `dec-2026-09-28-beacon-aside`).** Beacon's `aside` is a
@@ -1115,9 +1056,8 @@ over a run of empty episode-0 lines between two items of that same frame. A
 bridged `pre` stays ONE island, its empty rows laid as empty pre rows. That
 fixes the old split: a code block with a blank line in it showed as two islands
 in a tile. A bridged aside line is the passage's paragraph break. The rejected
-alternative absorbed the blank rows into the item. That removed history rows
-after the fact, and `Sel::rebase` maps a history anchor by the front drops, so
-an anchor on an absorbed row would have landed on the wrong row.
+alternative absorbed the blank rows into the item, which removed history rows
+after the fact.
 
 `layout_block_media` opens an aside's frame with a `pre`'s top margin, collapsed
 with the pending bottom (after a prompt, the prompt's own gap), then the hairline
@@ -1135,11 +1075,13 @@ that straddles the scrollback edge is laid as two frames, because the history's
 block and the live block are laid apart; a `pre` always was. A byte-fed aside cut
 by the cap's continuation is likewise two frames, one per block.
 
-### The frozen view, and where its characters are (HI-3; not wired in yet)
+### The frozen view, and where its characters are (HI-3)
 
-`inspect.rs` and `extent.rs` are the text a caret will move through and its place
-on the screen. Neither renderer uses them yet: what runs is the row selection
-described around this section, which they replace.
+`inspect.rs` and `extent.rs` are the text a reader's caret moves through and its
+place on the screen, for a session tile (`Tile.insp`) and the console renderer
+alike. They replaced a row selection that followed the moving rows by counting
+what scrolled, what a resize shed and what a repaint settled; every one of those
+counters went with it.
 
 **`Inspection` freezes a view instead of following a moving one.** It copies the
 open block and one block that stands for what follows it (a tile's live grid, the
@@ -1148,10 +1090,32 @@ is made once, so a position is a (row, column) that never has to be moved. The
 budget still drops whole blocks from the transcript's front; `rows_dropped` and
 `blocks_dropped` say how many since entry, and rows below that have no text.
 `settle` moves a caret off a dropped row to the oldest one left, clears a selection
-that lost an end, and says so once.
+that lost an end, and latches that for the host's HISTORY EXPIRED (`take_expired`).
+The copies are charged to the transcript's budget (`Transcript::set_held`, 0 when
+the inspection ends): a budget that is full drops its oldest blocks for them.
 
-**A row is one logical line.** A `pre` is one row per line now, in the old row
-selection too; `Item::flat_rows` is the one rule the list and the drop count share.
+**The render shows the view in place of everything live.** `Tile::render` takes the
+first `frozen_left` blocks, the two copies, and the pin and the ended line as they
+were at entry, over an app's alternate screen too. It paints with the same walk, so
+Escape changes nothing on the screen but the caret, and nothing that reaches the
+tile afterwards changes it: output, a zone cut, a resize of the grid, an app, a
+clear, a placed image, the program's end. A block frozen since entry is not shown
+twice: it is the open copy already. The program's caret and its blink are off, and
+an open synchronized frame does not hold the paint (`Tile::{holds, waits}`), for
+none of it is shown. `follow` brings the caret's displayed line into view.
+`Inspection::paint` draws over the laid text, one line at a time and only those in
+view: the selection's fill, then NOR's block or, while selecting, an outline of the
+moving end, then the ember mark under an object the caret is on. The colours are
+`DisplayMode::colors`.
+
+**The keys are one machine** (`input::Keys`, held by the inspection so both hosts and
+every new inspection share it): a count, a prefix (`g`, `]`, `[`), and `Act`. A motion
+repeats while held; digits, prefixes and everything else act once a press. A key
+that does not complete a prefix is consumed with it. Nora's and Helix's editing keys
+are `Act::ReadOnly`, which the bar says. `Inspection::act` does the view's share; a
+host does Insert, Paste, Yank, Open and ReadOnly.
+
+**A row is one logical line.** A `pre` is one row per line; `Item::flat_rows` is the one rule the list and the drop count share.
 A table row reads as it stood on the terminal, its cells at their source columns.
 An image is one position with no text. Word motion is [[sub-textnav]]'s.
 
@@ -1167,33 +1131,31 @@ stands on a line with no glyph, and an inline image now lays a line of its own
 
 A session tile spawns its `kaua-term` with `--beacon rich`, so the shell it hosts
 emits the frames the SpanMap reads. Beyond hosting, the tile carries a modal
-interaction of its own. `Mode` is `Insert` (keys flow to the pts) or `Normal` (a
-selection state): Esc enters Normal, but only when the VT is on its normal screen
--- a full-screen app owns Esc -- and a `Record::Mode(AltScreen)` (the app switching
-TO full-screen) leaves Normal on the spot (B-F5), so a selection cannot outlive the
-screen it was made on. Since s7 F3, that same ingest point -- where `Record::Mode`
+interaction of its own. Keys flow to the pts until Esc begins an inspection (the
+section above), but only when the VT is on its normal screen -- a full-screen app
+owns Esc. From then on every key is the transcript's, whatever the program does to
+its screen, until `i`, a chosen menu command or Super+K. A tile whose program has
+ended is inspected the same way. Since s7 F3, the ingest point -- where `Record::Mode`
 is matched just before `tile.apply(rec)` -- emits a test-mode
 `halcyond: session tile leaf=<n> screenmode -> AltScreen`/`-> Normal` witness: a
 `#[cfg(feature = "test-mode")]` `say!`, inert without the feature and with no
 render effect either way, that gives the compositor-side proof a hosted app (nora)
 entered its alt screen and restored it -- observed at the compositor's ingest,
-distinct from the child's own EXIT markers on the serial ([[sub-nora-host]]). `normal_input` is the navigator -- the console's
-Normal keys minus yank/paste, moving a cursor that starts on the grid's prompt row
-with the view following it (`render(.., &mut scroll_up, Option<Mark>)`: the
-selection band and the ember underline). `Sel` is the selection; `Tile.frame`
-records the last render's block placement so `Tile::hit` / `grid_hit` turn a
-`click` at display coordinates into a block or a grid run. Since the tail went
+distinct from the child's own EXIT markers on the serial ([[sub-nora-host]]). `normal_input` hands a key to `Tile::inspect_key` and does the
+host's share. `y` only ends the selection there and `p` returns to the prompt: a
+tile's register has no way into ut. `Tile.frame` records the last render's block
+placement and `Tile.lay_w` the width it laid text at, so `Tile::obj_at` turns a
+point of the surface into the object there, and `Tile::obj_at_caret` the one at the
+caret, exactly as painted. Both used to lay the block at the surface's width, which
+is the lane wider than the render's once the content overflows. Since the tail went
 proportional (PL-4), a grid run's screen rectangle is no longer a cell product:
 `grid_hit` + `grid_run_rect` invert the *cached laid tail* to map a position to a
-run and back to its rectangle, and both are wired at BOTH menu-summon sites --
-the mouse `click()` and the self-caught keyboard `act()` (the twin that a naive
-one-site fix would have missed). Enter on an obj run (or
-a click on one) summons the verb menu -- the same H-3c-2 `MenuSet` on the session's
-shared ring, placed at the run's display coordinates (`menu::step_run_with`) -- and
+run and back to its rectangle. Enter on an object (or a click on one) summons the
+verb menu -- the same H-3c-2 `MenuSet` on the session's shared ring, placed at the
+object's display coordinates -- and
 a `Command` choice is typed back into the tile it was opened over as ONE
 `Input::Text` `^E^U<cmd>\n` (clearing a half-typed draft, preserving the tile's own
-line). `layout::laid_line_for` is shared with the console bin so a tile and the
-console lay a Beacon line identically.
+line).
 
 ### The caret's blink and the motion lever (HALCYON-INSTRUMENT 10 + 9.5; I-8c-2)
 
@@ -1925,7 +1887,7 @@ presents are a recorded optimization.
   alone) are not yet described here, beyond what earlier sections already say.
   Dating this edit stopped `quaestor stale` from flagging the dossier, so the
   debt is recorded here instead.
-- The byte-fed console lays its pending line (`layout_pending`) as a block of
+- The byte-fed console lays its pending line (`pending_block`) as a block of
   its own. While an aside is open, the line not yet ended sits below the
   frame, outside it, until its LF moves it in (aside audit r1 F4; cosmetic, the
   console path only, since a tile's pending text is on its grid). A `pre`'s
@@ -2420,21 +2382,6 @@ is not fresh and is filled as before. Pinned by
 `a_fresh_pane_waits_to_be_asked_and_a_restored_root_does_not`, which parses
 real dump rows (a fresh root, its asked control, a restored root, a split's
 leaf), red when the rule or the parser is broken.
-
-## A session tile draws its selection (2026-09-29)
-
-A session tile banded only the Normal-mode CURSOR row: `session.rs`'s `mark()`
-handed `Tile::render` one `Mark`, while the console renderer bands every row of
-`sel.range()`. The `v` anchor existed -- TC-1b rebases it in both hosts -- and
-was never drawn, so `v` then `kkk` then `y` changed nothing on screen (the
-Operator's Manual chunk's device run 11, leg 10). `Tile::render_selected` now
-takes the selection's rows (`tile::selection_bands`, each keyed by
-`tile::block_key` as a `Mark` keys the cursor) and bands each row once -- the
-frozen blocks, the open block and the live grid -- through the session's
-`bands()`; `render` is the no-selection form and paints byte-identically.
-Pinned by `a_selection_bands_each_row_it_covers`, red under four sabotages (no
-frozen bands; no cursor dedupe; no grid arm; the anchor ignored); on the
-device, `ls-halcyon-manual` leg 10a (`v`, `k`, `y` each change the band).
 
 ## The layout notice rides any surface (2026-09-29)
 
