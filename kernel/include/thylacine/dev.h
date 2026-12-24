@@ -372,7 +372,8 @@ struct Dev {
     //     never waits. A Dev that has it gives those pages back in fd_close, which it
     //     must have too (dev_register): whatever else still refers to c by then
     //     (a call in flight, a mount, a Loom registration) is counted nowhere.
-    //     NULL-permitted: nothing is counted.
+    //     NULL-permitted: nothing is counted. What the open of a union keeps is
+    //     counted beside it, whatever the Dev (union_snap.pages).
     u32           (*held_pages)(struct Spoor *c);
     //   offer_kind(c, &size) -- which kind of file c is to a process that is offered
     //     it (SYS_OFFER_HYPHA, ...), and its size; 0 while it is not ready to be. A

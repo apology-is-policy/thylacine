@@ -887,6 +887,7 @@ static int handle_fd_drop(struct HandleTable *t, enum kobj_kind kind, void *obj,
     if (kind != KOBJ_SPOOR || !obj) return 0;
     struct Spoor *c = (struct Spoor *)obj;
     if (!spoor_fd_drop(c)) return 0;
+    spoor_union_left(c);
     struct Dev *d = c->dev;
     if (!d || !d->fd_close) return 0;
     if (d->lock_held && d->lock_held(c))
@@ -897,10 +898,13 @@ static int handle_fd_drop(struct HandleTable *t, enum kobj_kind kind, void *obj,
 // The held count (HandleTable.held_pages; I-32) and the rings that make it cheap:
 // a table may be long, and no close or dup may walk it. All under t->lock.
 
+// What naming obj costs: its Dev's answer, and the members that the open of a union
+// keeps for its listings (union_snap.pages). Both stay the same while a slot names it.
 static u32 obj_held_pages(enum kobj_kind kind, void *obj) {
     if (kind != KOBJ_SPOOR || !obj) return 0;
     struct Spoor *c = (struct Spoor *)obj;
-    return c->dev && c->dev->held_pages ? c->dev->held_pages(c) : 0;
+    u32 pages = c->dev && c->dev->held_pages ? c->dev->held_pages(c) : 0;
+    return pages + (c->union_snap ? c->union_snap->pages : 0);
 }
 
 // Slot h, just filled, joins `peer`'s ring; its own when peer is -1. It then pays for
@@ -1298,6 +1302,12 @@ void handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
     (void)reserved_slot_locked(t, h, "handle_install_reserved: slot not reserved");
     handle_fill_locked(t, h, kind, rights, obj, cloexec, /*nowait=*/false, -1);
     spin_unlock(&t->lock);
+}
+
+int handle_install_reserved_file(struct Proc *p, hidx_t h, rights_t rights,
+                                 struct Spoor *c, bool cloexec) {
+    struct handle_file f = { .c = c, .rights = rights, .h = h };
+    return handle_install_reserved_files(p, &f, 1, cloexec, /*paid=*/0);
 }
 
 int handle_install_reserved_files(struct Proc *p, const struct handle_file *f,
@@ -1791,11 +1801,12 @@ int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
     // (the #844 shared-table hazard).
     table_lock(dt);
     const struct Handle *s;
+    u32 holes = 0;
     for (hidx_t i = 0; (s = handle_next_live(st, &i)) != NULL; i++) {
         if (!handle_slot_may_alias(s)) {
-            // The child's count below is the parent's, whole.
-            if (obj_held_pages(s->kind, s->obj))
-                extinction("handle_table_copy_into: a counted file that a fork may not copy");
+            // The child does not pay for a hole. No second slot names the file: a dup
+            // refuses it too.
+            holes += obj_held_pages(s->kind, s->obj);
             continue;
         }
         struct Handle *d = slot_at(dt, i);
@@ -1828,7 +1839,7 @@ int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
     // The child pays for what its slots name, as the parent does, and not for what
     // the parent is still releasing. It cannot be too much: rfork gave the child
     // the parent's budget and identity, so its limit too.
-    dt->held_pages += st->held_pages - st->held_loose;
+    dt->held_pages += st->held_pages - st->held_loose - holes;
     // Side-table snapshots ride the same hold (see the header): whatever the
     // hook copies is coherent with the slots above, because no peer could
     // have changed a slot since the walk began.

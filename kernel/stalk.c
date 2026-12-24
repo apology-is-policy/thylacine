@@ -356,7 +356,7 @@ int stalk_union_has_child(struct Proc *p, struct Spoor *dir,
 }
 
 // A union's members, snapshotted in one ns_lock hold (mount_members_snapshot).
-// The common union fits the inline arrays; a larger one gets a heap array sized
+// The common union fits the inline arrays; a larger one gets call pages (I-32) sized
 // from its count, snapshotted again if it grew in between. No array here is
 // sized from PGRP_MOUNT_CAP (ARCH 9.1): at the cap one would not fit a kernel
 // stack.
@@ -456,6 +456,22 @@ struct Spoor *stalk_union_create_member(struct Proc *p, struct Spoor *base,
     return cm;
 }
 
+// union_snap_point_only (UM-8c R2-F2) -- a POINT-ONLY snapshot: the retained
+// union mount point with NO member opens (no list). Tags an O_PATH (STALK_WALK)
+// union base so the F5 fd-mutation / fd-resolution consumers -- which key on
+// union_snap->point -- reach the union off this handle (native fs:: opens its
+// mutation parent O_PATH) WITHOUT opening any member (the O_PATH no-byte-I/O
+// posture). An O_PATH handle is CWALKONLY so it never readdirs. Returns NULL +
+// *errp on OOM.
+static struct union_snap *union_snap_point_only(struct Spoor *point, int *errp) {
+    *errp = 0;
+    struct union_snap *snap = kmalloc(sizeof(*snap), KP_ZERO);
+    if (!snap) { *errp = T_E_NOMEM; return NULL; }
+    snap->point = point;
+    spoor_ref(point);
+    return snap;
+}
+
 // stalk_build_union_snap (UM-8 F1/F2/F4/F7) -- capture the opened-member
 // snapshot of the union at `point` (a mount point with >= 2 members) for a
 // STALK_OPEN, so spoor_readdir_run can merge every member. Snapshots all member
@@ -465,29 +481,40 @@ struct Spoor *stalk_union_create_member(struct Proc *p, struct Spoor *base,
 // a denied member is SKIPPED, Plan 9 union semantics -- F2), and OPEN it OREAD
 // (F1: a dev9p member EINVALs a Treaddir on a clone-walked-but-unopened fid, so
 // each member must be opened HERE and RETAINED -- F7 -- for the fd's life).
-// Returns a kmalloc'd union_snap (snap->n may be 0: every member denied/failed
+// Returns a snapshot (its list may be of 0 members: every one denied/failed
 // -> the union reads as empty), or NULL at a shortage (stalk_shortage) or a caught
-// note, *errp saying which. The caller
-// stores it on the opened (member[0]) Spoor; spoor_free_internal frees it.
-static struct union_snap *stalk_build_union_snap(struct Proc *p,
-                                                 struct Spoor *point, int *errp) {
-    *errp = 0;
+// note, *errp saying which. The caller stores it on the opened (member[0]) Spoor;
+// spoor_free_internal frees it. *paid is what the list costs, counted on p's calls
+// (I-32) whatever is returned: the caller gives it back when its own call ends, for
+// from there on a handle table counts it.
+static struct union_snap *stalk_build_union_snap(struct Proc *p, struct Spoor *point,
+                                                 u32 *paid, int *errp) {
+    struct union_snap *snap = union_snap_point_only(point, errp);
+    if (!snap) return NULL;
     struct union_members um;
     int err = union_members_take(p, point, &um);
-    if (err) { *errp = err; return NULL; }
-    struct union_snap *snap =
-        kmalloc(sizeof(*snap) + (size_t)um.n * sizeof(struct union_member), 0);
-    if (!snap) {
+    if (err) {
+        union_snap_free(snap);
+        *errp = err;
+        return NULL;
+    }
+    const u32 pages = union_list_pages((u32)um.n);
+    struct union_list *list = NULL;
+    if (proc_call_charge(p, pages)) {
+        *paid = pages;
+        list = kmalloc_user(sizeof(*list) + (size_t)um.n * sizeof(struct union_member), 0,
+                            proc_resource_exempt(p));
+    }
+    if (!list) {
         union_members_release(&um);
+        union_snap_free(snap);
         *errp = T_E_NOMEM;
         return NULL;
     }
-    // UM-8c (F5): retain the union POINT so an fd-relative op off this dirfd can
-    // re-reach the members (the LIVE union via the mount table); freed with the
-    // snapshot at spoor_free_internal.
-    snap->point = point;
-    spoor_ref(point);
-    snap->n = 0;
+    list->refs  = 1;
+    list->n     = 0;
+    snap->list  = list;
+    snap->pages = pages;
     int why = 0;
     for (int k = 0; k <= um.n; k++) {
         // A member skipped for a caught note, or for a shortage that passes, would
@@ -522,28 +549,11 @@ static struct union_snap *stalk_build_union_snap(struct Proc *p,
             spoor_clunk(walkable); spoor_clunk(root); continue;
         }
         if (op != root) spoor_clunk(root);   // Dev.open replaced the Spoor -> adopt the opened one
-        snap->m[snap->n].opened   = op;
-        snap->m[snap->n].walkable = walkable;
-        snap->n++;
+        list->m[list->n].opened   = op;
+        list->m[list->n].walkable = walkable;
+        list->n++;
     }
     union_members_release(&um);                                  // done with the sources
-    return snap;
-}
-
-// union_snap_point_only (UM-8c R2-F2) -- a POINT-ONLY snapshot: the retained
-// union mount point with NO member opens (n == 0). Tags an O_PATH (STALK_WALK)
-// union base so the F5 fd-mutation / fd-resolution consumers -- which key on
-// union_snap->point -- reach the union off this handle (native fs:: opens its
-// mutation parent O_PATH) WITHOUT opening any member (the O_PATH no-byte-I/O
-// posture). readdir yields EOD (0 members); an O_PATH handle is CWALKONLY so it
-// never readdirs. Returns NULL + *errp on OOM.
-static struct union_snap *union_snap_point_only(struct Spoor *point, int *errp) {
-    *errp = 0;
-    struct union_snap *snap = kmalloc(sizeof(*snap), 0);   // n == 0: no member array
-    if (!snap) { *errp = T_E_NOMEM; return NULL; }
-    snap->point = point;
-    spoor_ref(point);
-    snap->n = 0;
     return snap;
 }
 
@@ -554,23 +564,28 @@ static struct union_snap *union_snap_point_only(struct Spoor *point, int *errp) 
 // included -- from an opened fid: Stratum h_walk, mirrored by the test fixture).
 // While the union lives that never shows, because every resolution leaves
 // through the point; dissolved, the opened handle would answer an I/O error for
-// "." and for member[0]'s own names on exactly the Devs that matter. The full
-// snap already retains each member UNOPENED (R2-F1, the readdir dedup probe):
-// resolve from the entry that IS this handle. Matched by identity, never by
-// index -- the snap skips a member it could not open, and a mount landing
-// between the snapshot and the quarry's own cross can make m[0] a different
-// member than the handle. No match (a point-only snap: the O_PATH handle, itself
-// unopened) -> the handle. Borrowed: the snap is immutable once attached and
-// lives as long as `h`, which the caller holds across the resolution.
+// "." and for member[0]'s own names on exactly the Devs that matter. The snapshot
+// retains the member the handle was opened on UNOPENED (union_snap_attach).
+// Borrowed: it is set before the handle is published and lives as long as `h`, which
+// the caller holds across the resolution.
 static struct Spoor *stalk_union_handle_walkable(struct Spoor *h) {
-    struct union_snap *snap = h->union_snap;
-    if (!snap) return h;
-    for (int k = 0; k < snap->n; k++) {
-        struct Spoor *w = snap->m[k].walkable;
-        if (w && w->dc == h->dc && w->devno == h->devno &&
-            w->qid.path == h->qid.path) return w;
+    return h->union_snap && h->union_snap->self ? h->union_snap->self : h;
+}
+
+// Tag `h`, crossed from the union's point and not yet published, with `snap`. Its own
+// member's unopened twin is in the list, matched by identity, never by index -- the
+// list skips a member it could not open, and a mount landing between the snapshot and
+// the handle's own cross can make m[0] a different member. No match: the handle is
+// resolved from itself.
+static void union_snap_attach(struct Spoor *h, struct union_snap *snap) {
+    for (int k = 0; snap->list && k < snap->list->n; k++) {
+        struct Spoor *w = snap->list->m[k].walkable;
+        if (w->dc != h->dc || w->devno != h->devno || w->qid.path != h->qid.path) continue;
+        spoor_ref(w);
+        snap->self = w;
+        break;
     }
-    return h;
+    h->union_snap = snap;
 }
 
 bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **member0, int *why) {
@@ -1257,6 +1272,7 @@ static struct Spoor *stalk_resolve(struct Proc *p, struct Spoor *start,
     struct Spoor *trail[STALK_MAX_DEPTH];
     int           depth  = 0;
     struct Spoor *quarry = NULL;
+    u32           snap_pages = 0;   // the quarry's snapshot, counted on p's calls until this ends
     // DISTRO 4.6: which trail entries a mount crossing produced, for a served
     // link's anchor. Cleared at `restart`, with the trail.
     struct stalk_anchors an;
@@ -2422,7 +2438,7 @@ per_component:
             struct union_snap *snap = NULL;
             if (is_union && amode == STALK_OPEN) {
                 int serr = 0;
-                snap = stalk_build_union_snap(p, quarry, &serr);
+                snap = stalk_build_union_snap(p, quarry, &snap_pages, &serr);
                 if (!snap) { err = serr ? serr : T_E_NOMEM; goto fail; }
             } else if (is_union && amode == STALK_WALK) {
                 // R2-F2: an O_PATH (STALK_WALK) union base keeps the POINT (no
@@ -2446,7 +2462,7 @@ per_component:
                 spoor_clunk(quarry);
                 quarry = crossed;
                 carried_valid = false;   // the record described the mount point
-                if (snap) { quarry->union_snap = snap; snap = NULL; }
+                if (snap) { union_snap_attach(quarry, snap); snap = NULL; }
             } else if (zero_from_point) {
                 // The quarry is a clone of a union handle's POINT and nothing is
                 // mounted there any more: the union DISSOLVED in this Territory.
@@ -2559,6 +2575,7 @@ per_component:
 
     stalk_unwind(trail, depth);   // release the ancestors; quarry survives
     stalk_expand_free(ex);        // D-1: owned_base ref + the state buffers
+    proc_call_uncharge(p, snap_pages);
     return quarry;
 
 fail:
@@ -2567,6 +2584,7 @@ fail:
     if (quarry) spoor_clunk(quarry);   // quarry was popped off the trail
     stalk_unwind(trail, depth);        // release any remaining ancestors
     stalk_expand_free(ex);             // D-1
+    proc_call_uncharge(p, snap_pages);
     return NULL;
 }
 

@@ -477,7 +477,7 @@ holds an object while it has a handle to it or an unclaimed offer of it.**
 
 | Point | Detail |
 |---|---|
-| What counts | A waterhole: its size. An end of a hypha: the queue that end reads from |
+| What counts | A waterhole: its size. An end of a hypha: the queue that end reads from. An open union directory: what it keeps open of each member for its listings (240 bytes a member, in whole pages) |
 | How often | Once for each object and process, however many handles and offers it has |
 | When | Before the memory is allocated, for a waterhole and for both ends of a hypha. Otherwise many threads could each allocate the limit and only then be refused |
 | Limit | 128 MiB held by one process, or its own `page_budget` if that is smaller. The default budget is the whole memory pool, so ordinary programs see 128 MiB; without this rule a helper given 16 MiB could hold 128, and so could each of its children. Trusted system processes are exempt, as from the other limits |
@@ -488,7 +488,7 @@ holds an object while it has a handle to it or an unclaimed offer of it.**
 | Mapping | Counts the whole object against the existing shared-in limit, for each mapping: 128 MiB, or the process's page budget if that is smaller. Without the budget, a helper given 16 MiB could map, close and make again until it had 128. The count is separate from the one for handles, because that limit also covers display surfaces: held handles must not be able to stop a program from showing its windows |
 | Closing an end | Withdraws what the process offered on it (6.1), so nobody pays for an offer they can no longer take back |
 | Exit | Everything the process holds or has offered is released |
-| What keeps an object without a handle | Nothing. Its memory goes with its last handle or offer, not with its last reference, so a call in flight, a mount or a ring that still refers to the file holds no memory that nobody is counted for |
+| What keeps an object without a handle | Nothing. Its memory goes with its last handle or offer, not with its last reference, so a mount or a ring that still refers to the file holds no memory that nobody is counted for. A listing of a union directory in flight keeps the members until it ends, and its call is counted for them |
 
 So every byte is counted against at least one living process at every moment: a holder,
 an offerer, or one that has it mapped. There is no payer who can die and leave memory
@@ -500,7 +500,8 @@ it has mapped, the memory of its own address space, and what its system calls ho
 sleep. The last is the kernel's side of a transfer longer than 4 KiB, once the 512 KiB that every
 process has for that are in use, the arrays of a poll of more than 64 files, the arguments and the
 program header of a spawn or an exec, the records of an offer or a claim of more than 8 files, and
-what a path walk keeps for a symlink or for a union of more than 16 members. It is counted by
+what a path walk keeps for a symlink or for a union of more than 16 members, and what the members of a
+union cost while it is opened or listed. It is counted by
 itself because a process that has used up its memory must still be able to read, write and close.
 Past it a call is refused as it is with the memory pool full: a message is not sent or received
 (`ENOMEM`, and the queue is as it was), a file is read or written in smaller pieces.
@@ -521,6 +522,12 @@ for a file server's answer adds nothing to them. A ring's operations, held
 back or under way, are made with the ring and counted with it. That count is on the address
 space, so a ring kept across `exec` is no longer counted (an open bug; a confined child cannot
 `exec`).
+
+Four smaller things are held for a call and counted nowhere, because the threads, the children or
+the ring already bound them: 2.5 KiB for each thread that walks several names on a file server at
+once; up to 128 KiB for a thread in a poll of 1024 files that are all a file server's readiness
+files; 510 bytes for each directory operation of a ring; and the arguments of a child that has not
+taken them over yet, up to 64 KiB for each child.
 
 The price is that shared memory is counted several times. Two processes that share one
 4K picture of 32 MiB each pay 32. That is deliberate, and it is what R means in the accounting

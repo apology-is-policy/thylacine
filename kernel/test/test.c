@@ -1763,6 +1763,7 @@ struct test_case g_tests[] = {
     { "exec.setup_says_nomem_on_a_refused_vma", test_exec_setup_says_nomem_on_a_refused_vma, false, NULL },
     { "exec.interp_argv_shape",        test_exec_interp_argv_shape,        false, NULL },
     { "exec.a_loads_memory_is_counted", test_exec_a_loads_memory_is_counted, false, NULL },
+    { "exec.a_segment_taken_whole_is_charged", test_exec_a_segment_taken_whole_is_charged, false, NULL },
     { "exec.from_spoor_rodata_dispatch", test_exec_from_spoor_rodata_dispatch, false, NULL },
     // #149: a non-page-aligned PT_LOAD vaddr. One test per obligation, so no
     // single fix satisfies all four: the eager arm's bytes + zero slack, the
@@ -4920,6 +4921,9 @@ struct test_case g_tests[] = {
     { "stalk.union_walk_failure",      test_stalk_union_walk_failure,      false, NULL },
     { "stalk.union_shortage_is_no_hole", test_stalk_union_shortage_is_no_hole, false, NULL },
     { "stalk.a_walks_memory_is_counted", test_stalk_a_walks_memory_is_counted, false, NULL },
+    { "stalk.an_open_union_is_counted", test_stalk_an_open_union_is_counted, false, NULL },
+    { "stalk.a_fork_with_an_open_srv_union", test_stalk_a_fork_with_an_open_srv_union, false, NULL },
+    { "vivsock.a_directory_is_no_connection", test_vivsock_a_directory_is_no_connection, false, NULL },
     { "stalk.no_memory_is_no_miss",    test_stalk_no_memory_is_no_miss,    false, NULL },
     { "stalk.guest_poll_at_the_share", test_stalk_guest_poll_at_the_share, false, NULL },
     { "stalk.union_dissolved_at_the_share", test_stalk_union_dissolved_at_the_share, false, NULL },

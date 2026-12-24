@@ -1796,6 +1796,11 @@ void *proc_call_alloc(struct Proc *p, size_t n);
 void *proc_call_try(struct Proc *p, size_t n);
 void  proc_call_free(struct Proc *p, void *block, size_t n);
 
+// The same count for memory that a call takes by other means. False, with nothing
+// counted, past page_budget or without a Proc.
+bool  proc_call_charge(struct Proc *p, u32 pages);
+void  proc_call_uncharge(struct Proc *p, u32 pages);
+
 // proc_page_charge / proc_page_uncharge -- the SYS_BURROW_ATTACH anon-page
 //   counter. The CALLER MUST HOLD p->as->lock (the lock that serializes the
 //   attach/detach path), so the check + charge is atomic against sibling

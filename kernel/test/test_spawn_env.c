@@ -646,10 +646,10 @@ void test_spawn_env_one_image_at_a_time(void) {
         sched();
     const bool building = t && __atomic_load_n(&g_oi.inside, __ATOMIC_ACQUIRE) == 1u;
     struct test_caught_leg leg = test_caught_run(building ? p : NULL, oi_exec, NULL, oi_let_go, NULL, false);
-    if (!building) oi_let_go(NULL);
+    if (!g_oi.open) oi_let_go(NULL);                   // a second that did not wait let nobody go
     if (t && !leg.stranded) test_thread_join_reaped(p, tid, &g_oi.exited);
     g_exec_build_for_test = NULL;
-    test_caught_proc_free(p, &leg);
+    if (!t || g_oi.exited) test_caught_proc_free(p, &leg);
 
     TEST_ASSERT(rooted && building, "a thread of the Proc's own builds an image");
     TEST_ASSERT(leg.parked && leg.rode_out && !leg.on_post, "a second waits, and a caught note does not end it");

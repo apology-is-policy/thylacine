@@ -1320,19 +1320,30 @@ bool proc_resource_exempt(const struct Proc *p) {
     return p && p->principal_id == PRINCIPAL_SYSTEM;
 }
 
-static void *call_block(struct Proc *p, size_t n, unsigned flags) {
-    u32 pages = kmalloc_user_pages(n);
-    if (!p || pages == 0) return NULL;
-    if (proc_resource_exempt(p)) return kmalloc_user(n, flags, /*exempt=*/true);
-    // Counted before it is taken, so peers cannot each find room for the last block.
+bool proc_call_charge(struct Proc *p, u32 pages) {
+    if (!p) return false;
+    if (proc_resource_exempt(p)) return true;
     const u32 most = __atomic_load_n(&p->page_budget, __ATOMIC_RELAXED);
     u32 cur = __atomic_load_n(&p->call_pages, __ATOMIC_RELAXED);
     do {
-        if (cur > most || pages > most - cur) return NULL;
+        if (cur > most || pages > most - cur) return false;
     } while (!__atomic_compare_exchange_n(&p->call_pages, &cur, cur + pages, false,
                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-    void *block = kmalloc_user(n, flags, /*exempt=*/false);
-    if (!block) __atomic_fetch_sub(&p->call_pages, pages, __ATOMIC_RELAXED);
+    return true;
+}
+
+void proc_call_uncharge(struct Proc *p, u32 pages) {
+    if (pages == 0 || proc_resource_exempt(p)) return;
+    if (__atomic_fetch_sub(&p->call_pages, pages, __ATOMIC_RELAXED) < pages)
+        extinction("proc_call_uncharge: more pages given back than the calls held");
+}
+
+static void *call_block(struct Proc *p, size_t n, unsigned flags) {
+    u32 pages = kmalloc_user_pages(n);
+    // Counted before it is taken, so peers cannot each find room for the last block.
+    if (pages == 0 || !proc_call_charge(p, pages)) return NULL;
+    void *block = kmalloc_user(n, flags, proc_resource_exempt(p));
+    if (!block) proc_call_uncharge(p, pages);
     return block;
 }
 
@@ -1342,10 +1353,7 @@ void *proc_call_try(struct Proc *p, size_t n)   { return call_block(p, n, KP_NOW
 void proc_call_free(struct Proc *p, void *block, size_t n) {
     if (!block) return;
     kfree(block);
-    if (proc_resource_exempt(p)) return;
-    u32 pages = kmalloc_user_pages(n);
-    if (__atomic_fetch_sub(&p->call_pages, pages, __ATOMIC_RELAXED) < pages)
-        extinction("proc_call_free: more pages given back than the calls held");
+    proc_call_uncharge(p, kmalloc_user_pages(n));
 }
 
 // LINEAGE L-2: these six are now POLICY ONLY. The counters live in the

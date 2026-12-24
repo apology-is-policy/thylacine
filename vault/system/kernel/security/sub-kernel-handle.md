@@ -115,7 +115,10 @@ first block is still there: the Proc's own teardown has not run.
 
 A Proc pays for the memory of the files that its slots or its own waiting offers name:
 `Dev.held_pages`, today a waterhole's size ([[sub-kernel-waterhole]]) and the queue
-each hypha end reads from ([[sub-kernel-hypha]]). `HandleTable.held_pages` is the sum, under
+each hypha end reads from ([[sub-kernel-hypha]]), and for any Dev's Spoor what the open of a union
+keeps for its listings (`union_snap.pages`, [[sub-kernel-spoor]]). `obj_held_pages` adds the two,
+and is asked again at the last close, so neither may change while a slot names the file.
+`HandleTable.held_pages` is the sum, under
 the table lock, each file once however many slots and offers name it. It sits here and not on the
 [[sub-kernel-addrspace]] because exec replaces that and keeps the table. The bound is
 `proc_held_limit`: 128 MiB or the Proc's `page_budget` if that is smaller, none for the
@@ -123,8 +126,9 @@ system principal.
 
 - **In.** `handle_alloc` and `handle_replace_hooked` charge before the slot names the file and
   answer `-T_E_NOMEM` or -1 with nothing changed. `handle_install_reserved_files` installs a
-  group in one hold, or none of it. `handle_install_reserved` cannot fail, so such a file
-  extincts there. A dup charges nothing: its source names the file already. The fork copy
+  group in one hold, or none of it; `handle_install_reserved_file` is an open's own, whose
+  number was reserved before the file was asked for and whose file may be a union.
+  `handle_install_reserved` cannot fail, so a counted file extincts there. A dup charges nothing: its source names the file already. The fork copy
   takes the parent's count without asking, since the child has the parent's limit and files.
 - **Out.** The slot that was the last to name a file takes its pages along to
   `handle_fd_left`, which gives them back after the release. The count can run high for a

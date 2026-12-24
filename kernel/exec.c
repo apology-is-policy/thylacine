@@ -133,7 +133,8 @@ static size_t pages_spanning(u64 bytes) {
     return (size_t)((bytes + PAGE_SIZE - 1) / PAGE_SIZE);
 }
 
-// L-7 F4: burrow_lazy_populate charges the whole run to `as` on SUCCESS, so every
+// L-7 F4: burrow_lazy_populate, and exec_segment_whole for the segments that are taken
+// whole, charge the run to `as` on SUCCESS, so every
 // failure after it owes the charge back. The pages themselves go with the Burrow's
 // last unref; only the counter needs unwinding, and pairing the two here keeps them
 // together rather than asking four call sites to remember -- the #106/#130 lesson
@@ -194,6 +195,23 @@ static int lazy_write(struct Burrow *v, u64 off, const void *src, size_t len) {
 // (#130) -- is covered. A text segment is shared read-only and never breaks.
 static bool seg_may_be_sparse(const struct elf_load_segment *seg) {
     return (seg->flags & PF_X) == 0;
+}
+
+// The backing of a segment that may not: taken whole, and the space's for its life. So the
+// space pays first, and for what the buddy takes (I-32). NULL: the budget, the pool or the
+// slab refused, and nothing is owed. *paid goes back with lazy_populate_unwind.
+static struct Burrow *exec_segment_whole(struct AddrSpace *as, bool exempt, size_t size,
+                                         size_t *paid) {
+    const size_t pages = burrow_backing_pages(size);
+    if (pages == 0 || pages > 0xffffffffu)      return NULL;
+    spin_lock(&as->lock);
+    const bool charged = addrspace_charge_pages(as, (u32)pages, exempt);
+    spin_unlock(&as->lock);
+    if (!charged)                              return NULL;
+    struct Burrow *b = burrow_create_anon(size, exempt);
+    if (!b) lazy_populate_uncharge(as, pages);
+    else    *paid = pages;
+    return b;
 }
 
 // #149: report a refusal from the exec path.
@@ -339,19 +357,17 @@ static int exec_map_segment(struct AddrSpace *as, bool exempt, const void *blob,
     // the whole memsz at every exec was the cost. Executable segments stay eager
     // (seg_may_be_sparse: the I-cache reason).
     bool sparse = seg_may_be_sparse(seg);
+    // L-7 F4: the pages the space has paid for, at function scope, so that the map-in
+    // failure below gives them back too.
+    size_t paid = 0;
     struct Burrow *burrow = sparse ? burrow_create_anon_lazy(g.size)
-                                   : burrow_create_anon(g.size, exempt);
-    if (!burrow)                               return -T_E_NOMEM;   // the pool or the slab refused
-
-    // L-7 F4: hoisted to function scope so the map-in failure below -- which is
-    // outside the sparse block but still after the populate -- can unwind the
-    // same charge. 0 on the eager path, where nothing was charged.
-    size_t nfile = 0;
+                                   : exec_segment_whole(as, exempt, g.size, &paid);
+    if (!burrow)                               return -T_E_NOMEM;   // the budget, the pool or the slab
 
     if (sparse) {
-        nfile = seg_file_pages(&g, seg->filesz);
-        if (nfile > 0 &&
-            burrow_lazy_populate(as, exempt, burrow, 0, nfile) != 0) {
+        paid = seg_file_pages(&g, seg->filesz);
+        if (paid > 0 &&
+            burrow_lazy_populate(as, exempt, burrow, 0, paid) != 0) {
             // No unwind here: populate is all-or-nothing and gives its OWN charge
             // back on every internal failure (burrow.c, "the whole charge,
             // matching the grant"). Only failures AFTER it succeeded owe one.
@@ -363,7 +379,7 @@ static int exec_map_segment(struct AddrSpace *as, bool exempt, const void *blob,
         if (seg->filesz > 0 &&
             lazy_write(burrow, (u64)g.lead, (const u8 *)blob + seg->file_offset,
                        seg->filesz) != 0) {
-            return lazy_populate_unwind(as, burrow, nfile);
+            return lazy_populate_unwind(as, burrow, paid);
         }
         // No I-cache maintenance: seg_may_be_sparse admitted this segment precisely
         // because nothing here will ever be fetched as an instruction.
@@ -407,7 +423,7 @@ static int exec_map_segment(struct AddrSpace *as, bool exempt, const void *blob,
     u32 prot = vma_prot_for_elf(seg->flags);
     int rc = burrow_map_in(as, exempt, burrow, g.floor, g.size, prot);
     if (rc != 0) {
-        (void)lazy_populate_unwind(as, burrow, nfile);   // nfile == 0 on the eager path
+        (void)lazy_populate_unwind(as, burrow, paid);
         return rc == -(int)T_E_NOMEM ? rc : -1;   // a refused VMA is a resource refusal too
     }
 
@@ -1053,22 +1069,19 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
     // FileSiz 128 B / MemSiz 24 MiB, and sizing by MEMSZ made every corvus exec
     // allocate AND zero a 32 MiB order-13 block for 128 bytes of data (#130).
     bool sparse = seg_may_be_sparse(seg);
+    size_t paid = 0;                         // by the space; as in exec_map_segment
     struct Burrow *b = sparse ? burrow_create_anon_lazy(size)
-                              : burrow_create_anon(size, exempt);
-    if (!b)                                  return -T_E_NOMEM;   // the pool or the slab refused
-
-    // L-7 F4: function-scoped so the map-in failure below can unwind the same
-    // charge; 0 on the eager path, where nothing was charged.
-    size_t nfile = 0;
+                              : exec_segment_whole(as, exempt, size, &paid);
+    if (!b)                                  return -T_E_NOMEM;   // the budget, the pool or the slab
 
     if (sparse) {
         // Populate only the file-backed head; read into it a page at a time (the
         // slots are separate order-0 pages, so there is no contiguous span to read
         // into). Byte-identical to the eager read: same offsets, same total, and
         // the [filesz, size) tail is still zero -- it is simply not allocated yet.
-        nfile = seg_file_pages(&g, seg->filesz);
-        if (nfile > 0 &&
-            burrow_lazy_populate(as, exempt, b, 0, nfile) != 0) {
+        paid = seg_file_pages(&g, seg->filesz);
+        if (paid > 0 &&
+            burrow_lazy_populate(as, exempt, b, 0, paid) != 0) {
             burrow_unref(b);   // populate self-unwinds its charge; nothing owed
             return -T_E_NOMEM;
         }
@@ -1081,7 +1094,7 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
             u8 *slot_kva = (u8 *)burrow_lazy_slot_kva(b, dst_off / PAGE_SIZE);
             // L-7 F4: past the populate, so these three owe the charge back.
             if (!slot_kva) {
-                (void)lazy_populate_unwind(as, b, nfile);
+                (void)lazy_populate_unwind(as, b, paid);
                 return -(int)T_E_IO;   // the kernel's own run, not the file's doing
             }
             size_t in_page = dst_off % PAGE_SIZE;
@@ -1091,14 +1104,14 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
                                     (s64)(seg->file_offset + got));
             // #811-interruptible / I/O error -- the reachable one, on a real 9P read
             if (n < 0) {
-                (void)lazy_populate_unwind(as, b, nfile);
+                (void)lazy_populate_unwind(as, b, paid);
                 return -stalk_err_code((int)n);
             }
             if (n == 0) break;                             // short read (caught below)
             got += (size_t)n;
         }
         // truncated -> no partial map
-        if (got != seg->filesz) return lazy_populate_unwind(as, b, nfile);
+        if (got != seg->filesz) return lazy_populate_unwind(as, b, paid);
         // No I-cache maintenance: seg_may_be_sparse admitted this segment precisely
         // because nothing here will ever be fetched as an instruction.
     } else if (seg->filesz > 0) {
@@ -1109,13 +1122,13 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
             long n = exe->dev->read(exe, kva + got, (long)(seg->filesz - got),
                                     (s64)(seg->file_offset + got));
             if (n < 0) {                                   // #811-interruptible / I/O error
-                burrow_unref(b);
+                (void)lazy_populate_unwind(as, b, paid);
                 return -stalk_err_code((int)n);
             }
             if (n == 0) break;                             // short read (caught below)
             got += (size_t)n;
         }
-        if (got != seg->filesz) { burrow_unref(b); return -1; }   // truncated -> no partial map
+        if (got != seg->filesz) return lazy_populate_unwind(as, b, paid);   // truncated -> no partial map
     }
     // [filesz, size) reads as zero either way (KP_ZERO eagerly, or from the
     // demand-zero fault arm) = .bss.
@@ -1135,11 +1148,11 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
 
     u32 prot = vma_prot_for_elf(seg->flags);
     int rc = burrow_map_in(as, exempt, b, g.floor, size, prot);
-    // L-7 F4: on FAILURE the charge is owed back (nfile == 0 on the eager path,
-    // where none was taken). On SUCCESS the mapping keeps the pages and the
-    // charge correctly describes them, so only the construction handle drops.
+    // L-7 F4: on FAILURE the charge is owed back. On SUCCESS the mapping keeps the
+    // pages and the charge correctly describes them, so only the construction
+    // handle drops.
     if (rc != 0) {
-        (void)lazy_populate_unwind(as, b, nfile);
+        (void)lazy_populate_unwind(as, b, paid);
         return rc == -(int)T_E_NOMEM ? rc : -1;   // a refused VMA is a resource refusal too
     }
     burrow_unref(b);
@@ -1227,9 +1240,9 @@ static void *exec_read_header(struct Spoor *exe, size_t *got_out, int *err_out) 
 // musl consumes exactly the four inserted slots and rewrites argc in argv[-1]
 // (dynlink.c:1891), so the program observes the ORIGINAL argc and vector.
 
-// Build the rewritten block. Returns a kmalloc'd buffer (caller frees) with
-// *out_len / *out_argc set, or NULL if it does not fit the argv bounds or the
-// allocation fails. Pure: touches no Proc and no address space.
+// Build the rewritten block. Returns call pages of the running thread's Proc (given
+// back by proc_call_free with *out_len) with *out_len / *out_argc set, or NULL if it
+// does not fit the argv bounds or the allocation fails. Touches no address space.
 VISIBLE_IF_KERNEL_TESTS
 #ifdef KERNEL_TESTS
 static bool g_interp_argv_refuse_for_test;

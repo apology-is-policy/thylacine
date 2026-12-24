@@ -4756,6 +4756,8 @@ s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
 int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
                        struct Spoor *mountpoint, u32 flags);
 s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
+s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
+                            const char *kpath, u64 klen, u64 omode_raw);
 s64 sys_open_create_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
                                    const char *kpath, u64 klen,
                                    u64 omode_raw, u64 perm_raw);

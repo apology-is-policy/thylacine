@@ -81,10 +81,10 @@ axis with a softer failure mode: past it the transfer is staged in the user pool
 `call_pages` counts that, with the arrays of a long poll and what a spawn or an exec
 copies of its caller's (arguments, environment, directory) before it looks the program
 up, the program header and the interpreter's arguments a load reads and builds, the records
-of an offer or a claim of more than eight files, a symlink's expansion and the members of a
-union past sixteen: the pool pages a Proc's calls
-hold while they sleep (`proc_call_alloc` / `proc_call_free`, the only way a call takes
-any), at most the Proc's `page_budget`. Until 2026-12-24 they were counted on nobody, so
+of an offer or a claim of more than eight files, a symlink's expansion, the members of a
+union past sixteen, and what the open of a union takes for its listings until a table counts
+that (`proc_call_charge`): the pool pages a Proc's calls
+hold while they sleep (`proc_call_alloc` / `proc_call_free`), at most the Proc's `page_budget`. Until 2026-12-24 they were counted on nobody, so
 a Proc confined to 16 MiB could hold 128 KiB for each of its threads asleep in a read, half
 a GiB in all. It is a count of its own, not a charge on the space: a Proc whose memory is
 used up must still be able to read, write and close. The compare-and-swap decides, so
@@ -98,6 +98,19 @@ its own whose cap is the whole budget, and the load sleeps on the file's server 
 pages in hand. Until 2026-12-24 every thread of a Proc could stand there at once, so a
 budget of N was N for each thread. `proc_exec_turn_take` ([[sub-kernel-proc]]) lets one
 thread build at a time.
+
+**Every segment of an image is charged to the space that maps it.** Until 2026-12-24 one taken
+whole (an executable one that no file page can back) was charged to nobody, so a program's text stood outside
+its budget. `exec_segment_whole` charges it before
+the memory is taken, and the child of a fork pays for it as its parent does, once for each block
+([[sub-kernel-exec]], [[sub-kernel-addrspace]]).
+
+**An open union directory is on the held axis.** It keeps two Spoors of each member for its
+listings, some 240 KiB at the mount table's 1024 members, and a table may name 4096 files. Until
+2026-12-24 nobody was counted for them. Each table that names the handle pays once
+(`union_snap.pages`), and so does each call that lists it, for a listing may outlast the last
+descriptor. The members go with the last of these, whatever else keeps the handle:
+a mount could otherwise have kept them for nothing ([[sub-kernel-handle]], [[sub-kernel-spoor]]).
 
 **DMA buffers are on none of these axes.** A driver's DMA pages come from the
 same allocator as anon pages but are charged to no counter, so `page_count` is

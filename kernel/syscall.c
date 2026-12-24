@@ -4764,8 +4764,9 @@ static s64 sys_open_finish(struct Proc *p, struct Spoor *sp, rights_t r,
         return 0;
     }
     if (how && how->reserved) {
-        handle_install_reserved(p, how->fd, KOBJ_SPOOR, r, sp, how->cloexec);
-        return (s64)how->fd;
+        int rc = handle_install_reserved_file(p, how->fd, r, sp, how->cloexec);
+        if (rc != 0) spoor_clunk(sp);
+        return rc != 0 ? (s64)rc : (s64)how->fd;
     }
     hidx_t fd = handle_alloc_cloexec(p, KOBJ_SPOOR, r, sp, how && how->cloexec);
     if (fd < 0) {
@@ -4789,7 +4790,8 @@ static s64 sys_open_kpath_how(struct Proc *p, u64 start_fd_raw,
     return sys_open_number_end(p, &mine, own, rc);
 }
 
-static s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
                                    const char *kpath, u64 klen, u64 omode_raw) {
     return sys_open_kpath_how(p, start_fd_raw, kpath, klen, omode_raw, NULL);
 }
@@ -5641,18 +5643,27 @@ VISIBLE_IF_KERNEL_TESTS
 s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                       u64 in_ordinal) {
     if (!p || !c->union_snap)                        return -T_E_IO;
-    // The members are the OPENED snapshot captured at STALK_OPEN (UM-8
-    // F1/F4/F7): each is already OREAD -- dev9p readdir issues Treaddir on the
-    // fid, which Stratum's h_readdir accepts only for an opened fid -- the set
-    // is immutable for the fd's life (a stable listing), and every entry is
-    // BORROWED (owned by the fd, freed at spoor_free_internal). So this runs no
-    // re-cross and no per-call ref work, and NEVER clunks a member.
-    struct union_snap  *snap    = c->union_snap;
-    const struct union_member *members = snap->m;
-    int                  nmembers = snap->n;
+    // The members are the OPENED list captured at STALK_OPEN (UM-8 F1/F4/F7): each is
+    // already OREAD -- dev9p readdir issues Treaddir on the fid, which Stratum's
+    // h_readdir accepts only for an opened fid -- and the set is immutable (a stable
+    // listing). So this runs no re-cross and no per-member ref work. It holds the list
+    // itself, for a peer thread may close the last descriptor meanwhile; when that came
+    // first, there is no descriptor to list.
+    struct union_list *list = union_list_ref(c);
+    if (!list)                                       return -T_E_BADF;
+    const struct union_member *members = list->m;
+    int                  nmembers = list->n;
 
-    u8 *tmp = proc_call_alloc(p, UNION_RD_TMP);
-    if (!tmp)                                        return -T_E_NOMEM;
+    // It holds them for its own time, asleep on a member's server, and no table pays once
+    // the last descriptor has closed: its call does (I-32).
+    const u32 pages = c->union_snap->pages;
+    const bool counted = proc_call_charge(p, pages);
+    u8 *tmp = counted ? proc_call_alloc(p, UNION_RD_TMP) : NULL;
+    if (!tmp) {
+        union_list_unref(list);
+        if (counted) proc_call_uncharge(p, pages);
+        return -T_E_NOMEM;
+    }
 
     u64  idx    = 0;      // 0-based index into the merged-dedup sequence
     long outlen = 0;      // bytes written to `out`
@@ -5724,7 +5735,8 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     }
 
     proc_call_free(p, tmp, UNION_RD_TMP);
-    // members[] are the fd-owned opened snapshot (borrowed) -- NOT clunked here.
+    union_list_unref(list);
+    proc_call_uncharge(p, pages);
     // `full` with nothing emitted means the FIRST eligible entry did not fit in
     // `want` -- report EINVAL ("buffer can't hold one record", the getdents64
     // stance) rather than 0, which a paginating reader would read as EOD and
@@ -11506,20 +11518,8 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     // (flag RMWs; no charge, no mapping), so nothing observes the inherited
     // value except a /proc reader.
     //
-    // NOTE the ordering argument, precisely: exec is NOT the first charger.
-    // kernel/exec.c calls proc_page_charge ZERO times -- exec's segments and
-    // stack are eager burrow_create_anon, which the #65 posture deliberately
-    // leaves uncharged ("exec-image one-shot bounded"). The only four chargers
-    // are SYS_BURROW_ATTACH, SYS_JIT_CREATE, the Loom ring, and the lazy-anon
-    // fault arm, all of which are post-userland_enter. So the stamp is safe with
-    // MORE margin than "before exec" claims -- and stamping before exec anyway
-    // means a FUTURE exec-time charge (the recorded REVENANT per-page I-32 seam)
-    // is bounded automatically rather than needing this ordering revisited.
-    // (The count was "three" until CL-7k added the JIT; keep it current -- this
-    // is the census #106 had to redo from scratch to find every charge site.)
-    //
-    // Corollary worth not misreading: a REDUCED budget does not today bound a
-    // child's exec-image anon. That gap is the seam's, not this mechanism's.
+    // Before exec, which is the first to charge: the image's segments, its stack and
+    // the buffers of the load are paid from this budget.
     // Atomic store -- devproc reads this lockless cross-Proc (the page_count /
     // page_peak / vma_count discipline).
     __atomic_store_n(&p->page_budget, page_budget, __ATOMIC_RELEASE);
@@ -14095,6 +14095,13 @@ static s64 viv_sock_socket(struct Proc *p, u64 domain, u64 type, u64 protocol) {
         return orc;
     }
 
+    // The caller's namespace says what this name is. A directory is no connection.
+    if (ctl->qid.type & QTDIR) {
+        handle_unreserve(p, fd);
+        spoor_clunk(ctl);
+        return -(s64)T_E_IO;
+    }
+
     // Read N off the ctl fid -- the documented Plan 9 idiom, and netd serves it
     // (file_content: FK_CTL => push_dec(n)). The ctl Spoor holds the
     // connection's only reference, so every failure below clunks it and netd
@@ -14138,7 +14145,13 @@ static s64 viv_sock_socket(struct Proc *p, u64 domain, u64 type, u64 protocol) {
             return viv_sock_verb_errno(frc);
         }
     }
-    handle_install_reserved(p, fd, KOBJ_SPOOR, cr, ctl, cloexec);
+    int irc = handle_install_reserved_file(p, fd, cr, ctl, cloexec);
+    if (irc != 0) {
+        viv_socktab_drop(tab, (s32)fd);
+        handle_unreserve(p, fd);
+        spoor_clunk(ctl);
+        return irc;
+    }
     return (s64)fd;
 }
 
@@ -15042,6 +15055,12 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
         spoor_clunk(lsp);
         return -(s64)T_E_CONNABORTED;
     }
+    if (dsp->qid.type & QTDIR) {      // as for socket()'s ctl
+        handle_unreserve(p, dh);
+        spoor_clunk(dsp);
+        spoor_clunk(lsp);
+        return -(s64)T_E_IO;
+    }
 
     // data now holds M's reference, so ctl is disposable -- the same ledger
     // connect() relies on, and the reason a Linux socket can be ONE fd when the
@@ -15051,6 +15070,7 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     // The connection's guest number is the reservation; until the install at
     // the end, dsp alone holds M, so clunking it on a failure frees M.
     s64 dfd = (s64)dh;
+    s64 why = -(s64)T_E_FAULT;
 
     // Born CONNECTED in one lock hold -- the accepted fd IS `data`, so the row
     // has no ctl identity. Doing it in claim (rather than claim-then-set_state)
@@ -15102,14 +15122,15 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
         if (viv_store_u32(addrlen_va, salen) != 0) goto fault_unwind;
     }
 
-    handle_install_reserved(p, dh, KOBJ_SPOOR, dr, dsp, /*cloexec=*/false);
-    return dfd;
+    int irc = handle_install_reserved_file(p, dh, dr, dsp, /*cloexec=*/false);
+    if (irc == 0) return dfd;
+    why = irc;
 
 fault_unwind:
     viv_socktab_drop(tab, (s32)dfd);
     handle_unreserve(p, dh);
     spoor_clunk(dsp);                 // M's last ref -> netd frees it
-    return -(s64)T_E_FAULT;
+    return why;
 }
 
 // ppoll(fds, nfds, tmo_p, sigmask, sigsetsize) -> ready count.

@@ -42,7 +42,8 @@ no ordering against another field is owed, and a thread exchanging it while a
 peer creates or forks hands the creator or the child one value the Proc held.
 
 `u32 call_pages` fills the pad after the mask: the pool pages the Proc's calls hold while they
-sleep, bounded by `page_budget` (`proc_call_alloc` / `proc_call_free`; [[inv-i32]] has the rule).
+sleep, bounded by `page_budget` (`proc_call_alloc` / `proc_call_free`; `proc_call_charge` / `proc_call_uncharge` count alone, for
+memory taken by other means; [[inv-i32]] has the rule).
 `proc_free` checks that none is left.
 
 No lock covers the mask. The writers are `SYS_UMASK` and the phenotype's umask; the

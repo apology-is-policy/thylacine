@@ -189,12 +189,22 @@ struct Spoor {
     struct Spoor *lender;  // non-NULL iff lent: whose `aux` this one stands on
 };
 
-struct union_snap { struct Spoor *point; int n; struct union_member m[]; };
+struct union_snap { struct Spoor *point, *self; struct union_list *list; u32 pages; };
+struct union_list { int refs; int n; struct union_member m[]; };
 ```
+
+**The list lives with the descriptors, the rest with the Spoor** (2026-12-24). `list` holds every
+member twice, opened for the listing and unopened for the look for a name, and each table that names
+the handle pays for it (`pages`, [[sub-kernel-handle]]). When the last descriptor closes,
+`spoor_union_left` takes the list away, though a mount, a root or a ring keeps the Spoor: none of
+them lists through it, and nobody would be counted. A listing in flight holds the list by itself
+(`union_list_ref`, under one lock for all lists, `g_union_lists`, held for a few loads), so a peer
+thread's close cannot free it underneath; one that comes too late reads `-T_E_BADF`. `self` is the
+unopened twin of the member that the handle stands on, for resolution after the union has dissolved.
 
 `union_snap` was missing from this listing until 2026-09-21, and the
 header's own comment on it was wrong in a way that mattered. It said
-"ONLY `spoor_readdir_run` consults it". True of the MEMBERS (`m[]`, the
+"ONLY `spoor_readdir_run` consults it". True of the MEMBERS (the list, the
 per-member directories opened at open time, merged by readdir); false of
 the retained **`point`** since UM-8c F5: stalk reads it whenever a union
 dirfd — or a union ROOT — is a resolution base
@@ -207,7 +217,7 @@ resolution consults without having walked to it — in exactly two places
 the point still hosts a member in the caller's Territory: it names the
 directory the union was mounted OVER, so a dissolved union degrades to
 member[0], never to it ([[sub-kernel-stalk]]). A POINT-ONLY snap
-(`n == 0`) tags an `O_PATH` (STALK_WALK) open of a union; a STALK_OPEN
+(no list) tags an `O_PATH` (STALK_WALK) open of a union; a STALK_OPEN
 carries the full one — the header comment said "opened (STALK_OPEN)" alone
 until 2026-09-21. The snap is set once before
 the Spoor is published, never inherited by `spoor_clone` (a clone is a

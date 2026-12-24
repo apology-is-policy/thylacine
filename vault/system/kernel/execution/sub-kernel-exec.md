@@ -226,6 +226,11 @@ all of that at every exec was pure waste, so a non-executable segment now gets a
 lazy backing populated only over the pages its file bytes cover; the rest
 demand-zeroes on first touch.
 
+An eager segment is paid for whole, before its memory is taken: `exec_segment_whole` charges
+`burrow_backing_pages(size)` to the space being built, and each failure behind it gives that back
+through `lazy_populate_unwind`, which is told what was paid (2026-12-24; until then only the lazy
+paths charged, [[inv-i32]]).
+
 Executable segments stay eager, and the reason is the instruction-cache
 maintenance: the coherency sweep runs over the whole page-rounded segment from
 the Burrow base, which is only a valid pointer because the allocation is eager.
