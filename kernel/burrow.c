@@ -1189,6 +1189,12 @@ void burrow_ref(struct Burrow *v) {
     spin_unlock(&v->lock);
 }
 
+void burrow_note_offered(struct Burrow *v) {
+    spin_lock(&v->lock);
+    v->offered = true;
+    spin_unlock(&v->lock);
+}
+
 // #847: decrement + the dual-counter free decision under v->lock, free OUTSIDE
 // it (leaf discipline -- see file header). Dual-check: free only when BOTH
 // counts reach 0, which maps to the spec's NoUseAfterFree iff invariant --
@@ -1428,31 +1434,17 @@ struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
     bool should_free = (v->handle_count == 0 && v->mapping_count == 0);
     // The payer's last mapping settles even when the drop does not free the region:
     // the mapping that survives is in a space that cannot name the payer, so there is
-    // no later settler. Under a handle there may be one, but of a region shared out the
-    // handle is the share's. shared_out is monotonic false -> true, so observing it
-    // here rather than before the drop can only ADD a reason to settle.
-    bool gone   = last && v->handle_count == 0;
-    u32  refund = (should_free || gone || (last && v->shared_out))
-                ? burrow_charge_claim_locked(v, payer) : 0;
-    if (whole && gone) refund += (u32)burrow_backing_pages(v->size);
+    // no later settler. A handle may be the payer's own, whose drop settles if it frees
+    // the region; one that shared the region out does not wait for it. shared_out is
+    // monotonic false -> true, so observing it here rather than before the drop can only
+    // ADD a reason to settle.
+    bool settles = should_free || (last && (v->handle_count == 0 || v->shared_out));
+    u32  refund  = settles ? burrow_charge_claim_locked(v, payer) : 0;
+    if (whole && last) refund += (u32)burrow_backing_pages(v->size);
     spin_unlock(&v->lock);
 
     if (out_refund) *out_refund = refund;
     return should_free ? v : NULL;
-}
-
-u64 burrow_walk_turn(void) {
-    static u64 s_turn;
-    return __atomic_add_fetch(&s_turn, 1u, __ATOMIC_RELAXED);
-}
-
-bool burrow_walk_mark(struct Burrow *v, u64 turn) {
-    return __atomic_exchange_n(&v->walk_turn, turn, __ATOMIC_RELAXED) != turn;
-}
-
-bool burrow_walk_take(struct Burrow *v, u64 turn) {
-    return __atomic_compare_exchange_n(&v->walk_turn, &turn, 0u, false,
-                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }
 
 // =============================================================================

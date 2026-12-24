@@ -1664,14 +1664,16 @@ void test_exec_a_loads_memory_is_counted(void) {
 // it is taken whole, and the space pays for it (I-32), for the block the buddy gives. A
 // child holds the same block and pays the same. Refused, or read short, nothing stays paid.
 #define UT_PAGES 9u
-static bool g_ut_cut;   // a page in the middle loses its execute right, before the child is made
+#define UT_CUT 4u
+static bool g_ut_cut;   // that page loses its execute right, before the child is made
 static u32  g_ut_back;  // what the space is given back when it detaches the segment in the end
 
-static u32 ut_back(struct AddrSpace *as, u32 pages) {
+static u32 ut_back(struct AddrSpace *as, u32 from, u32 pages) {
     struct Burrow *dead = NULL;
     const u32 before = as->page_count;
     spin_lock(&as->lock);
-    const int rc = vma_detach_range_in(as, false, current_thread()->proc, 0x10000ull,
+    const int rc = vma_detach_range_in(as, false, current_thread()->proc,
+                                       0x10000ull + (u64)from * PAGE_SIZE,
                                        (u64)pages * PAGE_SIZE, 0, &dead);
     spin_unlock(&as->lock);
     burrow_free_deferred(dead);
@@ -1696,14 +1698,20 @@ static int ut_load(u32 pages, size_t filesz, size_t there, u32 budget, u32 *paid
                                   NULL, 0, 0, NULL, 0, 0, &entry, &sp) : 1;
     if (nas) *paid = nas->page_count;
     if (rc == 0 && g_ut_cut)
-        rc = burrow_protect_in(nas, false, 0x10000ull + 4u * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false);
+        rc = burrow_protect_in(nas, false, 0x10000ull + (u64)UT_CUT * PAGE_SIZE, PAGE_SIZE,
+                               VMA_PROT_READ, false);
     struct AddrSpace *child = rc == 0 ? addrspace_clone(nas, false) : NULL;
     if (child) {
         *kid = child->page_count;
         vma_drain_in(child);
         addrspace_unref(child);
     }
-    g_ut_back = rc == 0 ? ut_back(nas, pages ? pages : 1u) : 0xffffffffu;
+    if (rc == 0 && g_ut_cut) {      // the piece above the cut goes last, and it alone gives back
+        const u32 below = ut_back(nas, 0, UT_CUT + 1u);
+        g_ut_back = below == 0 ? ut_back(nas, UT_CUT + 1u, pages - UT_CUT - 1u) : 0xffffffffu;
+    } else {
+        g_ut_back = rc == 0 ? ut_back(nas, 0, pages ? pages : 1u) : 0xffffffffu;
+    }
     if (nas) {
         vma_drain_in(nas);
         addrspace_unref(nas);
@@ -1759,7 +1767,7 @@ void test_exec_a_segment_taken_whole_is_charged(void) {
     TEST_ASSERT(p != NULL, "proc_alloc");
     u64 entry = 0, sp = 0;
     int r3 = exec_setup(p, g_elf_blob, size, &entry, &sp);
-    const u32 back3 = r3 == 0 ? ut_back(p->as, UT_PAGES) : 0;
+    const u32 back3 = r3 == 0 ? ut_back(p->as, 0, UT_PAGES) : 0;
     drop_proc(p);
     TEST_ASSERT(r3 == 0, "the image loads from memory");
     TEST_EXPECT_EQ(back3, block, "and its segment's block goes back like the file's");

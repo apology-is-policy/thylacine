@@ -9295,9 +9295,7 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     // structural gate burrow_share_into enforces at claim time; the
     // register-side copy keeps an inadmissible region out of the registry
     // entirely, and the two MUST widen together (the Warp-2b test failed
-    // exactly here when only the claim side was widened). RW (no exec -- the
-    // share is RW-only, W^X like SYS_BURROW_ATTACH); whole-region
-    // (ring_size == the Burrow size).
+    // exactly here when only the claim side was widened).
     bool share_admissible = (v->type == BURROW_TYPE_DMA &&
                              v->kobj_dma != NULL &&
                              (v->kobj_dma->weave || v->kobj_dma->gpu_bo)) ||
@@ -9310,14 +9308,18 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
         spin_unlock(&p->as->lock);
         return -1;
     }
-    if (vma->prot & VMA_PROT_EXEC) {
+    // The claim maps the whole region read-write, so the caller must have all of it so,
+    // which W^X makes no-exec too. One that may only read a region cannot give it away for
+    // writing: the kernel's clock page is mapped into every space, and a block sealed
+    // against writing may be shared by a fork (I-12, I-44). A piece of a mapping that was
+    // cut says nothing of the rest.
+    if ((vma->prot & VMA_PROT_WRITE) == 0 ||
+        vma->vaddr_end - vma->vaddr_start != ring_size ||
+        (u64)burrow_get_size(v) != ring_size) {
         spin_unlock(&p->as->lock);
         return -1;
     }
-    if ((u64)burrow_get_size(v) != ring_size) {
-        spin_unlock(&p->as->lock);
-        return -1;
-    }
+    burrow_note_offered(v);              // in this hold: no fork may come between
     burrow_ref(v);                       // temp ref: keep v alive across the gap
     spin_unlock(&p->as->lock);
 

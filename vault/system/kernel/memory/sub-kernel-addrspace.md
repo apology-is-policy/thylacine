@@ -96,8 +96,8 @@ keep the HOLDER reading under the space's cap: `addrspace_charge_pages` and
 `_uncharge_pages` are per-space only (the CAS loops and the clamp unchanged), a
 COW-shared page is charged to both sharers and a fork is bounded by the cap
 (an executable segment, one eager block that parent and child map, as well: `clone_one_vma`
-charges the child for the whole block, but for the kernel's own clock page, and marks the
-mapping `VMA_FLAG_WHOLE`: detaching the last of them gives the block back, [[sub-kernel-burrow]]),
+charges the child for the whole block, with the first of its pieces, but for the kernel's own
+clock page, refuses a block that was ever offered for a share, and marks the mapping `VMA_FLAG_WHOLE`: detaching the last of them gives the block back, [[sub-kernel-burrow]]),
 which is the Linux memcg shape; and `addrspace_charge_table` /
 `addrspace_uncharge_table` are the same pair for a page table, with
 `pgtable_pages` beside `page_count` as telemetry, and `addrspace_charge_file`

@@ -433,6 +433,7 @@ void test_weft_syscall_share(void);
 void test_weft_map_binding_lifetime(void);
 void test_weft_share_cap_gate(void);
 void test_weft_share_rejects_plain_dma(void);
+void test_weft_share_gives_what_it_has(void);
 void test_weft_weave_share_and_claim(void);
 void test_weft_gpu_bo_share_and_claim(void);
 void test_weft_unshare_disarm(void);

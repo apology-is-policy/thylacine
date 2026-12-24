@@ -301,8 +301,7 @@ static bool vma_is_cow(const struct Vma *v) {
 // order, so each counterpart goes after it, and the build is linear in the
 // parent's mappings rather than an insert walk from the head for each.
 static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
-                          const struct Vma *src_vma, struct Vma **tail,
-                          u64 turn) {
+                          struct Vma *src_vma, struct Vma **tail) {
     // Private kernel ring pages can submit operations, so a child must never
     // inherit them, even as read-only aliases or after protect/split. Ordinary
     // registered user-buffer VMAs are NOT tagged and retain their existing
@@ -376,16 +375,16 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         // R) into every address space by exec_map_vdso, so without this arm
         // addrspace_clone refuses every REAL fork and succeeds only on the
         // synthetic spaces the unit tests build for themselves.
-        if (vma_prot_max(src_vma) & VMA_PROT_WRITE) return false;
+        // Nor may another space, which it can once this one has offered it for a share.
+        if ((vma_prot_max(src_vma) & VMA_PROT_WRITE) || backing->offered) return false;
         // The other such block is an executable segment no file page can back, which
         // its space paid for (exec_segment_whole). The child holds it as well, after
         // the parent has gone too: it pays the same, as for its COW pages below. The
         // clock page is the kernel's. A protect or an unmap may have cut the block, and it
-        // is paid for once, by the first piece this walk meets.
+        // is paid for once, with the first piece.
         if (backing != vdso_clock_burrow()) {
             flags = VMA_FLAG_WHOLE;
-            if (burrow_walk_mark(backing, turn))
-                whole = (u32)burrow_backing_pages(backing->size);
+            if (vma_block_first(src_vma)) whole = (u32)burrow_backing_pages(backing->size);
         }
         break;
     case BURROW_TYPE_ANON_SHARED:
@@ -427,6 +426,7 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         return false;
     }
     *tail = nv;
+    if (backing->type == BURROW_TYPE_ANON) vma_block_cloned(src_vma, nv);
 
     if (whole) {
         spin_lock(&dst->lock);
@@ -508,16 +508,17 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
     // PHASE 2 -- build the child. The only phase that can fail.
     bool ok = true;
     struct Vma *tail = NULL;
-    const u64 turn = burrow_walk_turn();
     for (struct Vma *v = src->vmas; v && ok; v = v->next)
-        ok = clone_one_vma(dst, exempt, v, &tail, turn);
+        ok = clone_one_vma(dst, exempt, v, &tail);
 
     // B-1a: retire the per-Burrow dedupe cursors clone_one_vma parked, on every
     // outcome, while src->lock still excludes the next clone of this space. A
     // cursor that outlived the clone would name a Burrow the failed child's
-    // drain may already have freed.
-    for (struct Vma *v = src->vmas; v; v = v->next)
+    // drain may already have freed. So would the twin of a piece of an eager block.
+    for (struct Vma *v = src->vmas; v; v = v->next) {
         if (vma_is_cow(v)) v->burrow->clone_cursor = NULL;
+        vma_block_clone_done(v);
+    }
 
     // Vote 122 (I-39; DEBUG-FS-DESIGN 3.4): a child that maps shared anonymous
     // memory is in its parent's share family -- the parent's own, or a new one

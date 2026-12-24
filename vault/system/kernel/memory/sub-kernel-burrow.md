@@ -369,13 +369,19 @@ could cut off one page, detach it, and go on holding the rest for nothing (only 
 `CAP_HW_CREATE` can share out); and a parent got nothing back while a fork's child still mapped the
 block. Two payers have no record on the Burrow, which names one space: the fork's child and an
 executable's whole segment. Their mappings carry `VMA_FLAG_WHOLE`, and the same drop gives back
-the block's pages with the last of them, unless a handle holds the block.
+the block's pages with the last of them, whoever holds the block by a handle: such a mapping can
+never be written, and a ring registers only what can, so the handle is never that space's own.
 
-**How a walk knows a block again.** `burrow_walk_turn` gives a clone or a range detach a number that
-is never used twice; `burrow_walk_mark` leaves it on the block, `burrow_walk_take` takes it off again
-if it is still there. A second space that maps the block may be walked at the same moment and
-leave its own number. Then the clone charges the child again and the detach gives nothing back: the
-count stands above the truth until the space ends, and never below it.
+Two gaps are known. A region shared out settles though the sharer's own Loom still pins it, so a
+holder of `CAP_HW_CREATE` can keep a block that nobody counts; and a payer whose Loom pin outlasts its
+last mapping, while a child maps the block, gets nothing back when the pin drops, for
+`burrow_unref_charged` hands out the record only with the drop that frees the region (too much, never
+too little). Both end when a ring's buffers are counted where the ring's handle is, which is not
+decided yet.
+
+**`offered`** is set by `SYS_WEFT_SHARE` in the hold of `as->lock` that admits the share, before
+anybody can claim it. A block offered is no longer one that nobody writes, sealed or not, so
+`clone_one_vma` refuses to share it with a fork's child.
 
 `shared_out` rather than "does anything still hold it" is load-bearing: the
 Proc's *own* other claim — a Loom pin on its own buffer — also keeps the region
@@ -641,7 +647,7 @@ outside the class (audit round 32 F2; [[sub-kernel-fault]], [[sub-kernel-vma]]).
 `struct Burrow`: magic, type, size, page count, the lock, the two counts, the
 charge record (`charge_as_id` / `charge_pages` / `shared_out`), B-1a's
 `clone_cursor` (the fork's per-source dedupe slot, meaningful only under the
-source's lock during one clone -- NULL at all other times), `walk_turn` (above), and then a
+source's lock during one clone -- NULL at all other times), `offered` (above), and then a
 union-by-convention of per-type fields — `pages`/`order` for contiguous
 backings, a hardware-object pointer and PA for the foreign ones, a Spoor plus
 file offset plus, for file-backed, the file's identity, which the maps listing

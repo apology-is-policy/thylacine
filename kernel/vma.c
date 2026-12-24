@@ -32,6 +32,7 @@
 
 static struct kmem_cache *g_vma_cache;
 static struct kmem_cache *g_keyed_vma_cache;
+static struct kmem_cache *g_block_vma_cache;
 static u64 g_vma_allocated;
 static u64 g_vma_freed;
 
@@ -49,14 +50,67 @@ void vma_init(void) {
     if (!g_vma_cache) extinction("kmem_cache_create(vma) returned NULL");
     g_keyed_vma_cache = kmem_cache_create("vma-keyed", sizeof(struct KeyedVma), 8, 0);
     if (!g_keyed_vma_cache) extinction("kmem_cache_create(vma-keyed) returned NULL");
+    g_block_vma_cache = kmem_cache_create("vma-block", sizeof(struct BlockVma), 8, 0);
+    if (!g_block_vma_cache) extinction("kmem_cache_create(vma-block) returned NULL");
 }
 
-// The descriptor's kind follows its Burrow, whose futex_id is set before anything can
-// map it and never changes; so does the kind a free gives back.
+// The descriptor's kind follows its Burrow, whose type and futex_id are set before
+// anything can map it and never change; so does the kind a free gives back. An eager block
+// names no futexes.
 static bool vma_is_keyed(const struct Vma *v) { return v->burrow && v->burrow->futex_id != 0; }
-static struct kmem_cache *vma_cache_of(const struct Vma *v) {
-    return vma_is_keyed(v) ? g_keyed_vma_cache : g_vma_cache;
+static bool vma_is_block(const struct Vma *v) {
+    return v->burrow && v->burrow->type == BURROW_TYPE_ANON;
 }
+static struct kmem_cache *vma_cache_for(const struct Burrow *b) {
+    if (b && b->type == BURROW_TYPE_ANON) return g_block_vma_cache;
+    return b && b->futex_id != 0 ? g_keyed_vma_cache : g_vma_cache;
+}
+static struct kmem_cache *vma_cache_of(const struct Vma *v) { return vma_cache_for(v->burrow); }
+
+// ---- The ring of a space's pieces of one eager block (struct BlockVma).
+
+static struct BlockVma *block_of(const struct Vma *v) {
+    if (!vma_is_block(v)) extinction("block_of: not a mapping of an eager block");
+    return (struct BlockVma *)v;
+}
+
+static void block_join(struct BlockVma *after, struct BlockVma *piece) {
+    piece->bprev = after;
+    piece->bnext = after->bnext;
+    piece->bnext->bprev = piece;
+    after->bnext = piece;
+}
+
+// `piece` was cut from `v`, whose other neighbours in the ring it now stands between.
+static void vma_cut_join(struct Vma *v, struct Vma *piece, bool below) {
+    if (!vma_is_block(v)) return;
+    block_join(below ? block_of(v)->bprev : block_of(v), block_of(piece));
+}
+
+static void vma_block_leave(struct Vma *v) {
+    if (!vma_is_block(v)) return;
+    struct BlockVma *b = block_of(v);
+    b->bprev->bnext = b->bnext;
+    b->bnext->bprev = b->bprev;
+    b->bnext = b->bprev = b;
+}
+
+static bool vma_block_last(const struct Vma *v) { return block_of(v)->bnext == block_of(v); }
+
+bool vma_block_first(const struct Vma *v) {
+    return block_of(v)->bprev->v.vaddr_start >= v->vaddr_start;
+}
+
+void vma_block_cloned(struct Vma *v, struct Vma *nv) {
+    struct BlockVma *b = block_of(v);
+    if (!vma_block_first(v)) {
+        if (!b->bprev->twin) extinction("vma_block_cloned: a piece before the one below it");
+        block_join(b->bprev->twin, block_of(nv));
+    }
+    b->twin = block_of(nv);
+}
+
+void vma_block_clone_done(struct Vma *v) { if (vma_is_block(v)) block_of(v)->twin = NULL; }
 
 // =============================================================================
 // alloc / free
@@ -120,8 +174,7 @@ struct Vma *vma_alloc(u64 vaddr_start, u64 vaddr_end, u32 prot,
 #ifdef KERNEL_TESTS
     if (g_vma_refuse_for_test) return NULL;
 #endif
-    struct Vma *v = kmem_cache_alloc(burrow->futex_id ? g_keyed_vma_cache : g_vma_cache,
-                                     KP_ZERO);
+    struct Vma *v = kmem_cache_alloc(vma_cache_for(burrow), KP_ZERO);
     if (!v) return NULL;
 
     v->magic       = VMA_MAGIC;
@@ -130,6 +183,7 @@ struct Vma *vma_alloc(u64 vaddr_start, u64 vaddr_end, u32 prot,
     v->prot        = prot;
     v->burrow         = burrow;
     v->burrow_offset  = burrow_offset;
+    if (vma_is_block(v)) block_of(v)->bnext = block_of(v)->bprev = block_of(v);
     vma_set_prot_max(v, prot);   // the ceiling is the mint (vma.h: why not RW)
     // next/prev left NULL via KP_ZERO; vma_insert wires them.
 
@@ -191,6 +245,7 @@ bool vma_free_freed(struct Vma *v) {
     struct kmem_cache *cache = vma_cache_of(v);      // while the Burrow is still there to ask
     bool freed = false;
     if (v->burrow) {
+        vma_block_leave(v);
         freed = burrow_release_mapping_freed(v->burrow);
         v->burrow = NULL;
     }
@@ -226,6 +281,7 @@ static struct Burrow *vma_free_settled_deferred(struct Vma *v, const struct Addr
     struct kmem_cache *cache = vma_cache_of(v);
     struct Burrow *to_free = NULL;
     if (v->burrow) {
+        vma_block_leave(v);
         to_free = burrow_release_mapping_settled_deferred(
             v->burrow, payer, last, (v->flags & VMA_FLAG_WHOLE) != 0, out_refund);
         if (out_freed) *out_freed = (to_free != NULL);
@@ -471,25 +527,6 @@ static bool vma_eager(const struct Vma *v) {
            !(v->flags & VMA_FLAG_SHARED_IN);
 }
 
-// Leaves a number, which it returns, on every eager block that goes from `as` with the
-// mappings that lie whole in [lo, hi): on those it was left on, no other mapping of `as`
-// names the block. 0: there is none. Caller holds as->lock.
-static u64 mark_leaving(struct AddrSpace *as, struct Vma *first, u64 lo, u64 hi) {
-    u64  turn = 0;
-    bool elsewhere = false;     // a block is mapped more than once, here or in another space
-    for (struct Vma *v = first; v && v->vaddr_start < hi; v = v->next) {
-        if (!vma_eager(v) || v->vaddr_start < lo || v->vaddr_end > hi) continue;
-        if (!turn) turn = burrow_walk_turn();
-        (void)burrow_walk_mark(v->burrow, turn);
-        if (burrow_mapping_count(v->burrow) > 1) elsewhere = true;
-    }
-    if (!elsewhere) return turn;
-    for (struct Vma *v = as->vmas; v; v = v->next)
-        if (vma_eager(v) && (v->vaddr_start < lo || v->vaddr_end > hi))
-            (void)burrow_walk_take(v->burrow, turn);
-    return turn;
-}
-
 int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                         u64 vaddr, u64 length, u32 extra_vmas,
                         struct Burrow **out_dead) {
@@ -568,7 +605,6 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
     // PHASE 3 -- release, then re-shape. The successor is read before a whole
     // mapping is freed; the piece is consumed by the one shape that needs it.
     struct Burrow *dead = NULL;
-    const u64 turn = payer ? mark_leaving(as, first, vaddr, end) : 0;
     for (struct Vma *v = first, *nx = NULL; v && v->vaddr_start < end; v = nx) {
         nx = v->next;
         u64 lo = v->vaddr_start > vaddr ? v->vaddr_start : vaddr;
@@ -606,7 +642,7 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
             // matched against `as`, the space this mapping leaves and the one
             // refunded below; `payer` only opts in.
             const struct AddrSpace *settle_as = (payer && vma_eager(v)) ? as : NULL;
-            const bool last_of = settle_as && burrow_walk_take(b, turn);
+            const bool last_of = settle_as && vma_block_last(v);
             vma_remove_in(as, v);
             u32 paid = 0;
             struct Burrow *tf = vma_free_settled_deferred(v, settle_as, last_of, NULL, &paid);
@@ -633,6 +669,7 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
             v->vaddr_end = lo;
             if (vma_insert_in(as, exempt, piece) != 0)
                 extinction("vma_detach_range: the tail piece was refused after the headroom check");
+            vma_cut_join(v, piece, false);
             piece = NULL;
         }
     }
@@ -1055,6 +1092,8 @@ int vma_reprotect_range_in(struct AddrSpace *as, bool exempt,
         if (lpiece) vma_remove_in(as, lpiece);
         goto rollback;
     }
+    if (lpiece) vma_cut_join(first, lpiece, true);
+    if (rpiece) vma_cut_join(last, rpiece, false);
 
     // APPLY, in place. The range's leaf PTEs are already gone (the caller's
     // half of the contract), so the next fault sees the new prot: refused at

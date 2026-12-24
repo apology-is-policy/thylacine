@@ -89,7 +89,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -1149,6 +1149,16 @@ an exec never refunds against the successor's space (the audit's F4;
   on the identical argument, is validated against magic and pid.
 
 ## Caveats
+
+- **What a ring pins is counted nowhere (known, 2026-12-24).** A registered buffer's pin keeps the
+  whole block, and the charge that covers it is that of the space that attached the block, for as
+  long as that space lives and is the one that registered. Three ways around it: a ring's handle
+  survives an exec, whose new space starts to count at nothing while the ring goes on holding the old
+  space's blocks; a client that registers a ring shared into it, and then detaches it, holds the
+  sharer's pages with a pin nobody counts; and a sharer's own pin on a block it has shared out is not
+  asked when it detaches ([[sub-kernel-burrow]]). The machine's bound on user memory stands, since the
+  pool is charged where a page is allocated; what gives way is the space's own budget (I-32). To be
+  cured by counting the blocks a ring pins where its handle is counted, as a file's memory is.
 
 - **The file and header both describe the first sub-chunk.** The header's
   status block says "the ring substrate… **no op flows yet** — the opcodes are
