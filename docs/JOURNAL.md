@@ -22,6 +22,33 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 20:37Z-20:51Z): the vouchers' second half, and a step that was not there
+
+Third in the queue for the Mac, so everything here is outside the tree (`work/nov03-mm1/mm2c`,
+`mm2d`), and **none of it has run in a kernel**.
+
+- **Faults for the vouchers' kernel tests** (`krows.py`, 64 and one that stops the machine). Writing
+  one for each clause showed what the tests did not ask: a GPU buffer was only ever refused, so one
+  made as a weave would have passed; "nobody is charged" looked at an account that would not have
+  been charged anyway; a maker with vouchers on two connections did not occur; no test counted the
+  connections. Each has a leg now. The 15 faults in the core are red on the host, each at the leg
+  meant for it. The other 49 need a guest.
+- **A program's own legs** (`capacity-probe vouchers`, run by joey once the disk is the root, because
+  a voucher needs a file of a 9P session): the records, a payer named by its handle, a record that
+  cannot be written, and an exec, which only a program can do. Type-checked, not run.
+- **A model** (`voucher.tla`, nine faults and four states it must reach): parsed, not run. Its first
+  form had an invariant that no fault could break, since both sides were set in one step. Removed.
+- **Step (d), inheritance and forks, needs no code.** The table promised a claim for shared anonymous
+  memory with the fork that shares it. But a fork keeps its account, the pages' sponsor is that
+  account until they are freed, and the one call that crosses accounts admits no lazy memory. The
+  claim would have charged the same account again, at the largest size the memory could have, and a
+  program with a large sparse shared region could not have forked. One test and the reasoning are
+  written instead. The same argument answered main's question on exec segments that a fork shares.
+- For step (e): a refusal belongs in `retain_take`, before anything changes. The 128 MiB limit and the
+  held count stay beside it until the activation gates pass, as the operator's decision of October 4
+  says; section 16 still says that (e) retires them, and that sentence is wrong.
+
+---
 ## 2026-12-24 (corona, 20:15Z-20:24Z): round 2's leftovers (S29-464)
 
 - **An order that no figure shows.** An account must pay until the pages have gone, and every test
