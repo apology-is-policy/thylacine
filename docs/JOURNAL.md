@@ -22,6 +22,25 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (leda): B-4 merged with `main` and green, on two kinds of ARM core -- and three waits that were my own doing
+
+Sixth run, on Opus 5.6, branch thylacine-leda, 3dd20135a to the commit that adds this entry. Nothing is pushed or on `main`. The Mac's battery ran out on 12-23 and it was off for almost a day; nothing of this track ran then, and nothing was lost.
+
+**The merge.** de864abf4 takes in `main` at cf01f8fa9. Both sides had changed documents only, so the gates run on the merge and not before it and again after it. Its image, on the Mac: 2871 of 2871 kernel tests, `mycelium-probe`, the whole boot; the host gate 225 legs of 225; one planted fault red by its test beside two green controls.
+
+**Real cores of another kind.** While the Mac belonged to others the merged kernel went to the Pi (four Cortex-A72, KVM). 10 boots of the default kernel and 10 of the UBSan one, 4 CPUs each: 20 green, 191 to 210 s a boot, with the programs of the image before the merge. The threaded ring model ran there too, without a sanitizer because AddressSanitizer does not start on that system: 31,348 rings, no stall, and two planted faults refused at the first seed. An A72 has no LSE atomics and an M2 always uses them, so neither machine stands for the other.
+
+**The Loom specifications**, run again because the mechanism they model changed: 41 configurations, every clean one holds, every buggy one breaks the law that SPEC-TO-CODE.md names for it.
+
+**A defect of the channel that its model did not have.** aux found that a hypha whose other end has closed is not reported writable, though a write answers at once. `CanWrite` in specs/hypha.tla has had that case from the start; the code's `poll` missed it, and one of its tests pinned the wrong answer. aux carries the fix after this lands.
+
+**Two older gaps, drafted.** A wait on a ring with a poll thread that does not count a request the thread has not taken, and a `poll` that does not wake that thread (R8-4, R8-5). The fix is written for after the landing. The ring model asks for both now: clean with the fix, red without each of its three parts.
+
+**Three waits that were mine.** For a day my notes said that this Mac has no Java, so the specifications waited for kora: I had typed `java`, and every script in specs/ names the path where it is. The Pi stood idle for almost three hours after its boots had ended, with aux in the queue, because the watcher's ssh had no time limit. And a gate script started by a question for its options (the entry below). Each cost others more than it cost me.
+
+**Open.** 30 more boots on the Pi (1 and 8 CPUs) are running. On the Mac: the SMP gate and three pictures. territory.tla's largest configuration still has no verdict for the spawn without a root; it takes hours on the Mac and kora is off.
+
+---
 ## 2026-12-23, late night (leda): B-4's first green boot since round 3, a clean audit round, and two planted faults that no boot can see
 
 Fifth run, on Opus 5.6, branch thylacine-leda, 5cc089797 to the commit that adds this entry. Nothing is pushed or on `main`.
