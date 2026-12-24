@@ -68,7 +68,8 @@ int           stalk_cross_mounts(p, probe, struct Spoor **out, bool *crossed_phe
 // union helpers (UM), exposed for the fd/rename create-dest and remove-parent:
 struct Spoor *stalk_union_member_holding(p, point, const char *leaf, int *errp);
 struct Spoor *stalk_union_create_member (p, point, int *errp);
-int           stalk_union_has_child(p, dir, const char *name, u32 namelen);  // 1 / 0 / -T_E_INTR
+int           stalk_union_has_child(p, dir, const char *name, u32 namelen);  // 1 / 0 / -T_E_INTR / a shortage
+bool          stalk_shortage(int why);  // EMFILE, ENFILE, ENOMEM: no hole in a union
 bool          stalk_call_ended(void);   // a caught note or a death ended this call
 ```
 

@@ -829,7 +829,7 @@ static int closer_send(struct p9_closer *self, struct p9_attached *a, u32 fid,
 
 // Run a close job, retried like closer_send while the fid is still bound on a
 // live session: a write never sent for want of memory comes back -P9_E_IO
-// too, as does a server's EIO or EBADF (map_error folds EBADF), and a resend
+// too (a walk -P9_E_NOMEM), as does a server's EIO or EBADF (map_error folds EBADF), and a resend
 // of the run's explicit offsets is idempotent. A job alone names no fid and runs
 // once: it flushes as an open does, which drops the run on a failure.
 static int closer_run_job(struct p9_closer *self, struct p9_attached *a,
@@ -837,7 +837,7 @@ static int closer_run_job(struct p9_closer *self, struct p9_attached *a,
     u64 backoff = CLOSER_RETRY_NS_MIN;
     for (u32 tries = 0;; tries++) {
         int rc = e->job->run(e->job, a->client, e->fid);
-        if (rc != -P9_E_IO || tries >= CLOSER_RETRIES ||
+        if ((rc != -P9_E_IO && rc != -P9_E_NOMEM) || tries >= CLOSER_RETRIES ||
             !p9_client_fid_held(a->client, e->fid))
             return rc;
         (void)tsleep(&self->r, closer_never_cond, NULL, timer_now_ns() + backoff);

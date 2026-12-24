@@ -164,12 +164,12 @@ struct Spoor *stalk_landed(struct Proc *p, struct Spoor *start,
 // stalk_union_dissolved -- true iff `h` is a union handle whose union has
 // DISSOLVED in p's Territory (its point hosts no member). The handle is then a
 // plain handle on member[0] (ARCH 9.6.10), and *member0 receives a FRESH,
-// unopened clone of it for a mutation to act on (NULL on OOM / walk failure --
-// the caller answers T_E_IO). false: not a union handle, or its union lives, and
+// unopened clone of it for a mutation to act on, or NULL with the reason in *why.
+// false: not a union handle, or its union lives, and
 // *member0 is NULL. A union that dissolves after a false answer makes the
 // member selection that follows find no member: ENOENT / EACCES, never the
 // covered directory.
-bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **member0);
+bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **member0, int *why);
 
 // stalk_remove_parent -- stalk_err(STALK_REMOVE) plus a report: on success
 // *union_point is set true iff the quarry is a union mount point the resolver
@@ -260,7 +260,9 @@ bool stalk_call_ended(void);
 // ROOT (ref-held, mount-point name transplanted) -- the directory a remove of
 // `leaf` must act on. Plan 9 union skip: a member that fails to cross / is not
 // a directory / denies X-search / lacks `leaf` is SKIPPED; NULL means no member
-// holds it (caller answers -T_E_NOENT). *errp is set only on an allocation failure.
+// holds it (caller answers -T_E_NOENT). *errp is set at a shortage of the caller's
+// (stalk_shortage), when no member held it and one could not say, and to T_E_INTR when a
+// caught note or a death ended the search.
 struct Spoor *stalk_union_member_holding(struct Proc *p, struct Spoor *point,
                                          const char *leaf, int *errp);
 

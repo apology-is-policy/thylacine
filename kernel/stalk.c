@@ -436,7 +436,8 @@ struct Spoor *stalk_union_create_member(struct Proc *p, struct Spoor *base,
 // (F1: a dev9p member EINVALs a Treaddir on a clone-walked-but-unopened fid, so
 // each member must be opened HERE and RETAINED -- F7 -- for the fd's life).
 // Returns a kmalloc'd union_snap (snap->n may be 0: every member denied/failed
-// -> the union reads as empty), or NULL on OOM (*errp = T_E_NOMEM). The caller
+// -> the union reads as empty), or NULL at a shortage (stalk_shortage) or a caught
+// note, *errp saying which. The caller
 // stores it on the opened (member[0]) Spoor; spoor_free_internal frees it.
 static struct union_snap *stalk_build_union_snap(struct Proc *p,
                                                  struct Spoor *point, int *errp) {
@@ -542,13 +543,14 @@ static struct Spoor *stalk_union_handle_walkable(struct Spoor *h) {
     return h;
 }
 
-bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **member0) {
+bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **member0, int *why) {
     *member0 = NULL;
+    *why = 0;
     if (!h || !h->union_snap || !h->union_snap->point) return false;
     struct Spoor *m0 = mount_member_at(p ? p->territory : NULL,
                                        h->union_snap->point, 0, NULL);
     if (m0) { spoor_clunk(m0); return false; }
-    *member0 = clone_walk_zero(stalk_union_handle_walkable(h), NULL);
+    *member0 = clone_walk_zero(stalk_union_handle_walkable(h), why);
     return true;
 }
 
@@ -1702,7 +1704,7 @@ restart:
             if (!query) {
                 if (depth >= STALK_MAX_DEPTH)            { err = T_E_INVAL; goto fail; }
                 nc = spoor_clone(parent);
-                if (!nc) goto fail;
+                if (!nc)                                 { err = T_E_NOMEM; goto fail; }
             }
             int why = 0;
             struct Walkqid *w = dev_walk_attrs(parent, nc, names, lens, nrun, sts, &why);
@@ -1829,7 +1831,7 @@ restart:
                 else if (nc) { nc->aux = NULL; spoor_unref(nc); }
                 if (depth >= STALK_MAX_DEPTH)            { err = T_E_INVAL; goto fail; }
                 struct Spoor *mc = spoor_clone(parent);
-                if (!mc) goto fail;
+                if (!mc)                                 { err = T_E_NOMEM; goto fail; }
                 // Reuse sts -- the consumed prefix's records are spent.
                 int rwhy = 0;
                 struct Walkqid *rw = dev_walk_attrs(parent, mc, names, lens,
@@ -1913,7 +1915,7 @@ restart:
                 if (link_at > 0) {
                     if (depth >= STALK_MAX_DEPTH)    { err = T_E_INVAL; goto fail; }
                     struct Spoor *lc = spoor_clone(parent);
-                    if (!lc) goto fail;
+                    if (!lc)                         { err = T_E_NOMEM; goto fail; }
                     // Reuse sts -- the consumed prefix's records are spent.
                     int rwhy = 0;
                     struct Walkqid *rw = dev_walk_attrs(parent, lc, names, lens,
@@ -2083,7 +2085,7 @@ per_component:
             if (!parent->dev || !parent->dev->walk)  { err = T_E_INVAL; goto fail; }
 
             nc = spoor_clone(parent);
-            if (!nc) goto fail;
+            if (!nc)                                 { err = T_E_NOMEM; goto fail; }
 
             const char *names[1] = { namebuf };
 

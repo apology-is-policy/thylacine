@@ -1254,7 +1254,7 @@ static int client_send_flow(struct p9_client *c, size_t built_len,
         // overwritten frame.
         if (!spill) {
             spill = kmalloc(built_len, 0);
-            if (!spill) { rc = CLIENT_SEND_NEVER; break; }   // never sent (zero pushed)
+            if (!spill) { rpc->no_mem = true; rc = CLIENT_SEND_NEVER; break; }   // zero pushed
             client_copy(spill, c->out_buf, built_len);
             frame = spill;
         }
@@ -1516,6 +1516,16 @@ static int client_take_back_unsent_locked(struct p9_client *c, u16 tag, u8 type)
     return rc;
 }
 
+// What an op never sent for want of memory answers. One that only looks says ENOMEM:
+// its reason decides whether a union passes its member by (stalk_shortage), and a
+// resolver whether a name is broken. Any other keeps -P9_E_IO, by which the closer
+// knows a write it may send again and a lock's caller one that may have been granted.
+static int client_no_memory_rc(u8 type, int rc) {
+    bool looks = type == P9_TWALK || type == P9_TWALKGETATTR || type == P9_TGETATTR ||
+                 type == P9_TLOPEN || type == P9_TREADDIR;
+    return looks && rc == -P9_E_IO ? -P9_E_NOMEM : rc;
+}
+
 // A dying thread is leaving an op that mutates. The server may have run it, or
 // may yet: nobody will invalidate for it, and the client cannot name what it
 // touched. Its late reply or Rflush forgets again, for a fill read in between.
@@ -1584,6 +1594,7 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
     rpc.out         = out;           // the reader applies my reply into it
     rpc.stop_parked = false;
     rpc.no_wait     = false;
+    rpc.no_mem      = false;
     rendez_init(&rpc.rendez);
     rpc.reply_buf = kmalloc(c->recv_cap, KP_ZERO);
     if (!rpc.reply_buf) {
@@ -1592,7 +1603,7 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
         // such OOMs use up the shared session's op share. A
         // Tclunk is taken back whole, as at CLIENT_SEND_NEVER below.
         if (unsent) *unsent = true;
-        return client_take_back_unsent_locked(c, (u16)tag, type);
+        return client_no_memory_rc(type, client_take_back_unsent_locked(c, (u16)tag, type));
     }
 
     client_register(c, tag, &rpc);
@@ -1618,7 +1629,8 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
         client_unregister(c, tag, &rpc);
         kfree(rpc.reply_buf);
         if (unsent) *unsent = true;
-        return client_take_back_unsent_locked(c, (u16)tag, type);
+        int trc = client_take_back_unsent_locked(c, (u16)tag, type);
+        return rpc.no_mem ? client_no_memory_rc(type, trc) : trc;
     }
     if (sfr < 0) {
         client_unregister(c, tag, &rpc);

@@ -4683,12 +4683,12 @@ s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
     if (src->union_snap && src->union_snap->point) {
         int e = 0;
         struct Spoor *m0 = NULL;
-        bool dissolved = stalk_union_dissolved(p, src, &m0);
+        bool dissolved = stalk_union_dissolved(p, src, &m0, &e);
         struct Spoor *cm = dissolved
             ? m0
             : stalk_union_create_member(p, src->union_snap->point, &e);
         spoor_clunk(src);
-        if (!cm) return dissolved ? -(s64)T_E_IO : (e ? -(s64)e : -(s64)T_E_ACCES);
+        if (!cm) return e ? -(s64)e : -(s64)T_E_ACCES;
         src = cm;
     }
 
@@ -5630,12 +5630,12 @@ static struct Spoor *sys_union_dirfd_member(struct Proc *p, struct Spoor *c,
     if (dissolved) *dissolved = false;
     if (!c->union_snap || !c->union_snap->point) return NULL;
     struct Spoor *m0 = NULL;
-    if (stalk_union_dissolved(p, c, &m0)) {
+    int e = 0;
+    if (stalk_union_dissolved(p, c, &m0, &e)) {
         if (dissolved) *dissolved = true;
-        if (!m0) *err = -(s64)T_E_IO;
+        if (!m0) *err = -(s64)e;
         return m0;
     }
-    int e = 0;
     struct Spoor *m = want_create
         ? stalk_union_create_member(p, c->union_snap->point, &e)
         : stalk_union_member_holding(p, c->union_snap->point, leaf, &e);
@@ -14862,9 +14862,11 @@ s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s32 timeo
                              : sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT,
                                                           path, plen, 0u /* OREAD */,
                                                           &sp, &r);
+                if (rc < 0 && stalk_shortage((int)-rc)) rc = -(s64)T_E_NOMEM;
                 if (rc == -(s64)T_E_NOMEM || rc == -(s64)T_E_INTR) {
                     // V-5d F6: a SHORTAGE fails the whole call, as Linux's poll
-                    // and select do (ENOMEM), rather than posing as a broken fd.
+                    // and select do (ENOMEM, whatever ran short: neither names
+                    // EMFILE or ENFILE), rather than posing as a broken fd.
                     // So does a caught note that ended the open's wait: nothing is
                     // wrong with the socket, and the caller is owed its EINTR. A
                     // POLLNVAL here tells an event loop to close a live connection.

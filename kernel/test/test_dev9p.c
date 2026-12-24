@@ -11853,3 +11853,39 @@ void test_dev9p_f3_plain_walk_death_fails_the_walk(void) {
         }
     }
 }
+
+// An op never sent for want of memory for its reply. One that only looks says ENOMEM,
+// so that a union takes it for a shortage and no hole; the control has the memory. The
+// reply buffer is kmalloc(recv_cap): past any order the buddy allocator serves, none is
+// had. Any other op keeps EIO, by which the closer knows a write it may send again.
+void test_dev9p_no_memory_is_told(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct p9_client *c = fx_client();
+    const size_t cap = c->recv_cap, none = (size_t)1 << 40;
+    int walk[2] = { -1, -1 }, stat[2] = { -1, -1 }, open[2] = { -1, -1 }, set = -1;
+    for (u32 k = 0; k < 2; k++) {
+        struct t_stat st;
+        struct Spoor *nc = spoor_clone(root), *f = spoor_clone(root);
+        if (!nc || !f) break;
+        struct Walkqid *w = dev9p.walk(root, f, NULL, 0);
+        if (w) walkqid_free(w);
+        c->recv_cap = k == 0 ? none : cap;
+        struct Walkqid *w2 = dev_walk(root, nc, NULL, 0, &walk[k]);
+        stat[k] = spoor_stat_native(root, &st);
+        open[k] = dev9p.open(f, 0) ? 0 : (int)spoor_open_errno(f);
+        if (k == 0) set = p9_client_fsync(c, ((struct dev9p_priv *)root->aux)->fid, 0);
+        c->recv_cap = cap;
+        if (w2) { walkqid_free(w2); spoor_clunk(nc); }
+        else    { nc->aux = NULL; spoor_unref(nc); }
+        spoor_clunk(f);
+    }
+    bool live = !c->dead;
+    teardown(root);
+    TEST_EXPECT_EQ(walk[0], T_E_NOMEM, "a walk");
+    TEST_EXPECT_EQ(stat[0], -T_E_NOMEM, "a stat");
+    TEST_EXPECT_EQ(open[0], -T_E_NOMEM, "an open");
+    TEST_EXPECT_EQ(set, -P9_E_IO, "an op that is no look keeps EIO");
+    TEST_ASSERT(walk[1] == 0 && stat[1] == 0 && open[1] == 0, "control: with memory each answers");
+    TEST_ASSERT(live, "the session lives");
+}
