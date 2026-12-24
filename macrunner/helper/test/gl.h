@@ -94,32 +94,39 @@ static GLuint texture(int w, int h)
     return t;
 }
 
+// A program that gives every pixel of the viewport what the fragment shader makes of it.
+static GLuint every_pixel(const char *fs)
+{
+    static const char *const vs = "#version 300 es\nvoid main() { vec2 p = vec2((gl_VertexID << 1) & 2, "
+                                  "gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }";
+    const GLenum kinds[] = {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER};
+    const char *const texts[] = {vs, fs};
+    GLuint p = glCreateProgram();
+    GLint ok = 0;
+
+    for (int i = 0; i < 2; i++) {
+        GLuint s = glCreateShader(kinds[i]);
+        glShaderSource(s, 1, &texts[i], NULL);
+        glCompileShader(s);
+        glAttachShader(p, s);
+    }
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    need(ok, "a program does not link");
+    return p;
+}
+
 // Work for the GPU that takes a while: `turns` of a loop at every pixel.
 static GLuint work_fb, program;
 static GLint turns_at;
 
 static void work_init(void)
 {
-    static const char *const vs = "#version 300 es\nvoid main() { vec2 p = vec2((gl_VertexID << 1) & 2, "
-                                  "gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }";
-    static const char *const fs = "#version 300 es\nprecision highp float; uniform int turns; out vec4 c; void main() "
-                                  "{ float x = gl_FragCoord.x; for (int i = 0; i < turns; i++) x = fract(sin(x) * 43.7); "
-                                  "c = vec4(x); }";
-    const GLenum kinds[] = {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER};
-    const char *const texts[] = {vs, fs};
-    GLint ok = 0;
     GLuint vao;
 
-    program = glCreateProgram();
-    for (int i = 0; i < 2; i++) {
-        GLuint s = glCreateShader(kinds[i]);
-        glShaderSource(s, 1, &texts[i], NULL);
-        glCompileShader(s);
-        glAttachShader(program, s);
-    }
-    glLinkProgram(program);
-    glGetProgramiv(program, GL_LINK_STATUS, &ok);
-    need(ok, "a program does not link");
+    program = every_pixel("#version 300 es\nprecision highp float; uniform int turns; out vec4 c; void main() "
+                          "{ float x = gl_FragCoord.x; for (int i = 0; i < turns; i++) x = fract(sin(x) * 43.7); "
+                          "c = vec4(x); }");
     turns_at = glGetUniformLocation(program, "turns");
     glGenVertexArrays(1, &vao);
     glBindVertexArray(vao);

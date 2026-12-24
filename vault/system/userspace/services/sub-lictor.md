@@ -794,17 +794,23 @@ and with it every program's display, for the job's length. The park was also the
 brake on a program that allocates and frees in a loop under one job, so the brake is
 now a charge: `Objects::host_room` counts a context's host objects by bytes (up to
 `limits::CTX_HOSTMEM_MAX`) and by number (`CTX_HOST_OBJECTS`) from the mint until the
-ledger entry is gone, those given back included, and refuses the next mint with
-`TooManyResources` before anything is made. A context that owes nothing is judged by
-the compositor's own budget alone. The cost: a program near its budget may be told it
-is out of memory until its frames in flight end.
+ledger entry is gone, those given back included. The answer is a `Room`: `Later` when the
+mint fits once what the context gave back is gone, which the client asks again for by the
+clock, and `No` (`TooManyResources`) when it does not. Nothing is made either way. A
+context that owes nothing is judged by the compositor's own budget alone.
+
+`Error::Later` has a second source, `gpu_api::create_waits`: a blob create that names a
+client's memory object, while a chain of its context is parked. The client's driver sent the
+wait for the allocation as such a chain, and the create, a synchronous command, would pass
+it. Both answers say that nothing was sent; [[sub-tapestryd]] makes them `E_AGAIN`.
 
 A virgl texture or buffer is charged too, to the program that asked for it (vote M117,
 2026-12-22). `ResourceCreate3d` names the `payer`: the peer process of the client's
 connection, or 0 for the compositor's own. `texture::host_bytes` computes what the host
 keeps from the shape, since the backing a client declares may be one page, and
 `Objects::texture_room` refuses a create past `limits::PROGRAM_TEXTURE_MAX` for one
-program or `TEXTURE_MAX` for all, with `TooManyResources` and nothing made. The
+program or `TEXTURE_MAX` for all, with `TooManyResources` and nothing made, or with
+`Later` when only what the program itself gave back is in the way. The
 compositor's textures count in the whole and are never refused. The charge ends with the
 ledger entry. `TextureUse` answers what all have now, and the most that one program and
 that all have had. Not counted: what a command stream makes by itself, and a freed

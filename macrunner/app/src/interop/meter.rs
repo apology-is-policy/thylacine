@@ -1,4 +1,4 @@
-// How much the guest may have the app hold: open files, and bytes kept for an open one. A session has
+// How much the guest may have the app hold: open files, and bytes kept for its fids. A session has
 // a bound of its own and the line has one over all of them, so that no program of the guest takes what
 // another session or the app itself needs.
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,6 +67,19 @@ impl Taken {
             self.n += n;
         }
         ok
+    }
+}
+
+impl Taken {
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    /// `n` of these are `to`'s from now on, which was taken from the same meter.
+    pub fn give(&mut self, to: &mut Taken, n: usize) {
+        debug_assert!(Arc::ptr_eq(&self.of, &to.of));
+        self.n -= n;
+        to.n += n;
     }
 }
 

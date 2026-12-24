@@ -1,11 +1,12 @@
 // A shared folder's tree, reached only beneath its root (4.4): every step of every path is its own
 // openat with O_NOFOLLOW_ANY, so no host symbolic link is followed and no `..` is ever sent; a link
 // is served as a link. The app does the I/O as the Mac user.
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use super::errno;
 use crate::flush;
@@ -95,9 +96,64 @@ pub fn id_at(path: &Path) -> io::Result<FileId> {
     Ok((m.dev() as u32 as u64, m.ino()))
 }
 
-/// Is `path`, which has no link in it, the directory `dir` or in it?
-pub fn is_in(path: &Path, dir: Option<FileId>) -> bool {
-    dir.is_some() && path.ancestors().any(|p| id_at(p).ok() == dir)
+/// The app's own directory, which no share reaches: the guest's disks are in it, and the list of what is
+/// shared.
+#[derive(Debug)]
+pub struct Own {
+    dir: FileId,
+    /// Each directory above it, and each link the path to it goes through. Whoever moves one of them, or
+    /// takes it away, can put a directory of their own where the app looks for this one.
+    way: Vec<FileId>,
+}
+
+impl Own {
+    /// `path` is as the app was given it, links and all.
+    pub fn at(path: &Path) -> io::Result<Own> {
+        let names = |path: &Path| -> Vec<OsString> {
+            let of = |c: Component| match c {
+                Component::Normal(name) => Some(name.to_os_string()),
+                Component::ParentDir => Some("..".into()),
+                _ => None,
+            };
+            path.components().rev().filter_map(of).collect()
+        };
+        let mut left = names(&std::path::absolute(path)?);
+        let mut at = PathBuf::from("/");
+        let mut way = Vec::new();
+        let mut links = 0;
+        while let Some(name) = left.pop() {
+            if name == ".." {
+                at.pop();
+                continue;
+            }
+            let next = at.join(name);
+            let m = next.symlink_metadata()?;
+            way.push(id_at(&next)?);
+            if !m.is_symlink() {
+                at = next;
+                continue;
+            }
+            links += 1;
+            if links > 32 {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let to = next.read_link()?;
+            if to.is_absolute() {
+                at = PathBuf::from("/");
+            }
+            left.extend(names(&to));
+        }
+        Ok(Own {
+            dir: id_at(&at)?,
+            way,
+        })
+    }
+
+    /// Is `path`, which has no link in it, this directory or in it?
+    pub fn holds(&self, path: &Path) -> bool {
+        path.ancestors()
+            .any(|p| id_at(p).is_ok_and(|id| id == self.dir))
+    }
 }
 
 /// The root of a share.
@@ -105,17 +161,17 @@ pub struct Root {
     fd: OwnedFd,
     pub read_only: bool,
     /// A directory that no path of the share enters.
-    barred: Option<FileId>,
+    barred: Option<Arc<Own>>,
 }
 
 impl Root {
     /// The folder at `path`, which had no link in it when the person chose it: one that is there now
     /// is not followed.
-    pub fn open(path: &Path, read_only: bool, barred: Option<FileId>) -> Result<Root, u32> {
+    pub fn open(path: &Path, read_only: bool, barred: Option<Arc<Own>>) -> Result<Root, u32> {
         let c = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| ninep::E_INVAL)?;
         // SAFETY: a NUL-terminated path.
         let fd = owned(unsafe { libc::open(c.as_ptr(), DIR_FLAGS) })?;
-        if is_in(path, barred) {
+        if barred.as_ref().is_some_and(|own| own.holds(path)) {
             return Err(ninep::E_ACCES);
         }
         Ok(Root {
@@ -130,7 +186,7 @@ impl Root {
     }
 
     fn bars(&self, st: &libc::stat) -> bool {
-        self.barred == Some(id(st))
+        self.barred.as_ref().is_some_and(|own| own.dir == id(st))
     }
 
     /// The directory `rel` names, opened, one element at a time.
@@ -148,11 +204,22 @@ impl Root {
         Ok(at)
     }
 
-    /// Whether `name` in `dir` may be changed, moved or removed: all but the barred directory. A name
-    /// that is not there is the change's own to refuse.
+    /// Whether the mode, size and times of `name` in `dir` may be changed: not the barred directory's. A
+    /// name that is not there is the change's own to refuse.
     pub fn may_change(&self, dir: RawFd, name: &[u8]) -> Result<(), u32> {
-        match self.barred.and_then(|_| fstatat(dir, name).ok()) {
+        match self.barred.as_ref().and_then(|_| fstatat(dir, name).ok()) {
             Some(st) if self.bars(&st) => Err(ninep::E_ACCES),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether it may be moved, removed or replaced: neither the barred directory nor what leads to it.
+    pub fn may_move(&self, dir: RawFd, name: &[u8]) -> Result<(), u32> {
+        let Some(own) = &self.barred else {
+            return Ok(());
+        };
+        match fstatat(dir, name).map(|st| id(&st)) {
+            Ok(id) if own.dir == id || own.way.contains(&id) => Err(ninep::E_ACCES),
             _ => Ok(()),
         }
     }
@@ -563,8 +630,8 @@ mod tests {
         let d = scratch("barred");
         fs::create_dir_all(d.join("lib/own/system")).unwrap();
         fs::create_dir_all(d.join("lib/other")).unwrap();
-        let own = id_at(&d.join("lib/own")).ok();
-        let r = Root::open(&d, false, own).unwrap();
+        let own = Some(Arc::new(Own::at(&d.join("lib/own")).unwrap()));
+        let r = Root::open(&d, false, own.clone()).unwrap();
         assert!(is_dir(&r.lstat(&rel("lib/own")).unwrap()));
         for p in ["lib/own", "lib/own/system"] {
             assert_eq!(r.dir(&rel(p)).err(), Some(ninep::E_ACCES), "{p}");
@@ -579,9 +646,51 @@ mod tests {
         fs::rename(d.join("lib/own"), d.join("lib/else")).unwrap();
         assert_eq!(r.dir(&rel("lib/else")).err(), Some(ninep::E_ACCES));
         for p in ["lib/else", "lib/else/system"] {
-            let open = Root::open(&d.join(p), true, own);
+            let open = Root::open(&d.join(p), true, own.clone());
             assert_eq!(open.err(), Some(ninep::E_ACCES), "{p} as a share");
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn what_leads_to_the_barred_directory_stays_where_it_is() {
+        // The app was given home/lib/own, where own is a link to ../../disk/way/system, and way one to real.
+        let d = scratch("way");
+        for p in ["home/lib/other", "disk/real/system/in", "disk/real/more"] {
+            fs::create_dir_all(d.join(p)).unwrap();
+        }
+        symlink("real", d.join("disk/way")).unwrap();
+        symlink("../../disk/way/system", d.join("home/lib/own")).unwrap();
+        let own = Own::at(&d.join("home/lib/own")).unwrap();
+        assert!(own.holds(&d.join("disk/real/system/in")) && !own.holds(&d.join("disk/real")));
+        let r = Root::open(&d, false, Some(Arc::new(own))).unwrap();
+        let may = |p: &str| {
+            let rel = rel(p);
+            let (dir, name) = r.parent(&rel).unwrap().unwrap();
+            r.may_move(dir.as_raw_fd(), name)
+        };
+        for p in [
+            "home",
+            "home/lib",
+            "home/lib/own",
+            "disk",
+            "disk/way",
+            "disk/real",
+            "disk/real/system",
+        ] {
+            assert_eq!(may(p), Err(ninep::E_ACCES), "{p}");
+        }
+        for p in ["home/lib/other", "disk/real/more", "disk/nothing"] {
+            assert_eq!(may(p), Ok(()), "{p}");
+        }
+        // Their modes and times are the person's to change from the guest: that moves nothing.
+        assert_eq!(
+            r.may_change(r.dir(&[]).unwrap().as_raw_fd(), b"home"),
+            Ok(())
+        );
+        // A link that leads round in a ring leads nowhere.
+        symlink("ring", d.join("ring")).unwrap();
+        assert!(Own::at(&d.join("ring")).is_err() && Own::at(&d.join("nothing")).is_err());
         let _ = fs::remove_dir_all(&d);
     }
 

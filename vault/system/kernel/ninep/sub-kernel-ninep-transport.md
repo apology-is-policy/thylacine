@@ -104,8 +104,8 @@ struct p9_transport_ops {
   `p9_transport_hangup` skips a NULL op and a CLOSED transport, whose backend
   has already let go of what it would hang up. An ERROR transport still hangs
   up: ERROR is the core's verdict on the stream, not a release of the backend.
-- `gone` (2026-12-24; NULL-permitted): whether the next send fails at once, asked
-  without sending. For a client about to answer from its cache, which would not find
+- `gone` (2026-12-24; NULL-permitted): whether an op sent now is lost, because the send
+  fails at once or because nobody is left to answer it, asked without sending. For a client about to answer from its cache, which would not find
   out ([[sub-kernel-ninep-client]]'s `p9_client_is_gone`). A ring with no room is not
   gone. A backend without the op reads as gone, the answer that costs a walk and is
   never wrong; `p9_transport_gone` says the same of any transport that is not OPEN.
@@ -192,6 +192,11 @@ c2s/s2c rings):
   distinct u32 magic at offset 0, so a non-srvconn backend fails the check
   instead of mis-casting (both properties are `_Static_assert`-pinned in
   `9p_attach.c`: magics distinct, magic at offset 0 in both adapter types).
+
+**`gone` on the spoor backend** is POLLERR on the tx pipe (no reader) or POLLHUP on the rx
+pipe (no writer): haul's down pump closes the reply side and leaves the other open. Replies
+still in the rx ring answer ops already sent. Anything but two pipes reads as gone. Witness:
+`pipe.tx_with_no_reader_is_a_gone_peer`.
 
 **The spoor backend**: routes `send` → `tx_spoor->dev->write` (looping on
 short writes) and `recv` → `rx_spoor->dev->read`, offset 0 throughout

@@ -265,20 +265,18 @@ fn read_exact_before(fd: i64, r: Ready, buf: &mut [u8], ms: i32) -> bool {
 /// as failure.
 ///
 /// A /net data fd does NOT block. netd's TCP send is
-/// `send_slice(data).unwrap_or(0)` (usr/netd/src/server.rs), and dev9p hands
-/// that count straight back to EL0 (`dev9p_write` returns `accepted`,
+/// `data_put` (usr/netd/src/server.rs), and dev9p hands
+/// its count straight back to EL0 (`dev9p_write` returns `accepted`,
 /// kernel/dev9p.c), so a full transmit buffer makes `t_write` return 0 with the
 /// connection perfectly healthy. The obvious `n <= 0` idiom reads that as the
 /// end of the channel and tears the mount down under nothing worse than a busy
 /// link -- and can do it MID-RECORD, leaving a truncated AEAD frame on the wire
 /// for the peer to reject.
 ///
-/// The zero is ambiguous on its own: `unwrap_or(0)` swallows the error a dead
-/// socket returns too, so the count alone cannot separate "full" from "gone".
-/// Readiness can -- but only the RIGHT fd's. POLLOUT on the `ready` sibling is
-/// netd's `can_send()`, which is false for a dead socket and true once the send
-/// window has room; POLLOUT on `data` is the always-ready answer of a file that
-/// carries no readiness at all. See `Ready`.
+/// A connection that sends no more answers EPIPE, so a zero is a full window and
+/// worth waiting out -- on the RIGHT fd. POLLOUT on the `ready` sibling comes when
+/// the window has room, or when the write would fail; POLLOUT on `data` is the
+/// always-ready answer of a file that carries no readiness at all. See `Ready`.
 fn write_exact(fd: i64, r: Ready, buf: &[u8]) -> bool {
     let mut off = 0usize;
     // Bounds the CUMULATIVE time spent making no progress, reset by any byte

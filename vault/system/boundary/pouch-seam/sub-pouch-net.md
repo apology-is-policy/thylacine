@@ -319,7 +319,10 @@ round against this surface before it had a node).
   object reports, so it never comes back set. An fd that answers and sets no bit,
   such as a pipe's read end in the write set once its writer has gone, leaves the
   wait, which goes on for the others and for the rest of the time: 0 is the
-  timeout's answer and nothing else's. A socket pair whose other end has closed is
+  timeout's answer and nothing else's. The sets are written on the way out alone, so a
+  call that a signal or a closed fd ends, in whatever round, leaves them as they were.
+  `tools/test-pouch-select.py` runs `select.c` on the host over a scripted poll, with
+  twelve faults. A socket pair whose other end has closed is
   writable, as on Linux, and the write says `EPIPE`.
 - `POUCH_SOCK_MAX` is 8 concurrent sockets per Proc.
 - **A socket fd cannot live in an `fd_set`, and that was a WILD WRITE until

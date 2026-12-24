@@ -3949,6 +3949,11 @@ impl Gpu {
         )
     }
 
+    /// `gpu_api::create_waits` over the chains parked now.
+    pub fn create_waits(&self, ctx_id: u32, blob_id: u64) -> bool {
+        crate::gpu_api::create_waits(self.ctrl.parked.iter().map(|p| p.reach), ctx_id, blob_id)
+    }
+
     /// V-3b-1c: mint a HOST3D ring -- the composed Model B ring lifecycle over
     /// create_host3d_blob + map_blob + burrow_from_hostmem. Reserves a page-
     /// aligned hostmem offset from the persistent allocator, creates the blob

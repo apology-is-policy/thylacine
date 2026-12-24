@@ -113,6 +113,13 @@ pub fn must_park(parked: &[(u32, bool)], ctx: u32, readback: bool, on_device: bo
     }
     parked.iter().any(|&(c, _)| c == ctx) || (readback && on_device)
 }
+/// Whether a blob create on device context `ctx` that takes the export of a client's memory
+/// object (`blob`, 0 for none) has to wait. The client's driver sends the wait for the
+/// allocation first, as a chain of the context, and the create goes at once: with a chain
+/// parked here it would pass the wait, and the host may not have the object yet.
+pub fn create_waits(parked: impl IntoIterator<Item = ChainReach>, ctx: u32, blob: u64) -> bool {
+    blob != 0 && parked.into_iter().any(|r| r.ctx == ctx)
+}
 /// The contexts with a released client chain (vote 81). The device never ran
 /// that chain, so nothing later of its context may run: a later chain's
 /// completion would count past it. Kept here, where the release happens,
@@ -243,6 +250,7 @@ impl Wire for Error {
             Self::TooManyIrqs => 3, Self::BadVersion => 4, Self::BadField => 5,
             Self::BadNumber => 6, Self::TooManyResources => 7, Self::NoDescriptor => 8,
             Self::NoSuchResource => 9, Self::Hardware => 10, Self::Refused => 11,
+            Self::Later => 12,
         }; code.put(out);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, Malformed> {
@@ -251,6 +259,7 @@ impl Wire for Error {
             3 => Self::TooManyIrqs, 4 => Self::BadVersion, 5 => Self::BadField,
             6 => Self::BadNumber, 7 => Self::TooManyResources, 8 => Self::NoDescriptor,
             9 => Self::NoSuchResource, 10 => Self::Hardware, 11 => Self::Refused,
+            12 => Self::Later,
             _ => return Err(Malformed),
         })
     }
@@ -1141,7 +1150,7 @@ impl Wire for Engine {
     }
 }
 /// What a failed span of synchronous steps says about the work it carried.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureCause {
     /// A stall began inside the span, or the engine is still stalled: some
     /// step's outcome is unknown, so the failure says nothing about the work.
@@ -1159,6 +1168,30 @@ pub fn failure_cause(stalls_before: u32, stalls_after: u32, engine: Engine) -> F
         Engine::Stalled => FailureCause::Stall,
         Engine::Live if stalls_after != stalls_before => FailureCause::Stall,
         Engine::Live => FailureCause::Answer,
+    }
+}
+/// What a client is told of a span of requests that made nothing. Nothing is installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unmade {
+    /// The same request may be granted later.
+    Again,
+    /// Not with this memory object, whose one export is used up.
+    Spent,
+    NoRoom,
+    Failed,
+}
+/// `began`: a stall began inside the span. `memory`: it asked for a blob of the client's own
+/// memory object, which the host exports once. A create that a stall met runs later and uses
+/// the export up, though nobody gets the blob, so asking again would be refused for good; one
+/// that was refused before it was sent used nothing up. A stall that another request met since
+/// our last reply counts as well, and costs the client one allocation it could have kept.
+pub fn unmade(cause: FailureCause, began: bool, memory: bool, e: Error) -> Unmade {
+    match cause {
+        FailureCause::Stall if memory && began && e != Error::Later => Unmade::Spent,
+        FailureCause::Stall => Unmade::Again,
+        FailureCause::Answer if e == Error::Later => Unmade::Again,
+        FailureCause::Answer | FailureCause::EngineDead if e == Error::TooManyResources => Unmade::NoRoom,
+        FailureCause::Answer | FailureCause::EngineDead => Unmade::Failed,
     }
 }
 impl Wire for Request {
@@ -1668,6 +1701,32 @@ mod admission_tests {
     #[test]
     fn a_step_refused_by_a_stall_begun_before_the_span_is_unknown_too() {
         assert_eq!(failure_cause(5, 5, Engine::Stalled), FailureCause::Stall);
+    }
+    #[test]
+    fn what_made_nothing_is_asked_again_unless_the_memory_or_the_engine_is_spent() {
+        use FailureCause::{Answer, EngineDead, Stall};
+        for memory in [false, true] {
+            assert_eq!(unmade(Stall, false, memory, Error::Hardware), Unmade::Again, "refused before it was sent");
+            for began in [false, true] {
+                assert_eq!(unmade(Stall, began, memory, Error::Later), Unmade::Again, "never sent, whatever stalled");
+                assert_eq!(unmade(Answer, began, memory, Error::Later), Unmade::Again);
+                assert_eq!(unmade(EngineDead, began, memory, Error::Later), Unmade::Failed, "nothing comes later");
+                for cause in [Answer, EngineDead] {
+                    assert_eq!(unmade(cause, began, memory, Error::TooManyResources), Unmade::NoRoom);
+                    assert_eq!(unmade(cause, began, memory, Error::Hardware), Unmade::Failed);
+                }
+            }
+        }
+        assert_eq!(unmade(Stall, true, true, Error::Hardware), Unmade::Spent, "it may run yet, and take the export");
+        assert_eq!(unmade(Stall, true, false, Error::Hardware), Unmade::Again, "it names no memory of the client's");
+    }
+    #[test]
+    fn a_create_of_client_memory_waits_for_the_parked_chains_of_its_context() {
+        let on = |ctx| ChainReach { ctx, res: 0 };
+        assert!(create_waits([on(4), on(3)], 3, 7));
+        assert!(!create_waits([on(4)], 3, 7), "another context's chain");
+        assert!(!create_waits([], 3, 7), "nothing is parked: the queue keeps the order");
+        assert!(!create_waits([on(3)], 3, 0), "no memory object, so nothing to wait for");
     }
     #[test]
     fn a_dead_engine_outranks_every_stall() {

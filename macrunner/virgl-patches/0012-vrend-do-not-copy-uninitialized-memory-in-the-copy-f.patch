@@ -17,10 +17,10 @@ computed in 64 bits; a level of 4 GiB was one of 0 bytes.
  1 file changed, 18 insertions(+), 4 deletions(-)
 
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index f2eca9e..3195c49 100644
+index 9b4d09e..93470d1 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -10517,12 +10517,12 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
+@@ -10520,12 +10520,12 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
                                           const struct pipe_box *src_box)
  {
     char *tptr;
@@ -35,7 +35,7 @@ index f2eca9e..3195c49 100644
     int i;
     struct pipe_box box;
  
-@@ -10539,11 +10539,25 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
+@@ -10542,11 +10542,25 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
     dst_stride = util_format_get_stride(dst_res->base.format, dst_res->base.width0);
  
     /* this is ugly need to do a full GetTexImage */

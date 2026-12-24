@@ -94,11 +94,15 @@ The spawner waits in `spawn_await_birth`, which is the vfork park generalized.
 the children under the table lock, and if the child is not released, register
 a waiter on `child_waiters` in the same lock hold and sleep. They differ only
 in the release predicate. `spawn_birth_released` is true when the child is
-missing from the list, no longer ALIVE, stopped by a job stop (`job_stop_req`), or
-anything but UNBORN. The job stop is there for a child that `SPAWN_EXT_JOB` put in front
-of the terminal: `^Z` while it loads its image parks it short of the birth park, and the
-spawner, whose terminal it has, is the one to continue it. The hold stands, so it still
-parks at its birth once continued. A missing child
+missing from the list, no longer ALIVE, stopped by a job stop (`job_stop_req`) in a group
+that is not the spawner's, or anything but UNBORN. The job stop is there for a child that
+`SPAWN_EXT_JOB` put in front of the terminal: `^Z` while it loads its image parks it short of
+the birth park, and the spawner, whose terminal it has, is the one to continue it. The hold
+stands, so it still parks at its birth once continued. The pid then names an unborn child: a
+debugger's `stop` would find no EL0 frame and convert the hold, so it continues the child
+first. No shipped caller gives a held child a group. In the spawner's own group the wait goes
+on, because whoever stopped the group continues them together, and ambush's launch lives
+through `^Z` and `fg`. A missing child
 counts as released for the vfork reason: hanging a parent that cannot recover
 is the worse outcome.
 

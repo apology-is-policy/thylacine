@@ -241,6 +241,9 @@ terms dtc dtc/README.license dtc/GPL dtc/BSD-2-Clause
 terms angle angle/Source/ThirdParty/ANGLE/LICENSE
 terms xxhash angle/Source/ThirdParty/ANGLE/src/common/third_party/xxhash/LICENSE
 terms ceval angle/Source/ThirdParty/ANGLE/src/third_party/ceval/LICENSE
+# compression_utils_portable.cc names the LICENSE of Chromium's own repository, which ANGLE has not.
+terms chromium
+cp "$HERE/angle/LICENSE.chromium" "$X/Contents/Resources/licences/chromium/LICENSE"
 terms epoxy epoxy/COPYING
 terms virglrenderer virgl/COPYING
 mkdir "$X/Contents/Resources/source"

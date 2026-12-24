@@ -208,8 +208,12 @@ between. It starts its own QEMU, hidden in the app's bundle
   volume's UUID or `-`, and the folder as `--share` takes it. It is written anew
   at every change (another file, synced and renamed). When a change that takes
   something away cannot be written, the old file is removed, and the write is
-  tried again as the app ends. A line that is wrong costs that folder, is said,
-  and stays in the file; the others are shared. A path that cannot be a line of text is shared for this run, and the
+  tried again as the app ends. A new file that has the old one's place stays,
+  also when the directory cannot be flushed: the person is told that a loss of
+  power may undo the change. A line that is wrong costs that folder, is said in
+  a sheet at the start (`Folders::all_taken`), and stays in the file; the others
+  are shared. A line without the first word is one from before there was a
+  volume in it. A path that cannot be a line of text is shared for this run, and the
   person is told that it will not be remembered. A folder from `--share` is
   this run's alone and is not written there.
 - **The click that activates the window is not sent** to the guest (AppKit's

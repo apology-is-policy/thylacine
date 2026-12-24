@@ -30,6 +30,7 @@ code:
   - macrunner/helper/test/abort.sh
   - macrunner/helper/test/angle.m
   - macrunner/helper/test/angle.sh
+  - macrunner/helper/test/bounds.py
   - macrunner/helper/test/gl.h
   - macrunner/helper/test/leave.py
   - macrunner/helper/test/virgl.m
@@ -58,6 +59,8 @@ code:
   - macrunner/virgl-patches/0012-vrend-do-not-copy-uninitialized-memory-in-the-copy-f.patch
   - macrunner/virgl-patches/0013-vrend-refuse-a-layered-surface-without-geometry-shad.patch
   - macrunner/virgl-patches/0014-vrend-a-missing-OpenGL-function-is-an-error-of-the-c.patch
+  - macrunner/virgl-patches/0015-vrend-refuse-the-result-of-a-query-that-was-not-ende.patch
+  - macrunner/virgl-patches/0016-vrend-let-the-copy-fallback-copy-the-box.patch
   - macrunner/angle-patches/0001-metal-a-command-buffer-that-failed-is-over.patch
   - macrunner/epoxy-patches/0001-dispatch-EGL-and-OpenGL-ES-on-macOS-from-ANGLE.patch
 audit: hard
@@ -125,7 +128,9 @@ command line, where the person's own system comes from, and what is done when ei
 - **The packed guest** (`Contents/Resources/guest`, `pack-guest.py`): `manifest`, text, is
   `thylacine guest 1`, then for each of the four files `file <name> <size> <runs>` and as many lines
   `run <offset> <length>`, in order and apart, then `end <bytes>`; `data` is the runs' bytes one
-  after another. What is in no run is zero. The app takes a manifest whole or not at all.
+  after another. What is in no run is zero. The app takes a manifest whole or not at all. `for` beside them
+  says whom the guest is for, `people` or `a developer`. `pack-guest.py --check`, which `dmg.sh` runs, lets
+  only the first through, and nothing writes that yet: a guest that says nothing is refused too.
 - **`record::Record::keep`** reads a descriptor to its end on a thread of its own and keeps what
   came: in a file of mode 0600 under 4 MiB with one older one beside it (`<name>.old`), and its last
   8 KiB in memory. Until `came_up` is called, once the machine's display is there, there is memory
@@ -217,9 +222,11 @@ command line, where the person's own system comes from, and what is done when ei
 10. `ui/dbus-listener.c`, `ui/iosurface-frames.m`, `system/main-xpc.c`: a frame that OpenGL drew is copied
    on the GPU into one of three IOSurfaces, a Metal shared event says when that is done, and the app is
    told the surface's number. Without the interface, or if a surface cannot be made, the frame is read
-   back into the memory that the app maps for any other. A size that could not be made is tried again
-   when the size changes. A frame that the event passed over is not shown: Metal may have thrown it away.
+   back into the memory that the app maps for any other. A size that could not be made is not tried
+   again, and another one ten seconds later at the earliest: the guest chooses the sizes. A frame that the event passed over is not shown: Metal may have thrown it away.
 11. `hw/display/virtio-gpu-virgl.c`: ten lines in ten seconds is what a guest can have written to the log.
+   A context's errors are counted apart from any other line, so that a program that draws wrongly does not
+   silence the host's own. `helper/test/bounds.py` runs both bounds against a clock of its own.
 
 **OpenGL in the helper** (`docs/MAC-RUNNER.md` 4.3). virglrenderer turns what the guest sends into OpenGL
 ES calls; ANGLE carries them out on Metal; epoxy finds ANGLE's functions, by opening `libangle.dylib` at
@@ -233,7 +240,8 @@ sync without asking for a flush, because ANGLE holds the lock of all sharing con
 is all of them, and the guest's display with them. Three things kept one back, and each has its patch: a
 command buffer that Metal ended with an error (by ANGLE's default the whole display counts as lost from
 then on), a sync object that cannot be made, and a reset while the thread waited for a poll. The thread
-tells a fence with the mutex held that a context's end takes, so it never calls into a context that is gone.
+tells a fence with the mutex held that a context's end takes, so it never calls into a context that is gone,
+and it keeps nothing of the list while the mutex is away: that end frees every fence of the context's in it.
 
 **A guest's command ends its own context and not the helper.** epoxy aborts the program at a function that
 the host's OpenGL lacks. Each such call in virglrenderer has a guard, but for one that had been forgotten

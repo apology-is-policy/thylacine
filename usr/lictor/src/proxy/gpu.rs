@@ -6,7 +6,7 @@ use libdriver::Error;
 use libthyla_rs::{t_weft_share, t_weft_unshare};
 use super::hostmem::Rings;
 use crate::{rpc_client::Client, gpu_api::{Info, First, Stats, Frees, TextureUse, Request, BufferRef, RingInfo}, wire::Wire};
-pub use crate::gpu_api::{FenceTag, FenceVindication, FencedErr, Engine, FailureCause, failure_cause};
+pub use crate::gpu_api::{FenceTag, FenceVindication, FencedErr, Engine, FailureCause, failure_cause, Unmade, unmade};
 pub use super::hostmem::{HostMap, HostObject};
 pub const PAGE_SIZE: u64 = 4096;
 pub const RING_DMA_SIZE: usize = 8192;
@@ -160,8 +160,9 @@ impl Gpu {
         unsafe { t_weft_unshare(share as u64); }
         result?
     }
-    /// A host object, cleared. `len` is rounded up to whole pages. `TooManyResources`:
-    /// nothing was made, because the context has not yet got rid of what it gave back.
+    /// A host object, cleared. `len` is rounded up to whole pages. `Later`: nothing was
+    /// sent, because the device has yet to let go of what the context gave back, or a
+    /// chain of the context's is parked that a create naming `blob_id` must not pass.
     pub fn mint_host3d_ring(&mut self, res_id: u32, ctx_id: u32, len: u32, blob_id: u64) -> Result<HostObject, Error> {
         let info: Result<RingInfo, Error> = self.invoke(Request::MintHost3dRing { res_id, ctx_id, len, blob_id })?;
         let info = info?;
@@ -256,7 +257,7 @@ impl Gpu {
     }
     /// `payer`: who answers for the host memory (`texture::payer`), 0 for the
     /// compositor's own. `TooManyResources`: that program, or all, has its share;
-    /// nothing was made.
+    /// `Later`: it has, with what it gave back and the device still keeps. Nothing was made.
     #[allow(clippy::too_many_arguments)]
     pub fn resource_create_3d(&mut self, payer: u64, resource_id: u32, target: u32, format: u32, bind: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32, flags: u32) -> Result<(), Error> {
         self.invoke(Request::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, payer }).unwrap_or_else(Err)

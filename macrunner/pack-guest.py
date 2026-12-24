@@ -16,8 +16,9 @@ disk of the block tests, which they write to as well, is made anew.
 Every image that tools/build.sh makes today is a developer's: the system's own identity is baked under a
 passphrase and a recovery phrase that are in this repository, whatever accounts it has, and they are in
 the pool, which is encrypted, so nothing here can look for them. Without --developer, which says that such
-an image is meant, every one is refused. What is packed with it carries a mark, and --check refuses that,
-and a guest that has the accounts' public password in it, or one of the texts (the builder's home)."""
+an image is meant, every one is refused. Beside what is packed a file says whom it is for. --check refuses a
+guest that is not for people in so many words, and nothing writes them yet; and one that has the accounts'
+public password in it, or one of the texts (the builder's home)."""
 import os
 import subprocess
 import sys
@@ -34,7 +35,8 @@ FILES = [
 # joey.c's, for the first of the two accounts it makes in an image that has them.
 PUBLIC_PASSWORD = b"correct-horse-battery-staple-v1"
 KEY = "fixtures/system.key.baked-snapshot"
-MARK = "developer"
+MARK = "for"
+PEOPLE, DEVELOPER = "people\n", "a developer\n"
 MKDISK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "mkdisk.py")
 
 
@@ -89,7 +91,12 @@ def contains(path, words):
 def check(data, texts):
     if not os.path.isfile(data):
         die(f"no {data}")
-    if os.path.exists(os.path.join(os.path.dirname(data), MARK)):
+    try:
+        with open(os.path.join(os.path.dirname(data), MARK)) as f:
+            whose = f.read(64)
+    except FileNotFoundError:
+        die("nothing says whom this guest is for: only one that is for people goes to people")
+    if whose != PEOPLE:
         die("this guest is a developer's: its secrets are in the repository")
     if contains(data, PUBLIC_PASSWORD):
         die("this guest has accounts with public passwords: it is a developer's")
@@ -121,7 +128,8 @@ def main():
             " it is not one to give to people. --developer packs it all the same")
 
     os.makedirs(out, exist_ok=False)
-    open(os.path.join(out, MARK), "w").close()
+    with open(os.path.join(out, MARK), "w") as f:
+        f.write(DEVELOPER)
     disk = os.path.join(out, "disk.img")
     size = os.path.getsize(os.path.join(build, "disk.img"))
     subprocess.run([sys.executable, "-B", MKDISK, disk, str(size)], check=True, stdout=subprocess.DEVNULL)

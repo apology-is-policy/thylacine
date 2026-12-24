@@ -51,6 +51,9 @@ pub struct Holder {
     pub client: Vec<u8>,
 }
 
+/// The locks there are at most, a session's among them: half of that.
+const LOCKS_MAX: usize = 8192;
+
 #[derive(Default)]
 pub struct Locks {
     files: Mutex<HashMap<FileId, Vec<Lock>>>,
@@ -103,7 +106,8 @@ impl Locks {
     }
 
     /// A Tlock: P9_LOCK_SUCCESS, or P9_LOCK_BLOCKED when another owner's lock is in the way (the
-    /// kernel tries again for a waiting lock). An unknown type is refused by the caller.
+    /// kernel tries again for a waiting lock); None when there is no room for what it leaves. An
+    /// unknown type is refused by the caller.
     pub fn lock(
         &self,
         file: FileId,
@@ -113,17 +117,29 @@ impl Locks {
         length: u64,
         by: Through,
         stands: impl Fn(usize) -> bool,
-    ) -> u8 {
+    ) -> Option<u8> {
         let r = range(start, length);
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let all = files.values().flatten();
+        let own = all.clone().filter(|l| l.owner.session == owner.session);
+        let (all, own) = (all.count(), own.count());
         let locks = files.entry(file).or_default();
         locks.retain(|l| l.share.is_none_or(&stands));
+        // One that has parts on both sides of the range becomes two, for an unlock as well.
+        let splits = |l: &&Lock| l.owner == *owner && l.start < r.0 && r.1 < l.end;
+        let more = locks.iter().filter(splits).count() + usize::from(kind != P9_LOCK_TYPE_UNLCK);
+        if more > 0 && (all + more > LOCKS_MAX || own + more > LOCKS_MAX / 2) {
+            if locks.is_empty() {
+                files.remove(&file);
+            }
+            return None;
+        }
         match kind {
             P9_LOCK_TYPE_UNLCK => carve(locks, owner, r.0, r.1),
             P9_LOCK_TYPE_RDLCK | P9_LOCK_TYPE_WRLCK => {
                 let write = kind == P9_LOCK_TYPE_WRLCK;
                 if Self::conflict(locks, owner, write, r).is_some() {
-                    return P9_LOCK_BLOCKED;
+                    return Some(P9_LOCK_BLOCKED);
                 }
                 carve(locks, owner, r.0, r.1);
                 locks.push(Lock {
@@ -140,7 +156,7 @@ impl Locks {
         if locks.is_empty() {
             files.remove(&file);
         }
-        P9_LOCK_SUCCESS
+        Some(P9_LOCK_SUCCESS)
     }
 
     /// A Tgetlock: the first other owner's lock that a lock of `kind` would meet, or none.
@@ -228,7 +244,7 @@ mod tests {
 
     fn lock(t: &Locks, o: &Owner, kind: u8, (start, length): (u64, u64), fid: u32) -> u8 {
         let by = Through { fid, share: None };
-        t.lock(F, o, kind, start, length, by, |_| true)
+        t.lock(F, o, kind, start, length, by, |_| true).unwrap()
     }
 
     #[test]
@@ -237,15 +253,74 @@ mod tests {
         let (a, b) = (owner(1, 10), owner(1, 11));
         let at = |fid, share| Through { fid, share: Some(share) };
         let w = P9_LOCK_TYPE_WRLCK;
-        assert_eq!(t.lock(F, &a, w, 0, 0, at(1, 0), |_| true), P9_LOCK_SUCCESS);
-        assert_eq!(t.lock(F, &b, w, 0, 0, at(2, 1), |_| true), P9_LOCK_BLOCKED);
+        assert_eq!(
+            t.lock(F, &a, w, 0, 0, at(1, 0), |_| true),
+            Some(P9_LOCK_SUCCESS)
+        );
+        assert_eq!(
+            t.lock(F, &b, w, 0, 0, at(2, 1), |_| true),
+            Some(P9_LOCK_BLOCKED)
+        );
         assert!(t.test(F, &b, w, 0, 0, |_| true).is_some());
         assert_eq!(t.test(F, &b, w, 0, 0, |s| s != 0), None);
         assert_eq!(
             t.lock(F, &b, w, 0, 0, at(2, 1), |s| s != 0),
-            P9_LOCK_SUCCESS
+            Some(P9_LOCK_SUCCESS)
         );
         assert_eq!(t.held(F), vec![(0, u64::MAX, true, 11)]);
+    }
+
+    #[test]
+    fn a_session_has_so_many_locks_and_no_more() {
+        let t = Locks::default();
+        let (a, b, other) = (owner(1, 10), owner(1, 11), owner(2, 10));
+        let ask = |o: &Owner, file: u64, kind: u8, r: (u64, u64)| {
+            let by = Through {
+                fid: 1,
+                share: None,
+            };
+            t.lock((1, file), o, kind, r.0, r.1, by, |_| true)
+        };
+        let (w, un) = (P9_LOCK_TYPE_WRLCK, P9_LOCK_TYPE_UNLCK);
+        // One lock, and every other byte of it unlocked: each unlock leaves one more.
+        assert_eq!(ask(&a, 0, w, (0, 0)), Some(P9_LOCK_SUCCESS));
+        let split = |i: u64| ask(&a, 0, un, (2 * i + 1, 1));
+        let done = (0..LOCKS_MAX as u64)
+            .take_while(|&i| split(i).is_some())
+            .count();
+        assert_eq!(done, LOCKS_MAX / 2 - 1);
+        // Nothing of the session's gets through, in another file or for another owner; what frees does.
+        assert_eq!((ask(&b, 1, w, (0, 1)), ask(&a, 0, w, (3, 1))), (None, None));
+        assert_eq!(
+            ask(&other, 1, w, (0, 1)),
+            Some(P9_LOCK_SUCCESS),
+            "another session's"
+        );
+        assert_eq!(ask(&a, 0, un, (0, 1)), Some(P9_LOCK_SUCCESS));
+        assert_eq!(ask(&b, 2, w, (0, 1)), Some(P9_LOCK_SUCCESS));
+        assert_eq!(ask(&a, 0, un, (0, 0)), Some(P9_LOCK_SUCCESS));
+        assert!(t.held((1, 0)).is_empty());
+        assert_eq!(ask(&a, 0, w, (0, 0)), Some(P9_LOCK_SUCCESS));
+    }
+
+    #[test]
+    fn all_the_sessions_have_so_many_locks_between_them() {
+        let t = Locks::default();
+        let ask = |session: u64, i: u64| {
+            let by = Through {
+                fid: 1,
+                share: None,
+            };
+            let o = owner(session, 10);
+            t.lock((1, i % 64), &o, P9_LOCK_TYPE_RDLCK, i, 1, by, |_| true)
+        };
+        let half = LOCKS_MAX as u64 / 2;
+        for session in [1, 2] {
+            assert!((0..half).all(|i| ask(session, i) == Some(P9_LOCK_SUCCESS)));
+        }
+        assert_eq!(ask(3, 0), None);
+        t.release_session(1);
+        assert_eq!(ask(3, 0), Some(P9_LOCK_SUCCESS));
     }
 
     #[test]

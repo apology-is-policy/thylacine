@@ -14,14 +14,19 @@ The thread reads fence->ctx after the wait, and holds fence_mutex until the
 call is over. The callback runs with that mutex held now: it may not make a
 fence or destroy a context.
 
+The thread also kept the next fence of the list while the mutex was away, and
+the context's end frees that one if it is its own: list_for_each_entry_safe()
+allows the body to remove the entry it is at, and nobody anything else. The
+first entry is taken anew each time.
+
 A context that is destroyed also no longer takes another one's fence with
 it: the mark was set whichever context the fence belonged to.
 ---
- src/vrend/vrend_renderer.c | 32 ++++++++++++++------------------
- 1 file changed, 14 insertions(+), 18 deletions(-)
+ src/vrend/vrend_renderer.c | 42 +++++++++++++++++++-------------------
+ 1 file changed, 21 insertions(+), 21 deletions(-)
 
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index aca71bb..b05da9a 100644
+index aca71bb..6c33c46 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
 @@ -7292,7 +7292,7 @@ static void vrend_free_fences_for_context(struct vrend_context *ctx)
@@ -84,3 +89,20 @@ index aca71bb..b05da9a 100644
  
     if (signal_poll)
        mtx_unlock(&vrend_state.poll_mutex);
+@@ -7427,9 +7423,13 @@ static int thread_sync(UNUSED void *arg)
+          break;
+       }
+ 
+-      list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_wait_list, fences) {
+-         if (vrend_state.stop_sync_thread)
+-            break;
++      /* The first one anew each time: a context that is destroyed while the
++       * mutex is away takes its fences out of the list and frees them, the one
++       * that was next among them.
++       */
++      while (!vrend_state.stop_sync_thread && !list_is_empty(&vrend_state.fence_wait_list)) {
++         struct vrend_fence *fence = list_first_entry(&vrend_state.fence_wait_list,
++                                                      struct vrend_fence, fences);
+          list_del(&fence->fences);
+          vrend_state.fence_waiting = fence;
+          mtx_unlock(&vrend_state.fence_mutex);

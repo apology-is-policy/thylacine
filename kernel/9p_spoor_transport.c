@@ -159,13 +159,15 @@ static void spoor_transport_hangup(void *ctx) {
     if (st->tx_spoor) (void)pipe_hangup_write(st->tx_spoor);
 }
 
-// A pipe with no reader left. Any other tx cannot say.
+// Nobody left to read what is sent, or to answer it: what the server wrote before it closed
+// its end answers ops already sent. Anything but a pair of pipes cannot say.
 static bool spoor_transport_gone(void *ctx) {
     struct p9_spoor_transport *st = (struct p9_spoor_transport *)ctx;
     if (!st || st->magic != P9_SPOOR_TRANSPORT_MAGIC) return true;
-    struct Spoor *tx = st->tx_spoor;
-    if (!tx || tx->dev != &devpipe) return true;
-    return (devpipe.poll(tx, 0, NULL) & POLLERR) != 0;
+    struct Spoor *tx = st->tx_spoor, *rx = st->rx_spoor;
+    if (!tx || tx->dev != &devpipe || !rx || rx->dev != &devpipe) return true;
+    return (devpipe.poll(tx, 0, NULL) & POLLERR) != 0 ||
+           (devpipe.poll(rx, 0, NULL) & POLLHUP) != 0;
 }
 
 // =============================================================================

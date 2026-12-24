@@ -15,7 +15,7 @@ one.
  1 file changed, 8 insertions(+), 3 deletions(-)
 
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index b05da9a..642ca58 100644
+index 6c33c46..0670c84 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
 @@ -7241,10 +7241,15 @@ static void vrend_free_sync_thread(void)

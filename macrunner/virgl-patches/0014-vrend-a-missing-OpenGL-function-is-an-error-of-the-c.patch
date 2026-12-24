@@ -13,10 +13,10 @@ an error for the context whose command it was.
  1 file changed, 16 insertions(+)
 
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index b74ef0b..59fb256 100644
+index 0a751d4..e041564 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -7650,6 +7650,21 @@ static bool vrend_use_gbm_layout_feature(UNUSED uint32_t flags)
+@@ -7653,6 +7653,21 @@ static bool vrend_use_gbm_layout_feature(UNUSED uint32_t flags)
  #endif
  }
  
@@ -38,7 +38,7 @@ index b74ef0b..59fb256 100644
  int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
  {
     bool gles;
-@@ -7658,6 +7673,7 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+@@ -7661,6 +7676,7 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
     struct virgl_gl_ctx_param ctx_params = {0};
  
     vrend_clicbs = cbs;

@@ -993,11 +993,113 @@ fn no_share_enters_the_directory_that_is_barred() {
 }
 
 #[test]
+fn nothing_that_leads_to_the_barred_directory_is_moved_removed_or_replaced() {
+    let logs = Dir::new("lead-log");
+    let d = Dir::new("lead");
+    // Where macOS has an app keep its things, moved to a larger disk by hand: a link is in its place.
+    fs::create_dir_all(d.0.join("Library/Support")).unwrap();
+    fs::create_dir_all(d.0.join("big/app")).unwrap();
+    fs::create_dir(d.0.join("other")).unwrap();
+    let own = d.0.join("Library/Support/app");
+    symlink(d.0.join("big/app"), &own).unwrap();
+    let mut c = Client::bounded(
+        vec![share("d", &d, false)],
+        "",
+        &logs,
+        Some(&own),
+        (FILES_MAX, BYTES_MAX),
+    );
+    c.walk(2, "folders/d").ok(P9_RWALK);
+    c.walk(3, "folders/d/Library/Support").ok(P9_RWALK);
+    let to = |fid: u32, name: &str| B::default().u32(fid).s(name.as_bytes());
+    for (fid, name) in [(2, "Library"), (2, "big"), (3, "app")] {
+        let aside = to(fid, name).u32(2).s(b"aside");
+        assert_eq!(c.call(P9_TRENAMEAT, aside).errno(), Some(E_ACCES), "{name}");
+    }
+    let gone = c.call(P9_TUNLINKAT, to(3, "app").u32(0));
+    assert_eq!(gone.errno(), Some(E_ACCES), "the link");
+    let over = to(2, "other").u32(3).s(b"app");
+    assert_eq!(
+        c.call(P9_TRENAMEAT, over).errno(),
+        Some(E_ACCES),
+        "in the link's place"
+    );
+    // By its fid, as well.
+    c.walk(4, "folders/d/Library").ok(P9_RWALK);
+    let aside = B::default().u32(4).u32(2).s(b"aside");
+    assert_eq!(c.call(P9_TRENAME, aside).errno(), Some(E_ACCES));
+    assert!(own.is_symlink() && own.exists());
+    // Control: what leads nowhere may.
+    c.call(P9_TRENAMEAT, to(2, "other").u32(3).s(b"other"))
+        .ok(P9_RRENAMEAT);
+}
+
+#[test]
+fn the_paths_that_fids_name_are_counted() {
+    let logs = Dir::new("paths-log");
+    let d = Dir::new("paths");
+    let long = "n".repeat(200);
+    fs::create_dir_all(d.0.join("a").join(&long).join("in")).unwrap();
+    fs::create_dir_all(d.0.join("deep").join(&long).join(&long)).unwrap();
+    fs::write(d.0.join("a/f"), b"").unwrap();
+    // A name costs 48 and its bytes: a session's half is 2000.
+    let mut c = Client::bounded(
+        vec![share("d", &d, false)],
+        "",
+        &logs,
+        None,
+        (FILES_MAX, 4000),
+    );
+    let far = format!("folders/d/a/{long}/in");
+    for fid in 10..15 {
+        c.walk(fid, &far).ok(P9_RWALK); // 49 + 248 + 50 each
+    }
+    assert_eq!(c.walk(15, &far).errno(), Some(E_NOMEM));
+    assert_eq!(c.found(16, "folders/d"), 2, "one that costs nothing");
+    // A name more, and one that all of them get longer by.
+    c.walk(17, "folders/d/a").ok(P9_RWALK);
+    let create = |name: &[u8]| B::default().u32(17).s(name).u32(2).u32(0o600).u32(ME);
+    assert_eq!(
+        c.call(P9_TLCREATE, create(&[b'c'; 200])).errno(),
+        Some(E_NOMEM)
+    );
+    assert!(
+        !d.0.join("a").join("c".repeat(200)).exists(),
+        "refused and made"
+    );
+    let deeper = |c: &mut Client| {
+        c.walk(18, &format!("folders/d/deep/{long}")).errno();
+        c.call(
+            P9_TRENAMEAT,
+            B::default().u32(16).s(b"a").u32(16).s(long.as_bytes()),
+        )
+    };
+    assert_eq!(deeper(&mut c).errno(), Some(E_NOMEM));
+    assert!(d.0.join("a/f").exists(), "refused and moved");
+    for fid in 11..15 {
+        c.clunk(fid);
+    }
+    deeper(&mut c).ok(P9_RRENAMEAT);
+    let moved = d.0.join(&long);
+    assert!(moved.join("f").exists());
+    // The fids follow, at their new price: it is given back whole.
+    let attr = |fid: u32| B::default().u32(fid).u64(P9_GETATTR_BASIC);
+    c.call(P9_TGETATTR, attr(10)).ok(P9_RGETATTR);
+    let held = (248 + 248 + 50) + 248 + (52 + 248); // 10, 17 and 18
+    assert!(c.s.bytes.take(2000 - held).is_some());
+    assert!(c.s.bytes.take(2000 - held + 1).is_none(), "the old price");
+    for fid in [10, 16, 17, 18] {
+        c.call(P9_TCLUNK, B::default().u32(fid));
+    }
+    assert!(c.s.bytes.take(2000).is_some(), "all of it is free again");
+}
+
+#[test]
 fn what_a_session_has_open_is_bounded_and_given_back() {
     let logs = Dir::new("many-log");
     let d = Dir::new("many-open");
     fs::write(d.0.join("f"), b"").unwrap();
-    let mut c = Client::bounded(vec![share("d", &d, false)], "", &logs, None, (4, 64 << 10));
+    let mut c = Client::bounded(vec![share("d", &d, false)], "", &logs, None, (4, 66 << 10));
     for fid in 2..5 {
         c.walk(fid, "folders/d/f").ok(P9_RWALK);
     }

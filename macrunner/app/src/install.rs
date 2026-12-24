@@ -112,6 +112,8 @@ fn parse(text: &str) -> Option<(Vec<Packed>, u64)> {
 #[derive(Debug)]
 pub struct Home {
     dir: PathBuf,
+    /// The same as it was given, links and all.
+    given: PathBuf,
     _lock: File,
 }
 
@@ -127,6 +129,7 @@ impl Home {
             .mode(0o700)
             .create(dir)
             .map_err(|e| at(dir, e))?;
+        let given = dir.to_path_buf();
         // QEMU is another process with another working directory.
         let dir = dir.canonicalize().map_err(|e| at(dir, e))?;
         if dir.to_str().is_none() {
@@ -141,12 +144,21 @@ impl Home {
             .open(&path)
             .map_err(|e| at(&path, e))?;
         match lock.try_lock() {
-            Ok(()) => Ok(Home { dir, _lock: lock }),
+            Ok(()) => Ok(Home {
+                dir,
+                given,
+                _lock: lock,
+            }),
             Err(TryLockError::WouldBlock) => {
                 Err("Thylacine is running already, with the same system.".into())
             }
             Err(TryLockError::Error(e)) => Err(at(&path, e)),
         }
+    }
+
+    /// The directory as it was given: what that path goes through leads to this system.
+    pub fn given(&self) -> &Path {
+        &self.given
     }
 
     /// Where the folders the person shares are kept (folders).

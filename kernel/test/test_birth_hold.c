@@ -210,7 +210,11 @@ void test_birth_hold_released_predicate(void) {
     bool released = spawn_birth_released(parent, c);
     __atomic_store_n(&c->debug_birth_hold, BIRTH_HOLD_UNBORN, __ATOMIC_RELEASE);
     __atomic_store_n(&c->job_stop_req, 1u, __ATOMIC_RELEASE);
+    c->pgid = parent->pgid + 1;
     bool stopped = spawn_birth_released(parent, c);
+    c->pgid = parent->pgid;
+    bool stopped_with_us = spawn_birth_released(parent, c);
+    c->pgid = parent->pgid + 1;
     __atomic_store_n(&c->job_stop_req, 0u, __ATOMIC_RELEASE);
     bool resumed = spawn_birth_released(parent, c);
     c->state = PROC_STATE_ZOMBIE;
@@ -222,6 +226,7 @@ void test_birth_hold_released_predicate(void) {
     TEST_ASSERT(parked, "a child at its birth park releases the spawner");
     TEST_ASSERT(released, "a child whose hold was released releases the spawner");
     TEST_ASSERT(stopped, "a child a job stop caught before its birth park releases the spawner");
+    TEST_ASSERT(!stopped_with_us, "one in the spawner's own group holds it: they are continued together");
     TEST_ASSERT(!resumed, "control: the same child, running, holds it");
     TEST_ASSERT(dead, "a child no longer ALIVE releases the spawner, hold or not");
 }

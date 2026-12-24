@@ -2220,11 +2220,16 @@ any thread of a multi-threaded spawner can consume).
    §5g). The child's death wakes it for
    free (`proc_become_zombie_locked`), and every write to the mark wakes it too,
    under the lock, so no path out of UNBORN can strand the spawner. A job stop
-   ends the wait as well (2026-12-24): a child that `SPAWN_EXT_JOB` put in front
-   of the terminal can be stopped by its key while it loads its image. It then
-   sleeps short of the birth park until it is continued, and the spawner, whose
-   terminal it has, is the one to do that. Its hold stands, so once continued it
-   still parks before its first instruction. Otherwise, when the pid
+   ends the wait as well for a child in a group of its own (2026-12-24): one that
+   `SPAWN_EXT_JOB` put in front of the terminal can be stopped by its key while it
+   loads its image. It then sleeps short of the birth park until it is continued,
+   and the spawner, whose terminal it has, is the one to do that. Its hold stands,
+   so once continued it still parks before its first instruction. **The pid then
+   names an unborn child:** a debugger that gives its child a group looks at the
+   child's state, and continues it, before it asks for a stop, because a stop now
+   finds no EL0 frame and takes the hold. A child in the spawner's own group is
+   continued with that group, so its stop does not end the wait: `^Z` and `fg`
+   while a debugger launches its target cost it nothing. Otherwise, when the pid
    comes back, the child's image is loaded and the child has executed nothing,
    which is the macOS contract. A late exec failure still reports as the child's
    exit status, as it does for any spawn.

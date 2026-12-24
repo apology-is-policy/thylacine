@@ -301,8 +301,13 @@ own_system() { # the leg is about a person's own system, in <directory>
 }
 leg_first() {
     own_system "$d/a person's home" || return
+    # What the person shares is kept beside their system.
+    mkdir -p "$d/a person's home" "$d/kept"
+    printf -- '- kept=%s\nno folder\n' "$d/kept" > "$d/a person's home/folders"
     start a --exit-after $LONG --dump "$d/a.ppm"
     boots a "no first boot" || return
+    grep -aq 'start pid=.* folders=kept$' "$d/a.line" || bad "the folder on the list is not on the line: $(grep -a 'start pid' "$d/a.line")"
+    says a 'Not every folder on the list could be shared'
     local first=$pid pool
     [ ! -e "$system.new" ] || bad "system.new is left"
     [ "$(stat -f %Lp "$system" "$system/fixtures/pool.img" | tr '\n' ' ')" = "700 600 " ] || bad "the system is open to others"

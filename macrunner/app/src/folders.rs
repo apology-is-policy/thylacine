@@ -44,11 +44,12 @@ fn volume(word: &str) -> Option<Volume> {
     Some(v)
 }
 
+// A line without the volume's word is from before there was one.
 fn parse(line: &str) -> Result<Share, String> {
-    let (word, share) = line.split_once(' ').unwrap_or((line, ""));
-    let volume = match word {
-        "-" => None,
-        _ => Some(volume(word).ok_or_else(|| format!("no line of this app's: '{line}'"))?),
+    let (volume, share) = match line.split_once(' ') {
+        Some(("-", share)) => (None, share),
+        Some((word, share)) if volume(word).is_some() => (volume(word), share),
+        _ => (None, line),
     };
     Ok(Share {
         volume,
@@ -56,22 +57,33 @@ fn parse(line: &str) -> Result<Share, String> {
     })
 }
 
-// As the person means it now: a folder that is not there yet is looked for by the path it was given.
+// As the person means it now. Of a folder that is not there yet the part of the path that is, is looked
+// at now: no link is followed later.
 fn now(share: Share) -> Share {
-    match chosen(&share.path) {
-        Ok((path, volume)) => Share {
+    if let Ok((path, volume)) = chosen(&share.path) {
+        return Share {
             path,
             volume,
             ..share
-        },
-        Err(_) => share,
+        };
     }
+    let there = |up: &Path| Some((up.canonicalize().ok()?, share.path.strip_prefix(up).ok()?));
+    let path = match share.path.ancestors().find_map(there) {
+        Some((up, rest)) if rest != Path::new("") => up.join(rest),
+        _ => share.path,
+    };
+    Share { path, ..share }
 }
 
 impl Folders {
-    pub fn new(given: Vec<Share>, file: Option<PathBuf>) -> Result<Folders, String> {
+    /// `file` is where they are kept, and `own` the app's own directory as the app was given it.
+    pub fn new(
+        given: Vec<Share>,
+        file: Option<PathBuf>,
+        own: Option<&Path>,
+    ) -> Result<Folders, String> {
         let given: Vec<Share> = given.into_iter().map(now).collect();
-        let shares = Shares::new(given.clone(), file.as_deref().and_then(Path::parent))?;
+        let shares = Shares::new(given.clone(), own)?;
         let mut aside = Vec::new();
         if let Some(file) = &file {
             let at = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
@@ -95,6 +107,20 @@ impl Folders {
             owed: Cell::new(false),
             stale: Cell::new(false),
         })
+    }
+
+    /// Whether each line of the list was taken: what to say to the person of those that were not.
+    pub fn all_taken(&self) -> Result<(), String> {
+        let aside = self.aside.borrow();
+        if aside.is_empty() {
+            return Ok(());
+        }
+        let file = self.file.as_deref().unwrap_or(Path::new(""));
+        Err(format!(
+            "Not every folder on the list could be shared. These lines of “{}” are left as they are:\n\n{}",
+            file.display(),
+            aside.join("\n")
+        ))
     }
 
     pub fn shares(&self) -> Arc<Shares> {
@@ -184,8 +210,16 @@ impl Folders {
         let written = write(file, &lines);
         self.owed.set(written.is_err());
         self.stale.set(false);
-        let Err(e) = written else { return Ok(()) };
-        let why = format!("{}: {e}", file.display());
+        let why = match written {
+            Err(e) => format!("{}: {e}", file.display()),
+            // The new list has the old one's place. Only a loss of power can bring that back.
+            Ok(()) => {
+                return sync_dir(file).map_err(|e| {
+                    self.owed.set(true);
+                    format!("This holds, but the list of shared folders may be lost if this Mac loses power: {}: {e}", file.display())
+                })
+            }
+        };
         if !less {
             return Err(format!("The shared folders will not be remembered: {why}"));
         }
@@ -216,8 +250,7 @@ fn write(file: &Path, lines: &str) -> io::Result<()> {
     let mut f = fs::File::create(&new)?;
     f.write_all(lines.as_bytes())?;
     flush::file(&f)?;
-    fs::rename(&new, file)?;
-    sync_dir(file)
+    fs::rename(&new, file)
 }
 
 #[cfg(test)]
@@ -246,7 +279,10 @@ mod tests {
             Share::parse(&format!("{name}={}", self.mac(name).display())).unwrap()
         }
         fn folders(&self) -> Folders {
-            Folders::new(Vec::new(), Some(self.file())).unwrap()
+            self.with(Vec::new())
+        }
+        fn with(&self, given: Vec<Share>) -> Folders {
+            Folders::new(given, Some(self.file()), self.file().parent()).unwrap()
         }
         fn said(&self, f: &Folders) -> Vec<(String, String, bool)> {
             let mac = self.0.join("mac");
@@ -343,7 +379,7 @@ mod tests {
         fs::write(d.file(), lines.join("\n") + "\n\n").unwrap();
         // This run's `work` has the name of one that the person keeps.
         let given = vec![d.given("given"), d.given("work")];
-        let f = Folders::new(given, Some(d.file())).unwrap();
+        let f = d.with(given);
         let all = [
             one("given", "given", false),
             one("kept", "kept", true),
@@ -369,7 +405,7 @@ mod tests {
         assert_eq!(d.again()[0], one("given", "mine/given", false));
         assert_eq!(d.again().last().unwrap(), &one("work-2", "mine/work", false));
         // Without a file there is nothing to keep them in, and nothing is wrong.
-        let f = Folders::new(Vec::new(), None).unwrap();
+        let f = Folders::new(Vec::new(), None, None).unwrap();
         f.share(&d.mac("new")).unwrap();
     }
 
@@ -406,6 +442,67 @@ mod tests {
         let e = f.share(&d.mac("e")).unwrap_err();
         assert!(e.contains("no folder is shared the next time"), "{e}");
         assert!(d.again().is_empty());
+    }
+
+    #[test]
+    fn a_list_that_is_in_its_place_is_not_removed() {
+        let d = Dir::new("placed");
+        let f = d.folders();
+        for name in ["a", "b", "c"] {
+            f.share(&d.mac(name)).unwrap();
+        }
+        // The new list can be made and take the old one's place, and the directory cannot be flushed.
+        let home = d.0.join("home");
+        let mode = |m| fs::set_permissions(&home, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o300);
+        let e = f.stop("a").unwrap_err();
+        mode(0o700);
+        assert!(e.contains("loses power"), "{e}");
+        let left = [one("b", "b", false), one("c", "c", false)];
+        assert_eq!(d.again(), left);
+        // It is tried once more at the end.
+        fs::remove_file(d.file()).unwrap();
+        f.end();
+        assert_eq!(d.again(), left);
+    }
+
+    #[test]
+    fn a_line_from_before_there_were_volumes_is_a_folder_too() {
+        let d = Dir::new("before");
+        let at = |p: &str| d.mac(p).display().to_string();
+        let lines = [
+            format!("work={}:ro", at("work")),
+            format!("with space={}", at("with space")),
+            format!("- new={}", at("new")),
+        ];
+        fs::write(d.file(), lines.join("\n")).unwrap();
+        let f = d.folders();
+        let all = [
+            one("new", "new", false),
+            one("with space", "with space", false),
+            one("work", "work", true),
+        ];
+        assert_eq!(d.said(&f), all);
+        assert_eq!(f.all_taken(), Ok(()));
+        // It is written anew with what the app knows of it.
+        f.set_read_only("new", true).unwrap();
+        let file = fs::read_to_string(d.file()).unwrap();
+        assert!(file.lines().all(|l| l.starts_with("- ")), "{file}");
+        // What is no line of a folder's is told, and the person sees which it is.
+        fs::write(d.file(), file + "no folder\n").unwrap();
+        let e = d.folders().all_taken().unwrap_err();
+        assert!(e.ends_with("\n\nno folder") && !e.contains("work"), "{e}");
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_yet_is_where_the_path_leads_now() {
+        let d = Dir::new("later");
+        symlink(d.mac("real"), d.0.join("way")).unwrap();
+        let given = |p: &str| Share::parse(&format!("x={}", d.0.join(p).display())).unwrap();
+        let f = d.with(vec![given("way/later/deep")]);
+        assert_eq!(f.list()[0].path, d.0.join("mac/real/later/deep"));
+        let f = d.with(vec![given("mac/real")]);
+        assert_eq!(f.list()[0].path, d.0.join("mac/real"));
     }
 
     #[test]

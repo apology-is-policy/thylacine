@@ -322,6 +322,9 @@ impl Delegate {
         self.appear();
         self.ivars().window.set(window).ok();
         self.ivars().view.set(view).ok();
+        if let Some(all) = &self.ivars().folders {
+            self.folders_changed(all.all_taken());
+        }
         // SAFETY: the delegate lives as long as the application, and the selector is its own.
         unsafe {
             NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
@@ -1146,7 +1149,7 @@ fn main() {
         // What a person chose is kept with their own system, and --share is this run's.
         let home = guest.as_ref().and_then(|(_, home)| home.as_ref());
         let file = home.map(|h| h.folders());
-        match Folders::new(shares, file) {
+        match Folders::new(shares, file, home.map(|h| h.given())) {
             Ok(all) => folders = Some(all),
             // Told as whatever else stops a person's system is.
             Err(e) if home.is_some() && !print_machine => {

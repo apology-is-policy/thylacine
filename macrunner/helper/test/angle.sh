@@ -13,6 +13,8 @@ libs=$out/helper/thylacine-vmm.xpc/Contents/Frameworks
 work=$(mktemp -d) || exit 1
 trap 'rm -rf "${work:?}"' EXIT
 bad=0
+# What has been freed is overwritten, so that a use of it does not pass by luck.
+export MallocScribble=1
 # one <name> <libraries...>
 one() {
     local name=$1 rc

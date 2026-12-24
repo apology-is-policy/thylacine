@@ -1,4 +1,4 @@
-From bb2cd11b806a5a77c62de94db87aa967606e6729 Mon Sep 17 00:00:00 2001
+From cb10165bcd8bf783015af559c5fe194e340035b8 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <michaelf.ms@gmail.com>
 Date: Thu, 24 Dec 2026 11:08:35 +0100
 Subject: [PATCH] thylacine: memory whose export a GPU stall used up is made
@@ -13,7 +13,12 @@ warp_mem_new and warp_img_new return WARP_SPENT for it: free the handle, as
 nothing is installed, and allocate the memory again. vkAllocateMemory does
 that under a new object id, because the late request would take the export of
 an object that has the old one, and a swapchain creates the image again.
-Both go on for 35 s at most and then say out of device memory.
+No new try begins after 35 s, and then the answer is out of device memory.
+
+The spent object is freed as an exported one is: behind a round trip on the
+virtqueue. The late request is on the device and names the object, and
+vkFreeMemory runs in the host's ring thread, so a free sent at once can take
+the object away while the request uses it.
 
 The waits for a refused buffer, ring, memory or image are made without the
 renderer's or the winsys's mutex. They can last as long as a stall, and with
@@ -22,14 +27,15 @@ the mutex held every other thread's submit stood still behind them.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01U4k41bR7Cvc7jZ1iznAXWU
 ---
- .../virgl/thylacine/virgl_thylacine_winsys.c  | 15 ++++++++
- .../winsys/virgl/thylacine/warp_client.c      | 36 ++++++++++++++-----
- .../winsys/virgl/thylacine/warp_client.h      | 14 ++++++++
- src/virtio/vulkan/vn_device_memory.c          | 19 ++++++++++
- src/virtio/vulkan/vn_renderer.h               | 10 ++++++
- src/virtio/vulkan/vn_renderer_thylacine.c     | 20 +++++++++++
- src/virtio/vulkan/vn_wsi_thylacine.c          | 13 +++++--
- 7 files changed, 116 insertions(+), 11 deletions(-)
+ .../virgl/thylacine/virgl_thylacine_winsys.c  | 15 +++++
+ .../winsys/virgl/thylacine/warp_client.c      | 36 +++++++---
+ .../winsys/virgl/thylacine/warp_client.h      | 14 ++++
+ src/virtio/vulkan/vn_device_memory.c          | 65 +++++++++++++++++--
+ src/virtio/vulkan/vn_device_memory.h          | 11 ++++
+ src/virtio/vulkan/vn_renderer.h               | 11 ++++
+ src/virtio/vulkan/vn_renderer_thylacine.c     | 20 ++++++
+ src/virtio/vulkan/vn_wsi_thylacine.c          | 17 ++++-
+ 8 files changed, 173 insertions(+), 16 deletions(-)
 
 diff --git a/src/gallium/winsys/virgl/thylacine/virgl_thylacine_winsys.c b/src/gallium/winsys/virgl/thylacine/virgl_thylacine_winsys.c
 index 0ff6224..b3eadda 100644
@@ -213,17 +219,82 @@ index 1d0adf0..a791eaa 100644
   * /srv/warp is absent, the device is 2D (`virgl 0`), or any mint fails —
   * the caller falls back (or SKIPs); nothing is left open on failure. */
 diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
-index 016a5a0..de3af21 100644
+index 016a5a0..dd8c0d8 100644
 --- a/src/virtio/vulkan/vn_device_memory.c
 +++ b/src/virtio/vulkan/vn_device_memory.c
-@@ -208,6 +208,20 @@ vn_device_memory_alloc_export(struct vn_device *dev,
+@@ -53,9 +53,39 @@ vn_device_memory_free_simple(struct vn_device *dev,
+ {
+    VkDevice dev_handle = vn_device_to_handle(dev);
+    VkDeviceMemory mem_handle = vn_device_memory_to_handle(mem);
++#ifdef __thylacine__
++   /* the host frees it with the context */
++   if (mem->bo_roundtrip_lost)
++      return;
++#endif
+    vn_async_vkFreeMemory(dev->primary_ring, dev_handle, mem_handle, NULL);
+ }
+ 
++/* vn_device_memory_free_simple behind the request that exports the memory */
++static inline void
++vn_device_memory_free_exported(struct vn_device *dev,
++                               struct vn_device_memory *mem)
++{
++   if (mem->bo_roundtrip_seqno_valid)
++      vn_ring_wait_roundtrip(dev->primary_ring, mem->bo_roundtrip_seqno);
++
++   vn_device_memory_free_simple(dev, mem);
++}
++
++#ifdef __thylacine__
++VkResult
++vn_device_memory_export_spent(struct vn_device *dev,
++                              struct vn_device_memory *mem)
++{
++   if (vn_ring_submit_roundtrip(dev->primary_ring,
++                                &mem->bo_roundtrip_seqno) == VK_SUCCESS)
++      mem->bo_roundtrip_seqno_valid = true;
++   else
++      mem->bo_roundtrip_lost = true;
++   return VN_THYLACINE_MEMORY_SPENT;
++}
++#endif
++
+ VkResult
+ vn_device_memory_wait_alloc(struct vn_device *dev,
+                             struct vn_device_memory *mem)
+@@ -92,9 +122,14 @@ vn_device_memory_bo_init(struct vn_device *dev, struct vn_device_memory *mem)
+    const struct vk_device_memory *mem_vk = &mem->base.vk;
+    const VkMemoryType *mem_type = &dev->physical_device->memory_properties
+                                       .memoryTypes[mem_vk->memory_type_index];
+-   return vn_renderer_bo_create_from_device_memory(
++   result = vn_renderer_bo_create_from_device_memory(
+       dev->renderer, mem_vk->size, mem->base.id, mem_type->propertyFlags,
+       mem_vk->export_handle_types, &mem->base_bo);
++#ifdef __thylacine__
++   if (result == VN_THYLACINE_MEMORY_SPENT)
++      return vn_device_memory_export_spent(dev, mem);
++#endif
++   return result;
+ }
+ 
+ static inline void
+@@ -203,11 +238,29 @@ vn_device_memory_alloc_export(struct vn_device *dev,
+                               struct vn_device_memory *mem,
+                               const VkMemoryAllocateInfo *alloc_info)
+ {
++#ifdef __thylacine__
++   const int64_t since = os_time_get_nano();
++#endif
+    VkResult result = vn_device_memory_alloc_simple(dev, mem, alloc_info);
+    if (result != VK_SUCCESS)
        return result;
  
     result = vn_device_memory_bo_init(dev, mem);
 +#ifdef __thylacine__
-+   const int64_t since = os_time_get_nano();
 +   while (result == VN_THYLACINE_MEMORY_SPENT) {
-+      vn_device_memory_free_simple(dev, mem);
++      vn_device_memory_free_exported(dev, mem);
++      mem->bo_roundtrip_seqno_valid = false;
++      mem->bo_roundtrip_lost = false;
 +      if (os_time_get_nano() - since >= VN_THYLACINE_MEMORY_SPENT_BOUND_NS)
 +         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +      vn_object_set_id(mem, vn_get_next_obj_id(),
@@ -237,7 +308,19 @@ index 016a5a0..de3af21 100644
     if (result != VK_SUCCESS) {
        vn_device_memory_free_simple(dev, mem);
        return result;
-@@ -479,6 +493,11 @@ vn_MapMemory2(VkDevice device,
+@@ -432,10 +485,7 @@ vn_FreeMemory(VkDevice device,
+    /* ensure renderer side import still sees the resource */
+    vn_device_memory_bo_fini(dev, mem);
+ 
+-   if (mem->bo_roundtrip_seqno_valid)
+-      vn_ring_wait_roundtrip(dev->primary_ring, mem->bo_roundtrip_seqno);
+-
+-   vn_device_memory_free_simple(dev, mem);
++   vn_device_memory_free_exported(dev, mem);
+    vk_device_memory_destroy(&dev->base.vk, pAllocator, &mem->base.vk);
+ }
+ 
+@@ -479,6 +529,11 @@ vn_MapMemory2(VkDevice device,
      */
     if (need_bo) {
        result = vn_device_memory_bo_init(dev, mem);
@@ -249,11 +332,40 @@ index 016a5a0..de3af21 100644
        if (result != VK_SUCCESS)
           return vn_error(dev->instance, result);
     }
+diff --git a/src/virtio/vulkan/vn_device_memory.h b/src/virtio/vulkan/vn_device_memory.h
+index 5dec454..3185287 100644
+--- a/src/virtio/vulkan/vn_device_memory.h
++++ b/src/virtio/vulkan/vn_device_memory.h
+@@ -46,6 +46,10 @@ struct vn_device_memory {
+     */
+    bool bo_roundtrip_seqno_valid;
+    uint64_t bo_roundtrip_seqno;
++#ifdef __thylacine__
++   /* step 2 failed for an export that may still run: never do step 4 */
++   bool bo_roundtrip_lost;
++#endif
+ 
+    VkDeviceSize map_end;
+ 
+@@ -67,6 +71,13 @@ vn_device_memory_wait_alloc(struct vn_device *dev,
+                             struct vn_device_memory *mem);
+ 
+ #ifdef __thylacine__
++/* A stall met the request that takes mem's one export. The request is on the
++ * device and runs late, so that it still has to come before vkFreeMemory, as
++ * one that made a bo has. Returns VN_THYLACINE_MEMORY_SPENT. */
++VkResult
++vn_device_memory_export_spent(struct vn_device *dev,
++                              struct vn_device_memory *mem);
++
+ /* Thylacine WSI (W-3d): the no-eager-mint marker.  Chained at the HEAD of a
+  * swapchain-image allocation's pNext by vn_wsi_thylacine.c's create_mem and
+  * stripped by vn_device_memory_alloc before anything is encoded -- it never
 diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
-index 3a4bb78..c52b359 100644
+index 3a4bb78..5649df8 100644
 --- a/src/virtio/vulkan/vn_renderer.h
 +++ b/src/virtio/vulkan/vn_renderer.h
-@@ -258,6 +258,16 @@ vn_renderer_create_thylacine(struct vn_instance *instance,
+@@ -258,6 +258,17 @@ vn_renderer_create_thylacine(struct vn_instance *instance,
                               const VkAllocationCallbacks *alloc,
                               struct vn_renderer **renderer);
  
@@ -264,7 +376,8 @@ index 3a4bb78..c52b359 100644
 + * request may still run, and would take the export of an object that has the
 + * old one. The value is arbitrary but pinned, and no Vulkan result has it. */
 +#define VN_THYLACINE_MEMORY_SPENT ((VkResult)-0x54484c57)
-+/* How long to go on allocating again. Each stall ends within 30 s. */
++/* How long to begin another try. Each stall ends within 30 s, and a try that
++ * begins in time may itself wait for as long. */
 +#define VN_THYLACINE_MEMORY_SPENT_BOUND_NS (35ll * 1000 * 1000 * 1000)
 +
  /* The Thylacine WSI backend's registration surface (W-3d): a venus device
@@ -323,10 +436,28 @@ index 43d89a1..03203ec 100644
     /* Read the retained Venus capset (the V-3c authority-read, pulled forward
      * because bring-up's gate needs it). Best-effort: a short/absent blob
 diff --git a/src/virtio/vulkan/vn_wsi_thylacine.c b/src/virtio/vulkan/vn_wsi_thylacine.c
-index a984479..792aaf5 100644
+index a984479..fd6e25f 100644
 --- a/src/virtio/vulkan/vn_wsi_thylacine.c
 +++ b/src/virtio/vulkan/vn_wsi_thylacine.c
-@@ -700,8 +700,17 @@ vn_thylacine_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -395,6 +395,8 @@ vn_thylacine_wsi_finish_create(const struct wsi_swapchain *chain,
+       dev->renderer, mem->base.id, info->create.extent.width,
+       info->create.extent.height, fmt, image->row_pitches[0],
+       &timage->img_handle);
++   if (result == VN_THYLACINE_MEMORY_SPENT)
++      return vn_device_memory_export_spent(dev, mem);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -458,6 +460,8 @@ vn_thylacine_wsi_finish_create_blit(const struct wsi_swapchain *chain,
+       dev->renderer, mem->base.id, info->create.extent.width,
+       info->create.extent.height, fmt, info->linear_stride,
+       &timage->img_handle);
++   if (result == VN_THYLACINE_MEMORY_SPENT)
++      return vn_device_memory_export_spent(dev, mem);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -700,8 +704,17 @@ vn_thylacine_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
  
     uint32_t image = 0;
     for (; image < chain->base.image_count; image++) {

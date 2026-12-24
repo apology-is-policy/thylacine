@@ -25,9 +25,10 @@ use super::Share;
 /// Past this a write to `snarf` answers EFBIG, and so does a read of a larger pasteboard text.
 pub const SNARF_MAX: usize = 16 << 20;
 /// The files the line has open at most, and what the app holds of texts and listings for those that are
-/// being read or written. A session gets half of each.
+/// being read or written, and of the paths that fids name. A session gets half of each.
 const FILES_MAX: usize = 4096;
 const BYTES_MAX: usize = 256 << 20;
+const NAME_COST: usize = 48;
 /// The largest msize this server agrees to.
 const MSIZE_MAX: u32 = 1 << 20;
 /// The smallest: a walk's reply of sixteen qids must fit.
@@ -170,11 +171,28 @@ struct HostFile {
     _one: Taken,
 }
 
+/// What a path costs the app: its names, and what each takes beside its bytes.
+fn cost(rel: &[Vec<u8>]) -> usize {
+    rel.iter().map(|name| NAME_COST + name.len()).sum()
+}
+
 struct Fid {
     node: Node,
+    /// At least the cost of the node's path.
+    path: Taken,
     /// The attach's n_uname: the owner every file reports.
     uid: u32,
     open: Open,
+}
+
+impl Fid {
+    /// The path from `dir` to what this names, if that is `dir` or below it.
+    fn below(&self, share: usize, dir: &[Vec<u8>]) -> Option<&[Vec<u8>]> {
+        match &self.node {
+            Node::Host { share: s, rel } if *s == share => rel.strip_prefix(dir),
+            _ => None,
+        }
+    }
 }
 
 pub struct Session {
@@ -358,10 +376,12 @@ impl Session {
         if self.fids.contains_key(&a.fid) {
             return Err(E_EXIST);
         }
+        let path = self.bytes.take(0).ok_or(E_NOMEM)?;
         self.fids.insert(
             a.fid,
             Fid {
                 node: Node::Root,
+                path,
                 uid: a.n_uname,
                 open: Open::No,
             },
@@ -562,10 +582,16 @@ impl Session {
             }
         }
         if qids.len() == names.len() {
+            let path = match &node {
+                Node::Host { rel, .. } => cost(rel),
+                _ => 0,
+            };
+            let path = self.bytes.take(path).ok_or(E_NOMEM)?;
             self.fids.insert(
                 newfid,
                 Fid {
                     node,
+                    path,
                     uid,
                     open: Open::No,
                 },
@@ -1098,12 +1124,15 @@ impl Session {
         let (share, mut rel, dir) = self.writable_dir(a.fid, a.name)?;
         let flags = folder::mac_open_flags(a.flags)?;
         let one = self.open_one()?;
+        let mut longer = self.bytes.take(NAME_COST + a.name.len()).ok_or(E_NOMEM)?;
         let fd = folder::create(dir.as_raw_fd(), a.name, flags, a.mode)?;
         let qid = self.host_qid(&folder::fstat(fd.as_raw_fd())?);
         let fd = self.keep(share, fd, one)?;
         rel.push(a.name.to_vec());
         let acc = a.flags & 3;
         let f = self.fid_mut(a.fid)?;
+        let n = longer.n();
+        longer.give(&mut f.path, n);
         f.node = Node::Host { share, rel };
         f.open = Open::File {
             fd,
@@ -1196,12 +1225,15 @@ impl Session {
         let (from_dir, from_name) =
             r.parent(&from_rel)?
                 .expect("a moved path is never the root");
-        r.may_change(from_dir.as_raw_fd(), from_name)?;
-        r.may_change(to_dir.as_raw_fd(), newname)?;
-        folder::renameat(from_dir.as_raw_fd(), from_name, to_dir.as_raw_fd(), newname)?;
+        r.may_move(from_dir.as_raw_fd(), from_name)?;
+        r.may_move(to_dir.as_raw_fd(), newname)?;
         let mut to_rel = to_dir_rel;
         to_rel.push(newname.to_vec());
-        self.moved(share, &from_rel, &to_rel);
+        // Counted before anything is moved: a file that has moved is not moved back.
+        let room = self.longer(share, &from_rel, &to_rel);
+        let mut room = self.bytes.take(room).ok_or(E_NOMEM)?;
+        folder::renameat(from_dir.as_raw_fd(), from_name, to_dir.as_raw_fd(), newname)?;
+        self.moved(share, &from_rel, &to_rel, &mut room);
         Ok(())
     }
 
@@ -1221,17 +1253,26 @@ impl Session {
         }
     }
 
+    /// What the fids at and below `from` would cost more if it became `to`.
+    fn longer(&self, share: usize, from: &[Vec<u8>], to: &[Vec<u8>]) -> usize {
+        let of = |f: &Fid| match f.below(share, from) {
+            Some(rest) => (cost(to) + cost(rest)).saturating_sub(f.path.n()),
+            None => 0,
+        };
+        self.fids.values().map(of).sum()
+    }
+
     // A fid names a path: after a rename in this session, the fids below the old path name the
-    // new one, as the guest's open names follow the file.
-    fn moved(&mut self, share: usize, from: &[Vec<u8>], to: &[Vec<u8>]) {
+    // new one, as the guest's open names follow the file. `room` is what they cost more.
+    fn moved(&mut self, share: usize, from: &[Vec<u8>], to: &[Vec<u8>], room: &mut Taken) {
         for f in self.fids.values_mut() {
-            if let Node::Host { share: s, rel } = &mut f.node {
-                if *s == share && rel.len() >= from.len() && rel[..from.len()] == *from {
-                    let mut n = to.to_vec();
-                    n.extend_from_slice(&rel[from.len()..]);
-                    *rel = n;
-                }
-            }
+            let Some(rest) = f.below(share, from) else {
+                continue;
+            };
+            let rel = [to, rest].concat();
+            let more = cost(&rel).saturating_sub(f.path.n());
+            room.give(&mut f.path, more);
+            f.node = Node::Host { share, rel };
         }
     }
 
@@ -1256,9 +1297,7 @@ impl Session {
             return Err(E_INVAL);
         }
         let (share, _, dir) = self.writable_dir(a.dfid, a.name)?;
-        self.shared
-            .root(share)?
-            .may_change(dir.as_raw_fd(), a.name)?;
+        self.shared.root(share)?.may_move(dir.as_raw_fd(), a.name)?;
         let rmdir = a.flags & P9_UNLINK_AT_REMOVEDIR != 0;
         // macOS answers EPERM for an unlink of a directory; Linux, whose errno the guest reads,
         // answers EISDIR.
@@ -1313,7 +1352,8 @@ impl Session {
             .locks
             .lock(file, &owner, a.kind, a.start, a.length, by, |s| {
                 self.stands(s)
-            });
+            })
+            .ok_or(E_NOLCK)?;
         build_rlock(&mut self.reply, tag, status).map_err(|_| E_IO)
     }
 

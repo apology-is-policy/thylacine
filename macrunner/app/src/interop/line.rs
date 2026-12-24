@@ -31,11 +31,13 @@ const CUT_WAIT: Duration = Duration::from_secs(5);
 
 /// Serve the line until the process ends (or, with `once`, until the first connection ends).
 pub fn serve(cfg: Config, pasteboard: Arc<dyn Pasteboard>, log: Arc<Log>) -> Result<(), String> {
+    let names: Vec<String> = cfg.shares.list().into_iter().map(|s| s.name).collect();
     let shared = Arc::new(Shared::new(cfg.shares, pasteboard, log.clone()));
     log.line(&format!(
-        "start pid={} socket={}",
+        "start pid={} socket={} folders={}",
         std::process::id(),
-        cfg.socket.display()
+        cfg.socket.display(),
+        names.join(",")
     ));
     loop {
         let stream = match UnixStream::connect(&cfg.socket) {

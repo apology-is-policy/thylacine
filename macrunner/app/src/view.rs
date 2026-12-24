@@ -2923,17 +2923,26 @@ mod tests {
             0
         );
         let frame = unsafe { (base as *mut u8).add(page - need) };
-        // That a read of the very next byte does fault, shown by a child that makes one and dies of it.
+        // That a read of the very next byte does fault, shown by a child that makes one. It takes the
+        // signal itself: one that dies of it leaves a crash report in the person's log.
+        extern "C" fn faulted(_: libc::c_int) {
+            unsafe { libc::_exit(3) }
+        }
         let child = unsafe { libc::fork() };
         assert!(child >= 0);
         if child == 0 {
-            let byte = unsafe { std::ptr::read_volatile(frame.add(need)) };
-            unsafe { libc::_exit(byte as i32 & 1) };
+            let faulted = faulted as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            unsafe {
+                libc::signal(libc::SIGBUS, faulted);
+                libc::signal(libc::SIGSEGV, faulted);
+                let byte = std::ptr::read_volatile(frame.add(need));
+                libc::_exit(byte as i32 & 1);
+            }
         }
         let mut status = 0;
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
         assert!(
-            libc::WIFSIGNALED(status),
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 3,
             "the byte past the frame was readable"
         );
         let paint = |add: u8| {

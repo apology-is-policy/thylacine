@@ -10,8 +10,8 @@
 #include "virgl_hw.h"
 #include "virgl_protocol.h"
 
-enum { BUFFER = 0, TEXTURE_2D = 2, TEXTURE_2D_ARRAY = 7 }; // pipe_texture_target
-enum { ANY_SAMPLES = 1 };                      // PIPE_QUERY_OCCLUSION_PREDICATE
+enum { BUFFER = 0, TEXTURE_2D = 2, TEXTURE_CUBE = 4, TEXTURE_2D_ARRAY = 7 }; // pipe_texture_target
+enum { ANY_SAMPLES = 1, TIME_ELAPSED = 4 };    // PIPE_QUERY_OCCLUSION_PREDICATE, PIPE_QUERY_TIME_ELAPSED
 
 static const char *doing = "";
 static atomic_uint last_fence;     // the last fence of context 0 that was told
@@ -164,6 +164,230 @@ static void surfaces(void)
     printf("layers: refused, and the program goes on\n");
 }
 
+// Compressed textures: no host of OpenGL ES draws into one, so the library copies them by the guest's backing.
+// A block is 16 bytes and 4 x 4 texels, and here its bytes are all the same.
+enum { BLOCK = 16, UNTOUCHED = 0x11 };
+
+struct blocks {
+    uint32_t handle;
+    struct iovec iov;
+    uint8_t bytes[128 / 4 * (128 / 4) * BLOCK * 6];
+};
+
+static void blocks(struct blocks *b, uint32_t handle, uint32_t target, uint32_t side, uint32_t layers, uint32_t levels)
+{
+    struct virgl_renderer_resource_create_args args = {
+        .handle = handle, .target = target, .format = VIRGL_FORMAT_ETC2_RGBA8, .bind = VIRGL_BIND_SAMPLER_VIEW,
+        .width = side, .height = side, .depth = 1, .array_size = layers, .last_level = levels - 1,
+    };
+    size_t size = 0;
+
+    for (uint32_t l = 0; l < levels; l++) {
+        size += (side >> l) / 4 * ((side >> l) / 4) * BLOCK * layers;
+    }
+    need(size <= sizeof(b->bytes), "a texture that is too large for this test");
+    b->handle = handle;
+    b->iov = (struct iovec){b->bytes, size};
+    memset(b->bytes, UNTOUCHED, sizeof(b->bytes));
+    need(virgl_renderer_resource_create(&args, NULL, 0) == 0, "no resource");
+    need(virgl_renderer_resource_attach_iov(handle, &b->iov, 1) == 0, "no backing");
+    virgl_renderer_ctx_attach_resource(1, handle);
+}
+
+static void drop(struct blocks *b)
+{
+    struct iovec *iov;
+    int n;
+
+    virgl_renderer_resource_detach_iov(b->handle, &iov, &n);
+    virgl_renderer_resource_unref(b->handle);
+}
+
+struct place { uint32_t level, x, y, z; };
+
+static void copy(struct blocks *to, struct place t, struct blocks *from, struct place f, uint32_t w, uint32_t h, uint32_t depth)
+{
+    if (SUBMIT(1, VIRGL_CMD0(VIRGL_CCMD_RESOURCE_COPY_REGION, 0, 13), to->handle, t.level, t.x, t.y, t.z,
+               from->handle, f.level, f.x, f.y, f.z, w, h, depth) ||
+        SUBMIT(1, VIRGL_CMD0(VIRGL_CCMD_NOP, 0, 0)) || said[0]) {
+        printf("      %s\n", said);
+        bad("an honest copy is refused");
+    }
+}
+
+// 4 x 4 texels as a shader reads them. Of a cube, `at` is a direction and the texel is one.
+struct texels { uint32_t of[16]; };
+
+static struct texels look(GLenum target, GLuint tex, struct place at)
+{
+    static const struct { GLenum target; const char *type, *read; } kinds[] = {
+        {GL_TEXTURE_2D, "sampler2D", "texelFetch(t, ivec2(gl_FragCoord.xy) + at.xy, at.w)"},
+        {GL_TEXTURE_2D_ARRAY, "sampler2DArray", "texelFetch(t, ivec3(ivec2(gl_FragCoord.xy) + at.xy, at.z), at.w)"},
+        {GL_TEXTURE_CUBE_MAP, "samplerCube", "textureLod(t, vec3(at.xyz) + 0.01, 0.0)"},
+    };
+    static GLuint programs[3], fb, sampler;
+    struct texels got;
+    char text[400];
+    int k = 0;
+
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx);
+    while (kinds[k].target != target) {
+        k++;
+    }
+    if (!programs[k]) {
+        snprintf(text, sizeof(text), "#version 300 es\nprecision highp float; uniform highp %s t; uniform ivec4 at; "
+                 "out vec4 c; void main() { c = %s; }", kinds[k].type, kinds[k].read);
+        programs[k] = every_pixel(text);
+    }
+    if (!fb) {
+        fb = framebuffer(texture(4, 4));
+        glGenSamplers(1, &sampler);
+        glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glViewport(0, 0, 4, 4);
+    glUseProgram(programs[k]);
+    glUniform4i(glGetUniformLocation(programs[k], "at"), at.x, at.y, at.z, at.level);
+    glBindTexture(target, tex);
+    glBindSampler(0, sampler);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindSampler(0, 0);
+    glBindTexture(target, 0);
+    glReadPixels(0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, got.of);
+    need(!glGetError(), "a texture cannot be looked at");
+    virgl_renderer_force_ctx_0();
+    return got;
+}
+
+// A texture of this program's own whose layers, or faces, are of these bytes: what to compare with.
+static GLuint made_of(GLenum target, const uint8_t *bytes, int layers)
+{
+    static uint8_t block[64 / 4 * (64 / 4) * BLOCK];
+    GLuint t;
+
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx);
+    glGenTextures(1, &t);
+    glBindTexture(target, t);
+    glTexStorage2D(target, 1, GL_COMPRESSED_RGBA8_ETC2_EAC, 64, 64);
+    for (int i = 0; i < layers; i++) {
+        memset(block, bytes[i], sizeof(block));
+        glCompressedTexSubImage2D(target == GL_TEXTURE_2D ? target : (GLenum)GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, 0, 0, 64, 64,
+                                  GL_COMPRESSED_RGBA8_ETC2_EAC, sizeof(block), block);
+    }
+    glBindTexture(target, 0);
+    need(!glGetError(), "a texture to compare with cannot be made");
+    virgl_renderer_force_ctx_0();
+    return t;
+}
+
+static bool same(struct texels a, struct texels b) { return !memcmp(&a, &b, sizeof(a)); }
+
+static struct texels colour(uint8_t byte)
+{
+    return look(GL_TEXTURE_2D, made_of(GL_TEXTURE_2D, &byte, 1), (struct place){0});
+}
+
+static GLuint name_of(struct blocks *b)
+{
+    struct virgl_renderer_resource_info info;
+
+    need(virgl_renderer_resource_get_info(b->handle, &info) == 0 && info.tex_id, "a texture has no name");
+    return info.tex_id;
+}
+
+static void boxes(void)
+{
+    static struct blocks from, to, third;
+    static uint8_t want[sizeof(to.bytes)];
+    static const int face[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    enum { LAYER = 64 / 4 * (64 / 4) * BLOCK, ROW = 64 / 4 * BLOCK, LEVEL_1 = 4 * LAYER };
+    const uint8_t shown[6] = {UNTOUCHED, UNTOUCHED, 0x43, 0x44, UNTOUCHED, UNTOUCHED};
+    struct virgl_box last = {.z = 2, .w = 64, .h = 64, .d = 1};
+    GLuint cube;
+
+    context(1);
+    need(!same(colour(0x31), colour(0x32)) && !same(colour(0x44), colour(0x43)) && !same(colour(0x22), colour(0)),
+         "different blocks look alike: nothing is tried here");
+
+    leg("a copy of an array's last layers");
+    blocks(&from, 1, TEXTURE_2D_ARRAY, 64, 3, 1);
+    blocks(&to, 2, TEXTURE_2D_ARRAY, 64, 3, 1);
+    for (int i = 0; i < 3; i++) {
+        memset(from.bytes + i * LAYER, 0x30 + i, LAYER);
+    }
+    // The library learns from an upload where a level lies, also from one of the last layer alone.
+    need(virgl_renderer_transfer_write_iov(from.handle, 1, 0, ROW, LAYER, &last, 2 * LAYER, NULL, 0) == 0, "no upload");
+    memset(want, UNTOUCHED, sizeof(want));
+    memcpy(want, from.bytes + LAYER, 2 * LAYER);
+    copy(&to, (struct place){0}, &from, (struct place){.z = 1}, 64, 64, 2);
+    if (memcmp(to.bytes, want, sizeof(want))) {
+        bad("the last layers of an array: the backing is wrong");
+    }
+    for (uint32_t i = 0; i < 2; i++) {
+        if (!same(look(GL_TEXTURE_2D_ARRAY, name_of(&to), (struct place){.x = 60, .y = 60, .z = i}), colour(0x31 + i))) {
+            bad("the last layers of an array: the texture is wrong");
+        }
+    }
+    drop(&from);
+    drop(&to);
+
+    leg("a copy of a box to a level, and on from there");
+    blocks(&from, 1, TEXTURE_2D, 64, 1, 1);
+    blocks(&to, 2, TEXTURE_2D, 128, 1, 2);
+    blocks(&third, 3, TEXTURE_2D, 64, 1, 1);
+    for (int i = 0; i < LAYER; i++) {
+        from.bytes[i] = 0x20 + i / BLOCK % 97;
+    }
+    memset(want, UNTOUCHED, sizeof(want));
+    for (int row = 0; row < 2; row++) {
+        memcpy(want + LEVEL_1 + (3 + row) * ROW + BLOCK, from.bytes + (1 + row) * ROW + 2 * BLOCK, 4 * BLOCK);
+    }
+    copy(&to, (struct place){1, 4, 12, 0}, &from, (struct place){0, 8, 4, 0}, 16, 8, 1);
+    if (memcmp(to.bytes, want, sizeof(want))) {
+        bad("a box to a level: the backing is wrong");
+    }
+    copy(&third, (struct place){0}, &to, (struct place){.level = 1}, 64, 64, 1);
+    if (memcmp(third.bytes, want + LEVEL_1, LAYER)) {
+        bad("a level that was copied to is not where a copy looks for it");
+    }
+    for (int i = 0; i < 2; i++) {
+        struct texels last = colour(from.bytes[2 * ROW + 5 * BLOCK]);
+        if (!same(look(GL_TEXTURE_2D, name_of(i ? &third : &to), (struct place){i ? 0 : 1, 16, 16, 0}), last)) {
+            bad(i ? "a copy of a level: the texture is wrong" : "a box to a level: the texture is wrong");
+        }
+    }
+    drop(&from);
+    drop(&to);
+    drop(&third);
+
+    leg("a copy of a cube's faces");
+    blocks(&from, 1, TEXTURE_CUBE, 64, 6, 1);
+    blocks(&to, 2, TEXTURE_2D_ARRAY, 64, 6, 1);
+    for (int i = 0; i < 6; i++) {
+        memset(from.bytes + i * LAYER, 0x40 + i, LAYER);
+    }
+    copy(&to, (struct place){0}, &from, (struct place){0}, 64, 64, 6);
+    for (uint32_t i = 0; i < 6; i++) {
+        if (!same(look(GL_TEXTURE_2D_ARRAY, name_of(&to), (struct place){.z = i}), colour(0x40 + i))) {
+            bad("a cube's faces to an array: the texture is wrong");
+            break;
+        }
+    }
+    copy(&from, (struct place){.z = 2}, &to, (struct place){.z = 3}, 64, 64, 2);
+    cube = made_of(GL_TEXTURE_CUBE_MAP, shown, 6);
+    for (int i = 2; i < 4; i++) {
+        struct place at = {0, face[i][0], face[i][1], face[i][2]};
+        if (!same(look(GL_TEXTURE_CUBE_MAP, name_of(&from), at), look(GL_TEXTURE_CUBE_MAP, cube, at))) {
+            bad("an array's layers to a cube's faces: the texture is wrong");
+        }
+    }
+    drop(&from);
+    drop(&to);
+    destroy(1);
+    printf("boxes: layers, levels and faces arrive where they were sent\n");
+}
+
 static void copies(void)
 {
     enum { SIDE = 256, SIZE = SIDE / 4 * (SIDE / 4) * 16 };
@@ -189,6 +413,10 @@ static void copies(void)
             bad(source == 1 ? "a short backing: the guest got memory that is not its own" : "an honest copy is wrong");
         }
         wrong = 0;
+        if (source == 1 ? !strstr(said, "does not hold the level") : said[0]) {
+            bad(source == 1 ? "a short backing: nothing is said" : "an honest copy is refused");
+        }
+        said[0] = 0;
     }
     destroy(1);
     for (uint32_t r = 1; r <= 3; r++) {
@@ -205,7 +433,7 @@ static EGLSyncKHR no_sync(EGLDisplay d, EGLenum type, const EGLint *attribs) { r
 static void fences(void)
 {
     EGLSyncKHR (*real)(EGLDisplay, EGLenum, const EGLint *);
-    double t;
+    double t, took;
 
     leg("a fence");
     context(1);
@@ -215,7 +443,8 @@ static void fences(void)
         busy();
         virgl_renderer_create_fence(turns, 0);
         need(until(&last_fence, turns), "a fence is not told");
-        if (told_at - t > 40 || turns > 1 << 20) {
+        took = told_at - t;
+        if (took > 40 || turns > 1 << 20) {
             break;
         }
     }
@@ -246,6 +475,33 @@ static void fences(void)
         bad("a fence is told through a context that is gone");
     }
 
+    // P is waited for, A and B lie in the list; when P is told, A is waited for and B is the next one.
+    leg("a context that goes while its fences wait in the list");
+    context(4);
+    atomic_store(&last_ring[4], 0);
+    atomic_store(&told_late, 0);
+    busy();
+    virgl_renderer_create_fence(20, 0);
+    busy();
+    virgl_renderer_context_create_fence(4, 0, 0, 21);
+    busy();
+    virgl_renderer_context_create_fence(4, 0, 0, 22);
+    need(until(&last_fence, 20), "a fence is not told");
+    usleep(5000);
+    if (atomic_load(&last_ring[4])) {
+        bad("the fence was told before its context could go: nothing is tried here");
+    }
+    destroy(4);
+    usleep(4000 * took); // until A is over: a new fence would get the memory that B had, and pass for it
+    busy();
+    virgl_renderer_create_fence(23, 0);
+    if (!until(&last_fence, 23)) {
+        bad("a fence after a context with fences in the list is not told");
+    }
+    if (atomic_load(&told_late)) {
+        bad("a fence out of the list is told through a context that is gone");
+    }
+
     leg("a fence for which there is no sync object");
     real = epoxy_eglCreateSyncKHR;
     epoxy_eglCreateSyncKHR = no_sync;
@@ -258,6 +514,58 @@ static void fences(void)
     }
     epoxy_eglCreateSyncKHR = real;
     printf("fences: %.0f ms of work each; told once, in time, and through no context that is gone\n", told_at - t);
+}
+
+static void queries(void)
+{
+    static const char *const ways[] = {"never begun", "begun and not ended", "begun and ended"};
+    static uint8_t page[4096];
+    struct virgl_host_query_state *state = (void *)page;
+    struct iovec iov = {page, sizeof(page)}, *old;
+    int n;
+
+    for (int way = 0; way < 3; way++) {
+        int ret, touched = 0;
+
+        leg(ways[way]);
+        context(5);
+        resource(6, BUFFER, VIRGL_FORMAT_R8_UNORM, VIRGL_BIND_CUSTOM, sizeof(page), 1, &iov);
+        virgl_renderer_ctx_attach_resource(5, 6);
+        memset(page, UNTOUCHED, sizeof(page));
+        ret = SUBMIT(5, VIRGL_CMD0(VIRGL_CCMD_CREATE_OBJECT, VIRGL_OBJECT_QUERY, VIRGL_OBJ_QUERY_SIZE), 11, TIME_ELAPSED, 0, 6);
+        if (!ret && way > 0) {
+            ret = SUBMIT(5, VIRGL_CMD0(VIRGL_CCMD_BEGIN_QUERY, 0, 1), 11);
+        }
+        if (!ret && way > 1) {
+            ret = SUBMIT(5, VIRGL_CMD0(VIRGL_CCMD_END_QUERY, 0, 1), 11);
+        }
+        if (ret) {
+            printf("      %s\n", said);
+        }
+        need(!ret, "a query is refused");
+        said[0] = 0;
+        ret = SUBMIT(5, VIRGL_CMD0(VIRGL_CCMD_GET_QUERY_RESULT, 0, 2), 11, 0);
+        virgl_renderer_create_fence(30 + way, 0);
+        need(until(&last_fence, 30 + way), "a fence is not told");
+        for (size_t i = 0; i < sizeof(page); i++) {
+            touched += page[i] != UNTOUCHED;
+        }
+        if (way < 2 && touched) {
+            printf("      %#llx\n", (unsigned long long)state->result);
+            bad("the result of a query without one: the guest got memory that is not its own");
+        }
+        // Refused by the library: OpenGL must not have been asked.
+        if (way < 2 && (!ret || strstr(said, "vrend_check_no_error"))) {
+            bad("the result of a query without one is not refused");
+        }
+        if (way == 2 && (ret || !touched || state->query_state != VIRGL_QUERY_STATE_DONE || state->result > 1000000000ull)) {
+            bad("a query that was ended has no result");
+        }
+        destroy(5);
+        virgl_renderer_resource_detach_iov(6, &old, &n);
+        virgl_renderer_resource_unref(6);
+    }
+    printf("queries: only one that was ended has a result\n");
 }
 
 static void reset(void)
@@ -295,7 +603,8 @@ static void reset(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } legs[] = {
-        {"surfaces", surfaces}, {"copies", copies}, {"fences", fences}, {"reset", reset},
+        {"surfaces", surfaces}, {"copies", copies}, {"boxes", boxes}, {"fences", fences}, {"queries", queries},
+        {"reset", reset},
     };
     static struct virgl_renderer_callbacks calls = {
         .version = 4, .write_fence = write_fence, .create_gl_context = create_context,
@@ -309,7 +618,7 @@ int main(int argc, char **argv)
     virgl_set_log_callback(logged, NULL, NULL);
     need(virgl_renderer_init(&calls, VIRGL_RENDERER_ASYNC_FENCE_CB | VIRGL_RENDERER_THREAD_SYNC, &calls) == 0,
          "virglrenderer does not start");
-    for (int i = 0; i < 4; i++) {
+    for (size_t i = 0; i < sizeof(legs) / sizeof(legs[0]); i++) {
         if (argc < 2 || !strcmp(argv[1], legs[i].name)) {
             legs[i].run();
         }

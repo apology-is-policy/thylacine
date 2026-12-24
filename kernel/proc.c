@@ -7367,12 +7367,16 @@ bool spawn_birth_released(const struct Proc *parent, const struct Proc *child) {
         return true;
     if (child->magic != PROC_MAGIC)
         extinction("spawn_birth_released: bad child");
-    // A job stop ends the wait too: the child sleeps in its stop, short of the
-    // birth park, until somebody continues it, and that is for the spawner to do
-    // or to hear of (WAIT_UNTRACED). The hold stands; continued, it still parks.
+    // A job stop ends the wait too when the child has a group of its own: it
+    // sleeps in its stop, short of the birth park, until somebody continues it,
+    // and that is for the spawner to do or to hear of (WAIT_UNTRACED). The hold
+    // stands; continued, it still parks. A child in the spawner's group is
+    // continued with that group, by whoever stopped it, and the wait goes on: a
+    // debugger's launch would get a pid with no EL0 frame to read.
     // proc_job_stop_one_locked wakes child_waiters under this lock.
-    return (child->state != PROC_STATE_ALIVE) ||
-           (__atomic_load_n(&child->job_stop_req, __ATOMIC_ACQUIRE) != 0) ||
+    bool stopped_alone = child->pgid != parent->pgid &&
+                         __atomic_load_n(&child->job_stop_req, __ATOMIC_ACQUIRE) != 0;
+    return (child->state != PROC_STATE_ALIVE) || stopped_alone ||
            (__atomic_load_n(&child->debug_birth_hold, __ATOMIC_ACQUIRE) !=
             BIRTH_HOLD_UNBORN);
 }

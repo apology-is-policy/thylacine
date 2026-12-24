@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ninep::{E_NOENT, E_STALE};
 
-use super::folder::{self, FileId, Root};
+use super::folder::{Own, Root};
 use super::Share;
 
 pub const MAX_SHARES: usize = 126;
@@ -29,7 +29,7 @@ struct Held {
 
 struct Entry {
     share: Share,
-    barred: Option<FileId>,
+    barred: Option<Arc<Own>>,
     held: Mutex<Held>,
 }
 
@@ -75,7 +75,7 @@ impl Entry {
 
     fn open(&self) -> Result<Root, u32> {
         let s = &self.share;
-        let root = Root::open(&s.path, s.read_only, self.barred)?;
+        let root = Root::open(&s.path, s.read_only, self.barred.clone())?;
         // Another volume of the same name is not what the person shared.
         if s.volume.is_some() && root.volume() != s.volume {
             return Err(E_NOENT);
@@ -122,9 +122,8 @@ impl All {
 
 pub struct Shares {
     all: RwLock<All>,
-    /// The app's own directory, which no share reaches: the guest's disks are in it, and the list of
-    /// what is shared.
-    barred: Option<FileId>,
+    /// The app's own directory, which no share reaches.
+    barred: Option<Arc<Own>>,
 }
 
 fn now() -> (u64, u64) {
@@ -147,13 +146,18 @@ fn stop(e: &Entry) {
 }
 
 impl Shares {
-    pub fn new(shares: Vec<Share>, barred: Option<&Path>) -> Result<Shares, String> {
+    /// `own` is the app's own directory, as the app was given it.
+    pub fn new(shares: Vec<Share>, own: Option<&Path>) -> Result<Shares, String> {
+        let barred = match own {
+            Some(dir) => Some(Own::at(dir).map_err(|e| format!("{}: {e}", dir.display()))?),
+            None => None,
+        };
         let all = Shares {
             all: RwLock::new(All {
                 entries: Vec::new(),
                 changed: now(),
             }),
-            barred: barred.and_then(|dir| folder::id_at(dir).ok()),
+            barred: barred.map(Arc::new),
         };
         for s in shares {
             all.add(s)?;
@@ -172,14 +176,14 @@ impl Shares {
     fn entry(&self, share: Share) -> Arc<Entry> {
         Arc::new(Entry {
             share,
-            barred: self.barred,
+            barred: self.barred.clone(),
             held: Mutex::default(),
         })
     }
 
     /// Is `path`, which has no link in it, the app's own directory or in it?
     pub fn bars(&self, path: &Path) -> bool {
-        folder::is_in(path, self.barred)
+        self.barred.as_ref().is_some_and(|own| own.holds(path))
     }
 
     pub fn add(&self, share: Share) -> Result<(), String> {

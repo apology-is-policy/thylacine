@@ -97,11 +97,18 @@ bridge, chosen because the poll-before-read alternative churned the
 shared session's tag pool to exhaustion) · anything else `E_OPNOTSUPP`,
 honestly.
 
+**A write to `data`** (`data_put`; a `Tweftio` TX too) answers the count that the socket
+took. 0 is a full window, and the writer waits for POLLOUT on `ready`. A TCP connection
+that sends no more (`slot_is_mute`: Closed, FinWait1/2, Closing, LastAck, TimeWait) is
+`E_PIPE`, so a writer that was told it may write is not told 0 for ever. Until 2026-12-24
+both were 0. A connection still connecting, one with no socket and a listener answer 0.
+Witness: `ready_legs` legs 2 and 4.
+
 **The `ready` file** (net-6b; the SAMPLE/ARM split,
 [[dec-2026-09-28-poll-sample-arm-split]]): a read carries the requested
 poll mask in the low 16 bits of the Tread OFFSET (POLLIN|POLLOUT
-requestable; POLLERR|POLLHUP always reported; a TCP connection closed for good
-is POLLOUT with POLLHUP, because a write answers at once) and returns the satisfied
+requestable; POLLERR|POLLHUP always reported; a TCP connection that sends no
+more, by its own FIN or for good, is POLLOUT, because a write answers at once) and returns the satisfied
 revents as a u32 LE, cut to the Tread's count and msize, WITHOUT consuming
 socket data. `ninep::ready_answer` decides, and ptyfs calls the same
 function, so the two servers cannot drift. Offset bit 16
@@ -152,7 +159,7 @@ idempotent — one ring per flow, the stored share_id re-returned; any
 failure → E_NOMEM and the flow stays byte-copy, never fatal).
 `Tweftio(off,len,dir)` re-bounds the window against netd's OWN mapping
 (defense in depth — a memory bound, NOT a per-op capability re-check),
-then TX reads the payload in place from the ring into `data_send`, and
+then TX reads the payload in place from the ring into `data_put`, and
 RX recvs in place into the ring (`weft_recv_into_ring`) with the
 WEFT_READY_RX readiness-seq bump on real delivery — deferring like a
 byte read when empty.

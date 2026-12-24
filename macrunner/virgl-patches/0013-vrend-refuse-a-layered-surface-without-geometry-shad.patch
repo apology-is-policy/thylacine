@@ -11,10 +11,10 @@ layer had libepoxy look for the function, find none and abort the host.
  1 file changed, 7 insertions(+)
 
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index 3195c49..b74ef0b 100644
+index 93470d1..0a751d4 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -2320,6 +2320,13 @@ int vrend_create_surface(struct vrend_context *ctx,
+@@ -2319,6 +2319,13 @@ int vrend_create_surface(struct vrend_context *ctx,
     struct vrend_surface *surf;
     uint32_t ret_handle;
  

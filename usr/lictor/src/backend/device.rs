@@ -572,14 +572,18 @@ impl Device {
         self.objects.reserve(self.owner, id, kind).map_err(Error::from)
     }
     fn reserve_in(&mut self, id: u32, ctx: u32, len: u32) -> Result<(), Error> {
-        // Nothing is made: the compositor answers its client "out of memory".
-        if !self.objects.host_room(ctx, len.into()) { return Err(Error::TooManyResources); }
+        self.objects.host_room(ctx, len.into()).admit()?;
         self.objects.reserve_in(self.owner, id, ctx, len.into()).map_err(Error::from)
+    }
+    /// Nothing is sent: tapestryd serves everybody, so its request is not held here.
+    fn create_turn(&self, ctx: u32, blob: u64) -> Result<(), Error> {
+        if self.gpu.create_waits(ctx, blob) { return Err(Error::Later); }
+        Ok(())
     }
     /// Room for a texture or a buffer that the device keeps in the host's memory (vote M117).
     fn reserve_texture(&mut self, id: u32, payer: u64, shape: Shape) -> Result<(), Error> {
         let bytes = host_bytes(&shape);
-        if !self.objects.texture_room(payer, bytes) { return Err(Error::TooManyResources); }
+        self.objects.texture_room(payer, bytes).admit()?;
         self.objects.reserve_texture(self.owner, id, payer, bytes).map_err(Error::from)
     }
     /// A failed command left nothing on the device when no stall began
@@ -1081,6 +1085,7 @@ impl Device {
             Request::CreateHost3dBlob { resource_id, ctx_id, blob_flags, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
                 if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
+                self.create_turn(ctx_id, blob_id)?;
                 self.reserve_in(resource_id, ctx_id, len)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.create_host3d_blob(resource_id, ctx_id, blob_flags, len, blob_id);
@@ -1096,6 +1101,7 @@ impl Device {
             Request::MintHost3dRing { res_id, ctx_id, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
                 if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
+                self.create_turn(ctx_id, blob_id)?;
                 self.reserve_in(res_id, ctx_id, len)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id);
@@ -1202,6 +1208,7 @@ impl Device {
             Request::CreatePresentable { res_id, ctx_id, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
                 if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
+                self.create_turn(ctx_id, blob_id)?;
                 self.reserve_in(res_id, ctx_id, len)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.create_presentable(res_id, ctx_id, len, blob_id);

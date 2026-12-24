@@ -2956,6 +2956,20 @@ block the serve loop, and seat input with it. Neither was taken.
     make the client ask for 35 s and end with an error the device never gave. Mesa
     allocates the memory again under a new object id and asks for that. What was refused
     before it was sent, and a blob that names no memory (`mem_id` 0), stay `E_AGAIN`.
+  - **The spent object is freed behind the late create.** The create runs in the host's
+    virtqueue thread and `vkFreeMemory` in its ring thread, and virglrenderer looks the
+    object up under a lock that it lets go before it uses it. So Mesa keeps the driver's
+    own order for a memory that was exported: a signal on the virtqueue, behind the
+    create, and the ring's wait for it ahead of the free
+    (`vn_device_memory_export_spent`). With no signal, because the device is lost, the
+    object is never freed and goes with its context.
+  - **A create does not pass its own wait** (`gpu_api::create_waits`, 2026-12-24). Mesa
+    sends the wait for `vkAllocateMemory` as a chain of the context, and the create
+    behind it. A chain parks while an owed free of its context stands, as one does after
+    every `E_STALE`, and a create goes at once: the host was asked for an object it did
+    not have yet, and refused it for good. While a chain of its context is parked, a
+    create that names a memory object is not sent and is `E_AGAIN` (`Error::Later`). The
+    request is not held: tapestryd serves everybody.
   - The client waits by the clock and not by a count: Mesa's `warp_again` yields 64
     times, for a lane that is full for a moment, and then sleeps 1 to 20 ms between
     tries, for 35 s at most, with the driver's lock dropped, so that the program's other
@@ -3229,9 +3243,11 @@ beside a long job. So lictor charges a context for the host objects it has given
 and lictor still has, whether a chain or a mapping keeps them, until the ledger's
 entry is gone (`Objects::host_room`). A context that owes any may name at most
 `CTX_HOSTMEM_MAX` bytes and `CTX_HOST_OBJECTS` objects, those it holds included. Over
-that a mint is refused as out of memory, with nothing made. A correct program can meet
-that near its budget: memory it frees while a later frame is on the GPU counts until
-that frame ends. The destroy used to wait there instead.
+that nothing is made. A correct program can meet that near its budget: memory it frees
+while a later frame is on the GPU counts until that frame ends. So a mint that fits once
+the context's debts are paid is `E_AGAIN` (`Room::Later`, 2026-12-24), and the client
+waits for its own frame by the clock, as the destroy used to; one that does not fit even
+then is out of memory.
 
 **A program's textures have a share of the host's memory** (operator vote M117,
 2026-12-22). A client declares the guest backing of a virgl resource, and Mesa declares
@@ -3243,7 +3259,8 @@ compositor's own textures, which count but are never refused. A client's surface
 of those: as much guest memory lies behind it, and that is its bound. The payer is the
 peer process of the connection, so a second connection gives no second share. The charge ends
 with the ledger's entry, as above. Past the share a create is refused as out of memory
-before anything is made. The numbers are a start, to be set after a measurement.
+before anything is made, or as `E_AGAIN` when what the program itself gave back is all
+that is in the way. It never waits for another program's. The numbers are a start, to be set after a measurement.
 
 It is a limit on programs that go wrong, not on hostile ones. A GL stream can carry
 `VIRGL_CCMD_PIPE_RESOURCE_CREATE`, which makes a texture that no request names, and a

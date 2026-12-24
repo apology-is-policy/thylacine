@@ -24,13 +24,13 @@ A plain surface goes from its memory as it does without OpenGL.
  include/ui/iosurface-frames.h |  46 +++++
  system/main-xpc.c             |  38 +++-
  ui/dbus-display1.xml          |  42 ++++
- ui/dbus-listener.c            | 198 ++++++++++++++++++-
+ ui/dbus-listener.c            | 218 ++++++++++++++++++++-
  ui/dbus.c                     |   8 +
  ui/egl-helpers.c              |  40 ++++
  ui/iosurface-frames.m         | 354 ++++++++++++++++++++++++++++++++++
  ui/meson.build                |   6 +
  ui/trace-events               |   3 +
- 10 files changed, 743 insertions(+), 3 deletions(-)
+ 10 files changed, 763 insertions(+), 3 deletions(-)
  create mode 100644 include/ui/iosurface-frames.h
  create mode 100644 ui/iosurface-frames.m
 
@@ -246,7 +246,7 @@ index d96bae2..8517e31 100644
        org.qemu.Display1.Listener.Win32.Map:
  
 diff --git a/ui/dbus-listener.c b/ui/dbus-listener.c
-index 2e2f6ba..ab17b3d 100644
+index 2e2f6ba..58123b6 100644
 --- a/ui/dbus-listener.c
 +++ b/ui/dbus-listener.c
 @@ -40,6 +40,9 @@
@@ -259,7 +259,7 @@ index 2e2f6ba..ab17b3d 100644
  #endif
  #include "trace.h"
  
-@@ -87,6 +90,16 @@ struct _DBusDisplayListener {
+@@ -87,6 +90,17 @@ struct _DBusDisplayListener {
      QemuDBusDisplay1ListenerUnixMap *map_proxy;
      QemuDBusDisplay1ListenerUnixScanoutDMABUF2 *scanout_dmabuf_v2_proxy;
  #endif
@@ -269,6 +269,7 @@ index 2e2f6ba..ab17b3d 100644
 +    IOSurfaceFrames *frames;  /* NULL: textures are read back into the surface */
 +    uint32_t refused_width;   /* no frames of this size could be made */
 +    uint32_t refused_height;
++    int64_t refused_until;    /* nor is another size tried before this time */
 +    bool frame_waits;         /* the texture has a frame and no surface is free */
 +    egl_fb source;            /* these two for reading back */
 +    egl_fb fb;
@@ -276,7 +277,7 @@ index 2e2f6ba..ab17b3d 100644
  
      guint dbus_filter;
      guint32 display_serial_to_discard;
-@@ -115,10 +128,90 @@ static void ddl_discard_cursor_messages(DBusDisplayListener *ddl)
+@@ -115,10 +129,121 @@ static void ddl_discard_cursor_messages(DBusDisplayListener *ddl)
  }
  
  #ifdef CONFIG_OPENGL
@@ -328,6 +329,37 @@ index 2e2f6ba..ab17b3d 100644
 +    }
 +}
 +
++/*
++ * Whether there are frames of the texture's size; they are made if there are
++ * none. A size that cannot be had, perhaps for want of memory, is not tried
++ * again. Another one is, but not at once: the guest chooses the sizes, and each
++ * try costs the main thread time and the log a line.
++ */
++static bool dbus_frames_fit(DBusDisplayListener *ddl)
++{
++    uint32_t w = ddl->texture.width, h = ddl->texture.height;
++    int64_t now = g_get_monotonic_time();
++    Error *err = NULL;
++
++    if (iosurface_frames_fit(ddl->frames, w, h)) {
++        return true;
++    }
++    g_clear_pointer(&ddl->frames, iosurface_frames_free);
++    if (!ddl->iosurface_proxy || now < ddl->refused_until ||
++        (w == ddl->refused_width && h == ddl->refused_height)) {
++        return false;
++    }
++    ddl->refused_width = ddl->refused_height = 0;
++    ddl->frames = iosurface_frames_new(w, h, dbus_frame_ready, ddl, &err);
++    if (!ddl->frames) {
++        warn_reportf_err(err, "dbus: frames are copied by the CPU: ");
++        ddl->refused_width = w;
++        ddl->refused_height = h;
++        ddl->refused_until = now + 10 * G_USEC_PER_SEC;
++    }
++    return ddl->frames;
++}
++
 +/* What of a texture's rectangle the display shows goes into the surface. */
 +static void dbus_frame_read(DBusDisplayListener *ddl, int x, int y, int w, int h)
 +{
@@ -367,7 +399,7 @@ index 2e2f6ba..ab17b3d 100644
      ddl_discard_display_messages(ddl);
  
      qemu_dbus_display1_listener_call_disable(
-@@ -249,12 +342,23 @@ static void dbus_update_gl_cb(GObject *source_object,
+@@ -249,12 +374,23 @@ static void dbus_update_gl_cb(GObject *source_object,
  static void dbus_call_update_gl(DisplayChangeListener *dcl,
                                  int x, int y, int w, int h)
  {
@@ -381,7 +413,7 @@ index 2e2f6ba..ab17b3d 100644
 +#ifdef CONFIG_DARWIN
 +    if (!ddl->texture.backing_id) {
 +        dbus_gfx_update(dcl, x, y, w, h);
-+    } else if (ddl->frames) {
++    } else if (dbus_frames_fit(ddl)) {
 +        dbus_frame_draw(ddl);
 +    } else {
 +        dbus_frame_read(ddl, x, y, w, h);
@@ -392,14 +424,13 @@ index 2e2f6ba..ab17b3d 100644
      glFlush();
  #ifdef CONFIG_GBM
      qemu_console_hw_gl_block(ddl->dcl.con, true);
-@@ -626,6 +730,34 @@ static void dbus_scanout_texture(DisplayChangeListener *dcl,
+@@ -626,6 +762,22 @@ static void dbus_scanout_texture(DisplayChangeListener *dcl,
          egl_fb_setup_for_tex(&ddl->fb, backing_width, backing_height, tex_id, false);
      }
  #endif
 +
 +#ifdef CONFIG_DARWIN
 +    DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
-+    Error *err = NULL;
 +
 +    ddl->texture = (ScanoutTexture) {
 +        tex_id, backing_y_0_top, backing_width, backing_height, x, y, w, h,
@@ -411,23 +442,12 @@ index 2e2f6ba..ab17b3d 100644
 +#else
 +    ddl->gl_damage = 0;
 +#endif
-+    if (ddl->iosurface_proxy && !iosurface_frames_fit(ddl->frames, w, h) &&
-+        (w != ddl->refused_width || h != ddl->refused_height)) {
-+        iosurface_frames_free(ddl->frames);
-+        ddl->refused_width = ddl->refused_height = 0;
-+        ddl->frames = iosurface_frames_new(w, h, dbus_frame_ready, ddl, &err);
-+        if (!ddl->frames) {
-+            /* Perhaps for want of memory: another size is another try. */
-+            warn_reportf_err(err, "dbus: frames are copied by the CPU: ");
-+            ddl->refused_width = w;
-+            ddl->refused_height = h;
-+        }
-+    }
++    dbus_frames_fit(ddl);
 +#endif
  }
  
  #ifdef CONFIG_GBM
-@@ -713,6 +845,12 @@ static void dbus_gl_refresh(DisplayChangeListener *dcl)
+@@ -713,6 +865,12 @@ static void dbus_gl_refresh(DisplayChangeListener *dcl)
  
      qemu_console_hw_update(dcl->con);
  
@@ -440,7 +460,7 @@ index 2e2f6ba..ab17b3d 100644
      if (!ddl->ds || qemu_console_is_gl_blocked(ddl->dcl.con)) {
          return;
      }
-@@ -823,11 +961,23 @@ static void dbus_gfx_update(DisplayChangeListener *dcl,
+@@ -823,11 +981,23 @@ static void dbus_gfx_update(DisplayChangeListener *dcl,
                              int x, int y, int w, int h)
  {
      DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
@@ -464,7 +484,7 @@ index 2e2f6ba..ab17b3d 100644
      if (dbus_scanout_map(ddl)) {
  #ifdef WIN32
          qemu_dbus_display1_listener_win32_map_call_update_map(
-@@ -862,6 +1012,11 @@ static void dbus_gl_gfx_switch(DisplayChangeListener *dcl,
+@@ -862,6 +1032,11 @@ static void dbus_gl_gfx_switch(DisplayChangeListener *dcl,
  
      ddl->ds = new_surface;
      ddl->ds_share = SHARE_KIND_NONE;
@@ -476,7 +496,7 @@ index 2e2f6ba..ab17b3d 100644
      if (ddl->ds) {
          int width = surface_width(ddl->ds);
          int height = surface_height(ddl->ds);
-@@ -957,6 +1112,23 @@ dbus_display_listener_dispose(GObject *object)
+@@ -957,6 +1132,23 @@ dbus_display_listener_dispose(GObject *object)
  {
      DBusDisplayListener *ddl = DBUS_DISPLAY_LISTENER(object);
  
@@ -500,7 +520,7 @@ index 2e2f6ba..ab17b3d 100644
      qemu_console_unregister_listener(&ddl->dcl);
      g_clear_object(&ddl->conn);
      g_clear_pointer(&ddl->bus_name, g_free);
-@@ -1147,6 +1319,29 @@ dbus_display_listener_setup_shared_map(DBusDisplayListener *ddl)
+@@ -1147,6 +1339,29 @@ dbus_display_listener_setup_shared_map(DBusDisplayListener *ddl)
  #endif
  }
  
@@ -530,7 +550,7 @@ index 2e2f6ba..ab17b3d 100644
  static void dbus_display_listener_setup_scanout_dmabuf_v2(DBusDisplayListener *ddl)
  {
  #ifndef WIN32
-@@ -1272,6 +1467,7 @@ dbus_display_listener_new(const char *bus_name,
+@@ -1272,6 +1487,7 @@ dbus_display_listener_new(const char *bus_name,
      trace_dbus_can_share_map(ddl->can_share_map);
      dbus_display_listener_setup_d3d11(ddl);
      dbus_display_listener_setup_scanout_dmabuf_v2(ddl);

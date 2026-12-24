@@ -160,6 +160,7 @@ pub const E_PROTO: u32 = 71;
 pub const E_NOSYS: u32 = 38;
 pub const E_TIMEDOUT: u32 = 110; // POSIX ETIMEDOUT (a connect that got no SYN-ACK)
 pub const E_CONNREFUSED: u32 = 111; // POSIX ECONNREFUSED (a connect RST/reset)
+pub const E_PIPE: u32 = 32;
 /// ESTALE: the file a fid named has died. A client reads this one by value: the kernel reads a
 /// server's `E_BADF` as EIO, which a client cannot tell from a lost link (docs/ERRORS.md).
 pub const E_STALE: u32 = 116;
@@ -174,6 +175,7 @@ pub const E_ROFS: u32 = 30;
 pub const E_MLINK: u32 = 31;
 pub const E_NFILE: u32 = 23;
 pub const E_NAMETOOLONG: u32 = 36;
+pub const E_NOLCK: u32 = 37;
 pub const E_NOTEMPTY: u32 = 39;
 pub const E_LOOP: u32 = 40;
 pub const E_OVERFLOW: u32 = 75;

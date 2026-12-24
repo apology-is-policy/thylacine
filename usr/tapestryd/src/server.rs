@@ -131,7 +131,7 @@ use tapestryd::chords::{ChordAction, Chords};
 use libhalcyon::display::{self, Follow};
 use libhalcyon::scale;
 use libhalcyon::theme::Metrics;
-use crate::gpu::{failure_cause, Engine, FailureCause, FenceTag, FencedErr, Gpu};
+use crate::gpu::{failure_cause, unmade, Engine, FailureCause, FenceTag, FencedErr, Gpu, Unmade};
 use tapestryd::pane::{self, rect_union, Dir, Layout, Mode, Rect, Role, Status};
 use libdriver::Error;
 
@@ -324,12 +324,6 @@ const _: () = assert!(
         <= lictor::limits::COMPOSITOR_OBJECTS,
     "the compositor's own objects must fit in the part of the ledger that no program takes"
 );
-/// A client's answer when the device refused to make a host object. Out of memory
-/// says that nothing was installed, and the client may use its handle again. What a
-/// stall kept from the device is `Comp::mint_errno`'s.
-fn host_mint_errno(e: Error) -> u32 {
-    if e == Error::TooManyResources { p9::E_NOMEM } else { E_IO }
-}
 /// How long one pass goes on sending what a stall kept: the length of one command's
 /// deadline at the broker.
 const OWED_PASS_MS: u128 = 500;
@@ -6820,25 +6814,21 @@ impl Comp {
     /// A client's answer when a span of requests begun at the stall count `stalls` made
     /// nothing. E_AGAIN when a stall kept it from the device, or its answer from us: that
     /// says nothing about what was asked, and once the device has caught up the same
-    /// request may be granted (GPU-DESIGN 4.5.15). Nothing is installed either way.
+    /// request may be granted (GPU-DESIGN 4.5.15). E_AGAIN too when the broker held it back
+    /// for work of the client's own. Nothing is installed either way.
     fn mint_errno(&self, stalls: u32, e: Error) -> u32 {
-        match failure_cause(stalls, self.gpu.stalls, self.gpu.engine) {
-            FailureCause::Stall => E_AGAIN,
-            FailureCause::EngineDead | FailureCause::Answer => host_mint_errno(e),
-        }
+        self.export_errno(stalls, 0, e)
     }
 
-    /// `mint_errno` for a blob of the client's own device memory `mem_id` (0: none). The
-    /// host exports a memory object once. A stall that began inside the span leaves a
-    /// create that runs later and uses the export up, though nobody gets the blob, so
-    /// asking again with this `mem_id` is refused for good: E_STALE, and the client
-    /// allocates its memory anew. A request refused before it was sent used nothing up.
-    /// A stall another request met since our last reply moves the count too, and costs
-    /// the client one allocation it could have kept.
+    /// `mint_errno` for a blob of the client's own device memory `mem_id` (0: none). E_STALE:
+    /// `mem_id` is refused for good (`Unmade::Spent`), and the client allocates its memory anew.
     fn export_errno(&self, stalls: u32, mem_id: u64, e: Error) -> u32 {
-        match self.mint_errno(stalls, e) {
-            E_AGAIN if mem_id != 0 && self.gpu.stalls != stalls => p9::E_STALE,
-            errno => errno,
+        let cause = failure_cause(stalls, self.gpu.stalls, self.gpu.engine);
+        match unmade(cause, self.gpu.stalls != stalls, mem_id != 0, e) {
+            Unmade::Again => E_AGAIN,
+            Unmade::Spent => p9::E_STALE,
+            Unmade::NoRoom => p9::E_NOMEM,
+            Unmade::Failed => E_IO,
         }
     }
 

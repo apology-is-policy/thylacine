@@ -1064,10 +1064,13 @@ for later trees. A file added later is not a format break; a name or format chan
     into the share looks at the path anew, so a folder that was replaced, or a volume that was taken
     out and put back, is found again; one that is not there answers ENOENT.
   - **No share reaches the app's own directory** (4.7: the guest's disks and this list are in it).
-    A share of it is refused, and one of a folder above it finds EACCES there.
+    A share of it is refused, and one of a folder above it finds EACCES there. Nor is anything moved,
+    removed or replaced that leads to it (EACCES): each directory above it, and each link that the path
+    the app was given goes through. Another directory could otherwise be put where the app looks for its
+    own at the next start.
   - What the guest can have the app hold is bounded: open files (4096, or half of what the app may
-    open, if that is less: ENFILE past it), and bytes kept for open files and for listings (ENOMEM). One
-    session has at most half of either. A share that is stopped has its descriptors closed and its
+    open, if that is less: ENFILE past it), bytes kept for open files, for listings and for the paths
+    that fids name (ENOMEM), and record locks (8192: ENOLCK). One session has at most half of each. A share that is stopped has its descriptors closed and its
     locks dropped at once, whether the guest clunks or not.
   - The app never follows a host symbolic link while it resolves a walk or an open. A link is
     served as a link (readlink), and every open stays beneath the folder's root (macOS
@@ -1183,10 +1186,11 @@ As built (2026-12-23), ten patches:
 - `0010` `ui/dbus-listener.c`, `ui/iosurface-frames.m`, `system/main-xpc.c`: item 2 (4.2).
 - `0011` `hw/display/virtio-gpu-virgl.c`: what a guest has written to the log is bounded, ten lines in
   ten seconds. A program that draws wrongly had one for each draw, and pushed QEMU's own words out.
+  What is no context's error is counted apart, and a reset tells what was left out.
 
 virglrenderer (upstream's main at a pinned commit: 1.3.0 lacks bounds checks made since) has
-fourteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
-3.0, two of ours for the thread that waits for fences, and six of ours for what a guest could do:
+sixteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
+3.0, two of ours for the thread that waits for fences, and eight of ours for what a guest could do:
 
 - `0009`: that thread told a fence through a context that had been freed meanwhile, a function
   pointer out of memory the guest can fill.
@@ -1197,9 +1201,12 @@ fourteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host 
   where the source's backing was short.
 - `0013`: a surface of more than one layer ended the helper: OpenGL ES 3.0 lacks the function for it.
 - `0014`: any other function it lacks is an error of the context that led to it, by epoxy's own hook.
+- `0015`: the result of a query that was never ended was eight bytes of the helper's stack.
+- `0016`: that copy did nothing for a plain texture and for an array's last layers, and what it did copy
+  was right for whole levels alone.
 
 ANGLE has one, `macrunner/angle-patches`: a command buffer that Metal ended with an error counts as
-over. It goes with a build switch of ANGLE's that has to be given its two words as well
+over, and its error is told to no other context. It goes with a build switch of ANGLE's that has to be given its two words as well
 (`angle/CMakeLists.txt`). By ANGLE's default one such buffer, which any
 program of the Mac that hangs the GPU can cause, ends every fence and every new context for good.
 epoxy has one, to find ANGLE. `macrunner/helper/test/angle.sh` tries all of it without a machine, with
@@ -1290,8 +1297,11 @@ Size: section 3.6 P4.
   Beside `system`, the file `folders` has what the person shares with the guest: a line for each, the
   UUID of the folder's volume (`-` if it has none), and the folder as `--share` takes it. A change
   that takes something away is on the disk before the menu says that it is done; if it cannot be
-  written the old list is removed, so that the next start does not share what was taken back. A line
-  that this run could not take goes back as it was.
+  written the old list is removed, so that the next start does not share what was taken back. A new list
+  that has the old one's place stays, also when the disk will not say that it is written: the person is
+  told that a loss of power may undo the change. A line
+  that this run could not take goes back as it was, and the window says at the start which lines those
+  are. A line without the first word, from before there was one, is a folder without a volume's UUID.
   The unpacking takes the place of the `clonefile` of a sparse template that E5 proposed, for
   the reason above.
 - **The four files stay together.** The ramfs has the pool's key in it, drawn anew at each bake, so
@@ -1300,7 +1310,9 @@ Size: section 3.6 P4.
   that is there. How a person's system is brought up to date is the updater's question, below.
 - **Whose image it may be.** `bundle.sh` refuses every guest unless `--developer` says that it is meant,
   and names what it knows to be wrong with it (the passwords of `DEV_ACCOUNTS`, another bake's key);
-  `dmg.sh` refuses such a one too, and one that names the builder's home. An image for people has no account: `docs/INSTALLER.md` has the
+  `dmg.sh` refuses such a one too, and one that names the builder's home. The packed guest says whom it is
+  for in a file beside it (`for`: `people`, or `a developer`); one that does not say `people` goes to
+  nobody else, and one that says nothing neither. An image for people has no account: `docs/INSTALLER.md` has the
   first boot ask for one (section 8 there), and that is not built yet. So is the pool's own key
   (section 7 there): a copied template's is everybody's.
 - **The licences travel with what they are for.** The app's own (GPLv3) and the text of every crate that

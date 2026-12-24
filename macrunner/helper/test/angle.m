@@ -276,7 +276,7 @@ static void two_threads(void)
 
 // Metal ends a command buffer with an error when a program hangs the GPU, this one or another of the Mac's.
 // The GPU is everybody's, so none is hung here: the buffers say of themselves that they have failed.
-static atomic_bool throw_away;
+static atomic_int throw_away; // the error they give, or 0
 static MTLCommandBufferStatus (*real_status)(id, SEL);
 static NSError *(*real_error)(id, SEL);
 
@@ -289,7 +289,7 @@ static MTLCommandBufferStatus status_of(id buffer, SEL sel)
 static NSError *error_of(id buffer, SEL sel)
 {
     if (atomic_load(&throw_away)) {
-        return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorTimeout userInfo:nil];
+        return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:atomic_load(&throw_away) userInfo:nil];
     }
     return real_error(buffer, sel);
 }
@@ -314,19 +314,26 @@ static void work_thrown_away(uint64_t number)
 
     real_status = (void *)method_setImplementation(class_getInstanceMethod(kind, @selector(status)), (IMP)status_of);
     real_error = (void *)method_setImplementation(class_getInstanceMethod(kind, @selector(error)), (IMP)error_of);
-    atomic_store(&throw_away, true);
+    for (int i = 0; i < 2; i++) {
+        atomic_store(&throw_away, i ? MTLCommandBufferErrorOutOfMemory : MTLCommandBufferErrorTimeout);
+        work(16);
+        fence = eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, NULL);
+        glFlush();
+        if (!told(fence)) {
+            bad("a fence is not told when Metal threw its work away");
+        }
+        atomic_store(&throw_away, 0);
+        // The next to flush is another program.
+        eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, other);
+        glFlush();
+        if (glGetError()) {
+            bad("a context is told of an error that is another's");
+        }
+        eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx);
+    }
     work(16);
     fence = eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, NULL);
     glFlush();
-    if (!told(fence)) {
-        bad("a fence is not told when Metal threw its work away");
-    }
-    atomic_store(&throw_away, false);
-    work(16);
-    fence = eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, NULL);
-    glFlush();
-    while (glGetError()) { // the program's own, for the work that was lost
-    }
     if (!told(fence)) {
         bad("after work that Metal threw away there are no more fences");
     }

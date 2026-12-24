@@ -146,8 +146,8 @@ struct p9_transport_ops {
     // it. Idempotent and reference-neutral: recv and close still work.
     void (*hangup)(void *ctx);
 
-    // Whether the next send fails at once: the backend is torn or closed, or
-    // nobody is left to read it. For a client about to answer from what it
+    // Whether an op sent now is lost: the backend is torn or closed, or nobody
+    // is left to read it or to answer. For a client about to answer from what it
     // holds, without a send that would find out. NULL-permitted: a backend that
     // cannot say reads as gone. Called under the 9P client's c->lock, so it
     // must not sleep and may take only locks ordered after it.
