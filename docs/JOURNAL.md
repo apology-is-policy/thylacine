@@ -22,6 +22,36 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 22:30Z-22:45Z): SDL pays too, and what a limit still does not bind
+
+The Mac was aux's throughout, so nothing of this has booted. corona/fund-weave is at ffdc6e9c8.
+
+- **The merge with main's next branch, once more** (fb9ff14a5, outside the tree): a mapping of an eager
+  block has a descriptor of its own there, chosen by the block's type, and mine keeps a claim in the
+  wide one. Such a block can be shared in and so be claimed, so main's descriptor gets the claim's
+  field and one function knows both. 291 objects, 182 faults plant, registry 3001. This time every file
+  that both sides touch was compared, my change alone against my change on top of theirs: a clean
+  automatic merge says nothing about where a hunk went.
+- **DOSBox's and Quake's windows were still the compositor's cost.** SDL's backend speaks the display
+  protocol in C, by itself. It names a voucher now, rule for rule as the native library does, and a
+  host test on every build holds the two ends to one word and one size (seven mutants, each red for
+  its own reason). Its first clean run failed: the client compared with a bare -11, which is EAGAIN here
+  and not on the machine that ran the test. The seven reds before that said nothing, and were run again.
+- **A probe that reads a shared account has to say only what its neighbours cannot change.** My first
+  check in sdl-probe wanted exact figures, and a session's programs share one account: it would have
+  failed now and then for somebody else's window. It waits for a settled state and asks for bounds.
+- **My stand-in guest was wrong three times** before the scenario was: a canonical terminal that never saw a
+  carriage return, a one-line `expect` whose arms read as a flag, bash changing the terminal at each
+  read. A Python guest gave the same seven answers three times over.
+- **What a limit does not bind yet:** what a program allocates for itself. Section 10 asks for it, and none
+  of the steps (a) to (e) has it. It is a small step with one real question, whether the tree lock may
+  be taken under an address space's lock, which section 6 forbids. The document has the three forms
+  and which one I would take (section 16, step (f)). Not built: the rule is the operator's.
+
+Open: the first boot of (c) to (e), the use in a guest (W/q56.sh, its judgement tried with stand-in
+tools), GPU buffers, and a bound for lines that name no voucher.
+
+---
 ## 2026-12-24 (corona, 22:08Z-22:28Z): limits refuse, and the first program that pays
 
 The memory accounts are whole in the tree (2bf4e84a2, registry 2946): what a fork shares needs no claim
