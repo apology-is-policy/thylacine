@@ -296,7 +296,9 @@ tools/test-interactive.sh ls-ci         # one scenario by name
 # calls. Nothing else runs patch 0008 until WebCore is ported (B-5). Two steps: stage
 # where the gathered fork is, build and run on a Linux host with clang 19, ninja, ICU
 # and gtest. Run all four after any change to either patch. Each planted fault names
-# the tests that are for it. A compile takes up to 1 GB, so give the whole a cap.
+# the tests that are for it. One whose run only exceeds its time is caught when its
+# tests need a quarter of that at most without it, and is ONLY LATE otherwise.
+# A compile takes up to 1 GB, so give the whole a cap.
 # ASan needs a kernel with 48-bit addresses, and thyla-pi's has 39: use a guest. TSan
 # needs llvm-symbolizer on the path, because its exemptions go by function and file.
 # Not a tools/test-*.py: the host checkers' gate would run it on the Mac.

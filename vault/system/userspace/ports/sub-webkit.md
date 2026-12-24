@@ -457,10 +457,12 @@ the message, and so does the client then:
 
 - `Connection::mayReceive`, on a thread that waits or belongs to a work queue, sleeps between attempts, for
   one second, or ten while any message whose files were claimed is not done with (`messagesWithFiles`).
-- The dispatcher does not sleep. It asks `isWaitingForRoom` before it takes the first message of
-  `m_incomingMessages`, and before it dispatches one of `SyncMessageState`'s, which otherwise goes back
-  with those behind it (`putBack`). One retry at a time is due (`receiveAgain`, 4 ms). Dispatches that found
-  no message meanwhile are counted (`m_dispatchesOwed`) and queued again, and so is the close.
+- The dispatcher does not sleep. Each function of a connection that comes there has a `Turn`: a message, the
+  messages of `SyncMessageState`, or the close. When the first message of a turn finds no room, the turn waits
+  in `m_waitingTurns`, and so do all that come after it (`isTurn`), in their order. `takeNextTurn` comes again
+  after 4 ms, and takes one turn at a time once there is room. What is left of a turn for many messages goes
+  back to the front (`isIncomingMessageWaitingForRoom`, `putBack`). With throttling one turn is for all
+  ordinary messages, so it waits there once.
 
 `dispatchDidCloseAndInvalidate` goes behind every message that is still there, with throttling too.
 `Pause::isShortForTooLong` adds up attempts, each for 32 ms at most, so a busy thread uses up nobody's ten
@@ -472,7 +474,7 @@ message, 1 KiB for each message and the room for attachments; the share of a mes
 At 16 MiB the side that made the connection stops reading (`mayRead`), unless a thread of its dispatcher waits
 (`SyncMessageState::isWaiting`) or the peer has closed. At each further MiB of any connection
 `isRoomLeftInAll` takes the sum. Past 256 MiB the connection waits, except for the oldest unfinished message
-when unfinished ones alone are too much. `cutOff()` ends one that is still unfinished after ten seconds of reading, or the largest
+while less than 16 MiB of all is complete. `cutOff()` ends one that is still unfinished after ten seconds of reading, or the largest
 if the thread waits, and frees its messages from its own queue, without the dispatcher. `maySend` refuses a message of more than 128 MiB or 254 attachments in
 the call that sends it; a reply of that size ends the connection.
 

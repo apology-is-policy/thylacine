@@ -773,12 +773,17 @@ Past the second limit the connections wait until something is received. That the
 of the one that has the most: it may be one honest picture, and two hostile tabs could have arranged the
 rest. Two cases need more:
 
-- *Unfinished messages alone are past the limit.* Then nobody can receive anything, and the message that
-  began first is read on, by itself. One that is not finished ten seconds after it began, without the time
-  that it was held up here, is in the way, and its connection ends. So the sum stays below 256 MiB and one large message.
+- *Less than 16 MiB of it is complete.* Then receiving would give little back, and the message that began
+  first is read on, by itself. One that is not finished ten seconds after it began, without the time that it
+  was held up here, is in the way, and its connection ends.
 - *The thread waits for something that may be behind all this.* It cannot wait for the others, so the
   connection that has the most ends, and its messages go at once, whatever the threads that would have
   received them are doing.
+
+So 400 MiB of messages can be here at most: the 256, the 16, and one message of 128; and less than one
+more for each connection, which looks at the sum when it has grown by that. Buffers grow by
+doubling, and several may do so before each is asked again, so as much as 256 MiB more can be reserved
+without having been written.
 
 A stream to a GPU process is made by the tab, which then has these limits. B-5 decides whether there is
 such a process, and it would need them on its own side.

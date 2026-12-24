@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Thu, 24 Dec 2026 22:01:43 +0100
+Date: Thu, 24 Dec 2026 22:44:02 +0100
 Subject: [PATCH] thylacine: B-4 WebKit's connections, semaphores and shared
  memory over hyphae
 
@@ -40,19 +40,19 @@ with WebKit's own tests of connections, events and streams.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  .../platform/unix/SharedMemoryUnix.cpp        |  22 +-
- Source/WebKit/Platform/IPC/Connection.cpp     | 259 ++++-
- Source/WebKit/Platform/IPC/Connection.h       | 159 ++++
- Source/WebKit/Platform/IPC/Decoder.cpp        |  14 +-
+ Source/WebKit/Platform/IPC/Connection.cpp     | 270 +++++-
+ Source/WebKit/Platform/IPC/Connection.h       | 161 ++++
+ Source/WebKit/Platform/IPC/Decoder.cpp        |  13 +
  Source/WebKit/Platform/IPC/Decoder.h          |  22 +
  Source/WebKit/Platform/IPC/Encoder.h          |   1 +
  Source/WebKit/Platform/IPC/IPCEvent.h         |  12 +
  .../Platform/IPC/IPCEvent.serialization.in    |   5 +-
  Source/WebKit/Platform/IPC/IPCSemaphore.h     |   7 +
  .../Platform/IPC/StreamClientConnection.cpp   |   4 +
- .../IPC/thylacine/ConnectionThylacine.cpp     | 895 ++++++++++++++++++
+ .../IPC/thylacine/ConnectionThylacine.cpp     | 912 ++++++++++++++++++
  .../IPC/thylacine/IPCSemaphoreThylacine.cpp   | 136 +++
  .../Platform/IPC/unix/IPCUtilitiesUnix.cpp    |   2 +-
- 13 files changed, 1510 insertions(+), 28 deletions(-)
+ 13 files changed, 1540 insertions(+), 27 deletions(-)
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/IPCSemaphoreThylacine.cpp
 
@@ -112,7 +112,7 @@ index c534f8fe7e..692cbacd92 100644
      // See https://bugs.webkit.org/show_bug.cgi?id=131542.
  
 diff --git a/Source/WebKit/Platform/IPC/Connection.cpp b/Source/WebKit/Platform/IPC/Connection.cpp
-index 4eb0903209..111c4d6aa1 100644
+index 4eb0903209..be6abd46e8 100644
 --- a/Source/WebKit/Platform/IPC/Connection.cpp
 +++ b/Source/WebKit/Platform/IPC/Connection.cpp
 @@ -112,6 +112,25 @@ public:
@@ -162,7 +162,18 @@ index 4eb0903209..111c4d6aa1 100644
      Deque<ConnectionAndIncomingMessage> m_messagesBeingDispatched; // Only used on the main thread.
      Deque<ConnectionAndIncomingMessage> m_messagesToDispatchWhileWaitingForSyncReply WTF_GUARDED_BY_LOCK(m_lock);
  
-@@ -253,15 +279,18 @@ void Connection::SyncMessageState::dispatchMessagesUntil(MessageIdentifier lastM
+@@ -219,6 +245,10 @@ bool Connection::SyncMessageState::processIncomingMessage(Connection& connection
+ 
+     if (shouldDispatch) {
+         m_dispatcher.get()->dispatch([protectedConnection = Ref { connection }]() mutable {
++#if OS(THYLACINE)
++            if (!protectedConnection->isTurn(Turn::SyncMessages))
++                return;
++#endif
+             protectedConnection->dispatchSyncStateMessages();
+         });
+     }
+@@ -253,15 +283,18 @@ void Connection::SyncMessageState::dispatchMessagesUntil(MessageIdentifier lastM
  {
      assertIsCurrent(m_dispatcher.get());
      {
@@ -188,7 +199,7 @@ index 4eb0903209..111c4d6aa1 100644
      }
  
      while (!m_messagesBeingDispatched.isEmpty())
-@@ -276,6 +305,28 @@ auto Connection::SyncMessageState::identifierOfLastMessageToDispatchWhileWaiting
+@@ -276,12 +309,36 @@ auto Connection::SyncMessageState::identifierOfLastMessageToDispatchWhileWaiting
      return m_messagesToDispatchWhileWaitingForSyncReply.last().identifier;
  }
  
@@ -217,14 +228,23 @@ index 4eb0903209..111c4d6aa1 100644
  void Connection::SyncMessageState::dispatchMessagesAndResetDidScheduleDispatchMessagesForConnection(Connection& connection)
  {
      assertIsCurrent(m_dispatcher.get());
-@@ -294,9 +345,44 @@ void Connection::SyncMessageState::dispatchMessagesAndResetDidScheduleDispatchMe
+     {
+         Locker locker { m_lock };
++#if !OS(THYLACINE) // Messages that were put back come beside those for which a call was scheduled.
+         ASSERT(m_didScheduleDispatchMessagesWorkSet.contains(&connection));
++#endif
+         m_didScheduleDispatchMessagesWorkSet.remove(&connection);
+         m_allMessagesShouldBeDispatchedWhileWaitingForSyncReplySet.remove(&connection);
+         Deque<ConnectionAndIncomingMessage> messagesToPutBack;
+@@ -294,10 +351,46 @@ void Connection::SyncMessageState::dispatchMessagesAndResetDidScheduleDispatchMe
          m_messagesToDispatchWhileWaitingForSyncReply = WTF::move(messagesToPutBack);
      }
  
 -    while (!m_messagesBeingDispatched.isEmpty())
 +    while (!m_messagesBeingDispatched.isEmpty()) {
 +#if OS(THYLACINE)
-+        // A thread that waits for none of them does other work until there is room.
++        // A thread that waits for none of them does other work until there is room. One that waits may do so
++        // for an answer that comes only after this message.
 +        Ref messageConnection = m_messagesBeingDispatched.first().connection;
 +        if (!isWaiting() && messageConnection->isSyncMessageWaitingForRoom(m_messagesBeingDispatched.first().message)) {
 +            putBack(messageConnection);
@@ -233,8 +253,8 @@ index 4eb0903209..111c4d6aa1 100644
 +#endif
          m_messagesBeingDispatched.takeFirst().dispatch(); // This may cause the function to re-enter when there is a nested run loop.
 +    }
-+}
-+
+ }
+ 
 +#if OS(THYLACINE)
 +void Connection::SyncMessageState::putBack(Connection& connection)
 +{
@@ -246,7 +266,7 @@ index 4eb0903209..111c4d6aa1 100644
 +    m_messagesBeingDispatched = WTF::move(rest);
 +    while (!messagesToPutBack.isEmpty())
 +        m_messagesToDispatchWhileWaitingForSyncReply.prepend(messagesToPutBack.takeLast());
-+    // The connection comes back for them by itself.
++    // The connection has a turn waiting for them.
 +    m_didScheduleDispatchMessagesWorkSet.add(connection);
 +}
 +
@@ -258,12 +278,13 @@ index 4eb0903209..111c4d6aa1 100644
 +            return connectionAndIncomingMessage.message.ptr();
 +    }
 +    return nullptr;
- }
++}
 +#endif
- 
++
  Connection::PendingSyncReply::PendingSyncReply() = default;
  
-@@ -437,6 +523,10 @@ void Connection::removeMessageReceiver(ReceiverName receiverName, uint64_t desti
+ Connection::PendingSyncReply::PendingSyncReply(Connection::SyncRequestID syncRequestID)
+@@ -437,6 +530,10 @@ void Connection::removeMessageReceiver(ReceiverName receiverName, uint64_t desti
  template<typename MessageReceiverType>
  void Connection::dispatchMessageReceiverMessage(MessageReceiverType& messageReceiver, UniqueRef<Decoder>&& decoder)
  {
@@ -274,7 +295,7 @@ index 4eb0903209..111c4d6aa1 100644
  #if ASSERT_ENABLED
      ++m_inDispatchMessageCount;
  #endif
-@@ -489,8 +579,10 @@ void Connection::setOutgoingMessageQueueIsGrowingLargeCallback(OutgoingMessageQu
+@@ -489,8 +586,10 @@ void Connection::setOutgoingMessageQueueIsGrowingLargeCallback(OutgoingMessageQu
  bool Connection::open(Client& client, SerialFunctionDispatcher& dispatcher)
  {
      ASSERT(!m_client);
@@ -286,7 +307,7 @@ index 4eb0903209..111c4d6aa1 100644
      m_client = &client;
      m_syncState = SyncMessageState::getOrCreate(dispatcher);
      platformOpen();
-@@ -511,7 +603,7 @@ Error Connection::flushSentMessages(Timeout timeout)
+@@ -511,7 +610,7 @@ Error Connection::flushSentMessages(Timeout timeout)
      do {
          if (!isValid())
              return Error::InvalidConnection;
@@ -295,7 +316,7 @@ index 4eb0903209..111c4d6aa1 100644
              return Error::NoError;
          m_outgoingMessagesEmptyCondition.waitUntil(m_outgoingMessagesLock, timeout.deadline());
      } while (!timeout.didTimeOut());
-@@ -529,9 +621,14 @@ void Connection::invalidate()
+@@ -529,9 +628,14 @@ void Connection::invalidate()
          Locker locker { m_outgoingMessagesLock };
          m_outgoingMessageQueueIsGrowingLargeCallback = nullptr;
      }
@@ -311,7 +332,7 @@ index 4eb0903209..111c4d6aa1 100644
      }
  
      cancelAsyncReplyHandlers();
-@@ -597,6 +694,10 @@ Error Connection::sendMessageImpl(UniqueRef<Encoder>&& encoder, OptionSet<SendOp
+@@ -597,6 +701,10 @@ Error Connection::sendMessageImpl(UniqueRef<Encoder>&& encoder, OptionSet<SendOp
  {
      if (!isValid())
          return Error::InvalidConnection;
@@ -322,7 +343,7 @@ index 4eb0903209..111c4d6aa1 100644
  
  #if ENABLE(IPC_TESTING_API)
      if (isMainRunLoop()) {
-@@ -819,6 +920,9 @@ auto Connection::waitForMessage(MessageName messageName, uint64_t destinationID,
+@@ -819,6 +927,9 @@ auto Connection::waitForMessage(MessageName messageName, uint64_t destinationID,
          m_waitingForMessage = &waitingForMessage;
      }
  
@@ -332,7 +353,7 @@ index 4eb0903209..111c4d6aa1 100644
      // Now wait for it to be set.
      while (true) {
          // Handle any messages that are blocked on a response from us.
-@@ -840,6 +944,13 @@ auto Connection::waitForMessage(MessageName messageName, uint64_t destinationID,
+@@ -840,6 +951,13 @@ auto Connection::waitForMessage(MessageName messageName, uint64_t destinationID,
              return makeUnexpected(Error::AttemptingToWaitInsideSyncMessageHandling);
          }
  
@@ -346,7 +367,7 @@ index 4eb0903209..111c4d6aa1 100644
          if (m_waitingForMessage->decoder) {
              auto decoder = makeUniqueRefFromNonNullUniquePtr(WTF::move(m_waitingForMessage->decoder));
              m_waitingForMessage = nullptr;
-@@ -929,7 +1040,9 @@ auto Connection::sendSyncMessage(SyncRequestID syncRequestID, UniqueRef<Encoder>
+@@ -929,7 +1047,9 @@ auto Connection::sendSyncMessage(SyncRequestID syncRequestID, UniqueRef<Encoder>
      // as the current thread.
      auto sendError = sendMessageImpl(WTF::move(encoder), sendOptions, Thread::currentThreadQOS());
      if (sendError != Error::NoError) {
@@ -357,7 +378,7 @@ index 4eb0903209..111c4d6aa1 100644
          return makeUnexpected(sendError);
      }
  
-@@ -951,6 +1064,9 @@ auto Connection::waitForSyncReply(SyncRequestID syncRequestID, MessageName messa
+@@ -951,6 +1071,9 @@ auto Connection::waitForSyncReply(SyncRequestID syncRequestID, MessageName messa
  {
      timeout = timeoutRespectingIgnoreTimeoutsForTesting(timeout);
  
@@ -367,7 +388,7 @@ index 4eb0903209..111c4d6aa1 100644
      bool timedOut = false;
      while (!timedOut) {
          // First, check if we have any messages that we need to process.
-@@ -973,9 +1089,16 @@ auto Connection::waitForSyncReply(SyncRequestID syncRequestID, MessageName messa
+@@ -973,9 +1096,16 @@ auto Connection::waitForSyncReply(SyncRequestID syncRequestID, MessageName messa
  
                      // Dispatch messages (that return true for shouldDispatchMessageWhenWaitingForSyncReply()) that
                      // were received before this sync reply, in order to maintain ordering.
@@ -385,7 +406,7 @@ index 4eb0903209..111c4d6aa1 100644
                  return makeUniqueRefFromNonNullUniquePtr(WTF::move(replyDecoder));
              }
  
-@@ -1144,6 +1267,10 @@ void Connection::processIncomingMessage(UniqueRef<Decoder> message)
+@@ -1144,6 +1274,10 @@ void Connection::processIncomingMessage(UniqueRef<Decoder> message)
      }
  
      if ((message->shouldDispatchMessageWhenWaitingForSyncReply() == ShouldDispatchWhenWaitingForSyncReply::YesDuringUnboundedIPC && !message->isAllowedWhenWaitingForUnboundedSyncReply()) || (message->shouldDispatchMessageWhenWaitingForSyncReply() == ShouldDispatchWhenWaitingForSyncReply::Yes && !message->isAllowedWhenWaitingForSyncReply())) {
@@ -396,7 +417,7 @@ index 4eb0903209..111c4d6aa1 100644
          dispatchDidReceiveInvalidMessage(message->messageName(), message->indicesOfObjectsFailingDecoding());
          return;
      }
-@@ -1257,6 +1384,10 @@ void Connection::connectionDidClose()
+@@ -1257,6 +1391,10 @@ void Connection::connectionDidClose()
  
  bool Connection::canSendOutgoingMessages() const
  {
@@ -407,7 +428,7 @@ index 4eb0903209..111c4d6aa1 100644
      return m_isConnected && platformCanSendOutgoingMessages();
  }
  
-@@ -1270,7 +1401,8 @@ void Connection::sendOutgoingMessages()
+@@ -1270,7 +1408,8 @@ void Connection::sendOutgoingMessages()
  
          {
              Locker locker { m_outgoingMessagesLock };
@@ -417,7 +438,7 @@ index 4eb0903209..111c4d6aa1 100644
                  m_outgoingMessagesEmptyCondition.notifyAll();
                  break;
              }
-@@ -1278,8 +1410,15 @@ void Connection::sendOutgoingMessages()
+@@ -1278,8 +1417,15 @@ void Connection::sendOutgoingMessages()
          }
          ASSERT(message);
  
@@ -434,7 +455,7 @@ index 4eb0903209..111c4d6aa1 100644
      }
  }
  
-@@ -1320,9 +1459,18 @@ void Connection::dispatchSyncMessage(Decoder& decoder)
+@@ -1320,9 +1466,18 @@ void Connection::dispatchSyncMessage(Decoder& decoder)
  
  void Connection::dispatchDidReceiveInvalidMessage(MessageName messageName, const Vector<uint32_t>& indicesOfObjectsFailingDecoding)
  {
@@ -453,7 +474,7 @@ index 4eb0903209..111c4d6aa1 100644
          protect(protectedThis->client())->didReceiveInvalidMessage(protectedThis, messageName, indicesOfObjectsFailingDecoding);
      });
  }
-@@ -1335,11 +1483,41 @@ void Connection::dispatchDidCloseAndInvalidate()
+@@ -1335,11 +1490,41 @@ void Connection::dispatchDidCloseAndInvalidate()
          RefPtr client = protectedThis->m_client.get();
          if (!client)
              return;
@@ -495,7 +516,7 @@ index 4eb0903209..111c4d6aa1 100644
  size_t Connection::pendingMessageCountForTesting() const
  {
      // Note: current testing does not need to inspect the sync message state.
-@@ -1391,6 +1569,9 @@ void Connection::enqueueIncomingMessage(UniqueRef<Decoder> incomingMessage)
+@@ -1391,6 +1576,9 @@ void Connection::enqueueIncomingMessage(UniqueRef<Decoder> incomingMessage)
  
      if (!m_syncState)
          return;
@@ -505,7 +526,7 @@ index 4eb0903209..111c4d6aa1 100644
      if (isIncomingMessagesThrottlingEnabled()) {
          dispatcher()->dispatch([protectedThis = Ref { *this }] {
              protectedThis->dispatchIncomingMessages();
-@@ -1400,6 +1581,7 @@ void Connection::enqueueIncomingMessage(UniqueRef<Decoder> incomingMessage)
+@@ -1400,6 +1588,7 @@ void Connection::enqueueIncomingMessage(UniqueRef<Decoder> incomingMessage)
              protectedThis->dispatchOneIncomingMessage();
          });
      }
@@ -513,7 +534,7 @@ index 4eb0903209..111c4d6aa1 100644
  }
  
  void Connection::dispatchMessage(Decoder& decoder)
-@@ -1466,6 +1648,11 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
+@@ -1466,6 +1655,11 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
          }
      }
  
@@ -525,7 +546,7 @@ index 4eb0903209..111c4d6aa1 100644
      if (message->shouldUseFullySynchronousModeForTesting()) {
          if (!m_fullySynchronousModeIsAllowedForTesting) {
  #if ENABLE(IPC_TESTING_API)
-@@ -1559,15 +1746,35 @@ Ref<SerialFunctionDispatcher> Connection::dispatcher()
+@@ -1559,15 +1753,35 @@ Ref<SerialFunctionDispatcher> Connection::dispatcher()
      return dispatcher.releaseNonNull();
  }
  
@@ -541,12 +562,12 @@ index 4eb0903209..111c4d6aa1 100644
 +
 +std::unique_ptr<Decoder> Connection::takeFirstIncomingMessage()
 +{
-+#if OS(THYLACINE)
-+    if (!mayReceiveFirstIncomingMessage())
-+        return nullptr;
-+#endif
 +    if (m_incomingMessages.isEmpty())
 +        return nullptr;
++#if OS(THYLACINE)
++    if (isIncomingMessageWaitingForRoom())
++        return nullptr;
++#endif
 +    return m_incomingMessages.takeFirst().moveToUniquePtr();
 +}
 +
@@ -564,7 +585,7 @@ index 4eb0903209..111c4d6aa1 100644
      }
  
      dispatchMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(message)));
-@@ -1583,19 +1790,24 @@ void Connection::dispatchSyncStateMessages()
+@@ -1583,19 +1797,24 @@ void Connection::dispatchSyncStateMessages()
  
  void Connection::dispatchIncomingMessages()
  {
@@ -592,7 +613,21 @@ index 4eb0903209..111c4d6aa1 100644
          // Incoming messages may get adding to the queue by the IPC thread while we're dispatching the messages below.
          // To make sure dispatchIncomingMessages() yields, we only ever process messages that were in the queue when
          // dispatchIncomingMessages() was called. Additionally, the message throttling may further cap the number of
-@@ -1620,10 +1832,9 @@ void Connection::dispatchIncomingMessages()
+@@ -1609,9 +1828,13 @@ void Connection::dispatchIncomingMessages()
+         // Re-schedule ourselves *before* we dispatch the messages because we want to process follow-up messages if the client
+         // spins a nested run loop while we're dispatching a message. Note that this means we can re-enter this method.
+         if (!m_incomingMessages.isEmpty()) {
++#if OS(THYLACINE)
++            dispatchFirstIncomingMessageLater();
++#else
+             dispatcher()->dispatch([protectedThis = Ref { *this }] {
+                 protectedThis->dispatchIncomingMessages();
+             });
++#endif
+         }
+     }
+ 
+@@ -1620,10 +1843,9 @@ void Connection::dispatchIncomingMessages()
      for (size_t i = 1; i < messagesToProcess; ++i) {
          {
              Locker locker { m_incomingMessagesLock };
@@ -606,7 +641,7 @@ index 4eb0903209..111c4d6aa1 100644
          dispatchMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(message)));
      }
 diff --git a/Source/WebKit/Platform/IPC/Connection.h b/Source/WebKit/Platform/IPC/Connection.h
-index 915dc5e5b2..929f07e605 100644
+index 915dc5e5b2..9f59f5d199 100644
 --- a/Source/WebKit/Platform/IPC/Connection.h
 +++ b/Source/WebKit/Platform/IPC/Connection.h
 @@ -94,6 +94,12 @@
@@ -694,7 +729,7 @@ index 915dc5e5b2..929f07e605 100644
  
      Condition m_waitForMessageCondition;
      Lock m_waitForMessageLock;
-@@ -788,6 +838,115 @@ private:
+@@ -788,6 +838,117 @@ private:
      Vector<RefPtr<AHardwareBuffer>, 2> m_incomingHardwareBuffers;
      Vector<RefPtr<AHardwareBuffer>, 2> m_outgoingHardwareBuffers;
  #endif
@@ -759,12 +794,17 @@ index 915dc5e5b2..929f07e605 100644
 +    void giveUpClosing();
 +    void closeDescriptor(EndedBy);
 +
++    // What a function of this connection has come to its dispatcher for. A message whose files find no room
++    // waits there, and nothing overtakes it: the turns after it wait as well, in their order.
++    enum class Turn : uint8_t { Message, SyncMessages, Close };
++
 +    // Called on the dispatcher.
-+    bool mayReceiveFirstIncomingMessage() WTF_REQUIRES_LOCK(m_incomingMessagesLock);
-+    bool isSyncMessageWaitingForRoom(Decoder&);
-+    bool isWaitingForRoom() WTF_REQUIRES_LOCK(m_incomingMessagesLock);
++    bool isTurn(Turn);
++    void take(Turn);
 +    bool isWaitingForRoom(Decoder&) WTF_REQUIRES_LOCK(m_incomingMessagesLock);
-+    void receiveAgain();
++    bool isIncomingMessageWaitingForRoom() WTF_REQUIRES_LOCK(m_incomingMessagesLock);
++    bool isSyncMessageWaitingForRoom(Decoder&);
++    void takeNextTurn();
 +    bool closesAfterIncomingMessages();
 +
 +    // Can be called on any thread.
@@ -780,7 +820,7 @@ index 915dc5e5b2..929f07e605 100644
 +    size_t m_largestMessage { 0 };
 +    bool m_hasOffered { false };
 +    bool m_hasLostMessage { false }; // One could not be sent, so none after it is.
-+    bool m_hasRefusedMessage { false }; // The other side sent what it may not, so nothing more is read.
++    std::atomic<bool> m_hasRefusedMessage { false }; // The other side sent what it may not, so nothing more is read.
 +    bool m_endsWhenMessageIsTooLarge { false };
 +    bool m_isClosing { false }; // Invalidated, and not through with the other side.
 +    std::atomic<bool> m_isCutOff { false }; // Nobody receives anything any more.
@@ -802,27 +842,16 @@ index 915dc5e5b2..929f07e605 100644
 +    DescriptorMonitor m_writeMonitor;
 +    RunLoop::Timer m_closingTimer { Ref { m_connectionQueue->runLoop() }, "IPC::Connection::ClosingTimer"_s, this, &Connection::giveUpClosing };
 +
-+    // While the files of a message find no room, those behind it wait too, and so does the end.
-+    bool m_isRetryScheduled WTF_GUARDED_BY_LOCK(m_incomingMessagesLock) { false };
-+    bool m_isSyncMessageWaiting WTF_GUARDED_BY_LOCK(m_incomingMessagesLock) { false }; // One of those in m_syncState.
-+    size_t m_dispatchesOwed WTF_GUARDED_BY_LOCK(m_incomingMessagesLock) { 0 };
-+    bool m_isCloseOwed WTF_GUARDED_BY_LOCK(m_incomingMessagesLock) { false };
++    Deque<Turn> m_waitingTurns WTF_GUARDED_BY_LOCK(m_incomingMessagesLock);
++    bool m_isNextTurnScheduled WTF_GUARDED_BY_LOCK(m_incomingMessagesLock) { false }; // Whenever there is one.
  #else
      bool processMessage();
      int socketDescriptor() const;
 diff --git a/Source/WebKit/Platform/IPC/Decoder.cpp b/Source/WebKit/Platform/IPC/Decoder.cpp
-index 73c513d962..c299e45efd 100644
+index 73c513d962..40d8819fa9 100644
 --- a/Source/WebKit/Platform/IPC/Decoder.cpp
 +++ b/Source/WebKit/Platform/IPC/Decoder.cpp
-@@ -168,7 +168,6 @@ void Decoder::setImportanceAssertion(ImportanceAssertion&& assertion)
- std::unique_ptr<Decoder> Decoder::unwrapForTesting(Decoder& decoder)
- {
-     ASSERT(decoder.isSyncMessage());
--
-     auto attachments = std::exchange(decoder.m_attachments, { });
- 
-     auto wrappedMessage = decoder.decode<std::span<const uint8_t>>();
-@@ -182,8 +181,21 @@ std::unique_ptr<Decoder> Decoder::unwrapForTesting(Decoder& decoder)
+@@ -182,8 +182,21 @@ std::unique_ptr<Decoder> Decoder::unwrapForTesting(Decoder& decoder)
      return wrappedDecoder;
  }
  
@@ -998,10 +1027,10 @@ index 976d385820..69063e6214 100644
  StreamClientConnection::~StreamClientConnection()
 diff --git a/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
 new file mode 100644
-index 0000000000..e98b18e5c8
+index 0000000000..a86433ee8f
 --- /dev/null
 +++ b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
-@@ -0,0 +1,895 @@
+@@ -0,0 +1,912 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1115,7 +1144,7 @@ index 0000000000..e98b18e5c8
 +static constexpr size_t unreceivedLimit = 16 * MB;
 +
 +// So many large messages, or so much read for a thread that waits for something behind it, could still
-+// use up the memory of this process.
++// use up the memory of this process. Past this they wait for each other, and one of them is read to its end.
 +static constexpr size_t unreceivedLimitOfAll = 256 * MB;
 +
 +// What a message counts beside its body. It takes much less, but its function stays in the dispatcher's
@@ -1388,13 +1417,9 @@ index 0000000000..e98b18e5c8
 +{
 +    m_readMonitor.stop();
 +    m_connectionQueue->dispatchAfter(m_readPause.next(), [protectedThis = Ref { *this }] {
-+        if (!protectedThis->m_end)
-+            return;
-+        protectedThis->startReading();
-+        // What waits in the queue wakes the monitor. Nothing does for a message that is here, or when the
-+        // queue is empty and the shortage is over.
-+        if (protectedThis->m_isConnected)
-+            protectedThis->readyReadHandler();
++        // What waits in the queue then wakes the monitor.
++        if (protectedThis->m_end)
++            protectedThis->startReading();
 +    });
 +}
 +
@@ -1422,8 +1447,8 @@ index 0000000000..e98b18e5c8
 +}
 +
 +// Whether this connection may take more, by what all of them hold. That it is too much is no fault of the
-+// one that has the most, which waits until some of it is received. When unfinished messages alone are too
-+// much, that would be never, and the first of them is read on. One whose rest has not come for long ends.
++// one that has the most, which waits until some of it is received. When little of it is there to be received,
++// that would not help, and the first unfinished message is read on. One whose rest has not come for long ends.
 +// So does the largest, when its thread waits for something that may be behind all this.
 +bool Connection::isRoomLeftInAll(bool isReceiverWaiting)
 +{
@@ -1459,7 +1484,7 @@ index 0000000000..e98b18e5c8
 +
 +    RefPtr inTheWay = largestStopped ? largestStopped : isReceiverWaiting ? largest : nullptr;
 +    if (!inTheWay)
-+        return bytesOfUnfinished > unreceivedLimitOfAll && firstUnfinished == m_unfinishedMessage;
++        return bytesOfAll < bytesOfUnfinished + unreceivedLimit && firstUnfinished == m_unfinishedMessage;
 +    RELEASE_LOG_ERROR(IPC, "Ending a connection in process %d: %zu bytes that nobody has received, %zu of all connections", getpid(), inTheWay->m_unreceived->load(), bytesOfAll);
 +    inTheWay->cutOff();
 +    return inTheWay != this;
@@ -1481,9 +1506,7 @@ index 0000000000..e98b18e5c8
 +    }
 +
 +    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-+        if (m_isConnected)
-+            m_readPause = { };
-+        else
++        if (!m_isConnected)
 +            readLater();
 +        return std::nullopt;
 +    }
@@ -1642,40 +1665,40 @@ index 0000000000..e98b18e5c8
 +void Connection::dispatchFirstIncomingMessageLater()
 +{
 +    dispatcher()->dispatch([protectedThis = Ref { *this }] {
-+        if (protectedThis->isIncomingMessagesThrottlingEnabled())
-+            protectedThis->dispatchIncomingMessages();
-+        else
-+            protectedThis->dispatchOneIncomingMessage();
++        if (protectedThis->isTurn(Turn::Message))
++            protectedThis->take(Turn::Message);
 +    });
 +}
 +
-+// The dispatcher does not sleep while there is no room: it has other work, which may give room back.
-+bool Connection::mayReceiveFirstIncomingMessage()
++bool Connection::isTurn(Turn turn)
 +{
-+    if (!m_dispatchesOwed && !m_isSyncMessageWaiting && !isWaitingForRoom())
++    Locker locker { m_incomingMessagesLock };
++    if (m_waitingTurns.isEmpty())
 +        return true;
-+    ++m_dispatchesOwed;
++    if (turn != Turn::Message || !isIncomingMessagesThrottlingEnabled() || !m_waitingTurns.contains(turn))
++        m_waitingTurns.append(turn);
 +    return false;
 +}
 +
-+bool Connection::isSyncMessageWaitingForRoom(Decoder& message)
++void Connection::take(Turn turn)
 +{
-+    Locker locker { m_incomingMessagesLock };
-+    if (!m_syncState || !isWaitingForRoom(message))
-+        return false;
-+    m_isSyncMessageWaiting = true;
-+    return true;
-+}
-+
-+bool Connection::isWaitingForRoom()
-+{
-+    if (m_isSyncMessageWaiting) {
-+        auto* message = firstSyncMessage();
-+        return message && isWaitingForRoom(*message);
++    switch (turn) {
++    case Turn::Message:
++        if (isIncomingMessagesThrottlingEnabled())
++            dispatchIncomingMessages();
++        else
++            dispatchOneIncomingMessage();
++        return;
++    case Turn::SyncMessages:
++        dispatchSyncStateMessages();
++        return;
++    case Turn::Close:
++        dispatchDidCloseAndInvalidate();
++        return;
 +    }
-+    return !m_incomingMessages.isEmpty() && isWaitingForRoom(m_incomingMessages.first());
 +}
 +
++// The dispatcher does not sleep while there is no room: it has other work, which may give room back.
 +bool Connection::isWaitingForRoom(Decoder& message)
 +{
 +    auto result = message.takeAttachments(AttachmentSource::WhenNoRoom::Return);
@@ -1683,49 +1706,72 @@ index 0000000000..e98b18e5c8
 +        cutOff();
 +    if (result != AttachmentSource::Result::NoRoom)
 +        return false;
-+    if (std::exchange(m_isRetryScheduled, true))
++    if (std::exchange(m_isNextTurnScheduled, true))
 +        return true;
 +    m_connectionQueue->dispatchAfter(claimPause, [protectedThis = Ref { *this }] {
 +        Locker locker { protectedThis->m_incomingMessagesLock };
 +        if (!protectedThis->m_syncState)
 +            return;
 +        protectedThis->dispatcher()->dispatch([protectedThis] {
-+            protectedThis->receiveAgain();
++            protectedThis->takeNextTurn();
 +        });
 +    });
 +    return true;
 +}
 +
-+void Connection::receiveAgain()
++// Those that wait here had their turn, which goes on before all others.
++bool Connection::isIncomingMessageWaitingForRoom()
 +{
-+    bool isSyncMessageThere;
-+    bool isCloseOwed;
++    if (!isWaitingForRoom(m_incomingMessages.first()))
++        return false;
++    m_waitingTurns.prepend(Turn::Message);
++    return true;
++}
++
++bool Connection::isSyncMessageWaitingForRoom(Decoder& message)
++{
++    Locker locker { m_incomingMessagesLock };
++    if (!m_syncState || !isWaitingForRoom(message))
++        return false;
++    m_waitingTurns.prepend(Turn::SyncMessages);
++    return true;
++}
++
++void Connection::takeNextTurn()
++{
++    Turn turn;
 +    {
 +        Locker locker { m_incomingMessagesLock };
-+        m_isRetryScheduled = false;
-+        if (!m_syncState || isWaitingForRoom())
++        m_isNextTurnScheduled = false;
++        if (!m_syncState)
 +            return;
-+        isSyncMessageThere = std::exchange(m_isSyncMessageWaiting, false) && firstSyncMessage();
-+        // The handler of the message that waited may run the run loop for one behind it.
-+        for (size_t count = std::exchange(m_dispatchesOwed, 0); count; --count)
-+            dispatchFirstIncomingMessageLater();
-+        isCloseOwed = std::exchange(m_isCloseOwed, false);
++        turn = m_waitingTurns.first();
++        Decoder* message = nullptr;
++        if (turn == Turn::SyncMessages)
++            message = firstSyncMessage();
++        else if (turn == Turn::Message && !m_incomingMessages.isEmpty())
++            message = m_incomingMessages.first().ptr();
++        if (message && isWaitingForRoom(*message))
++            return;
++        m_waitingTurns.removeFirst();
++        // Before this one, whose handler may run the run loop for what is behind it.
++        if (!m_waitingTurns.isEmpty()) {
++            m_isNextTurnScheduled = true;
++            dispatcher()->dispatch([protectedThis = Ref { *this }] {
++                protectedThis->takeNextTurn();
++            });
++        }
 +    }
-+    if (isCloseOwed)
-+        dispatchDidCloseAndInvalidate();
-+    if (isSyncMessageThere)
-+        dispatchSyncStateMessages();
++    take(turn);
 +}
 +
 +// Every message that was sent before the end is dispatched before it.
 +bool Connection::closesAfterIncomingMessages()
 +{
++    if (!isTurn(Turn::Close))
++        return true;
 +    {
 +        Locker locker { m_incomingMessagesLock };
-+        if (m_dispatchesOwed || m_isSyncMessageWaiting) {
-+            m_isCloseOwed = true;
-+            return true;
-+        }
 +        if (m_incomingMessages.isEmpty())
 +            return false;
 +    }

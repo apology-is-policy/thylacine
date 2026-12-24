@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Thu, 24 Dec 2026 22:01:42 +0100
+Date: Thu, 24 Dec 2026 22:44:01 +0100
 Subject: [PATCH] thylacine: B-4 the run loop waits on descriptors; the native
  calls for hyphae
 

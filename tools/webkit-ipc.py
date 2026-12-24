@@ -13,6 +13,8 @@ what runs it until WebCore is ported.
   run DIR [KIND] [--only RE]  each suite in a process of its own
   faults DIR [--only RE]      each planted fault, against the tests that are for it;
                               needs a plain build whose run is green
+                              (one that only runs out of time is caught when its
+                              tests need a quarter of that at most without it)
   names DIR                   the faults that no longer fit the source; none is good
 
 The host needs clang 19, ninja, ICU's and gtest's headers and libraries. A compile
@@ -304,7 +306,7 @@ def plant(d, out, commands, fault):
     return binary, None
 
 
-def judge(out, binary, fault, limit):
+def judge(out, binary, fault, limit, usual):
     name, _, _, tests, _, _ = fault
     rc, text, took = suite_run(out, (binary,), tests, limit, first=True)
     binary.unlink()
@@ -314,6 +316,11 @@ def judge(out, binary, fault, limit):
     bad = re.findall(r'^\[  FAILED  \] ([^\s,]+)', text, re.M)
     if rc == 0:
         return name, False, 'SURVIVED %d tests of %s' % (len(ran), tests)
+    # A run that is out of time says something only when its tests need far less without the fault.
+    if isinstance(rc, str):
+        usually = sum(usual.get(t, limit) for t in ran)
+        if usually * 4 > limit:
+            return name, False, 'ONLY LATE: %s, and %.1f s without the fault' % (rc, usually)
     return name, True, '%s in %s, %.1f s' % (rc if bad == [] else 'red', bad[0] if bad else ran[-1], took)
 
 
@@ -324,7 +331,8 @@ def run_faults(d, only, jobs, limit):
         fail('no fault is like %r' % only)
     commands = subprocess.run(['ninja', '-C', str(out), '-t', 'commands'], capture_output=True, text=True, check=True).stdout.split('\n')
     (out / 'faults').mkdir(exist_ok=True)
-    # The tests that are to turn red are green without a fault, by the same run and in the same time.
+    # The tests that are to turn red are green without a fault, by the same run.
+    usual = {}
     for program in ('loop', 'ipc'):
         tests = sorted({f[3] for f in chosen if f[2] == program})
         if tests:
@@ -332,12 +340,13 @@ def run_faults(d, only, jobs, limit):
             if rc != 0:
                 print(text[-1500:])
                 fail('without a fault %s ends with %s' % (program, rc))
+            usual.update((t, int(ms) / 1000) for t, ms in re.findall(r'^\[       OK \] (\S+) \((\d+) ms\)', text, re.M))
             print('without a fault: %d tests of %s green, %.0f s' % (len(re.findall(r'^\[       OK', text, re.M)), program, took))
     red = 0
 
     def go(fault):
         binary, why = plant(d, out, commands, fault)
-        return judge(out, binary, fault, limit) if binary else (fault[0], False, why)
+        return judge(out, binary, fault, limit, usual) if binary else (fault[0], False, why)
     with cf.ThreadPoolExecutor(jobs) as pool:
         for name, good, what in pool.map(go, chosen):
             red += good

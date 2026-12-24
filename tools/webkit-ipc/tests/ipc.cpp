@@ -47,6 +47,11 @@ struct HyphaTestMessage {
     void encode(IPC::Encoder& encoder) { fill(encoder); }
 };
 
+// One that may go beside a stream.
+struct StreamTestMessage : HyphaTestMessage {
+    static constexpr IPC::MessageName name() { return IPC::MessageName::IPCStreamTester_EmptyMessage; }
+};
+
 class HyphaConnectionTest : public testing::Test, protected ConnectionTestBase {
 public:
     void SetUp() override
@@ -798,17 +803,22 @@ struct RawEnd {
     // The end of a message is what is left out. False when the other side is gone.
     bool putLarge(uint64_t destination, size_t size, size_t leftOut = 0)
     {
+        std::array<uint8_t, 4096> message;
         if (!body.size()) {
             IPC::Encoder encoder(IPC::MessageName::IPCTester_EmptyMessage, destination);
-            encoder.encodeSpan(Vector<uint8_t>(FillWith { }, size, 1).span());
+            encoder.encodeSpan(Vector<uint8_t>(FillWith { }, message.size(), 1).span());
             body = Vector<uint8_t>(encoder.span());
+            bodySize = body.size() - message.size() + size;
         }
-        while (sent < body.size() - leftOut) {
-            std::array<uint8_t, 4096> message;
-            Header header { static_cast<uint32_t>(sent ? Further : First), 0, 0, body.size() };
-            size_t part = std::min(body.size() - leftOut - sent, message.size() - sizeof(header));
+        while (sent < bodySize - leftOut) {
+            Header header { static_cast<uint32_t>(sent ? Further : First), 0, 0, bodySize };
+            size_t part = std::min(bodySize - leftOut - sent, message.size() - sizeof(header));
+            message.fill(1);
             memcpySpan(std::span<uint8_t> { message }, asByteSpan(header));
-            memcpySpan(std::span<uint8_t> { message }.subspan(sizeof(header)), body.span().subspan(sent, part));
+            if (sent < body.size()) {
+                auto beginning = body.span().subspan(sent);
+                memcpySpan(std::span<uint8_t> { message }.subspan(sizeof(header)), beginning.first(std::min(part, beginning.size())));
+            }
             if (write(raw.value(), message.data(), sizeof(header) + part) < 0)
                 return false;
             sent += part;
@@ -819,7 +829,15 @@ struct RawEnd {
         }
         return true;
     }
-    // One that a thread receives which waits for a reply. Its receiver finds it invalid.
+    // One that a thread receives which waits for a reply.
+    void putSync(uint64_t destination)
+    {
+        IPC::Encoder encoder(IPC::MessageName::IPCTester_SyncPing, destination);
+        encoder.setShouldDispatchMessageWhenWaitingForSyncReply(IPC::ShouldDispatchWhenWaitingForSyncReply::Yes);
+        encoder << IPC::Connection::SyncRequestID::generate();
+        put({ First, 0, 0, encoder.span().size() }, { }, encoder.span());
+    }
+    // The same, and its receiver finds it invalid.
     void putForAWaitingThread(uint64_t destination)
     {
         IPC::Encoder encoder(IPC::MessageName::WrappedAsyncMessageForTesting, destination);
@@ -859,7 +877,8 @@ struct RawEnd {
     }
     UnixFileDescriptor raw;
     int64_t lastOffer { 0 };
-    Vector<uint8_t> body;
+    Vector<uint8_t> body; // Of a large message, whose other bytes are all 1.
+    size_t bodySize { 0 };
     size_t sent { 0 };
 };
 
@@ -1386,9 +1405,10 @@ INSTANTIATE_TEST_SUITE_P(Attachments, RawEndSmallTest, testing::Values(0, 254));
 // Who began large messages and stopped is in the way of the others, however many they are.
 TEST_F(RawEndTest, StoppedMessageEndsWhenAllHoldTooMuch)
 {
-    static_assert((70 + 40) * MB < unreceivedLimitOfAll && (40 + 80) * MB < unreceivedLimitOfAll && (70 + 40 + 32) * MB > unreceivedLimitOfAll);
+    // The one that goes on has the most when it is too much.
+    static_assert((45 + 40 + 33) * MB < unreceivedLimitOfAll && (40 + 80) * MB < unreceivedLimitOfAll && (45 + 40 + 64) * MB > unreceivedLimitOfAll);
     OtherConnection larger, smaller;
-    EXPECT_TRUE(larger.putLarge(1, 70 << 20, 1));
+    EXPECT_TRUE(larger.putLarge(1, 45 << 20, 1));
     EXPECT_TRUE(smaller.putLarge(1, 40 << 20, 1));
     WTF::sleep(longestWait * 1.1);
     EXPECT_TRUE(putLarge(1, 80 << 20));
@@ -1402,8 +1422,8 @@ TEST_F(RawEndTest, StoppedMessageEndsWhenAllHoldTooMuch)
 // here then stays within bounds.
 TEST_F(RawEndTest, LargeMessagesTakeTurns)
 {
-    constexpr size_t size = 50 << 20;
-    std::array<OtherConnection, 5> others;
+    constexpr size_t size = 30 << 20;
+    std::array<OtherConnection, 16> others;
     Vector<Ref<Thread>> peers;
     size_t got = 0;
     for (auto& other : others) {
@@ -1411,14 +1431,16 @@ TEST_F(RawEndTest, LargeMessagesTakeTurns)
         peers.append(Thread::create("peer"_s, [&other] { other.putLarge(1, size); }));
     }
     size_t most = 0;
-    for (auto end = MonotonicTime::now() + 1_s; MonotonicTime::now() < end; WTF::sleep(5_ms)) {
+    // For longer than one may take that stops.
+    for (auto end = MonotonicTime::now() + longestWait * 1.3; MonotonicTime::now() < end; WTF::sleep(5_ms)) {
         size_t bytes = 0;
         for (auto& other : others)
             bytes += other.connection->unreceivedBytesForTesting();
         most = std::max(most, bytes);
     }
     EXPECT_GT(most, unreceivedLimitOfAll / 2);
-    EXPECT_LT(most, unreceivedLimitOfAll + 2 * size);
+    // Each may double what it has before it is asked again. Then one is read to its end.
+    EXPECT_LT(most, 2 * unreceivedLimitOfAll + unreceivedLimit + size);
     EXPECT_TRUE(runUntil([&] { return got == others.size(); }));
     for (auto& peer : peers)
         peer->waitForCompletion();
@@ -1429,17 +1451,20 @@ TEST_F(RawEndTest, LargeMessagesTakeTurns)
 // While a thread waits, what it waits for may be behind all that comes, so there the largest ends.
 TEST_F(RawEndTest, LargestEndsWhenAThreadWaits)
 {
-    static_assert(80 * MB < unreceivedLimitOfAll && (80 + 60) * MB > unreceivedLimitOfAll);
+    static_assert(80 * MB < unreceivedLimitOfAll && (80 + 60) * MB > unreceivedLimitOfAll && 90 * MB < unreceivedLimitOfAll);
     OtherConnection larger, another;
     Ref receiver = QueueReceiver::create(*larger.connection, QueueReceiver::Files::No);
+    Ref taker = QueueReceiver::create(*b(), QueueReceiver::Files::No);
     receiver->hold();
     EXPECT_TRUE(larger.putLarge(1, 80 << 20));
     EXPECT_TRUE(sleepUntil([&] { return larger.connection->unreceivedBytesForTesting() > 80 << 20; }));
     Ref peer = Thread::create("peer"_s, [&] {
         readRequestAndReply([&] {
             putLarge(1, 60 << 20);
+            EXPECT_TRUE(sleepUntil([&] { return taker->got == 1; }));
+            taker->finish();
             // What the first had sent is still here, because another thread has it. That does not count any more.
-            another.putLarge(1, 50 << 20);
+            another.putLarge(1, 90 << 20);
         });
     });
     EXPECT_TRUE(b()->sendSync(SyncTestMessage { }, 1, waitTime).succeeded());
@@ -1450,6 +1475,7 @@ TEST_F(RawEndTest, LargestEndsWhenAThreadWaits)
     receiver->finish();
     EXPECT_EQ(receiver->got, 0u);
     larger.connection->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
+    b()->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
 }
 
 // This thread may be waiting for something else, and many connections could end one after another.
@@ -1640,11 +1666,12 @@ public:
             return true;
         });
         bClient().setSyncMessageHandler([&](IPC::Connection&, IPC::Decoder& decoder, UniqueRef<IPC::Encoder>&) {
-            got.append(hasItsFile(decoder) ? decoder.destinationID() : 1000);
+            got.append(decoder.destinationID() > withoutFile || hasItsFile(decoder) ? decoder.destinationID() : 1000);
             return true;
         });
     }
     static constexpr auto sync = IPC::MessageName::IPCTester_SyncPing;
+    static constexpr uint64_t withoutFile = 100;
     Vector<uint64_t> got;
 };
 
@@ -1687,6 +1714,107 @@ TEST_F(RawEndSyncClaimTest, ReceivedByAThreadThatWaits)
     g_claimsToRefuse = 0;
     EXPECT_EQ(b()->waitForAndDispatchImmediately<MockTestMessage1>(500, 200_ms), IPC::Error::Timeout);
     EXPECT_EQ(got, (Vector<uint64_t> { 1 }));
+}
+
+// It overtakes none that waits.
+TEST_F(RawEndSyncClaimTest, WaitsForThoseBeforeIt)
+{
+    g_claimsToRefuse = 20;
+    putFile(1);
+    putSync(withoutFile + 2);
+    putGood(3);
+    EXPECT_TRUE(runUntil([&] { return got.size() == 3; }));
+    EXPECT_EQ(got, (Vector<uint64_t> { 1, withoutFile + 2, 3 }));
+}
+
+// A thread that waited has received it before its turn came again, and later ones have their turns.
+TEST_F(RawEndSyncClaimTest, TurnThatFindsNothing)
+{
+    g_claimsToRefuse = always;
+    putFile(1, sync);
+    EXPECT_TRUE(runUntil([&] { return g_claimsToRefuse < always; }));
+    g_claimsToRefuse = 0;
+    EXPECT_EQ(b()->waitForAndDispatchImmediately<MockTestMessage1>(500, 50_ms), IPC::Error::Timeout);
+    EXPECT_EQ(got.size(), 1u);
+    for (uint64_t i = 2; i <= 3; ++i) {
+        putSync(withoutFile + i);
+        EXPECT_TRUE(runUntil([&] { return got.size() == i; }));
+    }
+}
+
+// With throttling a turn is for many messages. What is left of it comes before the next one.
+TEST_F(RawEndSyncClaimTest, RestOfATurnComesFirst)
+{
+    b()->enableIncomingMessagesThrottling();
+    bClient().setAsyncMessageHandler([&](IPC::Connection&, IPC::Decoder& decoder) {
+        got.append(decoder.destinationID());
+        if (got.size() == 1)
+            g_claimsToRefuse = 5;
+        return true;
+    });
+    g_claimsToRefuse = 5;
+    putFile(1);
+    putFile(2);
+    putGood(3);
+    EXPECT_TRUE(waitForPending(*b(), 3));
+    putSync(withoutFile + 4);
+    EXPECT_TRUE(runUntil([&] { return got.size() == 4; }));
+    EXPECT_EQ(got, (Vector<uint64_t> { 1, 2, withoutFile + 4, 3 }));
+}
+
+// Such a turn is there once, however often it was interrupted. What comes later has not all of them before it.
+TEST_F(RawEndSyncClaimTest, OneTurnForManyMessages)
+{
+    static constexpr size_t count = 100;
+    b()->enableIncomingMessagesThrottling();
+    bClient().setAsyncMessageHandler([&](IPC::Connection&, IPC::Decoder& decoder) {
+        got.append(decoder.destinationID());
+        g_claimsToRefuse = 1;
+        return true;
+    });
+    for (uint64_t i = 1; i <= count; ++i)
+        putFile(i);
+    EXPECT_TRUE(waitForPending(*b(), count));
+    EXPECT_TRUE(runUntil([&] { return got.size() == count; }));
+    putSync(withoutFile + 1);
+    WTF::sleep(50_ms);
+    for (int i = 0; i < 10; ++i)
+        RunLoop::cycle();
+    EXPECT_EQ(got.size(), count + 1);
+}
+
+// Another connection of the same thread does not wait for it.
+TEST_F(RawEndSyncClaimTest, OthersDoNotWait)
+{
+    OtherConnection other;
+    uint64_t gotOther = 0;
+    other.client->setSyncMessageHandler([&](IPC::Connection&, IPC::Decoder&, UniqueRef<IPC::Encoder>&) { return !!++gotOther; });
+    g_claimsToRefuse = always;
+    putFile(1, sync);
+    EXPECT_TRUE(runUntil([&] { return g_claimsToRefuse < always; }));
+    other.putSync(1);
+    EXPECT_TRUE(runUntil([&] { return gotOther == 1; }, longestWait * 0.4));
+    EXPECT_EQ(got.size(), 0u);
+    g_claimsToRefuse = 0;
+    EXPECT_TRUE(runUntil([&] { return got.size() == 1; }));
+}
+
+// The handler of a message that has waited may run the run loop for the one behind it.
+TEST_F(RawEndTest, NextTurnInsideAHandler)
+{
+    uint64_t got = 0;
+    bool isInside = false;
+    bClient().setAsyncMessageHandler([&](IPC::Connection&, IPC::Decoder&) {
+        if (++got == 1)
+            isInside = runUntil([&] { return got == 2; }, 1_s);
+        return true;
+    });
+    g_claimsToRefuse = 3;
+    putFile(1);
+    putGood(2);
+    EXPECT_TRUE(waitForPending(*b(), 2));
+    EXPECT_TRUE(runUntil([&] { return got == 2; }));
+    EXPECT_TRUE(isInside);
 }
 
 // Another thread is not through with a message, and has the room that this one needs.
@@ -1796,7 +1924,7 @@ TEST_F(RawEndTest, EndIsSeenWhileAnotherThreadIsBusy)
     putFile(1);
     EXPECT_TRUE(sleepUntil([&] { return waitingFiles() == 1; }));
     ensureConnectionWorkQueueEmpty(*b());
-    ASSERT_EQ(write(raw.value(), "abc", 3), 3);
+    put({ First, 0, 0, 0 }); // Not a message.
     EXPECT_TRUE(isClosedWithin(1_s));
     receiver->go();
     receiver->finish();
@@ -1832,10 +1960,10 @@ TEST_F(HyphaConnectionTest, MessageThatIsTooLargeForAStream)
     ASSERT_TRUE(stream);
     Ref client = MockConnectionClient::create();
     stream->streamConnection->open(client);
-    stream->streamConnection->send(HyphaTestMessage { [](auto& encoder) {
+    stream->streamConnection->send(StreamTestMessage { { [](auto& encoder) {
         for (size_t i = 0; i < 255; ++i)
             encoder.addAttachment({ });
-    } }, ObjectIdentifier<HyphaTestMessage> { 1 });
+    } } }, ObjectIdentifier<StreamTestMessage> { 1 });
     EXPECT_TRUE(runUntil([&] { return client->gotDidClose(); }));
     stream->streamConnection->invalidate();
 }
@@ -1990,8 +2118,8 @@ TEST_F(RawEndTest, ReadThatNeverFindsMemory)
     EXPECT_GT(g_readsToRefuse, always - 400);
 }
 
-// Two times without memory, with a read between them that had some, are no long time without it. The first
-// meets a read that would have found nothing, and nobody writes when it is over.
+// Two times without memory are no long time without it, whatever lies between them. The first meets a read
+// that would have found nothing, and nobody writes when it is over.
 TEST_F(RawEndTest, ShortagesFarApart)
 {
     g_emptyReadsToRefuse = always;
