@@ -1,9 +1,12 @@
-// Thylacine for Mac: a window on a guest. --boot starts the machine itself, in the app's hidden helper
-// (vm, helper); --attach shows one somebody else started with `-display dbus,p2p=on`, by its monitor's
-// socket. The line to the Mac (interop) is served beside the window, or alone when only --mac-line is
-// given. The remaining arguments are a test's (view::Options).
+// Thylacine for Mac: a window on a guest. With no arguments it is a person's own system, made at the
+// first run (install), on a machine in the app's hidden helper (vm, helper). --boot starts the guest of
+// a build directory in the same way; --attach shows one somebody else started with
+// `-display dbus,p2p=on`, by its monitor's socket. The line to the Mac (interop) is served beside the
+// window, or alone when only --mac-line is given. The remaining arguments are a test's (view::Options).
 mod display;
+mod folders;
 mod helper;
+mod install;
 mod interop;
 mod keymap;
 mod private;
@@ -29,22 +32,27 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
     NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
-    NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSMenu,
-    NSMenuDidBeginTrackingNotification, NSMenuItem, NSModalResponse, NSModalResponseAbort,
-    NSResponder, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
+    NSEventModifierFlags, NSEventType, NSMenu, NSMenuDidBeginTrackingNotification, NSMenuItem,
+    NSModalResponse, NSModalResponseAbort, NSModalResponseOK, NSOpenPanel, NSProgressIndicator,
+    NSResponder, NSTextField, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSActivityOptions, NSNotification, NSNotificationCenter, NSObject,
-    NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+    NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
 };
 
 use display::{Display, Qemu};
+use folders::Folders;
 use helper::Helper;
+use install::{Home, Template};
+use interop::Share;
 use private::{Private, LINE};
 use record::{Logs, Record};
 use surfaces::Surfaces;
@@ -79,6 +87,8 @@ enum Source {
     // Somebody else's, by its monitor's socket.
     Attach(String),
     Boot(Box<Boot>),
+    // Nobody's: why there is none.
+    Refused(String),
 }
 
 // The machine this app starts, and starts again after it has stopped.
@@ -89,6 +99,8 @@ struct Boot {
     logs: OnceCell<Logs>,
     // The directory made for the line's socket, if it is this app's.
     line_dir: Option<Private>,
+    // A person's own system, which no other app has while this one runs.
+    home: Option<Arc<Home>>,
 }
 
 // A machine of this app's that is running. Dropped, it ends.
@@ -123,7 +135,11 @@ struct Ivars {
     window: OnceCell<Retained<NSWindow>>,
     view: OnceCell<Retained<GuestView>>,
     source: Source,
+    first_run: Cell<Option<Template>>, // what the person's system is still to be made from
     running: RefCell<Option<Running>>,
+    folders: Option<Folders>, // what the line to the Mac shares, if there is one
+    folder_menu: Retained<NSMenu>, // made anew at every change of them
+    bar: OnceCell<Retained<NSMenu>>,
     starts: Cell<u64>, // how many machines have been started; a machine's number
     sheet: RefCell<Option<Retained<NSAlert>>>, // the question that is asked now
     went_on: Cell<Option<(u64, Instant)>>, // the machine that was last told to go on, and when
@@ -154,81 +170,9 @@ define_class!(
     unsafe impl NSApplicationDelegate for Delegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _n: &NSNotification) {
-            let mtm = self.mtm();
-            let app = NSApplication::sharedApplication(mtm);
-            let display = match self.display() {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("thylacine-mac: {e}");
-                    self.tidy();
-                    if self.has_a_person() {
-                        let alert = alert(mtm, "Thylacine could not start", &e);
-                        alert.addButtonWithTitle(&NSString::from_str("Quit"));
-                        alert.runModal();
-                    }
-                    std::process::exit(1);
-                }
-            };
-            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1280.0, 800.0));
-            let view = match GuestView::new(mtm, frame, display, self.ivars().opts.clone()) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("thylacine-mac: {e}");
-                    self.tidy();
-                    std::process::exit(1);
-                }
-            };
-            // SAFETY: released-when-closed is turned off below, as a window outside a controller needs.
-            let window = unsafe {
-                NSWindow::initWithContentRect_styleMask_backing_defer(
-                    NSWindow::alloc(mtm),
-                    frame,
-                    NSWindowStyleMask::Titled
-                        | NSWindowStyleMask::Closable
-                        | NSWindowStyleMask::Miniaturizable
-                        | NSWindowStyleMask::Resizable,
-                    NSBackingStoreType::Buffered,
-                    false,
-                )
-            };
-            unsafe { window.setReleasedWhenClosed(false) };
-            window.setTitle(&NSString::from_str(view::TITLE));
-            window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
-            window.setAcceptsMouseMovedEvents(true);
-            window.setContentView(Some(&view));
-            window.makeFirstResponder(Some(&view));
-            window.setDelegate(Some(ProtocolObject::from_ref(self)));
-            // The least the window can be dragged to. The guest takes a mode for any size told
-            // (its modes go down to 320x200). Its trusted screen needs 800x720 pixels and is
-            // sized once, when the guest starts: at the size told by then, or at the first
-            // that fits of that size over 2, times 2, over 3, times 3, over 4, times 4. The
-            // size told is in pixels, so this least size is 1280x800 on a display of scale 2
-            // and fits as it is; at scale 1 it is 640x400 and the trusted screen is twice that.
-            window.setContentMinSize(NSSize::new(640.0, 400.0));
-            window.center();
-            window.makeKeyAndOrderFront(None);
-            // Before anything else is sent: a guest that has not started yet starts at this size,
-            // and one of this app's own waits for it.
-            view.tell_size();
-            if matches!(self.ivars().source, Source::Boot(_)) {
-                view.run_machine();
-            }
-            app.setMainMenu(Some(&menu(mtm)));
-            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-            if self.ivars().activate {
-                #[allow(deprecated)]
-                app.activateIgnoringOtherApps(true);
-            }
-            self.ivars().window.set(window).ok();
-            self.ivars().view.set(view).ok();
-            // SAFETY: the delegate lives as long as the application, and the selector is its own.
-            unsafe {
-                NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
-                    self,
-                    sel!(menuDidBeginTracking:),
-                    Some(NSMenuDidBeginTrackingNotification),
-                    None,
-                );
+            match self.ivars().first_run.take() {
+                Some(template) => self.install(template),
+                None => self.open(),
             }
         }
 
@@ -254,7 +198,23 @@ define_class!(
         }
     }
 
+    // The Folders menu. Its items have no target, so they come here at the end of the responders.
     impl Delegate {
+        #[unsafe(method(shareFolder:))]
+        fn share_folder(&self, _sender: Option<&AnyObject>) {
+            self.choose_folder();
+        }
+
+        #[unsafe(method(toggleReadOnly:))]
+        fn toggle_read_only(&self, item: &NSMenuItem) {
+            self.with_folder(item, |all, s| all.set_read_only(&s.name, !s.read_only));
+        }
+
+        #[unsafe(method(stopSharing:))]
+        fn stop_sharing(&self, item: &NSMenuItem) {
+            self.with_folder(item, |all, s| all.stop(&s.name));
+        }
+
         // A menu that is open takes the key events, releases included, and the window stays key
         // throughout: what the guest holds is let go of as the menu opens.
         #[unsafe(method(menuDidBeginTracking:))]
@@ -307,12 +267,243 @@ define_class!(
 );
 
 impl Delegate {
+    // The window on the machine, which is started if it is this app's.
+    fn open(&self) {
+        let mtm = self.mtm();
+        let display = self.display().unwrap_or_else(|e| self.could_not_start(&e));
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1280.0, 800.0));
+        let view = GuestView::new(mtm, frame, display, self.ivars().opts.clone())
+            .unwrap_or_else(|e| self.could_not_start(&e));
+        // SAFETY: released-when-closed is turned off below, as a window outside a controller needs.
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                NSWindowStyleMask::Titled
+                    | NSWindowStyleMask::Closable
+                    | NSWindowStyleMask::Miniaturizable
+                    | NSWindowStyleMask::Resizable,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setTitle(&NSString::from_str(view::TITLE));
+        window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
+        window.setAcceptsMouseMovedEvents(true);
+        window.setContentView(Some(&view));
+        window.makeFirstResponder(Some(&view));
+        window.setDelegate(Some(ProtocolObject::from_ref(self)));
+        // The least the window can be dragged to. The guest takes a mode for any size told
+        // (its modes go down to 320x200). Its trusted screen needs 800x720 pixels and is
+        // sized once, when the guest starts: at the size told by then, or at the first
+        // that fits of that size over 2, times 2, over 3, times 3, over 4, times 4. The
+        // size told is in pixels, so this least size is 1280x800 on a display of scale 2
+        // and fits as it is; at scale 1 it is 640x400 and the trusted screen is twice that.
+        window.setContentMinSize(NSSize::new(640.0, 400.0));
+        window.center();
+        window.makeKeyAndOrderFront(None);
+        // Before anything else is sent: a guest that has not started yet starts at this size,
+        // and one of this app's own waits for it.
+        view.tell_size();
+        if matches!(self.ivars().source, Source::Boot(_)) {
+            view.run_machine();
+        }
+        self.appear();
+        self.ivars().window.set(window).ok();
+        self.ivars().view.set(view).ok();
+        // SAFETY: the delegate lives as long as the application, and the selector is its own.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                self,
+                sel!(menuDidBeginTracking:),
+                Some(NSMenuDidBeginTrackingNotification),
+                None,
+            );
+        }
+    }
+
+    // The first run: the person's system is made, and a small window says how far it is.
+    fn install(&self, template: Template) {
+        let mtm = self.mtm();
+        let home = match &self.ivars().source {
+            Source::Boot(boot) => boot.home.clone(),
+            _ => None,
+        };
+        let home = home.expect("only a person's own system is made");
+        let (window, bar) = first_run_window(mtm);
+        window.makeKeyAndOrderFront(None);
+        self.appear();
+        let this = Arc::new(MainThreadBound::new((self.retain(), window, bar), mtm));
+        let make = move || {
+            let last = Cell::new(0);
+            let made = home.install(&template, &|done, of| {
+                let part = done * 100 / of.max(1);
+                if last.replace(part) != part {
+                    let this = this.clone();
+                    DispatchQueue::main().exec_async(move || {
+                        let mtm = MainThreadMarker::new().expect("the main queue's thread");
+                        this.get(mtm).2.setDoubleValue(part as f64);
+                    });
+                }
+            });
+            DispatchQueue::main().exec_async(move || {
+                let done = RcBlock::new(move || {
+                    let mtm = MainThreadMarker::new().expect("the main queue's thread");
+                    let (this, window, _) = this.get(mtm);
+                    window.close();
+                    match &made {
+                        Ok(()) => this.open(),
+                        Err(e) => this.could_not_start(e),
+                    }
+                });
+                // By the run loop and not in the queue: an alert waits for a person, and the queue
+                // brings nothing, a signal neither, while a block of its own runs.
+                // SAFETY: this is the main thread already.
+                unsafe { NSRunLoop::currentRunLoop().performBlock(&done) };
+            });
+        };
+        std::thread::Builder::new()
+            .name("first run".into())
+            .spawn(make)
+            .expect("a thread for the first run");
+    }
+
+    fn choose_folder(&self) {
+        let Some(window) = self.ivars().window.get() else {
+            return;
+        };
+        // The sheet takes the keys, and a captured pointer would be held over it.
+        self.let_go();
+        let panel = NSOpenPanel::openPanel(self.mtm());
+        panel.setCanChooseDirectories(true);
+        panel.setCanChooseFiles(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setMessage(Some(&NSString::from_str(
+            "Thylacine will be able to read and change what is in the folder. It appears in /mnt/mac/folders.",
+        )));
+        panel.setPrompt(Some(&NSString::from_str("Share")));
+        let (this, chosen) = (self.retain(), panel.clone());
+        let answer = RcBlock::new(move |button: NSModalResponse| {
+            let path = chosen.URL().and_then(|u| u.path());
+            let (true, Some(path)) = (button == NSModalResponseOK, path) else {
+                return;
+            };
+            if let Some(all) = &this.ivars().folders {
+                this.folders_changed(all.share(Path::new(&path.to_string())));
+            }
+        });
+        panel.beginSheetModalForWindow_completionHandler(window, &answer);
+    }
+
+    // The folder an item of the menu is about.
+    fn with_folder(
+        &self,
+        item: &NSMenuItem,
+        act: impl FnOnce(&Folders, &Share) -> Result<(), String>,
+    ) {
+        let name = item
+            .representedObject()
+            .and_then(|o| o.downcast::<NSString>().ok())
+            .map(|s| s.to_string());
+        let (Some(name), Some(all)) = (name, &self.ivars().folders) else {
+            return;
+        };
+        if let Some(s) = all.list().iter().find(|s| s.name == name) {
+            self.folders_changed(act(all, s));
+        }
+    }
+
+    fn folders_changed(&self, done: Result<(), String>) {
+        self.fill_folder_menu();
+        let Err(why) = done else { return };
+        eprintln!("thylacine-mac: {why}");
+        if let (true, Some(window)) = (self.has_a_person(), self.ivars().window.get()) {
+            let alert = alert(self.mtm(), "Sharing a folder", &why);
+            alert.addButtonWithTitle(&NSString::from_str("OK"));
+            alert.beginSheetModalForWindow_completionHandler(window, None);
+        }
+    }
+
+    fn fill_folder_menu(&self) {
+        let mtm = self.mtm();
+        let menu = &self.ivars().folder_menu;
+        menu.removeAllItems();
+        let none = NSEventModifierFlags::empty();
+        menu.addItem(&item(
+            mtm,
+            "Share a Folder\u{2026}",
+            sel!(shareFolder:),
+            "",
+            none,
+        ));
+        let list = self.ivars().folders.as_ref().map(Folders::list);
+        for (i, s) in list.unwrap_or_default().iter().enumerate() {
+            if i == 0 {
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+            }
+            let sub = NSMenu::new(mtm);
+            let read_only = item(mtm, "Read Only", sel!(toggleReadOnly:), "", none);
+            read_only.setState(match s.read_only {
+                true => NSControlStateValueOn,
+                false => NSControlStateValueOff,
+            });
+            let stop = item(mtm, "Stop Sharing", sel!(stopSharing:), "", none);
+            let name = NSString::from_str(&s.name);
+            for it in [&read_only, &stop] {
+                // SAFETY: a string, which is what with_folder takes it for.
+                unsafe { it.setRepresentedObject(Some(&name)) };
+                sub.addItem(it);
+            }
+            let top = NSMenuItem::new(mtm);
+            top.setTitle(&name);
+            top.setToolTip(Some(&NSString::from_str(&s.path.to_string_lossy())));
+            top.setSubmenu(Some(&sub));
+            menu.addItem(&top);
+        }
+    }
+
+    // In the Dock, with a menu, and in front if that is wanted.
+    fn appear(&self) {
+        let mtm = self.mtm();
+        let app = NSApplication::sharedApplication(mtm);
+        let bar = self.ivars().bar.get_or_init(|| {
+            let bar = menu(mtm);
+            if self.ivars().folders.is_some() {
+                self.fill_folder_menu();
+                let top = NSMenuItem::new(mtm);
+                top.setSubmenu(Some(&self.ivars().folder_menu));
+                bar.insertItem_atIndex(&top, 1);
+            }
+            bar
+        });
+        app.setMainMenu(Some(bar));
+        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        if self.ivars().activate {
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
+    }
+
+    fn could_not_start(&self, why: &str) -> ! {
+        eprintln!("thylacine-mac: {why}");
+        self.tidy();
+        if self.has_a_person() {
+            // Said by an app that may have no window yet, and nothing in the Dock.
+            self.appear();
+            let alert = alert(self.mtm(), "Thylacine could not start", why);
+            alert.addButtonWithTitle(&NSString::from_str("Quit"));
+            alert.runModal();
+        }
+        std::process::exit(1)
+    }
+
     // Whether somebody is there to answer a question. A test's run ends by itself, and has the
     // answers it was given; what is attached to another's machine is a developer's. Both are told
     // on the standard error.
     fn has_a_person(&self) -> bool {
         let iv = self.ivars();
-        matches!(iv.source, Source::Boot(_))
+        !matches!(iv.source, Source::Attach(_))
             && (iv.opts.exit_after.is_none() || !iv.answers.borrow().is_empty())
     }
 
@@ -323,6 +514,7 @@ impl Delegate {
                 display::connect(Qemu::At(path.clone())).map_err(|e| e.to_string())
             }
             Source::Boot(boot) => self.start(boot),
+            Source::Refused(why) => Err(why.clone()),
         }
     }
 
@@ -533,6 +725,41 @@ impl Delegate {
     }
 }
 
+// A line of text over a bar that goes from 0 to 100.
+fn first_run_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<NSProgressIndicator>) {
+    let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    // SAFETY: released-when-closed is turned off below, as a window outside a controller needs.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            rect(0.0, 0.0, 420.0, 96.0),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitle(&NSString::from_str(view::TITLE));
+    let text = NSTextField::labelWithString(
+        &NSString::from_str("Setting up Thylacine on this Mac. This happens once."),
+        mtm,
+    );
+    text.setFrame(rect(20.0, 56.0, 380.0, 20.0));
+    let bar = NSProgressIndicator::initWithFrame(
+        NSProgressIndicator::alloc(mtm),
+        rect(20.0, 24.0, 380.0, 20.0),
+    );
+    bar.setIndeterminate(false);
+    bar.setMinValue(0.0);
+    bar.setMaxValue(100.0);
+    if let Some(content) = window.contentView() {
+        content.addSubview(&text);
+        content.addSubview(&bar);
+    }
+    window.center();
+    (window, bar)
+}
+
 // A test's press of a button, as a person's reaches it, in a while.
 fn press(alert: &NSAlert, title: &str) {
     match alert
@@ -665,6 +892,14 @@ fn menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     bar
 }
 
+const USAGE: &str = "usage: thylacine-mac [--home <directory> | --boot <build directory> | --attach <qmp socket>]
+  a machine of its own: [--cpus <n>] [--memory <MiB>] [--silent] [--gl] [--logs <directory>] [--boot-word <word>]...
+    [--print-machine] [--answer <button>]...
+  the window: [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--resize-to <w>x<h>] [--scripted-input]
+    [--scripted-bar] [--scripted-capture] [--scripted-hold] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>]
+  the line to the Mac: [--mac-line <socket>] [--share <name>=<path>[:ro]]... [--line-log <path>]
+    [--snarf-memory <text>] [--line-once]";
+
 // The signals that ask a program to end: kill's, a terminal's Control-C, and a terminal that closes.
 // Each ends the app as Quit does: the machine is halted in order and nothing of the app's is left
 // behind. They are blocked before there is a second thread, so that each one is born with them blocked
@@ -713,7 +948,8 @@ fn main() {
     let mut memory_snarf: Option<String> = None;
     let mut line_once = false;
     let mut boot: Option<PathBuf> = None;
-    let mut boot_option: Option<&str> = None; // the last one given that only --boot has a use for
+    let mut home: Option<PathBuf> = None;
+    let mut boot_option: Option<&str> = None; // the last one given that only a machine of ours has a use for
     let mut cpus = 4;
     let mut memory_mib = 2048;
     let mut sound = true;
@@ -733,6 +969,13 @@ fn main() {
                 boot = args.get(i + 1).map(PathBuf::from);
                 if boot.is_none() {
                     fail("--boot takes the directory tools/build.sh builds in");
+                }
+                i += 1;
+            }
+            "--home" => {
+                home = args.get(i + 1).map(PathBuf::from);
+                if home.is_none() {
+                    fail("--home takes the directory a system is kept in");
                 }
                 i += 1;
             }
@@ -835,19 +1078,56 @@ fn main() {
                 }
                 i += 1;
             }
-            other => {
-                eprintln!("thylacine-mac: unknown argument {other}");
-                std::process::exit(2);
-            }
+            other => fail(format!("unknown argument {other}\n{USAGE}")),
         }
         i += 1;
     }
-    let boot = match boot {
-        Some(dir) => {
-            if qmp.is_some() {
-                fail("--boot starts a machine and --attach shows one: they do not go together");
+    if [boot.is_some(), home.is_some(), qmp.is_some()]
+        .map(u8::from)
+        .iter()
+        .sum::<u8>()
+        > 1
+    {
+        fail("--boot, --home and --attach each say whose machine it is: only one of them goes");
+    }
+    let mut first_run = None;
+    let mut refused = None;
+    // What the machine boots from, if it is this app's.
+    let mut guest = if let Some(dir) = boot {
+        Some((Guest::of_build(&dir).unwrap_or_else(|e| fail(e)), None))
+    } else if home.is_some() || (qmp.is_none() && mac_line.is_none()) {
+        match install::own(home) {
+            Ok((home, template)) => {
+                first_run = template;
+                Some((Guest::in_dir(&home.system()), Some(Arc::new(home))))
             }
-            let guest = Guest::of_build(&dir).unwrap_or_else(|e| fail(e));
+            Err(e) if print_machine => fail(e),
+            Err(e) => {
+                refused = Some(e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let line_option =
+        !shares.is_empty() || line_log.is_some() || memory_snarf.is_some() || line_once;
+    let mut folders = None;
+    if guest.is_some() || mac_line.is_some() {
+        // What a person chose is kept with their own system, and --share is this run's.
+        let home = guest.as_ref().and_then(|(_, home)| home.as_ref());
+        let file = home.map(|h| h.folders());
+        match Folders::new(shares, file) {
+            Ok(all) => folders = Some(all),
+            // Told as whatever else stops a person's system is.
+            Err(e) if home.is_some() && !print_machine => {
+                (guest, first_run, refused) = (None, None, Some(e));
+            }
+            Err(e) => fail(e),
+        }
+    }
+    let boot = match guest {
+        Some((guest, home)) => {
             let log_dir = match logs {
                 Some(dir) => dir,
                 None => default_logs().unwrap_or_else(|e| fail(e)),
@@ -884,17 +1164,18 @@ fn main() {
                 log_dir,
                 logs: OnceCell::new(),
                 line_dir,
+                home,
             })
         }
         None => {
-            if let Some(option) = boot_option {
-                fail(format!("{option} needs --boot"));
+            if let (Some(option), None) = (boot_option, &refused) {
+                fail(format!("{option} is for a machine this app starts"));
             }
             None
         }
     };
-    let line = match mac_line {
-        Some(socket) => {
+    let line = match (mac_line, &folders) {
+        (Some(socket), Some(all)) => {
             let log = match interop::Log::open(line_log.as_deref()) {
                 Ok(l) => Arc::new(l),
                 Err(e) => {
@@ -911,16 +1192,16 @@ fn main() {
             Some((
                 interop::Config {
                     socket,
-                    shares,
+                    shares: all.shares(),
                     once: line_once,
                 },
                 pasteboard,
                 log,
             ))
         }
-        None => {
-            if !shares.is_empty() || line_log.is_some() || memory_snarf.is_some() || line_once {
-                eprintln!("thylacine-mac: --share, --line-log, --snarf-memory and --line-once need --mac-line or --boot");
+        _ => {
+            if line_option && refused.is_none() {
+                eprintln!("thylacine-mac: --share, --line-log, --snarf-memory and --line-once need a line to the Mac: --attach alone has none");
                 std::process::exit(2);
             }
             None
@@ -930,6 +1211,8 @@ fn main() {
         Source::Boot(Box::new(boot))
     } else if let Some(qmp) = qmp {
         Source::Attach(qmp)
+    } else if let Some(why) = refused {
+        Source::Refused(why)
     } else {
         // No window: the line alone, and the signals end it as they end any program.
         if let Some((cfg, pasteboard, log)) = line {
@@ -939,10 +1222,8 @@ fn main() {
                 eprintln!("thylacine-mac: {e}");
                 std::process::exit(1);
             }
-            return;
         }
-        eprintln!("usage: thylacine-mac --attach <qmp socket> | --boot <build directory> [--cpus <n>] [--memory <MiB>] [--silent] [--gl] [--logs <directory>] [--boot-word <word>]... [--print-machine] [--answer <button>]... [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--scripted-input] [--scripted-bar] [--scripted-capture] [--scripted-hold] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>] [--resize-to <w>x<h>] [--mac-line <socket> [--share <name>=<path>[:ro]]... [--line-log <path>] [--snarf-memory <text>] [--line-once]]");
-        std::process::exit(2);
+        return;
     };
     if let Some((cfg, pasteboard, log)) = line {
         std::thread::Builder::new()
@@ -963,6 +1244,10 @@ fn main() {
             window: OnceCell::new(),
             view: OnceCell::new(),
             source,
+            first_run: Cell::new(first_run),
+            folders,
+            folder_menu: NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Folders")),
+            bar: OnceCell::new(),
             running: RefCell::new(None),
             starts: Cell::new(0),
             sheet: RefCell::new(None),

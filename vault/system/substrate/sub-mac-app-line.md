@@ -6,6 +6,7 @@ parent: moc-substrate
 code:
   - macrunner/app/src/interop/mod.rs
   - macrunner/app/src/interop/line.rs
+  - macrunner/app/src/interop/shares.rs
   - macrunner/app/src/interop/tree.rs
   - macrunner/app/src/interop/tree_tests.rs
   - macrunner/app/src/interop/folder.rs
@@ -21,7 +22,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-14
-updated: 2026-12-01
+updated: 2026-12-23
 ---
 ## Purpose
 
@@ -77,7 +78,15 @@ user, and nothing else.
   - Its stat is mode 0100600, size 0.
   - A Tversion or the session's end sets the pasteboard from an unclunked write, as its clunk
     would, recorded `chan N version: snarf set ...` or `chan N hangup: snarf set ...`.
-- **folders/** lists the shares sorted by name. Each is that host folder's tree:
+- **What is shared changes under the sessions.** `Config.shares` is one `Shares` that the window's
+  menu changes ([[sub-macrunner-app]]) and every session asks: `add`, `stop`, `set_read_only`, at
+  most 126 at a time, no name twice.
+  - Once `stop` has returned, every request that names a fid in that folder answers ESTALE, a read or
+    a write of a file that was open too. A clunk is answered as ever, and lets go of the fid's locks.
+  - `set_read_only` to what it is already changes nothing. Otherwise it is a stop, and the same
+    folder shared again under the same name: a fid from before stays ESTALE.
+  - The modification time of `folders/` is that of the last change.
+- **folders/** lists what is shared at that moment, sorted by name. Each is that host folder's tree:
   - Walks, opens, creates and every name operation resolve beneath the share's root, one name
     per openat, with O_NOFOLLOW_ANY. No host link is followed, and no `..` or `/` is ever sent
     to the host.
@@ -146,6 +155,11 @@ the line's rules (`macline::Line`, behind the `wire` lock) and hands DATA to its
 - A rename in the session rewrites the paths of the session's fids below the old name.
 - An open fid's getattr goes through its descriptor, so a rename since does not lose it.
 
+`shares.rs` has the list. A share is known by its place in it, a list only grows, and one that is
+stopped keeps its place: so a fid can never come to name a folder shared later. `Session::fid` is the
+gate. Every request but the clunk gets its fid there, and a fid in a folder that does not stand any
+more is ESTALE before anything else is asked of it.
+
 `folder.rs` does every host call.
 - `Root::dir` opens each path element in turn from the share's root, with
   `O_DIRECTORY | O_NOFOLLOW_ANY`. macOS refuses O_NOFOLLOW_ANY beside O_NOFOLLOW (EINVAL). The
@@ -187,8 +201,9 @@ Qids:
 ## Data structures
 
 - `Shared` holds:
-  - the shares sorted by name, each root opened at the first walk that finds the folder and then
-    kept;
+  - the `Shares`, in the order they were shared. Each is the share and what is held of it: nothing
+    yet, its root (opened at the first walk that finds the folder, then kept), or the word that it
+    is stopped;
   - the pasteboard, the record, the lock table, the remap table and the devices table;
   - the start time, which is the synthetic nodes' times.
 - `Fid { node, uid, open }`. `Open` is `No`, `Dir { fd, list }`, `SnarfRead { snap }`,
@@ -201,9 +216,12 @@ Qids:
 - One thread reads the connection, and one thread per channel runs its session.
 - The `out` lock is always taken before the `wire` lock, and the reader never holds `wire` while
   it writes.
-- The lock table, the remap table, the devices table and each share's root slot have their own
-  mutexes. Each is held
-  for a lookup and never across a host call.
+- The list of shares has a reader-writer lock, and what is held of each share a mutex, taken inside
+  it or alone. The main thread changes the list.
+- The lock table, the remap table and the devices table have their own mutexes.
+- Each of these is held for a lookup and never across a host call. A share's folder is opened with no
+  lock held, so one on a volume that does not answer holds up the session that asked for it, and
+  neither the menu nor another session. Of two sessions that open it at once the first one's is kept.
 - A session answers its requests in order, so a Tflush always comes after the request it names
   has been answered.
 
@@ -230,7 +248,7 @@ No ARCHITECTURE 28 invariant applies: this code runs on the Mac. Its rules are M
 
 ## Prosecution
 
-Host tests (`cargo test interop` in macrunner/app), 42 of them (2026-12-01):
+Host tests (`cargo test interop` in macrunner/app), @@ of them (@@):
 - the line's cut rule, over a socket pair with a short wait: a first frame cut short ends the
   connection with its count, and so does a cut frame the HELLO completes as its last 19 bytes;
   a quiet line before the HELLO does not, nor a whole old frame followed by the HELLO, nor a
@@ -254,6 +272,11 @@ Host tests (`cargo test interop` in macrunner/app), 42 of them (2026-12-01):
   - a folder read and written, with ENOTEMPTY in Linux's numbering and EISDIR;
   - a rename, and the fids that follow it;
   - a read-only share's EROFS;
+  - a folder added, stopped and made read-only under a session that has the listing, a file and a
+    directory of it open: the listing follows; the read, the write, the getattr and the mkdir after
+    a stop are ESTALE and the Mac's folder is untouched; another folder's open file reads on; a fid
+    from before the change stays ESTALE when the folder is shared again;
+  - the 127th folder and a name twice refused, and room and name given back by a stop;
   - a link served and not walked;
   - a walk from a directory the Mac replaced with a link: ELOOP, and the record of where each
     walk began;
@@ -294,13 +317,15 @@ refuses first. None of it is audited (round R5).
 - [[sub-libthyla-rs]]: `ninep`, the codec the server speaks. The creating and naming half of
   9P2000.L landed in it for this server.
 - [[sub-macrunner-app]]: the window. `main.rs` parses the line's arguments and starts the line.
-- The settings that choose the shares (the app's preferences) are not built. Until they are,
-  the shares are the `--share` arguments.
+- The shares are the window's to choose: its Folders menu, what it keeps for the next run, and
+  `--share` ([[sub-macrunner-app]]).
 
 ## Caveats
 
 - Guest and host locks do not meet. The table arbitrates the guest's owners, and it does not see
   a host process locking the same file through fcntl.
+- A stop does not wait for a request that has passed the gate. One that is with the Mac at that moment
+  is carried out.
 - A link the guest creates is stored as written. The app never follows one, but a program on the
   Mac that follows it reaches wherever it points.
 - After a rename, other sessions' fids keep the old path, as they do after a rename on the Mac.

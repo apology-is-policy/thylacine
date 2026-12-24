@@ -14,9 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ninep::*;
 
-use super::folder::{self, name_ok, Rel, Root, Target};
+use super::folder::{self, name_ok, Rel, Target};
 use super::locks::{FileId, Locks, Owner};
 use super::log::{latin1, repr, Log};
+use super::shares::{OpenRoot, Shares};
 use super::snarf::Pasteboard;
 use super::Share;
 
@@ -41,7 +42,7 @@ const SYNTH: u64 = 1 << 63;
 const Q_ROOT: u64 = SYNTH | 1;
 const Q_SNARF: u64 = SYNTH | 2;
 const Q_FOLDERS: u64 = SYNTH | 3;
-// A share whose folder cannot be opened is still listed, under this qid path plus its index.
+// A share whose folder cannot be opened is still listed, under this qid path plus its place.
 const Q_ABSENT_SHARE: u64 = SYNTH | 0x100;
 // A host file's qid path: its device's index + 1 among the devices seen, in bits 56..62, over the
 // inode, when the inode fits and a slot is free; otherwise a number from the remap table, whose top
@@ -49,11 +50,10 @@ const Q_ABSENT_SHARE: u64 = SYNTH | 0x100;
 // guest knows a file by its qid.
 const REMAP: u64 = 0x7F << 56;
 const DEV_SLOTS: usize = 126;
-pub const MAX_SHARES: usize = 126;
 
 /// What every session of the line shares.
 pub struct Shared {
-    shares: Vec<ShareRoot>,
+    shares: Arc<Shares>,
     pasteboard: Arc<dyn Pasteboard>,
     pub log: Arc<Log>,
     locks: Locks,
@@ -63,41 +63,12 @@ pub struct Shared {
     started: (u64, u64),
 }
 
-/// A share's folder, opened, and the device it is on.
-type OpenRoot = Arc<(Root, u64)>;
-
-struct ShareRoot {
-    share: Share,
-    // Opened at the first walk into the share that finds the folder, then kept.
-    root: Mutex<Option<OpenRoot>>,
-}
-
 impl Shared {
-    pub fn new(
-        shares: Vec<Share>,
-        pasteboard: Arc<dyn Pasteboard>,
-        log: Arc<Log>,
-    ) -> Result<Shared, String> {
-        if shares.len() > MAX_SHARES {
-            return Err(format!("at most {MAX_SHARES} folders can be shared"));
-        }
-        for (i, s) in shares.iter().enumerate() {
-            if shares[..i].iter().any(|t| t.name == s.name) {
-                return Err(format!("two shares are named '{}'", s.name));
-            }
-        }
+    pub fn new(shares: Arc<Shares>, pasteboard: Arc<dyn Pasteboard>, log: Arc<Log>) -> Shared {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let mut shares: Vec<ShareRoot> = shares
-            .into_iter()
-            .map(|share| ShareRoot {
-                share,
-                root: Mutex::new(None),
-            })
-            .collect();
-        shares.sort_by(|a, b| a.share.name.cmp(&b.share.name));
-        Ok(Shared {
+        Shared {
             shares,
             pasteboard,
             log,
@@ -106,21 +77,11 @@ impl Shared {
             remap: Mutex::new(HashMap::new()),
             devs: Mutex::new(Vec::new()),
             started: (now.as_secs(), now.subsec_nanos() as u64),
-        })
+        }
     }
 
-    /// The share's root, opened now if it was not; the folder's errno if it cannot be.
     fn root(&self, share: usize) -> Result<OpenRoot, u32> {
-        let s = &self.shares[share];
-        let mut held = s.root.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = held.as_ref() {
-            return Ok(r.clone());
-        }
-        let root = Root::open(&s.share.path, s.share.read_only)?;
-        let dev = root.lstat(&[])?.st_dev as u32 as u64;
-        let r = Arc::new((root, dev));
-        *held = Some(r.clone());
-        Ok(r)
+        self.shares.root(share)
     }
 
     fn qpath(&self, dev: u64, ino: u64) -> u64 {
@@ -267,11 +228,18 @@ impl Session {
         out.extend_from_slice(&self.reply[..n]);
     }
 
+    // A fid in a folder that is not shared any more names nothing, whatever it has open: each request
+    // but the clunk begins here.
     fn fid(&self, fid: u32) -> Result<&Fid, u32> {
-        self.fids.get(&fid).ok_or(E_BADF)
+        let f = self.fids.get(&fid).ok_or(E_BADF)?;
+        if let Node::Host { share, .. } = &f.node {
+            self.shared.shares.stands(*share)?;
+        }
+        Ok(f)
     }
 
     fn fid_mut(&mut self, fid: u32) -> Result<&mut Fid, u32> {
+        self.fid(fid)?;
         self.fids.get_mut(&fid).ok_or(E_BADF)
     }
 
@@ -427,12 +395,7 @@ impl Session {
             },
             Node::Snarf => Err(E_NOTDIR),
             Node::Folders => {
-                let i = self
-                    .shared
-                    .shares
-                    .iter()
-                    .position(|s| s.share.name.as_bytes() == name)
-                    .ok_or(E_NOENT)?;
+                let i = self.shared.shares.find(name).ok_or(E_NOENT)?;
                 let r = self.shared.root(i)?;
                 let q = self.host_qid(&r.0.lstat(&[])?);
                 Ok((
@@ -464,12 +427,15 @@ impl Session {
 
     fn synth_attr(&self, node: &Node, uid: u32) -> Attr {
         let (qid, mode) = match node {
-            // The tree's shape is fixed: nothing is created in / or folders/.
+            // Nothing is created in / or folders/ from here: what is shared is the person's to say.
             Node::Root => (synth_qid(Q_ROOT, true), S_IFDIR | 0o500),
             Node::Folders => (synth_qid(Q_FOLDERS, true), S_IFDIR | 0o500),
             _ => (synth_qid(Q_SNARF, false), S_IFREG | 0o600),
         };
-        let t = self.shared.started;
+        let t = match node {
+            Node::Folders => self.shared.shares.changed(),
+            _ => self.shared.started,
+        };
         Attr {
             valid: P9_GETATTR_BASIC | P9_GETATTR_BTIME,
             qid,
@@ -573,7 +539,7 @@ impl Session {
             Node::Snarf => String::from("snarf"),
             Node::Folders => String::from("folders"),
             Node::Host { share, rel } => {
-                let mut s = format!("folders/{}", self.shared.shares[*share].share.name);
+                let mut s = format!("folders/{}", self.shared.shares.name(*share));
                 for c in rel {
                     s.push('/');
                     s.push_str(&latin1(c));
@@ -674,7 +640,7 @@ impl Session {
         let chan = self.chan;
         let pasteboard = self.shared.pasteboard.clone();
         let mut logged = None;
-        let f = self.fids.get_mut(&a.fid).ok_or(E_BADF)?;
+        let f = self.fid_mut(a.fid)?;
         let data: Vec<u8> = match &mut f.open {
             Open::No | Open::SnarfWrite { .. } => return Err(E_BADF),
             Open::Dir { .. } => return Err(E_ISDIR),
@@ -710,7 +676,7 @@ impl Session {
     }
 
     fn write(&mut self, tag: u16, a: TwriteArgs<'_>) -> Result<usize, u32> {
-        let f = self.fids.get_mut(&a.fid).ok_or(E_BADF)?;
+        let f = self.fid_mut(a.fid)?;
         let n = match &mut f.open {
             Open::SnarfWrite { buf } => {
                 if buf.len() + a.data.len() > SNARF_MAX {
@@ -893,13 +859,15 @@ impl Session {
                     qid: synth_qid(Q_SNARF, false),
                 },
             ],
-            Node::Folders => (0..self.shared.shares.len())
-                .map(|i| Dirent {
-                    name: self.shared.shares[i].share.name.as_bytes().to_vec(),
+            Node::Folders => {
+                let shares = self.shared.shares.placed().into_iter();
+                let dirent = |(i, s): (usize, Share)| Dirent {
+                    name: s.name.into_bytes(),
                     dtype: DT_DIR,
                     qid: self.share_qid(i),
-                })
-                .collect(),
+                };
+                shares.map(dirent).collect()
+            }
             Node::Host { .. } => {
                 let fd = fd.ok_or(E_BADF)?.as_raw_fd();
                 let dev = folder::fstat(fd)?.st_dev as u32 as u64;

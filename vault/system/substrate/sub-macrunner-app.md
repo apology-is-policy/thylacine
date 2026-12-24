@@ -7,6 +7,7 @@ code:
   - macrunner/app/src/main.rs
   - macrunner/app/src/view.rs
   - macrunner/app/src/display.rs
+  - macrunner/app/src/folders.rs
   - macrunner/app/src/surfaces.rs
   - macrunner/app/src/keymap.rs
   - macrunner/app/test/headless.sh
@@ -195,6 +196,20 @@ between. It starts its own QEMU, hidden in the app's bundle
   when a menu opens, and when the app quits. A modifier whose release the app
   never saw is let go of at the next event of any kind (a key, a click, a
   move, a scroll) whose flags show it up.
+- **The Folders menu**, there when the line to the Mac is served
+  ([[sub-mac-app-line]]), changes what the guest finds in `/mnt/mac/folders`
+  while it runs. Share a Folder asks for one in a sheet; the guest may read
+  and change it. Each shared folder is a submenu, with its path as the tip:
+  Read Only, and Stop Sharing. A folder has its own name there, or the first
+  free one of `name-2`, `name-3` and on; a `/`, `=`, line end or NUL in it
+  becomes `-`. The same path is not shared twice.
+- **What a person shares is kept** when the system is their own
+  ([[sub-mac-app-machine]]): the file `folders` beside it, a line for each as
+  `--share` takes it, written anew at every change (another file, synced and
+  renamed). A line that is wrong costs that folder and is said; the others are
+  shared. A path that cannot be a line of text is shared for this run, and the
+  person is told that it will not be remembered. A folder from `--share` is
+  this run's alone and is not written there.
 - **The click that activates the window is not sent** to the guest (AppKit's
   `acceptsFirstMouse:` default).
 - **A test's arguments** (`view::Options`): `--stats`, `--no-activate`,
@@ -626,6 +641,9 @@ while the guest's pointer is still there. The view keeps whether the pointer
 is captured, whether the Mac's is held, when it last changed hands, whether
 the next move is the jump's, and the part of a guest pixel of its motion
 not sent yet.
+`folders::Folders` is what the line shares (`interop::Shares`), the file it is
+kept in, if there is one, and the names that came from `--share`; the menu is
+made anew from it at every change.
 `display::UiInfo` is a size as the
 guest is told it (millimetres and pixels); the view keeps the last one told,
 how many were, and the timer that waits for the size to stand.
@@ -758,14 +776,18 @@ every step of a drag is a mode the guest sets at every step.
   app knows nothing of the guest.
 - The line to the Mac ([[sub-mac-app-line]]): `--mac-line <socket>` serves it
   beside the window, on its own thread, or alone without `--attach`; `--share`,
-  `--line-log`, `--snarf-memory` and `--line-once` are its arguments.
+  `--line-log`, `--snarf-memory` and `--line-once` are its arguments. The
+  Folders menu changes what it shares, on the main thread.
 
 ## Caveats
 
 - **Not there yet:** a program in the guest asking for the pointer
   (`docs/MAC-RUNNER.md` 4.2 has it as the end state; it needs the interop
   service and a word of the compositor's protocol), a window that says it is
-  connecting, a guest in the bundle.
+  connecting.
+- **Nobody has clicked the Folders menu.** Tests cover the list, what a
+  session answers after a change of it, and the file; the menu, the sheet that
+  asks for a folder and the one that says what went wrong are untried.
 - **Where it departs from the design's text.** `docs/MAC-RUNNER.md` 4.2 has the
   mapped scanout uploaded into an IOSurface-backed texture; the app uses an
   ordinary texture and `replaceRegion`. 4.5 names the `qemu-display` crate; the app makes its few

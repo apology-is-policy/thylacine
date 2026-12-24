@@ -31,7 +31,7 @@ const CUT_WAIT: Duration = Duration::from_secs(5);
 
 /// Serve the line until the process ends (or, with `once`, until the first connection ends).
 pub fn serve(cfg: Config, pasteboard: Arc<dyn Pasteboard>, log: Arc<Log>) -> Result<(), String> {
-    let shared = Arc::new(Shared::new(cfg.shares, pasteboard, log.clone())?);
+    let shared = Arc::new(Shared::new(cfg.shares, pasteboard, log.clone()));
     log.line(&format!(
         "start pid={} socket={}",
         std::process::id(),
@@ -267,13 +267,14 @@ fn session(
 mod tests {
     use super::*;
     use crate::interop::snarf::MemoryPasteboard;
+    use crate::interop::Shares;
     use std::sync::mpsc::RecvTimeoutError;
 
     /// The app's end of a connection over one half of a socket pair; the other half is QEMU's.
     fn app_end(cut_wait: Duration) -> (UnixStream, mpsc::Receiver<Result<(), String>>) {
         let pb = Arc::new(MemoryPasteboard::new(""));
         let log = Arc::new(Log::open(None).unwrap());
-        let shared = Arc::new(Shared::new(Vec::new(), pb, log).unwrap());
+        let shared = Arc::new(Shared::new(Arc::new(Shares::new(Vec::new()).unwrap()), pb, log));
         let (qemu, app) = UnixStream::pair().unwrap();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {

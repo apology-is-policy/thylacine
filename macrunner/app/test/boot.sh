@@ -27,9 +27,15 @@
 #             and asks about that. The question that went has not been answered with Quit;
 #   off       a guest that powers off closes the app;
 #   line      no machine and no window, the line to the Mac alone: SIGTERM ends it as any program.
-# A window opens for each but the last and does not take focus. One guest at a time, but for `twice`.
-# `boot`, the two of `gl`, `restart` and `full` wait for a guest to have booted, which takes one that runs its tests at each
-# boot a minute or two, and `lost` for one that writes.
+# And with a guest in the bundle (bundle.sh --guest), on a person's own system in a directory of the test's:
+#   first     the first run makes the system and boots it; a second app is told that it is running; the
+#             next run boots the same one;
+#   cut       the app is killed while it makes the system: none is there, and the next run makes it;
+#   noroom    a disk it does not fit on: the app says so and ends with 1, and leaves nothing of it. SIGTERM
+#             ends the one that says it to a person, in an alert.
+# A window opens for each but `line` and does not take focus. One guest at a time, but for `twice`.
+# `boot`, the two of `gl`, `restart`, `full`, `first` and `cut` wait for a guest to have booted, which takes one that runs its tests
+# at each boot a minute or two, and `lost` for one that writes.
 #
 #   macrunner/app/test/boot.sh <build directory> [<leg>...]    exit 0 pass, 1 fail
 #   THYLACINE_MAC_BUNDLE=<Thylacine.app>   (default: build/macrunner/Thylacine.app)
@@ -42,6 +48,10 @@ app=$bundle/Contents/MacOS/Thylacine
 helper=$bundle/Contents/XPCServices/thylacine-vmm.xpc/Contents/MacOS/thylacine-vmm
 build=${1:?usage: boot.sh <build directory> [<leg>...]}; shift
 legs=${*:-boot gl gl-memory restart stopped orphan twice refused full lost off line}
+packed=$bundle/Contents/Resources/guest/data
+if [ $# = 0 ]; then
+    if [ -f "$packed" ]; then legs="$legs first cut noroom"; else echo "NOT RUN: first cut noroom: the bundle has no guest"; fi
+fi
 BOOT=${THYLACINE_BOOT_WAIT:-240}    # seconds a guest may take to say that it has booted
 LONG=$((2 * BOOT + 60))             # what no run of the app takes: its own end if this test is gone
 SOON=5  # seconds the app may take to say that its machine is gone, which it hears at once: one that kept
@@ -70,7 +80,7 @@ failed=
 bad() { echo "FAIL: $leg: $*"; failed=1; legbad=1; }
 
 fresh() { # a guest of its own for the leg
-    d=$work/$leg; mkdir -p "$d/guest/kernel" "$d/guest/fixtures" "$d/tmp"
+    d=$work/$leg; whose=(--boot "$d/guest"); mkdir -p "$d/guest/kernel" "$d/guest/fixtures" "$d/tmp"
     cp -c "$build/kernel/thylacine.bin" "$d/guest/kernel/" && cp -c "$build/ramfs.cpio" "$build/disk.img" "$d/guest/" &&
         cp -c "$build/fixtures/pool.img" "$d/guest/fixtures/" || { bad "no guest in $build"; return 1; }
 }
@@ -78,7 +88,7 @@ fresh() { # a guest of its own for the leg
 hears_sigint='import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])'
 start() { # <name> <arguments>...: the app in the background, its words in <name>.err; sets pid
     local name=$1; shift
-    TMPDIR=$d/tmp python3 -I -c "$hears_sigint" "$app" --boot "$d/guest" --silent --no-activate --logs "$d/$name" --snarf-memory probe \
+    TMPDIR=$d/tmp python3 -I -c "$hears_sigint" "$app" "${whose[@]}" --silent --no-activate --logs "$d/$name" --snarf-memory probe \
         --line-log "$d/$name.line" "$@" 2> "$d/$name.err" &
     pid=$!; started="$started $pid"
 }
@@ -283,6 +293,55 @@ leg_refused() {
     gone && bad "the app did not wait until it was read"
     quit INT; ends_with $SOON 0; nothing_left
     chmod 600 "$d/guest/fixtures/pool.img"
+}
+own_system() { # the leg is about a person's own system, in <directory>
+    [ -f "$packed" ] || { bad "the bundle has no guest (bundle.sh --guest)"; return 1; }
+    whose=(--home "$1"); system=$1/system
+}
+leg_first() {
+    own_system "$d/a person's home" || return
+    start a --exit-after $LONG --dump "$d/a.ppm"
+    boots a "no first boot" || return
+    local first=$pid pool
+    [ ! -e "$system.new" ] || bad "system.new is left"
+    [ "$(stat -f %Lp "$system" "$system/fixtures/pool.img" | tr '\n' ' ')" = "700 600 " ] || bad "the system is open to others"
+    pool=$(stat -f %i "$system/fixtures/pool.img")
+    start b --exit-after 30
+    ends_with 15 1; says b 'running already'
+    kill -0 "$first" 2>/dev/null || bad "the first app is gone"
+    pid=$first; sleep 3; quit; ends_with 15 0; shown a; clean_console a; nothing_left
+    start c --exit-after $LONG --dump "$d/c.ppm"
+    boots c "no second boot" || return
+    sleep 3; quit; ends_with 15 0; shown c; clean_console c; nothing_left
+    [ "$(stat -f %i "$system/fixtures/pool.img")" = "$pool" ] || bad "the second run made another system"
+}
+leg_cut() {
+    own_system "$d/home" || return
+    start a --exit-after $LONG
+    # The pool is the last of its files and the largest.
+    local end=$((SECONDS + 30))
+    until [ -e "$system.new/fixtures/pool.img" ] || [ $SECONDS -ge $end ]; do :; done
+    kill -9 "$pid"; wait "$pid" 2>/dev/null; over
+    [ -e "$system.new" ] && [ ! -e "$system" ] || bad "it was not caught at work: $(ls "$d/home" | tr '\n' ' ')"
+    start b --exit-after $LONG --dump "$d/b.ppm"
+    boots b "no boot after it" || return
+    sleep 3; quit; ends_with 15 0; shown b; clean_console b
+    [ ! -e "$system.new" ] || bad "system.new is left"
+}
+leg_noroom() {
+    mkdir "$d/small"
+    hdiutil create -quiet -size 100m -fs APFS -volname thylacine-noroom "$d/small.dmg" &&
+        hdiutil attach -quiet -nobrowse -mountpoint "$d/small" "$d/small.dmg" || { bad "no small volume"; return; }
+    volume=$d/small
+    own_system "$d/small/home" || return
+    start a --exit-after 30
+    ends_with 30 1; says a 'not enough room.* [0-9]+ MB'; nothing_left
+    [ "$(ls "$d/small/home")" = lock ] || bad "left on the volume: $(ls "$d/small/home" | tr '\n' ' ')"
+    start b
+    until_true 30 grep -aq 'not enough room' "$d/b.err" || bad "a person's app does not say it"
+    sleep 1 # the alert comes up in this time
+    gone && bad "the app did not wait until it was read"
+    quit; ends_with $SOON 0; nothing_left
 }
 full_disk() { # the guest's pool on a volume of its own, with no room left. The ballast is what to remove
     # A clone, as an image is on a Mac with a backup going on: what the guest writes needs room of its own.

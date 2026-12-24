@@ -1,6 +1,7 @@
 // The session against a real host folder, request by request, as the kernel's client sends them
 // (kernel/9p_wire.c's layouts).
 use super::*;
+use crate::interop::shares::MAX_SHARES;
 use crate::interop::snarf::MemoryPasteboard;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -87,6 +88,7 @@ struct Client {
     s: Session,
     tag: u16,
     pb: Arc<MemoryPasteboard>,
+    shares: Arc<Shares>,
     log: PathBuf,
 }
 
@@ -95,11 +97,13 @@ impl Client {
         let pb = Arc::new(MemoryPasteboard::new(snarf));
         let log_path = log_dir.0.join("line.log");
         let log = Arc::new(Log::open(Some(&log_path)).unwrap());
-        let shared = Arc::new(Shared::new(shares, pb.clone(), log).unwrap());
+        let shares = Arc::new(Shares::new(shares).unwrap());
+        let shared = Arc::new(Shared::new(shares.clone(), pb.clone(), log));
         let mut c = Client {
             s: Session::new(7, shared),
             tag: 0,
             pb,
+            shares,
             log: log_path,
         };
         c.call(P9_TVERSION, B::default().u32(65536).s(b"9P2000.L"))
@@ -853,4 +857,75 @@ fn a_lock_is_arbitrated_between_owners_and_a_clunk_lets_it_go() {
             .ok(P9_RLOCK),
         [P9_LOCK_SUCCESS]
     );
+}
+
+#[test]
+fn what_is_shared_changes_under_a_session_that_is_open() {
+    let logs = Dir::new("now-log");
+    let (a, b) = (Dir::new("now-a"), Dir::new("now-b"));
+    fs::write(a.0.join("f"), b"of a").unwrap();
+    fs::write(b.0.join("f"), b"of b").unwrap();
+    let mut c = Client::new(vec![share("a", &a, false)], "", &logs);
+    c.walk(2, "folders").ok(P9_RWALK);
+    c.open(2, 0).ok(P9_RLOPEN);
+    assert_eq!(c.names(2, 8192), ["a"]);
+    // One more, for the session that is there and the listing it has open.
+    c.shares.add(share("b", &b, false)).unwrap();
+    assert_eq!(c.names(2, 8192), ["a", "b"]);
+    c.walk(3, "folders/b/f").ok(P9_RWALK);
+    c.open(3, 2).ok(P9_RLOPEN);
+    assert_eq!(c.read(3, 0, 100), b"of b");
+    c.walk(4, "folders/b").ok(P9_RWALK);
+    c.walk(5, "folders/a/f").ok(P9_RWALK);
+    c.open(5, 0).ok(P9_RLOPEN);
+
+    // Stopped: no name in it and no file that was open is reached, to read, to write or to make.
+    assert!(c.shares.stop("b") && !c.shares.stop("b"));
+    assert_eq!(c.names(2, 8192), ["a"]);
+    // A walk that stops on its way says how many names it found.
+    assert_eq!(c.walk(6, "folders/b").ok(P9_RWALK)[..2], [1, 0]);
+    let read = B::default().u32(3).u64(0).u32(10);
+    assert_eq!(c.call(P9_TREAD, read).errno(), Some(E_STALE));
+    let write = B::default().u32(3).u64(0).u32(1).bytes(b"X");
+    assert_eq!(c.call(P9_TWRITE, write).errno(), Some(E_STALE));
+    let attr = B::default().u32(3).u64(P9_GETATTR_BASIC);
+    assert_eq!(c.call(P9_TGETATTR, attr).errno(), Some(E_STALE));
+    let mkdir = B::default().u32(4).s(b"d").u32(0o755).u32(0);
+    assert_eq!(c.call(P9_TMKDIR, mkdir).errno(), Some(E_STALE));
+    assert_eq!(fs::read(b.0.join("f")).unwrap(), b"of b");
+    assert!(!b.0.join("d").exists());
+    // The other one is as it was, and the fids of the first are given back as ever.
+    assert_eq!(c.read(5, 0, 100), b"of a");
+    c.clunk(3);
+    c.clunk(4);
+
+    // Shared again it is another folder: a fid from before does not come back to life.
+    c.walk(4, "folders/a").ok(P9_RWALK);
+    assert!(c.shares.set_read_only("a", true));
+    assert_eq!(c.names(2, 8192), ["a"]);
+    let mkdir = B::default().u32(4).s(b"d").u32(0o755).u32(0);
+    assert_eq!(c.call(P9_TMKDIR, mkdir).errno(), Some(E_STALE));
+    c.walk(7, "folders/a").ok(P9_RWALK);
+    let mkdir = B::default().u32(7).s(b"d").u32(0o755).u32(0);
+    assert_eq!(c.call(P9_TMKDIR, mkdir).errno(), Some(E_ROFS));
+    // Asked for what it is already, it stays the same one.
+    assert!(c.shares.set_read_only("a", true));
+    c.walk(8, "folders/a/f").ok(P9_RWALK);
+    let read_only: Vec<bool> = c.shares.list().iter().map(|s| s.read_only).collect();
+    assert_eq!(read_only, [true]);
+}
+
+#[test]
+fn a_share_too_many_and_a_name_twice_are_refused() {
+    let d = Dir::new("many");
+    let all = Shares::new(vec![share("s", &d, false)]).unwrap();
+    let twice = all.add(share("s", &d, true)).unwrap_err();
+    assert!(twice.contains("named 's'"), "{twice}");
+    for i in 1..MAX_SHARES {
+        all.add(share(&format!("s{i}"), &d, false)).unwrap();
+    }
+    assert!(all.add(share("more", &d, false)).is_err());
+    // One that is stopped makes room, and gives its name back.
+    assert!(all.stop("s"));
+    all.add(share("s", &d, false)).unwrap();
 }

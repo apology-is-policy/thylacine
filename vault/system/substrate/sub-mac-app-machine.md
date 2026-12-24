@@ -8,12 +8,15 @@ code:
   - macrunner/app/src/helper.rs
   - macrunner/app/src/record.rs
   - macrunner/app/src/private.rs
+  - macrunner/app/src/install.rs
   - macrunner/app/Info.plist
   - macrunner/app/test/machine.py
   - macrunner/app/test/boot.sh
   - macrunner/app/test/service.sh
   - macrunner/app/test/service.c
   - macrunner/bundle.sh
+  - macrunner/pack-guest.py
+  - macrunner/dmg.sh
   - macrunner/check-macho.py
   - macrunner/helper/build.sh
   - macrunner/helper/sources
@@ -58,12 +61,12 @@ updated: 2026-12-23
 ---
 ## Purpose
 
-What runs behind the window of [[sub-macrunner-app]] when the app is started with `--boot`: a QEMU
+What runs behind the window of [[sub-macrunner-app]] when the app starts the machine itself: a QEMU
 of our own, as an XPC service in the app's bundle (`docs/MAC-RUNNER.md` 4.1, 4.6, votes M1, M3 and
 M8). QEMU is under GPLv2 and the app under GPLv3, so QEMU is a program by itself and nothing is
 linked across; it calls `exit` and `abort` freely, so it is also a process whose end the window
 outlives. This note has the program and its build, the message that starts a machine, the machine's
-command line, and what is done when either side goes away.
+command line, where the person's own system comes from, and what is done when either side goes away.
 
 ## Contract
 
@@ -102,6 +105,16 @@ command line, and what is done when either side goes away.
   images come from `Guest::of_build`, the build directory's by their real paths. With `gl` the graphics
   device is `virtio-gpu-gl-pci` and the display has `gl=es`, and nothing else differs; the guest is told
   the same device. `test/machine.py` holds that machine to `run-vm.sh`'s too (`THYLACINE_GPU_DEV`).
+- **`install::own(dir)`** is a person's own system: `Home`, the directory (Application Support's, or
+  `--home`'s) with its lock, and a `Template` when there is no system in it yet. `Home::install`
+  makes `system/` from the template: the kernel, the ramfs, the disk and the pool where
+  `Guest::in_dir` looks for them. It is there whole or not at all. A second app is told that
+  Thylacine is running already. `Home::folders` is where the window keeps what the person shares
+  ([[sub-macrunner-app]]).
+- **The packed guest** (`Contents/Resources/guest`, `pack-guest.py`): `manifest`, text, is
+  `thylacine guest 1`, then for each of the four files `file <name> <size> <runs>` and as many lines
+  `run <offset> <length>`, in order and apart, then `end <bytes>`; `data` is the runs' bytes one
+  after another. What is in no run is zero. The app takes a manifest whole or not at all.
 - **`record::Record::keep`** reads a descriptor to its end on a thread of its own and keeps what
   came: in a file of mode 0600 under 4 MiB with one older one beside it (`<name>.old`), and its last
   8 KiB in memory. Until `came_up` is called, once the machine's display is there, there is memory
@@ -134,7 +147,10 @@ command line, and what is done when either side goes away.
   (`git-tree.py`). It leaves the service, the same QEMU as a plain program
   `helper/qemu-system-aarch64` (for `THYLACINE_QEMU=`), and their debugging symbols. It refuses a
   build directory it did not make. A step is built again when its pin, its options, a patch, the
-  toolchain or the script changed, and all after it. **`macrunner/bundle.sh`** adds the app.
+  toolchain or the script changed, and all after it. **`macrunner/bundle.sh`** adds the app, and with
+  `--guest` a packed guest; it refuses one whose pool and ramfs are of two bakes, and one that has
+  the public passwords of `DEV_ACCOUNTS`. **`macrunner/dmg.sh`** makes the disk image, refuses a guest
+  that names the builder's home besides, and checks the image as it is mounted.
 - **`check-macho.py`** refuses a bundle with a file that is not for arm64 alone, that needs a newer
   macOS than promised, that loads what is neither the system's nor its own, that a program does not
   find or that no program loads (a library a program opens by an `@rpath` name counts as loaded, and has
@@ -210,6 +226,15 @@ glib is a dylib in the service's own `Contents/Frameworks` (LGPL: whoever has th
 in its place); the rest is in the program. The prefix compiled in is `/var/empty/thylacine-vmm`:
 glib and QEMU look there for modules and configuration, and only root can put anything in it.
 
+**The first run** writes some 440 MB on a thread of its own while a small window has a bar.
+`system.new` is the name until all of it is on the disk (`F_FULLFSYNC` for each file and directory)
+and the rename to `system` is what makes it a system. A `system.new` that is found is a run that was
+cut short; it is removed and made again. A bundle has the guest packed because its signature covers
+every byte a file appears to have, holes too.
+
+**An app with a newer guest** goes on with the system that is there. The ramfs has the key its pool
+was made with (`/bin/system.key`), so no part of one bake goes with another's.
+
 **A restart** is another process: launchd starts one at the next message, once the last has ended. The
 two images are locked by QEMU while it runs, so a second machine on them is refused by QEMU, whoever
 starts it.
@@ -217,7 +242,7 @@ starts it.
 ## Data structures
 
 `Machine` (the images, the CPUs, the memory, sound or not, the line's path, extra boot words);
-`main::Boot`, the machine with its log directory and the line's directory, kept for a restart;
+`main::Boot`, the machine with its log directory, the line's directory and the person's `Home`, kept for a restart;
 `main::Running`, the machine that is there now: its number, the `Helper`, the record of QEMU's words.
 
 ## Concurrency
@@ -226,6 +251,9 @@ starts it.
   main thread looks at whether that number is the one that is running: a machine that never came up,
   or was ended by the app, has nothing more to tell. So every change of what is running is the main
   thread's.
+- Nothing that waits for a person runs in a block of the main queue: the queue brings no other block
+  meanwhile, and a signal comes as one. So the end of a first run goes through the run loop
+  (`performBlock`), and may show an alert.
 - The start waits on the main thread for the service's reply, up to 20 s (launchd may hold a program
   back for ten that ran for a moment only), and then for QEMU's display, under the attach's own
   deadline (10 s). SIGTERM and Quit wait for as long.
@@ -246,6 +274,9 @@ guest's console cannot fill the Mac's disk; nothing on the serial port has the t
 - A service that cannot be reached, a message it refuses, a QEMU that ends before its display answers:
   the start fails with that and with QEMU's last line. A person gets an alert and the app ends with
   1; a run under a test (`--exit-after`) only says it.
+- No guest in the bundle, a system in use by another app, a disk too full for the first run, a list of
+  shared folders that cannot be read: the same alert, with that reason, and no machine. What was
+  written of the system is removed.
 - A machine that stops under a test ends the app with 3.
 - The service killed: no word from the monitor, and the sheet says so.
 - A log that cannot be written is said once, the console is read on, and the next words are tried again.
@@ -278,7 +309,8 @@ end for as long as the app's own limits, 6 to 10 s); a path where the images are
 from a connection that is not the app's, and an app that goes before QEMU is up; anything in the
 bundle that is read from outside it; an entitlement on anything but the service; a guest that can make
 QEMU exit, or make the logs grow; anything that answers `wait`, or lets go of it, while a machine runs; a patch that no longer applies as it stands (`patch -F0` refuses a
-shifted guess); a device whose order in `argv()` changed (the guest's interrupt lines follow it).
+shifted guess); a device whose order in `argv()` changed (the guest's interrupt lines follow it); a first run that ends
+at any point and leaves a `system` that is not whole, or two apps on one.
 
 ## Seams
 
@@ -302,7 +334,13 @@ shifted guess); a device whose order in `argv()` changed (the guest's interrupt 
   has been tried.
 - **A server on the Mac that listens on every interface is within the guest's reach**, at the Mac's own
   address on its network. The connection is made by the helper, a program of the Mac's own user.
-- **There is no guest in the bundle**: `--boot` names a build directory, whose images are written to.
+- **No image can be given to people yet.** Without `DEV_ACCOUNTS` nobody can log in until the first boot
+  asks for an account (`docs/INSTALLER.md` 8), and the guest's programs have the builder's paths in
+  them.
+- **The pool's key is in the bundle**, the same in every copy: what is outside the homes is as
+  protected as the Mac's own disk. A home has a key of its own under its user's passphrase.
+- **What is in the packed pool cannot be checked from outside**: it is encrypted.
+- **`--boot` writes to the build directory's images**; a person's system never touches the bundle's.
 - **QEMU's release was checked by hash, not by signature.** The pins agree with Homebrew's record for
   the same releases; the release's PGP signature has not been verified.
 - **An external abort for a page table outside RAM** is reported as one of the access, not of the walk's

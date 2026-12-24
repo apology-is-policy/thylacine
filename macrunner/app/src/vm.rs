@@ -14,10 +14,20 @@ pub struct Guest {
 }
 
 impl Guest {
-    /// The files as tools/build.sh leaves them in its build directory.
+    /// The files where tools/build.sh leaves them in its build directory, and where a person's own
+    /// system has them (install).
+    pub fn in_dir(dir: &Path) -> Guest {
+        Guest {
+            kernel: dir.join("kernel/thylacine.bin"),
+            ramfs: dir.join("ramfs.cpio"),
+            pool: dir.join("fixtures/pool.img"),
+            disk: dir.join("disk.img"),
+        }
+    }
+
+    /// The same, each of them there, by a path that is good from any directory.
     pub fn of_build(dir: &Path) -> Result<Guest, String> {
-        let file = |name: &str| {
-            let path = dir.join(name);
+        let file = |path: PathBuf| {
             // QEMU is another process with another working directory.
             let full = path
                 .canonicalize()
@@ -27,11 +37,12 @@ impl Guest {
                 None => Err(format!("{}: its path is not UTF-8", full.display())),
             }
         };
+        let named = Guest::in_dir(dir);
         Ok(Guest {
-            kernel: file("kernel/thylacine.bin")?,
-            ramfs: file("ramfs.cpio")?,
-            pool: file("fixtures/pool.img")?,
-            disk: file("disk.img")?,
+            kernel: file(named.kernel)?,
+            ramfs: file(named.ramfs)?,
+            pool: file(named.pool)?,
+            disk: file(named.disk)?,
         })
     }
 }

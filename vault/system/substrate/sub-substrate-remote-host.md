@@ -13,7 +13,7 @@ hazards: []
 abis: []
 design: ["docs/GPU-HOST-SETUP.md", "docs/GPU-DESIGN.md"]
 created: 2026-09-21
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 ## Purpose
 
@@ -153,6 +153,15 @@ the display and GL, and no Vulkan. `img` also begins a stall of 3 s three times 
 an image that the device then refuses, so its boot declares `thylacine.test-stall-for`.
 `ring-late` and `pair-restart` need Venus and the others
 virgl, so all five run on a GL host only.
+
+`readback` and `chain-hold` need a queue the GPU works at for a known time, so
+`warp-prove` sizes it to the GPU it runs on: it times one submit by the submit's own
+fence and raises the instances of each draw until one runs for 240 ms (`C6-RB LOAD` says
+the size). The draws are blended, with alpha 1, so that a covered pixel is still shaded.
+Until 2026-12-23 the load was a constant made for V3D, and opaque: on Apple's GPU, which
+shades no opaque pixel that a later draw covers, the four submits were over in 8 ms where
+V3D takes a second, and `readback` could not build its scene. Blended and sized there, 56
+instances run for 284 ms, and every arm passes.
 
 ## Seams
 

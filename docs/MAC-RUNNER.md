@@ -1037,9 +1037,9 @@ for later trees. A file added later is not a format break; a name or format chan
   - It cannot be created, removed or renamed.
   - When to read it and when to write it is the guest's clipboard broker's business (corona's
     policy). The file is an offer, never a second clipboard.
-- **`folders/`** lists one directory per folder the app shares, named as the app's setting
-  names it (non-empty, no `/` or NUL, not `.` or `..`). The list is empty when nothing is
-  shared.
+- **`folders/`** lists one directory per folder the app shares, named as the app names it
+  (non-empty, no `/` or NUL, not `.` or `..`): the folder's own name, with a number behind it
+  when another has that name (`work-2`). The list is empty when nothing is shared.
   - Each directory is that host folder's tree, read-only or read-write as the app's setting
     says. A modifying operation on a read-only folder answers EROFS.
   - The guest's kernel checks the modes the app reports before it asks the app (dev9p enforces
@@ -1048,6 +1048,14 @@ for later trees. A file added later is not a format break; a name or format chan
     them), rename or remove there is refused in the guest with EACCES, and the app never sees
     it. EROFS answers what the kernel passes on: the owner's change of a mode or of explicit
     times, and any change by a process whose CAP_HOSTOWNER overrides the mode (vote M14).
+  - The list changes while the guest runs, as the person changes it in the app's Folders menu,
+    and no mount is made again for it. `folders/` lists what is shared at that moment, and its
+    modification time is that of the last change. Once a folder is not shared any more, every
+    request on it or on anything in it answers ESTALE, on a file that was open too; only a clunk
+    is answered as ever. What the guest has read by then it has.
+  - A folder that is shared again, or made read-only or writable, is another folder to whoever
+    held something of the first one: what was held stays ESTALE, and a new walk finds the new one.
+    So no request is answered by a rule other than the one its file was opened under.
   - The app never follows a host symbolic link while it resolves a walk or an open. A link is
     served as a link (readlink), and every open stays beneath the folder's root (macOS
     `O_NOFOLLOW_ANY` on each step).
@@ -1072,8 +1080,9 @@ This is WSL's drvfs rule, and it avoids UTM's virtfs problem, where files keep t
 and only root can reach them. A session's mount is in its own namespace, so no other user
 reaches it.
 
-**Policy** lives in the app: which folders are shared, read-only or read-write, and whether the
-clipboard goes both ways. This is the way a drawterm server decides what it exports.
+**Policy** lives in the app: which folders are shared, read-only or read-write (its Folders menu,
+kept beside the person's system, 4.7; or `--share`, for one run), and whether the clipboard goes
+both ways. This is the way a drawterm server decides what it exports.
 Shared folders are served by the app's own 9P server, not by QEMU's `-virtfs local`: one
 transport and one policy point (vote M5).
 
@@ -1115,13 +1124,15 @@ Crates: `objc2-app-kit` (NSApplication, NSWindow, NSMenu, NSEvent monitors, full
 `objc2-metal` (device, command queue, blit), `objc2-io-surface`, `objc2-foundation`
 (`NSXPCConnection` or raw libxpc via `extern "C"`), `zbus` 6 p2p (+ the `qemu-display`
 crate as the typed proxies; MIT), a 9P server crate (there is none in the tree's userspace
-that targets std; write a small one -- the message set is 13 verbs), `clonefile` via libc.
+that targets std; write a small one -- the message set is 13 verbs).
 No winit, no wgpu: the window needs native menus, kiosk presentation options, IME and
 exact key routing (R2), and the drawing is one textured quad (F11). Threads: main (AppKit
 + display link), D-Bus (one thread that owns both connections and never leaves `block_on`:
 zbus 6 has no executor thread of its own and QEMU calls the listener synchronously, M-3),
-input (so that the window's thread never waits for QEMU), 9P server, XPC. Rendering with raw Metal keeps the
-IOSurface path a two-liner (`newTextureWithDescriptor:iosurface:plane:`).
+input (so that the window's thread never waits for QEMU), 9P server, XPC. The list of shared
+folders is one object that the main thread changes and every 9P session asks
+(`app/src/interop/shares.rs`), and neither waits for the other's host calls. Rendering with
+raw Metal keeps the IOSurface path a two-liner (`newTextureWithDescriptor:iosurface:plane:`).
 
 ### 4.6 The QEMU fork
 
@@ -1232,15 +1243,34 @@ Size: section 3.6 P4.
 ### 4.7 Packaging, signing, first run, updates
 
 - Bundle (`macrunner/bundle.sh`): `Thylacine.app/Contents/{MacOS/Thylacine,
-  XPCServices/thylacine-vmm.xpc, Resources/{guest/kernel.elf, guest/ramfs.cpio,
-  guest/pool-template.img, keymaps}}`; the guest in it is still to come, and `--boot` names
-  one. The helper's dylibs are in the helper's own `Contents/Frameworks`, with the licences
+  XPCServices/thylacine-vmm.xpc, Resources/guest/{manifest, data}}`. The guest
+  (`bundle.sh --guest`) is what `tools/build.sh` built, packed by `macrunner/pack-guest.py`: the
+  names and sizes of the kernel, the ramfs, the disk and the baked pool, and those runs of their
+  bytes that are not zero. A bundle's signature is made and checked over every byte a file appears
+  to have, and a pool is mostly hole: the ci image's is 2.5 GB with 312 MB in it, and a person's
+  has to be much larger, because a pool cannot grow. The helper's dylibs are in the helper's own `Contents/Frameworks`, with the licences
   and what it was built from in its `Resources`: it is a GPLv2 program whole by itself, and
-  the app loads none of its libraries. Per-user state in `~/Library/Application Support/Thylacine/{pool.img,
-  disk.img, state/}`; first run `clonefile`s the template (E5) and writes a config.
+  the app loads none of its libraries.
+- A person's system is `~/Library/Application Support/Thylacine/system`, those four files laid out as
+  in a build directory. The app without arguments runs it, and makes it at the first run
+  (`app/src/install.rs`): unpacked under another name, synced, renamed, so that it is there whole or
+  not at all. One app at a time has it (a lock on the directory). Beside `system`, the file
+  `folders` has what the person shares with the guest, a line for each as `--share` takes it.
+  The unpacking takes the place of the `clonefile` of a sparse template that E5 proposed, for
+  the reason above.
+- **The four files stay together.** The ramfs has the pool's key in it, drawn anew at each bake, so
+  the ramfs of a newer app could not open an older pool; and the programs in `/bin` are the ramfs's
+  while `/lib` is the pool's. An app that carries a newer guest therefore goes on with the system
+  that is there. How a person's system is brought up to date is the updater's question, below.
+- **Whose image it may be.** `bundle.sh` refuses a guest whose ramfs has the passwords of
+  `DEV_ACCOUNTS` in it, unless `--developer` says that it is meant; `dmg.sh` refuses it too, and one
+  that names the builder's home. An image for people has no account: `docs/INSTALLER.md` has the
+  first boot ask for one (section 8 there), and that is not built yet. So is the pool's own key
+  (section 7 there): a copied template's is everybody's.
 - Signing: `codesign -s - --deep` is NOT enough for entitlements; sign inner binaries first,
   the helper with `--entitlements` (hypervisor only; no vm.networking, E2), then the app
-  (P1). DMG: plain `hdiutil create -format ULMO` (lzma) with an Applications symlink.
+  (P1). DMG (`macrunner/dmg.sh`): plain `hdiutil create -format ULMO` (lzma) with an Applications
+  symlink and the page `Open me first.txt`; the script mounts what it made and checks it there.
 - First launch: Gatekeeper refuses (quarantined, unsigned by an identity); the README and
   the DMG background say: open once, then System Settings > Privacy & Security > Open
   Anyway (P2). The app itself, once running, strips nothing.
@@ -1343,7 +1373,7 @@ to print the ID registers from a scratch vCPU); it costs seconds per machine.
   app's 9P server with `snarf` and one shared folder under `folders/` (votes M5, M10, M11),
   and the power-key driver that Quit presses, with fshalt and the power control file
   (votes M12, M16). A5: packaging -- ad-hoc signed
-  bundle, DMG, the Open Anyway walkthrough; clonefile first run. Exit: a stranger installs
+  bundle, DMG, the Open Anyway walkthrough; the first run makes the system. Exit: a stranger installs
   it from the DMG and uses Halcyon for an hour, retina-crisp, copy/paste both ways.
 - **Beta (3D, audio in the app, suspend, updates).** B1: ANGLE + libepoxy + virglrenderer
   built and bundled; `egl_init` Darwin patch; `virtio-gpu-gl-pci`; IOSurface scanout
@@ -1540,7 +1570,7 @@ M-11 **IPA / BAR fit.** `-device virtio-gpu-gl-pci,blob=on,hostmem=1G` on the 36
 the `virt_set_high_memmap` outcome with and without UTM's PCIe-window patch.
 
 M-12 **Size and startup.** The stripped fork + dylibs + ANGLE + ICD sizes; `hdiutil` DMG
-size; `clonefile` time for the 5 GB sparse pool; click-to-login time (cold and warm).
+size; the time the first run takes to make the system; click-to-login time (cold and warm).
 
 M-13 **Networking.** slirp throughput (iperf-equivalent through `hostfwd`), DNS, and
 whether the guest's Weft stack needs anything slirp does not do (no ICMP, no inbound

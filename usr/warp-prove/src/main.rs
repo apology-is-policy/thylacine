@@ -4407,13 +4407,18 @@ const RB_DRAWS_PER_SUBMIT: usize = 300;
 /// half the Twrites -- the send phase is the leg's exposure to another
 /// client's present landing while the queue is deep (see `constructed`).
 const RB_TRIS: usize = 6;
+/// What one heavy submit must run for. A GPU that runs it sooner gets more instances
+/// of each draw (`rb_size_load`), until one runs for about RB_SUBMIT_AIM_MS (ms).
+const RB_SUBMIT_FLOOR_MS: u64 = 240;
+const RB_SUBMIT_AIM_MS: u64 = 320;
+const RB_INSTANCES_MAX: u32 = 1 << 16;
 /// The heavy submits `chain-hold` keeps on the device: the C-6 gate's queue, about
-/// a second of V3D.
+/// a second.
 const CHAIN_HOLD_DEPTH: u64 = 4;
-/// `chain-hold deep`: every fenced slot a ctx has, each draw instanced, so the queue
-/// outlasts the kernel's five-second deadline on V3D and each submit still fits a Twrite.
+/// `chain-hold deep`: every fenced slot a ctx has, each draw this many times longer, so
+/// the queue outlasts the kernel's five-second deadline and each submit still fits a Twrite.
 const CHAIN_HOLD_DEEP_DEPTH: u64 = 8;
-const CHAIN_HOLD_DEEP_INSTANCES: u32 = 5;
+const CHAIN_HOLD_DEEP_TIMES: u32 = 5;
 /// The draw-state object handles (surfaces 1 and 2 are the clear legs').
 const RB_H_VS: u32 = 10;
 const RB_H_FS: u32 = 11;
@@ -6365,12 +6370,14 @@ fn draw_state_stream(st: &mut Vec<u32>, vbo_res: u32, w: u32, h: u32) {
     st.push(0); // instance_divisor
     st.push(0); // vertex_buffer_index
     st.push(VIRGL_FORMAT_R32G32B32A32_FLOAT);
-    // blend: rt0 colormask RGBA, nothing else
+    // blend: rt0 colormask RGBA, and source-over (ADD, SRC_ALPHA, INV_SRC_ALPHA). Every
+    // draw here has alpha 1, so what it leaves is its own colour; but a tile-based GPU
+    // shades no opaque pixel that a later draw covers, and an opaque queue is over at once.
     st.push(cmd0(VIRGL_CCMD_CREATE_OBJECT, VIRGL_OBJECT_BLEND, 8 + 3));
     st.push(RB_H_BLEND);
     st.push(0); // S0
     st.push(0); // S1
-    st.push(0xf << 27); // S2 rt0: colormask 0xf
+    st.push(1 | (3 << 4) | (0x13 << 9) | (3 << 17) | (0x13 << 22) | (0xf << 27)); // S2 rt0
     for _ in 1..8 {
         st.push(0);
     }
@@ -6423,11 +6430,39 @@ fn draw_state_stream(st: &mut Vec<u32>, vbo_res: u32, w: u32, h: u32) {
     st.push(0.5f32.to_bits());
 }
 
+/// The instances of each heavy draw on this GPU, set once by `rb_size_load`.
+static RB_INSTANCES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// Size the heavy draws to the GPU: one submit, timed by its own fence, must run for
+/// RB_SUBMIT_FLOOR_MS. The shorter of two counts, since one may have waited for another
+/// client's work, and the first of all is not judged: it waits for the shaders to be
+/// compiled. `ctx` has its draw state and its target. None when no size reaches the floor.
+fn rb_size_load(root: i64, ctx: u32) -> Option<(u32, u64)> {
+    let timed = || {
+        let (before, t0) = rb_queue_heavy(root, ctx, 1, "size");
+        rb_wait_signaled(root, ctx, before, 1, t0, "size")
+    };
+    let mut instances = 1u32;
+    let _ = timed();
+    loop {
+        let ms = timed().min(timed());
+        if ms >= RB_SUBMIT_FLOOR_MS {
+            return Some((instances, ms));
+        }
+        if instances == RB_INSTANCES_MAX {
+            return None;
+        }
+        let more = (RB_SUBMIT_AIM_MS / ms.max(1)).clamp(2, 8) as u32;
+        instances = (instances * more).min(RB_INSTANCES_MAX);
+        RB_INSTANCES.store(instances, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// One full-screen draw: the FS colour from an inline constant buffer
 /// (SET_CONSTANT_BUFFER stage FS index 0, 4 floats), then DRAW_VBO of 3
 /// vertices, TRIANGLES.
 fn draw_stream(st: &mut Vec<u32>, r: f32, g: f32, b: f32) {
-    draw_stream_instanced(st, r, g, b, 1);
+    draw_stream_instanced(st, r, g, b, RB_INSTANCES.load(core::sync::atomic::Ordering::Relaxed));
 }
 
 fn draw_stream_instanced(st: &mut Vec<u32>, r: f32, g: f32, b: f32, instances: u32) {
@@ -6646,8 +6681,8 @@ fn chain_hold() -> i64 {
         .unwrap_or_else(|| fail("chain-hold <seconds> [readback|deep]"));
     let mode = libthyla_rs::env::args().get_str(3);
     let readback = mode == Some("readback");
-    let (depth, instances) = if mode == Some("deep") {
-        (CHAIN_HOLD_DEEP_DEPTH, CHAIN_HOLD_DEEP_INSTANCES)
+    let (depth, times) = if mode == Some("deep") {
+        (CHAIN_HOLD_DEEP_DEPTH, CHAIN_HOLD_DEEP_TIMES)
     } else {
         (CHAIN_HOLD_DEPTH, 1)
     };
@@ -6664,6 +6699,10 @@ fn chain_hold() -> i64 {
     submit_stream(warp, ctx, &prime, "chain-hold prime");
     guard_not_poisoned(warp, "chain-hold prime");
     let _ = rb_wait_signaled(warp, ctx, before, 1, libthyla_rs::time::Instant::now(), "chain-hold prime");
+    let instances = match rb_size_load(warp, ctx) {
+        Some((n, _)) => n * times,
+        None => fail("chain-hold: no size of the load runs long enough on this GPU"),
+    };
     let base = ctx_field(warp, ctx, "fence-signaled");
     let submit = format!("ctx/{}/submit", ctx);
     let bo_ctl = format!("ctx/{}/bo/{}/ctl", ctx, bo);
@@ -6931,6 +6970,15 @@ fn observe_readback() {
             rb_incomplete("prime-rejected");
         }
     }
+    match rb_size_load(warp, ctx) {
+        Some((n, ms)) => {
+            t_putstr(&format!(
+                "warp-prove: C6-RB LOAD -- {} instances of each draw: one heavy submit runs {} ms on this GPU (floor {})\n",
+                n, ms, RB_SUBMIT_FLOOR_MS
+            ));
+        }
+        None => rb_incomplete("load-unsized"),
+    }
     // Let the compositor settle: B's present may have issued a deferred
     // health read (HEALTH_PERIOD ticks later); a sync step of the console's
     // own during LIVE would inherit the stall and be read as the console
@@ -7111,7 +7159,7 @@ fn observe_readback() {
         if !constructed {
             unconstructed += 1;
             t_putstr(&format!(
-                "warp-prove: C6-RB ROUND {} UNCONSTRUCTED -- {} of the {} submits had retired when the readback was issued {} ms into a {} ms queue (sends blocked behind another client's present); retrying\n",
+                "warp-prove: C6-RB ROUND {} UNCONSTRUCTED -- {} of the {} submits had retired when the readback was issued {} ms into a {} ms queue (its sends were held, or it is shorter than it was sized); retrying\n",
                 round, retired_at_issue, RB_LIVE_SUBMITS, issued_at_ms, queue_ms
             ));
             continue;
@@ -7161,7 +7209,7 @@ fn observe_readback() {
     let c2 = rb_census(warp).unwrap();
     if rounds_done < RB_LIVE_ROUNDS {
         t_putstr(&format!(
-            "warp-prove: C6-RB DEEP INSTRUMENT -- only {} of {} rounds could be constructed in {} attempts ({} unconstructed: the sends kept landing behind another client's present)\n",
+            "warp-prove: C6-RB DEEP INSTRUMENT -- only {} of {} rounds could be constructed in {} attempts ({} unconstructed)\n",
             rounds_done, RB_LIVE_ROUNDS, RB_LIVE_ATTEMPTS, unconstructed
         ));
         rb_incomplete("deep-unconstructed");
