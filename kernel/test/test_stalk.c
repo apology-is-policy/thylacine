@@ -3669,10 +3669,10 @@ void test_stalk_pounce_full_walk_past_mount(void) {
     spoor_unref(root);
 }
 
-// A fused run past a mount point re-walks its prefix to the point, and that re-walk
-// can fail where the batch succeeded. A failure of two names answers the sentinel,
-// which the resolver must not take for a Walkqid: it fails closed, as T_E_IO. The
-// control, one variable away, misses in the mounted tree.
+// A fused run past a mount point, or a symlink, re-walks its prefix to it, and that
+// re-walk can be refused where the batch was not. A refusal of two names answers the
+// sentinel, which says nothing about them: they are walked one at a time. A refusal
+// that has passed changes nothing, and one that lasts gives its own reason.
 void test_stalk_walk_attrs_unknown_mount_split(void) {
     struct Proc p;
     struct Spoor *root = cross_setup(&p);
@@ -3684,24 +3684,53 @@ void test_stalk_walk_attrs_unknown_mount_split(void) {
     TEST_ASSERT(src != NULL && mp != NULL, "resolve loop + a/deep");
     TEST_EXPECT_EQ(mount(p.territory, src, mp, 0), 0, "mount loop onto a/deep");
 
-    int e = -12345;
-    struct Spoor *q = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e);
-    TEST_ASSERT(q == NULL, "the control: no leaf in the mounted tree");
-    TEST_EXPECT_EQ((u64)e, (u64)T_E_NOENT, "a miss");
+    int e[4], armed[4];
+    struct Spoor *q[4];
+    u64 link = 0;
+    e[0] = -12345;
+    q[0] = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e[0]);
+    armed[0] = 0;
 
-    e = -12345;
     g_fix_wa_unknown_in = 2;          // the batch of three, then the re-walk of two
-    q = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e);
-    int armed = g_fix_wa_unknown_in;
-    g_fix_wa_unknown_in = 0;
-    TEST_ASSERT(q == NULL, "the failed re-walk resolves nothing");
-    TEST_EXPECT_EQ((u64)e, (u64)T_E_IO, "and fails closed");
-    TEST_EXPECT_EQ((u64)armed, 0ull, "it reached the re-walk");
+    e[1] = -12345;
+    q[1] = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e[1]);
+    armed[1] = g_fix_wa_unknown_in;
 
+    g_fix_wa_unknown_in  = 2;
+    g_fix_walk_err_name  = "deep";    // the batch passes it, then every walk is refused
+    g_fix_walk_err_rc    = -T_E_MFILE;
+    g_fix_walk_err_skip  = 1;
+    e[2] = -12345;
+    q[2] = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e[2]);
+    armed[2] = g_fix_wa_unknown_in + g_fix_walk_err_skip;
+    g_fix_walk_err_name  = NULL;
+    g_fix_walk_err_rc    = 0;
+    g_fix_walk_err_skip  = 0;
+
+    int un = unmount(p.territory, mp);
+    g_fix_wa_unknown_in  = 2;         // the same at a link: a/deep, before lnleaf
+    e[3] = -12345;
+    q[3] = stalk_err(&p, root, "a/deep/lnleaf", 13, STALK_WALK, 0, &e[3]);
+    armed[3] = g_fix_wa_unknown_in;
+    g_fix_wa_unknown_in  = 0;
+    if (q[3]) link = q[3]->qid.path;
+
+    for (u32 k = 0; k < 4; k++) if (q[k]) spoor_clunk(q[k]);
     territory_unref(p.territory);
     spoor_clunk(src);
     spoor_clunk(mp);
     spoor_unref(root);
+
+    TEST_ASSERT(q[0] == NULL, "the control: no leaf in the mounted tree");
+    TEST_EXPECT_EQ((u64)e[0], (u64)T_E_NOENT, "a miss");
+    TEST_ASSERT(q[1] == NULL, "nor when the re-walk was refused once");
+    TEST_EXPECT_EQ((u64)e[1], (u64)T_E_NOENT, "the same miss");
+    TEST_ASSERT(q[2] == NULL, "a refusal that lasts resolves nothing");
+    TEST_EXPECT_EQ((u64)e[2], (u64)T_E_MFILE, "and says why");
+    TEST_EXPECT_EQ(un, 0, "unmount");
+    TEST_ASSERT(q[3] != NULL, "past a link the name is found");
+    TEST_EXPECT_EQ(link, 4ull, "a/deep/leaf");
+    TEST_EXPECT_EQ((u64)(armed[1] + armed[2] + armed[3]), 0ull, "each reached the re-walk");
 }
 
 void test_stalk_stat_query(void) {

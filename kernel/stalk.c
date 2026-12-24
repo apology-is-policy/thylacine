@@ -1811,12 +1811,15 @@ restart:
                                                     split_at + 1, sts, &rwhy);
                 if (rw == DEV_WALK_ATTRS_UNSUPPORTED) {
                     // This re-walk of the prefix can fail where the batch above
-                    // succeeded, and a multi-name failure answers the sentinel.
-                    // It is a static object -- it must never reach
-                    // walkqid_free. Fail closed.
+                    // succeeded (it binds a fid, and the caller's share may be
+                    // full), and a multi-name failure answers the sentinel, a
+                    // static object that must never reach walkqid_free. It says no
+                    // more here than it does of the batch: name by name, where the
+                    // name that is refused gives its reason.
                     mc->aux = NULL;
                     spoor_unref(mc);
-                    goto fail;
+                    i = ends[0];
+                    goto per_component;
                 }
                 if (!rw || rw->nqid != split_at + 1 || rw->spoor != mc) {
                     // The tree changed between the two walks (racing
@@ -1891,12 +1894,12 @@ restart:
                     struct Walkqid *rw = dev_walk_attrs(parent, lc, names, lens,
                                                         link_at, sts, &rwhy);
                     if (rw == DEV_WALK_ATTRS_UNSUPPORTED) {
-                        // This re-walk of the prefix can fail where the batch
-                        // above succeeded, and a multi-name failure answers the
-                        // sentinel, which is static -- never walkqid_free it.
+                        // As at the mount split: name by name. The sentinel is
+                        // static -- never walkqid_free it.
                         lc->aux = NULL;
                         spoor_unref(lc);
-                        goto fail;
+                        i = ends[0];
+                        goto per_component;
                     }
                     if (!rw || rw->nqid != link_at || rw->spoor != lc) {
                         // The tree changed between the two walks (racing
