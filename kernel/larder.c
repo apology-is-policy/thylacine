@@ -189,16 +189,18 @@ static struct larder_attr_ent *attr_find_locked(struct larder *l, u64 qid_path) 
     return e && attr_live(l, e) ? e : NULL;
 }
 
-// CLOCK over a full table: a slot used since the hand last came by gets a second chance, and
-// one hold of the lock spends at most LARDER_CHANCES of them.
+// CLOCK over a full table: a slot used since the hand last came by gets a second chance. One
+// hold of the lock gives at most LARDER_CHANCES of them, then takes the first it passed over,
+// the oldest there; those behind it have spent theirs.
 static s32 attr_clock_evict_locked(struct larder *l) {
-    for (u32 chances = LARDER_CHANCES;; chances--) {
-        u32 h = l->attr_hand;
-        l->attr_hand = (h + 1u) % l->attr_cap;
+    u32 first = l->attr_hand, h = first;
+    for (u32 looks = 0; looks < LARDER_CHANCES; looks++, h = (h + 1u) % l->attr_cap) {
         struct larder_attr_ent *e = &l->attr[h];
-        if (!attr_live(l, e) || !e->ref || !chances) return (s32)h;
+        if (!attr_live(l, e) || !e->ref) { first = h; break; }
         e->ref = false;
     }
+    l->attr_hand = (first + 1u) % l->attr_cap;
+    return (s32)first;
 }
 
 static const struct larder_who larder_by_number = { .kind = LARDER_WHO_NUMBER };
@@ -475,13 +477,14 @@ static struct larder_dentry_ent *dentry_find_locked(struct larder *l,
 }
 
 static s32 dentry_clock_evict_locked(struct larder *l) {
-    for (u32 chances = LARDER_CHANCES;; chances--) {
-        u32 h = l->dentry_hand;
-        l->dentry_hand = (h + 1u) % l->dentry_cap;
+    u32 first = l->dentry_hand, h = first;
+    for (u32 looks = 0; looks < LARDER_CHANCES; looks++, h = (h + 1u) % l->dentry_cap) {
         struct larder_dentry_ent *e = &l->dentry[h];
-        if (!dentry_live(l, e) || !e->ref || !chances) return (s32)h;
+        if (!dentry_live(l, e) || !e->ref) { first = h; break; }
         e->ref = false;
     }
+    l->dentry_hand = (first + 1u) % l->dentry_cap;
+    return (s32)first;
 }
 
 bool larder_walk_serve(struct larder *l, u64 base_qid_path,
@@ -799,16 +802,17 @@ static struct larder_page_ent *page_find_locked(struct larder *l, u64 qid_path,
 }
 
 // CLOCK second-chance over the slots with a buffer, which in a full table are all of them:
-// the first not read since the hand last came by, or empty, is the victim, or whichever comes
-// once the chances of one hold are spent. l->lock held, the ring not empty.
+// the first not read since the hand last came by, or empty, else as attr_clock_evict_locked.
+// l->lock held, the ring not empty.
 static s32 page_clock_evict_locked(struct larder *l) {
-    for (u32 chances = LARDER_CHANCES;; chances--) {
-        s32 si = l->page[l->page_hand].bnext;
-        l->page_hand = si;
+    s32 first = l->page[l->page_hand].bnext, si = first;
+    for (u32 looks = 0; looks < LARDER_CHANCES; looks++, si = l->page[si].bnext) {
         struct larder_page_ent *e = &l->page[si];
-        if (!page_live(l, e) || !e->ref || !chances) return si;
+        if (!page_live(l, e) || !e->ref) { first = si; break; }
         e->ref = false;
     }
+    l->page_hand = first;
+    return first;
 }
 
 // Written under l->lock; larder_reclaim compares the sessions' without it.

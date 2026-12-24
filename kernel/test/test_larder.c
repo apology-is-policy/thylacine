@@ -1457,7 +1457,8 @@ void test_larder_a_write_finds_its_pages(void) {
 }
 
 // A full table where everything was just used: one more entry looks at so many and takes the
-// next, in each of the three. Looking for one that nobody used would go round all of it.
+// oldest, in each of the three. Looking for one that nobody used would go round all of it and
+// leave no mark of use standing.
 static void eb_put(u32 k) {
     struct t_stat st = mk_stat(0644);
     char name[2] = { (char)('0' + k % 64u), (char)('0' + k / 64u) };
@@ -1480,9 +1481,13 @@ void test_larder_an_eviction_is_bounded(void) {
     fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
     for (u32 k = 0; k <= LARDER_PAGE_ENTRIES; k++) eb_put(k);
     u64 gone[3] = { g_larder.attr_evictions, g_larder.dentry_evictions, g_larder.page_evictions };
-    u32 first = eb_there(0), passed = eb_there(LARDER_CHANCES - 1u), taken = eb_there(LARDER_CHANCES);
+    const u32 last = LARDER_CHANCES - 1u;
+    bool looked = !g_larder.attr[last].ref && !g_larder.dentry[last].ref && !g_larder.page[last].ref;
+    bool unseen = g_larder.attr[last + 1u].ref && g_larder.dentry[last + 1u].ref && g_larder.page[last + 1u].ref;
+    u32 oldest = eb_there(0), others = eb_there(1) & eb_there(last) & eb_there(last + 1u);
     larder_reset();
     TEST_ASSERT(gone[0] == 1 && gone[1] == 1 && gone[2] == 1, "control: one more than fits, in each");
-    TEST_ASSERT(first == 7u && passed == 7u, "those it passed over stay");
-    TEST_EXPECT_EQ(taken, 0u, "and the next one went");
+    TEST_ASSERT(looked && unseen, "the hand looked at so many, and at no more");
+    TEST_EXPECT_EQ(oldest, 0u, "the oldest went");
+    TEST_EXPECT_EQ(others, 7u, "and nothing else did");
 }

@@ -172,8 +172,8 @@ allocated on the first install (a non-cacheable client — netd — allocates
 NOTHING), a chained hash (pow2 buckets ≈ 2×cap, intrusive `hnext`), a
 free-cursor for the fill phase, and CLOCK second-chance eviction once
 full (`ref` set on serve/install; the hand clears-and-advances, at most
-`LARDER_CHANCES` times in one hold, then takes the next slot whatever its bit
-says). The install slot chooser is
+`LARDER_CHANCES` times in one hold, then takes the first it passed over, the
+oldest). The install slot chooser is
 overwrite-existing (revalidate-by-overwrite, key/bucket kept) > the oldest slot of
 a full chain > free cursor > CLOCK victim (unlinked from its OLD key's bucket before the
 re-key, all under one lock hold — no serve can observe a
