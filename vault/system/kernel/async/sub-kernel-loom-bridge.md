@@ -18,7 +18,7 @@ design:
   - "docs/ASYNC-SERVICE-ABI.md"
   - "docs/ASYNC-SERVICE-BUFFERS.md"
 created: 2026-10-12
-updated: 2026-10-27
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -67,7 +67,7 @@ refused setup charges nothing.
   - -ENOMEM: budget or allocation.
 
   A thread-budget refusal starting the executor is -EAGAIN, and a full handle
-  table is -EMFILE.
+  table is -EMFILE, and one that cannot grow for want of memory -ENOMEM.
 - **REGISTER.** BUFFERS on a private ring is private registration. HANDLES on a
   private ring is -EOPNOTSUPP. Ops 2..9 take nargs 1 and the record's address.
   The record is copied once, at the size its op fixes

@@ -406,16 +406,21 @@ s64 mycelium_claim(struct Proc *p, hidx_t end, u64 number, struct t_claim_file *
 
     struct HandleTable *t = p->handles;
     struct offer *taken = NULL;
-    s64 rc = -T_E_BADF;
+    s64 rc;
     u32 side;
-    handle_table_lock(t);
-    struct offer_box *b = box_of_handle_locked(t, end, RIGHT_READ, &side);
-    if (b) {
-        box_lock(b);
-        rc = claim_locked(p, b, side, number, w, n, cloexec, got, told, g, &taken);
-        box_unlock(b);
-    }
-    handle_table_unlock(t);
+    do {
+        rc = -T_E_BADF;
+        handle_table_lock(t);
+        struct offer_box *b = box_of_handle_locked(t, end, RIGHT_READ, &side);
+        if (b) {
+            box_lock(b);
+            rc = claim_locked(p, b, side, number, w, n, cloexec, got, told, g, &taken);
+            box_unlock(b);
+        }
+        handle_table_unlock(t);
+        // No room without another block, which no lock may be held to make. By then
+        // the end, the offer or the room may be gone: all of it is asked again.
+    } while (rc == -T_E_AGAIN && (rc = handle_group_grow(p, g)) == 0);
 
     kfree(g);
     mycelium_release(taken);

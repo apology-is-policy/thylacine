@@ -22,6 +22,75 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (aux): a handle table that grows, a program born in its job, std's Command, and a file server that stops when it is told
+
+Run on the Mac runner arc, on main 0d9ba435c, on top of Leda's B-4. Opus 5.6. It codes the votes M116, M121 (101), M122 and what Rust's `Command` needed, and it found and fixed a defect in Stratum that Quit will depend on.
+
+**The table (M116, M122).** 1024 handles were enough for every program but the compositor, which holds one for each buffer of each client. The table is a header page and blocks of 128 slots now, made on demand, never moved. The hard part was not the table: taking a page may sleep, so every call that installs a handle had to come out from under a spinlock. Two did it with a lock held and no text said so. `handle_slots.tla` has the growth of one call beside a peer.
+
+**The next limit behind it.** The first device run past 1024 stopped at 4075 buffers with an I/O error: Lictor's ledger had 4096 places for all programs and the compositor together, fewer than the compositor admits. It now has a part that no program can fill.
+
+**A program born in its job (vote 101).** The shell used to spawn, then set the group, then hand the terminal over; a key between two of these went to the wrong group. The spawn call now carries both, and the kernel does them in the hold that links the child. Reading the change again found three more: a fork copied its session and its group in two looks, and a `setsid` between them mixed old with new; `setsid` allowed a caller whose number still names a group with others in it; and a child asked both to lead a job and to start its own session silently lost the hangup.
+
+**std's Command.** The directory and the group go through `posix_spawn`. On the device `Command::output()` then failed with ENOTTY: std flags a new pipe by `ioctl(FIOCLEX)` on a system it does not list. `r1hello`'s TCP leg had taken any error for "no listener", so it had hidden the same failure in `TcpStream::connect` since R-1.
+
+**A lookup through a mount (fva).** Each crossing cloned the mounted root, and a clone is a fid at the server. So a program at its share of fids could not even `stat` a file. A lookup borrows the mount's own reference now, and only an open takes a fid. It was the riskiest change of the series, and the P0 of round 42 is its.
+
+**Stratum T0.60.** A stop waited for every client to leave, and the root mount never leaves. The old server was still running 40 s after SIGTERM on Thylacine. The new one closes a gate that each worker takes around one request, commits, unmounts and exits: 0.3 s, and the next boot reads the file written just before the stop.
+
+**Wrong turns.**
+- Two boots on one pool were written as two scenarios. The harness deletes a slot's pool when its scenario ends. They are one scenario now. On the way: `LS_CI_POOL_RESTORE=0` started machines without the scratch disk, and the block driver's tests then read the pool.
+- My runner compiled `joey` with the headers of another tree. joey's probe of an unknown spawn flag asked for bit 5, which that kernel knows, and ended the boot. Each tree's own headers now.
+- A new kernel test read the child's session before the child had run. It waits for it, bounded.
+- Stratum's CI, not I, found that a worker which a stop leaves in its read looks at the test-hook table on its way out while the next test sets it. The table goes through an atomic pointer.
+- A guest that showed no login prompt in 300 s was slow, not hung: another job on the Mac used 15 GB a process and the machine was swapping. Measured, not assumed: swap grew 2 GB a minute, and the same image passed the same point after the job had ended.
+
+**Audit rounds.** Round 42 (three Opus 5.6 reviewers; the table, the job tail, the borrowed roots): 1 P0, 5 P2, 16 P3. The P0 was mine: a lookup through a mount borrows the mount's root since fva, and one open kept the borrowed root as its result; the next reference taken on it halted the machine. Round 43 over those fixes: 0 P0, 1 P1, 5 P2, 5 P3 on this side, of which three stood beside a fix: the object freed while the late request still named it, the create that overtook the submission that orders it, the write that answered 0 after its readiness had promised an error. Round 44 over those: 4 P2, 12 P3. Round 45: 3 P2, 5 P3. Round 46: 1 P2, 5 P3. From round 43 on nearly every finding above P3 stood in or beside the fixes of the round before, on both sides of the arc, which is why the rounds went on until one found a single P2, and that one not in a fix.
+
+**Evidence.** The merged tree, a44772a79 of my export, on 2026-12-24: suite 2905/2905; net-reset, ls-gpu-stall, pty-susp-pouch, prowl, pty-4, dap-nora and lantern pass. Planted faults, each red at the test named for it: 25 of vote 101, 21 of M116, 14 of the ledger, 26 of fva, 9 of the fixes of rounds 43 to 45. rust-std-hello passes with 19 legs of `Command`. On the Pi a client holds 4096 buffers and a second one opens; with the old limit it is refused at buffer 982. net-reset has four legs, and with the pump of round 44 the third stands for ever. The landed tree, e9abf72ab: baked with the shared Rust forks and ambush brought up, suite 2905/2905, and twelve scenarios pass (net-reset, ls-gpu-stall, pty-susp-pouch, prowl, pty-4, dap-nora, lantern, ls-fid-table, rust-std-hello, ls-3b, ls-display-stall, ls-graphical-sak-client-death).
+
+**Open.** M117's numbers; Quit waits for two answers of the operator; name operations at a full fid share are a vote ((fv)(B)).
+
+## 2026-12-24 (aux): the Mac app's machine in a helper of its own, two defects of macOS found and stepped round, and the first guest that OpenGL draws
+
+Run on the Mac runner arc, stations 6, 7 and the first part of 10. Opus 5.6. On main 0d9ba435c.
+
+**The helper (station 6, votes M1, M4, M8).** The app no longer starts a QEMU it finds: it carries its own, QEMU 11.1.4 built as an XPC service that only it can reach, with seven patches. One message starts one machine; the reply to a second one is owed until the machine ends, so the app always learns that it did, and why.
+
+**The hunt.** A kernel test that sleeps 50 ms was red now and then, on a Mac that was busy. The first explanations were about load, and each was measured and fell. What it was, caught live: a guest's store to a page that is read-only for the moment, while macOS's sweep over cold memory has set aside a page of the GUEST'S OWN page tables. macOS then cannot translate the address, answers "again", and goes round for ever without a word to QEMU: a vCPU stands still for seconds. It needs memory pressure and one guest. With two guests it did not happen in 110 boots, and nobody knows why.
+
+**What repairs it.** QEMU watches its vCPUs. One that uses a processor and executes nothing (macOS's own `hv_vcpu_get_exec_time` tells: 41 to 43 % of the thread's time while held, 99 % while it computes) has all its memory made read-only and given back, which takes about a millisecond. Five pairs of boots under pressure: held 28.8 s in all and 3.5 s at the longest without the repair, 4.8 and 0.4 with it, 19 of 19 at the first try.
+
+**The second defect.** `hv_vcpus_exit()` forgets its request when the vCPU comes back for another reason at that moment. A bare program without QEMU shows it: 3 of 5 kicks lost; none of 3,554 when the caller looks for itself after each return. QEMU did not look, and its monitor went silent for good after 2 and 12 questions in two runs. It looks now.
+
+**The third, QEMU's own.** A cache operation on a page that is read-only for a moment was skipped in place of being made again. My own repair would have made that common; the test written for the repair found it (115,488 faults for one instruction).
+
+**OpenGL (station 7).** ANGLE draws what virglrenderer asks for on Metal, in the helper, and the frames cross to the app as IOSurfaces. On 2026-12-23 the guest's console came up that way, 2560x1600; of 49 lines of text on the plain picture 44 are pixel for pixel on the OpenGL one, the rest have numbers that change at each boot. The Pi's own gates run on it: composed (9 of 9 pixels, and the plain device as the control), prove, reject, and readback with 20 of 20 arms. GLQuake runs at 16.9 frames a second there.
+
+**Wrong turns.**
+- "It is the load": four theories of that kind, each refuted by an instrument (`cores.py`, 250 stops of the whole process, two-lane boots). The rule that forbids the phrase paid for itself.
+- I wrote that a library loaded into QEMU keeps the stall away. It was the second guest of those runs that did.
+- The hoped-for way out, a second stage with 4 KiB pages, has the stall too. One pair of boots would have said "no stall"; three said otherwise.
+- The test that OpenGL draws the right picture compared all pixels. The screen is mostly ground, so the right picture scored 0.969 and the same one upside down 0.952, and one that is a pixel row too high would have passed. It compares lines of text now: 44 against 0.
+- TOOLING.md said how to run the guest on the app's QEMU. Nobody had. It ended at once for a boot ROM the bundle does not have. main read that in the source before I had run it.
+- The read-back gate was red on the Mac and I wrote down two causes, a cold first submit and sends that wait. Both were wrong. Its load was opaque draws, a constant made for the Pi; Apple's GPU shades no opaque pixel that a later draw covers, so the queue the gate needs was over in 8 ms. A verb that timed the queue at ten sizes, opaque and blended, settled it in one boot, and showed in passing that the fences are true. The gate's own red line had named a cause it never measured ("sends blocked behind another client's present"), and I had believed it.
+- The app showed "It last said: '-mon' is deprecated" to a person whose machine had died without a word.
+- Two faulty builds had failed and their output was not read, because the job's status said 0.
+- A fault planted in the poll's deadline went unnoticed. It could not act: a pass that finds the deadline gone hooks nothing. Written so that it can, it is seen by the two tests meant for it.
+- The scenario of the Mac's folders had been red on main since the shell began to say itself which file it cannot open (vote M119). It needs a copy of the app to run, so no gate had run it, and I had not asked which scenarios forbid the shell's lines when I coded that vote.
+- The leg that wants the app to refuse an unwritable disk within 5 s was red on a bundle just copied: macOS looks a new bundle over for 3 to 13 s before its first instruction. The test takes that look before it counts.
+
+**Audit rounds.** Station 6: two rounds on the first four and five patches and the app's start (0 P0, 0 P1; 3 P2 and 19 P3, all closed). The round on patches 0006 to 0010, the first run and the folders: 3 P1, so a second one over its fixes (2026-12-24: 0 P0, 1 P1, 3 P2, 7 P3 on the Mac's side), and a third over those. Those went on with the system's rounds, two reviewers at once: 44, 45 and 46 found nothing above P2. The last one's P2 was older than all of them: the parser of the Mac's line kept what it had read for as long as the stream did not pause at a frame's end, and that is the guest's to choose.
+
+**What the second round taught.** The fence thread had been taught not to touch a fence whose context was gone. It kept the next entry of the list across the same unlock, and that one could be gone as well: the P1 stood one line from the fix. The review's own remedy for the copy fallback, a bound on the box, would have opened a read past the buffer where a cube map is copied to an array. Writing the legs for it found four more things that no reviewer had said: compressed copies of an array did nothing, a level that was never uploaded was copied from the wrong place, faces were counted by the source, and a copy of part of a level rewrote all of it.
+- Three planted faults of virglrenderer were not seen at first. One passed because the next fence got the freed block back; the test now waits four times as long as the work takes before it makes one, and the old loop hangs, each time.
+- 28 of 29 faults of the folder rules were seen at the first try. The 29th left a renamed path at its old price, which nothing asked for.
+- A test of the window dies on purpose in a child, to show that the byte past a picture is not readable. Each run left a crash report in the operator's log, some sixty by then. I met it because a process called ReportCrash used a third of a processor in a list I was reading for something else.
+
+**Evidence.** The helper with 11 patches to QEMU, 19 to virglrenderer and 2 to ANGLE, built on 2026-12-24: the test of ANGLE, QEMU's bounds with their 14 faults, virglrenderer's test with its 26, and 8,000 renewals of the guest's memory under the kernel's suite pass. The app: 186 tests, 62 planted faults seen. The gates composed, prove, reject, readback and quake pass on the Mac's GPU. The landed app: its 15 legs pass on a ci image of the merged branch, one of them (refused) after the test's own change; ls-mac-line and ls-mac-folders pass with it, the second after the change of 6e8316226, which came after the bake and touches that scenario alone.
+
+**Open.** Whether to report the two defects to Apple and the third to QEMU is the operator's decision. Quit is still a power cut. Not explained: why two guests never stall.
+
 ## 2026-12-24, corona: registered buffers pay, and a test for each holder (18:04Z-18:20Z)
 
 While aux and main had the Mac. A Loom's registered buffer is now a retention claim of the

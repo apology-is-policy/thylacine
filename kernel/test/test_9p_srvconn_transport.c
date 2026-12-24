@@ -453,6 +453,54 @@ void test_9p_srvconn_transport_recv_ready_tracks_s2c(void) {
 }
 
 // =============================================================================
+// 9p_srvconn_transport.gone_when_the_server_goes
+//
+// The connection of a server that exits is torn down under a client that is neither sending
+// nor reading. The transport says so at once, an unread reply or not, and sends nothing to
+// find out. A c2s with no room is not that: its server is slow, and there.
+// =============================================================================
+
+void test_9p_srvconn_transport_gone_when_the_server_goes(void) {
+    srv_registry_reset();
+
+    struct Proc *server = NULL;
+    struct Proc *client = NULL;
+    int svc_h = -1, conn_h = -1;
+    struct SrvConn *cn = open_byte_mode_pair(&server, &client, &svc_h, &conn_h);
+    TEST_ASSERT(cn != NULL, "open_byte_mode_pair");
+
+    struct p9_srvconn_transport st;
+    TEST_EXPECT_EQ(p9_srvconn_transport_init(&st, cn), 0, "init");
+    struct p9_transport_ops ops = p9_srvconn_transport_ops(&st);
+    u8 rbuf[64];
+    struct p9_transport t;
+    TEST_EXPECT_EQ(p9_transport_init(&t, ops, rbuf, sizeof(rbuf)), 0, "transport init");
+
+    static const u8 frame[P9_HDR_LEN] = { P9_HDR_LEN, 0, 0, 0, P9_RCLUNK, 1, 0 };
+    bool fresh = p9_transport_gone(&t);
+    long put = 1;
+    for (u32 i = 0; put > 0 && i < cn->c2s.cap; i++)
+        put = srvconn_client_send_frame(cn, frame, (long)sizeof(frame));
+    bool full  = p9_transport_gone(&t);
+    long reply = srvconn_server_send(cn, frame, (long)sizeof(frame));
+    srvconn_teardown(cn);
+    bool torn  = p9_transport_gone(&t);
+    int  sent  = p9_transport_send(&t, frame, sizeof(frame));
+
+    (void)ops.close(ops.ctx);
+    p9_transport_destroy(&t);
+    p9_srvconn_transport_destroy(&st);
+    cleanup_byte_mode_pair(server, client, conn_h);
+
+    TEST_ASSERT(!fresh, "control: a server that is there");
+    TEST_EXPECT_EQ((u64)(s64)put, 0ull, "premise: no room is left for a frame");
+    TEST_ASSERT(!full, "which does not make the server gone");
+    TEST_EXPECT_EQ((u64)(s64)reply, (u64)sizeof(frame), "premise: a reply that nobody reads");
+    TEST_ASSERT(torn, "the torn connection is gone, whatever is left to read");
+    TEST_EXPECT_EQ((u64)(s64)sent, (u64)(s64)P9_TRANSPORT_HUNGUP, "as a send would have found");
+}
+
+// =============================================================================
 // 9p_srvconn_transport.recv_routes_from_s2c_ring
 // =============================================================================
 
@@ -1406,6 +1454,8 @@ void test_9p_srvconn_transport_reader_unwinds_mid_frame_stop(void) {
 #define BP_MAX     17u   // the frames c2s holds + 2, for either backend
 #define BP_PREFIX  32u   // a Twrite's header + fid + offset + count: what an answer reads
 #define BP_GAP     64u   // what the Twrites leave free in c2s: under a Twrite, over a Tfsync
+#define BP_PUSHES  4u    // the Tfsyncs (15 bytes) that gap holds
+_Static_assert(BP_PUSHES * 15u <= BP_GAP, "every push of a park leg fits the gap");
 #define BP_PIPE_MSIZE 4096u          // a pipe mount's msize: the ring's whole size
 #define BP_QUIET_NS (100ull * 1000ull * 1000ull)   // how long a parked sender must sleep on
 
@@ -1772,47 +1822,47 @@ static void bp_park_leg(bool pipe, int drain) {
     // Vote M66: its room hook waits on the room list ...
     u32 room_hooks = parked ? bp_room_hooks(&r) : 0u;
     // ... and a peer's frame pushed into the gap, a write that frees no room,
-    // leaves it asleep.
-    u64 parks0 = fx_sc_client()->send_parks;
-    bool pushed = false;
-    if (parked) {
-        struct bp_async *a = &g_bp_async[0];
+    // leaves it asleep. The control, one variable away: the peer's reply is
+    // reader progress, which wakes the parked sender; it retries into the full
+    // ring and parks again. Its wake latency bounds the quiet window from below;
+    // a CPU that stood still over that wake makes it say nothing, and the two are
+    // taken again: each leaves its Tfsync in the gap, which holds BP_PUSHES.
+    bool pushed = false, slept_through = false, woke = false;
+    u64  lat = ~0ull;
+    u32  pushes = 0;
+    while (parked && pushes < BP_PUSHES && lat > BP_QUIET_NS / 4u) {
+        u64 parks0 = fx_sc_client()->send_parks;
+        struct bp_async *a = &g_bp_async[pushes];
+        slept_through = woke = false;
         a->status = 0x7fffffff;
         a->rpc.on_complete = bp_async_complete;
         g_bp_fsync_fid = 0;
         pushed = p9_client_submit_async(fx_sc_client(), &a->rpc, sc_build_fsync,
                                         &g_bp_fsync_fid) == 0;
-        if (pushed) r.nasync = 1;
-    }
-    bool slept_through = false;
-    if (pushed) {
+        if (!pushed) break;
+        r.nasync = ++pushes;
         u64 t0 = timer_now_ns();
         while (fx_sc_client()->send_parks == parks0 && timer_now_ns() - t0 < BP_QUIET_NS)
             sched();
         slept_through = fx_sc_client()->send_parks == parks0 && bp_all_asleep(&r) &&
                         fx_sc_client()->send_waiters == 1u && bp_c2s_full(&r);
-    }
-    // The control, one variable away: the peer's reply is reader progress,
-    // which wakes the parked sender; it retries into the full ring and parks
-    // again. Its wake latency bounds the quiet window from below.
-    bool woke = false;
-    u64  lat = ~0ull;
-    if (pushed) {
+        if (!slept_through) break;
         u64 parks1 = fx_sc_client()->send_parks;
-        u16 tag = g_bp_async[0].rpc.tag;
+        u16 tag = a->rpc.tag;
         u8 req[BP_PREFIX] = { 15, 0, 0, 0, P9_TFSYNC, (u8)(tag & 0xff), (u8)(tag >> 8) };
         bp_answer(&r, req);
         u64 t1 = timer_now_ns();
-        TEST_YIELD_UNTIL_SOFT(g_bp_async[0].done && fx_sc_client()->send_parks > parks1 &&
+        TEST_YIELD_UNTIL_SOFT(a->done && fx_sc_client()->send_parks > parks1 &&
                               bp_all_asleep(&r) && fx_sc_client()->send_waiters == 1u);
         lat = timer_now_ns() - t1;
-        woke = g_bp_async[0].done && fx_sc_client()->send_parks > parks1 &&
+        woke = a->done && fx_sc_client()->send_parks > parks1 &&
                bp_all_asleep(&r) && fx_sc_client()->send_waiters == 1u;
+        if (!woke) break;
     }
-    // The room: drain the Twrites, then the peer's Tfsync (answered already).
+    // The room: drain the Twrites, then the peer's Tfsyncs (answered already).
     bool arrived = woke;
     for (u32 i = 0; arrived && i < r.fit; i++) arrived = bp_take_held(&r);
-    if (arrived) {
+    for (u32 i = 0; arrived && i < pushes; i++) {
         int len = bp_take_request(&r, g_bp_req, SRVCONN_MSIZE);
         arrived = len == 15 && g_bp_req[4] == P9_TFSYNC;
     }

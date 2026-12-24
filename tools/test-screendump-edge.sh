@@ -16,6 +16,9 @@
 # out, comfortably past the 5% threshold) so a drift in the Bonfire
 # palette or the formula shapes surfaces here, not as silent vacuity.
 #
+# Then a capture through a stand-in for QEMU that has no libpng and pads its
+# rows as QEMU does: the PNG and the PPM must hold exactly the pixels it had.
+#
 # Runs anywhere: no QEMU, no VM, no build tree. Exit 0 = regression holds.
 
 set -euo pipefail
@@ -141,8 +144,67 @@ else
     grep "CONSOLE VERIFY FAIL" <<<"$out" | sed 's/^/   | /'
 fi
 
+echo "== a capture from a QEMU without libpng: the pixels, as PNG and as PPM =="
+if python3 -B - "$SCRIPT_DIR" "$tmp" <<'PYEOF'
+import json, os, socket, subprocess, sys, threading
+tools, tmp = sys.argv[1:]
+sys.path.insert(0, os.path.join(tools, "interactive"))
+import gfx_fp
+
+W, H = 7, 5     # 21 bytes a row, which QEMU pads to 24
+want = bytes((x * 31 + y * 7 + c * 90) & 255
+             for y in range(H) for x in range(W) for c in range(3))
+os.chdir(tmp)   # a socket's path is short
+srv = socket.socket(socket.AF_UNIX)
+srv.bind("qmp")
+srv.listen(1)
+
+
+def qemu():
+    while True:
+        c, _ = srv.accept()
+        c.sendall(b'{"QMP": {}}\n')
+        for line in c.makefile():
+            m = json.loads(line)
+            a = m.get("arguments", {})
+            if a.get("format") == "png":
+                c.sendall(b'{"error": {"desc": "Enable PNG support with libpng for screendump"}}\n')
+                continue
+            if m["execute"] == "screendump":
+                with open(a["filename"], "wb") as f:
+                    f.write(b"P6\n%d %d\n255\n" % (W, H))
+                    for y in range(H):
+                        f.write(want[y * W * 3:(y + 1) * W * 3] + b"\xee" * 3)
+            c.sendall(b'{"return": {}}\n')
+
+
+threading.Thread(target=qemu, daemon=True).start()
+bad = 0
+for out, args in (("shot.png", []), ("shot.ppm", ["-P"])):
+    r = subprocess.run([tools + "/screendump.sh", "-s", "qmp", *args, out],
+                       capture_output=True, text=True, timeout=20)
+    if r.returncode:
+        print(f"   FAIL: {out}: {r.stderr.strip()}")
+        bad = 1
+        continue
+    if out.endswith(".png"):
+        w, h, ch, got = gfx_fp.read_png(out)
+    else:
+        data = open(out, "rb").read()
+        w, h, ch, got = W, H, 3, data[len(b"P6\n7 5\n255\n"):]
+    if (w, h, ch, bytes(got)) != (W, H, 3, want) or os.path.exists(out + ".raw.ppm"):
+        print(f"   FAIL: {out}: {w}x{h}, {ch} channels, other pixels, or the raw picture stayed")
+        bad = 1
+sys.exit(bad)
+PYEOF
+then
+    echo "   PASS (as expected)"
+else
+    fail=1
+fi
+
 if [[ "$fail" -ne 0 ]]; then
     echo "test-screendump-edge: REGRESSION BROKEN" >&2
     exit 1
 fi
-echo "test-screendump-edge: OK (the blend-integrity pass is non-vacuous)"
+echo "test-screendump-edge: OK (the blend-integrity pass is non-vacuous, a capture holds its pixels)"

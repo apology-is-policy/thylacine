@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Wed, 23 Dec 2026 04:28:00 +0100
+Subject: [PATCH] net/slirp: the guest need not reach the host's loopback
+
+The host's address in the user network is translated to 127.0.0.1, so any
+program in a guest reaches services on the host that listen on the loopback
+interface alone because they trust whoever is local: a database, a notebook
+server, a debugger's port. libslirp can refuse that
+(SlirpConfig.disable_host_loopback); QEMU had no option for it, and
+restrict=on takes the whole network away.
+
+host-loopback=off sets it. The default stays as it was.
+---
+ net/slirp.c     | 6 ++++--
+ qapi/net.json   | 7 ++++++-
+ qemu-options.hx | 9 ++++++++-
+ 3 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/net/slirp.c b/net/slirp.c
+index 9e9941f..7f88519 100644
+--- a/net/slirp.c
++++ b/net/slirp.c
+@@ -439,7 +439,7 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+                           const char *vnameserver, const char *vnameserver6,
+                           const char *smb_export, const char *vsmbserver,
+                           const char **dnssearch, const char *vdomainname,
+-                          const char *tftp_server_name,
++                          const char *tftp_server_name, bool host_loopback,
+                           Error **errp)
+ {
+     /* default settings according to historic slirp */
+@@ -663,6 +663,7 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+     cfg.vnameserver6 = ip6_dns;
+     cfg.vdnssearch = dnssearch;
+     cfg.vdomainname = vdomainname;
++    cfg.disable_host_loopback = !host_loopback;
+     s->slirp = slirp_new(&cfg, &slirp_cb, s);
+     QTAILQ_INSERT_TAIL(&slirp_stacks, s, entry);
+ 
+@@ -1311,7 +1312,8 @@ int net_init_slirp(const Netdev *netdev, const char *name,
+                          user->bootfile, user->dhcpstart,
+                          user->dns, user->ipv6_dns, user->smb,
+                          user->smbserver, dnssearch, user->domainname,
+-                         user->tftp_server_name, errp);
++                         user->tftp_server_name,
++                         !user->has_host_loopback || user->host_loopback, errp);
+ 
+     while (slirp_configs) {
+         config = slirp_configs;
+diff --git a/qapi/net.json b/qapi/net.json
+index 1a63828..c18c696 100644
+--- a/qapi/net.json
++++ b/qapi/net.json
+@@ -360,6 +360,10 @@
+ #
+ # @tftp-server-name: RFC2132 "TFTP server name" string (Since 3.1)
+ #
++# @host-loopback: whether the guest reaches the host's own loopback
++#     interface at the host's address in the guest network, default
++#     true (since 11.1)
++#
+ # Since: 1.2
+ ##
+ { 'struct': 'NetdevUserOptions',
+@@ -385,7 +389,8 @@
+     '*smbserver': 'str',
+     '*hostfwd':   ['NetdevUserHostForward'],
+     '*guestfwd':  ['NetdevUserGuestForward'],
+-    '*tftp-server-name': 'str' } }
++    '*tftp-server-name': 'str',
++    '*host-loopback': 'bool' } }
+ 
+ ##
+ # @NetdevTapOptions:
+diff --git a/qemu-options.hx b/qemu-options.hx
+index ea85b09..7552d7a 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -2995,7 +2995,7 @@ DEF("netdev", HAS_ARG, QEMU_OPTION_netdev,
+ #ifdef CONFIG_SLIRP
+     "-netdev user,id=str[,ipv4=on|off][,net=addr[/mask]][,host=addr]\n"
+     "         [,ipv6=on|off][,ipv6-net=addr[/int]][,ipv6-host=addr]\n"
+-    "         [,restrict=on|off][,hostname=host][,dhcpstart=addr]\n"
++    "         [,restrict=on|off][,host-loopback=on|off][,hostname=host][,dhcpstart=addr]\n"
+     "         [,dns=addr][,ipv6-dns=addr][,dnssearch=domain][,domainname=domain]\n"
+     "         [,tftp=dir][,tftp-server-name=name][,bootfile=f][,hostfwd=rule][,guestfwd=rule]"
+ #ifndef _WIN32
+@@ -3391,6 +3391,13 @@ SRST
+         will be routed over the host to the outside. This option does
+         not affect any explicitly set forwarding rules.
+ 
++    ``host-loopback=on|off``
++        The host's address in the guest network (10.0.2.2, and its IPv6
++        counterpart) stands for the host's loopback interface, so a guest
++        reaches the services there that listen for the host's own
++        programs only. If this option is off, it does not. The virtual
++        DNS server and the outside work as before. The default is on.
++
+     ``hostname=name``
+         Specifies the client hostname reported by the built-in DHCP
+         server.

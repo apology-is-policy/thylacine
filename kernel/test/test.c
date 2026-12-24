@@ -38,6 +38,7 @@
 #include <thylacine/retain.h>
 #include <thylacine/torpor.h>       // a stall a failing test left armed
 #include <thylacine/devsrv.h>       // the poll hook a failing test left set
+#include <thylacine/handle.h>       // the growth hooks a failing test left armed
 #include <thylacine/poll.h>         // the snapshot bound's test knob, released per test
 #include <thylacine/notes.h>        // test_caught: the interrupt post
 #include <thylacine/proc.h>         // test_dying: a fresh Proc, freed as a ZOMBIE
@@ -1300,6 +1301,7 @@ struct test_case g_tests[] = {
     { "pts.tty_tstp_stop_cont_seam",   test_pts_tty_tstp_stop_cont_seam,   false, NULL },
     { "pts.teardown_hup_cont",         test_pts_teardown_hup_cont,         false, NULL },
     { "pts.interaction_wakes_after_the_table_lock", test_pts_interaction_wakes_after_the_table_lock, false, NULL },
+    { "pts.interaction_wakes_for_a_birth", test_pts_interaction_wakes_for_a_birth, false, NULL },
     { "pts.bind_weighs_shared_taint",  test_pts_bind_weighs_shared_taint,  false, NULL },
     { "proc.legate_teardown_from_zombie_chokepoint",
                                        test_proc_legate_teardown_from_zombie_chokepoint, false, NULL },
@@ -1485,6 +1487,16 @@ struct test_case g_tests[] = {
     { "handles.reservation",           test_handles_reservation,           false, NULL },
     { "handles.dup_lowest",            test_handles_dup_lowest,            false, NULL },
     { "handles.status_word",           test_handles_status_word,           false, NULL },
+    { "handles.grow_lowest_first", test_handles_grow_lowest_first, false, NULL },
+    { "handles.grow_far_number", test_handles_grow_far_number, false, NULL },
+    { "handles.grow_refused_page", test_handles_grow_refused_page, false, NULL },
+    { "handles.grow_peer_in_the_window", test_handles_grow_peer_in_the_window, false, NULL },
+    { "handles.grow_fork_copy", test_handles_grow_fork_copy, false, NULL },
+    { "handles.grow_close_on_exec", test_handles_grow_close_on_exec, false, NULL },
+    { "handles.limit_by_program", test_handles_limit_by_program, false, NULL },
+    { "handles.grow_charges_the_account", test_handles_grow_charges_the_account, false, NULL },
+    { "handles.grow_teardown_releases", test_handles_grow_teardown_releases, false, NULL },
+    { "handles.grow_before_the_allowance_lock", test_handles_grow_before_the_allowance_lock, false, NULL },
     { "burrow.create_close_round_trip",   test_vmo_create_close_round_trip,   false, NULL },
     { "burrow.refcount_lifecycle",        test_vmo_refcount_lifecycle,        false, NULL },
     { "burrow.map_unmap_lifecycle",       test_vmo_map_unmap_lifecycle,       false, NULL },
@@ -2850,6 +2862,7 @@ struct test_case g_tests[] = {
     { "devenv.walk_read",              test_devenv_walk_read,              false, NULL },
     { "devenv.readdir_type_byte",      test_devenv_readdir_type_byte,      false, NULL },
     { "devenv.stat_native_shapes",     test_devenv_stat_native_shapes,     false, NULL },
+    { "devenv.mounted_root_is_the_callers", test_devenv_mounted_root_is_the_callers, false, NULL },
     { "devenv.open_binds_opener",      test_devenv_open_binds_opener,      false, NULL },
     { "devenv.create_binds_creator",   test_devenv_create_binds_creator,   false, NULL },
     { "devenv.unopened_id_needs_its_env", test_devenv_unopened_id_needs_its_env, false, NULL },
@@ -2950,6 +2963,7 @@ struct test_case g_tests[] = {
     { "devsrv.registry_full",          test_devsrv_registry_full,          false, NULL },
     { "devsrv.registry_full_tombstone_rebinds", test_devsrv_registry_full_tombstone_rebinds, false, NULL },
     { "devsrv.post_rollback",          test_devsrv_post_rollback,          false, NULL },
+    { "devsrv.post_grows_the_table",   test_devsrv_post_grows_the_table,   false, NULL },
     { "devsrv.registry_lifecycle",     test_devsrv_registry_lifecycle,     false, NULL },
     { "devsrv.svc_ref_holds_registry", test_devsrv_svc_ref_holds_registry, false, NULL },
     { "devsrv.post_listener",          test_devsrv_post_listener,          false, NULL },
@@ -3511,6 +3525,7 @@ struct test_case g_tests[] = {
                                        test_9p_client_loom_link_outlives_its_entry, false, NULL },
     { "9p_client.loom_read_e2e",       test_9p_client_loom_read_e2e,       false, NULL },
     { "9p_client.loom_write_e2e",      test_9p_client_loom_write_e2e,      false, NULL },
+    { "9p_client.weft_sync_says_the_servers_errno", test_9p_client_weft_sync_says_the_servers_errno, false, NULL },
     { "9p_client.loom_weft_read_e2e",  test_9p_client_loom_weft_read_e2e,  false, NULL },
     { "9p_client.loom_weft_write_e2e", test_9p_client_loom_weft_write_e2e, false, NULL },
     { "9p_client.loom_weft_hybrid_fallback",
@@ -3777,6 +3792,10 @@ struct test_case g_tests[] = {
                                                                            false, NULL },
     { "dev9p.dirfid_reissue_at_the_share",
                                        test_dev9p_dirfid_reissue_at_the_share, false, NULL },
+    { "dev9p.lookup_through_a_mount_at_the_share",
+                                       test_dev9p_lookup_through_a_mount_at_the_share, false, NULL },
+    { "dev9p.lookup_through_a_mount_of_a_dead_session",
+                                       test_dev9p_lookup_through_a_mount_of_a_dead_session, false, NULL },
     { "dev9p.create_invalidates_negative_dentry",
                                        test_dev9p_create_invalidates_negative_dentry,
                                                                            false, NULL },
@@ -3853,6 +3872,8 @@ struct test_case g_tests[] = {
                                        test_dev9p_image_keeps_charge_while_open, false, NULL },
     { "dev9p.image_hands_over_every_fid",
                                        test_dev9p_image_hands_over_every_fid, false, NULL },
+    { "dev9p.open_through_a_mount_keeps_its_source",
+                                       test_dev9p_open_through_a_mount_keeps_its_source, false, NULL },
     { "dev9p.reclaim_gives_back_a_kept_opens_directory",
                                        test_dev9p_reclaim_gives_back_a_kept_opens_directory, false, NULL },
     { "dev9p.cached_open_loose_stale", test_dev9p_cached_open_loose_stale, false, NULL },
@@ -4166,6 +4187,7 @@ struct test_case g_tests[] = {
     { "9p_srvconn_transport.kernel_attached_skips_teardown_on_handle_close", test_9p_srvconn_transport_kernel_attached_skips_teardown_on_handle_close, false, NULL },
     { "9p_srvconn_transport.send_preserves_caller_deadline", test_9p_srvconn_transport_send_preserves_caller_deadline, false, NULL },
     { "9p_srvconn_transport.recv_ready_tracks_s2c",         test_9p_srvconn_transport_recv_ready_tracks_s2c,         false, NULL },
+    { "9p_srvconn_transport.gone_when_the_server_goes",     test_9p_srvconn_transport_gone_when_the_server_goes,     false, NULL },
     { "9p_srvconn_transport.devgone_posts_nodev_cqe",       test_9p_srvconn_transport_devgone_posts_nodev_cqe,       false, NULL },
     { "9p_srvconn_transport.transport_err_posts_eio_cqe",   test_9p_srvconn_transport_transport_err_posts_eio_cqe,   false, NULL },
     { "9p_srvconn_transport.sender_meets_the_gone_server_async", test_9p_srvconn_transport_sender_meets_the_gone_server_async, false, NULL },
@@ -4285,6 +4307,7 @@ struct test_case g_tests[] = {
     { "mycelium.offer_refusals",                              test_mycelium_offer_refusals,                      false, NULL },
     { "mycelium.offer_limits",                                test_mycelium_offer_limits,                        false, NULL },
     { "mycelium.claim_refusals",                              test_mycelium_claim_refusals,                      false, NULL },
+    { "mycelium.claim_grows_the_table",                       test_mycelium_claim_grows_the_table,               false, NULL },
     { "mycelium.drop",                                        test_mycelium_drop,                                false, NULL },
     { "mycelium.who_pays",                                    test_mycelium_who_pays,                            false, NULL },
     { "mycelium.offer_then_install",                          test_mycelium_offer_then_install,                  false, NULL },
@@ -4363,6 +4386,7 @@ struct test_case g_tests[] = {
     { "poll.pipe_hangup_under_a_client_lock_owes_its_walk", test_poll_pipe_hangup_under_a_client_lock_owes_its_walk, false, NULL },
     { "poll.pipe_room_walk_under_a_client_lock_is_owed", test_poll_pipe_room_walk_under_a_client_lock_is_owed, false, NULL },
     { "poll.await_yields_to_a_drainer_on_its_cpu", test_poll_await_yields_to_a_drainer_on_its_cpu, false, NULL },
+    { "poll.select_waits_past_a_hangup",        test_poll_select_waits_past_a_hangup,        false, NULL },
     { "poll.sleep_for_waits",                   test_poll_sleep_for_waits,                   false, NULL },
     { "sys_pipe.allocates_two_distinct_spoor_handles", test_sys_pipe_allocates_two_distinct_spoor_handles, false, NULL },
     { "sys_pipe.proc_free_releases_handles",           test_sys_pipe_proc_free_releases_handles,           false, NULL },
@@ -4471,6 +4495,8 @@ struct test_case g_tests[] = {
     { "birth_hold.validate_req",               test_birth_hold_validate_req,               false, NULL },
     { "birth_hold.publication_mark",           test_birth_hold_publication_mark,           false, NULL },
     { "birth_hold.released_predicate",         test_birth_hold_released_predicate,         false, NULL },
+    { "birth_hold.susp_follows_the_spawner",   test_birth_hold_susp_follows_the_spawner,   false, NULL },
+    { "birth_hold.lone_resume_ends_the_wait", test_birth_hold_lone_resume_ends_the_wait, false, NULL },
     { "birth_hold.parked_wakes_birth_wait",    test_birth_hold_parked_wakes_birth_wait,    false, NULL },
     { "birth_hold.orphan_rule",                test_birth_hold_orphan_rule,                false, NULL },
     { "birth_hold.birth_wait_survives_latch",  test_birth_hold_birth_wait_survives_latch,  false, NULL },
@@ -4501,6 +4527,12 @@ struct test_case g_tests[] = {
     { "spawn_root.the_directory_itself",       test_spawn_root_the_directory_itself,       false, NULL },
     { "spawn_root.a_union",                    test_spawn_root_a_union,                    false, NULL },
     { "spawn_root.a_service_file_stays",       test_spawn_root_a_service_file_stays,       false, NULL },
+    { "spawn_job.a_group",                     test_spawn_job_a_group,                     false, NULL },
+    { "spawn_job.a_terminal",                  test_spawn_job_a_terminal,                  false, NULL },
+    { "spawn_job.where_its_parent_is",         test_spawn_job_where_its_parent_is,         false, NULL },
+    { "spawn_job.the_tail",                    test_spawn_job_the_tail,                    false, NULL },
+    { "spawn_job.a_session",                    test_spawn_job_a_session,                    false, NULL },
+    { "spawn_job.a_refused_session",            test_spawn_job_a_refused_session,            false, NULL },
     { "userspace.stratumd_stub_round_trip",            test_stratumd_stub_round_trip,                      false, NULL },
     { "userspace.stratumd_stub_fs_round_trip",         test_stratumd_stub_fs_round_trip,                   false, NULL },
     { "userspace.stratumd_stub_walk_round_trip",       test_stratumd_stub_walk_round_trip,                 false, NULL },
@@ -4715,6 +4747,12 @@ struct test_case g_tests[] = {
     { "stalk.cross_mount_chain",       test_stalk_cross_mount_chain,       false, NULL },
     { "stalk.cross_mount_no_leak",     test_stalk_cross_mount_no_leak,     false, NULL },
     { "stalk.cross_mount_reason",      test_stalk_cross_mount_reason,      false, NULL },
+    { "stalk.cross_takes_no_fid",      test_stalk_cross_takes_no_fid,     false, NULL },
+    { "stalk.crossed_answer_fid",      test_stalk_crossed_answer_has_its_own_fid, false, NULL },
+    { "stalk.opened_source_not_lent",  test_stalk_opened_source_is_not_lent, false, NULL },
+    { "stalk.lent_spoor",              test_stalk_lent_spoor,             false, NULL },
+    { "stalk.cross_parity",            test_stalk_cross_parity,           false, NULL },
+    { "stalk.depth_cap_through_a_mount", test_stalk_depth_cap_through_a_mount, false, NULL },
     { "stalk.union_walk",              test_stalk_union_walk,              false, NULL },
     { "stalk.union_order",             test_stalk_union_order,             false, NULL },
     { "stalk.union_xskip",             test_stalk_union_xskip,             false, NULL },
@@ -5222,6 +5260,12 @@ void test_run_all(void) {
             uart_puts(") ");
             if (!current_test->failed)
                 test_fail("test left global console state armed (see LEAKED-STATE)");
+        }
+
+        if (handle_grow_disarm_for_test()) {
+            uart_puts("GROW-HOOK-ARMED ");
+            if (!current_test->failed)
+                test_fail("test left a handle table's growth hook armed (see GROW-HOOK-ARMED)");
         }
 
         // A charge and its return no longer pair. Nothing else would say so, because at

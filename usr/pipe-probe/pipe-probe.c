@@ -91,8 +91,9 @@ int main(void) {
         return 1;
     }
 
-    // A full table is EMFILE, with one number left too; with two there is a pipe.
-    enum { MOST = 1024, FULL = -24 };
+    // A full table is EMFILE, with one number left too; with two there is a pipe. MOST is
+    // the largest table a program may have, a system service's.
+    enum { MOST = 16384, FULL = -24 };
     static long held[MOST];
     long n = 0, last = 0, rd2 = -1, wr2 = -1;
     while (n < MOST && (last = t_dup(rd, T_RIGHT_READ)) >= 0) held[n++] = last;

@@ -11,7 +11,7 @@ locks: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-14
-updated: 2026-12-01
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -73,7 +73,8 @@ from one source.
 
 - `macline` (pure, no_std): `put`/`put_hello` encode, `Parser` reassembles frames from any
   pieces (the type is judged before the body arrives; a size under 9 or over this end's
-  `maxframe` is malformed), and `Line` checks each frame against the rules for its end
+  `maxframe` is malformed) and gives back at each `push` what was read before it, since a
+  stream need never pause at the end of a frame, and `Line` checks each frame against the rules for its end
   (`End::Driver` refuses OPEN and RESET and anything before the app's HELLO; `End::App`
   discards frames until the driver's HELLO). `Chan` is `Open`, `SentClose` or `GotClose`.
 - `virtio_serial::console` (pure): the control protocol. DEVICE_ADD of a port inside the queues

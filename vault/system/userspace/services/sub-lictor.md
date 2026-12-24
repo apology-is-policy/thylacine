@@ -71,7 +71,7 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
 
@@ -363,7 +363,8 @@ a display event: a stall at that step must not set the scale to 100
 **What the device scans, as the proxy knows it.** A scanout command whose
 deadline passes may still be executed, and the broker parks its resource for
 that reason (`condemn_if_stalled`). The proxy keeps the other half of the same
-fact for its client: `Gpu::scanout_unsettled`. Each of the three scanout
+fact for its client: `Gpu::scanout_unsettled`, and beside it `Gpu::scanout_off_owed`, that a
+command to turn the display off was not accepted and no scanout command has been since. Each of the three scanout
 commands (`set_scanout`, `set_scanout_blob`, `set_scanout_blob_then_flush`)
 is read against its own request: every reply carries
 the broker's stall count as the request began (`Stats::stalls_begun`) beside
@@ -793,22 +794,48 @@ and with it every program's display, for the job's length. The park was also the
 brake on a program that allocates and frees in a loop under one job, so the brake is
 now a charge: `Objects::host_room` counts a context's host objects by bytes (up to
 `limits::CTX_HOSTMEM_MAX`) and by number (`CTX_HOST_OBJECTS`) from the mint until the
-ledger entry is gone, those given back included, and refuses the next mint with
-`TooManyResources` before anything is made. A context that owes nothing is judged by
-the compositor's own budget alone. The cost: a program near its budget may be told it
-is out of memory until its frames in flight end.
+ledger entry is gone, those given back included. The answer is a `Room`: `Later` when the
+mint fits once what the context gave back is gone, which the client asks again for by the
+clock, and `No` (`TooManyResources`) when it does not. Nothing is made either way. A
+context that owes nothing is judged by the compositor's own budget alone. Only a free that
+is still to come counts as one: `Gpu::frees_coming` names them (a debt, a ring that waits for
+its last mapping or for the display, and what was freed since the ledger last heard), and it
+is asked only where the answer would be `Later`. An entry whose free was given up stays in
+the ledger for the life of the service, and nobody is told to wait for it. Nor for one that a
+poisoned chain can reach (`gpu_api::frees_that_come`): its free is not tried while the poison lasts,
+which is until the lost chain comes back after all. An entry that the device freed and
+whose context links are still owed counts as that debt does.
+
+`Error::Later` has a second source, `gpu_api::create_waits`: a blob create that names a
+client's memory object, while a chain of its context is parked. The client's driver sent the
+wait for the allocation as such a chain, and the create, a synchronous command, would pass
+it. Both answers say that nothing was sent; [[sub-tapestryd]] makes them `E_AGAIN`.
 
 A virgl texture or buffer is charged too, to the program that asked for it (vote M117,
 2026-12-22). `ResourceCreate3d` names the `payer`: the peer process of the client's
 connection, or 0 for the compositor's own. `texture::host_bytes` computes what the host
 keeps from the shape, since the backing a client declares may be one page, and
 `Objects::texture_room` refuses a create past `limits::PROGRAM_TEXTURE_MAX` for one
-program or `TEXTURE_MAX` for all, with `TooManyResources` and nothing made. The
+program or `TEXTURE_MAX` for all, with `TooManyResources` and nothing made, or with
+`Later` when only what the program itself gave back, and is still to go, is in the way.
+`TextureRoom` asks that question alone, with the shape and the payer and nothing to make,
+for a client that was told `Later` before. The
 compositor's textures count in the whole and are never refused. The charge ends with the
 ledger entry. `TextureUse` answers what all have now, and the most that one program and
 that all have had. Not counted: what a command stream makes by itself, and a freed
 texture that a stream's view still holds, because Lictor reads no stream. A process that a
 program starts pays for itself (GPU-DESIGN 4.5.15).
+
+The ledger (`objects.rs`) has `MAX_OBJECTS` places, in two parts. `limits::PROGRAM_OBJECTS`
+is the sum of what the compositor admits for its clients: 8 contexts, each with 1024
+textures and buffers (`CTX_BUFFERS`) and 336 host objects. `COMPOSITOR_OBJECTS` (2048) is
+for the compositor's own, and `Objects::enter` refuses a program's object before it takes
+one of those. An object is a program's when it has a payer or was made in a context
+(`reserve_texture`, `reserve_in`); a context, a surface's slot and a ring in guest memory
+are the compositor's. A refusal for want of a place is `TooManyResources`, as the shares
+are; a wrong request is still `BadField`. A host test compares the size with the number of
+handles that the kernel allows a system service, since a backing keeps one open
+(`handles` in `tools/warp-host.sh` fills four contexts on a device).
 
 Another client's poison reaches nothing of this one's, so it refuses and parks nothing
 here (`tools/warp/warp-poison-retire.exp`). Scoping relies on the host resolving a

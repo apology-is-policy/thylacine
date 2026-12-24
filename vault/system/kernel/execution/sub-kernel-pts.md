@@ -12,7 +12,7 @@ hazards: []
 abis: [abi-pty-interaction]
 design: ["docs/PTY-DESIGN.md section 3"]
 created: 2026-08-03
-updated: 2026-11-14
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -46,6 +46,8 @@ is machinery in service of it.
 | `pts_tty_signal(server, id, class)` | the server's **sole** signal authority; returns the affected count |
 | `pts_tty_acquire(p, cn, qid)` | the POSIX controlling-terminal acquisition |
 | `pts_tty_set_fg` / `get_fg` | `tcsetpgrp` / `tcgetpgrp` |
+| `pts_tty_may_set_fg(p, cn, qid)` | what `set_fg` would answer about the terminal, with nothing changed: a spawn asks it before a child exists |
+| `pts_tty_seat_fg_locked(cn, qid, sid, pgid, wakes)` | the seat for a child just linked, under [[lock-proc-table]]; a terminal that has ended or that `sid` no longer controls is left alone |
 | `pts_tty_cont(p, cn, qid, pgid)` | the shell's `fg`/`bg` resume |
 
 The three mutating registry calls are gated on the **minting server's pid**;
@@ -196,7 +198,7 @@ and snapshot-then-fan paths keep process-table acquisition out from under pts.
 Interaction instead acquires lifecycle first and then pts; poll registration
 may acquire the poll-list lock under pts. See the lock note for wake pins.
 
-Three things read process state, and each one solves the ordering differently,
+Five things read process state, and each one solves the ordering differently,
 which is worth seeing side by side:
 
 | Site | Solution |
@@ -205,8 +207,9 @@ which is worth seeing side by side:
 | the foreground-group membership gate | check **before** taking the lock, accept a benign race |
 | acquisition's liveness question | **not checked at all** — see Caveats |
 | interaction admission | hold lifecycle then pts across the complete live-membership/epoch comparison |
+| a birth with the terminal | hold lifecycle then pts: the child was linked into the group in the same hold, so the group has a live member |
 
-The first two are correct and argued. The third is the gap.
+The third is the gap; the others are correct and argued.
 
 The caller's own session id is read outside the lock in acquisition and in the
 terminal calls. That is sound because a session id is self-stable: only
@@ -344,7 +347,10 @@ cross-server authority matrix, the binding-row exhaustion, the torn-connection
 reclaim, `pts.tty_acquire_matrix` (including the inherit-not-steal case and the
 one-terminal-per-session refusal), `pts.tty_set_get_fg_matrix`,
 `pts.tty_signal_routing` (including the hangup dual target),
-`pts.tty_tstp_stop_cont_seam`, and `pts.teardown_hup_cont`.
+`pts.tty_tstp_stop_cont_seam`, and `pts.teardown_hup_cont`. A child born with the
+terminal is `spawn_job.a_terminal`'s ([[sub-kernel-proc]]): the seat, a terminal of
+another session, one that ends between the question and the birth, and a refused
+child that takes nothing.
 
 **Not covered:** the dead-session acquisition refusal above, and the
 leader-death hangup that does not exist. Both are absences, and a test suite
@@ -406,11 +412,12 @@ may hold any number of hooks, and that lock masks IRQs ([[spec-poll-owed]]).
 bindings to wake in the caller's `struct pts_wakes` -- pool slot indices, at most
 one per slot per call, 68 bytes on the exit and exec frames -- each holding its
 wake pin, and every holder (`proc_pts_interaction`, `setsid`, `setpgid`, the two
-zombie paths, the exec swap) runs `pts_interaction_wake` after its release. Test
+zombie paths, the exec swap, the fork's publication) runs `pts_interaction_wake` after its release. Test
 `pts.interaction_wakes_after_the_table_lock` puts 33 hooks on one binding and
 records at the walk's batch boundaries that the table lock is free and IRQs are
 on, for an APP ACK and for a nominated member's `setsid`
-([[chg-2026-10-29-aux-corona-join]]).
+([[chg-2026-10-29-aux-corona-join]]). `pts.interaction_wakes_for_a_birth` does the same
+for a child born with the terminal, which also moves the foreground epoch.
 
 Kernel regressions in `test_pts.c` cover role/seal checks, epochs, true lifecycle
 hooks, watch readiness/retirement and bounded retired capacity. Real SrvConn-backed

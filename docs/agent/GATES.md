@@ -303,6 +303,29 @@ tools/test-interactive.sh ls-ci         # one scenario by name
 sudo tools/sigwatch.sh --selftest       # prove it, then
 sudo tools/sigwatch.sh                  # watch -> build/sigwatch.jsonl
 
+# The Mac app (macrunner/, docs/MAC-RUNNER.md; macOS on Apple silicon). Run them for a change to
+# the app, to our QEMU's patches or build, and to tools/run-vm.sh's machine: machine.py holds the
+# app's machine against that script. What each proves and is blind to: the vault notes
+# gate-mac-app-helper, gate-mac-app-boot and gate-macrunner-headless. service.sh and boot.sh want
+# the build directory of a guest (a ci image) and clone its images; boot.sh boots three of them and
+# takes about 9 minutes, or name its legs. No other machine of the same bundle may run meanwhile.
+macrunner/helper/build.sh               # our QEMU, as a service and as a plain program
+macrunner/bundle.sh --guest build --developer   # the app with it, and a guest for boot.sh's first run
+cargo test --locked --manifest-path macrunner/app/Cargo.toml
+M=build/macrunner
+macrunner/app/test/machine.py $M/Thylacine.app/Contents/MacOS/Thylacine  # its machine is run-vm.sh's
+macrunner/helper/test/abort.sh          # accesses QEMU cannot carry out end in the guest
+macrunner/helper/test/net.py            # no way from the guest's network to the Mac's loopback
+macrunner/helper/test/leave.py          # a vCPU leaves the guest when asked, and a busy one is left alone
+macrunner/helper/test/angle.sh          # OpenGL in the helper, without a machine
+macrunner/helper/test/bounds.py         # what a guest can have QEMU write and try in turn
+macrunner/helper/test/renew.py build    # a guest goes on while its memory is taken and given back
+THYLACINE_QEMU=$M/helper/qemu-system-aarch64 THYLACINE_MAC_APP=$M/app/release/thylacine-mac \
+    macrunner/app/test/headless.sh      # the window and its input, against a QEMU with no guest
+macrunner/app/test/service.sh build     # what the service refuses, and one that never answers
+macrunner/app/test/boot.sh build        # a guest from start to end, restarts, a full disk, the first run
+macrunner/app/test/pack.py              # what pack-guest.py refuses, and that it packs what is there
+
 # Launch a dev VM
 tools/run-vm.sh
 

@@ -277,12 +277,14 @@ static const char *dma_retention(struct Proc *p, const struct MemoryAccount *min
         DR(PAID == 0u && test_retained_same(&now), "and leaves nothing");
     }
     u32 slots = 0;
-    for (hidx_t at_h = 0; at_h < PROC_HANDLE_MAX; at_h++) slots += handle_reserve(p, at_h) == at_h;
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
+    for (hidx_t at_h = 0; at_h < HANDLE_TEST_LIMIT; at_h++) slots += handle_reserve(p, at_h) == at_h;
     struct test_retained full = test_retained_now();
     hidx_t h = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd);
     bool even = PAID == 0u;
-    for (hidx_t at_h = 0; at_h < PROC_HANDLE_MAX; at_h++) handle_unreserve(p, at_h);
-    DR(slots == PROC_HANDLE_MAX && h == -T_E_MFILE && even, "a handle with no slot left costs nothing");
+    for (hidx_t at_h = 0; at_h < HANDLE_TEST_LIMIT; at_h++) handle_unreserve(p, at_h);
+    handle_table_limit_for_test(p, 0);
+    DR(slots == HANDLE_TEST_LIMIT && h == -T_E_MFILE && even, "a handle with no slot left costs nothing");
     DR(test_retained_now().members == full.members, "nor stays in a list");
     h = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd);
     DR(h >= 0, "a handle");

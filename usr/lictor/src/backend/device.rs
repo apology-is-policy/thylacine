@@ -3,7 +3,7 @@
 //! layer resolves them into device resources and pinned backing addresses.
 use alloc::vec::Vec;
 use libdriver::Error;
-use crate::{limits::CTX_HOSTMEM_MAX, texture::{host_bytes, Shape}, objects::{free_run, Objects, Kind, Retirement, TRUSTED_ID_START}, gpu_api::*, wire::Wire};
+use crate::{limits::CTX_HOSTMEM_MAX, texture::{host_bytes, Shape}, objects::{free_run, Objects, Kind, Retirement, Room, TRUSTED_ID_START}, gpu_api::*, wire::Wire};
 use super::{gpu::Gpu, import::Pin};
 #[derive(Clone, Copy)]
 pub enum Presentation {
@@ -569,18 +569,41 @@ impl Device {
         Ok(())
     }
     fn reserve(&mut self, id: u32, kind: Kind) -> Result<(), Error> {
-        self.objects.reserve(self.owner, id, kind).map_err(|_| Error::BadField)
+        self.objects.reserve(self.owner, id, kind).map_err(Error::from)
+    }
+    /// Whether there is room, asked with what the device is still to let go of. The list
+    /// is made only for a program that would be told to wait. An entry whose links are
+    /// owed is on its way out as that debt is, and not once the debt was given up.
+    fn room(&self, ask: impl Fn(&dyn Fn(u32) -> bool) -> Room) -> Room {
+        match ask(&|_| true) {
+            Room::Later => {
+                let mut coming = self.gpu.frees_coming(|ctx| self.objects.held_by(ctx));
+                coming.extend(self.retiring.iter().filter(|r| r.done && !r.unlinking).map(|r| r.resource));
+                coming.sort_unstable();
+                ask(&|id| coming.binary_search(&id).is_ok())
+            }
+            sure => sure,
+        }
     }
     fn reserve_in(&mut self, id: u32, ctx: u32, len: u32) -> Result<(), Error> {
-        // Nothing is made: the compositor answers its client "out of memory".
-        if !self.objects.host_room(ctx, len.into()) { return Err(Error::TooManyResources); }
-        self.objects.reserve_in(self.owner, id, ctx, len.into()).map_err(|_| Error::BadField)
+        self.room(|coming| self.objects.host_room(ctx, len.into(), coming)).admit()?;
+        self.objects.reserve_in(self.owner, id, ctx, len.into()).map_err(Error::from)
     }
-    /// Room for a texture or a buffer that the device keeps in the host's memory (vote M117).
-    fn reserve_texture(&mut self, id: u32, payer: u64, shape: Shape) -> Result<(), Error> {
+    /// Nothing is sent: tapestryd serves everybody, so its request is not held here.
+    fn create_turn(&self, ctx: u32, blob: u64) -> Result<(), Error> {
+        if self.gpu.create_waits(ctx, blob) { return Err(Error::Later); }
+        Ok(())
+    }
+    /// Room for a texture or a buffer that the device keeps in the host's memory (vote
+    /// M117): the bytes it takes.
+    fn texture_room(&self, payer: u64, shape: Shape) -> Result<u64, Error> {
         let bytes = host_bytes(&shape);
-        if !self.objects.texture_room(payer, bytes) { return Err(Error::TooManyResources); }
-        self.objects.reserve_texture(self.owner, id, payer, bytes).map_err(|_| Error::BadField)
+        self.room(|coming| self.objects.texture_room(payer, bytes, coming)).admit()?;
+        Ok(bytes)
+    }
+    fn reserve_texture(&mut self, id: u32, payer: u64, shape: Shape) -> Result<(), Error> {
+        let bytes = self.texture_room(payer, shape)?;
+        self.objects.reserve_texture(self.owner, id, payer, bytes).map_err(Error::from)
     }
     /// A failed command left nothing on the device when no stall began
     /// across it and the engine lives: refused before staging, or refused by
@@ -1081,6 +1104,7 @@ impl Device {
             Request::CreateHost3dBlob { resource_id, ctx_id, blob_flags, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
                 if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
+                self.create_turn(ctx_id, blob_id)?;
                 self.reserve_in(resource_id, ctx_id, len)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.create_host3d_blob(resource_id, ctx_id, blob_flags, len, blob_id);
@@ -1096,6 +1120,7 @@ impl Device {
             Request::MintHost3dRing { res_id, ctx_id, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
                 if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
+                self.create_turn(ctx_id, blob_id)?;
                 self.reserve_in(res_id, ctx_id, len)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id);
@@ -1161,7 +1186,7 @@ impl Device {
             Request::CtxAttachResource { ctx_id, resource_id } => {
                 self.check(resource_id, Kind::Resource)?;
                 self.check(ctx_id, Kind::Context)?;
-                self.objects.attach(self.owner, ctx_id, resource_id).map_err(|_| Error::BadField)?;
+                self.objects.attach(self.owner, ctx_id, resource_id).map_err(Error::from)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.ctx_attach_resource(ctx_id, resource_id);
                 // Linked before the device answers; a failure that left
@@ -1202,6 +1227,7 @@ impl Device {
             Request::CreatePresentable { res_id, ctx_id, len, blob_id } => {
                 self.check(ctx_id, Kind::Context)?;
                 if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
+                self.create_turn(ctx_id, blob_id)?;
                 self.reserve_in(res_id, ctx_id, len)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.create_presentable(res_id, ctx_id, len, blob_id);
@@ -1412,6 +1438,9 @@ impl Device {
             Request::TextureUse => {
                 let (all, program_peak, all_peak) = self.objects.texture_census();
                 TextureUse { all, program_peak, all_peak }.put(&mut out);
+            }
+            Request::TextureRoom { target, format, width, height, depth, array_size, last_level, nr_samples, payer } => {
+                self.texture_room(payer, Shape { target, format, width, height, depth, array_size, last_level, nr_samples }).map(|_| ()).put(&mut out);
             }
             Request::InputInfo { .. } => {
                 return Err(Error::BadField);

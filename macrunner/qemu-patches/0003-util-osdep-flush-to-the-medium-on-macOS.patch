@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Tue, 22 Dec 2026 23:45:18 +0100
+Subject: [PATCH] util/osdep: flush to the medium on macOS
+
+A guest that sends a flush has been told that what it wrote before is
+stable. On macOS fsync() and fdatasync() only hand the data to the drive,
+which may write it in any order, so after a power cut a file system in the
+guest can find a later write without an earlier one (fsync(2) says so).
+F_FULLFSYNC is what Apple's own virtual machines do by default.
+---
+ util/osdep.c | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/util/osdep.c b/util/osdep.c
+index 4a8b8b5..2f671a7 100644
+--- a/util/osdep.c
++++ b/util/osdep.c
+@@ -613,7 +613,25 @@ writev(int fd, const struct iovec *iov, int iov_cnt)
+  */
+ int qemu_fdatasync(int fd)
+ {
+-#ifdef CONFIG_FDATASYNC
++#if defined(__APPLE__)
++    /*
++     * fsync() and fdatasync() leave the data in the drive's own cache here,
++     * from where it may reach the medium in any order. F_FULLFSYNC does not;
++     * a file system that has no such thing gets what it has, and it is said.
++     */
++    if (fcntl(fd, F_FULLFSYNC) == 0) {
++        return 0;
++    }
++    if (errno != ENOTSUP && errno != EOPNOTSUPP && errno != ENOTTY &&
++        errno != EINVAL) {
++        return -1;
++    }
++    warn_report_once("a disk image is on a file system that cannot flush to"
++                     " the medium (F_FULLFSYNC: %s). After a power cut the"
++                     " guest may miss what it was told is safe",
++                     strerror(errno));
++    return fsync(fd);
++#elif defined(CONFIG_FDATASYNC)
+     return fdatasync(fd);
+ #else
+     return fsync(fd);

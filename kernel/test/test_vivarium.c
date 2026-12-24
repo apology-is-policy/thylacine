@@ -18,7 +18,7 @@
 //   vivarium.stat_to_linux          88B -> 128B, incl. the I-13 no-leak property
 //   vivarium.fstatat_domain         the AT_* domain; AT_FDCWD-only is structural
 //   vivarium.mmap_domain            the anon-private domain; PROT_EXEC refused
-//   vivarium.pselect6_decide        the domain + the PROC_HANDLE_MAX nfds clamp
+//   vivarium.pselect6_decide        the domain + the nfds clamp to the table
 //   vivarium.fdset_bytes            FDS_BYTES -- Linux's 8-byte-granular copy
 //   vivarium.fdset_to_pollfds       3 fd_sets -> pollfds; exceptfds DECLINES
 //   vivarium.pollfds_to_fdset       the asymmetric reverse map; a count of BITS
@@ -32,7 +32,7 @@
 
 #include <thylacine/syscall.h>
 #include <thylacine/types.h>
-#include <thylacine/handle.h>       // V-5c-2: PROC_HANDLE_MAX, asserted BY NAME
+#include <thylacine/handle.h>
 #include <thylacine/notes.h>        // V-6b: the canonical note-name literals
 #include <thylacine/proc.h>         // L-6b: WAIT_*, so the collision is asserted
 #include <thylacine/rendez.h>       // the TSLEEP_* outcomes a sleep row judges
@@ -253,7 +253,7 @@ void test_vivarium_mmap_descriptor_errnos(void) {
     hidx_t wfd = handle_alloc(p, KOBJ_SPOOR, RIGHT_WRITE, devzero.attach(""));
     hidx_t ofd = viv_opath_handle(p, &devzero);
     const u64 fixed = EXEC_USER_BURROW_BASE + 0x200000ull;
-    const u64 none  = (u64)PROC_HANDLE_MAX - 1u;
+    const u64 none  = (u64)HANDLE_TEST_LIMIT - 1u;
     s64 m[4] = {0, 0, 0, 0}, f[4] = {0, 0, 0, 0};
     struct Handle probe;
     bool empty = handle_get(p, (hidx_t)none, &probe) < 0;
@@ -444,7 +444,7 @@ void test_vivarium_mmap_order_is_linux(void) {
     hidx_t rfd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, devnull.attach(""));
     hidx_t wfd = handle_alloc(p, KOBJ_SPOOR, RIGHT_WRITE, devnull.attach(""));
     hidx_t ofd = viv_opath_handle(p, &devnull);
-    const u64 none  = (u64)PROC_HANDLE_MAX - 1u;
+    const u64 none  = (u64)HANDLE_TEST_LIMIT - 1u;
     const u64 fixed = EXEC_USER_BURROW_BASE + 0x200000ull;
     const u64 R     = VIV_PROT_READ;
     const u64 RW    = VIV_PROT_READ | VIV_PROT_WRITE;
@@ -3610,21 +3610,21 @@ void test_vivarium_pselect6_decide(void) {
     s32 err = -1;
     u32 n   = 99;
 
-    TEST_ASSERT(vivarium_pselect6_decide(8, &n, &err), "8 fds, no sigmask, served");
+    TEST_ASSERT(vivarium_pselect6_decide(8, 1024, &n, &err), "8 fds, no sigmask, served");
     TEST_ASSERT(err == 0 && n == 8, "nfds passes through untouched");
 
-    TEST_ASSERT(vivarium_pselect6_decide(0, &n, &err), "nfds == 0 is served");
+    TEST_ASSERT(vivarium_pselect6_decide(0, 1024, &n, &err), "nfds == 0 is served");
     TEST_ASSERT(n == 0, "as zero -- the caller routes it to the sleep");
 
     // nfds is an int, so negative is reachable and IS a bad value.
     err = -1;
-    TEST_ASSERT(!vivarium_pselect6_decide((u64)(s64)-1, &n, &err),
+    TEST_ASSERT(!vivarium_pselect6_decide((u64)(s64)-1, 1024, &n, &err),
                 "negative nfds refused (sign-extended -- what musl passes)");
     // V-5d F3. The SAME -1 left merely ZERO-extended, which a different libc or
     // a hand-rolled wrapper may produce. Before the truncation this read as
-    // 4294967295 -- positive, therefore CLAMPED to PROC_HANDLE_MAX and served,
+    // 4294967295 -- positive, therefore CLAMPED to the table and served,
     // so select(-1, ...) worked on one toolchain and was EINVAL on another.
-    TEST_ASSERT(!vivarium_pselect6_decide(0x00000000FFFFFFFFull, &n, &err),
+    TEST_ASSERT(!vivarium_pselect6_decide(0x00000000FFFFFFFFull, 1024, &n, &err),
                 "negative nfds refused (zero-extended -- the same -1)");
     TEST_EXPECT_EQ(err, (s32)T_E_INVAL, "and it is EINVAL, not a clamp");
     TEST_ASSERT(err == T_E_INVAL, "as EINVAL");
@@ -3633,19 +3633,23 @@ void test_vivarium_pselect6_decide(void) {
     // error. A bit above the fd table names an fd that cannot exist, so Linux
     // simply does not scan it -- and neither do we.
     err = -1;
-    TEST_ASSERT(vivarium_pselect6_decide(100000, &n, &err),
+    TEST_ASSERT(vivarium_pselect6_decide(100000, 1024, &n, &err),
                 "an absurd nfds is CLAMPED, not refused -- Linux does not error here");
-    TEST_ASSERT(n == PROC_HANDLE_MAX, "clamped to the fd table, not to FD_SETSIZE");
+    TEST_ASSERT(n == 1024, "clamped to the fd table");
     TEST_ASSERT(err == 0, "with no error");
+    TEST_ASSERT(vivarium_pselect6_decide(1024, 128, &n, &err) && n == 128,
+                "a table with one block is the clamp of that table");
+    TEST_ASSERT(vivarium_pselect6_decide(3000, 4096, &n, &err) && n == 3000,
+                "and a larger one lets the larger count through: FD_SETSIZE is no bound");
 
-    // The clamp is at PROC_HANDLE_MAX, and the value below it must survive: this
+    // The value below the clamp must survive: this
     // is the assertion that would have caught pouch's F-a, where the bound was
     // copied as 64 and the kernel later moved it.
-    TEST_ASSERT(vivarium_pselect6_decide(200, &n, &err) && n == 200,
+    TEST_ASSERT(vivarium_pselect6_decide(200, 1024, &n, &err) && n == 200,
                 "fd 199 is a perfectly ordinary handle -- 64 is NOT the ceiling");
 
-    TEST_ASSERT(!vivarium_pselect6_decide(1, NULL, &err), "NULL out_nfds refused");
-    TEST_ASSERT(!vivarium_pselect6_decide(1, &n, NULL),   "NULL out_err refused");
+    TEST_ASSERT(!vivarium_pselect6_decide(1, 1024, NULL, &err), "NULL out_nfds refused");
+    TEST_ASSERT(!vivarium_pselect6_decide(1, 1024, &n, NULL),   "NULL out_err refused");
 }
 
 // V-5c-2: FDS_BYTES -- how much of an fd_set covers the low nfds bits.
@@ -3657,11 +3661,11 @@ void test_vivarium_fdset_bytes(void) {
     TEST_ASSERT(vivarium_fdset_bytes(1)  == 8,  "1 fd still rounds to a whole long");
     TEST_ASSERT(vivarium_fdset_bytes(64) == 8,  "64 fds is exactly one long");
     TEST_ASSERT(vivarium_fdset_bytes(65) == 16, "65 spills into a second");
-    TEST_ASSERT(vivarium_fdset_bytes(256) == 32, "the clamp ceiling is 4 longs");
+    TEST_ASSERT(vivarium_fdset_bytes(256) == 32, "256 fds are 4 longs");
     TEST_ASSERT(vivarium_fdset_bytes(1024) == VIV_FD_SET_BYTES,
                 "a full fd_set is 128 bytes");
-    TEST_ASSERT(vivarium_fdset_bytes(100000) == VIV_FD_SET_BYTES,
-                "and it never exceeds the object, whatever it is asked");
+    TEST_ASSERT(vivarium_fdset_bytes(100000) == 12504,
+                "and past one it is what the fds need: the caller sizes its buffer by it");
 }
 
 // V-5c-2: the forward conversion, three fd_sets -> a pollfd array.
@@ -3766,7 +3770,7 @@ void test_vivarium_pollfds_to_fdset(void) {
     // the contract pouch's F-d gets wrong by counting fds.
     pfds[0] = (struct pollfd){ .fd = 3, .events = POLLIN | POLLOUT,
                                .revents = POLLIN | POLLOUT };
-    TEST_ASSERT(vivarium_pollfds_to_fdset(pfds, 1, rd, wr, ex, &bits, &err),
+    TEST_ASSERT(vivarium_pollfds_to_fdset(pfds, 1, VIV_FD_SET_BYTES, rd, wr, ex, &bits, &err),
                 "a both-ways-ready fd converts");
     TEST_ASSERT(bits == 2, "and counts TWICE -- the return is BITS, not fds");
     TEST_ASSERT((rd[0] & (1u << 3)) != 0, "set in readfds");
@@ -3780,7 +3784,7 @@ void test_vivarium_pollfds_to_fdset(void) {
     for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) { rd[i] = 0; wr[i] = 0; }
     pfds[0] = (struct pollfd){ .fd = 2, .events = POLLIN | POLLOUT,
                                .revents = POLLHUP };
-    TEST_ASSERT(vivarium_pollfds_to_fdset(pfds, 1, rd, wr, NULL, &bits, &err),
+    TEST_ASSERT(vivarium_pollfds_to_fdset(pfds, 1, VIV_FD_SET_BYTES, rd, wr, NULL, &bits, &err),
                 "a hung-up fd converts");
     TEST_ASSERT((rd[0] & (1u << 2)) != 0, "POLLHUP reports READABLE");
     TEST_ASSERT((wr[0] & (1u << 2)) == 0,
@@ -3791,7 +3795,7 @@ void test_vivarium_pollfds_to_fdset(void) {
     for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) { rd[i] = 0; wr[i] = 0; }
     pfds[0] = (struct pollfd){ .fd = 4, .events = POLLIN | POLLOUT,
                                .revents = POLLERR };
-    TEST_ASSERT(vivarium_pollfds_to_fdset(pfds, 1, rd, wr, NULL, &bits, &err),
+    TEST_ASSERT(vivarium_pollfds_to_fdset(pfds, 1, VIV_FD_SET_BYTES, rd, wr, NULL, &bits, &err),
                 "an errored fd converts");
     TEST_ASSERT((rd[0] & (1u << 4)) != 0 && (wr[0] & (1u << 4)) != 0,
                 "POLLERR reports in BOTH directions");
@@ -3801,7 +3805,7 @@ void test_vivarium_pollfds_to_fdset(void) {
     // caller listed only in readfds must not appear in writefds.
     for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) { rd[i] = 0; wr[i] = 0; }
     pfds[0] = (struct pollfd){ .fd = 4, .events = POLLIN, .revents = POLLERR };
-    TEST_ASSERT(vivarium_pollfds_to_fdset(pfds, 1, rd, wr, NULL, &bits, &err),
+    TEST_ASSERT(vivarium_pollfds_to_fdset(pfds, 1, VIV_FD_SET_BYTES, rd, wr, NULL, &bits, &err),
                 "a read-only-requested errored fd converts");
     TEST_ASSERT((rd[0] & (1u << 4)) != 0, "reports readable");
     TEST_ASSERT((wr[0] & (1u << 4)) == 0, "and NOT writable -- it was never asked");
@@ -3813,7 +3817,7 @@ void test_vivarium_pollfds_to_fdset(void) {
     pfds[0] = (struct pollfd){ .fd = 1, .events = POLLIN, .revents = POLLIN };
     pfds[1] = (struct pollfd){ .fd = 2, .events = POLLIN, .revents = POLLNVAL };
     err = -1;
-    TEST_ASSERT(!vivarium_pollfds_to_fdset(pfds, 2, rd, wr, NULL, &bits, &err),
+    TEST_ASSERT(!vivarium_pollfds_to_fdset(pfds, 2, VIV_FD_SET_BYTES, rd, wr, NULL, &bits, &err),
                 "POLLNVAL anywhere fails the call");
     TEST_ASSERT(err == T_E_BADF, "as EBADF, not as a per-fd result");
     TEST_ASSERT(rd[0] == 0xAA,
@@ -3823,15 +3827,29 @@ void test_vivarium_pollfds_to_fdset(void) {
     // Nothing ready is a legal, common answer: zero bits and clear sets.
     for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) { rd[i] = 0xFF; wr[i] = 0xFF; }
     pfds[0] = (struct pollfd){ .fd = 1, .events = POLLIN, .revents = 0 };
-    TEST_ASSERT(vivarium_pollfds_to_fdset(pfds, 1, rd, wr, NULL, &bits, &err),
+    TEST_ASSERT(vivarium_pollfds_to_fdset(pfds, 1, VIV_FD_SET_BYTES, rd, wr, NULL, &bits, &err),
                 "a timed-out poll converts");
     TEST_ASSERT(bits == 0, "with no bits");
     TEST_ASSERT(rd[0] == 0 && wr[0] == 0, "and fully cleared sets");
 
-    TEST_ASSERT(!vivarium_pollfds_to_fdset(pfds, 1, rd, wr, NULL, NULL, &err),
+    TEST_ASSERT(!vivarium_pollfds_to_fdset(pfds, 1, VIV_FD_SET_BYTES, rd, wr, NULL, NULL, &err),
                 "NULL out_bits refused");
-    TEST_ASSERT(!vivarium_pollfds_to_fdset(NULL, 1, rd, wr, NULL, &bits, &err),
+    TEST_ASSERT(!vivarium_pollfds_to_fdset(NULL, 1, VIV_FD_SET_BYTES, rd, wr, NULL, &bits, &err),
                 "NULL pfds with a non-zero count refused");
+
+    // SETS LARGER THAN AN fd_set, and the bound that keeps a write inside them.
+    static u8 big[256 + 8];
+    for (u32 i = 0; i < sizeof(big); i++) big[i] = 0x55;
+    pfds[0].fd = 1500; pfds[0].events = POLLIN; pfds[0].revents = POLLIN;
+    TEST_ASSERT(vivarium_pollfds_to_fdset(pfds, 1, 256, big, NULL, NULL, &bits, &err),
+                "fd 1500 converts into a 256-byte set");
+    TEST_ASSERT(bits == 1 && big[1500 / 8] == (u8)(1u << (1500 % 8)), "at its own bit");
+    TEST_ASSERT(big[256] == 0x55, "and the byte past the set is not written");
+    for (u32 i = 0; i < sizeof(big); i++) big[i] = 0x55;
+    TEST_ASSERT(vivarium_pollfds_to_fdset(pfds, 1, 128, big, NULL, NULL, &bits, &err),
+                "the same fd against a 128-byte set");
+    TEST_ASSERT(bits == 0 && big[128] == 0x55 && big[1500 / 8] == 0x55,
+                "is counted nowhere and written nowhere");
 }
 
 // V-5b: the announce builder. The wildcard/concrete split is load-bearing --
@@ -4930,7 +4948,7 @@ void test_vivarium_fcntl_dupfd_errnos(void) {
     s64 a2 = viv_fcntl_for_test(p, 3, VIV_F_DUPFD_CLOEXEC, 10);
     // A closed fd with a bad minimum too: Linux looks the fd up first, so the
     // probe's answer must not depend on the minimum it passed.
-    s64 a3 = viv_fcntl_for_test(p, 3, VIV_F_DUPFD, (u64)PROC_HANDLE_MAX);
+    s64 a3 = viv_fcntl_for_test(p, 3, VIV_F_DUPFD, (u64)PROC_HANDLE_LIMIT_LINUX);
 
     // ---- LEG B: F_DUPFD on a LIVE fd with a FULL table is EMFILE. ---------
     // Fill every free slot, prove fullness two ways (the count and a live
@@ -4944,7 +4962,7 @@ void test_vivarium_fcntl_dupfd_errnos(void) {
     // no closed fd exists to probe afterwards.)
 
     // ---- LEG C: a minimum at or past the table is EINVAL (Linux: RLIMIT). --
-    s64 c = viv_fcntl_for_test(p, (u64)live, VIV_F_DUPFD, (u64)PROC_HANDLE_MAX);
+    s64 c = viv_fcntl_for_test(p, (u64)live, VIV_F_DUPFD, (u64)PROC_HANDLE_LIMIT_LINUX);
     // A sign-extended -1 narrows to 0xFFFFFFFF: past the table, EINVAL.
     s64 c2 = viv_fcntl_for_test(p, (u64)live, VIV_F_DUPFD, ~0ull);
 
@@ -4968,7 +4986,7 @@ void test_vivarium_fcntl_dupfd_errnos(void) {
     TEST_EXPECT_EQ(a3, -(s64)T_E_BADF,
                    "A: a closed fd is EBADF even with a minimum past the table");
     TEST_ASSERT(filled > 0, "B precondition: the fill allocated something");
-    TEST_EXPECT_EQ(b_count, PROC_HANDLE_MAX, "B precondition: the table is FULL");
+    TEST_EXPECT_EQ(b_count, PROC_HANDLE_LIMIT_LINUX, "B precondition: the table is FULL");
     TEST_EXPECT_EQ(b_refused, -T_E_MFILE,
                    "B precondition: a live alloc is now refused (EMFILE)");
     TEST_EXPECT_EQ(b, -(s64)T_E_MFILE,
@@ -5017,7 +5035,7 @@ void test_vivarium_fcntl_nonblock_roundtrip(void) {
     // honours; stamp the write end's mode, read, restore (before any assert).
     s64 ga = -1, soff = -1, skeep = -1;
     if (pr == 0) {
-        struct Spoor *ws = (struct Spoor *)p->handles->slots[wr].obj;
+        struct Spoor *ws = (struct Spoor *)handle_peek_for_test(p, wr)->obj;
         int wsaved = ws->mode;
         ws->mode = 1 | (int)SYS_WALK_OPEN_OAPPEND;
         ga = viv_fcntl_for_test(p, (u64)wr, VIV_F_GETFL, 0);
@@ -6688,7 +6706,7 @@ void test_vivarium_fd_is_slow_cached(void) {
 
 static int viv_reserved_count(struct Proc *p) {
     int n = 0;
-    for (hidx_t i = 0; i < PROC_HANDLE_MAX; i++)
+    for (hidx_t i = 0; i < HANDLE_TEST_LIMIT; i++)
         if (handle_is_reserved(p, i)) n++;
     return n;
 }
@@ -6812,7 +6830,7 @@ void test_vivarium_pipe2_full_table_and_failed_pipe_answer_apart(void) {
     while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) filled++;
     s64 full   = viv_pipe2_for_test(p, 0x40000ull, 0);
     int res_m  = viv_reserved_count(p);
-    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    for (int i = 0; i < PROC_HANDLE_LIMIT_LINUX; i++) (void)handle_close(p, (hidx_t)i);
 
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
@@ -6821,7 +6839,7 @@ void test_vivarium_pipe2_full_table_and_failed_pipe_answer_apart(void) {
     TEST_EXPECT_EQ(left, 0u, "premise: the armed refusal was the one this pipe2 met");
     TEST_EXPECT_EQ(failed, -(s64)T_E_NFILE, "a pipe that cannot be made is ENFILE, not EMFILE");
     TEST_EXPECT_EQ(res_f, 0, "and it holds no reserved number");
-    TEST_EXPECT_EQ(filled, PROC_HANDLE_MAX, "premise: the fill took every slot");
+    TEST_EXPECT_EQ(filled, PROC_HANDLE_LIMIT_LINUX, "premise: the fill took every slot");
     TEST_EXPECT_EQ(full, -(s64)T_E_MFILE, "control: a full table is EMFILE");
     TEST_EXPECT_EQ(res_m, 0, "and it holds no reserved number either");
 }

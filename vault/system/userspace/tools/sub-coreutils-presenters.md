@@ -28,7 +28,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-14
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -124,6 +124,8 @@ would try to walk it as if it were disk. Marked and never entered.
 ping summary and a long listing share one visual language, and they share
 the connection plumbing — dial-string resolution and the byte pumps — from
 the library rather than each reimplementing back-pressure.
+`tcpproxy` listens on every address netd's `*` covers, or with `ADDR:LPORT`
+on that local address alone, so a proxy can serve this machine only.
 
 **`ps` presents the process set.** It lists `/proc` and reads each
 `/proc/<pid>/status` once (`procs::list`, [[sub-libthyla-rs]]), as Plan 9's

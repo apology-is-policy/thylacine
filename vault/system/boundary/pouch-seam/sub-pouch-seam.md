@@ -22,8 +22,15 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-11-02
+updated: 2026-12-22
 ---
+## 0078: ioctl's descriptor requests (2026-12-22)
+
+The series gains 0078: `FIOCLEX`, `FIONCLEX` and `FIONBIO` on any open file
+([[sub-pouch-tty]]). `tools/test-pouch-fstat-ebadf.py` runs them over a mocked
+`fcntl` that keeps each descriptor's flags. The census line `POUCH_CENSUS_FD`
+gains `ioctl-flags` ([[sub-pouch-fs]]).
+
 ## 0065: fcntl locks and flock (2026-11-02, B-3h4)
 
 The new `_pouch_lock.h` holds `SYS_thyla_file_lock` 137, the `POUCH_FILE_LOCK_*` op
@@ -417,10 +424,12 @@ cache it, and nothing hot asks.
   clobbered; now -1, errno as it was), `getloadavg` (reported SUCCESS with
   garbage samples — GNU make's `-l` consumes it; now -1), `ulimit`,
   `getdomainname`, and `getdtablesize`, which has no error channel and so
-  states the kernel's handle-table size. That last is a mirror of
-  `PROC_HANDLE_MAX`, and the prover does not compare it with the number
-  typed again: it opens `/ctl/memory` until the kernel refuses and requires
-  `getdtablesize()` to equal the last fd issued plus one.
+  states a bound. How far a handle table grows depends on who runs the
+  program, and no call says which, so since 0074 the answer is the furthest any
+  grows (`PROC_HANDLE_LIMIT_EXEMPT`, 16384): a caller that closes every fd below
+  it misses none. The prover does not compare it with the number typed again:
+  joey runs it as a system service, a copy asked for at the last number must
+  land there, and a floor one past it must be `EINVAL`.
 - **`tmpfile()` is delete-on-close (0036), because an open file does not
   outlive its last name on this root filesystem.** Upstream creates the
   file, issues a raw `SYS_unlinkat` and ignores the result; that number is
@@ -484,7 +493,7 @@ cache it, and nothing hot asks.
   `dup` — make's `os_anontmp` is `tmpfile()` → `dup(fileno)` → `fclose`,
   which would delete the file under the fd make keeps; the name is
   re-resolved at `fclose()`, so a pivot or a bind over `/tmp` in between
-  unlinks in the wrong place; and `getdtablesize()` answers 1024 while
+  unlinks in the wrong place; and `getdtablesize()` answers 16384 while
   `sysconf(_SC_OPEN_MAX)` answers -1 — deliberately: the first has no error
   channel and a close-all loop needs a bound, the second has one and the
   kernel exposes no limit to read.

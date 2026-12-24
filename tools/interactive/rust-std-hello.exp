@@ -3,9 +3,10 @@
 # on-device witness. Proves the first cargo-built Rust `std` program RUNS on
 # Thylacine, not just that it links: /r1hello exercises stdout, a HashMap
 # (alloc + hashing), threads (spawn/join over the pthread/torpor path), and a
-# caught panic (the unwinder + libunwind link), then prints `R1-HELLO: PASS`
-# and exits 0. File read + TCP connect are informational (no guaranteed file /
-# no netd listener in the boot-test image), so they do NOT gate the verdict.
+# caught panic (the unwinder + libunwind link), and std::process::Command (itself
+# as the child: exit codes, directory, environment, PATH, pipes, kill, and what is
+# refused), a file read and a TCP connection over the loopback interface, then
+# prints `R1-HELLO: PASS` and exits 0. Every leg gates the verdict.
 #
 # Why an .exp and not joey's pouch_smoke_one: ut connects a child's stdout to
 # the console, so each R1-* token prints as plain text on its own line and is
@@ -34,11 +35,12 @@ lc_expect "R1-HELLO: std alive on thylacine" "std entry -- main reached, stdout 
 lc_expect "R1-HASHMAP: ok" "HashMap -- alloc + hashing"
 lc_expect "R1-THREADS: ok" "threads -- spawn/join over the pthread/torpor path"
 lc_expect "R1-PANIC-UNWIND: ok" "caught panic -- the unwinder + libunwind link"
+lc_expect "R1-COMMAND: ok 19 legs" "Command -- programs started over posix_spawn"
+lc_expect "R1-FILE: ok" "a file read whole, as long as its metadata says"
+lc_expect "R1-TCP: ok" "TCP -- a loopback connection both ways, and a refused one"
 
 # The overall verdict, with a fast FAIL arm (a core leg reported FAIL upstream)
-# so a red run does not burn the whole command timeout. R1-FILE / R1-TCP are
-# informational lines that print just before this and are intentionally not
-# asserted; the -ex PASS match scans past them.
+# so a red run does not burn the whole command timeout.
 set ct $::lc_cmd_timeout
 set timeout $ct
 expect {
@@ -49,7 +51,7 @@ expect {
     eof                 { lc_fail "qemu exited while running /r1hello" }
 }
 lc_pass "R-1: the cargo-built Rust std hello RAN on device -- stdout + HashMap +\
-         threads + caught-panic-unwind all live, R1-HELLO: PASS"
+         threads + caught-panic-unwind + Command all live, R1-HELLO: PASS"
 
 lc_quit
 lc_pass "rust-std-hello: R-1 on-device witness verified (std runs on thylacine)"

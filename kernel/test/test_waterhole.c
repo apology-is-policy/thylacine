@@ -224,6 +224,7 @@ void test_waterhole_refusals_publish_nothing(void) {
     bool ten  = wh_held(p, 10) && handle_get_cloexec(p, (hidx_t)fits) == 1 &&
                 handle_get_cloexec(p, (hidx_t)keep) == 0;
     (void)handle_close(p, (hidx_t)fits);
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) { }
     s64  full = sys_waterhole_for_proc(p, PAGE_SIZE, 0);
     bool four = wh_held(p, 4);

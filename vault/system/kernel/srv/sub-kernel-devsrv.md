@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/CORVUS-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-07
+updated: 2026-12-24
 ---
 ## D7 implementation (October 1)
 
@@ -31,7 +31,8 @@ Route qids occupy the high half; local monotonically allocated qids the low.
 
 Each poster owns a deduplicated list of covering registry references.
 `Proc.srv_post_lock` serializes reserve/handle-install/commit with the death
-latch. Death marks posting closed, detaches the list, then drains matching
+latch; the handle's number is reserved before it, since a table that grows
+allocates. Death marks posting closed, detaches the list, then drains matching
 posts and drops references outside that lock; `proc_free` covers rollback.
 The registry lock never surrounds allocation or teardown. Handle, poll,
 namespace and service-leaf references retain their earlier lifetime rules.
@@ -259,11 +260,13 @@ liveness. `srv_clear_locked` wipes a slot back to FREE but leaves magic,
 a sleeper).
 
 **Two-phase post**: `srv_reserve_in` (claim slot/name → RESERVING;
-capture poster stripes/pid, mode, ring class) → `handle_alloc(KOBJ_SRV)`
-→ `srv_commit` (RESERVING→LIVE) or `srv_abort` (→ prior; a FREE-prior
+capture poster stripes/pid, mode, ring class) → the KObj_Srv installed in
+the number reserved before the first phase → `srv_commit` (RESERVING→LIVE) or `srv_abort` (→ prior; a FREE-prior
 abort wipes, a TOMBSTONED-prior abort restores the tombstone with the
 dead-poster identity cleared). A RESERVING entry is never connectable;
-the window is bounded by one syscall. **Rebind identity**: a TOMBSTONED
+the window is bounded by one syscall. The number's own refusal (EMFILE at the
+poster's limit, ENOMEM where the table cannot grow) is answered after the
+ones that say this post may not be made. **Rebind identity**: a TOMBSTONED
 name is re-postable only through the same MAY_POST_SERVICE gate, and
 `mode`, `ring_msize` AND `cape` are part of the service identity — a
 rebind that flips any of them is refused (a client mid-connect captured

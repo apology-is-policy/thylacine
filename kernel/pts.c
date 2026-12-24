@@ -83,7 +83,7 @@ static u64 pts_id_of_locked(const struct pts_entry *e) {
 }
 
 // True iff (cn, qid) is bound on any LIVE entry; reports where. Lock held.
-static struct pts_entry *pts_find_binding_locked(struct SrvConn *cn, u64 qid,
+static struct pts_entry *pts_find_binding_locked(const struct SrvConn *cn, u64 qid,
                                                  struct pts_binding **b_out) {
     for (u32 i = 0; i < PTS_MAX; i++) {
         struct pts_entry *e = &g_pts[i];
@@ -464,6 +464,16 @@ s64 pts_tty_acquire(struct Proc *p, struct SrvConn *cn, u64 qid) {
     return ret;
 }
 
+s64 pts_tty_may_set_fg(struct Proc *p, const struct SrvConn *cn, u64 qid) {
+    if (!p || !cn || qid == 0)  return -T_E_INVAL;
+    spin_lock(&g_pts_lock);
+    struct pts_binding *b = NULL;
+    struct pts_entry *e = pts_find_binding_locked(cn, qid, &b);
+    s64 ret = !e ? -T_E_NOENT : (e->ct_sid == 0 || e->ct_sid != p->sid) ? -T_E_ACCES : 0;
+    spin_unlock(&g_pts_lock);
+    return ret;
+}
+
 s64 pts_tty_set_fg(struct Proc *p, struct SrvConn *cn, u64 qid, u32 pgid) {
     if (!p || !cn || qid == 0)  return -T_E_INVAL;
     if (pgid == 0 || (s32)pgid < 0) return -T_E_INVAL;
@@ -613,6 +623,20 @@ static void pti_wake_later(struct pts_wakes *w, struct pti_binding *b) {
     if (!b) return;
     if (w->n >= PTS_MAX) extinction("pts interaction: wake batch overflow");
     w->slot[w->n++] = (u8)(b - g_pti);
+}
+
+void pts_tty_seat_fg_locked(const struct SrvConn *cn, u64 qid, u32 sid, u32 pgid,
+                            struct pts_wakes *w) {
+    struct pti_binding *nb = NULL;
+    spin_lock(&g_pts_lock);
+    struct pts_binding *b = NULL;
+    struct pts_entry *e = pts_find_binding_locked(cn, qid, &b);
+    if (e && e->ct_sid != 0 && e->ct_sid == sid) {
+        e->fg_pgid = pgid;
+        nb = pti_change_locked(e, false);
+    }
+    spin_unlock(&g_pts_lock);
+    pti_wake_later(w, nb);
 }
 
 void pts_interaction_wake(struct pts_wakes *w) {

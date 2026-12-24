@@ -18,6 +18,8 @@ code:
   - usr/lib/pouch/patches/0041-pouch-poll-stream-socket-shape.patch
   - usr/lib/pouch/patches/0042-pouch-timeout-clamp.patch
   - usr/lib/pouch/patches/0073-pouch-pair-memfd.patch
+  - usr/lib/pouch/patches/0074-pouch-handle-numbers.patch
+  - usr/lib/pouch/patches/0075-pouch-select-answers.patch
   - usr/pouch-hello/pouch-hello-sockets.c
   - usr/pouch-hello/pouch-hello-poll.c
   - usr/pouch-hello/pouch-hello-pair.c
@@ -27,7 +29,7 @@ validated-by: [prose, gate-smp]
 locks: [lock-pouch-sock-table]
 design: ["docs/POUCH-DESIGN.md", "docs/NET-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -59,7 +61,7 @@ same translation problem.
 
 ## Mechanism
 
-**The tag bit sits above `PROC_HANDLE_MAX`** so a pouch socket fd can
+**The tag bit sits above `HANDLE_NUMBER_MAX`** (65536) so a pouch socket fd can
 never collide with a kernel fd — and a tagged fd reaching an unshimmed
 call is the recurring failure mode of this surface, not a hypothetical:
 0015 exists because `poll()` was the one fd-consuming call sub-chunk 12
@@ -86,7 +88,7 @@ DEFEATED the wait — `poll(POLLIN)` returned immediately, and every
 therefore a distinct resolver from `pouch_sock_kernel_fd`: I/O target vs
 poll target, and confusing them is silently wrong rather than loud.
 
-**Nonblocking reads are netd's job, not a readiness poll.** `FIONBIO`
+**Nonblocking reads are netd's job, not a readiness poll.** On an AF_INET slot `FIONBIO`
 writes a `nonblock` ctl verb so an empty-but-open `data` read answers
 `E_AGAIN`; the read shims stay pristine. The rejected design — gating
 each read on a 0-timeout poll — churned the shared session's tag pool to
@@ -287,8 +289,7 @@ kernel-attached mount negotiates a 128 KiB msize (CF-3 B).
 ## Seams
 
 [[seam-pouch-sock-single-user]] (the multi-thread bind/connect race and
-every direct slot write built on it) · [[seam-pouch-select-fd-bound]]
-(select/pselect reject valid fds ≥ 64) · [[seam-pouch-sendmsg]]
+every direct slot write built on it) · [[seam-pouch-sendmsg]]
 (on a slot socket still `ENOSYS`; no descriptor goes with a message) · [[seam-pouch-readyfd-aba]] (the
 lazy ready-fd slot-reuse ABA, task #222 — pre-registered by the net-6b
 round against this surface before it had a node).
@@ -305,17 +306,24 @@ round against this surface before it had a node).
   adjacent scope, tracked at
   `memory/bug_pouch_socket_boundary_discards_the_cause.md`.
 
-- **The `select()`/`pselect()` fd-VALUE bound is stale and now wrong.**
-  Both reject any fd ≥ 64 set in an input set, commented as "unreachable
-  through any Thylacine syscall — `PROC_HANDLE_MAX`". That was true when
-  `PROC_HANDLE_MAX` was 64; the fd table is 1024 today (`handle.h`) and only the
-  `SYS_POLL` *nfds count* is bounded at `POLL_MAX_NFDS` = 64. So a
-  program holding fds ≥ 64 gets valid fds wrongly `EBADF`'d by
-  `select()`. `poll()` is unaffected (fd values pass through; only the
-  count is bounded, matching the kernel). Latent — no in-tree pouch
-  consumer holds >64 fds — but reachable by any ported program with a
-  large fd population, and the three patches that mirror the constant
-  (0005 / 0015 / 0018) all still name it `PROC_HANDLE_MAX`.
+- `select()` and `pselect()` read every fd below `n`, and `n` is at most
+  `FD_SETSIZE` (1024). The bound of 64 (`POLL_MAX_NFDS`) is on how MANY fds are
+  set: a 65th is `EINVAL` with the sets as they were, as `poll()`'s is. A closed
+  fd is `EBADF` whatever its number. Until 0074 any fd of 64 or more was refused
+  `EBADF` as a number no program could hold, which stopped being true when the
+  handle table outgrew 64 slots. A program may hold 4096 descriptors now, so one
+  whose number is past `FD_SETSIZE` can be polled and not selected on; the
+  `FD_SET` guard below stops the store. The answer is the number of bits set,
+  and `POLLHUP` goes to the read set alone (0075), as in the kernel's own
+  translator ([[sub-kernel-vivarium]]); `exceptfds` asks for `POLLPRI`, which no
+  object reports, so it never comes back set. An fd that answers and sets no bit,
+  such as a pipe's read end in the write set once its writer has gone, leaves the
+  wait, which goes on for the others and for the rest of the time: 0 is the
+  timeout's answer and nothing else's. The sets are written on the way out alone, so a
+  call that a signal or a closed fd ends, in whatever round, leaves them as they were.
+  `tools/test-pouch-select.py` runs `select.c` on the host over a scripted poll, with
+  twelve faults. A socket pair whose other end has closed is
+  writable, as on Linux, and the write says `EPIPE`.
 - `POUCH_SOCK_MAX` is 8 concurrent sockets per Proc.
 - **A socket fd cannot live in an `fd_set`, and that was a WILD WRITE until
   0039** (audit B-0 r2 F2; pre-existing). The tag makes a socket fd

@@ -12,6 +12,7 @@ code:
   - kernel/test/test_spawn_cwd.c
   - kernel/test/test_spawn_env.c
   - kernel/test/test_spawn_root.c
+  - kernel/test/test_spawn_job.c
   - kernel/test/test_sys_spawn_full_argv.c
   - kernel/test/test_exec_namespace.c
 audit: hard
@@ -24,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -87,7 +88,7 @@ releases its resource. `devsrv.seat_import_gates` does the same for the import.
 
 ## Every installing call answers EMFILE for a full table (2026-12-10, operator vote M75)
 
-A call that would install a handle into a Proc whose table has no free slot
+A call that would install a handle into a Proc that is at its limit
 answers -T_E_MFILE, the installer's own answer passed up ([[sub-kernel-handle]]):
 SYS_OPEN's core and SYS_WALK_CREATE's (through `sys_open_finish`, which lost its
 per-core `full_rc`), SYS_WALK_OPEN, the pty watch, SYS_PIPE, SYS_HANDLE_DUP, the
@@ -95,6 +96,14 @@ per-core `full_rc`), SYS_WALK_OPEN, the pty watch, SYS_PIPE, SYS_HANDLE_DUP, the
 creates through `allowance_handle_alloc`. They answered the flat -1, or ENOMEM
 (the #80 seam's comment at the walk-open is gone). A revoked allowance answers
 EACCES at the commit, as at the gate (votes M78 and M83, 2026-12-14; above).
+Since the table grows (vote M116, 2026-12-22) the installer has a second answer, -T_E_NOMEM
+when no page is left for the block it needs, and the same sites pass that up. So a site
+returns the number it was given and never writes an errno of its own over it.
+
+**A raw handle argument is compared with `HANDLE_NUMBER_MAX` (65536) before it is narrowed**,
+and never with a limit: which numbers are live is the table's to answer, and a handle held
+since before a limit applied stays good.
+
 A spawn's files go into the child's table inside `rfork_internal`, before the child is
 published. A child that may not hold their memory is refused there: `handle_table_endow`
 answers -T_E_NOMEM, and every spawn that takes files passes it up (I-32,
@@ -707,9 +716,13 @@ load-bearing:
   IDENTITY-DESIGN 9.9.1), and its `apply_spawn_perms` arm is the only one in the
   family that does two steps: `proc_setsid(child)` — the child becomes a fresh
   session leader (the leader-guard passes because post-`rfork` it still carries
-  the parent's pgid, not its own pid) — then `proc_arm_session_hangup` **only if
-  setsid succeeded**, so a failed setsid leaves the flag unarmed on a non-leader
-  (and the [[sub-kernel-death]] hangup hook re-checks `sid == pid` regardless).
+  the parent's pgid, not its own pid, and a spawn with a `SPAWN_EXT_JOB` tail
+  beside this bit is refused `-T_E_INVAL`) — then `proc_arm_session_hangup`. A refused
+  setsid (another thread of the spawner made the child a group leader before its thunk
+  ran) makes `apply_spawn_perms` answer false, and both thunks end the child with
+  `fail-session`: its spawner holds the pid and would take it for a session's leader, and
+  its jobs would outlive it. The [[sub-kernel-death]] hangup hook re-checks `sid == pid`
+  regardless. Test: `spawn_job.a_refused_session`.
   The bit confers no cross-authority reach: a hangup-armed leader can only
   terminate members of *its own* fresh session (its descendants), so the gate —
   console-attached OR a `MAY_POST_SERVICE` holder — is about *who may set up a
@@ -880,7 +893,8 @@ refuses -1 on a 0 answer; the args carry the decided budget and the thunk
 stores it in the child before EL0, while the thunk is the child's only thread,
 so no admission has read the value it replaces. A held spawn returns only
 after that stamp (it parks later), which is what lets a caller read the
-budget at once. Regressions: `spawn_cwd.thread_budget_resolves`
+budget at once. The one that a stop of the child alone ends can return before
+it ([[sub-kernel-birth-hold]]). Regressions: `spawn_cwd.thread_budget_resolves`
 (`kernel/test/test_spawn_cwd.c`, which holds the cwd tail's `spawn_cwd.*` too);
 the `sys_spawn_full_argv.*` validate legs (`kernel/test/test_sys_spawn_full_argv.c`); joey's `probe_thread_budget`
 ([[sub-stratum-boot]]) drives the real ABI, both tails included.
@@ -938,6 +952,15 @@ directory, which goes to the child with its `noexec` mark (`spawn_root.the_direc
 `rfork_internal` then sets the child's own clone before it publishes the child: `territory_chroot`
 and "/" as the cwd for a directory, `proc_confine` for none ([[sub-kernel-proc]]). An interpreter
 is so looked up in the child's namespace.
+
+**The spawn's job tail (`SPAWN_EXT_JOB`; `docs/PTY-DESIGN.md` 4.1).** The handler reads it after
+every lower tail: `T_E_FAULT` for a tail that is not there, -1 for an unknown flag or a nonzero
+reserved word (the unknown-bits rule), `T_E_INVAL` for a negative group or a `tty_fd` without
+`SPAWN_JOB_FOREGROUND`. The terminal is looked up last, as `SYS_TTY_SET_FG` looks it up, and its
+Spoor is held across the entry, so the transport the kernel compares stays the one the handle
+named. The entry asks `pts_tty_may_set_fg` before anything is made ([[sub-kernel-pts]]);
+`rfork_internal` judges the group and writes both ([[sub-kernel-proc]]). Tests: `spawn_job.*`,
+of which `the_tail` reads the tail behind each combination of lower ones a caller can send.
 
 **What a confined Proc is refused here** ([[dec-2026-12-22-b4-confinement]]). `SYS_PUTS` answers
 `-T_E_ACCES` before it looks at its arguments: it needs no name, so nothing else stands between
@@ -1202,7 +1225,7 @@ only write-authority gate there — lives with the Dev registration
 HANDLE_FLAGS_GET / FLAGS_SET / DUP_TO (129-131) are thin `_handler` wrappers
 over `sys_handle_*_in(p, ...)` bodies, so the kernel tests drive the real
 argument checks on a synthetic Proc (`sys_handle_*_for_test`). DUP_TO's
-DUP_LOWEST flag never narrows a floor: one at or past `PROC_HANDLE_MAX` is
+DUP_LOWEST flag never narrows a floor: one at or past `HANDLE_NUMBER_MAX` is
 CLAMPED to it and handed to `handle_dup_posix_checked`, which tests the source
 first and answers the floor EINVAL second -- a closed fd is EBADF whatever the
 floor, and a 64-bit floor such as 2^32+10 cannot alias slot 10. The Linux
@@ -2627,9 +2650,7 @@ The pattern is reserve, do the work that can fail, install last.
   handle-table hold that answers whether the number is reserved
   (`handle_locked_unless_reserved`, [[sub-kernel-handle]]).
 
-`sys_open_kpath_for_proc` still answers -1 for a full table, and
-`spoor_create_install` still answers -ENOMEM; `sys_open_finish` takes each
-core's answer as `full_rc`. The phenotype sites are in [[sub-kernel-vivarium]].
+The phenotype sites are in [[sub-kernel-vivarium]].
 
 ## A shortened call, and the file that refuses one (2026-12-22)
 

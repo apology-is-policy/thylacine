@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 13:28:14 +0100
+Subject: [PATCH] vrend: answer a timestamp query where OpenGL ES has no
+ timestamps
+
+GL_EXT_disjoint_timer_query lets a host count 0 bits of GL_TIMESTAMP, and
+ANGLE on Metal does. glQueryCounter() is then no error, and the query's result
+never becomes available: it stayed in the list of waiting queries, where every
+poll asked for it and every context's fences waited for that poll, and the
+guest's Mesa spun on the state it was never given.
+
+Ask once for the bits. Where there are none, a timestamp is the host's clock
+at the end of the query: the same for all, always rising, and earlier than the
+GPU's by what it has still to do. Not to offer timer queries at all would take
+GL_TIME_ELAPSED away, which such a host does have.
+---
+ src/vrend/vrend_renderer.c | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 6ba3f66..eefc61d 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -125,6 +125,7 @@ struct vrend_query {
+    struct vrend_resource *res;
+    bool fake_samples_passed;
+    bool ended; /* since it was begun last: only then is there a result */
++   uint64_t ended_at; /* see timestamps_by_clock */
+ };
+ 
+ struct global_error_state {
+@@ -396,6 +397,8 @@ struct global_renderer_state {
+    bool use_core_profile : 1;
+    bool use_external_blob : 1;
+    bool use_integer : 1;
++   /* The host has timer queries and counts no bits of a timestamp. */
++   bool timestamps_by_clock : 1;
+    /* these appeared broken on at least one driver */
+    bool use_explicit_locations : 1;
+    /* threaded sync */
+@@ -7742,6 +7745,12 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+    init_features(gles ? 0 : gl_ver,
+                  gles ? gl_ver : 0);
+ 
++   if (gles && has_feature(feat_timer_query)) {
++      GLint bits = 0;
++      glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
++      vrend_state.timestamps_by_clock = bits == 0;
++   }
++
+    if (!vrend_winsys_has_gl_colorspace())
+       clear_feature(feat_srgb_write_control) ;
+ 
+@@ -11758,8 +11767,14 @@ static bool vrend_check_query(struct vrend_query *query)
+    bool ret;
+ 
+    state.result_size = vrend_is_timer_query(query->gltype) ? 8 : 4;
+-   ret = vrend_get_one_query_result(query->id, state.result_size == 8,
+-         &state.result);
++   if (query->gltype == GL_TIMESTAMP && vrend_state.timestamps_by_clock) {
++      /* OpenGL would never say that it is ready. */
++      state.result = query->ended_at;
++      ret = true;
++   } else {
++      ret = vrend_get_one_query_result(query->id, state.result_size == 8,
++            &state.result);
++   }
+    if (ret == false)
+       return false;
+ 
+@@ -12080,6 +12095,10 @@ int vrend_end_query(struct vrend_context *ctx, uint32_t handle)
+    if (vrend_is_timer_query(q->gltype)) {
+       if (q->gltype == GL_TIMESTAMP && !has_feature(feat_timer_query)) {
+          report_gles_warn(ctx, GLES_WARN_TIMESTAMP);
++      } else if (q->gltype == GL_TIMESTAMP && vrend_state.timestamps_by_clock) {
++         struct timespec now;
++         clock_gettime(CLOCK_MONOTONIC, &now);
++         q->ended_at = now.tv_sec * 1000000000ull + now.tv_nsec;
+       } else if (q->gltype == GL_TIMESTAMP) {
+          glQueryCounter(q->id, q->gltype);
+       } else {

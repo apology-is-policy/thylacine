@@ -141,6 +141,15 @@ static bool mq_recv_ready(void *ctx, struct poll_waiter *pw) {
     return ready;
 }
 
+static bool mq_gone(void *ctx) {
+    struct p9_mq_loopback *mq = (struct p9_mq_loopback *)ctx;
+    if (!mq || mq->magic != P9_MQ_LOOPBACK_MAGIC) return true;
+    spin_lock(&mq->lock);
+    bool closed = mq->closed;
+    spin_unlock(&mq->lock);
+    return closed;
+}
+
 void p9_mq_loopback_set_eagain_budget(struct p9_mq_loopback *mq, u32 n) {
     if (!mq || mq->magic != P9_MQ_LOOPBACK_MAGIC) return;
     spin_lock(&mq->lock);
@@ -187,6 +196,7 @@ struct p9_transport_ops p9_mq_loopback_ops_for(struct p9_mq_loopback *mq) {
     ops.recv_now          = mq_recv_now;
     ops.send_ready        = NULL;
     ops.hangup            = NULL;
+    ops.gone              = mq_gone;
     ops.deadline          = NULL;
     ops.ctx               = mq;
     return ops;

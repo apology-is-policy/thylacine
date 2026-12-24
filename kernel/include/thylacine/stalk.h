@@ -19,9 +19,11 @@
 //              boundary -- so `..` can never escape; I-28).
 //   - quarry : the target Spoor the resolver returns.
 //
-// Lifetime: every resolved Spoor on the trail is an owned clone (its own fid
-// for dev9p; qid-only for devramfs); on return the resolver clunks every trail
-// entry EXCEPT the quarry, which carries the caller's ref. `start` is BORROWED
+// Lifetime: every resolved Spoor on the trail is owned: a clone (its own fid
+// for dev9p; qid-only for devramfs), or a mounted root lent by the mount's
+// source (spoor_lend), which stands on the source's fid; on return the resolver
+// clunks every trail entry EXCEPT the quarry, which carries the caller's ref and
+// is never a lent one. `start` is BORROWED
 // (the caller owns it -- a handle's Spoor or the Territory root_spoor) and is
 // never reffed or clunked.
 

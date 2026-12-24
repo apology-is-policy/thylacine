@@ -133,8 +133,10 @@ fix is netd's `ready`-file precedent: a **separate** per-pts
 readdir (the master precedent). A read on it carries the wanted poll mask
 in the Tread *offset* and gets back the revents as a u32 LE, cut to the
 read's count — POLLIN iff a line is queued or the master is gone
-(EOF-as-readable), POLLOUT iff `s2m` has room, POLLHUP iff the master is
-gone (always, the poll(2) contract). `ninep::ready_answer` decides, as for
+(EOF-as-readable), POLLOUT iff `s2m` has room or the master is gone (the
+write then returns at once), POLLHUP and POLLERR iff the master is gone (both
+always, the poll(2) contract; Linux's hung-up terminal answers the four bits
+too, and `select` wakes a writer by POLLERR, never by POLLHUP). `ninep::ready_answer` decides, as for
 netd's `ready` ([[sub-netd-server]]): a SNAPSHOT (offset bit 16) replies at
 once even when zero; any other bit above the mask is refused `EINVAL`; an
 ARM replies now if satisfied, else **parks as a `PendingRead{probe: true,

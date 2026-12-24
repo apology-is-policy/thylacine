@@ -66,7 +66,7 @@ export THYLACINE_DISK_IMG="$DISK_IMG"
 
 # HVF gate: SKIP (exit 0) if the host cannot run HVF, so this is safe in a
 # TCG-only CI without failing the pipeline.
-if ! qemu-system-aarch64 -accel help 2>/dev/null | grep -qw hvf; then
+if ! "${THYLACINE_QEMU:-qemu-system-aarch64}" -accel help 2>/dev/null | grep -qw hvf; then
     echo "ci-idle-gate: SKIP (no HVF on this host)"
     exit 0
 fi

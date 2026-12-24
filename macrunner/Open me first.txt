@@ -1,0 +1,38 @@
+Thylacine for Mac
+
+Thylacine is an operating system. This app runs it in a window. It needs a Mac with
+Apple silicon and macOS 15 or later.
+
+To install it, drag Thylacine onto Applications.
+
+The first time you open it, macOS will not let you, because the app is not signed with
+an Apple developer account. To allow it:
+
+  1. Open Thylacine, and close the message that appears.
+  2. Open System Settings, choose Privacy & Security, and scroll down to Security.
+  3. Beside the line about Thylacine, click Open Anyway, and confirm.
+
+macOS asks this once.
+
+Your system, and everything you keep in it, is in one folder on this Mac:
+
+  Library/Application Support/Thylacine   in your home folder
+
+Deleting the app leaves that folder where it is. To start again with a new system, quit
+Thylacine and delete the folder. (In the Finder: Go, then Go to Folder.)
+
+What Thylacine writes to its log is in Library/Logs/Thylacine.
+
+To let Thylacine work with a folder of this Mac, choose Share a Folder in the Folders
+menu. It appears in /mnt/mac/folders.
+
+Programs in Thylacine can read and set the text on this Mac's clipboard from the first
+login on.
+
+Thylacine is free software under the GNU General Public License, version 3. The machine
+it runs on is QEMU, under version 2. The source of both, with our changes to QEMU:
+
+  https://github.com/apology-is-policy/thylacine
+
+The licences, and those of everything else that is in the app, are inside it: hold Control
+and click the app, choose Show Package Contents, then Contents, Resources, licences.
