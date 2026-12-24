@@ -21,7 +21,10 @@ MUTANTS = {
     'fionbio-lost': [('ioctl.c', 'return fcntl(fd, F_SETFL, *(int *)arg ?', 'return fcntl(fd, F_SETFL, 0 ?')],
     'fionread-stream-lost': [('ioctl.c', 'ssize_t r = v.waiting;', 'ssize_t r = 0;')],
     'fionread-empty-fails': [('ioctl.c', 'if (r < 0) r = 0;', 'if (r < 0) return -1;')],
-    'fionread-not-a-socket': [('ioctl.c', '__pouch_conv_of(fd, &v) < 0)\n\t\t\treturn refuse_fd(fd);', '__pouch_conv_of(fd, &v) < 0)\n\t\t\treturn -1;')],
+    'fionread-not-a-socket': [('ioctl.c', 'if (kind < 0) return refuse_fd(fd);', 'if (kind < 0) return -1;')],
+    'fionread-pair-truth': [('ioctl.c', '*(int *)arg = (int)p.waiting;', '*(int *)arg = p.waiting != 0;')],
+    'fionread-accepted-too': [('ioctl.c', '|| p.accepted) return', ') return')],
+    'fionread-pair-null': [('ioctl.c', 'return refuse_fd(fd);\n\t\t\tif (!arg) { errno = EFAULT; return -1; }\n\t\t\t*(int *)arg = (int)p.waiting;', 'return refuse_fd(fd);\n\t\t\tif (arg) *(int *)arg = (int)p.waiting;')],
     'cons-null-eperm': [('ioctl.c', 'errno = ws ? EPERM : EFAULT;', 'errno = EPERM;')],
     'fstat-flat': [('fstat.c', '\tif (rc < 0)    return __syscall_ret(rc);\n', '\tif (rc < 0)    return __syscall_ret(-1);\n')],
 }
@@ -92,7 +95,7 @@ ioctl = ioctl.replace('#include <bits/ioctl_fix.h>\n', bits('ioctl_fix.h'))
 for rel, dest in [('src/stat/fstat.c', 'fstat-under-test.c'), ('src/misc/ioctl.c', 'ioctl-under-test.c'),
                   ('src/unistd/isatty.c', 'isatty-under-test.c'), ('src/internal/syscall_ret.c', 'syscall-ret-under-test.c')]:
     under_test(rel, dest)
-for rel in ('src/internal/_pouch_fd.h', 'src/internal/_pouch_socket.h', 'src/internal/_pouch_net.h'):
+for rel in ('src/internal/_pouch_fd.h', 'src/internal/_pouch_socket.h', 'src/internal/_pouch_net.h', 'src/internal/_pouch_pair.h'):
     (a.output/Path(rel).name).write_text(read(rel))
 
 (a.output/'inputs.json').write_text(json.dumps({str(x): hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}, indent=2)+'\n')

@@ -899,6 +899,10 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         shared_charge = !(vma->flags & VMA_FLAG_PAYER);
         break;                              // -> step-5 PTE install at vma->prot
     }
+    case BURROW_TYPE_WATERHOLE:
+        // Every leaf was installed with the mapping, and nothing takes one from
+        // under it (burrow_map_waterhole), so step 2b answered any access the prot
+        // admits.
     case BURROW_TYPE_INVALID:
     default:
         return FAULT_UNHANDLED_USER;

@@ -10,19 +10,24 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
-updated: 2026-12-23
+updated: 2026-12-24
 ---
-## Native ceiling 141
+## Native ceiling 145
 
-The native ceiling is SYS_NOTE_WAIT, at 141 since vote 24 (2026-11-03); Linux's 141 is
-getpriority, which has no row. SYS_NOTE_DISPOSE takes 139 (vote 18, 2026-11-03), Linux
+The native ceiling is SYS_CLAIM, at 145 since 2026-12-22 (Linux's 145 is setreuid, no row;
+[[sub-kernel-mycelium]]). SYS_OFFER is 144, Linux's setgid: a TIER2 row, consumed before the
+native switch, so a Linux Proc offers nothing, and a native program mis-declared as Linux reads
+EPERM or 0, neither of which is an offer's number. SYS_WATERHOLE is 143 (Linux's setregid, no
+row; [[sub-kernel-waterhole]]). SYS_HYPHA is 142 ([[sub-kernel-hypha]]); Linux's 142
+is reboot, which has no row. SYS_NOTE_WAIT holds 141 since vote 24 (2026-11-03); Linux's 141 is
+getpriority, which has no row either. SYS_NOTE_DISPOSE takes 139 (vote 18, 2026-11-03), Linux
 rt_sigreturn's number, which viv_linux_dispatch intercepts before the table.
 
 SYS_ACCOUNT holds 140 under votes 47 and 48 (2026-11-03). It raised the ceiling over
 rt_sigreturn and setpriority, each argued per number in vivarium.c. setpriority has no row,
 so a Linux Proc takes ENOSYS before the native switch, reaches no account operation and is
 charged without one, and a native program mis-declared as Linux loses the call, which
-confers nothing. The ceiling argument now starts at setgid (144).
+confers nothing. The ceiling argument now starts at setuid (146).
 
 POSTNOTE_TID held it at 138 from vote 14 (2026-11-02). The rows that
 raise newly covers are argued per number in vivarium.c: rt_sigprocmask and rt_sigpending
@@ -268,6 +273,8 @@ they are the best short statement of what this layer is for:
   arguments each — and arg 1 is a **pointer to an array of pointers**, arg
   2 an **entry count**. The renumber would write `iovcnt` bytes of the
   guest's own iovec array to the fd.
+
+**`readv` and `writev` are one transfer**, `viv_vector_io` (below).
 
 `F_DUPFD_CLOEXEC(fd, min)` is the third and the sharpest on authority:
 SYS_DUP's second argument is a **rights mask**, so a renumber would read
@@ -1581,6 +1588,8 @@ never the kernel's memory and never the stage's old content on the wire.
   a readv of two warm pages to one (B-3k audit R2K-1).
 - The entries may all name the same memory, so their sum bounds nothing: a call moves
   0x7ffff000 bytes at most, and a caller that is to die does so between two steps.
+- On a file of whole messages a writev is one message and a readv reads from one
+  (`sys_hypha.vectored_call_is_one_transfer`, `sys_hypha.long_vectored_call_ends`).
 
 `viv_sock_recvmsg` asks the conversation for the room there is and, of a datagram,
 one byte more: when that byte comes, the datagram was longer, the count is the room

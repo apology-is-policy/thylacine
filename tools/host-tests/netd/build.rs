@@ -10,6 +10,8 @@ const FILES: &[&str] = &[
     "misc/ioctl",
     "network/_pouch_dgram",
     "network/_pouch_net",
+    "network/_pouch_pair",
+    "network/_pouch_pair_msg",
     "network/_pouch_socket",
     "network/_pouch_stream",
     "network/accept",
@@ -89,6 +91,8 @@ fn main() {
             "-w",
             "-fPIC",
             "-fexceptions",
+            // What nobody set is never zero by chance.
+            "-ftrivial-auto-var-init=pattern",
         ])
         .args([
             "-Werror=implicit-function-declaration",

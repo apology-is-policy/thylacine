@@ -1,7 +1,7 @@
 # How confined processes talk: hyphae, waterholes, and handing them over
 
-Status: RATIFIED by the operator on 2026-12-22, in thirteen votes (section 1). Nothing here is
-built yet.
+Status: RATIFIED by the operator on 2026-12-22, in seventeen votes (section 1). Sections 4 to
+10 are built; of section 11, the native library is.
 Owner: leda. Work item: Boosty B-4 (`docs/browser-status.md`), handoff 067.
 Base: `main` at `b21eef8f1`, 2026-12-22.
 
@@ -27,6 +27,16 @@ Voted by the operator on 2026-12-22:
 | 8 | Names | A channel is a **hypha** and a memory object is a **waterhole**, in the kernel and the architecture. In the library they are `Channel` and `Memory` |
 | 9, 11 | When an unclaimed offer ends | When it is claimed or dropped, when the process that made it closes its end or exits, or when the receiving end closes (6.1) |
 | 10, 12 | The interim limit | A process pays in full for what it holds, up to 128 MiB or its own page budget, whichever is less (section 9) |
+| 14 | What a child without a root may not do | Run code from a file, start child processes, print on the system console. Threads inside it still work (10.2) |
+| 15 | Such a child when its parent ends | It is killed (10.2) |
+| 16 | `gallery` | Uses the same confined decoder as `view` (10.1) |
+| 17 | "Do not wait" on a hypha's end | Belongs to each handle, not to the open file (section 4) |
+| 18 | Sessions with a file server | Refused to a child without a root (10.2) |
+| 19 | What a Loom ring takes | Only files of a 9P server, for every program (LOOM.md 8.2a) |
+| 20 | `SCM_RIGHTS` in Pouch | Left out (section 11) |
+| 21 | A file as the starting point of an open | `ENOTDIR`, for every program (section 10) |
+| 22 | `SYS_PIPE` without memory | `ENOMEM`, for every program. Pouch answers `ENFILE`, as Linux does |
+| 23 | A terminal in a child without a root | It may read and write it, not control it (10.2) |
 
 
 A hypha is one thread of a mycelium, and connects two ends. A waterhole is where
@@ -128,18 +138,24 @@ data that one process gives another, with no flow to outlive.
 | Property | Rule |
 |---|---|
 | Largest message | 32 KiB, or half the queue when the queue is smaller than 64 KiB. `fstat` reports it as the block size. A longer write fails with `EMSGSIZE` and sends nothing |
-| Queue | Fixed at creation, for each direction: 4 KiB to 256 KiB, 64 KiB if 0 is asked. All its memory exists from the start, so the queue itself never runs out |
-| Write | The whole message or nothing. A full queue blocks, or answers `EAGAIN` on a non-blocking end. A message over 4 KiB passes through a kernel buffer that is counted per process (512 KiB in use at once, as for every read and write); if there is none, the call fails with `ENOMEM` and nothing is sent |
+| Queue | Fixed at creation, for each direction: 4 KiB to 256 KiB, 64 KiB if 0 is asked. All its memory exists from the start, so the queue itself never runs out. It comes out of the memory pool for programs, not out of what the kernel keeps for itself |
+| Write | The whole message or nothing. A full queue blocks, or answers `EAGAIN` through a handle that does not wait. A message over 4 KiB passes through a kernel buffer that is counted per process (512 KiB in use at once, as for every read and write); if there is none, the call fails with `ENOMEM` and nothing is sent |
 | Read | At most one message. If the buffer is smaller, the next read continues with the rest: nothing is cut off and two messages are never joined. Without a kernel buffer the read fails with `ENOMEM` and takes nothing: other files answer with a short read there, which a reader would take for the end of a message. `fstat`'s length is what is left of the first message, so a reader can size its buffer |
 | Empty message | Not sent; the write returns 0. A read of 0 bytes therefore always means the other end is gone |
 | Other end closed | The reader first gets every message already sent, then 0. A writer gets `EPIPE` and the `pipe` note, as on a pipe |
+| Closing | An end closes when the last handle to it does, in whatever process, and at once: a call another thread has in it ends with `EBADF`, and the queue the end read from is freed |
+| Not waiting | `SYS_SET_NONBLOCK` on an end sets it for that **handle** only. A duplicate and a `fork`'s child start with a copy; a handle that comes from a spawn or a claim starts waiting. Every other file keeps the Unix rule, where all who share an open file share the flag |
 | Poll | Readable: a message or the end. Writable: the largest message would fit. Hang-up: the other end is closed |
 | Death | A process that dies closes its ends. A blocked call in a dying process returns (I-9), and a caught note ends a wait as it does on a pipe |
 | Identity | None. An end can be handed on, so the kernel does not say who is at the other side. Whoever made the hypha knows what it is for |
 
 Two processes that both block in a write and never read will wait for each other.
-No limit avoids that. Code that sends in both directions uses non-blocking ends,
-as WebKit does.
+No limit avoids that. Code that sends in both directions uses handles that do not
+wait, as WebKit does.
+
+The flag differs from Unix because the holders differ. After a claim, the process that
+offered an end can still hold it too (section 6). With one flag for the open file it could
+turn the flag off, and the claimer's next read would wait for ever (vote 17).
 
 The missing identity is intended. The chrome makes a hypha for one tab and gives
 one end to the network process, saying which tab it is. From then on the hypha
@@ -152,14 +168,19 @@ connection on for the same reason (section 12 names the one gap in that).
 There is no semaphore object. A signal is a one-byte message on a small hypha:
 
 - Signals sent before anyone waits are kept and counted, as with `eventfd`.
-- If the queue is full, thousands of signals are waiting, and the sender may
-  ignore `EAGAIN`.
+- If the queue is full, hundreds of signals are waiting (819 in the smallest one),
+  and the sender may ignore `EAGAIN`.
 - If the other side dies, the waiter wakes and reads 0. An `eventfd` cannot do that,
   and WebKit has an open note asking for it.
 
-WebKit's `Semaphore` maps onto this: each side keeps one end, signals by writing and
-waits by reading. In the stream connections each semaphore has one signalling side
-and one waiting side, which is what a pair gives.
+WebKit's `Semaphore` maps onto this: each side has an end, signals by writing and
+waits by reading. The side that made the semaphore keeps both ends. It hands the other
+one to each new client, and in some places it also signals its own waiting thread (a
+stream's work queue and the audio proxy do), which only a write at the other end can do.
+So the maker signals through both. The signal that nobody waits for stays in its queue
+until that is full, and is then dropped. A waiter at the other side still sees the maker
+die. For WebKit's `Event` and `Signal` the ends are split, so that a wait ends when the
+signal is destroyed.
 
 A count kept in shared memory was rejected for this use. Any holder can write any
 value into it, so a compromised page could make the chrome miss a wake-up.
@@ -172,9 +193,12 @@ today for Linux programs that fork with shared memory (OPEN-BUGS, confirmed by
 reading), and waterholes would give native programs the same trap.
 
 It is fixed in the same stage as the waterhole. The key for a shared page becomes
-the Burrow and the offset inside it. A sleeping waiter holds its own reference to the
-Burrow, so the key cannot be reused while it sleeps. Private memory and copied pages
-keep today's key.
+the memory and the offset inside it, so two processes meet on a word wherever each has
+mapped it. The memory is named by a number that is never used again. A sleeping waiter
+holds nothing: if it held the memory itself, a process could close and unmap 128 MiB,
+stop being counted for it, and keep it alive with one sleeping thread. Private memory
+and copied pages keep today's key, and so does a Weft ring, which is in use before it
+is shared: its key would change under a thread already asleep on it.
 
 ## 5. The waterhole
 
@@ -182,7 +206,9 @@ keep today's key.
 
 - **Size is set once**: at creation, or by the first truncate if created with 0.
   After that it cannot change, so a peer can never make memory disappear under a
-  reader. At most 128 MiB, which is what one process may hold (section 9).
+  reader. At most 128 MiB, which is what one process may hold (section 9). The
+  truncate is refused with `EBUSY` while another process holds the file too, because
+  that process would then hold memory it was never counted for.
 - **All pages exist from the start**, zeroed. A page that is missing would have to be
   found when the *receiver* touches it. A hostile sender could use up its own limit
   first, and the receiver would be the one to crash.
@@ -198,11 +224,16 @@ keep today's key.
   with X is refused (I-12).
 - **Read-only is a right of the handle** (I-6). A handle without the write right
   cannot write the file, cannot map it writable, and cannot raise a mapping to
-  writable later: the mapping's ceiling (ARCH 6.5) is taken from the handle. The
-  object has no name, so there is nothing to reopen.
+  writable later. A mapping stays as it was made, as every mapping of shared memory
+  does today: `SYS_BURROW_PROTECT` refuses it, and it is unmapped whole. To change it,
+  map again. That is also why a page table cannot go away under a mapping and be
+  missing at the next touch. The object has no name, so there is nothing to reopen.
 - **Mapping** uses `SYS_BURROW_MAP_FILE` with a new flag, `BURROW_MAP_SHARED`. The flag
   is required for a waterhole and refused for every other file.
 - `read` and `write` at an offset also work, for programs that do not want to map it.
+  The plain calls use the file's cursor, which all holders share: moving it asks for no
+  right, so a holder that may only read can choose where another's plain write lands.
+  Programs that do not trust each other use offsets. `Memory` in the library has nothing else.
 - It is data, not part of a program's image. Mapping one does not join the holders'
   debug authority and does not block elevation (I-39), as a Weft ring does not today.
 - `fork` in a process that has one mapped is refused, as it is for a Weft ring today.
@@ -214,10 +245,10 @@ be added later without changing anything here.
 
 ## 6. Offer and claim
 
-`SYS_OFFER(end, record)` returns a number. The record lists up to 256 handles, each
-with the rights to pass on. The sender keeps its own handles.
+`SYS_OFFER` lists up to 256 handles, each with the rights to pass on, and returns a
+number. The sender keeps its own handles.
 
-`SYS_CLAIM(end, number, record)` takes a group, or drops it.
+`SYS_CLAIM` takes a group by its number, or drops it. 6.4 has both calls in full.
 
 | Rule | Detail |
 |---|---|
@@ -229,8 +260,15 @@ with the rights to pass on. The sender keeps its own handles.
 | All or nothing | A group is claimed whole. Table slots and limits are reserved first; if one fails, nothing has moved |
 | Dropping | Either side can drop an unclaimed offer: the sender if its message could not be sent, the receiver if it does not want it. Closing your end drops everything you offered on it |
 | Once | A number is claimed once and never used again on that hypha. An end can have several holders, in one process or more; if two claim at once, one gets the group and the other an error |
-| Limit | 1024 files unclaimed for each direction. Beyond it the offer fails with `EAGAIN`. Their size is bounded by what the sender may hold (section 9) |
+| Limit | 1024 files unclaimed for each direction, and 65536 over all that one process has offered. Beyond either the offer fails with `EAGAIN`. Their size is bounded by what the sender may hold (section 9); the second number bounds the kernel's records of them, which are not counted: about 5 MiB at most |
 | Order | An offer is claimable from the moment `SYS_OFFER` returns, so a number in a message is good unless the offer has ended |
+
+**A claimed end can have other holders.** The sender keeps its own handles, and nothing tells
+the receiver whether it closed them. Until it does, it can read messages that were meant for
+the receiver, and send, offer and claim there. It cannot make the receiver's calls wait
+(section 4). Whoever hands over an end is trusted with what passes through it, as is
+whoever holds the other end. A receiver that does not want that makes the hypha itself and
+offers one end of it.
 
 ### 6.1 When an offer ends
 
@@ -315,6 +353,60 @@ enough to admit them.
 
 Letting another device opt in is a change to an audit-trigger surface.
 
+### 6.4 The two calls
+
+Both calls take the caller's own end. Offering is sending, so that handle needs the write
+right; claiming is receiving, so it needs the read right.
+
+`SYS_OFFER(end, files, count, flags)` returns the number, which is positive. `files` is an
+array of `count` entries, 1 to 256:
+
+| Field | Meaning |
+|---|---|
+| `fd` (32 bits) | A handle of the caller's, with `RIGHT_TRANSFER`. One file may be listed twice |
+| `rights` (32 bits) | What the other side may have: no more than that handle has, and not nothing |
+
+`flags` is 0. A number is used once on a hypha, whichever end made the offer.
+
+`SYS_CLAIM(end, number, files, count, flags)` returns 0. `count` is the size of the group, which
+the message said. `flags` may be close-on-exec for all of them. An entry says what the
+receiver accepts, and is overwritten:
+
+| Field | In | Out |
+|---|---|---|
+| `kinds` (32 bits) | The kinds accepted: hypha end, waterhole, or both | The kind it is |
+| `rights` (32 bits) | The rights wanted | The rights offered |
+| `size` (64 bits) | The largest size accepted | The size it is |
+| `fd` (32 bits) | 0 | The new handle, or -1 |
+| reserved (32 bits) | 0 | 0 |
+
+- **The receiver gets the rights it asked for, exactly.** They are the least it accepts, so
+  the claim fails if one of them was not offered. A receiver that will only read asks for
+  read, and does not hold a write right it would have to think about.
+- The size is what a holder is counted for (section 9): a waterhole's own, or the queue
+  that an end reads from.
+- **On a mismatch** the answer is `EINVAL`, and every entry says what is there, with an `fd`
+  of -1. The offer still waits. A wrong `count` is `ERANGE`, and nothing is written.
+- If the array cannot be written after the claim has succeeded, because another thread
+  unmapped it in between, the new handles are closed and the answer is `EFAULT`. The group
+  is gone. Only a program that does this to itself can see it.
+
+**Dropping** is `SYS_CLAIM` with `CLAIM_DROP` alone in `flags`, no `files` and a `count` of 0. The
+receiving side needs the read right on its end, as for a claim. The process that made the
+offer names it on its own end and needs the write right; another holder of that end cannot.
+
+| Error | From | When |
+|---|---|---|
+| `EBADF` | both | The end is no handle of a hypha end, or lacks the right; a listed `fd` is no handle |
+| `EACCES` | offer | A listed handle lacks `RIGHT_TRANSFER`, or a right that is to be passed on |
+| `EOPNOTSUPP` | offer | A listed file's device may not be offered |
+| `EINVAL` | both | A bad count, flag, right or kind; a waterhole that has no size yet; a mismatch |
+| `EPIPE` | offer | The other end is closed. No `pipe` note is sent: nobody writes by accident here |
+| `EAGAIN` | offer | Too many files wait, in this direction or over all that the process offered |
+| `ENOENT` | both | No such offer: it was claimed, dropped or has ended, or never was |
+| `EMFILE`, `ENOMEM` | claim | No room in the handle table, or in what the process may hold. The offer still waits |
+| `ENOMEM` | both | No memory for the kernel's own record |
+
 ## 7. The rule in the architecture
 
 The new text of I-4 (vote 11), replacing "Handles transfer between processes only via 9P
@@ -356,8 +448,10 @@ The content process is assumed to be compromised. What it can do through a hypha
 | Write to memory given read-only | Refused in every path: write, map, raising a mapping |
 | Change shared memory after it was checked | **Possible.** A receiver copies what it is going to interpret before checking it, as WebKit's decoder does. Pixels that are only shown need no copy |
 | Shrink memory being read | Impossible, the size is fixed |
+| Keep a handle to an end it handed over | Possible, and the receiver cannot see it (section 6). It can read and send there. It cannot decide whether the receiver's calls wait |
+| Move the cursor of shared memory | Possible for every holder. Calls with an offset do not use it |
 | Hand over memory that faults when touched | Impossible: all pages exist, and mapping builds the page tables |
-| Keep the chrome's memory for ever | It can keep what it was given until it exits or is killed. Killing it releases everything |
+| Keep the chrome's memory for ever | It can keep what it was given until it exits or is killed. Killing it releases everything. One `kill` is enough for a process that was started with no root (10.2); another one can hold its end up at a file server that does not answer, until a second `kill` |
 | Send hyphae into each other | Allowed and harmless: they end when the sender closes or exits, and count against it until then |
 | Build a long chain of them, to exhaust the kernel's stack when it is released | Release works from a list (6.2) |
 | Die halfway | The messages already sent are readable, then 0. A message is never half there. Offers not yet claimed have ended, and claiming one fails |
@@ -369,7 +463,8 @@ offered or claimed by the other side, and what this side had offered is withdraw
 does not take back what was already claimed.
 Memory that a process has mapped stays mapped until it unmaps it or exits (I-7).
 Tearing it away would crash an honest process that is reading it, which is Genode's
-weakness here. To be sure, kill the process; the chrome is its parent and can.
+weakness here. To be sure, kill the process; the chrome is its parent and can. A content process
+is started with no root, so the first `kill` ends it (10.2).
 
 ## 9. Who pays
 
@@ -384,19 +479,32 @@ holds an object while it has a handle to it or an unclaimed offer of it.**
 |---|---|
 | What counts | A waterhole: its size. An end of a hypha: the queue that end reads from |
 | How often | Once for each object and process, however many handles and offers it has |
+| When | Before the memory is allocated, for a waterhole and for both ends of a hypha. Otherwise many threads could each allocate the limit and only then be refused |
 | Limit | 128 MiB held by one process, or its own `page_budget` if that is smaller. The default budget is the whole memory pool, so ordinary programs see 128 MiB; without this rule a helper given 16 MiB could hold 128, and so could each of its children. Trusted system processes are exempt, as from the other limits |
 | Where the count lives | On the process, beside its handle table. Not on the address space, because `exec` replaces that and keeps the handles |
 | Offering | Costs nothing extra while the sender keeps its handle. If it closes the handle, the offer keeps the object counted |
 | Claiming | The receiver is counted first, then the sender is released. If the receiver has no room the claim fails and nothing has moved |
-| A child at birth | Is counted for what it is given. If that does not fit, the spawn fails |
-| Mapping | Counts the whole object against the existing shared-in limit, also 128 MiB, for each mapping. It is separate, because that limit also covers display surfaces: held handles must not be able to stop a program from showing its windows |
+| A child at birth | Is counted for what it is given. If that does not fit, the spawn fails. The files are in its table before anything can reach the child, so there is no moment when nobody is counted for them |
+| Mapping | Counts the whole object against the existing shared-in limit, for each mapping: 128 MiB, or the process's page budget if that is smaller. Without the budget, a helper given 16 MiB could map, close and make again until it had 128. The count is separate from the one for handles, because that limit also covers display surfaces: held handles must not be able to stop a program from showing its windows |
 | Closing an end | Withdraws what the process offered on it (6.1), so nobody pays for an offer they can no longer take back |
 | Exit | Everything the process holds or has offered is released |
+| What keeps an object without a handle | Nothing. Its memory goes with its last handle or offer, not with its last reference, so a call in flight, a mount or a ring that still refers to the file holds no memory that nobody is counted for |
 
 So every byte is counted against at least one living process at every moment: a holder,
 an offerer, or one that has it mapped. There is no payer who can die and leave memory
 behind, and no payer record. The creator is not special: once it has let go, it stops
 paying and the holders go on.
+
+A page budget of N pages therefore bounds three counts, each at N: what the process holds, what
+it has mapped, and the memory of its own address space. A child that means harm can use all
+three, so its parent has to reckon with three times the budget it gave.
+
+Some kernel memory is in none of the three, under limits of its own. The 1024 handles of a
+process bound its pipes, 8 KiB each from the user pool, and the kernel's record of a Loom ring, one or
+two pages: together at most 8 MiB. Each thread has a kernel stack of 16 KiB. A ring's operations, held
+back or under way, are made with the ring and counted with it. That count is on the address
+space, so a ring kept across `exec` is no longer counted (an open bug; a confined child cannot
+`exec`).
 
 The price is that shared memory is counted several times. Two processes that share one
 4K picture of 32 MiB each pay 32. That is deliberate, and it is what R means in the accounting
@@ -429,15 +537,57 @@ the spawner holds open, or none.
 - The child is born with that directory as its root. Mounts that cannot be reached
   from it are dropped, by the rule `SYS_CHROOT` already has (ARCH 9.6.10).
 - With "none", the child has no root and every lookup by path fails. The callers of
-  `territory_root_ref` that resolve a path already refuse a missing root, but with
-  three different answers (-1, `EINVAL`, `ENOENT`); they become `ENOENT`.
+  `territory_root_ref` that resolve a path already refused a missing root, but with
+  four different answers (-1, `EINVAL`, `EBADF`, `EIO`); they are all `ENOENT` now.
+- Either way it stands at "/". The spawner's working directory is a name in the
+  spawner's tree and means nothing in another.
+- With "none", there are five more things it may not do, and it ends with its parent
+  (10.2).
 - The program itself is looked up in the spawner's namespace, before the child exists.
-- It needs no permission: the child can only end up with less than the spawner has.
+- It needs no permission: the child can only end up with less than the spawner has. The kernel
+  copies the handle and looks nothing up, so it asks for no search permission on the directory,
+  and a mount on that directory stays a mount, for the child to cross.
 
-A process with no root can still reach what needs no name. That list is short, and
-each entry gets a test that was seen failing: it can signal only its own children
-(`SYS_POSTNOTE` asks for the parent), make hyphae and memory within its limits, and
-use the capabilities it was given.
+A process with no root can still reach what needs no name. This is the list, made by reading
+every system call (audit rounds 1 to 3 each found something missing):
+
+- **The files it was given**, as far as their rights go. To change a file's mode, group or
+  times it needs the write right here, though a process with a root does not: that one could
+  open the file by its name anyway, and this one cannot. It cannot get the same file again with
+  more rights: only a directory can be the starting point of an open (vote 21), and it cannot give the
+  file a name to open it by, neither by mounting it nor by a hard link in a directory it has (a Loom
+  `LINK` asks for the write right on the file here, and not that of an `O_PATH` handle). `SYS_WEFT_MAP`, whose mapping can be read and
+  written, asks for both rights here. Two kinds of handle give more than they seem to. A **directory** can become its
+  root (`SYS_CHROOT` asks only for the read right), and then it creates, renames and removes
+  there with the user's full authority: a directory given to such a child is that directory given
+  whole. And a handle opened with **`O_PATH`** always has the write right, so the child can change that
+  file's mode. Give it a file opened for reading instead.
+- **What a file shares with everybody who holds it.** The child can read the path the file was
+  opened by. It can move the shared cursor, and set "do not wait" on every file except a hypha,
+  where that belongs to each holder (section 4). With the read right it can take a read lock, which
+  keeps writers out. The lock belongs to the open file and not to the child: it goes when the last
+  handle to that file is closed, so a parent that keeps its own handle keeps the lock after the child
+  has gone. It can also have the file's server write everything to disk (`fsync`). To be safe from all of
+  that, give it a waterhole with a copy, as `view` does.
+- **A terminal it was given**, to read and to write, but not to control (10.2). `Command` hands on
+  the parent's three standard files when nothing else is said, so say something else.
+- **Things of its own**: threads, memory, hyphae, waterholes, pipes and Loom rings (which take
+  only files of a 9P server, LOOM.md 8.2a), within its limits, and accounts below its own to divide them.
+- **The capabilities it was given**, and one that was granted to it by name
+  (`SYS_CAP_USE`).
+- **A little about other processes.** `SYS_GETPPID` answers its parent's number, and
+  `SYS_GETPGID` and `SYS_GETSID` answer for any number, so it can tell which exist. It can signal
+  none of them, because `SYS_POSTNOTE` asks for the parent. `SYS_ACCOUNT` tells what its
+  own account uses, which today is every login session's.
+- **A process group or a session of its own.**
+- **What it is and when it is**: its user and group numbers, the clock, and the notes that
+  others send it.
+
+`mycelium-probe` runs at every boot. It asks a confined child for eleven things, and a plain
+one, which must reach them all: a path, a relative path, the environment, a program, a child, a second
+thread, shared and private memory over its budget, the system console, a capability, and a
+session with a file server. Neither may write or pass on the memory it was given for reading,
+nor open a file again that it was given.
 
 Plan 9 has this as `rfork(RFCNAMEG)`: the child starts with a clean name space, and
 builds a new one by mounting an open file it was given. Fuchsia gives a new
@@ -450,24 +600,112 @@ by the child's good behaviour.
 
 ### 10.1 The decoder
 
-`view` today opens the picture, decodes it, connects to Halcyon and places the result,
-all in one process with the user's whole namespace. It becomes two:
+`view` used to open the picture, decode it, connect to Halcyon and place the result,
+all in one process with the user's whole namespace. It is two now, and `gallery`, which
+shows a picture on a surface of its own, uses the same second one (vote 16):
 
-- **`view`** opens the picture, starts the decoder, checks what comes back, and places
-  it. It no longer interprets a byte of the picture itself.
-- **`view-decode`** is born with no root and no capabilities. Input: the picture, open
-  for reading. Output: one hypha. It sends the size, and offers a waterhole with
-  the pixels. Then it reads its end until `view` closes the other, and exits (6.1).
+- **`view`** or **`gallery`** reads the picture, starts the decoder, checks what comes back,
+  and shows it (`usr/view/src/confined.rs` is that half, for both). It looks at the first eight bytes, to tell a picture from a text for `cat`, and
+  interprets nothing else.
+- **`view-decode`** is born with no root, no capabilities, an empty environment and one
+  thread. It holds the picture and one end of a hypha, and is told the most pixels it may
+  decode. It sends one message, the size
+  and the number of an offered waterhole with the pixels, or the reason why there are
+  none. Then it reads its end, because its offer ends with it (6.1).
 
-`view` starts it with a page budget that covers the decoder's own work and the largest
-picture allowed. It checks the size *before* it claims, by stating the largest size it
-accepts. Its commands and what they print do not change, so `lantern` and the
-shell notice nothing. This is an amendment to HALCYON 14.7 (I-47): the decode moves
-one process further from the user's files.
+Four details that matter when a picture takes the decoder over:
+
+- **It gets a copy of the picture and not the user's file.** `view` puts what it read into
+  a waterhole and hands that over for reading. An open file of a 9P server would let
+  the decoder send requests to that server. It also serves standard input alike.
+- **The environment is part of what a child can read**, and `HALCYON_PLACE` holds the
+  address of the pane. A child without a root still has it on its stack, so it has to be
+  cleared.
+- **Everything it says is checked.** The size must be one that `view` accepts, the claim
+  states that size as the largest, and the waterhole must have exactly it. The pixels are
+  copied out, because the decoder could still write them. A reason is
+  cut to 200 bytes of printable ASCII before a terminal sees it.
+- **It is ended, not asked to end.** `view` waits at most 20 seconds for the answer, and
+  afterwards sends the decoder `kill` and reaps it. One `kill` is enough (10.2).
+
+It is started with a page budget that covers the largest draw of a decoder within the pixel
+limit: 144 MiB for `view`'s 3 Mi pixels, 432 for `gallery`'s 12. The commands and what they
+print do not change, so `lantern` and the shell notice nothing. This is an amendment to
+HALCYON 14.7 (I-47): the decode moves one process further from the user's files.
+
+If `view` itself is killed during a decode, the decoder is killed with it (10.2).
+
+### 10.2 What it may not do
+
+Six rules hold for a child that is started with no root. Votes 14, 15, 18 and 23 chose the
+strict side of each: it can be loosened later without breaking a program, and the other
+direction could not.
+
+| Rule | Without it |
+|---|---|
+| It cannot run code from a file | See below |
+| It cannot start child processes: `rfork` answers `EACCES`. `SYS_SPAWN_FULL_ARGV` looks its program up first, so that is `ENOENT`, and `EACCES` once the child has made a directory it holds its root. The older spawn calls answer -1, as they do to everything | It could make copies of itself, each with a budget of its own, and signal them; ending it would not end them |
+| It cannot print with `SYS_PUTS`, which answers `EACCES` | That call needs no handle and writes on the system console, which can be the user's terminal: escape sequences, or a false password prompt. The program that started the decoder checks its messages for that very reason |
+| It cannot start a session with a file server: `SYS_ATTACH_9P` and `SYS_ATTACH_9P_SRV` answer `EACCES` | It could be that server itself, over two pipes. The kernel keeps what it has read from a server, up to 128 MiB for a session, for everybody who uses it, so no budget counts that; and the server decides which files may be kept |
+| It cannot control a terminal: `SYS_TTY_ACQUIRE`, `SYS_TTY_SET_FG` and `SYS_TTY_CONT` answer `EACCES`, and a Linux program's `TCSETS` answers `EPERM` | It is in its parent's session, and gets the parent's terminal when nothing else is said. It could take the foreground from the shell, and set stopped jobs going |
+| It is killed when its parent ends, by the rule that already ends a held child (`docs/DEBUG-FS-DESIGN.md`, "The orphan rule") | A decoder that a picture took over would stay, connected to nothing, with its memory and its share of the processor |
+
+**Ended, it goes at once.** When a process exits, the kernel closes its files, and that can wait
+for a file server: to write what was still buffered, or to give up a lock. Normally a first `kill`
+lets that wait go on, and only a second one ends it (ARCH 7.9.1 part B). A child with no root
+could use this to stay, with a lock on a file it was given whose server has stopped
+answering. So for such a child the first `kill`, and the end of its parent, end the wait too. What
+was left to do goes to a kernel thread, so buffered bytes still arrive if the server is an honest
+one, and a lock is still given up. Both may happen after `wait` has returned. An exit of its own stays
+orderly, and there they happen before.
+
+**When they begin.** The kernel marks the child confined before anything can reach it, and
+nothing takes the mark off. A mark that the child set as its first act would come too late:
+its parent could be killed in between, and the child would outlive it.
+
+**Code from a file.** A file may be mapped as code, or run, when its device serves real files and no mount in
+the caller's namespace marks it `noexec` (ARCH 6.5). A child without a root has no mounts,
+so nothing marks anything for it. The decoder is handed exactly the file an attacker chose:
+once taken over, it could map that picture as code and run it, though the user's
+namespace may forbid it. A later mount or root would not help, because the child
+makes those itself.
+
+So a process confined this way is refused every file as code, for good, whatever it mounts or
+makes its root later. The program it was given runs, and `CAP_JIT` still
+means what it meant. A program that needs an interpreter or a loadable library does not start
+without a root; give it a directory that has them.
+
+Unmounting still lifts a `noexec` mark for a process that has a root. That is
+documented (`territory.h`) and unchanged: there the mark is a default and not a lock.
+
+### 10.3 The tail
+
+`SPAWN_EXT_ROOT` is bit 4 of `ext_flags`. Its tail is 8 bytes, after the lower ones:
+
+| Field | Meaning |
+|---|---|
+| `root_fd` (32 bits) | A directory of the spawner's, open for reading, or a handle opened to walk from (`O_PATH`); 0 with `SPAWN_ROOT_NONE`. The child's root is a new, unopened file for the same directory, because a 9P server refuses to walk from an opened one. If the directory is a union, it is the whole union |
+| `root_flags` (32 bits) | `SPAWN_ROOT_NONE` (bit 0), or 0 |
+
+All refusals come before a child exists:
+
+| Error | When |
+|---|---|
+| `EBADF` | No such handle, no read right, or not a file |
+| `ENOTDIR` | It is not a directory |
+| `EINVAL` | A `root_fd` together with `SPAWN_ROOT_NONE`, or `SPAWN_EXT_CWD` as well |
+| The server's own, or `ENOMEM`, `EIO` | The directory's server would not give the new file, or there was no memory for it |
+| -1 | An unknown flag, as for every tail |
+
+A working directory in the new tree could be allowed later. Today `SPAWN_EXT_CWD` is resolved
+in the spawner's namespace, so with another root it would name the wrong place.
+
+A spawn also refuses, with `EOPNOTSUPP`, to pass on a `/srv` connection, as `dup` and
+`fork` do: the service would see the parent while the child speaks.
 
 ## 11. The layers above
 
-**Native** (`libthyla-rs`): `Channel` and `Memory` types; `send` and `recv` with a list of
+**Native** (`libthyla-rs`): `Channel` and `Memory` types; `send_with` and `receive_with` a list of
 handles, which do the offer, the message and the claim, and drop the offer if the
 message cannot be sent.
 
@@ -475,18 +713,40 @@ message cannot be sent.
 
 | Call | How |
 |---|---|
-| `socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` | A hypha. Each message carries a small header with the offer's number |
-| `sendmsg`, `recvmsg`, `SCM_RIGHTS` | On such a pair. A descriptor of another kind is refused at send. A program that sends one and closes the socket at once can lose it (6.1), unlike on Linux |
+| `socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` | A hypha, whose ends are plain descriptors: `read`, `write` and `poll` need nothing, and a child that inherits one can use it. The type is the size of the queues, 32 or 64 KiB, which `fstat` shows to every holder. `shutdown` is refused, because an end closes whole. Two things differ from Linux: a child's descriptor starts waiting (section 4: "do not wait" is each handle's own), and a short `read` on a packet end leaves the rest for the next call |
+| `sendmsg`, `recvmsg` | On such a pair, without `SCM_RIGHTS` (below) |
+| `pipe`, `pipe2` | As before. `EMFILE` for a full table, `ENFILE` when there is no memory for a pipe (vote 22) |
 | `memfd_create`, one `ftruncate`, `mmap(MAP_SHARED)` | A waterhole. A second size change fails |
 | Process-shared mutexes and semaphores | Work in a waterhole, on section 4.2's key |
 
-A descriptor for an ordinary file cannot be passed at first (6.3). That will surprise
-some programs. WebKit is not one of them: outside Apple's systems it passes only
-memory, hyphae and semaphores.
+**`SCM_RIGHTS` is left out** (vote 20): a `sendmsg` with it answers `EOPNOTSUPP`. Libc alone
+cannot build it. With the offer's number in a small header in each message, a plain `read` returns the
+header, a short read leaves a rest without one, and a child that inherited the end does not know it
+is there. A mark in the kernel's own message would work, but nobody would use it yet. It could pass only
+memory and hyphae (6.3), and the ports that want it, such as `sshd`, `nginx` and `tmux`, pass
+ordinary files or terminals, and need `fork` or a socket with a name as well. WebKit goes straight to the
+native calls. A port that does need it can call offer and claim itself.
 
 **WebKit**: `Connection`, `SharedMemory` and `Semaphore` go straight to the native calls,
 under WebKit's platform layer, without the Pouch header. Unlike WebKit's Unix port,
 ours really makes a read-only handle read-only.
+
+A connection reads and writes without waiting, on its own queue's thread, and that queue's
+run loop waits with `poll` until the end is ready. It has no thread that sleeps in a read.
+Closing its descriptor would not end such a read as long as somebody else holds the same
+end, and a hostile sender can keep a duplicate of the end that it gave away.
+
+WebKit closes a connection right after it has sent something, and expects that to arrive. By
+6.1 its files would not. So a connection that has ever offered a file closes in order: it
+finishes the message it was sending, sends a header alone, which means that it is closing,
+and throws away what still comes in until the other side has closed as well. That waits for
+the other side's connection queue, not for its main thread, and nobody waits for it. A
+hostile peer can hold it up for as long as it lives, which costs what an open connection does.
+
+A message that cannot be sent, or whose claim fails, is the end of its connection: what was sent
+before it arrives, and nothing after it does. A process can die at any moment, so every receiver
+copes with a stream that stops early. None copes with one that has a gap, and the messages after
+a gap can look like an attack. (WebKit's Unix port drops such a message and goes on.)
 
 **9P over a hypha** is not part of B-4. The kernel's 9P client accepts only pipes
 today, and uses four pipe-specific hooks that the hypha would have to provide. It
@@ -521,6 +781,21 @@ parent that waited; two holders claiming one number at once; a map that runs out
 partway, with the count, the mapping and the tables all given back; holding across `exec`; touching every page of a
 waterhole in a process whose own page limit is used up; each limit, at the limit and one
 past it.
+
+**Stage 8 before WebKit is built.** The backend runs on Linux with WebKit's own tests of
+connections, events and streams, over a stand-in for the four calls, plain and under the address,
+undefined-behaviour and thread sanitizers; planted faults show that the tests notice. WebKit builds those
+tests for Apple's systems alone. One of them cannot hold here: it wants an end that dies
+unopened to go unnoticed. Its tests of shared memory check two Mach calls that other systems answer
+with "not supported", so ours take their place. What waits for B-5:
+
+| What | Why it waits |
+|---|---|
+| The same tests on the device, between two processes | They need the test program, which links WebCore. The stand-in has the calls' rules but not the kernel's locks, limits and exits |
+| A process that sends files and exits | Its offers end with it (6.1). WebKit's helper processes close their connection and leave at once. They have to wait, for a limited time, until it is closed |
+| Starting a process with its end of a connection and no root | WebKit's launcher does not exist here yet |
+| Descriptors and threads | A connection has a thread and three descriptors, its end and the two of its run loop's wake-up pipe; a process has 1024. One of WebKit's tests opens 800 connections and has to be cut down |
+| Very large messages | A body over 32 KiB goes in shared memory, of which an address space may map 128 MiB in all. One that does not fit ends the connection |
 
 One defect in the same code is fixed on the way: spawn lets a parent pass a `/srv` connection
 to a child, which `dup` and fork refuse and `specs/handles.tla` says cannot happen (OPEN-BUGS

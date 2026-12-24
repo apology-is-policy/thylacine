@@ -289,7 +289,7 @@ These are not v1.0 angles — they're recorded so a future direction isn't lost.
   wall-clock because every FS op funnels through one serial server loop.
 
 - **Mycelium — a native universal IPC substrate that Linux local sockets are a
-  *view* onto** (**first piece DESIGNED and voted 2026-12-22, not yet built:
+  *view* onto** (**first piece voted 2026-12-22 and built in B-4:
   `docs/BROWSER-IPC-DESIGN.md`** -- the hypha, messages between two ends; the
   waterhole, shared memory as a file; and offer and claim, how a handle crosses.
   Naming a hypha, and moving the hand-rolled services below onto it, are later
@@ -314,7 +314,7 @@ These are not v1.0 angles — they're recorded so a future direction isn't lost.
   API, arbitrary-pathname (not just `/srv/<name>`) naming via the per-Proc
   namespace, and — the hard, valuable part — **handle-passing over the channel**,
   i.e. building I-4's positive path (reworded 2026-12-22 to birth, or offer and
-  claim; designed, not built). That handle-passing is exactly SCM_RIGHTS, so the
+  claim). That handle-passing is exactly SCM_RIGHTS, so the
   one real AF_UNIX driver — a Wayland client (ROADMAP W4-5: AF_UNIX + SCM_RIGHTS
   fd-passing + a client shared-memory object) — falls out of Mycelium cleanly
   instead of as a bespoke hack. **Design discipline (why it is owed, not sketched

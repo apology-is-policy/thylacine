@@ -3,6 +3,7 @@
 use super::wire::*;
 use super::*;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration as Wait;
@@ -19,12 +20,25 @@ const ENOENT: i64 = -2;
 const EINTR: i64 = -4;
 const EIO: i64 = -5;
 const EBADF: i64 = -9;
+const EAGAIN: i64 = -11;
 const EINVAL: i64 = -22;
 const EMFILE: i64 = -24;
 const ENOTSOCK: i64 = -88;
+const EMSGSIZE: i64 = -90;
+
+/// A socket that is no conversation: an end of a pair, or a connection that accept(2) gave
+/// for AF_UNIX. The test is the other side.
+#[derive(Default)]
+pub struct End {
+    pub accepted: bool,
+    pub largest: u32,
+    pub came: VecDeque<Vec<u8>>,
+    pub sent: Vec<Vec<u8>>,
+}
 
 struct Open {
     fid: u32,
+    end: Option<End>,
     /// The server answers for its readiness (QTPOLL).
     asks: bool,
     omode: u32,
@@ -114,7 +128,10 @@ impl Kernel {
 
     fn drop_fd(&mut self, f: Fd) {
         if let Some(o) = Arc::into_inner(f.open) {
-            self.us.close(o.into_inner().unwrap().fid);
+            let o = o.into_inner().unwrap();
+            if o.end.is_none() {
+                self.us.close(o.fid);
+            }
         }
     }
 
@@ -233,6 +250,34 @@ impl Proc {
         }
     }
 
+    /// A descriptor for a socket of the other kind.
+    pub fn open_end(&self, end: End) -> i32 {
+        let k = &mut self.lock().0;
+        let slot = k.free(0).unwrap();
+        let open = Open {
+            fid: u32::MAX,
+            end: Some(end),
+            asks: false,
+            omode: 2,
+            nonblock: false,
+            at: 0,
+            dev: 3,
+        };
+        let open = Arc::new(Mutex::new(open));
+        k.put(
+            slot,
+            Fd {
+                open,
+                cloexec: false,
+            },
+        );
+        slot as i32
+    }
+
+    pub fn end<T>(&self, fd: i32, f: impl FnOnce(&mut End) -> T) -> T {
+        f(self.file(fd).unwrap().lock().unwrap().end.as_mut().unwrap())
+    }
+
     /// A descriptor for a file that is no conversation.
     pub fn open_plain(&self, path: &str) -> i32 {
         self.open(path, 0).unwrap() as i32
@@ -276,6 +321,7 @@ impl Proc {
         }
         let open = Open {
             fid,
+            end: None,
             asks: r.unwrap()[0] & p9::P9_QTPOLL != 0,
             omode: omode & 3,
             nonblock: false,
@@ -313,10 +359,25 @@ impl Proc {
         self.between("read");
         let f = self.file(fd)?;
         let (fid, asks, off) = {
-            let o = f.lock().unwrap();
+            let mut o = f.lock().unwrap();
             let Some(off) = Proc::offset(&o, at, b.len())? else {
                 return Ok(0);
             };
+            let nonblock = o.nonblock;
+            if let Some(end) = &mut o.end {
+                assert!(at.is_none(), "a pread of a pair's end");
+                let Some(m) = end.came.front_mut() else {
+                    assert!(nonblock, "a read would wait for ever");
+                    return Err(EAGAIN);
+                };
+                let n = m.len().min(b.len());
+                b[..n].copy_from_slice(&m[..n]);
+                m.drain(..n);
+                if m.is_empty() {
+                    end.came.pop_front();
+                }
+                return Ok(n as i64);
+            }
             (o.fid, o.asks, off)
         };
         let n = b.len().min(READ_MAX) as u32;
@@ -339,11 +400,20 @@ impl Proc {
         self.between("write");
         let f = self.file(fd)?;
         let (fid, asks, mut off) = {
-            let o = f.lock().unwrap();
+            let mut o = f.lock().unwrap();
             if b.is_empty() {
                 return Ok(0);
             }
-            (o.fid, o.asks, Proc::offset(&o, at, b.len())?.unwrap())
+            let off = Proc::offset(&o, at, b.len())?.unwrap();
+            if let Some(end) = &mut o.end {
+                assert!(at.is_none(), "a pwrite of a pair's end");
+                if !end.accepted && b.len() > end.largest as usize {
+                    return Err(EMSGSIZE);
+                }
+                end.sent.push(b.to_vec());
+                return Ok(b.len() as i64);
+            }
+            (o.fid, o.asks, off)
         };
         let mut done = 0;
         loop {
@@ -377,6 +447,18 @@ impl Proc {
             None => Some(self.file(fd)?),
             Some(_) => None,
         };
+        if let Some(f) = &file {
+            let o = f.lock().unwrap();
+            if let Some(end) = &o.end {
+                let first = end.came.front().map_or(0, |m| m.len()) as u64;
+                st[..8].copy_from_slice(&if end.accepted { 0 } else { first }.to_le_bytes());
+                st[8..16].copy_from_slice(&(fd as u64 + 0x100).to_le_bytes());
+                st[40..44].copy_from_slice(&0o140600u32.to_le_bytes());
+                st[56..60].copy_from_slice(&end.largest.to_le_bytes());
+                st[80..88].copy_from_slice(&o.dev.to_le_bytes());
+                return Ok(0);
+            }
+        }
         let k = &mut self.lock().0;
         k.calls.push("stat");
         if k.dead {
@@ -584,10 +666,27 @@ extern "C-unwind" fn k_flags(fd: i32, set: i64) -> i64 {
     f.cloexec as i64 | (o.omode as i64) << 8 | if o.nonblock { 0x400 } else { 0 }
 }
 
+#[no_mangle]
+extern "C-unwind" fn k_devclass(fd: i32) -> i64 {
+    match here().file(fd) {
+        Ok(f) => match &f.lock().unwrap().end {
+            Some(end) => if end.accepted { b's' } else { b'y' }.into(),
+            None => b'9'.into(),
+        },
+        Err(e) => e,
+    }
+}
+
 /// Who is at the other end: the kernel says -1 to whatever is no /srv connection.
 #[no_mangle]
-extern "C-unwind" fn k_peer(_: i32, _: *mut [u32; 10]) -> i64 {
-    -1
+unsafe extern "C-unwind" fn k_peer(fd: i32, info: *mut [u32; 10]) -> i64 {
+    match here().file(fd) {
+        Ok(f) if f.lock().unwrap().end.as_ref().is_some_and(|e| e.accepted) => {
+            *info = [77, 0, 0, 0, 0, 1, 1000, 1001, 0, 0];
+            0
+        }
+        _ => -1,
+    }
 }
 
 #[no_mangle]

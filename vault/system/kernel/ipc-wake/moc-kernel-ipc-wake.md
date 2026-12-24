@@ -16,6 +16,9 @@ userspace can actually block on:
 - **[[sub-kernel-pipe]]** — the connected Spoor pair. Two
   single-waiter rendezes plus a poll list on one ring; every mutation
   that can enable a waiter carries its wake.
+- **[[sub-kernel-hypha]]** — the two-way channel that keeps message
+  boundaries. One poll list per end, and every change wakes all of the
+  other end's, because its writers wait for different amounts of room.
 - **[[sub-kernel-torpor]]** — the futex. A user-VA word as the
   condition, a global-lock register-then-observe as the proof, and
   the death/stop cascades' completing and non-completing walks.

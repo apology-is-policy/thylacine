@@ -593,6 +593,7 @@ static const char *maps_type_name(const struct Vma *v) {
     case BURROW_TYPE_CODE:      return "code";
     case BURROW_TYPE_HOSTMEM:   return "hostmem";
     case BURROW_TYPE_ANON_SHARED: return "shared";
+    case BURROW_TYPE_WATERHOLE: return "waterhole";
     default:                    return "?";
     }
 }
@@ -640,8 +641,8 @@ static bool maps_is_code(const struct Vma *v) {
 
 // A row's permission class: r, w, x and the share flag as four bits, so the
 // class names the perms column exactly and nothing else about the row. The
-// share flag is Linux's 's': another space's memory mapped in here, or shared
-// anonymous memory, which a fork's other side sees written.
+// share flag is Linux's 's': another space's memory mapped in here, a waterhole, or
+// shared anonymous memory, which a fork's other side sees written.
 enum { MAPS_CLASSES = 16 };
 static u32 maps_class(const struct Vma *v) {
     bool shared = (v->flags & VMA_FLAG_SHARED_IN) ||

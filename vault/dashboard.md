@@ -120,12 +120,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-23 [[chg-2026-12-23-b4-audit-r4-fixes]] — B-4 audit round 4: a hard link is a name too, and SYS_PIPE's errno leaves the kernel
+- 2026-12-23 [[chg-2026-12-23-b4-audit-r5-fixes]] — B-4 audit round 5: a ring's driver sees what a sibling gave back, and an ENTER does not sleep over its own entries
+- 2026-12-23 [[chg-2026-12-23-b4-audit-r6-fixes]] — B-4 audit round 6: the poll thread does not follow its owner's address space, and no ENTER sleeps over what it could take
+- 2026-12-23 [[chg-2026-12-23-b4-audit-r7-fixes]] — B-4 audit round 7: an ENTER on a polled ring tells the poll thread of room before it sleeps
+- 2026-12-23 [[chg-2026-12-23-b4-audit-r8]] — B-4 audit round 8: clean; the threaded ring model sees every reason for the second kick
+- 2026-12-23 [[chg-2026-12-23-loom-host-models]] — Loom's ring code runs under real threads on the host, on every build
+- 2026-12-23 [[chg-2026-12-23-loom-ring-ops]] — A Loom ring's operations are its own, and as many as its completion queue has entries
 - 2026-12-15 [[chg-2026-12-15-account-query-fids]] — The memory account counts its fid slots, and ACCOUNT_QUERY version 2 reports them
-- 2026-12-14 [[chg-2026-12-14-hw-creates-answer-eacces]] — The hardware creates refuse authority with EACCES, the commit's answer given once
-- 2026-12-14 [[chg-2026-12-14-hw-creates-errno-per-cause]] — The hardware creates answer an errno per cause
-- 2026-12-14 [[chg-2026-12-14-kick-looks-past-pinned]] — The busy-tick kick looks past pinned threads: its surplus is try_steal's own predicate
-- 2026-12-14 [[chg-2026-12-14-only-a-dead-thread-is-freed]] — thread_free refuses a readied thread that has not exited; tests claim a queued thread off its tree first
-- 2026-12-14 [[chg-2026-12-14-outsink-line-buffered]] — OutSink holds output to the line: a row built from pieces leaves in one write
-- 2026-12-14 [[chg-2026-12-14-test-phase-placement-stays-home]] — The in-kernel test phase keeps a woken thread on the waking CPU on any topology
-- 2026-12-14 [[chg-2026-12-14-ubsan-headroom-fixtures]] — The large test statics move to the heap: test_fixture for what a kernel thread may still reach
 <!-- generated:end -->

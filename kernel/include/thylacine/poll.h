@@ -359,6 +359,30 @@ void poll_waiter_list_wake(struct poll_waiter_list *l);
 // op unlink vs a concurrent poller that registers its hook before reusing the op.
 bool poll_waiter_list_empty(struct poll_waiter_list *l);
 
+// Block the caller until `l` is walked: the blocking half of a Dev whose
+// waiters are its pollers' neighbours (a pipe, a hypha).
+//
+// ENTERED WITH `lock` HELD, the object's lock, and that is the whole protocol.
+// The caller sampled the object under it and found it not ready, so putting the
+// hook on in the SAME hold makes the sample and the registration one step
+// (register-then-observe, specs/poll.tla): every change walks the list after it
+// lands, so the hook is either on before that walk (woken) or went on after a
+// sample that already saw the change. Drops `lock`, sleeps on a Rendez private
+// to this call (one sleeper per Rendez, however many threads share the object),
+// and takes the hook off on every exit (NoStaleHook). `lock` must not be a
+// deferring lock, nor be taken by an IRQ handler.
+//
+// Returns sleep()'s verdict: SLEEP_OK means sample again, another waiter may
+// have taken what the wake was for; SLEEP_INTR that the Proc is dying and the
+// caller unwinds (#811); SLEEP_NOTEINTR that a caught note ended the wait (ARCH
+// 8.8.3), and the caller returns -T_E_INTR with nothing moved.
+//
+// A caught note does not end the wait of an elected 9P reader (`stop_no_park`)
+// whose client did not opt its receive in: the byte-pipe transport receives
+// through this wait, and a send-path pump that unwound would drain nothing and
+// spin its retry. srvconn_client_recv has the same rule for the same reader.
+int poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock);
+
 // A walk owed to a hook list (operator vote 13; specs/poll_owed.tla). A
 // producer that must not walk where it stands -- under g_proc_table_lock,
 // which masks IRQs and is also what keeps the list's owner alive -- OWES the

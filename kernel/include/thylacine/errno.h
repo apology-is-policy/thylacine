@@ -342,6 +342,11 @@
 // POSIX: ENOTSOCK.
 #define T_E_NOTSOCK    88
 
+// Message too long: a write to a hypha of more than its largest message
+// (fstat's block size). Nothing was sent, and no wait would make it fit.
+// POSIX: EMSGSIZE.
+#define T_E_MSGSIZE    90
+
 // Protocol not supported: a SOCK_* type or IPPROTO_* the /net tree has no
 // directory for (SOCK_SEQPACKET, SOCK_RAW, a mismatched protocol number).
 // POSIX: EPROTONOSUPPORT.
@@ -437,6 +442,7 @@ _Static_assert(T_E_MFILE          == 24,  "T_E_MFILE ABI pin (POSIX EMFILE)");
 _Static_assert(T_E_NOTTY          == 25,  "T_E_NOTTY ABI pin (POSIX ENOTTY)");
 _Static_assert(T_E_NOSPC          == 28,  "T_E_NOSPC ABI pin (POSIX ENOSPC)");
 _Static_assert(T_E_NOTSOCK        == 88,  "T_E_NOTSOCK ABI pin (POSIX ENOTSOCK)");
+_Static_assert(T_E_MSGSIZE        == 90,  "T_E_MSGSIZE ABI pin (POSIX EMSGSIZE)");
 _Static_assert(T_E_PROTONOSUPPORT == 93,  "T_E_PROTONOSUPPORT ABI pin (POSIX EPROTONOSUPPORT)");
 _Static_assert(T_E_AFNOSUPPORT    == 97,  "T_E_AFNOSUPPORT ABI pin (POSIX EAFNOSUPPORT)");
 _Static_assert(T_E_ADDRINUSE      == 98,  "T_E_ADDRINUSE ABI pin (POSIX EADDRINUSE)");

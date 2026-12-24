@@ -1432,6 +1432,9 @@ paddr_t proc_pgtable_create(void) {
 
 #include <thylacine/vma.h>          // VMA_PROT_* bits
 #include <thylacine/addrspace.h>    // B-1a' audit F1: the table charge (addrspace_charge_table)
+#ifdef KERNEL_TESTS
+#include <thylacine/thread.h>       // the test counter keys on current_thread()
+#endif
 
 // Build a user-mode L3 page descriptor from a PA + VMA prot bits.
 // Encoding (ARM ARM D5.4.1):
@@ -1604,11 +1607,22 @@ static paddr_t user_table_alloc(struct AddrSpace *as, bool exempt) {
     return page_to_pa(pg);
 }
 
+#ifdef KERNEL_TESTS
+u64            g_user_tlbi_waits_for_test;
+struct Thread *g_user_tlbi_owner_for_test;
+static void user_tlbi_counted(void) {
+    if (g_user_tlbi_owner_for_test == current_thread()) g_user_tlbi_waits_for_test++;
+}
+#else
+static inline void user_tlbi_counted(void) {}
+#endif
+
 // Drain a descriptor write, then invalidate by VA (all ASIDs, inner-shareable)
 // and wait for it everywhere: the tail every leaf install and clear has
 // always had, shared with the table unlink. R7 F129: ARM ARM D5.7.6 permits
 // caching INVALID descriptors, so an install needs it as much as a clear.
 static inline void user_tlbi_va(u64 vaddr) {
+    user_tlbi_counted();
     dsb_ishst();
     __asm__ __volatile__(
         "tlbi vaae1is, %0\n"
@@ -1617,6 +1631,35 @@ static inline void user_tlbi_va(u64 vaddr) {
         :: "r" ((u64)vaddr >> 12)        // tlbi VA encoding: bits[55:12] of VA
         : "memory"
     );
+}
+
+// The leaves of one L3 table, a bit each.
+struct l3_set { u64 word[ENTRIES_PER_TABLE / 64]; };
+static inline void l3_set_add(struct l3_set *s, u32 idx3) {
+    s->word[idx3 >> 6] |= 1ull << (idx3 & 63u);
+}
+
+// user_tlbi_va for every leaf of `s`, in the table that maps `vaddr`, with one drain
+// before them and one wait after. A TLBI needs its descriptor write to have been
+// observed, and is itself complete only at the DSB that follows it, so the writes may
+// share the first barrier and the invalidates the second. The wait is the dear part:
+// it is for every CPU in the inner-shareable domain. Nothing may rely on a leaf of `s`
+// being gone, or seen, before this returns.
+static void user_tlbi_set(u64 vaddr, const struct l3_set *s) {
+    u64 page0 = (vaddr >> BLOCK_SHIFT_L2) << (BLOCK_SHIFT_L2 - PAGE_SHIFT);
+    bool any = false;
+    for (u32 w = 0; w < ENTRIES_PER_TABLE / 64; w++) {
+        for (u64 left = s->word[w]; left; left &= left - 1) {
+            if (!any) dsb_ishst();
+            any = true;
+            __asm__ __volatile__("tlbi vaae1is, %0"
+                                 :: "r" (page0 + w * 64u + (u64)__builtin_ctzll(left))
+                                 : "memory");
+        }
+    }
+    if (!any) return;
+    user_tlbi_counted();
+    __asm__ __volatile__("dsb ish\nisb\n" ::: "memory");
 }
 
 // Unlink the empty table at `pa` from `*parent_entry`, invalidate, prove it
@@ -1679,6 +1722,113 @@ int mmu_install_user_pte(struct AddrSpace *as, bool exempt,
                                                    : MAIR_IDX_NORMAL_WB);
 }
 
+// The L3 table that maps `vaddr`, with the path to it grown where it is missing, or
+// 0: a refused table, with every table this call linked given back, or a malformed
+// entry. A table returned may be empty; its caller fills it or reclaims it.
+static paddr_t user_l3_grow(struct AddrSpace *as, bool exempt, u64 vaddr) {
+    u32 idx0 = (u32)((vaddr >> BLOCK_SHIFT_L0) & 0x1ff);
+    u32 idx1 = (u32)((vaddr >> BLOCK_SHIFT_L1) & 0x1ff);
+    u32 idx2 = (u32)((vaddr >> BLOCK_SHIFT_L2) & 0x1ff);
+
+    // L0 -> L1 walk + grow.
+    u64 *l0 = (u64 *)pa_to_kva(as->pgtable_root);
+    u64 e = l0[idx0];
+    paddr_t l1_pa;
+    if (!(e & PTE_VALID)) {
+        l1_pa = user_table_alloc(as, exempt);
+        if (!l1_pa) return 0;
+        l0[idx0] = make_table_pte_pa(l1_pa);
+    } else {
+        // L0 has no block-descriptor form on AArch64 with 4-KiB granule
+        // (ARM ARM D5.2.6). An entry without TYPE_TABLE is malformed.
+        if (!(e & PTE_TYPE_TABLE)) return 0;
+        l1_pa = e & ~0xFFFull;
+    }
+
+    // L1 -> L2 walk + grow.
+    u64 *l1 = (u64 *)pa_to_kva(l1_pa);
+    e = l1[idx1];
+    paddr_t l2_pa;
+    if (!(e & PTE_VALID)) {
+        l2_pa = user_table_alloc(as, exempt);
+        if (!l2_pa) { user_tables_reclaim(as, vaddr); return 0; }   // an L1 this call linked goes back
+        l1[idx1] = make_table_pte_pa(l2_pa);
+        table_page(l1_pa)->refcount++;
+    } else {
+        // 1-GiB block at L1 not expected for v1.0 user mappings.
+        if (!(e & PTE_TYPE_TABLE)) return 0;
+        l2_pa = e & ~0xFFFull;
+    }
+
+    // L2 -> L3 walk + grow.
+    u64 *l2 = (u64 *)pa_to_kva(l2_pa);
+    e = l2[idx2];
+    if (e & PTE_VALID) {
+        // 2-MiB block at L2 not expected for v1.0 user mappings.
+        return (e & PTE_TYPE_TABLE) ? e & ~0xFFFull : 0;
+    }
+    paddr_t l3_pa = user_table_alloc(as, exempt);
+    if (!l3_pa) { user_tables_reclaim(as, vaddr); return 0; }   // the L2, and the L1 if this call linked it
+    l2[idx2] = make_table_pte_pa(l3_pa);
+    table_page(l2_pa)->refcount++;
+    return l3_pa;
+}
+
+// The leaf for `vaddr` in its table: 0 written, and the caller owes the invalidate; 1
+// already there; -1 another one is.
+static int user_leaf_put(paddr_t l3_pa, u64 vaddr, u64 want) {
+    u64 *l3 = (u64 *)pa_to_kva(l3_pa);
+    u32 idx3 = (u32)((vaddr >> PAGE_SHIFT) & 0x1ff);
+    u64 existing = l3[idx3];
+    if (existing & PTE_VALID) {
+        // Already mapped. If matching, the install is idempotent -- nothing
+        // written, and the 1 tells a caller that paid for the leaf that
+        // someone else already did (a sibling faulter of a multi-thread Proc,
+        // or a same-Proc replay during fault unwinding). If mismatching,
+        // that's a bug in the caller -- return -1 so the demand-paging path
+        // can refuse loudly rather than silently overwriting the prior
+        // mapping. The demand-page path never asks for a mismatch: a leaf
+        // that already admits the access is answered by mmu_user_pte_admits
+        // before any arm runs (B-1a' audit F13 -- the read arm's read-only
+        // install over the writable leaf a sibling's copy-on-write break left
+        // was exactly such a mismatch), and the break's own rewrite is
+        // mmu_replace_user_pte_attr. A valid leaf means the whole path
+        // predates this call, so there is nothing to unwind either way.
+        return existing == want ? 1 : -1;
+    }
+    l3[idx3] = want;
+    table_page(l3_pa)->refcount++;
+    return 0;
+}
+
+int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
+                         const paddr_t *pa, u32 n, u32 prot, u32 mair_idx) {
+    if (!as || as->pgtable_root == 0 || !pa || n == 0) return -1;
+    if (vaddr & (PAGE_SIZE - 1))                       return -1;
+    if (vaddr >> 47 || n > ((1ull << 47) - vaddr) >> PAGE_SHIFT) return -1;
+    if ((prot & VMA_PROT_WRITE) && (prot & VMA_PROT_EXEC)) return -1;
+    for (u32 i = 0; i < n; i++)
+        if ((pa[i] & (PAGE_SIZE - 1)) || pa[i] >> mmu_pa_bits()) return -1;
+
+    for (u32 i = 0; i < n; ) {
+        u64 blk = vaddr + (u64)i * PAGE_SIZE;
+        paddr_t l3_pa = user_l3_grow(as, exempt, blk);
+        if (!l3_pa) return -1;
+        struct l3_set fresh = {{0}};
+        int rc = 0;
+        u64 v = blk;
+        do {
+            rc = user_leaf_put(l3_pa, v, make_user_pte_l3(pa[i], prot, mair_idx));
+            if (rc == 0) l3_set_add(&fresh, (u32)((v >> PAGE_SHIFT) & 0x1ff));
+            i++;
+            v += PAGE_SIZE;
+        } while (rc >= 0 && i < n && (v >> BLOCK_SHIFT_L2) == (blk >> BLOCK_SHIFT_L2));
+        user_tlbi_set(blk, &fresh);
+        if (rc < 0) return -1;
+    }
+    return 0;
+}
+
 int mmu_install_user_pte_attr(struct AddrSpace *as, bool exempt,
                               u64 vaddr, paddr_t pa, u32 prot,
                               u32 mair_idx) {
@@ -1702,79 +1852,10 @@ int mmu_install_user_pte_attr(struct AddrSpace *as, bool exempt,
     // VMA layer rejects W+X already; defense-in-depth duplicate check.
     if ((prot & VMA_PROT_WRITE) && (prot & VMA_PROT_EXEC)) return -1;
 
-    u32 idx0 = (u32)((vaddr >> BLOCK_SHIFT_L0) & 0x1ff);
-    u32 idx1 = (u32)((vaddr >> BLOCK_SHIFT_L1) & 0x1ff);
-    u32 idx2 = (u32)((vaddr >> BLOCK_SHIFT_L2) & 0x1ff);
-    u32 idx3 = (u32)((vaddr >> PAGE_SHIFT)     & 0x1ff);
-
-    // L0 -> L1 walk + grow.
-    u64 *l0 = (u64 *)pa_to_kva(as->pgtable_root);
-    u64 e = l0[idx0];
-    paddr_t l1_pa;
-    if (!(e & PTE_VALID)) {
-        l1_pa = user_table_alloc(as, exempt);
-        if (!l1_pa) return -1;
-        l0[idx0] = make_table_pte_pa(l1_pa);
-    } else {
-        // L0 has no block-descriptor form on AArch64 with 4-KiB granule
-        // (ARM ARM D5.2.6). An entry without TYPE_TABLE is malformed.
-        if (!(e & PTE_TYPE_TABLE)) return -1;
-        l1_pa = e & ~0xFFFull;
-    }
-
-    // L1 -> L2 walk + grow.
-    u64 *l1 = (u64 *)pa_to_kva(l1_pa);
-    e = l1[idx1];
-    paddr_t l2_pa;
-    if (!(e & PTE_VALID)) {
-        l2_pa = user_table_alloc(as, exempt);
-        if (!l2_pa) { user_tables_reclaim(as, vaddr); return -1; }   // an L1 this call linked goes back
-        l1[idx1] = make_table_pte_pa(l2_pa);
-        table_page(l1_pa)->refcount++;
-    } else {
-        // 1-GiB block at L1 not expected for v1.0 user mappings.
-        if (!(e & PTE_TYPE_TABLE)) return -1;
-        l2_pa = e & ~0xFFFull;
-    }
-
-    // L2 -> L3 walk + grow.
-    u64 *l2 = (u64 *)pa_to_kva(l2_pa);
-    e = l2[idx2];
-    paddr_t l3_pa;
-    if (!(e & PTE_VALID)) {
-        l3_pa = user_table_alloc(as, exempt);
-        if (!l3_pa) { user_tables_reclaim(as, vaddr); return -1; }   // the L2, and the L1 if this call linked it
-        l2[idx2] = make_table_pte_pa(l3_pa);
-        table_page(l2_pa)->refcount++;
-    } else {
-        // 2-MiB block at L2 not expected for v1.0 user mappings.
-        if (!(e & PTE_TYPE_TABLE)) return -1;
-        l3_pa = e & ~0xFFFull;
-    }
-
-    // L3 leaf install.
-    u64 *l3 = (u64 *)pa_to_kva(l3_pa);
-    u64 want = make_user_pte_l3(pa, prot, mair_idx);
-    u64 existing = l3[idx3];
-    if (existing & PTE_VALID) {
-        // Already mapped. If matching, the install is idempotent -- nothing
-        // written, and the 1 tells a caller that paid for the leaf that
-        // someone else already did (a sibling faulter of a multi-thread Proc,
-        // or a same-Proc replay during fault unwinding). If mismatching,
-        // that's a bug in the caller -- return -1 so the demand-paging path
-        // can refuse loudly rather than silently overwriting the prior
-        // mapping. The demand-page path never asks for a mismatch: a leaf
-        // that already admits the access is answered by mmu_user_pte_admits
-        // before any arm runs (B-1a' audit F13 -- the read arm's read-only
-        // install over the writable leaf a sibling's copy-on-write break left
-        // was exactly such a mismatch), and the break's own rewrite is
-        // mmu_replace_user_pte_attr. A valid leaf means the whole path
-        // predates this call, so there is nothing to unwind either way.
-        if (existing == want) return 1;
-        return -1;
-    }
-    l3[idx3] = want;
-    table_page(l3_pa)->refcount++;
+    paddr_t l3_pa = user_l3_grow(as, exempt, vaddr);
+    if (!l3_pa) return -1;
+    int rc = user_leaf_put(l3_pa, vaddr, make_user_pte_l3(pa, prot, mair_idx));
+    if (rc != 0) return rc;
 
     // Drain stores so the MMU walker on this CPU (and any peer that
     // happens to walk later) sees the new PTE. R7 F129 close: ARM ARM
@@ -1913,12 +1994,12 @@ static long uninstall_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end
     // (the burrow window is 64 TiB; SYS_BURROW_PROTECT caps no length, on
     // purpose: a whole-region protect over a 4 GiB engine reservation is the
     // producer this chunk exists for). Inside a PRESENT L3 table each page in
-    // the range is still visited (the diagnostic counts the visits), so every
-    // valid leaf is cleared with exactly the TLBI + DSB ISH it always got: the
-    // load-bearing invariant (no stale cached translation observable when
-    // this returns) is untouched, only the no-op iterations are gone. The
-    // per-leaf cost is bounded by the pages the address space has faulted
-    // in, which I-32 bounds. A malformed (non-table) intermediate entry is
+    // the range is still visited (the diagnostic counts the visits), and every
+    // valid leaf cleared gets its own TLBI, with one DSB ISH for a table's worth
+    // (user_tlbi_set): the load-bearing invariant is that no stale cached
+    // translation is observable when this returns, and no caller frees a page
+    // before that. The per-leaf cost is bounded by the pages the address space
+    // has faulted in, which I-32 bounds, and by those of its shared mappings. A malformed (non-table) intermediate entry is
     // skipped like an absent one -- the per-page walk answered -1 for it and
     // this loop ignored that, so the behaviour is the same. A table the
     // clears empty is reclaimed once its block is done (B-1a' audit F1), its
@@ -1949,22 +2030,24 @@ static long uninstall_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end
             v = uninstall_next_block(v, BLOCK_SHIFT_L2, vaddr_end);
             continue;
         }
-        // A present L3 table: its pages in the range, one by one, each valid
-        // leaf cleared with its own clear + TLBI (per-page, as before).
+        // A present L3 table: its valid leaves in the range are cleared, then
+        // invalidated together, before anything is reclaimed or counted as gone.
         paddr_t l3_pa = e2 & ~0xFFFull;
         u64 *l3 = (u64 *)pa_to_kva(l3_pa);
         struct page *l3_pg = table_page(l3_pa);
         u64 blk_va = v;
         u64 blk_end = uninstall_next_block(v, BLOCK_SHIFT_L2, vaddr_end);
+        struct l3_set gone = {{0}};
         for (; v < blk_end; v += PAGE_SIZE) {
             __atomic_add_fetch(&g_mmu_uninstall_pte_calls, 1, __ATOMIC_RELAXED);
             u32 idx3 = (u32)((v >> PAGE_SHIFT) & 0x1ff);
             if (!(l3[idx3] & PTE_VALID)) continue;
             l3[idx3] = 0;
-            user_tlbi_va(v);
+            l3_set_add(&gone, idx3);
             table_occupancy_drop(l3_pg);
             cleared++;
         }
+        user_tlbi_set(blk_va, &gone);
         if (reclaim && l3_pg->refcount == 0) user_tables_reclaim(as, blk_va);
     }
     return cleared;

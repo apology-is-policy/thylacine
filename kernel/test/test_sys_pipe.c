@@ -31,6 +31,7 @@
 #include <thylacine/dev.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/image.h>
 #include <thylacine/pipe.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
@@ -38,8 +39,11 @@
 #include <thylacine/thread.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>   // #148: struct t_stat + the T_S_IF* type bits
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/seat.h>
+
+#include "../../arch/arm64/exception.h"
 #include <thylacine/vma.h>
 #include <thylacine/weft.h>
 #include <thylacine/9p_client.h>
@@ -49,6 +53,8 @@
 
 #include "../../mm/phys.h"
 #include "../../arch/arm64/uaccess.h"   // a caller's memory, by its own rights
+
+#include "../../mm/phys.h"
 
 // The boot ramfs Dev — the seekable known-content FS the #37 positioned-I/O
 // tests read (/welcome is pinned by tools/build.sh).
@@ -120,6 +126,86 @@ void test_sys_pipe_proc_free_releases_handles(void) {
         "proc_free released the pipe ring");
     TEST_EXPECT_EQ(spoor_total_freed() - spoor_freed_before, 2ull,
         "proc_free released both Spoors");
+}
+
+// A pipe's ring is user memory: counted in the pool until both ends have gone, whoever
+// keeps them, and refused when the pool is full, to all but the system's own.
+void test_sys_pipe_ring_comes_out_of_the_pool(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    p->principal_id = 0x1234u;
+    (void)image_cache_evict_idle_for_test();
+    hidx_t rd = -1, wr = -1;
+    bool warm = sys_pipe_for_proc(p, &rd, &wr) == 0 && handle_close(p, rd) == 0 &&
+                handle_close(p, wr) == 0;           // the handle table is there now
+    u32  was  = capacity_pool_charged();
+    int  mk   = sys_pipe_for_proc(p, &rd, &wr);
+    u32  two  = capacity_pool_charged() - was;
+    if (mk == 0) (void)handle_close(p, rd);
+    u32  one  = capacity_pool_charged() - was;
+    if (mk == 0) (void)handle_close(p, wr);
+    u32  none = capacity_pool_charged() - was;
+
+    u32  park = capacity_pool_pages() - was - 1u;
+    capacity_pool_park_for_test(park);
+    u64  made = pipe_total_allocated();
+    hidx_t a = -1, b = -1;
+    int  full = sys_pipe_for_proc(p, &a, &b);
+    bool kept = pipe_total_allocated() == made && capacity_pool_charged() == was + park &&
+                !handle_is_reserved(p, 0) && !handle_is_reserved(p, 1);
+    p->principal_id = PRINCIPAL_SYSTEM;
+    int  tcb  = sys_pipe_for_proc(p, &a, &b);
+    p->principal_id = 0x1234u;
+    capacity_pool_unpark_for_test(park);
+    int  room = sys_pipe_for_proc(p, &rd, &wr);
+    drop_test_proc(p);
+
+    TEST_ASSERT(warm && mk == 0 && two == 2, "a ring is two pages of the pool");
+    TEST_ASSERT(one == 2 && none == 0, "they go back when the second end closes");
+    TEST_EXPECT_EQ(full, -T_E_NOMEM, "with one page left in the pool: ENOMEM");
+    TEST_ASSERT(kept, "and nothing was made, charged or reserved");
+    TEST_EXPECT_EQ(tcb, 0, "the system's own is never refused");
+    TEST_EXPECT_EQ(room, 0, "control: with room, nobody is");
+}
+
+// What a program reads in x0 and x1, through the dispatcher.
+static volatile s64 g_sp_said[4][2];
+static void sp_pipe(volatile s64 *r) {
+    struct exception_context x;
+    for (int i = 0; i < 31; i++) x.regs[i] = 0;
+    x.regs[1] = 77;
+    x.regs[8] = SYS_PIPE;
+    TEST_SYSCALL_DISPATCH(&x);
+    r[0] = (s64)x.regs[0];
+    r[1] = (s64)x.regs[1];
+}
+static void sp_asks(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    sp_pipe(g_sp_said[0]);
+    u32 was = pipe_fail_creates_for_test(1);
+    sp_pipe(g_sp_said[1]);
+    (void)pipe_fail_creates_for_test(was);
+    hidx_t last = 0, h;
+    while ((h = handle_dup(self, (hidx_t)g_sp_said[0][0], RIGHT_READ)) >= 0) last = h;
+    sp_pipe(g_sp_said[2]);
+    (void)handle_close(self, last);
+    sp_pipe(g_sp_said[3]);
+    exits("ok");
+}
+
+void test_sys_pipe_a_program_reads_the_errno(void) {
+    for (int i = 0; i < 8; i++) g_sp_said[i / 2][i % 2] = -7777;
+    int pid = rfork(RFPROC, sp_asks, NULL), status = -1;
+    int got = pid > 0 ? wait_pid(&status) : -1;
+    TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran its calls");
+    TEST_ASSERT(g_sp_said[0][0] >= 0 && g_sp_said[0][1] >= 0 && g_sp_said[0][0] != g_sp_said[0][1],
+                "control: two ends in x0 and x1");
+    TEST_EXPECT_EQ(g_sp_said[1][0], (s64)-T_E_NOMEM, "no memory for the pipe");
+    TEST_EXPECT_EQ(g_sp_said[2][0], (s64)-T_E_MFILE, "a full table");
+    TEST_EXPECT_EQ(g_sp_said[3][0], (s64)-T_E_MFILE, "or one with a single number left");
+    TEST_ASSERT(g_sp_said[1][1] == 77 && g_sp_said[2][1] == 77 && g_sp_said[3][1] == 77,
+                "a refusal leaves x1 alone");
 }
 
 void test_sys_rw_write_then_read_round_trip(void) {

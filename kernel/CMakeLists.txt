@@ -139,6 +139,9 @@ set(KERNEL_SRCS
     9p_spoor_transport.c
     9p_srvconn_transport.c
     pipe.c
+    hypha.c
+    mycelium.c
+    waterhole.c
     poll.c
     srvconn.c
     torpor.c
@@ -211,6 +214,7 @@ set(KERNEL_TEST_SRCS
     test/test_birth_hold.c
     test/test_spawn_cwd.c
     test/test_spawn_env.c
+    test/test_spawn_root.c
     test/test_cons.c
     test/test_devctl.c
     test/test_devdev.c
@@ -266,6 +270,9 @@ set(KERNEL_TEST_SRCS
     test/test_territory_pivot_root.c
     test/test_pipe.c
     test/test_pipe_blocking.c
+    test/test_hypha.c
+    test/test_waterhole.c
+    test/test_mycelium.c
     test/test_poll.c
     test/test_srvconn.c
     test/test_pts.c

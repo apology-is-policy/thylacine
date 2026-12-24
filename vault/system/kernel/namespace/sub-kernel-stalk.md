@@ -427,6 +427,17 @@ obligations:
    key an invisible member (shed r4 F4, `mount_names_base`;
    `stalk.mount_names_crossed_union_base`).
 
+### The unopened form of a handle (`stalk_unopened`)
+
+`stalk_unopened(h, &why)` gives a fresh, unopened Spoor for the directory that `h` is open on:
+`clone_walk_zero` of the handle's walkable form, and for a union handle a point-only
+`union_snap`, so the whole union stays reachable from it. It resolves nothing, so it asks for no
+search permission and crosses no mount. SYS_SPAWN_FULL_ARGV makes a child's root with it
+([[sub-kernel-syscall-dispatch]]). It once was a lookup of ".", which did both: it refused a
+directory the spawner may not search, and dropped the `noexec` mark of a mount on it, because the
+child's root was then the mounted one (audit round 2, B2-2). Witnesses: `spawn_root.a_union`,
+`spawn_root.the_directory_itself`.
+
 ### Symlink expansion (DISTRO D-1)
 
 A walked component whose qid carries `QTSYMLINK` (dev9p maps `P9_QTSYMLINK`;
@@ -489,6 +500,8 @@ link's **anchor**:
   other members first. With no crossing on the trail the anchor is the base (a
   dirfd inside the served tree); a union handle's base anchors at its walkable
   form (`clone_walk_zero`), never with its union.
+- **A Proc without a root** has nothing to re-anchor at: an absolute target answers
+  `T_E_NOENT`, from a directory it holds as well (`stalk.symlink_follow`).
 - **The rebuild** is the components walked below the anchor, then the target
   (an absolute one drops those components), then the rest, and the restart
   begins FROM the anchor — so its `..` stops there, the target's and the

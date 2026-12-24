@@ -9,12 +9,12 @@
 // Two operations:
 //   - `sys_torpor_wait_for_proc(p, addr_va, expected, timeout_us)` --
 //     atomic-compare `*addr_va` against `expected` under its bucket's
-//     lock; if they match, register on the wait-queue keyed by
-//     `(p->as, addr_va)`, drop the lock, and `tsleep` until a matching
+//     lock; if they match, register on the wait-queue keyed by the word
+//     (see the key below), drop the lock, and `tsleep` until a matching
 //     WAKE arrives OR the timeout lapses. If they don't match, return
 //     0 immediately.
 //   - `sys_torpor_wake_for_proc(p, addr_va, count)` -- wake up to
-//     `count` waiters whose `(as, addr_va)` matches, oldest first.
+//     `count` waiters on the same word, oldest first.
 //
 // Invariant (I-9, specialized to wait-on-address): no wakeup is lost
 // between the value check and the sleep; specs/torpor.tla. The consumer's
@@ -41,9 +41,12 @@
 // (musl's standard discipline) handles it.
 //
 // Key design choices:
-//   - Keyed on the address space: the bucket key is `(AddrSpace *, user_va)`,
-//     so Procs sharing a space (rfork(RFPROC|RFMEM)) wake each other. Procs
-//     sharing a page at their own VAs do not (seam-torpor-cross-proc).
+//   - Keyed on the word, not on who maps it. In memory that spaces share for good
+//     (a waterhole; MAP_SHARED|MAP_ANONYMOUS across a fork) the key is that memory
+//     and the offset in it (burrow_futex_key), so Procs wake each other whatever
+//     addresses they map it at. Everywhere else it is `(AddrSpace *, user_va)`, and
+//     Procs sharing a space (rfork(RFPROC|RFMEM)) wake each other. A Weft ring is of
+//     the second kind: it is in use before it is shared, and has its own ready ring.
 //   - First in, first out: a wake takes the oldest, as Linux's futex does
 //     within a priority, so a mutex's oldest waiter cannot starve.
 //   - A lock per bucket, and no wake under it: wakeup() can spin on a

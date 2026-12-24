@@ -8,9 +8,11 @@
 //
 // The driver has the usual fds: 0 the registry the fixture posts in, 1 the control
 // pipe, 2 the notify pipe. It spawns this same program once per row of CASES, with
-// the role as argv[1]. A victim has fd 0 a pipe it reads for its go-ahead, fd 1 a
-// pipe it writes 'H' to once its operation is submitted, and fd 3 the registry. Its
-// exit status names the path it took, so a victim that left some other way shows.
+// the role as argv[1]. A victim has fd 0 a pipe it reads for its go-ahead and fd 1 a
+// pipe it writes 'H' to once its operation is submitted. A spawn passes no /srv file
+// on, a registry's root included, so the driver mounts the registry at /srv and a
+// victim finds it in the namespace it was born with. Its exit status names the path it
+// took, so a victim that left some other way shows.
 
 #![no_std]
 #![no_main]
@@ -26,9 +28,9 @@ use libthyla_rs::loom::{ServiceRing, ThylaKernel};
 use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::service_worker::{Control, ServiceWorker};
 use libthyla_rs::{
-    t_close, t_execve, t_exits, t_loom_enter, t_poll, t_postnote, t_putstr, t_read, t_wait_exitstatus,
-    t_wait_if_exited, t_wait_if_signaled, t_wait_pid_for, t_wait_termsig, t_write, TPollFd, T_POLLIN,
-    T_WAIT_PACKED, T_WAIT_WNOHANG,
+    t_close, t_execve, t_exits, t_loom_enter, t_mount, t_open, t_poll, t_postnote, t_putstr, t_read,
+    t_wait_exitstatus, t_wait_if_exited, t_wait_if_signaled, t_wait_pid_for, t_wait_termsig, t_write,
+    TPollFd, T_MREPL, T_OPATH, T_POLLIN, T_WAIT_PACKED, T_WAIT_WNOHANG, T_WALK_OPEN_FROM_ROOT,
 };
 
 #[global_allocator]
@@ -42,7 +44,7 @@ const REGISTRY: i32 = 0;
 const NOTIFY: i64 = 2;
 const VICTIM_GO: i64 = 0;
 const VICTIM_READY: i64 = 1;
-const VICTIM_REGISTRY: i32 = 3;
+const SRV: &[u8] = b"/srv";
 
 const E_BADF: i64 = 9;
 const E_OPNOTSUPP: i32 = 95;
@@ -250,7 +252,9 @@ fn victim(role: &str) -> R<i64> {
         "unaccepted" => b"unaccepted",
         _ => b"fixture",
     };
-    let target = ok!(ring.target(VICTIM_REGISTRY, service), "a victim's TARGET");
+    let registry = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, SRV.as_ptr(), SRV.len(), T_OPATH) };
+    check!(registry >= 0, "a victim's registry", registry);
+    let target = ok!(ring.target(registry as i32, service), "a victim's TARGET");
     let mut pending: Option<Connect<K>> = None;
     let mut scope: Option<Scope<K>> = None;
     let mut fids: Vec<Fid<K>> = Vec::new();
@@ -453,8 +457,7 @@ fn run_case(ring: &ServiceRing, st: &Fid<K>, case: &Case) -> R<()> {
     command
         .arg(case.role)
         .stdin(Stdio::Piped)
-        .stdout(Stdio::Piped)
-        .inherit_fd(REGISTRY);
+        .stdout(Stdio::Piped);
     let child = ok!(command.spawn().map_err(|e| e.as_errno()), "spawn a victim");
     let status = match end_victim(ring, st, case, &base, &child) {
         Ok(status) => status,
@@ -495,6 +498,8 @@ fn drive() -> R<i64> {
         r => ok!(r, "the driver's private ring"),
     };
     let target = ok!(ring.target(REGISTRY, b"fixture"), "TARGET of the fixture");
+    let rc = unsafe { t_mount(SRV.as_ptr(), SRV.len(), REGISTRY as i64, T_MREPL) };
+    check!(rc == 0, "mount the registry for the victims", rc);
     let s = connect(&ring, &target)?;
     let st = walk(&ring, &s, b"stats")?;
     open(&ring, &st)?;

@@ -68,6 +68,7 @@
 #include <thylacine/types.h>
 
 struct Vma;
+struct KeyedVma;
 struct Burrow;
 
 struct AddrSpace {
@@ -204,15 +205,23 @@ struct AddrSpace {
     // weft reaper, the one cross-Proc writer, no longer unmaps in it. Never
     // cleared.
     bool           quiesced;
+
+    // The mappings linked here whose futexes are keyed by their Burrow
+    // (Burrow.futex_id), kept under lock in the same two places as shared_maps. While
+    // it is NULL a futex call needs neither the lock nor the mapping: every word is
+    // keyed by this space. That one test reads it without the lock: a thread that waits
+    // on such a word had its address from the call that mapped it, so it sees the list
+    // that call left.
+    struct KeyedVma *keyed;
 };
 
-_Static_assert(sizeof(struct AddrSpace) == 112,
-               "AddrSpace is 112 bytes: ref+lock (8) + pgtable_root (8) + "
+_Static_assert(sizeof(struct AddrSpace) == 120,
+               "AddrSpace is 120 bytes: ref+lock (8) + pgtable_root (8) + "
                "context_id (8) + vmas (8) + the three I-32 u32 axes + "
                "page_budget + page_peak + pgtable_pages + file_pages + "
                "guards_ever (32) + id (8) + caps_ever (8) + owners + "
                "private_rings (8) + paid_burrows (8) + family (8) + "
-               "shared_maps (4) + quiesced (1, padded to 8). "
+               "shared_maps + quiesced (8) + keyed (8). "
                "Growth is fine -- this assert is a drift alarm, not an ABI.");
 
 // Vote 122 (I-39; DEBUG-FS-DESIGN 3.4): the record of a share family, the
@@ -455,6 +464,10 @@ void addrspace_uncharge_pages(struct AddrSpace *as, u32 npages);
 bool addrspace_charge_vma(struct AddrSpace *as, bool exempt);
 void addrspace_uncharge_vma(struct AddrSpace *as);
 bool addrspace_charge_shared_map(struct AddrSpace *as, u32 npages, bool exempt);
+// The same axis for a waterhole's mapping, whose total must also fit the space's own
+// page budget: a sharer pays for the other pages of the axis, and for these there may
+// be none. A process can make the memory itself, map it and close it.
+bool addrspace_charge_waterhole_map(struct AddrSpace *as, u32 npages, bool exempt);
 void addrspace_uncharge_shared_map(struct AddrSpace *as, u32 npages);
 
 // =============================================================================

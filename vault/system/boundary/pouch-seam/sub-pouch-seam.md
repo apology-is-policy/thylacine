@@ -31,6 +31,8 @@ words, `struct pouch_file_lock` (32 bytes) and `pouch_lock_refuse`. Only the loc
 adapters include it, so a checker of `_pouch_descriptor.h` need not mock them.
 `fcntl.c` gains the lock commands, `src/linux/flock.c` the `flock` call ([[sub-pouch-fs]]).
 The census gains `POUCH_CENSUS_LOCKS`, the file-lock prover's legs.
+`POUCH_CENSUS_SOCKETS` gains `recv-parts`, a header and then the body from an accepted
+connection ([[sub-pouch-net]]), and `note-intr`, a leg that ran without being named.
 
 ## 0063: utimensat over SYS_WSTAT, and __syscall7 (2026-10-22, B-3g G12)
 

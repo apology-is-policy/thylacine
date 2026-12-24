@@ -196,7 +196,7 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // lazy reservation (SYS_BURROW_ATTACH_LAZY -- uncharged at attach) reopens a
 // VMA-slab DoS this axis closes. Charged at vma_insert / uncharged at vma_remove_in,
 // both under p->as->lock; TCB-exempt. 65536 * sizeof(struct Vma) (64 B) = 4 MiB of
-// Vma slab is the per-Proc ceiling.
+// Vma slab is the per-Proc ceiling (5 MiB if every one is a struct KeyedVma).
 #define PROC_VMA_MAX    65536u
 // PROC_SHARED_MAP_MAX_PAGES -- cross-Proc shared-in mappings (G-2; the I-32
 // FIFTH axis; TAPESTRY.md §18.12 R2-F3). burrow_share_into maps ANOTHER Proc's
@@ -208,8 +208,16 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // = room for two live weave generations of a large surface (≤ 2 x 64 MiB across
 // a reweave) + a full complement of flow rings; a DoS floor, not an accountant.
 // Charged in burrow_share_into / uncharged at the SHARED_IN-flagged VMA's
-// teardown (burrow_unmap / vma_drain), all under p->as->lock; TCB-exempt.
+// teardown (burrow_unmap / vma_drain), all under p->as->lock; TCB-exempt. A waterhole's
+// mapping is on this axis too, and only while the total also fits the page_budget
+// (addrspace_charge_waterhole_map).
 #define PROC_SHARED_MAP_MAX_PAGES  32768u   // 128 MiB at 4-KiB pages
+// PROC_HELD_MAX_PAGES -- the memory of the files a Proc's handle table names
+// (Dev.held_pages: the ends of hyphae), or its page_budget if that is smaller
+// (proc_held_limit; BROWSER-IPC-DESIGN section 9). Apart from the axis above, so
+// that files held cannot keep a program from mapping its windows. Counted in
+// HandleTable.held_pages under the table lock; TCB-exempt.
+#define PROC_HELD_MAX_PAGES        32768u   // 128 MiB at 4-KiB pages
 
 // prowl-1 (docs/PROWL-DESIGN.md section 3.2): the bounded process name -- the
 // basename of the execed binary (the resolved namespace path, not caller-
@@ -1362,9 +1370,10 @@ _Static_assert((PROC_FLAG_TEST_FIXTURE & (PROC_FLAG_NODUMP | PROC_FLAG_NOTRACE |
     PROC_FLAG_SEAT_MANAGER | PROC_FLAG_DEBUG_TAINTED)) == 0,
     "the test-fixture mark must not overlap another flag");
 
-// ARCH 7.9.1 part B: a kill found this Proc already terminating, so its final
-// close no longer waits on a server -- thread_die_pending honours the flag
-// under exit_close_active. Set once, by proc_group_kill, before its death wake.
+// ARCH 7.9.1 part B: a kill found this Proc already terminating, or the Proc is
+// confined and was ended from outside, so its final close no longer waits on a
+// server -- thread_die_pending honours the flag under exit_close_active. Set
+// once, by group_terminate, before its death wake.
 #define PROC_FLAG_EXIT_CLOSE_FORCED  (1u << 30)
 // The last thread is in the final close (proc_close_handles_at_exit), so the
 // Proc is terminating even when nothing set group_exit_msg (an exits()): a kill
@@ -1409,6 +1418,13 @@ bool proc_may_create_srv_registry(const struct Proc *p);
 // explicitly, because proc_flags otherwise never do. Bit 25: SEAT_CLIENT took 24
 // first, and PROC_FLAGS_ALL's disjointness assert caught the join.
 #define PROC_FLAG_NOTE_TABLE         (1u << 25)
+// Born without a root (SPAWN_ROOT_NONE; docs/BROWSER-IPC-DESIGN.md section 10). Such a Proc
+// runs no code from a file (exec_map_vouched), makes no child (rfork_internal), prints
+// nothing on the system console (SYS_PUTS), changes no file it was given for reading
+// (SYS_WSTAT) and is killed when its parent ends (proc_launcher_rule_locked), its final close
+// forced (group_terminate). Set only by proc_confine, before the Proc is published, and
+// never cleared: a root that it takes later from a directory it holds changes nothing here.
+#define PROC_FLAG_CONFINED           (1u << 26)
 
 // ARCH 8.8.2 (vote 35): a death a terminate latch began is committed. Set once,
 // by the compare-and-swap in thread_die_pending that also leaves armed only the
@@ -1445,7 +1461,7 @@ bool proc_may_create_srv_registry(const struct Proc *p);
      PROC_FLAG_MAY_RAISE_PAGE_BUDGET | PROC_FLAG_TERM_TERMINATE_PENDING | \
      PROC_FLAG_PIPE_TERMINATE_PENDING | PROC_FLAG_SESSION_HANGUP | \
      PROC_FLAG_SEAT_MANAGER | PROC_FLAG_SEAT_CLIENT | PROC_FLAG_DEBUG_TAINTED | \
-     PROC_FLAG_TEST_FIXTURE | \
+     PROC_FLAG_TEST_FIXTURE | PROC_FLAG_CONFINED | \
      PROC_FLAG_EXIT_CLOSE_FORCED | PROC_FLAG_EXIT_CLOSING | PROC_FLAG_MAIN_TID | \
      PROC_FLAG_MAY_RAISE_THREAD_BUDGET | PROC_FLAG_SESSION_REGISTRY | \
      PROC_FLAG_USR1_TERMINATE_PENDING | PROC_FLAG_USR2_TERMINATE_PENDING | \
@@ -1467,6 +1483,7 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
     __builtin_popcount(PROC_FLAG_SESSION_HANGUP) + __builtin_popcount(PROC_FLAG_SEAT_MANAGER) +
     __builtin_popcount(PROC_FLAG_SEAT_CLIENT) +
     __builtin_popcount(PROC_FLAG_DEBUG_TAINTED) + __builtin_popcount(PROC_FLAG_TEST_FIXTURE) +
+    __builtin_popcount(PROC_FLAG_CONFINED) +
     __builtin_popcount(PROC_FLAG_EXIT_CLOSE_FORCED) + __builtin_popcount(PROC_FLAG_EXIT_CLOSING) +
     __builtin_popcount(PROC_FLAG_MAIN_TID) +
     __builtin_popcount(PROC_FLAG_MAY_RAISE_THREAD_BUDGET) +
@@ -1761,6 +1778,10 @@ bool proc_resource_exempt(const struct Proc *p);
 //   overflow. uncharge clamp-subtracts (never underflows past 0).
 bool proc_page_charge(struct Proc *p, u32 npages);
 void proc_page_uncharge(struct Proc *p, u32 npages);
+// The refund of a caller that may be no thread of `p`'s, so an exec may be swapping the
+// space beside it: `npages` back to `p`'s space if that is the one named `as_id`, which
+// paid them, and to nobody if it is not. Takes g_proc_table_lock.
+void proc_page_refund(struct Proc *p, u64 as_id, u32 npages);
 
 #ifdef KERNEL_TESTS
 // proc_vma_charge / proc_vma_uncharge -- the live-VMA counter (I-32 FOURTH axis;
@@ -1785,6 +1806,11 @@ void proc_vma_uncharge(struct Proc *p);
 //   clamp-subtracts (never underflows past 0).
 bool proc_shared_map_charge(struct Proc *p, u32 npages);
 void proc_shared_map_uncharge(struct Proc *p, u32 npages);
+
+// The most pages of files p's handle table may name (PROC_HELD_MAX_PAGES);
+//   UINT32_MAX for an exempt Proc. The _for form asks for a Proc not born yet.
+u32 proc_held_limit(const struct Proc *p);
+u32 proc_held_limit_for(u32 principal_id, u32 page_budget);
 
 // prowl-1 (PROWL-DESIGN.md section 3): the process-monitor telemetry.
 //
@@ -1998,13 +2024,28 @@ int rfork_forked_with_caps(unsigned flags, const struct fork_context *fc,
 int rfork_with_caps(unsigned flags, void (*entry)(void *), void *arg,
                     caps_t caps_mask);
 
-// SYS_SPAWN_FULL_ARGV's fork: rfork_with_caps(flags, ...), with the child born under
-// `account` (NULL: the parent's; the caller holds a reference across the call) and, when
-// `held` (SPAWN_DEBUG_HELD, DEBUG-FS-DESIGN 5f), published already marked
-// BIRTH_HOLD_UNBORN. `flags` is RFPROC, or RFPROC|RFCENVG. Same return contract as
-// rfork_with_caps.
+struct handle_endowment;
+// What a spawn gives its child before anybody can reach it, so that no moment exists in
+// which the child is visible without it. All zeros: what rfork_with_caps gives.
+struct proc_birth {
+    const struct handle_endowment *files;   // NULL: none
+    struct MemoryAccount *account;          // NULL: the parent's; the caller holds a reference
+    bool          held;                     // SPAWN_DEBUG_HELD: marked BIRTH_HOLD_UNBORN
+    bool          root_set;                 // it does not keep the parent's root and mounts:
+    struct Spoor *root;                     // it has this one (the caller's reference), or,
+                                            // when NULL, none, and is confined (proc_confine)
+};
+
+// A spawn's fork: rfork_with_caps(flags, ...), with the child born as `birth` says. `flags`
+// is RFPROC, or RFPROC|RFCENVG. Same return contract as rfork_with_caps, and
+// handle_table_endow's errno when it refuses the files. May sleep.
 int rfork_spawn_under(unsigned flags, void (*entry)(void *), void *arg,
-                      caps_t caps_mask, bool held, struct MemoryAccount *account);
+                      caps_t caps_mask, const struct proc_birth *birth);
+
+// Confine `p`, for good: no root and no mounts (territory_drop_root), and
+// PROC_FLAG_CONFINED. For a Proc nobody else can reach yet. May sleep.
+void proc_confine(struct Proc *p);
+bool proc_confined(const struct Proc *p);
 
 #ifdef KERNEL_TESTS
 // rfork_spawn_under with `held` true and the parent's account.
@@ -2195,7 +2236,8 @@ void proc_group_terminate_code(struct Proc *p, int code, const char *msg);
 // forces p's final close (ARCH 7.9.1 part B; PROC_FLAG_EXIT_CLOSE_FORCED),
 // published before the death wake so a final close asleep on its server wakes
 // into it. Other terminations (a hangup, EXITKILL, a legate scope) never
-// force. Same lock contract as proc_group_terminate.
+// force -- except a confined p's, which every NOTE_SIG_KILL forces, the first
+// included. Same lock contract as proc_group_terminate.
 void proc_group_kill(struct Proc *p);
 
 // LINEAGE L-2 (docs/LINEAGE.md section 5.2, I-44): execve's address-space swap.
@@ -2364,9 +2406,9 @@ void proc_debug_resume(struct Proc *p);
 // proc_birth_hold_mark_parked_locked: the birth park's arrival -- UNBORN to
 // PARKED, then the same wake. A no-op unless UNBORN.
 //
-// proc_birth_hold_orphan_rule_locked: `p` is dying; terminate every ALIVE child
-// whose hold is still set ("launcher exited"). Run by proc_become_zombie_locked
-// before the reparent consumes the children list.
+// proc_launcher_rule_locked: `p` is dying; terminate every ALIVE child whose hold is
+// still set, and every confined one ("launcher exited"). Run by
+// proc_become_zombie_locked before the reparent consumes the children list.
 void proc_birth_hold_convert_locked(struct Proc *p);
 void proc_birth_hold_release_locked(struct Proc *p);
 #ifdef KERNEL_TESTS

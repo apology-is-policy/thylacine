@@ -1,103 +1,120 @@
-pouch boundary-line patch 0080 - a stream socket is a descriptor too.
+pouch boundary-line patch 0079 - an internet socket is a descriptor.
 
-docs/NET-DESIGN.md sections 3.6 and 7 (B-3k). socket(AF_INET, SOCK_STREAM) and accept(2)
-give the `data` file of a conversation of netd's, as 0079 did for datagrams. The slot
-table keeps AF_UNIX only: no limit of eight sockets, no tagged number, no copy here of a
-state that netd has.
+docs/NET-DESIGN.md sections 3.5, 3.6 and 7 (B-3k). socket(AF_INET) and accept(2) give the
+`data` file of a conversation of netd's, and nothing about it is kept here: poll, select,
+dup, fcntl, close-on-exec, read, write and close are any descriptor's. The slot table keeps
+AF_UNIX only.
 
-  src/network/_pouch_net.c, src/internal/_pouch_net.h
-      The calls that make a socket or name its ends. socket(2) is one open, of `socket`,
-      and accept(2) one, of `accept`, which never waits. bind is netd's `bind`, listen its
-      `announce`, shutdown its `shutdown`; connect(2) says `connect`. Whoever has to wait,
-      for a call or for the end of a dial, does so in one read of the descriptor that asks
-      for readiness: it holds nothing, so a caught note that ends it, by a jump out of its
-      handler too, leaves nothing behind. The two ends of a conversation the descriptor
-      tells as well.
-      A cancelled thread ends when it starts to wait, and before what need not wait. One
-      that waits already goes on: SIGCANCEL has no note, so nothing wakes it (0068).
-      A descriptor that is another socket's after the wait is EBADF.
-      A verb goes by the name of the conversation, as NET-DESIGN 3.5 wants it, and so needs
-      one free number (EMFILE without). The descriptor is asked again once `ctl` is open:
-      if another thread closed it, the call is EBADF.
-  src/network/_pouch_stream.c   Bytes out and in: vectors, a send that goes on until all is
-      taken, MSG_WAITALL. An error after some bytes is left for the next call, and so is a
-      cancellation, as in src/network/recvmmsg.c and sendmmsg.c after some datagrams.
-  src/network/*.c, src/misc/ioctl.c   One arm for a conversation, one for a slot. New to a
-      program: SOCK_NONBLOCK, accept4's flags, SO_ERROR, SO_ACCEPTCONN, MSG_PEEK,
-      MSG_DONTWAIT, sendmsg and recvmsg on a connection, MSG_CTRUNC, the options that
-      cannot be off read as on, port 0 in bind, listen without
-      bind, FIONREAD in bytes, shutdown(SHUT_RD), netd's own errno for every refusal. What
-      is wrong with the descriptor is told before what is wrong with the other operands.
+  src/internal/_pouch_net.h, src/network/_pouch_net.c
+      Which conversation a descriptor is (fstat), its two ends (which the descriptor
+      tells), its commands, and the calls that make a socket or name its ends. socket(2) is
+      one open, of `socket`, and accept(2) one, of `accept`, which never waits. connect(2)
+      says `connect`; without waiting it is EINPROGRESS. Whoever has to wait, for a call or
+      for the end of a dial, does so in one read of the descriptor that asks for readiness:
+      it holds nothing, so a caught note that ends it, by a jump out of its handler too,
+      leaves nothing behind. A cancelled thread ends there too, and before what need not
+      wait.
+      A command goes by the name of the conversation, as NET-DESIGN 3.5 wants it, with the
+      device compared, and so needs one free number (EMFILE without). The descriptor is
+      asked again once `ctl` is open: if another thread closed it, the call is EBADF.
+  src/network/_pouch_dgram.c
+      One datagram out, one in. What is asked for stands in the offset of a pwrite or
+      pread, which the kernel refuses with ENOTSOCK on a file that is no conversation. The
+      address header and the datagram are staged without malloc: these calls are
+      async-signal-safe.
+  src/network/_pouch_stream.c
+      Bytes out and in: vectors, a send that goes on until all is taken, MSG_WAITALL. An
+      error after some bytes is left for the next call, and so is a cancellation, as in
+      src/network/recvmmsg.c after some datagrams.
+  src/network/*.c, src/misc/ioctl.c
+      One arm for a conversation, one for a slot, and between them 0073's for an end of a
+      pair and an accepted connection: a transfer asks the conversation first, and ENOTSOCK
+      sends it on. New to a program: bind takes the port at once and port 0 picks one,
+      listen without bind, recvfrom names each sender, sendto leaves the socket
+      unconnected, connect to AF_UNSPEC undoes one, SOCK_NONBLOCK, SOCK_CLOEXEC, accept4's
+      flags, MSG_PEEK, MSG_DONTWAIT, MSG_TRUNC, MSG_CTRUNC, IP_PKTINFO, SO_ERROR, SO_ACCEPTCONN,
+      sendmsg and recvmsg on a connection, FIONREAD in bytes, FIONBIO on any descriptor,
+      shutdown(SHUT_RD), netd's own errno for every refusal.
   src/select/poll.c     An AF_INET socket is no case of its own.
   src/select/select.c   Any descriptor number; the bound is on how many are watched.
-  src/network/_pouch_dgram.c   A gathered vector that names nobody goes without the header,
-      so that a connection takes it at once.
+  src/unistd/_pouch_iov.c, src/internal/_pouch_fd.h   One more helper gets a name.
 
 Witnesses: tools/test-pouch-net.py (these files against netd on the development machine;
-its planted faults: tools/test-netd-faults.py), pouch-hello-net, pouch-hello-stream.
+its planted faults: tools/test-netd-faults.py), tools/test-pouch-pair.py, pouch-hello-net,
+pouch-hello-dgram, pouch-hello-stream.
 
+diff -ruN a/src/internal/_pouch_fd.h b/src/internal/_pouch_fd.h
+--- a/src/internal/_pouch_fd.h
++++ b/src/internal/_pouch_fd.h
+@@ -29,10 +29,11 @@
+ #define POUCH_IOV_WRITE 1   /* writev / pwritev, else readv / preadv */
+ #define POUCH_IOV_AT    2   /* positional: preadv / pwritev at `off` */
+ 
+-/* The vector's length, or -1 with EINVAL; and its first n bytes, from src. */
++/* The vector's length, or -1 with EINVAL; its first n bytes, from src; and to dst. */
+ hidden ssize_t __pouch_iov_total(const struct iovec *iov, int cnt);
+ hidden void __pouch_iov_scatter(const struct iovec *iov, int cnt, const char *src,
+                                 size_t n);
++hidden void __pouch_iov_gather(char *dst, size_t cap, const struct iovec *iov, int cnt);
+ 
+ hidden ssize_t __pouch_iov_rw(int fd, const struct iovec *iov, int cnt,
+                               off_t off, int flags);
 diff -ruN a/src/internal/_pouch_net.h b/src/internal/_pouch_net.h
 --- a/src/internal/_pouch_net.h
 +++ b/src/internal/_pouch_net.h
-@@ -1,8 +1,8 @@
- #ifndef _POUCH_NET_H
- #define _POUCH_NET_H
- 
--/* pouch -- an AF_INET datagram socket is a descriptor: the `data` file of one of
-- * netd's conversations, opened by socket(2) (docs/NET-DESIGN.md 3.5 and 7).
+@@ -0,0 +1,115 @@
++#ifndef _POUCH_NET_H
++#define _POUCH_NET_H
++
 +/* pouch -- an AF_INET socket is a descriptor: the `data` file of one of netd's
 + * conversations, opened by socket(2) or accept(2) (docs/NET-DESIGN.md 3.5, 3.6 and 7).
-  *
-  * Nothing about it is kept here. What it is, fstat says; where it is bound and to
-  * whom it is connected, netd; whether it waits, the kernel. So poll, select, dup,
-@@ -16,35 +16,64 @@
- #include <sys/types.h>
- #include <sys/uio.h>
- 
++ *
++ * Nothing about it is kept here. What it is, fstat says; where it is bound and to
++ * whom it is connected, netd; whether it waits, the kernel. So poll, select, dup,
++ * fork and close-on-exec are any descriptor's.
++ *
++ * The including .c file must #include "syscall.h" first, for `hidden`. */
++
++#include <netinet/in.h>
++#include <stddef.h>
++#include <sys/socket.h>
++#include <sys/types.h>
++#include <sys/uio.h>
++
 +#define POUCH_NET_TCP 0
 +#define POUCH_NET_UDP 1
 +
- /* What a read or write of `data` asks for stands in its offset (kernel
-  * 9p_wire.h, P9_DATA_*). A file that is no conversation refuses each of them with
-  * ENOTSOCK, before its server hears of it; ASK does nothing else. */
++/* What a read or write of `data` asks for stands in its offset (kernel
++ * 9p_wire.h, P9_DATA_*). A file that is no conversation refuses each of them with
++ * ENOTSOCK, before its server hears of it; ASK does nothing else. */
 +#define POUCH_ASK_ENDS    (1LL << 56)   /* beside ASK, a read: both ends, as a header */
 +#define POUCH_ASK_REST    (1LL << 57)   /* beside ASK: an error is not told by it */
- #define POUCH_ASK         (1LL << 58)
- #define POUCH_ASK_NOWAIT  (1LL << 59)
- #define POUCH_ASK_PEEK    (1LL << 60)
- #define POUCH_ASK_ADDR    (1LL << 61)
++#define POUCH_ASK         (1LL << 58)
++#define POUCH_ASK_NOWAIT  (1LL << 59)
++#define POUCH_ASK_PEEK    (1LL << 60)
++#define POUCH_ASK_ADDR    (1LL << 61)
 +#define POUCH_ASK_READY   (1LL << 62)   /* beside poll(2)'s events: four bytes, once one is there */
- 
--#define POUCH_DGRAM_QUEUE 212992   /* what netd keeps unread for one conversation */
++
 +/* POUCH_ASK_REST among the flags of a receive, for what recvmmsg(2) takes after the first.
 + * Linux has the bit for itself as well. */
 +#define POUCH_MSG_REST    0x8000000
- 
++
 +/* What netd keeps unread for one conversation. */
 +#define POUCH_DGRAM_QUEUE  212992
 +#define POUCH_STREAM_QUEUE 65536        /* and as much unsent */
 +
- struct pouch_conv {
--	int   proto;   /* POUCH_NET_TCP or POUCH_NET_UDP */
--	int   n;       /* /net/<proto>/N */
--	dev_t dev;     /* the /net it was opened in */
++struct pouch_conv {
 +	int   proto;    /* POUCH_NET_TCP or POUCH_NET_UDP */
 +	int   n;        /* /net/<proto>/N */
 +	dev_t dev;      /* the /net it was opened in */
 +	off_t waiting;  /* TCP: the bytes that wait to be read */
- };
- 
- /* 0 and *v, or -1 with EBADF, ENOTSOCK, or EOPNOTSUPP for another kind of socket. */
- hidden int __pouch_conv_of(int fd, struct pouch_conv *v);
--/* One command to its `ctl`. ENETDOWN if this process' /net is not the socket's. */
--hidden int __pouch_conv_verb(const struct pouch_conv *v, const char *cmd, size_t len);
--/* The end "local" or "remote" names: 1 and *sin, 0 and the null address for an end
-- * that is not fixed yet, or -1. */
--hidden int __pouch_conv_end(const struct pouch_conv *v, const char *end,
--                            struct sockaddr_in *sin);
--/* bind(2) and connect(2): `verb` with the address as its operand. */
--hidden int __pouch_dgram_name(int fd, const char *verb, const struct sockaddr *addr,
--                              socklen_t len);
++};
++
++/* 0 and *v; 1 for a socket that is not netd's (_pouch_pair.h); -1 with EBADF, ENOTSOCK, or
++ * EOPNOTSUPP for a conversation that is no program's socket. */
++hidden int __pouch_sock_kind(int fd, struct pouch_conv *v);
++/* The same for a call that only a conversation has: the other kind is EOPNOTSUPP too. */
++hidden int __pouch_conv_of(int fd, struct pouch_conv *v);
 +/* One command to the `ctl` of *v, which `fd` was just now. ENETDOWN if this process' /net is
 + * not the socket's, EBADF if fd is another file by now. It needs one free number. */
 +hidden int __pouch_conv_verb(int fd, const struct pouch_conv *v, const char *cmd);
@@ -118,37 +135,33 @@ diff -ruN a/src/internal/_pouch_net.h b/src/internal/_pouch_net.h
 + * is the state to go back to by __pthread_setcancelstate; a signal handler that leaves the
 + * step by siglongjmp leaves the thread without it. */
 +hidden int __pouch_cancel_later(void);
- 
--hidden int __pouch_dgram_socket(int type);
++
 +/* The calls themselves, for a descriptor that is a conversation or no socket at all.
 + * `type` carries SOCK_CLOEXEC and SOCK_NONBLOCK. */
 +hidden int __pouch_conv_socket(int proto, int type);
 +hidden int __pouch_conv_bind(int fd, const struct sockaddr *addr, socklen_t len);
 +hidden int __pouch_conv_connect(int fd, const struct sockaddr *addr, socklen_t len);
 +hidden int __pouch_conv_accept(int fd, struct sockaddr *addr, socklen_t *len, int type);
- 
- /* A caller's address, or -1 with EINVAL or EAFNOSUPPORT; and one for a caller, cut
-  * to *len, which then says how long it is. */
-@@ -53,20 +82,28 @@
- hidden void __pouch_name_out(struct sockaddr *addr, socklen_t *len,
-                              const struct sockaddr_in *sin);
- 
--/* `to` and `from` may be null: the peer, and the address netd picks. */
--hidden ssize_t __pouch_dgram_send(int fd, const struct iovec *iov, int cnt, int flags,
--                                  const struct sockaddr_in *to,
--                                  const struct in_addr *from);
--
- struct pouch_dgram_info {
--	int                known;   /* 0 after shutdown(2): no datagram, nobody sent it */
++
++/* A caller's address, or -1 with EINVAL or EAFNOSUPPORT; and one for a caller, cut
++ * to *len, which then says how long it is. */
++hidden int __pouch_name_in(const struct sockaddr *addr, socklen_t len,
++                           struct sockaddr_in *sin);
++hidden void __pouch_name_out(struct sockaddr *addr, socklen_t *len,
++                             const struct sockaddr_in *sin);
++/* The name of an AF_UNIX socket that has none: the family. */
++hidden void __pouch_name_none(struct sockaddr *addr, socklen_t *len);
++
++struct pouch_dgram_info {
 +	int                known;   /* 0 for a stream and after shutdown(2): nobody sent it */
- 	int                cut;     /* it was longer than the vector */
- 	struct sockaddr_in from;
- 	struct in_addr     to;      /* the address of ours it was sent to */
- };
- 
--/* `info` may be null. */
++	int                cut;     /* it was longer than the vector */
++	struct sockaddr_in from;
++	struct in_addr     to;      /* the address of ours it was sent to */
++};
++
 +/* `to` and `from` may be null: the peer, and the address netd picks. A connection has
-+ * its ends, and `to` changes nothing. `info` may be null. */
++ * its ends, and `to` changes nothing. `info` may be null. ENOTSOCK for another kind of
++ * socket too: the caller asks __pouch_pair_send and _recv next. */
 +hidden ssize_t __pouch_conv_send(int fd, const struct iovec *iov, int cnt, int flags,
 +                                 const struct sockaddr_in *to,
 +                                 const struct in_addr *from);
@@ -159,23 +172,22 @@ diff -ruN a/src/internal/_pouch_net.h b/src/internal/_pouch_net.h
 +hidden ssize_t __pouch_dgram_send(int fd, const struct iovec *iov, int cnt, int flags,
 +                                  const struct sockaddr_in *to,
 +                                  const struct in_addr *from);
- hidden ssize_t __pouch_dgram_recv(int fd, const struct iovec *iov, int cnt, int flags,
-                                   struct pouch_dgram_info *info);
++hidden ssize_t __pouch_dgram_recv(int fd, const struct iovec *iov, int cnt, int flags,
++                                  struct pouch_dgram_info *info);
 +hidden ssize_t __pouch_stream_send(int fd, const struct iovec *iov, int cnt, int flags);
 +hidden ssize_t __pouch_stream_recv(int fd, const struct iovec *iov, int cnt, int flags);
- 
- #endif
++
++#endif
 diff -ruN a/src/internal/_pouch_socket.h b/src/internal/_pouch_socket.h
 --- a/src/internal/_pouch_socket.h
 +++ b/src/internal/_pouch_socket.h
-@@ -30,23 +30,15 @@
+@@ -30,22 +30,15 @@
   * Constraints accepted at v1.0:
   *   - /srv connection count is bounded by the global kernel registry
   *     (SRV_MAX_CONNS); the per-Proc cap was retired in stalk-3b.
 - *   - AF_INET (net-5, NET-DESIGN section 7): SOCK_STREAM -> /net/tcp,
-- *     translated to netd's /net 9P file ops. A net slot carries family
-- *     POUCH_SOCK_FAM_INET. SOCK_DGRAM has no slot and no tag: it is a plain
-- *     descriptor (_pouch_net.h). AF_INET6 is
+- *     SOCK_DGRAM -> /net/udp, translated to netd's /net 9P file ops.
+- *     A net slot carries family POUCH_SOCK_FAM_INET. AF_INET6 is
 - *     unsupported (EAFNOSUPPORT). The two families never mix in a slot.
 + *   - AF_INET is not here: such a socket is a plain descriptor (_pouch_net.h).
 + *     AF_INET6 is unsupported (EAFNOSUPPORT).
@@ -197,7 +209,7 @@ diff -ruN a/src/internal/_pouch_socket.h b/src/internal/_pouch_socket.h
   *
   * Naming: the leading underscore marks this header as pouch-internal
   * (not for POSIX programs to include).
-@@ -75,7 +67,7 @@
+@@ -74,7 +67,7 @@
  #define POUCH_SRV_ORDWR      2u
  #define POUCH_SRV_OPATH      0x80u
  /* SYS_WALK_OPEN_OINTR: a caught note may unwind this open, which waits for a
@@ -206,7 +218,7 @@ diff -ruN a/src/internal/_pouch_socket.h b/src/internal/_pouch_socket.h
  #define POUCH_OPEN_OINTR     0x2000u
  #define POUCH_SRV_DMSRVBYTE  0x02000000u
  #define POUCH_SRV_DMSRVBULK  0x01000000u /* CF-3 B: the bulk ring class */
-@@ -87,53 +79,21 @@
+@@ -86,53 +79,21 @@
   * treats the buffer sizes as advisory hints). */
  #define POUCH_SRV_BULK_MIN   (128 * 1024)
  
@@ -260,7 +272,7 @@ diff -ruN a/src/internal/_pouch_socket.h b/src/internal/_pouch_socket.h
  };
  
  /* pouch_sock_alloc — claim a fresh slot.
-@@ -159,103 +119,17 @@
+@@ -158,100 +119,17 @@
   * For a TAGGED fd: returns the kernel handle if the slot is in
   * LISTENING or CONNECTED state. Returns -1 if the slot is FRESH (no
   * kernel handle yet) or vacant. The caller is expected to surface
@@ -360,15 +372,29 @@ diff -ruN a/src/internal/_pouch_socket.h b/src/internal/_pouch_socket.h
 - * order). Returns 0 on a clean parse, -1 otherwise. */
 -int pouch_net_read_endpoint(int proto, int n, const char *file,
 -                            unsigned char out_ip4[4], unsigned int *out_port);
--/* The parse alone, of the r bytes at b. */
--int pouch_net_parse_endpoint(const char *b, long r, unsigned char out_ip4[4],
--                             unsigned int *out_port);
  
  #endif /* _POUCH_SOCKET_H */
 diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
 --- a/src/misc/ioctl.c
 +++ b/src/misc/ioctl.c
-@@ -301,64 +301,28 @@
+@@ -69,8 +69,6 @@
+  */
+ 
+ #include <sys/ioctl.h>
+-#include <sys/socket.h>
+-#include <sys/stat.h>
+ #include <termios.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+@@ -80,6 +78,7 @@
+ #include <errno.h>
+ #include "syscall.h"
+ #include "_pouch_socket.h"
++#include "_pouch_net.h"
+ #include "_pouch_pair.h"
+ 
+ /* Mirror of the kernel struct t_stat (kernel/include/thylacine/syscall.h,
+@@ -303,58 +302,35 @@
  
  	switch (req) {
  	case FIONBIO: {
@@ -379,15 +405,13 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
 -		 * `nonblock` ctl verb so an empty data read answers E_AGAIN
 -		 * instead of parking -- the read path never touches the readiness
 -		 * bridge (no session tag churn). Only a FAM_INET slot with a live
--		 * ctl fd. Any plain descriptor has the flag itself: F_SETFL's. */
--		if ((fd & POUCH_SOCK_TAG) == 0) {
--			int fl = fcntl(fd, F_GETFL);
--			if (fl < 0) return -1;
--			if (!arg) { errno = EFAULT; return -1; }
--			return fcntl(fd, F_SETFL, *(int *)arg ? fl | O_NONBLOCK
--			                                      : fl & ~O_NONBLOCK);
--		}
+-		 * ctl fd; any other fd -> ENOTTY (no kernel ioctl surface). */
 -		struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
+-		struct pouch_pair p;
+-		if (!(fd & POUCH_SOCK_TAG) && __pouch_pair_of(fd, &p) == 0) {
+-			if (!arg) { errno = EFAULT; return -1; }
+-			return syscall(SYS_thyla_set_nonblock, fd, *(int *)arg != 0);
+-		}
 -		if (!slot || slot->family != POUCH_SOCK_FAM_INET)
 -			return refuse_fd(fd);
 +		/* The BSD way to say O_NONBLOCK. A slot socket has none. */
@@ -418,28 +442,30 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
 -		 * and the BSD-socket consumers (TyrQuake net_udp.c:302) test
 -		 * nonzero only. A COLD path (pouch_sock_readable costs one
 -		 * netd round trip per call; documented in
--		 * _pouch_socket.h). A datagram socket answers with the bytes
--		 * of the datagram that waits, as POSIX programs expect. */
--		if ((fd & POUCH_SOCK_TAG) == 0) {
--			ssize_t r = __pouch_dgram_recv(fd, 0, 0,
+-		 * _pouch_socket.h). */
+-		struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
+-		struct pouch_pair p;
+-		if (!(fd & POUCH_SOCK_TAG) && __pouch_pair_of(fd, &p) == 0 && !p.accepted) {
 +		/* The bytes a read finds: of the next datagram, or of a stream. */
 +		struct pouch_conv v;
-+		if ((fd & POUCH_SOCK_TAG) != 0 || __pouch_conv_of(fd, &v) < 0)
-+			return refuse_fd(fd);
++		int kind = fd & POUCH_SOCK_TAG ? -1 : __pouch_sock_kind(fd, &v);
++		if (kind < 0) return refuse_fd(fd);
++		if (kind) {   /* of the next message; a connection does not say */
++			struct pouch_pair p;
++			if (__pouch_pair_of(fd, &p) < 0 || p.accepted) return refuse_fd(fd);
+ 			if (!arg) { errno = EFAULT; return -1; }
+ 			*(int *)arg = (int)p.waiting;
+ 			return 0;
+ 		}
+-		if (!slot || slot->family != POUCH_SOCK_FAM_INET)
+-			return refuse_fd(fd);
 +		ssize_t r = v.waiting;
 +		if (v.proto == POUCH_NET_UDP) {
 +			r = __pouch_dgram_recv(fd, 0, 0,
- 			        MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT, 0);
--			if (r < 0 && errno == ENOTSOCK) return refuse_fd(fd);
- 			if (r < 0 && errno != EAGAIN) return -1;
--			if (!arg) { errno = EFAULT; return -1; }
--			*(int *)arg = r < 0 ? 0 : (int)r;
--			return 0;
++			        MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT, 0);
++			if (r < 0 && errno != EAGAIN) return -1;
 +			if (r < 0) r = 0;
- 		}
--		struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
--		if (!slot || slot->family != POUCH_SOCK_FAM_INET)
--			return refuse_fd(fd);
++		}
  		if (!arg) { errno = EFAULT; return -1; }
 -		int r = pouch_sock_readable(fd);
 -		if (r < 0) return -1;   /* errno set by the probe */
@@ -451,88 +477,203 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
 diff -ruN a/src/network/_pouch_dgram.c b/src/network/_pouch_dgram.c
 --- a/src/network/_pouch_dgram.c
 +++ b/src/network/_pouch_dgram.c
-@@ -36,19 +36,25 @@
- static off_t asks(int flags)
- {
- 	return POUCH_ASK | (flags & MSG_DONTWAIT ? POUCH_ASK_NOWAIT : 0) |
--	       (flags & MSG_PEEK ? POUCH_ASK_PEEK : 0);
+@@ -0,0 +1,173 @@
++/* pouch -- one datagram out, one in, on a socket that is its conversation's `data` file.
++ * See _pouch_net.h.
++ *
++ * With an address, or to learn one, Plan 9's 52-byte header stands before the datagram,
++ * and the two have to be one transfer; the kernel has no vectors, so they are staged. The
++ * calls built on this are async-signal-safe, which malloc is not: up to STAGE_STACK bytes
++ * are staged on the stack, more in a mapping of their own. A signal handler that leaves by
++ * siglongjmp strands that mapping, and its cleanup record (_pouch_iov.c says the same). */
++#include <errno.h>
++#include <pthread.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include "syscall.h"
++#include "_pouch_fd.h"
++#include "_pouch_net.h"
++
++/* Udphdr, network order: raddr[16] laddr[16] ifcaddr[16] rport[2] lport[2]. */
++#define HDR        52
++#define HDR_LOCAL  16
++#define HDR_RPORT  48
++
++#define LONGEST     32512   /* P9_DATAGRAM_MAX */
++#define STAGE_STACK 4096
++
++struct xfer {
++	int                       fd, cnt, flags;
++	const struct iovec       *iov;
++	size_t                    len;    /* of the vector */
++	size_t                    room;   /* behind the header, in the stage */
++	const struct sockaddr_in *to;
++	const struct in_addr     *from;
++	struct pouch_dgram_info  *info;
++};
++
++static off_t asks(int flags)
++{
++	return POUCH_ASK | (flags & MSG_DONTWAIT ? POUCH_ASK_NOWAIT : 0) |
 +	       (flags & MSG_PEEK ? POUCH_ASK_PEEK : 0) |
 +	       (flags & POUCH_MSG_REST ? POUCH_ASK_REST : 0);
- }
- 
--/* IPv4 as ::ffff:a.b.c.d; the null address is all zero, which means "not named". */
++}
++
 +/* IPv4 as ::ffff:a.b.c.d. */
- static void put_ip(char *p, struct in_addr a)
- {
--	if (!a.s_addr) return;
- 	memset(p + 10, 0xff, 2);
- 	memcpy(p + 12, &a, 4);
- }
- 
++static void put_ip(char *p, struct in_addr a)
++{
++	memset(p + 10, 0xff, 2);
++	memcpy(p + 12, &a, 4);
++}
++
 +/* Without an address to say, a gathered vector is a write like any other, which a stream
 + * takes too. The kernel drops a write of nothing, so an empty datagram has its header. */
- static ssize_t put(struct xfer *x, char *m)
- {
++static ssize_t put(struct xfer *x, char *m)
++{
 +	if (!x->to && !x->from && x->len) {
 +		__pouch_iov_gather(m, x->len, x->iov, x->cnt);
 +		return pwrite(x->fd, m, x->len, asks(x->flags));
 +	}
- 	memset(m, 0, HDR);
- 	if (x->to) {
- 		put_ip(m, x->to->sin_addr);
-@@ -122,12 +128,11 @@
- 		return -1;
- 	}
- 	ssize_t len = __pouch_iov_total(iov, cnt);
--	if (len < 0) return -1;
++	memset(m, 0, HDR);
++	if (x->to) {
++		put_ip(m, x->to->sin_addr);
++		memcpy(m + HDR_RPORT, &x->to->sin_port, 2);
++	}
++	if (x->from) put_ip(m + HDR_LOCAL, *x->from);
++	__pouch_iov_gather(m + HDR, x->len, x->iov, x->cnt);
++	ssize_t r = pwrite(x->fd, m, HDR + x->len, asks(x->flags) | POUCH_ASK_ADDR);
++	return r < 0 ? r : (ssize_t)x->len;   /* netd takes all of it or none */
++}
++
++static ssize_t take(struct xfer *x, char *m)
++{
++	ssize_t r = pread(x->fd, m, HDR + x->room, asks(x->flags) | POUCH_ASK_ADDR);
++	if (r < HDR) return r < 0 ? r : 0;
++	r -= HDR;
++	size_t got = (size_t)r < x->len ? (size_t)r : x->len;
++	if (x->info) {
++		x->info->known = 1;
++		x->info->cut = got < (size_t)r;
++		x->info->from.sin_family = AF_INET;
++		memcpy(&x->info->from.sin_addr, m + 12, 4);
++		memcpy(&x->info->from.sin_port, m + HDR_RPORT, 2);
++		memcpy(&x->info->to, m + HDR_LOCAL + 12, 4);
++	}
++	if (m == x->iov->iov_base) memmove(m, m + HDR, got);
++	else __pouch_iov_scatter(x->iov, x->cnt, m + HDR, got);
++	return x->flags & MSG_TRUNC ? r : (ssize_t)got;
++}
++
++static __attribute__((__noinline__))
++ssize_t stacked(ssize_t (*step)(struct xfer *, char *), struct xfer *x)
++{
++	char m[HDR + STAGE_STACK];
++	return step(x, m);
++}
++
++static void unmap(void *p)
++{
++	struct iovec *m = p;
++	__munmap(m->iov_base, m->iov_len);
++}
++
++static ssize_t staged(ssize_t (*step)(struct xfer *, char *), struct xfer *x)
++{
++	if (x->room <= STAGE_STACK) return stacked(step, x);
++
++	struct iovec m = { .iov_len = HDR + x->room };
++	m.iov_base = __mmap(0, m.iov_len, PROT_READ | PROT_WRITE,
++	                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	if (m.iov_base == MAP_FAILED) {
++		errno = ENOBUFS;
++		return -1;
++	}
++	ssize_t r;
++	int e;
++	pthread_cleanup_push(unmap, &m);
++	r = step(x, m.iov_base);
++	e = errno;
++	pthread_cleanup_pop(1);
++	errno = e;
++	return r;
++}
++
++hidden ssize_t __pouch_dgram_send(int fd, const struct iovec *iov, int cnt, int flags,
++                                  const struct sockaddr_in *to,
++                                  const struct in_addr *from)
++{
++	if (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT)) {
++		errno = EOPNOTSUPP;
++		return -1;
++	}
++	ssize_t len = __pouch_iov_total(iov, cnt);
 +	if (len < 0) return __pouch_conv_refuse(fd, errno);
- 	if (len > LONGEST) {
- 		errno = EMSGSIZE;
- 		return -1;
- 	}
--	/* The kernel drops a write of nothing; an empty datagram goes with its header. */
- 	if (!to && !from && cnt == 1 && len > 0)
- 		return pwrite(fd, iov->iov_base, (size_t)len, asks(flags));
- 	struct xfer x = {
-@@ -143,12 +148,12 @@
- 	if (info) memset(info, 0, sizeof *info);
- 	/* A datagram comes whole, so there is nothing for MSG_WAITALL to wait for. */
- 	if (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL |
--	              MSG_CMSG_CLOEXEC)) {
++	if (len > LONGEST) {
++		errno = EMSGSIZE;
++		return -1;
++	}
++	if (!to && !from && cnt == 1 && len > 0)
++		return pwrite(fd, iov->iov_base, (size_t)len, asks(flags));
++	struct xfer x = {
++		.fd = fd, .cnt = cnt, .flags = flags, .iov = iov, .len = (size_t)len,
++		.room = (size_t)len, .to = to, .from = from,
++	};
++	return staged(put, &x);
++}
++
++hidden ssize_t __pouch_dgram_recv(int fd, const struct iovec *iov, int cnt, int flags,
++                                  struct pouch_dgram_info *info)
++{
++	if (info) memset(info, 0, sizeof *info);
++	/* A datagram comes whole, so there is nothing for MSG_WAITALL to wait for. */
++	if (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL |
 +	              MSG_CMSG_CLOEXEC | POUCH_MSG_REST)) {
- 		errno = EOPNOTSUPP;
- 		return -1;
- 	}
- 	ssize_t len = __pouch_iov_total(iov, cnt);
--	if (len < 0) return -1;
++		errno = EOPNOTSUPP;
++		return -1;
++	}
++	ssize_t len = __pouch_iov_total(iov, cnt);
 +	if (len < 0) return __pouch_conv_refuse(fd, errno);
- 	size_t whole = (size_t)len < LONGEST ? (size_t)len : LONGEST;
- 	if (!info && !(flags & MSG_TRUNC) && cnt == 1 && len > 0)
- 		return pread(fd, iov->iov_base, whole, asks(flags));
++	size_t whole = (size_t)len < LONGEST ? (size_t)len : LONGEST;
++	if (!info && !(flags & MSG_TRUNC) && cnt == 1 && len > 0)
++		return pread(fd, iov->iov_base, whole, asks(flags));
++
++	/* One byte more than the caller has room for tells a datagram that is longer. */
++	struct iovec none = { 0 };
++	struct xfer x = {
++		.fd = fd, .cnt = cnt, .flags = flags, .iov = cnt ? iov : &none,
++		.len = (size_t)len, .info = info,
++		.room = flags & MSG_TRUNC || whole == LONGEST ? LONGEST : whole + 1,
++	};
++	if (cnt == 1 && len >= HDR + LONGEST) {
++		x.room = LONGEST;
++		return take(&x, iov->iov_base);
++	}
++	return staged(take, &x);
++}
 diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
 --- a/src/network/_pouch_net.c
 +++ b/src/network/_pouch_net.c
-@@ -1,8 +1,12 @@
--/* pouch -- a socket that is its conversation's `data` file: which one, its commands and
-- * its two ends. See _pouch_net.h. */
+@@ -0,0 +1,418 @@
 +/* pouch -- a socket that is its conversation's `data` file: which one, its commands, its
 + * two ends, and the calls that make one. See _pouch_net.h. */
 +#define _GNU_SOURCE
- #include <errno.h>
++#include <errno.h>
 +#include <poll.h>
 +#include <pthread.h>
- #include <string.h>
- #include <sys/stat.h>
++#include <string.h>
++#include <sys/stat.h>
 +#include <unistd.h>
- #include "syscall.h"
- #include "_pouch_descriptor.h"
- #include "_pouch_net.h"
-@@ -11,7 +15,105 @@
-  * 1 << 40 | protocol << 32 | N << 8 | 2. */
- #define CONV_FILE  0xffu
- #define CONV_DATA  2u
++#include "syscall.h"
++#include "_pouch_descriptor.h"
++#include "_pouch_net.h"
++
++/* netd's inode number for `data` (docs/NET-DESIGN.md 3.5):
++ * 1 << 40 | protocol << 32 | N << 8 | 2. */
++#define CONV_FILE  0xffu
++#define CONV_DATA  2u
 +#define CONV_MAX   (1 << 24)
- 
++
 +/* Udphdr: raddr[16] laddr[16] ifcaddr[16] rport[2] lport[2], in network order. */
 +#define HDR        52
 +#define HDR_RPORT  48
@@ -630,61 +771,48 @@ diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
 +	return -1;
 +}
 +
- hidden int __pouch_conv_of(int fd, struct pouch_conv *v)
- {
- 	struct stat st;
-@@ -20,64 +122,112 @@
- 		errno = ENOTSOCK;
- 		return -1;
- 	}
--	if (st.st_ino >> 40 != 1 || (st.st_ino & CONV_FILE) != CONV_DATA) {
++hidden int __pouch_sock_kind(int fd, struct pouch_conv *v)
++{
++	struct stat st;
++	if (fstat(fd, &st) < 0) return -1;
++	if (!S_ISSOCK(st.st_mode)) {
++		errno = ENOTSOCK;
++		return -1;
++	}
 +	v->proto   = (int)(st.st_ino >> 32 & 0xff);
 +	v->n       = (int)(st.st_ino >> 8 & (CONV_MAX - 1));
 +	v->dev     = st.st_dev;
 +	v->waiting = st.st_size;
-+	if (st.st_ino >> 40 != 1 || (st.st_ino & CONV_FILE) != CONV_DATA ||
++	if (st.st_ino >> 40 != 1) return 1;
++	if ((st.st_ino & CONV_FILE) != CONV_DATA ||
 +	    (v->proto != POUCH_NET_TCP && v->proto != POUCH_NET_UDP)) {
- 		errno = EOPNOTSUPP;
- 		return -1;
- 	}
--	v->proto = (int)(st.st_ino >> 32 & 0xff);
--	v->n     = (int)(st.st_ino >> 8 & 0xffffff);
--	v->dev   = st.st_dev;
--	if (v->proto != POUCH_NET_TCP && v->proto != POUCH_NET_UDP) {
--		errno = EOPNOTSUPP;
--		return -1;
--	}
- 	return 0;
- }
- 
--/* The descriptor keeps N from being given to anybody else, in the /net it came from.
-- * This process may have another one, where N is a stranger's. */
--static int conv_open(const struct pouch_conv *v, const char *file, unsigned omode)
++		errno = EOPNOTSUPP;
++		return -1;
++	}
++	return 0;
++}
++
++hidden int __pouch_conv_of(int fd, struct pouch_conv *v)
++{
++	int kind = __pouch_sock_kind(fd, v);
++	if (kind <= 0) return kind;
++	errno = EOPNOTSUPP;
++	return -1;
++}
++
 +hidden int __pouch_conv_verb(int fd, const struct pouch_conv *v, const char *cmd)
- {
--	struct stat st;
--	int fd = pouch_net_open_conn_file(v->proto, v->n, file, (int)omode);
--	if (fd >= 0 && fstat(fd, &st) == 0 && st.st_dev == v->dev) return fd;
--	if (fd >= 0) __syscall(SYS_close, fd);
--	if (fd >= 0 || errno == ENOENT) errno = ENETDOWN;
--	return -1;
++{
 +	int ctl = conv_open(fd, v, "ctl", POUCH_SRV_ORDWR);
 +	if (ctl < 0) return -1;
 +	long r = __syscall(SYS_write, ctl, cmd, strlen(cmd));
 +	shut(ctl, r);
 +	return r < 0 ? (int)__syscall_ret(r) : 0;
- }
- 
--hidden int __pouch_conv_verb(const struct pouch_conv *v, const char *cmd, size_t len)
++}
++
 +/* `verb` with an address as its operand. */
 +static int conv_name(int fd, const struct pouch_conv *v, const char *verb,
 +                     const struct sockaddr_in *sin)
- {
--	int ctl = conv_open(v, "ctl", POUCH_SRV_ORDWR);
--	if (ctl < 0) return -1;
--	long r = __syscall(SYS_write, ctl, cmd, len);
--	__syscall(SYS_close, ctl);
--	return r < 0 ? (int)__syscall_ret(r) : 0;
++{
 +	const unsigned char *ip = (const void *)&sin->sin_addr;
 +	char cmd[VERB_ROOM], *p = put(cmd, verb);
 +	for (int i = 0; i < 4; i++) {
@@ -695,40 +823,23 @@ diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
 +	p = put_dec(p, ntohs(sin->sin_port));
 +	*p = 0;
 +	return __pouch_conv_verb(fd, v, cmd);
- }
- 
--hidden int __pouch_conv_end(const struct pouch_conv *v, const char *end,
--                            struct sockaddr_in *sin)
++}
++
 +hidden int __pouch_conv_end(int fd, int remote, struct sockaddr_in *sin)
- {
--	char b[40];
--	unsigned char ip[4];
--	unsigned int port;
++{
 +	static const char none[16];
 +	char m[HDR];
 +	const char *ip = m + (remote ? 0 : 16);
- 	memset(sin, 0, sizeof *sin);
- 	sin->sin_family = AF_INET;
--	int fd = conv_open(v, end, POUCH_SRV_OREAD);
--	if (fd < 0) return -1;
--	long r = __syscall(SYS_read, fd, b, sizeof b);
--	__syscall(SYS_close, fd);
--	if (r < 0) return (int)__syscall_ret(r);
--	if (r == 0) return 0;
--	if (pouch_net_parse_endpoint(b, r, ip, &port) < 0) {
--		errno = EIO;
--		return -1;
--	}
--	memcpy(&sin->sin_addr, ip, 4);
--	sin->sin_port = htons(port);
++	memset(sin, 0, sizeof *sin);
++	sin->sin_family = AF_INET;
 +	long r = __syscall(SYS_pread, fd, m, sizeof m, POUCH_ASK | POUCH_ASK_ENDS);
 +	if (r != HDR) return (int)__syscall_ret(r < 0 ? r : -EIO);
 +	if (!memcmp(ip, none, sizeof none)) return 0;
 +	memcpy(&sin->sin_addr, ip + 12, 4);
 +	memcpy(&sin->sin_port, m + HDR_RPORT + (remote ? 0 : 2), 2);
- 	return 1;
- }
- 
++	return 1;
++}
++
 +hidden int __pouch_conv_listens(int fd, const struct pouch_conv *v)
 +{
 +	char b[8];
@@ -783,19 +894,47 @@ diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
 +
 +/* ---- addresses */
 +
- hidden int __pouch_name_in(const struct sockaddr *addr, socklen_t len,
-                            struct sockaddr_in *sin)
- {
-@@ -108,47 +258,144 @@
- 	*len = sizeof *sin;
- }
- 
--hidden int __pouch_dgram_name(int fd, const char *verb, const struct sockaddr *addr,
--                              socklen_t len)
++hidden int __pouch_name_in(const struct sockaddr *addr, socklen_t len,
++                           struct sockaddr_in *sin)
++{
++	if (!addr) {
++		errno = EFAULT;
++		return -1;
++	}
++	if (len < sizeof(sa_family_t)) {
++		errno = EINVAL;
++		return -1;
++	}
++	if (addr->sa_family != AF_INET) {
++		errno = EAFNOSUPPORT;
++		return -1;
++	}
++	if (len < sizeof *sin) {
++		errno = EINVAL;
++		return -1;
++	}
++	memcpy(sin, addr, sizeof *sin);
++	return 0;
++}
++
++hidden void __pouch_name_out(struct sockaddr *addr, socklen_t *len,
++                             const struct sockaddr_in *sin)
++{
++	memcpy(addr, sin, *len < sizeof *sin ? *len : sizeof *sin);
++	*len = sizeof *sin;
++}
++
++hidden void __pouch_name_none(struct sockaddr *addr, socklen_t *len)
++{
++	sa_family_t family = AF_UNIX;
++	memcpy(addr, &family, *len < sizeof family ? *len : sizeof family);
++	*len = sizeof family;
++}
++
 +/* ---- the calls */
 +
 +static int flag(int fd, int type)
- {
++{
 +	long r = 0;
 +	if (type & SOCK_NONBLOCK) r = __syscall(SYS_thyla_set_nonblock, fd, 1);
 +	if (r >= 0 && type & SOCK_CLOEXEC) r = pouch_set_cloexec(fd);
@@ -817,10 +956,7 @@ diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
 +
 +hidden int __pouch_conv_bind(int fd, const struct sockaddr *addr, socklen_t len)
 +{
- 	struct pouch_conv v;
--	struct sockaddr_in sin;
--	unsigned char ip[4];
--	char cmd[48];
++	struct pouch_conv v;
 +	struct sockaddr_in at;
 +	if (__pouch_conv_of(fd, &v) < 0 || __pouch_name_in(addr, len, &at) < 0) return -1;
 +	return conv_name(fd, &v, v.proto == POUCH_NET_TCP ? "bind" : "announce", &at);
@@ -834,9 +970,7 @@ diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
 +	struct pouch_conv v;
 +	struct sockaddr_in to;
 +	__pthread_testcancel();
- 	if (__pouch_conv_of(fd, &v) < 0) return -1;
--	if (v.proto != POUCH_NET_UDP) {
--		errno = EOPNOTSUPP;
++	if (__pouch_conv_of(fd, &v) < 0) return -1;
 +	/* No family is no peer: POSIX's way to undo a datagram socket's connect. */
 +	if (addr && len >= sizeof(sa_family_t) && addr->sa_family == AF_UNSPEC)
 +		return __pouch_conv_verb(fd, &v, "disconnect");
@@ -847,12 +981,8 @@ diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
 +	int now = conv_wait(fd, POLLOUT);
 +	if (now < 0) {
 +		if (errno == EAGAIN) errno = r < 0 ? EALREADY : EINPROGRESS;
- 		return -1;
- 	}
--	if (__pouch_name_in(addr, len, &sin) < 0) return -1;
--	memcpy(ip, &sin.sin_addr, 4);
--	int n = pouch_net_cmd_ipport(cmd, verb, ip, ntohs(sin.sin_port));
--	return __pouch_conv_verb(&v, cmd, (size_t)n);
++		return -1;
++	}
 +	/* Another thread may have closed it meanwhile, and the error is told once. */
 +	if (!is_still(&v, fd)) return -1;
 +	/* How it ended is told once, by whatever asks first; until then the next connect(2)
@@ -862,24 +992,14 @@ diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
 +	if (!e && !(now & POLLHUP)) return 0;
 +	errno = e ? e : ECONNABORTED;
 +	return -1;
- }
- 
--/* `clone` gives the conversation and the lowest free number; `data` then takes that
-- * number, close-on-exec from the start. */
--hidden int __pouch_dgram_socket(int type)
++}
++
 +/* `accept` takes the call that waits longest and becomes it, and never waits. So nothing is
 + * held while this call does, and a call another process took is no reason to wait for the
 + * next one on a descriptor that must not. A descriptor that is another listener's after a
 + * wait is not the one this call was given. */
 +hidden int __pouch_conv_accept(int fd, struct sockaddr *addr, socklen_t *len, int type)
- {
--	int n, fd = pouch_net_clone(POUCH_NET_UDP, &n);
--	if (fd < 0) return -1;
--	int data = pouch_net_open_conn_file(POUCH_NET_UDP, n, "data", (int)POUCH_SRV_ORDWR);
--	if (data < 0) {
--		int e = errno;
--		__syscall(SYS_close, fd);
--		errno = e;
++{
 +	struct pouch_conv v;
 +	struct sockaddr_in from;
 +	struct stat st;
@@ -889,23 +1009,12 @@ diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
 +	if (__pouch_conv_of(fd, &v) < 0) return -1;
 +	if (v.proto != POUCH_NET_TCP) {
 +		errno = EOPNOTSUPP;
- 		return -1;
- 	}
--	long r = 0;
--	if (type & SOCK_NONBLOCK)
--		r = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, data, 1));
--	if (r >= 0)
--		r = pouch_descriptor_result(__syscall(SYS_thyla_handle_dup_to, data, fd,
--		        type & SOCK_CLOEXEC ? POUCH_HANDLE_CLOSE_ON_EXEC : 0));
--	__syscall(SYS_close, data);
--	if (r < 0) {
--		__syscall(SYS_close, fd);
--		return (int)__syscall_ret(r);
++		return -1;
++	}
 +	if (addr && !len) {
 +		errno = EFAULT;
 +		return -1;
- 	}
--	return fd;
++	}
 +	size_t n = conv_path(path, &v, "accept");
 +	for (;;) {
 +		/* The device is compared first: a stranger's call is not to be taken. */
@@ -928,13 +1037,14 @@ diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
 +/* ---- the transfers: a stream says that it is one when it is asked for an address */
 +
 +/* 1 for a stream. Else errno says why a transfer failed: with what the descriptor is not,
-+ * or with `e` for a socket of another kind. */
++ * which for an end of a pair (_pouch_pair.h) is ENOTSOCK, or with `e`. */
 +static int is_stream(int fd, int e)
 +{
 +	struct pouch_conv v;
-+	int r = __pouch_conv_of(fd, &v);
-+	if (r == 0 && v.proto == POUCH_NET_TCP) return 1;
-+	if (r == 0 || errno == EOPNOTSUPP) errno = e;
++	int kind = __pouch_sock_kind(fd, &v);
++	if (kind == 0 && v.proto == POUCH_NET_TCP) return 1;
++	if (kind > 0) errno = ENOTSOCK;
++	else if (kind == 0 || errno == EOPNOTSUPP) errno = e;
 +	return 0;
 +}
 +
@@ -962,7 +1072,7 @@ diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
 +		return __pouch_stream_recv(fd, iov, cnt, flags);
 +	}
 +	return all ? __pouch_dgram_recv(fd, iov, cnt, flags, info) : -1;
- }
++}
 diff -ruN a/src/network/_pouch_socket.c b/src/network/_pouch_socket.c
 --- a/src/network/_pouch_socket.c
 +++ b/src/network/_pouch_socket.c
@@ -1152,7 +1262,7 @@ diff -ruN a/src/network/_pouch_socket.c b/src/network/_pouch_socket.c
      UNLOCK(g_lock);
  
      /* The kernel handle outlives the slot release for one instant — a
-@@ -258,187 +114,5 @@
+@@ -258,182 +114,5 @@
       * return is not surfaced to the user: POSIX close() returns 0 even
       * on a kernel-side teardown error (errno-on-close is advisory). */
      if (k >= 0) __syscall(SYS_close, k);
@@ -1245,8 +1355,7 @@ diff -ruN a/src/network/_pouch_socket.c b/src/network/_pouch_socket.c
 -    for (int i = 0; c[i]; i++) path[pos++] = c[i];
 -    path[pos] = '\0';
 -    long fd = __syscall(SYS_open, (long)-1, path, (size_t)pos, (long)POUCH_SRV_ORDWR);
--    /* No /net here is no network; anything else (no descriptor, no memory) is itself. */
--    if (fd < 0) { errno = fd == -1 || fd == -ENOENT ? ENETDOWN : (int)-fd; return -1; }
+-    if (fd < 0) { errno = ENETDOWN; return -1; }
 -    if (pouch_net_read_dec((int)fd, out_n) < 0) {
 -        __syscall(SYS_close, fd);
 -        errno = ENETDOWN;
@@ -1301,12 +1410,8 @@ diff -ruN a/src/network/_pouch_socket.c b/src/network/_pouch_socket.c
 -    long r = __syscall(SYS_read, fd, b, (size_t)(sizeof b - 1));
 -    __syscall(SYS_close, fd);
 -    if (r <= 0) return -1;
--    return pouch_net_parse_endpoint(b, r, out_ip4, out_port);
--}
 -
--int pouch_net_parse_endpoint(const char *b, long r, unsigned char out_ip4[4],
--                             unsigned int *out_port)
--{
+-    /* Parse "a.b.c.d!port". */
 -    long pos = 0;
 -    unsigned int oct[4];
 -    for (int oi = 0; oi < 4; oi++) {
@@ -1485,7 +1590,7 @@ diff -ruN a/src/network/_pouch_stream.c b/src/network/_pouch_stream.c
 diff -ruN a/src/network/accept.c b/src/network/accept.c
 --- a/src/network/accept.c
 +++ b/src/network/accept.c
-@@ -14,7 +14,6 @@
+@@ -14,91 +14,20 @@
   */
  #include <sys/socket.h>
  #include <sys/un.h>
@@ -1493,15 +1598,12 @@ diff -ruN a/src/network/accept.c b/src/network/accept.c
  #include <errno.h>
  #include <string.h>
  #include "_pouch_socket.h"
-@@ -24,87 +23,11 @@
+ #include "syscall.h"
++#include "_pouch_net.h"
+ 
  int accept(int fd, struct sockaddr *restrict addr,
             socklen_t *restrict len)
  {
--	if ((fd & POUCH_SOCK_TAG) == 0) {
--		struct pouch_conv v;
--		if (__pouch_conv_of(fd, &v) == 0) errno = EOPNOTSUPP;
--		return -1;
--	}
 +	if ((fd & POUCH_SOCK_TAG) == 0) return __pouch_conv_accept(fd, addr, len, 0);
  	struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
  	if (!slot) {
@@ -1617,7 +1719,7 @@ diff -ruN a/src/network/accept4.c b/src/network/accept4.c
 diff -ruN a/src/network/bind.c b/src/network/bind.c
 --- a/src/network/bind.c
 +++ b/src/network/bind.c
-@@ -25,7 +25,6 @@
+@@ -25,11 +25,11 @@
   */
  #include <sys/socket.h>
  #include <sys/un.h>
@@ -1625,12 +1727,15 @@ diff -ruN a/src/network/bind.c b/src/network/bind.c
  #include <errno.h>
  #include <string.h>
  #include "_pouch_socket.h"
-@@ -80,46 +79,11 @@
+ #include "syscall.h"
++#include "_pouch_net.h"
+ 
+ #define SRV_NAME_MAX 64
+ 
+@@ -79,44 +79,11 @@
  
  int bind(int fd, const struct sockaddr *addr, socklen_t len)
  {
--	if ((fd & POUCH_SOCK_TAG) == 0)
--		return __pouch_dgram_name(fd, "announce", addr, len);
 +	if ((fd & POUCH_SOCK_TAG) == 0) return __pouch_conv_bind(fd, addr, len);
  	struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
  	if (!slot) {
@@ -1676,7 +1781,7 @@ diff -ruN a/src/network/bind.c b/src/network/bind.c
 diff -ruN a/src/network/connect.c b/src/network/connect.c
 --- a/src/network/connect.c
 +++ b/src/network/connect.c
-@@ -17,7 +17,6 @@
+@@ -17,11 +17,11 @@
   */
  #include <sys/socket.h>
  #include <sys/un.h>
@@ -1684,19 +1789,15 @@ diff -ruN a/src/network/connect.c b/src/network/connect.c
  #include <errno.h>
  #include <string.h>
  #include "_pouch_socket.h"
-@@ -115,72 +114,11 @@
+ #include "syscall.h"
++#include "_pouch_net.h"
+ 
+ #define SRV_NAME_MAX 64
+ #define SRV_WALK_MAX 64
+@@ -114,63 +114,11 @@
  
  int connect(int fd, const struct sockaddr *addr, socklen_t len)
  {
--	if ((fd & POUCH_SOCK_TAG) == 0) {
--		/* No family is no peer: POSIX's way to undo a datagram socket's connect. */
--		if (addr && len >= sizeof(sa_family_t) && addr->sa_family == AF_UNSPEC) {
--			struct pouch_conv v;
--			if (__pouch_conv_of(fd, &v) < 0) return -1;
--			return __pouch_conv_verb(&v, "disconnect", 10);
--		}
--		return __pouch_dgram_name(fd, "connect", addr, len);
--	}
 +	if ((fd & POUCH_SOCK_TAG) == 0) return __pouch_conv_connect(fd, addr, len);
  	struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
  	if (!slot) {
@@ -1761,21 +1862,23 @@ diff -ruN a/src/network/connect.c b/src/network/connect.c
 diff -ruN a/src/network/getpeername.c b/src/network/getpeername.c
 --- a/src/network/getpeername.c
 +++ b/src/network/getpeername.c
-@@ -1,51 +1,15 @@
+@@ -1,62 +1,36 @@
 -/* pouch -- getpeername(2) (net-5). For a CONNECTED AF_INET pouch socket,
 - * report the peer endpoint from netd's /net/<proto>/N/remote. A non-
 - * connected socket -> ENOTCONN; an AF_UNIX pouch socket has no network peer
-- * name (peer identity is SO_PEERCRED) -> EOPNOTSUPP. An untagged fd is a datagram
-- * socket (_pouch_net.h), which netd knows the end of, or no socket. */
-+/* pouch -- getpeername(2). netd knows the ends of its conversations (_pouch_net.h). A slot
-+ * socket (AF_UNIX) has no name: who is at the other end, SO_PEERCRED says. */
+- * name (peer identity is SO_PEERCRED) -> EOPNOTSUPP. Untagged fds fall
+- * through to the original socketcall. */
++/* pouch -- getpeername(2). netd knows the ends of its conversations (_pouch_net.h). An
++ * AF_UNIX socket has no name: who is at the other end, SO_PEERCRED says. A slot socket
++ * says EOPNOTSUPP. */
  #include <sys/socket.h>
 -#include <netinet/in.h>
  #include <errno.h>
 -#include <string.h>
  #include "_pouch_socket.h"
  #include "syscall.h"
- #include "_pouch_net.h"
+-#include "_pouch_pair.h"
++#include "_pouch_net.h"
  
  int getpeername(int fd, struct sockaddr *restrict addr, socklen_t *restrict len)
  {
@@ -1816,34 +1919,52 @@ diff -ruN a/src/network/getpeername.c b/src/network/getpeername.c
 +		errno = pouch_sock_resolve(fd) ? EOPNOTSUPP : EBADF;
  		return -1;
  	}
- 	struct pouch_conv v;
-@@ -55,7 +19,7 @@
+-	/* A socket that is a plain descriptor: the family, and no name. */
+-	struct pouch_pair p;
+-	if (__pouch_pair_of(fd, &p) < 0) return -1;
++	struct pouch_conv v;
++	struct sockaddr_in sin;
++	int kind = __pouch_sock_kind(fd, &v);
++	if (kind < 0) return -1;
+ 	if (!addr || !len) {
  		errno = EFAULT;
  		return -1;
  	}
--	int r = __pouch_conv_end(&v, "remote", &sin);
+-	sa_family_t family = AF_UNIX;
+-	memcpy(addr, &family, *len < sizeof family ? *len : sizeof family);
+-	*len = sizeof family;
++	if (kind) {
++		__pouch_name_none(addr, len);
++		return 0;
++	}
 +	int r = __pouch_conv_end(fd, 1, &sin);
- 	if (r < 0) return -1;
- 	if (r == 0) {
- 		errno = ENOTCONN;
++	if (r < 0) return -1;
++	if (r == 0) {
++		errno = ENOTCONN;
++		return -1;
++	}
++	__pouch_name_out(addr, len, &sin);
+ 	return 0;
+ }
 diff -ruN a/src/network/getsockname.c b/src/network/getsockname.c
 --- a/src/network/getsockname.c
 +++ b/src/network/getsockname.c
-@@ -1,53 +1,15 @@
+@@ -1,64 +1,31 @@
 -/* pouch -- getsockname(2) (net-5). For an AF_INET pouch socket, report the
 - * local endpoint: netd's /net/<proto>/N/local once CONNECTED, else the
 - * bind()-stashed local addr. An AF_UNIX pouch socket has no network name
-- * (peer identity is SO_PEERCRED) -> EOPNOTSUPP. An untagged fd is a datagram
-- * socket (_pouch_net.h), which netd knows the end of, or no socket. */
-+/* pouch -- getsockname(2). netd knows the ends of its conversations (_pouch_net.h). A slot
-+ * socket (AF_UNIX) has no name. */
+- * (peer identity is SO_PEERCRED) -> EOPNOTSUPP. Untagged fds fall through
+- * to the original socketcall (the 0xFFFF ENOSYS sentinel). */
++/* pouch -- getsockname(2). netd knows the ends of its conversations (_pouch_net.h). An
++ * AF_UNIX socket has no name, and a slot socket says EOPNOTSUPP. */
  #include <sys/socket.h>
 -#include <netinet/in.h>
  #include <errno.h>
 -#include <string.h>
  #include "_pouch_socket.h"
  #include "syscall.h"
- #include "_pouch_net.h"
+-#include "_pouch_pair.h"
++#include "_pouch_net.h"
  
  int getsockname(int fd, struct sockaddr *restrict addr, socklen_t *restrict len)
  {
@@ -1886,27 +2007,39 @@ diff -ruN a/src/network/getsockname.c b/src/network/getsockname.c
 +		errno = pouch_sock_resolve(fd) ? EOPNOTSUPP : EBADF;
  		return -1;
  	}
- 	struct pouch_conv v;
-@@ -57,7 +19,7 @@
+-	/* A socket that is a plain descriptor: the family, and no name. */
+-	struct pouch_pair p;
+-	if (__pouch_pair_of(fd, &p) < 0) return -1;
++	struct pouch_conv v;
++	struct sockaddr_in sin;
++	int kind = __pouch_sock_kind(fd, &v);
++	if (kind < 0) return -1;
+ 	if (!addr || !len) {
  		errno = EFAULT;
  		return -1;
  	}
--	int r = __pouch_conv_end(&v, "local", &sin);
+-	sa_family_t family = AF_UNIX;
+-	memcpy(addr, &family, *len < sizeof family ? *len : sizeof family);
+-	*len = sizeof family;
++	if (kind) {
++		__pouch_name_none(addr, len);
++		return 0;
++	}
 +	int r = __pouch_conv_end(fd, 0, &sin);
- 	if (r < 0) return -1;
- 	__pouch_name_out(addr, len, &sin);
++	if (r < 0) return -1;
++	__pouch_name_out(addr, len, &sin);
  	return 0;
+ }
 diff -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
 --- a/src/network/getsockopt.c
 +++ b/src/network/getsockopt.c
-@@ -17,46 +17,59 @@
+@@ -17,15 +17,94 @@
   * by accept()) is also valid: the fd IS a SrvConn KObj_Spoor, and
   * SYS_srv_peer works on it directly.
   *
-- * A datagram socket is a plain descriptor too (_pouch_net.h). Other levels and
-- * options return ENOPROTOOPT at v1.0.
-+ * An AF_INET socket is a plain descriptor too (_pouch_net.h). Other levels and options
-+ * return ENOPROTOOPT.
+- * Other getsockopt levels / options return ENOPROTOOPT at v1.0.
++ * An AF_INET socket is a plain descriptor too (_pouch_net.h), and so is an end of a
++ * socketpair(2) (_pouch_pair.h). Other levels and options return ENOPROTOOPT.
   */
 +#include <netinet/in.h>
 +#include <netinet/tcp.h>
@@ -1915,20 +2048,41 @@ diff -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
  #include <string.h>
  #include "_pouch_socket.h"
  #include "syscall.h"
--#include <unistd.h>
- #include "_pouch_net.h"
++#include "_pouch_net.h"
+ #include "_pouch_pair.h"
  
--/* A socket that is its conversation's descriptor. The pending error is taken, as POSIX has
-- * it: a peek that does not wait is told it, and takes nothing else. */
--static int conv_option(int fd, int optname, int *val)
++/* An end of a pair, or an accepted connection: it never has a pending error. */
++static int pair_option(int fd, int level, int optname, int *val)
++{
++	struct pouch_pair p;
++	if (__pouch_pair_of(fd, &p) < 0) return -1;
++	if (level == SOL_SOCKET) switch (optname) {
++	case SO_TYPE:
++		*val = p.type;
++		return 0;
++	case SO_DOMAIN:
++		*val = AF_UNIX;
++		return 0;
++	case SO_PROTOCOL:
++	case SO_ACCEPTCONN:
++	case SO_ERROR:
++		*val = 0;
++		return 0;
++	case SO_SNDBUF:
++	case SO_RCVBUF:
++		if (p.accepted) break;   /* the service chose it, and nobody can ask */
++		*val = p.type == SOCK_STREAM ? POUCH_PAIR_STREAM_QUEUE
++		                             : POUCH_PAIR_PACKET_QUEUE;
++		return 0;
++	}
++	errno = ENOPROTOOPT;
++	return -1;
++}
++
 +/* A socket that is its conversation's descriptor. What setsockopt(2) takes for granted
 + * reads as granted. */
 +static int conv_option(int fd, const struct pouch_conv *v, int level, int optname, int *val)
- {
--	struct pouch_conv v;
--	char c;
--	if (__pouch_conv_of(fd, &v) < 0) return -1;
--	switch (optname) {
++{
 +	int stream = v->proto == POUCH_NET_TCP;
 +	if (level == IPPROTO_IP && !stream && optname == IP_PKTINFO) {
 +		*val = 1;
@@ -1948,37 +2102,34 @@ diff -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
 +	case SO_BROADCAST:
 +		*val = 1;
 +		return 0;
- 	case SO_ERROR:
--		*val = pread(fd, &c, 1, POUCH_ASK_PEEK | POUCH_ASK_NOWAIT) < 0 &&
--		       errno != EAGAIN ? errno : 0;
++	case SO_ERROR:
 +		*val = __pouch_conv_error(fd);
- 		return 0;
- 	case SO_TYPE:
--		*val = v.proto == POUCH_NET_UDP ? SOCK_DGRAM : SOCK_STREAM;
++		return 0;
++	case SO_TYPE:
 +		*val = stream ? SOCK_STREAM : SOCK_DGRAM;
- 		return 0;
- 	case SO_DOMAIN:
- 		*val = AF_INET;
- 		return 0;
- 	case SO_PROTOCOL:
--		*val = v.proto == POUCH_NET_UDP ? IPPROTO_UDP : IPPROTO_TCP;
++		return 0;
++	case SO_DOMAIN:
++		*val = AF_INET;
++		return 0;
++	case SO_PROTOCOL:
 +		*val = stream ? IPPROTO_TCP : IPPROTO_UDP;
- 		return 0;
- 	case SO_ACCEPTCONN:
--		if (v.proto != POUCH_NET_UDP) break;
--		*val = 0;
--		return 0;
++		return 0;
++	case SO_ACCEPTCONN:
 +		*val = __pouch_conv_listens(fd, v);
 +		return *val < 0 ? -1 : 0;
- 	case SO_SNDBUF:
- 	case SO_RCVBUF:
--		if (v.proto != POUCH_NET_UDP) break;
--		*val = POUCH_DGRAM_QUEUE;
++	case SO_SNDBUF:
++	case SO_RCVBUF:
 +		*val = stream ? POUCH_STREAM_QUEUE : POUCH_DGRAM_QUEUE;
- 		return 0;
- 	}
- 	errno = ENOPROTOOPT;
-@@ -87,61 +100,24 @@
++		return 0;
++	}
++	errno = ENOPROTOOPT;
++	return -1;
++}
++
+ /* Mirrors kernel/include/thylacine/syscall.h::srv_peer_info — 40-byte
+  * record (A-1a appended identity after `alive`). A-3: the uid/gid marshal
+  * below carries the peer's kernel-stamped principal_id / primary_gid (was a
+@@ -50,83 +129,26 @@
  int getsockopt(int fd, int level, int optname,
                 void *restrict optval, socklen_t *restrict optlen)
  {
@@ -2016,22 +2167,47 @@ diff -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
 -		errno = ENOPROTOOPT;
 -		return -1;
 -	}
+-	struct pouch_pair p;
 -	if (optname != SO_PEERCRED) {
+-		/* A socket that is a plain descriptor: it never has a pending error. An AF_UNIX
+-		 * slot has none of these yet. */
 +	if (level != SOL_SOCKET || optname != SO_PEERCRED) {
  		int val;
 +		struct pouch_conv v;
  		if (fd & POUCH_SOCK_TAG) {
- 			errno = pouch_sock_resolve(fd) ? ENOPROTOOPT : EBADF;
+-			errno = ENOPROTOOPT;
++			errno = pouch_sock_resolve(fd) ? ENOPROTOOPT : EBADF;
  			return -1;
  		}
--		if (conv_option(fd, optname, &val) < 0) return -1;
+-		if (__pouch_pair_of(fd, &p) < 0) return -1;
+-		switch (optname) {
+-		case SO_TYPE:       val = p.type; break;
+-		case SO_DOMAIN:     val = AF_UNIX; break;
+-		case SO_PROTOCOL:
+-		case SO_ACCEPTCONN:
+-		case SO_ERROR:      val = 0; break;
+-		case SO_SNDBUF:
+-		case SO_RCVBUF:
+-			if (p.accepted) {   /* the service chose it, and nobody can ask */
+-				errno = ENOPROTOOPT;
+-				return -1;
+-			}
+-			val = p.type == SOCK_STREAM ? POUCH_PAIR_STREAM_QUEUE
+-			                            : POUCH_PAIR_PACKET_QUEUE;
+-			break;
+-		default:
+-			errno = ENOPROTOOPT;
+-			return -1;
+-		}
 -		if (!optval || !optlen) {
-+		if (__pouch_conv_of(fd, &v) < 0) return -1;
++		int kind = __pouch_sock_kind(fd, &v);
++		if (kind < 0) return -1;
 +		if (!optval || !optlen) {   /* SO_ERROR would tell the error to nobody */
  			errno = EFAULT;
  			return -1;
  		}
-+		if (conv_option(fd, &v, level, optname, &val) < 0) return -1;
++		if ((kind ? pair_option(fd, level, optname, &val)
++		          : conv_option(fd, &v, level, optname, &val)) < 0) return -1;
  		socklen_t give = *optlen < sizeof val ? *optlen : (socklen_t)sizeof val;
  		memcpy(optval, &val, give);
  		*optlen = give;
@@ -2045,12 +2221,16 @@ diff -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
  	int kfd;
  	int tagged = ((fd & POUCH_SOCK_TAG) != 0);
  
-@@ -163,7 +139,12 @@
+@@ -148,8 +170,14 @@
  	struct pouch_srv_peer_info info = {0};
  	long r = __syscall(SYS_srv_peer, kfd, &info);
  	if (r < 0) {
-+		if (!tagged) return __pouch_conv_refuse(fd, ENOPROTOOPT);
- 		errno = ENOTSOCK;
+-		/* An end of a pair is a socket, but a hypha does not say who holds the other. */
+-		errno = !tagged && __pouch_pair_of(fd, &p) == 0 ? ENOPROTOOPT : ENOTSOCK;
++		/* A socket of another kind does not say who holds the other end. */
++		struct pouch_pair p;
++		if (tagged) errno = ENOTSOCK;
++		else if (__pouch_pair_of(fd, &p) == 0) errno = ENOPROTOOPT;
 +		return -1;
 +	}
 +	if (!optval || !optlen) {
@@ -2061,20 +2241,23 @@ diff -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
 diff -ruN a/src/network/listen.c b/src/network/listen.c
 --- a/src/network/listen.c
 +++ b/src/network/listen.c
-@@ -13,52 +13,18 @@
+@@ -9,50 +9,22 @@
+ #include <errno.h>
+ #include "_pouch_socket.h"
+ #include "syscall.h"
++#include "_pouch_net.h"
  
  int listen(int fd, int backlog)
  {
 -	(void)backlog;   /* netd owns the accept queue depth (net-3a) */
 +	(void)backlog;   /* a hint: netd holds 16 calls, the kernel's registry its own */
- 	if ((fd & POUCH_SOCK_TAG) == 0) {
- 		struct pouch_conv v;
--		if (__pouch_conv_of(fd, &v) == 0) errno = EOPNOTSUPP;
++	if ((fd & POUCH_SOCK_TAG) == 0) {
++		struct pouch_conv v;
 +		if (__pouch_conv_of(fd, &v) < 0) return -1;
 +		if (v.proto == POUCH_NET_TCP) return __pouch_conv_verb(fd, &v, "announce");
 +		errno = EOPNOTSUPP;
- 		return -1;
- 	}
++		return -1;
++	}
  	struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
  	if (!slot) {
  		errno = EBADF;
@@ -2118,20 +2301,38 @@ diff -ruN a/src/network/listen.c b/src/network/listen.c
  	}
  
  	if (slot->state != POUCH_SOCK_LISTENING) {
+diff -ruN a/src/network/recv.c b/src/network/recv.c
+--- a/src/network/recv.c
++++ b/src/network/recv.c
+@@ -1,8 +1,8 @@
+ /* pouch -- recv(2) (A-5b #827a-login dispatch shim). The read.c twin of
+  * the send.c shim: a pouch-tagged AF_UNIX socket fd maps to the slot's
+  * kernel read; flags == 0 and flags == MSG_NOSIGNAL map to a plain
+- * read, any other flag bit is EOPNOTSUPP (P-3). Untagged fds fall
+- * through to recvfrom (0xFFFF ENOSYS sentinel). The corvus client reads
++ * read, any other flag bit is EOPNOTSUPP (P-3). Untagged fds are
++ * recvfrom()'s. The corvus client reads
+  * via read(2) (already shimmed); recv is added for boundary-line
+  * completeness so any future port using recv works. */
+ #include <sys/socket.h>
 diff -ruN a/src/network/recvfrom.c b/src/network/recvfrom.c
 --- a/src/network/recvfrom.c
 +++ b/src/network/recvfrom.c
-@@ -1,15 +1,8 @@
+@@ -1,21 +1,11 @@
 -/* pouch -- recvfrom(2) (net-6a-2, NET-DESIGN section 7; closes net-5 audit F1).
 - *
 - * The recv() twin of the sendto() shim: a pouch-tagged fd reads the connected
 - * data fd (blocking until bytes or EOF since net-6a-1), then -- if the caller
 - * asked for the source -- fills it from the connection's recorded remote
-- * (netd's /net/<proto>/N/remote). flags beyond MSG_NOSIGNAL are EOPNOTSUPP
-- * (P-3). An untagged fd is a datagram socket, whose every datagram says who sent
-- * it (_pouch_net.h), or no socket. */
-+/* pouch -- recvfrom(2). An untagged fd is a conversation of netd's (_pouch_net.h) or no
-+ * socket: every datagram says who sent it, a stream names nobody. A slot socket (AF_UNIX)
+- * (netd's /net/<proto>/N/remote). For a connected socket or the UDP
+- * request/reply idiom (the reply comes from the same peer we sent to) that
+- * remote IS the datagram's sender; a promiscuous UDP receiver getting
+- * datagrams from arbitrary senders sees the connected/last remote (netd does
+- * not expose the per-datagram sender to the 9P client -- a documented v1.0
+- * limitation). flags beyond MSG_NOSIGNAL are EOPNOTSUPP (P-3). Untagged fds
+- * fall through to the original socketcall_cp (0xFFFF ENOSYS). */
++/* pouch -- recvfrom(2). A datagram of netd's (_pouch_net.h) says who sent it. A stream names
++ * nobody, and neither does an end of a pair (_pouch_pair.h). A slot socket (AF_UNIX)
 + * has no network source, and flags beyond MSG_NOSIGNAL are EOPNOTSUPP (P-3). */
  #include <sys/socket.h>
 -#include <netinet/in.h>
@@ -2139,17 +2340,32 @@ diff -ruN a/src/network/recvfrom.c b/src/network/recvfrom.c
 -#include <string.h>
  #include "_pouch_socket.h"
  #include "syscall.h"
- #include "_pouch_net.h"
-@@ -21,7 +14,7 @@
++#include "_pouch_net.h"
+ #include "_pouch_pair.h"
+ 
+ ssize_t recvfrom(int fd, void *restrict buf, size_t len, int flags,
+@@ -23,9 +13,17 @@
+ {
+ 	if ((fd & POUCH_SOCK_TAG) == 0) {
  		struct iovec one = { .iov_base = buf, .iov_len = len };
- 		struct pouch_dgram_info d;
- 		int asked = addr && alen;
--		ssize_t n = __pouch_dgram_recv(fd, &one, 1, flags, asked ? &d : 0);
+-		int cut;
+-		ssize_t n = __pouch_pair_recv(fd, &one, 1, flags, &cut);
+-		if (n >= 0 && alen) *alen = 0;   /* the other end has no name */
++		struct pouch_dgram_info d;
++		int asked = addr && alen;
 +		ssize_t n = __pouch_conv_recv(fd, &one, 1, flags, asked ? &d : 0);
- 		if (n >= 0 && asked) {
- 			if (d.known) __pouch_name_out(addr, alen, &d.from);
- 			else *alen = 0;
-@@ -36,29 +29,6 @@
++		if (n < 0 && errno == ENOTSOCK) {
++			d.known = 0;
++			n = __pouch_pair_recv(fd, &one, 1, flags, &d.cut);
++		}
++		if (n >= 0 && asked) {
++			if (d.known) __pouch_name_out(addr, alen, &d.from);
++			else *alen = 0;
++		}
+ 		return n;
+ 	}
+ 	if ((flags & ~MSG_NOSIGNAL) != 0) {
+@@ -36,29 +34,6 @@
  	if (kfd < 0) return -1;   /* ENOTCONN/EBADF set by pouch_sock_kernel_fd */
  	ssize_t r = syscall_cp(SYS_read, kfd, buf, len);
  
@@ -2183,122 +2399,166 @@ diff -ruN a/src/network/recvfrom.c b/src/network/recvfrom.c
 diff -ruN a/src/network/recvmmsg.c b/src/network/recvmmsg.c
 --- a/src/network/recvmmsg.c
 +++ b/src/network/recvmmsg.c
-@@ -1,11 +1,16 @@
- /* pouch -- recvmmsg(2): recvmsg(2) until the vector is full. The rules are Linux's: a
-- * failure after the first datagram is the end of a success, MSG_WAITFORONE waits for the
-- * first only, and `timeout` is looked at after a datagram, never while one is awaited. */
+@@ -1,39 +1,53 @@
++/* pouch -- recvmmsg(2): recvmsg(2) until the vector is full. The rules are Linux's: a
 + * failure after the first datagram is the end of a success, and the next call's to tell;
 + * MSG_WAITFORONE waits for the first only, and `timeout` is looked at after a datagram,
 + * never while one is awaited. A cancellation after the first is the next call's too: it
 + * would take what came with it. */
  #define _GNU_SOURCE
+-#include <sys/socket.h>
+-#include <limits.h>
  #include <errno.h>
- #include <limits.h>
++#include <limits.h>
 +#include <pthread.h>
- #include <sys/socket.h>
++#include <sys/socket.h>
  #include <time.h>
-+#include "syscall.h"
+ #include "syscall.h"
 +#include "_pouch_net.h"
  
- static long long now(void)
+-#define IS32BIT(x) !((x)+0x80000000ULL>>32)
+-#define CLAMP(x) (int)(IS32BIT(x) ? (x) : 0x7fffffffU+((0ULL+(x))>>63))
++static long long now(void)
++{
++	struct timespec t;
++	clock_gettime(CLOCK_MONOTONIC, &t);
++	return t.tv_sec * 1000000000LL + t.tv_nsec;
++}
+ 
+-hidden void __convert_scm_timestamps(struct msghdr *, socklen_t);
+-
+-int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, unsigned int flags, struct timespec *timeout)
++int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, unsigned int flags,
++             struct timespec *timeout)
  {
-@@ -18,7 +23,8 @@
-              struct timespec *timeout)
- {
- 	long long end = 0;
+-#if LONG_MAX > INT_MAX
+-	struct mmsghdr *mh = msgvec;
 -	unsigned int i;
+-	for (i = vlen; i; i--, mh++)
+-		mh->msg_hdr.__pad1 = mh->msg_hdr.__pad2 = 0;
+-#endif
+-#ifdef SYS_recvmmsg_time64
+-	time_t s = timeout ? timeout->tv_sec : 0;
+-	long ns = timeout ? timeout->tv_nsec : 0;
+-	int r = __syscall_cp(SYS_recvmmsg_time64, fd, msgvec, vlen, flags,
+-			timeout ? ((long long[]){s, ns}) : 0);
+-	if (SYS_recvmmsg == SYS_recvmmsg_time64 || r!=-ENOSYS)
+-		return __syscall_ret(r);
++	long long end = 0;
 +	unsigned int i = 0;
 +	int cs = -1;
- 	if (timeout) {
- 		if (timeout->tv_sec < 0 || (unsigned long)timeout->tv_nsec >= 1000000000UL) {
- 			errno = EINVAL;
-@@ -27,17 +33,21 @@
- 		end = timeout->tv_sec > LLONG_MAX / 1000000000 / 2
- 		    ? LLONG_MAX : now() + timeout->tv_sec * 1000000000LL + timeout->tv_nsec;
- 	}
++	if (timeout) {
++		if (timeout->tv_sec < 0 || (unsigned long)timeout->tv_nsec >= 1000000000UL) {
++			errno = EINVAL;
++			return -1;
++		}
++		end = timeout->tv_sec > LLONG_MAX / 1000000000 / 2
++		    ? LLONG_MAX : now() + timeout->tv_sec * 1000000000LL + timeout->tv_nsec;
++	}
 +	if (!vlen) return __pouch_conv_any(fd);
  	if (vlen > IOV_MAX) vlen = IOV_MAX;
--	for (i = 0; i < vlen; i++) {
+-	socklen_t csize[vlen];
+-	for (int i=0; i<vlen; i++) csize[i] = msgvec[i].msg_hdr.msg_controllen;
+-	r = __syscall_cp(SYS_recvmmsg, fd, msgvec, vlen, flags,
+-		timeout ? ((long[]){CLAMP(s), ns}) : 0);
+-	for (int i=0; i<r; i++)
+-		__convert_scm_timestamps(&msgvec[i].msg_hdr, csize[i]);
+-	return __syscall_ret(r);
+-#else
+-	return syscall_cp(SYS_recvmmsg, fd, msgvec, vlen, flags, timeout);
+-#endif
 +	while (i < vlen) {
- 		ssize_t r = recvmsg(fd, &msgvec[i].msg_hdr, (int)(flags & ~MSG_WAITFORONE));
--		if (r < 0) return i ? (int)i : -1;
--		msgvec[i].msg_len = (unsigned int)r;
++		ssize_t r = recvmsg(fd, &msgvec[i].msg_hdr, (int)(flags & ~MSG_WAITFORONE));
 +		if (r < 0) break;
 +		msgvec[i++].msg_len = (unsigned int)r;
 +		if (cs < 0) cs = __pouch_cancel_later();
 +		flags |= POUCH_MSG_REST;
- 		if (flags & MSG_WAITFORONE) flags |= MSG_DONTWAIT;
- 		if (!timeout) continue;
- 		long long left = end - now();
- 		timeout->tv_sec = left > 0 ? left / 1000000000 : 0;
- 		timeout->tv_nsec = left > 0 ? left % 1000000000 : 0;
--		if (left <= 0) return (int)i + 1;
++		if (flags & MSG_WAITFORONE) flags |= MSG_DONTWAIT;
++		if (!timeout) continue;
++		long long left = end - now();
++		timeout->tv_sec = left > 0 ? left / 1000000000 : 0;
++		timeout->tv_nsec = left > 0 ? left % 1000000000 : 0;
 +		if (left <= 0) break;
- 	}
--	return (int)i;
++	}
 +	if (cs >= 0) __pthread_setcancelstate(cs, 0);
 +	return i ? (int)i : -1;
  }
 diff -ruN a/src/network/recvmsg.c b/src/network/recvmsg.c
 --- a/src/network/recvmsg.c
 +++ b/src/network/recvmsg.c
-@@ -1,10 +1,11 @@
--/* pouch -- recvmsg(2) on a datagram socket (_pouch_net.h). Who sent the datagram goes to
-- * msg_name, and the address of ours it was sent to goes to msg_control as IP_PKTINFO,
-- * whenever there is room for it: the socket option that asks for it would be state, and
-- * whoever reads control data passes over what it did not ask for. A slot socket has no
-- * recvmsg yet. */
-+/* pouch -- recvmsg(2) on a conversation of netd's (_pouch_net.h). A stream has bytes only.
-+ * Who sent the datagram goes to msg_name, and the address of ours it was sent to goes to
-+ * msg_control as IP_PKTINFO, whenever there is a buffer for it: the socket option that asks
-+ * for it would be state, and whoever reads control data passes over what it did not ask
-+ * for. MSG_CTRUNC says that the buffer was too small. A slot socket has no recvmsg yet. */
- #define _GNU_SOURCE
+@@ -1,23 +1,50 @@
+-/* pouch -- recvmsg(2) on a socketpair(2) end. The other side has no name, and no control
+- * data comes with a message. A slot socket has no recvmsg yet. */
++/* pouch -- recvmsg(2). Who sent a datagram (_pouch_net.h) goes to msg_name, and the address
++ * of ours it was sent to goes to msg_control as IP_PKTINFO, whenever there is a buffer for
++ * it: the socket option that asks for it would be state, and whoever reads control data
++ * passes over what it did not ask for. MSG_CTRUNC says that the buffer was too small. A
++ * stream and an end of a pair (_pouch_pair.h) have neither. A slot socket has no recvmsg
++ * yet. */
++#define _GNU_SOURCE
  #include <errno.h>
 +#include <limits.h>
- #include <string.h>
++#include <string.h>
  #include <sys/socket.h>
  #include "syscall.h"
-@@ -15,27 +16,29 @@
+ #include "_pouch_fd.h"
++#include "_pouch_net.h"
+ #include "_pouch_pair.h"
+ 
+ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
  {
- 	struct pouch_dgram_info d;
+-	int cut;
++	struct pouch_dgram_info d;
  	if (__pouch_fd_is_sock(fd)) return __pouch_sock_refuse(fd, ENOSYS);
 -	if (!msg) {
 -		errno = EFAULT;
 -		return -1;
--	}
--	ssize_t r = __pouch_dgram_recv(fd, msg->msg_iov, msg->msg_iovlen, flags, &d);
 +	if (!msg) return __pouch_conv_refuse(fd, EFAULT);
 +	if ((unsigned)msg->msg_iovlen > IOV_MAX)   /* readv(2) says EINVAL to that */
 +		return __pouch_conv_refuse(fd, EMSGSIZE);
 +	ssize_t r = __pouch_conv_recv(fd, msg->msg_iov, msg->msg_iovlen, flags, &d);
++	if (r < 0 && errno == ENOTSOCK) {
++		d.known = 0;
++		r = __pouch_pair_recv(fd, msg->msg_iov, msg->msg_iovlen, flags, &d.cut);
+ 	}
+-	ssize_t r = __pouch_pair_recv(fd, msg->msg_iov, msg->msg_iovlen, flags, &cut);
  	if (r < 0) return -1;
- 	msg->msg_flags = d.cut ? MSG_TRUNC : 0;
- 	if (d.known && msg->msg_name) __pouch_name_out(msg->msg_name, &msg->msg_namelen, &d.from);
- 	else msg->msg_namelen = 0;
- 
- 	struct in_pktinfo pi = { .ipi_spec_dst = d.to, .ipi_addr = d.to };
--	struct cmsghdr *c = msg->msg_control ? CMSG_FIRSTHDR(msg) : 0;
--	if (!d.known || !c || msg->msg_controllen < CMSG_SPACE(sizeof pi)) {
--		msg->msg_controllen = 0;
+-	msg->msg_namelen = 0;
++	msg->msg_flags = d.cut ? MSG_TRUNC : 0;
++	if (d.known && msg->msg_name) __pouch_name_out(msg->msg_name, &msg->msg_namelen, &d.from);
++	else msg->msg_namelen = 0;
++
++	struct in_pktinfo pi = { .ipi_spec_dst = d.to, .ipi_addr = d.to };
 +	socklen_t room = msg->msg_control && d.known ? msg->msg_controllen : 0;
-+	msg->msg_controllen = 0;
+ 	msg->msg_controllen = 0;
+-	msg->msg_flags = cut ? MSG_TRUNC : 0;
 +	if (room < CMSG_LEN(sizeof pi)) {
 +		if (room) msg->msg_flags |= MSG_CTRUNC;
- 		return r;
- 	}
--	memset(c, 0, CMSG_SPACE(sizeof pi));
++		return r;
++	}
 +	if (room > CMSG_SPACE(sizeof pi)) room = CMSG_SPACE(sizeof pi);
 +	struct cmsghdr *c = msg->msg_control;
 +	memset(c, 0, room);   /* the padding too; a last header may come without it */
- 	c->cmsg_level = IPPROTO_IP;
- 	c->cmsg_type = IP_PKTINFO;
- 	c->cmsg_len = CMSG_LEN(sizeof pi);
- 	memcpy(CMSG_DATA(c), &pi, sizeof pi);
--	msg->msg_controllen = CMSG_SPACE(sizeof pi);
++	c->cmsg_level = IPPROTO_IP;
++	c->cmsg_type = IP_PKTINFO;
++	c->cmsg_len = CMSG_LEN(sizeof pi);
++	memcpy(CMSG_DATA(c), &pi, sizeof pi);
 +	msg->msg_controllen = room;
  	return r;
  }
+diff -ruN a/src/network/send.c b/src/network/send.c
+--- a/src/network/send.c
++++ b/src/network/send.c
+@@ -6,8 +6,7 @@
+  * srvconn returns an error, never a signal -- so flags == 0 and
+  * flags == MSG_NOSIGNAL both map to a plain write. Any other flag bit
+  * is unsupported at v1.0 (P-3: no silently-wrong POSIX) -> EOPNOTSUPP.
+- * Untagged fds fall through to the original sendto path (the syscall
+- * seam maps it to the 0xFFFF ENOSYS sentinel). */
++ * Untagged fds are sendto()'s. */
+ #include <sys/socket.h>
+ #include <errno.h>
+ #include "syscall.h"
 diff -ruN a/src/network/sendmmsg.c b/src/network/sendmmsg.c
 --- a/src/network/sendmmsg.c
 +++ b/src/network/sendmmsg.c
@@ -2340,45 +2600,97 @@ diff -ruN a/src/network/sendmmsg.c b/src/network/sendmmsg.c
 diff -ruN a/src/network/sendmsg.c b/src/network/sendmsg.c
 --- a/src/network/sendmsg.c
 +++ b/src/network/sendmsg.c
-@@ -1,8 +1,9 @@
--/* pouch -- sendmsg(2) on a datagram socket (_pouch_net.h): the vector is one datagram.
-- * Of control data, IP_PKTINFO names the address to send from. A slot socket has no sendmsg
-- * yet. */
-+/* pouch -- sendmsg(2) on a conversation of netd's (_pouch_net.h): the vector is one
-+ * datagram, or the next bytes of a stream. Of control data, IP_PKTINFO names the address a
-+ * datagram is sent from. A slot socket has no sendmsg yet. */
- #define _GNU_SOURCE
+@@ -1,26 +1,73 @@
+-/* pouch -- sendmsg(2) on a socketpair(2) end: one message, or bytes of a stream. No
+- * descriptor can go with it (SCM_RIGHTS): EOPNOTSUPP. A slot socket has no sendmsg yet. */
++/* pouch -- sendmsg(2). On a conversation of netd's (_pouch_net.h) the vector is one datagram,
++ * or the next bytes of a stream; of control data, IP_PKTINFO names the address a datagram is
++ * sent from. On an end of a pair (_pouch_pair.h) it is one message, or bytes of a stream. A
++ * slot socket has no sendmsg yet. */
++#define _GNU_SOURCE
  #include <errno.h>
 +#include <limits.h>
- #include <string.h>
++#include <string.h>
  #include <sys/socket.h>
  #include "syscall.h"
-@@ -38,14 +39,14 @@
- 	struct sockaddr_in to;
- 	struct in_addr from;
- 	if (__pouch_fd_is_sock(fd)) return __pouch_sock_refuse(fd, ENOSYS);
+ #include "_pouch_fd.h"
++#include "_pouch_net.h"
+ #include "_pouch_pair.h"
+ 
+-ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
++/* 1 and *from, 0 for none, -1 for control data this cannot honour. */
++static int source(const struct msghdr *msg, struct in_addr *from)
+ {
+-	if (__pouch_fd_is_sock(fd)) return __pouch_sock_refuse(fd, ENOSYS);
 -	if (!msg) {
 -		errno = EFAULT;
 -		return -1;
--	}
++	struct cmsghdr *c;
++	struct in_pktinfo pi;
++	int found = 0;
++	if (!msg->msg_control) return 0;
++	for (c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
++		if (c->cmsg_level != IPPROTO_IP || c->cmsg_type != IP_PKTINFO ||
++		    c->cmsg_len < CMSG_LEN(sizeof pi)) {
++			errno = EINVAL;
++			return -1;
++		}
++		memcpy(&pi, CMSG_DATA(c), sizeof pi);
++		if (pi.ipi_ifindex) {   /* no call here gives an interface a number */
++			errno = ENODEV;
++			return -1;
++		}
++		*from = pi.ipi_spec_dst;
++		found = pi.ipi_spec_dst.s_addr != 0;
+ 	}
+-	if (msg->msg_controllen) {
+-		errno = EOPNOTSUPP;
++	return found;
++}
++
++/* An end of a pair, or an accepted connection: it has its peer, and no descriptor can go
++ * with a message (SCM_RIGHTS). */
++static ssize_t pair_sendmsg(int fd, const struct msghdr *msg, int flags)
++{
++	struct pouch_pair p;
++	if (msg->msg_controllen || (msg->msg_name && msg->msg_namelen)) {
++		if (__pouch_pair_of(fd, &p) == 0)
++			errno = msg->msg_controllen ? EOPNOTSUPP : EISCONN;
+ 		return -1;
+ 	}
+-	if (msg->msg_name && msg->msg_namelen) {
+-		struct pouch_pair p;
+-		if (__pouch_pair_of(fd, &p) == 0) errno = EISCONN;
++	return __pouch_pair_send(fd, msg->msg_iov, msg->msg_iovlen, flags);
++}
++
++ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
++{
++	struct sockaddr_in to;
++	struct in_addr from;
++	struct pouch_conv v;
++	if (__pouch_fd_is_sock(fd)) return __pouch_sock_refuse(fd, ENOSYS);
 +	if (!msg) return __pouch_conv_refuse(fd, EFAULT);
 +	if ((unsigned)msg->msg_iovlen > IOV_MAX)   /* readv(2) says EINVAL to that */
 +		return __pouch_conv_refuse(fd, EMSGSIZE);
- 	int named = msg->msg_name && msg->msg_namelen;
--	if (named && __pouch_name_in(msg->msg_name, msg->msg_namelen, &to) < 0) return -1;
-+	if (named && __pouch_name_in(msg->msg_name, msg->msg_namelen, &to) < 0)
-+		return __pouch_conv_refuse(fd, errno);
- 	int sourced = source(msg, &from);
--	if (sourced < 0) return -1;
--	return __pouch_dgram_send(fd, msg->msg_iov, msg->msg_iovlen, flags,
-+	if (sourced < 0) return __pouch_conv_refuse(fd, errno);
-+	return __pouch_conv_send(fd, msg->msg_iov, msg->msg_iovlen, flags,
- 	                          named ? &to : 0, sourced ? &from : 0);
++	int named = msg->msg_name && msg->msg_namelen;
++	int sourced = source(msg, &from);
++	if (sourced < 0 ||
++	    (named && __pouch_name_in(msg->msg_name, msg->msg_namelen, &to) < 0)) {
++		int e = errno, kind = __pouch_sock_kind(fd, &v);
++		if (kind > 0) return pair_sendmsg(fd, msg, flags);
++		if (kind == 0) errno = e;
+ 		return -1;
+ 	}
+-	return __pouch_pair_send(fd, msg->msg_iov, msg->msg_iovlen, flags);
++	ssize_t r = __pouch_conv_send(fd, msg->msg_iov, msg->msg_iovlen, flags,
++	                              named ? &to : 0, sourced ? &from : 0);
++	return r < 0 && errno == ENOTSOCK ? pair_sendmsg(fd, msg, flags) : r;
  }
 diff -ruN a/src/network/sendto.c b/src/network/sendto.c
 --- a/src/network/sendto.c
 +++ b/src/network/sendto.c
-@@ -1,15 +1,6 @@
+@@ -1,103 +1,34 @@
 -/* pouch -- sendto(2) (net-6a-2, NET-DESIGN section 7; closes net-5 audit F1).
 - *
 - * A pouch-tagged fd must never reach __socketcall (the tag bits are not a
@@ -2388,24 +2700,40 @@ diff -ruN a/src/network/sendto.c b/src/network/sendto.c
 - *                                       (ENOTCONN if the socket is FRESH).
 - *   - AF_INET TCP, dest given           connection-mode: dest is ignored, sent
 - *                                       on the connected data fd (POSIX).
+- *   - AF_INET UDP, dest given           the datagram target: write
+- *                                       "connect a.b.c.d!port" to ctl (netd
+- *                                       udp_connect re-points the remote on
+- *                                       every call, so a per-datagram dest
+- *                                       works), lazily open the data stream,
+- *                                       then write the datagram.
 - *   - AF_UNIX, dest given               EOPNOTSUPP (a /srv stream has no
 - *                                       network address).
-- * An untagged fd is a datagram socket (_pouch_net.h) or no socket. */
-+/* pouch -- sendto(2). An untagged fd is a conversation of netd's (_pouch_net.h) or no
-+ * socket. A slot socket (AF_UNIX) is a byte stream with no network address: EOPNOTSUPP for
+- * Untagged fds fall through to the original socketcall_cp (0xFFFF ENOSYS). */
++/* pouch -- sendto(2). An untagged fd is sendmsg(2)'s with a vector of one. A slot socket (AF_UNIX) is a byte stream with no network address: EOPNOTSUPP for
 + * a destination and for flags beyond MSG_NOSIGNAL (P-3), ENOTCONN while it is fresh. */
  #include <sys/socket.h>
+-#include <netinet/in.h>
  #include <errno.h>
  #include "_pouch_socket.h"
-@@ -23,29 +14,22 @@
+ #include "syscall.h"
+-#include "_pouch_pair.h"
+ 
+ ssize_t sendto(int fd, const void *buf, size_t len, int flags,
+                const struct sockaddr *addr, socklen_t alen)
+ {
+ 	if ((fd & POUCH_SOCK_TAG) == 0) {
  		struct iovec one = { .iov_base = (void *)buf, .iov_len = len };
- 		struct sockaddr_in to;
- 		int named = addr && alen;
--		if (named && __pouch_name_in(addr, alen, &to) < 0) return -1;
--		return __pouch_dgram_send(fd, &one, 1, flags, named ? &to : 0, 0);
-+		if (named && __pouch_name_in(addr, alen, &to) < 0)
-+			return __pouch_conv_refuse(fd, errno);
-+		return __pouch_conv_send(fd, &one, 1, flags, named ? &to : 0, 0);
+-		if (addr && alen) {
+-			struct pouch_pair p;
+-			if (__pouch_pair_of(fd, &p) == 0) errno = EISCONN;
+-			return -1;
++		struct msghdr m = { .msg_iov = &one, .msg_iovlen = 1 };
++		if (addr) {
++			m.msg_name = (void *)addr;
++			m.msg_namelen = alen;
+ 		}
+-		return __pouch_pair_send(fd, &one, 1, flags);
++		return sendmsg(fd, &m, flags);
  	}
  	if ((flags & ~MSG_NOSIGNAL) != 0) {
  		errno = EOPNOTSUPP;
@@ -2420,6 +2748,49 @@ diff -ruN a/src/network/sendto.c b/src/network/sendto.c
 -
 -	int has_dest = (addr != 0 && alen != 0);
 -
+-	/* The only dest-honoring path: an AF_INET UDP datagram to a target. */
+-	if (has_dest && slot->family == POUCH_SOCK_FAM_INET
+-	    && slot->net_proto == POUCH_NET_UDP) {
+-		if (alen < (socklen_t)sizeof(struct sockaddr_in)) {
+-			errno = EINVAL;
+-			return -1;
+-		}
+-		if (addr->sa_family != AF_INET) {
+-			errno = EAFNOSUPPORT;
+-			return -1;
+-		}
+-		const struct sockaddr_in *in = (const struct sockaddr_in *)addr;
+-		const unsigned char *ab = (const unsigned char *)&in->sin_addr.s_addr;
+-		const unsigned char *pb = (const unsigned char *)&in->sin_port;
+-		unsigned int port = ((unsigned int)pb[0] << 8) | (unsigned int)pb[1];
+-		if (port == 0) {            /* netd parse_dial rejects port 0 */
+-			errno = EINVAL;
+-			return -1;
+-		}
+-		char cmd[48];
+-		int  cl = pouch_net_cmd_ipport(cmd, "connect", ab, port);
+-		if (__syscall(SYS_write, slot->ctl_fd, cmd, (size_t)cl) < 0) {
+-			errno = ENETUNREACH;
+-			return -1;
+-		}
+-		int d = slot->kernel_fd;
+-		if (d < 0) {
+-			/* Lazily open the datagram I/O stream on first send. The
+-			 * direct slot writes follow net-5 connect()'s discipline (the
+-			 * per-socket single-user invariant; concurrent first-sends on
+-			 * one fd are the same inherited race). */
+-			d = pouch_net_open_conn_file(slot->net_proto, slot->conn_n,
+-			                             "data", (int)POUCH_SRV_ORDWR);
+-			if (d < 0) {
+-				errno = ENETUNREACH;
+-				return -1;
+-			}
+-			slot->kernel_fd = d;
+-			slot->state     = POUCH_SOCK_CONNECTED;
+-		}
+-		return syscall_cp(SYS_write, d, buf, len);
+-	}
+-
 -	/* AF_UNIX with an explicit dest: a /srv byte-stream has no network dest. */
 -	if (has_dest && slot->family != POUCH_SOCK_FAM_INET) {
 +	if (addr && alen) {
@@ -2428,14 +2799,22 @@ diff -ruN a/src/network/sendto.c b/src/network/sendto.c
  	}
 -
 -	/* Plain send: no dest, or connection-mode TCP (dest ignored, POSIX), or a
--	 * connected AF_UNIX socket. Routes through the slot's data fd. */
+-	 * connected UDP/AF_UNIX socket. Routes through the slot's data fd. */
  	int kfd = pouch_sock_kernel_fd(fd);
  	if (kfd < 0) return -1;   /* ENOTCONN/EBADF set by pouch_sock_kernel_fd */
  	return syscall_cp(SYS_write, kfd, buf, len);
 diff -ruN a/src/network/setsockopt.c b/src/network/setsockopt.c
 --- a/src/network/setsockopt.c
 +++ b/src/network/setsockopt.c
-@@ -9,13 +9,7 @@
+@@ -2,19 +2,14 @@
+ #include <netinet/in.h>
+ #include <netinet/tcp.h>
+ #include <errno.h>
++#include <string.h>
+ #include "_pouch_socket.h"
+ #include "syscall.h"
+-#include "_pouch_pair.h"
++#include "_pouch_net.h"
  
  int setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen)
  {
@@ -2450,7 +2829,7 @@ diff -ruN a/src/network/setsockopt.c b/src/network/setsockopt.c
  	if ((fd & POUCH_SOCK_TAG) != 0) {
  		struct pouch_sock_slot *pslot = pouch_sock_resolve(fd);
  		/* CF-3 B: SO_SNDBUF / SO_RCVBUF on an AF_UNIX socket is the
-@@ -25,8 +19,7 @@
+@@ -24,8 +19,7 @@
  		 * then negotiates a 128 KiB msize -- stratumd's listener setup
  		 * is the consumer). Any value is accepted 0 (POSIX buffer
  		 * sizes are advisory); after bind() the hint is inert. */
@@ -2460,7 +2839,7 @@ diff -ruN a/src/network/setsockopt.c b/src/network/setsockopt.c
  		    && (optname == SO_SNDBUF || optname == SO_RCVBUF)) {
  			if (!optval || optlen < sizeof(int)) {
  				errno = EINVAL;
-@@ -36,33 +29,26 @@
+@@ -35,30 +29,45 @@
  				pslot->bulk_hint = 1;
  			return 0;
  		}
@@ -2479,32 +2858,53 @@ diff -ruN a/src/network/setsockopt.c b/src/network/setsockopt.c
  		return -1;
  	}
  
- 	/* A socket that is its conversation's descriptor. What is accepted already holds: a
- 	 * broadcast needs no leave here, the buffers are fixed and POSIX calls their sizes
--	 * advice, recvmsg(2) gives IP_PKTINFO without being asked, and netd never breaks a
--	 * datagram up. SO_REUSEADDR only cannot lend a port that is taken: bind says so. */
+-	/* A socket that is a plain descriptor. The buffer sizes are advice, and its are fixed. */
+-	struct pouch_pair p;
+-	if (__pouch_pair_of(fd, &p) < 0) return -1;
+-	if (level != SOL_SOCKET || (optname != SO_SNDBUF && optname != SO_RCVBUF)) {
++	/* A socket that is its conversation's descriptor. What is accepted already holds: a
++	 * broadcast needs no leave here, the buffers are fixed and POSIX calls their sizes
 +	 * advice, small writes are never held back, recvmsg(2) gives IP_PKTINFO without being
 +	 * asked, and netd never breaks a datagram up. SO_REUSEADDR only cannot lend a port that
 +	 * is taken: bind says so. */
- 	struct pouch_conv v;
- 	if (__pouch_conv_of(fd, &v) < 0) return -1;
++	struct pouch_conv v;
++	int kind = __pouch_sock_kind(fd, &v);
++	if (kind < 0) return -1;
 +	int stream = v.proto == POUCH_NET_TCP;
- 	int on = 0, known = 0;
- 	if (level == SOL_SOCKET)
- 		known = optname == SO_REUSEADDR || optname == SO_REUSEPORT ||
- 		        optname == SO_BROADCAST || optname == SO_SNDBUF || optname == SO_RCVBUF;
++	int on = 0, known = 0;
++	if (kind)   /* _pouch_pair.h: the buffers are fixed there too */
++		known = level == SOL_SOCKET && (optname == SO_SNDBUF || optname == SO_RCVBUF);
++	else if (level == SOL_SOCKET)
++		known = optname == SO_REUSEADDR || optname == SO_REUSEPORT ||
++		        optname == SO_BROADCAST || optname == SO_SNDBUF || optname == SO_RCVBUF;
 +	else if (level == IPPROTO_TCP)
 +		known = stream && optname == TCP_NODELAY;
- 	else if (level == IPPROTO_IP)
--		known = optname == IP_PKTINFO || optname == IP_MTU_DISCOVER;
++	else if (level == IPPROTO_IP)
 +		known = !stream && (optname == IP_PKTINFO || optname == IP_MTU_DISCOVER);
- 	if (!known) {
++	if (!known) {
  		errno = ENOPROTOOPT;
  		return -1;
+ 	}
+-	if (!optval || optlen < sizeof(int)) {
++	if (!optval) {
++		errno = EFAULT;
++		return -1;
++	}
++	if (optlen < sizeof on) {
+ 		errno = EINVAL;
++		return -1;
++	}
++	memcpy(&on, optval, sizeof on);
++	if (level == IPPROTO_IP && optname == IP_MTU_DISCOVER &&
++	    on != IP_PMTUDISC_DO && on != IP_PMTUDISC_PROBE) {
++		errno = ENOPROTOOPT;
+ 		return -1;
+ 	}
+ 	return 0;
 diff -ruN a/src/network/shutdown.c b/src/network/shutdown.c
 --- a/src/network/shutdown.c
 +++ b/src/network/shutdown.c
-@@ -1,17 +1,6 @@
+@@ -1,21 +1,12 @@
 -/* pouch -- shutdown(2) (net-6a-2, NET-DESIGN section 7; closes net-5 audit F1).
 - *
 - * A pouch-tagged fd must never reach the syscall seam (the tag bits are not a
@@ -2512,20 +2912,26 @@ diff -ruN a/src/network/shutdown.c b/src/network/shutdown.c
 - * verb: netd's TCP hangup is smoltcp `tcp::Socket::close()` -- a FIN on the
 - * send side, after which the socket keeps RECEIVING until the peer FINs, which
 - * is exactly SHUT_WR semantics (the read-the-response idiom survives a
-- * shutdown(SHUT_WR)). SHUT_RD has no netd receive-disable
+- * shutdown(SHUT_WR)). UDP hangup unbinds. SHUT_RD has no netd receive-disable
 - * verb, so it is a local no-op (subsequent reads still drain buffered data --
 - * a documented v1.0 deviation). An AF_UNIX /srv byte-stream has no half-close
 - * model (close() does the full teardown), so shutdown on one is a no-op.
-- * An untagged fd is a datagram socket (_pouch_net.h) or no socket. Its hangup ends
-- * both directions, and a reader that waits hears of it; half of one netd does not
-- * have, and says so. */
-+/* pouch -- shutdown(2). An untagged fd is a conversation of netd's (_pouch_net.h), which
-+ * has a verb for it, or no socket. A slot socket (AF_UNIX) has no half-close: close() does
-+ * the full teardown, and this is a no-op. */
+- * Untagged fds fall through to the original socketcall (the 0xFFFF ENOSYS
+- * sentinel). */
++/* pouch -- shutdown(2). netd has a verb for its conversations (_pouch_net.h). An end of a
++ * socketpair(2) closes whole, with its last descriptor. Said aloud: a program that believed
++ * in a half-close would wait for the other side for ever. A slot socket (AF_UNIX) has no
++ * half-close: close() does the full teardown, and this is a no-op. */
  #include <sys/socket.h>
  #include <errno.h>
  #include "_pouch_socket.h"
-@@ -25,44 +14,19 @@
+ #include "syscall.h"
+-#include "_pouch_pair.h"
++#include "_pouch_net.h"
+ 
+ int shutdown(int fd, int how)
+ {
+@@ -24,32 +15,19 @@
  			errno = EINVAL;
  			return -1;
  		}
@@ -2545,7 +2951,7 @@ diff -ruN a/src/network/shutdown.c b/src/network/shutdown.c
 -		if (how == SHUT_RD) {
 -			return 0;   /* no netd receive-disable verb; local no-op */
 -		}
--		/* SHUT_WR / SHUT_RDWR -> the `hangup` ctl verb (TCP FIN). */
+-		/* SHUT_WR / SHUT_RDWR -> the `hangup` ctl verb (TCP FIN / UDP unbind). */
 -		static const char cmd[] = "hangup";
 -		if (__syscall(SYS_write, slot->ctl_fd, cmd, sizeof(cmd) - 1) < 0) {
 -			errno = ENOTCONN;
@@ -2553,29 +2959,19 @@ diff -ruN a/src/network/shutdown.c b/src/network/shutdown.c
 -		}
  		return 0;
  	}
- 	struct pouch_conv v;
--	struct sockaddr_in sin;
- 	if (__pouch_conv_of(fd, &v) < 0) return -1;
--	if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) {
--		errno = EINVAL;
--		return -1;
+-	/* An end of a socketpair(2) closes whole, with its last descriptor. Said aloud: a
+-	 * program that believed in a half-close would wait for the other side for ever. */
+-	struct pouch_pair p;
+-	if (__pouch_pair_of(fd, &p) == 0) errno = EOPNOTSUPP;
++	struct pouch_conv v;
++	if (__pouch_conv_of(fd, &v) < 0) return -1;
 +	switch (how) {
 +	case SHUT_RD:   return __pouch_conv_verb(fd, &v, "shutdown read");
 +	case SHUT_WR:   return __pouch_conv_verb(fd, &v, "shutdown write");
 +	case SHUT_RDWR: return __pouch_conv_verb(fd, &v, "shutdown both");
- 	}
--	int r = __pouch_conv_end(&v, "remote", &sin);
--	if (r <= 0) {
--		if (r == 0) errno = ENOTCONN;
--		return -1;
--	}
--	if (how != SHUT_RDWR) {
--		errno = EOPNOTSUPP;
--		return -1;
--	}
--	return __pouch_conv_verb(&v, "hangup", 6);
++	}
 +	errno = EINVAL;
-+	return -1;
+ 	return -1;
  }
 diff -ruN a/src/network/socket.c b/src/network/socket.c
 --- a/src/network/socket.c
@@ -2589,13 +2985,16 @@ diff -ruN a/src/network/socket.c b/src/network/socket.c
   *   - type   != SOCK_STREAM            EPROTONOSUPPORT
   *   - protocol != 0                    EPROTONOSUPPORT
   *
-@@ -21,55 +21,16 @@
+@@ -17,55 +17,20 @@
+ #include <errno.h>
+ #include "_pouch_socket.h"
+ #include "syscall.h"
++#include "_pouch_net.h"
  
  int socket(int domain, int type, int protocol)
  {
--	/* net-5: AF_INET over /net (NET-DESIGN section 7). SOCK_DGRAM ->
--	 * /net/udp is a plain descriptor (_pouch_net.h). SOCK_STREAM ->
--	 * /net/tcp still has a slot here: socket() eagerly opens the
+-	/* net-5: AF_INET over /net (NET-DESIGN section 7). SOCK_STREAM ->
+-	 * /net/tcp, SOCK_DGRAM -> /net/udp. socket() eagerly opens the
 -	 * protocol's clone file (the Plan 9 connection factory, NET-DESIGN
 -	 * 3.2/4): the opened fid is the connection's ctl, reading it yields
 -	 * the connection number N. ctl + N are held in the slot for the
@@ -2621,8 +3020,6 @@ diff -ruN a/src/network/socket.c b/src/network/socket.c
  			errno = EPROTONOSUPPORT;
  			return -1;
  		}
--
--		if (proto == POUCH_NET_UDP) return __pouch_dgram_socket(type);
 -
 -		/* Blocking-only at v1.0 -- non-blocking sockets need the
 -		 * dev9p.poll readiness bridge (net-6). EOPNOTSUPP rather than a
@@ -2768,3 +3165,24 @@ diff -ruN a/src/select/select.c b/src/select/select.c
  		pfds[npfd].fd = fd;
  		pfds[npfd].events = events;
  		pfds[npfd].revents = 0;
+diff -ruN a/src/unistd/_pouch_iov.c b/src/unistd/_pouch_iov.c
+--- a/src/unistd/_pouch_iov.c
++++ b/src/unistd/_pouch_iov.c
+@@ -65,7 +65,7 @@
+ 
+ /* Copies the first `cap` bytes of the vector to dst. An empty element's base
+  * is never touched (it may be null). */
+-static void gather(char *dst, size_t cap, const struct iovec *iov, int cnt)
++hidden void __pouch_iov_gather(char *dst, size_t cap, const struct iovec *iov, int cnt)
+ {
+ 	for (int i = 0; i < cnt && cap; i++) {
+ 		size_t take = iov[i].iov_len < cap ? iov[i].iov_len : cap;
+@@ -97,7 +97,7 @@
+                         size_t cap, off_t off, int flags)
+ {
+ 	if (flags & POUCH_IOV_WRITE) {
+-		gather(buf, cap, iov, cnt);
++		__pouch_iov_gather(buf, cap, iov, cnt);
+ 		return xfer(fd, buf, cap, off, flags);
+ 	}
+ 	ssize_t ret = xfer(fd, buf, cap, off, flags);

@@ -1071,13 +1071,14 @@ struct argv_marker {
 // marker check (the prior shape) only proved the LAST argv pointer was
 // placed correctly; per-position markers prove every intermediate
 // pointer too.
-static int pouch_smoke_one_argv(const char *name, size_t name_len,
-                                const char *argv_data, unsigned int argv_data_len,
-                                unsigned int argc,
-                                const struct argv_marker *markers,
-                                size_t markers_count,
-                                unsigned long cap_mask,
-                                unsigned long perm_flags) {
+// `uid` 0: as joey, the system identity, which no limit on memory or threads binds.
+static int pouch_smoke_one_argv_as(unsigned int uid, const char *name, size_t name_len,
+                                   const char *argv_data, unsigned int argv_data_len,
+                                   unsigned int argc,
+                                   const struct argv_marker *markers,
+                                   size_t markers_count,
+                                   unsigned long cap_mask,
+                                   unsigned long perm_flags) {
     long rd = -1, wr = -1;
     if (t_pipe(&rd, &wr) < 0) {
         t_putstr("joey: pouch-smoke-argv t_pipe FAILED\n");
@@ -1095,6 +1096,9 @@ static int pouch_smoke_one_argv(const char *name, size_t name_len,
         .perm_flags    = (unsigned int)perm_flags,
         .ext_flags     = 0,
         .cap_mask      = cap_mask,
+        .principal_id   = uid,
+        .primary_gid    = uid,
+        .identity_flags = uid ? T_SPAWN_IDENTITY_SET : 0u,
     };
     long pid = t_spawn_full_argv(&req);
     if (pid <= 0) {
@@ -1149,6 +1153,17 @@ static int pouch_smoke_one_argv(const char *name, size_t name_len,
         }
     }
     return 0;
+}
+
+static int pouch_smoke_one_argv(const char *name, size_t name_len,
+                                const char *argv_data, unsigned int argv_data_len,
+                                unsigned int argc,
+                                const struct argv_marker *markers,
+                                size_t markers_count,
+                                unsigned long cap_mask,
+                                unsigned long perm_flags) {
+    return pouch_smoke_one_argv_as(0u, name, name_len, argv_data, argv_data_len, argc,
+                                   markers, markers_count, cap_mask, perm_flags);
 }
 
 // do_pouch_hello_smoke — run the pouch POSIX C binaries and verify
@@ -1567,6 +1582,28 @@ static int do_fork_probe(void) {
         return -1;
     t_putstr("joey: fork-probe ok (LINEAGE L-3b: a forked child resumed its "
              "parent's frame on its own stack)\n");
+    return 0;
+}
+
+// do_mycelium_probe -- two programs over a hypha, one of them confined
+// (docs/BROWSER-IPC-DESIGN.md sections 4 to 6 and 10). The kernel tests have the calls;
+// only this has a program that was born without a root, and says what it could reach. It
+// runs as a user, because the limits it reports on do not bind the system identity, and
+// with one capability, so that a child without it can be told from one that has it.
+static int do_mycelium_probe(void) {
+    static const char mp_name[] = "mycelium-probe";
+    static const char mp_m0[]   = "mycelium-probe: PASS";
+    static const struct argv_marker mp_markers[] = {
+        { mp_m0, sizeof(mp_m0) - 1 },
+    };
+    if (pouch_smoke_one_argv_as(/*uid=*/1000u, mp_name, sizeof(mp_name) - 1,
+                                mp_name, sizeof(mp_name),
+                                /*argc=*/1u,
+                                mp_markers,
+                                sizeof(mp_markers) / sizeof(mp_markers[0]),
+                                T_CAP_CSPRNG_READ, /*perm_flags=*/0ul) != 0)
+        return -1;
+    t_putstr("joey: mycelium-probe ok (a confined child reached nothing it was not given)\n");
     return 0;
 }
 
@@ -7842,12 +7879,11 @@ static int joey_main(void) {
 
     // === /loom-smoke orchestration (Loom-6d-1) ===
     // First EL0 consumer of the native libthyla_rs::loom ring API: a NOP
-    // round-trip + register a buffer + a /bin/system.key handle + a byte-correct
-    // READ over the ring + an FSYNC-on-read-only rejection (the I-30 gate from
-    // userspace). Proves SYS_LOOM_SETUP/REGISTER/ENTER drive end-to-end from a
-    // native binary -- the ring memory model, the registered-handle/buffer pin,
-    // and the async 9P dispatch. On success "loom-smoke: PASS" + exit 0; any
-    // failed check prints a tagged FAIL + exits 1 (gates the boot).
+    // round-trip, a registered buffer, the refusal of a file that is not a 9P
+    // server's, an FSYNC on an empty slot, and a poll of an SQPOLL ring. Proves
+    // SYS_LOOM_SETUP/REGISTER/ENTER from a native binary; the async 9P dispatch
+    // is loom-stress's, after the pivot. On success "loom-smoke: PASS" + exit 0;
+    // any failed check prints a tagged FAIL + exits 1 (gates the boot).
     const char loom_smoke_name[] = "loom-smoke";
     long ls_pid = t_spawn(loom_smoke_name, sizeof(loom_smoke_name) - 1);
     if (ls_pid <= 0) {
@@ -8561,6 +8597,7 @@ static int joey_main(void) {
     // Proc. Gates the boot -- and it is the only coverage of the resume there
     // is (see do_fork_probe).
     if (do_fork_probe() != 0) return 1;
+    if (do_mycelium_probe() != 0) return 1;
 
     // === native coreutils suite (U-6e-pre-b) ===
     // First runtime exercise of the adopted coreutils, each spawned +
@@ -13889,6 +13926,23 @@ static int joey_main(void) {
             }
             t_putstr("joey: B-3h4 PROBE OK (file locks: the Proc and the open "
                      "file as owners, flock, F_SETLKW, the SQLite sequence)\n");
+        }
+
+        // B-4 stage 7: the prover of socketpair and memfd_create (0073). Spawn
+        // /bin/pouch-hello-pair -- it and the children it spawns, each of which
+        // knows one descriptor by its number, exchange a stream and messages
+        // over a hypha, then count together in a shared mapping under a
+        // process-shared mutex and semaphore. Boot-fatal.
+        {
+            const char pr_name[]   = "/bin/pouch-hello-pair";
+            const char pr_expect[] = POUCH_CENSUS_PAIR;
+            if (pouch_smoke_one(pr_name, sizeof(pr_name) - 1,
+                                pr_expect, sizeof(pr_expect) - 1) != 0) {
+                t_putstr("joey: B-4 PROBE pouch-hello-pair FAILED\n");
+                return 1;
+            }
+            t_putstr("joey: B-4 PROBE OK (socketpair: streams and packets between "
+                     "processes; memfd_create: shared memory, its mutex)\n");
         }
 
         // PTY-4: the job-control E2E. The driver (/bin/jc-probe) hosts a

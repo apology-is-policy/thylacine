@@ -44,6 +44,7 @@ struct poll_snap;   // <thylacine/poll.h>; a remote fd's snapshot slot (.poll_sn
 struct t_stat;      // <thylacine/syscall.h>; the SYS_FSTAT native metadata record
 struct t_timespec;  // <thylacine/syscall.h>; a SYS_WSTAT time
 struct t_file_lock; // <thylacine/syscall.h>; SYS_FILE_LOCK's TEST answer
+struct offer_box;   // <thylacine/mycelium.h>; what waits at the ends of a connection
 
 // Dev.lock_sync's `how`.
 #define DEV_LOCK_SYNC_RELEASE 1u
@@ -160,6 +161,18 @@ struct Dev {
     // privately (vote 114). A Dev that backs exec backs mappings too;
     // dev_register enforces it.
     bool         may_back_mapping;
+
+    // whole_messages -- not 0: a write to this Dev's files is one message and a read
+    // returns bytes of one message, so the call's length is part of its meaning. The
+    // value is the largest message in bytes: a longer read is staged as one of that size.
+    // The syscall layer may shorten a byte stream's call when no kernel buffer is
+    // to be had, because the caller loops; here that would send half a message, or
+    // answer a short read the caller takes for a message's end. Such a call fails
+    // with -T_E_NOMEM instead and moves nothing. A message has no offset, so
+    // dev_register refuses this beside `seekable`. The largest message must be under
+    // SYS_RW_MAX, the most one step of a call moves: a longer write reaches the Dev as
+    // a first step of that size, and it refuses that.
+    u32          whole_messages;
 
     // devno_per_walker -- this Dev's walk stamps a devno that depends on WHO is
     // walking rather than on the instance walked (devenv: the calling Proc's
@@ -343,6 +356,27 @@ struct Dev {
     //     would release it. A cheap read, may answer true after an unlock.
     //     NULL-permitted.
     int           (*fd_close)(struct Spoor *c, bool heard);
+    //   held_pages(c) -- the pages a Proc pays for, once, while a slot of its
+    //     handle table names c (I-32; BROWSER-IPC-DESIGN section 9). Fixed for
+    //     c's life, but that a file with none may be given some once, through
+    //     handle_held_give. Asked under the table lock, so it takes no lock and
+    //     never waits. A Dev that has it gives those pages back in fd_close, which it
+    //     must have too (dev_register): whatever else still refers to c by then
+    //     (a call in flight, a mount, a Loom registration) is counted nowhere.
+    //     NULL-permitted: nothing is counted.
+    u32           (*held_pages)(struct Spoor *c);
+    //   offer_kind(c, &size) -- which kind of file c is to a process that is offered
+    //     it (SYS_OFFER_HYPHA, ...), and its size; 0 while it is not ready to be. A
+    //     Dev without it is never offered (I-4), and one may have it only when its
+    //     last close waits for no other process and c reaches nothing but itself
+    //     (BROWSER-IPC-DESIGN 6.3). It must have held_pages, which is how the maker
+    //     of an offer pays for it. Takes no lock and never waits. NULL-permitted.
+    //   offers(c, &side) -- c is an end of a connection that offers can wait at: its
+    //     box, and which side of it c is. Its fd_close shuts that side
+    //     (offer_box_shut) and releases what waited there. It must have held_pages,
+    //     which is how a table knows its last handle to c. As offer_kind otherwise.
+    u32               (*offer_kind)(struct Spoor *c, u64 *size);
+    struct offer_box *(*offers)(struct Spoor *c, u32 *side);
     bool          (*lock_held)(struct Spoor *c);
 
     // I/O.
@@ -353,6 +387,14 @@ struct Dev {
     struct Block  *(*bread)(struct Spoor *c, long n, s64 off);
     long           (*write)(struct Spoor *c, const void *buf, long n, s64 off);
     long           (*bwrite)(struct Spoor *c, struct Block *bp, s64 off);
+    //   read_now / write_now -- read and write for a handle that does not wait:
+    //     -T_E_AGAIN where the others sleep. A Dev that has them keeps "do not wait"
+    //     (SYS_SET_NONBLOCK) for each HANDLE, because processes that share one of its
+    //     files need not trust each other: CNONBLOCK, which every other Dev reads, is
+    //     the open file's, and one holder could make another's call sleep. Both or
+    //     neither (dev_register). NULL-permitted.
+    long           (*read_now)(struct Spoor *c, void *buf, long n, s64 off);
+    long           (*write_now)(struct Spoor *c, const void *buf, long n, s64 off);
 
     // Durability + enumeration (FS-mutation foundation; IDENTITY-DESIGN.md
     // section 9.2). Both are NULL-permitted (like .poll / .stat_native -- NOT

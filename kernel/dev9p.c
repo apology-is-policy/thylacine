@@ -1438,8 +1438,8 @@ int dev9p_client_fid(struct Spoor *c, struct p9_client **out_client, u32 *out_fi
     // Loom submit-time pin (I-30): resolve a registered dev9p Spoor to the
     // (client, fid) the engine dispatches an async op against. priv_of gates on
     // dc == DEV9P_DC + the priv magic, so a non-dev9p Spoor (devsrv conn,
-    // devramfs, ...) is rejected -- Loom rejects such a registered handle at
-    // submit. The returned client is valid only while the caller holds a ref on
+    // devramfs, ...) is rejected, and Loom registers none (a lookup at submit is
+    // its backstop). The returned client is valid only while the caller holds a ref on
     // `c`: a live dev9p Spoor implies a live client (dev9p's lifecycle invariant
     // -- the Spoor's own ops dereference the same pointer), and Loom holds an
     // independent spoor_ref pin across the op's lifetime.

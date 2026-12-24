@@ -377,6 +377,9 @@ session, foreground group and binder principal. ACK with subject zero records
 APP ownership but supplies no CHECK authority. Identical ACK is idempotent.
 Tapestry must separately enforce graphical focus and one matching request.
 
+ACQUIRE, SET_FG and CONT are refused to a confined Proc in the syscall front, before the
+cores here are asked ([[dec-2026-12-22-b4-same-file-again]]).
+
 Every successful ACQUIRE/SET_FG, including redundant seating, advances the
 foreground epoch and clears acknowledgement. Changing a nominated subject's
 group/session or replacing its image also advances the epoch, so an older ACK

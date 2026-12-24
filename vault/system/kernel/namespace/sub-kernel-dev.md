@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## The handover slot (FT-3a3, 2026-12-15)
 
@@ -53,6 +53,20 @@ close runs it again. `lock_held(c)` is non-blocking and says whether a lock was
 granted through `c`. `close(c)` runs at the last reference, which can fall on any
 thread, and must not wait. `fd_close` and `lock_held` are NULL-permitted (B-3h
 audit round 3, 2026-11-02; ARCH 7.9.1).
+
+`held_pages(c)` is what a Proc pays for while a slot names `c` (I-32,
+[[sub-kernel-handle]]): fixed for `c`'s life, but that a file with none may be given some once
+(`handle_held_give`); asked under the table lock, so it takes no lock. NULL counts nothing. `dev_register` refuses it without `fd_close`, which must free
+those pages: whatever refers to `c` after its last descriptor is counted nowhere. The
+hypha and the waterhole have it.
+
+`offer_kind(c, &size)` is I-4's opt-in: a Dev that has it may be offered to another process
+([[sub-kernel-mycelium]]), and it says what kind of file a claimer gets and how large. 0 is a file
+that is not ready to be. `offers(c, &side)` says that `c` is an end at which offers can wait, and
+where. Both are asked under the table lock and take no lock. `dev_register` refuses either
+without `held_pages`: the first because the maker pays by it, the second because a table knows
+its last handle to a file only when it counts it. The two Devs that have `offer_kind` are the
+hypha and the waterhole, and `mycelium.opt_in` fails for a third.
 
 The first four are NULL-permitted together: a Dev without `lock` answers
 ENOLCK, as NFS without lockd does. `lock_ident` is NULL-permitted alone. A
@@ -135,13 +149,13 @@ bestiary, a `.wstat_native` slot on a Dev that does not set
 are structural gates rather than hygiene checks, and the first of them
 is the most interesting line in the file (Mechanism).
 
-**Sixteen of the 41 slots are mandatory; twenty-five are NULL-permitted.**
+**Sixteen of the 47 slots are mandatory; thirty-one are NULL-permitted.**
 The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
-the five lock slots, `wstat_bind`, `fd_close`, `lock_held`,
-`content_versioned`, `stored` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
+the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held_pages`,
+`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
 `fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL
@@ -327,6 +341,22 @@ for a directory, a `QTPOLL` file and every file of a server that streams (netd, 
 It is not `seekable` by another name: every dev9p file is that, a terminal among them.
 `/dev/zero`, `full`, `random` and `urandom` answer yes, in [[sub-kernel-devdev]] and as
 Devs of their own (`dev_all_stored`); `dev.mapping_is_opt_in` holds that nobody else does.
+
+`whole_messages` (2026-12-22) says that a write to this Dev's files is one message and a
+read returns bytes of one, so a call's length is part of its meaning. The syscall layer
+shortens a byte stream's call when it has no kernel buffer; on such a file it answers
+`-T_E_NOMEM` instead and moves nothing. Its value is the largest message in bytes, and a longer
+read is staged as one of that size. Opt-in, and only [[sub-kernel-hypha]] sets it
+(`hypha.whole_messages_is_opt_in`). `dev_register` refuses it beside `seekable`, which is
+what lets the positioned calls shorten without asking. The Dev's largest message must be
+under `SYS_RW_MAX`, the most one step of a call moves: a longer write arrives as a first
+step of that size and must be refused.
+
+`read_now` and `write_now` (2026-12-22) are `read` and `write` for a handle that does not wait:
+`-T_E_AGAIN` where the others sleep. A Dev that has them keeps "do not wait" for each handle
+([[sub-kernel-handle]], `nowait[]`) and never reads `CNONBLOCK`, because processes that share one
+of its files need not trust each other. The syscall layer chooses the pair (`rw_file_read_at`,
+`rw_file_write`). `dev_register` refuses one without the other. Only the hypha has them.
 
 `bestiary[]` is `BESTIARY_MAX + 1` (33) pointers with a NULL sentinel
 at `dev_count`. `g_dev_count` and `g_dev_init_done` are plain statics.

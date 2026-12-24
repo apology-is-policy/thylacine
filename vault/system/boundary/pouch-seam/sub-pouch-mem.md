@@ -20,7 +20,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/ARCHITECTURE.md", "docs/POUCH-DESIGN.md"]
 created: 2026-09-23
-updated: 2026-09-25
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -249,7 +249,9 @@ None open. [[seam-pouch-guard-pages]] closed at B-1b.
   old prot (Concurrency).
 - `PROT_GROWSDOWN` / `PROT_GROWSUP` / `PROT_BTI` / `PROT_MTE` are EINVAL
   (Linux serves the first two).
-- File-backed `mmap` stays ENOSYS by design.
+- A shared mapping of a file is `ENODEV`, the kernel's own answer, for every file but a
+  `memfd_create` one (0073, below). A map longer than such a file is `EINVAL`, where Linux
+  maps it and faults; its prot is fixed, and it is unmapped whole.
 - `MAP_SHARED | MAP_ANON` mints the same private reservation as `MAP_PRIVATE`:
   Pouch has no `fork` (0026, [[sub-pouch-process]]), so within one Pouch
   process the two are indistinguishable, and a `posix_spawn` child shares
@@ -312,13 +314,22 @@ charged at once. The bss tail is not a file map: it is `MAP_FIXED|MAP_ANON`
 over the RW copy, which is plain anonymous memory, so 0044's decommit +
 protect serves it unchanged. Answered before the kernel: a negative fd is
 EBADF (the kernel reads fd -1 under FIXED as the anonymous window, and a
-request without `MAP_ANON` must never become one); `MAP_SHARED`,
+request without `MAP_ANON` must never become one);
 `MAP_SHARED_VALIDATE`, a writable map without `MAP_FIXED`, a map without read
 and `MAP_FIXED_NOREPLACE` are ENOSYS -- the domain the Linux phenotype's two
 file arms admit, so the substrates agree on what is served. musl's
 `__map_file` is the second caller (0060, [[sub-pouch-fs]]): a `PROT_READ`,
 `MAP_PRIVATE` map with no `MAP_FIXED`, served as the kernel-chosen R span;
-the `MAP_SHARED` it asked for before was one of the ENOSYS answers above.
+the `MAP_SHARED` it asked for before was an ENOSYS answer then.
+
+**Shared memory is a file that is memory (0073).** `memfd_create` is `SYS_WATERHOLE`
+without a size ([[sub-kernel-waterhole]]), its one `ftruncate` gives the size, and
+`MAP_SHARED` of it is `SYS_BURROW_MAP_FILE` with `BURROW_MAP_SHARED`. Every page exists
+from the `ftruncate` on, so a touch cannot fail and no holder can shrink it under
+another: there is nothing to seal, and `MFD_ALLOW_SEALING` is `EINVAL`. A process-shared
+mutex or semaphore works in one with no change here, because the kernel's futex key is the
+memory and not the address ([[sub-kernel-torpor]]). `/bin/pouch-hello-pair` proves both
+between two processes ([[sub-pouch-net]] has the rest of that patch).
 
 **A census of the archive you have is not a census of the artifact you ship.**
 0046 found `__init_tls.c` as musl's one raw `mmap` caller by searching

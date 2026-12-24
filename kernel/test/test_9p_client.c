@@ -34,6 +34,7 @@
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>    // T_S_IFDIR (the 8.5.1 directory Rgetattr)
+#include <thylacine/territory.h>
 #include <thylacine/notes.h>      // flush(5) legs: a direct note
 #include <thylacine/thread.h>     // flush(5) legs: current_thread()->note_interruptible
 #include <thylacine/types.h>
@@ -1945,6 +1946,48 @@ static void cl_stage_sqe_flags(struct Loom *l, u32 slot, u8 opcode, u8 flags,
     sqa[slot] = slot;
 }
 
+// The failure of the last op taken is remembered for the next SQE while an older op of the
+// chain is still in flight, and is not forgotten when that one goes back after it.
+void test_9p_client_loom_link_outlives_its_entry(void) {
+    drive_client_open(fx_client(), &g_loopback);
+    struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
+    TEST_ASSERT(sp != NULL, "dev9p_attach_client");
+    struct Loom *l = loom_create(4, 8, false);
+    TEST_ASSERT(l != NULL, "loom_create(4,8)");
+    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+    TEST_ASSERT(loom_register_handles(l, &sp, &rt, 1) == 0, "register dev9p handle");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+
+    // A NOP opens the chain, an FSYNC goes in flight in it, and one of no handle fails at once.
+    cl_stage_sqe_flags(l, 0, LOOM_OP_NOP, LOOM_SQE_LINK, 0, 0x11E0u);
+    cl_stage_sqe_flags(l, 1, LOOM_OP_FSYNC, 0, 0, 0x11E1u);
+    cl_stage_sqe_flags(l, 2, LOOM_OP_FSYNC, LOOM_SQE_LINK, 1, 0x11E2u);
+    __atomic_store_n(&h->sq_tail, 3u, __ATOMIC_RELEASE);
+    int  took   = loom_enter(l, 3, 0, LOOM_ENTER_NONBLOCK);
+    u32  posted = l->cq_tail, flight = l->async_inflight, held = l->chain_len;
+    s32  failed = cqes[1].result;
+    bool read   = p9_client_reader_pump_ready(fx_client()) == (int)P9_PUMP_PROGRESS;
+    (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+    bool gone = loom_idle_for_test(l);
+    cl_stage_sqe_flags(l, 3, LOOM_OP_NOP, 0, 0, 0x11E3u);
+    cl_stage_sqe_flags(l, 0, LOOM_OP_NOP, 0, 0, 0x11E4u);
+    __atomic_store_n(&h->sq_tail, 5u, __ATOMIC_RELEASE);
+    int  more = loom_enter(l, 2, 0, LOOM_ENTER_NONBLOCK);
+    u32  tail = l->cq_tail;
+    s32  next = cqes[3].result, after = cqes[4].result;
+    loom_unref(l);
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+    TEST_ASSERT(took == 3 && posted == 2 && flight == 1 && held == 1,
+                "the failed op's entry goes back before the older one's");
+    TEST_EXPECT_EQ((u64)(s64)failed, (u64)(s64)(-(s32)T_E_BADF), "it failed");
+    TEST_ASSERT(read && gone, "then the older one ends, and the chain is empty");
+    TEST_ASSERT(more == 2 && tail == 5, "two more");
+    TEST_EXPECT_EQ((u64)(s64)next, (u64)(s64)(-(s32)T_E_CANCELED), "what is linked to the failed op is cancelled");
+    TEST_EXPECT_EQ((u64)(s64)after, (u64)0, "and nothing behind it");
+}
+
 // LINK cancel-cascade (LinkOrdered + EveryDoneOpPosted + NoOrphanCancel): a chain
 // [FSYNC(neither right, LINK)][NOP] -- the head fails inline (-EACCES), so the linked
 // NOP successor is CANCELLED with exactly ONE -ECANCELED CQE and is NEVER
@@ -2012,7 +2055,7 @@ void test_9p_client_loom_link_success_ordering(void) {
     TEST_EXPECT_EQ(cqes[1].user_data, 0x11110002u, "CQE1 = NOP (admitted only AFTER FSYNC done)");
     TEST_EXPECT_EQ((u64)(s64)cqes[1].result, (u64)0, "NOP succeeded");
     TEST_EXPECT_EQ((u64)l->async_inflight, (u64)0, "all done + reaped");
-    TEST_ASSERT(l->inflight_ops == NULL, "async container reclaimed");
+    TEST_ASSERT(loom_idle_for_test(l), "every op and held-op entry is free again");
 
     loom_unref(l);
     p9_client_destroy(fx_client());
@@ -2058,7 +2101,7 @@ void test_9p_client_loom_drain_barrier(void) {
     for (u32 i = 0; i < 3; i++)
         TEST_EXPECT_EQ((u64)(s64)cqes[i].result, (u64)0, "every op succeeded");
     TEST_EXPECT_EQ((u64)l->async_inflight, (u64)0, "all done + reaped");
-    TEST_ASSERT(l->inflight_ops == NULL, "async container reclaimed");
+    TEST_ASSERT(loom_idle_for_test(l), "every op and held-op entry is free again");
 
     loom_unref(l);
     p9_client_destroy(fx_client());
@@ -2098,7 +2141,7 @@ void test_9p_client_loom_independent_past_held(void) {
     for (u32 i = 0; i < 3; i++)
         TEST_EXPECT_EQ((u64)(s64)cqes[i].result, (u64)0, "every op succeeded");
     TEST_EXPECT_EQ((u64)l->async_inflight, (u64)0, "all done + reaped");
-    TEST_ASSERT(l->inflight_ops == NULL, "async container reclaimed");
+    TEST_ASSERT(loom_idle_for_test(l), "every op and held-op entry is free again");
 
     loom_unref(l);
     p9_client_destroy(fx_client());
@@ -2161,6 +2204,149 @@ void test_9p_client_loom_drain_waits_for_rearm_pending(void) {
     loom_unref(l);
     p9_client_destroy(fx_client());
     p9_loopback_destroy(&g_loopback);
+}
+
+// A multishot op between two shots has no CQ slot and is not done, so only its ring's own
+// number of ops bounds how many of them there are: a ring of two takes two streams, and the
+// next SQE stays where it is until one ends. ENTERs that do not wait never re-arm, and the
+// replies are read by another caller of the session, so nothing else would stop them.
+void test_9p_client_loom_streams_keep_their_ops(void) {
+    drive_client_open(fx_client(), &g_loopback);
+    struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
+    TEST_ASSERT(sp != NULL, "dev9p_attach_client");
+    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+    struct Loom *l = loom_create(2, 2, false);
+    TEST_ASSERT(l != NULL && loom_register_handles(l, &sp, &rt, 1) == 0, "a ring of two");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+
+    // Two streams of three shots, each between its first and its second.
+    u32 took = 0, read = 0;
+    for (u32 i = 0; i < 2; i++) {
+        cl_stage_multishot_fsync(l, i, 0, 3, 0x57A0u + i);
+        __atomic_store_n(&h->sq_tail, i + 1u, __ATOMIC_RELEASE);
+        took += (u32)loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+        read += p9_client_reader_pump_ready(fx_client()) == (int)P9_PUMP_PROGRESS;
+    }
+    // One completion is left unread throughout: the room is for one op, which is also all
+    // that this transport carries at a time.
+    __atomic_store_n(&h->cq_head, l->cq_tail - 1u, __ATOMIC_RELEASE);
+    u32 waiting = l->rearm_pending, flight = l->async_inflight;
+    cl_stage_sqe_flags(l, 0, LOOM_OP_NOP, 0, 0, 0x57AFu);
+    __atomic_store_n(&h->sq_tail, 3u, __ATOMIC_RELEASE);
+    u32 third = (u32)loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+    u32 head  = l->sq_head, tail = l->cq_tail;
+
+    // The streams run to their ends, and then the SQE is taken.
+    u32 ends = 0, shots = 0;
+    for (u32 i = 0; i < 4; i++) {
+        (void)loom_enter(l, 0, 2, 0);
+        const struct loom_cqe *c = &cqes[(l->cq_tail - 1u) & 1u];
+        if (c->flags & LOOM_CQE_MORE) shots++;
+        else if (c->result == 0)      ends++;
+        __atomic_store_n(&h->cq_head, l->cq_tail - 1u, __ATOMIC_RELEASE);
+    }
+    u32 late = (u32)loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+    u64 last = cqes[(l->cq_tail - 1u) & 1u].user_data;
+    u32 lost = h->overflow, total = l->cq_tail;
+    bool idle = loom_idle_for_test(l);
+    loom_unref(l);
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+
+    TEST_ASSERT(took == 2 && read == 2 && waiting == 2 && flight == 0, "two streams between shots");
+    TEST_ASSERT(third == 0 && head == 2 && tail == 2, "every op is out: the SQE stays in the ring");
+    TEST_ASSERT(shots == 2 && ends == 2, "both streams end");
+    TEST_ASSERT(late == 1 && last == 0x57AFu && total == 7 && lost == 0, "then the SQE runs, and nothing is lost");
+    TEST_ASSERT(idle, "every op is free again");
+}
+
+// A sibling's ENTER, in the moment between this driver's look at the free ops and its own reap.
+static u32 g_loom_sibling_reaps;
+static void loom_sibling_reap(struct Loom *l) {
+    loom_no_op_hook_for_test(NULL);
+    g_loom_sibling_reaps++;
+    loom_reap_for_test(l);          // the end of its ENTER, and nothing else of it
+}
+
+static const char *loom_reap_for_its_own(struct Spoor *sp, bool sibling) {
+    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+    void (*hook)(struct Loom *) = sibling ? loom_sibling_reap : NULL;
+    const char *error = NULL;
+    #define RO(cond, msg) do { if (!error && !(cond)) error = msg; } while (0)
+    g_loom_sibling_reaps = 0;
+
+    // A ring of one, whose reply another caller reads. A new SQE takes the op of what is done.
+    struct Loom *l = loom_create(1, 1, false);
+    if (!l) return "a ring of one";
+    spoor_ref(sp);                          // the table adopts it
+    if (loom_register_handles(l, &sp, &rt, 1) != 0) { spoor_clunk(sp); loom_unref(l); return "register in the first"; }
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    cl_stage_sqe_flags(l, 0, LOOM_OP_FSYNC, 0, 0, 0x4E1Bu);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    RO(loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK) == 1, "an FSYNC");
+    RO(p9_client_reader_pump_ready(fx_client()) == (int)P9_PUMP_PROGRESS, "whose reply is read elsewhere");
+    __atomic_store_n(&h->cq_head, 1u, __ATOMIC_RELEASE);
+    cl_stage_sqe_flags(l, 0, LOOM_OP_NOP, 0, 0, 0x4E1Cu);
+    __atomic_store_n(&h->sq_tail, 2u, __ATOMIC_RELEASE);
+    RO(l->op_free == NULL, "no op is free");
+    loom_no_op_hook_for_test(hook);
+    int two = loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+    loom_no_op_hook_for_test(NULL);
+    RO(two == 1 && l->cq_tail == 2, "a new SQE runs on the op of what is done");
+    RO(loom_idle_for_test(l), "every op of the first ring is free again");
+    loom_unref(l);
+
+    l = loom_create(2, 2, false);
+    if (!l) return "a ring of two";
+    spoor_ref(sp);
+    if (loom_register_handles(l, &sp, &rt, 1) != 0) { spoor_clunk(sp); loom_unref(l); return "register in the second"; }
+    h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+    // A stream between shots keeps one op.
+    cl_stage_multishot_fsync(l, 0, 0, 2, 0x4E1Du);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    RO(loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK) == 1, "a stream");
+    RO(p9_client_reader_pump_ready(fx_client()) == (int)P9_PUMP_PROGRESS, "after its first shot");
+    // An FSYNC takes the other, and its linked successor is held; the reply is read elsewhere.
+    cl_stage_sqe_flags(l, 1, LOOM_OP_FSYNC, LOOM_SQE_LINK, 0, 0x4E1Eu);
+    cl_stage_sqe_flags(l, 0, LOOM_OP_NOP, 0, 0, 0x4E1Fu);
+    __atomic_store_n(&h->sq_tail, 3u, __ATOMIC_RELEASE);
+    RO(loom_enter(l, 2, 0, LOOM_ENTER_NONBLOCK) == 2 && l->chain != NULL, "an FSYNC with a held successor");
+    RO(p9_client_reader_pump_ready(fx_client()) == (int)P9_PUMP_PROGRESS, "and its reply");
+    RO(l->op_free == NULL, "no op of the second ring is free");
+    __atomic_store_n(&h->cq_head, 1u, __ATOMIC_RELEASE);
+    loom_no_op_hook_for_test(hook);
+    (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+    loom_no_op_hook_for_test(NULL);
+    u32 tail = l->cq_tail;
+    const struct loom_cqe *c = &cqes[(tail - 1u) & 1u];
+    RO(tail == 3 && c->user_data == 0x4E1Fu && c->result == 0, "the held op runs on the op of what is done");
+    // The stream ends too.
+    __atomic_store_n(&h->cq_head, tail - 1u, __ATOMIC_RELEASE);
+    (void)loom_enter(l, 0, 2, 0);
+    RO(loom_idle_for_test(l), "every op of the second ring is free again");
+    loom_unref(l);
+    RO(g_loom_sibling_reaps == (sibling ? 2u : 0u), "the sibling had both its turns");
+    #undef RO
+    return error;
+}
+
+// With no op free, a new SQE and a held op whose turn has come each take the op of one that is
+// done but not reaped, in the same ENTER; and so they do when a sibling reaps it first, between
+// the look at the free ops and the reap. Then nothing is terminal and the op is free: left where
+// it was, the SQE would have waited for a completion that owes it nothing.
+void test_9p_client_loom_held_op_reaps_for_its_own(void) {
+    drive_client_open(fx_client(), &g_loopback);
+    struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
+    TEST_ASSERT(sp != NULL, "dev9p_attach_client");
+    const char *alone = loom_reap_for_its_own(sp, false);
+    const char *beside = alone ? NULL : loom_reap_for_its_own(sp, true);
+    spoor_clunk(sp);
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+    TEST_ASSERT(alone == NULL, alone);
+    TEST_ASSERT(beside == NULL, beside);
 }
 
 // =============================================================================
@@ -2270,6 +2456,77 @@ void test_9p_client_loom_read_e2e(void) {
     loom_unref(l);                  // releases the table pin -> the buffer frees
     p9_client_destroy(fx_client());
     p9_loopback_destroy(&g_loopback);
+}
+
+// An op's pin can be the last hold on its buffer, and then its drop settles what the ring's
+// owner paid for the pages: with the space that paid, or with nobody. `exec` gives the owner
+// another space while the op is out, as an exec does beside an SQPOLL ring's kthread; the new
+// one bought nothing. Leaves the counts of both in left[].
+static const char *loom_op_pin_settle(struct Spoor *sp, struct Proc *p, bool exec, u32 left[2]) {
+    enum { LEN = 2 * PAGE_SIZE, PAGES = 2, OTHER = 5 };
+    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+    struct Loom *l = loom_create(1, 1, false);
+    if (!l) return "a ring";
+    spoor_ref(sp);
+    if (loom_register_handles(l, &sp, &rt, 1) != 0) { spoor_clunk(sp); loom_unref(l); return "register"; }
+    l->owner     = p;
+    l->owner_pid = p->pid;
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct Burrow *b; u8 *kva;
+    loom_install_test_buf(l, 0, LEN, &b, &kva);
+    struct AddrSpace *paid = p->as, *next = NULL;
+    const char *error = NULL;
+    #define PO(cond, msg) do { if (!error && !(cond)) error = msg; } while (0)
+    PO(proc_page_charge(p, PAGES), "the owner pays");
+    burrow_charge_record(b, p, PAGES);
+    cl_stage_rw(l, 0, LOOM_OP_READ, 0, 0, 5, 0, 0, 0x5E77u);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    PO(loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK) == 1 && l->async_inflight == 1, "a READ is out");
+    // The table and the mapping let go: the pin is the last.
+    PO(loom_register_buffers(l, p, NULL, 0) == 0, "the table is cleared");
+    PO(burrow_handle_count(b) == 2, "the op and this test hold the buffer");
+    burrow_unref(b);
+    PO(p9_client_reader_pump_ready(fx_client()) == (int)P9_PUMP_PROGRESS, "its reply is read elsewhere");
+    if (exec) {
+        next = addrspace_alloc(proc_default_page_budget());
+        PO(next != NULL, "another space");
+        if (next) { p->as = next; PO(proc_page_charge(p, OTHER), "with pages of its own"); }
+    }
+    (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+    PO(loom_idle_for_test(l), "the op is reaped");
+    left[0] = paid->page_count;
+    left[1] = next ? next->page_count : 0;
+    if (next) {
+        proc_page_uncharge(p, next->page_count);
+        p->as = paid;
+        addrspace_unref(next);
+        addrspace_uncharge_pages(paid, PAGES);      // what an exec leaves with the old space
+    }
+    l->owner = NULL;
+    loom_unref(l);
+    #undef PO
+    return error;
+}
+
+void test_9p_client_loom_op_pin_settles(void) {
+    drive_client_open(fx_client(), &g_loopback);
+    struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
+    TEST_ASSERT(sp != NULL, "dev9p_attach_client");
+    struct Proc *p = proc_alloc();
+    u32 base = p ? p->as->page_count : 0, stay[2] = { 0, 0 }, gone[2] = { 0, 0 };
+    const char *one = p ? loom_op_pin_settle(sp, p, false, stay) : "proc_alloc";
+    const char *two = one ? NULL : loom_op_pin_settle(sp, p, true, gone);
+    u32 end = p ? p->as->page_count : 0;
+    if (p) test_proc_free_drained(p);
+    spoor_clunk(sp);
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+    TEST_ASSERT(one == NULL, one);
+    TEST_ASSERT(two == NULL, two);
+    TEST_EXPECT_EQ((u64)stay[0], (u64)base, "the reap gives the owner its pages back");
+    TEST_EXPECT_EQ((u64)gone[1], (u64)5, "a space that did not pay gets nothing");
+    TEST_EXPECT_EQ((u64)gone[0], (u64)base + 2u, "and the one that did is not the owner's any more");
+    TEST_EXPECT_EQ((u64)end, (u64)base, "nothing is left behind");
 }
 
 // WRITE end-to-end: the SQE dispatches a Twrite whose data is read FROM the
@@ -3191,6 +3448,12 @@ static void loom_install_test_handle(struct Loom *l, u32 idx, struct Spoor *sp,
     spin_unlock(&l->lock);
 }
 
+static void loom_set_test_rights(struct Loom *l, u32 idx, rights_t rights) {
+    spin_lock(&l->lock);
+    l->reg[idx].rights = rights;
+    spin_unlock(&l->lock);
+}
+
 // Stage a mutation SQE: the full field set incl. the reserved-tail scalars +
 // name sub-lengths (_resv1[1]/_resv1[2]) + the second-handle index (_resv1[3]).
 static void cl_stage_mut(struct Loom *l, u32 slot, u8 opcode, u32 handle_idx,
@@ -3851,6 +4114,21 @@ void test_9p_client_loom_dirmut_dac(void) {
     g_loom_ga_fail = true;
     DM_UNLINKAT(l, -(s32)T_E_IO, "parent stat refused -> -EIO, nothing on the wire");
     g_loom_ga_fail = false;
+
+    // (9) A file held for reading gets a second name from a plain Proc, and none from a
+    // confined one, which would open it for writing by that name.
+    loom_set_test_rights(l, 1, RIGHT_READ);
+    DM_LINK(l, 0, "LINK of a file held for reading -> reaches the wire");
+    who->territory = territory_alloc();
+    TEST_ASSERT(who->territory != NULL, "territory_alloc");
+    proc_confine(who);
+    DM_LINK(l, -(s32)T_E_ACCES, "the same from a confined Proc -> -EACCES");
+    DM_MKDIR(l, 0, "whose other ops go on");
+    loom_set_test_rights(l, 1, RIGHT_READ | RIGHT_WRITE);
+    DM_LINK(l, 0, "and with the write right it links");
+    sub->flag |= CWALKONLY;
+    DM_LINK(l, -(s32)T_E_ACCES, "but not by the write right of an O_PATH handle");
+    sub->flag &= ~CWALKONLY;
 
     TEST_EXPECT_EQ((u64)l->async_inflight, (u64)0, "every op reaped");
     burrow_unref(b);
@@ -8790,6 +9068,7 @@ void test_9p_client_async_share_leaves_sync_tags(void) {
 // the wire -- and so are the same ops with the FIRST handle on another Dev
 // (F8). The controls are the same ops with both handles on one session, and the
 // other Dev's directory paired with itself (one device, not dev9p: EINVAL).
+// SYS_LOOM_REGISTER takes no other Dev's file: those legs hold the backstop at submit.
 void test_9p_client_loom_two_sessions_exdev(void) {
     loom_ga_reset();
     loom_ga_dir(0755u, 0x1234u, 0x5678u);

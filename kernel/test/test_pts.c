@@ -57,6 +57,7 @@
 #include <thylacine/handle.h>
 #include <thylacine/notes.h>
 #include <thylacine/proc.h>
+#include <thylacine/territory.h>
 #include <thylacine/pts.h>
 #include <thylacine/spoor.h>
 #include <thylacine/srvconn.h>
@@ -402,6 +403,25 @@ void test_pts_syscall_gates(void) {
         -T_E_INVAL, "TTY_GET_FG on a bad fd rejects");
     TEST_EXPECT_EQ(sys_tty_signal_for_proc(srv, 0, TTY_SIG_INT), -T_E_INVAL,
         "TTY_SIGNAL on pts_id 0 rejects");
+
+    // Confined, with everything else as it was: the three that control a terminal are
+    // refused before the fd is looked at. Who has the terminal may still be read.
+    const u64 pgid = (u64)srv->pgid;
+    TEST_EXPECT_EQ(sys_tty_fd_op_for_proc(srv, (u64)fd_srv, SYS_TTY_SET_FG, pgid),
+        -T_E_INVAL, "control: TTY_SET_FG looks at the fd");
+    TEST_EXPECT_EQ(sys_tty_fd_op_for_proc(srv, (u64)fd_srv, SYS_TTY_CONT, pgid),
+        -T_E_INVAL, "control: TTY_CONT looks at the fd");
+    if (!srv->territory) srv->territory = territory_alloc();
+    TEST_ASSERT(srv->territory != NULL, "territory_alloc");
+    proc_confine(srv);
+    TEST_EXPECT_EQ(sys_tty_fd_op_for_proc(srv, (u64)fd_srv, SYS_TTY_ACQUIRE, 0),
+        -T_E_ACCES, "a confined Proc takes no terminal");
+    TEST_EXPECT_EQ(sys_tty_fd_op_for_proc(srv, (u64)fd_srv, SYS_TTY_SET_FG, pgid),
+        -T_E_ACCES, "nor its foreground");
+    TEST_EXPECT_EQ(sys_tty_fd_op_for_proc(srv, (u64)fd_srv, SYS_TTY_CONT, pgid),
+        -T_E_ACCES, "and resumes no job");
+    TEST_EXPECT_EQ(sys_tty_fd_op_for_proc(srv, (u64)fd_srv, SYS_TTY_GET_FG, 0),
+        -T_E_INVAL, "TTY_GET_FG is not refused for that");
 
     // handle_close runs devsrv_close on both endpoints (teardown is
     // idempotent); each drops the ref fabricated for its Spoor.

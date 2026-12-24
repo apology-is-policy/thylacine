@@ -1530,7 +1530,8 @@ resize-as-re-place, a bounded table) natively, without the escape-sequence hacks
 pattern).** **I-47** (ARCH §28; reserved 2026-09-09, ENFORCED 2026-09-29). Two
 amendments to the original prose,
 both from the ratifying dialogue:
-- **Decode runs in the short-lived `view`/`gallery` Proc, not in the compositor** —
+- **Decode runs in a short-lived Proc, not in the compositor** (`view`/`gallery` at
+  first; `view-decode` since 2026-12-22, below) —
   native Rust either way (the format-fuzz intent holds), but a per-invocation
   throwaway is a strictly smaller failure domain than the whole-session `halcyond`
   for parsing an untrusted image bytestream.
@@ -1547,21 +1548,22 @@ both from the ratifying dialogue:
   lives on the (B) side, where the app MAPS a compositor-shared buffer exactly like
   DOSBox (map is uncapped).
 
-**Amended 2026-12-22 (operator vote, `dec-2026-12-22-b4-hypha-waterhole`; lands with
-B-4, not yet built).** The decode moves one process further from the user's files.
-`view` opens the picture and starts **`view-decode`**, which is born with no root and no
-capabilities and holds only the open picture and one hypha. It returns the raster in a
+**Amended 2026-12-22 (operator vote, `dec-2026-12-22-b4-hypha-waterhole`).** The decode
+is one process further from the user's files. `view` reads the picture and starts
+**`view-decode`**, which is born with no root, no capabilities and an empty environment and
+holds only a copy of the picture and one end of a hypha. It returns the raster in a
 waterhole. `view` states the largest size it accepts before it claims, then places the
-raster as below; it no longer interprets a byte of the picture. The commands, what they
-print and halcyond's side do not change. Today `view` still decodes in its own process,
-with the user's whole namespace. Design: `docs/BROWSER-IPC-DESIGN.md` 10.1.
+raster as below; of the picture it interprets only the first eight bytes, to tell it from
+a text. The commands, what they print and halcyond's side do not change. `gallery` decodes
+through the same `view-decode`, with a larger pixel limit (vote 16, the same day). Design:
+`docs/BROWSER-IPC-DESIGN.md` 10.1.
 
 **14.7.1 Data flow.**
 
 ```
-view test.png   (short-lived, NATIVE — libthyla-rs + the zune no_std codecs)
+view test.png   (short-lived, NATIVE — libthyla-rs)
   → open + read the file  (in the user's own namespace, with the user's rights)
-  → zune-png / zune-jpeg decode          [hostile bytes die in THIS throwaway proc]
+  → view-decode: zune-png / zune-jpeg    [hostile bytes die in a proc that holds nothing]
   → place-request to halcyond's per-pane control endpoint:
        { format (declared), native w/h, then the RGBA bytes -- a bounded write }
 halcyond → validates format + dims + size; COPIES the RGBA into a cartoon Blob (view may now exit)
@@ -1646,7 +1648,7 @@ modes for programs, its exit status, and the fit to the pane's current limit: th
 
 **14.7.5 `gallery` (native program — the fullscreen path B).** `gallery <img>`
 opens a **Tapestry pane surface** (the native `libtapestry` client — the same
-mechanism DOSBox/Quake use via `thyla_tap`), decodes with the shared zune helper,
+mechanism DOSBox/Quake use via `thyla_tap`), has it decoded by `view-decode` (14.7),
 and renders the image **letterboxed into the whole pane** (real dimensions if they
 fit, else scaled): tapestryd shares the framebuffer OUT and `gallery` MAPS it
 (uncapped `SYS_WEFT_MAP`), draws into it, then presents — zero-copy, `gallery`
@@ -1665,7 +1667,8 @@ pane as an ordinary child (`main.rs:802-820`). **Zero mechanism change** — the
 verbs only automate *invoking* the two programs.
 
 **14.7.7 Safety + the DoS floor (the A path).** Decode is isolated in the
-sacrificial `view`/`gallery` (hostile bytes never touch the compositor). For (A),
+sacrificial `view-decode`, for `view` and `gallery` alike (hostile bytes never touch the
+compositor, nor a process that can reach the user's files). For (A),
 `halcyond` validates the **declared format + native dims + bounds the RGBA size**
 before it copies, and **copies before the placement goes live** (no torn/partial
 placement — a placement shows a fully-decoded raster or nothing). A **per-pane

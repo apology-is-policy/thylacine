@@ -24,6 +24,7 @@ code:
   - usr/lib/libthyla-rs/src/jit.rs
   - usr/lib/libthyla-rs/src/loom.rs
   - usr/lib/libthyla-rs/src/loom/ring_abi.rs
+  - usr/lib/libthyla-rs/src/mycelium.rs
   - usr/lib/libthyla-rs/src/net.rs
   - usr/lib/libthyla-rs/src/notes.rs
   - usr/lib/libthyla-rs/src/poll.rs
@@ -585,6 +586,26 @@ None crossing a boundary; every ABI record belongs to
 - `Command::account(handle)` -- the memory account the child is born under, a handle from
   `t_account_child`, sent as the `T_SPAWN_EXT_ACCOUNT` tail. `spawn` packs every tail with one
   `SpawnRecord`, in bit order. Without the call, the child is on the caller's account.
+- `Command::root(dir)` and `Command::no_root()` -- the child's root, an open directory of the
+  caller's or none, sent as the `T_SPAWN_EXT_ROOT` tail. Not with `current_dir`. Without a root
+  the child finds nothing by path, turns no file into code, starts no child and no session with
+  a file server, cannot use `SYS_PUTS` or control a terminal, and is killed when its parent ends.
+  Its standard files are the parent's where nothing else is said (`Stdio::Inherit`).
+- `Command::page_budget(pages)` and `Command::thread_budget(n)` -- the record's `page_budget`
+  and the `T_SPAWN_EXT_THREADS` tail; 0 is the caller's own. A page budget over the caller's
+  comes back as the kernel's -1, `Error::Io`.
+- `mycelium::{channel, Channel, Memory, Accept, Claimed}` (vote 8's library names for a hypha
+  and a waterhole) -- owned ends and memory files over
+  SYS_HYPHA, SYS_WATERHOLE, SYS_OFFER and SYS_CLAIM ([[sub-kernel-mycelium]]). `send` is a
+  whole message and refuses an empty one, which would read as the end; `receive` answers 0
+  at the end and refuses an empty buffer for the same reason. `send_with` and `receive_with`
+  do offer, message and claim: the offer's number is 8 bytes, little-endian, in front of the
+  message, and a side that fails drops the offer, since nobody else knows its number. Whether an
+  end's calls wait (`t_set_nonblock`) is the handle's own, so a `Channel` that came from a claim
+  or a spawn waits, whatever its sender had set. `claim` allocates its result before the call, so that a claim that succeeded
+  cannot lose its handles, and builds each file from the kind the kernel wrote back.
+  `share` is `t_dup` with fewer rights. `Memory` reads and writes at an offset; it has no
+  mapping, because a slice over memory that another process can write is not a `&[u8]`.
   `t_account_child` and `t_account_set_limits` are the two control calls, and `t_account_query_of`
   reads an account through its handle ([[abi-memory-account]]).
 

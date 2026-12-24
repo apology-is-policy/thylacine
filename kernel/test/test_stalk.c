@@ -4205,6 +4205,14 @@ void test_stalk_symlink_follow(void) {
     TEST_EXPECT_EQ((u64)q->qid.path, (u64)2, "/a/b re-anchored at OUR root -> qid 2");
     TEST_EXPECT_EQ((u64)g_fix_readlink_calls, (u64)1, "one readlink");
     spoor_clunk(q);
+    // A Proc without a root has nothing to re-anchor at: the target is not there.
+    struct Territory *rooted = p2.territory;
+    p2.territory = territory_alloc();
+    int no_root = 0;
+    struct Spoor *lost = p2.territory ? stalk_err(&p2, root2, "lnabs", 5, STALK_OPEN, 0, &no_root) : NULL;
+    if (p2.territory) territory_unref(p2.territory);
+    p2.territory = rooted;
+    TEST_ASSERT(lost == NULL && no_root == T_E_NOENT, "without a root an absolute target is ENOENT");
 
     // A '..'-BEARING target (a/deep/lnup -> ../b): the other restart arm. The
     // pop must land 1:1, which is why this target cannot take the in-place

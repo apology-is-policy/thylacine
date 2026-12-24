@@ -350,7 +350,10 @@ enum {
 #define LOOM_HANDLE_RAW     0xFFFFFFFFu
 
 // Ring runtime flags (loom_ring_hdr.flags). SQ_NEED_WAKEUP: the SQPOLL thread
-// idled; userspace must SYS_LOOM_ENTER to wake it (Loom-4).
+// idled; userspace must SYS_LOOM_ENTER to wake it (Loom-4). A program that goes by
+// the flag loads it after its sq_tail (or cq_head) store is visible: both sequentially
+// consistent, or a full fence between them. A release store and an acquire load are not
+// enough: from ARMv8.3 a compiler may let the load (LDAPR) pass the store.
 #define LOOM_RING_SQ_NEED_WAKEUP  (1u << 0)
 
 // =============================================================================
@@ -372,7 +375,7 @@ enum {
 
 // SYS_LOOM_REGISTER ops.
 enum {
-    LOOM_REGISTER_HANDLES = 0,   // install KObj_Spoor handles into the fixed table
+    LOOM_REGISTER_HANDLES = 0,   // install 9P files into the fixed table
     LOOM_REGISTER_BUFFERS = 1,   // pin Burrow regions for zero-copy payload (Loom-6)
 };
 
@@ -487,12 +490,12 @@ struct Loom {
     // Bumped under `lock` (loom_drive_moved_locked) by every CQE post on a
     // public ring (a private ring has no drive_gen waiter), every
     // completion's state update (a re-arm flagged, a chain result, an op
-    // terminal) and every op that goes in flight (a submit's link, a re-arm
-    // claimed). A waiter that read it before driving the ring and finds it
-    // moved when it would sleep re-drives instead: a completion read by another
-    // thread posts its CQE before it records the re-arm or the chain result,
-    // and a sibling's submit can put an op on a client the waiter has not
-    // hooked (LOOM.md 8.6). Read lock-free (acquire) at a waiter's loop top.
+    // terminal), every op that goes in flight (a submit's link, a re-arm
+    // claimed), and everything that comes back and an admission check counts (a
+    // reservation, an op, a held-op entry). A waiter that read it before driving
+    // the ring and finds it moved when it would sleep re-drives instead: a
+    // sibling's submit can put an op on a client the waiter has not hooked, and
+    // what this one was refused for may be there now (LOOM.md 8.6). Read lock-free (acquire) at a waiter's loop top.
     u32 drive_gen;
     // Loom-3. Kernel-PRIVATE authoritative submission-queue head (under `lock`):
     // the SQ-index ring slot the kernel consumes next. The shared
@@ -508,6 +511,12 @@ struct Loom {
     // any still in flight (the #898 abandon-before-free).
     struct loom_async_op *inflight_ops;
     u32                   async_inflight;
+    // The ops themselves: cq_entries of them in single pages, made with the ring and
+    // charged with it (loom_op_pages). With none free nothing is dispatched and the
+    // drain leaves the SQE where it is. `op_free` under `lock`; `op_pages` immutable,
+    // NULL for a private ring.
+    struct loom_op_page  *op_pages;
+    struct loom_async_op *op_free;
     // Exact concurrent admission (the Loom-5 audit F2 residual, closed with
     // LOOM.md 8.5.1): SQEs a driver has CONSUMED (or a chain entry it has
     // CLAIMED) whose CQE slot is reserved but not yet counted by cq_ready (posted)
@@ -533,14 +542,21 @@ struct Loom {
     // once its ordering gates open (a linked successor after its predecessor is
     // done ok; a drain barrier after all prior are done), cancelling the rest of
     // a chain when a link member fails (each cancelled op posts exactly one
-    // -ECANCELED CQE -- EveryDoneOpPosted). The chain is bounded (chain_len capped
-    // at cq_entries) so a drain-blocked burst can't grow it unbounded. All three
-    // fields are mutated under `lock`. chain_tail gives O(1) append; chain_len
-    // is the back-pressure bound. Invariants LinkOrdered / DrainOrdered /
+    // -ECANCELED CQE -- EveryDoneOpPosted). The entries are the ring's own, cq_entries
+    // of them, made with it and charged with it (loom_chain_pages), so a held burst
+    // takes no memory: with none free the drain leaves the SQE where it is. All of it
+    // is mutated under `lock`. chain_tail gives O(1) append. Invariants LinkOrdered / DrainOrdered /
     // EveryDoneOpPosted / NoOrphanCancel.
     struct loom_chain_op *chain;
     struct loom_chain_op *chain_tail;
     u32                   chain_len;
+    // A LINK binds the next SQE of the ring, whenever that is taken. When the entry of the
+    // last one taken goes back first, this is what its successor has to know: it failed.
+    bool                  link_failed;
+    // The program's cq_head as the last ENTER found it: room no kernel event made.
+    u32                   cq_head_seen;
+    struct loom_chain_op *chain_pool;   // the block; NULL for a private ring
+    struct loom_chain_op *chain_free;
     // Loom-4 (LOOM.md 8.6): the CQ wait-list. A thread in SYS_LOOM_ENTER with
     // min_complete >= 1 that finds a sibling thread already holding the elected-
     // reader role installs a poll_waiter here and sleeps; loom_post_cqe wakes the
@@ -615,6 +631,15 @@ _Static_assert(__builtin_offsetof(struct Loom, magic) == 0,
 // Returns NULL on bad args / OOM. `exempt` is the creator's I-32 exemption:
 // the ring is a user allocation, refused past the user pool unless exempt.
 struct Loom *loom_create(u32 sq_entries, u32 cq_entries, bool exempt);
+// The pages of the ring's held-op entries, which its creator is charged beside the ring's.
+u32 loom_chain_pages(const struct Loom *l);
+// The same of its ops.
+u32 loom_op_pages(const struct Loom *l);
+#ifdef KERNEL_TESTS
+bool loom_idle_for_test(struct Loom *l);
+void loom_no_op_hook_for_test(void (*hook)(struct Loom *));
+void loom_reap_for_test(struct Loom *l);
+#endif
 #ifdef KERNEL_TESTS
 // Internal layout constructor for the private service owner. Geometry only:
 // no identity, charge, mapping, authority or public setup-feature activation.
@@ -857,7 +882,8 @@ extern u32 g_loom_fanin_test_cap;
 
 // Test knob: while nonzero, a fan-in ENTER that has hooked its clients stops
 // before it hooks the CQ, raising g_loom_fanin_test_stalled, so a test can put
-// a sibling's submit in that window. 0 in production.
+// a sibling's submit in that window; on an SQPOLL ring an ENTER stops between its
+// kick and its look. 0 in production.
 extern volatile u32 g_loom_fanin_test_stall;
 extern volatile u32 g_loom_fanin_test_stalled;
 
@@ -908,7 +934,7 @@ int sys_loom_register_buffers_for_proc(struct Proc *p, hidx_t loom_fd,
                                        const struct loom_buf_reg *bufs, u32 n);
 #endif // KERNEL_TESTS
 
-// Loom-3 batch-enter core. Consume up to `to_submit` SQEs from the SQ index ring
+// Loom-3 batch-enter core. Consume up to `to_submit` slots of the SQ index ring
 // (in SQ-index order), copy each to kernel memory (ring TOCTOU), and dispatch:
 //   - LOOM_OP_NOP completes inline (CQE result 0);
 //   - LOOM_OP_FSYNC resolves handle_idx -> the registered Spoor, snapshots+pins
@@ -922,8 +948,10 @@ int sys_loom_register_buffers_for_proc(struct Proc *p, hidx_t loom_fd,
 // of them and on the ring's CQ wait-list (LOOM.md 8.6; death-interruptible,
 // #811); on an SQPOLL ring it sleeps on the CQ wait-list while the kthread
 // reads. Waits until at least min_complete CQEs are available OR no async op
-// remains in flight. Finally reap completed-op containers. Returns the number
-// of SQEs consumed (>= 0), or -1 on bad args
+// remains in flight; more than the CQ holds means as many as it holds. While it waits it also takes what is left of `to_submit` as
+// room comes (slots, a dropped one too: never more than the caller offered), until
+// there is what it waits for. Finally reap completed-op containers. Returns the
+// number of SQEs accepted (>= 0), or -1 on bad args
 // (NULL/corrupt l, invalid flags). The caller (SYS_LOOM_ENTER handler) holds a
 // loom ref across this call, so loom_free cannot run concurrently.
 int loom_enter(struct Loom *l, u32 to_submit, u32 min_complete, u32 flags);

@@ -184,6 +184,8 @@ TLC verdicts at `Procs = {p1, p2}, Paths = {a, b, c}, Spoors = {s1, s2}`:
 | `Mount(p, s, path)` | `kernel/territory.c::mount` (P5-attach-mount) | Idempotent on `(target, source)` equality; bumps `spoor_ref(source)` per new entry. MREPL replaces an existing entry at the same target. |
 | `Unmount(p, s, path)` | `kernel/territory.c::unmount` (P5-attach-mount) | Removes ONE entry per call; drops `spoor_unref(source)`. The impl looks up by `target_path` (first match); the spec quantifies over `s` because at the spec level the entry is a `(path, s)` pair. |
 | `ForkClone(parent, child)` | `kernel/territory.c::territory_clone` (called by `kernel/proc.c::rfork`) | Deep-copies bindings AND mounts; for each cloned mount entry, calls `spoor_ref(source)`. Precondition (spec): child's territory must be in Init state — mirrors the impl's "alloc-then-clone" sequence. |
+| `DropRoot(p)` | `kernel/territory.c::territory_drop_root`, from `proc_confine` (`kernel/proc.c`) on a child nobody can reach yet | The root and every mount go, covered members included, with one reference each. `shed_unmarked_locked` with nothing marked. |
+| `BuggyDropKeepsMounts(p)` | the same function without its shed | The root goes and the mounts stay, so a root the child makes later finds them again. `DropShedsAll`. Test: `spawn_root.no_path_resolves`. |
 | `BuggyBind` / `BuggyMountNoRefbump` / `BuggyUnmountNoRefdrop` / `BuggyDestroyLeak` | (none — bug classes statically prevented by impl discipline) | Each clean action's refcount update is mechanical and inseparable from the table mutation; a caller that bypasses `mount()` / `unmount()` / `territory_clone()` / `territory_unref()` would re-introduce the bug. |
 
 | Spec invariant | Source enforcement |
@@ -402,6 +404,15 @@ about 33 minutes): all twenty-two came out as claimed, the four clean counts
 unchanged, and `territory_buggy_emount` violated `NoMemberAtFile` as claimed
 with no reduction.
 
+**A spawn with no root (2026-12-22, B-4).** `DropRoot` is `territory_drop_root`: the root and every
+mount go, with their references. `territory_buggy_drop_keeps_mounts` lets the mounts stay and fails
+`DropShedsAll`, which every cfg now lists. It is a property of the step and not of a state, because a
+Territory that never had a root may hold mounts, so the script accepts "Action property X is violated"
+beside "Invariant X is violated". Twenty-three cfgs. `DropRoot` reaches no state that an unmount
+and a fresh Territory do not, so the clean counts should stay. *(pending: the whole set runs on
+kora since 17:13Z; so far the new cfg fails as claimed and `territory_cov_alias` is clean with its
+202,800 states.)*
+
 Impl mapping: `EmountOK` -> `sys_mount_for_proc`'s check (`source_dir !=
 point_dir || (!point_dir && !(flags & MREPL))`, `-T_E_NOTDIR`, the lookup's
 reference released); `CovGuard` -> `starts_union`'s QTDIR conjunct in
@@ -486,13 +497,13 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 | `HandleDup(p, h, new_rights)` | `kernel/handle.c::handle_dup(struct Proc *, hidx_t, rights_t new_rights)` (P2-Fc + P4-Ib hw reject) | Creates a fresh handle in p's table sharing h's kobj with rights ⊆ h.rights. Rejects elevated rights with -EINVAL; **rejects hw-kobj kinds entirely** (NoHwDup, P4-Ib). |
 | (no action of its own) | `kernel/handle.c::handle_move_to` (`SYS_HANDLE_DUP_TO` with `SYS_HANDLE_MOVE`, operator vote 219) | A handle changes its number. The model's `handles[p]` is a set of records without numbers, so a move into a free number changes nothing in it and one onto a live number is that handle's `HandleClose`. It is why the alias gate (NoHwDup, the /srv and Loom pins) does not apply: no second handle exists at any point, both slots changing in one hold of the table lock. |
 | `BuggyDupElevate(p, h, new_rights)` | (none — bug class statically prevented) | The impl's `handle_dup` checks `(new_rights & h->rights) == new_rights` (subset test) before insert. A future caller that bypasses this check would re-introduce the bug. |
-| `Offer(src, dst, h, new_rights)` | OWED, B-4 stage 5: `SYS_OFFER` | The Dev opt-in test and `RIGHT_TRANSFER` before anything waits. |
-| `Claim(dst, o, new_rights)`, `Drop(o)` | OWED, B-4 stage 5: `SYS_CLAIM` | The claimer installs into its own table. |
+| `Offer(src, dst, h, new_rights)` | `kernel/mycelium.c::mycelium_offer`, `offer_check_locked` | The Dev opt-in test (`Dev.offer_kind`) and `RIGHT_TRANSFER` before anything waits. |
+| `Claim(dst, o, new_rights)`, `Drop(o)` | `mycelium_claim` (`claim_accepts`, `handle_install_group_locked`), `mycelium_drop` | The claimer installs into its own table, with the rights it asked for, none beyond those offered. |
 | `BuggyHwTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | No path that crosses a Proc boundary has a case for KObj_MMIO/IRQ/DMA/Interrupt. `_Static_assert` over the kobj_kind enum ensures every kind is accounted for; a future addition that's transferable must be added explicitly. |
 | (NO spec action -- a declared MODEL GAP, 2026-09-21) | `kernel/syscall.c::sys_seat_import_handler` (`SYS_SEAT_IMPORT` = 122) | The ONE kernel-mediated exception to I-5 (ARCH section 28 I-5 row; `docs/GRAPHICAL-SAK-OWNERSHIP.md`). It mints a SECOND `KObj_DMA` handle, in a Proc that is not the creator, on a buffer the creator still holds -- so `HwHandlesAtOrigin`, read literally, does not describe the tree any more, and `handles.tla` has no action for it (the model's hw partition has exactly one holder per kobj). It is NOT `BuggyHwTransfer`: nothing moves (the creator keeps its handle, the import is a refcount pin via `kobj_dma_ref`), nothing is caller-named (the buffer is resolved by `weft_share_claim_from(share_id, peer.stripes)` -- a share the ACCEPTED CONNECTION PEER's live incarnation registered, never a PA or a handle index from the caller), and the admissible set is two kinds only (`dma->weave` / `dma->gpu_bo`; MMIO, IRQ, PCI, plain DMA, ANON and hostmem are refused). The caller must be the boot-designated seat service (`proc_is_seat_service`), hold `CAP_HW_CREATE`, and pass its own I-34 allowance (`allowance_permits` + `allowance_handle_alloc`, the revoke-raced two-step). Validated by PROSE + the in-session review (spec-first is suspended for new surfaces); if spec-first is re-enabled here, the owed change is an `ImportPin(svc, peer, k)` action plus `HwHandlesAtOrigin` weakened to "origin, OR the designated seat service through a live peer share", with a buggy cfg for the caller-named-buffer form. Runtime witness: `ls-graphical-sak*.exp` (the positive path); the refusal arms have NO kernel test yet -- owed. |
 | `BuggyAccountTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | The five-way partition's static asserts in `handle.h` and the same absent cases as `BuggyHwTransfer`. |
 | `BuggyDirectTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | No syscall places a handle in another Proc's table. |
-| `BuggySpawnSrv(parent, child, h)` | **the tree HAS this bug** (read, not run; OPEN-BUGS 2026-12-22): `handle_endow_spoor` checks only `KOBJ_SPOOR` and does not ask `handle_slot_may_alias` | Fixed with `SPAWN_EXT_ROOT`, B-4 stage 5. |
+| `BuggySpawnSrv(parent, child, h)` | `handle_table_endow` (`kernel/handle.c`) without its `handle_slot_may_alias` test, as spawn was until B-4 stage 5 | Test: `spawn_root.a_service_file_stays`. |
 | `ReduceCaps(p, lost)` | (Phase 5+: future cap-drop syscall) | At v1.0 there is no in-kernel caller of capability reduction. The spec's precondition `CapHwCreate \in lost => no hw handles in p` (P4-Ib refinement) is forward-looking — the future syscall must enumerate `p->handles` and reject if any has `kobj_kind_is_hw(kind)` (R9 F150 implementer note in caps.h). |
 | `BuggyCapsElevate(p, gained)` | (none — bug class statically prevented) | No impl syscall ever ORs in elevated bits to `p->caps`. Catch surface narrowed at P4-Ic3 to "bits beyond ceiling" (not "bits not currently held") — see F162 commentary in `handles.tla` near `BuggyCapsElevate`. |
 | `BuggyHwDup(p, h, new_rights)` | (none — bug class statically prevented at P4-Ib) | `handle_dup` rejects when `h->obj->kind` is hw via the new `handle_kind_is_hw_kobj()` check. A future case that misses the hw kinds would re-introduce the bug. |
@@ -516,7 +527,7 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 | `HwResourceExclusive` (at most one alive handle per hw kobj across all procs) | `kobj_mmio_create`'s `g_mmio_claims` overlap scan + `kobj_irq_create`'s `g_intid_claimed` bitmap. P4-Ib + P4-Ic2 kernel-MMIO-reservation. **DMA case (P4-Ic5b1b)**: `kobj_dma_create` calls `alloc_pages` which returns a fresh contiguous page chunk per allocation; the buddy allocator's free-list partitioning structurally prevents two live `KObj_DMA` from sharing PA. No explicit claim table is needed because the page allocator IS the claim layer. |
 | `HwHandleImpliesCap` (every hw-handle holder has CAP_HW_CREATE) | Syscall handlers gate on `__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE` before allocating. `ReduceCaps` (spec; future syscall) refuses to drop CAP_HW_CREATE while holding hw handles (R9 F150 implementer note). |
 | `WalkChildIsSrv` (every via="walk" handle points at a `KObj_Srv` kobj) | `devsrv`'s walk op allocates the child Spoor with the `KObj_Srv` kind; `/srv` being its own Dev makes this structural. Pins CORVUS-DESIGN.md C-22 (the connection's kernel-stamped identity is unforgeable across a 9P walk). P5-corvus-srv-impl-a3 (the `devsrv` walk op). |
-| `AccountHandlesAtOrigin` (every `KObj_Account` handle held by the Proc that made it) | `KOBJ_ACCOUNT` is absent from `KOBJ_KIND_TRANSFERABLE_MASK`, so `handle_slot_may_alias` refuses it to `handle_dup`, `handle_dup_to` and the fork copy, and `sys_bump_inherit_fds` takes only `KOBJ_SPOOR`. `SPAWN_EXT_ACCOUNT` names the handle and gives the child none. `account.handle_is_the_control`, `account.fork_does_not_copy_the_handle`, `capacity-probe`'s `account-child` mode and `account-exec-closes`. |
+| `AccountHandlesAtOrigin` (every `KObj_Account` handle held by the Proc that made it) | `KOBJ_ACCOUNT` is absent from `KOBJ_KIND_TRANSFERABLE_MASK`, so `handle_slot_may_alias` refuses it to `handle_dup`, `handle_dup_to` and the fork copy, and `handle_table_endow` (a spawn's files) takes only `KOBJ_SPOOR`. `SPAWN_EXT_ACCOUNT` names the handle and gives the child none. `account.handle_is_the_control`, `account.fork_does_not_copy_the_handle`, `capacity-probe`'s `account-child` mode and `account-exec-closes`. |
 | `SrvHandlesAtOrigin` (every `KObj_Srv` handle held by its origin proc) | `KObj_Srv` is non-transferable *structurally*: absent from `KOBJ_KIND_TRANSFERABLE_MASK` (so `kobj_kind_is_transferable(KOBJ_SRV)` is false), placed in the third partition `KOBJ_KIND_SRV_MASK`; three pairwise-disjoint + one completeness `_Static_assert` over the kobj_kind masks pin the partition. `handle_dup` rejects it via `!kobj_kind_is_transferable` (NoSrvDup). Any cross-Proc transfer path gates on `kobj_kind_is_transferable`, which excludes it. **Landed P5-corvus-srv-impl-a1** (the `KObj_Srv` kind + the masks + the `handle_dup` rejection). |
 
 ### P2-Fa landed
@@ -1322,6 +1333,20 @@ changes nothing a single bucket's order depends on; and the hash. A stop or a ca
 wakes a waiter before a mark reaches it lands in the code as an uncounted OK, which the model
 reaches only through `Deadline`: the same state and the same count.
 
+## torpor_key.tla — what a futex word is, in memory that spaces share (B-4)
+
+| Spec | Code |
+|---|---|
+| `Key` with KEY = "id" | `torpor_key_of`, `burrow_futex_key` |
+| `mem[a]`, `nextId` | `Burrow.futex_id`, from a counter in `burrow_futex_id_set` |
+| `open` | the waterhole's one handle reference, dropped by `devwaterhole_fd_close`; the payer's for `BURROW_TYPE_ANON_SHARED` |
+| `Map`, `Unmap` | `burrow_map_waterhole`, a fork's `clone_one_vma`; `burrow_unmap_in`, `vma_detach_range_in` |
+| `Swept` | the dual count (I-7) |
+| `KeyIsTheWord` | `torpor.key_is_the_shared_memory`, `torpor.key_across_a_fork`, `torpor.key_is_the_address_space` |
+| `Counted` | no reference in `struct torpor_waiter`; `torpor.sleeper_keeps_no_memory` |
+
+`specs/check-torpor.sh` runs both modules.
+
 ## notes.tla — DROPPED (2026-05-23 spec-to-code suspension)
 
 Never written. The kernel notes substrate (Phase 6, sub-chunk 13a) is
@@ -1441,7 +1466,7 @@ Liveness: TLC-clean (`EventuallyCompletes` + `CqWaiterReturns`, `ALLOW_TEARDOWN 
 | `Dispatch` | **Loom-3**: `kernel/loom.c::loom_build_fsync` (the `build` thunk) + `kernel/9p_client.c::p9_client_submit_async` | issue the 9P Tmsg on the pinned (client, fid) + the snapshot args. The async submit entry (Loom-2b) drives the per-opcode `build`; the op acts on the kernel snapshot, never re-reading the shared SQE (`ArgPinnedToSnapshot`). |
 | `ReplyArrives` | **Loom-2b**: `kernel/9p_client.c::demux_frame_locked` (the async `on_complete != NULL` branch) → **Loom-3** `kernel/loom.c::loom_async_complete` | the #841 elected-reader demux fires the pluggable POST_CQE action (`on_complete` = `loom_async_complete`) instead of WAKE_RENDEZ (docs/LOOM.md §8.4); the reap-side reader is `p9_client_reader_pump_ready`, driven by the fan-in waiters (`loom_enter`, the SQPOLL kthread). `ReplyArrives`' weak fairness presumes a thread reads the reply; on a shared client the reader role can be another Proc's sync call, and `loom_role.tla` discharges the premise for the waiters' own pumps over every in-flight client. |
 | `PostCqe` (+ the Loom-4 wake) | **Loom-2b** (the writer): `kernel/loom.c::loom_post_cqe`; **Loom-3** call site: `loom_async_complete` (async) + `loom_submit_one` (inline error/NOP CQEs); **Loom-4b** the wake: `loom_post_cqe` calls `poll_waiter_list_wake(&l->cq_waiters)` after publishing the CQE + releasing `l->lock` | write the `loom_cqe` (user_data + mapped result) into the CQ ring; back-pressure on a full CQ (`overflow` counter, never overwrite). The op never re-resolves the registered handle at completion (`ObjPinnedToSnapshot`). A successful post wakes the CQ wait-list (a refused full-CQ post does NOT — `CqWaitFlagSound`); the wake is below `l->lock` in the lock order + does not sleep, so it composes with the `c->lock` the async path holds (`CqFlagTracksCq` / `NoMissedCqWake`). |
-| `Reap` | **Loom-3**: userspace CQ-head bump (native API at Loom-6) + the kernel container reclaim `kernel/loom.c::loom_reap_terminal` (run by `loom_enter` after the wait) | userspace consumes a CQE; permitted post-teardown for already-posted CQEs. The kernel reaps terminal-op containers (clunk pin + free) outside `l->lock`. |
+| `Reap` | **Loom-3**: userspace CQ-head bump (native API at Loom-6) + the kernel container reclaim `kernel/loom.c::loom_reap_terminal` (run by `loom_enter` after the wait) | userspace consumes a CQE; permitted post-teardown for already-posted CQEs. The kernel gives terminal ops back to the ring's `op_free` in the hold that unlinks them, and releases their pins outside `l->lock`. |
 | `Teardown` | **Loom-3**: `kernel/loom.c::loom_free` quiesce → `kernel/9p_client.c::p9_client_abandon_async` (the #845 Tflush-on-abandon, #898); the session-death CQ-waiter wake is realized at **Loom-4b** (`client_mark_dead_locked` posts an error CQE per in-flight async op → `loom_post_cqe` → wake); **Loom-4c** realizes the SQPOLL-kthread teardown: `loom_free` JOINS the kthread FIRST (set `sqpoll_stopping` + wake `sqpoll_park` + spin `sqpoll_exited` + `thread_free`) before the quiesce, then makes the spec's `Teardown`-wakes-the-wait-list action LITERAL via `poll_waiter_list_wake(&l->cq_waiters)` | quiesce every in-flight async op before freeing the ring Burrow: under the client's `c->lock`, drop the tag's registration (no future `on_complete`) + Tflush (a late reply is discarded ownerless); then clunk the pin + free the container; free the loom last (`NoStaleCompletion`). At **Loom-4b/4c** `NoStrandedWaiter` holds **vacuously**: a `loom_enter` caller holds a loom ref for its whole duration, so `loom_free` cannot run while a CQ-waiter sleeps; and `KObj_Loom` is per-Proc + non-transferable, so all concurrent ENTERs are sibling threads that group-terminate together (`SLEEP_INTR`). The SQPOLL kthread holds no loom ref and is joined by the explicit `sqpoll_exited` handshake, not the wait-list. |
 | `CqWaitRegister` / `BuggyCqWaitCheck` / `BuggyCqWaitRegisterLate` | **Loom-4b**: `kernel/loom.c::loom_wait_for_completions` (driven by `loom_enter`) — install a `poll_waiter` on `l->cq_waiters` AND re-sample `loom_cq_ready` in one `l->lock`-held step (register-then-observe), then `sleep(&r, loom_cqw_cond, &pw)` (death-interruptible, #811) | the `ENTER` waiter (`min_complete >= 1`) that finds a sibling holding the reader role blocks for completions; the cross-lock flag is the wait-list hook (`pw->ready`). `BuggyCqWait*` model the check-before-register order (the bug `CqFlagTracksCq` forbids). |
 | `CqWaitCommitOrSleep` | **Loom-4b**: the `loom_cqw_cond` flag read in `sleep()` -- `loom_fanin_cond` over the CQ hook and every client hook when anything is in flight (the fan-in, 2026-10-06; the client half is `loom_role.tla`), entered only while `l->drive_gen` has not moved since the loop top -- + the `loom_cq_ready >= min_complete` / `async_inflight == 0` give-up arms in `loom_wait_for_completions` | the evaluate point: flag set -> return; nothing more can complete -> return; else sleep on the CQ wait-list. The wake co-fires with `PostCqe` (`loom_post_cqe` walks the wait-list after publishing) (`NoMissedCqWake`). |
@@ -1570,7 +1595,7 @@ Liveness: TLC-clean (`EventuallyTerminal`, `ALLOW_TEARDOWN = FALSE`) — 1633 st
 
 | Spec action | Source location (Loom-5 impl, #909) | Notes |
 |---|---|---|
-| `UserProduce(o, ms)` / `Consume` | `kernel/loom.c::loom_submit_one` (the `LOOM_SQE_MULTISHOT` flag in `loom_sqe.flags`) | a multishot SQE is admitted once: the I-30 pin (`spoor_ref`) + tag are taken at submit and held for the WHOLE stream (released at the terminal). |
+| `UserProduce(o, ms)` / `Consume` | `kernel/loom.c::loom_submit_one` (the `LOOM_SQE_MULTISHOT` flag in `loom_sqe.flags`) | a multishot SQE is admitted once: the I-30 pin (`spoor_ref`) + tag are taken at submit and held for the WHOLE stream (released at the terminal). So is its op, one of the `cq_entries` the ring was made with: with none free the SQE is not consumed. The model has no such limit; the code admits less than it, never more, and a stream's progress needs no free op. |
 | `ReplyArrives` / `PostShot` | `kernel/loom.c::loom_async_complete` (the multishot branch: post a `LOOM_CQE_MORE`-set CQE, RE-ARM the op instead of reaping it) | each non-terminal reply posts a MORE CQE under `l->lock` (no sleep) and re-issues the request; the pin is reused, never re-resolved (`ObjPinnedAcrossShots`). |
 | `PostTerminal` | `kernel/loom.c::loom_async_complete` (the terminal branch: clear MORE, move to terminal, reap the container) | the terminal reply (EOF / error / cancel) posts the MORE-clear CQE + ends the stream (`ExactlyOneTerminal`, `TerminalEndsStream`); back-pressure holds it on a full CQ. |
 | `Teardown` | `kernel/loom.c::loom_free` quiesce + `p9_client_abandon_async` | an armed multishot op is quiesced (no late shot) — the #898 / #845 path, now covering a re-armable op (`NoStaleAfterTeardown`). |
@@ -1610,7 +1635,7 @@ Liveness: TLC-clean (`EverySubmittedPosts`) — 1505 states.
 | Spec action | Source location (Loom-5 impl, #909) | Notes |
 |---|---|---|
 | `Submit` / `Start` | `kernel/loom.c::loom_submit_one` (the `LOOM_SQE_LINK` / `LOOM_SQE_DRAIN` flags) + the admission gate | a linked successor is held until its predecessor's terminal CQE; a drain barrier until all prior terminal (`LinkOrdered` / `DrainOrdered`). |
-| `Complete` / `CancelVictim` | `kernel/loom.c::loom_async_complete` (on a link member's terminal CQE: dispatch the next link, or cancel the chain) | a non-ok link member cancels its successors, each posting one -ECANCELED CQE (`EveryDoneOpPosted` / `NoOrphanCancel`); no successor strands (`EverySubmittedPosts`). |
+| `Complete` / `CancelVictim` | `kernel/loom.c::loom_async_complete` (on a link member's terminal CQE: dispatch the next link, or cancel the chain) | a non-ok link member cancels its successors, each posting one -ECANCELED CQE (`EveryDoneOpPosted` / `NoOrphanCancel`); no successor strands (`EverySubmittedPosts`). The code cancels in two steps: `LOOM_CHAIN_CANCELLING` from the claim until the CQE is posted, and HELD again when the ring had no room after all. No entry goes back to the ring while one is in that state, so the failed predecessor is still there for the next try. |
 | the four `BUGGY_*` flags | (none — disciplines the impl upholds) | link-ordering; drain-ordering; a-cancelled-op-still-posts-a-CQE; the-cancel-actually-fires (no strand). |
 
 cfgs run with `-deadlock`; each module's `Done` self-loop keeps the
@@ -1730,7 +1755,7 @@ hangup's two (`hangup_no_wake_writer`, `hangup_takes_bytes`).
 
 | Spec action | Code site | Invariant pinned |
 |---|---|---|
-| `ReadDrain` / `ReadEof` / `ReadSleep` | `kernel/pipe.c::pipe_read` (drain under the pipe lock; EOF when write end closed or hung up + ring empty; sleep on the ring's poll list otherwise, `pipe_block_locked`) | a reader sleeps only when the ring is empty AND the write end is open |
+| `ReadDrain` / `ReadEof` / `ReadSleep` | `kernel/pipe.c::pipe_read` (drain under the pipe lock; EOF when write end closed or hung up + ring empty; sleep on the ring's poll list otherwise, `poll_block_locked`) | a reader sleeps only when the ring is empty AND the write end is open |
 | `WriteAppend` / `WriteEpipe` / `WriteSleep` | `kernel/pipe.c::pipe_write` (append under the lock; `-T_E_PIPE` when the read end is closed or the write end hung up, with the synthetic `pipe` note except on the CNBFRAME arm; sleep when full) | a writer sleeps only when the ring is full AND the read end is open |
 | `CloseRead` / `CloseWrite` | `kernel/pipe.c` close paths (wake the OPPOSITE side's sleepers on every close) | the buggy cfgs prove dropping any close-wake edge strands a sleeper |
 | `HangupWrite` (P3b; `writeOpen` tracks the held end) | `kernel/pipe.c::pipe_hangup_write` (write_eof under the lock, then the one wake; no ref drop) + both write arms refusing on `write_eof` | `NoStuckWriter` (`hangup_no_wake_writer`: a hangup that wakes readers only strands a writer) + the action property `NoByteAfterEof` (`hangup_takes_bytes`) |
@@ -1947,7 +1972,7 @@ a role wake and a readiness wake each reach the sleeping ENTER.
 | `EnterScan(c)` / `EnterRead(o)` | `p9_client_reader_pump_ready`: under `c->lock`, dead -> DEAD, `reader_active` -> BUSY, `!recv_ready` -> IDLE; else take the role, read what is waiting (`recv_now`, never sleeping) toward one frame + demux it if whole, release, `client_handoff_reader_locked(c, NULL)` | `BUGGY_UNREADY_PUMP` = the old `pump_once`, which took a free role whatever the stream held A frame found in part stays with the client (`rx_got`) and the pump is IDLE: below the model's grain, whose wire holds whole frames -- the part is a frame not yet waiting, whose rest walks the readiness list like any arrival (2026-10-06, S-3). |
 | `EnterScanned` / `EnterHooked` | the end of the scan loop / of the hook loop | |
 | `EnterHook(c)` | `p9_client_reader_hook` under `c->lock`: dead -> `-P9_E_IO`; held -> the role list (`role_waiters++`); free -> `recv_ready(pw)` registers on the backend's readiness list with its sample: ready -> unregister, 0 (scan again); else hooked | one hook per client: `BUGGY_READY_HOOK_WHEN_HELD` hooks readiness for a held role |
-| `EnterCqReg` | `poll_waiter_list_register(&l->cq_waiters, &pw)` + the `do_sleep` sample under `l->lock` (`loom.tla`'s `CqWaitRegister`), which also requires `l->drive_gen` to equal its loop-top sample | the generation is outside the model: a completion read by another thread posts its CQE before it records a re-arm or a chain gate (OPEN-BUGS 2026-10-06 16:20Z), and a sibling thread's submit links an op on a client the waiter has not hooked (the S-1 self-audit finding; `loom_enter_sees_a_sibling_submit`); the model has none of the three, so every op link and re-arm claim bumps it too |
+| `EnterCqReg` | `poll_waiter_list_register(&l->cq_waiters, &pw)` + the `do_sleep` sample under `l->lock` (`loom.tla`'s `CqWaitRegister`), which also requires `l->drive_gen` to equal its loop-top sample | the generation is outside the model: what a driver was refused for (a slot, an op, a held-op entry) can come back between its look and its sleep, also by the program's own reaps, which an ENTER reports (`loom_note_reaps`), and a sibling thread's submit links an op on a client the waiter has not hooked (the S-1 self-audit finding; `loom_enter_sees_a_sibling_submit`); the model has none of these, so every op link, re-arm claim and thing that comes back bumps it too |
 | `EnterSleep` | `loom_fanin_sleep`: `sleep()` over the CQ hook and every client hook on one Rendez (`loom_fanin_cond`: any flag set); a PARTIAL set (more clients than `LOOM_FANIN_MAX`) `tsleep`s with the 10 ms rescan instead | poll.c's `poll_cond_any_flagged` shape. The SQPOLL kthread's park (`loom_sqpoll_fanin_park`) adds stop and an `sq_tail` / `cq_head` move to the cond |
 | `EnterUnhook` | `poll_waiter_list_unregister(&pw)` + `p9_client_reader_unhook` for each client (then the pins' clunk) | |
 
@@ -3079,7 +3104,7 @@ spawner a latch of its own (`slatch`).
 | `StartRelease` + `ReleaseSlot`'s detach branch (RELEASE: clear the hold, THEN the resume's wake) and the implicit close (KEEPS the hold) | `kernel/devproc.c` `DBG_RC_START` and the explicit `detach` in `devproc_debug_walk_cb`: `proc_birth_hold_release_locked` then `proc_debug_resume`; `devproc_debug_release_cb` (the ctl fd closing without detach) leaves the hold | `EventuallyHoldResolved`; `licensed` only on a deliberate release (`NoEL0WhileHeld`). |
 | `SpawnerScan` / `SpawnerWakeUp` (the synchronous held spawn) | `kernel/syscall.c` spawn body -> `kernel/proc.c::spawn_await_birth` -> `await_child_release` (the vfork park generalized, on `child_waiters`) with `spawn_birth_released` (the child parked, released, not ALIVE, or gone) | `BirthWaitReleases`. `BUGGY_BIRTH_WAIT_UNWOKEN` = clearing the hold does not wake the spawner. |
 | `PostSpawnerInterrupt` / `SpawnerLatchReturn` (the spawner's own latch while it waits: the ghost `slatch`) | `kernel/proc.c::await_child_release` sleeps in `sleep_death_only`, so the spawner's latch returns neither `spawn_await_birth` nor the vfork suspend (`cow.tla` has no interrupts; `birth_hold.birth_wait_survives_latch` is the shared park's witness) | `SpawnReturnsAfterBirth`. `BUGGY_SPAWNER_LATCH_RETURNS` = the wait returns on the latch, as a plain sleep's `SLEEP_INTR` made it (`spawner_latch_returns`). |
-| `SpawnerDie` (the orphan rule) | `kernel/proc.c::proc_become_zombie_locked` -> `proc_birth_hold_orphan_rule_locked`, before the reparent: every ALIVE child whose hold is still set is `proc_group_terminate`d ("launcher exited") | `EventuallyHoldResolved`. `BUGGY_ORPHAN_HOLD_STRANDS` = no rule. |
+| `SpawnerDie` (the orphan rule) | `kernel/proc.c::proc_become_zombie_locked` -> `proc_launcher_rule_locked`, before the reparent: every ALIVE child whose hold is still set is `proc_group_terminate`d ("launcher exited"). The same walk ends every confined child (`proc_confined`, `docs/BROWSER-IPC-DESIGN.md` 10.2). The model has no confined Proc, so that arm is outside it: a confined child takes the same terminate whatever its hold is, and `spawn_root.ends_with_its_parent` is its test | `EventuallyHoldResolved`. `BUGGY_ORPHAN_HOLD_STRANDS` = no rule. |
 | `MarkExitkill` (the `exitkill` verb -> mark a launched target die-with-launcher; 5d) | `kernel/devproc.c`: the `exitkill` ctl verb (`devproc_debug_walk_cb` / `CTL_VERB_EXITKILL`) sets `target->debug_exitkill = true`, owner-gated (`target->debug_owner == c`, under `g_proc_table_lock`). Ambush: `pkg/proc/native/proc_thylacine.go::Launch` sends it after attach+stop; `Attach` does not | (the mark; the invariant it feeds is `EventuallyLaunchedDies` on `ReleaseSlot`). |
 | `ReleaseSlot` (detach / ctl-fd close / debugger death -> resume, OR terminate a launched target) | `kernel/devproc.c`: the `detach` verb branch (`devproc_debug_walk_cb`, which CLEARS `debug_exitkill` -> resume) + the ctl-fd close hook (`devproc_close` -> `devproc_debug_release_cb`, incl. #68/#926 close-at-exit) clear `debug_owner`; the close hook branches on `debug_exitkill`: an `exitkill`-marked ALIVE target is `proc_group_terminate`d (5d, the EXITKILL refinement -- the #811 cascade wakes the debug-parked threads to die at the die-check), else `proc_debug_resume` (clear the stop + wake all parked) | `EventuallyResumed` (NoStrand) for an attached target + `EventuallyLaunchedDies` for a launched one: the handle-lifetime-tied slot resumes-OR-terminates the target on release. `BUGGY_STRAND_ON_CLOSE` = the release neither clears the stop nor wakes; `BUGGY_EXITKILL_IGNORED` = a launched target is resumed (orphaned) instead of terminated. |
 | `SetGflag` / the death legs | `kernel/proc.c::proc_group_terminate` (the set-once `group_exit_msg`) + `el0_return_die_check` | death completes even against a live debugger holding a stop (the death cascade wakes debugger-parked Threads via `rendez_blocked_on`). |
@@ -4330,16 +4355,15 @@ socket table's holds), which extincts on the first inverted acquire.
 ## mycelium.tla -- offer and claim (B-4, model-first, 2026-12-22)
 
 Written before the code, for `docs/BROWSER-IPC-DESIGN.md` section 6 and ARCH
-18.6. There is no action-to-source mapping yet; the implementation commit fills
-the table.
+18.6.
 
-| action | binds to (OWED, B-4 stages 3 to 5) |
+| action | binds to |
 |---|---|
-| `MakeHypha`, `MakeWater` | `SYS_HYPHA`, `SYS_WATERHOLE`; the count against the maker's limit |
-| `Dup`, `Close`, `Spawn`, `Exit` | the handle table's own paths, with the count kept beside the table. `Close` and `Exit` also end the offers the process made |
-| `Offer` | `SYS_OFFER` |
-| `Claim`, `Drop` | `SYS_CLAIM`. A claim is ONE step here: the code allocates first and then checks, counts, installs and removes the offer in one hold of the hypha's lock |
-| `Settle` | the release work list: ending an offer can close an end, which ends the offers waiting there |
+| `MakeHypha`, `MakeWater` | `sys_hypha_for_proc`, `sys_waterhole_for_proc`; the count against the maker's limit (`held_charge_locked`) |
+| `Dup`, `Close`, `Spawn`, `Exit` | the handle table's own paths, with the count kept beside the table. `Close` and `Exit` also end the offers the process made: `mycelium_left_locked`, from `held_leave_locked` and `handle_table_free` |
+| `Offer` | `mycelium_offer` |
+| `Claim`, `Drop` | `mycelium_claim`, `mycelium_drop`. A claim is ONE step here: the code allocates first and then checks, counts, installs and removes the offer in one hold of the claimer's table and the box |
+| `Settle` | `mycelium_release`, a work list: ending an offer can close an end, which ends the offers waiting there (`offer_box_shut`) |
 
 | property | what it says |
 |---|---|
@@ -4377,16 +4401,21 @@ sleeping writers wait for different amounts of room, so a wake given to one
 waiter can be lost while another could have gone on. The rule stays wake-all,
 look again.
 
-| action | binds to (OWED, B-4 stage 3) |
+| action | binds to |
 |---|---|
-| `Write`, `WriteSleep`, `WriteRefused` | the hypha Dev's write: whole message or nothing, sleep, `EPIPE` |
-| `Read`, `ReadSleep`, `ReadEnd` | its read: one message at most, a short read leaves the rest, 0 at the end |
-| `PollWritable` | its poll: writable means the largest message would fit |
-| `Leave` | its close, reached from a close or a death |
+| `Write`, `WriteSleep`, `WriteRefused` | `kernel/hypha.c::devhypha_write`: `queue_fits` then `queue_put` under the lock, `poll_block_locked` on the end's own list, `-T_E_PIPE` |
+| `Read`, `ReadSleep`, `ReadEnd` | `devhypha_read`: `queue_take` (one message at most, a short read leaves `left`), the same wait, 0 at the end |
+| `PollWritable` | `devhypha_poll`: `queue_fits` for `msg_max` |
+| `Leave`, `Shut` | `end_shut`: `closed`, the queue it read dropped and freed. `Shut` is its call from `devhypha_fd_close`, the last descriptor's close with calls still running in the end; `Leave` is a death or a close with none |
+| `ReadRefused`, `WriteRefused` | the look at the end's own `closed` that starts each turn of both loops: `-T_E_BADF` |
+| `WakeAll` | `poll_waiter_list_wake` of the OTHER end's list, in each of the three after the lock drops; `end_shut` walks its own as well |
 
 Gate: `specs/check-hypha.sh`. Clean counts (distinct / generated):
-- `hypha`: 7,429 / 63,356
-- `hypha_wide`: 606,053 / 5,808,370
+- `hypha`: 13,158 / 141,475
+- `hypha_wide`: 925,931 / 11,175,727
+
+`Shut` came after the rest. Control: with that one action taken out of `Next`, both
+give the counts they had before it (7,429 / 63,356 and 606,053 / 5,808,370).
 
 `hypha_mixed` and `mycelium_loops_form` are red on purpose and are no bugs: each
 proves that the clean cfgs reach the state their model exists for.

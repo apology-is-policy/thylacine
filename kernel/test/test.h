@@ -195,6 +195,13 @@ bool test_kthread_join_free(struct Thread *t, volatile bool *exited);
 // exited, or never readied. One that is running, or asleep without having
 // exited, is not freed: false, the test failed, and the sweep judges it.
 bool test_kthread_claim_free(struct Thread *t);
+// Does a long syscall give its CPU away? test_beside_start, called inside it, queues
+// a kernel thread on the caller's CPU and pins it there: nothing preempts a syscall
+// and no peer may take a pinned thread, so test_beside_ran turns true only when the
+// caller has yielded. test_beside_end joins the thread; false if it never ran.
+bool test_beside_start(void);
+bool test_beside_ran(void);
+bool test_beside_end(void);
 // The join for a caller whose next steps free what t uses: on expiry the
 // caller returns, and the runner's sweep is left with t.
 #define TEST_KTHREAD_JOIN(t, exited)                                        \

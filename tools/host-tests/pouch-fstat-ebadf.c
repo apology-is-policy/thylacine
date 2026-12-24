@@ -27,6 +27,7 @@ _Static_assert(EPERM == 1 && EIO == 5 && EBADF == 9 && EACCES == 13 &&
 #include "dispatch-under-test.h"
 #include "_pouch_socket.h"
 #include "_pouch_net.h"
+#include "_pouch_pair.h"
 
 /* The kernel's handle table: each listed fd answers `reply` to SYS_fstat and,
  * when that is 0, the record given; any other fd names nothing (-EBADF). */
@@ -94,14 +95,23 @@ static int mock_fcntl(int fd, int cmd, ...) {
 #define FD_DGRAM       40   /* one of 7 bytes waits */
 #define FD_DGRAM_EMPTY 41
 #define FD_STREAM      42   /* 9 bytes wait */
-int __pouch_conv_of(int fd, struct pouch_conv *v) {
+#define FD_PAIR        43   /* an end of a socketpair(2): a message of 5 bytes waits */
+#define FD_ACCEPTED    44   /* an AF_UNIX connection, which does not say */
+int __pouch_sock_kind(int fd, struct pouch_conv *v) {
     if (fd == FD_DGRAM || fd == FD_DGRAM_EMPTY || fd == FD_STREAM) {
         *v = (struct pouch_conv){ .proto = fd == FD_STREAM ? POUCH_NET_TCP : POUCH_NET_UDP,
                                   .waiting = 9 };
         return 0;
     }
+    if (fd == FD_PAIR || fd == FD_ACCEPTED) return 1;
     errno = kfd_live(fd) ? ENOTSOCK : EBADF;
     return -1;
+}
+int __pouch_pair_of(int fd, struct pouch_pair *p) {
+    assert(fd == FD_PAIR || fd == FD_ACCEPTED);
+    *p = (struct pouch_pair){ .type = SOCK_STREAM, .accepted = fd == FD_ACCEPTED, .largest = 16384,
+                              .waiting = fd == FD_PAIR ? 5 : 0 };
+    return 0;
 }
 ssize_t __pouch_dgram_recv(int fd, const struct iovec *iov, int cnt, int flags,
                            struct pouch_dgram_info *info) {
@@ -168,7 +178,7 @@ static void ioctl_case(const char *name, int fd, int req, int want_rc, int want_
     int ok = rc == want_rc && err == want_errno && g_fstat_calls == want_calls &&
              !g_fstat_tagged && !g_other_calls;
     if (ok && req == (int)TIOCGPTN && rc == 0) ok = arg.n == 3;
-    if (ok && req == (int)FIONREAD && rc == 0) ok = arg.n == (fd == FD_DGRAM ? 7 : fd == FD_STREAM ? 9 : 0);
+    if (ok && req == (int)FIONREAD && rc == 0) ok = arg.n == (fd == FD_DGRAM ? 7 : fd == FD_STREAM ? 9 : fd == FD_PAIR ? 5 : 0);
     verdict(name, ok, rc, err);
 }
 
@@ -202,6 +212,8 @@ int main(void) {
     kfd(FD_EACCES, -EACCES, 0, 0);
     kfd(FD_EFAULT, -EFAULT, 0, 0);
     kfd(FD_EIO, -EIO, 0, 0);       /* a live fd whose Dev failed, a server EBADF included */
+    kfd(FD_PAIR, 0, 0140600u, 0x77);
+    kfd(FD_ACCEPTED, 0, 0140666u, 0x78);
     g_unix_slot.in_use = 1;
 
     fstat_case("fstat-live", FD_FILE, 0, EDOM, 1);
@@ -230,7 +242,9 @@ int main(void) {
     ioctl_case("unknown-dead", FD_DEAD, 0x7fff, -1, EBADF, 1);
     ioctl_case("unknown-file", FD_FILE, 0x7fff, -1, ENOTTY, 1);
     ioctl_case("fionbio-dead", FD_DEAD, FIONBIO, -1, EBADF, 0);
+    ioctl_case("fionbio-negative", -1, FIONBIO, -1, EBADF, 0);
     ioctl_null_case("fionbio-null", FD_FILE, FIONBIO, EFAULT, 0);
+    ioctl_null_case("fionbio-null-dead", FD_DEAD, FIONBIO, EBADF, 0);
     {
         int on = 1, off = 0;
         g_fl = O_APPEND;
@@ -241,9 +255,15 @@ int main(void) {
     }
     ioctl_case("fionread-dead", FD_DEAD, FIONREAD, -1, EBADF, 1);
     ioctl_case("fionread-file", FD_FILE, FIONREAD, -1, ENOTTY, 1);
+    ioctl_null_case("fionread-null-file", FD_FILE, FIONREAD, ENOTTY, 1);
+    ioctl_case("fionread-socket-dead", TAG_DEAD, FIONREAD, -1, EBADF, 0);
     ioctl_case("fionread-stream", FD_STREAM, FIONREAD, 0, EDOM, 0);
     ioctl_case("fionread-dgram", FD_DGRAM, FIONREAD, 0, EDOM, 0);
     ioctl_case("fionread-dgram-empty", FD_DGRAM_EMPTY, FIONREAD, 0, EAGAIN, 0);
+    ioctl_case("fionread-pair", FD_PAIR, FIONREAD, 0, EDOM, 0);
+    ioctl_null_case("fionread-null-pair", FD_PAIR, FIONREAD, EFAULT, 0);
+    ioctl_case("fionread-accepted", FD_ACCEPTED, FIONREAD, -1, ENOTTY, 1);
+    ioctl_case("tcgets-pair", FD_PAIR, TCGETS, -1, ENOTTY, 2);
     ioctl_case("fionbio-socket-dead", TAG_DEAD, FIONBIO, -1, EBADF, 0);
     ioctl_case("fionbio-socket-unix", TAG_UNIX, FIONBIO, -1, ENOTTY, 0);
     ioctl_case("fionread-socket-unix", TAG_UNIX, FIONREAD, -1, ENOTTY, 0);

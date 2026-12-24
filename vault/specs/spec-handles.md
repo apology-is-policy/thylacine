@@ -79,8 +79,8 @@ state invariant rather than a claim about a sequence of operations.
 | `RforkWithCaps(parent, child, granted)` | `rfork_internal` — the child's capabilities are the parent's *current* set intersected with the requested mask, and the elevation-only bits are stripped. The intersection is what makes elevation impossible regardless of what the caller asks for |
 | `HostownerGrant(p)` | the capability device's redemption path — the **sole** action that admits the elevation-only capability into any Proc, and it raises the ceiling alongside the capability so the ceiling invariant still holds |
 | `WalkDerive(p, h, k)` | the service Dev's walk — the child object is structurally in the service partition because the Dev is its own |
-| `Offer(src, dst, h, r)`, `Claim(dst, o, r)`, `Drop(o)` | **owed**: `SYS_OFFER` and `SYS_CLAIM` (`docs/BROWSER-IPC-DESIGN.md` section 6). Until then a handle crosses only at birth |
-| `RforkWithFds(parent, child, h, r)` | `handle_endow_spoor` — birth, the one crossing that exists today |
+| `Offer(src, dst, h, r)`, `Claim(dst, o, r)`, `Drop(o)` | `mycelium_offer`, `mycelium_claim`, `mycelium_drop` ([[sub-kernel-mycelium]]). The opt-in is `Dev.offer_kind` |
+| `RforkWithFds(parent, child, h, r)` | `handle_table_endow` — birth, the other crossing |
 | every `Buggy*` action | no sites; each is prevented structurally, and the note against each says what future change would re-open it |
 
 | Invariant | Obligation |
@@ -100,15 +100,14 @@ state invariant rather than a claim about a sequence of operations.
 
 ## Where the model and the tree differ
 
-**Offer and claim are not built.** The actions are written first, for B-4. The
-crossing they replaced, a copy over a 9P session, was modeled from the start of
-the project and never built either.
+**Offer and claim replaced a crossing that never was.** A copy over a 9P session was
+modeled from the start of the project and never built. `mycelium_offer` and
+`mycelium_claim` are B-4's.
 
-**The tree has a bug the model forbids.** `BuggySpawnSrv` is what spawn does
-today: `handle_endow_spoor` checks that a handle is an open file and does not ask
-`handle_slot_may_alias`, the predicate with which `dup` and fork refuse a `/srv`
-connection. Found by reading on 2026-12-22, not seen happening; it is in the bug
-list and is fixed with B-4's spawn change.
+**`BuggySpawnSrv` was the tree until B-4.** Spawn checked that a handle was an open
+file and did not ask `handle_slot_may_alias`, the predicate with which `dup` and fork
+refuse a `/srv` connection. Found by reading on 2026-12-22, not seen happening.
+`handle_table_endow` asks it (test `spawn_root.a_service_file_stays`).
 
 **The Loom partition is in the code and not in the model.** Its
 non-transferability is held by the compiler's static assertions alone, with no

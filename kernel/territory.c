@@ -1636,6 +1636,23 @@ static void shed_reach(struct Territory *t, u32 pass, const struct Spoor *s,
     }
 }
 
+// Unlink every entry whose point `pass` did not mark, and each point that leaves with no
+// member, and chain them on `dead`.
+static void shed_unmarked_locked(struct Territory *t, u32 pass, struct mount_dead *dead) {
+    struct PgrpMount *next;
+    for (struct PgrpMount *m = t->mfirst; m; m = next) {
+        next = m->tnext;
+        struct PgrpMhead *h = m->head;
+        if (h->visit == pass) continue;
+        mount_unlink(t, m);
+        mount_dead_entry(dead, m);
+        if (!h->first) {
+            mhead_remove(t, h);
+            mount_dead_point(dead, h);
+        }
+    }
+}
+
 // Drop every mount entry unreachable from `root`. Called with ns_lock HELD, in
 // the same hold that installed `root` as root_spoor, so a peer thread sees
 // either the old root with the whole old table or the new root with the shed
@@ -1659,19 +1676,7 @@ static void territory_shed_unreachable_locked(struct Territory *t,
         for (const struct PgrpMount *m = h->first; m; m = m->next)
             shed_reach(t, pass, m->source, &work);
     }
-
-    struct PgrpMount *next;
-    for (struct PgrpMount *m = t->mfirst; m; m = next) {
-        next = m->tnext;
-        struct PgrpMhead *h = m->head;
-        if (h->visit == pass) continue;
-        mount_unlink(t, m);
-        mount_dead_entry(dead, m);
-        if (!h->first) {
-            mhead_remove(t, h);
-            mount_dead_point(dead, h);
-        }
-    }
+    shed_unmarked_locked(t, pass, dead);
 }
 
 // =============================================================================
@@ -1732,6 +1737,23 @@ int territory_chroot(struct Territory *territory, struct Spoor *source) {
         spoor_clunk(old);
     }
     return 0;
+}
+
+void territory_drop_root(struct Territory *territory) {
+    if (!territory)                    extinction("territory_drop_root(NULL territory)");
+    if (territory->magic != PGRP_MAGIC) extinction("territory_drop_root on corrupted Territory");
+
+    struct mount_dead shed;
+    mount_dead_init(&shed);
+    spin_lock(&territory->ns_lock);
+    struct Spoor *old = territory->root_spoor;
+    territory->root_spoor = NULL;
+    shed_unmarked_locked(territory, mvisit_next(territory), &shed);     // nothing is marked
+    spin_unlock(&territory->ns_lock);
+
+    mount_dead_release(&shed);
+    if (old) spoor_clunk(old);
+    (void)territory_setdot(territory, "/");         // stores nothing, so it cannot fail
 }
 
 // =============================================================================

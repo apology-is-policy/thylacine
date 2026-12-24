@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -338,6 +338,28 @@ t_sys_spawn_ext_account`, libthyla-rs `T_SPAWN_EXT_ACCOUNT` + `TSpawnExtAccount`
 `Command::account`; joey builds the record by hand. What the tail does is
 [[sub-kernel-syscall-dispatch]]'s.
 
+`SPAWN_EXT_ROOT` (bit 4, B-4 vote 7, `docs/BROWSER-IPC-DESIGN.md` 10.3) announces a `struct
+sys_spawn_ext_root` after every lower tail whose bit is set: `root_fd` and `root_flags` (u32
+each; `SPAWN_ROOT_NONE` is bit 0), 8 bytes. Mirrors: libt `T_SPAWN_EXT_ROOT`,
+`T_SPAWN_ROOT_NONE` + `struct t_sys_spawn_ext_root`, libthyla-rs the same two constants +
+`TSpawnExtRoot`, sent by `Command::root` and `Command::no_root`. The go fork and pouch do not
+send it.
+
+**Behaviour changes on existing numbers (B-4, 2026-12-22, votes 14, 15 and 17;
+[[dec-2026-12-22-b4-confinement]]).** No number and no record changed.
+
+- A Proc started with `SPAWN_ROOT_NONE` gets `-T_E_ACCES` from `SYS_RFORK` and `SYS_PUTS`, and
+  from a spawn whose program it can look up at all. `SYS_RFORK`'s other failures are `-T_E_AGAIN` as before.
+- The same Proc gets `-T_E_ACCES` from `SYS_ATTACH_9P` (13) and `SYS_ATTACH_9P_SRV` (52), and
+  `SYS_LOOM_REGISTER` (67) answers `-T_E_INVAL` for a file that is not a 9P server's, to every
+  program (votes 18 and 19, [[dec-2026-12-22-b4-sessions-and-rings]]).
+- `SYS_SET_NONBLOCK` (123) on an end of a hypha sets the mode of that handle alone. Every other
+  file keeps it for the open file, and bit 10 of `SYS_HANDLE_FLAGS_GET` answers whichever holds.
+- The spawn calls look the program up before the files they are to hand over, so with both wrong
+  the answer is the program's. The calls that take files pass up `-T_E_NOMEM` (the child may not
+  hold their memory) and `-T_E_OPNOTSUPP` (a `/srv` file).
+- `poll` on a hypha whose other end is closed answers `POLLIN` with `POLLHUP`.
+
 **`T_CAP_TCB_DIAL` (U, 2026-09-23).** Bit 14 joins the `T_CAP_*` mirror set in
 both userspace copies -- `usr/lib/libthyla-rs/src/lib.rs` and
 `usr/lib/libt/include/thyla/syscall.h` -- alongside the kernel's `CAP_TCB_DIAL`
@@ -526,6 +548,32 @@ an omode bit `SYS_OPEN` alone admits, outside `SYS_WALK_OPEN_OMODE_VALID`, and i
 before a Dev sees it. `T_S_IFSOCK` 0140000 is the stat type of a socket's data or listen
 file. `SYS_POLL` admits `nfds` 0. libt and libthyla-rs have `t_note_dispose` and `T_OINTR`. Pouch's `0070` carries `__NR_note_dispose`.
 
+**Offer and claim (2026-12-22, B-4 vote 5).** `SYS_OFFER` = 144: `end`, an array of
+`struct t_offer_file` (`fd`, `rights`; 8 bytes), `count` 1 to 256, `flags` 0; answers a positive
+number. `SYS_CLAIM` = 145: `end`, `number`, an array of `struct t_claim_file` (`kinds`, `rights`,
+`size`, `fd`, reserved; 24 bytes, read and overwritten), `count`, `flags`
+(`SYS_HANDLE_CLOSE_ON_EXEC`, or `SYS_CLAIM_DROP` = 2 alone, with no array). Kinds are
+`SYS_OFFER_HYPHA` 1 and `SYS_OFFER_WATERHOLE` 2. The contract is [[sub-kernel-mycelium]]'s.
+`SYS__NATIVE_TOP` is 146 and `VIV_NATIVE_CEILING` 145. libt and libthyla-rs have `t_offer` and
+`t_claim`; Pouch has nothing yet.
+
+**The waterhole (2026-12-22, B-4 vote 5).** `SYS_WATERHOLE` = 143: `size`, `flags`
+(`SYS_HANDLE_CLOSE_ON_EXEC` or 0), one fd. `BURROW_MAP_SHARED` = 2 is a flag of
+`SYS_BURROW_MAP_FILE` (126), for a waterhole and nothing else, and does not go with
+`BURROW_MAP_FIXED`. `SYS_WSTAT` of the size sizes one made with 0. The contract is
+[[sub-kernel-waterhole]]'s. `SYS__NATIVE_TOP` was 144 then. libt and libthyla-rs have `t_waterhole`
+and `t_map_shared`; Pouch has nothing yet.
+
+**The hypha (2026-12-22, B-4 vote 5).** `SYS_HYPHA` = 142: `flags` (`SYS_HANDLE_CLOSE_ON_EXEC`
+or 0), `queue_bytes`; answers its two ends in x0 and x1, as `SYS_PIPE` does, but a refusal
+keeps its errno. The contract is [[sub-kernel-hypha]]'s. `SYS__NATIVE_TOP` was 143 then and
+`VIV_NATIVE_CEILING` 142. The same vote gave 143 to the waterhole and 144 and 145 to offer
+and claim. libt and libthyla-rs have `t_hypha`; Pouch has nothing yet.
+ENOMEM is also the held limit's answer (I-32, [[sub-kernel-handle]]): from SYS_HYPHA, and
+from every spawn whose child may not hold the memory of the files it is given. A call in an
+end whose last descriptor another thread closes answers EBADF.
+`T_E_MSGSIZE` = 90 came with it ([[abi-errno]]).
+
 **The note waits (2026-11-03, operator vote 24; 2026-11-04, vote 28).** `SYS_NOTE_WAIT` = 141:
 `how` (`NOTE_WAIT_SUSPEND` 0, `NOTE_WAIT_TAKE` 1, `NOTE_WAIT_POLL` 2, `NOTE_WAIT_PENDING` 3),
 `set`, `rec_va`, `timeout_ns`, and `x4` = `nfds`, read by the poll form alone. The poll form's
@@ -538,9 +586,9 @@ NOTE_BIT_*` for a family, `NOTE_TAKE_TTY_WINCH`, `_SUSP`, `_CONT`, `_QUIT`, `_HU
 `-EAGAIN`, `-EINVAL`, `-EFAULT` (the note stays queued). `SYS_NOTE_DISPOSE`'s flags word
 gained `NOTE_DISP_RESETHAND` 2, `NOTE_DISP_NODEFER` 4 and `NOTE_DISP_MASK(m)` in bits 16..31,
 without a fifth register, since the refusal of unknown bits already made the word
-extensible. A native handler's `x2` is the row's flags. `SYS__NATIVE_TOP` is 142 and
-`VIV_NATIVE_CEILING` 141. 140 is `SYS_ACCOUNT` since the aux join brought corona/async-memory
-(2026-11-05); 142 and 143 are the last below the ceiling assert on `setgid` (144). libt and
+extensible. A native handler's `x2` is the row's flags. `SYS__NATIVE_TOP` was 142 and
+`VIV_NATIVE_CEILING` 141 then. 140 is `SYS_ACCOUNT` since the aux join brought corona/async-memory
+(2026-11-05). libt and
 libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`.
 
 **Merge of main (2026-10-21).** corona/async-memory merged main `cba52ec9f`, so
@@ -1491,7 +1539,8 @@ bounded low half is dropped by a defined conversion.
 ## Descriptor numbers in a failed call (2026-10-14, vote 10)
 
 No answer a native caller sees changed. A failed pipe never installs a
-descriptor, and SYS_PIPE answers -1 exactly as before. For the Linux
+descriptor, and SYS_PIPE answered -1 as before (ENOMEM since vote 22 of 2026-12-22, EMFILE
+for a full table). For the Linux
 phenotype, four answers follow Linux more closely:
 - dup3 onto a number another thread's call holds reserved answers EBUSY
   (Linux's own dup2/dup3 errno for that race).

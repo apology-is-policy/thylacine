@@ -44,6 +44,7 @@
 #include <thylacine/irqfwd.h>           // irqfwd_init (P4-Ib R9 F142)
 #include <thylacine/joey.h>     // joey_run (P3-F)
 #include <thylacine/mmio_handle.h>      // kobj_mmio_init (P4-Ib)
+#include <thylacine/mycelium.h>
 #include <thylacine/pci_handle.h>       // kobj_pci_init (pci-1b)
 #include <thylacine/dma_handle.h>       // kobj_dma_init (P4-Ic5b1b)
 #include <thylacine/page.h>
@@ -62,6 +63,8 @@
 #include <thylacine/dev.h>
 #include <thylacine/9p_attach.h>  // p9_closer_start (FID-LIFECYCLE section 9)
 #include <thylacine/dev9p.h>
+#include <thylacine/hypha.h>
+#include <thylacine/waterhole.h>
 #include <thylacine/pipe.h>
 #include <thylacine/random.h>  // random_seed_from_virtio (Lazarus W3b), kern_random_seeded
 #include <thylacine/types.h>
@@ -580,6 +583,9 @@ void boot_main(void) {
     // 9P-adjacent registrations; both are post-dev_init since they
     // need spoor_init to have run.
     pipe_init();
+    mycelium_init();
+    hypha_init();
+    waterhole_init();
 
     // P4-F: VirtIO MMIO transport probe. Walks DTB for "virtio,mmio"
     // nodes; maps each MMIO range; reads transport identity. Order:

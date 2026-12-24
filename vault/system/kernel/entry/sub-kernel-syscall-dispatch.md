@@ -11,6 +11,7 @@ code:
   - tools/check-arg-width.py
   - kernel/test/test_spawn_cwd.c
   - kernel/test/test_spawn_env.c
+  - kernel/test/test_spawn_root.c
   - kernel/test/test_sys_spawn_full_argv.c
   - kernel/test/test_exec_namespace.c
 audit: hard
@@ -94,14 +95,22 @@ per-core `full_rc`), SYS_WALK_OPEN, the pty watch, SYS_PIPE, SYS_HANDLE_DUP, the
 creates through `allowance_handle_alloc`. They answered the flat -1, or ENOMEM
 (the #80 seam's comment at the walk-open is gone). A revoked allowance answers
 EACCES at the commit, as at the gate (votes M78 and M83, 2026-12-14; above).
-The spawn thunks install into a fresh child's table, which cannot be full, and
-exit on a miss.
+A spawn's files go into the child's table inside `rfork_internal`, before the child is
+published. A child that may not hold their memory is refused there: `handle_table_endow`
+answers -T_E_NOMEM, and every spawn that takes files passes it up (I-32,
+[[sub-kernel-handle]]).
 
 The Linux phenotype's `pipe2` answers the same EMFILE for a full table, and
 ENFILE -- Linux's own answer (`create_pipe_files`) -- for a pipe that cannot
-be made, which the native `SYS_PIPE` passes up as -1
+be made, which the native `SYS_PIPE` answers with ENOMEM (vote 22,
+[[dec-2026-12-22-b4-same-file-again]]; it was -1)
 (`vivarium.pipe2_full_table_and_failed_pipe_answer_apart`, through
 `pipe_fail_creates_for_test`).
+
+`syscall_dispatch`'s own arm for SYS_PIPE turned every refusal into -1 again until audit round 4 of
+B-4 saw it: the kernel tests call `sys_pipe_for_proc` and cannot. A new errno needs a witness that
+makes the system call: `sys_pipe.a_program_reads_the_errno` goes through the dispatcher, and
+`pipe-probe` (through libt) and `pouch-hello-fd` (leg `pipe-full`) fill a real program's table.
 
 ## SYS_WALK_OPEN's crossings answer the Dev's reason (FT-2, 2026-11-30)
 
@@ -381,8 +390,8 @@ with synthetic Procs. The order is load-bearing: both IDENTITY gates (designated
 service, `CAP_HW_CREATE`) run before the claim, because the claim consumes the
 share -- a stranger must never be able to burn one. SET_NONBLOCK calls
 `handle_set_nonblock`, the same helper the phenotype's fcntl(F_SETFL) uses, so
-one function owns the flag word's lock-domain rules; a non-Spoor fd is a no-op
-success, as there.
+one function owns whose flag it is (the open file's, or on a hypha's end the handle's) and the
+flag word's lock-domain rules; a non-Spoor fd is a no-op success, as there.
 
 ## Purpose
 
@@ -688,7 +697,7 @@ redundancy**:
 - **The stamp runs at the thunk, in the child's own thread context, before
   `exec_setup`.** `apply_spawn_perms` (`kernel/syscall.c`) translates the
   parent-vetted bits into their `proc_*` marks in the child, and its placement —
-  before the fd-install loop and before the image is set up, hence before any
+  before the image is set up, hence before any
   user-mode instruction of the child — is the whole point. The naive "spawn, then
   mark the returned pid" pattern leaves a window in which the child, scheduled
   onto another CPU between the parent's spawn-return and its next syscall, reaches
@@ -935,6 +944,50 @@ the entry, so the child is born under that account and receives no handle to it.
 carries the account and no authority beyond naming one the caller already controls
 ([[sub-kernel-accounts]]).
 
+**The spawn's root tail (`SPAWN_EXT_ROOT`; `docs/BROWSER-IPC-DESIGN.md` 10).** The handler reads it
+after every lower tail and resolves the directory last, holding it across the entry: `T_E_BADF`
+for no handle or no read right, `T_E_NOTDIR` for a file, `T_E_INVAL` for a `root_fd` beside
+`SPAWN_ROOT_NONE`. The entry refuses it together with a cwd (`T_E_INVAL`), because a cwd is
+resolved in the spawner's namespace. The program is resolved there too, before the child
+exists. The directory becomes an UNOPENED Spoor first (`stalk_unopened`, [[sub-kernel-stalk]]),
+because a 9P server refuses a walk from an open file (`spawn_root.an_open_directory`). That is no
+lookup: it asks the spawner for no search permission and does not cross a mount on the
+directory, which goes to the child with its `noexec` mark (`spawn_root.the_directory_itself`).
+`rfork_internal` then sets the child's own clone before it publishes the child: `territory_chroot`
+and "/" as the cwd for a directory, `proc_confine` for none ([[sub-kernel-proc]]). An interpreter
+is so looked up in the child's namespace.
+
+**What a confined Proc is refused here** ([[dec-2026-12-22-b4-confinement]]). `SYS_PUTS` answers
+`-T_E_ACCES` before it looks at its arguments: it needs no name, so nothing else stands between
+such a Proc and the terminal a password is typed at. `SYS_ATTACH_9P` and `SYS_ATTACH_9P_SRV`
+answer it too ([[dec-2026-12-22-b4-sessions-and-rings]]): such a Proc could be the server itself,
+over two pipes, and what a client keeps of a server's files is kernel memory in no budget
+([[sub-kernel-ninep-client]]; witness `spawn_root.no_server_of_its_own`). `exec_map_vouched` answers no for every file.
+`SYS_RFORK` and the spawn calls pass up `rfork_internal`'s `-T_E_ACCES`; every other failure of
+SYS_RFORK is still -EAGAIN. SYS_WSTAT asks it for `RIGHT_WRITE` on every axis (below).
+`sys_tty_fd_op_for_proc` answers `-T_E_ACCES` for ACQUIRE, SET_FG and CONT, before the fd is looked
+at: the Proc is in its parent's session (vote 23, [[dec-2026-12-22-b4-same-file-again]]; witness
+`pts.syscall_gates`), and the phenotype's TCSETS on the console answers it EPERM, as it does a Proc of
+another session (`vivarium.ioctl_cons_identity_and_gate`). A new system call that reaches a console, a name or another process without a
+handle has to ask `proc_confined` too.
+
+**A file it was given stays as it was given.** The rights are on the handle, and a second handle to
+the same file would have rights of its own. Four calls could make one, and each is closed:
+SYS_OPEN and SYS_OPEN_CREATE from a file (for every Proc, below); SYS_MOUNT, whose source may be a
+file for the read right, answers a confined Proc `-T_E_ACCES`, because a mounted file has a name and
+a name opens with the user's authority; Loom's `LINK`, which gives it a second name, asks for the
+write right on it ([[sub-kernel-loom]]); and SYS_WEFT_MAP, whose mapping is read and written, asks for
+both rights. SYS_WEFT_MAP asks no right of anybody else ON PURPOSE: libtapestry, SDL, Mesa and
+Lictor open the map file for reading and write through the mapping (witness
+`9p_srvconn_transport.weft_map_of_a_confined`, both ways). SYS_WALK_OPEN refuses an empty name and a
+file, SYS_CHROOT a file. An `O_PATH` handle is born with the write right, so SYS_WSTAT through one is
+allowed: a parent that hands one over gives that.
+
+**A lookup by path without a root is `T_E_NOENT`** in every native call and in the
+phenotype's unlink; a `FROM_ROOT` directory argument of rename and unlink gets it from
+`sys_no_dir`. The older spawn calls answer -1 to every refusal, this one included. Tests:
+`spawn_root.*`, whose `no_path_resolves` runs each call with a root and then without.
+
 ### The identity cape: one admission rule per word, a stamp before publication, two inners (2026-09-23)
 
 The cape (IDENTITY-DESIGN 3.2, HAUL-DESIGN 4.7) enters this file on two ABI
@@ -1063,6 +1116,11 @@ carried at [[sub-pouch-fs]] and [[sub-kernel-dev]]). The old `RIGHT_WRITE` gate
 guarded nothing — the caller can re-walk the path — while breaking POSIX; the #46
 endowed-fd exception is the same rule, a rights-stripped handle passed cross-Proc
 still wstats iff the *receiver* passes the identity check.
+
+A **confined** receiver ([[dec-2026-12-22-b4-confinement]]) is asked for `RIGHT_WRITE` on
+these axes too: it has no path to walk again, so its handle is all the authority there is, and
+a file given to it for reading must not have its mode changed by it, though it runs as the
+file's owner (audit round 2, C2-4; `dev9p.wstat_readonly_fd`).
 
 **`T_WSTAT_SIZE` is the exception: a truncate is content, so it alone demands
 `RIGHT_WRITE`** — the POSIX `ftruncate` model, gated on the open-time W that the
@@ -1232,16 +1290,18 @@ largest datagram and its header is 32 KiB. Past that the user pool
 chain is exempt from both.
 
 What happens when neither has room depends on the file. A file's step may be
-smaller, so it goes on with the 4 KiB of the frame. A conversation's
-(`QTPOLL` on the qid) may not: its bytes can be one datagram, and a cut one is
-lost in part while the caller reads success. That one answers `-T_E_NOMEM` and the
+smaller, so it goes on with the 4 KiB of the frame. A message's
+may not (`spoor_keeps_messages`): a Dev may keep whole messages
+([[sub-kernel-dev]], `whole_messages`), and a conversation's bytes (`QTPOLL` on the qid)
+can be one datagram. A cut one is lost in part while the caller reads success. Such a
+call answers `-T_E_NOMEM` and the
 Dev is not asked. Judge and transfer have the same Spoor in hand, so a number that
 changes hands in between decides nothing. Until 2026-12-23 the
 over-budget transfer was cut for every file, and sixteen threads in
 `recvfrom(64K)` were enough to cut a datagram (B-3k audit K-F2).
 
 There is one staging function each way, `spoor_write_staged` and `spoor_read_staged`,
-on a Spoor the caller holds, at the cursor or at an offset. Each is one STEP of a
+on a file the caller holds, at the cursor or at an offset. Each is one STEP of a
 transfer, and `spoor_rw_user` is the one loop over steps, for SYS_READ, SYS_PREAD,
 SYS_WRITE, SYS_PWRITE (by way of `sys_write_staged` / `sys_read_staged`, which look
 the handle up first) and a guest's readv and writev:
@@ -1251,8 +1311,14 @@ the handle up first) and a guest's readv and writev:
   refuse. A long stream write to netd therefore goes in steps of 32 KiB, every one
   but the first at `P9_DATA_ASK | P9_DATA_REST`, so that an error that stops the
   rest stays standing for the next call (NET-DESIGN 3.5).
+- No message a Dev keeps whole is split: the largest is under `SYS_RW_MAX`, so a longer
+  write reaches the Dev as a first step that is no message, and it refuses that. A read
+  of such a file stages at most the largest message: the stage is the caller's budget for
+  as long as the read waits, and readers that offer long buffers to a channel would
+  otherwise use it up asleep (`sys_hypha.a_read_holds_one_message`).
 - **A write goes on until all of it is taken**, as write(2) has it. A Dev that took
-  some is asked again, and waits, or says why it takes no more. With `O_NONBLOCK` a
+  some is asked again, and waits, or says why it takes no more. With `O_NONBLOCK` (the
+  handle's on a Dev with `read_now`, the open file's on every other) a
   short step is the answer, unless the file is stored: only pipes, `/srv` connections
   and conversations know the flag, and a terminal's server takes what fits and would
   hold the next step.
@@ -1288,7 +1354,7 @@ judged them before, and checks each one's range right before it is used. A gathe
 that comes up short is a fault, because it would send what the heap block held
 before. On the way out a fault costs a stored file nothing: what the caller did get is
 the answer. A conversation's, a pipe's or a terminal's bytes are gone, and the call is
-EFAULT. The cursor goes by the answer, once, after the copy (`spoor_read_at`, then
+EFAULT. The cursor goes by the answer, once, after the copy (`rw_file_read_at`, then
 `spoor_read_done`). Until round 3 of the audit it went by what was read and came back
 (R2K-2), so a peer thread's lseek in between left it negative; and it asked `seekable`,
 which a terminal is (R3K-2). The vector calls are
@@ -1391,10 +1457,10 @@ None owned. The dispatcher operates on the exception frame
 state is the two staging buffers, both stack-local, and a per-process atomic
 byte counter for the heap tier.
 
-Spawn's inherited descriptors count from the call (`sys_bump_inherit_fds`, by
-`handle_endow_spoor`): the parent's close is not the last, however soon it comes. The thunk
-drops the count once the child's slot holds the file, and every un-installed arm closes
-the file as the descriptor it counts as (`sys_spawn_unbump_fds`).
+A spawn looks its program up FIRST, because that can wait on a server of the caller's own, and
+gives its files last (`spawn_files`, `struct handle_endowment`): from the first look at a file
+to its slot in the child nothing waits, and no file is on its way and counted by nobody
+(`sys_hypha.no_file_is_on_its_way`). So a missing program is answered before a bad fd.
 
 ## Concurrency
 
@@ -2131,6 +2197,11 @@ length-first order.) It decides the native word and dispatches:
 - FIXED with a file -> `sys_mmap_fixed_file_for_proc` (arm 2: R or R|X
   through the Image cache, RW as `mmap_eager_copy`'s private copy).
 
+`BURROW_MAP_SHARED` (B-4) goes to none of the three: `map_shared_for_proc` maps the
+memory of a [[sub-kernel-waterhole]] itself, at an address the kernel picks. Its word is
+decided first, before any lookup: X is `-EACCES`; no R, FIXED or a nonzero `addr` is
+`-EINVAL`. Without the flag a waterhole is refused by the cores (`-ENODEV`).
+
 Both Image-cache arms pass `image_lookup_or_create_at` the mapper's space and
 its I-32 verdict (vote 118): a private image's every minted page is charged
 to the space that created the mapping ([[sub-kernel-image]],
@@ -2152,7 +2223,7 @@ cores, with a readable descriptor reaching the `may_back_mapping` floor as the
 control), the window check
 (`mmap_fixed_window`: `[EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP]`), the
 vouching (`exec_map_vouched`: a `may_back_exec` Dev AND a mount not marked
-`MNOEXEC`) and the replace (`burrow_map_fixed` -> `vma_replace_range_in`, the
+`MNOEXEC` AND a Proc that is not confined, `proc_confined`) and the replace (`burrow_map_fixed` -> `vma_replace_range_in`, the
 B-1a' range detach, whose refusal set is the munmap gate's). The prot word
 passes straight through: a `_Static_assert` pins `BURROW_PROT_*` equal to
 `VIV_PROT_*`. One answer does not: the cores refuse an unvouched exec map with
@@ -2233,12 +2304,21 @@ policy, returning a referenced Spoor and the rights an fd for it would carry.
 arms call the resolve half only, so a file they hold privately passes the same
 walk and the same gates a guest open would.
 
-**I/O on a Spoor no fd names.** `spoor_read_on` / `spoor_write_on` hold every gate
-after the handle lookup (CWALKONLY, the positioned seekability and overflow checks,
-the zero length, the missing method, the errno clamp, the cursor advance). The
-native calls reach them through the stage, the vivarium's private Spoors directly,
-and the kernel tests' `sys_{read,write,pread,pwrite}_for_proc` (built with the tests
-only since 2026-12-23) with a lookup and no stage.
+**Only a directory is a base** (vote 21, [[dec-2026-12-22-b4-same-file-again]]). A starting handle
+that is not one answers `-T_E_NOTDIR` before the walk, whatever the path, here and in the create
+core. The walk refused every real name, `.` and `..` already; a path made of slashes has no
+component, so it ended on the base itself, cloned it and opened the clone with the rights of the new
+open (audit round 3 of B-4, A3-1). Witness: `spawn_root.no_path_resolves`.
+
+**One file in a read or a write.** `sys_lookup_rw_file` answers a `struct rw_file`: the
+Spoor, ref-held, and whether THIS handle's calls do not wait, both from one lock hold
+(`handle_get_nowait`). `rw_file_read_at` / `rw_file_write` are every gate after the handle lookup
+(CWALKONLY, the positioned seekability and overflow checks, the zero length, the missing method,
+the errno clamp), and the one place that chooses between the Dev's `read` and `read_now`
+([[sub-kernel-dev]]). The native calls reach them through the stage (above), the kernel tests'
+`sys_{read,write,pread,pwrite}_for_proc` (built with the tests only since 2026-12-23) with a
+lookup and no stage. `spoor_read_on` / `spoor_write_on` are the same body for a Spoor no fd
+names, the vivarium's private ones, and always wait.
 
 **The arms.** `viv_poll_translated` polls each socket through the readiness
 Spoor its socktab row caches (resolved on the socket's first poll; polled via
@@ -2357,7 +2437,8 @@ caller, and the Linux phenotype's arms keep EPERM.
 target through `proc_group_kill`. On a target already terminating that sets
 `PROC_FLAG_EXIT_CLOSE_FORCED` before the death wake, so a final close waiting
 on a 9P server stops waiting and hands the rest to the closer (ARCH 7.9.1 part
-B, [[sub-kernel-death]]); a first kill terminates exactly as before.
+B, [[sub-kernel-death]]); a first kill terminates exactly as before, except that a confined
+Proc's final close is forced by the first one too.
 
 ## SYS_POSTNOTE's walk serves the phenotype's kill family (2026-10-13, S-2)
 
@@ -2609,6 +2690,17 @@ The pattern is reserve, do the work that can fail, install last.
   SYS_PIPE is reserve plus install. A table with one free number now refuses
   before anything is published, where it used to install the read end and
   close it.
+- **hypha** (2026-12-22): `sys_hypha_for_proc` has the same order, both numbers
+  reserved before the hypha is made, then the room for both queues in the held count, so a refused
+  call allocates nothing. It passes each refusal's errno up.
+- **waterhole** (2026-12-22): `sys_waterhole_for_proc` takes the number, then the room in the
+  held count, then the memory. `map_shared_for_proc` is `SYS_BURROW_MAP_FILE`'s fourth arm;
+  `sys_wstat_for_proc` sends a waterhole's size, and only that, to `waterhole_resize_for_proc`.
+- **offer and claim** (2026-12-22): `sys_offer_for_proc` and `sys_claim_for_proc` check the words
+  and leave the rest to [[sub-kernel-mycelium]]. The handlers bound `count` before they allocate,
+  copy the array in once and never read it again. A claim copies it out on 0 and on a mismatch
+  (`told`), not on any other refusal. If that copy fails after a claim, the new handles are closed
+  by number and object, with references held so that no other file can have taken an address.
 
 - **connect**: `viv_sock_connect_dial` takes the socket's ctl Spoor once and
   runs `viv_sock_connect_dial_on` on it. The dial is written to it, and

@@ -272,12 +272,19 @@ structured client API the design rests on):
   (`entries * sizeof(loom_sqe)`), the CQ ring, and the head/tail control words
   for each. `params` reports the Burrow handle + the byte offsets/sizes of each
   region so userspace maps it (the ring memory is the shared Burrow; both sides
-  see the same pages). Returns a new `KObj_Loom` handle. `flags`:
+  see the same pages). Returns a new `KObj_Loom` handle. Beside the ring it makes the
+  entries that hold LINK and DRAIN ops back, and the operations themselves, of each as many
+  as the CQ has entries, in pages that user space never sees. They come from the user pool
+  and are charged with the ring, so no burst takes memory. When none is free, `ENTER` leaves
+  the SQE in the ring. A multishot op keeps its operation from its first shot to its last,
+  also between two shots, when it has no CQ slot: a ring has at most as many streams as its
+  CQ has entries.
+  `flags`:
   `LOOM_SETUP_SQPOLL` (start a `cpu_pinned`-able kernel poll-thread),
   `LOOM_SETUP_CQSIZE`, …
 - `SYS_LOOM_REGISTER(loom_fd, u32 op, const void *arg, u32 nargs) -> r`
-  — `LOOM_REGISTER_HANDLES`: install an array of `KObj_Spoor` handles into the
-  ring's fixed-handle table (the registered-fid / "fixed files" analog); each is
+  — `LOOM_REGISTER_HANDLES`: install an array of `KObj_Spoor` handles, each a
+  file of a 9P server (8.2a), into the ring's fixed-handle table (the registered-fid / "fixed files" analog); each is
   resolved once to `(p9_client *, fid)` + a rights snapshot. A dev9p Spoor's
   staged write-behind run is flushed first and the Spoor stops staging, since
   an op drives its fid straight to the wire (LARDER-DESIGN 12.2 item 4); the
@@ -298,7 +305,15 @@ structured client API the design rests on):
 - `SYS_LOOM_ENTER(loom_fd, u32 to_submit, u32 min_complete, u32 flags) -> n`
   — consume up to `to_submit` SQEs from the SQ (in SQ-index order), dispatch
   each, then block until at least `min_complete` CQEs are available (or return
-  per `LOOM_ENTER_NONBLOCK`; the wait is death-interruptible, #811). With SQPOLL,
+  per `LOOM_ENTER_NONBLOCK`; the wait is death-interruptible, #811). SQEs there was no
+  room for are taken while it waits, as room comes, and counted in `n`: asleep over them
+  it could wait for a completion that depends on one. `to_submit` counts slots of the ring,
+  a dropped one (a bad index) too, so what lies behind them is not touched; and with
+  `min_complete` met nothing more is taken. An op that was accepted and is held for its order
+  is still started when its turn comes. A `min_complete` above the CQ's entries means as many as
+  it holds. Room that the program makes itself, by reaping, is
+  seen when a thread enters: that ENTER tells the ones asleep. A `LINK` binds the next SQE of
+  the ring, whenever it is taken, in the same ENTER or in a later one. With SQPOLL,
   submission is automatic; `ENTER` is used only to wake an idled poll-thread or
   to wait for completions (the zero-syscall steady state).
 
@@ -312,10 +327,10 @@ handler, already gives for the same condition:
 |---|---|
 | params block or a REGISTER array the kernel cannot read or write | `-T_E_FAULT` |
 | a descriptor (the ring's, or one in a HANDLES array) that names nothing, or names something that is not a Loom (ring) or a Spoor (array) | `-T_E_BADF` |
+| a HANDLES entry that is not a file of a 9P server (a pipe, a hypha, the console, a `/srv` connection). No operation can use one, and the ring would keep it open, 64 for each ring, where no budget counts it (operator vote 2026-12-22) | `-T_E_INVAL` |
 | an unknown flag bit (SETUP, ENTER); entries 0, past `LOOM_MAX_ENTRIES` or not a power of two; nargs past the op's cap; an unknown op | `-T_E_INVAL` |
 | a buffer that does not resolve: length 0 or past 4 GiB, a wrapping range, an unmapped VA, memory that is not anonymous or not writable, a range across two VMAs | `-T_E_INVAL` |
-| a HANDLES entry whose 9P client cannot do a deadline receive, on an SQPOLL ring | `-T_E_OPNOTSUPP` |
-| the ring's own allocation (kernel heap or the user page pool), no VA gap for the ring, the per-address-space page cap, a mapping failure, the SQPOLL thread failing to start | `-T_E_NOMEM` |
+| the ring's own allocation (kernel heap or the user page pool), its held-op entries and its operations included, no VA gap for the ring, the per-address-space page cap, a mapping failure, the SQPOLL thread failing to start | `-T_E_NOMEM` |
 | the SQPOLL thread over the Proc's thread cap | `-T_E_AGAIN` |
 | a full handle table | `-T_E_MFILE` |
 | any argument with bits above its declared width (ERRORS.md principle 6) | `-T_E_BADF` for a descriptor, `-T_E_INVAL` otherwise |
@@ -440,6 +455,10 @@ rule below closes it.
   its file type, and one whose type is a directory takes a directory's bound.
   A symlink has no mode to bound. `LINK` makes no new file and
   takes neither rule, like `RENAMEAT`.
+- **From a confined process, `LINK` needs the write right on its source** (`-EACCES`;
+  2026-12-23, BROWSER-IPC-DESIGN 10), and an `O_PATH` handle's does not count. POSIX does not ask for it, and nobody else is asked. But
+  such a process has a file only as far as its handle's rights go, and the new name would open
+  with the user's authority.
 - **Names are checked like the sync twins', on the copy the wire carries.**
   Each child name must be 1 to 255 bytes, hold no `/` or NUL, and not be `.`
   or `..` (`sys_copy_component`'s rule); a bad one answers `-EINVAL` before
@@ -599,7 +618,7 @@ loop:
   if stopping: exit
   sample sq_tail, cq_head, drive_gen  (what the in-flight park must notice)
   drain SQ -> loom_submit_one      (zero-syscall submit; NOP inline, FSYNC async)
-  re-arm MORE-pending multishot ops; admit unblocked chain ops
+  re-arm MORE-pending multishot ops; admit unblocked chain ops, give done ones back
   if async_inflight > 0:
      scan: pump_ready each in-flight client
        a frame read  -> loom_async_complete posted a CQE + woke the CQ
@@ -626,25 +645,31 @@ completion another thread read), an SQE produced or a CQE reaped since the
 loop top, or stop. Each is somebody's event, so a ring whose CQ cannot admit
 does not spin.
 
-**`drive_gen` (as built 2026-10-06).** A completion that another thread reads
-posts its CQE before it records what the completion changes for the ring's
-driver: a multishot op's re-arm, a chain successor's gate. A waiter woken by
-that CQE can re-check before the record, find nothing to re-arm or admit, and
-sleep with nothing left to wake it. A sibling thread's submit can likewise put
-an op on a client the waiter collected before it, between the waiter's client
-hooks and its CQ hook. Each ring keeps a generation, `drive_gen`, bumped under
-`l->lock` by the CQE post, by the completion's state update, and by every op
-that goes in flight (a submit's link, a re-arm claimed). Two CQE posters skip
+**`drive_gen` (as built 2026-10-06, widened 2026-12-23).** A sibling thread's submit can
+put an op on a client the waiter collected before it, between the waiter's client
+hooks and its CQ hook. And a waiter that was refused something, a CQ slot, an op, a held-op
+entry, can find that it came back between its look and its sleep. Each ring keeps a
+generation, `drive_gen`, bumped under `l->lock` by the CQE post, by the completion's state
+update, by every op that goes in flight (a submit's link, a re-arm claimed), and by
+everything that comes back (a reservation, an op, a held-op entry, and the CQ slots the
+program reaped, at the next ENTER: `loom_note_reaps`). Two CQE posters skip
 it, both private-ring only (`loom_private_post_terminal`,
 `loom_provided_deliver`): no `drive_gen` waiter runs on a private ring, whose
 `ENTER` is `loom_private_enter` and whose kthread parks on its own engine
 wait. The `ENTER`'s sleep and the kthread's in-flight park sample it at the
 loop top and sleep only if it has not moved, re-reading it under `l->lock`
-after the CQ hook is filed: a completion after that read flags the hook. The
-completion half predates the fan-in (OPEN-BUGS 2026-10-06 16:20Z); its window
-needs a completer on another CPU between its post and its record, and no test
-reproduces it deterministically. The submit half is the fan-in's own, and a
-test stalls the waiter in that window (`9p_client.loom_enter_sees_a_sibling_submit`).
+after the CQ hook is filed: a completion after that read flags the hook. That holds
+for both sleeps of an `ENTER`, the one with ops in flight and the one for a sibling that is
+mid-submit, which may be at a server for as long as that likes (audit round 6 of B-4).
+
+A completion posts its CQE and records what it changes for the ring (its reservation, a
+re-arm, a chain result) in one hold. Until 2026-12-23 there were two, and a program that
+polled `cq_tail`, took the CQE and entered again between them was refused for a slot
+that was already free, and slept over its own SQE. A host model of the ring with real threads
+finds it in a second; no kernel test does.
+The submit half has one that stalls the waiter in it
+(`9p_client.loom_enter_sees_a_sibling_submit`), and so has an op that a sibling reaps between a
+driver's look and its own reap (`9p_client.loom_held_op_reaps_for_its_own`).
 
 **Lifetime.** The Loom owns the kthread; `loom_free` sets `stopping`, wakes the
 park Rendez, and **joins** the kthread before freeing the ring (the kthread only
@@ -654,9 +679,24 @@ recv (it reads with `recv_now`), so the wake always reaches it. A CQ waiter hold
 wakes the wait-list so no waiter strands.
 
 **`SYS_LOOM_ENTER` on an SQPOLL ring** does **not** submit (the kthread owns
-submission); it wakes the idled kthread (clearing `LOOM_RING_SQ_NEED_WAKEUP`) and,
+submission); it wakes the idled kthread and,
 if `min_complete > 0`, sleeps on the CQ wait-list (death-interruptible, #811)
-until the target is met or nothing more can complete.
+until the target is met or nothing more can complete. It wakes the kthread again before each
+such sleep if work is held: the kthread parks over held work while the CQ is full, and the
+program may have reaped between the first wake and the look. What can still complete is an op in
+flight, a held re-arm or a held chain op. An SQE the kthread has not taken yet is not counted, so
+an `ENTER` right after publishing one can return at once with nothing, and the program asks again.
+`poll(2)` on the ring only waits: a program that reaped while `NEED_WAKEUP` is set enters before it
+polls.
+
+`LOOM_RING_SQ_NEED_WAKEUP` is the kthread's: it sets the flag before it parks and clears it
+when it is awake. Until 2026-12-23 `ENTER` cleared it, and an `ENTER` with nothing new
+for the kthread left it asleep with the flag gone, so that a program going by the flag never
+woke it for its next SQE. And the kthread parked over a chain whose last entry had ended after its
+pass, when the CQ was full: `ENTER` takes a chain that is there for one that can still
+complete, and slept for good. The wake before the sleep ends that too: the kthread gives the entries
+back, which wakes the waiters. Both were there since the poll thread was, and no program in the
+tree went by the flag.
 
 **Invariant.** The CQ wait-list adds **I-9 specialized to the CQ wait-list** —
 no wakeup lost between a waiter's CQ check and its sleep (`CqFlagTracksCq` +

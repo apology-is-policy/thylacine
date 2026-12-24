@@ -1,4 +1,4 @@
-//! The C library's socket calls (usr/lib/pouch/patches 0079 and 0080) over this netd: the
+//! The C library's socket calls (usr/lib/pouch/patches 0079, and 0073 beside it) over this netd: the
 //! real C files, on proc.rs. Run by tools/test-pouch-net.py.
 use super::proc::*;
 use super::wire::*;
@@ -56,6 +56,7 @@ const SO_SNDBUF: i32 = 7;
 const SO_RCVBUF: i32 = 8;
 const SO_KEEPALIVE: i32 = 9;
 const SO_REUSEPORT: i32 = 15;
+const SO_PEERCRED: i32 = 17;
 const SO_ACCEPTCONN: i32 = 30;
 const SO_PROTOCOL: i32 = 38;
 const SO_DOMAIN: i32 = 39;
@@ -134,7 +135,14 @@ extern "C-unwind" {
     fn ty_fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn ty_pthread_setcancelstate(new: i32, old: *mut i32) -> i32;
     fn ty_try(f: *const (), a: *const i64, r: *mut i64) -> i32;
-    fn ty_ask(ip: *const u8, q: *const u8, ql: i32, a: *mut u8, room: i32) -> i32;
+    fn ty_ask(
+        ip: *const [u8; 4],
+        servers: i32,
+        q: *const u8,
+        ql: i32,
+        a: *mut u8,
+        room: i32,
+    ) -> i32;
 }
 
 fn got(r: i64) -> Result<usize, i32> {
@@ -1535,6 +1543,222 @@ fn a_file_is_no_socket() {
     assert_eq!(p.lock().0.open_fds(), 2);
 }
 
+/// The other kinds of socket are the same calls': _pouch_pair.h's rules hold for them.
+#[test]
+fn an_end_of_a_pair_is_told_from_a_conversation() {
+    let p = one();
+    for (accepted, largest) in [(false, 16384), (false, 32768), (true, 4096)] {
+        let s = p.open_end(End {
+            accepted,
+            largest,
+            ..End::default()
+        });
+        let packets = largest == 32768;
+        let kind = if packets { 5 } else { STREAM };
+        assert_eq!(option(s, SOL_SOCKET, SO_TYPE), Ok(kind));
+        assert_eq!(option(s, SOL_SOCKET, SO_DOMAIN), Ok(1));
+        assert_eq!(option(s, SOL_SOCKET, SO_PROTOCOL), Ok(0));
+        assert_eq!(option(s, SOL_SOCKET, SO_ERROR), Ok(0));
+        assert_eq!(option(s, SOL_SOCKET, SO_ACCEPTCONN), Ok(0));
+        let room = option(s, SOL_SOCKET, SO_RCVBUF);
+        assert_eq!(
+            room,
+            if accepted {
+                Err(ENOPROTOOPT)
+            } else {
+                Ok(largest as i32 * 2)
+            }
+        );
+        assert_eq!(option(s, TCP, TCP_NODELAY), Err(ENOPROTOOPT));
+        assert_eq!(set(s, SOL_SOCKET, SO_SNDBUF, 9), Ok(0));
+        assert_eq!(set(s, SOL_SOCKET, SO_BROADCAST, 1), Err(ENOPROTOOPT));
+        assert_eq!(set(s, SOL_SOCKET, SO_REUSEADDR, 1), Err(ENOPROTOOPT));
+        assert_eq!(set(s, TCP, TCP_NODELAY, 1), Err(ENOPROTOOPT));
+        assert_eq!(set(s, IP, IP_PKTINFO, 1), Err(ENOPROTOOPT));
+        assert_eq!(
+            c!(ty_setsockopt(s, SOL_SOCKET, SO_SNDBUF, &9, 3)),
+            Err(EINVAL)
+        );
+
+        let (mut who, mut n) = ([0i32; 3], 12);
+        let r = c!(ty_getsockopt(
+            s,
+            SOL_SOCKET,
+            SO_PEERCRED,
+            who.as_mut_ptr(),
+            &mut n
+        ));
+        assert_eq!(r, if accepted { Ok(0) } else { Err(ENOPROTOOPT) });
+        assert_eq!(who, if accepted { [77, 1000, 1001] } else { [0; 3] });
+
+        for f in [ty_getsockname, ty_getpeername] {
+            let (mut a, mut n) = ([7u8; 16], 16);
+            assert_eq!(c!(f(s, a.as_mut_ptr(), &mut n)), Ok(0));
+            assert_eq!((&a[..3], n), (&[1, 0, 7][..], 2));
+            assert_eq!(c!(f(s, a.as_mut_ptr(), std::ptr::null_mut())), Err(EFAULT));
+        }
+        for how in 0..3 {
+            assert_eq!(c!(ty_shutdown(s, how)), Err(EOPNOTSUPP));
+        }
+        assert_eq!(bind(s, HERE, 0), Err(EOPNOTSUPP));
+        assert_eq!(connect(s, HERE, 1), Err(EOPNOTSUPP));
+        assert_eq!(c!(ty_listen(s, 1)), Err(EOPNOTSUPP));
+        assert_eq!(accept(s), Err(EOPNOTSUPP));
+
+        // It has its peer: a name is refused, one of its own family and any other.
+        let family = [1u8, 0, b'/', 0];
+        let inet = addr(HERE, 9);
+        for (a, n) in [(family.as_ptr(), 4), (inet.as_ptr(), 16)] {
+            assert_eq!(c!(ty_sendto(s, b"abc".as_ptr(), 3, 0, a, n)), Err(EISCONN));
+        }
+        assert_eq!(send(s, b"abc", 0), Ok(3));
+        assert_eq!(send(s, b"abc", 0x80 | NOSIGNAL), Ok(3)); // MSG_EOR
+        assert_eq!(send(s, b"abc", 1), Err(EOPNOTSUPP)); // MSG_OOB
+        let mut b = *b"onetwo";
+        let (x, y) = b.split_at_mut(3);
+        let mut v = [iov(x), iov(y)];
+        let mut m = msg(&mut v);
+        assert_eq!(c!(ty_sendmsg(s, &m, 0)), Ok(6));
+        let mut room = [0u8; 32];
+        (room[0], room[8], room[12]) = (20, 1, 1); // SCM_RIGHTS with one descriptor
+        (m.control, m.controllen) = (room.as_mut_ptr(), 32);
+        assert_eq!(c!(ty_sendmsg(s, &m, 0)), Err(EOPNOTSUPP));
+        let big = pattern(40000);
+        assert_eq!(
+            send(s, &big, 0),
+            if packets { Err(EMSGSIZE) } else { Ok(40000) }
+        );
+        let sent = p.end(s, |e| std::mem::take(&mut e.sent));
+        assert_eq!(sent[..3], [&b"abc"[..], b"abc", b"onetwo"]);
+        let sizes: Vec<usize> = sent[3..].iter().map(|m| m.len()).collect();
+        assert_eq!(
+            sizes,
+            if packets {
+                vec![]
+            } else if accepted {
+                vec![40000]
+            } else {
+                vec![16384, 16384, 7232]
+            }
+        );
+        assert!(packets || sent[3..].concat() == big);
+
+        let put = |b: &[u8]| p.end(s, |e| e.came.push_back(b.to_vec()));
+        put(b"hello");
+        assert_eq!(waiting(s), if accepted { Err(25) } else { Ok(5) });
+        assert_eq!(recv(s, 9, 0), Ok(b"hello".to_vec()));
+        put(b"hello");
+        let (mut a, mut n, mut b) = ([7u8; 16], 16, [0u8; 9]);
+        assert_eq!(
+            c!(ty_recvfrom(s, b.as_mut_ptr(), 9, 0, a.as_mut_ptr(), &mut n)),
+            Ok(5)
+        );
+        assert_eq!((n, a), (0, [7; 16]));
+        put(b"hello");
+        let (mut b, mut room) = ([0u8; 4], [0u8; 64]);
+        let (x, y) = b.split_at_mut(1);
+        let mut v = [iov(x), iov(y)];
+        let mut m = msg(&mut v);
+        (m.name, m.namelen, m.control, m.controllen) = (a.as_mut_ptr(), 16, room.as_mut_ptr(), 64);
+        assert_eq!(c!(ty_recvmsg(s, &mut m, 0x40000000)), Ok(4)); // MSG_CMSG_CLOEXEC
+        assert_eq!((m.namelen, m.controllen), (0, 0));
+        assert_eq!(m.flags, if packets { TRUNC } else { 0 });
+        assert_eq!(&b, b"hell");
+        if !packets {
+            assert_eq!(recv(s, 9, 0), Ok(b"o".to_vec()));
+            put(b"he");
+            put(b"llo");
+            assert_eq!(recv(s, 5, WAITALL), Ok(b"hello".to_vec()));
+        }
+        assert_eq!(recv(s, 9, PEEK), Err(EOPNOTSUPP));
+        let empty = recv(s, 9, DONTWAIT);
+        assert_eq!(empty, Err(if accepted { EOPNOTSUPP } else { EAGAIN }));
+        let mut on = 1;
+        assert_eq!(c!(ty_ioctl(s, FIONBIO, &mut on as *mut i32)), Ok(0));
+        assert_eq!(c!(ty_fcntl(s, F_GETFL)), Ok(0o4002));
+        assert_eq!(recv(s, 9, 0), Err(EAGAIN));
+        assert_eq!(recv(s, 9, DONTWAIT), Err(EAGAIN));
+    }
+    // Nor does a conversation become one of them.
+    let s = socket(STREAM);
+    let (mut who, mut n) = ([0i32; 3], 12);
+    let r = c!(ty_getsockopt(
+        s,
+        SOL_SOCKET,
+        SO_PEERCRED,
+        who.as_mut_ptr(),
+        &mut n
+    ));
+    assert_eq!(r, Err(ENOPROTOOPT));
+    let u = socket(DGRAM);
+    let family = [1u8, 0, b'/', 0];
+    let r = c!(ty_sendto(u, b"abc".as_ptr(), 3, 0, family.as_ptr(), 4));
+    assert_eq!(r, Err(EAFNOSUPPORT));
+    assert_eq!(send(u, b"abc", 1), Err(EOPNOTSUPP));
+    assert_eq!(recv(u, 9, 1), Err(EOPNOTSUPP));
+    assert_eq!(p.lock().0.open_fds(), 5);
+}
+
+/// The address of x, asked for by the resolver.
+const QUESTION: [u8; 19] = [
+    0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'x', 0, 0, 1, 0, 1,
+];
+
+fn ask(servers: &[[u8; 4]]) -> Result<Vec<u8>, i32> {
+    let mut a = vec![0u8; 4800];
+    let n = c!(ty_ask(
+        servers.as_ptr(),
+        servers.len() as i32,
+        QUESTION.as_ptr(),
+        QUESTION.len() as i32,
+        a.as_mut_ptr(),
+        4800,
+    ))?;
+    a.truncate(n);
+    Ok(a)
+}
+
+/// One socket asks two servers, and what counts is who answers: the first is silent, and a
+/// stranger who knows the question is not heard.
+#[test]
+fn two_servers_are_asked_by_one_socket() {
+    let p = one();
+    let ips = [[127, 0, 0, 2], [127, 0, 0, 3], [127, 0, 0, 4]];
+    let [silent, second, stranger] = ips.map(|ip| {
+        let s = socket(DGRAM);
+        bind(s, ip, 53).unwrap();
+        s
+    });
+    let (_, servers) = p.thread(move || {
+        let (mut m, mut from, mut n) = ([0u8; 512], [0u8; 16], 16);
+        let mut ports = Vec::new();
+        for s in [silent, second] {
+            let k = c!(ty_recvfrom(
+                s,
+                m.as_mut_ptr(),
+                512,
+                0,
+                from.as_mut_ptr(),
+                &mut n
+            ));
+            assert_eq!(m[..k.unwrap()], QUESTION);
+            ports.push(name(&from));
+        }
+        assert_eq!(ports[0], ports[1]);
+        let mut answer = QUESTION.to_vec();
+        answer[2] |= 0x80;
+        for (s, last) in [(stranger, b'?'), (second, b'!')] {
+            let a = [&answer[..], &[last]].concat();
+            let r = c!(ty_sendto(s, a.as_ptr(), a.len(), 0, from.as_ptr(), 16));
+            assert_eq!(r, Ok(a.len()));
+        }
+    });
+    let a = ask(&ips[..2]).unwrap();
+    servers.join().unwrap();
+    assert_eq!((a.len(), a[2], a[19]), (20, 0x81, b'!'));
+    assert_eq!(p.lock().0.open_fds(), 3);
+}
+
 #[test]
 fn a_long_answer_comes_over_a_connection() {
     let p = one();
@@ -1542,10 +1766,7 @@ fn a_long_answer_comes_over_a_connection() {
     bind(u, HERE, 53).unwrap();
     bind(l, HERE, 53).unwrap();
     c!(ty_listen(l, 5)).unwrap();
-    let mut q = vec![
-        0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'x', 0, 0, 1, 0, 1,
-    ];
-    let question = q.clone();
+    let question = QUESTION.to_vec();
     let (_, server) = p.thread(move || {
         let (mut m, mut from, mut n) = ([0u8; 512], [0u8; 16], 16);
         let k = c!(ty_recvfrom(
@@ -1575,19 +1796,9 @@ fn a_long_answer_comes_over_a_connection() {
         close(s);
         long
     });
-    let mut a = vec![0u8; 4800];
-    let n = unsafe {
-        ty_ask(
-            HERE.as_ptr(),
-            q.as_mut_ptr(),
-            q.len() as i32,
-            a.as_mut_ptr(),
-            4800,
-        )
-    };
+    let a = ask(&[HERE]).unwrap();
     let long = server.join().unwrap();
-    assert_eq!(n, long.len() as i32);
-    assert!(a[..n as usize] == long);
+    assert!(a == long);
     assert_eq!(p.lock().0.open_fds(), 2);
 }
 

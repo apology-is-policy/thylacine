@@ -23,7 +23,7 @@ pub use ring_abi::{
 };
 use ring_abi::{Params, RingHdr, REGISTER_BUFFERS, REGISTER_HANDLES};
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 use crate::err::{Error, Result};
 use crate::handle::{Handle, Rights};
@@ -444,7 +444,7 @@ impl Ring {
 
     /// Enter the kernel: consume up to `to_submit` queued SQEs, then block until
     /// at least `min_complete` CQEs are available (unless [`ENTER_NONBLOCK`]).
-    /// Returns the number of SQEs consumed. The wait is death-interruptible.
+    /// Returns the number of SQEs accepted. The wait is death-interruptible.
     pub fn enter(&self, to_submit: u32, min_complete: u32, flags: u32) -> Result<i64> {
         let rc = unsafe {
             t_loom_enter(
@@ -489,16 +489,19 @@ impl Ring {
             if let Some(c) = self.reap() {
                 return Ok(c);
             }
-            // The blocking enter guarantees >= 1 CQE; a spurious wakeup (or a
-            // sibling reaper) re-enters non-blocking to make progress.
+            // On a ring without a poll thread the enter brings >= 1 CQE, unless a sibling
+            // reaped it. With one it returns at once until the thread has taken the SQE.
             self.enter(0, 1, ENTER_GETEVENTS)?;
         }
     }
 
     /// `true` if an idled SQPOLL kthread needs a wake-up [`enter`](Ring::enter)
     /// (it set `LOOM_RING_SQ_NEED_WAKEUP`). Always `false` on a non-SQPOLL ring.
+    /// The fence keeps the load behind this thread's own SQ and CQ index stores: read
+    /// before they are visible, a clear flag says nothing.
     #[inline]
     pub fn sq_need_wakeup(&self) -> bool {
+        fence(Ordering::SeqCst);
         self.atom(HDR_FLAGS).load(Ordering::Acquire) & RING_SQ_NEED_WAKEUP != 0
     }
 

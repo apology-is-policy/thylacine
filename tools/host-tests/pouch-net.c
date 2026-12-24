@@ -15,6 +15,8 @@
 #include "syscall.h"
 #include "lookup.h"
 #include "_pouch_fs.h"
+#include "_pouch_pair.h"
+#include "_pouch_signal.h"
 #include "_pouch_socket.h"
 
 extern long k_open(const char *path, size_t len, unsigned omode);
@@ -26,6 +28,7 @@ extern long k_poll(struct pollfd *p, size_t n, int ms);
 extern long k_nonblock(int fd, int on);
 extern long k_dup(int fd, long to, long flags);
 extern long k_flags(int fd, long set);
+extern long k_devclass(int fd);
 extern long k_peer(int fd, void *info);
 extern long k_unknown(long n);
 extern long long k_now(void);
@@ -53,6 +56,7 @@ long host_call(long n, long a, long b, long c, long d, long e)
 	case SYS_thyla_handle_dup_to:    return k_dup((int)a, b, c);
 	case SYS_thyla_handle_flags_get: return k_flags((int)a, -1);
 	case SYS_thyla_handle_flags_set: return k_flags((int)a, b);
+	case SYS_thyla_fd_devclass:      return k_devclass((int)a);
 	case SYS_srv_peer:               return k_peer((int)a, (void *)b);
 	}
 	return k_unknown(n);
@@ -93,6 +97,8 @@ void __pthread_testcancel(void)
 {
 	if (self.state == PTHREAD_CANCEL_ENABLE && k_cancelled()) cancel();
 }
+
+void pthread_testcancel(void) { __pthread_testcancel(); }
 
 int __pthread_setcancelstate(int new, int *old)
 {
@@ -157,6 +163,8 @@ void _pthread_cleanup_pop(struct __ptcb *cb, int run)
 	if (run) cb->__f(cb->__x);
 }
 
+struct sigaction __pouch_sigtab[_NSIG];
+
 int clock_gettime(clockid_t which, struct timespec *t)
 {
 	long long now = k_now();
@@ -172,13 +180,16 @@ unsigned long __pouch_sigset_to_note(const sigset_t *s) { return (unsigned long)
 
 int __get_resolv_conf(struct resolvconf *c, char *s, size_t n) { return (int)k_unknown(-2); }
 
-/* The resolver's sender with one server and one question. */
-int ty_ask(unsigned char ip[4], const unsigned char *q, int ql, unsigned char *a, int room)
+/* The resolver's sender with one question, to `servers` addresses at once. */
+int ty_ask(const unsigned char (*ip)[4], int servers, const unsigned char *q, int ql,
+           unsigned char *a, int room)
 {
-	struct resolvconf c = { .nns = 1, .attempts = 2, .ndots = 1, .timeout = 3 };
+	struct resolvconf c = { .nns = servers, .attempts = 2, .ndots = 1, .timeout = 3 };
 	int n = 0;
-	c.ns[0].family = AF_INET;
-	memcpy(c.ns[0].addr, ip, 4);
+	for (int i = 0; i < servers; i++) {
+		c.ns[i].family = AF_INET;
+		memcpy(c.ns[i].addr, ip[i], 4);
+	}
 	if (__res_msend_rc(1, &q, &ql, &a, &n, room, &c) < 0) return -1;
 	return n;
 }

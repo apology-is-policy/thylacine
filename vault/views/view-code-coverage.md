@@ -65,18 +65,18 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**768 owned · 39 unowned · 807 files (95% owned) · ~14067 unswept lines.**
+**778 owned · 39 unowned · 817 files (95% owned) · ~14067 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **101 files, ~52306 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **102 files, ~52708 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
 | usr/warp-prove | 0 | 1 | 7257 |
-| usr/pouch-hello | 26 | 16 | 3141 |
+| usr/pouch-hello | 27 | 16 | 3141 |
 | usr/ports | 19 | 5 | 1691 |
-| kernel | 198 | 10 | 1237 |
+| kernel | 204 | 10 | 1237 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
-| usr/libthyla-rs | 37 | 1 | 196 |
+| usr/libthyla-rs | 38 | 1 | 196 |
 | arch | 41 | 2 | 146 |
 | usr/lib | 133 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
@@ -118,7 +118,7 @@ Excluded as harness and counted here rather than dropped: **101 files, ~52306 li
 | usr/sntp | 1 | 0 | 0 |
 | usr/susp-mask-child | 1 | 0 | 0 |
 | usr/utopia | 32 | 0 | 0 |
-| usr/view | 2 | 0 | 0 |
+| usr/view | 4 | 0 | 0 |
 | usr/virtio-blk-rw | 1 | 0 | 0 |
 | usr/virtio-gpu | 1 | 0 | 0 |
 | usr/virtio-input | 1 | 0 | 0 |

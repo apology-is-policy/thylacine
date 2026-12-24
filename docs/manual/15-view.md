@@ -2,8 +2,8 @@
 
 `view` places an image in the transcript of the Halcyon pane that runs it.
 The image stays with the surrounding command output and scrolls with it.
-PNG and JPEG files are decoded by the viewer process; files with other
-signatures are passed to `cat`. Use Gallery when the image should occupy a
+PNG and JPEG files are decoded by a separate process that has no access to
+your files; files with other signatures are passed to `cat`. Use Gallery when the image should occupy a
 separate graphical surface.
 
 ## In Practice
@@ -101,8 +101,15 @@ the connecting principal and the token, then accepts a bounded raster into
 that pane's transcript. Closing the pane removes its route; restarting it
 creates a fresh one.
 
-The viewer decodes file bytes in its own process. Halcyon receives dimensions
-and pixel data rather than compressed image syntax. The transcript retains
+`view` does not decode the file itself. It starts `/bin/view-decode`, which
+holds a copy of the image and a connection to `view`, and nothing else: no
+files, no capabilities and no environment. An image made to attack the decoder
+therefore reaches none of your data. `view` ends the decoder when it has
+answered, or after 20 seconds without an answer. If `view` itself is ended, the
+decoder ends with it. Gallery uses the same decoder. `view-decode` is not a
+command to run by hand.
+
+Halcyon receives dimensions and pixel data rather than compressed image syntax. The transcript retains
 that raster within its scrollback budget. Evicting old transcript content can
 therefore remove an old image just as it removes old text.
 

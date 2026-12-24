@@ -171,6 +171,12 @@ struct Spoor *stalk_landed(struct Proc *p, struct Spoor *start,
 // covered directory.
 bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **member0, int *why);
 
+// stalk_unopened -- the directory that handle `h` is open on, as a FRESH, unopened Spoor
+// a Dev lets anybody walk from (Plan 9 cclone). Not a lookup: it asks no permission,
+// crosses no mount, and the union that `h` was opened on stays reachable from it. NULL
+// with *why a positive T_E_* code: the Dev's own refusal, or out of memory.
+struct Spoor *stalk_unopened(struct Spoor *h, int *why);
+
 // stalk_remove_parent -- stalk_err(STALK_REMOVE) plus a report: on success
 // *union_point is set true iff the quarry is a union mount point the resolver
 // left UNCROSSED (UM-7 F3), so the caller must act on the member that HOLDS the

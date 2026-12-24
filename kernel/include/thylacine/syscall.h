@@ -87,11 +87,11 @@ enum {
     SYS_DMA_CREATE  = 6,    // arg: size (x0), rights (x1)
     SYS_DMA_MAP     = 7,    // arg: handle (x0), vaddr (x1), prot (x2)
 
-    // P5-fd-pipe: create a connected Spoor pair via `pipe_create()`,
+    // P5-fd-pipe: create a connected Spoor pair via `pipe_create_charged()`,
     // install both as KOBJ_SPOOR handles in the caller's HandleTable.
     // No arguments; returns the read-end fd in x0 and the write-end fd
-    // in x1. On failure (handle table full, OOM) returns x0 = -1 and
-    // both Spoors are clunked on the way out.
+    // in x1. On failure x0 is -T_E_MFILE (handle table full) or -T_E_NOMEM
+    // (no memory for the pipe) and nothing is held.
     //
     // This is the first userspace consumer of KOBJ_SPOOR. The handle-
     // table release path (handle_release_obj at P5-fd-pipe) calls
@@ -163,6 +163,7 @@ enum {
     //   - an unknown flags bit
     //   - kmalloc OOM for adapter / p9_attached_create handshake failure
     //   - handle table full
+    // -EACCES in a process started with no root, here and in SYS_ATTACH_9P_SRV.
     SYS_ATTACH_9P   = 13,   // arg: tx_fd, rx_fd, aname_va, aname_len, n_uname, flags
 
     // P5-mount-syscall: graft a Spoor's tree at a target path in the
@@ -1508,7 +1509,8 @@ enum {
     // '.'/'..' contained at the base; one Dev at v1.0 -- mount-crossing is
     // stalk-2). Supersedes SYS_WALK_OPEN going forward (which remains as the
     // single-component fast path until its callers migrate).
-    //   x0 = start_fd : a KOBJ_SPOOR handle (RIGHT_READ) OR
+    //   x0 = start_fd : a KOBJ_SPOOR handle (RIGHT_READ) on a directory
+    //                   (-T_E_NOTDIR otherwise, whatever the path) OR
     //                   SYS_WALK_OPEN_FROM_ROOT ((u64)-1) for the Territory root.
     //                   With the sentinel, a RELATIVE path is first joined
     //                   against the LS-4 cwd (`territory_join_cwd`) -- i.e.
@@ -1545,7 +1547,7 @@ enum {
     //   x1 = op      : LOOM_REGISTER_HANDLES (install the fixed-handle table)
     //                  or LOOM_REGISTER_BUFFERS (pin the buffer table, Loom-6).
     //   x2 = arg_va  : LOOM_REGISTER_HANDLES -> user-VA of a u32[nargs] of fds
-    //                  (each must be a KOBJ_SPOOR handle in the caller). The
+    //                  (each must name a file of a 9P server). The
     //                  call REPLACES the whole table (IORING_REGISTER_FILES
     //                  semantics); each registered handle is resolved + its
     //                  rights snapshotted (the I-30 submit-time-pin substrate).
@@ -1556,7 +1558,7 @@ enum {
     // Spoor's write-behind flush failing, or an error an earlier flush latched,
     // returns that errno (-ENOSPC, the server's -EIO, a caught note's -EINTR;
     // operator vote 2026-10-07). -EINVAL otherwise: an unknown op, nargs out of
-    // range, a buffer range that is not one writable anon VMA. loom_fd, op and
+    // range, a listed file that is not a 9P server's, a buffer range that is not one writable anon VMA. loom_fd, op and
     // nargs are refused, never truncated, when they do not fit 32 bits.
     SYS_LOOM_REGISTER = 67,  // arg: loom_fd (x0), op (x1), arg_va (x2), nargs (x3)
 
@@ -1564,13 +1566,18 @@ enum {
     //   x0 = loom_fd      : a KObj_Loom handle.
     //   x1 = to_submit    : consume up to this many SQEs from the SQ (in SQ-index
     //                       order), dispatch each to the 9P engine (async submit
-    //                       + the submit-time pin, docs/LOOM.md 8.5).
+    //                       + the submit-time pin, docs/LOOM.md 8.5). One that
+    //                       finds no room stays in the ring, and is taken in the
+    //                       wait below when there is some.
     //   x2 = min_complete : after submitting, drive the engine reader until at
     //                       least this many CQEs are available to reap (bounded
-    //                       by in-flight ops -- never blocks for completions that
-    //                       cannot arrive). The wait is death-interruptible (#811).
+    //                       by in-flight ops and the CQ's entries -- never blocks for
+    //                       completions that cannot arrive). The wait is
+    //                       death-interruptible (#811).
     //   x3 = flags        : LOOM_ENTER_* (LOOM_ENTER_GETEVENTS / _NONBLOCK).
-    // Returns the number of SQEs consumed (>= 0), -T_E_BADF when loom_fd names
+    // Returns the number of SQEs accepted (>= 0; a slot with a bad index is consumed,
+    // counted in `dropped` and not here; always 0 on an SQPOLL ring; a private ring
+    // counts what it consumed, ASYNC-SERVICE-ABI.md), -T_E_BADF when loom_fd names
     // no ring (a descriptor wider than an index names none), or -T_E_INVAL
     // for an unknown flag; to_submit, min_complete and flags are refused
     // (-T_E_INVAL), never truncated, when they do not fit 32 bits. Per-op
@@ -1734,7 +1741,8 @@ enum {
     //   Tweft). hint_va is reserved (v1.0 ignores it; the kernel picks the VA in
     //   the burrow-attach window). -1 on: bad fd / not a dev9p file / Tweft
     //   failure (e.g. a server with no Tweft handler) / a bad share_id / a share
-    //   that is not the server's to offer / OOM.
+    //   that is not the server's to offer / OOM. The mapping can be written; no
+    //   right is asked for, except of a confined Proc: -T_E_ACCES without the write right.
     SYS_WEFT_MAP = 82,     // arg: data_fd (x0), hint_va (x1)
 
     // Overcommit / I-32 (ARCH section 6.5 "The overcommit model"). A DEDICATED
@@ -1947,7 +1955,8 @@ enum {
     //   controlled by another session is never stolen (-T_E_ACCES); re-
     //   acquiring one's own answers 0 (the second open inherits). A MASTER-
     //   side fd answers -T_E_INVAL. O_NOCTTY lives in the Pouch boundary-
-    //   line (PTY-3): acquisition here is always explicit.
+    //   line (PTY-3): acquisition here is always explicit. ACQUIRE, SET_FG and
+    //   CONT answer -T_E_ACCES in a confined Proc (BROWSER-IPC-DESIGN 10.2).
     SYS_TTY_ACQUIRE = 95,  // arg: slave fd (x0)
 
     // SYS_TTY_SET_FG(fd, pgid) -> 0 / -T_E_ACCES / -T_E_INVAL / -T_E_NOENT
@@ -2313,7 +2322,8 @@ enum {
     //   bounded retry loop. This syscall is that composition, kernel-side.
     //
     //   x0 = start_fd  (hidx_t KOBJ_SPOOR with RIGHT_READ -- a NAVIGATION
-    //                   base, exactly SYS_OPEN's gate; the write-side gate is
+    //                   base, exactly SYS_OPEN's gate, a directory or
+    //                   -T_E_NOTDIR whatever the path; the write-side gate is
     //                   the A-2d W|X check on the RESOLVED parent directory,
     //                   identical to the two-step SYS_OPEN(OPATH) +
     //                   SYS_WALK_CREATE envelope -- OR the FROM_ROOT sentinel
@@ -2363,7 +2373,8 @@ enum {
     //   contract) or -errno: -T_E_INVAL (bad omode/perm, a NUL in the path),
     //   -T_E_FAULT (path_va), -T_E_NAMETOOLONG (the path, or its last
     //   component), -T_E_ISDIR (the leaf rows), -T_E_NOENT (an empty path, or a
-    //   parent prefix missing), -T_E_NOTDIR (prefix component not a dir), -T_E_ACCES
+    //   parent prefix missing), -T_E_NOTDIR (start_fd or a prefix component not a
+    //   dir), -T_E_ACCES
     //   (per-component X / parent W|X denial), -T_E_EEXIST (OEXCL/DMDIR loser,
     //   or the bounded-loop exit), -T_E_LOOP (NOFOLLOW final symlink),
     //   -T_E_OPNOTSUPP (parent Dev cannot create / /srv registry parent),
@@ -2458,7 +2469,11 @@ enum {
     // unregistered, dead or other peer's share (never which); -T_E_INVAL for
     // an inadmissible kind.
     SYS_SEAT_IMPORT = 122,
-    // Open-file nonblocking mode, shared by duplicate handles; fd, boolean.
+    // Whether calls on a file wait; fd, boolean. It is the open file's, so every
+    // handle to that open file shares it, as Unix has it -- except on an end of a
+    // hypha, where it is the handle's: a duplicate and a fork's child start with a
+    // copy, a file handed over at a spawn or by SYS_CLAIM starts waiting, and no
+    // holder can change another's.
     SYS_SET_NONBLOCK = 123,
 
     // B-1a -- the permission ceiling (ARCH 6.5 "The permission ceiling",
@@ -2522,6 +2537,17 @@ enum {
     //   a Dev with no read (-EINVAL), an unknown file size (-EIO), a window
     //   outside the burrow window or over the length cap, no gap, OOM, the VMA
     //   cap (-ENOMEM).
+    //   With BURROW_MAP_SHARED (docs/BROWSER-IPC-DESIGN.md section 5): `length` bytes
+    //   of a waterhole's own memory from `offset`, R or RW, at an address the kernel
+    //   chooses. Only a waterhole has it, and a waterhole maps in no other way
+    //   (-ENODEV both). RW needs the handle's write right, any map its read right
+    //   (-EACCES); X is refused (-EACCES), as is a range past the waterhole's last
+    //   page, one that has no size yet, W without R, and BURROW_MAP_FIXED or an addr
+    //   (-EINVAL). The page tables are built and the whole object is counted against
+    //   the 128 MiB of shared memory one address space may map, for each mapping
+    //   (-ENOMEM, nothing mapped), so no touch of it can fail. The mapping stays as
+    //   made: SYS_BURROW_PROTECT refuses it and SYS_BURROW_DETACH takes it whole. It
+    //   outlives the handle. A fork is refused while one is mapped.
     SYS_BURROW_MAP_FILE = 126,  // arg: fd (x0), offset (x1), length (x2), prot (x3), flags (x4), addr (x5)
 
     // SYS_JIT_CREATE_SEALED(src_va, length, out_va) -> 0 / -errno. CAP_JIT-gated.
@@ -2799,6 +2825,142 @@ enum {
     // getpriority, which has no row (vivarium.c).
     SYS_NOTE_WAIT = 141,
 
+    // SYS_HYPHA(flags, queue_bytes): a two-way channel that keeps message
+    // boundaries (ARCH 18.6; docs/BROWSER-IPC-DESIGN.md section 4). Answers its
+    // two ends in x0 and x1, the lowest free numbers, as SYS_PIPE does; what one
+    // end writes the other reads.
+    //   x0 = flags         SYS_HANDLE_CLOSE_ON_EXEC on both ends, or 0
+    //   x1 = queue_bytes   what each direction queues: 4 KiB to 256 KiB, rounded
+    //                      up to a power of two, or 0 for 64 KiB. Fixed for ever,
+    //                      and all of it exists before the call returns
+    //
+    // An end is an ordinary file for SYS_READ, SYS_WRITE, SYS_POLL, SYS_FSTAT,
+    // SYS_DUP and SYS_CLOSE:
+    //   SYS_WRITE  sends the whole message or nothing. It blocks while the queue
+    //              has no room. -T_E_MSGSIZE: longer than the largest message, 32
+    //              KiB or half the queue if that is less (fstat's blksize).
+    //              -T_E_PIPE with the `pipe` note: the other end is closed. An
+    //              empty message is not sent: 0
+    //   SYS_READ   answers bytes of the first message only; a short read leaves
+    //              the rest for the next. 0 means the other end is closed and all
+    //              it sent has been read
+    //   SYS_POLL   readable: a message, or the end. Writable: the largest message
+    //              would fit. POLLHUP: the other end is closed
+    //   SYS_FSTAT  size: what is left of the first message
+    //   SYS_CLOSE  of the last handle to an end closes it at once: a call another
+    //              thread has in it answers -T_E_BADF
+    // -T_E_AGAIN stands for a wait through a handle that does not wait. That is
+    // each handle's own (SYS_SET_NONBLOCK), whoever else holds the end.
+    // -T_E_NOMEM: a call past 4 KiB that found no kernel buffer. It moved nothing,
+    // where a byte stream's call would have been shortened.
+    //
+    // The kernel does not say who holds the other end. Two processes that both
+    // block in a write and never read wait for each other: code that sends both
+    // ways uses handles that do not wait.
+    //
+    // Returns a negative errno otherwise, with nothing made:
+    //   -T_E_INVAL  another flag, or queue_bytes out of range
+    //   -T_E_MFILE  no two free handle numbers
+    //   -T_E_NOMEM  no memory for the queues, or more than this process may hold:
+    //               a process pays for the queue of every end it has a handle to,
+    //               up to 128 MiB or its page budget if that is smaller. A spawn
+    //               that would give a child more than the child may hold fails with
+    //               the same errno, and there is no child
+    //
+    // Linux's 142 is reboot, which has no row, so a Linux Proc takes ENOSYS before
+    // the native switch (vivarium.c).
+    SYS_HYPHA = 142,
+
+    // SYS_WATERHOLE(size, flags) -> fd: a block of memory that is an open file (ARCH
+    // 18.6; docs/BROWSER-IPC-DESIGN.md section 5). Processes that hold the file map
+    // its memory and see each other's writes. The lowest free number, readable and
+    // writable; a handle with fewer rights (SYS_DUP) gives fewer.
+    //   x0 = size   bytes, up to 128 MiB, or 0 to have it set once by SYS_WSTAT.
+    //               Every page exists, zeroed, before the call returns
+    //   x1 = flags  SYS_HANDLE_CLOSE_ON_EXEC, or 0
+    //
+    //   SYS_BURROW_MAP_FILE  with BURROW_MAP_SHARED maps it. Touching a mapped page
+    //              cannot fail: creating and mapping are what can
+    //   SYS_READ, SYS_WRITE and the positioned calls work at an offset. A read ends at
+    //              the size; a write that reaches it is short, then -T_E_NOSPC
+    //   SYS_WSTAT  of the size gives one created with 0 its size, once. Its own size
+    //              again changes nothing: 0. -T_E_INVAL: another one, or over 128
+    //              MiB. -T_E_BUSY: another process holds the file too, or a spawn is
+    //              passing it to one. -T_E_NOMEM as below. Any other field:
+    //              -T_E_OPNOTSUPP
+    //   SYS_CLOSE  of the last handle, in whatever process, frees the memory but for
+    //              what is mapped, which goes with its last mapping
+    //
+    // Returns a negative errno otherwise, with nothing made:
+    //   -T_E_INVAL  another flag, or a size over 128 MiB
+    //   -T_E_MFILE  no free handle number
+    //   -T_E_NOMEM  no memory, or more than this process may hold: a process pays for
+    //               the whole of every waterhole it has a handle to, in one count with
+    //               its hyphae (SYS_HYPHA)
+    //
+    // Linux's 143 is setregid, which has no row, so a Linux Proc takes ENOSYS before
+    // the native switch (vivarium.c).
+    SYS_WATERHOLE = 143,
+
+    // SYS_OFFER(end, files_va, count, flags) -> number: offers open files on a hypha
+    // (ARCH 18.6; docs/BROWSER-IPC-DESIGN.md section 6). A holder of the OTHER end
+    // takes them with SYS_CLAIM and the number, which the program sends it in a
+    // message. The caller keeps its own handles.
+    //   x0 = end       a hypha end, with RIGHT_WRITE
+    //   x1 = files_va  struct t_offer_file[count]
+    //   x2 = count     1 to SYS_OFFER_FILES_MAX; the group is claimed whole
+    //   x3 = flags     0
+    //
+    // The offer ends when it is claimed, when either side drops it, when this process
+    // closes its last handle to `end` or exits, or when the other end closes. Until
+    // then this process pays for the files as if it had them open.
+    //
+    // Returns the number, which is positive and used once on that hypha, or a negative
+    // errno with nothing offered:
+    //   -T_E_BADF       end is no hypha end with that right; a listed fd is no handle
+    //   -T_E_ACCES      a listed handle lacks RIGHT_TRANSFER or a right to pass on
+    //   -T_E_OPNOTSUPP  a listed handle is not a file that may be offered: only hypha
+    //                   ends and waterholes may
+    //   -T_E_INVAL      a bad count, flag or right; a waterhole that has no size yet
+    //   -T_E_PIPE       the other end is closed. No note is sent
+    //   -T_E_AGAIN      too many files wait: 1024 in this direction, or 65536 in all
+    //                   that this process offered
+    //   -T_E_NOMEM, -T_E_FAULT
+    //
+    // Linux's 144 is setgid, which its row consumes before the native switch
+    // (vivarium.c).
+    SYS_OFFER = 144,
+
+    // SYS_CLAIM(end, number, files_va, count, flags) -> 0: takes the files of an offer
+    // that waits at `end`, all or none, or ends the offer.
+    //   x0 = end       a hypha end, with RIGHT_READ
+    //   x1 = number    what SYS_OFFER answered
+    //   x2 = files_va  struct t_claim_file[count]: what is accepted, then what is there
+    //   x3 = count     the size of the group
+    //   x4 = flags     SYS_HANDLE_CLOSE_ON_EXEC on all of them, or 0
+    //
+    // Each new handle has exactly the rights that were asked for.
+    //
+    // With SYS_CLAIM_DROP alone in flags, and files_va and count 0, the offer ends and
+    // its files go back. The process that made it may do that too, on its own end, for
+    // which it needs RIGHT_WRITE.
+    //
+    // Returns 0, or a negative errno and the offer still waits:
+    //   -T_E_BADF    end is no hypha end with that right
+    //   -T_E_NOENT   no such offer: it was claimed, dropped or has ended, or never was
+    //   -T_E_RANGE   the group has another size
+    //   -T_E_INVAL   a bad count, flag, right or kind, with the array as it was; or a
+    //                file is not what its entry accepts, and then every entry says what
+    //                is there, with an fd of -1
+    //   -T_E_MFILE   fewer free handle numbers than files
+    //   -T_E_NOMEM   no memory, or more than this process may hold (SYS_HYPHA)
+    //   -T_E_FAULT   the array cannot be read; or it cannot be written although it could
+    //                be read, and then the offer is gone and the new handles are closed
+    //
+    // Linux's 145 is setreuid, which has no row, so a Linux Proc takes ENOSYS before the
+    // native switch (vivarium.c).
+    SYS_CLAIM = 145,
+
     // NOT A SYSCALL. One past the highest assigned number, so that
     // VIV_NATIVE_CEILING can be pinned to a value the compiler recomputes
     // rather than to a symbol a person must remember to re-point.
@@ -2815,6 +2977,36 @@ enum {
 };
 
 
+// SYS_OFFER and SYS_CLAIM. ABI: mirrored by libt and libthyla-rs.
+#define SYS_OFFER_FILES_MAX  256u
+struct t_offer_file {
+    u32 fd;
+    u32 rights;         // RIGHT_*: the most that the other side may have
+};
+_Static_assert(sizeof(struct t_offer_file) == 8 &&
+               __builtin_offsetof(struct t_offer_file, rights) == 4, "t_offer_file ABI");
+
+// The kinds of file that can be offered.
+#define SYS_OFFER_HYPHA      1u
+#define SYS_OFFER_WATERHOLE  2u
+#define SYS_OFFER_KINDS_ALL  (SYS_OFFER_HYPHA | SYS_OFFER_WATERHOLE)
+struct t_claim_file {
+    u32 kinds;          // in: SYS_OFFER_* accepted.   out: the one it is
+    u32 rights;         // in: RIGHT_* wanted.         out: those that were offered
+    u64 size;           // in: the largest accepted.   out: its size: a waterhole's own,
+                        //     or the queue that a hypha's end reads from
+    s32 fd;             // in: 0.                      out: the new handle, or -1
+    u32 _reserved;      // 0
+};
+_Static_assert(sizeof(struct t_claim_file) == 24 &&
+               __builtin_offsetof(struct t_claim_file, rights) == 4 &&
+               __builtin_offsetof(struct t_claim_file, size) == 8 &&
+               __builtin_offsetof(struct t_claim_file, fd) == 16, "t_claim_file ABI");
+
+#define SYS_CLAIM_DROP       2u     // beside SYS_HANDLE_CLOSE_ON_EXEC in the flags word
+_Static_assert(SYS_OFFER_FILES_MAX == 256u && SYS_OFFER_HYPHA == 1u &&
+               SYS_OFFER_WATERHOLE == 2u && SYS_CLAIM_DROP == 2u, "offer and claim ABI");
+
 #define SYS_HANDLE_CLOSE_ON_EXEC 1u
 _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
 // SYS_HANDLE_DUP_TO only: x1 is a floor, not a target (B-3b, vote 7).
@@ -2824,8 +3016,8 @@ _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
 #define SYS_HANDLE_MOVE          4u
 // SYS_HANDLE_FLAGS_GET's open-file status, beside bit0 and never accepted by
 // SYS_HANDLE_FLAGS_SET. The open mode is the Spoor's OREAD/OWRITE/ORDWR/OEXEC
-// (0-3; 0-2 are byte-equal to Linux O_RDONLY/O_WRONLY/O_RDWR); NONBLOCK is the
-// open file's CNONBLOCK; APPEND that it was opened SYS_WALK_OPEN_OAPPEND. A
+// (0-3; 0-2 are byte-equal to Linux O_RDONLY/O_WRONLY/O_RDWR); NONBLOCK is what
+// SYS_SET_NONBLOCK set; APPEND that it was opened SYS_WALK_OPEN_OAPPEND. A
 // non-Spoor descriptor reports mode 0 with neither bit.
 #define SYS_HANDLE_STATUS_OMODE_SHIFT 8u
 #define SYS_HANDLE_STATUS_OMODE_MASK  (3u << SYS_HANDLE_STATUS_OMODE_SHIFT)
@@ -3424,7 +3616,25 @@ _Static_assert(__builtin_popcount(SPAWN_PERM_ALL) ==
 // descendant of the spawner's account, so the child's budget can only be narrower.
 // docs/SHARED-MEMORY-ACCOUNTING.md section 13.
 #define SPAWN_EXT_ACCOUNT            (1u << 3)
-#define SPAWN_EXT_FLAGS_ALL          (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT)
+// SPAWN_EXT_ROOT: a struct sys_spawn_ext_root names the child's root: a directory the
+// spawner holds open for reading or to walk from (O_PATH), or none. The child is born with the mounts that can be
+// reached from there and with "/" as its cwd. The program is looked up in the spawner's
+// namespace, its interpreter, if it names one, in the child's. Refused before any child
+// exists: -T_E_BADF for no such handle, -T_E_NOTDIR, -T_E_INVAL together with
+// SPAWN_EXT_CWD or for a root_fd beside SPAWN_ROOT_NONE, and the errno of a server that
+// will not have that directory walked from. Ungated: the child can only end up with less
+// than the spawner has. docs/BROWSER-IPC-DESIGN.md section 10.
+#define SPAWN_EXT_ROOT               (1u << 4)
+#define SPAWN_EXT_FLAGS_ALL          (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT | SPAWN_EXT_ROOT)
+
+// sys_spawn_ext_root.root_flags: no root. Every lookup by path is ENOENT, and the child is
+// confined for its whole life: it cannot turn a file into code, whatever it opens later;
+// SYS_RFORK and SYS_PUTS answer it -T_E_ACCES, and so does SYS_SPAWN_FULL_ARGV for a program
+// it can look up at all (the older spawn calls answer every refusal with -1); SYS_WSTAT asks
+// for the write right whatever it sets; and it is killed when its parent ends, its last close
+// waiting for no server. The threads inside it are its own affair.
+#define SPAWN_ROOT_NONE              (1u << 0)
+#define SPAWN_ROOT_FLAGS_ALL         (SPAWN_ROOT_NONE)
 
 // SYS_SPAWN_FULL_ARGV hardware-allowance descriptor (Menagerie build-arc step
 // 5). The warden fills this in user memory and points sys_spawn_args.
@@ -4128,8 +4338,9 @@ _Static_assert((SYS_WALK_CREATE_DMSRVREMOTE &
 #define BURROW_PROTECT_SEAL 1u
 
 // SYS_BURROW_MAP_FILE flags (x4). FIXED places the window at addr (x5), which
-// is read only under it.
+// is read only under it. SHARED does not go with it.
 #define BURROW_MAP_FIXED    1u
+#define BURROW_MAP_SHARED   2u      // the file's own memory: a waterhole's
 
 // SYS_BURROW_RESERVE align_log2 bounds: 0 means page alignment; otherwise the
 // exponent lies in [12, 30] -- a 4 KiB page up to 1 GiB. The alignment bound is
@@ -4368,6 +4579,21 @@ _Static_assert(__builtin_offsetof(struct sys_spawn_ext_account, account_h) == 0,
 _Static_assert(__builtin_offsetof(struct sys_spawn_ext_account, account_flags) == 4,
                "sys_spawn_ext_account.account_flags at ABI offset 4");
 
+// The SPAWN_EXT_ROOT tail, after every lower tail whose bit is set, else directly after
+// the record.
+struct sys_spawn_ext_root {
+    u32 root_fd;        // the spawner's handle; 0 with SPAWN_ROOT_NONE
+    u32 root_flags;     // SPAWN_ROOT_*; another bit -> -1, the unknown-bits rule
+};
+_Static_assert(sizeof(struct sys_spawn_ext_root) == 8,
+               "struct sys_spawn_ext_root is a SYS_SPAWN_FULL_ARGV ABI type -- "
+               "8 bytes, no implicit padding; tools/check-spawn-args-mirrors.py "
+               "compares its mirrors with it.");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_root, root_fd) == 0,
+               "sys_spawn_ext_root.root_fd at ABI offset 0");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_root, root_flags) == 4,
+               "sys_spawn_ext_root.root_flags at ABI offset 4");
+
 struct exception_context;
 
 // Dispatch entry called from arch/arm64/exception.c::exception_sync_lower_el
@@ -4499,6 +4725,12 @@ s64 sys_open_finish_for_test(struct Proc *p, const char *kpath, u64 klen,
 s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1);
 s64 sys_pci_info_handler(u64 hraw, u64 info_va);
 s64 sys_pci_map_bar_handler(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw);
+s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]);
+s64 sys_waterhole_for_proc(struct Proc *p, u64 size, u64 flags);
+s64 sys_offer_for_proc(struct Proc *p, hidx_t end, const struct t_offer_file *files,
+                       u64 count, u64 flags);
+s64 sys_claim_for_proc(struct Proc *p, hidx_t end, u64 number, struct t_claim_file *files,
+                       u64 count, u64 flags, struct Spoor **got, bool *told);
 int sys_pipe_for_proc(struct Proc *p, hidx_t *out_rd, hidx_t *out_wr);
 s64 sys_postnote_cross_for_test(struct Proc *caller, int target_pid,
                                 const char *name);
@@ -4541,7 +4773,7 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
         const char *cwd, u32 cwd_len, u32 req_threads,
         bool env_set, const char *env_block, u32 env_len,
-        struct MemoryAccount *account);
+        struct MemoryAccount *account, bool root_set, struct Spoor *root);
 int sys_spawn_full_argv_debug_for_proc(struct Proc *p,
         const char *name, size_t name_len,
         const char *argv_data, u32 argv_data_len, u32 argc,
@@ -4568,7 +4800,6 @@ int sys_spawn_full_argv_identity_for_proc(struct Proc *p,
 int sys_spawn_full_argv_validate_req(const struct sys_spawn_args *req);
 int sys_spawn_full_for_proc(struct Proc *p, const char *name, size_t name_len,
                             const u32 *fds, u32 fd_count, caps_t cap_mask);
-void sys_spawn_unbump_fds(struct Proc *p, struct Spoor *const *bumped, u32 n);
 int sys_spawn_with_caps_for_proc(struct Proc *p, const char *name, size_t name_len,
                                  caps_t cap_mask);
 int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name, size_t name_len,

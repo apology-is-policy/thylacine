@@ -115,6 +115,7 @@ pub mod identity;
 pub mod io;
 pub mod jit;
 pub mod loom;
+pub mod mycelium;
 pub mod net;
 pub use ninep;
 pub mod notes;
@@ -210,6 +211,13 @@ pub const T_SYS_NOTE_DISPOSE: u64     = 139;
 // The memory account call, with `account`'s records.
 pub const T_SYS_ACCOUNT: u64          = 140;
 pub const T_SYS_NOTE_WAIT: u64        = 141;
+pub const T_SYS_HYPHA: u64            = 142;
+pub const T_SYS_WATERHOLE: u64        = 143;
+pub const T_SYS_OFFER: u64            = 144;
+pub const T_SYS_CLAIM: u64            = 145;
+pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
+/// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
+pub const T_BURROW_MAP_SHARED: u64    = 2;
 pub const T_SYS_NOTE_MASK: u64        = 48;
 
 // P5-mount-syscall + P5-chroot-syscall + P6-16c-pivot_root: namespace
@@ -356,8 +364,10 @@ pub const T_SYS_PCI_IRQ_INFO: u64 = 120;
 pub const T_SYS_TRUSTED_SEAT: u64 = 121;
 pub const T_SYS_SEAT_IMPORT: u64 = 122;
 pub const T_SYS_SET_NONBLOCK: u64 = 123;
-/// Set open-file nonblocking mode (shared by aliases). EAGAIN means retry after
-/// readiness; a successful write can be short. No authority is added.
+/// Set whether calls on a file wait. It is the open file's, so every handle to it
+/// shares it, except on an end of a hypha, where it is this handle's alone. EAGAIN means
+/// retry after readiness; a successful write can be short, though never on a hypha. No
+/// authority is added.
 pub unsafe fn t_set_nonblock(fd: i64, on: bool) -> i64 {
     let mut result = fd;
     asm!(svc!(), inlateout("x0") result, in("x1") on as u64,
@@ -623,10 +633,17 @@ pub const T_SPAWN_EXT_ENV: u32 = 1 << 2;
 // T_SPAWN_EXT_ACCOUNT: a TSpawnExtAccount names the memory account the child is born
 // under, by a control handle of the spawner's, after every lower tail whose bit is set.
 pub const T_SPAWN_EXT_ACCOUNT: u32 = 1 << 3;
+// T_SPAWN_EXT_ROOT: a TSpawnExtRoot names the child's root, a directory the spawner holds
+// open for reading, or none, after every lower tail whose bit is set. Not with
+// T_SPAWN_EXT_CWD: the child starts at its own "/".
+pub const T_SPAWN_EXT_ROOT: u32 = 1 << 4;
 // Every bit the kernel knows (mirror SPAWN_EXT_FLAGS_ALL); a bit outside it is
 // refused with -1. tools/check-spawn-args-mirrors.py holds the members and this
 // mask to the kernel's.
-pub const T_SPAWN_EXT_FLAGS_ALL: u32 = T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T_SPAWN_EXT_ENV | T_SPAWN_EXT_ACCOUNT;
+pub const T_SPAWN_EXT_FLAGS_ALL: u32 = T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T_SPAWN_EXT_ENV | T_SPAWN_EXT_ACCOUNT | T_SPAWN_EXT_ROOT;
+// No root: the child finds nothing by path, and no file can become code in it or in what
+// descends from it.
+pub const T_SPAWN_ROOT_NONE: u32 = 1 << 0;
 
 /// The T_SPAWN_EXT_CWD tail, directly after the record (mirror
 /// `struct sys_spawn_ext_cwd`; tools/check-spawn-args-mirrors.py compares them).
@@ -673,6 +690,16 @@ pub struct TSpawnExtAccount {
 const _: () = assert!(core::mem::size_of::<TSpawnExtAccount>() == 16);
 const _: () = assert!(core::mem::offset_of!(TSpawnExtAccount, account_flags) == 4);
 const _: () = assert!(core::mem::offset_of!(TSpawnExtAccount, incarnation) == 8);
+
+/// The T_SPAWN_EXT_ROOT tail (mirror `struct sys_spawn_ext_root`;
+/// tools/check-spawn-args-mirrors.py compares the two).
+#[repr(C)]
+pub struct TSpawnExtRoot {
+    pub root_fd: u32,       // 0 with T_SPAWN_ROOT_NONE
+    pub root_flags: u32,    // T_SPAWN_ROOT_NONE or 0
+}
+const _: () = assert!(core::mem::size_of::<TSpawnExtRoot>() == 8);
+const _: () = assert!(core::mem::offset_of!(TSpawnExtRoot, root_flags) == 4);
 
 // VIVARIUM V-1b: pheno_flags bits (mirror SPAWN_PHENO_* in the kernel header).
 pub const T_SPAWN_PHENO_LINUX: u32 = 1 << 0;
@@ -1654,11 +1681,11 @@ pub unsafe fn t_dma_segments(handle: i64, out: &mut [TDmaSeg]) -> i64 {
 // (5fd72f6/3948bd4).
 
 // t_pipe — create a connected Spoor pair. On success, returns the
-// (rd_fd, wr_fd) tuple. On failure (table full / OOM), returns
-// (-1, 0).
+// (rd_fd, wr_fd) tuple. On failure rd is -EMFILE (the table is full) or
+// -ENOMEM (no memory for the pipe), and wr is 0.
 //
 // Both fds are KOBJ_SPOOR handles installed in the caller's table.
-// The 4 KiB ring buffer is shared between them; spoor_clunk on either
+// The ring is shared between them; spoor_clunk on either
 // side propagates EOF to the other.
 #[inline(always)]
 pub unsafe fn t_pipe() -> (i64, i64) {
@@ -1672,6 +1699,104 @@ pub unsafe fn t_pipe() -> (i64, i64) {
         options(nostack)
     );
     (x0, x1)
+}
+
+/// A two-way channel that keeps message boundaries: what one end writes the
+/// other reads, one message at a time. `queue_bytes`: 4 to 256 KiB for each
+/// direction, 0 for 64 KiB. `flags`: T_HANDLE_CLOSE_ON_EXEC or 0. Answers both
+/// ends, or a negative errno in the first with nothing made.
+#[inline(always)]
+pub unsafe fn t_hypha(flags: u64, queue_bytes: u64) -> (i64, i64) {
+    let mut x0 = flags as i64;
+    let mut x1 = queue_bytes as i64;
+    asm!(svc!(), inlateout("x0") x0, inlateout("x1") x1,
+         in("x8") T_SYS_HYPHA, options(nostack));
+    (x0, x1)
+}
+
+/// A block of memory that is an open file: `size` bytes, up to 128 MiB, all of it
+/// there and zeroed, or 0 to give it its size once with t_wstat. `flags`:
+/// T_HANDLE_CLOSE_ON_EXEC or 0. Answers the fd, or a negative errno with nothing made.
+#[inline(always)]
+pub unsafe fn t_waterhole(size: u64, flags: u64) -> i64 {
+    let mut x0 = size as i64;
+    asm!(svc!(), inlateout("x0") x0, in("x1") flags,
+         in("x8") T_SYS_WATERHOLE, options(nostack));
+    x0
+}
+
+/// One file of an offer: `rights` (T_RIGHT_*) is the most the other side may have.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TOfferFile {
+    pub fd: u32,
+    pub rights: u32,
+}
+
+/// One file of a claim: what is accepted, overwritten with what is there.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TClaimFile {
+    /// T_OFFER_*: those accepted, then the one it is.
+    pub kinds: u32,
+    /// T_RIGHT_*: those wanted, then those that were offered.
+    pub rights: u32,
+    /// The largest size accepted, then its size.
+    pub size: u64,
+    /// 0, then the new fd or -1.
+    pub fd: i32,
+    pub reserved: u32,
+}
+const _: () = assert!(core::mem::size_of::<TOfferFile>() == 8);
+const _: () = assert!(core::mem::size_of::<TClaimFile>() == 24);
+
+pub const T_OFFER_HYPHA: u32     = 1;
+pub const T_OFFER_WATERHOLE: u32 = 2;
+/// t_claim's flag that ends an offer: alone, with no files.
+pub const T_CLAIM_DROP: u64      = 2;
+
+/// Offer open files (1 to 256: hypha ends and waterholes, from handles with
+/// T_RIGHT_TRANSFER) to whoever holds the other end of `end`. Answers the number that
+/// t_claim takes, or a negative errno with nothing offered. The offer ends unclaimed
+/// when this process closes its last handle to `end` or exits.
+///
+/// # Safety
+/// `files` must be valid for reads of `count` entries.
+#[inline(always)]
+pub unsafe fn t_offer(end: i64, files: *const TOfferFile, count: usize) -> i64 {
+    let mut x0 = end;
+    asm!(svc!(), inlateout("x0") x0, in("x1") files, in("x2") count, in("x3") 0u64,
+         in("x8") T_SYS_OFFER, options(nostack));
+    x0
+}
+
+/// Take the files of offer `number` that waits at `end`, all or none. Each entry says
+/// what is accepted and is overwritten with what is there and the new fd, which has
+/// exactly the rights asked for. `flags`: T_HANDLE_CLOSE_ON_EXEC or 0; or T_CLAIM_DROP
+/// with a null `files` and a `count` of 0, which ends the offer. Answers 0, or a
+/// negative errno with the offer still waiting.
+///
+/// # Safety
+/// `files` must be valid for reads and writes of `count` entries.
+#[inline(always)]
+pub unsafe fn t_claim(end: i64, number: i64, files: *mut TClaimFile, count: usize,
+                      flags: u64) -> i64 {
+    let mut x0 = end;
+    asm!(svc!(), inlateout("x0") x0, in("x1") number, in("x2") files, in("x3") count,
+         in("x4") flags, in("x8") T_SYS_CLAIM, options(nostack));
+    x0
+}
+
+/// Map `length` bytes of a waterhole's own memory from `offset`, read-only (`prot` 1)
+/// or, through an fd with the write right, read-write (3). Answers the address, or a
+/// negative errno. t_burrow_detach undoes it, whole; it outlives the fd.
+#[inline(always)]
+pub unsafe fn t_map_shared(fd: i64, offset: u64, length: u64, prot: u64) -> i64 {
+    let mut x0 = fd;
+    asm!(svc!(), inlateout("x0") x0, in("x1") offset, in("x2") length, in("x3") prot,
+         in("x4") T_BURROW_MAP_SHARED, in("x5") 0u64,
+         in("x8") T_SYS_BURROW_MAP_FILE, options(nostack));
+    x0
 }
 
 /// Duplicate a descriptor with the requested subset of its current rights.

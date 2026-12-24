@@ -2,14 +2,14 @@
 id: sub-kernel-burrow
 type: sub
 parent: moc-kernel-memory
-title: "The Burrow — a memory object with two refcounts and eight backings"
+title: "The Burrow — a memory object with two refcounts and nine backings"
 code: ["kernel/burrow.c", "kernel/include/thylacine/burrow.h", "kernel/test/test_burrow.c", "kernel/test/test_shared_anon.c"]
 audit: hard
 guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-11-19
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -250,6 +250,10 @@ buddy-rounded count actually billed), and `shared_out`.
   can never be refunded twice — the direction that would inflate a Proc's
   budget. It is reachable **only** from inside a settled drop: there is no
   stand-alone claim and no restore.
+- **The drop that hands its record out** — `burrow_unref_charged`: the same drop for a caller that cannot
+  hold the payer's space still (a Loom's poll thread beside its owner's exec). It returns whose pages and
+  how many, and `proc_page_refund` looks for that space under the process table's lock. The two below are
+  built on it.
 - **The settled drops** — `burrow_unref_settled` / `burrow_unref_settled_in`
   (a handle drop) and `burrow_release_mapping_settled_deferred` (a mapping
   drop, deferred like its unsettled twin) — run the decrement, the `{0,0}` dual
@@ -432,6 +436,16 @@ survivor mints -- is the residue ARCH section 28 I-32 states, bounded per
 survivor by the private images and shared anonymous Burrows it maps.
 
 ### Shared anonymous memory (2026-11-14; operator votes 117 + 119)
+
+`BURROW_TYPE_WATERHOLE` is the memory behind an open file ([[sub-kernel-waterhole]]): the
+sparse pagemap with every page installed at creation, nodes charged to the pool alone, no
+payer. `burrow_create_waterhole` yields every 256 pages, so its caller holds no lock, and
+answers NULL to a thread that is to die. `burrow_map_waterhole` is its only way into a space. It installs every leaf in the
+hold that inserts the VMA, 128 at a time (`mmu_install_user_run`, [[sub-kernel-mmu]]), marks it
+`VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_waterhole_map`), so
+nothing is charged or allocated at a touch. `futex_id` names it and an ANON_SHARED Burrow to a
+futex ([[sub-kernel-torpor]]): a counter's next value, set while the creator's reference is
+the only one, never used again. It is not `shared_out`'s, which is set on a Burrow in use.
 
 `BURROW_TYPE_ANON_SHARED` is the memory a fork shares: the phenotype's
 `MAP_SHARED|MAP_ANONYMOUS` and a shared `/dev/zero` map through a descriptor

@@ -143,7 +143,7 @@ static inline u8 qid_type_to_dtype(u8 qtype) {
                                // instead of sleeping when the op would block. Standard
                                // BYTE semantics (partial read/write is fine; EAGAIN only
                                // when FULLY would-block) -- distinct from CNBFRAME's
-                               // frame-atomic 9P-tx mode above. Per-fd (per-Spoor =
+                               // frame-atomic 9P-tx mode above. Per-Spoor (=
                                // per-open-file-description), copied on the Spoor clone.
 #define CSLOWKNOWN (1u << 8)   // ARCH 8.8.3: CSLOW below has been learned for this open
                                // file, from its Dev's stat type on its first Linux read
@@ -232,8 +232,8 @@ struct Spoor {
                                // closes c. When `ref` reaches 0 with a keep left,
                                // Dev.handover runs. Only a holder of a ref adds a
                                // keep, so once `ref` is 0 this only falls.
-    int           fd_refs;     // handle-table slots naming this Spoor, and a spawn's
-                               // endowments on their way to a child's table, each of
+    int           fd_refs;     // handle-table slots naming this Spoor, and waiting
+                               // offers of it (mycelium.h), each of
                                // which also holds a ref; every other ref (a map,
                                // a mount, a Loom registration, a lock call) is no
                                // descriptor. spoor_fd_ref / spoor_fd_drop.
