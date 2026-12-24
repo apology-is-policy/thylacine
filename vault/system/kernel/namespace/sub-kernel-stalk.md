@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -636,6 +636,11 @@ returning each walked component's full attributes. Then:
   clone, rewind to `ends[0]`, `goto per_component` — the whole resolution
   degrades to the per-component loop with identical results, so its X gates and
   mount split run in order. Leg: `stalk.walk_attrs_unknown_failure`.
+  The re-walk of a prefix, at a mount or link split, takes the same fallback: it
+  binds a fid of its own, which the caller's share can refuse although the batch
+  went through. Until 2026-12-24 it failed closed instead, and a program at its share read
+  `T_E_IO` for any path whose mount point lies two names deep (`/home/NAME`), where
+  `/tmp` gave `T_E_MFILE`. Leg: `stalk.walk_attrs_unknown_mount_split`.
 - **The shape contract** (P-3 SA-11): a full BIND walk must have
   transitioned `nc` (`w->spoor == nc`); partial and query forms must carry
   `w->spoor == NULL`. Violations fail closed — pushing an untransitioned
@@ -909,8 +914,8 @@ authoritative audit-trigger copy):
   battery runs THROUGH the pounce (the fixture implements `walk_attrs`)
   plus the explicit A/B `stalk.pounce_parity_nowa`.
 - **The three-shape lifetime discipline** (detach-vs-clunk on every
-  failure branch; the sentinel intercepted before `walkqid_free` at BOTH
-  call sites; the split re-walk's four exit shapes).
+  failure branch; the sentinel intercepted before `walkqid_free` at ALL
+  THREE call sites; the split re-walk's four exit shapes).
 - **The amode guard**: a new amode must extend the entry guard AND land a
   final-hop arm — a missed arm must fail closed, not skip an open / a
   cross / a parent check (stalk-1 F1).

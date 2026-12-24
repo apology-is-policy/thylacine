@@ -7298,6 +7298,7 @@ static void vpt_fill(u32 n, hidx_t idle, hidx_t full, hidx_t sock) {
     for (u32 i = 0; i < n; i++)
         g_vpt[i] = (struct pollfd){ .fd = i % 7u == 3u ? -1 - (s32)i : idle, .events = POLLIN,
                                     .revents = 0x55 };
+    g_vpt[1].fd      = full;                      // below every disabled entry
     g_vpt[8].fd      = full;
     g_vpt[n - 6].fd  = sock;
     g_vpt[n - 1].fd  = 500;                       // not open
@@ -7339,8 +7340,8 @@ void test_vivarium_poll_translated_long_and_short(void) {
             vpt_fill(n, fd[0], fd[1], fd[2]);
             r[k] = viv_poll_translated(p, g_vpt, n, 0);
             for (u32 i = 0; i < n; i++) {
-                s16 want = i == 8u || i == n - 6u ? POLLIN : i == n - 1u ? POLLNVAL : 0;
-                s32 mine = i == 8u ? fd[1] : i == n - 6u ? fd[2] : i == n - 1u ? 500
+                s16 want = i == 1u || i == 8u || i == n - 6u ? POLLIN : i == n - 1u ? POLLNVAL : 0;
+                s32 mine = i == 1u || i == 8u ? fd[1] : i == n - 6u ? fd[2] : i == n - 1u ? 500
                                    : i % 7u == 3u ? -1 - (s32)i : fd[0];
                 wrong[k] += g_vpt[i].revents != want;
                 back[k]  += g_vpt[i].fd == mine;
@@ -7362,7 +7363,7 @@ void test_vivarium_poll_translated_long_and_short(void) {
 
     TEST_ASSERT(made, "three pipes and a socket");
     for (u32 k = 0; k < 2; k++) {
-        TEST_EXPECT_EQ(r[k], 3ll, "the pipe with a byte, the ready socket, the number not open");
+        TEST_EXPECT_EQ(r[k], 4ll, "the pipe with a byte twice, the ready socket, the number not open");
         TEST_EXPECT_EQ(wrong[k], 0u, "each answer at its own entry, the disabled ones 0");
         TEST_EXPECT_EQ(back[k], lengths[k], "and every fd as the caller gave it");
     }
