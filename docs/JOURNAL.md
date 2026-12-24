@@ -26,7 +26,7 @@ needed the operator.
 ## 2026-12-24 (corona, 11:04Z-11:23Z): Normal mode moves a character caret
 
 - **The frozen view is in use**, `corona/transcript-text` 0020a263d, in session tiles and on the console renderer. Escape freezes what is shown; a block caret moves by character, word, line and object; `v` selects characters. Output, resizes, an application, a clear, a placed image and the program's end change nothing in the view, and one test sends all of them at it through the real producer (`nothing_that_reaches_a_tile_moves_what_its_reader_sees`).
-- **What it replaced is gone**: `select.rs` (794 lines), the transcript's four counters and scroll-line ring, `Tile::resize_selected`, and the 21 tile tests that covered them. The commit is 1,700 lines in and 4,300 out.
+- **What it replaced is gone**: `select.rs` (794 lines), the transcript's four counters and scroll-line ring, `Tile::resize_selected`, and the tests that covered only them (0 of the tile's are gone or replaced, 0 are new). The commit is 1,877 lines in and 4,564 out.
 - **A defect found on the way, S29-426**: a click and Enter laid a block at the surface's width, the render narrower by the indicator's lane. Fixed in both hosts, with a test.
 - **A trap the first test runs showed**: a key before the first render laid text at width 0 and wrapped every character. The laid width is a field of its own now, and before the first render it wraps nothing.
 - **An open synchronized frame held the reader's paint** for up to 150 ms a key. It does not while a view is frozen.
