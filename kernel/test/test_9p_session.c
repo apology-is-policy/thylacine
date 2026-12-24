@@ -15,7 +15,12 @@
 
 #include <thylacine/9p_session.h>
 #include <thylacine/9p_wire.h>
+#include <thylacine/image.h>   // image_cache_evict_idle_for_test
+#include <thylacine/larder.h>
+#include <thylacine/page.h>
 #include <thylacine/types.h>
+
+#include "../../mm/phys.h"
 
 // 4 KiB scratch buffer.
 static u8 g_buf[4096];
@@ -2214,6 +2219,73 @@ void test_9p_session_flush_headroom_grows_table(void) {
     TEST_EXPECT_EQ(after, (u64)(share - 1), "and frees the flush and its victim");
     TEST_EXPECT_EQ((u64)cheld, (u64)share, "control: the share filled");
     TEST_ASSERT(cflen < 0, "control: capped at the share, the Tflush finds no tag");
+}
+
+// What the tables of a session with a user at one end grow by comes out of the user pool, and
+// goes back with the session; the system's costs the pool nothing. Six fid chunks share a page.
+void test_9p_session_tables_are_paid_for(void) {
+    enum { TAGS = 3 * P9_TAG_CHUNK, FIDS = 9 * P9_FID_CHUNK };
+    const u32 per_page = (u32)(PAGE_SIZE / sizeof(struct p9_fid_chunk));
+    static struct p9_session s;
+    u32 paid[2], left[2], filled[2];
+    int grown[2];
+    (void)image_cache_evict_idle_for_test();
+    for (u32 k = 0; k < 2; k++) {
+        TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
+        if (k == 0) p9_session_use_pool(&s);
+        u32 was   = capacity_pool_charged();
+        grown[k]  = p9_session_reserve_tags(&s, TAGS) | p9_session_reserve_fids(&s, FIDS);
+        filled[k] = (u32)p9_session_fill_fids_for_test(&s, FIDS);
+        paid[k]   = capacity_pool_charged() - was;
+        p9_session_destroy(&s);
+        left[k]   = capacity_pool_charged() - was;
+    }
+    TEST_ASSERT(per_page > 1u && per_page < 8u, "premise: nine chunks take two pages");
+    TEST_ASSERT(grown[0] == 0 && grown[1] == 0, "both grow");
+    TEST_ASSERT(filled[0] == FIDS && filled[1] == FIDS, "and every fid has a slot of its own");
+    // The tags' directory is two pages and each chunk one; the fids' directory is one.
+    TEST_EXPECT_EQ(paid[0], 2u + 2u + 1u + 2u, "a user's session: so many pages of the pool");
+    TEST_EXPECT_EQ(left[0], 0u, "and all go back");
+    TEST_EXPECT_EQ(paid[1], 0u, "control: the system's takes none of them");
+}
+
+// A full pool: a session's tables stay as they are, and the caller waits for a tag or hears
+// that there is no memory for a fid. But what others have cached makes room first.
+void test_9p_session_tables_in_a_full_pool(void) {
+    static struct p9_session s;
+    static struct larder cache;
+    static u8 bytes[LARDER_PAGE_SIZE];
+    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
+    p9_session_use_pool(&s);
+    larder_init(&cache);
+    larder_use_pool(&cache);
+    s.ops_max = 2u * P9_TAG_CHUNK;
+    u16 first = P9_NOTAG;
+    u32 ops   = fill_op_share(&s, P9_TAG_CHUNK, &first);
+    size_t fids = p9_session_fill_fids_for_test(&s, P9_FID_CHUNK);
+    (void)image_cache_evict_idle_for_test();
+    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(park);
+    bool no_tag = !p9_session_has_free_tag(&s);
+    enum p9_slot_room full = p9_session_fid_room(&s, true);
+    capacity_pool_unpark_for_test(park);
+    for (u64 i = 0; i < 16; i++)
+        larder_page_install(&cache, larder_gen_snapshot(&cache), 7, i, 1, bytes, sizeof(bytes));
+    u32 cached = cache.page_bufs;
+    park = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(park);
+    enum p9_slot_room room = p9_session_fid_room(&s, true);
+    bool tag  = p9_session_has_free_tag(&s);
+    u32  kept = cache.page_bufs;
+    capacity_pool_unpark_for_test(park);
+    larder_destroy(&cache);
+    p9_session_destroy(&s);
+    TEST_ASSERT(ops == P9_TAG_CHUNK && fids == P9_FID_CHUNK, "the first chunks are full");
+    TEST_ASSERT(no_tag, "with nothing in the pool there is no tag more");
+    TEST_EXPECT_EQ((u64)full, (u64)P9_SLOT_NOMEM, "and no memory for a fid");
+    TEST_EXPECT_EQ(cached, 16u, "control: somebody caches pages");
+    TEST_EXPECT_EQ((u64)room, (u64)P9_SLOT_FREE, "they make room for a fid");
+    TEST_ASSERT(tag && kept < cached, "and for a tag");
 }
 
 // A session whose owner reserved its tags up front never grows again: past them, with

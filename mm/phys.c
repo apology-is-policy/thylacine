@@ -479,6 +479,23 @@ struct page *alloc_user_pages_spare(unsigned order, unsigned flags) {
     return user_block(account_current(), order, flags | KP_NOWAIT, false, false);
 }
 
+static unsigned bytes_order(size_t bytes) {
+    unsigned order = 0;
+    while (((size_t)PAGE_SIZE << order) < bytes) order++;
+    return order;
+}
+
+void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare) {
+    unsigned order = bytes_order(bytes);
+    struct page *pg = spare ? alloc_user_pages_spare(order, flags)
+                            : alloc_user_pages(order, flags, false);
+    return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
+}
+
+void free_user_bytes(void *at, size_t bytes) {
+    if (at) free_pages(pa_to_page(kva_to_pa(at)), bytes_order(bytes));
+}
+
 void free_pages(struct page *p, unsigned order) {
     if (!p) return;
     // B-1a': the pool's ONE return site. Whoever frees a user page -- a

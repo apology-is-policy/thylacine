@@ -1881,6 +1881,8 @@ void test_9p_fid_table_reserve_boundary(void);
 void test_9p_fid_table_handover(void);
 void test_9p_fid_table_hold_slot(void);
 void test_9p_session_flush_headroom_grows_table(void);
+void test_9p_session_tables_are_paid_for(void);
+void test_9p_session_tables_in_a_full_pool(void);
 void test_9p_session_reserved_tags_cap_the_table(void);
 void test_9p_session_reserved_tags_never_admit_notag(void);
 void test_9p_session_sync_owner_index(void);

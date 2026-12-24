@@ -277,6 +277,9 @@ struct p9_session {
     u32                   msize;            // proposed at init, negotiated at Rversion
     u32                   negotiated_msize; // 0 until Rversion arrives
 
+    // What the two tables below grow by is user memory (p9_session_use_pool).
+    bool                  pooled;
+
     // The fid table, indexed by fid number. fids0 is chunk 0 (the root's
     // slot is in it); fid_dir[k] is chunk k for 1 <= k < n_fid_chunks, and
     // fid_dir stays NULL until the first growth. Chunks are kept until
@@ -342,6 +345,11 @@ struct p9_session {
 // =============================================================================
 // Lifecycle.
 // =============================================================================
+
+// The session's tables grow in the user pool from now on, on the account of whoever
+// makes them grow: for a session with a user at either end. Before its first growth;
+// one that has grown stays the kernel's.
+void p9_session_use_pool(struct p9_session *s);
 
 // Initialize a session. `root_fid` is the fid number Tattach will bind; it
 // must lie in the table's first chunk (below P9_FID_CHUNK), so its slot needs

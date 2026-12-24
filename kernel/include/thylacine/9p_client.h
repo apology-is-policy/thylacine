@@ -489,6 +489,13 @@ struct p9_client {
     u32                  unsent_resends;   // sends again of a frame that never left
 };
 
+// The session has a user at one end: what it caches and what its tables grow by is
+// user memory. Before the root is published.
+static inline void p9_client_use_pool(struct p9_client *c) {
+    larder_use_pool(&c->larder);
+    p9_session_use_pool(&c->session);
+}
+
 // Stamp the identity cape on a client no other thread can reach yet: the
 // attach path, before the root Spoor publishes.
 static inline void p9_client_set_cape(struct p9_client *c, u32 uid, u32 gid) {

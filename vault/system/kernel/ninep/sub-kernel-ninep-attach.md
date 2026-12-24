@@ -45,8 +45,8 @@ and `p9_closer.dying_last_close_with_cache_keep`.
 
 ## Whose memory a session is
 
-**Its cache.** `srvconn_attach_dev9p_root` puts the session's Larder on the user pool
-(`larder_use_pool`), while the client is still private, unless the system is at both
+**Its cache and its tables.** `srvconn_attach_dev9p_root` puts the session's Larder and its tag
+and fid tables on the user pool (`p9_client_use_pool`), while the client is still private, unless the system is at both
 ends: the attaching Proc (`who`) is exempt and the conn's poster is
 `PRINCIPAL_SYSTEM`. The attacher alone is the wrong question. Login attaches a user's
 home as the system, and a proxy that runs as the user serves it (audit round 9, F1).

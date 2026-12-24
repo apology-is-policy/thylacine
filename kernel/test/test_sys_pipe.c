@@ -387,7 +387,7 @@ struct pa_seen {
     bool origin, origin_named;   // the root's /proc/<pid>/ns name (dev9p_spoor_origin)
     char origin_dc;
     u32  client_end, server_end; // the session's create ends (M7)
-    bool pooled;                 // its cache is user memory
+    bool pooled;                 // its cache and its tables are user memory
     u32  cost, left;             // pages the pool counts for it: open, and closed
 };
 static u32  g_pa_principal = 0x1234u;
@@ -456,7 +456,7 @@ static struct pa_seen pipe_attach_ex(u64 flags, u64 n_uname, u64 aname_len,
                 r.remote     = rp->client->remote;
                 r.client_end = rp->client->client_end;
                 r.server_end = rp->client->server_end;
-                r.pooled     = rp->client->larder.pooled;
+                r.pooled     = rp->client->larder.pooled && rp->client->session.pooled;
                 const struct Path *on = NULL;
                 r.origin = dev9p_spoor_origin((struct Spoor *)h.obj, &on, &r.origin_dc);
                 r.origin_named = on != NULL;

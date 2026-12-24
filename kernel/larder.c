@@ -12,20 +12,12 @@
 // its tables and pages are user memory, and what the pool refuses is not cached. Both leave l->lock a near-leaf. A table's
 // zeroed array is asked for last: a pool with little left refuses a session on every fill, and
 // should not have the array zeroed for each.
-static unsigned mem_order(size_t bytes) {
-    unsigned order = 0;
-    while (((size_t)PAGE_SIZE << order) < bytes) order++;
-    return order;
-}
 static void *mem_alloc(const struct larder *l, size_t bytes, unsigned flags) {
-    if (!l->pooled) return kmalloc(bytes, flags | KP_NOWAIT);
-    struct page *pg = alloc_user_pages_spare(mem_order(bytes), flags);
-    return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
+    return l->pooled ? alloc_user_bytes(bytes, flags, /*spare=*/true) : kmalloc(bytes, flags | KP_NOWAIT);
 }
 static void mem_free(const struct larder *l, void *at, size_t bytes) {
-    if (!at) return;
-    if (!l->pooled) kfree(at);
-    else free_pages(pa_to_page(kva_to_pa(at)), mem_order(bytes));
+    if (l->pooled) free_user_bytes(at, bytes);
+    else if (at)   kfree(at);
 }
 
 void larder_init(struct larder *l) {

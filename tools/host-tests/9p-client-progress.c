@@ -26,6 +26,9 @@ void kfree(void *p) {
     for(unsigned i=0;i<128;i++) if(allocations[i]==p) {allocations[i]=NULL;free(p);return;}
     fputs("free without allocator ownership\n",stderr);exit(1);
 }
+// The user pool, for a session that uses it: the same memory here.
+void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare) { (void)spare; return kmalloc(bytes, flags); }
+void free_user_bytes(void *at, size_t bytes) { (void)bytes; if (at) kfree(at); }
 void extinction(const char *msg) { fprintf(stderr,"extinction: %s\n",msg);exit(1); }
 void larder_init(struct larder *l) { memset(l,0,sizeof(*l)); }
 void larder_destroy(struct larder *l) { (void)l; }

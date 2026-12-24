@@ -49,6 +49,7 @@
 #include <thylacine/page.h>      // KP_ZERO
 #include <thylacine/types.h>
 
+#include "../mm/phys.h"          // alloc_user_bytes
 #include "../mm/slub.h"
 
 // =============================================================================
@@ -118,17 +119,39 @@ static u32 fid_lowest_free(const struct p9_session *s) {
     return P9_NOFID;
 }
 
+// What the tables grow by. How many requests wait and how many files are open is for
+// the session's users to say, so where they or its server are not the system's
+// (p9_session_use_pool) it is memory of the user pool, on the account of whoever makes
+// the table grow. The caller holds the client's spinlock: neither sleeps, and what the
+// pool reclaims first is under locks below that one.
+static void *table_alloc(const struct p9_session *s, size_t bytes) {
+    return s->pooled ? alloc_user_bytes(bytes, KP_ZERO, /*spare=*/false) : kmalloc(bytes, KP_ZERO);
+}
+static void table_free(const struct p9_session *s, void *at, size_t bytes) {
+    if (s->pooled) free_user_bytes(at, bytes);
+    else           kfree(at);
+}
+#define TAG_DIR_BYTES   (P9_TAG_CHUNKS * sizeof(struct p9_tag_chunk *))
+#define FID_DIR_BYTES   (P9_FID_CHUNKS * sizeof(struct p9_fid_chunk *))
+// A page holds several fid chunks, and is allocated with the first of them.
+#define FID_PAGE_CHUNKS ((u32)(PAGE_SIZE / sizeof(struct p9_fid_chunk)))
+
+void p9_session_use_pool(struct p9_session *s) {
+    // What it has grown by already is the kernel's, and is freed as such.
+    if (!s->tag_dir && !s->fid_dir) s->pooled = true;
+}
+
 // Add a chunk: 0, or -1 at the cap, at fid_alloc_limit, or when an allocation
-// fails. The caller holds the client's spinlock; kmalloc does not sleep. The
-// directory is allocated with the first chunk past fids0.
+// fails. The directory is allocated with the first chunk past fids0.
 static int fid_grow(struct p9_session *s) {
     u32 k = s->n_fid_chunks;
     if (k >= P9_FID_CHUNKS || k * P9_FID_CHUNK >= s->fid_alloc_limit) return -1;
     if (!s->fid_dir) {
-        s->fid_dir = kmalloc(P9_FID_CHUNKS * sizeof(*s->fid_dir), KP_ZERO);
+        s->fid_dir = table_alloc(s, FID_DIR_BYTES);
         if (!s->fid_dir) return -1;
     }
-    struct p9_fid_chunk *ch = kmalloc(sizeof(*ch), KP_ZERO);
+    struct p9_fid_chunk *ch = (k - 1u) % FID_PAGE_CHUNKS ? s->fid_dir[k - 1u] + 1
+                                                         : table_alloc(s, PAGE_SIZE);
     if (!ch) return -1;
     s->fid_dir[k]   = ch;
     s->n_fid_chunks = k + 1;
@@ -346,16 +369,15 @@ static void entry_zero(struct p9_outstanding *e) {
 }
 
 // Add a chunk and return its first tag, or -1 at tag_limit or when an
-// allocation fails. The caller holds the client's spinlock; kmalloc does not
-// sleep. The directory is allocated with the first chunk past tags0.
+// allocation fails. The directory is allocated with the first chunk past tags0.
 static int grow(struct p9_session *s) {
     u32 k = s->n_chunks;
     if (k >= P9_TAG_CHUNKS || k * P9_TAG_CHUNK >= s->tag_limit) return -1;
     if (!s->tag_dir) {
-        s->tag_dir = kmalloc(P9_TAG_CHUNKS * sizeof(*s->tag_dir), KP_ZERO);
+        s->tag_dir = table_alloc(s, TAG_DIR_BYTES);
         if (!s->tag_dir) return -1;
     }
-    struct p9_tag_chunk *ch = kmalloc(sizeof(*ch), KP_ZERO);
+    struct p9_tag_chunk *ch = table_alloc(s, sizeof(*ch));
     if (!ch) return -1;
     s->tag_dir[k] = ch;
     s->n_chunks   = k + 1;
@@ -485,6 +507,7 @@ int p9_session_init(struct p9_session *s, u32 root_fid, u32 msize) {
     s->root_fid         = root_fid;
     s->msize            = msize;
     s->negotiated_msize = 0;
+    s->pooled           = false;
     s->fid_dir          = NULL;
     s->n_fid_chunks     = 1;
     s->fid_alloc_limit  = P9_SESSION_FIDS_MAX;
@@ -518,8 +541,8 @@ void p9_session_destroy(struct p9_session *s) {
     s->state            = P9_SESS_CLOSED;
     fid_charges_drop_all(s);
     if (s->fid_dir) {
-        for (u32 k = 1; k < s->n_fid_chunks; k++) kfree(s->fid_dir[k]);
-        kfree(s->fid_dir);
+        for (u32 k = 1; k < s->n_fid_chunks; k += FID_PAGE_CHUNKS) table_free(s, s->fid_dir[k], PAGE_SIZE);
+        table_free(s, s->fid_dir, FID_DIR_BYTES);
         s->fid_dir = NULL;
     }
     s->n_fid_chunks     = 1;
@@ -528,8 +551,8 @@ void p9_session_destroy(struct p9_session *s) {
     s->tags0.n_active   = 0;
     s->tags0.n_sync     = 0;
     if (s->tag_dir) {
-        for (u32 k = 1; k < s->n_chunks; k++) kfree(s->tag_dir[k]);
-        kfree(s->tag_dir);
+        for (u32 k = 1; k < s->n_chunks; k++) table_free(s, s->tag_dir[k], sizeof(*s->tag_dir[k]));
+        table_free(s, s->tag_dir, TAG_DIR_BYTES);
         s->tag_dir = NULL;
     }
     s->n_chunks         = 1;

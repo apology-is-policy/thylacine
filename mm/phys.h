@@ -122,6 +122,12 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
 // nothing, so a caller may hold a spinlock. The caller's account is the sponsor.
 struct page *alloc_user_pages_spare(unsigned order, unsigned flags);
 
+// Kernel data that a user pays for: `bytes` rounded up to 2^n pages of the pool, on the
+// caller's account, never exempt. `spare`: from what is free now, as above; else a refusal
+// reclaims first. Neither sleeps. free_user_bytes takes the same `bytes`; NULL is nothing.
+void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare);
+void free_user_bytes(void *at, size_t bytes);
+
 // The kernel memory a user Proc's existence costs that is not a user page (a
 // thread's kernel stack and slot, ARCH 7.3.5): charged to the same pool, with
 // the same bound and the same reclaim under pressure, by its owner, who keeps

@@ -384,7 +384,7 @@ the remote mark): then it relays somebody else's words. Any other session has a 
 its owner likes: two pipes and no capability serve one, the server's own answer
 makes a file cacheable, and there is no limit on how many sessions there are. So
 both attaches ([[sub-kernel-ninep-attach]], `sys_attach_9p_for_proc`) call
-`larder_use_pool` for it before the first fill, and from
+`p9_client_use_pool`, and that `larder_use_pool`, for it before the first fill, and from
 then on the tables and pages are user pages: `mem_alloc` takes them with
 `alloc_user_pages_spare`, on the account of whoever fills, and `mem_free` gives
 them back at `larder_destroy`. What the pool refuses is not cached. The fill holds

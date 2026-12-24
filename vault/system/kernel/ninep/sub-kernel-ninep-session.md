@@ -60,7 +60,8 @@ charge; a taken-back Tclunk's fid, bound again, stays charged to nobody.
 A fid's number is its slot. The table holds one state per number -- `P9_FID_FREE`,
 `P9_FID_RESERVED`, `P9_FID_BOUND` -- in `struct p9_fid_chunk`s of `P9_FID_CHUNK` = 64
 (`state[]` + `n_used`): `fids0` inline, `fid_dir` (64 chunk pointers) allocated with the
-first growth, `n_fid_chunks` allocated, every chunk kept until destroy. Every slot not FREE
+first growth, `n_fid_chunks` allocated, every chunk kept until destroy. A page holds
+several chunks: it is allocated with the first of them, and freed as one. Every slot not FREE
 lies in an allocated chunk and is counted once, in `n_bound_fids` or `n_reserved_slots`.
 The root's slot is `root_fid`, which `p9_session_init` requires below 64; the Rattach binds
 it (`fid_bind_root`), and nothing reserves a slot before the session is OPEN.
@@ -377,6 +378,20 @@ walk_nwname && new_fid != P9_NOFID`) — correct 9P2000.L partial-walk
 semantics, required by the multi-name POUNCE. The plain TWALK arm still
 binds unconditionally (its callers send 0/1 names, where partial cannot
 exist — the deferred refinement is noted in place).
+
+## Who pays for the tables (2026-12-24, audit round 12, F2; ARCH 21.11 part 1)
+
+A program decides how many requests wait and how many files are open, and its server how
+long: up to 1 MiB of tag chunks and 11 pages of fid chunks a session, kept until its end.
+`p9_session_use_pool`, called with the Larder's mark (`p9_client_use_pool`, at both attach
+sites, [[sub-kernel-ninep-attach]]), makes both tables grow in the user pool, on the account
+of whoever makes them grow (`table_alloc`, `alloc_user_bytes` in [[sub-kernel-mm-phys]]). The
+pool reclaims before it refuses, under `c->lock`: a user's 65th open file may cost somebody's
+cached page, not an error. Refused, a tag is waited for (64 are in the session itself) and a
+walk waits or answers ENOMEM. A session that has already grown keeps the kernel's memory, so
+a free always matches its allocation. Loom's service sessions reserve their tables up front
+and are charged there. Tests: `9p_session.tables_are_paid_for`, `9p_session.tables_in_a_full_pool`,
+and both `whose_cache` tests ask the mark.
 
 ## Data structures
 

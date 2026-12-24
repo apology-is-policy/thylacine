@@ -167,6 +167,11 @@ A kernel thread preempted inside its last try leaves every magazine off until it
 which costs speed alone. Witnesses: `phys.parked_blocks_come_back`, and for the race the host model
 ([[gate-magazines-tsan]]), whose zone has no page more than its owners can hold.
 
+**Kernel data that a user pays for.** `alloc_user_bytes(bytes, flags, spare)` and
+`free_user_bytes` give a block of the pool by its size in bytes and its address in the direct
+map, for the caller's account: a Larder's tables and pages ([[sub-kernel-larder]], `spare`) and a
+9P session's tables ([[sub-kernel-ninep-session]], which may reclaim first).
+
 **The account ledger (MM-1).** `alloc_user_pages` sponsors its block to the current account and `alloc_user_pages_for` to a named one. `free_pages` refunds it before clearing PG_USER, since the ledger reads that flag. `struct page` stays 48 bytes: `holder` is a union of `slab_cache` and `sponsor`, told apart by PG_SLAB and PG_SPONSORED. [[sub-kernel-accounts]]. `phys_block_pages_for_test` walks every frame so a test can hold the ledger to the blocks that exist, and `holder` is the one overlay in `struct page`, its flags saying which member it is.
 
 ## Data structures

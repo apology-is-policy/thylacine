@@ -2420,7 +2420,7 @@ struct sc_cape_seen {
     int  err;
     bool origin, origin_is_conn_name;   // the root's /proc/<pid>/ns name
     char origin_dc;
-    bool pooled;                 // its cache is user memory
+    bool pooled;                 // its cache and its tables are user memory
     u32  cost, left;             // pages the pool counts for it: open, and closed (the syscall fixture)
 };
 static u32 g_sc_principal = 0x1234u;
@@ -2798,7 +2798,7 @@ static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool se
                 r.remote = rp->client->remote;
                 r.uid    = rp->client->cape_uid;
                 r.gid    = rp->client->cape_gid;
-                r.pooled = rp->client->larder.pooled;
+                r.pooled = rp->client->larder.pooled && rp->client->session.pooled;
                 const struct Path *on = NULL;
                 r.origin = dev9p_spoor_origin((struct Spoor *)h.obj, &on, &r.origin_dc);
                 r.origin_is_conn_name = on != NULL && on == g_sc_conn_name;

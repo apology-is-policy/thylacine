@@ -20,7 +20,8 @@ zone's, and the slab's ([[lock-kmem-cache]]) when the last page of a dead accoun
 frees the account. All are leaves. Above it stands `g_pooled_lock` (larder.c), which
 guards the list of the sessions on the pool: `larder_reclaim` holds it while it compares
 them (`page_bufs`, read without their locks) and takes one `l->lock` at a time. An allocator's caller may hold `as->lock` there, and nobody
-may hold an `l->lock`, which is why a fill never reclaims. One edge comes down to it: `c->lock` -> `l->lock`, where an op that lost its
+may hold an `l->lock`, which is why a fill never reclaims. It may hold a `c->lock` too: a 9P
+session's tables grow under one ([[lock-9p-client-c-lock]]). One edge comes down to it: `c->lock` -> `l->lock`, where an op that lost its
 owner forgets the Larder (9p_client.c, three sites, one store each). Nothing takes them
 the other way (an RPC that takes
 `c->lock` runs entirely outside it — the #360 lock-across-sleep rule),

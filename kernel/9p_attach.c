@@ -519,7 +519,7 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
         // as the user serves.
         if (!proc_resource_exempt(who) || cn->server_principal != PRINCIPAL_SYSTEM ||
             srvconn_cape(cn) || srvconn_remote(cn))
-            larder_use_pool(&att->client->larder);
+            p9_client_use_pool(att->client);
     }
     p9_attached_take_charge(att, &charge);
 
