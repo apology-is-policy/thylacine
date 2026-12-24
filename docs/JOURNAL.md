@@ -22,6 +22,27 @@ needed the operator.
 
 
 ---
+## 2026-12-24, 16:15Z to 16:45Z (leda): a guarantee that rested on memory nobody could use up
+
+Eleventh run, on Opus 5.6, branch thylacine-leda, 4a16f3e3d to the commit that adds this entry, which is the only change to the branch. The work is on the private branches over it: parked-blocks 8b76b4dfb and, over that, reply-in-place 71be236ad. Nothing is pushed or on `main`. B-4's last gate before the landing, 50 boots in two lanes and three pictures, has run on the Mac since 16:23Z; 14 of 14 boots so far are green.
+
+**Round 13** (static, one reviewer, the author's own family) read the fixes of round 12 and the tables that a 9P session's users now pay for: 0 P0, 0 P1, 2 P2, 4 P3. Both P2 were made by fixes of the day before.
+
+**The bound on a cache's hand had a second end.** d18b67e44 let the hand stop after 1,024 looks and take the oldest entry it had passed, and left it standing there. The next thousand fills then took, one by one, the entries that had just been spared. The reviewer replayed it: with 27,000 hot pages, 281 requests a round where `main` has 4. The hand goes on from where it stopped looking now. A bound on a loop is two statements, what it returns and where the next one starts, and only the first had been written down or tested.
+
+**The tag table's guarantee.** ARCH 21.11 promises that a waiting call gets a tag and that a Tflush always finds one, "short of a chunk the kernel cannot allocate". Yesterday that meant an empty kernel heap. Since the chunks come out of the user pool it means a full pool, which any user can bring about: 64 tags held by requests that the server sits on, and the next call waits without end, also after the memory has come back, because nothing tells it. The author found the first half reading the change again beside the round, the reviewer both. The shares are of the table as it stands now: ops hold half of it, async ops a quarter, and a full share makes it grow. `specs/tag_pool.tla` has a table that may never grow. The old form fails both properties there, the new one none (668 states). A call that waits for want of memory asks again every 100 ms, as Plan 9's `resrcwait` does.
+
+**Three smaller ones.** The system's own processes were refused memory on a user's session, against the floor's rule. The pool's reclaim could run under the one lock that every poll in the machine takes. And, on `main` too, a server that falls silent keeps a kernel thread that nobody paid for; the session's price has it now.
+
+**Declined:** a bound of its own for the walk along a hash chain. The insert bounds the chain and a test checks it; a find that gave up quietly would hide a broken one.
+
+**The planted faults.** 15 of the first 15 judged on the older tree are red by their own test. Three did not build: they left a variable unused, and `-Werror` refused them. The rest will run on the new tip, all 35 of the old list compile beforehand now.
+
+**Three slips in the tools, none of which reached a result.** The fault list on the Pi was replaced while a run read it, and put back before the run came to a fault that differed. A script was edited while bash was executing it; the local half was stopped and the results fetched by hand. And in zsh `$P:leda-next` means "$P in lower case, then eda-next": two copies of the sources landed in a folder of that name in this worktree and in a private clone, and were removed. A run gets a copy of its script now.
+
+**Open.** 71be236ad compiles and its host fixtures are green with every mutant; its first boot is running. Round 14 on these fixes is owed, since a wait changed; the brief is written.
+
+---
 ## 2026-12-24, later that evening (leda): the first boot of the reply change is red, and the walk that round 11 found is measured
 
 Tenth run, on Opus 5.6, branch thylacine-leda, ea6eb05c9 to the commit that adds this entry, which is the only change to the branch. The work is on the private branches over it: parked-blocks d18b67e44 and, over that, reply-in-place d7f706c97. Nothing is pushed or on `main`. The Mac is corona's, and B-4 is next in its queue.
