@@ -2446,7 +2446,7 @@ void test_9p_session_sync_owner_index(void) {
     p9_session_destroy(&s);
 
     TEST_EXPECT_EQ((u64)held, (u64)(2u * P9_TAG_CHUNK + 1u), "three chunks of ops");
-    TEST_EXPECT_EQ((u64)chunks, 3ull, "the table grew to three chunks");
+    TEST_EXPECT_EQ((u64)chunks, 5ull, "premise: grown for them, to where ops hold less than half");
     TEST_ASSERT(areg && sreg, "both owners register on active tags");
     TEST_ASSERT(idle, "an owner does not register on a tag with no op");
     TEST_ASSERT(found, "the walk finds the sync owner in the grown chunk");
