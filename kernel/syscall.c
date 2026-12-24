@@ -2210,9 +2210,9 @@ s64 sys_pwrite_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off) {
 //                 For KOBJ_SPOOR handles the release routes to
 //                 spoor_clunk_rc.
 //
-// SYS_DUP(oldfd, new_rights) → new fd (>=0) on success, -1 on bad
-//                              oldfd / rights elevation / table-full.
-//                              handle_dup's RightsCeiling check
+// SYS_DUP(oldfd, new_rights) → new fd (>=0) on success, -T_E_MFILE on a
+//                              full table, -1 on bad oldfd / rights
+//                              elevation. handle_dup's RightsCeiling check
 //                              rejects new_rights that aren't a
 //                              subset of oldfd's rights. For
 //                              KOBJ_SPOOR the acquire path calls

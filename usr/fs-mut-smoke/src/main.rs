@@ -98,10 +98,22 @@ const EMFILE: i64 = -24;
 // What a one-step walk-and-open with OTRUNC of B answers with the table full, and
 // the dup that filled it.
 fn no_number_left() -> Option<(i64, i64)> {
-    let dir = File::open(SUB).ok()?;
+    // From a handle nobody opened: a walk from an opened directory is refused
+    // (EINVAL) before the number is asked for.
+    let dir = unsafe {
+        libthyla_rs::t_open(
+            libthyla_rs::T_WALK_OPEN_FROM_ROOT,
+            SUB.as_ptr(),
+            SUB.len(),
+            libthyla_rs::T_OPATH,
+        )
+    };
+    if dir < 0 {
+        return None;
+    }
     let mut taken = Vec::with_capacity(1024);
     let last = loop {
-        let fd = unsafe { libthyla_rs::t_dup(dir.as_raw_fd() as i64, libthyla_rs::T_RIGHT_READ) };
+        let fd = unsafe { libthyla_rs::t_dup(dir, libthyla_rs::T_RIGHT_READ) };
         if fd < 0 || taken.len() >= 1024 {
             break fd;
         }
@@ -110,7 +122,7 @@ fn no_number_left() -> Option<(i64, i64)> {
     let name = b"b.txt";
     let got = unsafe {
         libthyla_rs::t_walk_open(
-            dir.as_raw_fd() as i64,
+            dir,
             name.as_ptr(),
             name.len(),
             libthyla_rs::T_OWRITE | libthyla_rs::T_OTRUNC,
@@ -119,6 +131,7 @@ fn no_number_left() -> Option<(i64, i64)> {
     if got >= 0 {
         taken.push(got);
     }
+    taken.push(dir);
     for fd in taken {
         unsafe { libthyla_rs::t_close(fd) };
     }
@@ -342,7 +355,11 @@ pub extern "C" fn rs_main() -> i64 {
 
     // An open that finds every number taken is refused before it reaches the
     // server, so the truncate it asked for has not happened.
-    c.ok("no number left", no_number_left() == Some((EMFILE, EMFILE)));
+    let full = no_number_left();
+    c.ok("no number left", full == Some((EMFILE, EMFILE)));
+    if full != Some((EMFILE, EMFILE)) {
+        t_putstr(&format!("fs-mut-smoke: the dup and the open answered {:?}\n", full));
+    }
     c.ok("a refused open truncates nothing", read_all(B).as_deref() == Some(PAYLOAD));
 
     // remove the file, then the (now-empty) dirs.
