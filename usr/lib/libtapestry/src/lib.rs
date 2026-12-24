@@ -392,8 +392,9 @@ const EV_CAP: usize = 4 * TEVENT_LEN;
 /// thread makes on the session (presents, ctl verbs, the pane-tree reads,
 /// `destroy`, the fire-and-forget clunk of every closed fd) need tags of
 /// their own. The table was 64 wide when 48 was chosen; since ARCH 21.11 it
-/// grows, and ring ops hold at most the async share (`P9_ASYNC_MAX`, 16384),
-/// so 48 is the ring's bound, not the kernel's. halcyond's worst case is 36.
+/// grows, and ring ops hold at most a quarter of it: 64 of the 256 tags that
+/// a session has whatever memory there is, more where it can grow. So 48 is
+/// the ring's bound, not the kernel's. halcyond's worst case is 36.
 /// (The Loom registers 64 handles; the SQ holds 128.)
 pub const MAX_RING_SURFACES: usize = 48;
 const RING_ENTRIES: u32 = 128;

@@ -351,6 +351,7 @@ void dev9p_poll_snapshot(struct Spoor *c, short events, struct poll_snap *s) {
             return;
         }
         sn->rpc.on_complete = dev9p_poll_snap_complete;
+        sn->rpc.awaited     = true;
         sn->s               = s;
         sn->client          = p->client;
         sn->fid             = p->fid;
@@ -403,6 +404,14 @@ void dev9p_poll_snapshot_release(struct Spoor *c, struct poll_snap *s) {
     dev9p_poll_kick();
 }
 
+#ifdef KERNEL_TESTS
+// Run once, by the next arm, between its preparation and its lock.
+static void (*g_dev9p_poll_test_prepared)(void);
+void dev9p_poll_test_set_prepared(void (*fn)(void)) {
+    __atomic_store_n(&g_dev9p_poll_test_prepared, fn, __ATOMIC_RELEASE);
+}
+#endif
+
 int dev9p_poll_arm(struct Spoor *c, short events, struct poll_waiter *pw) {
     struct dev9p_priv *p = dev9p_priv_of(c);
     if (!dev9p_poll_is_remote(c, p)) return 1;   // nothing remote to wait for
@@ -422,6 +431,10 @@ int dev9p_poll_arm(struct Spoor *c, short events, struct poll_waiter *pw) {
     // Room in the session's tables is made before g_lock, which every poll in the
     // machine takes: what the pool reclaims first is no work for its holder.
     if (cand) p9_client_async_prepare(p->client);
+#ifdef KERNEL_TESTS
+    void (*prepared)(void) = __atomic_exchange_n(&g_dev9p_poll_test_prepared, NULL, __ATOMIC_ACQ_REL);
+    if (prepared) prepared();
+#endif
 
     dpl_lock();
     struct dev9p_poll_op *live = ps->op;

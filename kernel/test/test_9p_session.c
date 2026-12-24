@@ -2232,7 +2232,7 @@ void test_9p_session_tables_are_paid_for(void) {
     (void)image_cache_evict_idle_for_test();
     for (u32 k = 0; k < 2; k++) {
         TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
-        if (k == 0) p9_session_use_pool(&s);
+        if (k == 0) p9_session_use_pool(&s, NULL, 0);
         u32 was   = capacity_pool_charged();
         grown[k]  = p9_session_reserve_tags(&s, TAGS) | p9_session_reserve_fids(&s, FIDS);
         filled[k] = (u32)p9_session_fill_fids_for_test(&s, FIDS);
@@ -2257,7 +2257,7 @@ void test_9p_session_shares_follow_the_table(void) {
     static struct p9_session s;
     static u16 tag[HALF];
     TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
-    p9_session_use_pool(&s);
+    p9_session_use_pool(&s, NULL, 0);
     (void)image_cache_evict_idle_for_test();
     u32 park = capacity_pool_pages() - capacity_pool_charged();
     capacity_pool_park_for_test(park);
@@ -2266,7 +2266,7 @@ void test_9p_session_shares_follow_the_table(void) {
         bool a = p9_session_async_room(&s, P9_GROW_RECLAIM);
         u16 t = P9_NOTAG;
         if (fill_op_share(&s, 1, &t) == 0) break;
-        if (a) { p9_session_mark_async(&s, t); async++; }
+        if (a) { p9_session_mark_async(&s, t, true); async++; }
         if (ops < HALF) tag[ops] = t;
         ops++;
     }
@@ -2286,6 +2286,47 @@ void test_9p_session_shares_follow_the_table(void) {
     TEST_ASSERT(sync_room && async_room, "control: with memory it grows, for either");
 }
 
+// The chunks a session has of its own are part of its table whatever memory there is, clean
+// of what they held before; past them it asks the pool, and gives back what it had from there.
+void test_9p_session_own_chunks_need_no_memory(void) {
+    enum { OWN = 3, TAGS = (OWN + 1) * P9_TAG_CHUNK };
+    static struct p9_session s;
+    static struct p9_tag_chunk own[OWN];
+    for (size_t i = 0; i < sizeof(own); i++) ((u8 *)own)[i] = 0xff;
+    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
+    p9_session_use_pool(&s, own, OWN);
+    (void)image_cache_evict_idle_for_test();
+    u32 was  = capacity_pool_charged(), park = capacity_pool_pages() - was;
+    capacity_pool_park_for_test(park);
+    u32 async = 0, ops = 0, flushes = 0;
+    u16 first = P9_NOTAG;
+    for (; async < TAGS && p9_session_async_room(&s, P9_GROW_RECLAIM); async++, ops++) {
+        u16 t = P9_NOTAG;
+        if (fill_op_share(&s, 1, &t) != 1) break;
+        if (ops == 0) first = t;
+        p9_session_mark_async(&s, t, true);
+    }
+    ops += fill_op_share(&s, TAGS, &first);
+    static u8 frame[64];
+    for (u32 t = 0; t < TAGS && flushes < ops; t++)
+        if (p9_session_send_flush(&s, frame, sizeof(frame), (u16)t) > 0) flushes++;
+    u32 held = s.n_active, chunks = s.n_chunks;
+    bool from_memory = s.tag_dir != NULL;
+    capacity_pool_unpark_for_test(park);
+    u32 free_pages = capacity_pool_charged() - was;
+    bool grew = p9_session_has_free_tag(&s) && s.n_chunks == OWN + 2u;
+    u32 paid = capacity_pool_charged() - was;
+    p9_session_destroy(&s);
+    u32 left = capacity_pool_charged() - was;
+    TEST_EXPECT_EQ(async, (u32)TAGS / 4u, "async ops have a quarter of the chunks it has");
+    TEST_EXPECT_EQ(ops, (u32)TAGS / 2u, "and ops half");
+    TEST_EXPECT_EQ(flushes, ops, "each op's Tflush finds a tag");
+    TEST_EXPECT_EQ(held, (u32)TAGS, "which fills the table");
+    TEST_ASSERT(chunks == OWN + 1u && !from_memory && free_pages == 0u, "with no page of the pool");
+    TEST_ASSERT(grew && paid == 3u, "past them it takes a directory and a chunk");
+    TEST_EXPECT_EQ(left, 0u, "and gives back those alone");
+}
+
 // A full pool: a session's tables stay as they are, and the caller waits for a tag or hears
 // that there is no memory for a fid. But what others have cached makes room first.
 void test_9p_session_tables_in_a_full_pool(void) {
@@ -2293,7 +2334,7 @@ void test_9p_session_tables_in_a_full_pool(void) {
     static struct larder cache;
     static u8 bytes[LARDER_PAGE_SIZE];
     TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
-    p9_session_use_pool(&s);
+    p9_session_use_pool(&s, NULL, 0);
     larder_init(&cache);
     larder_use_pool(&cache);
     s.ops_max = 2u * P9_TAG_CHUNK;
@@ -2301,7 +2342,7 @@ void test_9p_session_tables_in_a_full_pool(void) {
     u32 ops   = fill_op_share(&s, P9_TAG_CHUNK, &first);
     size_t fids = p9_session_fill_fids_for_test(&s, P9_FID_CHUNK);
     TEST_EXPECT_EQ(drive_session_open(&t, 0), 0, "open another, for the TCB");
-    p9_session_use_pool(&t);
+    p9_session_use_pool(&t, NULL, 0);
     u32 tops = fill_op_share(&t, P9_TAG_CHUNK / 2u, &first);
     fids += p9_session_fill_fids_for_test(&t, P9_FID_CHUNK);
     (void)image_cache_evict_idle_for_test();
@@ -2419,7 +2460,7 @@ void test_9p_session_sync_owner_index(void) {
     int async_tok = 0, sync_tok = 0;
     u32 at = (u32)first + 5u;
     u32 st = (u32)first + 2u * P9_TAG_CHUNK;
-    p9_session_mark_async(&s, (u16)at);
+    p9_session_mark_async(&s, (u16)at, true);
     bool areg = p9_session_set_owner(&s, at, &async_tok);
     bool sreg = p9_session_set_owner(&s, st, &sync_tok);
     bool idle = !p9_session_set_owner(&s, (u32)first + held, &sync_tok);

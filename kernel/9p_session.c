@@ -139,9 +139,12 @@ static void table_free(const struct p9_session *s, void *at, size_t bytes) {
 // A page holds several fid chunks, and is allocated with the first of them.
 #define FID_PAGE_CHUNKS ((u32)(PAGE_SIZE / sizeof(struct p9_fid_chunk)))
 
-void p9_session_use_pool(struct p9_session *s) {
+void p9_session_use_pool(struct p9_session *s, struct p9_tag_chunk *own, u32 n) {
     // What it has grown by already is the kernel's, and is freed as such.
-    if (!s->tag_dir && !s->fid_dir) s->pooled = true;
+    if (s->n_chunks != 1 || s->fid_dir) return;
+    s->pooled   = true;
+    s->tags_own = own;
+    s->n_own    = n;
 }
 
 // Add a chunk: 0, or -1 at the cap, at fid_alloc_limit, or when an allocation
@@ -335,7 +338,7 @@ static enum p9_slot_room slot_room(const struct p9_session *s, bool exempt) {
 // =============================================================================
 
 static struct p9_tag_chunk *chunk(struct p9_session *s, u32 k) {
-    return k == 0 ? &s->tags0 : s->tag_dir[k];
+    return k == 0 ? &s->tags0 : k <= s->n_own ? &s->tags_own[k - 1u] : s->tag_dir[k];
 }
 
 static struct p9_outstanding *entry(struct p9_session *s, u32 t) {
@@ -368,13 +371,26 @@ static void entry_zero(struct p9_outstanding *e) {
     e->walk_nwname    = 0;
     e->flush_tag      = 0;
     e->async          = false;
+    e->parks          = false;
     e->owner          = NULL;
 }
 
-// Add a chunk: 0, or -1 at tag_limit or when an allocation fails. The directory is allocated with the first chunk past tags0.
+static void chunk_clear(struct p9_tag_chunk *ch) {
+    for (u32 i = 0; i < P9_TAG_CHUNK; i++) entry_zero(&ch->e[i]);
+    ch->n_active = 0;
+    ch->n_sync   = 0;
+}
+
+// Add a chunk: 0, or -1 at tag_limit or when an allocation fails. The session's own
+// come first; the directory is allocated with the first chunk past them.
 static int grow(struct p9_session *s, enum p9_grow how) {
     u32 k = s->n_chunks;
     if (k >= P9_TAG_CHUNKS || k * P9_TAG_CHUNK >= s->tag_limit) return -1;
+    if (k <= s->n_own) {
+        chunk_clear(&s->tags_own[k - 1u]);
+        s->n_chunks = k + 1;
+        return 0;
+    }
     if (!s->tag_dir) {
         s->tag_dir = table_alloc(s, TAG_DIR_BYTES, how);
         if (!s->tag_dir) return -1;
@@ -454,7 +470,7 @@ static void clear_outstanding(struct p9_session *s, u16 t) {
     struct p9_outstanding *e = entry(s, t);
     slot_release(s, t);
     if (e->kind == P9_TFLUSH) s->n_flush--;
-    if (e->async)             s->n_async--;
+    if (e->parks)             s->n_async--;
     if (sync_owned(e))        chunk(s, t / P9_TAG_CHUNK)->n_sync--;
     entry_zero(e);
     chunk(s, t / P9_TAG_CHUNK)->n_active--;
@@ -530,9 +546,9 @@ int p9_session_init(struct p9_session *s, u32 root_fid, u32 msize) {
     s->fid_uncharge     = NULL;
     s->park_events      = 0;
     fid_table_clear(s);
-    for (u32 i = 0; i < P9_TAG_CHUNK; i++) entry_zero(&s->tags0.e[i]);
-    s->tags0.n_active   = 0;
-    s->tags0.n_sync     = 0;
+    chunk_clear(&s->tags0);
+    s->tags_own         = NULL;
+    s->n_own            = 0;
     s->tag_dir          = NULL;
     s->n_chunks         = 1;
     s->n_active         = 0;
@@ -563,14 +579,15 @@ void p9_session_destroy(struct p9_session *s) {
     }
     s->n_fid_chunks     = 1;
     fid_table_clear(s);
-    for (u32 i = 0; i < P9_TAG_CHUNK; i++) entry_zero(&s->tags0.e[i]);
-    s->tags0.n_active   = 0;
-    s->tags0.n_sync     = 0;
+    chunk_clear(&s->tags0);
     if (s->tag_dir) {
-        for (u32 k = 1; k < s->n_chunks; k++) table_free(s, s->tag_dir[k], sizeof(*s->tag_dir[k]));
+        for (u32 k = s->n_own + 1u; k < s->n_chunks; k++)
+            table_free(s, s->tag_dir[k], sizeof(*s->tag_dir[k]));
         table_free(s, s->tag_dir, TAG_DIR_BYTES);
         s->tag_dir = NULL;
     }
+    s->tags_own         = NULL;
+    s->n_own            = 0;
     s->n_chunks         = 1;
     s->n_active         = 0;
     s->n_flush          = 0;
@@ -2145,12 +2162,13 @@ struct p9_outstanding *p9_session_next_sync_owned(struct p9_session *s, u32 *tag
     return NULL;
 }
 
-void p9_session_mark_async(struct p9_session *s, u16 tag) {
+void p9_session_mark_async(struct p9_session *s, u16 tag, bool parks) {
     struct p9_outstanding *e = p9_session_entry(s, tag);
     if (!e || !e->active || e->async || e->kind == P9_TFLUSH) return;
     if (sync_owned(e)) chunk(s, tag / P9_TAG_CHUNK)->n_sync--;
     e->async = true;
-    s->n_async++;
+    e->parks = parks;
+    if (parks) s->n_async++;
 }
 
 u64 p9_session_park_events(const struct p9_session *s) {

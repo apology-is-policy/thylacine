@@ -21,6 +21,7 @@
 #include <thylacine/dev9p.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/image.h>
 #include <thylacine/larder.h>
 #include <thylacine/loom.h>
 #include <thylacine/notes.h>
@@ -34,6 +35,8 @@
 
 #include "../../arch/arm64/uart.h"
 #include <thylacine/types.h>
+
+#include "../../mm/phys.h"           // the user pool, full
 
 static struct p9_closer_stats closer_now(void) {
     struct p9_closer_stats st;
@@ -443,6 +446,69 @@ static void wbc_exit_drop(void *arg) {
     self->exit_close_active = true;
     g_wbc_crc = wbc_fd_close(g_t1_spoor);
     self->exit_close_active = false;
+}
+
+static bool g_wm_there, g_wm_go;
+static void wm_drop(void *arg) {
+    __atomic_store_n(&g_wm_there, true, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_wm_go, __ATOMIC_ACQUIRE)) sched();
+    wbc_drop(arg);
+}
+
+// What a closer sends is somebody else's. With no memory for a tag it waits, as a user's
+// thread does, and has nothing of the reserve, which is for the TCB's own requests.
+void test_p9_closer_waits_for_memory_as_a_user(void) {
+    enum { HALF = P9_TAG_CHUNK / 2 };
+    static u8 frame[64];
+    u16 tags[HALF];
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct wbc w = {0};
+    bool opened = wbc_open(&w), started = false, waited = false;
+    u32 held = 0, chunks_full = 0, chunks = 0, nwrite = 0;
+    g_wm_there = g_wm_go = false;
+    if (opened) {
+        struct p9_client *c = w.a->client;
+        p9_session_use_pool(&c->session, NULL, 0);
+        spin_lock(&c->lock);
+        for (; held < HALF; held++) {
+            u32 size; u8 type;
+            int len = p9_session_send_fsync(&c->session, frame, sizeof(frame), 0, 0);
+            if (len <= 0 || p9_peek_header(frame, (size_t)len, &size, &type, &tags[held]) < 0) break;
+        }
+        spin_unlock(&c->lock);
+        hold_reader(c, true);
+        g_t1_spoor = w.f;
+        started = test_dying_start(&g_wbc_thread, wm_drop, NULL, /*dead_now=*/true);
+        TEST_YIELD_UNTIL_SOFT(!started || __atomic_load_n(&g_wm_there, __ATOMIC_ACQUIRE));
+        (void)image_cache_evict_idle_for_test();
+        u32 park = capacity_pool_pages() - capacity_pool_charged();
+        capacity_pool_park_for_test(park);
+        __atomic_store_n(&g_wm_go, true, __ATOMIC_RELEASE);
+        TEST_YIELD_UNTIL_SOFT(!started || __atomic_load_n(&c->send_waiters, __ATOMIC_ACQUIRE) == 1u ||
+                              __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) != 0u);
+        waited      = __atomic_load_n(&c->send_waiters, __ATOMIC_ACQUIRE) == 1u &&
+                      __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) == 0u;
+        chunks_full = c->session.n_chunks;
+        capacity_pool_unpark_for_test(park);
+        TEST_YIELD_UNTIL_SOFT(!started || __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) == 1u);
+        nwrite = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+        chunks = c->session.n_chunks;
+        spin_lock(&c->lock);
+        for (u32 i = 0; i < held; i++) p9_session_abort_unsent(&c->session, tags[i]);
+        spin_unlock(&c->lock);
+        wbc_unstall(&w);
+        TEST_YIELD_UNTIL_SOFT(!started || test_dying_done(&g_wbc_thread));
+        if (started && test_dying_done(&g_wbc_thread)) test_dying_reap(&g_wbc_thread);
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    struct srv_rec rec = g_rec_a;
+    if (opened && closer_quiet()) wbc_end(&w);
+    TEST_ASSERT(opened && started, "a closing thread, its bytes staged");
+    TEST_EXPECT_EQ(held, (u32)HALF, "premise: ops hold their half of the tags");
+    TEST_ASSERT(waited && chunks_full == 1u, "with a full pool the closer's write waits for a tag");
+    TEST_ASSERT(nwrite == 1u && chunks == 2u, "memory comes, and it goes out");
+    TEST_EXPECT_EQ((u64)rec.write_sum, (u64)wbc_sum(), "with the staged bytes");
 }
 
 // A killed thread's own last close cannot send, so it never flushes: it hands

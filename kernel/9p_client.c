@@ -26,6 +26,8 @@
 
 _Static_assert(P9_CLIENT_MAGIC == 0x50394354u, "client magic drift");
 _Static_assert(P9_CLIENT_OUT_BUF_MAX >= 256u,  "client out buf too small");
+_Static_assert(sizeof(struct p9_client) <= 64u * 1024u,
+               "the client's own tag chunks are in the 64 KiB block that it takes without them");
 
 // c->lock defers hook walks (specs/poll_defer.tla): a walk reached while it
 // is held is owed, and the release that leaves the thread in no deferring
@@ -1370,7 +1372,11 @@ static int client_drain_until_free_tag(struct p9_client *c, struct p9_rpc *rpc, 
 // which runs under this same lock hold. Returns 0, or -P9_E_IO when the session
 // died or the caller is dying (nothing built, nothing sent). c->lock HELD.
 static int client_await_tag_locked(struct p9_client *c) {
-    enum p9_grow how = p9_client_caller_exempt() ? P9_GROW_EXEMPT : P9_GROW_RECLAIM;
+    // The reserve is for the TCB's own requests. A thread of the kernel's asks for
+    // somebody else (a closer writes what a user's Proc left behind), and waits.
+    struct Thread *t = current_thread();
+    enum p9_grow how = t && t->proc != kproc() && p9_client_caller_exempt() ? P9_GROW_EXEMPT
+                                                                            : P9_GROW_RECLAIM;
     if (p9_session_tag_room(&c->session, how)) return 0;
     struct p9_rpc token;
     for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;
@@ -1446,9 +1452,12 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
         }
         const bool none = room == P9_SLOT_FULL || room == P9_SLOT_NOMEM;
         if (none && swept) return room == P9_SLOT_FULL ? -P9_E_NFILE : -P9_E_NOMEM;
+        // Below the limit only memory is wanting: as for a tag, ask for it again.
+        const u64 again = p9_session_slot_room(&c->session, exempt) == P9_SLOT_GROW
+                              ? timer_now_ns() + P9_MEMORY_ASK_NS : 0;
         if (client_stop_pending(self))              (void)client_debug_stop_park(c, &token);
-        else if (none || room == P9_SLOT_STAGED)    client_park_for_progress_locked(c, 0, 0);
-        else                                        client_pump_or_park_locked(c, &token, 0, 0);
+        else if (none || room == P9_SLOT_STAGED)    client_park_for_progress_locked(c, 0, again);
+        else                                        client_pump_or_park_locked(c, &token, 0, again);
         // A wait for a pass alone earns no pass past the one it waits for: a walk
         // racing others' passes would otherwise never be refused.
         if (!none) asked = c->reclaims;
@@ -1861,8 +1870,9 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
     // anything is built -- a build failure would read as -EIO. Async ops hold
     // at most the async share (ARCH 21.11 part 2), so a server that defers
     // them cannot take the tags the ops a thread waits on need.
+    // One that is `awaited` is answered at once, as a sync op is, and is counted as one.
     const enum p9_grow how = rpc->no_wait ? P9_GROW_SPARE : P9_GROW_RECLAIM;
-    if (!p9_session_async_room(&c->session, how) ||
+    if ((!rpc->awaited && !p9_session_async_room(&c->session, how)) ||
         !p9_session_tag_room(&c->session, how)) {
         client_unlock(c);
         rpc->on_complete(rpc, -P9_E_AGAIN, NULL);
@@ -1910,7 +1920,7 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
     rpc->into      = (struct p9_reply_into){ 0 };
     rpc->sending   = false;
     rendez_init(&rpc->rendez);      // unused for async, but kept inert
-    p9_session_mark_async(&c->session, tag);
+    p9_session_mark_async(&c->session, tag, !rpc->awaited);
     client_register(c, tag, rpc);
 
     if (c->progress) {

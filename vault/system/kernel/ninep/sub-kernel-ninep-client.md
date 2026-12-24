@@ -478,8 +478,10 @@ kills each peer.
 **An async submit cannot wait, so a shortage is its retryable error (NP-4b,
 2026-09-28).** `p9_client_submit_async` checks the async share and the op
 share BEFORE it builds (ARCH 21.11 part 2: async ops -- Loom ring ops, the
-dev9p poll arm and snapshot -- hold at most a quarter of the table's tags, marked with
-`p9_session_mark_async` after the build), and on a send that meets a full ring
+dev9p poll arm -- hold at most a quarter of the table's tags, marked with
+`p9_session_mark_async` after the build; one with `rpc.awaited`, a poll's snapshot,
+asks for the op share alone, so 16 parked reads do not keep a poll from its answer:
+`9p_client.parked_ops_in_a_full_pool`), and on a send that meets a full ring
 (`P9_TRANSPORT_EAGAIN`) it drops the registration and takes the op back whole with
 `p9_session_retract_unsent` (the tag, and the fid a Tclunk unbound at
 build). Either way the op completes with `-P9_E_AGAIN` (== T_E_AGAIN), and
@@ -503,8 +505,12 @@ reads the reply (part 4 above). Where memory alone keeps the table from growing
 (`p9_session_wants_memory`) the wait has a deadline of 100 ms and asks again: `again` in
 `client_pump_or_park_locked`, which a parked waiter passes to its sleep and the reader to
 `client_room_or_reply_locked`, so that it does not sit in a recv no reply will end. A lapse
-leaves the reader's role unread and signals progress. Witness:
-`9p_client.tag_wait_asks_for_memory`. An async submit with `no_wait` set (a poll's arm, under
+leaves the reader's role unread and signals progress. The slot wait asks the same way
+where the table is below the walker's limit. Whose memory: a Proc of the TCB is not
+refused it for a sync op; a clunk is, and so is a thread of kproc's (a closer writes and
+unlocks for whoever closed). Witnesses: `9p_client.tag_wait_asks_for_memory`,
+`.fid_wait_asks_for_memory`, `.tag_wait_for_memory_ends_at_a_death`,
+`p9_closer.waits_for_memory_as_a_user`. An async submit with `no_wait` set (a poll's arm, under
 `g_dev9p_poll_lock`) lets the table grow out of free memory alone, and
 `p9_client_async_prepare` makes room before that lock: `9p_client.async_growth_under_a_lock`.
 Witness of the wait: `9p_client.full_pool_sync_op_gets_a_tag`

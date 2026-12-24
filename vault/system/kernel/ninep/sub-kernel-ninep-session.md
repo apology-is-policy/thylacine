@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-21
+updated: 2026-12-24
 ---
 ## The kernel's hand-overs (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -220,19 +220,21 @@ VERSIONED; syntax alone is not protocol agreement.
 **Tag table (2026-10-07, ARCH 21.11, `dec-2026-10-07-tag-pool`)**: tag value
 == table index, tags 0..0xFFFE (`P9_TAG_LIMIT`). Chunk 0 (`tags0`,
 `P9_TAG_CHUNK` = 64 entries) lives in the session; `alloc_tag` takes the
-lowest inactive entry and, when a share is full, `grow` allocates the next
-64-entry chunk (`KP_ZERO`; the 1024-pointer directory with the first one)
-under the client's spinlock -- no allocation there sleeps -- and keeps it until
-`p9_session_destroy` frees it. A failed allocation is no free tag, never an
-error. Each chunk counts its active entries, so `alloc_tag` skips full chunks
+lowest inactive entry and, when a share is full, `grow` adds the next
+64-entry chunk. A session with a user at one end has `n_own` of them at
+`tags_own` (`p9_session_use_pool`: three, in the client's own block, cleared when
+the table grows into them), which take no memory; past those `grow` allocates one
+(`KP_ZERO`; the 1024-pointer directory with the first) under the client's
+spinlock -- no allocation there sleeps -- and keeps it until `p9_session_destroy`
+frees it. A failed allocation is no free tag, never an error. Each chunk counts its active entries, so `alloc_tag` skips full chunks
 and `next_active` skips idle ones: a walk over a grown table costs what is in
 flight. Each chunk also counts its sync-owned entries (`n_sync`: an owner on an
-entry not counted as async), kept by `set_owner`, `mark_async` and
+entry not marked async), kept by `set_owner`, `mark_async` and
 `clear_outstanding`; the client's reader handoff walks only those, so thousands
 of async ops in flight do not lengthen it (audit r1 F1). The table never
 shrinks: a session that once held 16384 deferred async ops keeps its 1024 chunks
-(about 4 MiB) until destroy, at most 1023 chunks and the directory (about
-4 MiB), charged to no Proc -- bounded, so I-32 holds.
+and the directory (about 4 MiB) until destroy, on the accounts that made it grow
+or, on a session of the system's own, out of the reserve and bounded (I-32).
 
 The shares (part 2) are of the table as it stands (`share_room`): an op (any T
 but Tflush) is admitted only while `n_active - n_flush` is below half of the
@@ -243,9 +245,12 @@ ops and a Tflush finds a tag always, also in a table that memory does not let
 grow. A table at `tag_limit` is bounded by the constants alone
 (`2 * P9_OPS_MAX <= P9_TAG_LIMIT`, a `_Static_assert`, keeps the headroom of a
 whole one); a reservation caps `tag_limit` low (the private engine's does), and
-that engine sends no Tflush. Async ops (`mark_async`, `n_async`) are admitted by
-the client only while `p9_session_async_room` says so: below a quarter of the
-table and `async_max` (`P9_ASYNC_MAX` = 16384), growing it the same way.
+that engine sends no Tflush. Async ops that may park on the server (`mark_async`
+with `parks`, `n_async`) are admitted by the client only while
+`p9_session_async_room` says so: below a quarter of the table and `async_max`
+(`P9_ASYNC_MAX` = 16384), growing it the same way. One that is answered at once, for
+a thread that waits (a poll's snapshot), is async too (no sync waiter owns it, so the
+handoff walk passes it over) but is counted in the op share alone.
 `ops_max`, `async_max` and `tag_limit` are session fields set from the constants
 at init; tests lower them (a `tag_limit` at the share stands in for a reserved
 table). Back-pressure still surfaces as a send-side `-1`, never a silent
@@ -467,8 +472,9 @@ O(in flight) under the client's lock, up to the op share on a session that holds
 that many (OPEN-BUGS, audit r1 F1). O(n_bound) fid scan. The tag wait is not
 FIFO: a waiter re-tests on every freed tag and a fresh op may take one first
 (`tag_pool.tla`'s strong fairness on `Take` is an abstraction, r1 F7).
-The table allocates only when every entry is held -- a 4 KiB page per chunk
-and an 8 KiB directory once -- and frees at destroy.
+The table allocates only when a share of it is full (ops at half, parked async ops
+at a quarter) and the session has no chunk of its own left -- a 4 KiB page per
+chunk and an 8 KiB directory once -- and frees at destroy.
 
 ## Prosecution
 

@@ -192,6 +192,10 @@ struct p9_rpc {
     // submit: the submitter holds a lock others need, so the table grows out of
     // what memory is free now (p9_client_async_prepare before that lock).
     bool           no_wait;
+    // An async op that the server answers at once and a thread waits for (a poll's
+    // snapshot): it has a tag of the op share, as a sync op has, and requests parked
+    // on the server cannot hold them all.
+    bool           awaited;
 };
 
 // Receives a fid the server holds and nobody owns. Called under c->lock, so it
@@ -247,6 +251,10 @@ struct p9_wb_losses {
     struct p9_wb_loss rec[P9_WB_LOSS_MAX];
 };
 
+// The chunks a client's tag table grows into before it asks for memory (ARCH 21.11
+// part 1). They cost nothing: the struct's block has this much room to spare.
+#define P9_CLIENT_TAG_CHUNKS  3u
+
 struct p9_client {
     u32                  magic;
     // Per-client lock. Protects the session's tag table (with each tag's
@@ -256,6 +264,7 @@ struct p9_client {
     // the #841 elected-reader restoration; never held across a blocking wait).
     spin_lock_t          lock;
     struct p9_session    session;
+    struct p9_tag_chunk  tags_own[P9_CLIENT_TAG_CHUNKS];
     struct p9_transport  transport;
     struct p9_client_progress *progress; // NULL legacy; immutable after private bind
     // Shared outbound Tmsg buffer. Used only under c->lock during the
@@ -495,7 +504,7 @@ struct p9_client {
 // user memory. Before the root is published.
 static inline void p9_client_use_pool(struct p9_client *c) {
     larder_use_pool(&c->larder);
-    p9_session_use_pool(&c->session);
+    p9_session_use_pool(&c->session, c->tags_own, P9_CLIENT_TAG_CHUNKS);
 }
 
 // Stamp the identity cape on a client no other thread can reach yet: the
