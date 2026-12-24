@@ -30,7 +30,7 @@ pub fn machine(ip: [u8; 4], mut nic: NicDevice, base: Instant) -> Box9 {
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress([
         0x02, 0, 0, 0, 0, ip[3],
     ])));
-    config.random_seed = 0x1000 + ip[3] as u64;
+    config.random_seed = [ip[3]; 32];
     let ts = SmolInstant::from_millis(base.elapsed().as_millis() as i64);
     let iface = Interface::new(config, &mut nic, ts);
     let ifc = IfConfig {

@@ -386,7 +386,7 @@ impl Proc {
             k.calls.push("read");
             k.us.start_read(fid, off, n)
         };
-        let r = self.answer(tag, asks)?;
+        let r = self.answer(tag, true)?;
         let got = &r[4..];
         assert!(got.len() <= n as usize);
         b[..got.len()].copy_from_slice(got);

@@ -2,11 +2,13 @@
  * way to src/proc.rs. Compiled by tools/host-tests/netd/build.rs. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -14,6 +16,7 @@
 #include <time.h>
 #include "syscall.h"
 #include "lookup.h"
+#include "stdio_impl.h"
 #include "_pouch_fs.h"
 #include "_pouch_pair.h"
 #include "_pouch_signal.h"
@@ -130,10 +133,21 @@ int close(int fd)
 	return (int)__syscall_ret(__syscall(SYS_close, fd));
 }
 
+/* The one way /net/dns is opened. */
 int open(const char *path, int flags, ...)
 {
-	return (int)__syscall_ret(k_unknown(SYS_open));
+	if (flags != (O_RDWR|O_CLOEXEC)) return (int)k_unknown(SYS_open);
+	return (int)__syscall_ret(k_open(path, strlen(path), 2));
 }
+
+/* No /etc/hosts and no /etc/services, as on the device. */
+FILE *__fopen_rb_ca(const char *path, FILE *f, unsigned char *b, size_t n)
+{
+	errno = ENOENT;
+	return 0;
+}
+
+int __fclose_ca(FILE *f) { return (int)k_unknown(-3); }
 
 void *__mmap(void *at, size_t n, int prot, int flags, int fd, off_t off)
 {

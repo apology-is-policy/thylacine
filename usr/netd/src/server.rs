@@ -225,12 +225,12 @@ const ICMP_IDENT_BASE: u16 = 0x7c00;
 const LO_LOOPBACK_PORT: u16 = 7711;
 const LO_POLLS: u32 = 200;
 const LO_POLL_MS: u64 = 2;
-const LO_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+const LO_SEED: [u8; 32] = [0x9e; 32];
 // The ISN seed for the RESIDENT loopback stack (net-8a). A fixed seed is sound
 // for loopback (no off-path attacker on the wire), like LO_SEED for the E2Es; a
 // distinct value keeps the two stacks' sequence spaces independent in a boot
 // that runs both (the selftest + a live 127.x user).
-const LO_RESIDENT_SEED: u64 = 0xd1b5_4a32_d192_ed03;
+const LO_RESIDENT_SEED: [u8; 32] = [0xd1; 32];
 
 /// An IPv4 address in the loopback block 127.0.0.0/8 (RFC 1122) -- routed to the
 /// resident lo stack (net-8a) rather than the NIC.
@@ -735,14 +735,10 @@ pub enum PingProbe {
     MintFailed,
 }
 
-/// The state of a started DNS query (net-4b). Resolved carries the first A
-/// record; Failed covers SERVFAIL/NXDOMAIN/no-A-record/timeout (all map to the
-/// empty answer at the cs/dns layer).
-enum DnsPoll {
-    Pending,
-    Resolved([u8; 4]),
-    Failed,
-}
+/// What a name led to: its addresses, none when there is no such name or it has none, or
+/// the errno of a question that found no answer at all. The two are kept apart because a
+/// program remembers the first for a while.
+type Addresses = Result<Vec<[u8; 4]>, u32>;
 
 /// The outcome of the net-4b best-effort live DNS query demo. The serve loop
 /// logs it; it is never a boot gate (the response is host-resolver-dependent).
@@ -845,7 +841,7 @@ pub struct Net {
     // The shared DNS resolver socket (net-4b): one smoltcp dns::Socket seeded
     // from the DHCP-provided resolver, multiplexing every /net/dns + cs->dns
     // query across its growable query-slot table. None if the lease carried no
-    // resolver (then a DNS query fails closed to an empty answer, never hangs).
+    // resolver (then a DNS query is refused at once, never hangs).
     dns: Option<SocketHandle>,
     // The DHCP client socket (#293). It stays in `sockets` after bring-up so
     // smoltcp drives the RENEW/REBIND exchange inside `iface.poll`; the resident
@@ -963,7 +959,6 @@ impl Net {
                 self.ifc.addr = cidr.address().octets();
                 self.ifc.prefix = cidr.prefix_len();
                 self.ifc.gw = router.map(|r| r.octets());
-                self.ifc.dns = new_dns;
                 self.ifc.up = true;
                 self.ifc.dynamic = true;
                 self.lo_follow();
@@ -990,9 +985,10 @@ impl Net {
 
     /// (Re)seed the shared DNS resolver socket with the lease's primary resolver.
     /// `update_servers` keeps the existing per-fid query table intact; a None
-    /// resolver clears the server list (queries then fail closed to empty). If the
+    /// resolver clears the server list (queries are then refused). If the
     /// resolver first appears on a later lease, the socket is created here.
     fn reseed_resolver(&mut self, dns: Option<[u8; 4]>) {
+        self.ifc.dns = dns;
         match (self.dns, dns) {
             (Some(h), Some(d)) => {
                 let server = IpAddress::Ipv4(Ipv4Address::new(d[0], d[1], d[2], d[3]));
@@ -1358,52 +1354,55 @@ impl Net {
     // The DNS resolver (net-4b). One shared dns::Socket multiplexes every query.
     //
     // The smoltcp query lifetime is the central correctness hazard:
-    // get_query_result FREES the slot on a result (Resolved/Failed) and PANICS
+    // get_query_result FREES the slot on a result (addresses or a failure) and PANICS
     // on an already-free slot. So a started query handle MUST be polled at most
     // once-to-completion and never touched again after a result. The handle
     // lives in exactly one place -- the issuing fid's `Query` (server side) --
-    // which nulls it the instant dns_poll returns Resolved/Failed, so it is
+    // which nulls it the instant dns_poll returns an answer, so it is
     // never double-polled; dns_cancel is called only on a still-pending handle
     // (an abandoned query), where the slot is occupied and cancel is safe.
     // -------------------------------------------------------------------------
 
-    /// Start an A-record query for `name`. None if there is no resolver, `name`
-    /// is not valid UTF-8, or smoltcp rejects it (bad/too-long name). The query
-    /// is queued; the next iface.poll sends it. The caller owns the returned
-    /// handle and must poll it to completion (dns_poll) or cancel it (dns_cancel).
-    fn dns_query_start(&mut self, name: &[u8]) -> Option<dns::QueryHandle> {
-        let h = self.dns?;
-        let name = core::str::from_utf8(name).ok()?;
+    /// Start an A-record query for `name`. The query is queued; the next iface.poll sends
+    /// it. The caller owns the returned handle and must poll it to completion (dns_poll) or
+    /// cancel it (dns_cancel). The error is the answer where none is to be waited for.
+    fn dns_query_start(&mut self, name: &[u8]) -> Result<dns::QueryHandle, Addresses> {
+        let Some(h) = self.dns.filter(|_| self.ifc.dns.is_some()) else {
+            return Err(Err(p9::E_NETUNREACH)); // nobody to ask
+        };
+        // What is no name is nobody's name.
+        let name = core::str::from_utf8(name).map_err(|_| Ok(Vec::new()))?;
         // Disjoint-field borrows: the socket (self.sockets) and the iface
         // context (self.iface) are separate fields of self, like tcp_connect.
         self.sockets
             .get_mut::<dns::Socket>(h)
             .start_query(self.iface.context(), name, DnsQueryType::A)
-            .ok()
+            .map_err(|e| match e {
+                dns::StartQueryError::NoFreeSlot => Err(p9::E_NOBUFS),
+                _ => Ok(Vec::new()),
+            })
     }
 
-    /// Poll a started DNS query. On Resolved/Failed smoltcp frees the query
-    /// slot, so the caller MUST null its handle and never poll it again (a
-    /// re-poll of a freed slot panics). Pending leaves the slot intact (safe to
-    /// re-poll). A resolve with no A record (e.g. an AAAA-only name) is Failed.
-    fn dns_poll(&mut self, q: dns::QueryHandle) -> DnsPoll {
-        let h = match self.dns {
-            Some(h) => h,
-            None => return DnsPoll::Failed,
+    /// Poll a started DNS query: None while it is on its way. With an answer smoltcp frees
+    /// the query slot, so the caller MUST null its handle and never poll it again (a
+    /// re-poll of a freed slot panics). None leaves the slot intact (safe to re-poll).
+    fn dns_poll(&mut self, q: dns::QueryHandle) -> Option<Addresses> {
+        let Some(h) = self.dns else {
+            return Some(Err(p9::E_NETUNREACH));
         };
-        match self.sockets.get_mut::<dns::Socket>(h).get_query_result(q) {
-            Ok(addrs) => match addrs.iter().find_map(first_ipv4) {
-                Some(ip) => DnsPoll::Resolved(ip),
-                None => DnsPoll::Failed,
-            },
-            Err(dns::GetQueryResultError::Pending) => DnsPoll::Pending,
-            Err(dns::GetQueryResultError::Failed) => DnsPoll::Failed,
-        }
+        let r = self.sockets.get_mut::<dns::Socket>(h).get_query_result(q);
+        Some(match r {
+            Ok(addrs) => Ok(addrs.iter().filter_map(ipv4_of).collect()),
+            Err(dns::GetQueryResultError::Pending) => return None,
+            Err(dns::GetQueryResultError::NotFound) => Ok(Vec::new()),
+            Err(dns::GetQueryResultError::TimedOut) => Err(p9::E_TIMEDOUT),
+            Err(dns::GetQueryResultError::Failed) => Err(p9::E_IO),
+        })
     }
 
     /// Cancel a STILL-PENDING DNS query, freeing its slot. Called only on a
     /// handle dns_poll has not yet completed (clunk / teardown / Tversion /
-    /// Tflush / rewrite). Cancelling an already-collected slot would panic; the
+    /// rewrite). Cancelling an already-collected slot would panic; the
     /// single-completion discipline (the handle is nulled on a result) prevents it.
     fn dns_cancel(&mut self, q: dns::QueryHandle) {
         if let Some(h) = self.dns {
@@ -1419,17 +1418,17 @@ impl Net {
     /// the deterministic in-guest deferred-resolution E2E is owed to net-4d.
     pub fn dns_live_probe(&mut self, device: &mut NicDevice) -> DnsProbeResult {
         let q = match self.dns_query_start(DNS_LIVE_NAME) {
-            Some(q) => q,
-            None => return DnsProbeResult::NoServer,
+            Ok(q) => q,
+            Err(_) => return DnsProbeResult::NoServer,
         };
         for _ in 0..DNS_LIVE_POLLS {
             self.poll(device);
             match self.dns_poll(q) {
-                DnsPoll::Pending => {}
-                DnsPoll::Resolved(ip) => return DnsProbeResult::Ok(ip),
+                None => {}
                 // A result frees the slot; the handle is dead now -- return
                 // without cancelling (cancel would panic on the freed slot).
-                DnsPoll::Failed => return DnsProbeResult::NoResponse,
+                Some(Ok(ips)) if !ips.is_empty() => return DnsProbeResult::Ok(ips[0]),
+                Some(_) => return DnsProbeResult::NoResponse,
             }
             let _ = sleep(Duration::from_millis(DNS_LIVE_POLL_MS));
         }
@@ -3972,8 +3971,8 @@ pub fn dns_loopback_e2e(base: Instant) -> bool {
     let answer = [203, 0, 113, 7]; // TEST-NET-3: a fixed, deterministic A record.
 
     let q = match net.dns_query_start(b"lo.thylacine") {
-        Some(q) => q,
-        None => return false,
+        Ok(q) => q,
+        Err(_) => return false,
     };
 
     for _ in 0..LO_POLLS {
@@ -3994,10 +3993,8 @@ pub fn dns_loopback_e2e(base: Instant) -> bool {
             }
         }
         net.poll(&mut device); // flush the response back to the dns socket
-        match net.dns_poll(q) {
-            DnsPoll::Pending => {}
-            DnsPoll::Resolved(ip) => return ip == answer, // slot freed; no cancel
-            DnsPoll::Failed => return false,              // slot freed; no cancel
+        if let Some(ips) = net.dns_poll(q) {
+            return ips == Ok(alloc::vec![answer]); // slot freed; no cancel
         }
         let _ = sleep(Duration::from_millis(LO_POLL_MS));
     }
@@ -4091,7 +4088,7 @@ pub fn proto_selftest() -> bool {
 /// throwaway Net with a resolver but no device poll keeps a started query
 /// Pending forever, so a read DEFERS. Asserts: (1) the first read defers (holds
 /// tag 10), (2) a SECOND concurrent read on the same fid does NOT clobber the
-/// held tag (it gets an empty reply, the first stays deferred), (3)
+/// held tag (it is refused, the first stays deferred), (3)
 /// fid_has_deferred reports the in-flight read (so h_write rejects a racing
 /// re-write). On the PRE-fix code the second read overwrote `deferred` to tag 11
 /// -> assertion (2) fails. Closes I-9 for the cs/dns deferred-read path.
@@ -4458,7 +4455,7 @@ fn endpoint_octets(e: IpEndpoint) -> ([u8; 4], u16) {
 
 /// The IPv4 octets of a resolved address (net-4b), or None for a non-IPv4
 /// result (smoltcp only yields IPv4 with proto-ipv4 alone, but match defensively).
-fn first_ipv4(addr: &IpAddress) -> Option<[u8; 4]> {
+fn ipv4_of(addr: &IpAddress) -> Option<[u8; 4]> {
     match addr {
         IpAddress::Ipv4(v4) => Some(v4.octets()),
         #[allow(unreachable_patterns)]
@@ -4654,10 +4651,10 @@ fn trim_ws(s: &[u8]) -> &[u8] {
 /// What a resolved address becomes in a /net/cs or /net/dns response (net-4b).
 #[derive(Copy, Clone)]
 enum QueryKind {
-    /// /net/cs: format `<clone-file> <ip>!<port>\n` (NET-DESIGN s5). The dial's
+    /// /net/cs: a line `<clone-file> <ip>!<port>\n` (NET-DESIGN s5). The dial's
     /// proto picks the clone-file; the service is pre-resolved to `port` here.
     Cs { clone_tcp: bool, port: u16 },
-    /// /net/dns: format `<ip>\n` (the bare resolved address; the v1.0 minimal
+    /// /net/dns: a line `<ip>\n` (the bare resolved address; the v1.0 minimal
     /// form -- a v1.x refinement returns the full ndb-style attribute line).
     Dns,
 }
@@ -4706,28 +4703,27 @@ fn dns_parse(line: &[u8]) -> Option<&[u8]> {
     Some(name)
 }
 
-/// Format a resolved address per the request's kind (net-4b).
-fn format_resolved(kind: QueryKind, ip: [u8; 4]) -> Vec<u8> {
-    let mut c = Content::new();
-    match kind {
-        QueryKind::Cs { clone_tcp, port } => {
-            let clone: &[u8] = if clone_tcp {
-                b"/net/tcp/clone"
-            } else {
-                b"/net/udp/clone"
-            };
-            c.push(clone);
-            c.push(b" ");
-            c.push_endpoint(ip, port);
-            c.push(b"\n");
-        }
-        QueryKind::Dns => {
-            c.push_ip(ip);
-            c.push(b"\n");
-        }
-    }
+/// One line for each address, in the order they came.
+fn format_resolved(kind: QueryKind, ips: &[[u8; 4]]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(c.as_slice());
+    for &ip in ips {
+        let mut c = Content::new();
+        match kind {
+            QueryKind::Cs { clone_tcp, port } => {
+                let clone: &[u8] = if clone_tcp {
+                    b"/net/tcp/clone"
+                } else {
+                    b"/net/udp/clone"
+                };
+                c.push(clone);
+                c.push(b" ");
+                c.push_endpoint(ip, port);
+            }
+            QueryKind::Dns => c.push_ip(ip),
+        }
+        c.push(b"\n");
+        out.extend_from_slice(c.as_slice());
+    }
     out
 }
 
@@ -4854,7 +4850,7 @@ struct Fid {
 /// A per-fid /net/cs or /net/dns request/response session (net-4a; deferred-
 /// capable at net-4b). The write begins the resolution: a numeric/ndb host fills
 /// `resp` synchronously (query None); a name that needs DNS starts a query
-/// (query Some, resp None). The read drains `resp` via `cursor` (offset-agnostic,
+/// (query Some). The read drains `resp` via `cursor` (offset-agnostic,
 /// like FK_DATA); if a query is still in flight it DEFERS (the held Rread is sent
 /// by poll_dns when the query resolves). One per open cs/dns fid, dropped on
 /// clunk / teardown / Tversion (cancelling any in-flight query) -- bounded by the
@@ -4863,12 +4859,12 @@ struct Fid {
 struct Query {
     fid: u32,
     kind: QueryKind,
-    // Some while a DNS query is in flight (resp is None until it resolves). The
+    // Some while a DNS query is in flight (resp says nothing until it resolves). The
     // smoltcp query slot is freed the instant dns_poll returns a result, so this
     // is nulled then and never polled again (the single-completion discipline).
     query: Option<dns::QueryHandle>,
-    // The formatted answer, ready to drain. None iff a DNS query is in flight.
-    resp: Option<Vec<u8>>,
+    // The formatted answer, ready to drain, or the errno every read of it gets.
+    resp: Result<Vec<u8>, u32>,
     cursor: usize,
     // Set when a read deferred on this query: the held Tread (tag, cap) to answer
     // when the query resolves. None = no read awaiting a deferred completion.
@@ -4952,8 +4948,9 @@ impl Conn {
     /// Replaces any prior session on the same fid (cancelling its in-flight query
     /// first, so no smoltcp query slot leaks). `file` is P_CS or P_DNS. A
     /// numeric/ndb host fills the answer synchronously; a name that needs DNS
-    /// starts a query (the subsequent read defers). A malformed request or a
-    /// resolver-less DNS name fills the empty answer (cs's "no path" signal).
+    /// starts a query (the subsequent read defers). The empty answer is that of a
+    /// malformed request, as of a name that leads nowhere; who found nobody to ask
+    /// reads why.
     fn query_begin(&mut self, net: &mut Net, fid: u32, file: u64, data: &[u8]) {
         // Drop any prior session for this fid (cancels its in-flight query +
         // any deferred read), so a re-write never leaks a smoltcp query slot.
@@ -4962,52 +4959,64 @@ impl Conn {
         let (kind, host) = if file == P_CS {
             match cs_parse(dial) {
                 Some(kh) => kh,
-                None => return self.query_fill(fid, QueryKind::Dns, Vec::new()),
+                None => return self.query_fill(fid, QueryKind::Dns, Ok(Vec::new())),
             }
         } else {
             match dns_parse(dial) {
                 Some(name) => (QueryKind::Dns, name),
-                None => return self.query_fill(fid, QueryKind::Dns, Vec::new()),
+                None => return self.query_fill(fid, QueryKind::Dns, Ok(Vec::new())),
             }
         };
         // Resolve the host: numeric -> static ndb -> DNS.
         if let Some(ip) = parse_ipv4(host) {
-            return self.query_fill(fid, kind, format_resolved(kind, ip));
+            return self.query_fill(fid, kind, Ok(alloc::vec![ip]));
         }
         if let Some(ip) = crate::ndb::lookup_host(host) {
-            return self.query_fill(fid, kind, format_resolved(kind, ip));
+            return self.query_fill(fid, kind, Ok(alloc::vec![ip]));
         }
-        // Delegate to DNS. A start failure (no resolver, bad name) fills empty
-        // -- fail closed fast, never a hung read on an unanswerable query.
+        // Delegate to DNS. Where no query can start the answer is there at once,
+        // never a hung read on an unanswerable query.
         match net.dns_query_start(host) {
-            Some(q) => self.queries.push(Query {
+            Ok(q) => self.queries.push(Query {
                 fid,
                 kind,
                 query: Some(q),
-                resp: None,
+                resp: Ok(Vec::new()),
                 cursor: 0,
                 deferred: None,
             }),
-            None => self.query_fill(fid, kind, Vec::new()),
+            Err(answer) => self.query_fill(fid, kind, answer),
         }
     }
 
     /// Install a synchronously-resolved answer for `fid` (query None).
-    fn query_fill(&mut self, fid: u32, kind: QueryKind, resp: Vec<u8>) {
+    fn query_fill(&mut self, fid: u32, kind: QueryKind, answer: Addresses) {
         self.queries.push(Query {
             fid,
             kind,
             query: None,
-            resp: Some(resp),
+            resp: answer.map(|ips| format_resolved(kind, &ips)),
             cursor: 0,
             deferred: None,
         });
     }
 
+    /// Whether query `idx` has its answer; takes it over when it has just come.
+    fn query_answered(&mut self, net: &mut Net, idx: usize) -> bool {
+        let q = &mut self.queries[idx];
+        let Some(h) = q.query else { return true };
+        let Some(answer) = net.dns_poll(h) else {
+            return false;
+        };
+        q.query = None; // slot freed by dns_poll
+        q.resp = answer.map(|ips| format_resolved(q.kind, &ips));
+        true
+    }
+
     /// Read up to `cap` bytes of the /net/cs|dns answer for `fid`. If the answer
-    /// is ready, drain from the cursor. If a DNS query is still in flight, poll
-    /// it: a result formats + drains; Pending DEFERS (holds the Rread, sent by
-    /// poll_dns on resolution). A read before any write (no session) yields 0.
+    /// is ready, drain from the cursor. While a DNS query is still in flight the read
+    /// DEFERS (holds the Rread, sent by poll_dns on resolution). A read before any write
+    /// (no session) yields 0.
     fn query_read(&mut self, net: &mut Net, fid: u32, cap: usize, tag: u16) -> Result<usize, ()> {
         let idx = match self.queries.iter().position(|q| q.fid == fid) {
             Some(i) => i,
@@ -5015,114 +5024,61 @@ impl Conn {
         };
         // F1 guard (net-4d): a read is ALREADY deferred on this fid (a second
         // concurrent read on a shared fd -- legal for a multi-thread Proc, which
-        // the kernel client multiplexes by tag). Do NOT clobber the held tag --
-        // answer the new read with an empty Rread; the first read stays deferred
-        // and is delivered by poll_dns when the query lands. (Preserves I-9: no
-        // held Rread is silently lost; the older read keeps its real answer.)
+        // the kernel client multiplexes by tag). Do NOT clobber the held tag: the
+        // first read stays deferred and is delivered by poll_dns when the query
+        // lands (I-9: no held Rread is silently lost). An empty Rread would tell
+        // the second that there is no such name.
         if self.queries[idx].deferred.is_some() {
-            return p9::build_rread(&mut self.out_buf, tag, &[]);
+            return self.err(tag, p9::E_BUSY);
         }
-        // If a query is in flight, check whether it has resolved since the write.
-        if let Some(h) = self.queries[idx].query {
-            match net.dns_poll(h) {
-                DnsPoll::Pending => {
-                    // Hold the Rread; poll_dns completes it when the query lands.
-                    self.queries[idx].deferred = Some((tag, cap));
-                    self.defer = true;
-                    return Ok(0); // ignored (defer set)
-                }
-                DnsPoll::Resolved(ip) => {
-                    let kind = self.queries[idx].kind;
-                    self.queries[idx].query = None; // slot freed by dns_poll
-                    self.queries[idx].resp = Some(format_resolved(kind, ip));
-                }
-                DnsPoll::Failed => {
-                    self.queries[idx].query = None; // slot freed by dns_poll
-                    self.queries[idx].resp = Some(Vec::new()); // unresolved -> empty
-                }
-            }
+        if !self.query_answered(net, idx) {
+            // Hold the Rread; poll_dns completes it when the query lands.
+            self.queries[idx].deferred = Some((tag, cap));
+            self.defer = true;
+            return Ok(0); // ignored (defer set)
         }
-        let chunk = self.query_drain(idx, cap);
-        p9::build_rread(&mut self.out_buf, tag, &chunk)
+        self.query_reply(idx, cap, tag)
     }
 
-    /// Drain up to `cap` bytes of query `idx`'s ready answer from its cursor.
-    fn query_drain(&mut self, idx: usize, cap: usize) -> Vec<u8> {
+    /// The reply to a read of query `idx`'s answer: up to `cap` bytes from its cursor.
+    fn query_reply(&mut self, idx: usize, cap: usize, tag: u16) -> Result<usize, ()> {
         let q = &mut self.queries[idx];
         match &q.resp {
-            Some(resp) => {
+            Ok(resp) => {
                 let end = (q.cursor + cap).min(resp.len());
-                let out = resp[q.cursor..end].to_vec();
+                let part = &resp[q.cursor..end];
                 q.cursor = end;
-                out
+                p9::build_rread(&mut self.out_buf, tag, part)
             }
-            None => Vec::new(),
+            Err(why) => p9::build_rlerror(&mut self.out_buf, tag, *why),
         }
     }
 
     /// Complete any deferred cs/dns reads whose DNS query has resolved (net-4b):
     /// the serve-loop analog of poll_accepts. For each session awaiting a result,
-    /// poll the query; on a result, format the answer + send the held Rread.
-    /// Returns false if a held Rread cannot be built (the serve loop tears this
+    /// poll the query; on a result, send the held reply.
+    /// Returns false if it cannot be built (the serve loop tears this
     /// connection down).
     pub fn poll_dns(&mut self, net: &mut Net) -> bool {
         for idx in 0..self.queries.len() {
             if self.held_up() {
                 break;
             }
-            let (tag, cap) = match self.queries[idx].deferred {
-                Some(d) => d,
-                None => continue,
+            let Some((tag, cap)) = self.queries[idx].deferred else {
+                continue;
             };
-            let h = match self.queries[idx].query {
-                Some(h) => h,
-                None => {
-                    // A resolved/empty answer with a stuck deferred marker
-                    // (defensive): deliver it now.
-                    self.queries[idx].deferred = None;
-                    if !self.deliver_deferred(idx, tag, cap) {
-                        return false;
-                    }
-                    continue;
-                }
-            };
-            match net.dns_poll(h) {
-                DnsPoll::Pending => {} // still waiting; check again next tick
-                DnsPoll::Resolved(ip) => {
-                    let kind = self.queries[idx].kind;
-                    self.queries[idx].query = None;
-                    self.queries[idx].resp = Some(format_resolved(kind, ip));
-                    self.queries[idx].deferred = None;
-                    if !self.deliver_deferred(idx, tag, cap) {
-                        return false;
-                    }
-                }
-                DnsPoll::Failed => {
-                    self.queries[idx].query = None;
-                    self.queries[idx].resp = Some(Vec::new());
-                    self.queries[idx].deferred = None;
-                    if !self.deliver_deferred(idx, tag, cap) {
-                        return false;
-                    }
-                }
+            if !self.query_answered(net, idx) {
+                continue; // still waiting; look again next tick
+            }
+            self.queries[idx].deferred = None;
+            self.out_buf.clear();
+            self.out_buf.resize(SRV_MSIZE_USIZE, 0);
+            match self.query_reply(idx, cap, tag) {
+                Ok(rlen) => self.send_all(rlen),
+                Err(()) => return false,
             }
         }
         true
-    }
-
-    /// Build + send the held Rread for a now-ready deferred query. False when the
-    /// reply cannot be built (tear the connection down).
-    fn deliver_deferred(&mut self, idx: usize, tag: u16, cap: usize) -> bool {
-        let chunk = self.query_drain(idx, cap);
-        self.out_buf.clear();
-        self.out_buf.resize(SRV_MSIZE_USIZE, 0);
-        match p9::build_rread(&mut self.out_buf, tag, &chunk) {
-            Ok(rlen) => {
-                self.send_all(rlen);
-                true
-            }
-            Err(()) => false,
-        }
     }
 
     /// Complete any blocking `data` reads whose socket now has bytes (or EOF):
@@ -5354,22 +5310,14 @@ impl Conn {
         }
     }
 
-    /// Cancel a deferred cs/dns read abandoned by a Tflush (the client died on a
-    /// blocked dns read): the session whose deferred tag == oldtag has its query
-    /// cancelled + its deferred marker cleared, so poll_dns never sends a late
-    /// Rread for the flushed tag. A no-op if no session holds that tag.
-    fn cancel_dns_flush(&mut self, net: &mut Net, oldtag: u16) {
-        if let Some(i) = self
-            .queries
-            .iter()
-            .position(|q| q.deferred.map(|(t, _)| t) == Some(oldtag))
-        {
-            if let Some(h) = self.queries[i].query {
-                net.dns_cancel(h);
-            }
-            self.queries[i].query = None;
-            self.queries[i].deferred = None;
-            self.queries[i].resp = Some(Vec::new());
+    /// Let go of a deferred cs/dns read abandoned by a Tflush: poll_dns never sends a
+    /// late Rread for the flushed tag. The question stays asked, for a reader whom only a
+    /// signal took away and who comes back; with the fid it ends. A no-op if no session
+    /// holds that tag.
+    fn cancel_dns_flush(&mut self, oldtag: u16) {
+        let mut held = self.queries.iter_mut().map(|q| &mut q.deferred);
+        if let Some(d) = held.find(|d| d.is_some_and(|(t, _)| t == oldtag)) {
+            *d = None;
         }
     }
 
@@ -6242,7 +6190,7 @@ impl Conn {
             Err(_) => return self.err(tag, p9::E_PROTO),
         };
         net.cancel_accept_tag(self.handle, a.oldtag);
-        self.cancel_dns_flush(net, a.oldtag); // net-4b: drop a deferred dns read
+        self.cancel_dns_flush(a.oldtag); // net-4b: drop a deferred dns read
         self.pending_writes.retain(|w| w.tag != a.oldtag);
         self.pending_reads.retain(|pr| pr.tag != a.oldtag); // net-6a: drop a blocked read
         self.pending_ready.retain(|pr| pr.tag != a.oldtag); // net-6b: drop a readiness arm
@@ -6407,9 +6355,8 @@ impl Conn {
             // cs/dns are request/response files (net-4a/4b): the write IS the
             // query. Begin the resolution now (numeric/ndb fill the answer
             // synchronously; a name needing DNS starts a query the read defers
-            // on). The whole write is consumed even when unresolvable -- an
-            // unresolved name yields an empty answer, the Plan 9 "no reachable
-            // path" signal (the reader sees 0 bytes), never an error frame.
+            // on). The whole write is consumed even when unresolvable: what became
+            // of the name is the read's answer.
             self.query_begin(net, a.fid, f.path, a.data);
             return p9::build_rwrite(&mut self.out_buf, tag, a.count);
         }
