@@ -1934,9 +1934,6 @@ impl RingCore {
                 Ok(false) if !self.gone => {}
                 _ => return self.gone,
             }
-            // A poll-thread ring's wait returns at once until the thread has
-            // taken the read.
-            let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(1));
         }
     }
 

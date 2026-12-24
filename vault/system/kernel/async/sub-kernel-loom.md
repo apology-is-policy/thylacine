@@ -555,8 +555,9 @@ the reap, the re-arm, the chain, the free, the poll thread and the deferred wake
 `poll.c` and runs them with two or three program threads, two servers and the poll thread, under ASan and
 under ThreadSanitizer. Its server answers nothing while a driver of the ring could still take something, and
 its sleeper looks again only when it is woken, so a driver that sleeps over an entry, a stream's next shot, a
-held op whose turn has come or room it was not told of is a stall. It does not ask whether LINK and DRAIN keep
-their order. `tools/test-loom-ops.py` runs one driver against the order rules, with no
+held op whose turn has come or room it was not told of is a stall. Some rings have one program thread, which
+holds the ENTER to its word (one completion asked for, one there), polls the ring, and publishes slots that
+name no entry. The model does not ask whether LINK and DRAIN keep their order. `tools/test-loom-ops.py` runs one driver against the order rules, with no
 exception for when an entry was taken, and counts the op and chain lists after every step. Both run on every
 build; planted faults for each in `tools/test-host-boundaries.sh`. The second also makes the ring's pools with
 the kernel's own `with_chain` and `with_ops`, and refuses a user's ring a page that is exempt from the pool's
@@ -1111,7 +1112,12 @@ an exec never refunds against the successor's space (the audit's F4;
   The thread parks over held work while the CQ is full, a reap is no event of the kernel's, and the kick at the
   ENTER's start may have come before it (`loom.sqpoll_wait_tells_of_room`). `min_complete` is cut to the CQ's
   entries for the same reason: a full CQ holds back what the wait would need
-  (`loom.wait_is_bounded_by_the_cq`).
+  (`loom.wait_is_bounded_by_the_cq`). A `poll(2)` that finds nothing to read gives the same kick
+  (`loom.poll_tells_of_room`).
+- **A wait on an SQPOLL ring counts an SQE the poll thread has not taken**, so an ENTER right after a
+  publish waits for its completion. `loom_sqpoll_held` is the one place that says what the thread may
+  have parked over. The price: an SQE that ends without a completion, a slot that names no entry, must
+  wake the CQ's waiters when it is dropped (`loom.sqpoll_wait_counts_the_untaken`).
 - **A chain that is only done is not outstanding.** An ENTER on an SQPOLL ring waits while there is a chain;
   its kick lets the poll thread give done entries back, and giving entries back wakes the waiters.
 - **Settle the thread budget on the flag, never on the thread pointer.** A
