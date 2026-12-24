@@ -23,6 +23,20 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 12-23 08:51Z-09:35Z and 12-24 09:34Z-09:54Z): round 37 is clean, and the battery ran out in the middle
+
+- **Round 37 of the device-access gate: P0 0, P1 0, P2 0, P3 6: clean.** Rounds 29 to 37 can close together. The reviewer wrote a generator of its own (21,912 texts that are C, with the kinds of code the author's never wrote) and found no access passed over. It read the frozen file of 12-23; what follows was mended after it and gets its own planted faults before the install.
+- **The six, all mended (S29-418, 419, 421 to 424):** an attribute's name can be a macro (`#define packed transparent_union`); an entry of the build's list may hold a second set of arguments that clang prefers; an asm label gives a pointer a second name without its volatile; eight arms of the self-test no row told; and two on what the docstring says.
+- **Mine beside it (S29-416, 417, 420):** two gaps the docstring did not list (machine code no asm names the pointer to; include paths from the environment), rows for two planted faults that lived, and the rule about `mmu_map_mmio` asks for its name, not for a call.
+- **A generator of another kind.** All mine had invented their code. This one takes the kernel's own functions and makes one pointer of each volatile, then compares clang with the gate, function by function: 28,526 accesses in 14,238 changed functions, and 469 more through casts and members; none passed over. Two of three planted faults showed; the third is of a form (`p + n`, then read) the kernel never writes, which the self-test's rows hold.
+- **The power went at 09:35Z on 12-23 and came back almost a day later.** The commits, the frozen file, the drafts and the nine uncommitted files were whole; the scratch directory was empty: the reviewer's folder, a dozen small scripts, the private kernel copy, both RAM disks.
+  All of it was in the session's own transcripts. Three small programs wrote the files back, the reviewer went on where it had stopped, and what a run needs now lives beside the durable outputs.
+- **Wrong turns, each caught by a run:**
+  - The first form of the new generator lost half the functions, since a changed parameter no longer matched its prototype; it keeps the signature now and declares the pointer in the body.
+  - Two of its three controls read zero at first. One was the sample (none of its files held the form), one the kernel; only counting the forms with the gate's own reader told which.
+  - The rule against asm labels refused three lines of `atomic_lse.h` that hold none: calls of a macro that contains a whole function, one after another. The reviewer had said the kernel had no other label, and it was right; my rule was too wide.
+- **Open:** planted faults over the last changes, then the close: install, documents, one commit on the gate's branch. Nothing is installed or pushed.
+
 ## 2026-12-23 (corona, 07:39Z-08:50Z): round 36, and an #include that C finds first
 
 - **Round 36: P0 0, P1 1, P2 0, P3 9; not clean, so round 37 follows.** The file it read was never installed. Two of the ten the author had found too, or beside it (S29-405, S29-406); S29-404 came before the round.
