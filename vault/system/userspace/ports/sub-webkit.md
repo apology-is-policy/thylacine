@@ -477,7 +477,7 @@ the message, and so does the client then:
 
 Messages for a receiver with a queue of its own stay in the connection (`keepForReceiver`, `MessageReceiveQueues.h`),
 and that queue has only their numbers. So they go with `cutOff()`, and with an `invalidate()` by this side
-(`dropMessagesForReceivers`), whatever the queue does. After a close by the peer they stay, count, and are received.
+(`dropMessagesForReceivers`), whatever the queue does, and none is kept that is being read at the time. After a close by the peer they stay, count, and are received.
 
 `dispatchDidCloseAndInvalidate` goes behind every message that is still there, with throttling too.
 `Pause::isShortForTooLong` adds up attempts, each for 32 ms at most, so a busy thread uses up nobody's ten
@@ -498,8 +498,9 @@ the call that sends it; a reply of that size ends the connection.
 
 In `Connection.cpp` the patch mends five faults of upstream's. An ordinary message with the flag "receive
 while waiting for a reply" made the receiver take a lock that it held; here it also ends the connection, since
-each such message would leave a function behind, and so does one that its receiver refuses (`endAfterRefusedMessage`),
-on a queue of its own too (`m_threadsOfReceivers`: upstream only marks the dispatcher's message). `flushSentMessages` did not wait for the message that is being
+each such message would leave a function behind, and so does one that its receiver refuses,
+on a queue of its own too (`m_threadsOfReceivers`: upstream only marks the dispatcher's message). In the second case
+nobody receives what comes after it (`endAfterRefusedMessage`, `cutOff`). `flushSentMessages` did not wait for the message that is being
 sent. A connection that a message's
 handler invalidated was used through a null pointer when the reply was there too. Messages that nobody
 would receive any more stayed after an invalidation; the messages before a reply are now found by order, not by

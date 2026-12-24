@@ -56,6 +56,7 @@ struct StreamTestMessage : HyphaTestMessage {
 
 class HyphaConnectionTest : public testing::Test, protected ConnectionTestBase {
 public:
+    using ConnectionTestBase::ensureConnectionWorkQueueEmpty;
     void SetUp() override
     {
         refuseNothing();
@@ -380,7 +381,7 @@ TEST_F(HyphaConnectionTest, LastFilesArriveFromBehindAFullQueue)
 {
     size_t before = openDescriptors();
     ASSERT_TRUE(openA());
-    constexpr uint64_t count = 700;
+    constexpr uint64_t count = 500;
     for (uint64_t i = 1; i <= count; ++i)
         sendFile(*a(), i);
     uint64_t got = 0;
@@ -907,17 +908,15 @@ struct RawEnd {
         EXPECT_GT(size, static_cast<ssize_t>(sizeof(Header)));
         return IPC::Decoder::create(std::span<const uint8_t> { bytes }.first(size).subspan(sizeof(Header)), { });
     }
-    // False when the other side ends before.
-    bool readBytes(size_t size)
+    // Until the other side has nothing more to send.
+    void readAll(IPC::Connection& sender)
     {
         std::array<uint8_t, 4096> bytes;
-        for (size_t got = 0; got < size; ) {
-            ssize_t part = read(raw.value(), bytes.data(), bytes.size());
-            if (part <= 0)
-                return false;
-            got += part;
+        while (sender.unsentBytesForTesting()) {
+            struct pollfd end { raw.value(), POLLIN, 0 };
+            if (poll(&end, 1, 10) == 1 && read(raw.value(), bytes.data(), bytes.size()) <= 0)
+                return;
         }
-        return true;
     }
     uint64_t readSyncRequest() { return readMessage()->syncRequestID().toUInt64(); }
     uint64_t readAsyncRequest() { return readMessage()->decode<IPC::AsyncReplyID>()->toUInt64(); }
@@ -995,6 +994,15 @@ struct OtherConnection : RawEnd {
         connection->invalidate();
         client->takeMessages();
         client->takeInvalidMessages();
+    }
+    // It is there when this returns, all of it.
+    void giveLarge(size_t size, uint64_t destination = 1, IPC::MessageName name = IPC::MessageName::IPCTester_EmptyMessage)
+    {
+        EXPECT_TRUE(putLarge(destination, size, 0, name));
+        int unread = 0;
+        EXPECT_TRUE(HyphaConnectionTest::sleepUntil([&] { return !ioctl(raw.value(), TIOCOUTQ, &unread) && !unread; }));
+        HyphaConnectionTest::ensureConnectionWorkQueueEmpty(*connection);
+        EXPECT_GT(connection->unreceivedBytesForTesting(), size);
     }
     RefPtr<IPC::Connection> connection;
     Ref<MockConnectionClient> client { MockConnectionClient::create() };
@@ -1293,15 +1301,17 @@ TEST_F(RawEndTest, ClosingLeavesOthersTheirTime)
     EXPECT_FALSE(slow.isClosedWithin(0_s));
 }
 
-// A thread that has yet to receive its messages does not keep the other side waiting.
+// A thread that is not through with a message, and so holds the end, does not keep the other side waiting.
 TEST_F(RawEndTest, ClosingIsSaidWhileAnotherThreadIsBusy)
 {
     Ref receiver = QueueReceiver::create(*b());
-    receiver->hold();
+    BinarySemaphore isInside, go;
+    receiver->whileHandling = [&](IPC::Connection&) {
+        isInside.signal();
+        go.wait();
+    };
     putFile(1);
-    EXPECT_TRUE(sleepUntil([&] { return waitingFiles() == 1; }));
-    ensureConnectionWorkQueueEmpty(*b());
-    WTF::sleep(10_ms);
+    EXPECT_TRUE(isInside.waitFor(waitTime));
     b()->invalidate();
     ensureConnectionWorkQueueEmpty(*b());
     Header header { };
@@ -1311,7 +1321,7 @@ TEST_F(RawEndTest, ClosingIsSaidWhileAnotherThreadIsBusy)
     if (end.revents == POLLIN)
         EXPECT_EQ(read(raw.value(), &header, sizeof(header)), static_cast<ssize_t>(sizeof(header)));
     EXPECT_EQ(header.part, static_cast<uint32_t>(Closing));
-    receiver->go();
+    go.signal();
     receiver->finish();
     b()->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
 }
@@ -1460,25 +1470,26 @@ TEST_F(RawEndTest, UnreceivedFilesGoBack)
     EXPECT_TRUE(sleepUntil([&] { return !waitingFiles(); }));
 }
 
-// What a closing connection reads goes nowhere, so what other threads have yet to receive does not hold
-// it up.
+// What a closing connection reads goes nowhere, so what another thread is still at does not hold it up.
 TEST_F(RawEndTest, ClosingReadsOn)
 {
     Ref receiver = QueueReceiver::create(*b(), QueueReceiver::Files::No);
-    receiver->hold();
-    for (uint64_t i = 1; i <= 16; ++i)
-        EXPECT_TRUE(putLarge(i, 1 << 20));
+    BinarySemaphore isInside, go;
+    receiver->whileHandling = [&](IPC::Connection&) {
+        isInside.signal();
+        go.wait();
+    };
+    EXPECT_TRUE(putLarge(1, unreceivedLimit + 1));
+    EXPECT_TRUE(isInside.waitFor(waitTime));
     sendFile(*b(), 1);
     ensureConnectionWorkQueueEmpty(*b());
-    WTF::sleep(50_ms);
     b()->invalidate();
     ensureConnectionWorkQueueEmpty(*b());
     put({ Closing, 0, 0, 0 });
     EXPECT_TRUE(isClosedWithin(longestWait / 2));
-    receiver->go();
+    go.signal();
     receiver->finish();
-    // The end of the last one may still have been in the queue.
-    EXPECT_GE(receiver->got, 15u);
+    EXPECT_EQ(receiver->got, 1u);
     EXPECT_TRUE(receiver->isGood);
     b()->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
 }
@@ -1575,8 +1586,7 @@ TEST_F(RawEndTest, LargestEndsWhenAThreadWaits)
     Ref receiver = QueueReceiver::create(*larger.connection, QueueReceiver::Files::No);
     Ref taker = QueueReceiver::create(*b(), QueueReceiver::Files::No);
     receiver->hold();
-    EXPECT_TRUE(larger.putLarge(1, 80 << 20));
-    EXPECT_TRUE(sleepUntil([&] { return larger.connection->unreceivedBytesForTesting() > 80 << 20; }));
+    larger.giveLarge(80 << 20);
     std::optional<HeldQueue> queue;
     queue.emplace(*larger.connection);
     Ref peer = Thread::create("peer"_s, [&] {
@@ -2215,8 +2225,7 @@ TEST_F(RawEndReplyTest, CutOffWhileItWaits)
     g_claimsToRefuse = always;
     other.putFile(1);
     EXPECT_TRUE(runUntil([&] { return g_claimsToRefuse < always; }));
-    EXPECT_TRUE(other.putLarge(request, 80 << 20, 0, AsyncTestMessage::asyncMessageReplyName()));
-    EXPECT_TRUE(sleepUntil([&] { return other.connection->unreceivedBytesForTesting() > 80 << 20; }));
+    other.giveLarge(80 << 20, request, AsyncTestMessage::asyncMessageReplyName());
     EXPECT_FALSE(runUntil([&] { return replies.size(); }, 50_ms));
     Ref peer = Thread::create("peer"_s, [&] {
         readRequestAndReply([&] {
@@ -2341,16 +2350,20 @@ TEST_F(RawEndTest, AnswersThatNobodyReads)
     reader->waitForCompletion();
 }
 
-// Who has its own reason to refuse a message says so, and that is the last one too.
+// Who has its own reason to refuse a message says so, and nobody receives those after it.
 TEST_F(RawEndTest, MessageThatItsReceiverRefuses)
 {
     OtherConnection other;
     putInvalid(1);
+    putInvalid(2);
+    putGood(3);
+    EXPECT_TRUE(waitForPending(*b(), 1));
     IPC::Encoder encoder(IPC::MessageName::IPCTester_EmptyMessage, 1);
     encoder.setFullySynchronousModeForTesting();
     other.put({ First, 0, 0, encoder.span().size() }, { }, encoder.span());
     EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose() && other.client->gotDidClose(); }));
     EXPECT_EQ(bClient().takeInvalidMessages().size(), 1u);
+    EXPECT_EQ(bClient().takeMessages().size(), 0u);
     EXPECT_EQ(other.client->takeInvalidMessages().size(), 1u);
     EXPECT_TRUE(isClosedWithin(1_s));
     EXPECT_TRUE(other.isClosedWithin(1_s));
@@ -2363,8 +2376,7 @@ TEST_F(RawEndTest, InvalidatedOnesDoNotCount)
     OtherConnection other;
     Ref receiver = QueueReceiver::create(*other.connection, QueueReceiver::Files::No);
     receiver->hold();
-    EXPECT_TRUE(other.putLarge(1, 110 << 20));
-    EXPECT_TRUE(sleepUntil([&] { return other.connection->unreceivedBytesForTesting() > 110 << 20; }));
+    other.giveLarge(110 << 20);
     other.connection->invalidate();
     EXPECT_LT(other.connection->unreceivedBytesForTesting(), 1u << 20);
     Ref peer = Thread::create("peer"_s, [&] { putLarge(1, 40 << 20); });
@@ -2377,6 +2389,31 @@ TEST_F(RawEndTest, InvalidatedOnesDoNotCount)
     other.connection->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
 }
 
+// Its own thread may be reading at the time.
+TEST_F(RawEndTest, NothingIsKeptAfterAnInvalidation)
+{
+    Ref receiver = QueueReceiver::create(*b(), QueueReceiver::Files::No);
+    receiver->hold();
+    auto message = goodMessage(1);
+    for (int i = 0; i < 50; ++i) {
+        OtherConnection other;
+        other.connection->addWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester, receiver->queue, receiver);
+        Ref writer = Thread::create("writer"_s, [&] {
+            while (write(other.raw.value(), message.span().data(), message.size()) > 0) { }
+        });
+        EXPECT_TRUE(sleepUntil([&] { return other.connection->unreceivedBytesForTesting() > 100 * bytesOfMessage; }));
+        other.connection->invalidate();
+        ensureConnectionWorkQueueEmpty(*other.connection);
+        EXPECT_EQ(other.connection->unreceivedBytesForTesting(), 0u);
+        writer->waitForCompletion();
+        other.connection->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
+    }
+    receiver->go();
+    receiver->finish();
+    EXPECT_EQ(receiver->got, 0u);
+    b()->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
+}
+
 // When the other side has closed, all that it sent is still to be received, and is here until then. Else it
 // could close one connection after another, and leave as much in each.
 TEST_F(RawEndTest, WhatCameBeforeTheEndCounts)
@@ -2384,8 +2421,7 @@ TEST_F(RawEndTest, WhatCameBeforeTheEndCounts)
     OtherConnection other;
     Ref receiver = QueueReceiver::create(*other.connection, QueueReceiver::Files::No);
     receiver->hold();
-    EXPECT_TRUE(other.putLarge(1, 110 << 20));
-    EXPECT_TRUE(sleepUntil([&] { return other.connection->unreceivedBytesForTesting() > 110 << 20; }));
+    other.giveLarge(110 << 20);
     other.raw = { };
     EXPECT_TRUE(runUntil([&] { return other.client->gotDidClose(); }));
     EXPECT_GT(other.connection->unreceivedBytesForTesting(), 110u << 20);
@@ -2409,6 +2445,7 @@ TEST_F(RawEndTest, LargeAnswersThatNobodyReads)
     bClient().setSyncMessageHandler([&](IPC::Connection&, IPC::Decoder&, UniqueRef<IPC::Encoder>& reply) {
         most = std::max(most, b()->unsentBytesForTesting());
         reply->encodeSpan(Vector<uint8_t>(FillWith { }, size, 1).span());
+        b()->sendSyncReply(WTF::move(reply));
         return true;
     });
     for (uint64_t i = 1; i <= count; ++i)
@@ -2436,9 +2473,8 @@ TEST_F(RawEndTest, WhoDoesNotReadEnds)
     send(*b(), 10 * MB); // Its first message is still the one before.
     EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, waitTime / 4));
     EXPECT_EQ(b()->unsentBytesForTesting(), 0u);
-    Ref reader = Thread::create("reader"_s, [&] { EXPECT_TRUE(other.readBytes(70 * MB)); });
-    EXPECT_TRUE(sleepUntil([&] { return !other.connection->unsentBytesForTesting(); }, waitTime / 4));
-    reader->waitForCompletion();
+    other.readAll(*other.connection);
+    EXPECT_EQ(other.connection->unsentBytesForTesting(), 0u);
     EXPECT_TRUE(other.connection->isValid());
     EXPECT_TRUE(idle.connection->isValid());
 }

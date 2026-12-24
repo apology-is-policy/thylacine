@@ -447,7 +447,7 @@ The content process is assumed to be compromised. What it can do through a hypha
 | Use up what the chrome may hold (section 9) | Only as far as the chrome claims, and WebKit's connection claims a message's files when a thread of the chrome receives the message (section 11). What the chrome keeps after that, a tab's pictures for example, is the chrome's to count (section 12) |
 | Send faster than the chrome receives | The chrome stops reading that tab's queue at 16 MiB. A message that has begun is read to its end, so one tab can have 144 MiB there. Past 256 MiB for all tabs together the others wait too, and a tab that began a message and stopped is cut off (section 11) |
 | Ask without end and never read the answers | The chrome stops reading that tab's queue when 16 MiB of answers wait for it. A few requests may bring many large answers, so past 256 MiB for all tabs together the tab ends that has read nothing for the longest time (section 11) |
-| Send a message that is not allowed | The chrome's client is told, and the connection ends, also when it is the message's receiver who refuses it. Nothing more is read |
+| Send a message that is not allowed | The chrome's client is told, and the connection ends, also when it is the message's receiver who refuses it. Nothing more is read then, and nothing after that message is received |
 | Offer something else than it says | The claim fails, because the receiver states kind, size and rights |
 | Write to memory given read-only | Refused in every path: write, map, raising a mapping |
 | Change shared memory after it was checked | **Possible.** A receiver copies what it is going to interpret before checking it, as WebKit's decoder does. Pixels that are only shown need no copy |
