@@ -230,6 +230,8 @@ An eager segment is paid for whole, before its memory is taken: `exec_segment_wh
 `burrow_backing_pages(size)` to the space being built, and each failure behind it gives that back
 through `lazy_populate_unwind`, which is told what was paid (2026-12-24; until then only the lazy
 paths charged, [[inv-i32]]).
+The mapping says so (`vma_paid_whole_in`), and a program that detaches the segment gets the
+block's pages back with its last piece ([[sub-kernel-burrow]]).
 
 Executable segments stay eager, and the reason is the instruction-cache
 maintenance: the coherency sweep runs over the whole page-rounded segment from

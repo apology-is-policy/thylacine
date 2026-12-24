@@ -1664,7 +1664,22 @@ void test_exec_a_loads_memory_is_counted(void) {
 // it is taken whole, and the space pays for it (I-32), for the block the buddy gives. A
 // child holds the same block and pays the same. Refused, or read short, nothing stays paid.
 #define UT_PAGES 9u
-static bool g_ut_cut;   // a page in the middle loses its execute right, before the child is made
+#define UT_CUT 4u
+static bool g_ut_cut;   // that page loses its execute right, before the child is made
+static u32  g_ut_back;  // what the space is given back when it detaches the segment in the end
+
+static u32 ut_back(struct AddrSpace *as, u32 from, u32 pages) {
+    struct Burrow *dead = NULL;
+    const u32 before = as->page_count;
+    spin_lock(&as->lock);
+    const int rc = vma_detach_range_in(as, false, current_thread()->proc,
+                                       0x10000ull + (u64)from * PAGE_SIZE,
+                                       (u64)pages * PAGE_SIZE, 0, &dead);
+    spin_unlock(&as->lock);
+    burrow_free_deferred(dead);
+    return rc == 0 ? before - as->page_count : 0xffffffffu;
+}
+
 static int ut_load(u32 pages, size_t filesz, size_t there, u32 budget, u32 *paid, u32 *kid) {
     static u64 s_qid;
     u32 flags[1] = { PF_R | PF_X };
@@ -1683,12 +1698,19 @@ static int ut_load(u32 pages, size_t filesz, size_t there, u32 budget, u32 *paid
                                   NULL, 0, 0, NULL, 0, 0, &entry, &sp) : 1;
     if (nas) *paid = nas->page_count;
     if (rc == 0 && g_ut_cut)
-        rc = burrow_protect_in(nas, false, 0x10000ull + 4u * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false);
+        rc = burrow_protect_in(nas, false, 0x10000ull + (u64)UT_CUT * PAGE_SIZE, PAGE_SIZE,
+                               VMA_PROT_READ, false);
     struct AddrSpace *child = rc == 0 ? addrspace_clone(nas, false) : NULL;
     if (child) {
         *kid = child->page_count;
         vma_drain_in(child);
         addrspace_unref(child);
+    }
+    if (rc == 0 && g_ut_cut) {      // the piece above the cut goes last, and it alone gives back
+        const u32 below = ut_back(nas, 0, UT_CUT + 1u);
+        g_ut_back = below == 0 ? ut_back(nas, UT_CUT + 1u, pages - UT_CUT - 1u) : 0xffffffffu;
+    } else {
+        g_ut_back = rc == 0 ? ut_back(nas, 0, pages ? pages : 1u) : 0xffffffffu;
     }
     if (nas) {
         vma_drain_in(nas);
@@ -1724,7 +1746,10 @@ void test_exec_a_segment_taken_whole_is_charged(void) {
     const u32 block = (u32)burrow_backing_pages((size_t)UT_PAGES * PAGE_SIZE);
     u32 with, without, kid, kid0, paid, none;
     int r0 = ut_load(0, 0x40, 0, all, &without, &kid0);
+    const u32 back0 = g_ut_back;
     int r1 = ut_load(UT_PAGES, 0x40, 0, all, &with, &kid);
+    TEST_EXPECT_EQ(g_ut_back, block, "a program that detaches its segment gets the block back");
+    TEST_EXPECT_EQ(back0, 0u, "and for a page of the file, which it did not pay for, nothing");
     TEST_ASSERT(r0 == 0 && r1 == 0, "both images load");
     TEST_ASSERT(block > UT_PAGES, "the buddy gives more than was asked for");
     TEST_EXPECT_EQ(with, without + block, "the space pays for the block, and a file's page for none");
@@ -1734,6 +1759,18 @@ void test_exec_a_segment_taken_whole_is_charged(void) {
     int r2 = ut_load(UT_PAGES, 0x40, 0, all, &paid, &cut);
     g_ut_cut = false;
     TEST_ASSERT(r2 == 0 && cut == kid, "once, however many pieces a protect has cut it into");
+    TEST_EXPECT_EQ(g_ut_back, block, "and gets it back once");
+    u32 rx[1] = { PF_R | PF_X };
+    size_t size = build_elf(rx, 1, 0x40);       // the same, loaded from memory
+    ((struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr)))->p_memsz = UT_PAGES * PAGE_SIZE;
+    struct Proc *p = make_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u64 entry = 0, sp = 0;
+    int r3 = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    const u32 back3 = r3 == 0 ? ut_back(p->as, 0, UT_PAGES) : 0;
+    drop_proc(p);
+    TEST_ASSERT(r3 == 0, "the image loads from memory");
+    TEST_EXPECT_EQ(back3, block, "and its segment's block goes back like the file's");
     const u32 beside = ut_two_blocks(false), parted = ut_two_blocks(true);
     TEST_ASSERT(beside >= (u32)burrow_backing_pages(3u * PAGE_SIZE) + 1u, "two blocks are paid for");
     TEST_EXPECT_EQ(parted, beside, "each once, also when one lies between the other's pieces");

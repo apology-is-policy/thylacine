@@ -58,6 +58,9 @@
 #include <thylacine/extinction.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/syscall.h>
+#include <thylacine/thread.h>
+#include <thylacine/vdso.h>
 #include <thylacine/vma.h>
 
 // A payer's charge record, read WITHOUT settling it: the kernel has no
@@ -415,4 +418,153 @@ void test_addrspace_overrefund_is_counted(void) {
     TEST_EXPECT_EQ(file, 1u, "file_pages refunded past zero is counted (page_count covered it)");
     TEST_EXPECT_EQ(table, 1u, "pgtable_pages refunded past zero is counted (page_count covered it)");
     TEST_EXPECT_EQ(pc + vc + sm + fp + pt, 0u, "every count still floors at zero");
+}
+
+// One eager block, and the spaces that paid for it.
+#define BK_PAGES 5u                     // the buddy gives 8
+#define BK_CLOCK 0x50000000ull
+#define BK_GUEST 0x60000000ull
+
+static u32 bk_count(struct AddrSpace *as) {
+    return as ? __atomic_load_n(&as->page_count, __ATOMIC_ACQUIRE) : 0;
+}
+
+// What `as` is given back when it detaches `pages` pages at `va`.
+static u32 bk_back(struct AddrSpace *as, u64 va, u32 pages) {
+    struct Burrow *dead = NULL;
+    const u32 before = bk_count(as);
+    spin_lock(&as->lock);
+    const int rc = vma_detach_range_in(as, false, current_thread()->proc, va,
+                                       (u64)pages * PAGE_SIZE, 0, &dead);
+    spin_unlock(&as->lock);
+    burrow_free_deferred(dead);
+    return rc == 0 ? before - bk_count(as) : 0xffffffffu;
+}
+
+// A block as SYS_BURROW_ATTACH makes it, cut into pages 0, 1 and 2 to 4. `sealed`: never to
+// be written again, so a fork shares it.
+static struct Burrow *bk_attach(struct Proc *p, bool sealed, u64 *va) {
+    const s64 at = sys_burrow_attach_for_proc(p, (u64)BK_PAGES * PAGE_SIZE);
+    if (at <= 0) return NULL;
+    *va = (u64)at;
+    if (sealed && burrow_protect_in(p->as, false, *va, (u64)BK_PAGES * PAGE_SIZE,
+                                    VMA_PROT_READ, true) != 0) return NULL;
+    if (burrow_protect_in(p->as, false, *va + PAGE_SIZE, PAGE_SIZE,
+                          sealed ? 0u : VMA_PROT_READ, false) != 0) return NULL;
+    struct Vma *v = vma_lookup(p, *va);
+    return v && v->vaddr_end == *va + PAGE_SIZE ? v->burrow : NULL;
+}
+
+// Whoever paid for a block, an attach or a fork's child, has it back when its last mapping of
+// it goes: not with an earlier piece, once with several, whoever maps the block besides. Who
+// attached it waits for a handle, which may be his own ring's; a child's is never its own.
+void test_addrspace_a_block_goes_back_with_the_last_mapping(void) {
+    const u32 block = (u32)burrow_backing_pages((size_t)BK_PAGES * PAGE_SIZE);
+    const u64 o0 = addrspace_overrefunds();
+    struct AddrSpace *kid[5] = { NULL, NULL, NULL, NULL, NULL };
+    u64 va = 0;
+    struct Proc *p = proc_alloc(), *q = proc_alloc();
+    TEST_ASSERT(p != NULL && q != NULL && vdso_clock_burrow() != NULL, "two Procs, and the clock page");
+    struct Burrow *b = bk_attach(p, true, &va);
+    bool ok = b && burrow_map(p, vdso_clock_burrow(), BK_CLOCK, PAGE_SIZE, VMA_PROT_READ) == 0;
+    for (u32 i = 0; i < 4u && ok; i++) ok = (kid[i] = addrspace_clone(p->as, false)) != NULL;
+    u32 paid = 0, head = 1, inside = 1, clock = 1, mid = 1, tail = 0, once = 0, held = 0;
+    u32 mine = 0, first = 1, all = 0, kept = 0, grown = 0, kids = 0, grand1 = 1, grand = 0;
+    if (ok) {
+        paid   = bk_count(kid[0]);
+        head   = bk_back(kid[0], va, 1);
+        mid    = bk_back(kid[0], va + PAGE_SIZE, 2);
+        clock  = bk_back(kid[0], BK_CLOCK, 1);
+        tail   = bk_back(kid[0], va + 3u * PAGE_SIZE, 2);
+        inside = bk_back(kid[1], va + 3u * PAGE_SIZE, 1);
+        once   = bk_back(kid[1], va, BK_PAGES);
+        burrow_ref(b);
+        held   = bk_back(kid[2], va, BK_PAGES);
+        burrow_unref(b);
+        mine   = bk_count(p->as);
+        first  = bk_back(p->as, va, 1);
+        all    = bk_back(p->as, va, BK_PAGES);
+        kept   = bk_count(kid[3]);
+        kid[4] = addrspace_clone(kid[3], false);
+        grown  = bk_count(kid[4]);
+        kids   = bk_back(kid[3], va, BK_PAGES);
+        grand1 = kid[4] ? bk_back(kid[4], va + PAGE_SIZE, 1) : 1;
+        grand  = kid[4] ? bk_back(kid[4], va, BK_PAGES) : 0;
+    }
+    // A block put together again after the cuts is one mapping; and one that a handle holds.
+    u64 vq = 0;
+    struct Burrow *bq = bk_attach(q, false, &vq);
+    u32 hole = 1, waits = 1, stays = 0;
+    bool merged = false;
+    if (bq) {
+        merged = burrow_protect_in(q->as, false, vq + PAGE_SIZE, PAGE_SIZE, VMA_PROT_RW, false) == 0;
+        struct Vma *v = vma_lookup(q, vq);
+        merged = merged && v && v->vaddr_end == vq + (u64)BK_PAGES * PAGE_SIZE;
+        hole   = bk_back(q->as, vq + 2u * PAGE_SIZE, 1);
+        burrow_ref(bq);
+        waits  = bk_back(q->as, vq, BK_PAGES);
+        stays  = bk_count(q->as);
+        burrow_unref(bq);
+    }
+    for (u32 i = 0; i < 5u; i++)
+        if (kid[i]) { vma_drain_in(kid[i]); addrspace_unref(kid[i]); }
+    p->state = q->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    proc_free(q);
+    const u64 over = addrspace_overrefunds() - o0;
+
+    TEST_ASSERT(ok, "a sealed block in three pieces, and four children");
+    TEST_ASSERT(block > BK_PAGES && mine == block, "the parent paid for what the buddy gave");
+    TEST_EXPECT_EQ(paid, block, "and so did a child");
+    TEST_EXPECT_EQ(head, 0u, "a piece that goes gives nothing back");
+    TEST_EXPECT_EQ(mid, 0u, "nor a piece and the head of the next");
+    TEST_EXPECT_EQ(clock, 0u, "nor the clock page, which is the kernel's");
+    TEST_EXPECT_EQ(tail, block, "what is left of the last piece gives back the block");
+    TEST_EXPECT_EQ(inside, 0u, "a page from the middle of a piece gives nothing back");
+    TEST_EXPECT_EQ(once, block, "and all four pieces at once do, once");
+    TEST_EXPECT_EQ(held, block, "though a handle holds the block, which is never a child's own");
+    TEST_EXPECT_EQ(first, 0u, "the parent's first piece gives nothing back");
+    TEST_EXPECT_EQ(all, block, "its last does, though a child maps the block yet");
+    TEST_ASSERT(kept == block && grown == block, "which goes on paying, and so does its own child");
+    TEST_ASSERT(kids == block && grand1 == 0 && grand == block, "until each has let go of all of it");
+    TEST_ASSERT(bq != NULL && merged, "a second block, in one piece again");
+    TEST_EXPECT_EQ(hole, 0u, "a page from its middle gives nothing back");
+    TEST_ASSERT(waits == 0 && stays == block, "and who attached it pays on while a handle holds it");
+    TEST_EXPECT_EQ(over, 0u, "nobody was given back what he had not paid");
+}
+
+// A region shared out is paid for as long as the sharer maps any of it.
+void test_addrspace_a_region_shared_out_is_paid_for_to_the_last(void) {
+    const u32 block = (u32)burrow_backing_pages((size_t)BK_PAGES * PAGE_SIZE);
+    u64 va = 0;
+    struct Proc *p = proc_alloc(), *guest = proc_alloc();
+    TEST_ASSERT(p != NULL && guest != NULL, "two Procs");
+    struct Burrow *b = bk_attach(p, false, &va);
+    int shared = -1;
+    if (b) {
+        burrow_ref(b);                              // the share's own
+        spin_lock(&guest->as->lock);
+        shared = burrow_share_into(guest, b, BK_GUEST, VMA_PROT_RW);
+        spin_unlock(&guest->as->lock);
+    }
+    int own = -1;
+    if (b) {                                        // and into the sharer itself, as a guest
+        spin_lock(&p->as->lock);
+        own = burrow_share_into(p, b, BK_GUEST, VMA_PROT_RW);
+        spin_unlock(&p->as->lock);
+    }
+    const u32 mine = own == 0 ? bk_back(p->as, BK_GUEST, BK_PAGES) : 1;
+    const u32 one  = b ? bk_back(p->as, va + PAGE_SIZE, 1) : 1;
+    const u32 rest = b ? bk_back(p->as, va, BK_PAGES) : 0;
+    const u32 theirs = b ? bk_back(guest->as, BK_GUEST, BK_PAGES) : 1;
+    if (b) burrow_unref(b);
+    p->state = guest->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    proc_free(guest);
+
+    TEST_ASSERT(b != NULL && shared == 0, "a block in three pieces, shared into another Proc");
+    TEST_ASSERT(own == 0 && mine == 0, "a share of one's own block is a guest's, and gives nothing back");
+    TEST_EXPECT_EQ(one, 0u, "a page of it that goes gives nothing back");
+    TEST_EXPECT_EQ(rest, block, "the rest gives back the block, though the other maps it yet");
+    TEST_EXPECT_EQ(theirs, 0u, "and the other, which paid nothing, gets nothing");
 }

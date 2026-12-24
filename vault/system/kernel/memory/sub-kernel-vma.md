@@ -83,8 +83,8 @@ where the range crosses them, changes every interior mapping in place, and
 merges equal neighbours (Mechanism, below). `vma_find_gap_aligned(p, length,
 align, window_start, window_end, out)` is `vma_find_gap` with the candidate
 rounded up to a power-of-two `align` (`vma_find_gap` is now the `align = 0`
-wrapper). `VMA_FLAG_STATE_MASK` names the two STATE bits (`SHARED_IN | COW`)
-so a state test reads only those (the range detach copies `flags` whole to its
+wrapper). `VMA_FLAG_STATE_MASK` names the STATE bits (`SHARED_IN | COW | PRIVATE_RING | PAYER |
+WHOLE`) so a state test reads only those (the range detach copies `flags` whole to its
 tail piece and refuses only a CUT `SHARED_IN`). `vma_shared_in_pages` is what such a mapping
 was counted for and its teardown gives back, at all three places: its length, or for a
 waterhole the whole object ([[sub-kernel-waterhole]]).
@@ -230,15 +230,16 @@ whole mapping uncharges the shared-in budget for its span; an eager `ANON`
 whole mapping, when the caller opted in with a `payer`, settles the charge
 record of the space it leaves (`as`, the space refunded) INSIDE the drop --
 `vma_free_settled_deferred` -> `burrow_release_mapping_settled_deferred`,
-which claims iff the drop freed the pages or the region survives only in another
-Proc (`shared_out`), and otherwise leaves the record for the drop that does end
-it (#130/#131; AS-R9 moved the decision from three separate lock acquisitions in
+which claims iff the drop freed the pages or was this space's last mapping of a region that
+survives elsewhere, in another space and under no handle, or shared out, and otherwise leaves the
+record for the drop that does end it (#130/#131; AS-R9 moved the decision from three separate lock acquisitions in
 this function into the drop's own critical section, because a sibling holder's
 final drop between the non-final drop and the restore left this path writing
 through freed storage -- see [[sub-kernel-burrow]]). The refund is applied to
 `page_count` after the drop returns: outside the Burrow's leaf lock, still under
 `as->lock` -- so an eager
-region's block and its charge go with its LAST piece, and a trimmed eager
+region's block and its charge go with its LAST piece (the ring, below, [[sub-kernel-burrow]]), and a
+trimmed eager
 mapping refunds nothing (its pages are still allocated: an eager Burrow is one
 buddy block and cannot be split physically, stated rather than discovered). A
 head cut moves `vaddr_start` and `burrow_offset` by the same delta; a tail cut
@@ -384,10 +385,24 @@ once per charge.
 **Bits 8..10 of `flags` are the permission ceiling** (B-1a), read by
 `vma_prot_max` and written by `vma_set_prot_max` -- placed in `flags` so the
 struct stays at its pinned 64 bytes. Everything below bit 8 is the mapping's
-STATE (`VMA_FLAG_STATE_MASK` = `SHARED_IN | COW`), and the two are kept apart
-so that a "has no flags" test (the D-3b split's refusal) reads the state bits
-only and does not refuse every mapping whose ceiling is non-zero -- which is
+STATE (`VMA_FLAG_STATE_MASK`), and the two are kept apart so that a "has no flags"
+test reads the state bits only and does not meet the ceiling, which is non-zero in
 all of them.
+
+**`struct BlockVma`: the ring of a space's pieces of one eager block** (2026-12-24). A mapping of a
+`BURROW_TYPE_ANON` block has a descriptor of its own kind, as one whose Burrow names futexes has
+(`struct KeyedVma`): the same `struct Vma` first, then two links and `twin`. The links join the
+mappings of that block in this space, in the order of their addresses. They all come of one mapping by
+cuts, a detach's (`vma_cut_join`, above the head that stays) or a protect's (below and above the piece
+that changes), because nothing maps a block into a space twice; the exception, a space that claims its
+own share, is `SHARED_IN`, is never cut, and stands alone. Every free takes its piece out
+(`vma_block_leave`), a merge's too. So `vma_block_last` answers in one look, when a mapping goes whole,
+whether the space pays on, and `vma_block_first` tells a clone for which piece the child pays;
+`vma_block_cloned` builds the child's ring piece after piece, through the `twin` of the piece below,
+and the clone's last walk forgets every twin on every outcome. All of it is under `as->lock`, and
+nothing is written on the block, which other spaces map: until the same day a detach and a clone left a
+number on the Burrow and took it off again, and a child that forked in a loop could take a parent's
+refund away for good.
 
 The second flag marks a mapping as participating in **copy-on-write**, and three
 things about it are worth stating because each would be natural to get wrong.
@@ -606,8 +621,9 @@ every plain lazy overlap -- a trim or removal that ran first would orphan the
 overlap's resident slots, charged for the address space's life
 ([[spec-capacity]], `BUGGY_DETACH_NO_REFUND`); that an eager whole mapping's
 charge is settled BY the drop (AS-R9), leaving the record in place when the
-region survives on this Proc's own claim, and that a TRIMMED eager mapping
-refunds nothing; that the
+region survives on this Proc's own claim, another piece of it first of all, and that a TRIMMED
+eager mapping refunds nothing; that every cut copies `VMA_FLAG_WHOLE`, which says that the space
+paid for the block its mapping names although no record does; that the
 headroom formula counts the removals the range makes before the piece it adds
 (and the caller's `extra_vmas`), so `vma_replace_range_in`'s insert stays
 infallible; and that no caller loops the exact-match removers (`vma_remove_in` /

@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -304,10 +304,10 @@ qualifies takes it under the lock, so settlement is exactly-once. Neither form
 touches `v` after the reference it dropped is gone, which is why no caller
 needs a surviving reference. `burrow_release_mapping_settled_deferred` keeps
 its twin's deferred contract — hand back the dead Burrow rather than free it
-under the caller's `as->lock` — and qualifies on `freed || shared_out`, reading
-`shared_out` under that same lock: being monotonic false → true, observing it
-at drop time rather than before the drop can only **add** a reason to settle,
-never miss one that mattered.
+under the caller's `as->lock` — and qualifies on `freed`, or on the payer's **last** mapping of a
+region that is shared out or that no handle holds, reading `shared_out` under that same lock:
+being monotonic false → true, observing it at drop time rather than before the drop can only
+**add** a reason to settle, never miss one that mattered.
 
 **One implementation per decision (AS-R9 self-audit).** The first cut of this
 repair left the `{0,0}` dual-counter decision written *twice* — once in
@@ -354,12 +354,34 @@ pages is meaningless, so zero pages IS "nothing held" (ids start at 1, but the
 rule does not lean on that).
 
 **The release rule is user-voted and is not "follow the pages".** A detach
-settles on `freed || shared_out`, decided inside the drop (above). `freed` is
+settles on `freed`, or on `last` with `shared_out` or without a handle, decided inside the drop
+(above). `freed` is
 sufficient — if nothing holds the
 region, this Proc certainly does not — but not necessary: once a region is
-shared out and this Proc has unmapped it, the Proc cannot reach those pages,
+shared out, or shared with a fork's child, and this Proc has unmapped **all** of it, the Proc
+cannot reach those pages,
 and charging it for memory it cannot touch caps it for nothing. From there the
-consumer's shared-mapping axis accounts them.
+consumer's shared-mapping axis accounts them, or the child, which pays for the block itself.
+
+`last` is the range detach's finding ([[sub-kernel-vma]]): no other mapping of this space names the
+block. Until 2026-12-24 any piece of a region shared out settled the whole charge, so a sharer
+could cut off one page, detach it, and go on holding the rest for nothing (only a holder of
+`CAP_HW_CREATE` can share out); and a parent got nothing back while a fork's child still mapped the
+block. Two payers have no record on the Burrow, which names one space: the fork's child and an
+executable's whole segment. Their mappings carry `VMA_FLAG_WHOLE`, and the same drop gives back
+the block's pages with the last of them, whoever holds the block by a handle: such a mapping can
+never be written, and a ring registers only what can, so the handle is never that space's own.
+
+Two gaps are known. A region shared out settles though the sharer's own Loom still pins it, so a
+holder of `CAP_HW_CREATE` can keep a block that nobody counts; and a payer whose Loom pin outlasts its
+last mapping, while a child maps the block, gets nothing back when the pin drops, for
+`burrow_unref_charged` hands out the record only with the drop that frees the region (too much, never
+too little). Both end when a ring's buffers are counted where the ring's handle is, which is not
+decided yet.
+
+**`offered`** is set by `SYS_WEFT_SHARE` in the hold of `as->lock` that admits the share, before
+anybody can claim it. A block offered is no longer one that nobody writes, sealed or not, so
+`clone_one_vma` refuses to share it with a fork's child.
 
 `shared_out` rather than "does anything still hold it" is load-bearing: the
 Proc's *own* other claim — a Loom pin on its own buffer — also keeps the region
@@ -625,7 +647,7 @@ outside the class (audit round 32 F2; [[sub-kernel-fault]], [[sub-kernel-vma]]).
 `struct Burrow`: magic, type, size, page count, the lock, the two counts, the
 charge record (`charge_as_id` / `charge_pages` / `shared_out`), B-1a's
 `clone_cursor` (the fork's per-source dedupe slot, meaningful only under the
-source's lock during one clone -- NULL at all other times), and then a
+source's lock during one clone -- NULL at all other times), `offered` (above), and then a
 union-by-convention of per-type fields — `pages`/`order` for contiguous
 backings, a hardware-object pointer and PA for the foreign ones, a Spoor plus
 file offset plus, for file-backed, the file's identity, which the maps listing

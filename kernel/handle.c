@@ -1313,6 +1313,11 @@ int handle_install_reserved_file(struct Proc *p, hidx_t h, rights_t rights,
 #ifdef KERNEL_TESTS
 static bool g_refuse_install;
 void handle_refuse_install_for_test(void) { g_refuse_install = true; }
+bool handle_refuse_install_disarm_for_test(void) {
+    const bool was = g_refuse_install;
+    g_refuse_install = false;
+    return was;
+}
 #endif
 
 int handle_install_reserved_files(struct Proc *p, const struct handle_file *f,

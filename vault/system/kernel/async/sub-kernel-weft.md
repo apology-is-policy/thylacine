@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -109,7 +109,15 @@ a `kobj_dma` subtype at all: it is keyed on the burrow *type* being
 a guest maps and the host GPU process reads as a Venus command ring (see
 [[sub-tapestryd]]). Everything else — a plain device region holding a command
 queue or descriptor table, and all memory-mapped I/O — is structurally
-unshareable. There is no flag a caller can set to admit one. Sharing a region the
+unshareable. There is no flag a caller can set to admit one.
+
+The claim maps the region read-write, so the caller must hold **all of it, writable, in one
+mapping** (since 2026-12-24; until then the call asked only that the mapping was not executable and
+began at the region's start). The kernel's clock page is an anonymous region of one page that every
+space maps read-only: it could be offered, and a client could then rewrite the clock of every process.
+So could a block sealed against writing that a fork shares, and the pages of an executable's segment
+beside one whose execute right was taken off. An offered region is marked (`burrow_note_offered`), and
+a fork refuses to share it from then on, sealed or not. Sharing a region the
 device *interprets* is therefore impossible by construction, which is the point:
 the discriminant is minted at allocation by the kernel (a subtype bit, or the
 burrow type) and is create-immutable.
@@ -430,8 +438,8 @@ would have made it a live monotonic leak.
 ## Error paths
 
 `-1` from share for a non-driver caller, a zero or oversize length, an
-unresolvable or non-whole-region address, an inadmissible region type, an
-executable mapping, or a full registry — in which case the flow simply stays on
+unresolvable or non-whole-region address, an inadmissible region type, a
+mapping that the caller may not write itself, whole, or a full registry — in which case the flow simply stays on
 the copy path. `-1` from map for a non-9P fid, a server without the round-trip,
 a bad or replayed or already-disarmed identifier, a kind mismatch, no address
 space, or allocation failure. `-1` from unshare for an identifier that is not a
