@@ -426,12 +426,12 @@ static void test_many(void)
 /* With no number to spare a call stays where it is. */
 static void test_full(void)
 {
-	static int kept[1024];
+	static int kept[8192];
 	struct sockaddr_in s;
 	int n = 0, l = listener(0, &s), d = dial(&s);
 	OK(send(d, "here", 4, 0) == 4, "send before it is accepted");
-	while (n < 1024 && (kept[n] = fcntl(l, F_DUPFD_CLOEXEC, 0)) >= 0) n++;
-	if (OK(n > 1 && n < 1024 && errno == EMFILE, "as many descriptors as there may be")) {
+	while (n < 8192 && (kept[n] = fcntl(l, F_DUPFD_CLOEXEC, 0)) >= 0) n++;
+	if (OK(n > 1 && n < 8192 && errno == EMFILE, "as many descriptors as there may be")) {
 		REFUSED(accept(l, 0, 0), EMFILE, "accept with no number left");
 		REFUSED(socket(AF_INET, SOCK_STREAM, 0), EMFILE, "socket with no number left");
 		OK(close(kept[--n]) == 0, "close");

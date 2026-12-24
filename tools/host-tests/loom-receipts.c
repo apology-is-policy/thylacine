@@ -16,7 +16,7 @@ static void spin_unlock(spin_lock_t *l) {if(!l->held)abort();l->held=0;}
 #include <thylacine/loom_service_requests.h>
 #include <thylacine/errno.h>
 #include <thylacine/page.h>
-struct Burrow { u8 *pages; size_t size; };
+struct Burrow { u8 *pages; size_t size; bool written_past; };
 #define page_to_pa(p) (p)
 #define pa_to_kva(p) ((void *)(p))
 static u64 g_loom_created;
@@ -34,6 +34,7 @@ static struct Burrow *burrow_create_anon(size_t n,bool exempt) {
     b->pages=calloc(1,n+64);if(!b->pages){free(b);return NULL;}
     b->size=n;memset(b->pages+n,0xa5,64);burrow_live++;return b;
 }
+void burrow_note_written_past(struct Burrow *b) {b->written_past=true;}
 // The kernel's KERNEL_TESTS ring fault is keyed to a thread; the host has none.
 static bool loom_layout_ring_fault_take(const struct Loom *l) {(void)l;return false;}
 void poll_waiter_list_init(struct poll_waiter_list *l) {memset(l,0,sizeof(*l));}
@@ -47,6 +48,9 @@ void loom_unref(struct Loom *l) {
     if(!l)return;
     if(l->service_slots||l->service_pools||l->service_requests.records){
         fputs("FAIL fixture tables reached the free path\n",stderr);exit(1);
+    }
+    if(!l->ring->written_past) {
+        fputs("FAIL a ring's pages are written past any mapping of them\n",stderr);exit(1);
     }
     for(unsigned i=0;i<64;i++) if(l->ring->pages[l->ring->size+i]!=0xa5) {
         fputs("FAIL ring guard corrupted\n",stderr);exit(1);
