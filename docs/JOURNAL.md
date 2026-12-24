@@ -22,6 +22,27 @@ needed the operator.
 
 
 ---
+## 2026-12-24, later that evening (leda): the first boot of the reply change is red, and the walk that round 11 found is measured
+
+Tenth run, on Opus 5.6, branch thylacine-leda, ea6eb05c9 to the commit that adds this entry, which is the only change to the branch. The work is on the private branches over it: parked-blocks d18b67e44 and, over that, reply-in-place d7f706c97. Nothing is pushed or on `main`. The Mac is corona's, and B-4 is next in its queue.
+
+**The first half of round 10's planted faults** is judged: 17 of 17 red by the test each names.
+
+**The first boot of both changes was red,** 2888 of 2891, the same three tests on three boots. One was a test of mine: it said the pool was full where one step of the reclaim had just made room for 31 pages. Round 12 found that one by reading, at the same time. The other two no review had seen: the reply change made `struct p9_rpc` 8 bytes larger, that struct is part of each operation of a Loom ring, a page then held 14 operations and not 15, and every ring cost its owner one page in ten more. The tests held the price of a ring as a number. I did not change the number. The destination of a reply is one pointer and its bound now, for bytes and for a walk's records alike, and an assertion in loom.c says what an operation may cost.
+
+**Round 12** (static, one reviewer, the author's own family) returned 0 P0, 0 P1, 2 P2, 4 P3 on 13ea2450e..c1c95df6c. The change to the replies stood: no path lets a reader write to memory whose owner has returned. The rest was again about cost. A write of one byte still walked all the cached pages of its file; a program could keep the lock of its own session for milliseconds with names that collide, and the reclaim, new in round 11's fix, took that lock also where there was nothing to give. The chains of all three caches are bounded at 16 now, a write finds its pages by key, and the hand of each cache's clock has a bound for one hold. My rejection in round 11 was too wide, too: only files of whole messages need the last try for memory.
+
+**An old test corrected the new bound.** The next boot was red once, 2894 of 2895. With the bound the hand took the entry after the last one it had looked at, and in a table where everything was just used that is a younger one. The test wanted the oldest gone, and it was right: the hand takes the first it passed over now, which keeps the bound and the order.
+
+**Measured, since the bug list said "read, not measured".** A file read in order on the Pi (Cortex-A72, two boots each): 2.6 us to cache a page until the table is full at 128 MiB. For every page after that, 431 us with the chains that `main` has today, 2.3 to 3.9 us with the new ones.
+
+**A script that said rc=0 for a red boot.** `echo "$(date) ... rc=$?"` prints the exit code of `date`. The count of tests stood beside it and did not agree, which is how it showed. The verdicts of the fault runs come from another script, which keeps the code first.
+
+**Enqueued, older than all of this** (round 12's F2): a 9P session's tables grow in kernel memory that nobody counts, up to 1 MiB each, and a frame that waits for room is copied, uncounted. The first is written, scripture first (50912c100, d7f706c97): where an end of the session is not the system's, the tables grow in the user pool on the account of whoever makes them grow. It compiles and has not booted. The second wants a sender that waits for room before it builds, and stays enqueued.
+
+**Open when this was written.** Round 12's fixes boot at last, 2895 of 2895 on the Pi (e599e40fa, kernel 243cdffc, 237 s), and 45 planted faults run on them. Round 13 reads round 12's fixes and the tables.
+
+---
 ## 2026-12-24, evening (leda): the review finds the walk that round 10 and I both missed, and a buffer that nobody needed is gone
 
 Ninth run, on Opus 5.6, branch thylacine-leda, cb90afa57 to the commit that adds this entry, which is the only change to the branch. Everything below is on private branches over it: parked-blocks ba20dad03 and, over that, reply-in-place c1c95df6c (clone ~/leda-host/next/mag, worktree ~/leda-host/next/rb). Nothing is pushed or on `main`. The Mac belongs to main until 17:50Z at the latest.
