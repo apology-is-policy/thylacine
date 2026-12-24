@@ -9319,7 +9319,7 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
         spin_unlock(&p->as->lock);
         return -1;
     }
-    burrow_note_offered(v);              // in this hold: no fork may come between
+    burrow_note_written_past(v);         // in this hold: no fork may come between
     burrow_ref(v);                       // temp ref: keep v alive across the gap
     spin_unlock(&p->as->lock);
 

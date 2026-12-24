@@ -461,7 +461,7 @@ static struct Burrow *bk_attach(struct Proc *p, bool sealed, u64 *va) {
 void test_addrspace_a_block_goes_back_with_the_last_mapping(void) {
     const u32 block = (u32)burrow_backing_pages((size_t)BK_PAGES * PAGE_SIZE);
     const u64 o0 = addrspace_overrefunds();
-    struct AddrSpace *kid[5] = { NULL, NULL, NULL, NULL, NULL };
+    struct AddrSpace *kid[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
     u64 va = 0;
     struct Proc *p = proc_alloc(), *q = proc_alloc();
     TEST_ASSERT(p != NULL && q != NULL && vdso_clock_burrow() != NULL, "two Procs, and the clock page");
@@ -469,7 +469,7 @@ void test_addrspace_a_block_goes_back_with_the_last_mapping(void) {
     bool ok = b && burrow_map(p, vdso_clock_burrow(), BK_CLOCK, PAGE_SIZE, VMA_PROT_READ) == 0;
     for (u32 i = 0; i < 4u && ok; i++) ok = (kid[i] = addrspace_clone(p->as, false)) != NULL;
     u32 paid = 0, head = 1, inside = 1, clock = 1, mid = 1, tail = 0, once = 0, held = 0;
-    u32 mine = 0, first = 1, all = 0, kept = 0, grown = 0, kids = 0, grand1 = 1, grand = 0;
+    u32 mine = 0, first = 1, all = 0, kept = 0, grown = 0, kids = 0, grand1 = 1, grand = 0, holed = 0;
     if (ok) {
         paid   = bk_count(kid[0]);
         head   = bk_back(kid[0], va, 1);
@@ -477,6 +477,8 @@ void test_addrspace_a_block_goes_back_with_the_last_mapping(void) {
         clock  = bk_back(kid[0], BK_CLOCK, 1);
         tail   = bk_back(kid[0], va + 3u * PAGE_SIZE, 2);
         inside = bk_back(kid[1], va + 3u * PAGE_SIZE, 1);
+        kid[5] = addrspace_clone(kid[1], false);
+        holed  = kid[5] ? bk_count(kid[5]) : 0;
         once   = bk_back(kid[1], va, BK_PAGES);
         burrow_ref(b);
         held   = bk_back(kid[2], va, BK_PAGES);
@@ -506,7 +508,7 @@ void test_addrspace_a_block_goes_back_with_the_last_mapping(void) {
         stays  = bk_count(q->as);
         burrow_unref(bq);
     }
-    for (u32 i = 0; i < 5u; i++)
+    for (u32 i = 0; i < 6u; i++)
         if (kid[i]) { vma_drain_in(kid[i]); addrspace_unref(kid[i]); }
     p->state = q->state = PROC_STATE_ZOMBIE;
     proc_free(p);
@@ -521,6 +523,7 @@ void test_addrspace_a_block_goes_back_with_the_last_mapping(void) {
     TEST_EXPECT_EQ(clock, 0u, "nor the clock page, which is the kernel's");
     TEST_EXPECT_EQ(tail, block, "what is left of the last piece gives back the block");
     TEST_EXPECT_EQ(inside, 0u, "a page from the middle of a piece gives nothing back");
+    TEST_EXPECT_EQ(holed, block, "and a child of what is left, in four pieces, pays for it once");
     TEST_EXPECT_EQ(once, block, "and all four pieces at once do, once");
     TEST_EXPECT_EQ(held, block, "though a handle holds the block, which is never a child's own");
     TEST_EXPECT_EQ(first, 0u, "the parent's first piece gives nothing back");

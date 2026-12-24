@@ -116,7 +116,7 @@ mapping** (since 2026-12-24; until then the call asked only that the mapping was
 began at the region's start). The kernel's clock page is an anonymous region of one page that every
 space maps read-only: it could be offered, and a client could then rewrite the clock of every process.
 So could a block sealed against writing that a fork shares, and the pages of an executable's segment
-beside one whose execute right was taken off. An offered region is marked (`burrow_note_offered`), and
+beside one whose execute right was taken off. An offered region is marked (`burrow_note_written_past`), and
 a fork refuses to share it from then on, sealed or not. Sharing a region the
 device *interprets* is therefore impossible by construction, which is the point:
 the discriminant is minted at allocation by the kernel (a subtype bit, or the

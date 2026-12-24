@@ -386,8 +386,8 @@ once per charge.
 `vma_prot_max` and written by `vma_set_prot_max` -- placed in `flags` so the
 struct stays at its pinned 64 bytes. Everything below bit 8 is the mapping's
 STATE (`VMA_FLAG_STATE_MASK`), and the two are kept apart so that a "has no flags"
-test reads the state bits only and does not meet the ceiling, which is non-zero in
-all of them.
+test reads the state bits only and does not meet the ceiling, which is zero only for a
+guard and for a page sealed at no access.
 
 **`struct BlockVma`: the ring of a space's pieces of one eager block** (2026-12-24). A mapping of a
 `BURROW_TYPE_ANON` block has a descriptor of its own kind, as one whose Burrow names futexes has

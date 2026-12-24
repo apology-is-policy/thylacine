@@ -2175,6 +2175,7 @@ struct test_case g_tests[] = {
     { "loom.ring_charge_balance",        test_loom_ring_charge_balance,        false, NULL },
     { "loom.regbuf_charge_balance",      test_loom_regbuf_charge_balance,      false, NULL },
     { "loom.regbuf_foreign_charge_not_refunded", test_loom_regbuf_foreign_charge_not_refunded, false, NULL },
+    { "loom.a_block_it_writes_is_not_forked", test_loom_a_block_it_writes_is_not_forked, false, NULL },
     { "loom.post_cqe_back_pressure",     test_loom_post_cqe_back_pressure,     false, NULL },
     { "loom.post_cqe_ignores_hostile_header", test_loom_post_cqe_ignores_hostile_header, false, NULL },
     { "loom.dup_rejected",               test_loom_dup_rejected,               false, NULL },

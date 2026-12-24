@@ -75,6 +75,14 @@ counterexample cfg:
   in another's. The vDSO's ceiling is R, so it still shares; an eager attach
   protected down to R is refused
   (`cow.clone_refuses_eager_anon_with_writable_ceiling`).
+- **The ceiling speaks of mappings only** (2026-12-24). A share's guest and an I/O ring write a
+  block past the mapping of the space that attached it: the guest through its own, the ring by the
+  kernel's address, to its own block and its registered buffers. `Burrow.written_past` says so,
+  once and for good, and the fork refuses such a block, sealed or not
+  (`weft.share_gives_what_it_has`, `loom.a_block_it_writes_is_not_forked`). Whoever adds another
+  writer of that kind sets it, in the `as->lock` hold that lets the writer in. The share family
+  counts `ANON_SHARED` blocks only, so a child that shared one of these would also have read as an
+  image of its own ([[inv-i39]]).
 - **One COW clone per source Burrow.** A protect (or a MAP_FIXED window)
   splits a lazy mapping into pieces naming one Burrow; a clone per piece would
   give the child k shares of every page while being one holder, so `share`

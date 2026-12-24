@@ -338,13 +338,14 @@ struct Burrow {
     // refunds). Read under `lock`.
     bool             shared_out;
 
-    // Set once, when a space offers its mapping for a share (SYS_WEFT_SHARE), under that
-    // space's as->lock and `lock`, and before anybody can claim it: from then on another
-    // space may write the region, so it can never again be one "that nobody writes",
-    // which is what lets a fork share an eager block outright (clone_one_vma). Only the
-    // space that attached such a block can still write it, so only that one can offer it,
-    // and its own as->lock is enough to read this.
-    bool             offered;
+    // Set once: something writes the block past the mapping of the space that attached it.
+    // The guests of a share do (SYS_WEFT_SHARE), and so does an I/O ring, which reaches its
+    // own block and its registered buffers by the kernel's address, whatever has become of
+    // the mapping since. Such a block can never again be one "that nobody writes", which is
+    // what lets a fork share an eager block outright (clone_one_vma). Set under `lock`, first
+    // in an as->lock hold of that space or before anybody maps the block, so that lock is
+    // enough for the fork to read it.
+    bool             written_past;
 
     // D-3c F1: a single-linked stack for DEFERRED free. A teardown that runs
     // under as->lock cannot free a Burrow inline -- the FILE arm's spoor_clunk
@@ -689,8 +690,8 @@ void *burrow_lazy_slot_kva(struct Burrow *v, size_t slot);
 // Extincts on NULL or corrupted magic (UAF defense).
 void burrow_ref(struct Burrow *v);
 
-// Note that a space offers `v` for a share (Burrow.offered). Caller holds its as->lock.
-void burrow_note_offered(struct Burrow *v);
+// From now on something writes `v` past its mapping (Burrow.written_past, which names the lock).
+void burrow_note_written_past(struct Burrow *v);
 
 // Decrement handle_count. If both counts reach 0, free pages and the
 // struct. Maps to spec's HandleClose action. Called by handle_close

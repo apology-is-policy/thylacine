@@ -810,6 +810,7 @@ void test_loom_register_buffers_replace(void);
 void test_loom_ring_charge_balance(void);
 void test_loom_regbuf_charge_balance(void);
 void test_loom_regbuf_foreign_charge_not_refunded(void);
+void test_loom_a_block_it_writes_is_not_forked(void);
 void test_loom_post_cqe_back_pressure(void);
 void test_loom_post_cqe_ignores_hostile_header(void);
 void test_loom_dup_rejected(void);

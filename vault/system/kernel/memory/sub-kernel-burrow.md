@@ -372,16 +372,21 @@ executable's whole segment. Their mappings carry `VMA_FLAG_WHOLE`, and the same 
 the block's pages with the last of them, whoever holds the block by a handle: such a mapping can
 never be written, and a ring registers only what can, so the handle is never that space's own.
 
-Two gaps are known. A region shared out settles though the sharer's own Loom still pins it, so a
-holder of `CAP_HW_CREATE` can keep a block that nobody counts; and a payer whose Loom pin outlasts its
+Three gaps are known. A region shared out settles though the sharer's own Loom still pins it, so a
+holder of `CAP_HW_CREATE` can keep a block that nobody counts. A payer whose Loom pin outlasts its
 last mapping, while a child maps the block, gets nothing back when the pin drops, for
-`burrow_unref_charged` hands out the record only with the drop that frees the region (too much, never
-too little). Both end when a ring's buffers are counted where the ring's handle is, which is not
+`burrow_unref_charged` hands out the record only with the drop that frees the region. And a sharer
+that detaches after `SYS_WEFT_SHARE` and before the claim leaves its record to the registry's pin,
+which the claim passes to the consumer, who settles nothing (these two count too much, never too
+little). The first two end when a ring's buffers are counted where the ring's handle is, which is not
 decided yet.
 
-**`offered`** is set by `SYS_WEFT_SHARE` in the hold of `as->lock` that admits the share, before
-anybody can claim it. A block offered is no longer one that nobody writes, sealed or not, so
-`clone_one_vma` refuses to share it with a fork's child.
+**`written_past`**: something writes the block past the mapping of the space that attached it. Set
+once, by `burrow_note_written_past`: by `SYS_WEFT_SHARE` in the hold of `as->lock` that admits the
+share, before anybody can claim it; by `loom_resolve_buf` in the hold that finds a registered buffer;
+and for a ring's own block when it is made. A block so marked is no longer one that nobody writes,
+sealed or not, so `clone_one_vma` refuses to share it with a fork's child ([[inv-i44]]). A debugger's
+write needs no mark: it stops at a page its target may not write.
 
 `shared_out` rather than "does anything still hold it" is load-bearing: the
 Proc's *own* other claim — a Loom pin on its own buffer — also keeps the region
