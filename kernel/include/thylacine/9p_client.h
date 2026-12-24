@@ -275,7 +275,8 @@ struct p9_client {
     // tag, or NULL (no submitter waits: an async clunk, or an op whose owner
     // died + unwound, its tag left active for stray-reply reclaim).
     // reader_active is the single-reader election flag; dead latches on
-    // transport EOF/error (every op then returns -P9_E_IO). All under c->lock.
+    // transport EOF/error (every op then returns -P9_E_IO). All under c->lock;
+    // p9_client_is_dead alone reads `dead` without it.
     bool                 reader_active;
     bool                 dead;
     // Why, set by the death that set `dead`: the server's end is gone, not a
@@ -662,6 +663,10 @@ int  p9_client_clunk_async_for(struct p9_client *c, u32 fid, bool exempt);
 // The calling thread's Proc is exempt from the resource floor
 // (proc_resource_exempt): the class a walk or a Tclunk it makes carries.
 bool p9_client_caller_exempt(void);
+
+// Has the session died? Every op of a dead one answers -P9_E_IO. Read without the lock,
+// so a death can come right after a "no".
+bool p9_client_is_dead(const struct p9_client *c);
 
 // p9_client_clunk_async for a caller no kill can pull out of a wait (ARCH
 // 8.8.1.1): it never waits for the server. -P9_E_AGAIN, with the fid STILL

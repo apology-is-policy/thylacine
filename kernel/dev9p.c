@@ -1475,6 +1475,13 @@ static int dev9p_walk_reason(int rc) {
     return (rc == -T_E_NOSYS || rc == -T_E_OPNOTSUPP) ? -T_E_IO : rc;
 }
 
+// A walk binds a fid, and only that, while the session lives. On a dead one it fails and
+// says why, where the Larder would still answer for the server.
+static bool dev9p_lends(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    return p && !p9_client_is_dead(p->client);
+}
+
 static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
                                     const char **name, int nname) {
     struct dev9p_priv *src_priv = priv_of(c);
@@ -4342,6 +4349,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
 
     .attach   = dev9p_attach_spec,
     .walk     = dev9p_walk,
+    .lends    = dev9p_lends,
     .walk_attrs = dev9p_walk_attrs,   // POUNCE: Twalkgetattr (the stalk fast path)
     .open_cached = dev9p_open_cached, // FID-LIFECYCLE: the fidless cached open
     .stat     = dev9p_stat,

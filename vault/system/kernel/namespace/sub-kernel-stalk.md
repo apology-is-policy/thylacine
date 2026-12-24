@@ -141,6 +141,7 @@ On return `stalk_unwind` clunks every trail ancestor exactly once; the
 quarry is popped first so it is never double-clunked; the `fail:` path
 clunks the quarry (if popped) then unwinds. Zero real components (`"/"`,
 `"."`, a netted-out `..` run) mint the quarry via `clone_walk_zero(start)`
+(for `STALK_STAT`, which only asks for its metadata, `spoor_lend(start)`)
 — Plan 9 cclone: clone + 0-element walk so dev9p allocates a fresh fid
 (9P forbids Twalk from an opened fid). `clone_walk_zero` validates
 `w->nqid == 0` with the same rigor as the main loop (RW-4 R1-F1,
@@ -243,8 +244,20 @@ the leaf, bounded by `PGRP_MOUNT_CAP` (a chain cannot hold more mounts than the 
 [[fnd-stalk2-r1-f1]]); the bound is a defensive backstop. `mount_lookup`
 returns a **ref-held** source under the Territory `ns_lock` (RW-4 SA-F1,
 [[fnd-rw4-sa-f1]]) so a concurrent unmount cannot free it mid-cross; the
-crossed clone takes the MOUNT-POINT's namespace name via
+crossed Spoor takes the MOUNT-POINT's namespace name via
 `spoor_path_transplant` (I-33, cosmetic).
+
+**A crossed root is lent or cloned (2026-12-22).** `stalk_stand_on` decides.
+A root that stays on the trail, a union member's root while it is searched, and a
+quarry whose metadata alone is wanted are LENT ([[sub-kernel-spoor]]): they stand
+on the source's fid, so a lookup binds nothing on its way through a mount, neither
+meets the Proc's fid share nor costs a clone and its Tclunk. A root that leaves the
+resolver is cloned (`clone_walk_zero`): the final cross of every other amode, a
+union member that is opened or handed out, and a lent root that a `..` pops back to,
+which is cloned as it becomes the quarry. Two sources are always cloned: one that is
+an opened file, and one that its Dev does not lend (`Dev.lends`: a dead 9P session's,
+and every other Dev's). `stalk_cross_mounts`, the
+public entry, always clones.
 
 ### Union resolution (the UM arc)
 
@@ -659,12 +672,18 @@ returning each walked component's full attributes. Then:
   X-check, byte-identical in order to the per-component loop.
 - **Mount-mid-run split**: the batch may have walked PAST a mount point
   server-side (everything deeper is the UNDERLYING tree's answer — junk).
-  On a `mount_is_point_id` hit: discard the batch, re-walk the validated
-  prefix `[0..split_at]` to materialize the mount point (one extra RPC),
-  push it, resume after that component — the next iteration's
-  cross-on-descent does today's exact cross + X-check of the mounted
-  root. A full BIND walk's leaf is exempt (the quarry/descent machinery
-  owns it). A prefix re-walk that no longer matches (racing
+  On a `mount_is_point_id` hit: discard the batch and cross at once. The reply
+  has the point's `(dc, devno, qid)`, which is all the mount table is keyed on, so
+  nothing walks to it: a throwaway Spoor with that identity and the point's name
+  finds the source, and the lent root goes on the trail as ONE entry for
+  `split_at + 1` names, with its anchor, its landed name and its phenotype, and no
+  carried attrs. `tip_crossed` tells the next step that the crossing is done: a root
+  that is itself a union point with a covered member is searched as the directory
+  it is, as a cross-on-descent leaves it. A union is searched from its point, so
+  there, and where the mount has gone since the scan, the validated prefix
+  `[0..split_at]` is walked again (one extra RPC) and the next iteration's
+  cross-on-descent does the rest. A full BIND walk's leaf is exempt (the
+  quarry/descent machinery owns it). A prefix re-walk that no longer matches (racing
   unlink/rename) fails `T_E_NOENT`, as a sequential racer would.
 - **A failed run**: NULL with a reason other than a miss or a caught note's `EINTR`,
   on a run of more than one name, is taken one component at a time, whose X-checks come first. A server may
@@ -931,6 +950,13 @@ authoritative audit-trigger copy):
 - **The cached-open arm keeps resolver-side checks**: any change must
   preserve the post-scan + final R/W gate + the ANY-mount discard
   (crossing is never the Dev's decision).
+- **No lent Spoor leaves the resolver**, and none is opened: `stalk_stand_on` with
+  `lend` only where the result is walked from, searched or asked for its metadata; a
+  popped quarry with a lender is cloned first. A leak shows at once, since
+  `spoor_fd_ref` and `spoor_keep` extinct on one. Pinned by
+  `stalk.crossed_answer_fid`, with `stalk.cross_takes_no_fid` for the other
+  side (nothing cloned that need not be) and `stalk.cross_parity` for the batched
+  walk and the walk by single names landing in one place, under one name.
 - **`..` containment**: the pop guard (`depth > 0`) and the borrowed-start
   no-op are I-28's floor; the #957 single-hop crosses must stay
   symmetric with stalk's base/quarry crosses.

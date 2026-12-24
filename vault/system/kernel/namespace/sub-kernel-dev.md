@@ -299,7 +299,7 @@ unused offset. The explicit flag decouples "can be fstat'd" from "has a
 meaningful position" — a worked example of one predicate answering two
 questions and needing to be split.
 
-There are three more, all statements a Dev makes about itself because
+There are four more, all statements a Dev makes about itself because
 inferring them was unsafe. `may_back_exec` is the allowlist floor under
 `MNOEXEC` (#217). `devno_per_walker` (2026-09-21) says this Dev's walk
 stamps a `devno` that depends on WHO walks rather than on the instance
@@ -310,6 +310,13 @@ is matched on `dc` alone, the conservative direction. A NEW per-walk
 stamper that leaves the flag false makes the shed drop live mounts, which
 is why the flag is opt-in to the *unsafe* behaviour's accommodation and
 the assigners of `devno` are an enumerated set.
+`lends(c)` (2026-12-22) is for a Dev whose walk takes something bounded for the new
+position, a 9P fid. It answers whether a zero-element walk of `c` would decide nothing
+else, so that the resolver may stand on an unopened Spoor's own state where it only
+walks on (`spoor_lend`, [[sub-kernel-spoor]]). Only dev9p has it, and says no on a dead
+session. On a no, or without the hook, the resolver clones, which is always right and
+costs what the walk costs; devenv must stay out, since its zero-element walk is what
+stamps the caller's `devno`.
 `may_back_mapping` says this Dev's files may back a file mapping; every
 other Dev's files are refused by both mapping cores with `ENODEV`, after
 the exec floor (an executable mapping answers `EPERM` first, Linux's

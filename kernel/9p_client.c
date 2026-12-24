@@ -224,6 +224,10 @@ static int client_death_status_locked(const struct p9_client *c) {
     return c->devgone ? -P9_E_NODEV : -P9_E_IO;
 }
 
+bool p9_client_is_dead(const struct p9_client *c) {
+    return !c || c->magic != P9_CLIENT_MAGIC || __atomic_load_n(&c->dead, __ATOMIC_ACQUIRE);
+}
+
 // Mark the whole session dead: latch c->dead, fail every in-flight rpc, wake
 // its waiter. Transport EOF / recv error / send failure. c->lock HELD.
 //
@@ -240,7 +244,7 @@ static int client_death_status_locked(const struct p9_client *c) {
 // Both are device-gone. The first death's reason stands for the session's life.
 static void client_mark_dead_locked(struct p9_client *c, bool devgone) {
     bool was_dead = c->dead;
-    c->dead = true;
+    __atomic_store_n(&c->dead, true, __ATOMIC_RELEASE);   // p9_client_is_dead reads it unlocked
     if (!was_dead) c->devgone = devgone;
     int async_status = client_death_status_locked(c);
     // No Tclunk is built on a dead session, so its fids' charges end here.

@@ -677,6 +677,9 @@ wakes both the per-rpc rendezes and the parked-sender list. A dead session
 rejects all subsequent ops; there is no reconnect (destroy + re-init above).
 The sync (WAKE_RENDEZ) front-end and the boot path fail every op `-EIO`;
 the *async* (POST_CQE / Loom) path carries one more distinction (below).
+The Larder is not emptied by a death: what it holds still answers a caller that asks the
+server nothing. `p9_client_is_dead` reads `dead` without the lock for one that must know
+([[sub-kernel-ninep-dev9p]]'s `dev9p_lends`).
 
 **A death hangs up (ARCH 21.10, 2026-10-05).** On the false-to-true edge of
 `c->dead`, and only there, `client_mark_dead_locked` calls

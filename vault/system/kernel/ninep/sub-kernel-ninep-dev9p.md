@@ -30,6 +30,13 @@ limit gives the parked ones back and waits for the closer's push before `ENFILE`
 
 A walk past its Proc's fid share (FT-3a2, ARCH 21.12 part 5) is `-P9_E_MFILE` and crosses
 the same way as `EMFILE` (24); `_Static_assert(P9_E_MFILE == T_E_MFILE)` pins it.
+dev9p has `Dev.lends` ([[sub-kernel-dev]]), so a lookup through a mounted 9P tree walks
+from the mount source's fid and binds none: at the share a `stat` below a mount succeeds,
+and an open there needs one free slot, its own
+(`dev9p.lookup_through_a_mount_at_the_share`). `dev9p_lends` says no once the session is
+dead (`p9_client_is_dead`). A death does not empty the Larder, so without the clone,
+whose walk fails with `EIO`, a `stat` through the mount would be answered from the cache
+(`dev9p.lookup_through_a_mount_of_a_dead_session`).
 
 The directory fids this Dev parks are the kernel's (FT-3a3, ARCH 21.12 part 7): `dev9p_close`
 enters and parks the fid in one step (`p9_client_dirfid_put`, which uncharges its walker); a

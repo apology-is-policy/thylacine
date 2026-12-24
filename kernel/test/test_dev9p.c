@@ -2012,6 +2012,165 @@ void test_dev9p_dirfid_reissue_at_the_share(void) {
     TEST_ASSERT(live, "the session lives");
 }
 
+// A lookup by name through a mounted 9P tree, on the caller's Territory.
+static struct share_mount {
+    struct Spoor *src, *at;      // the tree, and the directory it is mounted on
+    const char   *path;
+    u64           len;
+    bool          open;          // STALK_OPEN; else a stat
+    struct t_stat st;
+} g_share_mount;
+
+static void share_through_mount(void *arg) {
+    (void)arg;
+    struct share_mount *m = &g_share_mount;
+    struct Proc *p = current_thread()->proc;
+    struct FidPayer *fp = proc_fid_payer(p);
+    p->caps      = CAP_DAC_OVERRIDE;     // the fake's modes let nobody search
+    p->territory = territory_alloc();
+    if (!fp || !p->territory || mount(p->territory, m->src, m->at, 0) != 0) return;
+    u32 n = share_fill(fp, g_share.leave);
+    g_share.ran = __atomic_load_n(&fp->count, __ATOMIC_RELAXED) == PROC_FID_SHARE - g_share.leave;
+    int e = 0;
+    if (m->open) {
+        struct Spoor *q = stalk_err(p, g_share.root, m->path, m->len, STALK_OPEN, 0, &e);
+        g_share.ok = q != NULL;
+        if (q) spoor_clunk(q);
+    } else {
+        g_share.ok = stalk_stat(p, g_share.root, m->path, m->len, 0, &m->st, &e) == 0;
+    }
+    g_share.err = e;
+    for (u32 i = 0; i < n; i++) fid_payer_uncharge(fp, true);
+}
+
+static struct share_leg share_mount_leg(const char *path, u64 len, bool open, u32 leave,
+                                        struct Spoor *root) {
+    g_share_mount.path = path;
+    g_share_mount.len  = len;
+    g_share_mount.open = open;
+    g_share_mount.st   = (struct t_stat){ 0 };
+    share_run(share_through_mount, leave, root);
+    return g_share;
+}
+
+static struct Spoor *share_bind(struct Spoor *root, const char **names, int n) {
+    const size_t lens[2] = { 1, 1 };
+    struct t_stat sts[2];
+    struct Spoor *nc = spoor_clone(root);
+    struct Walkqid *w = nc ? dev9p.walk_attrs(root, nc, names, lens, n, sts) : NULL;
+    bool bound = w && w->spoor == nc;
+    if (w) walkqid_free(w);
+    if (nc && !bound) { nc->aux = NULL; spoor_unref(nc); }
+    return bound ? nc : NULL;
+}
+
+// A lookup through a mount binds nothing on the way (spoor_lend), so a Proc at its share
+// can still ask about what lies below one, and about the mounted root itself. An open needs
+// a fid, and no more than that one: with a single slot left it goes through the mount, and
+// at the share it is refused EMFILE.
+void test_dev9p_lookup_through_a_mount_at_the_share(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    const char *tree[1] = { "s" }, *at[2] = { "c", "d" };
+    g_wga_type_ov = P9_QTDIR;
+    g_wga_path_base = 0x40;                      // s: 0x40, apart from c, d and what is below
+    struct Spoor *src = share_bind(root, tree, 1);
+    g_wga_path_base = 0x20;                      // c: 0x20, d: 0x21; x is 0x22 below d, 0x20 below s
+    struct Spoor *mp  = share_bind(root, at, 2);
+    g_share_mount = (struct share_mount){ .src = src, .at = mp };
+    struct share_leg below = { 0 }, itself = { 0 }, last = { 0 }, full = { 0 };
+    struct t_stat st = { 0 };
+    u32 wga = 0, zero = 0, clunks = 0, nofid = 0;
+    if (src && mp) {
+        g_wga_seen = g_clunk_seen = g_twalk_clone_seen = g_wga_newfid_n = 0;
+        below  = share_mount_leg("c/d/x", 5, false, 0, root);
+        st     = g_share_mount.st;
+        wga    = g_wga_seen;
+        for (u32 i = 0; i < g_wga_newfid_n; i++) nofid += g_wga_newfids[i] == P9_NOFID;
+        itself = share_mount_leg("c/d", 3, false, 0, root);
+        zero   = g_twalk_clone_seen;
+        clunks = g_clunk_seen;
+        last   = share_mount_leg("c/d/x", 5, true, 1, root);
+        full   = share_mount_leg("c/d/x", 5, true, 0, root);
+    }
+    bool live = !fx_client()->dead, bound = src && mp;
+    g_wga_type_ov = 0;
+    g_share_mount = (struct share_mount){ 0 };
+    if (src) spoor_clunk(src);
+    if (mp) spoor_clunk(mp);
+    if (!g_share_thread.proc) teardown(root);
+
+    TEST_ASSERT(bound, "premise: s, and c/d to mount it on");
+    TEST_ASSERT(below.ran && itself.ran && last.ran && full.ran, "every caller ran at the count it asked for");
+    TEST_EXPECT_EQ((u64)below.err, 0ull, "at its share a Proc is not refused a stat below the mount");
+    TEST_ASSERT(below.ok, "which succeeds");
+    TEST_EXPECT_EQ(st.qid_path, 0x20ull, "and finds the mounted tree's file, not the covered one's");
+    TEST_EXPECT_EQ((u64)wga, 2ull, "with one question on each side of the mount");
+    TEST_EXPECT_EQ((u64)nofid, 2ull, "neither binding a fid");
+    TEST_ASSERT(itself.ok, "nor is it refused a stat of the mounted root");
+    TEST_EXPECT_EQ((u64)zero, 0ull, "no fid was cloned for either");
+    TEST_EXPECT_EQ((u64)clunks, 0ull, "or let go");
+    TEST_EXPECT_EQ((u64)last.err, 0ull, "one free slot is enough for an open through the mount");
+    TEST_ASSERT(last.ok, "which succeeds");
+    TEST_ASSERT(!full.ok, "control: with none it is refused");
+    TEST_EXPECT_EQ((u64)full.err, (u64)T_E_MFILE, "EMFILE, the caller's own limit");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// What the Larder holds of a tree outlives its session, and is not the server's word. A
+// lookup through a mount of a dead session fails, as the clone of the mount's source does
+// (dev9p_lends). While the session lives the cache may answer the same two alone.
+void test_dev9p_lookup_through_a_mount_of_a_dead_session(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    const char *tree[1] = { "s" }, *at[2] = { "c", "d" };
+    const char *ask[2] = { ".", "x" };           // from the mount point: the mounted root, and below it
+    g_wga_type_ov = P9_QTDIR;
+    g_wga_path_base = 0x40;                      // s: 0x40
+    struct Spoor *src = share_bind(root, tree, 1);
+    g_wga_path_base = 0x20;                      // c: 0x20, d: 0x21
+    struct Spoor *mp  = share_bind(root, at, 2);
+    g_wga_path_base = 0x60;                      // x: 0x60
+    struct Proc *p = proc_alloc();
+    if (p) {
+        p->caps      = CAP_DAC_OVERRIDE;         // the fake's modes let nobody search
+        p->territory = territory_alloc();
+    }
+    bool mounted = src && mp && p && p->territory && mount(p->territory, src, mp, 0) == 0;
+    int rc[3][2] = { { 0 } }, err[3][2] = { { 0 } };
+    u64 found[2] = { 0 };
+    u32 asked = 0;
+    for (int round = 0; mounted && round < 3; round++) {     // the server's answer, the cache's, a dead session's
+        u32 before = g_wga_seen + g_tgetattr_seen + g_twalk_clone_seen;
+        if (round == 2) p9_client_mark_devgone(fx_client());
+        for (int i = 0; i < 2; i++) {
+            struct t_stat st = { 0 };
+            rc[round][i] = stalk_stat(p, mp, ask[i], 1, 0, &st, &err[round][i]);
+            if (round == 1) found[i] = st.qid_path;
+        }
+        if (round == 1) asked = g_wga_seen + g_tgetattr_seen + g_twalk_clone_seen - before;
+    }
+    g_wga_type_ov = 0;
+    g_wga_path_base = 0x20;
+    if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+    if (src) spoor_clunk(src);
+    if (mp) spoor_clunk(mp);
+    teardown(root);
+
+    TEST_ASSERT(mounted, "premise: s, mounted on c/d");
+    for (int i = 0; i < 2; i++) {
+        TEST_EXPECT_EQ((u64)(s64)rc[0][i], 0ull, "control: a live session answers");
+        TEST_EXPECT_EQ((u64)(s64)rc[1][i], 0ull, "control: and answers again");
+    }
+    TEST_EXPECT_EQ(found[0], 0x40ull, "control: '.' is the mounted root");
+    TEST_EXPECT_EQ(found[1], 0x60ull, "control: x is the mounted tree's");
+    TEST_EXPECT_EQ((u64)asked, 0ull, "control: from the cache alone the second time");
+    TEST_EXPECT_EQ((u64)(s64)rc[2][0], (u64)-1ll, "a dead session's mounted root is not answered from the cache");
+    TEST_EXPECT_EQ((u64)err[2][0], (u64)T_E_IO, "it is EIO");
+    TEST_EXPECT_EQ((u64)(s64)rc[2][1], (u64)-1ll, "nor is a name below it");
+    TEST_EXPECT_EQ((u64)err[2][1], (u64)T_E_IO, "EIO again, not an answer about the name");
+}
+
 // dev9p.fsync routes through p9_client_fsync -> Tsync; the responder Rfsync
 // makes it return 0 (durability barrier; FS-mutation foundation).
 void test_dev9p_fsync(void) {
