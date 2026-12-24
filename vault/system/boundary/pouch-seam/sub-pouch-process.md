@@ -15,6 +15,7 @@ code:
   - usr/pouch-hello/pouch-hello-handle-query.c
   - usr/lib/pouch/patches/0064-pouch-spawn-env.patch
   - usr/lib/pouch/patches/0076-pouch-spawn-cwd.patch
+  - usr/lib/pouch/patches/0077-pouch-spawn-group.patch
   - usr/pouch-hello/pouch-hello-spawn.c
   - usr/lib/pouch/patches/0043-pouch-identity-calls.patch
   - usr/pouch-hello/pouch-hello-identity.c
@@ -137,7 +138,8 @@ is a Burrow.
   `posix_spawnp` PATH-searches first. `envp` is the child's whole
   environment, sent as the `SPAWN_EXT_ENV` tail (0064); a NULL `envp` is an
   empty one. A CHDIR action names the directory the child is born in, sent as the
-  `SPAWN_EXT_CWD` tail (0076).
+  `SPAWN_EXT_CWD` tail (0076). The SETPGROUP attribute names its process group, sent
+  as the `SPAWN_EXT_JOB` tail (0077).
 - `waitpid` / `wait4` → `SYS_WAIT_PID` (22), with flag and status-word
   translation; `wait4`'s `rusage` is zero-filled.
 - `pipe` / `pipe2` → `SYS_PIPE` (8) through a bespoke two-register asm
@@ -185,6 +187,28 @@ leaves would pass, and an `FDOP_OPEN` after it would create its file.
 `posix_spawnp` follows the same actions before it searches, because an empty or
 relative `PATH` element means the child's directory. `FDOP_FCHDIR` answers
 `ENOSYS`: the kernel takes a path, and nothing gives an fd's.
+
+**The attributes (0077).** Until then every one of them was ignored in silence.
+
+| Attribute | What the child gets |
+|---|---|
+| SETPGROUP | the group, in the kernel, before anybody can see the child; 0 is a new one |
+| SETSID | nothing: the spawn fails with `ENOSYS`, because no spawn makes a session |
+| SETSIGDEF, RESETIDS | what they ask for, as every child does: default dispositions, and no set-id exists |
+| SETSIGMASK | nothing: a spawned child starts with no signal blocked (ARCH 7.6) |
+| SETSCHEDPARAM, SETSCHEDULER | nothing: their setters answer `ENOSYS` already |
+
+SETSIGMASK does not fail the spawn, although it is not done. `system()` asks for the caller's
+mask with it, so an error would break `system()` in every program that has a signal blocked,
+and a caller that does not set the attribute loses its mask as well (OPEN-BUGS 2026-12-22).
+
+**EPERM and EACCES.** The kernel answers `T_E_ACCES` for a group that nobody in the caller's
+session is in, as `SYS_SETPGID` does, and for a program the child may not run. POSIX calls the
+first `EPERM`. The kernel judges the program first, so after an `EACCES` with a group to join,
+`posix_spawn` opens the program for execution (`POUCH_OEXEC`): when that works, it was the
+group. `access()` would not do, since it reads the owner's bits alone. A program on a mount that
+refuses execution is the one case this gets wrong: it reads `EPERM`. `setpgid` and `setsid` have
+no second meaning to separate, and say `EPERM` for every `T_E_ACCES`.
 
 **Action history and temporary descriptor provenance (0052).** A source
 closed by an earlier child action cannot fall back to the parent's live fd.
@@ -348,8 +372,9 @@ it. Since 0064 pouch sets one bit in it, `SPAWN_EXT_ENV`, and
 series edits a pouch spawn mirror (it reads patches, not the series' result).
 
 **The tails follow in bit order (0076).** `SPAWN_EXT_CWD` is bit 0 and `SPAWN_EXT_ENV` bit 2, so the env tail sits at
-offset 104 without a directory and at 120 with one. `struct pouch_spawn_env_rec` and `struct pouch_spawn_cwd_env_rec` are
-the two shapes, their offsets pinned, and the checker holds `struct pouch_spawn_ext_cwd` and its bit to the kernel.
+offset 104 without a directory and at 120 with one. `SPAWN_EXT_JOB`, bit 5, comes after both (0077). `struct
+pouch_spawn_rec` is the record with room for all three, and `posix_spawn` writes each announced tail right after the one
+before it. The checker holds `struct pouch_spawn_ext_cwd`, `struct pouch_spawn_ext_job` and their bits to the kernel.
 
 ### The asserts all held and the binaries were wrong anyway
 
@@ -466,6 +491,8 @@ per process. Every `malloc` past mallocng's first is userspace-only.
   pouch-hello-signals' `abort` leg requires `SIGABRT` and fails on `SIGTRAP`. mallocng's
   `assert` must keep calling `abort()`, not `a_crash()` (which reads as
   `snare:segv`).
+- The three tails go in bit order, each right after the last one announced. A tail written at a fixed
+  place is read as another one when a lower bit is clear.
 - `__pouch_env_init` must stay fail-soft and stay ordered after
   `__init_libc` and before the ctors.
 - The 104-byte spawn-args mirror against the KERNEL's struct — **size AND
@@ -498,11 +525,9 @@ non-functional). Closed: [[seam-pouch-spawn-envp]] (0064).
   0056 open ignored O_CLOEXEC and the child inherited the descriptor.
   OPEN-BUGS 2026-10-15 owns the inheritance model this belongs to.
 
-- `posix_spawnattr` (SETSID / SETPGROUP / RESETIDS / SETSIG*) is ignored:
-  there is no post-spawn child hook, and a fresh child inherits session,
-  pgroup, identity, and default note dispositions — which satisfies the
-  toolchain's (unset) attr by construction, but would silently ignore a
-  program that set one.
+- A child in a group of its own no longer gets the terminal's `^C`, and
+  `kill(-pgid)` and `killpg` are refused `EPERM` ([[sub-pouch-signal]]), so a program
+  that ends its children that way has to end each one by its pid.
 - `pipe2` sets its flags after SYS_PIPE creates the ends, so a peer
   thread's spawn between the two steps can see an unflagged end (Linux's one
   call cannot).

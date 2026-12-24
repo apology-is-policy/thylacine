@@ -10721,9 +10721,10 @@ void apply_spawn_perms(struct Proc *p, u32 perm_flags) {
         // arm-6 (IDENTITY-DESIGN §9.9.1): become a NEW session leader, then arm
         // the hangup. proc_setsid's leader-guard passes here -- post-rfork the
         // child still carries the parent's pgid (!= its own pid), so it is not
-        // yet a group leader. Arm the flag only when setsid actually made us the
-        // leader; the death hook re-checks sid == pid, so a failed setsid leaves
-        // the flag inert rather than hanging up the parent's session.
+        // yet a group leader (a job at birth is refused beside this bit). Arm the
+        // flag only when setsid actually made us the leader; the death hook
+        // re-checks sid == pid, so a failed setsid leaves the flag inert rather
+        // than hanging up the parent's session.
         if (proc_setsid(p) > 0)
             proc_arm_session_hangup(p);
     }
@@ -11056,6 +11057,11 @@ _Static_assert((SPAWN_EXT_FLAGS_ALL & (SPAWN_EXT_ROOT - 1u)) ==
                    (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT),
                "a tail below SPAWN_EXT_ROOT: add its size to the root tail's offset "
                "in sys_spawn_full_argv_handler");
+_Static_assert((SPAWN_EXT_FLAGS_ALL & (SPAWN_EXT_JOB - 1u)) ==
+                   (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT |
+                    SPAWN_EXT_ROOT),
+               "a tail below SPAWN_EXT_JOB: add its size to the job tail's offset "
+               "in sys_spawn_full_argv_handler");
 
 __attribute__((noreturn))
 static void sys_spawn_full_argv_thunk(void *arg) {
@@ -11237,7 +11243,8 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         const struct spawn_identity *id,
         const struct spawn_allowance *want_allowance,
         u32 pheno_flags, u32 debug_flags, const char *cwd, struct Env *env,
-        struct MemoryAccount *account, bool root_set, struct Spoor *root) {
+        struct MemoryAccount *account, bool root_set, struct Spoor *root,
+        const struct proc_birth_job *job) {
     if (!p)                                            return -1;
     if (!name)                                         return -1;
     if (name_len == 0 || name_len > SYS_SPAWN_NAME_MAX) return -1;
@@ -11371,6 +11378,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         p, fds, fd_count, id && id->set ? id->principal_id : p->principal_id, eff_budget);
     const struct proc_birth birth = {
         .files = &files, .account = account, .held = held, .root_set = root_set, .root = root,
+        .job = job,
     };
     int pid = rfork_spawn_under(rf, sys_spawn_full_argv_thunk, sa, cap_mask, &birth);
     if (pid < 0) {
@@ -11408,8 +11416,9 @@ static int sys_spawn_full_argv_with_perms_for_proc(
 // leaves nothing to reap. `env_set` false: the child keeps rfork's copy. `account`
 // is what the SPAWN_EXT_ACCOUNT tail named, held by the caller across this call;
 // NULL: the spawner's. `root_set` is the SPAWN_EXT_ROOT tail: the child's root is
-// `root`, a directory the caller holds across this call, or NULL for none. Every other
-// refusal is -1.
+// `root`, a directory the caller holds across this call, or NULL for none. `job` is the
+// SPAWN_EXT_JOB tail, NULL for the spawner's group; its terminal is judged here, by
+// SYS_TTY_SET_FG's rule, and its group when the child is linked. Every other refusal is -1.
 VISIBLE_IF_KERNEL_TESTS
 int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         const char *name, size_t name_len,
@@ -11422,8 +11431,16 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
         const char *cwd, u32 cwd_len, u32 req_threads,
         bool env_set, const char *env_block, u32 env_len,
-        struct MemoryAccount *account, bool root_set, struct Spoor *root) {
+        struct MemoryAccount *account, bool root_set, struct Spoor *root,
+        const struct proc_birth_job *job) {
     if (!p)                                             return -1;
+    // A child that starts a session is alone in it. Born to lead a group it could not start
+    // one, and the hangup would not be armed.
+    if (job && (perm_flags & SPAWN_PERM_SESSION_HANGUP)) return -(int)T_E_INVAL;
+    if (job && job->tty) {
+        s64 may = pts_tty_may_set_fg(p, job->tty, job->tty_qid);
+        if (may != 0)                                   return (int)may;
+    }
     // A cwd is resolved in the spawner's namespace, so it says nothing about the child's.
     if (root_set && cwd)                                return -(int)T_E_INVAL;
     if (spawn_perm_grant_check(p, perm_flags) != 0)     return -1;
@@ -11520,7 +11537,7 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
                                                       eff_id, want_allowance,
                                                       pheno_flags, debug_flags,
                                                       landed, env, account,
-                                                      root_set, root);
+                                                      root_set, root, job);
     if (pid < 0) env_discard(env);  // a refused spawn never reached the child
     if (cwd_buf) kfree(cwd_buf);
     return pid;
@@ -11549,7 +11566,7 @@ int sys_spawn_full_argv_cwd_for_proc(struct Proc *p,
                                             req_budget, pheno_flags, debug_flags,
                                             cwd, cwd_len, req_threads,
                                             /*env_set=*/false, NULL, 0u, NULL,
-                                            /*root_set=*/false, NULL);
+                                            /*root_set=*/false, NULL, NULL);
 }
 
 // No cwd tail (the child inherits the spawner's cwd).
@@ -11915,6 +11932,27 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
             return -(s64)T_E_INVAL;
     }
 
+    // SPAWN_EXT_JOB: likewise.
+    struct sys_spawn_ext_job job_ext = { 0 };
+    const bool job_set = (req.ext_flags & SPAWN_EXT_JOB) != 0;
+    if (job_set) {
+        u64 tail_va = req_va + sizeof(struct sys_spawn_args) +
+            ((req.ext_flags & SPAWN_EXT_CWD) ? sizeof(struct sys_spawn_ext_cwd) : 0u) +
+            ((req.ext_flags & SPAWN_EXT_THREADS) ? sizeof(struct sys_spawn_ext_threads) : 0u) +
+            ((req.ext_flags & SPAWN_EXT_ENV) ? sizeof(struct sys_spawn_ext_env) : 0u) +
+            (acct_set ? sizeof(struct sys_spawn_ext_account) : 0u) +
+            (root_set ? sizeof(struct sys_spawn_ext_root) : 0u);
+        if (!sys_validate_user_buf(tail_va, sizeof(job_ext)))
+            return -(s64)T_E_FAULT;
+        if (uaccess_copy_in(&job_ext, tail_va, sizeof(job_ext)) != 0)
+            return -(s64)T_E_FAULT;
+        if (job_ext.job_flags & ~SPAWN_JOB_FLAGS_ALL) return -1;    // the unknown-bits rule
+        if (job_ext.job_reserved != 0)                 return -1;
+        if ((s32)job_ext.pgid < 0)                     return -(s64)T_E_INVAL;
+        if (!(job_ext.job_flags & SPAWN_JOB_FOREGROUND) && job_ext.tty_fd != 0)
+            return -(s64)T_E_INVAL;
+    }
+
     // SPAWN_EXT_CWD: the tail directly after the record, read only when the
     // record announces it -- a caller that does not set the bit is never read
     // past its 104 bytes. Copied into a kmalloc'd buffer (the frame already
@@ -12039,6 +12077,18 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
             spoor_clunk(dir);
         }
     }
+    // The terminal, as sys_tty_fd_op_for_proc finds it. The Spoor is held across the spawn,
+    // so the transport it names stays the one that is compared.
+    struct proc_birth_job job = {
+        .pgid = job_ext.pgid, .mint_if_gone = (job_ext.job_flags & SPAWN_JOB_MINT_IF_GONE) != 0,
+    };
+    struct Spoor *tty = NULL;
+    if (rc == 0 && (job_ext.job_flags & SPAWN_JOB_FOREGROUND)) {
+        tty = sys_lookup_spoor(p, sys_hidx_arg(job_ext.tty_fd), RIGHT_READ);
+        struct SrvConn *cn = NULL;
+        rc = tty ? (s64)pts_spoor_conn_qid(tty, &cn, &job.tty_qid) : -(s64)T_E_INVAL;
+        job.tty = cn;
+    }
     if (rc == 0) rc = (s64)sys_spawn_full_argv_env_for_proc(
         p, name, (size_t)req.name_len,
         argv_kbuf, req.argv_data_len, req.argc,
@@ -12054,7 +12104,9 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         req_threads,                      // SPAWN_EXT_THREADS: 0 == inherit
         env_set, env_kbuf, env_ext.env_len, // SPAWN_EXT_ENV: false == inherit
         account,                          // SPAWN_EXT_ACCOUNT: NULL == the spawner's
-        root_set, root);                  // SPAWN_EXT_ROOT: false == inherit
+        root_set, root,                   // SPAWN_EXT_ROOT: false == inherit
+        job_set ? &job : NULL);           // SPAWN_EXT_JOB: NULL == inherit
+    if (tty) spoor_clunk(tty);
     if (root) spoor_clunk(root);
     if (acct_set) handle_put(&acct_hh);
     if (argv_kbuf) kfree(argv_kbuf);

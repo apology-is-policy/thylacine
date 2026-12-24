@@ -12,6 +12,7 @@ code:
   - kernel/test/test_spawn_cwd.c
   - kernel/test/test_spawn_env.c
   - kernel/test/test_spawn_root.c
+  - kernel/test/test_spawn_job.c
   - kernel/test/test_sys_spawn_full_argv.c
   - kernel/test/test_exec_namespace.c
 audit: hard
@@ -715,7 +716,8 @@ load-bearing:
   IDENTITY-DESIGN 9.9.1), and its `apply_spawn_perms` arm is the only one in the
   family that does two steps: `proc_setsid(child)` — the child becomes a fresh
   session leader (the leader-guard passes because post-`rfork` it still carries
-  the parent's pgid, not its own pid) — then `proc_arm_session_hangup` **only if
+  the parent's pgid, not its own pid, and a spawn with a `SPAWN_EXT_JOB` tail
+  beside this bit is refused `-T_E_INVAL`) — then `proc_arm_session_hangup` **only if
   setsid succeeded**, so a failed setsid leaves the flag unarmed on a non-leader
   (and the [[sub-kernel-death]] hangup hook re-checks `sid == pid` regardless).
   The bit confers no cross-authority reach: a hangup-armed leader can only
@@ -946,6 +948,15 @@ directory, which goes to the child with its `noexec` mark (`spawn_root.the_direc
 `rfork_internal` then sets the child's own clone before it publishes the child: `territory_chroot`
 and "/" as the cwd for a directory, `proc_confine` for none ([[sub-kernel-proc]]). An interpreter
 is so looked up in the child's namespace.
+
+**The spawn's job tail (`SPAWN_EXT_JOB`; `docs/PTY-DESIGN.md` 4.1).** The handler reads it after
+every lower tail: `T_E_FAULT` for a tail that is not there, -1 for an unknown flag or a nonzero
+reserved word (the unknown-bits rule), `T_E_INVAL` for a negative group or a `tty_fd` without
+`SPAWN_JOB_FOREGROUND`. The terminal is looked up last, as `SYS_TTY_SET_FG` looks it up, and its
+Spoor is held across the entry, so the transport the kernel compares stays the one the handle
+named. The entry asks `pts_tty_may_set_fg` before anything is made ([[sub-kernel-pts]]);
+`rfork_internal` judges the group and writes both ([[sub-kernel-proc]]). Tests: `spawn_job.*`,
+of which `the_tail` reads the tail behind each combination of lower ones a caller can send.
 
 **What a confined Proc is refused here** ([[dec-2026-12-22-b4-confinement]]). `SYS_PUTS` answers
 `-T_E_ACCES` before it looks at its arguments: it needs no name, so nothing else stands between

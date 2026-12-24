@@ -228,5 +228,7 @@
 0075-pouch-select-answers.patch
 # 0076: a spawn's CHDIR action names the directory the child is born in.
 0076-pouch-spawn-cwd.patch
+# 0077 (operator vote 101): a spawn's SETPGROUP attribute names the group the child is born in.
+0077-pouch-spawn-group.patch
 # 0078: ioctl's FIOCLEX, FIONCLEX and FIONBIO work on any open file.
 0078-pouch-ioctl-descriptor.patch

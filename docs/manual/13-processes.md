@@ -224,6 +224,17 @@ process exits. The first 768 are part of the cost of every process. Each further
 128 take one page from the pool, and a page that the pool cannot supply is
 refused with `ENOMEM`.
 
+A new process joins the process group of the process that started it. A ported C
+program can name another one with the `posix_spawn` attribute
+`POSIX_SPAWN_SETPGROUP`: 0 gives the child a group of its own, and any other
+number a group that a process in the same session is already in. A group with
+nobody in it makes `posix_spawn` fail with `EPERM`. A child outside the
+terminal's foreground group does not receive Ctrl-C or Ctrl-Z, and `kill` and
+`killpg` refuse a process group with `EPERM`, so the program ends such a child by
+its process ID. `POSIX_SPAWN_SETSID` makes `posix_spawn` fail with `ENOSYS`, and
+`POSIX_SPAWN_SETSIGMASK` has no effect: a new process starts with no signal
+blocked.
+
 Page tables are charged to the address space when they are installed and
 reclaimed when they empty. A file page is charged to each process that maps it.
 The page map's index pages are charged with the pages they index. `peak` only

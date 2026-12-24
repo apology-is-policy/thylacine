@@ -1,0 +1,453 @@
+// A child born in a process group its spawner named, and with a terminal: SPAWN_EXT_JOB
+// (docs/PTY-DESIGN.md, "A job at birth"). What is seen of a child here is what it was born
+// with: it is held before its first instruction. That a watcher of the terminal hears of it
+// is in test_pts.c.
+
+#include "test.h"
+
+#include <thylacine/9p_client.h>
+#include <thylacine/9p_srvconn_transport.h>
+#include <thylacine/caps.h>
+#include <thylacine/dev9p.h>
+#include <thylacine/errno.h>
+#include <thylacine/handle.h>
+#include <thylacine/memaccount.h>
+#include <thylacine/notes.h>
+#include <thylacine/page.h>
+#include <thylacine/proc.h>
+#include <thylacine/pts.h>
+#include <thylacine/sched.h>
+#include <thylacine/spoor.h>
+#include <thylacine/srvconn.h>
+#include <thylacine/stalk.h>
+#include <thylacine/syscall.h>
+#include <thylacine/territory.h>
+#include <thylacine/thread.h>
+#include <thylacine/types.h>
+#include <thylacine/vma.h>
+
+#include "../../arch/arm64/exception.h"
+#include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uaccess.h"
+
+#define SJ_BUDGET_NS (6ull * 1000ull * 1000ull * 1000ull)
+#define SJ_NOBODY    0x7ffffff0u
+
+// Each test is a Proc of its own, because it needs a session of its own. The first check
+// that fails is what the test says; the Proc goes on, so that it cleans up.
+static const char *volatile g_sj_why;
+#define SJ_CHECK(cond, msg) do { if (!(cond) && !g_sj_why) g_sj_why = (msg); } while (0)
+
+static void sj_run(void (*fn)(void *)) {
+    g_sj_why = NULL;
+    int pid = rfork(RFPROC, fn, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    TEST_ASSERT(pid > 0 && got == pid && st == 0, "the spawner ran to its end");
+    TEST_ASSERT(!g_sj_why, g_sj_why);
+}
+
+static int sj_spawn_perms(u32 perms, const struct proc_birth_job *job) {
+    return sys_spawn_full_argv_env_for_proc(current_thread()->proc,
+            "/bin/hello", 10, NULL, 0u, 0u, NULL, 0u, CAP_NONE, perms,
+            false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, SPAWN_DEBUG_HELD,
+            NULL, 0u, 0u, false, NULL, 0u, NULL, false, NULL, job);
+}
+static int sj_spawn(const struct proc_birth_job *job) { return sj_spawn_perms(0u, job); }
+
+// Lets a held child run to its end. It is not reaped, so it can still be asked about.
+static bool sj_corpse(int pid) {
+    struct Proc *c = pid > 0 ? proc_find_by_pid(pid) : NULL;
+    if (!c) return false;
+    irq_state_t s = proc_table_lock_acquire();
+    proc_birth_hold_release_locked(c);
+    proc_debug_resume(c);
+    proc_table_lock_release(s);
+    u64 end = timer_now_ns() + SJ_BUDGET_NS;
+    for (;;) {
+        s = proc_table_lock_acquire();
+        bool ended = c->state == PROC_STATE_ZOMBIE;
+        proc_table_lock_release(s);
+        if (ended) return true;
+        if (timer_now_ns() >= end) return false;
+        sched();
+    }
+}
+static bool sj_end(int pid) {
+    if (pid <= 0) return false;
+    bool ended = sj_corpse(pid);
+    if (!ended) {
+        struct Proc *c = proc_find_by_pid(pid);
+        irq_state_t s = proc_table_lock_acquire();
+        if (c && c->state == PROC_STATE_ALIVE) proc_group_terminate(c, NOTE_SIG_KILL, "killed");
+        proc_table_lock_release(s);
+    }
+    int st = -1;
+    return wait_pid_for(pid, 0, &st) == pid && ended && st == 0;
+}
+
+static bool sj_in(int pid, u32 pgid, u32 sid) {
+    struct Proc *self = current_thread()->proc;
+    return pid > 0 && proc_getpgid(self, pid) == (int)pgid && proc_getsid(self, pid) == (int)sid;
+}
+// A session is not in the birth record: the child starts it, in the first steps it takes.
+static bool sj_leads_a_session(int pid) {
+    u64 end = timer_now_ns() + SJ_BUDGET_NS;
+    while (pid > 0 && proc_getsid(current_thread()->proc, pid) != pid && timer_now_ns() < end) sched();
+    return sj_in(pid, (u32)pid, (u32)pid);
+}
+static bool sj_childless(void) {
+    int st;
+    return wait_pid_for(-1, WAIT_WNOHANG, &st) < 0;
+}
+
+// =============================================================================
+// The group.
+// =============================================================================
+
+static void sj_groups(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    const u32 sid = (u32)proc_setsid(self);
+    const u64 live = proc_total_created() - proc_total_destroyed();
+    const struct proc_birth_job lead = { .pgid = 0 };
+    int none = sj_spawn(NULL), first = sj_spawn(&lead);
+    SJ_CHECK(sj_in(none, sid, sid), "control: without the tail, the spawner's group");
+    SJ_CHECK(sj_in(first, (u32)first, sid), "it leads a new group, in the spawner's session");
+
+    struct proc_birth_job join = { .pgid = (u32)first };
+    int second = sj_spawn(&join);
+    join.mint_if_gone = true;
+    int third = sj_spawn(&join);
+    SJ_CHECK(sj_in(second, (u32)first, sid), "another joins it");
+    SJ_CHECK(sj_in(third, (u32)first, sid), "and so does one that could have led its own");
+    bool ends = sj_end(none) && sj_end(first);
+    int fourth = sj_spawn(&join);
+    SJ_CHECK(sj_in(fourth, (u32)first, sid), "a group outlives the one that led it");
+
+    // Every member has ended, and one is not reaped.
+    ends = ends && sj_end(third) && sj_end(fourth) && sj_corpse(second);
+    SJ_CHECK(proc_getpgid(self, second) == first, "premise: a corpse is still of its group");
+    join.mint_if_gone = false;
+    int gone = sj_spawn(&join);
+    SJ_CHECK(gone == -T_E_ACCES, "which nobody can join any more");
+    join.mint_if_gone = true;
+    int own = sj_spawn(&join);
+    SJ_CHECK(sj_in(own, (u32)own, sid), "one that may leads its own instead");
+    ends = ends && sj_end(second) && sj_end(own);
+
+    struct proc_birth_job bad = { .pgid = SJ_NOBODY };
+    int nobody = sj_spawn(&bad);
+    SJ_CHECK(nobody == -T_E_ACCES, "nor a group that never was");
+    struct Proc *far = proc_alloc();
+    SJ_CHECK(far != NULL, "fixture: a Proc of another session");
+    if (far) {
+        proc_test_link(far);
+        SJ_CHECK(proc_pgrp_in_session(far->pgid, far->sid) && far->sid != sid, "premise: with a live group");
+        bad.pgid = far->pgid;
+        nobody = sj_spawn(&bad);
+        SJ_CHECK(nobody == -T_E_ACCES, "nor one in another session");
+        bad.mint_if_gone = true;
+        own = sj_spawn(&bad);
+        SJ_CHECK(sj_in(own, (u32)own, sid), "there too it leads its own");
+        ends = ends && sj_end(own);
+        proc_test_unlink(far);
+        far->state = PROC_STATE_ZOMBIE;
+        proc_free(far);
+    }
+    SJ_CHECK(ends, "every child ran and ended");
+    SJ_CHECK(sj_childless(), "no refusal left a child");
+    SJ_CHECK(proc_total_created() - proc_total_destroyed() == live, "nor a Proc that is nobody's");
+    exits("ok");
+}
+void test_spawn_job_a_group(void) { sj_run(sj_groups); }
+
+static void sj_leave(void *arg) { (void)arg; exits("ok"); }
+static void sj_move(struct Proc *parent) { (void)proc_setsid(parent); }
+
+// A peer thread of the spawner takes it to a new session while the child is being made.
+static void sj_moves(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    const u32 was = self->sid;
+    proc_rfork_test_set_link_hook(sj_move);
+    int pid = rfork(RFPROC, sj_leave, NULL);
+    proc_rfork_test_set_link_hook(NULL);
+    const u32 now = (u32)self->pid;
+    SJ_CHECK(was != now && self->sid == now && self->pgid == now, "premise: the spawner moved");
+    SJ_CHECK(sj_in(pid, now, now), "the child is where its parent is when it is linked");
+    int st = -1;
+    SJ_CHECK(pid > 0 && wait_pid_for(pid, 0, &st) == pid && st == 0, "it ran and ended");
+    exits("ok");
+}
+void test_spawn_job_where_its_parent_is(void) { sj_run(sj_moves); }
+
+// =============================================================================
+// A session.
+// =============================================================================
+
+static void sj_sessions(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    const u32 was = self->sid;
+    const struct proc_birth_job lead = { .pgid = 0 };
+
+    // A group's leader that moves on leaves the number to those who stay.
+    SJ_CHECK(proc_setpgid(self, 0, 0) == 0 && self->pgid == (u32)self->pid, "premise: it leads a group");
+    int stays = sj_spawn(NULL), other = sj_spawn(&lead);
+    SJ_CHECK(sj_in(stays, (u32)self->pid, was) && sj_in(other, (u32)other, was), "premise: with a member, and another group");
+    SJ_CHECK(proc_setpgid(self, 0, other) == 0, "premise: which it moves to");
+    SJ_CHECK(proc_setsid(self) == -T_E_ACCES, "no session while a member has its number");
+    SJ_CHECK(self->sid == was && self->pgid == (u32)other, "and the refusal moves nothing");
+    bool ends = sj_corpse(stays);
+    SJ_CHECK(proc_setsid(self) == -T_E_ACCES, "nor while a corpse has it");
+    ends = sj_end(stays) && ends;
+    SJ_CHECK(proc_setsid(self) == self->pid && self->sid == (u32)self->pid, "with nobody left it starts one");
+    ends = sj_end(other) && ends;
+
+    // A child that starts a session is not also given a group in this one.
+    proc_mark_may_post_service(self);
+    int alone = sj_spawn_perms(SPAWN_PERM_SESSION_HANGUP, NULL);
+    SJ_CHECK(sj_leads_a_session(alone), "control: a child in a session of its own");
+    ends = sj_end(alone) && ends;
+    int both = sj_spawn_perms(SPAWN_PERM_SESSION_HANGUP, &lead);
+    SJ_CHECK(both == -T_E_INVAL, "a session and a group to lead");
+    if (both > 0) (void)sj_end(both);
+    const struct proc_birth_job join = { .pgid = self->pgid };
+    both = sj_spawn_perms(SPAWN_PERM_SESSION_HANGUP, &join);
+    SJ_CHECK(both == -T_E_INVAL, "a session and a group to join");
+    if (both > 0) (void)sj_end(both);
+    SJ_CHECK(ends && sj_childless(), "every child ran and ended, and no refusal left one");
+    exits("ok");
+}
+void test_spawn_job_a_session(void) { sj_run(sj_sessions); }
+
+// =============================================================================
+// The terminal.
+// =============================================================================
+
+enum { SJ_MASTER = 700, SJ_SLAVE = 701, SJ_MASTER2 = 710, SJ_SLAVE2 = 711 };
+
+static struct SrvConn *sj_conn(struct Proc *self) {
+    return srvconn_create(proc_stripes(self), self->pid, PRINCIPAL_INVALID, false,
+                          proc_stripes(self), PRINCIPAL_INVALID, SRVCONN_MSIZE);
+}
+static void sj_drop_conn(struct SrvConn *cn) {
+    if (!cn) return;
+    srvconn_teardown(cn);
+    srvconn_unref(cn);
+}
+
+static void sj_terminals(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    const u32 sid = (u32)proc_setsid(self);
+    struct SrvConn *cn = sj_conn(self);
+    s64 mine  = cn ? pts_mint(self, cn, SJ_MASTER) : -1;
+    s64 other = cn ? pts_mint(self, cn, SJ_MASTER2) : -1;
+    bool made = mine > 0 && other > 0 && pts_bind_slave(self, cn, SJ_SLAVE, (u64)mine) == 0 &&
+                pts_bind_slave(self, cn, SJ_SLAVE2, (u64)other) == 0 &&
+                pts_tty_acquire(self, cn, SJ_SLAVE) == 0;
+    SJ_CHECK(made && pts_tty_get_fg(self, cn, SJ_SLAVE) == sid,
+             "fixture: a terminal of the spawner's, with the spawner in front, and another");
+#define SJ_FRONT() pts_tty_get_fg(self, cn, SJ_MASTER)
+    struct proc_birth_job job = { .tty = cn, .tty_qid = SJ_SLAVE };
+    int a = sj_spawn(&job);
+    SJ_CHECK(sj_in(a, (u32)a, sid) && SJ_FRONT() == a, "a new group has the terminal");
+    job.pgid = (u32)a;
+    int b = sj_spawn(&job);
+    SJ_CHECK(sj_in(b, (u32)a, sid) && SJ_FRONT() == a, "one that joins it leaves it there");
+    SJ_CHECK(pts_tty_set_fg(self, cn, SJ_SLAVE, sid) == 0, "premise: the spawner takes it back");
+    int c = sj_spawn(&job);
+    SJ_CHECK(sj_in(c, (u32)a, sid) && SJ_FRONT() == a, "and gives it again");
+    (void)pts_tty_set_fg(self, cn, SJ_SLAVE, sid);
+    job.tty = NULL;
+    int d = sj_spawn(&job);
+    SJ_CHECK(sj_in(d, (u32)a, sid) && SJ_FRONT() == sid, "or does not, for a job behind it");
+
+    job = (struct proc_birth_job){ .pgid = SJ_NOBODY, .tty = cn, .tty_qid = SJ_SLAVE };
+    int no = sj_spawn(&job);
+    SJ_CHECK(no == -T_E_ACCES && SJ_FRONT() == sid, "a refused child takes no terminal");
+    job.mint_if_gone = true;
+    int e = sj_spawn(&job);
+    SJ_CHECK(sj_in(e, (u32)e, sid) && SJ_FRONT() == e, "one that led its own group instead has it");
+
+    // Refused before there is a child.
+    job = (struct proc_birth_job){ .tty = cn, .tty_qid = 999 };
+    no = sj_spawn(&job);
+    SJ_CHECK(no == -T_E_NOENT, "what is no terminal");
+    job.tty_qid = SJ_SLAVE2;
+    no = sj_spawn(&job);
+    SJ_CHECK(no == -T_E_ACCES, "a terminal that is not the spawner's session's");
+
+    // The same after that check, as when the terminal changes hands or ends just then.
+    struct proc_birth birth = { .job = &job };
+    int f = rfork_spawn_under(RFPROC, sj_leave, NULL, CAP_NONE, &birth);
+    SJ_CHECK(sj_in(f, (u32)f, sid), "the child is born all the same");
+    SJ_CHECK(pts_tty_get_fg(self, cn, SJ_MASTER2) == 0, "and that terminal is left alone");
+    SJ_CHECK(pts_free(self, (u64)other) == 0, "premise: the terminal ends");
+    int g = rfork_spawn_under(RFPROC, sj_leave, NULL, CAP_NONE, &birth);
+    SJ_CHECK(sj_in(g, (u32)g, sid) && SJ_FRONT() == e, "nor does one that has ended stop it");
+
+    int st = -1;
+    bool ends = sj_end(a) && sj_end(b) && sj_end(c) && sj_end(d) && sj_end(e) &&
+                wait_pid_for(f, 0, &st) == f && wait_pid_for(g, 0, &st) == g;
+    SJ_CHECK(ends && sj_childless(), "every child ended, and no refusal left one");
+#undef SJ_FRONT
+    // Last: the end of a session's terminal is told to the session.
+    if (mine > 0) (void)pts_free(self, (u64)mine);
+    sj_drop_conn(cn);
+    exits("ok");
+}
+void test_spawn_job_a_terminal(void) { sj_run(sj_terminals); }
+
+// =============================================================================
+// The record's tail, with a terminal that a handle names.
+// =============================================================================
+
+static s64 sj_call(u64 nr, u64 a) {
+    struct exception_context x;
+    for (int i = 0; i < 31; i++) x.regs[i] = 0;
+    x.regs[0] = a;
+    x.regs[8] = nr;
+    TEST_SYSCALL_DISPATCH(&x);
+    return (s64)x.regs[0];
+}
+// Writes the record and `n` words of tails so that the record starts at `at`.
+static s64 sj_record(u64 at, u64 name, u32 ext, const u64 *tails, u32 n) {
+    struct sys_spawn_args a = { .name_va = name, .name_len = 10, .ext_flags = ext,
+                                .debug_flags = SPAWN_DEBUG_HELD };
+    if (uaccess_copy_out(at, &a, sizeof(a)) != 0) return -7777;
+    if (n && uaccess_copy_out(at + sizeof(a), tails, n * sizeof(u64)) != 0) return -7777;
+    return sj_call(SYS_SPAWN_FULL_ARGV, at);
+}
+
+// A terminal's slave side as a 9P file of a session with no server behind it: only the
+// handshake is answered, from a script. Rversion (msize 8192), then Rattach.
+static void *g_sj_client_slot;
+static u8    g_sj_rx[64];
+static struct Spoor *sj_tty_file(struct SrvConn *cn, struct p9_client *cl,
+                                 struct p9_srvconn_transport *tr, bool *ready) {
+    static const u8 script[] = {
+        21,0,0,0,P9_RVERSION,255,255,0,32,0,0,8,0,'9','P','2','0','0','0','.','L',
+        20,0,0,0,P9_RATTACH,0,0,P9_QTDIR,0,0,0,0,42,0,0,0,0,0,0,0,
+    };
+    srvconn_set_byte_mode(cn);
+    if (p9_srvconn_transport_init(tr, cn) != 0) return NULL;
+    if (p9_client_init(cl, 0, SRVCONN_MSIZE, p9_srvconn_transport_ops(tr), g_sj_rx,
+                       sizeof(g_sj_rx)) != 0) return NULL;
+    *ready = true;
+    if (srvconn_server_send(cn, script, sizeof(script)) != (long)sizeof(script) ||
+        p9_client_handshake(cl, NULL, 0, NULL, 0, 1001) != 0) return NULL;
+    struct Spoor *sp = dev9p_attach_client(cl, 0);
+    if (sp) sp->qid = (struct Qid){ .path = SJ_SLAVE };
+    return sp;
+}
+
+static u64 sj_two(u32 lo, u32 hi) { return (u64)hi << 32 | lo; }
+
+static void sj_tail(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    const u32 sid = (u32)proc_setsid(self);
+    struct SrvConn *cn = sj_conn(self);
+    struct p9_client *cl = test_fixture(&g_sj_client_slot, sizeof(*cl));
+    static struct p9_srvconn_transport tr;
+    tr = (struct p9_srvconn_transport){ 0 };
+    bool ready = false;
+    struct Spoor *tty = cn && cl ? sj_tty_file(cn, cl, &tr, &ready) : NULL;
+    s64 mine = cn ? pts_mint(self, cn, SJ_MASTER) : -1;
+    bool made = tty && mine > 0 && pts_bind_slave(self, cn, SJ_SLAVE, (u64)mine) == 0 &&
+                pts_tty_acquire(self, cn, SJ_SLAVE) == 0;
+
+    s64 u = sys_burrow_attach_for_proc(self, PAGE_SIZE);
+    struct Spoor *top = territory_root_ref(self->territory);
+    struct Spoor *bin = top ? stalk(self, top, "/bin", 4, STALK_OPEN, 0) : NULL;
+    if (top) spoor_clunk(top);
+    struct MemoryAccount *acct = account_child(self->account);
+    const u64 inc = acct ? acct->incarnation : 0;
+    hidx_t dir = bin ? handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, bin) : -1;
+    hidx_t ah  = acct ? handle_alloc(self, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, acct) : -1;
+    hidx_t fd = -1, blind = -1;
+    if (tty) {
+        spoor_ref(tty);
+        fd = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, tty);
+        spoor_ref(tty);
+        blind = handle_alloc(self, KOBJ_SPOOR, RIGHT_WRITE, tty);
+    }
+    // Not handle 0: without SPAWN_JOB_FOREGROUND that is what the field must hold.
+    made = made && u > 0 && dir >= 0 && ah >= 0 && fd > 0 && blind > 0 &&
+           uaccess_copy_out((u64)u, "/bin/hello", 10) == 0 && uaccess_copy_out((u64)u + 16, "A=1", 4) == 0;
+    SJ_CHECK(made, "fixture: a handle for the spawner's terminal");
+    if (!made) exits("fixture");
+    const int refs = __atomic_load_n(&tty->ref, __ATOMIC_ACQUIRE);
+    const u64 name = (u64)u, at = (u64)u + 512;
+    const u32 J = SPAWN_EXT_JOB, FG = SPAWN_JOB_FOREGROUND;
+    u64 t[10];
+
+    t[0] = sj_two(0, 1u << 2); t[1] = 0;
+    SJ_CHECK(sj_record(at, name, J, t, 2) == -1, "a flag that nobody knows");
+    t[0] = 0; t[1] = sj_two(0, 1);
+    SJ_CHECK(sj_record(at, name, J, t, 2) == -1, "a word that must be 0");
+    t[0] = 1u << 31; t[1] = 0;
+    SJ_CHECK(sj_record(at, name, J, t, 2) == -T_E_INVAL, "no group is negative");
+    t[0] = 0; t[1] = (u32)fd;
+    SJ_CHECK(sj_record(at, name, J, t, 2) == -T_E_INVAL, "a terminal, and no word of what for");
+    SJ_CHECK(sj_record((u64)u + PAGE_SIZE - sizeof(struct sys_spawn_args), name, J, NULL, 0) ==
+                 -T_E_FAULT, "a tail that is not there");
+    t[0] = sj_two(0, FG); t[1] = 900;
+    SJ_CHECK(sj_record(at, name, J, t, 2) == -T_E_INVAL, "no such handle");
+    t[1] = (u32)dir;
+    SJ_CHECK(sj_record(at, name, J, t, 2) == -T_E_INVAL, "a directory is no terminal");
+    t[1] = (u32)blind;
+    SJ_CHECK(sj_record(at, name, J, t, 2) == -T_E_INVAL, "nor a handle that may not read it");
+    t[1] = (u32)fd;
+    tty->qid.path = 999;
+    SJ_CHECK(sj_record(at, name, J, t, 2) == -T_E_NOENT, "nor another file of that server");
+    tty->qid.path = SJ_SLAVE;
+    t[0] = sj_two(SJ_NOBODY, FG);
+    SJ_CHECK(sj_record(at, name, J, t, 2) == -T_E_ACCES, "a group that never was");
+    SJ_CHECK(sj_childless(), "no refusal left a child");
+    SJ_CHECK(pts_tty_get_fg(self, cn, SJ_MASTER) == sid, "or moved the terminal");
+
+    // Alone; then after every tail that can go with it, each read at its place.
+    t[0] = sj_two(0, FG);
+    int a = (int)sj_record(at, name, J, t, 2);
+    SJ_CHECK(sj_in(a, (u32)a, sid) && pts_tty_get_fg(self, cn, SJ_MASTER) == a, "a new group, and the terminal");
+    t[0] = sj_two(SJ_NOBODY, SPAWN_JOB_MINT_IF_GONE); t[1] = 0;
+    int b = (int)sj_record(at, name, J, t, 2);
+    SJ_CHECK(sj_in(b, (u32)b, sid) && pts_tty_get_fg(self, cn, SJ_MASTER) == a, "its own group, without it");
+    const u32 mid = SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT;
+    t[0] = name; t[1] = 4;                      // cwd "/bin"
+    t[2] = 7;                                   // seven threads
+    t[3] = name + 16; t[4] = 4;                 // "A=1" and its NUL
+    t[5] = (u32)ah; t[6] = inc;
+    t[7] = sj_two((u32)a, FG); t[8] = (u32)fd;
+    (void)pts_tty_set_fg(self, cn, SJ_SLAVE, sid);
+    int c = (int)sj_record(at, name, SPAWN_EXT_CWD | mid | J, t, 9);
+    struct Proc *cp = c > 0 ? proc_find_by_pid(c) : NULL;
+    SJ_CHECK(sj_in(c, (u32)a, sid) && pts_tty_get_fg(self, cn, SJ_MASTER) == a, "after a cwd and three others");
+    SJ_CHECK(cp && cp->account == acct && cp->thread_budget == 7, "which are read as before");
+    t[0] = 7;
+    t[1] = name + 16; t[2] = 4;
+    t[3] = (u32)ah; t[4] = inc;
+    t[5] = (u32)dir;                            // a root
+    t[6] = sj_two(0, FG); t[7] = (u32)fd;
+    int d = (int)sj_record(at, name, mid | SPAWN_EXT_ROOT | J, t, 8);
+    SJ_CHECK(sj_in(d, (u32)d, sid) && pts_tty_get_fg(self, cn, SJ_MASTER) == d, "and after a root");
+    bool ends = sj_end(a) && sj_end(b) && sj_end(c) && sj_end(d);
+    SJ_CHECK(ends && sj_childless(), "every child ran and ended");
+    SJ_CHECK(__atomic_load_n(&tty->ref, __ATOMIC_ACQUIRE) == refs, "nothing holds the terminal's file any more");
+
+    (void)handle_close(self, fd);
+    (void)handle_close(self, blind);
+    spoor_clunk(tty);
+    if (ready) {
+        (void)p9_client_close(cl);
+        p9_client_destroy(cl);
+    }
+    p9_srvconn_transport_destroy(&tr);
+    (void)pts_free(self, (u64)mine);
+    sj_drop_conn(cn);
+    exits("ok");
+}
+void test_spawn_job_the_tail(void) { sj_run(sj_tail); }

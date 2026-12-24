@@ -2023,6 +2023,14 @@ int rfork_with_caps(unsigned flags, void (*entry)(void *), void *arg,
                     caps_t caps_mask);
 
 struct handle_endowment;
+struct SrvConn;
+// The job a spawn names for its child (SPAWN_EXT_JOB).
+struct proc_birth_job {
+    u32  pgid;                              // 0: a new group the child leads
+    bool mint_if_gone;                      // ... and so when `pgid` has no live member
+    const struct SrvConn *tty;              // NULL: no terminal; else its transport and qid,
+    u64  tty_qid;                           // compared, never followed (pts.h)
+};
 // What a spawn gives its child before anybody can reach it, so that no moment exists in
 // which the child is visible without it. All zeros: what rfork_with_caps gives.
 struct proc_birth {
@@ -2032,11 +2040,13 @@ struct proc_birth {
     bool          root_set;                 // it does not keep the parent's root and mounts:
     struct Spoor *root;                     // it has this one (the caller's reference), or,
                                             // when NULL, none, and is confined (proc_confine)
+    const struct proc_birth_job *job;       // NULL: the parent's group
 };
 
 // A spawn's fork: rfork_with_caps(flags, ...), with the child born as `birth` says. `flags`
 // is RFPROC, or RFPROC|RFCENVG. Same return contract as rfork_with_caps, and
-// handle_table_endow's errno when it refuses the files. May sleep.
+// handle_table_endow's errno when it refuses the files, and -T_E_ACCES for a job's group
+// with no live member in the parent's session. May sleep.
 int rfork_spawn_under(unsigned flags, void (*entry)(void *), void *arg,
                       caps_t caps_mask, const struct proc_birth *birth);
 
@@ -2736,7 +2746,8 @@ int wait_pid_for(int want_pid, int flags, int *status_out);
 // PTY-1a (PTY-DESIGN.md section 4): POSIX sessions + process groups. The
 // SYS_SETSID/SETPGID/GETPGID/GETSID cores -- find + validate + mutate under
 // one g_proc_table_lock hold. proc_setsid returns the new sid (> 0) or
-// -T_E_ACCES (caller already a group leader); proc_setpgid returns 0 /
+// -T_E_ACCES (the caller leads its group, or another process is in the group
+// that has the caller's number); proc_setpgid returns 0 /
 // -T_E_SRCH / -T_E_ACCES / -T_E_INVAL per the POSIX contours (EPERM cases
 // map to -T_E_ACCES -- the errno.h -1-alias rule); the reads return the id
 // or -T_E_SRCH (pid 0 = the caller; ZOMBIEs answer reads -- waitpid(-pgid)
@@ -3367,6 +3378,7 @@ u64 proc_exec_peer_waits_for_test(void);
 u64 proc_exec_walk_a_seq_for_test(void);
 void proc_exit_close_test_set_window_hook(void (*fn)(void));
 void proc_exit_tail_test_set_hook(void (*fn)(void));
+void proc_rfork_test_set_link_hook(void (*fn)(struct Proc *));
 u64 proc_id_counter_swap_for_test(u64 v);
 bool proc_table_held_for_test(void);
 struct Proc *proc_test_console_owner(void);

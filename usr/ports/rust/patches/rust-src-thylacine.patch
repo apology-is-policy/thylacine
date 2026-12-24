@@ -379,7 +379,7 @@ diff --color -ruN a/library/std/src/sys/fd/unix.rs b/library/std/src/sys/fd/unix
      ))]
      fn posix_spawn(
          &mut self,
-@@ -468,7 +491,11 @@
+@@ -468,7 +491,9 @@
  
          if self.get_gid().is_some()
              || self.get_uid().is_some()
@@ -387,12 +387,10 @@ diff --color -ruN a/library/std/src/sys/fd/unix.rs b/library/std/src/sys/fd/unix
 +            || (self.env_saw_path()
 +                && !self.program_is_path()
 +                && !cfg!(target_os = "thylacine"))
-+            // libc ignores the process group attribute and does not say so.
-+            || (cfg!(target_os = "thylacine") && self.get_pgroup().is_some())
              || !self.get_closures().is_empty()
              || self.get_groups().is_some()
              || self.get_chroot().is_some()
-@@ -601,6 +628,56 @@
+@@ -601,6 +626,56 @@
              }
          }
  
@@ -449,7 +447,7 @@ diff --color -ruN a/library/std/src/sys/fd/unix.rs b/library/std/src/sys/fd/unix
          type PosixSpawnAddChdirFn = unsafe extern "C" fn(
              *mut libc::posix_spawn_file_actions_t,
              *const libc::c_char,
-@@ -612,7 +689,11 @@
+@@ -612,7 +687,11 @@
          /// Some platforms can set a new working directory for a spawned process in the
          /// `posix_spawn` path. This function looks up the function pointer for adding
          /// such an action to a `posix_spawn_file_actions_t` struct.
@@ -462,7 +460,7 @@ diff --color -ruN a/library/std/src/sys/fd/unix.rs b/library/std/src/sys/fd/unix
          fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
              use crate::sys::weak::weak;
  
-@@ -648,7 +729,11 @@
+@@ -648,7 +727,11 @@
          /// of the symbol at compile time or know about it upfront.
          ///
          /// Cygwin doesn't support weak symbol, so just link it.
@@ -475,7 +473,7 @@ diff --color -ruN a/library/std/src/sys/fd/unix.rs b/library/std/src/sys/fd/unix
          fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
              // Our minimum required musl supports this function, so we can just use it.
              Some(libc::posix_spawn_file_actions_addchdir_np)
-@@ -779,8 +864,14 @@
+@@ -779,8 +862,14 @@
              let _env_lock = sys::env::env_read_lock();
              let envp = envp.map(|c| c.as_ptr()).unwrap_or_else(|| *sys::env::environ() as *const _);
  

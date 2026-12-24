@@ -52,7 +52,7 @@ static int sr_spawn(const char *cwd, u32 cwd_len, bool root_set, struct Spoor *r
     return sys_spawn_full_argv_env_for_proc(current_thread()->proc,
             "/bin/hello", 10, NULL, 0u, 0u, NULL, 0u, CAP_NONE, 0u,
             false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, SPAWN_DEBUG_HELD,
-            cwd, cwd_len, 0u, false, NULL, 0u, NULL, root_set, root);
+            cwd, cwd_len, 0u, false, NULL, 0u, NULL, root_set, root, NULL);
 }
 
 // Lets a held child run and reaps it. Its exit status, or -1; one that does not end
@@ -691,7 +691,7 @@ static void sr_tails(void *arg) {
     t[1] = 4;
     t[2] = sr_root_tail((u32)dir, 0);
     r[8] = sr_record(at, name, SPAWN_EXT_CWD | SPAWN_EXT_ROOT, t, 3, 0);
-    r[9] = sr_record(at, name, 1u << 5, t, 3, 0);
+    r[9] = sr_record(at, name, SPAWN_EXT_FLAGS_ALL + 1u, t, 3, 0);
     int st;
     g_sr_childless = wait_pid_for(-1, WAIT_WNOHANG, &st) < 0;
 

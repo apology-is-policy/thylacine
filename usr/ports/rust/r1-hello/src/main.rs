@@ -10,6 +10,10 @@ use std::process::{Command, Stdio};
 const SELF: &str = "/bin/r1hello";
 const NAME: &str = "r1hello";
 
+unsafe extern "C" {
+    fn getpgrp() -> i32;
+}
+
 /// `r1hello child <what>`: the other side of the Command legs.
 fn child(what: &str) -> i32 {
     match what {
@@ -29,6 +33,10 @@ fn child(what: &str) -> i32 {
             }
             print!("{}", text.to_uppercase());
             eprint!("{} bytes", text.len());
+            0
+        }
+        "group" => {
+            print!("{} {}", std::process::id(), unsafe { getpgrp() });
             0
         }
         "wait" => loop {
@@ -87,21 +95,39 @@ fn command() -> Result<u32, String> {
     same("stdout", o.stdout.as_slice(), b"OVER THREE PIPES".as_slice())?;
     same("stderr", o.stderr.as_slice(), b"16 bytes".as_slice())?;
 
+    // A child's own pid and its group: the parent's, its own, another child's.
+    let group = |c: &mut Command| -> Result<(i32, i32), String> {
+        let s = said("group", c)?;
+        let (pid, pgrp) = s.split_once(' ').ok_or(format!("group: {s:?}"))?;
+        Ok((pid.parse().map_err(|_| s.clone())?, pgrp.parse().map_err(|_| s.clone())?))
+    };
+    let mine = unsafe { getpgrp() };
+    same("inherited group", group(&mut run(SELF, "group"))?.1, mine)?;
+    let (pid, own) = group(run(SELF, "group").process_group(0))?;
+    same("process_group(0)", own, pid)?;
+    let mut lead = run(SELF, "wait").process_group(0).spawn().map_err(|e| format!("spawn lead: {e}"))?;
+    let of_lead = lead.id() as i32;
+    let joined = group(run(SELF, "group").process_group(of_lead));
+    lead.kill().map_err(|e| format!("kill lead: {e}"))?;
+    lead.wait().map_err(|e| format!("wait lead: {e}"))?;
+    same("joined group", joined?.1, of_lead)?;
+    let gone = run(SELF, "group").process_group(of_lead).output();
+    same("group with nobody in it", gone.err().map(|e| e.kind()), Some(ErrorKind::PermissionDenied))?;
+
     let mut p = run(SELF, "wait").spawn().map_err(|e| format!("spawn wait: {e}"))?;
     same("try_wait", p.try_wait().map_err(|e| format!("try_wait: {e}"))?.is_none(), true)?;
     p.kill().map_err(|e| format!("kill: {e}"))?;
     let st = p.wait().map_err(|e| format!("wait: {e}"))?;
     same("killed", (st.code(), st.signal()), (None, Some(9)))?;
 
-    // What needs a fork, or a process group at birth, is refused; it is never left out.
+    // What needs a fork is refused; it is never left out.
     let refused = |what: &str, r: std::io::Result<std::process::ExitStatus>| {
         same(what, r.err().map(|e| e.kind()), Some(ErrorKind::Unsupported))
     };
-    refused("process_group", run(SELF, "code").process_group(0).status())?;
     refused("uid", run(SELF, "code").uid(1).status())?;
     refused("pre_exec", unsafe { run(SELF, "code").pre_exec(|| Ok(())) }.status())?;
     same("exec", run(SELF, "code").exec().kind(), ErrorKind::Unsupported)?;
-    Ok(16)
+    Ok(19)
 }
 
 /// This program's own file, whole.

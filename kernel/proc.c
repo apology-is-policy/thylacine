@@ -1055,10 +1055,19 @@ static int pgrp_exists_cb(struct Proc *q, void *arg) {
             && q->pgid == c->pgid && q->sid == c->sid) ? 1 : 0;
 }
 
+// Lock-held: is another process in the group numbered `pgid`? In any session, and a corpse
+// counts: its parent still finds it by that number.
+struct pgrp_others_ctx { u32 pgid; const struct Proc *self; };
+static int pgrp_others_cb(struct Proc *q, void *arg) {
+    const struct pgrp_others_ctx *c = arg;
+    return (q != c->self && q->pgid == c->pgid) ? 1 : 0;
+}
+
 // proc_setsid -- SYS_SETSID core. The caller becomes the leader of a new
 // session + a new group (sid = pgid = pid) with NO controlling terminal.
 // POSIX: fails if the caller is ALREADY a process-group leader -- else the
-// leader's own group would be left spanning two sessions. The controlling-
+// leader's own group would be left spanning two sessions -- or if anybody else
+// is still in the group that has the caller's number. The controlling-
 // terminal drop is structural at PTY-1a: the pts registry that can hold a
 // session<->pts binding lands at PTY-1c, and its acquisition path checks
 // "caller is a session leader with no existing ctty" against the registry,
@@ -1068,9 +1077,12 @@ static int pgrp_exists_cb(struct Proc *q, void *arg) {
 int proc_setsid(struct Proc *p) {
     if (!p) return -1;
     irq_state_t s = proc_table_lock_acquire();
-    if (p->pgid == (u32)p->pid) {
+    // POSIX EPERM: it leads its group, or it led one and left it with others in it. The new
+    // session's group would have their number, and a signal to a group goes by the number.
+    struct pgrp_others_ctx ctx = { .pgid = (u32)p->pid, .self = p };
+    if (p->pgid == (u32)p->pid || proc_for_each_walk(kproc(), pgrp_others_cb, &ctx)) {
         proc_table_lock_release(s);
-        return -T_E_ACCES;              // POSIX EPERM: already a group leader
+        return -T_E_ACCES;
     }
     struct pts_wakes wakes = { .n = 0 };
     pts_interaction_invalidate_locked(p, false, &wakes);
@@ -1675,6 +1687,27 @@ struct proc_fork_carve proc_fork_carve(const struct Proc *parent, caps_t caps_at
     return k;
 }
 
+// A test runs a function just before a child is linked, in the forks made by the thread
+// that set it, so that something happens to the parent while the child is being made
+// (NULL clears). Compiled out of production.
+#ifdef KERNEL_TESTS
+static void (*g_rfork_link_test_hook)(struct Proc *);
+static struct Thread *g_rfork_link_test_owner;
+
+void proc_rfork_test_set_link_hook(void (*fn)(struct Proc *)) {
+    __atomic_store_n(&g_rfork_link_test_owner, fn ? current_thread() : NULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_rfork_link_test_hook, fn, __ATOMIC_RELEASE);
+}
+
+static inline void rfork_link_test_hook(struct Proc *parent) {
+    void (*fn)(struct Proc *) = __atomic_load_n(&g_rfork_link_test_hook, __ATOMIC_ACQUIRE);
+    if (fn && __atomic_load_n(&g_rfork_link_test_owner, __ATOMIC_RELAXED) == current_thread())
+        fn(parent);
+}
+#else
+static inline void rfork_link_test_hook(struct Proc *parent) { (void)parent; }
+#endif
+
 static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
                           caps_t caps_mask, const struct fork_context *fc,
                           const struct proc_birth *birth, bool init) {
@@ -1922,12 +1955,6 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
                           ? PROC_SUPP_GIDS_MAX : parent->supp_gid_count;
     for (u8 i = 0; i < child->supp_gid_count; i++)
         child->supp_gids[i] = parent->supp_gids[i];
-
-    // PTY-1a (PTY-DESIGN.md section 4): a child JOINS its parent's session
-    // + process group -- POSIX fork semantics. Overwrites proc_alloc's
-    // own-session default; only proc_setsid / proc_setpgid move it later.
-    child->sid  = parent->sid;
-    child->pgid = parent->pgid;
 
     // A-4a: inherit the legate scope tag across rfork (IDENTITY-DESIGN
     // §9.8, I-25). A child of a legate-scoped Proc JOINS the scope: it
@@ -2211,6 +2238,7 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // dies at this syscall's own return tail. Without the re-check the
     // v1.0 straggler was merely an unelevated Proc with a stale tag; with
     // caps propagating it is the escape TLC finds in four steps.
+    rfork_link_test_hook(parent);
     irq_state_t s = proc_table_lock_acquire();
     // A committed death refuses too (ARCH 8.8.2). It is set by a lock-free swap,
     // so one landing just after this read leaves a child, as a fork just before a
@@ -2221,6 +2249,28 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
         rfork_rollback_unpublished(child, ct);
         return -1;
     }
+    // PTY-1a (PTY-DESIGN.md section 4): a child JOINS its parent's session + process
+    // group -- POSIX fork semantics -- or is born in the group its spawner named. In this
+    // hold, because setsid writes both words under this lock: a copy taken outside it could
+    // pair the old session with the new group. And the group named is judged in the hold
+    // that links the child, so it cannot lose its last member in between.
+    u32 pgid = parent->pgid;
+    if (birth->job) {
+        pgid = birth->job->pgid;
+        struct pgrp_scan_ctx ctx = { .pgid = pgid, .sid = parent->sid };
+        if (pgid != 0 && !proc_for_each_walk(kproc(), pgrp_exists_cb, &ctx)) {
+            if (!birth->job->mint_if_gone) {
+                proc_table_lock_release(s);
+                rfork_rollback_unpublished(child, ct);
+                return -(int)T_E_ACCES;     // proc_setpgid's answer
+            }
+            pgid = 0;
+        }
+        if (pgid == 0) pgid = (u32)child->pid;
+    }
+    child->sid  = parent->sid;
+    child->pgid = pgid;
+
     // The debug taint reaches the child, in the SAME lock hold as the
     // publication, so no gate or sweep can see a child that is linked but not
     // yet restricted.
@@ -2272,7 +2322,12 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
                          __ATOMIC_RELEASE);
 
     proc_link_child(parent, child);
+    // The terminal last: its foreground group has a member now, and the child has not run.
+    struct pts_wakes wakes = { .n = 0 };
+    if (birth->job && birth->job->tty)
+        pts_tty_seat_fg_locked(birth->job->tty, birth->job->tty_qid, child->sid, pgid, &wakes);
     proc_table_lock_release(s);
+    pts_interaction_wake(&wakes);
     share_family_put(spare_family);
 
     // Capture the pid BEFORE the child can run, and do not dereference `child`

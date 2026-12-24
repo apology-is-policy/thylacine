@@ -148,7 +148,7 @@ use libthyla_rs::process::{pipe, Stdio};
 use libthyla_rs::notes::{send, Note, NoteClass, NoteTarget};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::{
-    t_putstr, t_setpgid, t_tty_cont, t_tty_set_fg, t_wait_if_stopped, t_wait_pid_for,
+    t_putstr, t_tty_cont, t_tty_set_fg, t_wait_if_stopped, t_wait_pid_for,
     T_WAIT_PACKED, T_WAIT_UNTRACED, T_WAIT_WNOHANG,
 };
 
@@ -772,6 +772,9 @@ fn exec_external_redirected(
         }
     }
     spawn_cmd.stderr(out_stdio(env.stdio_inherit));
+    if jc {
+        spawn_cmd.job(0, Some(0));
+    }
 
     match spawn_cmd.spawn() {
         Ok(mut child) => {
@@ -787,13 +790,8 @@ fn exec_external_redirected(
                 drop(wr);
             }
             let pid = child.pid();
-            // PTY-4b: own group + the terminal + the stop-aware wait. A
-            // failed mint (pgid 0: the child zombied first -- PTY-4e F3)
-            // degrades to the non-jc wait rather than seating a memberless
-            // group as the terminal foreground.
-            let jc_pgid = if jc { jc_place_in_group(pid, 0) } else { 0 };
-            let statuses = if jc_pgid != 0 {
-                run_foreground_jc(env, &[pid], jc_pgid, render_argv_cmd(argv), false, None)
+            let statuses = if let Some(group) = child.group() {
+                run_foreground_jc(env, &[pid], group.into(), render_argv_cmd(argv), false, None)
             } else {
                 // Interruptible foreground wait (U-7c-b): reap by pid while
                 // forwarding a Ctrl-C `interrupt` to the running child (see
@@ -908,12 +906,13 @@ enum PipelineSpawn {
         pids: Vec<i32>,
         argvs: Vec<Vec<String>>,
         spawn_err: Option<&'static str>,
-        /// PTY-4b: the job's process group (0 when job control is inactive
-        /// or no element could be group-placed). Under jc every element is
-        /// `setpgid`-placed into the first element's group right after its
-        /// spawn -- foreground AND background (a background job must leave
-        /// the shell's group, else a prompt `^C`, which the kernel fans to
-        /// the FOREGROUND group, would hit it).
+        /// PTY-4b: the job's process group (0 when job control is inactive or
+        /// nothing was spawned). Under jc every element is born in the first
+        /// element's group -- foreground AND background (a background job must
+        /// not be in the shell's group, else a prompt `^C`, which the kernel
+        /// fans to the FOREGROUND group, would hit it). An element born after
+        /// everyone in that group has exited starts another, which then is the
+        /// job's: the ones before it are only waited for.
         pgid: u64,
     },
     /// A pre-spawn failure (redirect-target open / `pipe()` alloc) already
@@ -1027,7 +1026,7 @@ fn spawn_pipeline_elements(
     // via the Vecs at fn return.
     let mut pids: Vec<i32> = Vec::with_capacity(n);
     let mut spawn_err: Option<&'static str> = None;
-    // PTY-4b: the job's process group under jc (0 until element 0 mints it).
+    // PTY-4b: the job's process group under jc (0 until element 0 leads it).
     let mut pgid: u64 = 0;
     // Heredoc write ends + bodies, fed after every child is spawned (so
     // each is draining its fd 0), then dropped to deliver EOF.
@@ -1088,6 +1087,9 @@ fn spawn_pipeline_elements(
         if let Some(h) = redirs[i].heredoc.take() {
             heredoc_writes.push(h);
         }
+        if env.job_control.is_some() {
+            spawn_cmd.job(pgid as u32, if foreground { Some(0) } else { None });
+        }
 
         match spawn_cmd.spawn() {
             Ok(mut child) => {
@@ -1097,15 +1099,8 @@ fn spawn_pipeline_elements(
                 drop(child.stdin.take());
                 drop(child.stdout.take());
                 drop(child.stderr.take());
-                let pid = child.pid();
-                // PTY-4b: place the element into the job's process group
-                // right after its spawn (parent-sets-live-child; spawn has
-                // no pre-exec window, so this immediate placement is the
-                // POSIX race-close analog). Element 0 mints the group.
-                if env.job_control.is_some() {
-                    pgid = jc_place_in_group(pid, pgid);
-                }
-                pids.push(pid);
+                pgid = child.group().map_or(0, u64::from);
+                pids.push(child.pid());
             }
             Err(e) => {
                 say_not_started(env, &argv[0], &e);
@@ -1489,6 +1484,9 @@ fn exec_external(
     spawn_cmd.stdin(if jc { Stdio::Inherit } else { Stdio::Piped });
     spawn_cmd.stdout(out_stdio(env.stdio_inherit));
     spawn_cmd.stderr(out_stdio(env.stdio_inherit));
+    if jc {
+        spawn_cmd.job(0, Some(0));
+    }
 
     match spawn_cmd.spawn() {
         Ok(mut child) => {
@@ -1505,12 +1503,10 @@ fn exec_external(
             drop(child.stdout.take());
             drop(child.stderr.take());
             let pid = child.pid();
-            // PTY-4b: own group + the terminal + the stop-aware wait; the
-            // kernel routes `^C`/`^Z` to the job directly. A failed mint
-            // (pgid 0 -- PTY-4e F3) degrades to the non-jc wait.
-            let jc_pgid = if jc { jc_place_in_group(pid, 0) } else { 0 };
-            let statuses = if jc_pgid != 0 {
-                run_foreground_jc(env, &[pid], jc_pgid, render_argv_cmd(argv), false, None)
+            // PTY-4b: under job control the kernel routes `^C`/`^Z` to the
+            // job directly, so the wait is the stop-aware one.
+            let statuses = if let Some(group) = child.group() {
+                run_foreground_jc(env, &[pid], group.into(), render_argv_cmd(argv), false, None)
             } else {
                 // Interruptible foreground wait (U-7c-b): reap by pid while
                 // forwarding a Ctrl-C `interrupt` to the running child.
@@ -2648,44 +2644,15 @@ fn poll_loop_interrupt(env: &mut Env) -> bool {
 // On the console the kernel routes signals to the CONSOLE OWNER (ut), which
 // forwards them (`wait_pids_interruptible`). On a pts the routing inverts:
 // the kernel fans a tty signal to the terminal's FOREGROUND PROCESS GROUP,
-// so the shell's job is to place each job in its own group, hand the
-// foreground group the terminal around the wait, and read stop-reports
+// so each job is born in its own group, a foreground one with the terminal
+// (`Command::job`: no key typed after the spawn can miss it), and the shell
+// takes the terminal back after the wait and reads stop-reports
 // (`WAIT_UNTRACED`) -- no note forwarding. Every helper here is inert while
 // `env.job_control` is `None` (the console path stays byte-identical).
 
 /// The `$status` of a job the terminal stopped (128 + SIGTSTP -- the bash
 /// value; SIGTSTP == 20 everywhere, matching the kernel's packed encoding).
 const STATUS_STOPPED: i32 = 148;
-
-/// Place freshly spawned `pid` into the job's process group. `job_pgid` 0
-/// mints a group from this pid (element 0); non-zero joins it. Returns the
-/// (possibly minted) group. Best-effort with an honest failure window
-/// (PTY-4e F3): a MINT failure (the child zombied in the spawn-return ->
-/// setpgid window) returns 0 -- the callers' `pgid != 0` gates then degrade
-/// that job to the non-jc interruptible wait (a zombie receives no signals,
-/// so nothing is lost THERE). A JOIN failure (the group never formed --
-/// its minter zombied first, so the kernel's ALIVE-member existence check
-/// refuses) RE-MINTS on this element, so a live pipeline sibling still gets
-/// a real group instead of running signal-dead in the shell's own group for
-/// its lifetime. The residual (re-mint also fails: this element zombied
-/// too) is again the harmless-zombie case. The structural close -- a
-/// birth-pgid spawn parameter, eliminating the window -- is a kernel-ABI
-/// v1.x seam.
-fn jc_place_in_group(pid: i32, job_pgid: u64) -> u64 {
-    let want = if job_pgid == 0 { pid as u64 } else { job_pgid };
-    // SAFETY: t_setpgid is the SYS_SETPGID SVC wrapper (scalar args).
-    if unsafe { t_setpgid(pid as i64, want as i64) } == 0 {
-        return want;
-    }
-    if job_pgid != 0 {
-        // SAFETY: as above.
-        if unsafe { t_setpgid(pid as i64, pid as i64) } == 0 {
-            return pid as u64;
-        }
-        return job_pgid; // both dead-shaped: keep the group id for the wait
-    }
-    0
-}
 
 /// Render a single command's argv for the job table (space-joined).
 fn render_argv_cmd(argv: &[String]) -> String {
@@ -2717,8 +2684,9 @@ enum FgOutcome {
 /// the packed-status encoding, so a member that died of a note reads 128 plus
 /// its signal), so a stop anywhere in the job surfaces as a
 /// report without reaping (1e report-is-not-reap). A group wait that stops
-/// matching (a member whose `setpgid` raced its exit stayed in the shell's
-/// group) falls back to a blocking by-pid sweep of the stragglers, which is
+/// matching (elements of a pipeline that had all exited before the next one was
+/// born keep their own group) falls back to a blocking by-pid sweep of the
+/// stragglers, which is
 /// equally stop-aware -- the loop can never spin or hang on a vanished
 /// member.
 fn wait_fg_job_jc(pids: &[i32], job_pgid: u64) -> FgOutcome {
@@ -2746,7 +2714,7 @@ fn wait_fg_job_jc(pids: &[i32], job_pgid: u64) -> FgOutcome {
             // into it at v1.0); ignore defensively.
         } else {
             // No live-or-zombie child matches the group: the stragglers
-            // never joined it. Sweep them by pid, blocking + stop-aware.
+            // are not in it. Sweep them by pid, blocking + stop-aware.
             for i in 0..n {
                 if finished[i] {
                     continue;
@@ -2777,10 +2745,10 @@ fn mode_after_child(env: &Env) -> &'static [u8] {
     }
 }
 
-/// The jc foreground run around an already-spawned job: terminal to the job
-/// (-> optional `SYS_TTY_CONT` resume) -> the stop-aware wait -> terminal back
-/// -> what follows a child. Returns per-element statuses (a
-/// stopped element reports `STATUS_STOPPED`).
+/// The jc foreground run around an already-spawned job, which has the terminal
+/// from birth: the stop-aware wait -> terminal back -> what follows a child. A
+/// `resume`d one is given the terminal first, then `SYS_TTY_CONT`. Returns
+/// per-element statuses (a stopped element reports `STATUS_STOPPED`).
 ///
 /// Table maintenance is folded in, keyed by `existing`:
 ///   - `None` (a job born in the foreground): a STOP registers it in the
@@ -2816,11 +2784,12 @@ pub(crate) fn run_foreground_jc(
     }
     // Terminal to the job BEFORE the resume: a continued job must already be
     // the foreground group when it runs (else its first terminal read races
-    // the handoff).
-    // SAFETY: t_tty_set_fg / t_tty_cont are SVC wrappers on fd 0 (the pts
-    // slave the session dance validated).
-    let _ = unsafe { t_tty_set_fg(0, job_pgid) };
+    // the handoff). A new job is not given it again: by now it may have passed
+    // the terminal on, as a nested shell does to its own job.
     if resume {
+        // SAFETY: t_tty_set_fg / t_tty_cont are SVC wrappers on fd 0 (the pts
+        // slave the session dance validated).
+        let _ = unsafe { t_tty_set_fg(0, job_pgid) };
         let _ = unsafe { t_tty_cont(0, job_pgid) };
     }
     let out = wait_fg_job_jc(pids, job_pgid);

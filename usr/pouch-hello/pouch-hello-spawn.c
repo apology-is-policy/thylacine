@@ -16,6 +16,9 @@
 //   argv[1]=="envcount" -> CHILD:  exit with its environment's entry count.
 //   argv[1]=="cwd"      -> CHILD:  exit 0 when getcwd is argv[2], and fd 0 reads
 //                                  argv[3] when there is one.
+//   argv[1]=="hold"     -> CHILD:  read fd 0 to its end, then exit 0.
+//   argv[1]=="leader"   -> CHILD:  exit 0 when it leads its group, may not start a
+//                                  session, and may not join a group nobody is in.
 // The child reading its own argv[1] also proves argv pass-through end to end.
 //
 // On success: "pouch-hello-spawn: ... ALL SPAWN TESTS PASS" + exit 0. Any
@@ -82,6 +85,32 @@ static int dir_child(int search, const char *prog, posix_spawn_file_actions_t *f
 	return WEXITSTATUS(st);
 }
 
+// Spawn `prog` in `mode` with the attribute flags and the group; its stdin is `in` when
+// that is not -1, and its directory `dir` when there is one. The pid, or -1 with *rc set.
+static pid_t group_child(const char *prog, const char *mode, short flags, pid_t group,
+                         int in, const char *dir, int *rc) {
+	char *av[] = { (char *)prog, (char *)mode, (char *)dir, NULL };
+	posix_spawn_file_actions_t fa;
+	posix_spawnattr_t at;
+	pid_t pid = -1;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawnattr_init(&at);
+	if (in >= 0) posix_spawn_file_actions_adddup2(&fa, in, 0);
+	if (dir) posix_spawn_file_actions_addchdir_np(&fa, dir);
+	posix_spawnattr_setpgroup(&at, group);
+	*rc = posix_spawnattr_setflags(&at, flags);
+	if (*rc == 0) *rc = posix_spawn(&pid, prog, &fa, &at, av, environ);
+	posix_spawnattr_destroy(&at);
+	posix_spawn_file_actions_destroy(&fa);
+	return *rc == 0 ? pid : -1;
+}
+
+// The exit byte of `want` (a pid, or -N for a member of group N), -2 for anything else.
+static int reap(pid_t want, pid_t pid) {
+	int st = 0;
+	return waitpid(want, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -2;
+}
+
 int main(int argc, char **argv) {
 	// --- CHILD paths (self-respawn) ---
 	if (argc >= 2) {
@@ -111,6 +140,17 @@ int main(int argc, char **argv) {
 			if (!getcwd(at, sizeof at) || strcmp(at, argv[2]) != 0) return 11;
 			if (argc < 4) return 0;
 			return read(0, in, sizeof in - 1) > 0 && !strcmp(in, argv[3]) ? 0 : 12;
+		}
+		if (!strcmp(argv[1], "hold")) {
+			char c;
+			while (read(0, &c, 1) > 0) {}
+			return 0;
+		}
+		if (!strcmp(argv[1], "leader")) {
+			if (getpgrp() != getpid()) return 21;
+			if (setsid() != -1 || errno != EPERM) return 22;
+			if (setpgid(0, 0x7fffffff) != -1 || errno != EPERM) return 23;
+			return 0;
 		}
 		return 99;
 	}
@@ -334,10 +374,51 @@ int main(int argc, char **argv) {
 	bad |= env_leg(left == -1 && errno == ECHILD, "cwd refusal made a child", (int)left, errno);
 	char back[256];
 	bad |= env_leg(getcwd(back, sizeof back) && !strcmp(back, here), "cwd the parent moved", 0, 0);
+
+	// === test 5: the SETPGROUP attribute (the SPAWN_EXT_JOB tail). getpgid right after the
+	//     spawn sees the group the child was born in: no program here changes its own. ===
+	const pid_t mine = getpgrp();
+	int hold[2];
+	if (pipe2(hold, O_CLOEXEC) != 0) return fail("group premise: pipe2", 0);
+	pid_t kid = group_child(own, "hold", 0, 0, hold[0], NULL, &erc);
+	bad |= env_leg(kid > 0 && getpgid(kid) == mine, "group none: the parent's own", (int)getpgid(kid), erc);
+	pid_t lead = group_child(own, "hold", POSIX_SPAWN_SETPGROUP, 0, hold[0], NULL, &erc);
+	bad |= env_leg(lead > 0 && getpgid(lead) == lead, "group new", (int)getpgid(lead), erc);
+	pid_t join = group_child(own, "hold", POSIX_SPAWN_SETPGROUP, lead, hold[0], NULL, &erc);
+	bad |= env_leg(join > 0 && getpgid(join) == lead, "group joined", (int)getpgid(join), erc);
+	(void)close(hold[0]);
+	(void)close(hold[1]);
+	bad |= env_leg(reap(0, kid) == 0, "group wait for the parent's own", (int)kid, errno);
+	errno = 0;
+	bad |= env_leg(waitpid(0, &stz, WNOHANG) == -1 && errno == ECHILD, "group wait(0) took another group's", 0, errno);
+	bad |= env_leg(reap(join, join) == 0, "group wait for the member", (int)join, errno);
+	bad |= env_leg(reap(-lead, lead) == 0, "group wait for the group", (int)lead, errno);
+
+	// Nobody is left in it, and no later group can have its number.
+	got = (int)group_child(own, "hold", POSIX_SPAWN_SETPGROUP, lead, -1, NULL, &erc);
+	bad |= env_leg(got == -1 && erc == EPERM, "group with nobody in it", got, erc);
+	const char *text = "/bin/version";
+	if (access(text, R_OK) != 0) return fail("group premise: a file that is no program", 0);
+	got = (int)group_child(text, "hold", POSIX_SPAWN_SETPGROUP, lead, -1, NULL, &erc);
+	bad |= env_leg(got == -1 && erc == EACCES, "group, but the program may not run", got, erc);
+	got = (int)group_child(own, "hold", POSIX_SPAWN_SETPGROUP, -5, -1, NULL, &erc);
+	bad |= env_leg(got == -1 && erc == EINVAL, "group below 0", got, erc);
+	got = (int)group_child(own, "hold", POSIX_SPAWN_SETSID, 0, -1, NULL, &erc);
+	bad |= env_leg(got == -1 && erc == ENOSYS, "group a new session", got, erc);
+	errno = 0;
+	left = waitpid(-1, &stz, WNOHANG);
+	bad |= env_leg(left == -1 && errno == ECHILD, "group refusal made a child", (int)left, errno);
+
+	// With a directory the tail is one further on; a bare name is found in it.
+	kid = group_child(self, "leader", POSIX_SPAWN_SETPGROUP, 0, -1, "/bin", &erc);
+	bad |= env_leg(kid > 0 && getpgid(kid) == kid, "group and directory", (int)getpgid(kid), erc);
+	got = reap(kid, kid);
+	bad |= env_leg(got == 0, "group a leader's own calls", got, 0);
 	if (bad) return 1;
 
 	printf("pouch-hello-spawn: pipe+spawn+wait ok; WEXITSTATUS ok=0 fail=3; "
-	       "env block/environ/empty ok, 4 refusals; cwd 5 places, 1 search, 7 refusals -- "
+	       "env block/environ/empty ok, 4 refusals; cwd 5 places, 1 search, 7 refusals; "
+	       "group new/joined/none, 4 refusals -- "
 	       "ALL SPAWN TESTS PASS\n");
 	return 0;
 }

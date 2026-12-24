@@ -1526,6 +1526,76 @@ cleanup:
 #undef TPTI_CHECK
 }
 
+// A child born with the terminal (SPAWN_EXT_JOB) is told to the terminal's watcher, and
+// after the table lock too. The spawner needs a session, so it is a Proc of its own.
+static struct tptb {
+    bool made, epoch_moved, under, masked;
+    u32  batches;
+    int  pid;
+    s64  front;
+} g_tptb;
+static void tptb_leave(void *arg) { (void)arg; exits("ok"); }
+static void tptb_spawner(void *arg) {
+    (void)arg;
+    static struct Rendez      rendez[TPTI_HOOKS];
+    static struct poll_waiter hook[TPTI_HOOKS];
+    struct Proc *self = current_thread()->proc, *host = proc_alloc(), *observer = proc_alloc();
+    if (!host || !observer || proc_setsid(self) <= 0) exits("fixture");
+    proc_test_link(host);
+    proc_test_link(observer);
+    host->principal_id = self->principal_id;
+    proc_seal(host, PROC_FLAG_NOTRACE | PROC_FLAG_NODUMP);
+    struct SrvConn *cn = pts_make_conn(host);
+    s64 id = cn ? pts_mint(host, cn, 950) : -1, werr = -1, bid = -1;
+    struct Spoor *watch = NULL;
+    struct pts_interaction_call c = { .pts_id = (u64)id, .observer_stripes = proc_stripes(observer) };
+    if (id > 0 && pts_bind_slave(host, cn, 951, (u64)id) == 0 && pts_tty_acquire(self, cn, 951) == 0)
+        bid = proc_pts_interaction(host, PTY_INTERACTION_BIND, &c);
+    c.binding_id = (u64)bid;
+    if (bid > 0 && proc_pts_interaction(observer, PTY_INTERACTION_STATE, &c) == 0)
+        watch = pts_interaction_watch(observer, (u64)bid, &werr);
+    g_tptb.made = watch && werr == 0;
+    for (u32 i = 0; i < TPTI_HOOKS; i++) {
+        rendez_init(&rendez[i]);
+        poll_waiter_init(&hook[i], &rendez[i]);
+        if (watch) (void)pti_test_poll(observer, watch, &hook[i]);
+    }
+    const u64 before = c.state.foreground_epoch;
+    const struct proc_birth_job job = { .tty = cn, .tty_qid = 951 };
+    const struct proc_birth birth = { .job = &job };
+    g_tpti_batches = 0; g_tpti_under_table = g_tpti_masked = false;
+    g_poll_wake_batch_hook = tpti_batch;
+    g_tptb.pid = g_tptb.made ? rfork_spawn_under(RFPROC, tptb_leave, NULL, CAP_NONE, &birth) : -1;
+    g_poll_wake_batch_hook = NULL;
+    g_tptb.batches = g_tpti_batches;
+    g_tptb.under   = g_tpti_under_table;
+    g_tptb.masked  = g_tpti_masked;
+    g_tptb.front   = pts_tty_get_fg(self, cn, 950);
+    g_tptb.epoch_moved = bid > 0 && proc_pts_interaction(observer, PTY_INTERACTION_STATE, &c) == 0 &&
+                         c.state.foreground_epoch != before;
+    int st;
+    if (g_tptb.pid > 0) (void)wait_pid_for(g_tptb.pid, 0, &st);
+    for (u32 i = 0; i < TPTI_HOOKS; i++) poll_waiter_list_unregister(&hook[i]);
+    if (bid > 0) (void)proc_pts_interaction(host, PTY_INTERACTION_UNBIND, &c);
+    if (watch) spoor_clunk(watch);
+    if (id > 0) (void)pts_free(host, (u64)id);
+    pts_drop_conn(cn);
+    pts_drop_linked(observer);
+    pts_drop_linked(host);
+    exits("ok");
+}
+void test_pts_interaction_wakes_for_a_birth(void) {
+    g_tptb = (struct tptb){ 0 };
+    int pid = rfork(RFPROC, tptb_spawner, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    TEST_ASSERT(pid > 0 && got == pid && st == 0 && g_tptb.made, "a spawner with a watched terminal");
+    TEST_ASSERT(g_tptb.pid > 0 && g_tptb.front == g_tptb.pid, "its child is born with the terminal");
+    TEST_ASSERT(g_tptb.epoch_moved, "the watcher can see that the front has changed");
+    TEST_ASSERT(g_tptb.batches >= 1u, "and is woken (the walk crossed a batch boundary)");
+    TEST_ASSERT(!g_tptb.under, "no batch of that walk ran under g_proc_table_lock");
+    TEST_ASSERT(!g_tptb.masked, "and it ran with IRQs on between batches");
+}
+
 // Vote 120 (DEBUG-FS-DESIGN 3.4): the BIND gate asks the host's IMAGE for the
 // taint, not its word. Each host maps one page and a second space is cloned
 // from it, as a fork's would be, with the publication's record written as

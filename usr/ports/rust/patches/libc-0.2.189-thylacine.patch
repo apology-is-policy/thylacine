@@ -449,7 +449,7 @@ diff --color -ruN --exclude=.cargo-checksum.json a-libc/src/unix/mod.rs libc-b/s
      }
 --- /dev/null
 +++ libc-b/src/unix/thylacine/mod.rs
-@@ -0,0 +1,874 @@
+@@ -0,0 +1,875 @@
 +//! Definitions for Thylacine (pouch: musl-1.2.5-derived, retargeted to the
 +//! Thylacine syscall ABI).
 +//!
@@ -1260,8 +1260,9 @@ diff --color -ruN --exclude=.cargo-checksum.json a-libc/src/unix/mod.rs libc-b/s
 +    }
 +}
 +
-+// --- pouch <spawn.h>. libc keeps the attributes and posix_spawn ignores them: a child has
-+// its parent's session and process group and default signal dispositions.
++// --- pouch <spawn.h>. A child is born in the group POSIX_SPAWN_SETPGROUP names, else in its
++// parent's, and always in its parent's session. It starts with default signal dispositions and
++// no signal blocked, so the other three flags change nothing.
 +pub const POSIX_SPAWN_RESETIDS: c_short = 1;
 +pub const POSIX_SPAWN_SETPGROUP: c_short = 2;
 +pub const POSIX_SPAWN_SETSIGDEF: c_short = 4;

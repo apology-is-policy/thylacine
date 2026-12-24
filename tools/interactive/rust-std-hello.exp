@@ -35,7 +35,7 @@ lc_expect "R1-HELLO: std alive on thylacine" "std entry -- main reached, stdout 
 lc_expect "R1-HASHMAP: ok" "HashMap -- alloc + hashing"
 lc_expect "R1-THREADS: ok" "threads -- spawn/join over the pthread/torpor path"
 lc_expect "R1-PANIC-UNWIND: ok" "caught panic -- the unwinder + libunwind link"
-lc_expect "R1-COMMAND: ok 16 legs" "Command -- programs started over posix_spawn"
+lc_expect "R1-COMMAND: ok 19 legs" "Command -- programs started over posix_spawn"
 lc_expect "R1-FILE: ok" "a file read whole, as long as its metadata says"
 lc_expect "R1-TCP: ok" "TCP -- a loopback connection both ways, and a refused one"
 

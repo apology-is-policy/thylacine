@@ -1,0 +1,251 @@
+pouch boundary-line patch 0077 - posix_spawn serves the SETPGROUP attribute.
+
+Every attribute was ignored without a word, so a program that asked for a child in its
+own group got one in the caller's. The kernel's SYS_SPAWN_FULL_ARGV takes the child's
+group in a SPAWN_EXT_JOB tail (operator vote 101), set before anybody can see the child.
+ninja and Rust's Command::process_group ask for this.
+
+  src/internal/_pouch_process.h  POUCH_SPAWN_EXT_JOB, struct pouch_spawn_ext_job
+      (the kernel's sys_spawn_ext_job, every field pinned;
+      tools/check-spawn-args-mirrors.py holds it to the kernel). One record with room
+      for three tails replaces the two structs that each named a set of them.
+  src/internal/_pouch_fs.h       POUCH_OEXEC, the open mode that asks to execute.
+  src/process/posix_spawn.c      SETPGROUP is the tail. SETSID answers ENOSYS: no spawn
+      makes a session. The header comment says what each other attribute comes to.
+      A group nobody in the session is in is EPERM, as POSIX has it. The kernel answers
+      EACCES, which is also its answer for a program that may not be run, so the program
+      is opened for execution to tell the two apart.
+  src/unistd/setpgid.c, setsid.c the same EPERM, where the kernel's EACCES came through.
+
+Witnesses: pouch-hello-spawn's test 5; tools/test-pouch-spawn-order.py.
+
+--- a/src/internal/_pouch_fs.h
++++ b/src/internal/_pouch_fs.h
+@@ -42,6 +42,7 @@
+ #define POUCH_OREAD       0u
+ #define POUCH_OWRITE      1u
+ #define POUCH_ORDWR       2u
++#define POUCH_OEXEC       3u           /* refused unless the file may be executed */
+ #define POUCH_OPATH       0x80u        /* SYS_WALK_OPEN_OPATH: walk-only, born R|W */
+ #define POUCH_ONOFOLLOW   0x20u        /* SYS_WALK_OPEN_NOFOLLOW: a final link is not followed */
+ 
+--- a/src/internal/_pouch_process.h
++++ b/src/internal/_pouch_process.h
+@@ -135,20 +135,36 @@ _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_cwd, cwd_va)    ==  0,
+ _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_cwd, cwd_len)   ==  8, "cwd_len@8");
+ _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_cwd, cwd_flags) == 12, "cwd_flags@12");
+ 
+-struct pouch_spawn_env_rec {
+-	struct pouch_spawn_args args;
+-	struct pouch_spawn_ext_env env;
++/* The SPAWN_EXT_JOB tail (struct sys_spawn_ext_job): ext_flags bit 5 names the
++ * process group the child is born in. The other fields give that group a
++ * terminal; posix_spawn has no way to ask for it, so they stay 0. */
++#define POUCH_SPAWN_EXT_JOB (1u << 5)
++struct pouch_spawn_ext_job {
++	unsigned int pgid;                 /* 0 -- 0: the child leads a new group */
++	unsigned int job_flags;            /* 4 */
++	unsigned int tty_fd;               /* 8 */
++	unsigned int job_reserved;         /* 12 -- must be 0 */
+ };
+-_Static_assert(__builtin_offsetof(struct pouch_spawn_env_rec, env) == 104,
+-	"the env tail must sit directly after the 104-byte record");
+-struct pouch_spawn_cwd_env_rec {
++_Static_assert(sizeof(struct pouch_spawn_ext_job) == 16,
++	"struct pouch_spawn_ext_job must match the kernel sys_spawn_ext_job ABI");
++_Static_assert(__builtin_offsetof(struct pouch_spawn_ext_job, pgid)         ==  0, "pgid@0");
++_Static_assert(__builtin_offsetof(struct pouch_spawn_ext_job, job_flags)    ==  4, "job_flags@4");
++_Static_assert(__builtin_offsetof(struct pouch_spawn_ext_job, tty_fd)       ==  8, "tty_fd@8");
++_Static_assert(__builtin_offsetof(struct pouch_spawn_ext_job, job_reserved) == 12, "job_reserved@12");
++
++/* The record with room for every tail posix_spawn sends. The tails whose bits
++ * are set follow the 104 bytes in bit order, with no gap for one that is not. */
++#define POUCH_SPAWN_TAIL 16
++struct pouch_spawn_rec {
+ 	struct pouch_spawn_args args;
+-	struct pouch_spawn_ext_cwd cwd;
+-	struct pouch_spawn_ext_env env;
++	_Alignas(8) unsigned char tails[3 * POUCH_SPAWN_TAIL];
+ };
+-_Static_assert(__builtin_offsetof(struct pouch_spawn_cwd_env_rec, cwd) == 104 &&
+-	__builtin_offsetof(struct pouch_spawn_cwd_env_rec, env) == 120,
+-	"the tails must follow the 104-byte record in bit order");
++_Static_assert(__builtin_offsetof(struct pouch_spawn_rec, tails) == 104,
++	"the tails must sit directly after the 104-byte record");
++_Static_assert(sizeof(struct pouch_spawn_ext_cwd) == POUCH_SPAWN_TAIL &&
++	sizeof(struct pouch_spawn_ext_env) == POUCH_SPAWN_TAIL &&
++	sizeof(struct pouch_spawn_ext_job) == POUCH_SPAWN_TAIL,
++	"a tail of another size needs its own step");
+ 
+ /* Shared helpers (_pouch_process.c). */
+ hidden int __pouch_pipe(int fd[2]);
+--- a/src/process/posix_spawn.c
++++ b/src/process/posix_spawn.c
+@@ -12,10 +12,16 @@
+  *
+  * envp is the child's whole environment, sent as the SYS_SPAWN_FULL_ARGV
+  * SPAWN_EXT_ENV tail: the child's /env holds exactly its NAME=VALUE strings.
+- * attr (SETSID/SETPGROUP/RESETIDS/SETSIG*) has no post-spawn child
+- * hook and is ignored: a fresh Thylacine child inherits the parent's
+- * session/pgroup/identity and starts with default note dispositions, so the
+- * toolchain's (unset) attr is satisfied by construction.
++ *
++ * The attributes. SETPGROUP becomes the SPAWN_EXT_JOB tail: the child is in its
++ * group before anybody can see it, so neither side has to call setpgid.
++ * SETSID answers ENOSYS: no spawn makes a session, and a child left in the
++ * caller's would get the signals it asked to be out of reach of. SETSIGDEF and
++ * RESETIDS hold for every child as it is: it starts with default dispositions,
++ * and there is no set-id. SETSIGMASK does nothing: a spawned child starts with
++ * no signal blocked, whatever the caller blocks (ARCH 7.6). system() asks for
++ * the caller's mask, so an error here would fail it wherever one is blocked.
++ * The setters of the scheduling attributes answer ENOSYS themselves.
+  */
+ #define _GNU_SOURCE
+ #include <spawn.h>
+@@ -36,6 +42,7 @@
+ #undef calloc
+ #undef realloc
+ #include "_pouch_process.h"
++#include "_pouch_fs.h"
+ 
+ /* A refused env tail returns -T_E_*; check-spawn-args-mirrors.py holds those
+  * to the Linux values asserted here, so the value is this libc's errno. */
+@@ -137,17 +144,32 @@ hidden int __pouch_spawn_chdir(struct pouch_spawn_dir *dir, const char *path)
+ 	return 0;
+ }
+ 
++/* Whether the program may be run by the caller: the kernel's own answer, where
++ * access() reads the owner's bits alone. It does not see a mount that refuses
++ * execution. */
++static int pspawn_may_run(const struct pouch_spawn_dir *dir, const char *path)
++{
++	char at[POUCH_SPAWN_CWD_MAX + 1];
++	if (__pouch_spawn_at(dir, path, at)) return 0;
++	long fd = __syscall(SYS_thyla_open, POUCH_FROM_ROOT, at, strlen(at), POUCH_OEXEC);
++	if (fd < 0) return 0;
++	close((int)fd);
++	return 1;
++}
++
+ int posix_spawn(pid_t *restrict res, const char *restrict path,
+ 	const posix_spawn_file_actions_t *fa,
+ 	const posix_spawnattr_t *restrict attr,
+ 	char *const argv[restrict], char *const envp[restrict])
+ {
+-	(void)attr;    /* no post-spawn child hook; see the file header */
+-
+ 	if (!path || !path[0]) return EINVAL;
+ 	size_t name_len = strlen(path);
+ 	if (name_len > POUCH_SPAWN_NAME_MAX) return ENAMETOOLONG;
+ 
++	int attrs = attr ? attr->__flags : 0;
++	if (attrs & POSIX_SPAWN_SETSID) return ENOSYS;
++	int in_group = (attrs & POSIX_SPAWN_SETPGROUP) != 0;
++
+ 	int source_ec = pspawn_validate_sources(fa);
+ 	if (source_ec) return source_ec;
+ 
+@@ -304,15 +326,12 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
+ 	/* --- the spawn. cap_mask = ~0 -> inherit all caps (the kernel intersects
+ 	 * with the parent's, stripping elevation-only per I-2). All other fields
+ 	 * zero: perm_flags 0, identity/allowance inherit. The env tail is always
+-	 * announced, and follows the cwd tail when there is one. `path` goes as it
+-	 * is: the kernel joins a relative one to the child's cwd itself. --- */
+-	union {
+-		struct pouch_spawn_env_rec e;
+-		struct pouch_spawn_cwd_env_rec ce;
+-	} rec;
++	 * announced; a cwd tail goes before it and a job tail after it. `path` goes
++	 * as it is: the kernel joins a relative one to the child's cwd itself. --- */
++	struct pouch_spawn_rec rec;
+ 	memset(&rec, 0, sizeof rec);
+-	struct pouch_spawn_args *sa = &rec.e.args;
+-	struct pouch_spawn_ext_env *env = &rec.e.env;
++	struct pouch_spawn_args *sa = &rec.args;
++	unsigned char *tail = rec.tails;
+ 	sa->name_va       = (unsigned long long)(uintptr_t)path;
+ 	sa->argv_data_va  = (unsigned long long)(uintptr_t)argv_buf;
+ 	sa->fd_list_va    = fd_count ? (unsigned long long)(uintptr_t)fd_list : 0;
+@@ -323,13 +342,25 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
+ 	sa->cap_mask      = ~0ULL;
+ 	sa->ext_flags     = POUCH_SPAWN_EXT_ENV;
+ 	if (dir.path[0]) {
+-		sa->ext_flags      |= POUCH_SPAWN_EXT_CWD;
+-		rec.ce.cwd.cwd_va   = (unsigned long long)(uintptr_t)dir.path;
+-		rec.ce.cwd.cwd_len  = (unsigned int)strlen(dir.path);
+-		env = &rec.ce.env;
++		struct pouch_spawn_ext_cwd cwd = {
++			.cwd_va  = (unsigned long long)(uintptr_t)dir.path,
++			.cwd_len = (unsigned int)strlen(dir.path),
++		};
++		sa->ext_flags |= POUCH_SPAWN_EXT_CWD;
++		memcpy(tail, &cwd, sizeof cwd);
++		tail += POUCH_SPAWN_TAIL;
++	}
++	struct pouch_spawn_ext_env env = {
++		.env_va  = env_len ? (unsigned long long)(uintptr_t)env_buf : 0,
++		.env_len = (unsigned int)env_len,
++	};
++	memcpy(tail, &env, sizeof env);
++	tail += POUCH_SPAWN_TAIL;
++	if (in_group) {
++		struct pouch_spawn_ext_job job = { .pgid = (unsigned int)attr->__pgrp };
++		sa->ext_flags |= POUCH_SPAWN_EXT_JOB;
++		memcpy(tail, &job, sizeof job);
+ 	}
+-	env->env_va       = env_len ? (unsigned long long)(uintptr_t)env_buf : 0;
+-	env->env_len      = (unsigned int)env_len;
+ 
+ 	long r = __syscall1(SYS_thyla_spawn_full_argv, (long)(uintptr_t)&rec);
+ 	if (r < 0) {
+@@ -337,6 +368,12 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
+ 		 * A flat -1 is a refusal the kernel has no code for: a listed fd that
+ 		 * is not KOBJ_SPOOR, an unknown flag. It says nothing about the file. */
+ 		ec = (r < -1) ? (int)-r : EIO;
++		/* The kernel answers EACCES both for a program the child may not run
++		 * and for a group nobody in this session is in, which POSIX calls EPERM
++		 * (setpgid here says so too). The program is judged first, so if it may
++		 * be run, it was the group. */
++		if (ec == EACCES && in_group && attr->__pgrp && pspawn_may_run(&dir, path))
++			ec = EPERM;
+ 	} else {
+ 		if (res) *res = (pid_t)r;
+ 		ec = 0;
+--- a/src/unistd/setpgid.c
++++ b/src/unistd/setpgid.c
+@@ -1,7 +1,16 @@
+ #include <unistd.h>
++#include <errno.h>
+ #include "syscall.h"
+ 
+ int setpgid(pid_t pid, pid_t pgid)
+ {
+-	return syscall(SYS_setpgid, pid, pgid);
++	/* The kernel's one refusal is EACCES (no handler answers -EPERM), for a
++	 * session leader, a child in another session and a group nobody in this
++	 * session is in. Each is EPERM in POSIX. */
++	long r = __syscall(SYS_setpgid, pid, pgid);
++	if (r == -EACCES) {
++		errno = EPERM;      /* not through the seam: it reads -1 as EIO */
++		return -1;
++	}
++	return __syscall_ret(r);
+ }
+--- a/src/unistd/setsid.c
++++ b/src/unistd/setsid.c
+@@ -1,7 +1,14 @@
+ #include <unistd.h>
++#include <errno.h>
+ #include "syscall.h"
+ 
+ pid_t setsid(void)
+ {
+-	return syscall(SYS_setsid);
++	/* EACCES from the kernel: the caller leads a group. EPERM in POSIX. */
++	long r = __syscall(SYS_setsid);
++	if (r == -EACCES) {
++		errno = EPERM;
++		return -1;
++	}
++	return __syscall_ret(r);
+ }

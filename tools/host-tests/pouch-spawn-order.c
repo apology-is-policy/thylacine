@@ -13,11 +13,19 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
-typedef struct { int __flags; } posix_spawnattr_t;
+/* musl's values. */
+#define POSIX_SPAWN_RESETIDS 1
+#define POSIX_SPAWN_SETPGROUP 2
+#define POSIX_SPAWN_SETSIGDEF 4
+#define POSIX_SPAWN_SETSIGMASK 8
+#define POSIX_SPAWN_USEVFORK 64
+#define POSIX_SPAWN_SETSID 128
+typedef struct { int __flags; pid_t __pgrp; } posix_spawnattr_t;
 typedef struct { void *__actions; } posix_spawn_file_actions_t;
 #include "fdop-test.h"
 #define hidden
 #include "_pouch_process.h"
+#include "_pouch_fs.h"
 
 static int deny_probe, query_error;
 #define SYS_thyla_handle_flags_get 129
@@ -30,6 +38,10 @@ static int handles[256], spawned[16], nspawned, calls, opens, fails;
  * no tail), its environment; and the last path opened in the parent. */
 static char got_name[64], got_cwd[64], got_env[64], got_open[64], found[64];
 static const char *search_path;
+/* The one group with a member; the group of the job tail, -1 for no tail; and
+ * the program that was opened for execution, "" when none was. */
+#define LIVE_GROUP 500
+static int got_group; static char got_probe[64];
 static int alloc_handle(int object) {
     for (int i = 0; i < 256; ++i) if (!handles[i]) {
         handles[i] = object; return i;
@@ -67,6 +79,12 @@ static long __attribute__((unused)) mock_syscall2(long number, long fd, long rig
     if (fd < 0 || fd >= 256 || !handles[fd] || fd == deny_probe) return -1;
     return alloc_handle(handles[fd]);
 }
+/* The kernel's answer to "may this be run", for a program named "locked". */
+static long mock_syscall4(long number, long from, const char *path, size_t len, unsigned how) {
+    assert(number == SYS_thyla_open && from == POUCH_FROM_ROOT && how == POUCH_OEXEC);
+    snprintf(got_probe, sizeof got_probe, "%.*s", (int)len, path);
+    return strstr(got_probe, "locked") ? -EACCES : alloc_handle(901);
+}
 static long mock_syscall1(long number, long arg) {
     if (number == SYS_thyla_handle_flags_get) {
         if (query_error) return -query_error;
@@ -85,9 +103,17 @@ static long mock_syscall1(long number, long arg) {
         assert(!c.cwd_flags && c.cwd_len);
         snprintf(got_cwd, sizeof got_cwd, "%.*s", (int)c.cwd_len, (const char *)(uintptr_t)c.cwd_va);
     }
-    assert((sa->ext_flags & ~1u) == 4u);
-    struct pouch_spawn_ext_env e; memcpy(&e, tail, sizeof e);
+    assert((sa->ext_flags & ~(1u | 1u << 5)) == 4u);
+    struct pouch_spawn_ext_env e; memcpy(&e, tail, sizeof e); tail += sizeof e;
     if (e.env_len && e.env_len < sizeof got_env) memcpy(got_env, (const char *)(uintptr_t)e.env_va, e.env_len);
+    if (sa->ext_flags & 1u << 5) {
+        struct pouch_spawn_ext_job j; memcpy(&j, tail, sizeof j); got_group = (int)j.pgid;
+        if (j.job_flags || j.tty_fd || j.job_reserved) return -1;
+        if (got_group < 0) return -EINVAL;
+    }
+    /* The program is judged before the group, with the same answer. */
+    if (strstr(got_name, "locked")) return -EACCES;
+    if (got_group > 0 && got_group != LIVE_GROUP) return -EACCES;
     assert(nspawned <= 16);
     for (int i = 0; i < nspawned; ++i) {
         if (fds[i] >= 256 || !handles[fds[i]]) return -1;
@@ -103,6 +129,7 @@ static long mock_syscall1(long number, long arg) {
 #define getenv mock_getenv
 #define __syscall1 mock_syscall1
 #define __syscall2 mock_syscall2
+#define __syscall mock_syscall4
 #include "spawn-under-test.c"
 #define posix_spawnp pouch_spawnp_under_test
 #include "spawnp-under-test.c"
@@ -136,6 +163,7 @@ static void reset(void) {
     calls = opens = nspawned = 0; deny_probe = -1; query_error = 0;
     got_name[0] = got_cwd[0] = got_open[0] = found[0] = 0; search_path = NULL;
     memset(got_env, 0, sizeof got_env);
+    got_group = -1; got_probe[0] = 0;
 }
 static void check(const char *name, int want, int stdout_object, int want_opens) {
     int before[256], before_flags[256]; memcpy(before, handles, sizeof before);
@@ -165,6 +193,23 @@ static void check_dir(const char *name, int search, const char *prog, int want,
     else ok &= !calls && pid == -123;
     printf("%s %s: result=%d spawn=%d cwd='%s' name='%s' open='%s' env='%s'\n", ok ? "PASS" : "FAIL",
            name, r, calls, got_cwd, got_name, got_open, got_env);
+    fails += !ok;
+}
+/* `group`: what the job tail must have named, -1 for no tail. `probe`: the program
+ * asked about after a refusal. `sent`: whether the kernel was called at all. */
+static void check_attr(const char *name, int search, const char *prog, int flags, pid_t pgrp,
+                       int want, int sent, int group, const char *cwd, const char *probe) {
+    int before[256]; memcpy(before, handles, sizeof before);
+    posix_spawn_file_actions_t fa = { .__actions = head };
+    posix_spawnattr_t attr = { flags, pgrp };
+    pid_t pid = -123;
+    char *argv[] = { "child", NULL }, *envp[] = { "K=v", NULL };
+    int r = (search ? pouch_spawnp_under_test : pouch_spawn_under_test)(&pid, prog, &fa, &attr, argv, envp);
+    int ok = r == want && calls == sent && pid == (want ? -123 : 42) && !strcmp(got_probe, probe) &&
+        !memcmp(before, handles, sizeof before);
+    if (sent) ok &= got_group == group && !strcmp(got_cwd, cwd) && !strcmp(got_env, "K=v");
+    printf("%s %s: result=%d spawn=%d group=%d cwd='%s' env='%s' probe='%s'\n", ok ? "PASS" : "FAIL",
+           name, r, calls, got_group, got_cwd, got_env, got_probe);
     fails += !ok;
 }
 int main(void) {
@@ -276,5 +321,24 @@ int main(void) {
     check_dir("search-needs-the-directory", 1, "prog", ENOTDIR, "", "", "");
     reset(); path_action(FDOP_FCHDIR, 8, ""); search_path = ":"; strcpy(found, "none");
     check_dir("search-by-descriptor", 1, "prog", ENOSYS, "", "", "");
+    reset(); check_attr("group-without-its-flag", 0, "/child", 0, LIVE_GROUP, 0, 1, -1, "", "");
+    reset(); check_attr("other-attributes", 0, "/child", POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF |
+        POSIX_SPAWN_RESETIDS | POSIX_SPAWN_USEVFORK, 0, 0, 1, -1, "", "");
+    reset(); check_attr("new-group", 0, "/child", POSIX_SPAWN_SETPGROUP, 0, 0, 1, 0, "", "");
+    reset(); check_attr("join-a-group", 0, "/child", POSIX_SPAWN_SETPGROUP, LIVE_GROUP, 0, 1, LIVE_GROUP, "", "");
+    reset(); path_action(FDOP_CHDIR, -1, "/a");
+    check_attr("group-and-directory", 0, "/child", POSIX_SPAWN_SETPGROUP, LIVE_GROUP, 0, 1, LIVE_GROUP, "/a", "");
+    reset(); search_path = "/bin"; strcpy(found, "/bin/prog");
+    check_attr("group-of-a-searched-program", 1, "prog", POSIX_SPAWN_SETPGROUP, 0, 0, 1, 0, "", "");
+    reset(); check_attr("group-with-nobody-in-it", 0, "/child", POSIX_SPAWN_SETPGROUP, 501, EPERM, 1, 501, "", "/child");
+    reset(); path_action(FDOP_CHDIR, -1, "/a");
+    check_attr("the-program-as-the-child-names-it", 0, "prog", POSIX_SPAWN_SETPGROUP, 501, EPERM, 1, 501, "/a", "/a/prog");
+    reset(); check_attr("locked-program-and-a-group", 0, "/locked", POSIX_SPAWN_SETPGROUP, LIVE_GROUP, EACCES, 1, LIVE_GROUP, "", "/locked");
+    reset(); check_attr("locked-program-in-a-new-group", 0, "/locked", POSIX_SPAWN_SETPGROUP, 0, EACCES, 1, 0, "", "");
+    reset(); check_attr("locked-program", 0, "/locked", 0, 0, EACCES, 1, -1, "", "");
+    reset(); check_attr("negative-group", 0, "/child", POSIX_SPAWN_SETPGROUP, -5, EINVAL, 1, -5, "", "");
+    reset(); path_action(FDOP_OPEN, 1, "f");
+    check_attr("new-session-refused-before-an-open", 0, "/child", POSIX_SPAWN_SETSID | POSIX_SPAWN_SETPGROUP, 0, ENOSYS, 0, -1, "", "");
+    if (opens) { printf("FAIL new-session-refused-before-an-open: %d opens\n", opens); ++fails; }
     reset(); printf("failures=%d\n", fails); return !!fails;
 }

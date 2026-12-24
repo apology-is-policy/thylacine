@@ -240,12 +240,11 @@ fn fgtick() -> ! {
     // SAFETY: SVC wrapper.
     let me = unsafe { t_getpid() };
     for _ in 0..TICK_LIMIT {
-        // The shell puts a job in its group only after the spawn has returned,
-        // so this process starts in the shell's group, which holds the
-        // terminal: "my group is the foreground group" is true before the
-        // handoff, false in the middle of it, and true again after. The group
-        // is read every time and must be this process's own, which it is only
-        // from the middle on.
+        // The group is read every time and must be this process's own. A shell
+        // may place a job only after starting it, and until then the job is in
+        // the shell's group, which holds the terminal: "my group is the
+        // foreground group" would be true there, false once the job is moved,
+        // and true again after the handoff.
         // SAFETY: SVC wrapper; 0 names the caller.
         let (own, fg) = (unsafe { t_getpgid(0) }, terminal_fg());
         if own <= 0 || fg < 0 {

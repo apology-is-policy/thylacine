@@ -191,17 +191,19 @@ panic (the unwinder + libunwind). File-read + TCP were informational then.
 
 `std::process::Command` starts programs with `posix_spawn` alone; there is no
 `fork` and no `exec`. What works: arguments, environment, `current_dir` (pouch
-patch 0075), pipes and files for the three standard streams, `kill`, `wait`,
-`try_wait`, and a `PATH` given to the child, which is the one searched.
+patch 0076), `process_group` (patch 0077), pipes and files for the three
+standard streams, `kill`, `wait`, `try_wait`, and a `PATH` given to the child,
+which is the one searched. A child in a group of its own is out of reach of the
+terminal's ^C, and `killpg` on that group is refused, so end it by its pid.
 
 What cannot be done is refused with `ErrorKind::Unsupported`, never left out:
-`pre_exec`, `uid`, `gid`, `groups`, `chroot`, `setsid`, `exec`, and
-`process_group` until the spawn call can name a group. `/bin/r1hello` checks all of it with itself as the child.
+`pre_exec`, `uid`, `gid`, `groups`, `chroot`, `setsid` and `exec`.
+`/bin/r1hello` checks all of it with itself as the child.
 
 ## TCP and pipes (2026-12-22)
 
 `std` flags a pipe or a socket close-on-exec by `ioctl(FIOCLEX)`, and Pouch's `ioctl`
-answered `ENOTTY` until patch 0077, so no `TcpStream` ever connected and
+answered `ENOTTY` until patch 0078, so no `TcpStream` ever connected and
 `Command::output()` could not make its pipes. R-1's TCP leg said `skip` for any error,
 which hid it. The file and TCP legs gate the verdict now.
 
