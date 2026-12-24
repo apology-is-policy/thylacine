@@ -23,6 +23,14 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 10:18Z-10:33Z): the paste split is tested, and the next chunk is designed
+
+- **The latency split is tested on the host and compiles for the guest**, `corona/lat-split-on-main` 10bb4ec85: 31 host tests, six of them new; 45 planted faults, all red. The first 46 left four alive: one stood on a condition that could never decide anything (cut), three on rows too weak to notice, now stronger. The scenario ran against its scripted guest in 34 cases, each as predicted. halcyond compiles with and without its test mode. **Not run on a real image.**
+- **A trap found before it cost machine time.** The tree the idle-power script builds in has no `build/` any more, so its first bake would have started from nothing, the LLVM build included, with the Mac held. `work/nov03-mm1/q-envprep.sh` makes one by copy-on-write and leaves out what would name another tree, so nothing has to be deleted. Checked, not run.
+- **The interrupt question, looked up.** What the vote's memo said of VFIO, UIO, seL4 and Fuchsia was from memory; it is quoted from their documents now. The code read beside it names three things the recommended option needs: a poll list no interrupt handler may enter today, a retry that falls due without a wake, and seat deadlines that only a call applies.
+- **HI-3, text selection in a transcript, is designed, not written.** No branch holds any of it. Entering NOR freezes the view, so a position keeps its meaning, and the machinery that follows moving rows goes. Two small questions for the operator are in it.
+- **Open:** the Mac (aux until 14:11Z at the latest, then main) for the gate's kernel, the idle measurement and the split's real run.
+
 ## 2026-12-24 (corona, 10:07Z-10:17Z): three pieces made ready while others hold the Mac
 
 - **The gate on today's main:** `corona/mmio-forms-on-main` 44fd12eb9, main cf01f8fa9 merged into the gate's branch. Five pins of ordinary memory in kernel tests were all main's code needed beyond my nine files; the merged tree changes in main's kernel the same 115 lines, each in its own function. main's two new build checks remove the refused image as the others do. 0 errors over 275 units, 79 accesses, 24 declarations. **Not built or booted yet.**
