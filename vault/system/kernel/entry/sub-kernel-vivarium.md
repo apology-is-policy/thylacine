@@ -760,13 +760,27 @@ POLLPRI, so dropping the bit silently turns a pure-exceptfds wait into an
 **infinite block**, and treating it as POLLIN would report ordinary data
 as an exception. Both dishonest options are worse than the error.
 
+**pselect6's sets are as long as the caller's table.** `nfds` is clamped to
+`handle_table_span`, the numbers that the table has blocks for when the call is made, which is
+Linux's `max_fds`: a bit past it names no open file. A Linux program may hold 1024, but one
+that held more when it was a native program keeps them across the exec, so the span may pass
+an `fd_set`. Then the three sets come from the heap, and a page that cannot be had is ENOMEM,
+as in Linux's `core_sys_select`. The kernel reads and writes `vivarium_fdset_bytes(nfds)` bytes
+of each set and no more, whichever buffer it uses. The device witness is `viv-pheno-probe`'s
+`wide` mode, which joey runs at every boot: a native program holds a file at number 1500, becomes
+a Linux program by `execve`, and asks `pselect6` about it.
+
+**A descriptor that cannot be made says why.** `socket`, `accept`, `dup`, `F_DUPFD`, `dup3` and
+`pipe2` pass the table's own answer up: EMFILE at the limit, ENOMEM when no page is left for a
+block ([[sub-kernel-handle]]). `dup` and `F_DUPFD` look the source up first when the reservation
+fails, so a closed fd stays EBADF. `pipe2` keeps ENFILE for the pipe itself.
+
 ## Performance
 
 Two linear scans over small constant tables (11 T1 rows, 73 reject rows)
 per translated syscall; no allocation, no lock, no memory access outside
 the caller's frame. The socktab scan is bounded by `VIV_SOCK_MAX` (64,
-chosen to keep the table under a page while staying generous against
-PROC_HANDLE_MAX; exhaustion is EMFILE, not an extinction).
+chosen to keep the table under a page; exhaustion is EMFILE, not an extinction).
 
 Not a measured hot path. If it becomes one, the T1 table is a candidate
 for a direct-indexed array — the numbers are dense enough below 300 —

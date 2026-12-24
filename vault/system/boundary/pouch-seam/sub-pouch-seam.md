@@ -417,10 +417,12 @@ cache it, and nothing hot asks.
   clobbered; now -1, errno as it was), `getloadavg` (reported SUCCESS with
   garbage samples — GNU make's `-l` consumes it; now -1), `ulimit`,
   `getdomainname`, and `getdtablesize`, which has no error channel and so
-  states the kernel's handle-table size. That last is a mirror of
-  `PROC_HANDLE_MAX`, and the prover does not compare it with the number
-  typed again: it opens `/ctl/memory` until the kernel refuses and requires
-  `getdtablesize()` to equal the last fd issued plus one.
+  states a bound. How far a handle table grows depends on who runs the
+  program, and no call says which, so since 0074 the answer is the furthest any
+  grows (`PROC_HANDLE_LIMIT_EXEMPT`, 16384): a caller that closes every fd below
+  it misses none. The prover does not compare it with the number typed again:
+  joey runs it as a system service, a copy asked for at the last number must
+  land there, and a floor one past it must be `EINVAL`.
 - **`tmpfile()` is delete-on-close (0036), because an open file does not
   outlive its last name on this root filesystem.** Upstream creates the
   file, issues a raw `SYS_unlinkat` and ignores the result; that number is
@@ -484,7 +486,7 @@ cache it, and nothing hot asks.
   `dup` — make's `os_anontmp` is `tmpfile()` → `dup(fileno)` → `fclose`,
   which would delete the file under the fd make keeps; the name is
   re-resolved at `fclose()`, so a pivot or a bind over `/tmp` in between
-  unlinks in the wrong place; and `getdtablesize()` answers 1024 while
+  unlinks in the wrong place; and `getdtablesize()` answers 16384 while
   `sysconf(_SC_OPEN_MAX)` answers -1 — deliberately: the first has no error
   channel and a close-all loop needs a bound, the second has one and the
   kernel exposes no limit to read.

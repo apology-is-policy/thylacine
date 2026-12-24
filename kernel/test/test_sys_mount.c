@@ -190,7 +190,7 @@ void test_sys_mount_rejects_bad_fd(void) {
     struct Spoor *mp = mkmp(42u);
     TEST_ASSERT(mp != NULL, "mkmp");
 
-    // Out-of-range fd. handle_get rejects via h < 0 || h >= PROC_HANDLE_MAX.
+    // Out-of-range fd. handle_get rejects via h < 0 || h >= HANDLE_TEST_LIMIT.
     TEST_EXPECT_EQ(sys_mount_for_proc(p, (hidx_t)9999, mp, 0), -T_E_BADF,
         "mount with out-of-range fd -> -EBADF");
     // Negative fd (raw u64 -> hidx_t saturates to negative int).

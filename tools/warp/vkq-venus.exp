@@ -346,6 +346,17 @@ foreach hname {poke-bind-hist poke-flush-hist} {
     }
 }
 
+# Vote M117: the host memory of textures and buffers over this run, in bytes, off the
+# WARP tree's ctl. REPORTED, not gated: the limits are sized against this.
+lc_send "warp-prove ctl tex-"
+set timeout 30
+expect {
+    -re {tex-now (\d+) tex-peak (\d+) tex-peak-all (\d+)[\r\n]} {
+        puts "\nVKQ-VENUS TEX: now=$expect_out(1,string) peak=$expect_out(2,string) peak-all=$expect_out(3,string)\n"
+    }
+    timeout { puts "\nVKQ-VENUS TEX: no row (pre-M117 server or ctl timeout; census missed, not gated)\n" }
+}
+
 set s1 [pswp]
 set din  [expr {[lindex $s1 0] - [lindex $s0 0]}]
 set dout [expr {[lindex $s1 1] - [lindex $s0 1]}]

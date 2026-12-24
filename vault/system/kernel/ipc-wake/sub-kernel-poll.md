@@ -76,14 +76,13 @@ client's lock are deferred past it (Concurrency below).
   vivarium polls a socket's cached readiness Spoor this way, so an object held
   outside the guest's fd table is polled without minting an fd for it
   ([[sub-kernel-vivarium]]).
-- `nfds` ∈ [1, `POLL_MAX_NFDS` = 64]. **Deliberately decoupled from
-  `PROC_HANDLE_MAX`**, which is now **1024** — 64 at the decoupling,
-  256 by [[chg-2026-06-24-355-poll-decouple]], 1024 since the #198
-  fid-ceiling chain. The frame stack-allocates `waiters[]` + `held[]` +
+- `nfds` ∈ [1, `POLL_MAX_NFDS` = 64]. **Deliberately decoupled from how many
+  handles a Proc may hold** ([[chg-2026-06-24-355-poll-decouple]]), which grows
+  on demand to 4096 and more ([[sub-kernel-handle]]). The frame stack-allocates `waiters[]` + `held[]` +
   `snaps[]` at the bound, 32 B + 24 B + 24 B per fd (`sizeof(struct
   Handle) == 24` is `_Static_assert`-pinned; `struct poll_snap` is 24 B
-  since NP-4c), so restoring the identity now costs **80 KiB on a 16 KiB
-  kstack** (56 KiB before `snaps[]`) (`THREAD_KSTACK_SIZE`; the other 16 KiB of
+  since NP-4c), so the old identity at the 1024 handles of its last day would
+  cost **80 KiB on a 16 KiB kstack** (56 KiB before `snaps[]`) (`THREAD_KSTACK_SIZE`; the other 16 KiB of
   `THREAD_KSTACK_TOTAL_SIZE` is the guard region that exists to catch this
   exact overrun, so it is not headroom — #198's own stale-constant sweep
   compared against the 32 KiB total and understated the margin twofold,
@@ -534,15 +533,6 @@ number: every snapshot is sent before the settle waits.
   closed by the retain it says doesn't exist — and sized `waiters[]`
   by `PROC_HANDLE_MAX` throughout, the identity whose restoration
   would overflow the kstack.
-- **`syscall.h`'s `SYS_POLL` enum comment still documents `nfds` as
-  `1..PROC_HANDLE_MAX = 64`,
-  and arrives at the right number by two cancelling errors.** It names
-  the wrong constant (the bound is `POLL_MAX_NFDS`; the handler is
-  correct) and asserts a value that constant has not held since the
-  decoupling — `PROC_HANDLE_MAX` is 1024, so the stated equation is now
-  wrong by 16x. It reads as current because 64 is still the right
-  answer; nothing about the comment would change if the bound moved.
-  Tracked as task #166, the sibling of #87.
 - P5-poll F3 ([[fnd-poll-r1-f3]]) is this surface's origin story for
   the batch-8 lesson: a P1 "doc-fixed" by documenting a
   single-thread precondition that a later lift silently voided.

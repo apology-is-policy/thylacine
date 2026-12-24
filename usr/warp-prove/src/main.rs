@@ -120,12 +120,10 @@ fn read_string(fd: i64) -> String {
     String::from_utf8_lossy(&buf[..n as usize]).into_owned()
 }
 
-/// Read to EOF (round-7 F6). The 512-byte single read above IS the warp
-/// ctl's documented snapshot contract; the TAPESTRY ctl has no such
-/// discipline -- its 19 ever-growing cost rows pass 512 bytes on a
-/// long-lived boot, and a row cut mid-number parses as a SMALLER,
-/// arithmetically possible value (strictly worse than the impossible
-/// splice this mode was built to fix).
+/// Read to EOF. The 512-byte single read above is enough for the fixed prefix of the
+/// warp ctl and for nothing after it (W_CTL_SNAPSHOT), and a row cut in the middle of a
+/// number parses as a smaller one. The compositor pins the text it composed for the read
+/// at offset 0 to the open file, so the later reads are of the same text.
 fn read_string_all(fd: i64) -> String {
     let mut out = String::new();
     loop {
@@ -139,6 +137,22 @@ fn read_string_all(fd: i64) -> String {
             return out;
         }
     }
+}
+
+/// The rows of `ctl` that contain `key`, to be printed in one write.
+fn rows_with(ctl: &str, key: &str, mode: &str) -> String {
+    let mut out = String::new();
+    for line in ctl.lines() {
+        if line.contains(key) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if out.is_empty() {
+        out.push_str(mode);
+        out.push_str(": no row matches\n");
+    }
+    out
 }
 
 fn open_read_string(root: i64, path: &str) -> String {
@@ -258,7 +272,8 @@ pub extern "C" fn rs_main() -> i64 {
     // verbatim. The shell cannot cross the srv post (`cat /srv/warp/ctl`
     // fails "not a directory" -- a one-shot path walk cannot traverse a
     // post); this binary already owns the two-step attach, so it is the
-    // census reader (bo-peak / fence-lane / bo-cap) for the glq lane.
+    // census reader (bo-peak / fence-lane / bo-cap / tex-peak) for the glq lane.
+    // An optional second arg filters, as it does for `tctl` below.
     if libthyla_rs::env::args().get_str(1) == Some("ctl") {
         let root =
             unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/srv/warp".as_ptr(), 9, T_OREAD) };
@@ -266,12 +281,22 @@ pub extern "C" fn rs_main() -> i64 {
             t_putstr("warp-prove: ctl: open /srv/warp failed\n");
             unsafe { t_exits(1) };
         }
-        let ctl = open_read_string(root, "ctl");
-        t_putstr(&ctl);
-        if !ctl.ends_with('\n') {
-            t_putstr("\n");
+        let cfd = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OREAD) };
+        if cfd < 0 {
+            t_putstr("warp-prove: ctl: open ctl failed\n");
+            unsafe { t_exits(1) };
         }
+        let ctl = read_string_all(cfd);
+        unsafe { t_close(cfd) };
         unsafe { t_close(root) };
+        if let Some(key) = libthyla_rs::env::args().get_str(2) {
+            t_putstr(&rows_with(&ctl, key, "ctl"));
+        } else {
+            t_putstr(&ctl);
+            if !ctl.ends_with('\n') {
+                t_putstr("\n");
+            }
+        }
         return 0;
     }
 
@@ -305,17 +330,7 @@ pub extern "C" fn rs_main() -> i64 {
         unsafe { t_close(cfd) };
         unsafe { t_close(root) };
         if let Some(key) = libthyla_rs::env::args().get_str(2) {
-            let mut out = String::new();
-            for line in ctl.lines() {
-                if line.contains(key) {
-                    out.push_str(line);
-                    out.push('\n');
-                }
-            }
-            if out.is_empty() {
-                out.push_str("tctl: no row matches\n");
-            }
-            t_putstr(&out);
+            t_putstr(&rows_with(&ctl, key, "tctl"));
             return 0;
         }
         t_putstr(&ctl);
@@ -423,6 +438,12 @@ pub extern "C" fn rs_main() -> i64 {
         return ring_xproc_prove();
     }
 
+    // The compositor and Lictor each hold a handle for every live buffer: as many buffers
+    // as the GPU seam admits, and then a connection that must still be served.
+    if libthyla_rs::env::args().get_str(1) == Some("handles") {
+        return handles_prove();
+    }
+
     // The other program of ring-xproc's texture share: one texture, and whether it was made.
     if libthyla_rs::env::args().get_str(1) == Some("texture-one") {
         return texture_one();
@@ -436,6 +457,9 @@ pub extern "C" fn rs_main() -> i64 {
     }
     if libthyla_rs::env::args().get_str(1) == Some("img-direct") {
         return img_direct_prove();
+    }
+    if libthyla_rs::env::args().get_str(1) == Some("img-close") {
+        return img_close_prove();
     }
 
     t_putstr("warp-prove: starting (the Warp-2 gate)\n");
@@ -1337,7 +1361,7 @@ fn img_direct_prove() -> i64 {
     ));
 
     // Present until the display binds the presentable. `bound` in info is
-    // `bound_res == res` -- the guest-visible witness of the standing
+    // "the display names this resource" -- the guest-visible witness of the standing
     // SET_SCANOUT_BLOB binding (the spec's pbound). The zoom arrives from
     // the harness; F16 completes the switch only at a present-COMPLETE, so
     // keep presenting.
@@ -1404,10 +1428,95 @@ fn img_direct_prove() -> i64 {
     // The destroy cleared the consent server-side; `off` must now be a
     // clean no-op, not an error.
     let _ = write_ctl(warp, &format!("ctx/{}/ctl", ctx), "present-to off");
+
     let _ = write_ctl(warp, &format!("ctx/{}/ctl", ctx), "destroy");
     t_putstr(&format!(
         "warp-prove: IMG-DIRECT PASS (armed -> bound -> 3 presents behind a stall asked for again -> destroyed-while-bound -> restored; ctx {} res {} {}x{})\n",
         ctx, res, dw, dh
+    ));
+    0
+}
+
+fn img_close_fail(msg: &str) -> ! {
+    t_putstr(&format!("warp-prove: IMG-CLOSE FAIL: {}\n", msg));
+    unsafe { t_exits(1) }
+}
+
+/// A window that closes after its client withdrew the image and before it presented
+/// again. The image stays up until the next present, by design, and there will be none;
+/// no consent names it any more. Under it is a window of the display's size that draws
+/// nothing by itself: the compositor means to show that one directly, and waits for its
+/// next present, so nothing else takes the image's place. The client still holds the
+/// image, so its info says what the display does.
+///
+/// The harness gives the two a workspace of their own and zooms the upper one (warp-img.exp).
+fn img_close_prove() -> i64 {
+    use tapestry::Surface;
+    let args = libthyla_rs::env::args();
+    let dw: u32 = args.get_str(2).and_then(|s| s.parse().ok()).unwrap_or(1280);
+    let dh: u32 = args.get_str(3).and_then(|s| s.parse().ok()).unwrap_or(800);
+    let ring = match tapestry::EventRing::connect_sqpoll() {
+        Ok(r) => r,
+        Err(_) => img_close_fail("tapestry event ring"),
+    };
+    let window = |colour: u32| {
+        let mut s = match Surface::open_on(&ring, dw, dh) {
+            Ok(s) => s,
+            Err(_) => img_close_fail("tapestry surface open"),
+        };
+        for px in s.pixels().iter_mut() {
+            *px = colour;
+        }
+        if s.present(None).is_err() {
+            img_close_fail("first 2D present");
+        }
+        s
+    };
+    let mut under = window(0xFF40_1020);
+    let mut surf = window(0xFF10_4020);
+
+    let warp = warp_connect("img-close");
+    let ctx = mint_ctx(warp, "img-close");
+    let ctl = format!("ctx/{}/ctl", ctx);
+    if !write_ctl(
+        warp,
+        &format!("ctx/{}/img/new", ctx),
+        &format!("0 {} {} {} {} 0", dw, dh, VIRGL_FORMAT_B8G8R8A8_UNORM, dw * 4),
+    ) {
+        t_putstr("warp-prove: IMG-CLOSE SKIP -- presentable mint refused (no venus device)\n");
+        unsafe { t_exits(2) }
+    }
+    if surf.surface_ctl(&format!("glsrc {}", ctx)).is_err()
+        || !write_ctl(warp, &ctl, &format!("present-to {} img 0", surf.id))
+    {
+        img_close_fail("the image was refused as the window's source");
+    }
+    t_putstr(&format!("warp-prove: IMG-CLOSE armed (ctx {} surf {} over {})\n", ctx, surf.id, under.id));
+    let t0 = libthyla_rs::time::Instant::now();
+    while !img_bound(warp, ctx, 0) {
+        if (t0.elapsed().as_millis() as u64) >= 120_000 {
+            img_close_fail("the image is not on the display within 120s (zoom missing?)");
+        }
+        if surf.present(None).is_err() {
+            img_close_fail("present during the bind wait");
+        }
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(100));
+    }
+    if !write_ctl(warp, &ctl, "present-to off") || !img_bound(warp, ctx, 0) {
+        img_close_fail("control: a withdrawn image stays up until the next present");
+    }
+    drop(surf); // says `destroy`, and is answered when the surface is gone
+    if img_bound(warp, ctx, 0) {
+        img_close_fail("the window is closed and its withdrawn image is still on the display");
+    }
+    t_putstr("warp-prove: IMG-CLOSE closed: the withdrawn image left the display with its window\n");
+    if under.present(None).is_err() {
+        img_close_fail("a present of the window that is left");
+    }
+    let _ = write_ctl(warp, &ctl, "destroy");
+    t_putstr(&format!(
+        "warp-prove: IMG-CLOSE PASS (bound -> withdrawn, still up -> closed, off the display; ctx {} {}x{})\n",
+        ctx, dw, dh
     ));
     0
 }
@@ -1913,6 +2022,101 @@ fn texture_mint(conn: i64, ctx: u32) -> Result<u32, i64> {
         Ok(n) if n == create.len() as i64 => Ok(bo),
         Ok(n) | Err(n) => Err(n),
     }
+}
+
+fn handles_fail(msg: &str) -> ! {
+    t_putstr(&format!("WARP-HANDLES FAIL: {}\n", msg));
+    unsafe { t_exits(1) }
+}
+
+/// Every GPU connection the compositor admits, each with a context full to its `bo-cap`.
+/// Both ends keep a handle for each live buffer, so a handle table of 1024 runs out in the
+/// first context and takes the compositor's next accept with it. Lictor's ledger has a
+/// place for each too. Then the compositor must serve a new client, open a window for it,
+/// and take the buffers back.
+fn handles_prove() -> i64 {
+    // The compositor's MAX_WARP_CONNS; a connection past it is refused.
+    const CONNS: usize = 4;
+    const OLD_TABLE: u64 = 1024;
+    let create = smallest_bo_create();
+    let mut conns: Vec<(i64, u32)> = Vec::new();
+    for _ in 0..CONNS {
+        let c = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/srv/warp".as_ptr(), 9, T_OREAD) };
+        if c < 0 {
+            handles_fail(&format!("GPU connection {} answered {}", conns.len() + 1, c));
+        }
+        let ctx = match try_open_read(c, "ctx/new").and_then(|s| parse_u32_prefix(&s)) {
+            Some(v) => v,
+            None => handles_fail(&format!("no context on GPU connection {}", conns.len() + 1)),
+        };
+        conns.push((c, ctx));
+    }
+    let cap = match parse_field(&open_read_string(conns[0].0, "ctl"), "bo-cap") {
+        Some(v) => v,
+        None => handles_fail("the warp ctl has no bo-cap"),
+    };
+    let mut held = 0u64;
+    for (i, &(c, ctx)) in conns.iter().enumerate() {
+        for k in 0..cap {
+            let at = format!("buffer {} of context {} ({} held in all)", k + 1, i + 1, held);
+            let bo = match try_open_read(c, &format!("ctx/{}/bo/new", ctx)).and_then(|s| parse_u32_prefix(&s)) {
+                Some(v) => v,
+                None => handles_fail(&format!("{}: no number", at)),
+            };
+            match write_rc(c, &format!("ctx/{}/bo/{}/ctl", ctx, bo), create.as_bytes()) {
+                Ok(n) if n == create.len() as i64 => held += 1,
+                Ok(n) | Err(n) => handles_fail(&format!("{}: the create answered {}", at, n)),
+            }
+        }
+        // The control: the context is at its own cap, not short of it.
+        if try_open_read(c, &format!("ctx/{}/bo/new", ctx)).and_then(|s| parse_u32_prefix(&s)).is_some() {
+            handles_fail(&format!("context {} took a buffer past its {}", i + 1, cap));
+        }
+    }
+    if held <= OLD_TABLE {
+        handles_fail(&format!("only {} buffers, which a table of {} holds", held, OLD_TABLE));
+    }
+    let tap = tapestry_connect();
+    if tap < 0 {
+        handles_fail(&format!("with {} buffers held a new client was answered {}", held, tap));
+    }
+    if try_open_read(tap, "ctl").map_or(true, |s| s.is_empty()) {
+        handles_fail(&format!("with {} buffers held a new client read no status", held));
+    }
+    unsafe { t_close(tap) };
+    // A window's pixels are the compositor's own objects at the broker.
+    match tapestry::Surface::open(256, 256) {
+        Ok(mut window) => {
+            if let Err(e) = window.present(None) {
+                handles_fail(&format!("with {} buffers held a new window's first frame was refused ({:?})", held, e));
+            }
+        }
+        Err(e) => handles_fail(&format!("with {} buffers held a new window was refused ({:?})", held, e)),
+    }
+    for &(c, _) in conns.iter() {
+        unsafe { t_close(c) };
+    }
+    // The contexts retire behind the closes; the connection and a context come back.
+    let t0 = libthyla_rs::time::Instant::now();
+    loop {
+        let c = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/srv/warp".as_ptr(), 9, T_OREAD) };
+        if c >= 0 {
+            let again = try_open_read(c, "ctx/new").and_then(|s| parse_u32_prefix(&s)).is_some();
+            unsafe { t_close(c) };
+            if again {
+                break;
+            }
+        }
+        if t0.elapsed().as_millis() as u64 >= 60_000 {
+            handles_fail("no context 60 s after the buffers were given up");
+        }
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(100));
+    }
+    t_putstr(&format!(
+        "WARP-HANDLES PASS ({} buffers in {} contexts, a new client served and its window drawn, a context back after {} ms)\n",
+        held, CONNS, t0.elapsed().as_millis()
+    ));
+    0
 }
 
 /// Another program's one texture: 0 when it was made.

@@ -769,11 +769,12 @@ void test_sys_hypha_refusals_publish_nothing(void) {
     (void)hypha_fail_alloc_for_test(0);
     bool res = handle_is_reserved(p, 0) || handle_is_reserved(p, 1);
 
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) { }
-    (void)handle_close(p, PROC_HANDLE_MAX - 1);
+    (void)handle_close(p, HANDLE_TEST_LIMIT - 1);
     u64  i1   = handle_table_installs(p);
     s64  one  = sys_hypha_for_proc(p, 0, 0, e);
-    bool top  = handle_is_reserved(p, PROC_HANDLE_MAX - 1);
+    bool top  = handle_is_reserved(p, HANDLE_TEST_LIMIT - 1);
     u64  i2   = handle_table_installs(p);
     u64  made1 = hypha_total_allocated();
     (void)handle_close(p, 7);
@@ -786,11 +787,11 @@ void test_sys_hypha_refusals_publish_nothing(void) {
     TEST_EXPECT_EQ(size, (s64)-T_E_INVAL, "a queue out of range: EINVAL");
     TEST_EXPECT_EQ(mem, (s64)-T_E_NOMEM, "no memory: ENOMEM");
     TEST_ASSERT(!res, "no number stays reserved");
-    TEST_ASSERT(i1 - i0 == PROC_HANDLE_MAX, "and none was installed before the table was filled");
+    TEST_ASSERT(i1 - i0 == HANDLE_TEST_LIMIT, "and none was installed before the table was filled");
     TEST_EXPECT_EQ(one, (s64)-T_E_MFILE, "one free number is not enough: EMFILE");
     TEST_ASSERT(!top && i2 == i1, "and it is still free");
     TEST_EXPECT_EQ(made1, made, "no refusal made a hypha");
-    TEST_ASSERT(two == 0 && e[0] == 7 && e[1] == PROC_HANDLE_MAX - 1, "two are");
+    TEST_ASSERT(two == 0 && e[0] == 7 && e[1] == HANDLE_TEST_LIMIT - 1, "two are");
 }
 
 // What a Proc pays for the files its table names (I-32): each once, however many
@@ -952,6 +953,7 @@ void test_sys_hypha_held_by_every_install(void) {
     hidx_t lim  = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, in[1]);
     bool   limc = held_is(p, 2);
     p->page_budget = 4;
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) { }
     hidx_t full  = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, in[1]);
     bool   fullc = held_is(p, 2);

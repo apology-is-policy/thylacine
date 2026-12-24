@@ -2246,9 +2246,9 @@ pub struct Gpu {
     /// ORDER is the display-safe teardown's whole invariant -- `set_scanout`
     /// (the unbind) and `resource_unref`. It exists because the self-test's
     /// "ordering witness" could not, in fact, witness an ordering (audit F5):
-    /// checking `bound_res == 0` after the destroy catches the unbind being
+    /// checking that nothing is `bound` after the destroy catches the unbind being
     /// OMITTED, but an INVERTED teardown (unref, then unbind) clears
-    /// `bound_res` just the same and read as a pass -- and inversion is the
+    /// `bound` just the same and read as a pass -- and inversion is the
     /// display-fatal arrangement the ordering exists to forbid. A per-command
     /// tick makes the order itself observable, so the arm can assert what its
     /// name claims. Counts commands ISSUED (before the response), which is

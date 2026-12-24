@@ -37,6 +37,7 @@
 #include <thylacine/memaccount.h>   // the ledger reddens a test that breaks its pairing
 #include <thylacine/torpor.h>       // a stall a failing test left armed
 #include <thylacine/devsrv.h>       // the poll hook a failing test left set
+#include <thylacine/handle.h>       // the growth hooks a failing test left armed
 #include <thylacine/poll.h>         // the snapshot bound's test knob, released per test
 #include <thylacine/notes.h>        // test_caught: the interrupt post
 #include <thylacine/proc.h>         // test_dying: a fresh Proc, freed as a ZOMBIE
@@ -1464,6 +1465,16 @@ struct test_case g_tests[] = {
     { "handles.reservation",           test_handles_reservation,           false, NULL },
     { "handles.dup_lowest",            test_handles_dup_lowest,            false, NULL },
     { "handles.status_word",           test_handles_status_word,           false, NULL },
+    { "handles.grow_lowest_first", test_handles_grow_lowest_first, false, NULL },
+    { "handles.grow_far_number", test_handles_grow_far_number, false, NULL },
+    { "handles.grow_refused_page", test_handles_grow_refused_page, false, NULL },
+    { "handles.grow_peer_in_the_window", test_handles_grow_peer_in_the_window, false, NULL },
+    { "handles.grow_fork_copy", test_handles_grow_fork_copy, false, NULL },
+    { "handles.grow_close_on_exec", test_handles_grow_close_on_exec, false, NULL },
+    { "handles.limit_by_program", test_handles_limit_by_program, false, NULL },
+    { "handles.grow_charges_the_account", test_handles_grow_charges_the_account, false, NULL },
+    { "handles.grow_teardown_releases", test_handles_grow_teardown_releases, false, NULL },
+    { "handles.grow_before_the_allowance_lock", test_handles_grow_before_the_allowance_lock, false, NULL },
     { "burrow.create_close_round_trip",   test_vmo_create_close_round_trip,   false, NULL },
     { "burrow.refcount_lifecycle",        test_vmo_refcount_lifecycle,        false, NULL },
     { "burrow.map_unmap_lifecycle",       test_vmo_map_unmap_lifecycle,       false, NULL },
@@ -2911,6 +2922,7 @@ struct test_case g_tests[] = {
     { "devsrv.registry_full",          test_devsrv_registry_full,          false, NULL },
     { "devsrv.registry_full_tombstone_rebinds", test_devsrv_registry_full_tombstone_rebinds, false, NULL },
     { "devsrv.post_rollback",          test_devsrv_post_rollback,          false, NULL },
+    { "devsrv.post_grows_the_table",   test_devsrv_post_grows_the_table,   false, NULL },
     { "devsrv.registry_lifecycle",     test_devsrv_registry_lifecycle,     false, NULL },
     { "devsrv.svc_ref_holds_registry", test_devsrv_svc_ref_holds_registry, false, NULL },
     { "devsrv.post_listener",          test_devsrv_post_listener,          false, NULL },
@@ -4245,6 +4257,7 @@ struct test_case g_tests[] = {
     { "mycelium.offer_refusals",                              test_mycelium_offer_refusals,                      false, NULL },
     { "mycelium.offer_limits",                                test_mycelium_offer_limits,                        false, NULL },
     { "mycelium.claim_refusals",                              test_mycelium_claim_refusals,                      false, NULL },
+    { "mycelium.claim_grows_the_table",                       test_mycelium_claim_grows_the_table,               false, NULL },
     { "mycelium.drop",                                        test_mycelium_drop,                                false, NULL },
     { "mycelium.who_pays",                                    test_mycelium_who_pays,                            false, NULL },
     { "mycelium.offer_then_install",                          test_mycelium_offer_then_install,                  false, NULL },
@@ -5181,6 +5194,12 @@ void test_run_all(void) {
             uart_puts(") ");
             if (!current_test->failed)
                 test_fail("test left global console state armed (see LEAKED-STATE)");
+        }
+
+        if (handle_grow_disarm_for_test()) {
+            uart_puts("GROW-HOOK-ARMED ");
+            if (!current_test->failed)
+                test_fail("test left a handle table's growth hook armed (see GROW-HOOK-ARMED)");
         }
 
         // A charge and its return no longer pair. Nothing else would say so, because at

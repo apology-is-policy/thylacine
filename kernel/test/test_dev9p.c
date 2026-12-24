@@ -2376,14 +2376,14 @@ static struct p9_mq_loopback g_np_mq;
 static u8                    g_np_recv_buf[8192];
 
 // The scripted server. The file's readiness is `g_np_level`, or `g_np_rise_level`
-// once the clock passes `g_np_rise_ns` (0 = never). A snapshot is answered at
+// once it has answered `g_np_rise_after` snapshots (0 = never). A snapshot is answered at
 // once unless the server is hung (`g_np_hung`); an arm is answered at once if the
 // level already covers it, else held. `g_np_eagain_after_snap` != 0 refuses that
 // many sends after every answered snapshot -- so the pass's arm meets a full ring.
 // Every frame it sees takes the next `g_np_seq`, so a test can order two.
 static volatile u16  g_np_level;
 static volatile u16  g_np_rise_level;
-static volatile u64  g_np_rise_ns;
+static volatile u32  g_np_rise_after;
 static volatile bool g_np_hung;
 static volatile u32  g_np_eagain_after_snap;
 static volatile u32  g_np_snaps, g_np_arms, g_np_flushes, g_np_clunks, g_np_bad_offsets;
@@ -2393,8 +2393,8 @@ static volatile u32  g_np_ready_fid;
 static volatile bool g_np_ready_clunked;
 
 static u16 np_level_now(void) {
-    u64 rise = g_np_rise_ns;
-    if (rise != 0 && timer_now_ns() >= rise) return g_np_rise_level;
+    u32 after = g_np_rise_after;
+    if (after != 0 && g_np_snaps >= after) return g_np_rise_level;
     return g_np_level;
 }
 
@@ -2565,7 +2565,7 @@ static struct np_fixture *np_setup(void) {
     struct np_fixture *f = &g_np;
     *f = (struct np_fixture){0};
     g_np_live = true;               // from here the teardown owns what is set up
-    g_np_level = 0; g_np_rise_level = 0; g_np_rise_ns = 0; g_np_hung = false;
+    g_np_level = 0; g_np_rise_level = 0; g_np_rise_after = 0; g_np_hung = false;
     g_np_eagain_after_snap = 0;
     g_np_snaps = 0; g_np_arms = 0; g_np_flushes = 0; g_np_clunks = 0; g_np_bad_offsets = 0;
     g_np_seq = 0; g_np_arm_seq = 0; g_np_flush_seq = 0;
@@ -2964,26 +2964,24 @@ void test_dev9p_poll_arm_wakes_the_parked_poller(void) {
 // An arm a full ring kept off the wire leaves the fd uncovered, so the park is
 // bounded by the retry timer -- and that timer's expiry is a WAKE, not the call's
 // timeout (poll buggy_no_retry, buggy_retry_is_timeout). Every arm here meets a
-// full ring; the socket readies 60 ms in. Without the timer the call sleeps to
-// its 500 ms deadline; taking the timer for the timeout returns 0 at ~10 ms.
+// full ring; the socket is ready for the fifth look. Without the timer the call
+// sleeps to its deadline and has looked twice; taking the timer for the timeout
+// ends it after one look. Both return 0. Counted in looks and not in time: a
+// host may give this CPU no time for tens of milliseconds.
 void test_dev9p_poll_retry_timer_is_a_wake(void) {
     struct np_fixture *f = np_setup();
     TEST_ASSERT(f != NULL, "fixture");
     g_np_eagain_after_snap = 1;
-    u64 t0 = timer_now_ns();
     g_np_rise_level = POLLIN;
-    g_np_rise_ns    = t0 + 60ull * 1000ull * 1000ull;
+    g_np_rise_after = 4;
     u64 retries0 = poll_total_arm_retries();
     u64 fs0      = poll_total_snap_failsafes();
     struct pollfd pfd = { .fd = f->fd, .events = POLLIN, .revents = 0 };
-    s64 r = sys_poll_for_proc(f->proc, &pfd, 1, 500);
-    u64 took = timer_now_ns() - t0;
+    s64 r = sys_poll_for_proc(f->proc, &pfd, 1, 10000);
     TEST_EXPECT_EQ(r, 1L, "the retry woke a pass that found the socket ready");
     TEST_EXPECT_EQ((s64)pfd.revents, (s64)POLLIN, "revents POLLIN");
-    TEST_ASSERT(took < 250ull * 1000ull * 1000ull,
-                "served by the retry timer, not the 500 ms deadline");
-    TEST_ASSERT(poll_total_arm_retries() >= retries0 + 2u,
-                "non-vacuous: the park was bounded by the timer, repeatedly");
+    TEST_EXPECT_EQ((u64)g_np_snaps, (u64)5, "four looks found nothing, the fifth the socket");
+    TEST_EXPECT_EQ(poll_total_arm_retries(), retries0 + 4u, "and the timer bounded each park between them");
     TEST_EXPECT_EQ((u64)g_np_arms, (u64)0, "no arm ever reached the server");
     TEST_EXPECT_EQ(poll_total_snap_failsafes(), fs0, "no fail-safe");
     TEST_ASSERT(!fx_np_client()->dead, "the session survived every refused arm");

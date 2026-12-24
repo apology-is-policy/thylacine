@@ -285,8 +285,7 @@ void proc_init(void) {
     // "kproc" rather than the empty-name "?").
     proc_set_name(g_kproc, "kproc", 5);
 
-    // P2-Fc: kproc gets its own handle table. handle_init must run
-    // before proc_init (main.c bootstrap order). Failures here panic —
+    // P2-Fc: kproc gets its own handle table. Failures here panic —
     // boot can't continue without kproc.
     g_kproc->handles = handle_table_alloc();
     if (!g_kproc->handles) extinction("handle_table_alloc(kproc) failed");
@@ -625,9 +624,8 @@ static struct Proc *proc_alloc_id(struct AddrSpace *share, u32 page_budget, int 
 static int quiesce_fd_devices(struct HandleTable *t) {
     int reset = 0;
     if (t) {
-        for (int i = 0; i < PROC_HANDLE_MAX; i++) {
-            struct Handle *h = &t->slots[i];
-            if (h->magic != HANDLE_MAGIC) continue;
+        struct Handle *h;
+        for (hidx_t i = 0; (h = handle_next_live(t, &i)) != NULL; i++) {
             if (h->kind == KOBJ_PCI && h->obj) {
                 // Warp-2 audit F8 (the #170 family): a PCI-transport
                 // driver's device is NOT reachable through the MMIO arm
@@ -2110,9 +2108,15 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
             proc_free(child);
             return -1;
         }
-        handle_table_copy_into_hooked(child, parent,
-                                      sf.dst ? viv_socktab_fork_snapshot : NULL, &sf);
-        viv_socktab_fork_finish(child, &sf);
+        int copied = handle_table_copy_into_hooked(child, parent,
+                                                   sf.dst ? viv_socktab_fork_snapshot : NULL,
+                                                   &sf);
+        viv_socktab_fork_finish(child, &sf);   // frees an empty carrier, so also after a refusal
+        if (copied < 0) {
+            child->state = PROC_STATE_ZOMBIE;
+            proc_free(child);
+            return -1;
+        }
     } else if (birth->files) {
         int rc = handle_table_endow(child, birth->files);
         if (rc < 0) {

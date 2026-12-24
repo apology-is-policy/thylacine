@@ -5403,6 +5403,7 @@ void test_stalk_open_full_table_is_emfile(void) {
     fixmade_reset();
     struct Proc *p = ocp_proc(NULL);
     TEST_ASSERT(p != NULL, "proc");
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     int filled = 0;
     g_stalk_full_last = -1;
     for (;;) {
@@ -5419,7 +5420,7 @@ void test_stalk_open_full_table_is_emfile(void) {
     int freed = handle_close(p, g_stalk_full_last);
     s64 again = freed == 0 ? sys_open_finish_for_test(p, "/a", 2, 0, false, 0, false, false, NULL)
                            : -1;
-    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    for (int i = 0; i < HANDLE_TEST_LIMIT; i++) (void)handle_close(p, (hidx_t)i);
     ocp_teardown(p);
 
     TEST_EXPECT_EQ(filled > 0, true, "the fill took every free slot");

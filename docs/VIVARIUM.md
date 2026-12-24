@@ -863,12 +863,13 @@ the writing — each of its defects is a decision point here (task #99):
 
 * **It caps the wrong axis.** It rejects any fd ≥ 64 with `EBADF`, justified as
   "the handle would be unreachable through any Thylacine syscall". That was true
-  when `PROC_HANDLE_MAX` was 64; commit `ffcc64b7` split `PROC_HANDLE_MAX` (256,
-  the fd *value* ceiling) from `POLL_MAX_NFDS` (64, the pollfd *array* ceiling)
-  and made it false. The bound belongs on the count of contributing fds.
+  while a handle table had 64 slots; commit `ffcc64b7` split the fd *value*
+  ceiling from `POLL_MAX_NFDS` (64, the pollfd *array* ceiling) and made it false.
+  The bound belongs on the count of contributing fds. (Fixed in pouch 0074.)
 * **It maps `exceptfds` to `POLLPRI`**, which native poll cannot report, so the
   request is silently dropped and a pure-`exceptfds` wait blocks forever.
-* **It forwards `POLLHUP` into the write set**, commented "(Linux semantics)".
+* **It forwards `POLLHUP` into the write set** (fixed in pouch 0075, with the
+  count below), commented "(Linux semantics)".
   Linux's `POLLOUT_SET` is `POLLOUT|POLLERR`; `POLLHUP` is in `POLLIN_SET` only.
   The asymmetry is not an oversight — a peer that hung up leaves data readable,
   while writing to it is an error rather than a completion.

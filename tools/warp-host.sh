@@ -21,6 +21,7 @@
 #   tools/warp-host.sh gap-late   # does a device that answers every command of the gap late keep the next compositor out?
 #   tools/warp-host.sh pair-restart  # does a Lictor started after one that was ended serve the display and no Vulkan? (venus)
 #   tools/warp-host.sh ring-late  # does a ring a program maps keep the next compositor out? (venus)
+#   tools/warp-host.sh handles    # 4096 live buffers, a handle each in the compositor and in Lictor, then a new client
 #   tools/warp-host.sh readback  # Warp-C C-6 gate: the compositor readback arm is fenced + deferred under a deep queue (+ the F2b measurement)
 #   tools/warp-host.sh p1b       # GPU-DESIGN 4.5.4: does ctx_attach permit a cross-context blit? (host-side, no guest)
 #   tools/warp-host.sh p2        # GPU-DESIGN 4.5.4: does the blit observe the client's FINISHED frame? (host-side)
@@ -840,6 +841,14 @@ img)
         echo "W-3c-2 PRESENTABLE DIRECT-ARM GATE: UNVERIFIED"
         exit 1
     fi
+    # A closed window's withdrawn image: the client's word and the scenario's,
+    # which asks for the compositor's lines of the scene and of the disable.
+    if grep -q "IMG-CLOSE PASS (" "$out" && grep -q "PASS: warp-img-close" "$out"; then
+        echo "CLOSED WINDOW'S IMAGE GATE: VERIFIED"
+    else
+        echo "CLOSED WINDOW'S IMAGE GATE: UNVERIFIED"
+        exit 1
+    fi
     ;;
 ring-host3d)
     out="$REPO_ROOT/build/warp-ring-host3d.log"
@@ -881,6 +890,20 @@ ring-xproc)
         echo "WARP-6 V-3b-2 XPROC GATE: VERIFIED"
     else
         echo "WARP-6 V-3b-2 XPROC GATE: UNVERIFIED (need WARP-RING-XPROC PASS + the scenario pass line)"
+        exit 1
+    fi
+    ;;
+handles)
+    out="$REPO_ROOT/build/warp-handles.log"
+    ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=20 "$HOST" "cd $RREPO && ${RENV}expect tools/warp/warp-handles.exp" | tee "$out" || true
+    echo "== handles verdict =="
+    # Vote M116: every buffer the GPU seam admits, each a handle in the compositor
+    # and in Lictor, and a new client still served. The "PASS (" paren is only in
+    # the guest's own line, never in a harness diagnostic's echo of the token.
+    if grep -q "WARP-HANDLES PASS (" "$out" && grep -q "PASS: warp-handles" "$out"; then
+        echo "HANDLE TABLE GATE: VERIFIED"
+    else
+        echo "HANDLE TABLE GATE: UNVERIFIED"
         exit 1
     fi
     ;;

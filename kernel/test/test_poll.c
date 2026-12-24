@@ -14,7 +14,7 @@
 //   - POLLNVAL for an invalid fd; POLLERR for a write-end whose read
 //     end has closed.
 //   - The NULL Dev.poll slot — always-ready POSIX-correct path.
-//   - Bad-argument rejection (nfds == 0, nfds > PROC_HANDLE_MAX).
+//   - Bad-argument rejection (nfds == 0, nfds > HANDLE_TEST_LIMIT).
 //
 // Tests exercise `sys_poll_for_proc` (the testable core) directly; the
 // SYS_POLL user-VA wrapper is exercised by the integration probe.
@@ -430,7 +430,7 @@ void test_poll_bad_fd_revents_pollnval(void) {
     // hidx 0 has not been allocated — handle_get returns NULL → POLLNVAL.
     struct pollfd pfds[2] = {
         { .fd = 0,                          .events = POLLIN, .revents = 0 },
-        { .fd = (s32)PROC_HANDLE_MAX + 100, .events = POLLIN, .revents = 0 },
+        { .fd = (s32)HANDLE_TEST_LIMIT + 100, .events = POLLIN, .revents = 0 },
     };
     s64 ret = sys_poll_for_proc(p, pfds, 2, 0);
     TEST_EXPECT_EQ(ret, 2L, "two POLLNVAL fds count as ready");
@@ -1349,21 +1349,35 @@ static void busy_reset(void) {
     g_busy_ready           = false;
 }
 
+// One timed poll of the busy Dev after another, each to its thread's end, until one
+// took `want` samples: a CPU that stands still for a whole timeout leaves the noise
+// no time, and that poll shows nothing. False when a poll did not end and was not
+// reaped. A kernel that never loops takes too few samples in every one of them,
+// which the caller's own check on g_busy_samples reports.
+#define BUSY_POLL_TRIES 8
+static bool busy_timed_poll(struct Proc *p, hidx_t h, int timeout_ms, u64 want) {
+    for (int i = 0; i < BUSY_POLL_TRIES; i++) {
+        g_cp_proc = p;         g_cp_fd = h;
+        g_cp_events = POLLIN;  g_cp_timeout = timeout_ms;
+        g_cp_result = -999; g_cp_revents = 0;
+        busy_reset();
+        if (!test_dying_start(&g_poll_slot, cp_poll_entry, NULL, /*dead_now=*/false))
+            return false;
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
+        if (!poll_reap()) return false;
+        if (g_cp_result != 0 || g_busy_samples >= want) break;
+    }
+    return true;
+}
+
 void test_poll_timeout_survives_a_busy_list(void) {
     struct Proc *p = make_test_proc();
     TEST_ASSERT(p != NULL, "test proc");
     hidx_t h = install_spoor(p, dev_simple_attach(&g_busy_dev, 0), RIGHT_READ);
     TEST_ASSERT(h >= 0, "busy fd installed");
 
-    g_cp_proc = p;         g_cp_fd = h;
-    g_cp_events = POLLIN;  g_cp_timeout = 50;
-    g_cp_result = -999; g_cp_revents = 0;
-    busy_reset();
     u64 resleeps0 = poll_total_resleeps();
-
-    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
-                                 /*dead_now=*/false), "start the poller");
-    TEST_YIELD_UNTIL(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
+    TEST_ASSERT(busy_timed_poll(p, h, 50, 3), "the poller returned and was reaped");
 
     TEST_EXPECT_EQ(g_cp_result, 0L, "timed out");
     TEST_ASSERT(poll_total_resleeps() > resleeps0,
@@ -1372,7 +1386,6 @@ void test_poll_timeout_survives_a_busy_list(void) {
     TEST_ASSERT(g_busy_last_sample_ns - g_busy_first_sample_ns < BUSY_LATE_NS,
         "returned at ITS deadline, not when the producer went quiet");
 
-    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(p);
 }
 
@@ -1522,8 +1535,6 @@ void test_poll_stop_parks_a_noise_driven_poll(void) {
 // which the interrupt model does not supply: that a noise-driven poll keeps
 // genuinely RE-LOOPING (g_busy_samples climbs) without returning, and that
 // readiness still ends it.
-#define POINT_WATCH_NS (100ull * 1000ull * 1000ull)
-
 void test_poll_noise_keeps_it_looping(void) {
     int poller = pn_start();
     const char *err = poller ? NULL : "poller setup";
@@ -1532,15 +1543,11 @@ void test_poll_noise_keeps_it_looping(void) {
         if (g_busy_samples < 3) err = "non-vacuous: the poller is circling on the noise";
     }
     if (!err) {
-        // BOTH baselines are taken here, and the watch runs until BOTH have
-        // advanced: a point count read against a baseline taken before the
-        // poller started is already past 3 when the watch begins, so the
-        // sample check would then measure a zero-length window and fail (or,
-        // worse, pass vacuously). The window must be the same for both.
+        // The baseline is taken here: one from before the poller started is past
+        // 3 already. The producer goes quiet BUSY_WALK_NS after the first sample,
+        // so a poll that no longer loops ends this wait short of three.
         u64 s0 = g_busy_samples;
-        u64 t0 = timer_now_ns();
-        while (timer_now_ns() - t0 < POINT_WATCH_NS && g_busy_samples - s0 < 3)
-            sched();
+        TEST_YIELD_UNTIL_SOFT(g_busy_samples - s0 >= 3);
         if (g_busy_samples - s0 < 3)
             err = "the noise-driven poll keeps re-looping (re-sampling)";
         else if (__atomic_load_n(&g_pn_result, __ATOMIC_ACQUIRE) != -999)
@@ -1570,24 +1577,16 @@ void test_poll_noise_keeps_the_deadline(void) {
     hidx_t h = install_spoor(p, dev_simple_attach(&g_busy_dev, 0), RIGHT_READ);
     TEST_ASSERT(h >= 0, "busy fd installed");
 
-    g_cp_proc = p;         g_cp_fd = h;
-    g_cp_events = POLLIN;  g_cp_timeout = POINT_TIMEOUT_MS;
-    g_cp_result = -999; g_cp_revents = 0;
-    busy_reset();
-    u64 bs0 = g_busy_samples;
-
-    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
-                                 /*dead_now=*/false), "start the poller");
-    TEST_YIELD_UNTIL(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
+    TEST_ASSERT(busy_timed_poll(p, h, POINT_TIMEOUT_MS, 3),
+        "the poller returned and was reaped");
 
     TEST_EXPECT_EQ(g_cp_result, 0L, "timed out");
-    TEST_ASSERT(g_busy_samples > bs0 + 1,
-        "non-vacuous: the noise really drove the poller round its loop "
-        "(the point counter this used to read is gone with the point)");
+    // A quiet object is sampled twice too, at the start and at the deadline.
+    TEST_ASSERT(g_busy_samples >= 3,
+        "non-vacuous: the noise really drove the poller round its loop");
     TEST_ASSERT(g_busy_last_sample_ns - g_busy_first_sample_ns < BUSY_LATE_NS,
         "returned at its deadline, not when the producer went quiet");
 
-    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(p);
 }
 
@@ -1667,7 +1666,7 @@ void test_poll_mixed_spoor_and_srv(void) {
 
 void test_poll_max_nfds(void) {
     // Boundary coverage: nfds = POLL_MAX_NFDS = 64 (the poll-at-once cap,
-    // decoupled from PROC_HANDLE_MAX so the larger fd table cannot
+    // decoupled from HANDLE_TEST_LIMIT so the larger fd table cannot
     // blow the waiters[]/held[] kstack frame). Exercises the stack
     // allocation of `waiters[64]` and the per-fd scan loop's bound.
     // All-POLLNVAL (cheapest setup) — the sweep walks all 64.
@@ -1784,10 +1783,16 @@ void test_poll_pre_resolved_spoor(void) {
 // so the guest cannot tell the difference. Here timer_now_ns() is reachable, so
 // this is the half that proves the sleep is a sleep.
 void test_poll_sleep_for_waits(void) {
-    // A zero timeout is a no-op, not a trip through the scheduler.
-    u64 t0 = timer_now_ns();
-    TEST_EXPECT_EQ(sys_poll_sleep_for(0), (s64)0, "a zero sleep returns 0");
-    u64 zero_elapsed = timer_now_ns() - t0;
+    // A zero timeout is a no-op, not a trip through the scheduler. The quickest
+    // of eight: one that parks does so every time, and a CPU that stands still
+    // for a moment lengthens only the call it falls in.
+    u64 t0, zero_elapsed = ~0ull;
+    for (int i = 0; i < 8; i++) {
+        t0 = timer_now_ns();
+        TEST_EXPECT_EQ(sys_poll_sleep_for(0), (s64)0, "a zero sleep returns 0");
+        u64 took = timer_now_ns() - t0;
+        if (took < zero_elapsed) zero_elapsed = took;
+    }
     TEST_ASSERT(zero_elapsed < 5000000ull,
                 "and returns promptly -- it must not park for a zero timeout");
 

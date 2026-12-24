@@ -213,6 +213,17 @@ machine where that is fewer, and a child inherits its parent's limit. A thread
 past the limit is refused with `EAGAIN`, and one the pool cannot hold with
 `ENOMEM`. Processes of the kernel's own principal have no thread limit.
 
+A process refers to each open file, pipe, connection and shared memory object
+through a handle, which a program built for POSIX sees as a file descriptor. A
+process may hold 4096 handles at once, and a process of the kernel's own
+principal 16384. A program written for Linux may hold 1024, the highest number
+of descriptors that its `select` can describe. A call that would make a handle
+past the limit is refused with `EMFILE`, and the handles already held stay
+usable. The table of handles grows by 128 at a time and keeps its size until the
+process exits. The first 768 are part of the cost of every process. Each further
+128 take one page from the pool, and a page that the pool cannot supply is
+refused with `ENOMEM`.
+
 Page tables are charged to the address space when they are installed and
 reclaimed when they empty. A file page is charged to each process that maps it.
 The page map's index pages are charged with the pages they index. `peak` only

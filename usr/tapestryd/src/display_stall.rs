@@ -1,8 +1,9 @@
 // The stall lever's display half (`thylacine.test-latch-dead`), as state.
 //
-// A display event for a host of one of three heights aims one shot at a step
+// A display event for a host of one of four heights aims one shot at a step
 // of the mode change it leads to: the change's first bind, the bind of the
-// switch to direct that follows it, or the EDID query it ends with. The step
+// switch to direct that follows it, or the EDID query it ends with; or at the
+// next command that turns the display off, while that host stands. The step
 // takes the shot just before it runs. One shot a size, so the asking that
 // follows a stall is not stalled too; and a shot never outlives the display
 // it was aimed by, so one the change did not reach is spent on nothing.
@@ -12,12 +13,14 @@
 pub const MODE_H: u32 = 797;
 pub const SWITCH_H: u32 = 787;
 pub const EDID_H: u32 = 1277;
+pub const OFF_H: u32 = 777;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Mode,
     Switch,
     Edid,
+    Off,
 }
 
 #[derive(Debug)]
@@ -43,6 +46,7 @@ impl Aim {
             MODE_H => Some(Step::Mode),
             SWITCH_H => Some(Step::Switch),
             EDID_H => Some(Step::Edid),
+            OFF_H => Some(Step::Off),
             _ => return,
         };
         self.host = host;
@@ -79,7 +83,7 @@ mod tests {
 
     #[test]
     fn a_shot_aimed_by_one_display_is_not_taken_at_another() {
-        for (h, step) in [(SWITCH_H, Step::Switch), (EDID_H, Step::Edid)] {
+        for (h, step) in [(SWITCH_H, Step::Switch), (EDID_H, Step::Edid), (OFF_H, Step::Off)] {
             let mut a = Aim::new();
             a.aim((1920, h), true);
             a.changed(true);
@@ -134,6 +138,9 @@ mod tests {
         a.aim((4, SWITCH_H), true);
         a.changed(true);
         assert!(a.take(Step::Switch));
+        a.aim((5, OFF_H), true);
+        a.changed(false);
+        assert!(!a.take(Step::Off));
     }
 
     #[test]
@@ -142,6 +149,7 @@ mod tests {
         a.aim((5, EDID_H), true);
         assert!(!a.take(Step::Mode));
         assert!(!a.take(Step::Switch));
+        assert!(!a.take(Step::Off));
         assert!(a.take(Step::Edid));
         assert!(!a.take(Step::Edid));
         // A new aiming spends a shot the display before left.

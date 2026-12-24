@@ -110,6 +110,7 @@ use libthyla_rs::{
     T_SRV_PEER_FLAG_CONSOLE_OWNER, T_SRV_PEER_FLAG_CONSOLE_RENDERER,
 };
 use tapestryd::skein::{self, Seg};
+use tapestryd::bound::Bound;
 use tapestryd::motion::AbsBase;
 use tapestryd::owed::{Debt, Owed, Push};
 use tapestryd::va::VaWindow;
@@ -272,7 +273,7 @@ pub(crate) const MAX_WARP_CTXS: usize = lictor::limits::MAX_WARP_CTXS;
 /// 64 KiB is exactly the 64 MiB envelope. Exposed to clients as ctl
 /// `bo-cap` (the prover's churn discriminator derives from it rather
 /// than hardcoding).
-const MAX_WARP_BOS_PER_CTX: usize = 1024;
+const MAX_WARP_BOS_PER_CTX: usize = lictor::limits::CTX_BUFFERS;
 
 /// V-3b-3c-2: per-ctx live HOST_VISIBLE device-memory (`mem/<handle>`) slots.
 /// A Venus app allocates a VkDeviceMemory per HOST_VISIBLE mapping (staging /
@@ -308,6 +309,18 @@ const MAX_WARP_MEMS_PER_CTX: usize = 256;
 /// per ctx.
 const MAX_WARP_IMGS_PER_CTX: usize = 16;
 const _: () = assert!(MAX_WARP_MEMS_PER_CTX + WARP_RINGS_PER_CTX + MAX_WARP_IMGS_PER_CTX == lictor::limits::CTX_HOST_OBJECTS);
+// What the broker's ledger holds of this daemon's own: two generations of every surface;
+// for each client's context its two device contexts, its rings in guest memory and two
+// probe pairs, one of them a wedged context's; the convention probe's contexts; and the
+// screens, probes and contexts of the daemon itself.
+const _: () = assert!(
+    2 * MAX_SURFACES * WEAVE_SLOTS as usize
+        + MAX_WARP_CTXS * (2 + WARP_RINGS_PER_CTX + 2 * 2)
+        + CONV_PROBE_CTX_SPAN as usize
+        + 16
+        <= lictor::limits::COMPOSITOR_OBJECTS,
+    "the compositor's own objects must fit in the part of the ledger that no program takes"
+);
 /// A client's answer when Lictor did not make a host object. Out of memory says
 /// that nothing was installed, and the client may use its handle again.
 fn host_mint_errno(e: Error) -> u32 {
@@ -1645,7 +1658,7 @@ enum Followed {
 /// teardown's unbind, once on its own exit path). The tracking is restored to
 /// `Boot` afterwards while the device is disabled, which is the honest state:
 /// behaviorally identical (both reconcile arms treat Boot as nothing-bound,
-/// and `bound_res = 0` agrees with the device), cosmetically not.
+/// and an empty `bound` agrees with the device), cosmetically not.
 #[derive(Clone, Copy, PartialEq)]
 enum Scanout {
     Boot,
@@ -1961,16 +1974,17 @@ pub struct Comp {
     next_ordered: u64,
     screen: Option<Screen>,
     scanout: Scanout,
-    /// Warp-4: the resource id the DEVICE is taken to scan out (0 = none/
-    /// disabled): that of the last bind that was accepted, or 0 after a
+    /// Warp-4: what the DEVICE is taken to scan out: the resource of the last
+    /// bind that was accepted, and the surface it is a frame of; none after a
     /// disable, accepted or not. Read as knowledge through `scans`.
     /// `scanout` is the mode-machine's INTENT; this is the
     /// device's truth -- they diverge across the soft-Off windows (the
     /// 1037-style defer keeps the old pixels bound until the next
     /// present-COMPLETE). The GL death-falls key on THIS: an unref of the
     /// scanned-out resource is the one order the display cannot survive,
-    /// and only the device truth can name which resource that is.
-    bound_res: u32,
+    /// and only the device truth can name which resource that is. So does a
+    /// surface's retire: only this knows whose picture is still up.
+    bound: Bound,
     /// Paces `bind_pump` while the device is not known to scan what is
     /// shown.
     bind_again: display::Backoff,
@@ -2195,7 +2209,7 @@ pub struct Comp {
     /// `say!`, so "the same leak posture as BOs" was false in the one
     /// respect that BOUNDS the damage -- a BO is leak-then-reclaim, the
     /// probe was leak-and-forget, and a client can drive one wedge per
-    /// FENCE_ABANDON_MS against `PROC_HANDLE_MAX` in the process that IS
+    /// FENCE_ABANDON_MS against the handle limit of the process that IS
     /// the console.
     ///
     /// An `Option`, not a `Vec`, is the exact shape, and that is what keeps
@@ -2921,7 +2935,7 @@ impl Comp {
             next_ordered: 1,
             screen: None,
             scanout: Scanout::Boot,
-            bound_res: 0,
+            bound: Bound::NONE,
             bind_again: display::Backoff::new(),
             owed: Owed::new(),
             owe_again: display::Backoff::new(),
@@ -3392,17 +3406,17 @@ impl Comp {
     /// scans is the one order the display cannot survive. The reason the
     /// unconditional tails were safe is a MODE-MACHINE argument, not a
     /// local one -- every reachable resize transits Composed (Direct
-    /// implies display-sized implies same-size offers), where bound_res
-    /// is the screen resource -- so the guard carries the safety locally
+    /// implies display-sized implies same-size offers), where `bound`
+    /// is the screen's resource -- so the guard carries the safety locally
     /// against the day display-resize work changes the mode machine: a
-    /// displaced generation still naming bound_res stays parked
+    /// displaced generation still on the display stays parked
     /// (pinned-but-safe) for a later completion to drain.
     fn release_displaced_gen(&mut self, n: usize) {
-        let scanned = self.bound_res != 0
+        let scanned = self.bound.res() != 0
             && self
                 .surf(n)
                 .and_then(|s| s.old_weave.as_ref())
-                .map_or(false, |(_, old_res)| old_res.contains(&self.bound_res));
+                .map_or(false, |(_, old_res)| old_res.contains(&self.bound.res()));
         if scanned {
             return;
         }
@@ -3439,9 +3453,9 @@ impl Comp {
         self.surface_target(n).is_some() && self.surf(n).is_some_and(|s| !s.backgrounded)
     }
     fn storage_unbound(&self, n: usize) -> bool {
-        self.surf(n).is_some_and(|s| s.gl_src.is_none() && (self.bound_res == 0 ||
-            (!s.res_ids.contains(&self.bound_res) && !s.old_weave.as_ref()
-                .is_some_and(|(_, ids)| ids.contains(&self.bound_res)))))
+        self.surf(n).is_some_and(|s| s.gl_src.is_none() && (self.bound.res() == 0 ||
+            (!s.res_ids.contains(&self.bound.res()) && !s.old_weave.as_ref()
+                .is_some_and(|(_, ids)| ids.contains(&self.bound.res())))))
     }
     fn storage_sync(&mut self) {
         let mut wedged = Vec::new();
@@ -6577,6 +6591,7 @@ impl Comp {
             StallStep::Mode => "the mode's bind",
             StallStep::Switch => "the bind of the switch to direct",
             StallStep::Edid => "the display's EDID",
+            StallStep::Off => "the disable",
         };
         if self.gpu.test_stall_shot() {
             say!("tapestryd: test-latch-dead: {} retires past its deadline", what);
@@ -6671,12 +6686,12 @@ impl Comp {
         Followed::Done
     }
 
-    /// Is the device known to scan `res`? `bound_res` is what it is taken
+    /// Is the device known to scan `res`? `bound` is what it is taken
     /// to scan, by the last bind that was accepted, and that is knowledge
     /// only while no scanout command since was sent and left unanswered:
     /// one that was may still be executed (the proxy's `scanout_unsettled`).
     fn scans(&self, res: u32) -> bool {
-        !self.gpu.scanout_unsettled && self.bound_res == res
+        !self.gpu.scanout_unsettled && self.bound.res() == res
     }
 
     /// Is the device known to scan the screen, where the display is
@@ -6714,7 +6729,7 @@ impl Comp {
             }
             return false;
         }
-        self.bound_res = res;
+        self.bound = Bound::own(res);
         // After the bind, as in `reconcile` (#57): a flush reaches only a
         // scanout bound to the resource.
         self.screen_show(res, Rect { x: 0, y: 0, w, h });
@@ -6738,14 +6753,17 @@ impl Comp {
     /// to scan what is shown. Composed: the screen is bound again, which
     /// nothing else would do -- a display that stays composed never binds
     /// its screen a second time. Direct: the client is asked to draw, and
-    /// its present binds (`scans`). Paced by `display::Backoff` for as
-    /// long as it takes.
+    /// its present binds (`scans`). Off: the disable is sent again. Paced
+    /// by `display::Backoff` for as long as it takes.
     pub fn bind_pump(&mut self) {
         let owed = match self.scanout {
             Scanout::Composed => !self.composed_bound(),
             Scanout::Direct(_) => self.gpu.scanout_unsettled,
-            // Nothing is shown: there is nothing to put right.
-            Scanout::Boot | Scanout::Off => false,
+            // Nothing is meant to be shown. A bind or a disable that was not
+            // answered may leave a picture up all the same; a switch that is
+            // pending binds over it.
+            Scanout::Off => self.gpu.scanout_unsettled && self.pending_direct.is_none(),
+            Scanout::Boot => false,
         };
         if !owed {
             self.bind_again.reset();
@@ -6771,6 +6789,13 @@ impl Comp {
                     self.retire(n);
                 }
             }
+            Scanout::Off => {
+                if self.display_disable() {
+                    say!("tapestryd: scanout off, late");
+                } else {
+                    self.bind_again.failed(now_ms);
+                }
+            }
             _ => {
                 let _ = self.composed_bind_holds();
             }
@@ -6794,7 +6819,7 @@ impl Comp {
     /// flush reaches no display, so a stall that keeps one owes nothing.
     fn direct_show(&mut self, res: u32, r: Rect) {
         let kept = self.gpu.flush(res, r.x, r.y, r.w, r.h).is_err() && self.stall_kept();
-        if kept && res == self.bound_res {
+        if kept && res == self.bound.res() {
             self.owed.direct(res);
         }
     }
@@ -6806,7 +6831,7 @@ impl Comp {
     pub fn owed_pump(&mut self) {
         let shown = match self.scanout {
             Scanout::Composed => self.owed.owes_composed() && self.composed_bound(),
-            Scanout::Direct(_) => self.owed.owes_direct(self.bound_res) && self.scans(self.bound_res),
+            Scanout::Direct(_) => self.owed.owes_direct(self.bound.res()) && self.scans(self.bound.res()),
             Scanout::Boot | Scanout::Off => false,
         };
         if !shown && !self.draws_owed {
@@ -7050,7 +7075,7 @@ impl Comp {
             }
             // The device now scans new.res (zeroed; reconcile's structural
             // repaint fills it this dispatch); old.res is no longer bound.
-            self.bound_res = new.res;
+            self.bound = Bound::own(new.res);
         }
         // Held pushes reference the OLD geometry/screen; a deferred push
         // against the new one would land wrong bytes at wrong rects. The
@@ -8914,7 +8939,12 @@ impl Comp {
                     say!("tapestryd: scanout off clears pending-direct");
                 }
                 self.pending_direct = None;
-                if self.scanout != Scanout::Off && self.scanout != Scanout::Boot {
+                // A source switch reads Off with the old picture still up.
+                if (self.scanout != Scanout::Off && self.scanout != Scanout::Boot)
+                    || self.bound != Bound::NONE
+                {
+                    #[cfg(feature = "test-mode")]
+                    self.test_stall_shot(StallStep::Off);
                     self.display_disable(); // round-4 F1: condemn-on-refusal
                     self.scanout = Scanout::Off;
                 }
@@ -9043,7 +9073,7 @@ impl Comp {
                     #[cfg(feature = "test-mode")]
                     self.test_stall_shot(StallStep::Mode);
                     if self.gpu.set_scanout(sres, dw, dh).is_ok() {
-                        self.bound_res = sres;
+                        self.bound = Bound::own(sres);
                         say!(
                             "tapestryd: scanout composed ({}x{}) res {} bound",
                             dw,
@@ -9052,7 +9082,7 @@ impl Comp {
                         );
                     } else {
                         // The composed state is entered all the same (the
-                        // arms below compose into the screen); `bound_res`
+                        // arms below compose into the screen); `bound`
                         // does not name the screen, and `bind_pump` asks
                         // again.
                         say!(
@@ -10007,42 +10037,26 @@ impl Comp {
             // leave scanout still referencing n's resource -- a want of
             // Direct(survivor) (deferred to the survivor's present, F16)
             // and a degraded Composed entry (screen alloc failed) -- so
-            // force it away explicitly in both.
+            // force it away explicitly in both. And its picture can be up
+            // under no intent: the client named another source, or withdrew
+            // the one it had, and never presented again. Its consent then
+            // says nothing of what is on the display; `bound` does. (An
+            // adopted resource is its context's to free; only the binding is
+            // ours.)
             if self.pending_direct == Some(n) {
                 self.pending_direct = None;
             }
             self.reconcile();
-            if self.scanout == Scanout::Direct(n) {
+            let direct = self.scanout == Scanout::Direct(n);
+            if direct || self.bound.shows(n) {
+                #[cfg(feature = "test-mode")]
+                if !direct {
+                    say!("tapestryd: surface {} retired: its picture, res {}, leaves the display", n, self.bound.res());
+                }
                 self.display_disable(); // round-4 F1: condemn-on-refusal
-                self.scanout = Scanout::Off;
-            }
-            // Warp-4: a GL-adopted scanout can survive the arms above --
-            // the soft-Off retarget window leaves the DEVICE bound to the
-            // adopted BO while `scanout` already reads Off. If the device
-            // still shows a BO consented to THIS surface incarnation,
-            // unbind: the display must not outlive the surface it was
-            // granted to. (The BO itself is the ctx's to free; only the
-            // binding is ours.)
-            let gl_bound = self.bound_res != 0
-                && self.warp_ctxs.iter().flatten().any(|c| match c.present_to {
-                    Some((sl, g, src)) if sl == n && g == s.gen => match src {
-                        PresentSrc::Bo(bp) => c
-                            .bos
-                            .iter()
-                            .flatten()
-                            .any(|b| b.pub_id == bp && b.res_id == self.bound_res),
-                        // W-3c-2: a display-bound presentable dies with the
-                        // surface it was granted to, same as a BO.
-                        PresentSrc::Img(ip) => c
-                            .imgs
-                            .iter()
-                            .flatten()
-                            .any(|i| i.pub_id == ip && i.res_id == self.bound_res),
-                    },
-                    _ => false,
-                });
-            if gl_bound {
-                self.display_disable(); // round-4 F1: condemn-on-refusal
+                if direct {
+                    self.scanout = Scanout::Off;
+                }
             }
             // (4) The GPU resources die before their backing -- all
             // WEAVE_SLOTS of them (C-2d-b), or a retire leaks every slot but
@@ -12057,12 +12071,12 @@ impl Comp {
     /// spec's `PPresentBind` (specs/tapestry_present.tla). Post-bind full
     /// flush per #57 on both: a flush issued before the bind is dropped by
     /// spec, and cocoa's same-size surface replace renders nothing.
-    fn direct_bind_adopted(&mut self, g: &GlAdopt, w: u32, h: u32) -> bool {
+    fn direct_bind_adopted(&mut self, n: usize, g: &GlAdopt, w: u32, h: u32) -> bool {
         let ok = match g.kind {
             AdoptSrc::Bo => {
                 let k = self.gpu.set_scanout(g.res_id, w, h).is_ok();
                 if k {
-                    self.bound_res = g.res_id;
+                    self.bound = Bound::surface(g.res_id, n);
                     self.direct_show(g.res_id, Rect { x: 0, y: 0, w, h });
                 }
                 k
@@ -12077,7 +12091,7 @@ impl Comp {
                 .is_ok(),
         };
         if ok {
-            self.bound_res = g.res_id;
+            self.bound = Bound::surface(g.res_id, n);
             // The answer is the bind's. A stall inside an accepted pair met
             // its flush.
             if self.stall_kept() {
@@ -12150,7 +12164,7 @@ impl Comp {
         let t0 = Instant::now();
         if self.pending_direct == Some(n) {
             let tb = Instant::now();
-            let bound = self.direct_bind_adopted(&g, w, h);
+            let bound = self.direct_bind_adopted(n, &g, w, h);
             let bns = tb.elapsed().as_nanos() as u64;
             self.cost_add_ns(Cost::PokeBind, bns);
             #[cfg(feature = "test-mode")]
@@ -12181,7 +12195,7 @@ impl Comp {
             }
         } else if self.scanout == Scanout::Direct(n) {
             // The steady state is one PAINT per poke. A rotating swapchain
-            // makes bound_res never match, so the bind arm runs per frame
+            // makes `bound` never match, so the bind arm runs per frame
             // -- and direct_bind_adopted already flushes internally on
             // success (its switch-case contract), so an outer flush after
             // it would paint the SAME res at the SAME geometry twice: the
@@ -12193,7 +12207,7 @@ impl Comp {
             // included); PokeFlush counts re-pokes alone.
             if !self.scans(g.res_id) {
                 let tb = Instant::now();
-                let ok = self.direct_bind_adopted(&g, w, h);
+                let ok = self.direct_bind_adopted(n, &g, w, h);
                 let bns = tb.elapsed().as_nanos() as u64;
                 self.cost_add_ns(Cost::PokeBind, bns);
                 #[cfg(feature = "test-mode")]
@@ -12251,7 +12265,7 @@ impl Comp {
     /// condemn net's PRODUCER side as centralised as `resource_unref`'s
     /// defer side. Before this, the refusal leg was wired at exactly ONE of
     /// four disable sites; the three raw ones (reconcile's Off arm, both
-    /// `retire` arms) discarded the verdict and zeroed `bound_res` -- which
+    /// `retire` arms) discarded the verdict and zeroed `bound` -- which
     /// also BLINDED the guarded path behind them, because conn teardown
     /// retires surfaces BEFORE warp ctxs, so the later eviction scans
     /// compared against the already-zeroed field, and `wimg_teardown`'s
@@ -12260,15 +12274,15 @@ impl Comp {
     /// teardown path in the system (a client dying with a bound source).
     ///
     /// A refused disable CONDEMNS the still-scanned resource BEFORE
-    /// `bound_res` is zeroed, so any later unref -- any owner, any path --
-    /// defers instead of handing the display freed memory. `bound_res` is
+    /// `bound` is zeroed, so any later unref -- any owner, any path --
+    /// defers instead of handing the display freed memory. `bound` is
     /// cleared either way: safety rests on the condemn, not the field, and
     /// the stale scanout is harmless (old pixels until `reconcile`
     /// establishes a new one). Reported HERE rather than at any caller
     /// (round-2 F2's rule): a report the callee emits is one no caller can
     /// forget.
     fn display_disable(&mut self) -> bool {
-        let old = self.bound_res;
+        let old = self.bound.res();
         let (dw, dh) = (self.gpu.width, self.gpu.height);
         let ok = self.gpu.set_scanout(0, dw, dh).is_ok();
         if !ok && old != 0 {
@@ -12297,12 +12311,12 @@ impl Comp {
                 );
             }
         }
-        self.bound_res = 0;
+        self.bound = Bound::NONE;
         ok
     }
 
     fn gl_evict_res(&mut self, res_id: u32) -> bool {
-        if res_id == 0 || self.bound_res != res_id {
+        if res_id == 0 || self.bound.res() != res_id {
             return true; // nothing bound to this resource: vacuously unbound
         }
         let unbound = self.display_disable();
@@ -13374,7 +13388,7 @@ impl Comp {
                 ctx_pub,
                 conn,
                 if share { Self::WDIAG_HOST_SHARE } else { Self::WDIAG_DEV_CREATE },
-                if share { "host-share" } else { "dev-create" },
+                &alloc::format!("dev-create {:?}, target", e),
                 target as i64,
                 format,
                 w,
@@ -14949,7 +14963,7 @@ impl Comp {
     ///   (1) If the display currently names this resource, REBIND AWAY FIRST.
     ///       `gl_evict_res` is the existing discipline for exactly this and
     ///       already does the full job -- device rebind to the boot scanout,
-    ///       `bound_res` cleared, the owning surface re-armed through
+    ///       `bound` cleared, the owning surface re-armed through
     ///       reconcile. Reusing it rather than open-coding a second unbind is
     ///       deliberate: two copies of an ordering rule is how one of them
     ///       rots (#230, by meaning).
@@ -14964,7 +14978,7 @@ impl Comp {
     /// The compose-drain half (the spec's PDrained) has no in-flight class to
     /// drain YET. W-3c-2's Direct adoption reads `imgs` but creates no
     /// pinflight member: the bind is a STANDING binding tracked by
-    /// `Comp.bound_res` (the spec's pbound, unbound below), completed inside
+    /// `Comp.bound` (the spec's pbound, unbound below), completed inside
     /// one dispatch -- no transient compose READ of the presentable exists
     /// anywhere. The W-3d compose arm (the blit-import path) is the FIRST
     /// pinflight producer and MUST add the drain here in the same commit;
@@ -14976,7 +14990,7 @@ impl Comp {
     /// scanout proves the display has moved on (round-2 F3).
     ///
     /// The unbind is issued UNCONDITIONALLY, never gated on the per-object
-    /// `bound` flag. `gl_evict_res` already self-guards on `Comp.bound_res`,
+    /// `bound` flag. `gl_evict_res` already self-guards on `Comp.bound`,
     /// which is the AUTHORITATIVE record of what the device scans out, so the
     /// call is a no-op when this resource is not bound -- while gating on the
     /// per-object copy would make a stale FALSE (the one direction that
@@ -15752,7 +15766,7 @@ impl Comp {
     ///              precondition the next arm needs to mean anything.
     ///   `unbind=`  THE ORDERING WITNESS. Destroy the presentable WHILE THE
     ///              DISPLAY IS BOUND TO IT and observe that the binding was
-    ///              dropped first (`bound_res` back to 0). This is exactly
+    ///              dropped first (`bound` empty again). This is exactly
     ///              the state `tapestry_present_buggy_punbind_skipped.cfg`
     ///              reaches when the PUnbound conjunct is omitted -- the
     ///              display left naming a destroyed resource -- so the arm
@@ -15906,7 +15920,7 @@ impl Comp {
             .set_scanout_blob(res_id, IW, IH, fmt, stride)
             .is_ok();
         if bind_ok {
-            self.bound_res = res_id;
+            self.bound = Bound::own(res_id);
         }
         // W-3c-2a: measure the composed arm's ONLY possible implementation for
         // this class while a presentable actually exists (see the helper).
@@ -15937,8 +15951,8 @@ impl Comp {
         // succeeded (the #212 class).
         let destroy_ok = self.wimg_destroy(img_pub, SELFTEST_CONN).is_ok();
         // THE ORDER ITSELF, not merely the end state (audit F5). Checking
-        // `bound_res == 0` alone catches an OMITTED unbind but passes an
-        // INVERTED one -- unref-then-unbind clears `bound_res` just the same,
+        // an empty `bound` alone catches an OMITTED unbind but passes an
+        // INVERTED one -- unref-then-unbind clears `bound` just the same,
         // and inversion is the display-fatal arrangement. The device-command
         // ticks make the relative order observable: the unbind must have been
         // ISSUED BEFORE the unref, and both must have been issued by THIS
@@ -15947,8 +15961,8 @@ impl Comp {
         let ordered = sseq > seq_before && useq > sseq;
         // AND THE DEVICE MUST HAVE ACCEPTED IT (round-2 F1 [P1]). Order is not
         // success: `set_scanout` stamps its tick at ISSUE, before the wire
-        // response, and `gl_evict_res` clears `bound_res` either way -- so on
-        // a REFUSED unbind `destroy_ok`, `bound_res == 0` and `ordered` were
+        // response, and `gl_evict_res` clears `bound` either way -- so on
+        // a REFUSED unbind `destroy_ok`, an empty `bound` and `ordered` were
         // ALL satisfied and this arm reported `ok` for the exact state
         // `buggy_punbind_skipped` models. Round 1 produced both halves of the
         // observation (F5 the order, F8 the verdict) and wired only the first
@@ -15958,7 +15972,7 @@ impl Comp {
             "n/a"
         } else if refused {
             "REFUSED"
-        } else if destroy_ok && self.bound_res == 0 && ordered {
+        } else if destroy_ok && self.bound.res() == 0 && ordered {
             "ok"
         } else {
             "FAIL"
@@ -16000,7 +16014,7 @@ impl Comp {
                     .map(|i| (i.pub_id, i.res_id));
                 if let Some((pub2, res2)) = r2 {
                     if self.gpu.set_scanout_blob(res2, IW, IH, fmt, stride).is_ok() {
-                        self.bound_res = res2;
+                        self.bound = Bound::own(res2);
                         let refused_at = self.unbind_refused;
                         let unref_at = self.gpu.last_unref_seq;
                         self.gpu.arm_scanout_disable_refusal();
@@ -16034,14 +16048,14 @@ impl Comp {
         } else {
             "n/a"
         };
-        self.bound_res = 0;
+        self.bound = Bound::NONE;
         // DISABLE scanout 0 on every path (audit F10: this is not a
         // "restore" -- `set_scanout` with resource_id 0 DISABLES the scanout,
         // per its own contract; the kernel test pattern does not come back).
         // gl_evict_res already issued the same disable during the teardown,
         // so this covers the arms that never bound.
         let unbind_ok = self.gpu.set_scanout(0, dw, dh).is_ok();
-        self.bound_res = 0;
+        self.bound = Bound::NONE;
         self.scanout = scanout_before;
         self.wctx_finish(slot, false);
         say!(
@@ -16104,7 +16118,7 @@ impl Comp {
                     .flatten()
                     .map(|b| b.res_id)
                     .chain(c.imgs.iter().flatten().map(|i| i.res_id))
-                    .find(|&r| r != 0 && r == self.bound_res),
+                    .find(|&r| r != 0 && r == self.bound.res()),
                 c.present_to.map(|(sl, _, _)| sl),
             )
         });
@@ -16199,7 +16213,7 @@ impl Comp {
                     .flatten()
                     .find(|b| b.pub_id == bo_pub)
                     .map(|b| b.res_id)
-                    .filter(|&r| r != 0 && r == self.bound_res),
+                    .filter(|&r| r != 0 && r == self.bound.res()),
                 match c.present_to {
                     Some((sl, _, PresentSrc::Bo(bp))) if bp == bo_pub => Some(sl),
                     _ => None,
@@ -18867,7 +18881,7 @@ impl Conn {
         }
         if is_wimg(f.path) {
             let id = warp_id(f.path);
-            // `bound` is DERIVED from `Comp.bound_res`, the authoritative
+            // `bound` is DERIVED from `Comp.bound`, the authoritative
             // record of what the device scans out -- never from a per-object
             // copy. W-3c-1 audit F4: the field this replaced was written in
             // exactly one place and cleared in none, so every route by which
@@ -18879,7 +18893,7 @@ impl Conn {
                 Some((_, i)) => (i.res_id, i.w, i.h, i.format, i.stride, i.size, i.blob_id),
                 None => return self.err(tag, p9::E_NOENT),
             };
-            let bound_now = info.0 != 0 && comp.bound_res == info.0;
+            let bound_now = info.0 != 0 && comp.bound.res() == info.0;
             return match warp_fk(f.path) {
                 WIFK_INFO => {
                     // The ACCEPTED shape -- the negotiation's record
@@ -21332,7 +21346,7 @@ impl Conn {
                     AdoptSrc::Bo => "GL",
                     AdoptSrc::Img { .. } => "img",
                 };
-                let bound = comp.direct_bind_adopted(&g, w, h);
+                let bound = comp.direct_bind_adopted(n, &g, w, h);
                 if !bound {
                     comp.bind_kept(n);
                 }
@@ -21410,7 +21424,7 @@ impl Conn {
                     // replace renders nothing -- without this the display
                     // keeps the stale composed frame until later client
                     // damage covers it (the lingering-dead-pane symptom).
-                    comp.bound_res = res;
+                    comp.bound = Bound::surface(res, n);
                     comp.direct_show(res, Rect { x: 0, y: 0, w, h });
                     comp.scanout = Scanout::Direct(n);
                     comp.pending_direct = None;
@@ -21461,11 +21475,11 @@ impl Conn {
                     // an img rebind must be SET_SCANOUT_BLOB.
                     say!(
                         "tapestryd: direct rebind {} -> {}",
-                        comp.bound_res,
+                        comp.bound.res(),
                         g.res_id
                     );
                     let t0 = Instant::now();
-                    if !comp.direct_bind_adopted(&g, w, h) {
+                    if !comp.direct_bind_adopted(n, &g, w, h) {
                         return Err(E_IO);
                     }
                     comp.cost_add(Cost::Scanout, t0);
@@ -21512,7 +21526,7 @@ impl Conn {
                 if comp.gpu.set_scanout(res, w, h).is_err() {
                     return Err(E_IO);
                 }
-                comp.bound_res = res;
+                comp.bound = Bound::surface(res, n);
                 // The #57 post-bind full flush: a same-size surface REPLACE
                 // renders nothing under the cocoa frontend, so a per-rect
                 // flush after a rebind would show the previous slot's frame.
@@ -21852,7 +21866,7 @@ impl Conn {
         // (the spec's RetireDisplaced + ServerRelease). The old claim
         // that "the direct arms target the current resource" was true
         // only by the mode-machine argument (round-6 F2: the 2D pending
-        // arm's REFUSED bind leaves bound_res on the OLD generation, and
+        // arm's REFUSED bind leaves `bound` on the OLD generation, and
         // only Composed-transit reachability kept that state away from
         // this release) -- the helper now carries the guard locally.
         // Quiesce holds by construction (presents complete inside one

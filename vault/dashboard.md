@@ -42,7 +42,7 @@ Generated — do not edit between the markers (`quaestor render`).
 | [[arc-vivarium]] | active | 2 |
 | [[arc-weft]] | active | 4 |
 
-## Open seams: 77
+## Open seams: 76
 
 - [[seam-220-netd-listener-poll]] (sub-netd-server)
 - [[seam-240-lo-redial]] (sub-netd-server)
@@ -99,7 +99,6 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-pouch-forkpty]] (sub-pouch-tty)
 - [[seam-pouch-process-shared]] (sub-pouch-thread)
 - [[seam-pouch-readyfd-aba]] (sub-pouch-net)
-- [[seam-pouch-select-fd-bound]] (sub-pouch-net)
 - [[seam-pouch-sendmsg]] (sub-pouch-net)
 - [[seam-pouch-sigmask-per-thread]] (sub-pouch-signal)
 - [[seam-pouch-sock-single-user]] (sub-pouch-net)
@@ -131,5 +130,5 @@ Generated — do not edit between the markers (`quaestor render`).
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r8]] — B-4 audit round 8: clean; the threaded ring model sees every reason for the second kick
 - 2026-12-23 [[chg-2026-12-23-loom-host-models]] — Loom's ring code runs under real threads on the host, on every build
 - 2026-12-23 [[chg-2026-12-23-loom-ring-ops]] — A Loom ring's operations are its own, and as many as its completion queue has entries
-- 2026-12-15 [[chg-2026-12-15-account-query-fids]] — The memory account counts its fid slots, and ACCOUNT_QUERY version 2 reports them
+- 2026-12-22 [[chg-2026-12-22-bound-picture]] — A closed window's picture leaves the display with it, whatever its client named last
 <!-- generated:end -->

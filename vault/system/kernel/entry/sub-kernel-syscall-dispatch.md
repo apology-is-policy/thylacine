@@ -87,7 +87,7 @@ releases its resource. `devsrv.seat_import_gates` does the same for the import.
 
 ## Every installing call answers EMFILE for a full table (2026-12-10, operator vote M75)
 
-A call that would install a handle into a Proc whose table has no free slot
+A call that would install a handle into a Proc that is at its limit
 answers -T_E_MFILE, the installer's own answer passed up ([[sub-kernel-handle]]):
 SYS_OPEN's core and SYS_WALK_CREATE's (through `sys_open_finish`, which lost its
 per-core `full_rc`), SYS_WALK_OPEN, the pty watch, SYS_PIPE, SYS_HANDLE_DUP, the
@@ -95,6 +95,14 @@ per-core `full_rc`), SYS_WALK_OPEN, the pty watch, SYS_PIPE, SYS_HANDLE_DUP, the
 creates through `allowance_handle_alloc`. They answered the flat -1, or ENOMEM
 (the #80 seam's comment at the walk-open is gone). A revoked allowance answers
 EACCES at the commit, as at the gate (votes M78 and M83, 2026-12-14; above).
+Since the table grows (vote M116, 2026-12-22) the installer has a second answer, -T_E_NOMEM
+when no page is left for the block it needs, and the same sites pass that up. So a site
+returns the number it was given and never writes an errno of its own over it.
+
+**A raw handle argument is compared with `HANDLE_NUMBER_MAX` (65536) before it is narrowed**,
+and never with a limit: which numbers are live is the table's to answer, and a handle held
+since before a limit applied stays good.
+
 A spawn's files go into the child's table inside `rfork_internal`, before the child is
 published. A child that may not hold their memory is refused there: `handle_table_endow`
 answers -T_E_NOMEM, and every spawn that takes files passes it up (I-32,
@@ -1202,7 +1210,7 @@ only write-authority gate there — lives with the Dev registration
 HANDLE_FLAGS_GET / FLAGS_SET / DUP_TO (129-131) are thin `_handler` wrappers
 over `sys_handle_*_in(p, ...)` bodies, so the kernel tests drive the real
 argument checks on a synthetic Proc (`sys_handle_*_for_test`). DUP_TO's
-DUP_LOWEST flag never narrows a floor: one at or past `PROC_HANDLE_MAX` is
+DUP_LOWEST flag never narrows a floor: one at or past `HANDLE_NUMBER_MAX` is
 CLAMPED to it and handed to `handle_dup_posix_checked`, which tests the source
 first and answers the floor EINVAL second -- a closed fd is EBADF whatever the
 floor, and a 64-bit floor such as 2^32+10 cannot alias slot 10. The Linux
@@ -2627,9 +2635,7 @@ The pattern is reserve, do the work that can fail, install last.
   handle-table hold that answers whether the number is reserved
   (`handle_locked_unless_reserved`, [[sub-kernel-handle]]).
 
-`sys_open_kpath_for_proc` still answers -1 for a full table, and
-`spoor_create_install` still answers -ENOMEM; `sys_open_finish` takes each
-core's answer as `full_rc`. The phenotype sites are in [[sub-kernel-vivarium]].
+The phenotype sites are in [[sub-kernel-vivarium]].
 
 ## A shortened call, and the file that refuses one (2026-12-22)
 

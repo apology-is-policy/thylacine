@@ -355,7 +355,7 @@ void test_mycelium_offer_refusals(void) {
     s64 odd   = my_offer(s.a, s.ea, w, MY_R | (RIGHT_ALL + 1));
 
     s64 e1 = my_offer(s.a, -1, w, MY_R), e2 = my_offer(s.a, 900, w, MY_R);
-    s64 e3 = my_offer(s.a, PROC_HANDLE_MAX, w, MY_R), e4 = my_offer(s.a, held, w, MY_R);
+    s64 e3 = my_offer(s.a, HANDLE_NUMBER_MAX, w, MY_R), e4 = my_offer(s.a, held, w, MY_R);
     s64 e5 = my_offer(s.a, w, w, MY_R), e6 = my_offer(s.a, thr, w, MY_R);
     s64 e7 = my_offer(s.a, rd, w, MY_R), e8 = my_offer(s.a, eaR, w, MY_R);
 
@@ -543,6 +543,7 @@ void test_mycelium_claim_refusals(void) {
     (void)mycelium_fail_alloc_for_test(1);
     s64  mem2 = my_take(s.b, s.eb, n, 2);
     bool kept = my_held(s.b, 3) && handle_table_installs(s.b) == inst;
+    handle_table_limit_for_test(s.b, HANDLE_TEST_LIMIT);
     while (handle_alloc(s.b, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) { }
     (void)handle_close(s.b, 500);
     inst = handle_table_installs(s.b);
@@ -574,6 +575,84 @@ void test_mycelium_claim_refusals(void) {
     TEST_ASSERT(still, "and the offer waits on, its maker paying");
     TEST_ASSERT(good >= 0 && at, "control: with room for exactly that much it is claimed");
     TEST_ASSERT(gone == -T_E_NOENT && gone2 == -T_E_NOENT, "once");
+    TEST_ASSERT(my_books_are(&before), "nothing is left");
+}
+
+// A claim into a table without room for it makes a block with both locks dropped, and
+// then asks everything again: the offer or the end may have gone meanwhile.
+struct my_peer {
+    struct Proc *p;
+    hidx_t       close;     // -1: none
+    hidx_t       end;
+    u64          drop;      // an offer waiting at `end`; 0: none
+};
+static void my_peer_turn(void *arg) {
+    struct my_peer *w = arg;
+    if (w->close >= 0) (void)handle_close(w->p, w->close);
+    if (w->drop) (void)my_drop(w->p, w->end, w->drop);
+}
+static bool my_fill_block(struct Proc *p, hidx_t last) {
+    hidx_t h;
+    do h = handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL); while (h >= 0 && h < last);
+    return h == last;
+}
+
+void test_mycelium_claim_grows_the_table(void) {
+    struct my_books before = my_read();
+    struct my_two s;
+    if (!my_two_make(&s, 100, 100)) {
+        my_two_end(&s);
+        TEST_ASSERT(false, "fixture");
+        return;
+    }
+    const hidx_t next = HANDLE_BLOCK_SLOTS;
+    hidx_t h   = (hidx_t)sys_waterhole_for_proc(s.a, PAGE_SIZE, 0);
+    hidx_t eb2 = handle_dup(s.b, s.eb, MY_R);
+    u64    n[2];
+    for (u32 i = 0; i < 2; i++) n[i] = (u64)my_offer_n(s.a, s.ea, h, MY_R, 2);
+    bool fix = h >= 0 && eb2 == 1 && n[0] == 1 && n[1] == 2 && my_fill_block(s.b, next - 1);
+    u64  inst = handle_table_installs(s.b);
+
+    handle_grow_refuse_for_test(s.b);
+    s64  none = my_take(s.b, s.eb, n[0], 2);
+    bool asis = handle_table_installs(s.b) == inst && my_held(s.b, 1) &&
+                !handle_block_present_for_test(s.b, next) &&
+                mycelium_files_live() == before.files + 4;
+
+    struct my_peer drops = { s.b, -1, s.eb, n[0] };
+    handle_grow_hook_for_test(s.b, my_peer_turn, &drops);
+    s64  gone = my_take(s.b, s.eb, n[0], 2);
+    bool grew = handle_block_present_for_test(s.b, next);
+
+    bool full = my_fill_block(s.b, 2 * next - 1);
+    struct my_peer shuts = { s.b, eb2, -1, 0 };
+    handle_grow_hook_for_test(s.b, my_peer_turn, &shuts);
+    s64  shut = my_take(s.b, eb2, n[1], 2);
+    bool held = my_held(s.b, 1);
+
+    s64    good = my_take(s.b, s.eb, n[1], 2);
+    hidx_t two  = g_my_cf[1].fd;
+    bool   paid = my_held(s.b, 2) && my_same_file(s.a, h, s.b, (hidx_t)good) &&
+                  my_same_file(s.a, h, s.b, two);
+
+    // Its one handle left is in the third block, and the next claim finds it there.
+    (void)handle_close(s.b, (hidx_t)good);
+    u64  n3   = (u64)my_offer_n(s.a, s.ea, h, MY_R, 2);
+    s64  more = my_take(s.b, s.eb, n3, 2);
+    bool once = my_held(s.b, 2);
+    my_two_end(&s);
+
+    TEST_ASSERT(fix, "two offers of two files, and a claimer whose block is full");
+    TEST_EXPECT_EQ(none, (s64)-T_E_NOMEM, "a block that cannot be made: ENOMEM");
+    TEST_ASSERT(asis, "nothing is installed, counted or made, and the offer waits on");
+    TEST_EXPECT_EQ(gone, (s64)-T_E_NOENT, "an offer dropped while the block was made: ENOENT");
+    TEST_ASSERT(grew && full, "the block stays for the next");
+    TEST_EXPECT_EQ(shut, (s64)-T_E_BADF, "an end closed while the block was made: EBADF");
+    TEST_ASSERT(held, "and nothing came of it");
+    TEST_EXPECT_EQ(good, (s64)eb2, "then a claim takes the lowest free number");
+    TEST_EXPECT_EQ(two, 2 * next, "and the next, two blocks on");
+    TEST_ASSERT(paid, "one file at both, paid for once");
+    TEST_ASSERT(more == good && once, "a file it has already, in whatever block, costs nothing more");
     TEST_ASSERT(my_books_are(&before), "nothing is left");
 }
 

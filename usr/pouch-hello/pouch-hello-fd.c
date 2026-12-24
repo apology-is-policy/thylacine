@@ -359,8 +359,10 @@ static int leg_dup(void) {
 static int leg_dupfd(void) {
     int fd = open(PROBE, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return fail("dupfd open");
+    // pouch-hello-malloc holds this figure to the kernel's.
+    const int last = getdtablesize() - 1;
     if (!is_free(100) || !is_free(101) || !is_free(110) || !is_free(111) ||
-        !is_free(1023))
+        !is_free(last))
         return fail("dupfd: a probe slot is already open");
     if (fcntl(fd, F_DUPFD, 100) != 100) return fail("F_DUPFD did not land at its free floor");
     if (fcntl(100, F_GETFD) != 0) return fail("F_DUPFD set close-on-exec");
@@ -369,14 +371,14 @@ static int leg_dupfd(void) {
     if (fcntl(fd, F_DUPFD_CLOEXEC, 100) != 101)
         return fail("F_DUPFD_CLOEXEC did not take the next free number above its floor");
     if (fcntl(101, F_GETFD) != FD_CLOEXEC) return fail("F_DUPFD_CLOEXEC left the flag clear");
-    if (fcntl(fd, F_DUPFD, 1023) != 1023) return fail("F_DUPFD at the last slot");
+    if (fcntl(fd, F_DUPFD, last) != last) return fail("F_DUPFD at the last slot");
     errno = 0;
-    if (!refused(fcntl(fd, F_DUPFD, 1023), EMFILE)) return fail("nothing free at or above 1023 not EMFILE");
+    if (!refused(fcntl(fd, F_DUPFD, last), EMFILE)) return fail("nothing free at or above the last slot not EMFILE");
     errno = 0;
-    if (!refused(fcntl(fd, F_DUPFD, 1024), EINVAL)) return fail("F_DUPFD floor past the table not EINVAL");
+    if (!refused(fcntl(fd, F_DUPFD, last + 1), EINVAL)) return fail("F_DUPFD floor past the table not EINVAL");
     errno = 0;
     if (!refused(fcntl(fd, F_DUPFD, -1), EINVAL)) return fail("F_DUPFD negative floor not EINVAL");
-    close(1023);
+    close(last);
     close(101);
     close(100);
     errno = 0;

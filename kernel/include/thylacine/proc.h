@@ -278,8 +278,8 @@ struct Proc {
     // RFNAMEG: shared territory via refcount sharing.
     struct Territory      *territory;
 
-    // P2-Fc: handle table. Per-Proc fixed-size at v1.0 (PROC_HANDLE_MAX
-    // slots; see <thylacine/handle.h>). proc_alloc allocates a fresh
+    // P2-Fc: handle table. It grows on demand, up to the Proc's limit
+    // (see <thylacine/handle.h>). proc_alloc allocates a fresh
     // empty table; proc_free closes any open handles + releases the
     // table. RFFDG (rfork shared fd table — Plan 9 idiom; v1.0 P2-Fc
     // is one of the slots in a future shared-handle-table design) is

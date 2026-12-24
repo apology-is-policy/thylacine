@@ -1,0 +1,63 @@
+pouch boundary-line patch 0075 - select counts bits, and a hang-up is not writable.
+
+The two faults VIVARIUM.md 5.5.4 found in this translation when the kernel's own was
+written, which has neither.
+
+  src/select/select.c   The answer was the number of fds ready. POSIX and Linux count the
+      bits set, so an fd ready both ways counts twice, and a caller that looks for as many
+      bits as it was told stopped one short.
+      POLLHUP came back in the write set. Linux's POLLOUT_SET is POLLOUT and POLLERR. A
+      peer that hung up leaves what it wrote to be read, and says nothing about a write:
+      where a write would fail, the object says POLLERR. ptyfs says it for a terminal
+      whose master is gone, from the same commit as this patch; before that a writer
+      there was woken by this POLLHUP alone.
+
+exceptfds stays as it was: POLLPRI is asked for, no object here reports it, and Linux
+too would wait.
+
+Witnesses: pouch-hello-poll `both-ways`, `hup-not-writable`; ptyfs's self-test.
+
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -15,8 +15,10 @@
+  *     nanosleep via select" pattern: SYS_POLL over no fds is that sleep.
+  *   - On return the output sets are CLEARED in-place and only fds whose
+  *     revents survived the events-mask gate (POLLIN → rfds, POLLOUT →
+- *     wfds, POLLPRI → efds; POLLERR/POLLHUP forward to whichever sets
+- *     the fd was requested in) have their bit re-set.
++ *     wfds, POLLPRI → efds; POLLERR forwards to rfds and wfds, POLLHUP
++ *     to rfds alone) have their bit re-set.
++ *   - The answer is the number of BITS set, so an fd ready both ways
++ *     counts twice.
+  *
+  * The SYS_pselect6_time64 / CLAMP cascade is dropped — see pselect.c.
+  */
+@@ -99,22 +101,20 @@
+ 	for (int i = 0; i < npfd; i++) {
+ 		if (!pfds[i].revents) continue;
+ 		int fd = pfds[i].fd;
+-		int hit = 0;
+-		/* POLLERR / POLLHUP report on the input sets the fd
+-		 * contributed to (Linux semantics). */
++		/* Linux's POLLIN_SET and POLLOUT_SET: a hang-up leaves what was
++		 * written before it to be read, and says nothing about a write. */
+ 		if (rfds && (pfds[i].events & POLLIN) &&
+ 		    (pfds[i].revents & (POLLIN | POLLERR | POLLHUP))) {
+-			FD_SET(fd, rfds); hit = 1;
++			FD_SET(fd, rfds); count++;
+ 		}
+ 		if (wfds && (pfds[i].events & POLLOUT) &&
+-		    (pfds[i].revents & (POLLOUT | POLLERR | POLLHUP))) {
+-			FD_SET(fd, wfds); hit = 1;
++		    (pfds[i].revents & (POLLOUT | POLLERR))) {
++			FD_SET(fd, wfds); count++;
+ 		}
+ 		if (efds && (pfds[i].events & POLLPRI) &&
+ 		    (pfds[i].revents & POLLPRI)) {
+-			FD_SET(fd, efds); hit = 1;
++			FD_SET(fd, efds); count++;
+ 		}
+-		if (hit) count++;
+ 	}
+ 	return count;
+ }

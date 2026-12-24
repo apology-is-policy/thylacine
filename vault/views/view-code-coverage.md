@@ -65,13 +65,13 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**775 owned · 36 unowned · 811 files (95% owned) · ~12931 unswept lines.**
+**776 owned · 36 unowned · 812 files (95% owned) · ~13135 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **102 files, ~52453 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **102 files, ~52544 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
-| usr/warp-prove | 0 | 1 | 7257 |
+| usr/warp-prove | 0 | 1 | 7461 |
 | usr/pouch-hello | 27 | 13 | 2005 |
 | usr/ports | 19 | 5 | 1691 |
 | kernel | 204 | 10 | 1237 |
@@ -80,7 +80,7 @@ Excluded as harness and counted here rather than dropped: **102 files, ~52453 li
 | arch | 41 | 2 | 146 |
 | usr/lib | 132 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
-| usr/tapestryd | 19 | 1 | 2 |
+| usr/tapestryd | 20 | 1 | 2 |
 | mm | 8 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
 | usr/coreutils | 69 | 0 | 0 |
@@ -133,7 +133,7 @@ Excluded as harness and counted here rather than dropped: **102 files, ~52453 li
 
 | file | lines |
 |---|---:|
-| usr/warp-prove/src/main.rs | 7257 |
+| usr/warp-prove/src/main.rs | 7461 |
 | usr/ports/gnumake/config.h | 1357 |
 | usr/pouch-hello/pouch-hello-net.c | 618 |
 | kernel/include/thylacine/spinlock.h | 287 |

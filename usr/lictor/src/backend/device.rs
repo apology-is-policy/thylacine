@@ -569,18 +569,18 @@ impl Device {
         Ok(())
     }
     fn reserve(&mut self, id: u32, kind: Kind) -> Result<(), Error> {
-        self.objects.reserve(self.owner, id, kind).map_err(|_| Error::BadField)
+        self.objects.reserve(self.owner, id, kind).map_err(Error::from)
     }
     fn reserve_in(&mut self, id: u32, ctx: u32, len: u32) -> Result<(), Error> {
         // Nothing is made: the compositor answers its client "out of memory".
         if !self.objects.host_room(ctx, len.into()) { return Err(Error::TooManyResources); }
-        self.objects.reserve_in(self.owner, id, ctx, len.into()).map_err(|_| Error::BadField)
+        self.objects.reserve_in(self.owner, id, ctx, len.into()).map_err(Error::from)
     }
     /// Room for a texture or a buffer that the device keeps in the host's memory (vote M117).
     fn reserve_texture(&mut self, id: u32, payer: u64, shape: Shape) -> Result<(), Error> {
         let bytes = host_bytes(&shape);
         if !self.objects.texture_room(payer, bytes) { return Err(Error::TooManyResources); }
-        self.objects.reserve_texture(self.owner, id, payer, bytes).map_err(|_| Error::BadField)
+        self.objects.reserve_texture(self.owner, id, payer, bytes).map_err(Error::from)
     }
     /// A failed command left nothing on the device when no stall began
     /// across it and the engine lives: refused before staging, or refused by
@@ -1161,7 +1161,7 @@ impl Device {
             Request::CtxAttachResource { ctx_id, resource_id } => {
                 self.check(resource_id, Kind::Resource)?;
                 self.check(ctx_id, Kind::Context)?;
-                self.objects.attach(self.owner, ctx_id, resource_id).map_err(|_| Error::BadField)?;
+                self.objects.attach(self.owner, ctx_id, resource_id).map_err(Error::from)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.ctx_attach_resource(ctx_id, resource_id);
                 // Linked before the device answers; a failure that left

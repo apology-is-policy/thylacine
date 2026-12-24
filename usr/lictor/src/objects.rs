@@ -3,7 +3,7 @@
 //! command streams are additionally scoped by the backend's context attachments;
 //! this ledger is not a claim to validate an arbitrary GPU command language.
 use alloc::vec::Vec;
-use crate::limits::{CTX_HOSTMEM_MAX, CTX_HOST_OBJECTS, PROGRAM_TEXTURE_MAX, TEXTURE_MAX};
+use crate::limits::{COMPOSITOR_OBJECTS, CTX_HOSTMEM_MAX, CTX_HOST_OBJECTS, PROGRAM_OBJECTS, PROGRAM_TEXTURE_MAX, TEXTURE_MAX};
 
 pub const TRUSTED_ID_START: u32 = 0x8000_0000;
 /// The service's own resources. No client names one (`valid_id`), and each has
@@ -23,16 +23,25 @@ pub const TRUSTED_CURSOR: u32 = TRUSTED_ID_START + 2;
 pub fn parks_on_late_bind(id: u32) -> bool { id < TRUSTED_ID_START }
 const _: () = assert!(TRUSTED_IMAGES[0] != TRUSTED_IMAGES[1]
     && TRUSTED_IMAGES[0] != TRUSTED_CURSOR && TRUSTED_IMAGES[1] != TRUSTED_CURSOR);
-pub const MAX_OBJECTS: usize = 4096;
-pub const MAX_ATTACHMENTS: usize = 16384;
+pub const MAX_OBJECTS: usize = PROGRAM_OBJECTS + COMPOSITOR_OBJECTS;
+/// A resource is linked to its own context and to the compositor's, and for a moment to
+/// one that tries or compares it.
+pub const MAX_ATTACHMENTS: usize = 3 * MAX_OBJECTS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { Resource, Context }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { Invalid, Missing, Busy, Full, WrongOwner }
+/// The broker's answer to a request that the ledger did not enter. With no place left
+/// nothing was made, and the compositor tells its client that it is out of memory.
+impl From<Error> for libdriver::Error {
+    fn from(e: Error) -> Self {
+        if e == Error::Full { Self::TooManyResources } else { Self::BadField }
+    }
+}
 
 #[derive(Clone, Copy)]
-struct Object { owner: u64, id: u32, kind: Kind, retiring: bool, serial: u64, born_in: u32, bytes: u64, payer: u64, texture: u64 }
+struct Object { owner: u64, id: u32, kind: Kind, retiring: bool, serial: u64, born_in: u32, bytes: u64, payer: u64, texture: u64, program: bool }
 #[derive(Clone, Copy)]
 struct Attachment { owner: u64, ctx: u32, res: u32 }
 
@@ -73,19 +82,27 @@ pub struct Objects {
 }
 impl Objects {
     fn valid_id(id: u32) -> bool { id != 0 && id < TRUSTED_ID_START }
+    /// One of the compositor's own objects.
     pub fn reserve(&mut self, owner: u64, id: u32, kind: Kind) -> Result<(), Error> {
+        self.enter(owner, id, kind, false).map(|_| ())
+    }
+    /// `program`: a client asked for it. Those never fill the ledger, so that whatever
+    /// they hold the compositor can still open a window.
+    fn enter(&mut self, owner: u64, id: u32, kind: Kind, program: bool) -> Result<&mut Object, Error> {
         if owner == 0 || !Self::valid_id(id) { return Err(Error::Invalid); }
         if self.entries.iter().any(|o| o.id == id && o.kind == kind) { return Err(Error::Busy); }
-        if self.entries.len() == MAX_OBJECTS { return Err(Error::Full); }
+        if self.entries.len() >= MAX_OBJECTS
+            || program && self.entries.iter().filter(|o| o.program).count() >= PROGRAM_OBJECTS {
+            return Err(Error::Full);
+        }
         let serial = self.next_serial.checked_add(1).ok_or(Error::Full)?;
         self.next_serial = serial;
-        self.entries.push(Object { owner, id, kind, retiring: false, serial, born_in: 0, bytes: 0, payer: 0, texture: 0 });
-        Ok(())
+        self.entries.push(Object { owner, id, kind, retiring: false, serial, born_in: 0, bytes: 0, payer: 0, texture: 0, program });
+        Ok(self.entries.last_mut().unwrap())
     }
     /// A host blob of `bytes` is minted under a context, with or without a later attach.
     pub fn reserve_in(&mut self, owner: u64, id: u32, ctx: u32, bytes: u64) -> Result<(), Error> {
-        self.reserve(owner, id, Kind::Resource)?;
-        let o = self.entries.last_mut().unwrap();
+        let o = self.enter(owner, id, Kind::Resource, true)?;
         (o.born_in, o.bytes) = (ctx, bytes);
         Ok(())
     }
@@ -107,8 +124,7 @@ impl Objects {
     /// A texture or a buffer of `bytes` in the host's memory (`texture::host_bytes`),
     /// charged to `payer` (`texture::payer`; 0 is the compositor) until the entry is gone.
     pub fn reserve_texture(&mut self, owner: u64, id: u32, payer: u64, bytes: u64) -> Result<(), Error> {
-        self.reserve(owner, id, Kind::Resource)?;
-        let o = self.entries.last_mut().unwrap();
+        let o = self.enter(owner, id, Kind::Resource, payer != 0)?;
         (o.payer, o.texture) = (payer, bytes);
         let (own, all) = self.textures(payer);
         if payer != 0 { self.texture_peak.0 = self.texture_peak.0.max(own); }
@@ -293,6 +309,7 @@ impl Objects {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::{CTX_BUFFERS, MAX_WARP_CTXS};
     #[test]
     fn a_late_bind_parks_a_clients_id_and_never_the_services_own() {
         for id in [1, 2, TRUSTED_ID_START - 1] { assert!(parks_on_late_bind(id), "{:#x}", id); }
@@ -553,6 +570,39 @@ mod tests {
         assert_eq!(o.reserve(0, 1, Kind::Context), Err(Error::Invalid));
         for id in 1..=MAX_OBJECTS as u32 { o.reserve(1, id, Kind::Resource).unwrap(); }
         assert_eq!(o.reserve(2, 1, Kind::Context), Err(Error::Full));
+        assert_eq!(o.reserve_in(2, MAX_OBJECTS as u32 + 1, 1, 4096), Err(Error::Full));
+    }
+    #[test]
+    fn programs_at_all_their_bounds_leave_the_compositor_its_part() {
+        let mut o = Objects::default();
+        let mut id = 0;
+        for ctx in 1..=MAX_WARP_CTXS as u32 {
+            for _ in 0..CTX_BUFFERS { id += 1; o.reserve_texture(1, id, u64::from(ctx), 4096).unwrap(); }
+            for _ in 0..CTX_HOST_OBJECTS { id += 1; o.reserve_in(1, id, ctx, 4096).unwrap(); }
+        }
+        let next = id + 1;
+        assert_eq!(o.reserve_texture(1, next, 9, 4096), Err(Error::Full), "a texture past them all");
+        assert_eq!(o.reserve_in(1, next, 1, 4096), Err(Error::Full), "and a host object");
+        let ticket = o.retire(1, 1, Kind::Resource).unwrap();
+        assert_eq!(o.reserve_texture(1, next, 1, 4096), Err(Error::Full), "one given back has its place until it is gone");
+        o.retired(ticket).unwrap();
+        o.reserve_texture(1, next, 1, 4096).unwrap();
+        for k in 1..=COMPOSITOR_OBJECTS as u32 {
+            let made = match k % 3 {
+                0 => o.reserve(1, next + k, Kind::Context),
+                1 => o.reserve(1, next + k, Kind::Resource),
+                _ => o.reserve_texture(1, next + k, 0, 4096),
+            };
+            assert_eq!(made, Ok(()), "the compositor's {}", k);
+        }
+        assert_eq!(o.reserve(1, next, Kind::Context), Err(Error::Full));
+    }
+    #[test]
+    fn a_full_ledger_is_told_from_a_request_that_is_wrong() {
+        assert_eq!(libdriver::Error::from(Error::Full), libdriver::Error::TooManyResources);
+        for e in [Error::Invalid, Error::Missing, Error::Busy, Error::WrongOwner] {
+            assert_eq!(libdriver::Error::from(e), libdriver::Error::BadField, "{:?}", e);
+        }
     }
     #[test]
     fn what_is_left_of_an_owner_is_its_live_links_contexts_and_resources() {

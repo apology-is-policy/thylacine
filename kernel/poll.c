@@ -820,7 +820,7 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
     // the lifetime of this call. With nfds <= POLL_MAX_NFDS (64): waiters[]
     // ~2.5 KiB, held[] ~1.5 KiB, snaps[] ~1.5 KiB, plus the kfds[] array the
     // handler stack-allocates -- well within the kernel-thread stack. Sized to
-    // POLL_MAX_NFDS, NOT PROC_HANDLE_MAX, so a larger fd table cannot grow this
+    // POLL_MAX_NFDS, NOT the handle limit, so a larger fd table cannot grow this
     // frame past the kstack guard.
     struct Rendez r;
     rendez_init(&r);

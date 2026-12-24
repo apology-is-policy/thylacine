@@ -1179,6 +1179,7 @@ static void pts_test_interaction_front(void) {
     PTI_FRONT_CHECK(proc_pts_interaction(observer, PTY_INTERACTION_STATE, &after_fault) == 0 &&
         after_fault.state.acknowledged_epoch == 0 && after_fault.state.subject_stripes == 0,
         "HI1 failed copyin leaves acknowledgement unchanged");
+    handle_table_limit_for_test(host, HANDLE_TEST_LIMIT);
     hidx_t last = -1;
     for (;;) {
         spoor_ref(roots[0]);
@@ -1202,7 +1203,7 @@ cleanup:
         (void)proc_pts_interaction(host, PTY_INTERACTION_UNBIND, &c);
     }
     if (terminal > 0) (void)pts_free(host, (u64)terminal);
-    if (host) for (int fd = 0; fd < PROC_HANDLE_MAX; ++fd) (void)handle_close(host, fd);
+    if (host) for (int fd = 0; fd < HANDLE_TEST_LIMIT; ++fd) (void)handle_close(host, fd);
     for (unsigned i = 0; i < 2; ++i) {
         if (roots[i]) spoor_clunk(roots[i]);
         if (initialized[i]) {

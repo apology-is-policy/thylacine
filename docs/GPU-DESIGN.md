@@ -3214,6 +3214,17 @@ that a stream still uses when its resource is freed (a sampler view holds it) st
 the host until the view or the context ends, and is charged no more. And a process that
 a program starts is another payer: three of them can hold the whole.
 
+**The ledger has a place for everything that the compositor admits, and programs cannot
+take the compositor's.** Lictor enters each object in one table. A program's objects have
+`limits::PROGRAM_OBJECTS` places in it: every context (`MAX_WARP_CTXS`) at both of its
+bounds, `CTX_BUFFERS` textures and buffers and `CTX_HOST_OBJECTS` host objects. The
+compositor's own have `COMPOSITOR_OBJECTS` more, which no program's object can use, so a
+new window opens whatever the programs hold. Lictor knows a program's object by its payer
+or by the context that it is made in. The compositor asserts at build time that its own
+part is large enough. With no place left a create is refused as out of memory, with
+nothing made. The table had 4096 places for everybody until 2026-12-22, and four clients
+at 1024 buffers each filled it before the compositor's own objects were counted.
+
 A HOST3D ring or device-memory blob (`RetireHost3dRing`, `DropHost3dRing`) is the
 exception after admission. The retirement waits for its chains as any does, but
 its free waits for the clients' mappings, not for chains: freed at once when only
@@ -3589,7 +3600,7 @@ uses for its memory:
 
 So a host object costs the compositor no handle, no fid and no address space, and
 the 256 blobs and 64 rings a context may own need no bound of their own against
-its 1024 handles. *Rejected*: the compositor keeping each file open, which spends
+its handle limit (ARCHITECTURE 18.2). *Rejected*: the compositor keeping each file open, which spends
 one of those handles and one of Lictor's fids an object and then needs such a
 bound; and Lictor clearing the object, which puts up to 192 MiB of writes on the
 thread that answers the secure key.

@@ -1870,7 +1870,7 @@ pub struct TPollFd {
 // Returns the number of pollfds with `revents != 0` (≥ 0), or -1 on
 // error (nfds == 0 or > 64, or fds points outside user-VA).
 //
-// `nfds` is bounded by the kernel at PROC_HANDLE_MAX (64). The kernel
+// `nfds` is bounded by the kernel at POLL_MAX_NFDS (64). The kernel
 // writes `revents` back to each pollfd in `fds` in place.
 //
 // Safety: `fds` must point to `nfds` writable `TPollFd` records in

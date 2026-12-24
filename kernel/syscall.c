@@ -449,11 +449,8 @@ static s64 sys_irq_wait_handler(u64 hraw, u64 timeout_ns) {
     struct Proc *p = t->proc;
     if (!p)                                          return -1;
 
-    // R9 F144 (P1) close: removed the redundant `hraw > PROC_HANDLE_MAX`
-    // pre-check (which was an off-by-one — should have been `>=`).
-    // handle_get is the canonical bound-checker: `h < 0 ||
-    // h >= PROC_HANDLE_MAX → NULL`. A cast to hidx_t never saturated: it
-    // dropped the high word, so 2^32 + h named handle h. sys_hidx_arg turns
+    // handle_get bounds the number. A cast to hidx_t would not saturate but
+    // drop the high word, so 2^32 + h would name handle h; sys_hidx_arg turns
     // a value wider than an index into -1, which handle_get refuses.
     // #844: handle_get takes a snapshot + HOLDS a ref on the obj (k) under the
     // handle-table lock, so the ref is live across the blocking kobj_irq_wait
@@ -1233,7 +1230,7 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
 // p->as->lock, and drops the construction ref. Returns 0 / -1.
 static s64 pci_map_range(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw,
                          u64 offset, u64 length, bool whole_bar) {
-    if (hraw >= PROC_HANDLE_MAX) return -1;
+    if (hraw >= HANDLE_NUMBER_MAX) return -1;
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
     struct Proc *p = t->proc;
@@ -1313,7 +1310,7 @@ static s64 sys_pci_map_window_handler(u64 hraw, u64 vaddr, u64 bar, u64 prot,
 }
 
 static s64 sys_pci_windows_handler(u64 hraw, u64 out_va, u64 capacity) {
-    if (hraw >= PROC_HANDLE_MAX) return -1;
+    if (hraw >= HANDLE_NUMBER_MAX) return -1;
     struct Thread *t = current_thread();
     if (!t || !t->proc) return -1;
     struct Handle hh;
@@ -1404,7 +1401,7 @@ s64 sys_pci_info_handler(u64 hraw, u64 info_va) {
 // at handle publication through the existing allowance commit primitive.
 static s64 sys_pci_irq_create_handler(u64 hraw, u64 mode, u64 ordinal) {
     struct Thread *t = current_thread();
-    if (!t || !t->proc || hraw >= PROC_HANDLE_MAX || mode > 0xffffffffull || ordinal > 0xffffffffull)
+    if (!t || !t->proc || hraw >= HANDLE_NUMBER_MAX || mode > 0xffffffffull || ordinal > 0xffffffffull)
         return -T_E_INVAL;
     struct Proc *p = t->proc;
     if (!(__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE)) return -T_E_ACCES;
@@ -1430,7 +1427,7 @@ static s64 sys_pci_irq_create_handler(u64 hraw, u64 mode, u64 ordinal) {
 
 static s64 sys_pci_irq_op(u64 op, u64 hraw, u64 a1, u64 a2) {
     struct Thread *t = current_thread();
-    if (!t || !t->proc || hraw >= PROC_HANDLE_MAX) return -T_E_INVAL;
+    if (!t || !t->proc || hraw >= HANDLE_NUMBER_MAX) return -T_E_INVAL;
     struct Handle hh;
     if (handle_get(t->proc, (hidx_t)hraw, &hh) < 0) return -T_E_BADF;
     rights_t needed = op == SYS_PCI_IRQ_WAIT ? RIGHT_SIGNAL :
@@ -1503,8 +1500,8 @@ static s64 sys_pci_irq_op(u64 op, u64 hraw, u64 a1, u64 a2) {
 // gating; handle rights are an additional gate, not the primary one.
 
 // Reserve two numbers (lowest first) and create the pipe; nothing is
-// installed. On failure nothing is held: -T_E_MFILE for a full table, -T_E_NOMEM
-// when there is no memory for the pipe.
+// installed. On failure nothing is held: handle_reserve's -T_E_MFILE or
+// -T_E_NOMEM, and -T_E_NOMEM when there is no memory for the pipe.
 static int sys_pipe_reserve(struct Proc *p, hidx_t *rd_h, hidx_t *wr_h,
                             struct Spoor **rd_out, struct Spoor **wr_out) {
     hidx_t a = handle_reserve(p, 0);
@@ -3266,7 +3263,7 @@ s64 sys_srv_registry_new_for_proc(struct Proc *p, u64 source_fd,
     handle_put(&hh);
     if (!root) return err;
     hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, root);
-    if (fd < 0) { spoor_clunk(root); return -T_E_MFILE; }
+    if (fd < 0) { spoor_clunk(root); return fd; }
     return fd;
 }
 
@@ -9275,7 +9272,7 @@ int sys_loom_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
         (void)sys_loom_ring_detach(p, l, vaddr, ring_size);
         loom_unref(l);
         loom_unref(l);
-        return -T_E_MFILE;
+        return fd;
     }
 #ifdef KERNEL_TESTS
     loom_setup_installed_for_test(p, fd);
@@ -9607,7 +9604,7 @@ static s64 sys_torpor_wake_handler(u64 addr_va, u64 count_raw) {
 // reference, capability, or rights are acquired; allocation pressure cannot
 // turn a live descriptor into an invalid one. Range-check before narrowing.
 static s64 sys_handle_flags_get_in(struct Proc *p, u64 hraw) {
-    if (hraw >= (u64)PROC_HANDLE_MAX) return -(s64)T_E_BADF;
+    if (hraw >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
     struct handle_status st;
     if (handle_get_status(p, (hidx_t)hraw, &st) != 0) return -(s64)T_E_BADF;
     u64 word = st.cloexec ? (u64)SYS_HANDLE_CLOSE_ON_EXEC : 0;
@@ -9621,7 +9618,7 @@ static s64 sys_handle_flags_get_in(struct Proc *p, u64 hraw) {
 // Range checks precede narrowing; a failed mutation never re-queries a slot.
 static s64 sys_handle_flags_set_in(struct Proc *p, u64 hraw, u64 flags) {
     if (flags & ~(u64)SYS_HANDLE_CLOSE_ON_EXEC) return -(s64)T_E_INVAL;
-    if (hraw >= (u64)PROC_HANDLE_MAX) return -(s64)T_E_BADF;
+    if (hraw >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
     return handle_set_cloexec(p, (hidx_t)hraw, flags != 0) < 0
         ? -(s64)T_E_BADF : 0;
 }
@@ -9629,20 +9626,20 @@ static s64 sys_handle_flags_set_in(struct Proc *p, u64 hraw, u64 flags) {
 // SYS_HANDLE_DUP_LOWEST makes `target` a floor: POSIX F_DUPFD answers EINVAL
 // for a floor out of range (an argument error) where dup2 answers EBADF for a
 // target out of range, and a source may equal its floor -- the result never
-// can, since the source's own slot is occupied. An out-of-range floor is
-// clamped to PROC_HANDLE_MAX rather than refused here, so the checked core
+// can, since the source's own slot is occupied. A floor too wide to be a number
+// is clamped to HANDLE_NUMBER_MAX rather than refused here, so the checked core
 // decides it AFTER the source (a closed source is EBADF whatever the floor).
 static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags) {
     if (flags & ~(u64)(SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST))
         return -(s64)T_E_INVAL;
     bool cloexec = (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0;
-    if (old >= (u64)PROC_HANDLE_MAX) return -(s64)T_E_BADF;
+    if (old >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
     if (flags & SYS_HANDLE_DUP_LOWEST) {
-        // width: the arm that narrows runs only below PROC_HANDLE_MAX
-        hidx_t floor = target >= (u64)PROC_HANDLE_MAX ? PROC_HANDLE_MAX : (hidx_t)target;
+        // width: the arm that narrows runs only below HANDLE_NUMBER_MAX
+        hidx_t floor = target >= (u64)HANDLE_NUMBER_MAX ? HANDLE_NUMBER_MAX : (hidx_t)target;
         return handle_dup_posix_checked(p, (hidx_t)old, floor, cloexec);
     }
-    if (target >= (u64)PROC_HANDLE_MAX) return -(s64)T_E_BADF;
+    if (target >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
     if (old == target) return -(s64)T_E_INVAL;
     return handle_dup_to_checked(p, (hidx_t)old, (hidx_t)target, cloexec);
 }
@@ -9877,7 +9874,7 @@ static s64 sys_mount_handler(u64 path_va, u64 path_len_raw,
     if (flags_raw > (u64)0xFFFFFFFFu)                 return -(s64)T_E_INVAL;
     // At full width, before the narrowing cast: (1 << 32) + 3 must not name
     // handle 3.
-    if (source_fd_raw >= (u64)PROC_HANDLE_MAX)        return -(s64)T_E_BADF;
+    if (source_fd_raw >= (u64)HANDLE_NUMBER_MAX)        return -(s64)T_E_BADF;
 
     s64 rc = -1;
     struct Spoor *mp = sys_resolve_mountpoint(p, path_va, path_len_raw, &rc);
@@ -12826,7 +12823,7 @@ int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
 // share them.
 static s64 sys_set_nonblock_handler(u64 fd, u64 on) {
     struct Thread *t = current_thread();
-    if (!t || !t->proc || fd >= PROC_HANDLE_MAX || on > 1) return -T_E_INVAL;
+    if (!t || !t->proc || fd >= HANDLE_NUMBER_MAX || on > 1) return -T_E_INVAL;
     return handle_set_nonblock(t->proc, (hidx_t)fd, on != 0) == 0 ? 0 : -T_E_BADF;
 }
 
@@ -12843,7 +12840,7 @@ s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id) {
     if (!p) return -T_E_INVAL;
     if (!proc_is_seat_service(p)) return -T_E_ACCES;
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0) return -T_E_ACCES;
-    if (conn >= PROC_HANDLE_MAX) return -T_E_BADF;
+    if (conn >= HANDLE_NUMBER_MAX) return -T_E_BADF;
     struct srv_peer_info peer;
     if (sys_srv_peer_for_proc(p, (hidx_t)conn, &peer) != 0) return -T_E_BADF;
     // A dead peer's share answers as an unregistered one would.
@@ -12959,7 +12956,7 @@ static s64 sys_account_op(struct Proc *p, struct MemoryAccount *a, bool self, u6
     hidx_t nh = handle_alloc_cloexec(p, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, c, true);
     if (nh < 0) {
         account_unref(c);
-        return -(s64)T_E_MFILE;
+        return nh;
     }
     if (uaccess_copy_out(rec_va, &out, sizeof(out)) != 0) {
         (void)handle_close_obj(p, nh, KOBJ_ACCOUNT, c);
@@ -13118,7 +13115,7 @@ static s64 sys_poll_handler(u64 fds_va, u64 nfds_raw, u64 timeout_ms_raw) {
 
     // nfds bound — same as the testable core's check, but also the
     // stack-array bound on `kfds[]` below. Reject before touching
-    // user-VA. POLL_MAX_NFDS (decoupled from PROC_HANDLE_MAX) keeps the
+    // user-VA. POLL_MAX_NFDS (decoupled from the handle limit) keeps the
     // kfds[] frame bounded regardless of the open-fd table size.
     if (nfds_raw > POLL_MAX_NFDS)                            return -1;
     u64 nfds = nfds_raw;
@@ -13656,7 +13653,7 @@ static s64 viv_sock_socket(struct Proc *p, u64 domain, u64 type, u64 protocol) {
     // descriptor is published, so a failure installs nothing and its unwind
     // touches only a number no other thread could see or close.
     hidx_t fd = handle_reserve(p, 0);
-    if (fd < 0) return -(s64)T_E_MFILE;
+    if (fd < 0) return fd;
 
     struct Spoor *ctl;
     rights_t      cr;
@@ -13740,7 +13737,7 @@ static s64 viv_sock_socket(struct Proc *p, u64 domain, u64 type, u64 protocol) {
 // 0 with *out filled, or the negative errno.
 static s64 viv_sock_row(struct Proc *p, struct viv_socktab *tab, u64 fd_raw,
                         struct viv_sock *out) {
-    if ((u32)fd_raw >= (u32)PROC_HANDLE_MAX || handle_get_cloexec(p, (hidx_t)(u32)fd_raw) < 0)
+    if ((u32)fd_raw >= (u32)HANDLE_NUMBER_MAX || handle_get_cloexec(p, (hidx_t)(u32)fd_raw) < 0)
         return -(s64)T_E_BADF;
     if (viv_socktab_get(tab, (s32)(s64)fd_raw, out)) return 0;
     return -(s64)T_E_NOTSOCK;
@@ -14525,7 +14522,7 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     // row, the address copy-out -- runs before the install, so a failure
     // publishes nothing and its unwind touches only this call's own number.
     hidx_t dh = handle_reserve(p, 0);
-    if (dh < 0)                            return -(s64)T_E_MFILE;
+    if (dh < 0)                            return dh;
 
     // Every file below stays a PRIVATE Spoor until the last step (NP-5): the new
     // connection's ctl, its remote file and its data file are resolved outside
@@ -14913,11 +14910,15 @@ static s64 viv_ppoll(struct Proc *p, u64 fds_va, u64 nfds, u64 tmo_va,
 // into `struct { const sigset_t *ss; size_t ss_len; }` and passes its address.
 // A NULL sixth argument and a pair holding a NULL ss both mean no mask, and only a
 // mask has its size looked at (Linux's set_user_sigmask).
+static s64 viv_pselect6_sets(struct Proc *p, u32 nfds, u32 set_bytes, u8 *rd,
+                             u8 *wr, u8 *ex, u64 rd_va, u64 wr_va, u64 ex_va,
+                             u64 set_va, s32 timeout_ms);
+
 static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
                         u64 ex_va, u64 tmo_va, u64 sigmask_va) {
     s32 err   = 0;
     u32 nfds  = 0;
-    if (!vivarium_pselect6_decide(nfds_arg, &nfds, &err))
+    if (!vivarium_pselect6_decide(nfds_arg, handle_table_span(p), &nfds, &err))
         return -(s64)err;
 
     u64 set_va = 0;
@@ -14933,13 +14934,32 @@ static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
     s32 timeout_ms = -1;
     if (!viv_timeout_from_timespec(tmo_va, &timeout_ms, &err)) return -(s64)err;
 
-    // Copy in only the bytes covering [0, nfds) -- see vivarium_fdset_bytes.
-    // Zeroed in full so the scan and the write-back both see defined bytes even
-    // where the caller's object was shorter than the whole 128.
-    u8 rd[VIV_FD_SET_BYTES], wr[VIV_FD_SET_BYTES], ex[VIV_FD_SET_BYTES];
-    for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) { rd[i] = 0; wr[i] = 0; ex[i] = 0; }
-
+    // Only the bytes covering [0, nfds) are copied, in and out -- see
+    // vivarium_fdset_bytes. Three sets of an fd_set's own size fit the stack; a
+    // table that has grown past that takes them from the heap, as Linux's
+    // core_sys_select does.
     u32 set_bytes = vivarium_fdset_bytes(nfds);
+    u8  small[3 * VIV_FD_SET_BYTES];
+    u8 *buf = small;
+    if (set_bytes > VIV_FD_SET_BYTES) {
+        buf = kmalloc(3u * (size_t)set_bytes, 0);
+        if (!buf) return -(s64)T_E_NOMEM;
+    }
+    s64 rc = viv_pselect6_sets(p, nfds, set_bytes, buf, buf + set_bytes,
+                               buf + 2u * set_bytes, rd_va, wr_va, ex_va, set_va,
+                               timeout_ms);
+    if (buf != small) kfree(buf);
+    return rc;
+}
+
+// The call past its arguments: read the sets, wait, write them back. rd, wr and
+// ex are set_bytes each, and nfds is within them.
+static s64 viv_pselect6_sets(struct Proc *p, u32 nfds, u32 set_bytes, u8 *rd,
+                             u8 *wr, u8 *ex, u64 rd_va, u64 wr_va, u64 ex_va,
+                             u64 set_va, s32 timeout_ms) {
+    s32 err = 0;
+    for (u32 i = 0; i < set_bytes; i++) { rd[i] = 0; wr[i] = 0; ex[i] = 0; }
+
     struct { u64 va; u8 *buf; } sets[3] = {
         { rd_va, rd }, { wr_va, wr }, { ex_va, ex },
     };
@@ -14978,7 +14998,7 @@ static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
         // zeroed reproduces that. (The count > 0 path gets the same zeroing for
         // free inside vivarium_pollfds_to_fdset.) A well-formed caller never
         // sets such a bit; the cost of matching anyway is three memsets.
-        for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) {
+        for (u32 i = 0; i < set_bytes; i++) {
             rd[i] = 0; wr[i] = 0; ex[i] = 0;
         }
     } else {
@@ -14986,7 +15006,7 @@ static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
         notes_wait_mask_end(current_thread(), result);
         if (result < 0) return result;
 
-        if (!vivarium_pollfds_to_fdset(kfds, count, rd_va ? rd : NULL,
+        if (!vivarium_pollfds_to_fdset(kfds, count, set_bytes, rd_va ? rd : NULL,
                                        wr_va ? wr : NULL, ex_va ? ex : NULL,
                                        &bits, &err))
             return -(s64)err;
@@ -16584,7 +16604,7 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // as for cmd and the F_DUPFD minimum. Bound BEFORE narrowing to hidx_t,
         // so a negative-as-int fd cannot wrap into a valid-looking index.
         u32 fd32 = (u32)args[0];
-        if (fd32 >= (u32)PROC_HANDLE_MAX)            return -(s64)T_E_BADF;
+        if (fd32 >= (u32)HANDLE_NUMBER_MAX)            return -(s64)T_E_BADF;
         hidx_t fd = (hidx_t)fd32;
 
         switch (op) {
@@ -16603,8 +16623,8 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
             // descriptor up first. So the minimum is clamped (narrowing a huge
             // one could wrap into range) and the checked core, which tests
             // the source before the minimum, decides between the two.
-            hidx_t floor = min_fd >= (u64)PROC_HANDLE_MAX ? PROC_HANDLE_MAX
-                                                          : (hidx_t)min_fd;
+            hidx_t floor = min_fd >= (u64)HANDLE_NUMBER_MAX ? HANDLE_NUMBER_MAX
+                                                            : (hidx_t)min_fd;
             // The alias rule (VIVARIUM 5.5.2): a socket source's row is copied
             // onto the new number after the install; room checked first so a
             // refused fcntl leaves the table untouched. Before this, F_DUPFD of
@@ -16626,16 +16646,14 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
             // other errno is "strange" and aborts the command
             // (`fcntl(3,F_DUPFD,10): No file descriptors available`, once per
             // `3>&1` in the L-6c gate). POSIX: closed fd -> EBADF; table full
-            // -> EMFILE. A reservation that fails names neither, so the source
-            // is looked up first, then the minimum. The dup's own refusal is
+            // -> EMFILE. A reservation knows nothing of the source, so that is
+            // looked up first when one fails; then its own answer stands (EINVAL
+            // for the minimum, EMFILE, ENOMEM). The dup's own refusal is
             // decided under the table lock that decided it (B-3b); a non-dup-able
             // kind stays EMFILE, as Linux has no "exists but cannot be
             // duplicated" answer.
-            if (nfd < 0) {
-                if (handle_get_cloexec(p, fd) < 0)  return -(s64)T_E_BADF;
-                return floor >= PROC_HANDLE_MAX ? -(s64)T_E_INVAL
-                                                : -(s64)T_E_MFILE;
-            }
+            if (nfd < 0)
+                return handle_get_cloexec(p, fd) < 0 ? -(s64)T_E_BADF : (s64)nfd;
             if (viv_socktab_alias(dstab, (s32)fd, (s32)nfd) < 0) {
                 handle_unreserve(p, nfd);
                 return -(s64)T_E_MFILE;
@@ -16706,7 +16724,7 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // cloexec clear -- exactly F_DUPFD with min 0 (reserve, alias, then
         // handle_dup_into_reserved). No flags word, so no decide function.
         u32 oldfd = (u32)args[0];
-        if (oldfd >= (u32)PROC_HANDLE_MAX)  return -(s64)T_E_BADF;
+        if (oldfd >= (u32)HANDLE_NUMBER_MAX)  return -(s64)T_E_BADF;
 
         // THE ALIAS RULE (operator-voted with the fork copy, VIVARIUM 5.5.2):
         // a socket SOURCE is no longer declined -- the new number gets its OWN
@@ -16725,15 +16743,13 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
 
         // Reserve, alias, then install, exactly as the F_DUPFD arm.
         hidx_t nfd = handle_reserve(p, 0);
-        // Split EBADF (closed source) from EMFILE (table full / a non-dup-able
+        // Split EBADF (closed source) from EMFILE (no number free / a non-dup-able
         // kind), exactly as the F_DUPFD arm: the two errnos are load-bearing and
-        // not interchangeable. A failed reservation names neither, so the liveness
-        // check (the same lookup GETFD uses) tells them apart; the dup's own refusal
-        // is decided under the table lock that decided it.
-        if (nfd < 0) {
-            if (handle_get_cloexec(p, (hidx_t)oldfd) < 0)  return -(s64)T_E_BADF;
-            return -(s64)T_E_MFILE;
-        }
+        // not interchangeable. A failed reservation knows nothing of the source, so
+        // the liveness check (the same lookup GETFD uses) comes first; the dup's own
+        // refusal is decided under the table lock that decided it.
+        if (nfd < 0)
+            return handle_get_cloexec(p, (hidx_t)oldfd) < 0 ? -(s64)T_E_BADF : (s64)nfd;
         if (viv_socktab_alias(stab, (s32)oldfd, (s32)nfd) < 0) {
             // Lost the room to a peer. Returning the reservation restores the
             // pre-call state exactly -- better than handing back a socket fd
@@ -16777,8 +16793,8 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         u32 oldfd = (u32)args[0];
         u32 newfd = (u32)args[1];
         if (oldfd == newfd)                return -(s64)T_E_INVAL;
-        if (newfd >= (u32)PROC_HANDLE_MAX) return -(s64)T_E_BADF;
-        if (oldfd >= (u32)PROC_HANDLE_MAX) return -(s64)T_E_BADF;
+        if (newfd >= (u32)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
+        if (oldfd >= (u32)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
 
         // THE ALIAS RULE (operator-voted; VIVARIUM 5.5.2) replaces the socket
         // DECLINE this arm carried since #157: `dup2(sockfd, 0)`, the inetd
@@ -16802,6 +16818,7 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // `new` is another call's reserved number (an open, socket, accept or
         // dup in flight on a peer thread): Linux's own dup2/dup3 answer.
         if (dr == HANDLE_DUP_TO_BUSY)       return -(s64)T_E_BUSY;
+        if (dr == -T_E_NOMEM)               return -(s64)T_E_NOMEM;
         if (dr < 0)                         return -(s64)T_E_BADF;
 
         // THE fd-FREEING OBLIGATION, paid for `new`. dup3 closed whatever was
@@ -16846,10 +16863,11 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
 
         hidx_t        rd = -1, wr = -1;
         struct Spoor *rsp, *wsp;
-        // A full table is EMFILE; a pipe that cannot be made is ENFILE, Linux's
-        // own answer when it cannot allocate one (create_pipe_files).
+        // A number that cannot be had says why (EMFILE, ENOMEM); a pipe that
+        // cannot be made is ENFILE, Linux's own answer when it cannot allocate
+        // one (create_pipe_files).
         int rrc = sys_pipe_reserve(p, &rd, &wr, &rsp, &wsp);
-        if (rrc < 0) return rrc == -T_E_MFILE ? -(s64)T_E_MFILE : -(s64)T_E_NFILE;
+        if (rrc < 0) return rrc == -1 ? -(s64)T_E_NFILE : (s64)rrc;
 
         // THE COPY-OUT IS STILL FALLIBLE despite the range check above, which
         // only proves the VA band -- the page can be absent, read-only, or

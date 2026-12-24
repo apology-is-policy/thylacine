@@ -31,6 +31,15 @@
 //      tv_sec * 1000 in signed long long, so tv_sec = 2^62 wrapped to a
 //      0 ms timeout and returned 0 at once; pselect's microsecond carry
 //      at TIME_MAX went negative and answered EINVAL)
+//   6. select on the read end's copies at 64, 200 and FD_SETSIZE - 1, the
+//      byte waiting                                        -> expect 3, all
+//      set; the copy at 200 closed                         -> expect EBADF;
+//      65 fds set                                          -> expect EINVAL
+//      with the set as it was, and 64 of them              -> expect 64
+//      (pouch 0074: the bound of 64 is on how many, not on the number)
+//   7. a plain file in both sets                           -> expect 2;
+//      a pipe's read end in both, its writer gone          -> expect 1, the
+//      read bit alone (pouch 0075)
 //
 // fd 1 is the pipe joey relays to the boot-log UART. Output:
 //   pouch-hello-poll: pipe rd=N wr=M
@@ -41,12 +50,16 @@
 //   pouch-hello-poll: huge ppoll -> 1 (ok)
 //   pouch-hello-poll: huge select -> 1 (ok)
 //   pouch-hello-poll: huge pselect -> 1 (ok)
-//   pouch-hello-poll: exit 0
+//   pouch-hello-poll: select past fd 64 -> 3 (ok)
+//   pouch-hello-poll: select on 65 fds -> EINVAL, on 64 -> 64 (ok)
+//   pouch-hello-poll: select counts bits; a hang-up is not writable (ok)
+//   pouch-hello-poll: legs=...: exit 0
 //
 // Return non-zero on any failed assertion — joey treats it as a regression.
 
 #define _GNU_SOURCE   // ppoll
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
@@ -56,6 +69,8 @@
 #include <string.h>
 #include <sys/select.h>
 #include <unistd.h>
+
+#include "pouch-census.h"
 
 // SYS_PIPE = 8. No args. Returns:
 //   rc <  0  -> error
@@ -272,11 +287,136 @@ int main(void) {
         fflush(stdout);
     }
 
+    // 6. the set is read by number up to FD_SETSIZE and bounded by count.
+    {
+        const char byte = 'H';
+        if (write(pipefd[1], &byte, 1) != 1) {
+            printf("pouch-hello-poll: FAIL write 6\n");
+            fflush(stdout);
+            return 19;
+        }
+        static const int at[3] = { 64, 200, FD_SETSIZE - 1 };
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        for (int i = 0; i < 3; i++) {
+            int got = fcntl(pipefd[0], F_DUPFD, at[i]);
+            if (got != at[i]) {
+                printf("pouch-hello-poll: FAIL copy at %d gave %d errno=%d\n", at[i], got, errno);
+                fflush(stdout);
+                return 20;
+            }
+            FD_SET(at[i], &rfds);
+        }
+        const fd_set asked = rfds;
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 0 };
+        int rc = select(FD_SETSIZE, &rfds, NULL, NULL, &tv);
+        if (rc != 3 || memcmp(&rfds, &asked, sizeof rfds) != 0) {
+            printf("pouch-hello-poll: FAIL select past fd 64 rc=%d errno=%d\n", rc, errno);
+            fflush(stdout);
+            return 21;
+        }
+        close(200);
+        rfds = asked;
+        errno = 0;
+        rc = select(FD_SETSIZE, &rfds, NULL, NULL, &tv);
+        if (rc != -1 || errno != EBADF || memcmp(&rfds, &asked, sizeof rfds) != 0) {
+            printf("pouch-hello-poll: FAIL select with fd 200 closed rc=%d errno=%d\n", rc, errno);
+            fflush(stdout);
+            return 22;
+        }
+        close(FD_SETSIZE - 1);
+        printf("pouch-hello-poll: select past fd 64 -> 3 (ok)\n");
+        fflush(stdout);
+
+        // 64 is still open: 65 copies in all, at 64 to 128.
+        FD_ZERO(&rfds);
+        FD_SET(64, &rfds);
+        for (int fd = 65; fd <= 128; fd++) {
+            if (fcntl(pipefd[0], F_DUPFD, fd) != fd) {
+                printf("pouch-hello-poll: FAIL copy at %d errno=%d\n", fd, errno);
+                fflush(stdout);
+                return 23;
+            }
+            FD_SET(fd, &rfds);
+        }
+        const fd_set many = rfds;
+        errno = 0;
+        rc = select(129, &rfds, NULL, NULL, &tv);
+        if (rc != -1 || errno != EINVAL || memcmp(&rfds, &many, sizeof rfds) != 0) {
+            printf("pouch-hello-poll: FAIL select on 65 fds rc=%d errno=%d\n", rc, errno);
+            fflush(stdout);
+            return 24;
+        }
+        FD_CLR(128, &rfds);
+        rc = select(129, &rfds, NULL, NULL, &tv);
+        if (rc != 64 || !FD_ISSET(127, &rfds) || FD_ISSET(128, &rfds)) {
+            printf("pouch-hello-poll: FAIL select on 64 fds rc=%d errno=%d\n", rc, errno);
+            fflush(stdout);
+            return 25;
+        }
+        for (int fd = 64; fd <= 128; fd++) close(fd);
+        char drain;
+        if (read(pipefd[0], &drain, 1) != 1) {
+            printf("pouch-hello-poll: FAIL drain read 6\n");
+            fflush(stdout);
+            return 26;
+        }
+        printf("pouch-hello-poll: select on 65 fds -> EINVAL, on 64 -> 64 (ok)\n");
+        fflush(stdout);
+    }
+
+    // 7. what select answers: bits, and a hang-up in the read set alone.
+    {
+        int file = open("/ctl/memory", O_RDONLY);
+        if (file < 0 || file >= FD_SETSIZE) {
+            printf("pouch-hello-poll: FAIL open /ctl/memory gave %d errno=%d\n", file, errno);
+            fflush(stdout);
+            return 27;
+        }
+        fd_set rfds, wfds;
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        FD_SET(file, &rfds);
+        FD_SET(file, &wfds);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 0 };
+        int rc = select(file + 1, &rfds, &wfds, NULL, &tv);
+        if (rc != 2 || !FD_ISSET(file, &rfds) || !FD_ISSET(file, &wfds)) {
+            printf("pouch-hello-poll: FAIL a file ready both ways gave rc=%d r=%d w=%d\n",
+                   rc, !!FD_ISSET(file, &rfds), !!FD_ISSET(file, &wfds));
+            fflush(stdout);
+            return 28;
+        }
+        close(file);
+
+        int gone[2];
+        if (sys_pipe_pair(gone) != 0) {
+            printf("pouch-hello-poll: FAIL second pipe errno=%d\n", errno);
+            fflush(stdout);
+            return 29;
+        }
+        close(gone[1]);
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        FD_SET(gone[0], &rfds);
+        FD_SET(gone[0], &wfds);
+        rc = select(gone[0] + 1, &rfds, &wfds, NULL, &tv);
+        if (rc != 1 || !FD_ISSET(gone[0], &rfds) || FD_ISSET(gone[0], &wfds)) {
+            printf("pouch-hello-poll: FAIL a hung-up pipe gave rc=%d r=%d w=%d\n",
+                   rc, !!FD_ISSET(gone[0], &rfds), !!FD_ISSET(gone[0], &wfds));
+            fflush(stdout);
+            return 30;
+        }
+        close(gone[0]);
+        printf("pouch-hello-poll: select counts bits; a hang-up is not writable (ok)\n");
+        fflush(stdout);
+    }
+
     // Don't close — pouch programs at v1.0 exit via SYS_EXITS, which
     // tears down the handle table. close(2) on the pipe ends would be
     // additional noise.
 
-    printf("pouch-hello-poll: exit 0\n");
+    // What joey matches: a stale binary prints an older line and cannot pass.
+    puts(POUCH_CENSUS_POLL);
     fflush(stdout);
     return 0;
 }

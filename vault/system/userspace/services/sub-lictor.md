@@ -810,6 +810,17 @@ that all have had. Not counted: what a command stream makes by itself, and a fre
 texture that a stream's view still holds, because Lictor reads no stream. A process that a
 program starts pays for itself (GPU-DESIGN 4.5.15).
 
+The ledger (`objects.rs`) has `MAX_OBJECTS` places, in two parts. `limits::PROGRAM_OBJECTS`
+is the sum of what the compositor admits for its clients: 8 contexts, each with 1024
+textures and buffers (`CTX_BUFFERS`) and 336 host objects. `COMPOSITOR_OBJECTS` (2048) is
+for the compositor's own, and `Objects::enter` refuses a program's object before it takes
+one of those. An object is a program's when it has a payer or was made in a context
+(`reserve_texture`, `reserve_in`); a context, a surface's slot and a ring in guest memory
+are the compositor's. A refusal for want of a place is `TooManyResources`, as the shares
+are; a wrong request is still `BadField`. A host test compares the size with the number of
+handles that the kernel allows a system service, since a backing keeps one open
+(`handles` in `tools/warp-host.sh` fills four contexts on a device).
+
 Another client's poison reaches nothing of this one's, so it refuses and parks nothing
 here (`tools/warp/warp-poison-retire.exp`). Scoping relies on the host resolving a
 stream's ids through its context's table (I-45's trusted half).

@@ -242,16 +242,12 @@ _Static_assert(__builtin_offsetof(struct pollfd, revents) == 6,
 #define POLL_REQUESTABLE     (POLLIN | POLLOUT)
 #define POLL_OUTPUT_ONLY     (POLLERR | POLLHUP | POLLNVAL)
 
-// Max fds polled in ONE poll() call. DECOUPLED from PROC_HANDLE_MAX (the
-// total open-fd count): sys_poll_for_proc stack-allocates `waiters[]` +
-// `held[]` of this size, so it must stay small enough that the frame fits
-// the kernel stack -- at the current PROC_HANDLE_MAX=1024 that pairing would
-// be ~56 KiB against a 32-KiB kstack, i.e. a guaranteed overflow, which is
-// why the decoupling is load-bearing rather than stylistic. 64 preserves the
-// historical behavior exactly (PROC_HANDLE_MAX was 64 when this landed, so
-// poll was already bounded to 64). A poll with more fds returns
-// -1; lifting it past a stack-frame's worth needs a heap-backed waiter array
-// (the #355 growable-fd-table chunk's natural companion).
+// Max fds polled in ONE poll() call. DECOUPLED from how many handles a Proc
+// may hold: sys_poll_for_proc stack-allocates `waiters[]` + `held[]` of this
+// size, so it must stay small enough that the frame fits the kernel stack -- a
+// thousand of them would be ~56 KiB against a 32-KiB kstack. A poll with more
+// fds returns -1; lifting it past a stack-frame's worth needs a heap-backed
+// waiter array.
 #define POLL_MAX_NFDS        64
 
 // =============================================================================
@@ -527,10 +523,7 @@ struct poll_snap {
 //   > 0 — block for at most `timeout_ms` milliseconds.
 //
 // `nfds` MUST be 1..POLL_MAX_NFDS = 64 — the bound is on the ARRAY LENGTH, not
-// on the fd VALUES in it, which may be anything below PROC_HANDLE_MAX.
-// (This comment said "PROC_HANDLE_MAX = 64" until V-5c-2. The two constants were
-// equal and were split by ffcc64b7; the same stale conflation copied into
-// pouch's select() became a real EBADF bug there — task #99 F-a.) The `struct
+// on the fd VALUES in it, which may be any handle the Proc holds. The `struct
 // poll_waiter waiters[64]` array lives on this routine's kernel stack. specs/
 // poll.tla `Register` ↔ the first scan; `TSleepCommit` ↔ the flag-
 // check + tsleep; `Rearm` / `LoopCheck` / `Resample` ↔ each loop pass;

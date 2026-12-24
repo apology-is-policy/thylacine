@@ -461,7 +461,7 @@ enum {
     // P5-poll-a: SYS_POLL(fds_va, nfds, timeout_ms) → ready-fd count / -1
     //   x0 = fds_va        user-VA pointer to a `struct pollfd[nfds]` array
     //                      (8 B each; layout pinned by <thylacine/poll.h>)
-    //   x1 = nfds          0..PROC_HANDLE_MAX = 64. 0 sleeps for the timeout, and
+    //   x1 = nfds          0..POLL_MAX_NFDS = 64. 0 sleeps for the timeout, and
     //                      x0 is not read: a caught note ends it with -T_E_INTR.
     //   x2 = timeout_ms    s32: <0 = block indefinitely, 0 = non-blocking,
     //                           >0 = block at most this many milliseconds
@@ -472,7 +472,7 @@ enum {
     // per pollfd; a partial write fault scrubs already-written bytes.
     //
     // Returns -1 on:
-    //   - nfds > PROC_HANDLE_MAX
+    //   - nfds > POLL_MAX_NFDS
     //   - fds_va outside the user-VA bound (or fds_va == 0 with nfds > 0)
     //   - a partial-write fault on the revents writeback
     //
