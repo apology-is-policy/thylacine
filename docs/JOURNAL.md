@@ -23,6 +23,16 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 11:04Z-11:23Z): Normal mode moves a character caret
+
+- **The frozen view is in use**, `corona/transcript-text` 0020a263d, in session tiles and on the console renderer. Escape freezes what is shown; a block caret moves by character, word, line and object; `v` selects characters. Output, resizes, an application, a clear, a placed image and the program's end change nothing in the view, and one test sends all of them at it through the real producer (`nothing_that_reaches_a_tile_moves_what_its_reader_sees`).
+- **What it replaced is gone**: `select.rs` (794 lines), the transcript's four counters and scroll-line ring, `Tile::resize_selected`, and the 21 tile tests that covered them. The commit is 1,700 lines in and 4,300 out.
+- **A defect found on the way, S29-426**: a click and Enter laid a block at the surface's width, the render narrower by the indicator's lane. Fixed in both hosts, with a test.
+- **A trap the first test runs showed**: a key before the first render laid text at width 0 and wrapped every character. The laid width is a field of its own now, and before the first render it wraps nothing.
+- **An open synchronized frame held the reader's paint** for up to 150 ms a key. It does not while a view is frozen.
+- **The legacy render's fingerprint** covered a row mark that no longer exists. Its new value was taken from the OLD code with that one case removed, not from the new code.
+- **Evidence**: 602 halcyond host tests; `cargo check` for the guest in both shapes, rc 0. **Not run in a guest**, and the four scenarios and the manual page changed with it have not run. Planted faults over the new wiring are still to do.
+
 ## 2026-12-24 (corona, 10:35Z-11:04Z): text selection in a transcript, the first half
 
 - **The design is committed before the code**, `corona/transcript-text` 422a8a1fc: `docs/HALCYON-INTERACTION-TRANSCRIPT.md`. Entering NOR freezes the view (copies of the open block and of the live grid behind the frozen blocks), so rows have numbers that never change and the machinery that follows moving output is removed instead of taught about columns. Two points the approved text does not settle are listed there for the operator.
