@@ -245,8 +245,8 @@
 - HI-1 native application adapter: paneplace/session_seat/session, pool/wire/application, actual protocol fixture and native clipboard/deadline probes.
 
 - HI-1 saturated native listener: paneplace, native service probe and service-capacity scenario.
-- **HI-3: reading a transcript -- the frozen view, the caret, the selection, the search** -- `usr/halcyond/src/{inspect,extent,find,input,transcript,tile,status}.rs`, `usr/lib/textnav/`: rows that keep their text or have none, the budget a view is charged to, no work worse than linear in a program's text, a search that ends.
-- **HI-3: the mouse over a transcript, and the press that holds the pointer** -- `usr/halcyond/src/{mouse,tile}.rs`, `usr/tapestryd/src/{server,pane}.rs` (`ptr_held`, `ptr_route`, `push_move`, `content_of`), `usr/lib/libhalcyon/src/place.rs`: when a hold ends, a MOVE before every press, clamped places.
+- **HI-3: reading a transcript -- the frozen view, the caret, the selection, the search** -- `usr/halcyond/src/{inspect,extent,find,input,transcript,tile,status}.rs`, `usr/lib/textnav/`: rows that keep their text or have none, the budget a view is charged to, no work worse than linear in a program's text, a search that ends, columns that are no text, a held key's repeats, verbs only at a prompt.
+- **HI-3: the mouse over a transcript, and the press that holds the pointer** -- `usr/halcyond/src/{mouse,tile}.rs`, `usr/tapestryd/src/{server,pane,pointer}.rs` (`ptr_held`, `ptr_route`, `push_move`, `btn_let_go`, `room`, `content_of`), `usr/lib/libhalcyon/src/place.rs`: when a hold ends, a MOVE before every press, clamped places.
 - **HI-3: the session's own copy and the inspect chord** -- `usr/halcyond/src/{tile,inspect,paneplace,session_seat,interaction,clipbroker,clipboard,servicepool,railset}.rs`, `usr/tapestryd/src/{chords,server}.rs`: the key as admission, the seat at publication, an overtaken commit's Conflict, three texts in transit.
 
 - HI-1 PTY handle envelope: ptyfs, clipboard park probe and graphical PTY-capacity scenario.

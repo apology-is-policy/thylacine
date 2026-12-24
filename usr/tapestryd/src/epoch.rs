@@ -53,15 +53,15 @@ impl SeatEpoch {
         SeatEpoch { generation: 0, away: false }
     }
 
-    /// The broker answered `generation` and `phase`. An episode that is on
-    /// is not yet one that has ended: its generation is taken only by the
-    /// reading that finds the seat back.
     /// The last reading was of an episode, and no reading since has shown
     /// the seat back.
     pub const fn away(&self) -> bool {
         self.away
     }
 
+    /// The broker answered `generation` and `phase`. An episode that is on
+    /// is not yet one that has ended: its generation is taken only by the
+    /// reading that finds the seat back.
     pub fn read(&mut self, generation: u64, phase: u32) -> Reading {
         if phase != 0 {
             self.away = true;

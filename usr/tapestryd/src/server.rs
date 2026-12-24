@@ -112,6 +112,7 @@ use libthyla_rs::{
 use tapestryd::skein::{self, Seg};
 use tapestryd::motion::AbsBase;
 use tapestryd::owed::{Debt, Owed, Push};
+use tapestryd::pointer::{room, Queued, Room};
 use tapestryd::va::VaWindow;
 
 /// Present-pressure window for the idle throttle (#164): two adjacent
@@ -894,10 +895,11 @@ pub const TEV_CLOSE: u16 = 8;
 /// that claims empties would otherwise learn of them only at an unrelated
 /// event.
 pub const TEV_LAYOUT: u16 = 10;
-/// The pointer left this CHROME surface (HALCYON-INSTRUMENT 9.1, I-3): sent
-/// only to a `Role::Chrome` surface, when the routing moves off it -- onto
-/// another surface, the desktop, a track, or a placed menu's grab. A header
-/// un-hovers on it; content surfaces never receive it.
+/// The pointer left this surface. A `Role::Chrome` one hears it when the
+/// routing moves off it (HALCYON-INSTRUMENT 9.1, I-3) -- onto another
+/// surface, the desktop, a track, or a placed menu's grab -- and un-hovers.
+/// Any surface hears it before a button's release that nobody made on it
+/// (`btn_let_go`): the press is over, and it was no click.
 pub const TEV_PTR_LEAVE: u16 = 11;
 /// HALCYON-INSTRUMENT 9.3 (I-7): a picker/help chord to the rail owner.
 pub const TEV_CHORD: u16 = 12;
@@ -925,11 +927,17 @@ impl Tevent {
         out[14..16].copy_from_slice(&self.flags.to_le_bytes());
         out[16..24].copy_from_slice(&self.tick.to_le_bytes());
     }
-    fn coalescible(&self) -> bool {
-        // R2-F4: the droppable class is exactly {FRAME, PTR_MOVE,
-        // PTR_REL} -- lossy-under-stall streams; a motion burst must
-        // never WEDGE (force-retire) a slow client.
-        self.kind == TEV_FRAME || self.kind == TEV_PTR_MOVE || self.kind == TEV_PTR_REL
+    /// R2-F4: the droppable class is exactly {FRAME, PTR_MOVE, PTR_REL} --
+    /// lossy-under-stall streams; a motion burst must never WEDGE
+    /// (force-retire) a slow client. A MOVE that a button or the wheel acts
+    /// at is no part of it.
+    fn queued(&self) -> Queued {
+        match self.kind {
+            TEV_FRAME | TEV_PTR_REL => Queued::Spare,
+            TEV_PTR_MOVE => Queued::Place,
+            TEV_PTR_BTN | TEV_SCROLL => Queued::Acts,
+            _ => Queued::Kept,
+        }
     }
 }
 
@@ -10457,14 +10465,17 @@ impl Comp {
             }
         }
         if s.events.len() >= EVENT_QUEUE_CAP {
-            // Evict one coalescible to make room for the non-droppable.
-            if let Some(i) = s.events.iter().position(|e| e.coalescible()) {
-                s.events.remove(i);
-            } else {
-                // R2-F4: non-droppables alone fill the bounded buffer --
-                // the client is dead/stalled; WEDGE (force-retire).
-                say!("tapestryd: surface {} WEDGED (event overflow)", n);
-                return false;
+            match room(s.events.iter().map(|e| e.queued()), ev.queued()) {
+                Room::At(i) => {
+                    s.events.remove(i);
+                }
+                Room::Refuse => return true,
+                Room::Full => {
+                    // R2-F4: non-droppables alone fill the bounded buffer --
+                    // the client is dead/stalled; WEDGE (force-retire).
+                    say!("tapestryd: surface {} WEDGED (event overflow)", n);
+                    return false;
+                }
             }
         }
         s.events.push_back(ev);
@@ -10689,9 +10700,8 @@ impl Comp {
     /// also ends a divider drag. The pointer's position is left alone.
     pub fn buttons_dropped(&mut self) {
         for button in 0..BTNCODE_SPAN {
-            if self.btn_owner[button] != 0 { self.ptr_btn(BTN_BASE + button as u16, false, 0); }
+            self.btn_let_go(BTN_BASE + button as u16, false, 0);
         }
-        self.btn_owner.fill(0);
     }
 
     /// Deliver a key to the FOCUSED leaf's surface (G-6 routing).
@@ -10880,23 +10890,27 @@ impl Comp {
         }
         if let Some((n, gen)) = prev {
             if self.surf(n).is_some_and(|s| s.gen == gen) {
-                let ev = Tevent {
-                    kind: TEV_PTR_LEAVE,
-                    code: 0,
-                    value: 0,
-                    rune: 0,
-                    mods,
-                    flags: 0,
-                    tick: self.tick,
-                };
-                if !self.push_event(n, ev) {
-                    self.retire(n);
-                }
+                self.push_leave(n, mods);
                 #[cfg(feature = "test-mode")]
                 say!("tapestryd: ptr leave chrome {}", n);
             }
         }
         self.ptr_over = now_chrome;
+    }
+
+    fn push_leave(&mut self, n: usize, mods: u16) {
+        let ev = Tevent {
+            kind: TEV_PTR_LEAVE,
+            code: 0,
+            value: 0,
+            rune: 0,
+            mods,
+            flags: 0,
+            tick: self.tick,
+        };
+        if !self.push_event(n, ev) {
+            self.retire(n);
+        }
     }
 
     /// ABSOLUTE pointer motion at display coords (G-7c; the tablet
@@ -10976,9 +10990,6 @@ impl Comp {
         }
     }
 
-    /// The shared position commit: MOVE is the coalescible class (R2-F4):
-    /// an overflowing queue evicts it, never a control event, so a motion
-    /// burst cannot WEDGE a surface.
     /// H-3c: where pointer events go -- the placed menu (menu-relative,
     /// clamped: the grab owns the whole display while it is up), the surface
     /// that holds the pointer, or the one under it.
@@ -11073,6 +11084,9 @@ impl Comp {
         }
     }
 
+    /// The shared position commit: MOVE is of the droppable class (R2-F4):
+    /// an overflowing queue evicts it, never a control event, so a motion
+    /// burst cannot WEDGE a surface.
     fn ptr_commit(&mut self, px: u32, py: u32, mods: u16) {
         self.ptr_x = px;
         self.ptr_y = py;
@@ -11115,52 +11129,12 @@ impl Comp {
         // 2026-09-16). Saying after the push cannot fix it: the drain and
         // the ring are two channels. A header's `-> chrome` say stays -- the
         // gates key on it, and a header's hit test reads its own surface.
-        // A release FOLLOWS ITS PRESS (the H-3c round F1): the surface that
-        // saw the press -- a menu that has since been dismissed drops it --
-        // or, for a click-away's, the compositor, which consumed the press
-        // and consumes this edge too. An unrecorded release takes the live
-        // routing.
-        if !pressed {
-            let v = self.btn_owner[bi];
-            self.btn_owner[bi] = 0;
-            if v == OWNER_DRAG {
-                // 9.2: the release ends the drag at the final position; a
-                // drag that already ended (Escape, a chord, a modal, the
-                // split's retirement) leaves a release nobody may act on.
-                if self.drag.is_some() {
-                    self.drag_end("release");
-                } else {
-                    #[cfg(feature = "test-mode")]
-                    say!("tapestryd: divider drag release swallowed (btn {})", code);
-                }
-                return;
-            }
-            if v == OWNER_SWALLOWED {
-                #[cfg(feature = "test-mode")]
-                {
-                    say!(
-                        "tapestryd: menu click-away release swallowed (btn {})",
-                        code
-                    );
-                }
-                return;
-            }
-            if let Some((n, gen)) = owner_unpack(v) {
-                if self.surf(n).map_or(false, |s| s.gen == gen) {
-                    self.push_btn(n, code, false, mods);
-                    // What the pointer crossed while it was held shows now.
-                    self.hover_update();
-                } else {
-                    #[cfg(feature = "test-mode")]
-                    say!(
-                        "tapestryd: ptr btn code {} 0 at {},{} release dropped (owner gone)",
-                        code,
-                        self.ptr_x,
-                        self.ptr_y
-                    );
-                }
-                return;
-            }
+        // A release goes where its press went; one with no press on record
+        // takes the live routing. A press of a button that is down already
+        // says its release was lost: the old holder is told so, and the
+        // press is a new one, for whatever is under the pointer now.
+        if self.btn_let_go(code, !pressed, mods) && !pressed {
+            return;
         }
         // H-3c: the grab. A press OUTSIDE the placed menu is the click-away:
         // the compositor dismisses and swallows the press AND its release
@@ -11277,6 +11251,55 @@ impl Comp {
             }
             self.push_btn(n, code, pressed, mods);
         }
+    }
+
+    /// Button `code` is up. The release FOLLOWS ITS PRESS (the H-3c round
+    /// F1): to the surface that saw it -- a menu that has since been
+    /// dismissed drops it -- or, for a click-away's, to the compositor, which
+    /// consumed the press and consumes this edge too. False: no press is on
+    /// record.
+    ///
+    /// `made` is false when nobody let the button go: its release was lost,
+    /// or the trusted screen came between. The surface then hears
+    /// TEV_PTR_LEAVE first, and so does one that is not on the screen any
+    /// more, so it ends the press and does not act on it as a click.
+    fn btn_let_go(&mut self, code: u16, made: bool, mods: u16) -> bool {
+        let bi = btn_idx(code);
+        let v = core::mem::take(&mut self.btn_owner[bi]);
+        if v == OWNER_DRAG {
+            // 9.2: the release ends the drag at the final position; a
+            // drag that already ended (Escape, a chord, a modal, the
+            // split's retirement) leaves a release nobody may act on.
+            if self.drag.is_some() {
+                self.drag_end("release");
+            } else {
+                #[cfg(feature = "test-mode")]
+                say!("tapestryd: divider drag release swallowed (btn {})", code);
+            }
+        } else if v == OWNER_SWALLOWED {
+            #[cfg(feature = "test-mode")]
+            say!("tapestryd: menu click-away release swallowed (btn {})", code);
+        } else if let Some((n, gen)) = owner_unpack(v) {
+            if self.surf(n).is_some_and(|s| s.gen == gen) {
+                if !made || self.surface_target(n).is_none() {
+                    self.push_leave(n, mods);
+                    #[cfg(feature = "test-mode")]
+                    say!("tapestryd: ptr btn code {} let go, surface {} left (made {})", code, n, made as u8);
+                }
+                self.push_btn(n, code, false, mods);
+                // What the pointer crossed while it was held shows now.
+                self.hover_update();
+            } else {
+                #[cfg(feature = "test-mode")]
+                say!(
+                    "tapestryd: ptr btn code {} 0 at {},{} release dropped (owner gone)",
+                    code,
+                    self.ptr_x,
+                    self.ptr_y
+                );
+            }
+        }
+        v != 0
     }
 
     fn push_btn(&mut self, n: usize, code: u16, pressed: bool, mods: u16) {

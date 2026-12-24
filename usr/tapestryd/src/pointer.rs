@@ -31,6 +31,9 @@ pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
 pub const REL_WHEEL: u16 = 8;
 pub const BTN_LEFT: u16 = 0x110;
+/// A button's value while it goes down; 0 is up, and 2 is evdev's repeat,
+/// which is no edge.
+const DOWN: u32 = 1;
 
 /// What a stream asks of the compositor, in its order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,9 +85,9 @@ impl Tablet {
                         act(Ptr::Dropped);
                     }
                 }
-                EV_KEY if code >= BTN_LEFT => {
+                EV_KEY if code >= BTN_LEFT && value <= DOWN => {
                     self.commit(&mut moved, &mut act);
-                    act(Ptr::Button(code, value != 0));
+                    act(Ptr::Button(code, value == DOWN));
                 }
                 EV_REL if code == REL_WHEEL => {
                     self.commit(&mut moved, &mut act);
@@ -128,9 +131,9 @@ where
                     act(Ptr::Dropped);
                 }
             }
-            EV_KEY if code >= BTN_LEFT => {
+            EV_KEY if code >= BTN_LEFT && value <= DOWN => {
                 commit(&mut dx, &mut dy, &mut act);
-                act(Ptr::Button(code, value != 0));
+                act(Ptr::Button(code, value == DOWN));
             }
             EV_REL if code == REL_WHEEL => {
                 commit(&mut dx, &mut dy, &mut act);
@@ -145,6 +148,61 @@ where
 /// A tablet axis on a display span: device units 0..=max onto 0..span.
 pub fn place(value: u32, max: u32, span: u32) -> u32 {
     (value.min(max) as u64 * span.saturating_sub(1) as u64 / max.max(1) as u64) as u32
+}
+
+/// What an event queued for a surface is to one that needs its room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queued {
+    /// Lost without harm: a frame's tick, relative motion.
+    Spare,
+    /// The pointer's place on the surface.
+    Place,
+    /// Acts at the place told last: a button, the wheel. It carries none.
+    Acts,
+    /// Everything else, which must arrive.
+    Kept,
+}
+
+/// Where a full queue finds room for one more event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    /// The event at this index goes.
+    At(usize),
+    /// The new event itself goes.
+    Refuse,
+    /// Nothing may go.
+    Full,
+}
+
+/// Room for `next` in the full `queue` (oldest first). A place goes when a
+/// newer one stands before anything acts, so a button or the wheel never acts
+/// at a place its surface was not told; the newest place stays too, since
+/// what acts next may bring none. Then the oldest event that is lost without
+/// harm goes, and then `next`, if it is of the droppable kinds: the place is
+/// told again with the next motion, and before every press.
+pub fn room<I>(queue: I, next: Queued) -> Room
+where
+    I: IntoIterator<Item = Queued>,
+{
+    let (mut place, mut spare) = (None, None);
+    for (i, e) in queue.into_iter().map(Some).chain([None]).enumerate() {
+        match e.unwrap_or(next) {
+            Queued::Place => {
+                if let Some(old) = place {
+                    return Room::At(old);
+                }
+                place = Some(i);
+            }
+            Queued::Acts => place = None,
+            Queued::Spare if e.is_some() => spare = spare.or(Some(i)),
+            Queued::Spare | Queued::Kept => {}
+        }
+    }
+    match spare {
+        Some(i) => Room::At(i),
+        None if matches!(next, Queued::Place | Queued::Spare) => Room::Refuse,
+        None => Room::Full,
+    }
 }
 
 #[cfg(test)]
@@ -238,5 +296,80 @@ mod tests {
         assert_eq!(place(16384, 32767, 1281), 640);
         assert_eq!(place(5, 0, 1280), 0);
         assert_eq!(place(5, 10, 0), 0);
+    }
+
+    #[test]
+    fn a_buttons_repeat_is_no_edge() {
+        let mut t = Tablet::new();
+        let repeat = [(EV_KEY, BTN_LEFT, 1), (EV_KEY, BTN_LEFT, 2), (EV_KEY, BTN_LEFT, 0)];
+        let edges = [Ptr::Button(BTN_LEFT, true), Ptr::Button(BTN_LEFT, false)];
+        assert_eq!(tablet(&mut t, &repeat), edges);
+        assert_eq!(mouse_of(&repeat), edges);
+    }
+
+    /// The place each acting event of `q` acts at, and the place told last.
+    fn places(q: &[(Queued, usize)]) -> (Vec<(usize, Option<usize>)>, Option<usize>) {
+        let (mut at, mut acts) = (None, Vec::new());
+        for &(e, id) in q {
+            match e {
+                Queued::Place => at = Some(id),
+                Queued::Acts => acts.push((id, at)),
+                _ => {}
+            }
+        }
+        (acts, at)
+    }
+
+    #[test]
+    fn a_full_queue_never_moves_a_press() {
+        use Queued::*;
+        const KINDS: [Queued; 4] = [Spare, Place, Acts, Kept];
+        let mut seen = [0usize; 3];
+        for len in 0..=6u32 {
+            for n in 0..4usize.pow(len + 1) {
+                let all: Vec<(Queued, usize)> =
+                    (0..=len as usize).map(|i| (KINDS[n >> (2 * i) & 3], i)).collect();
+                let (next, q) = all.split_last().unwrap();
+                let without = |i: usize| {
+                    let mut v = all.clone();
+                    v.remove(i);
+                    v
+                };
+                // What may go: nothing acts elsewhere, and the place told
+                // last is the same.
+                let may = |i: usize| match all[i].0 {
+                    Spare | Place => places(&without(i)) == places(&all),
+                    Acts | Kept => false,
+                };
+                match room(q.iter().map(|e| e.0), next.0) {
+                    Room::At(i) => {
+                        seen[0] += 1;
+                        assert!(i < q.len() && may(i), "{all:?}: {i} went");
+                    }
+                    Room::Refuse => {
+                        seen[1] += 1;
+                        assert!(matches!(next.0, Spare | Place), "{all:?}");
+                        assert!(!(0..q.len()).any(may), "{all:?}: there was room");
+                    }
+                    Room::Full => {
+                        seen[2] += 1;
+                        assert!(matches!(next.0, Acts | Kept), "{all:?}");
+                        assert!(!(0..q.len()).any(may), "{all:?}: there was room");
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+    }
+
+    #[test]
+    fn a_motion_burst_leaves_the_press_its_own_place() {
+        use Queued::*;
+        // The queue the audit's client had: its press, then motion.
+        let q = [Place, Acts, Place, Place, Place, Place];
+        assert_eq!(room(q.iter().copied(), Place), Room::At(2));
+        assert_eq!(room([Place, Acts, Place, Spare], Acts), Room::At(3));
+        assert_eq!(room([Place, Acts, Place, Acts], Place), Room::Refuse);
+        assert_eq!(room([Place, Acts, Kept, Place], Kept), Room::Full);
     }
 }

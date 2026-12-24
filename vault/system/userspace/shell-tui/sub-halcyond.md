@@ -991,7 +991,7 @@ repaint, and until that repaint lands (`Tile::screen_pending`, set at a flip and
 cleared by the next CellDiff) the grid holds the app's last frame.
 `Tile::normal_screen_shown` is false then, so the session's Esc gate
 (`Tile::modal_key`; an Esc press begins an inspection, and a held Esc's repeats
-before one are the program's) leaves Esc to the app, and a resize crops the
+before one are the program's, those of the Esc that ended one nobody's) leaves Esc to the app, and a resize crops the
 frame rather than reflowing it. Starting an app is the mirror of it: the flip to the alt screen
 arrives ahead of the app's first paint, and until that lands the grid still
 holds the shell's screen, while keys and a resize are already the app's. The
@@ -1116,7 +1116,10 @@ every new inspection share it): a count, a prefix (`g`, `]`, `[`, Space), and `A
 repeats while held; digits, prefixes and everything else act once a press. A key
 that does not complete a prefix is consumed with it. Nora's and Helix's editing keys
 are `Act::ReadOnly`, which the bar says. `Inspection::key` does the view's share; a
-host does Insert, Open and the four that copy and paste.
+host does Insert, Open and the four that copy and paste. `input::HeldKey`, one in each
+tile and one in the console's loop, remembers the key whose press was the reader's: its
+repeats are the reader's until it is up, also when the press ended the inspection. The
+Esc that gives a full-screen program its screen back would otherwise go on into it.
 
 **Copying** (docs/HALCYON-INTERACTION-TRANSCRIPT.md section 9). `Tile::clip` decides all
 four keys and touches nothing outside the tile: a `Clip` for the session to carry out, or
@@ -1134,10 +1137,15 @@ generation; an application's commit whose CHECK is still out then ends in `Confl
 its staging is freed there, or the staging would keep every other commit out until it
 expired. The outcome comes back through the mailbox (`take_copied`) and the UI says it.
 `COPY_IN_TRANSIT` puts the text that waits and the one being made into the session's memory
-reserve. For a paste
+reserve. `Inspection::gave` keeps the two ends of what was copied, and `taken` puts them
+back when the clipboard refused it, unless a key, a click or another selection came
+between. For a paste
 the session leaves the inspection and queues `input::paste_key`, Alt-P, which carries no
 text; `Tile::clip` allows it only with a living program, the normal screen and no
-command running. `has_clipboard` is false without `interaction-qualification`, where no
+command running (`Tile::at_prompt`). An object's verb is typed for the reader too, and
+`SessionTile::runs_verbs` asks the same before a menu opens and when one of its entries
+is chosen, or leaves `Note::NoRun`: a program with the screen would have read the
+command as keys. `has_clipboard` is false without `interaction-qualification`, where no
 program is told of a clipboard, and then every one of the four keys says so.
 
 **A search never makes the loop wait for the whole history.** `/` opens an `Ask`: its
@@ -1145,7 +1153,8 @@ keys edit the text, and each edit starts a `find::Scan` from where `/` was typed
 `Inspection::search` reads one slice a pass (65,536 characters) and the hosts poll
 with no timeout while `searching`. `Scan` is Knuth-Morris-Pratt over `textnav::Lines`,
 backwards over the reversed pattern, because its whole state between two characters
-is one number. An accepted search's keys behind it begin where it ends, so a host takes
+is the columns of what matches so far. `Scan::on` goes on after a match with that state,
+so `n` under a count reads no character twice, and the limit of a slice holds for it. An accepted search's keys behind it begin where it ends, so a host takes
 no event of that surface while `keeps_keys_waiting`: typing ahead does what typing
 after does. A counted search goes round the text twice at most: come round to its first match,
 only the remainder is left to go, and when the budget drops that match the next one
@@ -1158,7 +1167,11 @@ what there is to say of it.
 
 **A row is one logical line.** A `pre` is one row per line; `Item::flat_rows` is the one rule the list and the drop count share.
 A table row reads as it stood on the terminal, its cells at their source columns.
-An image is one position with no text. Word motion is [[sub-textnav]]'s. A program
+An image is one position with no text. `TCell.rest` marks a terminal's column with no
+character of its own (`vt::no_text`, [[sub-lib-vt]]), and a view says `textnav::REST` of
+it: `walk`, `Scan` and the word rules pass it by, and the layout and the hits, which
+count columns, do not. Without it a copied Japanese file name had a space after every
+character, and named no file. Word motion is [[sub-textnav]]'s. A program
 decides how long a row is and what is in it, so nothing a key or a click does may cost
 more than a pass over the text it moves by: object runs are read from the caret on, not
 listed for the row at each step of a count.
@@ -1180,7 +1193,15 @@ the surface's first or last row of pixels a drag is `due` every 40 ms and goes o
 displayed lines (`go_on`); the hosts fold `due` into their wait, and there is none
 once the text ends, so a held button at rest wakes nobody. A drag's view is charged to
 the budget when it is shown, not at the press: a click must not cost history. A key
-that enters or leaves NOR, a resize and a theme change let go of the press.
+that enters or leaves NOR, a resize, a theme change, another size of the surface
+(`Tile::surface`, asked at every frame) and TEV_PTR_LEAVE let go of the press
+(`Tile::let_go`); the compositor sends the last before a release nobody made on the
+tile ([[sub-tapestryd]], "A press holds the pointer"). A drag at the edge takes its next
+step only when the last one is on the screen. While a program holds a synchronized
+frame, a left press or a key that begins an inspection is kept back with all that
+follows it (`SessionTile::{behind, too_early}`), or the view would freeze a grid half
+drawn. A block that froze behind an image has a lower id than the image's, so the block
+under a press is looked for by its id and not by order.
 
 **`extent.rs` reads the pen positions the layout recorded** and adds no second
 measurement. It goes from a row and column to the laid line and pixels, and back

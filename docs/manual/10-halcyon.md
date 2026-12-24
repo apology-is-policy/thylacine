@@ -236,7 +236,7 @@ block is on when nothing is selected, and the status bar shows `COPIED`. Space a
 then `p` returns to typing and pastes the clipboard into the line, as Alt-P does at
 the prompt. While a command runs there is no prompt, and the status bar says so.
 A copy takes at most 1 MiB. In a session without a clipboard the status bar shows
-`NO CLIPBOARD IN THIS SESSION`.
+`NO CLIPBOARD IN THIS SESSION`. When a copy is refused, the selection stays.
 
 The text cannot be edited, and a key that edits in Nora shows `READ ONLY` in the
 status bar.
@@ -286,7 +286,9 @@ name printed by `ls` is a path object, for example. In Normal mode, `]o` and `[o
 go to the next and the previous object, which is underlined, and Enter opens a
 menu of commands for it; a left click on an object opens the same
 menu when you release the button. Choosing a command types it into the tile's shell, in place of anything
-partly typed there, and runs it on exactly the object the menu names.
+partly typed there, and runs it on exactly the object the menu names. While a command
+or a full-screen program runs there is no prompt to type it at, and the status bar
+shows `NO PROMPT TO RUN AT`.
 
 | Object | Commands |
 |---|---|

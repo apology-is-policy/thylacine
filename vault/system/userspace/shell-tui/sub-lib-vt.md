@@ -318,6 +318,14 @@ untrusted bytes:
 - Zero geometry is clamped to `max(1)` at birth *and* on resize, so a
   compositor-supplied `0x0` cannot underflow `scroll_bot = rows - 1` or the
   `cy*cols+cx` index (F2).
+- A double-width glyph that the last column cannot hold goes to the next row, and
+  the column it leaves over is marked (`Cell::left_over`: a space with `ATTR_WIDE`,
+  which no printed space has). `no_text` says of a cell that it is that or a wide
+  glyph's second column, so whoever reads text out of cells leaves both out.
+  `reflow` drops the marks of the old width and leaves its own, keeps a glyph's
+  second column when it is the last thing on a line, and gives one that a grid of
+  one column had degraded its second column back. Before this a resize could cut a
+  wide glyph at a line's end in two, and every width it passed left a space behind.
 - A double-width glyph in a grid too narrow to hold one (`cols < 2`) degrades
   to single-width, so the continuation write cannot run off the row and `cx`
   cannot exceed `cols` (the F1 P0 that would later underflow ICH/DCH/ECH).

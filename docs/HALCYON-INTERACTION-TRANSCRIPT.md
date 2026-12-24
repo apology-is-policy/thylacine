@@ -4,7 +4,7 @@ How sections 3 to 6 of [HALCYON-INTERACTION](HALCYON-INTERACTION.md) (approved
 2026-09-24) are built for the transcript: a character caret, word motion, search,
 mouse selection and copying in the read-only output of a terminal tile and of the
 console renderer. Written 2026-12-24 on main cf01f8fa9, before the code. It adds no
-syscall, no wire operation and no authority. Section 10 lists the two points the
+syscall, no wire operation and no authority. Section 10 lists the three points the
 approved text does not settle; the operator decides those.
 
 ## 1. What it replaces
@@ -65,7 +65,16 @@ Row text is what is copied:
 - a table row: the row as it stood on the terminal, cells at their source columns
   with spaces between. Laid table text already carries source columns, so hits,
   painting and copying agree;
-- an image: one position and no text.
+- an image: one position and no text;
+- a terminal's columns that hold nothing of their own are no text: the second column of
+  a double-width character, and the one at a row's end that such a character did not
+  fit. They are columns, so painting and hits count them, and `Lines::at` answers
+  `REST` for them, which joins the character before. Copying, searching and the word
+  rules leave them out.
+
+The terminal keeps one character in a cell and drops a combining mark, so text with
+marks in a tile is read, found and copied without them (S29-445). The console
+renderer's transcript has them.
 
 ## 4. Word rules shared with Nora
 
@@ -94,6 +103,10 @@ approved text. Beyond it:
 - Bare editing keys (`d` `u` `x` `c` `o` `a` ...) show READ ONLY in the bar. Any other
   key does nothing. No key of NOR or VIS reaches the shell.
 - A copy with no selection takes the logical line.
+- **A key that was the reader's when it went down is the reader's until it comes up**
+  (`HeldKey`). The Escape or the `i` that ends an inspection repeats while it is held,
+  and none of those repeats is a program's. The other way round, a held Escape that
+  went to a program does not begin an inspection.
 - Ctrl+Shift+Escape is taken by the tile itself. The compositor's bindings all have
   Super, so none can be the same key. A config can give the action a second one, by
   the name `inspect`, in the compositor's table, whose own check then applies; it
@@ -138,6 +151,8 @@ As built (`usr/halcyond/src/find.rs`, `Inspection::{key, search}`):
 - A turn reads at most 65,536 characters. The scan is Knuth-Morris-Pratt, which can stop
   and go on between any two characters and reads none twice, whatever the query is.
 - A count goes to `n` and `N` as to any motion. Once round, only the remainder counts.
+  A scan goes on past a match with what it has read, so a counted search costs one
+  reading of the text a round, however many matches lie on it and however long they are.
 - The query is kept for the tile's next inspection. While it is typed, the bar shows its
   end, a bar after it, and NO MATCH or SEARCH WRAPPED for as long as that is so.
 
@@ -169,7 +184,13 @@ As built (`usr/halcyond/src/mouse.rs`, `Tile::{pointer, press, drag, release}`):
 - A click in NOR puts the caret on an object as well as opening its menu.
 - A press while a search text is typed gives the text up, and the view stays where it is:
   what is pressed on must not move.
-- Entering or leaving NOR by a key, a resize or another theme ends the press.
+- Entering or leaving NOR by a key, a resize or another theme ends the press. So does a
+  surface of another size, though the grid stays as it was, and the compositor's word
+  that the pointer left (TEV_PTR_LEAVE): it stands before every release that nobody made
+  on the tile, after which the release does nothing.
+- A press waits while a program holds its frame (a synchronized update), as a key that
+  begins an inspection does, and so does what follows it on that tile. The view it
+  freezes is a whole one.
 - No program is told of the mouse yet: the terminal knows no mouse reports. In a
   full-screen program's screen a drag does nothing.
 
@@ -183,6 +204,9 @@ terminal.
 
 - **Whole or not at all.** The text is measured before it is made. Over 1 MiB the bar
   says so, and nothing is copied. The clipboard refuses control characters.
+- **A refused copy gives the selection back.** `Space y` drops the selection when it
+  hands the text over. If the clipboard then does not take it, the selection is there
+  again, unless the reader has pressed another key or made another one meanwhile.
 - **The session's own call.** Section 7 of the approved text has internal calls made by
   the renderer, not by an invented application peer. The tile hands the text to the
   service that owns the clipboard, which publishes it in one step.
@@ -196,6 +220,10 @@ terminal.
 - **Space `p`** pastes only where ut can take it: the tile's program runs, its normal
   screen is shown and no command is running. Otherwise the bar says NO PROMPT TO PASTE
   AT and the view stays.
+- **An object's command** is typed for the reader too, so it asks for the same: from
+  the menu, whether a key or a click opened it, and once more when the command is
+  chosen. Otherwise the bar says NO PROMPT TO RUN AT. The console renderer types its
+  commands and its register ahead, as it always has: it runs no full-screen program.
 - **`y` and `p` alone** have nothing to do in a tile, whose register has no route into
   ut (section 10). The bar names the key that does it and the selection stays. In the
   console renderer, which types its register at the prompt, they work.
@@ -226,7 +254,8 @@ Steps a to d below depend on none of them.
 Each step is its own commit with its host tests, and each new test is shown to fail
 against a planted fault.
 
-Steps a to e are built (2026-12-24); b to e have not run in a guest yet. A tile whose
+Steps a to e are built (2026-12-24) and one audit round's findings are fixed; b to e
+have not run in a guest yet. A tile whose
 program has ended is inspected since b.
 
 | Step | What |

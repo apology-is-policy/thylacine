@@ -58,8 +58,9 @@ impl Scan {
         let row = from.0.min(l.rows().saturating_sub(1));
         let mut s = Scan { pat, fail, back, from: 0, past: None, at: (row, 0), cols: VecDeque::new(), wrapped: false };
         s.on(l, (row, from.1));
-        // One that starts next to there ends up to a pattern's length away.
-        let mut col = s.past.map_or(0, |p| if back { p } else { p + 1 });
+        // Going back, one that starts before there ends up to a pattern's
+        // length on.
+        let mut col = s.past.unwrap_or(0);
         let mut n = if back { s.pat.len().saturating_sub(1) } else { 0 };
         while let Some(ch) = l.at(row, col).filter(|_| n > 0) {
             n -= usize::from(ch != REST);

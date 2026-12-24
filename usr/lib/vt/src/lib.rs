@@ -717,7 +717,7 @@ pub fn reflow(
     // alone does not make a cell content).
     let is_pad = |c: &Cell| c.ch == ' ' && c.attrs == 0 && c.span == 0 && c.fg == blank.fg;
     // A wide glyph's continuation half: the blank put_char writes after it.
-    let is_cont = |c: &Cell| c.ch == ' ' && !c.left_over();
+    let is_cont = |c: &Cell| c.ch == ' ';
     let mut out: Vec<Cell> = Vec::with_capacity(cells.len().max(ncols * nrows));
     let mut out_wrapped: Vec<bool> = Vec::with_capacity(rows.max(nrows));
     let mut cur: Option<(usize, usize)> = None;
@@ -4123,6 +4123,18 @@ keeps an arrangement, and $HOME/lib/halcyon.rc runs at every login (an empty one
         feed(&mut vt, "ab \u{65e5}".as_bytes());
         assert!(!vt.cells[2].left_over());
         assert_eq!(text_of(&vt), "ab \u{65e5}");
+        // And one printed after it, over the glyph that went on.
+        let mut vt = Vt::new(3, 2);
+        feed(&mut vt, "ab\u{65e5}\r x".as_bytes());
+        assert!(vt.cells[2].left_over(), "premise");
+        assert_eq!(text_of(&vt), "ab x");
+        // The cursor on a glyph's second column is on the glyph where that
+        // has one column.
+        let mut vt = Vt::new(6, 2);
+        feed(&mut vt, "ab\u{65e5}\u{1b}[D".as_bytes());
+        assert_eq!((vt.cx, vt.cy), (3, 0), "premise");
+        vt.resize(1, 9);
+        assert_eq!((vt.cx, vt.cy), (0, 2));
     }
 
     // --- FL-1: marked CSI sequences, DECRQM, synchronized output (?2026) ---

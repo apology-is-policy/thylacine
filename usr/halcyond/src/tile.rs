@@ -5201,6 +5201,7 @@ mod tests {
         assert!(t.modal_key(0, 0x1b, 0, 1), "Esc begins it");
         assert!(!t.modal_key(0, 0x1b, 0, 0), "a release is nobody's");
         assert!(!t.modal_key(0, 0x1b, 0, 2), "an Esc repeat with no press here is the program's");
+        assert!(t.begins(0, 0x1b, 0, 1) && !t.begins(0, 0x1b, 0, 2), "and need not wait for a frame");
         assert!(!t.modal_key(0, k, 0, 1), "a key is the program's");
         t.inspect();
         assert!(t.modal_key(0, k, 0, 1), "the transcript keeps a key");
@@ -5289,6 +5290,7 @@ mod tests {
             }
             assert!(!typed(&mut t, (1, 0x1b, 3, 1)));
             t.inspect();
+            assert!(!t.begins(1, 0x1b, 0, 1), "one is on");
             assert!(!typed(&mut t, (end.0, end.1, 0, 1)));
             assert_eq!(t.inspect_key((end.0, end.1, 0, 1), 1, sheet, &mut gs), Act::Insert);
             t.leave_inspection();
@@ -5309,12 +5311,14 @@ mod tests {
         let mut h = crate::input::HeldKey::default();
         assert!(h.takes(23, 1, false, true) && h.takes(23, 2, false, false));
         assert!(!h.takes(23, 1, false, false) && !h.takes(23, 2, false, false));
+        // It is still down when the mouse begins an inspection.
+        assert!(h.takes(23, 2, false, true), "what is read has every key");
     }
 
     #[test]
     fn a_selection_comes_back_when_no_copy_was_made_of_it() {
         let sheet = &inst_sheet();
-        for (then, back) in [("", true), ("l", false), ("v", false), ("\u{1b}", false)] {
+        for (then, back) in [("", true), ("up", true), ("l", false), ("v", false), ("\u{1b}", false)] {
             for taken in [false, true] {
                 let mut d = Desk::new(sheet, 20, 6, (400, 300), b"abc def\r\n$");
                 d.t.inspect();
@@ -5323,13 +5327,47 @@ mod tests {
                 assert!(was.is_some(), "premise");
                 assert_eq!(d.t.clip(Act::ClipCopy, true, true), Some(Clip::Copy(b"bc ".to_vec())));
                 assert_eq!(d.t.insp.as_ref().unwrap().selection(), None, "it goes with the copy");
-                d.keys(then);
+                if then == "up" {
+                    // The copy's own key comes up.
+                    let mut gs = GlyphSource::new_vendored(512);
+                    d.t.inspect_key((21, 'y' as u32, 0, 0), 1, sheet, &mut gs);
+                } else {
+                    d.keys(then);
+                }
                 let now = d.t.insp.as_ref().unwrap().selection();
                 let i = d.t.insp.as_mut().unwrap();
                 assert_eq!(i.taken(taken), back && !taken, "{then:?}");
                 assert_eq!(i.selection(), if back && !taken { was } else { now }, "{then:?}");
                 assert!(!i.taken(false), "once");
             }
+        }
+    }
+
+    /// The console renderer's `view` places its image while its own output
+    /// zone is open, so the image's block stands before one with a lower id.
+    #[test]
+    fn a_click_after_an_image_lands_where_it_was_made() {
+        let sheet = &inst_sheet();
+        let mut gs = GlyphSource::new_vendored(512);
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        for (text, image) in [("before\r\n", false), ("caption\r\n", true), ("after\r\n", false)] {
+            t.feed(b"\x1b]1936;v1;zone;k=output\x1b\\");
+            t.feed(text.as_bytes());
+            assert!(!image || t.inject_image(20, 10, vec![0xff00_ff00; 200]));
+            t.feed(b"\x1b]1936;v1;/zone\x1b\\");
+        }
+        assert!(!t.frozen_blocks().iter().is_sorted_by_key(|b| b.id), "premise");
+        let i = Inspection::new(&t, crate::layout::pending_block(&[], &t.open_block().styles), (0, 0, 0));
+        let (mut frame, mut y) = (Vec::new(), 0);
+        for b in t.frozen_blocks() {
+            let h = layout_block(b, 400, sheet, &mut gs).height;
+            frame.push((b.id, y, h));
+            y += h;
+        }
+        for (n, &(id, top, h)) in frame.iter().enumerate() {
+            let at = (20, top + h / 2);
+            let p = i.pos_at(&t, &frame, at, sheet, &mut gs, |b, gs| layout_block(b, 400, sheet, gs)).unwrap();
+            assert_eq!(i.place(&t, p.0).unwrap().0, Part::Frozen(n), "block {n}, id {id}");
         }
     }
 

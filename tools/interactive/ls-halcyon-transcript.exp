@@ -23,7 +23,9 @@
 #     the command runs Space p says that there is no prompt.
 #   - `y` and `p` alone name the keys that do it.
 #   - A click after the tile beside closed under a resting pointer lands where the pointer
-#     is (S29-428).
+#     is, not at the last place the tile was told (S29-428).
+#   - A button let go while its tile is on another workspace, or pressed again with no
+#     release between, ends the drag and is no click there.
 #   - Ctrl+Shift+Escape reads a full-screen program, whose own Escape stays its own.
 #   - History that goes while it is read says so, and the reader stays in Normal mode.
 #
@@ -287,17 +289,45 @@ want {halcyond: session tile leaf=[0-9]+ spawned pid=[0-9]+[^\r\n]*/bin/ut} "a t
 settle 3
 key "meta_l+left"
 fill
+# The last place this tile is told, on another row.
+to $X [expr {$Y - 160}]
 key "meta_l+right"
 to 1180 $Y
 type "exit\n"
 want {halcyond: session tile leaf=[0-9]+ exited \(code 0\) -- closing} "the tile beside closes"
 settle 2
 send -p "dblclick left"
-want "halcyond: session tile leaf=$S (selected row|normal mode)" "a click where the pointer rested reaches the tile that is there now"
-settle 1
-type "i"
-settle 1
-lc_pass "a click after the tile beside closed lands in the tile under the pointer"
+set rested [selected $S "a click where the pointer rested reaches the tile that is there now"]
+to 1180 [expr {$Y - 60}]
+to 1180 $Y
+send -p "dblclick left"
+set told [selected $S "a click at a place the tile was told"]
+if {$rested ne $told} { lc_fail "a click under the resting pointer selected {$rested}, and one at that place selects {$told}" }
+typing "a click under a resting pointer"
+lc_pass "a click after the tile beside closed lands where the pointer rests"
+
+# Two releases nobody made on the tile.
+fill
+read_text "a button let go elsewhere"
+to $X $Y
+button down
+to $X [expr {$Y + 60}]
+key "meta_l+2"
+button up
+want {tapestryd: ptr btn code 272 let go, surface [0-9]+ left \(made 1\)} "a button let go on another workspace"
+key "meta_l+1"
+never "halcyond: session tile leaf=$S selected row" "a release on another workspace ended the drag as a click here" 2
+to $X $Y
+button down
+to $X [expr {$Y + 60}]
+to $BESIDE $Y
+button down
+want {tapestryd: ptr btn code 272 let go, surface [0-9]+ left \(made 0\)} "a press of a button that is down already"
+button up
+never "halcyond: session tile leaf=$S selected row" "a release that never came ended the drag as a click" 2
+key "meta_l+right"
+typing "a button let go elsewhere"
+lc_pass "a button that nobody let go on the tile ends its drag and is no click"
 
 # A full-screen program's screen.
 type "prowl\n"

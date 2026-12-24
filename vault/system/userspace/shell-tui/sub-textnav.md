@@ -48,6 +48,10 @@ must stop at. Which characters those are is [[sub-lib-vt]]'s table, the one that
 decides what gets a cell. Nora's word motions follow this; its `h` and `l` still
 step over an accent as a character of its own.
 
+`REST` (NUL) is what a `Lines` says of a column that has no character, as the second
+column of a wide glyph in a terminal's row. It has no width, so by the same rule it is
+part of the character before it. No program's text holds a NUL: the terminal drops it.
+
 A position outside the text is answered, not followed: it has no character and
 nothing after it.
 
@@ -101,8 +105,7 @@ The host command is in the crate's `Cargo.toml`.
 
 ## Seams
 
-- The transcript half of the design (HI-3 step b) is the second user and is not
-  written yet.
+- The transcript half of the design (HI-3) is the second user, on a side branch.
 
 ## Caveats
 

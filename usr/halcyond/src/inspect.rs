@@ -520,8 +520,10 @@ impl Inspection {
     /// Whether the clipboard took it. If not the selection is there again,
     /// unless the reader has gone on; whether it is.
     pub fn taken(&mut self, taken: bool) -> bool {
-        let back = self.given.take().filter(|g| !taken && self.anchor.is_none() && self.caret == g.1);
-        self.anchor = self.anchor.or(back.map(|g| g.0));
+        // A key and a mouse selection both forget it, so nothing else is
+        // selected; history that went has moved the caret.
+        let back = self.given.take().filter(|g| !taken && self.caret == g.1);
+        self.anchor = back.map(|g| g.0).or(self.anchor);
         back.is_some()
     }
 
@@ -1425,6 +1427,34 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_copy_brings_back_no_row_that_went() {
+        // The caret on the first row and the other end past what goes, or the
+        // other way round, or nothing gone.
+        for (from, to, later) in [(10, 0, 2), (0, 10, 2), (10, 0, 0)] {
+            for look in [false, true] {
+                let mut t = fed(Some(3));
+                let mut i = inspect(&t);
+                i.click(&t, (from, 0));
+                i.toggle_select();
+                i.go_row(&t, to + 1);
+                let was = i.selection();
+                i.gave();
+                assert_eq!((was.is_some(), i.selection()), (true, None), "premise");
+                for _ in 0..later {
+                    t.feed(&zone("output", |b| b.extend_from_slice(b"later\n")));
+                }
+                assert_eq!(i.place(&t, 0).is_none(), later > 0, "premise: row 0 went");
+                if look {
+                    i.settle(&t);
+                }
+                i.taken(false);
+                i.settle(&t);
+                assert_eq!(i.selection(), was.filter(|_| later == 0), "{from} to {to}, looked at between {look}");
+            }
+        }
+    }
+
+    #[test]
     fn motions_read_rows_as_lines_of_text() {
         let t = fed(None);
         let mut i = inspect(&t);
@@ -1545,6 +1575,19 @@ mod tests {
         let two = ((0, 4), Some((5, 7, String::from("/two"))));
         let three = ((0, 9), Some((9, 13, String::from("/three"))));
         assert_eq!(at, [two.clone(), three.clone(), three, two, ((0, 0), Some((0, 2, String::from("/one"))))]);
+        // The mark is under the object the caret is on, and under none beside it.
+        let sheet = &crate::layout::daylight_sheet(100);
+        let mut gs = GlyphSource::new_vendored(512);
+        for (col, marked) in [(0, true), (3, false), (4, true), (7, true), (8, false), (9, true)] {
+            i.stand(&t, (0, col));
+            assert_eq!(i.caret(), (0, col), "premise");
+            let part = i.caret_part(&t).unwrap();
+            let laid = layout_block(i.block(&t, part).unwrap(), 400, sheet, &mut gs);
+            let mut cart = Cartoon::new();
+            i.paint(&t, part, &mut cart, &laid, 0, 400, sheet, &mut gs);
+            let marks = cart.ops.iter().filter(|o| matches!(o, cartoon::Op::Rect { h, color, .. } if *h == sheet.mark_w as u32 && *color == sheet.accent));
+            assert_eq!(marks.count(), usize::from(marked), "column {col}");
+        }
     }
 
     #[test]

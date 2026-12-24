@@ -1716,8 +1716,12 @@ check let interleaved KEY/FRAME streams accumulate, the G-3 F3 fix).
 Relative pointer motion coalesces by **summation**, not replacement,
 because replacing deltas loses motion. `CONFIGURE` coalesces wholesale —
 only the latest serial matters. On overflow with a non-droppable event
-pending, one coalescible entry is evicted; if there is nothing
-coalescible the client is dead or stalled and the surface **wedges**
+pending, `pointer::room` says which entry goes: a MOVE that a newer one
+follows before any button or wheel step, else the oldest FRAME or REL. A
+MOVE that something acts at stays, and so does the newest one: a press was
+delivered without its place when its own MOVE was the oldest entry (S29-437).
+A droppable event that finds no room is itself dropped. If nothing may go
+for a control event the client is dead or stalled and the surface **wedges**
 (force-retire and close). It never blocks and never drops a control
 event for a live client.
 
@@ -4552,3 +4556,15 @@ under a resting pointer, because its neighbour closed or a tab was switched, had
 none, or an old one: halcyond tested the press against a point where the pointer was
 not. `ptr_btn` now sends the crossing and a MOVE before each press it delivers, a
 menu's and a header's too.
+
+**A release nobody made is told as one** (`btn_let_go`, the one place a record in
+`btn_owner` ends). The holder hears `TEV_PTR_LEAVE` and then the release, when the
+release is made up (`buttons_dropped`: SYN_DROPPED, a trusted episode's end) or when its
+surface has no place on the screen (`surface_target`), as after a change of workspace
+under a held button. halcyond ends the press on the LEAVE, so the release opens no menu
+and selects nothing. The LEAVE used to go to chrome alone; every other client in the
+tree (aurora, gallery, the SDL port) passes over a kind it does not know. A press of a
+button that is on record as down means its release was lost: the old holder is let go of
+in the same way, and the press goes to what is under the pointer, where it used to go to
+the holder. evdev's repeat value (2) is not an edge and is not read as one
+(`pointer.rs`).
