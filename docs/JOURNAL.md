@@ -23,6 +23,19 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 11:26Z-12:21Z): search in the frozen view, and what the caret's tests had not seen
+
+- **The caret's wiring under planted faults**, `corona/transcript-text` aacb89ae2: 103 faults, 26 alive at first. 23 of those are red now, two were in code that did nothing and is gone, one moves a bound to where both sides give the same number.
+- **A defect that writing the missing tests found**: on an empty line, and past a line's end, NOR's block was as wide as a space, 2 pixels of a proportional face at scale 100, which is the insert mode's bar. A place with no character is now as wide as an `n`.
+- **Search**, 7a1048257: `/`, `n`, `N`, counts, preview while typing, Escape gives back caret and scroll position, NO MATCH and SEARCH WRAPPED in the bar. `usr/halcyond/src/find.rs` reads at most 65,536 characters a pass, so a full history does not stop the loop.
+- **Keys typed ahead of a search** do what they do after it: the host leaves that surface's events in its queue until an accepted search has ended. First drafts were a queue of keys in the inspection (it would have had to hand keys back to the program after `i`) and finishing the search inside the next key (up to four million characters in one go).
+- **Nora has `N`** and says when a search wraps, 03b1ca6ce. The approved key table asks for both. Its `find` lost a second wrap pass that could never find anything, which the dossier had recorded.
+- **65 planted faults over search**: 60 red, three needed sharper tests, one did not compile and was planted in another form, one changes no result. A failure table built wrong had passed every pattern of up to three characters; it takes four to need it. Nora: 13 of 13 red.
+- **The fault runs were slow**: 35 minutes for 103, as every fault ran all the modules' tests through cargo. `work/nov03-mm1/hi3/mutrun.py` (untracked) runs the fault's own module first and stops at the first red: 65 took 5.5 minutes in two lanes.
+- **Evidence**: 628 halcyond and 272 nora host tests; `cargo check` for the guest in both shapes, rc 0. **Not run in a guest**: the Mac's bay is still queued.
+
+---
+
 ## 2026-12-24 (corona, 11:04Z-11:23Z): Normal mode moves a character caret
 
 - **The frozen view is in use**, `corona/transcript-text` 0020a263d, in session tiles and on the console renderer. Escape freezes what is shown; a block caret moves by character, word, line and object; `v` selects characters. Output, resizes, an application, a clear, a placed image and the program's end change nothing in the view, and one test sends all of them at it through the real producer (`nothing_that_reaches_a_tile_moves_what_its_reader_sees`).
