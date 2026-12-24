@@ -23,6 +23,16 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 13:39Z-14:13Z): the audit's sixteen findings, most of them fixed
+
+- **HI-3's audit round 1 came back dirty**: no P0, one P1, five P2, ten P3 (Opus reviewing Opus, `a629bd6c6`). Every finding I have checked against the code so far is real. A second round on the fixes is due.
+- **The P1: a copy of wide text held spaces nobody printed.** A terminal keeps a wide character in two columns, and where one does not fit a row's end it leaves a column over. The reader took both as spaces, so a copied file name named another file. The terminal library did not record the second kind, so it could not be told from a real space. It marks that cell now, and a resize drops it and leaves its own.
+- **The test for that found two older bugs in the resize**: a line that ends in a wide character could be split at the edge, and a one-column grid lost the character's second column for good. Every generator before it had printed narrow text only; the old test's comment even named wide text as the one exception.
+- **Found by me while the round ran**: `]o` stuck at a link whose text begins with an accent (S29-431, the auditor found it too as F8), `j` stuck at a character whose accents fill whole lines (S29-432), and, reading the fixes, a press that outlived the compositor it was made in (S29-448).
+- **Fixed so far, on `3c175e599`, a checkpoint and not the round's close**: F1 to F4, F7 to F9, F11, F12, F14, F16 and half of F10. Open: F5, F6, F13, F15's note, F10's other half, planted faults for all of it, the documents.
+- **A mistake of mine**: one search ran over the whole projects folder instead of one source tree, and I stopped it after two minutes.
+- **Evidence**: 667 halcyond, 163 tapestryd, 263 libhalcyon and 94 vt host tests; the guest shapes compile. The tests have not been shown red yet, except the two for S29-431 and S29-432. **Not run in a guest.**
+
 ## 2026-12-24 (corona, 13:18Z-13:37Z): what a line of accents could do
 
 - **The self-audit before HI-3's audit round found five defects, all mine, all fixed** in a629bd6c6 (`corona/transcript-text`; OPEN-BUGS S29-429).
