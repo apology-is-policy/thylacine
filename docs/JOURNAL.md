@@ -23,6 +23,17 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 10:35Z-11:04Z): text selection in a transcript, the first half
+
+- **The design is committed before the code**, `corona/transcript-text` 422a8a1fc: `docs/HALCYON-INTERACTION-TRANSCRIPT.md`. Entering NOR freezes the view (copies of the open block and of the live grid behind the frozen blocks), so rows have numbers that never change and the machinery that follows moving output is removed instead of taught about columns. Two points the approved text does not settle are listed there for the operator.
+- **Word rules are one thing for Nora and the transcript**, d462fb224: `usr/lib/textnav`. The old and the new Nora were run side by side over every text of up to six characters from seven, 3,751,696 motions, and agree. Two parts of the old code lived through planted faults because they could never matter; they are gone. 682e9312b then mends what the shared tests asked about: a combining accent ended a word in Nora.
+- **The frozen view and its geometry**, 2d51adb59: `inspect.rs` and `extent.rs`, 22 tests, used by neither renderer yet. 636 halcyond host tests pass and it compiles for the guest in both shapes. Not run in a guest.
+- **What the planted faults were worth.** Nine of 54 lived at first. Two were code that did nothing, one only saved time, and six wanted a test. One of the six was a trap for the next step: a block frozen after entry was taken for the open block, whose number it has once the view is over.
+- **Two slips of mine.** I started a long run with `nohup &`, which nothing would have reported the end of; stopped by its process id and started again as a tracked task. And I rendered the vault's views before staging two new files, so the commit gate refused a stale view; the order is stage, render, stage the views.
+- **Open.** The wiring (tiles, console renderer, keys, four scenarios) is planned function by function in `work/nov03-mm1/hi3/plan-b2.md`. The Mac's bay was never held: host tests only, on two processes, as aux allowed.
+
+---
+
 ## 2026-12-24 (corona, 10:18Z-10:33Z): the paste split is tested, and the next chunk is designed
 
 - **The latency split is tested on the host and compiles for the guest**, `corona/lat-split-on-main` 10bb4ec85: 31 host tests, six of them new; 45 planted faults, all red. The first 46 left four alive: one stood on a condition that could never decide anything (cut), three on rows too weak to notice, now stronger. The scenario ran against its scripted guest in 34 cases, each as predicted. halcyond compiles with and without its test mode. **Not run on a real image.**
