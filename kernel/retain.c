@@ -31,8 +31,8 @@ struct retain_hold {
 static struct kmem_cache *g_unit_cache;
 static struct kmem_cache *g_member_cache;
 static struct kmem_cache *g_hold_cache;
-static u64 g_over_limit;
 #ifdef KERNEL_TESTS
+static u64 g_refused;
 static u64 g_units_live, g_members_live, g_holds_live;
 #define LIVE(counter, d) __atomic_fetch_add(&(counter), (u64)(d), __ATOMIC_RELAXED)
 static u64 g_walked;                // memberships that one thread's claims have looked at
@@ -130,12 +130,26 @@ static void chain_find(const struct retain_unit *u, const struct MemoryAccount *
     }
 }
 
-// One more claim on u for a and everything above it, under the tree lock. How many of them it
-// put past their limit.
-static unsigned unit_claim(struct retain_unit *u, struct MemoryAccount *a, struct retain_spares *s) {
-    unsigned over = 0;
+// Whether each account that a claim by `a` would charge has room, under the tree lock. One with
+// a membership is not asked: the claim costs it nothing, however far past its limit it stands.
+static bool chain_fits(struct retain_member *const at[ACCOUNT_MAX_DEPTH], const struct MemoryAccount *a,
+                       u64 pages) {
+    for (; a; a = a->parent)
+        if (!at[a->depth] && !account_retain_fits(a, pages)) return false;
+    return true;
+}
+
+// One more claim on u for a and everything above it, under the tree lock. False, with nothing
+// changed, past a limit.
+static bool unit_claim(struct retain_unit *u, struct MemoryAccount *a, struct retain_spares *s) {
     struct retain_member *at[ACCOUNT_MAX_DEPTH];
     chain_find(u, a, at);
+    if (!chain_fits(at, a, u->pages)) {
+#ifdef KERNEL_TESTS
+        g_refused++;
+#endif
+        return false;
+    }
     for (struct MemoryAccount *up = a; up; up = up->parent) {
         struct retain_member *m = at[up->depth];
         if (!m) {
@@ -149,40 +163,51 @@ static unsigned unit_claim(struct retain_unit *u, struct MemoryAccount *a, struc
             if (m->next) m->next->link = &m->next;
             u->members = m;
             __atomic_fetch_add(&u->refs, 1u, __ATOMIC_RELAXED);
-            if (account_retain_charge(up, u->pages)) over++;
+            account_retain_charge(up, u->pages);
         }
         m->claims++;
     }
-    if (over) __atomic_fetch_add(&g_over_limit, 1u, __ATOMIC_RELAXED);
-    return over;
+    return true;
 }
 
-unsigned retain_take(struct retainee r, struct MemoryAccount *a, struct retain_spares *s) {
+bool retain_take(struct retainee r, struct MemoryAccount *a, struct retain_spares *s) {
     if (r.pages == 0u) extinction("retain_take of an object that keeps nothing");
     irq_state_t irq = account_tree_lock();
     struct retain_unit *u = *r.slot;
     if (!u) {
         u = s->unit;
         if (!u) extinction("retain_take without spares");
-        s->unit = NULL;
         u->refs = 1u;
         u->pages = r.pages;
-        __atomic_store_n(r.slot, u, __ATOMIC_RELEASE);
     } else if (u->pages != r.pages) {
         extinction("retain: memory with claims on it has changed its size");
     }
-    unsigned over = unit_claim(u, a, s);
+    bool ok = unit_claim(u, a, s);
+    if (ok && u == s->unit) {
+        s->unit = NULL;
+        __atomic_store_n(r.slot, u, __ATOMIC_RELEASE);
+    }
     account_tree_unlock(irq);
-    return over;
+    return ok;
+}
+
+bool retain_fits(struct retainee r, const struct MemoryAccount *a) {
+    if (r.pages == 0u) return true;
+    struct retain_member *at[ACCOUNT_MAX_DEPTH] = { 0 };
+    irq_state_t irq = account_tree_lock();
+    if (*r.slot) chain_find(*r.slot, a, at);
+    bool fits = chain_fits(at, a, r.pages);
+    account_tree_unlock(irq);
+    return fits;
 }
 
 bool retain(struct retainee r, struct MemoryAccount *a) {
     if (r.pages == 0u) return true;
     struct retain_spares s;
     if (!retain_prepare(&s, a)) return false;
-    (void)retain_take(r, a, &s);
+    bool ok = retain_take(r, a, &s);
     retain_spares_free(&s);
-    return true;
+    return ok;
 }
 
 // The object is held, so its own reference keeps the unit until this one stands. A claim's
@@ -215,11 +240,12 @@ bool retain_from(struct retain_claim *c, struct MemoryAccount *a) {
         return false;
     }
     irq_state_t irq = account_tree_lock();
-    (void)unit_claim(c->unit, a, &s);
+    bool ok = unit_claim(c->unit, a, &s);
     account_tree_unlock(irq);
     retain_spares_free(&s);
-    c->account = a;
-    return true;
+    if (ok) c->account = a;
+    else    retain_unname(c);
+    return ok;
 }
 
 void retain_settle(struct retain_claim *c) {
@@ -318,11 +344,13 @@ void retain_settle_owed(struct retain_hold *owed) {
     }
 }
 
-u64 retain_over_limit(void) {
-    return __atomic_load_n(&g_over_limit, __ATOMIC_RELAXED);
-}
-
 #ifdef KERNEL_TESTS
+u64 retain_refused_for_test(void) {
+    irq_state_t irq = account_tree_lock();
+    u64 refused = g_refused;
+    account_tree_unlock(irq);
+    return refused;
+}
 u64 retain_walked_for_test(bool begin) {
     u64 walked = g_walked;
     g_walked = 0;

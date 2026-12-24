@@ -13180,8 +13180,10 @@ s64 sys_allocate_funded_for_proc(struct Proc *p, struct account_fund_rec *r) {
 #endif
             kobj_dma_spend(k, &f);
         } else {
+            // The server keeps what it makes: its own account may have no room for that.
             (void)fund_refuse(r, rc == -(s64)T_E_ACCES ? REASON_PERMISSION_DENIED
-                                                       : REASON_METADATA_LIMIT, rc);
+                                 : !retain_fits(kobj_dma_retainee(k), p->account)
+                                       ? REASON_RETENTION_LIMIT : REASON_METADATA_LIMIT, rc);
             kobj_dma_unref(k);
         }
         kobj_dma_unref(k);
@@ -13200,6 +13202,28 @@ static s64 sys_allocate_funded(struct Proc *p, u64 rec_va) {
     // The refusal stands whether or not its reason can be written.
     if (rc < 0) (void)uaccess_copy_out(rec_va + out, &r.out, sizeof(r.out));
     return rc;
+}
+
+// A handle to a new child of `a`, whose incarnation *created is read before the handle exists:
+// from then on a peer thread can close it, and the account with it. *out is for comparison only.
+//
+// The caller can no longer be debugged, from before the handle stands. A limit binds only while
+// whoever it is set on cannot reach the control of it, and a program born under the child has the
+// caller's principal and can have its capabilities, which is all that a debugger is asked for
+// (I-39): it would attach here and have the limit lifted.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_account_child_for_proc(struct Proc *p, struct MemoryAccount *a, struct MemoryAccount **out,
+                               u64 *created) {
+    struct MemoryAccount *c = account_child(a);
+    if (!c) return a->depth + 1u >= ACCOUNT_MAX_DEPTH ? -(s64)T_E_NOSPC : -(s64)T_E_NOMEM;
+    *out = c;
+    *created = c->incarnation;
+    proc_seal(p, PROC_FLAG_NOTRACE);
+    // Fixed rights, as KOBJ_PCI's: the kind has no dup, so they never narrow. Close-on-exec,
+    // because control of a budget should not pass to an image that does not know it has it.
+    hidx_t nh = handle_alloc_cloexec(p, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, c, true);
+    if (nh < 0) account_unref(c);
+    return nh;
 }
 
 // One operation on the account `a`, which the caller keeps alive. The header is read once
@@ -13243,31 +13267,21 @@ static s64 sys_account_op(struct Proc *p, struct MemoryAccount *a, bool self, u6
     if (op == VOUCHER_CREATE || op == VOUCHER_CLOSE)   return sys_voucher_op(p, a, op, rec_va);
     if (op == ALLOCATE_FUNDED)                         return sys_allocate_funded(p, rec_va);
 
-    // ACCOUNT_CHILD. Its incarnation is read before the handle exists: from then on a peer
-    // thread can close it, and the account with it.
-    struct MemoryAccount *c = account_child(a);
-    if (!c) {
-        return a->depth + 1u >= ACCOUNT_MAX_DEPTH ? -(s64)T_E_NOSPC : -(s64)T_E_NOMEM;
-    }
+    // ACCOUNT_CHILD.
+    struct MemoryAccount *c;
     struct account_child_rec out;
+    s64 nh = sys_account_child_for_proc(p, a, &c, &out.created);
+    if (nh < 0) return nh;
     out.h.version = ACCOUNT_VERSION;
     out.h.size = (u32)sizeof(out);
     out.h.flags = 0u;
     out.h.pad = 0u;
     out.h.incarnation = a->incarnation;
-    out.created = c->incarnation;
-    // Fixed rights, as KOBJ_PCI's: the kind has no dup, so they never narrow. Close-on-exec,
-    // because control of a budget should not pass to an image that does not know it has it.
-    hidx_t nh = handle_alloc_cloexec(p, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, c, true);
-    if (nh < 0) {
-        account_unref(c);
-        return nh;
-    }
     if (uaccess_copy_out(rec_va, &out, sizeof(out)) != 0) {
-        (void)handle_close_obj(p, nh, KOBJ_ACCOUNT, c);
+        (void)handle_close_obj(p, (hidx_t)nh, KOBJ_ACCOUNT, c);
         return -(s64)T_E_FAULT;
     }
-    return (s64)nh;
+    return nh;
 }
 
 static s64 sys_account_handler(u64 handle_raw, u64 op, u64 rec_va, u64 rec_size) {

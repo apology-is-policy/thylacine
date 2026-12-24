@@ -340,7 +340,8 @@ struct Proc {
     //                              Future core-dump paths must also refuse.
     //                              Set at startup by corvus and login, both
     //                              of which also set NOTRACE.
-    // PROC_FLAG_NOTRACE  (bit 1) — set by SYS_SET_TRACEABLE(0). The CONTROL
+    // PROC_FLAG_NOTRACE  (bit 1) — set by SYS_SET_TRACEABLE(0), and on whoever
+    //                              makes a memory account (ACCOUNT_CHILD). The CONTROL
     //                              seal: devproc_debug_authorized refuses
     //                              every caller, CAP_HOSTOWNER included --
     //                              attach, step, breakpoints, wait, kregs,

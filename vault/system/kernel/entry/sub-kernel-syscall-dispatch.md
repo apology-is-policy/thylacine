@@ -668,14 +668,11 @@ the I-32 `MAY_RAISE_PAGE_BUDGET` above and its thread twin
 thunk's `proc_mark_may_raise_thread_budget`), the arm-6 `SESSION_HANGUP` (below), and
 the (U) `SEAL` (bit 9; `NOTRACE` until the F5 widening) — which stamps
 `PROC_FLAG_NODUMP` and `PROC_FLAG_NOTRACE` through the same one-way setters
-`SYS_SET_DUMPABLE(0)` and `SYS_SET_TRACEABLE(0)` use. That keeps the SPAWN_PERM
-path and the syscalls on one writer each, but the flags have a THIRD writer
-regardless:
-`proc_set_seat_service` ORs `NODUMP|NOTRACE` in directly. Harmless (an
-idempotent OR of one-way bits) and the seat arm runs first, but a comment
-claiming a single writer is the class of wrong comment this project treats as a
-future ordering licence -- so it is stated correctly here instead. (The arm's own
-code comment still made the single-writer claim until the seal rename rewrote it.)
+`SYS_SET_DUMPABLE(0)` and `SYS_SET_TRACEABLE(0)` use. The bits have one writer,
+`proc_seal` (`proc_seal_locked` for `proc_set_seat_service`, which holds the lock
+already), and five callers: this arm, the two syscalls, the seat service, and since
+2026-12-24 `SYS_ACCOUNT`'s CHILD, `sys_account_child_for_proc`, which sets `NOTRACE`
+alone on its CALLER before the new handle stands ([[sub-kernel-accounts]]).
 The mechanism is deliberately **two sites, and neither is the other's
 redundancy**:
 

@@ -83,7 +83,8 @@ struct t_account_query2 {
 };
 
 // T_ACCOUNT_CHILD: `h.incarnation` is the account being subdivided. The call returns the
-// new account's control handle and `created` carries its incarnation.
+// new account's control handle and `created` carries its incarnation. From then on nobody can
+// debug the caller, as after T_SYS_SET_TRACEABLE(0).
 struct t_account_child_rec {
     struct t_account_rec_hdr h;
     unsigned long long created;

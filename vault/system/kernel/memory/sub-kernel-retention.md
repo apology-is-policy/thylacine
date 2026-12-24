@@ -22,10 +22,10 @@ whoever allocated it has gone. This note says what is true of that today, so the
 memory accounts in `docs/SHARED-MEMORY-ACCOUNTING.md` have a measured starting point
 and every behaviour they change is changed on purpose.
 
-The accounts exist and only watch: [[sub-kernel-accounts]]. `kernel/retain.c` is the claim that
-will replace today's limit, section 16 of the design. Every holder in that section's table takes
-one, but for shared anonymous memory in more than one space, which needs none: a fork keeps
-its account. Nothing is refused by it, so everything the pins say below is still what decides.
+The accounts are [[sub-kernel-accounts]]. `kernel/retain.c` is the claim, section 16 of the design:
+every holder in that section's table takes one, and one past a limit is refused. Memory that a fork
+shares takes none, because a fork keeps its account. Today's limits, which the pins below describe,
+stand beside the claims until the activation gates of section 10 have passed.
 
 ## Contract
 
@@ -52,11 +52,12 @@ The claim (`retain.h`), written December 24 and not yet booted:
 
 - An account pays `CLASS_RETAIN` for an object once, however many handles or mappings it has,
   and an ancestor pays once for what several below it hold.
-- `retain_take` runs before the reference can be reached. It cannot fail: `retain_prepare` has
-  set the records aside, and is the one step that can want for memory.
+- `retain_take` runs before the reference can be reached. `retain_prepare` has set the records
+  aside, and is the one step that can want for memory; a take can only want for room.
 - Letting go is `retain_name`, then the reference, then `retain_settle`. The account pays until
   the last, so there is no instant in which the pages are held and nobody is charged.
-- A claim past a limit is counted (`retain_over_limit`) and granted.
+- A claim that an account on the chain has no room for is refused, with nothing changed. An account
+  that pays for the object already is not asked, whatever its limit has come to.
 - A settle nobody took is counted in `account_unpaired`, which reddens the test it happens under.
 - `retain_from` makes a claim from somebody else's name, for a caller that may not hold the object
   yet and so cannot ask it. The object and the claim that was named may both be gone. False, with

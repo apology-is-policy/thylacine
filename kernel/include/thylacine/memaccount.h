@@ -56,8 +56,8 @@ void account_ref(struct MemoryAccount *a);
 void account_unref(struct MemoryAccount *a);
 
 // Section 4's limit change: the whole vector or nothing, and -1 when a class would exceed
-// the ceiling of any ancestor. Lowering below what is in use is allowed and leaves the
-// account over its limit, which refuses nothing yet. Rounded down to pages.
+// the ceiling of any ancestor. Lowering below what is in use is allowed: what is there stays,
+// and only what would add to it is refused (retain.h, voucher.h). Rounded down to pages.
 int account_set_limits(struct MemoryAccount *a, const u64 limit[ACCOUNT_CLASSES]);
 
 // Adds to or takes from `a` and each ancestor. A parent's total covers its child's, so a
@@ -75,10 +75,10 @@ void account_fid_refund(struct MemoryAccount *a);
 // handle-table or driver lock.
 irq_state_t account_tree_lock(void);
 void account_tree_unlock(irq_state_t irq);
-// CLASS_RETAIN on or off `a` alone, under the tree lock: a claim walks the chain itself,
-// since each ancestor is charged once for an object however many below it hold it. True
-// when the charge puts `a` past its limit, which refuses nothing yet.
-bool account_retain_charge(struct MemoryAccount *a, u64 pages);
+// One level of a retention claim (retain.c), under the tree lock, which every claim is made
+// under: whether a limit set on `a` has room for `pages` more, and the charge.
+bool account_retain_fits(const struct MemoryAccount *a, u64 pages);
+void account_retain_charge(struct MemoryAccount *a, u64 pages);
 void account_retain_refund(struct MemoryAccount *a, u64 pages);
 // Section 5's reservation: `pages` of `cls` that nobody has allocated yet, on `a` and each
 // ancestor in one hold of the tree lock, which these take, and for CLASS_ALLOC out of the

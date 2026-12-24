@@ -1953,6 +1953,14 @@ void test_devsrv_vouchers_cross_a_connection(void) {
     s64 full = voucher_fund(s, f.conn, FUND_WEAVE, id, 3u * PAGE_SIZE, &out);
     handle_table_limit_for_test(s, 0);
     VE(full == -T_E_MFILE && out.reason == REASON_METADATA_LIMIT, "no number for the handle");
+    u64 limit[ACCOUNT_CLASSES];
+    for (u32 i = 0; i < ACCOUNT_CLASSES; i++) limit[i] = ACCOUNT_LIMIT_NONE;
+    limit[CLASS_RETAIN] = 3u * PAGE_SIZE;
+    VE(account_set_limits(f.sa, limit) == 0, "a server that may keep three pages");
+    full = voucher_fund(s, f.conn, FUND_WEAVE, id, 3u * PAGE_SIZE, &out);
+    limit[CLASS_RETAIN] = ACCOUNT_LIMIT_NONE;
+    VE(account_set_limits(f.sa, limit) == 0, "and then any number");
+    VE(full == -T_E_NOMEM && out.reason == REASON_RETENTION_LIMIT, "makes no block of four, and says whose limit it was");
     (void)hw_create_fault_arm_for_test(HW_FAULT_OOM, current_thread()->proc);
     s64 dry = voucher_fund(s, f.conn, FUND_GPU_BO, id, 3u * PAGE_SIZE, &out);
     VE(!hw_create_fault_arm_for_test(HW_FAULT_OOM, NULL) && dry == -T_E_NOMEM && out.reason == REASON_PHYSICAL_PRESSURE, "no pages");

@@ -1,8 +1,9 @@
 // The MM-1 ledger: docs/SHARED-MEMORY-ACCOUNTING.md sections 3, 4, 7 and 14.
 //
 // The suite runs alone, so a delta read across one operation is that operation's,
-// as in test_mm0_holders.c. Nothing here is enforcement. Those tests still pin today's
-// limits, and they must stay green while this ledger only watches.
+// as in test_mm0_holders.c. Those tests still pin the limits of before the accounts, and they
+// must stay green until section 10 retires them. What an account's own limit refuses is asked in
+// test_retain.c and test_voucher.c.
 
 #include "test.h"
 
@@ -10,6 +11,7 @@
 #include "../../mm/phys.h"
 
 #include <thylacine/burrow.h>
+#include <thylacine/devproc.h>
 #include <thylacine/dma_handle.h>
 #include <thylacine/handle.h>
 #include <thylacine/image.h>
@@ -472,6 +474,43 @@ static s64 account_call(u64 handle, u64 op, u64 va, u64 size) {
     ctx.regs[8] = SYS_ACCOUNT;
     TEST_SYSCALL_DISPATCH(&ctx);
     return (s64)ctx.regs[0];
+}
+
+// Whoever holds the control of an account is out of reach of those it was set for: a program
+// born under it has the holder's principal, and may have all of its capabilities.
+void test_account_holder_cannot_be_driven(void) {
+    struct Proc *holder = proc_alloc(), *child = proc_alloc();
+    struct MemoryAccount *c = NULL, *deep = account_child(account_root());
+    const char *error = holder && child && deep ? NULL : "a holder, its child and an account";
+    s64 h = -1, none = 0;
+    u64 created = 0;
+    if (!error) {
+        holder->principal_id = child->principal_id = 0xA11CEu;
+        holder->state = child->state = PROC_STATE_ALIVE;
+        if (!devproc_debug_authorized(child, holder)) error = "control: the same principal, and all it can do";
+    }
+    // Nothing is made at the last depth, so nothing is held.
+    while (!error && deep->depth + 1u < ACCOUNT_MAX_DEPTH) {
+        struct MemoryAccount *next = account_child(deep);
+        if (!next) { error = "a chain of accounts"; break; }
+        account_unref(deep);
+        deep = next;
+    }
+    if (!error) none = sys_account_child_for_proc(holder, deep, &c, &created);
+    if (!error && (none != -(s64)T_E_NOSPC || !devproc_debug_authorized(child, holder))) error = "who holds nothing is as before";
+    if (!error) h = sys_account_child_for_proc(holder, account_root(), &c, &created);
+    if (!error && (h < 0 || created == 0u)) error = "control of an account";
+    if (!error && devproc_debug_authorized(child, holder)) error = "whose holder no child drives";
+    if (!error) {
+        child->caps = CAP_DEBUG | CAP_HOSTOWNER;
+        if (devproc_debug_authorized(child, holder)) error = "nor anybody else";
+        if (!devproc_debug_authorized(holder, child)) error = "control: the holder debugs its child";
+    }
+    if (h >= 0) (void)handle_close(holder, (hidx_t)h);
+    if (deep) account_unref(deep);
+    if (child) { child->state = PROC_STATE_ZOMBIE; proc_free(child); }
+    if (holder) { holder->state = PROC_STATE_ZOMBIE; proc_free(holder); }
+    TEST_ASSERT(error == NULL, error);
 }
 
 // Section 13: each account pays META, here a page on its parent's chain and in the pool, for

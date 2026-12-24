@@ -40,8 +40,9 @@ answered in version 2: the version-1 record, its header saying version 2 and 192
 fid triple, whose `used` is the 9P fid slots charged to the account and its descendants (a count,
 not bytes), `reserved` 0, and `limit` `ACCOUNT_LIMIT_NONE` while the count refuses nothing
 (SHARED-MEMORY-ACCOUNTING section 15). A version-1 query is answered in its 168 bytes and no
-byte past them. CHILD returns the new handle, close-on-exec, with
-rights read and write, and replaces the record: the header's incarnation is the parent's and
+byte past them. CHILD seals the caller against debuggers
+(`NOTRACE`, one way, also when it then has no slot for the handle) and returns the new handle,
+close-on-exec, with rights read and write, and replaces the record: the header's incarnation is the parent's and
 `created` the child's. It answers `-ENOSPC` at depth 16, `-ENOMEM` with no pool or memory,
 `-EMFILE` with a full table, and `-EFAULT` having closed the handle when the record cannot be
 written. An exec closes the handle whatever its flag says. SET_LIMITS returns 0 having replaced

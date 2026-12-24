@@ -4475,13 +4475,13 @@ of different sizes, a fixed tree of four accounts.
 | action | binds to |
 |---|---|
 | `Create`, `Reach` | a kernel call's own reference, before anybody can find the object through it |
-| `Take` | `kernel/retain.c::retain_take`, with `retain_prepare` before it; `retain_hold_new` for a claim that several references share |
+| `Take` | `kernel/retain.c::retain_take`, with `retain_prepare` before it; `retain_hold_new` for a claim that several references share. Its guard `Fits` is `chain_fits`, in the same hold of the tree lock as the claim |
 | `Publish` | the slot, the mapping, the binding or the registration: `handle_fill_locked`, `vma_retain_in`, `weft_share_register`, `loom_claim_bufs` before a set is shown |
 | `Name`, `Drop`, `Settle` | `retain_name`, the holder's own drop, `retain_settle`. In a handle table all three are `slot_left`; for a mapping the name is the hold, `vma_free_deferred` drops the mapping's share of it, and `vma_gone_finish` settles what that ended |
 | `ObjectGone` | `retain_object_gone`: `burrow_free_internal`, `kobj_dma_free_internal`, `hypha_free` |
-| `GiveUp` | `retain_prepare` refused, or a call that failed before its claim |
+| `GiveUp` | `retain_prepare` refused, `retain_take` found no room under a limit, or a call failed before its claim |
 | `Look` | the first look of `mycelium_claim` (`claim_look_locked`): `handle_claim_name` on the maker's table |
-| `From`, `LookGiveUp` | `retain_from`, with memory and without |
+| `From`, `LookGiveUp` | `retain_from`, with memory and room, and without |
 | `Install`, `Miss` | the second look (`claim_locked`): the group installed and the name given back, or the claim settled |
 | `ProcGone` | the last Proc of an account; its claims in others' hands, an offer being released say, keep the account |
 
@@ -4492,6 +4492,7 @@ of different sizes, a fixed tree of four accounts.
 | `NoLeftover`, `UnitsFreed` | no claim without a holder, no record without a claim or an object |
 | `AccountsLive`, `NoUseAfterFree` | what a settle reads still exists |
 | `Paired` | no settle finds its claim missing (`account_count_unpaired`) |
+| `WithinLimit` | no account keeps more than its limit, the ancestors' included (step (e); asked in `retain_limit.cfg`, where the limit is less than all the objects together) |
 
 **What the model decided.** The reference that a name takes on the unit was put in for
 paths that forget to claim. Without it every law still holds as long as nobody else pays
@@ -4503,7 +4504,7 @@ judged; the kernel tests ask that (`mycelium.the_offer_may_go_between_the_looks`
 memory order of names and frees, which take no lock. A claim that several references share
 (`struct retain_hold`): the model's holder has one reference to its claim, so it cannot show a piece
 of a mapping or an operation of a ring that puts a share it never got, or that the last of them is
-the one that settles. `retain.a_hold_is_one_claim_for_many`, `dma_map.buffer_pays_retention` and the
+the one that settles. A limit lowered below what an account keeps: every account has the same one, for good; `retain.past_a_limit_is_refused_whole` lowers it. `retain.a_hold_is_one_claim_for_many`, `dma_map.buffer_pays_retention` and the
 Loom tests ask that, and `retain_hold_get` and `retain_hold_drop` stop the machine at a count that
 was already nothing. An object that changes its size, which stops it too.
 
@@ -4511,3 +4512,5 @@ Gate: `specs/check-retain.sh`. Clean counts (distinct / generated):
 - `retain`: 130,144 / 714,207
 - `retain_unclaimed_fork_is_counted`: 78,928 / 399,771, with one object. With two it was green once
   (1,467,752 / 7,862,695, three and a half minutes), and its law is about one record.
+- `retain_limit`: 90,670, a limit of two pages for objects that take more together. The two clean cfgs above
+  have a limit nobody reaches, and their counts did not change with the guard.

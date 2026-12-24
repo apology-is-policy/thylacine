@@ -2674,7 +2674,8 @@ pub fn t_account_query(q: &mut account::AccountQuery) -> i64 {
 
 /// Makes a child of the account `parent` names, with `expected` its incarnation, or of the
 /// caller's own with `ACCOUNT_SELF` and 0. Returns the child's control handle or a negated
-/// errno, and writes its incarnation to `created`.
+/// errno, and writes its incarnation to `created`. From then on nobody can debug the caller,
+/// as after `t_set_traceable(0)`.
 pub fn t_account_child(parent: i32, expected: u64, created: &mut u64) -> i64 {
     let size = core::mem::size_of::<account::AccountChildRec>();
     let mut r = account::AccountChildRec::default();

@@ -419,6 +419,37 @@ void test_dma_each_remover_settles(void) {
     TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
 }
 
+// The limit of the account that would have to keep a buffer refuses the handle, as want of
+// memory does, and the caller still has the buffer.
+void test_dma_a_limit_refuses_a_buffer(void) {
+    struct test_retained was = test_retained_now();
+    struct MemoryAccount *mine = account_child(account_root());
+    struct Proc *p = proc_alloc();
+    struct KObj_DMA *four = kobj_dma_create(TEST_DMA_SIZE_4PAGE, NULL), *one = kobj_dma_create(PAGE_SIZE, NULL);
+    const char *error = p && mine && four && one ? NULL : "a Proc, its account and two buffers";
+    if (!error) {
+        test_proc_adopt(p, mine);
+        u64 limit[ACCOUNT_CLASSES];
+        for (unsigned c = 0; c < ACCOUNT_CLASSES; c++) limit[c] = ACCOUNT_LIMIT_NONE;
+        limit[CLASS_RETAIN] = TEST_DMA_SIZE_4PAGE;
+        if (account_set_limits(mine, limit) != 0) error = "it may keep four pages";
+    }
+    hidx_t h = error ? -1 : handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, four);
+    if (!error && h < 0) error = "control: a handle to four";
+    if (h >= 0) four = NULL;
+    if (!error && handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, one) != -T_E_NOMEM) error = "a fifth page is refused";
+    if (!error && account_used(mine, CLASS_RETAIN) != 4u) error = "and not paid for";
+    if (!error && sys_dma_map_for_proc(p, (u64)h, 0x140000000ull, VMA_PROT_READ) < 0) error = "what it keeps already it may map";
+    if (h >= 0) (void)handle_close(p, h);
+    if (!error && handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, one) != -T_E_NOMEM) error = "the mapping still keeps the four";
+    if (p) test_proc_free_drained(p);
+    if (four) kobj_dma_unref(four);
+    if (one) kobj_dma_unref(one);
+    if (mine) account_unref(mine);
+    TEST_ASSERT(error == NULL, error);
+    TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
+}
+
 // An account pays until the pages have gone: at the refund there is no buffer left, whichever
 // was the last to keep it. The figures before and after are the same in either order.
 enum { LAST_CLOSE, LAST_DETACH, LAST_HANDLE_AT_EXIT, LAST_MAPPING_AT_EXIT, LASTS };

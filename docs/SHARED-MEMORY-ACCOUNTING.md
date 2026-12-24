@@ -622,8 +622,10 @@ are charged to its payer and remembered on the thread, because its reaper runs i
 context.
 
 **A broken pairing does not stop the kernel,** because at this stage nothing depends on
-the ledger. It is counted, and the test runner reddens the test it happened under. That
-changes when a decision first reads the ledger.
+the ledger. It is counted, and the test runner reddens the test it happened under. Section 16's
+step (e) is the first decision to read the ledger, and it stays so: a figure that is too low lets an
+account keep more than it should, which harms no memory, and a machine that stopped for it would give a
+program that found such a path a way to stop it.
 
 **`ACCOUNT_QUERY` takes the self selector or a `KOBJ_ACCOUNT` handle.** Any other handle is
 `-EBADF`. The voucher operations are section 17's. An incarnation that is another
@@ -669,11 +671,10 @@ spawn's descriptor array refuses it, and an exec closes it whatever its flag say
 `SPAWN_EXT_ACCOUNT` tail names the handle and the account's incarnation, as an operation's
 record does, so the child is born under the account the caller meant, and gives the child no
 control of it. `ACCOUNT_SET_LIMITS` needs the handle and refuses the self selector with
-`-EACCES`, so nobody adjusts the account they are charged to through any handle. A debugger is
+`-EACCES`, so nobody adjusts the account they are charged to through any handle. A debugger was
 the one other way to reach a holder, since the owner axis compares capabilities and cannot see
-a handle: a program that spawns a same-principal child under an account should know that child
-can stop it and drive it. Login and joey run as the system principal, out of the session's
-reach. MM-2, when limits begin to refuse, must seal any other holder. If the creator exits, the limits stay as they are and nobody can change
+a handle; since limits refuse, `ACCOUNT_CHILD` seals its caller against one (section 16, step
+(e)). If the creator exits, the limits stay as they are and nobody can change
 them; a Halcyon setting that adjusts a session goes through login or waits for a transfer
 path.
 
@@ -692,12 +693,12 @@ or memory `-ENOMEM`, a full table `-EMFILE`, and a fault writing the child's rec
 the handle and returns `-EFAULT`. The call returns the handle, and `created` in the record is
 the child's incarnation.
 
-**Limits change whole or not at all, and decide nothing yet.** Each is rounded down to a page.
+**Limits change whole or not at all.** Each is rounded down to a page.
 A limit above any ancestor's ceiling is `-EACCES`, every class against every ancestor under
 one hold of the tree lock, before any is written. Lowering one below current use is allowed,
-and a child above a lowered parent keeps its figure, so MM-2's refusal has to read every
+and a child above a lowered parent keeps its figure, so a refusal has to read every
 ancestor. `ACCOUNT_LIMIT_NONE`, all ones, clears one. A limit shows in the query's `limit`,
-`headroom` and `limiting`, and refuses nothing until MM-2.
+`headroom` and `limiting`. What it refuses is in sections 16 and 17.
 
 **What a query shows now.** `used` is the session's or the services' and their descendants'.
 Neither has a limit today, so `headroom` reads the chain and the pool, and a session's steps
@@ -729,19 +730,19 @@ allow (section 13): version 1's 168 bytes followed by one `struct account_class`
 192 bytes in all. Its `used` is the slots of the account and its descendants, `reserved` is 0,
 and `limit` is `ACCOUNT_LIMIT_NONE` until FT-3b. A caller of version 1 gets the 168-byte record
 it knew. The kernel's header, libt's and libthyla-rs's carry both versions, and
-`tools/test-account-abi.py` freezes both. Its ceiling refuses from FT-3b, with
-MM-2's first refusal, which must first seal the other holders of an account handle (section
-14); its default and its errno are decided then. Until then the figure shows which session
+`tools/test-account-abi.py` freezes both. Its ceiling refuses from FT-3b, which needs the
+holders of an account handle sealed, as they are since section 16's step (e); its default and its errno are decided then. Until then the figure shows which session
 holds a shared table's slots, and I-32 records the two residues the ceiling will close.
 
 ## 16. MM-2a: the retention claim
 
 Section 10's MM-2 in five steps, each a chunk of its own: (a) the claim itself, with no
 holder calling it; (b) a claim at every row of section 12's holder table; (c) vouchers; (d)
-inheritance and a COW fork's pre-admission; (e) the refusal. (a) to (d) watch, as MM-1 does:
-a claim past a limit is counted and granted. (e) turns the refusal on for all share paths at
-once and retires `shared_map_pages` and the per-Proc count of held objects. No step before
-(e) changes what a program can observe, but for `CLASS_RETAIN` in a query.
+inheritance and a COW fork's pre-admission; (e) the refusal. (a) to (d) watch, as MM-1 does.
+(e) turns the refusal on for all share paths at once. It does not retire `shared_map_pages` or the
+per-Proc count of held objects: section 10 removes the 128 MiB constant in MM-4, after the
+activation gates, and until then both stand beside the accounts. No step before (e) changes what a
+program can observe, but for `CLASS_RETAIN` in a query.
 
 ### Holders since section 12
 
@@ -757,8 +758,8 @@ Counted again on December 24 at 0d9ba435c, with section 12's census. B-4 added t
 
 The queue was first put down as `CLASS_META`, because nobody maps it. But its maker's account
 already pays for its pages as the blocks they are, and whoever holds the end keeps them after
-the maker has gone, which is what R measures. (e) also retires the held count whole only if
-everything it counts has a claim.
+the maker has gone, which is what R measures. The held count can later go only if everything it
+counts has a claim.
 
 ### One record per object, one membership per account
 
@@ -834,7 +835,7 @@ was a list in the address space, searched by object at each removal. It cost hal
 
 The memberships of a chain are found in one walk of the unit's list, which holds one entry for each
 account on the chains of its holders. That is as long as the number of Procs sharing the object in the
-worst case, under one lock. Section 6 asks for a measurement before finer locking; (e) owes it.
+worst case, under one lock. Section 6 asks for a measurement before finer locking. It is owed.
 
 ### What must hold
 
@@ -904,6 +905,44 @@ windows, all of a fixed size. If it ever admits lazy memory, that needs a claim 
 size, and `burrow_lazy_extend` must then refuse to grow what has one: `retain_take` stops the
 machine on a size that changed.
 
+### Step (e): the refusal
+
+A claim is refused before anything changes, under the one hold of the tree lock that would make it.
+Every account of the holder's chain that does not pay for the object yet is asked for room under its
+limit, and one that has none refuses the claim for all. An account that pays already is not asked:
+another handle or mapping costs it nothing, also when its limit has been lowered below what it keeps
+(section 4: existing memory remains valid, net-new claims are refused).
+
+An account on which nobody set a limit is not asked, the root as little as a session. Each account
+counts an object once, so the root keeps what exists and has nothing to refuse. The pool's size, which a
+query shows there, is no measure of it: device memory outside the pool is in the figure too, and a
+driver's new buffer would be refused while the reserve that it comes from is free. The pool's free room
+is not asked either. A claim takes no page: it says who may keep pages that exist, and a client must be
+able to map a buffer it was given on a machine that is nearly full.
+
+A caller sees what it sees for want of memory, `-ENOMEM` where it has an errno, and undoes what it had
+begun by the same path (section 9: legacy calls keep their shape). A limit that was set binds the
+system's programs as well, since there is no root shortcut in the allocation path (section 4).
+
+A server holds every buffer it makes for its clients, so its own account keeps all of them. What
+bounds that is what the clients can allocate, by their vouchers or by the budget the server gives a
+client that sends none, and not the server's limit, which is there for the case that both fail. A service
+that is confined to less than its clients may allocate would refuse one client for what another
+holds. Nobody confines one today.
+
+**Whoever holds the control of an account cannot be debugged.** A limit binds only while the program it
+is set on cannot have it lifted, and a program born under a child account has its maker's principal and
+may have its capabilities, which is all the debug gate compares (I-39). `ACCOUNT_CHILD` therefore sets
+`NOTRACE` on the caller and its image before the handle stands. It is one way, as that seal is, and it
+outlives the handle. `NODUMP` is not set: a handle is no secret, and reading the holder gives nobody its
+use. Section 14 owed this, and section 15's ceiling waits for the same seal.
+
+The seal protects the limit and not the account next to it. A confined program can still debug another
+program of its principal that holds no control and is born outside its account, when it has that one's
+capabilities, and have it allocate there. The gate would have to ask whether the target's account is the
+debugger's own or below it. I-39 is binding, so that is the operator's to decide; until then a program
+that is confined against its will needs a namespace without `/proc`, which is what a container has.
+
 ## 17. MM-2c: vouchers
 
 Section 16's step (c), of section 5's contract and section 13's interface (votes 47, 48 and 77).
@@ -948,7 +987,9 @@ struct account_fund_rec { struct account_rec_hdr h; s32 conn; u32 kind; u32 righ
 one's rounding included. A client that wants several objects from one voucher asks for the sum of
 theirs. `cls` is `CLASS_ALLOC`, the one class a server can allocate from. The outcome is written when
 the call is refused, with the pages the object would have taken and the pages that were left.
-`limiting_account` stays 0: the server is told why it was refused, and not whose account it was.
+`limiting_account` stays 0: the server is told why it was refused, and not whose account it was. The
+reason `REASON_RETENTION_LIMIT` is always about the server's own account, which would have to keep the
+buffer.
 
 ### Reserved, drawn, used
 

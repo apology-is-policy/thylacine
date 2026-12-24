@@ -41,8 +41,9 @@
 (*                                                                         *)
 (* ABSTRACTIONS. Every step under the account tree lock is one action.     *)
 (* Setting the spares aside is part of "call", and failing to is GiveUp.   *)
-(* The limits are absent: until MM-2e nothing refuses. The tree is fixed:  *)
-(* 0 is the root, 1 and 3 its children, 2 a child of 1.                    *)
+(* A refused claim is GiveUp, or LookGiveUp for an offer's claimer. The     *)
+(* tree is fixed: 0 is the root, 1 and 3 its children, 2 a child of 1, and  *)
+(* every account has the same limit.                                       *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, TLC
 
@@ -59,7 +60,9 @@ CONSTANTS
     BUGGY_NAME_LEAK,                \* settling forgets the reference the name took
     BUGGY_NAME_NO_REF,              \* naming takes no reference on the unit
     BUGGY_INSTALL_UNPAID,           \* a claimer gets its reference before it has paid
-    BUGGY_MISS_KEEPS_CLAIM          \* one that finds the offer gone does not settle
+    BUGGY_MISS_KEEPS_CLAIM,         \* one that finds the offer gone does not settle
+    Allowed,                        \* pages that an account may keep
+    BUGGY_LIMIT_AT_FOOT             \* only the holder's own account is asked for room
 
 Objects  == 1..NObjects
 Pages(o) == o
@@ -146,9 +149,16 @@ Claim(h, more) ==
                       IF x \in new \/ (BUGGY_ALIAS_CHARGED_TWICE /\ x \in w)
                       THEN charged[x] + Pages(o) ELSE charged[x]]
 
+(* Every account that would have to pay has room; one that pays already is  *)
+(* not asked.                                                               *)
+Fits(h) ==
+    \A x \in (IF BUGGY_LIMIT_AT_FOOT THEN {ac[h]} ELSE Walk(ac[h])) :
+        members[ob[h]][x] = 0 => charged[x] + Pages(ob[h]) <= Allowed
+
 (* retain_take *)
 Take(h) ==
     /\ st[h] = "call"
+    /\ Fits(h)
     /\ st'   = [st EXCEPT ![h] = "claimed"]
     /\ unit' = [unit EXCEPT ![ob[h]] = "live"]
     /\ Claim(h, IF unit[ob[h]] = "none" THEN 1 ELSE 0)
@@ -250,7 +260,7 @@ Unname(h) ==
     /\ urefs' = [urefs EXCEPT ![o] = left]
     /\ unit'  = IF unit[o] = "live" /\ left = 0 THEN [unit EXCEPT ![o] = "freed"] ELSE unit
 
-(* retain_from had no memory *)
+(* retain_from had no memory, or no room *)
 LookGiveUp(h) ==
     /\ st[h] = "looked"
     /\ Unname(h)
@@ -261,6 +271,7 @@ LookGiveUp(h) ==
 (* never taken it makes none.                                               *)
 From(h) ==
     /\ st[h] = "looked"
+    /\ nm[h] => Fits(h)
     /\ IF nm[h] /\ unit[ob[h]] = "freed"
          THEN /\ bad' = bad \cup {"freed unit"}
               /\ Rest(h)
@@ -367,6 +378,8 @@ AccountsLive ==
 
 NoUseAfterFree == "freed unit" \notin bad
 
+WithinLimit == \A x \in Accounts : charged[x] <= Allowed
+
 Paired == "unpaired" \notin bad
 
 UnitsFreed ==
@@ -394,6 +407,8 @@ NeverSharesUnderOneParent ==
         /\ st[g] = "held" /\ st[h] = "held" /\ ob[g] = ob[h]
         /\ ac[g] = 2 /\ ac[h] = 3
         /\ charged[0] = Pages(ob[g])
+
+NeverRefused == \A h \in Holders : st[h] \in {"call", "looked"} => Fits(h)
 
 NeverPaysForTheGone ==
     ~\E h \in Holders :

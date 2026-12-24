@@ -9,7 +9,7 @@
 #
 # What this cannot see: the memory order of retain.c (every step here is one action under
 # the tree lock), a caller that forgets a step (each call site's own test), and a limit
-# that refuses (MM-2e).
+# that is lowered below what an account keeps (the host model's).
 set -u
 cd "$(dirname "$0")"
 export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
@@ -26,7 +26,8 @@ fi
 
 # cfg:expected distinct states ("-" = do not pin)
 CLEAN="retain:130144
-retain_unclaimed_fork_is_counted:78928"
+retain_unclaimed_fork_is_counted:78928
+retain_limit:90670"
 
 # cfg:the invariant that must be the one reported
 RED="retain_buggy_refund_before_drop:NoUnchargedHolder
@@ -42,6 +43,8 @@ retain_buggy_name_no_ref_unclaimed_fork:NoUseAfterFree
 retain_name_no_ref:NoUseAfterFree
 retain_buggy_install_unpaid:NoUnchargedHolder
 retain_buggy_miss_keeps_claim:NoLeftover
+retain_buggy_limit_at_foot:WithinLimit
+retain_reach_refused:NeverRefused
 retain_reach_pays_for_the_gone:NeverPaysForTheGone
 retain_reach_settles_for_the_dead:NeverSettlesForTheDead
 retain_reach_shares_under_one_parent:NeverSharesUnderOneParent"

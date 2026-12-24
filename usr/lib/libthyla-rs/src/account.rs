@@ -86,7 +86,8 @@ pub struct AccountQuery2 {
 }
 
 /// `ACCOUNT_CHILD`: `h.incarnation` is the account being subdivided. The call returns the
-/// new account's control handle and `created` carries its incarnation.
+/// new account's control handle and `created` carries its incarnation. From then on nobody can
+/// debug the caller, as after `t_set_traceable(0)`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountChildRec {

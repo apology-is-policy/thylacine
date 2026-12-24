@@ -297,9 +297,12 @@ static bool limit_fits(const struct MemoryAccount *a, unsigned cls, u64 taken, u
     return taken <= limit && pages <= limit - taken;
 }
 
-bool account_retain_charge(struct MemoryAccount *a, u64 pages) {
-    u64 now = __atomic_add_fetch(&a->used[CLASS_RETAIN], pages, __ATOMIC_RELAXED);
-    return now > own_limit(a, CLASS_RETAIN) >> PAGE_SHIFT;
+bool account_retain_fits(const struct MemoryAccount *a, u64 pages) {
+    return limit_fits(a, CLASS_RETAIN, account_used(a, CLASS_RETAIN), pages);
+}
+
+void account_retain_charge(struct MemoryAccount *a, u64 pages) {
+    (void)__atomic_add_fetch(&a->used[CLASS_RETAIN], pages, __ATOMIC_RELAXED);
 }
 
 void account_retain_refund(struct MemoryAccount *a, u64 pages) {

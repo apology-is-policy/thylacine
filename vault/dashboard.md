@@ -123,6 +123,7 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-24 [[chg-2026-12-24-limits]] — A limit on a memory account refuses: the claim past it, whole, and nobody it binds can drive the holder of its control
 - 2026-12-24 [[chg-2026-12-24-r42]] — Review round 42: what a borrowed root may not do, and what a stall uses up
 - 2026-12-24 [[chg-2026-12-24-r43]] — Review round 43: what stood beside each fix of round 42 and of the Mac's OpenGL
 - 2026-12-24 [[chg-2026-12-24-r44]] — Review round 44: who reads the answer that round 43 made honest
@@ -130,5 +131,4 @@ Generated — do not edit between the markers (`quaestor render`).
 - 2026-12-24 [[chg-2026-12-24-vouchers]] — A client's account pays for what a server allocates for it: the three voucher operations
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r4-fixes]] — B-4 audit round 4: a hard link is a name too, and SYS_PIPE's errno leaves the kernel
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r5-fixes]] — B-4 audit round 5: a ring's driver sees what a sibling gave back, and an ENTER does not sleep over its own entries
-- 2026-12-23 [[chg-2026-12-23-b4-audit-r6-fixes]] — B-4 audit round 6: the poll thread does not follow its owner's address space, and no ENTER sleeps over what it could take
 <!-- generated:end -->

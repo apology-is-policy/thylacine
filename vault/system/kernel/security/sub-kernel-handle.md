@@ -150,7 +150,8 @@ count.
 - **In.** A call takes a claim before the table lock, for that allocates, and learns under the lock
   whether the table names the file already. If it does, the call's claim is spare. It is named in
   that same hold (`claim_spare_locked`), because a sibling may close the file once the lock drops,
-  and settled after. A refusal gives back every claim the call took.
+  and settled after. A refusal gives back every claim the call took. A claim past a limit of the
+  account, or of one above it, fails the call as want of memory does.
   An install that must not fail refuses an object with memory (`handle_install_reserved` stops the
   machine), unless its caller has paid: `handle_claim` before its locks, `handle_install_claimed`
   under them, `handle_unclaim` if it does not come to that ([[sub-kernel-allowance]]).

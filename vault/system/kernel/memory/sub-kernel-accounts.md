@@ -48,7 +48,11 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
   `-EINVAL` ([[abi-memory-account]]). `SET_LIMITS` needs the handle, so nobody adjusts the
   account they are charged to.
 - `account_set_limits` replaces every class or none, and refuses a figure above any
-  ancestor's. A limit decides nothing until MM-2.
+  ancestor's. A limit refuses a voucher ([[sub-kernel-voucher]]) and a claim ([[sub-kernel-retention]])
+  past it, and nothing else. Where none was set nothing is refused, whatever the query shows there.
+- Whoever holds an account's control cannot be debugged: `sys_account_child_for_proc` seals the caller
+  `NOTRACE` before the handle stands, because a program born under the child has its principal and
+  may have its capabilities, and would have the limit lifted.
 - A child costs its parent one `CLASS_META` page and the pool one page, until its last
   reference goes.
 

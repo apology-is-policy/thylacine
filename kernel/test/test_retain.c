@@ -4,6 +4,7 @@
 
 #include "test.h"
 
+#include "../../mm/phys.h"
 #include "../../mm/slub.h"
 
 #include <thylacine/memaccount.h>
@@ -14,12 +15,12 @@
 static u64 kept(const struct MemoryAccount *a) { return account_used(a, CLASS_RETAIN); }
 
 // What a holder does to take a claim, and to give it up with nothing between.
-static unsigned take(struct retain_unit **obj, u64 pages, struct MemoryAccount *a) {
+static bool take(struct retain_unit **obj, u64 pages, struct MemoryAccount *a) {
     struct retain_spares s;
-    if (!retain_prepare(&s, a)) return ~0u;
-    unsigned over = retain_take((struct retainee){ obj, pages }, a, &s);
+    if (!retain_prepare(&s, a)) return false;
+    bool ok = retain_take((struct retainee){ obj, pages }, a, &s);
     retain_spares_free(&s);
-    return over;
+    return ok;
 }
 static struct retain_claim name(struct retain_unit **obj, struct MemoryAccount *a) {
     return retain_name((struct retainee){ obj, 1 }, a);
@@ -36,9 +37,9 @@ void test_retain_an_alias_costs_nothing(void) {
     struct retain_unit *obj = NULL;
     u64 root0 = kept(account_root());
 
-    TEST_EXPECT_EQ(take(&obj, 20, a), 0u, "a first claim");
+    TEST_ASSERT(take(&obj, 20, a), "a first claim");
     TEST_EXPECT_EQ(kept(a), 20ull, "costs the whole object");
-    TEST_EXPECT_EQ(take(&obj, 20, a), 0u, "a second");
+    TEST_ASSERT(take(&obj, 20, a), "a second");
     TEST_EXPECT_EQ(kept(a), 20ull, "costs nothing more");
     TEST_EXPECT_EQ(kept(account_root()) - root0, 20ull, "nor above");
 
@@ -150,37 +151,76 @@ void test_retain_charges_every_level_of_a_full_chain(void) {
     TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
-// Until section 16's step (e) a limit is told and not enforced.
-void test_retain_past_a_limit_is_counted_and_granted(void) {
-    struct test_retained was = test_retained_now();
-    struct MemoryAccount *p = account_child(account_root());
-    TEST_ASSERT(p != NULL, "a parent");
-    struct MemoryAccount *a = account_child(p);
-    TEST_ASSERT(a != NULL, "its child");
+static bool room(struct MemoryAccount *a, u64 pages) {
     u64 limit[ACCOUNT_CLASSES];
     for (unsigned c = 0; c < ACCOUNT_CLASSES; c++) limit[c] = ACCOUNT_LIMIT_NONE;
-    limit[CLASS_RETAIN] = 10u * PAGE_SIZE;
-    TEST_EXPECT_EQ(account_set_limits(p, limit), 0, "ten pages for the parent");
+    limit[CLASS_RETAIN] = pages << PAGE_SHIFT;
+    return account_set_limits(a, limit) == 0;
+}
+#define RC(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
+
+// A limit anywhere on the chain refuses a claim whole, for each of the three ways to make one,
+// and what an account pays for already it may hold in more ways.
+void test_retain_past_a_limit_is_refused_whole(void) {
+    struct test_retained was = test_retained_now();
+    const char *error = NULL;
     struct retain_unit *x = NULL, *y = NULL;
-    u64 over0 = retain_over_limit();
+    struct retain_claim c = { 0 };
+    struct retain_hold *h = NULL;
+    struct retain_unit *z = NULL;
+    u32 xs = 0, xb = 0, ys = 0, zs = 0;     // claims that stand
+    u32 beside = 0;
+    struct MemoryAccount *p = account_child(account_root());
+    struct MemoryAccount *a = p ? account_child(p) : NULL, *b = p ? account_child(p) : NULL;
+    u64 refused = retain_refused_for_test();
+    RC(a && b && room(p, 10), "a parent that may keep ten pages, and two children");
+    RC(take(&x, 10, a) && ++xs, "control: ten pages are within ten");
+    RC(retain_refused_for_test() == refused, "and nothing was refused");
+    RC(!take(&y, 1, a), "one more is past the parent's limit alone");
+    RC(retain_refused_for_test() == refused + 1u, "for its limit and not for want of memory");
+    RC(kept(p) == 10u && kept(a) == 10u && !y, "and the child, which has room, pays nothing either");
+    RC(!retain_hold_new((struct retainee){ &y, 1 }, b, &h) && !h && !y, "nor is there a hold on it");
+    RC(take(&x, 10, a) && ++xs, "an alias costs nothing");
+    RC(take(&x, 10, b) && ++xb && kept(p) == 10u && kept(b) == 10u, "nor does a brother's cost the parent");
 
-    TEST_EXPECT_EQ(take(&x, 10, a), 0u, "control: ten pages are within ten");
-    TEST_EXPECT_EQ(retain_over_limit(), over0, "and count as nothing");
-    TEST_EXPECT_EQ(take(&y, 1, a), 1u, "one more is past the parent's limit alone");
-    TEST_EXPECT_EQ(retain_over_limit() - over0, 1ull, "which is counted");
-    TEST_EXPECT_EQ(kept(p), 11ull, "and granted");
-    TEST_EXPECT_EQ(take(&x, 10, a), 0u, "an alias adds nothing, so nothing is past");
-    TEST_EXPECT_EQ(retain_over_limit() - over0, 1ull, "nor counted");
+    RC(room(p, 4), "the parent is lowered below what it keeps");
+    RC(take(&x, 10, a) && ++xs, "an alias still costs nothing");
+    RC(!take(&y, 1, b) && kept(b) == 10u, "and one page is one too many");
+    while (xs) { drop(&x, a); xs--; }
+    while (xb) { drop(&x, b); xb--; }
+    RC(kept(p) == 0u && take(&y, 4, a) && ++ys, "with all of it gone, four fit");
 
-    drop(&x, a);
-    drop(&x, a);
-    drop(&y, a);
+    RC(room(p, 100) && room(b, 3), "a child with less than its parent");
+    c = name(&y, a);
+    RC(!retain_from(&c, b) && !c.unit && !c.account, "makes no claim from another's name");
+    RC(kept(b) == 0u && kept(p) == 4u, "and pays nothing");
+    RC(room(b, 4), "as much as it takes");
+    c = name(&y, a);
+    RC(retain_from(&c, b) && c.account == b && kept(b) == 4u && kept(p) == 4u, "control: is enough");
+
+    // Nobody set the root a limit, and what it keeps is no measure of the pool: device memory
+    // that never came out of it is in there too.
+    beside = capacity_pool_pages();
+    account_charge(account_root(), CLASS_RETAIN, beside);
+    RC(take(&z, 7, account_root()) && ++zs, "where no limit was set a claim finds room");
+done:
+    if (beside) account_refund(account_root(), CLASS_RETAIN, beside);
+    while (zs) { drop(&z, account_root()); zs--; }
+    retain_object_gone(&z);
+    if (c.account) retain_settle(&c);
+    retain_hold_put(h);
+    while (xs) { drop(&x, a); xs--; }
+    while (xb) { drop(&x, b); xb--; }
+    while (ys) { drop(&y, a); ys--; }
     retain_object_gone(&x);
     retain_object_gone(&y);
-    account_unref(a);
-    account_unref(p);
+    if (a) account_unref(a);
+    if (b) account_unref(b);
+    if (p) account_unref(p);
+    TEST_ASSERT(error == NULL, error);
     TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
+#undef RC
 
 // A claim nobody took is counted and takes nothing from the account.
 void test_retain_an_unpaired_drop_is_counted(void) {
@@ -310,7 +350,7 @@ void test_retain_a_claim_from_anothers(void) {
     struct MemoryAccount *a = account_child(account_root()), *b = account_child(account_root());
     TEST_ASSERT(a && b, "two accounts");
     struct retain_unit *obj = NULL;
-    TEST_EXPECT_EQ(take(&obj, 7, a), 0u, "one holds an object");
+    TEST_ASSERT(take(&obj, 7, a), "one holds an object");
     struct retain_claim c[5];
     for (u32 i = 0; i < 5; i++) c[i] = name(&obj, a);
     drop(&obj, a);

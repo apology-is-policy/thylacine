@@ -21,7 +21,7 @@ design:
   - "docs/IMPERIUM-DESIGN.md section 11.3 item 10"
   - "docs/IDENTITY-DESIGN.md reserved ids (none owns nothing)"
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -147,8 +147,9 @@ the kernel says about it; the control files (`ctl`, `wait`) and the kernel's own
 CONTROL (read by `devproc_debug_authorized`), `NODUMP` forbids EXTRACTION (read through
 `devproc_kind_is_image`) -- Linux's division, where dumpability rather than the ptrace
 flag governs `/proc/<pid>` content. NODUMP alone does not stop a peer that may still
-DRIVE a Proc (a driver can make it disclose itself), which is why every real sealer
-sets both.
+DRIVE a Proc (a driver can make it disclose itself), which is why whoever guards a
+secret sets both. The holder of a memory account's control guards none and is sealed
+`NOTRACE` alone, by `ACCOUNT_CHILD` ([[sub-kernel-accounts]]).
 
 **Self is exempt; otherwise ABSOLUTE.** A Proc reads itself by its own pid -- devproc
 has no `self` entry -- and sealing it against itself protects nobody, since it already

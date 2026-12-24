@@ -2737,7 +2737,9 @@ enum {
     // SYS_ACCOUNT(handle, op, rec_va, rec_size), with thylacine/account.h's records
     // (SHARED-MEMORY-ACCOUNTING.md sections 13, 14 and 17, operator votes 47, 48 and 58), on
     // a KOBJ_ACCOUNT handle or ACCOUNT_SELF, which must arrive sign-extended. Returns 0,
-    // CHILD's new handle or ALLOCATE_FUNDED's KOBJ_DMA handle, or:
+    // CHILD's new handle or ALLOCATE_FUNDED's KOBJ_DMA handle, or a -T_E_* below. CHILD
+    // also makes the caller NOTRACE for good, as SYS_SET_TRACEABLE(0) does, whether or not
+    // the handle then finds a slot: those born under the account must not reach its control.
     //   -T_E_INVAL      op names no operation; rec_size, version, size, flags or pad
     //                   is wrong; incarnation is 0 on a handle (0 is ACCOUNT_SELF's);
     //                   ALLOCATE_FUNDED on a handle; a voucher's class, size, kind or
@@ -4826,6 +4828,8 @@ int sys_spawn_with_perms_for_proc(struct Proc *p,
 int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h);
 struct MemoryAccount;
 struct account_fund_rec;
+s64 sys_account_child_for_proc(struct Proc *p, struct MemoryAccount *a, struct MemoryAccount **out,
+                               u64 *created);
 s64 sys_voucher_create_for_proc(struct Proc *p, struct MemoryAccount *a, hidx_t conn, u32 cls,
                                 u64 bytes, u64 *id);
 s64 sys_voucher_close_for_proc(struct Proc *p, struct MemoryAccount *a, hidx_t conn, u64 id);

@@ -53,7 +53,9 @@ the connection was made with.
 caller, then the voucher's questions. The object is made without charging anybody
 (`kobj_dma_create_funded`, [[sub-kernel-hwcap]]), the handle is installed, and only then are the
 pages spent, so that a table with no room gives the voucher all of them back. The call keeps a
-reference meanwhile: a sibling may close the handle first.
+reference meanwhile: a sibling may close the handle first. The server keeps what it makes, so the
+handle is a claim on the SERVER's account: past a limit there the answer is `REASON_RETENTION_LIMIT`
+and the voucher is whole again; without a slot or memory for the handle it is `REASON_METADATA_LIMIT`.
 
 What is set aside for an object is what the object takes: `kobj_dma_plan_pages` has the block sizes
 of `dma_create_body`, the tail's own power of two included.
