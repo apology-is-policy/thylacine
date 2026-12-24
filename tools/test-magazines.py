@@ -4,7 +4,8 @@ mm/magazines.h) under ThreadSanitizer: three CPUs churn their own sets while a
 fourth runs magazines_drain_all. Clean: no race report, no page handed to two
 owners, every page back in the zone exactly once. Each mutant drops one side's
 lock and must draw a TSan race report, and so must the pre-lock bodies (the tree
-at PRE_LOCK, read with git): --mutants runs all four. --source models any other
+at PRE_LOCK, read with git); the others make the last try before a refusal refuse
+with pages free. --mutants runs them all. --source models any other
 copy of magazines.c and must fail. Host doubles: zone, CPU id, spinlocks; an IRQ
 mask excludes nothing on a peer CPU. Not an ARM memory model.
 """

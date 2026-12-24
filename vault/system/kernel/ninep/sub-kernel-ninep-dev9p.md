@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## ENFILE crosses the walk by value (FT-2, 2026-11-30)
 
@@ -689,7 +689,8 @@ create gid are [[sub-kernel-loom]]'s.
 
 State per priv under `wb_lock`: one contiguous append run
 `[wb_off, wb_off+wb_len)` in `wb_buf` (cap ≤ `DEV9P_WB_CAP` 256 KiB, grown
-by doubling with the global-budget delta charged), the append anchor
+by doubling with the global-budget delta charged; asked for with `KP_NOWAIT`,
+under the spinlock, and a refusal writes through), the append anchor
 `wb_base` (valid iff `wb_known`; born 0 at create/OTRUNC; advanced by
 completed flushes and through-writes), `wb_flushers` (freezes the run),
 `wb_err` (the latched NFS-model errno).

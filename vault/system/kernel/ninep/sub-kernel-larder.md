@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-11-19
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -178,22 +178,30 @@ cursor > CLOCK victim (unlinked from its OLD key's bucket before the
 re-key, all under one lock hold — no serve can observe a
 linked-but-wrong-key intermediate). The page cache has two lists beside its hashes, both
 through one field of the entry (`bnext`): the slots with a buffer stand in a ring, which is
-what the page CLOCK's hand walks, and a used slot whose buffer went back, or never came, is
-on a free list that an install takes before the cursor. So no walk meets a slot without a
-buffer, and a full table's ring is the whole table. The load-bearing index invariant:
-**a valid slot is linked in the bucket of its CURRENT key** — and for
-pages, **a slot is in `page_qhash` IFF it is in `page_hash`** (the two
-are linked/unlinked in lockstep at every install / victim-reuse /
-buffer-OOM / invalidate site).
+what the page CLOCK's hand walks, and a used slot whose buffer went back is on a free list
+that an install takes before the cursor. An install takes a slot only with a buffer
+(`page_slot_locked`): a page more while there is a slot and memory for it, else the CLOCK's
+victim, so a session the pool gives nothing more goes on with the pages it has. So no walk
+meets a slot without a buffer, and a full table's ring is the whole table. The load-bearing
+index invariant: **a valid slot is linked in the bucket of its CURRENT key** — and for
+pages, **a slot is in both `page_hash` and `page_qhash` when it is `valid` and in neither
+when it is not** (`page_link_locked`, `page_unlink_locked`).
+
+**A page leaves its chains in constant time** (2026-12-24, audit round 11, F1). Both page
+chains have back links (`hprev`, `qprev`). A file's pages are all in one `page_qhash` chain,
+newest first, and the CLOCK takes the oldest, so the unlink of a singly linked chain walked
+the whole file for each page: some 32,000 steps for every page of a file past the cap, and 32
+to 128 such walks in one reclaim, under two spinlocks and the faulter's. A server that picks
+`qid.path` to collide can still make a find walk, in its own session. The entry stays at 64
+bytes, for the table is one 2 MiB block: a buffer is kept as its page's number (`pfn1`),
+`valid_len` has 16 bits and the flags are bits.
 
 The page cache carries the SECONDARY index (`page_qhash`, keyed by
 `qid.path` alone, intrusive `qnext`): every page of one file chains into
 one qbucket, so an own-write invalidate walks O(pages-of-file + qbucket
 collisions), never O(cap) — the task-#29 F3 fix that makes the 32768-slot
-cap affordable on the write-heavy cold path. The invalidate walk is a
-textbook remove-while-iterating splice; a `!valid` same-file slot (a
-fresh install mid-flight) is left linked — the gen bump makes its
-install's guard skip, and CLOCK reclaims it later.
+cap affordable on the write-heavy cold path. The walk reads a slot's `qnext`
+before it unlinks it.
 
 Hashing: Fibonacci-mix of the two-part key into a pow2 bucket
 (`larder_bucket2`); the dentry key folds the component bytes through
@@ -280,8 +288,8 @@ inline 88-byte `t_stat`), `larder_dentry_ent` (parent qid, child qid,
 name_len, valid/negative/ref, hnext, inline 88-byte name),
 `larder_page_ent` (qid_path, page_index, cvers, valid_len, valid/ref/own,
 own_has_gen/own_gen (the writer's name, vote M34),
-hnext, qnext, heap 4 KiB `page` buffer — lazily kmalloc'd, REUSED across
-evictions, freed only at destroy). The `valid` bit — not a `qid_path ==
+hnext/hprev, qnext/qprev, `bnext`, `pfn1`: a 4 KiB buffer that comes with the slot's first
+fill, is REUSED across evictions, and goes at destroy or to the pool). The `valid` bit — not a `qid_path ==
 0` sentinel — marks emptiness: root's `qid.path` is legitimately 0.
 
 Capacities (all tunable; the sizing history is load-bearing context):
@@ -379,10 +387,10 @@ more round, and a slot that loses its buffer leaves both indexes and is free.
 
 One call holds `g_pooled_lock` and one `l->lock`, often with interrupts masked (a page
 fault), so what it does is bounded. It compares the sessions on the list, which join it with
-their first page and so have each paid for a page table, some 2.6 MiB. It takes from one of
-them, 32 pages at least, so that a run of single-page demands does not compare them each
-time, and 128 at most; the pool asks again while it is short, and the locks are let go
-between. It passes over 1,024 pages that were read, then takes read ones too. The first
+their first page and so have each paid for a page table, some 2.6 MiB. It takes 32 pages at
+least, so that a run of single-page demands does not compare them each time (from the
+fullest, and where that one has fewer, from the others as they come), and 128 at most; the pool asks again while it is short, and the locks are let go
+between. In a session it passes over 1,024 pages that were read, then takes read ones too. The first
 version walked the table by index: a session read while the pool was full had used every slot
 and held no page, and one page taken back cost up to 65,536 looks (audit round 10, F1).
 `page_bufs` counts the buffers, written under `l->lock` and compared without it.
@@ -390,10 +398,14 @@ and held no page, and one page taken back cost up to 65,536 looks (audit round 1
 spare pages alone. The tables stay with the session, some 3 MiB when all three are in use.
 
 Witnesses: `larder.a_users_is_user_memory`, `larder.gives_way`, `larder.most_gives_first`,
-`larder.refused_fills_cost_nothing` (which counts the looks),
+`larder.refused_fills_cost_nothing` and `one_step_is_bounded` (which count the looks),
+`few_each`, `own_pages_go_too` (a session that only writes), `full_pool_goes_on`,
+`page_table_stays_whole` (random fills, drops, forgets and give-backs, with
+`larder_pages_whole_for_test` over the chains, the ring and the free list),
 `sys_attach_9p.whose_cache`, `9p_srvconn_transport.whose_cache` (all four pairs of ends, and
 both marks).
-No test shows the order of a table's blocks.
+No test shows the order of a table's blocks, nor that a fill of a system session asks with
+`KP_NOWAIT`.
 
 ## Error paths
 

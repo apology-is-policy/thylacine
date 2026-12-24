@@ -1184,3 +1184,173 @@ void test_larder_most_gives_first(void) {
         TEST_EXPECT_EQ(poor[i], GW_REST, "and the other keeps its few");
     }
 }
+
+// What a session wrote goes back as what it read does. It may hold nothing else: a compiler's
+// output, say.
+void test_larder_own_pages_go_too(void) {
+    static const struct larder_who by_number = { .kind = LARDER_WHO_NUMBER };
+    u32 bufs[2], took[2], left[2];
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
+    for (int run = 0; run < 2; run++) {
+        larder_reset();
+        larder_use_pool(&g_larder);
+        for (u64 i = 0; i < GW_REST; i++) {
+            if (run) (void)larder_page_install_own_run(&g_larder, larder_gen_snapshot(&g_larder), 7,
+                                                       i * LARDER_PAGE_SIZE, LARDER_PAGE_SIZE,
+                                                       g_pgsrc, &by_number);
+            else     larder_page_install_own(&g_larder, 7, i, 0, g_pgsrc, LARDER_PAGE_SIZE);
+        }
+        bufs[run] = g_larder.page_bufs;
+        u32 park  = pool_filled();
+        took[run] = press_out();
+        left[run] = g_larder.page_bufs;
+        capacity_uncharge(took[run]);
+        capacity_pool_unpark_for_test(park);
+    }
+    larder_reset();
+    for (int run = 0; run < 2; run++) {
+        TEST_EXPECT_EQ(bufs[run], GW_REST, "control: the written pages are cached");
+        TEST_ASSERT(took[run] == GW_REST && left[run] == 0, "and the pool has them back");
+    }
+}
+
+// One step holds spinlocks, so what it does has a bound: LARDER_GIVE_MAX pages, and
+// LARDER_GIVE_CHANCES of those read lately passed over. All the pages here are one file's.
+#define OS_LATE 100u
+#define OS_MORE 72u
+_Static_assert(OS_MORE >= LARDER_GIVE_MIN, "the second step takes what is asked");
+void test_larder_one_step_is_bounded(void) {
+    const u32 n = LARDER_GIVE_CHANCES + LARDER_GIVE_MAX + OS_LATE, ask = LARDER_GIVE_MAX + OS_MORE;
+    larder_reset();
+    larder_use_pool(&g_larder);
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
+    put_pages(0, n);
+    u32  had   = g_larder.page_bufs;
+    u32  park  = pool_filled();
+    u64  looks = g_larder.page_give_looks;
+    bool got   = capacity_charge(ask, false);
+    looks = g_larder.page_give_looks - looks;
+    u32  left  = g_larder.page_bufs;
+    if (got) capacity_uncharge(ask);
+    capacity_pool_unpark_for_test(park);
+    bool whole = larder_pages_whole_for_test(&g_larder);
+    larder_reset();
+    TEST_EXPECT_EQ(had, n, "control: the pages are cached");
+    TEST_ASSERT(got, "a request larger than a step is served");
+    TEST_EXPECT_EQ(left, n - ask, "page for page");
+    // The first step spends its chances and takes the next; the second passes over the late
+    // ones and is back at those the first passed over.
+    TEST_EXPECT_EQ(looks, (u64)(LARDER_GIVE_CHANCES + LARDER_GIVE_MAX + OS_LATE + OS_MORE),
+                   "in two steps, each within its bound");
+    TEST_ASSERT(whole, "and the table is whole");
+}
+
+// Where every session holds a few pages, one step goes on from the fullest to the others.
+#define FE_SESSIONS 6u
+_Static_assert(FE_SESSIONS * GW_REST > LARDER_GIVE_MIN && GW_REST < LARDER_GIVE_MIN, "it takes several");
+void test_larder_few_each(void) {
+    struct larder *of = test_scratch(FE_SESSIONS * sizeof(*of));
+    if (!of) return;
+    larder_reset();
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
+    u32 had = 0, left = 0;
+    for (u32 k = 0; k < FE_SESSIONS; k++) {
+        larder_init(&of[k]);
+        larder_use_pool(&of[k]);
+        for (u64 i = 0; i < GW_REST; i++) put_page_in(&of[k], i);
+        had += of[k].page_bufs;
+    }
+    u32  park = pool_filled();
+    bool got  = capacity_charge(1, false);
+    for (u32 k = 0; k < FE_SESSIONS; k++) left += of[k].page_bufs;
+    if (got) capacity_uncharge(1);
+    capacity_pool_unpark_for_test(park);
+    bool whole = true;
+    for (u32 k = 0; k < FE_SESSIONS; k++) {
+        whole = whole && larder_pages_whole_for_test(&of[k]);
+        larder_destroy(&of[k]);
+    }
+    TEST_EXPECT_EQ(had, FE_SESSIONS * GW_REST, "control: each caches its few");
+    TEST_ASSERT(got && whole, "one page is asked for, and had");
+    TEST_EXPECT_EQ(left, had - LARDER_GIVE_MIN, "a whole step's worth went, from several");
+}
+
+// A session the pool gives nothing more goes on with the pages it has: a new one takes the
+// place of the oldest, whether the table has fresh slots or slots that lost their buffers.
+void test_larder_full_pool_goes_on(void) {
+    larder_reset();
+    larder_use_pool(&g_larder);
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
+    put_pages(0, GW_N);
+    u32  park   = pool_filled();
+    put_page_in(&g_larder, 1000);
+    bool fresh  = has_page(1000), oldest = has_page(0);
+    u32  bufs   = g_larder.page_bufs, slots = g_larder.page_used;
+    u32  took   = press(GW_REST);
+    put_page_in(&g_larder, 2000);
+    bool again  = has_page(2000);
+    u32  few    = g_larder.page_bufs;
+    bool whole  = larder_pages_whole_for_test(&g_larder);
+    capacity_uncharge(took);
+    capacity_pool_unpark_for_test(park);
+    larder_reset();
+    TEST_ASSERT(fresh && !oldest, "with none to be had the new page takes the oldest's place");
+    TEST_ASSERT(bufs == GW_N && slots == GW_N, "and no slot or page more");
+    TEST_ASSERT(again && few == GW_REST, "the same with slots that lost their pages");
+    TEST_ASSERT(whole, "and the table is whole");
+}
+
+// Fills, appends, drops, forgets and give-backs in an order nobody chose. Whatever is served
+// is what was put there last, what was dropped is gone, and the table stays whole.
+#define PW_FILES 3u
+#define PW_PAGES 48u
+#define PW_OPS   24000u
+static u32 pw_next(u32 *s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
+void test_larder_page_table_stays_whole(void) {
+    u16 (*at)[PW_PAGES] = test_scratch(PW_FILES * sizeof(*at));   // what each page holds, 0 = dropped
+    if (!at) return;
+    u32 s = 20261224u, stale = 0, hits = 0, given = 0, broken = 0;
+    larder_reset();
+    larder_use_pool(&g_larder);
+    for (u32 i = 0; i < LARDER_PAGE_SIZE; i++) g_pgsrc[i] = 0;
+    put_pages(1000, 2u * PW_FILES * PW_PAGES / 3u);  // all the room there will be: less than the keys
+    u32 park = pool_filled();
+    for (u32 op = 1; op <= PW_OPS; op++) {
+        u32 r = pw_next(&s) % 100u, f = pw_next(&s) % PW_FILES, i = pw_next(&s) % PW_PAGES;
+        u16 tag = (u16)(op % 65535u + 1u);
+        g_pgsrc[0] = (u8)tag;
+        g_pgsrc[1] = (u8)(tag >> 8);
+        if (r < 40) {
+            larder_page_install(&g_larder, larder_gen_snapshot(&g_larder), 20 + f, i, 1, g_pgsrc, 64);
+            at[f][i] = tag;
+        } else if (r < 55) {
+            larder_page_install_own(&g_larder, 20 + f, i, 0, g_pgsrc, 64);
+            at[f][i] = tag;
+        } else if (r < 85) {
+            u64 seq = 0;
+            if (larder_page_serve(&g_larder, 20 + f, i, 0, 64, 1, g_pgout, &seq) == 64u) {
+                hits++;
+                if (at[f][i] == 0 || g_pgout[0] != (u8)at[f][i] || g_pgout[1] != (u8)(at[f][i] >> 8)) stale++;
+            }
+        } else if (r < 90) {
+            u32 to = i + pw_next(&s) % 8u;
+            larder_page_invalidate_range(&g_larder, 20 + f, i, to);
+            for (u32 k = i; k <= to && k < PW_PAGES; k++) at[f][k] = 0;
+        } else if (r < 92) {
+            larder_page_invalidate(&g_larder, 20 + f);
+            for (u32 k = 0; k < PW_PAGES; k++) at[f][k] = 0;
+        } else if (r == 92 && op % 7u == 0) {
+            larder_forget_all(&g_larder);
+            for (u32 k = 0; k < PW_FILES * PW_PAGES; k++) at[k / PW_PAGES][k % PW_PAGES] = 0;
+        } else if (r > 96 && capacity_charge(1, false)) {
+            capacity_uncharge(1);                    // room for some fills again
+            given++;
+        }
+        if (op % 400u == 0) broken += !larder_pages_whole_for_test(&g_larder);
+    }
+    capacity_pool_unpark_for_test(park);
+    larder_reset();
+    TEST_ASSERT(hits > PW_OPS / 50u && given > PW_OPS / 200u, "premise: pages were served and given back");
+    TEST_EXPECT_EQ(stale, 0u, "no page serves what it does not hold");
+    TEST_EXPECT_EQ(broken, 0u, "and the table is whole all along");
+}

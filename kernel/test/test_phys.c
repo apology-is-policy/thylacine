@@ -122,16 +122,18 @@ void test_phys_parked_blocks_come_back(void) {
         p->next = held;
         held = p;
     }
-    struct page *spare = NULL, *again = NULL;
+    struct page *spare = NULL, *fill = NULL, *again = NULL;
     if (held) {
         struct page *p = held, *right = split_ten(p);
         held = p->next;
         free_pages(p, 9);
         free_pages(right, 9);
         spare = alloc_pages(10, KP_NOWAIT);
-        if (!spare) again = alloc_pages(10, 0);
+        if (!spare) fill = alloc_user_pages_spare(10, 0);
+        if (!spare && !fill) again = alloc_pages(10, 0);
     }
     if (spare) free_pages(spare, 10);
+    if (fill) free_pages(fill, 10);
     if (again) free_pages(again, 10);
     while (held) {
         struct page *p = held;
@@ -144,6 +146,7 @@ void test_phys_parked_blocks_come_back(void) {
 
     TEST_ASSERT(nroom == PBC_ROOM && nheld > 0, "premise: there were blocks of order 10 to take");
     TEST_ASSERT(spare == NULL, "a caller that can do without is refused, and nothing drained for it");
+    TEST_ASSERT(fill == NULL, "a cache's page is such a caller");
     TEST_ASSERT(again != NULL, "for any other the parked halves serve the order they came from");
     TEST_EXPECT_EQ(after, baseline, "and every page is back");
 }

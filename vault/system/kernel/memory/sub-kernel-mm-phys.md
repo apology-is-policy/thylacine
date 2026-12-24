@@ -158,8 +158,12 @@ the buddy, and was refused (audit round 10, F5).
 
 The last try costs up to 32 frees for each CPU, and the peers their fast path while it
 lasts. A caller that has another way does not ask for it (`KP_NOWAIT`): a Larder's fills
-([[sub-kernel-larder]]) and the staging buffer of a file fault, which falls back to a page
-at a time. Witnesses: `phys.parked_blocks_come_back`, and for the race the host model
+([[sub-kernel-larder]]), the staging buffer of a file fault, which falls back to a page
+at a time, and in [[sub-kernel-ninep-dev9p]] the write-behind buffer (asked for under its
+spinlock) and a cached open's snapshot. The bounce buffer of a large read or write does ask
+for it: a call on a hypha cannot be shortened, so there a refusal is the program's `ENOMEM`.
+A kernel thread preempted inside its last try leaves every magazine off until it runs again,
+which costs speed alone. Witnesses: `phys.parked_blocks_come_back`, and for the race the host model
 ([[gate-magazines-tsan]]), whose zone has no page more than its owners can hold.
 
 **The account ledger (MM-1).** `alloc_user_pages` sponsors its block to the current account and `alloc_user_pages_for` to a named one. `free_pages` refunds it before clearing PG_USER, since the ledger reads that flag. `struct page` stays 48 bytes: `holder` is a union of `slab_cache` and `sponsor`, told apart by PG_SLAB and PG_SPONSORED. [[sub-kernel-accounts]]. `phys_block_pages_for_test` walks every frame so a test can hold the ledger to the blocks that exist, and `holder` is the one overlay in `struct page`, its flags saying which member it is.

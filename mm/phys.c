@@ -424,12 +424,12 @@ struct page *alloc_pages(unsigned order, unsigned flags) {
 }
 
 // What a refused charge of `n` is short by: the pages that have to leave the
-// pool for it to land. An exempt overshoot (the TCB charged past the size) is
-// folded into the one request, so the reclaim scans its cache once per
-// allocation rather than once per page of the overshoot, each scan under the
-// faulter's address-space lock (B-1a' audit F19). Never 0: the charge was
-// refused, so at least one page is wanted; the read can race a return that
-// already made room, in which case the retry simply lands.
+// pool for it to land, an exempt overshoot (the TCB charged past the size)
+// among them. The reclaim is asked for all of it, so that a step does as much
+// as its bound allows and scans its cache once for that, not once per page
+// (B-1a' audit F19). Never 0: the charge was refused, so at least one page is
+// wanted; the read can race a return that already made room, in which case the
+// retry simply lands.
 static u32 pool_shortfall(u32 n) {
     u64 cur  = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
     u64 pool = g_user_pool_pages;
@@ -438,8 +438,8 @@ static u32 pool_shortfall(u32 n) {
 }
 
 // A refusal is first an offer to reclaim what the machine can spare (an idle
-// image's pages), asked for the whole shortfall at once; the charge is asked
-// again until it lands or nothing is left to reclaim. An exempt charge never
+// image's pages, then cached ones); the charge is asked again until it lands
+// or nothing is left to reclaim. An exempt charge never
 // refuses, so the TCB never reclaims and never waits on it.
 bool capacity_charge(u32 npages, bool exempt) {
     while (!pool_charge(npages, exempt)) {
