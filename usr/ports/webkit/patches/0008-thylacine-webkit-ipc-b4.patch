@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Thu, 24 Dec 2026 22:44:02 +0100
+Date: Thu, 24 Dec 2026 23:07:45 +0100
 Subject: [PATCH] thylacine: B-4 WebKit's connections, semaphores and shared
  memory over hyphae
 
@@ -39,21 +39,23 @@ with WebKit's own tests of connections, events and streams.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- .../platform/unix/SharedMemoryUnix.cpp        |  22 +-
- Source/WebKit/Platform/IPC/Connection.cpp     | 270 +++++-
- Source/WebKit/Platform/IPC/Connection.h       | 161 ++++
- Source/WebKit/Platform/IPC/Decoder.cpp        |  13 +
- Source/WebKit/Platform/IPC/Decoder.h          |  22 +
- Source/WebKit/Platform/IPC/Encoder.h          |   1 +
- Source/WebKit/Platform/IPC/IPCEvent.h         |  12 +
- .../Platform/IPC/IPCEvent.serialization.in    |   5 +-
- Source/WebKit/Platform/IPC/IPCSemaphore.h     |   7 +
- .../Platform/IPC/StreamClientConnection.cpp   |   4 +
- .../IPC/thylacine/ConnectionThylacine.cpp     | 912 ++++++++++++++++++
- .../IPC/thylacine/IPCSemaphoreThylacine.cpp   | 136 +++
- .../Platform/IPC/unix/IPCUtilitiesUnix.cpp    |   2 +-
- 13 files changed, 1540 insertions(+), 27 deletions(-)
+ .../platform/unix/SharedMemoryUnix.cpp        |   22 +-
+ Source/WebKit/Platform/IPC/Connection.cpp     |  286 ++++-
+ Source/WebKit/Platform/IPC/Connection.h       |  160 +++
+ Source/WebKit/Platform/IPC/Decoder.cpp        |   13 +
+ Source/WebKit/Platform/IPC/Decoder.h          |   24 +
+ Source/WebKit/Platform/IPC/Encoder.h          |   12 +
+ Source/WebKit/Platform/IPC/IPCEvent.h         |   12 +
+ .../Platform/IPC/IPCEvent.serialization.in    |    5 +-
+ Source/WebKit/Platform/IPC/IPCSemaphore.h     |    7 +
+ .../Platform/IPC/StreamClientConnection.cpp   |    4 +
+ .../IPC/thylacine/ConnectionThylacine.cpp     | 1038 +++++++++++++++++
+ .../Platform/IPC/thylacine/CountedBytes.h     |   72 ++
+ .../IPC/thylacine/IPCSemaphoreThylacine.cpp   |  136 +++
+ .../Platform/IPC/unix/IPCUtilitiesUnix.cpp    |    2 +-
+ 14 files changed, 1766 insertions(+), 27 deletions(-)
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
+ create mode 100644 Source/WebKit/Platform/IPC/thylacine/CountedBytes.h
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/IPCSemaphoreThylacine.cpp
 
 diff --git a/Source/WebCore/platform/unix/SharedMemoryUnix.cpp b/Source/WebCore/platform/unix/SharedMemoryUnix.cpp
@@ -112,7 +114,7 @@ index c534f8fe7e..692cbacd92 100644
      // See https://bugs.webkit.org/show_bug.cgi?id=131542.
  
 diff --git a/Source/WebKit/Platform/IPC/Connection.cpp b/Source/WebKit/Platform/IPC/Connection.cpp
-index 4eb0903209..be6abd46e8 100644
+index 4eb0903209..989301a2f8 100644
 --- a/Source/WebKit/Platform/IPC/Connection.cpp
 +++ b/Source/WebKit/Platform/IPC/Connection.cpp
 @@ -112,6 +112,25 @@ public:
@@ -253,8 +255,8 @@ index 4eb0903209..be6abd46e8 100644
 +#endif
          m_messagesBeingDispatched.takeFirst().dispatch(); // This may cause the function to re-enter when there is a nested run loop.
 +    }
- }
- 
++}
++
 +#if OS(THYLACINE)
 +void Connection::SyncMessageState::putBack(Connection& connection)
 +{
@@ -268,8 +270,8 @@ index 4eb0903209..be6abd46e8 100644
 +        m_messagesToDispatchWhileWaitingForSyncReply.prepend(messagesToPutBack.takeLast());
 +    // The connection has a turn waiting for them.
 +    m_didScheduleDispatchMessagesWorkSet.add(connection);
-+}
-+
+ }
+ 
 +Decoder* Connection::SyncMessageState::firstMessage(Connection& connection)
 +{
 +    Locker locker { m_lock };
@@ -316,7 +318,14 @@ index 4eb0903209..be6abd46e8 100644
              return Error::NoError;
          m_outgoingMessagesEmptyCondition.waitUntil(m_outgoingMessagesLock, timeout.deadline());
      } while (!timeout.didTimeOut());
-@@ -529,9 +628,14 @@ void Connection::invalidate()
+@@ -525,13 +624,21 @@ void Connection::invalidate()
+         return;
+     assertIsCurrent(dispatcher());
+     m_client = nullptr;
++#if OS(THYLACINE)
++    m_isInvalidated = true;
++#endif
+     {
          Locker locker { m_outgoingMessagesLock };
          m_outgoingMessageQueueIsGrowingLargeCallback = nullptr;
      }
@@ -332,7 +341,7 @@ index 4eb0903209..be6abd46e8 100644
      }
  
      cancelAsyncReplyHandlers();
-@@ -597,6 +701,10 @@ Error Connection::sendMessageImpl(UniqueRef<Encoder>&& encoder, OptionSet<SendOp
+@@ -597,6 +704,10 @@ Error Connection::sendMessageImpl(UniqueRef<Encoder>&& encoder, OptionSet<SendOp
  {
      if (!isValid())
          return Error::InvalidConnection;
@@ -343,7 +352,17 @@ index 4eb0903209..be6abd46e8 100644
  
  #if ENABLE(IPC_TESTING_API)
      if (isMainRunLoop()) {
-@@ -819,6 +927,9 @@ auto Connection::waitForMessage(MessageName messageName, uint64_t destinationID,
+@@ -649,6 +760,9 @@ Error Connection::sendMessageImpl(UniqueRef<Encoder>&& encoder, OptionSet<SendOp
+     {
+         Locker locker { m_outgoingMessagesLock };
+         shouldDispatchMessageSend = m_outgoingMessages.isEmpty();
++#if OS(THYLACINE)
++        encoder->countIn(m_unsent);
++#endif
+         m_outgoingMessages.append(WTF::move(encoder));
+         outgoingMessagesCount = m_outgoingMessages.size();
+         shouldNotifyOfQueueGrowingLarge = m_outgoingMessageQueueIsGrowingLargeCallback && outgoingMessagesCount > largeOutgoingMessageQueueCountThreshold && (MonotonicTime::now() - m_lastOutgoingMessageQueueIsGrowingLargeCallbackCallTime) >= largeOutgoingMessageQueueTimeThreshold;
+@@ -819,6 +933,9 @@ auto Connection::waitForMessage(MessageName messageName, uint64_t destinationID,
          m_waitingForMessage = &waitingForMessage;
      }
  
@@ -353,21 +372,21 @@ index 4eb0903209..be6abd46e8 100644
      // Now wait for it to be set.
      while (true) {
          // Handle any messages that are blocked on a response from us.
-@@ -840,6 +951,13 @@ auto Connection::waitForMessage(MessageName messageName, uint64_t destinationID,
-             return makeUnexpected(Error::AttemptingToWaitInsideSyncMessageHandling);
-         }
+@@ -829,6 +946,13 @@ auto Connection::waitForMessage(MessageName messageName, uint64_t destinationID,
+ 
+         Locker locker { m_waitForMessageLock };
  
 +#if OS(THYLACINE)
-+        // One of the messages before it may be lost.
++        // One of the messages before it may be lost, or this one itself.
 +        if (m_isCutOff) {
 +            m_waitingForMessage = nullptr;
 +            return makeUnexpected(Error::InvalidConnection);
 +        }
 +#endif
-         if (m_waitingForMessage->decoder) {
-             auto decoder = makeUniqueRefFromNonNullUniquePtr(WTF::move(m_waitingForMessage->decoder));
+         if (wasMessageToWaitForAlreadyDispatched) {
              m_waitingForMessage = nullptr;
-@@ -929,7 +1047,9 @@ auto Connection::sendSyncMessage(SyncRequestID syncRequestID, UniqueRef<Encoder>
+             return makeUnexpected(Error::WaitingOnAlreadyDispatchedMessage);
+@@ -929,7 +1053,9 @@ auto Connection::sendSyncMessage(SyncRequestID syncRequestID, UniqueRef<Encoder>
      // as the current thread.
      auto sendError = sendMessageImpl(WTF::move(encoder), sendOptions, Thread::currentThreadQOS());
      if (sendError != Error::NoError) {
@@ -378,7 +397,7 @@ index 4eb0903209..be6abd46e8 100644
          return makeUnexpected(sendError);
      }
  
-@@ -951,6 +1071,9 @@ auto Connection::waitForSyncReply(SyncRequestID syncRequestID, MessageName messa
+@@ -951,6 +1077,9 @@ auto Connection::waitForSyncReply(SyncRequestID syncRequestID, MessageName messa
  {
      timeout = timeoutRespectingIgnoreTimeoutsForTesting(timeout);
  
@@ -388,7 +407,7 @@ index 4eb0903209..be6abd46e8 100644
      bool timedOut = false;
      while (!timedOut) {
          // First, check if we have any messages that we need to process.
-@@ -973,9 +1096,16 @@ auto Connection::waitForSyncReply(SyncRequestID syncRequestID, MessageName messa
+@@ -973,9 +1102,16 @@ auto Connection::waitForSyncReply(SyncRequestID syncRequestID, MessageName messa
  
                      // Dispatch messages (that return true for shouldDispatchMessageWhenWaitingForSyncReply()) that
                      // were received before this sync reply, in order to maintain ordering.
@@ -406,7 +425,19 @@ index 4eb0903209..be6abd46e8 100644
                  return makeUniqueRefFromNonNullUniquePtr(WTF::move(replyDecoder));
              }
  
-@@ -1144,6 +1274,10 @@ void Connection::processIncomingMessage(UniqueRef<Decoder> message)
+@@ -1106,7 +1242,11 @@ void Connection::processIncomingMessage(UniqueRef<Decoder> message)
+             incomingMessagesLocker.unlockEarly();
+             waitForMessagesLocker.unlockEarly();
+ 
++#if OS(THYLACINE)
++            receiveReplyElsewhere(WTF::move(replyHandlerWithDispatcher), message.moveToUniquePtr());
++#else
+             replyHandlerWithDispatcher(this, message.moveToUniquePtr());
++#endif
+             return;
+         }
+         // Fallback to default case, error handling will be performed in sendMessage().
+@@ -1144,6 +1284,10 @@ void Connection::processIncomingMessage(UniqueRef<Decoder> message)
      }
  
      if ((message->shouldDispatchMessageWhenWaitingForSyncReply() == ShouldDispatchWhenWaitingForSyncReply::YesDuringUnboundedIPC && !message->isAllowedWhenWaitingForUnboundedSyncReply()) || (message->shouldDispatchMessageWhenWaitingForSyncReply() == ShouldDispatchWhenWaitingForSyncReply::Yes && !message->isAllowedWhenWaitingForSyncReply())) {
@@ -417,7 +448,7 @@ index 4eb0903209..be6abd46e8 100644
          dispatchDidReceiveInvalidMessage(message->messageName(), message->indicesOfObjectsFailingDecoding());
          return;
      }
-@@ -1257,6 +1391,10 @@ void Connection::connectionDidClose()
+@@ -1257,6 +1401,10 @@ void Connection::connectionDidClose()
  
  bool Connection::canSendOutgoingMessages() const
  {
@@ -428,7 +459,7 @@ index 4eb0903209..be6abd46e8 100644
      return m_isConnected && platformCanSendOutgoingMessages();
  }
  
-@@ -1270,7 +1408,8 @@ void Connection::sendOutgoingMessages()
+@@ -1270,7 +1418,8 @@ void Connection::sendOutgoingMessages()
  
          {
              Locker locker { m_outgoingMessagesLock };
@@ -438,7 +469,7 @@ index 4eb0903209..be6abd46e8 100644
                  m_outgoingMessagesEmptyCondition.notifyAll();
                  break;
              }
-@@ -1278,8 +1417,15 @@ void Connection::sendOutgoingMessages()
+@@ -1278,8 +1427,15 @@ void Connection::sendOutgoingMessages()
          }
          ASSERT(message);
  
@@ -455,14 +486,9 @@ index 4eb0903209..be6abd46e8 100644
      }
  }
  
-@@ -1320,9 +1466,18 @@ void Connection::dispatchSyncMessage(Decoder& decoder)
- 
+@@ -1321,10 +1477,18 @@ void Connection::dispatchSyncMessage(Decoder& decoder)
  void Connection::dispatchDidReceiveInvalidMessage(MessageName messageName, const Vector<uint32_t>& indicesOfObjectsFailingDecoding)
  {
-+#if OS(THYLACINE)
-+    // Each would leave a function behind that no limit counts. The connection ends with this one, after the client is told.
-+    m_hasRefusedMessage = true;
-+#endif
      dispatchToClient([protectedThis = Ref { *this }, messageName, indicesOfObjectsFailingDecoding] {
 +#if OS(THYLACINE)
 +        if (!protectedThis->m_client)
@@ -473,8 +499,13 @@ index 4eb0903209..be6abd46e8 100644
 +#endif
          protect(protectedThis->client())->didReceiveInvalidMessage(protectedThis, messageName, indicesOfObjectsFailingDecoding);
      });
++#if OS(THYLACINE)
++    endAfterRefusedMessage();
++#endif
  }
-@@ -1335,11 +1490,41 @@ void Connection::dispatchDidCloseAndInvalidate()
+ 
+ void Connection::dispatchDidCloseAndInvalidate()
+@@ -1335,11 +1499,41 @@ void Connection::dispatchDidCloseAndInvalidate()
          RefPtr client = protectedThis->m_client.get();
          if (!client)
              return;
@@ -516,7 +547,7 @@ index 4eb0903209..be6abd46e8 100644
  size_t Connection::pendingMessageCountForTesting() const
  {
      // Note: current testing does not need to inspect the sync message state.
-@@ -1391,6 +1576,9 @@ void Connection::enqueueIncomingMessage(UniqueRef<Decoder> incomingMessage)
+@@ -1391,6 +1585,9 @@ void Connection::enqueueIncomingMessage(UniqueRef<Decoder> incomingMessage)
  
      if (!m_syncState)
          return;
@@ -526,7 +557,7 @@ index 4eb0903209..be6abd46e8 100644
      if (isIncomingMessagesThrottlingEnabled()) {
          dispatcher()->dispatch([protectedThis = Ref { *this }] {
              protectedThis->dispatchIncomingMessages();
-@@ -1400,6 +1588,7 @@ void Connection::enqueueIncomingMessage(UniqueRef<Decoder> incomingMessage)
+@@ -1400,6 +1597,7 @@ void Connection::enqueueIncomingMessage(UniqueRef<Decoder> incomingMessage)
              protectedThis->dispatchOneIncomingMessage();
          });
      }
@@ -534,7 +565,7 @@ index 4eb0903209..be6abd46e8 100644
  }
  
  void Connection::dispatchMessage(Decoder& decoder)
-@@ -1466,6 +1655,11 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
+@@ -1466,6 +1664,11 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
          }
      }
  
@@ -546,7 +577,28 @@ index 4eb0903209..be6abd46e8 100644
      if (message->shouldUseFullySynchronousModeForTesting()) {
          if (!m_fullySynchronousModeIsAllowedForTesting) {
  #if ENABLE(IPC_TESTING_API)
-@@ -1559,15 +1753,35 @@ Ref<SerialFunctionDispatcher> Connection::dispatcher()
+@@ -1473,6 +1676,9 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
+                 return;
+ #endif
+             protect(client())->didReceiveInvalidMessage(*this, message->messageName(), message->indicesOfObjectsFailingDecoding());
++#if OS(THYLACINE)
++            endAfterRefusedMessage();
++#endif
+             return;
+         }
+         m_inDispatchMessageMarkedToUseFullySynchronousModeForTesting++;
+@@ -1521,6 +1727,10 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
+ #endif
+     if (didReceiveInvalidMessage && isValid())
+         protect(client())->didReceiveInvalidMessage(*this, message->messageName(), message->indicesOfObjectsFailingDecoding());
++#if OS(THYLACINE)
++    if (didReceiveInvalidMessage)
++        endAfterRefusedMessage();
++#endif
+ }
+ 
+ size_t Connection::numberOfMessagesToProcess(size_t totalMessages)
+@@ -1559,15 +1769,35 @@ Ref<SerialFunctionDispatcher> Connection::dispatcher()
      return dispatcher.releaseNonNull();
  }
  
@@ -585,7 +637,7 @@ index 4eb0903209..be6abd46e8 100644
      }
  
      dispatchMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(message)));
-@@ -1583,19 +1797,24 @@ void Connection::dispatchSyncStateMessages()
+@@ -1583,19 +1813,24 @@ void Connection::dispatchSyncStateMessages()
  
  void Connection::dispatchIncomingMessages()
  {
@@ -613,7 +665,7 @@ index 4eb0903209..be6abd46e8 100644
          // Incoming messages may get adding to the queue by the IPC thread while we're dispatching the messages below.
          // To make sure dispatchIncomingMessages() yields, we only ever process messages that were in the queue when
          // dispatchIncomingMessages() was called. Additionally, the message throttling may further cap the number of
-@@ -1609,9 +1828,13 @@ void Connection::dispatchIncomingMessages()
+@@ -1609,9 +1844,13 @@ void Connection::dispatchIncomingMessages()
          // Re-schedule ourselves *before* we dispatch the messages because we want to process follow-up messages if the client
          // spins a nested run loop while we're dispatching a message. Note that this means we can re-enter this method.
          if (!m_incomingMessages.isEmpty()) {
@@ -627,7 +679,7 @@ index 4eb0903209..be6abd46e8 100644
          }
      }
  
-@@ -1620,10 +1843,9 @@ void Connection::dispatchIncomingMessages()
+@@ -1620,10 +1859,9 @@ void Connection::dispatchIncomingMessages()
      for (size_t i = 1; i < messagesToProcess; ++i) {
          {
              Locker locker { m_incomingMessagesLock };
@@ -641,14 +693,15 @@ index 4eb0903209..be6abd46e8 100644
          dispatchMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(message)));
      }
 diff --git a/Source/WebKit/Platform/IPC/Connection.h b/Source/WebKit/Platform/IPC/Connection.h
-index 915dc5e5b2..9f59f5d199 100644
+index 915dc5e5b2..f4f6c5c930 100644
 --- a/Source/WebKit/Platform/IPC/Connection.h
 +++ b/Source/WebKit/Platform/IPC/Connection.h
-@@ -94,6 +94,12 @@
+@@ -94,6 +94,13 @@
  #include <wtf/unix/UnixFileDescriptor.h>
  #endif
  
 +#if OS(THYLACINE)
++#include "thylacine/CountedBytes.h"
 +#include <wtf/ThreadSafeRefCounted.h>
 +#include <wtf/Vector.h>
 +#include <wtf/generic/DescriptorMonitor.h>
@@ -657,49 +710,18 @@ index 915dc5e5b2..9f59f5d199 100644
  #if ENABLE(IPC_TESTING_API)
  #include "MessageObserver.h"
  #endif
-@@ -275,6 +281,41 @@ struct ConnectionAsyncReplyHandler {
+@@ -275,6 +282,10 @@ struct ConnectionAsyncReplyHandler {
      Markable<AsyncReplyID> replyID;
  };
  
 +#if OS(THYLACINE)
 +struct MessageHeader;
-+
-+// Counts bytes for as long as it exists, which may be longer than the connection does.
-+class ConnectionUnreceivedShare {
-+    WTF_MAKE_NONCOPYABLE(ConnectionUnreceivedShare);
-+public:
-+    ConnectionUnreceivedShare() = default;
-+    ConnectionUnreceivedShare(ConnectionUnreceivedShare&& other) { *this = WTF::move(other); }
-+    ConnectionUnreceivedShare& operator=(ConnectionUnreceivedShare&& other)
-+    {
-+        std::swap(m_unreceived, other.m_unreceived);
-+        std::swap(m_bytes, other.m_bytes);
-+        return *this;
-+    }
-+    ~ConnectionUnreceivedShare()
-+    {
-+        if (m_unreceived)
-+            *m_unreceived -= m_bytes;
-+    }
-+
-+    // How many bytes there were before.
-+    size_t add(const Box<std::atomic<size_t>>& unreceived, size_t bytes)
-+    {
-+        m_unreceived = unreceived;
-+        m_bytes += bytes;
-+        return unreceived->fetch_add(bytes);
-+    }
-+
-+private:
-+    Box<std::atomic<size_t>> m_unreceived;
-+    size_t m_bytes { 0 };
-+};
 +#endif
 +
  class Connection : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<Connection, WTF::DestructionThread::MainRunLoop> {
  public:
      using SyncRequestID = IPC::SyncRequestID;
-@@ -545,6 +586,12 @@ public:
+@@ -545,6 +556,12 @@ public:
      void dispatchDidCloseAndInvalidate();
  
      size_t pendingMessageCountForTesting() const;
@@ -712,7 +734,7 @@ index 915dc5e5b2..9f59f5d199 100644
      void dispatchOnReceiveQueueForTesting(Function<void()>&&);
  
      template<typename T, typename C> static AsyncReplyHandler makeAsyncReplyHandler(C&& completionHandler, ThreadLikeAssertion callThread = CompletionHandlerCallThread::AnyThread);
-@@ -619,6 +666,8 @@ private:
+@@ -619,6 +636,8 @@ private:
  
      // Called on the connection run loop.
      void dispatchSyncStateMessages();
@@ -721,7 +743,7 @@ index 915dc5e5b2..9f59f5d199 100644
      void dispatchOneIncomingMessage();
      void dispatchIncomingMessages();
      void dispatchMessage(UniqueRef<Decoder>);
-@@ -722,6 +771,7 @@ private:
+@@ -722,6 +741,7 @@ private:
      Lock m_outgoingMessagesLock;
      Deque<UniqueRef<Encoder>> m_outgoingMessages WTF_GUARDED_BY_LOCK(m_outgoingMessagesLock);
      Condition m_outgoingMessagesEmptyCondition WTF_GUARDED_BY_LOCK(m_outgoingMessagesLock);
@@ -729,7 +751,7 @@ index 915dc5e5b2..9f59f5d199 100644
  
      Condition m_waitForMessageCondition;
      Lock m_waitForMessageLock;
-@@ -788,6 +838,117 @@ private:
+@@ -788,6 +808,133 @@ private:
      Vector<RefPtr<AHardwareBuffer>, 2> m_incomingHardwareBuffers;
      Vector<RefPtr<AHardwareBuffer>, 2> m_outgoingHardwareBuffers;
  #endif
@@ -757,7 +779,7 @@ index 915dc5e5b2..9f59f5d199 100644
 +        Vector<uint8_t> body;
 +        Vector<Attachment> attachments;
 +        std::unique_ptr<AttachmentSource> files;
-+        ConnectionUnreceivedShare share;
++        CountedBytes share;
 +    };
 +
 +    // Between two attempts at something that did not succeed.
@@ -783,6 +805,9 @@ index 915dc5e5b2..9f59f5d199 100644
 +    void countUnreceived(size_t bytes);
 +    enum class EndedBy : bool { OtherSide, ThisSide };
 +    void didReachEnd(EndedBy);
++    void receiveReplyElsewhere(CompletionHandler<void(Connection*, std::unique_ptr<Decoder>&&)>&&, std::unique_ptr<Decoder>&&);
++    void receiveWaitingReplies();
++    bool isTurnWaiting() const;
 +    bool sendOutputMessage(OutgoingMessage&&);
 +    bool didFailToSend(OutgoingMessage&&, int error);
 +    void sendLater(bool isQueueFull, Function<void()>&&);
@@ -812,6 +837,7 @@ index 915dc5e5b2..9f59f5d199 100644
 +    bool maySend(const Encoder&) const;
 +    bool mayReceive(Decoder&);
 +    void cutOff();
++    void endAfterRefusedMessage();
 +    bool isReceiverWaiting() const;
 +    Decoder* firstSyncMessage() WTF_REQUIRES_LOCK(m_incomingMessagesLock);
 +    static Vector<Ref<Connection>> allConnections();
@@ -824,18 +850,30 @@ index 915dc5e5b2..9f59f5d199 100644
 +    bool m_endsWhenMessageIsTooLarge { false };
 +    bool m_isClosing { false }; // Invalidated, and not through with the other side.
 +    std::atomic<bool> m_isCutOff { false }; // Nobody receives anything any more.
++    std::atomic<bool> m_isInvalidated { false };
 +    Function<void()> m_sendPendingOutputMessage;
 +    IncomingMessage m_incomingMessage;
 +
 +    // What was read and nobody has received yet, in bytes.
-+    const Box<std::atomic<size_t>> m_unreceived { Box<std::atomic<size_t>>::create(0) };
++    const CountedBytes::Sum m_unreceived { CountedBytes::Sum::create(0) };
 +    bool m_isSumDue { false }; // It has grown, and what all connections hold was not looked at since.
++
++    // What this side has given to be sent and the other one has not taken yet, in bytes.
++    const CountedBytes::Sum m_unsent { CountedBytes::Sum::create(0) };
 +
 +    // The message of which parts are still to come: its number, its share of those bytes, and when it began
 +    // or was held up here for the last time.
 +    std::atomic<uint64_t> m_unfinishedMessage { 0 };
 +    std::atomic<size_t> m_unfinishedBytes { 0 };
 +    std::atomic<MonotonicTime> m_unfinishedSince;
++    // Replies whose handler has a dispatcher of its own, and how long each of them may wait. They overtake
++    // none that waits for room either.
++    struct WaitingReply {
++        MonotonicTime end;
++        CompletionHandler<void(Connection*, std::unique_ptr<Decoder>&&)> handler;
++        std::unique_ptr<Decoder> decoder;
++    };
++    Deque<WaitingReply> m_waitingReplies;
 +    Pause m_readPause;
 +    Pause m_sendPause;
 +    DescriptorMonitor m_readMonitor;
@@ -847,6 +885,35 @@ index 915dc5e5b2..9f59f5d199 100644
  #else
      bool processMessage();
      int socketDescriptor() const;
+@@ -1031,6 +1178,11 @@ Connection::AsyncReplyHandlerWithDispatcher Connection::makeAsyncReplyHandlerWit
+         {
+             [completionHandler = makeAsyncReplyCompletionHandler<T, C>(std::forward<C>(completionHandler), CompletionHandlerCallThread::AnyThread), dispatcher = protect(dispatcher)](Connection* connection, std::unique_ptr<Decoder>&& decoder) mutable {
+                 dispatcher->dispatch([connection = protect(connection), completionHandler = WTF::move(completionHandler), decoder = WTF::move(decoder)]() mutable {
++#if OS(THYLACINE)
++                    // One of the messages before it may be lost.
++                    if (connection && decoder && !connection->mayReceive(*decoder))
++                        decoder = nullptr;
++#endif
+                     completionHandler(connection.get(), decoder.get());
+                 });
+             }, CompletionHandlerCallThread::AnyThread
+@@ -1044,8 +1196,16 @@ Connection::AsyncReplyHandlerWithDispatcher Connection::makeAsyncReplyHandlerWit
+ {
+     return {
+         {
++#if OS(THYLACINE)
++            [producer = WTF::move(producer)](Connection* connection, std::unique_ptr<Decoder>&& decoder) mutable {
++                producer.settleWithFunction([connection = RefPtr { connection }, decoder = WTF::move(decoder)]() mutable -> typename Promise::Result {
++                    // One of the messages before it may be lost.
++                    if (connection && decoder && !connection->mayReceive(*decoder))
++                        decoder = nullptr;
++#else
+             [producer = WTF::move(producer)](Connection*, std::unique_ptr<Decoder>&& decoder) mutable {
+                 producer.settleWithFunction([decoder = WTF::move(decoder)]() mutable -> typename Promise::Result {
++#endif
+                     if (!decoder)
+                         return PC::convertError(Error::InvalidConnection);
+                     if (!decoder->isValid())
 diff --git a/Source/WebKit/Platform/IPC/Decoder.cpp b/Source/WebKit/Platform/IPC/Decoder.cpp
 index 73c513d962..40d8819fa9 100644
 --- a/Source/WebKit/Platform/IPC/Decoder.cpp
@@ -874,10 +941,10 @@ index 73c513d962..40d8819fa9 100644
          markInvalid();
          return std::nullopt;
 diff --git a/Source/WebKit/Platform/IPC/Decoder.h b/Source/WebKit/Platform/IPC/Decoder.h
-index d4409c1531..0899a648ce 100644
+index d4409c1531..54f3e0ef51 100644
 --- a/Source/WebKit/Platform/IPC/Decoder.h
 +++ b/Source/WebKit/Platform/IPC/Decoder.h
-@@ -72,6 +72,20 @@ template<typename T, typename = IsObjCObject<T>> Class getClass()
+@@ -72,6 +72,22 @@ template<typename T, typename = IsObjCObject<T>> Class getClass()
  using AllowedClassHashSet = HashSet<RetainPtr<ClassStructPtr>>;
  #endif
  
@@ -890,15 +957,17 @@ index d4409c1531..0899a648ce 100644
 +    enum class WhenNoRoom : bool { Return, Wait };
 +
 +    virtual ~AttachmentSource() = default;
-+    // Once they are taken, nothing more happens.
++    // For whoever receives the message. Once they are taken, nothing more happens.
 +    virtual Result take(Vector<Attachment>&, WhenNoRoom) = 0;
++    // Before that, and only while few are here like this.
++    virtual Result takeAhead(Vector<Attachment>&) = 0;
 +};
 +#endif
 +
  class Decoder {
      WTF_MAKE_TZONE_ALLOCATED(Decoder);
  public:
-@@ -183,6 +197,11 @@ public:
+@@ -183,6 +199,11 @@ public:
  
      std::optional<Attachment> takeLastAttachment();
  
@@ -910,7 +979,7 @@ index d4409c1531..0899a648ce 100644
      void addIndexOfDecodingFailure(uint32_t indexOfObjectFailingDecoding) { m_indicesOfObjectsFailingDecoding.append(indexOfObjectFailingDecoding); }
      const Vector<uint32_t>& indicesOfObjectsFailingDecoding() const LIFETIME_BOUND { return m_indicesOfObjectsFailingDecoding; }
  
-@@ -193,6 +212,9 @@ private:
+@@ -193,6 +214,9 @@ private:
      std::span<const uint8_t>::iterator m_bufferPosition;
      BufferDeallocator m_bufferDeallocator;
  
@@ -921,17 +990,42 @@ index d4409c1531..0899a648ce 100644
  
      OptionSet<MessageFlags> m_messageFlags;
 diff --git a/Source/WebKit/Platform/IPC/Encoder.h b/Source/WebKit/Platform/IPC/Encoder.h
-index ea85b7c331..1b9ca2d2e7 100644
+index ea85b7c331..340cd345e8 100644
 --- a/Source/WebKit/Platform/IPC/Encoder.h
 +++ b/Source/WebKit/Platform/IPC/Encoder.h
-@@ -95,6 +95,7 @@ public:
+@@ -41,6 +41,10 @@
+ #include <wtf/MallocSpan.h>
+ #endif
+ 
++#if OS(THYLACINE)
++#include "thylacine/CountedBytes.h"
++#endif
++
+ namespace IPC {
+ 
+ enum class MessageFlags : uint8_t;
+@@ -95,6 +99,11 @@ public:
      std::span<const uint8_t> span() const LIFETIME_BOUND { return capacityBuffer().first(m_bufferSize); }
  
      void addAttachment(Attachment&&);
 +    size_t attachmentCount() const { return m_attachments.size(); }
++#if OS(THYLACINE)
++    // For as long as it exists.
++    void countIn(const CountedBytes::Sum& sum) { m_countedBytes.add(sum, sizeof(*this) + m_bufferSize); }
++#endif
      Vector<Attachment> releaseAttachments();
      void reserve(size_t);
  
+@@ -126,6 +135,9 @@ private:
+     std::array<uint8_t, 512> m_inlineBuffer;
+ 
+     size_t m_bufferSize { 0 };
++#if OS(THYLACINE)
++    CountedBytes m_countedBytes;
++#endif
+ 
+     Vector<Attachment> m_attachments;
+ };
 diff --git a/Source/WebKit/Platform/IPC/IPCEvent.h b/Source/WebKit/Platform/IPC/IPCEvent.h
 index dbd8556453..a8898a6a19 100644
 --- a/Source/WebKit/Platform/IPC/IPCEvent.h
@@ -1027,10 +1121,10 @@ index 976d385820..69063e6214 100644
  StreamClientConnection::~StreamClientConnection()
 diff --git a/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
 new file mode 100644
-index 0000000000..a86433ee8f
+index 0000000000..76165abb0d
 --- /dev/null
 +++ b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
-@@ -0,0 +1,912 @@
+@@ -0,0 +1,1038 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1068,10 +1162,12 @@ index 0000000000..a86433ee8f
 +#include <sys/stat.h>
 +#include <sys/uio.h>
 +#include <unistd.h>
++#include <wtf/HashCountedSet.h>
 +#include <wtf/NeverDestroyed.h>
 +#include <wtf/SafeStrerror.h>
 +#include <wtf/Seconds.h>
 +#include <wtf/StdLibExtras.h>
++#include <wtf/Threading.h>
 +#include <wtf/UniStdExtras.h>
 +#include <wtf/thylacine/HyphaCalls.h>
 +
@@ -1088,8 +1184,9 @@ index 0000000000..a86433ee8f
 +//
 +// They count against the sender until they are claimed, and then against the receiver. The side that made
 +// the connection trusts the other one less, and has more connections. It claims the files of a message when
-+// one of its threads receives it, so what waits here costs it nothing. The other side claims them at once if
-+// it has room, and else like the first: the queue is always read on, since a reply may be behind them.
++// one of its threads receives it, so what waits here costs it nothing. The other side claims them at once
++// while it has few that nobody has received, and else like the first: the queue is always read on, since a
++// reply may be behind them, and that needs room as well.
 +//
 +// No body goes in shared memory. That would count against the sender until the other side takes it, and
 +// one that never does could use up what the sender may hold for everybody else. The queue is this
@@ -1128,8 +1225,8 @@ index 0000000000..a86433ee8f
 +// rest of a message when all hold too much, or, when it is closing, for the other side.
 +static constexpr Seconds longestWait = 10_s;
 +
-+// The same for a thread that sleeps meanwhile. It may be the one that would give the room back. While files
-+// of messages are with other threads it waits for longer, since those give theirs back.
++// The same for a thread that sleeps meanwhile. It may be the one that would give the room back. While other
++// threads are handling messages with files it waits for longer, since those give theirs back.
 +static constexpr Seconds longestSleep = 1_s;
 +
 +// Between two attempts to claim the files of a message.
@@ -1142,6 +1239,14 @@ index 0000000000..a86433ee8f
 +// The side that made a connection leaves further messages in the queue when this much waits for its
 +// threads to receive it. A message that has begun is read to its end.
 +static constexpr size_t unreceivedLimit = 16 * MB;
++
++// So it does when this much waits to be sent. Most messages can make it answer, and the other side may
++// never read.
++static constexpr size_t unsentLimit = 16 * MB;
++
++// What the other side claims before anybody receives the message, a quarter of what a process may hold.
++static constexpr size_t filesAheadLimit = 256;
++static constexpr size_t bytesAheadLimit = 32 * MB;
 +
 +// So many large messages, or so much read for a thread that waits for something behind it, could still
 +// use up the memory of this process. Past this they wait for each other, and one of them is read to its end.
@@ -1183,8 +1288,23 @@ index 0000000000..a86433ee8f
 +    return shortFor > longestWait;
 +}
 +
-+// Messages whose files this process has claimed, and which nobody is through with.
-+static std::atomic<size_t> messagesWithFiles;
++// The threads that are handling a message whose files this process has claimed, as often as each does.
++static Lock handlingThreadsLock;
++static HashCountedSet<uint32_t>& handlingThreads() WTF_REQUIRES_LOCK(handlingThreadsLock)
++{
++    static NeverDestroyed<HashCountedSet<uint32_t>> threads;
++    return threads;
++}
++
++static bool isAnotherThreadHandling()
++{
++    Locker locker { handlingThreadsLock };
++    return handlingThreads().size() > handlingThreads().contains(Thread::currentSingleton().uid());
++}
++
++static Lock aheadLock;
++static size_t filesAhead WTF_GUARDED_BY_LOCK(aheadLock);
++static size_t bytesAhead WTF_GUARDED_BY_LOCK(aheadLock);
 +
 +// The files of one message, which wait with their sender until they are taken.
 +class Connection::WaitingFiles final : public AttachmentSource {
@@ -1199,29 +1319,36 @@ index 0000000000..a86433ee8f
 +
 +    ~WaitingFiles() final
 +    {
-+        if (m_isTaken) {
-+            --messagesWithFiles;
-+            return;
++        if (m_handler)
++            endHandling();
++        else if (m_isTaken)
++            endBeingAhead();
++        else {
++            // Nobody received the message. Its sender may offer only so many files that nobody takes.
++            Locker locker { m_end->lock };
++            if (m_offerNumber && m_end->descriptor)
++                Hypha::dropOffer(m_end->descriptor.value(), m_offerNumber);
 +        }
-+        // Nobody received the message. Its sender may offer only so many files that nobody takes.
-+        Locker locker { m_end->lock };
-+        if (m_offerNumber && m_end->descriptor)
-+            Hypha::dropOffer(m_end->descriptor.value(), m_offerNumber);
 +    }
 +
 +    Result take(Vector<Attachment>& attachments, WhenNoRoom whenNoRoom) final
 +    {
-+        if (m_isTaken)
++        if (m_handler)
 +            return Result::Done;
++        if (m_isTaken) {
++            endBeingAhead();
++            beginHandling();
++            return Result::Done;
++        }
 +        if (whenNoRoom == WhenNoRoom::Return) {
-+            auto result = claim(attachments);
++            auto result = claimToHandle(attachments);
 +            return result == Result::NoRoom && m_pause.isShortForTooLong() ? Result::Lost : result;
 +        }
 +
 +        for (auto start = MonotonicTime::now(); ; WTF::sleep(claimPause)) {
 +            // Asked before the attempt, which then finds what they gave back.
-+            auto end = start + (messagesWithFiles ? longestWait : longestSleep);
-+            auto result = claim(attachments);
++            auto end = start + (isAnotherThreadHandling() ? longestWait : longestSleep);
++            auto result = claimToHandle(attachments);
 +            if (result == Result::Done)
 +                return result;
 +            if (result == Result::NoRoom && MonotonicTime::now() < end)
@@ -1232,9 +1359,54 @@ index 0000000000..a86433ee8f
 +        }
 +    }
 +
++    // A thread that waits for a reply receives none of the messages before it, and needs room for its files.
++    Result takeAhead(Vector<Attachment>& attachments) final
++    {
++        size_t count = std::ranges::count_if(m_rights, [](uint8_t rights) { return !!rights; });
++        Locker locker { aheadLock };
++        if (filesAhead + count > filesAheadLimit)
++            return Result::NoRoom;
++        auto result = claim(attachments, (bytesAheadLimit - bytesAhead) / count);
++        if (result == Result::Done) {
++            filesAhead += count;
++            bytesAhead += m_bytes;
++        }
++        return result;
++    }
++
 +private:
++    // Before the claim, so that whoever then finds no room knows that it will come back.
++    Result claimToHandle(Vector<Attachment>& attachments)
++    {
++        beginHandling();
++        auto result = claim(attachments, std::numeric_limits<uint64_t>::max());
++        if (result != Result::Done)
++            endHandling();
++        return result;
++    }
++
++    void beginHandling()
++    {
++        m_handler = Thread::currentSingleton().uid();
++        Locker locker { handlingThreadsLock };
++        handlingThreads().add(m_handler);
++    }
++
++    void endHandling()
++    {
++        Locker locker { handlingThreadsLock };
++        handlingThreads().remove(std::exchange(m_handler, 0));
++    }
++
++    void endBeingAhead()
++    {
++        Locker locker { aheadLock };
++        filesAhead -= std::ranges::count_if(m_rights, [](uint8_t rights) { return !!rights; });
++        bytesAhead -= m_bytes;
++    }
++
 +    // After NoRoom everything is as before.
-+    Result claim(Vector<Attachment>& attachments)
++    Result claim(Vector<Attachment>& attachments, uint64_t largestFile)
 +    {
 +        Locker locker { m_end->lock };
 +        if (!m_offerNumber || !m_end->descriptor)
@@ -1242,10 +1414,13 @@ index 0000000000..a86433ee8f
 +        Vector<Hypha::ClaimedFile> files;
 +        for (uint8_t rights : m_rights) {
 +            if (rights)
-+                files.append({ Hypha::KindHypha | Hypha::KindWaterhole, rights, std::numeric_limits<uint64_t>::max(), 0, 0 });
++                files.append({ Hypha::KindHypha | Hypha::KindWaterhole, rights, largestFile, 0, 0 });
 +        }
 +        int64_t result = Hypha::claim(m_end->descriptor.value(), m_offerNumber, files.mutableSpan().data(), files.size());
 +        if (result == -EMFILE || result == -ENOMEM)
++            return Result::NoRoom;
++        // One may be larger than that. If it is anything else, whoever receives the message will find out.
++        if (result == -EINVAL && largestFile != std::numeric_limits<uint64_t>::max())
 +            return Result::NoRoom;
 +        int64_t offerNumber = std::exchange(m_offerNumber, 0);
 +        if (result < 0) {
@@ -1258,11 +1433,12 @@ index 0000000000..a86433ee8f
 +        attachments = Vector<Attachment>(m_rights.size());
 +        size_t claimedCount = 0;
 +        for (size_t i = 0; i < m_rights.size(); ++i) {
-+            if (m_rights[i])
-+                attachments[m_rights.size() - i - 1] = UnixFileDescriptor { files[claimedCount++].fileDescriptor, UnixFileDescriptor::Adopt };
++            if (!m_rights[i])
++                continue;
++            m_bytes += files[claimedCount].size;
++            attachments[m_rights.size() - i - 1] = UnixFileDescriptor { files[claimedCount++].fileDescriptor, UnixFileDescriptor::Adopt };
 +        }
 +        m_isTaken = true;
-+        ++messagesWithFiles;
 +        return Result::Done;
 +    }
 +
@@ -1270,7 +1446,9 @@ index 0000000000..a86433ee8f
 +    const Ref<End> m_end;
 +    int64_t m_offerNumber;
 +    const Vector<uint8_t> m_rights;
++    size_t m_bytes { 0 }; // Of the files, once they are taken.
 +    Pause m_pause;
++    uint32_t m_handler { 0 }; // The thread that has received the message.
 +    bool m_isTaken { false };
 +};
 +
@@ -1425,7 +1603,7 @@ index 0000000000..a86433ee8f
 +
 +bool Connection::mayRead()
 +{
-+    bool hasTooMuch = !m_incomingMessage.bodySize && *m_unreceived >= unreceivedLimit;
++    bool hasTooMuch = !m_incomingMessage.bodySize && (*m_unreceived >= unreceivedLimit || *m_unsent >= unsentLimit);
 +    if (!m_isServer || !m_isConnected || !(hasTooMuch || m_isSumDue))
 +        return true;
 +
@@ -1461,7 +1639,8 @@ index 0000000000..a86433ee8f
 +    RefPtr<Connection> largestStopped;
 +    auto now = MonotonicTime::now();
 +    for (auto& connection : allConnections()) {
-+        if (!connection->m_isServer || connection->m_isCutOff)
++        // What a receiver's queue still has of one that is over does not hold up the others.
++        if (!connection->m_isServer || connection->m_isCutOff || connection->m_isInvalidated)
 +            continue;
 +        size_t bytes = *connection->m_unreceived;
 +        bytesOfAll += bytes;
@@ -1490,8 +1669,8 @@ index 0000000000..a86433ee8f
 +    return inTheWay != this;
 +}
 +
-+// Nothing when no message is there, and an empty one when the other end is closed and every message
-+// it sent has been read. What a closing connection reads is thrown away. No receiver's pace holds back
++// Nothing when no message is there or this was the end, and an empty one when the other end is closed and
++// every message it sent has been read. What a closing connection reads is thrown away. No receiver's pace holds back
 +// its sender, so it pauses after every turn, also when the queue was empty.
 +std::optional<std::span<const uint8_t>> Connection::readMessage()
 +{
@@ -1515,7 +1694,8 @@ index 0000000000..a86433ee8f
 +        return std::nullopt;
 +    }
 +    RELEASE_LOG_ERROR(IPC, "Error receiving IPC message on descriptor %d in process %d: %s", socketDescriptor(), getpid(), safeStrerror(errno).data());
-+    return std::span<const uint8_t> { };
++    didReachEnd(EndedBy::ThisSide);
++    return std::nullopt;
 +}
 +
 +void Connection::readyReadHandler()
@@ -1620,7 +1800,7 @@ index 0000000000..a86433ee8f
 +{
 +    auto message = std::exchange(m_incomingMessage, { });
 +    dropIncomingMessage();
-+    if (message.files && !m_isServer && message.files->take(message.attachments, AttachmentSource::WhenNoRoom::Return) == AttachmentSource::Result::Lost)
++    if (message.files && !m_isServer && message.files->takeAhead(message.attachments) == AttachmentSource::Result::Lost)
 +        return false;
 +
 +    auto bodySpan = message.body.span();
@@ -1654,6 +1834,46 @@ index 0000000000..a86433ee8f
 +        Locker locker { protectedThis->m_incomingMessagesLock };
 +        messages = protectedThis->takeIncomingMessages();
 +    });
++}
++
++// Told by the client's thread, a receiver's or this connection's, after the client. Each refusal may leave a
++// function behind that no limit counts, and later messages may rest on the one that was refused.
++void Connection::endAfterRefusedMessage()
++{
++    m_hasRefusedMessage = true;
++    m_connectionQueue->dispatch([protectedThis = Ref { *this }] {
++        if (protectedThis->m_isConnected)
++            protectedThis->didReachEnd(EndedBy::ThisSide);
++    });
++}
++
++bool Connection::isTurnWaiting() const
++{
++    Locker locker { m_incomingMessagesLock };
++    return m_syncState && !m_waitingTurns.isEmpty();
++}
++
++// The thread that would receive the message that waits may be waiting for this reply, by a way that nobody
++// here knows of. So a reply waits no longer than such a message may.
++void Connection::receiveReplyElsewhere(CompletionHandler<void(Connection*, std::unique_ptr<Decoder>&&)>&& handler, std::unique_ptr<Decoder>&& decoder)
++{
++    m_waitingReplies.append({ MonotonicTime::now() + longestWait, WTF::move(handler), WTF::move(decoder) });
++    if (m_waitingReplies.size() == 1)
++        receiveWaitingReplies();
++}
++
++void Connection::receiveWaitingReplies()
++{
++    while (!m_waitingReplies.isEmpty()) {
++        if (isTurnWaiting() && MonotonicTime::now() < m_waitingReplies.first().end) {
++            m_connectionQueue->dispatchAfter(claimPause, [protectedThis = Ref { *this }] {
++                protectedThis->receiveWaitingReplies();
++            });
++            return;
++        }
++        auto reply = m_waitingReplies.takeFirst();
++        reply.handler(this, WTF::move(reply.decoder));
++    }
 +}
 +
 +bool Connection::mayReceive(Decoder& decoder)
@@ -1943,6 +2163,84 @@ index 0000000000..a86433ee8f
 +}
 +
 +} // namespace IPC
+diff --git a/Source/WebKit/Platform/IPC/thylacine/CountedBytes.h b/Source/WebKit/Platform/IPC/thylacine/CountedBytes.h
+new file mode 100644
+index 0000000000..548ad02df6
+--- /dev/null
++++ b/Source/WebKit/Platform/IPC/thylacine/CountedBytes.h
+@@ -0,0 +1,72 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#if OS(THYLACINE)
++
++#include <atomic>
++#include <wtf/Box.h>
++#include <wtf/Noncopyable.h>
++#include <wtf/StdLibExtras.h>
++
++namespace IPC {
++
++// Counts bytes in a sum for as long as it exists, which may be longer than the one whose sum it is.
++class CountedBytes {
++    WTF_MAKE_NONCOPYABLE(CountedBytes);
++public:
++    using Sum = Box<std::atomic<size_t>>;
++
++    CountedBytes() = default;
++    CountedBytes(CountedBytes&& other) { *this = WTF::move(other); }
++    CountedBytes& operator=(CountedBytes&& other)
++    {
++        std::swap(m_sum, other.m_sum);
++        std::swap(m_bytes, other.m_bytes);
++        return *this;
++    }
++    ~CountedBytes()
++    {
++        if (m_sum)
++            *m_sum -= m_bytes;
++    }
++
++    // How many bytes there were before.
++    size_t add(const Sum& sum, size_t bytes)
++    {
++        m_sum = sum;
++        m_bytes += bytes;
++        return sum->fetch_add(bytes);
++    }
++
++private:
++    Sum m_sum;
++    size_t m_bytes { 0 };
++};
++
++} // namespace IPC
++
++#endif // OS(THYLACINE)
 diff --git a/Source/WebKit/Platform/IPC/thylacine/IPCSemaphoreThylacine.cpp b/Source/WebKit/Platform/IPC/thylacine/IPCSemaphoreThylacine.cpp
 new file mode 100644
 index 0000000000..bc5f119f7d
