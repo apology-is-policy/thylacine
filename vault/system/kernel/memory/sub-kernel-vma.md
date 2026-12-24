@@ -230,15 +230,19 @@ whole mapping uncharges the shared-in budget for its span; an eager `ANON`
 whole mapping, when the caller opted in with a `payer`, settles the charge
 record of the space it leaves (`as`, the space refunded) INSIDE the drop --
 `vma_free_settled_deferred` -> `burrow_release_mapping_settled_deferred`,
-which claims iff the drop freed the pages or the region survives only in another
-Proc (`shared_out`), and otherwise leaves the record for the drop that does end
+which claims iff the drop freed the pages or was this space's last mapping of a region that
+survives elsewhere, and otherwise leaves the record for the drop that does end
 it (#130/#131; AS-R9 moved the decision from three separate lock acquisitions in
 this function into the drop's own critical section, because a sibling holder's
 final drop between the non-final drop and the restore left this path writing
 through freed storage -- see [[sub-kernel-burrow]]). The refund is applied to
 `page_count` after the drop returns: outside the Burrow's leaf lock, still under
 `as->lock` -- so an eager
-region's block and its charge go with its LAST piece, and a trimmed eager
+region's block and its charge go with its LAST piece (`mark_leaving`, before the first removal:
+it leaves a number on every eager block of a mapping that goes whole, and, when one of them is
+mapped more than once, walks the space's list a single time and takes the number off each block
+that a mapping outside the range, or cut by it, still names; the first piece removed that finds the
+number takes it and settles, [[sub-kernel-burrow]]), and a trimmed eager
 mapping refunds nothing (its pages are still allocated: an eager Burrow is one
 buddy block and cannot be split physically, stated rather than discovered). A
 head cut moves `vaddr_start` and `burrow_offset` by the same delta; a tail cut
@@ -606,8 +610,9 @@ every plain lazy overlap -- a trim or removal that ran first would orphan the
 overlap's resident slots, charged for the address space's life
 ([[spec-capacity]], `BUGGY_DETACH_NO_REFUND`); that an eager whole mapping's
 charge is settled BY the drop (AS-R9), leaving the record in place when the
-region survives on this Proc's own claim, and that a TRIMMED eager mapping
-refunds nothing; that the
+region survives on this Proc's own claim, another piece of it first of all, and that a TRIMMED
+eager mapping refunds nothing; that every cut copies `VMA_FLAG_WHOLE`, which says that the space
+paid for the block its mapping names although no record does; that the
 headroom formula counts the removals the range makes before the piece it adds
 (and the caller's `extra_vmas`), so `vma_replace_range_in`'s insert stays
 infallible; and that no caller loops the exact-match removers (`vma_remove_in` /

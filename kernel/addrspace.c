@@ -381,12 +381,12 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         // its space paid for (exec_segment_whole). The child holds it as well, after
         // the parent has gone too: it pays the same, as for its COW pages below. The
         // clock page is the kernel's. A protect or an unmap may have cut the block, and it
-        // is paid for once: the first piece leaves this clone's number on it. Another space
-        // that maps it may be cloned meanwhile and leave its own, and then a later piece
-        // here pays again: too much, never too little.
-        if (backing != vdso_clock_burrow() &&
-            __atomic_exchange_n(&backing->clone_turn, turn, __ATOMIC_RELAXED) != turn)
-            whole = (u32)burrow_backing_pages(backing->size);
+        // is paid for once, by the first piece this walk meets.
+        if (backing != vdso_clock_burrow()) {
+            flags = VMA_FLAG_WHOLE;
+            if (burrow_walk_mark(backing, turn))
+                whole = (u32)burrow_backing_pages(backing->size);
+        }
         break;
     case BURROW_TYPE_ANON_SHARED:
         // Votes 117 + 119 (ARCH 28 I-44): shared, writable or not -- sharing
@@ -418,7 +418,8 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         return false;
     }
     // The child's mapping inherits the parent's CEILING (vma_alloc set it to the
-    // current prot, which may be lower after a protect), plus the COW routing.
+    // current prot, which may be lower after a protect), plus the COW routing or what the
+    // child paid.
     nv->flags = flags | (src_vma->flags & VMA_FLAG_MAX_MASK);
     if (vma_insert_after_in(dst, exempt, nv, *tail) != 0) {
         vma_free(nv);                   // symmetric: releases the mapping ref
@@ -507,8 +508,7 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
     // PHASE 2 -- build the child. The only phase that can fail.
     bool ok = true;
     struct Vma *tail = NULL;
-    static u64 s_turn;
-    const u64 turn = __atomic_add_fetch(&s_turn, 1u, __ATOMIC_RELAXED);
+    const u64 turn = burrow_walk_turn();
     for (struct Vma *v = src->vmas; v && ok; v = v->next)
         ok = clone_one_vma(dst, exempt, v, &tail, turn);
 

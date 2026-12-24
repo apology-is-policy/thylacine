@@ -610,6 +610,8 @@ void test_addrspace_charge_helpers_refuse_without_as(void);
 void test_addrspace_share_drains_at_last_ref(void);
 void test_addrspace_proc_alloc_in_shares(void);
 void test_addrspace_overrefund_is_counted(void);
+void test_addrspace_a_block_goes_back_with_the_last_mapping(void);
+void test_addrspace_a_region_shared_out_is_paid_for_to_the_last(void);
 void test_proc_rfork_rfmem_refuses_without_addrspace(void);
 // LINEAGE L-4b: the per-page COW share count.
 void test_cow_set_sole_never_inherits(void);

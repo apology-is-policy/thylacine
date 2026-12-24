@@ -367,10 +367,10 @@ struct Burrow {
     // unlocks -- NULL at all other times, and never read by anything else.
     struct Burrow   *clone_cursor;
 
-    // BURROW_TYPE_ANON, which parent and child share: the number of the last
-    // addrspace_clone that made its child pay for the block. Never 0, never used twice.
-    // Atomic, under no lock.
-    u64              clone_turn;
+    // BURROW_TYPE_ANON: the number of the last walk of a space's mappings that marked the
+    // block (burrow_walk_turn, below). 0, or a number never used twice. Atomic, under no
+    // lock.
+    u64              walk_turn;
 
     // ARCH 6.5 "Adjacent anonymous mappings merge" (B-3e): ANON_LAZY only.
     // Every mapping of the Burrow puts its byte offset 0 at ONE address,
@@ -798,8 +798,9 @@ void burrow_charge_record(struct Burrow *v, const struct Proc *p, u32 pages);
 // burrow_release_mapping_settled_deferred: mapping drop, DEFERRED (D-3c F1,
 // above) -- returns the now-dead Burrow without freeing it, for a caller
 // holding as->lock to free after the unlock. Qualifies iff this drop
-// frees the region OR the region is shared out (the sharer's own detach must
-// settle then, because the surviving foreign mapping cannot name the payer);
+// frees the region OR it is the payer's last mapping and the region survives
+// elsewhere (the payer's own detach must settle then, because the surviving
+// foreign mapping cannot name the payer): shared out, or with no handle on it;
 // shared_out is observed under that same lock, and being monotonic false->true
 // a later observation can only ADD a reason to settle.
 //
@@ -812,9 +813,25 @@ bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
                              u32 *out_refund);
 bool burrow_unref_settled(struct Burrow *v, const struct Proc *payer,
                           u32 *out_refund);
+// `last`: no other mapping of `payer` names the region. What it paid comes back then,
+// though another space maps the region yet, unless a handle holds it: that may be the
+// payer's own (a Loom's registered buffer), whose drop settles. Of a region shared out
+// a handle says nothing. `whole`: no record names `payer`, which paid for the whole
+// block all the same (VMA_FLAG_WHOLE).
 struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
                                                        const struct AddrSpace *payer,
+                                                       bool last, bool whole,
                                                        u32 *out_refund);
+
+// A walk of one space's mappings that has to know an eager block again when it meets
+// the next piece of it: a clone, whose child pays once for all of them, and a range
+// detach, which gives back only with the last. The walk takes a number, and leaves it on
+// the blocks it meets. Another space that maps the block may be walked meanwhile and
+// leave its own: then the clone pays again and the detach gives nothing back, too much
+// and never too little.
+u64  burrow_walk_turn(void);
+bool burrow_walk_mark(struct Burrow *v, u64 turn);   // whether this walk had not met it
+bool burrow_walk_take(struct Burrow *v, u64 turn);   // whether its number was still there
 
 // Votes 118 + 119: the payer record of a PRIVATE FILE Burrow (ARCH 25.4
 // REVENANT row, the private-page charge addendum) or of an ANON_SHARED one

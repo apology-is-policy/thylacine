@@ -82,6 +82,12 @@ struct Thread;
 // it is never derived onto an existing mapping, whose leaves were charged.
 #define VMA_FLAG_PAYER   (1u << 3)
 
+// VMA_FLAG_WHOLE (I-32): this VMA maps an eager block whose pages the space paid for,
+// all of them, though no record on the Burrow names it: a fork's child, which shares the
+// block its parent's record names, and an executable's segment. A cut copies it, a
+// clone sets it anew, and the range detach gives the block's pages back with the space's
+// last mapping of it.
+#define VMA_FLAG_WHOLE   (1u << 4)
 
 // The permission CEILING (B-1a; ARCH 6.5 "The permission ceiling"; I-12): bits
 // 8..10 of `flags` hold the VMA_PROT_* set this mapping may never be raised past.
@@ -314,9 +320,10 @@ void vma_drain(struct Proc *p);
 // anon region's pages are one block and go with its LAST mapping: a whole
 // mapping that goes settles the region's charge record inside its own drop
 // (AS-R9), matched against `as`: it claims and refunds iff that drop freed the
-// pages or the region survives only in another Proc (shared out), and
-// otherwise leaves the record for the drop that does end it (#130/#131). A
-// trimmed eager mapping refunds nothing -- its pages are still
+// pages or no other mapping of `as` names them and the region survives only in
+// another space, and otherwise leaves the record for the drop that does end it
+// (#130/#131). A space that paid without a record (VMA_FLAG_WHOLE) is refunded by the
+// same rule. A trimmed eager mapping refunds nothing -- its pages are still
 // allocated. A SHARED_IN mapping that goes whole uncharges the shared-in budget
 // for its span; a guard goes with no accounting at all; a DMA / MMIO / HOSTMEM
 // window's pages are the device object's.
@@ -433,6 +440,10 @@ bool vma_range_is_mapped_in(struct AddrSpace *as, u64 lo, u64 hi);
 // mapping of a private image (VMA_FLAG_PAYER) refunds no leaf: none was
 // charged (vote 118).
 long vma_uninstall_range_in(struct AddrSpace *as, u64 lo, u64 hi);
+
+// The space has paid for the whole eager block that the mapping at `vaddr` names.
+// CALLER holds as->lock, or a space nobody else has.
+void vma_paid_whole_in(struct AddrSpace *as, u64 vaddr);
 
 // Vote 118. vma_payer_mark_fresh: `v` was just allocated and holds no
 // leaf; flag it if it maps a private image into that image's payer `as`.
