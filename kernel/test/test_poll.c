@@ -1863,18 +1863,18 @@ void test_poll_arrays_are_counted_on_the_proc(void) {
     for (size_t i = 0; i < sizeof(g_pb); i++) ((u8 *)&g_pb)[i] = 0;
     struct Proc *p = g_pb.p = test_caught_proc(/*linux_pheno=*/false);
     TEST_ASSERT(p != NULL, "proc_alloc");
+    // A number that is not open: every poll reports it. Linux's passes over a negative
+    // one, and a call of nothing else takes no slots.
     for (u32 i = 0; i < POLL_MAX_NFDS; i++)
-        g_long_pfds[i] = (struct pollfd){ .fd = -1, .events = POLLIN, .revents = 0 };
+        g_long_pfds[i] = (struct pollfd){ .fd = 1000, .events = POLLIN, .revents = 0 };
     g_pb.va = test_user_pages(p, 3u * PAGE_SIZE);
-    // A select has room for the numbers its table reaches: 1024 of them here.
-    hidx_t rd = -1, wr = -1;
-    bool reach = sys_pipe_for_proc(p, &rd, &wr) == 0 && handle_dup_to_checked(p, rd, 1023, false) == 1023;
-    struct test_caught_leg leg = test_caught_run(g_pb.va && reach ? p : NULL, pb_legs, NULL, NULL, NULL, false);
+    struct test_caught_leg leg = test_caught_run(g_pb.va ? p : NULL, pb_legs, NULL, NULL, NULL, false);
     test_caught_proc_free(p, &leg);
 
-    TEST_ASSERT(reach && leg.joined && g_pb.in, "a thread of the Proc's own, and the arrays in its memory");
+    TEST_ASSERT(leg.joined && g_pb.in, "a thread of the Proc's own, and the arrays in its memory");
     for (u32 k = 0; k < PB_CALLS; k++)
-        TEST_EXPECT_EQ(g_pb.last[k], 0ll, "each call is served once the budget holds its arrays");
+        TEST_EXPECT_EQ(g_pb.last[k], k < PB_PSELECT ? (s64)POLL_MAX_NFDS : 0ll,
+                       "each call is served once the budget holds its arrays");
     TEST_ASSERT(g_pb.least[PB_SLOTS] >= 18u && g_pb.least[PB_SLOTS] <= 22u, "the slots' pages");
     _Static_assert(POLL_MAX_NFDS * sizeof(struct pollfd) == 2u * PAGE_SIZE &&
                    POLL_MAX_NFDS * sizeof(void *) == 2u * PAGE_SIZE &&

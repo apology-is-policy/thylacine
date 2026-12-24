@@ -4102,7 +4102,8 @@ void test_stalk_walk_attrs_unknown_mount_split(void) {
     g_fix_walk_err_rc    = 0;
     g_fix_walk_err_skip  = 0;
 
-    int un = unmount(p.territory, mp);
+    int un = unmount(p.territory, mp);     // the first member, then the other
+    int un2 = unmount(p.territory, mp);
     g_fix_wa_unknown_in  = 2;         // the same at a link: a/deep, before lnleaf
     e[3] = -12345;
     q[3] = stalk_err(&p, root, "a/deep/lnleaf", 13, STALK_WALK, 0, &e[3]);
@@ -4130,6 +4131,7 @@ void test_stalk_walk_attrs_unknown_mount_split(void) {
     TEST_ASSERT(q[2] == NULL, "a refusal that lasts resolves nothing");
     TEST_EXPECT_EQ((u64)e[2], (u64)T_E_MFILE, "and says why");
     TEST_EXPECT_EQ(un, 0, "unmount");
+    TEST_EXPECT_EQ(un2, 0, "and um1");
     TEST_ASSERT(q[3] != NULL, "past a link the name is found");
     TEST_EXPECT_EQ(link, 4ull, "a/deep/leaf");
     TEST_EXPECT_EQ(rs, 0, "a stat finds it too");
