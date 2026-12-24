@@ -4,6 +4,9 @@
 // A small word (`w` `b` `e`) is a maximal run of one class: alphanumeric or
 // `_`, or anything else that is not blank. A long word (`W`) is a maximal run
 // of non-blanks. A line's end is a blank, so no word spans two lines.
+//
+// A character that takes no place of its own (a combining accent) is drawn over
+// the one before it. The two are one GROUP, of the first one's class.
 
 /// A position: (row, column), the column counting characters in
 /// `[0, len(row)]`; `len(row)` is the place after the last character.
@@ -26,7 +29,28 @@ enum Class {
     Space,
 }
 
-fn class<L: Lines + ?Sized>(l: &L, (r, c): Pos) -> Class {
+/// The first column of the group at `p`: where a caret in it stands.
+pub fn group_start<L: Lines + ?Sized>(l: &L, (r, mut c): Pos) -> Pos {
+    while c > 0 && l.at(r, c).is_some_and(joins) {
+        c -= 1;
+    }
+    (r, c)
+}
+
+/// The last column of the group at `p`: where a selection that holds it ends.
+pub fn group_end<L: Lines + ?Sized>(l: &L, (r, mut c): Pos) -> Pos {
+    while l.at(r, c + 1).is_some_and(joins) {
+        c += 1;
+    }
+    (r, c)
+}
+
+fn joins(ch: char) -> bool {
+    vt::char_width(ch) == 0
+}
+
+fn class<L: Lines + ?Sized>(l: &L, p: Pos) -> Class {
+    let (r, c) = group_start(l, p);
     match l.at(r, c) {
         Some(ch) if ch.is_whitespace() => Class::Space,
         Some(ch) if ch.is_alphanumeric() || ch == '_' => Class::Word,
@@ -239,6 +263,29 @@ mod tests {
         assert_eq!(word_span(&t, (0, 10)), Some(((0, 9), (0, 11))));
         assert_eq!(word_forward(&t, (0, 9), false), (0, 12), "the comma is its own word");
         assert_eq!(word_forward(&t, (0, 9), true), (0, 14), "and part of a long one");
+    }
+
+    #[test]
+    fn an_accent_drawn_over_a_letter_is_part_of_its_word() {
+        // "cafe" + acute + "s," then a dash carrying two marks, then a word.
+        let t = Text::new("cafe\u{301}s, -\u{301}\u{302} x");
+        assert_eq!(word_forward(&t, (0, 0), false), (0, 6), "the comma, not the accent");
+        assert_eq!(word_end(&t, (0, 0)), (0, 5));
+        assert_eq!(word_back(&t, (0, 6)), (0, 0));
+        assert_eq!(word_span(&t, (0, 4)), Some(((0, 0), (0, 5))), "from the accent itself");
+        assert_eq!(word_span(&t, (0, 9)), Some(((0, 8), (0, 10))));
+    }
+
+    #[test]
+    fn a_group_is_a_character_and_what_is_drawn_over_it() {
+        let t = Text::new("ae\u{301}\u{302}b\n\u{301}c\ne\u{301}");
+        let starts: Vec<usize> = (0..=5).map(|c| group_start(&t, (0, c)).1).collect();
+        assert_eq!(starts, [0, 1, 1, 1, 4, 5]);
+        let ends: Vec<usize> = (0..=5).map(|c| group_end(&t, (0, c)).1).collect();
+        assert_eq!(ends, [0, 3, 3, 3, 4, 5]);
+        assert_eq!(group_start(&t, (1, 0)), (1, 0), "nothing before it on its line");
+        assert_eq!(group_end(&t, (1, 0)), (1, 0));
+        assert_eq!((group_start(&t, (2, 1)), group_end(&t, (2, 0))), ((2, 0), (2, 1)));
     }
 
     #[test]

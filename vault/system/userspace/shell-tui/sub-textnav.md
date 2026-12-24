@@ -41,6 +41,13 @@ its last character.
   inclusive. A run of blanks counts. It is `None` only on an empty line.
 - `next_pos` and `prev_pos` step one character, over line ends.
 
+A character that takes no place of its own, a combining accent, is drawn over the
+one before it. The two are one group of the first one's class, so an accent never
+ends a word. `group_start` and `group_end` give the columns a caret and a selection
+must stop at. Which characters those are is [[sub-lib-vt]]'s table, the one that
+decides what gets a cell. Nora's word motions follow this; its `h` and `l` still
+step over an accent as a character of its own.
+
 A position outside the text is answered, not followed: it has no character and
 nothing after it.
 

@@ -13,3 +13,5 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+# The terminal's own table of characters that take no cell.
+vt = { path = "../vt" }

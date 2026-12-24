@@ -294,7 +294,7 @@ fn is_wide(cp: u32) -> bool {
             || (0x20000..=0x3FFFD).contains(&cp)) // CJK Ext B..G
 }
 
-fn char_width(c: char) -> usize {
+pub fn char_width(c: char) -> usize {
     let cp = c as u32;
     if cp == 0 {
         return 0;

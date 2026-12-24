@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/HALCYON.md section 13.4", "docs/HALCYON.md section 14.3", "docs/KAUA-TERM.md", "docs/UTOPIA-VISUAL.md section 1", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-11-03
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -79,6 +79,9 @@ cells. A painter's bytes need not spell what it leaves on the screen, since kaua
 cell the last frame already had, so a harness watching a full-screen program reads this
 rather than the bytes (`kaua-term-probe --stopped-nora`; a Nora host test renders the
 frames that tear).
+
+`char_width(c)` is the cells a character takes: 0 for a combining mark, 2 for a
+wide one. [[sub-textnav]] reads it to keep a mark with the letter it is drawn over.
 
 ## Mechanism
 
