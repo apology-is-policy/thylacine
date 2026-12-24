@@ -79,6 +79,11 @@
 //                   isatty of the same descriptor open on a file answers
 //                   ENOTTY. Red on the old kernel too: its fstat cannot say
 //                   the descriptor is dead.
+//   ioctl-flags   : FIOCLEX, FIONCLEX and FIONBIO (patch 0078; each answered
+//                   ENOTTY) change what F_GETFD and F_GETFL read, on their own
+//                   end of a pipe and on a file, whose O_APPEND stays. A socket
+//                   takes FIOCLEX and refuses FIONCLEX; a closed descriptor
+//                   answers EBADF, before a NULL argument is looked at.
 //
 // Every leg runs, and each opens the probe file itself, so a red run names
 // each failing leg and only those; the census line prints only when all pass.
@@ -97,6 +102,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -583,6 +589,48 @@ static int leg_isatty_ebadf(void) {
     return 0;
 }
 
+static int leg_ioctl_flags(void) {
+    int p[2], on = 1, off = 0;
+    char c;
+    if (pipe(p) != 0) return fail("ioctl-flags pipe");
+    if (ioctl(p[0], FIOCLEX) != 0) return fail("FIOCLEX on a pipe");
+    if (fcntl(p[0], F_GETFD) != FD_CLOEXEC || fcntl(p[1], F_GETFD) != 0)
+        return fail("FIOCLEX did not flag its own descriptor alone");
+    if (ioctl(p[0], FIONCLEX) != 0 || fcntl(p[0], F_GETFD) != 0) return fail("FIONCLEX on a pipe");
+    if (ioctl(p[0], FIONBIO, &on) != 0) return fail("FIONBIO on a pipe");
+    // Read back before the read, which would otherwise wait for ever.
+    if (fcntl(p[0], F_GETFL) != (O_RDONLY | O_NONBLOCK) || fcntl(p[1], F_GETFL) != O_WRONLY)
+        return fail("FIONBIO did not land on its own end");
+    errno = 0;
+    if (!refused(read(p[0], &c, 1), EAGAIN)) return fail("read after FIONBIO not EAGAIN");
+    if (ioctl(p[0], FIONBIO, &off) != 0 || fcntl(p[0], F_GETFL) != O_RDONLY) return fail("FIONBIO 0");
+    errno = 0;
+    if (!refused(ioctl(p[0], FIONBIO, NULL), EFAULT)) return fail("FIONBIO without an argument not EFAULT");
+    close(p[0]);
+    close(p[1]);
+    errno = 0;
+    if (!refused(ioctl(p[0], FIOCLEX), EBADF)) return fail("FIOCLEX on a closed fd not EBADF");
+    errno = 0;
+    if (!refused(ioctl(p[0], FIONBIO, NULL), EBADF)) return fail("FIONBIO on a closed fd not EBADF");
+
+    int fd = open(PROBE, O_RDWR | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return fail("ioctl-flags open");
+    if (ioctl(fd, FIOCLEX) != 0 || fcntl(fd, F_GETFD) != FD_CLOEXEC) return fail("FIOCLEX on a file");
+    if (ioctl(fd, FIONBIO, &on) != 0 || fcntl(fd, F_GETFL) != (O_RDWR | O_APPEND | O_NONBLOCK))
+        return fail("FIONBIO on a file opened for append");
+    close(fd);
+
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s < 0) return fail("ioctl-flags socket");
+    if (ioctl(s, FIOCLEX) != 0) return fail("FIOCLEX on a socket");
+    errno = 0;
+    if (!refused(ioctl(s, FIONCLEX), ENOSYS)) return fail("FIONCLEX on a socket not ENOSYS");
+    close(s);
+    errno = 0;
+    if (!refused(ioctl(s, FIOCLEX), EBADF)) return fail("FIOCLEX on a closed socket not EBADF");
+    return 0;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     static const struct { const char *name; int (*run)(void); } legs[] = {
@@ -596,7 +644,7 @@ int main(void) {
         { "getfl", leg_getfl },           { "setfl", leg_setfl },
         { "cloexec", leg_cloexec },       { "fdopendir", leg_fdopendir },
         { "umask", leg_umask },         { "fstat-ebadf", leg_fstat_ebadf },
-        { "isatty-ebadf", leg_isatty_ebadf },
+        { "isatty-ebadf", leg_isatty_ebadf }, { "ioctl-flags", leg_ioctl_flags },
     };
     int failed = 0;
     for (size_t i = 0; i < sizeof legs / sizeof legs[0]; i++) {

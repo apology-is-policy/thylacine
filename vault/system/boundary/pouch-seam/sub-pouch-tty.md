@@ -7,13 +7,14 @@ code:
   - usr/lib/pouch/patches/0021-pouch-pty.patch
   - usr/lib/pouch/patches/0029-pouch-cons-winsize.patch
   - usr/lib/pouch/patches/0061-pouch-fstat-ebadf.patch
+  - usr/lib/pouch/patches/0078-pouch-ioctl-descriptor.patch
 audit: hard
 guarded-by: []
 validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/PTY-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-10-20
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -34,6 +35,8 @@ different mechanisms.
 - `ptsname` → an fstat qid decode.
 - Console (`/dev/cons`): `TIOCGWINSZ` reads the ungated `/dev/winsize`
   leaf; `TIOCSWINSZ` is `EPERM`; termios is `ENOTTY`.
+- `FIOCLEX`, `FIONCLEX` and `FIONBIO` are the descriptor's own requests: any
+  open file takes them (0078).
 - Anything unrecognized on a live fd → `ENOTTY` (the Linux convention;
   pre-PTY-3 pouch answered `ENOSYS` for every ioctl). A dead fd → `EBADF`,
   whatever the request (0061), which `isatty` keeps, as Linux's does.
@@ -58,6 +61,20 @@ defers. A partial read would silently mis-parse flags and winsize into
 wrong-but-successful `TCGETS`/`TIOCGWINSZ` answers, so the audit made the
 dependency explicit with the condition under which it must become a loop
 ([[fnd-pty3-r1-f2]]).
+
+**Three requests are not a terminal's at all (0078).** Linux answers
+`FIOCLEX`, `FIONCLEX` and `FIONBIO` before it asks the file, so they work on a
+pipe, a file and a socket alike. The dispatcher sends them to `fcntl`:
+`F_SETFD` for the first two, `F_GETFL` then `F_SETFL` for the third. The
+errnos, the order of the checks (a dead fd before a NULL argument) and the rule
+that `O_APPEND` cannot be changed are `fcntl`'s ([[sub-pouch-fs]]), stated once.
+Until 0078 they answered `ENOTTY` on everything but an AF_INET socket's
+`FIONBIO`, and Rust's `std`, which flags a new pipe or socket by `FIOCLEX` on a
+system it does not know by name, could not read a child's output or connect. A
+live socket slot answers `FIOCLEX` with 0: the slot is the program's own memory,
+no spawn or exec hands it on, and `socket()` takes `SOCK_CLOEXEC` for the same
+reason. It refuses `FIONCLEX` with `fcntl`'s `ENOSYS`. An AF_INET slot keeps its
+own `FIONBIO` ([[sub-pouch-net]]); an AF_UNIX one blocks, and answers `ENOTTY`.
 
 **The termios subset is honest about what survives.** Exactly five ldisc
 flags round-trip (ICANON / ECHO / ISIG in `c_lflag`, ICRNL in `c_iflag`,
@@ -173,6 +190,8 @@ SIG_DFL `^Z` seam, shared with [[sub-pouch-signal]]).
   any handle that names no Spoor; Linux answers `ENOTTY` for every live
   fd. Pouch hands out no such handle as a descriptor (a socket's listener
   sits behind its tagged slot), so no Pouch program sees the difference.
+- `FIOCLEX` on an `O_PATH` descriptor sets the flag, as `F_SETFD` does; Linux's
+  `ioctl` answers `EBADF` for every request on one.
 - `78-pouch.md` (absorbed) names this patch pair by stale numbers: the
   console arm is `0029`, not `0026` (which is now the process-lifecycle
   patch).

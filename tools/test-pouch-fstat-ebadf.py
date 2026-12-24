@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Exercise Pouch's fstat, ioctl and isatty against a mocked kernel SYS_fstat: EBADF for a dead descriptor."""
+"""Exercise Pouch's fstat, ioctl and isatty against a mocked kernel SYS_fstat: EBADF for a dead descriptor,
+and ioctl's descriptor requests against a mocked fcntl."""
 if not __debug__:raise SystemExit(__file__+': run without -O or PYTHONOPTIMIZE: its verdicts are asserts')
 import argparse
 import hashlib
@@ -19,13 +20,22 @@ MUTANTS = {
     'null-before-fd': [('ioctl.c', '\t\tif (pts_resolve(fd, &n, &fk) != 0) return refuse_fd(fd);\n\t\tif (!tio) { errno = EFAULT; return -1; }\n\t\tif (pts_ctl_read',
                         '\t\tif (!tio) { errno = EINVAL; return -1; }\n\t\tif (pts_resolve(fd, &n, &fk) != 0) return refuse_fd(fd);\n\t\tif (pts_ctl_read')],
     'cons-null-eperm': [('ioctl.c', 'errno = ws ? EPERM : EFAULT;', 'errno = EPERM;')],
-    'pair-null-enotty': [('ioctl.c', '__pouch_pair_of(fd, &p) == 0) {\n\t\t\tif (!arg) { errno = EFAULT; return -1; }\n',
-                          'arg && __pouch_pair_of(fd, &p) == 0) {\n')],
+    'pair-null-enotty': [('ioctl.c', '__pouch_pair_of(fd, &p) == 0 && !p.accepted) {\n\t\t\tif (!arg) { errno = EFAULT; return -1; }\n',
+                          'arg && __pouch_pair_of(fd, &p) == 0 && !p.accepted) {\n')],
     'pair-any-file': [('_pouch_pair.c', '\tif (!S_ISSOCK(st.st_mode)) {\n', '\tif (0) {\n')],
-    'pair-inverted': [('ioctl.c', 'fd, *(int *)arg != 0);\n\t\t}\n', 'fd, *(int *)arg == 0);\n\t\t}\n')],
     'pair-unread-truth': [('ioctl.c', '\t\t\t*(int *)arg = (int)p.waiting;\n', '\t\t\t*(int *)arg = p.waiting != 0;\n')],
     'pair-tag-asks-kernel': [('ioctl.c', 'if (!(fd & POUCH_SOCK_TAG) && __pouch_pair_of(fd, &p) == 0 && !p.accepted', 'if (__pouch_pair_of(fd, &p) == 0 && !p.accepted')],
     'pair-accepted-too': [('ioctl.c', ' && !p.accepted)', ')')],
+    'cloexec-unknown': [('ioctl.c', '\tcase FIOCLEX:\n\tcase FIONCLEX:\n', '\tcase -1:\n')],
+    'cloexec-one-way': [('ioctl.c', 'req == FIOCLEX ? FD_CLOEXEC : 0', 'FD_CLOEXEC')],
+    'cloexec-socket-refused': [('ioctl.c', '\t\tif (req == FIOCLEX && pouch_sock_resolve(fd)) return 0;\n', '')],
+    'cloexec-socket-lies': [('ioctl.c', 'if (req == FIOCLEX && pouch_sock_resolve(fd))', 'if (pouch_sock_resolve(fd))')],
+    'cloexec-any-tag': [('ioctl.c', 'if (req == FIOCLEX && pouch_sock_resolve(fd))', 'if (req == FIOCLEX && (fd & POUCH_SOCK_TAG))')],
+    'nonblock-sockets-only': [('ioctl.c', '\t\tif (!(fd & POUCH_SOCK_TAG)) {\n', '\t\tif (0) {\n')],
+    'nonblock-null-first': [('ioctl.c', '\t\t\tint fl = fcntl(fd, F_GETFL);\n\t\t\tif (fl < 0) return -1;\n\t\t\tif (!arg) { errno = EFAULT; return -1; }\n',
+                             '\t\t\tif (!arg) { errno = EFAULT; return -1; }\n\t\t\tint fl = fcntl(fd, F_GETFL);\n\t\t\tif (fl < 0) return -1;\n')],
+    'nonblock-one-way': [('ioctl.c', ': fl & ~O_NONBLOCK);', ': fl);')],
+    'nonblock-drops-append': [('ioctl.c', '? fl | O_NONBLOCK :', '? O_NONBLOCK :')],
     'fstat-flat': [('fstat.c', '\tif (rc < 0)    return __syscall_ret(rc);\n', '\tif (rc < 0)    return __syscall_ret(-1);\n')],
 }
 p = argparse.ArgumentParser(description=__doc__)

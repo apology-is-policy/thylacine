@@ -447,10 +447,9 @@ diff --color -ruN --exclude=.cargo-checksum.json a-libc/src/unix/mod.rs libc-b/s
      } else {
          // Unknown target_os
      }
-diff --color -ruN --exclude=.cargo-checksum.json a-libc/src/unix/thylacine/mod.rs libc-b/src/unix/thylacine/mod.rs
---- a-libc/src/unix/thylacine/mod.rs	1970-01-01 01:00:00
-+++ libc-b/src/unix/thylacine/mod.rs	2026-09-21 13:58:49
-@@ -0,0 +1,791 @@
+--- /dev/null
++++ libc-b/src/unix/thylacine/mod.rs
+@@ -0,0 +1,874 @@
 +//! Definitions for Thylacine (pouch: musl-1.2.5-derived, retargeted to the
 +//! Thylacine syscall ABI).
 +//!
@@ -582,6 +581,24 @@ diff --color -ruN --exclude=.cargo-checksum.json a-libc/src/unix/thylacine/mod.r
 +
 +    pub struct sigset_t {
 +        __val: [c_ulong; 16],
++    }
++
++    // pouch <spawn.h>
++    pub struct posix_spawnattr_t {
++        __flags: c_int,
++        __pgrp: crate::pid_t,
++        __def: crate::sigset_t,
++        __mask: crate::sigset_t,
++        __prio: c_int,
++        __pol: c_int,
++        __fn: Padding<*mut c_void>,
++        __pad: Padding<[c_char; 56]>,
++    }
++
++    pub struct posix_spawn_file_actions_t {
++        __pad0: Padding<[c_int; 2]>,
++        __actions: *mut c_void,
++        __pad: Padding<[c_int; 16]>,
 +    }
 +
 +    pub struct sem_t {
@@ -1241,4 +1258,69 @@ diff --color -ruN --exclude=.cargo-checksum.json a-libc/src/unix/thylacine/mod.r
 +    pub const safe fn WCOREDUMP(status: c_int) -> bool {
 +        (status & 0x80) != 0
 +    }
++}
++
++// --- pouch <spawn.h>. libc keeps the attributes and posix_spawn ignores them: a child has
++// its parent's session and process group and default signal dispositions.
++pub const POSIX_SPAWN_RESETIDS: c_short = 1;
++pub const POSIX_SPAWN_SETPGROUP: c_short = 2;
++pub const POSIX_SPAWN_SETSIGDEF: c_short = 4;
++pub const POSIX_SPAWN_SETSIGMASK: c_short = 8;
++
++extern "C" {
++    pub fn posix_spawn(
++        pid: *mut crate::pid_t,
++        path: *const c_char,
++        file_actions: *const posix_spawn_file_actions_t,
++        attrp: *const posix_spawnattr_t,
++        argv: *const *mut c_char,
++        envp: *const *mut c_char,
++    ) -> c_int;
++    pub fn posix_spawnp(
++        pid: *mut crate::pid_t,
++        file: *const c_char,
++        file_actions: *const posix_spawn_file_actions_t,
++        attrp: *const posix_spawnattr_t,
++        argv: *const *mut c_char,
++        envp: *const *mut c_char,
++    ) -> c_int;
++    pub fn posix_spawnattr_init(attr: *mut posix_spawnattr_t) -> c_int;
++    pub fn posix_spawnattr_destroy(attr: *mut posix_spawnattr_t) -> c_int;
++    pub fn posix_spawnattr_getflags(attr: *const posix_spawnattr_t, flags: *mut c_short) -> c_int;
++    pub fn posix_spawnattr_setflags(attr: *mut posix_spawnattr_t, flags: c_short) -> c_int;
++    pub fn posix_spawnattr_getpgroup(
++        attr: *const posix_spawnattr_t,
++        pgroup: *mut crate::pid_t,
++    ) -> c_int;
++    pub fn posix_spawnattr_setpgroup(attr: *mut posix_spawnattr_t, pgroup: crate::pid_t) -> c_int;
++    pub fn posix_spawnattr_setsigdefault(
++        attr: *mut posix_spawnattr_t,
++        default: *const crate::sigset_t,
++    ) -> c_int;
++    pub fn posix_spawnattr_setsigmask(
++        attr: *mut posix_spawnattr_t,
++        mask: *const crate::sigset_t,
++    ) -> c_int;
++    pub fn posix_spawn_file_actions_init(actions: *mut posix_spawn_file_actions_t) -> c_int;
++    pub fn posix_spawn_file_actions_destroy(actions: *mut posix_spawn_file_actions_t) -> c_int;
++    pub fn posix_spawn_file_actions_addopen(
++        actions: *mut posix_spawn_file_actions_t,
++        fd: c_int,
++        path: *const c_char,
++        oflag: c_int,
++        mode: crate::mode_t,
++    ) -> c_int;
++    pub fn posix_spawn_file_actions_addclose(
++        actions: *mut posix_spawn_file_actions_t,
++        fd: c_int,
++    ) -> c_int;
++    pub fn posix_spawn_file_actions_adddup2(
++        actions: *mut posix_spawn_file_actions_t,
++        fd: c_int,
++        newfd: c_int,
++    ) -> c_int;
++    pub fn posix_spawn_file_actions_addchdir_np(
++        actions: *mut posix_spawn_file_actions_t,
++        path: *const c_char,
++    ) -> c_int;
 +}

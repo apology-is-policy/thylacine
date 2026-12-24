@@ -88,7 +88,7 @@ DEFEATED the wait — `poll(POLLIN)` returned immediately, and every
 therefore a distinct resolver from `pouch_sock_kernel_fd`: I/O target vs
 poll target, and confusing them is silently wrong rather than loud.
 
-**Nonblocking reads are netd's job, not a readiness poll.** `FIONBIO`
+**Nonblocking reads are netd's job, not a readiness poll.** On an AF_INET slot `FIONBIO`
 writes a `nonblock` ctl verb so an empty-but-open `data` read answers
 `E_AGAIN`; the read shims stay pristine. The rejected design — gating
 each read on a 0-timeout poll — churned the shared session's tag pool to

@@ -22,8 +22,15 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-11-02
+updated: 2026-12-22
 ---
+## 0078: ioctl's descriptor requests (2026-12-22)
+
+The series gains 0078: `FIOCLEX`, `FIONCLEX` and `FIONBIO` on any open file
+([[sub-pouch-tty]]). `tools/test-pouch-fstat-ebadf.py` runs them over a mocked
+`fcntl` that keeps each descriptor's flags. The census line `POUCH_CENSUS_FD`
+gains `ioctl-flags` ([[sub-pouch-fs]]).
+
 ## 0065: fcntl locks and flock (2026-11-02, B-3h4)
 
 The new `_pouch_lock.h` holds `SYS_thyla_file_lock` 137, the `POUCH_FILE_LOCK_*` op

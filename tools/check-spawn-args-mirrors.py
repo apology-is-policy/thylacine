@@ -77,7 +77,8 @@ TAIL_NON_ADDRESS_U64 = {"sys_spawn_ext_account": {"incarnation"}}
 GO_TAIL = re.compile(r"^\s*type\s+(spawnExt\w*)\s+struct\b", re.M)
 EXT_TAILS = [
     ("sys_spawn_ext_cwd", [("libt", "t_sys_spawn_ext_cwd", "c"),
-                           ("libthyla-rs", "TSpawnExtCwd", "rust")]),
+                           ("libthyla-rs", "TSpawnExtCwd", "rust"),
+                           ("pouch-cwd", "pouch_spawn_ext_cwd", "patch")]),
     ("sys_spawn_ext_threads", [("libt", "t_sys_spawn_ext_threads", "c"),
                                ("libthyla-rs", "TSpawnExtThreads", "rust")]),
     ("sys_spawn_ext_env", [("libt", "t_sys_spawn_ext_env", "c"),
@@ -88,16 +89,18 @@ EXT_TAILS = [
     ("sys_spawn_ext_root", [("libt", "t_sys_spawn_ext_root", "c"),
                             ("libthyla-rs", "TSpawnExtRoot", "rust")]),
 ]
-# Tail mirrors that live outside the MIRRORS files: pouch's env tail comes in its
-# own patch, after the one that mirrors the record.
-TAIL_SOURCES = {"pouch-env": "usr/lib/pouch/patches/0064-pouch-spawn-env.patch"}
+# Tail mirrors that live outside the MIRRORS files: each of pouch's tails comes in
+# a patch of its own, after the one that mirrors the record.
+TAIL_SOURCES = {"pouch-env": "usr/lib/pouch/patches/0064-pouch-spawn-env.patch",
+                "pouch-cwd": "usr/lib/pouch/patches/0076-pouch-spawn-cwd.patch"}
 # The files above are read as patches, not as the series' result, so a later
 # patch that edits a pouch mirror would go unseen; every other patch in the
 # series must leave them alone.
 POUCH_SERIES = "usr/lib/pouch/patches"
-POUCH_MIRROR_PATCHES = {"0026-pouch-process.patch", "0064-pouch-spawn-env.patch"}
+POUCH_MIRROR_PATCHES = {"0026-pouch-process.patch", "0064-pouch-spawn-env.patch",
+                        "0076-pouch-spawn-cwd.patch"}
 POUCH_MIRROR_NAME = re.compile(
-    r"^[+-](?![+-]{2}).*(\bstruct\s+pouch_spawn_(?:args|ext_env|env_rec)\b|\bPOUCH_SPAWN_EXT_\w+)", re.M)
+    r"^[+-](?![+-]{2}).*(\bstruct\s+pouch_spawn_(?:args|ext_env|ext_cwd|env_rec|cwd_env_rec)\b|\bPOUCH_SPAWN_EXT_\w+)", re.M)
 # posix_spawn returns a refused tail's -T_E value as this libc's errno, which
 # holds only while the kernel's values are the Linux ones (docs/ERRORS.md).
 KERNEL_ERRNO = "kernel/include/thylacine/errno.h"
@@ -403,6 +406,7 @@ def ext_flags(text, label):
 # that name at the kernel's bit; it keeps no mask.
 EXT_FLAG_SUBSETS = {
     "pouch-env": r"^\+#define\s+POUCH_SPAWN_EXT_(\w+)\s+\(1u\s*<<\s*(\d+)\)",
+    "pouch-cwd": r"^\+#define\s+POUCH_SPAWN_EXT_(\w+)\s+\(1u\s*<<\s*(\d+)\)",
 }
 
 
@@ -612,6 +616,11 @@ def self_test(texts, go_text):
                             r"\g<1>3", texts["pouch-env"], count=1, flags=re.M)
     if t["pouch-env"] == texts["pouch-env"] or not reported(t, go_text, "ext flag member ENV"):
         missed.append("a pouch ext flag member at the wrong bit")
+    t = dict(texts)
+    t["pouch-cwd"] = re.sub(r"^(\+#define\s+POUCH_SPAWN_EXT_CWD\s+\(1u\s*<<\s*)\d+",
+                            r"\g<1>1", texts["pouch-cwd"], count=1, flags=re.M)
+    if t["pouch-cwd"] == texts["pouch-cwd"] or not reported(t, go_text, "ext flag member CWD"):
+        missed.append("pouch's cwd flag at the wrong bit")
     t = dict(texts)
     t["pouch-series"] = texts["pouch-series"] + "\n-#define POUCH_SPAWN_EXT_ENV (1u << 2)\n+#define POUCH_SPAWN_EXT_ENV (1u << 3)\n"
     if not reported(t, go_text, "edits a spawn mirror"):

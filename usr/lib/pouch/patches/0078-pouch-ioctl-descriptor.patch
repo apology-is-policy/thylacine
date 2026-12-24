@@ -1,0 +1,67 @@
+pouch boundary-line patch 0078 - ioctl serves the descriptor's own requests.
+
+FIOCLEX, FIONCLEX and FIONBIO work on every open file on Linux. Pouch's ioctl
+knew terminals and AF_INET sockets only and answered ENOTTY. Rust's std flags a
+pipe and a socket close-on-exec by FIOCLEX on a system it does not list by name,
+so Command::output() and TcpStream::connect both failed with it.
+
+  src/misc/ioctl.c  the three go to fcntl's F_SETFD and F_SETFL: the errnos, the
+      order of the checks and the append rule are fcntl's. A live socket slot
+      answers FIOCLEX with 0, as socket() takes SOCK_CLOEXEC, and refuses
+      FIONCLEX; an AF_INET one keeps its own FIONBIO.
+      0073's case for a socketpair end goes: fcntl makes the same call for it.
+
+Witnesses: pouch-hello-fd's ioctl-flags leg; tools/test-pouch-fstat-ebadf.py;
+r1hello's Command and TCP legs.
+
+--- a/src/misc/ioctl.c
++++ b/src/misc/ioctl.c
+@@ -34,6 +34,11 @@
+  *     to fit the fd, so a call that succeeds costs nothing more: a
+  *     tagged pouch socket fd is dead when it has no live slot, any
+  *     other when SYS_fstat answers -EBADF. isatty() keeps EBADF.
++ *   - FIOCLEX, FIONCLEX and FIONBIO are the descriptor's, not a
++ *     terminal's: any open file takes them (Linux answers them before it
++ *     asks the file), so they are fcntl's F_SETFD and F_SETFL here. A
++ *     socket slot has no kernel descriptor to flag; its case says how
++ *     each request answers.
+  *   - unknown request on a live fd: ENOTTY (the Linux convention — Linux
+  *     answers ENOTTY for unsupported ioctls even on real ttys; the
+  *     pre-PTY-3 pouch answered ENOSYS for ALL ioctls).
+@@ -302,21 +307,29 @@
+ 	int fk;
+ 
+ 	switch (req) {
++	case FIOCLEX:
++	case FIONCLEX:
++		/* A socket slot is this program's own: no spawn or exec hands it on,
++		 * so FIOCLEX holds already (socket() takes SOCK_CLOEXEC on the same
++		 * ground) and FIONCLEX cannot, which fcntl refuses. */
++		if (req == FIOCLEX && pouch_sock_resolve(fd)) return 0;
++		return fcntl(fd, F_SETFD, req == FIOCLEX ? FD_CLOEXEC : 0);
+ 	case FIONBIO: {
++		if (!(fd & POUCH_SOCK_TAG)) {
++			int fl = fcntl(fd, F_GETFL);
++			if (fl < 0) return -1;
++			if (!arg) { errno = EFAULT; return -1; }
++			return fcntl(fd, F_SETFL, *(int *)arg ? fl | O_NONBLOCK : fl & ~O_NONBLOCK);
++		}
+ 		/* #52: socket nonblocking mode. The BSD-socket idiom (TyrQuake
+ 		 * UDP_OpenSocket and kin) sets nonblocking via FIONBIO, not
+ 		 * F_SETFL/O_NONBLOCK (the fcntl route stays a documented seam).
+ 		 * Set the local record (gates FIONREAD) AND drive the netd
+ 		 * `nonblock` ctl verb so an empty data read answers E_AGAIN
+ 		 * instead of parking -- the read path never touches the readiness
+-		 * bridge (no session tag churn). Only a FAM_INET slot with a live
+-		 * ctl fd; any other fd -> ENOTTY (no kernel ioctl surface). */
++		 * bridge (no session tag churn). Only a FAM_INET slot; a /srv
++		 * socket blocks, and answers ENOTTY. */
+ 		struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
+-		struct pouch_pair p;
+-		if (!(fd & POUCH_SOCK_TAG) && __pouch_pair_of(fd, &p) == 0) {
+-			if (!arg) { errno = EFAULT; return -1; }
+-			return syscall(SYS_thyla_set_nonblock, fd, *(int *)arg != 0);
+-		}
+ 		if (!slot || slot->family != POUCH_SOCK_FAM_INET)
+ 			return refuse_fd(fd);
+ 		if (!arg) { errno = EFAULT; return -1; }

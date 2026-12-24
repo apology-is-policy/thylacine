@@ -9,6 +9,9 @@
 #include <stdint.h>
 #include <sys/types.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
 
 typedef struct { int __flags; } posix_spawnattr_t;
 typedef struct { void *__actions; } posix_spawn_file_actions_t;
@@ -23,6 +26,10 @@ static int deny_probe, query_error;
 #endif
 static int descriptor_flags[256], want_count=3;
 static int handles[256], spawned[16], nspawned, calls, opens, fails;
+/* What the kernel was handed: the program's name, the child's directory ("" for
+ * no tail), its environment; and the last path opened in the parent. */
+static char got_name[64], got_cwd[64], got_env[64], got_open[64], found[64];
+static const char *search_path;
 static int alloc_handle(int object) {
     for (int i = 0; i < 256; ++i) if (!handles[i]) {
         handles[i] = object; return i;
@@ -34,9 +41,25 @@ static int mock_close(int fd) {
     handles[fd] = 0; return 0;
 }
 static int mock_open(const char *path, int flags, ...) {
-    (void)flags; ++opens;
+    (void)flags; ++opens; snprintf(got_open, sizeof got_open, "%s", path);
     if (!strcmp(path, "fail")) { errno = EACCES; return -1; }
     return alloc_handle(900);
+}
+/* The walk of "dir/.": one name each for the three ways it fails. */
+static int mock_stat(const char *path, struct stat *st) {
+    (void)st;
+    if (strlen(path) < 2 || strcmp(path + strlen(path) - 2, "/.")) { errno = EIO; return -1; }
+    errno = strstr(path, "missing") ? ENOENT : strstr(path, "file") ? ENOTDIR :
+        strstr(path, "locked") ? EACCES : 0;
+    return errno ? -1 : 0;
+}
+static int mock_access(const char *path, int mode) {
+    assert(mode == X_OK);
+    if (!strcmp(path, found)) return 0;
+    errno = ENOENT; return -1;
+}
+static const char *mock_getenv(const char *name) {
+    assert(!strcmp(name, "PATH")); return search_path;
 }
 static long __attribute__((unused)) mock_syscall2(long number, long fd, long rights) {
     assert(number == SYS_thyla_dup);
@@ -54,6 +77,17 @@ static long mock_syscall1(long number, long arg) {
     struct pouch_spawn_args *sa = (void *)(uintptr_t)arg;
     unsigned int *fds = (void *)(uintptr_t)sa->fd_list_va;
     ++calls; nspawned = sa->fd_count;
+    snprintf(got_name, sizeof got_name, "%.*s", (int)sa->name_len, (const char *)(uintptr_t)sa->name_va);
+    /* The tails as the kernel reads them: after the 104 bytes, in bit order. */
+    const char *tail = (const char *)sa + 104;
+    if (sa->ext_flags & 1u) {
+        struct pouch_spawn_ext_cwd c; memcpy(&c, tail, sizeof c); tail += sizeof c;
+        assert(!c.cwd_flags && c.cwd_len);
+        snprintf(got_cwd, sizeof got_cwd, "%.*s", (int)c.cwd_len, (const char *)(uintptr_t)c.cwd_va);
+    }
+    assert((sa->ext_flags & ~1u) == 4u);
+    struct pouch_spawn_ext_env e; memcpy(&e, tail, sizeof e);
+    if (e.env_len && e.env_len < sizeof got_env) memcpy(got_env, (const char *)(uintptr_t)e.env_va, e.env_len);
     assert(nspawned <= 16);
     for (int i = 0; i < nspawned; ++i) {
         if (fds[i] >= 256 || !handles[fds[i]]) return -1;
@@ -64,10 +98,19 @@ static long mock_syscall1(long number, long arg) {
 #define posix_spawn pouch_spawn_under_test
 #define open mock_open
 #define close mock_close
+#define stat(path, st) mock_stat(path, st)
+#define access mock_access
+#define getenv mock_getenv
 #define __syscall1 mock_syscall1
 #define __syscall2 mock_syscall2
 #include "spawn-under-test.c"
+#define posix_spawnp pouch_spawnp_under_test
+#include "spawnp-under-test.c"
+#undef posix_spawnp
 #undef posix_spawn
+#undef stat
+#undef access
+#undef getenv
 #undef open
 #undef close
 
@@ -91,6 +134,8 @@ static void reset(void) {
     for (int i = 0; i < 3; ++i) handles[i] = 100 + i;
     handles[8] = 108; handles[100] = 200;
     calls = opens = nspawned = 0; deny_probe = -1; query_error = 0;
+    got_name[0] = got_cwd[0] = got_open[0] = found[0] = 0; search_path = NULL;
+    memset(got_env, 0, sizeof got_env);
 }
 static void check(const char *name, int want, int stdout_object, int want_opens) {
     int before[256], before_flags[256]; memcpy(before, handles, sizeof before);
@@ -103,6 +148,23 @@ static void check(const char *name, int want, int stdout_object, int want_opens)
     if (!want) ok &= calls == 1 && pid == 42 && nspawned == want_count && spawned[1] == stdout_object;
     else ok &= calls == (want == ENOENT ? 1 : 0) && pid == -123;
     printf("%s %s: result=%d spawn=%d opens=%d stdout=%d\n", ok ? "PASS" : "FAIL", name, r, calls, opens, spawned[1]);
+    fails += !ok;
+}
+static void path_action(int cmd, int dst, const char *path) {
+    add(cmd, dst, 0); assert(strlen(path) < 16); strcpy(head->path, path);
+}
+/* `cwd` and `opened`: what the kernel and the parent's open must have been given. */
+static void check_dir(const char *name, int search, const char *prog, int want,
+                      const char *cwd, const char *sent, const char *opened) {
+    posix_spawn_file_actions_t fa = { .__actions = head };
+    pid_t pid = -123;
+    char *argv[] = { "child", NULL }, *envp[] = { "K=v", NULL };
+    int r = (search ? pouch_spawnp_under_test : pouch_spawn_under_test)(&pid, prog, &fa, NULL, argv, envp);
+    int ok = r == want && !strcmp(got_open, opened) && opens == !!opened[0];
+    if (!want) ok &= calls == 1 && pid == 42 && !strcmp(got_cwd, cwd) && !strcmp(got_name, sent) && !strcmp(got_env, "K=v");
+    else ok &= !calls && pid == -123;
+    printf("%s %s: result=%d spawn=%d cwd='%s' name='%s' open='%s' env='%s'\n", ok ? "PASS" : "FAIL",
+           name, r, calls, got_cwd, got_name, got_open, got_env);
     fails += !ok;
 }
 int main(void) {
@@ -177,5 +239,42 @@ int main(void) {
     check("flagged-source-available-before-final-close",0,102,0);
     reset(); add(FDOP_OPEN,1,0); add(FDOP_OPEN,2,0); head->oflag=O_CLOEXEC;
     check("unsupported-open-flags-before-temporaries",ENOSYS,0,0);
+    reset(); check_dir("no-directory", 0, "prog", 0, "", "prog", "");
+    reset(); path_action(FDOP_CHDIR, -1, "/a");
+    check_dir("absolute", 0, "/child", 0, "/a", "/child", "");
+    reset(); path_action(FDOP_CHDIR, -1, "a");
+    check_dir("relative-program-goes-as-it-is", 0, "prog", 0, "a", "prog", "");
+    reset(); path_action(FDOP_CHDIR, -1, "a"); path_action(FDOP_CHDIR, -1, "../b");
+    check_dir("relative-after-relative", 0, "/child", 0, "a/../b", "/child", "");
+    reset(); path_action(FDOP_CHDIR, -1, "/"); path_action(FDOP_CHDIR, -1, "b");
+    check_dir("one-separator", 0, "/child", 0, "/b", "/child", "");
+    reset(); path_action(FDOP_CHDIR, -1, "a"); path_action(FDOP_CHDIR, -1, "/b");
+    check_dir("absolute-replaces", 0, "/child", 0, "/b", "/child", "");
+    reset(); path_action(FDOP_CHDIR, -1, "/a"); path_action(FDOP_OPEN, 1, "f");
+    check_dir("open-in-the-directory", 0, "/child", 0, "/a", "/child", "/a/f");
+    reset(); path_action(FDOP_OPEN, 1, "f"); path_action(FDOP_CHDIR, -1, "/a");
+    check_dir("open-before-the-directory", 0, "/child", 0, "/a", "/child", "f");
+    reset(); path_action(FDOP_CHDIR, -1, "/a"); path_action(FDOP_OPEN, 1, "/f");
+    check_dir("absolute-open", 0, "/child", 0, "/a", "/child", "/f");
+    reset(); path_action(FDOP_CHDIR, -1, "missing"); path_action(FDOP_OPEN, 1, "/f"); path_action(FDOP_CHDIR, -1, "/a");
+    check_dir("missing-directory-stops-the-later-ones", 0, "/child", ENOENT, "", "", "");
+    reset(); path_action(FDOP_CHDIR, -1, "/file"); path_action(FDOP_CHDIR, -1, "/a");
+    check_dir("not-a-directory", 0, "/child", ENOTDIR, "", "", "");
+    reset(); path_action(FDOP_CHDIR, -1, "/locked"); path_action(FDOP_CHDIR, -1, "/a");
+    check_dir("not-searchable", 0, "/child", EACCES, "", "", "");
+    reset(); path_action(FDOP_CHDIR, -1, "");
+    check_dir("empty-name", 0, "/child", ENOENT, "", "", "");
+    reset(); path_action(FDOP_FCHDIR, 8, "");
+    check_dir("by-descriptor", 0, "/child", ENOSYS, "", "", "");
+    reset(); path_action(FDOP_CHDIR, -1, "/a"); search_path = "/bin:"; strcpy(found, "/a/prog");
+    check_dir("search-in-the-directory", 1, "prog", 0, "/a", "prog", "");
+    reset(); path_action(FDOP_CHDIR, -1, "/a"); search_path = "sub"; strcpy(found, "/a/sub/prog");
+    check_dir("search-below-the-directory", 1, "prog", 0, "/a", "sub/prog", "");
+    reset(); path_action(FDOP_CHDIR, -1, "/a"); search_path = ":"; strcpy(found, "prog");
+    check_dir("not-in-the-parents-own", 1, "prog", ENOENT, "", "", "");
+    reset(); path_action(FDOP_CHDIR, -1, "/file"); search_path = "/bin"; strcpy(found, "/bin/prog");
+    check_dir("search-needs-the-directory", 1, "prog", ENOTDIR, "", "", "");
+    reset(); path_action(FDOP_FCHDIR, 8, ""); search_path = ":"; strcpy(found, "none");
+    check_dir("search-by-descriptor", 1, "prog", ENOSYS, "", "", "");
     reset(); printf("failures=%d\n", fails); return !!fails;
 }
