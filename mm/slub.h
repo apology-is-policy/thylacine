@@ -99,6 +99,8 @@ void kmem_cache_test_refuse(const char *name, u32 skip);
 bool kmem_cache_test_refused(void);
 #endif
 void  kmem_cache_free(struct kmem_cache *c, void *obj);
+// The cache a live object came from.
+struct kmem_cache *kmem_cache_of(const void *obj);
 
 // Generic kmalloc / kfree. kmalloc finds the smallest power-of-two
 // cache that fits; sizes > SLUB_MAX_OBJECT_SIZE allocate via

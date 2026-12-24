@@ -63,6 +63,7 @@
 #include <thylacine/types.h>
 
 struct Proc;
+struct vma_gone;
 
 // VMO_MAGIC — sentinel set at burrow_create_anon; checked at burrow_ref /
 // burrow_unref / burrow_acquire_mapping / burrow_release_mapping. Sits at offset
@@ -920,12 +921,12 @@ int burrow_map_in(struct AddrSpace *as, bool exempt, struct Burrow *v,
 // Returns 0 or -T_E_* (vma.h: INVAL for the shape, ACCES for a CODE alias or a
 // cut shared-in mapping, NOMEM for headroom or slab). `payer` is the Proc whose
 // eager charges under the window may be refunded (burrow_map_fixed passes the
-// owner). `*out_free` (mandatory) receives the chain of Burrows whose last
-// mapping went; the caller frees it with burrow_free_deferred AFTER dropping
-// as->lock, because a 9P FILE Burrow's free may sleep (spoor_clunk). Written on
-// every return path. Caller holds as->lock, exactly as for burrow_map.
+// owner). What the replaced mappings leave is added to `*gone` (mandatory); the
+// caller finishes it (vma_gone_finish) AFTER dropping as->lock, because a 9P FILE
+// Burrow's free may sleep (spoor_clunk). Caller holds as->lock, exactly as for
+// burrow_map.
 int burrow_map_fixed(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length,
-                     u32 prot, u64 burrow_offset, struct Burrow **out_free);
+                     u32 prot, u64 burrow_offset, struct vma_gone *gone);
 
 // B-1a: burrow_protect -- the permission ceiling's one mutation (ARCH 6.5;
 // SYS_BURROW_PROTECT). Move [vaddr, vaddr+length) to `prot` in {none, R, RW}
@@ -988,6 +989,10 @@ s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
 // holds its lock keeps working on THAT space after an exec swaps the Proc's
 // pointer. Caller holds as->lock.
 int burrow_unmap_in(struct AddrSpace *as, u64 vaddr, size_t length);
+// The same, leaving the Burrow's free and the mapping's claim in *gone, for the caller to
+// finish after the unlock (vma.h): the only one for a mapping that has a claim.
+int burrow_unmap_gone_in(struct AddrSpace *as, u64 vaddr, size_t length,
+                         struct vma_gone *gone);
 
 // =============================================================================
 // Overcommit / I-32: lazy-anon decommit + resident-page accounting (ARCH §6.5).
@@ -1156,7 +1161,7 @@ bool burrow_futex_key(const struct Vma *vma, u64 va, u64 *id, u64 *offset);
 // #130-R2 F3/F4: the two counts are SNAPSHOTS. They do not take v->lock (a
 // caller may hold it), so an ACQUIRE load is all they promise: the value was
 // true at some instant. "Did this drop free the pages?" is answered by
-// burrow_unref_freed / burrow_release_mapping_freed / burrow_unmap_reporting,
+// burrow_unref_freed / burrow_release_mapping_freed,
 // which decide it under the lock and REPORT it -- never by reading these first.
 // Branching a lifecycle decision on a snapshot is legitimate ONLY with an
 // external lock that makes it stable AND a ref-discipline argument for why no

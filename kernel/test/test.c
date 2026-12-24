@@ -2108,7 +2108,7 @@ struct test_case g_tests[] = {
     { "retain.past_a_limit_is_counted_and_granted", test_retain_past_a_limit_is_counted_and_granted, false, NULL },
     { "retain.an_unpaired_drop_is_counted", test_retain_an_unpaired_drop_is_counted, false, NULL },
     { "retain.prepare_sets_aside_all_or_nothing", test_retain_prepare_sets_aside_all_or_nothing, false, NULL },
-    { "retain.a_grown_object_is_charged_at_its_size", test_retain_a_grown_object_is_charged_at_its_size, false, NULL },
+    { "retain.a_claim_walks_the_list_once", test_retain_a_claim_walks_the_list_once, false, NULL },
     { "retain.a_name_can_be_taken_back", test_retain_a_name_can_be_taken_back, false, NULL },
     { "retain.a_claim_from_anothers"  , test_retain_a_claim_from_anothers,   false, NULL },
     { "retain.a_hold_is_one_claim_for_many", test_retain_a_hold_is_one_claim_for_many, false, NULL },

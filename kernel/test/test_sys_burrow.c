@@ -56,11 +56,11 @@ static void drop_proc(struct Proc *p) {
 // and free it AFTER the unlock (a sleeping FILE free must not run under as->lock).
 static int map_fixed_locked(struct Proc *p, struct Burrow *b, u64 va,
                             size_t len, u32 prot, u64 off) {
-    struct Burrow *tf = NULL;
+    struct vma_gone tf = { 0 };
     spin_lock(&p->as->lock);
     int rc = burrow_map_fixed(p, b, va, len, prot, off, &tf);
     spin_unlock(&p->as->lock);
-    if (tf) burrow_free_deferred(tf);
+    vma_gone_finish(&tf);
     return rc;
 }
 

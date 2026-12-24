@@ -749,7 +749,7 @@ void test_retain_charges_every_level_of_a_full_chain(void);
 void test_retain_past_a_limit_is_counted_and_granted(void);
 void test_retain_an_unpaired_drop_is_counted(void);
 void test_retain_prepare_sets_aside_all_or_nothing(void);
-void test_retain_a_grown_object_is_charged_at_its_size(void);
+void test_retain_a_claim_walks_the_list_once(void);
 void test_retain_a_name_can_be_taken_back(void);
 void test_retain_a_claim_from_anothers(void);
 void test_retain_a_hold_is_one_claim_for_many(void);

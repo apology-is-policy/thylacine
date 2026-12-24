@@ -1521,11 +1521,10 @@ int burrow_map_in(struct AddrSpace *as, bool exempt, struct Burrow *v,
 // with no wasted teardown.
 static int burrow_map_fixed_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                                struct Burrow *v, u64 vaddr, size_t length, u32 prot,
-                               u64 burrow_offset, struct Burrow **out_free) {
-    // F7 (re-audit round 3): out_free MANDATORY -- a NULL would leak the replaced
+                               u64 burrow_offset, struct vma_gone *gone) {
+    // F7 (re-audit round 3): `gone` MANDATORY -- a NULL would leak the replaced
     // Burrows (vma_free_deferred does not free). Fail loud at entry, F6 parity.
-    if (!out_free) extinction("burrow_map_fixed_in without out_free (would leak the replaced Burrow)");
-    *out_free = NULL;
+    if (!gone) extinction("burrow_map_fixed_in without gone (would leak the replaced Burrow)");
     if (!as || !v)                      return -(int)T_E_INVAL;
     if (length == 0)                    return -(int)T_E_INVAL;
     if (vaddr  & (PAGE_SIZE - 1))       return -(int)T_E_INVAL;
@@ -1534,18 +1533,15 @@ static int burrow_map_fixed_in(struct AddrSpace *as, bool exempt, struct Proc *p
     if (vaddr + length > USER_VA_TOP)   return -(int)T_E_INVAL;
 
     return vma_replace_range_in(as, exempt, payer, vaddr, (u64)length,
-                                v, prot, burrow_offset, out_free);
+                                v, prot, burrow_offset, gone);
 }
 
 int burrow_map_fixed(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length,
-                     u32 prot, u64 burrow_offset, struct Burrow **out_free) {
-    // F7 (re-audit round 3): out_free MANDATORY (F6 parity; a NULL leaks the
-    // replaced Burrow). Fail loud at the first entry rather than deep in the surgery.
-    if (!out_free) extinction("burrow_map_fixed without out_free (would leak the replaced Burrow)");
-    *out_free = NULL;
+                     u32 prot, u64 burrow_offset, struct vma_gone *gone) {
+    if (!gone) extinction("burrow_map_fixed without gone (would leak the replaced Burrow)");
     if (!p)                             return -(int)T_E_INVAL;
     return burrow_map_fixed_in(p->as, proc_resource_exempt(p), p, v, vaddr, length,
-                               prot, burrow_offset, out_free);
+                               prot, burrow_offset, gone);
 }
 
 // B-1a: the permission ceiling's mutation. See burrow.h for the contract and
@@ -1589,35 +1585,12 @@ int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal
     return burrow_protect_in(p->as, proc_resource_exempt(p), vaddr, length, prot, seal);
 }
 
-static int burrow_unmap_reporting_in(struct AddrSpace *as, u64 vaddr, size_t length,
-                                     bool *out_freed, struct Burrow **out_free);
-
-// burrow_unmap, additionally reporting whether removing this mapping was the
-// drop that freed the Burrow's pages (see burrow_unref_freed above). *out_freed
-// is written on every path, including the -1 ones (false).
-// D-3c F1: `out_free`, when non-NULL, DEFERS the Burrow free: the function
-// removes the VMA + drops the mapping ref under the caller's as->lock but
-// returns the dead Burrow (or NULL) via *out_free instead of freeing it inline;
-// the caller frees it with burrow_free_deferred after the unlock (the FILE arm's
-// spoor_clunk may sleep). NULL keeps the inline free (non-sleeping ANON/CODE/DMA
-// callers via burrow_unmap). *out_free is written whenever it is non-NULL,
-// including the -1 paths (NULL).
-static int burrow_unmap_reporting(struct Proc *p, u64 vaddr, size_t length,
-                                  bool *out_freed, struct Burrow **out_free) {
-    if (!p) {
-        if (out_freed) *out_freed = false;
-        if (out_free)  *out_free  = NULL;
-        return -1;
-    }
-    return burrow_unmap_reporting_in(p->as, vaddr, length, out_freed, out_free);
-}
-
-// burrow_unmap_reporting against a named address space (burrow_unmap_in's
-// contract in burrow.h). Caller holds as->lock.
-static int burrow_unmap_reporting_in(struct AddrSpace *as, u64 vaddr, size_t length,
-                                     bool *out_freed, struct Burrow **out_free) {
-    if (out_freed) *out_freed = false;
-    if (out_free)  *out_free  = NULL;
+// burrow_unmap against a named address space, with what the removal leaves added to
+// `*gone` for the caller to finish after the unlock (vma_gone_finish). A NULL `gone`
+// frees inline, for the kinds whose free never sleeps and whose mappings have no claim.
+// Caller holds as->lock.
+int burrow_unmap_gone_in(struct AddrSpace *as, u64 vaddr, size_t length,
+                         struct vma_gone *gone) {
     if (!as) return -1;
     if (length == 0) return -1;
     if (vaddr & (PAGE_SIZE - 1)) return -1;
@@ -1681,29 +1654,21 @@ static int burrow_unmap_reporting_in(struct AddrSpace *as, u64 vaddr, size_t len
     addrspace_uncharge_shared_map(as, vma_shared_in_pages(vma));
 
     vma_remove_in(as, vma);
-    // D-3c F1: DEFER the Burrow free when the caller asked for it (out_free
-    // non-NULL) -- the caller holds as->lock, and a FILE Burrow's free reaches
-    // a possibly-sleeping spoor_clunk. `vma_free_deferred` hands back the
-    // dead Burrow; the caller frees it after the unlock. When out_free is NULL
-    // (the burrow_unmap wrapper: JIT, Loom's ring setup, weft's map, clunk and
-    // reaper -- ANON/CODE/DMA/HOSTMEM, whose free never sleeps) the inline free
-    // is kept.
-    bool freed;
-    if (out_free) {
-        *out_free = vma_free_deferred(vma, &freed);
-    } else {
-        freed = vma_free_freed(vma);
-    }
-    if (out_freed) *out_freed = freed;
+    // D-3c F1: DEFER the Burrow free when the caller asked for it -- the caller
+    // holds as->lock, and a FILE Burrow's free reaches a possibly-sleeping
+    // spoor_clunk. The wrappers below keep the inline free (JIT, a waterhole's
+    // half-built mapping: a free that never sleeps, a mapping without a claim).
+    if (gone) (void)vma_free_deferred(vma, gone);
+    else      vma_free(vma);
     return 0;
 }
 
 int burrow_unmap(struct Proc *p, u64 vaddr, size_t length) {
-    return burrow_unmap_reporting(p, vaddr, length, NULL, NULL);
+    return p ? burrow_unmap_gone_in(p->as, vaddr, length, NULL) : -1;
 }
 
 int burrow_unmap_in(struct AddrSpace *as, u64 vaddr, size_t length) {
-    return burrow_unmap_reporting_in(as, vaddr, length, NULL, NULL);
+    return burrow_unmap_gone_in(as, vaddr, length, NULL);
 }
 
 // =============================================================================
@@ -2165,7 +2130,7 @@ size_t burrow_get_size(const struct Burrow *v) {
 // true at some instant. By itself it is NOT a basis for a lifecycle decision --
 // by the time a caller branches, a peer may have dropped the last ref. "Did
 // this drop free the pages?" is answered by burrow_unref_freed /
-// burrow_release_mapping_freed / burrow_unmap_reporting, which decide it under
+// burrow_release_mapping_freed, which decides it under
 // the lock and REPORT it (#130); asking these counts "may I act?" without more
 // is the predicted-event bug that #130 and #131 both were.
 //

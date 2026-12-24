@@ -51,11 +51,38 @@ void vma_init(void) {
     if (!g_keyed_vma_cache) extinction("kmem_cache_create(vma-keyed) returned NULL");
 }
 
-// The descriptor's kind follows its Burrow, whose futex_id is set before anything can
-// map it and never changes; so does the kind a free gives back.
+// A Burrow's futex_id is set before anything can map it and never changes, so every
+// mapping of one that has it is a struct KeyedVma.
 static bool vma_is_keyed(const struct Vma *v) { return v->burrow && v->burrow->futex_id != 0; }
-static struct kmem_cache *vma_cache_of(const struct Vma *v) {
-    return vma_is_keyed(v) ? g_keyed_vma_cache : g_vma_cache;
+
+// Where v keeps its claim; NULL in the small descriptor, which has no room for one. Asked of
+// the slab, because a Burrow can be claimed after it was mapped.
+static struct retain_hold **vma_hold_at(struct Vma *v) {
+    return kmem_cache_of(v) == g_keyed_vma_cache ? &((struct KeyedVma *)v)->hold : NULL;
+}
+static struct retain_hold *vma_hold(struct Vma *v) {
+    struct retain_hold **at = vma_hold_at(v);
+    return at ? *at : NULL;
+}
+
+// A piece of `of`, to stand beside what is left of it. The offset follows from the SAME
+// (burrow, offset) relation, so every surviving VA keeps its byte identity; the flags are
+// copied whole -- the ceiling and the COW routing bit (the per-page share counts are per page,
+// so a cut is sound for a forked mapping) -- and the claim is shared. A guard's piece is a
+// guard. NULL for want of slab.
+static struct Vma *vma_alloc_piece(struct Vma *of, u64 lo, u64 hi) {
+    struct Vma *piece = of->burrow
+        ? vma_alloc(lo, hi, of->prot, of->burrow, of->burrow_offset + (lo - of->vaddr_start))
+        : vma_alloc_guard(lo, hi);
+    if (!piece) return NULL;
+    piece->flags = of->flags;
+    struct retain_hold *h = vma_hold(of);
+    if (h) {
+        struct retain_hold **at = vma_hold_at(piece);
+        if (!at) extinction("vma_alloc_piece: claimed memory in a mapping with no room for a claim");
+        *at = retain_hold_get(h);
+    }
+    return piece;
 }
 
 // =============================================================================
@@ -120,8 +147,8 @@ struct Vma *vma_alloc(u64 vaddr_start, u64 vaddr_end, u32 prot,
 #ifdef KERNEL_TESTS
     if (g_vma_refuse_for_test) return NULL;
 #endif
-    struct Vma *v = kmem_cache_alloc(burrow->futex_id ? g_keyed_vma_cache : g_vma_cache,
-                                     KP_ZERO);
+    bool wide = burrow->futex_id != 0 || retain_claimed(burrow_retainee(burrow));
+    struct Vma *v = kmem_cache_alloc(wide ? g_keyed_vma_cache : g_vma_cache, KP_ZERO);
     if (!v) return NULL;
 
     v->magic       = VMA_MAGIC;
@@ -188,14 +215,18 @@ bool vma_free_freed(struct Vma *v) {
     // handle_count ref that can outlive the VMA, so tearing the VMA down is not
     // the same event as freeing the pages. The caller (which knows what it
     // charged) pairs its uncharge to this bool.
-    struct kmem_cache *cache = vma_cache_of(v);      // while the Burrow is still there to ask
+    // What is freed inline is under a lock that a claim may not be settled in: a piece that
+    // was not needed is one of several, and burrow_unmap is for mappings without a claim.
+    struct retain_hold *owed = NULL;
+    retain_hold_drop(vma_hold(v), &owed);
+    if (owed) extinction("vma_free of a mapping whose claim ends with it");
     bool freed = false;
     if (v->burrow) {
         freed = burrow_release_mapping_freed(v->burrow);
         v->burrow = NULL;
     }
 
-    kmem_cache_free(cache, v);
+    kmem_cache_free(kmem_cache_of(v), v);
     __atomic_fetch_add(&g_vma_freed, 1u, __ATOMIC_RELAXED);
     return freed;
 }
@@ -205,38 +236,46 @@ void vma_free(struct Vma *v) { (void)vma_free_freed(v); }
 // D-3c F1: the deferred twin of vma_free_freed. Drops the mapping ref via
 // burrow_release_mapping_settled_deferred (which does NOT free, and settles
 // `payer`'s charge record in the same hold when the drop qualifies -- AS-R9),
-// frees the Vma struct, and returns the Burrow that still owes a free (or NULL). The caller pushes it
-// onto a local stack and frees it with burrow_free_deferred AFTER dropping
-// as->lock -- the FILE arm's spoor_clunk may sleep, and a sleeping free under a
-// spinlock is the lock-across-sleep extinction. *out_freed reports the same
-// event vma_free_freed's bool does, for the I-32 uncharge (which stays under
-// the lock -- only the physical free moves out). `payer` is the exact AddrSpace
+// frees the Vma struct, and adds what is left to *gone, which the caller finishes
+// AFTER dropping as->lock -- the FILE arm's spoor_clunk may sleep, and a sleeping
+// free under a spinlock is the lock-across-sleep extinction. It answers what
+// vma_free_freed does, for the I-32 uncharge (which stays under the lock -- only
+// the physical free moves out). `payer` is the exact AddrSpace
 // incarnation that paid, or NULL to settle nothing (vma_free_deferred);
 // *out_refund is the pages to refund outside the Burrow's leaf lock (the caller
 // still holds as->lock), nonzero only when this drop qualified.
-static struct Burrow *vma_free_settled_deferred(struct Vma *v, const struct AddrSpace *payer,
-                                                bool *out_freed, u32 *out_refund) {
-    if (out_freed)  *out_freed  = false;
+static bool vma_free_settled_deferred(struct Vma *v, const struct AddrSpace *payer,
+                                      struct vma_gone *gone, u32 *out_refund) {
     if (out_refund) *out_refund = 0;
     if (!v)                     extinction("vma_free(NULL)");
     if (v->magic != VMA_MAGIC)  extinction("vma_free of corrupted/already-freed Vma");
     if (v->next || v->prev)     extinction("vma_free of Vma still in a list");
 
-    struct kmem_cache *cache = vma_cache_of(v);
     struct Burrow *to_free = NULL;
     if (v->burrow) {
         to_free = burrow_release_mapping_settled_deferred(v->burrow, payer, out_refund);
-        if (out_freed) *out_freed = (to_free != NULL);
         v->burrow = NULL;
     }
+    if (to_free) {
+        to_free->deferred_free_next = gone->burrows;
+        gone->burrows = to_free;
+    }
+    retain_hold_drop(vma_hold(v), &gone->owed);
 
-    kmem_cache_free(cache, v);
+    kmem_cache_free(kmem_cache_of(v), v);
     __atomic_fetch_add(&g_vma_freed, 1u, __ATOMIC_RELAXED);
-    return to_free;
+    return to_free != NULL;
 }
 
-struct Burrow *vma_free_deferred(struct Vma *v, bool *out_freed) {
-    return vma_free_settled_deferred(v, NULL, out_freed, NULL);
+bool vma_free_deferred(struct Vma *v, struct vma_gone *gone) {
+    return vma_free_settled_deferred(v, NULL, gone, NULL);
+}
+
+void vma_gone_finish(struct vma_gone *gone) {
+    struct vma_gone now = *gone;
+    *gone = (struct vma_gone){ 0 };
+    burrow_free_deferred(now.burrows);
+    retain_settle_owed(now.owed);
 }
 
 u32 vma_shared_in_pages(const struct Vma *v) {
@@ -395,10 +434,10 @@ void vma_retain_in(struct AddrSpace *as, u64 vaddr, const struct Burrow *b,
                    struct retain_hold *h) {
     if (!h) return;
     struct Vma *v = vma_lookup_in(as, vaddr);
-    if (!v || v->vaddr_start != vaddr || v->burrow != b || (v->flags & VMA_FLAG_RETAINS))
+    struct retain_hold **at = v ? vma_hold_at(v) : NULL;
+    if (!at || *at || v->vaddr_start != vaddr || v->burrow != b)
         extinction("vma_retain_in: not the mapping the caller just made");
-    v->flags |= VMA_FLAG_RETAINS;
-    retain_list_file(&as->holds, h, b);
+    *at = h;
 }
 
 void vma_remove_in(struct AddrSpace *as, struct Vma *v) {
@@ -441,7 +480,6 @@ void vma_remove_in(struct AddrSpace *as, struct Vma *v) {
         __atomic_store_n(&as->shared_maps, as->shared_maps - 1u, __ATOMIC_RELEASE);
     }
     if (vma_is_keyed(v)) vma_keyed_unlink(as, v);
-    if (v->flags & VMA_FLAG_RETAINS) retain_list_less(as->holds, v->burrow, current_thread());
 
     if (v->prev) v->prev->next = v->next;
     else         as->vmas      = v->next;
@@ -469,12 +507,11 @@ struct Vma *vma_lookup(struct Proc *p, u64 vaddr) {
 
 int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                         u64 vaddr, u64 length, u32 extra_vmas,
-                        struct Burrow **out_dead) {
+                        struct vma_gone *gone) {
     // Mandatory: a whole mapping's drop may be a FILE Burrow's last ref, whose
     // free reaches a possibly-sleeping spoor_clunk, and this runs under
     // as->lock (the D-3c F1 rule). Fail loud rather than free inline.
-    if (!out_dead) extinction("vma_detach_range_in without out_dead (would free under as->lock)");
-    *out_dead = NULL;
+    if (!gone) extinction("vma_detach_range_in without gone (would free under as->lock)");
     if (!as)                                            return -(int)T_E_INVAL;
     if (length == 0)                                    return -(int)T_E_INVAL;
     if (vaddr  & (PAGE_SIZE - 1))                       return -(int)T_E_INVAL;
@@ -518,19 +555,10 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
         u32 after = cnt - whole_n + (middle ? 1u : 0u) + extra_vmas;
         if (after > PROC_VMA_MAX)                       return -(int)T_E_NOMEM;
     }
-    // The tail piece re-derives its offset from the SAME (burrow, offset)
-    // relation its parent has, so every surviving VA keeps its byte identity;
-    // it carries the parent's flags whole -- the ceiling and the COW routing
-    // bit (the per-page share counts are per page, so a cut is sound for a
-    // forked mapping). A guard's tail is a guard.
     struct Vma *piece = NULL;
     if (middle) {
-        piece = first->burrow
-              ? vma_alloc(end, first->vaddr_end, first->prot, first->burrow,
-                          first->burrow_offset + (end - first->vaddr_start))
-              : vma_alloc_guard(end, first->vaddr_end);
+        piece = vma_alloc_piece(first, end, first->vaddr_end);
         if (!piece)                                     return -(int)T_E_NOMEM;
-        piece->flags = first->flags;
     }
 
     // PHASE 2 -- the range's leaf PTEs go BEFORE any page is freed or any
@@ -542,7 +570,6 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
 
     // PHASE 3 -- release, then re-shape. The successor is read before a whole
     // mapping is freed; the piece is consumed by the one shape that needs it.
-    struct Burrow *dead = NULL;
     for (struct Vma *v = first, *nx = NULL; v && v->vaddr_start < end; v = nx) {
         nx = v->next;
         u64 lo = v->vaddr_start > vaddr ? v->vaddr_start : vaddr;
@@ -582,10 +609,9 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                 (payer && b && !shared_in && b->type == BURROW_TYPE_ANON) ? as : NULL;
             vma_remove_in(as, v);
             u32 paid = 0;
-            struct Burrow *tf = vma_free_settled_deferred(v, settle_as, NULL, &paid);
+            (void)vma_free_settled_deferred(v, settle_as, gone, &paid);
             // Outside the Burrow leaf lock, as the ledger requires.
             if (paid) addrspace_uncharge_pages(as, paid);
-            if (tf) { tf->deferred_free_next = dead; dead = tf; }
         } else if (lo == v->vaddr_start) {
             // The range covers the mapping's head: the survivor is its tail.
             // start and offset move by the SAME delta (identity preserved);
@@ -606,11 +632,9 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
             v->vaddr_end = lo;
             if (vma_insert_in(as, exempt, piece) != 0)
                 extinction("vma_detach_range: the tail piece was refused after the headroom check");
-            if (piece->flags & VMA_FLAG_RETAINS) retain_list_more(as->holds, b);
             piece = NULL;
         }
     }
-    *out_dead = dead;
     return 0;
 }
 
@@ -618,12 +642,11 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
 int vma_replace_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                          u64 vaddr, u64 length,
                          struct Burrow *nb, u32 prot, u64 nb_offset,
-                         struct Burrow **out_free) {
-    // F7 (re-audit round 3): out_free is MANDATORY. The detach hands back dead
+                         struct vma_gone *gone) {
+    // F7 (re-audit round 3): `gone` is MANDATORY. The detach hands back dead
     // Burrows that vma_free_deferred does NOT free, so a NULL would LEAK them
     // (the slab slot, the pagemap, a FILE Burrow's pinned Spoor). Fail loud.
-    if (!out_free) extinction("vma_replace_range_in without out_free (would leak the replaced Burrows)");
-    *out_free = NULL;
+    if (!gone) extinction("vma_replace_range_in without gone (would leak the replaced Burrows)");
     if (!as || !nb)                       return -(int)T_E_INVAL;
     if (length == 0)                      return -(int)T_E_INVAL;
     if (vaddr  & (PAGE_SIZE - 1))         return -(int)T_E_INVAL;
@@ -637,22 +660,18 @@ int vma_replace_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
     if (!nv)                              return -(int)T_E_NOMEM;
     vma_payer_mark_fresh(as, nv);
 
-    struct Burrow *dead = NULL;
-    int rc = vma_detach_range_in(as, exempt, payer, vaddr, length, 1, &dead);
+    int rc = vma_detach_range_in(as, exempt, payer, vaddr, length, 1, gone);
     if (rc != 0) {
         // Refused: the detach changed nothing. The new mapping's ref drops the
         // deferred way -- the caller normally still holds `nb`'s construction
         // handle, but this layer does not assume it.
-        struct Burrow *tf = vma_free_deferred(nv, NULL);
-        if (tf) { tf->deferred_free_next = dead; dead = tf; }
-        *out_free = dead;
+        (void)vma_free_deferred(nv, gone);
         return rc;
     }
     // Infallible: the range was just vacated (no overlap) and the detach
     // cleared the headroom for this insert (extra_vmas = 1).
     if (vma_insert_in(as, exempt, nv) != 0)
         extinction("vma_replace_range_in: insert refused into the range the detach vacated");
-    *out_free = dead;
     return 0;
 }
 
@@ -912,12 +931,13 @@ int vma_reprotect_headroom_in(struct AddrSpace *as, bool exempt, u64 vaddr,
 // Two adjacent VMAs that describe one contiguous window of one Burrow at one
 // prot are one mapping split by history. Shared-in mappings are never merged:
 // their exact (vaddr, length) is what the sharer's detach matches.
-static bool reprotect_mergeable(const struct Vma *a, const struct Vma *b) {
+static bool reprotect_mergeable(struct Vma *a, struct Vma *b) {
     if (!a->burrow || !b->burrow)                  return false;
     if (a->burrow != b->burrow)                    return false;
     if (a->vaddr_end != b->vaddr_start)            return false;
     if (a->prot != b->prot || a->flags != b->flags) return false;
     if (a->flags & VMA_FLAG_SHARED_IN)             return false;
+    if (vma_hold(a) != vma_hold(b))                return false;
     return a->burrow_offset + (a->vaddr_end - a->vaddr_start) == b->burrow_offset;
 }
 
@@ -934,10 +954,11 @@ static void reprotect_merge_in(struct AddrSpace *as, u64 lo, u64 hi) {
         if (!reprotect_mergeable(a, b)) { a = b; continue; }
         a->vaddr_end = b->vaddr_end;
         vma_remove_in(as, b);
-        // `a` still maps the same Burrow, so this drop cannot be its last: the
-        // deferred form's "owes a free" return is the impossible case, and a
-        // free under as->lock is exactly what it exists to prevent.
-        if (vma_free_deferred(b, NULL) != NULL)
+        // `a` still maps the same Burrow under the same claim, so nothing can be
+        // left to do: a free under as->lock is what the deferred form exists to
+        // prevent.
+        struct vma_gone none = { 0 };
+        if (vma_free_deferred(b, &none) || none.owed)
             extinction("vma merge dropped the last ref of a Burrow its neighbour maps");
     }
 }
@@ -973,26 +994,18 @@ int vma_reprotect_range_in(struct AddrSpace *as, bool exempt,
 
     // Only the first and the last mapping can be cut, so at most two pieces --
     // allocated BEFORE the list is touched (the D-3b shape), so a shortfall
-    // costs nothing but the frees below. Each piece re-derives its offset from
-    // the SAME (burrow, offset) relation its parent had, which is what keeps
-    // every surviving VA's byte identity unchanged across the cut, and copies
-    // the parent's flags whole: the ceiling AND the COW routing bit (the
-    // per-page share counts are per page, so a cut is sound for a forked
-    // mapping -- which is why addrspace_clone dedupes its clones per Burrow).
+    // costs nothing but the frees below (vma_alloc_piece; the COW bit it copies
+    // is why addrspace_clone dedupes its clones per Burrow).
     bool cut_left  = first->vaddr_start < vaddr;
     bool cut_right = last->vaddr_end    > end;
     struct Vma *lpiece = NULL, *rpiece = NULL;
     if (cut_left) {
-        lpiece = vma_alloc(first->vaddr_start, vaddr, first->prot,
-                           first->burrow, first->burrow_offset);
+        lpiece = vma_alloc_piece(first, first->vaddr_start, vaddr);
         if (!lpiece) return -(int)T_E_NOMEM;
-        lpiece->flags = first->flags;
     }
     if (cut_right) {
-        rpiece = vma_alloc(end, last->vaddr_end, last->prot, last->burrow,
-                           last->burrow_offset + (end - last->vaddr_start));
+        rpiece = vma_alloc_piece(last, end, last->vaddr_end);
         if (!rpiece) { if (lpiece) vma_free(lpiece); return -(int)T_E_NOMEM; }
-        rpiece->flags = last->flags;
     }
 
     // I-32 headroom, checked BEFORE the mutation so a cap-hit changes nothing.
@@ -1165,7 +1178,7 @@ void vma_drain_in(struct AddrSpace *as) {
     // proc-exit for an exec text Burrow paged from a 9P FS (D-4/D-5); latent
     // today only because /bin execs come from the non-sleeping devramfs. Collect
     // the dead Burrows on a deferred_free_next stack; free after the unlock.
-    struct Burrow *dead = NULL;
+    struct vma_gone gone = { 0 };
     spin_lock(&as->lock);
     while (as->vmas) {
         struct Vma *v = as->vmas;
@@ -1176,12 +1189,10 @@ void vma_drain_in(struct AddrSpace *as) {
         // is NOT moot for exec, where the Proc survives the drain.
         addrspace_uncharge_shared_map(as, vma_shared_in_pages(v));
         vma_remove_in(as, v);
-        struct Burrow *tf = vma_free_deferred(v, NULL);
-        if (tf) { tf->deferred_free_next = dead; dead = tf; }
+        (void)vma_free_deferred(v, &gone);
     }
     spin_unlock(&as->lock);
-    burrow_free_deferred(dead);          // the whole chain, no lock held
-    addrspace_settle(as);
+    vma_gone_finish(&gone);              // the whole chain, no lock held
 }
 
 // =============================================================================

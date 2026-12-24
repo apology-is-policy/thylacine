@@ -4,27 +4,28 @@
 #include <thylacine/extinction.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/spinlock.h>
+#include <thylacine/thread.h>
 
 #include "../mm/slub.h"
 
 // The memberships are guarded by the account tree lock.
 struct retain_member {
     struct retain_member *next;
+    struct retain_member **link;    // what points at this one
     struct MemoryAccount *account;  // holds a reference
     u64 claims;                     // by this account and its descendants; never 0 in a list
 };
 
 struct retain_unit {
     u64 refs;                       // the object's, one per membership, one per named claim
-    u64 pages;                      // what each account in `members` was charged
+    u64 pages;                      // what each account in `members` was charged; fixed
     struct retain_member *members;
 };
 
 struct retain_hold {
     struct retain_claim claim;      // named from birth
     u32 refs;                       // 0 in a list: owed
-    const void *of;                 // what a list finds it by; once owed, whose it is to settle
-    struct retain_hold *next;
+    struct retain_hold *next;       // once it is owed
 };
 
 static struct kmem_cache *g_unit_cache;
@@ -34,8 +35,12 @@ static u64 g_over_limit;
 #ifdef KERNEL_TESTS
 static u64 g_units_live, g_members_live, g_holds_live;
 #define LIVE(counter, d) __atomic_fetch_add(&(counter), (u64)(d), __ATOMIC_RELAXED)
+static u64 g_walked;                // memberships that one thread's claims have looked at
+static struct Thread *g_walker;
+#define WALKED() do { if (g_walker == current_thread()) g_walked++; } while (0)
 #else
 #define LIVE(counter, d) ((void)0)
+#define WALKED() ((void)0)
 #endif
 
 void retain_init(void) {
@@ -96,36 +101,42 @@ void retain_spares_free(struct retain_spares *s) {
     s->members = NULL;
 }
 
-// The link to `a`'s membership, or to the NULL that ends the list.
-static struct retain_member **member_link(struct retain_unit *u, const struct MemoryAccount *a) {
-    struct retain_member **at = &u->members;
-    while (*at && (*at)->account != a) at = &(*at)->next;
-    return at;
-}
-
-// Private memory may grow between two claims, while an earlier one is still being settled:
-// whoever is charged for the old size is charged for the new, and will be refunded that.
-static void unit_resize(struct retain_unit *u, u64 pages) {
-    for (struct retain_member *m = u->members; m; m = m->next) {
-        if (pages > u->pages) (void)account_retain_charge(m->account, pages - u->pages);
-        else                  account_retain_refund(m->account, u->pages - pages);
+// The memberships of a and of everything above it, by depth; NULL where there is none. One
+// walk of the list, which has an entry for each account of each holder's chain.
+static void chain_find(const struct retain_unit *u, const struct MemoryAccount *a,
+                       struct retain_member *at[ACCOUNT_MAX_DEPTH]) {
+    const struct MemoryAccount *chain[ACCOUNT_MAX_DEPTH];
+    for (const struct MemoryAccount *up = a; up; up = up->parent) {
+        chain[up->depth] = up;
+        at[up->depth]    = NULL;
     }
-    u->pages = pages;
+    u32 left = a->depth + 1u;
+    for (struct retain_member *m = u->members; m && left; m = m->next) {
+        WALKED();
+        u32 depth = m->account->depth;
+        if (depth > a->depth || chain[depth] != m->account) continue;
+        at[depth] = m;
+        left--;
+    }
 }
 
 // One more claim on u for a and everything above it, under the tree lock. How many of them it
 // put past their limit.
 static unsigned unit_claim(struct retain_unit *u, struct MemoryAccount *a, struct retain_spares *s) {
     unsigned over = 0;
+    struct retain_member *at[ACCOUNT_MAX_DEPTH];
+    chain_find(u, a, at);
     for (struct MemoryAccount *up = a; up; up = up->parent) {
-        struct retain_member *m = *member_link(u, up);
+        struct retain_member *m = at[up->depth];
         if (!m) {
             m = s->members;
             if (!m) extinction("retain: a claim without spares");
             s->members = m->next;
             account_ref(up);
             m->account = up;
+            m->link = &u->members;
             m->next = u->members;
+            if (m->next) m->next->link = &m->next;
             u->members = m;
             __atomic_fetch_add(&u->refs, 1u, __ATOMIC_RELAXED);
             if (account_retain_charge(up, u->pages)) over++;
@@ -148,7 +159,7 @@ unsigned retain_take(struct retainee r, struct MemoryAccount *a, struct retain_s
         u->pages = r.pages;
         __atomic_store_n(r.slot, u, __ATOMIC_RELEASE);
     } else if (u->pages != r.pages) {
-        unit_resize(u, r.pages);
+        extinction("retain: memory with claims on it has changed its size");
     }
     unsigned over = unit_claim(u, a, s);
     account_tree_unlock(irq);
@@ -211,18 +222,19 @@ void retain_settle(struct retain_claim *c) {
         return;
     }
     u64 left = 1u;                  // the reference the name took
-    struct retain_member *gone = NULL;
+    struct retain_member *gone = NULL, *at[ACCOUNT_MAX_DEPTH];
     irq_state_t irq = account_tree_lock();
+    chain_find(u, a, at);
     for (struct MemoryAccount *up = a; up; up = up->parent) {
-        struct retain_member **at = member_link(u, up);
-        struct retain_member *m = *at;
+        struct retain_member *m = at[up->depth];
         if (!m) {
             // account_refund's rule: a claim nobody took goes no further up.
             account_count_unpaired();
             break;
         }
         if (--m->claims != 0u) continue;
-        *at = m->next;
+        *m->link = m->next;
+        if (m->next) m->next->link = m->link;
         m->next = gone;
         gone = m;
         left++;
@@ -272,50 +284,19 @@ static void hold_settle(struct retain_hold *h) {
     hold_free(h);
 }
 
-void retain_hold_put(struct retain_hold *h) {
+void retain_hold_drop(struct retain_hold *h, struct retain_hold **owed) {
     if (!h) return;
     u32 was = __atomic_fetch_sub(&h->refs, 1u, __ATOMIC_ACQ_REL);
-    if (was == 0u) extinction("retain_hold_put more often than got");
-    if (was == 1u) hold_settle(h);
+    if (was == 0u) extinction("a retain_hold put more often than got");
+    if (was != 1u) return;
+    h->next = *owed;
+    *owed   = h;
 }
 
-void retain_list_file(struct retain_hold **list, struct retain_hold *h, const void *of) {
-    if (h->refs != 1u) extinction("retain_list_file of a shared hold");
-    h->of   = of;
-    h->next = *list;
-    *list   = h;
-}
-
-// Two holds for one object are one account's two claims on it, so either will do. An owed
-// one goes by whose it is, not by its object, which may be gone and the address another's.
-static struct retain_hold *list_find(struct retain_hold *h, const void *of) {
-    while (h && h->of != of) h = h->next;
-    if (!h) extinction("retain: no hold in the list for this object");
-    return h;
-}
-
-void retain_list_more(struct retain_hold *list, const void *of) {
-    list_find(list, of)->refs++;
-}
-
-void retain_list_less(struct retain_hold *list, const void *of, const void *by) {
-    struct retain_hold *h = list_find(list, of);
-    if (--h->refs == 0u) h->of = by;
-}
-
-struct retain_hold *retain_list_owed(struct retain_hold **list, const void *by) {
+void retain_hold_put(struct retain_hold *h) {
     struct retain_hold *owed = NULL;
-    for (struct retain_hold **at = list; *at;) {
-        struct retain_hold *h = *at;
-        if (h->of != by) {
-            at = &h->next;
-            continue;
-        }
-        *at = h->next;
-        h->next = owed;
-        owed = h;
-    }
-    return owed;
+    retain_hold_drop(h, &owed);
+    retain_settle_owed(owed);
 }
 
 void retain_settle_owed(struct retain_hold *owed) {
@@ -331,6 +312,12 @@ u64 retain_over_limit(void) {
 }
 
 #ifdef KERNEL_TESTS
+u64 retain_walked_for_test(bool begin) {
+    u64 walked = g_walked;
+    g_walked = 0;
+    g_walker = begin ? current_thread() : NULL;
+    return walked;
+}
 void retain_live_for_test(u64 *units, u64 *members, u64 *holds) {
     *holds = __atomic_load_n(&g_holds_live, __ATOMIC_RELAXED);
     *units = __atomic_load_n(&g_units_live, __ATOMIC_RELAXED);

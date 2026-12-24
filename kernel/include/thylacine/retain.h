@@ -41,12 +41,17 @@ bool retain_prepare(struct retain_spares *s, const struct MemoryAccount *a);
 void retain_spares_free(struct retain_spares *s);
 
 // The slot is NULL until the object's first claim and then only touched here. The caller
-// holds a reference to the object, and no Burrow, VMA, handle-table or driver lock. An
-// object that has grown is charged at its new size from here on. Returns how many accounts
-// on the chain it put past their limit.
+// holds a reference to the object, and no Burrow, VMA, handle-table or driver lock. The
+// size of an object with a claim is fixed. Returns how many accounts on the chain it put
+// past their limit.
 unsigned retain_take(struct retainee r, struct MemoryAccount *a, struct retain_spares *s);
 // The two together. True, with nothing taken, for an object with no pages.
 bool retain(struct retainee r, struct MemoryAccount *a);
+
+// Somebody has claimed it, now or before.
+static inline bool retain_claimed(struct retainee r) {
+    return r.pages && __atomic_load_n(r.slot, __ATOMIC_ACQUIRE) != NULL;
+}
 
 // The three steps of letting go: name the claim while the object is still held, drop the
 // reference, settle. The claim keeps `a` alive until then. Naming takes no lock. Settling
@@ -71,22 +76,17 @@ bool retain_hold_new(struct retainee r, struct MemoryAccount *a, struct retain_h
 struct retain_hold *retain_hold_get(struct retain_hold *h);     // under any lock
 // One reference fewer, after the reference to the object it stood for. The last settles.
 void retain_hold_put(struct retain_hold *h);
-
-// A list of holds under a lock of the caller's, each found by the object it is for. Filing
-// a hold hands its one reference to the list. A hold that has lost its last stays listed,
-// owed by whoever took that (`by`), until they take what they owe off the list and settle
-// it with the lock dropped. Nobody else may: only they know when the object is let go. `by`
-// is an address no listed object can have.
-void retain_list_file(struct retain_hold **list, struct retain_hold *h, const void *of);
-void retain_list_more(struct retain_hold *list, const void *of);
-void retain_list_less(struct retain_hold *list, const void *of, const void *by);
-struct retain_hold *retain_list_owed(struct retain_hold **list, const void *by);
+// The same under any lock: the last one goes on *owed, to be settled with the lock dropped and
+// the object let go.
+void retain_hold_drop(struct retain_hold *h, struct retain_hold **owed);
 void retain_settle_owed(struct retain_hold *owed);
 
 u64 retain_over_limit(void);        // claims a limit would have refused, since boot
 
 #ifdef KERNEL_TESTS
 void retain_live_for_test(u64 *units, u64 *members, u64 *holds);
+// List entries that this thread's claims and settles have looked at since the last call with true.
+u64  retain_walked_for_test(bool begin);
 #endif
 
 #endif // THYLACINE_RETAIN_H

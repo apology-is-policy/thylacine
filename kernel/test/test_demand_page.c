@@ -2020,11 +2020,11 @@ void test_demand_page_file_pages_charge_the_holder(void) {
 
     // The detach clears both leaves and refunds both; the pages stay the
     // Burrow's (resident: 2) -- the cache's posture, not the holder's.
-    struct Burrow *dead = NULL;
+    struct vma_gone dead = { 0 };
     spin_lock(&p->as->lock);
     int drc = vma_detach_range_in(p->as, false, NULL, USER_VA, 2 * ONE_PAGE, 0, &dead);
     spin_unlock(&p->as->lock);
-    burrow_free_deferred(dead);
+    vma_gone_finish(&dead);
     TEST_EXPECT_EQ(drc, 0, "detach (in-kernel: USER_VA sits below the burrow window the syscall form admits)");
     TEST_EXPECT_EQ(p->as->page_count - p->as->pgtable_pages, data0, "the holder charge is refunded per leaf");
     TEST_EXPECT_EQ(p->as->file_pages, 0u, "file: 0");
@@ -2038,20 +2038,18 @@ void test_demand_page_file_pages_charge_the_holder(void) {
     TEST_EXPECT_EQ(userland_demand_page(p, &fi), FAULT_HANDLED, "page 0 faults in (a resident hit)");
     TEST_EXPECT_EQ(p->as->page_count - p->as->pgtable_pages, data0 + 1, "one leaf, one charge");
     TEST_EXPECT_EQ(p->as->file_pages, 1u, "file: 1");
-    dead = NULL;
     spin_lock(&p->as->lock);
     drc = vma_detach_range_in(p->as, false, NULL, USER_VA + ONE_PAGE, ONE_PAGE, 0, &dead);
     spin_unlock(&p->as->lock);
-    burrow_free_deferred(dead);
+    vma_gone_finish(&dead);
     TEST_EXPECT_EQ(drc, 0, "detach the UNFAULTED page");
     TEST_EXPECT_EQ(p->as->page_count - p->as->pgtable_pages, data0 + 1,
                    "no leaf was cleared, so nothing is refunded (a refund by span would be)");
     TEST_EXPECT_EQ(p->as->file_pages, 1u, "file: still 1");
-    dead = NULL;
     spin_lock(&p->as->lock);
     drc = vma_detach_range_in(p->as, false, NULL, USER_VA, ONE_PAGE, 0, &dead);
     spin_unlock(&p->as->lock);
-    burrow_free_deferred(dead);
+    vma_gone_finish(&dead);
     TEST_EXPECT_EQ(drc, 0, "detach the faulted page");
     TEST_EXPECT_EQ(p->as->page_count - p->as->pgtable_pages, data0, "one leaf cleared, one refund");
     TEST_EXPECT_EQ(p->as->file_pages, 0u, "file: 0");
@@ -2101,12 +2099,12 @@ static enum fault_result v118_fault(struct Proc *p, u64 slot) {
 }
 
 static int v118_detach(struct Proc *p, u64 slot, u64 npages) {
-    struct Burrow *dead = NULL;
+    struct vma_gone dead = { 0 };
     spin_lock(&p->as->lock);
     int rc = vma_detach_range_in(p->as, false, NULL, USER_VA + slot * ONE_PAGE,
                                  npages * ONE_PAGE, 0, &dead);
     spin_unlock(&p->as->lock);
-    burrow_free_deferred(dead);
+    vma_gone_finish(&dead);
     return rc;
 }
 

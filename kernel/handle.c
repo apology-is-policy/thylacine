@@ -1278,19 +1278,41 @@ static struct Handle *reserved_slot_locked(struct HandleTable *t, hidx_t h,
     return s;
 }
 
-void handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
-                             rights_t rights, void *obj, bool cloexec) {
+static void install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind, rights_t rights,
+                             void *obj, bool cloexec, u64 claimed) {
     struct HandleTable *t = proc_handles_or_extinct(p);
     if (!valid_alloc_args(kind, rights))
         extinction("handle_install_reserved: invalid kind or rights");
-    if (obj_held_pages(kind, obj) || slot_retainee(kind, obj).pages)
-        extinction("handle_install_reserved: an object whose memory is counted can be refused");
+    if (obj_held_pages(kind, obj))
+        extinction("handle_install_reserved: a file whose memory is counted can be refused");
     alloc_obj_accounted(kind, obj);
 
     table_lock(t);
     (void)reserved_slot_locked(t, h, "handle_install_reserved: slot not reserved");
+    claim_kept_locked(t, p, claimed);
     handle_fill_locked(t, h, kind, rights, obj, cloexec, /*nowait=*/false, -1);
     spin_unlock(&t->lock);
+}
+
+void handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
+                             rights_t rights, void *obj, bool cloexec) {
+    if (slot_retainee(kind, obj).pages)
+        extinction("handle_install_reserved: nobody has claimed this object's memory");
+    install_reserved(p, h, kind, rights, obj, cloexec, 0);
+}
+
+bool handle_claim(struct Proc *p, enum kobj_kind kind, void *obj) {
+    return retain(slot_retainee(kind, obj), p->account);
+}
+
+void handle_unclaim(struct Proc *p, enum kobj_kind kind, void *obj) {
+    struct retain_claim c = retain_name(slot_retainee(kind, obj), p->account);
+    retain_settle(&c);
+}
+
+void handle_install_claimed(struct Proc *p, hidx_t h, enum kobj_kind kind,
+                            rights_t rights, void *obj) {
+    install_reserved(p, h, kind, rights, obj, /*cloexec=*/false, slot_retainee(kind, obj).pages);
 }
 
 int handle_install_reserved_files(struct Proc *p, const struct handle_file *f,

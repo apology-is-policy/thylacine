@@ -7338,18 +7338,17 @@ s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
     u64 length;
     if (detach_shape_check(p, vaddr_raw, length_raw, &length) != 0)
         return -1;
-    struct Burrow *dead = NULL;
+    struct vma_gone gone = { 0 };
     int rc = -1;
     spin_lock(&p->as->lock);
     if (detach_in_window(vaddr_raw, length) ||
         detach_is_hw_map_locked(p, vaddr_raw, length))
         rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
-                                 vaddr_raw, length, 0, &dead);
+                                 vaddr_raw, length, 0, &gone);
     spin_unlock(&p->as->lock);
     // D-3c F1: the possibly-sleeping frees (a FILE Burrow's spoor_clunk) run
     // with no lock held.
-    burrow_free_deferred(dead);
-    addrspace_settle(p->as);
+    vma_gone_finish(&gone);
     return rc == 0 ? 0 : -1;
 }
 
@@ -7366,13 +7365,12 @@ s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
         return -(s64)T_E_INVAL;
     if (!detach_in_window(vaddr_raw, length))
         return -(s64)T_E_NOSYS;
-    struct Burrow *dead = NULL;
+    struct vma_gone gone = { 0 };
     spin_lock(&p->as->lock);
     int rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
-                                 vaddr_raw, length, 0, &dead);
+                                 vaddr_raw, length, 0, &gone);
     spin_unlock(&p->as->lock);
-    burrow_free_deferred(dead);
-    addrspace_settle(p->as);
+    vma_gone_finish(&gone);
     return (s64)rc;
 }
 
@@ -7954,15 +7952,14 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
     // D-3c re-audit F5 [P1]: a MAP_FIXED exact-cover REPLACES an existing VMA,
     // whose Burrow may be a FILE image held only by that mapping, {h:0,m:1} (a
     // private image, vote 114 -- every unlatched 9P file -- or a cache bypass)
-    // whose free reaches a possibly-sleeping spoor_clunk. burrow_map_fixed hands
-    // that dead Burrow back via `fx_free` instead of freeing it under as->lock;
-    // we free it here, past the unlock (the F1 deferred-free pattern).
-    struct Burrow *fx_free = NULL;
+    // whose free reaches a possibly-sleeping spoor_clunk. burrow_map_fixed leaves
+    // that dead Burrow in `gone` instead of freeing it under as->lock; it is
+    // finished here, past the unlock (the F1 deferred-free pattern).
+    struct vma_gone gone = { 0 };
     spin_lock(&p->as->lock);
-    int rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &fx_free);
+    int rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &gone);
     spin_unlock(&p->as->lock);
-    if (fx_free) burrow_free_deferred(fx_free);
-    addrspace_settle(p->as);
+    vma_gone_finish(&gone);
     // OUTSIDE the lock, unlike the D-3a arm (task #193): the mapping holds the
     // Burrow alive on success, and on failure this is the last ref and dropping
     // it can reach the allocator.
@@ -8003,9 +8000,9 @@ s64 sys_mmap_fixed_anon_core(struct Proc *p, u64 addr, u64 length_raw, u32 pr,
     // D-3c re-audit F5: even the anon arm can replace an existing FILE mapping
     // (the old VMA at `addr` need not be anon), so the replaced Burrows are
     // deferred and freed past the unlock exactly as the file arm does.
-    struct Burrow *fx_free = NULL;
+    struct vma_gone gone = { 0 };
     spin_lock(&p->as->lock);
-    int rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &fx_free);
+    int rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &gone);
     if (rc == 0) {
         // B-1a: an anonymous mint's ceiling is RW whatever prot it starts at --
         // a FIXED PROT_NONE window (a guard, or a reservation ldso will raise)
@@ -8019,8 +8016,7 @@ s64 sys_mmap_fixed_anon_core(struct Proc *p, u64 addr, u64 length_raw, u32 pr,
         b = NULL;
     }
     spin_unlock(&p->as->lock);
-    if (fx_free) burrow_free_deferred(fx_free);
-    addrspace_settle(p->as);
+    vma_gone_finish(&gone);
     if (b) burrow_unref(b);                          // refused: the last ref
     if (rc != 0)                                     return (s64)rc;   // the surgery's -T_E_* (B-1a')
     return (s64)addr;
@@ -8994,11 +8990,12 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
 // still exactly what sits there. The caller dropped as->lock since the map,
 // and a sibling thread may have detached it and placed its own mapping at
 // the same VA: the weft clunk's identity guard (G-2 audit F1). Caller holds
-// as->lock.
-static void unmap_if_still_ours(struct Proc *p, struct Burrow *b, u64 va, size_t len) {
+// as->lock, and finishes `gone` after it.
+static void unmap_if_still_ours(struct Proc *p, struct Burrow *b, u64 va, size_t len,
+                                struct vma_gone *gone) {
     struct Vma *v = vma_lookup(p, va);
     if (v && v->burrow == b && v->vaddr_start == va && v->vaddr_end - va == len)
-        (void)burrow_unmap(p, va, len);
+        (void)burrow_unmap_gone_in(p->as, va, len, gone);
 }
 
 // The claim-and-map half of SYS_WEFT_MAP (after Tweft returned a share_id).
@@ -9035,12 +9032,13 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     struct retain_hold *mapped = NULL, *pinned = NULL;
     bool paid = kind >= 0 && retain_hold_new(burrow_retainee(v), p->account, &mapped) &&
                 retain_hold_new(burrow_retainee(v), p->account, &pinned);
-    retain_settle(&sharer);
     if (!paid) {
-        burrow_unref(v);
+        burrow_unref(v);                 // the sharer's pin, and only then its claim
+        retain_settle(&sharer);
         retain_hold_put(mapped);
         return kind < 0 ? -1 : -T_E_NOMEM;
     }
+    retain_settle(&sharer);
 
     size_t bsize = burrow_get_size(v);
 
@@ -9079,12 +9077,13 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     struct weft_binding *b = weft_kind_maponly(kind)
         ? weft_binding_alloc_maponly(v, va, (u32)bsize, p->pid)
         : weft_binding_alloc(v, va, (u32)bsize, ring_entries);
+    struct vma_gone gone = { 0 };
     if (!b) {
         spin_lock(&p->as->lock);
-        unmap_if_still_ours(p, v, va, bsize);
+        unmap_if_still_ours(p, v, va, bsize, &gone);
         spin_unlock(&p->as->lock);
+        vma_gone_finish(&gone);
         burrow_unref(v);
-        addrspace_settle(p->as);
         retain_hold_put(pinned);
         return -1;
     }
@@ -9099,10 +9098,10 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     if (!__atomic_compare_exchange_n(&priv->weft, &expected, b, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         spin_lock(&p->as->lock);
-        unmap_if_still_ours(p, v, va, bsize);
+        unmap_if_still_ours(p, v, va, bsize, &gone);
         spin_unlock(&p->as->lock);
+        vma_gone_finish(&gone);
         weft_binding_release(b);         // unrefs b->burrow (the pin) + frees b
-        addrspace_settle(p->as);
         return (s64)expected->guest_va;  // expected == the winner's live binding
     }
     // G-3 (R2-F3): a WEAVE binding enters the orphan reaper's registry so a
@@ -9437,7 +9436,7 @@ int sys_loom_register_buffers_for_proc(struct Proc *p, hidx_t loom_fd,
 }
 
 bool sys_loom_ring_detach(struct Proc *p, struct Loom *l, u64 ring_va, u32 ring_size) {
-    struct Burrow *dead = NULL;
+    struct vma_gone gone = { 0 };
     bool detached = false;
     spin_lock(&p->as->lock);
     // The exact mapping setup made, decided in the hold that removes it: a range
@@ -9448,9 +9447,9 @@ bool sys_loom_ring_detach(struct Proc *p, struct Loom *l, u64 ring_va, u32 ring_
     if (v && v->burrow == l->ring && v->vaddr_start == ring_va &&
         v->vaddr_end == ring_va + (u64)ring_size)
         detached = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
-                                       ring_va, ring_size, 0, &dead) == 0;
+                                       ring_va, ring_size, 0, &gone) == 0;
     spin_unlock(&p->as->lock);
-    burrow_free_deferred(dead);
+    vma_gone_finish(&gone);
     return detached;
 }
 

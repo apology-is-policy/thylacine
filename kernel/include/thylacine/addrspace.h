@@ -70,7 +70,6 @@
 struct Vma;
 struct KeyedVma;
 struct Burrow;
-struct retain_hold;
 
 struct AddrSpace {
     // Total lifetime references, including kernel descriptor pins. Accessed
@@ -214,19 +213,15 @@ struct AddrSpace {
     // on such a word had its address from the call that mapped it, so it sees the list
     // that call left.
     struct KeyedVma *keyed;
-
-    // The claims of the mappings that carry VMA_FLAG_RETAINS, by Burrow, and those of
-    // removed ones until addrspace_settle has settled them. Under lock.
-    struct retain_hold *holds;
 };
 
-_Static_assert(sizeof(struct AddrSpace) == 128,
-               "AddrSpace is 128 bytes: ref+lock (8) + pgtable_root (8) + "
+_Static_assert(sizeof(struct AddrSpace) == 120,
+               "AddrSpace is 120 bytes: ref+lock (8) + pgtable_root (8) + "
                "context_id (8) + vmas (8) + the three I-32 u32 axes + "
                "page_budget + page_peak + pgtable_pages + file_pages + "
                "guards_ever (32) + id (8) + caps_ever (8) + owners + "
                "private_rings (8) + paid_burrows (8) + family (8) + "
-               "shared_maps + quiesced (8) + keyed (8) + holds (8). "
+               "shared_maps + quiesced (8) + keyed (8). "
                "Growth is fine -- this assert is a drift alarm, not an ABI.");
 
 // Vote 122 (I-39; DEBUG-FS-DESIGN 3.4): the record of a share family, the
@@ -297,12 +292,6 @@ void addrspace_private_end(struct AddrSpace *as);
 // No Proc pointer is needed or permitted after its owner's lifetime ends.
 void addrspace_pin(struct AddrSpace *as);
 void addrspace_unpin(struct AddrSpace *as);
-
-// Settles the claims of the mappings that this thread has removed. Every caller that removed
-// one calls it after dropping as->lock and freeing what the removal handed back, while the
-// space cannot go: the pages must be let go before the account that paid for them stops.
-// Nobody else will: a claim left owed is fatal when the space goes.
-void addrspace_settle(struct AddrSpace *as);
 
 // Constructor/Proc owner count, excluding kernel pins. Use for process sharing
 // and last-process device quiescence, with the existing publication/exit proof.

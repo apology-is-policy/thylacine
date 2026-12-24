@@ -242,39 +242,44 @@ void test_retain_prepare_sets_aside_all_or_nothing(void) {
     TEST_ASSERT(test_retained_same(&was), "all given back");
 }
 
-// Private memory can grow once nobody else holds it, while the last claim on it is still
-// being settled. Everyone charged for it is charged for what it is now.
-void test_retain_a_grown_object_is_charged_at_its_size(void) {
+// The list has an entry for each account of each holder's chain, and one lock for the machine
+// is held while it is walked: once, however deep the claimer's own chain is.
+void test_retain_a_claim_walks_the_list_once(void) {
     struct test_retained was = test_retained_now();
-    struct MemoryAccount *p = account_child(account_root());
-    TEST_ASSERT(p != NULL, "a parent");
-    struct MemoryAccount *a = account_child(p), *b = account_child(p);
-    TEST_ASSERT(a != NULL && b != NULL, "two children");
+    enum { DEEP = ACCOUNT_MAX_DEPTH - 1, MORE = 6 };
+    struct MemoryAccount *deep[DEEP] = { NULL }, *more[MORE] = { NULL };
     struct retain_unit *obj = NULL;
-    take(&obj, 4, a);
-    struct retain_claim late = name(&obj, a);
-
-    take(&obj, 6, b);
-    TEST_EXPECT_EQ(kept(b), 6ull, "the new claim is for six pages");
-    TEST_EXPECT_EQ(kept(a), 6ull, "so is the one still to be settled");
-    TEST_EXPECT_EQ(kept(p), 6ull, "and the parent's");
-    retain_settle(&late);
-    TEST_EXPECT_EQ(kept(a), 0ull, "which gives back all it was charged");
-    TEST_EXPECT_EQ(kept(p), 6ull, "and leaves the other's");
-    drop(&obj, b);
-    take(&obj, 2, b);
-    TEST_EXPECT_EQ(kept(p), 2ull, "a smaller object with nobody left to charge");
-    late = name(&obj, b);
-    take(&obj, 1, a);
-    TEST_EXPECT_EQ(kept(b), 1ull, "and smaller again with somebody");
-    retain_settle(&late);
-    TEST_EXPECT_EQ(kept(p), 1ull, "who gives back that much");
-    drop(&obj, a);
-    TEST_EXPECT_EQ(kept(p), 0ull, "nothing held, nothing paid");
+    struct retainee r = { &obj, 2 };
+    bool made = true;
+    for (unsigned i = 0; i < DEEP; i++)
+        made = made && (deep[i] = account_child(i ? deep[i - 1] : account_root())) != NULL;
+    // The deepest claims first, so its chain is what a walk reaches last.
+    made = made && retain(r, deep[DEEP - 1]);
+    unsigned claimed = 0;
+    for (unsigned i = 0; made && i < MORE; i++)
+        if ((more[i] = account_child(account_root())) != NULL && retain(r, more[i])) claimed++;
+    u64 all = test_retained_now().members - was.members, again = 0, back = 0;
+    if (made) {
+        (void)retain_walked_for_test(true);
+        made  = retain(r, deep[DEEP - 1]);
+        again = retain_walked_for_test(true);
+        struct retain_claim c = retain_name(r, deep[DEEP - 1]);
+        retain_settle(&c);
+        back  = retain_walked_for_test(false);
+        c = retain_name(r, deep[DEEP - 1]);
+        retain_settle(&c);
+    }
+    for (unsigned i = 0; i < claimed; i++) {
+        struct retain_claim c = retain_name(r, more[i]);
+        retain_settle(&c);
+    }
     retain_object_gone(&obj);
-    account_unref(a);
-    account_unref(b);
-    account_unref(p);
+    for (unsigned i = 0; i < MORE; i++) if (more[i]) account_unref(more[i]);
+    for (unsigned i = DEEP; i-- > 0;) if (deep[i]) account_unref(deep[i]);
+    TEST_ASSERT(made && claimed == MORE, "sixteen levels and six neighbours claim one object");
+    TEST_EXPECT_EQ(all, (u64)(ACCOUNT_MAX_DEPTH + MORE), "one membership for each account, the root's shared");
+    TEST_EXPECT_EQ(again, all, "a claim looks at each once");
+    TEST_EXPECT_EQ(back, all, "and so does a settle");
     TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
@@ -376,54 +381,32 @@ void test_retain_a_hold_is_one_claim_for_many(void) {
     TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
-// What an address space keeps for its mappings: the last piece of one goes under the space's
-// lock, and the claim is settled after it.
+// What a removal of mappings hands back: the last piece of one goes under the space's lock,
+// and its claim is settled after that and after the pages.
 void test_retain_a_list_owes_what_lost_its_last(void) {
     struct test_retained was = test_retained_now();
     struct MemoryAccount *a = account_child(account_root());
     TEST_ASSERT(a != NULL, "an account");
     struct retain_unit *x = NULL, *y = NULL;
-    struct retain_hold *list = NULL, *h[5] = { NULL };
-    // Two maps of x, one of y, and z at x's address after x has gone.
+    struct retain_hold *owed = NULL, *other = NULL, *h[2] = { NULL };
     TEST_ASSERT(retain_hold_new((struct retainee){ &x, 3 }, a, &h[0]) &&
-                retain_hold_new((struct retainee){ &x, 3 }, a, &h[1]) &&
-                retain_hold_new((struct retainee){ &y, 4 }, a, &h[2]), "three holds");
-    for (unsigned i = 0; i < 3; i++) retain_list_file(&list, h[i], i < 2 ? &x : &y);
-    TEST_EXPECT_EQ(kept(a), 7ull, "for two objects");
-
-    retain_list_more(list, &x);
-    retain_list_less(list, &x, a);
-    retain_list_less(list, &x, a);
-    retain_settle_owed(retain_list_owed(&list, a));
-    TEST_EXPECT_EQ(kept(a), 7ull, "one of three mappings of x is left");
-    retain_list_less(list, &y, &y);
-    retain_list_less(list, &x, a);
+                retain_hold_new((struct retainee){ &y, 4 }, a, &h[1]), "two holds");
+    retain_hold_drop(NULL, &owed);
+    TEST_ASSERT(owed == NULL, "no claim, nothing owed");
+    retain_hold_drop(retain_hold_get(h[0]), &owed);
+    TEST_ASSERT(owed == NULL && kept(a) == 7u, "another piece still has it");
+    retain_hold_drop(h[0], &owed);
     retain_object_gone(&x);
-    TEST_EXPECT_EQ(kept(a), 7ull, "both are owed and paid for");
-    struct retain_hold *theirs = retain_list_owed(&list, &y);
-    TEST_ASSERT(theirs == h[2] && retain_list_owed(&list, &y) == NULL,
-                "whoever removed y's mapping owes that one and no other");
-    TEST_EXPECT_EQ(kept(a), 7ull, "and pays until it is settled");
-    retain_settle_owed(theirs);
-    TEST_EXPECT_EQ(kept(a), 3ull, "x is owed by somebody who may still be freeing it");
-
-    TEST_ASSERT(retain_hold_new((struct retainee){ &x, 9 }, a, &h[3]), "another object there");
-    retain_list_file(&list, h[3], &x);
-    retain_list_more(list, &x);
-    retain_list_less(list, &x, a);
-    struct retain_hold *owed = retain_list_owed(&list, a);
-    TEST_ASSERT(list == h[3], "the live hold stays");
+    TEST_ASSERT(owed == h[0] && kept(a) == 7u, "the last is owed and paid for");
+    retain_hold_drop(h[1], &other);
+    retain_settle_owed(other);
+    TEST_EXPECT_EQ(kept(a), 3ull, "another removal settles its own and not this");
+    TEST_ASSERT(retain_hold_new((struct retainee){ &x, 9 }, a, &h[1]), "another object there");
+    retain_hold_drop(h[1], &owed);
+    TEST_EXPECT_EQ(kept(a), 12ull, "two are owed");
     retain_settle_owed(owed);
-    TEST_EXPECT_EQ(kept(a), 9ull, "and the owed one is settled");
-    TEST_ASSERT(retain_list_owed(&list, a) == NULL, "once");
-    // An owed hold in front of a live one for the same object is passed over.
-    TEST_ASSERT(retain_hold_new((struct retainee){ &x, 9 }, a, &h[4]), "a second map of it");
-    retain_list_file(&list, h[4], &x);
-    retain_list_less(list, &x, a);
-    retain_list_less(list, &x, a);
-    retain_settle_owed(retain_list_owed(&list, a));
-    TEST_ASSERT(list == NULL, "an empty list");
-    TEST_EXPECT_EQ(kept(a), 0ull, "and nothing paid");
+    TEST_EXPECT_EQ(kept(a), 0ull, "and settled together");
+    retain_settle_owed(NULL);
     retain_object_gone(&x);
     retain_object_gone(&y);
     account_unref(a);

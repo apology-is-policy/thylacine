@@ -26,8 +26,6 @@
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
-#include <thylacine/sched.h>
-#include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
 
@@ -261,23 +259,9 @@ void test_dma_map_proc_free_releases_kobj(void) {
                    "kobj freed after proc_free walks VMAs + Burrows");
 }
 
-static volatile bool g_peer_exited;
-static void peer_settles(void *as) {
-    addrspace_settle(as);
-    test_kthread_park_terminal(&g_peer_exited);
-}
-// False when the peer may still be running, and so using `as`.
-static bool settled_by_a_peer(struct AddrSpace *as) {
-    g_peer_exited = false;
-    struct Thread *t = test_kthread_create_with_arg(peer_settles, as);
-    if (!t) return false;
-    ready(t);
-    return test_kthread_join_free(t, &g_peer_exited);
-}
-
 // A driver's buffer costs its account once, whatever names it: a handle, a mapping, the
 // pieces a mapping is cut into (SHARED-MEMORY-ACCOUNTING.md section 16).
-static const char *dma_retention(struct Proc *p, const struct MemoryAccount *mine, bool *stuck) {
+static const char *dma_retention(struct Proc *p, const struct MemoryAccount *mine) {
     const char *error = NULL;
     const u64 at = 0x140000000ull, len = TEST_DMA_SIZE_4PAGE;
     struct KObj_DMA *kd = kobj_dma_create(len, NULL);
@@ -333,18 +317,17 @@ static const char *dma_retention(struct Proc *p, const struct MemoryAccount *min
     DR(h >= 0, "its handle");
     kd = NULL;
     DR(sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) >= 0 && handle_close(p, h) == 0, "mapped alone");
-    struct Burrow *dead = NULL;
+    struct vma_gone gone = { 0 }, other = { 0 };
     spin_lock(&p->as->lock);
-    int gone = vma_detach_range_in(p->as, true, p, at, len, 0, &dead);
+    int rc = vma_detach_range_in(p->as, true, p, at, len, 0, &gone);
     spin_unlock(&p->as->lock);
-    *stuck = !settled_by_a_peer(p->as);
-    if (*stuck) return "a peer that settles";
+    bool left = gone.burrows && gone.owed;
+    vma_gone_finish(&other);                            // as a close among the frees would
     u64 due = PAID;
-    burrow_free_deferred(dead);
-    addrspace_settle(p->as);
-    DR(gone == 0 && dead, "removed, and its pages not yet freed");
-    DR(due == 4u, "a peer leaves the claim to the thread that is freeing them");
-    DR(PAID == 0u, "which settles it");
+    vma_gone_finish(&gone);
+    DR(rc == 0 && left, "removed, with its pages and its claim still to go");
+    DR(due == 4u, "nobody else's removal settles it");
+    DR(PAID == 0u && !gone.burrows && !gone.owed, "its own does, once");
 
     // And with the Proc: a handle, a whole mapping and the pieces of another buffer.
     kd = kobj_dma_create(len, NULL);
@@ -368,9 +351,7 @@ void test_dma_buffer_pays_retention(void) {
     struct Proc *p = proc_alloc();
     if (p && mine) test_proc_adopt(p, mine);
     if (p) p->caps = CAP_HW_CREATE;
-    bool stuck = false;
-    const char *error = p && mine ? dma_retention(p, mine, &stuck) : "a Proc and its account";
-    TEST_ASSERT(!stuck, error);
+    const char *error = p && mine ? dma_retention(p, mine) : "a Proc and its account";
     if (p) test_proc_free_drained(p);
     u64 left = mine ? account_used(mine, CLASS_RETAIN) : 0u;
     if (mine) account_unref(mine);

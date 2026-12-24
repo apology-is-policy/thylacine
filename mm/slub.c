@@ -306,6 +306,12 @@ static void cache_free_locked(struct kmem_cache *c, void *obj, struct page *slab
     }
 }
 
+struct kmem_cache *kmem_cache_of(const void *obj) {
+    struct page *slab = pa_to_page(kva_to_pa(obj));
+    if (!(slab->flags & PG_SLAB)) extinction("kmem_cache_of: not an object of any cache");
+    return slab->holder.slab_cache;
+}
+
 void kmem_cache_free(struct kmem_cache *c, void *obj) {
     if (!obj) return;
     // P3-Bb: obj is a kernel direct-map VA; convert to PA via kva_to_pa

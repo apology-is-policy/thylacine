@@ -25,18 +25,17 @@
 #define LP_CHECK(x, msg) do { if (!(x)) { error = msg; goto done; } } while (0)
 
 // The charge-settling range detach, with the discipline vma_detach_range_in
-// requires: as->lock held across the call, and the returned chain of Burrows
-// whose last mapping went handed to burrow_free_deferred AFTER the unlock,
-// because a FILE Burrow's free may sleep. `payer` is what makes this settle at
+// requires: as->lock held across the call, and what the removal leaves
+// finished AFTER the unlock, because a FILE Burrow's free may sleep. `payer` is what makes this settle at
 // all -- passing NULL settles nothing and leaves an eager region charged, which
 // is the safe direction and the wrong one for this fixture.
 static bool lp_detach_settling(struct Proc *p, u64 vaddr, u32 length) {
-    struct Burrow *dead = NULL;
+    struct vma_gone gone = { 0 };
     spin_lock(&p->as->lock);
     int rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
-                                 vaddr, (u64)length, 0, &dead);
+                                 vaddr, (u64)length, 0, &gone);
     spin_unlock(&p->as->lock);
-    burrow_free_deferred(dead);
+    vma_gone_finish(&gone);
     return rc == 0;
 }
 
