@@ -5,6 +5,10 @@
 #             in the window at that size; its line to the Mac is up; macOS has run it as it runs an
 #             app, and not as work in the background; SIGTERM ends the app as Quit does, and with it
 #             the helper and the line's directory. The guest's console is in the log.
+#   gl        the same guest drawing by OpenGL (--gl): its frames come on surfaces and nothing copies
+#             them, and the picture is the one the guest draws without, the right way up and with its
+#             colours in their places;
+#   gl-memory the same where a frame cannot come on a surface: it comes through memory;
 #   restart   the helper is killed: the app says that the machine stopped and asks, Restart is pressed, and
 #             the second guest boots, is shown, and is not run in the background either;
 #   stopped   the same with nobody to answer: the app ends with 3, soon, and says why. With a question
@@ -24,7 +28,7 @@
 #   off       a guest that powers off closes the app;
 #   line      no machine and no window, the line to the Mac alone: SIGTERM ends it as any program.
 # A window opens for each but the last and does not take focus. One guest at a time, but for `twice`.
-# `boot`, `restart` and `full` wait for a guest to have booted, which takes one that runs its tests at each
+# `boot`, the two of `gl`, `restart` and `full` wait for a guest to have booted, which takes one that runs its tests at each
 # boot a minute or two, and `lost` for one that writes.
 #
 #   macrunner/app/test/boot.sh <build directory> [<leg>...]    exit 0 pass, 1 fail
@@ -37,7 +41,7 @@ bundle=${THYLACINE_MAC_BUNDLE:-$repo/build/macrunner/Thylacine.app}
 app=$bundle/Contents/MacOS/Thylacine
 helper=$bundle/Contents/XPCServices/thylacine-vmm.xpc/Contents/MacOS/thylacine-vmm
 build=${1:?usage: boot.sh <build directory> [<leg>...]}; shift
-legs=${*:-boot restart stopped orphan twice refused full lost off line}
+legs=${*:-boot gl gl-memory restart stopped orphan twice refused full lost off line}
 BOOT=${THYLACINE_BOOT_WAIT:-240}    # seconds a guest may take to say that it has booted
 LONG=$((2 * BOOT + 60))             # what no run of the app takes: its own end if this test is gone
 SOON=5  # seconds the app may take to say that its machine is gone, which it hears at once: one that kept
@@ -152,6 +156,51 @@ PY
     [ "$colours" -ge 8 ] || bad "the picture has $colours colours: nothing is drawn"
     echo "      $leg: told $told, picture $texture, $colours colours"
 }
+way() { # <name> <words>: how the last picture came
+    local came; came=$(sed -n 's/^finish: .*, pixels \(.*\), pointer .*/\1/p' "$d/$1.err" | tail -1)
+    [ "$came" = "$2" ] || bad "the picture came ${came:-in no way that was said}, not $2"
+}
+like_plain() { # <name>: the picture against the one a guest that draws without OpenGL has
+    local plain=$work/boot/a.ppm
+    if [ ! -s "$plain" ]; then
+        plain=$d/plain.ppm
+        start plain --exit-after $LONG --dump "$plain"
+        boots plain "no boot without OpenGL" || return
+        sleep 3; quit; ends_with 15 0
+    fi
+    # By the console's lines of text: most of a picture is ground, which is the same upside down or
+    # with other colours, and one more line above moves all that follow. Lines with a number that is
+    # another at each boot are not found.
+    local cell; cell=$(LC_ALL=C sed -n 's/^aurora: console up .* cell [0-9]*x\([0-9]*\)).*/\1/p' "$d/$1/console.log" | head -1)
+    [ -n "$cell" ] || { bad "the guest's console does not say how tall its lines are"; return; }
+    python3 - "$plain" "$d/$1.ppm" "$cell" <<'PY' || bad "the picture is not the one that is drawn without OpenGL"
+import sys
+
+def picture(path):
+    kind, size, most, rows = open(path, "rb").read().split(b"\n", 3)
+    w, h = map(int, size.split())
+    assert (kind, most, len(rows)) == (b"P6", b"255", w * h * 3), path
+    return w, h, rows
+
+(w, h, a), (w2, h2, b) = picture(sys.argv[1]), picture(sys.argv[2])
+cell = int(sys.argv[3])
+if (w, h) != (w2, h2):
+    sys.exit(f"      {w}x{h} without OpenGL and {w2}x{h2} with it")
+
+def lines(rows):
+    step = w * 3 * cell
+    cut = (rows[at : at + step] for at in range(0, len(rows) - step + 1, step))
+    return {line for line in cut if line != line[:3] * (w * cell)}
+
+said = lines(a)
+turned = b"".join(b[y * w * 3 : (y + 1) * w * 3] for y in reversed(range(h)))
+swapped = bytearray(b)
+swapped[0::3], swapped[2::3] = b[2::3], b[0::3]
+upright, turned, swapped = (len(said & lines(p)) for p in (b, turned, bytes(swapped)))
+print(f"      of {len(said)} lines, {upright} are there with OpenGL; upside down {turned}, red for blue {swapped}")
+sys.exit(0 if len(said) >= 20 and upright * 3 >= len(said) * 2 else 1)
+PY
+}
 clean_console() { ! grep -aE 'EXTINCTION' "$d/$1"/console.log* || bad "the guest went extinct"; }
 
 leg_boot() {
@@ -164,6 +213,13 @@ leg_boot() {
     grep -q 'connected' "$d/a.line" || bad "the line to the Mac was never up"
     [ "$(stat -f %Lp "$d/a/console.log")" = 600 ] || bad "the console's log is open to others: $(stat -f %Sp "$d/a/console.log")"
 }
+by_gl() { # <words>: a guest that draws by OpenGL, whose frames come that way
+    start a --gl --exit-after $LONG --dump "$d/a.ppm"
+    boots a "no boot in $BOOT s" || return
+    sleep 3; quit; ends_with 15 0; shown a; way a "$1"; clean_console a; nothing_left; like_plain a
+}
+leg_gl() { by_gl "on a surface"; }
+leg_gl-memory() { THYLACINE_NO_SURFACE=1 by_gl "mapped"; }
 leg_restart() {
     start a --exit-after $LONG --dump "$d/a.ppm" --answer Restart
     until_true 20 runs a || { bad "no first guest"; return; }

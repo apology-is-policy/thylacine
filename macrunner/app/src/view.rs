@@ -5,9 +5,10 @@ use std::collections::HashSet;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
@@ -32,14 +33,15 @@ use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
     MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLSamplerDescriptor,
-    MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect, MTLSize, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureUsage,
-    MTLViewport,
+    MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect, MTLSize, MTLStorageMode,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureSwizzle, MTLTextureSwizzleChannels,
+    MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalDrawable, CAMetalLayer};
 
 use crate::display::{pixels, Display, Input, Order, Pixels, Place, Pointer, Rect, UiInfo};
 use crate::keymap;
+use crate::surfaces::{Frame, Surface};
 
 const SHADERS: &str = r#"
 #include <metal_stdlib>
@@ -69,12 +71,31 @@ struct Renderer {
     nearest: Retained<ProtocolObject<dyn MTLSamplerState>>,
     linear: Retained<ProtocolObject<dyn MTLSamplerState>>,
     layer: Retained<CAMetalLayer>,
-    texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    texture: Option<Texture>,
+    frame: Option<Arc<Frame>>, // whose the texture is, if it is a surface's
+    surfaces: Vec<(Arc<Surface>, Texture)>,
     serial: u64,
     tex_size: (u32, u32),
     tex_order: Order,
     drawable_size: (u32, u32),
-    mapped: bool, // whether the last upload read QEMU's memory or a copy it sent
+    way: Way,
+}
+
+// How the picture came here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    Messages, // in what QEMU sent
+    Mapped,   // read from QEMU's memory
+    Surface,  // not copied: the texture is what OpenGL drew into
+}
+impl Way {
+    fn said(self) -> &'static str {
+        match self {
+            Way::Messages => "in the messages",
+            Way::Mapped => "mapped",
+            Way::Surface => "on a surface",
+        }
+    }
 }
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -535,11 +556,13 @@ impl Renderer {
             linear,
             layer,
             texture: None,
+            frame: None,
+            surfaces: Vec::new(),
             serial: 0,
             tex_size: (0, 0),
             tex_order: Order::Bgrx,
             drawable_size: (0, 0),
-            mapped: false,
+            way: Way::Messages,
         })
     }
 
@@ -554,6 +577,47 @@ impl Renderer {
         };
         d.setSwizzle(swizzle(order));
         self.device.newTextureWithDescriptor(&d)
+    }
+
+    // The texture that is a surface. One is made for each surface, once; those of surfaces that
+    // nobody else has any more are let go of.
+    fn texture_of(&mut self, surface: &Arc<Surface>) -> Option<Texture> {
+        if let Some((_, texture)) = self.surfaces.iter().find(|(s, _)| Arc::ptr_eq(s, surface)) {
+            return Some(texture.clone());
+        }
+        self.surfaces.retain(|(s, _)| Arc::strong_count(s) > 1);
+        let io = surface.io();
+        let d = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::BGRA8Unorm,
+                io.width(),
+                io.height(),
+                false,
+            )
+        };
+        d.setStorageMode(MTLStorageMode::Shared);
+        let texture = self
+            .device
+            .newTextureWithDescriptor_iosurface_plane(&d, io, 0)?;
+        self.surfaces.push((surface.clone(), texture.clone()));
+        Some(texture)
+    }
+
+    // Show a frame where it is. Letting go of the one before it gives its surface back to QEMU,
+    // as soon as the graphics chip has done with it too (`present`).
+    fn show_frame(&mut self, frame: Arc<Frame>, size: (u32, u32), serial: u64) -> bool {
+        if self.frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &frame)) {
+            return false;
+        }
+        let had = self.texture.is_some();
+        self.texture = self.texture_of(&frame.surface);
+        self.serial = serial;
+        self.tex_order = Order::Bgrx;
+        self.way = Way::Surface;
+        let shown = self.texture.is_some();
+        self.tex_size = if shown { size } else { (0, 0) };
+        self.frame = shown.then_some(frame);
+        had || shown
     }
 
     // Bring the texture up to the scanout. Returns whether anything changed on screen.
@@ -574,10 +638,22 @@ impl Renderer {
             s.damage = None;
             self.serial = 0;
             self.tex_size = (0, 0);
+            self.frame = None;
             return self.texture.take().is_some();
         };
-        let fits =
-            self.texture.is_some() && self.tex_size == (sc.w, sc.h) && self.tex_order == sc.order;
+        if let Pixels::Surface(frame) = &sc.pixels {
+            let (frame, size, serial) = (frame.clone(), (sc.w, sc.h), sc.serial);
+            s.damage = None;
+            drop(s);
+            let changed = self.show_frame(frame, size, serial);
+            stats.uploads += changed as u64;
+            return changed;
+        }
+        // A surface's texture is the helper's to draw into, and nothing is copied over it.
+        let fits = self.texture.is_some()
+            && self.frame.is_none()
+            && self.tex_size == (sc.w, sc.h)
+            && self.tex_order == sc.order;
         // A machine that is started again counts its scanouts from one, so the number alone may be
         // that of the last machine's.
         let fresh = sc.serial != self.serial || !fits;
@@ -599,6 +675,7 @@ impl Renderer {
             self.tex_size = if made.is_some() { (w, h) } else { (0, 0) };
             self.tex_order = order;
             self.texture = made;
+            self.frame = None;
             if self.texture.is_none() {
                 return had;
             }
@@ -630,19 +707,24 @@ impl Renderer {
             return false;
         }
         let stride = sc.stride as usize;
-        self.mapped = matches!(sc.pixels, Pixels::Mapped(_));
-        let copied = match &sc.pixels {
+        let (way, copied) = match &sc.pixels {
             // A mapping outlives the lock through its own reference, so the display thread (and with it
             // QEMU's main loop) is not held for the length of the copy.
             Pixels::Mapped(region) => {
                 let region = region.clone();
                 drop(s);
                 // SAFETY: the mapping is `len` bytes and lives until `region` is dropped below.
-                unsafe { replace(tex, region.as_ptr(), region.len(), stride, r) }
+                let copied = unsafe { replace(tex, region.as_ptr(), region.len(), stride, r) };
+                (Way::Mapped, copied)
             }
-            // SAFETY: the buffer cannot change or move while the lock is held.
-            Pixels::Owned(buf) => unsafe { replace(tex, buf.as_ptr(), buf.len(), stride, r) },
+            Pixels::Owned(buf) => {
+                // SAFETY: the buffer cannot change or move while the lock is held.
+                let copied = unsafe { replace(tex, buf.as_ptr(), buf.len(), stride, r) };
+                (Way::Messages, copied)
+            }
+            Pixels::Surface(_) => return false, // shown above, and not copied
         };
+        self.way = way;
         if !copied {
             return false;
         }
@@ -786,6 +868,9 @@ impl Renderer {
             return false;
         };
         self.draw(&cmd, &drawable.texture(), self.drawable_size);
+        if let Some(frame) = &self.frame {
+            hold_until_done(&cmd, frame.clone());
+        }
         cmd.presentDrawable(ProtocolObject::from_ref(&*drawable));
         cmd.commit();
         true
@@ -833,6 +918,17 @@ impl Renderer {
         }
         Some((w, h, rgb))
     }
+}
+
+// Keep a frame until the graphics chip has done what is in `cmd`, which reads it.
+fn hold_until_done(cmd: &ProtocolObject<dyn MTLCommandBuffer>, frame: Arc<Frame>) {
+    let frame = Mutex::new(Some(frame));
+    let done = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        frame.lock().unwrap().take();
+    });
+    // SAFETY: a block, which the command buffer keeps a reference of its own to. It is run on a
+    // thread of Metal's, and what it holds may be let go of on any.
+    unsafe { cmd.addCompletedHandler(RcBlock::as_ptr(&done)) };
 }
 
 pub struct Ivars {
@@ -2392,11 +2488,7 @@ impl GuestView {
                 iv.presented.get(),
                 r.tex_size.0,
                 r.tex_size.1,
-                if r.mapped {
-                    "mapped"
-                } else {
-                    "in the messages"
-                },
+                r.way.said(),
                 pointer
             );
             if iv.opts.print_stats {
@@ -2517,7 +2609,8 @@ impl GuestView {
 mod tests {
     use super::{
         button_code, fit, guest_motion, guest_pixel, lag_said, notches, place, pointer_scale,
-        replace, stale_at, stamp, uptime, Lag, Renderer, Stats, LAG_MOST, LAG_SPAN, STALE_WITHIN,
+        replace, stale_at, stamp, uptime, Lag, Renderer, Stats, Way, LAG_MOST, LAG_SPAN,
+        STALE_WITHIN,
     };
     use crate::display::{pixels, Display, Order, Pointer, Rect};
     use objc2::runtime::ProtocolObject;
@@ -3245,6 +3338,75 @@ mod tests {
         assert!(!r.upload_with(&display, &mut stats, |_, _, _, _| None));
         assert!(r.upload(&display, &mut stats));
         assert_eq!((r.tex_size, r.serial), ((8, 4), 4));
+    }
+
+    #[test]
+    fn a_frame_on_a_surface_is_shown_where_it_is_and_given_back_when_it_is_done_with() {
+        use crate::surfaces::tests::{all_are, surface, write};
+        use crate::surfaces::Frame;
+        let Ok(mut r) = Renderer::new() else {
+            eprintln!("no Metal device: not tried");
+            return;
+        };
+        let (display, _sent) = Display::detached();
+        let mut stats = Stats::default();
+        let (back, given_back) = std::sync::mpsc::channel();
+        let given = || given_back.try_iter().collect::<Vec<u32>>();
+        let frame = |id: u32, s: &Arc<_>| Frame::new(id, Arc::clone(s), back.clone());
+        let picture = |v: u8| vec![v; 16 * 8 * 4];
+        let one = Arc::new(surface(16, 8, 0x11));
+        let two = Arc::new(surface(16, 8, 0x22));
+
+        display.set_frame(frame(1, &one), 16, 8);
+        assert!(r.upload(&display, &mut stats));
+        assert_eq!((r.tex_size, r.way), ((16, 8), Way::Surface));
+        let shown = r.texture.clone().unwrap();
+        assert_eq!(read(&shown, 16, 8), picture(0x11));
+        assert_eq!(stats.upload_px, 0);
+        // The same frame looked at again is no news.
+        assert!(!r.upload(&display, &mut stats));
+
+        // The chip still reads the first when the second takes its place on the glass: the first
+        // goes back when the chip is done, and not before.
+        let cmd = r.queue.commandBuffer().unwrap();
+        super::hold_until_done(&cmd, r.frame.clone().unwrap());
+        display.set_frame(frame(2, &two), 16, 8);
+        assert!(given().is_empty());
+        assert!(r.upload(&display, &mut stats));
+        assert_eq!(read(r.texture.as_ref().unwrap(), 16, 8), picture(0x22));
+        assert!(given().is_empty());
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        let long = std::time::Duration::from_secs(20);
+        assert_eq!(given_back.recv_timeout(long), Ok(1));
+
+        // What is drawn into a surface that comes again is what its texture has, with no other made.
+        write(&one, 0x33);
+        display.set_frame(frame(1, &one), 16, 8);
+        assert!(r.upload(&display, &mut stats));
+        assert!(std::ptr::eq(&*shown, &**r.texture.as_ref().unwrap()));
+        assert_eq!(read(&shown, 16, 8), picture(0x33));
+        assert_eq!(given(), [2]);
+
+        // A plain scanout of the same size is copied, and not into the surface.
+        display.set_owned(16, 8, Order::Bgrx, picture(0x44));
+        assert!(r.upload(&display, &mut stats));
+        assert_eq!(r.way, Way::Messages);
+        assert_eq!(read(r.texture.as_ref().unwrap(), 16, 8), picture(0x44));
+        assert_eq!(given(), [1]);
+        assert!(all_are(&one, 0x33));
+
+        // A size later the textures of surfaces that are gone are gone too.
+        drop((one, two));
+        let three = Arc::new(surface(32, 8, 0x55));
+        display.set_frame(frame(3, &three), 32, 8);
+        assert!(r.upload(&display, &mut stats));
+        assert_eq!((r.tex_size, r.surfaces.len()), ((32, 8), 1));
+        // And a screen that is off lets go of the last.
+        display.shared.lock().unwrap().scanout = None;
+        assert!(r.upload(&display, &mut stats));
+        assert!(r.texture.is_none());
+        assert_eq!(given(), [3]);
     }
 
     #[test]

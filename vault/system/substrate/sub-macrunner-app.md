@@ -7,6 +7,7 @@ code:
   - macrunner/app/src/main.rs
   - macrunner/app/src/view.rs
   - macrunner/app/src/display.rs
+  - macrunner/app/src/surfaces.rs
   - macrunner/app/src/keymap.rs
   - macrunner/app/test/headless.sh
   - macrunner/app/test/as_guest.py
@@ -35,7 +36,9 @@ between. It starts its own QEMU, hidden in the app's bundle
 
 - **`thylacine-mac --boot <build directory>`** starts a machine on that
   directory's images and shows it. `--cpus` (4; 1 to 8), `--memory` in MiB
-  (2048), `--silent` (a sound device that plays to nobody), `--logs <directory>`
+  (2048), `--silent` (a sound device that plays to nobody), `--gl` (the guest
+  draws by OpenGL, on the Mac's graphics chip; off by default,
+  `docs/GPU-DESIGN.md` 9.2), `--logs <directory>`
   (`~/Library/Logs/Thylacine`), `--boot-word <word>` (one more for the guest's
   boot arguments, as often as given). It serves the line to the Mac without
   being asked, at `--mac-line`'s path or at one of its own. A test has
@@ -226,7 +229,8 @@ between. It starts its own QEMU, hidden in the app's bundle
   it meant only if that is the pixel the view sent for it, and otherwise as
   what it meant and what was sent; the steps are apart because a compositor
   says where its pointer is once a frame); `THYLACINE_NO_MAP=1`, which stops
-  the listener advertising `Unix.Map`; and `THYLACINE_ECHO_POINTER=1`, which
+  the listener advertising `Unix.Map`; `THYLACINE_NO_SURFACE=1`, which does the
+  same for the surfaces of OpenGL's frames; and `THYLACINE_ECHO_POINTER=1`, which
   prints each place QEMU gives for the guest's pointer (`MouseSet`), for a
   test that wants to see where an event landed. A thread of its own prints
   them, so that a reader of the app's output that stalls holds up no frame;
@@ -433,7 +437,7 @@ the window's thread must never wait for QEMU. Both interfaces are served with
 `spawn = false`, so one call is finished before the next is looked at: a
 scanout and the updates to it only mean something in the order QEMU sent them.
 
-**The scanout arrives one of two ways.** `Listener.Unix.Map.ScanoutMap(fd,
+**The scanout arrives one of three ways.** `Listener.Unix.Map.ScanoutMap(fd,
 offset, width, height, stride, format)`: the app checks the geometry, checks
 with `fstat` that the file holds the frame (`offset + (height - 1) * stride +
 4 * width` bytes: the last row has no padding to count, which a frame at the
@@ -445,12 +449,30 @@ damaged rectangle; it is cut to the surface, unioned into one pending rectangle
 and a `dirty` flag is set. An `Update` whose pixels are in another byte order
 than the scanout's is not copied in.
 
+**The third is a surface**, for a frame that OpenGL drew in a machine of the
+app's own. The helper sends each IOSurface once, over XPC, with its number
+([[sub-mac-app-machine]]); `Listener.Darwin.IOSurface.ScanoutIOSurface(id,
+width, height)` then says that a finished frame is in one, and QEMU leaves that
+surface alone until the signal `ReleaseIOSurface(id)`. The two ways are not
+ordered against each other, so a frame waits for its surface, half a second at
+most: QEMU waits a second for the answer to `ScanoutMap`, which may be behind
+it. A `Frame` stands for the turn: it gives its surface back when it is dropped,
+and its holders are the scanout, the renderer, and each command buffer that
+reads it, until Metal says that is done. Every path out of the call goes
+through a `Frame` or gives the number back by hand, because with all three
+surfaces away the guest's drawing stops. A frame that is replaced before a tick
+drew it goes back then, so a window that is hidden, which has no ticks, stops
+nobody. With each surface the helper says the first number still in use, and
+the app lets go of those below it: a guest decides how often its size changes,
+and sizes alone do not tell an old surface from a new one of the same size.
+
 **A frame.** Both the upload and the presentation run from a display-link
 tick. With the flag set, the main thread uploads the pending rectangle into a
 `BGRA8Unorm` texture (`replaceRegion`, straight from QEMU's memory or from the
 copy, `stride` bytes a row). The texture is made for the scanout's byte order:
 its swizzle says which stored byte each colour is read from, so the bytes are
-never rearranged. It then draws one triangle that covers the target through
+never rearranged. A frame on a surface is not copied: the texture is the
+surface's own, made once for each. It then draws one triangle that covers the target through
 a letterboxed viewport, and presents through a `CAMetalLayer` tagged sRGB. If
 the layer has no drawable to give, the frame stays owed and the next tick tries
 again. A display link does not tick while the display sleeps (0 ticks in 4 s
@@ -585,13 +607,16 @@ cannot hold, is cut to the alpha before AppKit sees it.
 
 ## Data structures
 
-`display::Shared` (one mutex): the current `Scanout` (`Pixels::Mapped(Arc<Region>)`
-or `Pixels::Owned(Vec<u8>)`, width, height, stride, its byte `Order`, and a
+`display::Shared` (one mutex): the current `Scanout` (`Pixels::Mapped(Arc<Region>)`,
+`Pixels::Owned(Vec<u8>)` or `Pixels::Surface(Arc<Frame>)`, width, height, stride, its byte `Order`, and a
 serial that changes with every scanout the guest sets), the pending damage rectangle, the guest's
 `Pointer`, whether it is shown and where the guest last said it has it, and two counters. `Region` is a mapping
 (its base, its length, and where in it the frame starts) and unmaps on drop.
-`view::Renderer` holds the Metal objects, the texture and the size and byte
-order it was made for, and the guest's pointer as the pass draws it (`Drawn`); `view::Worn` the `NSCursor` and what it was made from;
+`surfaces::Surfaces` (its own mutex and condition) is one machine's surfaces by
+number and the first number in use. `view::Renderer` holds the Metal objects, the texture and the size and byte
+order it was made for, the `Frame` it shows if it is a surface's, the textures of
+the surfaces it has seen (those nobody else holds are dropped when another is
+made), and the guest's pointer as the pass draws it (`Drawn`); `view::Worn` the `NSCursor` and what it was made from;
 `keymap::Held` the keys that are down. `display::Hands`, the input
 thread's alone, is the monitor and what the attach found out (whether events
 are addressed to the display, whether the tablet is bound to it), whether
@@ -624,7 +649,11 @@ how many were, and the timer that waits for the size to stand.
   reference.
 - A frame is presented without waiting for the GPU, and the next upload writes
   the same texture. A frame still being drawn can show part of the next one's
-  pixels; the next frame is whole.
+  pixels; the next frame is whole. A frame on a surface has neither fault: it is
+  whole when it is told, and nobody draws there until it is given back.
+- A `Frame` is dropped on whichever thread lets go last, one of Metal's among
+  them. It only puts its number into a channel; the thread `surfaces` sends the
+  signals, so nobody who lets go waits for QEMU.
 - The input queue is an unbounded channel from the main thread to the input
   thread, which sends a run of adjacent pointer positions as its last one.
 
@@ -637,7 +666,9 @@ app's own defence against a QEMU that sends something wrong.
   whose file holds the bytes: `geometry` (sizes, stride, the frame's length),
   `Region::map` (the file's length), `Rect::clamp` (every rectangle), the
   per-row bounds in `Update`, the bound in `replace` (the upload's copy), and
-  `Pointer::new` (the pointer's image). Metal reads the rectangle it is given
+  `Pointer::new` (the pointer's image). A surface is shown only if its own
+  size, format and row length are those of the frame that was told
+  (`Surface::is`). Metal reads the rectangle it is given
   and no byte past its last pixel, rows further apart than they are wide
   included: measured, by a test that puts an unreadable page there.
 - A key or a button the guest saw go down is seen coming up, as far as the app
@@ -666,6 +697,10 @@ app's own defence against a QEMU that sends something wrong.
   the window is blank.
 - A texture that cannot be made leaves the window blank; each later damage
   tries again.
+- A frame in a surface that does not come, or that has another size than was
+  told, is logged, the window is blank until the next, and the surface goes
+  back. One in a surface that is not used any more is passed over: the first
+  frame of the size that replaced it is behind it.
 - An event QEMU refuses, a call on the display connection or a command on
   the monitor, is logged with QEMU's reason (the first, and then each time
   the count doubles) and the next event is tried. The monitor refuses input
@@ -684,8 +719,7 @@ app's own defence against a QEMU that sends something wrong.
   is counted and logged with the other calls QEMU refuses, and nothing else
   changes.
 - A file QEMU truncates after the map faults the app on its next read. This is
-  inherent to mapping a file a peer owns; the IOSurface scanout
-  (`docs/MAC-RUNNER.md` 4.2) replaces the mapping.
+  inherent to mapping a file a peer owns. A frame on a surface has no such file.
 
 ## Performance
 
@@ -734,8 +768,7 @@ every step of a drag is a mode the guest sets at every step.
   connecting, a guest in the bundle.
 - **Where it departs from the design's text.** `docs/MAC-RUNNER.md` 4.2 has the
   mapped scanout uploaded into an IOSurface-backed texture; the app uses an
-  ordinary texture and `replaceRegion`, and the IOSurface arrives with the
-  fork's scanout. 4.5 names the `qemu-display` crate; the app makes its few
+  ordinary texture and `replaceRegion`. 4.5 names the `qemu-display` crate; the app makes its few
   calls itself (`call_method`) and serves the listener with `zbus::interface`.
 - **The path with pixels in the messages is the lesser one.** Read in zbus
   6.2.1 and QEMU 11.1.3, not run: a frame of more than 64 MiB cannot be

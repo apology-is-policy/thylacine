@@ -659,7 +659,18 @@ case "${THYLACINE_DISPLAY:-none}" in
     # a listener on console 0. No GL, so the scanout is the guest's 2D resource
     # and QMP screendump still reads it. `dbus` is testing-hybrid; `app` is the
     # gpu deployment (the token below) on the same backend.
-    dbus|app) display_flags=(-display dbus,p2p=on) ;;
+    # With a -gl model the display needs OpenGL too, and then nothing reads the scanout but the
+    # client; on a Mac that is ANGLE in the app's own QEMU (THYLACINE_QEMU), which has ES only.
+    dbus|app)
+        display_flags=(-display dbus,p2p=on)
+        case "${THYLACINE_GPU_DEV:-}" in
+            *-gl|*-gl-*)
+                if [[ "$(uname -s)" == Darwin ]]; then
+                    display_flags=(-display dbus,p2p=on,gl=es)
+                else
+                    display_flags=(-display dbus,p2p=on,gl=on)
+                fi ;;
+        esac ;;
     *)     echo "run-vm.sh: unknown THYLACINE_DISPLAY='${THYLACINE_DISPLAY}' (none|console|gpu|gpu-headless|cocoa|vnc:N|vnc-unix|egl-headless|dbus-gl|dbus|app)" >&2
            exit 2 ;;
 esac

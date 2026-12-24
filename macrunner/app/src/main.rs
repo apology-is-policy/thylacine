@@ -8,6 +8,7 @@ mod interop;
 mod keymap;
 mod private;
 mod record;
+mod surfaces;
 mod view;
 mod vm;
 // The guest's own rule for a scale, compiled into the tests from its source, so that what the
@@ -46,6 +47,7 @@ use display::{Display, Qemu};
 use helper::Helper;
 use private::{Private, LINE};
 use record::{Logs, Record};
+use surfaces::Surfaces;
 use view::{GuestView, Options};
 use vm::{Guest, Machine};
 
@@ -344,6 +346,7 @@ impl Delegate {
         let said = keep("machine", said)?;
 
         let this = Arc::new(MainThreadBound::new(self.retain(), self.mtm()));
+        let surfaces = Arc::new(Surfaces::default());
         let that = this.clone();
         let paused = Box::new(move |why: &str| {
             let (this, why) = (that.clone(), why.to_string());
@@ -360,6 +363,7 @@ impl Delegate {
                 ("console", its_console.into()),
             ],
             its_words.into(),
+            surfaces.clone(),
             move || {
                 let this = this.clone();
                 DispatchQueue::main().exec_async(move || {
@@ -373,6 +377,7 @@ impl Delegate {
         let ours = Qemu::Ours {
             monitor,
             display,
+            surfaces,
             paused,
         };
         let shown = display::connect(ours)
@@ -712,6 +717,7 @@ fn main() {
     let mut cpus = 4;
     let mut memory_mib = 2048;
     let mut sound = true;
+    let mut gl = false;
     let mut words = Vec::new();
     let mut logs: Option<PathBuf> = None;
     let mut print_machine = false;
@@ -744,9 +750,10 @@ fn main() {
                 boot_option = Some(option);
                 i += 1;
             }
-            option @ ("--silent" | "--print-machine") => {
+            option @ ("--silent" | "--gl" | "--print-machine") => {
                 match option {
                     "--silent" => sound = false,
+                    "--gl" => gl = true,
                     _ => print_machine = true,
                 }
                 boot_option = Some(option);
@@ -862,6 +869,7 @@ fn main() {
                 cpus,
                 memory_mib,
                 sound,
+                gl,
                 line: mac_line.clone(),
                 words,
             };
@@ -933,7 +941,7 @@ fn main() {
             }
             return;
         }
-        eprintln!("usage: thylacine-mac --attach <qmp socket> | --boot <build directory> [--cpus <n>] [--memory <MiB>] [--silent] [--logs <directory>] [--boot-word <word>]... [--print-machine] [--answer <button>]... [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--scripted-input] [--scripted-bar] [--scripted-capture] [--scripted-hold] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>] [--resize-to <w>x<h>] [--mac-line <socket> [--share <name>=<path>[:ro]]... [--line-log <path>] [--snarf-memory <text>] [--line-once]]");
+        eprintln!("usage: thylacine-mac --attach <qmp socket> | --boot <build directory> [--cpus <n>] [--memory <MiB>] [--silent] [--gl] [--logs <directory>] [--boot-word <word>]... [--print-machine] [--answer <button>]... [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--scripted-input] [--scripted-bar] [--scripted-capture] [--scripted-hold] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>] [--resize-to <w>x<h>] [--mac-line <socket> [--share <name>=<path>[:ro]]... [--line-log <path>] [--snarf-memory <text>] [--line-once]]");
         std::process::exit(2);
     };
     if let Some((cfg, pasteboard, log)) = line {

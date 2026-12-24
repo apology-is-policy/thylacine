@@ -3802,6 +3802,16 @@ load-bearing the moment Thylacine is shipped as an untrusted guest, or runs
 untrusted guest code with GL access — at which point this decision must be
 revisited. Recorded here so that revisit is possible.
 
+**On the Mac (2026-12-23).** The Mac app can give its guest this path (`--gl`,
+`MAC-RUNNER.md` 4.2 and 4.3). There it runs in the app's hidden helper: a
+process of its own, but with the user's rights, the hypervisor entitlement and
+no sandbox. What virglrenderer makes of the guest's shaders goes on to ANGLE's
+translator and to Metal's compiler. The guest is the user's own, so nothing
+above changes for what the user runs in it; a program in the guest that the
+user does not trust and that is given GL reaches this code. So it is off by
+default. Turning it on by default is the revisit this section asks for, and
+has not been decided.
+
 ---
 
 ## 10. The forks (the user's vote)

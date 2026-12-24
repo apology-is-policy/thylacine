@@ -834,18 +834,33 @@ in it). Motion straight from the device (`GCMouse`): the guest adds no accelerat
 its pointer would move a pixel a count; it is the right source for a surface that asks
 for the pointer and for raw motion with it, and belongs to that trigger.
 
-**Product: an IOSurface scanout.** For `virtio-gpu-gl` (virgl/Venus) the scanout is a GPU
-texture and the DMABUF kinds do not exist on macOS (B2). The fork adds
-`org.qemu.Display1.Listener.Darwin.IOSurface` with `ScanoutIOSurface(surface_id u,
-width u, height u, format u)` / `UpdateIOSurface(x,y,w,h)` -- the surface itself crossing
-as an XPC object over the helper's XPC channel keyed by that id (B7), never as a global
-surface. QEMU-side, virgl's scanout texture is bound to an IOSurface through ANGLE's
-`EGL_ANGLE_iosurface_client_buffer` (UTM's `spice-display-metal.m` hunks are the recipe,
-C2) and Venus scanouts through `VK_EXT_external_memory_metal` / an `MTLTexture` on the
-IOSurface. The app wraps the IOSurface as an `MTLTexture` and samples it: zero copies, the
-compositor's frame lands on glass one blit later. The 2D path should also move to an
-IOSurface (QEMU writes the resource into IOSurface memory) so there is one presentation
-path; Unix.Map stays as the no-patch fallback.
+**With OpenGL in the guest: an IOSurface scanout** (as built 2026-12-23; `--boot --gl`, off
+by default: `GPU-DESIGN.md` 9.2). For `virtio-gpu-gl` (virgl/Venus) the scanout is a GPU
+texture and the DMABUF kinds do not exist on macOS (B2). The fork has
+`org.qemu.Display1.Listener.Darwin.IOSurface`: the call `ScanoutIOSurface(id u, width u,
+height u)`, and the signal `ReleaseIOSurface(id u)` by which the app gives a surface back.
+QEMU copies each frame, on the GPU, into one of three IOSurfaces it draws into through
+ANGLE's `EGL_ANGLE_iosurface_client_buffer`. A Metal shared event says that the copy is
+done, and only then is the app told: nobody waits for the GPU, and the app never has a frame
+that is not whole. The surfaces themselves cross once, when they are made, as XPC objects on
+the helper's connection to the app (B7), each with its number and the first number that is
+still in use; never as global surfaces, which any program on the Mac can open. The app has
+an `MTLTexture` on each and copies nothing. A surface goes back when the last user of its
+frame lets go, the GPU included, or at once if a later frame came before anyone drew it, so
+a hidden window does not stop the guest. While all three are away the guest's drawing
+waits, as it does for a dma-buf. Where a surface cannot cross (a client without that
+interface, a QEMU somebody else started) the frame is read back into the memory of
+Unix.Map.
+
+This paragraph first had the guest's own scanout texture bound to the IOSurface, "zero
+copies", after UTM's `spice-display-metal.m` (C2). UTM's recipe is a copy on the GPU, and
+for a reason that holds here: whoever shares the guest's own texture shows it while the
+guest draws its next frame there. At 2560x1600 on an M2 the copy is done 0.69 ms after it was asked for
+(one in ten takes over 0.73), and asking takes 0.01 ms of the machine's thread.
+
+Still to come: Venus scanouts, through `VK_EXT_external_memory_metal` or an `MTLTexture` on
+the IOSurface; and the 2D path on an IOSurface too (QEMU writes the resource into its
+memory), so that there is one way to the glass. Unix.Map stays for a QEMU without patches.
 
 **Pacing.** `NSView.displayLink` (B6) at the display's rate (60 Hz on the M2 Air panel;
 120 Hz on ProMotion externals): present only on damage, never block the D-Bus thread; the
@@ -869,6 +884,16 @@ keep 3 as a measured alternative if ANGLE's GLES profile loses something tapestr
 path needs; drop 4. Blob/hostmem on the M2 needs UTM's PCIe-window patch (D5). The CPU
 composition path stays the universal fallback (`GPU-DESIGN.md` 4.5.9) -- the alpha ships
 without 3D at all and must be fully usable.
+
+Route 1 as built (2026-12-23): ANGLE is WebKit's copy at a pinned commit, built from its own
+file lists for CMake, because no Xcode is needed for that; it gives OpenGL ES 3.0 and no
+more. It is one library, `libangle.dylib`, which epoxy opens at the first call: a machine
+without `--gl` never loads it. Without Xcode's Metal compiler ANGLE carries its own shaders
+as source and compiles them when the display is first opened (3.8 s on an M2; macOS keeps the
+result, and with it that takes 61 ms). WebKit's build leaves out two locks that ANGLE's own has, and without them contexts
+that share are not safe on two threads; ours has both. Fences are waited for on a thread of
+virglrenderer's, with an EGL sync and not a GL one, because ANGLE holds the lock of all the
+sharing contexts for as long as a GL one is waited for.
 
 ### 4.4 Interop: `/mnt/mac`, drawterm turned around
 
@@ -1106,7 +1131,7 @@ in-kernel GICv3 + vGIC save/restore + nested + SME are upstream (D1-D3), so the 
 starts small. Patch queue (git branch `thylacine/11.1`, one patch per file-topic,
 `git format-patch` into `macrunner/qemu-patches/`, rebased per stable point release).
 
-As built (2026-12-23), seven patches:
+As built (2026-12-23), ten patches:
 
 - `0001` `ui/dbus.c`: `-display dbus,p2p=on,fd=N`, item 6 below.
 - `0002` `system/main-xpc.c`, the program `qemu-xpc-aarch64`: QEMU as an XPC service (4.1).
@@ -1128,6 +1153,14 @@ As built (2026-12-23), seven patches:
   a look. The monitor then waited for that vCPU for ever: with a guest that uses a device all the time,
   after 2 and after 12 questions. `macrunner/helper/test/leave.py` is its test.
 - `0007` `target/arm/hvf/hvf.c`, `accel/hvf/hvf-all.c`: a vCPU that macOS holds goes on (below).
+- `0008` `ui/egl-helpers.c`: a rectangle that is read back goes to the rows it comes from.
+  Upstream puts every one at the top of the picture.
+- `0009` `ui/egl-helpers.c`: OpenGL ES by ANGLE, item 1.
+- `0010` `ui/dbus-listener.c`, `ui/iosurface-frames.m`, `system/main-xpc.c`: item 2 (4.2).
+
+virglrenderer (upstream's main at a pinned commit: 1.3.0 lacks bounds checks made since) has
+eight, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
+3.0, and two of ours for the thread that waits for fences. epoxy has one, to find ANGLE.
 
 **A vCPU that macOS holds.** When the Mac is short of memory, macOS makes pages of a guest read-only
 for a moment to learn which are in use. The guest's next store there is a permission fault of the
@@ -1149,8 +1182,8 @@ The share is what tells it from a guest that spins at one instruction: 42 percen
 Five boots each on a Mac short of memory: without the patch macOS held the vCPUs for 28.8 seconds in
 all and for 3.5 in one go, with it for 4.8 and 0.4, and each of the 19 it found went on at the first try.
 
-Item 5 is not needed (H3). The rest of the list is still to come, each with the work it
-serves:
+Item 5 is not needed (H3), and item 3 became the copy of 4.2. The rest of the list is still
+to come, each with the work it serves:
 
 1. `ui/egl-helpers.c`: a Darwin branch of `egl_init()` using ANGLE's
    `eglGetPlatformDisplayEXT(EGL_PLATFORM_ANGLE_ANGLE, ..., EGL_PLATFORM_ANGLE_TYPE_METAL)`
@@ -1170,21 +1203,23 @@ serves:
    reported and injected into the guest as an external abort instead of `assert` (H4) --
    upstream candidate (it is their TODO).
 9. Build: single target `aarch64-softmmu`, arm64 host only (vote M3), every option off but
-   the ones used: hvf, the D-Bus display, pixman, coreaudio, slirp, fdt (and later opengl
-   and virglrenderer). No virtfs, which vote M5 left without a use. No TCG: the app runs
+   the ones used: hvf, the D-Bus display, pixman, coreaudio, slirp, fdt, opengl and
+   virglrenderer. No virtfs, which vote M5 left without a use. No TCG: the app runs
    its guest on the hypervisor or not at all, and a program with no code generator needs no
    leave to make memory executable. The devices are the ones on the app's command line
    (`macrunner/helper/thylacine.mak`).
 
-**The libraries are built with it** (`macrunner/helper/build.sh`): glib as a dylib, pixman,
-libslirp and libfdt into the program, all from pinned tarballs and for macOS 15.0. A library
+**The libraries are built with it** (`macrunner/helper/build.sh`): glib and ANGLE as dylibs,
+pixman, libslirp, libfdt, epoxy and virglrenderer into the program, all for macOS 15.0 and
+from pinned tarballs, or for ANGLE and virglrenderer from a pinned commit whose files are
+checked against their git tree. A library
 from Homebrew is built for the macOS it was installed on: on a Mac with macOS 27 its glib and
 libslirp start on nothing older, against vote M3. `macrunner/check-macho.py` refuses a
 bundle with such a file, with a library that is neither the system's nor its own, or with a
 path of the building Mac in it.
 
 Dependencies and bundling: glib/gio/gobject/gmodule, pixman, libslirp, zstd (optional),
-libfdt, libepoxy (EGL only), ANGLE (`libEGL.dylib`, `libGLESv2.dylib`), virglrenderer (+
+libfdt, libepoxy (EGL only), ANGLE (`libangle.dylib`, EGL and OpenGL ES in one), virglrenderer (+
 `virgl_render_server`), MoltenVK (`libMoltenVK.dylib`) and/or KosmicKrisp
 (`libvulkan_kosmickrisp.dylib` + ICD JSON) with the Vulkan loader. All relinked to
 `@rpath` / `@executable_path/../Frameworks` with `install_name_tool` (or built with

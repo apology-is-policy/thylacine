@@ -3,11 +3,16 @@
 // the process, and it ends when the machine does, when this app does, or when the Helper is dropped.
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use block2::{Block, RcBlock};
+use objc2_core_foundation::CFRetained;
+use objc2_io_surface::IOSurfaceRef;
+
+use crate::surfaces::{Surface, Surfaces};
 
 /// The service's bundle identifier (macrunner/helper/Info.plist).
 const SERVICE: &CStr = c"org.thylacine.mac.vmm";
@@ -50,8 +55,14 @@ extern "C" {
     fn xpc_dictionary_set_fd(dictionary: Object, key: *const c_char, fd: c_int);
     fn xpc_dictionary_set_bool(dictionary: Object, key: *const c_char, value: bool);
     fn xpc_dictionary_get_string(dictionary: Object, key: *const c_char) -> *const c_char;
+    fn xpc_dictionary_get_uint64(dictionary: Object, key: *const c_char) -> u64;
+    fn xpc_dictionary_get_value(dictionary: Object, key: *const c_char) -> Object;
     fn xpc_array_create(objects: *const Object, count: usize) -> Object;
     fn xpc_array_set_string(array: Object, index: usize, string: *const c_char);
+}
+#[link(name = "IOSurface", kind = "framework")]
+extern "C" {
+    fn IOSurfaceLookupFromXPCObject(object: Object) -> Option<NonNull<IOSurfaceRef>>;
 }
 const ARRAY_APPEND: usize = usize::MAX;
 
@@ -93,6 +104,20 @@ fn text(s: &str) -> Result<CString, String> {
     CString::new(s).map_err(|_| format!("{s:?} has a NUL in it"))
 }
 
+// The surface a message brings, its number, and the first number that is still in use
+// (macrunner/qemu-patches, system/main-xpc.c).
+// SAFETY of the caller: the message is a dictionary, and stays one for the length of the call.
+unsafe fn surface_in(message: Object) -> Option<(u32, u32, Surface)> {
+    let number = |key: &CStr| u32::try_from(xpc_dictionary_get_uint64(message, key.as_ptr())).ok();
+    let object = xpc_dictionary_get_value(message, c"surface".as_ptr());
+    if object.is_null() {
+        return None;
+    }
+    // A reference of its own, which is this side's.
+    let surface = CFRetained::from_raw(IOSurfaceLookupFromXPCObject(object)?);
+    Some((number(c"id")?, number(c"first")?, Surface::new(surface)))
+}
+
 // Where a machine is, for the one word of its end.
 const STARTING: u8 = 0;
 const RUNNING: u8 = 1; // it was taken, and its end is to be told
@@ -107,6 +132,7 @@ pub struct Helper {
 
 impl Helper {
     /// Start a machine: QEMU's arguments, the sockets they name, and where QEMU's own words go.
+    /// What its OpenGL frames come in is put into `surfaces`.
     /// `gone` is called once, when the process has ended after a start that was taken, unless the
     /// Helper was dropped first. It is called on a thread of XPC's, or on this one before `start`
     /// returns if the process has ended by then.
@@ -114,6 +140,7 @@ impl Helper {
         args: &[String],
         sockets: &[(&str, OwnedFd)],
         log: OwnedFd,
+        surfaces: Arc<Surfaces>,
         gone: impl Fn() + Send + Sync + 'static,
     ) -> Result<Helper, String> {
         let message = Owned::dictionary();
@@ -132,13 +159,24 @@ impl Helper {
         message.set(c"fds", &fds);
         message.set_fd(c"log", &log);
 
-        // An error is all this connection is sent: the process ended, or was never there.
+        // The connection is sent surfaces, and an error: the process ended, or was never there.
         let state = Arc::new(AtomicU8::new(STARTING));
         let gone = Arc::new(gone);
         let (at, tell) = (state.clone(), gone.clone());
         let handler: RcBlock<dyn Fn(Object)> = RcBlock::new(move |event: Object| {
-            // SAFETY: the event is XPC's for the length of the call.
-            let error = unsafe { std::ptr::eq(xpc_get_type(event), &_xpc_type_error) };
+            // SAFETY: the event is XPC's for the length of the call, and what kind it is is asked
+            // before it is read.
+            let (error, surface) = unsafe {
+                let kind = xpc_get_type(event);
+                let message = std::ptr::eq(kind, &_xpc_type_dictionary);
+                (
+                    std::ptr::eq(kind, &_xpc_type_error),
+                    message.then(|| surface_in(event)).flatten(),
+                )
+            };
+            if let Some((id, first, surface)) = surface {
+                surfaces.add(id, first, surface);
+            }
             if error && at.swap(OVER, Ordering::AcqRel) == RUNNING {
                 tell();
             }
@@ -249,7 +287,7 @@ mod tests {
         let log = std::fs::File::open("/dev/null").unwrap();
         let begun = std::time::Instant::now();
         let gone = || panic!("a machine that never was has ended");
-        let why = Helper::start(&["-S".into()], &[], log.into(), gone)
+        let why = Helper::start(&["-S".into()], &[], log.into(), Arc::default(), gone)
             .err()
             .unwrap();
         assert!(

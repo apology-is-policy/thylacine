@@ -4,7 +4,8 @@
 What a Mac app's native code has to be before it is given to anyone, read from the files themselves:
   - every Mach-O file is for arm64 alone, and for macOS <version> or older;
   - what it loads is the system's (/usr/lib, /System/Library) or @rpath, and an @rpath library is there,
-    by the paths the program itself carries; a library that no program there loads has no business in it;
+    by the paths the program itself carries, also one that is opened by that name while it runs; a library
+    that no program there loads or opens has no business in it;
   - none of the --forbid texts is in it (the build directory, the builder's home);
   - its signature is whole; the program that runs machines has the hypervisor's entitlement, and that is
     the only one, on nothing else.
@@ -20,6 +21,8 @@ import sys
 
 MACHO = {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"}
 HYPERVISOR = "com.apple.security.hypervisor"
+# An @rpath name among a file's strings: what the code gives to dlopen.
+OPENED = re.compile(rb"(?<=\0)@rpath/([\x21-\x7e]+)(?=\0)")
 # The programs that run machines: the hidden helper, and the same QEMU as a plain program.
 QEMUS = {"thylacine-vmm", "qemu-system-aarch64"}
 
@@ -78,7 +81,6 @@ def check(f, limit, forbid, needs, programs):
         wrong.append("does not say which macOS it is for")
     elif version(macos) > version(limit):
         wrong.append(f"needs macOS {macos}, and {limit} is the oldest we promise")
-    needs[os.path.realpath(f)] = [x[len("@rpath/"):] for x in loads if x.startswith("@rpath/")]
     for lib in loads:
         if lib.startswith("@rpath/"):
             continue
@@ -89,6 +91,9 @@ def check(f, limit, forbid, needs, programs):
             wrong.append(f"looks for libraries in {r}")
     with open(f, "rb") as h:
         data = h.read()
+    named = {x[len("@rpath/"):] for x in loads if x.startswith("@rpath/")}
+    named |= {m.decode() for m in OPENED.findall(data)}
+    needs[os.path.realpath(f)] = sorted(named - {os.path.basename(f)})  # its own name is no need
     for text in forbid:
         n = data.count(text.encode())
         if n:
@@ -109,7 +114,7 @@ def check(f, limit, forbid, needs, programs):
 
 
 def reached(program, rpaths, needs):
-    """The libraries a program loads, and those they load; and what of them it does not find."""
+    """The libraries a program loads or opens, and those they do; and what of them it does not find."""
     dirs = [r.replace("@executable_path", os.path.dirname(program)) for r in rpaths]
     files, missing, todo = set(), [], [(os.path.realpath(program), lib) for lib in needs[os.path.realpath(program)]]
     while todo:
@@ -145,12 +150,12 @@ def main():
             files_of, missing = reached(f, rpaths, needs)
             used |= files_of
             for lib, by in missing:
-                print(f"{f}: does not find {lib}, which {os.path.basename(by)} loads")
+                print(f"{f}: does not find {lib}, which {os.path.basename(by)} names")
                 bad += 1
         # A library looked at by itself is nobody's here.
         for f in here if programs else []:
             if os.path.realpath(f) not in used:
-                print(f"{f}: no program here loads it")
+                print(f"{f}: no program here loads or opens it")
                 bad += 1
     if bad:
         print(f"check-macho: {bad} wrong in {files} files")

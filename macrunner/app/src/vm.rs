@@ -43,6 +43,9 @@ pub struct Machine {
     pub memory_mib: u32,
     /// The Mac's speakers, or a device that plays to nobody.
     pub sound: bool,
+    /// A graphics device that draws what the guest's OpenGL says, on the Mac's graphics chip and in
+    /// the helper. Without it the guest draws with its processors.
+    pub gl: bool,
     /// Where QEMU listens for the line to the Mac, if the guest is to have one. A path and not a
     /// descriptor: that line is mended by connecting again (4.4).
     pub line: Option<PathBuf>,
@@ -65,6 +68,7 @@ fn declared(device: &str) -> Option<String> {
     };
     let kind = match kind {
         "keyboard" | "mouse" | "tablet" => "input",
+        "gpu-gl" => "gpu",
         other => other,
     };
     Some(format!("thylacine.virtio-{bus}{kind}"))
@@ -100,7 +104,11 @@ impl Machine {
             "virtio-net-pci,netdev=net1,disable-legacy=on,mac=52:54:00:12:34:57,romfile=",
             "virtio-keyboard-device,id=kbd0",
             "virtio-keyboard-pci,id=kbd-pci0,disable-legacy=on",
-            "virtio-gpu-pci,id=gpu0,disable-legacy=on",
+            if self.gl {
+                "virtio-gpu-gl-pci,id=gpu0,disable-legacy=on"
+            } else {
+                "virtio-gpu-pci,id=gpu0,disable-legacy=on"
+            },
             "virtio-tablet-pci,id=tab-pci0,disable-legacy=on,display=gpu0,head=0",
             "virtio-rng-device,id=rng0",
             "virtio-rng-pci,id=rng_pci0",
@@ -156,7 +164,9 @@ impl Machine {
         for device in devices {
             add("-device", device);
         }
-        add("-display", "dbus,p2p=on,fd=@fd:display@".into());
+        // ANGLE, which is what OpenGL is in the helper, has OpenGL ES and no other.
+        let gl = if self.gl { ",gl=es" } else { "" };
+        add("-display", format!("dbus,p2p=on,fd=@fd:display@{gl}"));
         for (id, name) in [("con", "console"), ("mon", "monitor")] {
             add("-chardev", format!("socket,id={id},fd=@fd:{name}@"));
         }
@@ -181,6 +191,7 @@ mod tests {
             cpus: 4,
             memory_mib: 2048,
             sound: false,
+            gl: false,
             line: Some("/t/line".into()),
             words: vec![],
         }
@@ -211,6 +222,21 @@ mod tests {
         assert_eq!(count("thylacine.virtio-pci-gpu"), 1);
         assert_eq!(count("thylacine.virtio-pci-serial"), 1);
         assert_eq!(declared("virtserialport,chardev=mac"), None);
+    }
+
+    #[test]
+    fn a_machine_that_draws_by_opengl_differs_in_its_graphics_device_and_its_display() {
+        let mut m = machine();
+        let plain = m.argv();
+        m.gl = true;
+        let gl = m.argv();
+        assert_eq!(of(&plain, "-append"), of(&gl, "-append"));
+        let changed: Vec<(&String, &String)> =
+            plain.iter().zip(&gl).filter(|(a, b)| a != b).collect();
+        assert_eq!(plain.len(), gl.len());
+        assert_eq!(changed.len(), 2, "{changed:?}");
+        assert_eq!(changed[0].1, "virtio-gpu-gl-pci,id=gpu0,disable-legacy=on");
+        assert_eq!(changed[1].1, "dbus,p2p=on,fd=@fd:display@,gl=es");
     }
 
     #[test]

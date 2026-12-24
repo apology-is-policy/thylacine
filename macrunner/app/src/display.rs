@@ -13,8 +13,11 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use zbus::Fd;
 
+use crate::surfaces::{Found, Frame, Surfaces};
+
 const CONSOLE: &str = "/org/qemu/Display1/Console_0";
 const LISTENER: &str = "/org/qemu/Display1/Listener";
+const SURFACE_LISTENER: &str = "org.qemu.Display1.Listener.Darwin.IOSurface";
 // Metal's largest 2D texture on Apple silicon: a scanout beyond it cannot be shown.
 const MAX_SIDE: u32 = 16384;
 // QEMU answers QMP and the display's first calls from its main loop; one that is hung never does.
@@ -23,6 +26,9 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 // How long QEMU's end is waited for once there is no more to send: it writes out what the guest had
 // it write before it goes.
 const LAST_WORDS: Duration = Duration::from_secs(5);
+// How long a frame waits for the surface it is in, which comes another way. QEMU waits for the answer
+// to some of its calls for a second, and those that follow this frame wait behind it.
+const SURFACE_LATE: Duration = Duration::from_millis(500);
 // virtio-gpu's pointer is 64 a side. An image past this is not kept.
 const MAX_POINTER_SIDE: i32 = 256;
 
@@ -132,6 +138,8 @@ impl Rect {
 pub enum Pixels {
     Mapped(Arc<Region>),
     Owned(Vec<u8>),
+    // What OpenGL drew, in memory the graphics chip shows it from. Its scanout's stride is not used.
+    Surface(Arc<Frame>),
 }
 
 // Where the colours are in a pixel's four bytes. The byte that is left is alpha or nothing, and is
@@ -398,6 +406,7 @@ struct State {
     dirty: Arc<AtomicBool>,
     pointer_dirty: Arc<AtomicBool>,
     map: bool,
+    surfaces: bool,
     echo: Option<mpsc::Sender<(i32, i32, i32)>>,
     unshowable: AtomicU64,
 }
@@ -576,11 +585,52 @@ impl Listener {
     }
     #[zbus(property)]
     fn interfaces(&self) -> Vec<String> {
-        // QEMU shares the scanout's memory only with a listener that says it can map it.
+        // QEMU shares the scanout's memory only with a listener that says it can map it, and tells
+        // frames by their surfaces only to one that says it can take them.
+        let mut offered = Vec::new();
         if self.0.map {
-            vec!["org.qemu.Display1.Listener.Unix.Map".into()]
+            offered.push("org.qemu.Display1.Listener.Unix.Map".into());
+        }
+        if self.0.surfaces {
+            offered.push(SURFACE_LISTENER.into());
+        }
+        offered
+    }
+}
+
+struct SurfaceListener {
+    state: Arc<State>,
+    surfaces: Arc<Surfaces>,
+    back: mpsc::Sender<u32>,
+}
+#[zbus::interface(name = "org.qemu.Display1.Listener.Darwin.IOSurface", spawn = false)]
+impl SurfaceListener {
+    // QEMU does not wait for this call. Until surface `id` is given back it is not drawn into, and
+    // with every one of them away the guest's drawing stops: whatever becomes of the frame here,
+    // its surface goes back.
+    #[zbus(name = "ScanoutIOSurface")]
+    fn scanout(&mut self, id: u32, width: u32, height: u32) {
+        let surface = match self.surfaces.find(id, SURFACE_LATE) {
+            Found::Here(surface) => surface,
+            // The first frame of the size that replaced this one is behind it.
+            Found::Over => return,
+            Found::Missing => {
+                self.back.send(id).ok();
+                self.state
+                    .unshowable("a frame in a surface that has not come");
+                return;
+            }
+        };
+        let frame = Frame::new(id, surface, self.back.clone());
+        let stride = width.saturating_mul(4);
+        if let Err(what) = geometry(width, height, stride) {
+            self.state.unshowable(&what);
+        } else if !frame.surface.is(width, height) {
+            self.state
+                .unshowable("a frame in a surface of another size");
         } else {
-            Vec::new()
+            let pixels = Pixels::Surface(Arc::new(frame));
+            self.state.set(pixels, (width, height, stride), Order::Bgrx);
         }
     }
 }
@@ -1194,10 +1244,12 @@ fn tablet_bound(monitor: &mut Monitor, deadline: Instant) -> Result<Result<(), S
 pub enum Qemu {
     // One somebody else started, by its monitor's socket. It is handed a display client there.
     At(String),
-    // One this app started, which was given the other ends of these two then.
+    // One this app started, which was given the other ends of these two then, and which sends the
+    // surfaces of its OpenGL frames here.
     Ours {
         monitor: UnixStream,
         display: UnixStream,
+        surfaces: Arc<Surfaces>,
         paused: Paused,
     },
 }
@@ -1247,6 +1299,7 @@ fn attach_qmp(
             monitor,
             display,
             paused,
+            ..
         } => (monitor, Some(display), paused),
     };
     let mut monitor = Monitor::new(w, paused, runs)?;
@@ -1308,6 +1361,7 @@ async fn serve(
     sock: UnixStream,
     (ours, theirs): (UnixStream, UnixStream),
     state: Arc<State>,
+    surfaces: Option<SurfaceListener>,
 ) -> zbus::Result<(zbus::Connection, zbus::Connection)> {
     let conn = zbus::connection::Builder::unix_stream(sock)
         .p2p()
@@ -1323,13 +1377,31 @@ async fn serve(
     )
     .await?;
     drop(theirs);
-    let lconn = zbus::connection::Builder::unix_stream(ours)
+    let mut listener = zbus::connection::Builder::unix_stream(ours)
         .p2p()
         .serve_at(LISTENER, Listener(state.clone()))
-        .serve_at(LISTENER, MapListener(state))
-        .build()
-        .await?;
-    Ok((conn, lconn))
+        .serve_at(LISTENER, MapListener(state));
+    if let Some(surfaces) = surfaces {
+        listener = listener.serve_at(LISTENER, surfaces);
+    }
+    Ok((conn, listener.build().await?))
+}
+
+// Gives surfaces back to QEMU for as long as it is there to take them.
+fn give_back(conn: zbus::Connection, given_back: mpsc::Receiver<u32>) {
+    for id in given_back {
+        let body = (id,);
+        let signal = conn.emit_signal(
+            None::<&str>,
+            LISTENER,
+            SURFACE_LISTENER,
+            "ReleaseIOSurface",
+            &body,
+        );
+        if zbus::block_on(signal).is_err() {
+            break;
+        }
+    }
 }
 
 // The next event to send, given `first` and whatever is already queued behind it. Of a run of pointer
@@ -1440,6 +1512,16 @@ pub fn connect(qemu: Qemu) -> Result<Display, Box<dyn std::error::Error>> {
 }
 
 fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::error::Error>> {
+    // THYLACINE_NO_SURFACE=1 leaves frames to be copied through memory: what a QEMU that somebody
+    // else started does, kept reachable so that it can be tried here.
+    let surfaces = match &qemu {
+        Qemu::Ours { surfaces, .. }
+            if std::env::var_os("THYLACINE_NO_SURFACE").is_none_or(|v| v != "1") =>
+        {
+            Some(surfaces.clone())
+        }
+        _ => None,
+    };
     // Input has a thread of its own so that the window's thread never waits for QEMU.
     let (itx, irx) = mpsc::channel::<Input>();
     let (sock, mut hands) = attach(qemu, deadline, itx.clone())?;
@@ -1477,19 +1559,30 @@ fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::err
         dirty: dirty.clone(),
         pointer_dirty: pointer_dirty.clone(),
         map,
+        surfaces: surfaces.is_some(),
         echo,
         unshowable: AtomicU64::new(0),
     });
-    let (tx, rx) = mpsc::channel::<Result<zbus::Connection, String>>();
+    let (back, given_back) = mpsc::channel::<u32>();
+    let last = back.clone();
+    let surfaces = surfaces.map(|surfaces| SurfaceListener {
+        state: state.clone(),
+        surfaces,
+        back,
+    });
+    let (tx, rx) = mpsc::channel::<Result<(zbus::Connection, zbus::Connection), String>>();
     std::thread::Builder::new()
         .name("display".into())
         .spawn(move || {
             zbus::block_on(async move {
-                match serve(sock, listener, state).await {
+                match serve(sock, listener, state, surfaces).await {
                     // It is served until either side closes it.
                     Ok((conn, lconn)) => {
-                        tx.send(Ok(conn)).ok();
-                        lconn.closed().await
+                        tx.send(Ok((conn, lconn.clone()))).ok();
+                        lconn.closed().await;
+                        // This one cannot be given back any more, which ends the thread that
+                        // would. It has the connection, and that has the last frame.
+                        last.send(0).ok();
                     }
                     Err(e) => {
                         tx.send(Err(e.to_string())).ok();
@@ -1497,10 +1590,14 @@ fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::err
                 }
             })
         })?;
-    let conn = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let (conn, lconn) = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(r) => r?,
         Err(_) => return Err("QEMU did not answer on its display connection".into()),
     };
+    // Whoever lets go of a frame, the window's thread or one of Metal's, does not wait for QEMU.
+    std::thread::Builder::new()
+        .name("surfaces".into())
+        .spawn(move || give_back(lconn, given_back))?;
     let (stx, synced) = mpsc::channel::<()>();
     let (ltx, last_words) = mpsc::channel();
     std::thread::Builder::new()
@@ -1538,6 +1635,16 @@ impl Display {
         };
         (display, sent)
     }
+    pub fn set_frame(&self, frame: Frame, w: u32, h: u32) {
+        let pixels = Pixels::Surface(Arc::new(frame));
+        set_scanout(
+            &self.shared,
+            &self.dirty,
+            pixels,
+            (w, h, w * 4),
+            Order::Bgrx,
+        );
+    }
     pub fn set_owned(&self, w: u32, h: u32, order: Order, bytes: Vec<u8>) {
         assert_eq!(bytes.len(), w as usize * h as usize * 4);
         set_scanout(
@@ -1564,6 +1671,7 @@ mod tests {
             dirty: Arc::new(AtomicBool::new(false)),
             pointer_dirty: Arc::new(AtomicBool::new(false)),
             map,
+            surfaces: false,
             echo: None,
             unshowable: AtomicU64::new(0),
         });
@@ -1623,6 +1731,58 @@ mod tests {
         assert!(map.scanout_map(fd(), 0, 16, 16, 64, X8R8G8B8).is_ok());
         assert!(map.scanout_map(fd(), 0, 64, 64, 256, X8R8G8B8).is_err());
         assert_eq!(showing(&shared), Some((16, 16, Order::Bgrx)));
+    }
+
+    #[test]
+    fn a_surface_is_shown_until_the_next_frame_and_then_given_back() {
+        use crate::surfaces::tests::surface;
+        let (state, shared) = state(true);
+        let surfaces = Arc::new(Surfaces::default());
+        let (back, given_back) = mpsc::channel();
+        let given_back = || given_back.try_iter().collect::<Vec<u32>>();
+        for id in 1..=3 {
+            surfaces.add(id, 1, surface(16, 8, 0));
+        }
+        let mut frames = SurfaceListener {
+            state: state.clone(),
+            surfaces: surfaces.clone(),
+            back,
+        };
+        frames.scanout(1, 16, 8);
+        assert_eq!(showing(&shared), Some((16, 8, Order::Bgrx)));
+        assert!(state.dirty.swap(false, Ordering::AcqRel));
+        assert!(given_back().is_empty());
+        // Nobody has looked at it, as in a window that is hidden: it goes back all the same.
+        frames.scanout(2, 16, 8);
+        assert_eq!(given_back(), [1]);
+        // One of another size than was told is not shown, and neither is one that never came.
+        frames.scanout(3, 8, 16);
+        assert_eq!(showing(&shared), None);
+        assert_eq!(given_back(), [2, 3]);
+        frames.scanout(1, 16, 8);
+        frames.scanout(4, 16, 8);
+        assert_eq!(showing(&shared), None);
+        assert_eq!(given_back(), [4, 1]);
+        // A size past what a texture can have.
+        frames.scanout(1, 0, 8);
+        assert_eq!(given_back(), [1]);
+        // The guest sets another size. A frame of the old one that comes after leaves the picture
+        // as it is, and there is nothing to give back.
+        frames.scanout(2, 16, 8);
+        surfaces.add(5, 5, surface(32, 8, 0));
+        frames.scanout(3, 16, 8);
+        assert_eq!(showing(&shared), Some((16, 8, Order::Bgrx)));
+        assert!(given_back().is_empty());
+        frames.scanout(5, 32, 8);
+        assert_eq!(showing(&shared), Some((32, 8, Order::Bgrx)));
+        assert_eq!(given_back(), [2]);
+        // A screen that is turned off, and a plain scanout, let go of it too.
+        Listener(state.clone()).disable();
+        assert_eq!(given_back(), [5]);
+        frames.scanout(5, 32, 8);
+        let plain = Listener(state).scanout(2, 2, 8, X8R8G8B8, vec![7; 16]);
+        assert!(plain.is_ok());
+        assert_eq!(given_back(), [5]);
     }
 
     #[test]
@@ -2975,6 +3135,7 @@ mod tests {
         let qemu = Qemu::Ours {
             monitor,
             display,
+            surfaces: Arc::default(),
             paused,
         };
         (qemu, its_monitor, its_display)
@@ -3038,6 +3199,9 @@ mod tests {
     fn a_display_that_is_done_with_leaves_nothing_behind() {
         for machine_first in [false, true] {
             let (qemu, its_monitor, its_display) = ours();
+            if let Qemu::Ours { surfaces, .. } = &qemu {
+                surfaces.add(1, 1, crate::surfaces::tests::surface(16, 4, 0));
+            }
             let asked = obliging(its_monitor);
             let calls = Calls::default();
             let console = Console(calls.clone());
@@ -3045,6 +3209,19 @@ mod tests {
             let display = connect(qemu).unwrap();
             let qemus = qemus.join().unwrap();
             until("QEMU can call back", || calls.lock().unwrap().is_some());
+            // A frame that is shown is given back when the window lets go of it, over the listeners'
+            // connection: neither may keep the other.
+            let back = calls.lock().unwrap().clone().unwrap();
+            zbus::block_on(back.call_method(
+                None::<&str>,
+                LISTENER,
+                Some(SURFACE_LISTENER),
+                "ScanoutIOSurface",
+                &(1u32, 16u32, 4u32),
+            ))
+            .unwrap();
+            assert_eq!(showing(&display.shared), Some((16, 4, Order::Bgrx)));
+            drop(back);
             // What the listeners have is there for as long as they are, and the frame is in it.
             let frame = Arc::downgrade(&display.dirty);
             let here = display.dirty.clone();

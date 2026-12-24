@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Wed, 23 Dec 2026 00:29:18 +0100
+Subject: [PATCH] vrend: wait for EGL fences with ANGLE on macOS
+
+Where there are no native fences the sync thread waits in glClientWaitSync().
+ANGLE holds the lock of the share group for as long as such a wait lasts, so
+the main thread's next GL call waited for the GPU as well. ANGLE's
+eglClientWaitSyncKHR() holds no lock when it is not asked to flush, and the
+fence has been flushed when it was made. Such a fence is no file: what
+exports one says that there is none.
+---
+ src/vrend/vrend_winsys_egl.c | 31 +++++++++++++++++++++++++++----
+ 1 file changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/src/vrend/vrend_winsys_egl.c b/src/vrend/vrend_winsys_egl.c
+index c15f6b6..f8600a4 100644
+--- a/src/vrend/vrend_winsys_egl.c
++++ b/src/vrend/vrend_winsys_egl.c
+@@ -69,6 +69,7 @@
+ #define EGL_EXT_DEVICE_ENUMERATION             BIT(10)
+ #define EGL_EXT_DEVICE_QUERY                   BIT(11)
+ #define EGL_EXT_PLATFORM_DEVICE                BIT(12)
++#define EGL_KHR_FENCE_SYNC                     BIT(13)
+ 
+ static const struct {
+    uint32_t bit;
+@@ -86,6 +87,7 @@ static const struct {
+    { EGL_EXT_DEVICE_ENUMERATION, "EGL_EXT_device_enumeration" },
+    { EGL_EXT_DEVICE_QUERY, "EGL_EXT_device_query" },
+    { EGL_EXT_PLATFORM_DEVICE, "EGL_EXT_platform_device" },
++   { EGL_KHR_FENCE_SYNC, "EGL_KHR_fence_sync" },
+ };
+ 
+ struct egl_funcs {
+@@ -112,6 +114,12 @@ struct virgl_egl {
+ #endif
+ };
+ 
++/* Fences that are also files: they can be polled and handed on. */
++static bool has_native_fences(struct virgl_egl *egl)
++{
++   return has_bit(egl->extension_bits, EGL_KHR_FENCE_SYNC_ANDROID);
++}
++
+ static bool virgl_egl_has_extension_in_string(const char *haystack, const char *needle)
+ {
+    const unsigned needle_len = strlen(needle);
+@@ -427,7 +435,7 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
+    eglMakeCurrent(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                   egl->egl_ctx);
+ 
+-   if (virgl_egl_supports_fences(egl)) {
++   if (has_native_fences(egl)) {
+       egl->signaled_fence = eglCreateSyncKHR(egl->egl_display,
+                                              EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+       if (!egl->signaled_fence) {
+@@ -924,16 +932,27 @@ void *virgl_egl_aux_plane_image_from_gbm_bo(struct virgl_egl *egl, struct gbm_bo
+ 
+ bool virgl_egl_supports_fences(struct virgl_egl *egl)
+ {
+-   return (egl && has_bit(egl->extension_bits, EGL_KHR_FENCE_SYNC_ANDROID));
++   if (!egl)
++      return false;
++#ifdef __APPLE__
++   /* ANGLE holds the lock of the whole share group while a thread waits in
++    * glClientWaitSync(), so the sync thread would stop the main thread's GL.
++    * eglClientWaitSyncKHR() without the flush bit holds none. */
++   if (has_bit(egl->extension_bits, EGL_KHR_FENCE_SYNC))
++      return true;
++#endif
++   return has_native_fences(egl);
+ }
+ 
+ EGLSyncKHR virgl_egl_fence_create(struct virgl_egl *egl)
+ {
+-   if (!egl || !has_bit(egl->extension_bits, EGL_KHR_FENCE_SYNC_ANDROID)) {
++   if (!virgl_egl_supports_fences(egl)) {
+       return EGL_NO_SYNC_KHR;
+    }
+ 
+-   return eglCreateSyncKHR(egl->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
++   return eglCreateSyncKHR(egl->egl_display,
++                           has_native_fences(egl) ? EGL_SYNC_NATIVE_FENCE_ANDROID
++                                                  : EGL_SYNC_FENCE_KHR, NULL);
+ }
+ 
+ void virgl_egl_fence_destroy(struct virgl_egl *egl, EGLSyncKHR fence) {
+@@ -988,6 +1007,10 @@ bool virgl_egl_export_signaled_fence(struct virgl_egl *egl, int *out_fd) {
+ }
+ 
+ bool virgl_egl_export_fence(struct virgl_egl *egl, EGLSyncKHR fence, int *out_fd) {
++   if (!has_native_fences(egl)) {
++      *out_fd = -1;
++      return false;
++   }
+    *out_fd = eglDupNativeFenceFDANDROID(egl->egl_display, fence);
+    return *out_fd != EGL_NO_NATIVE_FENCE_FD_ANDROID;
+ }

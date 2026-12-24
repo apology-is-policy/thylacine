@@ -17,11 +17,15 @@ code:
   - macrunner/check-macho.py
   - macrunner/helper/build.sh
   - macrunner/helper/sources
+  - macrunner/helper/git-tree.py
+  - macrunner/helper/angle/CMakeLists.txt
   - macrunner/helper/thylacine.mak
   - macrunner/helper/Info.plist
   - macrunner/helper/helper.entitlements
   - macrunner/helper/test/abort.S
   - macrunner/helper/test/abort.sh
+  - macrunner/helper/test/angle.m
+  - macrunner/helper/test/angle.sh
   - macrunner/helper/test/leave.py
   - macrunner/qemu-patches/0001-ui-dbus-take-the-first-p2p-client-as-an-inherited-so.patch
   - macrunner/qemu-patches/0002-system-a-program-that-runs-QEMU-as-a-macOS-XPC-servi.patch
@@ -30,6 +34,18 @@ code:
   - macrunner/qemu-patches/0005-net-slirp-the-guest-need-not-reach-the-host-s-loopba.patch
   - macrunner/qemu-patches/0006-target-arm-hvf-a-request-to-leave-the-guest-is-not-l.patch
   - macrunner/qemu-patches/0007-target-arm-hvf-get-a-vCPU-going-again-that-macOS-hol.patch
+  - macrunner/qemu-patches/0008-ui-egl-read-a-rectangle-to-the-rows-it-comes-from.patch
+  - macrunner/qemu-patches/0009-ui-egl-OpenGL-ES-by-ANGLE-on-macOS.patch
+  - macrunner/qemu-patches/0010-ui-dbus-scanouts-that-OpenGL-draws-on-macOS.patch
+  - macrunner/virgl-patches/0001-vrend-Relax-the-GLSL-ES-version-requirement.patch
+  - macrunner/virgl-patches/0002-vrend-Use-integer-vertex-attribute-on-ANGLE-on-Apple.patch
+  - macrunner/virgl-patches/0003-vrend-detect-missing-feat_draw_elements_base_vertex.patch
+  - macrunner/virgl-patches/0004-vrend-avoid-crashing-when-glTexBuffer-is-not-impleme.patch
+  - macrunner/virgl-patches/0005-vrend-Implement-fallback-for-GL_CLAMP_TO_BORDER.patch
+  - macrunner/virgl-patches/0006-vrend-Reject-VIRGL_CCMD_CLEAR_TEXTURE-if-unsupported.patch
+  - macrunner/virgl-patches/0007-vrend-run-the-sync-thread-on-hosts-without-eventfd.patch
+  - macrunner/virgl-patches/0008-vrend-wait-for-EGL-fences-with-ANGLE-on-macOS.patch
+  - macrunner/epoxy-patches/0001-dispatch-EGL-and-OpenGL-ES-on-macOS-from-ANGLE.patch
 audit: hard
 guarded-by: []
 validated-by: [gate-mac-app-boot, gate-mac-app-helper, prose]
@@ -62,6 +78,10 @@ command line, and what is done when either side goes away.
   arguments, one that is not a string, a hole that nothing fills, a machine started here before.
   Without it a machine is being started, and what QEMU then makes of its arguments is in the log.
   QEMU's command line is the interface.
+- **The service sends the app one kind of message**, for a machine that draws by OpenGL: a dictionary
+  with `surface`, an IOSurface, `id`, the number the display connection has for it, and `first`: a
+  surface with a lower number than that is not used again. A set of three comes with each new size of
+  the guest's screen. What a frame is, and how a surface goes back, is [[sub-macrunner-app]]'s.
 - **A second message, with `wait` true, is owed an answer until the process ends.** It is what makes
   macOS run the helper as it runs the app. A service that owes nothing is background work to macOS, on
   the slow cores alone; its threads' own quality of service and an open transaction change nothing of
@@ -69,16 +89,19 @@ command line, and what is done when either side goes away.
   `error`, and one that is asked for again takes the place of the first.
 - **A process runs one machine.** It ends with QEMU's own status when the machine does. When the app
   goes, or lets go of the connection, QEMU ends as for SIGTERM.
-- **`Helper::start(args, sockets, log, gone)`** sends the first message, waits up to 20 s for its reply,
-  and sends the second. `gone` is called once, when the process has ended after a start that was
-  taken: on a thread of XPC's, or before `start` returns if it has ended by then. It is not called
-  for a start that was refused, nor for a `Helper` that is dropped, which lets go of the connection.
+- **`Helper::start(args, sockets, log, surfaces, gone)`** sends the first message, waits up to 20 s for its
+  reply, and sends the second. The surfaces that come are put into `surfaces`, on a thread of XPC's.
+  `gone` is called once, when the process has ended after a start that was taken: on a thread of
+  XPC's, or before `start` returns if it has ended by then. It is not called for a start that was
+  refused, nor for a `Helper` that is dropped, which lets go of the connection.
 - **`vm::Machine::argv()`** is the machine `tools/run-vm.sh` builds for `THYLACINE_DISPLAY=app` under
   HVF with GICv3: the same devices in the same order, the same backends, the same boot words
   ([[sub-substrate-machine]]). `test/machine.py` holds the two against each other and has the list of
   what differs on purpose: three inherited sockets in place of a terminal and a listening monitor;
   `-nodefaults` and `-no-user-config`; `-S`; a guest that cannot reach the Mac's own servers. The
-  images come from `Guest::of_build`, the build directory's by their real paths.
+  images come from `Guest::of_build`, the build directory's by their real paths. With `gl` the graphics
+  device is `virtio-gpu-gl-pci` and the display has `gl=es`, and nothing else differs; the guest is told
+  the same device. `test/machine.py` holds that machine to `run-vm.sh`'s too (`THYLACINE_GPU_DEV`).
 - **`record::Record::keep`** reads a descriptor to its end on a thread of its own and keeps what
   came: in a file of mode 0600 under 4 MiB with one older one beside it (`<name>.old`), and its last
   8 KiB in memory. Until `came_up` is called, once the machine's display is there, there is memory
@@ -105,14 +128,17 @@ command line, and what is done when either side goes away.
   window, which serves the line alone, has them unblocked and is ended by them as any program is. While a machine runs the app holds
   an `NSProcessInfo` activity, so that macOS does not put it to rest when its window is out of sight;
   the activity does not keep the Mac awake.
-- **`macrunner/helper/build.sh`** builds glib, pixman, libslirp, libfdt and QEMU from the tarballs
-  `sources` pins by SHA-256, for macOS 15.0, and leaves the service, the same QEMU as a plain program
+- **`macrunner/helper/build.sh`** builds glib, pixman, libslirp, libfdt, ANGLE, epoxy, virglrenderer and
+  QEMU for macOS 15.0 from what `sources` pins: tarballs by SHA-256, and ANGLE and virglrenderer as a
+  commit whose files, those that are taken of it, must have the git tree that is written there
+  (`git-tree.py`). It leaves the service, the same QEMU as a plain program
   `helper/qemu-system-aarch64` (for `THYLACINE_QEMU=`), and their debugging symbols. It refuses a
   build directory it did not make. A step is built again when its pin, its options, a patch, the
   toolchain or the script changed, and all after it. **`macrunner/bundle.sh`** adds the app.
 - **`check-macho.py`** refuses a bundle with a file that is not for arm64 alone, that needs a newer
   macOS than promised, that loads what is neither the system's nor its own, that a program does not
-  find or that no program loads, that has one of the forbidden texts in it (the build directory, the
+  find or that no program loads (a library a program opens by an `@rpath` name counts as loaded, and has
+  to be there), that has one of the forbidden texts in it (the build directory, the
   repository, the builder's home), whose signature is not whole, or that carries an entitlement other
   than the hypervisor's.
 
@@ -155,6 +181,21 @@ command line, and what is done when either side goes away.
    next try comes after 2, 4, 8 looks, so that the guest gets to enter its pages. The watch is on the
    virtual clock: a machine that is stopped is not looked at. The trace event `hvf_vcpu_held` has each
    look that found one.
+8. `ui/egl-helpers.c`: a rectangle read back from OpenGL goes to the rows it comes from. Upstream puts
+   each one at the top of the picture.
+9. `ui/egl-helpers.c`: OpenGL ES by ANGLE on Metal, the only one macOS has a place for in EGL.
+10. `ui/dbus-listener.c`, `ui/iosurface-frames.m`, `system/main-xpc.c`: a frame that OpenGL drew is copied
+   on the GPU into one of three IOSurfaces, a Metal shared event says when that is done, and the app is
+   told the surface's number. Without the interface, or if a surface cannot be made, the frame is read
+   back into the memory that the app maps for any other.
+
+**OpenGL in the helper** (`docs/MAC-RUNNER.md` 4.3). virglrenderer turns what the guest sends into OpenGL
+ES calls; ANGLE carries them out on Metal; epoxy finds ANGLE's functions, by opening `libangle.dylib` at
+the first call, so a machine without `--gl` never loads it. ANGLE is WebKit's copy, built by our own
+`angle/CMakeLists.txt` over its file lists, with two locks WebKit's build leaves out: contexts that share
+are used on two threads here. virglrenderer's own thread waits for the guest's fences. It waits on an EGL
+sync without asking for a flush, because ANGLE holds the lock of all sharing contexts through a
+`glClientWaitSync`, and the main thread's drawing would wait with it.
 
 **Why a listening socket for the line to the Mac** when the display, the monitor and the console are
 inherited: that line is mended by connecting again (MAC-RUNNER 4.4), and an inherited socket is one
@@ -241,6 +282,9 @@ shifted guess); a device whose order in `argv()` changed (the guest's interrupt 
 
 ## Seams
 
+- A guest's OpenGL runs in the helper, which has the user's rights and no sandbox
+  (`docs/GPU-DESIGN.md` 9.2). `--gl` is off by default, and turning it on by default is a decision that
+  has not been taken.
 - QEMU's command line, its monitor (`SHUTDOWN`'s reasons, `cont`, `quit`) and its device order.
 - `tools/run-vm.sh`, by `test/machine.py`.
 - The line to the Mac ([[sub-mac-app-line]]) at the path in `Boot`.

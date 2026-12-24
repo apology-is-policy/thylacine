@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Build the Mac app's hidden helper: our QEMU as an XPC service, with the libraries it needs beside it
-# (docs/MAC-RUNNER.md 4.1, 4.6). Everything comes from the pinned tarballs in `sources` and the patches
-# in ../qemu-patches, and is built for macOS 15, whatever this Mac runs: a library from Homebrew is
-# built for the macOS it was installed on, and an app that carries it starts on no older one.
+# (docs/MAC-RUNNER.md 4.1, 4.6). Everything comes from what `sources` pins and the patches in
+# ../*-patches, and is built for macOS 15, whatever this Mac runs: a library from Homebrew is built for
+# the macOS it was installed on, and an app that carries it starts on no older one.
 #
 # usage: build.sh [--fetch-only]
 #   THYLACINE_MACRUNNER_BUILD   where everything goes (default <repo>/build/macrunner); a directory
 #                               that exists and was not made by this script is refused
 #   THYLACINE_MACRUNNER_JOBS    compile jobs (default 6)
-# Needs python3, ninja and pkg-config on PATH, and Apple's command line tools. Leaves:
+# Needs python3, ninja, cmake and pkg-config on PATH, and Apple's command line tools. Leaves:
 #   helper/thylacine-vmm.xpc    the service, signed ad hoc, checked by ../check-macho.py
 #   helper/qemu-system-aarch64  the same QEMU as a plain program, for tools/run-vm.sh
 #   helper/*.dSYM               debugging symbols, not shipped
@@ -16,7 +16,6 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
-PATCHES=$HERE/../qemu-patches
 JOBS=${THYLACINE_MACRUNNER_JOBS:-6}
 export MACOSX_DEPLOYMENT_TARGET=15.0
 
@@ -40,8 +39,33 @@ ROOT=$OUT/root
 
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 
-while read -r name file want url; do
+# checkout <name> <commit> <url> <path>...: those paths of that commit, as files, in $OUT/dl. Git asks
+# the server for nothing else, and WebKit's whole tree is some 400,000 files.
+checkout() {
+    local at=$OUT/dl/$1-$2 commit=$2 url=$3; shift 3
+    say "fetching ${at##*/}"
+    rm -rf "${at:?}.part"
+    git init -q "$at.part"
+    git -C "$at.part" config remote.origin.url "$url"
+    git -C "$at.part" config remote.origin.promisor true
+    git -C "$at.part" config remote.origin.partialclonefilter tree:0
+    printf '%s\n' "$@" | git -C "$at.part" sparse-checkout set --no-cone --stdin
+    git -C "$at.part" fetch -q --depth 1 --filter=tree:0 origin "$commit"
+    git -C "$at.part" checkout -q --detach "$commit"
+    rm -rf "${at:?}.part/.git"
+    mv "$at.part" "$at"
+}
+
+while read -r name file want url rest; do
     case "$name" in ''|'#'*) continue ;; esac
+    if [ "$name" = tree ]; then # <file> is its name here, and <want> the commit
+        read -r id url rest <<< "$url $rest"
+        read -r -a paths <<< "$rest"
+        [ -d "$OUT/dl/$file-$want" ] || checkout "$file" "$want" "$url" "${paths[@]}" < /dev/null
+        got=$(python3 "$HERE/git-tree.py" "$OUT/dl/$file-$want")
+        [ "$got" = "$id" ] || die "$file-$want is not what 'sources' pins: tree $got"
+        continue
+    fi
     if [ ! -f "$OUT/dl/$file" ]; then
         say "fetching $file"
         curl -fsSL --retry 2 -o "$OUT/dl/$file.part" "$url"
@@ -53,11 +77,22 @@ done < "$HERE/sources"
 [ "${1:-}" != --fetch-only ] || exit 0
 
 pin() { awk -v n="$1" -v f="$2" '$1 == n { print $f; exit }' "$HERE/sources"; }
-# unpack <name>: a fresh $OUT/src/<name>, whatever the tarball calls its directory.
+commit() { awk -v n="$1" '$1 == "tree" && $2 == n { print $3; exit }' "$HERE/sources"; }
+# series <name>: the patches for it, in order. sums <name>: the same as one line of hashes.
+series() { find "$HERE/../$1-patches" -name '[0-9]*.patch' 2>/dev/null | sort; }
+sums() { series "$1" | while read -r p; do sha "$p"; done | tr '\n' ' '; }
+# unpack <name>: a fresh $OUT/src/<name>, whatever the tarball calls its directory, with our patches in it.
 unpack() {
+    local p
     rm -rf "${OUT:?}/src/${1:?}"
-    mkdir -p "$OUT/src/$1"
-    tar xf "$OUT/dl/$(pin "$1" 2)" -C "$OUT/src/$1" --strip-components 1 --exclude '*/roms/*'
+    if [ -n "$(commit "$1")" ]; then
+        cp -cR "$OUT/dl/$1-$(commit "$1")" "$OUT/src/$1"
+    else
+        mkdir -p "$OUT/src/$1"
+        tar xf "$OUT/dl/$(pin "$1" 2)" -C "$OUT/src/$1" --strip-components 1 --exclude '*/roms/*'
+    fi
+    # -F0: a hunk that no longer finds its own lines is a patch to look at, not one to place by guess.
+    for p in $(series "$1"); do logged patch -d "$OUT/src/$1" -p1 -F0 -i "$p"; done
 }
 
 # The toolchain by its real path: the /usr/bin shims add /usr/local/include and /usr/local/lib.
@@ -69,6 +104,7 @@ TOOLS="$("$CC" --version | head -1); SDK $(xcrun --sdk macosx --show-sdk-version
 BIN=$OUT/tools/bin
 PY=$(command -v python3) || die "python3 is not on PATH"
 NINJA=$(command -v ninja) || die "ninja is not on PATH"
+CMAKE=$(command -v cmake) || die "cmake is not on PATH"
 PKG=$(command -v pkg-config) || die "pkg-config is not on PATH"
 
 # step <name> <what it is made from>: whether <name> has to be built. A step that is built makes all
@@ -85,14 +121,17 @@ built() { echo "$KEY" > "$OUT/key/$STEP"; say "$STEP: built in $(( $(date +%s) -
 logged() { "$@" >> "$OUT/log/$STEP.log" 2>&1 || { tail -25 "$OUT/log/$STEP.log" >&2; die "$STEP failed; the whole log is $OUT/log/$STEP.log"; }; }
 
 wheels=$(awk -v d="$OUT/dl" '$1 == "wheel" { print d "/" $2 }' "$HERE/sources")
-if step tools "$(pin qemu 3) $(awk '$1 == "wheel" { print $3 }' "$HERE/sources") $PY"; then
+if step tools "$(pin qemu 3) $(pin pyyaml 3) $(awk '$1 == "wheel" { print $3 }' "$HERE/sources") $PY"; then
     : > "$OUT/log/tools.log"
     unpack qemu
+    unpack pyyaml
     rm -rf "${OUT:?}/tools" "${OUT:?}/root"
     logged "$PY" -m venv "$OUT/tools"
     logged "$BIN/python3" -m pip install --no-index "$OUT"/src/qemu/python/wheels/meson-*.whl $wheels
     ln -s "$NINJA" "$BIN/ninja"
     ln -s "$PKG" "$BIN/pkg-config"
+    # virglrenderer makes its table of formats with it. It needs no building: the part in C is optional.
+    ln -s "$OUT/src/pyyaml/lib/yaml" "$("$BIN/python3" -c 'import site; print(site.getsitepackages()[0])')/yaml"
     # The system's libffi, for glib: its header is in the SDK, but no .pc file names it.
     mkdir -p "$ROOT$PREFIX/lib/pkgconfig" "$ROOT$PREFIX/include"
     ln -s "$SDKROOT/usr/include/ffi" "$ROOT$PREFIX/include/ffi"
@@ -136,27 +175,45 @@ if step slirp "$(pin slirp 3)"; then library slirp -Ddefault_library=static; bui
 DTC="-Ddefault_library=static -Dtools=false -Dtests=false -Dpython=disabled -Dyaml=disabled -Dvalgrind=disabled"
 if step dtc "$(pin dtc 3) $DTC"; then library dtc $DTC; built; fi
 
+# OpenGL for the guest (MAC-RUNNER 4.3): virglrenderer draws what the guest sends with OpenGL ES, ANGLE is
+# OpenGL ES on Metal, and epoxy finds ANGLE's functions when the first is called: a machine without 3D
+# never loads it. Its headers go where the two that come after it look.
+if step angle "$(commit angle) $(sha "$HERE/angle/CMakeLists.txt")"; then
+    : > "$OUT/log/angle.log"
+    unpack angle
+    A=$OUT/src/angle/Source/ThirdParty/ANGLE
+    logged "$CMAKE" -G Ninja -S "$HERE/angle" -B "$OUT/src/angle/_build" -DANGLE_SOURCE="$A" \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_MAKE_PROGRAM="$BIN/ninja" \
+        -DCMAKE_OSX_SYSROOT="$SDKROOT" -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+        -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" -DCMAKE_OBJCXX_COMPILER="$CXX" \
+        -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_CXX_FLAGS="$FLAGS" -DCMAKE_OBJCXX_FLAGS="$FLAGS"
+    logged ninja -j"$JOBS" -C "$OUT/src/angle/_build"
+    logged env DESTDIR="$ROOT" "$CMAKE" --install "$OUT/src/angle/_build"
+    cp -R "$A/include/EGL" "$A/include/KHR" "$ROOT$PREFIX/include/"
+    built
+fi
+FLAGS="$FLAGS -I$ROOT$PREFIX/include"
+EPOXY="-Ddefault_library=static -Degl=yes -Dglx=no -Dx11=false -Dtests=false"
+if step epoxy "$(pin epoxy 3) $EPOXY $(sums epoxy)"; then library epoxy $EPOXY; built; fi
+VIRGL="-Ddefault_library=static -Dplatforms=egl -Dvenus=false -Dvideo=false -Dtests=false"
+if step virgl "$(commit virgl) $VIRGL $(sums virgl)"; then library virgl $VIRGL; built; fi
+
 # QEMU with every option off but these. No TCG: the app runs its guest on the hypervisor or not at
 # all, and a program without a code generator needs no leave to make memory executable. No virtfs:
 # the Mac's folders reach the guest through the app (MAC-RUNNER 4.4).
 QEMU="--target-list=aarch64-softmmu --without-default-features --without-default-devices
       --with-devices-aarch64=thylacine --disable-download --disable-docs --disable-tools --disable-user
       --disable-tcg --enable-hvf --enable-gio --enable-dbus-display --enable-pixman --enable-coreaudio
+      --enable-opengl --enable-virglrenderer
       --enable-slirp --enable-fdt=system --enable-stack-protector --disable-install-blobs"
-series=$(cd "$PATCHES" && ls [0-9]*.patch 2>/dev/null || true)
-if step qemu "$(pin qemu 3) $QEMU $(cat "$HERE/thylacine.mak") $(cd "$PATCHES" && for p in $series; do sha "$p"; done)"; then
+if step qemu "$(pin qemu 3) $QEMU $(cat "$HERE/thylacine.mak") $(sums qemu)"; then
     : > "$OUT/log/qemu.log"
     unpack qemu
-    for p in $series; do
-        # -F0: a hunk that no longer finds its own lines is a patch to look at, not one to place by guess.
-        logged patch -d "$OUT/src/qemu" -p1 -F0 -i "$PATCHES/$p"
-    done
     cp "$HERE/thylacine.mak" "$OUT/src/qemu/configs/devices/aarch64-softmmu/thylacine.mak"
     mkdir -p "$OUT/src/qemu/_build"
     cd "$OUT/src/qemu/_build"
     logged ../configure --prefix="$PREFIX" --python="$BIN/python3" --cc="$CC" --objcc="$CC" --host-cc="$CC" $QEMU \
-        --extra-cflags="$FLAGS -I$ROOT$PREFIX/include" --extra-objcflags="$FLAGS -I$ROOT$PREFIX/include" \
-        --extra-ldflags="-L$ROOT$PREFIX/lib"
+        --extra-cflags="$FLAGS" --extra-objcflags="$FLAGS" --extra-ldflags="-L$ROOT$PREFIX/lib"
     logged ninja -j"$JOBS" qemu-system-aarch64 qemu-xpc-aarch64
     cd "$REPO"
     built
@@ -181,15 +238,20 @@ terms proxy-libintl glib/subprojects/proxy-libintl-0.5/COPYING
 terms pixman pixman/COPYING
 terms slirp slirp/COPYRIGHT
 terms dtc dtc/README.license dtc/GPL dtc/BSD-2-Clause
+terms angle angle/Source/ThirdParty/ANGLE/LICENSE
+terms xxhash angle/Source/ThirdParty/ANGLE/src/common/third_party/xxhash/LICENSE
+terms ceval angle/Source/ThirdParty/ANGLE/src/third_party/ceval/LICENSE
+terms epoxy epoxy/COPYING
+terms virglrenderer virgl/COPYING
 mkdir "$X/Contents/Resources/source"
-cp "$HERE/sources" "$HERE/build.sh" "$HERE/thylacine.mak" "$X/Contents/Resources/source/"
-cp -R "$PATCHES" "$X/Contents/Resources/source/qemu-patches"
+cp "$HERE/sources" "$HERE/build.sh" "$HERE/git-tree.py" "$HERE/thylacine.mak" "$HERE/angle/CMakeLists.txt" "$X/Contents/Resources/source/"
+cp -R "$HERE"/../*-patches "$X/Contents/Resources/source/"
 cp "$OUT/src/qemu/_build/qemu-xpc-aarch64" "$X/Contents/MacOS/thylacine-vmm"
 cp "$OUT/src/qemu/_build/qemu-system-aarch64" "$H/qemu-system-aarch64"
 
-# The libraries it names by the prefix's path, and theirs, go beside it.
+# The libraries it names by the prefix's path, and theirs, go beside it, and the one epoxy opens.
 ours() { otool -L "$1" | awk -v p="$PREFIX/" 'index($1, p) == 1 { print $1 }'; }
-todo=$(ours "$X/Contents/MacOS/thylacine-vmm")
+todo="$(ours "$X/Contents/MacOS/thylacine-vmm") $PREFIX/lib/libangle.dylib"
 while [ -n "$todo" ]; do
     more=
     for lib in $todo; do

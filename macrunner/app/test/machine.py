@@ -6,7 +6,8 @@ run-vm.sh in the app's posture with a QEMU that only says what it was given, ask
 (--print-machine), and holds the two against each other: the same devices in the same order (their PCI
 and MMIO slots follow from it), the same backends, the same boot words, the same options. What differs
 on purpose is in the two lists below, with why; a difference that is in neither fails, and so does one
-that is in a list and is not there any more.
+that is in a list and is not there any more. The machine that draws by OpenGL (--gl) is held to
+run-vm.sh's with THYLACINE_GPU_DEV=virtio-gpu-gl-pci the same way.
 
   macrunner/app/test/machine.py [<app>]   exit 0 pass, 1 fail, 77 skipped (no app built)
 """
@@ -85,11 +86,23 @@ def without(mine, declared, whose, wrong):
     return left
 
 
+def by_gl(options):
+    """The options of one side only, for the machine whose display draws by OpenGL ES."""
+    return [(o, f"{v},gl=es" if o == "-display" else v) for o, v in options]
+
+
 def main():
     app = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else CRATE / "target/release/thylacine-mac")
     if not os.access(app, os.X_OK):
         print(f"SKIP: no app at {app}")
         return 77
+    return max(compare(app, gl) for gl in (False, True))
+
+
+def compare(app, gl):
+    """One machine of the app's against run-vm.sh's: 0 if they are the same, 1 if not."""
+    which = "the machine that draws by OpenGL" if gl else "the machine"
+    only_run_vm, only_app = (by_gl(ONLY_RUN_VM), by_gl(ONLY_APP)) if gl else (ONLY_RUN_VM, ONLY_APP)
     wrong = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp).resolve()
@@ -118,25 +131,31 @@ def main():
             "THYLACINE_SERIAL_SAK": "0",
             "THYLACINE_MAC_LINE": str(tmp / "line"),
         }
+        if gl:
+            env["THYLACINE_GPU_DEV"] = "virtio-gpu-gl-pci"
         run = subprocess.run(
             [REPO / "tools/run-vm.sh"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True
         )
         if run.returncode or not (tmp / "said").exists():
-            print(f"FAIL: run-vm.sh started no QEMU (rc {run.returncode}): {run.stderr.strip()[-600:]}")
+            print(f"FAIL: {which}: run-vm.sh started no QEMU (rc {run.returncode}): {run.stderr.strip()[-600:]}")
             return 1
         theirs = options((tmp / "said").read_text().splitlines(), "run-vm.sh")
         ask = [app, "--boot", build, "--mac-line", tmp / "line", "--print-machine"]
+        if gl:
+            ask.append("--gl")
         run = subprocess.run(ask, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if run.returncode:
-            print(f"FAIL: the app says no machine (rc {run.returncode}): {run.stderr.strip()[-600:]}")
+            print(f"FAIL: {which}: the app says none (rc {run.returncode}): {run.stderr.strip()[-600:]}")
             return 1
         ours = options(run.stdout.splitlines(), "the app")
 
     devices = [v for o, v in theirs if o == "-device"]
     if len(devices) < 10:
         wrong.append(f"run-vm.sh's machine has {len(devices)} devices: this is not the app's posture")
-    theirs = without(theirs, ONLY_RUN_VM, "run-vm.sh", wrong)
-    ours = without(ours, ONLY_APP, "the app", wrong)
+    if gl and not any(d.startswith("virtio-gpu-gl-pci,") for d in devices):
+        wrong.append("run-vm.sh's machine has no graphics device that draws by OpenGL")
+    theirs = without(theirs, only_run_vm, "run-vm.sh", wrong)
+    ours = without(ours, only_app, "the app", wrong)
     for option, word, other in OTHER_WORDS:
         if (option, other) in ours:
             ours[ours.index((option, other))] = (option, word)
@@ -160,9 +179,9 @@ def main():
     if their_devices != our_devices and sorted(their_devices) == sorted(our_devices):
         wrong.append(f"the devices are in another order:\n  run-vm.sh {their_devices}\n  the app   {our_devices}")
     for w in wrong:
-        print(f"FAIL: {w}")
+        print(f"FAIL: {which}: {w}")
     if not wrong:
-        print(f"PASS: one machine: {len(their_devices)} devices, {len(their_words)} boot words, {len(their_rest)} options")
+        print(f"PASS: {which} is one: {len(their_devices)} devices, {len(their_words)} boot words, {len(their_rest)} options")
     return 1 if wrong else 0
 
 
