@@ -89,7 +89,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -786,7 +786,7 @@ object is caught rather than acted on.
 
 **An in-flight operation** — carries the engine's request record at offset zero,
 so the completion callback recovers the container with a cast. Plus the pinned
-handle, the optional second handle, the pinned buffer and its kernel address,
+handle, the optional second handle, the pinned buffer, its kernel address and its claim,
 the resolved fids, the copied entry, the multishot state and the chain
 back-pointer. It is one of the ring's own, and zeroed when it is adopted.
 
@@ -1088,6 +1088,13 @@ an exec never refunds against the successor's space (the audit's F4;
   not. Boundedness is what you conclude *after* that answer, not what you
   check instead of it — the old spin was bounded in every author's head and
   hung 100% of uniprocessor boots for nineteen days.
+- **A registered buffer's claim is shared, not copied** (MM-2, [[sub-kernel-retention]]).
+  `loom_claim_bufs` takes one hold for each entry of a new set, before any slot shows it and with no
+  lock held; an operation that pins the buffer shares it (`retain_hold_get`), because a
+  re-registration can empty the slot while the operation keeps the pages. Whoever drops a pin puts
+  its share after the drop (`loom_drop_pin_settling`, `loom_private_drop_buffer`). A pin whose share
+  is lost keeps an account charged for ever, and one that puts a share it never got settles
+  somebody else's.
 - **A registered buffer must stay contiguous-by-type.** The single-base kernel
   address is only valid because the region is one physical chunk; admitting a
   scatter-gather type without making the address computation walk chunks yields

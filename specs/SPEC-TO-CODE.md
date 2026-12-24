@@ -4372,6 +4372,7 @@ Written before the code, for `docs/BROWSER-IPC-DESIGN.md` section 6 and ARCH
 | `Dup`, `Close`, `Spawn`, `Exit` | the handle table's own paths, with the count kept beside the table. `Close` and `Exit` also end the offers the process made: `mycelium_left_locked`, from `held_leave_locked` and `handle_table_free` |
 | `Offer` | `mycelium_offer` |
 | `Claim`, `Drop` | `mycelium_claim`, `mycelium_drop`. A claim is ONE step here: the code allocates first and then checks, counts, installs and removes the offer in one hold of the claimer's table and the box. When the table must grow (`-T_E_AGAIN`), that hold has changed nothing: both locks go, `handle_group_grow` makes a block, which is no state of this model, and the next hold checks everything again. So a claim is the one hold that succeeds or refuses |
+| (no action) | `mycelium_claim`'s first look, which judges the offer, names its maker's claims on the memory accounts and lets go of the locks to make the claimer's own (MM-2, `retain.tla`). It changes nothing that is in this model, and the hold that is `Claim` finds the end, its box and the offer again |
 | `Settle` | `mycelium_release`, a work list: ending an offer can close an end, which ends the offers waiting there (`offer_box_shut`) |
 
 | property | what it says |
@@ -4428,3 +4429,43 @@ give the counts they had before it (7,429 / 63,356 and 606,053 / 5,808,370).
 
 `hypha_mixed` and `mycelium_loops_form` are red on purpose and are no bugs: each
 proves that the clean cfgs reach the state their model exists for.
+
+## retain.tla -- the claim on memory that others can keep (MM-2, 2026-12-24)
+
+`docs/SHARED-MEMORY-ACCOUNTING.md` section 16, I-7 and I-32. Three holders, two objects
+of different sizes, a fixed tree of four accounts.
+
+| action | binds to |
+|---|---|
+| `Create`, `Reach` | a kernel call's own reference, before anybody can find the object through it |
+| `Take` | `kernel/retain.c::retain_take`, with `retain_prepare` before it; `retain_hold_new` for a claim that several references share |
+| `Publish` | the slot, the mapping, the binding or the registration: `handle_fill_locked`, `vma_retain_in`, `weft_share_register`, `loom_claim_bufs` before a set is shown |
+| `Name`, `Drop`, `Settle` | `retain_name`, the holder's own drop, `retain_settle`. In a handle table all three are `slot_left`; for a mapping the name is the hold, `vma_remove_in` takes the mapping off it, and `addrspace_settle` settles |
+| `ObjectGone` | `retain_object_gone`: `burrow_free_internal`, `kobj_dma_free_internal`, `hypha_free` |
+| `GiveUp` | `retain_prepare` refused, or a call that failed before its claim |
+| `Look` | the first look of `mycelium_claim` (`claim_look_locked`): `handle_claim_name` on the maker's table |
+| `From`, `LookGiveUp` | `retain_from`, with memory and without |
+| `Install`, `Miss` | the second look (`claim_locked`): the group installed and the name given back, or the claim settled |
+| `ProcGone` | the last Proc of an account; its claims in others' hands, an offer being released say, keep the account |
+
+| property | what it says |
+|---|---|
+| `NoUnchargedHolder` | while a published reference exists, its account and every ancestor has paid |
+| `OncePerAccount` | an alias costs nothing, a parent pays the union |
+| `NoLeftover`, `UnitsFreed` | no claim without a holder, no record without a claim or an object |
+| `AccountsLive`, `NoUseAfterFree` | what a settle reads still exists |
+| `Paired` | no settle finds its claim missing (`account_count_unpaired`) |
+
+**What the model decided.** The reference that a name takes on the unit was put in for
+paths that forget to claim. Without it every law still holds as long as nobody else pays
+through the name (`Look` taken out of `Next`: 64,000 states, green). An offer's claimer does: it
+pays after the maker has settled and the object has gone, and `retain_name_no_ref.cfg` is a use after free.
+
+**What it does not show.** That the offer found by the second look is the one that was
+judged; the kernel tests ask that (`mycelium.the_offer_may_go_between_the_looks`). The
+memory order of names and frees, which take no lock. An object that grows.
+
+Gate: `specs/check-retain.sh`. Clean counts (distinct / generated):
+- `retain`: 130,144 / 714,207
+- `retain_unclaimed_fork_is_counted`: 78,928 / 399,771, with one object. With two it was green once
+  (1,467,752 / 7,862,695, three and a half minutes), and its law is about one record.

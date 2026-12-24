@@ -22,6 +22,29 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 18:45Z-19:01Z): faults, the model and the dossiers for step (b)
+
+- **Text selection's first bake failed, and not on its own account.** main 46bbaa84f does not bake:
+  a host test's stub asked for armv8.2-a, and the floor check reads every tracked file (S29-455).
+  The stub's text is the same 16384 bytes at armv8-a. Fixed on that branch (118e8ec08), offered to
+  main, and the run started again. It cost 11 minutes of the Mac.
+- **75 faults for the holders, from 38.** Two old anchors had moved. A third still matched and was
+  worse: it had come to sit in the swap path, which its DMA witness never reaches, so it would have
+  been a fault that survives for no reason. Every row was read against its witness again.
+- **That reading found three holes in the tests, not in the kernel.** The waterhole fixtures never
+  looked at claims, so a refused size that kept its claim passed. No table came by its first claim
+  through a swap or a size. And a refused waterhole mapping that leaks its claim had become
+  invisible: the descriptor already pays for the pages, so only the count of records shows it. All
+  three are asked now (test_waterhole.c, test_hypha.c); no new entries, 2929 as before.
+- **The model has the claimer.** retain.tla got the two looks and retain_from. TLC ran on it for the
+  first time: 18 cfgs, each with the verdict claimed, 20 seconds. It turned one over: the reference
+  that a name takes was thought to matter only for paths that forget to claim, and
+  retain_name_no_ref.cfg was to be green. With a claimer it is a use after free. With the claimer's
+  step taken out it is green (64,000 states), so the step is what makes the difference.
+- The dossiers of thirteen owners, the audit row and the spec map say what step (b) does.
+- **Not done:** step (b) has not been built as a kernel or booted, so none of the 75 has turned red
+  yet. The audit round is still owed.
+
 ## 2026-12-24 (corona, 18:22Z-18:43Z): the table grew under me, and the rest of the claims
 
 - main landed 46bbaa84f while I was about to edit the handle table: the table grows by blocks

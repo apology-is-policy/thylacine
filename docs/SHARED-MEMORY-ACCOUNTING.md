@@ -801,9 +801,11 @@ A unit is made at an object's first claim and not with the object, so private me
 nobody else can hold, costs nothing. The object's own reference goes with it, under whatever
 lock it dies.
 
-A claim's membership keeps the unit by itself, so the reference a name takes looks spare. It
-is for the path that forgot to claim: its settle is then counted as unpaired, and without the
-reference it could read a freed unit. `specs/retain.tla` shows both.
+A holder's own claim keeps the unit by its membership, so for a settle the reference a name
+takes looks spare. Two others stand on it. An offer's claimer makes its claim from the name of
+the maker's (step (b) below), and by then the maker may have settled and the file have gone. And
+a path that forgot to claim is then counted as unpaired, where without the reference its settle
+could read a freed unit. `specs/retain.tla` shows both.
 
 Shared objects do not grow (section 3), but private memory that was registered once may, and
 be registered again while the first claim is still being settled. The new size is then charged
@@ -813,7 +815,7 @@ to everyone with a membership, and that is what they get back.
 
 Before the first lock, `retain_prepare` sets aside one unit and one membership for each level
 of the caller's chain, at most ACCOUNT_MAX_DEPTH. That is the only step that can fail for want
-of memory. `retain_claim` then runs under the tree lock, allocates nothing, uses the spares it
+of memory. `retain_take` then runs under the tree lock, allocates nothing, uses the spares it
 needs and leaves the rest to be freed outside. The claim stands before the reference is
 reachable; if the operation fails later, it is dropped by the three steps.
 

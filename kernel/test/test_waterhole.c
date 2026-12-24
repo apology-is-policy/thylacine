@@ -34,20 +34,29 @@
 static u8 g_wh_out[3 * PAGE_SIZE];
 static u8 g_wh_in[3 * PAGE_SIZE];
 
-static struct Proc *wh_proc(u32 budget) {
-    struct Proc *p = proc_alloc();
-    if (!p) return NULL;
-    p->principal_id = 0x1234u;
-    p->page_budget  = budget;
-    return p;
-}
 static void wh_drop(struct Proc *p) {
     if (!p) return;
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
 }
+static struct Proc *wh_proc(u32 budget) {
+    struct Proc *p = proc_alloc();
+    if (!p) return NULL;
+    p->principal_id = 0x1234u;
+    p->page_budget  = budget;
+    if (test_proc_own_account(p)) return p;
+    wh_drop(p);
+    return NULL;
+}
+// What p's table counts, what its slots add up to, and what its claims cost its account.
 static bool wh_held(struct Proc *p, u32 pages) {
-    return handle_held_pages(p) == pages && handle_held_recount(p) == pages;
+    return handle_held_pages(p) == pages && handle_held_recount(p) == pages &&
+           test_proc_retains(p) == pages;
+}
+// The same for a Proc without a handle, whose mappings are of waterholes that have `pages`.
+static bool wh_maps(struct Proc *p, u32 pages) {
+    return handle_held_pages(p) == 0 && handle_held_recount(p) == 0 &&
+           p->as->shared_map_pages == pages && test_proc_retains(p) == pages;
 }
 static s64 wh_size(struct Proc *p, hidx_t h, u64 size) {
     return sys_wstat_for_proc(p, h, T_WSTAT_SIZE, 0, 0, 0, size, NULL);
@@ -75,6 +84,7 @@ static bool wh_no_leaf(struct AddrSpace *as, u64 va, u32 pages) {
 struct wh_books {
     u64 holes, burrows, spoors, retained;
     u32 held, shared, keyed, vmas, pages, tables;
+    struct test_retained claims;    // one that costs nothing more shows only here
 };
 static struct wh_books wh_read(struct Proc *p) {
     return (struct wh_books){
@@ -88,6 +98,7 @@ static struct wh_books wh_read(struct Proc *p) {
         .vmas    = p->as->vma_count,
         .pages   = p->as->page_count,
         .tables  = p->as->pgtable_pages,
+        .claims  = test_retained_now(),
     };
 }
 static bool wh_books_are(struct Proc *p, const struct wh_books *b) {
@@ -96,7 +107,7 @@ static bool wh_books_are(struct Proc *p, const struct wh_books *b) {
            n.retained == b->retained &&
            n.held == b->held && n.shared == b->shared && n.keyed == b->keyed &&
            n.vmas == b->vmas && n.pages == b->pages && n.tables == b->tables &&
-           handle_held_recount(p) == b->held;
+           handle_held_recount(p) == b->held && test_retained_same(&b->claims);
 }
 
 // =============================================================================
@@ -524,7 +535,7 @@ void test_waterhole_map_outlives_the_handle(void) {
     s64  va   = wh_map(p, (hidx_t)h, 0, (u64)n * PAGE_SIZE, WH_RW);
     u64  dead0 = burrow_total_destroyed();
     (void)handle_close(p, (hidx_t)h);
-    bool paid = wh_held(p, 0) && p->as->shared_map_pages == n;
+    bool paid = wh_maps(p, n);
     u32  v = 0xA11CEu, got = 0;
     long wr = va > 0 ? mmu_cross_proc_write(p->as->pgtable_root, (u64)va + 5 * PAGE_SIZE, &v, 4) : 0;
     long rd = va > 0 ? mmu_cross_proc_read(p->as->pgtable_root, (u64)va + 5 * PAGE_SIZE, &got, 4) : 0;
@@ -545,32 +556,29 @@ void test_waterhole_map_outlives_the_handle(void) {
 // once, while any part is mapped without one.
 void test_waterhole_map_pays_retention(void) {
     struct test_retained was = test_retained_now();
-    struct MemoryAccount *mine = account_child(account_root());
     struct Proc *p = wh_proc(1000);
-    if (p && mine) test_proc_adopt(p, mine);
-    s64 h = p && mine ? sys_waterhole_for_proc(p, 5ull * PAGE_SIZE, 0) : -1;
-    u64 base = mine ? account_used(mine, CLASS_RETAIN) : 0u;
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64 h = sys_waterhole_for_proc(p, 5ull * PAGE_SIZE, 0);
+    u64 base = test_proc_retains(p);
     static const char *const step[] = { "retain_hold", "retain_unit", "retain_member" };
     unsigned refused = 0;
     for (unsigned i = 0; h >= 0 && i < 3; i++) {
-        struct test_retained now = test_retained_now();
         struct wh_books books = wh_read(p);
         kmem_cache_test_refuse(step[i], 0);
         s64 no = wh_map(p, (hidx_t)h, 0, PAGE_SIZE, WH_RW);
-        if (kmem_cache_test_refused() && no == -T_E_NOMEM && wh_books_are(p, &books) &&
-            test_retained_same(&now)) refused++;
+        if (kmem_cache_test_refused() && no == -T_E_NOMEM && wh_books_are(p, &books))
+            refused++;
     }
     s64 a = h >= 0 ? wh_map(p, (hidx_t)h, 0, PAGE_SIZE, WH_RW) : -1;
-    u64 one = mine ? account_used(mine, CLASS_RETAIN) : 0u;
+    u64 one = test_proc_retains(p);
     s64 b = h >= 0 ? wh_map(p, (hidx_t)h, 2ull * PAGE_SIZE, 2ull * PAGE_SIZE, WH_R) : -1;
     bool shut = h >= 0 && handle_close(p, (hidx_t)h) == 0;
-    u64 two = mine ? account_used(mine, CLASS_RETAIN) : 0u;
+    u64 two = test_proc_retains(p);
     s64 ua = a > 0 ? sys_burrow_detach_for_proc(p, (u64)a, PAGE_SIZE) : -1;
-    u64 left = mine ? account_used(mine, CLASS_RETAIN) : 0u;
+    u64 left = test_proc_retains(p);
     s64 ub = b > 0 ? sys_burrow_detach_for_proc(p, (u64)b, 2ull * PAGE_SIZE) : -1;
-    u64 none = mine ? account_used(mine, CLASS_RETAIN) : 1u;
+    u64 none = test_proc_retains(p);
     wh_drop(p);
-    if (mine) account_unref(mine);
 
     TEST_ASSERT(h >= 0 && base == 5u, "a waterhole of five pages, which its descriptor pays for");
     TEST_EXPECT_EQ(refused, 3u, "a mapping whose claim is refused changes nothing");
@@ -661,7 +669,7 @@ void test_waterhole_map_within_the_budget(void) {
         if (i == 2 && va[2] < 0) made = wh_books_are(p, &was) && made;
         made = h >= 0 && handle_close(p, (hidx_t)h) == 0 && made;
     }
-    bool two  = wh_held(p, 0) && p->as->shared_map_pages == 16u;
+    bool two  = wh_maps(p, 16);
     bool surf = addrspace_charge_shared_map(p->as, 100u, false);
     if (surf) addrspace_uncharge_shared_map(p->as, 100u);
     s64  h    = sys_waterhole_for_proc(p, 8ull * PAGE_SIZE, 0);

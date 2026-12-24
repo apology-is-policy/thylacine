@@ -103,7 +103,7 @@ first block is still there: the Proc's own teardown has not run.
 ## The held count (B-4, 2026-12-22)
 
 A Proc pays for the memory of the files that its slots or its own waiting offers name:
-`Dev.held_pages`, today a waterhole's size ([[sub-kernel-waterhole]]) and the queue
+`Dev.held`, today a waterhole's size ([[sub-kernel-waterhole]]) and the queue
 each hypha end reads from ([[sub-kernel-hypha]]). `HandleTable.held_pages` is the sum, under
 the table lock, each file once however many slots and offers name it. It sits here and not on the
 [[sub-kernel-addrspace]] because exec replaces that and keeps the table. The bound is
@@ -124,7 +124,7 @@ system principal.
   gives it back. `handle_held_give` is for a file that is open and has none yet: only while
   every descriptor of it is a slot of this table, for nobody else would have been counted
   ([[sub-kernel-waterhole]]). It walks the table once, joins the slots into a ring and is the
-  one change a file's `held_pages` may see. `handle_table_free` does no arithmetic: the count goes with the table.
+  one change of what a file holds. `handle_table_free` gives its pages back slot by slot, as closes do.
 - **A child at birth.** `handle_table_endow` judges a spawn's files against the child's own
   identity and budget and installs them, in one hold of both tables, inside `rfork_internal`:
   the refusal is the spawn's answer and not an exit status, and from the first look at a file
@@ -141,6 +141,27 @@ system principal.
   drops its locks, calls `handle_group_grow`, and starts over ([[sub-kernel-mycelium]]).
 - **What is not counted.** Nothing. No reference that is neither a slot nor an offer keeps the
   memory, because `fd_close` frees it.
+
+**The claim beside the count (MM-2, 2026-12-24).** A counted file is also a claim on the Proc's
+account, and so is a DMA buffer ([[sub-kernel-retention]]); `slot_retainee` says for both what a
+slot keeps. A buffer has one for each slot, a file one for the table, as it has one place in the
+count.
+
+- **In.** A call takes a claim before the table lock, for that allocates, and learns under the lock
+  whether the table names the file already. If it does, the call's claim is spare. It is named in
+  that same hold (`claim_spare_locked`), because a sibling may close the file once the lock drops,
+  and settled after. A refusal gives back every claim the call took.
+- **Out.** `slot_left` is the one way, for a close, a replacement and the table's own end: the claim
+  is named, the file closed, the table's offers there ended, the reference dropped, the pages given
+  back, the claim settled. Named after the close it would find nothing, since a waterhole's memory
+  goes with its last descriptor.
+- **`HandleTable.account`** is the account that the table's claims are on, written once with the
+  first of them. NULL means that there is none, so a child whose birth was refused settles nothing
+  when its table is freed. Whoever releases an offer of the table's reads it without the lock,
+  perhaps after the Proc has gone.
+- **A child's table** gets its claims in `table_claim`, once both table locks are dropped and before
+  anybody can reach the child: one for each ring, whose slots it marks in `HandleBlock.seen` as it
+  goes. For want of memory it takes back what it took, and the birth fails.
 
 **The rings.** The slots that name one counted file form a ring (`Handle.next`, `prev`, two
 16-bit links beside a 32-bit magic, so a slot stays 24 bytes). A slot alone in its ring is the

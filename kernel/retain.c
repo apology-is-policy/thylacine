@@ -164,9 +164,10 @@ bool retain(struct retainee r, struct MemoryAccount *a) {
     return true;
 }
 
-// The object is held, so its own reference keeps the unit until this one stands. The claim's
-// membership would keep it too: the reference is for the path that forgot to claim, whose
-// settle must find a unit to be counted against and not freed memory.
+// The object is held, so its own reference keeps the unit until this one stands. A claim's
+// membership keeps the unit too, but not for who takes the name to claim from it, after
+// both have gone (retain_from), nor for the path that forgot to claim, whose settle must
+// find a unit to be counted against and not freed memory.
 struct retain_claim retain_name(struct retainee r, struct MemoryAccount *a) {
     struct retain_unit *u = r.pages ? __atomic_load_n(r.slot, __ATOMIC_ACQUIRE) : NULL;
     if (u) __atomic_fetch_add(&u->refs, 1u, __ATOMIC_RELAXED);

@@ -83,7 +83,7 @@ variants in [[spec-hypha]].
 ## Data structures
 
 `struct hypha`: magic, `ref` (one per Spoor), the size of a queue, the lock, the two rings `in[i]` (what
-end `i` reads), `closed[2]`, the two lists, and the box where offered files wait
+end `i` reads), the record of who pays for each ([[sub-kernel-retention]]), `closed[2]`, the two lists, and the box where offered files wait
 ([[sub-kernel-mycelium]], under its own lock). `struct hypha_end` is each Spoor's `aux`:
 which side, which hypha. Test builds count hyphae made and freed.
 
@@ -102,8 +102,8 @@ walks, not the pipe's owed ones. `SYS_ATTACH_9P` admits pipes only.
 ## Invariants enforced
 
 [[inv-i9]], as [[spec-hypha]]'s `NoStuckReader`, `NoStuckWriter` and `NoStuckPoller`.
-[[inv-i32]]: `Dev.held_pages` is what holding an end costs, the queue it reads from. The
-handle table counts it for each Proc ([[sub-kernel-handle]]), up to 128 MiB or the page
+[[inv-i32]]: `Dev.held` is what holding an end costs, the queue it reads from, claimed for each end
+by itself. The handle table counts it for each Proc ([[sub-kernel-handle]]), up to 128 MiB or the page
 budget (document 9).
 
 ## The syscall layer and whole messages

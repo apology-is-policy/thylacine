@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -358,6 +358,16 @@ charged, and their uninstall must refund them. A split piece copies it with
 the rest of `flags`, since the piece's leaves were installed under it.
 `clone_one_vma` keeps only the ceiling, so a fork's child is a holder, not the
 payer. It is one of the `VMA_FLAG_STATE_MASK` bits.
+
+### A mapping that keeps somebody's memory has a claim (MM-2, 2026-12-24)
+
+`VMA_FLAG_RETAINS` marks a mapping whose memory its space's page count does not pay for: a
+shared-in object, a waterhole, the Proc's own DMA buffer. The claim on its account is a hold in
+`AddrSpace.holds` ([[sub-kernel-retention]], [[sub-kernel-addrspace]]). `vma_retain_in` alone sets
+the flag, in the hold of `as->lock` that made the mapping, with a claim the caller took before the
+lock. `vma_remove_in` takes a flagged mapping off its hold; the piece that a cut leaves behind the hole
+is another mapping of the same hold. A fork refuses every kind that has one. It is a
+`VMA_FLAG_STATE_MASK` bit.
 
 ## Data structures
 

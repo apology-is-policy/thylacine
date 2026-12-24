@@ -27,11 +27,17 @@
 (*   Paired -- no settle finds a claim missing (account_count_unpaired).   *)
 (*   UnitsFreed -- a unit whose object and claims are gone is freed.       *)
 (*                                                                         *)
-(* EACH BUGGY_* FLAG HAS A CFG THAT GOES RED. BUGGY_NAME_NO_REF alone does *)
-(* not: a claim's own membership keeps the unit, so the reference a name   *)
-(* takes matters only when some path forgot to claim. Together with        *)
-(* BUGGY_FORK_FROM_ZERO it is a use after free; with the reference the     *)
-(* same mistake is only counted.                                           *)
+(* An offer's claimer pays before it has a reference (kernel/mycelium.c):  *)
+(* it names the maker's claim under the lock ("looked"), makes its own     *)
+(* from that name ("paid", retain_from), and looks again. By then the      *)
+(* offer and the object may be gone, and the claim it began from settled.  *)
+(*                                                                         *)
+(* EACH BUGGY_* FLAG HAS A CFG THAT GOES RED. The reference that a name    *)
+(* takes on the unit is what a claimer's second step stands on             *)
+(* (BUGGY_NAME_NO_REF). A holder's own name could do without it, because   *)
+(* its membership keeps the unit, unless some path forgot to claim: with   *)
+(* BUGGY_FORK_FROM_ZERO that is a use after free without the reference,    *)
+(* and only counted with it.                                               *)
 (*                                                                         *)
 (* ABSTRACTIONS. Every step under the account tree lock is one action.     *)
 (* Setting the spares aside is part of "call", and failing to is GiveUp.   *)
@@ -51,7 +57,9 @@ CONSTANTS
     BUGGY_FOOT_ONLY,                \* only the holder's own account, no ancestor
     BUGGY_MEMBER_NO_REF,            \* a membership does not keep its account
     BUGGY_NAME_LEAK,                \* settling forgets the reference the name took
-    BUGGY_NAME_NO_REF               \* naming takes no reference on the unit
+    BUGGY_NAME_NO_REF,              \* naming takes no reference on the unit
+    BUGGY_INSTALL_UNPAID,           \* a claimer gets its reference before it has paid
+    BUGGY_MISS_KEEPS_CLAIM          \* one that finds the offer gone does not settle
 
 Objects  == 1..NObjects
 Pages(o) == o
@@ -124,22 +132,26 @@ ForkFromZero(h, o, a) ==
     /\ Start(h, o, a, "held")
     /\ UNCHANGED obj
 
-(* retain_take *)
-Take(h) ==
+(* unit_claim: one more under h's account and each above it. `more` is what *)
+(* else takes a reference on the unit now.                                  *)
+Claim(h, more) ==
     LET o   == ob[h]
         w   == Walk(ac[h])
         new == {x \in w : members[o][x] = 0}
     IN
-    /\ st[h] = "call"
-    /\ st'      = [st EXCEPT ![h] = "claimed"]
-    /\ unit'    = [unit EXCEPT ![o] = "live"]
-    /\ urefs'   = [urefs EXCEPT ![o] = @ + Cardinality(new)
-                                         + (IF unit[o] = "none" THEN 1 ELSE 0)]
+    /\ urefs'   = [urefs EXCEPT ![o] = @ + Cardinality(new) + more]
     /\ members' = [members EXCEPT ![o] = [x \in Accounts |->
                       IF x \in w THEN @[x] + 1 ELSE @[x]]]
     /\ charged' = [x \in Accounts |->
                       IF x \in new \/ (BUGGY_ALIAS_CHARGED_TWICE /\ x \in w)
                       THEN charged[x] + Pages(o) ELSE charged[x]]
+
+(* retain_take *)
+Take(h) ==
+    /\ st[h] = "call"
+    /\ st'   = [st EXCEPT ![h] = "claimed"]
+    /\ unit' = [unit EXCEPT ![ob[h]] = "live"]
+    /\ Claim(h, IF unit[ob[h]] = "none" THEN 1 ELSE 0)
     /\ UNCHANGED <<obj, proc, ob, ac, nm, bad>>
 
 Publish(h) ==
@@ -215,13 +227,77 @@ Settle(h) ==
               /\ unit'    = IF left = 0 THEN [unit EXCEPT ![o] = "freed"] ELSE unit
     /\ UNCHANGED <<obj, proc>>
 
+(* An offer's claimer. The first look, under the lock that keeps the offer:  *)
+(* retain_name of the claim that the maker's table has on the file.          *)
+Look(h, o, a) ==
+    /\ st[h] = "idle"
+    /\ a # 0
+    /\ proc[a]
+    /\ \E g \in Holders : ob[g] = o /\ st[g] = "held"
+    /\ st'    = [st EXCEPT ![h] = "looked"]
+    /\ ob'    = [ob EXCEPT ![h] = o]
+    /\ ac'    = [ac EXCEPT ![h] = a]
+    /\ nm'    = [nm EXCEPT ![h] = unit[o] = "live"]
+    /\ urefs' = IF unit[o] = "live" /\ ~BUGGY_NAME_NO_REF
+                THEN [urefs EXCEPT ![o] = @ + 1] ELSE urefs
+    /\ UNCHANGED <<obj, unit, members, charged, proc, bad>>
+
+(* retain_unname *)
+Unname(h) ==
+    LET o    == ob[h]
+        left == urefs[o] - (IF nm[h] /\ ~BUGGY_NAME_NO_REF THEN 1 ELSE 0)
+    IN
+    /\ urefs' = [urefs EXCEPT ![o] = left]
+    /\ unit'  = IF unit[o] = "live" /\ left = 0 THEN [unit EXCEPT ![o] = "freed"] ELSE unit
+
+(* retain_from had no memory *)
+LookGiveUp(h) ==
+    /\ st[h] = "looked"
+    /\ Unname(h)
+    /\ Rest(h)
+    /\ UNCHANGED <<obj, members, charged, proc, bad>>
+
+(* retain_from, under the tree lock and no other. From a claim that was     *)
+(* never taken it makes none.                                               *)
+From(h) ==
+    /\ st[h] = "looked"
+    /\ IF nm[h] /\ unit[ob[h]] = "freed"
+         THEN /\ bad' = bad \cup {"freed unit"}
+              /\ Rest(h)
+              /\ UNCHANGED <<urefs, members, charged>>
+         ELSE /\ st' = [st EXCEPT ![h] = "paid"]
+              /\ IF nm[h]
+                   THEN Claim(h, 0) /\ UNCHANGED bad
+                   ELSE bad' = bad \cup {"unpaired"} /\ UNCHANGED <<urefs, members, charged>>
+              /\ UNCHANGED <<ob, ac, nm>>
+    /\ UNCHANGED <<obj, unit, proc>>
+
+(* The second look: the offer is there still, so the claimer gets a          *)
+(* reference before the maker's goes, and its claim is that reference's.     *)
+Install(h) ==
+    /\ st[h] = "paid" \/ (BUGGY_INSTALL_UNPAID /\ st[h] = "looked")
+    /\ \E g \in Holders : ob[g] = ob[h] /\ st[g] = "held"
+    /\ st' = [st EXCEPT ![h] = "held"]
+    /\ nm' = [nm EXCEPT ![h] = FALSE]
+    /\ Unname(h)
+    /\ UNCHANGED <<obj, members, charged, proc, ob, ac, bad>>
+
+(* Or it is not. What was paid is settled as after any lost reference; where *)
+(* no claim was made there is nothing to settle.                             *)
+Miss(h) ==
+    /\ st[h] = "paid"
+    /\ IF nm[h] /\ ~BUGGY_MISS_KEEPS_CLAIM
+         THEN st' = [st EXCEPT ![h] = "dropped"] /\ UNCHANGED <<unit, urefs, ob, ac, nm>>
+         ELSE Unname(h) /\ Rest(h)
+    /\ UNCHANGED <<obj, members, charged, proc, bad>>
+
 (* The last Proc of an account goes. What it left in somebody else's hands,  *)
 (* an unclaimed offer say, still retains the object for that account. A Proc *)
 (* with a thread inside a call that takes a claim cannot go.                 *)
 ProcGone(a) ==
     /\ a # 0
     /\ proc[a]
-    /\ ~\E h \in Holders : ac[h] = a /\ st[h] \in {"call", "claimed"}
+    /\ ~\E h \in Holders : ac[h] = a /\ st[h] \in {"call", "claimed", "looked", "paid"}
     /\ proc' = [proc EXCEPT ![a] = FALSE]
     /\ UNCHANGED <<obj, unit, urefs, members, charged, st, ob, ac, nm, bad>>
 
@@ -234,8 +310,9 @@ AtRest ==
 Next ==
     \/ \E h \in Holders :
           \/ Take(h) \/ Publish(h) \/ Name(h) \/ GiveUp(h) \/ Drop(h) \/ Settle(h)
+          \/ LookGiveUp(h) \/ From(h) \/ Install(h) \/ Miss(h)
           \/ \E o \in Objects, a \in Accounts :
-                Create(h, o, a) \/ Reach(h, o, a) \/ ForkFromZero(h, o, a)
+                Create(h, o, a) \/ Reach(h, o, a) \/ ForkFromZero(h, o, a) \/ Look(h, o, a)
     \/ \E o \in Objects : ObjectGone(o)
     \/ \E a \in Accounts : ProcGone(a)
     \/ AtRest
@@ -257,7 +334,7 @@ AccountLive(a) ==
           /\ \/ proc[d]
              \/ ~BUGGY_MEMBER_NO_REF /\ \E o \in Objects : members[o][d] > 0
 
-HasClaim == {"claimed", "held", "named", "dropped"}
+HasClaim == {"claimed", "held", "named", "dropped", "paid"}
 
 TypeOK ==
     /\ obj \in [Objects -> {"none", "live", "dying", "gone"}]
@@ -266,7 +343,7 @@ TypeOK ==
     /\ members \in [Objects -> [Accounts -> Nat]]
     /\ charged \in [Accounts -> Int]
     /\ proc \in [Accounts -> BOOLEAN]
-    /\ st \in [Holders -> {"idle", "dropped"} \cup HasReference]
+    /\ st \in [Holders -> {"idle", "dropped", "looked", "paid"} \cup HasReference]
     /\ ob \in [Holders -> Objects]
     /\ ac \in [Holders -> Accounts]
     /\ nm \in [Holders -> BOOLEAN]
@@ -317,4 +394,9 @@ NeverSharesUnderOneParent ==
         /\ st[g] = "held" /\ st[h] = "held" /\ ob[g] = ob[h]
         /\ ac[g] = 2 /\ ac[h] = 3
         /\ charged[0] = Pages(ob[g])
+
+NeverPaysForTheGone ==
+    ~\E h \in Holders :
+        /\ st[h] = "paid" /\ obj[ob[h]] = "gone"
+        /\ members[ob[h]][0] = 1
 ====

@@ -1424,6 +1424,14 @@ staging buffers are private by construction. Three shared concerns:
   could only be put back through a pointer another holder's final drop may
   already have freed.
 
+- **A claim is taken before the lock and settled after the drop** (MM-2,
+  [[sub-kernel-retention]]). `sys_dma_map_for_proc`, the shared arm of the file map,
+  `weft_map_claimed`, `sys_seat_import_for_proc` and `waterhole_resize_for_proc` each take the
+  claims of what they are about to publish while they hold nothing, and on every refusal give
+  them back after the reference has gone. All but the import can answer `-T_E_NOMEM` for a claim's
+  record alone; the import's is its new handle's. Every call that removes a mapping ends in
+  `addrspace_settle`, past `burrow_free_deferred`.
+
 ### Detach admission is decided by identity (2026-09-16)
 
 `SYS_BURROW_DETACH`'s gate is three halves:

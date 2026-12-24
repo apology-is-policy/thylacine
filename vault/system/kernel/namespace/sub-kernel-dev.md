@@ -54,9 +54,11 @@ granted through `c`. `close(c)` runs at the last reference, which can fall on an
 thread, and must not wait. `fd_close` and `lock_held` are NULL-permitted (B-3h
 audit round 3, 2026-11-02; ARCH 7.9.1).
 
-`held_pages(c)` is what a Proc pays for while a slot names `c` (I-32,
-[[sub-kernel-handle]]): fixed for `c`'s life, but that a file with none may be given some once
-(`handle_held_give`); asked under the table lock, so it takes no lock. NULL counts nothing. `dev_register` refuses it without `fd_close`, which must free
+`held(c)` is what a Proc pays for while a slot or an offer of its own names `c` (I-32,
+[[sub-kernel-handle]]): how many pages, and where the claims on them are recorded
+([[sub-kernel-retention]]), so that the count and the claims are asked in one place. It is fixed
+while `c` is open, but that a file with none may be given some once (`handle_held_give`). It is asked
+under the table lock, so it takes no lock. NULL counts nothing. `dev_register` refuses it without `fd_close`, which must free
 those pages: whatever refers to `c` after its last descriptor is counted nowhere. The
 hypha and the waterhole have it.
 
@@ -64,7 +66,7 @@ hypha and the waterhole have it.
 ([[sub-kernel-mycelium]]), and it says what kind of file a claimer gets and how large. 0 is a file
 that is not ready to be. `offers(c, &side)` says that `c` is an end at which offers can wait, and
 where. Both are asked under the table lock and take no lock. `dev_register` refuses either
-without `held_pages`: the first because the maker pays by it, the second because a table knows
+without `held`: the first because the maker pays by it, the second because a table knows
 its last handle to a file only when it counts it. The two Devs that have `offer_kind` are the
 hypha and the waterhole, and `mycelium.opt_in` fails for a third.
 
@@ -154,7 +156,7 @@ The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
-the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held_pages`,
+the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held`,
 `offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL

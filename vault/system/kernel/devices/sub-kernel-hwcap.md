@@ -23,7 +23,7 @@ design:
   - "docs/ARCHITECTURE.md section 13"
   - "docs/VIRTIO-PCI-DESIGN.md"
 created: 2026-08-02
-updated: 2026-12-21
+updated: 2026-12-24
 ---
 ## A refused create says why (2026-12-14, operator votes M84, M89, M90)
 
@@ -232,6 +232,11 @@ unreference, once the last hostmem Burrow (hence the last client mapping) is
 gone.
 
 **Who pays (MM-1).** `dma_create_body` sponsors each buddy block to the caller's account for its whole order, outside the capacity pool, and `free_pages` refunds it. This only watches: [[sub-kernel-accounts]].
+
+**And who keeps it (MM-2).** The maker pays for the blocks; whoever can keep them alive also has a
+claim on the object, `KObj_DMA.retain` ([[sub-kernel-retention]]): each handle, the maker's own
+mapping, each mapping or binding through a wrapper Burrow. `kobj_dma_retainee` counts what the buddy
+allocator gave, rounding included, and every wrapper of one object is one object to the accounts.
 
 ## Data structures
 

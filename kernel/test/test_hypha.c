@@ -974,6 +974,20 @@ void test_sys_hypha_held_by_every_install(void) {
     hidx_t again  = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, in[1]);
     bool   againc = held_is(p, 4);
     if (again < 0) spoor_clunk(in[1]);
+
+    // The first file that a table pays for may come by a swap.
+    struct Proc  *q   = held_proc(2);
+    hidx_t        w   = q ? (hidx_t)sys_waterhole_for_proc(q, 0, 0) : -1;
+    struct Handle was = { 0 };
+    int  sw = -1;
+    if (fits >= 0 && w >= 0 && handle_get(q, w, &was) == 0) {
+        spoor_ref(in[1]);
+        sw = handle_replace(q, w, was.obj, KOBJ_SPOOR, RIGHT_READ, in[1]);
+        if (sw != 0) spoor_clunk(in[1]);
+        handle_put(&was);
+    }
+    bool swc = sw == 0 && held_is(q, 2) && handle_close(q, w) == 0 && held_is(q, 0);
+    if (q) held_proc_free(q);
     held_proc_free(p);
 
     TEST_ASSERT(grp == 0 && one, "one file at two numbers of a group costs once");
@@ -983,6 +997,7 @@ void test_sys_hypha_held_by_every_install(void) {
     TEST_ASSERT(full == -T_E_MFILE && fullc, "into a full table: EMFILE, and nothing stays counted");
     TEST_ASSERT(fits == 9 && fitsc, "control: with a number and room it goes in");
     TEST_ASSERT(again == 11 && againc, "and once more for nothing, at the limit");
+    TEST_ASSERT(swc, "a swap that brings a table its first pays, until the close");
 }
 
 // A file whose last close takes a fork while it runs: the pages are the closing

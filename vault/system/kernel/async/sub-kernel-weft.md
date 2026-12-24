@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -83,6 +83,16 @@ through a real attach and the syscall's own body, one variable apart;
 same session with the owner stamped in. There the owner is the seat service with no
 compositor, because nobody's stripes read 0 as the session's do, and the relay must not
 take the one for the other.
+
+**Who pays while it crosses (MM-2, 2026-12-24).** A registration is a claim on the sharer's account
+([[sub-kernel-retention]]); without memory to record it, there is no share. `weft_share_claim_from`
+answers with that claim named, under the registry's lock, for its owner may be gone after. The
+caller settles it once it has claims of its own, or once it has let the Burrow go. A map makes two
+of those: a hold for the mapping, in the space, and one for the binding's pin (`weft_binding.hold`),
+since neither ends with the other. A withdrawn or orphaned share settles after its pin's drop
+(`share_let_go`). The reaper settles for the client whose memory it takes: the binding's hold after
+the unpin, and the mapping's through `addrspace_settle`. A zero Burrow has no claim: it is the
+client's private memory.
 
 Nothing transfers a region *handle* between Procs. The kernel maps both sides;
 the capability is holding the namespace-gated fid. That was the deliberate choice
@@ -301,7 +311,7 @@ consumer position, all kernel-only.
 identifiers monotonic and never zero.
 
 **A binding** — the region and its pin, the guest address as a weak record, the
-size, the kind, the mapping Proc's pid, the private view (zero for a
+size, the kind, the mapper's claim on what the pin keeps, the mapping Proc's pid, the private view (zero for a
 framebuffer), and the reaper's linkage.
 
 **The holder tracker** — two words, kernel-private, never on the shared page. The
@@ -467,6 +477,8 @@ hybrid split the orthodox 9P transport uses.
 - **The kind gate on validation is the single chokepoint** closing all three
   data-drive consumers for a framebuffer binding. Splitting it per-consumer
   reopens the gap it closes.
+- **A claim ends after the reference it stands for**, on every path of a map and an import, and the
+  sharer's after the claimer's own stand.
 - **The pin balances exactly once** — transferred at claim, dropped at close, or
   swept at owner death. Reference operations stay outside the registry lock.
 - **The geometry is read from the private view, never the shared header.**

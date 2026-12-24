@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i12]
 validated-by: [spec-burrow, spec-torpor-key, gate-smp]
 locks: []
 created: 2026-12-22
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -58,14 +58,15 @@ under a live mapping: protect and decommit refuse it, and a fork clears only its
 
 ## Data structures
 
-`struct waterhole`, the Spoor's `aux`: `size` in bytes, `pages` (what a holder pays),
-`memory`, `shut`. Test builds count those made and freed.
+`struct waterhole`, the Spoor's `aux`: `size` in bytes, `memory`, `shut`. What a holder pays is the
+memory's own to say (`burrow_retainee`), and its claims are recorded there, so a Proc with a
+descriptor and a mapping has one claim on its account for both ([[sub-kernel-retention]]). Test builds count those made and freed.
 
 ## Concurrency
 
-`w->lock` covers `memory`, `shut` and the one change of `size` and `pages`; a leaf but for
-the Burrow's lock (`burrow_ref`). `held_pages` reads `pages` without it, under a table lock:
-the one change happens under the only table that names the file. The table lock orders before it.
+`w->lock` covers `memory`, `shut` and the one change of `size`; a leaf but for the Burrow's lock
+(`burrow_ref`). `Dev.held` reads `memory` without it, for a caller whose slot or offer keeps the
+file open: the one change before the last close happens under the only table that names it. The table lock orders before it.
 
 Bytes are copied with no lock. Whoever has the memory mapped may be writing it, and a reader
 that must check what it reads copies first (document 8).
@@ -81,7 +82,7 @@ tables are the space's own pages. The pagemap's nodes, one page in 512, are the 
 
 ## Tests
 
-`waterhole.*` (16) drive the system calls' cores and read the mappings in the space's own page
+`waterhole.*` (18) drive the system calls' cores and read the mappings in the space's own page
 tables; `torpor.key_is_the_shared_memory` and `torpor.sleeper_keeps_no_memory` are the futex's.
 
 ## Error paths
@@ -110,7 +111,8 @@ and each table (512 pages) unmapped, under `as->lock`.
 
 - `BURROW_MAP_FIXED` does not go with `BURROW_MAP_SHARED`.
 - A one-way freeze, and growing (Wayland pools), are left open by the document.
-- MM-2 moves both counts to the account; `burrow_create_waterhole` charges the pool only.
+- Both counts are also claims on the account, which refuse nothing yet; the last step of MM-2 retires
+  the counts. `burrow_create_waterhole` charges the pool only.
 
 ## Caveats
 

@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -623,7 +623,10 @@ outside the class (audit round 32 F2; [[sub-kernel-fault]], [[sub-kernel-vma]]).
 ## Data structures
 
 `struct Burrow`: magic, type, size, page count, the lock, the two counts, the
-charge record (`charge_as_id` / `charge_pages` / `shared_out`), B-1a's
+charge record (`charge_as_id` / `charge_pages` / `shared_out`), `retain` (the record of the accounts
+that can keep this memory alive, NULL until the first claims it; `burrow_retainee` says how much that
+is, and for a DMA wrapper answers with its object's own record, for a device window or file pages
+with nothing; the free lets go of it, and the claims outlive the Burrow: [[sub-kernel-retention]]), B-1a's
 `clone_cursor` (the fork's per-source dedupe slot, meaningful only under the
 source's lock during one clone -- NULL at all other times), and then a
 union-by-convention of per-type fields — `pages`/`order` for contiguous

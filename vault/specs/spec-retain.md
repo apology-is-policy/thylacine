@@ -6,7 +6,6 @@ models: [sub-kernel-retention]
 pins: [inv-i7, inv-i32]
 cfgs:
   - "retain.cfg -- clean: TypeOK, NoUnchargedHolder, OncePerAccount, NoLeftover, AccountsLive, NoUseAfterFree, Paired, UnitsFreed"
-  - "retain_name_no_ref.cfg -- clean: a claim's own membership keeps the unit, so the reference a name takes is not needed when every path claims"
   - "retain_unclaimed_fork_is_counted.cfg -- clean for NoUseAfterFree: with that reference, a path that forgot to claim is counted and not a use after free"
   - "retain_buggy_refund_before_drop.cfg -- NoUnchargedHolder"
   - "retain_buggy_dead_holder_keeps_claim.cfg -- NoLeftover"
@@ -17,31 +16,39 @@ cfgs:
   - "retain_buggy_member_no_ref.cfg -- AccountsLive"
   - "retain_buggy_name_leak.cfg -- UnitsFreed"
   - "retain_buggy_name_no_ref_unclaimed_fork.cfg -- NoUseAfterFree"
-  - "retain_reach_settles_for_the_dead.cfg, retain_reach_shares_under_one_parent.cfg -- must go red: the states the design is hard in are reached"
+  - "retain_name_no_ref.cfg -- NoUseAfterFree: a claimer pays through the unit after the maker has settled and the object is gone"
+  - "retain_buggy_install_unpaid.cfg -- NoUnchargedHolder: a claimer that has the file before it has paid"
+  - "retain_buggy_miss_keeps_claim.cfg -- NoLeftover: a claimer that finds the offer gone and does not settle"
+  - "retain_reach_settles_for_the_dead.cfg, retain_reach_shares_under_one_parent.cfg, retain_reach_pays_for_the_gone.cfg -- must go red: the states the design is hard in are reached"
 gate: "any change to the order of claim, reference, drop and settle, to who holds a reference on a unit, or to which accounts of a chain a claim charges"
 created: 2026-12-24
 updated: 2026-12-24
 ---
 ## Status
 
-Written and parsed on December 24. TLC has not run it yet; `specs/check-retain.sh` does, and
-its state counts are to be pinned after the first run.
+Written on December 24 and green that day, every cfg with the verdict above. `specs/check-retain.sh`
+runs them and pins the two clean counts: 130,144 states, and 78,928 for the forgotten fork, which has
+one object.
 
 ## Abstraction
 
 Three holders, two objects of different sizes and a fixed tree of four accounts. A holder goes
 through a kernel call's own reference, the claim, the published reference, the named claim, the
-dropped reference and the settled claim. Every step under the account tree lock is one action.
+dropped reference and the settled claim. An offer's claimer goes another way: it looks (the name of
+the maker's claim), pays from that name, then finds the offer again and has its reference, or does
+not and settles. Every step under the account tree lock is one action.
 
 ## What it cannot see
 
 The memory order of `kernel/retain.c`, whose names and frees take no lock. A caller that forgets
 a step, but for the one fork it models. A limit that refuses, which comes with MM-2's last step.
-The list of holds in an address space, and an object that grows: the kernel tests and the host
+That the offer the claimer finds is the one it looked at, which is [[sub-kernel-mycelium]]'s. The
+list of holds in an address space, and an object that grows: the kernel tests and the host
 runs cover those.
 
 ## Action-site map
 
 - `Take` -- `retain_take`. `Name` -- `retain_name`. `Settle` -- `retain_settle`.
 - `ObjectGone` -- `retain_object_gone`, from `burrow_free_internal` and `kobj_dma_free_internal`.
+- `Look`, `Install`, `Miss` -- the two looks of `mycelium_claim`. `From` -- `retain_from`.
 - `GiveUp` -- `retain_prepare` refused, or a call that failed before its claim.

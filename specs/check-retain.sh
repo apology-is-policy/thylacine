@@ -16,14 +16,17 @@ export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
 JAR=${TLA_JAR:-/tmp/tla2tools.jar}
 JOBS=${TLC_JOBS:-3}
 [ -f "$JAR" ] || { echo "no $JAR: docs/agent/SPEC-POLICY.md says where it comes from"; exit 1; }
-TMP=$(mktemp -d) || exit 1
-trap 'rm -rf "$TMP"' EXIT
-STAMP="$TMP/stamp"; : > "$STAMP"
+# LOGS=<absolute path of a new directory> keeps every cfg's output there.
+if [ -n "${LOGS:-}" ]; then
+    TMP=$LOGS; mkdir "$TMP" || exit 1
+else
+    TMP=$(mktemp -d) || exit 1
+    trap 'rm -rf "$TMP"' EXIT
+fi
 
 # cfg:expected distinct states ("-" = do not pin)
-CLEAN="retain:-
-retain_name_no_ref:-
-retain_unclaimed_fork_is_counted:-"
+CLEAN="retain:130144
+retain_unclaimed_fork_is_counted:78928"
 
 # cfg:the invariant that must be the one reported
 RED="retain_buggy_refund_before_drop:NoUnchargedHolder
@@ -36,6 +39,10 @@ retain_buggy_foot_only:NoUnchargedHolder
 retain_buggy_member_no_ref:AccountsLive
 retain_buggy_name_leak:UnitsFreed
 retain_buggy_name_no_ref_unclaimed_fork:NoUseAfterFree
+retain_name_no_ref:NoUseAfterFree
+retain_buggy_install_unpaid:NoUnchargedHolder
+retain_buggy_miss_keeps_claim:NoLeftover
+retain_reach_pays_for_the_gone:NeverPaysForTheGone
 retain_reach_settles_for_the_dead:NeverSettlesForTheDead
 retain_reach_shares_under_one_parent:NeverSharesUnderOneParent"
 
@@ -46,7 +53,7 @@ done
 
 export JAR TMP
 printf '%s\n%s\n' "$CLEAN" "$RED" | cut -d: -f1 | xargs -P "$JOBS" -n 1 sh -c '
-    java -Xmx1g -XX:+UseSerialGC -cp "$JAR" tlc2.TLC -workers 1 -metadir "$TMP/$1.meta" \
+    java -Xmx1g -XX:+UseSerialGC -cp "$JAR" tlc2.TLC -workers 1 -noGenerateSpecTE -metadir "$TMP/$1.meta" \
         -config "$1.cfg" retain.tla > "$TMP/$1.log" 2>&1
     echo $? > "$TMP/$1.rc"' _
 
@@ -77,10 +84,6 @@ echo "$RED" | while IFS=: read -r cfg want; do
         echo "ok   $cfg: $want violated ($GOT distinct states)"
     fi
 done
-
-# A violation drops a <module>_TTrace_<epoch>.{tla,bin} pair beside the spec: sweep the
-# ones this run made, and only those.
-find . -maxdepth 1 -name 'retain_TTrace_*' -newer "$STAMP" -exec rm -f {} +
 
 if [ -f "$TMP/failed" ]; then echo "retain: FAILURES ABOVE"; exit 1; fi
 echo "retain: ALL CFGS AS CLAIMED"

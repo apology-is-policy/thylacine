@@ -23,9 +23,9 @@ memory accounts in `docs/SHARED-MEMORY-ACCOUNTING.md` have a measured starting p
 and every behaviour they change is changed on purpose.
 
 The accounts exist and only watch: [[sub-kernel-accounts]]. `kernel/retain.c` is the claim that
-will replace today's limit, section 16 of the design. Mappings, DMA handles and Weft shares take
-one; Loom buffers, waterholes, hyphae and a fork's copies do not yet. Nothing is refused by it,
-so everything the pins say below is still what decides.
+will replace today's limit, section 16 of the design. Every holder in that section's table takes
+one, but for shared anonymous memory in more than one space, which is step (d). Nothing is
+refused by it, so everything the pins say below is still what decides.
 
 ## Contract
 
@@ -58,6 +58,9 @@ The claim (`retain.h`), written December 24 and not yet booted:
   the last, so there is no instant in which the pages are held and nobody is charged.
 - A claim past a limit is counted (`retain_over_limit`) and granted.
 - A settle nobody took is counted in `account_unpaired`, which reddens the test it happens under.
+- `retain_from` makes a claim from somebody else's name, for a caller that may not hold the object
+  yet and so cannot ask it. The object and the claim that was named may both be gone. False, with
+  nothing named, for want of memory.
 - An object that has grown is charged at its new size to everyone who still has a claim on it.
 - A hold (`retain_hold_new`) is one claim that several references share and the last settles. An
   address space keeps its mappings' holds in `AddrSpace.holds`: a removal under `as->lock` leaves
@@ -73,6 +76,15 @@ whose membership is empty. The parent's figure is then the union without being c
 The unit is not part of the object. The last reference frees the object before its claim is
 settled, so the unit has a count of its own: the object's, one for each membership, one for each
 named claim. It is made at the first claim, so memory nobody shares costs nothing.
+
+**Who takes one.** A handle to a DMA buffer, one for each slot; an open file with memory, one for
+each handle table, however many of its slots and offers name the file ([[sub-kernel-handle]]); a
+shared-in, waterhole or own DMA mapping, a hold in its address space ([[sub-kernel-addrspace]],
+[[sub-kernel-vma]]); a Weft share until its claimant has its own, and the claimant's binding
+([[sub-kernel-weft]]); a Loom ring's registered buffer, a hold that its operations share
+([[sub-kernel-loom]], [[sub-kernel-loom-pools]]). An offer's claimer pays before the maker stops
+([[sub-kernel-mycelium]]), and a child before it can run. What an object is, and how large, is the
+object's to say: `burrow_retainee`, `kobj_dma_retainee`, `Dev.held`.
 
 The limit in force is still the old one. The 128 MiB limit, `PROC_SHARED_MAP_MAX_PAGES`, is
 enforced by `addrspace_charge_shared_map` alone and stays in force until the accounts
@@ -94,7 +106,8 @@ freed after the unlock, because an account's last reference takes the slab's and
 locks. Callers hold no Burrow, VMA, handle-table or driver lock at a take or a settle.
 
 A unit's count is atomic, so naming a claim and freeing the object take no lock and may run under
-any: a name because the object, held by the caller, keeps its unit; the free because nobody else
+any: a name because the object, held by the caller, keeps its unit; `retain_from` because the name
+does; the free because nobody else
 can reach the object's pointer any more. A list of holds is under its owner's lock.
 
 The pins' tests run one at a time on the kernel test thread, and read
@@ -116,7 +129,7 @@ decides on the figure.
 
 A take or a settle walks the unit's list once for each level of the chain, at most 16, under one
 lock for the machine. The list is as long as the accounts that hold the object and their
-ancestors. Not measured: no holder calls it yet.
+ancestors. Not measured.
 
 ## Prosecution
 
@@ -124,7 +137,7 @@ Round owed, with the holders of section 16's step (b); see the row in `docs/AUDI
 
 On the host the claim, the accountant and `test_retain.c` run under ASan and UBSan with a lock that
 refuses nesting, allocation and freeing inside; 300 random runs over 14 accounts and 5 objects
-agree with a direct count of the union (4.2 million comparisons), and 24 planted faults are all
+agree with a direct count of the union (4.2 million comparisons), and 42 planted faults are all
 seen. One processor only: two CPUs on one unit are owed to the guest.
 
 ## Seams

@@ -141,7 +141,7 @@ caller can hold, which MM-1c makes a production path.
 
 `kernel/test/test_mm0_holders.c` still pins today's limits: [[sub-kernel-retention]].
 `CLASS_RETAIN` is charged by `account_retain_charge`, one level at a time under the tree lock,
-because the claim walks the chain itself. No holder claims yet, so it reads 0.
+because the claim walks the chain itself. Its holders are listed in [[sub-kernel-retention]].
 
 ## Caveats
 
