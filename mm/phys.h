@@ -80,8 +80,9 @@ paddr_t phys_ram_end(void);
 //
 // The reserve is max(CAPACITY_RESERVE_MIN_PAGES, total / 8), clamped to half
 // the machine so a tiny guest still boots with a usable pool. 256 MiB is the
-// TCB's measured ceiling with headroom: the Larder caches at most 128 MiB
-// (LARDER_PAGE_ENTRIES), the DMA envelope 64 MiB, the slabs, the L0 root (one
+// TCB's measured ceiling with headroom: the Larder of a session the system attached
+// caches at most 128 MiB (LARDER_PAGE_ENTRIES; anybody else's is user memory), the DMA
+// envelope 64 MiB, the slabs, the L0 root (one
 // per address space -- the child axis), kproc's kernel stacks plus at most
 // THREAD_KSTACK_CACHE_MAX stacks cached between threads (512 KiB), DMA buffers
 // (the warden's allowance, I-34), the kernel stack range's L3 tables. A user
@@ -114,6 +115,10 @@ struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt);
 struct MemoryAccount;
 struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
                                   unsigned flags, bool exempt);
+
+// The same from what is free now, for a cache: never exempt, and a refusal reclaims
+// nothing, so a caller may hold a spinlock. The caller's account is the sponsor.
+struct page *alloc_user_pages_spare(unsigned order, unsigned flags);
 
 // The kernel memory a user Proc's existence costs that is not a user page (a
 // thread's kernel stack and slot, ARCH 7.3.5): charged to the same pool, with

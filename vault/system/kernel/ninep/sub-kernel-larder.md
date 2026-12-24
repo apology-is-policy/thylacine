@@ -314,7 +314,8 @@ wrap in a day and revive a stale slot. Lock order: `c->lock` -> `l->lock` at a f
 
 Every entry point is a single lock/unlock pair on the one leaf lock — no
 mid-op release, no cross-op held state ([[lock-larder-l-lock]]: only the
-buddy zone lock ever nests below, via the non-blocking kmalloc/kfree;
+buddy zone lock ever nests below, via the non-blocking kmalloc/kfree, and
+in a user's session the slab's as well, below;
 `c->lock` nests above it only at a forget; never across an RPC). The two SMP disciplines
 that make the shared-client exposure sound:
 
@@ -347,6 +348,23 @@ depends on a fill). [[spec-fs-cache]] models the discipline on content
 tokens; the byte-granular arithmetic (alignment, valid_len, the overlay
 split) is beneath the model and pinned by the kernel tests.
 
+## Whose memory
+
+A session the system attached caches in the kernel's reserve, which was sized
+for it ([[sub-kernel-mm-phys]]). Any other session has a server that says what
+its owner likes: two pipes and no capability serve one, the server's own answer
+makes a file cacheable, and there is no limit on how many sessions there are. So
+both attaches ([[sub-kernel-ninep-attach]], `sys_attach_9p_for_proc`) call
+`larder_use_pool` unless the attacher is exempt, before the first fill, and from
+then on the tables and pages are user pages: `mem_alloc` takes them with
+`alloc_user_pages_spare`, on the account of whoever fills, and `mem_free` gives
+them back at `larder_destroy`. What the pool refuses is not cached. The fill holds
+`l->lock`, so it asks the pool for what is free and never makes it reclaim. The
+last page of a dead account frees the account to its slab, under `l->lock`: a
+leaf. A table rounds up to a power of two of pages. Witnesses:
+`larder.a_users_is_user_memory`, `sys_attach_9p.whose_cache`,
+`9p_srvconn_transport.whose_cache`.
+
 ## Error paths
 
 None user-visible: a miss falls through to the real RPC; an OOM on the
@@ -370,7 +388,8 @@ spinlock (≤ 88 B attr, ≤ 4 KiB page, ≤ 128 KiB cached-open snapshot —
 the upstream `DEV9P_CO_MAX_SIZE` cap keeps the under-lock copy bounded);
 the first install per sub-cache builds + zeroes the array under the lock
 (a bounded once-per-client spike — the same seam); populated footprint
-~0.9 MiB metadata per client + up to 128 MiB of lazy page buffers.
+~0.9 MiB metadata per client + up to 128 MiB of lazy page buffers
+(the pool's, not the reserve's, for a user's session).
 
 ## Prosecution
 

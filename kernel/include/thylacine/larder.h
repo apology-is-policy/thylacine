@@ -117,7 +117,7 @@
 // v1.x design (Thylacine has no reclaim framework yet); the buffers stay resident until
 // larder_destroy (mount teardown) -- the v1.0 no-reclaim window, bounded per client
 // (~2-3 cacheable FS-mount clients at v1.0 -> ~256-384 MiB peak on the 2 GiB dev target,
-// ~13-19%). STEWARDSHIP (task-#29 audit F1): on a small-RAM target (RPi4 / Lazarus) the
+// ~13-19%; a session that a user attached caches in the user pool, larder_use_pool). STEWARDSHIP (task-#29 audit F1): on a small-RAM target (RPi4 / Lazarus) the
 // 128 MiB x client-count makes the absent shrinker load-bearing -- land the adaptive cap
 // (or shrink the constant) before a constrained-RAM bring-up.
 // Task-#25 audit P3 dispositions (all correctness-safe):
@@ -233,6 +233,7 @@ struct larder_page_ent {
 
 struct larder {
     spin_lock_t               lock;       // dedicated near-leaf; never held across an RPC
+    bool                      pooled;     // its memory is user pages (larder_use_pool)
     u64                       gen;        // monotonic invalidation sequence (populate guard)
     u64                       epoch;      // moved by a forget: every older entry is gone.
                                           //   64 bits: a forget costs one RTT, so 32 could
@@ -306,6 +307,10 @@ struct larder {
 // Initialize an embedded Larder (memset-equivalent + lock init). No teardown --
 // the inline array frees with its owning p9_client.
 void larder_init(struct larder *l);
+// A session that no system Proc attached: its tables and pages come from the user pool, on
+// the account of whoever fills them, and what that refuses is not cached. Said before the
+// first fill.
+void larder_use_pool(struct larder *l);
 
 // Serve (Read). On a HIT, copy the cached attr for `qid_path` into *out under the
 // lock and return true (no RPC). On a MISS, set *seq0_out to the current gen (the

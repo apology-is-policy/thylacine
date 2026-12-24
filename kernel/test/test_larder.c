@@ -12,6 +12,8 @@
 #include <thylacine/larder.h>
 #include <thylacine/types.h>
 
+#include "../../mm/phys.h"
+
 // struct larder is now small (pointers + counters): all three sub-cache arrays are
 // HEAP + lazy (attr 4096 / dentry 4096 / page 32768 entries; the page BUFFERS too),
 // allocated on first install -- file scope, not stack.
@@ -973,4 +975,54 @@ void test_larder_skipped_fill_drops_the_entry(void) {
     TEST_EXPECT_EQ((u64)served_mode_b, 0ull, "nothing served for the key's-event skip");
     TEST_ASSERT(served_c, "an unskipped fill is served");
     TEST_EXPECT_EQ((u64)served_mode_c, 0600ull, "the unskipped fill replaced the entry");
+}
+
+// One attr, one name and one page of a file, and what a serve of each then says.
+struct one_each { bool attr, name, page; };
+static struct one_each fill_one_each(void) {
+    struct one_each r;
+    struct t_stat got;
+    u64 seq = 0;
+    put_pos(1, "a", 7, 0100644);
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 3);
+    larder_page_install(&g_larder, larder_gen_snapshot(&g_larder), 7, 0, 1, g_pgsrc, LARDER_PAGE_SIZE);
+    r.attr = larder_attr_serve(&g_larder, 7, &got, &seq);
+    r.name = g_larder.dentry_installs != 0;
+    r.page = larder_page_serve(&g_larder, 7, 0, 0, LARDER_PAGE_SIZE, 1, g_pgout, &seq) == LARDER_PAGE_SIZE &&
+             bytes_eq(g_pgsrc, g_pgout, LARDER_PAGE_SIZE);
+    return r;
+}
+
+// A user's session caches in user pages, all given back; what the pool refuses is not
+// cached and nothing else; the system's session caches in the reserve.
+void test_larder_a_users_is_user_memory(void) {
+    larder_reset();
+    larder_use_pool(&g_larder);
+    u32 was = capacity_pool_charged();
+    struct one_each user = fill_one_each();
+    u32 took = capacity_pool_charged() - was;
+    larder_destroy(&g_larder);
+    u32 left = capacity_pool_charged() - was;
+
+    larder_init(&g_larder);
+    larder_use_pool(&g_larder);
+    u32 park = capacity_pool_pages() - was;
+    capacity_pool_park_for_test(park);
+    struct one_each full = fill_one_each();
+    u32 over = capacity_pool_charged() - was - park;
+    larder_reset();
+    struct one_each system = fill_one_each();
+    u32 pool = capacity_pool_charged() - was - park;
+    capacity_pool_unpark_for_test(park);
+    larder_reset();
+
+    u32 tables = (u32)((LARDER_ATTR_ENTRIES * sizeof(struct larder_attr_ent) +
+                        LARDER_DENTRY_ENTRIES * sizeof(struct larder_dentry_ent) +
+                        LARDER_PAGE_ENTRIES * sizeof(struct larder_page_ent)) / 4096u);
+    TEST_ASSERT(user.attr && user.name && user.page, "control: with room it caches all three");
+    TEST_ASSERT(took > tables, "the tables and the page are the pool's");
+    TEST_EXPECT_EQ(left, 0u, "and go back with the session");
+    TEST_ASSERT(!full.attr && !full.name && !full.page && over == 0, "with none left nothing is cached");
+    TEST_ASSERT(system.attr && system.name && system.page, "control: the system's own still is");
+    TEST_EXPECT_EQ(pool, 0u, "and not in the pool");
 }

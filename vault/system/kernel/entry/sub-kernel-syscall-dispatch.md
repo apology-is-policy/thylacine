@@ -282,7 +282,8 @@ already stamped, since the kernel cannot name the server behind a
 caller-supplied transport; the `/srv` attach stamps the conn's own ends
 ([[sub-kernel-ninep-attach]]). Loom's `MKDIR`, `MKNOD` and `SYMLINK`, the one
 other way to create through a session, ask the same at their own gate
-([[sub-kernel-loom]]).
+([[sub-kernel-loom]]). The same function puts an unexempt attacher's cache on the
+user pool ([[sub-kernel-larder]]).
 
 After the `/srv` branch and the DMSRV reject, the create's rwx bits are
 rewritten ([[dec-2026-10-19-create-mode-bound-and-umask]], M8): `perm = (perm &
