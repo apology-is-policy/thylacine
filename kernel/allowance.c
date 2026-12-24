@@ -126,16 +126,18 @@ hidx_t allowance_handle_alloc(struct Proc *p, enum kobj_kind kind,
     struct Allowance *al = __atomic_load_n(&p->allowance, __ATOMIC_ACQUIRE);
     if (!al) return handle_alloc(p, kind, rights, obj);   // BROAD
 
+    // The number first: a table that has to grow allocates, which no lock may be
+    // held across.
+    hidx_t h = handle_reserve(p, 0);
     spin_lock(&al->lock);
-    if (__atomic_load_n(&al->revoked, __ATOMIC_ACQUIRE)) {
-        spin_unlock(&al->lock);
-        // The revoke won the race: refused as the gate refuses the same revoked
-        // allowance, and never -T_E_MFILE, which is a full table.
-        return -T_E_ACCES;
-    }
-    hidx_t h = handle_alloc(p, kind, rights, obj);
+    bool revoked = __atomic_load_n(&al->revoked, __ATOMIC_ACQUIRE);
+    if (!revoked && h >= 0) handle_install_reserved(p, h, kind, rights, obj, false);
     spin_unlock(&al->lock);
-    return h;
+    if (!revoked) return h;
+    // The revoke won the race: refused as the gate refuses the same revoked
+    // allowance, whatever the table answered.
+    if (h >= 0) handle_unreserve(p, h);
+    return -T_E_ACCES;
 }
 
 // Confer (specs/allowance.tla): the warden narrows a freshly-spawned driver.

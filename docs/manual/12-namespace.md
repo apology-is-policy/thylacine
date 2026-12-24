@@ -149,6 +149,13 @@ would each change their own copy and exit. Plan 9, where the design comes from,
 shares a namespace between a parent and its child unless asked otherwise;
 Thylacine always copies it.
 
+A new process starts in the current directory of the process that started it. A
+ported C program can name another one with the `posix_spawn` action
+`posix_spawn_file_actions_addchdir_np`. The directory is looked up before the
+process exists, so a missing one makes `posix_spawn` itself fail. The form that
+takes an open descriptor, `posix_spawn_file_actions_addfchdir_np`, fails with
+`ENOSYS`.
+
 A namespace holds at most 1024 entries. Each `bind` or `mount` adds one, except
 that a `bind -b` or `bind -a` at a directory with nothing bound on it adds two:
 the directory it covers becomes an entry of the union as well. A login shell

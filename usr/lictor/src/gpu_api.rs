@@ -113,6 +113,13 @@ pub fn must_park(parked: &[(u32, bool)], ctx: u32, readback: bool, on_device: bo
     }
     parked.iter().any(|&(c, _)| c == ctx) || (readback && on_device)
 }
+/// Whether a blob create on device context `ctx` that takes the export of a client's memory
+/// object (`blob`, 0 for none) has to wait. The client's driver sends the wait for the
+/// allocation first, as a chain of the context, and the create goes at once: with a chain
+/// parked here it would pass the wait, and the host may not have the object yet.
+pub fn create_waits(parked: impl IntoIterator<Item = ChainReach>, ctx: u32, blob: u64) -> bool {
+    blob != 0 && parked.into_iter().any(|r| r.ctx == ctx)
+}
 /// The contexts with a released client chain (vote 81). The device never ran
 /// that chain, so nothing later of its context may run: a later chain's
 /// completion would count past it. Kept here, where the release happens,
@@ -243,6 +250,7 @@ impl Wire for Error {
             Self::TooManyIrqs => 3, Self::BadVersion => 4, Self::BadField => 5,
             Self::BadNumber => 6, Self::TooManyResources => 7, Self::NoDescriptor => 8,
             Self::NoSuchResource => 9, Self::Hardware => 10, Self::Refused => 11,
+            Self::Later => 12,
         }; code.put(out);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, Malformed> {
@@ -251,6 +259,7 @@ impl Wire for Error {
             3 => Self::TooManyIrqs, 4 => Self::BadVersion, 5 => Self::BadField,
             6 => Self::BadNumber, 7 => Self::TooManyResources, 8 => Self::NoDescriptor,
             9 => Self::NoSuchResource, 10 => Self::Hardware, 11 => Self::Refused,
+            12 => Self::Later,
             _ => return Err(Malformed),
         })
     }
@@ -407,6 +416,8 @@ pub enum Request {
     FreesOwed,
     /// The host memory of textures and buffers (`TextureUse`).
     TextureUse,
+    /// Whether `ResourceCreate3d` of this shape would find room now. Nothing is made or kept.
+    TextureRoom { target: u32, format: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32, payer: u64 },
     InputInfo { index: u32 },
     InputDrain { index: u32 },
     SeatState,
@@ -727,6 +738,20 @@ pub fn retirement_hold(
     } else {
         Hold::Clear
     }
+}
+/// Those of `owed` whose free is worth waiting for. A poisoned chain that can reach
+/// one bars its free for as long as the poison, also while others are in flight, and a
+/// dead engine frees nothing. `held_by(ctx)`: what a stream on `ctx` can name, asked
+/// once for each poisoned context, since a program can owe thousands.
+pub fn frees_that_come(owed: impl Iterator<Item = u32>, dead: bool, poisoned: impl Iterator<Item = ChainReach>, held_by: impl Fn(u32) -> Vec<u32>) -> Vec<u32> {
+    if dead { return Vec::new(); }
+    let (mut barred, mut ctxs) = (Vec::new(), Vec::new());
+    for c in poisoned { if c.res != 0 { barred.push(c.res) } else { ctxs.push(c.ctx) } }
+    ctxs.sort_unstable();
+    ctxs.dedup();
+    for ctx in ctxs { barred.extend(held_by(ctx)); }
+    barred.sort_unstable();
+    owed.filter(|res| barred.binary_search(res).is_err()).collect()
 }
 /// The word on the kernel's command line that declares a boot one whose test
 /// levers may be armed. The platform writes that line; no client can.
@@ -1141,7 +1166,7 @@ impl Wire for Engine {
     }
 }
 /// What a failed span of synchronous steps says about the work it carried.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureCause {
     /// A stall began inside the span, or the engine is still stalled: some
     /// step's outcome is unknown, so the failure says nothing about the work.
@@ -1159,6 +1184,30 @@ pub fn failure_cause(stalls_before: u32, stalls_after: u32, engine: Engine) -> F
         Engine::Stalled => FailureCause::Stall,
         Engine::Live if stalls_after != stalls_before => FailureCause::Stall,
         Engine::Live => FailureCause::Answer,
+    }
+}
+/// What a client is told of a span of requests that made nothing. Nothing is installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unmade {
+    /// The same request may be granted later.
+    Again,
+    /// Not with this memory object, whose one export is used up.
+    Spent,
+    NoRoom,
+    Failed,
+}
+/// `began`: a stall began inside the span. `memory`: it asked for a blob of the client's own
+/// memory object, which the host exports once. A create that a stall met runs later and uses
+/// the export up, though nobody gets the blob, so asking again would be refused for good; one
+/// that was refused before it was sent used nothing up. A stall that another request met since
+/// our last reply counts as well, and costs the client one allocation it could have kept.
+pub fn unmade(cause: FailureCause, began: bool, memory: bool, e: Error) -> Unmade {
+    match cause {
+        FailureCause::Stall if memory && began && e != Error::Later => Unmade::Spent,
+        FailureCause::Stall => Unmade::Again,
+        FailureCause::Answer if e == Error::Later => Unmade::Again,
+        FailureCause::Answer | FailureCause::EngineDead if e == Error::TooManyResources => Unmade::NoRoom,
+        FailureCause::Answer | FailureCause::EngineDead => Unmade::Failed,
     }
 }
 impl Wire for Request {
@@ -1234,6 +1283,7 @@ impl Wire for Request {
             Self::EngineDead => { 61u16.put(out); },
             Self::FreesOwed => { 71u16.put(out); },
             Self::TextureUse => { 77u16.put(out); },
+            Self::TextureRoom { target, format, width, height, depth, array_size, last_level, nr_samples, payer } => { 78u16.put(out); target.put(out); format.put(out); width.put(out); height.put(out); depth.put(out); array_size.put(out); last_level.put(out); nr_samples.put(out); payer.put(out); },
             Self::InputInfo { index } => { 62u16.put(out); index.put(out); },
             Self::InputDrain { index } => { 63u16.put(out); index.put(out); },
             Self::SeatState => { 64u16.put(out); },
@@ -1313,6 +1363,7 @@ impl Wire for Request {
             61 => Self::EngineDead,
             71 => Self::FreesOwed,
             77 => Self::TextureUse,
+            78 => Self::TextureRoom { target: <u32>::get(r)?, format: <u32>::get(r)?, width: <u32>::get(r)?, height: <u32>::get(r)?, depth: <u32>::get(r)?, array_size: <u32>::get(r)?, last_level: <u32>::get(r)?, nr_samples: <u32>::get(r)?, payer: <u64>::get(r)? },
             62 => Self::InputInfo { index: <u32>::get(r)? },
             63 => Self::InputDrain { index: <u32>::get(r)? },
             64 => Self::SeatState,
@@ -1350,6 +1401,13 @@ record!(Stats { cmd_seq: u64, last_scanout_seq: u64, last_unref_seq: u64, condem
 pub fn scanout_unsettled_after(before: bool, accepted: bool, stalls_begun: u32, stalls: u32) -> bool {
     if accepted { false } else if stalls != stalls_begun { true } else { before }
 }
+/// Whether the display is owed a command to turn it off, after a scanout command
+/// (`off`: this was one). One that was not accepted is owed, whatever kept it: a stall that
+/// stood already staged none of it, and the picture it was to end is still scanned.
+/// Any accepted scanout command ends that picture, and the debt with it.
+pub fn scanout_off_owed_after(before: bool, accepted: bool, off: bool) -> bool {
+    !accepted && (off || before)
+}
 /// Whether what the device scans is unknown after a reply: a restore that
 /// ended on a blank output since the last one (`Stats::restores_blank` moved)
 /// left scanout 0 without the client's frame, whatever the client took it to scan.
@@ -1365,6 +1423,14 @@ mod scanout_verdict_tests {
         assert!(scanout_unsettled_by_restore(false, 3, 4), "one did");
         assert!(scanout_unsettled_by_restore(true, 3, 3), "what was unknown stays so");
         assert!(scanout_unsettled_by_restore(false, u32::MAX, 0), "the count wraps");
+    }
+    #[test]
+    fn a_display_that_was_not_turned_off_is_owed_it_until_a_scanout_is_accepted() {
+        assert!(scanout_off_owed_after(false, false, true), "refused, by a stall that stood or by the device");
+        assert!(scanout_off_owed_after(true, false, false), "a bind that was refused ends no picture");
+        assert!(!scanout_off_owed_after(true, true, true), "turned off, late");
+        assert!(!scanout_off_owed_after(true, true, false), "another picture is up");
+        assert!(!scanout_off_owed_after(false, false, false), "a refused bind alone owes no off");
     }
     #[test]
     fn a_scanout_is_unsettled_only_by_a_stall_inside_its_own_request() {
@@ -1418,7 +1484,8 @@ mod admission_tests {
             Request::Flush { resource_id: 1, x: 0, y: 0, w: 1, h: 1 }, Request::EngineDead,
             Request::TestArmLatch, Request::TestArmChained, Request::TestArmRestore, Request::TestStallShot,
             Request::TestOwedDefer { ctx_id: 1, on: true }, Request::TestOwedStall { resource_id: 1 },
-            Request::TestStallFor { ms: 1 }, Request::FreesOwed, Request::TextureUse, Request::ShareHost3dRing { resource_id: 1 }]
+            Request::TestStallFor { ms: 1 }, Request::FreesOwed, Request::TextureUse, Request::ShareHost3dRing { resource_id: 1 },
+            Request::TextureRoom { target: 2, format: 1, width: 1, height: 1, depth: 1, array_size: 1, last_level: 0, nr_samples: 0, payer: 1 }]
     }
     fn seat() -> Vec<Request> {
         vec![Request::InputInfo { index: 0 }, Request::InputDrain { index: 0 }, Request::SeatState,
@@ -1556,6 +1623,20 @@ mod admission_tests {
         assert_eq!(hold(Retired::Resource(7), &[elsewhere], &[STREAM]), Hold::Refused);
     }
     #[test]
+    fn nobody_waits_for_a_free_that_a_poisoned_chain_bars() {
+        let asked = core::cell::Cell::new(0);
+        let come = |dead, poisoned: &[ChainReach]| frees_that_come([9, 7, 8].into_iter(), dead, poisoned.iter().copied(),
+            |ctx| { asked.set(asked.get() + 1); if ctx == 3 { vec![7, 12] } else { Vec::new() } });
+        assert_eq!(come(false, &[]), [9, 7, 8], "chains in flight end");
+        assert_eq!(come(false, &[STREAM]), [9, 8], "a stream of the context that holds it");
+        assert_eq!(come(false, &[ChainReach { ctx: 4, res: 0 }]), [9, 7, 8], "a context that holds none of them");
+        assert_eq!(come(false, &[ChainReach { ctx: 3, res: 8 }]), [9, 7], "a transfer reaches what it names alone");
+        asked.set(0);
+        assert_eq!(come(false, &[STREAM, ChainReach { ctx: 0, res: 9 }, STREAM, STREAM]), [8]);
+        assert_eq!(asked.get(), 1, "a context is asked for once, whatever it has on the device");
+        assert_eq!(come(true, &[]), [0u32; 0], "a dead engine frees nothing");
+    }
+    #[test]
     fn the_device_wide_work_holds_every_object_and_a_dead_engine_refuses_every_one() {
         let held = |dead, sync, object| retirement_hold(object, dead, sync,
             core::iter::empty(), core::iter::empty(), |_, _| false);
@@ -1653,6 +1734,32 @@ mod admission_tests {
     #[test]
     fn a_step_refused_by_a_stall_begun_before_the_span_is_unknown_too() {
         assert_eq!(failure_cause(5, 5, Engine::Stalled), FailureCause::Stall);
+    }
+    #[test]
+    fn what_made_nothing_is_asked_again_unless_the_memory_or_the_engine_is_spent() {
+        use FailureCause::{Answer, EngineDead, Stall};
+        for memory in [false, true] {
+            assert_eq!(unmade(Stall, false, memory, Error::Hardware), Unmade::Again, "refused before it was sent");
+            for began in [false, true] {
+                assert_eq!(unmade(Stall, began, memory, Error::Later), Unmade::Again, "never sent, whatever stalled");
+                assert_eq!(unmade(Answer, began, memory, Error::Later), Unmade::Again);
+                assert_eq!(unmade(EngineDead, began, memory, Error::Later), Unmade::Failed, "nothing comes later");
+                for cause in [Answer, EngineDead] {
+                    assert_eq!(unmade(cause, began, memory, Error::TooManyResources), Unmade::NoRoom);
+                    assert_eq!(unmade(cause, began, memory, Error::Hardware), Unmade::Failed);
+                }
+            }
+        }
+        assert_eq!(unmade(Stall, true, true, Error::Hardware), Unmade::Spent, "it may run yet, and take the export");
+        assert_eq!(unmade(Stall, true, false, Error::Hardware), Unmade::Again, "it names no memory of the client's");
+    }
+    #[test]
+    fn a_create_of_client_memory_waits_for_the_parked_chains_of_its_context() {
+        let on = |ctx| ChainReach { ctx, res: 0 };
+        assert!(create_waits([on(4), on(3)], 3, 7));
+        assert!(!create_waits([on(4)], 3, 7), "another context's chain");
+        assert!(!create_waits([], 3, 7), "nothing is parked: the queue keeps the order");
+        assert!(!create_waits([on(3)], 3, 0), "no memory object, so nothing to wait for");
     }
     #[test]
     fn a_dead_engine_outranks_every_stall() {
@@ -2094,6 +2201,14 @@ mod cursor_wire_tests {
         assert_eq!(bytes, [1, 0, 77, 0]);
         let mut r = Reader::new(&bytes).unwrap();
         assert!(matches!(Request::get(&mut r).unwrap(), Request::TextureUse));
+        r.finish().unwrap();
+        let mut bytes = Vec::new();
+        Request::TextureRoom { target: 2, format: 3, width: 5, height: 6, depth: 7, array_size: 8, last_level: 9,
+            nr_samples: 10, payer: 0x0102_0304_0506_0708 }.put(&mut bytes);
+        assert_eq!((bytes.len(), &bytes[..8], &bytes[36..]), (44, &[1, 0, 78, 0, 2, 0, 0, 0][..], &[8, 7, 6, 5, 4, 3, 2, 1][..]));
+        let mut r = Reader::new(&bytes).unwrap();
+        assert!(matches!(Request::get(&mut r).unwrap(), Request::TextureRoom { target: 2, format: 3, width: 5, height: 6, depth: 7,
+            array_size: 8, last_level: 9, nr_samples: 10, payer: 0x0102_0304_0506_0708 }));
         r.finish().unwrap();
         let (mut bytes, u) = (Vec::new(), TextureUse { all: 1, program_peak: 2, all_peak: 3 });
         u.put(&mut bytes);

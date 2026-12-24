@@ -24,7 +24,7 @@ carries the number is an ordinary one: [[sub-kernel-hypha]] knows nothing of wha
   or an errno with nothing changed. `end` needs the write right. Each file needs
   `RIGHT_TRANSFER`, every right that is to be passed on, a Dev with `offer_kind`, and a size.
 - `mycelium_claim(p, end, number, w, n, cloexec, got, told)`: all files or none, in one hold of
-  the claimer's table and the box. `end` needs the read right. Each new handle has exactly
+  the claimer's table and the box. Called with no spinlock held. `end` needs the read right. Each new handle has exactly
   the rights asked for. A file that is not what its entry accepts answers `-T_E_INVAL` with
   `told`, and the array says what every file is. After any refusal the offer waits on.
 - `mycelium_drop(p, end, number)`: for a holder of the end it waits at, or for the table
@@ -63,6 +63,14 @@ slot. `offer_box_shut` extincts if an offer has outlived its maker's end.
 often. While a slot names the file too, the slot pays. When the last slot goes the record turns
 `loose` and the pages stay counted, in `held_loose`; a slot that comes to name the file takes
 them back. The last offer's end gives a loose record's pages back, after they are free.
+
+**A claim that needs more room.** The claimer's table may have to grow by a block
+([[sub-kernel-handle]]), and no lock may be held to allocate one. The attempt that finds no
+room has changed nothing: it answers `-T_E_AGAIN`, `mycelium_claim` drops both locks,
+`handle_group_grow` makes the block, and everything is asked again. By then the claimer may
+have closed its end, a peer may have claimed or dropped the offer or taken the numbers, and
+the answer is that of the last attempt. So a claim is still one step, as [[spec-mycelium]]
+has it.
 
 **The table outlives its Proc** while an offer it made is being released elsewhere: each offer
 holds a reference on it. `handle_table_put` is the one place that frees a table.
@@ -106,8 +114,9 @@ object, and answers `-T_E_FAULT`: the group is gone.
 One close that ends the offers of 31,775 files took 9.2 ms (2026-12-22, once, a guest of four CPUs
 on the Mac under HVF with a second guest beside it). It yields on the way. Offer and claim are not
 measured. An offer allocates its record and one entry for each file, most of which go back
-at once. A claim walks the claimer's table once, whatever the size of the group, with both locks
-held. Finding a number walks the queue, oldest first.
+at once. A claim walks the claimer's table once for each attempt, whatever the size of the group,
+with both locks held. Each growth brings 128 numbers, so 256 files need three attempts at
+most, unless peers take numbers meanwhile. Finding a number walks the queue, oldest first.
 
 ## Prosecution
 
@@ -123,6 +132,8 @@ held. Finding a number walks the queue, oldest first.
 - After `box_unlock` in an offer, the offer may be claimed, and once the table's lock drops, freed.
 - Nothing may be held across `mycelium_release`: it yields.
 - A claim that fails must leave the array alone unless `told`.
+- Nothing an attempt has seen is used by the next, and `-T_E_AGAIN` never leaves
+  `mycelium_claim`: for an offer it means a full queue.
 - `handle_table_put` stays the only `kfree` of a table.
 
 Tests: `mycelium.*`. On the device, `/mycelium-probe`, which joey runs at every boot: two native

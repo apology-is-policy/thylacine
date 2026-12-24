@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Tue, 22 Dec 2026 23:43:13 +0100
+Subject: [PATCH] ui/dbus: take the first p2p client as an inherited socket
+
+With p2p=yes a client can only be attached by QMP: getfd, then
+add_client. A program that starts QEMU itself holds the socket pair
+already; fd=N lets it hand QEMU's end over on the command line, as it
+does for a chardev.
+---
+ qapi/ui.json    |  5 +++++
+ qemu-options.hx |  3 +++
+ ui/dbus.c       | 11 +++++++++++
+ 3 files changed, 19 insertions(+)
+
+diff --git a/qapi/ui.json b/qapi/ui.json
+index b2c42a7..74b02e0 100644
+--- a/qapi/ui.json
++++ b/qapi/ui.json
+@@ -1381,6 +1381,10 @@
+ # @p2p: Whether to use peer-to-peer connections (accepted through
+ #     `add_client`).
+ #
++# @fd: The first peer-to-peer client: the number of a connected socket
++#     that QEMU inherited, taken as `add_client` would take it.  Needs
++#     @p2p.  (Since 11.1)
++#
+ # @audiodev: Use the specified DBus audiodev to export audio.
+ #
+ # Since: 7.0
+@@ -1389,6 +1393,7 @@
+   'data'    : { '*rendernode' : 'str',
+                 '*addr': 'str',
+                 '*p2p': 'bool',
++                '*fd': 'str',
+                 '*audiodev': 'str' } }
+ 
+ ##
+diff --git a/qemu-options.hx b/qemu-options.hx
+index 34970ff..ea85b09 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -2310,6 +2310,9 @@ SRST
+ 
+         ``p2p=yes|no`` : Use peer-to-peer connection, accepted via QMP ``add_client``.
+ 
++        ``fd=<n>`` : With ``p2p=yes``, the first client: a connected socket that
++        QEMU inherited as file descriptor ``<n>``.
++
+         ``gl=on|off|core|es`` : Use OpenGL for rendering (the D-Bus interface
+         will share framebuffers with DMABUF file descriptors).
+ 
+diff --git a/ui/dbus.c b/ui/dbus.c
+index 7be0f8e..d93b16e 100644
+--- a/ui/dbus.c
++++ b/ui/dbus.c
+@@ -28,6 +28,7 @@
+ #include "qemu/main-loop.h"
+ #include "qemu/option.h"
+ #include "qom/object_interfaces.h"
++#include "monitor/monitor.h"
+ #include "qapi-types-char.h"
+ #include "system/system.h"
+ #include "ui/dbus-module.h"
+@@ -650,6 +651,10 @@ dbus_init(DisplayState *ds, DisplayOptions *opts)
+         error_report("dbus: can't accept both addr=X and p2p=yes options");
+         exit(1);
+     }
++    if (opts->u.dbus.fd && !opts->u.dbus.p2p) {
++        error_report("dbus: fd=N needs p2p=yes");
++        exit(1);
++    }
+ 
+     object_new_with_props(TYPE_DBUS_DISPLAY,
+                           object_get_objects_root(),
+@@ -659,6 +664,12 @@ dbus_init(DisplayState *ds, DisplayOptions *opts)
+                           "gl-mode", DisplayGLMode_str(mode),
+                           "p2p", yes_no(opts->u.dbus.p2p),
+                           NULL);
++
++    if (opts->u.dbus.fd) {
++        int fd = monitor_fd_param(NULL, opts->u.dbus.fd, &error_fatal);
++
++        dbus_display_add_client(fd, &error_fatal);
++    }
+ }
+ 
+ static const TypeInfo dbus_display_info = {

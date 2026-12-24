@@ -1,0 +1,341 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Wed, 23 Dec 2026 09:00:12 +0100
+Subject: [PATCH] target/arm/hvf: get a vCPU going again that macOS holds at a
+ store
+
+On a Mac that is short of memory a guest can stand at one instruction for
+seconds, on macOS 27.2 at least. hv_vcpu_run() does not return in that
+time, and uses all of a processor.
+
+What happens was read from the exit block that the kernel shares with the
+framework. The store meets a permission fault of the second stage: macOS
+has made the page read-only to learn whether it is in use. HPFAR_EL2 is
+not valid for such a fault, so the address has to come from a walk of the
+guest's own tables. The walk fails, the physical address is all ones, and
+the framework enters the guest again at the same instruction, for as long
+as the walk fails. Unmapping and mapping the pages of those tables ends
+it, and so does taking the right to write from all of the memory and
+giving it back: eleven times of eleven, in some tenth of a second, where a
+pause, an access by the host or the same for the one page did nothing. A
+second stage with pages of 4 KiB has it too.
+
+So look at the vCPUs by a timer. One that stays in the guest and uses the
+processor is made to leave it. When its registers are those of the look
+before and the guest has had less than three quarters of the thread's
+processor time, it is held: give the guest its memory anew. A guest that
+spins on one instruction has more than 99 percent of that time, and one
+that is held 42.
+
+A guest that writes while its memory is read-only for that moment leaves
+and tries again, as it does for a page whose writes are logged. A cache
+operation that needs the right to write (DC IVAC) did not: it was skipped,
+as one on a device is. Look for RAM first, so that it is made again.
+
+The new trace event hvf_vcpu_held tells of each look that found one.
+---
+ accel/hvf/hvf-all.c         |  39 ++++++++++
+ include/system/hvf_int.h    |  13 ++++
+ target/arm/hvf/hvf.c        | 151 ++++++++++++++++++++++++++++++++++--
+ target/arm/hvf/trace-events |   1 +
+ 4 files changed, 196 insertions(+), 8 deletions(-)
+
+diff --git a/accel/hvf/hvf-all.c b/accel/hvf/hvf-all.c
+index 8bd9154..fca976e 100644
+--- a/accel/hvf/hvf-all.c
++++ b/accel/hvf/hvf-all.c
+@@ -88,6 +88,45 @@ void hvf_unprotect_dirty_range(hwaddr addr, size_t size)
+                      HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+ }
+ 
++static bool hvf_renew_range(Int128 start, Int128 len, const MemoryRegion *mr,
++                            hwaddr offset_in_region, void *opaque)
++{
++    uint64_t page_size = qemu_real_host_page_size();
++    hwaddr gpa;
++    uint64_t size;
++
++    if (!memory_region_is_ram(mr) || mr->readonly || mr->rom_device) {
++        return false;
++    }
++
++    gpa = int128_get64(start);
++    size = int128_get64(len);
++    if (!QEMU_IS_ALIGNED(gpa, page_size) || !QEMU_IS_ALIGNED(size, page_size)) {
++        /* Not mapped, see hvf_set_phys_mem() */
++        return false;
++    }
++
++    hvf_protect_clean_range(gpa, size);
++    if (!memory_region_get_dirty_log_mask(mr)) {
++        hvf_unprotect_dirty_range(gpa, size);
++    }
++    return false;
++}
++
++/*
++ * Take the right to write from all of the guest's memory and give it back, so
++ * that macOS enters every page anew when the guest next uses it. A vCPU that
++ * writes in between leaves the guest and tries again, as it does for a page
++ * whose writes are logged. Where they are, the pages stay read-only until the
++ * next write.
++ */
++void hvf_renew_memory(void)
++{
++    RCU_READ_LOCK_GUARD();
++    flatview_for_each_range(address_space_to_flatview(&address_space_memory),
++                            hvf_renew_range, NULL);
++}
++
+ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
+ {
+     MemoryRegion *area = section->mr;
+diff --git a/include/system/hvf_int.h b/include/system/hvf_int.h
+index a01691c..82cf069 100644
+--- a/include/system/hvf_int.h
++++ b/include/system/hvf_int.h
+@@ -50,6 +50,17 @@ struct AccelCPUState {
+     bool vtimer_masked;
+     bool guest_debug_enabled;
+     struct QEMUTimer *wfi_timer;
++
++    /* The watch over vCPUs that macOS holds at one instruction */
++    uint64_t runs;              /* times the guest was entered; atomic */
++    bool look;                  /* the watch asks for a look; atomic */
++    uint64_t watch_runs;        /* the watch's own: what it saw last */
++    uint64_t watch_busy_ns;
++    uint64_t look_runs;         /* the vCPU thread's: its last look */
++    uint64_t look_exec_ns;
++    uint64_t look_busy_ns;
++    uint64_t look_regs[HV_REG_CPSR + 1];
++    unsigned held;              /* looks in a row that found it held */
+ #endif
+ };
+ 
+@@ -78,6 +89,8 @@ void hvf_arch_update_guest_debug(CPUState *cpu);
+ 
+ void hvf_protect_clean_range(hwaddr addr, size_t size);
+ void hvf_unprotect_dirty_range(hwaddr addr, size_t size);
++/* Must be called with the BQL held */
++void hvf_renew_memory(void);
+ 
+ struct hvf_sw_breakpoint {
+     vaddr pc;
+diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
+index ae350b5..40f466c 100644
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -21,6 +21,7 @@
+ #include "cpregs.h"
+ #include "cpu-sysregs.h"
+ 
++#include <mach/mach.h>
+ #include <mach/mach_time.h>
+ 
+ #include "system/address-spaces.h"
+@@ -1525,6 +1526,129 @@ void hvf_kick_vcpu_thread(CPUState *cpu)
+     assert_hvf_ok(ret);
+ }
+ 
++/*
++ * macOS can hold a vCPU at one store for seconds. The store finds its page
++ * read-only in the second stage, because macOS wants to learn whether the page
++ * is still in use. The CPU does not give the guest-physical address for such a
++ * fault, so macOS walks the guest's page tables for it. When it has set aside a
++ * page of those tables too, the walk fails, and hv_vcpu_run() tries the same
++ * instruction again and again without returning. It happens when the Mac is
++ * short of memory, on macOS 27 at least, and it ends when the pages of the
++ * tables are entered anew.
++ *
++ * So a timer looks at the vCPUs. One that has been in the guest since the last
++ * time and has used the processor is made to leave it, and compares itself with
++ * what it was at the look before. The same registers are not enough: a guest
++ * may spin on one instruction. But then nearly all of the thread's processor
++ * time is the guest's, and a vCPU that is held only enters and leaves: that is
++ * some 40 percent.
++ */
++#define HVF_WATCH_NS    (100 * SCALE_MS)
++#define HVF_LOOK_NS     (20 * SCALE_MS)
++
++static QEMUTimer *hvf_watch_timer;
++
++static uint64_t hvf_vcpu_busy_ns(CPUState *cpu)
++{
++    mach_port_t thread = pthread_mach_thread_np(cpu->thread->thread);
++    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
++    thread_basic_info_data_t info;
++
++    if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&info,
++                    &count) != KERN_SUCCESS) {
++        return 0;
++    }
++    return (info.user_time.seconds + info.system_time.seconds) *
++           NANOSECONDS_PER_SECOND +
++           (info.user_time.microseconds + info.system_time.microseconds) *
++           (uint64_t)SCALE_US;
++}
++
++static void hvf_watch_vcpus(void *opaque)
++{
++    static int64_t last;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t next = HVF_WATCH_NS;
++    CPUState *cpu;
++
++    CPU_FOREACH(cpu) {
++        AccelCPUState *accel = cpu->accel;
++        uint64_t runs, busy_ns;
++
++        if (!accel || !cpu->created) {
++            continue;
++        }
++
++        runs = qatomic_read(&accel->runs);
++        busy_ns = hvf_vcpu_busy_ns(cpu);
++        if (runs == accel->watch_runs &&
++            (int64_t)(busy_ns - accel->watch_busy_ns) > (now - last) / 4) {
++            hv_return_t ret;
++
++            qatomic_set(&accel->look, true);
++            ret = hv_vcpus_exit(&accel->fd, 1);
++            assert_hvf_ok(ret);
++            /* It enters the guest once more after the look */
++            runs++;
++            next = HVF_LOOK_NS;
++        }
++        accel->watch_runs = runs;
++        accel->watch_busy_ns = busy_ns;
++    }
++
++    last = now;
++    timer_mod(hvf_watch_timer, now + next);
++}
++
++/* The vCPU thread has left the guest because the watch asked for it */
++static void hvf_look_at_vcpu(CPUState *cpu)
++{
++    AccelCPUState *accel = cpu->accel;
++    uint64_t regs[ARRAY_SIZE(accel->look_regs)];
++    uint64_t exec_ns, busy_ns, exec_mach;
++    mach_timebase_info_data_t timebase;
++    /* Nothing but this look has made it leave the guest since the last one */
++    bool again = accel->runs == accel->look_runs + 1;
++    bool idle;
++    hv_return_t ret;
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(regs); i++) {
++        ret = hv_vcpu_get_reg(accel->fd, HV_REG_X0 + i, &regs[i]);
++        assert_hvf_ok(ret);
++    }
++    ret = hv_vcpu_get_exec_time(accel->fd, &exec_mach);
++    assert_hvf_ok(ret);
++    mach_timebase_info(&timebase);
++    exec_ns = muldiv64(exec_mach, timebase.numer, timebase.denom);
++    busy_ns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++    idle = exec_ns - accel->look_exec_ns <
++           (busy_ns - accel->look_busy_ns) / 4 * 3;
++
++    if (again && idle && !memcmp(regs, accel->look_regs, sizeof(regs))) {
++        /* Twice the time after each try, or it would never get anywhere */
++        bool renew = is_power_of_2(++accel->held);
++
++        trace_hvf_vcpu_held(cpu->cpu_index, regs[HV_REG_PC], accel->held,
++                            exec_ns - accel->look_exec_ns,
++                            busy_ns - accel->look_busy_ns, renew);
++        if (renew) {
++            hvf_renew_memory();
++        }
++    } else {
++        accel->held = 0;
++        if (again && !idle) {
++            /* It gets on: the watch need not look again so soon */
++            qatomic_set(&accel->runs, accel->runs + 1);
++        }
++    }
++
++    accel->look_runs = accel->runs;
++    accel->look_exec_ns = exec_ns;
++    accel->look_busy_ns = busy_ns;
++    memcpy(accel->look_regs, regs, sizeof(regs));
++}
++
+ static void hvf_raise_exception(CPUState *cpu, uint32_t excp,
+                                 uint32_t syndrome, int target_el)
+ {
+@@ -2453,19 +2577,17 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
+         trace_hvf_data_abort(excp->virtual_address, ipa, isv,
+                              iswrite, s1ptw, len, srt);
+ 
+-        if (cm && !s1ptw) {
+-            /* We don't cache MMIO regions */
+-            advance_pc = true;
+-            break;
+-        }
+-
+-        /* Handle dirty page logging for ram. */
++        /*
++         * Handle dirty page logging for ram, and the moment in which
++         * hvf_renew_memory() has made all of it read-only. A cache operation
++         * that needs the right to write is one of these writes.
++         */
+         if (iswrite) {
+             hwaddr xlat;
+             MemoryRegion *mr = address_space_translate(as, ipa, &xlat,
+                                                        NULL, true,
+                                                        MEMTXATTRS_UNSPECIFIED);
+-            if (memory_region_is_ram(mr)) {
++            if (memory_region_is_ram(mr) && !(cm && mr->readonly)) {
+                 uintptr_t page_size = qemu_real_host_page_size();
+                 intptr_t page_mask = -(intptr_t)page_size;
+                 uint64_t ipa_page = ipa & page_mask;
+@@ -2483,6 +2605,12 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
+             }
+         }
+ 
++        if (cm && !s1ptw) {
++            /* We don't cache MMIO regions */
++            advance_pc = true;
++            break;
++        }
++
+         /*
+          * An error in the guest's page tables: one of them is not in RAM. The
+          * walk may be that of a cache operation or an address translation.
+@@ -2663,6 +2791,9 @@ static int hvf_handle_vmexit(CPUState *cpu, hv_vcpu_exit_t *exit)
+         break;
+     case HV_EXIT_REASON_CANCELED:
+         /* we got kicked, no exit to process */
++        if (qatomic_xchg(&cpu->accel->look, false)) {
++            hvf_look_at_vcpu(cpu);
++        }
+         ret = -1;
+         break;
+     default:
+@@ -2697,6 +2828,7 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
+ 
+         bql_unlock();
+         cpu_exec_start(cpu);
++        qatomic_set(&cpu->accel->runs, cpu->accel->runs + 1);
+         r = hv_vcpu_run(cpu->accel->fd);
+         cpu_exec_end(cpu);
+         bql_lock();
+@@ -2798,6 +2930,9 @@ int hvf_arch_init(void)
+ 
+     hvf_arm_init_debug();
+ 
++    hvf_watch_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, hvf_watch_vcpus, NULL);
++    timer_mod(hvf_watch_timer, HVF_WATCH_NS);
++
+     return 0;
+ }
+ 
+diff --git a/target/arm/hvf/trace-events b/target/arm/hvf/trace-events
+index b0d3d7b..b89ad2b 100644
+--- a/target/arm/hvf/trace-events
++++ b/target/arm/hvf/trace-events
+@@ -14,3 +14,4 @@ hvf_emu_reginfo_write(const char *cpname, const char *regname, uint64_t val) "[%
+ hvf_emu_reginfo_read(const char *cpname, const char *regname, uint64_t val) "[%s] read from %s [val=0x%016"PRIx64"]"
+ hvf_illegal_guest_state(void) "HV_ILLEGAL_GUEST_STATE"
+ hvf_kick_vcpu_thread(unsigned cpuidx, bool stop) "cpu:%u stop:%u"
++hvf_vcpu_held(unsigned cpuidx, uint64_t pc, unsigned looks, uint64_t exec_ns, uint64_t busy_ns, bool renew) "cpu:%u pc=0x%"PRIx64" looks:%u executed %"PRIu64" ns of %"PRIu64" ns renew:%d"

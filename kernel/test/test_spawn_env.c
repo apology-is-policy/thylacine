@@ -249,7 +249,7 @@ static int se_spawn_path(const char *path, size_t path_len, bool env_set,
     return sys_spawn_full_argv_env_for_proc(current_thread()->proc,
             path, path_len, NULL, 0u, 0u, NULL, 0u, CAP_NONE, 0u,
             false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, SPAWN_DEBUG_HELD,
-            NULL, 0u, 0u, env_set, blk, len, NULL, false, NULL);
+            NULL, 0u, 0u, env_set, blk, len, NULL, false, NULL, NULL);
 }
 
 static int se_spawn_held(bool env_set, const char *blk, u32 len) {
@@ -466,7 +466,7 @@ static int se_spawn_under(struct MemoryAccount *account) {
     return sys_spawn_full_argv_env_for_proc(current_thread()->proc,
             "/bin/hello", 10, NULL, 0u, 0u, NULL, 0u, CAP_NONE, 0u,
             false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, SPAWN_DEBUG_HELD,
-            NULL, 0u, 0u, false, NULL, 0u, account, false, NULL);
+            NULL, 0u, 0u, false, NULL, 0u, account, false, NULL, NULL);
 }
 
 // What the SPAWN_EXT_ACCOUNT tail reaches once the handler has resolved its handle, with

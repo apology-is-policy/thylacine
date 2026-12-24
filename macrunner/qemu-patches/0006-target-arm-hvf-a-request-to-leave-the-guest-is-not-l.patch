@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Wed, 23 Dec 2026 08:48:10 +0100
+Subject: [PATCH] target/arm/hvf: a request to leave the guest is not lost
+
+hv_vcpus_exit() marks the vCPU as asked by the user and cancels its run,
+or the next one. Hypervisor.framework (macOS 27.2) clears that mark at
+every return from hv_vcpu_run(), also at one for another reason, and a
+cancellation without the mark ends only its own round: hv_vcpu_run() goes
+on. So a request that comes while the vCPU leaves for another reason is
+lost, and whoever waits for the vCPU, such as a monitor command or a pause,
+waits until the guest leaves by itself, which one that has halted never does.
+
+Look at exit_request after every return, as KVM's loop does.
+---
+ target/arm/hvf/hvf.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
+index 65a29bb..ae350b5 100644
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -2710,6 +2710,17 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
+         default:
+             g_assert_not_reached();
+         }
++
++        /*
++         * A kick that comes while the vCPU leaves the guest for another reason
++         * does not end the next hv_vcpu_run(): the framework drops the request
++         * at every return, and takes the cancellation that follows for its own.
++         * Whoever kicks for this loop's sake sets exit_request first, and
++         * cpu_exec_end() has the barrier that pairs with it.
++         */
++        if (ret == 0 && qatomic_read(&cpu->exit_request)) {
++            ret = EXCP_INTERRUPT;
++        }
+     } while (ret == 0);
+ 
+     return ret;

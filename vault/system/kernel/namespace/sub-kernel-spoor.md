@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9", "docs/STALK-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -132,6 +132,18 @@ whose `aux` owns refcounted state must take its own reference inside
 moment the two Spoors alias one `aux` with one reference, which is the
 window the walk syscalls' failure paths exist to handle.
 
+**Lending** (`spoor_lend`, 2026-12-22) is a clone that keeps the alias for good. The
+new Spoor has its own `Path` and flags and no Dev state: `aux` is its lender's, and
+it holds a reference of the lender until it is freed, so the state outlives it. Its
+Dev's close never runs for it, whichever way it is let go; the lender's runs once, at
+the lender's own last reference. A loan of a loan has the first one's lender, so the
+chain is one deep. The resolver uses it for a mounted root it only walks from
+([[sub-kernel-stalk]]), on the Devs that say so (`Dev.lends`, [[sub-kernel-dev]]);
+`spoor_fd_ref` and `spoor_keep` extinct on one, because a descriptor, or a holder past
+the call, needs Dev state of its own. A Dev hook that holds on to its argument takes
+`c->lender` where there is one. A `spoor_clone` of a lent Spoor is not lent: it
+aliases `aux` for the moment before a walk, as every clone does.
+
 **Device numbering.** `spoor_next_devno` mints a monotonic per-instance
 id so the mount table can key on the full Plan 9 `(type, dev, qid)`
 identity. This is load-bearing for dev9p specifically: every 9P session
@@ -174,6 +186,7 @@ struct Spoor {
     void        *aux;      // dev-private, opaque here
     struct Path *path;     // #66 namespace name; I-33 non-load-bearing
     struct union_snap *union_snap;  // UM: non-NULL iff opened ON a union point
+    struct Spoor *lender;  // non-NULL iff lent: whose `aux` this one stands on
 };
 
 struct union_snap { struct Spoor *point; int n; struct union_member m[]; };

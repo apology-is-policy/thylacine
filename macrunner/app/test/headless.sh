@@ -11,8 +11,8 @@
 #   picture  what the Metal pipeline makes of the scanout at 1:1, read back, is byte-identical to QEMU's
 #            own screendump of it;
 #   input    a scripted run of AppKit events (view.rs, scripted_input) reaches QEMU as exactly the
-#            expected run: keys as the lines of its dbus_kbd_* trace, and the pointer as the reports
-#            its input layer was handed (input_event_*; `seen` below). A repeat, a modifier, keys
+#            expected run: keys and the pointer as the reports its input layer was handed
+#            (input_event_*; `seen` below). A repeat, a modifier, keys
 #            and a button let go of when the window loses the keys or a menu opens, late releases
 #            that must send nothing, a modifier whose release never arrived (before a key, a click,
 #            a move, and a click and a scroll over the bar, where the view itself says what the
@@ -71,7 +71,10 @@
 #            app says that QEMU refused, and is refused three events and not four, because the
 #            release of a press QEMU refused is not sent; and the app still finds the display
 #            and what the tablet is bound to, which a stopped machine answers another way.
-# The legs do not look at what is drawn. The window opens four times more, for three seconds each.
+#   hold     somebody else stops the machine while the app holds a key, and continues it once the app has let
+#            go: the release is QEMU's to refuse, and comes up in the guest as soon as the machine runs.
+# The legs do not look at what is drawn. The window opens five times more, for three seconds each and five
+# for the last.
 #
 # Then the capture legs, one on each of those two machines: the captured pointer as a person would
 # use it (view.rs, scripted_capture), except that the window is not key, so the Mac's own pointer
@@ -129,30 +132,30 @@ command -v "$qemu" > /dev/null || { echo "FAIL: no QEMU at $qemu (THYLACINE_QEMU
 newer=$(find "$crate/src" "$crate/Cargo.toml" "$crate/Cargo.lock" -newer "$app" | head -1)
 [ -z "$newer" ] || { echo "FAIL: $app is older than $newer (cargo build --release in $crate)"; exit 1; }
 
-want='kbd_press 30;kbd_release 30;'                              # A
-want+='kbd_press 200;kbd_release 200;'                           # Up, a key with a prefix
-want+='kbd_press 42;kbd_release 42;'                             # left Shift
-want+='kbd_press 30;kbd_press 30;kbd_release 30;'                # A held: one repeat
-want+='kbd_press 31;kbd_release 31;kbd_press 35;kbd_release 35;' # S, the window loses the keys, H, S up late
-want+='kbd_press 56;kbd_release 56;kbd_press 48;kbd_release 48;' # Option whose release never came, then B
-want+='kbd_press 18;kbd_release 18;kbd_press 34;kbd_release 34;' # E, a menu opens, G, E up late
-want+='kbd_press 42;kbd_release 42;kbd_press 54;kbd_release 54;' # the Shifts by their own bits: left up while the guest does not hold it
-want+='kbd_press 42;kbd_press 54;kbd_release 42;kbd_release 54;' # the Shifts without bits of their own, and the keys lost
-want+='kbd_press 42;kbd_release 42;'                             # left up while right holds their flag: sent as a press, let go of when it clears
+want='a down;a up;'                              # A
+want+='up down;up up;'                           # Up, a key with a prefix
+want+='shift down;shift up;'                             # left Shift
+want+='a down;a down;a up;'                # A held: one repeat
+want+='s down;s up;h down;h up;' # S, the window loses the keys, H, S up late
+want+='alt down;alt up;b down;b up;' # Option whose release never came, then B
+want+='e down;e up;g down;g up;' # E, a menu opens, G, E up late
+want+='shift down;shift up;shift_r down;shift_r up;' # the Shifts by their own bits: left up while the guest does not hold it
+want+='shift down;shift_r down;shift up;shift_r up;' # the Shifts without bits of their own, and the keys lost
+want+='shift down;shift up;'                             # left up while right holds their flag: sent as a press, let go of when it clears
 want+='at 320,240;'                                               # a move; the click after it is the window's
-want+='kbd_press 33;kbd_release 33;'                             # F
+want+='f down;f up;'                             # F
 want+='at 10,10 press right;at 10,10 release right;'             # right click: each half one report, with its place
-want+='kbd_press 29;kbd_release 29;'                             # Control whose release never came, let go of by a click
+want+='ctrl down;ctrl up;'                             # Control whose release never came, let go of by a click
 want+='at 10,10 press right;at 10,10 release right;'             # that click
 want+='at 10,10 wheel-up;'                                       # a wheel notch up, with its place
 want+='at 320,240 press left;at 320,240 release left;'           # left click
 want+='at 10,10 press right;release right;'                      # after a click over the bar: a press let go of over it, with no place
 want+='at 320,240 press left;release left;'                      # left held when the window loses the keys
-want+='kbd_press 56;kbd_release 56;at 320,240;'                  # Option whose release never came, let go of by a move
-want+='kbd_press 42;kbd_release 42;'                             # Shift likewise, by a click over the bar
-want+='kbd_press 29;kbd_release 29;'                             # Control likewise, by a scroll over the bar
-want+='kbd_press 32;kbd_release 32;'                             # D through NSApplication
-want+='kbd_press 219;kbd_press 32;kbd_release 32;kbd_release 219;' # D under Command
+want+='alt down;alt up;at 320,240;'                  # Option whose release never came, let go of by a move
+want+='shift down;shift up;'                             # Shift likewise, by a click over the bar
+want+='ctrl down;ctrl up;'                             # Control likewise, by a scroll over the bar
+want+='d down;d up;'                             # D through NSApplication
+want+='meta_l down;d down;d up;meta_l up;' # D under Command
 want+='at 320,240 press left;release left;'                      # left down when the app leaves: let go of on the way out
 lines=$(printf %s "$want" | tr -cd ';' | wc -c | tr -d ' ')
 
@@ -161,13 +164,13 @@ stop() { for p in $wd $ap $qp; do kill "$p" 2>/dev/null; done; }
 trap stop EXIT
 quit_qemu() { kill "$qp" 2>/dev/null; wait "$qp" 2>/dev/null; qp=""; }
 
-# qmp <command>...: each command's answer on a line, keys in order, from a monitor connection of its
-# own. QEMU's monitor serves one client at a time and the app keeps it for as long as it runs, so
+# qmp <command>...: each command's answer on a line, keys in order, from a connection of its own to the
+# monitor at q.sock, or at $qmp_sock. QEMU's monitor serves one client at a time and the app keeps it for as long as it runs, so
 # this is for before the app and after it.
 qmp() {
-    python3 -I - "$@" <<'PY'
+    python3 -I - "${qmp_sock:-q.sock}" "$@" <<'PY'
 import json, socket, sys
-s = socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect("q.sock"); f = s.makefile("rw")
+s = socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect(sys.argv.pop(1)); f = s.makefile("rw")
 f.readline()
 for n, cmd in enumerate(['{"execute": "qmp_capabilities"}'] + sys.argv[1:]):
     f.write(cmd + "\n"); f.flush()
@@ -178,13 +181,13 @@ for n, cmd in enumerate(['{"execute": "qmp_capabilities"}'] + sys.argv[1:]):
 PY
 }
 
-# start_qemu <leg> [the tablet's options [-S]]: in the leg's directory, the machine the header
-# describes, its input devices up. With no options the tablet is bound to the display. -S leaves
+# start_qemu <leg> [the tablet's options [QEMU's own options]]: in the leg's directory, the machine the
+# header describes, its input devices up. With no options the tablet is bound to the display. -S leaves
 # the machine stopped; its devices are brought up all the same.
 start_qemu() {
-    local tablet=${2-,display=gpu0,head=0} stopped=${3-}
-    rm -f q.sock t.sock trace.log qemu.out up.out mice.out
-    "$qemu" -machine virt,highmem=off -accel qtest $stopped -m 64 -nodefaults -display dbus,p2p=on \
+    local tablet=${2-,display=gpu0,head=0} more=${3-}
+    rm -f q.sock q2.sock t.sock trace.log qemu.out up.out mice.out
+    "$qemu" -machine virt,highmem=off -accel qtest $more -m 64 -nodefaults -display dbus,p2p=on \
         -device virtio-gpu-pci,id=gpu0 -device virtio-keyboard-pci \
         -device "virtio-tablet-pci,id=tab-pci0$tablet" -device virtio-mouse-pci \
         -qmp unix:q.sock,server=on,wait=off -qtest unix:t.sock,server=on,wait=off \
@@ -207,12 +210,12 @@ start_qemu() {
     esac
 }
 
-# seen <width> <height>: what QEMU's trace says reached it, as one line. A key is the display
-# connection's own trace line. The pointer is what the input layer was handed, gathered into the
-# reports it was handed as: `at X,Y` is the pixel a guest of ours makes of the two axis values on a
+# seen <width> <height>: what QEMU's trace says reached it, as one line: what the input layer was
+# handed, gathered into the reports it was handed as. A key is QEMU's name for it. `at X,Y` is the pixel a guest of ours makes of the two axis values on a
 # screen that size (usr/tapestryd/src/main.rs: value * (side - 1) / 32767, rounded down), and after
 # it what a button did. All of it is addressed to console 0 or says which it was. A call on the
-# display connection's pointer interface is given as its own trace line, which no expectation has.
+# display connection's keyboard or pointer interface is given as its own trace line, which no
+# expectation has.
 seen() {
     python3 -I - trace.log "$1" "$2" <<'PY'
 import re, sys
@@ -222,12 +225,10 @@ for line in open(sys.argv[1], errors="replace"):
     line = line.strip()
     if not line.startswith(("dbus_kbd", "dbus_mouse", "input_event")):
         continue
-    if line.startswith("input_event_key"):  # a key has the display connection's line
-        continue
-    m = re.fullmatch(r"dbus_kbd_(press|release) keycode (\d+)", line)
+    m = re.fullmatch(r"input_event_key_qcode con (-?\d+), key qcode (\w+), down ([01])", line)
     if m:
-        out.append("kbd_%s %s" % m.groups()); continue
-    if line.startswith("dbus_mouse"):
+        cons.add(m[1]); rest.append("%s %s" % (m[2], "down" if m[3] == "1" else "up")); continue
+    if line.startswith(("dbus_kbd", "dbus_mouse")):
         out.append(line[5:]); continue
     m = re.fullmatch(r"input_event_abs con (-?\d+), axis ([xy]), value (0x[0-9a-f]+)", line)
     if m:
@@ -465,6 +466,35 @@ mouse: nothing" ]; then
     fi
     [ "$(grep -c '^scripted: pointer ' app.out)" = 3 ] \
         || { echo "$name: FAIL: the script did not run its three steps ($(grep '^scripted' app.out | tail -1))"; rc=1; }
+    return $rc
+}
+
+# hold_leg: somebody else stops the machine and continues it, on a second monitor. A key the app let go
+# of in between comes up in the guest once it runs, and not at the app's next event.
+hold_leg() {
+    local name=hold
+    local d=$repo/build/macrunner-app-test/$name
+    mkdir -p "$d" && cd "$d" || return 1
+    rm -f app.out hand.out
+    start_qemu "$name" ,display=gpu0,head=0 "-qmp unix:q2.sock,server=on,wait=off" || return 1
+    comes() { local i; for i in $(seq "$1"); do grep -q "$2" "$3" 2>/dev/null && return; sleep 0.05; done; echo "no $2 in $3"; return 1; }
+    ( qmp_sock=q2.sock
+      comes 100 'key qcode shift, down 1' trace.log && qmp '{"execute": "stop"}' &&
+          comes 100 'QEMU refused an event (VM not running)' app.out && ! grep 'key qcode shift, down 0' trace.log &&
+          qmp '{"execute": "cont"}' && comes 20 'key qcode shift, down 0' trace.log && echo done ) > hand.out 2>&1 &
+    local hand=$!
+    run_app 20 -- --exit-after 5 --scripted-hold; local arc=$?
+    wait $hand
+    quit_qemu
+    local rc=0 got
+    [ "$arc" -eq 0 ] || { echo "$name: FAIL: the app exited $arc ($(tail -1 app.out))"; rc=1; }
+    got=$(seen 640 480)
+    if [ "$(tail -1 hand.out)" = done ] && [ "$got" = 'shift down;shift up;' ]; then
+        echo "$name: a key let go of while the machine was stopped came up once it ran"
+    else
+        echo "$name: FAIL: the key did not come up as the machine ran ($(tail -1 hand.out)); got: $got"; rc=1
+    fi
+    [ "$(grep -c '^input: ' app.out)" = 1 ] || { echo "$name: FAIL: QEMU refused more than the release: $(grep '^input: ' app.out)"; rc=1; }
     return $rc
 }
 
@@ -770,6 +800,7 @@ bar_leg bar-unbound "" \
     "with the tablet bound to nothing each place went ahead of its press; the places reached the tablet's driver and the buttons the mouse's" || rc=1
 click_leg || rc=1
 stopped_leg || rc=1
+hold_leg || rc=1
 # After the mouse's events: the press and the notch made before the give-back, with no place; the
 # press's release with one; a click; and the click after the window moved.
 capture_leg capture ,display=gpu0,head=0 \

@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Session posting ownership
 
@@ -148,14 +148,14 @@ explicit at both ends, and the paired ACQUIRE load lives in `devproc_debug_autho
 | `rfork_init` | `rfork_with_caps` taking `PROC_ID_INIT` (1), init's pid, exactly once; a second call extincts. joey's start ([[sub-kernel-joey]]) |
 | `proc_id_alloc` / `proc_id_space_spent` | the one id space pids and tids draw from (thread-model C6, ARCH 7.3.4): a 64-bit counter seeded at 2 (0 is kproc's and its boot thread's, 1 is init's); a draw past `PROC_ID_LAST` (2^31 - 1) answers -1, a user's past `PROC_ID_USER_LAST` (the last 2^20 ids are the TCB's, vote 10), and a refused draw leaves the counter unmoved; nothing is reused |
 | `proc_spawn_thread_budget_resolve` | the spawn's thread budget (ARCH 7.3.5): 0 inherits the parent's; past `proc_thread_budget_hard_max()` refused; at or below the parent's own allowed; above it only with `PROC_FLAG_MAY_RAISE_THREAD_BUDGET`. 0 means refused |
-| `rfork_spawn_under` | `rfork_with_caps` with what a spawn gives its child before anybody can reach it (`struct proc_birth`): its files ([[sub-kernel-handle]], `handle_table_endow`), an account instead of its parent's ([[sub-kernel-accounts]]), a root of its own or none, and the UNBORN mark of the `SPAWN_DEBUG_HELD` spawn ([[sub-kernel-birth-hold]]). A refusal of the files is its answer; it takes the same flag word, `RFPROC` or `RFPROC\|RFCENVG`. `rfork_spawn_held` is its kernel-test wrapper |
+| `rfork_spawn_under` | `rfork_with_caps` with what a spawn gives its child before anybody can reach it (`struct proc_birth`): its files ([[sub-kernel-handle]], `handle_table_endow`), an account instead of its parent's ([[sub-kernel-accounts]]), a root of its own or none, a process group and a terminal for it (`struct proc_birth_job`), and the UNBORN mark of the `SPAWN_DEBUG_HELD` spawn ([[sub-kernel-birth-hold]]). A refusal of the files is its answer; it takes the same flag word, `RFPROC` or `RFPROC\|RFCENVG`. `rfork_spawn_held` is its kernel-test wrapper |
 | `proc_confine(p)` / `proc_confined(p)` | for a child spawned with no root (`SPAWN_ROOT_NONE`; [[dec-2026-12-22-b4-confinement]]): `territory_drop_root` and `PROC_FLAG_CONFINED` (bit 26), on a Proc nobody can reach yet. It is set there and not by the child's first thread, because the parent can be killed before that runs. Never cleared, a later chroot included, and like the other `proc_flags` not inherited, which cannot matter: a confined Proc has no child. It may not turn a file into code (`exec_map_vouched`), fork or spawn (`rfork_internal`, `-T_E_ACCES`), start a session with a file server (`SYS_ATTACH_9P` and `_SRV`) or print with `SYS_PUTS`, and it is killed when its parent ends (`proc_launcher_rule_locked`, [[sub-kernel-death]]); that kill, or any other, forces its final close at once (`group_terminate`). Tests: `spawn_root.confined_from_birth`, `ends_with_its_parent`, `goes_when_ended`. The flag is in `PROC_FLAGS_ALL`, whose assert is what catches a merge that takes its bit |
-| `spawn_await_birth` / `spawn_birth_released` | the held spawn's synchronous return: the vfork park's discipline (`await_child_release`, shared with `vfork_await_release`) waiting until the child is not UNBORN, not ALIVE, or not in the list; the park sleeps death-only, so the caller's own latch does not return it (5g) |
+| `spawn_await_birth` / `spawn_birth_released` | the held spawn's synchronous return: the vfork park's discipline (`await_child_release`, shared with `vfork_await_release`) waiting until the child is not UNBORN, not ALIVE, stopped by a job stop, or not in the list; the park sleeps death-only, so the caller's own latch does not return it (5g) |
 | `proc_find_by_pid` / `proc_for_each` | DFS from `kproc`; the callback runs under [[lock-proc-table]] |
 | `proc_set_name(p, path, len)` | stamp `Proc.name` with the path's basename, in the Proc's own exec path; only printable ASCII graphics are stored, any other byte as `?` |
 | `proc_state_word(p)` | the state word `/ctl/procs` and `/proc/<pid>/status` print: `ALIVE` / `ZOMBIE` / `INVALID`, and `STOPPED` for an ALIVE Proc under a job stop that is not dying; the caller pins `p` |
 | `wait_pid_for(want_pid, flags, status_out)` | reap a ZOMBIE child, or (PTY-1e) *report* a stopped/continued one; pid/pgrp selectors + `WNOHANG`; `WAIT_PID_NOTEINTR` (-2) when a caught note ends a Linux `wait4` |
-| `proc_setsid` / `setpgid` / `getpgid` / `getsid` | the POSIX session + process-group cores ([[sub-kernel-pts]] and [[sub-kernel-jobctl]] are what read them) |
+| `proc_setsid` / `setpgid` / `getpgid` / `getsid` | the POSIX session + process-group cores ([[sub-kernel-pts]] and [[sub-kernel-jobctl]] are what read them); `setsid` refuses a caller that leads its group, and one whose number any other process, a corpse too, still has as its group |
 | `proc_page_charge` / `vma_charge` / `shared_map_charge` (+ uncharges) | **policy only** since L-2 — "has an address space" and "is exempt"; the counters and their arithmetic live on the `AddrSpace` ([[lock-vma]] for what the lock does and does not buy) |
 | `proc_page_refund(p, as_id, n)` | the refund of a caller that is no thread of `p`'s, an exec of which may be swapping the space beside it: `n` pages back to `p`'s space if that is the one that paid them, looked at under `g_proc_table_lock`; otherwise to nobody |
 | `proc_held_limit(p)` / `_for(principal, budget)` | the most memory of files a Proc's handle table may name: 128 MiB, or its page budget if smaller; none for the system principal. The count is the table's ([[sub-kernel-handle]]) |
@@ -216,7 +216,8 @@ a ledger of three columns:
 
 - **Inherited** — identity (`principal_id`, `primary_gid`, `supp_gids`),
   session and group (`sid`, `pgid` — POSIX fork semantics, overwriting
-  `proc_alloc_in`'s own-session default), the legate scope tag, the hardware
+  `proc_alloc_in`'s own-session default; see "Where a child's session and group
+  are decided" below), the legate scope tag, the hardware
   allowance (deep-cloned), the environment group (deep-copied), the
   phenotype, `exe_path`, the CL-5 `page_budget` and the thread budget
   (`thread_budget`, thread-model C6). A **native fork** (not a native spawn) also
@@ -826,12 +827,31 @@ differs: `viv_wait4` answers it with `EINTR`, checked before its `ECHILD`
 line, so the guest retries rather than concluding it has no children.
 The POSIX cores use `-T_E_ACCES` for every EPERM contour (`-T_E_PERM` would
 alias the bare `-1` sentinel), `-T_E_SRCH` for no-such-process,
-`-T_E_INVAL` for a negative pgid.
+`-T_E_INVAL` for a negative pgid. A spawn that names a group nobody in the
+session runs in answers `setpgid`'s `-T_E_ACCES`, which is also what a program
+that may not be run answers: a caller that must tell them apart asks one of the
+two again ([[sub-pouch-process]], [[sub-libthyla-rs]]).
 
 Contract violations extinct rather than returning: `proc_free` of a
 non-ZOMBIE Proc, with live threads, or with live children; `rfork` with a
 non-`RFPROC` flag; a `proc_mark_*` on a non-ALIVE Proc; `proc_apply_identity`
 with an out-of-range gid count.
+
+**Where a child's session and group are decided.** In the `g_proc_table_lock` hold
+of `rfork_internal` that links the child, for every fork and spawn. `setsid` writes
+both words under that lock, so a copy taken outside it could pair the old session
+with the new group: one group in two sessions, which `proc_setsid` exists to
+prevent. Until 2026-12-22 the copy was taken outside. `spawn_job.where_its_parent_is`
+moves the parent just before the link, with `proc_rfork_test_set_link_hook`.
+
+A group the spawner names (`SPAWN_EXT_JOB`, [[dec-2026-11-13-spawn-job]]) is judged in
+that same hold by `setpgid`'s question, a live member in the parent's session, so the
+group cannot lose its last member between the answer and the link. A refusal rolls the
+child back before anybody could see it: no number is answered (the ids drawn for it are
+spent), and no handle, page or child count is left. The terminal's foreground group is written after the link, in the
+same hold, under `g_pts_lock` ([[lock-proc-table]] before [[lock-pts]]); the terminal's
+watchers are woken after both are released, and the child's first thread is made ready
+after that. Tests: `spawn_job.*`.
 
 ## Performance
 

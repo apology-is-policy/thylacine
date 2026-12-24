@@ -1475,6 +1475,14 @@ static int dev9p_walk_reason(int rc) {
     return (rc == -T_E_NOSYS || rc == -T_E_OPNOTSUPP) ? -T_E_IO : rc;
 }
 
+// A walk binds a fid, and only that, while its server is there. Of one that has gone it fails
+// and says why, where the Larder would still answer; and that walk is what finds out, since a
+// session latches its death only when it sends or reads.
+static bool dev9p_lends(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    return p && !p9_client_is_gone(p->client);
+}
+
 static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
                                     const char **name, int nname) {
     struct dev9p_priv *src_priv = priv_of(c);
@@ -2381,8 +2389,10 @@ static struct Spoor *dev9p_open_cached(struct Spoor *c, const char *const *names
     np->co_nname     = (u8)nname;
     np->co_start     = NULL;
     if (conames) {
-        spoor_ref(c);
-        np->co_start = c;
+        // A lent base goes back when the resolver is done: what the open keeps is its lender,
+        // whose fid it is.
+        np->co_start = c->lender ? c->lender : c;
+        spoor_ref(np->co_start);
     }
     np->lock_gen     = cogen;
     np->lock_ident   = coident;
@@ -3291,8 +3301,9 @@ static long dev9p_write_on(struct dev9p_priv *p, struct Spoor *c, const void *bu
 // issues Tweftio(WRITE); netd reads the ring IN PLACE + replies the moved-byte
 // count. Returns 1 if handled (the weft path was taken; *accepted set), 0 if NOT
 // a weft write (the caller falls back to the byte-copy path -- small payload,
-// not weft-bound, or a buffer outside the ring), -1 on a weft transport error or
-// a server's count past the request.
+// not weft-bound, or a buffer outside the ring), or the negative errno: the
+// server's own, as for a Twrite (netd answers EPIPE on a connection that sends no
+// more), or -T_E_IO for a dead session or a count past the request.
 // NOT the byte-copy path: the payload is already in the shared ring (the native
 // client wrote it there), so nothing is copied through the 9P body.
 int dev9p_weft_try_write(struct Spoor *spoor, u64 ubuf_va, u32 len, u32 *accepted) {
@@ -3306,7 +3317,7 @@ int dev9p_weft_try_write(struct Spoor *spoor, u64 ubuf_va, u32 len, u32 *accepte
         return 0;                                       // buffer not in the ring -> byte-copy
     u32 got = 0;
     int e = p9_client_weftio(p->client, p->fid, off, len, WEFT_DIR_WRITE, &got);
-    if (e != 0) return -1;                              // a dead flow, or a count past the request
+    if (e != 0) return dev9p_wire_errno(e);
     if (accepted) *accepted = got;
     return 1;                                           // handled zero-copy
 }
@@ -3317,8 +3328,8 @@ int dev9p_weft_try_write(struct Spoor *spoor, u64 ubuf_va, u32 len, u32 *accepte
 // validator-once) and issues Tweftio(READ); netd recvs from the socket IN PLACE
 // into the ring + replies the recv'd byte count. Returns 1 if handled (*got set),
 // 0 if NOT a weft read (the caller falls back to the byte-copy path -- small
-// payload, not weft-bound, or a buffer outside the ring), -1 on a weft transport
-// error or a server's count past the request. NOT the byte-copy path: netd writes the bytes directly into the guest's
+// payload, not weft-bound, or a buffer outside the ring), or the negative errno,
+// as dev9p_weft_try_write. NOT the byte-copy path: netd writes the bytes directly into the guest's
 // shared ring, so nothing is copied back through the 9P body OR the SYS_READ
 // scratch -- the SYS_READ handler does NO uaccess_store on this path.
 int dev9p_weft_try_read(struct Spoor *spoor, u64 ubuf_va, u32 len, u32 *got) {
@@ -3332,7 +3343,7 @@ int dev9p_weft_try_read(struct Spoor *spoor, u64 ubuf_va, u32 len, u32 *got) {
         return 0;                                       // buffer not in the ring -> byte-copy
     u32 n = 0;
     int e = p9_client_weftio(p->client, p->fid, off, len, WEFT_DIR_READ, &n);
-    if (e != 0) return -1;                              // a dead flow, or a count past the request
+    if (e != 0) return dev9p_wire_errno(e);
     if (got) *got = n;
     return 1;                                           // handled zero-copy
 }
@@ -4342,6 +4353,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
 
     .attach   = dev9p_attach_spec,
     .walk     = dev9p_walk,
+    .lends    = dev9p_lends,
     .walk_attrs = dev9p_walk_attrs,   // POUNCE: Twalkgetattr (the stalk fast path)
     .open_cached = dev9p_open_cached, // FID-LIFECYCLE: the fidless cached open
     .stat     = dev9p_stat,

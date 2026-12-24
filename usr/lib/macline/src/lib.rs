@@ -135,11 +135,10 @@ impl Parser {
         Parser { buf: Vec::new(), at: 0, max }
     }
 
+    /// What was read is given back here: a stream need never pause at the end of a frame.
     pub fn push(&mut self, bytes: &[u8]) {
-        if self.at > 0 && self.at == self.buf.len() {
-            self.buf.clear();
-            self.at = 0;
-        }
+        self.buf.drain(..self.at);
+        self.at = 0;
         self.buf.extend_from_slice(bytes);
     }
 
@@ -391,6 +390,37 @@ mod tests {
         }
         assert_eq!(got, want);
         assert_eq!(got[2], (Kind::Data, 7, b"Tversion".to_vec()));
+    }
+
+    #[test]
+    fn a_stream_that_never_pauses_at_a_frames_end_is_not_kept() {
+        const PUSH: usize = 4096;
+        let mut one = Vec::new();
+        put(&mut one, Kind::Data, 1, &[7; 100 - HEADER]);
+        let stream: Vec<u8> = one
+            .iter()
+            .copied()
+            .cycle()
+            .skip(50)
+            .take(256 * PUSH)
+            .collect();
+        let mut p = Parser::new(4096);
+        p.push(&one[..50]);
+        let mut got = 0;
+        for piece in stream.chunks(PUSH) {
+            p.push(piece);
+            while let Some((_, _, data)) = p.next().unwrap() {
+                assert_eq!(data, [7; 100 - HEADER]);
+                got += 1;
+            }
+            assert!(p.pending() > 0, "control: a part of a frame is left");
+            assert!(
+                p.buf.capacity() <= 2 * (4096 + PUSH),
+                "{} bytes are held",
+                p.buf.capacity()
+            );
+        }
+        assert_eq!(got, (50 + stream.len()) / 100);
     }
 
     #[test]

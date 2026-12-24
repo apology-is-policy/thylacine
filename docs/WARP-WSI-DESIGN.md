@@ -549,7 +549,7 @@ expects are restored for the build. vkQuake then runs unmodified through
      exists (W-3d), gated by re-running the compose probe against it — and
      the `PDrained` drain lands in that same commit (the W-3c-2 Direct
      adoption reads `imgs` but creates NO `pinflight` member: the bind is a
-     standing binding tracked by `Comp.bound_res`, completed inside one
+     standing binding tracked by `Comp.bound`, completed inside one
      dispatch, so the conjunct stays vacuously discharged exactly as at
      W-3c-1).
      As built: `PresentSrc {Bo, Img}` (both families PUB-keyed — an img

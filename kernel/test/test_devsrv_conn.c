@@ -1646,7 +1646,7 @@ void test_devsrv_seat_import_gates(void) {
     service->caps = CAP_HW_CREATE;
     IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, (u64)svc_h, (u64)id), -T_E_BADF,
         "a listener handle is not a connection");
-    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, PROC_HANDLE_MAX, (u64)id), -T_E_BADF,
+    IMPORT_CHECK_EQ(sys_seat_import_for_proc(service, HANDLE_TEST_LIMIT, (u64)id), -T_E_BADF,
         "an out-of-range connection index is refused");
     IMPORT_CHECK_EQ(burrow_handle_count(weave), 1, "bad connection: share not consumed");
 

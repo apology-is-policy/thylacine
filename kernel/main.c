@@ -522,18 +522,14 @@ void boot_main(void) {
     // After this point current_thread() is valid; cpu_switch_context
     // can save/load thread state; thread_create + thread_switch work.
     // The actual scheduler (EEVDF) lands at P2-B.
-    // P2-Fc: handle_init creates the handle-table SLUB cache. Must run
-    // BEFORE proc_init since proc_init allocates a HandleTable for kproc.
     // P2-Fd: burrow_init creates the BURROW SLUB cache. Order doesn't matter
-    // wrt proc_init (no kproc-BURROW ownership at v1.0); placed near
-    // handle_init for grouping.
+    // wrt proc_init (no kproc-BURROW ownership at v1.0).
     // P3-Ba / RW-1 B-F1: asid_init initializes the rolling-ASID allocator
     // (generation + bitmap + per-CPU active/reserved/flush_pending; reads the
     // ASID width). No SLUB dependency (state lives in BSS). Runs after the MMU
     // is up (asid_hw_bits reads ID_AA64MMFR0_EL1) and before any context switch
     // calls asid_resolve.
     territory_init();
-    handle_init();
     burrow_init();
     // vDSO clock page: one kernel-owned BURROW_TYPE_ANON page, mapped RO into
     // every exec'd Proc so native userspace reads CLOCK_MONOTONIC/_REALTIME
@@ -548,8 +544,7 @@ void boot_main(void) {
     vma_init();
     asid_init();
     // P4-Ib: kobj_mmio_init sets up the MMIO claim-tracking table.
-    // Independent of proc/thread/sched bring-up; placed here for
-    // grouping with handle_init.
+    // Independent of proc/thread/sched bring-up.
     kobj_mmio_init();
     // P4-Ic5b1b: kobj_dma_init sets up the DMA-handle subsystem.
     // No state to allocate (buddy is the claim layer); the call is

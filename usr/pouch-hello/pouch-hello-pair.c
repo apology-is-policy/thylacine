@@ -13,7 +13,8 @@
 //   vectors     : sendmsg and recvmsg gather and scatter one message.
 //   one-call    : MSG_DONTWAIT is EAGAIN on an empty and on a full pair, and the
 //                 descriptor waits as before. MSG_WAITALL waits for all of it.
-//   closed      : poll says hang-up and readable, read is 0, a send is EPIPE. A
+//   closed      : poll says hang-up, readable and writable, and no error; a select
+//                 for writing with no timeout answers; read is 0, a send is EPIPE. A
 //                 handler of SIGPIPE hears a plain one and not a MSG_NOSIGNAL one.
 //   refused     : SCM_RIGHTS, MSG_PEEK, shutdown, a destination, a pipe.
 //   memfd       : one size, two mappings of one memory, read-only and executable
@@ -34,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -274,8 +276,13 @@ static int leg_closed(void) {
     if (write(p[1], "x", 1) != 1) return fail("closed: write");
     close(p[1]);
     struct pollfd pfd = { .fd = p[0], .events = POLLIN | POLLOUT };
-    if (poll(&pfd, 1, 0) != 1 || (pfd.revents & (POLLIN | POLLHUP)) != (POLLIN | POLLHUP))
+    if (poll(&pfd, 1, 0) != 1 || pfd.revents != (POLLIN | POLLOUT | POLLHUP))
         return fail("closed: poll");
+    fd_set w;
+    FD_ZERO(&w);
+    FD_SET(p[0], &w);
+    if (select(p[0] + 1, NULL, &w, NULL, NULL) != 1 || !FD_ISSET(p[0], &w))
+        return fail("closed: select for writing");
     if (read(p[0], &c, 1) != 1 || c != 'x' || read(p[0], &c, 1) != 0) return fail("closed: read");
     if (send(p[0], "y", 1, 0) != -1 || errno != EPIPE) return fail("closed: send by default");
     struct sigaction sa = { .sa_handler = on_pipe }, was;

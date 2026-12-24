@@ -56,4 +56,4 @@ if {$lc_cmd_timeout < 120} { set lc_cmd_timeout 120 }
 # The red line is read to its end: the reason follows the token.
 lc_run_expect_hardfail_re "warp-prove ring-xproc" "WARP-RING-XPROC PASS" {(WARP-RING-XPROC FAIL|warp-prove: (FAIL --|RING-XPROC SKIP))[^\r\n]*[\r\n]}
 
-lc_pass "warp-ring-xproc: park->reclaim lifecycle + cross-conn ring isolation + owed retires + texture share (the V-3b-2 cross-Proc E2E)"
+lc_pass "warp-ring-xproc: park->reclaim lifecycle + cross-conn ring isolation + owed retires + texture share + memory a stall meets (the V-3b-2 cross-Proc E2E)"

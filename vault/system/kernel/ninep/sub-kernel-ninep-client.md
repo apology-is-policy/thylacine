@@ -180,9 +180,10 @@ suite's own thread through the shared pump and drain, so a regression there stil
 suite, which test.sh's timeout reports. The device witness
 `tools/interactive/ls-fid-table.exp` drives `usr/pouch-hello/pouch-hello-fdfull.c` in two
 legs. The share: one process holds 700 cached opens of a file, one fid each, and asks for a
-lock, before which each of them binds a second; that passes 1024, so the lock reads errno 37,
-an open for writing 24, and one just after 8 closes 0, since a close gives its share back
-when it is sent. (A lock for each open would never get there: a granted lock drops the file
+lock, which takes a fid for its owner, and before which each of the opens binds a second; that
+passes 1024, so the lock reads errno 37 and gives its owner's fid back. Exactly one open for
+writing fits then, a lookup taking no fid on its way through a mount, and the next reads 24;
+one just after 8 closes reads 0, since a close gives its share back when it is sent. (A lock for each open would never get there: a granted lock drops the file
 from the cache, and every later open holds one fid.) The table: three holders
 open 950 files each and run the filler as the last one's child, waiting in `waitpid`, which
 sends nothing on the session; the filler meets the limit of a Proc that is not exempt (3840)
@@ -697,6 +698,11 @@ wakes both the per-rpc rendezes and the parked-sender list. A dead session
 rejects all subsequent ops; there is no reconnect (destroy + re-init above).
 The sync (WAKE_RENDEZ) front-end and the boot path fail every op `-EIO`;
 the *async* (POST_CQE / Loom) path carries one more distinction (below).
+The Larder is not emptied by a death: what it holds still answers a caller that asks the
+server nothing. Nor does a server's going latch `dead`: a send or a recv does, so a session
+with nothing in flight does not know. `p9_client_is_gone` is for the caller that must
+([[sub-kernel-ninep-dev9p]]'s `dev9p_lends`): dead, or the transport says that a send would
+fail now ([[sub-kernel-ninep-transport]]'s `gone`). It sends nothing and latches nothing.
 
 **A death hangs up (ARCH 21.10, 2026-10-05).** On the false-to-true edge of
 `c->dead`, and only there, `client_mark_dead_locked` calls

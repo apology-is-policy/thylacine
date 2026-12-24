@@ -145,7 +145,7 @@ data that one process gives another, with no flow to outlive.
 | Other end closed | The reader first gets every message already sent, then 0. A writer gets `EPIPE` and the `pipe` note, as on a pipe |
 | Closing | An end closes when the last handle to it does, in whatever process, and at once: a call another thread has in it ends with `EBADF`, and the queue the end read from is freed |
 | Not waiting | `SYS_SET_NONBLOCK` on an end sets it for that **handle** only. A duplicate and a `fork`'s child start with a copy; a handle that comes from a spawn or a claim starts waiting. Every other file keeps the Unix rule, where all who share an open file share the flag |
-| Poll | Readable: a message or the end. Writable: the largest message would fit. Hang-up: the other end is closed |
+| Poll | Readable: a message or the end. Writable: the largest message would fit, or the other end is closed, which a write then says at once. Hang-up: the other end is closed |
 | Death | A process that dies closes its ends. A blocked call in a dying process returns (I-9), and a caught note ends a wait as it does on a pipe |
 | Identity | None. An end can be handed on, so the kernel does not say who is at the other side. Whoever made the hypha knows what it is for |
 
@@ -499,9 +499,10 @@ A page budget of N pages therefore bounds three counts, each at N: what the proc
 it has mapped, and the memory of its own address space. A child that means harm can use all
 three, so its parent has to reckon with three times the budget it gave.
 
-Some kernel memory is in none of the three, under limits of its own. The 1024 handles of a
-process bound its pipes, 8 KiB each from the user pool, and the kernel's record of a Loom ring, one or
-two pages: together at most 8 MiB. Each thread has a kernel stack of 16 KiB. A ring's operations, held
+Some kernel memory is in none of the three, under limits of its own. The 4096 handles of a
+process (1024 for a Linux program) bound its pipes, 8 KiB each from the user pool, and the kernel's
+record of a Loom ring, one or two pages: together at most 32 MiB. Each thread has a kernel stack of
+16 KiB. A ring's operations, held
 back or under way, are made with the ring and counted with it. That count is on the address
 space, so a ring kept across `exec` is no longer counted (an open bug; a confined child cannot
 `exec`).
@@ -794,7 +795,7 @@ with "not supported", so ours take their place. What waits for B-5:
 | The same tests on the device, between two processes | They need the test program, which links WebCore. The stand-in has the calls' rules but not the kernel's locks, limits and exits |
 | A process that sends files and exits | Its offers end with it (6.1). WebKit's helper processes close their connection and leave at once. They have to wait, for a limited time, until it is closed |
 | Starting a process with its end of a connection and no root | WebKit's launcher does not exist here yet |
-| Descriptors and threads | A connection has a thread and three descriptors, its end and the two of its run loop's wake-up pipe; a process has 1024. One of WebKit's tests opens 800 connections and has to be cut down |
+| Descriptors and threads | A connection has a thread and three descriptors, its end and the two of its run loop's wake-up pipe; a process has 4096. One of WebKit's tests opens 800 connections and has to be cut down |
 | Very large messages | A body over 32 KiB goes in shared memory, of which an address space may map 128 MiB in all. One that does not fit ends the connection |
 
 One defect in the same code is fixed on the way: spawn lets a parent pass a `/srv` connection

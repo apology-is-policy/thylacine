@@ -58,6 +58,7 @@ use crate::{
     t_pipe, t_spawn_full_argv, t_wait_pid_for, TAllowanceDesc, TSpawnArgs, TSpawnExtAccount,
     TSpawnExtCwd, TSpawnExtEnv, TSpawnExtThreads, T_SPAWN_ALLOWANCE_SET, T_SPAWN_DEBUG_HELD, T_SPAWN_EXT_ACCOUNT,
     T_SPAWN_EXT_CWD, T_SPAWN_EXT_ENV, T_SPAWN_EXT_ROOT, T_SPAWN_EXT_THREADS, T_SPAWN_ROOT_NONE, TSpawnExtRoot,
+    T_SPAWN_EXT_JOB, T_SPAWN_JOB_FOREGROUND, TSpawnExtJob,
     T_SPAWN_IDENTITY_SET, T_SPAWN_MAX_FDS, T_SPAWN_NAME_MAX, T_SYS_SPAWN_ARGV_DATA_MAX,
     T_SYS_SPAWN_ARGV_MAX, T_WAIT_WNOHANG,
 };
@@ -300,6 +301,9 @@ pub struct Command {
     // The child's root (the T_SPAWN_EXT_ROOT tail): a directory this Proc holds open, or
     // none; not asked for, it is this Proc's own.
     root: Option<ChildRoot>,
+    // The child's process group, 0 for a new one, and the terminal a new one takes (the
+    // T_SPAWN_EXT_JOB tail); None is this Proc's group.
+    job: Option<(u32, Option<i32>)>,
     // What the child may use, 0 for as much as this Proc: pages of its own memory, and
     // threads (the T_SPAWN_EXT_THREADS tail).
     page_budget: u32,
@@ -326,7 +330,7 @@ struct EnvPlan {
 #[repr(C)]
 struct SpawnRecord {
     base:  TSpawnArgs,
-    tails: [u64; 8],
+    tails: [u64; 10],
     used:  usize,
 }
 const _: () = assert!(core::mem::offset_of!(SpawnRecord, tails) == 104);
@@ -336,13 +340,14 @@ const _: () = assert!(
         + core::mem::size_of::<TSpawnExtEnv>()
         + core::mem::size_of::<TSpawnExtAccount>()
         + core::mem::size_of::<TSpawnExtRoot>()
-        <= 8 * 8
+        + core::mem::size_of::<TSpawnExtJob>()
+        <= 10 * 8
 );
 
 impl SpawnRecord {
     fn push<T>(&mut self, tail: T) {
-        // SAFETY: the assert above bounds the tails this builder pushes, once each,
-        // and each is a multiple of 8 bytes, so `used` stays aligned for T.
+        // SAFETY: the assert above bounds the tails this builder pushes, each at one
+        // place, and each is a multiple of 8 bytes, so `used` stays aligned for T.
         unsafe {
             let at = self.tails.as_mut_ptr().cast::<u8>().add(self.used).cast::<T>();
             core::ptr::write(at, tail);
@@ -375,6 +380,7 @@ impl Command {
             env: None,       // inherit the caller's environment
             account: None,   // this Proc's own account
             root: None,      // this Proc's own root
+            job: None,       // this Proc's own process group
             page_budget: 0,  // this Proc's own budgets
             thread_budget: 0,
         }
@@ -545,6 +551,19 @@ impl Command {
         self
     }
 
+    /// Put the child in a process group before it runs. `group` 0 makes it the leader of a
+    /// new one; any other value names the group it joins, or, when no member of that group is
+    /// running any more, it leads a new one all the same: `Child::group` says which it was.
+    /// `terminal` is this process's fd of its controlling terminal: a new group becomes the
+    /// foreground group there, and a group that is joined leaves the terminal as it is, since
+    /// the group may have passed it on by then. With `None` no terminal changes hands. A
+    /// terminal that this session does not control fails `spawn`, and no child exists.
+    #[inline]
+    pub fn job(&mut self, group: u32, terminal: Option<i32>) -> &mut Command {
+        self.job = Some((group, terminal));
+        self
+    }
+
     /// Let the child have at most `pages` pages of its own memory, 4 KiB each, and hold
     /// no more than that in shared memory and channels; 0, the default, is as much as this
     /// process. Its children cannot have more either. Asking for more than this process
@@ -711,6 +730,9 @@ impl Command {
         if self.root.is_some() {
             ext_flags |= T_SPAWN_EXT_ROOT;
         }
+        if self.job.is_some() {
+            ext_flags |= T_SPAWN_EXT_JOB;
+        }
 
         let args_record = TSpawnArgs {
             name_va: self.name.as_ptr() as u64,
@@ -748,7 +770,7 @@ impl Command {
         // The record travels with its tails: `record` owns them, and `dir`
         // (borrowed from self.cwd) and env_buf outlive the call; the kernel
         // copies both before it returns.
-        let mut record = SpawnRecord { base: args_record, tails: [0; 8], used: 0 };
+        let mut record = SpawnRecord { base: args_record, tails: [0; 10], used: 0 };
         if let Some(dir) = self.cwd.as_ref() {
             record.push(TSpawnExtCwd {
                 cwd_va: dir.as_ptr() as u64,
@@ -776,10 +798,33 @@ impl Command {
             }
             None => {}
         }
-        // The pointer is the whole record's, so it covers the tails the kernel
-        // reads past the base.
-        let rc = unsafe { t_spawn_full_argv(&record as *const SpawnRecord as *const TSpawnArgs) };
-        let pid_or_err = Error::from_syscall_return(rc);
+        let job_at = record.used;
+        let mut group = self.job.map(|(group, _)| group);
+        let pid_or_err = loop {
+            if let (Some(pgid), Some((_, terminal))) = (group, self.job) {
+                let terminal = terminal.filter(|_| pgid == 0);
+                record.used = job_at;
+                record.push(TSpawnExtJob {
+                    pgid,
+                    job_flags: if terminal.is_some() { T_SPAWN_JOB_FOREGROUND } else { 0 },
+                    tty_fd: terminal.unwrap_or(0) as u32,
+                    job_reserved: 0,
+                });
+            }
+            // The pointer is the whole record's, so it covers the tails the kernel
+            // reads past the base.
+            let rc = unsafe { t_spawn_full_argv(&record as *const SpawnRecord as *const TSpawnArgs) };
+            let answer = Error::from_syscall_return(rc);
+            // A group nobody runs in is refused so, and stays that way: nothing can join it.
+            // Asked for by a second call, and not with T_SPAWN_JOB_MINT_IF_GONE, the new
+            // group is known here; asking for the child's group later could find one it has
+            // moved itself to. Any other reason for this answer comes back from the second.
+            if matches!(answer, Err(Error::PermissionDenied)) && group.map_or(false, |g| g != 0) {
+                group = Some(0);
+                continue;
+            }
+            break answer;
+        };
 
         // Whether spawn succeeded or failed, the parent's copies of
         // the child-end pipe fds (and File(f) handles) must drop here
@@ -796,6 +841,7 @@ impl Command {
 
         Ok(Child {
             pid: pid as i32,
+            group: group.map(|g| if g == 0 { pid as u32 } else { g }),
             stdin: stdin_p.parent_keeps,
             stdout: stdout_p.parent_keeps,
             stderr: stderr_p.parent_keeps,
@@ -815,6 +861,7 @@ impl Command {
 /// in the parent's Proc table until parent itself exits.)
 pub struct Child {
     pid: i32,
+    group: Option<u32>,
     /// The parent end of the stdin pipe, if `Stdio::Piped` was set
     /// for stdin. Write to this to send bytes to the child's stdin.
     pub stdin: Option<File>,
@@ -831,6 +878,12 @@ impl Child {
     #[inline]
     pub fn pid(&self) -> i32 {
         self.pid
+    }
+
+    /// The process group `Command::job` started the child in, or `None` without it.
+    #[inline]
+    pub fn group(&self) -> Option<u32> {
+        self.group
     }
 
     /// Block until *this* child exits; reap it and return its exit

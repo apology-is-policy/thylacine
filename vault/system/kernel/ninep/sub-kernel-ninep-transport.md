@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-21
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -20,8 +20,8 @@ The frame-aware byte pipe between [[sub-kernel-ninep-session]] and whatever
 carries the bytes. The core (`9p_transport.c`) does framing validation and
 partial-read aggregation; a backend vtable (`struct p9_transport_ops`)
 supplies `send`/`recv`/`close`, a mandatory readiness op `recv_ready`, a
-NULL-permitted room sample `send_ready`, a NULL-permitted `hangup` and a
-NULL-permitted `deadline`. Four backends exist: **srvconn** (the production one — every live mount:
+NULL-permitted room sample `send_ready`, and a `hangup`, a `gone` and a `deadline`, all
+NULL-permitted. Four backends exist: **srvconn** (the production one — every live mount:
 Stratum system FS, per-user homes, netd `/net`, corvus), **spoor** (a
 Spoor-pair adapter; the SYS_ATTACH_9P pipe path), **loopback** (the
 single-slot synchronous test responder), **mq** (the multi-in-flight
@@ -39,6 +39,7 @@ struct p9_transport_ops {
     int  (*recv_now)(void *ctx, u8 *buf, size_t cap);       // MANDATORY
     bool (*send_ready)(void *ctx, size_t need, struct poll_waiter *pw); // NULL-permitted
     void (*hangup)(void *ctx);                              // NULL-permitted
+    bool (*gone)(void *ctx);                                // NULL-permitted
     u64  (*deadline)(void *ctx);                            // NULL-permitted
     void *ctx;
 };
@@ -103,6 +104,12 @@ struct p9_transport_ops {
   `p9_transport_hangup` skips a NULL op and a CLOSED transport, whose backend
   has already let go of what it would hang up. An ERROR transport still hangs
   up: ERROR is the core's verdict on the stream, not a release of the backend.
+- `gone` (2026-12-24; NULL-permitted): whether an op sent now is lost, because the send
+  fails at once or because nobody is left to answer it, asked without sending. For a client about to answer from its cache, which would not find
+  out ([[sub-kernel-ninep-client]]'s `p9_client_is_gone`). A ring with no room is not
+  gone. A backend without the op reads as gone, the answer that costs a walk and is
+  never wrong; `p9_transport_gone` says the same of any transport that is not OPEN.
+  Same lock rule as `hangup`.
 - `deadline` (vote M70, 2026-12-07; NULL-permitted): the instant
   (`timer_now_ns`) at which the backend's blocking recv gives up, 0 for none.
   While the session is not yet OPEN, the 9P client's back-pressured room wait
@@ -177,11 +184,19 @@ c2s/s2c rings):
   around one store, then `c2s.lock` and `s2c.lock` nested, and wakes outside
   the channel locks ([[lock-9p-client-c-lock]]). Witness:
   `9p_srvconn_transport.death_tears_down_the_conn`.
+- `gone` → `srvconn_poll`'s POLLERR, the c2s EOF that a send meets first. The
+  teardown sets it under the channel lock whichever end tore the conn, replies left to
+  read or not. Witness: `9p_srvconn_transport.gone_when_the_server_goes`.
 - `p9_srvconn_transport_conn(client)`: the magic-gated downcast the pts
   registry and SYS_SRV_PEER use — every transport ctx struct leads with a
   distinct u32 magic at offset 0, so a non-srvconn backend fails the check
   instead of mis-casting (both properties are `_Static_assert`-pinned in
   `9p_attach.c`: magics distinct, magic at offset 0 in both adapter types).
+
+**`gone` on the spoor backend** is POLLERR on the tx pipe (no reader) or POLLHUP on the rx
+pipe (no writer): haul's down pump closes the reply side and leaves the other open. Replies
+still in the rx ring answer ops already sent. Anything but two pipes reads as gone. Witness:
+`pipe.tx_with_no_reader_is_a_gone_peer`.
 
 **The spoor backend**: routes `send` → `tx_spoor->dev->write` (looping on
 short writes) and `recv` → `rx_spoor->dev->read`, offset 0 throughout
@@ -204,7 +219,8 @@ and then reads EOF while the endpoint stays with the transport until close
 self-pumping sender gets at a death from another thread (its reply hook is on
 the rx ring): witness `spoor_transport.backpressured_self_pump_ends_at_a_death`. Only a pipe can be hung up without closing it; any
 other tx (the tests' mock) is left alone, and its server learns of the death
-at the close. Witness: `pipe.client_death_hangs_up_the_tx_pipe`.
+at the close. Witness: `pipe.client_death_hangs_up_the_tx_pipe`. Its `gone` is the tx
+pipe's POLLERR, no reader left; any other tx cannot say and reads as gone.
 
 **The loopback backend** (test): `send` invokes a responder function that
 synthesizes the reply into a caller-provided staging buffer; `recv` drains

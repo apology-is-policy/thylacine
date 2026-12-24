@@ -6,10 +6,12 @@ parent: moc-substrate
 code:
   - macrunner/app/src/interop/mod.rs
   - macrunner/app/src/interop/line.rs
+  - macrunner/app/src/interop/shares.rs
   - macrunner/app/src/interop/tree.rs
   - macrunner/app/src/interop/tree_tests.rs
   - macrunner/app/src/interop/folder.rs
   - macrunner/app/src/interop/locks.rs
+  - macrunner/app/src/interop/meter.rs
   - macrunner/app/src/interop/errno.rs
   - macrunner/app/src/interop/snarf.rs
   - macrunner/app/src/interop/log.rs
@@ -21,7 +23,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-14
-updated: 2026-12-01
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -49,17 +51,28 @@ user, and nothing else.
   - frames before the driver's HELLO are discarded;
   - the app's HELLO (maxframe 65536) goes out before anything else;
   - a malformed frame or the driver's RESET ends the connection, and the app connects again;
+  - `Parser` holds a part of one frame and the last piece that came. It gives back what it has read at each
+    `push`, since a guest's kernel can keep a stream from ever pausing at the end of a frame;
   - before the driver's HELLO, bytes followed by 5 s with none end it too (`line cut: N
     byte(s) before the driver's HELLO, M of an unfinished frame`): a device reset with this
     connection already made can drop the rest of its first buffer, and the driver's HELLO can
     then complete the cut frame as its last 19 bytes, so nothing is left unfinished (4.4 rules
     1 and 4). A quiet line before the HELLO, and a slow frame after it, end nothing.
 - **Channels.** Each OPEN starts a session on its own thread, fed through a queue whose bytes are
-  counted. A queue past 16 MiB closes its channel (the driver's rule for its own queues), so one
-  channel never stalls another. A peer CLOSE ends the session once it has answered what it
+  counted (`meter.rs`'s `Queue`). A piece of data counts for
+  128 bytes more than it brings (`PIECE_COST`), since a frame of DATA can be empty. A channel whose bytes find
+  no room is closed (the driver's rule for its own queues), so one channel never stalls another. That is the
+  end of a session's mount and not an errno, so it does not hang on what others hold: 1 MiB is the
+  channel's own (`QUEUE_OWN`), and up to 16 MiB more come out of 64 MiB that all queues share
+  (`QUEUES_MAX`), apart from what programs keep. There are
+  at most 256 sessions (`CHANNELS_MAX`; the driver has 32 channels). A session outlives its channel while the
+  Mac still works on its last request, so a channel can be refused with few of them open: it gets its CLOSE at
+  once, as one does for which the Mac makes no thread, and the line goes on. A session that has not ended has
+  its id, and so has a channel that this end closed, until the guest closes it too: more than 512 ids taken
+  (`IDS_MAX`), which no driver of ours comes to, end the connection. A peer CLOSE ends the session once it has answered what it
   holds, and the session then sends the app's CLOSE. A stream that is not 9P (a size below 7 or
   past msize) closes that channel alone. Every session's end (a peer CLOSE, the line's end, a
-  queue past its bound, a stream that is not 9P) clunks the fids it still holds, lowest first,
+  queue without room, a stream that is not 9P) clunks the fids it still holds, lowest first,
   and runs each clunk's effects, as Plan 9's lib9p destroys a connection's fids (vote M55). Its
   record ends with the count of fids it clunked, said even for none (`chan N hangup: K fid(s)`):
   past that line every effect of the hangup is recorded, so a reader can judge what it did not do.
@@ -77,7 +90,15 @@ user, and nothing else.
   - Its stat is mode 0100600, size 0.
   - A Tversion or the session's end sets the pasteboard from an unclunked write, as its clunk
     would, recorded `chan N version: snarf set ...` or `chan N hangup: snarf set ...`.
-- **folders/** lists the shares sorted by name. Each is that host folder's tree:
+- **What is shared changes under the sessions.** `Config.shares` is one `Shares` that the window's
+  menu changes ([[sub-macrunner-app]]) and every session asks: `add`, `stop`, `set_read_only`, at
+  most 126 at a time, no name twice.
+  - Once `stop` has returned, every request that names a fid in that folder answers ESTALE, a read or
+    a write of a file that was open too. A clunk is answered as ever, and lets go of the fid's locks.
+  - `set_read_only` to what it is already changes nothing. Otherwise it is a stop, and the same
+    folder shared again under the same name: a fid from before stays ESTALE.
+  - The modification time of `folders/` is that of the last change.
+- **folders/** lists what is shared at that moment, sorted by name. Each is that host folder's tree:
   - Walks, opens, creates and every name operation resolve beneath the share's root, one name
     per openat, with O_NOFOLLOW_ANY. No host link is followed, and no `..` or `/` is ever sent
     to the host.
@@ -105,6 +126,14 @@ user, and nothing else.
   - A conflict answers P9_LOCK_BLOCKED, and the kernel tries again for a waiting lock.
   - A fid's clunk lets go of the locks taken through it, and a session's end lets go of all its
     own.
+  - There are at most 8192, half of them one session's. Past that a lock is ENOLCK, and so is an unlock
+    that would leave two parts of one lock; an unlock that leaves no more than before is always done.
+    A stopped share's locks go when their file is next asked about, and all of them when there would
+    otherwise be no room.
+  - An owner's client_id has at most 256 bytes (EINVAL): it is kept with each lock.
+  - The kernel takes a process's own locks through a clone of the descriptor's fid, so a walk of no names
+    from an open fid is admitted, to another number. The new fid keeps which file that was (`Fid::of`): its
+    name may be another file's by then.
 - **Errors** are Linux errno values (errno.rs):
   - EPERM to ERANGE pass through, except that EDEADLK's 11 becomes 35. Other values are
     translated: ENOTEMPTY's 66 becomes 39, and so on.
@@ -112,7 +141,8 @@ user, and nothing else.
   - An operation this server does not have answers EOPNOTSUPP. That covers Txattrwalk, and the
     kernel's fused walk Twalkgetattr, on which the kernel falls back to a plain walk
     (kernel/dev9p.c).
-- **The record** (`--line-log`): one line per event, in tools/mac-app-fake.py's words
+- **The record** (`--line-log`): one line per event, the first with the names of the folders that are
+  shared (`start pid=P socket=S folders=a,b`), the rest in tools/mac-app-fake.py's words
   (`hello maxframe=N`, `chan N attach n_uname=U uname='' aname=''`,
   `chan N snarf set N bytes '...'`, the session end's `chan N hangup: snarf set N bytes '...'`
   and its last line `chan N hangup: K fid(s)`, `close chan N` and so on). `ls-mac-line` reads the app's
@@ -146,16 +176,49 @@ the line's rules (`macline::Line`, behind the `wire` lock) and hands DATA to its
 - A rename in the session rewrites the paths of the session's fids below the old name.
 - An open fid's getattr goes through its descriptor, so a rename since does not lose it.
 
+`shares.rs` has the list. A share is known by its place in it, a list only grows, and one that is
+stopped keeps its place: so a fid can never come to name a folder shared later. `Session::fid` is the
+gate. Every request but the clunk gets its fid there, and a fid in a folder that does not stand any
+more is ESTALE before anything else is asked of it.
+
+An entry holds the share's root and every descriptor the sessions have open in it, so stopping a share
+closes them; that is done on a thread of its own, since a close can wait for a server that does not
+answer. The root is opened with no lock held, for the same reason. `Session::walk` from `Folders` calls
+`Entry::look`, which opens what is at the path now; everything else uses the root the last look found.
+
+`meter.rs` bounds what a guest has the app hold. The line has one meter for open files (4096, or half of
+the app's own limit) and one for bytes; a session's own are half of each and draw on the line's. Bytes are
+taken for what is written to a text, for listings, for a fid and the path it names: `FID_COST`, and `cost`,
+48 and the name's own length for each name, which the fid keeps (`Fid::room`) until it is clunked. A walk or
+a create that finds no room is ENOMEM before anything is made. A Tversion takes three
+buffers of the msize it agrees to (the request, its reply, the replies on their way), and agrees to 8 KiB, which every session has, if they are not to be had.
+The buffer for requests is cut back to that size after each piece that was answered.
+What a channel sends counts in its `Queue` until its session has answered it. `Session::feed` gives
+replies away at 64 KiB: 64 KiB of small reads ask for gigabytes. A rename asks first what every fid at or below the old
+name would cost more (`Session::longer`), and is refused before the file moves: a file that has moved is
+not moved back.
+
 `folder.rs` does every host call.
 - `Root::dir` opens each path element in turn from the share's root, with
   `O_DIRECTORY | O_NOFOLLOW_ANY`. macOS refuses O_NOFOLLOW_ANY beside O_NOFOLLOW (EINVAL). The
   first build's walks below one level failed on it, and the tests caught it.
 - Each name operation then acts at the parent's descriptor, with AT_SYMLINK_NOFOLLOW where the
   call takes it.
-- The share's own path is opened once, following links, since the person chose it.
+- The share's own path has no link in it: `folder::chosen` resolved it when the person chose the
+  folder, with the volume's UUID (`fgetattrlist`, which answers for any file of the volume). It is
+  opened with `O_NOFOLLOW_ANY`, and another volume there is ENOENT.
+- `folder::Own` is the app's own directory by device and inode, and the way to it: every directory above
+  it and every link that the path goes through, the path as the app was given it and not as macOS
+  resolves it. No walk, open or name operation enters the directory, from whatever share
+  (`Root::dir`, `may_change`). Nothing on the way may be moved, removed or replaced (`may_move`, asked for
+  both names of a rename and for an unlink): whoever moves one can put a directory of their own where the
+  app looks for its system at the next start. A mode or a time on the way may be changed: that moves
+  nothing. The way is looked up once, when the shares are made, and an app that cannot do that shares
+  nothing (`Shares::new`).
 - Tfsync asks the drive to flush, `fcntl(F_FULLFSYNC)`: macOS's fsync(2) leaves the data in the
   drive's own cache, so a guest's mv could remove a source whose copy a power loss would still
-  lose. Only ENOTSUP (a file system that cannot) falls back to fsync(2), and EINTR is retried.
+  lose. A file system that has no such request falls back to fsync(2), which is said once in the
+  app's log, and EINTR is retried (`flush.rs`, for the app's own files too).
   A fid with no descriptor (walked, never opened) answers EBADF. Each Tfsync is recorded beside
   the walks, "fsync <node> -> ok|errno N", which is how ls-mac-folders checks that mv syncs its
   copy and the destination's directory before it removes the source (vote M20).
@@ -187,11 +250,12 @@ Qids:
 ## Data structures
 
 - `Shared` holds:
-  - the shares sorted by name, each root opened at the first walk that finds the folder and then
-    kept;
+  - the `Shares`, in the order they were shared. Each is the share and what is held of it: nothing
+    yet, its root (opened at the first walk that finds the folder, then kept), or the word that it
+    is stopped;
   - the pasteboard, the record, the lock table, the remap table and the devices table;
   - the start time, which is the synthetic nodes' times.
-- `Fid { node, uid, open }`. `Open` is `No`, `Dir { fd, list }`, `SnarfRead { snap }`,
+- `Fid { node, path, uid, open }`; `path` is what its names cost. `Open` is `No`, `Dir { fd, list }`, `SnarfRead { snap }`,
   `SnarfWrite { buf }` or `File { fd, read, write, append }`.
 - `Locks` maps (dev, ino), or (u64::MAX, a synthetic qid path), to a list of locks. Each lock
   records its owner, range and kind, and the fid it came through.
@@ -201,9 +265,12 @@ Qids:
 - One thread reads the connection, and one thread per channel runs its session.
 - The `out` lock is always taken before the `wire` lock, and the reader never holds `wire` while
   it writes.
-- The lock table, the remap table, the devices table and each share's root slot have their own
-  mutexes. Each is held
-  for a lookup and never across a host call.
+- The list of shares has a reader-writer lock, and what is held of each share a mutex, taken inside
+  it or alone. The main thread changes the list.
+- The lock table, the remap table and the devices table have their own mutexes.
+- Each of these is held for a lookup and never across a host call. A share's folder is opened with no
+  lock held, so one on a volume that does not answer holds up the session that asked for it, and
+  neither the menu nor another session. Of two sessions that open it at once the first one's is kept.
 - A session answers its requests in order, so a Tflush always comes after the request it names
   has been answered.
 
@@ -212,6 +279,8 @@ Qids:
 No ARCHITECTURE 28 invariant applies: this code runs on the Mac. Its rules are MAC-RUNNER 4.4's:
 - the guest reaches nothing on the Mac outside the shares' roots and the pasteboard's text;
 - a read-only share is never changed;
+- the app's own directory is not entered, and nothing that leads to it is moved, removed or replaced;
+- what the guest has the app hold is bounded, for a session and for all of them;
 - every file is the attacher's, and ownership never changes.
 
 ## Error paths
@@ -230,7 +299,7 @@ No ARCHITECTURE 28 invariant applies: this code runs on the Mac. Its rules are M
 
 ## Prosecution
 
-Host tests (`cargo test interop` in macrunner/app), 42 of them (2026-12-01):
+Host tests (`cargo test interop` in macrunner/app), 55 of them (2026-12-24):
 - the line's cut rule, over a socket pair with a short wait: a first frame cut short ends the
   connection with its count, and so does a cut frame the HELLO completes as its last 19 bytes;
   a quiet line before the HELLO does not, nor a whole old frame followed by the HELLO, nor a
@@ -239,7 +308,7 @@ Host tests (`cargo test interop` in macrunner/app), 42 of them (2026-12-01):
   unfinished frame: round R14's F1);
 - errno translation, the share argument, the record's quoting, and the lock table;
 - the folder calls against real directories: a link inside or outside the share is a link and is
-  never passed through, a share root that is a link is followed once, entries come without `.`
+  never passed through, a link that takes a share root's place is not followed, entries come without `.`
   and `..`, create is exclusive, and append writes at the end;
 - the session, request by request, in the kernel's layouts:
   - the root and ownership;
@@ -254,6 +323,18 @@ Host tests (`cargo test interop` in macrunner/app), 42 of them (2026-12-01):
   - a folder read and written, with ENOTEMPTY in Linux's numbering and EISDIR;
   - a rename, and the fids that follow it;
   - a read-only share's EROFS;
+  - a folder added, stopped and made read-only under a session that has the listing, a file and a
+    directory of it open: the listing follows; the read, the write, the getattr and the mkdir after
+    a stop are ESTALE and the Mac's folder is untouched; another folder's open file reads on; a fid
+    from before the change stays ESTALE when the folder is shared again;
+  - the 127th folder and a name twice refused, and room and name given back by a stop;
+  - the app's own directory reached by no share, under its own name or another, and each directory and
+    link on the way to it neither moved nor replaced, with a control beside it that is;
+  - open files, bytes, fids, the paths they name and locks bounded for a session and for all of them,
+    refused before anything is made or moved, and given back whole; buffers, waiting requests and sessions
+    bounded; the replies to many requests sent as they are made;
+  - a process's locks through a clone of an open fid, about the file that was open after another took its
+    name, and gone with the clone;
   - a link served and not walked;
   - a walk from a directory the Mac replaced with a link: ELOOP, and the record of where each
     walk began;
@@ -294,13 +375,15 @@ refuses first. None of it is audited (round R5).
 - [[sub-libthyla-rs]]: `ninep`, the codec the server speaks. The creating and naming half of
   9P2000.L landed in it for this server.
 - [[sub-macrunner-app]]: the window. `main.rs` parses the line's arguments and starts the line.
-- The settings that choose the shares (the app's preferences) are not built. Until they are,
-  the shares are the `--share` arguments.
+- The shares are the window's to choose: its Folders menu, what it keeps for the next run, and
+  `--share` ([[sub-macrunner-app]]).
 
 ## Caveats
 
 - Guest and host locks do not meet. The table arbitrates the guest's owners, and it does not see
   a host process locking the same file through fcntl.
+- A stop does not wait for a request that has passed the gate. One that is with the Mac at that moment
+  is carried out.
 - A link the guest creates is stored as written. The app never follows one, but a program on the
   Mac that follows it reaches wherever it points.
 - After a rename, other sessions' fids keep the old path, as they do after a rename on the Mac.

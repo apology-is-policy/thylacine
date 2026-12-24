@@ -164,3 +164,38 @@ proc chrome_arrives {ms there back what} {
     shots_drop
     lc_pass "gpu stall: $what: $n pixels of the focus moved during the stall are on the glass after it"
 }
+
+# With panes on the display: the workspace is changed for an empty one while the device
+# answers nothing, so the command that turns the display off is refused before it is sent.
+# Once the device answers, the panes are gone from the glass. `there` and `back` are the chords.
+proc off_arrives {ms there back what} {
+    stall $ms $what
+    after 500
+    chord $there
+    lc_within 5 {
+        -re {tapestryd: warp display UNBIND REFUSED by the device for res \d+[^\r\n]*[\r\n]} {}
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: the command to turn the display off was not refused: this leg tests nothing" }
+        eof { lc_fail "EOF: $what" }
+    }
+    set during [shot during]
+    stall_ends $ms $what
+    lc_within 10 {
+        -re {tapestryd: scanout off, late[\r\n]} {}
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: the display was never told again to turn off" }
+        eof { lc_fail "EOF: $what" }
+    }
+    after 1500
+    if {[digest [shot after]] eq [digest $during]} { lc_fail "$what: the panes are still on the glass" }
+    chord $back
+    lc_within 10 {
+        -re {tapestryd: scanout composed \(\d+x\d+\) res \d+ bound[^\r\n]*[\r\n]} {}
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: the panes were not composed again" }
+        eof { lc_fail "EOF: $what" }
+    }
+    alive $what
+    shots_drop
+    lc_pass "gpu stall: $what: the display was turned off after the stall, and the panes came back"
+}

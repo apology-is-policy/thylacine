@@ -1,6 +1,7 @@
 /* Pouch fstat(), ioctl() and isatty() over a mocked kernel SYS_fstat: a dead
  * descriptor answers EBADF, a live one a request does not fit answers ENOTTY,
- * and the kernel's other errnos cross fstat() unchanged. */
+ * and the kernel's other errnos cross fstat() unchanged. ioctl()'s descriptor
+ * requests (FIOCLEX, FIONCLEX, FIONBIO) run over a mocked fcntl() with state. */
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
@@ -29,20 +30,24 @@ _Static_assert(EPERM == 1 && EIO == 5 && EBADF == 9 && EACCES == 13 &&
 
 /* The kernel's handle table: each listed fd answers `reply` to SYS_fstat and,
  * when that is 0, the record given; any other fd names nothing (-EBADF). */
-struct kfd { int fd; long reply; unsigned mode; unsigned long qid; };
+struct kfd { int fd; long reply; unsigned mode; unsigned long qid; int fl, cloexec; };
 static struct kfd g_kfds[16];
-static int g_nkfds, g_fstat_calls, g_fstat_tagged, g_other_calls;
-static int g_nowait_calls, g_nowait_fd, g_nowait_on;
+static int g_nkfds, g_fstat_calls, g_fstat_tagged, g_other_calls, g_fcntl_calls;
 
 #define SYS_thyla_fd_devclass 80
 enum { FD_DEAD = 7, FD_FILE, FD_OLD, FD_MASTER, FD_SLAVE, FD_CONS, FD_EACCES, FD_EFAULT, FD_EIO, FD_PAIR, FD_ACCEPTED };
+/* The kernel's answers to the terminal calls, and the group last given. */
+static struct { long acquire, get, set; int gave; } g_tty = { -EINVAL, -EINVAL, -EINVAL, -1 };
 static long harness_sys(long n, long a, long b, long c) {
     (void)c;
+    if (n == SYS_tty_acquire || n == SYS_tty_get_fg || n == SYS_tty_set_fg) {
+        if (n == SYS_tty_set_fg) g_tty.gave = (int)b;
+        return n == SYS_tty_acquire ? g_tty.acquire : n == SYS_tty_get_fg ? g_tty.get : g_tty.set;
+    }
     if (n == SYS_thyla_fd_devclass) {
         if (a >= 0 && (a & POUCH_SOCK_TAG)) ++g_fstat_tagged;
         return a == FD_PAIR ? 'y' : 's';
     }
-    if (n == SYS_thyla_set_nonblock) { ++g_nowait_calls; g_nowait_fd = (int)a; g_nowait_on = (int)b; return 0; }
     if (n != SYS_fstat) { ++g_other_calls; return -EINVAL; }
     ++g_fstat_calls;
     if (a >= 0 && (a & POUCH_SOCK_TAG)) ++g_fstat_tagged;
@@ -87,6 +92,36 @@ static int mock_open(const char *path, int flags, ...) { (void)path; (void)flags
 static ssize_t mock_read(int fd, void *buf, size_t n) { (void)fd; (void)buf; (void)n; return -1; }
 static ssize_t mock_write(int fd, const void *buf, size_t n) { (void)fd; (void)buf; (void)n; return -1; }
 static int mock_close(int fd) { (void)fd; return 0; }
+/* fcntl() as src/fcntl/fcntl.c answers it: a dead fd first, then a live
+ * socket slot, which has nothing to flag, then the command. */
+static struct kfd *live(int fd) {
+    for (int i = 0; i < g_nkfds; i++) if (g_kfds[i].fd == fd) return &g_kfds[i];
+    return 0;
+}
+static int mock_fcntl(int fd, int cmd, ...) {
+    va_list ap;
+    va_start(ap, cmd);
+    int arg = cmd == F_GETFL ? 0 : va_arg(ap, int);
+    va_end(ap);
+    ++g_fcntl_calls;
+    struct kfd *k = live(fd);
+    if (!k) { errno = fd == TAG_UNIX || fd == TAG_INET ? ENOSYS : EBADF; return -1; }
+    switch (cmd) {
+    case F_GETFL: return k->fl;
+    case F_SETFD:
+        if (arg & ~FD_CLOEXEC) break;
+        k->cloexec = arg;
+        return 0;
+    case F_SETFL:
+        if ((arg ^ k->fl) & O_APPEND) break;
+        k->fl = (k->fl & ~O_NONBLOCK) | (arg & O_NONBLOCK);
+        return 0;
+    default: ++g_other_calls;
+    }
+    errno = EINVAL;
+    return -1;
+}
+#define fcntl mock_fcntl
 #define open mock_open
 #define read mock_read
 #define write mock_write
@@ -100,6 +135,7 @@ static int mock_close(int fd) { (void)fd; return 0; }
 #include "pair-under-test.c"
 #include "ioctl-under-test.c"
 #include "isatty-under-test.c"
+#undef fcntl
 #undef open
 #undef read
 #undef write
@@ -118,7 +154,10 @@ static void verdict(const char *name, int ok, int rc, int err) {
            ok ? "PASS" : "FAIL", name, rc, err, g_fstat_calls, g_fstat_tagged, g_resolves);
 }
 
-static void reset(void) { g_fstat_calls = g_fstat_tagged = g_resolves = g_other_calls = g_nowait_calls = 0; errno = EDOM; }
+static void reset(void) {
+    g_fstat_calls = g_fstat_tagged = g_resolves = g_other_calls = g_fcntl_calls = 0;
+    errno = EDOM;
+}
 
 static void fstat_case(const char *name, int fd, int want_rc, int want_errno, int want_calls) {
     struct stat st;
@@ -142,8 +181,21 @@ static void ioctl_case(const char *name, int fd, int req, int want_rc, int want_
     int rc = tested_ioctl(fd, req, &arg);
     int err = errno;
     int ok = rc == want_rc && err == want_errno && g_fstat_calls == want_calls &&
-             !g_fstat_tagged && !g_other_calls && !g_nowait_calls;
+             !g_fstat_tagged && !g_other_calls;
     if (ok && req == (int)TIOCGPTN && rc == 0) ok = arg.n == 3;
+    verdict(name, ok, rc, err);
+}
+
+/* A terminal call on a slave the kernel answers with `acquire`, `get` and `set`. */
+static void tty_case(const char *name, int req, long acquire, long get, long set, int want_errno) {
+    int group = 501;
+    reset();
+    g_tty.acquire = acquire; g_tty.get = get; g_tty.set = set; g_tty.gave = -1;
+    int rc = tested_ioctl(FD_SLAVE, req, &group);
+    int err = errno;
+    int ok = rc == (want_errno == EDOM ? 0 : -1) && err == want_errno && !g_other_calls;
+    if (ok && req == (int)TIOCSPGRP) ok = g_tty.gave == 501;
+    if (ok && req == (int)TIOCGPGRP) ok = group == (rc ? 501 : (int)get);
     verdict(name, ok, rc, err);
 }
 
@@ -153,18 +205,39 @@ static void ioctl_null_case(const char *name, int fd, int req, int want_errno, i
     int rc = tested_ioctl(fd, req, (void *)0);
     int err = errno;
     verdict(name, rc == -1 && err == want_errno && g_fstat_calls == want_calls &&
-            !g_fstat_tagged && !g_other_calls && !g_nowait_calls, rc, err);
+            !g_fstat_tagged && !g_other_calls, rc, err);
 }
 
 /* An end of a socketpair(2): a plain descriptor the kernel stats as a socket. */
-static void pair_case(const char *name, int req, int value, int want_value, int want_nowait) {
-    int arg = value;
+static void pair_case(const char *name, int req, int want_value) {
+    int arg = -1;
     reset();
     int rc = tested_ioctl(FD_PAIR, req, &arg);
     int err = errno;
-    int ok = rc == 0 && err == EDOM && arg == want_value && g_fstat_calls == 1 && !g_other_calls &&
-             g_nowait_calls == (want_nowait >= 0) &&
-             (want_nowait < 0 || (g_nowait_fd == FD_PAIR && g_nowait_on == want_nowait));
+    int ok = rc == 0 && err == EDOM && arg == want_value && g_fstat_calls == 1 && !g_other_calls;
+    verdict(name, ok, rc, err);
+}
+
+/* What the socket calls ask first: a file that is no socket is refused by name. */
+static void not_a_socket_case(const char *name, int fd) {
+    struct pouch_pair p;
+    reset();
+    int rc = __pouch_pair_of(fd, &p);
+    int err = errno;
+    verdict(name, rc == -1 && err == ENOTSOCK && !g_other_calls, rc, err);
+}
+
+/* A descriptor request: its answer, and the two flags it leaves behind. The
+ * file is never asked, so one whose fstat fails takes it too. */
+static void flag_case(const char *name, int fd, int req, int *arg, int want_errno, int want_fl,
+                      int want_cloexec) {
+    reset();
+    int rc = tested_ioctl(fd, req, arg);
+    int err = errno;
+    struct kfd *k = live(fd);
+    int ok = rc == (want_errno == EDOM ? 0 : -1) && err == want_errno && !g_fstat_calls && !g_other_calls;
+    if (ok && k) ok = k->fl == want_fl && k->cloexec == want_cloexec;
+    if (ok && fd == TAG_INET) ok = g_inet_slot.nonblock == want_fl && !g_fcntl_calls;
     verdict(name, ok, rc, err);
 }
 
@@ -177,7 +250,7 @@ static void isatty_case(const char *name, int fd, int want_rc, int want_errno) {
 
 static void kfd(int fd, long reply, unsigned mode, unsigned long qid) {
     assert(g_nkfds < (int)(sizeof g_kfds / sizeof g_kfds[0]));
-    g_kfds[g_nkfds++] = (struct kfd){ fd, reply, mode, qid };
+    g_kfds[g_nkfds++] = (struct kfd){ fd, reply, mode, qid, 0, 0 };
 }
 
 int main(void) {
@@ -219,21 +292,16 @@ int main(void) {
     ioctl_case("tcgets-dev-eio", FD_EIO, TCGETS, -1, ENOTTY, 2);
     ioctl_case("unknown-dead", FD_DEAD, 0x7fff, -1, EBADF, 1);
     ioctl_case("unknown-file", FD_FILE, 0x7fff, -1, ENOTTY, 1);
-    ioctl_case("fionbio-dead", FD_DEAD, FIONBIO, -1, EBADF, 2);
-    ioctl_case("fionbio-file", FD_FILE, FIONBIO, -1, ENOTTY, 2);
-    ioctl_case("fionbio-negative", -1, FIONBIO, -1, EBADF, 0);
     ioctl_case("fionread-dead", FD_DEAD, FIONREAD, -1, EBADF, 2);
     ioctl_case("fionread-file", FD_FILE, FIONREAD, -1, ENOTTY, 2);
     ioctl_case("fionread-socket-dead", TAG_DEAD, FIONREAD, -1, EBADF, 0);
+    ioctl_case("fionbio-dead", FD_DEAD, FIONBIO, -1, EBADF, 0);
     ioctl_case("fionbio-socket-dead", TAG_DEAD, FIONBIO, -1, EBADF, 0);
     ioctl_case("fionbio-socket-unix", TAG_UNIX, FIONBIO, -1, ENOTTY, 0);
     ioctl_case("fionread-socket-unix", TAG_UNIX, FIONREAD, -1, ENOTTY, 0);
-    pair_case("fionbio-pair-on", FIONBIO, 7, 7, 1);
-    pair_case("fionbio-pair-off", FIONBIO, 0, 0, 0);
-    pair_case("fionread-pair", FIONREAD, -1, 42, -1);
-    ioctl_null_case("fionbio-null-pair", FD_PAIR, FIONBIO, EFAULT, 1);
+    pair_case("fionread-pair", FIONREAD, 42);
+    not_a_socket_case("pair-of-a-file", FD_FILE);
     ioctl_null_case("fionread-null-pair", FD_PAIR, FIONREAD, EFAULT, 1);
-    ioctl_null_case("fionbio-null-dead", FD_DEAD, FIONBIO, EBADF, 2);
     ioctl_null_case("fionread-null-file", FD_FILE, FIONREAD, ENOTTY, 2);
     ioctl_case("fionread-accepted", FD_ACCEPTED, FIONREAD, -1, ENOTTY, 2);
     ioctl_case("tcgets-pair", FD_PAIR, TCGETS, -1, ENOTTY, 2);
@@ -263,6 +331,43 @@ int main(void) {
     ioctl_null_case("gpgrp-null-pts", FD_SLAVE, TIOCGPGRP, EFAULT, 1);
     ioctl_null_case("spgrp-null-dead", FD_DEAD, TIOCSPGRP, EBADF, 2);
     ioctl_null_case("spgrp-null-pts", FD_SLAVE, TIOCSPGRP, EFAULT, 1);
+
+    tty_case("sctty", TIOCSCTTY, 0, -EINVAL, -EINVAL, EDOM);
+    tty_case("sctty-no-leader", TIOCSCTTY, -EACCES, -EINVAL, -EINVAL, EPERM);
+    tty_case("sctty-gone", TIOCSCTTY, -ENOENT, -EINVAL, -EINVAL, ENOENT);
+    tty_case("gpgrp", TIOCGPGRP, -EINVAL, 77, -EINVAL, EDOM);
+    tty_case("gpgrp-anothers-terminal", TIOCGPGRP, -EINVAL, -EACCES, -EINVAL, ENOTTY);
+    tty_case("gpgrp-gone", TIOCGPGRP, -EINVAL, -ENOENT, -EINVAL, ENOENT);
+    tty_case("spgrp", TIOCSPGRP, -EINVAL, 77, 0, EDOM);
+    tty_case("spgrp-group-with-nobody-in-it", TIOCSPGRP, -EINVAL, 77, -EACCES, EPERM);
+    tty_case("spgrp-anothers-terminal", TIOCSPGRP, -EINVAL, -EACCES, -EACCES, ENOTTY);
+    tty_case("spgrp-bad-group", TIOCSPGRP, -EINVAL, 77, -EINVAL, EINVAL);
+
+    const int rw = O_RDWR | O_APPEND;
+    int on = 1, two = 2, off = 0;
+    live(FD_FILE)->fl = rw;
+    flag_case("fioclex-file", FD_FILE, FIOCLEX, 0, EDOM, rw, FD_CLOEXEC);
+    flag_case("fionbio-file-on", FD_FILE, FIONBIO, &on, EDOM, rw | O_NONBLOCK, FD_CLOEXEC);
+    flag_case("fionclex-file", FD_FILE, FIONCLEX, 0, EDOM, rw | O_NONBLOCK, 0);
+    flag_case("fionbio-file-off", FD_FILE, FIONBIO, &off, EDOM, rw, 0);
+    flag_case("fionbio-file-nonzero", FD_FILE, FIONBIO, &two, EDOM, rw | O_NONBLOCK, 0);
+    flag_case("fionbio-file-null", FD_FILE, FIONBIO, 0, EFAULT, rw | O_NONBLOCK, 0);
+    flag_case("fionbio-dead-null", FD_DEAD, FIONBIO, 0, EBADF, 0, 0);
+    flag_case("fionbio-pair-on", FD_PAIR, FIONBIO, &two, EDOM, O_NONBLOCK, 0);
+    flag_case("fionbio-pair-null", FD_PAIR, FIONBIO, 0, EFAULT, O_NONBLOCK, 0);
+    flag_case("fionbio-pair-off", FD_PAIR, FIONBIO, &off, EDOM, 0, 0);
+    flag_case("fioclex-dev-eio", FD_EIO, FIOCLEX, 0, EDOM, 0, FD_CLOEXEC);
+    flag_case("fioclex-pts", FD_SLAVE, FIOCLEX, 0, EDOM, 0, FD_CLOEXEC);
+    flag_case("fioclex-dead", FD_DEAD, FIOCLEX, 0, EBADF, 0, 0);
+    flag_case("fionclex-dead", FD_DEAD, FIONCLEX, 0, EBADF, 0, 0);
+    flag_case("fioclex-negative", -1, FIOCLEX, 0, EBADF, 0, 0);
+    flag_case("fionbio-negative", -1, FIONBIO, &on, EBADF, 0, 0);
+    flag_case("fioclex-socket-unix", TAG_UNIX, FIOCLEX, 0, EDOM, 0, 0);
+    flag_case("fioclex-socket-inet", TAG_INET, FIOCLEX, 0, EDOM, 0, 0);
+    flag_case("fionclex-socket-unix", TAG_UNIX, FIONCLEX, 0, ENOSYS, 0, 0);
+    flag_case("fioclex-socket-dead", TAG_DEAD, FIOCLEX, 0, EBADF, 0, 0);
+    flag_case("fionbio-socket-inet-on", TAG_INET, FIONBIO, &on, EDOM, 1, 0);
+    flag_case("fionbio-socket-inet-off", TAG_INET, FIONBIO, &off, EDOM, 0, 0);
 
     printf("tests=%d failures=%d\n", tests, failures);
     return !!failures;

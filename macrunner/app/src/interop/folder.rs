@@ -1,11 +1,21 @@
 // A shared folder's tree, reached only beneath its root (4.4): every step of every path is its own
 // openat with O_NOFOLLOW_ANY, so no host symbolic link is followed and no `..` is ever sent; a link
 // is served as a link. The app does the I/O as the Mac user.
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use super::errno;
+use crate::flush;
+
+/// A host file: its device and inode.
+pub type FileId = (u64, u64);
+
+/// A volume's UUID, as its file system has it.
+pub type Volume = [u8; 16];
 
 /// A path below a share's root: one name per element, none empty, none `.` or `..`, none holding
 /// `/` or NUL. Only `name_ok` admits an element.
@@ -39,24 +49,144 @@ fn owned(fd: RawFd) -> Result<OwnedFd, u32> {
 const NOFOLLOW: libc::c_int = libc::O_NOFOLLOW_ANY;
 const DIR_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | NOFOLLOW | libc::O_CLOEXEC;
 
-/// The root of a share, opened once. The share's own path may pass through links: the person chose
-/// it. Below it, none is followed.
+/// The folder a person means by `path`: the one path to it that has no link in it, and its volume. A
+/// link is followed here, when they choose, and never again: a guest that may write to a folder above
+/// this one can put a link in its place.
+pub fn chosen(path: &Path) -> io::Result<(PathBuf, Option<Volume>)> {
+    let path = path.canonicalize()?;
+    let dir = std::fs::File::open(&path)?;
+    Ok((path, volume(dir.as_raw_fd())))
+}
+
+fn volume(fd: RawFd) -> Option<Volume> {
+    #[repr(C)]
+    struct Reply {
+        length: u32,
+        id: Volume,
+    }
+    let mut reply = Reply {
+        length: 0,
+        id: [0; 16],
+    };
+    // SAFETY: an all-zero attrlist asks for nothing.
+    let mut want: libc::attrlist = unsafe { std::mem::zeroed() };
+    want.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    want.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID;
+    let size = std::mem::size_of::<Reply>();
+    // SAFETY: a list of the right type, and a buffer of `size` bytes.
+    let rc = unsafe {
+        libc::fgetattrlist(
+            fd,
+            (&raw mut want).cast(),
+            (&raw mut reply).cast(),
+            size,
+            0,
+        )
+    };
+    (rc == 0 && reply.length as usize == size && reply.id != [0; 16]).then_some(reply.id)
+}
+
+pub fn id(st: &libc::stat) -> FileId {
+    (st.st_dev as u32 as u64, st.st_ino)
+}
+
+/// What is at `path`, a link itself and not what it leads to.
+pub fn id_at(path: &Path) -> io::Result<FileId> {
+    let m = path.symlink_metadata()?;
+    Ok((m.dev() as u32 as u64, m.ino()))
+}
+
+/// The app's own directory, which no share reaches: the guest's disks are in it, and the list of what is
+/// shared.
+#[derive(Debug)]
+pub struct Own {
+    dir: FileId,
+    /// Each directory above it, and each link the path to it goes through. Whoever moves one of them, or
+    /// takes it away, can put a directory of their own where the app looks for this one.
+    way: Vec<FileId>,
+}
+
+impl Own {
+    /// `path` is as the app was given it, links and all.
+    pub fn at(path: &Path) -> io::Result<Own> {
+        let names = |path: &Path| -> Vec<OsString> {
+            let of = |c: Component| match c {
+                Component::Normal(name) => Some(name.to_os_string()),
+                Component::ParentDir => Some("..".into()),
+                _ => None,
+            };
+            path.components().rev().filter_map(of).collect()
+        };
+        let mut left = names(&std::path::absolute(path)?);
+        let mut at = PathBuf::from("/");
+        let mut way = Vec::new();
+        let mut links = 0;
+        while let Some(name) = left.pop() {
+            if name == ".." {
+                at.pop();
+                continue;
+            }
+            let next = at.join(name);
+            let m = next.symlink_metadata()?;
+            way.push(id_at(&next)?);
+            if !m.is_symlink() {
+                at = next;
+                continue;
+            }
+            links += 1;
+            if links > 32 {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let to = next.read_link()?;
+            if to.is_absolute() {
+                at = PathBuf::from("/");
+            }
+            left.extend(names(&to));
+        }
+        Ok(Own {
+            dir: id_at(&at)?,
+            way,
+        })
+    }
+
+    /// Is `path`, which has no link in it, this directory or in it?
+    pub fn holds(&self, path: &Path) -> bool {
+        path.ancestors()
+            .any(|p| id_at(p).is_ok_and(|id| id == self.dir))
+    }
+}
+
+/// The root of a share.
 pub struct Root {
     fd: OwnedFd,
     pub read_only: bool,
+    /// A directory that no path of the share enters.
+    barred: Option<Arc<Own>>,
 }
 
 impl Root {
-    pub fn open(path: &Path, read_only: bool) -> Result<Root, u32> {
+    /// The folder at `path`, which had no link in it when the person chose it: one that is there now
+    /// is not followed.
+    pub fn open(path: &Path, read_only: bool, barred: Option<Arc<Own>>) -> Result<Root, u32> {
         let c = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| ninep::E_INVAL)?;
         // SAFETY: a NUL-terminated path.
-        let fd = owned(unsafe {
-            libc::open(
-                c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        })?;
-        Ok(Root { fd, read_only })
+        let fd = owned(unsafe { libc::open(c.as_ptr(), DIR_FLAGS) })?;
+        if barred.as_ref().is_some_and(|own| own.holds(path)) {
+            return Err(ninep::E_ACCES);
+        }
+        Ok(Root {
+            fd,
+            read_only,
+            barred,
+        })
+    }
+
+    pub fn volume(&self) -> Option<Volume> {
+        volume(self.fd.as_raw_fd())
+    }
+
+    fn bars(&self, st: &libc::stat) -> bool {
+        self.barred.as_ref().is_some_and(|own| own.dir == id(st))
     }
 
     /// The directory `rel` names, opened, one element at a time.
@@ -67,8 +197,31 @@ impl Root {
             let c = cname(name)?;
             // SAFETY: a live descriptor and a NUL-terminated name.
             at = owned(unsafe { libc::openat(at.as_raw_fd(), c.as_ptr(), DIR_FLAGS) })?;
+            if self.barred.is_some() && self.bars(&fstat(at.as_raw_fd())?) {
+                return Err(ninep::E_ACCES);
+            }
         }
         Ok(at)
+    }
+
+    /// Whether the mode, size and times of `name` in `dir` may be changed: not the barred directory's. A
+    /// name that is not there is the change's own to refuse.
+    pub fn may_change(&self, dir: RawFd, name: &[u8]) -> Result<(), u32> {
+        match self.barred.as_ref().and_then(|_| fstatat(dir, name).ok()) {
+            Some(st) if self.bars(&st) => Err(ninep::E_ACCES),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether it may be moved, removed or replaced: neither the barred directory nor what leads to it.
+    pub fn may_move(&self, dir: RawFd, name: &[u8]) -> Result<(), u32> {
+        let Some(own) = &self.barred else {
+            return Ok(());
+        };
+        match fstatat(dir, name).map(|st| id(&st)) {
+            Ok(id) if own.dir == id || own.way.contains(&id) => Err(ninep::E_ACCES),
+            _ => Ok(()),
+        }
     }
 
     /// `rel`'s parent directory, opened, and its last name. None for the root itself.
@@ -361,37 +514,9 @@ pub fn ftruncate(fd: RawFd, size: u64) -> Result<(), u32> {
     Ok(())
 }
 
-/// Commit `fd` to the disk itself. macOS's fsync(2) stops at the drive, whose cache can still
-/// lose the data; F_FULLFSYNC asks the drive to flush it. A file system with no such request (an
-/// SMB mount) answers ENOTSUP and gets fsync(2), as Go's File.Sync does.
+/// Commit `fd` to the disk itself.
 pub fn fsync(fd: RawFd) -> Result<(), u32> {
-    durable(
-        // SAFETY: a live descriptor; F_FULLFSYNC takes no argument.
-        || unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) },
-        // SAFETY: a live descriptor.
-        || unsafe { libc::fsync(fd) },
-    )
-}
-
-fn durable(full: impl Fn() -> libc::c_int, plain: impl Fn() -> libc::c_int) -> Result<(), u32> {
-    match retried(full) {
-        Ok(()) => Ok(()),
-        Err(libc::ENOTSUP) => retried(plain).map_err(errno::linux),
-        Err(e) => Err(errno::linux(e)),
-    }
-}
-
-/// A call's macOS errno, EINTR retried.
-fn retried(call: impl Fn() -> libc::c_int) -> Result<(), i32> {
-    loop {
-        if call() >= 0 {
-            return Ok(());
-        }
-        match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::EINTR) => continue,
-            e => return Err(e.unwrap_or(libc::EIO)),
-        }
-    }
+    flush::descriptor(fd).map_err(|e| errno::linux(e.raw_os_error().unwrap_or(libc::EIO)))
 }
 
 /// Where a metadata change lands: an open descriptor, or a name in a directory.
@@ -416,7 +541,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("thylacine-folder-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        d
+        d.canonicalize().unwrap()
     }
 
     fn rel(p: &str) -> Rel {
@@ -424,50 +549,6 @@ mod tests {
             .filter(|s| !s.is_empty())
             .map(|s| s.as_bytes().to_vec())
             .collect()
-    }
-
-    /// A stand-in for a libc call: answers each `rcs` in turn, setting errno from `errs`.
-    fn scripted(rcs: &'static [(libc::c_int, i32)], calls: &std::cell::Cell<usize>) -> libc::c_int {
-        let (rc, err) = rcs[calls.get().min(rcs.len() - 1)];
-        calls.set(calls.get() + 1);
-        // SAFETY: the calling thread's errno slot.
-        unsafe { *libc::__error() = err };
-        rc
-    }
-
-    #[test]
-    fn a_sync_asks_the_drive_and_falls_back_only_where_it_cannot() {
-        let (full, plain) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
-        let run = |f: &'static [(libc::c_int, i32)], p: &'static [(libc::c_int, i32)]| {
-            full.set(0);
-            plain.set(0);
-            durable(|| scripted(f, &full), || scripted(p, &plain))
-        };
-        assert_eq!(run(&[(0, 0)], &[(0, 0)]), Ok(()));
-        assert_eq!(
-            (full.get(), plain.get()),
-            (1, 0),
-            "a full sync needs no plain one"
-        );
-        assert_eq!(run(&[(-1, libc::ENOTSUP)], &[(0, 0)]), Ok(()));
-        assert_eq!(
-            (full.get(), plain.get()),
-            (1, 1),
-            "ENOTSUP falls back to fsync"
-        );
-        assert_eq!(
-            run(&[(-1, libc::ENOTSUP)], &[(-1, libc::EIO)]),
-            Err(5),
-            "whose error counts"
-        );
-        assert_eq!(run(&[(-1, libc::EIO)], &[(0, 0)]), Err(5));
-        assert_eq!(
-            plain.get(),
-            0,
-            "any other error is the answer, with no fallback"
-        );
-        assert_eq!(run(&[(-1, libc::EINTR), (0, 0)], &[(0, 0)]), Ok(()));
-        assert_eq!((full.get(), plain.get()), (2, 0), "EINTR asks again");
     }
 
     #[test]
@@ -500,7 +581,7 @@ mod tests {
         fs::write(outside.join("secret"), b"s").unwrap();
         symlink(&outside, d.join("in/out")).unwrap();
         symlink("deep", d.join("in/near")).unwrap();
-        let r = Root::open(&d, false).unwrap();
+        let r = Root::open(&d, false, None).unwrap();
         assert!(is_dir(&r.lstat(&rel("in/deep")).unwrap()));
         assert!(is_link(&r.lstat(&rel("in/out")).unwrap()));
         assert!(
@@ -522,13 +603,94 @@ mod tests {
     }
 
     #[test]
-    fn a_root_that_is_a_link_is_followed_once_because_the_person_chose_it() {
+    fn a_link_is_followed_when_the_person_chooses_and_not_after() {
         let d = scratch("rootlink");
-        fs::create_dir_all(d.join("real")).unwrap();
-        fs::write(d.join("real/f"), b"x").unwrap();
-        symlink(d.join("real"), d.join("chosen")).unwrap();
-        let r = Root::open(&d.join("chosen"), false).unwrap();
+        fs::create_dir_all(d.join("real/in")).unwrap();
+        fs::write(d.join("real/in/f"), b"x").unwrap();
+        symlink(d.join("real"), d.join("way")).unwrap();
+        let (path, volume) = chosen(&d.join("way/in")).unwrap();
+        assert_eq!(path, d.join("real/in"));
+        let r = Root::open(&path, false, None).unwrap();
         assert!(is_reg(&r.lstat(&rel("f")).unwrap()));
+        assert!(volume.is_some(), "APFS has a UUID for each volume");
+        assert_eq!(r.volume(), volume);
+        // The path by the link is not the one that was chosen, and a link in it since, at its end or on
+        // its way, is not followed.
+        let no = |p: &Path| Root::open(p, false, None).err();
+        assert_eq!(no(&d.join("way/in")), Some(ninep::E_LOOP));
+        fs::rename(d.join("real/in"), d.join("real/was")).unwrap();
+        symlink("/", d.join("real/in")).unwrap();
+        assert_eq!(no(&path), Some(ninep::E_LOOP));
+        assert!(chosen(&d.join("nothing")).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_barred_directory_is_seen_and_not_entered_or_changed() {
+        let d = scratch("barred");
+        fs::create_dir_all(d.join("lib/own/system")).unwrap();
+        fs::create_dir_all(d.join("lib/other")).unwrap();
+        let own = Some(Arc::new(Own::at(&d.join("lib/own")).unwrap()));
+        let r = Root::open(&d, false, own.clone()).unwrap();
+        assert!(is_dir(&r.lstat(&rel("lib/own")).unwrap()));
+        for p in ["lib/own", "lib/own/system"] {
+            assert_eq!(r.dir(&rel(p)).err(), Some(ninep::E_ACCES), "{p}");
+        }
+        assert_eq!(r.lstat(&rel("lib/own/x")).err(), Some(ninep::E_ACCES));
+        assert!(r.dir(&rel("lib/other")).is_ok());
+        let lib = r.dir(&rel("lib")).unwrap();
+        let may = |n: &[u8]| r.may_change(lib.as_raw_fd(), n);
+        assert_eq!(may(b"own"), Err(ninep::E_ACCES));
+        assert_eq!((may(b"other"), may(b"nothing")), (Ok(()), Ok(())));
+        // Under another name it is still the same directory.
+        fs::rename(d.join("lib/own"), d.join("lib/else")).unwrap();
+        assert_eq!(r.dir(&rel("lib/else")).err(), Some(ninep::E_ACCES));
+        for p in ["lib/else", "lib/else/system"] {
+            let open = Root::open(&d.join(p), true, own.clone());
+            assert_eq!(open.err(), Some(ninep::E_ACCES), "{p} as a share");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn what_leads_to_the_barred_directory_stays_where_it_is() {
+        // The app was given home/lib/own, where own is a link to ../../disk/way/system, and way one to real.
+        let d = scratch("way");
+        for p in ["home/lib/other", "disk/real/system/in", "disk/real/more"] {
+            fs::create_dir_all(d.join(p)).unwrap();
+        }
+        symlink("real", d.join("disk/way")).unwrap();
+        symlink("../../disk/way/system", d.join("home/lib/own")).unwrap();
+        let own = Own::at(&d.join("home/lib/own")).unwrap();
+        assert!(own.holds(&d.join("disk/real/system/in")) && !own.holds(&d.join("disk/real")));
+        let r = Root::open(&d, false, Some(Arc::new(own))).unwrap();
+        let may = |p: &str| {
+            let rel = rel(p);
+            let (dir, name) = r.parent(&rel).unwrap().unwrap();
+            r.may_move(dir.as_raw_fd(), name)
+        };
+        for p in [
+            "home",
+            "home/lib",
+            "home/lib/own",
+            "disk",
+            "disk/way",
+            "disk/real",
+            "disk/real/system",
+        ] {
+            assert_eq!(may(p), Err(ninep::E_ACCES), "{p}");
+        }
+        for p in ["home/lib/other", "disk/real/more", "disk/nothing"] {
+            assert_eq!(may(p), Ok(()), "{p}");
+        }
+        // Their modes and times are the person's to change from the guest: that moves nothing.
+        assert_eq!(
+            r.may_change(r.dir(&[]).unwrap().as_raw_fd(), b"home"),
+            Ok(())
+        );
+        // A link that leads round in a ring leads nowhere.
+        symlink("ring", d.join("ring")).unwrap();
+        assert!(Own::at(&d.join("ring")).is_err() && Own::at(&d.join("nothing")).is_err());
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -538,7 +700,7 @@ mod tests {
         fs::create_dir(d.join("sub")).unwrap();
         fs::write(d.join("file"), b"x").unwrap();
         symlink("file", d.join("ln")).unwrap();
-        let r = Root::open(&d, false).unwrap();
+        let r = Root::open(&d, false, None).unwrap();
         let fd = r.dir(&[]).unwrap();
         let mut e: Vec<(Vec<u8>, u8)> = entries(fd.as_raw_fd())
             .unwrap()
@@ -576,7 +738,7 @@ mod tests {
     #[test]
     fn create_is_exclusive_and_append_writes_at_the_end() {
         let d = scratch("create");
-        let r = Root::open(&d, false).unwrap();
+        let r = Root::open(&d, false, None).unwrap();
         let dir = r.dir(&[]).unwrap();
         let f = create(
             dir.as_raw_fd(),

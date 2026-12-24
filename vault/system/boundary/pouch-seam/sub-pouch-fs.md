@@ -33,7 +33,7 @@ locks: []
 abis: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## fcntl locks and flock (2026-11-02, B-3h4, 0065)
 
@@ -194,6 +194,11 @@ descriptor, from `fstat` of fd 1000 once `fcntl` shows it free, and from
 `isatty` and `tcgetattr` once it is closed. The census line gains both after
 `umask`. `tools/test-pouch-fstat-ebadf.py` runs the real `fstat.c`, `ioctl.c`
 and `isatty.c` over a mocked `SYS_fstat`.
+
+`ioctl-flags` (0078, 2026-12-22) sets and clears close-on-exec and
+`O_NONBLOCK` by `ioctl` and reads them back by `fcntl`, on one end of a pipe
+and on a file opened for append, then asks a socket and closed descriptors.
+The flag is kept there and changes no read of a 9P file ([[sub-pouch-tty]]).
 
 ## umask (2026-10-19, B-3e M8)
 

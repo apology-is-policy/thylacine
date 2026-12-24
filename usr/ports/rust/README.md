@@ -170,7 +170,7 @@ The cargo-built Rust `std` hello RUNS on Thylacine. `tools/test-interactive.sh
 rust-std-hello` -> **`PASS: rust-std-hello`** (HVF, ~32 s): login on `ut`, then
 `/bin/r1hello` prints `R1-HELLO: PASS` after exercising stdout, a HashMap
 (alloc+hash), threads (spawn/join over the pthread/torpor path), and a caught
-panic (the unwinder + libunwind). File-read + TCP are informational.
+panic (the unwinder + libunwind). File-read + TCP were informational then.
 
 - **The binary**: a static `ET_EXEC` aarch64, 499792 B, no PT_DYNAMIC, W^X-clean
   (the pouch-hello shape the kernel loader accepts). At R-1 the fork toolchain
@@ -187,7 +187,33 @@ panic (the unwinder + libunwind). File-read + TCP are informational.
   via `LineWriterShim` would otherwise take the vectored path. The full 13-file
   patch re-validation (apply-to-pristine -> bit-exact rebuild) is DONE (below).
 
-**Two traps on the way (both cost boots, both worth knowing):**
+## Command (2026-12-22)
+
+`std::process::Command` starts programs with `posix_spawn` alone; there is no
+`fork` and no `exec`. What works: arguments, environment, `current_dir` (pouch
+patch 0076), `process_group` (patch 0077), pipes and files for the three
+standard streams, `kill`, `wait`, `try_wait`, and a `PATH` given to the child,
+which is the one searched. A child in a group of its own is out of reach of the
+terminal's ^C, and `killpg` on that group is refused, so end it by its pid.
+
+What cannot be done is refused with `ErrorKind::Unsupported`, never left out:
+`pre_exec`, `uid`, `gid`, `groups`, `chroot`, `setsid` and `exec`.
+`/bin/r1hello` checks all of it with itself as the child.
+
+## TCP and pipes (2026-12-22)
+
+`std` flags a pipe or a socket close-on-exec by `ioctl(FIOCLEX)`, and Pouch's `ioctl`
+answered `ENOTTY` until patch 0078, so no `TcpStream` ever connected and
+`Command::output()` could not make its pipes. R-1's TCP leg said `skip` for any error,
+which hid it. The file and TCP legs gate the verdict now.
+
+What `r1hello` runs is what is known to work: stdout, `HashMap`, threads, a caught panic,
+`Command`, `fs::read`, `fs::metadata`, `TcpListener` and `TcpStream`. The rest of `std` compiles
+and has not been run here. Two calls fail by design until a socket is a kernel descriptor:
+`TcpStream::try_clone` (`ENOSYS`) and the read and write timeouts (`ENOPROTOOPT`).
+
+## Two traps on the way to R-1 (both cost boots, both worth knowing)
+
 - **The witness path.** ramfs binaries are reached from the ut SESSION as
   `/bin/<name>`, NOT `/<name>` (the session root is the pool; `/bin` binds the
   ramfs root -- see `/bin/jit-prover` in ls-ci). The witness used `/r1hello`
@@ -216,8 +242,8 @@ HOW IT IS BUILT + WITNESSED:
 2. `r1hello` added to the `pouch_bins` list in `build_ramfs` (-> `/r1hello`); the
    copy loop's `-f` guard stages nothing when build_rust_progs self-skipped.
 3. `tools/interactive/rust-std-hello.exp` -- logs in, runs `/r1hello`, asserts
-   `R1-HELLO: PASS` + each per-leg OK token (a fast-fail arm on a `FAIL` line;
-   file/TCP are informational, not asserted). ut connects the child's stdout to
+   `R1-HELLO: PASS` + each per-leg OK token (a fast-fail arm on a `FAIL` line).
+   ut connects the child's stdout to
    the console, so tokens are visible -- joey's `pouch_smoke_one` drains to a
    buffer and does NOT echo, so it is the wrong witness for per-leg visibility.
 

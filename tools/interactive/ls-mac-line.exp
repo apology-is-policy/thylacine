@@ -11,7 +11,7 @@
 #      `cat /mnt/mac/snarf` reads the fake's text and `stat` shows michael as its owner.
 #   3. A program uses the tree: `mac-line-probe once` as michael reads snarf (the fake's text),
 #      sees O_RDWR refused and folders/ an empty directory, and writes snarf (the fake logs the
-#      bytes at the write's clunk). Ownership is checked against a THIRD source: the probe's stat
+#      bytes at the write's clunk). A redirection in the shell writes it too. Ownership is checked against a THIRD source: the probe's stat
 #      and the fake's logged n_uname are both what `id` says michael is -- two sources alone would
 #      agree on a wrong principal too.
 #   4. A connection ends while the line is full: the app is stopped (SIGSTOP), `mac-line-probe
@@ -192,6 +192,11 @@ lc_pass "ls-mac-line: the attach carried michael's principal ($me) and every fil
 fake_wait $mark {chan [0-9]+ snarf set 14 bytes 'from-the-guest'} 10 "the guest's write reached the Mac, set at its clunk"
 fake_wait $mark {close chan [0-9]+} 10 "the probe's connection closed its channel"
 lc_pass "ls-mac-line: snarf read the Mac's text and a write set it; O_RDWR refused; folders/ empty"
+# As the Operator's Manual has it: the shell's own redirection, which asks for a file to be made or emptied.
+set mark [fake_count]
+lc_send "echo 'from the shell' > /mnt/mac/snarf"
+fake_wait $mark {chan [0-9]+ snarf set 15 bytes 'from the shell} 10 "the shell's redirection reached the Mac's clipboard"
+lc_pass "ls-mac-line: a redirection in the shell sets the Mac's clipboard"
 
 # ---- 4. a connection ends while the line is full.
 set mark [fake_count]

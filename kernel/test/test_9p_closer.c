@@ -2132,6 +2132,7 @@ static struct p9_transport_ops stall_init(struct stall_tp *st, struct srv_rec *r
     ops.recv_ready        = stall_recv_ready;
     ops.recv_now          = stall_recv_now;
     ops.hangup            = NULL;   // the inner's would take the wrapper's ctx
+    ops.gone              = NULL;
     ops.ctx               = st;
     return ops;
 }

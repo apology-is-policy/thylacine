@@ -6,7 +6,7 @@
 #include <thylacine/vivarium.h>
 
 #include <thylacine/exec.h>             // B-1a': the burrow window bounds the fixed arms
-#include <thylacine/handle.h>           // V-5c-2: PROC_HANDLE_MAX = the fd clamp
+#include <thylacine/handle.h>
 #include <thylacine/notes.h>            // V-6b: the canonical note-name literals
 #include <thylacine/page.h>             // D-3: PAGE_SIZE bounds the FILE arm's offset
 #include <thylacine/poll.h>             // V-5c: POLL_MAX_NFDS bounds the domain
@@ -3174,7 +3174,7 @@ static void viv_fdset_set_bit(u8 *set, u32 fd) {
     set[fd >> 3] |= (u8)(1u << (fd & 7u));
 }
 
-bool vivarium_pselect6_decide(u64 nfds_raw, u32 *out_nfds, s32 *out_err) {
+bool vivarium_pselect6_decide(u64 nfds_raw, u32 max_fds, u32 *out_nfds, s32 *out_err) {
     if (!out_nfds || !out_err) return false;
     *out_err  = 0;
     *out_nfds = 0;
@@ -3183,7 +3183,7 @@ bool vivarium_pselect6_decide(u64 nfds_raw, u32 *out_nfds, s32 *out_err) {
     // only the low word is significant. A caller may leave x0 sign-extended
     // (0xFFFFFFFFFFFFFFFF) or merely zero-extended (0x00000000FFFFFFFF) and both
     // mean -1; testing the raw 64-bit value would refuse one and silently CLAMP
-    // the other to PROC_HANDLE_MAX -- working on some toolchains and not others,
+    // the other to the table -- working on some toolchains and not others,
     // exactly what vivarium_openat_decide's `(s32)(u32)dirfd` exists to avoid.
     s64 nfds = (s64)(s32)(u32)nfds_raw;
     if (nfds < 0) {
@@ -3191,22 +3191,17 @@ bool vivarium_pselect6_decide(u64 nfds_raw, u32 *out_nfds, s32 *out_err) {
         return false;
     }
 
-    // Clamp to the fd table, which is Linux's `if (n > max_fds) n = max_fds`.
-    // PROC_HANDLE_MAX is NAMED rather than copied on purpose -- pouch's select
-    // hardcoded this bound, the kernel later split PROC_HANDLE_MAX from
-    // POLL_MAX_NFDS, and the copy silently became a bug (task #99 F-a).
+    // Clamp to the fd table as it is now, which is Linux's
+    // `if (n > max_fds) n = max_fds`.
     u64 n = (u64)nfds;
-    if (n > PROC_HANDLE_MAX) n = PROC_HANDLE_MAX;
+    if (n > max_fds) n = max_fds;
     *out_nfds = (u32)n;
     return true;
 }
 
 u32 vivarium_fdset_bytes(u32 nfds) {
     // Linux FDS_BYTES: FDS_LONGS(nr) * sizeof(long), i.e. whole 8-byte units.
-    u32 longs = (nfds + 63u) / 64u;
-    u32 bytes = longs * 8u;
-    if (bytes > VIV_FD_SET_BYTES) bytes = VIV_FD_SET_BYTES;
-    return bytes;
+    return nfds / 64u * 8u + (nfds % 64u ? 8u : 0u);
 }
 
 bool vivarium_fdset_to_pollfds(const u8 *rd, const u8 *wr, const u8 *ex,
@@ -3250,7 +3245,7 @@ bool vivarium_fdset_to_pollfds(const u8 *rd, const u8 *wr, const u8 *ex,
 }
 
 bool vivarium_pollfds_to_fdset(const struct pollfd *pfds, u32 count,
-                               u8 *rd, u8 *wr, u8 *ex, u32 *out_bits,
+                               u32 set_bytes, u8 *rd, u8 *wr, u8 *ex, u32 *out_bits,
                                s32 *out_err) {
     if ((!pfds && count != 0) || !out_bits || !out_err) return false;
     *out_err  = 0;
@@ -3268,7 +3263,7 @@ bool vivarium_pollfds_to_fdset(const struct pollfd *pfds, u32 count,
 
     // select reports by OVERWRITING: a bit the caller asked about and did not
     // get back must come home clear.
-    for (u32 i = 0; i < VIV_FD_SET_BYTES; i++) {
+    for (u32 i = 0; i < set_bytes; i++) {
         if (rd) rd[i] = 0;
         if (wr) wr[i] = 0;
         if (ex) ex[i] = 0;   // every set bit already declined; stays zero.
@@ -3281,7 +3276,7 @@ bool vivarium_pollfds_to_fdset(const struct pollfd *pfds, u32 count,
         s32 fd = pfds[i].fd;
         // Defensive: the scan above only ever emits fds inside the clamp, so
         // this cannot fire -- but the write below is an unchecked bit index.
-        if (fd < 0 || fd >= (s32)VIV_FD_SETSIZE) continue;
+        if (fd < 0 || (u32)fd / 8u >= set_bytes) continue;
 
         // POLLIN_SET = POLLIN|POLLHUP|POLLERR, gated on having been REQUESTED
         // for reading, so an errored fd listed only in readfds comes back only
@@ -3305,6 +3300,12 @@ bool vivarium_pollfds_to_fdset(const struct pollfd *pfds, u32 count,
     // *out_bits counts BITS, so an fd ready both ways has just counted twice.
     // That is Linux's contract and pouch's F-d.
     return true;
+}
+
+void vivarium_select_drop_answered(struct pollfd *pfds, u32 count) {
+    for (u32 i = 0; i < count; i++) {
+        if (pfds[i].revents != 0) pfds[i].fd = -1;
+    }
 }
 
 // Bounded name compare, the notes.c `notes_name_eq` discipline: stop at
