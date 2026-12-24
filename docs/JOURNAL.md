@@ -22,6 +22,19 @@ needed the operator.
 
 
 ---
+## 2026-12-24, 17:05Z to 17:26Z (leda): B-4's kernel half on `main`
+
+Thirteenth run, on Opus 5.6, branch thylacine-leda, ed477fecb to the commit that adds this entry.
+
+**The landing.** The merge de864abf4 (B-4 over `main` cf01f8fa9) passed its last gate on the Mac: 50 of 50 boots in five rows of ten (one, four and eight processors, and the undefined-behaviour build on four and eight), and three pictures from the console (gallery, a JPEG, a picture in the shell). Before that, on the same sources: 2871 of 2871 at the full boot, 225 of 225 host tests, 41 Loom model configurations, and 50 of 50 boots on the Pi (Cortex-A72). What lands: four system calls (142 to 145), the hypha, the waterhole, offer and claim, a child born with a chosen root or with none, Pouch's `socketpair` with descriptors and `memfd_create`, and `view` and `gallery` decoding their pictures in a process that can reach nothing. Sixty-odd commits, eight audit rounds, twenty-three votes. No full CI gate was run (standing order); aux's and main's branches still have to be merged over this one.
+
+**Beside the gate: round 15,** the last of the follow-ups' (static, one reviewer, the author's own family), on the fixes of round 14: 0 P0, 0 P1, 1 P2, 3 P3, all fixed in a91d02348 on the private branch reply-in-place. The P2 is older than the branch. A thread that waits for a file slot first has the kernel give back the files it keeps for itself, and each time it woke it did so again. The end of one thread's pass is a thing another wakes for, so two threads on one session kept each other passing, without a pause, until the server answered. It used to take 3,840 open files to get there; with the tables in the users' pool it takes 64 and a full pool, which is how a rule nobody had reached became one worth reading. A thread that is owed a reply is done with one pass now. The other three: a ring could be refused a tag for ever while the replies that would have freed one lay unread; a test drove a function that the kernel proper does not have; and the proof in ARCH 21.11 did not name a `poll`'s question.
+
+**Designed, not built:** the last uncounted memory of a 9P session, the copy of a request that waits for room in the ring. The request will wait for the room before it is built, so there is nothing to copy. Text and a model are written outside the tree; the model has not run.
+
+**Open.** The follow-ups at a91d02348 compile and have not booted (2,910 tests expected); the Pi is next. After them, WebKit's half.
+
+---
 ## 2026-12-24, 16:45Z to 17:05Z (leda): the follow-ups boot green, a cure is turned down, and the last review finds what a fraction of a small table is
 
 Twelfth run, on Opus 5.6, branch thylacine-leda, b62ddd9e1 to the commit that adds this entry, which is the only change to the branch. The work is on the private branch reply-in-place, 71be236ad to its tip. Nothing is pushed or on `main`. B-4's last gate runs on the Mac: 30 of 50 boots, all green.
