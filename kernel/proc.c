@@ -797,6 +797,8 @@ void proc_free(struct Proc *p) {
     if (p->threads)               extinction("proc_free with non-NULL threads list");
     if (p->live_threads)          extinction("proc_free with live_threads != 0");
     if (p->children)              extinction("proc_free with live children (caller must reap or re-parent)");
+    if (__atomic_load_n(&p->call_pages, __ATOMIC_RELAXED))
+        extinction("proc_free of a Proc whose calls still hold memory");
     // P2-D: state must be ZOMBIE (came through exits) — no other path
     // legitimately reaches proc_free in the lifecycle. ALIVE means we
     // forgot exits; INVALID means we're freeing an uninitialized Proc.
@@ -1304,6 +1306,31 @@ bool proc_resource_exempt(const struct Proc *p) {
     // (CAP_SET_IDENTITY rejects it), and principal_id is immutable on a running
     // Proc -> a plain read is sound. NULL -> non-exempt (fail-closed).
     return p && p->principal_id == PRINCIPAL_SYSTEM;
+}
+
+void *proc_call_alloc(struct Proc *p, size_t n) {
+    u32 pages = kmalloc_user_pages(n);
+    if (!p || pages == 0) return NULL;
+    if (proc_resource_exempt(p)) return kmalloc_user(n, /*exempt=*/true);
+    // Counted before it is taken, so peers cannot each find room for the last block.
+    const u32 most = __atomic_load_n(&p->page_budget, __ATOMIC_RELAXED);
+    u32 cur = __atomic_load_n(&p->call_pages, __ATOMIC_RELAXED);
+    do {
+        if (cur > most || pages > most - cur) return NULL;
+    } while (!__atomic_compare_exchange_n(&p->call_pages, &cur, cur + pages, false,
+                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    void *block = kmalloc_user(n, /*exempt=*/false);
+    if (!block) __atomic_fetch_sub(&p->call_pages, pages, __ATOMIC_RELAXED);
+    return block;
+}
+
+void proc_call_free(struct Proc *p, void *block, size_t n) {
+    if (!block) return;
+    kfree(block);
+    if (proc_resource_exempt(p)) return;
+    u32 pages = kmalloc_user_pages(n);
+    if (__atomic_fetch_sub(&p->call_pages, pages, __ATOMIC_RELAXED) < pages)
+        extinction("proc_call_free: more pages given back than the calls held");
 }
 
 // LINEAGE L-2: these six are now POLICY ONLY. The counters live in the

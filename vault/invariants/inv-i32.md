@@ -7,7 +7,7 @@ guards: [sub-kernel-proc, sub-kernel-thread, sub-kernel-hwcap, sub-kernel-conten
 validated-by: [gate-smp, spec-capacity]
 strength: prose
 created: 2026-08-01
-updated: 2026-10-27
+updated: 2026-12-24
 ---
 ## Statement
 
@@ -76,8 +76,18 @@ two creation gates read under the table lock and increment at a later hold,
 carrying a window of at most one per concurrently-spawning CPU.
 
 `bounce_bytes` (the transient byte-I/O staging heap) is an I-32-shaped sixth
-axis with a softer failure mode — over budget *degrades* to the stack tier,
-producing a short op rather than a failed one.
+axis with a softer failure mode: past it the transfer is staged in the user pool.
+
+`call_pages` counts that, with the arrays of a long poll: the pool pages a Proc's calls
+hold while they sleep (`proc_call_alloc` / `proc_call_free`, the only way a call takes
+any), at most the Proc's `page_budget`. Until 2026-12-24 they were counted on nobody, so
+a Proc confined to 16 MiB could hold 128 KiB for each of its threads asleep in a read, half
+a GiB in all. It is a count of its own, not a charge on the space: a Proc whose memory is
+used up must still be able to read, write and close. The compare-and-swap decides, so
+the bound is exact. Refused, a file's transfer goes on in the frame's 4 KiB, a message's
+and a poll answer `-T_E_NOMEM`. `proc_free` ends the kernel if any is left, for a Proc
+without threads is in no call. With what it holds and what it maps, a budget of N
+bounds four counts at N each ([[sub-kernel-handle]], ARCH 28).
 
 **DMA buffers are on none of these axes.** A driver's DMA pages come from the
 same allocator as anon pages but are charged to no counter, so `page_count` is

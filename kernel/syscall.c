@@ -1823,33 +1823,32 @@ static void sys_bounce_uncharge(struct Proc *p, u64 n) {
 // Where the bytes of one transfer stand in the kernel while the call sleeps in a
 // Dev: in the call's own frame up to SYS_RW_STACK, above it in one block of the
 // heap. The block is paid for either way: out of the Proc's bounce budget, by its
-// real size, or once that is used up out of the user pool, as a thread's stack is.
+// real size, or once that is used up out of the user pool, as one of the Proc's
+// call pages (proc_call_alloc).
 struct sys_stage {
     void *heap;
-    u64   budget;    // bytes of the bounce budget it holds; 0: the pool's, or none
+    u64   size;      // of the block
+    bool  pooled;    // it is the pool's, not the bounce budget's
 };
 
 // Room for `len` bytes. NULL, with nothing held, when neither has any or the
 // buddy has no such block. `frame` is the caller's SYS_RW_STACK bytes, or NULL.
 static u8 *sys_stage_take(struct Proc *p, struct sys_stage *st, u8 *frame, u64 len) {
-    st->heap   = NULL;
-    st->budget = 0;
+    *st = (struct sys_stage){ .heap = NULL };
     if (frame && len <= SYS_RW_STACK) return frame;
-    u64 block = PAGE_SIZE;
-    while (block < len) block <<= 1;
-    if (sys_bounce_charge(p, block)) {
-        st->heap = kmalloc(block, 0);
-        if (st->heap) st->budget = block;
-        else          sys_bounce_uncharge(p, block);
-    } else {
-        st->heap = kmalloc_user(block, /*exempt=*/false);
-    }
+    st->size = PAGE_SIZE;
+    while (st->size < len) st->size <<= 1;
+    st->pooled = !sys_bounce_charge(p, st->size);
+    st->heap   = st->pooled ? proc_call_alloc(p, st->size) : kmalloc(st->size, 0);
+    if (!st->heap && !st->pooled) sys_bounce_uncharge(p, st->size);
     return st->heap;
 }
 
 static void sys_stage_drop(struct Proc *p, struct sys_stage *st) {
+    if (!st->heap) return;
+    if (st->pooled) { proc_call_free(p, st->heap, st->size); return; }
     kfree(st->heap);
-    if (st->budget != 0) sys_bounce_uncharge(p, st->budget);
+    sys_bounce_uncharge(p, st->size);
 }
 
 // The caller's side of a staged transfer: the buffer at `va`, or, with iovcnt set,
@@ -13391,21 +13390,26 @@ static s64 sys_cap_grant_imperium_handler(u64 cap_mask, u64 target_stripes,
 // =============================================================================
 
 // The kernel's copy of a caller's pollfd array: in the call's own frame up to
-// POLL_FEW_NFDS entries, above that in one or two pages of the user pool, for the
+// POLL_FEW_NFDS entries, above that in one or two of its Proc's call pages, for the
 // call may sleep for ever.
 struct pollfds {
     struct pollfd *fds;
-    void          *block;
+    size_t         bytes;    // of the block fds is then; 0 with none
     struct pollfd  few[POLL_FEW_NFDS];
 };
 
 // Room for nfds entries, 0 .. POLL_MAX_NFDS. False without memory.
 static bool pollfds_room(struct Proc *p, struct pollfds *a, u64 nfds) {
     a->fds   = a->few;
-    a->block = NULL;
+    a->bytes = 0;
     if (nfds <= POLL_FEW_NFDS) return true;
-    a->fds = a->block = kmalloc_user(nfds * sizeof(struct pollfd), proc_resource_exempt(p));
-    return a->block != NULL;
+    a->fds = proc_call_alloc(p, nfds * sizeof(struct pollfd));
+    if (a->fds) a->bytes = nfds * sizeof(struct pollfd);
+    return a->fds != NULL;
+}
+
+static void pollfds_drop(struct Proc *p, struct pollfds *a) {
+    if (a->bytes) proc_call_free(p, a->fds, a->bytes);
 }
 
 // Room, and the caller's entries in it, read once: they cannot change while the
@@ -13415,7 +13419,7 @@ static s64 pollfds_in(struct Proc *p, struct pollfds *a, u64 fds_va, u64 nfds) {
     if (!sys_validate_user_buf(fds_va, bytes)) return -(s64)T_E_FAULT;
     if (!pollfds_room(p, a, nfds)) return -(s64)T_E_NOMEM;
     if (uaccess_copy_in(a->fds, fds_va, bytes) == 0) return 0;
-    kfree(a->block);
+    pollfds_drop(p, a);
     return -(s64)T_E_FAULT;
 }
 
@@ -13483,7 +13487,7 @@ static s64 sys_poll_handler(u64 fds_va, u64 nfds_raw, u64 timeout_ms_raw) {
     else
         result = sys_poll_for_proc(p, a.fds, nfds, timeout_ms);
     if (result >= 0 && poll_writeback_revents(fds_va, a.fds, nfds) != 0) result = -1;
-    kfree(a.block);
+    pollfds_drop(p, &a);
     return result;
 }
 
@@ -14646,7 +14650,7 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
     struct viv_socktab *tab = __atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE);
     struct viv_sock     e;
     struct Spoor *ctl = NULL, *dsp = NULL;
-    struct sys_stage st = { .heap = NULL, .budget = 0 };
+    struct sys_stage st = { .heap = NULL };
     s64 rc;
     // An unconnected socket's `data` is opened by its number below, and the number is
     // this socket's only while a file of it is open: its ctl, held to the end as the
@@ -15061,12 +15065,11 @@ s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s32 timeo
     s64           result = 0;
 
     if (nfds > POLL_FEW_NFDS) {
-        bool exempt = proc_resource_exempt(p);
-        ready = kmalloc_user(nfds * sizeof(*ready), exempt);
-        orig  = kmalloc_user(nfds * sizeof(*orig), exempt);
+        ready = proc_call_alloc(p, nfds * sizeof(*ready));
+        orig  = proc_call_alloc(p, nfds * sizeof(*orig));
         if (!ready || !orig) {
-            kfree(ready);
-            kfree(orig);
+            proc_call_free(p, ready, nfds * sizeof(*ready));
+            proc_call_free(p, orig, nfds * sizeof(*orig));
             return -(s64)T_E_NOMEM;
         }
     }
@@ -15196,8 +15199,8 @@ out:
         kfds[i].fd = orig[i];
     }
     if (nfds > POLL_FEW_NFDS) {
-        kfree(ready);
-        kfree(orig);
+        proc_call_free(p, ready, nfds * sizeof(*ready));
+        proc_call_free(p, orig, nfds * sizeof(*orig));
     }
     return result;
 }
@@ -15261,7 +15264,7 @@ static s64 viv_ppoll(struct Proc *p, u64 fds_va, u64 nfds, u64 tmo_va,
         if (result >= 0 && poll_writeback_revents(fds_va, a.fds, nfds) != 0)
             result = -(s64)T_E_FAULT;
     }
-    kfree(a.block);
+    pollfds_drop(p, &a);
     return result;
 }
 
@@ -15350,7 +15353,7 @@ static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
     u32 bits = 0;
     s64 result = viv_pselect6_wait(p, a.fds, nfds, rd_va ? rd : NULL, wr_va ? wr : NULL,
                                    ex_va ? ex : NULL, set_va, timeout_ms, &bits);
-    kfree(a.block);
+    pollfds_drop(p, &a);
     if (result < 0) return result;
 
     // Write back last. A fault here has already consumed the wait, but the
@@ -16216,7 +16219,7 @@ static s64 sys_note_wait_poll(struct Thread *t, u64 mask, u64 fds_va, s64 timeou
         if (result >= 0 && nfds != 0 && poll_writeback_revents(fds_va, a.fds, nfds) != 0)
             result = -(s64)T_E_FAULT;
     }
-    kfree(a.block);
+    pollfds_drop(t->proc, &a);
     return result;
 }
 

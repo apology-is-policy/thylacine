@@ -118,8 +118,12 @@ void  kfree(void *p);
 // charged to the user pool like the Proc's own (alloc_user_pages; `exempt` as
 // there), so that sleeping calls cannot add up to memory nobody answers for.
 // NULL, with nothing charged, when the pool or the buddy refuses. kfree returns
-// the block and its charge. Same calling context as alloc_user_pages.
+// the block and its charge. Same calling context as alloc_user_pages. A call takes it
+// through proc_call_alloc, which counts it on the Proc as well.
 void *kmalloc_user(size_t n, bool exempt);
+
+// The pages such a block takes; 0 for a size there is no block of.
+u32   kmalloc_user_pages(size_t n);
 
 
 #ifdef KERNEL_TESTS

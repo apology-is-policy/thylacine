@@ -1285,9 +1285,12 @@ The heap tier is user-drivable kernel memory held across a potentially
 indefinite device operation, so somebody pays for it (`struct sys_stage`,
 `sys_stage_take` / `sys_stage_drop`). First the process's bounce budget
 (`PROC_BOUNCE_MAX`, 512 KiB), charged with the block's real size, which for the
-largest datagram and its header is 32 KiB. Past that the user pool
-([[sub-kernel-mm-slub]] `kmalloc_user`), as for a thread's stack. The trusted boot
-chain is exempt from both.
+largest datagram and its header is 32 KiB. Past that the user pool, counted as
+the Proc's call pages (`proc_call_alloc`, [[inv-i32]]) and refused past its
+`page_budget`. The trusted boot chain is exempt from both.
+
+`struct pollfds`, a long poll's copy of the caller's entries, and the guest's two arrays
+in `viv_poll_translated` are call pages too.
 
 What happens when neither has room depends on the file. A file's step may be
 smaller, so it goes on with the 4 KiB of the frame. A message's

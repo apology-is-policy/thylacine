@@ -704,12 +704,12 @@ static struct {
     struct Proc *p;
     u64    va;
     hidx_t fd[2];                       // a file, a conversation
-    s64    budgeted[4], pooled[2][4], full[2][4], closed, before, staged;
-    u32    budget_held, pool_held, pool_back, cut, unseen, whole;
+    s64    budgeted[4], pooled[2][4], full[2][4], few[2][4], closed, before, staged;
+    u32    budget_held, pool_held, pool_back, cut, unseen, whole, counted, fits, call_end;
     u64    bounce_end;
     bool   there, past, last, on;
 } g_nr;
-static u32  g_nr_calls, g_nr_charged;
+static u32  g_nr_calls, g_nr_charged, g_nr_pages;
 static long g_nr_len, g_nr_most;
 static s64  g_nr_off;
 
@@ -719,6 +719,7 @@ static long nr_io(void *buf, long n, s64 off, bool fill) {
     if (n > g_nr_most) g_nr_most = n;
     g_nr_off     = off;
     g_nr_charged = capacity_pool_charged();
+    g_nr_pages   = __atomic_load_n(&g_nr.p->call_pages, __ATOMIC_RELAXED);
     if (fill) ((u8 *)buf)[n - 1] = 0x5A;
     return n;
 }
@@ -766,6 +767,7 @@ static long nr_legs(void *arg) {
             g_nr.there &= uaccess_copy_out(end, &z, 1) == 0;
             g_nr.pooled[i][k] = nr_call(g_nr.fd[i], k);
             g_nr.pool_held += g_nr_charged == pool0 + block;
+            g_nr.counted   += g_nr_pages == block && p->call_pages == 0;
             g_nr.pool_back += capacity_pool_charged() == pool0;
             g_nr.whole     += (u64)g_nr_len == NR_LEN;
             g_nr.past      &= g_nr_off == ((k & 1u) ? 7 : g_nr_off);
@@ -784,6 +786,18 @@ static long nr_legs(void *arg) {
                 g_nr.on = g_nr_off == 7 + (s64)frames * SYS_RW_STACK;
         }
     capacity_pool_unpark_for_test(room);
+    // Room in the pool, and the Proc's calls allowed the block and no more; then less.
+    const u32 whole = p->page_budget;
+    for (u32 i = 0; i < 2; i++)
+        for (u32 k = 0; k < 4; k++) {
+            p->page_budget = block;
+            g_nr.fits += nr_call(g_nr.fd[i], k) == (s64)NR_LEN && g_nr_calls == 1;
+            p->page_budget = block - 1u;
+            g_nr.few[i][k] = nr_call(g_nr.fd[i], k);
+            g_nr.unseen   += i == 1 && g_nr_calls == 0;
+        }
+    p->page_budget  = whole;
+    g_nr.call_end   = p->call_pages;
     g_nr.bounce_end = p->bounce_bytes;
     p->bounce_bytes = 0;
     u8 b[8];
@@ -816,7 +830,13 @@ void test_sys_prw_no_room_for_the_stage(void) {
         TEST_EXPECT_EQ(g_nr.full[0][k], k < 2 ? (s64)SYS_RW_STACK : (s64)NR_LEN,
                        "with the pool full a file is read in part and written whole");
         TEST_EXPECT_EQ(g_nr.full[1][k], -(s64)T_E_NOMEM, "and a conversation's is refused");
+        TEST_EXPECT_EQ(g_nr.few[0][k], g_nr.full[0][k],
+                       "past what the Proc's calls may hold a file's is as with the pool full");
+        TEST_EXPECT_EQ(g_nr.few[1][k], g_nr.full[1][k], "and so is a conversation's");
     }
+    TEST_EXPECT_EQ(g_nr.counted, 8u, "the block is counted on the Proc for as long as the Dev has it");
+    TEST_EXPECT_EQ(g_nr.fits, 8u, "a page budget of just that block is enough");
+    TEST_EXPECT_EQ(g_nr.call_end, 0u, "and none of it stays counted");
     TEST_EXPECT_EQ(g_nr.budget_held, 4u, "the budget pays, the pool does not, and it is given back");
     TEST_EXPECT_EQ(g_nr.pool_held, 8u, "the pool pays for the block while the Dev has it");
     TEST_EXPECT_EQ(g_nr.pool_back, 8u, "and gets it back");
@@ -825,7 +845,7 @@ void test_sys_prw_no_room_for_the_stage(void) {
     TEST_ASSERT(g_nr.last, "the last byte read reaches the caller");
     TEST_EXPECT_EQ(g_nr.cut, 4u, "the file's Dev is asked for no more than there is room for");
     TEST_ASSERT(g_nr.on, "each piece where the last one ended");
-    TEST_EXPECT_EQ(g_nr.unseen, 4u, "the conversation's sees nothing");
+    TEST_EXPECT_EQ(g_nr.unseen, 8u, "the conversation's sees nothing");
     TEST_EXPECT_EQ(g_nr.bounce_end, (u64)PROC_BOUNCE_MAX, "no budget was taken past its bound");
     TEST_EXPECT_EQ(g_nr.closed, -(s64)T_E_BADF, "a number that is not open");
     TEST_EXPECT_EQ(g_nr.staged, g_nr.before, "a negative offset is what it is without a stage");

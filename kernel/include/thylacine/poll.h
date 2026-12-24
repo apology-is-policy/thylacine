@@ -250,8 +250,8 @@ _Static_assert(__builtin_offsetof(struct pollfd, revents) == 6,
 
 // As many are polled out of the call's own frame: what it keeps for an entry is
 // ~88 bytes, so 64 of them are 5.5 KiB of the 16 KiB of a kernel stack and 1024
-// would be 88. A longer call takes the rest in pages of the user pool
-// (kmalloc_user) and may so answer -T_E_NOMEM.
+// would be 88. A longer call takes the rest in pages of the user pool, counted on
+// its Proc (proc_call_alloc), and may so answer -T_E_NOMEM.
 #define POLL_FEW_NFDS        64
 
 // =============================================================================

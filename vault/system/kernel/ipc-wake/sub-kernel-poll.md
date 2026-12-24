@@ -85,11 +85,11 @@ client's lock are deferred past it (Concurrency below).
   stand on the call's own frame, the others in single pages, 46 a page. The frame
   bound is what the stack allows: ~88 bytes an entry, so 1024 of them would walk
   through a 16 KiB kernel stack into its guard. The pages, and the handler's copy
-  of the caller's `pollfd`s above 64 entries, are the user pool's (`kmalloc_user`,
-  [[inv-i32]]): the call may sleep for ever, and 4096 threads each in the longest
-  poll would else hold half a GiB that nobody answers for (B-3k audit K-F1). A
-  longer call may answer
-  `-T_E_NOMEM`, before it has hooked anything. The pages go back after the
+  of the caller's `pollfd`s above 64 entries, are the user pool's, and counted on the
+  Proc as what its calls hold (`proc_call_alloc`, [[inv-i32]]), at most its
+  `page_budget`: the call may sleep for ever, and 4096 threads each in the longest
+  poll would else hold half a GiB that nobody answers for (B-3k audit K-F1; the review of
+  the B-4 merge, F2). A longer call may answer `-T_E_NOMEM`, before it has hooked anything. The pages go back after the
   sweep that every exit path runs, exactly where the frame would be popped, so
   `NoStaleHook` reads the same for both homes. From 2026-06-24 until B-3k the
   bound was 64 for every call ([[chg-2026-06-24-355-poll-decouple]]).

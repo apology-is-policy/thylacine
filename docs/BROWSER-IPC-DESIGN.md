@@ -495,11 +495,18 @@ an offerer, or one that has it mapped. There is no payer who can die and leave m
 behind, and no payer record. The creator is not special: once it has let go, it stops
 paying and the holders go on.
 
-A page budget of N pages therefore bounds three counts, each at N: what the process holds, what
-it has mapped, and the memory of its own address space. A child that means harm can use all
-three, so its parent has to reckon with three times the budget it gave.
+A page budget of N pages therefore bounds four counts, each at N: what the process holds, what
+it has mapped, the memory of its own address space, and what its system calls hold while they
+sleep. The last is the kernel's side of a transfer longer than 4 KiB, once the 512 KiB that every
+process has for that are in use, and the arrays of a poll of more than 64 files. It is counted by
+itself because a process that has used up its memory must still be able to read, write and close.
+Past it a call is refused as it is with the memory pool full: a message is not sent or received
+(`ENOMEM`, and the queue is as it was), a file is read or written in smaller pieces.
 
-Some kernel memory is in none of the three, under limits of its own. The 1024 handles of a
+A child that means harm can use all four, so its parent has to reckon with four times the budget
+it gave, and 16 KiB of kernel stack for each thread it allowed.
+
+Some kernel memory is in none of the four, under limits of its own. The 1024 handles of a
 process bound its pipes, 8 KiB each from the user pool, and the kernel's record of a Loom ring, one or
 two pages: together at most 8 MiB. Each thread has a kernel stack of 16 KiB. A ring's operations, held
 back or under way, are made with the ring and counted with it. That count is on the address

@@ -997,6 +997,38 @@ static struct Dev g_held_dev = {
     .held_pages = held_dev_pages,
 };
 
+// A move leaves the file with as many names as it had, so the count stands, whatever the
+// target was: free, another counted file, or a second name of the same one.
+void test_sys_hypha_held_moved(void) {
+    struct Proc *p = held_proc(60);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    hidx_t e[2], f[2];
+    bool made = sys_hypha_for_proc(p, 0, 0, e) == 0 && sys_hypha_for_proc(p, 0, 4096, f) == 0;
+    const bool c0 = held_is(p, 34);
+    const int  nb = made ? handle_set_nonblock(p, e[0], true) : -1;
+    struct handle_status st = { 0 };
+    int  free_slot = handle_move_to(p, e[0], 20, false);
+    bool c1    = held_is(p, 34) && handle_get_status(p, 20, &st) == 0 && st.nonblock;
+    bool gone  = handle_get_status(p, e[0], &st) != 0;
+    int  taken = handle_move_to(p, 20, f[0], false);        // a one-page end leaves
+    bool c2    = held_is(p, 33) && handle_get_status(p, f[0], &st) == 0 && st.nonblock;
+    hidx_t two = handle_dup(p, f[0], RIGHT_READ | RIGHT_WRITE);
+    bool c3    = held_is(p, 33);
+    int  own   = handle_move_to(p, f[0], two, false);       // onto its own second name
+    bool c4    = held_is(p, 33) && handle_get_status(p, two, &st) == 0 && st.nonblock;
+    int  shut  = handle_close(p, two);
+    bool c5    = held_is(p, 17);
+    held_proc_free(p);
+
+    TEST_ASSERT(made && c0 && nb == 0, "two hyphae, one end of which does not wait");
+    TEST_ASSERT(free_slot == 20 && c1, "onto a free number: counted once, and it still does not wait");
+    TEST_ASSERT(gone, "the old number is free");
+    TEST_ASSERT(taken == f[0] && c2, "onto a counted file: that one's page goes back and no more");
+    TEST_ASSERT(two >= 0 && c3, "control: a second name costs nothing");
+    TEST_ASSERT(own == two && c4, "onto its own second name: still counted once");
+    TEST_ASSERT(shut == 0 && c5, "and it goes back with the last name");
+}
+
 void test_sys_hypha_held_until_released(void) {
     struct Proc  *p = held_proc(5), *kid = held_proc(5), *kid2 = held_proc(5);
     struct Spoor *c = spoor_alloc(&g_held_dev);

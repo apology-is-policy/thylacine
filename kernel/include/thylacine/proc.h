@@ -1052,6 +1052,14 @@ struct Proc {
     // copies the parent's, SYS_UMASK exchanges it. Atomic (proc_umask /
     // proc_umask_exchange): any thread may exchange it while another creates.
     u32                umask;
+
+    // I-32: pages of the user pool that this Proc's calls hold while they sleep
+    // (proc_call_alloc): a transfer's stage past the bounce budget, poll's arrays.
+    // At most page_budget, and a count of its own: a Proc that has used up its
+    // memory must still be able to read, write and close. __atomic, no lock. An
+    // exempt Proc's are not counted. KP_ZERO-fresh, never rfork-inherited.
+    u32                call_pages;
+
     // What the threads thread_reap_dead has freed leave behind, so the Proc's
     // on-CPU time (proc_cpu_ns) and its kernel-stack watermark
     // (proc_kstack_peak, ARCH 8.12: the deepest any of its threads EVER
@@ -1649,8 +1657,10 @@ _Static_assert(__builtin_offsetof(struct Proc, umask) == 424,
  "M8's creation mask appends after D7's 16-byte posting ledger; the thread "
  "reap's block follows it at the next 8-byte boundary.");
 _Static_assert(__builtin_offsetof(struct Proc, reaped_run_ns) == 432,
- "the thread reap's block starts at the 8-byte boundary after umask; the "
- "4 bytes between them are pad.");
+ "the thread reap's block starts at the 8-byte boundary after umask and "
+ "call_pages.");
+_Static_assert(__builtin_offsetof(struct Proc, call_pages) == 428,
+ "call_pages fills the 4 bytes after umask: no growth, nothing moves.");
 // CL-5 page_budget, placed by the aux-2 merge. On main it sat at 392 in a
 // 400-byte Proc; aux's L-1 had moved the whole address-space block OUT of Proc
 // (pgtable_root, vma_lock, vma_count, page_count, shared_map_pages,
@@ -1767,6 +1777,13 @@ void proc_free(struct Proc *p);
 //   principal_id is immutable on a running Proc, so a plain read is sound. A
 //   NULL p is treated as non-exempt (fail-closed).
 bool proc_resource_exempt(const struct Proc *p);
+
+// Kernel memory that a call of p's holds while it may sleep: a kmalloc_user block of n
+// bytes, counted on p->call_pages for as long. NULL, with nothing held or counted, when
+// p's calls hold page_budget already or the pool or the buddy refuses. The free is told
+// the same n; NULL is no block.
+void *proc_call_alloc(struct Proc *p, size_t n);
+void  proc_call_free(struct Proc *p, void *block, size_t n);
 
 // proc_page_charge / proc_page_uncharge -- the SYS_BURROW_ATTACH anon-page
 //   counter. The CALLER MUST HOLD p->as->lock (the lock that serializes the

@@ -459,7 +459,7 @@ void spoor_path_transplant(struct Spoor *dst, struct Spoor *src) {
 // it is made for (dev_walk_failed): a Dev that answers NULL for it would otherwise
 // say that the name is not there.
 #ifdef KERNEL_TESTS
-int g_walkqid_fail_in;      // > 0: the Nth from now finds no memory
+int g_walkqid_fail_in;
 
 #endif
 struct Walkqid *walkqid_alloc(int max_qids) {

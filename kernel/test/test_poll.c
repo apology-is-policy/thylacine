@@ -43,7 +43,10 @@
 #include "../../mm/phys.h"
 
 // V-5c-2: poll.sleep_for_waits MEASURES the sleep, so it needs the clock.
+#include "../../arch/arm64/exception.h"
 #include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uaccess.h"
+#include <thylacine/vivarium.h>
 #include <thylacine/syscall.h>
 
 // =============================================================================
@@ -1737,6 +1740,89 @@ void test_poll_long_call_is_paid_for(void) {
     TEST_EXPECT_EQ(after, parked, "holding nothing");
     TEST_EXPECT_EQ(few, (s64)POLL_FEW_NFDS, "a short one needs none");
     TEST_EXPECT_EQ(tcb, (s64)POLL_MAX_NFDS, "and the TCB is not refused");
+}
+
+// And they are counted on the Proc, each call's by its smallest sufficient budget: the
+// slots by themselves, and with the copies that a native and a Linux call make first.
+enum { PB_SLOTS, PB_POLL, PB_NOTE, PB_PPOLL, PB_PSELECT, PB_CALLS };
+static struct { struct Proc *p; u64 va; u32 least[PB_CALLS], left, sound; s64 last[PB_CALLS], bad; bool in; } g_pb;
+
+static s64 pb_call(u32 k) {
+    const u64 u = g_pb.va, ts = u + 2u * PAGE_SIZE;
+    struct exception_context x;
+    for (int i = 0; i < 31; i++) x.regs[i] = 0;
+    switch (k) {
+    case PB_SLOTS:
+        return sys_poll_for_proc(g_pb.p, g_long_pfds, POLL_MAX_NFDS, 0);
+    case PB_POLL:
+        x.regs[8] = SYS_POLL;      x.regs[0] = u; x.regs[1] = POLL_MAX_NFDS;
+        break;
+    case PB_NOTE:
+        x.regs[8] = SYS_NOTE_WAIT; x.regs[0] = NOTE_WAIT_POLL; x.regs[2] = u; x.regs[4] = POLL_MAX_NFDS;
+        break;
+    case PB_PPOLL:
+        x.regs[8] = VIV_LINUX_PPOLL;    x.regs[0] = u; x.regs[1] = POLL_MAX_NFDS; x.regs[2] = ts;
+        break;
+    default:
+        x.regs[8] = VIV_LINUX_PSELECT6; x.regs[0] = POLL_MAX_NFDS; x.regs[4] = ts;
+        break;
+    }
+    g_pb.p->phenotype = k >= PB_PPOLL ? PHENO_LINUX : PHENO_NATIVE;
+    TEST_SYSCALL_DISPATCH(&x);
+    g_pb.p->phenotype = PHENO_NATIVE;
+    return (s64)x.regs[0];
+}
+
+static long pb_legs(void *arg) {
+    (void)arg;
+    struct Proc *p = g_pb.p;
+    const u64 none[2] = { 0, 0 };
+    g_pb.in = uaccess_copy_out(g_pb.va, g_long_pfds, sizeof(g_long_pfds)) == 0 &&
+              uaccess_copy_out(g_pb.va + 2u * PAGE_SIZE, none, sizeof(none)) == 0;
+    const u32 whole = p->page_budget;
+    for (u32 k = 0; k < PB_CALLS; k++)
+        for (u32 b = 1; b <= 40u; b++) {
+            p->page_budget = b;
+            s64 r = g_pb.last[k] = pb_call(k);
+            g_pb.left  += p->call_pages;
+            g_pb.sound += r == -(s64)T_E_NOMEM;
+            if (r != -(s64)T_E_NOMEM) { g_pb.least[k] = b; break; }
+        }
+    p->page_budget = whole;
+    const u64 there = g_pb.va;
+    g_pb.va   += 1ull << 30;                 // an array that cannot be read
+    g_pb.bad   = pb_call(PB_POLL);
+    g_pb.left += p->call_pages;
+    g_pb.va    = there;
+    return 0;
+}
+
+void test_poll_arrays_are_counted_on_the_proc(void) {
+    for (size_t i = 0; i < sizeof(g_pb); i++) ((u8 *)&g_pb)[i] = 0;
+    struct Proc *p = g_pb.p = test_caught_proc(/*linux_pheno=*/false);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    for (u32 i = 0; i < POLL_MAX_NFDS; i++)
+        g_long_pfds[i] = (struct pollfd){ .fd = -1, .events = POLLIN, .revents = 0 };
+    g_pb.va = test_user_pages(p, 3u * PAGE_SIZE);
+    struct test_caught_leg leg = test_caught_run(g_pb.va ? p : NULL, pb_legs, NULL, NULL, NULL, false);
+    test_caught_proc_free(p, &leg);
+
+    TEST_ASSERT(leg.joined && g_pb.in, "a thread of the Proc's own, and the arrays in its memory");
+    for (u32 k = 0; k < PB_CALLS; k++)
+        TEST_EXPECT_EQ(g_pb.last[k], 0ll, "each call is served once the budget holds its arrays");
+    TEST_ASSERT(g_pb.least[PB_SLOTS] >= 18u && g_pb.least[PB_SLOTS] <= 22u, "the slots' pages");
+    _Static_assert(POLL_MAX_NFDS * sizeof(struct pollfd) == 2u * PAGE_SIZE &&
+                   POLL_MAX_NFDS * sizeof(void *) == 2u * PAGE_SIZE &&
+                   POLL_MAX_NFDS * sizeof(s32) == PAGE_SIZE, "2, 2 and 1 page");
+    TEST_EXPECT_EQ(g_pb.least[PB_POLL], g_pb.least[PB_SLOTS] + 2u, "and the entries' for a poll");
+    TEST_EXPECT_EQ(g_pb.least[PB_NOTE], g_pb.least[PB_SLOTS] + 2u, "for a wait for notes with one");
+    TEST_EXPECT_EQ(g_pb.least[PB_PPOLL], g_pb.least[PB_SLOTS] + 5u,
+                   "for Linux's, and three more: the readiness files and the caller's numbers");
+    TEST_EXPECT_EQ(g_pb.least[PB_PSELECT], 2u, "a select of empty sets has room for its entries");
+    TEST_EXPECT_EQ(g_pb.sound + PB_CALLS, g_pb.least[0] + g_pb.least[1] + g_pb.least[2] +
+                                          g_pb.least[3] + g_pb.least[4], "and is refused below that");
+    TEST_EXPECT_EQ(g_pb.bad, -1ll, "an array that cannot be read");
+    TEST_EXPECT_EQ(g_pb.left, 0u, "served or refused, a call leaves nothing counted");
 }
 
 // A call longer than its frame holds sleeps on every one of its entries, is woken by

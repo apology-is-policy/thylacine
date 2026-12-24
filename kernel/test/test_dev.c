@@ -34,6 +34,7 @@
 #include <thylacine/handle.h>
 #include <thylacine/proc.h>
 #include <thylacine/spoor.h>
+#include <thylacine/waterhole.h>
 #include <thylacine/types.h>
 #include <thylacine/syscall.h>
 
@@ -555,7 +556,8 @@ void test_spoor_alloc_10k_no_leak(void) {
 // the same change. Every Dev that backs exec backs mappings (dev_register
 // refuses the other shape at boot). Sharing an Image is asked per file
 // (content_versioned, vote 114), so only the mapping Devs may answer it. A Dev whose
-// files say that they are stored without that makes their bytes up (/dev/zero).
+// files say that they are stored without that makes their bytes up (/dev/zero), or maps
+// its object itself (devwaterhole).
 void test_dev_mapping_is_opt_in(void) {
     int opted = 0, stray = 0, exec_only = 0, unmapped_versioned = 0, unmapped_stored = 0;
     for (int i = 0; i < BESTIARY_MAX + 1; i++) {
@@ -564,7 +566,7 @@ void test_dev_mapping_is_opt_in(void) {
         if (d->may_back_exec && !d->may_back_mapping) exec_only++;
         if (d->content_versioned && !d->may_back_mapping) unmapped_versioned++;
         if (d->stored && !d->may_back_mapping && d != &devzero && d != &devfull &&
-            d != &devrandom && d != &devdev) unmapped_stored++;
+            d != &devrandom && d != &devdev && d != &devwaterhole) unmapped_stored++;
         if (!d->may_back_mapping) continue;
         opted++;
         if (d != &dev9p && d != &devramfs) stray++;

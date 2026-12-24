@@ -552,16 +552,16 @@ static u64 slot_pages(u64 nfds) {
 
 // After the sweep every exit path runs, where the frame would be popped
 // (specs/poll.tla NoStaleHook, NoSnapshotOutlivesCall).
-static void slots_free(struct poll_slots *s, u64 pages) {
-    while (pages-- > 0) kfree(s->page[pages]);
+static void slots_free(struct Proc *p, struct poll_slots *s, u64 pages) {
+    while (pages-- > 0) proc_call_free(p, s->page[pages], PAGE_SIZE);
 }
 
 // False, with nothing held, without memory.
-static bool slots_init(struct poll_slots *s, u64 nfds, struct Rendez *r, bool exempt) {
+static bool slots_init(struct Proc *p, struct poll_slots *s, u64 nfds, struct Rendez *r) {
     s->nfds = nfds;
     for (u64 k = 0; k < slot_pages(nfds); k++) {
-        s->page[k] = kmalloc_user(PAGE_SIZE, exempt);
-        if (!s->page[k]) { slots_free(s, k); return false; }
+        s->page[k] = proc_call_alloc(p, PAGE_SIZE);
+        if (!s->page[k]) { slots_free(p, s, k); return false; }
     }
     for (u64 i = 0; i < nfds; i++) {
         struct poll_slot *e = slot_of(s, i);
@@ -866,7 +866,7 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
     struct Rendez r;
     rendez_init(&r);
     struct poll_slots slots;
-    if (!slots_init(&slots, nfds, &r, proc_resource_exempt(p))) return -(s64)T_E_NOMEM;
+    if (!slots_init(p, &slots, nfds, &r)) return -(s64)T_E_NOMEM;
 
     // The deadline, on the absolute timer_now_ns timebase (0 -- the "no
     // deadline" sentinel -- when timeout_ms < 0).
@@ -1020,7 +1020,7 @@ unregister_and_return:
     for (u64 i = 0; i < nfds; i++) {
         slot_of(&slots, i)->waiter.magic = 0;   // defense-in-depth: before the memory goes
     }
-    slots_free(&slots, slot_pages(nfds));
+    slots_free(p, &slots, slot_pages(nfds));
     return ready_count;
 }
 

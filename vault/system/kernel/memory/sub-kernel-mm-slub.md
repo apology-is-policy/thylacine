@@ -9,7 +9,7 @@ guarded-by: []
 validated-by: [gate-smp]
 locks: [lock-kmem-cache, lock-cache-list, lock-buddy-zone]
 created: 2026-08-01
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -32,7 +32,9 @@ structs; requests above `SLUB_MAX_OBJECT_SIZE` (2048) bypass to
   it sleeps: whole pages out of `alloc_user_pages`, so charged to the user pool by
   the block's real size and refused with it ([[inv-i32]]). `kfree` returns the block
   and, through `free_pages`, the charge. For poll's long calls and for a transfer
-  past the bounce budget. `capacity.kmalloc_user_is_the_pools`.
+  past the bounce budget. `capacity.kmalloc_user_is_the_pools`. A call takes it through
+  `proc_call_alloc`, which counts it on the Proc as well ([[inv-i32]]);
+  `kmalloc_user_pages(n)` says what such a block takes, 0 where there is none.
 - `kzalloc` = `| KP_ZERO`; `kcalloc` (tests build only) overflow-checks n*size.
 - `kfree(p)` — NULL no-op; slab pages validate **slot-boundary**
   (F32: an interior pointer would corrupt the freelist or deref the

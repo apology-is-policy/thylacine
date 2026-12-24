@@ -7326,7 +7326,8 @@ void test_vivarium_poll_translated_long_and_short(void) {
     bool made = p->socktab != NULL;
     for (u32 k = 0; made && k < 3; k++) made = pipe_create(&rd[k], &wr[k]) == 0;
     hidx_t fd[3] = { -1, -1, -1 };
-    s64  r[2] = { 0 }, refused = 0;
+    s64  r[2] = { 0 }, refused = 0, fits = 0, past = 0;
+    u32  counted = 0;
     u32  wrong[2] = { 0 }, back[2] = { 0 }, kept = 0, pool0 = 0, pool1 = 0;
     int  refs = 0;
     if (made) {
@@ -7367,6 +7368,14 @@ void test_vivarium_poll_translated_long_and_short(void) {
         refused = viv_poll_translated(p, g_vpt, VPT_MAX, 0);
         capacity_pool_unpark_for_test(room);
         for (u32 i = 0; i < VPT_MAX; i++) kept += g_vpt[i].revents == 0x55;
+        // A page each for the readiness files, the numbers and the slots past the frame.
+        const u32 whole = p->page_budget;
+        p->page_budget  = 3;
+        fits = viv_poll_translated(p, g_vpt, VPT_MAX, 0);
+        p->page_budget  = 2;
+        past = viv_poll_translated(p, g_vpt, VPT_MAX, 0);
+        p->page_budget  = whole;
+        counted         = p->call_pages;
     }
     int refs_end = made ? viv_ready_refs(rd[2]) : 0;
     p->state = PROC_STATE_ZOMBIE;
@@ -7383,5 +7392,8 @@ void test_vivarium_poll_translated_long_and_short(void) {
     TEST_EXPECT_EQ(pool1, pool0, "nothing of the pool is kept");
     TEST_EXPECT_EQ(refused, -(s64)T_E_NOMEM, "without room for its arrays a call is refused");
     TEST_EXPECT_EQ(kept, VPT_MAX, "with the caller's entries untouched");
+    TEST_EXPECT_EQ(fits, 4ll, "a page budget of its three pages serves it");
+    TEST_EXPECT_EQ(past, -(s64)T_E_NOMEM, "and one of two does not");
+    TEST_EXPECT_EQ(counted, 0u, "nothing stays counted");
     TEST_EXPECT_EQ(refs_end, 2, "and no reference taken");
 }

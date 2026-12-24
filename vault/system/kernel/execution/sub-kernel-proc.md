@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Session posting ownership
 
@@ -40,7 +40,12 @@ Live reads and writes go through `proc_umask` (a relaxed load) and
 `proc_umask_exchange` (a relaxed exchange). The mask is the whole payload, so
 no ordering against another field is owed, and a thread exchanging it while a
 peer creates or forks hands the creator or the child one value the Proc held.
-No lock covers it. The writers are `SYS_UMASK` and the phenotype's umask; the
+
+`u32 call_pages` fills the pad after the mask: the pool pages the Proc's calls hold while they
+sleep, bounded by `page_budget` (`proc_call_alloc` / `proc_call_free`; [[inv-i32]] has the rule).
+`proc_free` checks that none is left.
+
+No lock covers the mask. The writers are `SYS_UMASK` and the phenotype's umask; the
 readers are `rfork_internal`, `spoor_create_install`
 ([[sub-kernel-syscall-dispatch]]) and Loom's directory-mutation gate
 ([[sub-kernel-loom]]).

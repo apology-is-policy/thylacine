@@ -233,7 +233,7 @@ static bool sr_put(u64 va, const char *s) {
 enum {
     SR_STAT, SR_LSTAT, SR_READLINK, SR_OPEN, SR_OPEN_REL, SR_WALK_OPEN, SR_WALK_CREATE,
     SR_OPEN_CREATE, SR_CHDIR, SR_RENAME, SR_UNLINK, SR_MOUNT, SR_UNMOUNT, SR_SPAWN,
-    SR_LINUX_UNLINK, SR_NPATHS
+    SR_LINUX_UNLINK, SR_PATH_CREATE, SR_PATH_RENAME, SR_PATH_UNLINK, SR_NPATHS
 };
 static volatile s64 g_sr_rooted[SR_NPATHS], g_sr_bare[SR_NPATHS];
 static volatile s64 g_sr_leg[12];
@@ -254,6 +254,9 @@ static void sr_all_paths(struct Proc *self, u64 u, hidx_t lib, volatile s64 *r) 
     r[SR_UNLINK]      = sr_call(SYS_UNLINK, root, bin, 3, 0, 0, 0);
     r[SR_MOUNT]       = sr_call(SYS_MOUNT, path, 4, (u64)lib, MREPL, 0, 0);
     r[SR_UNMOUNT]     = sr_call(SYS_UNMOUNT, path, 4, 0, 0, 0, 0);
+    r[SR_PATH_CREATE] = sr_call(SYS_WALK_CREATE, SYS_NAME_IS_PATH, path, 9, 0, 0755u | SYS_WALK_CREATE_DMDIR, 0);
+    r[SR_PATH_RENAME] = sr_call(SYS_RENAME, SYS_NAME_IS_PATH, path, 10, SYS_NAME_IS_PATH, path, 9);
+    r[SR_PATH_UNLINK] = sr_call(SYS_UNLINK, SYS_NAME_IS_PATH, path, 10, 0, 0, 0);
     struct sys_spawn_args a = { .name_va = path, .name_len = 10 };
     r[SR_SPAWN] = uaccess_copy_out(scratch, &a, sizeof(a)) != 0 ? -7777
                 : sr_call(SYS_SPAWN_FULL_ARGV, scratch, 0, 0, 0, 0, 0);
