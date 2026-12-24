@@ -1012,6 +1012,7 @@ struct test_case g_tests[] = {
     { "harness.kthread_sweep_takes_a_queued_thread_off_its_tree", test_harness_kthread_sweep_takes_a_queued_thread_off_its_tree, false, NULL },
     { "phys.alloc_smoke",              test_phys_alloc_smoke,              false, NULL },
     { "phys.leak_10k",                 test_phys_leak_10k,                 false, NULL },
+    { "phys.parked_blocks_come_back",  test_phys_parked_blocks_come_back,  false, NULL },
     { "phys.drain_meets_live_owners",  test_phys_drain_meets_live_owners,  false, NULL },
     { "slub.kmem_smoke",               test_slub_kmem_smoke,               false, NULL },
     { "slub.leak_10k",                 test_slub_leak_10k,                 false, NULL },

@@ -156,12 +156,12 @@ bool mag_free(struct page *p, unsigned order) {
     return true;
 }
 
-#ifdef KERNEL_TESTS
 // Drains EVERY CPU's set back to the buddy, each under its own lock (one
 // at a time, IRQs masked), so it is safe while peers allocate: the owner's
 // fast path holds the same lock. What it cannot give is a stable global
 // count -- a peer may refill its set the moment the drain lets go.
-void magazines_drain_all(void) {
+u32 magazines_drain_all(void) {
+    u32 blocks = 0;
     for (u32 cpu = 0; cpu < NCPUS; cpu++) {
         struct percpu_data *pc = &g_percpu[cpu];
         irq_state_t s = spin_lock_irqsave(&pc->lock);
@@ -171,9 +171,10 @@ void magazines_drain_all(void) {
             while (m->count > 0) {
                 struct page *p = m->entries[--m->count];
                 buddy_free(&g_zone0, p, order);
+                blocks++;
             }
         }
         spin_unlock_irqrestore(&pc->lock, s);
     }
+    return blocks;
 }
-#endif // KERNEL_TESTS

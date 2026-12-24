@@ -93,6 +93,58 @@ void test_phys_leak_10k(void) {
         "phys_free_pages drift after 10000-iter alloc/free");
 }
 
+// An allocated order-10 block as two of order 9, each its owner's to free.
+static struct page *split_ten(struct page *ten) {
+    struct page *right = ten + (1u << 9);
+    ten->order      = 9;
+    right->order    = 9;
+    right->flags    = ten->flags;
+    right->refcount = ten->refcount;
+    return right;
+}
+
+// phys.parked_blocks_come_back: with no block of order 10 left anywhere, one goes back as its
+// two halves, which this CPU parks at order 9. An order-10 request finds the buddy empty and
+// has to be served all the same. A few single halves go back first, for whoever else
+// allocates meanwhile: their other halves are held, so they never merge into an order 10.
+#define PBC_ROOM 8
+void test_phys_parked_blocks_come_back(void) {
+    u64 baseline = test_free_pages_settled();
+    struct page *room[PBC_ROOM] = { 0 }, *held = NULL;
+    unsigned nroom = 0, nheld = 0;
+    for (; nroom < PBC_ROOM; nroom++) {
+        struct page *p = alloc_pages(10, 0);
+        if (!p) break;
+        room[nroom] = split_ten(p);
+        free_pages(p, 9);
+    }
+    for (struct page *p; (p = alloc_pages(10, 0)) != NULL; nheld++) {
+        p->next = held;
+        held = p;
+    }
+    struct page *again = NULL;
+    if (held) {
+        struct page *p = held, *right = split_ten(p);
+        held = p->next;
+        free_pages(p, 9);
+        free_pages(right, 9);
+        again = alloc_pages(10, 0);
+    }
+    if (again) free_pages(again, 10);
+    while (held) {
+        struct page *p = held;
+        held = p->next;
+        p->next = NULL;
+        free_pages(p, 10);
+    }
+    for (unsigned i = 0; i < nroom; i++) free_pages(room[i], 9);
+    u64 after = test_free_pages_settled();
+
+    TEST_ASSERT(nroom == PBC_ROOM && nheld > 0, "premise: there were blocks of order 10 to take");
+    TEST_ASSERT(again != NULL, "a block parked in halves serves the order it came from");
+    TEST_EXPECT_EQ(after, baseline, "and every page is back");
+}
+
 // phys.drain_meets_live_owners: magazines_drain_all while three kthreads churn
 // their own order-0 sets on the other CPUs. Each owner stamps every page it
 // holds and checks the stamps before freeing them: a drain that frees a page

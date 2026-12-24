@@ -37,7 +37,8 @@ table lists it as a trigger surface in its own right.
 
 - `alloc_pages(order, flags)` → `struct page *` or NULL (OOM /
   order > `MAX_ORDER` = 18). Magazine first (orders 0 and 9 only),
-  buddy fallback. `KP_ZERO` zeroes via the direct map and then
+  buddy fallback, and before a refusal once more after every CPU's
+  magazines went back to the buddy. `KP_ZERO` zeroes via the direct map and then
   `dsb ish` (F5) so a second CPU mapping the same PA through a
   different VA sees zeroes. `KP_DMA`/`KP_NOWAIT`/`KP_COMPLETE` are
   accepted no-ops.
@@ -137,9 +138,17 @@ the buddy lock is taken 8 times per boundary crossing, not once per
 batch. The bulk-op under one hold is the named lift
 ([[seam-buddy-bulk-op]]).
 
-`magazines_drain_all` (tests build only) drains every CPU's set, each under its own lock,
+`magazines_drain_all` drains every CPU's set, each under its own lock,
 so it is safe while peers allocate. It does not give a stable global
 count: a peer may refill its set the moment the drain lets go.
+
+**What is parked is free memory** (2026-12-24). A CPU keeps up to 16 blocks of each of
+the two orders, so 32 MiB in 2 MiB blocks: on eight CPUs 256 MiB, which is the whole
+least reserve. The user pool counts such a block as returned, and the buddy can neither
+split it nor merge it. So `alloc_pages` does not refuse while anything is parked: it
+drains every set and asks the buddy once more. One retry, for a peer may take what came
+back. The cost is a refused request's own, 32 frees for each CPU at the most, and the
+peers' next allocation, which refills. Witness: `phys.parked_blocks_come_back`.
 
 **The account ledger (MM-1).** `alloc_user_pages` sponsors its block to the current account and `alloc_user_pages_for` to a named one. `free_pages` refunds it before clearing PG_USER, since the ledger reads that flag. `struct page` stays 48 bytes: `holder` is a union of `slab_cache` and `sponsor`, told apart by PG_SLAB and PG_SPONSORED. [[sub-kernel-accounts]]. `phys_block_pages_for_test` walks every frame so a test can hold the ledger to the blocks that exist, and `holder` is the one overlay in `struct page`, its flags saying which member it is.
 

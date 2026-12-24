@@ -21,6 +21,7 @@ void test_dtb_pci_mem_window64(void);
 void test_dtb_bootargs_whole_words(void);
 void test_phys_alloc_smoke(void);
 void test_phys_leak_10k(void);
+void test_phys_parked_blocks_come_back(void);
 void test_phys_drain_meets_live_owners(void);
 void test_slub_kmem_smoke(void);
 void test_slub_leak_10k(void);

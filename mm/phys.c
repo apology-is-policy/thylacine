@@ -394,6 +394,10 @@ struct page *alloc_pages(unsigned order, unsigned flags) {
         // Magazine miss (or order isn't magazine-managed). Buddy direct.
         p = buddy_alloc(&g_zone0, order);
     }
+    // What the CPUs keep parked is free memory, up to 32 MiB each in 2 MiB blocks, and no use
+    // to another order until the buddy has it: nothing is refused before that.
+    if (!p && order <= MAX_ORDER && magazines_drain_all() != 0)
+        p = buddy_alloc(&g_zone0, order);
     if (!p) return NULL;
 
     if (flags & KP_ZERO) {
