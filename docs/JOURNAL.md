@@ -23,6 +23,15 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 14:15Z-14:34Z): the audit's round closed, and what its tests could not see
+
+- **HI-3's audit round 1 is closed on `4f6d011b9`** (`corona/transcript-text`): the P1, the five P2 and nine of the ten P3 are fixed. The tenth, that the terminal drops combining marks, is written down as a limit and queued as a feature (S29-445). The round was dirty, so a second one runs on the fixes.
+- **A click could be delivered without its place.** The compositor sends a position before each press, and a full event queue gave up its oldest position first, whoever needed it. What may go is now a function of its own, checked against every queue of up to six events. Reading it turned up a second defect, on main too: a mouse motion that reached a client 128 unread keys and clicks behind closed its window (S29-449).
+- **A release nobody made says so.** After a trusted episode, lost events or a change of workspace under a held button, the tile got a release as if the user had clicked there. It hears first that the pointer left. The event kind is an old one that only the compositor's own strips used to hear; no wire format changed, but who hears it did, and TAPESTRY.md says so.
+- **The scenario leg that could not fail** accepted any answer to a click under a resting pointer. It compares two clicks at one place now.
+- **59 planted faults for the round's fixes, 12 lived.** The two worth remembering: the fix for clicks after an image had no test at all, though the auditor's own probe for it lay in my folder; and the selection given back after a refused copy had never been tried with history that went in between. Three of the twelve were conditions that could not matter, and they are gone.
+- **Evidence**: 669 halcyond, 166 tapestryd, 263 libhalcyon, 94 vt, 7 textnav and 272 Nora host tests; the guest shapes compile; the scenario passes against a scripted session and is red under each of 22 faults. kaua-term's host tests did not build with the command I had noted, and I have not looked further yet. **Not run in a guest.**
+
 ## 2026-12-24 (corona, 13:39Z-14:13Z): the audit's sixteen findings, most of them fixed
 
 - **HI-3's audit round 1 came back dirty**: no P0, one P1, five P2, ten P3 (Opus reviewing Opus, `a629bd6c6`). Every finding I have checked against the code so far is real. A second round on the fixes is due.
