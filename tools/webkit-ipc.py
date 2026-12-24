@@ -53,6 +53,7 @@ EDITS = [
     (CONNECTION, 1, r'(longestWait = )10_s', r'\g<1>2_s'),
     # And half of the memory, for a host that has little. One of their replies has 100 MB.
     (CONNECTION, 1, r'(unreceivedLimitOfAll = )256', r'\g<1>128'),
+    (CONNECTION, 1, r'(unsentLimitOfAll = )256', r'\g<1>128'),
     # A reply of 100 MB takes 0.45 s, and longer beside other work, so 1 s proves nothing.
     # A wake-up that is lost still fails at 10 s.
     (TESTS + 'Tests/IPC/ConnectionTests.cpp', 1, r'(kDefaultWaitForTimeout = )1_s', r'\g<1>10_s'),
