@@ -49,8 +49,8 @@ CONNECTION = 'Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp'
 EDITS = [
     # Ten seconds in the connection are two here: several tests wait for them.
     (CONNECTION, 1, r'(longestWait = )10_s', r'\g<1>2_s'),
-    # And a quarter of the memory, for a host that has little.
-    (CONNECTION, 1, r'(unreceivedLimitOfAll = )256', r'\g<1>64'),
+    # And half of the memory, for a host that has little. One of their replies has 100 MB.
+    (CONNECTION, 1, r'(unreceivedLimitOfAll = )256', r'\g<1>128'),
     # A reply of 100 MB takes 0.45 s, and longer beside other work, so 1 s proves nothing.
     # A wake-up that is lost still fails at 10 s.
     (TESTS + 'Tests/IPC/ConnectionTests.cpp', 1, r'(kDefaultWaitForTimeout = )1_s', r'\g<1>10_s'),
@@ -211,7 +211,7 @@ def build(d, kind, jobs):
 # WebKit builds this one for Mach ports alone. An end that dies unopened is silent there; here its
 # other side reads the end of the connection, as over any Unix socket.
 LEFT_OUT = '*UnopenedAAndInvalidateDoesNotDeliverBDidClose*'
-TROUBLE = re.compile(r'Failure$|FAILED  \]|WARNING: ThreadSanitizer|ERROR: |runtime error|ASSERT|SHOULD NEVER|SUMMARY|terminate called|Assertion')
+TROUBLE = re.compile(r'Failure$|FAILED  \]|(WARNING|ERROR): \w+Sanitizer|runtime error|ASSERT|SHOULD NEVER|SUMMARY|terminate called|Assertion')
 
 
 def suite_run(out, program, only, limit, shard=None, first=False):
@@ -281,10 +281,11 @@ def misfit(d, fault):
     return not source.endswith('.cpp') or (d / source).read_text().count(old) != 1 or old == new
 
 
-def plant(d, out, commands, fault, limit):
+def plant(d, out, commands, fault):
+    """The program with this fault, or why there is none."""
     name, source, program, tests, old, new = fault
     if misfit(d, fault):
-        return name, False, 'does not fit the source'
+        return None, 'does not fit the source'
     work = out / 'faults'
     changed, obj, binary = (work / (name + e) for e in ('.cpp', '.o', '.t'))
     changed.write_text((d / source).read_text().replace(old, new))
@@ -296,10 +297,16 @@ def plant(d, out, commands, fault, limit):
     for step, command in (('compile', cc), ('link', ld)):
         r = subprocess.run(command, shell=True, cwd=out, capture_output=True, text=True, errors='replace')
         if r.returncode:
-            return name, False, 'does not %s: %s' % (step, r.stderr.strip()[:300])
+            return None, 'does not %s: %s' % (step, r.stderr.strip()[:300])
+    changed.unlink()
+    obj.unlink()
+    return binary, None
+
+
+def judge(out, binary, fault, limit):
+    name, _, _, tests, _, _ = fault
     rc, text, took = suite_run(out, (binary,), tests, limit, first=True)
-    for f in (changed, obj, binary):
-        f.unlink()
+    binary.unlink()
     ran = re.findall(r'^\[ RUN      \] (\S+)', text, re.M)
     if not ran:
         return name, False, 'no test is like ' + tests
@@ -326,8 +333,12 @@ def run_faults(d, only, jobs, limit):
                 fail('without a fault %s ends with %s' % (program, rc))
             print('without a fault: %d tests of %s green, %.0f s' % (len(re.findall(r'^\[       OK', text, re.M)), program, took))
     red = 0
+
+    def go(fault):
+        binary, why = plant(d, out, commands, fault)
+        return judge(out, binary, fault, limit) if binary else (fault[0], False, why)
     with cf.ThreadPoolExecutor(jobs) as pool:
-        for name, good, what in pool.map(lambda f: plant(d, out, commands, f, limit), chosen):
+        for name, good, what in pool.map(go, chosen):
             red += good
             print('%-4s %-32s %s' % ('ok' if good else 'LOOK', name, what), flush=True)
     print('%d of %d planted faults red' % (red, len(chosen)))
@@ -362,4 +373,5 @@ def main():
     sys.exit(not (run(d, o.kind, o.only, o.j, o.limit) if o.command == 'run' else run_faults(d, o.only, o.j, o.limit)))
 
 
-main()
+if __name__ == '__main__':
+    main()

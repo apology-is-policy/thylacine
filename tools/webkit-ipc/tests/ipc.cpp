@@ -29,7 +29,7 @@ namespace TestWebKitAPI {
 
 static constexpr Seconds waitTime = 20_s;
 static constexpr Seconds longestWait = 2_s; // The tool writes these two into the connection.
-static constexpr size_t unreceivedLimitOfAll = 64 * MB;
+static constexpr size_t unreceivedLimitOfAll = 128 * MB;
 static constexpr size_t unreceivedLimit = 16 * MB;
 static constexpr int always = std::numeric_limits<int>::max();
 
@@ -700,7 +700,8 @@ TEST_F(HyphaConnectionTest, MessageThatIsTooLarge)
     EXPECT_EQ(a()->send(fill(255, 0), 2), IPC::Error::FailedToEncodeMessageArguments);
     EXPECT_EQ(a()->send(fill(0, 128 << 20), 3), IPC::Error::FailedToEncodeMessageArguments);
     EXPECT_EQ(a()->send(fill(0, 10), 4), IPC::Error::NoError);
-    EXPECT_TRUE(runUntil([&] { return bClient().takeMessages().size() == 2; }));
+    size_t got = 0;
+    EXPECT_TRUE(runUntil([&] { return (got += bClient().takeMessages().size()) == 2; }));
     EXPECT_FALSE(aClient().gotDidClose());
 }
 
@@ -1327,16 +1328,16 @@ TEST_F(RawEndTest, AttachmentsCount)
 // Many large messages could use up the memory. The connection that has the most ends, and no other.
 TEST_F(RawEndTest, LargestEndsWhenAllHoldTooMuch)
 {
-    static_assert(40 * MB < unreceivedLimitOfAll && (36 + 30) * MB > unreceivedLimitOfAll);
+    static_assert(80 * MB < unreceivedLimitOfAll && (72 + 60) * MB > unreceivedLimitOfAll);
     OtherConnection larger, last;
     Ref receiver = QueueReceiver::create(*larger.connection);
     receiver->hold();
-    EXPECT_TRUE(larger.putLarge(1, 40 << 20));
-    EXPECT_TRUE(putLarge(1, 30 << 20, 1));
+    EXPECT_TRUE(larger.putLarge(1, 80 << 20));
+    EXPECT_TRUE(putLarge(1, 60 << 20, 1));
     EXPECT_TRUE(sleepUntil([&] { return !larger.connection->isValid(); }));
     EXPECT_TRUE(b()->isValid());
     // What it had sent is still here, because another thread has it. That does not count any more.
-    EXPECT_TRUE(last.putLarge(1, 36 << 20, 1));
+    last.putLarge(1, 72 << 20, 1); // It may end before all is written.
     EXPECT_TRUE(sleepUntil([&] { return !last.connection->isValid(); }));
     EXPECT_TRUE(putLarge(1, 0));
     EXPECT_TRUE(runUntil([&] { return bClient().takeMessages().size() == 1; }));
@@ -1352,9 +1353,9 @@ TEST_F(RawEndTest, LargestEndsWhenAllHoldTooMuch)
 TEST_F(RawEndTest, WhatIsCutOffGoesAtOnce)
 {
     OtherConnection larger;
-    EXPECT_TRUE(larger.putLarge(1, 40 << 20));
+    EXPECT_TRUE(larger.putLarge(1, 80 << 20));
     EXPECT_TRUE(waitForPending(*larger.connection, 1));
-    EXPECT_TRUE(putLarge(1, 30 << 20, 1));
+    EXPECT_TRUE(putLarge(1, 60 << 20, 1));
     EXPECT_TRUE(waitForPending(*larger.connection, 0));
     EXPECT_TRUE(runUntil([&] { return larger.client->gotDidClose(); }));
     EXPECT_EQ(larger.client->takeMessages().size(), 0u);

@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Thu, 24 Dec 2026 20:23:19 +0100
+Date: Thu, 24 Dec 2026 20:54:16 +0100
 Subject: [PATCH] thylacine: B-4 WebKit's connections, semaphores and shared
  memory over hyphae
 
@@ -45,10 +45,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  Source/WebKit/Platform/IPC/IPCEvent.h         |  12 +
  .../Platform/IPC/IPCEvent.serialization.in    |   5 +-
  Source/WebKit/Platform/IPC/IPCSemaphore.h     |   7 +
- .../IPC/thylacine/ConnectionThylacine.cpp     | 789 ++++++++++++++++++
+ .../IPC/thylacine/ConnectionThylacine.cpp     | 794 ++++++++++++++++++
  .../IPC/thylacine/IPCSemaphoreThylacine.cpp   | 136 +++
  .../Platform/IPC/unix/IPCUtilitiesUnix.cpp    |   2 +-
- 12 files changed, 1296 insertions(+), 18 deletions(-)
+ 12 files changed, 1301 insertions(+), 18 deletions(-)
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/IPCSemaphoreThylacine.cpp
 
@@ -785,10 +785,10 @@ index 6d19a33734..60f702ff03 100644
  
 diff --git a/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
 new file mode 100644
-index 0000000000..9669e1c411
+index 0000000000..d6cca8cb6c
 --- /dev/null
 +++ b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
-@@ -0,0 +1,789 @@
+@@ -0,0 +1,794 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1138,7 +1138,9 @@ index 0000000000..9669e1c411
 +        if (!protectedThis->m_end)
 +            return;
 +        protectedThis->startReading();
-+        protectedThis->readyReadHandler();
++        // What waits in the queue wakes the monitor. Nothing does for a message that is here.
++        if (protectedThis->m_incomingMessage.isComplete())
++            protectedThis->readyReadHandler();
 +    });
 +}
 +
@@ -1159,7 +1161,8 @@ index 0000000000..9669e1c411
 +}
 +
 +// Nothing when no message is there, and an empty one when the other end is closed and every message
-+// it sent has been read.
++// it sent has been read. What a closing connection reads is thrown away. No receiver's pace holds back
++// its sender, so it pauses after every turn, also when the queue was empty.
 +std::optional<std::span<const uint8_t>> Connection::readMessage()
 +{
 +    ssize_t bytesRead;
@@ -1172,7 +1175,10 @@ index 0000000000..9669e1c411
 +    }
 +
 +    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-+        m_readPause = { };
++        if (m_isConnected)
++            m_readPause = { };
++        else
++            readLater();
 +        return std::nullopt;
 +    }
 +    if (errno == ENOMEM && !m_readPause.isShortForTooLong()) {
@@ -1229,7 +1235,6 @@ index 0000000000..9669e1c411
 +        m_readPause = { };
 +    }
 +
-+    // What is thrown away here has no receiver whose pace could hold back the sender.
 +    if (!m_isConnected)
 +        readLater();
 +}
