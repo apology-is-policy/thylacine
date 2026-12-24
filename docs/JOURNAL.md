@@ -22,6 +22,18 @@ needed the operator.
 
 
 ---
+## 2026-12-24, from 17:26Z (leda): the follow-ups' last boot, and WebKit's patches meet the kernel that landed
+
+Fourteenth run, on Opus 5.6, branch thylacine-leda, 0d9ba435c to the commit that adds this entry.
+
+**Round 15's fixes boot.** The first boot was 2908 of 2910, and both failures were in the tests. One left its replies staged, expected a refusal, and got its request sent: since round 15 a submit without room first reads what is waiting. The other had never booted. It fills the user pool and expects a closer to wait for memory, and the closer did not wait. Printing four numbers settled it: two pages were free where there should have been none. A thread of a user's process has its kernel stack on the pool's account, the test's own dying thread was that thread, and it was gone before the closer asked. It now stays until the closer has asked (0 pages free, one waiter). 2910 of 2910 on the Pi, b398d54a3.
+
+**A tool that a syntax check cannot check.** The 9P client's host fixture copies functions out of `9p_client.c` by name. Round 15 made one of them call two more, every file compiled, and the fixture no longer linked. The Pi's run found it in its first ten seconds; on the Mac it would have cost the slot. The fixtures now run on the Pi for every change of that file.
+
+**WebKit's two patches were written on 2026-12-22, before the kernel's last eight review rounds,** so each was read again against the kernel and the libc that landed: call numbers, rights, both records, the flags, "do not wait" as a property of each descriptor, the errors of offer and claim, a map longer than the memory, `poll` with a negative descriptor, a write to a closed end. All of it agrees. Three things around them did not. The patches carried a real address in their `From:` line where the port's others carry a placeholder. The B-4 row of `docs/browser-status.md` said that Pouch passes files with `SCM_RIGHTS`, which vote 20 left out. And the design's table of hostile peers says that the chrome keeps an allowance for each tab, which nothing does: files a process has claimed count against it, so one hostile tab can fill the main process's allowance, and patch 0008 then ends the connections of the others, because a claim that fails ends its connection.
+
+**Audit round 16 read both patches (Opus on Opus, static: 0 P0, 4 P1, 2 P2, 5 P3), and half of its findings had one cause.** A body over 32 KiB went in shared memory, as in WebKit's Unix port. Here that counts against the sender until the other side takes it, so a tab that takes nothing used up what the network process may hold for all the others. My own cure for the receiving side would have left that standing. Bodies now go in parts through the connection's queue, which already makes a sender wait, and the cure for want of room, the size of a claim and the uncounted copy went with it. The rest: the trusted side reads ahead only so far, closing ends after ten seconds, and what nobody will receive is dropped on invalidation. One finding is upstream's own: a message with a flag that its name may not have made the receiver take a lock it held, which hangs the browser's main thread. The Linux stand-in for the kernel had modelled no limit at all, so none of this could have turned a test red.
+
 ## 2026-12-24, 17:05Z to 17:26Z (leda): B-4's kernel half on `main`
 
 Thirteenth run, on Opus 5.6, branch thylacine-leda, ed477fecb to the commit that adds this entry.
