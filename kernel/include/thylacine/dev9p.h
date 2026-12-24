@@ -550,6 +550,7 @@ bool dev9p_poll_test_gc_release(void);
 void dev9p_poll_test_under_lock(void (*fn)(void *), void *arg);
 bool dev9p_poll_test_lock_held(void);
 void dev9p_poll_test_set_prepared(void (*fn)(void));
+bool dev9p_poll_test_prepared_release(void);
 #endif
 
 #endif  // THYLACINE_DEV9P_H

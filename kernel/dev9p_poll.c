@@ -410,6 +410,11 @@ static void (*g_dev9p_poll_test_prepared)(void);
 void dev9p_poll_test_set_prepared(void (*fn)(void)) {
     __atomic_store_n(&g_dev9p_poll_test_prepared, fn, __ATOMIC_RELEASE);
 }
+
+// The runner's release: whether no arm had taken it.
+bool dev9p_poll_test_prepared_release(void) {
+    return __atomic_exchange_n(&g_dev9p_poll_test_prepared, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
 #endif
 
 int dev9p_poll_arm(struct Spoor *c, short events, struct poll_waiter *pw) {

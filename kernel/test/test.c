@@ -3603,6 +3603,14 @@ struct test_case g_tests[] = {
                                        test_9p_client_tag_wait_asks_for_memory, false, NULL },
     { "9p_client.tag_wait_for_memory_ends_at_a_death",
                                        test_9p_client_tag_wait_for_memory_ends_at_a_death, false, NULL },
+    { "9p_client.tag_wait_for_memory_stops",
+                                       test_9p_client_tag_wait_for_memory_stops, false, NULL },
+    { "9p_client.snapshot_has_its_threads_memory",
+                                       test_9p_client_snapshot_has_its_threads_memory, false, NULL },
+    { "9p_client.slot_waiters_pass_once",
+                                       test_9p_client_slot_waiters_pass_once, false, NULL },
+    { "9p_client.refused_submit_reads_first",
+                                       test_9p_client_refused_submit_reads_first, false, NULL },
     { "9p_client.fid_wait_asks_for_memory",
                                        test_9p_client_fid_wait_asks_for_memory, false, NULL },
     { "9p_client.parked_ops_in_a_full_pool",
@@ -5286,11 +5294,13 @@ void test_run_all(void) {
         bool knob_bound = poll_test_snap_bound_release();
         bool knob_gc    = dev9p_poll_test_gc_release();
         bool knob_walk  = poll_test_wake_hook_release();
-        if (knob_bound || knob_gc || knob_walk) {
+        bool knob_arm   = dev9p_poll_test_prepared_release();
+        if (knob_bound || knob_gc || knob_walk || knob_arm) {
             uart_puts("POLL-KNOB(");
             if (knob_bound) uart_puts("snap-bound,");
             if (knob_gc) uart_puts("gc-mode,");
             if (knob_walk) uart_puts("wake-hook,");
+            if (knob_arm) uart_puts("arm-hook,");
             uart_puts(") ");
             if (!current_test->failed)
                 test_fail("test left a poll test knob set (see POLL-KNOB)");

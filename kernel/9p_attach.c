@@ -198,8 +198,8 @@ struct p9_attached *p9_attached_create(
     struct p9_attached *a = kmalloc(sizeof(*a), KP_ZERO);
     if (!a) { if (out_err) *out_err = -T_E_NOMEM; return NULL; }
 
-    // The p9_client struct is ~36 KiB (it inlines the DEFAULT-tier
-    // out_buf_inline = P9_CLIENT_OUT_BUF_MAX = 32 KiB; a bulk-msize session
+    // The p9_client struct is ~50 KiB (it inlines the DEFAULT-tier
+    // out_buf_inline = P9_CLIENT_OUT_BUF_MAX = 32 KiB, and four tag chunks; a bulk-msize session
     // additionally kmallocs an msize-sized out_buf at init -- CF-3 B);
     // kmalloc routes large requests through alloc_pages (slub.c bypass at
     // SLUB_MAX_OBJECT_SIZE).

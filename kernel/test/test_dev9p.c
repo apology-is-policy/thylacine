@@ -2650,7 +2650,7 @@ static void np_teardown(struct np_fixture *f) {
 }
 
 // More readiness clients than the poll kthread once read for: seventeen
-// sessions, each with its own server and one QTPOLL file. A client is 41 KiB
+// sessions, each with its own server and one QTPOLL file. A client is 50 KiB
 // and its transport 9 KiB, so each slot is allocated, and the runner's release
 // takes down what a failed test left (test_dev9p_np_release).
 #define NPF_CLIENTS 17
@@ -2952,7 +2952,7 @@ void test_dev9p_poll_in_a_full_pool(void) {
     u32 held = g_npm_held;
     g_np_level = POLLOUT;
     u64 fs0 = poll_total_snap_failsafes();
-    poll_test_set_snap_bound_ns(NP_TEST_BOUND_NS);
+    poll_test_set_snap_bound_ns(1000ull * 1000ull * 1000ull);   // the real one, quiet: an answer is due
     (void)image_cache_evict_idle_for_test();
     npm_fill_the_pool();
     struct pollfd pfd = { .fd = f->fd, .events = POLLOUT, .revents = 0 };

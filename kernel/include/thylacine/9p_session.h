@@ -102,9 +102,9 @@
 // Tflush takes any free tag. Flushes never outnumber ops, so a Tflush always
 // finds one, whether or not there is memory for the table to grow (a
 // reservation can cap tag_limit lower; the private engine that reserves one
-// sends no Tflush). Async ops, which no thread waits on, hold at most
+// sends no Tflush). Async ops that may park on the server hold at most
 // P9_ASYNC_MAX and a quarter of the table, so the rest of the op share stays
-// open to the ops a thread waits on.
+// open to the ops a thread waits on, a poll's snapshot among them.
 #define P9_OPS_MAX                  32767u
 #define P9_ASYNC_MAX                16384u
 #define P9_OPS_PART                 2u
@@ -907,7 +907,7 @@ struct p9_outstanding *p9_session_entry(struct p9_session *s, u32 tag);
 struct p9_outstanding *p9_session_next_active(struct p9_session *s, u32 *tag);
 
 // As p9_session_next_active, over the entries a sync waiter owns (an owner on
-// an entry not counted as async). Chunks without one are skipped, so the walk
+// an entry not marked async). Chunks without one are skipped, so the walk
 // costs the sync waiters, not the async ops beside them.
 struct p9_outstanding *p9_session_next_sync_owned(struct p9_session *s, u32 *tag);
 

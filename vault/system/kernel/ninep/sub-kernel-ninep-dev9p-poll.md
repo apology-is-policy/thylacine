@@ -163,10 +163,13 @@ fires the completion with it; both completions leave everything alone,
 because the read is its submitter's again. A snapshot waits UNSENT for the
 core's resend; a failed arm is freed and the core bounds its park. A snapshot is
 submitted `awaited`: the arms and other parked reads of the session, which may hold
-all of the async share for good, never cost it its tag. An arm has the pool make room
+all of the async share for good, never cost it its tag. The polling thread sends it, so
+the memory for its tag is that thread's: the TCB's has the reserve
+(`9p_client.snapshot_has_its_threads_memory`). An arm has the pool make room
 for its tag before `g_dev9p_poll_lock` (`p9_client_async_prepare`) and under it takes
 only free memory (`rpc.no_wait`); one that loses the room to another submitter is
-refused, and the next pass asks again (`dev9p.poll_in_a_full_pool`).
+refused, and the next pass asks again (`dev9p.poll_in_a_full_pool`, whose hook between
+the two, `dev9p_poll_test_set_prepared`, the runner takes back after each test).
 
 **#294 cancel-at-close (`dev9p_poll_priv_release`).** An arm pins the
 poll-state + the SESSION (`p9_attached_ref`), NOT the Spoor — pinning the

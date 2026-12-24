@@ -351,7 +351,7 @@ The connecting service path relabels with the peer's process id, because the
 attach name is usually empty there — which is precisely the input that would have
 produced the empty label.
 
-**The client-struct economics**: `struct p9_client` is ~36 KiB (it inlines
+**The client-struct economics**: `struct p9_client` is ~50 KiB (it inlines
 the 32 KiB default-tier `out_buf`; a bulk session kmallocs an msize-sized
 `out_buf` besides — CF-3 B), so kmalloc routes it through the alloc_pages
 large-object bypass. recv_buf is msize-sized.

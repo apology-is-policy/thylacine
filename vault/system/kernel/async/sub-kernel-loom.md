@@ -115,6 +115,15 @@ host `tools/test-loom-service-fids.py`, mutants `ledger-clunking-counted` and
 `ledger-walk-unchecked`): a walk committed on a clunking node's number binds, and one on a
 bound node's number is `-EBUSY` and changes nothing.
 
+## A submit on a full tag table (2026-12-24; ARCH 21.11 part 2)
+
+`p9_client_submit_async` answers `-P9_E_AGAIN` when no tag is free, and an ENTER reads only
+for the sessions of ops in flight. A ring with none, on a session whose tags a burst of clunks
+holds, was refused again and again while the Rclunks that would free them lay unread. The
+submit reads the replies that have come before it refuses ([[sub-kernel-ninep-client]],
+`9p_client.refused_submit_reads_first`); so an op of the ring's own may complete inside the
+submit of another, which every caller allows, as it holds no `l->lock` there.
+
 ## A walk on a full fid table (FT-2, 2026-11-30; ARCH 21.12)
 
 An async walk cannot wait for a fid slot in its build. The wire build

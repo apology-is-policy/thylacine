@@ -36,8 +36,10 @@ slot it calls the client's `reclaim` hook (`p9_client_set_reclaim`, installed wi
 by `p9_attached_root_spoor`) with `c->lock` dropped, in the walk's class, then decides again. A pass
 that gave a fid back leaves its number in `c->reclaim_gave`. At the reserve boundary one pass while the walk
 waits is enough, its own or another walk's (`reclaim_gave` is past the number the walk began at, so the pass was begun since), so no walk
-is kept from its refusal by racing others for the same fids; elsewhere it passes again after each
-wait or a new park (`park_events`), never twice in a row for nothing. The hand-over entry points
+is kept from its refusal by racing others for the same fids; elsewhere a refusal needs a pass begun
+since the walk last waited, or since a new park (`park_events`), and a walk that is owed a reply is
+done with one since it asked: were each wait to earn another, the signal that ends one walk's pass
+would wake the next into its own (audit round 15, `9p_client.slot_waiters_pass_once`). The hand-over entry points
 take `c->lock`: `p9_client_fid_keep`, `_queue(fid, exempt)` and `_unqueue` (with a progress signal,
 so a walk parked on the closer looks again). The parked directory fids' table (`dirfid`) is under
 that lock too, so a fid's mark and its entry are one fact: `p9_client_dirfid_put` enters and parks
@@ -276,7 +278,7 @@ Layering: `syscall / dev9p` → **p9_client** → `p9_session` (state machine) +
 One function per op, `0` on success / `-errno` on failure:
 
 - **Lifecycle**: `p9_client_init` (caller provides the recv buffer sized to
-  msize; the struct is ~36 KiB — never stack-allocate), `p9_client_destroy`,
+  msize; the struct is ~50 KiB — never stack-allocate), `p9_client_destroy`,
   `p9_client_close`.
 - **Handshake**: `p9_client_handshake` (Tversion + Tattach; runs on a
   still-private client with `HANDSHAKE_DEADLINE`, then steady state blocks
@@ -481,7 +483,11 @@ share BEFORE it builds (ARCH 21.11 part 2: async ops -- Loom ring ops, the
 dev9p poll arm -- hold at most a quarter of the table's tags, marked with
 `p9_session_mark_async` after the build; one with `rpc.awaited`, a poll's snapshot,
 asks for the op share alone, so 16 parked reads do not keep a poll from its answer:
-`9p_client.parked_ops_in_a_full_pool`), and on a send that meets a full ring
+`9p_client.parked_ops_in_a_full_pool`; its memory is its thread's, `client_grow_class`,
+`9p_client.snapshot_has_its_threads_memory`). With no room it first reads the replies that have
+come (`p9_client_reader_pump_ready`, 64 at most, never under `no_wait`): a clunk's sender does not
+wait for its reply, and a ring with nothing in flight reads for no session
+(`9p_client.refused_submit_reads_first`). On a send that meets a full ring
 (`P9_TRANSPORT_EAGAIN`) it drops the registration and takes the op back whole with
 `p9_session_retract_unsent` (the tag, and the fid a Tclunk unbound at
 build). Either way the op completes with `-P9_E_AGAIN` (== T_E_AGAIN), and
@@ -845,7 +851,7 @@ the principals at its two ends, the system principal and a hostowner
 
 ## Data structures
 
-- `struct p9_client` (~36 KiB): embedded session (the fid table and the tag
+- `struct p9_client` (~50 KiB): embedded session (the fid table and the tag
   table's inline chunk; each tag's entry holds the registered rpc), transport
   vtable, the inline 32 KiB `out_buf`, `c->lock`, `reader_active`,
   `send_progress` + `send_waiters` + `send_waiters_list`, `role_waiters` +
@@ -1043,7 +1049,7 @@ FREE (I-11).
 Per op: 1 send + ≥1 recv + one copy of the reply's variable part (reader →
 owner's memory); no allocation unless the send finds no room. Payload clamps bound every frame to the negotiated
 msize (32 KiB default; 128 KiB bulk FS sessions — the write clamp is
-load-bearing, the read clamp is belt). The struct is ~36 KiB, mostly the
+load-bearing, the read clamp is belt). The struct is ~50 KiB, mostly the
 inline out_buf + session tables.
 
 ## Prosecution
@@ -1148,7 +1154,7 @@ the reader unwinds at any byte).
 
 ## Caveats
 
-1. `struct p9_client` is ~36 KiB — never on a stack frame.
+1. `struct p9_client` is ~50 KiB — never on a stack frame.
 2. `read`/`readdir`/`readlink` are COPY semantics at the public API; the
    internal zero-copy alias ends inside the demux.
 3. A partial walk succeeds at this layer; `nwqid` says how far it got.

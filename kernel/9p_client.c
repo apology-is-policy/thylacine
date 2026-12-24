@@ -1333,7 +1333,7 @@ static int client_send_flow(struct p9_client *c, size_t built_len,
 // fill the fid table every Proc on the shared mount uses.
 // Draining ANY reply frees its tag, and a reader parked here wakes on every
 // freed one. The wait ends because the share's holders are ops the server owes
-// a reply and at most P9_ASYNC_MAX async ops (ARCH 21.11, "Why the wait
+// a reply and the async share of ops that may park (ARCH 21.11, "Why the wait
 // ends"). Where the table may not grow for want of memory, ops hold no more than
 // half of it, and the wait asks for memory again every P9_MEMORY_ASK_NS too:
 // nothing announces that there is some, as in Plan 9's resrcwait. `how` is whose
@@ -1420,9 +1420,11 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
     const u64 asked0 = c->reclaims;
     // The passes begun before the walk asked, or before it last waited for a slot.
     // One begun since, whoever began it, looked at all the walk could have found:
-    // once it has ended the next one waits for a wait or a new park, so a pass that
-    // gave back nothing is not repeated in a loop. One begun earlier may have
-    // looked too soon.
+    // once it has ended a refusal is true, and a pass that gave back nothing is not
+    // repeated in a loop. One begun earlier may have looked too soon. While a reply is
+    // owed nobody is refused, and one pass since the walk asked will do, or since the
+    // last park: were each wait to earn another, the end of one walk's pass would wake
+    // the next walk into its own, and two would go on so until the reply came.
     u64 asked = asked0;
     for (;;) {
         if (c->dead) return -P9_E_IO;
@@ -1433,10 +1435,12 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
             for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;
             zeroed = true;
         }
+        const bool none  = room == P9_SLOT_FULL || room == P9_SLOT_NOMEM;
         const u64  ended = c->reclaims - (c->reclaiming ? 1u : 0u);
         const bool swept =
             !c->reclaim ||
-            (ended > asked && p9_session_park_events(&c->session) == c->reclaim_parks) ||
+            (ended > (none ? asked : asked0) &&
+             p9_session_park_events(&c->session) == c->reclaim_parks) ||
             (p9_session_at_reserve(&c->session, exempt) && c->reclaim_gave > asked0);
         if (!swept && !c->reclaiming) {
             p9_reclaim_fn fn    = c->reclaim;
@@ -1453,7 +1457,6 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
             client_send_progress_signal(c);
             continue;
         }
-        const bool none = room == P9_SLOT_FULL || room == P9_SLOT_NOMEM;
         if (none && swept) return room == P9_SLOT_FULL ? -P9_E_NFILE : -P9_E_NOMEM;
         // Below the limit only memory is wanting: as for a tag, ask for it again.
         const u64 again = p9_session_slot_room(&c->session, exempt) == P9_SLOT_GROW
@@ -1853,33 +1856,43 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
     if (!rpc || !rpc->on_complete || !build)   return -P9_E_INVAL;
 
     client_lock(c);
-    if (c->dead || !p9_session_is_open(&c->session)) {
-        // A dead session answers with the reason it died, as it answered the
-        // ops in flight: a ring with none learns it from its next one.
-        int e = c->dead ? client_death_status_locked(c) : -P9_E_IO;
+    // Whose memory: the snapshot of a poll is sent by the thread that waits for it.
+    const enum p9_grow how = rpc->no_wait ? P9_GROW_SPARE
+                           : rpc->awaited ? client_grow_class() : P9_GROW_RECLAIM;
+    for (u32 reads = 0;; client_lock(c)) {
+        if (c->dead || !p9_session_is_open(&c->session)) {
+            // A dead session answers with the reason it died, as it answered the
+            // ops in flight: a ring with none learns it from its next one.
+            int e = c->dead ? client_death_status_locked(c) : -P9_E_IO;
+            client_unlock(c);
+            rpc->on_complete(rpc, e, NULL);   // own it: complete + bail
+            return e;
+        }
+        if (c->progress && c->progress->io.tx) {
+            // The shared out_buf is immutable until the partial frame is sent.
+            client_unlock(c);
+            rpc->on_complete(rpc, -P9_E_AGAIN, NULL);
+            return -P9_E_AGAIN;
+        }
+        // A full share is a shortage, not a failure of this op: a sync op waits
+        // for a tag (client_await_tag_locked), but an async submitter must not
+        // block, so the op completes with the retryable -P9_E_AGAIN before
+        // anything is built -- a build failure would read as -EIO. Async ops hold
+        // at most the async share (ARCH 21.11 part 2), so a server that defers
+        // them cannot take the tags the ops a thread waits on need.
+        // One that is `awaited` is answered at once, as a sync op is, and is counted as one.
+        if ((rpc->awaited || p9_session_async_room(&c->session, how)) &&
+            p9_session_tag_room(&c->session, how)) break;
         client_unlock(c);
-        rpc->on_complete(rpc, e, NULL);   // own it: complete + bail
-        return e;
-    }
-    if (c->progress && c->progress->io.tx) {
-        // The shared out_buf is immutable until the partial frame is sent.
-        client_unlock(c);
-        rpc->on_complete(rpc, -P9_E_AGAIN, NULL);
-        return -P9_E_AGAIN;
-    }
-    // A full share is a shortage, not a failure of this op: a sync op waits
-    // for a tag (client_await_tag_locked), but an async submitter must not
-    // block, so the op completes with the retryable -P9_E_AGAIN before
-    // anything is built -- a build failure would read as -EIO. Async ops hold
-    // at most the async share (ARCH 21.11 part 2), so a server that defers
-    // them cannot take the tags the ops a thread waits on need.
-    // One that is `awaited` is answered at once, as a sync op is, and is counted as one.
-    const enum p9_grow how = rpc->no_wait ? P9_GROW_SPARE : P9_GROW_RECLAIM;
-    if ((!rpc->awaited && !p9_session_async_room(&c->session, how)) ||
-        !p9_session_tag_room(&c->session, how)) {
-        client_unlock(c);
-        rpc->on_complete(rpc, -P9_E_AGAIN, NULL);
-        return -P9_E_AGAIN;
+        // The replies that give tags back may have come with nobody to read them:
+        // whoever sends a clunk does not wait for it, and a ring with nothing in
+        // flight reads for no session. So read what is there, a chunk's worth at most.
+        if (rpc->no_wait || reads++ == P9_TAG_CHUNK ||
+            p9_client_reader_pump_ready(c) != P9_PUMP_PROGRESS) {
+            int e = p9_client_async_error(c, -P9_E_AGAIN);
+            rpc->on_complete(rpc, e, NULL);
+            return e;
+        }
     }
     // Build the Tmsg into the shared out_buf under the lock (allocating the tag
     // + marking it outstanding); a >0 return is a well-formed frame.
