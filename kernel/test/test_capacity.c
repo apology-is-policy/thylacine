@@ -456,6 +456,21 @@ void test_detach_range_refusals_change_nothing(void) {
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0 + 3u, "refused: nothing cut");
     TEST_EXPECT_EQ(detach(p, X + 16 * P, P), (s64)0, "control: a head trim at the cap needs no slot");
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0 + 3u, "still three mappings");
+    // A fixed mapping takes a slot of its own unless it replaces a whole one.
+    const u32 rw = (u32)(VIV_PROT_READ | VIV_PROT_WRITE);
+    TEST_EXPECT_EQ(sys_mmap_fixed_anon_for_proc(p, X + 24 * P, P, rw), ERR(T_E_NOMEM),
+                   "a fixed mapping into free space at the cap is refused");
+    TEST_EXPECT_EQ(count_vmas(p->as), vmas0 + 3u, "refused: nothing mapped");
+    TEST_EXPECT_EQ(sys_mmap_fixed_anon_for_proc(p, X + 16 * P, 2 * P, rw), ERR(T_E_NOMEM),
+                   "and one that begins in free space and ends in a mapping's head");
+    TEST_EXPECT_EQ(detach(p, X + 24 * P, P), (s64)0, "a removal of nothing needs no slot");
+    __atomic_store_n(&p->as->vma_count, (u32)PROC_VMA_MAX - 1u, __ATOMIC_RELAXED);
+    TEST_EXPECT_EQ(sys_mmap_fixed_anon_for_proc(p, X + 24 * P, P, rw), (s64)(X + 24 * P),
+                   "control: the last slot serves it");
+    TEST_EXPECT_EQ(sys_mmap_fixed_anon_for_proc(p, X + 24 * P, P, rw), (s64)(X + 24 * P),
+                   "and at the cap again it can be replaced");
+    TEST_EXPECT_EQ(detach(p, X + 24 * P, P), (s64)0, "it goes");
+    TEST_EXPECT_EQ(pages_of(p->as), pages, "and none of it cost a page");
     __atomic_store_n(&p->as->vma_count, saved, __ATOMIC_RELAXED);
     TEST_EXPECT_EQ(detach(p, X + 18 * P, P), (s64)0, "with headroom the middle cut proceeds");
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0 + 4u, "one more mapping");
