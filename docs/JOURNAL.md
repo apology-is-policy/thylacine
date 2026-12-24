@@ -22,6 +22,28 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 22:48Z-22:57Z): GPU buffers are paid for too
+
+The Mac was aux's again. corona/fund-weave is at 66b27c9a8, and nothing of this has booted.
+
+- **tapestryd's lines for a GPU buffer and for a guest ring take the word** that a surface's lines take.
+  One voucher pays for buffer after buffer, so the answer for a voucher that has too little left had to
+  be one of its own: ENOMEM, where a buffer's other refusals from the kernel are EIO.
+- **Mesa's client, which is what almost every GPU program uses, does its half in patch 0026.** The first
+  shape made a new voucher when the server said the old one was short. That is wrong twice: ENOMEM is
+  also the device's own answer, and a create that the device refused has spent the voucher without
+  saying so. So the client counts a buffer off before the answer, whatever it will be. It may count
+  too much and never too little, and the close gives the rest back.
+- **No Mesa tree is needed to test it.** The series creates the client's files, so
+  tools/test-warp-client.py makes them from the patches and runs them against the kernel's own rounding
+  function: 236 checks, ten planted faults, each red for its own reason, two seconds on every build.
+- **What is not shown.** The server's proof (`warp-prove fund`) needs a GL host and an image baked here.
+  Mesa's half is in no archive until the archives are built again, on a rented builder, which is the
+  operator's to spend; 0026 was applied to the files the series makes and not to a whole Mesa tree.
+
+Open: the same as below, less GPU buffers, plus those two runs.
+
+---
 ## 2026-12-24 (corona, 22:30Z-22:45Z): SDL pays too, and what a limit still does not bind
 
 The Mac was aux's throughout, so nothing of this has booted. corona/fund-weave is at ffdc6e9c8.
