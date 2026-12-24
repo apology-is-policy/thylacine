@@ -2032,7 +2032,10 @@ a span past `EXEC_USER_BURROW_TOP` (`-T_E_NOMEM`); the W-to-RW promotion
 `sys_mmap_fixed_anon_for_proc` return `burrow_map_fixed`'s `-T_E_*` (INVAL for
 the shape, ACCES for a CODE alias or a cut shared-in mapping, NOMEM for
 headroom or slab) where they answered a flat ENOMEM, and the anon arm's
-replaced Burrows are a chain, freed past the unlock.
+replaced Burrows are a chain, freed past the unlock. A writable file arm that
+fails after its copy gives back the copy's footprint, pages and pagemap nodes
+(`mmap_eager_unwind`; `demand_page.eager_copy_charge_pairing` asks it of a
+run with nodes and of one without).
 
 **The other window bounds.** `sys_burrow_attach_lazy_for_proc` and
 `sys_burrow_reserve_for_proc` admit any length up to the window: a lazy

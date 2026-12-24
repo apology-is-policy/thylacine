@@ -7781,19 +7781,19 @@ static s64 mmap_fixed_window(u64 addr, u64 length_raw, u32 pr,
 // read as zero, which is exactly what the untouched KP_ZERO slots already are.
 // Only a NEGATIVE read (I/O error, or a death-interruptible unwind) fails.
 //
-// Give back a populate's I-32 page charge and drop the Burrow. The exec twin is
-// lazy_populate_unwind (kernel/exec.c); the pairing lives beside the populate
-// rather than in each caller for the same #106/#130 reason it does there.
+// Give back what a populate charged and drop the Burrow: its footprint, which is the pages
+// and the pagemap nodes that index them, and which nothing but the populate has added to while
+// the Burrow is unmapped. The exec twin is lazy_populate_unwind (kernel/exec.c), whose address
+// space goes with the failure; the pairing lives beside the populate rather than in each caller
+// for the same #106/#130 reason it does there.
 // `exempt` is deliberately absent: addrspace_charge_pages COUNTS regardless of
 // exemption (exemption bypasses the CAP, not the accounting), so the uncharge
 // must be unconditional to stay paired.
-static void mmap_eager_unwind(struct AddrSpace *as, struct Burrow *b,
-                              size_t npages) {
-    if (npages > 0) {
-        spin_lock(&as->lock);            // the stated precondition of the counter ops
-        addrspace_uncharge_pages(as, (u32)npages);
-        spin_unlock(&as->lock);
-    }
+static void mmap_eager_unwind(struct AddrSpace *as, struct Burrow *b) {
+    u32 paid = burrow_lazy_footprint(b);
+    spin_lock(&as->lock);                // the stated precondition of the counter ops
+    addrspace_uncharge_pages(as, paid);
+    spin_unlock(&as->lock);
     burrow_unref(b);
 }
 
@@ -7824,14 +7824,14 @@ static struct Burrow *mmap_eager_copy(struct AddrSpace *as, bool exempt,
     // maps it, so the raw slot pointer cannot be freed under us.
     for (size_t slot = 0; slot < npages; slot++) {
         u8 *kva = (u8 *)burrow_lazy_slot_kva(b, slot);
-        if (!kva) { mmap_eager_unwind(as, b, npages); return NULL; }
+        if (!kva) { mmap_eager_unwind(as, b); return NULL; }
         size_t got = 0;
         while (got < (size_t)PAGE_SIZE) {
             long n = sp->dev->read(sp, kva + got, (long)(PAGE_SIZE - got),
                                    (s64)(offset + slot * PAGE_SIZE + got));
             // The reachable failure: a 9P I/O error, or a death-interruptible
             // unwind partway through a multi-page copy.
-            if (n < 0) { mmap_eager_unwind(as, b, npages); return NULL; }
+            if (n < 0) { mmap_eager_unwind(as, b); return NULL; }
             if (n == 0) goto eof;                          // past the data
             got += (size_t)n;
         }
@@ -7969,7 +7969,7 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
     // not, so the writable arm unwinds it here; the Image-cache arm populated
     // nothing and owes nothing.
     if (rc != 0 && writable) {
-        mmap_eager_unwind(p->as, b, (size_t)(length / PAGE_SIZE));
+        mmap_eager_unwind(p->as, b);
         return (s64)rc;                              // the surgery's -T_E_* (B-1a')
     }
     burrow_unref(b);
