@@ -276,7 +276,7 @@ struct larder {
     u32                       page_nbuckets; // pow2, ~= 2*page_cap (open-chain hash)
     u32                       page_used;     // free-cursor: next never-used slot (fill phase)
     u32                       page_hand;     // CLOCK hand (eviction once cap-full, and the pool's reclaim)
-    u32                       page_bufs;     // slots that hold a buffer
+    u32                       page_bufs;     // slots that hold a buffer (written under lock; atomic)
     s32                      *page_qhash;    // heap qid_path-only bucket heads (page_qnbuckets); -1 empty
     u32                       page_qnbuckets;// pow2; the F3 O(pages-of-file)-invalidate index
     // Diagnostics (hit-rate measurement for the L1f bench; not load-bearing).
@@ -311,7 +311,7 @@ struct larder {
 // Initialize an embedded Larder (memset-equivalent + lock init). No teardown --
 // the inline array frees with its owning p9_client.
 void larder_init(struct larder *l);
-// A session without the system at both ends: its tables and pages come from the user pool, on
+// A session without the system at both ends, or whose server was declared foreign: its tables and pages come from the user pool, on
 // the account of whoever fills them, what that refuses is not cached, and the pool takes the
 // pages back before it refuses anybody else. Said before the first fill; ends at
 // larder_destroy.

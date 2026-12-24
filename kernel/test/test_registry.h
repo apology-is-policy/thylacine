@@ -2837,6 +2837,7 @@ void test_larder_forget_one_slot_per_key(void);
 void test_larder_forget_full_page_table(void);
 void test_larder_a_users_is_user_memory(void);
 void test_larder_gives_way(void);
+void test_larder_most_gives_first(void);
 void test_9p_client_rlerror_ebadf_reads_eio(void);
 void test_9p_client_loom_create_session_ends(void);
 void test_9p_client_loom_create_mode(void);

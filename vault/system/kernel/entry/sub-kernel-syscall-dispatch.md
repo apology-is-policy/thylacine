@@ -1030,6 +1030,10 @@ cape's two words:
   `sys_srv_post_perm_ok` admits it with either mode: the cape's byte-mode
   rule protects an authority, and a label grants none.
 
+The label grants nothing, and one thing in the kernel does read it: a session that
+carries it, or the cape, caches in the user pool even when the system attached it
+([[sub-kernel-larder]], "Whose memory").
+
 `spoor_create_install`'s devsrv branch hands the bit to
 `devsrv_post_listener` as `remote`. The pipe inner stamps
 `p9_client_set_remote` after the cape and before `p9_attached_root_spoor`

@@ -494,10 +494,13 @@ void test_sys_attach_9p_whose_cache(void) {
     struct pa_seen user = pipe_attach(0);
     g_pa_principal = PRINCIPAL_SYSTEM;
     struct pa_seen system = pipe_attach(0);
+    struct pa_seen caped  = pipe_attach(SYS_ATTACH_9P_CAPE);
+    struct pa_seen remote = pipe_attach(SYS_ATTACH_9P_REMOTE);
     g_pa_principal = 0x1234u;
-    TEST_ASSERT(user.attached && system.attached, "both attach");
+    TEST_ASSERT(user.attached && system.attached && caped.attached && remote.attached, "each attaches");
     TEST_ASSERT(user.pooled, "a user's session caches in the user pool");
-    TEST_ASSERT(!system.pooled, "control: the system's in the reserve");
+    TEST_ASSERT(caped.pooled && remote.pooled, "so does the system's with a server it calls foreign");
+    TEST_ASSERT(!system.pooled, "control: the system's own in the reserve");
 }
 
 // The session itself, some 70 KiB of the kernel's memory, is the attacher's to pay for.

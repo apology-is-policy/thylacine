@@ -2850,9 +2850,15 @@ void test_9p_srvconn_transport_whose_cache(void) {
         g_sc_server_is_system = (i & 2) != 0;
         r[i] = sc_srv_syscall_attach(false, 0, &ret[i]);
     }
+    s64 foreign_ret[2];                         // the system at both ends still
+    struct sc_cape_seen caped  = sc_srv_syscall_decl_attach(true, false, 0, &foreign_ret[0]);
+    struct sc_cape_seen remote = sc_srv_syscall_decl_attach(false, true, 0, &foreign_ret[1]);
     g_sc_principal        = 0x1234u;
     g_sc_server_is_system = false;
     for (int i = 0; i < 4; i++) TEST_ASSERT(ret[i] >= 0 && r[i].attached, "each attaches");
+    TEST_ASSERT(foreign_ret[0] >= 0 && caped.attached && foreign_ret[1] >= 0 && remote.attached,
+                "so do the two with a relay");
+    TEST_ASSERT(caped.pooled && remote.pooled, "a relay of a foreign server's words caches in the pool");
     TEST_ASSERT(r[0].pooled, "a user's session caches in the user pool");
     TEST_ASSERT(r[1].pooled, "so does the system's session with a user's server");
     TEST_ASSERT(r[2].pooled, "and a user's with the system's server");

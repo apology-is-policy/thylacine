@@ -18,8 +18,8 @@ pool, `alloc_user_pages_spare`/`free_pages` (the lazy entry arrays, the per-slot
 4 KiB page buffers): a CPU's magazine lock for a block of order 0 or 9, then the buddy
 zone's, and the slab's ([[lock-kmem-cache]]) when the last page of a dead account
 frees the account. All are leaves. Above it stands `g_pooled_lock` (larder.c), which
-guards the list of the sessions on the pool: `larder_reclaim` holds it over its walk and
-takes one `l->lock` at a time. An allocator's caller may hold `as->lock` there, and nobody
+guards the list of the sessions on the pool: `larder_reclaim` holds it while it compares
+them (`page_bufs`, read without their locks) and takes one `l->lock` at a time. An allocator's caller may hold `as->lock` there, and nobody
 may hold an `l->lock`, which is why a fill never reclaims. One edge comes down to it: `c->lock` -> `l->lock`, where an op that lost its
 owner forgets the Larder (9p_client.c, three sites, one store each). Nothing takes them
 the other way (an RPC that takes

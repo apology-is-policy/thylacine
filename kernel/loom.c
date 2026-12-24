@@ -3665,6 +3665,7 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
     struct loom_fanin fs;
     loom_fanin_init(&fs, &r);
     struct loom_fanin_wait both = { &pw, &fs };
+    bool woken = false;
 
     for (;;) {
         // SQPOLL ring: the kthread is the SOLE driver (rearm / admit / pump). A
@@ -3688,6 +3689,9 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
             spin_unlock(&l->lock);
             if (sq_ready >= min_complete) break;
             if (!sq_more)                 break;
+            // Woken for nothing: a program whose slots the kthread drops one after the other can
+            // do that without end.
+            if (woken) (void)sched_yield_hint();
 
             pw.ready = false;
             bool sq_sleep;
@@ -3705,10 +3709,9 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
             int ss = sleep(&r, loom_cqw_cond, &pw);
             poll_waiter_list_unregister(&pw);
             if (ss == SLEEP_INTR) break;   // #811: ENTER caller's Proc group-terminating
-            // sleep() asks about death behind its cond alone, and a program whose slots the
-            // kthread drops one after the other can keep the flag set.
+            // sleep() asks about death behind its cond alone, and those wakes can keep that true.
             if (thread_die_pending(current_thread())) break;
-            (void)sched_yield_hint();
+            woken = true;
             continue;                       // woken by a posted CQE -> re-sample
         }
 

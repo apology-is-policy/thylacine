@@ -514,12 +514,14 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     if (att->client) {
         p9_client_set_ends(att->client, cn->peer_principal, cn->server_principal);
         p9_client_set_server(att->client, srvconn_server_stripes(cn));
-        // The server's word fills the cache, so both ends have to be the system's: login
-        // attaches a home that a proxy running as the user serves.
-        if (!proc_resource_exempt(who) || cn->server_principal != PRINCIPAL_SYSTEM)
+        // The server's word fills the cache, so both ends have to be the system's, and the
+        // far one not a relay of somebody else's: login attaches a home that a proxy running
+        // as the user serves.
+        if (!proc_resource_exempt(who) || cn->server_principal != PRINCIPAL_SYSTEM ||
+            srvconn_cape(cn) || srvconn_remote(cn))
             larder_use_pool(&att->client->larder);
-        p9_attached_take_charge(att, &charge);
     }
+    p9_attached_take_charge(att, &charge);
 
     // B1 per-attach loose mode (I-38 opt-in), the identity cape and the remote
     // declaration: stamped on the still-private client BEFORE the root Spoor

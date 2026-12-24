@@ -50,8 +50,9 @@ and `p9_closer.dying_last_close_with_cache_keep`.
 ends: the attaching Proc (`who`) is exempt and the conn's poster is
 `PRINCIPAL_SYSTEM`. The attacher alone is the wrong question. Login attaches a user's
 home as the system, and a proxy that runs as the user serves it (audit round 9, F1).
-A pipe attach does not know its server, so in `sys_attach_9p_for_proc` the attacher
-decides. The rest of the rule is [[sub-kernel-larder]]'s ("Whose memory").
+Nor is a poster enough that marked its service with the cape or as remote: it relays a
+foreign server. A pipe attach does not know its server, so in `sys_attach_9p_for_proc` the
+attacher decides, and the system's own cape or remote flag puts the session on the pool. The rest of the rule is [[sub-kernel-larder]]'s ("Whose memory").
 
 **The session itself.** The client with its inline buffer, the receive buffer and a bulk
 session's send buffer are `kmalloc` blocks, about 70 KiB for the smallest. An unexempt

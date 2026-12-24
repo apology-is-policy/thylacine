@@ -351,7 +351,8 @@ split) is beneath the model and pinned by the kernel tests.
 ## Whose memory
 
 A session with the system at both ends caches in the kernel's reserve, which was
-sized for it ([[sub-kernel-mm-phys]]). Any other session has a server that says what
+sized for it ([[sub-kernel-mm-phys]]), unless the server was declared foreign (the cape or
+the remote mark): then it relays somebody else's words. Any other session has a server that says what
 its owner likes: two pipes and no capability serve one, the server's own answer
 makes a file cacheable, and there is no limit on how many sessions there are. So
 both attaches ([[sub-kernel-ninep-attach]], `sys_attach_9p_for_proc`) call
@@ -366,16 +367,19 @@ after its hashes, so that a pool with little left refuses it cheaply on every fi
 
 **The pool takes the pages back.** They are copies, so an allocation is not refused while
 a user's session still holds one. `larder_reclaim`, the pool's step after the idle images
-([[sub-kernel-mm-phys]]), walks the sessions on the pool (`g_pooled_lock`, then one
-`l->lock` at a time) and moves each CLOCK hand: a buffer that an empty slot kept goes
+([[sub-kernel-mm-phys]]), takes from the session on the pool that holds the most, again and
+again until it has what is wanted (`g_pooled_lock`, then one `l->lock` at a time): taken in
+the order they came, one hoard would outlive everybody's few pages. It counts by session,
+so a hoard spread over many of them looks small. Within a session it moves the CLOCK hand: a buffer that an empty slot kept goes
 first, a page read since the hand last came by gets one more round, and a slot that
-loses its buffer leaves both indexes. `page_bufs` counts the buffers, so a session
-without any costs one look. `larder_destroy` leaves the list before it frees, so no
+loses its buffer leaves both indexes. `page_bufs` counts the buffers, written under
+`l->lock` and compared without it, so a session without any costs one look. `larder_destroy` leaves the list before it frees, so no
 reclaim can reach a dying session. Nobody holds an `l->lock` when it asks: a fill takes
 spare pages alone. The tables stay with the session, some 3 MiB when all three are in use.
 
-Witnesses: `larder.a_users_is_user_memory`, `larder.gives_way`,
-`sys_attach_9p.whose_cache`, `9p_srvconn_transport.whose_cache` (all four pairs of ends).
+Witnesses: `larder.a_users_is_user_memory`, `larder.gives_way`, `larder.most_gives_first`,
+`sys_attach_9p.whose_cache`, `9p_srvconn_transport.whose_cache` (all four pairs of ends, and
+both marks).
 No test shows the order of a table's blocks.
 
 ## Error paths

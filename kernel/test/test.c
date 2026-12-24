@@ -3393,6 +3393,7 @@ struct test_case g_tests[] = {
     { "larder.forget_full_page_table", test_larder_forget_full_page_table, false, NULL },
     { "larder.a_users_is_user_memory", test_larder_a_users_is_user_memory, false, NULL },
     { "larder.gives_way",              test_larder_gives_way,              false, NULL },
+    { "larder.most_gives_first",       test_larder_most_gives_first,       false, NULL },
     { "9p_client.weftio",              test_9p_client_weftio,              false, NULL },
     { "9p_client.mkdir",               test_9p_client_mkdir,               false, NULL },
     { "9p_client.unlinkat",            test_9p_client_unlinkat,            false, NULL },

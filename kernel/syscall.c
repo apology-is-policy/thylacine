@@ -3171,7 +3171,8 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
     u32 attacher = __atomic_load_n(&p->principal_id, __ATOMIC_ACQUIRE);
     p9_attached_set_ctl_owners(att, attacher, PRINCIPAL_INVALID);
     p9_client_set_ends(att->client, attacher, PRINCIPAL_INVALID);
-    if (!proc_resource_exempt(p)) larder_use_pool(&att->client->larder);
+    // The system answers for the server it attaches here, unless it says that it is foreign.
+    if (!proc_resource_exempt(p) || cape || remote) larder_use_pool(&att->client->larder);
 
     // The identity cape and the remote declaration: stamped on the still-private
     // client before the root Spoor exists (the handle publication below orders

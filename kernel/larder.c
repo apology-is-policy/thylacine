@@ -8,8 +8,8 @@
 #include "../mm/slub.h"   // kmalloc / kfree for the L1e page-buffer pool
 
 // A session with the system at both ends caches in the reserve, which was sized for it. Any
-// other can have a server that says what its owner likes, so its tables and pages are user
-// memory, and what the pool refuses is not cached. Both leave l->lock a near-leaf. A table's
+// other can have a server that says what its owner likes, a user's or a foreign machine's, so
+// its tables and pages are user memory, and what the pool refuses is not cached. Both leave l->lock a near-leaf. A table's
 // zeroed array is asked for last: a pool with little left refuses a session on every fill, and
 // should not have the array zeroed for each.
 static unsigned mem_order(size_t bytes) {
@@ -795,9 +795,12 @@ static s32 page_clock_evict_locked(struct larder *l) {
     return (s32)l->page_hand;               // fallback (all ref-set race; take current)
 }
 
+// Written under l->lock; larder_reclaim compares the sessions' without it.
+static void page_bufs_set(struct larder *l, u32 n) { __atomic_store_n(&l->page_bufs, n, __ATOMIC_RELAXED); }
+
 static u8 *page_buffer_locked(struct larder *l) {
     u8 *at = mem_alloc(l, LARDER_PAGE_SIZE, 0);
-    if (at) l->page_bufs++;
+    if (at) page_bufs_set(l, l->page_bufs + 1u);
     return at;
 }
 
@@ -819,22 +822,33 @@ static u32 pages_give_back_locked(struct larder *l, u32 want) {
         e->valid = false;
         mem_free(l, e->page, LARDER_PAGE_SIZE);
         e->page = NULL;
-        l->page_bufs--;
+        page_bufs_set(l, l->page_bufs - 1u);
         got++;
     }
     return got;
 }
 
 // The pool's step before it refuses an allocation (capacity_set_reclaim): a cached page can
-// be read again, and what is asked for cannot wait. A fill never comes here
+// be read again, and what is asked for cannot wait. The session that holds the most gives
+// first, so that nobody's hoard outlives another's few pages. A fill never comes here
 // (alloc_user_pages_spare), so no caller holds an l->lock.
 static u32 larder_reclaim(u32 want) {
-    u32 got = 0;
+    u32 got = 0, gave = 1;
     spin_lock(&g_pooled_lock);
-    for (struct larder *l = g_pooled; l && got < want; l = l->pooled_next) {
-        spin_lock(&l->lock);
-        got += pages_give_back_locked(l, want - got);
-        spin_unlock(&l->lock);
+    while (got < want && gave) {
+        struct larder *most = NULL;
+        u32 bufs = 0;
+        gave = 0;
+        for (struct larder *l = g_pooled; l; l = l->pooled_next) {
+            u32 n = __atomic_load_n(&l->page_bufs, __ATOMIC_RELAXED);
+            if (n > bufs) { bufs = n; most = l; }
+        }
+        if (most) {
+            spin_lock(&most->lock);
+            gave = pages_give_back_locked(most, want - got);
+            spin_unlock(&most->lock);
+        }
+        got += gave;
     }
     spin_unlock(&g_pooled_lock);
     return got;
@@ -1244,7 +1258,7 @@ void larder_destroy(struct larder *l) {
         l->page_qnbuckets = 0;
         l->page_used = 0;
         l->page_hand = 0;
-        l->page_bufs = 0;
+        page_bufs_set(l, 0);
     }
     spin_unlock(&l->lock);
 }
