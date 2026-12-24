@@ -22,6 +22,30 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 18:22Z-18:43Z): the table grew under me, and the rest of the claims
+
+- main landed 46bbaa84f while I was about to edit the handle table: the table grows by blocks
+  now, and the two shared Rust forks moved, so a tree from before it does not bake. Both of my
+  waiting branches took the merge first: corona/transcript-text (331ba3a8b; one list and two
+  rendered views in conflict; the branch's 343 lines in the compositor's server are the same
+  before and after; 170 + 670 host tests pass) and corona/async-memory (37a7e8bd7).
+- **The rest of MM-2's step (b) is written (c57a54e38):** open waterholes and hyphae, files in
+  offers, a fork's copy and a spawn's files. One hook, Dev.held, gives both the pages and the
+  place of the claims.
+- **A flaw in my own design, found by reading the box's counter.** The note said the second look
+  finds the offer by its number, "numbers never repeat". They never repeat in one box. Another
+  hypha's end put at the same handle number between the looks has a box of its own, where the
+  same number can wait: the call would have installed files nobody had accepted. The claim holds
+  the end it looked at and asks for that box and side again. A test swaps the end both ways.
+- main's own retry loop in the same function has no such hole: it asks everything again,
+  acceptance included, so it is as if the call had come later.
+- The cheapest test was a stronger question in the tests there are. Each fixture Proc of the
+  hypha and offer tests has an account of its own, and every check of the held count (over a
+  hundred) now asks that the claims cost the same.
+- Checked: syntax with the kernel's flags (214 files, 83 without tests), the claim on the host
+  (4.2 million comparisons, 42 of 42 planted faults red), four checkers. **Nothing of MM-2 is
+  built whole or booted**; the model lacks the new step; dossiers and the audit are owed.
+
 ## 2026-12-24 (aux): a handle table that grows, a program born in its job, std's Command, and a file server that stops when it is told
 
 Run on the Mac runner arc, on main 0d9ba435c, on top of Leda's B-4. Opus 5.6. It codes the votes M116, M121 (101), M122 and what Rust's `Command` needed, and it found and fixed a defect in Stratum that Quit will depend on.
