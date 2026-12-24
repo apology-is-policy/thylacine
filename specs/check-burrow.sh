@@ -11,8 +11,10 @@
 # judged on the ledger alone, on the refund (RefundExactlyOnce).
 #
 # What this script CANNOT see, said so the green reads no larger: the model's
-# drops are all the payer's own, and shared_out is not modelled -- the kernel
-# tests (test_burrow.c's settled-drop tests) are their witness.
+# drops are all the payer's own and it has one space, so neither shared_out nor
+# the payer's last mapping of a region others map is modelled -- the kernel tests
+# (test_burrow.c's settled-drop tests, test_addrspace.c's two about a block) are
+# their witness.
 set -u
 cd "$(dirname "$0")"
 export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"

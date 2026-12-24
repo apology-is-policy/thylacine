@@ -427,6 +427,7 @@ static int exec_map_segment(struct AddrSpace *as, bool exempt, const void *blob,
         return rc == -(int)T_E_NOMEM ? rc : -1;   // a refused VMA is a resource refusal too
     }
 
+    if (!sparse) vma_paid_whole_in(as, g.floor);
     // Drop the caller-held handle. mapping_count=1 (from vma_alloc)
     // keeps the BURROW alive; freed at proc_free's vma_drain when
     // mapping_count drops to 0 (and handle_count is 0).
@@ -1155,6 +1156,7 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
         (void)lazy_populate_unwind(as, b, paid);
         return rc == -(int)T_E_NOMEM ? rc : -1;   // a refused VMA is a resource refusal too
     }
+    if (!sparse) vma_paid_whole_in(as, g.floor);
     burrow_unref(b);
     return 0;
 }

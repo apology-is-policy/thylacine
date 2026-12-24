@@ -1615,6 +1615,7 @@ struct test_case g_tests[] = {
     { "weft.map_binding_lifetime",        test_weft_map_binding_lifetime,     false, NULL },
     { "weft.share_cap_gate",              test_weft_share_cap_gate,           false, NULL },
     { "weft.share_rejects_plain_dma",     test_weft_share_rejects_plain_dma,  false, NULL },
+    { "weft.share_gives_what_it_has",     test_weft_share_gives_what_it_has,  false, NULL },
     { "weft.weave_share_and_claim",       test_weft_weave_share_and_claim,    false, NULL },
     { "weft.gpu_bo_share_and_claim",      test_weft_gpu_bo_share_and_claim,   false, NULL },
     { "weft.unshare_disarm",              test_weft_unshare_disarm,           false, NULL },
@@ -1971,6 +1972,10 @@ struct test_case g_tests[] = {
                                        test_addrspace_proc_alloc_in_shares, false, NULL },
     { "addrspace.overrefund_is_counted",
                                        test_addrspace_overrefund_is_counted, false, NULL },
+    { "addrspace.a_block_goes_back_with_the_last_mapping",
+      test_addrspace_a_block_goes_back_with_the_last_mapping, false, NULL },
+    { "addrspace.a_region_shared_out_is_paid_for_to_the_last",
+      test_addrspace_a_region_shared_out_is_paid_for_to_the_last, false, NULL },
     { "proc.rfork_rfmem_refuses_without_addrspace",
                                        test_proc_rfork_rfmem_refuses_without_addrspace, false, NULL },
     { "fork.frame_init",               test_fork_frame_init,               false, NULL },
@@ -2170,6 +2175,7 @@ struct test_case g_tests[] = {
     { "loom.ring_charge_balance",        test_loom_ring_charge_balance,        false, NULL },
     { "loom.regbuf_charge_balance",      test_loom_regbuf_charge_balance,      false, NULL },
     { "loom.regbuf_foreign_charge_not_refunded", test_loom_regbuf_foreign_charge_not_refunded, false, NULL },
+    { "loom.a_block_it_writes_is_not_forked", test_loom_a_block_it_writes_is_not_forked, false, NULL },
     { "loom.post_cqe_back_pressure",     test_loom_post_cqe_back_pressure,     false, NULL },
     { "loom.post_cqe_ignores_hostile_header", test_loom_post_cqe_ignores_hostile_header, false, NULL },
     { "loom.dup_rejected",               test_loom_dup_rejected,               false, NULL },
@@ -5317,6 +5323,8 @@ void test_run_all(void) {
             if (!current_test->failed)
                 test_fail("test left a handle table's growth hook armed (see GROW-HOOK-ARMED)");
         }
+        if (handle_refuse_install_disarm_for_test() && !current_test->failed)
+            test_fail("test left a refused install armed, which the next open would have met");
 
         // A charge and its return no longer pair. Nothing else would say so, because at
         // MM-1 no decision reads this ledger.

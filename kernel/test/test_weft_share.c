@@ -37,6 +37,7 @@
 #include <thylacine/dma_handle.h>   // G-2: the weave mint + kobj live count
 #include <thylacine/proc.h>
 #include <thylacine/types.h>
+#include <thylacine/vdso.h>
 #include <thylacine/vma.h>
 #include <thylacine/weft.h>
 #include <thylacine/pci_handle.h>   // V-2: synthetic KObj_PCI for the hostmem test
@@ -208,6 +209,52 @@ void test_weft_syscall_share(void) {
         "ring frees once the pin + the mapping both drop");
 
     drop_proc(netd);
+}
+
+// A share is claimed read-write and whole, so it is offered from a mapping that is both:
+// not the kernel's clock page, nor a piece, nor what may only be read. And what was offered
+// can no more be shared by a fork as a block that nobody writes.
+void test_weft_share_gives_what_it_has(void) {
+    struct Proc *netd = make_proc();
+    struct Proc *other = make_proc();       // the clock page alone, so that no fork below meets it
+    TEST_ASSERT(netd != NULL && other != NULL && vdso_clock_burrow() != NULL, "two Procs, and the clock page");
+    netd->caps = other->caps = CAP_HW_CREATE;
+    const u64 size = 2u * PAGE_SIZE;
+    const bool clock = burrow_map(other, vdso_clock_burrow(), WEFT_TEST_VA, PAGE_SIZE, VMA_PROT_READ) == 0;
+    const s64 page = sys_weft_share_for_proc(other, WEFT_TEST_VA, PAGE_SIZE);
+    const s64 va = sys_burrow_attach_for_proc(netd, size);
+    s64 piece = 0, only = 0, id = -1;
+    bool ok = clock && va > 0;
+    if (ok) {
+        ok    = burrow_protect_in(netd->as, false, (u64)va + PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false) == 0;
+        piece = sys_weft_share_for_proc(netd, (u64)va, size);
+        ok    = ok && burrow_protect_in(netd->as, false, (u64)va, size, VMA_PROT_READ, false) == 0;
+        only  = sys_weft_share_for_proc(netd, (u64)va, size);
+        ok    = ok && burrow_protect_in(netd->as, false, (u64)va, size, VMA_PROT_RW, false) == 0;
+    }
+    // Sealed and never offered, a fork shares it. Offered first, not.
+    struct Proc *still = make_proc();
+    const s64 vs = still ? sys_burrow_attach_for_proc(still, size) : -1;
+    ok = ok && vs > 0 && burrow_protect_in(still->as, false, (u64)vs, size, VMA_PROT_READ, true) == 0;
+    struct AddrSpace *kid = ok ? addrspace_clone(still->as, false) : NULL;
+    if (ok) id = sys_weft_share_for_proc(netd, (u64)va, size);
+    ok = ok && burrow_protect_in(netd->as, false, (u64)va, size, VMA_PROT_READ, true) == 0;
+    struct AddrSpace *torn = ok ? addrspace_clone(netd->as, false) : NULL;
+    const bool shared = kid != NULL, forked = torn != NULL;
+    if (kid)  { vma_drain_in(kid);  addrspace_unref(kid); }
+    if (torn) { vma_drain_in(torn); addrspace_unref(torn); }
+    if (id > 0) (void)weft_share_unregister(netd, (u64)id);
+    drop_proc(still);
+    drop_proc(other);
+    drop_proc(netd);
+
+    TEST_ASSERT(ok, "the clock page, and two blocks of two pages");
+    TEST_EXPECT_EQ(page, -1, "the kernel's clock page is not the caller's to give away");
+    TEST_EXPECT_EQ(piece, -1, "nor a piece of a block for the whole");
+    TEST_EXPECT_EQ(only, -1, "nor what the caller itself may only read");
+    TEST_ASSERT(id > 0, "a whole mapping that it may write is");
+    TEST_ASSERT(shared, "a sealed block is shared by a fork");
+    TEST_ASSERT(!forked, "but not one that was offered, which others may write");
 }
 
 void test_weft_map_binding_lifetime(void) {
