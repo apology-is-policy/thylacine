@@ -478,7 +478,7 @@ kills each peer.
 **An async submit cannot wait, so a shortage is its retryable error (NP-4b,
 2026-09-28).** `p9_client_submit_async` checks the async share and the op
 share BEFORE it builds (ARCH 21.11 part 2: async ops -- Loom ring ops, the
-dev9p poll arm and snapshot -- hold at most `P9_ASYNC_MAX` tags, marked with
+dev9p poll arm and snapshot -- hold at most a quarter of the table's tags, marked with
 `p9_session_mark_async` after the build), and on a send that meets a full ring
 (`P9_TRANSPORT_EAGAIN`) it drops the registration and takes the op back whole with
 `p9_session_retract_unsent` (the tag, and the fid a Tclunk unbound at
@@ -499,7 +499,15 @@ built). Until then a full pool failed every sync op but the clunks with
 `-EIO` at the build (against ARCH 21.5), and nothing above the client
 retries: a write-behind flush that met a full pool dropped its data, with no
 close to report it. The wait ends because the reader frees a tag when it
-reads the reply (part 4 above). Witness: `9p_client.full_pool_sync_op_gets_a_tag`
+reads the reply (part 4 above). Where memory alone keeps the table from growing
+(`p9_session_wants_memory`) the wait has a deadline of 100 ms and asks again: `again` in
+`client_pump_or_park_locked`, which a parked waiter passes to its sleep and the reader to
+`client_room_or_reply_locked`, so that it does not sit in a recv no reply will end. A lapse
+leaves the reader's role unread and signals progress. Witness:
+`9p_client.tag_wait_asks_for_memory`. An async submit with `no_wait` set (a poll's arm, under
+`g_dev9p_poll_lock`) lets the table grow out of free memory alone, and
+`p9_client_async_prepare` makes room before that lock: `9p_client.async_growth_under_a_lock`.
+Witness of the wait: `9p_client.full_pool_sync_op_gets_a_tag`
 (the op share lowered to 64; an async-clunk burst of 70 fills it; a sync walk
 then gets a tag; RED before, `-EIO`). Since TP-3 the table grows past 64 and a
 burst alone fills nothing (`9p_client.tag_table_grows`: 70 clunks hold 70
@@ -538,8 +546,8 @@ reported EINTR. `client_flush_wait` now marks the rpc `noted`: the note stays
 pending until the EL0-return tail, so every later wait for the op is killable
 only (`sleep`, and `reader_recv_frame` with `caught_ok=false`), or it would
 only interrupt again (the claim is the thread's to re-take). The rpc KEEPS
-registration. It stages the Tflush -- with no flush tag (a chunk allocation
-failed; the headroom of ARCH 21.11 part 2 otherwise always has one) it makes one unit of
+registration. It stages the Tflush -- with no flush tag (a reserved table that is
+full; the headroom of ARCH 21.11 part 2 otherwise always has one) it makes one unit of
 progress at a time and re-checks its own reply after each, because this op is
 on the wire and a pump can demux its answer, so `client_drain_until_free_tag`,
 which waits only for a free tag, would read on past it. A unit is a pump

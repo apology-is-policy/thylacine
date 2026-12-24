@@ -220,9 +220,9 @@ VERSIONED; syntax alone is not protocol agreement.
 **Tag table (2026-10-07, ARCH 21.11, `dec-2026-10-07-tag-pool`)**: tag value
 == table index, tags 0..0xFFFE (`P9_TAG_LIMIT`). Chunk 0 (`tags0`,
 `P9_TAG_CHUNK` = 64 entries) lives in the session; `alloc_tag` takes the
-lowest inactive entry and, when every entry is held, `grow` kmallocs the next
+lowest inactive entry and, when a share is full, `grow` allocates the next
 64-entry chunk (`KP_ZERO`; the 1024-pointer directory with the first one)
-under the client's spinlock -- kmalloc never sleeps -- and keeps it until
+under the client's spinlock -- no allocation there sleeps -- and keeps it until
 `p9_session_destroy` frees it. A failed allocation is no free tag, never an
 error. Each chunk counts its active entries, so `alloc_tag` skips full chunks
 and `next_active` skips idle ones: a walk over a grown table costs what is in
@@ -230,22 +230,25 @@ flight. Each chunk also counts its sync-owned entries (`n_sync`: an owner on an
 entry not counted as async), kept by `set_owner`, `mark_async` and
 `clear_outstanding`; the client's reader handoff walks only those, so thousands
 of async ops in flight do not lengthen it (audit r1 F1). The table never
-shrinks: a session that once held 16384 deferred async ops keeps its 256 chunks
-(about 1 MiB) until destroy, at most 1023 chunks and the directory (about
+shrinks: a session that once held 16384 deferred async ops keeps its 1024 chunks
+(about 4 MiB) until destroy, at most 1023 chunks and the directory (about
 4 MiB), charged to no Proc -- bounded, so I-32 holds.
 
-The shares (part 2): an op (any T but Tflush) is admitted only while
-`n_active - n_flush < ops_max` (`P9_OPS_MAX` = 32767); a Tflush takes any
-free entry. A victim has at most one Tflush and keeps its tag until the
-Rflush, so flushes never outnumber ops and `2 * P9_OPS_MAX <= P9_TAG_LIMIT`
-(a `_Static_assert`) leaves a Tflush a tag always, short of a failed chunk
-allocation. That headroom is the unreserved table's: a reservation can cap
-`tag_limit` below `2 * ops_max` (the private engine's does), and that engine
-sends no Tflush. Async ops (`mark_async`, `n_async`) are admitted by the client
-only while `n_async < async_max` (`P9_ASYNC_MAX` = 16384). `ops_max`,
-`async_max` and `tag_limit` are session fields set from the constants at
-init; tests lower them (a `tag_limit` at the share stands in for a failed
-allocation). Back-pressure still surfaces as a send-side `-1`, never a silent
+The shares (part 2) are of the table as it stands (`share_room`): an op (any T
+but Tflush) is admitted only while `n_active - n_flush` is below half of the
+tags the table has and below `ops_max` (`P9_OPS_MAX` = 32767), and a full share
+grows the table by a chunk first; a Tflush takes any free entry. A victim has at
+most one Tflush and keeps its tag until the Rflush, so flushes never outnumber
+ops and a Tflush finds a tag always, also in a table that memory does not let
+grow. A table at `tag_limit` is bounded by the constants alone
+(`2 * P9_OPS_MAX <= P9_TAG_LIMIT`, a `_Static_assert`, keeps the headroom of a
+whole one); a reservation caps `tag_limit` low (the private engine's does), and
+that engine sends no Tflush. Async ops (`mark_async`, `n_async`) are admitted by
+the client only while `p9_session_async_room` says so: below a quarter of the
+table and `async_max` (`P9_ASYNC_MAX` = 16384), growing it the same way.
+`ops_max`, `async_max` and `tag_limit` are session fields set from the constants
+at init; tests lower them (a `tag_limit` at the share stands in for a reserved
+table). Back-pressure still surfaces as a send-side `-1`, never a silent
 overwrite; above it the client waits for a tag ([[sub-kernel-ninep-client]]).
 
 Each entry also carries the client's registration (`owner`, which replaced
@@ -388,10 +391,14 @@ sites, [[sub-kernel-ninep-attach]]), makes both tables grow in the user pool, on
 of whoever makes them grow (`table_alloc`, `alloc_user_bytes` in [[sub-kernel-mm-phys]]). The
 pool reclaims before it refuses, under `c->lock`: a user's 65th open file may cost somebody's
 cached page, not an error. Refused, a tag is waited for (64 are in the session itself) and a
-walk waits or answers ENOMEM. A session that has already grown keeps the kernel's memory, so
+walk waits or answers ENOMEM. What a growth may take is its caller's to say (`enum p9_grow`,
+audit round 13): the TCB's walk or op is never refused (`P9_GROW_EXEMPT`; a clunk is not the
+TCB's, since closers send them for everybody), and a submit under a lock that others need
+takes only what is free (`P9_GROW_SPARE`). `p9_session_wants_memory` tells a full share that
+memory alone keeps from growing from one at its cap; the client's wait asks again by it. A session that has already grown keeps the kernel's memory, so
 a free always matches its allocation. Loom's service sessions reserve their tables up front
 and are charged there. Tests: `9p_session.tables_are_paid_for`, `9p_session.tables_in_a_full_pool`,
-and both `whose_cache` tests ask the mark.
+`9p_session.shares_follow_the_table`, and both `whose_cache` tests ask the mark.
 
 ## Data structures
 

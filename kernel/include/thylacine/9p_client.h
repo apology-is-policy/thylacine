@@ -188,7 +188,9 @@ struct p9_rpc {
     struct p9_reply_into       into;
     // The caller may not wait for the server (a clunk from a thread no kill
     // reaches): where it would wait for a free tag or for room in the
-    // request ring, it is refused with nothing on the wire instead.
+    // request ring, it is refused with nothing on the wire instead. On an async
+    // submit: the submitter holds a lock others need, so the table grows out of
+    // what memory is free now (p9_client_async_prepare before that lock).
     bool           no_wait;
 };
 
@@ -900,6 +902,10 @@ typedef int (*p9_session_build_fn)(struct p9_session *s, u8 *out, size_t cap,
 // (-P9_E_INVAL) WITHOUT firing a callback -- nothing was taken over.
 int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
                            p9_session_build_fn build, void *build_ctx);
+
+// Room for one async op more in the session's tables, if memory allows: what the
+// pool reclaims for it is reclaimed here. Promises nothing to the submit.
+void p9_client_async_prepare(struct p9_client *c);
 
 // Bind a fresh, unpublished client to caller-owned progress storage; queues
 // version without I/O. No peer wait. Borrow ends only at client destruction.

@@ -91,22 +91,24 @@
 
 // The tag table (ARCH 21.11). Tags run 0..P9_TAG_LIMIT-1; NOTAG (0xFFFF)
 // is Tversion's. The first P9_TAG_CHUNK entries live in the session; more
-// are allocated a chunk at a time when every entry is held, and kept until
-// p9_session_destroy. A chunk that cannot be allocated means no free tag.
+// are allocated a chunk at a time when a share is full, and kept until
+// p9_session_destroy.
 #define P9_TAG_CHUNK                64u
 #define P9_TAG_LIMIT                0xFFFFu
 #define P9_TAG_CHUNKS               ((P9_TAG_LIMIT + P9_TAG_CHUNK - 1u) / P9_TAG_CHUNK)
 
 // The shares. An op (any T-message but Tflush) takes a tag only while fewer
-// than P9_OPS_MAX ops hold one; a Tflush takes any free tag. Flushes never
-// outnumber ops, so with 2 * P9_OPS_MAX <= P9_TAG_LIMIT a Tflush always finds
-// a tag in an unreserved table, short of a failed chunk allocation (a
+// than P9_OPS_MAX ops hold one, and than half of the tags the table has; a
+// Tflush takes any free tag. Flushes never outnumber ops, so a Tflush always
+// finds one, whether or not there is memory for the table to grow (a
 // reservation can cap tag_limit lower; the private engine that reserves one
 // sends no Tflush). Async ops, which no thread waits on, hold at most
-// P9_ASYNC_MAX of the op share, so the rest stays open to the ops a thread
-// waits on.
+// P9_ASYNC_MAX and a quarter of the table, so the rest of the op share stays
+// open to the ops a thread waits on.
 #define P9_OPS_MAX                  32767u
 #define P9_ASYNC_MAX                16384u
+#define P9_OPS_PART                 2u
+#define P9_ASYNC_PART               4u
 
 // The fid table (ARCH 21.12 parts 3, 4 and 6). A fid's number is its slot's
 // index. The table starts at one chunk and grows a chunk at a time, at a
@@ -329,8 +331,7 @@ struct p9_session {
     // The op share, the async share, and how many tags the table may grow
     // to: P9_OPS_MAX, P9_ASYNC_MAX and P9_TAG_LIMIT from init; a tag
     // reservation caps tag_limit at the end of the chunks the table then
-    // holds, never past P9_TAG_LIMIT. Tests set them; a tag_limit below
-    // 2 * ops_max stands in for a chunk allocation that fails.
+    // holds, never past P9_TAG_LIMIT. Tests set them.
     u32                   ops_max;
     u32                   async_max;
     u32                   tag_limit;
@@ -841,10 +842,18 @@ int p9_session_dispatch_flushed_rmsg(struct p9_session *s,
 bool   p9_session_is_open(const struct p9_session *s);   // state == OPEN
 bool   p9_session_fid_bound(const struct p9_session *s, u32 fid);
 size_t p9_session_inflight(const struct p9_session *s);  // outstanding count
-// An op would get a tag now: the op share has room and an entry is free,
-// growing the table if every entry is held. A grown chunk stays, so this
-// may allocate; a failed allocation reads as no free tag.
+// What a session on the user pool may take to grow a table: only what is free now (the
+// caller holds a lock that others need), what the pool can reclaim, or, for the TCB, the
+// reserve. A session of the system's own takes the kernel's heap for each.
+enum p9_grow { P9_GROW_SPARE, P9_GROW_RECLAIM, P9_GROW_EXEMPT };
+// An op would get a tag now: the op share has room, growing the table if it is
+// full. A grown chunk stays, so this may allocate; a failed allocation reads as
+// no free tag. The second as the first with P9_GROW_RECLAIM.
+bool   p9_session_tag_room(struct p9_session *s, enum p9_grow how);
 bool   p9_session_has_free_tag(struct p9_session *s);
+// The op share is full for want of memory alone: an op that waits for a tag asks again
+// after a while, for nothing tells it that there is memory (ARCH 21.11 part 3).
+bool   p9_session_wants_memory(const struct p9_session *s);
 // Whether a walk naming a new fid, for a Proc that is (`exempt`) or is not
 // exempt, would get a slot now (ARCH 21.12). FREE: a slot is free below the
 // walker's limit (the cap, or the reserve boundary for a Proc that is not
@@ -873,10 +882,10 @@ int    p9_session_reserve_tags(struct p9_session *s, u32 tags);
 // in use, no lock held. 0, or -1 if an allocation failed; destroy frees what
 // it got.
 int    p9_session_reserve_fids(struct p9_session *s, u32 fids);
-// A Tflush would get a tag now (any free entry, growing as above).
+// A Tflush would get a tag now (any free entry). False only in a reserved table.
 bool   p9_session_has_flush_tag(struct p9_session *s);
-// The async share has room (P9_ASYNC_MAX less the async ops in flight).
-bool   p9_session_async_room(const struct p9_session *s);
+// An async op would have room in the async share, growing the table as above.
+bool   p9_session_async_room(struct p9_session *s, enum p9_grow how);
 
 // =============================================================================
 // The tag table, for the client (ARCH 21.11).

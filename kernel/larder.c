@@ -13,7 +13,7 @@
 // zeroed array is asked for last: a pool with little left refuses a session on every fill, and
 // should not have the array zeroed for each.
 static void *mem_alloc(const struct larder *l, size_t bytes, unsigned flags) {
-    return l->pooled ? alloc_user_bytes(bytes, flags, /*spare=*/true) : kmalloc(bytes, flags | KP_NOWAIT);
+    return l->pooled ? alloc_user_bytes(bytes, flags, /*spare=*/true, /*exempt=*/false) : kmalloc(bytes, flags | KP_NOWAIT);
 }
 static void mem_free(const struct larder *l, void *at, size_t bytes) {
     if (l->pooled) free_user_bytes(at, bytes);

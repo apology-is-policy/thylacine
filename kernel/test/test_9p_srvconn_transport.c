@@ -2848,6 +2848,11 @@ void test_9p_srvconn_transport_srv_attach_names_root(void) {
 
 // As sys_attach_9p.session_is_paid_for, over a connection: the receive buffer is the ring
 // class's frame, and a bulk session has a send buffer of that size beside it.
+static u32 block_pages_of(size_t bytes) {
+    u32 n = 1;
+    while ((size_t)n * PAGE_SIZE < bytes) n *= 2u;
+    return n;
+}
 void test_9p_srvconn_transport_session_is_paid_for(void) {
     s64 ret[3];
     struct sc_cape_seen user = sc_srv_syscall_attach(false, 0, &ret[0]);
@@ -2858,8 +2863,8 @@ void test_9p_srvconn_transport_session_is_paid_for(void) {
     struct sc_cape_seen system = sc_srv_syscall_attach(false, 0, &ret[2]);
     g_sc_principal = 0x1234u;
     TEST_ASSERT(ret[0] >= 0 && ret[1] >= 0 && ret[2] >= 0, "each attaches");
-    TEST_ASSERT(user.cost >= (sizeof(struct p9_client) + SRVCONN_MSIZE) / PAGE_SIZE,
-                "the pool counts the client and its buffer");
+    TEST_EXPECT_EQ(user.cost, block_pages_of(sizeof(struct p9_client)) + block_pages_of(SRVCONN_MSIZE) +
+                   THREAD_POOL_PAGES, "the pool counts the client, its buffer and a closer's thread");
     TEST_EXPECT_EQ(bulk.cost - user.cost, (2u * SRVCONN_BULK_MSIZE - SRVCONN_MSIZE) / (u32)PAGE_SIZE,
                    "and both of a bulk session's");
     TEST_EXPECT_EQ(user.left, 0u, "and has them back when the session ends");

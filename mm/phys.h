@@ -123,9 +123,10 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
 struct page *alloc_user_pages_spare(unsigned order, unsigned flags);
 
 // Kernel data that a user pays for: `bytes` rounded up to 2^n pages of the pool, on the
-// caller's account, never exempt. `spare`: from what is free now, as above; else a refusal
-// reclaims first. Neither sleeps. free_user_bytes takes the same `bytes`; NULL is nothing.
-void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare);
+// caller's account. `spare`: from what is free now, as above; else a refusal reclaims first,
+// and `exempt` is never refused. None sleeps. free_user_bytes takes the same `bytes`; NULL is
+// nothing.
+void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare, bool exempt);
 void free_user_bytes(void *at, size_t bytes);
 
 // The kernel memory a user Proc's existence costs that is not a user page (a

@@ -514,8 +514,8 @@ void test_sys_attach_9p_session_is_paid_for(void) {
     struct pa_seen full = pipe_attach(0);
     g_pa_pool_full = false;
     TEST_ASSERT(user.attached && system.attached, "both attach");
-    TEST_ASSERT(user.cost >= (sizeof(struct p9_client) + 4096u) / PAGE_SIZE,
-                "the pool counts the client and its buffer");
+    TEST_ASSERT(user.cost > (sizeof(struct p9_client) + 4096u) / PAGE_SIZE + THREAD_POOL_PAGES,
+                "the pool counts the client, its buffer and a closer's thread");
     TEST_EXPECT_EQ(user.left, 0u, "and has them back when the session ends");
     TEST_EXPECT_EQ(system.cost, 0u, "control: the system's is the reserve's");
     TEST_EXPECT_EQ(full.ret, -(s64)T_E_NOMEM, "with none left the attach is refused");

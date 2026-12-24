@@ -150,7 +150,9 @@ bool p9_session_charge(const struct Proc *payer, size_t recv_cap, u32 msize,
                        struct p9_session_charge *out) {
     *out = (struct p9_session_charge){ 0, NULL };
     if (proc_resource_exempt(payer)) return true;
-    u32 pages = block_pages(sizeof(struct p9_client)) + block_pages(recv_cap);
+    // And the closer that a silent server can keep (closer_main): a thread of the
+    // kernel's, one for each session it stalls.
+    u32 pages = block_pages(sizeof(struct p9_client)) + block_pages(recv_cap) + THREAD_POOL_PAGES;
     if (msize > P9_CLIENT_OUT_BUF_MAX) pages += block_pages(msize);
     if (!capacity_charge(pages, false)) return false;
     *out = (struct p9_session_charge){ pages, payer->account };

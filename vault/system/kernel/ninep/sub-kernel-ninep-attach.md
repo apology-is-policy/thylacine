@@ -55,8 +55,9 @@ foreign server. A pipe attach does not know its server, so in `sys_attach_9p_for
 attacher decides, and the system's own cape or remote flag puts the session on the pool. The rest of the rule is [[sub-kernel-larder]]'s ("Whose memory").
 
 **The session itself.** The client with its inline buffer, the receive buffer and a bulk
-session's send buffer are `kmalloc` blocks, about 70 KiB for the smallest. An unexempt
-attacher pays for them out of the pool and on his account's `CLASS_META`
+session's send buffer are `kmalloc` blocks, about 70 KiB for the smallest. A server that
+falls silent also keeps a closer, a kernel thread for each session it stalls
+(`THREAD_POOL_PAGES`, audit round 13, F5). An unexempt attacher pays for all of it out of the pool and on his account's `CLASS_META`
 (`p9_session_charge`), before anything is allocated, and is refused with `-T_E_NOMEM`.
 The charge is a value the attach holds until the session exists
 (`p9_attached_take_charge`), and `attached_destroy_inner` returns it. Witnesses:

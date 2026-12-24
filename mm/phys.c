@@ -485,10 +485,10 @@ static unsigned bytes_order(size_t bytes) {
     return order;
 }
 
-void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare) {
+void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare, bool exempt) {
     unsigned order = bytes_order(bytes);
     struct page *pg = spare ? alloc_user_pages_spare(order, flags)
-                            : alloc_user_pages(order, flags, false);
+                            : alloc_user_pages(order, flags, exempt);
     return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
 }
 

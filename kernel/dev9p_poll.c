@@ -419,6 +419,10 @@ int dev9p_poll_arm(struct Spoor *c, short events, struct poll_waiter *pw) {
     struct dev9p_poll_op *abandon = NULL;   // widened away: flush + free
     int armed = 0;
 
+    // Room in the session's tables is made before g_lock, which every poll in the
+    // machine takes: what the pool reclaims first is no work for its holder.
+    if (cand) p9_client_async_prepare(p->client);
+
     dpl_lock();
     struct dev9p_poll_op *live = ps->op;
     bool live_ok = live && !__atomic_load_n(&live->terminal, __ATOMIC_ACQUIRE);
@@ -431,6 +435,7 @@ int dev9p_poll_arm(struct Spoor *c, short events, struct poll_waiter *pw) {
         // again for itself). The refs are taken before the submit, so an arm
         // that is linked holds them, and one that fails is freed like any other.
         cand->rpc.on_complete = dev9p_poll_arm_complete;
+        cand->rpc.no_wait     = true;
         cand->ps              = ps;
         cand->client          = p->client;
         cand->fid             = p->fid;
