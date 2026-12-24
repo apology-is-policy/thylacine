@@ -28,7 +28,9 @@
 #include <thylacine/loom.h>
 #include <thylacine/loom_service_wire.h>   // ARCH 21.12: the async walk's slot shortage
 #include <thylacine/page.h>       // pa_to_kva / page_to_pa (the buffer direct map)
+#include <thylacine/memaccount.h>
 #include <thylacine/proc.h>       // 8c-3 (#89): struct Proc + debug_stop_req (handoff skip)
+#include <thylacine/retain.h>
 #include <thylacine/rendez.h>
 #include <thylacine/sched.h>      // sched(): yield to the SQPOLL kthread
 #include <thylacine/spinlock.h>
@@ -2472,12 +2474,14 @@ static const char *loom_op_pin_settle(struct Spoor *sp, struct Proc *p, bool exe
     #define PO(cond, msg) do { if (!error && !(cond)) error = msg; } while (0)
     PO(proc_page_charge(p, PAGES), "the owner pays");
     burrow_charge_record(b, p, PAGES);
+    PO(retain_hold_new(burrow_retainee(b), p->account, &l->reg_buf[0].hold), "and claims it");
     cl_stage_rw(l, 0, LOOM_OP_READ, 0, 0, 5, 0, 0, 0x5E77u);
     __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
     PO(loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK) == 1 && l->async_inflight == 1, "a READ is out");
     // The table and the mapping let go: the pin is the last.
     PO(loom_register_buffers(l, p, NULL, 0) == 0, "the table is cleared");
     PO(burrow_handle_count(b) == 2, "the op and this test hold the buffer");
+    PO(account_used(p->account, CLASS_RETAIN) == PAGES, "the op's pin still pays to keep it");
     burrow_unref(b);
     PO(p9_client_reader_pump_ready(fx_client()) == (int)P9_PUMP_PROGRESS, "its reply is read elsewhere");
     if (exec) {
@@ -2487,6 +2491,7 @@ static const char *loom_op_pin_settle(struct Spoor *sp, struct Proc *p, bool exe
     }
     (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
     PO(loom_idle_for_test(l), "the op is reaped");
+    PO(account_used(p->account, CLASS_RETAIN) == 0u, "and with it the claim");
     left[0] = paid->page_count;
     left[1] = next ? next->page_count : 0;
     if (next) {
@@ -2505,12 +2510,17 @@ void test_9p_client_loom_op_pin_settles(void) {
     drive_client_open(fx_client(), &g_loopback);
     struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
     TEST_ASSERT(sp != NULL, "dev9p_attach_client");
+    struct test_retained was = test_retained_now();
+    struct MemoryAccount *mine = account_child(account_root());
     struct Proc *p = proc_alloc();
+    if (p && mine) test_proc_adopt(p, mine);
     u32 base = p ? p->as->page_count : 0, stay[2] = { 0, 0 }, gone[2] = { 0, 0 };
-    const char *one = p ? loom_op_pin_settle(sp, p, false, stay) : "proc_alloc";
+    const char *one = p && mine ? loom_op_pin_settle(sp, p, false, stay) : "a Proc and its account";
     const char *two = one ? NULL : loom_op_pin_settle(sp, p, true, gone);
     u32 end = p ? p->as->page_count : 0;
     if (p) test_proc_free_drained(p);
+    if (mine) account_unref(mine);
+    bool same = test_retained_same(&was);
     spoor_clunk(sp);
     p9_client_destroy(fx_client());
     p9_loopback_destroy(&g_loopback);
@@ -2520,6 +2530,7 @@ void test_9p_client_loom_op_pin_settles(void) {
     TEST_EXPECT_EQ((u64)gone[1], (u64)5, "a space that did not pay gets nothing");
     TEST_EXPECT_EQ((u64)gone[0], (u64)base + 2u, "and the one that did is not the owner's any more");
     TEST_EXPECT_EQ((u64)end, (u64)base, "nothing is left behind");
+    TEST_ASSERT(same, "nor a claim");
 }
 
 // WRITE end-to-end: the SQE dispatches a Twrite whose data is read FROM the

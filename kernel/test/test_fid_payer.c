@@ -7,12 +7,6 @@
 #include <thylacine/memaccount.h>
 #include <thylacine/proc.h>
 
-static void adopt(struct Proc *p, struct MemoryAccount *a) {
-    account_ref(a);
-    account_unref(p->account);
-    p->account = a;
-}
-
 static u32 refs_of(const u32 *refs) { return __atomic_load_n(refs, __ATOMIC_RELAXED); }
 static u64 fids_of(struct MemoryAccount *a) { return __atomic_load_n(&a->fids, __ATOMIC_RELAXED); }
 
@@ -24,7 +18,7 @@ void test_fid_payer_made_once_per_proc(void) {
     struct Proc *p = proc_alloc();
     if (!p) account_unref(a);
     TEST_ASSERT(p != NULL, "a Proc");
-    adopt(p, a);
+    test_proc_adopt(p, a);
     struct FidPayer *fp = proc_fid_payer(p);
     struct FidPayer *again = proc_fid_payer(p);
     bool named = fp && fp->stripes == p->stripes && fp->account == a &&
@@ -51,7 +45,7 @@ void test_fid_payer_share_refuses_at_the_share(void) {
     struct Proc *p = proc_alloc();
     if (!p) account_unref(a);
     TEST_ASSERT(p != NULL, "a Proc");
-    adopt(p, a);
+    test_proc_adopt(p, a);
     struct FidPayer *fp = proc_fid_payer(p);
     u64 unpaired0 = fid_payer_unpaired();
     u32 charged = 0;

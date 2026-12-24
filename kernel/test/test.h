@@ -255,6 +255,18 @@ bool test_proc_threads_freed(struct Proc *p);
 // the suite.
 void test_proc_free_drained(struct Proc *p);
 
+// Only a test rewrites a Proc's account: SHARED-MEMORY-ACCOUNTING.md section 4 keeps it for
+// the Proc's life. Takes a reference of its own, and only on a Proc that holds nothing yet.
+struct MemoryAccount;
+void test_proc_adopt(struct Proc *p, struct MemoryAccount *a);
+
+// Everything the retention claims have out, and the refunds nobody had paid for. The suite
+// runs alone, so what differs across one test is that test's. An account costs the root a
+// page of CLASS_META until its last reference goes, which is how `accounts` counts them.
+struct test_retained { u64 units, members, holds, unpaired, accounts; };
+struct test_retained test_retained_now(void);
+bool test_retained_same(const struct test_retained *was);
+
 // A user-Proc fixture thread is freed at its last switch-out (ARCH 7.3.2), so
 // once readied it is read by tid under its Proc's threads_lock, never through
 // the pointer its create returned. present is false once it has been freed.

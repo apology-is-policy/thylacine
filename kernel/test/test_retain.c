@@ -1,8 +1,6 @@
 // The retention claim, docs/SHARED-MEMORY-ACCOUNTING.md section 16: what an account pays for
 // an object it can keep alive. The objects here are a pointer to a unit and nothing else; the
 // holders have tests of their own, each beside its owner.
-//
-// The suite runs alone, so the live counts read across one test are that test's.
 
 #include "test.h"
 
@@ -31,23 +29,8 @@ static void drop(struct retain_unit **obj, struct MemoryAccount *a) {
     retain_settle(&c);
 }
 
-// An account costs the root a page of CLASS_META until its last reference goes.
-struct live { u64 units, members, holds, unpaired, accounts; };
-static struct live live_now(void) {
-    struct live l;
-    retain_live_for_test(&l.units, &l.members, &l.holds);
-    l.unpaired = account_unpaired();
-    l.accounts = account_used(account_root(), CLASS_META);
-    return l;
-}
-static bool live_same(const struct live *was) {
-    struct live is = live_now();
-    return is.units == was->units && is.members == was->members && is.holds == was->holds &&
-           is.unpaired == was->unpaired && is.accounts == was->accounts;
-}
-
 void test_retain_an_alias_costs_nothing(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *a = account_child(account_root());
     TEST_ASSERT(a != NULL, "an account");
     struct retain_unit *obj = NULL;
@@ -66,11 +49,11 @@ void test_retain_an_alias_costs_nothing(void) {
     TEST_EXPECT_EQ(kept(account_root()), root0, "to the root");
     retain_object_gone(&obj);
     account_unref(a);
-    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+    TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
 void test_retain_a_parent_pays_for_the_union(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *p = account_child(account_root());
     TEST_ASSERT(p != NULL, "a parent");
     struct MemoryAccount *a = account_child(p), *b = account_child(p);
@@ -97,12 +80,12 @@ void test_retain_a_parent_pays_for_the_union(void) {
     account_unref(a);
     account_unref(b);
     account_unref(p);
-    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+    TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
 // The last reference frees the object before its claim is settled.
 void test_retain_settles_after_the_object_is_gone(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *a = account_child(account_root());
     TEST_ASSERT(a != NULL, "an account");
     struct retain_unit *obj = NULL;
@@ -115,12 +98,12 @@ void test_retain_settles_after_the_object_is_gone(void) {
     retain_settle(&c);
     TEST_EXPECT_EQ(kept(a), 0ull, "and no longer");
     account_unref(a);
-    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+    TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
 // Section 4: an account nobody names any more stays charged for what is still held.
 void test_retain_an_orphan_stays_charged(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *p = account_child(account_root());
     TEST_ASSERT(p != NULL, "a parent");
     struct MemoryAccount *a = account_child(p);
@@ -136,11 +119,11 @@ void test_retain_an_orphan_stays_charged(void) {
     TEST_EXPECT_EQ(kept(p), 0ull, "until it is settled");
     retain_object_gone(&obj);
     account_unref(p);
-    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+    TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
 void test_retain_charges_every_level_of_a_full_chain(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *chain[ACCOUNT_MAX_DEPTH];
     chain[0] = account_root();
     u64 root0 = kept(chain[0]);
@@ -164,12 +147,12 @@ void test_retain_charges_every_level_of_a_full_chain(void) {
     TEST_EXPECT_EQ(made, ACCOUNT_MAX_DEPTH, "a chain as deep as the tree allows");
     TEST_EXPECT_EQ(wrong, 0u, "each of the sixteen pays");
     TEST_EXPECT_EQ(left, 0u, "and each is paid back");
-    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+    TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
 // Until section 16's step (e) a limit is told and not enforced.
 void test_retain_past_a_limit_is_counted_and_granted(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *p = account_child(account_root());
     TEST_ASSERT(p != NULL, "a parent");
     struct MemoryAccount *a = account_child(p);
@@ -196,12 +179,12 @@ void test_retain_past_a_limit_is_counted_and_granted(void) {
     retain_object_gone(&y);
     account_unref(a);
     account_unref(p);
-    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+    TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
 // A claim nobody took is counted and takes nothing from the account.
 void test_retain_an_unpaired_drop_is_counted(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *a = account_child(account_root()), *b = account_child(account_root());
     TEST_ASSERT(a != NULL && b != NULL, "two accounts");
     struct retain_unit *obj = NULL, *bare = NULL;
@@ -222,15 +205,15 @@ void test_retain_an_unpaired_drop_is_counted(void) {
     retain_object_gone(&obj);
     account_unref(a);
     account_unref(b);
-    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+    TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
 // The one step that can fail for want of memory, refused at each of its allocations.
 void test_retain_prepare_sets_aside_all_or_nothing(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *a = account_child(account_root());
     TEST_ASSERT(a != NULL, "an account two levels deep");
-    struct live with = live_now();
+    struct test_retained with = test_retained_now();
     static const struct { const char *cache; unsigned skip; } at[] = {
         { "retain_unit", 0 }, { "retain_member", 0 }, { "retain_member", 1 },
     };
@@ -242,7 +225,7 @@ void test_retain_prepare_sets_aside_all_or_nothing(void) {
         if (kmem_cache_test_refused()) asked++;
         if (!ok) refused++;
         else retain_spares_free(&s);
-        if (live_same(&with)) clean++;
+        if (test_retained_same(&with)) clean++;
     }
     struct retain_spares s;
     bool ok = retain_prepare(&s, a);
@@ -256,13 +239,13 @@ void test_retain_prepare_sets_aside_all_or_nothing(void) {
     TEST_ASSERT(ok, "control: with memory it succeeds");
     TEST_EXPECT_EQ(units - was.units, 1ull, "one unit");
     TEST_EXPECT_EQ(members - was.members, 2ull, "and a membership for each level");
-    TEST_ASSERT(live_same(&was), "all given back");
+    TEST_ASSERT(test_retained_same(&was), "all given back");
 }
 
 // Private memory can grow once nobody else holds it, while the last claim on it is still
 // being settled. Everyone charged for it is charged for what it is now.
 void test_retain_a_grown_object_is_charged_at_its_size(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *p = account_child(account_root());
     TEST_ASSERT(p != NULL, "a parent");
     struct MemoryAccount *a = account_child(p), *b = account_child(p);
@@ -292,12 +275,12 @@ void test_retain_a_grown_object_is_charged_at_its_size(void) {
     account_unref(a);
     account_unref(b);
     account_unref(p);
-    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+    TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
 // A close can name a claim and then find that the account goes on holding the object.
 void test_retain_a_name_can_be_taken_back(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *a = account_child(account_root());
     TEST_ASSERT(a != NULL, "an account");
     struct retain_unit *obj = NULL;
@@ -312,11 +295,11 @@ void test_retain_a_name_can_be_taken_back(void) {
     retain_unname(&c);
     retain_settle(&c);
     account_unref(a);
-    TEST_ASSERT(live_same(&was), "a claim settled twice or unnamed after is nothing");
+    TEST_ASSERT(test_retained_same(&was), "a claim settled twice or unnamed after is nothing");
 }
 
 void test_retain_a_hold_is_one_claim_for_many(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *a = account_child(account_root());
     TEST_ASSERT(a != NULL, "an account");
     struct retain_unit *obj = NULL;
@@ -341,13 +324,13 @@ void test_retain_a_hold_is_one_claim_for_many(void) {
     struct retain_claim c = retain_name((struct retainee){ 0 }, a);
     retain_settle(&c);
     account_unref(a);
-    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+    TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
 // What an address space keeps for its mappings: the last piece of one goes under the space's
 // lock, and the claim is settled after it.
 void test_retain_a_list_owes_what_lost_its_last(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *a = account_child(account_root());
     TEST_ASSERT(a != NULL, "an account");
     struct retain_unit *x = NULL, *y = NULL;
@@ -389,14 +372,14 @@ void test_retain_a_list_owes_what_lost_its_last(void) {
     retain_object_gone(&x);
     retain_object_gone(&y);
     account_unref(a);
-    TEST_ASSERT(live_same(&was), "no record or account is left and every pair closed");
+    TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }
 
 void test_retain_a_hold_refused_leaves_nothing(void) {
-    struct live was = live_now();
+    struct test_retained was = test_retained_now();
     struct MemoryAccount *a = account_child(account_root());
     TEST_ASSERT(a != NULL, "an account two levels deep");
-    struct live with = live_now();
+    struct test_retained with = test_retained_now();
     static const char *const at[] = { "retain_hold", "retain_unit", "retain_member" };
     struct retain_unit *obj = NULL;
     unsigned asked = 0, refused = 0, clean = 0;
@@ -407,11 +390,11 @@ void test_retain_a_hold_refused_leaves_nothing(void) {
         if (kmem_cache_test_refused()) asked++;
         if (!ok && !h && !obj) refused++;
         retain_hold_put(h);
-        if (live_same(&with) && kept(a) == 0u) clean++;
+        if (test_retained_same(&with) && kept(a) == 0u) clean++;
     }
     account_unref(a);
     TEST_EXPECT_EQ(asked, 3u, "each allocation was the one refused");
     TEST_EXPECT_EQ(refused, 3u, "and refused the whole");
     TEST_EXPECT_EQ(clean, 3u, "with nothing charged or left behind");
-    TEST_ASSERT(live_same(&was), "all given back");
+    TEST_ASSERT(test_retained_same(&was), "all given back");
 }

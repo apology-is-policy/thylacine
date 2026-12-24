@@ -852,7 +852,7 @@ two of this section's own: a claim kept in the object, and a chain charged only 
 | DMA handle, imported or created | `handle_alloc` to `handle_release_owner`, one for each slot | written |
 | Weft share slot | the sharer's, from `weft_share_register` until the claimant has its own | written |
 | Weft binding | hold in the binding, the mapper's account | written |
-| Loom registered buffer, private fixed buffer, pool member, per-operation pin | one hold for each table entry, which the operations share | owed |
+| Loom registered buffer, private fixed buffer, pool member, per-operation pin | one hold for each table entry, which the operations share | written |
 | Waterhole and hypha descriptors, unclaimed offers | on the events of the held count: a file entering a table, and `handle_held_gone` | owed |
 | A fork's copy of a table, an endowed child | taken for the child's table before the child can run | owed |
 | Shared anonymous memory in more than one space | with the fork that shares it | step (d) |

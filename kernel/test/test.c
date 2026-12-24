@@ -35,6 +35,7 @@
 #include "../../mm/magazines.h"  // test_free_pages_settled
 #include "../../mm/phys.h"   // the pool park a failing test leaves behind
 #include <thylacine/memaccount.h>   // the ledger reddens a test that breaks its pairing
+#include <thylacine/retain.h>
 #include <thylacine/torpor.h>       // a stall a failing test left armed
 #include <thylacine/devsrv.h>       // the poll hook a failing test left set
 #include <thylacine/poll.h>         // the snapshot bound's test knob, released per test
@@ -843,6 +844,26 @@ void test_proc_free_drained(struct Proc *p) {
     if (!p || !test_proc_threads_freed(p)) return;
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
+}
+
+void test_proc_adopt(struct Proc *p, struct MemoryAccount *a) {
+    account_ref(a);
+    account_unref(p->account);
+    p->account = a;
+}
+
+struct test_retained test_retained_now(void) {
+    struct test_retained l;
+    retain_live_for_test(&l.units, &l.members, &l.holds);
+    l.unpaired = account_unpaired();
+    l.accounts = account_used(account_root(), CLASS_META);
+    return l;
+}
+
+bool test_retained_same(const struct test_retained *was) {
+    struct test_retained is = test_retained_now();
+    return is.units == was->units && is.members == was->members && is.holds == was->holds &&
+           is.unpaired == was->unpaired && is.accounts == was->accounts;
 }
 
 void test_caught_proc_free(struct Proc *p, const struct test_caught_leg *leg) {
@@ -2140,6 +2161,8 @@ struct test_case g_tests[] = {
     { "loom.register_buffers_replace",   test_loom_register_buffers_replace,   false, NULL },
     { "loom.ring_charge_balance",        test_loom_ring_charge_balance,        false, NULL },
     { "loom.regbuf_charge_balance",      test_loom_regbuf_charge_balance,      false, NULL },
+    { "loom.buffer_pays_retention",      test_loom_buffer_pays_retention,      false, NULL },
+    { "loom.private_buffer_pays_retention", test_loom_private_buffer_pays_retention, false, NULL },
     { "loom.regbuf_foreign_charge_not_refunded", test_loom_regbuf_foreign_charge_not_refunded, false, NULL },
     { "loom.post_cqe_back_pressure",     test_loom_post_cqe_back_pressure,     false, NULL },
     { "loom.post_cqe_ignores_hostile_header", test_loom_post_cqe_ignores_hostile_header, false, NULL },

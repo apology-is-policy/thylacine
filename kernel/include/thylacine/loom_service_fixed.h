@@ -11,6 +11,6 @@ struct loom_private_fixed {
     struct Loom *owner;
     struct loom_pool_extent extent;
 };
-_Static_assert(sizeof(struct loom_private_fixed) == 40, "fixed extent borrow ledger");
+_Static_assert(sizeof(struct loom_private_fixed) == 48, "fixed extent borrow ledger");
 
 #endif

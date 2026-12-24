@@ -25,13 +25,6 @@
 static u64 alloc_of(const struct MemoryAccount *a) { return account_used(a, CLASS_ALLOC); }
 static u64 meta_of(const struct MemoryAccount *a) { return account_used(a, CLASS_META); }
 
-// Only a test rewrites a Proc's account: section 4 keeps it for the Proc's life.
-static void adopt(struct Proc *p, struct MemoryAccount *a) {
-    account_ref(a);
-    account_unref(p->account);
-    p->account = a;
-}
-
 void test_account_rounded_block_charges_its_whole_order(void) {
     struct MemoryAccount *root = account_root();
     struct MemoryAccount *parent = account_child(root);
@@ -204,7 +197,7 @@ static void fk_grandchild(void *arg) {
 
 static void fk_child(void *arg) {
     (void)arg;
-    adopt(current_thread()->proc, g_fk_account);
+    test_proc_adopt(current_thread()->proc, g_fk_account);
     int pid = rfork(RFPROC, fk_grandchild, NULL);
     if (pid <= 0) exits("rfork");
     int status = -1;
@@ -261,7 +254,7 @@ void test_account_thread_charges_meta_to_its_payer(void) {
     TEST_ASSERT(a != NULL, "an account");
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "a Proc");
-    adopt(p, a);
+    test_proc_adopt(p, a);
     u64 root0 = meta_of(account_root());
     struct Thread *t = thread_create_with_arg(p, never_entry, NULL);
     TEST_ASSERT(t != NULL, "a thread");
