@@ -6,7 +6,7 @@ proves: "With Thylacine.app from macrunner/bundle.sh and a ci image's guest, loo
 blind-to: "What the picture shows: it wants the size and at least 8 colours, and of a guest that draws by OpenGL that 95 in 100 sampled pixels are those of one that does not (gate-macrunner-headless compares pixels, without a guest). A guest that changes its size while it draws by OpenGL, a hidden window, and how fast it draws. Input into this guest. The sheets' words and look: --answer presses a button of the real sheet by its name, and nothing reads the rest. A sheet's own Quit button: Quit comes by a signal. A disk that fills while a guest is in use, and any error but want of room. The sound: every leg is --silent. Quit with a guest that is writing: nothing looks at what the pool holds after the cut. An app started by launchd or the Finder, whose environment and priority are other ones. The first run's small window, and what a person sees when macOS refuses a downloaded app. How fast the guest runs, beyond the class of work macOS takes it for. An app whose window is out of sight for long."
 invocation: "macrunner/app/test/boot.sh <build directory> [<leg>...] (THYLACINE_MAC_BUNDLE); about 9 minutes with a ci image's guest, most of it in three legs that boot it (boot 108 s, restart 118 s, full 181 s) and lost, which waits for its first write (76 s); a window opens for each leg without taking focus; two guests in twice, one in the rest; full and lost attach a disk image of 500 MB"
 created: 2026-12-23
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## Method
 
@@ -14,6 +14,11 @@ Every leg clones the build directory's four images into a directory of its own a
 temporary directory and a log directory there, so what a leg leaves is looked for where only it writes.
 The helper is found by the full path of the program in the bundle under test: one that runs before the
 first leg stops the script, because no leg could tell it from its own.
+
+Before the first leg the script starts the app once with no guest to find, which has to end with status 2.
+macOS looks a new bundle over before its first instruction, one bundle after another: 3 to 13 s for one with
+a guest in it, and a hundredth of a second at the next start. A leg's bound is the app's, so that look is
+taken here and its length is printed.
 
 A guest has booted when its console's log, as the app keeps it, has the boot banner's
 `Thylacine boot OK` ([[abi-boot-banner]]). The size told and the picture's size are the view's own

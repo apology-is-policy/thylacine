@@ -78,6 +78,12 @@ cleanup() {
 }
 trap cleanup EXIT
 failed=
+# macOS looks a new bundle over before its first instruction, one bundle after another: 3 to 13 s for one with a
+# guest in it. The legs' bounds are the app's, so that look is taken here, by a start that finds no guest.
+began=$SECONDS
+"$app" --boot "$work/none" --logs "$work/none.logs" --silent --no-activate 2> "$work/none.err"
+[ $? -eq 2 ] || { failed=1; echo "FAIL: a start without a guest: $(tail -2 "$work/none.err" | tr '\n' ' ')"; exit 1; }
+echo "      the first start of this bundle took $((SECONDS - began)) s"
 bad() { echo "FAIL: $leg: $*"; failed=1; legbad=1; }
 
 fresh() { # a guest of its own for the leg
