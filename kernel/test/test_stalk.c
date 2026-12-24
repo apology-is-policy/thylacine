@@ -32,6 +32,7 @@
 
 #include <thylacine/caps.h>
 #include <thylacine/dev.h>
+#include <thylacine/exec.h>
 #include <thylacine/errno.h>    // errno-rollout: T_E_NOENT / T_E_ACCES assertions
 #include <thylacine/handle.h>
 #include <thylacine/path.h>     // #66: quarry->path assertions
@@ -324,6 +325,8 @@ static bool        g_fix_err_marks;
 static int         g_fix_err_rc;            // a stat or readdir refused without a mark (0: EIO)
 static u64         g_fix_readdir_err_qid;   // a readdir of this directory is refused
 static int         g_fix_readdir_calls;     // readdirs of an opened directory
+static void      (*g_fix_readdir_hook)(void);   // != NULL: run by the next one, once
+static u64         g_fix_stat_size;         // the size that every stat answers
 
 static bool fix_walk_refused(u64 parent, const char *name) {
     if (!g_fix_walk_err_name || !fix_streq(name, g_fix_walk_err_name)) return false;
@@ -400,6 +403,7 @@ static int fix_stat_qid(u64 qid_path, struct t_stat *out) {
     out->qid_path = qid_path;
     out->qid_type = ntype;
     out->blksize  = 4096;
+    out->size     = g_fix_stat_size;
     out->uid      = PRINCIPAL_SYSTEM;
     out->gid      = GID_SYSTEM;
     return 0;
@@ -674,6 +678,9 @@ static long fix_readdir(struct Spoor *c, void *buf, long n, s64 off) {
     // opened-member snapshot (union_snap).
     if (!(c->flag & COPEN)) return -1;
     g_fix_readdir_calls++;
+    void (*hook)(void) = g_fix_readdir_hook;
+    g_fix_readdir_hook = NULL;
+    if (hook) hook();
     if (g_fix_readdir_err_qid && c->qid.path == g_fix_readdir_err_qid) {
         if (!g_fix_err_marks) return g_fix_err_rc ? g_fix_err_rc : -T_E_IO;
         current_thread()->note_call_unwound = true;
@@ -7027,6 +7034,108 @@ void test_stalk_an_open_union_is_counted(void) {
     TEST_EXPECT_EQ(live3 - live4, (u64)(2 * MEMBERS - 1), "every member goes, but for one's twin");
     TEST_EXPECT_EQ(live4 - live0, 3ull, "which the handle keeps, as it does the point");
     TEST_ASSERT(gone > 0 && dissolved && at == 22, "and resolves in, its union dissolved (22)");
+}
+
+// um1 and um2 at umpt, in a Proc of its own that is nobody's system. NULL without memory.
+static struct Proc *union_proc(void) {
+    struct Proc *p = ocp_proc("/");
+    if (!p) return NULL;
+    struct Spoor *root = p->territory->root_spoor;
+    struct Spoor *um1 = stalk(p, root, "um1", 3, STALK_WALK, 0), *um2 = stalk(p, root, "um2", 3, STALK_WALK, 0);
+    struct Spoor *pt  = stalk(p, root, "umpt", 4, STALK_MOUNT, 0);
+    bool ok = um1 && um2 && pt && mount(p->territory, um1, pt, MREPL) == 0 &&
+              mount(p->territory, um2, pt, MAFTER) == 0;
+    spoor_clunk(um1); spoor_clunk(um2); spoor_clunk(pt);
+    if (ok) return p;
+    ocp_teardown(p);
+    return NULL;
+}
+
+// The last descriptor closes while a listing sleeps on a member: no table pays for the
+// members any more, so the call does. The listing is whole, and the rest goes with it.
+static struct { struct Proc *p; hidx_t fd; int closed; u32 before, held, calls; } g_ll;
+static void ll_close(void) {
+    g_ll.before = handle_held_pages(g_ll.p);
+    g_ll.closed = handle_close(g_ll.p, g_ll.fd);
+    g_ll.held   = handle_held_pages(g_ll.p);
+    g_ll.calls  = g_ll.p->call_pages;
+}
+
+void test_stalk_a_listing_outlasts_the_close(void) {
+    struct Proc *p = union_proc();
+    TEST_ASSERT(p != NULL, "a Proc with a union");
+    const u64 live0 = spoor_total_allocated() - spoor_total_freed();
+    p->principal_id = 1000;
+    const s64 fd = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
+    struct Handle got = { 0 };
+    const bool held = fd >= 0 && handle_get(p, (hidx_t)fd, &got) == 0;
+    g_ll.p = p; g_ll.fd = (hidx_t)fd; g_ll.closed = -1;
+    static u8 buf[512];
+    g_fix_readdir_hook = ll_close;
+    const s64 n = held ? union_readdir_run(p, (struct Spoor *)got.obj, buf, (long)sizeof(buf), 0) : -1;
+    g_fix_readdir_hook = NULL;
+    const u32 after = p->call_pages;
+    if (held) handle_put(&got);
+    const u64 live1 = spoor_total_allocated() - spoor_total_freed();
+    p->principal_id = PRINCIPAL_SYSTEM;
+    ocp_teardown(p);
+    u64 qp = 0, ck = 0; char nm[64];
+    TEST_ASSERT(held && g_ll.closed == 0, "closed in the middle of a listing");
+    TEST_ASSERT(g_ll.before == 1 && g_ll.held == 0, "the table paid a page for the members, and no longer");
+    TEST_EXPECT_EQ(g_ll.calls, 2u, "the call pays for them, beside its own page");
+    TEST_ASSERT(n > 0 && urd_entry(buf, (long)n, 2, &qp, &ck, nm, sizeof(nm)) > 0 && qp == 27,
+                "all three names are there, the last out of um2 (27)");
+    TEST_EXPECT_EQ(after, 0u, "nothing stays counted");
+    TEST_EXPECT_EQ(live1, live0, "nor any Spoor behind");
+}
+
+// An open that gets no descriptor keeps nothing for a listing: no table would pay for the
+// members of a union (I-32). It is one Spoor, member[0]'s directory. The control is an open
+// that gets one. An exec's resolution of the same name keeps no more.
+static long fix_no_read(struct Spoor *c, void *buf, long n, s64 off) {
+    (void)c; (void)buf; (void)n; (void)off;
+    return -1;
+}
+
+void test_stalk_a_private_open_keeps_no_list(void) {
+    struct Proc *p = union_proc();
+    TEST_ASSERT(p != NULL, "a Proc with a union");
+    const u64 live0 = spoor_total_allocated() - spoor_total_freed();
+    struct Spoor *q[2] = { NULL, NULL };
+    bool bare[2] = { false, false };
+    u64  live[2] = { 0, 0 };
+    rights_t r;
+    size_t   size = 0;
+    const s64 rc = sys_open_private(p, "umpt", 4, 0, &q[0], &r);
+    bare[0] = q[0] && !q[0]->union_snap;
+    live[0] = spoor_total_allocated() - spoor_total_freed();
+    const u64 at = q[0] ? q[0]->qid.path : 0;
+    spoor_clunk(q[0]);
+    stalkfix.may_back_exec = true;
+    stalkfix.read          = fix_no_read;
+    g_fix_stat_size        = PAGE_SIZE;
+    q[1] = exec_resolve_from_namespace(p, "/umpt", 5, &size);
+    g_fix_stat_size        = 0;
+    stalkfix.read          = NULL;
+    stalkfix.may_back_exec = false;
+    bare[1] = q[1] && !q[1]->union_snap;
+    live[1] = spoor_total_allocated() - spoor_total_freed();
+    spoor_clunk(q[1]);
+    const s64 fd = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
+    struct Handle got = { 0 };
+    int listed = -1;
+    if (fd >= 0 && handle_get(p, (hidx_t)fd, &got) == 0) {
+        listed = union_opened((struct Spoor *)got.obj);
+        handle_put(&got);
+    }
+    if (fd >= 0) (void)handle_close(p, (hidx_t)fd);
+    ocp_teardown(p);
+    TEST_ASSERT(rc == 0 && at == 22, "the open lands in member[0] (22)");
+    TEST_ASSERT(bare[0], "and keeps nothing of the union");
+    TEST_EXPECT_EQ(live[0] - live0, 1ull, "it is one Spoor");
+    TEST_ASSERT(q[1] != NULL && bare[1], "nor does the resolution of a program");
+    TEST_EXPECT_EQ(live[1] - live0, 1ull, "one Spoor as well");
+    TEST_EXPECT_EQ(listed, 2, "control: a descriptor's open has both members");
 }
 
 // A fork leaves a hole for a /srv handle, and a hole costs the child nothing, also when the

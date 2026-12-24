@@ -1868,10 +1868,13 @@ void test_poll_arrays_are_counted_on_the_proc(void) {
     for (u32 i = 0; i < POLL_MAX_NFDS; i++)
         g_long_pfds[i] = (struct pollfd){ .fd = 1000, .events = POLLIN, .revents = 0 };
     g_pb.va = test_user_pages(p, 3u * PAGE_SIZE);
-    struct test_caught_leg leg = test_caught_run(g_pb.va ? p : NULL, pb_legs, NULL, NULL, NULL, false);
+    // A select asks for the numbers its table reaches: 1024 of them here.
+    hidx_t rd = -1, wr = -1;
+    bool reach = sys_pipe_for_proc(p, &rd, &wr) == 0 && handle_dup_to_checked(p, rd, 1023, false) == 1023;
+    struct test_caught_leg leg = test_caught_run(g_pb.va && reach ? p : NULL, pb_legs, NULL, NULL, NULL, false);
     test_caught_proc_free(p, &leg);
 
-    TEST_ASSERT(leg.joined && g_pb.in, "a thread of the Proc's own, and the arrays in its memory");
+    TEST_ASSERT(reach && leg.joined && g_pb.in, "a thread of the Proc's own, and the arrays in its memory");
     for (u32 k = 0; k < PB_CALLS; k++)
         TEST_EXPECT_EQ(g_pb.last[k], k < PB_PSELECT ? (s64)POLL_MAX_NFDS : 0ll,
                        "each call is served once the budget holds its arrays");

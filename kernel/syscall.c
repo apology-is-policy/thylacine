@@ -4612,10 +4612,7 @@ static int sys_join_cwd_if_relative(struct Proc *p, u64 start_fd_raw,
 // The resolution half of the open core: everything an open does short of
 // installing the result as an fd. Returns 0 with *out the opened Spoor (the
 // caller owns its reference) and *rights_out the rights an fd for it would
-// carry; else -1 for a malformed request or -T_E_* from the walk. The vivarium's
-// /net socket arms (NP-5) call it directly -- the readiness cache and every
-// private socket file -- so a Spoor held outside the guest's fd table still
-// passes the same stalk and the same gates.
+// carry; else -1 for a malformed request or -T_E_* from the walk.
 static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
                                       const char *kpath, u64 klen, u64 omode_raw,
                                       struct Spoor **out, rights_t *rights_out) {
@@ -4754,6 +4751,19 @@ static s64 sys_open_finish(struct Proc *p, struct Spoor *sp, rights_t r,
         return fd;
     }
     return (s64)fd;
+}
+
+// The same for the kernel's own use, from the root or the cwd: the vivarium's /net socket
+// arms (NP-5), its chmod and utimes. The Spoor passes the same stalk and the same gates, but
+// no table names it: nobody lists through it, and nobody would pay for the members of a
+// union (I-32), so it has none.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_open_private(struct Proc *p, const char *kpath, u64 klen, u64 omode_raw,
+                     struct Spoor **out, rights_t *rights_out) {
+    s64 rc = sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, kpath, klen, omode_raw,
+                                        out, rights_out);
+    if (rc == 0) spoor_union_forget(*out);
+    return rc;
 }
 
 static s64 sys_open_kpath_how(struct Proc *p, u64 start_fd_raw,
@@ -10582,6 +10592,7 @@ static struct Spoor *exec_resolve_from_namespace_ex(struct Proc *p, const char *
                                       3u /* OEXEC */, errp, &crossed_pheno);
     spoor_clunk(start);   // borrowed by stalk; release the ref we took
     if (!quarry)                                   return NULL;
+    spoor_union_forget(quarry);                    // no table names it (sys_open_private)
     *errp = T_E_ACCES;
     if (!quarry->dev || !quarry->dev->read)        { spoor_clunk(quarry); return NULL; }
 
@@ -13963,8 +13974,7 @@ static s64 viv_sock_resolve(struct Proc *p, enum viv_net_proto proto, u32 n,
     u32  plen = viv_net_path(path, sizeof(path), proto, true, n, file);
     if (plen == 0) return -(s64)T_E_INVAL;
     rights_t r;
-    return sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, path, plen,
-                                      2u /* ORDWR */, out, &r);
+    return sys_open_private(p, path, plen, 2u /* ORDWR */, out, &r);
 }
 
 // Put connection N in the read mode the socket's O_NONBLOCK names (NP-5c).
@@ -14064,8 +14074,7 @@ static s64 viv_sock_socket(struct Proc *p, u64 domain, u64 type, u64 protocol) {
 
     struct Spoor *ctl;
     rights_t      cr;
-    s64 orc = sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, path, plen,
-                                         2u /* ORDWR */, &ctl, &cr);
+    s64 orc = sys_open_private(p, path, plen, 2u /* ORDWR */, &ctl, &cr);
     if (orc < 0) {
         // No /net in this territory, or netd refused the mint. ENETDOWN would
         // be a guess about which; the walk's own errno is the honest answer,
@@ -14283,8 +14292,7 @@ static s64 viv_sock_connect_dial_on(struct Proc *p, struct viv_socktab *tab,
     if (e->proto == VIV_NET_TCP) viv_note_resume(intr);
     struct Spoor *dsp;
     rights_t      dr;
-    s64 rc = sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, path, plen,
-                                        2u /* ORDWR */, &dsp, &dr);
+    s64 rc = sys_open_private(p, path, plen, 2u /* ORDWR */, &dsp, &dr);
     viv_wait_is_over();
     if (rc == -(s64)T_E_INTR)     return rc;    // a caught signal: still CONNECTING
     if (rc < 0) {
@@ -14292,6 +14300,11 @@ static s64 viv_sock_connect_dial_on(struct Proc *p, struct viv_socktab *tab,
         // to unconnected). netd tells a timed-out dial from a refused one.
         (void)viv_socktab_abort_connect(tab, (s32)(s64)fd_raw, e->epoch);
         return (rc == -(s64)T_E_TIMEDOUT) ? rc : -(s64)T_E_CONNREFUSED;
+    }
+    if (dsp->qid.type & QTDIR) {      // as for socket()'s ctl
+        (void)viv_socktab_abort_connect(tab, (s32)(s64)fd_raw, e->epoch);
+        spoor_clunk(dsp);
+        return -(s64)T_E_IO;
     }
 
     // Since N-1a admits SOCK_NONBLOCK, a socket(NONBLOCK)+connect() must stay
@@ -14396,8 +14409,7 @@ static s64 viv_sock_finish_before_io(struct Proc *p, u64 fd_raw) {
 static s64 viv_kpath_read(struct Proc *p, const char *path, u32 plen, u8 *buf, u64 len) {
     struct Spoor *s;
     rights_t      r;
-    s64 rc = sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, path, plen,
-                                        0u /* OREAD */, &s, &r);
+    s64 rc = sys_open_private(p, path, plen, 0u /* OREAD */, &s, &r);
     if (rc < 0) return rc;
     s64 n = spoor_read_on(s, buf, len, false, 0);
     spoor_clunk(s);
@@ -14975,8 +14987,7 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     // a documented accept(2) error that a server can act on.
     struct Spoor *lsp;
     rights_t      lr;
-    s64 lrc = sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, path, plen,
-                                         2u /* ORDWR */, &lsp, &lr);
+    s64 lrc = sys_open_private(p, path, plen, 2u /* ORDWR */, &lsp, &lr);
     if (lrc < 0) {
         handle_unreserve(p, dh);
         return lrc;
@@ -15007,8 +15018,7 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
         if (rlen != 0) {
             struct Spoor *rsp;
             rights_t      rr;
-            if (sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, rpath, rlen,
-                                           0u /* OREAD */, &rsp, &rr) == 0) {
+            if (sys_open_private(p, rpath, rlen, 0u /* OREAD */, &rsp, &rr) == 0) {
                 u8  rbuf[32];
                 s64 rgot = spoor_read_on(rsp, rbuf, sizeof(rbuf), false, 0);
                 if (rgot > 0)
@@ -15028,8 +15038,7 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     }
     struct Spoor *dsp;
     rights_t      dr;
-    if (sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, dpath, dlen,
-                                   2u /* ORDWR */, &dsp, &dr) < 0) {
+    if (sys_open_private(p, dpath, dlen, 2u /* ORDWR */, &dsp, &dr) < 0) {
         handle_unreserve(p, dh);
         spoor_clunk(lsp);
         return -(s64)T_E_CONNABORTED;
@@ -15183,10 +15192,12 @@ s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s32 timeo
                 rights_t r;
                 s64 rc = (plen == 0)
                              ? -1
-                             : sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT,
-                                                          path, plen, 0u /* OREAD */,
-                                                          &sp, &r);
+                             : sys_open_private(p, path, plen, 0u /* OREAD */, &sp, &r);
                 if (rc < 0 && stalk_shortage((int)-rc)) rc = -(s64)T_E_NOMEM;
+                if (rc >= 0 && (sp->qid.type & QTDIR)) {      // as for socket()'s ctl
+                    spoor_clunk(sp);
+                    rc = -(s64)T_E_IO;
+                }
                 if (rc == -(s64)T_E_NOMEM || rc == -(s64)T_E_INTR) {
                     // V-5d F6: a SHORTAGE fails the whole call, as Linux's poll
                     // and select do (ENOMEM, whatever ran short: neither names
@@ -17683,9 +17694,7 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // before the shell closed it (it would then close theirs).
         struct Spoor *quarry;
         rights_t      qr;
-        s64 orc = sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT,
-                                             path_scratch, path_len,
-                                             SYS_WALK_OPEN_OPATH, &quarry, &qr);
+        s64 orc = sys_open_private(p, path_scratch, path_len, SYS_WALK_OPEN_OPATH, &quarry, &qr);
         if (orc < 0)                                 return orc;
 
         // The mode change runs through the audited wstat core, whose
@@ -17768,8 +17777,7 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
             wstat_rc = true;
             break;
         case VIV_UTIMENS_CWD:
-            rc = sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, ".", 1,
-                                            SYS_WALK_OPEN_OPATH, &quarry, &qr);
+            rc = sys_open_private(p, ".", 1, SYS_WALK_OPEN_OPATH, &quarry, &qr);
             if (rc == 0) {
                 rc = sys_wstat_spoor_for_proc(p, quarry, valid, 0, 0, 0, tvp);
                 wstat_rc = true;
@@ -17783,9 +17791,7 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
             u64 omode = SYS_WALK_OPEN_OPATH;
             if ((u32)args[3] & VIV_AT_SYMLINK_NOFOLLOW)
                 omode |= SYS_WALK_OPEN_NOFOLLOW;
-            rc = sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT,
-                                            path_scratch, path_len, omode,
-                                            &quarry, &qr);
+            rc = sys_open_private(p, path_scratch, path_len, omode, &quarry, &qr);
             if (rc == 0) {
                 rc = sys_wstat_spoor_for_proc(p, quarry, valid, 0, 0, 0, tvp);
                 wstat_rc = true;

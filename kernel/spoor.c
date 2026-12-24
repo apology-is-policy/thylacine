@@ -142,6 +142,12 @@ void union_snap_free(struct union_snap *snap) {
     kfree(snap);
 }
 
+void spoor_union_forget(struct Spoor *c) {
+    struct union_snap *snap = c->union_snap;
+    c->union_snap = NULL;
+    union_snap_free(snap);
+}
+
 static void spoor_free_internal(struct Spoor *c) {
     if (c->magic != SPOOR_MAGIC)
         extinction("spoor_free_internal of corrupted Spoor");

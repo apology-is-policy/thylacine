@@ -129,7 +129,9 @@ system principal.
   group in one hold, or none of it; `handle_install_reserved_file` is an open's own, whose
   number was reserved before the file was asked for and whose file may be a union.
   `handle_install_reserved` cannot fail, so a counted file extincts there. A dup charges nothing: its source names the file already. The fork copy
-  takes the parent's count without asking, since the child has the parent's limit and files.
+  takes the parent's count without asking, since the child has the parent's limit and files:
+  less what the parent is still releasing, and less the holes, whose files (a `/srv` handle,
+  counted when it is a union's) the child does not get.
 - **Out.** The slot that was the last to name a file takes its pages along to
   `handle_fd_left`, which gives them back after the release. The count can run high for a
   moment and never low. `held_loose` is what no slot names, being released or being made, so
