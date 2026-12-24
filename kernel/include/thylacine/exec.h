@@ -478,7 +478,8 @@ int exec_load_into(struct AddrSpace *as, bool exempt, struct Proc *nsp,
 //
 //     [interp, "--argv0", orig_argv0, "--", orig_path, orig argv[1..]]
 //
-// Returns a kmalloc'd block (caller kfree's) packed exactly like every other
+// Returns a block of the caller's Proc's call pages (I-32; it goes back with
+// proc_call_free(current_thread()->proc, block, *out_len)) packed exactly like every other
 // argv here -- concatenated NUL-terminated strings, `*out_argc` of them, the
 // last byte a NUL -- or NULL if it does not fit the argv bounds, the input is
 // mis-packed, or the allocation fails.

@@ -1666,6 +1666,60 @@ void test_exec_a_loads_memory_is_counted(void) {
     TEST_EXPECT_EQ(g_xc.left, 0u, "and none stays counted");
 }
 
+// An executable segment with memory past its last file page is no shared page of the file:
+// it is taken whole, and the space pays for it (I-32), for the block the buddy gives. A
+// child holds the same block and pays the same. Refused, or read short, nothing stays paid.
+#define UT_PAGES 9u
+static int ut_load(u32 pages, size_t filesz, size_t there, u32 budget, u32 *paid, u32 *kid) {
+    static u64 s_qid;
+    u32 flags[1] = { PF_R | PF_X };
+    size_t size = build_elf(flags, 1, filesz);
+    ((struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr)))->p_memsz =
+        pages ? (u64)pages * PAGE_SIZE : filesz;
+    g_blob_dev_size = there ? there : size;
+    *paid = *kid = 0xffffffffu;
+    struct Spoor *exe = spoor_alloc(&g_blob_dev);
+    if (!exe) return 1;
+    exe->qid.path = 0x3A7E00ull + s_qid++;
+    exe->qid.vers = 1;
+    struct AddrSpace *nas = addrspace_alloc(budget);
+    u64 entry = 0, sp = 0;
+    int rc = nas ? exec_load_into(nas, false, current_thread()->proc, exe, size, "prog", 4,
+                                  NULL, 0, 0, NULL, 0, 0, &entry, &sp) : 1;
+    if (nas) *paid = nas->page_count;
+    struct AddrSpace *child = rc == 0 ? addrspace_clone(nas, false) : NULL;
+    if (child) {
+        *kid = child->page_count;
+        vma_drain_in(child);
+        addrspace_unref(child);
+    }
+    if (nas) {
+        vma_drain_in(nas);
+        addrspace_unref(nas);
+    }
+    image_cache_evict_idle_for_test();
+    spoor_clunk(exe);
+    return rc;
+}
+
+void test_exec_a_segment_taken_whole_is_charged(void) {
+    const u32 all = proc_default_page_budget();
+    const u32 block = (u32)burrow_backing_pages((size_t)UT_PAGES * PAGE_SIZE);
+    u32 with, without, kid, kid0, paid, none;
+    int r0 = ut_load(0, 0x40, 0, all, &without, &kid0);
+    int r1 = ut_load(UT_PAGES, 0x40, 0, all, &with, &kid);
+    TEST_ASSERT(r0 == 0 && r1 == 0, "both images load");
+    TEST_ASSERT(block > UT_PAGES, "the buddy gives more than was asked for");
+    TEST_EXPECT_EQ(with, without + block, "the space pays for the block, and a file's page for none");
+    TEST_ASSERT(kid0 <= without && kid >= block && kid - kid0 == block, "and so does a child's");
+    TEST_EXPECT_EQ(ut_load(UT_PAGES, 0x40, 0, block - 1u, &paid, &none), -(int)T_E_NOMEM,
+                   "a budget a page short of the block refuses the image");
+    TEST_EXPECT_EQ(paid, 0u, "with nothing paid");
+    TEST_ASSERT(ut_load(UT_PAGES, 0x40, build_elf(&(u32){ PF_R | PF_X }, 1, 0x40) - 1u, all,
+                        &paid, &none) != 0, "a file shorter than its segment does not load");
+    TEST_EXPECT_EQ(paid, 0u, "and what the segment had paid went back");
+}
+
 // execve(2): ENOENT for "the file or a script or ELF interpreter does not exist". The
 // interpreter's walk says why, and only a file that is at fault reads ENOEXEC.
 void test_execve_interpreter_says_why(void) {
@@ -2266,7 +2320,7 @@ void test_exec_interp_argv_shape(void) {
         TEST_EXPECT_EQ(argv_blob_differs_at(b, len, want, 6), -1,
             "argv0 travels in --argv0 while the PATH stays the program slot");
         TEST_EXPECT_EQ((u64)n, 6ull, "argc + 4");
-        kfree(b);
+        proc_call_free(current_thread()->proc, b, len);
     }
 
     // (2) The frame builder's contract, stated as its own assertion: exactly
@@ -2281,7 +2335,7 @@ void test_exec_interp_argv_shape(void) {
         TEST_EXPECT_EQ((u64)nuls, (u64)n, "exactly argc NULs (the frame contract)");
         TEST_EXPECT_EQ((u64)b[len - 1], 0ull, "the block ends in a NUL");
         TEST_EXPECT_EQ((u64)n, 7ull, "argc 3 -> 7");
-        kfree(b);
+        proc_call_free(current_thread()->proc, b, len);
     }
 
     // (3) argc == 0. Representable on both entries and unrepresentable through
@@ -2295,7 +2349,7 @@ void test_exec_interp_argv_shape(void) {
         TEST_EXPECT_EQ(argv_blob_differs_at(b, len, want, 5), -1,
             "argc 0 yields an EMPTY argv0 slot, never a missing one");
         TEST_EXPECT_EQ((u64)n, 5ull, "argc 0 -> 5 slots (the app then sees 1)");
-        kfree(b);
+        proc_call_free(current_thread()->proc, b, len);
     }
 
     // (4) The bounds REFUSE rather than truncate. An argv block already at the

@@ -526,6 +526,7 @@ void test_exec_load_vma_refused_says_enomem(void);
 void test_exec_setup_smoke(void);
 void test_exec_interp_argv_shape(void);
 void test_exec_a_loads_memory_is_counted(void);
+void test_exec_a_segment_taken_whole_is_charged(void);
 void test_exec_from_spoor_rodata_dispatch(void);
 void test_exec_unaligned_segment_loads(void);
 void test_exec_unaligned_lazy_segment_loads(void);

@@ -6898,16 +6898,17 @@ static long wb_legs(void *arg) {
 
 void test_stalk_a_walks_memory_is_counted(void) {
     for (size_t i = 0; i < sizeof(g_wb); i++) ((u8 *)&g_wb)[i] = 0;
-    struct Proc ns;
+    static struct Proc ns;                             // another Proc's thread reads it
     g_wb.ns   = &ns;
     g_wb.root = cross_setup(&ns);
     TEST_ASSERT(g_wb.root != NULL && ns.territory != NULL, "cross_setup");
     struct Spoor *pt  = stalk(&ns, g_wb.root, "umpt", 4, STALK_MOUNT, 0);
-    struct Spoor *um1 = stalk(&ns, g_wb.root, "um1",  3, STALK_WALK,  0);
-    struct Spoor *um2 = stalk(&ns, g_wb.root, "um2",  3, STALK_WALK,  0);
+    struct Spoor *um[17];                              // a Spoor each: the same one again only moves
     int mounted = 0;
-    for (int i = 0; pt && um1 && um2 && i < 17; i++)
-        mounted += mount(ns.territory, i < 16 ? um1 : um2, pt, i == 0 ? MREPL : MAFTER) == 0;
+    for (int i = 0; i < 17; i++) {
+        um[i] = stalk(&ns, g_wb.root, i < 16 ? "um1" : "um2", 3, STALK_WALK, 0);
+        mounted += pt && um[i] && mount(ns.territory, um[i], pt, i == 0 ? MREPL : MAFTER) == 0;
+    }
     u64 ctl[2] = { 0 };
     for (u32 k = 0; k < 2; k++) {
         struct Spoor *c = wb_walk(k, NULL);
@@ -6920,9 +6921,8 @@ void test_stalk_a_walks_memory_is_counted(void) {
     if (p) test_caught_proc_free(p, &leg);
     const u64 live1 = spoor_total_allocated() - spoor_total_freed();
     territory_unref(ns.territory);
-    if (pt)  spoor_clunk(pt);
-    if (um1) spoor_clunk(um1);
-    if (um2) spoor_clunk(um2);
+    if (pt) spoor_clunk(pt);
+    for (int i = 0; i < 17; i++) if (um[i]) spoor_clunk(um[i]);
     spoor_unref(g_wb.root);
 
     TEST_ASSERT(leg.joined && mounted == 17, "a thread of the Proc's own, and a union of seventeen");

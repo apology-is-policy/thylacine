@@ -356,7 +356,7 @@ int stalk_union_has_child(struct Proc *p, struct Spoor *dir,
 }
 
 // A union's members, snapshotted in one ns_lock hold (mount_members_snapshot).
-// The common union fits the inline arrays; a larger one gets a heap array sized
+// The common union fits the inline arrays; a larger one gets call pages (I-32) sized
 // from its count, snapshotted again if it grew in between. No array here is
 // sized from PGRP_MOUNT_CAP (ARCH 9.1): at the cap one would not fit a kernel
 // stack.

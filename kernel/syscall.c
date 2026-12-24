@@ -11486,20 +11486,8 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     // (flag RMWs; no charge, no mapping), so nothing observes the inherited
     // value except a /proc reader.
     //
-    // NOTE the ordering argument, precisely: exec is NOT the first charger.
-    // kernel/exec.c calls proc_page_charge ZERO times -- exec's segments and
-    // stack are eager burrow_create_anon, which the #65 posture deliberately
-    // leaves uncharged ("exec-image one-shot bounded"). The only four chargers
-    // are SYS_BURROW_ATTACH, SYS_JIT_CREATE, the Loom ring, and the lazy-anon
-    // fault arm, all of which are post-userland_enter. So the stamp is safe with
-    // MORE margin than "before exec" claims -- and stamping before exec anyway
-    // means a FUTURE exec-time charge (the recorded REVENANT per-page I-32 seam)
-    // is bounded automatically rather than needing this ordering revisited.
-    // (The count was "three" until CL-7k added the JIT; keep it current -- this
-    // is the census #106 had to redo from scratch to find every charge site.)
-    //
-    // Corollary worth not misreading: a REDUCED budget does not today bound a
-    // child's exec-image anon. That gap is the seam's, not this mechanism's.
+    // Before exec, which is the first to charge: the image's segments, its stack and
+    // the buffers of the load are paid from this budget.
     // Atomic store -- devproc reads this lockless cross-Proc (the page_count /
     // page_peak / vma_count discipline).
     __atomic_store_n(&p->page_budget, page_budget, __ATOMIC_RELEASE);

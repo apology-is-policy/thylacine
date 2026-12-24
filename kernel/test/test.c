@@ -1762,6 +1762,7 @@ struct test_case g_tests[] = {
     { "exec.setup_says_nomem_on_a_refused_vma", test_exec_setup_says_nomem_on_a_refused_vma, false, NULL },
     { "exec.interp_argv_shape",        test_exec_interp_argv_shape,        false, NULL },
     { "exec.a_loads_memory_is_counted", test_exec_a_loads_memory_is_counted, false, NULL },
+    { "exec.a_segment_taken_whole_is_charged", test_exec_a_segment_taken_whole_is_charged, false, NULL },
     { "exec.from_spoor_rodata_dispatch", test_exec_from_spoor_rodata_dispatch, false, NULL },
     // #149: a non-page-aligned PT_LOAD vaddr. One test per obligation, so no
     // single fix satisfies all four: the eager arm's bytes + zero slack, the
