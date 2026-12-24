@@ -861,7 +861,7 @@ two of this section's own: a claim kept in the object, and a chain charged only 
 | Loom registered buffer, private fixed buffer, pool member, per-operation pin | one hold for each table entry, which the operations share | written |
 | Waterhole and hypha descriptors, unclaimed offers | one for each file and table, on the events of the held count: the file's first slot in the table, and the last slot or offer to let it go | written |
 | A fork's copy of a table, an endowed child | one for each file, on the child's account, before the child can run | written |
-| Shared anonymous memory in more than one space | with the fork that shares it | step (d) |
+| Shared anonymous memory in more than one space, an eager read-only block that a fork shares | none: both spaces are on the account that pays for the pages (step (d)) | none |
 | Burrow handle | no call makes one; its first maker owes it | none |
 | Exec image cache, vDSO, file pages | none: the system cache account pays (section 3) | none |
 | Device window (`HOSTMEM`, `MMIO`) | none: no RAM (section 7) | none |
@@ -880,6 +880,29 @@ an offer can outlast its maker's process: the maker's claims keep its account un
 
 A reaper's zero Burrow, which a binding pins in place of a dead server's buffer, has no claim:
 it is the client's private memory, and unmapping it frees its pages whoever pins it.
+
+### Step (d): what a fork needs
+
+Nothing new to pay, which took reading to see. A Proc's account is set at birth: the parent's, or for
+a spawn the one its record names. So a fork never leaves its account, and `RFMEM` never leaves
+its space.
+
+What a fork can share is memory that its own account already pays for. A page's sponsor is the
+account of whoever faulted it, and it stays that until the page is freed, whichever of the spaces goes
+first. A claim on the same account would say again what `CLASS_ALLOC` says, at the largest
+size the memory could have and not at the size it has. A program with a large sparse
+`MAP_SHARED` region could then not fork. Memory of another account reaches a space through
+`burrow_share_into`, a DMA map or a waterhole's map only, and a fork refuses to copy a space with one.
+
+What the child holds of others' it holds by its handles, and those claims are made before it can run
+(step (b)), for a fork's copy of a table and for a spawn's endowed descriptors on the account the child
+was born under. A refusal there fails the fork whole. A copy-on-write page costs the account nothing until
+a write copies it, as section 4 says; the space's own page budget counts it at the fork.
+
+**What this stands on.** `burrow_share_into` admits eager anonymous memory, two DMA kinds and device
+windows, all of a fixed size. If it ever admits lazy memory, that needs a claim at the memory's largest
+size, and `burrow_lazy_extend` must then refuse to grow what has one: `retain_take` stops the
+machine on a size that changed.
 
 ## 17. MM-2c: vouchers
 

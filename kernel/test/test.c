@@ -1724,6 +1724,7 @@ struct test_case g_tests[] = {
     { "shared_anon.node_charge_hand_over_adopts", test_shared_anon_node_charge_hand_over_adopts, false, NULL },
     { "shared_anon.node_charge_takes_all_or_none", test_shared_anon_node_charge_takes_all_or_none, false, NULL },
     { "shared_anon.node_leftovers_refunded", test_shared_anon_node_leftovers_refunded, false, NULL },
+    { "shared_anon.one_account_pays_for_a_fork", test_shared_anon_one_account_pays_for_a_fork, false, NULL },
     { "demand_page.idle_image_reclaimed_under_pressure",
                                        test_demand_page_idle_image_reclaimed_under_pressure,
                                                                            false, NULL },

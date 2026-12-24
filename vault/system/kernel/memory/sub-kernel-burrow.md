@@ -496,10 +496,12 @@ node, the child pays only its leaf, and the free refunds it all) and
 payer lapses inside the mint, so the node charge makes the hand-over and the
 fault adopts again), `node_charge_takes_all_or_none` (audit round 36 F2: a
 payer with room for the page and one of a path's two nodes is refused whole,
-and neither the record nor the payer keeps a part) and
+and neither the record nor the payer keeps a part),
 `node_leftovers_refunded` (round 36 F2: the pagemap probe lets the child build
 the path in the first installer's window, and the first installer refunds the
-two nodes it no longer needs).
+two nodes it no longer needs) and `one_account_pays_for_a_fork` (a Proc on an
+account of its own forks: the account pays for a shared page once, keeps paying
+when the first space has gone, retains nothing, and is at zero after the last).
 
 **No share record on the Burrow (operator vote 122, 2026-11-14; DEBUG-FS-DESIGN
 3.4).** Vote 120's first build kept the image guards of every sharer on each
@@ -1020,7 +1022,10 @@ Burrow a handle names, or one whose `mapping_count` exceeds `maps_here`, the
 caller's count of its mappings in `as` (another space maps it): a handle or a
 second space could reach it from outside this address
 space, and none does today (`ANON_LAZY` keeps no handle past construction,
-`burrow_share_into` refuses it, and Loom and weft need eager `ANON`). It then
+`burrow_share_into` refuses it, and Loom and weft need eager `ANON`). For the same
+reason no retention claim can be on it ([[sub-kernel-retention]]), and a claimed
+object keeps its size: a share path that admits lazy memory has to refuse the growth
+of what is claimed. It then
 checks, rather than trusts, that the slots that already exist hold no page
 (`pagemap_next_resident`, O(depth) over an empty range). The caller found
 their addresses unmapped, so by `NoOrphan` none is resident; a resident one

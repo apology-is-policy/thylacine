@@ -665,6 +665,8 @@ void burrow_lazy_bind_va0(struct Burrow *v, u64 va0);
 // space), its mapping count exceeds `maps_here` (another space maps it),
 // it is mapped at a second bias (its free addresses no longer say which
 // offsets are free), or the growth was refused.
+// No retention claim can be on `v`: burrow_share_into admits no lazy memory. One that admits it
+// has to be refused here, since a claimed object keeps its size (retain.h).
 int burrow_lazy_extend(struct AddrSpace *as, bool exempt, struct Burrow *v,
                        int maps_here, size_t first, size_t n);
 

@@ -24,8 +24,8 @@ and every behaviour they change is changed on purpose.
 
 The accounts exist and only watch: [[sub-kernel-accounts]]. `kernel/retain.c` is the claim that
 will replace today's limit, section 16 of the design. Every holder in that section's table takes
-one, but for shared anonymous memory in more than one space, which is step (d). Nothing is
-refused by it, so everything the pins say below is still what decides.
+one, but for shared anonymous memory in more than one space, which needs none: a fork keeps
+its account. Nothing is refused by it, so everything the pins say below is still what decides.
 
 ## Contract
 
