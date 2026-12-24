@@ -12,7 +12,7 @@ hazards: [haz-death-path-wake]
 abis: []
 design: [docs/NET-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -342,7 +342,11 @@ the assert that names the rule — and `reads_every_client` (seventeen
 sessions with an arm held on each; the oldest, which the old 16-client cap
 never reached, is answered and its poller wakes; the newest answers first
 as a control). A test that appends a reply to the loopback by hand walks its
-readiness list, as a real arrival does, or the kthread never reads it. The live path: the joey net-6b boot probe,
+readiness list, as a real arrival does, or the kthread never reads it.
+A starved session's own tests are in `test_9p_srvconn_transport.c`;
+`emptied_session_is_let_go` holds the kthread between its read and its hook
+(`DEV9P_POLL_HOOK_HOLD`) while the last user closes, for a close at any other
+moment wakes it by the Tclunk it pushes. The live path: the joey net-6b boot probe,
 `netd: net-6b ready E2E PASS`, the pty-probe's ready wire, viv-pheno-probe
 L113 (a ready socket at timeout 0), and [[gate-smp]].
 

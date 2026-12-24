@@ -568,6 +568,13 @@ static int dev9p_poll_park_cond(void *arg) {
     return 0;
 }
 
+// Stand still while a test keeps `mode` set, and say so.
+static void dev9p_poll_test_hold(int mode) {
+    __atomic_store_n(&g_dev9p_poll_test_held, true, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g_dev9p_poll_test_gc, __ATOMIC_ACQUIRE) == mode) sched();
+    __atomic_store_n(&g_dev9p_poll_test_held, false, __ATOMIC_RELEASE);
+}
+
 // One service+pump cycle. Reap terminal arms (walk the list + free), collect
 // stranded ones (flush + free), read for every client with a read out, or park.
 static void dev9p_poll_service_once(void) {
@@ -619,12 +626,7 @@ static void dev9p_poll_service_once(void) {
 
     // Test hook: stop between the collect and the frees while a test closes a
     // file whose arm this pass collected.
-    if (abandon && gc_mode == DEV9P_POLL_GC_HOLD) {
-        __atomic_store_n(&g_dev9p_poll_test_held, true, __ATOMIC_RELEASE);
-        while (__atomic_load_n(&g_dev9p_poll_test_gc, __ATOMIC_ACQUIRE) == DEV9P_POLL_GC_HOLD)
-            sched();
-        __atomic_store_n(&g_dev9p_poll_test_held, false, __ATOMIC_RELEASE);
-    }
+    if (abandon && gc_mode == DEV9P_POLL_GC_HOLD) dev9p_poll_test_hold(gc_mode);
 
     // Phase 2 (outside g_lock): wake the pollers of each answered arm, then free
     // it. The arm's ps ref keeps ps alive across the walk; the free drops it last.
@@ -658,6 +660,11 @@ static void dev9p_poll_service_once(void) {
         if (p9_client_reader_pump_ready(c) == P9_PUMP_PROGRESS) moved = true;
     }
     if (!moved) {
+        // Test hook: stop over a ring this pass emptied, while a test closes the
+        // last user of its session.
+        if (gc_mode == DEV9P_POLL_HOOK_HOLD && head && head->poll_for_server &&
+            !p9_client_server_starved(head))
+            dev9p_poll_test_hold(gc_mode);
         bool hooked = true;
         for (struct p9_client *c = head; c && hooked; c = c->poll_next) {
             if (p9_client_reader_hook(c, &c->poll_hook) == 0) hooked = false;
@@ -767,6 +774,7 @@ bool dev9p_poll_parked_for_test(void) {
 
 // The collector's test mode: SKIP leaves stranded arms for a close to cancel;
 // HOLD stops a pass that collected one between the collect and the frees, and
+// HOOK_HOLD one that emptied a starved session's ring before its hooks;
 // dev9p_poll_gc_held_for_test says when it is stopped there.
 void dev9p_poll_test_gc(enum dev9p_poll_test_gc_mode mode) {
     __atomic_store_n(&g_dev9p_poll_test_gc, (int)mode, __ATOMIC_RELEASE);

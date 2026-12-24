@@ -2959,14 +2959,17 @@ void test_9p_srvconn_transport_orphaned_answers_free_the_server(void) {
 
 // The pump thread holds a reference on a session it reads for, and must let it
 // go by itself once it has emptied the ring. The last answer here ends half-way,
-// so no byte ever comes that would wake a thread parked over the empty ring, and
-// the session would outlive its last user. One whole answer is taken by hand
-// before the thread may read: the server's wait ends, and the mark stands over
-// what is left, or the thread would drop the session with its ring unread.
+// so no byte ever comes that would wake a thread parked over the empty ring. The
+// last close wakes a parked one, by the Tclunk it pushes; one that comes between
+// the thread's read and its hook does not, and the session would outlive its last
+// user. So the thread stands there while the test closes. One whole answer is
+// taken by hand before the thread may read: the server's wait ends, and the mark
+// stands over what is left, or the thread would drop the session with its ring
+// unread.
 void test_9p_srvconn_transport_emptied_session_is_let_go(void) {
     struct sd_rig r;
     bool premise = sd_setup(&r), awaited = false, done = false, stands = false;
-    bool empty = false, went = false;
+    bool empty = false, held = false, went = false;
     u32 marks = srvconn_marks_for_test();
     if (premise) {
         u32 len = P9_HDR_LEN + 4u + g_sd_count, cap = r.cn->s2c.cap;
@@ -2987,11 +2990,13 @@ void test_9p_srvconn_transport_emptied_session_is_let_go(void) {
         done   = sd_done();
         stands = srvconn_server_starved(r.cn);
         marks  = srvconn_marks_for_test() - marks;
+        dev9p_poll_test_gc(DEV9P_POLL_HOOK_HOLD);
         sd_role_leave(&r);
-        TEST_YIELD_UNTIL_SOFT(r.cn->s2c.count == 0);
+        TEST_YIELD_UNTIL_SOFT(dev9p_poll_gc_held_for_test());
+        held  = dev9p_poll_gc_held_for_test();
         empty = r.cn->s2c.count == 0;
-        TEST_YIELD_UNTIL_SOFT(dev9p_poll_parked_for_test());
         sd_close(&r);
+        dev9p_poll_test_gc(DEV9P_POLL_GC_RUN);
         TEST_YIELD_UNTIL_SOFT(!srvconn_is_live(r.cn));
         went = !srvconn_is_live(r.cn);
     }
@@ -3002,6 +3007,7 @@ void test_9p_srvconn_transport_emptied_session_is_let_go(void) {
     TEST_ASSERT(stands, "the mark stands over what is left");
     TEST_EXPECT_EQ((u64)marks, 1ull, "the server asked once");
     TEST_ASSERT(empty, "the ring was read to its end");
+    TEST_ASSERT(held, "and the thread stood before its hook when the session was closed");
     TEST_ASSERT(went, "the session was torn down at its last close");
     TEST_ASSERT(gone, "the rig went");
 }
