@@ -138,6 +138,17 @@ void p9_attached_ctl_iterate(p9_attached_ctl_cb cb, void *arg) {
     spin_unlock(&g_p9_ctl_lock);
 }
 
+static bool attached_tryref(struct p9_attached *a);
+
+void p9_attached_each_starved(void (*take)(struct p9_client *c, struct p9_attached *a,
+                                           void *arg), void *arg) {
+    spin_lock(&g_p9_ctl_lock);
+    for (struct p9_attached *a = g_p9_ctl_head; a; a = a->ctl_next)
+        if (p9_client_server_starved(a->client) && attached_tryref(a))
+            take(a->client, a, arg);
+    spin_unlock(&g_p9_ctl_lock);
+}
+
 struct p9_attached *p9_attached_create(
         struct p9_transport_ops transport_ops,
         size_t                  recv_cap,

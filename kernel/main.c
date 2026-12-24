@@ -801,8 +801,9 @@ void boot_main(void) {
     }
     // net-6b-2b: the global dev9p.poll-pump kthread. Drives the 9P elected reader
     // for outstanding readiness probes (a poll() caller parks, so nothing else
-    // pumps the reader) + walks the poll hook lists in process context. Parked
-    // until the first /net poll submits a probe; no cost when nothing polls.
+    // pumps the reader) + walks the poll hook lists in process context, and reads
+    // for a 9P server whose answers nobody reads (docs/SRV-DRAIN-DESIGN.md).
+    // Parked until a poll submits a probe or a server asks.
     {
         struct Thread *poll_pump = thread_create(kproc(), dev9p_poll_pump_main);
         if (!poll_pump) extinction("boot_main: dev9p_poll_pump alloc failed");

@@ -363,6 +363,15 @@ typedef bool (*p9_attached_ctl_cb)(const char *label, int id, u32 msize,
                                    void *arg);
 void p9_attached_ctl_iterate(p9_attached_ctl_cb cb, void *arg);
 
+// Hand every attached session whose server asked for a reader and has answers
+// left unread (p9_client_server_starved) to `take`, each with a reference that
+// `take` now owns. A session on its way out is passed over: its teardown hangs
+// the connection up, which ends the server's wait.
+// `take` runs under the registry's lock: it must not sleep, and may drop the
+// reference there only if it knows of another.
+void p9_attached_each_starved(void (*take)(struct p9_client *c, struct p9_attached *a,
+                                           void *arg), void *arg);
+
 // srvconn_attach_dev9p_root -- wrap a byte-transport SrvConn's CLIENT side into
 // a mountable dev9p root Spoor (stalk-3b-β). kmalloc a p9_srvconn_transport
 // adapter (it takes ONE srvconn_ref on `cn`), set kernel_attached + the handshake

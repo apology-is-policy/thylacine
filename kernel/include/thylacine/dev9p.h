@@ -509,6 +509,8 @@ void dev9p_poll_init(void);
 // (borrowing the client through a session ref), walks the poll-state hook lists
 // when an arm is answered (in process context), reaps answered arms, and
 // garbage-collects stranded ones. Snapshots are their pollers' to release.
+// Reads too for every session whose server waits for a reader
+// (docs/SRV-DRAIN-DESIGN.md).
 void dev9p_poll_pump_main(void);
 
 // Release a priv's poll state at dev9p_close (#294 cancel-at-close,
@@ -538,6 +540,7 @@ enum dev9p_poll_test_gc_mode {
     DEV9P_POLL_GC_RUN  = 0,   // collect stranded arms (production)
     DEV9P_POLL_GC_SKIP = 1,   // leave them for a close to cancel
     DEV9P_POLL_GC_HOLD = 2,   // stop between the collect and the frees
+    DEV9P_POLL_HOOK_HOLD = 3, // stop before the hooks, over a starved session's emptied ring
 };
 #ifdef KERNEL_TESTS
 void dev9p_poll_test_gc(enum dev9p_poll_test_gc_mode mode);

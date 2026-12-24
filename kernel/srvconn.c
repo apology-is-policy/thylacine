@@ -20,6 +20,7 @@
 #include <thylacine/types.h>
 #include <atomic_lse.h>   // t_atomic_fetch_{add_relaxed,sub_acqrel}_int (W1.5 LSE-patchable refcount)
 
+#include "../arch/arm64/timer.h"
 #include "../mm/slub.h"
 
 // SRVCONN_ROOT_FID moved to <thylacine/srvconn.h> (stalk-3b-β) so the shared
@@ -211,6 +212,40 @@ static long chan_ring_write(struct srvconn_chan *ch, const u8 *buf, long n) {
     return (long)want;
 }
 
+// Servers that wait for a reader (srvconn.h, WHO READS). A mark stands only over
+// bytes: it goes up over a full ring and falls with the last byte read, by
+// whomever, or with the conn. So one grace buys a whole ring, and a reader that
+// finds the ring empty has nothing more to do there.
+static u32   g_srvconn_starved;             // conns marked starved now
+static u32   g_srvconn_marks;               // marks ever put up
+static void (*g_srvconn_starved_bell)(void);
+
+void srvconn_set_starved_bell(void (*bell)(void)) {
+    __atomic_store_n(&g_srvconn_starved_bell, bell, __ATOMIC_RELEASE);
+}
+
+bool srvconn_any_starved(void) {
+    return __atomic_load_n(&g_srvconn_starved, __ATOMIC_ACQUIRE) != 0;
+}
+
+#ifdef KERNEL_TESTS
+u32 srvconn_marks_for_test(void) {
+    return __atomic_load_n(&g_srvconn_marks, __ATOMIC_RELAXED);
+}
+#endif
+
+bool srvconn_server_starved(const struct SrvConn *cn) {
+    return cn && cn->magic == SRV_CONN_MAGIC &&
+           __atomic_load_n(&cn->s2c.starved, __ATOMIC_ACQUIRE);
+}
+
+// ch->lock held.
+static void chan_unmark_locked(struct srvconn_chan *ch) {
+    if (!ch->starved) return;
+    __atomic_store_n(&ch->starved, false, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&g_srvconn_starved, 1u, __ATOMIC_RELEASE);
+}
+
 static long chan_ring_read(struct srvconn_chan *ch, u8 *buf, long n) {
     if (n <= 0) return 0;
 
@@ -225,6 +260,7 @@ static long chan_ring_read(struct srvconn_chan *ch, u8 *buf, long n) {
     ch->tail     = (ch->tail + want) % ch->cap;
     ch->count   -= want;
     ch->consumed += want;          // #210: lifetime drain (ch->lock held)
+    if (ch->count == 0) chan_unmark_locked(ch);
     return (long)want;
 }
 
@@ -246,6 +282,7 @@ static void chan_init(struct srvconn_chan *ch, u8 *buf, u32 cap) {
     ch->eof      = false;
     ch->reading  = false;
     ch->writing  = false;
+    ch->starved  = false;
     ch->produced = 0;
     ch->consumed = 0;
     rendez_init(&ch->rendez);
@@ -784,6 +821,7 @@ void srvconn_teardown(struct SrvConn *cn) {
     spin_lock(&cn->s2c.lock);
     cn->c2s.eof = true;
     cn->s2c.eof = true;
+    chan_unmark_locked(&cn->s2c);
     spin_unlock(&cn->s2c.lock);
     spin_unlock(&cn->c2s.lock);
 
@@ -1070,6 +1108,21 @@ long srvconn_server_send(struct SrvConn *cn, const u8 *buf, long n) {
 }
 #endif // KERNEL_TESTS
 
+// The mark goes up only over a ring that is still full, the bell after it: a
+// reader that looked before the mark hears the bell (I-9).
+static void chan_mark_starved(struct srvconn_chan *ch) {
+    spin_lock(&ch->lock);
+    bool up = !ch->eof && !ch->starved && ch->count == ch->cap;
+    if (up) {
+        __atomic_store_n(&ch->starved, true, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_srvconn_starved, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_srvconn_marks, 1u, __ATOMIC_RELAXED);
+    }
+    spin_unlock(&ch->lock);
+    void (*bell)(void) = __atomic_load_n(&g_srvconn_starved_bell, __ATOMIC_ACQUIRE);
+    if (up && bell) bell();
+}
+
 // srvconn_server_send_blocking — #348. The BLOCKING s2c producer: deliver
 // the WHOLE buffer, parking on s2c.wrendez when the ring is full until the
 // kernel client drains it (srvconn_client_recv wakes wrendez) or teardown
@@ -1078,17 +1131,18 @@ long srvconn_server_send(struct SrvConn *cn, const u8 *buf, long n) {
 //
 // The `writing` busy-guard mirrors srvconn_client_recv's `reading`: only
 // ONE blocking producer parks on wrendez (stratumd is thread-per-conn; a
-// 2nd concurrent producer is refused -1 -> fail-closed, never a 2nd
+// 2nd concurrent producer parks on the role list, #354, never as a 2nd
 // single-waiter waiter). The guard is held across the WHOLE multi-chunk
 // write, so the n bytes enter s2c contiguously vs any other producer
 // (frame-atomicity). A mid-fill reader drain is safe: the kernel s2c
 // reader already reassembles partial frames by size — it MUST, since the
 // non-blocking srvconn_server_send already short-writes today.
 //
-// Deadlock-free composed with the #349 c2s blocking send: the kernel
-// client is the guaranteed s2c drainer (its elected reader, or #349's
-// self-pump when it is itself back-pressured on c2s), so a full s2c always
-// has a draining party. No lock is held across the park (chan_produce
+// Deadlock-free composed with the #349 c2s blocking send: a full s2c always
+// gets a reader. A caller of the kernel's client that waits for an answer
+// reads for all, and one back-pressured on c2s pumps for itself; when nobody
+// waits, the starved mark below brings the poll pump thread
+// (specs/srv_drain.tla). No lock is held across the park (chan_produce
 // releases ch->lock; `writing` is a plain bool guard, not a lock, and the
 // reader uses the separate `reading` flag).
 long srvconn_server_send_blocking(struct SrvConn *cn, const u8 *buf, long n) {
@@ -1106,8 +1160,8 @@ long srvconn_server_send_blocking(struct SrvConn *cn, const u8 *buf, long n) {
     // kernel's soundness rest on stratumd's own write_mu, a cross-project
     // pre-condition this role-park retires. The role is held across the
     // WHOLE multi-chunk delivery (frame-atomicity vs any other producer);
-    // deadline 0 = indefinite (the kernel client is the guaranteed s2c
-    // drainer); a death-interrupt unwinds (#811).
+    // deadline 0 = indefinite (the holder's wait for room brings a reader if
+    // there is none); a death-interrupt unwinds (#811).
     int ra = chan_role_acquire(ch, /*writer=*/true, 0u, NULL);
     if (ra != CHAN_ROLE_HELD) return -1;
 
@@ -1144,12 +1198,20 @@ long srvconn_server_send_blocking(struct SrvConn *cn, const u8 *buf, long n) {
         // Ring full -> park until the kernel client drains s2c (wakes
         // wrendez) or teardown latches eof. tsleep re-checks chan_cond_
         // writable under wrendez->lock, so a drain between chan_produce and
-        // here is not lost (specs/tsleep.tla register-then-observe).
-        // deadline 0 = indefinite (the kernel client is the guaranteed
-        // drainer; see the function header on deadlock-freedom).
+        // here is not lost (specs/tsleep.tla register-then-observe). A reader
+        // at work gets the grace; then the mark goes up, and while it stands
+        // the wait has no end of its own. A byte-mode conn's reader is its
+        // program, which nobody can stand in for.
         // ARCH 8.8.3: a call's own wait. note_interruptible is false in every
         // kernel pump, so they ride a note out.
-        int ts = tsleep_noteintr(&ch->wrendez, chan_cond_writable, ch, 0u);
+        bool ask = srvconn_is_kernel_attached(cn) &&
+                   !__atomic_load_n(&ch->starved, __ATOMIC_ACQUIRE);
+        int ts = tsleep_noteintr(&ch->wrendez, chan_cond_writable, ch,
+                                 ask ? timer_now_ns() + SRVCONN_STARVED_GRACE_NS : 0u);
+        if (ts == TSLEEP_TIMEDOUT && ask) {
+            chan_mark_starved(ch);
+            continue;
+        }
         if (ts == TSLEEP_NOTEINTR) {
             ret = (done > 0) ? done : -(long)T_E_INTR;
             break;

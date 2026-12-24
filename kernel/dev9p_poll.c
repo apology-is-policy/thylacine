@@ -64,6 +64,7 @@
 #include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
+#include <thylacine/srvconn.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
@@ -167,6 +168,8 @@ static void dpl_unlock(void) {
     poll_defer_exit();
 }
 
+static void dev9p_poll_kick(void);
+
 void dev9p_poll_init(void) {
     if (g_dev9p_poll_inited) return;
     spin_lock_init(&g_dev9p_poll_lock);
@@ -175,6 +178,7 @@ void dev9p_poll_init(void) {
     g_dev9p_poll_op_count = 0;
     g_dev9p_poll_snaps = NULL;
     g_dev9p_poll_snap_live = 0;
+    srvconn_set_starved_bell(dev9p_poll_kick);
     g_dev9p_poll_inited = true;
 }
 
@@ -488,6 +492,7 @@ static void dev9p_poll_collect_one(struct p9_client *client, struct p9_attached 
                                    struct p9_client **head) {
     if (client->poll_listed) return;
     client->poll_listed = true;
+    client->poll_for_server = false;
     client->poll_pin    = owner;
     if (owner) p9_attached_ref(owner);
     poll_waiter_init(&client->poll_hook.pw, &g_dev9p_poll_rendez);
@@ -496,9 +501,22 @@ static void dev9p_poll_collect_one(struct p9_client *client, struct p9_attached 
     *head = client;
 }
 
+// The same for a session whose server waits for a reader; `a` comes with a
+// reference. Under the registry's lock, where no last reference may go: this
+// one never is, the entry holds its own by now.
+static void dev9p_poll_collect_starved(struct p9_client *client, struct p9_attached *a,
+                                       void *head) {
+    bool first = !client->poll_listed;
+    dev9p_poll_collect_one(client, a, (struct p9_client **)head);
+    client->poll_for_server = first;
+    if (client->poll_pin) p9_attached_unref(a);
+    else                  client->poll_pin = a;
+}
+
 // Collect EVERY distinct client with a read out -- a non-terminal arm or a live
 // snapshot -- whose replies the kthread must read (F1; no cap, so no client
-// starves). *arm_out says whether a non-terminal arm is linked, which bounds the
+// starves), and every one whose server waits for a reader because nobody else
+// is there (docs/SRV-DRAIN-DESIGN.md). *arm_out says whether a non-terminal arm is linked, which bounds the
 // park for the stranded-arm GC. Takes g_dev9p_poll_lock.
 static struct p9_client *dev9p_poll_collect_clients(bool *arm_out) {
     struct p9_client *head = NULL;
@@ -514,6 +532,8 @@ static struct p9_client *dev9p_poll_collect_clients(bool *arm_out) {
         dev9p_poll_collect_one(sn->client, sn->attached_owner, &head);
     }
     dpl_unlock();
+    if (srvconn_any_starved())
+        p9_attached_each_starved(dev9p_poll_collect_starved, &head);
     *arm_out = arm;
     return head;
 }
@@ -548,14 +568,21 @@ static int dev9p_poll_park_cond(void *arg) {
     return 0;
 }
 
+// Stand still while a test keeps `mode` set, and say so.
+static void dev9p_poll_test_hold(int mode) {
+    __atomic_store_n(&g_dev9p_poll_test_held, true, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g_dev9p_poll_test_gc, __ATOMIC_ACQUIRE) == mode) sched();
+    __atomic_store_n(&g_dev9p_poll_test_held, false, __ATOMIC_RELEASE);
+}
+
 // One service+pump cycle. Reap terminal arms (walk the list + free), collect
 // stranded ones (flush + free), read for every client with a read out, or park.
 static void dev9p_poll_service_once(void) {
     struct dev9p_poll_op *reap = NULL;       // terminal -> walk poll_list + free
     struct dev9p_poll_op *abandon = NULL;    // stranded -> Tflush + free
     int gc_mode = __atomic_load_n(&g_dev9p_poll_test_gc, __ATOMIC_ACQUIRE);
-    // A kick from here on (an arm or snapshot sent, an arm answered) ends the
-    // park below.
+    // A kick from here on (an arm or snapshot sent, an arm answered, a server
+    // starved) ends the park below.
     u32 gen0 = __atomic_load_n(&g_dev9p_poll_gen, __ATOMIC_ACQUIRE);
 
     // Phase 1 (under g_lock): collect terminal + stranded arms. The empty-check is
@@ -599,12 +626,7 @@ static void dev9p_poll_service_once(void) {
 
     // Test hook: stop between the collect and the frees while a test closes a
     // file whose arm this pass collected.
-    if (abandon && gc_mode == DEV9P_POLL_GC_HOLD) {
-        __atomic_store_n(&g_dev9p_poll_test_held, true, __ATOMIC_RELEASE);
-        while (__atomic_load_n(&g_dev9p_poll_test_gc, __ATOMIC_ACQUIRE) == DEV9P_POLL_GC_HOLD)
-            sched();
-        __atomic_store_n(&g_dev9p_poll_test_held, false, __ATOMIC_RELEASE);
-    }
+    if (abandon && gc_mode == DEV9P_POLL_GC_HOLD) dev9p_poll_test_hold(gc_mode);
 
     // Phase 2 (outside g_lock): wake the pollers of each answered arm, then free
     // it. The arm's ps ref keeps ps alive across the walk; the free drops it last.
@@ -623,7 +645,7 @@ static void dev9p_poll_service_once(void) {
         abandon = next;
     }
 
-    // Phase 3: read for EVERY distinct client with a read out, over a ready
+    // Phase 3: read for EVERY distinct client that needs it, over a ready
     // stream only; with nothing to read, hook every one and park. Each session
     // ref keeps its client alive across its pump and its hook.
     bool arm_out;
@@ -638,9 +660,20 @@ static void dev9p_poll_service_once(void) {
         if (p9_client_reader_pump_ready(c) == P9_PUMP_PROGRESS) moved = true;
     }
     if (!moved) {
+        // Test hook: stop over a ring this pass emptied, while a test closes the
+        // last user of its session.
+        if (gc_mode == DEV9P_POLL_HOOK_HOLD && head && head->poll_for_server &&
+            !p9_client_server_starved(head))
+            dev9p_poll_test_hold(gc_mode);
         bool hooked = true;
-        for (struct p9_client *c = head; c && hooked; c = c->poll_next)
+        for (struct p9_client *c = head; c && hooked; c = c->poll_next) {
             if (p9_client_reader_hook(c, &c->poll_hook) == 0) hooked = false;
+            // Listed for its server alone, and the mark fell: its ring is empty,
+            // and no byte need ever come to end a park over it, which would keep
+            // the session. Asked once the hook is in place: a caller that empties
+            // the ring later still holds the role, whose release wakes us.
+            else if (c->poll_for_server && !p9_client_server_starved(c)) hooked = false;
+        }
         if (hooked) {
             // kproc never group-terminates, so SLEEP_INTR (a defensive
             // death-interrupt) just re-loops: there is no caller state to unwind.
@@ -741,6 +774,7 @@ bool dev9p_poll_parked_for_test(void) {
 
 // The collector's test mode: SKIP leaves stranded arms for a close to cancel;
 // HOLD stops a pass that collected one between the collect and the frees, and
+// HOOK_HOLD one that emptied a starved session's ring before its hooks;
 // dev9p_poll_gc_held_for_test says when it is stopped there.
 void dev9p_poll_test_gc(enum dev9p_poll_test_gc_mode mode) {
     __atomic_store_n(&g_dev9p_poll_test_gc, (int)mode, __ATOMIC_RELEASE);
