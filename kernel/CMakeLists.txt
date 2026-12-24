@@ -62,6 +62,7 @@ set(KERNEL_SRCS
     handle.c
     account.c
     retain.c
+    voucher.c
     fid_payer.c
     burrow.c
     pagemap.c
@@ -296,6 +297,7 @@ set(KERNEL_TEST_SRCS
     test/test_mm0_holders.c
     test/test_account.c
     test/test_retain.c
+    test/test_voucher.c
     test/test_fid_payer.c
     test/test_torpor.c
     test/test_loom.c

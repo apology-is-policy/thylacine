@@ -96,6 +96,22 @@ struct t_account_limits_rec {
     unsigned long long limit[T_ACCOUNT_CLASSES];
 };
 
+// VOUCHER_CREATE and VOUCHER_CLOSE. `conn` is the caller's end of a /srv connection, or any
+// file of a 9P session over one. CREATE sets `bytes` of T_CLASS_ALLOC, what one object of that
+// size takes, aside and answers with `id`; CLOSE names `id`, with cls and bytes zero.
+struct t_account_voucher_rec {
+    struct t_account_rec_hdr h;
+    int conn;
+    unsigned int cls;
+    unsigned long long bytes;
+    unsigned long long id;
+};
+
+enum {
+    T_FUND_WEAVE = 1,
+    T_FUND_GPU_BO = 2,
+};
+
 struct t_account_outcome {
     unsigned long long request_id;
     unsigned int cls;
@@ -103,6 +119,19 @@ struct t_account_outcome {
     unsigned long long requested;
     unsigned long long available;
     unsigned long long limiting_account;
+};
+
+// ALLOCATE_FUNDED: an object paid for by voucher `id` of the connection whose server's end
+// `conn` is. The call returns its handle; `out` is written when it is refused.
+struct t_account_fund_rec {
+    struct t_account_rec_hdr h;
+    int conn;
+    unsigned int kind;
+    unsigned int rights;
+    unsigned int pad;
+    unsigned long long id;
+    unsigned long long size;
+    struct t_account_outcome out;
 };
 
 _Static_assert(sizeof(struct t_account_rec_hdr) == 24, "t_account_rec_hdr ABI: 24 bytes");
@@ -115,5 +144,9 @@ _Static_assert(__builtin_offsetof(struct t_account_query2, fids) == 168,
 _Static_assert(sizeof(struct t_account_child_rec) == 32, "t_account_child_rec ABI: 32 bytes");
 _Static_assert(sizeof(struct t_account_limits_rec) == 56, "t_account_limits_rec ABI: 56 bytes");
 _Static_assert(sizeof(struct t_account_outcome) == 40, "t_account_outcome ABI: 40 bytes");
+_Static_assert(sizeof(struct t_account_voucher_rec) == 48, "t_account_voucher_rec ABI: 48 bytes");
+_Static_assert(sizeof(struct t_account_fund_rec) == 96, "t_account_fund_rec ABI: 96 bytes");
+_Static_assert(__builtin_offsetof(struct t_account_fund_rec, out) == 56,
+               "t_account_fund_rec ABI: out@56");
 
 #endif

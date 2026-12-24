@@ -1097,6 +1097,10 @@ struct Proc {
     // The record this Proc's fid slots are charged to (ARCH 21.12 part 5), made
     // at its first walk (proc_fid_payer). Holds a reference, released at proc_free.
     struct FidPayer *fid_payer;
+
+    // Set by p's first voucher and until p's exit or exec, which without one walk no
+    // connection. Holds a reference (voucher.h).
+    struct voucher_maker *voucher_maker;
 };
 
 #define BIRTH_HOLD_NONE    0u
@@ -1496,8 +1500,8 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
 // message prose carries only each field's landing RATIONALE. Absolute offsets
 // were deliberately stripped from that prose -- duplicating the number in a
 // comment is what made it go stale here in the first place.
-_Static_assert(sizeof(struct Proc) == 528,
- "struct Proc size: the fid share appended fid_payer (a pointer) after account: "
+_Static_assert(sizeof(struct Proc) == 536,
+ "struct Proc size: MM-2c appended voucher_maker (a pointer): 528 -> 536. Before that: the fid share appended fid_payer (a pointer) after account: "
  "520 -> 528. Before that: MM-1 appended account (a pointer) after M8's creation mask "
  "(umask u32, padded to the next 8-byte boundary): 504 -> 520. Before that: "
  "the poll hook chunk appended child_owed (a 32-byte "
@@ -1765,6 +1769,10 @@ void proc_free(struct Proc *p);
 //   principal_id is immutable on a running Proc, so a plain read is sound. A
 //   NULL p is treated as non-exempt (fail-closed).
 bool proc_resource_exempt(const struct Proc *p);
+
+// The vouchers p made on connections that outlive it, or its image: what is left in them goes
+// back to the account. At the last thread's exit and at exec.
+void proc_vouchers_end(struct Proc *p);
 
 // proc_page_charge / proc_page_uncharge -- the SYS_BURROW_ATTACH anon-page
 //   counter. The CALLER MUST HOLD p->as->lock (the lock that serializes the

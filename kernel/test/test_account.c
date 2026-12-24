@@ -876,9 +876,12 @@ void test_account_syscall_refuses_by_name(void) {
     TEST_EXPECT_EQ(account_call(self, ALLOCATE_FUNDED + 1u, va, size), (s64)-T_E_INVAL,
                    "nor is one past the last");
     for (op = VOUCHER_CREATE; op <= ALLOCATE_FUNDED; op++) {
-        TEST_EXPECT_EQ(account_call(self, op, va, size), (s64)-T_E_OPNOTSUPP,
-                       "an operation with no code behind it says so");
+        u64 own = op == ALLOCATE_FUNDED ? sizeof(struct account_fund_rec) : sizeof(struct account_voucher_rec);
+        TEST_EXPECT_EQ(account_call(self, op, va, own), (s64)-T_E_FAULT, "a voucher's record is read");
+        TEST_EXPECT_EQ(account_call(self, op, va, size), (s64)-T_E_INVAL, "when it has its own size");
     }
+    TEST_EXPECT_EQ(account_call(3, ALLOCATE_FUNDED, va, sizeof(struct account_fund_rec)), (s64)-T_E_INVAL,
+                   "a server allocates for itself only: who pays is the voucher's");
     TEST_EXPECT_EQ(account_call(self, ACCOUNT_CHILD, va, sizeof(struct account_child_rec)),
                    (s64)-T_E_FAULT, "control: a child's record stops at the range check too");
     TEST_EXPECT_EQ(account_call(self, ACCOUNT_CHILD, va, size), (s64)-T_E_INVAL,

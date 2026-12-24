@@ -78,6 +78,8 @@ The unit is not part of the object. The last reference frees the object before i
 settled, so the unit has a count of its own: the object's, one for each membership, one for each
 named claim. It is made at the first claim, so memory nobody shares costs nothing.
 
+Vouchers, step (c) of the same section, are [[sub-kernel-voucher]].
+
 **Who takes one.** A handle to a DMA buffer, one for each slot; an open file with memory, one for
 each handle table, however many of its slots and offers name the file ([[sub-kernel-handle]]); a
 shared-in, waterhole or own DMA mapping, a hold in its descriptor ([[sub-kernel-vma]]); a Weft share until its claimant has its own, and the claimant's binding

@@ -26,7 +26,8 @@ MM-1a and MM-1b booted; MM-1c written, not booted. `docs/SHARED-MEMORY-ACCOUNTIN
 section 14 is the as-built statement; sections 3 and 4 are the design it serves.
 
 - Every buddy block the capacity pool counts, and every DMA block, carries a sponsor on
-  its head page from allocation to free. The sponsor is never NULL.
+  its head page from allocation to free. The sponsor is never NULL. A buffer that a voucher pays for has
+  none until its handle stands, inside the one call that makes it.
 - A charge is the whole block, including the buddy's rounding.
 - `account_pool_share()` equals `capacity_pool_charged()` except while a block is landing
   or leaving. `account.ledger_reconciles_with_the_pool` checks that at three instants, and
@@ -91,15 +92,26 @@ static, with incarnations 1 and 2, and start with a reference nothing drops.
 the flags say which: PG_SLAB or PG_SPONSORED. A slab comes from `alloc_pages` and is
 never sponsored. `struct Proc` gained `account`, and `struct Thread` `pool_sponsor`.
 
+**Reserved (MM-2c).** `reserved[]` is what vouchers have set aside ([[sub-kernel-voucher]]), on the
+account and each ancestor, and it is no room for anybody: `account_reserve` counts it with `used`
+against every limit that somebody set on the chain, and the query's `headroom` leaves it out. An unset
+limit is not asked, and the pool's size does not stand in for it, because `used` has device blocks that
+never came out of the pool. The pool is charged beside it (`capacity_charge`, so it reclaims and refuses
+as for any other page) and holds the charge until the pages are given back or their block is freed:
+`account_sponsor_reserved` takes a block's pages from reserved to used in one hold of the tree lock and
+marks the block `PG_USER`. `account_pool_share` counts what is reserved, so the ledger still equals the pool. An account that dies with
+pages reserved is counted in `account_unpaired`.
+
 ## Concurrency
 
 No lock on a charge. It lands under whatever the allocator's caller holds, `as->lock` in a
 fault, and section 6 forbids taking an account lock there. Every field but `refs`, `used`,
-`fids` and `limit` is immutable once the account can be reached, so the walk up needs nothing, and
-depth bounds it. The counters are relaxed atomics: nothing decides on them yet. MM-2's
-first reservation brings section 6's transaction lock, taken before those locks.
+`reserved`, `fids` and `limit` is immutable once the account can be reached, so the walk up needs nothing, and
+depth bounds it. The counters are relaxed atomics. A reservation decides on them under the tree
+lock, which a charge does not take, so a charge can pass the limit it kept to:
+a charge asks no account.
 
-`g_account_tree_lock` guards `limit`, and the records of [[sub-kernel-retention]], which takes it
+`g_account_tree_lock` guards `limit` and `reserved`, and the records of [[sub-kernel-retention]], which takes it
 through `account_tree_lock`: `account_set_limits` and `account_query_fill`
 take it, a leaf with IRQs masked, and `format_account` reaches it under `g_proc_table_lock`.
 Holding it across every class and every ancestor is what orders a limit with an ancestor

@@ -268,6 +268,15 @@ void kobj_dma_unref(struct KObj_DMA *k);
 // What a holder keeps alive: every page the buddy gave, rounding included.
 struct retainee kobj_dma_retainee(struct KObj_DMA *k);
 
+// The pages an object of `size` bytes takes, that rounding included, before there is one.
+u64 kobj_dma_plan_pages(u64 size);
+// A weave or a GPU buffer whose pages nobody has been charged for: the caller has drawn
+// kobj_dma_plan_pages(size) from a voucher, and either spends them on it, after which nothing
+// is owed, or drops it.
+struct funding;
+struct KObj_DMA *kobj_dma_create_funded(size_t size, bool gpu_bo, int *err);
+void kobj_dma_spend(struct KObj_DMA *k, struct funding *f);
+
 #ifdef KERNEL_TESTS
 // Convenience: drop the caller's reference + ensure the PA range is
 // released. Equivalent to kobj_dma_unref when the caller holds the

@@ -28,11 +28,15 @@ classes2 = b''.join(struct.pack('<QQQ', 0x40 + i, 0x50 + i, 0x60 + i) for i in r
 fids = struct.pack('<QQQ', 0x70, 0x71, 0x72)
 query2 = hdr2 + struct.pack('<QIIQQQQ', 0xd1d2d3d4d5d6d7d8, 1, 2, 0xe1e2e3e4e5e6e7e8,
                             0xf1f2f3f4f5f6f7f8, 0x0a0b0c0d0e0f0a0b, 0x1a1b1c1d1e1f1a1b) + classes2 + fids
+voucher = struct.pack('<IIIIQ', 1, 48, 0x2a, 0x2b, 0x3132333435363738) + struct.pack('<iIQQ', -5, 0x2c, 0x4142434445464748, 0x5152535455565758)
+fund = struct.pack('<IIIIQ', 1, 96, 0x3a, 0x3b, 0x6162636465666768) + struct.pack('<iIIIQQ', -6, 0x3c, 0x3d, 0x3e, 0x7172737475767778,
+                   0x8182838485868788) + struct.pack('<QIIQQQ', 0x91, 0x92, 0x93, 0x94, 0x95, 0x96)
+assert len(voucher) == 48 and len(fund) == 96
 assert len(query) == 168 and len(outcome) == 40 and len(child) == 32 and len(limits) == 56
 assert len(query2) == 192
-# Twenty-six ints after the number keep the records eight-aligned with every byte defined.
-constants = struct.pack('<Q26i', 140, 1, -1, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 2)
-EXPECTED = constants + query + outcome + child + limits + none + query2
+# Twenty-eight ints after the number keep the records eight-aligned with every byte defined.
+constants = struct.pack('<Q28i', 140, 1, -1, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 1, 2)
+EXPECTED = constants + query + outcome + child + limits + none + query2 + voucher + fund
 
 
 def values(p):
@@ -44,7 +48,7 @@ def values(p):
   {p}REASON_ACCOUNT_LIMIT, {p}REASON_RETENTION_LIMIT, {p}REASON_PHYSICAL_PRESSURE,
   {p}REASON_CONTIGUOUS_UNAVAILABLE, {p}REASON_DEVICE_BUDGET, {p}REASON_METADATA_LIMIT,
   {p}REASON_UNSUPPORTED_LAYOUT, {p}REASON_PERMISSION_DENIED, {p}REASON_STALE_GRANT,
-  (int){p}ACCOUNT_QUERY_VERSION2 }},
+  (int){p}ACCOUNT_QUERY_VERSION2, {p}FUND_WEAVE, {p}FUND_GPU_BO }},
  {{ .h = {{ .version = 1, .size = 168, .flags = 0x0a, .pad = 0x0b, .incarnation = 0x0102030405060708ull }},
    .generation = 0x1112131415161718ull, .level = 2, .limiting = 3, .headroom = 0x2122232425262728ull,
    .reclaim_target = 0x3132333435363738ull, .retained_after_exit = 0x4142434445464748ull,
@@ -64,7 +68,12 @@ def values(p):
           .awaiting_device = 0x1a1b1c1d1e1f1a1bull,
           .c = {{ {{.used = 0x40, .reserved = 0x50, .limit = 0x60}}, {{.used = 0x41, .reserved = 0x51, .limit = 0x61}},
                  {{.used = 0x42, .reserved = 0x52, .limit = 0x62}}, {{.used = 0x43, .reserved = 0x53, .limit = 0x63}} }} }},
-   .fids = {{ .used = 0x70, .reserved = 0x71, .limit = 0x72 }} }} }}'''
+   .fids = {{ .used = 0x70, .reserved = 0x71, .limit = 0x72 }} }},
+ {{ .h = {{ .version = 1, .size = 48, .flags = 0x2a, .pad = 0x2b, .incarnation = 0x3132333435363738ull }},
+   .conn = -5, .cls = 0x2c, .bytes = 0x4142434445464748ull, .id = 0x5152535455565758ull }},
+ {{ .h = {{ .version = 1, .size = 96, .flags = 0x3a, .pad = 0x3b, .incarnation = 0x6162636465666768ull }},
+   .conn = -6, .kind = 0x3c, .rights = 0x3d, .pad = 0x3e, .id = 0x7172737475767778ull, .size = 0x8182838485868788ull,
+   .out = {{ .request_id = 0x91, .cls = 0x92, .reason = 0x93, .requested = 0x94, .available = 0x95, .limiting_account = 0x96 }} }} }}'''
 
 
 with tempfile.TemporaryDirectory(prefix='account-abi-') as tmp:
@@ -74,10 +83,11 @@ with tempfile.TemporaryDirectory(prefix='account-abi-') as tmp:
         ('libt', 'usr/lib/libt/include', '#include <thyla/syscall.h>\n#include <thyla/account.h>', 't_', 'T_'),
     ]:
         (tmp / 'fixture.c').write_text(f'''{headers}
-struct fixture {{ unsigned long long sysno; int constants[26];
+struct fixture {{ unsigned long long sysno; int constants[28];
   struct {sprefix}account_query query; struct {sprefix}account_outcome outcome;
   struct {sprefix}account_child_rec child; struct {sprefix}account_limits_rec limits;
-  unsigned long long none; struct {sprefix}account_query2 query2; }};
+  unsigned long long none; struct {sprefix}account_query2 query2;
+  struct {sprefix}account_voucher_rec voucher; struct {sprefix}account_fund_rec fund; }};
 __attribute__((used, section(".account_abi"))) const struct fixture fixture = {values(p)};
 ''')
         subprocess.run(cc + ['-std=c11', '-ffreestanding', '-Werror', '-I', str(root / include), '-I',
@@ -98,14 +108,14 @@ fn main() {{
  use std::io::Write;
  let mut o = std::io::stdout();
  o.write_all(&T_SYS_ACCOUNT.to_le_bytes()).unwrap();
- let constants: [i32; 26] = [ACCOUNT_VERSION as i32, ACCOUNT_SELF,
+ let constants: [i32; 28] = [ACCOUNT_VERSION as i32, ACCOUNT_SELF,
   ACCOUNT_QUERY as i32, ACCOUNT_CHILD as i32, ACCOUNT_SET_LIMITS as i32, VOUCHER_CREATE as i32, VOUCHER_CLOSE as i32, ALLOCATE_FUNDED as i32,
   CLASS_ALLOC as i32, CLASS_RETAIN as i32, CLASS_META as i32, CLASS_DEVICE as i32, ACCOUNT_CLASSES as i32,
   ACCOUNT_NORMAL as i32, ACCOUNT_WARNING as i32, ACCOUNT_CRITICAL as i32,
   REASON_ACCOUNT_LIMIT as i32, REASON_RETENTION_LIMIT as i32, REASON_PHYSICAL_PRESSURE as i32,
   REASON_CONTIGUOUS_UNAVAILABLE as i32, REASON_DEVICE_BUDGET as i32, REASON_METADATA_LIMIT as i32,
   REASON_UNSUPPORTED_LAYOUT as i32, REASON_PERMISSION_DENIED as i32, REASON_STALE_GRANT as i32,
-  ACCOUNT_QUERY_VERSION2 as i32];
+  ACCOUNT_QUERY_VERSION2 as i32, FUND_WEAVE as i32, FUND_GPU_BO as i32];
  for c in constants {{ o.write_all(&c.to_le_bytes()).unwrap(); }}
  let c = |i: u64| AccountClass {{ used: 0x10 + i, reserved: 0x20 + i, limit: 0x30 + i }};
  let q = AccountQuery {{
@@ -133,6 +143,13 @@ fn main() {{
    c: [c2(0), c2(1), c2(2), c2(3)] }},
   fids: AccountClass {{ used: 0x70, reserved: 0x71, limit: 0x72 }} }};
  o.write_all(unsafe {{ core::slice::from_raw_parts((&q2 as *const AccountQuery2).cast::<u8>(), 192) }}).unwrap();
+ let v = AccountVoucherRec {{ h: AccountRecHdr {{ version: 1, size: 48, flags: 0x2a, pad: 0x2b, incarnation: 0x3132333435363738 }},
+  conn: -5, cls: 0x2c, bytes: 0x4142434445464748, id: 0x5152535455565758 }};
+ let f = AccountFundRec {{ h: AccountRecHdr {{ version: 1, size: 96, flags: 0x3a, pad: 0x3b, incarnation: 0x6162636465666768 }},
+  conn: -6, kind: 0x3c, rights: 0x3d, pad: 0x3e, id: 0x7172737475767778, size: 0x8182838485868788,
+  out: AccountOutcome {{ request_id: 0x91, cls: 0x92, reason: 0x93, requested: 0x94, available: 0x95, limiting_account: 0x96 }} }};
+ o.write_all(unsafe {{ core::slice::from_raw_parts((&v as *const AccountVoucherRec).cast::<u8>(), 48) }}).unwrap();
+ o.write_all(unsafe {{ core::slice::from_raw_parts((&f as *const AccountFundRec).cast::<u8>(), 96) }}).unwrap();
 }}
 ''')
     subprocess.run(['rustc', '--edition=2021', '-A', 'dead_code', str(tmp / 'fixture.rs'), '-o', str(tmp / 'fixture')],

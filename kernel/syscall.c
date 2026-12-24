@@ -62,6 +62,7 @@
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>         // the Linux translation table (V-1b branch)
 #include <thylacine/vma.h>
+#include <thylacine/voucher.h>
 #include <thylacine/seat.h>
 #include <thylacine/weft.h>             // share_id registry + binding (SYS_WEFT_*; Weft-6a-2)
 
@@ -12439,6 +12440,7 @@ static s64 sys_execve_core(struct exception_context *ctx,
     // BEFORE the trapframe rewrite below, so no instruction of the new image can
     // observe an fd that was supposed to be gone.
     (void)handle_close_on_exec(p);
+    proc_vouchers_end(p);       // their numbers went with the old image
 
     // 5. Rewrite the trapframe so this syscall's own eret enters the new image.
     //    KERNEL_EXIT (vectors.S) restores elr_el1 / sp_el0 / spsr_el1 from these
@@ -13019,6 +13021,187 @@ static s64 sys_srv_peer_handler(u64 conn_h_raw, u64 out_va) {
     return 0;
 }
 
+// The connection behind the caller's descriptor, with a reference, when the descriptor is that
+// end of it. The client's is a byte connection it opened or any file of a 9P session over the
+// connection; the server's is an accepted one, in the hands of the Proc that posted the
+// service (SYS_SRV_PEER's gate). NULL and *err otherwise.
+static struct SrvConn *conn_end_get(struct Proc *p, hidx_t h, bool server, s64 *err) {
+    struct Handle hh;
+    *err = -(s64)T_E_BADF;
+    if (handle_get(p, h, &hh) != 0) return NULL;
+    struct SrvConn *cn = NULL;
+    if (hh.kind == KOBJ_SPOOR) {
+        struct Spoor *sp = (struct Spoor *)hh.obj;
+        struct p9_client *client = NULL;
+        cn = devsrv_conn_of(sp);
+        if (cn) {
+            if (server == ((sp->flag & CSRVCLIENT) != 0)) cn = NULL;
+        } else if (!server && dev9p_client_fid(sp, &client, NULL) == 0) {
+            cn = p9_srvconn_transport_conn(client);
+        }
+    }
+    u64 self = proc_stripes(p);
+    if (cn && server && (self == 0u || srvconn_server_stripes(cn) != self)) {
+        *err = -(s64)T_E_ACCES;
+        cn = NULL;
+    }
+    if (cn) srvconn_ref(cn);
+    handle_put(&hh);
+    return cn;
+}
+
+// The caller's count of what it has set aside, made by its first voucher. A sibling's first
+// may come at the same moment; both then count on the one that p names. It stays while any
+// thread of p runs: p's last thread lets it go, at its exit or in an exec.
+static struct voucher_maker *voucher_maker_of(struct Proc *p) {
+    struct voucher_maker *m = __atomic_load_n(&p->voucher_maker, __ATOMIC_ACQUIRE);
+    if (m) return m;
+    struct voucher_maker *fresh = voucher_maker_new();
+    if (!fresh) return NULL;
+    if (__atomic_compare_exchange_n(&p->voucher_maker, &m, fresh, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE))
+        return fresh;
+    voucher_maker_unref(fresh);
+    return m;
+}
+
+// `id_va` is where the number goes in the caller's record, 0 for none. One that cannot be told
+// ends its voucher, on the connection it was made on: the descriptor may name another by then.
+static s64 voucher_create(struct Proc *p, struct MemoryAccount *a, hidx_t conn, u32 cls, u64 bytes,
+                          u64 *id, u64 id_va) {
+    // The one class a server can allocate from.
+    if (cls != CLASS_ALLOC || bytes == 0u)             return -(s64)T_E_INVAL;
+    s64 rc;
+    struct SrvConn *cn = conn_end_get(p, conn, /*server=*/false, &rc);
+    if (!cn) return rc;
+    struct voucher_maker *m = voucher_maker_of(p);
+    // What a program sets aside is kept from the others as what it holds is, so a program
+    // that was confined is confined here too.
+    u64 most = proc_resource_exempt(p) ? VOUCHER_EXEMPT
+                                       : __atomic_load_n(&p->page_budget, __ATOMIC_RELAXED);
+    rc = m ? voucher_make(&cn->vouchers, a, m, most, cls, kobj_dma_plan_pages(bytes), id)
+           : -(s64)T_E_NOMEM;
+    if (rc == 0 && id_va && uaccess_copy_out(id_va, id, sizeof(*id)) != 0) {
+        (void)voucher_close(&cn->vouchers, *id, a);
+        rc = -(s64)T_E_FAULT;
+    }
+    srvconn_unref(cn);
+    return rc;
+}
+
+#ifdef KERNEL_TESTS
+s64 sys_voucher_create_for_proc(struct Proc *p, struct MemoryAccount *a, hidx_t conn, u32 cls,
+                                u64 bytes, u64 *id) {
+    return voucher_create(p, a, conn, cls, bytes, id, 0);
+}
+#endif
+
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_voucher_close_for_proc(struct Proc *p, struct MemoryAccount *a, hidx_t conn, u64 id) {
+    s64 rc;
+    struct SrvConn *cn = conn_end_get(p, conn, /*server=*/false, &rc);
+    if (!cn) return rc;
+    rc = voucher_close(&cn->vouchers, id, a);
+    srvconn_unref(cn);
+    return rc;
+}
+
+static s64 sys_voucher_op(struct Proc *p, struct MemoryAccount *a, u64 op, u64 rec_va) {
+    struct account_voucher_rec r;
+    const u64 body = __builtin_offsetof(struct account_voucher_rec, conn);
+    if (uaccess_copy_in(&r.conn, rec_va + body, sizeof(r) - body) != 0) return -(s64)T_E_FAULT;
+    if (op == VOUCHER_CLOSE) {
+        if (r.cls != 0u || r.bytes != 0u)              return -(s64)T_E_INVAL;
+        return sys_voucher_close_for_proc(p, a, r.conn, r.id);
+    }
+    return voucher_create(p, a, r.conn, r.cls, r.bytes, &r.id,
+                          rec_va + __builtin_offsetof(struct account_voucher_rec, id));
+}
+
+static s64 fund_refuse(struct account_fund_rec *r, u32 reason, s64 rc) {
+    r->out.reason = reason;
+    return rc;
+}
+
+#ifdef KERNEL_TESTS
+// The Proc whose next funded handle a sibling closes as soon as it stands, which no test can time.
+static struct Proc *g_fund_close;
+struct Proc *fund_closed_at_once_for_test(struct Proc *p) {
+    return __atomic_exchange_n(&g_fund_close, p, __ATOMIC_RELAXED);
+}
+#endif
+
+// The gates of SYS_DMA_CREATE_WEAVE and SYS_DMA_CREATE_GPU_BO, then the voucher's: who asked
+// for the memory pays for it, and who may make such an object is decided as before.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_allocate_funded_for_proc(struct Proc *p, struct account_fund_rec *r) {
+    r->out = (struct account_outcome){ .request_id = r->id, .cls = CLASS_ALLOC, .requested = r->size };
+    if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
+        return fund_refuse(r, REASON_PERMISSION_DENIED, -(s64)T_E_ACCES);
+    if (r->pad != 0u || r->rights == 0u || (r->rights & ~(u32)RIGHT_ALL) != 0u)
+        return -(s64)T_E_INVAL;
+    if (r->kind != FUND_WEAVE && r->kind != FUND_GPU_BO)
+        return fund_refuse(r, REASON_UNSUPPORTED_LAYOUT, -(s64)T_E_INVAL);
+    bool gpu_bo = r->kind == FUND_GPU_BO;
+    if (r->size == 0u || r->size > (gpu_bo ? KOBJ_DMA_GPU_BO_MAX_SIZE : KOBJ_DMA_WEAVE_MAX_SIZE))
+        return fund_refuse(r, REASON_UNSUPPORTED_LAYOUT, -(s64)T_E_INVAL);
+    if (!allowance_permits(p, HW_RES_DMA, r->size, 0))
+        return fund_refuse(r, REASON_PERMISSION_DENIED, -(s64)T_E_ACCES);
+
+    s64 rc;
+    struct SrvConn *cn = conn_end_get(p, r->conn, /*server=*/true, &rc);
+    if (!cn) return rc == -(s64)T_E_ACCES ? fund_refuse(r, REASON_PERMISSION_DENIED, rc) : rc;
+
+    u64 pages = kobj_dma_plan_pages(r->size), left;
+    r->out.requested = pages << PAGE_SHIFT;
+    struct funding f;
+    rc = voucher_draw(&cn->vouchers, r->id, CLASS_ALLOC, pages, &f, &left);
+    if (rc != 0) {
+        r->out.available = left << PAGE_SHIFT;
+        srvconn_unref(cn);
+        return fund_refuse(r, rc == -(s64)T_E_STALE ? REASON_STALE_GRANT : REASON_ACCOUNT_LIMIT, rc);
+    }
+    int err = 0;
+    struct KObj_DMA *k = kobj_dma_create_funded((size_t)r->size, gpu_bo, &err);
+    if (!k) {
+        rc = fund_refuse(r, REASON_PHYSICAL_PRESSURE, err);
+    } else {
+        // The pages stay set aside until the handle stands, so that a refusal there gives the
+        // voucher back all of them. A reference of the call's, because a sibling may close the
+        // handle before they are spent.
+        kobj_dma_ref(k);
+        rc = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)r->rights, k);
+        if (rc >= 0) {
+#ifdef KERNEL_TESTS
+            struct Proc *armed = p;
+            if (__atomic_compare_exchange_n(&g_fund_close, &armed, NULL, false, __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED))
+                (void)handle_close(p, (hidx_t)rc);
+#endif
+            kobj_dma_spend(k, &f);
+        } else {
+            (void)fund_refuse(r, rc == -(s64)T_E_ACCES ? REASON_PERMISSION_DENIED
+                                                       : REASON_METADATA_LIMIT, rc);
+            kobj_dma_unref(k);
+        }
+        kobj_dma_unref(k);
+    }
+    funding_end(&f, &cn->vouchers);
+    srvconn_unref(cn);
+    return rc;
+}
+
+static s64 sys_allocate_funded(struct Proc *p, u64 rec_va) {
+    struct account_fund_rec r;
+    const u64 body = __builtin_offsetof(struct account_fund_rec, conn);
+    const u64 out = __builtin_offsetof(struct account_fund_rec, out);
+    if (uaccess_copy_in(&r.conn, rec_va + body, out - body) != 0) return -(s64)T_E_FAULT;
+    s64 rc = sys_allocate_funded_for_proc(p, &r);
+    // The refusal stands whether or not its reason can be written.
+    if (rc < 0) (void)uaccess_copy_out(rec_va + out, &r.out, sizeof(r.out));
+    return rc;
+}
+
 // One operation on the account `a`, which the caller keeps alive. The header is read once
 // and the record then replaced, so a peer thread rewriting it during the call can change
 // only what its own thread reads back. Section 4's expected incarnation: 0 means "whatever
@@ -13057,6 +13240,9 @@ static s64 sys_account_op(struct Proc *p, struct MemoryAccount *a, bool self, u6
         return account_set_limits(a, limit) == 0 ? 0 : -(s64)T_E_ACCES;
     }
 
+    if (op == VOUCHER_CREATE || op == VOUCHER_CLOSE)   return sys_voucher_op(p, a, op, rec_va);
+    if (op == ALLOCATE_FUNDED)                         return sys_allocate_funded(p, rec_va);
+
     // ACCOUNT_CHILD. Its incarnation is read before the handle exists: from then on a peer
     // thread can close it, and the account with it.
     struct MemoryAccount *c = account_child(a);
@@ -13089,7 +13275,6 @@ static s64 sys_account_handler(u64 handle_raw, u64 op, u64 rec_va, u64 rec_size)
     if (!t || !t->proc)                                return -(s64)T_E_INVAL;
     struct Proc *p = t->proc;
     if (op < ACCOUNT_QUERY || op > ALLOCATE_FUNDED)    return -(s64)T_E_INVAL;
-    if (op > ACCOUNT_SET_LIMITS)                       return -(s64)T_E_OPNOTSUPP;
     if (account_record_version(op, rec_size) == 0u)    return -(s64)T_E_INVAL;
 
     // A Proc's own account never changes while it runs, so its reference is held for this
@@ -13099,6 +13284,8 @@ static s64 sys_account_handler(u64 handle_raw, u64 op, u64 rec_va, u64 rec_size)
         if (op == ACCOUNT_SET_LIMITS)                  return -(s64)T_E_ACCES;
         return sys_account_op(p, p->account, true, op, rec_va, rec_size);
     }
+    // The voucher names who pays, so the server speaks only for itself.
+    if (op == ALLOCATE_FUNDED)                         return -(s64)T_E_INVAL;
     struct Handle hh;
     if (handle_get(p, sys_hidx_arg(handle_raw), &hh) != 0) return -(s64)T_E_BADF;
     if (hh.kind != KOBJ_ACCOUNT) {

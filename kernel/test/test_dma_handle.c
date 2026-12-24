@@ -33,6 +33,7 @@
 #include <thylacine/proc.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
+#include <thylacine/voucher.h>
 
 #include "../../arch/arm64/uart.h"
 #include "../../mm/slub.h"
@@ -454,6 +455,50 @@ void test_dma_retention_ends_last(void) {
         TEST_EXPECT_EQ(seen, none, late[last]);
     }
     TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
+}
+
+// What a voucher sets aside for an object is what the object takes, tail block and rounding
+// included, and whoever paid for it pays until it goes.
+void test_dma_plan_is_what_an_object_takes(void) {
+    static const u64 sizes[] = {
+        1, PAGE_SIZE, PAGE_SIZE + 1u, 3u * PAGE_SIZE, 5u * PAGE_SIZE - 1u, SKEIN_BLOCK - PAGE_SIZE,
+        SKEIN_BLOCK - 1u, SKEIN_BLOCK, SKEIN_BLOCK + 1u, 2u * SKEIN_BLOCK + 3u * PAGE_SIZE,
+    };
+    struct MemoryAccount *a = account_child(account_root());
+    struct voucher_maker *m = voucher_maker_new();
+    TEST_ASSERT(a && m, "an account and a program");
+    struct voucher_list l = { 0 };
+    const char *error = NULL;
+    const u32 pool = capacity_pool_charged();
+    for (u32 i = 0; !error && i < 2u * sizeof(sizes) / sizeof(sizes[0]); i++) {
+        u64 size = sizes[i / 2u], id = 0, left = 0, pages = kobj_dma_plan_pages(size);
+        struct funding f = { 0 };
+        if (voucher_make(&l, a, m, pages, CLASS_ALLOC, pages, &id) != 0 ||
+            voucher_draw(&l, id, CLASS_ALLOC, pages, &f, &left) != 0) error = "a voucher for one object, drawn";
+        struct KObj_DMA *k = error ? NULL : kobj_dma_create_funded((size_t)size, i % 2u, NULL);
+        if (!error && !k) error = "the object";
+        if (k) {
+            if (kobj_dma_retainee(k).pages != pages)                     error = "it takes what was planned";
+            for (u32 b = 0; b < k->nblk; b++)
+                if (k->blk[b].pages->flags & PG_SPONSORED)               error = "and has charged nobody";
+            if (k->weave == (i % 2u != 0u) || k->gpu_bo != (i % 2u != 0u)) error = "of the kind asked for";
+            if (!error) kobj_dma_spend(k, &f);
+            if (!error && (f.pages != 0u || account_used(a, CLASS_ALLOC) != pages)) error = "all of it spent";
+            for (u32 b = 0; !error && b < k->nblk; b++)
+                if (!(k->blk[b].pages->flags & PG_USER))                 error = "on blocks that are the pool's now";
+            if (!error && capacity_pool_charged() != pool + pages)       error = "which counts each page once";
+        }
+        funding_end(&f, &l);
+        (void)voucher_close(&l, id, a);
+        if (k) kobj_dma_unref(k);
+        if (!error && (account_used(a, CLASS_ALLOC) != 0u || account_reserved_for_test(a, CLASS_ALLOC) != 0u))
+            error = "and it goes back with the object";
+        if (!error && capacity_pool_charged() != pool) error = "to the pool as well";
+    }
+    voucher_list_close(&l);
+    voucher_maker_unref(m);
+    account_unref(a);
+    TEST_ASSERT(error == NULL, error);
 }
 
 // =============================================================================

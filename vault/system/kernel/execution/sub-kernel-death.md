@@ -10,7 +10,7 @@ validated-by: [spec-death-wake, gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Session registry retirement
 
@@ -276,7 +276,8 @@ ends a claim early -- so it never publishes the ZOMBIE without a group claim.
 paths, in the window below, by the last live thread only: the Proc's /srv
 services are tombstoned and their backlogs drained to EOF
 ([[sub-kernel-devsrv]]), its pending /cap grants dropped ([[sub-kernel-caps]]),
-then its handles close, then the weft shares the kernel never claimed are
+then its handles close, then the vouchers it made on connections that outlive it end
+([[sub-kernel-voucher]]; an exec ends them too), then the weft shares the kernel never claimed are
 released with their pins ([[sub-kernel-weft]]) -- after the close, whose first
 step quiesces the Proc's devices, because a pin can be a DMA Burrow's last
 reference. Before C5 `exits()` ran the three departures at its very top, before

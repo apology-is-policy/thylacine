@@ -2707,6 +2707,53 @@ pub fn t_account_set_limits(
     unsafe { t_account(handle as i64, account::ACCOUNT_SET_LIMITS as u64, rec, size as u64) }
 }
 
+fn voucher_op(op: u32, payer: i32, expected: u64, r: &mut account::AccountVoucherRec) -> i64 {
+    let size = core::mem::size_of::<account::AccountVoucherRec>();
+    r.h.version = account::ACCOUNT_VERSION;
+    r.h.size = size as u32;
+    r.h.incarnation = expected;
+    let rec = r as *mut account::AccountVoucherRec as *mut u8;
+    // SAFETY: rec is the whole of an exclusively borrowed record of that size.
+    unsafe { t_account(payer as i64, op as u64, rec, size as u64) }
+}
+
+/// Sets aside what one object of `bytes` takes, on the account `payer` names with `expected`
+/// its incarnation, or on the caller's own with `ACCOUNT_SELF` and 0, for the server of the
+/// connection behind `conn`: the caller's end of it, or any file of a 9P session over it.
+/// Returns 0 or a negated errno, and writes the voucher's number to `id`.
+pub fn t_voucher_create(payer: i32, expected: u64, conn: i32, bytes: u64, id: &mut u64) -> i64 {
+    let mut r = account::AccountVoucherRec { conn, cls: account::CLASS_ALLOC, bytes, ..Default::default() };
+    let rc = voucher_op(account::VOUCHER_CREATE, payer, expected, &mut r);
+    if rc == 0 {
+        *id = r.id;
+    }
+    rc
+}
+
+/// Gives back what is left in voucher `id`. Returns 0 or a negated errno.
+pub fn t_voucher_close(payer: i32, expected: u64, conn: i32, id: u64) -> i64 {
+    let mut r = account::AccountVoucherRec { conn, id, ..Default::default() };
+    voucher_op(account::VOUCHER_CLOSE, payer, expected, &mut r)
+}
+
+/// Allocates `size` bytes of `kind`, a weave or a GPU buffer, paid for by voucher `id` of the
+/// connection whose server's end `conn` is. Returns the handle or a negated errno, with the
+/// reason in `out`.
+pub fn t_allocate_funded(conn: i32, kind: u32, id: u64, size: u64, rights: u32,
+                         out: &mut account::AccountOutcome) -> i64 {
+    let bytes = core::mem::size_of::<account::AccountFundRec>();
+    let mut r = account::AccountFundRec { conn, kind, rights, id, size, ..Default::default() };
+    r.h.version = account::ACCOUNT_VERSION;
+    r.h.size = bytes as u32;
+    let rec = &mut r as *mut account::AccountFundRec as *mut u8;
+    // SAFETY: rec is the whole of a local record of that size.
+    let rc = unsafe {
+        t_account(account::ACCOUNT_SELF as i64, account::ALLOCATE_FUNDED as u64, rec, bytes as u64)
+    };
+    *out = r.out;
+    rc
+}
+
 // =============================================================================
 // P5-corvus-srv-impl-b3a — t_spawn_with_perms.
 // =============================================================================

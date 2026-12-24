@@ -12,7 +12,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-21
+updated: 2026-12-24
 ---
 ## Session factory handoff
 
@@ -117,7 +117,8 @@ the rest detached in one range with the census back at its baseline (and an
 empty range answering 0), a 512 MiB reservation detaching, an eager region
 staying charged until its last piece goes, and the refusals (unaligned, zero
 length, below the window) changing nothing. Boot-fatal like every other rung
-(`joey: /capacity-probe FAILED`). **B-1c rung (2026-09-24).** After it, joey
+(`joey: /capacity-probe FAILED`). It runs a second time, as `capacity-probe vouchers`, once the disk is
+the root, because a voucher needs a file of a 9P session (`joey: /capacity-probe vouchers FAILED`). **B-1c rung (2026-09-24).** After it, joey
 spawns `/heap-probe` and reaps it by pid, requiring status 0 -- libthyla-rs's
 heap as a program sees it ([[sub-thyla-heap]]): 64 MiB of small blocks raise the
 data view by at least their pages and by no more than the heap's footprint, and

@@ -42,6 +42,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/memaccount.h>
+#include <thylacine/voucher.h>
 #include <thylacine/page.h>
 #include <thylacine/types.h>
 
@@ -210,8 +211,8 @@ static struct KObj_DMA *dma_refuse(int *err, int e) {
     return NULL;
 }
 
-static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
-                                        enum dma_subtype subtype, int *err) {
+static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_subtype subtype,
+                                        bool funded, int *err) {
     if (!g_dma_initialized)               return dma_refuse(err, -T_E_NODEV);
     if (size == 0)                        return dma_refuse(err, -T_E_INVAL);
 
@@ -307,7 +308,7 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
         }
         // The whole buddy block, tail included: section 7 of
         // SHARED-MEMORY-ACCOUNTING charges what was taken, not the logical length.
-        account_sponsor_block(pages, account_current());
+        if (!funded) account_sponsor_block(pages, account_current());
         k->blk[i].pages = pages;
         k->blk[i].order = order;
         k->blk[i].pa    = page_to_pa(pages);
@@ -327,15 +328,32 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size,
 }
 
 struct KObj_DMA *kobj_dma_create(size_t size, int *err) {
-    return dma_create_body(size, KOBJ_DMA_MAX_SIZE, DMA_SUBTYPE_PLAIN, err);
+    return dma_create_body(size, KOBJ_DMA_MAX_SIZE, DMA_SUBTYPE_PLAIN, false, err);
 }
 
 struct KObj_DMA *kobj_dma_create_weave(size_t size, int *err) {
-    return dma_create_body(size, KOBJ_DMA_WEAVE_MAX_SIZE, DMA_SUBTYPE_WEAVE, err);
+    return dma_create_body(size, KOBJ_DMA_WEAVE_MAX_SIZE, DMA_SUBTYPE_WEAVE, false, err);
 }
 
 struct KObj_DMA *kobj_dma_create_gpu_bo(size_t size, int *err) {
-    return dma_create_body(size, KOBJ_DMA_GPU_BO_MAX_SIZE, DMA_SUBTYPE_GPU_BO, err);
+    return dma_create_body(size, KOBJ_DMA_GPU_BO_MAX_SIZE, DMA_SUBTYPE_GPU_BO, false, err);
+}
+
+struct KObj_DMA *kobj_dma_create_funded(size_t size, bool gpu_bo, int *err) {
+    return gpu_bo
+        ? dma_create_body(size, KOBJ_DMA_GPU_BO_MAX_SIZE, DMA_SUBTYPE_GPU_BO, true, err)
+        : dma_create_body(size, KOBJ_DMA_WEAVE_MAX_SIZE, DMA_SUBTYPE_WEAVE, true, err);
+}
+
+// dma_create_body's blocks: full ones, and a last one of its own order.
+u64 kobj_dma_plan_pages(u64 size) {
+    u64 rest = size % SKEIN_BLOCK;
+    u64 last = rest ? 1ull << order_for_pages((size_t)((rest + PAGE_SIZE - 1) / PAGE_SIZE)) : 0;
+    return size / SKEIN_BLOCK * SKEIN_BLOCK_PAGES + last;
+}
+
+void kobj_dma_spend(struct KObj_DMA *k, struct funding *f) {
+    for (u32 i = 0; i < k->nblk; i++) funding_spend(f, k->blk[i].pages);
 }
 
 void kobj_dma_ref(struct KObj_DMA *k) {

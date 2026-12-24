@@ -231,7 +231,7 @@ client's BAR keeps answering. Full MEM-decode disable is deferred to the last
 unreference, once the last hostmem Burrow (hence the last client mapping) is
 gone.
 
-**Who pays (MM-1).** `dma_create_body` sponsors each buddy block to the caller's account for its whole order, outside the capacity pool, and `free_pages` refunds it. This only watches: [[sub-kernel-accounts]].
+**Who pays (MM-1).** `dma_create_body` sponsors each buddy block to the caller's account for its whole order, outside the capacity pool, and `free_pages` refunds it. This only watches: [[sub-kernel-accounts]]. A weave or a GPU buffer that a voucher pays for is made without a sponsor (`kobj_dma_create_funded`), and `kobj_dma_spend` puts its blocks on the payer once the handle stands ([[sub-kernel-voucher]]). `kobj_dma_plan_pages` says beforehand what an object will take; `dma_map.plan_is_what_an_object_takes` holds it to `dma_create_body`'s blocks.
 
 **And who keeps it (MM-2).** The maker pays for the blocks; whoever can keep them alive also has a
 claim on the object, `KObj_DMA.retain` ([[sub-kernel-retention]]): each handle, the maker's own

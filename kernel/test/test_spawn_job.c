@@ -345,12 +345,11 @@ static s64 sj_record(u64 at, u64 name, u32 ext, const u64 *tails, u32 n) {
     return sj_call(SYS_SPAWN_FULL_ARGV, at);
 }
 
-// A terminal's slave side as a 9P file of a session with no server behind it: only the
-// handshake is answered, from a script. Rversion (msize 8192), then Rattach.
+// Rversion (msize 8192), then Rattach.
 static void *g_sj_client_slot;
 static u8    g_sj_rx[64];
-static struct Spoor *sj_tty_file(struct SrvConn *cn, struct p9_client *cl,
-                                 struct p9_srvconn_transport *tr, bool *ready) {
+struct Spoor *test_srv_file(struct SrvConn *cn, struct p9_client *cl,
+                            struct p9_srvconn_transport *tr, bool *ready) {
     static const u8 script[] = {
         21,0,0,0,P9_RVERSION,255,255,0,32,0,0,8,0,'9','P','2','0','0','0','.','L',
         20,0,0,0,P9_RATTACH,0,0,P9_QTDIR,0,0,0,0,42,0,0,0,0,0,0,0,
@@ -362,9 +361,7 @@ static struct Spoor *sj_tty_file(struct SrvConn *cn, struct p9_client *cl,
     *ready = true;
     if (srvconn_server_send(cn, script, sizeof(script)) != (long)sizeof(script) ||
         p9_client_handshake(cl, NULL, 0, NULL, 0, 1001) != 0) return NULL;
-    struct Spoor *sp = dev9p_attach_client(cl, 0);
-    if (sp) sp->qid = (struct Qid){ .path = SJ_SLAVE };
-    return sp;
+    return dev9p_attach_client(cl, 0);
 }
 
 static u64 sj_two(u32 lo, u32 hi) { return (u64)hi << 32 | lo; }
@@ -378,7 +375,8 @@ static void sj_tail(void *arg) {
     static struct p9_srvconn_transport tr;
     tr = (struct p9_srvconn_transport){ 0 };
     bool ready = false;
-    struct Spoor *tty = cn && cl ? sj_tty_file(cn, cl, &tr, &ready) : NULL;
+    struct Spoor *tty = cn && cl ? test_srv_file(cn, cl, &tr, &ready) : NULL;
+    if (tty) tty->qid = (struct Qid){ .path = SJ_SLAVE };       // a terminal's slave side
     s64 mine = cn ? pts_mint(self, cn, SJ_MASTER) : -1;
     bool made = tty && mine > 0 && pts_bind_slave(self, cn, SJ_SLAVE, (u64)mine) == 0 &&
                 pts_tty_acquire(self, cn, SJ_SLAVE) == 0;

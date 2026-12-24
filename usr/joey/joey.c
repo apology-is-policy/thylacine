@@ -9781,6 +9781,29 @@ static int joey_main(void) {
                 }
             }
 
+            // === /capacity-probe vouchers (MM-2c) ===
+            // Memory set aside at an end of a connection, as a program asks for it: a file
+            // of the disk's session names the connection, so this waits for the pivot.
+            {
+                static const char cv_name[] = "/bin/capacity-probe";
+                static const char cv_argv[] = "capacity-probe\0vouchers";
+                struct t_sys_spawn_args cv = {
+                    .name_va       = (unsigned long)cv_name,
+                    .name_len      = sizeof(cv_name) - 1,
+                    .argv_data_len = sizeof(cv_argv),
+                    .argv_data_va  = (unsigned long)cv_argv,
+                    .argc          = 2,
+                };
+                long cv_pid = t_spawn_full_argv(&cv);
+                int cv_status = -1;
+                if (cv_pid <= 0 || t_wait_pid_for((int)cv_pid, 0, &cv_status) != cv_pid ||
+                    cv_status != 0) {
+                    t_putstr("joey: /capacity-probe vouchers FAILED\n");
+                    return 1;
+                }
+                t_putstr("joey: /capacity-probe vouchers reaped status=0; set aside, given back, ended by an exec\n");
+            }
+
             // #57: re-establish /proc + /ctl on the pivoted root (mirror /srv +
             // /bin). mkdir each (idempotent -- the Stratum pool persists across
             // reboots), graft the pre-pivot Dev root (MREPL; the mount takes its

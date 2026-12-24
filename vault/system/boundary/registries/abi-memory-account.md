@@ -13,18 +13,19 @@ mirrors:
   - usr/lib/libthyla-rs/src/account.rs
   - usr/lib/libthyla-rs/src/lib.rs
 created: 2026-11-03
-updated: 2026-12-15
+updated: 2026-12-24
 ---
 ## Layout / semantics
 
-**QUERY, CHILD and SET_LIMITS are live; the voucher operations are reserved.** The contract
-is `docs/SHARED-MEMORY-ACCOUNTING.md` sections 13, 14 and 15. `SYS_ACCOUNT` is 140. The self
+**All six operations are live.** The contract
+is `docs/SHARED-MEMORY-ACCOUNTING.md` sections 13, 14, 15 and 17. `SYS_ACCOUNT` is 140. The self
 selector is -1, sign-extended to the register. Every record is version 1 but the query's
 second, version 2 (operator vote M97, 2026-12-15). Amounts are bytes, but for the fid slots.
 
-The checks run in this order: `-EINVAL` for an operation outside 1 to 6; `-EOPNOTSUPP` for
-4 to 6; `-EINVAL` for a `rec_size` other than the operation's records (QUERY's 168 or 192,
-CHILD's 32, SET_LIMITS's 56); `-EACCES` for SET_LIMITS on the self selector; `-EBADF` for a
+The checks run in this order: `-EINVAL` for an operation outside 1 to 6 or a
+`rec_size` other than the operation's records (QUERY's 168 or 192, CHILD's 32, SET_LIMITS's 56,
+the vouchers' 48, ALLOCATE_FUNDED's 96); `-EACCES` for SET_LIMITS on the self selector; `-EINVAL`
+for ALLOCATE_FUNDED on anything else; `-EBADF` for a
 handle that is not a `KOBJ_ACCOUNT`; `-EFAULT` for a record that is not memory the caller may
 read, and for QUERY and CHILD write, after which any part of it may have been written; `-EINVAL`
 for a version other than the one that `rec_size` carries (QUERY's 1 at 168 and 2 at 192, so a
@@ -49,6 +50,19 @@ every limit, or `-EACCES` with none replaced when one is above an ancestor's. Th
 incarnation, `-EBADF`, `-EINVAL` and `-ESTALE` as for an operation, and never 0. A limit is rounded down to a page, and `ACCOUNT_LIMIT_NONE`, all
 ones, clears it.
 
+VOUCHER_CREATE returns 0 and writes the voucher's number, and nothing else of the record. `cls` is
+ALLOC and `bytes` not 0, or `-EINVAL`. `conn` is the caller's end of a /srv connection, or a file of
+a 9P session over one, or `-EBADF`. `-ENOMEM` past a limit, past the program's page
+budget or with the pool full, `-ENOSPC` past 8 of a program's or 64 of
+a connection's, `-EAGAIN` with no random source, `-EPIPE` when the connection has ended.
+VOUCHER_CLOSE takes `conn` and `id`, with `cls` and `bytes` 0, and answers `-ESTALE` for a number
+that is not this account's on this connection. ALLOCATE_FUNDED returns a `KOBJ_DMA` handle with
+`rights`, which are not 0; `kind` is FUND_WEAVE 1 or FUND_GPU_BO 2 and `pad` is 0. It asks for
+`CAP_HW_CREATE` and the driver's allowance as the two create calls do, answers `-EBADF` for a
+descriptor that is no server's end, `-EACCES` for one of a service that another Proc posted,
+`-ESTALE` for a dead number and `-ENOMEM` for too few pages left or none to be had. The outcome is
+written when it is refused; a refusal for the record's own shape has reason 0.
+
 Operations: QUERY 1, CHILD 2, SET_LIMITS 3, VOUCHER_CREATE 4, VOUCHER_CLOSE 5,
 ALLOCATE_FUNDED 6. Classes: ALLOC 0, RETAIN 1, META 2, DEVICE 3, four in all. Levels:
 NORMAL 0, WARNING 1, CRITICAL 2. Reasons, in section 9's order from 1: AccountLimit,
@@ -64,7 +78,10 @@ for the fid slots; its version is `ACCOUNT_QUERY_VERSION2` and its record `struc
 account_query2` (libt's `T_ACCOUNT_QUERY_VERSION2` and `struct t_account_query2`,
 libthyla-rs's `ACCOUNT_QUERY_VERSION2` and `AccountQuery2`). The child record is 32: header, created (u64 at 24). The limits record
 is 56: header, four limits (u64 at 24). An outcome is 40: request id (u64 at 0), class and
-reason (u32 at 8, 12), requested, available, limiting account (u64 at 16, 24, 32).
+reason (u32 at 8, 12), requested, available, limiting account (u64 at 16, 24, 32). A voucher
+record is 48: header, conn (s32 at 24), class (u32 at 28), bytes and id (u64 at 32, 40). A funded
+record is 96: header, conn (s32 at 24), kind, rights and pad (u32 at 28, 32, 36), id and size (u64
+at 40, 48), an outcome at 56.
 
 `tools/test-account-abi.py` compiles the real C headers to AArch64 ELF objects, extracts
 a constant section, and compares it and a Rust build of the standalone `account` module
@@ -74,9 +91,7 @@ fields, and no field is left zero, so a swap of two like fields shows. This chec
 ## Change protocol
 
 Update all six mirrors and the oracle in one commit, and record `abi-memory-account` in
-the change note's mirrors-checked edge. Records for the voucher operations come with those
-operations. Version and size are what lets them, so nothing here is renumbered for them.
-No admission path consumes the query: section 4 has admission recheck live state.
+the change note's mirrors-checked edge. No admission path consumes the query: section 4 has admission recheck live state.
 
 The number's collision with Linux's setpriority is argued in [[sub-kernel-vivarium]],
 and the number space is [[sub-kernel-syscall-abi]]'s.

@@ -22,6 +22,8 @@
 
 extern crate alloc;
 
+mod vouchers;
+
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
@@ -55,7 +57,6 @@ const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 const ESTALE: i64 = 116;
 const ENOSPC: i64 = 28;
-const EOPNOTSUPP: i64 = 95;
 
 const RECORD: u64 = core::mem::size_of::<AccountQuery>() as u64;
 const SELF: i64 = ACCOUNT_SELF as i64;
@@ -307,11 +308,11 @@ fn account_legs() -> i64 {
             EINVAL,
         ),
         (
-            "account-op-unbuilt",
+            "account-op-other-size",
             SELF,
             VOUCHER_CREATE as u64,
             RECORD,
-            EOPNOTSUPP,
+            EINVAL,
         ),
         ("account-handle", 3, QUERY, RECORD, EBADF),
     ] {
@@ -530,7 +531,7 @@ fn spawn_holding(fd: u32) -> i64 {
 }
 
 fn spawn_mode(mode: &[u8]) -> i64 {
-    const NAME: &[u8] = b"capacity-probe";
+    const NAME: &[u8] = b"/bin/capacity-probe";
     let mut argv = alloc::vec::Vec::new();
     argv.extend_from_slice(b"capacity-probe\0");
     argv.extend_from_slice(mode);
@@ -997,6 +998,18 @@ pub extern "C" fn rs_main() -> i64 {
     let mode = args.nth(1);
     if mode == Some(&b"account-noop"[..]) {
         return 0;
+    }
+    if mode == Some(&b"vouchers"[..]) {
+        return vouchers::legs();
+    }
+    if mode == Some(&b"voucher-exec"[..]) {
+        return vouchers::exec_mode();
+    }
+    if mode == Some(&b"voucher-after-exec"[..]) {
+        return match args.next().and_then(parse_num) {
+            Some(before) => vouchers::after_exec_mode(before),
+            None => 26,
+        };
     }
     if mode == Some(&b"account-exec"[..]) {
         return account_exec_mode();

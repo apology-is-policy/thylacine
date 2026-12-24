@@ -255,6 +255,15 @@ bool test_proc_threads_freed(struct Proc *p);
 // the suite.
 void test_proc_free_drained(struct Proc *p);
 
+// A file of a 9P session over `cn` with no server behind it: only the handshake is answered,
+// from a script. The transport and the client are the caller's to end, the client when *ready.
+struct p9_client;
+struct p9_srvconn_transport;
+struct Spoor;
+struct SrvConn;
+struct Spoor *test_srv_file(struct SrvConn *cn, struct p9_client *cl,
+                            struct p9_srvconn_transport *tr, bool *ready);
+
 // Only a test rewrites a Proc's account: SHARED-MEMORY-ACCOUNTING.md section 4 keeps it for
 // the Proc's life. Takes a reference of its own, and only on a Proc that holds nothing yet.
 struct MemoryAccount;

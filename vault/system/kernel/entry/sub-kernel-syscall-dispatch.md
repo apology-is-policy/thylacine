@@ -362,11 +362,12 @@ protect against concurrent close/reuse. See [[sub-kernel-syscall-abi]].
 
 ## SYS_ACCOUNT (2026-11-03, MM-1)
 
-140 is SYS_ACCOUNT ([[abi-memory-account]]), whose arm serves the query on the caller's
-own account. The empty 139 reaches the unknown arm, and `syscall.native_holes_unassigned`
+140 is SYS_ACCOUNT ([[abi-memory-account]]). Its voucher operations are `sys_voucher_op` and
+`sys_allocate_funded`, over cores that the suite calls with a Proc; `conn_end_get` finds the connection
+behind a descriptor and says whose end it is ([[sub-kernel-voucher]]). The empty 139 reaches the unknown arm, and `syscall.native_holes_unassigned`
 pins that, with 140 as a control that does not.
 
-A record's size picks its version (`account_record_version(op, size)`: QUERY at 168 is version 1, at 192 version 2, CHILD and SET_LIMITS only version 1 at their own size); any other size is `-EINVAL` before the record is read, and `account_rec_hdr_ok` refuses a header whose version does not pair with the size. A version-2 QUERY copies out the 192-byte record; a version-1 caller still gets 168 bytes ([[sub-kernel-accounts]]).
+A record's size picks its version (`account_record_version(op, size)`: QUERY at 168 is version 1, at 192 version 2, every other operation only version 1 at its own size); any other size is `-EINVAL` before the record is read, and `account_rec_hdr_ok` refuses a header whose version does not pair with the size. A version-2 QUERY copies out the 192-byte record; a version-1 caller still gets 168 bytes ([[sub-kernel-accounts]]).
 
 ## Trusted-seat and nonblocking entries
 

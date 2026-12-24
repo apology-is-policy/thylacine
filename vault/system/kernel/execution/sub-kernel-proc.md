@@ -607,13 +607,14 @@ a masked-window lever.
 
 **The account (MM-1).** Every Proc holds a reference to one memory account from `proc_init_fields` to `proc_free`. `rfork_internal` replaces the default with the parent's, so a fork resets nothing, and nothing changes it after that: [[sub-kernel-accounts]].
 
-**The fid payer (FT-3a2).** `Proc.fid_payer` follows `account`: the record its 9P walks are charged to (ARCH 21.12 part 5, [[sub-kernel-ninep-client]]), NULL until the first walk installs it by CAS. It holds one reference, which `proc_free` drops before the account's; slots still charged keep the record, and so the account, alive past the Proc. `sizeof(struct Proc)` is 528.
+**The fid payer (FT-3a2).** `Proc.fid_payer` follows `account`: the record its 9P walks are charged to (ARCH 21.12 part 5, [[sub-kernel-ninep-client]]), NULL until the first walk installs it by CAS. It holds one reference, which `proc_free` drops before the account's; slots still charged keep the record, and so the account, alive past the Proc.
+
+**The voucher maker (MM-2c).** `Proc.voucher_maker` follows `fid_payer`: what the program has set aside in vouchers over all its connections, NULL until its first one ([[sub-kernel-voucher]]). `proc_vouchers_end` gives back what is left at the last thread's exit and at exec, whose new image does not know the numbers. `sizeof(struct Proc)` is 536.
 
 ## Data structures
 
-`struct Proc` is 432 bytes (IM-2's propagating-legate pair took it 392 -> 408,
-and M8's `umask` and the thread reap's three fields 408 -> 432; the
-`_Static_assert` expression is the authority, not this line) and no longer
+`struct Proc` is 536 bytes (the `_Static_assert` in `proc.h` tells how it grew and
+is the authority, not this line) and no longer
 holds a page table at all — it holds a
 pointer to a refcounted address space, which is what makes the vfork and
 copy-on-write shapes above expressible. That extraction is the **only change in

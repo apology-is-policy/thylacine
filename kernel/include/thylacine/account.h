@@ -1,6 +1,5 @@
 // The memory account ABI, docs/SHARED-MEMORY-ACCOUNTING.md section 13. MM-1 serves the query,
-// a child and a child's limits; the voucher operations answer -T_E_OPNOTSUPP until their
-// code exists. tools/test-account-abi.py holds this header, libt's and libthyla-rs's to one
+// a child and a child's limits, MM-2 the vouchers. tools/test-account-abi.py holds this header, libt's and libthyla-rs's to one
 // frozen byte record.
 #ifndef THYLACINE_ACCOUNT_H
 #define THYLACINE_ACCOUNT_H
@@ -103,6 +102,25 @@ struct account_limits_rec {
     u64 limit[ACCOUNT_CLASSES];
 };
 
+// VOUCHER_CREATE and VOUCHER_CLOSE. `conn` is a descriptor of the caller's: its end of a /srv
+// connection, or any file of a 9P session over one. CREATE sets `bytes` of `cls`, which is
+// CLASS_ALLOC, aside on the account and answers with `id`; the bytes are what one object of
+// that size takes, so a voucher for several asks for the sum. CLOSE names `id`, and cls and
+// bytes are zero.
+struct account_voucher_rec {
+    struct account_rec_hdr h;
+    s32 conn;
+    u32 cls;
+    u64 bytes;
+    u64 id;
+};
+
+// ALLOCATE_FUNDED's `kind`: what SYS_DMA_CREATE_WEAVE and SYS_DMA_CREATE_GPU_BO make.
+enum {
+    FUND_WEAVE = 1,
+    FUND_GPU_BO = 2,
+};
+
 struct account_outcome {
     u64 request_id;
     u32 cls;
@@ -110,6 +128,20 @@ struct account_outcome {
     u64 requested;
     u64 available;
     u64 limiting_account;
+};
+
+// ALLOCATE_FUNDED: an object of `size` bytes paid for by voucher `id` of the connection whose
+// server's end `conn` is. Returns its KOBJ_DMA handle with `rights`; `out` is written when the
+// call is refused.
+struct account_fund_rec {
+    struct account_rec_hdr h;
+    s32 conn;
+    u32 kind;
+    u32 rights;
+    u32 pad;
+    u64 id;
+    u64 size;
+    struct account_outcome out;
 };
 
 _Static_assert(sizeof(struct account_rec_hdr) == 24, "account_rec_hdr ABI: 24 bytes");
@@ -140,5 +172,15 @@ _Static_assert(__builtin_offsetof(struct account_outcome, reason) == 12,
                "account_outcome ABI: reason@12");
 _Static_assert(__builtin_offsetof(struct account_outcome, limiting_account) == 32,
                "account_outcome ABI: limiting_account@32");
+_Static_assert(sizeof(struct account_voucher_rec) == 48, "account_voucher_rec ABI: 48 bytes");
+_Static_assert(__builtin_offsetof(struct account_voucher_rec, conn) == 24,
+               "account_voucher_rec ABI: conn@24");
+_Static_assert(__builtin_offsetof(struct account_voucher_rec, id) == 40,
+               "account_voucher_rec ABI: id@40");
+_Static_assert(sizeof(struct account_fund_rec) == 96, "account_fund_rec ABI: 96 bytes");
+_Static_assert(__builtin_offsetof(struct account_fund_rec, id) == 40,
+               "account_fund_rec ABI: id@40");
+_Static_assert(__builtin_offsetof(struct account_fund_rec, out) == 56,
+               "account_fund_rec ABI: out@56");
 
 #endif

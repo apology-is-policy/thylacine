@@ -4430,6 +4430,43 @@ give the counts they had before it (7,429 / 63,356 and 606,053 / 5,808,370).
 `hypha_mixed` and `mycelium_loops_form` are red on purpose and are no bugs: each
 proves that the clean cfgs reach the state their model exists for.
 
+## voucher.tla -- pages set aside for another's allocation (MM-2, 2026-12-24)
+
+`docs/SHARED-MEMORY-ACCOUNTING.md` sections 5, 13 and 17, I-32. Two payers, two vouchers, two
+server's calls and two numbers on one connection, with a limit of three pages.
+
+| action | binds to |
+|---|---|
+| `Reserve` | `account_reserve`, from `kernel/voucher.c::voucher_make` |
+| `Enter` | `voucher_enter`: on the list under a number that is free, or refused by an ended connection |
+| `Draw` | `voucher_draw` |
+| `Refused` | `sys_allocate_funded_for_proc` with no pages, or no room for the handle |
+| `Spend` | `funding_spend`, that is `account_sponsor_reserved` |
+| `End`, `GiveBack` | the two halves of `funding_end`: under the list's lock, then under the tree's |
+| `Free` | `account_release_block` |
+| `Close`, `ConnectionEnds` | `voucher_close` and `voucher_take_maker`; `voucher_list_close` |
+| `VoucherEnds` | `vouchers_end` |
+
+| property | what it says |
+|---|---|
+| `Conserved` | reserved is what the vouchers and the draws hold |
+| `UsedIsBlocks` | used is the blocks that were paid for |
+| `WithinLimit` | the two together stay within the limit |
+| `NoneAfterEnd`, `OneNumber` | an ended connection has no voucher; a number names one |
+
+**What it shows about the code.** `funding_spend` could give the pages back and charge them again in
+two holds of the tree lock, and every sum would still come out right at the end. In between another
+reservation takes the room (`voucher_buggy_spend_in_two.cfg`). And `funding_end` has to look at who
+pays and not at the number alone (`voucher_buggy_rest_to_number.cfg`).
+
+**What it does not show.** The page budget of the program that made a voucher (`struct
+voucher_maker`): its count moves with `Conserved`'s sum, one maker instead of one payer, and the
+host model compares it after each step. Nor the capacity pool, which `account_reserve` charges beside
+the account and which holds the pages until they are given back or their block is freed: an atomic
+count that moves with `reserved` plus `used` and that no lock here covers. The host model compares it too.
+
+Gate: `specs/check-voucher.sh`.
+
 ## retain.tla -- the claim on memory that others can keep (MM-2, 2026-12-24)
 
 `docs/SHARED-MEMORY-ACCOUNTING.md` section 16, I-7 and I-32. Three holders, two objects

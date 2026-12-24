@@ -2735,21 +2735,32 @@ enum {
     SYS_NOTE_DISPOSE = 139,
 
     // SYS_ACCOUNT(handle, op, rec_va, rec_size), with thylacine/account.h's records
-    // (SHARED-MEMORY-ACCOUNTING.md sections 13 and 14, operator votes 47, 48 and 58).
-    // Serves ACCOUNT_QUERY, ACCOUNT_CHILD and ACCOUNT_SET_LIMITS, on a KOBJ_ACCOUNT handle
-    // or ACCOUNT_SELF, which must arrive sign-extended. Returns 0 or CHILD's new handle, or:
+    // (SHARED-MEMORY-ACCOUNTING.md sections 13, 14 and 17, operator votes 47, 48 and 58), on
+    // a KOBJ_ACCOUNT handle or ACCOUNT_SELF, which must arrive sign-extended. Returns 0,
+    // CHILD's new handle or ALLOCATE_FUNDED's KOBJ_DMA handle, or:
     //   -T_E_INVAL      op names no operation; rec_size, version, size, flags or pad
-    //                   is wrong; incarnation is 0 on a handle (0 is ACCOUNT_SELF's)
-    //   -T_E_STALE      incarnation is another account's (operator vote 76)
-    //   -T_E_OPNOTSUPP  an operation with no code behind it yet
-    //   -T_E_BADF       a handle that is not a live KOBJ_ACCOUNT of the caller's
-    //   -T_E_ACCES      SET_LIMITS on ACCOUNT_SELF, or a limit above an ancestor's
-    //   -T_E_NOSPC      CHILD at the depth limit
-    //   -T_E_NOMEM      CHILD with no pool or memory
-    //   -T_E_MFILE      CHILD with no free handle slot
-    //   -T_E_FAULT      the record is not memory of the caller it may read, and write
-    //                   for QUERY and CHILD, in which case any part of it may have
-    //                   been written
+    //                   is wrong; incarnation is 0 on a handle (0 is ACCOUNT_SELF's);
+    //                   ALLOCATE_FUNDED on a handle; a voucher's class, size, kind or
+    //                   rights that no object can have
+    //   -T_E_STALE      incarnation is another account's (operator vote 76); a voucher's
+    //                   number that names none of this account's (VOUCHER_CLOSE), or none
+    //                   on this connection (ALLOCATE_FUNDED)
+    //   -T_E_BADF       a handle that is not a live KOBJ_ACCOUNT of the caller's; `conn`
+    //                   is not the caller's end of a /srv connection
+    //   -T_E_ACCES      SET_LIMITS on ACCOUNT_SELF, or a limit above an ancestor's;
+    //                   ALLOCATE_FUNDED without CAP_HW_CREATE, outside the allowance, or
+    //                   on a connection of a service that another Proc posted
+    //   -T_E_NOSPC      CHILD at the depth limit; VOUCHER_CREATE past 8 of the caller's or
+    //                   64 of the connection's
+    //   -T_E_NOMEM      no memory; VOUCHER_CREATE past a limit or the caller's page budget,
+    //                   or with the pool full; ALLOCATE_FUNDED with less left in the voucher
+    //   -T_E_PIPE       VOUCHER_CREATE on a connection that has ended
+    //   -T_E_AGAIN      VOUCHER_CREATE before there are random numbers
+    //   -T_E_MFILE      no free handle slot for CHILD or ALLOCATE_FUNDED
+    //   -T_E_FAULT      the record is not memory of the caller it may read, and write for
+    //                   QUERY, CHILD and VOUCHER_CREATE, in which case any part of it may
+    //                   have been written. A child or a voucher that could not be told is
+    //                   ended; the reason of an ALLOCATE_FUNDED refused may go untold
     //
     // Linux's 140 is setpriority, which has no row, so a Linux Proc takes ENOSYS before
     // the native switch (vivarium.c).
@@ -4813,6 +4824,13 @@ int sys_spawn_with_perms_for_proc(struct Proc *p,
                                   const u32 *fds, u32 fd_count,
                                   caps_t cap_mask, u32 perm_flags);
 int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h);
+struct MemoryAccount;
+struct account_fund_rec;
+s64 sys_voucher_create_for_proc(struct Proc *p, struct MemoryAccount *a, hidx_t conn, u32 cls,
+                                u64 bytes, u64 *id);
+s64 sys_voucher_close_for_proc(struct Proc *p, struct MemoryAccount *a, hidx_t conn, u64 id);
+s64 sys_allocate_funded_for_proc(struct Proc *p, struct account_fund_rec *r);
+struct Proc *fund_closed_at_once_for_test(struct Proc *p);
 int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
                           struct srv_peer_info *out);
 s64 sys_srv_registry_new_for_proc(struct Proc *p, u64 source_fd,

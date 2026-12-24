@@ -40,6 +40,7 @@
 #include <thylacine/dtb.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/retain.h>
+#include <thylacine/voucher.h>
 #include <thylacine/extinction.h>
 #include <thylacine/handle.h>
 #include <thylacine/irqfwd.h>           // irqfwd_init (P4-Ib R9 F142)
@@ -553,6 +554,7 @@ void boot_main(void) {
     kobj_dma_init();
     account_init();
     retain_init();
+    voucher_init();
     proc_init();
     thread_init();
     sched_init(0);                              // boot CPU's per-CPU sched state

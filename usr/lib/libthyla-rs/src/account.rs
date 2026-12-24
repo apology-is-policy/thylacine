@@ -25,6 +25,10 @@ pub const CLASS_META: u32 = 2;
 pub const CLASS_DEVICE: u32 = 3;
 pub const ACCOUNT_CLASSES: usize = 4;
 
+/// `ALLOCATE_FUNDED`'s kinds: a weave, and a GPU buffer.
+pub const FUND_WEAVE: u32 = 1;
+pub const FUND_GPU_BO: u32 = 2;
+
 pub const ACCOUNT_NORMAL: u32 = 0;
 pub const ACCOUNT_WARNING: u32 = 1;
 pub const ACCOUNT_CRITICAL: u32 = 2;
@@ -110,6 +114,34 @@ pub struct AccountOutcome {
     pub limiting_account: u64,
 }
 
+/// `VOUCHER_CREATE` and `VOUCHER_CLOSE`. `conn` is the caller's end of a /srv connection, or
+/// any file of a 9P session over one. CREATE sets `bytes` of `CLASS_ALLOC`, what one object of
+/// that size takes, aside and answers with `id`; CLOSE names `id`, with `cls` and `bytes` zero.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountVoucherRec {
+    pub h: AccountRecHdr,
+    pub conn: i32,
+    pub cls: u32,
+    pub bytes: u64,
+    pub id: u64,
+}
+
+/// `ALLOCATE_FUNDED`: an object paid for by voucher `id` of the connection whose server's end
+/// `conn` is. The call returns its handle; `out` is written when it is refused.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountFundRec {
+    pub h: AccountRecHdr,
+    pub conn: i32,
+    pub kind: u32,
+    pub rights: u32,
+    pub pad: u32,
+    pub id: u64,
+    pub size: u64,
+    pub out: AccountOutcome,
+}
+
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<AccountRecHdr>() == 24);
@@ -123,4 +155,8 @@ const _: () = {
     assert!(size_of::<AccountLimitsRec>() == 56);
     assert!(offset_of!(AccountLimitsRec, limit) == 24);
     assert!(size_of::<AccountOutcome>() == 40);
+    assert!(size_of::<AccountVoucherRec>() == 48);
+    assert!(offset_of!(AccountVoucherRec, id) == 40);
+    assert!(size_of::<AccountFundRec>() == 96);
+    assert!(offset_of!(AccountFundRec, out) == 56);
 };

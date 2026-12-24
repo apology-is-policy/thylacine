@@ -19,7 +19,7 @@
 
 struct page;
 
-// Everything here but `refs`, `used`, `fids` and `limit` is immutable once the account is
+// Everything here but `refs`, `used`, `reserved`, `fids` and `limit` is immutable once the account is
 // reachable, so a charge can walk the ancestors with no lock. The walk is bounded by
 // ACCOUNT_MAX_DEPTH.
 struct MemoryAccount {
@@ -28,6 +28,7 @@ struct MemoryAccount {
     u32 refs;
     u32 depth;                      // the root's is 0
     u64 used[ACCOUNT_CLASSES];      // pages, this account's and every descendant's
+    u64 reserved[ACCOUNT_CLASSES];  // pages set aside for a voucher; under the tree lock
     u64 limit[ACCOUNT_CLASSES];     // bytes, ACCOUNT_LIMIT_NONE if unset; under the tree lock
     // 9P fid slots charged to this account and every descendant: slots, not pages, so
     // outside the pool and the classes (section 15).
@@ -79,6 +80,12 @@ void account_tree_unlock(irq_state_t irq);
 // when the charge puts `a` past its limit, which refuses nothing yet.
 bool account_retain_charge(struct MemoryAccount *a, u64 pages);
 void account_retain_refund(struct MemoryAccount *a, u64 pages);
+// Section 5's reservation: `pages` of `cls` that nobody has allocated yet, on `a` and each
+// ancestor in one hold of the tree lock, which these take, and for CLASS_ALLOC out of the
+// capacity pool, whose room `exempt` (proc_resource_exempt) does not need. False, with nothing
+// set aside, when a limit or the pool has no room. Giving back is paired as account_refund is.
+bool account_reserve(struct MemoryAccount *a, unsigned cls, u64 pages, bool exempt);
+void account_unreserve(struct MemoryAccount *a, unsigned cls, u64 pages);
 // Section 13's query, in bytes. A charge can land between two figures, so this informs and
 // decides nothing: section 4's admission rechecks live state. Takes the tree lock, so the
 // limits it reports are one vector.
@@ -101,6 +108,10 @@ u64 account_pool_share(void);
 // free_pages hands it back. So an account outlives every Proc that used it until its
 // last page has really returned, which is section 4's orphan rule.
 void account_sponsor_block(struct page *head, struct MemoryAccount *a);
+// The same for a raw block that `a` has reserved: its pages go from reserved to used in one
+// hold of the tree lock, so that no query and no admission counts them twice or not at all.
+// The pool has counted them since they were set aside, so the block is the pool's from here on.
+void account_sponsor_reserved(struct page *head, struct MemoryAccount *a);
 void account_release_block(struct page *head, unsigned order);
 
 #ifdef KERNEL_TESTS
@@ -109,6 +120,7 @@ struct MemoryAccount *account_child_as(struct MemoryAccount *parent, bool exempt
 // Tests that break the pairing on purpose put the count back before the runner reads it.
 void account_unpaired_rewind_for_test(u64 count);
 u64 account_used(const struct MemoryAccount *a, unsigned cls);
+u64 account_reserved_for_test(const struct MemoryAccount *a, unsigned cls);
 #endif
 
 #endif // THYLACINE_MEMACCOUNT_H

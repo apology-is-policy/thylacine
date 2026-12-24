@@ -171,6 +171,15 @@ static void srvconn_ctl_unlink(struct SrvConn *cn) {
     cn->ctl_next = NULL;
 }
 
+void srvconn_vouchers_end(const struct voucher_maker *maker) {
+    struct voucher *gone = NULL;
+    spin_lock(&g_srvconn_ctl_lock);
+    for (struct SrvConn *cn = g_srvconn_ctl_head; cn; cn = cn->ctl_next)
+        voucher_take_maker(&cn->vouchers, maker, &gone);
+    spin_unlock(&g_srvconn_ctl_lock);
+    vouchers_end(gone);
+}
+
 // =============================================================================
 // Ring buffer ops. PRECONDITION: the caller holds the channel's lock.
 // =============================================================================
@@ -773,6 +782,7 @@ void srvconn_teardown(struct SrvConn *cn) {
     }
     cn->state = SRVCONN_STATE_TORN;
     spin_unlock(&cn->lock);
+    voucher_list_close(&cn->vouchers);
 
     // Latch EOF on BOTH directions inside ONE dual-lock critical section,
     // so a poller (srvconn_poll holds c2s.lock + s2c.lock simultaneously

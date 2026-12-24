@@ -273,7 +273,7 @@ thread that cannot block. See [[sub-kernel-loom]] for the lifecycle it serves.
 **`mycelium_init`** runs between `pipe_init` and `hypha_init`, for the slab cache of the
 offer records; the Devs whose files can be offered register after it. [[sub-kernel-mycelium]].
 
-**`account_init` (MM-1)** runs just before `proc_init`, for the slab cache of child accounts. The root and the system cache are static and work before it. [[sub-kernel-accounts]]. `retain_init` (MM-2) follows it, for the two slab caches of the retention claims: [[sub-kernel-retention]].
+**`account_init` (MM-1)** runs just before `proc_init`, for the slab cache of child accounts. The root and the system cache are static and work before it. [[sub-kernel-accounts]]. `retain_init` (MM-2) follows it, for the three slab caches of the retention claims ([[sub-kernel-retention]]), and `voucher_init`, for the vouchers' two ([[sub-kernel-voucher]]).
 
 ## Data structures
 

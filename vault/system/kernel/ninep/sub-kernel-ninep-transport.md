@@ -188,7 +188,8 @@ c2s/s2c rings):
   teardown sets it under the channel lock whichever end tore the conn, replies left to
   read or not. Witness: `9p_srvconn_transport.gone_when_the_server_goes`.
 - `p9_srvconn_transport_conn(client)`: the magic-gated downcast the pts
-  registry and SYS_SRV_PEER use — every transport ctx struct leads with a
+  registry, SYS_SRV_PEER and a voucher's client use (the last takes a reference
+  of its own while the caller's file keeps the session) — every transport ctx struct leads with a
   distinct u32 magic at offset 0, so a non-srvconn backend fails the check
   instead of mis-casting (both properties are `_Static_assert`-pinned in
   `9p_attach.c`: magics distinct, magic at offset 0 in both adapter types).

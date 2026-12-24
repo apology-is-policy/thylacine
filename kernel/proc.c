@@ -50,7 +50,9 @@
 #include <thylacine/virtio.h>
 #include <thylacine/visibility.h>
 #include <thylacine/vivarium.h>  // viv_sigtab_reset -- exec resets dispositions in place
+#include <thylacine/srvconn.h>
 #include <thylacine/vma.h>
+#include <thylacine/voucher.h>
 #include <thylacine/weft.h>
 
 #include "../arch/arm64/mmu.h"
@@ -5253,6 +5255,13 @@ void exits_note(const char *name) {
     exits_signalled(sig, name);
 }
 
+void proc_vouchers_end(struct Proc *p) {
+    struct voucher_maker *m = __atomic_exchange_n(&p->voucher_maker, NULL, __ATOMIC_ACQ_REL);
+    if (!m) return;
+    srvconn_vouchers_end(m);
+    voucher_maker_unref(m);
+}
+
 // What a Proc's death owes before the ZOMBIE a reaper waits for, run by the
 // last live thread once, on either exit path, in the RUNNING+ALIVE window.
 // Never earlier: a thread that is not the last may leave a Proc that lives on,
@@ -5271,6 +5280,7 @@ static void proc_exit_last_out(struct Proc *p, bool close) {
         exit_close_test_window();
         proc_close_handles_at_exit(p);
     }
+    proc_vouchers_end(p);
     weft_share_release_owner(p);
 }
 

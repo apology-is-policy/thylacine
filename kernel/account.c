@@ -105,7 +105,7 @@ void account_unref(struct MemoryAccount *a) {
         if (was != 1u) return;
         struct MemoryAccount *parent = a->parent;
         for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) {
-            if (__atomic_load_n(&a->used[cls], __ATOMIC_RELAXED) != 0u)
+            if (__atomic_load_n(&a->used[cls], __ATOMIC_RELAXED) != 0u || a->reserved[cls] != 0u)
                 __atomic_fetch_add(&g_account_unpaired, 1u, __ATOMIC_RELAXED);
         }
         // A slot's record holds a reference, so slots still counted here were never refunded.
@@ -225,10 +225,10 @@ void account_query_fill(const struct MemoryAccount *a, struct account_query *q) 
         while (up->limit[cls] == ACCOUNT_LIMIT_NONE && up->parent)
             up = up->parent;
         u64 limit = own_limit(up, cls);
-        u64 used = account_used(up, cls) << PAGE_SHIFT;
+        u64 used = (account_used(up, cls) + up->reserved[cls]) << PAGE_SHIFT;
         u64 room = limit > used ? limit - used : 0;
         q->c[cls].used = account_used(a, cls) << PAGE_SHIFT;
-        q->c[cls].reserved = 0u;
+        q->c[cls].reserved = a->reserved[cls] << PAGE_SHIFT;
         q->c[cls].limit = limit;
         if (room < tightest) {
             tightest = room;
@@ -269,6 +269,11 @@ u32 account_record_version(u64 op, u64 size) {
         return size == sizeof(struct account_child_rec) ? ACCOUNT_VERSION : 0u;
     case ACCOUNT_SET_LIMITS:
         return size == sizeof(struct account_limits_rec) ? ACCOUNT_VERSION : 0u;
+    case VOUCHER_CREATE:
+    case VOUCHER_CLOSE:
+        return size == sizeof(struct account_voucher_rec) ? ACCOUNT_VERSION : 0u;
+    case ALLOCATE_FUNDED:
+        return size == sizeof(struct account_fund_rec) ? ACCOUNT_VERSION : 0u;
     default:
         return 0u;
     }
@@ -283,6 +288,15 @@ bool account_rec_hdr_ok(u64 op, u64 rec_size, const struct account_rec_hdr *h) {
 irq_state_t account_tree_lock(void) { return spin_lock_irqsave(&g_account_tree_lock); }
 void account_tree_unlock(irq_state_t irq) { spin_unlock_irqrestore(&g_account_tree_lock, irq); }
 
+// Whether `a`, which counts `taken` pages, may count `pages` more; under the tree lock. Only a
+// limit that somebody set is asked. An unset one is more than there is and not the pool's size:
+// `used` has the device blocks that never came out of the pool, so at that size it would refuse
+// for memory the pool still has, and the TCB for the reserve that is kept for it.
+static bool limit_fits(const struct MemoryAccount *a, unsigned cls, u64 taken, u64 pages) {
+    u64 limit = a->limit[cls] >> PAGE_SHIFT;
+    return taken <= limit && pages <= limit - taken;
+}
+
 bool account_retain_charge(struct MemoryAccount *a, u64 pages) {
     u64 now = __atomic_add_fetch(&a->used[CLASS_RETAIN], pages, __ATOMIC_RELAXED);
     return now > own_limit(a, CLASS_RETAIN) >> PAGE_SHIFT;
@@ -295,6 +309,42 @@ void account_retain_refund(struct MemoryAccount *a, u64 pages) {
         __atomic_fetch_sub(&a->used[CLASS_RETAIN], pages, __ATOMIC_RELAXED);
 }
 
+// The caller holds the tree lock.
+static void unreserve(struct MemoryAccount *a, unsigned cls, u64 pages) {
+    for (; a; a = a->parent) {
+        if (a->reserved[cls] < pages) {
+            account_count_unpaired();
+            return;
+        }
+        a->reserved[cls] -= pages;
+    }
+}
+
+bool account_reserve(struct MemoryAccount *a, unsigned cls, u64 pages, bool exempt) {
+    bool room = true;
+    irq_state_t s = account_tree_lock();
+    for (const struct MemoryAccount *up = a; up && room; up = up->parent)
+        room = limit_fits(up, cls, account_used(up, cls) + up->reserved[cls], pages);
+    for (struct MemoryAccount *up = a; up && room; up = up->parent)
+        up->reserved[cls] += pages;
+    account_tree_unlock(s);
+    // The pool last and with no lock held: a charge that finds it full reclaims first, which a
+    // request past somebody's limit should not set off. More than the whole pool is nobody's.
+    if (!room || cls != CLASS_ALLOC) return room;
+    if (pages <= capacity_pool_pages() && capacity_charge((u32)pages, exempt)) return true;
+    s = account_tree_lock();
+    unreserve(a, cls, pages);
+    account_tree_unlock(s);
+    return false;
+}
+
+void account_unreserve(struct MemoryAccount *a, unsigned cls, u64 pages) {
+    irq_state_t s = account_tree_lock();
+    unreserve(a, cls, pages);
+    account_tree_unlock(s);
+    if (cls == CLASS_ALLOC) capacity_uncharge((u32)pages);
+}
+
 void account_count_unpaired(void) {
     __atomic_fetch_add(&g_account_unpaired, 1u, __ATOMIC_RELAXED);
 }
@@ -304,6 +354,12 @@ u64 account_unpaired(void) {
 }
 
 #ifdef KERNEL_TESTS
+u64 account_reserved_for_test(const struct MemoryAccount *a, unsigned cls) {
+    irq_state_t s = account_tree_lock();
+    u64 pages = a->reserved[cls];
+    account_tree_unlock(s);
+    return pages;
+}
 void account_unpaired_rewind_for_test(u64 count) {
     __atomic_store_n(&g_account_unpaired, count, __ATOMIC_RELAXED);
 }
@@ -314,17 +370,36 @@ void account_unpaired_rewind_for_test(u64 count) {
 u64 account_pool_share(void) {
     u64 alloc = account_used(&g_account_root, CLASS_ALLOC);
     u64 unpooled = __atomic_load_n(&g_account_unpooled, __ATOMIC_RELAXED);
-    return (alloc > unpooled ? alloc - unpooled : 0u) + account_used(&g_account_root, CLASS_META);
+    irq_state_t s = account_tree_lock();
+    u64 reserved = g_account_root.reserved[CLASS_ALLOC];
+    account_tree_unlock(s);
+    return (alloc > unpooled ? alloc - unpooled : 0u) + reserved +
+           account_used(&g_account_root, CLASS_META);
 }
 
-void account_sponsor_block(struct page *head, struct MemoryAccount *a) {
-    u64 pages = 1ull << head->order;
+// The block's record, once its pages are on the account.
+static void sponsor_mark(struct page *head, struct MemoryAccount *a, u64 pages) {
     account_ref(a);
-    account_charge(a, CLASS_ALLOC, pages);
     if (!(head->flags & PG_USER))
         __atomic_fetch_add(&g_account_unpooled, pages, __ATOMIC_RELAXED);
     head->holder.sponsor = a;
     head->flags |= PG_SPONSORED;
+}
+
+void account_sponsor_block(struct page *head, struct MemoryAccount *a) {
+    u64 pages = 1ull << head->order;
+    account_charge(a, CLASS_ALLOC, pages);
+    sponsor_mark(head, a, pages);
+}
+
+void account_sponsor_reserved(struct page *head, struct MemoryAccount *a) {
+    u64 pages = 1ull << head->order;
+    irq_state_t s = account_tree_lock();
+    unreserve(a, CLASS_ALLOC, pages);
+    account_charge(a, CLASS_ALLOC, pages);
+    account_tree_unlock(s);
+    head->flags |= PG_USER;
+    sponsor_mark(head, a, pages);
 }
 
 // The caller's order is only compared. The block's own is what was charged, and the pool

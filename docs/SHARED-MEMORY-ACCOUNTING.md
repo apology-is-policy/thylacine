@@ -626,7 +626,7 @@ the ledger. It is counted, and the test runner reddens the test it happened unde
 changes when a decision first reads the ledger.
 
 **`ACCOUNT_QUERY` takes the self selector or a `KOBJ_ACCOUNT` handle.** Any other handle is
-`-EBADF`, and the voucher operations are `-EOPNOTSUPP`. An incarnation that is another
+`-EBADF`. The voucher operations are section 17's. An incarnation that is another
 account's is `-ESTALE` (operator vote 76), so a caller can tell a number closed and reused
 under it from a malformed record. 0 on a handle is `-EINVAL`: 0 is the self selector's word.
 
@@ -880,3 +880,100 @@ an offer can outlast its maker's process: the maker's claims keep its account un
 
 A reaper's zero Burrow, which a binding pins in place of a dead server's buffer, has no claim:
 it is the client's private memory, and unmapping it frees its pages whoever pins it.
+
+## 17. MM-2c: vouchers
+
+Section 16's step (c), of section 5's contract and section 13's interface (votes 47, 48 and 77).
+
+### The two ends
+
+A client's end is the byte connection it opened, or any file of a 9P session that runs over a /srv
+connection. The second is what a program usually has: it reaches a service through its session's
+mount and never sees the connection. A session's programs therefore share one, which decides two
+things. The number is 64 random bits and not a counter, or one program could name another's voucher
+to the server and have its memory spent. And a connection takes 64, which bounds what it costs the
+kernel, of which one program may have eight, so that one that forgets to close leaves room for the
+others. That does not hold against a program that forks, whose children count for themselves: they can
+fill the connection, and the next client gets `-ENOSPC` and goes by whatever the service gives a client
+that sends no voucher.
+
+What a program has set aside, over all its connections, is also bounded by its page budget, the
+number that confines it everywhere else. A reservation takes no page, and the account it is made on
+usually has no limit: a program that may hold four megabytes could otherwise set the whole pool aside
+and have every other program's voucher refused. An unconfined program's budget is the pool, as
+section 4 has it. Pages drawn and not yet spent count with it; what was spent does not, since the
+account pays for a block that exists. So this bounds what is set aside at one time, and not what a
+program has had bought for it: that is its account's limit, where one was set. The count is an object of
+its own (`struct voucher_maker`), because a server's draw may outlive the program.
+
+The server's end is an accepted connection, and the caller must be the Proc that posted the
+service, `SYS_SRV_PEER`'s test. The server allocates for itself only: `ALLOCATE_FUNDED` takes the
+self selector, and who pays is the voucher's affair.
+
+### The records
+
+Version 1, the header first, the incarnation the paying account's.
+
+```c
+struct account_voucher_rec { struct account_rec_hdr h; s32 conn; u32 cls; u64 bytes; u64 id; };  /* 48 */
+enum { FUND_WEAVE = 1, FUND_GPU_BO = 2 };
+struct account_fund_rec { struct account_rec_hdr h; s32 conn; u32 kind; u32 rights; u32 pad;
+                          u64 id; u64 size; struct account_outcome out; };                       /* 96 */
+```
+
+`bytes` is what one object of that size takes: the kernel sets the object's blocks aside, the last
+one's rounding included. A client that wants several objects from one voucher asks for the sum of
+theirs. `cls` is `CLASS_ALLOC`, the one class a server can allocate from. The outcome is written when
+the call is refused, with the pages the object would have taken and the pages that were left.
+`limiting_account` stays 0: the server is told why it was refused, and not whose account it was.
+
+### Reserved, drawn, used
+
+`MemoryAccount.reserved[]` is under the tree lock. A reservation looks at every limit on the chain
+and is refused past one, from the start, although (a) to (d) only watch: reserved pages show in
+every query of the chain, so a reservation nobody could refuse would let any program make the
+others read that no room is left.
+
+Then the pages leave the capacity pool, which has its own say (vote 65: a refusal reads every ancestor
+and the pool): it reclaims first, and at its size it refuses everybody but the system. They are the
+pool's until they are given back, or until the block that took them is freed. A server runs as the
+system and its device memory comes out of the reserve, so without this a client could have the reserve
+spent for it, which section 7 forbids. What a server allocates without a voucher stays outside the pool.
+
+An account on which nobody set a limit is not asked. The query shows the pool's size there, and that
+cannot decide: `used` has the device memory in it that never came out of the pool (section 14), so held
+against that size a reservation would be refused while the pool has room for it.
+
+A server's call draws the pages first. They have then left the voucher and are the call's, still
+reserved on the chain, so a close cannot take them and nobody else can. A block that was allocated
+goes from reserved to used in one hold of the tree lock: between two holds another reservation could
+take the room, and the payer would stand past its limit for memory it had set aside. The pages are
+spent once the handle stands. What a refused or smaller allocation leaves goes back to the voucher,
+or to the account when the voucher has ended meanwhile.
+
+### Who ends one
+
+The maker, by its number and its account; the maker's exit, and its exec, since the number died with
+the image; the end of the connection. The object that was paid for stands, charged until it is
+freed. Section 5's expiry is these three: there is no clock.
+
+### What must hold
+
+- **Conserved.** What an account has reserved is what its vouchers and the draws from them hold.
+- **Within the limit.** Reserved and used together, as far as vouchers move them. What a program
+  allocates for itself asks no account, also after (e), which refuses claims and not allocations: its
+  page budget and the pool are what refuse that.
+- **Out of the pool.** What is set aside, drawn or bought is in the pool's count, once.
+- **None after the end.** A connection that has ended has no voucher and takes none.
+- **Bounded per program.** What one program has set aside stays within its page budget.
+
+`specs/voucher.tla` has these with nine faults, each red.
+
+### Owed
+
+The use: libtapestry asks for what a surface takes, sends the number with the surface's creation,
+and tapestryd allocates with it. The retention claim of the server's own handle and mapping stays
+on the server's account for every client's surface; step (e) says what bounds that.
+
+A limit in `CLASS_ALLOC` that also binds what a program allocates for itself. Section 10 puts
+class-aware allocation in MM-2, and none of the steps (a) to (e) has it.

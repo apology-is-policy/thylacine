@@ -65,16 +65,16 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**778 owned · 36 unowned · 814 files (95% owned) · ~13582 unswept lines.**
+**780 owned · 36 unowned · 816 files (95% owned) · ~13582 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **102 files, ~52605 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **103 files, ~52800 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
 | usr/warp-prove | 0 | 1 | 7728 |
 | usr/pouch-hello | 27 | 13 | 2012 |
 | usr/ports | 19 | 5 | 1864 |
-| kernel | 206 | 10 | 1237 |
+| kernel | 208 | 10 | 1237 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
 | usr/libthyla-rs | 38 | 1 | 196 |
 | arch | 41 | 2 | 146 |
