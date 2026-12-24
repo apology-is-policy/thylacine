@@ -19,6 +19,11 @@ code:
   - usr/lib/thylajit/thyla_jit_thunk.h
   - usr/pouch-hello/pouch-hello-jitthunk.c
   - tools/interactive/ls-jsc.exp
+  - tools/webkit-ipc.py
+  - tools/webkit-ipc/hypha-linux.cpp
+  - tools/webkit-ipc/faults.py
+  - tools/webkit-ipc/tests/ipc.cpp
+  - tools/webkit-ipc/tests/loop.cpp
 audit: hard
 guarded-by: [inv-i12]
 validated-by: [prose, gate-interactive]
@@ -429,7 +434,7 @@ callback started it. `wtf/thylacine/HyphaCalls.{h,cpp}` holds the native calls t
 has no function for: make a hypha with a chosen queue, offer, claim, drop, and duplicate
 with fewer rights.
 
-**WebKit's messages over hyphae (B-4, patch 0008, nine files).**
+**WebKit's messages over hyphae (B-4, patch 0008, twelve files).**
 `ConnectionThylacine.cpp` stands where `ConnectionUnix.cpp` stands elsewhere.
 One IPC message is one or more messages of a hypha. Each has a 24-byte header; the first has a
 byte of rights for each attachment and as much of the body as fits in the block size of the
@@ -437,17 +442,34 @@ end (32 KiB), the others have the rest. No body goes in shared memory, where it 
 the sender until a peer takes it. The files are offered first, the first header carries the offer's
 number, and the receiver claims them when the whole message is there. A connection reads and writes
 without waiting, on its own queue. When it is invalidated it sends what it was given before; one that
-has offered files then says that it is closing and keeps its end until the other side is
+has offered files, or whose end a message still holds that nobody has received, then says that it is
+closing and keeps its end until the other side is
 closed, because its offers end with it. That lasts ten seconds at most, and for 32 connections of a
 process at once. A message that cannot be sent, or whose files
 cannot be claimed, ends the connection, so a receiver can see a stream stop early and
-never one with a gap. Want of room (`EMFILE`, `ENOMEM`) is not that: the message waits for up to
-ten seconds, and nothing overtakes it. The side that made the connection reads at most 64 files or
-16 MiB ahead of its receivers (`ConnectionReadAhead`, given back when a decoder goes), so what one
-hostile process sends cannot use up what this one may hold for others. In `Connection.cpp` the patch
-mends two faults of upstream's: an ordinary message with the flag "receive while waiting for a reply"
-made the receiver take a lock that it held, and messages that nobody would receive any more stayed
-after an invalidation. `IPCSemaphoreThylacine.cpp` is a hypha with the smallest queue, a
+never one with a gap.
+
+Files wait at the cost of the side that is trusted less. The client side of a connection claims the files
+of a message when it has read it. The side that made the connection (`m_isServer`) gives the decoder an
+`AttachmentSource`, which here is `WaitingFiles`, and claims when a thread receives the message:
+`Connection::mayReceive` on a thread that waits or belongs to a work queue, `takeFirstIncomingMessage` on
+the dispatcher. The claim is made while the message is still the first of its queue, so nothing overtakes
+it. Want of room (`EMFILE`, `ENOMEM`) leaves it there: the dispatcher does other work and is asked again
+after 1 to 16 ms, for ten seconds at most; a thread that sleeps tries for one second. `WaitingFiles` holds
+the end (`Connection::End`) by reference, and its destructor drops an offer that nobody received.
+`ConnectionUnreceived` counts the bytes that have arrived and not been received, with those of an
+unfinished message and the room for attachments; the share of a message goes with its decoder. At 16 MiB
+the side that made the connection stops reading, unless a thread of its dispatcher waits
+(`SyncMessageState::isWaiting`) or the peer has closed. At each further MiB of any connection the sum over
+all is taken, and past 256 MiB `cutOff()` ends the one that has the most and frees its messages from its
+own queue, without the dispatcher. `maySend` refuses a message of more than 128 MiB or 254 attachments in
+the call that sends it; a reply of that size ends the connection.
+
+In `Connection.cpp` the patch mends four faults of upstream's. An ordinary message with the flag "receive
+while waiting for a reply" made the receiver take a lock that it held. A connection that a message's
+handler invalidated was used through a null pointer when the reply was there too. Messages that nobody
+would receive any more stayed after an invalidation. A connection whose `open()` failed still
+called itself valid. `IPCSemaphoreThylacine.cpp` is a hypha with the smallest queue, a
 signal one byte; the side that made it keeps both ends and signals both ways.
 `SharedMemoryUnix.cpp` makes a read-only handle by taking the write right off, which
 upstream's Unix ports leave open (their bug 131542).
@@ -648,7 +670,7 @@ check with no fault handler and the exit stubs that crashed on a full pool
   `sparse-checkout add`, never `set`, so a directory added by hand survives
   a re-forage.
 - Patch 0008 has never been compiled for the device as part of WebKit. Its evidence is
-  WebKit's own tests on Linux over a stand-in for the calls; `docs/BROWSER-IPC-DESIGN.md`
+  WebKit's own tests and ours on Linux over a stand-in for the calls (`tools/webkit-ipc.py`); `docs/BROWSER-IPC-DESIGN.md`
   section 12 lists what waits for B-5.
 - A long BBQ or OMG loop polls no trap, upstream too (the signal path of
   `VMTraps` handles JS only), so once they run the only way to stop one is to

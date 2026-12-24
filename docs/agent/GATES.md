@@ -291,6 +291,18 @@ make test-loom-client               # or: tools/test-loom-client.sh [--out DIR]
 tools/test-interactive.sh               # full set (or: make test-interactive)
 tools/test-interactive.sh ls-ci         # one scenario by name
 
+# WebKit's message layer over hyphae (port patches 0007 and 0008), under WebKit's own
+# tests of connections, events and streams and ours, with a stand-in for the kernel's
+# calls. Nothing else runs patch 0008 until WebCore is ported (B-5). Two steps: stage
+# where the gathered fork is, build and run on a Linux host with clang 19, ninja, ICU
+# and gtest. Run all four after any change to either patch. Each planted fault names
+# the tests that are for it. A compile takes up to 1 GB, so give the whole a cap.
+# Not a tools/test-*.py: the host checkers' gate would run it on the Mac.
+tools/webkit-ipc.py stage DIR                       # then copy DIR to the Linux host
+python3 DIR/webkit-ipc.py build DIR plain           # and asan, tsan
+python3 DIR/webkit-ipc.py run DIR plain             # and asan, tsan
+python3 DIR/webkit-ipc.py faults DIR
+
 # Signal witness (#200): NAME the sender of the SIGKILL that makes a QEMU vanish
 # with a healthy guest. SIGKILL is uncatchable, so the victim can never report
 # it -- smp-multiboot's arm-2 detector proves THAT it happened but prints
