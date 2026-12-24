@@ -22,6 +22,29 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 22:08Z-22:28Z): limits refuse, and the first program that pays
+
+The memory accounts are whole in the tree (2bf4e84a2, registry 2946): what a fork shares needs no claim
+of its own (44ef91fc0), and a claim past a limit is refused. Neither these two steps nor the vouchers
+have booted; the Mac was others' all this time.
+
+- **Writing the ABI's record down found a gap.** The vault's lint asked for six mirrors and the change
+  note had three. In reading the other three it showed that no header told a programmer what
+  `ACCOUNT_CHILD` does to its caller since the limits bind: nobody can debug it again. All three
+  languages say it now. Its callers today are login, sealed before, joey and a probe, and a child does
+  not inherit the seal.
+- **The merge with main's next branch was rehearsed again** (df8ce18da, outside the tree): six code
+  conflicts for four, a drop that settles by "is this the space's last mapping of the block" beside my
+  batch of what is freed and owed, struct Proc at 560 bytes. It compiles and 182 faults plant. An hour
+  later main's review replaced that part of theirs (fb9ff14a5), so vma.c has to be read once more.
+- **The use is written, on a branch of its own** (corona/fund-weave, d5e1dc154): a program pays for the
+  pixels it has the compositor allocate, by one more word on the ctl line, and no program changes. The
+  one hard place was a hidden pane that comes back at another size: the compositor allocates at the size
+  of that moment, and who pays has to know it first. It now refuses, tells the size, and offers again after
+  the acknowledgement. Host tests with nine planted faults, one of which lived at first: the test's size
+  wrapped around to another huge number. In the guest: not run.
+
+---
 ## 2026-12-24 (corona, 21:32Z-22:06Z): the claims' first boot, and a kernel that was not the one I had built
 
 The committed half of the memory accounts (who can keep shared memory alive, counted once per account)
