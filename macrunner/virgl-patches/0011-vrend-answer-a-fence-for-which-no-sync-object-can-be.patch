@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 11:31:06 +0100
+Subject: [PATCH] vrend: answer a fence for which no sync object can be made
+
+vrend_renderer_create_fence() gave up with ENOMEM, and the caller has nobody
+to tell: the guest's command stays unanswered, and so does every one after
+it. ANGLE makes no EGL sync on a display that it takes for lost. The work is
+waited for with a sync object of OpenGL's own then, and the fence is queued
+as one that is done.
+---
+ src/vrend/vrend_renderer.c | 42 ++++++++++++++++++++++++++++++--------
+ 1 file changed, 34 insertions(+), 8 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 642ca58..f2eca9e 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -399,6 +399,7 @@ struct global_renderer_state {
+    bool use_explicit_locations : 1;
+    /* threaded sync */
+    bool stop_sync_thread : 1;
++   bool fence_without_sync : 1;
+    /* async fence callback */
+    bool use_async_fence_cb : 1;
+ 
+@@ -7263,6 +7264,10 @@ static void vrend_free_sync_thread(void)
+ static void free_fence_locked(struct vrend_fence *fence)
+ {
+    list_del(&fence->fences);
++   if (!fence->glsyncobj) {
++      free(fence);
++      return;
++   }
+ #ifdef HAVE_EPOXY_EGL_H
+    if (vrend_state.use_egl_fence) {
+       virgl_egl_fence_destroy(egl, fence->eglsyncobj);
+@@ -7312,6 +7317,10 @@ static void vrend_free_fences_for_context(struct vrend_context *ctx)
+ 
+ static bool do_wait(struct vrend_fence *fence, bool can_block)
+ {
++   /* made after its work was done: see vrend_renderer_create_fence() */
++   if (!fence->glsyncobj)
++      return true;
++
+ #ifdef HAVE_EPOXY_EGL_H
+    if (vrend_state.use_egl_fence)
+       return virgl_egl_client_wait_fence(egl, fence->eglsyncobj, can_block);
+@@ -11428,6 +11437,20 @@ void vrend_renderer_set_fence_retire(struct vrend_context *ctx,
+    ctx->fence_retire_data = retire_data;
+ }
+ 
++/* glFinish() waits for the commands of the current context, and the guest's
++ * were given in others. A fence of OpenGL's own comes after what they flushed. */
++static void finish_all_contexts(void)
++{
++   GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++   GLenum ret = sync ? GL_TIMEOUT_EXPIRED : GL_WAIT_FAILED;
++
++   while (ret == GL_TIMEOUT_EXPIRED)
++      ret = glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000);
++   if (ret == GL_WAIT_FAILED)
++      glFinish();
++   glDeleteSync(sync);
++}
++
+ int vrend_renderer_create_fence(struct vrend_context *ctx,
+                                 uint32_t flags,
+                                 uint64_t fence_id)
+@@ -11452,11 +11475,19 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
+    }
+    glFlush();
+ 
+-   if (fence->glsyncobj == NULL)
+-      goto fail;
++   /* A fence that is not made is never retired, and a guest that waits for it
++    * waits for good: all of them, since the host retires in order. So the work
++    * is waited for here, and the fence takes its place in the list as one that
++    * has nothing left to wait for. */
++   if (fence->glsyncobj == NULL) {
++      if (!vrend_state.fence_without_sync)
++         virgl_error("Failed to create fence sync object, waiting for the GPU instead\n");
++      vrend_state.fence_without_sync = true;
++      finish_all_contexts();
++   }
+ 
+ #ifdef HAVE_EPOXY_EGL_H
+-   if (vrend_state.use_egl_fence) {
++   if (vrend_state.use_egl_fence && fence->glsyncobj) {
+       int fence_fd = -1;
+       if (virgl_egl_export_fence(egl, fence->eglsyncobj, &fence_fd) &&
+           virgl_fence_set_fd(fence_id, fence_fd))
+@@ -11476,11 +11507,6 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
+    }
+ 
+    return 0;
+-
+- fail:
+-   virgl_error("Failed to create fence sync object\n");
+-   free(fence);
+-   return ENOMEM;
+ }
+ 
+ static bool need_fence_retire_signal_locked(struct vrend_fence *fence,

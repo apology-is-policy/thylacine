@@ -239,6 +239,11 @@ _Static_assert(__builtin_offsetof(struct pollfd, revents) == 6,
 // The subset of bits a caller may request in `events`. POLLERR /
 // POLLHUP / POLLNVAL are output-only — the kernel sets them regardless
 // of `events`. POLLIN / POLLOUT are gated by request.
+//
+// A hang-up is about reading. An object on which a write would fail at once tells a
+// writer so with POLLOUT (a socket: the write answers) or POLLERR (a pipe), and never
+// with POLLHUP alone, because select puts POLLHUP in its read set only. What says POLLHUP
+// alone to a writer is an open file that no write can use, and it says so for good.
 #define POLL_REQUESTABLE     (POLLIN | POLLOUT)
 #define POLL_OUTPUT_ONLY     (POLLERR | POLLHUP | POLLNVAL)
 

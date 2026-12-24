@@ -10,7 +10,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Native ceiling 145
 
@@ -769,6 +769,13 @@ as in Linux's `core_sys_select`. The kernel reads and writes `vivarium_fdset_byt
 of each set and no more, whichever buffer it uses. The device witness is `viv-pheno-probe`'s
 `wide` mode, which joey runs at every boot: a native program holds a file at number 1500, becomes
 a Linux program by `execve`, and asks `pselect6` about it.
+
+**pselect6 waits for a bit.** `viv_select_wait` polls, and an fd that answers and sets no bit
+leaves the wait (`vivarium_select_drop_answered`): it said `POLLHUP` alone to a writer, and no
+hang-up is taken back (ARCH 23.3). The wait goes on for the others, and for what is left of the
+time by the clock. Each round drops one fd at least, so there are at most `POLL_MAX_NFDS` of
+them, whatever a server answers. The caller's signal mask holds over all rounds. Tests:
+`poll.select_waits_past_a_hangup`, and `viv-pheno-probe` L375 and L376.
 
 **A descriptor that cannot be made says why.** `socket`, `accept`, `dup`, `F_DUPFD`, `dup3` and
 `pipe2` pass the table's own answer up: EMFILE at the limit, ENOMEM when no page is left for a

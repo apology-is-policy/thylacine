@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 11:31:06 +0100
+Subject: [PATCH] vrend: do not retire a fence through a context that is gone
+
+The sync thread read fence->ctx before it waited, and called the context's
+fence_retire after the wait. A context that was destroyed in between was
+freed: vrend_free_fences_for_context() set fence->ctx to NULL, which nobody
+read again with the async fence callback. A guest that destroys a context
+while a fence of its own ring is under way so had a function pointer called
+out of freed memory.
+
+The thread reads fence->ctx after the wait, and holds fence_mutex until the
+call is over. The callback runs with that mutex held now: it may not make a
+fence or destroy a context.
+
+A context that is destroyed also no longer takes another one's fence with
+it: the mark was set whichever context the fence belonged to.
+---
+ src/vrend/vrend_renderer.c | 32 ++++++++++++++------------------
+ 1 file changed, 14 insertions(+), 18 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index aca71bb..b05da9a 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -7292,7 +7292,7 @@ static void vrend_free_fences_for_context(struct vrend_context *ctx)
+          if (fence->ctx == ctx)
+             free_fence_locked(fence);
+       }
+-      if (vrend_state.fence_waiting) {
++      if (vrend_state.fence_waiting && vrend_state.fence_waiting->ctx == ctx) {
+          /* mark the fence invalid as the sync thread is still waiting on it */
+          vrend_state.fence_waiting->ctx = NULL;
+       }
+@@ -7353,22 +7353,15 @@ static int signal_event(void)
+ 
+ static void wait_sync(struct vrend_fence *fence)
+ {
+-   struct vrend_context *ctx = fence->ctx;
+-
+    bool signal_poll = atomic_load(&vrend_state.has_waiting_queries);
+    do_wait(fence, /* can_block */ true);
+ 
+-   mtx_lock(&vrend_state.fence_mutex);
+-   if (vrend_state.use_async_fence_cb) {
+-      /* to be able to call free_fence_locked without locking */
+-      list_inithead(&fence->fences);
+-   } else {
++   if (!vrend_state.use_async_fence_cb) {
++      mtx_lock(&vrend_state.fence_mutex);
+       list_addtail(&fence->fences, &vrend_state.fence_list);
+-   }
+-   vrend_state.fence_waiting = NULL;
+-   mtx_unlock(&vrend_state.fence_mutex);
++      vrend_state.fence_waiting = NULL;
++      mtx_unlock(&vrend_state.fence_mutex);
+ 
+-   if (!vrend_state.use_async_fence_cb) {
+       if (signal_event())
+          perror("failed to write to eventfd\n");
+       return;
+@@ -7398,14 +7391,17 @@ static void wait_sync(struct vrend_fence *fence)
+       } while (vrend_state.polling && ret);
+    }
+ 
+-   /* vrend_free_fences_for_context might have marked the fence invalid
+-    * by setting fence->ctx to NULL
++   /* vrend_free_fences_for_context marks the fence invalid by setting
++    * fence->ctx to NULL, up to here. The context is freed after that, so the
++    * mutex is held until the call into it is over.
+     */
+-   if (ctx) {
+-      ctx->fence_retire(fence->fence_id, ctx->fence_retire_data);
+-   }
+-
++   mtx_lock(&vrend_state.fence_mutex);
++   if (fence->ctx)
++      fence->ctx->fence_retire(fence->fence_id, fence->ctx->fence_retire_data);
++   vrend_state.fence_waiting = NULL;
++   list_inithead(&fence->fences);
+    free_fence_locked(fence);
++   mtx_unlock(&vrend_state.fence_mutex);
+ 
+    if (signal_poll)
+       mtx_unlock(&vrend_state.poll_mutex);

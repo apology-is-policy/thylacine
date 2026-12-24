@@ -29,7 +29,7 @@ validated-by: [prose, gate-smp]
 locks: [lock-pouch-sock-table]
 design: ["docs/POUCH-DESIGN.md", "docs/NET-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -316,7 +316,11 @@ round against this surface before it had a node).
   `FD_SET` guard below stops the store. The answer is the number of bits set,
   and `POLLHUP` goes to the read set alone (0075), as in the kernel's own
   translator ([[sub-kernel-vivarium]]); `exceptfds` asks for `POLLPRI`, which no
-  object reports, so it never comes back set.
+  object reports, so it never comes back set. An fd that answers and sets no bit,
+  such as a pipe's read end in the write set once its writer has gone, leaves the
+  wait, which goes on for the others and for the rest of the time: 0 is the
+  timeout's answer and nothing else's. A socket pair whose other end has closed is
+  writable, as on Linux, and the write says `EPIPE`.
 - `POUCH_SOCK_MAX` is 8 concurrent sockets per Proc.
 - **A socket fd cannot live in an `fd_set`, and that was a WILD WRITE until
   0039** (audit B-0 r2 F2; pre-existing). The tag makes a socket fd

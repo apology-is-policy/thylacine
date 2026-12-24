@@ -123,6 +123,7 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-24 [[chg-2026-12-24-r42]] — Review round 42: what a borrowed root may not do, and what a stall uses up
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r4-fixes]] — B-4 audit round 4: a hard link is a name too, and SYS_PIPE's errno leaves the kernel
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r5-fixes]] — B-4 audit round 5: a ring's driver sees what a sibling gave back, and an ENTER does not sleep over its own entries
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r6-fixes]] — B-4 audit round 6: the poll thread does not follow its owner's address space, and no ENTER sleeps over what it could take
@@ -130,5 +131,4 @@ Generated — do not edit between the markers (`quaestor render`).
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r8]] — B-4 audit round 8: clean; the threaded ring model sees every reason for the second kick
 - 2026-12-23 [[chg-2026-12-23-hidden-helper]] — The Mac app starts its guest itself: our QEMU, in a hidden helper
 - 2026-12-23 [[chg-2026-12-23-loom-host-models]] — Loom's ring code runs under real threads on the host, on every build
-- 2026-12-23 [[chg-2026-12-23-loom-ring-ops]] — A Loom ring's operations are its own, and as many as its completion queue has entries
 <!-- generated:end -->

@@ -4646,6 +4646,7 @@ struct AddrSpace;
 struct Burrow;
 struct KObj_PCI;
 struct Proc;
+struct pollfd;
 struct spawn_allowance;
 struct srv_route;
 
@@ -4653,7 +4654,7 @@ struct srv_route;
 // The in-kernel tests' reach into syscall.c (.claude/rules/kernel-code.md,
 // "Cross-file declarations"): hooks compiled only with the tests, and
 // functions that are static in a production build (VISIBLE_IF_KERNEL_TESTS).
-void apply_spawn_perms(struct Proc *p, u32 perm_flags);
+bool apply_spawn_perms(struct Proc *p, u32 perm_flags);
 u64 burrow_lazy_len_from_args(u64 x0, u64 x1, u64 flags, u64 fd_raw);
 s64 exec_claim_or_drop_for_test(struct Proc *p, struct AddrSpace *nas, struct Spoor *exe);
 s64 hostmem_refcount_query(struct Proc *p, u64 va, u64 len);
@@ -4882,6 +4883,8 @@ s64 sys_umask_handler(u64 a0, u64 a1, u64 a2, u64 a3);
 s64 sys_wstat_spoor_for_proc(struct Proc *p, struct Spoor *c,
                              u32 valid, u32 mode, u32 uid, u32 gid,
                              const struct t_timespec *times);
+s64 viv_select_wait(struct Proc *p, struct pollfd *kfds, u32 count, u32 set_bytes,
+                    u8 *rd, u8 *wr, u8 *ex, s32 timeout_ms, u32 *bits);
 s64 viv_umask_for_test(struct Proc *p, u64 mask);
 #endif // KERNEL_TESTS
 

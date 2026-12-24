@@ -51,6 +51,10 @@ pub struct Gpu {
     /// an accepted one is the last word. Kept here, where every scanout
     /// command passes, by the test the broker parks a resource by.
     pub scanout_unsettled: bool,
+    /// The last command to turn the display off was not accepted, and no scanout command
+    /// has been since: what it was to end may still be shown
+    /// (`gpu_api::scanout_off_owed_after`).
+    pub scanout_off_owed: bool,
     pub num_capsets: u32,
     pub capset_blob: alloc::vec::Vec<u8>,
     pub capset_id: u32,
@@ -84,6 +88,7 @@ impl Gpu {
             restores_blank: stats.restores_blank,
             restore_blanked: false,
             scanout_unsettled: false,
+            scanout_off_owed: false,
             num_capsets: info.num_capsets,
             capset_blob: info.capset_blob,
             capset_id: info.capset_id,
@@ -120,9 +125,11 @@ impl Gpu {
     /// A scanout command's verdict, read against its own request's span
     /// (`gpu_api::scanout_unsettled_after`): a stall the broker met between
     /// two requests (its owed-free pass's, its own screen's) staged none of it.
-    fn scanout_answered(&mut self, accepted: bool) {
+    fn scanout_answered(&mut self, resource_id: u32, accepted: bool) {
         self.scanout_unsettled = crate::gpu_api::scanout_unsettled_after(
             self.scanout_unsettled, accepted, self.stalls_begun, self.stalls);
+        self.scanout_off_owed = crate::gpu_api::scanout_off_owed_after(
+            self.scanout_off_owed, accepted, resource_id == 0);
         if accepted { self.restore_blanked = false; }
     }
     /// The broker's count of display events as of its last reply of any kind:
@@ -256,7 +263,7 @@ impl Gpu {
     }
     pub fn set_scanout(&mut self, resource_id: u32, w: u32, h: u32) -> Result<(), Error> {
         let r: Result<(), Error> = self.invoke(Request::SetScanout { resource_id, w, h }).unwrap_or(Err(Error::Hardware));
-        self.scanout_answered(r.is_ok());
+        self.scanout_answered(resource_id, r.is_ok());
         r
     }
     pub fn cursor(&mut self, shape: u8, scale: u16, x: u32, y: u32, visible: bool) -> Result<(), Error> {
@@ -264,12 +271,12 @@ impl Gpu {
     }
     pub fn set_scanout_blob(&mut self, resource_id: u32, w: u32, h: u32, format: u32, stride: u32) -> Result<(), Error> {
         let r: Result<(), Error> = self.invoke(Request::SetScanoutBlob { resource_id, w, h, format, stride }).unwrap_or(Err(Error::Hardware));
-        self.scanout_answered(r.is_ok());
+        self.scanout_answered(resource_id, r.is_ok());
         r
     }
     pub fn set_scanout_blob_then_flush(&mut self, resource_id: u32, w: u32, h: u32, format: u32, stride: u32) -> Result<(), Error> {
         let r: Result<(), Error> = self.invoke(Request::SetScanoutBlobThenFlush { resource_id, w, h, format, stride }).unwrap_or(Err(Error::Hardware));
-        self.scanout_answered(r.is_ok());
+        self.scanout_answered(resource_id, r.is_ok());
         r
     }
     /// Refused as `mint_host3d_ring` is.

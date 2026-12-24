@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -141,7 +141,7 @@ On return `stalk_unwind` clunks every trail ancestor exactly once; the
 quarry is popped first so it is never double-clunked; the `fail:` path
 clunks the quarry (if popped) then unwinds. Zero real components (`"/"`,
 `"."`, a netted-out `..` run) mint the quarry via `clone_walk_zero(start)`
-(for `STALK_STAT`, which only asks for its metadata, `spoor_lend(start)`)
+(for `stalk_stat`, which only asks for its metadata, `spoor_lend(start)`)
 — Plan 9 cclone: clone + 0-element walk so dev9p allocates a fresh fid
 (9P forbids Twalk from an opened fid). `clone_walk_zero` validates
 `w->nqid == 0` with the same rigor as the main loop (RW-4 R1-F1,
@@ -251,12 +251,16 @@ crossed Spoor takes the MOUNT-POINT's namespace name via
 A root that stays on the trail, a union member's root while it is searched, and a
 quarry whose metadata alone is wanted are LENT ([[sub-kernel-spoor]]): they stand
 on the source's fid, so a lookup binds nothing on its way through a mount, neither
-meets the Proc's fid share nor costs a clone and its Tclunk. A root that leaves the
+meets the Proc's fid share nor costs a clone and its Tclunk. A path with a `..`, with a
+`.` after a name, or of more than 16 names is not walked in one go, and binds where it is
+taken up again. Only `stalk_stat` gets a lent quarry (`lend_quarry`: the amode and the sink
+for the metadata); `STALK_STAT` through `stalk`, which returns a Spoor, is `STALK_WALK`
+(until 2026-12-24 that one was lent as well; it had no caller). A root that leaves the
 resolver is cloned (`clone_walk_zero`): the final cross of every other amode, a
 union member that is opened or handed out, and a lent root that a `..` pops back to,
 which is cloned as it becomes the quarry. Two sources are always cloned: one that is
-an opened file, and one that its Dev does not lend (`Dev.lends`: a dead 9P session's,
-and every other Dev's). `stalk_cross_mounts`, the
+an opened file, and one that its Dev does not lend (`Dev.lends`: that of a 9P server that
+has gone, and every other Dev's). `stalk_cross_mounts`, the
 public entry, always clones.
 
 ### Union resolution (the UM arc)
@@ -952,8 +956,9 @@ authoritative audit-trigger copy):
   (crossing is never the Dev's decision).
 - **No lent Spoor leaves the resolver**, and none is opened: `stalk_stand_on` with
   `lend` only where the result is walked from, searched or asked for its metadata; a
-  popped quarry with a lender is cloned first. A leak shows at once, since
-  `spoor_fd_ref` and `spoor_keep` extinct on one. Pinned by
+  popped quarry with a lender is cloned first, and `open_cached`, which keeps the
+  directory it is given, keeps the lender ([[sub-kernel-ninep-dev9p]]). A leak is an
+  extinction, since `spoor_fd_ref` and `spoor_keep` refuse one. Pinned by
   `stalk.crossed_answer_fid`, with `stalk.cross_takes_no_fid` for the other
   side (nothing cloned that need not be) and `stalk.cross_parity` for the batched
   walk and the walk by single names landing in one place, under one name.

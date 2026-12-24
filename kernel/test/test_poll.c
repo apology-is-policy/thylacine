@@ -247,6 +247,69 @@ void test_poll_block_then_wake_pollin(void) {
     drop_test_proc(p);
 }
 
+// A select for writing on a pipe's read end, whose writer has gone, hears a hang-up and
+// nothing about writing. It goes on waiting: 0 is the timeout's answer, and a caller with no
+// timeout that got it would ask again at once, for ever.
+static hidx_t       g_sel_gone, g_sel_other;
+static volatile s64 g_sel_rc;
+static u32          g_sel_bits;
+static u8           g_sel_rd[8], g_sel_wr[8];
+
+static void sel_run(s32 timeout_ms) {
+    struct pollfd q[2] = {
+        { .fd = g_sel_gone,  .events = POLLOUT, .revents = 0 },
+        { .fd = g_sel_other, .events = POLLIN,  .revents = 0 },
+    };
+    for (u32 i = 0; i < sizeof(g_sel_rd); i++) g_sel_rd[i] = g_sel_wr[i] = 0xFF;
+    g_sel_bits = 99;
+    s64 rc = viv_select_wait(g_pollee_proc, q, 2, sizeof(g_sel_rd), g_sel_rd, g_sel_wr,
+                             NULL, timeout_ms, &g_sel_bits);
+    __atomic_store_n(&g_sel_rc, rc, __ATOMIC_RELEASE);
+}
+
+static void sel_forever_entry(void *arg) {
+    (void)arg;
+    sel_run(-1);
+}
+
+void test_poll_select_waits_past_a_hangup(void) {
+    struct Proc *p = make_test_proc();
+    struct Spoor *rd = NULL, *wr = NULL, *rd2 = NULL, *wr2 = NULL;
+    TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "the pipe that hangs up");
+    TEST_EXPECT_EQ(pipe_create(&rd2, &wr2), 0, "the other pipe");
+    g_pollee_proc = p;
+    g_sel_gone    = install_spoor(p, rd, RIGHT_READ);
+    hidx_t hwr    = install_spoor(p, wr, RIGHT_WRITE);
+    g_sel_other   = install_spoor(p, rd2, RIGHT_READ);
+    hidx_t hwr2   = install_spoor(p, wr2, RIGHT_WRITE);
+    TEST_ASSERT(g_sel_gone >= 0 && hwr >= 0 && g_sel_other >= 0 && hwr2 >= 0, "installed");
+    TEST_ASSERT(g_sel_gone < 64 && g_sel_other < 64, "both fit the sets");
+    TEST_EXPECT_EQ(handle_close(p, hwr), 0, "the writer goes");
+
+    u64 t0 = timer_now_ns();
+    sel_run(40);
+    TEST_ASSERT(timer_now_ns() - t0 >= 20000000ull, "the wait lasts, though one of the two answers");
+    TEST_EXPECT_EQ(g_sel_rc, 0L, "and ends without an error");
+    TEST_EXPECT_EQ((long)g_sel_bits, 0L, "with no bit");
+    TEST_ASSERT(g_sel_rd[0] == 0 && g_sel_wr[0] == 0, "and clear sets");
+
+    g_sel_rc = -999;
+    TEST_ASSERT(test_dying_start(&g_poll_slot, sel_forever_entry, NULL, /*dead_now=*/false),
+                "start one with no timeout");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot), "it sleeps");
+    static const u8 byte = 0x5A;
+    TEST_EXPECT_EQ(wr2->dev->write(wr2, &byte, 1, 0), 1L, "a byte for the other");
+    TEST_YIELD_UNTIL(__atomic_load_n(&g_sel_rc, __ATOMIC_ACQUIRE) != -999);
+    TEST_EXPECT_EQ(g_sel_rc, 0L, "it wakes");
+    TEST_EXPECT_EQ((long)g_sel_bits, 1L, "with one bit");
+    TEST_ASSERT(g_sel_rd[g_sel_other / 8] == (u8)(1u << (g_sel_other % 8)), "the other's, to read");
+    TEST_ASSERT(g_sel_wr[g_sel_gone / 8] == 0, "and the hung-up one is not writable");
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
+
+    drop_test_proc(p);
+}
+
 void test_poll_pollhup_on_close_write_end(void) {
     struct Proc *p = make_test_proc();
     struct Spoor *rd = NULL, *wr = NULL;

@@ -1475,11 +1475,12 @@ static int dev9p_walk_reason(int rc) {
     return (rc == -T_E_NOSYS || rc == -T_E_OPNOTSUPP) ? -T_E_IO : rc;
 }
 
-// A walk binds a fid, and only that, while the session lives. On a dead one it fails and
-// says why, where the Larder would still answer for the server.
+// A walk binds a fid, and only that, while its server is there. Of one that has gone it fails
+// and says why, where the Larder would still answer; and that walk is what finds out, since a
+// session latches its death only when it sends or reads.
 static bool dev9p_lends(struct Spoor *c) {
     struct dev9p_priv *p = priv_of(c);
-    return p && !p9_client_is_dead(p->client);
+    return p && !p9_client_is_gone(p->client);
 }
 
 static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
@@ -2388,8 +2389,10 @@ static struct Spoor *dev9p_open_cached(struct Spoor *c, const char *const *names
     np->co_nname     = (u8)nname;
     np->co_start     = NULL;
     if (conames) {
-        spoor_ref(c);
-        np->co_start = c;
+        // A lent base goes back when the resolver is done: what the open keeps is its lender,
+        // whose fid it is.
+        np->co_start = c->lender ? c->lender : c;
+        spoor_ref(np->co_start);
     }
     np->lock_gen     = cogen;
     np->lock_ident   = coident;

@@ -1,0 +1,392 @@
+From 734582ff92cfa82b5a53b1a5987fa361878275ce Mon Sep 17 00:00:00 2001
+From: Michal Frdlik <michaelf.ms@gmail.com>
+Date: Wed, 23 Dec 2026 10:14:07 +0100
+Subject: [PATCH] thylacine winsys: ask again for what a GPU stall refuses
+
+The server answers EAGAIN when other clients' work keeps a request from
+the device: the fenced lane is full, or the engine is stalled behind
+that work. The GL and the Venus submit asked 64 times with a bare yield
+between, which is over in no time, while a stall lasts for hundreds of
+milliseconds and sometimes for seconds. A refused submission then
+latched the connection, and the program had no GPU for the rest of its
+life. The context, the buffers, the rings, the memory and the images
+were not asked for again at all.
+
+warp_again() waits by the clock: 64 yields first, since a full lane is
+gone in no time, then sleeps of 1 to 20 ms, for up to 35 s. A stall ends
+by itself within 30 s, in the engine's revival or its death, and death
+answers EIO.
+
+A create3d that was refused has used up its buffer record, so both are
+asked for again. mem/new and img/new read a last EAGAIN as nothing
+installed, so the client may use its handle again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01U4k41bR7Cvc7jZ1iznAXWU
+---
+ .../winsys/virgl/thylacine/warp_client.c      | 167 +++++++++++++-----
+ .../winsys/virgl/thylacine/warp_client.h      |  21 +++
+ src/virtio/vulkan/vn_renderer_thylacine.c     |  12 +-
+ 3 files changed, 147 insertions(+), 53 deletions(-)
+
+diff --git a/src/gallium/winsys/virgl/thylacine/warp_client.c b/src/gallium/winsys/virgl/thylacine/warp_client.c
+index 03c05e0..ca31c06 100644
+--- a/src/gallium/winsys/virgl/thylacine/warp_client.c
++++ b/src/gallium/winsys/virgl/thylacine/warp_client.c
+@@ -11,6 +11,7 @@
+ #include <errno.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <time.h>
+ 
+ #include <thyla/syscall.h>
+ 
+@@ -86,25 +87,73 @@ static long long parse_field(const char *s, const char *key)
+    return -1;
+ }
+ 
+-static int write_verb(long root, const char *path, const char *verb)
++#define WARP_AGAIN_YIELDS 64u
++#define WARP_AGAIN_SLEEP_MAX_MS 20u
++
++static uint64_t mono_ms(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
++}
++
++bool warp_again(struct warp_again *a)
++{
++   uint64_t now = mono_ms();
++   if (a->tries == 0)
++      a->since_ms = now;
++   else if (now - a->since_ms >= WARP_AGAIN_BOUND_MS)
++      return false;
++   if (a->tries < WARP_AGAIN_YIELDS) {
++      t_yield();
++   } else {
++      unsigned step = a->tries - WARP_AGAIN_YIELDS;
++      unsigned ms = step < 5 ? 1u << step : WARP_AGAIN_SLEEP_MAX_MS;
++      struct timespec ts = {0};
++      ts.tv_nsec = (long)ms * 1000000L;
++      nanosleep(&ts, NULL); /* cut short by a signal: asked a little early */
++   }
++   a->tries++;
++   return true;
++}
++
++/* One verb, one write. 0, or the negative errno it was refused with. */
++static long write_verb_rc(long root, const char *path, const char *verb)
+ {
+    long fd = open_at(root, path, T_OWRITE);
+    long n;
+    size_t len = strlen(verb);
+    if (fd < 0)
+-      return -1;
++      return fd;
+    n = t_write(fd, verb, len);
+    t_close(fd);
+-   return (n == (long)len) ? 0 : -1;
++   if (n == (long)len)
++      return 0;
++   return n < 0 ? n : -EIO;
++}
++
++static int write_verb(long root, const char *path, const char *verb)
++{
++   return write_verb_rc(root, path, verb) == 0 ? 0 : -1;
+ }
+ 
+-/* Mint via the open+read idiom: reading <dir>/new yields "<id>\n". */
++/* Mint via the open+read idiom: reading <dir>/new yields "<id>\n". The open
++ * is what mints, so a refusal is the open's. */
+ static uint32_t mint_id(long root, const char *path)
+ {
+    char buf[32];
+    uint32_t id = 0;
+    const char *q = buf;
+-   if (open_read_snapshot(root, path, buf, sizeof(buf)) <= 0)
++   struct warp_again again = {0};
++   long fd, n;
++   do {
++      fd = open_at(root, path, T_OREAD);
++   } while (fd == -EAGAIN && warp_again(&again));
++   if (fd < 0)
++      return 0;
++   n = read_snapshot(fd, buf, sizeof(buf));
++   t_close(fd);
++   if (n <= 0)
+       return 0;
+    if (*q < '0' || *q > '9')
+       return 0;
+@@ -215,15 +264,16 @@ static uint64_t inflight_depth(struct warp_conn *w)
+ }
+ 
+ /* The common fenced write: throttle under the per-ctx lane share, retry
+- * E_AGAIN by parking on the fence file (the lane's own back-pressure),
+- * and count the issue on success. Returns the seq or 0. */
++ * E_AGAIN by parking on the fence file (the lane's own back-pressure) or,
++ * with nothing of ours in flight, by warp_again, and count the issue on
++ * success. Returns the seq or 0. */
+ static uint64_t fenced_write(struct warp_conn *w, long fd, const void *buf,
+                              unsigned long len)
+ {
+-   int attempts;
++   struct warp_again again = {0};
+    if (w->wedged)
+       return 0;
+-   for (attempts = 0; attempts < 64; attempts++) {
++   for (;;) {
+       long n;
+       while (inflight_depth(w) >= w->max_inflight) {
+          if (wait_progress(w) < 0)
+@@ -232,21 +282,19 @@ static uint64_t fenced_write(struct warp_conn *w, long fd, const void *buf,
+       n = t_write(fd, buf, len);
+       if (n == (long)len)
+          return ++w->issued;
+-      if (n == -EAGAIN) {
+-         /* Lane momentarily full (another client's chains). If we have
+-          * something in flight, park on it; otherwise the contention is
+-          * foreign and a yield is all we can offer. */
+-         if (inflight_depth(w) > 0) {
+-            if (wait_progress(w) < 0)
+-               return 0;
+-         } else {
+-            t_yield();
+-         }
+-         continue;
++      if (n != -EAGAIN)
++         return 0; /* E_IO (poisoned / engine dead) or transport failure */
++      /* The lane is full of another client's chains, or the engine is
++       * stalled behind them. If we have something in flight, park on it;
++       * it retires whatever stands in the way, and each park uses one up.
++       * Otherwise the contention is foreign, and it ends by the clock. */
++      if (inflight_depth(w) > 0) {
++         if (wait_progress(w) < 0)
++            return 0;
++      } else if (!warp_again(&again)) {
++         return 0;
+       }
+-      return 0; /* E_IO (poisoned / engine dead) or transport failure */
+    }
+-   return 0;
+ }
+ 
+ uint64_t warp_submit(struct warp_conn *w, const uint32_t *dw, uint32_t ndw)
+@@ -292,10 +340,7 @@ uint64_t warp_submit(struct warp_conn *w, const uint32_t *dw, uint32_t ndw)
+ 
+ /* Transfers do not latch the wedge (the driver surfaces each failure
+  * per-call), but the FIRST failure still says so: fenced_write's
+- * attempt-exhaustion and E_IO exits are otherwise silent, and the
+- * #210 clamp deliberately degrades throttling to an E_AGAIN storm --
+- * exactly the world where a transfer burns its attempts and vanishes
+- * (#204 audit F1). */
++ * bound and its E_IO exits are otherwise silent (#204 audit F1). */
+ static void warp_xfer_diag_once(struct warp_conn *w, uint32_t bo,
+                                 const char *stage)
+ {
+@@ -365,8 +410,10 @@ uint32_t warp_bo_create(struct warp_conn *w,
+    char path[64];
+    char verb[192];
+    char info[160];
++   struct warp_again again = {0};
+    uint32_t bo, size;
+    long long rid;
++   long rc;
+ 
+    if (w->wedged)
+       return 0;
+@@ -376,22 +423,25 @@ uint32_t warp_bo_create(struct warp_conn *w,
+    size = *size_inout ? *size_inout : 1;
+    size = (size + (WARP_PAGE - 1)) & ~(WARP_PAGE - 1);
+ 
+-   snprintf(path, sizeof(path), "ctx/%u/bo/new", w->ctx);
+-   bo = mint_id(w->root, path);
+-   if (bo == 0) {
+-      warp_diag_once(w, "bo-mint", target, vformat, width, height,
+-                     last_level, size);
+-      return 0;
+-   }
+-
+-   snprintf(path, sizeof(path), "ctx/%u/bo/%u/ctl", w->ctx, bo);
+    snprintf(verb, sizeof(verb),
+             "create3d %u %u %u %u %u %u %u %u %u %u %u",
+             target, vformat, vbind, width, height, depth, array_size,
+             last_level, nr_samples, flags, size);
+-   if (write_verb(w->root, path, verb) != 0) {
+-      /* The server consumes the mint on a refused create3d (#218):
+-       * nothing lingers in the ctx's bos[] to starve later mints. */
++   do {
++      snprintf(path, sizeof(path), "ctx/%u/bo/new", w->ctx);
++      bo = mint_id(w->root, path);
++      if (bo == 0) {
++         warp_diag_once(w, "bo-mint", target, vformat, width, height,
++                        last_level, size);
++         return 0;
++      }
++      /* The server consumes the mint on a refused create3d (#218), one that
++       * a stall kept included: nothing lingers in the ctx's bos[] to starve
++       * later mints, and asking again mints again. */
++      snprintf(path, sizeof(path), "ctx/%u/bo/%u/ctl", w->ctx, bo);
++      rc = write_verb_rc(w->root, path, verb);
++   } while (rc == -EAGAIN && warp_again(&again));
++   if (rc != 0) {
+       warp_diag_once(w, "create3d", target, vformat, width, height,
+                      last_level, size);
+       return 0;
+@@ -453,7 +503,9 @@ int warp_ring_create_host3d(struct warp_conn *w, uint32_t ridx, uint32_t bytes,
+    char path[64];
+    char verb[48];
+    char info[160];
++   struct warp_again again = {0};
+    long long rid;
++   long rc;
+ 
+    if (w->wedged || w->ctx == 0)
+       return -1;
+@@ -464,7 +516,10 @@ int warp_ring_create_host3d(struct warp_conn *w, uint32_t ridx, uint32_t bytes,
+     * multiple of the page and <= WARP_RING_MAX; the caller rounds up. */
+    snprintf(path, sizeof(path), "ctx/%u/ring/new", w->ctx);
+    snprintf(verb, sizeof(verb), "%u %u host3d", bytes, ridx);
+-   if (write_verb(w->root, path, verb) != 0)
++   do {
++      rc = write_verb_rc(w->root, path, verb);
++   } while (rc == -EAGAIN && warp_again(&again));
++   if (rc != 0)
+       return -1;
+ 
+    /* The res_id the venus stream names (vkCreateRingMESA.resourceId) is read
+@@ -594,6 +649,8 @@ int warp_mem_new(struct warp_conn *w, uint32_t handle, uint32_t bytes,
+     *                   failure (the Twrite never reached the server), the
+     *                   routine -ENOMEM holistic-cap refusal (Rlerror = nothing
+     *                   installed; keeping F2's "cap loop must not burn slots"),
++    *                   an -EAGAIN that outlasted warp_again's bound (a stall
++    *                   kept it from the device: nothing installed either),
+     *                   OR a maybe-installed failure RESOLVED by warp_mem_reclaim
+     *                   (the F9 convergence: server asserted absence or confirmed
+     *                   the teardown -- covers E_IO device faults under global
+@@ -623,13 +680,19 @@ int warp_mem_new(struct warp_conn *w, uint32_t handle, uint32_t bytes,
+    /* Open+write inline (not write_verb) to inspect the failure errno for the
+     * F5/F6 install-state decision above. */
+    {
+-      long fd = open_at(w->root, path, T_OWRITE);
+-      if (fd < 0)
+-         return 1; /* never reached the server -> nothing installed -> free */
++      struct warp_again again = {0};
+       size_t vlen = strlen(verb);
+-      long n = t_write(fd, verb, vlen);
+-      t_close(fd);
++      long n;
++      do {
++         long fd = open_at(w->root, path, T_OWRITE);
++         if (fd < 0)
++            return 1; /* never reached the server -> nothing installed -> free */
++         n = t_write(fd, verb, vlen);
++         t_close(fd);
++      } while (n == -EAGAIN && warp_again(&again));
+       if (n != (long)vlen) {
++         if (n == -EAGAIN)
++            return 1;  /* kept from the device: nothing installed */
+          if (n == -ENOMEM)
+             return 1;  /* holistic-cap refusal: provably nothing installed */
+          if (n == -EINVAL)
+@@ -730,13 +793,19 @@ int warp_img_new(struct warp_conn *w, uint32_t handle, uint32_t width,
+    snprintf(verb, sizeof(verb), "%u %u %u %u %u %llu", handle, width, height,
+             format, stride, (unsigned long long)mem_id);
+    {
+-      long fd = open_at(w->root, path, T_OWRITE);
+-      if (fd < 0)
+-         return 1; /* never reached the server -> nothing installed -> free */
++      struct warp_again again = {0};
+       size_t vlen = strlen(verb);
+-      long n = t_write(fd, verb, vlen);
+-      t_close(fd);
++      long n;
++      do {
++         long fd = open_at(w->root, path, T_OWRITE);
++         if (fd < 0)
++            return 1; /* never reached the server -> nothing installed -> free */
++         n = t_write(fd, verb, vlen);
++         t_close(fd);
++      } while (n == -EAGAIN && warp_again(&again));
+       if (n != (long)vlen) {
++         if (n == -EAGAIN)
++            return 1;  /* kept from the device: nothing installed */
+          if (n == -ENOMEM)
+             return 1;  /* backing-cap refusal: provably nothing installed
+                         * (the server checks taken BEFORE over, F8) */
+diff --git a/src/gallium/winsys/virgl/thylacine/warp_client.h b/src/gallium/winsys/virgl/thylacine/warp_client.h
+index dd854d0..1d0adf0 100644
+--- a/src/gallium/winsys/virgl/thylacine/warp_client.h
++++ b/src/gallium/winsys/virgl/thylacine/warp_client.h
+@@ -52,6 +52,14 @@
+  * routes warp_transfer over a venus conn would make timeline-0 waits return
+  * EARLY -- count its issues into t_issued[0] if that ever changes.
+  *
++ * Asking again. The server answers EAGAIN when other clients' work keeps a
++ * request from the device: the fenced lane is full, or the engine is stalled
++ * behind that work (GPU-DESIGN 4.5.15). Nothing was taken, and the same
++ * request may be granted once the device has caught up, so every op here that
++ * needs the device asks again, by the clock and not by a count of tries: a
++ * stall lasts for hundreds of milliseconds, sometimes for seconds, and a
++ * dropped submission or a refused context costs the program its GPU for good.
++ *
+  * Errors: functions return 0/-1 (or a pointer/NULL); a hard transport
+  * failure or a poisoned context LATCHES the connection (warp_wedged())
+  * so a submit-drop can never silently corrupt downstream rendering.
+@@ -95,6 +103,19 @@ struct warp_conn {
+    bool xfer_warned;  /* one-shot: first failed transfer named */
+ };
+ 
++/* One request that EAGAIN refuses, asked again. Zero it before the first try
++ * and call warp_again after each refusal: it waits (it yields at first, a full
++ * lane being gone in no time, then sleeps, up to 20 ms) and returns true, or
++ * false once WARP_AGAIN_BOUND_MS have passed since the first refusal. A stall
++ * ends by itself, in the engine's revival or, 30 s on, in its death, which
++ * answers EIO; a refusal that still stands after the bound is a fault. */
++#define WARP_AGAIN_BOUND_MS 35000u
++struct warp_again {
++   uint64_t since_ms;
++   unsigned tries;
++};
++bool warp_again(struct warp_again *a);
++
+ /* Connect + mint the context + open the hot fds. Returns 0, or -1 when
+  * /srv/warp is absent, the device is 2D (`virgl 0`), or any mint fails —
+  * the caller falls back (or SKIPs); nothing is left open on failure. */
+diff --git a/src/virtio/vulkan/vn_renderer_thylacine.c b/src/virtio/vulkan/vn_renderer_thylacine.c
+index 5c14e42..43d89a1 100644
+--- a/src/virtio/vulkan/vn_renderer_thylacine.c
++++ b/src/virtio/vulkan/vn_renderer_thylacine.c
+@@ -833,10 +833,12 @@ thylacine_submit(struct vn_renderer *renderer,
+       /* The submit is non-parking (see warp_venus_submit): a full throttle
+        * or lane reports `again`, and the wait runs through the one-parker
+        * cycle -- with our own work in flight its retirement fills the park;
+-       * with none (foreign contention) there is nothing of ours to park on,
+-       * so yield off-mutex and retry. Bounded like fenced_write's loop. */
++       * with none (foreign contention, or an engine stalled behind it) there
++       * is nothing of ours to park on, so wait off-mutex and ask again, by
++       * the clock as fenced_write does. */
++      struct warp_again again = {0};
+       seq = 0;
+-      for (int attempts = 0; attempts < 64; attempts++) {
++      for (;;) {
+          bool retry = false;
+          seq = warp_venus_submit(&tly->warp, batch->cs_data,
+                                  (uint32_t)batch->cs_size, ring, &retry);
+@@ -847,8 +849,10 @@ thylacine_submit(struct vn_renderer *renderer,
+                break;
+          } else {
+             mtx_unlock(&tly->mutex);
+-            thrd_yield();
++            const bool more = warp_again(&again);
+             mtx_lock(&tly->mutex);
++            if (!more)
++               break;
+             (void)warp_fence_refresh(&tly->warp);
+          }
+       }
+-- 
+2.43.0
+

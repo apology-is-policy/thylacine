@@ -399,11 +399,12 @@ static int leg_dupfd(void) {
 }
 
 static int leg_pipe_full(void) {
-    static int held[1024];
+    enum { MOST = 16384 }; /* the largest table a program may have, a system service's */
+    static int held[MOST];
     int n = 0, p[2] = { -1, -1 };
     int fd = open(PROBE, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return fail("pipe-full open");
-    while (n < 1024 && (held[n] = dup(fd)) >= 0) n++;
+    while (n < MOST && (held[n] = dup(fd)) >= 0) n++;
     int full = n >= 2 && errno == EMFILE;
     errno = 0;
     int said = refused(pipe(p), EMFILE) && p[0] == -1 && p[1] == -1;

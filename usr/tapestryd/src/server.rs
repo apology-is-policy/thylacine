@@ -312,7 +312,10 @@ const _: () = assert!(MAX_WARP_MEMS_PER_CTX + WARP_RINGS_PER_CTX + MAX_WARP_IMGS
 // What the broker's ledger holds of this daemon's own: two generations of every surface;
 // for each client's context its two device contexts, its rings in guest memory and two
 // probe pairs, one of them a wedged context's; the convention probe's contexts; and the
-// screens, probes and contexts of the daemon itself.
+// screens, probes and contexts of the daemon itself. It counts what is alive. An entry whose
+// free a stall left owed, and what an earlier compositor left, hold places too, and the
+// margin between this sum and the part is for them; no bound here covers them. A part that
+// is full all the same refuses cleanly, and no program's entries can take this one's places.
 const _: () = assert!(
     2 * MAX_SURFACES * WEAVE_SLOTS as usize
         + MAX_WARP_CTXS * (2 + WARP_RINGS_PER_CTX + 2 * 2)
@@ -321,8 +324,9 @@ const _: () = assert!(
         <= lictor::limits::COMPOSITOR_OBJECTS,
     "the compositor's own objects must fit in the part of the ledger that no program takes"
 );
-/// A client's answer when Lictor did not make a host object. Out of memory says
-/// that nothing was installed, and the client may use its handle again.
+/// A client's answer when the device refused to make a host object. Out of memory
+/// says that nothing was installed, and the client may use its handle again. What a
+/// stall kept from the device is `Comp::mint_errno`'s.
 fn host_mint_errno(e: Error) -> u32 {
     if e == Error::TooManyResources { p9::E_NOMEM } else { E_IO }
 }
@@ -1300,10 +1304,11 @@ const _: () = assert!(
 /// lever has. A stall is engine-wide, so the lever cannot act on its caller's ctx alone the
 /// way `warp-hold` does (#178); it aims at the caller's own next device-context
 /// create, its own ctx's destroy, the free of the next BO it destroys, the device
-/// create of the next BO it builds, or the detach of the next import it withdraws, and
-/// is bounded in count instead, and a client spending the shots denies only the lever.
-/// Eight readback arms of four attempts each: CREATE, DESTROY, FREE, MINT, LINK, AGAIN,
-/// YIELD, APART.
+/// create of the next BO, device memory or presentable it builds, or the detach of the
+/// next import it withdraws, and is bounded in count instead, and a client spending the
+/// shots denies only the lever. Eight readback arms of four attempts each: CREATE,
+/// DESTROY, FREE, MINT, LINK, AGAIN, YIELD, APART. `ring-xproc` spends its own, on a
+/// Venus host's own boot: three builds of four attempts each.
 #[cfg(feature = "test-mode")]
 const TEST_STALL_SHOTS: u8 = 32;
 /// What an armed stall shot meets.
@@ -2239,6 +2244,9 @@ pub struct Comp {
     /// `warp_destroy_owed` runs them once the engine is live (GPU-DESIGN 4.5.15).
     warp_ctx_destroy_owed: [bool; MAX_WARP_CTXS],
     warp_ctx_venus_destroy_owed: [bool; MAX_WARP_CTXS],
+    /// Who asked for each slot when a stall met its create; `None` once a create of it
+    /// succeeds (`warp_ids::waits_for_its_own`).
+    warp_ctx_slot_asker: [Option<u64>; MAX_WARP_CTXS],
     /// The pub each slot last carried (0: none yet), held from reissue while
     /// the slot has a ctx, is condemned, or owes a destroy.
     warp_ctx_slot_pub: [u32; MAX_WARP_CTXS],
@@ -2992,6 +3000,7 @@ impl Comp {
             warp_ctx_venus_vindicate: [false; MAX_WARP_CTXS],
             warp_ctx_destroy_owed: [false; MAX_WARP_CTXS],
             warp_ctx_venus_destroy_owed: [false; MAX_WARP_CTXS],
+            warp_ctx_slot_asker: [None; MAX_WARP_CTXS],
             warp_ctx_slot_pub: [0; MAX_WARP_CTXS],
             warp_owed_incurred: 0,
             warp_owed_ran: 0,
@@ -6753,17 +6762,23 @@ impl Comp {
     /// to scan what is shown. Composed: the screen is bound again, which
     /// nothing else would do -- a display that stays composed never binds
     /// its screen a second time. Direct: the client is asked to draw, and
-    /// its present binds (`scans`). Off: the disable is sent again. Paced
-    /// by `display::Backoff` for as long as it takes.
+    /// its present binds (`scans`). Off: the disable is sent again, whether a
+    /// stall met it or kept it from the device. Paced by `display::Backoff`
+    /// for as long as it takes.
     pub fn bind_pump(&mut self) {
         let owed = match self.scanout {
             Scanout::Composed => !self.composed_bound(),
             Scanout::Direct(_) => self.gpu.scanout_unsettled,
-            // Nothing is meant to be shown. A bind or a disable that was not
-            // answered may leave a picture up all the same; a switch that is
-            // pending binds over it.
-            Scanout::Off => self.gpu.scanout_unsettled && self.pending_direct.is_none(),
-            Scanout::Boot => false,
+            // Nothing is meant to be shown. A disable that was not accepted
+            // leaves the old picture up, and a client whose switch is pending
+            // may never draw over it. A bind that was not answered may have
+            // put one up; that a pending switch does bind over.
+            Scanout::Off | Scanout::Boot => {
+                self.gpu.scanout_off_owed
+                    || (self.scanout == Scanout::Off
+                        && self.gpu.scanout_unsettled
+                        && self.pending_direct.is_none())
+            }
         };
         if !owed {
             self.bind_again.reset();
@@ -6789,7 +6804,7 @@ impl Comp {
                     self.retire(n);
                 }
             }
-            Scanout::Off => {
+            Scanout::Off | Scanout::Boot => {
                 if self.display_disable() {
                     say!("tapestryd: scanout off, late");
                 } else {
@@ -6799,6 +6814,31 @@ impl Comp {
             _ => {
                 let _ = self.composed_bind_holds();
             }
+        }
+    }
+
+    /// A client's answer when a span of requests begun at the stall count `stalls` made
+    /// nothing. E_AGAIN when a stall kept it from the device, or its answer from us: that
+    /// says nothing about what was asked, and once the device has caught up the same
+    /// request may be granted (GPU-DESIGN 4.5.15). Nothing is installed either way.
+    fn mint_errno(&self, stalls: u32, e: Error) -> u32 {
+        match failure_cause(stalls, self.gpu.stalls, self.gpu.engine) {
+            FailureCause::Stall => E_AGAIN,
+            FailureCause::EngineDead | FailureCause::Answer => host_mint_errno(e),
+        }
+    }
+
+    /// `mint_errno` for a blob of the client's own device memory `mem_id` (0: none). The
+    /// host exports a memory object once. A stall that began inside the span leaves a
+    /// create that runs later and uses the export up, though nobody gets the blob, so
+    /// asking again with this `mem_id` is refused for good: E_STALE, and the client
+    /// allocates its memory anew. A request refused before it was sent used nothing up.
+    /// A stall another request met since our last reply moves the count too, and costs
+    /// the client one allocation it could have kept.
+    fn export_errno(&self, stalls: u32, mem_id: u64, e: Error) -> u32 {
+        match self.mint_errno(stalls, e) {
+            E_AGAIN if mem_id != 0 && self.gpu.stalls != stalls => p9::E_STALE,
+            errno => errno,
         }
     }
 
@@ -12278,7 +12318,8 @@ impl Comp {
     /// defers instead of handing the display freed memory. `bound` is
     /// cleared either way: safety rests on the condemn, not the field, and
     /// the stale scanout is harmless (old pixels until `reconcile`
-    /// establishes a new one). Reported HERE rather than at any caller
+    /// establishes a new one, or `bind_pump` has sent the disable again: the
+    /// proxy's `scanout_off_owed`). Reported HERE rather than at any caller
     /// (round-2 F2's rule): a report the callee emits is one no caller can
     /// forget.
     fn display_disable(&mut self) -> bool {
@@ -12336,8 +12377,10 @@ impl Comp {
 
     /// Mint a context for `conn` (one per client -- the I-45 exposure
     /// bound): allocate the slot, CTX_CREATE on the device (virgl-gated by
-    /// the caller), roll the slot back if the device refuses.
-    fn wctx_mint(&mut self, conn: u64) -> Option<u32> {
+    /// the caller), roll the slot back if the device refuses. E_AGAIN when only
+    /// a stall is in the way: of the create, or of a slot whose owed destroy it holds up,
+    /// this connection's own from its last try or, with none free, anyone's.
+    fn wctx_mint(&mut self, conn: u64) -> Result<u32, u32> {
         // Count RETIRING contexts too (round-3 F2): they are still this
         // conn's resources until they finish, and excluding them let one
         // connection mint-poison-destroy in a loop, burning a ctx slot
@@ -12348,24 +12391,36 @@ impl Comp {
             .flatten()
             .any(|c| c.owner_conn == conn)
         {
-            return None; // one ctx per client
+            return Err(p9::E_NOMEM); // one ctx per client
+        }
+        // One slot at a time for one asker: the one its last try left owes a destroy,
+        // which runs once the engine lives.
+        if self.gpu.engine != Engine::Dead
+            && tapestryd::warp_ids::waits_for_its_own(&self.warp_ctx_destroy_owed, &self.warp_ctx_slot_asker, conn)
+        {
+            return Err(E_AGAIN);
         }
         // A slot is reused only once every device context it carried is gone
         // or refused for good: an owed venus destroy holds it too, so the pub
         // it last carried stays held (below) while the broker may name it.
         let slot = (0..MAX_WARP_CTXS).find(|&i| {
             self.warp_ctxs[i].is_none() && !self.warp_ctx_slot_poisoned[i] && !self.warp_ctx_venus_destroy_owed[i]
-        })?;
+        });
+        let Some(slot) = slot else {
+            let owed = (0..MAX_WARP_CTXS)
+                .any(|i| self.warp_ctxs[i].is_none() && (self.warp_ctx_destroy_owed[i] || self.warp_ctx_venus_destroy_owed[i]));
+            return Err(if owed && self.gpu.engine != Engine::Dead { E_AGAIN } else { p9::E_NOMEM });
+        };
         // Heap rows BEFORE any device state (#204): a failed allocation
         // fails the mint with nothing to unwind. The graveyard row is
         // reserved to the full cap here so `warp_park_leaked` -- which has
         // no failure arm by round-6 F1's argument -- never allocates. A
         // mintable slot's row is empty (parked records exist only while
         // the slot is poisoned, and poisoned slots are skipped above).
-        let bos = warp_bo_row()?;
-        let ring_slots = warp_ring_row()?;
-        let mems = warp_mem_row()?;
-        let imgs = warp_img_row()?;
+        let bos = warp_bo_row().ok_or(p9::E_NOMEM)?;
+        let ring_slots = warp_ring_row().ok_or(p9::E_NOMEM)?;
+        let mems = warp_mem_row().ok_or(p9::E_NOMEM)?;
+        let imgs = warp_img_row().ok_or(p9::E_NOMEM)?;
         // The row is empty (len 0), so this guarantees capacity >= the
         // full cap -- a no-op when a reused slot's row kept its capacity.
         debug_assert!(self.warp_ctx_leaked[slot].is_empty());
@@ -12376,7 +12431,7 @@ impl Comp {
             .try_reserve_exact(MAX_WARP_BOS_PER_CTX)
             .is_err()
         {
-            return None;
+            return Err(p9::E_NOMEM);
         }
         let dev_ctx = self.warp_ctx_id(slot);
         #[cfg(feature = "test-mode")]
@@ -12390,11 +12445,13 @@ impl Comp {
             // two requests leaves lictor releasing the id.
             if self.gpu.stalls != self.gpu.stalls_begun || self.gpu.engine == Engine::Dead {
                 self.warp_ctx_slot_poisoned[slot] = true;
+                self.warp_ctx_slot_asker[slot] = Some(conn);
                 self.warp_owe(slot, false);
                 say!("tapestryd: warp ctx slot {} create met a stall -- condemned, its destroy owed", slot);
             }
-            return None;
+            return Err(if self.stall_kept() { E_AGAIN } else { p9::E_NOMEM });
         }
+        self.warp_ctx_slot_asker[slot] = None;
         // Never mint 0: it is `warp_ctx_vindicate`'s "no condemned slot"
         // sentinel, so a wrapped pub_id would make the vindication's
         // `position(|&p| p == 0)` match an arbitrary unrelated slot,
@@ -12510,7 +12567,7 @@ impl Comp {
                 slot
             );
         }
-        Some(pub_id)
+        Ok(pub_id)
     }
 
     /// Mint one 1x1 B8G8R8A8 render target owned by the SERVER, attached to
@@ -13318,6 +13375,12 @@ impl Comp {
             return Err(E_IO);
         }
 
+        // A client asks again and again while a stall stands: no memory is made and
+        // cleared for a create that will not be sent. The stall's end is news, which the
+        // fence pump takes.
+        if self.gpu.engine == Engine::Stalled {
+            return Err(E_AGAIN);
+        }
         let fd = unsafe { t_dma_create_gpu_bo(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
         if fd < 0 {
             self.wbo_diag_once(
@@ -13379,10 +13442,15 @@ impl Comp {
         let res_id = self.res_seq;
         #[cfg(feature = "test-mode")]
         self.test_stall_take(conn, StallAim::Mint);
+        let stalls = self.gpu.stalls;
         if let Err(e) = self.gpu.resource_create_3d(
             payer, res_id, target, format, bind, w, h, d, array, last_level, samples, flags,
         ) {
+            let errno = self.mint_errno(stalls, e);
             unwind(&mut self.gpu, &mut self.va, 0, res_id);
+            if errno == E_AGAIN {
+                return Err(errno);
+            }
             let share = e == Error::TooManyResources;
             self.wbo_diag_once(
                 ctx_pub,
@@ -13396,11 +13464,15 @@ impl Comp {
                 last_level,
                 size,
             );
-            return Err(host_mint_errno(e));
+            return Err(errno);
         }
-        if self.gpu.ctx_attach_resource(dev_ctx, res_id).is_err() {
+        if let Err(e) = self.gpu.ctx_attach_resource(dev_ctx, res_id) {
+            let errno = self.mint_errno(stalls, e);
             // A stalled attach may have linked host-side: detach too.
             unwind(&mut self.gpu, &mut self.va, 2, res_id);
+            if errno == E_AGAIN {
+                return Err(errno);
+            }
             self.wbo_diag_once(
                 ctx_pub,
                 conn,
@@ -13413,14 +13485,14 @@ impl Comp {
                 last_level,
                 size,
             );
-            return Err(E_IO);
+            return Err(errno);
         }
-        if self
-            .gpu
-            .attach_backing(res_id, va, size, 0, size)
-            .is_err()
-        {
+        if let Err(e) = self.gpu.attach_backing(res_id, va, size, 0, size) {
+            let errno = self.mint_errno(stalls, e);
             unwind(&mut self.gpu, &mut self.va, 2, res_id);
+            if errno == E_AGAIN {
+                return Err(errno);
+            }
             self.wbo_diag_once(
                 ctx_pub,
                 conn,
@@ -13433,7 +13505,7 @@ impl Comp {
                 last_level,
                 size,
             );
-            return Err(E_IO);
+            return Err(errno);
         }
 
         let c = self.wctx_mut(ctx_pub, conn).unwrap();
@@ -13703,8 +13775,9 @@ impl Comp {
     /// Lazily create + return this warp ctx's VENUS device-ctx (Model B). The
     /// id is `WARP_VENUS_CTX_BASE + slot` -- a band disjoint by construction
     /// from dev_ctx, the gpu probe ids, COMPOSITOR_CTX, and the conv probes. A
-    /// venus-ctx create failure (a 2D / non-venus device) returns E_IO and
-    /// leaves `venus_ctx` None, so the host3d ring mint fails clean.
+    /// venus-ctx create failure (a 2D / non-venus device) returns E_IO, one a stall
+    /// had a part in E_AGAIN, and leaves `venus_ctx` None, so the host3d ring mint
+    /// fails clean.
     fn wctx_venus_ensure(&mut self, ctx_pub: u32, conn: u64) -> Result<u32, u32> {
         // Ownership + liveness via wctx; the copy ends the borrow before the
         // mutable device call below.
@@ -13714,7 +13787,7 @@ impl Comp {
         }
         let slot = self.wctx_slot(ctx_pub).ok_or(p9::E_NOENT)?;
         if self.warp_ctx_venus_destroy_owed[slot] {
-            return Err(E_IO);
+            return Err(if self.gpu.engine == Engine::Dead { E_IO } else { E_AGAIN });
         }
         let v = self.venus_ctx_id(slot);
         if self.gpu.ctx_create_venus(v).is_err() {
@@ -13723,7 +13796,7 @@ impl Comp {
                 self.warp_owe(slot, true);
                 say!("tapestryd: warp ctx slot {} venus-ctx create met a stall -- its destroy owed", slot);
             }
-            return Err(E_IO);
+            return Err(if self.stall_kept() { E_AGAIN } else { E_IO });
         }
         self.warp_ctxs[slot].as_mut().unwrap().venus_ctx = Some(v);
         Ok(v)
@@ -13753,9 +13826,10 @@ impl Comp {
             self.res_seq = 1;
         }
         let res_id = self.res_seq;
+        let stalls = self.gpu.stalls;
         let hr = match self.gpu.mint_host3d_ring(res_id, venus_ctx, len, 0) {
             Ok(hr) => hr,
-            Err(e) => return Err(host_mint_errno(e)),
+            Err(e) => return Err(self.mint_errno(stalls, e)),
         };
         self.warp_ring_seq = self.warp_ring_seq.wrapping_add(1);
         if self.warp_ring_seq == 0 {
@@ -13841,6 +13915,11 @@ impl Comp {
             }
             return self.wring_install_host3d(ctx_pub, conn, bytes, ridx);
         }
+        // As in `wbo_create`: nothing is made and cleared for a create that will not be
+        // sent.
+        if self.gpu.blob && self.gpu.engine == Engine::Stalled {
+            return Err(E_AGAIN);
+        }
         let fd = unsafe { t_dma_create_gpu_bo(bytes, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
         if fd < 0 {
             return Err(p9::E_NOMEM);
@@ -13880,14 +13959,11 @@ impl Comp {
         let res_id = if self.gpu.blob {
             self.res_seq = self.res_seq.wrapping_add(1);
             let rid = self.res_seq;
-            if self
-                .gpu
-                .create_ring_blob(rid, va, bytes as u32)
-                .is_err()
-            {
+            let stalls = self.gpu.stalls;
+            if let Err(e) = self.gpu.create_ring_blob(rid, va, bytes as u32) {
                 Self::window_unmap(&mut self.va, va, bytes, "warp ring");
                 unsafe { t_close(fd) };
-                return Err(E_IO);
+                return Err(self.mint_errno(stalls, e));
             }
             rid
         } else {
@@ -14321,9 +14397,12 @@ impl Comp {
             self.res_seq = 1;
         }
         let res_id = self.res_seq;
+        #[cfg(feature = "test-mode")]
+        self.test_stall_take(conn, StallAim::Mint);
+        let stalls = self.gpu.stalls;
         let hr = match self.gpu.mint_host3d_ring(res_id, venus_ctx, len, mem_id) {
             Ok(hr) => hr,
-            Err(e) => return Err(host_mint_errno(e)),
+            Err(e) => return Err(self.export_errno(stalls, mem_id, e)),
         };
         // Disclosure floor (the alloc_weave rule): nothing says the host cleared
         // the memory behind a fresh blob, so it could carry a prior client's
@@ -14566,8 +14645,11 @@ impl Comp {
             self.res_seq = 1;
         }
         let res_id = self.res_seq;
+        #[cfg(feature = "test-mode")]
+        self.test_stall_take(conn, StallAim::Mint);
+        let stalls = self.gpu.stalls;
         if let Err(e) = self.gpu.create_presentable(res_id, venus_ctx, len, mem_id) {
-            return Err(host_mint_errno(e));
+            return Err(self.export_errno(stalls, mem_id, e));
         }
         self.warp_img_seq = self.warp_img_seq.wrapping_add(1);
         if self.warp_img_seq == 0 {
@@ -15479,7 +15561,7 @@ impl Comp {
         }
         let what = match aim {
             StallAim::Create => "the next device ctx create",
-            StallAim::Mint => "the BO's create",
+            StallAim::Mint => "the next blob's or BO's create",
             StallAim::Release => "the import's detach",
             _ => "the ctx's destroy",
         };
@@ -15510,8 +15592,8 @@ impl Comp {
         // before any client can resolve it, and its slot is freed on finish.
         const SELFTEST_CONN: u64 = u64::MAX;
         let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
-            Some(p) => p,
-            None => {
+            Ok(p) => p,
+            Err(_) => {
                 say!("tapestryd: warp host3d-ring skipped (no virgl ctx -- 2D device)");
                 return;
             }
@@ -15618,8 +15700,8 @@ impl Comp {
         }
         const SELFTEST_CONN: u64 = u64::MAX;
         let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
-            Some(p) => p,
-            None => return, // 2D device -- warp_host3d_selftest reported it
+            Ok(p) => p,
+            Err(_) => return, // 2D device -- warp_host3d_selftest reported it
         };
         let slot = match self.wctx_slot(ctx_pub) {
             Some(s) => s,
@@ -15673,8 +15755,8 @@ impl Comp {
         }
         const SELFTEST_CONN: u64 = u64::MAX;
         let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
-            Some(p) => p,
-            None => return, // 2D device -- warp_host3d_selftest reported it
+            Ok(p) => p,
+            Err(_) => return, // 2D device -- warp_host3d_selftest reported it
         };
         let slot = match self.wctx_slot(ctx_pub) {
             Some(s) => s,
@@ -15798,8 +15880,8 @@ impl Comp {
         // about the compositor is what its arms actually assert.
         let scanout_before = self.scanout;
         let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
-            Some(p) => p,
-            None => {
+            Ok(p) => p,
+            Err(_) => {
                 say!("tapestryd: warp presentable self-test skipped (no virgl ctx -- 2D device)");
                 return;
             }
@@ -17853,8 +17935,8 @@ impl Conn {
             }
             let conn_id = self.conn_id;
             let id = match comp.wctx_mint(conn_id) {
-                Some(id) => id,
-                None => return self.err(tag, p9::E_NOMEM),
+                Ok(id) => id,
+                Err(e) => return self.err(tag, e),
             };
             let path = make_wctx(id, WFK_CTL);
             self.fids[i] = Some(Fid {
@@ -19413,8 +19495,9 @@ impl Conn {
             if matches!(s, "warp-stall-create" | "warp-stall-destroy" | "warp-stall-free" | "warp-stall-mint" | "warp-stall-release") {
                 // The caller's own next create, which a conn with its one ctx
                 // has none of; its own ctx's destroy; the free of the next BO it
-                // destroys; the device create of the next BO it builds; or the
-                // detach of the next import it withdraws.
+                // destroys; the device create of the next BO, device memory or
+                // presentable it builds; or the detach of the next import it
+                // withdraws.
                 let aim = match s {
                     "warp-stall-create" => StallAim::Create,
                     "warp-stall-destroy" => StallAim::Destroy,
@@ -19942,11 +20025,16 @@ impl Conn {
                 // second stage). Hooked HERE, not per-arm in `wbo_create`, so
                 // the parse/OPNOTSUPP arms that never reach it consume the
                 // mint too; the helper's own guards make the benign
-                // already-built refusal (and a foreign conn's) a no-op.
+                // already-built refusal (and a foreign conn's) a no-op. One a
+                // stall kept (E_AGAIN) consumes it too: a client that asks
+                // again mints again, and one that does not leaves nothing.
                 let ctx_pub = comp.wbo(id, self.conn_id).map(|(c, _)| c.pub_id);
                 let r = self.wbo_ctl_create3d(comp, id, it);
                 if let Err(e) = r {
                     comp.wbo_unmint_refused(id, self.conn_id);
+                    if e == E_AGAIN {
+                        return r;
+                    }
                     // The #198-hunt accounting: EVERY refusal family passes
                     // this chokepoint. A refusal whose record resolved
                     // counts on ITS ctx; one whose record did not (E_NOENT

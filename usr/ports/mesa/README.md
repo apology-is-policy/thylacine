@@ -466,6 +466,28 @@ Three things about that set are not guessable and cost a round each:
     `driver_virgl` links the driver but does not propagate that include
     path, so the target's meson gains `idep_nir_headers`.
 
+- `0024` — ask again for what a GPU stall refuses. While another program's work
+  keeps the GPU busy past tapestryd's deadline, the server answers `EAGAIN`
+  (GPU-DESIGN 4.5.15). The GL and the Venus submit asked 64 times with a bare
+  yield between, and a submission that still failed latched the connection: the
+  program had no GPU for the rest of its life. The context, the buffers, the
+  rings, the memory and the images were not asked for again at all.
+  `warp_again()` waits by the clock instead, for up to 35 s, past the 30 s in
+  which a stall ends. Applied to `5c2dcbd` (0023), the emitted file gives the
+  tree `53d6d7ca33bdf9222966426e77d0cbca55b40b9b`, the commit's own.
+- `0025` — memory whose export a stall used up is made anew. The host exports a
+  Venus memory object once, and a request that a stall met still runs late and uses
+  the export up, so the server answers `ESTALE` for it and not `EAGAIN`.
+  `vkAllocateMemory` allocates again under a new object id, and a swapchain creates
+  the image again, for up to 35 s. The waits for a refused buffer, ring, memory or
+  image let go of the renderer's or the winsys's mutex, so the program's other
+  threads go on. Applied to 0024's tree, the emitted file gives the tree
+  `1f94e52e6b3adc22471febd5f62cd131dceca4d3`, the commit's own.
+
+  **Both are in the archives only once they are built again.** `libOSMesa.a` in
+  `build/clade/gl/` and the Venus set in `build/clade/venus/` hold their own copy
+  of the client, and every program linked from them does too.
+
 ## Refresh — per arc, not "when the fork stops changing"
 
 ```bash

@@ -221,6 +221,30 @@ static void sj_sessions(void *arg) {
 }
 void test_spawn_job_a_session(void) { sj_run(sj_sessions); }
 
+// A child that was to start a session and leads a group by the time it would: another
+// thread of its spawner can do that between its birth and its first step. It gets no
+// session, so it is told not to run. One that leads no group is the control.
+void test_spawn_job_a_refused_session(void) {
+    struct Proc *c = proc_alloc();
+    TEST_ASSERT(c != NULL, "alloc a synthetic child");
+    c->state = PROC_STATE_ALIVE;
+    c->sid  = 0;
+    c->pgid = (u32)c->pid;
+    const bool leads = apply_spawn_perms(c, SPAWN_PERM_SESSION_HANGUP);
+    const u32 sid = c->sid, armed = c->proc_flags & PROC_FLAG_SESSION_HANGUP;
+    c->pgid = 0;
+    const bool follows = apply_spawn_perms(c, SPAWN_PERM_SESSION_HANGUP);
+    const u32 sid2 = c->sid, armed2 = c->proc_flags & PROC_FLAG_SESSION_HANGUP;
+    const u32 pid = (u32)c->pid;
+    c->state = PROC_STATE_ZOMBIE;
+    proc_free(c);
+
+    TEST_ASSERT(!leads, "a child that leads its group is not to run as a session's");
+    TEST_ASSERT(sid == 0 && armed == 0, "it has no session, and no hangup armed");
+    TEST_ASSERT(follows, "control: the same child in its spawner's group");
+    TEST_ASSERT(sid2 == pid && armed2 != 0, "control: it leads a session, with the hangup armed");
+}
+
 // =============================================================================
 // The terminal.
 // =============================================================================

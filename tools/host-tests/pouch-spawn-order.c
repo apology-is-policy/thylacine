@@ -336,7 +336,10 @@ int main(void) {
     reset(); check_attr("locked-program-and-a-group", 0, "/locked", POSIX_SPAWN_SETPGROUP, LIVE_GROUP, EACCES, 1, LIVE_GROUP, "", "/locked");
     reset(); check_attr("locked-program-in-a-new-group", 0, "/locked", POSIX_SPAWN_SETPGROUP, 0, EACCES, 1, 0, "", "");
     reset(); check_attr("locked-program", 0, "/locked", 0, 0, EACCES, 1, -1, "", "");
-    reset(); check_attr("negative-group", 0, "/child", POSIX_SPAWN_SETPGROUP, -5, EINVAL, 1, -5, "", "");
+    reset(); path_action(FDOP_OPEN, 1, "f");
+    check_attr("negative-group-refused-before-an-open", 0, "/child", POSIX_SPAWN_SETPGROUP, -5, EINVAL, 0, -1, "", "");
+    if (opens) { printf("FAIL negative-group-refused-before-an-open: %d opens\n", opens); ++fails; }
+    reset(); check_attr("negative-group-not-asked-for", 0, "/child", 0, -5, 0, 1, -1, "", "");
     reset(); path_action(FDOP_OPEN, 1, "f");
     check_attr("new-session-refused-before-an-open", 0, "/child", POSIX_SPAWN_SETSID | POSIX_SPAWN_SETPGROUP, 0, ENOSYS, 0, -1, "", "");
     if (opens) { printf("FAIL new-session-refused-before-an-open: %d opens\n", opens); ++fails; }

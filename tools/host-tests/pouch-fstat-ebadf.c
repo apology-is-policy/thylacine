@@ -36,8 +36,14 @@ static int g_nkfds, g_fstat_calls, g_fstat_tagged, g_other_calls, g_fcntl_calls;
 
 #define SYS_thyla_fd_devclass 80
 enum { FD_DEAD = 7, FD_FILE, FD_OLD, FD_MASTER, FD_SLAVE, FD_CONS, FD_EACCES, FD_EFAULT, FD_EIO, FD_PAIR, FD_ACCEPTED };
+/* The kernel's answers to the terminal calls, and the group last given. */
+static struct { long acquire, get, set; int gave; } g_tty = { -EINVAL, -EINVAL, -EINVAL, -1 };
 static long harness_sys(long n, long a, long b, long c) {
     (void)c;
+    if (n == SYS_tty_acquire || n == SYS_tty_get_fg || n == SYS_tty_set_fg) {
+        if (n == SYS_tty_set_fg) g_tty.gave = (int)b;
+        return n == SYS_tty_acquire ? g_tty.acquire : n == SYS_tty_get_fg ? g_tty.get : g_tty.set;
+    }
     if (n == SYS_thyla_fd_devclass) {
         if (a >= 0 && (a & POUCH_SOCK_TAG)) ++g_fstat_tagged;
         return a == FD_PAIR ? 'y' : 's';
@@ -180,6 +186,19 @@ static void ioctl_case(const char *name, int fd, int req, int want_rc, int want_
     verdict(name, ok, rc, err);
 }
 
+/* A terminal call on a slave the kernel answers with `acquire`, `get` and `set`. */
+static void tty_case(const char *name, int req, long acquire, long get, long set, int want_errno) {
+    int group = 501;
+    reset();
+    g_tty.acquire = acquire; g_tty.get = get; g_tty.set = set; g_tty.gave = -1;
+    int rc = tested_ioctl(FD_SLAVE, req, &group);
+    int err = errno;
+    int ok = rc == (want_errno == EDOM ? 0 : -1) && err == want_errno && !g_other_calls;
+    if (ok && req == (int)TIOCSPGRP) ok = g_tty.gave == 501;
+    if (ok && req == (int)TIOCGPGRP) ok = group == (rc ? 501 : (int)get);
+    verdict(name, ok, rc, err);
+}
+
 /* A NULL argument: the descriptor and the file are judged before the pointer. */
 static void ioctl_null_case(const char *name, int fd, int req, int want_errno, int want_calls) {
     reset();
@@ -312,6 +331,17 @@ int main(void) {
     ioctl_null_case("gpgrp-null-pts", FD_SLAVE, TIOCGPGRP, EFAULT, 1);
     ioctl_null_case("spgrp-null-dead", FD_DEAD, TIOCSPGRP, EBADF, 2);
     ioctl_null_case("spgrp-null-pts", FD_SLAVE, TIOCSPGRP, EFAULT, 1);
+
+    tty_case("sctty", TIOCSCTTY, 0, -EINVAL, -EINVAL, EDOM);
+    tty_case("sctty-no-leader", TIOCSCTTY, -EACCES, -EINVAL, -EINVAL, EPERM);
+    tty_case("sctty-gone", TIOCSCTTY, -ENOENT, -EINVAL, -EINVAL, ENOENT);
+    tty_case("gpgrp", TIOCGPGRP, -EINVAL, 77, -EINVAL, EDOM);
+    tty_case("gpgrp-anothers-terminal", TIOCGPGRP, -EINVAL, -EACCES, -EINVAL, ENOTTY);
+    tty_case("gpgrp-gone", TIOCGPGRP, -EINVAL, -ENOENT, -EINVAL, ENOENT);
+    tty_case("spgrp", TIOCSPGRP, -EINVAL, 77, 0, EDOM);
+    tty_case("spgrp-group-with-nobody-in-it", TIOCSPGRP, -EINVAL, 77, -EACCES, EPERM);
+    tty_case("spgrp-anothers-terminal", TIOCSPGRP, -EINVAL, -EACCES, -EACCES, ENOTTY);
+    tty_case("spgrp-bad-group", TIOCSPGRP, -EINVAL, 77, -EINVAL, EINVAL);
 
     const int rw = O_RDWR | O_APPEND;
     int on = 1, two = 2, off = 0;

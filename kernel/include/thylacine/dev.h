@@ -311,6 +311,8 @@ struct Dev {
     //     a write-behind leg ended by a caught note or a death, LARDER-DESIGN
     //     12.6), and the caller fails it with that errno. The caller zeroes the
     //     thread's walk_errno before the call.
+    // `c` may be lent (spoor_lend). This is the one hook whose result may hold on to its
+    // base, and what it holds is then the lender, never `c`.
     struct Spoor *(*open_cached)(struct Spoor *c, const char *const *names,
                                  const size_t *name_lens, int nname,
                                  struct t_stat *sts);

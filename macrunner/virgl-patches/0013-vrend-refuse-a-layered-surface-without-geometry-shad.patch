@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 11:31:07 +0100
+Subject: [PATCH] vrend: refuse a layered surface without geometry shaders
+
+glFramebufferTexture() came with geometry shaders, in OpenGL 3.2 and in
+OpenGL ES 3.2 or its extensions. Without them a surface of more than one
+layer had libepoxy look for the function, find none and abort the host.
+---
+ src/vrend/vrend_renderer.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 3195c49..b74ef0b 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -2320,6 +2320,13 @@ int vrend_create_surface(struct vrend_context *ctx,
+    struct vrend_surface *surf;
+    uint32_t ret_handle;
+ 
++   /* More than one layer is attached with glFramebufferTexture(), which comes
++    * with geometry shaders. */
++   if (first_layer != last_layer && !has_feature(feat_geometry_shader)) {
++      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_SURFACE, handle);
++      return EINVAL;
++   }
++
+    surf = CALLOC_STRUCT(vrend_surface);
+    if (!surf)
+       return ENOMEM;

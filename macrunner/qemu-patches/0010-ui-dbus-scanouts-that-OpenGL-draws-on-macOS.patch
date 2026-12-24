@@ -24,12 +24,13 @@ A plain surface goes from its memory as it does without OpenGL.
  include/ui/iosurface-frames.h |  46 +++++
  system/main-xpc.c             |  38 +++-
  ui/dbus-display1.xml          |  42 ++++
- ui/dbus-listener.c            | 180 ++++++++++++++++-
+ ui/dbus-listener.c            | 198 ++++++++++++++++++-
+ ui/dbus.c                     |   8 +
  ui/egl-helpers.c              |  40 ++++
- ui/iosurface-frames.m         | 352 ++++++++++++++++++++++++++++++++++
+ ui/iosurface-frames.m         | 354 ++++++++++++++++++++++++++++++++++
  ui/meson.build                |   6 +
  ui/trace-events               |   3 +
- 9 files changed, 715 insertions(+), 3 deletions(-)
+ 10 files changed, 743 insertions(+), 3 deletions(-)
  create mode 100644 include/ui/iosurface-frames.h
  create mode 100644 ui/iosurface-frames.m
 
@@ -245,7 +246,7 @@ index d96bae2..8517e31 100644
        org.qemu.Display1.Listener.Win32.Map:
  
 diff --git a/ui/dbus-listener.c b/ui/dbus-listener.c
-index 2e2f6ba..542a2c8 100644
+index 2e2f6ba..ab17b3d 100644
 --- a/ui/dbus-listener.c
 +++ b/ui/dbus-listener.c
 @@ -40,6 +40,9 @@
@@ -258,7 +259,7 @@ index 2e2f6ba..542a2c8 100644
  #endif
  #include "trace.h"
  
-@@ -87,6 +90,14 @@ struct _DBusDisplayListener {
+@@ -87,6 +90,16 @@ struct _DBusDisplayListener {
      QemuDBusDisplay1ListenerUnixMap *map_proxy;
      QemuDBusDisplay1ListenerUnixScanoutDMABUF2 *scanout_dmabuf_v2_proxy;
  #endif
@@ -266,6 +267,8 @@ index 2e2f6ba..542a2c8 100644
 +    QemuDBusDisplay1ListenerDarwinIOSurface *iosurface_proxy;
 +    ScanoutTexture texture;   /* backing_id is 0 while a surface is shown */
 +    IOSurfaceFrames *frames;  /* NULL: textures are read back into the surface */
++    uint32_t refused_width;   /* no frames of this size could be made */
++    uint32_t refused_height;
 +    bool frame_waits;         /* the texture has a frame and no surface is free */
 +    egl_fb source;            /* these two for reading back */
 +    egl_fb fb;
@@ -273,7 +276,7 @@ index 2e2f6ba..542a2c8 100644
  
      guint dbus_filter;
      guint32 display_serial_to_discard;
-@@ -115,10 +126,90 @@ static void ddl_discard_cursor_messages(DBusDisplayListener *ddl)
+@@ -115,10 +128,90 @@ static void ddl_discard_cursor_messages(DBusDisplayListener *ddl)
  }
  
  #ifdef CONFIG_OPENGL
@@ -364,7 +367,7 @@ index 2e2f6ba..542a2c8 100644
      ddl_discard_display_messages(ddl);
  
      qemu_dbus_display1_listener_call_disable(
-@@ -249,12 +340,23 @@ static void dbus_update_gl_cb(GObject *source_object,
+@@ -249,12 +342,23 @@ static void dbus_update_gl_cb(GObject *source_object,
  static void dbus_call_update_gl(DisplayChangeListener *dcl,
                                  int x, int y, int w, int h)
  {
@@ -389,7 +392,7 @@ index 2e2f6ba..542a2c8 100644
      glFlush();
  #ifdef CONFIG_GBM
      qemu_console_hw_gl_block(ddl->dcl.con, true);
-@@ -626,6 +728,30 @@ static void dbus_scanout_texture(DisplayChangeListener *dcl,
+@@ -626,6 +730,34 @@ static void dbus_scanout_texture(DisplayChangeListener *dcl,
          egl_fb_setup_for_tex(&ddl->fb, backing_width, backing_height, tex_id, false);
      }
  #endif
@@ -408,19 +411,23 @@ index 2e2f6ba..542a2c8 100644
 +#else
 +    ddl->gl_damage = 0;
 +#endif
-+    if (ddl->iosurface_proxy && !iosurface_frames_fit(ddl->frames, w, h)) {
++    if (ddl->iosurface_proxy && !iosurface_frames_fit(ddl->frames, w, h) &&
++        (w != ddl->refused_width || h != ddl->refused_height)) {
 +        iosurface_frames_free(ddl->frames);
++        ddl->refused_width = ddl->refused_height = 0;
 +        ddl->frames = iosurface_frames_new(w, h, dbus_frame_ready, ddl, &err);
 +        if (!ddl->frames) {
++            /* Perhaps for want of memory: another size is another try. */
 +            warn_reportf_err(err, "dbus: frames are copied by the CPU: ");
-+            g_clear_object(&ddl->iosurface_proxy);
++            ddl->refused_width = w;
++            ddl->refused_height = h;
 +        }
 +    }
 +#endif
  }
  
  #ifdef CONFIG_GBM
-@@ -713,6 +839,12 @@ static void dbus_gl_refresh(DisplayChangeListener *dcl)
+@@ -713,6 +845,12 @@ static void dbus_gl_refresh(DisplayChangeListener *dcl)
  
      qemu_console_hw_update(dcl->con);
  
@@ -433,7 +440,31 @@ index 2e2f6ba..542a2c8 100644
      if (!ddl->ds || qemu_console_is_gl_blocked(ddl->dcl.con)) {
          return;
      }
-@@ -862,6 +994,11 @@ static void dbus_gl_gfx_switch(DisplayChangeListener *dcl,
+@@ -823,11 +961,23 @@ static void dbus_gfx_update(DisplayChangeListener *dcl,
+                             int x, int y, int w, int h)
+ {
+     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
++    int64_t right, bottom;
+ 
+     assert(ddl->ds);
+ 
+     trace_dbus_update(x, y, w, h);
+ 
++    /* The guest names the rectangle, and may name more than there is. */
++    right = MIN((int64_t)x + w, surface_width(ddl->ds));
++    bottom = MIN((int64_t)y + h, surface_height(ddl->ds));
++    x = MAX(x, 0);
++    y = MAX(y, 0);
++    if (x >= right || y >= bottom) {
++        return;
++    }
++    w = right - x;
++    h = bottom - y;
++
+     if (dbus_scanout_map(ddl)) {
+ #ifdef WIN32
+         qemu_dbus_display1_listener_win32_map_call_update_map(
+@@ -862,6 +1012,11 @@ static void dbus_gl_gfx_switch(DisplayChangeListener *dcl,
  
      ddl->ds = new_surface;
      ddl->ds_share = SHARE_KIND_NONE;
@@ -445,7 +476,7 @@ index 2e2f6ba..542a2c8 100644
      if (ddl->ds) {
          int width = surface_width(ddl->ds);
          int height = surface_height(ddl->ds);
-@@ -957,6 +1094,23 @@ dbus_display_listener_dispose(GObject *object)
+@@ -957,6 +1112,23 @@ dbus_display_listener_dispose(GObject *object)
  {
      DBusDisplayListener *ddl = DBUS_DISPLAY_LISTENER(object);
  
@@ -469,7 +500,7 @@ index 2e2f6ba..542a2c8 100644
      qemu_console_unregister_listener(&ddl->dcl);
      g_clear_object(&ddl->conn);
      g_clear_pointer(&ddl->bus_name, g_free);
-@@ -1147,6 +1301,29 @@ dbus_display_listener_setup_shared_map(DBusDisplayListener *ddl)
+@@ -1147,6 +1319,29 @@ dbus_display_listener_setup_shared_map(DBusDisplayListener *ddl)
  #endif
  }
  
@@ -499,7 +530,7 @@ index 2e2f6ba..542a2c8 100644
  static void dbus_display_listener_setup_scanout_dmabuf_v2(DBusDisplayListener *ddl)
  {
  #ifndef WIN32
-@@ -1272,6 +1449,7 @@ dbus_display_listener_new(const char *bus_name,
+@@ -1272,6 +1467,7 @@ dbus_display_listener_new(const char *bus_name,
      trace_dbus_can_share_map(ddl->can_share_map);
      dbus_display_listener_setup_d3d11(ddl);
      dbus_display_listener_setup_scanout_dmabuf_v2(ddl);
@@ -507,6 +538,41 @@ index 2e2f6ba..542a2c8 100644
  
      con = qemu_console_lookup_by_index(dbus_display_console_get_index(console));
      assert(con);
+diff --git a/ui/dbus.c b/ui/dbus.c
+index d93b16e..998a02e 100644
+--- a/ui/dbus.c
++++ b/ui/dbus.c
+@@ -61,6 +61,7 @@ dbus_is_compatible_dcl(DisplayGLCtx *dgc,
+         dcl->ops == &dbus_console_dcl_ops;
+ }
+ 
++#ifndef CONFIG_DARWIN
+ static void
+ dbus_create_texture(DisplayGLCtx *ctx, DisplaySurface *surface)
+ {
+@@ -79,15 +80,22 @@ dbus_update_texture(DisplayGLCtx *ctx, DisplaySurface *surface,
+ {
+     surface_gl_update_texture(ctx->gls, surface, x, y, w, h);
+ }
++#endif
+ 
+ static const DisplayGLCtxOps dbus_gl_ops = {
+     .dpy_gl_ctx_is_compatible_dcl = dbus_is_compatible_dcl,
+     .dpy_gl_ctx_create       = dbus_create_context,
+     .dpy_gl_ctx_destroy      = qemu_egl_destroy_context,
+     .dpy_gl_ctx_make_current = qemu_egl_make_context_current,
++#ifndef CONFIG_DARWIN
++    /*
++     * There the listener takes a surface from memory. It also changes on a
++     * vCPU's thread, which has no context to delete a texture in.
++     */
+     .dpy_gl_ctx_create_texture = dbus_create_texture,
+     .dpy_gl_ctx_destroy_texture = dbus_destroy_texture,
+     .dpy_gl_ctx_update_texture = dbus_update_texture,
++#endif
+ };
+ #endif
+ 
 diff --git a/ui/egl-helpers.c b/ui/egl-helpers.c
 index 04d3def..b6ed8de 100644
 --- a/ui/egl-helpers.c
@@ -567,10 +633,10 @@ index 04d3def..b6ed8de 100644
  int qemu_egl_rn_fd;
 diff --git a/ui/iosurface-frames.m b/ui/iosurface-frames.m
 new file mode 100644
-index 0000000..9e58de6
+index 0000000..ea7b0fe
 --- /dev/null
 +++ b/ui/iosurface-frames.m
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,354 @@
 +/*
 + * OpenGL ES frames for another process, as IOSurfaces
 + *
@@ -650,6 +716,7 @@ index 0000000..9e58de6
 +typedef struct Finished {
 +    IOSurfaceFrames *frames;
 +    uint64_t number;
++    bool drawn; /* false: a later one is, and this one perhaps never was */
 +} Finished;
 +
 +bool (*iosurface_frames_send)(uint32_t id, uint32_t first,
@@ -834,7 +901,7 @@ index 0000000..9e58de6
 +            continue;
 +        }
 +        s->state = SURFACE_FREE;
-+        if (s->number == f->number && frames->ready) {
++        if (s->number == f->number && f->drawn && frames->ready) {
 +            s->state = SURFACE_AWAY;
 +            frames->ready(frames->opaque, s->id);
 +        }
@@ -906,6 +973,7 @@ index 0000000..9e58de6
 +            notifyListener:frames->listener
 +                   atValue:number
 +                     block:^(id<MTLSharedEvent> event, uint64_t value) {
++                         f->drawn = event.signaledValue == f->number;
 +                         aio_bh_schedule_oneshot(qemu_get_aio_context(),
 +                                                 frame_finished, f);
 +                     }];

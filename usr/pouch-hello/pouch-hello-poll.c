@@ -40,6 +40,9 @@
 //   7. a plain file in both sets                           -> expect 2;
 //      a pipe's read end in both, its writer gone          -> expect 1, the
 //      read bit alone (pouch 0075)
+//   8. that read end in the write set alone, for 60 ms     -> expect 0, and
+//      not before the 60 ms; with no timeout and a second pipe that a
+//      thread writes to                                    -> expect 1, its bit
 //
 // fd 1 is the pipe joey relays to the boot-log UART. Output:
 //   pouch-hello-poll: pipe rd=N wr=M
@@ -53,6 +56,7 @@
 //   pouch-hello-poll: select past fd 64 -> 3 (ok)
 //   pouch-hello-poll: select on 65 fds -> EINVAL, on 64 -> 64 (ok)
 //   pouch-hello-poll: select counts bits; a hang-up is not writable (ok)
+//   pouch-hello-poll: select waits on past a hang-up (ok)
 //   pouch-hello-poll: legs=...: exit 0
 //
 // Return non-zero on any failed assertion — joey treats it as a regression.
@@ -68,6 +72,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "pouch-census.h"
@@ -132,6 +137,12 @@ static int late_finish(pthread_t t, int rd, int code) {
         return code;
     }
     return 0;
+}
+
+static void *write_late(void *fd) {
+    usleep(50000);
+    write(*(int *)fd, "x", 1);
+    return NULL;
 }
 
 int main(void) {
@@ -406,8 +417,47 @@ int main(void) {
             fflush(stdout);
             return 30;
         }
-        close(gone[0]);
         printf("pouch-hello-poll: select counts bits; a hang-up is not writable (ok)\n");
+        fflush(stdout);
+
+        // 8. 0 is the timeout's answer and not the hang-up's.
+        struct timespec t0, t1;
+        tv.tv_usec = 60000;
+        FD_ZERO(&wfds);
+        FD_SET(gone[0], &wfds);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        rc = select(gone[0] + 1, NULL, &wfds, NULL, &tv);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        if (rc != 0 || FD_ISSET(gone[0], &wfds) || ms < 30) {
+            printf("pouch-hello-poll: FAIL a hung-up pipe in the write set gave rc=%d w=%d after %ld ms\n",
+                   rc, !!FD_ISSET(gone[0], &wfds), ms);
+            fflush(stdout);
+            return 31;
+        }
+        int late[2];
+        pthread_t th;
+        if (sys_pipe_pair(late) != 0 || pthread_create(&th, NULL, write_late, &late[1]) != 0) {
+            printf("pouch-hello-poll: FAIL third pipe or its thread errno=%d\n", errno);
+            fflush(stdout);
+            return 32;
+        }
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        FD_SET(late[0], &rfds);
+        FD_SET(gone[0], &wfds);
+        rc = select((late[0] > gone[0] ? late[0] : gone[0]) + 1, &rfds, &wfds, NULL, NULL);
+        pthread_join(th, NULL);
+        if (rc != 1 || !FD_ISSET(late[0], &rfds) || FD_ISSET(gone[0], &wfds)) {
+            printf("pouch-hello-poll: FAIL beside a hung-up pipe rc=%d r=%d w=%d\n",
+                   rc, !!FD_ISSET(late[0], &rfds), !!FD_ISSET(gone[0], &wfds));
+            fflush(stdout);
+            return 33;
+        }
+        close(late[0]);
+        close(late[1]);
+        close(gone[0]);
+        printf("pouch-hello-poll: select waits on past a hang-up (ok)\n");
         fflush(stdout);
     }
 

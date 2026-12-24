@@ -71,7 +71,7 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
 
@@ -363,7 +363,8 @@ a display event: a stall at that step must not set the scale to 100
 **What the device scans, as the proxy knows it.** A scanout command whose
 deadline passes may still be executed, and the broker parks its resource for
 that reason (`condemn_if_stalled`). The proxy keeps the other half of the same
-fact for its client: `Gpu::scanout_unsettled`. Each of the three scanout
+fact for its client: `Gpu::scanout_unsettled`, and beside it `Gpu::scanout_off_owed`, that a
+command to turn the display off was not accepted and no scanout command has been since. Each of the three scanout
 commands (`set_scanout`, `set_scanout_blob`, `set_scanout_blob_then_flush`)
 is read against its own request: every reply carries
 the broker's stall count as the request began (`Stats::stalls_begun`) beside

@@ -44,6 +44,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/XPCServices" "$APP/Contents/Resour
 cp "$HERE/app/Info.plist" "$APP/Contents/Info.plist"
 cp "$OUT/app/release/thylacine-mac" "$APP/Contents/MacOS/Thylacine"
 cp -R "$OUT/helper/thylacine-vmm.xpc" "$APP/Contents/XPCServices/"
+# On whose terms the app is, and all that is linked into it. The helper has its own.
+"$OUT/tools/bin/python3" -B "$HERE/licences.py" "$HERE/app/Cargo.toml" "$APP/Contents/Resources/licences"
 [ -z "$guest" ] || "$OUT/tools/bin/python3" -B "$HERE/pack-guest.py" $developer "$guest" "$APP/Contents/Resources/guest"
 dsymutil "$APP/Contents/MacOS/Thylacine" -o "$APP.dSYM"
 strip -S "$APP/Contents/MacOS/Thylacine"

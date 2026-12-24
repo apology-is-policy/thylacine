@@ -46,6 +46,7 @@
 #include <thylacine/page.h>
 #include <thylacine/pci_handle.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>
 #include <thylacine/spoor.h>
 #include <thylacine/srvconn.h>
 #include <thylacine/syscall.h>
@@ -990,9 +991,13 @@ void handle_table_free(struct HandleTable *t) {
     // overtake it.
     // The held count needs no arithmetic here: it goes with the table, after the
     // last release has given its pages back.
-    for (u32 j = 0; j < t->nlockowners; j++)
+    // Each owner costs a walk of every live slot, so a full table with many of them
+    // gives the CPU up in between.
+    for (u32 j = 0; j < t->nlockowners; j++) {
         lock_sync_table(t, t->lockowners[j].spoor, DEV_LOCK_SYNC_RELEASE,
                         /*stop_cancelled=*/false);
+        (void)sched_yield_hint();
+    }
     struct Handle *s;
     for (hidx_t h = 0; (s = handle_next_live(t, &h)) != NULL; h++) {
         if (obj_held_pages(s->kind, s->obj)) {

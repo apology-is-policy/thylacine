@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 11:26:23 +0100
+Subject: [PATCH] virtio-gpu-virgl: bound what a guest has written to the log
+
+virglrenderer has a line for every draw that it drops, and QEMU one for
+every command that it refuses. A guest program decides how many: whoever
+keeps the log of a machine finds nothing else in it. At most ten lines in
+ten seconds are written, and how many were left out.
+---
+ hw/display/virtio-gpu-virgl.c | 50 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 9bda572..b9ef087 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -1033,6 +1033,35 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
+ }
+ #endif
+ 
++/*
++ * Whether a line that the guest had written goes to the log: a program that
++ * draws wrongly has one for each draw, and a log that is bounded would keep
++ * nothing else. Called from virglrenderer's thread as well.
++ */
++static bool guest_may_log(void)
++{
++    static GMutex lock;
++    static int64_t since;
++    static unsigned int lines;
++    int64_t now = g_get_monotonic_time();
++    unsigned int left_out = 0;
++    bool may;
++
++    g_mutex_lock(&lock);
++    if (!since || now - since > 10 * G_USEC_PER_SEC) {
++        left_out = lines > 10 ? lines - 10 : 0;
++        since = now;
++        lines = 0;
++    }
++    may = ++lines <= 10;
++    g_mutex_unlock(&lock);
++    if (left_out) {
++        warn_report("virtio-gpu: %u more lines like the last were left out",
++                    left_out);
++    }
++    return may;
++}
++
+ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+                                       struct virtio_gpu_ctrl_command *cmd)
+ {
+@@ -1125,8 +1154,10 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+         return;
+     }
+     if (cmd->error) {
+-        fprintf(stderr, "%s: ctrl 0x%x, error 0x%x\n", __func__,
+-                cmd->cmd_hdr.type, cmd->error);
++        if (guest_may_log()) {
++            warn_report("%s: ctrl 0x%x, error 0x%x", __func__,
++                        cmd->cmd_hdr.type, cmd->error);
++        }
+         virtio_gpu_ctrl_response_nodata(g, cmd, cmd->error);
+         return;
+     }
+@@ -1435,6 +1466,18 @@ static bool virtio_gpu_virgl_reset(VirtIOGPU *g)
+     return true;
+ }
+ 
++#if VIRGL_CHECK_VERSION(1, 1, 0)
++static void virtio_gpu_virgl_log(enum virgl_log_level_flags level,
++                                 const char *message, void *opaque)
++{
++    int len = strcspn(message, "\n");
++
++    if (level >= VIRGL_LOG_LEVEL_WARNING && guest_may_log()) {
++        warn_report("virglrenderer: %.*s", MIN(len, 300), message);
++    }
++}
++#endif
++
+ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+ {
+     int ret;
+@@ -1483,6 +1526,9 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+     }
+ #endif
+ 
++#if VIRGL_CHECK_VERSION(1, 1, 0)
++    virgl_set_log_callback(virtio_gpu_virgl_log, NULL, NULL);
++#endif
+     ret = virgl_renderer_init(g, flags, &virtio_gpu_3d_cbs);
+     if (ret != 0) {
+         error_report("virgl could not be initialized: %d", ret);

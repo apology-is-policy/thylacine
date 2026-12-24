@@ -3302,6 +3302,12 @@ bool vivarium_pollfds_to_fdset(const struct pollfd *pfds, u32 count,
     return true;
 }
 
+void vivarium_select_drop_answered(struct pollfd *pfds, u32 count) {
+    for (u32 i = 0; i < count; i++) {
+        if (pfds[i].revents != 0) pfds[i].fd = -1;
+    }
+}
+
 // Bounded name compare, the notes.c `notes_name_eq` discipline: stop at
 // NOTE_NAME_MAX so an unterminated 16-byte buffer is still safe to read.
 static bool viv_name_eq(const char *a, const char *b) {

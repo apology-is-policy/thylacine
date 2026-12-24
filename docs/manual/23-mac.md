@@ -17,7 +17,11 @@ ls /mnt/mac/folders
 cp /mnt/mac/folders/work/notes.txt .
 ```
 
-`work` stands for the name of the folder that was shared. When two shared folders have the same name, the second is shown as `work-2`. The characters `/` and `=` in a name are replaced by `-`.
+`work` stands for the name of the folder that was shared. When two shared folders have the same name, the second is shown as `work-2`. The characters `/` and `=`, and line ends, in a name are replaced by `-`.
+
+The folder is the one that was selected, on the disk it was on. If it is replaced by another folder at the same place, that one is found the next time a program looks in `/mnt/mac/folders`. If its disk is taken out, the name stays and leads nowhere until the disk is back. A link put in its place is not followed.
+
+The app's own directory, which holds the guest's disks, cannot be shared. It cannot be entered from a shared folder above it either.
 
 The app remembers the shared folders and shares them again the next time it starts. The guest can read and change a folder's contents from the moment it is shared, with the rights of the Mac's user.
 
@@ -56,7 +60,9 @@ The app does not connect the guest to servers that listen only on the Mac's own 
 | --- | --- |
 | `newns: /mnt/mac not mounted`, followed by a reason, at login | The app was not connected when the session started. The session works without the tree. Log in again once the app is running. |
 | `stale file handle` | The folder is no longer shared, or was shared again or made read-only or writable since the file was opened. Open the file again under its name in `/mnt/mac/folders`. |
-| `permission denied` | The folder is read-only, or the Mac's user has no right to the file. |
+| `permission denied` | The folder is read-only, the Mac's user has no right to the file, or the directory is the app's own. |
+| `no such file or directory` for a shared folder that is listed | Its disk is not connected, or the folder was moved or deleted. Connect the disk, or share the folder again from its new place. |
+| `too many open files in system` | The programs of all sessions, or of this one, have more files of shared folders open than the app allows. Close some. |
 | `input/output error` on every file of `/mnt/mac` | The connection to the app was lost while the session was running. The app connects again by itself, and a new login mounts the tree over the new connection. |
 | `file too large` | More than 16 MiB of text was read from or written to `/mnt/mac/snarf`. |
 
@@ -78,7 +84,7 @@ The app never follows a symbolic link on the Mac while it opens a file. It repor
 
 ### Locks
 
-Programs in the guest can lock files in a shared folder, and their locks exclude each other across all sessions. The app keeps these locks itself. A program on the Mac that locks the same file neither sees them nor is seen by them.
+Programs in the guest can lock files in a shared folder, and their locks exclude each other across all sessions. The app keeps these locks itself, and drops them when the folder is no longer shared. A program on the Mac that locks the same file neither sees them nor is seen by them.
 
 ### When the connection is lost
 

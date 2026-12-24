@@ -146,6 +146,13 @@ struct p9_transport_ops {
     // it. Idempotent and reference-neutral: recv and close still work.
     void (*hangup)(void *ctx);
 
+    // Whether the next send fails at once: the backend is torn or closed, or
+    // nobody is left to read it. For a client about to answer from what it
+    // holds, without a send that would find out. NULL-permitted: a backend that
+    // cannot say reads as gone. Called under the 9P client's c->lock, so it
+    // must not sleep and may take only locks ordered after it.
+    bool (*gone)(void *ctx);
+
     // The instant (timer_now_ns) at which the backend's blocking recv gives
     // up, 0 for none. NULL-permitted: no deadline. While the session is not
     // yet OPEN, a back-pressured frame's wait for room ends there too, so a
@@ -249,6 +256,10 @@ bool p9_transport_send_ready(struct p9_transport *t, size_t need,
 // already let go of what it would hang up. p9_client_close closes under the
 // same c->lock the hangup runs under, so the two never overlap.
 void p9_transport_hangup(struct p9_transport *t);
+
+// The backend's gone. True as well of one that has no such hook, and of a
+// transport that is not OPEN, whose next send is refused here.
+bool p9_transport_gone(struct p9_transport *t);
 
 // The backend's deadline, or 0 when it has none or the transport is CLOSED (a
 // closed transport's next send fails at once, so nothing waits on it).

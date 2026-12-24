@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -535,6 +535,15 @@ seat's that ended on a blank output unsettles it too (R4-F3): the broker counts
 those (`Stats::restores_blank`), every reply carries the count, and the proxy
 marks the scanout unknown on a reply where it moved.
 
+The command that turns the display off is owed on its own (`Gpu::scanout_off_owed`,
+`gpu_api::scanout_off_owed_after`): set when one was not accepted, whatever kept it, and
+cleared by any scanout command that is accepted. `scanout_unsettled` cannot say it. A
+disable sent while the engine is stalled already is refused before it is staged, so the
+count does not move inside it and the flag keeps its value, while the picture that was to go is
+still scanned; and `display_disable` has cleared `bound` by then. `bind_pump` sends the
+disable again while nothing is meant to be shown, also under a pending switch to direct, whose client
+may never draw. Witness: `ls-gpu-stall` leg C.
+
 Round 2 had the compositor keep a flag of its own, set by hand at the three
 places that bind a screen. Round 3 found a fourth bind that nobody had marked:
 the switch to direct binds a client's buffer while the scanout still reads
@@ -899,10 +908,20 @@ open `bo/new` and write a geometry → `Tweft` the BO's `map` fid and
 completions. A `create3d` names the client's process to Lictor as the payer of the
 host memory (`lictor::texture::payer`). Past that program's share it is refused as
 `E_NOMEM` with nothing made (vote M117; [[sub-lictor]]), and the global `ctl` shows the
-share, the whole and the peaks (`tex-share` to `tex-peak-all`). A context's 1024 textures
+share, the whole and the peaks (`tex-share` to `tex-peak-all`). A `ctx/new`, a
+`create3d`, a ring, device memory or a presentable that a stall kept from the device is
+`E_AGAIN` (`Comp::mint_errno`): nothing is installed, no refusal is counted, and the
+client asks again by the clock, from `bo/new` for a `create3d`, whose record is used up
+either way. Device memory or a presentable that names a memory object (`mem_id` not 0) is
+`E_STALE` instead when a stall began inside the request (`Comp::export_errno`): the late
+create uses up the one export the host gives that object, so its client allocates the memory
+anew. While the engine stands stalled no backing is made for a `create3d` or a ring in guest
+memory at all, since a client asks many times. A context's 1024 textures
 and buffers are `lictor::limits::CTX_BUFFERS`, which Lictor sizes its ledger by. The
 daemon's own objects have a part of that ledger that no client's can fill, and an
-assertion beside the caps in `server.rs` adds them up.
+assertion beside the caps in `server.rs` adds up those that are alive. Entries whose free is
+owed and what an earlier compositor left use the margin above that sum, which nothing bounds;
+a part that is full refuses cleanly.
 `present-to <surface> <bo>` (Warp-4) is how a GL client
 gets its result on screen: the ctx *consents* to displaying one of its
 BOs on one surface.
@@ -1306,7 +1325,9 @@ destroyable; only an answered refusal or a dead engine is final, and an
 answered refusal condemns the slot for good, an owed venus one included. A
 create a stall met (`wctx_mint`, `wctx_venus_ensure`) owes its id a destroy
 too, its dev slot condemned meanwhile, and so do the vindication's destroys,
-since no later vindication of that ctx comes. A create's or a destroy's
+since no later vindication of that ctx comes. While that debt stands the connection that
+asked gets no other slot (`warp_ctx_slot_asker`, `warp_ids::waits_for_its_own`): it is told
+`E_AGAIN`, or one client asking again through many stalls would take them all. A create's or a destroy's
 failure is read on that reply's own span (`Gpu::stalls_begun`, the count as
 the broker began the request), as Lictor reads it, so a stall the broker met
 between two requests never has the seam owe a destroy for an id Lictor
@@ -1349,10 +1370,11 @@ the shots, twelve a boot, each gone in two seconds), which the YIELD, APART and
 LIFT arms use. The test-mode `warp-stall-create`, `warp-stall-destroy`,
 `warp-stall-free`, `warp-stall-mint` and `warp-stall-release` verbs arm one stall shot at
 the caller's own next create (of its GL ctx; the venus create is not aimed), its own
-ctx's destroy, the free of the next BO it destroys, the device create of the next BO it
-builds, or the detach of the next import it withdraws
+ctx's destroy, the free of the next BO it destroys, the device create of the next BO,
+device memory or presentable it builds, or the detach of the next import it withdraws
 (`TEST_STALL_SHOTS` per boot, one connection at a time), which the readback leg's CREATE,
-DESTROY, FREE, MINT, LINK, AGAIN, YIELD and APART arms use. A resource create that a stall failed is the
+DESTROY, FREE, MINT, LINK, AGAIN, YIELD and APART arms use, and `ring-xproc`'s last phase
+on a Venus host. A resource create that a stall failed is the
 broker's to free, not tapestryd's; an attach that a stall failed
 is detached by tapestryd, and a detach whose answer was lost is the broker's to
 make up once the resource is freed ([[sub-lictor]]). Until then the broker holds the pair

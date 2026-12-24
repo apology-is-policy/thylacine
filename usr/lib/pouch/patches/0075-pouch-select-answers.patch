@@ -1,25 +1,29 @@
 pouch boundary-line patch 0075 - select counts bits, and a hang-up is not writable.
 
 The two faults VIVARIUM.md 5.5.4 found in this translation when the kernel's own was
-written, which has neither.
+written, which has neither, and one that they shared.
 
   src/select/select.c   The answer was the number of fds ready. POSIX and Linux count the
       bits set, so an fd ready both ways counts twice, and a caller that looks for as many
       bits as it was told stopped one short.
       POLLHUP came back in the write set. Linux's POLLOUT_SET is POLLOUT and POLLERR. A
       peer that hung up leaves what it wrote to be read, and says nothing about a write:
-      where a write would fail, the object says POLLERR. ptyfs says it for a terminal
-      whose master is gone, from the same commit as this patch; before that a writer
-      there was woken by this POLLHUP alone.
+      where a write would fail at once, the object says POLLOUT or POLLERR (ARCHITECTURE
+      23.3).
+      An fd that said POLLHUP and nothing else in the write set, as a pipe's read end does
+      there, set no bit, and the call answered 0 at once: the timeout's answer, which a
+      caller with no timeout got for ever. Linux goes on waiting. So does this, for the
+      other fds and for what is left of the time.
 
 exceptfds stays as it was: POLLPRI is asked for, no object here reports it, and Linux
 too would wait.
 
-Witnesses: pouch-hello-poll `both-ways`, `hup-not-writable`; ptyfs's self-test.
+Witnesses: pouch-hello-poll `both-ways`, `hup-not-writable`, `hup-waits`; pouch-hello-pair
+`closed`; ptyfs's self-test.
 
 --- a/src/select/select.c
 +++ b/src/select/select.c
-@@ -15,8 +15,10 @@
+@@ -15,8 +15,13 @@
   *     nanosleep via select" pattern: SYS_POLL over no fds is that sleep.
   *   - On return the output sets are CLEARED in-place and only fds whose
   *     revents survived the events-mask gate (POLLIN → rfds, POLLOUT →
@@ -29,35 +33,107 @@ Witnesses: pouch-hello-poll `both-ways`, `hup-not-writable`; ptyfs's self-test.
 + *     to rfds alone) have their bit re-set.
 + *   - The answer is the number of BITS set, so an fd ready both ways
 + *     counts twice.
++ *   - 0 is the timeout's answer and nothing else's. An fd that answers and
++ *     sets no bit (a hang-up told to a writer) leaves the wait, which goes
++ *     on for the others and for the rest of tv.
   *
   * The SYS_pselect6_time64 / CLAMP cascade is dropped — see pselect.c.
   */
-@@ -99,22 +101,20 @@
- 	for (int i = 0; i < npfd; i++) {
- 		if (!pfds[i].revents) continue;
- 		int fd = pfds[i].fd;
+@@ -24,6 +29,7 @@
+ #include <poll.h>
+ #include <signal.h>
+ #include <stdint.h>
++#include <time.h>
+ #include <errno.h>
+ #include "syscall.h"
+ #include "_pouch_signal.h"
+@@ -81,40 +87,60 @@
+ 		return __pouch_poll_wait(0, 0, timeout_ms, mask);
+ 	}
+ 
+-	/* -1 with errno already set: a second __syscall_ret would read it as a code. */
+-	int rc = __pouch_poll_wait(pfds, (nfds_t)npfd, timeout_ms, mask);
+-	if (rc < 0) return rc;
+-
+-	/* POLLNVAL anywhere fails the whole call, with the sets as they were: select has no
+-	 * per-fd error, and a hit it did not count would read as a timeout. */
+-	for (int i = 0; i < npfd; i++) {
+-		if (pfds[i].revents & POLLNVAL) return __syscall_ret(-EBADF);
++	struct timespec now, end = { 0, 0 };
++	if (timeout_ms > 0) {
++		clock_gettime(CLOCK_MONOTONIC, &end);
++		end.tv_sec += timeout_ms / 1000;
++		end.tv_nsec += timeout_ms % 1000 * 1000000L;
+ 	}
+ 
+-	if (rfds) FD_ZERO(rfds);
+-	if (wfds) FD_ZERO(wfds);
+-	if (efds) FD_ZERO(efds);
++	for (int wait_ms = timeout_ms;;) {
++		/* -1 with errno already set: a second __syscall_ret would read it as a code. */
++		int rc = __pouch_poll_wait(npfd ? pfds : 0, (nfds_t)npfd, wait_ms, mask);
++		if (rc < 0) return rc;
+ 
+-	int count = 0;
+-	for (int i = 0; i < npfd; i++) {
+-		if (!pfds[i].revents) continue;
+-		int fd = pfds[i].fd;
 -		int hit = 0;
 -		/* POLLERR / POLLHUP report on the input sets the fd
 -		 * contributed to (Linux semantics). */
-+		/* Linux's POLLIN_SET and POLLOUT_SET: a hang-up leaves what was
-+		 * written before it to be read, and says nothing about a write. */
- 		if (rfds && (pfds[i].events & POLLIN) &&
- 		    (pfds[i].revents & (POLLIN | POLLERR | POLLHUP))) {
+-		if (rfds && (pfds[i].events & POLLIN) &&
+-		    (pfds[i].revents & (POLLIN | POLLERR | POLLHUP))) {
 -			FD_SET(fd, rfds); hit = 1;
-+			FD_SET(fd, rfds); count++;
++		/* POLLNVAL anywhere fails the whole call, with the sets as they were: select
++		 * has no per-fd error, and a hit it did not count would read as a timeout. */
++		for (int i = 0; i < npfd; i++) {
++			if (pfds[i].revents & POLLNVAL) return __syscall_ret(-EBADF);
  		}
- 		if (wfds && (pfds[i].events & POLLOUT) &&
+-		if (wfds && (pfds[i].events & POLLOUT) &&
 -		    (pfds[i].revents & (POLLOUT | POLLERR | POLLHUP))) {
 -			FD_SET(fd, wfds); hit = 1;
-+		    (pfds[i].revents & (POLLOUT | POLLERR))) {
-+			FD_SET(fd, wfds); count++;
++
++		if (rfds) FD_ZERO(rfds);
++		if (wfds) FD_ZERO(wfds);
++		if (efds) FD_ZERO(efds);
++
++		int count = 0, silent = 0;
++		for (int i = 0; i < npfd; i++) {
++			if (!pfds[i].revents) {
++				pfds[silent++] = pfds[i];
++				continue;
++			}
++			int fd = pfds[i].fd;
++			/* Linux's POLLIN_SET and POLLOUT_SET: a hang-up leaves what was
++			 * written before it to be read, and says nothing about a write. */
++			if (rfds && (pfds[i].events & POLLIN) &&
++			    (pfds[i].revents & (POLLIN | POLLERR | POLLHUP))) {
++				FD_SET(fd, rfds); count++;
++			}
++			if (wfds && (pfds[i].events & POLLOUT) &&
++			    (pfds[i].revents & (POLLOUT | POLLERR))) {
++				FD_SET(fd, wfds); count++;
++			}
++			if (efds && (pfds[i].events & POLLPRI) &&
++			    (pfds[i].revents & POLLPRI)) {
++				FD_SET(fd, efds); count++;
++			}
  		}
- 		if (efds && (pfds[i].events & POLLPRI) &&
- 		    (pfds[i].revents & POLLPRI)) {
+-		if (efds && (pfds[i].events & POLLPRI) &&
+-		    (pfds[i].revents & POLLPRI)) {
 -			FD_SET(fd, efds); hit = 1;
-+			FD_SET(fd, efds); count++;
++		if (count || !rc) return count;
++
++		/* What answered set no bit, and would answer at once again: a hang-up is
++		 * not taken back. Linux waits on, and so do those that are left. */
++		npfd = silent;
++		if (timeout_ms > 0) {
++			clock_gettime(CLOCK_MONOTONIC, &now);
++			long long ns = (end.tv_sec - now.tv_sec) * 1000000000LL
++			             + (end.tv_nsec - now.tv_nsec);
++			wait_ms = ns > 0 ? (int)((ns + 999999LL) / 1000000LL) : 0;
  		}
 -		if (hit) count++;
  	}
- 	return count;
+-	return count;
  }

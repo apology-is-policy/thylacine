@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-poll, spec-poll-walk, spec-poll-owed, spec-poll-defer, spec-tsleep, gate-smp]
 locks: [lock-poll-list, lock-rendez, lock-wait, lock-timerwait]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -95,6 +95,9 @@ client's lock are deferred past it (Concurrency below).
 - Event bits are Linux-valued (`POLLIN` 0x001, `POLLOUT` 0x004, and
   output-only `POLLERR`/`POLLHUP`/`POLLNVAL`); `struct pollfd` is
   8 bytes, offset-pinned ABI.
+- `POLLHUP` alone never answers a writer whose write would fail: a `.poll`
+  adds `POLLOUT` (a socket) or `POLLERR` (a pipe), because `select` reads
+  only those two for its write set (ARCH 23.3, "What a writer is told").
 - Per-fd semantics: negative fd or dead handle ⇒ `POLLNVAL` (which
   COUNTS as ready — POSIX); a Dev with no `.poll` slot ⇒ always-ready
   for the requested bits (the regular-file answer); a Dev with

@@ -30,7 +30,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Descriptor operations checkpoint (October 11; main B-3b)
 
@@ -206,9 +206,14 @@ and a caller that does not set the attribute loses its mask as well (OPEN-BUGS 2
 session is in, as `SYS_SETPGID` does, and for a program the child may not run. POSIX calls the
 first `EPERM`. The kernel judges the program first, so after an `EACCES` with a group to join,
 `posix_spawn` opens the program for execution (`POUCH_OEXEC`): when that works, it was the
-group. `access()` would not do, since it reads the owner's bits alone. A program on a mount that
-refuses execution is the one case this gets wrong: it reads `EPERM`. `setpgid` and `setsid` have
-no second meaning to separate, and say `EPERM` for every `T_E_ACCES`.
+group. `access()` would not do, since it reads the owner's bits alone. Two refusals the open does
+not see are called `EPERM` with the group: a mount that refuses execution, and an image the kernel
+refuses for what is in it (a segment both writable and executable, an executable stack). `setpgid`
+and `setsid` have no second meaning to separate, and say `EPERM` for every `T_E_ACCES`.
+
+A negative group is `EINVAL` before any file action runs. That a group has ended is found out by
+the spawn itself, after an `O_TRUNC` action has emptied its file: no call asks for a group alone
+(OPEN-BUGS 2026-12-24).
 
 **Action history and temporary descriptor provenance (0052).** A source
 closed by an earlier child action cannot fall back to the parent's live fd.

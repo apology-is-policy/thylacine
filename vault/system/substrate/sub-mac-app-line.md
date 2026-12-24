@@ -22,7 +22,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-14
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -160,16 +160,29 @@ stopped keeps its place: so a fid can never come to name a folder shared later. 
 gate. Every request but the clunk gets its fid there, and a fid in a folder that does not stand any
 more is ESTALE before anything else is asked of it.
 
+An entry holds the share's root and every descriptor the sessions have open in it, so stopping a share
+closes them; that is done on a thread of its own, since a close can wait for a server that does not
+answer. The root is opened with no lock held, for the same reason. `Session::walk` from `Folders` calls
+`Entry::look`, which opens what is at the path now; everything else uses the root the last look found.
+
+`meter.rs` bounds what a guest has the app hold. The line has one meter for open files (4096, or half of
+the app's own limit) and one for bytes; a session's own are half of each and draw on the line's.
+
 `folder.rs` does every host call.
 - `Root::dir` opens each path element in turn from the share's root, with
   `O_DIRECTORY | O_NOFOLLOW_ANY`. macOS refuses O_NOFOLLOW_ANY beside O_NOFOLLOW (EINVAL). The
   first build's walks below one level failed on it, and the tests caught it.
 - Each name operation then acts at the parent's descriptor, with AT_SYMLINK_NOFOLLOW where the
   call takes it.
-- The share's own path is opened once, following links, since the person chose it.
+- The share's own path has no link in it: `folder::chosen` resolved it when the person chose the
+  folder, with the volume's UUID (`fgetattrlist`, which answers for any file of the volume). It is
+  opened with `O_NOFOLLOW_ANY`, and another volume there is ENOENT.
+- `Root` knows the app's own directory by device and inode, and no walk, open or name operation enters
+  it, from whatever share.
 - Tfsync asks the drive to flush, `fcntl(F_FULLFSYNC)`: macOS's fsync(2) leaves the data in the
   drive's own cache, so a guest's mv could remove a source whose copy a power loss would still
-  lose. Only ENOTSUP (a file system that cannot) falls back to fsync(2), and EINTR is retried.
+  lose. A file system that has no such request falls back to fsync(2), which is said once in the
+  app's log, and EINTR is retried (`flush.rs`, for the app's own files too).
   A fid with no descriptor (walked, never opened) answers EBADF. Each Tfsync is recorded beside
   the walks, "fsync <node> -> ok|errno N", which is how ls-mac-folders checks that mv syncs its
   copy and the destination's directory before it removes the source (vote M20).
@@ -257,7 +270,7 @@ Host tests (`cargo test interop` in macrunner/app), @@ of them (@@):
   unfinished frame: round R14's F1);
 - errno translation, the share argument, the record's quoting, and the lock table;
 - the folder calls against real directories: a link inside or outside the share is a link and is
-  never passed through, a share root that is a link is followed once, entries come without `.`
+  never passed through, a link that takes a share root's place is not followed, entries come without `.`
   and `..`, create is exclusive, and append writes at the end;
 - the session, request by request, in the kernel's layouts:
   - the root and ownership;

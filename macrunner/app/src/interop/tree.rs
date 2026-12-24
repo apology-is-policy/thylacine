@@ -14,15 +14,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ninep::*;
 
-use super::folder::{self, name_ok, Rel, Target};
-use super::locks::{FileId, Locks, Owner};
+use super::folder::{self, name_ok, FileId, Rel, Target};
+use super::locks::{Locks, Owner, Through};
 use super::log::{latin1, repr, Log};
-use super::shares::{OpenRoot, Shares};
+use super::meter::{Meter, Taken};
+use super::shares::{OpenRoot, Opened, Shares};
 use super::snarf::Pasteboard;
 use super::Share;
 
 /// Past this a write to `snarf` answers EFBIG, and so does a read of a larger pasteboard text.
 pub const SNARF_MAX: usize = 16 << 20;
+/// The files the line has open at most, and what the app holds of texts and listings for those that are
+/// being read or written. A session gets half of each.
+const FILES_MAX: usize = 4096;
+const BYTES_MAX: usize = 256 << 20;
 /// The largest msize this server agrees to.
 const MSIZE_MAX: u32 = 1 << 20;
 /// The smallest: a walk's reply of sixteen qids must fit.
@@ -61,6 +66,19 @@ pub struct Shared {
     remap: Mutex<HashMap<(u64, u64), u64>>,
     devs: Mutex<Vec<u64>>,
     started: (u64, u64),
+    files: Arc<Meter>,
+    bytes: Arc<Meter>,
+}
+
+// Half of what this process may have open: the rest is the app's own.
+fn files_max() -> usize {
+    let mut have = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a limit's number and a struct of the right type.
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut have) };
+    FILES_MAX.min((have.rlim_cur / 2) as usize)
 }
 
 impl Shared {
@@ -77,6 +95,8 @@ impl Shared {
             remap: Mutex::new(HashMap::new()),
             devs: Mutex::new(Vec::new()),
             started: (now.as_secs(), now.subsec_nanos() as u64),
+            files: Meter::new(files_max(), None),
+            bytes: Meter::new(BYTES_MAX, None),
         }
     }
 
@@ -124,23 +144,30 @@ enum Open {
     /// A directory: the host one's descriptor (none for a synthetic one), and the listing taken
     /// at the read from offset 0.
     Dir {
-        fd: Option<OwnedFd>,
-        list: Option<Vec<Dirent>>,
+        fd: Option<HostFile>,
+        list: Option<(Vec<Dirent>, Taken)>,
     },
     /// `snarf` for reading: the text taken at the read from offset 0.
     SnarfRead {
-        snap: Option<Vec<u8>>,
+        snap: Option<(Vec<u8>, Taken)>,
     },
     /// `snarf` for writing: what is written, set on the pasteboard at the clunk.
     SnarfWrite {
         buf: Vec<u8>,
+        held: Taken,
     },
     File {
-        fd: OwnedFd,
+        fd: HostFile,
         read: bool,
         write: bool,
         append: bool,
     },
+}
+
+/// A host file or directory that a fid has open, counted.
+struct HostFile {
+    open: Opened,
+    _one: Taken,
 }
 
 struct Fid {
@@ -156,6 +183,8 @@ pub struct Session {
     id: u64,
     msize: u32,
     fids: HashMap<u32, Fid>,
+    files: Arc<Meter>,
+    bytes: Arc<Meter>,
     buf: Vec<u8>,
     reply: Vec<u8>,
 }
@@ -178,7 +207,10 @@ fn host_mode(st: &libc::stat, read_only: bool) -> u32 {
 impl Session {
     pub fn new(chan: u32, shared: Arc<Shared>) -> Session {
         let id = shared.sessions.fetch_add(1, Ordering::Relaxed) + 1;
+        let half = |of: &Arc<Meter>| Meter::new(of.max() / 2, Some(of.clone()));
         Session {
+            files: half(&shared.files),
+            bytes: half(&shared.bytes),
             shared,
             chan,
             id,
@@ -355,8 +387,18 @@ impl Session {
         }
     }
 
+    // Counted before it is opened: the last descriptors are the app's own.
+    fn open_one(&self) -> Result<Taken, u32> {
+        self.files.take(1).ok_or(E_NFILE)
+    }
+
+    fn keep(&self, share: usize, fd: OwnedFd, one: Taken) -> Result<HostFile, u32> {
+        let open = self.shared.shares.opened(share, fd)?;
+        Ok(HostFile { open, _one: one })
+    }
+
     fn share_qid(&self, share: usize) -> Qid {
-        match self.shared.root(share).and_then(|r| r.0.lstat(&[])) {
+        match self.shared.shares.look(share).and_then(|r| r.lstat(&[])) {
             Ok(st) => self.host_qid(&st),
             Err(_) => synth_qid(Q_ABSENT_SHARE + share as u64, true),
         }
@@ -373,7 +415,7 @@ impl Session {
                 Node::Host { share, rel } => {
                     let up = rel[..rel.len() - 1].to_vec();
                     let r = self.shared.root(*share)?;
-                    let q = self.host_qid(&r.0.lstat(&up)?);
+                    let q = self.host_qid(&r.lstat(&up)?);
                     (
                         Node::Host {
                             share: *share,
@@ -396,8 +438,8 @@ impl Session {
             Node::Snarf => Err(E_NOTDIR),
             Node::Folders => {
                 let i = self.shared.shares.find(name).ok_or(E_NOENT)?;
-                let r = self.shared.root(i)?;
-                let q = self.host_qid(&r.0.lstat(&[])?);
+                let r = self.shared.shares.look(i)?;
+                let q = self.host_qid(&r.lstat(&[])?);
                 Ok((
                     Node::Host {
                         share: i,
@@ -413,7 +455,7 @@ impl Session {
                 // is ELOOP and one past a file ENOTDIR.
                 let mut next = rel.clone();
                 next.push(name.to_vec());
-                let q = self.host_qid(&r.0.lstat(&next)?);
+                let q = self.host_qid(&r.lstat(&next)?);
                 Ok((
                     Node::Host {
                         share: *share,
@@ -581,7 +623,10 @@ impl Session {
                 let q = synth_qid(Q_SNARF, false);
                 match acc {
                     0 => (Open::SnarfRead { snap: None }, q),
-                    1 => (Open::SnarfWrite { buf: Vec::new() }, q),
+                    1 => {
+                        let (buf, held) = (Vec::new(), self.bytes.take(0).ok_or(E_NOMEM)?);
+                        (Open::SnarfWrite { buf, held }, q)
+                    }
                     // A file that is an offer in each direction is never both at once.
                     2 => return Err(E_ACCES),
                     _ => return Err(E_INVAL),
@@ -589,7 +634,7 @@ impl Session {
             }
             Node::Host { share, rel } => {
                 let r = self.shared.root(*share)?;
-                let st = r.0.lstat(rel)?;
+                let st = r.lstat(rel)?;
                 if folder::is_link(&st) {
                     return Err(E_LOOP);
                 }
@@ -597,8 +642,10 @@ impl Session {
                     if acc != 0 {
                         return Err(E_ISDIR);
                     }
-                    let fd = r.0.dir(rel)?;
+                    let one = self.open_one()?;
+                    let fd = r.dir(rel)?;
                     let q = self.host_qid(&folder::fstat(fd.as_raw_fd())?);
+                    let fd = self.keep(*share, fd, one)?;
                     (
                         Open::Dir {
                             fd: Some(fd),
@@ -608,10 +655,11 @@ impl Session {
                     )
                 } else if folder::is_reg(&st) {
                     let flags = folder::mac_open_flags(a.flags)?;
-                    if r.0.read_only && (acc != 0 || flags & libc::O_TRUNC != 0) {
+                    if r.read_only && (acc != 0 || flags & libc::O_TRUNC != 0) {
                         return Err(E_ROFS);
                     }
-                    let fd = r.0.open_at(rel, flags)?;
+                    let one = self.open_one()?;
+                    let fd = r.open_at(rel, flags)?;
                     let st = folder::fstat(fd.as_raw_fd())?;
                     // The name may have changed under the walk: only a regular file is opened.
                     if !folder::is_reg(&st) {
@@ -619,7 +667,7 @@ impl Session {
                     }
                     let q = self.host_qid(&st);
                     let open = Open::File {
-                        fd,
+                        fd: self.keep(*share, fd, one)?,
                         read: acc != 1,
                         write: acc != 0,
                         append: flags & libc::O_APPEND != 0,
@@ -639,6 +687,7 @@ impl Session {
         let room = (a.count as usize).min(self.msize as usize - IOHDR);
         let chan = self.chan;
         let pasteboard = self.shared.pasteboard.clone();
+        let bytes = self.bytes.clone();
         let mut logged = None;
         let f = self.fid_mut(a.fid)?;
         let data: Vec<u8> = match &mut f.open {
@@ -646,14 +695,16 @@ impl Session {
             Open::Dir { .. } => return Err(E_ISDIR),
             Open::SnarfRead { snap } => {
                 if a.offset == 0 || snap.is_none() {
+                    *snap = None;
                     let text = pasteboard.text();
+                    if text.len() > SNARF_MAX {
+                        return Err(E_FBIG);
+                    }
                     logged = Some(text.len());
-                    *snap = Some(text);
+                    let held = bytes.take(text.len()).ok_or(E_NOMEM)?;
+                    *snap = Some((text, held));
                 }
-                let s = snap.as_ref().map(Vec::as_slice).unwrap_or_default();
-                if s.len() > SNARF_MAX {
-                    return Err(E_FBIG);
-                }
+                let s = snap.as_ref().map(|s| s.0.as_slice()).unwrap_or_default();
                 let off = (a.offset.min(s.len() as u64)) as usize;
                 s[off..(off + room).min(s.len())].to_vec()
             }
@@ -661,6 +712,7 @@ impl Session {
                 if !*read {
                     return Err(E_BADF);
                 }
+                let fd = fd.open.fd()?;
                 let mut b = vec![0u8; room];
                 let n = folder::pread(fd.as_raw_fd(), &mut b, a.offset)?;
                 b.truncate(n);
@@ -678,9 +730,12 @@ impl Session {
     fn write(&mut self, tag: u16, a: TwriteArgs<'_>) -> Result<usize, u32> {
         let f = self.fid_mut(a.fid)?;
         let n = match &mut f.open {
-            Open::SnarfWrite { buf } => {
+            Open::SnarfWrite { buf, held } => {
                 if buf.len() + a.data.len() > SNARF_MAX {
                     return Err(E_FBIG);
+                }
+                if !held.more(a.data.len()) {
+                    return Err(E_NOMEM);
                 }
                 buf.extend_from_slice(a.data);
                 a.data.len()
@@ -690,7 +745,7 @@ impl Session {
                 write: true,
                 append,
                 ..
-            } => folder::write_at(fd.as_raw_fd(), a.data, a.offset, *append)?,
+            } => folder::write_at(fd.open.fd()?.as_raw_fd(), a.data, a.offset, *append)?,
             _ => return Err(E_BADF),
         };
         build_rwrite(&mut self.reply, tag, n as u32).map_err(|_| E_IO)
@@ -728,7 +783,7 @@ impl Session {
     /// record of a clunk the hangup or a Tversion made.
     fn clunked(&mut self, fid: u32, f: Fid, how: &str) {
         self.shared.locks.release_fid(self.id, fid);
-        if let Open::SnarfWrite { buf } = f.open {
+        if let Open::SnarfWrite { buf, .. } = f.open {
             let text = String::from_utf8_lossy(&buf);
             let set = self.shared.pasteboard.set_text(&text);
             self.log(&format!("{how}snarf set {} bytes {}", text.len(), repr(&text)));
@@ -749,11 +804,11 @@ impl Session {
                 // An open file is asked through its descriptor: a rename since does not lose it.
                 let st = match &f.open {
                     Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => {
-                        folder::fstat(fd.as_raw_fd())?
+                        folder::fstat(fd.open.fd()?.as_raw_fd())?
                     }
-                    _ => r.0.lstat(rel)?,
+                    _ => r.lstat(rel)?,
                 };
-                self.host_attr(&st, f.uid, r.0.read_only)
+                self.host_attr(&st, f.uid, r.read_only)
             }
             n => self.synth_attr(n, f.uid),
         };
@@ -789,25 +844,28 @@ impl Session {
         let changes =
             a.valid & (P9_SETATTR_MODE | P9_SETATTR_SIZE | P9_SETATTR_ATIME | P9_SETATTR_MTIME);
         let r = self.shared.root(share)?;
-        if changes != 0 && r.0.read_only {
+        if changes != 0 && r.read_only {
             return Err(E_ROFS);
         }
         let open_fd = match &f.open {
-            Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => Some(fd.as_raw_fd()),
+            Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => Some(fd.open.fd()?),
             _ => None,
         };
         let parent = if open_fd.is_none() {
-            r.0.parent(&rel)?
+            r.parent(&rel)?
         } else {
             None
         };
+        if let Some((dir, name)) = &parent {
+            r.may_change(dir.as_raw_fd(), name)?;
+        }
         let root_fd = if open_fd.is_none() && parent.is_none() {
-            Some(r.0.dir(&[])?)
+            Some(r.dir(&[])?)
         } else {
             None
         };
         let target = match (&open_fd, &parent, &root_fd) {
-            (Some(fd), _, _) => Target::Fd(*fd),
+            (Some(fd), _, _) => Target::Fd(fd.as_raw_fd()),
             (None, Some((dir, name)), _) => Target::Name(dir.as_raw_fd(), name),
             (None, None, Some(fd)) => Target::Fd(fd.as_raw_fd()),
             (None, None, None) => unreachable!("the root is opened when there is no parent"),
@@ -819,16 +877,16 @@ impl Session {
             match &f.open {
                 Open::File {
                     fd, write: true, ..
-                } => folder::ftruncate(fd.as_raw_fd(), a.size)?,
+                } => folder::ftruncate(fd.open.fd()?.as_raw_fd(), a.size)?,
                 _ => {
-                    let st = r.0.lstat(&rel)?;
+                    let st = r.lstat(&rel)?;
                     if folder::is_dir(&st) {
                         return Err(E_ISDIR);
                     }
                     if !folder::is_reg(&st) {
                         return Err(E_INVAL);
                     }
-                    let fd = r.0.open_at(&rel, libc::O_WRONLY)?;
+                    let fd = r.open_at(&rel, libc::O_WRONLY)?;
                     folder::ftruncate(fd.as_raw_fd(), a.size)?;
                 }
             }
@@ -845,7 +903,7 @@ impl Session {
         build_rsetattr(&mut self.reply, tag).map_err(|_| E_IO)
     }
 
-    fn listing(&self, node: &Node, fd: Option<&OwnedFd>) -> Result<Vec<Dirent>, u32> {
+    fn listing(&self, node: &Node, fd: Option<&HostFile>) -> Result<Vec<Dirent>, u32> {
         Ok(match node {
             Node::Root => vec![
                 Dirent {
@@ -869,9 +927,9 @@ impl Session {
                 shares.map(dirent).collect()
             }
             Node::Host { .. } => {
-                let fd = fd.ok_or(E_BADF)?.as_raw_fd();
-                let dev = folder::fstat(fd)?.st_dev as u32 as u64;
-                folder::entries(fd)?
+                let fd = fd.ok_or(E_BADF)?.open.fd()?;
+                let dev = folder::fstat(fd.as_raw_fd())?.st_dev as u32 as u64;
+                folder::entries(fd.as_raw_fd())?
                     .into_iter()
                     .map(|e| {
                         let kind = match e.dtype {
@@ -906,7 +964,10 @@ impl Session {
         // The listing is taken at offset 0, and later offsets continue it: the cookies are its
         // indices, so they stay true however the directory changes meanwhile.
         let fresh = if a.offset == 0 || !have {
-            Some(self.listing(&f.node.clone(), fd)?)
+            let l = self.listing(&f.node.clone(), fd)?;
+            let one = |e: &Dirent| std::mem::size_of::<Dirent>() + e.name.len();
+            let held = self.bytes.take(l.iter().map(one).sum()).ok_or(E_NOMEM)?;
+            Some((l, held))
         } else {
             None
         };
@@ -918,7 +979,7 @@ impl Session {
         if let Some(l) = fresh {
             *list = Some(l);
         }
-        let list = list.as_ref().expect("a listing was just taken");
+        let list = &list.as_ref().expect("a listing was just taken").0;
         let mut data = vec![0u8; room];
         let mut n = 0;
         for (i, e) in list
@@ -940,7 +1001,7 @@ impl Session {
         let f = self.fid(fid)?;
         let st = match &f.node {
             Node::Host { share, .. } => {
-                let s = self.shared.root(*share)?.0.statfs()?;
+                let s = self.shared.root(*share)?.statfs()?;
                 // SAFETY: fsid_t is a repr(C) struct of one [i32; 2], its field private in libc.
                 let fsid: [i32; 2] = unsafe { std::mem::transmute(s.f_fsid) };
                 Statfs {
@@ -986,7 +1047,7 @@ impl Session {
         match &self.fid(fid)?.open {
             Open::No => return Err(E_BADF),
             Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => {
-                folder::fsync(fd.as_raw_fd())?
+                folder::fsync(fd.open.fd()?.as_raw_fd())?
             }
             _ => {}
         }
@@ -998,7 +1059,7 @@ impl Session {
             return Err(E_INVAL);
         };
         let r = self.shared.root(*share)?;
-        let Some((dir, name)) = r.0.parent(rel)? else {
+        let Some((dir, name)) = r.parent(rel)? else {
             return Err(E_INVAL);
         };
         if !folder::is_link(&folder::fstatat(dir.as_raw_fd(), name)?) {
@@ -1020,13 +1081,13 @@ impl Session {
             Node::Root | Node::Folders => return Err(E_PERM),
         };
         let r = self.shared.root(share)?;
-        if r.0.read_only {
+        if r.read_only {
             return Err(E_ROFS);
         }
         if !name_ok(name) {
             return Err(E_INVAL);
         }
-        let dir = r.0.dir(&rel)?;
+        let dir = r.dir(&rel)?;
         Ok((share, rel, dir))
     }
 
@@ -1036,8 +1097,10 @@ impl Session {
         }
         let (share, mut rel, dir) = self.writable_dir(a.fid, a.name)?;
         let flags = folder::mac_open_flags(a.flags)?;
+        let one = self.open_one()?;
         let fd = folder::create(dir.as_raw_fd(), a.name, flags, a.mode)?;
         let qid = self.host_qid(&folder::fstat(fd.as_raw_fd())?);
+        let fd = self.keep(share, fd, one)?;
         rel.push(a.name.to_vec());
         let acc = a.flags & 3;
         let f = self.fid_mut(a.fid)?;
@@ -1068,7 +1131,7 @@ impl Session {
     /// Tmknod and Tlink: a device, a fifo or a second name for a file is never made on the Mac.
     fn no_new_kind(&mut self, dfid: u32) -> Result<usize, u32> {
         match &self.fid(dfid)?.node {
-            Node::Host { share, .. } if self.shared.root(*share)?.0.read_only => Err(E_ROFS),
+            Node::Host { share, .. } if self.shared.root(*share)?.read_only => Err(E_ROFS),
             _ => Err(E_PERM),
         }
     }
@@ -1131,8 +1194,10 @@ impl Session {
         }
         let r = self.shared.root(share)?;
         let (from_dir, from_name) =
-            r.0.parent(&from_rel)?
+            r.parent(&from_rel)?
                 .expect("a moved path is never the root");
+        r.may_change(from_dir.as_raw_fd(), from_name)?;
+        r.may_change(to_dir.as_raw_fd(), newname)?;
         folder::renameat(from_dir.as_raw_fd(), from_name, to_dir.as_raw_fd(), newname)?;
         let mut to_rel = to_dir_rel;
         to_rel.push(newname.to_vec());
@@ -1190,7 +1255,10 @@ impl Session {
         if a.flags & !P9_UNLINK_AT_REMOVEDIR != 0 {
             return Err(E_INVAL);
         }
-        let (_, _, dir) = self.writable_dir(a.dfid, a.name)?;
+        let (share, _, dir) = self.writable_dir(a.dfid, a.name)?;
+        self.shared
+            .root(share)?
+            .may_change(dir.as_raw_fd(), a.name)?;
         let rmdir = a.flags & P9_UNLINK_AT_REMOVEDIR != 0;
         // macOS answers EPERM for an unlink of a directory; Linux, whose errno the guest reads,
         // answers EISDIR.
@@ -1209,16 +1277,20 @@ impl Session {
             Node::Host { share, rel } => {
                 let st = match &f.open {
                     Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => {
-                        folder::fstat(fd.as_raw_fd())?
+                        folder::fstat(fd.open.fd()?.as_raw_fd())?
                     }
-                    _ => self.shared.root(*share)?.0.lstat(rel)?,
+                    _ => self.shared.root(*share)?.lstat(rel)?,
                 };
-                Ok((st.st_dev as u32 as u64, st.st_ino))
+                Ok(folder::id(&st))
             }
             Node::Root => Ok((u64::MAX, Q_ROOT)),
             Node::Snarf => Ok((u64::MAX, Q_SNARF)),
             Node::Folders => Ok((u64::MAX, Q_FOLDERS)),
         }
+    }
+
+    fn stands(&self, share: usize) -> bool {
+        self.shared.shares.stands(share).is_ok()
     }
 
     fn lock(&mut self, tag: u16, a: TlockArgs<'_>) -> Result<usize, u32> {
@@ -1231,10 +1303,17 @@ impl Session {
             client: a.client_id.to_vec(),
             proc_id: a.proc_id,
         };
+        let share = match &self.fid(a.fid)?.node {
+            Node::Host { share, .. } => Some(*share),
+            _ => None,
+        };
+        let by = Through { fid: a.fid, share };
         let status = self
             .shared
             .locks
-            .lock(file, &owner, a.kind, a.start, a.length, a.fid);
+            .lock(file, &owner, a.kind, a.start, a.length, by, |s| {
+                self.stands(s)
+            });
         build_rlock(&mut self.reply, tag, status).map_err(|_| E_IO)
     }
 
@@ -1251,7 +1330,7 @@ impl Session {
         let n = match self
             .shared
             .locks
-            .test(file, &owner, a.kind, a.start, a.length)
+            .test(file, &owner, a.kind, a.start, a.length, |s| self.stands(s))
         {
             Some(h) => {
                 let kind = if h.write {

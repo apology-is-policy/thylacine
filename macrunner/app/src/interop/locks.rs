@@ -9,8 +9,7 @@ use ninep::{
     P9_LOCK_BLOCKED, P9_LOCK_SUCCESS, P9_LOCK_TYPE_RDLCK, P9_LOCK_TYPE_UNLCK, P9_LOCK_TYPE_WRLCK,
 };
 
-/// A host file: its device and inode.
-pub type FileId = (u64, u64);
+use super::folder::FileId;
 
 /// Who holds a lock: the session, and the owner the kernel named in it. Two sessions never share
 /// an owner.
@@ -30,6 +29,16 @@ struct Lock {
     end: u64,
     /// The fid the lock came through: its clunk lets the lock go, as closing a descriptor does.
     fid: u32,
+    /// The share it came through. With the share stopped the owner reaches the file no more, to unlock
+    /// it either, and the lock is nobody's.
+    share: Option<usize>,
+}
+
+/// What a lock is asked through: the fid, and the share its file is in.
+#[derive(Clone, Copy)]
+pub struct Through {
+    pub fid: u32,
+    pub share: Option<usize>,
 }
 
 /// A conflicting lock, as Rgetlock reports it.
@@ -102,11 +111,13 @@ impl Locks {
         kind: u8,
         start: u64,
         length: u64,
-        fid: u32,
+        by: Through,
+        stands: impl Fn(usize) -> bool,
     ) -> u8 {
         let r = range(start, length);
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let locks = files.entry(file).or_default();
+        locks.retain(|l| l.share.is_none_or(&stands));
         match kind {
             P9_LOCK_TYPE_UNLCK => carve(locks, owner, r.0, r.1),
             P9_LOCK_TYPE_RDLCK | P9_LOCK_TYPE_WRLCK => {
@@ -120,7 +131,8 @@ impl Locks {
                     write,
                     start: r.0,
                     end: r.1,
-                    fid,
+                    fid: by.fid,
+                    share: by.share,
                 });
             }
             _ => {}
@@ -139,12 +151,14 @@ impl Locks {
         kind: u8,
         start: u64,
         length: u64,
+        stands: impl Fn(usize) -> bool,
     ) -> Option<Holder> {
         if kind == P9_LOCK_TYPE_UNLCK {
             return None;
         }
-        let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        let locks = files.get(&file)?;
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let locks = files.get_mut(&file)?;
+        locks.retain(|l| l.share.is_none_or(&stands));
         let l = Self::conflict(
             locks,
             owner,
@@ -212,26 +226,48 @@ mod tests {
         }
     }
 
+    fn lock(t: &Locks, o: &Owner, kind: u8, (start, length): (u64, u64), fid: u32) -> u8 {
+        let by = Through { fid, share: None };
+        t.lock(F, o, kind, start, length, by, |_| true)
+    }
+
+    #[test]
+    fn a_lock_goes_with_its_share() {
+        let t = Locks::default();
+        let (a, b) = (owner(1, 10), owner(1, 11));
+        let at = |fid, share| Through { fid, share: Some(share) };
+        let w = P9_LOCK_TYPE_WRLCK;
+        assert_eq!(t.lock(F, &a, w, 0, 0, at(1, 0), |_| true), P9_LOCK_SUCCESS);
+        assert_eq!(t.lock(F, &b, w, 0, 0, at(2, 1), |_| true), P9_LOCK_BLOCKED);
+        assert!(t.test(F, &b, w, 0, 0, |_| true).is_some());
+        assert_eq!(t.test(F, &b, w, 0, 0, |s| s != 0), None);
+        assert_eq!(
+            t.lock(F, &b, w, 0, 0, at(2, 1), |s| s != 0),
+            P9_LOCK_SUCCESS
+        );
+        assert_eq!(t.held(F), vec![(0, u64::MAX, true, 11)]);
+    }
+
     #[test]
     fn readers_share_and_a_writer_waits_for_them() {
         let t = Locks::default();
         let (a, b, c) = (owner(1, 10), owner(1, 11), owner(1, 12));
         assert_eq!(
-            t.lock(F, &a, P9_LOCK_TYPE_RDLCK, 0, 100, 1),
+            lock(&t, &a, P9_LOCK_TYPE_RDLCK, (0, 100), 1),
             P9_LOCK_SUCCESS
         );
         assert_eq!(
-            t.lock(F, &b, P9_LOCK_TYPE_RDLCK, 50, 100, 2),
+            lock(&t, &b, P9_LOCK_TYPE_RDLCK, (50, 100), 2),
             P9_LOCK_SUCCESS
         );
-        assert_eq!(t.lock(F, &c, P9_LOCK_TYPE_WRLCK, 99, 1, 3), P9_LOCK_BLOCKED);
+        assert_eq!(lock(&t, &c, P9_LOCK_TYPE_WRLCK, (99, 1), 3), P9_LOCK_BLOCKED);
         // Past both readers the writer has its range.
         assert_eq!(
-            t.lock(F, &c, P9_LOCK_TYPE_WRLCK, 150, 0, 3),
+            lock(&t, &c, P9_LOCK_TYPE_WRLCK, (150, 0), 3),
             P9_LOCK_SUCCESS
         );
         assert_eq!(
-            t.lock(F, &a, P9_LOCK_TYPE_RDLCK, 1000, 1, 1),
+            lock(&t, &a, P9_LOCK_TYPE_RDLCK, (1000, 1), 1),
             P9_LOCK_BLOCKED,
             "to the end means beyond"
         );
@@ -242,11 +278,11 @@ mod tests {
         let t = Locks::default();
         let a = owner(1, 10);
         assert_eq!(
-            t.lock(F, &a, P9_LOCK_TYPE_RDLCK, 0, 100, 1),
+            lock(&t, &a, P9_LOCK_TYPE_RDLCK, (0, 100), 1),
             P9_LOCK_SUCCESS
         );
         assert_eq!(
-            t.lock(F, &a, P9_LOCK_TYPE_WRLCK, 20, 10, 1),
+            lock(&t, &a, P9_LOCK_TYPE_WRLCK, (20, 10), 1),
             P9_LOCK_SUCCESS
         );
         assert_eq!(
@@ -259,19 +295,19 @@ mod tests {
     fn an_unlock_takes_out_a_middle_and_keeps_the_ends() {
         let t = Locks::default();
         let (a, b) = (owner(1, 10), owner(1, 11));
-        t.lock(F, &a, P9_LOCK_TYPE_WRLCK, 0, 100, 1);
+        lock(&t, &a, P9_LOCK_TYPE_WRLCK, (0, 100), 1);
         assert_eq!(
-            t.lock(F, &a, P9_LOCK_TYPE_UNLCK, 40, 20, 1),
+            lock(&t, &a, P9_LOCK_TYPE_UNLCK, (40, 20), 1),
             P9_LOCK_SUCCESS
         );
         assert_eq!(t.held(F), vec![(0, 40, true, 10), (60, 100, true, 10)]);
         assert_eq!(
-            t.lock(F, &b, P9_LOCK_TYPE_WRLCK, 40, 20, 2),
+            lock(&t, &b, P9_LOCK_TYPE_WRLCK, (40, 20), 2),
             P9_LOCK_SUCCESS
         );
-        assert_eq!(t.lock(F, &b, P9_LOCK_TYPE_WRLCK, 39, 1, 2), P9_LOCK_BLOCKED);
+        assert_eq!(lock(&t, &b, P9_LOCK_TYPE_WRLCK, (39, 1), 2), P9_LOCK_BLOCKED);
         // Another owner's unlock touches nothing of a's.
-        t.lock(F, &b, P9_LOCK_TYPE_UNLCK, 0, 0, 2);
+        lock(&t, &b, P9_LOCK_TYPE_UNLCK, (0, 0), 2);
         assert_eq!(t.held(F), vec![(0, 40, true, 10), (60, 100, true, 10)]);
     }
 
@@ -279,11 +315,11 @@ mod tests {
     fn the_same_owner_in_two_sessions_is_two_owners() {
         let t = Locks::default();
         assert_eq!(
-            t.lock(F, &owner(1, 10), P9_LOCK_TYPE_WRLCK, 0, 0, 1),
+            lock(&t, &owner(1, 10), P9_LOCK_TYPE_WRLCK, (0, 0), 1),
             P9_LOCK_SUCCESS
         );
         assert_eq!(
-            t.lock(F, &owner(2, 10), P9_LOCK_TYPE_RDLCK, 0, 1, 1),
+            lock(&t, &owner(2, 10), P9_LOCK_TYPE_RDLCK, (0, 1), 1),
             P9_LOCK_BLOCKED
         );
     }
@@ -292,9 +328,9 @@ mod tests {
     fn test_names_the_lock_in_the_way_and_none_when_the_way_is_clear() {
         let t = Locks::default();
         let (a, b) = (owner(1, 10), owner(1, 11));
-        t.lock(F, &a, P9_LOCK_TYPE_WRLCK, 10, 0, 1);
+        lock(&t, &a, P9_LOCK_TYPE_WRLCK, (10, 0), 1);
         assert_eq!(
-            t.test(F, &b, P9_LOCK_TYPE_RDLCK, 0, 20),
+            t.test(F, &b, P9_LOCK_TYPE_RDLCK, 0, 20, |_| true),
             Some(Holder {
                 write: true,
                 start: 10,
@@ -303,22 +339,22 @@ mod tests {
                 client: b"thylacine".to_vec()
             })
         );
-        assert_eq!(t.test(F, &b, P9_LOCK_TYPE_RDLCK, 0, 10), None);
+        assert_eq!(t.test(F, &b, P9_LOCK_TYPE_RDLCK, 0, 10, |_| true), None);
         assert_eq!(
-            t.test(F, &a, P9_LOCK_TYPE_WRLCK, 0, 0),
+            t.test(F, &a, P9_LOCK_TYPE_WRLCK, 0, 0, |_| true),
             None,
             "its own lock is never in its way"
         );
-        assert_eq!(t.test((9, 9), &b, P9_LOCK_TYPE_WRLCK, 0, 0), None);
+        assert_eq!(t.test((9, 9), &b, P9_LOCK_TYPE_WRLCK, 0, 0, |_| true), None);
     }
 
     #[test]
     fn a_clunk_lets_its_fids_locks_go_and_a_session_end_lets_all_go() {
         let t = Locks::default();
         let (a, b) = (owner(1, 10), owner(2, 20));
-        t.lock(F, &a, P9_LOCK_TYPE_WRLCK, 0, 10, 1);
-        t.lock(F, &a, P9_LOCK_TYPE_WRLCK, 20, 10, 2);
-        t.lock(F, &b, P9_LOCK_TYPE_RDLCK, 40, 10, 1);
+        lock(&t, &a, P9_LOCK_TYPE_WRLCK, (0, 10), 1);
+        lock(&t, &a, P9_LOCK_TYPE_WRLCK, (20, 10), 2);
+        lock(&t, &b, P9_LOCK_TYPE_RDLCK, (40, 10), 1);
         t.release_fid(1, 1);
         assert_eq!(t.held(F), vec![(20, 30, true, 10), (40, 50, false, 20)]);
         t.release_session(1);

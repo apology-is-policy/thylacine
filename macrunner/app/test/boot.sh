@@ -37,7 +37,7 @@
 # `boot`, the two of `gl`, `restart`, `full`, `first` and `cut` wait for a guest to have booted, which takes one that runs its tests
 # at each boot a minute or two, and `lost` for one that writes.
 #
-#   macrunner/app/test/boot.sh <build directory> [<leg>...]    exit 0 pass, 1 fail
+#   macrunner/app/test/boot.sh <build directory> [<leg>...]    exit 0 pass, 1 fail, 3 the bundle has no guest: not all was run
 #   THYLACINE_MAC_BUNDLE=<Thylacine.app>   (default: build/macrunner/Thylacine.app)
 # The images are cloned: the build directory's are not written to.
 set -u
@@ -49,8 +49,9 @@ helper=$bundle/Contents/XPCServices/thylacine-vmm.xpc/Contents/MacOS/thylacine-v
 build=${1:?usage: boot.sh <build directory> [<leg>...]}; shift
 legs=${*:-boot gl gl-memory restart stopped orphan twice refused full lost off line}
 packed=$bundle/Contents/Resources/guest/data
+unrun=
 if [ $# = 0 ]; then
-    if [ -f "$packed" ]; then legs="$legs first cut noroom"; else echo "NOT RUN: first cut noroom: the bundle has no guest"; fi
+    if [ -f "$packed" ]; then legs="$legs first cut noroom"; else unrun="NOT RUN: first cut noroom: the bundle has no guest (bundle.sh --guest)"; fi
 fi
 BOOT=${THYLACINE_BOOT_WAIT:-240}    # seconds a guest may take to say that it has booted
 LONG=$((2 * BOOT + 60))             # what no run of the app takes: its own end if this test is gone
@@ -404,4 +405,5 @@ for leg in $legs; do
     put_away
     [ -n "$legbad" ] || echo "PASS: $leg ($((SECONDS - t0)) s)"
 done
-[ -z "$failed" ]
+[ -z "$failed" ] || exit 1
+[ -z "$unrun" ] || { echo "$unrun"; exit 3; }

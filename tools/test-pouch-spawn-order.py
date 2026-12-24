@@ -18,7 +18,7 @@ p.add_argument('output', type=Path)
 p.add_argument('--cc', default=os.environ.get('CC') or shutil.which('/opt/homebrew/opt/llvm/bin/clang') or 'clang')
 p.add_argument('--mutant', choices=['close', 'query', 'legacy', 'flags', 'self-flags', 'open-flags', 'status-word',
     'cwd-tail', 'cwd-open', 'cwd-probe', 'cwd-join', 'search-cwd', 'search-probe',
-    'group-tail', 'group-bit', 'group-place', 'group-flag', 'group-errno', 'group-ask', 'group-ask-where', 'group-new', 'session'])
+    'group-tail', 'group-bit', 'group-place', 'group-flag', 'group-errno', 'group-ask', 'group-ask-where', 'group-new', 'group-late', 'group-unasked', 'session'])
 a = p.parse_args()
 r = Path(__file__).resolve().parent.parent
 sdk_flags = []
@@ -47,6 +47,8 @@ if a.mutant:
         'group-ask': ('pspawn_may_run(&dir, path))', '(pspawn_may_run(&dir, path) || 1))'),
         'group-ask-where': ('if (__pouch_spawn_at(dir, path, at)) return 0;', '(void)dir; strcpy(at, path);'),
         'group-new': ('in_group && attr->__pgrp && ', 'in_group && '),
+        'group-late': ('if (in_group && attr->__pgrp < 0) return EINVAL;', ''),
+        'group-unasked': ('if (in_group && attr->__pgrp < 0) return EINVAL;', 'if (attr && attr->__pgrp < 0) return EINVAL;'),
         'session': ('if (attrs & POSIX_SPAWN_SETSID) return ENOSYS;', ''),
         'cwd-open': ('int pf = open(at, ', 'int pf = open(op->path, '),
         'cwd-probe': ('if (stat(to, &st)) return errno;', 'if (0 && stat(to, &st)) return errno;'),

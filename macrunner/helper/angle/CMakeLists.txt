@@ -63,7 +63,9 @@ target_include_directories(angle PRIVATE
 # headers give them one for Android alone. Metal's shaders are compiled from their source when a display
 # is opened: Apple's compiler for them comes with Xcode only. The two locks are ANGLE's own default,
 # which WebKit does without: QEMU's thread draws and virglrenderer's waits for fences, in contexts that
-# share.
+# share. A command buffer that Metal ends with an error, because of a program that hung the GPU, takes no
+# context with it: ANGLE would otherwise refuse every fence and every context from then on. ANGLE asks
+# whether that switch is ANGLE_ENABLED and defines that word nowhere, so any value but ours means yes.
 set(found "__attribute__((visibility(\"default\")))")
 target_compile_definitions(angle PRIVATE
     "EGLAPI=${found}"
@@ -71,6 +73,9 @@ target_compile_definitions(angle PRIVATE
     "GL_APICALL=${found}"
     ANGLE_ENABLE_SHARE_CONTEXT_LOCK=1
     ANGLE_ENABLE_CONTEXT_MUTEX=1
+    ANGLE_DISABLED=0
+    ANGLE_ENABLED=1
+    ANGLE_METAL_LOSE_CONTEXT_ON_ERROR=ANGLE_DISABLED
     ANGLE_ENABLE_ESSL
     ANGLE_ENABLE_GLSL
     ANGLE_ENABLE_METAL
@@ -94,8 +99,11 @@ set_target_properties(angle PROPERTIES
     OBJCXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
 )
+# ANGLE's own warnings are not ours to read, but a call that macOS 15 does not have is an error here too;
+# -w would silence that one as well.
 target_compile_options(angle PRIVATE
-    -w
+    -Wno-everything
+    -Werror=unguarded-availability
     $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-fno-exceptions -fno-rtti>
     $<$<COMPILE_LANGUAGE:OBJCXX>:-fno-objc-arc -fobjc-weak -fobjc-exceptions -fobjc-call-cxx-cdtors>
 )

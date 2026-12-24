@@ -10,13 +10,15 @@ so Command::output() and TcpStream::connect both failed with it.
       answers FIOCLEX with 0, as socket() takes SOCK_CLOEXEC, and refuses
       FIONCLEX; an AF_INET one keeps its own FIONBIO.
       0073's case for a socketpair end goes: fcntl makes the same call for it.
+      What fcntl does not do, it does not do either: a read of a terminal or of
+      another 9P file waits, whatever the flag says.
 
 Witnesses: pouch-hello-fd's ioctl-flags leg; tools/test-pouch-fstat-ebadf.py;
 r1hello's Command and TCP legs.
 
 --- a/src/misc/ioctl.c
 +++ b/src/misc/ioctl.c
-@@ -34,6 +34,11 @@
+@@ -34,6 +34,13 @@
   *     to fit the fd, so a call that succeeds costs nothing more: a
   *     tagged pouch socket fd is dead when it has no live slot, any
   *     other when SYS_fstat answers -EBADF. isatty() keeps EBADF.
@@ -24,11 +26,13 @@ r1hello's Command and TCP legs.
 + *     terminal's: any open file takes them (Linux answers them before it
 + *     asks the file), so they are fcntl's F_SETFD and F_SETFL here. A
 + *     socket slot has no kernel descriptor to flag; its case says how
-+ *     each request answers.
++ *     each request answers. O_NONBLOCK is kept for every file and acted on by
++ *     pipes, socketpairs and /srv connections: a read of a terminal or of any
++ *     other 9P file still waits, set by ioctl or by fcntl.
   *   - unknown request on a live fd: ENOTTY (the Linux convention — Linux
   *     answers ENOTTY for unsupported ioctls even on real ttys; the
   *     pre-PTY-3 pouch answered ENOSYS for ALL ioctls).
-@@ -302,21 +307,29 @@
+@@ -313,21 +320,29 @@
  	int fk;
  
  	switch (req) {

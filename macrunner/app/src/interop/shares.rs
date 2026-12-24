@@ -2,73 +2,106 @@
 // changes the list while the guest's sessions are open. A folder that is stopped answers ESTALE from
 // then on, open files of it too, and is not listed; one that is shared again is another folder to
 // whoever had the first one open.
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::collections::HashMap;
+use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ninep::E_STALE;
+use ninep::{E_NOENT, E_STALE};
 
-use super::folder::Root;
+use super::folder::{self, FileId, Root};
 use super::Share;
 
 pub const MAX_SHARES: usize = 126;
 
-/// A share's folder, opened, and the device it is on.
-pub type OpenRoot = Arc<(Root, u64)>;
+pub type OpenRoot = Arc<Root>;
 
-enum Held {
-    /// Not opened yet: the first walk into the share that finds the folder does it.
-    No,
-    Open(OpenRoot),
-    /// Not shared any more.
-    Stopped,
+#[derive(Default)]
+struct Held {
+    /// The folder, from the first walk into the share that finds it.
+    root: Option<OpenRoot>,
+    /// What the sessions have open in it.
+    files: HashMap<u64, Arc<OwnedFd>>,
+    opened: u64,
+    stopped: bool,
 }
 
 struct Entry {
     share: Share,
+    barred: Option<FileId>,
     held: Mutex<Held>,
 }
 
 impl Entry {
-    fn new(share: Share) -> Arc<Entry> {
-        Arc::new(Entry {
-            share,
-            held: Mutex::new(Held::No),
-        })
-    }
-
     fn held(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn stands(&self) -> bool {
-        !matches!(*self.held(), Held::Stopped)
-    }
-
-    fn stop(&self) {
-        *self.held() = Held::Stopped;
+        !self.held().stopped
     }
 
     fn root(&self) -> Result<OpenRoot, u32> {
-        match &*self.held() {
-            Held::Open(r) => return Ok(r.clone()),
-            Held::Stopped => return Err(E_STALE),
-            Held::No => {}
+        {
+            let held = self.held();
+            match &held.root {
+                _ if held.stopped => return Err(E_STALE),
+                Some(r) => return Ok(r.clone()),
+                None => {}
+            }
+        }
+        self.look()
+    }
+
+    /// What is at the share's path now, which is its root from here on: the folder may have been
+    /// replaced, and its volume taken out and put back.
+    fn look(&self) -> Result<OpenRoot, u32> {
+        if !self.stands() {
+            return Err(E_STALE);
         }
         // With no lock: the folder can be on a volume that does not answer, and neither the menu nor
         // another session waits for it.
-        let root = Root::open(&self.share.path, self.share.read_only)?;
-        let dev = root.lstat(&[])?.st_dev as u32 as u64;
+        let found = self.open().map(Arc::new);
         let mut held = self.held();
-        match &*held {
-            // Another session was first.
-            Held::Open(r) => Ok(r.clone()),
-            Held::Stopped => Err(E_STALE),
-            Held::No => {
-                let r = Arc::new((root, dev));
-                *held = Held::Open(r.clone());
-                Ok(r)
-            }
+        if held.stopped {
+            return Err(E_STALE);
         }
+        let before = std::mem::replace(&mut held.root, found.as_ref().ok().cloned());
+        drop(held);
+        drop(before);
+        found
+    }
+
+    fn open(&self) -> Result<Root, u32> {
+        let s = &self.share;
+        let root = Root::open(&s.path, s.read_only, self.barred)?;
+        // Another volume of the same name is not what the person shared.
+        if s.volume.is_some() && root.volume() != s.volume {
+            return Err(E_NOENT);
+        }
+        Ok(root)
+    }
+}
+
+/// A file or directory a session has open in a share. Once the share is stopped the descriptor is
+/// closed, whether the guest gives its fid back or not.
+pub struct Opened {
+    entry: Arc<Entry>,
+    key: u64,
+    fd: Weak<OwnedFd>,
+}
+
+impl Opened {
+    pub fn fd(&self) -> Result<Arc<OwnedFd>, u32> {
+        self.fd.upgrade().ok_or(E_STALE)
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let fd = self.entry.held().files.remove(&self.key);
+        drop(fd);
     }
 }
 
@@ -80,7 +113,19 @@ struct All {
     changed: (u64, u64),
 }
 
-pub struct Shares(RwLock<All>);
+impl All {
+    fn standing(&self, name: &str) -> Option<&Arc<Entry>> {
+        let mut all = self.entries.iter();
+        all.find(|e| e.stands() && e.share.name == name)
+    }
+}
+
+pub struct Shares {
+    all: RwLock<All>,
+    /// The app's own directory, which no share reaches: the guest's disks are in it, and the list of
+    /// what is shared.
+    barred: Option<FileId>,
+}
 
 fn now() -> (u64, u64) {
     let t = SystemTime::now()
@@ -89,12 +134,27 @@ fn now() -> (u64, u64) {
     (t.as_secs(), t.subsec_nanos() as u64)
 }
 
+/// What a share that is stopped had open goes. A close can wait for a server that does not answer, so
+/// neither the list nor the menu's thread waits for it.
+fn stop(e: &Entry) {
+    let mut held = e.held();
+    let gone = std::mem::take(&mut *held);
+    held.stopped = true;
+    drop(held);
+    let close = std::thread::Builder::new().name("a stopped share".into());
+    // Without a thread to spare it is this one that waits.
+    close.spawn(move || drop(gone)).ok();
+}
+
 impl Shares {
-    pub fn new(shares: Vec<Share>) -> Result<Shares, String> {
-        let all = Shares(RwLock::new(All {
-            entries: Vec::new(),
-            changed: now(),
-        }));
+    pub fn new(shares: Vec<Share>, barred: Option<&Path>) -> Result<Shares, String> {
+        let all = Shares {
+            all: RwLock::new(All {
+                entries: Vec::new(),
+                changed: now(),
+            }),
+            barred: barred.and_then(|dir| folder::id_at(dir).ok()),
+        };
         for s in shares {
             all.add(s)?;
         }
@@ -102,23 +162,35 @@ impl Shares {
     }
 
     fn all(&self) -> RwLockReadGuard<'_, All> {
-        self.0.read().unwrap_or_else(|e| e.into_inner())
+        self.all.read().unwrap_or_else(|e| e.into_inner())
     }
 
     fn all_mut(&self) -> RwLockWriteGuard<'_, All> {
-        self.0.write().unwrap_or_else(|e| e.into_inner())
+        self.all.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn entry(&self, share: Share) -> Arc<Entry> {
+        Arc::new(Entry {
+            share,
+            barred: self.barred,
+            held: Mutex::default(),
+        })
+    }
+
+    /// Is `path`, which has no link in it, the app's own directory or in it?
+    pub fn bars(&self, path: &Path) -> bool {
+        folder::is_in(path, self.barred)
     }
 
     pub fn add(&self, share: Share) -> Result<(), String> {
         let mut all = self.all_mut();
-        let standing = || all.entries.iter().filter(|e| e.stands());
-        if standing().count() >= MAX_SHARES {
+        if all.entries.iter().filter(|e| e.stands()).count() >= MAX_SHARES {
             return Err(format!("at most {MAX_SHARES} folders can be shared"));
         }
-        if standing().any(|e| e.share.name == share.name) {
+        if all.standing(&share.name).is_some() {
             return Err(format!("two shares are named '{}'", share.name));
         }
-        all.entries.push(Entry::new(share));
+        all.entries.push(self.entry(share));
         all.changed = now();
         Ok(())
     }
@@ -126,12 +198,10 @@ impl Shares {
     /// No request that comes after this reaches the folder. Whether there was one of that name.
     pub fn stop(&self, name: &str) -> bool {
         let mut all = self.all_mut();
-        let found = all
-            .entries
-            .iter()
-            .find(|e| e.stands() && e.share.name == name);
-        let Some(e) = found else { return false };
-        e.stop();
+        let Some(e) = all.standing(name) else {
+            return false;
+        };
+        stop(e);
         all.changed = now();
         true
     }
@@ -139,18 +209,16 @@ impl Shares {
     /// The same folder under the same name, and what the guest may do in it from now on.
     pub fn set_read_only(&self, name: &str, read_only: bool) -> bool {
         let mut all = self.all_mut();
-        let found = all
-            .entries
-            .iter()
-            .find(|e| e.stands() && e.share.name == name);
-        let Some(e) = found else { return false };
+        let Some(e) = all.standing(name) else {
+            return false;
+        };
         if e.share.read_only != read_only {
             let share = Share {
                 read_only,
                 ..e.share.clone()
             };
-            e.stop();
-            all.entries.push(Entry::new(share));
+            stop(e);
+            all.entries.push(self.entry(share));
             all.changed = now();
         }
         true
@@ -194,6 +262,32 @@ impl Shares {
     pub(super) fn root(&self, place: usize) -> Result<OpenRoot, u32> {
         let e = self.all().entries[place].clone();
         e.root()
+    }
+
+    /// The same for a walk that comes into the share: what is at its path now.
+    pub(super) fn look(&self, place: usize) -> Result<OpenRoot, u32> {
+        let e = self.all().entries[place].clone();
+        e.look()
+    }
+
+    /// `fd`, open in the share for as long as the share stands and the session keeps what this gives.
+    pub(super) fn opened(&self, place: usize, fd: OwnedFd) -> Result<Opened, u32> {
+        let entry = self.all().entries[place].clone();
+        let fd = Arc::new(fd);
+        let mut held = entry.held();
+        if held.stopped {
+            return Err(E_STALE);
+        }
+        let key = held.opened;
+        held.opened += 1;
+        let weak = Arc::downgrade(&fd);
+        held.files.insert(key, fd);
+        drop(held);
+        Ok(Opened {
+            entry,
+            key,
+            fd: weak,
+        })
     }
 
     pub(super) fn changed(&self) -> (u64, u64) {

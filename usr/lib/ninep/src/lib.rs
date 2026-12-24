@@ -172,6 +172,7 @@ pub const E_FBIG: u32 = 27;
 pub const E_NOSPC: u32 = 28;
 pub const E_ROFS: u32 = 30;
 pub const E_MLINK: u32 = 31;
+pub const E_NFILE: u32 = 23;
 pub const E_NAMETOOLONG: u32 = 36;
 pub const E_NOTEMPTY: u32 = 39;
 pub const E_LOOP: u32 = 40;

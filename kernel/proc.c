@@ -452,8 +452,7 @@ static struct Proc *proc_alloc_id(struct AddrSpace *share, u32 page_budget, int 
     // R5-H F79: atomic counter bump (was non-atomic ++).
     __atomic_fetch_add(&g_proc_created, 1u, __ATOMIC_RELAXED);
 
-    // P2-Fc: each Proc gets its own handle table. On OOM (now reachable
-    // post-R5-F F50; PANIC_ON_FAIL dropped from g_handle_table_cache),
+    // P2-Fc: each Proc gets its own handle table. On OOM,
     // delegate cleanup to proc_free — which is future-proof against
     // struct Proc growth (R5-F F53). The Proc has no territory / threads /
     // children yet (KP_ZERO), so proc_free's territory_unref(NULL) +
@@ -7368,7 +7367,12 @@ bool spawn_birth_released(const struct Proc *parent, const struct Proc *child) {
         return true;
     if (child->magic != PROC_MAGIC)
         extinction("spawn_birth_released: bad child");
+    // A job stop ends the wait too: the child sleeps in its stop, short of the
+    // birth park, until somebody continues it, and that is for the spawner to do
+    // or to hear of (WAIT_UNTRACED). The hold stands; continued, it still parks.
+    // proc_job_stop_one_locked wakes child_waiters under this lock.
     return (child->state != PROC_STATE_ALIVE) ||
+           (__atomic_load_n(&child->job_stop_req, __ATOMIC_ACQUIRE) != 0) ||
            (__atomic_load_n(&child->debug_birth_hold, __ATOMIC_ACQUIRE) !=
             BIRTH_HOLD_UNBORN);
 }

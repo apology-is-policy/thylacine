@@ -37,6 +37,12 @@ MUTANTS = {
     'nonblock-one-way': [('ioctl.c', ': fl & ~O_NONBLOCK);', ': fl);')],
     'nonblock-drops-append': [('ioctl.c', '? fl | O_NONBLOCK :', '? O_NONBLOCK :')],
     'fstat-flat': [('fstat.c', '\tif (rc < 0)    return __syscall_ret(rc);\n', '\tif (rc < 0)    return __syscall_ret(-1);\n')],
+    'tty-refused-raw': [('ioctl.c', '\tif (r != -EACCES) return __syscall_ret(r);\n\terrno = refused;\n', '\t(void)refused; return __syscall_ret(r);\n')],
+    'tty-every-error': [('ioctl.c', '\tif (r != -EACCES) return __syscall_ret(r);\n', '\tif (r >= 0) return __syscall_ret(r);\n')],
+    'gpgrp-eperm': [('ioctl.c', 'return tty_answer(r, ENOTTY);\n\t\t/* 0 = no foreground', 'return tty_answer(r, EPERM);\n\t\t/* 0 = no foreground')],
+    'spgrp-asks-nothing': [('ioctl.c', 'if (r == -EACCES && __syscall(SYS_tty_get_fg, fd) == -EACCES)', 'if (0)')],
+    'spgrp-always-enotty': [('ioctl.c', 'if (r == -EACCES && __syscall(SYS_tty_get_fg, fd) == -EACCES)', 'if (r == -EACCES)')],
+    'sctty-enotty': [('ioctl.c', 'return tty_answer(__syscall(SYS_tty_acquire, fd), EPERM);', 'return tty_answer(__syscall(SYS_tty_acquire, fd), ENOTTY);')],
 }
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('musl', type=Path)

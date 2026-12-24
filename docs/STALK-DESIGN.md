@@ -122,15 +122,21 @@ static_asserts re-bump 16->32 bytes/entry (deliberate; documented).
 **What a crossing costs (2026-12-22).** The clone above is made where the
 mounted root is the answer and leaves the resolver: it will be opened, created
 in or kept. A mounted root that the resolver only walks on from, or whose
-metadata is the answer (`STALK_STAT`), is **lent** instead (`spoor_lend`): a
+metadata is the answer (`stalk_stat`), is **lent** instead (`spoor_lend`): a
 Spoor with a name of its own that stands on the mount source's Dev state and
 holds a reference of the source until it is let go. So a lookup binds no fid on
 its way through a mount: a Proc at its fid share (ARCH 21.12 part 5) can still
 `stat` what lies below one, and the server is not asked for a clone that decides
-nothing. A lent Spoor is never opened, created in, removed through, kept or given a
-descriptor. A Dev opts in and is asked about each source (`Dev.lends`). dev9p lends
-while the source's session lives: on a dead one the clone runs, fails and says why,
-where the Larder would still answer from what it holds of the tree. `/env` does not
+nothing. (Not every form of a path is passed that lightly; ARCH 21.12 part 5 has the
+list of what still takes a slot.) A lent Spoor is never opened, created in, removed
+through, kept or given a descriptor. A Dev hook that holds on to the Spoor it is given
+holds the lender and not the loan: `open_cached` is the one, whose open keeps the
+directory it was made from, for a fid it may need later. A Dev opts in and is asked about
+each source (`Dev.lends`). dev9p lends while the source's server is there. Of one that has
+gone the clone runs, fails and says why, where the Larder would still answer from what it
+holds of the tree. The hook asks the transport (`p9_client_is_gone`) and not only the
+session's own mark: a session finds out that its server has gone when it next sends or
+reads, and the clone that a loan replaces was what did that. `/env` does not
 lend: its zero-element walk stamps the caller's environment, so it must run. A source
 that is itself an opened file is cloned as before, because 9P refuses a walk from an
 opened fid.

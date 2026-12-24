@@ -16,6 +16,14 @@ pub fn next_ctx_pub(seq: u32, held: impl Fn(u32) -> bool) -> u32 {
     }
 }
 
+/// Must `conn` wait before it is given another slot? While a slot it asked for, whose
+/// create a stall met (`asker`), still owes its destroy (`owed`). A client asks again
+/// every few milliseconds, so without this one client on a device that stalls again and
+/// again takes a slot for each stall, until no other client finds one.
+pub fn waits_for_its_own(owed: &[bool], asker: &[Option<u64>], conn: u64) -> bool {
+    owed.iter().zip(asker).any(|(&o, &a)| o && a == Some(conn))
+}
+
 /// The span one compositor's fixed device-context ids lie in: each is
 /// `ctx_base` and an offset below this.
 pub const CTX_BAND: u32 = 0x1000;
@@ -54,6 +62,17 @@ mod tests {
         }
         assert_eq!(seq_base(0x40, 0x47) + 1, 0x47);
         assert_eq!(next_ctx_pub(seq_base(0, 3), |_| false), 3);
+    }
+
+    #[test]
+    fn a_client_waits_for_the_slot_its_own_stalled_create_holds() {
+        let asker = [None, Some(7), Some(8), Some(9)];
+        let owed = [true, true, true, false];
+        assert!(waits_for_its_own(&owed, &asker, 7));
+        assert!(waits_for_its_own(&owed, &asker, 8));
+        assert!(!waits_for_its_own(&owed, &asker, 9), "its destroy has run");
+        assert!(!waits_for_its_own(&owed, &asker, 1), "another client's slots are no reason");
+        assert!(!waits_for_its_own(&[false; 4], &asker, 7));
     }
 
     #[test]

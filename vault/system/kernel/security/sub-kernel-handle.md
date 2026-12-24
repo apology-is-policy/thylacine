@@ -13,7 +13,7 @@ locks: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 18", "specs/handles.tla", "specs/handle_slots.tla"]
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## A take's sync across the table (B-3h3, 2026-11-02)
 
@@ -565,7 +565,8 @@ same free slot, the second write clobbering the first — two fds naming one
 slot, one object's table reference leaked, then a double release at close.
 
 `handle_table_free` frees the blocks after every slot's release, because a close still walks
-them (`handle_fd_drop`, the lock owners).
+them (`handle_fd_drop`, the lock owners). Each lock owner's sync walks every live slot, so the teardown yields the
+CPU between owners.
 
 `handle_table_free` deliberately takes **no** lock, and the justification is
 narrow enough that the code marks it a FOOTGUN: it runs only where exactly

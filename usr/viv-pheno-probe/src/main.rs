@@ -3004,6 +3004,40 @@ unsafe fn run_linux() -> ! {
     );
     leg!(rep, rdset[0] == 0, b"L143\n");
 
+    // L375-L376: a hang-up says nothing about writing. A pipe's read end, its writer gone, in
+    // the write set alone: Linux waits, and 0 is the timeout's answer. One that came at once
+    // would have a program with no timeout ask again for ever.
+    {
+        let mut hung: [i32; 2] = [-1, -1];
+        leg!(
+            rep,
+            svc3(NR_PIPE2, hung.as_mut_ptr() as u64, 0, 0) == 0
+                && svc3(NR_CLOSE, hung[1] as u64, 0, 0) == 0,
+            b"L375\n"
+        );
+        wrset = [0; 16];
+        wrset[(hung[0] as usize) / 64] = 1u64 << ((hung[0] as usize) % 64);
+        let ts_60: [i64; 2] = [0, 60_000_000];
+        let t0 = mono_ns();
+        let n = svc6(
+            NR_PSELECT6,
+            (hung[0] + 1) as u64,
+            0,
+            wrset.as_mut_ptr() as u64,
+            0,
+            ts_60.as_ptr() as u64,
+            0,
+        );
+        leg!(
+            rep,
+            n == 0
+                && wrset.iter().all(|w| *w == 0)
+                && mono_ns().wrapping_sub(t0) >= 30_000_000,
+            b"L376\n"
+        );
+        let _ = svc3(NR_CLOSE, hung[0] as u64, 0, 0);
+    }
+
     // --- V-5d F1: a NEGATIVE fd is INERT ------------------------------------
     // poll(2): "If fd is negative, then the corresponding events field is
     // ignored and the revents field returns zero." It contributes nothing to

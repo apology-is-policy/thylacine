@@ -159,6 +159,15 @@ static void spoor_transport_hangup(void *ctx) {
     if (st->tx_spoor) (void)pipe_hangup_write(st->tx_spoor);
 }
 
+// A pipe with no reader left. Any other tx cannot say.
+static bool spoor_transport_gone(void *ctx) {
+    struct p9_spoor_transport *st = (struct p9_spoor_transport *)ctx;
+    if (!st || st->magic != P9_SPOOR_TRANSPORT_MAGIC) return true;
+    struct Spoor *tx = st->tx_spoor;
+    if (!tx || tx->dev != &devpipe) return true;
+    return (devpipe.poll(tx, 0, NULL) & POLLERR) != 0;
+}
+
 // =============================================================================
 // Public API.
 // =============================================================================
@@ -204,6 +213,7 @@ struct p9_transport_ops p9_spoor_transport_ops(struct p9_spoor_transport *st) {
     ops.recv_now          = spoor_transport_recv_now;
     ops.send_ready        = spoor_transport_send_ready;
     ops.hangup            = spoor_transport_hangup;
+    ops.gone              = spoor_transport_gone;
     ops.deadline          = NULL;
     ops.ctx               = (void *)st;
     return ops;

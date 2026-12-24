@@ -2,25 +2,16 @@
 // helper, tried without a machine: epoxy finds ANGLE beside the program, ANGLE gives OpenGL ES 3 on
 // Metal, a picture copied into an IOSurface lands there whole, the right way up and as blue, green, red,
 // alpha, and a Metal event tells when; and a thread that waits for the GPU does not hold up another's
-// calls. It also says what the parts of a frame cost. angle.sh builds and runs it.
+// calls; and work that Metal threw away ends no fence but its own. It also says what the parts of a frame
+// cost. angle.sh builds and runs it, and virgl.m after it.
 #include <IOSurface/IOSurface.h>
-#include <epoxy/egl.h>
-#include <epoxy/gl.h>
 #include <pthread.h>
 #include <stdatomic.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-#include <unistd.h>
+#include <objc/runtime.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "gl.h"
 
-#ifndef EGL_PLATFORM_ANGLE_ANGLE
-#define EGL_PLATFORM_ANGLE_ANGLE 0x3202
-#define EGL_PLATFORM_ANGLE_TYPE_ANGLE 0x3203
-#define EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE 0x3489
-#endif
 #ifndef EGL_IOSURFACE_ANGLE
 #define EGL_IOSURFACE_ANGLE 0x3454
 #define EGL_IOSURFACE_PLANE_ANGLE 0x345A
@@ -36,87 +27,6 @@
 #define EGL_SYNC_METAL_SHARED_EVENT_SIGNAL_VALUE_LO_ANGLE 0x34DA
 #define EGL_SYNC_METAL_SHARED_EVENT_SIGNAL_VALUE_HI_ANGLE 0x34DB
 #endif
-
-static EGLDisplay dpy;
-static EGLConfig config;
-static EGLContext ctx, other;
-static int failed;
-
-static void bad(const char *what)
-{
-    printf("FAIL: %s (EGL %#x, GL %#x)\n", what, eglGetError(),
-           eglGetCurrentContext() ? glGetError() : 0);
-    failed = 1;
-}
-
-static void need(bool ok, const char *what)
-{
-    if (!ok) {
-        bad(what);
-        exit(1);
-    }
-}
-
-static double ms(void)
-{
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6;
-}
-
-static void open_display(void)
-{
-    // As ui/egl-helpers.c asks for them.
-    const EGLint metal[] = {EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE, EGL_NONE};
-    const EGLint wanted[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-                             EGL_RED_SIZE, 5, EGL_GREEN_SIZE, 5, EGL_BLUE_SIZE, 5, EGL_ALPHA_SIZE, 0, EGL_NONE};
-    const EGLint es[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-    static const char *const egl[] = {"EGL_ANGLE_iosurface_client_buffer", "EGL_EXT_device_query",
-                                      "EGL_ANGLE_metal_shared_event_sync", "EGL_KHR_fence_sync",
-                                      "EGL_KHR_surfaceless_context", "EGL_KHR_create_context"};
-    EGLint n = 0;
-    double t = ms();
-
-    need(epoxy_has_egl_extension(NULL, "EGL_EXT_platform_base"), "EGL has no platforms: epoxy did not find ANGLE");
-    dpy = eglGetPlatformDisplayEXT(EGL_PLATFORM_ANGLE_ANGLE, NULL, metal);
-    need(dpy != EGL_NO_DISPLAY && eglInitialize(dpy, NULL, NULL), "no display on Metal");
-    need(eglBindAPI(EGL_OPENGL_ES_API) && eglChooseConfig(dpy, wanted, &config, 1, &n) && n == 1, "no config");
-    ctx = eglCreateContext(dpy, config, EGL_NO_CONTEXT, es);
-    need(ctx && eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx), "no context without a surface");
-    other = eglCreateContext(dpy, config, ctx, es);
-    need(other != EGL_NO_CONTEXT, "no second context that shares with the first");
-    printf("open: %.0f ms; %s; %s\n", ms() - t, glGetString(GL_VERSION), glGetString(GL_RENDERER));
-    if (epoxy_is_desktop_gl() || epoxy_gl_version() < 30) {
-        bad("this is not OpenGL ES 3");
-    }
-    for (size_t i = 0; i < sizeof(egl) / sizeof(egl[0]); i++) {
-        if (!epoxy_has_egl_extension(dpy, egl[i])) {
-            bad(egl[i]);
-        }
-    }
-    if (!epoxy_has_gl_extension("GL_EXT_texture_format_BGRA8888")) {
-        bad("GL_EXT_texture_format_BGRA8888");
-    }
-}
-
-static GLuint framebuffer(GLuint texture)
-{
-    GLuint fb;
-
-    glGenFramebuffers(1, &fb);
-    glBindFramebuffer(GL_FRAMEBUFFER, fb);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
-    need(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "a texture cannot be drawn into");
-    return fb;
-}
-
-static GLuint texture(int w, int h)
-{
-    GLuint t;
-
-    glGenTextures(1, &t);
-    glBindTexture(GL_TEXTURE_2D, t);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    return t;
-}
 
 // An IOSurface as a texture, as ui/iosurface-frames.m makes one.
 static IOSurfaceRef surface(int w, int h, GLuint *fb)
@@ -145,6 +55,7 @@ static IOSurfaceRef surface(int w, int h, GLuint *fb)
     return s;
 }
 
+static id<MTLDevice> metal;
 static id<MTLSharedEvent> event;
 static MTLSharedEventListener *listener;
 
@@ -154,7 +65,8 @@ static void events(void)
 
     need(eglQueryDisplayAttribEXT(dpy, EGL_DEVICE_EXT, &egl_device) &&
          eglQueryDeviceAttribEXT((EGLDeviceEXT)egl_device, EGL_METAL_DEVICE_ANGLE, &device), "no Metal device");
-    event = [(id<MTLDevice>)(void *)device newSharedEvent];
+    metal = (id<MTLDevice>)(void *)device;
+    event = [metal newSharedEvent];
     listener = [[MTLSharedEventListener alloc] init];
     need(event && listener, "no shared event");
 }
@@ -222,47 +134,6 @@ static void a_frame(bool last_first, uint64_t number)
         bad(last_first ? "a picture with its last row first arrives wrong" : "a picture arrives wrong");
     }
     IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
-}
-
-// Work for the GPU that takes a while: `turns` of a loop at every pixel.
-static GLuint work_fb, program;
-static GLint turns_at;
-
-static void work_init(void)
-{
-    static const char *const vs = "#version 300 es\nvoid main() { vec2 p = vec2((gl_VertexID << 1) & 2, "
-                                  "gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }";
-    static const char *const fs = "#version 300 es\nprecision highp float; uniform int turns; out vec4 c; void main() "
-                                  "{ float x = gl_FragCoord.x; for (int i = 0; i < turns; i++) x = fract(sin(x) * 43.7); "
-                                  "c = vec4(x); }";
-    const GLenum kinds[] = {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER};
-    const char *const texts[] = {vs, fs};
-    GLint ok = 0;
-    GLuint vao;
-
-    program = glCreateProgram();
-    for (int i = 0; i < 2; i++) {
-        GLuint s = glCreateShader(kinds[i]);
-        glShaderSource(s, 1, &texts[i], NULL);
-        glCompileShader(s);
-        glAttachShader(program, s);
-    }
-    glLinkProgram(program);
-    glGetProgramiv(program, GL_LINK_STATUS, &ok);
-    need(ok, "a program does not link");
-    turns_at = glGetUniformLocation(program, "turns");
-    glGenVertexArrays(1, &vao);
-    glBindVertexArray(vao);
-    work_fb = framebuffer(texture(1024, 1024));
-}
-
-static void work(int turns)
-{
-    glBindFramebuffer(GL_FRAMEBUFFER, work_fb);
-    glViewport(0, 0, 1024, 1024);
-    glUseProgram(program);
-    glUniform1i(turns_at, turns);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
 typedef struct Wait {
@@ -403,6 +274,108 @@ static void two_threads(void)
     }
 }
 
+// Metal ends a command buffer with an error when a program hangs the GPU, this one or another of the Mac's.
+// The GPU is everybody's, so none is hung here: the buffers say of themselves that they have failed.
+static atomic_bool throw_away;
+static MTLCommandBufferStatus (*real_status)(id, SEL);
+static NSError *(*real_error)(id, SEL);
+
+static MTLCommandBufferStatus status_of(id buffer, SEL sel)
+{
+    MTLCommandBufferStatus s = real_status(buffer, sel);
+    return s == MTLCommandBufferStatusCompleted && atomic_load(&throw_away) ? MTLCommandBufferStatusError : s;
+}
+
+static NSError *error_of(id buffer, SEL sel)
+{
+    if (atomic_load(&throw_away)) {
+        return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorTimeout userInfo:nil];
+    }
+    return real_error(buffer, sel);
+}
+
+static bool told(EGLSyncKHR fence)
+{
+    bool yes = fence != EGL_NO_SYNC_KHR &&
+               eglClientWaitSyncKHR(dpy, fence, 0, 2000000000ull) == EGL_CONDITION_SATISFIED_KHR;
+    if (fence != EGL_NO_SYNC_KHR) {
+        eglDestroySyncKHR(dpy, fence);
+    }
+    return yes;
+}
+
+static void work_thrown_away(uint64_t number)
+{
+    const EGLint es[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    id<MTLCommandQueue> queue = [metal newCommandQueue];
+    Class kind = object_getClass([queue commandBuffer]);
+    EGLSyncKHR fence;
+    EGLContext c;
+
+    real_status = (void *)method_setImplementation(class_getInstanceMethod(kind, @selector(status)), (IMP)status_of);
+    real_error = (void *)method_setImplementation(class_getInstanceMethod(kind, @selector(error)), (IMP)error_of);
+    atomic_store(&throw_away, true);
+    work(16);
+    fence = eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, NULL);
+    glFlush();
+    if (!told(fence)) {
+        bad("a fence is not told when Metal threw its work away");
+    }
+    atomic_store(&throw_away, false);
+    work(16);
+    fence = eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, NULL);
+    glFlush();
+    while (glGetError()) { // the program's own, for the work that was lost
+    }
+    if (!told(fence)) {
+        bad("after work that Metal threw away there are no more fences");
+    }
+    c = eglCreateContext(dpy, config, ctx, es);
+    if (c == EGL_NO_CONTEXT) {
+        bad("after work that Metal threw away there are no more contexts");
+    } else {
+        eglDestroyContext(dpy, c);
+    }
+    finish(number);
+    printf("thrown away: fences and contexts go on\n");
+}
+
+// Whether a new texture has what another program left: ANGLE does not clear one that is made without pixels.
+static void new_memory(void)
+{
+    enum { TEXTURES = 64, SIDE = 256 };
+    static uint32_t pixels[SIDE * SIDE];
+    GLuint t[TEXTURES];
+    int left = 0;
+
+    memset(pixels, 0xA5, sizeof(pixels));
+    for (int i = 0; i < TEXTURES; i++) {
+        GLuint fb;
+        t[i] = texture(SIDE, SIDE);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        fb = framebuffer(t[i]);
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        glDeleteFramebuffers(1, &fb);
+    }
+    glDeleteTextures(TEXTURES, t);
+    glFinish();
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, other);
+    for (int i = 0; i < TEXTURES; i++) {
+        GLuint fb = framebuffer(t[i] = texture(SIDE, SIDE));
+        glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        for (int j = 0; j < SIDE * SIDE; j++) {
+            left += pixels[j] == 0xA5A5A5A5;
+        }
+        glDeleteFramebuffers(1, &fb);
+    }
+    glDeleteTextures(TEXTURES, t);
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx);
+    printf("new textures: %d of %d pixels are another's\n", left, TEXTURES * SIDE * SIDE);
+    if (left) {
+        bad("a new texture shows what another program left in it");
+    }
+}
+
 static int by_size(const void *a, const void *b)
 {
     double x = *(const double *)a, y = *(const double *)b;
@@ -452,7 +425,9 @@ int main(void)
         work_init();
         a_waiting_thread();
         two_threads();
-        costs(3);
+        new_memory();
+        work_thrown_away(3);
+        costs(4);
         if (glGetError()) {
             bad("an error nobody asked about");
         }

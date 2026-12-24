@@ -178,7 +178,7 @@ if step dtc "$(pin dtc 3) $DTC"; then library dtc $DTC; built; fi
 # OpenGL for the guest (MAC-RUNNER 4.3): virglrenderer draws what the guest sends with OpenGL ES, ANGLE is
 # OpenGL ES on Metal, and epoxy finds ANGLE's functions when the first is called: a machine without 3D
 # never loads it. Its headers go where the two that come after it look.
-if step angle "$(commit angle) $(sha "$HERE/angle/CMakeLists.txt")"; then
+if step angle "$(commit angle) $(sha "$HERE/angle/CMakeLists.txt") $(sums angle)"; then
     : > "$OUT/log/angle.log"
     unpack angle
     A=$OUT/src/angle/Source/ThirdParty/ANGLE

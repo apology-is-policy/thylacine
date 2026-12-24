@@ -453,6 +453,54 @@ void test_9p_srvconn_transport_recv_ready_tracks_s2c(void) {
 }
 
 // =============================================================================
+// 9p_srvconn_transport.gone_when_the_server_goes
+//
+// The connection of a server that exits is torn down under a client that is neither sending
+// nor reading. The transport says so at once, an unread reply or not, and sends nothing to
+// find out. A c2s with no room is not that: its server is slow, and there.
+// =============================================================================
+
+void test_9p_srvconn_transport_gone_when_the_server_goes(void) {
+    srv_registry_reset();
+
+    struct Proc *server = NULL;
+    struct Proc *client = NULL;
+    int svc_h = -1, conn_h = -1;
+    struct SrvConn *cn = open_byte_mode_pair(&server, &client, &svc_h, &conn_h);
+    TEST_ASSERT(cn != NULL, "open_byte_mode_pair");
+
+    struct p9_srvconn_transport st;
+    TEST_EXPECT_EQ(p9_srvconn_transport_init(&st, cn), 0, "init");
+    struct p9_transport_ops ops = p9_srvconn_transport_ops(&st);
+    u8 rbuf[64];
+    struct p9_transport t;
+    TEST_EXPECT_EQ(p9_transport_init(&t, ops, rbuf, sizeof(rbuf)), 0, "transport init");
+
+    static const u8 frame[P9_HDR_LEN] = { P9_HDR_LEN, 0, 0, 0, P9_RCLUNK, 1, 0 };
+    bool fresh = p9_transport_gone(&t);
+    long put = 1;
+    for (u32 i = 0; put > 0 && i < cn->c2s.cap; i++)
+        put = srvconn_client_send_frame(cn, frame, (long)sizeof(frame));
+    bool full  = p9_transport_gone(&t);
+    long reply = srvconn_server_send(cn, frame, (long)sizeof(frame));
+    srvconn_teardown(cn);
+    bool torn  = p9_transport_gone(&t);
+    int  sent  = p9_transport_send(&t, frame, sizeof(frame));
+
+    (void)ops.close(ops.ctx);
+    p9_transport_destroy(&t);
+    p9_srvconn_transport_destroy(&st);
+    cleanup_byte_mode_pair(server, client, conn_h);
+
+    TEST_ASSERT(!fresh, "control: a server that is there");
+    TEST_EXPECT_EQ((u64)(s64)put, 0ull, "premise: no room is left for a frame");
+    TEST_ASSERT(!full, "which does not make the server gone");
+    TEST_EXPECT_EQ((u64)(s64)reply, (u64)sizeof(frame), "premise: a reply that nobody reads");
+    TEST_ASSERT(torn, "the torn connection is gone, whatever is left to read");
+    TEST_EXPECT_EQ((u64)(s64)sent, (u64)(s64)P9_TRANSPORT_HUNGUP, "as a send would have found");
+}
+
+// =============================================================================
 // 9p_srvconn_transport.recv_routes_from_s2c_ring
 // =============================================================================
 

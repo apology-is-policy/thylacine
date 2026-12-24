@@ -313,7 +313,8 @@ taken outside it could pair the old session with the new group. The terminal is 
 before its first thread is made ready, under the process table lock and then `g_pts_lock`, which is the order everywhere
 else. A terminal that ends in between is skipped: the child is in its group, and its reads see the hang-up.
 
-**What a refusal leaves.** No child, no number, no handle and no page.
+**What a refusal leaves.** No child, no handle and no page, and no number is answered. The ids drawn for the child are spent:
+it is made whole before the group is judged, and an id is never used again.
 
 **Not here.** A new session at birth is not part of the vote, and a spawn that asks for one with
 `SPAWN_PERM_SESSION_HANGUP` may not carry this tail (`-T_E_INVAL`): a child that already leads a group cannot start a

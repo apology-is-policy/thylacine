@@ -1501,9 +1501,12 @@ static s64 sys_pci_irq_op(u64 op, u64 hraw, u64 a1, u64 a2) {
 
 // Reserve two numbers (lowest first) and create the pipe; nothing is
 // installed. On failure nothing is held: handle_reserve's -T_E_MFILE or
-// -T_E_NOMEM, and -T_E_NOMEM when there is no memory for the pipe.
+// -T_E_NOMEM, and -T_E_NOMEM with `*no_pipe` set when there is no memory for the
+// pipe itself, which Linux's pipe2 reports as another errno.
 static int sys_pipe_reserve(struct Proc *p, hidx_t *rd_h, hidx_t *wr_h,
-                            struct Spoor **rd_out, struct Spoor **wr_out) {
+                            struct Spoor **rd_out, struct Spoor **wr_out,
+                            bool *no_pipe) {
+    *no_pipe = false;
     hidx_t a = handle_reserve(p, 0);
     if (a < 0)                                       return a;
     hidx_t b = handle_reserve(p, 0);
@@ -1517,6 +1520,7 @@ static int sys_pipe_reserve(struct Proc *p, hidx_t *rd_h, hidx_t *wr_h,
     if (pipe_create_charged(proc_resource_exempt(p), &rd, &wr) < 0) {
         handle_unreserve(p, b);
         handle_unreserve(p, a);
+        *no_pipe = true;
         return -T_E_NOMEM;
     }
 
@@ -1557,7 +1561,8 @@ int sys_pipe_for_proc(struct Proc *p, hidx_t *out_rd, hidx_t *out_wr) {
 
     struct Spoor *rd, *wr;
     hidx_t        fd_rd, fd_wr;
-    int rc = sys_pipe_reserve(p, &fd_rd, &fd_wr, &rd, &wr);
+    bool          no_pipe;
+    int rc = sys_pipe_reserve(p, &fd_rd, &fd_wr, &rd, &wr, &no_pipe);
     if (rc < 0)                                      return rc;
     sys_pipe_install(p, fd_rd, fd_wr, rd, wr, /*cloexec=*/false);
     *out_rd = fd_rd;
@@ -10347,7 +10352,7 @@ struct spawn_with_fds_args {
 // Both spawn thunks call apply_spawn_perms (defined below, next to the grant
 // gate); forward-declared here for the first caller.
 VISIBLE_IF_KERNEL_TESTS
-void apply_spawn_perms(struct Proc *p, u32 perm_flags);
+bool apply_spawn_perms(struct Proc *p, u32 perm_flags);
 
 __attribute__((noreturn))
 static void sys_spawn_with_fds_thunk(void *arg) {
@@ -10370,7 +10375,10 @@ static void sys_spawn_with_fds_thunk(void *arg) {
     // instruction observes the final state. The parent already gate-checked
     // every bit (sys_spawn_with_perms_for_proc); apply_spawn_perms maps each
     // surviving bit to its one-way kernel mark.
-    apply_spawn_perms(p, perm_flags);
+    if (!apply_spawn_perms(p, perm_flags)) {
+        spoor_clunk(exe);
+        exits("fail-session");
+    }
 
     // Design D (VIVARIUM 13.10.1): the image-load decision, before anything
     // user-observable. Register variant: no manifest bit; the Territory is the
@@ -10676,11 +10684,13 @@ int spawn_perm_grant_check(struct Proc *p, u32 perm_flags) {
 // already gate-checked every bit (spawn_perm_grant_check); a bit outside
 // SPAWN_PERM_ALL surviving to here is a kernel invariant violation. proc_set_*
 // take g_proc_table_lock -- safe in the thunk (no lock held at this point).
+// False: the child was to start a session and cannot. The thunk ends it
+// ("fail-session"), since its spawner has the pid and would take it for one.
 // Visible to the tests so they can drive the bit->action mapping directly
 // (a real spawn races the child's exit clearing g_console_owner, so the owner-set
 // wiring is unobservable through a full spawn).
 VISIBLE_IF_KERNEL_TESTS
-void apply_spawn_perms(struct Proc *p, u32 perm_flags) {
+bool apply_spawn_perms(struct Proc *p, u32 perm_flags) {
     if (perm_flags & SPAWN_PERM_SESSION_REGISTRY) proc_mark_session_registry(p);
     if (perm_flags & SPAWN_PERM_SEAT_MANAGER) proc_mark_seat_manager(p);
     // A refused seat designation (the role is taken, or the seat cannot take
@@ -10721,12 +10731,11 @@ void apply_spawn_perms(struct Proc *p, u32 perm_flags) {
         // arm-6 (IDENTITY-DESIGN §9.9.1): become a NEW session leader, then arm
         // the hangup. proc_setsid's leader-guard passes here -- post-rfork the
         // child still carries the parent's pgid (!= its own pid), so it is not
-        // yet a group leader (a job at birth is refused beside this bit). Arm the
-        // flag only when setsid actually made us the leader; the death hook
-        // re-checks sid == pid, so a failed setsid leaves the flag inert rather
-        // than hanging up the parent's session.
-        if (proc_setsid(p) > 0)
-            proc_arm_session_hangup(p);
+        // yet a group leader (a job at birth is refused beside this bit). A thread
+        // of the spawner can still make it one with setpgid before it gets here;
+        // then it has no session, its jobs would outlive it, and it does not run.
+        if (proc_setsid(p) <= 0) return false;
+        proc_arm_session_hangup(p);
     }
     if (perm_flags & SPAWN_PERM_SEAL) {
         // (U) F1/F5: through proc_seal, the one writer SYS_SET_DUMPABLE(0) and
@@ -10739,6 +10748,7 @@ void apply_spawn_perms(struct Proc *p, u32 perm_flags) {
     if (perm_flags & ~SPAWN_PERM_ALL) {
         extinction("apply_spawn_perms: unknown SPAWN_PERM_* bit");
     }
+    return true;
 }
 
 // SYS_SPAWN_WITH_PERMS — P5-corvus-srv-impl-b3a kernel body. The grant gate
@@ -11111,7 +11121,11 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     // Apply parent-vetted SPAWN_PERM_* bits BEFORE anything user-observable;
     // the parent gate-checked them in sys_spawn_full_argv_for_proc. Same
     // one-way mapping as sys_spawn_with_fds_thunk (apply_spawn_perms).
-    apply_spawn_perms(p, perm_flags);
+    if (!apply_spawn_perms(p, perm_flags)) {
+        spoor_clunk(exe);
+        kfree(argv_data);
+        exits("fail-session");
+    }
 
     // CL-5: stamp the parent-resolved anon budget before the child can charge
     // anything. Between rfork and here the child has run only apply_spawn_perms
@@ -15004,6 +15018,30 @@ static s64 viv_pselect6(struct Proc *p, u64 nfds_arg, u64 rd_va, u64 wr_va,
     return rc;
 }
 
+// The wait. Linux's do_select waits for a BIT, and 0 is the timeout's answer and nothing
+// else's: a descriptor that answers and sets none leaves the wait, which goes on for the
+// others and for what is left of the time. Each round drops one at least.
+VISIBLE_IF_KERNEL_TESTS
+s64 viv_select_wait(struct Proc *p, struct pollfd *kfds, u32 count, u32 set_bytes,
+                    u8 *rd, u8 *wr, u8 *ex, s32 timeout_ms, u32 *bits) {
+    u64 deadline = timeout_ms > 0 ? timer_now_ns() + (u64)timeout_ms * 1000000ull : 0;
+    s32 wait_ms  = timeout_ms;
+    for (;;) {
+        s32 err = 0;
+        s64 answered = viv_poll_translated(p, kfds, count, wait_ms);
+        if (answered < 0) return answered;
+        if (!vivarium_pollfds_to_fdset(kfds, count, set_bytes, rd, wr, ex, bits, &err))
+            return -(s64)err;
+        if (*bits != 0 || answered == 0) return 0;
+
+        vivarium_select_drop_answered(kfds, count);
+        if (timeout_ms > 0) {
+            u64 now = timer_now_ns();
+            wait_ms = now < deadline ? (s32)((deadline - now + 999999ull) / 1000000ull) : 0;
+        }
+    }
+}
+
 // The call past its arguments: read the sets, wait, write them back. rd, wr and
 // ex are set_bytes each, and nfds is within them.
 static s64 viv_pselect6_sets(struct Proc *p, u32 nfds, u32 set_bytes, u8 *rd,
@@ -15054,14 +15092,11 @@ static s64 viv_pselect6_sets(struct Proc *p, u32 nfds, u32 set_bytes, u8 *rd,
             rd[i] = 0; wr[i] = 0; ex[i] = 0;
         }
     } else {
-        s64 result = viv_poll_translated(p, kfds, count, timeout_ms);
+        s64 result = viv_select_wait(p, kfds, count, set_bytes, rd_va ? rd : NULL,
+                                     wr_va ? wr : NULL, ex_va ? ex : NULL, timeout_ms,
+                                     &bits);
         notes_wait_mask_end(current_thread(), result);
         if (result < 0) return result;
-
-        if (!vivarium_pollfds_to_fdset(kfds, count, set_bytes, rd_va ? rd : NULL,
-                                       wr_va ? wr : NULL, ex_va ? ex : NULL,
-                                       &bits, &err))
-            return -(s64)err;
     }
 
     // Write back last. A fault here has already consumed the wait, but the
@@ -16918,8 +16953,9 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // A number that cannot be had says why (EMFILE, ENOMEM); a pipe that
         // cannot be made is ENFILE, Linux's own answer when it cannot allocate
         // one (create_pipe_files).
-        int rrc = sys_pipe_reserve(p, &rd, &wr, &rsp, &wsp);
-        if (rrc < 0) return rrc == -1 ? -(s64)T_E_NFILE : (s64)rrc;
+        bool no_pipe;
+        int rrc = sys_pipe_reserve(p, &rd, &wr, &rsp, &wsp, &no_pipe);
+        if (rrc < 0) return no_pipe ? -(s64)T_E_NFILE : (s64)rrc;
 
         // THE COPY-OUT IS STILL FALLIBLE despite the range check above, which
         // only proves the VA band -- the page can be absent, read-only, or

@@ -7,6 +7,10 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::flush;
+
+const FORMAT: &str = "thylacine guest 1";
+
 // Their names are a build directory's (vm::Guest::of_build).
 const FILES: [&str; 4] = [
     "kernel/thylacine.bin",
@@ -62,7 +66,7 @@ fn at(path: &Path, what: impl std::fmt::Display) -> String {
 // The files, each of the four once, and the length of their bytes together.
 fn parse(text: &str) -> Option<(Vec<Packed>, u64)> {
     let mut lines = text.lines();
-    if lines.next()? != "thylacine guest 1" {
+    if lines.next()? != FORMAT {
         return None;
     }
     let mut files: Vec<Packed> = Vec::new();
@@ -200,8 +204,40 @@ pub fn own(dir: Option<PathBuf>) -> Result<(Home, Option<Template>), String> {
     Ok((home, template))
 }
 
+// CommonCrypto's SHA-256, which is in every macOS program's libSystem.
+struct Sum([u32; 26]);
+
+extern "C" {
+    fn CC_SHA256_Init(c: *mut [u32; 26]) -> libc::c_int;
+    fn CC_SHA256_Update(c: *mut [u32; 26], data: *const u8, len: u32) -> libc::c_int;
+    fn CC_SHA256_Final(sum: *mut u8, c: *mut [u32; 26]) -> libc::c_int;
+}
+
+impl Sum {
+    fn new() -> Sum {
+        let mut c = [0; 26];
+        // SAFETY: a CC_SHA256_CTX is these 26 words.
+        unsafe { CC_SHA256_Init(&mut c) };
+        Sum(c)
+    }
+
+    fn add(&mut self, data: &[u8]) {
+        for part in data.chunks(1 << 30) {
+            // SAFETY: a context that was begun, and part.len() bytes.
+            unsafe { CC_SHA256_Update(&mut self.0, part.as_ptr(), part.len() as u32) };
+        }
+    }
+
+    fn end(mut self) -> String {
+        let mut sum = [0u8; 32];
+        // SAFETY: a context that was begun, and the 32 bytes a sum has.
+        unsafe { CC_SHA256_Final(sum.as_mut_ptr(), &mut self.0) };
+        sum.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
 fn sync(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    flush::file(&File::open(dir)?)
 }
 
 fn unpack(from: &Template, part: &Path, told: &dyn Fn(u64, u64)) -> io::Result<()> {
@@ -211,6 +247,7 @@ fn unpack(from: &Template, part: &Path, told: &dyn Fn(u64, u64)) -> io::Result<(
     let mut data = File::open(&from.data)?;
     let mut buf = vec![0u8; 1 << 20];
     let mut done = 0;
+    let mut sum = Sum::new();
     for packed in &from.files {
         let path = part.join(packed.name);
         let dir = path.parent().unwrap_or(part);
@@ -228,15 +265,22 @@ fn unpack(from: &Template, part: &Path, told: &dyn Fn(u64, u64)) -> io::Result<(
                 let n = left.min(buf.len() as u64);
                 let piece = &mut buf[..n as usize];
                 data.read_exact(piece)?;
+                sum.add(piece);
                 file.write_all(piece)?;
                 left -= n;
                 done += n;
                 told(done, from.total);
             }
         }
-        file.sync_all()?;
+        flush::file(&file)?;
         sync(dir)?;
     }
+    // Which guest this is, for an app of a later version that has a newer one: nothing else in the
+    // system says it.
+    let mut from = File::create(part.join("made-from"))?;
+    let app = env!("CARGO_PKG_VERSION");
+    write!(from, "{FORMAT}\napp {app}\nsha256 {}\n", sum.end())?;
+    flush::file(&from)?;
     sync(part)
 }
 
@@ -277,6 +321,7 @@ mod tests {
         file ramfs.cpio 5 1\nrun 0 5\nfile disk.img 65536 0\n\
         file fixtures/pool.img 104857600 2\nrun 0 5\nrun 104857596 4\nend 20\n";
     const DATA: &[u8] = b"kernelramfsfirstlast";
+    const SUM: &str = "d064d74b176dd74d6abb4b10b12c396e88130e4ca383a95e7a2c0e0c61657b6d"; // shasum -a 256
 
     #[test]
     fn a_system_is_made_as_it_was_packed() {
@@ -303,6 +348,12 @@ mod tests {
         assert_eq!(of("").permissions().mode() & 0o777, 0o700);
         assert_eq!(said.into_inner(), [(6, 20), (11, 20), (16, 20), (20, 20)]);
         assert!(!d.home().join("system.new").exists());
+        // What it was made from is written down, by the sum of its bytes.
+        let from = String::from_utf8(read("made-from")).unwrap();
+        let said: Vec<&str> = from.lines().collect();
+        assert_eq!((said[0], said.len()), ("thylacine guest 1", 3));
+        assert!(said[1].starts_with("app "));
+        assert_eq!(said[2], format!("sha256 {SUM}"));
         // It is what the machine starts from.
         crate::vm::Guest::of_build(&system).unwrap();
     }

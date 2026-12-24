@@ -143,7 +143,9 @@ use crate::parser::token::{DqPart, Token, TokenKind};
 use crate::parser::Span;
 
 use libthyla_rs::fs::{File, OpenOptions};
-use libthyla_rs::io::{Read as IoRead, Write as IoWrite};
+use libthyla_rs::handle::Rights;
+use libthyla_rs::io::Read as IoRead;
+use libthyla_rs::mycelium::Memory;
 use libthyla_rs::process::{pipe, Stdio};
 use libthyla_rs::notes::{send, Note, NoteClass, NoteTarget};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
@@ -395,8 +397,8 @@ fn eval_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<StatementFlow> {
 //                                           open + truncate).
 //   - `>> file`  (RedirectKind::Append)  -- fd 1 to a file (create-or-
 //                                           open + append).
-//   - `<< TAG`   (RedirectKind::Heredoc) -- fd 0 from an inline body fed
-//                                           through a kernel pipe.
+//   - `<< TAG`   (RedirectKind::Heredoc) -- fd 0 from an inline body, which
+//                                           is a file in memory.
 //
 // Source order matters only as last-wins-per-fd: two stdin redirects
 // (or two stdout redirects) keep the last; the earlier file is opened
@@ -405,10 +407,7 @@ fn eval_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<StatementFlow> {
 //
 // The shell OPENS the target and HANDS the fd to the child (Stdio::File);
 // it does no bulk I/O itself (so Loom -- the async 9P data path -- is not
-// the right layer here; that is the child's concern). The one exception
-// is the heredoc body, which the shell writes into a pipe whose read end
-// the child gets as fd 0; a pipe is a kernel-local object, not a 9P fid,
-// so that write is a plain SYS_WRITE.
+// the right layer here; that is the child's concern).
 
 /// The resolved stdio overrides a command's redirects impose. `None`
 /// means "use the caller's default for this slot" (Piped for a lone
@@ -416,10 +415,6 @@ fn eval_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<StatementFlow> {
 struct ResolvedStdio {
     stdin: Option<Stdio>,
     stdout: Option<Stdio>,
-    /// For a heredoc: the pipe WRITE end + the rendered body. The body
-    /// is fed AFTER the child spawns (so it is draining fd 0), then the
-    /// write end is dropped to deliver EOF.
-    heredoc: Option<(File, String)>,
 }
 
 /// A redirect-resolution failure. `Eval` propagates as an eval error
@@ -438,7 +433,6 @@ fn resolve_redirects(env: &Env, redirects: &[Redirect]) -> Result<ResolvedStdio,
     let mut out = ResolvedStdio {
         stdin: None,
         stdout: None,
-        heredoc: None,
     };
     for r in redirects {
         match &r.kind {
@@ -446,9 +440,6 @@ fn resolve_redirects(env: &Env, redirects: &[Redirect]) -> Result<ResolvedStdio,
                 let path = redir_target_path(env, r)?;
                 let f = File::open(&path)
                     .map_err(|e| RedirError::Runtime(redir_open_err("<", &path, e)))?;
-                // A `<` after a `<<` (or vice versa) wins; drop the
-                // earlier heredoc pipe so it doesn't leak.
-                out.heredoc = None;
                 out.stdin = Some(Stdio::File(f));
             }
             RedirectKind::Stdout => {
@@ -478,13 +469,12 @@ fn resolve_redirects(env: &Env, redirects: &[Redirect]) -> Result<ResolvedStdio,
                 // rendering just walks the parts.
                 let rendered =
                     render_heredoc_body(env, body, r.span).map_err(RedirError::Eval)?;
-                let (rd, wr) = pipe().map_err(|e| {
+                let f = heredoc_file(&rendered).map_err(|e| {
                     let mut s = String::new();
-                    let _ = write!(&mut s, "heredoc pipe() failed: {:?}", e);
+                    let _ = write!(&mut s, "no room for the text after <<: {:?}", e);
                     RedirError::Runtime(s)
                 })?;
-                out.heredoc = Some((wr, rendered));
-                out.stdin = Some(Stdio::File(rd));
+                out.stdin = Some(Stdio::File(f));
             }
         }
     }
@@ -540,17 +530,14 @@ fn render_heredoc_body(env: &Env, parts: &[DqPart], span: Span) -> EvalResult<St
     Ok(out)
 }
 
-/// Best-effort write of `buf` to `f` (a pipe write end). Partial writes
-/// loop; an error or zero-progress write stops (the child closed its
-/// read end -- a normal early exit, not our problem).
-fn feed_pipe(f: &mut File, mut buf: &[u8]) {
-    while !buf.is_empty() {
-        match f.write(buf) {
-            Ok(0) => break,
-            Ok(n) => buf = &buf[n..],
-            Err(_) => break,
-        }
-    }
+/// A heredoc's body as the file its command reads. All of it is there before the command
+/// starts. The shell must never wait for a command to read: the command has the terminal from
+/// birth, and one that `^Z` has stopped reads nothing, while a shell in a write would not
+/// notice the stop.
+fn heredoc_file(body: &str) -> libthyla_rs::err::Result<File> {
+    let text = Memory::new(body.len() as u64)?;
+    text.write_at(body.as_bytes(), 0)?;
+    Ok(text.share(Rights::READ | Rights::TRANSFER)?.into_file())
 }
 
 /// The stdout/stderr `Stdio` for a non-redirected slot (LS-2). When the
@@ -732,11 +719,7 @@ fn exec_external_redirected(
     redirects: &[Redirect],
     _span: Span,
 ) -> EvalResult<StatementFlow> {
-    let ResolvedStdio {
-        stdin,
-        stdout,
-        heredoc,
-    } = match resolve_redirects(env, redirects) {
+    let ResolvedStdio { stdin, stdout } = match resolve_redirects(env, redirects) {
         Ok(r) => r,
         Err(RedirError::Eval(e)) => return Err(e),
         Err(RedirError::Runtime(msg)) => {
@@ -779,16 +762,10 @@ fn exec_external_redirected(
     match spawn_cmd.spawn() {
         Ok(mut child) => {
             // Drop any Piped parent ends immediately (File ends were
-            // consumed inside spawn). For a heredoc-driven stdin the
-            // child holds the pipe read end; feed the body now that it
-            // is draining, then drop the write end to deliver EOF.
+            // consumed inside spawn).
             drop(child.stdin.take());
             drop(child.stdout.take());
             drop(child.stderr.take());
-            if let Some((mut wr, body)) = heredoc {
-                feed_pipe(&mut wr, body.as_bytes());
-                drop(wr);
-            }
             let pid = child.pid();
             let statuses = if let Some(group) = child.group() {
                 run_foreground_jc(env, &[pid], group.into(), render_argv_cmd(argv), false, None)
@@ -818,8 +795,8 @@ fn exec_external_redirected(
 fn exec_bare_redirect(env: &mut Env, redirects: &[Redirect]) -> EvalResult<StatementFlow> {
     match resolve_redirects(env, redirects) {
         Ok(_resolved) => {
-            // _resolved drops here: opened files close, heredoc pipe ends
-            // close (body never written -- discarded, matching bash).
+            // _resolved drops here: opened files close, and a heredoc's
+            // body goes unread, matching bash.
             env.status_set(0);
             Ok(StatementFlow::Normal)
         }
@@ -922,7 +899,7 @@ enum PipelineSpawn {
 
 /// Spawn a pipeline's elements: validate (external-simple-only), resolve
 /// per-element redirects, allocate the N-1 connecting pipes, spawn all N
-/// concurrently (spawn-all-before-wait), and feed any heredoc bodies. Does
+/// concurrently (spawn-all-before-wait). Does
 /// NOT wait -- the caller decides foreground (reap-by-pid + aggregate) vs
 /// background (register a job). Shared by `exec_pipeline` (foreground) and
 /// `eval_background_pipeline` (`&`); works for n == 1 (a single command:
@@ -1028,9 +1005,6 @@ fn spawn_pipeline_elements(
     let mut spawn_err: Option<&'static str> = None;
     // PTY-4b: the job's process group under jc (0 until element 0 leads it).
     let mut pgid: u64 = 0;
-    // Heredoc write ends + bodies, fed after every child is spawned (so
-    // each is draining its fd 0), then dropped to deliver EOF.
-    let mut heredoc_writes: Vec<(File, String)> = Vec::new();
     for i in 0..n {
         let argv = &argvs[i];
         let mut spawn_cmd = build_command(argv);
@@ -1084,9 +1058,6 @@ fn spawn_pipeline_elements(
         // Every element's stderr goes to the terminal (not the pipe), so it
         // inherits the console under LS-2 -- a mid-pipeline error is visible.
         spawn_cmd.stderr(out_stdio(env.stdio_inherit));
-        if let Some(h) = redirs[i].heredoc.take() {
-            heredoc_writes.push(h);
-        }
         if env.job_control.is_some() {
             spawn_cmd.job(pgid as u32, if foreground { Some(0) } else { None });
         }
@@ -1108,14 +1079,6 @@ fn spawn_pipeline_elements(
                 break;
             }
         }
-    }
-
-    // Feed heredoc bodies (best-effort; small bodies at v1.0 -- a body
-    // exceeding the pipe buffer fed to a non-reading element would block,
-    // a documented v1.0 limitation), then drop the write ends for EOF.
-    for (mut wr, body) in heredoc_writes {
-        feed_pipe(&mut wr, body.as_bytes());
-        drop(wr);
     }
 
     Ok(PipelineSpawn::Spawned {

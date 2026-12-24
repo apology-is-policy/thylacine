@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/DEBUG-FS-DESIGN.md section 5f", "docs/DELVE-PORT-DESIGN.md section 8c-4"]
 created: 2026-09-29
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -94,7 +94,11 @@ The spawner waits in `spawn_await_birth`, which is the vfork park generalized.
 the children under the table lock, and if the child is not released, register
 a waiter on `child_waiters` in the same lock hold and sleep. They differ only
 in the release predicate. `spawn_birth_released` is true when the child is
-missing from the list, no longer ALIVE, or anything but UNBORN. A missing child
+missing from the list, no longer ALIVE, stopped by a job stop (`job_stop_req`), or
+anything but UNBORN. The job stop is there for a child that `SPAWN_EXT_JOB` put in front
+of the terminal: `^Z` while it loads its image parks it short of the birth park, and the
+spawner, whose terminal it has, is the one to continue it. The hold stands, so it still
+parks at its birth once continued. A missing child
 counts as released for the vfork reason: hanging a parent that cannot recover
 is the worse outcome.
 

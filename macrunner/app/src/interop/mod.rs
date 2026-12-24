@@ -6,6 +6,7 @@ mod folder;
 mod line;
 mod locks;
 mod log;
+mod meter;
 mod shares;
 mod snarf;
 mod tree;
@@ -13,6 +14,7 @@ mod tree;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use folder::{chosen, Volume};
 pub use line::serve;
 pub use log::Log;
 pub use shares::Shares;
@@ -25,6 +27,8 @@ pub struct Share {
     pub name: String,
     pub path: PathBuf,
     pub read_only: bool,
+    /// The volume the folder was on when the person chose it, if that is known.
+    pub volume: Option<Volume>,
 }
 
 impl Share {
@@ -53,13 +57,14 @@ impl Share {
             name: name.to_string(),
             path: PathBuf::from(path),
             read_only,
+            volume: None,
         })
     }
 
     /// What `parse` makes this share of, on one line.
     pub fn argument(&self) -> Result<String, String> {
         let path = match self.path.to_str() {
-            Some(p) if !p.contains('\n') => p,
+            Some(p) if !p.contains(char::is_control) => p,
             _ => {
                 return Err(format!(
                     "“{}” will not be remembered: its path is not a line of text.",

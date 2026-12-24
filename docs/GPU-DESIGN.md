@@ -2934,6 +2934,43 @@ block the serve loop, and seat input with it. Neither was taken.
   - fenced ones, with the retryable `E_AGAIN`, since the device is behind,
     not gone.
   - cursor commands.
+- **A mint that a stall kept is `E_AGAIN` too, and its client asks again by the
+  clock** (2026-12-23). A context, a buffer, a ring, device memory or a
+  presentable needs a synchronous command, which a stall refuses or leaves without
+  an answer. That says nothing about the request, so tapestryd answers `E_AGAIN`
+  (`Comp::mint_errno`): nothing is installed, what may have run on the device is
+  owed its free or its destroy as below, and it is neither counted nor named as a
+  refusal. A context gets the same answer, while the engine lives, as long as the slot
+  its own last try left owes a destroy, and when no slot is free and one waits for an
+  owed destroy. The first keeps a client that asks again through many stalls from
+  taking a slot for each. Until then a stall read as the device's own
+  refusal, `E_NOMEM` or `E_IO`, and a program started behind another client's queue
+  had no GPU for as long as it ran.
+  - A refused `create3d` uses up its buffer's record, one that a stall kept
+    included, so asking again begins at `bo/new`.
+  - **A program's own device memory cannot be asked for again once a stall began in
+    the request: `E_STALE`** (`Comp::export_errno`, 2026-12-24). The host exports a
+    Vulkan memory object once (virglrenderer's `mem->exported`). The create that met
+    the stall still runs, late, and uses the export up, though its blob is owed its free
+    and nobody gets it. The same `mem_id` is then refused for good, so `E_AGAIN` would
+    make the client ask for 35 s and end with an error the device never gave. Mesa
+    allocates the memory again under a new object id and asks for that. What was refused
+    before it was sent, and a blob that names no memory (`mem_id` 0), stay `E_AGAIN`.
+  - The client waits by the clock and not by a count: Mesa's `warp_again` yields 64
+    times, for a lane that is full for a moment, and then sleeps 1 to 20 ms between
+    tries, for 35 s at most, with the driver's lock dropped, so that the program's other
+    threads go on. A stall ends within 30 s, in the revival or in death, and death
+    answers `E_IO`, or `E_NOMEM` to a context. A submission that finds nothing of its own in flight
+    waits the same way. It used to give up after 64 yields, which are over long
+    before a stall is, and Mesa takes a submission that failed for the end of the
+    context.
+  - Linux's clients do the same: `drmIoctl` asks again on `EAGAIN`. Holding the
+    reply in tapestryd until the revival was the alternative. It would have served
+    old clients too, but the stalled lanes answer `E_AGAIN` already, and one rule
+    for both is easier to hold.
+  The readback leg's CREATE and MINT arms check the answer, and NEWCOMER is a client
+  that starts behind a deep queue. On V3D, behind a queue of 1660 ms, it was told to ask
+  again after 812 ms and had its context after 1619 ms, 35 refusals later.
 - **REVIVE when the chain retires.** The serve loop's completion pump drains
   the used ring as it always does. The late id-0 or `SYNC2_HEAD` entry goes
   through the ordinary path, which clears its pending flag. Once no synchronous
@@ -3091,7 +3128,9 @@ block the serve loop, and seat input with it. Neither was taken.
     chain parks behind it; APART and LIFT, which free's stall lowers that
     chain's barrier (the retirement paragraph below). `ring-xproc` witnesses a mapped
     HOST3D blob's debt on a Venus host: its extent back once the poison clears, and
-    beside a context that goes on submitting. A create's unwind, the display drain's
+    beside a context that goes on submitting. It also asks for memory that a stall
+    meets, `E_STALE` for a named object and `E_AGAIN` for none, both through
+    `warp-stall-mint`. A create's unwind, the display drain's
     owing and the give-up have no leg;
   - **a free the device ran leaves no link behind.** The ledger keeps an id, its
     entry and its pins while a context link names it, and the compositor's detaches
@@ -3262,8 +3301,8 @@ reason: a buffer's bytes and its place among the context's buffers stay counted 
 the vindication (`leaked_bytes`, `leaked_count`), and a context whose fence is poisoned
 is given no new host object at all, neither a ring, nor device memory, nor a
 presentable (`ctx_hostmem_room`), so it can owe no more than the objects it had. The
-refusal is `E_NOMEM`: nothing was installed. Mesa reads it so for device memory and
-for a presentable; for a ring it reads every failure alike and gives up that index,
+refusal is `E_NOMEM`: nothing was installed. (What a stall kept is `E_AGAIN`, 4.5.15.)
+Mesa reads it so for device memory and for a presentable; for a ring it reads every failure alike and gives up that index,
 one of the context's 64, until the context ends. A resource on the display, a dead engine, or a debt
 at its bound is refused as before.
 

@@ -5,7 +5,7 @@ use crate::interop::shares::MAX_SHARES;
 use crate::interop::snarf::MemoryPasteboard;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const ME: u32 = 1000;
 
@@ -16,7 +16,7 @@ impl Dir {
         let d = std::env::temp_dir().join(format!("thylacine-tree-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        Dir(d)
+        Dir(d.canonicalize().unwrap())
     }
 }
 
@@ -94,13 +94,26 @@ struct Client {
 
 impl Client {
     fn new(shares: Vec<Share>, snarf: &str, log_dir: &Dir) -> Client {
+        Client::bounded(shares, snarf, log_dir, None, (FILES_MAX, BYTES_MAX))
+    }
+
+    /// With a directory that no share enters, and room for so many open files and bytes on the line.
+    fn bounded(
+        shares: Vec<Share>,
+        snarf: &str,
+        log_dir: &Dir,
+        barred: Option<&Path>,
+        (files, bytes): (usize, usize),
+    ) -> Client {
         let pb = Arc::new(MemoryPasteboard::new(snarf));
         let log_path = log_dir.0.join("line.log");
         let log = Arc::new(Log::open(Some(&log_path)).unwrap());
-        let shares = Arc::new(Shares::new(shares).unwrap());
-        let shared = Arc::new(Shared::new(shares.clone(), pb.clone(), log));
+        let shares = Arc::new(Shares::new(shares, barred).unwrap());
+        let mut shared = Shared::new(shares.clone(), pb.clone(), log);
+        shared.files = Meter::new(files, None);
+        shared.bytes = Meter::new(bytes, None);
         let mut c = Client {
-            s: Session::new(7, shared),
+            s: Session::new(7, Arc::new(shared)),
             tag: 0,
             pb,
             shares,
@@ -145,6 +158,15 @@ impl Client {
             b = b.s(n.as_bytes());
         }
         self.call(P9_TWALK, b)
+    }
+
+    /// How many of the names of `path` a walk finds.
+    fn found(&mut self, newfid: u32, path: &str) -> u16 {
+        let r = self.walk(newfid, path);
+        match r.t {
+            P9_RWALK => u16::from_le_bytes(r.body[..2].try_into().unwrap()),
+            _ => 0,
+        }
     }
 
     fn open(&mut self, fid: u32, flags: u32) -> R {
@@ -210,6 +232,7 @@ fn share(name: &str, d: &Dir, read_only: bool) -> Share {
         name: name.to_string(),
         path: d.0.clone(),
         read_only,
+        volume: None,
     }
 }
 
@@ -269,6 +292,7 @@ fn one_host_file_has_one_qid_whichever_share_reaches_it() {
         name: "inner".to_string(),
         path: d.0.join("sub"),
         read_only: false,
+        volume: None,
     };
     let mut c = Client::new(vec![share("outer", &d, false), inner], "", &logs);
     let via_outer = c.walk(2, "folders/outer/sub/f.txt");
@@ -916,9 +940,135 @@ fn what_is_shared_changes_under_a_session_that_is_open() {
 }
 
 #[test]
+fn a_folder_replaced_is_found_again_and_a_link_in_its_place_is_not_followed() {
+    let logs = Dir::new("swap-log");
+    let (d, other) = (Dir::new("swap"), Dir::new("swap-other"));
+    fs::write(other.0.join("secret"), b"not shared").unwrap();
+    let at = Dir(d.0.join("in"));
+    fs::create_dir(&at.0).unwrap();
+    let mut c = Client::new(vec![share("in", &at, false)], "", &logs);
+    // A guest that may write to the folder above puts a link there before anybody has looked.
+    let link = |c: &mut Client| {
+        fs::rename(&at.0, d.0.join("aside")).unwrap();
+        symlink(&other.0, &at.0).unwrap();
+        assert!(c.found(2, "folders/in/secret") < 3, "through a link");
+        fs::remove_file(&at.0).unwrap();
+        fs::rename(d.0.join("aside"), &at.0).unwrap();
+    };
+    link(&mut c);
+    fs::write(at.0.join("f"), b"").unwrap();
+    assert_eq!(c.found(3, "folders/in/f"), 3, "the folder is back");
+    // And when the share was opened before, and when it is made anew.
+    link(&mut c);
+    assert!(c.shares.set_read_only("in", true));
+    link(&mut c);
+    // Another folder at its place is the share from the next walk on, though the first is open.
+    assert_eq!(c.found(6, "folders/in/f"), 3);
+    fs::rename(&at.0, d.0.join("old")).unwrap();
+    fs::create_dir(&at.0).unwrap();
+    fs::write(at.0.join("g"), b"").unwrap();
+    assert_eq!(c.found(4, "folders/in/g"), 3, "the new one");
+    assert_eq!(c.found(5, "folders/in/f"), 2, "and not the old one");
+}
+
+#[test]
+fn no_share_enters_the_directory_that_is_barred() {
+    let logs = Dir::new("bar-log");
+    let d = Dir::new("bar");
+    let own = d.0.join("app");
+    fs::create_dir(&own).unwrap();
+    fs::write(own.join("pool.img"), b"").unwrap();
+    fs::write(d.0.join("f"), b"").unwrap();
+    let all = vec![share("d", &d, false), share("own", &Dir(own.clone()), false)];
+    fs::create_dir_all(&own).unwrap();
+    fs::write(own.join("pool.img"), b"").unwrap();
+    let mut c = Client::bounded(all, "", &logs, Some(&own), (FILES_MAX, BYTES_MAX));
+    assert_eq!(c.found(2, "folders/d/f"), 3, "control: what is beside it");
+    assert!(c.found(3, "folders/d/app/pool.img") < 4);
+    assert!(c.found(4, "folders/own/pool.img") < 3);
+    c.walk(5, "folders/d").ok(P9_RWALK);
+    let aside = B::default().u32(5).s(b"app").u32(5).s(b"aside");
+    assert_eq!(c.call(P9_TRENAMEAT, aside).errno(), Some(E_ACCES));
+    assert!(own.join("pool.img").exists());
+}
+
+#[test]
+fn what_a_session_has_open_is_bounded_and_given_back() {
+    let logs = Dir::new("many-log");
+    let d = Dir::new("many-open");
+    fs::write(d.0.join("f"), b"").unwrap();
+    let mut c = Client::bounded(vec![share("d", &d, false)], "", &logs, None, (4, 64 << 10));
+    for fid in 2..5 {
+        c.walk(fid, "folders/d/f").ok(P9_RWALK);
+    }
+    // Half of the line's four are this session's.
+    c.open(2, 0).ok(P9_RLOPEN);
+    c.open(3, 0).ok(P9_RLOPEN);
+    assert_eq!(c.open(4, 0).errno(), Some(E_NFILE));
+    c.clunk(2);
+    c.open(4, 0).ok(P9_RLOPEN);
+
+    // And half of its bytes: what is written to snarf waits for the clunk in memory.
+    c.walk(6, "snarf").ok(P9_RWALK);
+    c.open(6, 1).ok(P9_RLOPEN);
+    let write = |at: u64| {
+        let chunk = [b'x'; 16 << 10];
+        let to = B::default().u32(6).u64(at).u32(chunk.len() as u32);
+        to.bytes(&chunk)
+    };
+    c.call(P9_TWRITE, write(0)).ok(P9_RWRITE);
+    c.call(P9_TWRITE, write(16 << 10)).ok(P9_RWRITE);
+    assert_eq!(c.call(P9_TWRITE, write(32 << 10)).errno(), Some(E_NOMEM));
+    c.clunk(6);
+    c.walk(6, "snarf").ok(P9_RWALK);
+    c.open(6, 1).ok(P9_RLOPEN);
+    c.call(P9_TWRITE, write(0)).ok(P9_RWRITE);
+}
+
+/// Has this process the file at `path` open?
+fn is_open(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    (0..1024).any(|fd| {
+        let mut at = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: a buffer of PATH_MAX bytes, and a number that is no descriptor is EBADF.
+        let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, at.as_mut_ptr()) };
+        let end = at.iter().position(|b| *b == 0).unwrap_or(0);
+        rc == 0 && &at[..end] == path.as_os_str().as_bytes()
+    })
+}
+
+#[test]
+fn a_share_that_is_stopped_lets_go_of_its_files_and_locks() {
+    let logs = Dir::new("let-log");
+    let d = Dir::new("let");
+    let db = d.0.join("db");
+    fs::write(&db, b"").unwrap();
+    let mut c = Client::new(vec![share("k", &d, false)], "", &logs);
+    let lock = |fid: u32, pid: u32| {
+        let kind = B::default().u32(fid).u8(P9_LOCK_TYPE_WRLCK).u32(0);
+        kind.u64(0).u64(0).u32(pid).s(b"thylacine")
+    };
+    c.walk(2, "folders/k/db").ok(P9_RWALK);
+    c.open(2, 2).ok(P9_RLOPEN);
+    assert_eq!(c.call(P9_TLOCK, lock(2, 10)).ok(P9_RLOCK), [P9_LOCK_SUCCESS]);
+    assert!(is_open(&db), "control");
+    // The guest gives nothing back.
+    assert!(c.shares.stop("k"));
+    let closed = (0..200).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        !is_open(&db)
+    });
+    assert!(closed, "still open two seconds after the share was stopped");
+    c.shares.add(share("k", &d, false)).unwrap();
+    c.walk(3, "folders/k/db").ok(P9_RWALK);
+    c.open(3, 2).ok(P9_RLOPEN);
+    assert_eq!(c.call(P9_TLOCK, lock(3, 11)).ok(P9_RLOCK), [P9_LOCK_SUCCESS]);
+}
+
+#[test]
 fn a_share_too_many_and_a_name_twice_are_refused() {
     let d = Dir::new("many");
-    let all = Shares::new(vec![share("s", &d, false)]).unwrap();
+    let all = Shares::new(vec![share("s", &d, false)], None).unwrap();
     let twice = all.add(share("s", &d, true)).unwrap_err();
     assert!(twice.contains("named 's'"), "{twice}");
     for i in 1..MAX_SHARES {

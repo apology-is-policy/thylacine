@@ -18,7 +18,7 @@ pub struct Bound {
 
 impl Bound {
     /// The display is off, or was told to be: whether the device obeyed is
-    /// the caller's `scanout_unsettled`.
+    /// the proxy's `scanout_off_owed`.
     pub const NONE: Bound = Bound { res: 0, of: None };
 
     /// A frame of surface `n`, in its own buffer or in one its client lent.

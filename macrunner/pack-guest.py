@@ -10,12 +10,16 @@ usage: pack-guest.py [--developer] <build directory> <output directory>
 
 A pool is a file of many gigabytes with little in it. A bundle's signature is made over every byte a
 file seems to have, the empty ones too, and so is each check of it; packed, it is made over what is
-there. The pool is the one the build baked and not the one its guests have written to since.
+there. The pool is the one the build baked and not the one its guests have written to since, and the
+disk of the block tests, which they write to as well, is made anew.
 
-An image whose accounts have the passwords that are in this repository is refused: it is a developer's,
-and --developer says that it is meant to be. --check refuses a packed guest that has those passwords in
-it, or one of the texts (the builder's home). What is in the pool cannot be looked at: it is encrypted."""
+Every image that tools/build.sh makes today is a developer's: the system's own identity is baked under a
+passphrase and a recovery phrase that are in this repository, whatever accounts it has, and they are in
+the pool, which is encrypted, so nothing here can look for them. Without --developer, which says that such
+an image is meant, every one is refused. What is packed with it carries a mark, and --check refuses that,
+and a guest that has the accounts' public password in it, or one of the texts (the builder's home)."""
 import os
+import subprocess
 import sys
 
 BLOCK = 64 * 1024
@@ -30,6 +34,8 @@ FILES = [
 # joey.c's, for the first of the two accounts it makes in an image that has them.
 PUBLIC_PASSWORD = b"correct-horse-battery-staple-v1"
 KEY = "fixtures/system.key.baked-snapshot"
+MARK = "developer"
+MKDISK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "mkdisk.py")
 
 
 def die(why):
@@ -83,6 +89,8 @@ def contains(path, words):
 def check(data, texts):
     if not os.path.isfile(data):
         die(f"no {data}")
+    if os.path.exists(os.path.join(os.path.dirname(data), MARK)):
+        die("this guest is a developer's: its secrets are in the repository")
     if contains(data, PUBLIC_PASSWORD):
         die("this guest has accounts with public passwords: it is a developer's")
     for text in texts:
@@ -108,16 +116,20 @@ def main():
         key = f.read()
     if len(key) < 32 or not contains(ramfs, key):
         die("the ramfs has not the key of the baked pool: they are of two bakes, and the pool would not open")
-    if contains(ramfs, PUBLIC_PASSWORD) and not developer:
-        die("this image has accounts with public passwords (DEV_ACCOUNTS): it is not one to give to people."
-            " --developer packs it all the same")
+    if not developer:
+        die("this image's system passphrase and recovery phrase are in this repository, as every build's are:"
+            " it is not one to give to people. --developer packs it all the same")
 
     os.makedirs(out, exist_ok=False)
+    open(os.path.join(out, MARK), "w").close()
+    disk = os.path.join(out, "disk.img")
+    size = os.path.getsize(os.path.join(build, "disk.img"))
+    subprocess.run([sys.executable, "-B", MKDISK, disk, str(size)], check=True, stdout=subprocess.DEVNULL)
     lines = ["thylacine guest 1"]
     total = 0
     with open(os.path.join(out, "data"), "wb") as data:
         for name, source in FILES:
-            fd = os.open(os.path.join(build, source), os.O_RDONLY)
+            fd = os.open(disk if name == "disk.img" else os.path.join(build, source), os.O_RDONLY)
             size = os.fstat(fd).st_size
             found = runs(fd, size)
             lines.append(f"file {name} {size} {len(found)}")
@@ -126,6 +138,7 @@ def main():
                 copy(fd, at, length, data)
                 total += length
             os.close(fd)
+    os.remove(disk)
     lines.append(f"end {total}")
     with open(os.path.join(out, "manifest"), "w", encoding="ascii") as f:
         f.write("\n".join(lines) + "\n")

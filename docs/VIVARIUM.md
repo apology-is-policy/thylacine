@@ -873,6 +873,10 @@ the writing — each of its defects is a decision point here (task #99):
   Linux's `POLLOUT_SET` is `POLLOUT|POLLERR`; `POLLHUP` is in `POLLIN_SET` only.
   The asymmetry is not an oversight — a peer that hung up leaves data readable,
   while writing to it is an error rather than a completion.
+  Both translations then shared a fault: an fd that says `POLLHUP` alone in the write
+  set, as a pipe's read end does, set no bit, and the call answered 0 at once. That is
+  the timeout's answer, and a caller with no timeout got it for ever. Linux goes on
+  waiting; so do both now (ARCH 23.3, "What a writer is told").
 * **It counts fds, not bits.** Linux increments `retval` once per *set bit*, so
   an fd ready both ways counts twice and the return can exceed the number of fds
   passed in. A caller looping `while (n-- > 0) find the next set bit` stops one

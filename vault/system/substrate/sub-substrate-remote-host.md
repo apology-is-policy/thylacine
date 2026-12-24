@@ -163,6 +163,12 @@ shades no opaque pixel that a later draw covers, the four submits were over in 8
 V3D takes a second, and `readback` could not build its scene. Blended and sized there, 56
 instances run for 284 ms, and every arm passes.
 
+Of `readback`'s arms, NEWCOMER is the one a user would meet: a client that connects while
+another's queue has the engine stalled. It must be told to ask again (`EAGAIN`), and must
+have its context and its first buffer once the queue is done. CREATE and MINT hold the
+same answer against a stall that is made on purpose. With a tapestryd from before
+2026-12-23 all three are red on the Pi (-12, -5, and no context at all).
+
 ## Seams
 
 - An ssh session through the tunnel can be closed by the remote end mid-run

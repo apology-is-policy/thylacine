@@ -4,6 +4,7 @@
 // `-display dbus,p2p=on`, by its monitor's socket. The line to the Mac (interop) is served beside the
 // window, or alone when only --mac-line is given. The remaining arguments are a test's (view::Options).
 mod display;
+mod flush;
 mod folders;
 mod helper;
 mod install;
@@ -193,6 +194,9 @@ define_class!(
                     drop(run);
                 }
             }
+            if let Some(all) = &self.ivars().folders {
+                all.end();
+            }
             self.tidy();
             NSApplicationTerminateReply::TerminateNow
         }
@@ -203,6 +207,12 @@ define_class!(
         #[unsafe(method(shareFolder:))]
         fn share_folder(&self, _sender: Option<&AnyObject>) {
             self.choose_folder();
+        }
+
+        // A folder is chosen in a sheet of the window, and the first run has none yet.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            item.action() != Some(sel!(shareFolder:)) || self.ivars().window.get().is_some()
         }
 
         #[unsafe(method(toggleReadOnly:))]
@@ -936,8 +946,27 @@ fn quit_on(ends: libc::sigset_t, delegate: Retained<Delegate>) {
         .expect("a thread for the signals");
 }
 
+// A program from the Finder may have 256 files open, and the guest has the files of its shared folders
+// open through this one.
+fn more_files() {
+    const ENOUGH: libc::rlim_t = 8192;
+    let mut have = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a limit's number and a struct of the right type, both times. With a refusal the bounds of
+    // the line are what the smaller limit gives (interop::tree).
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut have) == 0 && have.rlim_cur < ENOUGH {
+            have.rlim_cur = ENOUGH.min(have.rlim_max);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &have);
+        }
+    }
+}
+
 fn main() {
     let ends = block_ends();
+    more_files();
     let args: Vec<String> = std::env::args().collect();
     let mut qmp = None;
     let mut opts = Options::default();
@@ -1126,23 +1155,27 @@ fn main() {
             Err(e) => fail(e),
         }
     }
+    // The line's socket has a name, because the line is mended by connecting again. It is in a directory
+    // only this user can open.
+    let mut line_dir = None;
+    if guest.is_some() && mac_line.is_none() && !print_machine {
+        match Private::new() {
+            Ok(dir) => mac_line = Some(line_dir.insert(dir).line()),
+            // Told as whatever else stops a machine is: from the Dock nobody reads the standard error.
+            Err(e) => {
+                (guest, first_run, folders) = (None, None, None);
+                refused = Some(format!("a directory for the line to the guest: {e}"));
+            }
+        }
+    }
     let boot = match guest {
         Some((guest, home)) => {
             let log_dir = match logs {
                 Some(dir) => dir,
                 None => default_logs().unwrap_or_else(|e| fail(e)),
             };
-            // The line's socket has a name, because the line is mended by connecting again. It is
-            // in a directory only this user can open.
-            let mut line_dir = None;
             if mac_line.is_none() {
-                mac_line = Some(if print_machine {
-                    PathBuf::from(LINE)
-                } else {
-                    let dir = Private::new()
-                        .unwrap_or_else(|e| fail(format!("a directory for the line: {e}")));
-                    line_dir.insert(dir).line()
-                });
+                mac_line = Some(PathBuf::from(LINE));
             }
             let machine = Machine {
                 guest,

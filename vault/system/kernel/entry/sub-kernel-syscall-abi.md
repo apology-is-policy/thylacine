@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -358,7 +358,8 @@ word, and `tools/check-spawn-args-mirrors.py` the bit, the size and the offsets.
 - The spawn calls look the program up before the files they are to hand over, so with both wrong
   the answer is the program's. The calls that take files pass up `-T_E_NOMEM` (the child may not
   hold their memory) and `-T_E_OPNOTSUPP` (a `/srv` file).
-- `poll` on a hypha whose other end is closed answers `POLLIN` with `POLLHUP`.
+- `poll` on a hypha whose other end is closed answers `POLLIN` and `POLLOUT`, each if asked for,
+  with `POLLHUP`.
 
 **`T_CAP_TCB_DIAL` (U, 2026-09-23).** Bit 14 joins the `T_CAP_*` mirror set in
 both userspace copies -- `usr/lib/libthyla-rs/src/lib.rs` and

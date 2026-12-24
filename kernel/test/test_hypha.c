@@ -231,11 +231,12 @@ void test_hypha_poll_states(void) {
     TEST_EXPECT_EQ((int)hy_poll(0), POLLOUT, "frees room");
     TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], POLLOUT, NULL), POLLOUT, "only what was asked for");
     hy_close(0);
-    TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLHUP, "closed with a message left: readable and hung up");
+    TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLOUT | POLLHUP, "closed with a message left: hung up, and both calls answer");
     TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), 45L, "the rest of the first");
     TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), 10L, "the second");
-    TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLHUP, "and with none: a read answers the end");
-    TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], POLLOUT, NULL), POLLHUP, "the hang-up is told to who did not ask");
+    TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], POLLIN, NULL), POLLIN | POLLHUP, "and with none: a read answers the end");
+    TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], POLLOUT, NULL), POLLOUT | POLLHUP, "a send answers too, that nobody reads it");
+    TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], 0, NULL), POLLHUP, "the hang-up is told to who did not ask");
     hy_close(1);
 }
 
@@ -339,7 +340,7 @@ void test_hypha_last_descriptor_ends_it(void) {
     TEST_EXPECT_EQ((int)hy_poll(0), POLLNVAL, "a poll: no such descriptor");
     TEST_EXPECT_EQ(hy_first(0), (u64)0, "and it has no first message");
     TEST_EXPECT_EQ(hy_send(1, g_out, 3), (long)-T_E_PIPE, "the other end finds nobody");
-    TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLHUP, "and is told, with the message still there");
+    TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLOUT | POLLHUP, "and is told, with the message still there");
     TEST_EXPECT_EQ(hy_recv(1, g_in, 64), 9L, "which it reads");
     TEST_EXPECT_EQ(hy_recv(1, g_in, 64), 0L, "then 0");
     TEST_EXPECT_EQ(devhypha.fd_close(g_end[0], false), 0, "a second close does nothing");

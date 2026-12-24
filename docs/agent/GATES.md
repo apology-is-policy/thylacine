@@ -310,7 +310,7 @@ sudo tools/sigwatch.sh                  # watch -> build/sigwatch.jsonl
 # the build directory of a guest (a ci image) and clone its images; boot.sh boots three of them and
 # takes about 9 minutes, or name its legs. No other machine of the same bundle may run meanwhile.
 macrunner/helper/build.sh               # our QEMU, as a service and as a plain program
-macrunner/bundle.sh                     # the app with it; check-macho.py reads what came out
+macrunner/bundle.sh --guest build --developer   # the app with it, and a guest for boot.sh's first run
 cargo test --locked --manifest-path macrunner/app/Cargo.toml
 M=build/macrunner
 macrunner/app/test/machine.py $M/Thylacine.app/Contents/MacOS/Thylacine  # its machine is run-vm.sh's
@@ -320,7 +320,8 @@ macrunner/helper/test/leave.py          # a vCPU leaves the guest when asked, an
 THYLACINE_QEMU=$M/helper/qemu-system-aarch64 THYLACINE_MAC_APP=$M/app/release/thylacine-mac \
     macrunner/app/test/headless.sh      # the window and its input, against a QEMU with no guest
 macrunner/app/test/service.sh build     # what the service refuses, and one that never answers
-macrunner/app/test/boot.sh build        # a guest from start to end, restarts, a full disk
+macrunner/app/test/boot.sh build        # a guest from start to end, restarts, a full disk, the first run
+macrunner/app/test/pack.py              # what pack-guest.py refuses, and that it packs what is there
 
 # Launch a dev VM
 tools/run-vm.sh

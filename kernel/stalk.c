@@ -1214,6 +1214,9 @@ static struct Spoor *stalk_resolve(struct Proc *p, struct Spoor *start,
     if (amode != STALK_WALK && amode != STALK_OPEN && amode != STALK_MOUNT &&
         amode != STALK_STAT && amode != STALK_CREATE && amode != STALK_REMOVE)
         { if (errp) *errp = T_E_INVAL; return NULL; }
+    // The quarry may stand on a mount source's own fid only where it is asked for its
+    // metadata and dropped. A caller that gives no sink keeps the Spoor it gets.
+    bool lend_quarry = amode == STALK_STAT && stat_done != NULL;
     // D-1: the mount POINT is never followed (STALK_MOUNT's no-cross-final
     // precedent extends to no-follow-final -- SYS_MOUNT names the link's own
     // identity; DISTRO.md section 4.3).
@@ -2284,7 +2287,7 @@ per_component:
         // `carried` record describes exactly this Spoor (it was set when the
         // tip was pushed and invalidated on every event that changed the tip).
         quarry = trail[--depth];
-        if (quarry->lender && amode != STALK_STAT) {
+        if (quarry->lender && !lend_quarry) {
             // A mounted root the path came back to is the answer: it leaves the
             // resolver, so it gets a fid of its own.
             int qw = T_E_IO;
@@ -2316,7 +2319,7 @@ per_component:
                                   ? base->union_snap->point : base;
         zero_from_point = (zbase != base);
         int qw = T_E_IO;
-        quarry = stalk_stand_on(zbase, amode == STALK_STAT, &qw);
+        quarry = stalk_stand_on(zbase, lend_quarry, &qw);
         if (!quarry && zero_from_point && amode != STALK_MOUNT) {
             // The point itself would not clone (its tree's session is gone -- a
             // per-user tree torn down at logout). If nothing is mounted there
@@ -2329,7 +2332,7 @@ per_component:
             if (m0) {
                 spoor_clunk(m0);
             } else {
-                quarry = stalk_stand_on(wbase, amode == STALK_STAT, &qw);
+                quarry = stalk_stand_on(wbase, lend_quarry, &qw);
                 zero_from_point = false;
             }
         }
@@ -2398,7 +2401,7 @@ per_component:
             }
             struct Spoor *crossed = NULL;
             int cw = T_E_IO;
-            if (stalk_cross_from(p, quarry, 0, /*lend=*/amode == STALK_STAT,
+            if (stalk_cross_from(p, quarry, 0, lend_quarry,
                                  &crossed, crossed_pheno, &cw) < 0) {
                 union_snap_free(snap);
                 err = cw;
@@ -2419,7 +2422,7 @@ per_component:
                 // which is what the handle itself is -- cloned from its walkable
                 // form (`wbase`), since a Dev may refuse to walk the opened one.
                 spoor_clunk(quarry);
-                quarry = stalk_stand_on(wbase, amode == STALK_STAT, &cw);
+                quarry = stalk_stand_on(wbase, lend_quarry, &cw);
                 if (!quarry) { union_snap_free(snap); err = cw; goto fail; }
                 carried_valid = false;
             }

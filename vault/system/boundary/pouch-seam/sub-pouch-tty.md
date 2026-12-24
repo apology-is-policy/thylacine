@@ -14,7 +14,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/PTY-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -151,9 +151,17 @@ once the fd is known to be a terminal, so a dead fd still answers `EBADF` and
 a live non-terminal `ENOTTY` (Linux's order: the descriptor, the file, then
 the copy). `EPERM` for a console `TIOCSWINSZ` with a geometry. `ENOTSUP` for
 flush / sid / notty. The kernel's tty-syscall errors pass through the
-seam decode, with one documented divergence: the kernel's EPERM contours
-answer `EACCES` (the errno.h -1-alias rule), so `tcsetpgrp`'s POSIX-EPERM
-cases read as `EACCES`.
+seam decode, but for `EACCES`, its one refusal of a terminal call (no handler
+answers `-EPERM`, the errno.h -1-alias rule). `tty_answer` gives it POSIX's name
+(0077): `EPERM` from `TIOCSCTTY` without a session of one's own or on another
+session's terminal, `ENOTTY` from `TIOCGPGRP` on a terminal that is not the
+caller's, and from `TIOCSPGRP` one of the two. There the ioctl asks for the
+foreground group as well, which on a slave is refused for the terminal alone;
+on a master, whose group anybody may read, the answer is always `EPERM`.
+
+`O_NONBLOCK` on a terminal is kept and read back, by `fcntl` and by `FIONBIO`
+(0078), and does nothing: a read still waits (OPEN-BUGS 2026-12-24). Only
+pipes, socketpairs and `/srv` connections act on it.
 
 ## Performance
 

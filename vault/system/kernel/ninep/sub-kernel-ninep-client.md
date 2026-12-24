@@ -27,7 +27,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -678,8 +678,10 @@ rejects all subsequent ops; there is no reconnect (destroy + re-init above).
 The sync (WAKE_RENDEZ) front-end and the boot path fail every op `-EIO`;
 the *async* (POST_CQE / Loom) path carries one more distinction (below).
 The Larder is not emptied by a death: what it holds still answers a caller that asks the
-server nothing. `p9_client_is_dead` reads `dead` without the lock for one that must know
-([[sub-kernel-ninep-dev9p]]'s `dev9p_lends`).
+server nothing. Nor does a server's going latch `dead`: a send or a recv does, so a session
+with nothing in flight does not know. `p9_client_is_gone` is for the caller that must
+([[sub-kernel-ninep-dev9p]]'s `dev9p_lends`): dead, or the transport says that a send would
+fail now ([[sub-kernel-ninep-transport]]'s `gone`). It sends nothing and latches nothing.
 
 **A death hangs up (ARCH 21.10, 2026-10-05).** On the false-to-true edge of
 `c->dead`, and only there, `client_mark_dead_locked` calls

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The handover slot (FT-3a3, 2026-12-15)
 
@@ -313,8 +313,9 @@ the assigners of `devno` are an enumerated set.
 `lends(c)` (2026-12-22) is for a Dev whose walk takes something bounded for the new
 position, a 9P fid. It answers whether a zero-element walk of `c` would decide nothing
 else, so that the resolver may stand on an unopened Spoor's own state where it only
-walks on (`spoor_lend`, [[sub-kernel-spoor]]). Only dev9p has it, and says no on a dead
-session. On a no, or without the hook, the resolver clones, which is always right and
+walks on (`spoor_lend`, [[sub-kernel-spoor]]). Only dev9p has it, and says no once the
+server has gone. `open_cached` is the one hook that may be given a lent `c` and hold on to
+its base; what it holds is the lender. On a no, or without the hook, the resolver clones, which is always right and
 costs what the walk costs; devenv must stay out, since its zero-element walk is what
 stamps the caller's `devno`.
 `may_back_mapping` says this Dev's files may back a file mapping; every

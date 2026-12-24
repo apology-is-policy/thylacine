@@ -384,8 +384,9 @@ struct Spoor *spoor_clone(struct Spoor *c);
 // (a 9P fid) instead of one that a walk would bind. The resolver walks from it and asks
 // for its metadata, as it does with the Spoor a caller starts from. It is not for opening,
 // creating in or removing through, and it never leaves the resolver: spoor_fd_ref and
-// spoor_keep extinct on it. A Spoor lent from a lent one has the same lender. NULL on
-// c == NULL or OOM.
+// spoor_keep extinct on it, and a Dev hook that holds on to the Spoor it is given
+// (dev->open_cached) holds the lender instead. A Spoor lent from a lent one has the same
+// lender. NULL on c == NULL or OOM.
 struct Spoor *spoor_lend(struct Spoor *c);
 
 // Mint a fresh per-instance device number (Plan 9 Chan.dev) for a

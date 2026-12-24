@@ -2276,6 +2276,11 @@ bool vivarium_pollfds_to_fdset(const struct pollfd *pfds, u32 count,
                                u32 set_bytes, u8 *rd, u8 *wr, u8 *ex, u32 *out_bits,
                                s32 *out_err);
 
+// After a pass that answered and set no bit: take what answered out of the wait (fd -1,
+// which viv_poll_translated leaves alone). PURE. Such an entry said POLLHUP to a writer; it
+// would answer at once again, for ever, and a hang-up is not taken back.
+void vivarium_select_drop_answered(struct pollfd *pfds, u32 count);
+
 // The reverse step: which note kind is this note NAME? PURE.
 //
 // Takes the name rather than a bit because NOTE_BIT_TTY is one bit for five

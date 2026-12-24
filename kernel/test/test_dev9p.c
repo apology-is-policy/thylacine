@@ -2117,9 +2117,11 @@ void test_dev9p_lookup_through_a_mount_at_the_share(void) {
     TEST_ASSERT(live, "the session lives");
 }
 
-// What the Larder holds of a tree outlives its session, and is not the server's word. A
-// lookup through a mount of a dead session fails, as the clone of the mount's source does
-// (dev9p_lends). While the session lives the cache may answer the same two alone.
+// What the Larder holds of a tree outlives its server, and is not the server's word. A
+// lookup through a mount of a server that has gone fails, as the clone of the mount's source
+// does (dev9p_lends). It goes here as one that is killed does, with nothing on the wire to tell
+// the client: the first lookup has to find out, and the second meets a session that is dead.
+// While the server is there the cache may answer the same two alone.
 void test_dev9p_lookup_through_a_mount_of_a_dead_session(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
@@ -2140,9 +2142,13 @@ void test_dev9p_lookup_through_a_mount_of_a_dead_session(void) {
     int rc[3][2] = { { 0 } }, err[3][2] = { { 0 } };
     u64 found[2] = { 0 };
     u32 asked = 0;
-    for (int round = 0; mounted && round < 3; round++) {     // the server's answer, the cache's, a dead session's
+    bool unaware = false;
+    for (int round = 0; mounted && round < 3; round++) {     // the server's answer, the cache's, none
         u32 before = g_wga_seen + g_tgetattr_seen + g_twalk_clone_seen;
-        if (round == 2) p9_client_mark_devgone(fx_client());
+        if (round == 2) {
+            g_loopback.closed = true;
+            unaware = !fx_client()->dead;
+        }
         for (int i = 0; i < 2; i++) {
             struct t_stat st = { 0 };
             rc[round][i] = stalk_stat(p, mp, ask[i], 1, 0, &st, &err[round][i]);
@@ -2152,12 +2158,14 @@ void test_dev9p_lookup_through_a_mount_of_a_dead_session(void) {
     }
     g_wga_type_ov = 0;
     g_wga_path_base = 0x20;
+    bool found_out = fx_client()->dead;
     if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
     if (src) spoor_clunk(src);
     if (mp) spoor_clunk(mp);
     teardown(root);
 
     TEST_ASSERT(mounted, "premise: s, mounted on c/d");
+    TEST_ASSERT(unaware, "premise: the server goes and nobody has told the client");
     for (int i = 0; i < 2; i++) {
         TEST_EXPECT_EQ((u64)(s64)rc[0][i], 0ull, "control: a live session answers");
         TEST_EXPECT_EQ((u64)(s64)rc[1][i], 0ull, "control: and answers again");
@@ -2165,10 +2173,11 @@ void test_dev9p_lookup_through_a_mount_of_a_dead_session(void) {
     TEST_EXPECT_EQ(found[0], 0x40ull, "control: '.' is the mounted root");
     TEST_EXPECT_EQ(found[1], 0x60ull, "control: x is the mounted tree's");
     TEST_EXPECT_EQ((u64)asked, 0ull, "control: from the cache alone the second time");
-    TEST_EXPECT_EQ((u64)(s64)rc[2][0], (u64)-1ll, "a dead session's mounted root is not answered from the cache");
+    TEST_EXPECT_EQ((u64)(s64)rc[2][0], (u64)-1ll, "the mounted root of a server that has gone is not answered from the cache");
     TEST_EXPECT_EQ((u64)err[2][0], (u64)T_E_IO, "it is EIO");
     TEST_EXPECT_EQ((u64)(s64)rc[2][1], (u64)-1ll, "nor is a name below it");
     TEST_EXPECT_EQ((u64)err[2][1], (u64)T_E_IO, "EIO again, not an answer about the name");
+    TEST_ASSERT(found_out, "and the session knows that it is dead");
 }
 
 // dev9p.fsync routes through p9_client_fsync -> Tsync; the responder Rfsync
@@ -10088,14 +10097,18 @@ void test_dev9p_lock_owner_never_parks(void) {
 
 // Mint a loose cached open of fileA (the responder's qid.path 0x20) whose file
 // has generation `gen`. No wire op: the Larder's hint serves the whole open.
-static struct Spoor *co_loose_mint(struct Spoor *root, const u8 *data, u32 n, u64 gen) {
+static void co_loose_prime(struct Spoor *dir, const u8 *data, u32 n, u64 gen) {
     struct larder *l = &fx_client()->larder;
+    g_ga_gen = gen;
+    co_prime(dir, "fileA", 5);
+    larder_page_install(l, larder_gen_snapshot(l), 0x20, 0, 0, data, n);
+}
+
+static struct Spoor *co_loose_mint(struct Spoor *root, const u8 *data, u32 n, u64 gen) {
     const char *names[1] = { "fileA" };
     size_t lens[1] = { 5 };
     struct t_stat sts[DEV_WALK_ATTRS_MAX];
-    g_ga_gen = gen;
-    co_prime(root, "fileA", 5);
-    larder_page_install(l, larder_gen_snapshot(l), 0x20, 0, 0, data, n);
+    co_loose_prime(root, data, n, gen);
     fx_client()->loose = true;
     struct Spoor *co = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
     fx_client()->loose = false;
@@ -10326,6 +10339,70 @@ void test_dev9p_image_hands_over_every_fid(void) {
         __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
         teardown(root);
     }
+}
+
+// The directory a loose open was made from can be a mounted root, which the resolver stands on
+// by a loan of the mount's source (spoor_lend). The loan goes back with the lookup. The open
+// keeps the source, and closing the mapped file hands the source's fid over with its own.
+void test_dev9p_open_through_a_mount_keeps_its_source(void) {
+    static u8 data[0x200];
+    for (u32 i = 0; i < sizeof(data); i++) data[i] = (u8)(i * 3 + 5);
+    image_cache_evict_idle_for_test();
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct Thread *t = current_thread();
+    void *own = t && t->proc ? proc_fid_payer(t->proc) : NULL;
+    const char *tree[1] = { "s" }, *at[2] = { "c", "d" };
+    g_wga_type_ov = P9_QTDIR;
+    g_wga_path_base = 0x40;                      // s: 0x40
+    struct Spoor *src = share_bind(root, tree, 1);
+    g_wga_path_base = 0x60;                      // c: 0x60, d: 0x61
+    struct Spoor *mp  = share_bind(root, at, 2);
+    g_wga_type_ov = 0;
+    g_wga_path_base = 0x20;                      // fileA: 0x20
+    struct Proc *p = proc_alloc();
+    if (p) {
+        p->caps      = CAP_DAC_OVERRIDE;         // the fake's modes let nobody search
+        p->territory = territory_alloc();
+    }
+    bool mounted = src && mp && p && p->territory && mount(p->territory, src, mp, 0) == 0;
+    int err = 0;
+    struct Spoor *f = NULL;
+    if (mounted) {
+        co_loose_prime(src, data, (u32)sizeof(data), 0x77);
+        fx_client()->loose = true;
+        f = stalk_err(p, mp, "fileA", 5, STALK_OPEN, 0, &err);
+        fx_client()->loose = false;
+    }
+    struct dev9p_priv *fp = f ? dev9p_priv_of(f) : NULL;
+    u32  sfid   = src ? dev9p_priv_of(src)->fid : P9_NOFID;
+    bool loose  = fp && fp->cached_open && fp->fid == P9_NOFID;
+    bool source = loose && fp->co_start == src;
+    // The file is all that holds the source from here on.
+    if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+    if (src) spoor_clunk(src);
+    if (mp) spoor_clunk(mp);
+    bool  cached = source && image_map_once(f);
+    void *open   = source ? fid_payer_of(sfid) : NULL;
+    if (f) spoor_clunk(f);
+    void *closed = source ? fid_payer_of(sfid) : own;
+    bool  bound  = source && fid_is_bound(sfid);
+    int   n      = source ? image_cache_reclaim_dev(dev9p.dc, fx_client()->spoor_devno) : 0;
+    image_cache_evict_idle_for_test();
+    lock_wire_reset();
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
+    teardown(root);
+
+    TEST_ASSERT(mounted, "premise: s, mounted on c/d");
+    TEST_EXPECT_EQ((u64)err, 0ull, "the file opens through the mount");
+    TEST_ASSERT(loose, "premise: from the cache, with no fid of its own");
+    TEST_ASSERT(source, "and it keeps the mount's source, not the loan the lookup stood on");
+    TEST_ASSERT(cached, "mapped, cached and unmapped");
+    TEST_ASSERT(own != NULL && open == own, "the source's fid is its walker's while the file is open");
+    TEST_ASSERT(closed == NULL, "and the kernel's once only the cache holds the file");
+    TEST_ASSERT(bound, "still bound");
+    TEST_EXPECT_EQ(n, 1, "the reclaim closes the file");
 }
 
 // A loose cached open owns no fid and holds the directory it was opened from: when

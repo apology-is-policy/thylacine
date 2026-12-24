@@ -17,6 +17,7 @@ code:
   - macrunner/bundle.sh
   - macrunner/pack-guest.py
   - macrunner/dmg.sh
+  - macrunner/licences.py
   - macrunner/check-macho.py
   - macrunner/helper/build.sh
   - macrunner/helper/sources
@@ -29,7 +30,9 @@ code:
   - macrunner/helper/test/abort.sh
   - macrunner/helper/test/angle.m
   - macrunner/helper/test/angle.sh
+  - macrunner/helper/test/gl.h
   - macrunner/helper/test/leave.py
+  - macrunner/helper/test/virgl.m
   - macrunner/qemu-patches/0001-ui-dbus-take-the-first-p2p-client-as-an-inherited-so.patch
   - macrunner/qemu-patches/0002-system-a-program-that-runs-QEMU-as-a-macOS-XPC-servi.patch
   - macrunner/qemu-patches/0003-util-osdep-flush-to-the-medium-on-macOS.patch
@@ -40,6 +43,7 @@ code:
   - macrunner/qemu-patches/0008-ui-egl-read-a-rectangle-to-the-rows-it-comes-from.patch
   - macrunner/qemu-patches/0009-ui-egl-OpenGL-ES-by-ANGLE-on-macOS.patch
   - macrunner/qemu-patches/0010-ui-dbus-scanouts-that-OpenGL-draws-on-macOS.patch
+  - macrunner/qemu-patches/0011-virtio-gpu-virgl-bound-what-a-guest-has-written-to-t.patch
   - macrunner/virgl-patches/0001-vrend-Relax-the-GLSL-ES-version-requirement.patch
   - macrunner/virgl-patches/0002-vrend-Use-integer-vertex-attribute-on-ANGLE-on-Apple.patch
   - macrunner/virgl-patches/0003-vrend-detect-missing-feat_draw_elements_base_vertex.patch
@@ -48,6 +52,13 @@ code:
   - macrunner/virgl-patches/0006-vrend-Reject-VIRGL_CCMD_CLEAR_TEXTURE-if-unsupported.patch
   - macrunner/virgl-patches/0007-vrend-run-the-sync-thread-on-hosts-without-eventfd.patch
   - macrunner/virgl-patches/0008-vrend-wait-for-EGL-fences-with-ANGLE-on-macOS.patch
+  - macrunner/virgl-patches/0009-vrend-do-not-retire-a-fence-through-a-context-that-i.patch
+  - macrunner/virgl-patches/0010-vrend-stop-a-sync-thread-that-waits-for-a-poll.patch
+  - macrunner/virgl-patches/0011-vrend-answer-a-fence-for-which-no-sync-object-can-be.patch
+  - macrunner/virgl-patches/0012-vrend-do-not-copy-uninitialized-memory-in-the-copy-f.patch
+  - macrunner/virgl-patches/0013-vrend-refuse-a-layered-surface-without-geometry-shad.patch
+  - macrunner/virgl-patches/0014-vrend-a-missing-OpenGL-function-is-an-error-of-the-c.patch
+  - macrunner/angle-patches/0001-metal-a-command-buffer-that-failed-is-over.patch
   - macrunner/epoxy-patches/0001-dispatch-EGL-and-OpenGL-ES-on-macOS-from-ANGLE.patch
 audit: hard
 guarded-by: []
@@ -57,7 +68,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-12-23
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -148,8 +159,11 @@ command line, where the person's own system comes from, and what is done when ei
   `helper/qemu-system-aarch64` (for `THYLACINE_QEMU=`), and their debugging symbols. It refuses a
   build directory it did not make. A step is built again when its pin, its options, a patch, the
   toolchain or the script changed, and all after it. **`macrunner/bundle.sh`** adds the app, and with
-  `--guest` a packed guest; it refuses one whose pool and ramfs are of two bakes, and one that has
-  the public passwords of `DEV_ACCOUNTS`. **`macrunner/dmg.sh`** makes the disk image, refuses a guest
+  `--guest` a packed guest; without `--developer` it refuses every guest, since none can be given to
+  people yet, and it names what it finds: a pool and a ramfs of two bakes, the public passwords of
+  `DEV_ACCOUNTS`. **`macrunner/licences.py`** puts the app's
+  licence and those of the crates linked into it in the bundle, and fails on one that has no text.
+  **`macrunner/dmg.sh`** makes the disk image, refuses a guest
   that names the builder's home besides, and checks the image as it is mounted.
 - **`check-macho.py`** refuses a bundle with a file that is not for arm64 alone, that needs a newer
   macOS than promised, that loads what is neither the system's nor its own, that a program does not
@@ -203,7 +217,9 @@ command line, where the person's own system comes from, and what is done when ei
 10. `ui/dbus-listener.c`, `ui/iosurface-frames.m`, `system/main-xpc.c`: a frame that OpenGL drew is copied
    on the GPU into one of three IOSurfaces, a Metal shared event says when that is done, and the app is
    told the surface's number. Without the interface, or if a surface cannot be made, the frame is read
-   back into the memory that the app maps for any other.
+   back into the memory that the app maps for any other. A size that could not be made is tried again
+   when the size changes. A frame that the event passed over is not shown: Metal may have thrown it away.
+11. `hw/display/virtio-gpu-virgl.c`: ten lines in ten seconds is what a guest can have written to the log.
 
 **OpenGL in the helper** (`docs/MAC-RUNNER.md` 4.3). virglrenderer turns what the guest sends into OpenGL
 ES calls; ANGLE carries them out on Metal; epoxy finds ANGLE's functions, by opening `libangle.dylib` at
@@ -212,6 +228,17 @@ the first call, so a machine without `--gl` never loads it. ANGLE is WebKit's co
 are used on two threads here. virglrenderer's own thread waits for the guest's fences. It waits on an EGL
 sync without asking for a flush, because ANGLE holds the lock of all sharing contexts through a
 `glClientWaitSync`, and the main thread's drawing would wait with it.
+
+**A fence is always told.** QEMU answers the guest's commands in order, so one fence that is never told
+is all of them, and the guest's display with them. Three things kept one back, and each has its patch: a
+command buffer that Metal ended with an error (by ANGLE's default the whole display counts as lost from
+then on), a sync object that cannot be made, and a reset while the thread waited for a poll. The thread
+tells a fence with the mutex held that a context's end takes, so it never calls into a context that is gone.
+
+**A guest's command ends its own context and not the helper.** epoxy aborts the program at a function that
+the host's OpenGL lacks. Each such call in virglrenderer has a guard, but for one that had been forgotten
+(a surface of several layers), and epoxy's hook makes the next forgotten one an error of the context.
+`helper/test/virgl.m` gives the library these commands as a guest would, without a machine.
 
 **Why a listening socket for the line to the Mac** when the display, the monitor and the console are
 inherited: that line is mended by connecting again (MAC-RUNNER 4.4), and an inherited socket is one

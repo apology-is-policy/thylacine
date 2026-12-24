@@ -1350,6 +1350,13 @@ record!(Stats { cmd_seq: u64, last_scanout_seq: u64, last_unref_seq: u64, condem
 pub fn scanout_unsettled_after(before: bool, accepted: bool, stalls_begun: u32, stalls: u32) -> bool {
     if accepted { false } else if stalls != stalls_begun { true } else { before }
 }
+/// Whether the display is owed a command to turn it off, after a scanout command
+/// (`off`: this was one). One that was not accepted is owed, whatever kept it: a stall that
+/// stood already staged none of it, and the picture it was to end is still scanned.
+/// Any accepted scanout command ends that picture, and the debt with it.
+pub fn scanout_off_owed_after(before: bool, accepted: bool, off: bool) -> bool {
+    !accepted && (off || before)
+}
 /// Whether what the device scans is unknown after a reply: a restore that
 /// ended on a blank output since the last one (`Stats::restores_blank` moved)
 /// left scanout 0 without the client's frame, whatever the client took it to scan.
@@ -1365,6 +1372,14 @@ mod scanout_verdict_tests {
         assert!(scanout_unsettled_by_restore(false, 3, 4), "one did");
         assert!(scanout_unsettled_by_restore(true, 3, 3), "what was unknown stays so");
         assert!(scanout_unsettled_by_restore(false, u32::MAX, 0), "the count wraps");
+    }
+    #[test]
+    fn a_display_that_was_not_turned_off_is_owed_it_until_a_scanout_is_accepted() {
+        assert!(scanout_off_owed_after(false, false, true), "refused, by a stall that stood or by the device");
+        assert!(scanout_off_owed_after(true, false, false), "a bind that was refused ends no picture");
+        assert!(!scanout_off_owed_after(true, true, true), "turned off, late");
+        assert!(!scanout_off_owed_after(true, true, false), "another picture is up");
+        assert!(!scanout_off_owed_after(false, false, false), "a refused bind alone owes no off");
     }
     #[test]
     fn a_scanout_is_unsettled_only_by_a_stall_inside_its_own_request() {

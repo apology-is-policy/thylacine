@@ -28,7 +28,7 @@ abis: []
 design:
   - "docs/UTOPIA-SHELL-DESIGN.md sections 5-10"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## October 1 spawn and foreground recheck
 
@@ -208,6 +208,19 @@ being re-checked: reading the script to peek needs the caller's **R**, and the
 kernel still gates the actual exec on the `OEXEC` **X**-bit — so a script needs
 both, and the shell adds no gate of its own. A spawn failure (bad `$path`, a
 kernel rejection) sets `$status = 127`, the bash convention.
+
+### A here-document is a file, not a pipe
+
+`heredoc_file` puts the rendered text in a waterhole
+([[sub-kernel-waterhole]]) and gives the command a read-only handle to it as fd
+0, before the command starts. The rule behind it: **the shell must never wait
+for a command to read.** A foreground command has the terminal from its birth,
+so a `^Z` can stop it while the shell is still writing; a stopped command reads
+nothing, and a shell in a write does not notice the stop. With a pipe that hung
+both for good once the text was longer than the pipe holds (4096 bytes).
+`pty-4.exp` stops a command that never reads its 8193 bytes. The text is bounded
+by what the shell's process may hold in memory, and an empty one is an empty
+file.
 
 ### Implicit-fail is a mode, not a flag on the command
 

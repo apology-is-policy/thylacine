@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9", "docs/STALK-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -140,7 +140,8 @@ the lender's own last reference. A loan of a loan has the first one's lender, so
 chain is one deep. The resolver uses it for a mounted root it only walks from
 ([[sub-kernel-stalk]]), on the Devs that say so (`Dev.lends`, [[sub-kernel-dev]]);
 `spoor_fd_ref` and `spoor_keep` extinct on one, because a descriptor, or a holder past
-the call, needs Dev state of its own. A `spoor_clone` of a lent Spoor is not lent: it
+the call, needs Dev state of its own. A Dev hook that holds on to its argument takes
+`c->lender` where there is one. A `spoor_clone` of a lent Spoor is not lent: it
 aliases `aux` for the moment before a walk, as every clone does.
 
 **Device numbering.** `spoor_next_devno` mints a monotonic per-instance

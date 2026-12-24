@@ -274,7 +274,7 @@ mod tests {
     fn app_end(cut_wait: Duration) -> (UnixStream, mpsc::Receiver<Result<(), String>>) {
         let pb = Arc::new(MemoryPasteboard::new(""));
         let log = Arc::new(Log::open(None).unwrap());
-        let shared = Arc::new(Shared::new(Arc::new(Shares::new(Vec::new()).unwrap()), pb, log));
+        let shared = Arc::new(Shared::new(Arc::new(Shares::new(Vec::new(), None).unwrap()), pb, log));
         let (qemu, app) = UnixStream::pair().unwrap();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {

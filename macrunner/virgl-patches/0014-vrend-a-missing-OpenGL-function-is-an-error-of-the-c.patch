@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 11:31:07 +0100
+Subject: [PATCH] vrend: a missing OpenGL function is an error of the context
+
+libepoxy aborts the process when a function is called that the host's
+OpenGL does not have. Each such call has to be guarded by a feature, and one
+that is forgotten lets a guest program end the host. libepoxy's hook for
+this puts a function in its place that does nothing, returns 0 and reports
+an error for the context whose command it was.
+---
+ src/vrend/vrend_renderer.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index b74ef0b..59fb256 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -7650,6 +7650,21 @@ static bool vrend_use_gbm_layout_feature(UNUSED uint32_t flags)
+ #endif
+ }
+ 
++/* What is called in the place of an OpenGL function that the host has not got.
++ * It is the guest's command that led here, so its context pays, not the host. */
++static uint64_t missing_function(void)
++{
++   if (vrend_state.current_ctx)
++      vrend_report_context_error(vrend_state.current_ctx, VIRGL_ERROR_CTX_UNSUPPORTED_FUNCTION, 0);
++   return 0;
++}
++
++static epoxy_resolver_stub_t resolver_failed(const char *name)
++{
++   virgl_error("The host's OpenGL has no %s\n", name);
++   return (epoxy_resolver_stub_t)missing_function;
++}
++
+ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+ {
+    bool gles;
+@@ -7658,6 +7673,7 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+    struct virgl_gl_ctx_param ctx_params = {0};
+ 
+    vrend_clicbs = cbs;
++   epoxy_set_resolver_failure_handler(resolver_failed);
+ 
+    /* Give some defaults to be able to run the tests */
+    vrend_state.max_texture_2d_size =

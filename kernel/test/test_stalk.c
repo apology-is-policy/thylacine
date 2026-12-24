@@ -1731,6 +1731,9 @@ void test_stalk_crossed_answer_has_its_own_fid(void) {
         { "loop/deep/..", 12, STALK_OPEN, false }, { "loop/deep/..", 12, STALK_WALK, false },
         { "loop/deep/..", 12, STALK_MOUNT, false },
         { ".", 1, STALK_OPEN, true },              { "deep/..", 7, STALK_WALK, true },
+        // With no sink for the metadata the caller gets a Spoor, and keeps it.
+        { "loop", 4, STALK_STAT, false },          { "loop/deep/..", 12, STALK_STAT, false },
+        { ".", 1, STALK_STAT, true },
     };
     enum { LEGS = sizeof(leg) / sizeof(leg[0]) };
     struct Proc p;

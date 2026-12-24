@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/NET-DESIGN.md", "docs/NET-THROUGHPUT.md", "docs/NET-CLOSE-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-01
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -100,7 +100,8 @@ honestly.
 **The `ready` file** (net-6b; the SAMPLE/ARM split,
 [[dec-2026-09-28-poll-sample-arm-split]]): a read carries the requested
 poll mask in the low 16 bits of the Tread OFFSET (POLLIN|POLLOUT
-requestable; POLLERR|POLLHUP always reported) and returns the satisfied
+requestable; POLLERR|POLLHUP always reported; a TCP connection closed for good
+is POLLOUT with POLLHUP, because a write answers at once) and returns the satisfied
 revents as a u32 LE, cut to the Tread's count and msize, WITHOUT consuming
 socket data. `ninep::ready_answer` decides, and ptyfs calls the same
 function, so the two servers cannot drift. Offset bit 16

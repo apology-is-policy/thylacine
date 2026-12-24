@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -717,9 +717,12 @@ load-bearing:
   family that does two steps: `proc_setsid(child)` — the child becomes a fresh
   session leader (the leader-guard passes because post-`rfork` it still carries
   the parent's pgid, not its own pid, and a spawn with a `SPAWN_EXT_JOB` tail
-  beside this bit is refused `-T_E_INVAL`) — then `proc_arm_session_hangup` **only if
-  setsid succeeded**, so a failed setsid leaves the flag unarmed on a non-leader
-  (and the [[sub-kernel-death]] hangup hook re-checks `sid == pid` regardless).
+  beside this bit is refused `-T_E_INVAL`) — then `proc_arm_session_hangup`. A refused
+  setsid (another thread of the spawner made the child a group leader before its thunk
+  ran) makes `apply_spawn_perms` answer false, and both thunks end the child with
+  `fail-session`: its spawner holds the pid and would take it for a session's leader, and
+  its jobs would outlive it. The [[sub-kernel-death]] hangup hook re-checks `sid == pid`
+  regardless. Test: `spawn_job.a_refused_session`.
   The bit confers no cross-authority reach: a hangup-armed leader can only
   terminate members of *its own* fresh session (its descendants), so the gate —
   console-attached OR a `MAY_POST_SERVICE` holder — is about *who may set up a

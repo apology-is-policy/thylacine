@@ -2653,13 +2653,15 @@ impl Net {
         if mask & POLLIN != 0 && self.slot_poll_readable(n) {
             revents |= POLLIN;
         }
-        if mask & POLLOUT != 0 && self.slot_can_send(n) {
+        let hup = self.slot_is_hup(n);
+        // A closed connection is writable: the write answers at once, with the error.
+        if mask & POLLOUT != 0 && (hup || self.slot_can_send(n)) {
             revents |= POLLOUT;
         }
         if self.slot_err(n).is_some() {
             revents |= POLLERR;
         }
-        if self.slot_is_hup(n) {
+        if hup {
             revents |= POLLHUP;
         }
         revents
@@ -4725,7 +4727,8 @@ fn lo_establish_pair(lo: &mut Net, device: &mut Loopback) -> Option<(u32, u32, u
 /// The readiness legs over an established loopback connection (server `m`, client
 /// `cn`). Established yields POLLOUT set and POLLIN clear; after the peer sends,
 /// POLLIN sets; after the peer closes and the FIN drains, POLLIN stays set (EOF
-/// reads as readable). Returns "ok" or the failing stage (so a FAIL boot line
+/// reads as readable); after both have closed, POLLOUT sets with POLLHUP. Returns "ok" or
+/// the failing stage (so a FAIL boot line
 /// pinpoints where readiness broke).
 fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static str {
     // (1) Established, rx empty: POLLOUT satisfied (writable); POLLIN NOT (no
@@ -4749,14 +4752,22 @@ fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static 
     let mut buf = [0u8; 8];
     let _ = lo.data_recv_outcome(m, &mut buf);
     lo.ctl_hangup(cn);
-    if lo_drive(lo, device, |lo| {
+    if !lo_drive(lo, device, |lo| {
         matches!(lo.data_recv_outcome(m, &mut [0u8; 1]), RecvOutcome::Eof)
             && lo.check_ready(m, POLLIN) & POLLIN != 0
     }) {
-        "ok"
-    } else {
-        "leg3-eof-readable"
+        return "leg3-eof-readable";
     }
+    // (4) The server closes too. Its socket is then closed for good, and a poller that asks
+    //     about writing is told so: POLLHUP alone sets no bit of a select.
+    lo.ctl_hangup(m);
+    if !lo_drive(lo, device, |lo| lo.slot_is_hup(m)) {
+        return "leg4-closed";
+    }
+    if lo.check_ready(m, POLLOUT) != POLLOUT | POLLHUP {
+        return "leg4-closed-writable";
+    }
+    "ok"
 }
 
 /// Parse a non-empty all-ASCII-decimal name into a connection number, bounded

@@ -1056,6 +1056,19 @@ for later trees. A file added later is not a format break; a name or format chan
   - A folder that is shared again, or made read-only or writable, is another folder to whoever
     held something of the first one: what was held stays ESTALE, and a new walk finds the new one.
     So no request is answered by a rule other than the one its file was opened under.
+  - **A share is the folder the person chose, and not whatever comes to be at its path.** The path is
+    resolved once, when they choose it: the one path to that folder with no link in it, and its
+    volume's UUID. From then on it is opened with no link followed, and is the share only on that
+    volume. A guest that may write to a folder above it could otherwise put a link in its place, and
+    a stick of the same name would be taken for the one that was shared. Each walk from `folders/`
+    into the share looks at the path anew, so a folder that was replaced, or a volume that was taken
+    out and put back, is found again; one that is not there answers ENOENT.
+  - **No share reaches the app's own directory** (4.7: the guest's disks and this list are in it).
+    A share of it is refused, and one of a folder above it finds EACCES there.
+  - What the guest can have the app hold is bounded: open files (4096, or half of what the app may
+    open, if that is less: ENFILE past it), and bytes kept for open files and for listings (ENOMEM). One
+    session has at most half of either. A share that is stopped has its descriptors closed and its
+    locks dropped at once, whether the guest clunks or not.
   - The app never follows a host symbolic link while it resolves a walk or an open. A link is
     served as a link (readlink), and every open stays beneath the folder's root (macOS
     `O_NOFOLLOW_ANY` on each step).
@@ -1168,10 +1181,29 @@ As built (2026-12-23), ten patches:
   Upstream puts every one at the top of the picture.
 - `0009` `ui/egl-helpers.c`: OpenGL ES by ANGLE, item 1.
 - `0010` `ui/dbus-listener.c`, `ui/iosurface-frames.m`, `system/main-xpc.c`: item 2 (4.2).
+- `0011` `hw/display/virtio-gpu-virgl.c`: what a guest has written to the log is bounded, ten lines in
+  ten seconds. A program that draws wrongly had one for each draw, and pushed QEMU's own words out.
 
 virglrenderer (upstream's main at a pinned commit: 1.3.0 lacks bounds checks made since) has
-eight, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
-3.0, and two of ours for the thread that waits for fences. epoxy has one, to find ANGLE.
+fourteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
+3.0, two of ours for the thread that waits for fences, and six of ours for what a guest could do:
+
+- `0009`: that thread told a fence through a context that had been freed meanwhile, a function
+  pointer out of memory the guest can fill.
+- `0010`: a reset of the device while that thread waited for a poll stopped QEMU for good.
+- `0011`: a fence for which no sync object can be made is told when its work is done. It was dropped,
+  and with it every one after it.
+- `0012`: a copy between textures that cannot be drawn into gave the guest the helper's old memory,
+  where the source's backing was short.
+- `0013`: a surface of more than one layer ended the helper: OpenGL ES 3.0 lacks the function for it.
+- `0014`: any other function it lacks is an error of the context that led to it, by epoxy's own hook.
+
+ANGLE has one, `macrunner/angle-patches`: a command buffer that Metal ended with an error counts as
+over. It goes with a build switch of ANGLE's that has to be given its two words as well
+(`angle/CMakeLists.txt`). By ANGLE's default one such buffer, which any
+program of the Mac that hangs the GPU can cause, ends every fence and every new context for good.
+epoxy has one, to find ANGLE. `macrunner/helper/test/angle.sh` tries all of it without a machine, with
+the guest's own commands.
 
 **A vCPU that macOS holds.** When the Mac is short of memory, macOS makes pages of a guest read-only
 for a moment to learn which are in use. The guest's next store there is a permission fault of the
@@ -1254,19 +1286,26 @@ Size: section 3.6 P4.
 - A person's system is `~/Library/Application Support/Thylacine/system`, those four files laid out as
   in a build directory. The app without arguments runs it, and makes it at the first run
   (`app/src/install.rs`): unpacked under another name, synced, renamed, so that it is there whole or
-  not at all. One app at a time has it (a lock on the directory). Beside `system`, the file
-  `folders` has what the person shares with the guest, a line for each as `--share` takes it.
+  not at all. One app at a time has it (a lock on the directory). It says what guest it was made from.
+  Beside `system`, the file `folders` has what the person shares with the guest: a line for each, the
+  UUID of the folder's volume (`-` if it has none), and the folder as `--share` takes it. A change
+  that takes something away is on the disk before the menu says that it is done; if it cannot be
+  written the old list is removed, so that the next start does not share what was taken back. A line
+  that this run could not take goes back as it was.
   The unpacking takes the place of the `clonefile` of a sparse template that E5 proposed, for
   the reason above.
 - **The four files stay together.** The ramfs has the pool's key in it, drawn anew at each bake, so
   the ramfs of a newer app could not open an older pool; and the programs in `/bin` are the ramfs's
   while `/lib` is the pool's. An app that carries a newer guest therefore goes on with the system
   that is there. How a person's system is brought up to date is the updater's question, below.
-- **Whose image it may be.** `bundle.sh` refuses a guest whose ramfs has the passwords of
-  `DEV_ACCOUNTS` in it, unless `--developer` says that it is meant; `dmg.sh` refuses it too, and one
-  that names the builder's home. An image for people has no account: `docs/INSTALLER.md` has the
+- **Whose image it may be.** `bundle.sh` refuses every guest unless `--developer` says that it is meant,
+  and names what it knows to be wrong with it (the passwords of `DEV_ACCOUNTS`, another bake's key);
+  `dmg.sh` refuses such a one too, and one that names the builder's home. An image for people has no account: `docs/INSTALLER.md` has the
   first boot ask for one (section 8 there), and that is not built yet. So is the pool's own key
   (section 7 there): a copied template's is everybody's.
+- **The licences travel with what they are for.** The app's own (GPLv3) and the text of every crate that
+  is linked into it are in the app's `Resources/licences`, put there by `macrunner/licences.py`, which
+  fails on a crate without a text. The helper has its own set.
 - Signing: `codesign -s - --deep` is NOT enough for entitlements; sign inner binaries first,
   the helper with `--entitlements` (hypervisor only; no vm.networking, E2), then the app
   (P1). DMG (`macrunner/dmg.sh`): plain `hdiutil create -format ULMO` (lzma) with an Applications
