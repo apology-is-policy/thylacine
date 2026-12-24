@@ -59,6 +59,11 @@ static enum p9_grow client_grow_class(void) { return P9_GROW_RECLAIM; }
 static int client_drain_until_free_tag(struct p9_client *c,struct p9_rpc *rpc,enum p9_grow how) {
     (void)c;(void)rpc;(void)how;fputs("blocking engine reached\n",stderr);exit(1);
 }
+// The ring's reader refuses a client that is driven by progress calls, as this one is.
+int p9_client_reader_pump_ready(struct p9_client *c) {
+    if (!c->progress) { fputs("blocking engine reached\n",stderr); exit(1); }
+    return -P9_E_INVAL;
+}
 /* ACTUAL_CLIENT */
 #include "private_client_fixture.h"
 int main(void) {

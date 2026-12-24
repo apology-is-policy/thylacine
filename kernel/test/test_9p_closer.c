@@ -448,11 +448,13 @@ static void wbc_exit_drop(void *arg) {
     self->exit_close_active = false;
 }
 
-static bool g_wm_there, g_wm_go;
+static bool g_wm_there, g_wm_go, g_wm_end;
 static void wm_drop(void *arg) {
     __atomic_store_n(&g_wm_there, true, __ATOMIC_RELEASE);
     while (!__atomic_load_n(&g_wm_go, __ATOMIC_ACQUIRE)) sched();
     wbc_drop(arg);
+    // This thread's stack is the pool's: freed now, it would be the memory the closer lacks.
+    while (!__atomic_load_n(&g_wm_end, __ATOMIC_ACQUIRE)) sched();
 }
 
 // What a closer sends is somebody else's. With no memory for a tag it waits, as a user's
@@ -465,7 +467,7 @@ void test_p9_closer_waits_for_memory_as_a_user(void) {
     struct wbc w = {0};
     bool opened = wbc_open(&w), started = false, waited = false;
     u32 held = 0, chunks_full = 0, chunks = 0, nwrite = 0;
-    g_wm_there = g_wm_go = false;
+    g_wm_there = g_wm_go = g_wm_end = false;
     if (opened) {
         struct p9_client *c = w.a->client;
         p9_session_use_pool(&c->session, NULL, 0);
@@ -490,6 +492,7 @@ void test_p9_closer_waits_for_memory_as_a_user(void) {
                       __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) == 0u;
         chunks_full = c->session.n_chunks;
         capacity_pool_unpark_for_test(park);
+        __atomic_store_n(&g_wm_end, true, __ATOMIC_RELEASE);
         TEST_YIELD_UNTIL_SOFT(!started || __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) == 1u);
         nwrite = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
         chunks = c->session.n_chunks;

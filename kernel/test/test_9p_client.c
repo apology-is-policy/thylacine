@@ -5946,7 +5946,9 @@ void test_9p_client_async_send_eagain_keeps_session_alive(void) {
 // full pool's used to be -EIO, which a poll reported as a socket error), and
 // once a reply frees a tag the same op goes out. The share is TP_POOL; the mq
 // transport stages every unread reply, so TP_POOL unpumped async ops genuinely
-// hold it, while the op share keeps room for the ops a thread waits on.
+// hold it, while the op share keeps room for the ops a thread waits on. The submit
+// itself reads what is there first (refused_submit_reads_first), unless another
+// thread is reading.
 static struct test_async_op g_pool_ops[TP_POOL];
 static u32                  g_pool_fids[TP_POOL + 1];
 
@@ -5995,8 +5997,10 @@ void test_9p_client_async_full_tag_pool_is_eagain(void) {
     g_async_op.last_result     = 0x7fffffff;
     g_async_op.completed       = false;
     g_async_op.rpc.on_complete = test_async_record;
+    fx_client()->reader_active = true;    // the replies are another reader's
     rc = p9_client_submit_async(fx_client(), &g_async_op.rpc, test_build_clunk,
                                 &g_pool_fids[N]);
+    fx_client()->reader_active = false;
     TEST_EXPECT_EQ((u64)(s64)rc, (u64)(s64)-P9_E_AGAIN,
                    "a submit that finds the async share full returns -P9_E_AGAIN");
     TEST_ASSERT(g_async_op.completed, "the op completed");
