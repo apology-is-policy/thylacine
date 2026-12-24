@@ -2528,6 +2528,15 @@ impl Net {
         }
     }
 
+    /// `data_send` for a client's write. 0 says that the window is full, and the writer waits
+    /// for POLLOUT; a TCP connection that sends no more is EPIPE.
+    fn data_put(&mut self, n: u32, data: &[u8]) -> Result<usize, u32> {
+        match self.data_send(n, data) {
+            0 if !data.is_empty() && self.slot_is_mute(n) => Err(p9::E_PIPE),
+            k => Ok(k),
+        }
+    }
+
     /// Non-consuming readiness: are bytes ready to recv on connection `n`? (TCP
     /// can_recv / a queued UDP/ICMP packet.) Lets a caller wait for data without
     /// dequeuing it -- used by the net-6a recv-blocking selftest, and the
@@ -2642,6 +2651,24 @@ impl Net {
         }
     }
 
+    /// A TCP connection that sends no more: closed, or its own FIN is on the way. One still
+    /// connecting, and a listener, are not.
+    fn slot_is_mute(&self, n: u32) -> bool {
+        let Some(h) = self.slot_socket(n) else {
+            return false;
+        };
+        self.slot_proto(n) == Some(PROTO_TCP)
+            && matches!(
+                self.set_ref(n).get::<tcp::Socket>(h).state(),
+                tcp::State::Closed
+                    | tcp::State::FinWait1
+                    | tcp::State::FinWait2
+                    | tcp::State::Closing
+                    | tcp::State::LastAck
+                    | tcp::State::TimeWait
+            )
+    }
+
     /// The net-6b readiness computation: the satisfied poll `revents` for
     /// connection `n` against the requested `mask`. POLLIN/POLLOUT are gated by
     /// the request (so a poll(POLLIN) on a writable-but-empty socket reports
@@ -2653,13 +2680,15 @@ impl Net {
         if mask & POLLIN != 0 && self.slot_poll_readable(n) {
             revents |= POLLIN;
         }
-        if mask & POLLOUT != 0 && self.slot_can_send(n) {
+        let hup = self.slot_is_hup(n);
+        // One that sends no more is writable: the write answers at once, with EPIPE (data_put).
+        if mask & POLLOUT != 0 && (self.slot_can_send(n) || self.slot_is_mute(n)) {
             revents |= POLLOUT;
         }
         if self.slot_err(n).is_some() {
             revents |= POLLERR;
         }
-        if self.slot_is_hup(n) {
+        if hup {
             revents |= POLLHUP;
         }
         revents
@@ -4725,7 +4754,9 @@ fn lo_establish_pair(lo: &mut Net, device: &mut Loopback) -> Option<(u32, u32, u
 /// The readiness legs over an established loopback connection (server `m`, client
 /// `cn`). Established yields POLLOUT set and POLLIN clear; after the peer sends,
 /// POLLIN sets; after the peer closes and the FIN drains, POLLIN stays set (EOF
-/// reads as readable). Returns "ok" or the failing stage (so a FAIL boot line
+/// reads as readable); after the server's own close it is writable and the write is EPIPE,
+/// with POLLHUP once both have closed. Returns "ok" or
+/// the failing stage (so a FAIL boot line
 /// pinpoints where readiness broke).
 fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static str {
     // (1) Established, rx empty: POLLOUT satisfied (writable); POLLIN NOT (no
@@ -4737,7 +4768,7 @@ fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static 
         return "leg1-not-readable";
     }
     // (2) Client sends; once the segment lands, the server is READABLE.
-    if lo.data_send(cn, b"hi") != 2 {
+    if lo.data_put(cn, b"hi") != Ok(2) {
         return "leg2-send";
     }
     if !lo_drive(lo, device, |lo| lo.check_ready(m, POLLIN) & POLLIN != 0) {
@@ -4749,14 +4780,32 @@ fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static 
     let mut buf = [0u8; 8];
     let _ = lo.data_recv_outcome(m, &mut buf);
     lo.ctl_hangup(cn);
-    if lo_drive(lo, device, |lo| {
+    if !lo_drive(lo, device, |lo| {
         matches!(lo.data_recv_outcome(m, &mut [0u8; 1]), RecvOutcome::Eof)
             && lo.check_ready(m, POLLIN) & POLLIN != 0
     }) {
-        "ok"
-    } else {
-        "leg3-eof-readable"
+        return "leg3-eof-readable";
     }
+    // (4) The server closes too. From its FIN on a poller that asks about writing is told that
+    //     it may, and the write says EPIPE: POLLHUP alone sets no bit of a select, and a count
+    //     of 0 is a full window's, which a writer waits out.
+    lo.ctl_hangup(m);
+    if lo.slot_is_hup(m) || lo.check_ready(m, POLLOUT) != POLLOUT {
+        return "leg4-closing-writable";
+    }
+    if lo.data_put(m, b"x") != Err(p9::E_PIPE) {
+        return "leg4-closing-write";
+    }
+    if !lo_drive(lo, device, |lo| lo.slot_is_hup(m)) {
+        return "leg4-closed";
+    }
+    if lo.check_ready(m, POLLOUT) != POLLOUT | POLLHUP {
+        return "leg4-closed-writable";
+    }
+    if lo.data_put(m, b"x") != Err(p9::E_PIPE) {
+        return "leg4-closed-write";
+    }
+    "ok"
 }
 
 /// Parse a non-empty all-ASCII-decimal name into a connection number, bounded
@@ -6602,8 +6651,10 @@ impl Conn {
             // lift MUST keep the slot mapped across this raw read.
             let base = flow.ring_va as usize + geom.payload_off as usize + off;
             let payload: &[u8] = unsafe { core::slice::from_raw_parts(base as *const u8, len) };
-            let sent = net.data_send(n, payload);
-            return p9::build_rweftio(&mut self.out_buf, tag, sent as u32);
+            return match net.data_put(n, payload) {
+                Ok(k) => p9::build_rweftio(&mut self.out_buf, tag, k as u32),
+                Err(e) => self.err(tag, e),
+            };
         }
         // RX (WEFT_DIR_READ): recv from the socket directly INTO the ring at
         // [off, off+len). Bytes now -> reply the count (already in the guest's
@@ -6679,8 +6730,10 @@ impl Conn {
         match conn_filekind(f.path) {
             FK_CTL => self.ctl_write(net, n, a.data, a.count, tag),
             FK_DATA => {
-                let k = net.data_send(n, a.data);
-                p9::build_rwrite(&mut self.out_buf, tag, k as u32)
+                match net.data_put(n, a.data) {
+                    Ok(k) => p9::build_rwrite(&mut self.out_buf, tag, k as u32),
+                    Err(e) => self.err(tag, e),
+                }
             }
             // local/remote/status/err are read-only.
             _ => self.err(tag, p9::E_INVAL),

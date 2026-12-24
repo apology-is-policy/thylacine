@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Wed, 23 Dec 2026 00:18:07 +0100
+Subject: [PATCH] vrend: run the sync thread on hosts without eventfd
+
+VIRGL_RENDERER_THREAD_SYNC was dropped without a word where there is no
+eventfd, macOS among them, and with it the async fence callback: the
+caller then learns of a fence when it next polls, which in QEMU is every
+10 ms. The thread needs the eventfd only to ask for a poll, within one
+process, and a pipe does that. The proxy's thread hands its eventfd to the
+render server and goes on without one as it did.
+
+If the thread cannot be started, fences are retired by polling. The async
+mode stayed on in that case, and no fence was ever retired.
+---
+ src/virgl_util.c           | 35 ++++++++++++++++++++++++++++
+ src/virgl_util.h           |  7 ++++++
+ src/virglrenderer.c        | 10 ++++++--
+ src/vrend/vrend_renderer.c | 47 +++++++++++++++++++++++---------------
+ 4 files changed, 78 insertions(+), 21 deletions(-)
+
+diff --git a/src/virgl_util.c b/src/virgl_util.c
+index 8988bb7..7360482 100644
+--- a/src/virgl_util.c
++++ b/src/virgl_util.c
+@@ -29,6 +29,7 @@
+ #include "virgl_util.h"
+ 
+ #include <errno.h>
++#include <fcntl.h>
+ #ifdef HAVE_EVENTFD_H
+ #include <sys/eventfd.h>
+ #endif
+@@ -134,6 +135,40 @@ void flush_eventfd(int fd)
+     } while ((len == -1 && errno == EINTR) || len == sizeof(value));
+ }
+ 
++bool create_event_pair(int fds[2])
++{
++   if (has_eventfd()) {
++      fds[0] = fds[1] = create_eventfd(0);
++      return fds[0] != -1;
++   }
++
++#ifndef WIN32
++   if (pipe(fds) == 0) {
++      bool ok = true;
++      for (int i = 0; i < 2; i++) {
++         /* A full pipe is readable already: neither end ever waits. */
++         ok &= fcntl(fds[i], F_SETFL, O_NONBLOCK) == 0 &&
++               fcntl(fds[i], F_SETFD, FD_CLOEXEC) == 0;
++      }
++      if (ok)
++         return true;
++      close(fds[0]);
++      close(fds[1]);
++   }
++#endif
++   fds[0] = fds[1] = -1;
++   return false;
++}
++
++void close_event_pair(int fds[2])
++{
++   if (fds[0] != -1)
++      close(fds[0]);
++   if (fds[1] != -1 && fds[1] != fds[0])
++      close(fds[1]);
++   fds[0] = fds[1] = -1;
++}
++
+ const struct log_levels_lut {
+    char *name;
+    enum virgl_log_level_flags log_level;
+diff --git a/src/virgl_util.h b/src/virgl_util.h
+index 1e44807..335be3d 100644
+--- a/src/virgl_util.h
++++ b/src/virgl_util.h
+@@ -74,6 +74,13 @@ int create_eventfd(unsigned int initval);
+ int write_eventfd(int fd, uint64_t val);
+ void flush_eventfd(int fd);
+ 
++/* Two descriptors that do together what an eventfd does within one process:
++ * write_eventfd() on the second makes the first readable, until
++ * flush_eventfd(). Where there is an eventfd, both are that one; elsewhere
++ * they are the two ends of a pipe. */
++bool create_event_pair(int fds[2]);
++void close_event_pair(int fds[2]);
++
+ void virgl_override_log_level(enum virgl_log_level_flags log_level);
+ void virgl_log_set_handler(virgl_log_callback_type log_cb,
+                            void *user_data,
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index ce2b03d..56febdb 100644
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -874,7 +874,7 @@ int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks
+    int ret;
+ 
+    /* VIRGL_RENDERER_THREAD_SYNC is a hint and can be silently ignored */
+-   if (!has_eventfd() || getenv("VIRGL_DISABLE_MT"))
++   if (getenv("VIRGL_DISABLE_MT"))
+       flags &= ~VIRGL_RENDERER_THREAD_SYNC;
+ 
+    if (state.client_initialized && (state.cookie != cookie ||
+@@ -1015,7 +1015,13 @@ int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks
+ #endif
+ 
+    if (!state.proxy_initialized && (flags & VIRGL_RENDERER_RENDER_SERVER)) {
+-      ret = proxy_renderer_init(&proxy_cbs, flags | VIRGL_RENDERER_NO_VIRGL);
++      int proxy_flags = flags | VIRGL_RENDERER_NO_VIRGL;
++
++      /* its sync thread waits for the render server on an eventfd */
++      if (!has_eventfd())
++         proxy_flags &= ~VIRGL_RENDERER_THREAD_SYNC;
++
++      ret = proxy_renderer_init(&proxy_cbs, proxy_flags);
+       if (ret) {
+          virgl_error("failed to initialize venus renderer\n");
+          goto fail;
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 8e0179f..aca71bb 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -373,7 +373,8 @@ struct global_renderer_state {
+    cnd_t poll_cond;
+ 
+    float tess_factors[6];
+-   int eventfd;
++   /* readable when the sync thread wants a poll; see create_event_pair() */
++   int event_fds[2];
+ 
+    uint32_t max_draw_buffers;
+    uint32_t max_texture_buffer_size;
+@@ -7328,7 +7329,7 @@ static void vrend_renderer_check_queries(void);
+ 
+ void vrend_renderer_poll(void) {
+    if (vrend_state.use_async_fence_cb) {
+-      flush_eventfd(vrend_state.eventfd);
++      flush_eventfd(vrend_state.event_fds[0]);
+       mtx_lock(&vrend_state.poll_mutex);
+ 
+       /* queries must be checked before fences are retired. */
+@@ -7343,6 +7344,13 @@ void vrend_renderer_poll(void) {
+    }
+ }
+ 
++/* A pipe that is full says already what is to be said. */
++static int signal_event(void)
++{
++   int ret = write_eventfd(vrend_state.event_fds[1], 1);
++   return ret && errno == EAGAIN ? 0 : ret;
++}
++
+ static void wait_sync(struct vrend_fence *fence)
+ {
+    struct vrend_context *ctx = fence->ctx;
+@@ -7361,7 +7369,7 @@ static void wait_sync(struct vrend_fence *fence)
+    mtx_unlock(&vrend_state.fence_mutex);
+ 
+    if (!vrend_state.use_async_fence_cb) {
+-      if (write_eventfd(vrend_state.eventfd, 1))
++      if (signal_event())
+          perror("failed to write to eventfd\n");
+       return;
+    }
+@@ -7374,7 +7382,7 @@ static void wait_sync(struct vrend_fence *fence)
+     * the current fence. */
+    if (signal_poll) {
+       mtx_lock(&vrend_state.poll_mutex);
+-      if (write_eventfd(vrend_state.eventfd, 1))
++      if (signal_event())
+          perror("failed to write to eventfd\n");
+ 
+       struct timespec ts;
+@@ -7449,15 +7457,14 @@ static void vrend_renderer_use_threaded_sync(void)
+    vrend_state.sync_context = vrend_clicbs->create_gl_context_surfaceless(0, &ctx_params);
+    if (vrend_state.sync_context == NULL) {
+       virgl_error("Failed to create sync opengl context\n");
+-      return;
++      goto no_thread;
+    }
+ 
+-   if (vrend_state.eventfd == -1) {
+-      vrend_state.eventfd = create_eventfd(0);
+-      if (vrend_state.eventfd == -1) {
+-         virgl_error("Failed to create eventfd\n");
++   if (vrend_state.event_fds[0] == -1) {
++      if (!create_event_pair(vrend_state.event_fds)) {
++         virgl_error("Failed to create the sync thread's event\n");
+          vrend_clicbs->destroy_gl_context_surfaceless(vrend_state.sync_context);
+-         return;
++         goto no_thread;
+       }
+    }
+ 
+@@ -7471,14 +7478,19 @@ static void vrend_renderer_use_threaded_sync(void)
+ 
+    vrend_state.sync_thread = u_thread_create(thread_sync, NULL);
+    if (!vrend_state.sync_thread) {
+-      close(vrend_state.eventfd);
+-      vrend_state.eventfd = -1;
++      close_event_pair(vrend_state.event_fds);
+       vrend_clicbs->destroy_gl_context_surfaceless(vrend_state.sync_context);
+       cnd_destroy(&vrend_state.fence_cond);
+       mtx_destroy(&vrend_state.fence_mutex);
+       cnd_destroy(&vrend_state.poll_cond);
+       mtx_destroy(&vrend_state.poll_mutex);
++      goto no_thread;
+    }
++   return;
++
++no_thread:
++   /* Fences are retired by polling, or nobody would retire them. */
++   vrend_state.use_async_fence_cb = false;
+ }
+ 
+ static void vrend_debug_cb(UNUSED GLenum source, GLenum type, UNUSED GLuint id,
+@@ -7764,7 +7776,7 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+       goto fail;
+    }
+ 
+-   vrend_state.eventfd = -1;
++   vrend_state.event_fds[0] = vrend_state.event_fds[1] = -1;
+    if (flags & VREND_USE_THREAD_SYNC) {
+       if (flags & VREND_USE_ASYNC_FENCE_CB)
+          vrend_state.use_async_fence_cb = true;
+@@ -7820,10 +7832,7 @@ vrend_renderer_fini(void)
+ {
+    vrend_state.finishing = true;
+ 
+-   if (vrend_state.eventfd != -1) {
+-      close(vrend_state.eventfd);
+-      vrend_state.eventfd = -1;
+-   }
++   close_event_pair(vrend_state.event_fds);
+ 
+    vrend_deinit_venus_interop();
+ 
+@@ -11503,7 +11512,7 @@ void vrend_renderer_check_fences(void)
+    list_inithead(&retired_fences);
+ 
+    if (vrend_state.sync_thread) {
+-      flush_eventfd(vrend_state.eventfd);
++      flush_eventfd(vrend_state.event_fds[0]);
+       mtx_lock(&vrend_state.fence_mutex);
+       list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
+          /* vrend_free_fences_for_context might have marked the fence invalid
+@@ -13517,7 +13526,7 @@ void vrend_renderer_reset(void)
+ 
+ int vrend_renderer_get_poll_fd(void)
+ {
+-   int fd = vrend_state.eventfd;
++   int fd = vrend_state.event_fds[0];
+    if (vrend_state.use_async_fence_cb && fd < 0)
+       virgl_error("Failed to duplicate eventfd: error=%d\n", errno);
+    return fd;

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.6.11"]
 created: 2026-10-29
-updated: 2026-11-09
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -270,7 +270,7 @@ Audit round 4's regressions and votes 38 and 39, each red at its own leg:
 - G60, a grown env table keeps no name; G61, the cap back at 64: `env.table_grows`. G62, an
   install leaves the entries it takes over their old ids: `env.install_any_size`.
 - G63, a take names no client: `dev9p.lock_wire_and_status`.
-- G64, an endowment counts no descriptor: `filelock.endowment_is_a_descriptor`.
+- G64, a spawn's file counts no descriptor: `filelock.endowment_is_a_descriptor`.
 - G65, a job releases nothing after its flush; G66, a job past the last close keeps pages:
   `p9_closer.dying_last_close_with_holder`. G67, a job drops nothing a staged run replaced;
   G70, it spins instead of waiting: `p9_closer.job_waits_out_a_peer_flush`. G68, its loss is
@@ -308,8 +308,9 @@ Audit round 6's regressions, each red at its own leg:
 - G97, a live close no program hears says nothing: `p9_closer.unheard_close_reports_its_loss`.
 - G98, a job with no run behind it drops pages: `p9_closer.job_keeps_what_landed_inside_the_open`.
 - G99, G101, G103, a teardown, `handle_close` and a replace claim a program reads the answer,
-  G102, close(2) claims none does: `filelock.last_descriptor_closes`. G100, an endowment's
-  unwind claims one does: `filelock.endowment_is_a_descriptor`.
+  G102, close(2) claims none does: `filelock.last_descriptor_closes`. G100, about the unwind of an
+  endowment, is retired: a spawn installs its files in the unpublished child's table (B-4), and
+  one that fails closes them as a teardown, which G99 covers.
 - G104, a refused take renames the fid, G105, a take of unknown outcome keeps the old name:
   `dev9p.lock_one_name_on_a_fid`.
 
@@ -357,8 +358,8 @@ the close sees the grant or the taker sees the close; the taker's arm runs
 `Dev.fd_close` again, which is idempotent, and answers EBADF. It runs on any answer,
 keeping a failure as it is: a take that failed with its outcome unknown recorded a
 grant too (self-audit SA4-1). A wait does not look at the close: it runs until a grant, a
-note or a death, and this check answers then. A spawn's endowment counts as a descriptor from the call on,
-so the parent's close cannot drop a lock its child is about to hold (audit round 4, leg
+note or a death, and this check answers then. A spawn gives a file to its child in one hold of both
+tables, so the parent's close cannot drop a lock its child is about to hold (audit round 4, leg
 `filelock.endowment_is_a_descriptor`, prover leg `spawned`). A latch on the priv would
 answer a later take through a re-published Spoor with a false success, so there is none.
 

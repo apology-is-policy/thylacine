@@ -1,0 +1,271 @@
+pouch boundary-line patch 0076 - posix_spawn serves the CHDIR action.
+
+posix_spawn_file_actions_addchdir_np was ENOSYS at the spawn. The kernel's
+SYS_SPAWN_FULL_ARGV takes the child's directory in a SPAWN_EXT_CWD tail
+(dec-2026-10-06-spawn-cwd), so the action needs no hook in the child. Rust's
+Command::current_dir is this call.
+
+  src/internal/_pouch_process.h  POUCH_SPAWN_EXT_CWD, struct pouch_spawn_ext_cwd
+      (the kernel's sys_spawn_ext_cwd, every field pinned;
+      tools/check-spawn-args-mirrors.py holds it to the kernel), the record with both
+      tails in bit order, and the two helpers posix_spawn and posix_spawnp share.
+  src/process/posix_spawn.c      follows the CHDIR actions in order, as text: a
+      relative one is joined to the one before it, and a relative OPEN to the directory
+      at that point. Each is asked for when its turn comes, so a bad one fails the spawn
+      although a later one leaves it, and before a later OPEN makes a file. The kernel
+      resolves the last one, and a relative program name in it.
+  src/process/posix_spawnp.c     an empty or relative PATH element is searched in the
+      child's directory.
+
+FCHDIR stays ENOSYS: the kernel takes a path, and an fd has none to give.
+
+Witnesses: pouch-hello-spawn's test 4; tools/test-pouch-spawn-order.py.
+
+--- a/src/internal/_pouch_process.h
++++ b/src/internal/_pouch_process.h
+@@ -25,6 +25,7 @@
+ #define POUCH_SPAWN_ARGV_MAX      512u
+ #define POUCH_SPAWN_ARGV_DATA_MAX 65536u
+ #define POUCH_SPAWN_ENV_DATA_MAX  32768u
++#define POUCH_SPAWN_CWD_MAX       1024u  /* SYS_OPEN_PATH_MAX */
+ 
+ /* Kernel WAIT_* flag values (proc.h). NOTE: WAIT_CONTINUED is 4, but Linux
+  * musl's WCONTINUED is 8 -- the wait shim translates, it does not pass raw.
+@@ -119,15 +120,50 @@ _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_env, env_va)    ==  0,
+ _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_env, env_len)   ==  8, "env_len@8");
+ _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_env, env_flags) == 12, "env_flags@12");
+ 
++/* The SPAWN_EXT_CWD tail (struct sys_spawn_ext_cwd): ext_flags bit 0 names the
++ * directory the child is born in. Bit 0 comes before bit 2, so with it the env
++ * tail is 16 bytes further on. */
++#define POUCH_SPAWN_EXT_CWD (1u << 0)
++struct pouch_spawn_ext_cwd {
++	unsigned long long cwd_va;         /* 0 */
++	unsigned int cwd_len;              /* 8 -- without a NUL, 1..POUCH_SPAWN_CWD_MAX */
++	unsigned int cwd_flags;            /* 12 -- must be 0 */
++};
++_Static_assert(sizeof(struct pouch_spawn_ext_cwd) == 16,
++	"struct pouch_spawn_ext_cwd must match the kernel sys_spawn_ext_cwd ABI");
++_Static_assert(__builtin_offsetof(struct pouch_spawn_ext_cwd, cwd_va)    ==  0, "cwd_va@0");
++_Static_assert(__builtin_offsetof(struct pouch_spawn_ext_cwd, cwd_len)   ==  8, "cwd_len@8");
++_Static_assert(__builtin_offsetof(struct pouch_spawn_ext_cwd, cwd_flags) == 12, "cwd_flags@12");
++
+ struct pouch_spawn_env_rec {
+ 	struct pouch_spawn_args args;
+ 	struct pouch_spawn_ext_env env;
+ };
+ _Static_assert(__builtin_offsetof(struct pouch_spawn_env_rec, env) == 104,
+ 	"the env tail must sit directly after the 104-byte record");
++struct pouch_spawn_cwd_env_rec {
++	struct pouch_spawn_args args;
++	struct pouch_spawn_ext_cwd cwd;
++	struct pouch_spawn_ext_env env;
++};
++_Static_assert(__builtin_offsetof(struct pouch_spawn_cwd_env_rec, cwd) == 104 &&
++	__builtin_offsetof(struct pouch_spawn_cwd_env_rec, env) == 120,
++	"the tails must follow the 104-byte record in bit order");
+ 
+ /* Shared helpers (_pouch_process.c). */
+ hidden int __pouch_pipe(int fd[2]);
+ hidden int __pouch_wait(int pid, int *status, int options);
+ 
++/* The child's directory while posix_spawn's file actions are read in the
++ * parent: absolute, or relative to the parent's own; empty before the first
++ * CHDIR. Kept as text and walked whole, so "a" then ".." climbs out of where
++ * `a` leads, as two chdirs do. */
++struct pouch_spawn_dir {
++	char path[POUCH_SPAWN_CWD_MAX + 1];
++};
++/* `path` as the child would open it, into out[POUCH_SPAWN_CWD_MAX + 1]: 0 or an errno. */
++hidden int __pouch_spawn_at(const struct pouch_spawn_dir *dir, const char *path, char *out);
++/* One CHDIR action: 0 or the errno chdir would answer there. */
++hidden int __pouch_spawn_chdir(struct pouch_spawn_dir *dir, const char *path);
++
+ #endif /* POUCH_PROCESS_H */
+--- a/src/process/posix_spawn.c
++++ b/src/process/posix_spawn.c
+@@ -5,6 +5,11 @@
+  * actions in the parent into an explicit contiguous list, not a general
+  * inherited descriptor table. Its close-on-exec model is child-local.
+  *
++ * A CHDIR action becomes the SPAWN_EXT_CWD tail: the kernel resolves the
++ * directory, and a relative program name in it, before any child exists. A
++ * relative OPEN is joined to it here. FCHDIR answers ENOSYS: the kernel takes
++ * a path, and no call gives an fd's.
++ *
+  * envp is the child's whole environment, sent as the SYS_SPAWN_FULL_ARGV
+  * SPAWN_EXT_ENV tail: the child's /env holds exactly its NAME=VALUE strings.
+  * attr (SETSID/SETPGROUP/RESETIDS/SETSIG*) has no post-spawn child
+@@ -20,6 +25,7 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdint.h>
++#include <sys/stat.h>
+ #include "syscall.h"
+ #include "fdop.h"
+ /* fdop.h remaps malloc/free/calloc/realloc to the internal allocators (for
+@@ -101,6 +107,36 @@ static int pspawn_uses_parent_source(const posix_spawn_file_actions_t *fa, int f
+ 	return 0;
+ }
+ 
++hidden int __pouch_spawn_at(const struct pouch_spawn_dir *dir, const char *path, char *out)
++{
++	size_t dl = path[0] == '/' ? 0 : strlen(dir->path), pl = strlen(path);
++	size_t sep = dl && dir->path[dl - 1] != '/';
++	if (!pl) return ENOENT;
++	if (pl > POUCH_SPAWN_CWD_MAX || dl + sep + pl > POUCH_SPAWN_CWD_MAX) return ENAMETOOLONG;
++	memcpy(out, dir->path, dl);
++	if (sep) out[dl] = '/';
++	memcpy(out + dl + sep, path, pl + 1);
++	return 0;
++}
++
++/* The kernel judges only the directory the child is born in. The actions are
++ * done in order, so a bad one must fail the spawn although a later one leaves
++ * it, and before a later OPEN creates a file. The walk of "dir/." asks what
++ * chdir asks: that dir is a directory, and may be searched. */
++hidden int __pouch_spawn_chdir(struct pouch_spawn_dir *dir, const char *path)
++{
++	char to[POUCH_SPAWN_CWD_MAX + sizeof "/."];
++	struct stat st;
++	int ec = __pouch_spawn_at(dir, path, to);
++	if (ec) return ec;
++	size_t n = strlen(to);
++	memcpy(to + n, "/.", sizeof "/.");
++	if (stat(to, &st)) return errno;
++	memcpy(dir->path, to, n);
++	dir->path[n] = 0;
++	return 0;
++}
++
+ int posix_spawn(pid_t *restrict res, const char *restrict path,
+ 	const posix_spawn_file_actions_t *fa,
+ 	const posix_spawnattr_t *restrict attr,
+@@ -129,6 +165,8 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
+ 
+ 	int opened[PSPAWN_MAXSLOT];   /* parent fds WE opened (close after spawn) */
+ 	int nopened = 0;
++	struct pouch_spawn_dir dir;
++	dir.path[0] = 0;
+ 	char *argv_buf = 0;
+ 	char *env_buf = 0;
+ 	int ec = 0;
+@@ -162,7 +200,10 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
+ 				 * opens can target the same (bounded) slot, so nopened is
+ 				 * NOT bounded by the slot count -- guard the stack array. */
+ 				if (nopened >= PSPAWN_MAXSLOT) { ec = EMFILE; goto done; }
+-				int pf = open(op->path, op->oflag, op->mode);
++				char at[POUCH_SPAWN_CWD_MAX + 1];
++				ec = __pouch_spawn_at(&dir, op->path, at);
++				if (ec) goto done;
++				int pf = open(at, op->oflag, op->mode);
+ 				if (pf < 0) { ec = errno; goto done; }
+ 				opened[nopened++] = pf;
+ 				if (pspawn_uses_parent_source(fa, pf)) { ec = EBADF; goto done; }
+@@ -171,10 +212,10 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
+ 				break;
+ 			}
+ 			case FDOP_CHDIR:
++				ec = __pouch_spawn_chdir(&dir, op->path);
++				if (ec) goto done;
++				break;
+ 			case FDOP_FCHDIR:
+-				/* No post-spawn child hook: the child inherits the parent's
+-				 * cwd via the Territory clone. addchdir/addfchdir unsupported
+-				 * at v1.0 (fail loud, never silently spawn in the wrong dir). */
+ 				ec = ENOSYS; goto done;
+ 			default:
+ 				ec = EINVAL; goto done;
+@@ -262,11 +303,16 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
+ 
+ 	/* --- the spawn. cap_mask = ~0 -> inherit all caps (the kernel intersects
+ 	 * with the parent's, stripping elevation-only per I-2). All other fields
+-	 * zero: perm_flags 0, identity/allowance inherit. The env tail is the
+-	 * only one announced, so it directly follows the record. --- */
+-	struct pouch_spawn_env_rec rec;
++	 * zero: perm_flags 0, identity/allowance inherit. The env tail is always
++	 * announced, and follows the cwd tail when there is one. `path` goes as it
++	 * is: the kernel joins a relative one to the child's cwd itself. --- */
++	union {
++		struct pouch_spawn_env_rec e;
++		struct pouch_spawn_cwd_env_rec ce;
++	} rec;
+ 	memset(&rec, 0, sizeof rec);
+-	struct pouch_spawn_args *sa = &rec.args;
++	struct pouch_spawn_args *sa = &rec.e.args;
++	struct pouch_spawn_ext_env *env = &rec.e.env;
+ 	sa->name_va       = (unsigned long long)(uintptr_t)path;
+ 	sa->argv_data_va  = (unsigned long long)(uintptr_t)argv_buf;
+ 	sa->fd_list_va    = fd_count ? (unsigned long long)(uintptr_t)fd_list : 0;
+@@ -276,8 +322,14 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
+ 	sa->fd_count      = fd_count;
+ 	sa->cap_mask      = ~0ULL;
+ 	sa->ext_flags     = POUCH_SPAWN_EXT_ENV;
+-	rec.env.env_va    = env_len ? (unsigned long long)(uintptr_t)env_buf : 0;
+-	rec.env.env_len   = (unsigned int)env_len;
++	if (dir.path[0]) {
++		sa->ext_flags      |= POUCH_SPAWN_EXT_CWD;
++		rec.ce.cwd.cwd_va   = (unsigned long long)(uintptr_t)dir.path;
++		rec.ce.cwd.cwd_len  = (unsigned int)strlen(dir.path);
++		env = &rec.ce.env;
++	}
++	env->env_va       = env_len ? (unsigned long long)(uintptr_t)env_buf : 0;
++	env->env_len      = (unsigned int)env_len;
+ 
+ 	long r = __syscall1(SYS_thyla_spawn_full_argv, (long)(uintptr_t)&rec);
+ 	if (r < 0) {
+--- a/src/process/posix_spawnp.c
++++ b/src/process/posix_spawnp.c
+@@ -3,12 +3,22 @@
+  * the CL-1b posix_spawn has no child hook (it resolves file_actions
+  * statically), so the search is done here in the parent: a name with '/' is
+  * used verbatim; a bare name is looked up in $PATH (now populated from /env
+- * by the pouch-env crt) via access(X_OK), and the first hit is spawned. */
++ * by the pouch-env crt) via access(X_OK), and the first hit is spawned. An
++ * element that is empty or relative means the CHILD's directory, so the CHDIR
++ * actions are followed first; posix_spawn is handed the name as found, which
++ * the kernel joins to that directory again. */
+ #include <spawn.h>
+ #include <unistd.h>
+ #include <string.h>
+ #include <errno.h>
+ #include <stdlib.h>
++#include "syscall.h"
++#include "fdop.h"
++#undef malloc
++#undef free
++#undef calloc
++#undef realloc
++#include "_pouch_process.h"
+ 
+ /* Local path bound (avoids a limits.h dependency; the kernel SYS_OPEN_PATH_MAX is 1024). */
+ #define PSPAWNP_PATH_MAX 4096
+@@ -28,6 +38,17 @@ int posix_spawnp(pid_t *restrict res, const char *restrict file,
+ 	char buf[PSPAWNP_PATH_MAX];
+ 	int seen_eacces = 0;
+ 
++	struct pouch_spawn_dir dir;
++	char at[POUCH_SPAWN_CWD_MAX + 1];
++	dir.path[0] = 0;
++	struct fdop *op = fa ? fa->__actions : 0;
++	while (op && op->next) op = op->next;
++	for (; op; op = op->prev) {                  /* oldest first */
++		int ec = op->cmd == FDOP_CHDIR ? __pouch_spawn_chdir(&dir, op->path) :
++			op->cmd == FDOP_FCHDIR ? ENOSYS : 0;
++		if (ec) return ec;
++	}
++
+ 	for (const char *p = path; ; ) {
+ 		const char *colon = strchr(p, ':');
+ 		size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+@@ -40,7 +61,9 @@ int posix_spawnp(pid_t *restrict res, const char *restrict file,
+ 			buf[dlen] = '/';
+ 			memcpy(buf + dlen + 1, file, flen + 1);
+ 		}
+-		if (access(buf, X_OK) == 0)
++		int ec = __pouch_spawn_at(&dir, buf, at);
++		if (ec) return ec;
++		if (access(at, X_OK) == 0)
+ 			return posix_spawn(res, buf, fa, attr, argv, envp);
+ 		/* The search goes on past a miss, as upstream's __execvpe does. Any
+ 		 * other failure is an answer, and reading it as a miss would hide it. */

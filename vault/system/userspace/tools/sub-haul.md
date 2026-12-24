@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: [docs/HAUL-DESIGN.md]
 created: 2026-09-17
-updated: 2026-10-19
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -190,8 +190,9 @@ One thread per direction; the main thread owns admission and process lifetime.
 Posted pumps share their accepted fd, so neither closes it while its peer
 could use it; process exit performs teardown. On the private path the down
 pump alone owns its reply writer and closes it on failure, waking synchronous
-attach/read waiters. TCP zero writes are retried through POLLOUT readiness
-within WRITE_STALL_MS. Handshake reads have a total deadline. The up pump
+attach/read waiters. A TCP write of 0 is a full window, retried through
+POLLOUT readiness within WRITE_STALL_MS; one to a connection that sends no more is an error,
+and the channel ends at once ([[sub-netd-server]]). Handshake reads have a total deadline. The up pump
 publishes the reply bound before it forwards a Tversion, and the down pump
 reads it only once a reply has arrived. The server cannot answer a frame it has
 not received, so that read sees the store; a pump that read the bound and then

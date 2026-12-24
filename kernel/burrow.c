@@ -53,8 +53,11 @@
 #include <thylacine/mmio_handle.h>   // P4-Ic1: kobj_mmio_ref/unref for MMIO Burrows
 #include <thylacine/dma_handle.h>    // P4-Ic5b1b: kobj_dma_ref/unref for DMA Burrows
 #include <thylacine/pci_handle.h>    // V-2: kobj_pci_ref/unref for HOSTMEM Burrows
+#include <thylacine/notes.h>         // thread_die_pending
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>         // sched_yield_hint
+#include <thylacine/thread.h>        // current_thread
 #include <thylacine/spoor.h>        // REVENANT: spoor_ref/clunk + SPOOR_MAGIC + qid for BURROW_TYPE_FILE
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
@@ -455,6 +458,12 @@ struct Burrow *burrow_create_anon_lazy(size_t size) {
     return v;
 }
 
+// While the caller's reference is the only one, so no futex can have asked.
+static void burrow_futex_id_set(struct Burrow *v) {
+    static u64 last;
+    v->futex_id = __atomic_add_fetch(&last, 1u, __ATOMIC_RELAXED);
+}
+
 // Votes 117 + 119: the anonymous Burrow a fork shares. Its backing is the lazy
 // one above; the type and the record are set while this is the only reference,
 // so no mapping, fault or free can see the Burrow without both.
@@ -463,7 +472,36 @@ struct Burrow *burrow_create_anon_shared(size_t size, struct AddrSpace *payer,
     struct Burrow *v = burrow_create_anon_lazy(size);
     if (!v) return NULL;
     v->type = BURROW_TYPE_ANON_SHARED;
+    burrow_futex_id_set(v);
     burrow_payer_set(v, payer, exempt);
+    return v;
+}
+
+#define WATERHOLE_STRIDE 256u       // pages between two yields
+
+struct Burrow *burrow_create_waterhole(size_t size, bool exempt) {
+    if (size == 0 || size > (size_t)WATERHOLE_PAGES_MAX * PAGE_SIZE) return NULL;
+    struct Burrow *v = burrow_create_anon_lazy(size);
+    if (!v) return NULL;
+    v->type = BURROW_TYPE_WATERHOLE;
+    burrow_futex_id_set(v);
+    for (size_t slot = 0; slot < v->page_count; slot++) {
+        // The caller holds no lock, and chooses how long this takes.
+        if (slot % WATERHOLE_STRIDE == WATERHOLE_STRIDE - 1) {
+            (void)sched_yield_hint();
+            if (thread_die_pending(current_thread())) {
+                burrow_unref(v);
+                return NULL;
+            }
+        }
+        struct page *pg = alloc_user_pages(0, KP_ZERO, exempt);
+        // No payer for the nodes: the pool alone counts them.
+        if (!pg || pagemap_install_paid(&v->pm, &v->lock, slot, pg, NULL, exempt, NULL) != 0) {
+            if (pg) free_pages(pg, 0);
+            burrow_unref(v);
+            return NULL;
+        }
+    }
     return v;
 }
 
@@ -1104,6 +1142,13 @@ static void burrow_free_internal(struct Burrow *v) {
             burrow_payer_release(v);
         pagemap_destroy(&v->pm, file_put_page, NULL);
         break;
+    case BURROW_TYPE_WATERHOLE:
+        // The last handle and the last mapping are gone, in every process (I-7).
+        // Whoever was counted for it was counted by its handles and its mappings.
+        if (!pagemap_live(&v->pm))
+            extinction("burrow_free_internal(WATERHOLE) with the pagemap already destroyed (double-free)");
+        pagemap_destroy(&v->pm, file_put_page, NULL);
+        break;
     case BURROW_TYPE_INVALID:
     default:
         extinction("burrow_free_internal: invalid burrow type");
@@ -1219,6 +1264,7 @@ void burrow_acquire_mapping(struct Burrow *v) {
     case BURROW_TYPE_ANON_LAZY:
     case BURROW_TYPE_CODE:
     case BURROW_TYPE_ANON_SHARED:
+    case BURROW_TYPE_WATERHOLE:
         // Overcommit: liveness is the pagemap. It MAY be empty (no page faulted
         // in yet, or fully decommitted) -- the normal state, not a UAF (mirror
         // FILE). Not live only post-free (the {0,0} resurrection guard above
@@ -1226,7 +1272,7 @@ void burrow_acquire_mapping(struct Burrow *v) {
         // so does ANON_SHARED (votes 117 + 119), whose second mapping is a fork's.
         if (!pagemap_live(&v->pm)) {
             spin_unlock(&v->lock);
-            extinction("burrow_acquire_mapping of ANON_LAZY/CODE/ANON_SHARED BURROW with a dead pagemap (UAF)");
+            extinction("burrow_acquire_mapping of ANON_LAZY/CODE/ANON_SHARED/WATERHOLE BURROW with a dead pagemap (UAF)");
         }
         break;
     case BURROW_TYPE_INVALID:
@@ -1318,9 +1364,8 @@ static u32 burrow_charge_claim_locked(struct Burrow *v, const struct AddrSpace *
 // record -- the window that made the old claim-drop-restore sequence a
 // use-after-free write (see the contract in burrow.h). The free runs outside
 // the lock, leaf discipline as everywhere else, and `v` is not touched after it.
-bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
-                             u32 *out_refund) {
-    if (out_refund) *out_refund = 0;
+bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out) {
+    *out = (struct burrow_charge){ 0, 0 };
     if (!v) return false;                      // NULL-safe, mirroring burrow_unref_freed
     if (v->magic != VMO_MAGIC)
         extinction("burrow_unref of corrupted BURROW (use-after-free?)");
@@ -1331,17 +1376,28 @@ bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
     }
     v->handle_count--;
     bool should_free = (v->handle_count == 0 && v->mapping_count == 0);
-    // Claim ONLY on the drop that ends the occupancy. A nonfinal drop leaves the
-    // record in place for whoever does end it -- the old code cleared it here
+    // Take the record ONLY on the drop that ends the occupancy. A nonfinal drop
+    // leaves it in place for whoever does end it -- the old code cleared it here
     // and put it back afterwards, which is exactly how a racing final holder
     // came to read an empty record and refund nothing.
-    u32 refund = should_free ? burrow_charge_claim_locked(v, payer) : 0;
+    if (should_free) {
+        *out = (struct burrow_charge){ v->charge_as_id, v->charge_pages };
+        v->charge_as_id = 0;
+        v->charge_pages = 0;
+    }
     spin_unlock(&v->lock);
 
     if (should_free)
         burrow_free_internal(v);
-    if (out_refund) *out_refund = refund;
     return should_free;
+}
+
+bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
+                             u32 *out_refund) {
+    struct burrow_charge paid;
+    bool freed = burrow_unref_charged(v, &paid);
+    if (out_refund) *out_refund = payer && paid.as_id == payer->id ? paid.pages : 0;
+    return freed;
 }
 
 bool burrow_unref_settled(struct Burrow *v, const struct Proc *payer, u32 *out_refund) {
@@ -1575,9 +1631,9 @@ static int burrow_unmap_reporting_in(struct AddrSpace *as, u64 vaddr, size_t len
     // of the 16b-gamma-mount-bind AEGIS-256 / mallocng heap
     // corruption.
     //
-    // mmu_uninstall_user_range walks per-page; for each, it walks
-    // L0..L3, clears the leaf PTE, and issues tlbi vaae1is + dsb
-    // ish + isb. Returns 0 even if some pages were never faulted
+    // mmu_uninstall_user_range clears the leaf PTEs table by table, and
+    // for each table issues a tlbi vaae1is per leaf and one dsb ish +
+    // isb. Returns 0 even if some pages were never faulted
     // in (PTE absent at L3, or any of L1/L2/L3 sub-tables absent
     // -- the dual-refcount lifecycle is still safe because
     // burrow_release_mapping in vma_free runs regardless of how
@@ -1605,8 +1661,7 @@ static int burrow_unmap_reporting_in(struct AddrSpace *as, u64 vaddr, size_t len
     // (paired with burrow_share_into's charge; same p->as->lock hold, so the
     // pairing is exact). Covers both the explicit SYS_BURROW_DETACH of a
     // shared VA and the weave-fid clunk unmap.
-    if (vma->flags & VMA_FLAG_SHARED_IN)
-        addrspace_uncharge_shared_map(as, (u32)(length / PAGE_SIZE));
+    addrspace_uncharge_shared_map(as, vma_shared_in_pages(vma));
 
     vma_remove_in(as, vma);
     // D-3c F1: DEFER the Burrow free when the caller asked for it (out_free
@@ -1983,6 +2038,83 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot) {
     v->shared_out = true;
     spin_unlock(&v->lock);
     return 0;
+}
+
+// =============================================================================
+// The waterhole's mapping (docs/BROWSER-IPC-DESIGN.md section 5).
+// =============================================================================
+
+void *burrow_waterhole_kva(struct Burrow *v, size_t slot) {
+    if (!v || v->magic != VMO_MAGIC || v->type != BURROW_TYPE_WATERHOLE) return NULL;
+    spin_lock(&v->lock);
+    struct page *pg = pagemap_get(&v->pm, slot);
+    spin_unlock(&v->lock);
+    return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
+}
+
+// Leaves installed between two waits for the other CPUs (mmu_install_user_run).
+#define WATERHOLE_RUN 128u
+
+// All of it under one hold of as->lock. The hold is as long as the mapping is, but so
+// is the one that unmaps it; dropping the lock between pieces would shorten only this
+// half, and let a peer thread unmap a range still being built.
+int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
+                         size_t length, u32 prot, u64 offset) {
+    if (!p || !p->as || !v || v->magic != VMO_MAGIC || v->type != BURROW_TYPE_WATERHOLE)
+        return -(int)T_E_INVAL;
+    if (prot & VMA_PROT_EXEC)                               return -(int)T_E_ACCES;
+    if (length == 0 || ((vaddr | length | offset) & (PAGE_SIZE - 1)))
+        return -(int)T_E_INVAL;
+    if (offset > v->size || length > v->size - offset)      return -(int)T_E_INVAL;
+    if (length > USER_VA_TOP || vaddr > USER_VA_TOP - length) return -(int)T_E_INVAL;
+    if (!vma_args_ok(vaddr, vaddr + length, prot, v, offset)) return -(int)T_E_INVAL;
+
+    struct AddrSpace *as = p->as;
+    bool exempt = proc_resource_exempt(p);
+    struct Vma *vma = vma_alloc(vaddr, vaddr + length, prot, v, offset);
+    if (!vma)                                               return -(int)T_E_NOMEM;
+    if (vma_insert_in(as, exempt, vma) != 0) {
+        vma_free(vma);
+        return -(int)T_E_NOMEM;
+    }
+    if (!addrspace_charge_waterhole_map(as, (u32)v->page_count, exempt)) {
+        vma_remove_in(as, vma);
+        vma_free(vma);
+        return -(int)T_E_NOMEM;
+    }
+    vma->flags |= VMA_FLAG_SHARED_IN;
+
+    paddr_t pa[WATERHOLE_RUN];
+    for (u64 done = 0, step = 0; done < length; done += step) {
+        u32 n = 0;
+        spin_lock(&v->lock);
+        for (; n < WATERHOLE_RUN && done + (u64)n * PAGE_SIZE < length; n++) {
+            struct page *pg = pagemap_get(&v->pm, (size_t)((offset + done) / PAGE_SIZE) + n);
+            if (!pg) extinction("burrow_map_waterhole: a waterhole with a page missing");
+            pa[n] = page_to_pa(pg);
+        }
+        spin_unlock(&v->lock);
+        step = (u64)n * PAGE_SIZE;
+        if (mmu_install_user_run(as, exempt, vaddr + done, pa, n, prot,
+                                 MAIR_IDX_NORMAL_WB) != 0) {
+            // The leaves so far, their tables, the count and the VMA go together.
+            if (burrow_unmap_in(as, vaddr, length) != 0)
+                extinction("burrow_map_waterhole: a half-built mapping would not go");
+            return -(int)T_E_NOMEM;
+        }
+    }
+    return 0;
+}
+
+// The key of the futex word at `va`: the memory and the offset in it when spaces
+// share that memory for good, else false, and the space and the address are the key.
+// Only a type fixed at birth decides: a mark set later, as shared_out is, would
+// change the key of a word somebody already sleeps on. Caller holds as->lock.
+bool burrow_futex_key(const struct Vma *vma, u64 va, u64 *id, u64 *offset) {
+    if (!vma || !vma->burrow || vma->burrow->futex_id == 0) return false;
+    *id     = vma->burrow->futex_id;
+    *offset = vma->burrow_offset + (va - vma->vaddr_start);
+    return true;
 }
 
 // =============================================================================

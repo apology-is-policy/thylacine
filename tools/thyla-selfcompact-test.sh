@@ -72,6 +72,21 @@ printf '%s\n' "$(cd repo-task && pwd -P)" > "$TR"; echo dirt >> repo-task/README
 run "dirty declared tree refused" check 1 "uncommitted tracked change\(s\) in the declared tree"
 (cd repo-task && git checkout -q README)
 [ "$(cat "$ST")" = "$before" ] && { pass=$((pass+1)); echo "ok   refusals wrote no state"; } || { fail=$((fail+1)); echo "FAIL refusals wrote state"; }
+# A scratch repository counts only by the word, and only one that is not this one.
+O=$(cd other && pwd -P)
+printf 'scratch %s\n' "$O" > "$TR"
+run "scratch: the set moves"  write 0 "allow -- moved: .* -> repo@[0-9a-f]{12} other@"
+run "scratch static 1/2"      write 0 "static at repo@[0-9a-f]{12} other@[0-9a-f]{12} \(1/2"
+run "scratch static belays"   write 3 "no HEAD has moved"
+(cd other && echo p >> f && g commit -qam p)
+run "scratch commit counts"   write 0 "allow -- moved: .*other@"
+printf 'scratch %s\n' "$(cd repo-task && pwd -P)" > "$TR"
+run "scratch: this repository refused" check 1 "declare it without 'scratch'"
+printf 'scratch other\n' > "$TR";                       run "scratch: relative path refused" check 1 "not an absolute path"
+printf 'scratch %s\n' "$O" > "$TR"; echo dirt >> other/f
+run "scratch: dirty tree refused" check 1 "uncommitted tracked change\(s\) in the declared tree"
+(cd other && git checkout -q f)
+printf '%s\n' "$before" > "$ST"
 # Comments and blank lines are skipped.
 printf '# task tree\n\n%s\n' "$(cd repo-task && pwd -P)" > "$TR"
 run "comments skipped"        check 3 "BELAYED"

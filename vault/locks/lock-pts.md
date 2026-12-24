@@ -6,7 +6,7 @@ kind: spin
 guards: "the whole 64-entry pts registry: liveness, generation, minting server, the connection/qid bindings, and the controlling-terminal pair (session, foreground group)"
 orders-before: [lock-poll-list]
 created: 2026-08-03
-updated: 2026-09-25
+updated: 2026-12-22
 ---
 ## Discipline
 
@@ -72,7 +72,8 @@ gate is available here too; it simply was never applied.
 
 ## Interaction ordering and retirement
 
-`proc_pts_interaction` and process lifecycle invalidation enter with
+`proc_pts_interaction`, process lifecycle invalidation and the seat of a child
+born with the terminal (`pts_tty_seat_fg_locked`) enter with
 [[lock-proc-table]] already held, then acquire pts. Their borrowed live-process
 walk does not acquire another lock. Poll registration is `proc -> pts -> poll
 list`; post-change wake is `proc (when held) -> poll list -> rendez`, with pts

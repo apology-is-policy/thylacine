@@ -2,7 +2,7 @@
 id: spec-mycelium
 type: spec
 title: "mycelium.tla"
-models: [sub-kernel-handle]
+models: [sub-kernel-mycelium, sub-kernel-handle]
 pins: [inv-i32]
 cfgs:
   - "mycelium.cfg -- clean, 406,955 distinct states and 11,749,551 generated, both pinned (2026-12-22). The design: an offer ends when its maker closes its end or exits (votes 9 and 11), and nothing refuses a loop (vote 13). Two processes, two hyphae, one waterhole, three offers of one file each. The limit never binds here (mycelium_limit is where it does). mycelium_loops_form is the control: loops do form here."
@@ -65,5 +65,5 @@ devices opt in ([[spec-handles]]).
 
 ## Action-site map
 
-Owed by the implementation. `specs/SPEC-TO-CODE.md`, section "mycelium.tla",
-names what each action will bind to.
+`specs/SPEC-TO-CODE.md`, section "mycelium.tla", names what each action binds to in
+[[sub-kernel-mycelium]] and [[sub-kernel-handle]].

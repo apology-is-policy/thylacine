@@ -2,31 +2,23 @@
 //
 // Per ARCHITECTURE.md §18 + specs/handles.tla. A Handle is a per-Proc
 // integer index naming a kernel object the process is allowed to access.
-// Handles cannot be forged; they can only be received from the kernel
-// (e.g., as the return of `burrow_create`) or transferred via 9P (Phase 4).
+// Handles cannot be forged. A process has the ones the kernel made for it, the
+// ones it was given at birth, and the ones it claimed from an offer that another
+// process made to it (<thylacine/mycelium.h>; I-4).
 //
-// At v1.0 P2-Fc:
-//   - Nine kobj kinds (per §18.2): Process / Thread / BURROW / Spoor
-//     (transferable) + MMIO / IRQ / DMA / Interrupt (hardware, non-
-//     transferable) + Srv (a /srv service or connection object, non-
-//     transferable; P5-corvus-srv).
 //   - Six rights (per §18.2): READ / WRITE / MAP / TRANSFER / DMA / SIGNAL.
-//   - Per-Proc HandleTable is a fixed-size array (PROC_HANDLE_MAX below).
-//     Phase 5+ refactors to growable RB-tree when the syscall surface
-//     lands.
-//   - Underlying-kobj refcount integration: not yet. handle_close just
-//     zeros the slot. P2-Fd integrates `burrow_unref` for KOBJ_BURROW; future
-//     phases add refs for other kinds (struct Proc / Spoor / etc.).
-//   - Cross-Proc transfer (handle_transfer_via_9p): not yet. Phase 4
-//     wires the 9P out-of-band metadata path per §18.6.
+//   - Per-Proc HandleTable grows on demand (struct HandleBlock below).
+//   - Each slot holds a reference to its object; most kinds release it at close
+//     (handle_release_obj).
 //   - Type partitioning (transferable vs hw) is enforced at compile time
 //     via _Static_assert on KOBJ_KIND_COUNT — adding a new kind requires
 //     bumping the count + extending the masks + reviewing every switch
 //     over kobj_kind in the kernel.
 //
-// State invariants pinned by specs/handles.tla (TLC-checked at P2-Fa):
+// State invariants pinned by specs/handles.tla:
 //   I-2 (CapsCeiling)        — proc capabilities only reduce.
-//   I-4 (OnlyTransferVia9P)  — no direct cross-Proc transfer syscall.
+//   I-4 (CrossesOnlyByRule, OffersOptIn) — a handle crosses only at birth, or by
+//                              offer and claim, and a Dev opts in to the latter.
 //   I-5 (HwHandlesAtOrigin)  — hw handles never transfer.
 //   I-6 (RightsCeiling)      — handle rights only reduce on dup/transfer.
 //   SrvHandlesAtOrigin       — KObj_Srv handles never transfer — the
@@ -44,7 +36,7 @@ struct Proc;
 // HANDLE_MAGIC — sentinel set at handle_alloc; checked at handle_get /
 // handle_close. Slot is FREE iff magic == 0 (KP_ZERO clears table to
 // all-free at alloc; handle_close zeros the slot on release).
-#define HANDLE_MAGIC 0x48414e444c45BAD2ULL    // 'HANDLE' | 0xBAD2
+#define HANDLE_MAGIC 0x4844BAD2u    // 'HD' | 0xBAD2
 
 // HANDLE_RESERVED -- a number a call holds and has not filled yet (Linux's
 // get_unused_fd_flags). Not free: no scan and no dup3 takes it. Not live: get,
@@ -52,7 +44,7 @@ struct Proc;
 // pass it by. Only the reserving call fills it or returns it, so a failed call
 // never publishes a descriptor and never unwinds another thread's
 // (vault dec-2026-10-14-descriptor-slot-reservation).
-#define HANDLE_RESERVED 0x5245534552564544ULL // 'RESERVED'
+#define HANDLE_RESERVED 0x52535644u // 'RSVD'
 
 // Per ARCH §18.2. Eight kinds. Order matters — _Static_asserts pin the
 // enum values to specific bits in the transferable + hw masks below.
@@ -84,9 +76,10 @@ _Static_assert(KOBJ_KIND_COUNT == 13,
                "KOBJ_KIND_ACCOUNT_MASK + every switch over "
                "kobj_kind (handle_release_obj, handle_acquire_obj).");
 
-// Per ARCH §28 I-4 + I-5 + §18.2: handles are partitioned into three
+// Per ARCH §28 I-4 + I-5 + §18.2: handles are partitioned into
 // disjoint sets — transferable (Process / Thread / BURROW / Spoor —
-// pass-able via 9P), hardware (MMIO / IRQ / DMA / Interrupt — pinned to
+// what a child may be given at its birth; of these only a Spoor is ever offered,
+// and only one whose Dev opts in), hardware (MMIO / IRQ / DMA / Interrupt — pinned to
 // the origin Proc), and srv (Srv — a /srv connection Spoor, likewise
 // pinned to its origin Proc). KOBJ_INVALID is in none.
 //
@@ -165,53 +158,75 @@ typedef u32 rights_t;
 #define RIGHT_ALL       0x3fu
 
 struct Handle {
-    u64               magic;       // HANDLE_MAGIC; 0 means free slot
+    u32               magic;       // HANDLE_MAGIC; 0 means free slot
+    // A live slot's ring: the slots of its table that name the same object. It
+    // holds every such slot when obj is a file with memory to count
+    // (Dev.held_pages), so one alone in its ring is the last that pays for it;
+    // for any other object, only the slots duplicated from each other. Means
+    // nothing in a snapshot.
+    u16               next;
+    u16               prev;
     enum kobj_kind    kind;
     rights_t          rights;
     void             *obj;         // pointer to underlying kernel object
 };
 
 _Static_assert(sizeof(struct Handle) == 24,
-               "struct Handle pinned at 24 bytes (8 magic + 4 kind + 4 "
-               "rights + 8 obj). Adding a field grows the per-Proc table "
-               "by PROC_HANDLE_MAX * delta bytes.");
+               "struct Handle pinned at 24 bytes (4 magic + 4 ring + 4 kind + 4 "
+               "rights + 8 obj). A larger slot must still fit "
+               "HANDLE_BLOCK_SLOTS of them in one page.");
 _Static_assert(__builtin_offsetof(struct Handle, magic) == 0,
-               "magic at offset 0 — KP_ZERO clearing the table at alloc "
+               "magic at offset 0 — KP_ZERO clearing a block at alloc "
                "makes every slot's magic == 0, naturally signaling free");
 
-// Per-Proc handle table size. 64 was a v1.0 toy limit the code always
-// anticipated growing; 256 (the Go-toolchain lift) fell next, to the #198
-// GL client: a warp GL program holds ONE handle per live BO mapping plus
-// its files, so a Quake-class texture set needs 300-500 live handles --
-// and tapestryd itself holds a dma_fd per BUILT BO on the same constant
-// (the #214 ~237 dma-create wall). 1024 covers both sides with the same
-// clean-refusal I-32 semantics; measured on thyla-pi KVM, the lift (with
-// the session-fid and tapestryd-fid lifts) took GLQuake from a 2323-OOM
-// dispatch-wedge storm at 0.6 fps to a zero-refusal 44.7 fps run. Table =
-// 8 + bitmap + lock owners + 24*1024 ~= 26.1 KiB, kmalloc-backed via alloc_pages
-// (handle.c) -- far past SLUB_MAX_OBJECT_SIZE either way. The growable
-// table (a two-level fdtable keyed by hidx_t, the Linux model) remains
-// the v1.x design once a Proc needs >> 1024; it touches the #844
-// shared-table lock discipline (peer threads snapshot slots by-value).
-// Tracked as #355.
-#define PROC_HANDLE_MAX 1024
+// A Proc's handle table grows on demand, a block of HANDLE_BLOCK_SLOTS numbers
+// at a time (operator vote M116). A block is one page. It never moves and goes
+// only with the table, so a slot's address is good for as long as the table
+// lock is held, and no reader ever meets a table being copied. A block that
+// does not exist reads as free numbers.
+//
+// HANDLE_NUMBER_MAX is above every number a table can issue: the directory
+// page's reach. A system call refuses a wider value before it narrows one to
+// hidx_t, and the table answers for everything below.
+#define HANDLE_BLOCK_SLOTS 128
+#define HANDLE_DIR_ENTRIES 512
+#define HANDLE_NUMBER_MAX  (HANDLE_BLOCK_SLOTS * HANDLE_DIR_ENTRIES)
 
-// #151: close-on-exec lives in a BITMAP PARALLEL TO THE SLOT ARRAY, not in
-// struct Handle. Both halves of that are deliberate.
-//
-// PARALLEL, because POSIX close-on-exec is a property of the DESCRIPTOR, not of
-// the open file description behind it. `dup(fd)` yields a second descriptor onto
-// the same description with the flag CLEAR, and F_SETFD on either does not touch
-// the other. A bit stored in struct Handle would be shared by exactly the things
-// POSIX says must differ. Linux keeps `close_on_exec` as a bitmap beside `fd[]`
-// in struct fdtable for this reason, and the shape is not a coincidence.
-//
-// NOT IN struct Handle, also because that struct has no slack: 8 + 4 + 4 + 8 is
-// exactly the 24 its _Static_assert pins. A u32 there grows it to 32, taking the
-// table from 26760 to 34952 bytes -- across the order-3 alloc_pages boundary
-// into order-4, doubling the physical allocation to carry one bit per slot.
-// The bitmap costs 128 bytes total.
-#define HANDLE_CLOEXEC_WORDS ((PROC_HANDLE_MAX + 63) / 64)
+// How many numbers a Proc may take. Most objects behind a handle are charged to
+// nobody, so this is a bound on kernel memory (I-32) and not only on a number.
+// It refuses new numbers; one already held stays good. The system's own services
+// (proc_resource_exempt) have more: the compositor holds a handle for each
+// buffer of each GPU client. A Linux program has Linux's default, which its
+// select() needs: FD_SET of a number past 1023 writes past the set.
+#define PROC_HANDLE_LIMIT        4096
+#define PROC_HANDLE_LIMIT_EXEMPT 16384
+#define PROC_HANDLE_LIMIT_LINUX  1024
+
+// Close-on-exec is a bitmap beside the slots and not a field of struct Handle,
+// because it is a property of the descriptor and not of the object behind it:
+// dup() yields a second descriptor with the flag clear, and F_SETFD on one does
+// not touch the other. Linux keeps close_on_exec beside fd[] for this reason.
+struct HandleBlock {
+    struct Handle slots[HANDLE_BLOCK_SLOTS];
+    u64           cloexec[HANDLE_BLOCK_SLOTS / 64];
+    // The handles whose calls do not wait, of files whose Dev keeps that for each
+    // handle (Dev.read_now); every other file's is its Spoor's CNONBLOCK, and the bit
+    // is clear here.
+    u64           nowait[HANDLE_BLOCK_SLOTS / 64];
+    // Live and reserved slots, so a search passes a full block and a walk an
+    // empty one without reading it.
+    u32           taken;
+};
+
+_Static_assert(sizeof(struct HandleBlock) <= 4096, "a handle block is one page");
+_Static_assert(HANDLE_BLOCK_SLOTS % 64 == 0,
+               "the close-on-exec bitmap covers every slot of its block");
+_Static_assert(HANDLE_DIR_ENTRIES * sizeof(struct HandleBlock *) <= 4096,
+               "the block directory is one page");
+_Static_assert(PROC_HANDLE_LIMIT <= HANDLE_NUMBER_MAX &&
+               PROC_HANDLE_LIMIT_EXEMPT <= HANDLE_NUMBER_MAX &&
+               PROC_HANDLE_LIMIT_LINUX <= HANDLE_NUMBER_MAX,
+               "a limit past the directory's reach could never be met");
 
 // B-3h (ARCH 9.6.11): the Proc owner of SYS_FILE_LOCK_PROC locks. Linux's POSIX
 // lock owner is the descriptor table, so the entries live with this table: one
@@ -235,6 +250,11 @@ _Static_assert(__builtin_offsetof(struct Handle, magic) == 0,
 #define PROC_LOCK_OWNER_MAX 128
 
 struct Spoor;
+struct offer;       // <thylacine/mycelium.h>
+struct offered;     // <thylacine/mycelium.h>
+
+// The files a table's own waiting offers name, by address (struct offered).
+#define HANDLE_OFFERED_BUCKETS 128u
 
 struct lock_owner_ent {
     struct Spoor *spoor;    // ref-held by the table; NULL = free
@@ -253,51 +273,68 @@ struct HandleTable {
     // this lock in handle_get/dup, dropped OUTSIDE it in handle_put/close)
     // carries the obj's lifetime past the lock release.
     //
-    // The lock covers `cloexec` too: the flag is read and written by the same
-    // peer threads that race over the slots, so it takes the same protection.
-    //
-    // It covers the lock-owner entries as well, for the same reason.
+    // It covers everything below and in the blocks: the slots, the close-on-exec
+    // and nowait bits, the counts, the directory and the lock-owner entries. No page
+    // is allocated under it: a call that needs a block drops the lock, allocates,
+    // and looks at the table again.
     spin_lock_t   lock;
     u32           nlockowners;   // live entries: lockowners[0, nlockowners)
     // Objects ever installed at a number of this table (under `lock`). A
     // reservation is not an install, so a call that fails after reserving
     // leaves it unchanged: the tests' witness that nothing was published.
     u64           installs;
-    u64           cloexec[HANDLE_CLOEXEC_WORDS];
+    // Pages the Proc pays for in the files that its slots or its own waiting offers
+    // name (Dev.held_pages), each file once however many do (I-32). It is here and
+    // not on the address space because exec replaces that and keeps the table. A
+    // file's pages stay in the count until the release that gives them back is over,
+    // and are in it before they are allocated (handle_held_reserve), so it can run
+    // high for a moment and never low. held_loose is the part that no slot names:
+    // these two, and a file that only an offer names. A fork's child does not get it.
+    u32           held_pages;
+    u32           held_loose;
+    // One reference for the Proc and one for each offer of its making, so that a
+    // process that claims or drops one can still settle the count after the maker
+    // has gone. Atomic; the rest of the table, its blocks included, ends with the
+    // Proc's.
+    int           ref;
+    u32           offering;      // files in its own offers that are not released yet
+    u32           nblocks;       // the highest block that exists, plus one
+#ifdef KERNEL_TESTS
+    u32           test_limit;    // non-zero: this table's limit in place of the Proc's
+#endif
+    struct HandleBlock  *first;  // numbers below HANDLE_BLOCK_SLOTS: there until the Proc is done
+    struct HandleBlock **dir;    // blocks 1 and up; NULL until there is one, then set for good
+    struct offered      *offered[HANDLE_OFFERED_BUCKETS];
     struct lock_owner_ent lockowners[PROC_LOCK_OWNER_MAX];
-    struct Handle slots[PROC_HANDLE_MAX];
 };
 
+_Static_assert(HANDLE_NUMBER_MAX <= 65536, "a slot's ring links are 16 bits");
 _Static_assert(sizeof(struct lock_owner_ent) == 16, "lock_owner_ent: 16 bytes");
-_Static_assert(sizeof(struct HandleTable) ==
-                   16 + 8 * HANDLE_CLOEXEC_WORDS + 16 * PROC_LOCK_OWNER_MAX +
-                   24 * PROC_HANDLE_MAX,
-               "HandleTable size pinned at 8 (lock + count) + the install count "
-               "+ the cloexec bitmap + the lock owners + PROC_HANDLE_MAX * "
-               "sizeof(Handle)");
-_Static_assert(sizeof(struct HandleTable) <= 32768,
-               "the table stays one order-3 allocation");
-_Static_assert(HANDLE_CLOEXEC_WORDS * 64 >= PROC_HANDLE_MAX,
-               "the cloexec bitmap must cover every slot -- a short bitmap "
-               "would silently drop the flag on the high slots");
+_Static_assert(sizeof(struct HandleTable) <= 4096,
+               "the table's header stays one page");
 
 // Handle index — signed; -1 indicates invalid / not-found / table-full.
 typedef int hidx_t;
 
-// Bring up the handle subsystem. Allocates the SLUB cache for
-// HandleTable. Must be called before proc_init (since proc_alloc
-// allocates a HandleTable for each new Proc).
-void handle_init(void);
-
-// SLUB-allocate a fresh HandleTable for a new Proc. All slots free
-// (magic == 0). Returns NULL on OOM.
+// A fresh table for a new Proc: the header and the first block, every number
+// free. NULL when no page is left.
 struct HandleTable *handle_table_alloc(void);
 
-// Release a HandleTable. Closes any open handles first (zeros their
-// slots; at v1.0 P2-Fc no underlying kobj refcount is decremented —
-// P2-Fd integrates burrow_unref for KOBJ_BURROW; future phases wire the
-// other kinds).
+// The Proc is done with its HandleTable: closes every open handle, which ends every
+// offer it made, then drops the Proc's reference.
 void handle_table_free(struct HandleTable *t);
+
+// An offer's reference on its maker's table (kernel/mycelium.c). The last put frees
+// the memory, here and nowhere else.
+void handle_table_get(struct HandleTable *t);
+void handle_table_put(struct HandleTable *t);
+// The table's lock, for an offer's and a claim's one hold, and a live slot under it:
+// NULL for a number that names nothing. A lock taken inside must be a leaf.
+void handle_table_lock(struct HandleTable *t);
+void handle_table_unlock(struct HandleTable *t);
+const struct Handle *handle_slot_locked(const struct HandleTable *t, hidx_t h);
+// `pages` that no slot and no offer of t names any more have been given back.
+void handle_held_gone(struct HandleTable *t, u32 pages);
 
 // Allocate a handle in p's table.
 //
@@ -309,9 +346,15 @@ void handle_table_free(struct HandleTable *t);
 //   for kinds whose underlying impl isn't yet integrated (test paths);
 //   production callers always pass a valid obj.
 //
-// Returns the slot index on success, -T_E_MFILE when the table has no free
-// slot (every caller passes it up: operator vote M75), and -1 on a
-// validation failure, which only a kernel caller's bug reaches.
+// Returns the slot index on success, -T_E_MFILE when the Proc is at its limit,
+// -T_E_NOMEM when the table must grow and no page is left or the Proc may not
+// hold the file's memory (Dev.held_pages, proc_held_limit) -- every caller passes
+// both up: operator vote M75 -- and -1 on a validation failure, which only a
+// kernel caller's bug reaches.
+//
+// May allocate, as every call that can take a new number may: call with no
+// spinlock held. A caller that must publish under a lock takes the number first
+// (handle_reserve) and fills it there (handle_install_reserved).
 //
 // Maps to specs/handles.tla::HandleAlloc(p, k, granted).
 hidx_t handle_alloc(struct Proc *p, enum kobj_kind kind,
@@ -323,10 +366,15 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
 
 // The three-step life of a descriptor whose call can still fail after it knows
 // its number (a copy-out, a row keyed on the number). handle_reserve takes the
-// lowest free index >= from (-T_E_MFILE when none is free, -1 for a `from`
-// outside the table). handle_install_reserved fills it and
-// cannot fail: its arguments obey handle_alloc's contract, and a bad one, or a
-// slot that is not this call's reservation, is a kernel bug and extincts.
+// lowest free index >= from (-T_E_INVAL for a `from` that is negative or at the
+// Proc's limit, else -T_E_MFILE, or -T_E_NOMEM when the table must grow and no
+// page is left). handle_install_reserved fills it and
+// cannot fail: its arguments obey handle_alloc's contract, and a bad one, a
+// slot that is not this call's reservation, or a file with memory to count, is a
+// kernel bug and extincts. handle_install_reserved_files takes such files, a
+// group at a time: all are installed in one hold, or -T_E_NOMEM, with every
+// reservation and every reference still the caller's. `paid` of their pages are in
+// the count already, by handle_held_reserve, and still are after a refusal.
 // handle_dup_into_reserved fills it with a dup of `src` under handle_dup_posix's
 // rules; handle_dup_posix_checked's negative errno, with the reservation kept,
 // when src is not live or may not be duplicated. handle_unreserve returns an
@@ -334,10 +382,51 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
 hidx_t handle_reserve(struct Proc *p, hidx_t from);
 void   handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
                                rights_t rights, void *obj, bool cloexec);
+struct handle_file {
+    hidx_t        h;
+    rights_t      rights;
+    struct Spoor *c;
+};
+int    handle_install_reserved_files(struct Proc *p, const struct handle_file *f,
+                                     u32 n, bool cloexec, u32 paid);
+// A claim's files: g->f[0, n) go to the n lowest free numbers of p's table, which the
+// caller has locked, each with a new reference. 0 with the numbers in f[].h, or
+// -T_E_MFILE / -T_E_NOMEM with nothing installed. A file may be listed twice. The
+// table is walked once, whatever n is; the rest of `g` is room for that.
+// -T_E_AGAIN when the table must grow first: the caller drops its locks, calls
+// handle_group_grow (0 or -T_E_NOMEM), and looks at everything again.
+#define HANDLE_GROUP_MAX 256
+struct handle_group {
+    struct handle_file f[HANDLE_GROUP_MAX];
+    hidx_t             peer[HANDLE_GROUP_MAX];      // a slot that names f[i].c already
+    u16                seat[2 * HANDLE_GROUP_MAX];  // files by address: the first that
+                                                    // is c, plus one
+    u32                need;                        // the block to make, after -T_E_AGAIN
+};
+int    handle_install_group_locked(struct Proc *p, struct handle_group *g, u32 n,
+                                   bool cloexec);
+int    handle_group_grow(struct Proc *p, const struct handle_group *g);
 int    handle_dup_into_reserved(struct Proc *p, hidx_t src, hidx_t h, bool cloexec);
 void   handle_unreserve(struct Proc *p, hidx_t h);
+// A file's memory is counted before it is allocated, or many calls at once could
+// each allocate the limit and only then be refused. handle_held_reserve takes the
+// room, or answers -T_E_NOMEM; handle_held_unreserve gives it back.
+int    handle_held_reserve(struct Proc *p, u32 pages);
+void   handle_held_unreserve(struct Proc *p, u32 pages);
+// Gives memory to a file that is open already and had none, `pages` of it reserved
+// as above. `give` does it, under the table lock, so that Dev.held_pages answers
+// `pages` from there on; its refusal is passed up. Only while every descriptor of c
+// is a slot of p's table: another process holding c would not have been counted.
+// 0, with the reservation now the file's; -T_E_BADF when no slot names c;
+// -T_E_BUSY when somebody else's descriptor does.
+int    handle_held_give(struct Proc *p, struct Spoor *c, u32 pages,
+                        int (*give)(struct Spoor *c, void *arg), void *arg);
 #ifdef KERNEL_TESTS
 bool   handle_is_reserved(struct Proc *p, hidx_t h);
+// The table's count, and the same sum taken afresh from its slots; UINT32_MAX
+// when a ring is not what struct Handle says.
+u32    handle_held_pages(struct Proc *p);
+u32    handle_held_recount(struct Proc *p);
 #endif // KERNEL_TESTS
 // Runs fn(arg) under the table lock unless `h` is a reservation, and says
 // whether it ran. A reservation cannot be taken while fn runs, so fn's answer
@@ -441,6 +530,12 @@ int handle_replace_hooked(struct Proc *p, hidx_t h, const void *expect,
 // MUST handle_put(out) on EVERY exit path once a get succeeds.
 int handle_get(struct Proc *p, hidx_t h, struct Handle *out);
 
+// handle_get for a call that may wait. *nowait: this handle's calls do not, on a file
+// whose Dev keeps that for each handle (Dev.read_now). Read in the same lock hold, so
+// it is the flag of the handle the snapshot is of. False for every other file, whose
+// Dev reads its Spoor's CNONBLOCK.
+int handle_get_nowait(struct Proc *p, hidx_t h, struct Handle *out, bool *nowait);
+
 // Release the reference a successful handle_get acquired on h->obj. Runs the
 // per-kind release OUTSIDE any handle-table lock (it may sleep -- spoor_clunk's
 // Dev close hook, SrvConn teardown). NULL-safe + idempotent: a no-op on a
@@ -454,9 +549,6 @@ void handle_put(struct Handle *h);
 // consumer of snapshots takes it unchanged and handle_put releases it.
 struct Spoor;
 void handle_snapshot_spoor(struct Handle *out, struct Spoor *sp);
-int  handle_endow_spoor(struct Proc *p, hidx_t h, struct Spoor **out,
-                        rights_t *rights_out);
-void handle_endow_drop(struct Proc *p, struct Spoor *c);
 
 // Duplicate a handle within p's table with possibly reduced rights.
 //
@@ -466,8 +558,8 @@ void handle_endow_drop(struct Proc *p, struct Spoor *c);
 // example by adding bits not in parent's rights, which this check
 // rejects at runtime.
 //
-// Returns the new slot index on success, -T_E_MFILE when the table is full,
-// and -1 on:
+// Returns the new slot index on success, -T_E_MFILE or -T_E_NOMEM as
+// handle_alloc does, and -1 on:
 //   - h out-of-range / empty slot
 //   - new_rights NOT a subset of parent's rights (rights elevation)
 //   - new_rights == 0 or has bits outside RIGHT_ALL
@@ -508,9 +600,9 @@ hidx_t handle_dup(struct Proc *p, hidx_t h, rights_t new_rights);
 // reference on the underlying object; the child's handle_table_free releases
 // them, so a failed rfork's proc_free rollback is already correct.
 //
-// Cannot fail: no allocation per slot, and the destination is known-empty and
-// the same size. Returns the number of slots copied (a diagnostic, and what
-// the regression tests assert on).
+// Returns the number of slots copied (a diagnostic, and what the regression
+// tests assert on), or -T_E_NOMEM when the child's table cannot be made as large
+// as the parent's: nothing is copied then, and the hook has not run.
 int handle_table_copy_into(struct Proc *dst, struct Proc *src);
 #endif // KERNEL_TESTS
 
@@ -522,9 +614,25 @@ int handle_table_copy_into(struct Proc *dst, struct Proc *src);
 // a different object at N between the two, and it stops that only for a
 // snapshot taken while it is held. The hook may take leaf locks (the socket
 // table's nests here: handle -> socktab) and must neither sleep nor allocate.
-// `under_src_lock == NULL` is the plain copy.
+// `under_src_lock == NULL` is the plain copy. The child's account and principal
+// are set before the call: its own blocks are charged as its own.
 int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
                                   void (*under_src_lock)(void *arg), void *arg);
+
+// The files a spawn gives its child: file fds[i] of `from` becomes the child's number i,
+// with the rights that `from` has on it and without its close-on-exec.
+struct handle_endowment {
+    struct Proc *from;
+    const u32   *fds;
+    u32          n;
+    u32          limit;     // the most pages the child may hold (proc_held_limit_for)
+};
+
+// Installs them in the empty table of a Proc that nobody can reach yet, so that the
+// child counts them from birth and no file is ever on its way. All or none: 0; -1 for
+// a number that names no open file; -T_E_OPNOTSUPP for a file that dup and fork refuse;
+// -T_E_NOMEM past the limit.
+int handle_table_endow(struct Proc *child, const struct handle_endowment *e);
 
 #ifdef KERNEL_TESTS
 // #151: dup with the parent's rights carried VERBATIM, installing at the lowest
@@ -544,14 +652,15 @@ int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
 // close cannot land between reading the parent's rights and copying them.
 //
 // Returns the new index, or -1 on the same refusals handle_dup makes (empty
-// slot, non-transferable kind, devsrv Spoor, table full) plus an out-of-range
-// min_idx.
+// slot, non-transferable kind, devsrv Spoor, no number to be had) plus an
+// out-of-range min_idx.
 hidx_t handle_dup_posix(struct Proc *p, hidx_t h, hidx_t min_idx, bool cloexec);
 #endif // KERNEL_TESTS
 // B-3b: handle_dup_posix with the refusal's reason, decided under the table
 // lock: the new index, or -T_E_BADF (no live source), -T_E_INVAL (min_idx out of
 // range), -T_E_ACCES (a kind the alias rules refuse), -T_E_MFILE (no free slot
-// at or above min_idx). SYS_HANDLE_DUP_TO's lowest-free form is this call.
+// at or above min_idx), -T_E_NOMEM (one could not be made).
+// SYS_HANDLE_DUP_TO's lowest-free form is this call.
 int handle_dup_posix_checked(struct Proc *p, hidx_t h, hidx_t min_idx,
                              bool cloexec);
 
@@ -594,7 +703,8 @@ int handle_dup_posix_checked(struct Proc *p, hidx_t h, hidx_t min_idx,
 // that does not transfer: its swap is INTERNAL to connect() and invisible to
 // the guest, whereas a dup3 caller has explicitly named the fd it wants gone.)
 //
-// Returns `new_h` on success, -1 on: either index out of range, old == new_h
+// Returns `new_h` on success, -T_E_NOMEM when the block that holds it could not
+// be made, -1 on: either index out of range, old == new_h
 // (refused rather than made a no-op -- the caller's own EINVAL should have
 // caught it, and a primitive that cannot corrupt beats one that happens not
 // to), an empty `old`, or a source the alias gate rejects; HANDLE_DUP_TO_BUSY
@@ -621,10 +731,12 @@ int handle_set_cloexec(struct Proc *p, hidx_t h, bool on);
 int handle_get_cloexec(struct Proc *p, hidx_t h);
 
 // #91-follow (non-blocking pipes): O_NONBLOCK is a per-open-file (per-Spoor)
-// status flag (CNONBLOCK), not a per-fd one. set_nonblock sets/clears it on the
-// fd's Spoor (a non-Spoor fd is a no-op success); get_status_flags reads the
-// access mode (omode & 3) + the nonblock bit for F_GETFL. Both return -1 on a
-// bad/closed fd. See kernel/handle.c for the single-thread safety argument.
+// status flag (CNONBLOCK), not a per-fd one, except on a file whose Dev has read_now
+// (a hypha's end): there it is the handle's own, a dup and a fork copy it, and a file
+// that comes by a spawn or a claim starts without it. set_nonblock sets/clears it (a
+// non-Spoor fd is a no-op success); get_status_flags reads the access mode (omode & 3)
+// + the nonblock bit for F_GETFL. Both return -1 on a bad/closed fd. See
+// kernel/handle.c for the lock-domain argument.
 int handle_set_nonblock(struct Proc *p, hidx_t h, bool on);
 int handle_get_status_flags(struct Proc *p, hidx_t h,
                             int *omode_out, bool *nonblock_out);
@@ -701,6 +813,27 @@ bool kobj_kind_is_srv(enum kobj_kind k);
 // diagnostics, not perf-critical).
 int handle_table_count(const struct HandleTable *t);
 
+// Bounds p's table at `limit` numbers in place of the Proc's own limit, so a
+// test can fill one. 0 restores it.
+#define HANDLE_TEST_LIMIT 1024
+void handle_table_limit_for_test(struct Proc *p, u32 limit);
+
+// p's live handle h in place, or NULL: for a test that owns p.
+struct Handle *handle_peek_for_test(struct Proc *p, hidx_t h);
+
+// The block that holds number h exists in p's table.
+bool handle_block_present_for_test(struct Proc *p, hidx_t h);
+
+// Runs fn(arg) once, on the thread that next grows p's table, after its page is
+// allocated and before it takes the table lock: a peer's turn in that window.
+void handle_grow_hook_for_test(struct Proc *p, void (*fn)(void *), void *arg);
+
+// The next page a table of p asks for is refused.
+void handle_grow_refuse_for_test(struct Proc *p);
+// Disarms both, and says whether either still waited. The test runner asks after every
+// test: a hook left armed would act on a later Proc at the same address.
+bool handle_grow_disarm_for_test(void);
+
 // p's table's install count (struct HandleTable.installs).
 u64 handle_table_installs(struct Proc *p);
 
@@ -708,6 +841,15 @@ u64 handle_table_installs(struct Proc *p);
 u64 handle_total_allocated(void);
 u64 handle_total_freed(void);
 #endif // KERNEL_TESTS
+
+// One past the highest number p's table has room for now: Linux's max_fds, which
+// select() clamps its count to.
+u32 handle_table_span(struct Proc *p);
+
+// The next live slot of t at or after *h, with its number in *h; NULL when there
+// is none. Under the table lock, or on a table no other thread can reach. A walk
+// is `for (hidx_t h = 0; (s = handle_next_live(t, &h)) != NULL; h++)`.
+struct Handle *handle_next_live(struct HandleTable *t, hidx_t *h);
 
 // Infallible exec commit, before the image swap. Leaf latches only; descriptor
 // removal and wakes follow outside the process-table lock through

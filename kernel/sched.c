@@ -3056,7 +3056,7 @@ bool sched_yield_hint(void) {
 // IRQ-masked syscall so a looping poll could not hold its CPU's interrupts --
 // the SAK included -- for as long as an unprivileged producer kept it awake.
 // It was a stopgap by decision, and a patch on one instance of a diagnosed
-// class: pipe_block_locked and chan_role_acquire had the same shape and no
+// class: the pipe's wait and chan_role_acquire had the same shape and no
 // point. Syscall bodies now run interrupts-on throughout, so there is no
 // window to open and nothing left for a point to do.
 //

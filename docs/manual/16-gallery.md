@@ -43,7 +43,12 @@ progressive JPEG files whose intermediate storage exceeds their final raster.
 
 ## Technical Details
 
-The viewer owns the decoder and the uncompressed image. It creates a Tapestry
+Gallery does not decode the file itself. It starts `/bin/view-decode`, the
+decoder that View uses, which holds a copy of the image and a connection to
+Gallery, and nothing else. An image made to attack the decoder reaches none of
+your data. The decoder ends when it has answered, before the image is shown.
+
+The viewer then holds the uncompressed image. It creates a Tapestry
 surface, maps its pixel buffers, paints the complete frame, and presents it.
 The compositor receives pixels rather than compressed file contents.
 

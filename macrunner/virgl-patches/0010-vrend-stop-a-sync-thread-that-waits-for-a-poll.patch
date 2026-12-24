@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 11:31:06 +0100
+Subject: [PATCH] vrend: stop a sync thread that waits for a poll
+
+With a query pending, the sync thread asks for vrend_renderer_poll() and
+waits until it has run. A reset at that moment joined the thread from the
+only thread that polls, and neither went on. vrend_free_sync_thread() wakes
+the thread there too, and the wait ends when the thread is to stop.
+
+The wait also goes round on a wake that nobody sent, and no longer ends on
+one.
+---
+ src/vrend/vrend_renderer.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 6c33c46..0670c84 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -7241,10 +7241,15 @@ static void vrend_free_sync_thread(void)
+    if (!vrend_state.sync_thread)
+       return;
+ 
++   /* The thread may be waiting for vrend_renderer_poll(), which is called by
++    * the thread that is about to wait for it. */
++   mtx_lock(&vrend_state.poll_mutex);
+    mtx_lock(&vrend_state.fence_mutex);
+    vrend_state.stop_sync_thread = true;
+    cnd_signal(&vrend_state.fence_cond);
++   cnd_signal(&vrend_state.poll_cond);
+    mtx_unlock(&vrend_state.fence_mutex);
++   mtx_unlock(&vrend_state.poll_mutex);
+ 
+    thrd_join(vrend_state.sync_thread, NULL);
+    vrend_state.sync_thread = 0;
+@@ -7381,14 +7386,14 @@ static void wait_sync(struct vrend_fence *fence)
+       struct timespec ts;
+       int ret;
+       vrend_state.polling = true;
+-      do {
++      while (vrend_state.polling && !vrend_state.stop_sync_thread) {
+          ret = timespec_get(&ts, TIME_UTC);
+          assert(ret);
+          ts.tv_sec += 5;
+          ret = cnd_timedwait(&vrend_state.poll_cond, &vrend_state.poll_mutex, &ts);
+          if (ret)
+-            virgl_warn("timeout (5s) waiting for renderer poll() to finish.");
+-      } while (vrend_state.polling && ret);
++            virgl_warn("timeout (5s) waiting for renderer poll() to finish.\n");
++      }
+    }
+ 
+    /* vrend_free_fences_for_context marks the fence invalid by setting

@@ -329,20 +329,19 @@ void test_vmo_size_overflow_rejected(void) {
 }
 
 void test_vmo_dup_oom_rollback(void) {
-    // R5-F F55 close: handle_dup acquires (burrow_ref) BEFORE alloc;
-    // on alloc failure (table full), it releases (burrow_unref) for
-    // rollback. The acquire/release dance must net to zero —
-    // forgetting either side would leak a ref or underflow the count.
+    // handle_dup takes the object's reference only once it has a number for
+    // it, so a dup a full table refuses must leave the count as it was.
     //
     // Construction: fill the handle table with KOBJ_BURROW duplicates
     // of a single BURROW; verify handle_count tracks the slot count;
     // attempt one more dup (must fail); verify handle_count is
-    // UNCHANGED (rollback worked); cleanup closes all handles and
+    // UNCHANGED; cleanup closes all handles and
     // verifies the BURROW is freed exactly once.
     u64 destroyed_before = burrow_total_destroyed();
 
     struct Proc *p = test_proc_make_for_vmo();
     TEST_ASSERT(p, "test_proc_make NULL");
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
 
     struct Burrow *v = burrow_create_anon(4096, false);
     TEST_ASSERT(v, "burrow_create_anon NULL");
@@ -357,29 +356,26 @@ void test_vmo_dup_oom_rollback(void) {
     // slot; subsequent dups fill the remaining slots. Each successful
     // dup increments handle_count via burrow_ref.
     int successes = 0;
-    for (int i = 0; i < PROC_HANDLE_MAX; i++) {
+    for (int i = 0; i < HANDLE_TEST_LIMIT; i++) {
         hidx_t hd = handle_dup(p, parent, RIGHT_READ);
         if (hd < 0) break;
         successes++;
     }
-    // PROC_HANDLE_MAX slots total; 1 used by parent; PROC_HANDLE_MAX-1
+    // HANDLE_TEST_LIMIT slots total; 1 used by parent; HANDLE_TEST_LIMIT-1
     // successful dups before the table is full.
-    TEST_EXPECT_EQ(successes, PROC_HANDLE_MAX - 1,
-        "should fit PROC_HANDLE_MAX-1 dups alongside the parent");
-    TEST_EXPECT_EQ(handle_table_count(p->handles), PROC_HANDLE_MAX,
+    TEST_EXPECT_EQ(successes, HANDLE_TEST_LIMIT - 1,
+        "should fit HANDLE_TEST_LIMIT-1 dups alongside the parent");
+    TEST_EXPECT_EQ(handle_table_count(p->handles), HANDLE_TEST_LIMIT,
         "table should be full");
-    TEST_EXPECT_EQ(burrow_handle_count(v), PROC_HANDLE_MAX,
+    TEST_EXPECT_EQ(burrow_handle_count(v), HANDLE_TEST_LIMIT,
         "handle_count should equal slot count (parent + dups)");
 
-    // The next dup MUST fail (table full). The acquire happened
-    // (burrow_ref → count + 1); the alloc failed; the release fires
-    // (burrow_unref → count - 1). Net: count unchanged.
+    // The next dup MUST fail (table full) and leave the count unchanged.
     hidx_t failed = handle_dup(p, parent, RIGHT_READ);
     TEST_EXPECT_EQ(failed, -T_E_MFILE,
-        "dup past PROC_HANDLE_MAX must answer EMFILE");
-    TEST_EXPECT_EQ(burrow_handle_count(v), PROC_HANDLE_MAX,
-        "handle_dup's acquire/release rollback must net to zero "
-        "(count unchanged after failed dup)");
+        "dup past HANDLE_TEST_LIMIT must answer EMFILE");
+    TEST_EXPECT_EQ(burrow_handle_count(v), HANDLE_TEST_LIMIT,
+        "a refused dup leaves the count unchanged");
     TEST_EXPECT_EQ(burrow_total_destroyed() - destroyed_before, (u64)0,
         "rollback must NOT trigger a free");
 

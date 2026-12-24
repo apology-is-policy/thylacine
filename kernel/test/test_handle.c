@@ -19,7 +19,7 @@
 //     Independent close ordering.
 //
 //   handles.full_table_oom
-//     Alloc handles up to PROC_HANDLE_MAX; verify slot indices 0..MAX-1.
+//     Alloc handles up to HANDLE_TEST_LIMIT; verify slot indices 0..MAX-1.
 //     Alloc one more; expect -1 (table full). Close one mid-range; alloc
 //     again; verify the freed slot is reused.
 //
@@ -51,6 +51,7 @@
 #include <thylacine/allowance.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/territory.h>
 #include <thylacine/proc.h>
 #include <thylacine/spoor.h>
@@ -127,7 +128,7 @@ void test_handles_alloc_close_smoke(void) {
 
     // Out-of-range close returns -1.
     TEST_EXPECT_EQ(handle_close(p, -1), -1, "close of -1 must return -1");
-    TEST_EXPECT_EQ(handle_close(p, PROC_HANDLE_MAX), -1,
+    TEST_EXPECT_EQ(handle_close(p, HANDLE_TEST_LIMIT), -1,
         "close of MAX must return -1");
 
     // Close h2.
@@ -241,29 +242,30 @@ void test_handles_dup_lifecycle(void) {
 void test_handles_full_table_oom(void) {
     struct Proc *p = test_proc_make();
     TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
 
-    hidx_t slots[PROC_HANDLE_MAX];
-    for (int i = 0; i < PROC_HANDLE_MAX; i++) {
+    hidx_t slots[HANDLE_TEST_LIMIT];
+    for (int i = 0; i < HANDLE_TEST_LIMIT; i++) {
         slots[i] = handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
         TEST_ASSERT(slots[i] >= 0, "alloc within table capacity must succeed");
     }
-    TEST_EXPECT_EQ(handle_table_count(p->handles), PROC_HANDLE_MAX,
-        "count should be PROC_HANDLE_MAX");
+    TEST_EXPECT_EQ(handle_table_count(p->handles), HANDLE_TEST_LIMIT,
+        "count should be HANDLE_TEST_LIMIT");
 
     // One more — table full: EMFILE.
     hidx_t overflow = handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
-    TEST_EXPECT_EQ(overflow, -T_E_MFILE, "alloc past PROC_HANDLE_MAX must answer EMFILE");
+    TEST_EXPECT_EQ(overflow, -T_E_MFILE, "alloc past HANDLE_TEST_LIMIT must answer EMFILE");
 
     // Close a mid-range slot; alloc again; verify the freed slot is
     // reused (handle_alloc scans linearly).
-    int mid = PROC_HANDLE_MAX / 2;
+    int mid = HANDLE_TEST_LIMIT / 2;
     TEST_EXPECT_EQ(handle_close(p, slots[mid]), 0, "close mid slot");
     hidx_t reused = handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
     TEST_EXPECT_EQ(reused, slots[mid],
         "alloc after partial close must reuse the freed slot");
 
     // Cleanup all handles.
-    for (int i = 0; i < PROC_HANDLE_MAX; i++) {
+    for (int i = 0; i < HANDLE_TEST_LIMIT; i++) {
         if (i == mid) continue;     // closed above; reuse alloc'd here
         TEST_EXPECT_EQ(handle_close(p, slots[i]), 0, "close slot[i]");
     }
@@ -280,6 +282,7 @@ void test_handles_full_table_oom(void) {
 void test_handles_full_table_answers_emfile(void) {
     struct Proc *p = test_proc_make();
     TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     // Slot 0 is one handle_dup may copy (the dup lifecycle test's kind).
     hidx_t src = handle_alloc(p, KOBJ_PROCESS, RIGHT_READ | RIGHT_TRANSFER, p);
     int filled = src == 0 ? 1 : 0;
@@ -304,10 +307,10 @@ void test_handles_full_table_answers_emfile(void) {
     if (r2 >= 0) handle_unreserve(p, r2);
     hidx_t a2    = handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
 
-    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    for (int i = 0; i < HANDLE_TEST_LIMIT; i++) (void)handle_close(p, (hidx_t)i);
     test_proc_drop(p);
 
-    TEST_EXPECT_EQ(filled, PROC_HANDLE_MAX, "the fill took every slot");
+    TEST_EXPECT_EQ(filled, HANDLE_TEST_LIMIT, "the fill took every slot");
     TEST_EXPECT_EQ(a, -T_E_MFILE, "handle_alloc on a full table answers EMFILE");
     TEST_EXPECT_EQ(ac, -T_E_MFILE, "handle_alloc_cloexec too");
     TEST_EXPECT_EQ(bad, -1, "an invalid kind is refused before the table is looked at");
@@ -510,7 +513,7 @@ void test_handles_replace(void) {
 
     // Argument validation, all fail-closed.
     TEST_ASSERT(handle_replace(p, -1, NULL, KOBJ_SPOOR, RIGHT_READ, NULL) < 0, "negative fd");
-    TEST_ASSERT(handle_replace(p, PROC_HANDLE_MAX, NULL, KOBJ_SPOOR, RIGHT_READ, NULL) < 0,
+    TEST_ASSERT(handle_replace(p, HANDLE_TEST_LIMIT, NULL, KOBJ_SPOOR, RIGHT_READ, NULL) < 0,
                 "out-of-range fd");
     TEST_ASSERT(handle_replace(p, h, NULL, KOBJ_SPOOR, RIGHT_NONE, NULL) < 0,
                 "RIGHT_NONE refused (valid_alloc_args)");
@@ -556,8 +559,8 @@ void test_handles_cloexec_lifecycle(void) {
     // (L1f F1's reused inode, the net-3d slot re-mint).
     //
     // WHAT THIS CANNOT DO, measured rather than assumed: it cannot attribute the
-    // property to a SITE. Two places clear the bit (handle_install_locked and
-    // handle_close) and the #151 revert probes showed they overlap completely --
+    // property to a SITE. Two places clear the bit (handle_fill_locked and
+    // slot_vacate_locked) and the #151 revert probes showed they overlap completely --
     // removing either one alone leaves the whole suite green, and only removing
     // BOTH trips this assertion. So it pins the property and nothing finer, which
     // is the honest reading of a redundancy rather than a defect in the test.
@@ -575,7 +578,7 @@ void test_handles_cloexec_lifecycle(void) {
     TEST_ASSERT(handle_get_cloexec(p, h2) < 0, "get on a free slot refuses");
     TEST_ASSERT(handle_set_cloexec(p, h2, true) < 0, "set on a free slot refuses");
     TEST_ASSERT(handle_get_cloexec(p, -1) < 0, "get on a negative index refuses");
-    TEST_ASSERT(handle_set_cloexec(p, PROC_HANDLE_MAX, true) < 0,
+    TEST_ASSERT(handle_set_cloexec(p, HANDLE_TEST_LIMIT, true) < 0,
                 "set past the table refuses");
 
     test_proc_drop(p);
@@ -660,6 +663,7 @@ void test_handles_cloexec_fork_preserves(void) {
 void test_handles_dup_posix(void) {
     struct Proc *p = test_proc_make();
     TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
 
     hidx_t src = handle_alloc(p, KOBJ_PROCESS, RIGHT_READ | RIGHT_TRANSFER, p);
     TEST_ASSERT(src >= 0, "src alloc failed");
@@ -697,9 +701,9 @@ void test_handles_dup_posix(void) {
 
     // Refusals, fail-closed.
     TEST_ASSERT(handle_dup_posix(p, src, -1, false) < 0, "a negative minimum refuses");
-    TEST_ASSERT(handle_dup_posix(p, src, PROC_HANDLE_MAX, false) < 0,
+    TEST_ASSERT(handle_dup_posix(p, src, HANDLE_TEST_LIMIT, false) < 0,
                 "a minimum past the table refuses");
-    TEST_ASSERT(handle_dup_posix(p, PROC_HANDLE_MAX, 0, false) < 0,
+    TEST_ASSERT(handle_dup_posix(p, HANDLE_TEST_LIMIT, 0, false) < 0,
                 "an out-of-range source refuses");
 
     test_proc_drop(p);
@@ -711,6 +715,7 @@ void test_handles_dup_posix(void) {
 void test_handles_dup_to(void) {
     struct Proc *p = test_proc_make();
     TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
 
     hidx_t src = handle_alloc(p, KOBJ_PROCESS, RIGHT_READ | RIGHT_TRANSFER, p);
     TEST_ASSERT(src >= 0, "src alloc failed");
@@ -771,9 +776,9 @@ void test_handles_dup_to(void) {
     TEST_ASSERT(handle_dup_to(p, src, src, false) < 0, "old == new refuses");
     TEST_ASSERT(handle_dup_to(p, -1, 44, false) < 0, "a negative source refuses");
     TEST_ASSERT(handle_dup_to(p, src, -1, false) < 0, "a negative target refuses");
-    TEST_ASSERT(handle_dup_to(p, PROC_HANDLE_MAX, 44, false) < 0,
+    TEST_ASSERT(handle_dup_to(p, HANDLE_TEST_LIMIT, 44, false) < 0,
                 "an out-of-range source refuses");
-    TEST_ASSERT(handle_dup_to(p, src, PROC_HANDLE_MAX, false) < 0,
+    TEST_ASSERT(handle_dup_to(p, src, HANDLE_TEST_LIMIT, false) < 0,
                 "an out-of-range target refuses");
     TEST_ASSERT(handle_dup_to(p, 45, 44, false) < 0, "an EMPTY source refuses");
 
@@ -781,7 +786,7 @@ void test_handles_dup_to(void) {
     TEST_EXPECT_EQ(handle_dup_to_checked(p, src, src, false), -22, "same slot EINVAL");
     TEST_EXPECT_EQ(handle_dup_to_checked(p, 45, 44, false), -9, "absent source EBADF");
     TEST_EXPECT_EQ(handle_dup_to_checked(p, -1, 44, false), -9, "negative EBADF");
-    TEST_EXPECT_EQ(handle_dup_to_checked(p, src, PROC_HANDLE_MAX, false), -9, "bounds EBADF");
+    TEST_EXPECT_EQ(handle_dup_to_checked(p, src, HANDLE_TEST_LIMIT, false), -9, "bounds EBADF");
 
     // (6) THE ALIAS GATE, the same predicate handle_dup and the fork copy use:
     // a KOBJ_SRV connection Spoor is pinned to its Proc, so a second handle
@@ -932,6 +937,7 @@ void test_handles_reservation(void) {
 void test_handles_dup_lowest(void) {
     struct Proc *p = test_proc_make();
     TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
 
     hidx_t src = handle_alloc(p, KOBJ_PROCESS, RIGHT_READ | RIGHT_TRANSFER, p);
     TEST_ASSERT(src >= 0, "src alloc failed");
@@ -968,11 +974,11 @@ void test_handles_dup_lowest(void) {
                    "a free source with a bad floor is still EBADF");
     TEST_EXPECT_EQ(handle_dup_posix_checked(p, -1, 0, false), -T_E_BADF,
                    "a negative source is EBADF");
-    TEST_EXPECT_EQ(handle_dup_posix_checked(p, PROC_HANDLE_MAX, 0, false), -T_E_BADF,
+    TEST_EXPECT_EQ(handle_dup_posix_checked(p, HANDLE_TEST_LIMIT, 0, false), -T_E_BADF,
                    "a source past the table is EBADF");
     TEST_EXPECT_EQ(handle_dup_posix_checked(p, src, -1, false), -T_E_INVAL,
                    "a negative floor is EINVAL");
-    TEST_EXPECT_EQ(handle_dup_posix_checked(p, src, PROC_HANDLE_MAX, false), -T_E_INVAL,
+    TEST_EXPECT_EQ(handle_dup_posix_checked(p, src, HANDLE_TEST_LIMIT, false), -T_E_INVAL,
                    "a floor past the table is EINVAL");
     hidx_t srv = handle_alloc(p, KOBJ_SRV, RIGHT_READ | RIGHT_WRITE, NULL);
     TEST_ASSERT(srv >= 0, "srv alloc failed");
@@ -984,14 +990,14 @@ void test_handles_dup_lowest(void) {
     // acquire must be released, or every failed dup leaks one reference.
     hidx_t rd = -1, wr = -1;
     TEST_ASSERT(sys_pipe_for_proc(p, &rd, &wr) == 0, "pipe");
-    struct Spoor *rs = (struct Spoor *)p->handles->slots[rd].obj;
+    struct Spoor *rs = (struct Spoor *)handle_peek_for_test(p, rd)->obj;
     int ref0 = __atomic_load_n(&rs->ref, __ATOMIC_ACQUIRE);
-    TEST_EXPECT_EQ(handle_dup_posix_checked(p, rd, PROC_HANDLE_MAX - 1, false),
-                   PROC_HANDLE_MAX - 1, "the last slot is free and taken");
+    TEST_EXPECT_EQ(handle_dup_posix_checked(p, rd, HANDLE_TEST_LIMIT - 1, false),
+                   HANDLE_TEST_LIMIT - 1, "the last slot is free and taken");
     TEST_EXPECT_EQ(__atomic_load_n(&rs->ref, __ATOMIC_ACQUIRE), ref0 + 1,
                    "a successful dup holds one more reference");
     u64 a0 = handle_total_allocated(), f0 = handle_total_freed();
-    TEST_EXPECT_EQ(handle_dup_posix_checked(p, rd, PROC_HANDLE_MAX - 1, false),
+    TEST_EXPECT_EQ(handle_dup_posix_checked(p, rd, HANDLE_TEST_LIMIT - 1, false),
                    -T_E_MFILE, "nothing free at or above the last slot is EMFILE");
     TEST_EXPECT_EQ(__atomic_load_n(&rs->ref, __ATOMIC_ACQUIRE), ref0 + 1,
                    "the refused dup gave its reference back");
@@ -1008,13 +1014,13 @@ void test_handles_dup_lowest(void) {
     TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, 30, low | cx), (s64)30,
                    "LOWEST|CLOSE_ON_EXEC at a free floor");
     TEST_EXPECT_EQ(handle_get_cloexec(p, 30), 1, "and the flag is set");
-    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, (u64)PROC_HANDLE_MAX, low),
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, (u64)HANDLE_TEST_LIMIT, low),
                    -(s64)T_E_INVAL, "a floor past the table is EINVAL");
     TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, (1ull << 32) + 10, low),
                    -(s64)T_E_INVAL, "a floor that would narrow to 10 is EINVAL");
-    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, 45, (u64)PROC_HANDLE_MAX, low),
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, 45, (u64)HANDLE_TEST_LIMIT, low),
                    -(s64)T_E_BADF, "a free source outranks a bad floor");
-    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, (u64)PROC_HANDLE_MAX, 0),
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, (u64)HANDLE_TEST_LIMIT, 0),
                    -(s64)T_E_BADF, "an EXACT target past the table is EBADF");
     TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, (u64)src, low) > (s64)src, 1,
                    "LOWEST permits source == floor");
@@ -1053,7 +1059,7 @@ void test_handles_status_word(void) {
     TEST_EXPECT_EQ(handle_get_status(p, kobj, &st), 0, "status of a non-Spoor");
     TEST_EXPECT_EQ((int)st.omode, 0, "a non-Spoor reports no open mode");
     TEST_EXPECT_EQ(handle_get_status(p, 45, &st), -1, "a free slot refuses");
-    TEST_EXPECT_EQ(handle_get_status(p, PROC_HANDLE_MAX, &st), -1,
+    TEST_EXPECT_EQ(handle_get_status(p, HANDLE_TEST_LIMIT, &st), -1,
                    "a slot past the table refuses");
 
     // (2) THE WORD. Each field at its own bit, so a field written to the wrong
@@ -1069,7 +1075,7 @@ void test_handles_status_word(void) {
     // APPEND rides the open mode; no Dev a kernel test can open honours it, so
     // the fixture stamps the read end's open-time mode and restores it. ORDWR
     // in the same stamp proves the access mode is masked, not shifted whole.
-    struct Spoor *rs = (struct Spoor *)p->handles->slots[rd].obj;
+    struct Spoor *rs = (struct Spoor *)handle_peek_for_test(p, rd)->obj;
     int saved = rs->mode;
     rs->mode = 2 | (int)SYS_WALK_OPEN_OAPPEND | (int)SYS_WALK_OPEN_OTRUNC;
     s64 wa = sys_handle_flags_get_for_test(p, (u64)rd);
@@ -1093,4 +1099,359 @@ void test_handles_status_word(void) {
                    -(s64)T_E_BADF, "a free slot is EBADF");
 
     test_proc_drop(p);
+}
+
+// ---------------------------------------------------------------------------
+// A table that grows (operator vote M116): a block of numbers at a time, made
+// with the table lock dropped.
+// ---------------------------------------------------------------------------
+
+#define GB HANDLE_BLOCK_SLOTS
+
+static hidx_t grow_alloc(struct Proc *p) {
+    return handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+}
+
+// Takes numbers [from, to); true when they came in that order.
+static bool grow_fill(struct Proc *p, int from, int to) {
+    for (int i = from; i < to; i++)
+        if (grow_alloc(p) != i) return false;
+    return true;
+}
+
+void test_handles_grow_lowest_first(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    bool   one    = handle_block_present_for_test(p, GB - 1) &&
+                    !handle_block_present_for_test(p, GB);
+    u32    span0  = handle_table_span(p);
+    hidx_t back   = handle_reserve(p, 0);
+    if (back == 0) handle_unreserve(p, back);
+    bool   first  = grow_fill(p, 0, GB);
+    bool   still  = !handle_block_present_for_test(p, GB);
+    bool   rest   = grow_fill(p, GB, 2 * GB + 10);
+    int    closed = handle_close(p, 5) + handle_close(p, GB + 70);
+    hidx_t a = grow_alloc(p), b = grow_alloc(p), c = grow_alloc(p);
+    int    count  = handle_table_count(p->handles);
+    u32    span   = handle_table_span(p);
+    test_proc_drop(p);
+
+    TEST_ASSERT(one, "a new table has its first block and no other");
+    TEST_EXPECT_EQ(span0, (u32)GB, "and room for that block's numbers");
+    TEST_EXPECT_EQ(back, 0, "a number taken and given back");
+    TEST_ASSERT(first && still, "a block's numbers are used up before another is made");
+    TEST_ASSERT(rest, "numbers go on in order across blocks");
+    TEST_EXPECT_EQ(closed, 0, "one number freed in each of two blocks");
+    TEST_EXPECT_EQ(a, 5, "the lowest free number is given first");
+    TEST_EXPECT_EQ(b, GB + 70, "then the next, past a full block");
+    TEST_EXPECT_EQ(c, 2 * GB + 10, "then a new one");
+    TEST_EXPECT_EQ(count, 2 * GB + 11, "every one is counted");
+    TEST_EXPECT_EQ(span, 3u * GB, "three blocks of room");
+}
+
+void test_handles_grow_far_number(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    const hidx_t far = 23 * GB + 56;
+    hidx_t src  = handle_alloc(p, KOBJ_PROCESS, RIGHT_READ | RIGHT_TRANSFER, p);
+    int    to   = handle_dup_to_checked(p, src, far, true);
+    bool   only = handle_block_present_for_test(p, far) &&
+                  !handle_block_present_for_test(p, far - GB) &&
+                  !handle_block_present_for_test(p, far + GB) &&
+                  !handle_block_present_for_test(p, GB);
+    u32    span = handle_table_span(p);
+    int    cx   = handle_get_cloexec(p, far);
+    struct Handle h;
+    struct handle_status st;
+    int    miss = handle_get(p, 5 * GB, &h) + handle_close(p, 5 * GB) +
+                  handle_get_cloexec(p, 5 * GB) + handle_set_cloexec(p, 5 * GB, true) +
+                  handle_get_status(p, 5 * GB, &st);
+    bool   miss_res = handle_is_reserved(p, 5 * GB);
+    int    fl   = handle_dup_posix_checked(p, src, far, false);
+    hidx_t rs   = handle_reserve(p, 9 * GB);
+    bool   rsb  = handle_block_present_for_test(p, 9 * GB);
+    if (rs >= 0) handle_unreserve(p, rs);
+    hidx_t low  = grow_alloc(p);
+    int    gone = handle_close(p, far);
+    test_proc_drop(p);
+
+    TEST_EXPECT_EQ(src, 0, "the source");
+    TEST_EXPECT_EQ(to, far, "a dup to a far number lands on it");
+    TEST_ASSERT(only, "and makes the block that holds it and no other");
+    TEST_EXPECT_EQ(span, 24u * GB, "the table's room ends at its highest block");
+    TEST_EXPECT_EQ(cx, 1, "the flag is kept in that block");
+    TEST_EXPECT_EQ(miss, -5, "a number no block holds is a closed one to every call");
+    TEST_ASSERT(!miss_res, "and no reservation");
+    TEST_EXPECT_EQ(fl, far + 1, "a floor in that block finds the next free number");
+    TEST_EXPECT_EQ(rs, 9 * GB, "a reservation makes the block of its floor");
+    TEST_ASSERT(rsb, "which is there");
+    TEST_EXPECT_EQ(low, 1, "and the lowest free number is still the lowest");
+    TEST_EXPECT_EQ(gone, 0, "the far number closes");
+}
+
+// A page that cannot be had is ENOMEM from every maker, and changes nothing.
+void test_handles_grow_refused_page(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    hidx_t src  = handle_alloc(p, KOBJ_PROCESS, RIGHT_READ | RIGHT_TRANSFER, p);
+    bool   full = src == 0 && grow_fill(p, 1, GB);
+    u64    i0   = handle_table_installs(p);
+    hidx_t rd = -1, wr = -1;
+    handle_grow_refuse_for_test(p);
+    hidx_t a  = grow_alloc(p);
+    handle_grow_refuse_for_test(p);
+    hidx_t r  = handle_reserve(p, 0);
+    handle_grow_refuse_for_test(p);
+    hidx_t d  = handle_dup(p, src, RIGHT_READ);
+    handle_grow_refuse_for_test(p);
+    int    df = handle_dup_posix_checked(p, src, 0, false);
+    handle_grow_refuse_for_test(p);
+    int    dt = handle_dup_to_checked(p, src, 7 * GB, false);
+    handle_grow_refuse_for_test(p);
+    int    dv = handle_dup_to(p, src, 7 * GB, false);
+    handle_grow_refuse_for_test(p);
+    int    pr = sys_pipe_for_proc(p, &rd, &wr);
+    u64    i_no  = handle_table_installs(p) - i0;
+    int    count = handle_table_count(p->handles);
+    bool   none  = !handle_block_present_for_test(p, GB) &&
+                   !handle_block_present_for_test(p, 7 * GB);
+    hidx_t a2 = grow_alloc(p);
+    test_proc_drop(p);
+
+    TEST_ASSERT(full, "the first block is full");
+    TEST_EXPECT_EQ(a, -T_E_NOMEM, "handle_alloc answers ENOMEM");
+    TEST_EXPECT_EQ(r, -T_E_NOMEM, "handle_reserve too");
+    TEST_EXPECT_EQ(d, -T_E_NOMEM, "handle_dup too");
+    TEST_EXPECT_EQ(df, -T_E_NOMEM, "a dup with a floor too");
+    TEST_EXPECT_EQ(dt, -T_E_NOMEM, "a dup to a number too");
+    TEST_EXPECT_EQ(dv, -T_E_NOMEM, "and through the flat wrapper");
+    TEST_EXPECT_EQ(pr, -T_E_NOMEM, "the pipe core too");
+    TEST_EXPECT_EQ(i_no, (u64)0, "no refusal installed anything");
+    TEST_EXPECT_EQ(count, GB, "or lost anything");
+    TEST_ASSERT(none, "or left a block");
+    TEST_EXPECT_EQ(a2, GB, "control: with a page to be had the next number is given");
+}
+
+// A peer thread's turn while a call has the lock dropped to make a block.
+struct grow_peer {
+    struct Proc *p;
+    hidx_t       close;    // -1: none
+    int          allocs;
+    hidx_t       got;      // the last number it took
+};
+
+static void grow_peer_turn(void *arg) {
+    struct grow_peer *g = (struct grow_peer *)arg;
+    if (g->close >= 0) (void)handle_close(g->p, g->close);
+    for (int i = 0; i < g->allocs; i++) g->got = grow_alloc(g->p);
+}
+
+void test_handles_grow_peer_in_the_window(void) {
+    struct Proc *p = test_proc_make(), *q = test_proc_make(), *s = test_proc_make();
+    TEST_ASSERT(p && q && s, "test_proc_make returned NULL");
+
+    // The peer makes the same block first, and takes its first number.
+    bool pf = grow_fill(p, 0, GB);
+    struct grow_peer g1 = { p, -1, 1, -1 };
+    handle_grow_hook_for_test(p, grow_peer_turn, &g1);
+    hidx_t a1 = grow_alloc(p);
+    int    c1 = handle_table_count(p->handles);
+
+    // The peer takes every number of the block, so another is made.
+    bool qf = grow_fill(q, 0, GB);
+    struct grow_peer g2 = { q, -1, GB, -1 };
+    handle_grow_hook_for_test(q, grow_peer_turn, &g2);
+    hidx_t a2 = grow_alloc(q);
+    int    c2 = handle_table_count(q->handles);
+
+    // The peer closes the source of a dup.
+    hidx_t src = handle_alloc(s, KOBJ_PROCESS, RIGHT_READ | RIGHT_TRANSFER, s);
+    struct grow_peer g3 = { s, src, 0, -1 };
+    handle_grow_hook_for_test(s, grow_peer_turn, &g3);
+    int    d3 = handle_dup_posix_checked(s, src, 3 * GB, false);
+    int    c3 = handle_table_count(s->handles);
+    src = handle_alloc(s, KOBJ_PROCESS, RIGHT_READ | RIGHT_TRANSFER, s);
+    g3.close = src;
+    handle_grow_hook_for_test(s, grow_peer_turn, &g3);
+    int    d4 = handle_dup_to_checked(s, src, 5 * GB, false);
+    int    c4 = handle_table_count(s->handles);
+    test_proc_drop(p);
+    test_proc_drop(q);
+    test_proc_drop(s);
+
+    TEST_ASSERT(pf && qf, "two full first blocks");
+    TEST_EXPECT_EQ(g1.got, GB, "the peer has the new block's first number");
+    TEST_EXPECT_EQ(a1, GB + 1, "and the call takes the next, not the same one");
+    TEST_EXPECT_EQ(c1, GB + 2, "both are live");
+    TEST_EXPECT_EQ(g2.got, 2 * GB - 1, "the peer took the whole block");
+    TEST_EXPECT_EQ(a2, 2 * GB, "so the call makes one more");
+    TEST_EXPECT_EQ(c2, 2 * GB + 1, "and every number is live once");
+    TEST_EXPECT_EQ(d3, -T_E_BADF, "a source closed meanwhile is EBADF");
+    TEST_EXPECT_EQ(c3, 0, "and nothing was made from it");
+    TEST_EXPECT_EQ(d4, -T_E_BADF, "for a dup to a number too");
+    TEST_EXPECT_EQ(c4, 0, "with nothing at the number");
+}
+
+static void grow_parent_opens(void *arg) {
+    struct Proc *parent = (struct Proc *)arg;
+    (void)handle_dup_to(parent, 0, 6 * GB + 1, true);
+}
+
+void test_handles_grow_fork_copy(void) {
+    struct Proc *parent = test_proc_make(), *child = test_proc_make(),
+                *poor = test_proc_make();
+    TEST_ASSERT(parent && child && poor, "test_proc_make returned NULL");
+    hidx_t src = handle_alloc(parent, KOBJ_PROCESS, RIGHT_READ | RIGHT_TRANSFER, parent);
+    bool made = src == 0 && handle_dup_to(parent, 0, GB + 2, true) == GB + 2 &&
+                handle_dup_to(parent, 0, 3 * GB + 16, false) == 3 * GB + 16;
+
+    handle_grow_refuse_for_test(poor);
+    int refused = handle_table_copy_into(poor, parent);
+    int none    = handle_table_count(poor->handles);
+
+    // The parent opens one more, in a block of its own, while the child's table
+    // is being made as large.
+    handle_grow_hook_for_test(child, grow_parent_opens, parent);
+    int  copied = handle_table_copy_into(child, parent);
+    int  f0 = handle_get_cloexec(child, 0), f1 = handle_get_cloexec(child, GB + 2);
+    int  f3 = handle_get_cloexec(child, 3 * GB + 16);
+    int  f6 = handle_get_cloexec(child, 6 * GB + 1);
+    bool hole = !handle_block_present_for_test(child, 2 * GB);
+    test_proc_drop(child);
+    test_proc_drop(poor);
+    test_proc_drop(parent);
+
+    TEST_ASSERT(made, "a parent with numbers in three blocks");
+    TEST_EXPECT_EQ(refused, -T_E_NOMEM, "a child's table that cannot be made is ENOMEM");
+    TEST_EXPECT_EQ(none, 0, "with nothing copied");
+    TEST_EXPECT_EQ(copied, 4, "every handle the parent holds at the copy is copied");
+    TEST_ASSERT(f0 == 0 && f3 == 0, "at its own number");
+    TEST_ASSERT(f1 == 1, "with its close-on-exec flag");
+    TEST_EXPECT_EQ(f6, 1, "the one opened while the child's table grew included");
+    TEST_ASSERT(hole, "a block the parent does not use is not made");
+}
+
+void test_handles_grow_close_on_exec(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    hidx_t src = handle_alloc(p, KOBJ_PROCESS, RIGHT_READ | RIGHT_TRANSFER, p);
+    bool made = src == 0 && handle_dup_to(p, 0, GB - 1, true) == GB - 1 &&
+                handle_dup_to(p, 0, GB, true) == GB &&
+                handle_dup_to(p, 0, GB + 1, false) == GB + 1 &&
+                handle_dup_to(p, 0, 4 * GB + 9, true) == 4 * GB + 9;
+    int closed = handle_close_on_exec(p);
+    int kept   = handle_table_count(p->handles);
+    int k0 = handle_get_cloexec(p, 0), k1 = handle_get_cloexec(p, GB + 1);
+    int again  = handle_close_on_exec(p);
+    test_proc_drop(p);
+
+    TEST_ASSERT(made, "flagged numbers in three blocks");
+    TEST_EXPECT_EQ(closed, 3, "each flagged one closes, whatever its block");
+    TEST_EXPECT_EQ(kept, 2, "and no other");
+    TEST_ASSERT(k0 == 0 && k1 == 0, "the unflagged ones stay");
+    TEST_EXPECT_EQ(again, 0, "a second pass finds nothing");
+}
+
+void test_handles_limit_by_program(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    p->principal_id = 1000u;
+    hidx_t top   = handle_reserve(p, PROC_HANDLE_LIMIT - 1);
+    hidx_t past  = handle_reserve(p, PROC_HANDLE_LIMIT);
+    hidx_t full  = handle_reserve(p, PROC_HANDLE_LIMIT - 1);
+    p->principal_id = PRINCIPAL_SYSTEM;
+    hidx_t stop  = handle_reserve(p, PROC_HANDLE_LIMIT_EXEMPT - 1);
+    hidx_t spast = handle_reserve(p, PROC_HANDLE_LIMIT_EXEMPT);
+    p->phenotype = PHENO_LINUX;
+    hidx_t ltop  = handle_reserve(p, PROC_HANDLE_LIMIT_LINUX - 1);
+    hidx_t lpast = handle_reserve(p, PROC_HANDLE_LIMIT_LINUX);
+    bool   kept  = handle_is_reserved(p, stop) && handle_is_reserved(p, top);
+    if (top >= 0)  handle_unreserve(p, top);
+    if (stop >= 0) handle_unreserve(p, stop);
+    if (ltop >= 0) handle_unreserve(p, ltop);
+    test_proc_drop(p);
+
+    TEST_EXPECT_EQ(top, PROC_HANDLE_LIMIT - 1, "a program's highest number");
+    TEST_EXPECT_EQ(past, -T_E_INVAL, "and no floor past it");
+    TEST_EXPECT_EQ(full, -T_E_MFILE, "nothing left at the top is EMFILE");
+    TEST_EXPECT_EQ(stop, PROC_HANDLE_LIMIT_EXEMPT - 1, "a system service's highest number");
+    TEST_EXPECT_EQ(spast, -T_E_INVAL, "and no floor past it");
+    TEST_EXPECT_EQ(ltop, PROC_HANDLE_LIMIT_LINUX - 1, "a Linux program's, whoever runs it");
+    TEST_EXPECT_EQ(lpast, -T_E_INVAL, "and no floor past it");
+    TEST_ASSERT(kept, "a number held above a lower limit stays good");
+}
+
+// The first six blocks are the kernel's, as the whole table was; from the seventh
+// a block is a page of the Proc's account, given back with the table.
+void test_handles_grow_charges_the_account(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    struct MemoryAccount *a = account_child(account_root());
+    if (!a) { test_proc_drop(p); TEST_ASSERT(false, "account_child"); }
+    account_unref(p->account);
+    p->account = a;
+    account_ref(a);
+    p->principal_id = 1000u;
+    u64    u0 = account_used(a, CLASS_ALLOC);
+    hidx_t r5 = handle_reserve(p, 5 * GB);
+    u64    u5 = account_used(a, CLASS_ALLOC) - u0;
+    hidx_t r6 = handle_reserve(p, 6 * GB);
+    u64    u6 = account_used(a, CLASS_ALLOC) - u0;
+    if (r5 >= 0) handle_unreserve(p, r5);
+    if (r6 >= 0) handle_unreserve(p, r6);
+    test_proc_drop(p);
+    u64    end = account_used(a, CLASS_ALLOC);
+    account_unref(a);
+
+    TEST_ASSERT(r5 == 5 * GB && r6 == 6 * GB, "a number in the sixth block and the seventh");
+    TEST_EXPECT_EQ(u5, (u64)0, "the sixth block is charged to nobody");
+    TEST_EXPECT_EQ(u6, (u64)1, "the seventh is a page of the Proc's account");
+    TEST_EXPECT_EQ(end, u0, "given back with the table");
+}
+
+void test_handles_grow_teardown_releases(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    hidx_t rd = -1, wr = -1;
+    int    pr = sys_pipe_for_proc(p, &rd, &wr);
+    if (pr != 0) { test_proc_drop(p); TEST_ASSERT(false, "pipe"); }
+    struct Spoor *w = (struct Spoor *)handle_peek_for_test(p, wr)->obj;
+    spoor_ref(w);
+    // The higher block first: a lower one made after it does not end the table there.
+    bool made = handle_dup_to(p, wr, 7 * GB + 3, false) == 7 * GB + 3 &&
+                handle_dup_to(p, wr, 2 * GB + 1, false) == 2 * GB + 1;
+    int  held = __atomic_load_n(&w->ref, __ATOMIC_ACQUIRE);
+    test_proc_drop(p);
+    int  left = __atomic_load_n(&w->ref, __ATOMIC_ACQUIRE);
+    spoor_clunk(w);
+
+    TEST_ASSERT(made, "one file at three numbers, in three blocks");
+    TEST_EXPECT_EQ(held, 4, "a reference for each and the test's own");
+    TEST_EXPECT_EQ(left, 1, "the table's end releases every one of them");
+}
+
+// The commit of a hardware handle takes a lock a page may not be allocated
+// under: its number is taken before.
+void test_handles_grow_before_the_allowance_lock(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    u32    irq[1] = { 40 };
+    int    conf = proc_confer_allowance(p, NULL, 0, irq, 1, 0, NULL, 0);
+    bool   full = grow_fill(p, 0, GB);
+    hidx_t h    = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    handle_grow_refuse_for_test(p);
+    bool   more = grow_fill(p, GB + 1, 2 * GB);
+    hidx_t no   = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    proc_revoke_allowance(p);
+    int    n0   = handle_table_count(p->handles);
+    hidx_t rev  = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    bool   res  = handle_is_reserved(p, 2 * GB);
+    int    n1   = handle_table_count(p->handles);
+    test_proc_drop(p);
+
+    TEST_ASSERT(conf == 0 && full && more, "a narrowed Proc with full blocks");
+    TEST_EXPECT_EQ(h, GB, "the commit makes the next block");
+    TEST_EXPECT_EQ(no, -T_E_NOMEM, "and answers ENOMEM when it cannot");
+    TEST_EXPECT_EQ(rev, -T_E_ACCES, "a revoked allowance is refused first");
+    TEST_ASSERT(!res && n1 == n0, "and its number is given back");
 }

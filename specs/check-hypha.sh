@@ -25,8 +25,8 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states, expected generated states ("-" = do not pin)
-CLEAN="hypha:7429:63356
-hypha_wide:606053:5808370"
+CLEAN="hypha:13158:141475
+hypha_wide:925931:11175727"
 
 # red: cfg, kind as TLC reports it, the property that must be the one reported
 RED="hypha_mixed:Invariant:NeverMixed
@@ -36,6 +36,8 @@ hypha_buggy_write_no_wake:Invariant:NoStuckReader
 hypha_buggy_reader_close_no_wake:Invariant:NoStuckWriter
 hypha_buggy_reader_close_no_wake_poll:Invariant:NoStuckPoller
 hypha_buggy_writer_close_no_wake:Invariant:NoStuckReader
+hypha_buggy_shut_no_wake:Invariant:NoStuckReader
+hypha_buggy_shut_no_wake_writer:Invariant:NoStuckWriter
 hypha_buggy_no_recheck:Invariant:WithinQueue
 hypha_buggy_partial_write:Action property:WholeOrNothing
 hypha_buggy_read_joins:Action property:OneMessagePerRead

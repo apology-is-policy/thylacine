@@ -594,6 +594,10 @@ void territory_declare_linux(struct Territory *territory);
 //   -1   source is NULL.
 int territory_chroot(struct Territory *territory, struct Spoor *source);
 
+// territory_drop_root: no root, no mount, "/" as the cwd. For proc_confine, on the
+// child's own clone. May sleep.
+void territory_drop_root(struct Territory *territory);
+
 // =============================================================================
 // Pivot root (long-running-Proc root swap) — P6-pouch-stratumd-boot 16c.
 // =============================================================================

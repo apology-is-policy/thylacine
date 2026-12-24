@@ -59,9 +59,9 @@ int loom_private_submit(struct Loom *l,struct Proc *p,u32 budget) {
     spin_lock(&l->lock);bool closed=l->service_closing;spin_unlock(&l->lock);
     if(closed)return -T_E_CANCELED;
     // ENTER is also the explicit CQ-reap kick, including a zero-submit call.
+    // NEED_WAKEUP is the executor's to clear, once it is awake.
     // Caller retains l across every unlock and notification in this function.
     struct loom_ring_hdr *h=(void *)(l->ring_kva+l->hdr_off);
-    __atomic_fetch_and(&h->flags,~(u32)LOOM_RING_SQ_NEED_WAKEUP,__ATOMIC_RELEASE);
     loom_private_close_changed(l);
     if(budget>l->sq_entries)budget=l->sq_entries;
     u32 consumed=0;

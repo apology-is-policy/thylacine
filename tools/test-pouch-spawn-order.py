@@ -16,7 +16,9 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('musl', type=Path)
 p.add_argument('output', type=Path)
 p.add_argument('--cc', default=os.environ.get('CC') or shutil.which('/opt/homebrew/opt/llvm/bin/clang') or 'clang')
-p.add_argument('--mutant', choices=['close', 'query', 'legacy', 'flags', 'self-flags', 'open-flags', 'status-word'])
+p.add_argument('--mutant', choices=['close', 'query', 'legacy', 'flags', 'self-flags', 'open-flags', 'status-word',
+    'cwd-tail', 'cwd-open', 'cwd-probe', 'cwd-join', 'search-cwd', 'search-probe',
+    'group-tail', 'group-bit', 'group-place', 'group-flag', 'group-errno', 'group-ask', 'group-ask-where', 'group-new', 'group-late', 'group-unasked', 'session'])
 a = p.parse_args()
 r = Path(__file__).resolve().parent.parent
 sdk_flags = []
@@ -25,6 +27,8 @@ if platform.system() == 'Darwin':
 a.output.mkdir(parents=True, exist_ok=False)
 source = a.musl / 'src/process/posix_spawn.c'
 text = source.read_text()
+search = a.musl / 'src/process/posix_spawnp.c'
+search_text = search.read_text()
 if a.mutant:
     old, new = {
         'flags': ('if (child_cloexec[i])', 'if (0 && child_cloexec[i])'),
@@ -34,19 +38,44 @@ if a.mutant:
         'close': ('if (prior && prior->cmd == FDOP_CLOSE)', 'if (0 && prior && prior->cmd == FDOP_CLOSE)'),
         'query': ('if (!prior) {', 'if (0 && !prior) {'),
         'legacy': ('return flags == -1 ? -ENOSYS : flags;', 'return flags;'),
+        'cwd-tail': ('memcpy(tail, &cwd, sizeof cwd);\n\t\ttail += POUCH_SPAWN_TAIL;', 'memcpy(tail, &cwd, sizeof cwd);'),
+        'group-tail': ('memcpy(tail, &job, sizeof job);', '(void)job;'),
+        'group-bit': ('sa->ext_flags |= POUCH_SPAWN_EXT_JOB;', ''),
+        'group-place': ('memcpy(tail, &env, sizeof env);\n\ttail += POUCH_SPAWN_TAIL;', 'memcpy(tail, &env, sizeof env);'),
+        'group-flag': ('int in_group = (attrs & POSIX_SPAWN_SETPGROUP) != 0;', 'int in_group = attr != 0;'),
+        'group-errno': ('ec = EPERM;', 'ec = EACCES;'),
+        'group-ask': ('pspawn_may_run(&dir, path))', '(pspawn_may_run(&dir, path) || 1))'),
+        'group-ask-where': ('if (__pouch_spawn_at(dir, path, at)) return 0;', '(void)dir; strcpy(at, path);'),
+        'group-new': ('in_group && attr->__pgrp && ', 'in_group && '),
+        'group-late': ('if (in_group && attr->__pgrp < 0) return EINVAL;', ''),
+        'group-unasked': ('if (in_group && attr->__pgrp < 0) return EINVAL;', 'if (attr && attr->__pgrp < 0) return EINVAL;'),
+        'session': ('if (attrs & POSIX_SPAWN_SETSID) return ENOSYS;', ''),
+        'cwd-open': ('int pf = open(at, ', 'int pf = open(op->path, '),
+        'cwd-probe': ('if (stat(to, &st)) return errno;', 'if (0 && stat(to, &st)) return errno;'),
+        'cwd-join': ("size_t dl = path[0] == '/' ? 0 : strlen(dir->path)", 'size_t dl = 0 * strlen(dir->path)'),
+        'search-cwd': ('access(at, X_OK)', 'access(buf, X_OK)'),
+        'search-probe': ('if (ec) return ec;\n\t}\n', '(void)ec;\n\t}\n'),
     }[a.mutant]
-    assert text.count(old) >= 1
-    text = text.replace(old, new)
+    if a.mutant.startswith('search-'):
+        assert search_text.count(old) == 1
+        search_text = search_text.replace(old, new)
+    else:
+        assert text.count(old) >= 1
+        text = text.replace(old, new)
 # Use host standard C headers; replace only target ABI declarations and syscall
 # shim. The function body is byte-for-byte the series-produced implementation.
-for header in ['<spawn.h>', '"syscall.h"', '"fdop.h"', '"_pouch_process.h"']:
+for header in ['<spawn.h>', '"syscall.h"', '"fdop.h"', '"_pouch_process.h"', '"_pouch_fs.h"']:
     text = text.replace('#include ' + header, '/* supplied by host boundary harness */')
+    search_text = search_text.replace('#include ' + header, '/* supplied by host boundary harness */')
 (a.output / 'spawn-under-test.c').write_text(text)
+(a.output / 'spawnp-under-test.c').write_text(search_text)
 fdop = (a.musl / 'src/process/fdop.h').read_text().split('#define malloc')[0]
 (a.output / 'fdop-test.h').write_text(fdop)
 header = a.musl / 'src/internal/_pouch_process.h'
 (a.output / '_pouch_process.h').write_bytes(header.read_bytes())
-inputs = [source, header, a.musl / 'src/process/fdop.h', r / 'tools/host-tests/pouch-spawn-order.c', Path(__file__)]
+fs_header = a.musl / 'src/internal/_pouch_fs.h'
+(a.output / '_pouch_fs.h').write_bytes(fs_header.read_bytes())
+inputs = [source, search, header, fs_header, a.musl / 'src/process/fdop.h', r / 'tools/host-tests/pouch-spawn-order.c', Path(__file__)]
 (a.output / 'inputs.json').write_text(json.dumps({str(x): hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}, indent=2)+'\n')
 for opt in ['0', '2']:
     exe = a.output.resolve() / ('test-O' + opt)

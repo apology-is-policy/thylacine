@@ -1,9 +1,9 @@
 # `gallery` -- the fullscreen inline-media viewer (I-47, HALCYON.md 14.7; the
-# `view --fullscreen` variant). A short-lived native program: decode a
-# recognized image and blit it letterboxed to a fullscreen tapestryd surface
+# `view --fullscreen` variant). A short-lived native program: have a
+# recognized image decoded and blit it letterboxed to a fullscreen tapestryd surface
 # (the DOSBox/Quake client pattern -- rides I-40/I-45, no new compositor code).
-# Decode is REUSED from `view` (the already-audited zune path), never re-rolled,
-# and still runs HERE in the sacrificial process, never in the compositor.
+# The decode is `view`'s: `view-decode`, a process that can reach nothing
+# (docs/BROWSER-IPC-DESIGN.md 10.1), never here and never in the compositor.
 #
 # lib + bin (the view/halcyond pattern): the LIB is the pure display geometry
 # (fit + blit), host-tested via
@@ -18,7 +18,7 @@ license.workspace = true
 
 [features]
 default = ["backend"]
-backend = ["dep:libthyla-rs", "dep:libtapestry", "dep:view"]
+backend = ["dep:libthyla-rs", "dep:libtapestry", "dep:view", "view/backend"]
 
 [lib]
 name = "gallery"
@@ -32,7 +32,6 @@ required-features = ["backend"]
 [dependencies]
 libthyla-rs = { path = "../lib/libthyla-rs", optional = true }
 libtapestry = { path = "../lib/libtapestry", optional = true }
-# The audited decode/sniff brain, reused by the BIN (default-features=false =
-# pure, no backend of its own -- gallery brings the syscalls). Optional + under
+# The sniffing and `confined::decode`, used by the BIN. Optional + under
 # `backend` so the pure lib test pulls nothing.
 view = { path = "../view", default-features = false, optional = true }

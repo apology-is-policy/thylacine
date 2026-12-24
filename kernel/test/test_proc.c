@@ -43,6 +43,7 @@
 #include <thylacine/smp.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/syscall.h>    // PTY-4: SYS_WAIT_PID + the wait flags
+#include <thylacine/territory.h>
 #include <thylacine/thread.h>
 #include <thylacine/vivarium.h>  // #247/F3: the sigtab the exec reset frees
 #include "../../mm/slub.h"      // #247/F3: kzalloc -- a REAL sigtab, so the kfree runs
@@ -2792,7 +2793,8 @@ void test_proc_walk_preorder_and_early_exit(void) {
 // ARCH 7.9.1 part B: only a kill that finds the Proc already terminating forces
 // its final close. The first kill, an exit_group, and every termination that is
 // not a kill (a hangup, EXITKILL, a legate scope's end: the string wrapper)
-// leave the close orderly. Threadless Procs: the bare calls are sound because
+// leave the close orderly. A confined Proc's is forced by the first of either, and by
+// neither its own exit nor a hangup. Threadless Procs: the bare calls are sound because
 // the peer walk and its wakes have nothing to reach.
 void test_proc_kill_forces_final_close(void) {
     struct Proc *a = proc_alloc();
@@ -2836,18 +2838,44 @@ void test_proc_kill_forces_final_close(void) {
     bool e_hangup  = (__atomic_load_n(&e->proc_flags, __ATOMIC_ACQUIRE) &
                       PROC_FLAG_EXIT_CLOSE_FORCED) != 0;
 
+    struct Proc *f = proc_alloc();
+    struct Proc *g = proc_alloc();
+    TEST_ASSERT(f && g, "proc_alloc x2");
+    f->territory = territory_alloc();
+    g->territory = territory_alloc();
+    TEST_ASSERT(f->territory && g->territory, "territory_alloc x2");
+    proc_confine(f);
+    proc_confine(g);
+    proc_group_terminate_code(f, 0, "ok");
+    proc_group_terminate(f, NOTE_SIG_HUP, "hangup");
+    bool f_exit   = (__atomic_load_n(&f->proc_flags, __ATOMIC_ACQUIRE) &
+                     PROC_FLAG_EXIT_CLOSE_FORCED) != 0;
+    proc_group_terminate(f, NOTE_SIG_KILL, "launcher exited");
+    bool f_ended  = (__atomic_load_n(&f->proc_flags, __ATOMIC_ACQUIRE) &
+                     PROC_FLAG_EXIT_CLOSE_FORCED) != 0;
+    int  f_code   = f->group_exit_code;
+    proc_group_kill(g);
+    bool g_first  = (__atomic_load_n(&g->proc_flags, __ATOMIC_ACQUIRE) &
+                     PROC_FLAG_EXIT_CLOSE_FORCED) != 0;
+
     a->state = b->state = c->state = d->state = e->state = PROC_STATE_ZOMBIE;
+    f->state = g->state = PROC_STATE_ZOMBIE;
     proc_free(a);
     proc_free(b);
     proc_free(c);
     proc_free(d);
     proc_free(e);
+    proc_free(f);
+    proc_free(g);
 
     TEST_ASSERT(a_msg && a_msg[0] == 'k', "a kill terminates as \"killed\"");
     TEST_ASSERT(!a_first, "the first kill leaves the final close orderly");
     TEST_ASSERT(a_second, "a kill that finds it terminating forces it");
     TEST_ASSERT(!b_other, "a hangup after an exit does not force it");
     TEST_ASSERT(b_kill, "a kill after an exit forces it");
+    TEST_ASSERT(!f_exit, "a confined Proc's own exit is orderly, a hangup after it too");
+    TEST_ASSERT(f_ended && f_code == 0, "its launcher's end forces it, and the exit's code stands");
+    TEST_ASSERT(g_first, "so does its first kill");
     TEST_EXPECT_EQ(b_code, 0, "and the exit's code stands");
     TEST_ASSERT(!c_wrap, "a second termination through the wrapper never forces");
     TEST_ASSERT(d_closing, "a first kill that finds the final close under way forces it");

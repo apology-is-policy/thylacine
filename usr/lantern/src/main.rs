@@ -295,9 +295,9 @@ const VIEW_REAP_STEP_MS: u32 = 10;
 /// a deck directory included.
 const VIEW: &str = "/bin/view";
 
-/// All `view` needs: the random reference it places a picture under. A decoder
-/// that a hostile picture subverts holds none of lantern's other capabilities;
-/// its identity, namespace and environment are still the presenter's.
+/// All `view` needs: the random reference it places a picture under. The picture
+/// itself is decoded in a process that `view` starts with no capabilities, no
+/// namespace and no environment.
 const VIEW_CAPS: u64 = T_CAP_CSPRNG_READ;
 
 /// Run `view <mode> -` with `picture` as its standard input, and collect its

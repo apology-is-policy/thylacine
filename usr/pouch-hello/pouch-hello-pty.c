@@ -160,6 +160,11 @@ int main(int argc, char **argv)
 	CHECK(rd.ws_row == 24 && rd.ws_col == 80, "winsize readback 80x24");
 
 	/* --- F. the session dance (kernel 89/95/96/97) ----------------- */
+	/* Before it has a session of its own: no leader takes a terminal, and this
+	 * one controls no session, so its foreground is not the caller's to set. */
+	CHECK(ioctl(sfd, TIOCSCTTY, 0) == -1 && errno == EPERM, "TIOCSCTTY without a session is EPERM");
+	CHECK(tcsetpgrp(sfd, 0x7ffffff0) == -1 && errno == ENOTTY, "tcsetpgrp on a terminal not ours is ENOTTY");
+	CHECK(tcgetpgrp(sfd) == -1 && errno == ENOTTY, "tcgetpgrp there is ENOTTY too");
 	long sid = setsid();
 	CHECK(sid > 0, "setsid (SYS_SETSID=89)");
 	CHECK(getsid(0) == (pid_t)sid, "getsid(0) round-trip");
@@ -167,6 +172,8 @@ int main(int argc, char **argv)
 	CHECK(ioctl(sfd, TIOCSCTTY, 0) == 0, "TIOCSCTTY (SYS_TTY_ACQUIRE)");
 	CHECK(tcgetpgrp(sfd) == (pid_t)sid, "tcgetpgrp == leader pgid");
 	CHECK(tcsetpgrp(sfd, (pid_t)sid) == 0, "tcsetpgrp (idempotent re-seat)");
+	CHECK(tcsetpgrp(sfd, 0x7ffffff0) == -1 && errno == EPERM, "tcsetpgrp to a group with nobody in it is EPERM");
+	CHECK(tcgetpgrp(sfd) == (pid_t)sid, "and moves nothing");
 
 	/* --- G. live WINCH through the fg session ---------------------- */
 	struct sigaction sa;

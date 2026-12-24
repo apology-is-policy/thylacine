@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Sun, 22 Mar 2026 18:50:10 -0700
+Subject: [PATCH] vrend: avoid crashing when glTexBuffer is not implemented
+
+---
+ src/vrend/vrend_renderer.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 60072d4..ad12598 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -3780,8 +3780,12 @@ void vrend_set_single_sampler_view(struct vrend_context *ctx,
+             offset *= blsize;
+             size *= blsize;
+             glTexBufferRange(GL_TEXTURE_BUFFER, internalformat, view->texture->gl_id, offset, size);
+-         } else
++         } else if (has_feature(feat_arb_or_gles_ext_texture_buffer)) {
+             glTexBuffer(GL_TEXTURE_BUFFER, internalformat, view->texture->gl_id);
++         } else {
++            virgl_warn("glTexBuffer is not implemented\n");
++            return;
++         }
+       }
+    }
+ 

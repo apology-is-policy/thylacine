@@ -22,9 +22,12 @@
  *                   the file binds a second fid, so 2n are wanted and the
  *                   Proc's share runs out well before its descriptor table.
  *                   (A lock per open would not do: a granted lock drops the
- *                   file from the cache, and the next open holds one fid.) Say
- *                   how many were opened, the lock's errno, and that of an
- *                   O_RDWR open made then; close 8 and reopen as census. */
+ *                   file from the cache, and the next open holds one fid.) Then
+ *                   open it O_RDWR until an open is refused: the refused lock gave
+ *                   the fid of its owner back, so there is room for one. Say how
+ *                   many were opened, the lock's errno, how many O_RDWR opens
+ *                   fitted and what refused the next; close 8 and reopen as
+ *                   census. */
 #include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -102,12 +105,10 @@ int main(int argc, char **argv)
 		int e = fill(argv[1], want, O_RDONLY);
 		struct flock fl = { .l_type = F_RDLCK, .l_whence = SEEK_SET };
 		int le = nfd > 0 && fcntl(fds[nfd - 1], F_SETLK, &fl) != 0 ? errno : 0;
-		int wfd = open(argv[1], O_RDWR);
-		int we = wfd < 0 ? errno : 0;
-		if (wfd >= 0)
-			close(wfd);
-		printf("FDFULL: share: %d opened (errno %d), one lock errno %d, open to write errno %d\n",
-		       nfd, e, le, we);
+		int cached = nfd;
+		int we = fill(argv[1], MAXFD, O_RDWR);
+		printf("FDFULL: share: %d opened (errno %d), one lock errno %d, then %d to write (errno %d)\n",
+		       cached, e, le, nfd - cached, we);
 		reopen_after_closes(argv[1]);
 		fflush(stdout);
 		release();

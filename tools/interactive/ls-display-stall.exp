@@ -6,12 +6,13 @@
 # A scanout command whose deadline passes may still be executed, so from then
 # until a scanout command is accepted the compositor does not know what the
 # device scans. Left alone that is a display showing a screen nobody draws
-# into. This scenario makes it happen, three times, with the stall lever
+# into. This scenario makes it happen, four times, with the stall lever
 # (THYLACINE_TEST_LATCH_DEAD=1, GPU-DESIGN.md 4.5.15: the next synchronous
 # command is executed and then reported as past its deadline), aimed by the
 # host's size: a display event for a host 797 pixels high has the first bind
 # of its mode change stalled, one for a host 787 high has the bind of the
-# switch to direct that follows the change stalled.
+# switch to direct that follows the change stalled, and one for a host 777
+# high has the next command that turns the display off stalled.
 #
 # One boot of the gate image (`tools/build.sh kernel --config ci`), a device
 # of 1280x800:
@@ -39,6 +40,10 @@
 #   D  from the composed state, with nothing stalled: the change begins with
 #      the composed line, the device scans the new screen, the picture on it
 #      changes when something is typed.
+#   E  from a workspace with panes to one with none: nothing is to be shown,
+#      and the command that turns the display off is the one not answered. The
+#      device may still scan the screen. The pass sends the command again and
+#      says so; the first workspace then shows its panes as before.
 #
 # The order of two lines is read with one pattern that is either of them,
 # which matches the one said first; two patterns in a list would be taken in
@@ -126,6 +131,7 @@ proc first_of {good bad what why_bad} {
 }
 set shot_mode   {tapestryd: test-latch-dead: the mode's bind retires past its deadline}
 set shot_switch {tapestryd: test-latch-dead: the bind of the switch to direct retires past its deadline}
+set shot_off    {tapestryd: test-latch-dead: the disable retires past its deadline}
 set injected    {lictor: gpu synchronous command retired past its deadline \(INJECTED stall shot of test-latch-dead\)}
 set asking      {tapestryd: display event \d+: asking the host}
 proc late {mode} { return "tapestryd: scanout composed \\($mode\\) res \\d+ bound, late" }
@@ -249,9 +255,34 @@ wait_dims "1000 640" "D"
 wait_redraw "D"
 lc_pass "display stall: a change from the composed state binds its new screen, and the picture on it changes"
 
+# ---------- E: the command that turns the display off ----------
+tell 1118x777
+follow_expect $asking "E: the event is taken up"
+follow_expect [up 1118x777] "E: the mode is up"
+follow_expect [followed 1118x777] "E: the event is followed"
+wait_dims "1118 777" "E"
+wait_redraw "E"
+arm 0
+set what "E: the empty workspace"
+if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k meta_l+4} err]} {
+    lc_fail "qmp-sendtext -k meta_l+4 failed: $err"
+}
+follow_expect $shot_off "E: the shot is aimed at the disable"
+follow_expect $injected "E: the disable is executed and reported as past its deadline"
+follow_expect {tapestryd: scanout off, late[\r\n]} "E: the disable is sent again"
+arm 1
+set what "E: back to the panes"
+if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k meta_l+1} err]} {
+    lc_fail "qmp-sendtext -k meta_l+1 failed: $err"
+}
+follow_expect {tapestryd: scanout composed \(1118x777\) res \d+ bound[\r\n]} "E: the panes are composed again"
+wait_dims "1118 777" "E, after"
+wait_redraw "E, after"
+lc_pass "display stall: a command to turn the display off that is not answered is sent again, and the panes come back"
+
 file delete -force $ppm
 set what "the shutdown"
 lc_quit
 file delete -force $::env(THYLACINE_VNC_SOCKET)
-lc_pass "ls-display-stall: three binds that were not answered put right, and a change from the composed state"
+lc_pass "ls-display-stall: three binds and a disable that were not answered put right, and a change from the composed state"
 exit 0

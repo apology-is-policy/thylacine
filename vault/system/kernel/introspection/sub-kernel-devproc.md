@@ -21,7 +21,7 @@ design:
   - "docs/IMPERIUM-DESIGN.md section 11.3 item 10"
   - "docs/IDENTITY-DESIGN.md reserved ids (none owns nothing)"
 created: 2026-08-02
-updated: 2026-11-14
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -396,7 +396,8 @@ the bytes mean*, and a monitor or a Linux `/proc` shim breaks if they drift:
 - **A `maps` row's perms end in `s` for memory another address space may map
   too** (`maps_class`'s share flag): a `SHARED_IN` mapping (another Proc's
   memory) and, since 2026-11-14 (operator votes 117 + 119), an
-  `ANON_SHARED` one, the memory a fork shares, whose type word is `shared`.
+  `ANON_SHARED` one, the memory a fork shares, whose type word is `shared`. A waterhole's is
+  `waterhole`, and its mappings are SHARED_IN.
   Every other row ends in `p`. A Linux reader tells `MAP_SHARED` from
   `MAP_PRIVATE` by that letter, so a shared mapping printed `p` would read as
   copy-on-write memory. Witness: `devproc.maps_shared_anon` (a shared and a
@@ -1144,7 +1145,8 @@ difference is a target already terminating: there the kill sets
 `PROC_FLAG_EXIT_CLOSE_FORCED` before its death wake, so a final close waiting
 on a 9P server stops waiting and hands the rest to the closer (ARCH 7.9.1 part
 B, [[sub-kernel-death]]). The debugger-exited and launcher-exited (`exitkill`)
-terminations keep the wrapper: only an explicit kill forces.
+terminations keep the wrapper: only an explicit kill forces, except in a confined
+target, where they force too ([[sub-kernel-death]]).
 
 ## `maps` withholds where the code aliases lie (2026-10-07; B-2b audit F2)
 

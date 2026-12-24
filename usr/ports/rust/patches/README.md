@@ -1,4 +1,4 @@
-# track R -- the R-0/R-1 patch series (re-validated apply-to-pristine 2026-09-21)
+# track R -- the R-0/R-1 patch series (re-validated apply-to-pristine 2026-09-21; Command added 2026-12-22)
 
 Two patches recreate the two out-of-tree forks from pristine sources. BOTH were
 re-validated apply-to-pristine on 2026-09-21 (after R-1 closed): each applies to
@@ -7,17 +7,22 @@ byte-for-byte -- rust-src 13/13 files identical + a forced rebuild produced an
 `r1hello` byte-IDENTICAL to the R-1 witness binary (sha256 1c300f19...); libc
 9/9 files identical to `../libc-thylacine`. See the reproduce recipe below.
 
+2026-12-22: `std::process::Command` (one more rust-src file, and `<spawn.h>` in the
+libc module). Both patches were checked again: each applies to its pristine files
+with no fuzz and no offset, and gives the edited files.
+
 R-0 EXIT REACHED: `std` compiles for `aarch64-unknown-thylacine`.
 
 ## The two patches
 
 - **`libc-0.2.189-thylacine.patch`** (9 files) -- apply to a pristine `libc`
   crate at version **0.2.189**. Adds `src/unix/thylacine/mod.rs` (the module --
-  the larger half, transcribed from the musl aarch64 layers), the
+  the larger half, transcribed from the musl aarch64 layers, with pouch's
+  `<spawn.h>`), the
   `src/unix/mod.rs` family-dispatch arm, the `build.rs` check-cfg entry, and the
   4 `src/new/` tree gate additions (thylacine joins the posix/linux_like pthread
   cfg gates -- an upstream gap: `new/musl/` assumed every musl target is Linux).
-- **`rust-src-thylacine.patch`** (13 files) -- apply with `-p1` from the rust-src
+- **`rust-src-thylacine.patch`** (14 files) -- apply with `-p1` from the rust-src
   ROOT (`.../lib/rustlib/src/rust`). Adds:
   - `library/Cargo.toml` -- `[patch.crates-io] libc = { path = ... }` (build-std
     does NOT honour a patch in the user crate; std's libc must be patched here).
@@ -35,6 +40,10 @@ R-0 EXIT REACHED: `std` compiles for `aarch64-unknown-thylacine`.
     Unsupported (thylacine has no /proc/self/exe yet).
   - `library/std/src/sys/args/unix.rs` -- `thylacine` in the argc/argv `imp`
     list (pouch passes argc/argv to `_start`).
+  - `library/std/src/sys/process/unix/unix.rs` -- `Command` over `posix_spawn`,
+    the only way to start a program here: thylacine joins the systems whose
+    `posix_spawn` std uses, `do_fork` and `do_exec` answer Unsupported, and a
+    `PATH` set for the child is searched by a loop over `posix_spawn`.
 
 ## Recreate the forks (fresh machine)
 

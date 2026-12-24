@@ -387,8 +387,10 @@ impl Repl {
         // its own group so ^C does not also terminate the waiting parent tool.
         let mut foreground = unsafe { libthyla_rs::t_tty_get_fg(0) };
         let own_pgid = if foreground >= 0 {
-            // The parent shell seats its job after the spawn; a nested shell
-            // that samples once can read the PARENT's group and refuse itself.
+            // ut's own jobs have the terminal from birth, but a parent that hands it
+            // over after the start (as a fork-and-exec shell may) can be late: a
+            // nested shell that samples once would read the PARENT's group and
+            // refuse itself.
             // A background start never converges and is refused at the bound.
             let mut group = unsafe { libthyla_rs::t_getpgid(0) };
             for _ in 0..50 {

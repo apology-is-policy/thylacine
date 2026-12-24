@@ -3,10 +3,12 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
@@ -31,14 +33,15 @@ use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
     MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLSamplerDescriptor,
-    MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect, MTLSize, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureUsage,
-    MTLViewport,
+    MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect, MTLSize, MTLStorageMode,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureSwizzle, MTLTextureSwizzleChannels,
+    MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalDrawable, CAMetalLayer};
 
 use crate::display::{pixels, Display, Input, Order, Pixels, Place, Pointer, Rect, UiInfo};
 use crate::keymap;
+use crate::surfaces::{Frame, Surface};
 
 const SHADERS: &str = r#"
 #include <metal_stdlib>
@@ -68,12 +71,31 @@ struct Renderer {
     nearest: Retained<ProtocolObject<dyn MTLSamplerState>>,
     linear: Retained<ProtocolObject<dyn MTLSamplerState>>,
     layer: Retained<CAMetalLayer>,
-    texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    texture: Option<Texture>,
+    frame: Option<Arc<Frame>>, // whose the texture is, if it is a surface's
+    surfaces: Vec<(Arc<Surface>, Texture)>,
     serial: u64,
     tex_size: (u32, u32),
     tex_order: Order,
     drawable_size: (u32, u32),
-    mapped: bool, // whether the last upload read QEMU's memory or a copy it sent
+    way: Way,
+}
+
+// How the picture came here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    Messages, // in what QEMU sent
+    Mapped,   // read from QEMU's memory
+    Surface,  // not copied: the texture is what OpenGL drew into
+}
+impl Way {
+    fn said(self) -> &'static str {
+        match self {
+            Way::Messages => "in the messages",
+            Way::Mapped => "mapped",
+            Way::Surface => "on a surface",
+        }
+    }
 }
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -534,11 +556,13 @@ impl Renderer {
             linear,
             layer,
             texture: None,
+            frame: None,
+            surfaces: Vec::new(),
             serial: 0,
             tex_size: (0, 0),
             tex_order: Order::Bgrx,
             drawable_size: (0, 0),
-            mapped: false,
+            way: Way::Messages,
         })
     }
 
@@ -553,6 +577,47 @@ impl Renderer {
         };
         d.setSwizzle(swizzle(order));
         self.device.newTextureWithDescriptor(&d)
+    }
+
+    // The texture that is a surface. One is made for each surface, once; those of surfaces that
+    // nobody else has any more are let go of.
+    fn texture_of(&mut self, surface: &Arc<Surface>) -> Option<Texture> {
+        if let Some((_, texture)) = self.surfaces.iter().find(|(s, _)| Arc::ptr_eq(s, surface)) {
+            return Some(texture.clone());
+        }
+        self.surfaces.retain(|(s, _)| Arc::strong_count(s) > 1);
+        let io = surface.io();
+        let d = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::BGRA8Unorm,
+                io.width(),
+                io.height(),
+                false,
+            )
+        };
+        d.setStorageMode(MTLStorageMode::Shared);
+        let texture = self
+            .device
+            .newTextureWithDescriptor_iosurface_plane(&d, io, 0)?;
+        self.surfaces.push((surface.clone(), texture.clone()));
+        Some(texture)
+    }
+
+    // Show a frame where it is. Letting go of the one before it gives its surface back to QEMU,
+    // as soon as the graphics chip has done with it too (`present`).
+    fn show_frame(&mut self, frame: Arc<Frame>, size: (u32, u32), serial: u64) -> bool {
+        if self.frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &frame)) {
+            return false;
+        }
+        let had = self.texture.is_some();
+        self.texture = self.texture_of(&frame.surface);
+        self.serial = serial;
+        self.tex_order = Order::Bgrx;
+        self.way = Way::Surface;
+        let shown = self.texture.is_some();
+        self.tex_size = if shown { size } else { (0, 0) };
+        self.frame = shown.then_some(frame);
+        had || shown
     }
 
     // Bring the texture up to the scanout. Returns whether anything changed on screen.
@@ -573,11 +638,26 @@ impl Renderer {
             s.damage = None;
             self.serial = 0;
             self.tex_size = (0, 0);
+            self.frame = None;
             return self.texture.take().is_some();
         };
-        let fresh = sc.serial != self.serial || self.texture.is_none();
-        let fits = self.tex_size == (sc.w, sc.h) && self.tex_order == sc.order;
-        if fresh && (!fits || self.texture.is_none()) {
+        if let Pixels::Surface(frame) = &sc.pixels {
+            let (frame, size, serial) = (frame.clone(), (sc.w, sc.h), sc.serial);
+            s.damage = None;
+            drop(s);
+            let changed = self.show_frame(frame, size, serial);
+            stats.uploads += changed as u64;
+            return changed;
+        }
+        // A surface's texture is the helper's to draw into, and nothing is copied over it.
+        let fits = self.texture.is_some()
+            && self.frame.is_none()
+            && self.tex_size == (sc.w, sc.h)
+            && self.tex_order == sc.order;
+        // A machine that is started again counts its scanouts from one, so the number alone may be
+        // that of the last machine's.
+        let fresh = sc.serial != self.serial || !fits;
+        if !fits {
             // A texture is made with the lock released: QEMU waits on the display thread, for a
             // second at most, while it hands over a scanout, and gives up sharing its memory for
             // good if it is not answered. What the making costs is not added to that wait.
@@ -595,6 +675,7 @@ impl Renderer {
             self.tex_size = if made.is_some() { (w, h) } else { (0, 0) };
             self.tex_order = order;
             self.texture = made;
+            self.frame = None;
             if self.texture.is_none() {
                 return had;
             }
@@ -626,19 +707,24 @@ impl Renderer {
             return false;
         }
         let stride = sc.stride as usize;
-        self.mapped = matches!(sc.pixels, Pixels::Mapped(_));
-        let copied = match &sc.pixels {
+        let (way, copied) = match &sc.pixels {
             // A mapping outlives the lock through its own reference, so the display thread (and with it
             // QEMU's main loop) is not held for the length of the copy.
             Pixels::Mapped(region) => {
                 let region = region.clone();
                 drop(s);
                 // SAFETY: the mapping is `len` bytes and lives until `region` is dropped below.
-                unsafe { replace(tex, region.as_ptr(), region.len(), stride, r) }
+                let copied = unsafe { replace(tex, region.as_ptr(), region.len(), stride, r) };
+                (Way::Mapped, copied)
             }
-            // SAFETY: the buffer cannot change or move while the lock is held.
-            Pixels::Owned(buf) => unsafe { replace(tex, buf.as_ptr(), buf.len(), stride, r) },
+            Pixels::Owned(buf) => {
+                // SAFETY: the buffer cannot change or move while the lock is held.
+                let copied = unsafe { replace(tex, buf.as_ptr(), buf.len(), stride, r) };
+                (Way::Messages, copied)
+            }
+            Pixels::Surface(_) => return false, // shown above, and not copied
         };
+        self.way = way;
         if !copied {
             return false;
         }
@@ -782,6 +868,9 @@ impl Renderer {
             return false;
         };
         self.draw(&cmd, &drawable.texture(), self.drawable_size);
+        if let Some(frame) = &self.frame {
+            hold_until_done(&cmd, frame.clone());
+        }
         cmd.presentDrawable(ProtocolObject::from_ref(&*drawable));
         cmd.commit();
         true
@@ -831,8 +920,19 @@ impl Renderer {
     }
 }
 
+// Keep a frame until the graphics chip has done what is in `cmd`, which reads it.
+fn hold_until_done(cmd: &ProtocolObject<dyn MTLCommandBuffer>, frame: Arc<Frame>) {
+    let frame = Mutex::new(Some(frame));
+    let done = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        frame.lock().unwrap().take();
+    });
+    // SAFETY: a block, which the command buffer keeps a reference of its own to. It is run on a
+    // thread of Metal's, and what it holds may be let go of on any.
+    unsafe { cmd.addCompletedHandler(RcBlock::as_ptr(&done)) };
+}
+
 pub struct Ivars {
-    display: Display,
+    display: RefCell<Rc<Display>>, // another one from `show` on
     renderer: RefCell<Option<Renderer>>,
     link: OnceCell<Retained<CADisplayLink>>,
     held: RefCell<keymap::Held>,
@@ -869,6 +969,7 @@ pub struct Options {
     pub scripted_bar: bool, // one second in, the content set a point past the scanout each way; then clicks on the picture's corners and on the bars
     pub scripted_capture: bool, // one second in, the pointer captured (the Mac's is left alone: the window is not key), moved, clicked, scrolled and let go
     pub scripted_click: Option<(u32, u32)>, // one second in, the pointer to the middle of the picture; half a second on, a left click on this guest pixel; half a second on, the pointer to the last pixel
+    pub scripted_hold: bool, // one second in, Shift goes down; a second and a half on, it comes up
     pub scripted_captured_click: Option<(u32, u32, i32, i32)>, // one second in, the pointer to this guest pixel; half a second on, captured and moved this many guest pixels; half a second on, a left click
 }
 
@@ -939,6 +1040,12 @@ define_class!(
 
         #[unsafe(method(clickLast:))]
         fn click_last(&self, _timer: &NSTimer) { self.scripted_click(2); }
+
+        #[unsafe(method(holdKey:))]
+        fn hold_key(&self, _timer: &NSTimer) { self.key(0x38, true); }
+
+        #[unsafe(method(letKeyGo:))]
+        fn let_key_go(&self, _timer: &NSTimer) { self.key(0x38, false); }
 
         #[unsafe(method(captureScript:))]
         fn capture_script(&self, _timer: &NSTimer) { self.scripted_capture(); }
@@ -1058,7 +1165,43 @@ define_class!(
     }
 );
 
+impl Ivars {
+    fn display(&self) -> Rc<Display> {
+        self.display.borrow().clone()
+    }
+}
+
 impl GuestView {
+    // Show another machine from here on: one that was started in the place of one that ended. That
+    // one's keys and buttons are held by nobody any more, and the new one has been told no size.
+    pub fn show(&self, display: Display) {
+        let iv = self.ivars();
+        self.capture(false);
+        iv.held.take();
+        iv.pressed.take();
+        iv.told.set(None);
+        display.dirty.store(true, Ordering::Release);
+        display.pointer_dirty.store(true, Ordering::Release);
+        iv.display.replace(Rc::new(display));
+        self.tell_size();
+    }
+
+    // The machine has been told all it needs before its guest starts.
+    pub fn run_machine(&self) {
+        self.send(Input::Run);
+    }
+
+    // The machine's end, asked for: its power is cut, and QEMU has a moment to finish its writes.
+    pub fn halt_machine(&self) {
+        self.send(Input::Halt);
+        self.why_ended();
+    }
+
+    // Why the machine ended, in QEMU's word for it, if it said.
+    pub fn why_ended(&self) -> Option<String> {
+        self.ivars().display().ended(Duration::from_secs(6))
+    }
+
     pub fn new(
         mtm: MainThreadMarker,
         frame: NSRect,
@@ -1067,7 +1210,7 @@ impl GuestView {
     ) -> Result<Retained<Self>, String> {
         let renderer = Renderer::new()?;
         let this = Self::alloc(mtm).set_ivars(Ivars {
-            display,
+            display: RefCell::new(Rc::new(display)),
             renderer: RefCell::new(Some(renderer)),
             link: OnceCell::new(),
             held: RefCell::new(keymap::Held::default()),
@@ -1171,12 +1314,22 @@ impl GuestView {
                 }
             }
         }
-        if this.ivars().opts.scripted_click.is_some() {
-            for (secs, step) in [
-                (1.0, sel!(clickMiddle:)),
-                (1.5, sel!(clickPress:)),
-                (2.0, sel!(clickLast:)),
-            ] {
+        let opts = &this.ivars().opts;
+        for (asked, steps) in [
+            (
+                opts.scripted_click.is_some(),
+                &[
+                    (1.0, sel!(clickMiddle:)),
+                    (1.5, sel!(clickPress:)),
+                    (2.0, sel!(clickLast:)),
+                ][..],
+            ),
+            (
+                opts.scripted_hold,
+                &[(1.0, sel!(holdKey:)), (2.5, sel!(letKeyGo:))],
+            ),
+        ] {
+            for &(secs, step) in steps.iter().filter(|_| asked) {
                 unsafe {
                     NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
                         secs,
@@ -1274,7 +1427,7 @@ impl GuestView {
     fn scripted_bar_size(&self) {
         let iv = self.ivars();
         if let Some(r) = iv.renderer.borrow_mut().as_mut() {
-            r.upload(&iv.display, &mut iv.stats.borrow_mut());
+            r.upload(&iv.display(), &mut iv.stats.borrow_mut());
         }
         let (tw, th) = iv
             .renderer
@@ -1354,7 +1507,7 @@ impl GuestView {
         // The script does not wait for a frame to bring the picture: with the Mac's display
         // asleep none comes.
         if let Some(r) = iv.renderer.borrow_mut().as_mut() {
-            r.upload(&iv.display, &mut iv.stats.borrow_mut());
+            r.upload(&iv.display(), &mut iv.stats.borrow_mut());
         }
         let Some((rect, _, (tw, th))) = self.picture() else {
             eprintln!("scripted: no scanout, the pointer is not tried");
@@ -1456,7 +1609,7 @@ impl GuestView {
             return;
         };
         if let Some(r) = iv.renderer.borrow_mut().as_mut() {
-            r.upload(&iv.display, &mut iv.stats.borrow_mut());
+            r.upload(&iv.display(), &mut iv.stats.borrow_mut());
         }
         let Some((rect, scale, (tw, th))) = self.picture() else {
             eprintln!("scripted: no scanout, the captured pointer is not tried");
@@ -1529,7 +1682,7 @@ impl GuestView {
         let iv = self.ivars();
         // The script does not wait for a frame to bring the picture.
         if let Some(r) = iv.renderer.borrow_mut().as_mut() {
-            r.upload(&iv.display, &mut iv.stats.borrow_mut());
+            r.upload(&iv.display(), &mut iv.stats.borrow_mut());
         }
         let (Some(window), Some((rect, scale, (tw, th)))) = (self.window(), self.picture()) else {
             eprintln!("scripted: no scanout, the captured pointer is not tried");
@@ -1537,7 +1690,7 @@ impl GuestView {
         };
         // A pointer as the guest would define one and where it would have it: three colours,
         // white, a clear pixel, and a colour at half strength with its alpha multiplied in.
-        iv.display.define_pointer(
+        iv.display().define_pointer(
             3,
             2,
             1,
@@ -1547,8 +1700,8 @@ impl GuestView {
                 255, 255, 255, 255, 30, 20, 10, 0, 20, 50, 100, 128, // white, clear, half
             ],
         );
-        iv.display.show_pointer(true);
-        iv.display.place_pointer(100, 60);
+        iv.display().show_pointer(true);
+        iv.display().place_pointer(100, 60);
         let wn = window.windowNumber();
         let none = NSEventModifierFlags::empty();
         let middle = self.convertPoint_toView(
@@ -1672,11 +1825,11 @@ impl GuestView {
         }
     }
 
-    // Quit: what is held is let go of, and the releases are given a moment to reach QEMU. It lifts
-    // the keys itself when the app goes away, and not the buttons.
+    // Quit: what is held is let go of, and the releases are given a moment to reach QEMU, which
+    // lets go of nothing by itself when the app goes away.
     pub fn part(&self) {
         self.release_keys();
-        self.ivars().display.drain(Duration::from_millis(500));
+        self.ivars().display().drain(Duration::from_millis(500));
     }
 
     // Every event, a click and a scroll as much as a key, says which modifiers are down. One the
@@ -1695,7 +1848,7 @@ impl GuestView {
     }
 
     fn send(&self, ev: Input) {
-        self.ivars().display.input.send(ev).ok();
+        self.ivars().display().input.send(ev).ok();
     }
 
     // `code` is the event's key code. Where that key is depends on the keyboard, and is settled
@@ -1742,12 +1895,13 @@ impl GuestView {
         let scale = picture.map_or(0.0, |(_, s, _)| s);
         let cursor = {
             let mut worn = iv.worn.borrow_mut();
-            let news = iv.display.pointer_dirty.swap(false, Ordering::AcqRel);
+            let news = iv.display().pointer_dirty.swap(false, Ordering::AcqRel);
             if !news && scale == worn.scale {
                 return;
             }
             if news {
-                let s = iv.display.shared.lock().unwrap();
+                let display = iv.display();
+                let s = display.shared.lock().unwrap();
                 worn.image = s.pointer.clone();
                 worn.on = s.pointer_on;
             }
@@ -1886,7 +2040,7 @@ impl GuestView {
         if !iv.seized.replace(false) {
             return;
         }
-        let at = match iv.display.shared.lock() {
+        let at = match iv.display().shared.lock() {
             Ok(s) => s.pointer_at,
             Err(e) => e.into_inner().pointer_at,
         };
@@ -1999,12 +2153,12 @@ impl GuestView {
     fn scripted_input(&self) {
         let iv = self.ivars();
         if let Some(r) = iv.renderer.borrow_mut().as_mut() {
-            r.upload(&iv.display, &mut iv.stats.borrow_mut());
+            r.upload(&iv.display(), &mut iv.stats.borrow_mut());
         }
         // A pointer as the guest would define one: three colours, white, a clear pixel whose colour
         // must not show, and a colour at half strength with its alpha multiplied in, which comes
         // out one way if it is taken so and another if the alpha is applied to it again. B, G, R, A.
-        iv.display.define_pointer(
+        iv.display().define_pointer(
             3,
             2,
             1,
@@ -2014,7 +2168,7 @@ impl GuestView {
                 255, 255, 255, 255, 30, 20, 10, 0, 20, 50, 100, 128, // white, clear, half
             ],
         );
-        iv.display.show_pointer(true);
+        iv.display().show_pointer(true);
         let Some(window) = self.window() else {
             eprintln!("scripted: no window");
             return;
@@ -2282,10 +2436,10 @@ impl GuestView {
 
     // The end of a timed run: bring the texture up to date whether or not a frame was ever due, write
     // what the pipeline makes of it, and leave.
-    fn finish(&self) {
+    pub fn finish(&self) {
         let iv = self.ivars();
         if let Some(r) = iv.renderer.borrow_mut().as_mut() {
-            r.upload(&iv.display, &mut iv.stats.borrow_mut());
+            r.upload(&iv.display(), &mut iv.stats.borrow_mut());
         }
         // A display that sleeps gives no ticks, so the pointer is brought up to date here as well,
         // and with it what is drawn of the guest's own.
@@ -2334,11 +2488,7 @@ impl GuestView {
                 iv.presented.get(),
                 r.tex_size.0,
                 r.tex_size.1,
-                if r.mapped {
-                    "mapped"
-                } else {
-                    "in the messages"
-                },
+                r.way.said(),
                 pointer
             );
             if iv.opts.print_stats {
@@ -2391,7 +2541,7 @@ impl GuestView {
             (true, Ok(worn)) if worn.on => worn
                 .image
                 .clone()
-                .map(|image| (image, iv.display.shared.lock().unwrap().pointer_at)),
+                .map(|image| (image, iv.display().shared.lock().unwrap().pointer_at)),
             _ => None,
         };
         r.set_pointer(drawn.as_ref().map(|(image, at)| (image, *at)))
@@ -2416,8 +2566,8 @@ impl GuestView {
             changed = true;
         }
         let mut stats = iv.stats.borrow_mut();
-        if iv.display.dirty.swap(false, Ordering::AcqRel) {
-            changed |= r.upload(&iv.display, &mut stats);
+        if iv.display().dirty.swap(false, Ordering::AcqRel) {
+            changed |= r.upload(&iv.display(), &mut stats);
         }
         changed |= self.draw_pointer(r);
         if changed {
@@ -2459,7 +2609,8 @@ impl GuestView {
 mod tests {
     use super::{
         button_code, fit, guest_motion, guest_pixel, lag_said, notches, place, pointer_scale,
-        replace, stale_at, stamp, uptime, Lag, Renderer, Stats, LAG_MOST, LAG_SPAN, STALE_WITHIN,
+        replace, stale_at, stamp, uptime, Lag, Renderer, Stats, Way, LAG_MOST, LAG_SPAN,
+        STALE_WITHIN,
     };
     use crate::display::{pixels, Display, Order, Pointer, Rect};
     use objc2::runtime::ProtocolObject;
@@ -2772,17 +2923,26 @@ mod tests {
             0
         );
         let frame = unsafe { (base as *mut u8).add(page - need) };
-        // That a read of the very next byte does fault, shown by a child that makes one and dies of it.
+        // That a read of the very next byte does fault, shown by a child that makes one. It takes the
+        // signal itself: one that dies of it leaves a crash report in the person's log.
+        extern "C" fn faulted(_: libc::c_int) {
+            unsafe { libc::_exit(3) }
+        }
         let child = unsafe { libc::fork() };
         assert!(child >= 0);
         if child == 0 {
-            let byte = unsafe { std::ptr::read_volatile(frame.add(need)) };
-            unsafe { libc::_exit(byte as i32 & 1) };
+            let faulted = faulted as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            unsafe {
+                libc::signal(libc::SIGBUS, faulted);
+                libc::signal(libc::SIGSEGV, faulted);
+                let byte = std::ptr::read_volatile(frame.add(need));
+                libc::_exit(byte as i32 & 1);
+            }
         }
         let mut status = 0;
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
         assert!(
-            libc::WIFSIGNALED(status),
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 3,
             "the byte past the frame was readable"
         );
         let paint = |add: u8| {
@@ -3187,6 +3347,92 @@ mod tests {
         assert!(!r.upload_with(&display, &mut stats, |_, _, _, _| None));
         assert!(r.upload(&display, &mut stats));
         assert_eq!((r.tex_size, r.serial), ((8, 4), 4));
+    }
+
+    #[test]
+    fn a_frame_on_a_surface_is_shown_where_it_is_and_given_back_when_it_is_done_with() {
+        use crate::surfaces::tests::{all_are, surface, write};
+        use crate::surfaces::Frame;
+        let Ok(mut r) = Renderer::new() else {
+            eprintln!("no Metal device: not tried");
+            return;
+        };
+        let (display, _sent) = Display::detached();
+        let mut stats = Stats::default();
+        let (back, given_back) = std::sync::mpsc::channel();
+        let given = || given_back.try_iter().collect::<Vec<u32>>();
+        let frame = |id: u32, s: &Arc<_>| Frame::new(id, Arc::clone(s), back.clone());
+        let picture = |v: u8| vec![v; 16 * 8 * 4];
+        let one = Arc::new(surface(16, 8, 0x11));
+        let two = Arc::new(surface(16, 8, 0x22));
+
+        display.set_frame(frame(1, &one), 16, 8);
+        assert!(r.upload(&display, &mut stats));
+        assert_eq!((r.tex_size, r.way), ((16, 8), Way::Surface));
+        let shown = r.texture.clone().unwrap();
+        assert_eq!(read(&shown, 16, 8), picture(0x11));
+        assert_eq!(stats.upload_px, 0);
+        // The same frame looked at again is no news.
+        assert!(!r.upload(&display, &mut stats));
+
+        // The chip still reads the first when the second takes its place on the glass: the first
+        // goes back when the chip is done, and not before.
+        let cmd = r.queue.commandBuffer().unwrap();
+        super::hold_until_done(&cmd, r.frame.clone().unwrap());
+        display.set_frame(frame(2, &two), 16, 8);
+        assert!(given().is_empty());
+        assert!(r.upload(&display, &mut stats));
+        assert_eq!(read(r.texture.as_ref().unwrap(), 16, 8), picture(0x22));
+        assert!(given().is_empty());
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        let long = std::time::Duration::from_secs(20);
+        assert_eq!(given_back.recv_timeout(long), Ok(1));
+
+        // What is drawn into a surface that comes again is what its texture has, with no other made.
+        write(&one, 0x33);
+        display.set_frame(frame(1, &one), 16, 8);
+        assert!(r.upload(&display, &mut stats));
+        assert!(std::ptr::eq(&*shown, &**r.texture.as_ref().unwrap()));
+        assert_eq!(read(&shown, 16, 8), picture(0x33));
+        assert_eq!(given(), [2]);
+
+        // A plain scanout of the same size is copied, and not into the surface.
+        display.set_owned(16, 8, Order::Bgrx, picture(0x44));
+        assert!(r.upload(&display, &mut stats));
+        assert_eq!(r.way, Way::Messages);
+        assert_eq!(read(r.texture.as_ref().unwrap(), 16, 8), picture(0x44));
+        assert_eq!(given(), [1]);
+        assert!(all_are(&one, 0x33));
+
+        // A size later the textures of surfaces that are gone are gone too.
+        drop((one, two));
+        let three = Arc::new(surface(32, 8, 0x55));
+        display.set_frame(frame(3, &three), 32, 8);
+        assert!(r.upload(&display, &mut stats));
+        assert_eq!((r.tex_size, r.surfaces.len()), ((32, 8), 1));
+        // And a screen that is off lets go of the last.
+        display.shared.lock().unwrap().scanout = None;
+        assert!(r.upload(&display, &mut stats));
+        assert!(r.texture.is_none());
+        assert_eq!(given(), [3]);
+    }
+
+    #[test]
+    fn a_scanout_of_another_machine_is_not_taken_for_the_last_ones_by_its_number() {
+        let Ok(mut r) = Renderer::new() else {
+            eprintln!("no Metal device: not tried");
+            return;
+        };
+        let mut stats = Stats::default();
+        let frame = |w: u32, h: u32, v: u8| vec![v; (w * h * 4) as usize];
+        for (w, h, v) in [(4, 2, 0x11), (8, 4, 0x22), (8, 4, 0x33)] {
+            let (display, _sent) = Display::detached();
+            display.set_owned(w, h, Order::Bgrx, frame(w, h, v));
+            assert!(r.upload(&display, &mut stats));
+            assert_eq!((r.tex_size, r.serial), ((w, h), 1));
+            assert_eq!(read(r.texture.as_ref().unwrap(), w, h), frame(w, h, v));
+        }
     }
 
     // What the scripts stand on when they make an event on one side of a change of hands: an

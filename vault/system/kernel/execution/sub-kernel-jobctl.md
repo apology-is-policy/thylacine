@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md section 4"]
 created: 2026-08-03
-updated: 2026-11-12
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -457,15 +457,14 @@ note table; the stop taken later at the EL0 return tail is the mask rung's.
 The line says `held` only while the
 program leads a group of its own and that group is the terminal's foreground
 group (`tcgetpgrp`), and the scenario types its key after reading one, so the
-key is typed at a job that can take it. The shell spawns a job,
-puts it in a group and then hands it the terminal, and a key typed before the
-last of those reaches the shell: `pty-4.exp` and `item10-ctrlc.exp` wait the
-same way on `debug-child fgtick` (`lc_expect_fgtick`). The group must be the
-program's own because a job is born in the shell's group, which holds the
-terminal (no spawn call takes a birth group; the shell's `setpgid` follows the
-spawn): "my group is the foreground group" is true before the handoff, false
-in the middle of it and true after it, and a tick from the first of those
-would be followed by a key typed in the second. `pty-4.exp` holds the token to
+key is typed at a job that can take it. A foreground job of ut's is born in its
+own group with the terminal (`SPAWN_EXT_JOB`, `docs/PTY-DESIGN.md` 4.1), so its
+first line says `held`; `pty-4.exp` and `item10-ctrlc.exp` wait the same way on
+`debug-child fgtick` (`lc_expect_fgtick`). The group must be the program's own
+for a shell that places a job after starting it: there "my group is the
+foreground group" is true before the handoff, false in the middle of it and
+true after it, and a tick from the first of those would be followed by a key
+typed in the second. `pty-4.exp` holds the token to
 its meaning with a job started in the background, which must write none until
 `fg`. The shell gives a background job a pipe for fd 0, so `debug-child fgtick`
 asks the terminal through the first of fd 0, 1 and 2 that reaches it, and

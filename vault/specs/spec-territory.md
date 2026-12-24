@@ -27,9 +27,10 @@ cfgs:
   - "territory_buggy_self_mount.cfg -- a point's own directory mounted at it as an ordinary member (NoSelfMount)"
   - "territory_buggy_cover_file.cfg -- KERNEL_MOUNTS: an ordered kernel mount at a file point grows a covered member (NoCoveredFile)"
   - "territory_buggy_emount.cfg -- SYS_MOUNT's type check is missing, so a mount reaches the file point (NoMemberAtFile)"
-gate: "specs/check-territory.sh -- runs all twenty-two, pins the four clean distinct-state counts, and asserts WHICH invariant each buggy cfg violates (one worker, so the attribution is deterministic). Re-run it for ANY change to a mount-table / root_spoor mutation site (mount, unmount, the reposition arm, chroot, pivot_root, clone, final release) or to the union walk, listing, create or remove selection."
+  - "territory_buggy_drop_keeps_mounts.cfg -- the root goes and the mounts stay (DropShedsAll, a property of the step)"
+gate: "specs/check-territory.sh -- runs all twenty-three, pins the four clean distinct-state counts, and asserts WHICH invariant each buggy cfg violates (one worker, so the attribution is deterministic). Re-run it for ANY change to a mount-table / root_spoor mutation site (mount, unmount, the reposition arm, chroot, pivot_root, clone, final release) or to the union walk, listing, create or remove selection."
 created: 2026-08-01
-updated: 2026-10-19
+updated: 2026-12-22
 ---
 ## Abstraction
 
@@ -82,6 +83,7 @@ unreduced, so their traces read directly.
 | `Reposition` | `mount`'s #219 / F6 reposition arm: an existing member moves, and no covered entry is added |
 | `Unmount` | `unmount`'s unlink + the deferred release (`mount_dead_release`: `path_unref`, `spoor_clunk`, the frees); the covered entry is never removed by name and leaves with the last mounted member |
 | `Chroot` | `territory_chroot` AND `territory_pivot_root` — the same state transition under two preconditions |
+| `DropRoot` | `territory_drop_root`, from `proc_confine` on a child nobody can reach yet: the root and every mount go, with their references |
 | `ForkClone` | `territory_clone` (mount refs + root ref; the `mp_path` and `dot_path` copies are beneath the model) |
 | `WalkSel` / `ReaddirSel` / `CreateSel` / `RemoveSel` | `kernel/stalk.c`'s union walk, the union readdir merge, `stalk_union_create_member` and `stalk_union_member_holding` |
 | `BuggyDestroyLeak` | the counterexample to `territory_unref`'s final-release loop |
@@ -109,6 +111,10 @@ the data model — every action touches one Proc's slot — so a buggy variant
 that updated two Procs in one step would need a temporal property to catch.
 When RFNAMEG lands ([[seam-rfnameg-shared-territory]]) the sharing becomes
 real and Isolation must become a checked invariant.
+
+**What a Proc without a root may do is not modeled.** `DropRoot` says that nothing of the parent's
+namespace stays. That the Proc runs no file as code, makes no child and ends with its parent is the
+Proc's (`PROC_FLAG_CONFINED`, [[sub-kernel-proc]]), and its tests are `spawn_root.*`.
 
 **Neither lock is modeled.** `ns_lock` and `dot_lock` serialize what the model
 treats as atomic actions. The RW-4 SA-F1 race ([[fnd-rw4-sa-f1]]) — a peer

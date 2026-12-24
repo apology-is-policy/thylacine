@@ -312,3 +312,180 @@ diff --color -ruN a/library/std/src/sys/fd/unix.rs b/library/std/src/sys/fd/unix
          )))
      }
  
+--- a/library/std/src/sys/process/unix/unix.rs
++++ b/library/std/src/sys/process/unix/unix.rs
+@@ -179,11 +179,23 @@
+     #[cfg(any(target_os = "tvos", target_os = "watchos"))]
+     unsafe fn do_fork(&mut self) -> Result<pid_t, io::Error> {
+         return Err(Self::ERR_APPLE_TV_WATCH_NO_FORK_EXEC);
++    }
++
++    #[cfg(target_os = "thylacine")]
++    const ERR_NO_FORK_EXEC: Error = io::const_error!(
++        ErrorKind::Unsupported,
++        "this target has no `fork` and no `exec`, and `posix_spawn` cannot do what this `Command` asks",
++    );
++
++    #[cfg(target_os = "thylacine")]
++    unsafe fn do_fork(&mut self) -> Result<pid_t, io::Error> {
++        Err(Self::ERR_NO_FORK_EXEC)
+     }
+ 
+     // Attempts to fork the process. If successful, returns Ok((0, -1))
+     // in the child, and Ok((child_pid, -1)) in the parent.
+     #[cfg(not(any(
++        target_os = "thylacine",
+         target_os = "watchos",
+         target_os = "tvos",
+         target_os = "nto",
+@@ -279,7 +291,7 @@
+     // allocation). Instead we just close it manually. This will never
+     // have the drop glue anyway because this code never returns (the
+     // child will either exec() or invoke libc::exit)
+-    #[cfg(not(any(target_os = "tvos", target_os = "watchos")))]
++    #[cfg(not(any(target_os = "tvos", target_os = "watchos", target_os = "thylacine")))]
+     unsafe fn do_exec(
+         &mut self,
+         stdio: ChildPipes,
+@@ -423,6 +435,15 @@
+         return Err(Self::ERR_APPLE_TV_WATCH_NO_FORK_EXEC);
+     }
+ 
++    #[cfg(target_os = "thylacine")]
++    unsafe fn do_exec(
++        &mut self,
++        _stdio: ChildPipes,
++        _maybe_envp: Option<&CStringArray>,
++    ) -> Result<!, io::Error> {
++        Err(Self::ERR_NO_FORK_EXEC)
++    }
++
+     #[cfg(not(any(
+         target_os = "freebsd",
+         target_os = "illumos",
+@@ -432,6 +453,7 @@
+         target_os = "qnx",
+         target_vendor = "apple",
+         target_os = "cygwin",
++        target_os = "thylacine",
+     )))]
+     fn posix_spawn(
+         &mut self,
+@@ -452,6 +474,7 @@
+         target_os = "qnx",
+         target_vendor = "apple",
+         target_os = "cygwin",
++        target_os = "thylacine",
+     ))]
+     fn posix_spawn(
+         &mut self,
+@@ -468,7 +491,9 @@
+ 
+         if self.get_gid().is_some()
+             || self.get_uid().is_some()
+-            || (self.env_saw_path() && !self.program_is_path())
++            || (self.env_saw_path()
++                && !self.program_is_path()
++                && !cfg!(target_os = "thylacine"))
+             || !self.get_closures().is_empty()
+             || self.get_groups().is_some()
+             || self.get_chroot().is_some()
+@@ -601,6 +626,56 @@
+             }
+         }
+ 
++        /// `posix_spawnp` with the `PATH` of `envp`, the child's. On other systems the forked
++        /// child's `execvp` does this. A `posix_spawn` that fails makes no child, so its loop
++        /// can run here: a miss goes on to the next place, any other failure is the answer.
++        #[cfg(target_os = "thylacine")]
++        unsafe extern "C" fn spawn_in_child_path(
++            pid: *mut pid_t,
++            file: *const libc::c_char,
++            file_actions: *const libc::posix_spawn_file_actions_t,
++            attrp: *const libc::posix_spawnattr_t,
++            argv: *const *mut libc::c_char,
++            envp: *const *mut libc::c_char,
++        ) -> libc::c_int {
++            use crate::ffi::CStr;
++
++            unsafe {
++                let mut path: &[u8] = b"";
++                let mut var = envp;
++                while !(*var).is_null() {
++                    if let Some(value) = CStr::from_ptr(*var).to_bytes().strip_prefix(b"PATH=") {
++                        path = value;
++                        break;
++                    }
++                    var = var.add(1);
++                }
++                if path.is_empty() {
++                    // libc's own default.
++                    path = b"/bin:/usr/bin";
++                }
++
++                let file = CStr::from_ptr(file).to_bytes_with_nul();
++                let mut denied = false;
++                for dir in path.split(|&b| b == b':') {
++                    // An empty element is the child's current directory.
++                    let mut at = Vec::with_capacity(dir.len() + 1 + file.len());
++                    if !dir.is_empty() {
++                        at.extend_from_slice(dir);
++                        at.push(b'/');
++                    }
++                    at.extend_from_slice(file);
++                    match libc::posix_spawn(pid, at.as_ptr().cast(), file_actions, attrp, argv, envp)
++                    {
++                        libc::EACCES => denied = true,
++                        libc::ENOENT | libc::ENOTDIR => {}
++                        r => return r,
++                    }
++                }
++                if denied { libc::EACCES } else { libc::ENOENT }
++            }
++        }
++
+         type PosixSpawnAddChdirFn = unsafe extern "C" fn(
+             *mut libc::posix_spawn_file_actions_t,
+             *const libc::c_char,
+@@ -612,7 +687,11 @@
+         /// Some platforms can set a new working directory for a spawned process in the
+         /// `posix_spawn` path. This function looks up the function pointer for adding
+         /// such an action to a `posix_spawn_file_actions_t` struct.
+-        #[cfg(not(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin")))]
++        #[cfg(not(any(
++            all(target_os = "linux", target_env = "musl"),
++            target_os = "cygwin",
++            target_os = "thylacine",
++        )))]
+         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
+             use crate::sys::weak::weak;
+ 
+@@ -648,7 +727,11 @@
+         /// of the symbol at compile time or know about it upfront.
+         ///
+         /// Cygwin doesn't support weak symbol, so just link it.
+-        #[cfg(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin"))]
++        #[cfg(any(
++            all(target_os = "linux", target_env = "musl"),
++            target_os = "cygwin",
++            target_os = "thylacine",
++        ))]
+         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
+             // Our minimum required musl supports this function, so we can just use it.
+             Some(libc::posix_spawn_file_actions_addchdir_np)
+@@ -779,8 +862,14 @@
+             let _env_lock = sys::env::env_read_lock();
+             let envp = envp.map(|c| c.as_ptr()).unwrap_or_else(|| *sys::env::environ() as *const _);
+ 
+-            #[cfg(not(any(target_os = "nto", target_os = "qnx")))]
++            #[cfg(not(any(target_os = "nto", target_os = "qnx", target_os = "thylacine")))]
+             let spawn_fn = libc::posix_spawnp;
++            #[cfg(target_os = "thylacine")]
++            let spawn_fn = if self.env_saw_path() && !self.program_is_path() {
++                spawn_in_child_path
++            } else {
++                libc::posix_spawnp
++            };
+             #[cfg(any(target_os = "nto", target_os = "qnx"))]
+             let spawn_fn = retrying_libc_posix_spawnp;
+ 

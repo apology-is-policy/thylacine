@@ -20,6 +20,12 @@
 //                                  fd 1, so the pipe carries no bytes;
 //                                  sink sees EOF -> returns 1; pipefail
 //                                  reports the rightmost non-zero = 1)
+//
+// `pipe-sink late <seconds>` is another program under the same roof: it reads
+// nothing for so long, says LATE-START, reads to EOF whatever comes and says
+// COUNT <bytes>. It holds a pipe full while something happens to the writer
+// (tools/interactive/net-reset.exp). A script cannot do it: ut gives a program
+// that a script starts an empty input.
 
 #![no_std]
 #![no_main]
@@ -30,8 +36,35 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 // Must match pipe-src's PAYLOAD. 13 bytes.
 const EXPECT: &[u8] = b"PIPE-DATA-OK\n";
 
+fn late(seconds: u64) -> i64 {
+    if libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_secs(seconds)).is_err() {
+        return 1;
+    }
+    libthyla_rs::println!("LATE-START");
+    let mut buf = [0u8; 4096];
+    let mut total = 0u64;
+    loop {
+        // SAFETY: t_read is the raw SYS_READ SVC wrapper; buf is live and as long as said.
+        let n = unsafe { libthyla_rs::t_read(0, buf.as_mut_ptr(), buf.len()) };
+        if n < 0 {
+            return 1;
+        }
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+    }
+    libthyla_rs::println!("COUNT {}", total);
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
+    let mut args = libthyla_rs::env::args().operands();
+    if args.next() == Some(&b"late"[..]) {
+        let seconds = args.next().and_then(|a| core::str::from_utf8(a).ok()).and_then(|a| a.parse().ok());
+        return seconds.map_or(1, late);
+    }
     let mut buf = [0u8; 64];
     let mut total = 0usize;
     loop {

@@ -19,6 +19,11 @@ hit, because its contents cannot be read from here: `expect -timeout N "$pat"` s
 one pattern. The same wait through `uplevel N` or `eval` is a hit too, because `eval`
 strips a level of braces and this reads none of it: write it directly.
 
+A pattern may hold no lazy quantifier (`.+?`, `[^x]*?`). Tcl gives a whole pattern the
+preference of its first quantifier, so one behind `\\d+` or `x*` is as greedy as that, and
+when two of the guest's lines come in one read the match spans both. Say what the text may
+not hold: `[^\\r\\n]+`.
+
 Run with no arguments to check the tree (rc 1 on a hit) or --self-test for the
 checker's own controls. --root DIR checks another tree.
 """
@@ -32,6 +37,7 @@ COMMAND = re.compile(r"(?:^|[;{\[])[ \t]*(expect_before|expect_after|expect|lc_w
 INDIRECT = re.compile(r"(?:^|[;{\[])[ \t]*(?:uplevel[ \t]+#?\d+|eval)[ \t]+(?:expect|lc_within)\b", re.M)
 # These end the command's own flags. -brace is an error on expect 5.45, so it is no quiet wait.
 NOT_A_FLAG = {"-re", "-ex", "-gl", "-brace"}
+LAZY = re.compile(r"(?:\.|\]|\)|\\[dwsDWS])[*+]\?")
 ARM_WORDS = {"timeout", "eof", "default", "full_buffer", "null"}
 
 
@@ -129,6 +135,11 @@ def findings(text):
     return hits
 
 
+def lazy(text):
+    lines = enumerate(text.split("\n"), 1)
+    return [n for n, line in lines if LAZY.search(line) and not line.lstrip().startswith("#")]
+
+
 def self_test():
     bad = [
         'expect -timeout 5 {\n    -ex "a" { puts b }\n    timeout {}\n}\n',
@@ -198,6 +209,14 @@ def self_test():
         if findings(t):
             print("check-expect-forms: self-test FALSE HIT:", repr(t))
             ok = False
+    for t in ("    -re {a (\\d+) (.+?) b} {}\n", "regexp {a.*?b} $t\n", "    -re {[^x]+?y} {}\n", "    -re {\\s*?y} {}\n"):
+        if lazy("#\n" + t) != [2]:
+            print("check-expect-forms: self-test MISSED:", repr(t))
+            ok = False
+    for t in ("    -re {(\\d+)\\*? leaf} {}\n", "    -re {a\\r?\\n} {}\n", "    # not {.*?}\n", "    -re {(ab)?.+c} {}\n"):
+        if lazy(t):
+            print("check-expect-forms: self-test FALSE HIT:", repr(t))
+            ok = False
     return ok
 
 
@@ -218,6 +237,9 @@ def main():
     for f in files:
         for line in findings(f.read_text(errors="replace")):
             print(f"{f}:{line}: expect reads this block as one pattern, so nothing in it is armed; put the arms on their own lines, with lc_within for a limit")
+            bad += 1
+        for line in lazy(f.read_text(errors="replace")):
+            print(f"{f}:{line}: Tcl takes a lazy quantifier for a greedy one behind any other; say what the text may not hold")
             bad += 1
     return 1 if bad else 0
 

@@ -33,7 +33,7 @@ locks: []
 abis: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-11-19
+updated: 2026-12-24
 ---
 ## fcntl locks and flock (2026-11-02, B-3h4, 0065)
 
@@ -64,8 +64,10 @@ asks the kernel, and ENOLCK replaces the EIO only when the kernel says the Dev l
 nothing (`/cap` is such a Dev).
 
 `tools/test-pouch-descriptor-ops.py` runs the real `fcntl.c` and `flock.c` on the
-host, with the ABI parsed from the kernel's `syscall.h`: 135 cases at each of two
-optimisation levels, with named mutants for each rule. On the guest,
+host, with the ABI parsed from the kernel's `syscall.h`: 138 cases at each of two
+optimisation levels, with named mutants for each rule. Three of them are `pipe`'s shim
+(`__pouch_pipe`, only its trap replaced): EMFILE for a full table, ENFILE for a pipe the
+kernel has no memory for, which no guest program can bring about. On the guest,
 `/bin/pouch-hello-locks` (`POUCH_CENSUS_LOCKS`) runs its legs over Stratum's table
 (`own`, `split`, `posix-close`, `ofd`, `ofd-vs-proc`, `flock`, `wait`, `sqlite`,
 `cached-ro`, `cached-inherited`, `downgrade`, `whence`, `mapped`, `mapped-write`,
@@ -193,6 +195,11 @@ descriptor, from `fstat` of fd 1000 once `fcntl` shows it free, and from
 `umask`. `tools/test-pouch-fstat-ebadf.py` runs the real `fstat.c`, `ioctl.c`
 and `isatty.c` over a mocked `SYS_fstat`.
 
+`ioctl-flags` (0078, 2026-12-22) sets and clears close-on-exec and
+`O_NONBLOCK` by `ioctl` and reads them back by `fcntl`, on one end of a pipe
+and on a file opened for append, then asks a socket and closed descriptors.
+The flag is kept there and changes no read of a 9P file ([[sub-pouch-tty]]).
+
 ## umask (2026-10-19, B-3e M8)
 
 0058 serves `umask(mode)` over native `SYS_UMASK` 133
@@ -281,7 +288,8 @@ the most: `openat.c` alone has three generations.
   append descriptor keeps appending, where Linux would stop) and "a" on a
   descriptor without O_APPEND is EINVAL, closing the stream. The
   rest are unreachable and stay: `fchdir` / `fchown` (their own calls are
-  sentinels and answer first), `socketpair` and `signalfd` (the same).
+  sentinels and answer first) and `signalfd` (the same); `socketpair` has its own
+  body since 0073 and never reaches one.
 - `fstat` → `SYS_FSTAT` (50); `stat`/`fstatat(path)` → `SYS_STAT` (88),
   the POUNCE walk-query; `lstat`/`fstatat(AT_SYMLINK_NOFOLLOW)` → native
   `SYS_LSTAT` (136, [[dec-2026-10-20-native-lstat-readlink]]), which reports

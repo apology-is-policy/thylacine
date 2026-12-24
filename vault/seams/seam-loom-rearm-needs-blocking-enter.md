@@ -7,7 +7,7 @@ surface: [sub-kernel-loom]
 opened-by: chg-2026-08-02-async-sweep
 tracker: ""
 created: 2026-08-02
-updated: 2026-08-02
+updated: 2026-12-23
 ---
 ## What
 
@@ -41,10 +41,16 @@ was not stated.
 
 ## Reachability
 
-Nil today. Every payload opcode rejects the multishot flag outright, because a
+No program wants it today. Every payload opcode rejects the multishot flag outright, because a
 real multishot operation needs an event source that replies more than once and
 none exists yet; the only opcode that accepts it is a durability barrier used as
-a synthetic test vehicle. So no consumer can reach this.
+a synthetic test vehicle. So no consumer reaches this.
+
+Any program can, and until 2026-12-23 that mattered. A stream that is not re-armed keeps its operation,
+an operation was kernel heap that nothing counted, and so a program that never waited could take all of
+it. The operations are the ring's own since ([[chg-2026-12-23-loom-ring-ops]]): a ring whose streams
+have all of them takes no new entry until a call waits. This note had said "nil", which was the answer to
+who would use it and not to who could.
 
 It would bite the first real one, and specifically the *good* one: a
 latency-sensitive consumer submitting and reaping without ever blocking is the

@@ -103,6 +103,13 @@ static bool srvconn_transport_send_ready(void *ctx, size_t need,
     return srvconn_client_send_ready(st->cn, (long)need, pw);
 }
 
+// POLLERR is the c2s EOF, the one a send asks first.
+static bool srvconn_transport_gone(void *ctx) {
+    struct p9_srvconn_transport *st = (struct p9_srvconn_transport *)ctx;
+    if (!st || st->magic != P9_SRVCONN_TRANSPORT_MAGIC || !st->cn) return true;
+    return (srvconn_poll(st->cn, /*client=*/true, 0, NULL) & POLLERR) != 0;
+}
+
 // The conn's client deadline, the one its recv reads: the handshake's room wait
 // ends with it (vote M70). A bad adapter answers a past instant, which ends the
 // wait at once.
@@ -206,6 +213,7 @@ struct p9_transport_ops p9_srvconn_transport_ops(struct p9_srvconn_transport *st
     ops.recv_now          = srvconn_transport_recv_now;
     ops.send_ready        = srvconn_transport_send_ready;
     ops.hangup            = srvconn_transport_hangup;
+    ops.gone              = srvconn_transport_gone;
     ops.deadline          = srvconn_transport_deadline;
     ops.ctx               = (void *)st;
     return ops;

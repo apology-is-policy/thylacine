@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/DEBUG-FS-DESIGN.md section 5f", "docs/DELVE-PORT-DESIGN.md section 8c-4"]
 created: 2026-09-29
-updated: 2026-10-29
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -94,7 +94,25 @@ The spawner waits in `spawn_await_birth`, which is the vfork park generalized.
 the children under the table lock, and if the child is not released, register
 a waiter on `child_waiters` in the same lock hold and sleep. They differ only
 in the release predicate. `spawn_birth_released` is true when the child is
-missing from the list, no longer ALIVE, or anything but UNBORN. A missing child
+missing from the list, no longer ALIVE, stopped by a job stop (`job_stop_req`) while
+the spawner is not, or anything but UNBORN. The job stop is there for a child that
+`SPAWN_EXT_JOB` put in front of the terminal: `^Z` while it loads its image parks it short of
+the birth park, and the spawner, whose terminal it has, is the one to continue it. The hold
+stands, so it still parks at its birth once continued. The pid then names an unborn child: a
+debugger's `stop` would find no EL0 frame and convert the hold, so it continues the child
+first. No shipped caller gives a held child a group. Stopped with its spawner, the child does not
+end the wait, because whoever stopped the group continues them together, and ambush's launch
+lives through `^Z` and `fg`. That holds only when both were stopped, so the suspend fan passes over
+an unborn child whose spawner it left running (`job_stop_waits_for_spawner_locked`, asked
+first in `job_stop_cb`; the walk is pre-order, so the spawner's own verdict is on it by
+then). A spawner that catches `^Z` got the key as a note: nobody would continue the child it
+waits for, and its handler may need the very thread that waits. A child at its birth park, or
+in a group of its own, is judged for itself. The two stops are written under the lock
+that the predicate is asked under, and each write wakes: a stop and a resume of the child
+its parent's `child_waiters`, a resume the resumed Proc's own as well. So a spawner that
+somebody resumes by its pid, without the child it was stopped with, sees that
+(`birth_hold.susp_follows_the_spawner`, `birth_hold.lone_resume_ends_the_wait`).
+A missing child
 counts as released for the vfork reason: hanging a parent that cannot recover
 is the worse outcome.
 
@@ -225,11 +243,13 @@ round 1, F8. A sleep that reads group death alone cannot confuse the two.)
 
 ### The orphan rule
 
-`proc_become_zombie_locked` calls `proc_birth_hold_orphan_rule_locked` before
+`proc_become_zombie_locked` calls `proc_launcher_rule_locked` before
 it reparents the dying Proc's children, beside the PTY orphan rule. Every
 ALIVE child whose hold is still set is `proc_group_terminate`d with the
 message "launcher exited" and the signal `SIGKILL` (gcpark-b, 2026-10-12), so
-a packed wait reads the child killed. That is safe under the table lock (the
+a packed wait reads the child killed. The same walk ends every confined child, whatever its
+hold is ([[sub-kernel-proc]], `proc_confined`): it was given what it may do by the Proc that is
+gone, and nobody else is left to end it. That is safe under the table lock (the
 `devproc_kill_walk_cb` idiom) and idempotent over a child already dying. The
 trigger is the hold alone, not the attachment: a debugger that attached but
 did not stop has not taken the hold over, so that child dies with its spawner

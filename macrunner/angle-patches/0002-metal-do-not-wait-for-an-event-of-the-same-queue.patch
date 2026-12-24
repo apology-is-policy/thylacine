@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 13:28:38 +0100
+Subject: [PATCH] metal: do not wait for an event of the same queue
+
+glWaitSync() and eglWaitSync() encoded a wait for the event of the fence. All
+contexts of a display have one MTLCommandQueue, whose order already says what
+the wait says. When Metal ends the command buffer that was to signal the event
+with an error, because a program hung the GPU, the event is never signaled:
+the buffer that waits stands at the head of the queue, and everybody's work
+behind it.
+
+That was no matter while such an error lost every context. With
+ANGLE_METAL_LOSE_CONTEXT_ON_ERROR disabled the other contexts are to go on.
+---
+ .../ThirdParty/ANGLE/src/libANGLE/renderer/metal/SyncMtl.mm | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/metal/SyncMtl.mm b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/metal/SyncMtl.mm
+index 4bd3d0e8..58799891 100644
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/metal/SyncMtl.mm
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/metal/SyncMtl.mm
+@@ -194,7 +194,11 @@ class EventSyncImpl : public SyncImpl
+ 
+     angle::Result serverWait(ContextMtl *contextMtl) override
+     {
+-        contextMtl->serverWaitEvent(mMetalEvent, kEventSignalValue);
++        // Nothing to encode. All contexts of a display share one queue: it starts command buffers in
++        // the order of their commits, and hazard tracking orders their use of a resource, so what the
++        // caller flushed is waited for already. A wait for the event would add only this: if the
++        // buffer that is to signal it fails, nobody does, and the queue stands behind the wait with
++        // everybody's work.
+         return angle::Result::Continue;
+     }
+ 

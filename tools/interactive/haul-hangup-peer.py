@@ -5,7 +5,7 @@ haul, breaks the 9P session's msize, or sends a reply the kernel refuses.
 Used by the LS-CI scenarios proving that a server which hangs up, or sends a
 reply larger than the session allows, makes haul FAIL rather than hang:
 tools/interactive/haul-hangup.exp, haul-post.exp, and the encrypted leg of
-haul-npxf.exp.
+haul-npxf.exp. net-reset.exp uses its reset against nc and tcpproxy.
 
   --mode accept-close
       Accept one connection and hang up on it at once. Plain 9P reaches the
@@ -44,12 +44,17 @@ haul-npxf.exp.
       and keep the connection open: a refusal the server sends, which kills
       nothing. The control for stray-attach, one variable away.
 
-HANGING UP MEANS A FIN, NOT A RESET. Closing a socket that still holds unread
+  --mode send-reset --send N [--hold S]
+      Send N bytes, read nothing, and S seconds later (default 3, for the last
+      of them to reach the guest) reset the connection: a server that answers
+      and dies with the request half read.
+
+HANGING UP MEANS A FIN, NOT A RESET, in every mode but the last. Closing a socket that still holds unread
 bytes sends RST on both Linux and Darwin, and in relay mode haul's first record
 may already be queued. So the peer half-closes (SHUT_WR, which sends the FIN),
 drains whatever arrives until the other side closes too or the drain window
 expires, and only then closes. The defect under test is a server that hangs
-up; a reset takes a different path through netd and would need its own leg.
+up; a reset takes a different path through netd and has its own mode.
 
 Every event is one flushed line in --log, so a scenario asserts what this peer
 DID rather than what it was asked to do. The last line about the guest is the
@@ -97,13 +102,18 @@ def main():
                     help="0 lets the kernel pick a free port; the port bound is logged")
     ap.add_argument("--log", required=True)
     ap.add_argument("--mode", choices=("accept-close", "relay-handshake", "oversize-reply",
-                                       "stray-reply", "stray-attach", "refuse-attach"),
+                                       "stray-reply", "stray-attach", "refuse-attach",
+                                       "send-reset"),
                     required=True)
     ap.add_argument("--upstream", type=int)
     ap.add_argument("--reply", type=int,
                     help="oversize-reply: the size of the frame that answers the first request")
     ap.add_argument("--rversion-msize", type=int, default=4096,
                     help="oversize-reply: the msize the Rversion carries, sent as given")
+    ap.add_argument("--send", type=int,
+                    help="send-reset: how many bytes to send")
+    ap.add_argument("--hold", type=float, default=3.0,
+                    help="send-reset: seconds between the last byte and the reset")
     ap.add_argument("--deadline", type=float, default=900.0,
                     help="seconds before giving up on the whole exchange")
     ap.add_argument("--drain", type=float, default=10.0,
@@ -113,6 +123,9 @@ def main():
         ap.error("--mode relay-handshake needs --upstream PORT")
     if args.mode == "oversize-reply" and not (args.reply and MSG_MIN <= args.reply <= MSG_MAX):
         ap.error("--mode oversize-reply needs --reply N, %d..%d" % (MSG_MIN, MSG_MAX))
+
+    if args.mode == "send-reset" and not (args.send and args.send > 0):
+        ap.error("--mode send-reset needs --send N")
 
     parent = os.getppid()
     deadline = time.monotonic() + args.deadline
@@ -231,6 +244,15 @@ def main():
         say("sent a reply with tag %d to request type %d tag %d" % (STRAY_TAG, kind, tag))
         wait_close(sock, "guest", "the stray reply")
 
+    def send_reset(sock):
+        sock.settimeout(args.drain)
+        sock.sendall(b"0123456789abcde\n" * (args.send // 16) + b"x" * (args.send % 16))
+        say("sent %d bytes, reading none" % args.send)
+        time.sleep(args.hold)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        say("guest: sent RST")
+
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", args.port))
@@ -252,6 +274,8 @@ def main():
             stray_attach(conn)
         elif args.mode == "refuse-attach":
             refuse_attach(conn)
+        elif args.mode == "send-reset":
+            send_reset(conn)
         else:
             up = socket.create_connection(("127.0.0.1", args.upstream), timeout=10)
             up.settimeout(None)

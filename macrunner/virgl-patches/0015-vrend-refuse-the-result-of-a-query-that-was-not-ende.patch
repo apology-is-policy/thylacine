@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 12:12:11 +0100
+Subject: [PATCH] vrend: refuse the result of a query that was not ended
+
+glGenQueries() only reserves a name; the query is made when it is begun. A
+guest that asked for the result of one that never was had GL refuse both
+calls of vrend_get_one_query_result(), which had given their variables no
+value: if the first happened not to be zero, eight bytes of the stack went
+into the query's buffer, where the guest reads them. If it was zero the
+query waited for a result for as long as its context lived, and was asked
+again at every poll.
+
+The result of a query that is not ended is an error of the context, and the
+variables have a value.
+---
+ src/vrend/vrend_renderer.c | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index e041564..2171c86 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -124,6 +124,7 @@ struct vrend_query {
+    int sub_ctx_id;
+    struct vrend_resource *res;
+    bool fake_samples_passed;
++   bool ended; /* since it was begun last: only then is there a result */
+ };
+ 
+ struct global_error_state {
+@@ -11635,9 +11636,10 @@ void vrend_renderer_check_fences(void)
+ 
+ static bool vrend_get_one_query_result(GLuint query_id, bool use_64, uint64_t *result)
+ {
+-   GLuint ready;
+-   GLuint passed;
+-   GLuint64 pass64;
++   /* A call that fails leaves these as they are. */
++   GLuint ready = 0;
++   GLuint passed = 0;
++   GLuint64 pass64 = 0;
+ 
+    glGetQueryObjectuiv(query_id, GL_QUERY_RESULT_AVAILABLE_ARB, &ready);
+ 
+@@ -11968,6 +11970,7 @@ int vrend_begin_query(struct vrend_context *ctx, uint32_t handle)
+       return EINVAL;
+ 
+    list_delinit(&q->waiting_queries);
++   q->ended = false;
+ 
+    if (q->gltype == GL_TIMESTAMP)
+       return 0;
+@@ -11989,6 +11992,8 @@ int vrend_end_query(struct vrend_context *ctx, uint32_t handle)
+    if (q->index > 0 && !has_feature(feat_transform_feedback3))
+       return EINVAL;
+ 
++   q->ended = true;
++
+    if (vrend_is_timer_query(q->gltype)) {
+       if (q->gltype == GL_TIMESTAMP && !has_feature(feat_timer_query)) {
+          report_gles_warn(ctx, GLES_WARN_TIMESTAMP);
+@@ -12015,7 +12020,7 @@ int vrend_get_query_result(struct vrend_context *ctx, uint32_t handle,
+    bool ret;
+ 
+    q = vrend_object_lookup(ctx->sub->object_hash, handle, VIRGL_OBJECT_QUERY);
+-   if (!q)
++   if (!q || !q->ended)
+       return EINVAL;
+ 
+    ret = vrend_check_query(q);
+@@ -12054,7 +12059,7 @@ int vrend_get_query_result_qbo(struct vrend_context *ctx, uint32_t handle,
+      return EINVAL;
+ 
+   q = vrend_object_lookup(ctx->sub->object_hash, handle, VIRGL_OBJECT_QUERY);
+-  if (!q)
++  if (!q || !q->ended)
+      return EINVAL;
+ 
+   res = vrend_renderer_ctx_res_lookup(ctx, qbo_handle);

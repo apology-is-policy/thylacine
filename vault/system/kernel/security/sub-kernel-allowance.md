@@ -14,7 +14,7 @@ locks: []
 abis: []
 design: ["docs/MENAGERIE.md section 4", "specs/allowance.tla"]
 created: 2026-08-02
-updated: 2026-12-21
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -50,16 +50,18 @@ the create two-step.**
 
 `allowance_permits` is *CreateBegin*: a lock-free acquire read of the
 immutable conferred set and the `revoked` flag. `allowance_handle_alloc` is
-*CreateCommit*: it re-checks `revoked` **under the same lock
-`proc_revoke_allowance` takes**, then installs the handle without dropping
-it. So a `SYS_*_CREATE` in flight when a `DeviceRemoved` arrives either
+*CreateCommit*: it reserves a handle number, re-checks `revoked` **under the
+same lock `proc_revoke_allowance` takes**, and installs the handle in that
+number without dropping it. So a `SYS_*_CREATE` in flight when a `DeviceRemoved` arrives either
 commits entirely before the revoke or observes the flag and aborts. It
 cannot slip a handle through a gate that is being closed. That is the spec's
 `revoke_race` counterexample, closed.
 
-Holding the allowance lock across `handle_alloc` is sound because
-`handle_alloc` is spinlock-only and never sleeps. The order is
-`al->lock -> handle-table lock`; nothing takes them the other way round, so
+The number comes before the lock because the handle table grows on demand
+([[sub-kernel-handle]]): a table with no room allocates, and that may sleep.
+`handle_install_reserved` takes the handle-table lock alone and never sleeps,
+so it is what runs under the allowance lock. A revoke that won gives the
+number back. The order is `al->lock -> handle-table lock`; nothing takes them the other way round, so
 it is acyclic.
 
 **Revocation is folded into termination.** `proc_revoke_allowance` is called
@@ -146,8 +148,9 @@ node ∩ manifest is the warden's policy.
 
 A gate's rejection is a boolean false, which each hardware create answers
 -T_E_ACCES. At the commit, `allowance_handle_alloc` answers a revoke that won
-the race -T_E_ACCES, as the gate refuses the same revoked allowance, and
-`handle_alloc`'s -T_E_MFILE for a full table; every hardware create passes
+the race -T_E_ACCES, as the gate refuses the same revoked allowance and
+whatever the table said, and otherwise `handle_reserve`'s -T_E_MFILE at the
+Proc's limit or -T_E_NOMEM where the table cannot grow; every hardware create passes
 that answer up unchanged (operator votes M75, 2026-12-10, and M83,
 2026-12-14; [[sub-kernel-syscall-dispatch]]). Nothing extincts. A NULL Proc is
 false (fail-closed). Confer rolls back cleanly: `allowance_clone_into`

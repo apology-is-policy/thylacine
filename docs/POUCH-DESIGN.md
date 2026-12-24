@@ -151,6 +151,8 @@ The pouch-side translation table now reads:
 - `send / recv` → `write / read` on the connection handle (tagged-fd dispatch shim translates client-side, raw fast path server-side).
 - `getsockopt(SO_PEERCRED)` → `SYS_srv_peer`. **Strictly better than SO_PEERCRED**: the peer identity (`stripes`, `caps`, `console`, `alive`) is kernel-stamped and unforgeable. Marshaled into `struct ucred` for POSIX compat at v1.0; the native richer surface is reserved for Thylacine-native code. CLIENT-SIDE `SO_PEERCRED` returns `ENOTSOCK` at v1.0 (the kernel `SYS_SRV_PEER` gate is server-only — a kernel extension for client-side peer query is a v1.x item).
 
+- `socketpair(AF_UNIX, …)` → `SYS_HYPHA`, two plain descriptors with no slot (0073, 2026-12-22; `docs/BROWSER-IPC-DESIGN.md` section 11). `memfd_create` → `SYS_WATERHOLE`, and `MAP_SHARED` of one is the one shared file mapping there is.
+
 **The path↔service mapping**: a Unix-socket path *is* a filesystem path, and a `/srv` service *is* reachable in the filesystem at `/srv/<name>`. The clean mapping: an `AF_UNIX` socket bound at path `/srv/<name>` *is* the `/srv` service `<name>`. Unix sockets are not bolted on as a separate namespace — **they are the `/srv` filesystem**, which is the Plan-9-native answer. stratumd's listen paths are configuration; we point them at `/srv/...`. stratumd remains a 9P-mode service (`SYS_POST_SERVICE` = 26) — its users speak 9P over the SrvConn. Pouch sockets are a separate concern, riding the byte-mode path.
 
 **[OPEN Q 6.2]** `AF_UNIX` paths *not* under `/srv/` — unsupported (return an error at `bind`), or backed by a second mechanism. Lean: unsupported at this phase; document it; revisit if a ported app needs filesystem-scattered sockets.

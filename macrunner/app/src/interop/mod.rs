@@ -6,13 +6,18 @@ mod folder;
 mod line;
 mod locks;
 mod log;
+mod meter;
+mod shares;
 mod snarf;
 mod tree;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+pub use folder::{chosen, Volume};
 pub use line::serve;
 pub use log::Log;
+pub use shares::Shares;
 pub use snarf::{MemoryPasteboard, Pasteboard, SystemPasteboard};
 
 /// A folder the person shares: its name under `folders/`, the host folder, and whether the guest
@@ -22,6 +27,8 @@ pub struct Share {
     pub name: String,
     pub path: PathBuf,
     pub read_only: bool,
+    /// The volume the folder was on when the person chose it, if that is known.
+    pub volume: Option<Volume>,
 }
 
 impl Share {
@@ -50,7 +57,28 @@ impl Share {
             name: name.to_string(),
             path: PathBuf::from(path),
             read_only,
+            volume: None,
         })
+    }
+
+    /// What `parse` makes this share of, on one line.
+    pub fn argument(&self) -> Result<String, String> {
+        let path = match self.path.to_str() {
+            Some(p) if !p.contains(char::is_control) => p,
+            _ => {
+                return Err(format!(
+                    "“{}” will not be remembered: its path is not a line of text.",
+                    self.name
+                ))
+            }
+        };
+        let end = match self.read_only {
+            true => ":ro",
+            // The folder's own, and not the word.
+            false if path.ends_with(":ro") => "/",
+            false => "",
+        };
+        Ok(format!("{}={path}{end}", self.name))
     }
 }
 
@@ -58,7 +86,7 @@ impl Share {
 pub struct Config {
     /// QEMU's socket behind the port `org.thylacine.mac`.
     pub socket: PathBuf,
-    pub shares: Vec<Share>,
+    pub shares: Arc<Shares>,
     /// Serve one connection and return when it ends (a test's); otherwise connect again, as QEMU
     /// takes a new client after a disconnect.
     pub once: bool,
@@ -82,6 +110,9 @@ mod tests {
         );
         // Only the first `=` splits: a path may hold one.
         assert_eq!(Share::parse("a=/x=y").unwrap().path.to_str(), Some("/x=y"));
+        for same in ["work=/Users/me/work", "docs=/Users/me/Documents:ro", "a=/x:ro/"] {
+            assert_eq!(Share::parse(same).unwrap().argument().unwrap(), same);
+        }
     }
 
     #[test]

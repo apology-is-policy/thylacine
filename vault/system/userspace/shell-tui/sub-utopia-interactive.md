@@ -22,7 +22,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-11-16
+updated: 2026-12-22
 area: userspace
 ---
 ## Graphical elevation banner
@@ -94,13 +94,12 @@ try to acquire an already-owned terminal. This applies equally to a plain nested
 `ut` and Imperium's elevated shell, preserving job control, Beacon and palette
 roles while keeping Ctrl-C off the waiting parent tool's group.
 
-The membership check WAITS, bounded at 500 ms. The parent shell seats a job
-after spawning it (`setpgid`, then `tty_set_fg`), so a child that samples the
-foreground once at startup can read its parent's group and refuse itself; a
-start that is genuinely in the background never converges and is refused at the
-bound. The post-spawn handoff itself is unchanged and is an open item: a
-foreground child that touches the terminal before its parent seats it is racing
-that handoff.
+The membership check WAITS, bounded at 500 ms. A parent that seats a job after
+starting it, as a fork-and-exec shell may, can be late, and a child that samples
+the foreground once at startup would read its parent's group and refuse itself;
+a start that is genuinely in the background never converges and is refused at
+the bound. ut's own jobs have the terminal from birth ([[sub-utopia-eval]]), and
+`caps-probe`'s seat probe fails when its first look does not find it.
 
 **The session's beacon tier is inherited, not probed (H-4d).** Part of the session
 dance is reading `/env/BEACON` -- the render tier its pts host declared and the

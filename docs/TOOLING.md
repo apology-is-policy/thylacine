@@ -137,6 +137,15 @@ resource, so QMP `screendump` reads the same picture. `=app` is that
 backend as the gpu deployment (`thylacine.display=gpu`, serial quiet
 after boot): what the app runs. Both drop `gpu-mmio0`.
 
+**Another QEMU (`THYLACINE_QEMU=<path>`):** the launcher and everything that
+starts guests through it run that program instead of the `qemu-system-aarch64`
+on PATH. It is how the guest is tested on the QEMU the Mac app ships:
+`macrunner/helper/build.sh` leaves that one, as a plain program, in
+`build/macrunner/helper/qemu-system-aarch64` (`docs/MAC-RUNNER.md` 4.6; it has
+HVF alone, no TCG and no `-virtfs`, so it wants `THYLACINE_NO_SHARE=1`). The
+program has to have that file name, by which the interactive harness finds its
+guests, and one that does not run is refused.
+
 **N is ALLOCATED, never hardcoded (#127).** `lc_pick_vnc_display`
 (`tools/interactive/lib.exp`) derives a per-tree base from the repo's
 absolute path and then bind-probes upward from it (range `:32..:95` =

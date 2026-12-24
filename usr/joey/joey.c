@@ -1040,13 +1040,14 @@ struct argv_marker {
 // marker check (the prior shape) only proved the LAST argv pointer was
 // placed correctly; per-position markers prove every intermediate
 // pointer too.
-static int pouch_smoke_one_argv(const char *name, size_t name_len,
-                                const char *argv_data, unsigned int argv_data_len,
-                                unsigned int argc,
-                                const struct argv_marker *markers,
-                                size_t markers_count,
-                                unsigned long cap_mask,
-                                unsigned long perm_flags) {
+// `uid` 0: as joey, the system identity, which no limit on memory or threads binds.
+static int pouch_smoke_one_argv_as(unsigned int uid, const char *name, size_t name_len,
+                                   const char *argv_data, unsigned int argv_data_len,
+                                   unsigned int argc,
+                                   const struct argv_marker *markers,
+                                   size_t markers_count,
+                                   unsigned long cap_mask,
+                                   unsigned long perm_flags) {
     long rd = -1, wr = -1;
     if (t_pipe(&rd, &wr) < 0) {
         t_putstr("joey: pouch-smoke-argv t_pipe FAILED\n");
@@ -1064,6 +1065,9 @@ static int pouch_smoke_one_argv(const char *name, size_t name_len,
         .perm_flags    = (unsigned int)perm_flags,
         .ext_flags     = 0,
         .cap_mask      = cap_mask,
+        .principal_id   = uid,
+        .primary_gid    = uid,
+        .identity_flags = uid ? T_SPAWN_IDENTITY_SET : 0u,
     };
     long pid = t_spawn_full_argv(&req);
     if (pid <= 0) {
@@ -1118,6 +1122,17 @@ static int pouch_smoke_one_argv(const char *name, size_t name_len,
         }
     }
     return 0;
+}
+
+static int pouch_smoke_one_argv(const char *name, size_t name_len,
+                                const char *argv_data, unsigned int argv_data_len,
+                                unsigned int argc,
+                                const struct argv_marker *markers,
+                                size_t markers_count,
+                                unsigned long cap_mask,
+                                unsigned long perm_flags) {
+    return pouch_smoke_one_argv_as(0u, name, name_len, argv_data, argv_data_len, argc,
+                                   markers, markers_count, cap_mask, perm_flags);
 }
 
 // do_pouch_hello_smoke — run the pouch POSIX C binaries and verify
@@ -1222,7 +1237,7 @@ static int do_pouch_hello_smoke(void) {
     // select() over the same pipe; the zero-fds zero-tv POSIX edge case.
     // Closes POUCH-DESIGN.md §6.3 / §14 sub-chunk 10's exit criterion.
     static const char ppl_name[]   = "pouch-hello-poll";
-    static const char ppl_expect[] = "pouch-hello-poll: exit 0";
+    static const char ppl_expect[] = POUCH_CENSUS_POLL;
     if (pouch_smoke_one(ppl_name, sizeof(ppl_name) - 1,
                         ppl_expect, sizeof(ppl_expect) - 1) != 0)
         return -1;
@@ -1537,6 +1552,72 @@ static int do_fork_probe(void) {
     t_putstr("joey: fork-probe ok (LINEAGE L-3b: a forked child resumed its "
              "parent's frame on its own stack)\n");
     return 0;
+}
+
+// do_mycelium_probe -- two programs over a hypha, one of them confined
+// (docs/BROWSER-IPC-DESIGN.md sections 4 to 6 and 10). The kernel tests have the calls;
+// only this has a program that was born without a root, and says what it could reach. It
+// runs as a user, because the limits it reports on do not bind the system identity, and
+// with one capability, so that a child without it can be told from one that has it.
+static int do_mycelium_probe(void) {
+    static const char mp_name[] = "mycelium-probe";
+    static const char mp_m0[]   = "mycelium-probe: PASS";
+    static const struct argv_marker mp_markers[] = {
+        { mp_m0, sizeof(mp_m0) - 1 },
+    };
+    if (pouch_smoke_one_argv_as(/*uid=*/1000u, mp_name, sizeof(mp_name) - 1,
+                                mp_name, sizeof(mp_name),
+                                /*argc=*/1u,
+                                mp_markers,
+                                sizeof(mp_markers) / sizeof(mp_markers[0]),
+                                T_CAP_CSPRNG_READ, /*perm_flags=*/0ul) != 0)
+        return -1;
+    t_putstr("joey: mycelium-probe ok (a confined child reached nothing it was not given)\n");
+    return 0;
+}
+
+// pheno_bare_leg -- spawn viv-pheno-probe with nothing handed to it (argv is its path
+// and its mode), wait, and require exit 0 and `mark` at the head of /pheno-scratch, the
+// one channel a Linux program has back to joey. A leg that failed wrote its own mark.
+static int pheno_bare_leg(const char *argv, size_t argv_len, const char *mark,
+                          const char *what) {
+    char num[24], got[8];
+    size_t name_len = 0, mark_len = 0;
+    while (argv[name_len]) name_len++;
+    while (mark[mark_len]) mark_len++;
+    struct t_sys_spawn_args req = {
+        .name_va       = (unsigned long)argv,
+        .argv_data_va  = (unsigned long)argv,
+        .name_len      = name_len,
+        .argv_data_len = argv_len,
+        .argc          = 2,
+    };
+    long pid = t_spawn_full_argv(&req);
+    if (pid <= 0) {
+        t_putstr("joey: V-1b-loc spawn viv-pheno-probe FAILED\n");
+        return -1;
+    }
+    int  status = 0;
+    long gone = t_wait_pid_for((int)pid, 0, &status);
+
+    for (size_t i = 0; i < sizeof(got); i++) got[i] = 0;
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/pheno-scratch", 14, T_OREAD);
+    long n  = fd < 0 ? -1 : t_read(fd, got, sizeof(got) - 1);
+    if (fd >= 0) (void)t_close(fd);
+
+    int ok = gone == pid && status == 0 && n > (long)mark_len && got[mark_len] == '\n';
+    for (size_t i = 0; i < mark_len; i++) ok = ok && got[i] == mark[i];
+    if (ok) return 0;
+    for (size_t i = 0; i < sizeof(got); i++)
+        if (got[i] == '\n') got[i] = 0;
+    t_putstr("joey: V-1b-loc ");
+    t_putstr(what);
+    t_putstr(" FAILED marker=");
+    t_putstr(n > 0 ? got : "<unreadable>");
+    t_putstr(" status=");
+    t_putstr(itoa_dec(status, num, sizeof(num)));
+    t_putstr("\n");
+    return -1;
 }
 
 // run_viv_bundle -- the mechanical half that every `viv run` gate shares:
@@ -6397,12 +6478,10 @@ static int probe80_errno(void) {
     long rc_notempty = t_unlink(pd, dn, sizeof(dn) - 1, T_UNLINK_REMOVEDIR);
     // (c) unlink something absent -- ENOENT, ours to guarantee.
     long rc_absent = t_unlink(pd, absent, sizeof(absent) - 1, 0);
-    // (d) SYS_WALK_OPEN on a handle that is not a live fd -- EBADF. 4096 is
-    // chosen to sit well past PROC_HANDLE_MAX (256), so the lookup misses on
-    // the range check rather than on an empty-but-in-range slot; both are EBADF
-    // but the out-of-range form cannot be accidentally satisfied by a slot this
-    // Proc happens to hold.
-    long rc_badfd = t_walk_open(4096, fn, sizeof(fn) - 1, T_OREAD);
+    // (d) SYS_WALK_OPEN on a handle that is not a live fd -- EBADF. 999999 is
+    // above every number a table can issue (HANDLE_NUMBER_MAX, 65536), so no
+    // handle this Proc happens to hold can satisfy it.
+    long rc_badfd = t_walk_open(999999, fn, sizeof(fn) - 1, T_OREAD);
     // (e) SYS_WALK_OPEN with ".." -- the component grammar rejects it: EINVAL.
     long rc_dotdot = t_walk_open(pd, "..", 2, T_OREAD);
 
@@ -6456,7 +6535,7 @@ static int probe80_errno(void) {
 static int probe100_errno(void) {
     char nb[24];
     unsigned char b[8];
-    const long BADFD = 999999;   // far outside PROC_HANDLE_MAX
+    const long BADFD = 999999;   // above every number a table can issue (65536)
 
     // A real, SEEKABLE fd for the argument legs. Self-contained -- it creates
     // its own file rather than naming a baked path, for probe80's reason (it
@@ -7805,12 +7884,11 @@ static int joey_main(void) {
 
     // === /loom-smoke orchestration (Loom-6d-1) ===
     // First EL0 consumer of the native libthyla_rs::loom ring API: a NOP
-    // round-trip + register a buffer + a /bin/system.key handle + a byte-correct
-    // READ over the ring + an FSYNC-on-read-only rejection (the I-30 gate from
-    // userspace). Proves SYS_LOOM_SETUP/REGISTER/ENTER drive end-to-end from a
-    // native binary -- the ring memory model, the registered-handle/buffer pin,
-    // and the async 9P dispatch. On success "loom-smoke: PASS" + exit 0; any
-    // failed check prints a tagged FAIL + exits 1 (gates the boot).
+    // round-trip, a registered buffer, the refusal of a file that is not a 9P
+    // server's, an FSYNC on an empty slot, and a poll of an SQPOLL ring. Proves
+    // SYS_LOOM_SETUP/REGISTER/ENTER from a native binary; the async 9P dispatch
+    // is loom-stress's, after the pivot. On success "loom-smoke: PASS" + exit 0;
+    // any failed check prints a tagged FAIL + exits 1 (gates the boot).
     const char loom_smoke_name[] = "loom-smoke";
     long ls_pid = t_spawn(loom_smoke_name, sizeof(loom_smoke_name) - 1);
     if (ls_pid <= 0) {
@@ -8140,8 +8218,9 @@ static int joey_main(void) {
     // (pre-pivot devramfs), so it runs here alongside the other pouch probes.
     {
         static const char phsp_name[] = "pouch-hello-spawn";
+        static const char phsp_expect[] = "group new/joined/none, 4 refusals -- ALL SPAWN TESTS PASS";
         if (pouch_smoke_one(phsp_name, sizeof(phsp_name) - 1,
-                            "ALL SPAWN TESTS PASS", 20) != 0) {
+                            phsp_expect, sizeof(phsp_expect) - 1) != 0) {
             t_putstr("joey: /pouch-hello-spawn FAILED (CL-1b posix_spawn/wait regression)\n");
             return 1;
         }
@@ -8524,6 +8603,7 @@ static int joey_main(void) {
     // Proc. Gates the boot -- and it is the only coverage of the resume there
     // is (see do_fork_probe).
     if (do_fork_probe() != 0) return 1;
+    if (do_mycelium_probe() != 0) return 1;
 
     // === native coreutils suite (U-6e-pre-b) ===
     // First runtime exercise of the adopted coreutils, each spawned +
@@ -13298,50 +13378,17 @@ static int joey_main(void) {
                     // MOUNT and not the arg decides is the kernel unit test
                     // exec_ns.pheno_mount_crossing (mount cross sets it, a plain
                     // mount does not).
-                    const char lname[] = "/viv/probe-bin/viv-pheno-probe";
-                    const char largv[] =
-                        "/viv/probe-bin/viv-pheno-probe\0linux-loc";
-                    struct t_sys_spawn_args lreq = {
-                        .name_va       = (unsigned long)lname,
-                        .argv_data_va  = (unsigned long)largv,
-                        .name_len      = sizeof(lname) - 1,
-                        .argv_data_len = sizeof(largv),
-                        .argc          = 2,
-                    };
-                    long lpid = t_spawn_full_argv(&lreq);
-                    if (lpid <= 0) {
-                        t_putstr("joey: V-1b-loc spawn"
-                                 " /viv/probe-bin/viv-pheno-probe FAILED\n");
+                    if (pheno_bare_leg("/viv/probe-bin/viv-pheno-probe\0linux-loc",
+                                       sizeof("/viv/probe-bin/viv-pheno-probe\0linux-loc"),
+                                       "OK", "/viv/probe-bin phenotype leg") != 0)
                         return 1;
-                    }
-                    int  lst  = 0;
-                    long lgot = t_wait_pid_for((int)lpid, 0, &lst);
-
-                    char lmark[8];
-                    for (unsigned i = 0; i < sizeof(lmark); i++) lmark[i] = 0;
-                    long lrfd = t_open(T_WALK_OPEN_FROM_ROOT, "/pheno-scratch",
-                                       14, T_OREAD);
-                    long ln = (lrfd < 0) ? -1
-                                         : t_read(lrfd, lmark, sizeof(lmark) - 1);
-                    if (lrfd >= 0) (void)t_close(lrfd);
-
-                    int lmarked_ok = (ln >= 3 && lmark[0] == 'O'
-                                              && lmark[1] == 'K');
-                    if (lgot != lpid || lst != 0 || !lmarked_ok) {
-                        t_putstr("joey: V-1b-loc /viv/probe-bin phenotype leg"
-                                 " FAILED marker=");
-                        if (ln > 0) {
-                            for (long i = 0; i < ln; i++)
-                                if (lmark[i] == '\n') lmark[i] = 0;
-                            t_putstr(lmark);
-                        } else {
-                            t_putstr("<unreadable>");
-                        }
-                        t_putstr(" status=");
-                        t_putstr(itoa_dec(lst, pbuf, sizeof(pbuf)));
-                        t_putstr("\n");
+                    // (d) A native program becomes a Linux one while it holds a
+                    // handle past a Linux program's limit. It keeps the handle, may
+                    // take no new number there, and pselect6 reads a set that long.
+                    if (pheno_bare_leg("/bin/viv-pheno-probe\0wide",
+                                       sizeof("/bin/viv-pheno-probe\0wide"),
+                                       "WIDE", "a handle past the Linux limit") != 0)
                         return 1;
-                    }
                     // Remove the proof mount so nothing later resolves through a
                     // whole-/bin-declared-Linux /viv/probe-bin. Probe-only
                     // residue otherwise, but tidy and it exercises the teardown.
@@ -13846,6 +13893,23 @@ static int joey_main(void) {
             }
             t_putstr("joey: B-3h4 PROBE OK (file locks: the Proc and the open "
                      "file as owners, flock, F_SETLKW, the SQLite sequence)\n");
+        }
+
+        // B-4 stage 7: the prover of socketpair and memfd_create (0073). Spawn
+        // /bin/pouch-hello-pair -- it and the children it spawns, each of which
+        // knows one descriptor by its number, exchange a stream and messages
+        // over a hypha, then count together in a shared mapping under a
+        // process-shared mutex and semaphore. Boot-fatal.
+        {
+            const char pr_name[]   = "/bin/pouch-hello-pair";
+            const char pr_expect[] = POUCH_CENSUS_PAIR;
+            if (pouch_smoke_one(pr_name, sizeof(pr_name) - 1,
+                                pr_expect, sizeof(pr_expect) - 1) != 0) {
+                t_putstr("joey: B-4 PROBE pouch-hello-pair FAILED\n");
+                return 1;
+            }
+            t_putstr("joey: B-4 PROBE OK (socketpair: streams and packets between "
+                     "processes; memfd_create: shared memory, its mutex)\n");
         }
 
         // PTY-4: the job-control E2E. The driver (/bin/jc-probe) hosts a

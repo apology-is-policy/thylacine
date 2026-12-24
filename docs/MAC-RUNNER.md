@@ -1,10 +1,13 @@
 # MAC-RUNNER -- Thylacine as a Mac app: the outer-shell runner
 
-**Status: DESIGNED, UNBUILT (2026-11-10). Binding.** The operator set the goal and the
+**Status: DESIGNED 2026-11-10, BEING BUILT. Binding.** The operator set the goal and the
 constraints (section 2) and voted eight of the forks (section 11); the other seven stand
-as recommended and are the operator's to overturn. Nothing here is built. Of section 9's
-measurements only the ones a finding calls "measured on the M2" have run, and a
-measurement that contradicts a finding amends this document before code follows it.
+as recommended and are the operator's to overturn. Built so far: the window (4.2), the line
+to the Mac (4.4), and the app that starts its own machine in the hidden helper (4.1, 4.6,
+4.7); a section says "as built" where the code settled something the design left open or
+had otherwise. Of section 9's measurements only the ones a finding calls "measured on the
+M2" have run, and a measurement that contradicts a finding amends this document before
+code follows it.
 
 **Who read what.** A research agent (Fable 5.1) wrote the findings from source reads on
 2026-11-10; every claim it could not verify is marked UNVERIFIED with what settles it.
@@ -586,17 +589,19 @@ race exposed by HVF's real parallelism. Route: guest (owned under that memory fi
 to be hunted per CLAUDE.md, not avoided by TCG).
 
 **H3. A QEMU-side HVF hang exists and UTM fixed it**: the WFI lost-kick race (C2) "stalls
-guest interrupts indefinitely and hangs pause_all_vcpus() on guest reset". Route: carry
-UTM's patch in our queue until upstream, and re-run every "HVF wedges" repro with it.
+guest interrupts indefinitely and hangs pause_all_vcpus() on guest reset". Read again in
+11.1.4 (2026-12-22): the code UTM patched is gone. A vCPU in WFI now waits on its thread's
+condition like any halted vCPU, with a timer for its virtual timer, and a kick signals that
+condition. There is nothing to carry; re-run every "HVF wedges" repro on 11.1 all the same.
 
 **H4. A guest access QEMU cannot decode kills the VM with no message** (found by M-1, D1a).
 `hvf_handle_exception` has `assert(isv)` under a comment "TODO: ISV will be 0 for SIMD or
 SVE accesses. Inject the exception into the guest" (`qemu-11.1:target/arm/hvf/hvf.c:2443-2447`),
 and `assert(!s1ptw)` beside it. To the user of the app that is a window that vanishes. The
 guest is fixed (D1a) and gated (`tools/check-mmio-forms.py`), but a product does not abort
-on guest input. Route: a fork patch that reports the PC, the IPA and the instruction to
-the app over QMP and injects an external data abort into the guest, so the guest names
-its own faulting instruction (a `snare:` for userspace, an extinction for the kernel).
+on guest input. Route: a fork patch (4.6, patch 4) that injects an external data abort into
+the guest, so the guest names its own faulting instruction (a `snare:` for userspace, an
+extinction for the kernel), and says the PC and the IPA once in the machine's log.
 
 ---
 
@@ -641,6 +646,66 @@ its own faulting instruction (a `snare:` for userspace, an extinction for the ke
   IOSurface ID (B7) or `bootstrap_register` to cross a Mach port; vote M1 chose the XPC
   service from the start.
 
+As built (2026-12-23):
+
+- **One message starts a machine**: `argv`, QEMU's arguments with holes `@fd:NAME@`; `fds`,
+  the descriptors that fill them; `log`, where QEMU's own words go. The reply has an
+  `error` only when the message itself was refused; what QEMU makes of its arguments is in
+  the log. The service has no protocol beyond this and the message below: QEMU's own command
+  line is the interface, so what `tools/run-vm.sh` is tested with is what the app sends
+  (`macrunner/app/test/machine.py` holds the two against each other). A process runs one
+  machine and ends with it; launchd starts another process for the next one.
+- **A second message is never answered** (`wait`), and the guest's speed rests on it. macOS
+  runs a service in an app as "adaptive" (launchd.plist(5)): one that owes an answer to a
+  message is run as the app that waits for it, and one that owes none is work in the
+  background, on the slow cores alone, whatever quality of service its threads ask for and
+  whatever transaction it has open. The first helper answered at once: after two minutes
+  its guest had done a quarter of a start that takes the same QEMU 92 seconds as a plain
+  program, and the helper as it is now 93, or 92 with the app hidden.
+  While a machine runs the app also holds an activity (`NSProcessInfo`), so that macOS does
+  not slow the two down when no window is in sight; the Mac may still go to sleep.
+  The message counts for the connection that started the machine; any other one gets an
+  error, and is owed nothing.
+- **Three sockets are inherited**: the display (`-display dbus,p2p=on,fd=N`), the monitor,
+  the guest's serial port. **The line to the Mac is not**: it is mended by connecting again
+  (4.4), which an inherited socket cannot be, so QEMU listens for it at a path in a
+  directory of mode 0700 that the app makes and removes. The app holds a lock on the
+  directory while it is there; one that nobody holds is a killed app's, and the next start
+  removes it.
+- **Any program of the same user can be the guest's Mac.** That directory keeps other users
+  out and nobody else. QEMU serves whoever connects first, so a program that connects
+  before the app does, or once the app's connection has ended, would serve `/mnt/mac` and
+  read what the guest copies. It reaches nothing by this that it could not reach before:
+  the same program can read the pasteboard and the shared folders, and write the machine's
+  images. So nothing checks who connects.
+- **The monitor is read from its first line to its last**, by a thread. QEMU keeps what is
+  not read, without a bound, and a guest decides how much there is to say.
+- **A full disk pauses the machine.** The images are files that need room as the guest writes
+  them. When the Mac has none QEMU stops the machine and keeps the write that failed. The
+  app says so in a sheet, "Thylacine is paused", with Continue, which makes the same write
+  again, and Quit. The guest knows nothing of it. That holds where the write itself is
+  refused, as on the Mac's own disk. A file system that finds out at a flush that it has no
+  room (a share may) is another matter: QEMU remembers a flush that failed for as long as it has
+  the file open, and Continue pauses again at once, with room or without. The sheet that
+  comes back within ten seconds says so: quit, and open Thylacine again.
+- **The machine starts stopped** (`-S`). The app tells the guest's display the window's
+  size and then lets the machine run, so that the guest's first mode is the window's.
+- **What ends the helper**: the machine's end, the app's (QEMU then ends as for SIGTERM), or
+  the app letting go of the connection. What the app makes of the machine's end is by
+  QEMU's own word for it, the reason in the monitor's `SHUTDOWN` event: `guest-shutdown`
+  closes the window; anything else, and silence, is the "Thylacine stopped" sheet, with the
+  last line QEMU said and Restart. Quit works while a sheet is up.
+- **The guest's console and QEMU's words are kept** in `~/Library/Logs/Thylacine`
+  (`console.log`, `machine.log`), each under 4 MiB with one older file, readable by their
+  owner alone. An app that is started beside another one has its own (`console-2.log`). A run
+  has files of its own once its display is there: the words of a start that failed are added
+  to the last run's, so that trying again does not push out what a crash said. No log is
+  worth a machine: one that cannot be made or written is said once on the standard error, and
+  tried again. Nothing on the serial port is trusted: the machine has no serial SAK.
+- **Quit is still a power cut**: the monitor's `quit`, after which QEMU closes its disks.
+  The guest is asked first when votes M12 and M16 are built (4.4). SIGTERM, SIGINT and
+  SIGHUP are a Quit.
+
 ### 4.2 Display path
 
 **Alpha (stock QEMU behaviour): D-Bus Unix.Map.** The helper runs `-display dbus,p2p=on`
@@ -648,8 +713,11 @@ its own faulting instruction (a `snare:` for userspace, an extinction for the ke
 format)` mmaps the guest's 2D scanout resource (B2) and `UpdateMap(x,y,w,h)` marks damage;
 on each CADisplayLink tick (B6) with pending damage the app uploads the dirty rects into
 an IOSurface-backed `MTLTexture` and presents through a `CAMetalLayer` scaled to the view.
-Keys go back as `Keyboard.Press/Release` (qnum codes) on the display connection. The
-pointer does NOT go back on it (amended 2026-11-12 under the standing 2026-09-01
+Keys go back over the monitor, as the pointer does (`input-send-event`, by qnum; amended
+2026-12-23: this paragraph first said `Keyboard.Press/Release` on the display connection,
+which drops a key without a word while the machine is stopped, so that one let go of then
+stayed down in the guest. The monitor refuses it, and the release is sent once the machine
+runs). The pointer does NOT go back on the display connection either (amended 2026-11-12 under the standing 2026-09-01
 authorization; this paragraph first said `Mouse.SetAbsPosition`, and `RelMotion` when the
 pointer is captured). QEMU gives a console one pointer mode: that of the pointer device
 bound to the console, and with none bound that of the one whose driver came up last
@@ -766,18 +834,33 @@ in it). Motion straight from the device (`GCMouse`): the guest adds no accelerat
 its pointer would move a pixel a count; it is the right source for a surface that asks
 for the pointer and for raw motion with it, and belongs to that trigger.
 
-**Product: an IOSurface scanout.** For `virtio-gpu-gl` (virgl/Venus) the scanout is a GPU
-texture and the DMABUF kinds do not exist on macOS (B2). The fork adds
-`org.qemu.Display1.Listener.Darwin.IOSurface` with `ScanoutIOSurface(surface_id u,
-width u, height u, format u)` / `UpdateIOSurface(x,y,w,h)` -- the surface itself crossing
-as an XPC object over the helper's XPC channel keyed by that id (B7), never as a global
-surface. QEMU-side, virgl's scanout texture is bound to an IOSurface through ANGLE's
-`EGL_ANGLE_iosurface_client_buffer` (UTM's `spice-display-metal.m` hunks are the recipe,
-C2) and Venus scanouts through `VK_EXT_external_memory_metal` / an `MTLTexture` on the
-IOSurface. The app wraps the IOSurface as an `MTLTexture` and samples it: zero copies, the
-compositor's frame lands on glass one blit later. The 2D path should also move to an
-IOSurface (QEMU writes the resource into IOSurface memory) so there is one presentation
-path; Unix.Map stays as the no-patch fallback.
+**With OpenGL in the guest: an IOSurface scanout** (as built 2026-12-23; `--boot --gl`, off
+by default: `GPU-DESIGN.md` 9.2). For `virtio-gpu-gl` (virgl/Venus) the scanout is a GPU
+texture and the DMABUF kinds do not exist on macOS (B2). The fork has
+`org.qemu.Display1.Listener.Darwin.IOSurface`: the call `ScanoutIOSurface(id u, width u,
+height u)`, and the signal `ReleaseIOSurface(id u)` by which the app gives a surface back.
+QEMU copies each frame, on the GPU, into one of three IOSurfaces it draws into through
+ANGLE's `EGL_ANGLE_iosurface_client_buffer`. A Metal shared event says that the copy is
+done, and only then is the app told: nobody waits for the GPU, and the app never has a frame
+that is not whole. The surfaces themselves cross once, when they are made, as XPC objects on
+the helper's connection to the app (B7), each with its number and the first number that is
+still in use; never as global surfaces, which any program on the Mac can open. The app has
+an `MTLTexture` on each and copies nothing. A surface goes back when the last user of its
+frame lets go, the GPU included, or at once if a later frame came before anyone drew it, so
+a hidden window does not stop the guest. While all three are away the guest's drawing
+waits, as it does for a dma-buf. Where a surface cannot cross (a client without that
+interface, a QEMU somebody else started) the frame is read back into the memory of
+Unix.Map.
+
+This paragraph first had the guest's own scanout texture bound to the IOSurface, "zero
+copies", after UTM's `spice-display-metal.m` (C2). UTM's recipe is a copy on the GPU, and
+for a reason that holds here: whoever shares the guest's own texture shows it while the
+guest draws its next frame there. At 2560x1600 on an M2 the copy is done 0.69 ms after it was asked for
+(one in ten takes over 0.73), and asking takes 0.01 ms of the machine's thread.
+
+Still to come: Venus scanouts, through `VK_EXT_external_memory_metal` or an `MTLTexture` on
+the IOSurface; and the 2D path on an IOSurface too (QEMU writes the resource into its
+memory), so that there is one way to the glass. Unix.Map stays for a QEMU without patches.
 
 **Pacing.** `NSView.displayLink` (B6) at the display's rate (60 Hz on the M2 Air panel;
 120 Hz on ProMotion externals): present only on damage, never block the D-Bus thread; the
@@ -801,6 +884,16 @@ keep 3 as a measured alternative if ANGLE's GLES profile loses something tapestr
 path needs; drop 4. Blob/hostmem on the M2 needs UTM's PCIe-window patch (D5). The CPU
 composition path stays the universal fallback (`GPU-DESIGN.md` 4.5.9) -- the alpha ships
 without 3D at all and must be fully usable.
+
+Route 1 as built (2026-12-23): ANGLE is WebKit's copy at a pinned commit, built from its own
+file lists for CMake, because no Xcode is needed for that; it gives OpenGL ES 3.0 and no
+more. It is one library, `libangle.dylib`, which epoxy opens at the first call: a machine
+without `--gl` never loads it. Without Xcode's Metal compiler ANGLE carries its own shaders
+as source and compiles them when the display is first opened (3.8 s on an M2; macOS keeps the
+result, and with it that takes 61 ms). WebKit's build leaves out two locks that ANGLE's own has, and without them contexts
+that share are not safe on two threads; ours has both. Fences are waited for on a thread of
+virglrenderer's, with an EGL sync and not a GL one, because ANGLE holds the lock of all the
+sharing contexts for as long as a GL one is waited for.
 
 ### 4.4 Interop: `/mnt/mac`, drawterm turned around
 
@@ -863,7 +956,7 @@ size[4] type[1] chan[4] data[size-9]      size counts the whole frame
   that ended waits for the line to drain. A CLOSE from the app makes the driver hang up that
   connection, and the guest's mount reads EIO.
 - A channel's end -- a CLOSE from the driver, the line's end, a stream that is not 9P, or the
-  app's queue toward the session passing its bound (16 MiB) -- clunks every fid its session
+  app having no room for what waits for the session (below) -- clunks every fid its session
   still holds, and each clunk does what it would have done, as Plan 9's lib9p destroys a
   connection's fids (vote M55). The app records the count last (`chan N hangup: K fid(s)`).
 - One channel never stalls another. The driver keeps a bounded queue per channel toward its
@@ -944,9 +1037,9 @@ for later trees. A file added later is not a format break; a name or format chan
   - It cannot be created, removed or renamed.
   - When to read it and when to write it is the guest's clipboard broker's business (corona's
     policy). The file is an offer, never a second clipboard.
-- **`folders/`** lists one directory per folder the app shares, named as the app's setting
-  names it (non-empty, no `/` or NUL, not `.` or `..`). The list is empty when nothing is
-  shared.
+- **`folders/`** lists one directory per folder the app shares, named as the app names it
+  (non-empty, no `/` or NUL, not `.` or `..`): the folder's own name, with a number behind it
+  when another has that name (`work-2`). The list is empty when nothing is shared.
   - Each directory is that host folder's tree, read-only or read-write as the app's setting
     says. A modifying operation on a read-only folder answers EROFS.
   - The guest's kernel checks the modes the app reports before it asks the app (dev9p enforces
@@ -955,6 +1048,39 @@ for later trees. A file added later is not a format break; a name or format chan
     them), rename or remove there is refused in the guest with EACCES, and the app never sees
     it. EROFS answers what the kernel passes on: the owner's change of a mode or of explicit
     times, and any change by a process whose CAP_HOSTOWNER overrides the mode (vote M14).
+  - The list changes while the guest runs, as the person changes it in the app's Folders menu,
+    and no mount is made again for it. `folders/` lists what is shared at that moment, and its
+    modification time is that of the last change. Once a folder is not shared any more, every
+    request on it or on anything in it answers ESTALE, on a file that was open too; only a clunk
+    is answered as ever. What the guest has read by then it has.
+  - A folder that is shared again, or made read-only or writable, is another folder to whoever
+    held something of the first one: what was held stays ESTALE, and a new walk finds the new one.
+    So no request is answered by a rule other than the one its file was opened under.
+  - **A share is the folder the person chose, and not whatever comes to be at its path.** The path is
+    resolved once, when they choose it: the one path to that folder with no link in it, and its
+    volume's UUID. From then on it is opened with no link followed, and is the share only on that
+    volume. A guest that may write to a folder above it could otherwise put a link in its place, and
+    a stick of the same name would be taken for the one that was shared. Each walk from `folders/`
+    into the share looks at the path anew, so a folder that was replaced, or a volume that was taken
+    out and put back, is found again; one that is not there answers ENOENT.
+  - **No share reaches the app's own directory** (4.7: the guest's disks and this list are in it).
+    A share of it is refused, and one of a folder above it finds EACCES there. Nor is anything moved,
+    removed or replaced that leads to it (EACCES): each directory above it, and each link that the path
+    the app was given goes through. Another directory could otherwise be put where the app looks for its
+    own at the next start.
+  - What the guest can have the app hold is bounded: open files (4096, or half of what the app may
+    open, if that is less: ENFILE past it), record locks (8192: ENOLCK) and 256 MiB of everything else:
+    fids and the paths they name, texts and listings that are open (ENOMEM), and buffers for messages
+    above 8 KiB (past it 8 KiB is the msize agreed). One session has at most half of each. Requests that
+    wait for their session have a bound apart from these, since a channel that is past it is closed: each
+    channel has 1 MiB that no other can take, and past that up to 16 MiB out of the 64 MiB that all have
+    together. There are at most 256 sessions, and a channel more is closed as it opens; the line goes on.
+    Only a guest that leaves another 256 channels unclosed loses its line. Replies are sent as they are
+    made, not when all that was asked for at once is answered. A share that is stopped has its descriptors
+    closed and its locks dropped at once, whether the guest clunks or not.
+  - An open fid goes nowhere (EBADF), but a walk of no names makes another fid of its file, as Stratum
+    allows: the guest's kernel takes a process's own locks through one (ARCHITECTURE 9.6.11). That fid
+    is about the file that was open, whatever has its name by then.
   - The app never follows a host symbolic link while it resolves a walk or an open. A link is
     served as a link (readlink), and every open stays beneath the folder's root (macOS
     `O_NOFOLLOW_ANY` on each step).
@@ -979,8 +1105,9 @@ This is WSL's drvfs rule, and it avoids UTM's virtfs problem, where files keep t
 and only root can reach them. A session's mount is in its own namespace, so no other user
 reaches it.
 
-**Policy** lives in the app: which folders are shared, read-only or read-write, and whether the
-clipboard goes both ways. This is the way a drawterm server decides what it exports.
+**Policy** lives in the app: which folders are shared, read-only or read-write (its Folders menu,
+kept beside the person's system, 4.7; or `--share`, for one run), and whether the clipboard goes
+both ways. This is the way a drawterm server decides what it exports.
 Shared folders are served by the app's own 9P server, not by QEMU's `-virtfs local`: one
 transport and one policy point (vote M5).
 
@@ -1022,20 +1149,117 @@ Crates: `objc2-app-kit` (NSApplication, NSWindow, NSMenu, NSEvent monitors, full
 `objc2-metal` (device, command queue, blit), `objc2-io-surface`, `objc2-foundation`
 (`NSXPCConnection` or raw libxpc via `extern "C"`), `zbus` 6 p2p (+ the `qemu-display`
 crate as the typed proxies; MIT), a 9P server crate (there is none in the tree's userspace
-that targets std; write a small one -- the message set is 13 verbs), `clonefile` via libc.
+that targets std; write a small one -- the message set is 13 verbs).
 No winit, no wgpu: the window needs native menus, kiosk presentation options, IME and
 exact key routing (R2), and the drawing is one textured quad (F11). Threads: main (AppKit
 + display link), D-Bus (one thread that owns both connections and never leaves `block_on`:
 zbus 6 has no executor thread of its own and QEMU calls the listener synchronously, M-3),
-input (so that the window's thread never waits for QEMU), 9P server, XPC. Rendering with raw Metal keeps the
-IOSurface path a two-liner (`newTextureWithDescriptor:iosurface:plane:`).
+input (so that the window's thread never waits for QEMU), 9P server, XPC. The list of shared
+folders is one object that the main thread changes and every 9P session asks
+(`app/src/interop/shares.rs`), and neither waits for the other's host calls. Rendering with
+raw Metal keeps the IOSurface path a two-liner (`newTextureWithDescriptor:iosurface:plane:`).
 
 ### 4.6 The QEMU fork
 
-Base **v11.1.3** (vote M8): in-kernel GICv3 + vGIC save/restore + nested + SME are upstream
-(D1-D3), so the queue starts small. Patch queue (git branch `thylacine/11.1`, one patch per
-file-topic, `git format-patch` into `macrunner/qemu-patches/`, rebased per stable point
-release):
+Base **v11.1.4** (vote M8: 11.1.x stable; the step from 11.1.3, which the findings were
+read in, touches none of `ui/`, `target/arm/hvf`, virtio-gpu or the `virt` machine):
+in-kernel GICv3 + vGIC save/restore + nested + SME are upstream (D1-D3), so the queue
+starts small. Patch queue (git branch `thylacine/11.1`, one patch per file-topic,
+`git format-patch` into `macrunner/qemu-patches/`, rebased per stable point release).
+
+As built (2026-12-23), ten patches:
+
+- `0001` `ui/dbus.c`: `-display dbus,p2p=on,fd=N`, item 6 below.
+- `0002` `system/main-xpc.c`, the program `qemu-xpc-aarch64`: QEMU as an XPC service (4.1).
+- `0003` `util/osdep.c`: a guest's flush reaches the medium. QEMU answered it with `fsync`,
+  which on macOS hands the data to the drive and promises nothing of the order it is
+  written in; Stratum's commits need that order. It is `F_FULLFSYNC` now, as in Apple's own
+  virtual machines.
+- `0004` `target/arm/hvf/hvf.c`: item 8 below, and what belongs to it: an instruction that
+  cannot be fetched (a jump to a device, or to nothing) is an abort in the guest, where QEMU
+  tried it again without end and wrote a line to its log each time (490,000 in ten
+  seconds); a bad page table met by a cache operation or an address translation is one too,
+  where QEMU skipped the instruction as if it had worked; an exit of no known kind is an
+  undefined instruction. A system error (SError) is no instruction's doing and changes nothing
+  in the guest. `macrunner/helper/test/abort.sh` is its test.
+- `0005` `net/slirp.c`: `-netdev user,host-loopback=off` (4.8). `macrunner/helper/test/net.py` is its
+  test.
+- `0006` `target/arm/hvf/hvf.c`: a request to leave the guest is not lost. Hypervisor.framework forgets
+  one that comes while the vCPU leaves the guest for another reason, and the loop went in again without
+  a look. The monitor then waited for that vCPU for ever: with a guest that uses a device all the time,
+  after 2 and after 12 questions. `macrunner/helper/test/leave.py` is its test.
+- `0007` `target/arm/hvf/hvf.c`, `accel/hvf/hvf-all.c`: a vCPU that macOS holds goes on (below).
+- `0008` `ui/egl-helpers.c`: a rectangle that is read back goes to the rows it comes from.
+  Upstream puts every one at the top of the picture.
+- `0009` `ui/egl-helpers.c`: OpenGL ES by ANGLE, item 1.
+- `0010` `ui/dbus-listener.c`, `ui/iosurface-frames.m`, `system/main-xpc.c`: item 2 (4.2).
+- `0011` `hw/display/virtio-gpu-virgl.c`: what a guest has written to the log is bounded, ten lines in
+  ten seconds. A program that draws wrongly had one for each draw, and pushed QEMU's own words out.
+  The few lines that virglrenderer has about the host itself (fences, the switching of contexts) are
+  counted apart, and a reset tells what was left out.
+
+virglrenderer (upstream's main at a pinned commit: 1.3.0 lacks bounds checks made since) has
+nineteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
+3.0, two of ours for the thread that waits for fences, and eleven of ours for what a guest could do:
+
+- `0009`: that thread told a fence through a context that had been freed meanwhile, a function
+  pointer out of memory the guest can fill.
+- `0010`: a reset of the device while that thread waited for a poll stopped QEMU for good.
+- `0011`: a fence for which no sync object can be made is told when its work is done. It was dropped,
+  and with it every one after it.
+- `0012`: a copy between textures that cannot be drawn into gave the guest the helper's old memory,
+  where the source's backing was short.
+- `0013`: a surface of more than one layer ended the helper: OpenGL ES 3.0 lacks the function for it.
+- `0014`: any other function it lacks is an error of the context that led to it, by epoxy's own hook.
+- `0015`: the result of a query that was never ended was eight bytes of the helper's stack.
+- `0016`: that copy did nothing for a plain texture and for an array's last layers, and what it did copy
+  was right for whole levels alone. Its buffer has the size of what is copied.
+- `0017`: that copy reads the guest's memory of the texture. An upload that came from elsewhere, as Mesa
+  sends one to a texture in use, was not in that memory, and the copy looked for the level in the wrong
+  place from then on.
+- `0018`: a timestamp query was never answered, and the program that asked waited for good. ANGLE has timer
+  queries on Metal and no timestamps, so the answer is the Mac's clock when the query ends. That is
+  earlier than the GPU's own time by the work it has still to do; the time that something takes
+  (`GL_TIME_ELAPSED`) is the GPU's. Two such answers compare with each other. With
+  `glGetInteger64v(GL_TIMESTAMP)`, which Mesa answers from the guest's clock, they do not: the Mac's
+  began with the Mac. On any other host of virgl the GPU has a clock of its own too.
+- `0019`: two lines of the log began with the name that a program gives its context, so it could write
+  one that begins like the host's own (QEMU's `0011` sorts them by that). The name comes last.
+
+ANGLE has two, `macrunner/angle-patches`. `0001`: a command buffer that Metal ended with an error counts as
+over, and its error is told to no other context. `0002`: a context that waits for another's fence gives
+the GPU no event to wait for. All contexts have one queue, whose order is that wait already (Metal tells
+the ends of its command buffers in the order of their commits, which `helper/test/angle.m` asks); and an event
+that a failed buffer was to signal never comes, so that everybody's work stood behind the wait. `0001` goes with a build switch of ANGLE's that has to be given its two words as well
+(`angle/CMakeLists.txt`). By ANGLE's default one such buffer, which any
+program of the Mac that hangs the GPU can cause, ends every fence and every new context for good.
+epoxy has one, to find ANGLE. `macrunner/helper/test/angle.sh` tries all of it without a machine, with
+the guest's own commands.
+
+**A vCPU that macOS holds.** When the Mac is short of memory, macOS makes pages of a guest read-only
+for a moment to learn which are in use. The guest's next store there is a permission fault of the
+second stage, for which the CPU does not give the guest-physical address, so macOS walks the guest's
+own page tables. If its sweep has set aside a page of those tables too, the walk fails, and the
+framework enters the guest again at the same store, without end and without a word to QEMU. A vCPU
+stood like that for up to 5.5 seconds (macOS 27.2.1, M2, 8 GB); a kernel test that waits for
+the other CPUs fails then. Read from the exit block the kernel shares with the framework: reason 11,
+a write, a permission fault of level 3, and a physical address of all ones.
+
+What ends it is a new entry for the tables' pages. A pause, an access by the host, the same rights
+given again for the one page, and another page unmapped and mapped did nothing. A second stage of
+4 KiB pages (macOS 26) has it as well. So the repair is a watch: a timer looks at the vCPUs ten times
+a second, and one that stays in the guest and uses the processor is made to leave it. If its registers
+are those of the last look and less than three quarters of the thread's processor time was the
+guest's, it is held, and QEMU takes the right to write from all of the guest's memory and gives it
+back (`hvf_renew_memory`, under a millisecond for 2 GiB, and then the guest enters its pages again).
+The share is what tells it from a guest that spins at one instruction: 42 percent against 99.
+Five boots each on a Mac short of memory: without the patch macOS held the vCPUs for 28.8 seconds in
+all and for 3.5 in one go, with it for 4.8 and 0.4, and each of the 19 it found went on at the first try.
+That taking the right to write and giving it back harms no guest is `macrunner/helper/test/renew.py`'s to
+show: the kernel's own suite passes while it is done a hundred times a second.
+
+Item 5 is not needed (H3), and item 3 became the copy of 4.2. The rest of the list is still
+to come, each with the work it serves:
 
 1. `ui/egl-helpers.c`: a Darwin branch of `egl_init()` using ANGLE's
    `eglGetPlatformDisplayEXT(EGL_PLATFORM_ANGLE_ANGLE, ..., EGL_PLATFORM_ANGLE_TYPE_METAL)`
@@ -1054,13 +1278,24 @@ release):
 8. `target/arm/hvf/hvf.c`: an undecodable data abort (ISV=0, or a stage-1 walk fault) is
    reported and injected into the guest as an external abort instead of `assert` (H4) --
    upstream candidate (it is their TODO).
-9. Build: single target `aarch64-softmmu`, arm64 host only (vote M3),
-   `--disable-*` everything unused (no gnutls, libssh, libusb, vde, capstone, curses,
-   cocoa, sdl, gtk, vnc?, spice), `--enable-hvf --enable-dbus-display --enable-virtfs
-   --enable-coreaudio --enable-virglrenderer --enable-opengl --enable-slirp`.
+9. Build: single target `aarch64-softmmu`, arm64 host only (vote M3), every option off but
+   the ones used: hvf, the D-Bus display, pixman, coreaudio, slirp, fdt, opengl and
+   virglrenderer. No virtfs, which vote M5 left without a use. No TCG: the app runs
+   its guest on the hypervisor or not at all, and a program with no code generator needs no
+   leave to make memory executable. The devices are the ones on the app's command line
+   (`macrunner/helper/thylacine.mak`).
+
+**The libraries are built with it** (`macrunner/helper/build.sh`): glib and ANGLE as dylibs,
+pixman, libslirp, libfdt, epoxy and virglrenderer into the program, all for macOS 15.0 and
+from pinned tarballs, or for ANGLE and virglrenderer from a pinned commit whose files are
+checked against their git tree. A library
+from Homebrew is built for the macOS it was installed on: on a Mac with macOS 27 its glib and
+libslirp start on nothing older, against vote M3. `macrunner/check-macho.py` refuses a
+bundle with such a file, with a library that is neither the system's nor its own, or with a
+path of the building Mac in it.
 
 Dependencies and bundling: glib/gio/gobject/gmodule, pixman, libslirp, zstd (optional),
-libfdt, libepoxy (EGL only), ANGLE (`libEGL.dylib`, `libGLESv2.dylib`), virglrenderer (+
+libfdt, libepoxy (EGL only), ANGLE (`libangle.dylib`, EGL and OpenGL ES in one), virglrenderer (+
 `virgl_render_server`), MoltenVK (`libMoltenVK.dylib`) and/or KosmicKrisp
 (`libvulkan_kosmickrisp.dylib` + ICD JSON) with the Vulkan loader. All relinked to
 `@rpath` / `@executable_path/../Frameworks` with `install_name_tool` (or built with
@@ -1072,13 +1307,47 @@ Size: section 3.6 P4.
 
 ### 4.7 Packaging, signing, first run, updates
 
-- Bundle: `Thylacine.app/Contents/{MacOS/Thylacine, XPCServices/thylacine-vmm.xpc,
-  Frameworks/*.dylib, Resources/{guest/kernel.elf, guest/ramfs.cpio, guest/pool-template.img,
-  keymaps}}`. Per-user state in `~/Library/Application Support/Thylacine/{pool.img,
-  disk.img, state/}`; first run `clonefile`s the template (E5) and writes a config.
+- Bundle (`macrunner/bundle.sh`): `Thylacine.app/Contents/{MacOS/Thylacine,
+  XPCServices/thylacine-vmm.xpc, Resources/guest/{manifest, data}}`. The guest
+  (`bundle.sh --guest`) is what `tools/build.sh` built, packed by `macrunner/pack-guest.py`: the
+  names and sizes of the kernel, the ramfs, the disk and the baked pool, and those runs of their
+  bytes that are not zero. A bundle's signature is made and checked over every byte a file appears
+  to have, and a pool is mostly hole: the ci image's is 2.5 GB with 312 MB in it, and a person's
+  has to be much larger, because a pool cannot grow. The helper's dylibs are in the helper's own `Contents/Frameworks`, with the licences
+  and what it was built from in its `Resources`: it is a GPLv2 program whole by itself, and
+  the app loads none of its libraries.
+- A person's system is `~/Library/Application Support/Thylacine/system`, those four files laid out as
+  in a build directory. The app without arguments runs it, and makes it at the first run
+  (`app/src/install.rs`): unpacked under another name, synced, renamed, so that it is there whole or
+  not at all. One app at a time has it (a lock on the directory). It says what guest it was made from.
+  Beside `system`, the file `folders` has what the person shares with the guest: a line for each, the
+  UUID of the folder's volume (`-` if it has none), and the folder as `--share` takes it. A change
+  that takes something away is on the disk before the menu says that it is done; if it cannot be
+  written the old list is removed, so that the next start does not share what was taken back. A new list
+  that has the old one's place stays, also when the disk will not say that it is written: the person is
+  told that a loss of power may undo the change. A line
+  that this run could not take goes back as it was, and the window says at the start which lines those
+  are.
+  The unpacking takes the place of the `clonefile` of a sparse template that E5 proposed, for
+  the reason above.
+- **The four files stay together.** The ramfs has the pool's key in it, drawn anew at each bake, so
+  the ramfs of a newer app could not open an older pool; and the programs in `/bin` are the ramfs's
+  while `/lib` is the pool's. An app that carries a newer guest therefore goes on with the system
+  that is there. How a person's system is brought up to date is the updater's question, below.
+- **Whose image it may be.** `bundle.sh` refuses every guest unless `--developer` says that it is meant,
+  and names what it knows to be wrong with it (the passwords of `DEV_ACCOUNTS`, another bake's key);
+  `dmg.sh` refuses such a one too, and one that names the builder's home. The packed guest says whom it is
+  for in a file beside it (`for`: `people`, or `a developer`); one that does not say `people` goes to
+  nobody else, and one that says nothing neither. An image for people has no account: `docs/INSTALLER.md` has the
+  first boot ask for one (section 8 there), and that is not built yet. So is the pool's own key
+  (section 7 there): a copied template's is everybody's.
+- **The licences travel with what they are for.** The app's own (GPLv3) and the text of every crate that
+  is linked into it are in the app's `Resources/licences`, put there by `macrunner/licences.py`, which
+  fails on a crate without a text. The helper has its own set.
 - Signing: `codesign -s - --deep` is NOT enough for entitlements; sign inner binaries first,
   the helper with `--entitlements` (hypervisor only; no vm.networking, E2), then the app
-  (P1). DMG: plain `hdiutil create -format ULMO` (lzma) with an Applications symlink.
+  (P1). DMG (`macrunner/dmg.sh`): plain `hdiutil create -format ULMO` (lzma) with an Applications
+  symlink and the page `Open me first.txt`; the script mounts what it made and checks it there.
 - First launch: Gatekeeper refuses (quarantined, unsigned by an identity); the README and
   the DMG background say: open once, then System Settings > Privacy & Security > Open
   Anyway (P2). The app itself, once running, strips nothing.
@@ -1089,6 +1358,12 @@ Size: section 3.6 P4.
 ### 4.8 Networking, audio, time, power, suspend
 
 - Network: slirp `-netdev user` with `hostfwd` rules editable in the app (E2). No vmnet.
+  libslirp makes the Mac's own loopback of the gateway's address (10.0.2.2), so any program
+  in the guest could reach the servers on the Mac that listen for the Mac alone, which ask
+  nobody who they are. The app turns that off (patch 0005); `tools/run-vm.sh` leaves it on,
+  for a developer's own tests. A server on the Mac that listens on every interface is another
+  matter: the guest reaches it at the Mac's address on its network, as every machine there does.
+  The connection is the helper's, so the server sees it come from the Mac itself.
 - Audio: alpha `-audiodev coreaudio` in the helper (E3); product `-audiodev dbus` -> the
   app's CoreAudio output unit so volume/device selection is the app's (F8).
 - Time: `-rtc base=utc,clock=host`; after a host resume the app writes `/mnt/mac/time` and
@@ -1148,7 +1423,7 @@ to print the ID registers from a scratch vCPU); it costs seconds per machine.
    (`-display dbus,p2p=on`), the GICv3-under-HVF flip, `run-vm.sh` growing the fork as an
    optional `THYLACINE_QEMU=` binary. (Done 2026-11-11: `THYLACINE_DISPLAY=app`, and `=dbus`
    with serial left live for tests; both drop `gpu-mmio0`, because a client is handed
-   console 0. `THYLACINE_QEMU=` is still owed.)
+   console 0. 2026-12-23: `THYLACINE_QEMU=`.)
 5. **Lictor (Astra, `docs/handoffs/`)**: handle `VIRTIO_GPU_EVENT_DISPLAY` as `mode auto`
    (B5). **Corona**: the `snarf` file contract (E6). **Nocturne**: nothing changes for
    `-audiodev coreaudio`; the dbus audio route is a host-side swap.
@@ -1167,15 +1442,15 @@ to print the ID registers from a scratch vCPU); it costs seconds per machine.
 
 ## 8. Phasing
 
-- **Alpha (window, 2D, input, resize, clipboard, one shared folder).** A1: fork v11.1.3,
-  headless build with hvf + dbus-display + virtfs + coreaudio + slirp; the in-kernel GIC
+- **Alpha (window, 2D, input, resize, clipboard, one shared folder).** A1: fork v11.1.4,
+  headless build with hvf + dbus-display + coreaudio + slirp; the in-kernel GIC
   boot (M-1). A2: the Rust app -- AppKit window, Metal layer, Unix.Map listener, keyboard/
   tablet input, fullscreen, menus; the helper an XPC service from the start (vote M1). A3: resize + HiDPI via SetUIInfo (A3a, the app tells the size; A3b, the guest takes a mode for any size told and follows a change: B5 as built). A4: the
   virtio-serial guest driver posting `/srv/mac`, newns's mount at `/mnt/mac` (vote M13), the
   app's 9P server with `snarf` and one shared folder under `folders/` (votes M5, M10, M11),
   and the power-key driver that Quit presses, with fshalt and the power control file
   (votes M12, M16). A5: packaging -- ad-hoc signed
-  bundle, DMG, the Open Anyway walkthrough; clonefile first run. Exit: a stranger installs
+  bundle, DMG, the Open Anyway walkthrough; the first run makes the system. Exit: a stranger installs
   it from the DMG and uses Halcyon for an hour, retina-crisp, copy/paste both ways.
 - **Beta (3D, audio in the app, suspend, updates).** B1: ANGLE + libepoxy + virglrenderer
   built and bundled; `egl_init` Darwin patch; `virtio-gpu-gl-pci`; IOSurface scanout
@@ -1372,7 +1647,7 @@ M-11 **IPA / BAR fit.** `-device virtio-gpu-gl-pci,blob=on,hostmem=1G` on the 36
 the `virt_set_high_memmap` outcome with and without UTM's PCIe-window patch.
 
 M-12 **Size and startup.** The stripped fork + dylibs + ANGLE + ICD sizes; `hdiutil` DMG
-size; `clonefile` time for the 5 GB sparse pool; click-to-login time (cold and warm).
+size; the time the first run takes to make the system; click-to-login time (cold and warm).
 
 M-13 **Networking.** slirp throughput (iperf-equivalent through `hostfwd`), DNS, and
 whether the guest's Weft stack needs anything slirp does not do (no ICMP, no inbound

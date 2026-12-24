@@ -48,8 +48,11 @@ or memorable token can be found by trying candidates. The `openssl rand
 -base64 32` command above writes 32 random bytes as 44 characters.
 
 For QEMU user networking on the same host, `10.0.2.2!5640` reaches this
-loopback listener. To serve another machine, bind npxf to the host's reachable
-interface address and use its dotted IPv4 address in Haul. The server requires
+loopback listener. In Thylacine's app for the Mac it does not, because the app
+keeps the guest from the Mac's loopback; share a folder in the app instead, as
+described in A Mac's Folders and Clipboard. To serve another machine, or a guest
+in the app, bind npxf to the host's reachable interface address and use its
+dotted IPv4 address in Haul. The server requires
 a token; Haul's plain 9P mode cannot connect to it. Stop the host server with
 Ctrl-C after unmounting its clients.
 

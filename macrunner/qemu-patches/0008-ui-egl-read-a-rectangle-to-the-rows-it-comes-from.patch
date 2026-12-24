@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Wed, 23 Dec 2026 00:30:55 +0100
+Subject: [PATCH] ui/egl: read a rectangle to the rows it comes from
+
+egl_fb_read_rect() put every rectangle at the top of the surface: a rectangle
+that did not begin in row 0 was drawn over the rows above it, and its own
+stayed as they were.
+---
+ ui/egl-helpers.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/ui/egl-helpers.c b/ui/egl-helpers.c
+index d689f18..ca9fa90 100644
+--- a/ui/egl-helpers.c
++++ b/ui/egl-helpers.c
+@@ -188,8 +188,8 @@ void egl_fb_read_rect(DisplaySurface *dst, egl_fb *src, int x, int y, int w, int
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, src->framebuffer);
+     glReadBuffer(GL_COLOR_ATTACHMENT0_EXT);
+     glPixelStorei(GL_PACK_ROW_LENGTH, surface_stride(dst) / 4);
+-    glReadPixels(x, y, w, h,
+-                 GL_BGRA, GL_UNSIGNED_BYTE, surface_data(dst) + x * 4);
++    glReadPixels(x, y, w, h, GL_BGRA, GL_UNSIGNED_BYTE,
++                 surface_data(dst) + (size_t)y * surface_stride(dst) + x * 4);
+     glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+ }
+ 

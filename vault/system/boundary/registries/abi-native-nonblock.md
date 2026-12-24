@@ -14,13 +14,16 @@ mirrors:
   - kernel/include/thylacine/vivarium.h
   - usr/lib/pouch/patches/0056-pouch-dup-fcntl-status.patch
 created: 2026-09-18
-updated: 2026-10-15
+updated: 2026-12-22
 ---
 ## Contract
 
 Native 123 SET_NONBLOCK takes fd and on (0 or 1). It sets or clears CNONBLOCK
 on the owned Spoor's shared open-file description, including aliases created by
-dup. Success is 0; invalid fd range or mode returns EINVAL, and a missing
+dup. **An end of a hypha is the exception** (operator vote 17, 2026-12-22,
+[[dec-2026-12-22-b4-confinement]]): its holders need not trust each other, so the mode is the
+handle's own. A dup and a fork's child start with a copy, a file from a spawn or a claim starts
+waiting ([[sub-kernel-handle]], `Dev.read_now`). Success is 0; invalid fd range or mode returns EINVAL, and a missing
 handle returns EBADF. A live handle that is not a Spoor answers 0 and changes
 nothing (`handle_set_nonblock`); Pouch's F_SETFL relies on that, since it
 sets the flag on whatever native descriptor it is handed. It grants no new

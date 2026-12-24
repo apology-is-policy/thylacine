@@ -86,7 +86,7 @@ expect {
                  $expect_out(1,string)x$expect_out(2,string) on\
                  $expect_out(3,string)x$expect_out(4,string)"
     }
-    -re {gallery: [^\r\n]*(no compositor|not a recognized image|read failed|present failed|too large|jpeg:)} {
+    -re {gallery: [^\r\n]*(no compositor|not a PNG or JPEG picture|cannot start the decoder|the decoder |read failed|present failed|too large|jpeg:)} {
         lc_fail "gallery failed on /test.jpg: $expect_out(0,string)"
     }
     "snare:"          { lc_fail "gallery faulted (snare)" }

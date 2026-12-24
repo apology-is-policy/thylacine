@@ -10,19 +10,24 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
-updated: 2026-12-14
+updated: 2026-12-24
 ---
-## Native ceiling 141
+## Native ceiling 145
 
-The native ceiling is SYS_NOTE_WAIT, at 141 since vote 24 (2026-11-03); Linux's 141 is
-getpriority, which has no row. SYS_NOTE_DISPOSE takes 139 (vote 18, 2026-11-03), Linux
+The native ceiling is SYS_CLAIM, at 145 since 2026-12-22 (Linux's 145 is setreuid, no row;
+[[sub-kernel-mycelium]]). SYS_OFFER is 144, Linux's setgid: a TIER2 row, consumed before the
+native switch, so a Linux Proc offers nothing, and a native program mis-declared as Linux reads
+EPERM or 0, neither of which is an offer's number. SYS_WATERHOLE is 143 (Linux's setregid, no
+row; [[sub-kernel-waterhole]]). SYS_HYPHA is 142 ([[sub-kernel-hypha]]); Linux's 142
+is reboot, which has no row. SYS_NOTE_WAIT holds 141 since vote 24 (2026-11-03); Linux's 141 is
+getpriority, which has no row either. SYS_NOTE_DISPOSE takes 139 (vote 18, 2026-11-03), Linux
 rt_sigreturn's number, which viv_linux_dispatch intercepts before the table.
 
 SYS_ACCOUNT holds 140 under votes 47 and 48 (2026-11-03). It raised the ceiling over
 rt_sigreturn and setpriority, each argued per number in vivarium.c. setpriority has no row,
 so a Linux Proc takes ENOSYS before the native switch, reaches no account operation and is
 charged without one, and a native program mis-declared as Linux loses the call, which
-confers nothing. The ceiling argument now starts at setgid (144).
+confers nothing. The ceiling argument now starts at setuid (146).
 
 POSTNOTE_TID held it at 138 from vote 14 (2026-11-02). The rows that
 raise newly covers are argued per number in vivarium.c: rt_sigprocmask and rt_sigpending
@@ -268,6 +273,19 @@ they are the best short statement of what this layer is for:
   arguments each — and arg 1 is a **pointer to an array of pointers**, arg
   2 an **entry count**. The renumber would write `iovcnt` bytes of the
   guest's own iovec array to the fd.
+
+**`readv` and `writev` are one transfer** (2026-12-22, `viv_iov_transfer`). Until then each
+entry was its own call on the file, which was wrong three ways: a readv whose first entry
+took all a pipe held blocked on the second with bytes in hand; another writer's bytes could
+land inside a `writev` under PIPE_BUF; and on a UDP socket every entry was a datagram. The
+entries now go through one staging buffer around one read or write. Past the buffer, a write
+goes round again after each full round, as Linux's blocks until all is sent, and a read does
+so only on a seekable file. The array is walked twice: once to judge it all before anything
+moves, once to move, with every address checked again. A fault while gathering sends nothing
+of that round. Entries may overlap, so the total says nothing about the memory behind it, and a
+syscall is not preempted: the total is cut at 128 MiB (`VIV_IOV_TOTAL_MAX`; Linux cuts at
+`MAX_RW_COUNT`), and between rounds the call yields and stops for a death. A call of one round
+yields nowhere. Tests: `sys_hypha.vectored_call_is_one_transfer`, `long_vectored_call_ends`.
 
 `F_DUPFD_CLOEXEC(fd, min)` is the third and the sharpest on authority:
 SYS_DUP's second argument is a **rights mask**, so a renumber would read
@@ -742,13 +760,34 @@ POLLPRI, so dropping the bit silently turns a pure-exceptfds wait into an
 **infinite block**, and treating it as POLLIN would report ordinary data
 as an exception. Both dishonest options are worse than the error.
 
+**pselect6's sets are as long as the caller's table.** `nfds` is clamped to
+`handle_table_span`, the numbers that the table has blocks for when the call is made, which is
+Linux's `max_fds`: a bit past it names no open file. A Linux program may hold 1024, but one
+that held more when it was a native program keeps them across the exec, so the span may pass
+an `fd_set`. Then the three sets come from the heap, and a page that cannot be had is ENOMEM,
+as in Linux's `core_sys_select`. The kernel reads and writes `vivarium_fdset_bytes(nfds)` bytes
+of each set and no more, whichever buffer it uses. The device witness is `viv-pheno-probe`'s
+`wide` mode, which joey runs at every boot: a native program holds a file at number 1500, becomes
+a Linux program by `execve`, and asks `pselect6` about it.
+
+**pselect6 waits for a bit.** `viv_select_wait` polls, and an fd that answers and sets no bit
+leaves the wait (`vivarium_select_drop_answered`): it said `POLLHUP` alone to a writer, and no
+hang-up is taken back (ARCH 23.3). The wait goes on for the others, and for what is left of the
+time by the clock. Each round drops one fd at least, so there are at most `POLL_MAX_NFDS` of
+them, whatever a server answers. The caller's signal mask holds over all rounds. Tests:
+`poll.select_waits_past_a_hangup`, and `viv-pheno-probe` L375 and L376.
+
+**A descriptor that cannot be made says why.** `socket`, `accept`, `dup`, `F_DUPFD`, `dup3` and
+`pipe2` pass the table's own answer up: EMFILE at the limit, ENOMEM when no page is left for a
+block ([[sub-kernel-handle]]). `dup` and `F_DUPFD` look the source up first when the reservation
+fails, so a closed fd stays EBADF. `pipe2` keeps ENFILE for the pipe itself.
+
 ## Performance
 
 Two linear scans over small constant tables (11 T1 rows, 73 reject rows)
 per translated syscall; no allocation, no lock, no memory access outside
 the caller's frame. The socktab scan is bounded by `VIV_SOCK_MAX` (64,
-chosen to keep the table under a page while staying generous against
-PROC_HANDLE_MAX; exhaustion is EMFILE, not an extinction).
+chosen to keep the table under a page; exhaustion is EMFILE, not an extinction).
 
 Not a measured hot path. If it becomes one, the T1 table is a candidate
 for a direct-indexed array — the numbers are dense enough below 300 —

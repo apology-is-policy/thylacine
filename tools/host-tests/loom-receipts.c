@@ -18,12 +18,17 @@ static void spin_unlock(spin_lock_t *l) {if(!l->held)abort();l->held=0;}
 #include <thylacine/page.h>
 struct Burrow { u8 *pages; size_t size; };
 #define page_to_pa(p) (p)
-#define pa_to_kva(p) (p)
+#define pa_to_kva(p) ((void *)(p))
 static u64 g_loom_created;
 static unsigned heap_live,burrow_live,wakes;
 void extinction(const char *msg) {fprintf(stderr,"FAIL extinction: %s\n",msg);exit(1);}
 static void *kmalloc(size_t n,unsigned flags) {(void)flags;void *p=calloc(1,n);if(p)heap_live++;return p;}
 static void kfree(void *p) {if(p){if(!heap_live)abort();heap_live--;free(p);}}
+static struct page *alloc_user_pages(unsigned order,unsigned flags,bool exempt) {
+    (void)exempt;return kmalloc((size_t)PAGE_SIZE<<order,flags);
+}
+// The ring's ops, which nothing here submits.
+static struct Loom *with_ops(struct Loom *l,bool exempt) {(void)exempt;return l;}
 static struct Burrow *burrow_create_anon(size_t n,bool exempt) {
     (void)exempt;struct Burrow *b=calloc(1,sizeof(*b));if(!b)return NULL;
     b->pages=calloc(1,n+64);if(!b->pages){free(b);return NULL;}
@@ -46,7 +51,7 @@ void loom_unref(struct Loom *l) {
     for(unsigned i=0;i<64;i++) if(l->ring->pages[l->ring->size+i]!=0xa5) {
         fputs("FAIL ring guard corrupted\n",stderr);exit(1);
     }
-    free(l->ring->pages);free(l->ring);burrow_live--;kfree(l);
+    free(l->ring->pages);free(l->ring);burrow_live--;kfree(l->chain_pool);kfree(l);
 }
 static struct Loom *watch_ring;
 static struct loom_pool_bank *watch_bank;

@@ -2246,9 +2246,9 @@ pub struct Gpu {
     /// ORDER is the display-safe teardown's whole invariant -- `set_scanout`
     /// (the unbind) and `resource_unref`. It exists because the self-test's
     /// "ordering witness" could not, in fact, witness an ordering (audit F5):
-    /// checking `bound_res == 0` after the destroy catches the unbind being
+    /// checking that nothing is `bound` after the destroy catches the unbind being
     /// OMITTED, but an INVERTED teardown (unref, then unbind) clears
-    /// `bound_res` just the same and read as a pass -- and inversion is the
+    /// `bound` just the same and read as a pass -- and inversion is the
     /// display-fatal arrangement the ordering exists to forbid. A per-command
     /// tick makes the order itself observable, so the arm can assert what its
     /// name claims. Counts commands ISSUED (before the response), which is
@@ -3638,6 +3638,21 @@ impl Gpu {
         self.owed_frees.iter().any(|o| o.res == resource_id)
     }
 
+    /// The resources this service is still to free, or has freed since the last
+    /// `take_retired_resources`: a debt, a ring that waits for its last mapping,
+    /// and one that waits for the display. One given up is in none of them, and one
+    /// that a poisoned chain bars is left out (`held_by` as `pay_owed_frees` has it).
+    pub fn frees_coming(&self, held_by: impl Fn(u32) -> alloc::vec::Vec<u32>) -> alloc::vec::Vec<u32> {
+        let c = &self.ctrl;
+        let owed = self.owed_frees.iter().map(|o| o.res)
+            .chain(self.hostmem_parked.iter().map(|p| p.ring.res_id))
+            .chain(self.condemned[..self.condemned_n].iter().filter(|e| e.unref_requested).map(|e| e.res));
+        let poisoned = (0..FENCED_SLOTS).filter(|&i| c.fslot_poisoned[i]).map(|i| c.fslot_reach[i]);
+        crate::gpu_api::frees_that_come(owed, c.dead, poisoned, held_by).into_iter()
+            .chain(self.retired_resources.iter().copied())
+            .collect()
+    }
+
     /// The owed frees a new chain may not go to the device past, and the one
     /// standing down after a stall its own repeat met, whose holders' chains
     /// may (`gpu_api::owed_barrier`); neither once the engine is dead (nothing
@@ -3947,6 +3962,11 @@ impl Gpu {
             GPU_CTRL_HDR_LEN,
             VIRTIO_GPU_RESP_OK_NODATA,
         )
+    }
+
+    /// `gpu_api::create_waits` over the chains parked now.
+    pub fn create_waits(&self, ctx_id: u32, blob_id: u64) -> bool {
+        crate::gpu_api::create_waits(self.ctrl.parked.iter().map(|p| p.reach), ctx_id, blob_id)
     }
 
     /// V-3b-1c: mint a HOST3D ring -- the composed Model B ring lifecycle over

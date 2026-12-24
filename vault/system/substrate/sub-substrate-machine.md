@@ -12,7 +12,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 ## Purpose
 
@@ -26,6 +26,12 @@ inconsistencies" (TOOLING.md §3).
 - `-machine virt` with the accel-appropriate GIC version; `-smp 4` and
   `-m 2048` by default.
 - Boots `thylacine.bin` (the flat image), never the ELF.
+- Runs the `qemu-system-aarch64` on PATH, or the one `THYLACINE_QEMU` names.
+  That one has to have the same file name (the interactive harness finds its
+  guests, to end them, by it) and has to run: the accelerator probes read a
+  QEMU that says nothing as one without the accelerator. No device asks for a
+  boot ROM (`romfile=` on the PCI NIC), which a QEMU without data files, such
+  as the Mac app's, does not have.
 - Wires the full device complement: two virtio-blk (pool + scratch disk),
   two NICs (mmio + PCI), keyboard/tablet/mouse, two GPUs, two RNGs, the 9P
   host share, and a QMP control socket.
@@ -353,6 +359,9 @@ early exits down from ~307k to ~1.8k per 10 s.
   keeps the monitor it attaches through for as long as it runs, and a monitor
   serves one client at a time: it is attached to `build/qmp-gate.sock`, and
   the tools' default, `build/qmp.sock`, stays theirs ([[sub-macrunner-app]]).
+  The app's own machine is not started by this script, and is held to it by a
+  test ([[sub-mac-app-machine]]): a device or an option that changes here for
+  `app` changes there.
 - **`app` alone binds the tablet to the display** (2026-11-12):
   `virtio-tablet-pci,...,display=gpu0,head=0`, declared after gpu0 because a
   bind to a display that does not exist yet fails without a word. In that

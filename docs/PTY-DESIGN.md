@@ -289,6 +289,42 @@ TLC-green; step-vs-resume composes `debug_step.tla`.**
 
 ---
 
+### 4.1 A job at birth (operator vote 101, 2026-11-13)
+
+A shell that spawns a child and then moves it with `SYS_SETPGID` leaves a time in which the child runs in the shell's own
+group, and a second one before the terminal is handed over. A `^C` or `^Z` in either misses the job and reaches the shell.
+`SPAWN_EXT_JOB`, a tail of `SYS_SPAWN_FULL_ARGV`, closes both:
+
+| Field | Meaning |
+|---|---|
+| `pgid` | 0: the child leads a new group. Else the group it joins |
+| `job_flags` | `SPAWN_JOB_FOREGROUND`: the child's group takes the terminal. `SPAWN_JOB_MINT_IF_GONE`: a group with no live member left becomes a new group, led by the child |
+| `tty_fd` | the spawner's terminal, with FOREGROUND only |
+| `job_reserved` | 0 |
+
+**The rules are the ones that exist.** The group follows `SYS_SETPGID`'s (a live member in the spawner's session, else
+`-T_E_ACCES`), the terminal `SYS_TTY_SET_FG`'s (it controls the spawner's session). The tail gives no authority: the spawner
+could make both calls a moment later.
+
+**When each is judged.** The terminal before a child exists, so that a refusal costs nothing. The group in the hold of
+`g_proc_table_lock` that links the child, so that it cannot lose its last member between the question and the answer. The
+session and the group a child inherits are read in that hold too: `setsid` writes both words under this lock, and a copy
+taken outside it could pair the old session with the new group. The terminal is given over after the child is linked and
+before its first thread is made ready, under the process table lock and then `g_pts_lock`, which is the order everywhere
+else. A terminal that ends in between is skipped: the child is in its group, and its reads see the hang-up.
+
+**What a refusal leaves.** No child, no handle and no page, and no number is answered. The ids drawn for the child are spent:
+it is made whole before the group is judged, and an id is never used again.
+
+**Not here.** A new session at birth is not part of the vote, and a spawn that asks for one with
+`SPAWN_PERM_SESSION_HANGUP` may not carry this tail (`-T_E_INVAL`): a child that already leads a group cannot start a
+session, and the hangup would not be armed. Nor is a read from the background (vote 102), which will find
+the group and the terminal already right.
+
+**The models.** `pty.tla` and `pty_stop.tla` have one foreground group, fixed for the whole run, and no birth. No action of
+theirs changes, so there is nothing to run again; what this section claims is held by the kernel tests `spawn_job.*` and
+`pts.interaction_wakes_for_a_birth`.
+
 ## 5. The userspace `ptyfs` server (PTY-2)
 
 A native `libthyla-rs` Proc, **joey-spawned directly with
@@ -956,13 +992,14 @@ Two userspace pieces, ZERO expected kernel bytes:
    vocabulary); the LS-7 raw-command dance keeps its exact shape with the
    fd swapped.
 3. **pgrp job formation.** With job control active, every external job (fg
-   command, pipeline, `&` background) is placed in its OWN process group:
-   ut `t_setpgid(pid, job_pgid)`s each spawned element (job_pgid = the first
-   element's pid) immediately after spawn — the parent-sets-live-child rule.
-   (The pre-`setpgid` window where a fast child still runs in ut's pgrp is
-   benign at v1.0: no TTIN/TTOU exists, and the fg handoff follows
-   immediately.) A fg job then gets the terminal: `t_tty_set_fg(0,
-   job_pgid)`; the kernel now routes `^C`/`^Z` (via the ptyfs ISIG →
+   command, pipeline, `&` background) is placed in its OWN process group: its
+   first element is born leading one and the others are born in it (section
+   4.1; until vote 101 was built, `t_setpgid` moved each one after its spawn).
+   When a group's last member has gone before the next element is spawned, the
+   join is refused, and ut spawns that element again as the leader of a new
+   group. The element that leads a fg job's group is born with the terminal, and
+   the ones that join leave it where it is: by then the job may have passed it
+   on, as a nested shell does. `fg` hands it over with `t_tty_set_fg(0, job_pgid)`. The kernel now routes `^C`/`^Z` (via the ptyfs ISIG →
    `SYS_TTY_SIGNAL` → fg-pgrp path) DIRECTLY to the job — the console-path
    note-forwarding in `wait_pids_interruptible` is not consulted on a pts.
 4. **The stop-aware fg wait + `fg`/`bg` resume.** The fg wait passes

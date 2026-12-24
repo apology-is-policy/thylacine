@@ -2,12 +2,13 @@
 id: seam-pouch-select-fd-bound
 type: seam
 title: "`select`/`pselect` reject valid fds >= 64 (stale PROC_HANDLE_MAX)"
-status: open
+status: closed
+closed-by: chg-2026-12-22-handle-table-grows
 surface: [sub-pouch-net]
 opened-by: chg-2026-06-24-355-poll-decouple
 tracker: "#355 companion"
 created: 2026-08-01
-updated: 2026-08-01
+updated: 2026-12-22
 ---
 ## Owed
 

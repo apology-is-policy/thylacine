@@ -416,8 +416,9 @@ int dev9p_loom_register(struct Spoor *c);
 // the descriptor against the flow's private ring view (the I-30 validator-once)
 // and issues Tweftio(WRITE); netd reads the ring in place + replies the count.
 // Returns 1 if handled (*accepted = bytes moved), 0 if NOT a weft write (the
-// caller falls back to the byte-copy path), -1 on a weft transport error. Called
-// from the write syscall handler with the caller's user VA (before any copy-in).
+// caller falls back to the byte-copy path), or a negative errno (the server's, or
+// -T_E_IO). Called from the write syscall handler with the caller's user VA
+// (before any copy-in).
 int dev9p_weft_try_write(struct Spoor *spoor, u64 ubuf_va, u32 len, u32 *accepted);
 
 // Weft-6b-3 data drive (RX): try the zero-copy read path for a /net data fd whose
@@ -426,7 +427,7 @@ int dev9p_weft_try_write(struct Spoor *spoor, u64 ubuf_va, u32 len, u32 *accepte
 // validator-once) and issues Tweftio(READ); netd recvs IN PLACE into the ring +
 // replies the count. Returns 1 if handled (*got = bytes recv'd, written directly
 // into the guest's ring), 0 if NOT a weft read (the caller falls back to the
-// byte-copy path), -1 on a weft transport error. Called from the read syscall
+// byte-copy path), or a negative errno, as above. Called from the read syscall
 // handler with the caller's user VA; on a handled read the handler does NO
 // uaccess_store (netd already wrote the bytes into the guest's shared mapping).
 int dev9p_weft_try_read(struct Spoor *spoor, u64 ubuf_va, u32 len, u32 *got);

@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 11:26:41 +0100
+Subject: [PATCH] metal: a command buffer that failed is over
+
+With ANGLE_METAL_LOSE_CONTEXT_ON_ERROR disabled a context outlives a command
+buffer that Metal ended with an error. The buffer's serial was still never
+marked complete, so a wait for a fence in it lasted until a later buffer had
+completed, or for ever if there was none.
+
+Nor is the error kept for the next flush any more. The queue is the
+display's: the context that flushes next need not be the one whose work was
+lost, and it would get GL_OUT_OF_MEMORY for what it never did.
+---
+ .../src/libANGLE/renderer/metal/mtl_command_buffer.mm     | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/metal/mtl_command_buffer.mm b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/metal/mtl_command_buffer.mm
+index ab85f512..c4332ab7 100644
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/metal/mtl_command_buffer.mm
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/metal/mtl_command_buffer.mm
+@@ -21,6 +21,7 @@
+ 
+ #include "common/debug.h"
+ #include "common/unsafe_buffers.h"
++#include "libANGLE/features.h"
+ #include "libANGLE/renderer/metal/mtl_occlusion_query_pool.h"
+ #include "libANGLE/renderer/metal/mtl_resources.h"
+ #include "libANGLE/renderer/metal/mtl_utils.h"
+@@ -689,7 +690,11 @@ void CommandQueue::onCommandBufferCompleted(id<MTLCommandBuffer> buf,
+     {
+         ERR() << "Completed MTLCommandBuffer failed, and error is "
+               << error.localizedDescription.UTF8String;
++#if ANGLE_METAL_LOSE_CONTEXT_ON_ERROR == ANGLE_ENABLED
+         mCmdBufferError.store(static_cast<MTLCommandBufferError>(error.code));
++#endif
++        // Contexts go on, and the queue is all of theirs: whichever flushed next would be told of an
++        // error that is another's.
+     }
+     MTLCommandBufferStatus status = buf.status;
+     if (status != MTLCommandBufferStatusCompleted)
+@@ -698,10 +703,13 @@ void CommandQueue::onCommandBufferCompleted(id<MTLCommandBuffer> buf,
+         // result in device lost.
+         // TODO(djg): Should this also check error.domain for MTLCommandBufferErrorDomain?
+         mIsDeviceLost = !error || error.code != MTLCommandBufferErrorNotPermitted;
++#if ANGLE_METAL_LOSE_CONTEXT_ON_ERROR == ANGLE_ENABLED
+         if (mIsDeviceLost)
+         {
+             return;
+         }
++#endif
++        // Contexts go on, so whoever waits for this buffer must be told that it is over.
+     }
+ 
+     if (timeElapsedEntry != 0)

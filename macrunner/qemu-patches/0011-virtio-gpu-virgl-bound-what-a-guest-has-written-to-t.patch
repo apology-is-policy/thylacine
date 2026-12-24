@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 11:26:23 +0100
+Subject: [PATCH] virtio-gpu-virgl: bound what a guest has written to the log
+
+virglrenderer has a line for every draw that it drops, and QEMU one for
+every command that it refuses. A guest program decides how many: whoever
+keeps the log of a machine finds nothing else in it. At most ten lines in
+ten seconds are written, and how many were left out.
+
+The few lines that virglrenderer has about the host itself, a fence that
+cannot be made or waited for, a context that cannot be made current, have an
+allowance of their own, or a program that draws wrongly would silence them.
+They are told by their beginning, so this needs a virglrenderer none of whose
+lines begins with the name that a guest gave a context.
+---
+ hw/display/virtio-gpu-virgl.c | 115 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 113 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 9bda572..d736c78 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -1033,6 +1033,98 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
+ }
+ #endif
+ 
++/*
++ * Whether a line that the guest had written goes to the log: a program that
++ * draws wrongly has one for each draw, and a log that is bounded would keep
++ * nothing else. What the host has to say of itself is counted apart, so that
++ * such a program does not silence it. Called from virglrenderer's thread as
++ * well.
++ */
++enum { LINES_GUEST, LINES_HOST, LINES_KINDS };
++static GMutex guest_log_lock;
++static struct {
++    int64_t since;
++    unsigned int lines;
++    unsigned int left_out;
++} guest_log[LINES_KINDS];
++
++/*
++ * virglrenderer does not say whose a line is, and most are a guest's: only
++ * those that no command asks for are the host's. Every line begins with words
++ * of virglrenderer's own, so a guest's cannot begin like one of these.
++ */
++static int kind_of_line(const char *message)
++{
++    static const char *const hosts[] = {
++        "Failed to create fence sync object",
++        "Wait sync failed",
++        "Error while waiting on condition",
++        "timeout (5s) waiting for renderer poll()",
++        "make_current: Error switching context",
++        "make_current_surfaceless: Error switching surfaceless context",
++        "vrend_winsys_make_context_current: Error switching context",
++    };
++
++    for (int i = 0; i < ARRAY_SIZE(hosts); i++) {
++        if (g_str_has_prefix(message, hosts[i])) {
++            return LINES_HOST;
++        }
++    }
++    return LINES_GUEST;
++}
++
++static void guest_log_left_out(unsigned int left_out)
++{
++    if (left_out) {
++        warn_report("virtio-gpu: %u more lines like the last were left out",
++                    left_out);
++    }
++}
++
++static bool guest_may_log(int kind)
++{
++    int64_t now = g_get_monotonic_time();
++    unsigned int left_out = 0;
++    bool may;
++
++    g_mutex_lock(&guest_log_lock);
++    if (!guest_log[kind].since ||
++        now - guest_log[kind].since > 10 * G_USEC_PER_SEC) {
++        left_out = guest_log[kind].left_out;
++        guest_log[kind].since = now;
++        guest_log[kind].lines = guest_log[kind].left_out = 0;
++    }
++    may = guest_log[kind].lines < 10;
++    if (may) {
++        guest_log[kind].lines++;
++    } else {
++        guest_log[kind].left_out++;
++    }
++    g_mutex_unlock(&guest_log_lock);
++    guest_log_left_out(left_out);
++    return may;
++}
++
++/*
++ * A guest that has ended writes no next line, which would tell what was left
++ * out. That is told here, and counts as a line: resets are the guest's too.
++ */
++static void guest_log_end(void)
++{
++    for (int kind = 0; kind < LINES_KINDS; kind++) {
++        unsigned int left_out = 0;
++
++        g_mutex_lock(&guest_log_lock);
++        if (guest_log[kind].lines <= 10) {
++            left_out = guest_log[kind].left_out;
++            guest_log[kind].left_out = 0;
++            guest_log[kind].lines += left_out != 0;
++        }
++        g_mutex_unlock(&guest_log_lock);
++        guest_log_left_out(left_out);
++    }
++}
++
+ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+                                       struct virtio_gpu_ctrl_command *cmd)
+ {
+@@ -1125,8 +1217,10 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+         return;
+     }
+     if (cmd->error) {
+-        fprintf(stderr, "%s: ctrl 0x%x, error 0x%x\n", __func__,
+-                cmd->cmd_hdr.type, cmd->error);
++        if (guest_may_log(LINES_GUEST)) {
++            warn_report("%s: ctrl 0x%x, error 0x%x", __func__,
++                        cmd->cmd_hdr.type, cmd->error);
++        }
+         virtio_gpu_ctrl_response_nodata(g, cmd, cmd->error);
+         return;
+     }
+@@ -1431,10 +1525,24 @@ static bool virtio_gpu_virgl_reset(VirtIOGPU *g)
+     virgl_renderer_reset();
+ 
+     virtio_gpu_virgl_reset_async_fences(g);
++    guest_log_end();
+ 
+     return true;
+ }
+ 
++#if VIRGL_CHECK_VERSION(1, 1, 0)
++static void virtio_gpu_virgl_log(enum virgl_log_level_flags level,
++                                 const char *message, void *opaque)
++{
++    int len = strcspn(message, "\n");
++
++    if (level >= VIRGL_LOG_LEVEL_WARNING &&
++        guest_may_log(kind_of_line(message))) {
++        warn_report("virglrenderer: %.*s", MIN(len, 300), message);
++    }
++}
++#endif
++
+ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+ {
+     int ret;
+@@ -1483,6 +1591,9 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+     }
+ #endif
+ 
++#if VIRGL_CHECK_VERSION(1, 1, 0)
++    virgl_set_log_callback(virtio_gpu_virgl_log, NULL, NULL);
++#endif
+     ret = virgl_renderer_init(g, flags, &virtio_gpu_3d_cbs);
+     if (ret != 0) {
+         error_report("virgl could not be initialized: %d", ret);

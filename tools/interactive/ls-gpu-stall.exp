@@ -10,6 +10,8 @@
 #      lives, so the refusals end.
 #   B  the focus moves between two panes during a stall of 6 s, so the new borders are
 #      refused. Nobody draws a border twice, so the compositor must send them again itself.
+#   C  the last pane shown leaves the screen during a stall of 6 s, so the command that turns
+#      the display off is refused. The compositor must send it again, or the picture stays.
 #
 # The gate image (tools/build.sh kernel --config ci). On a GL host the display is composed by
 # the GPU and only the borders are uploaded: THYLACINE_GPU_DEV=virtio-gpu-gl-pci
@@ -34,6 +36,7 @@ chord meta_l+h
 lc_expect_re {tapestryd: scanout composed \(\d+x\d+\) res \d+ bound} "the display is composed of two panes"
 after 1500
 chrome_arrives 6000 meta_l+left meta_l+right "the focus moved while the device stood still"
+off_arrives 6000 meta_l+4 meta_l+1 "an empty workspace chosen while the device stood still"
 lc_quit
-lc_pass "ls-gpu-stall: a stall of seconds ends no console and loses no border"
+lc_pass "ls-gpu-stall: a stall of seconds ends no console, loses no border and leaves no picture behind"
 exit 0

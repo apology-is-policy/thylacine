@@ -222,33 +222,10 @@ fi
 # again here. It is a MITIGATION, not the fix: test.sh and smp-multiboot.sh
 # share the same fixture and stay exposed until #87's guest-side fresh-pattern
 # fix lands. Unlike the pool there is no build.sh-maintained twin, so mint one
-# with mkdisk.py (deterministic, ~0.45 s, once) and clone from it thereafter.
+# with mkdisk.py (deterministic, ~0.45 s, once) and clone from it thereafter
+# (disk_restore, in lib/ci-pool.sh).
 DISK="$BUILD_DIR/disk.img"
 DISK_SNAP="$DISK.pristine"
-disk_restore() {
-    local dest="${1:-$DISK}"
-    [[ "${LS_CI_POOL_RESTORE:-1}" == "0" ]] && return 0
-    [[ -f "$DISK" ]] || return 0
-    local want have
-    want="$(wc -c < "$DISK" | tr -d ' ')"
-    have="$([[ -f "$DISK_SNAP" ]] && wc -c < "$DISK_SNAP" | tr -d ' ' || echo 0)"
-    # Mint (or re-mint on a size change -- THYLACINE_DISK_SIZE varies for the
-    # 1 GiB stress config, and a wrong-sized twin would silently resize the
-    # device under the guest).
-    if [[ "$want" != "$have" ]]; then
-        command -v python3 >/dev/null 2>&1 || return 0
-        python3 "$REPO_ROOT/tools/mkdisk.py" "$DISK_SNAP" "$want" >/dev/null 2>&1 || return 0
-    fi
-    # Same fail-closed rule as the pool: a partial disk.img would fail the
-    # boot's pattern-A verify and read as a guest defect. A MISSING python3 is
-    # different -- that degrades silently to the shared fixture above, which is
-    # merely the old behaviour, not an unknown one.
-    if ! { cp -c "$DISK_SNAP" "$dest" 2>/dev/null || cp "$DISK_SNAP" "$dest"; }; then
-        echo "==> FATAL: disk restore failed -- $dest may be partial/truncated." >&2
-        echo "    Refusing to boot on an unknown fixture (it would read as guest corruption)." >&2
-        exit 1
-    fi
-}
 
 # --- relay preflight (host-only, ~4s, no QEMU) ---
 # serial-bridge.py is the carrier EVERY scenario below depends on, and its two

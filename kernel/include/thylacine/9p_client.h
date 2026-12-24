@@ -123,7 +123,8 @@ struct p9_rpc;   // forward (the completion callback takes one)
 // CONTRACT -- the callback runs UNDER c->lock (it is invoked from
 // demux_frame_locked AND from client_mark_dead_locked, both lock-held), so it
 // MUST NOT sleep and MUST NOT re-enter the p9_client_* API. Posting a CQE
-// (loom_post_cqe takes a leaf lock) and kfree are fine; dropping a Loom ref
+// (the ring's lock, and under it the wait-list's, for a walk that is owed
+// until c->lock is dropped) and kfree are fine; dropping a Loom ref
 // (loom_unref may free -> spoor_clunk may sleep) is NOT -- a production async
 // op defers that to an outside-the-lock pass (Loom-3, where SYS_LOOM_ENTER's
 // quiesce-before-free keeps the op from ever holding the Loom's last ref).
@@ -661,6 +662,12 @@ int  p9_client_clunk_async_for(struct p9_client *c, u32 fid, bool exempt);
 // The calling thread's Proc is exempt from the resource floor
 // (proc_resource_exempt): the class a walk or a Tclunk it makes carries.
 bool p9_client_caller_exempt(void);
+
+// Would an op sent now fail for want of a server? True of a dead session, and of one whose
+// server has gone while nothing was sent or read, which has not found out: `dead` latches at
+// a send or a recv alone. Sends nothing and latches nothing. Takes c->lock and may be
+// overtaken by a death that comes right after a "no".
+bool p9_client_is_gone(struct p9_client *c);
 
 // p9_client_clunk_async for a caller no kill can pull out of a wait (ARCH
 // 8.8.1.1): it never waits for the server. -P9_E_AGAIN, with the fid STILL

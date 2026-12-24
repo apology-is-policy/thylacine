@@ -98,4 +98,7 @@ pub enum Error {
     /// could not designate it (COMPOSITOR-SUPERVISION.md section 3). From
     /// `probe` it exits the Proc with `EXIT_REFUSED`.
     Refused,
+    /// A service did nothing, because the request has to wait for work of the
+    /// same client's that is under way. The same request is good later.
+    Later,
 }

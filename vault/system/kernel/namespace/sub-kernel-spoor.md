@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9", "docs/STALK-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-21
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -132,6 +132,18 @@ whose `aux` owns refcounted state must take its own reference inside
 moment the two Spoors alias one `aux` with one reference, which is the
 window the walk syscalls' failure paths exist to handle.
 
+**Lending** (`spoor_lend`, 2026-12-22) is a clone that keeps the alias for good. The
+new Spoor has its own `Path` and flags and no Dev state: `aux` is its lender's, and
+it holds a reference of the lender until it is freed, so the state outlives it. Its
+Dev's close never runs for it, whichever way it is let go; the lender's runs once, at
+the lender's own last reference. A loan of a loan has the first one's lender, so the
+chain is one deep. The resolver uses it for a mounted root it only walks from
+([[sub-kernel-stalk]]), on the Devs that say so (`Dev.lends`, [[sub-kernel-dev]]);
+`spoor_fd_ref` and `spoor_keep` extinct on one, because a descriptor, or a holder past
+the call, needs Dev state of its own. A Dev hook that holds on to its argument takes
+`c->lender` where there is one. A `spoor_clone` of a lent Spoor is not lent: it
+aliases `aux` for the moment before a walk, as every clone does.
+
 **Device numbering.** `spoor_next_devno` mints a monotonic per-instance
 id so the mount table can key on the full Plan 9 `(type, dev, qid)`
 identity. This is load-bearing for dev9p specifically: every 9P session
@@ -174,6 +186,7 @@ struct Spoor {
     void        *aux;      // dev-private, opaque here
     struct Path *path;     // #66 namespace name; I-33 non-load-bearing
     struct union_snap *union_snap;  // UM: non-NULL iff opened ON a union point
+    struct Spoor *lender;  // non-NULL iff lent: whose `aux` this one stands on
 };
 
 struct union_snap { struct Spoor *point; int n; struct union_member m[]; };
@@ -229,8 +242,8 @@ fork shares the Spoor, and `spoor_clone` strips them with `COPEN` and
 `CWALKONLY`: a clone may walk to a different file, and a directory's "known, not
 slow" inherited by a pts below it would make the pts read uninterruptible.
 
-`fd_refs` counts handle-table slots and a spawn's endowments on their way to a child's
-table. Every other reference is no descriptor.
+`fd_refs` counts handle-table slots and waiting offers ([[sub-kernel-mycelium]]). Every other
+reference is no descriptor.
 
 ## Concurrency
 
@@ -263,9 +276,9 @@ lock, so the storage is still valid when it looks (dev9p's holder registry,
 [[sub-kernel-ninep-dev9p]]; a refused leg waits for the close to hand the run
 on).
 
-`fd_refs` counts handle slots and a spawn's endowments in flight (`handle_endow_spoor`,
-`handle_endow_drop`), where `ref` counts every holder (B-3h audit round
-3, 2026-11-02; ARCH 7.9.1). Its last drop is the file's last close and `ref`'s is
+`fd_refs` counts handle slots and waiting offers, where `ref` counts every holder (B-3h
+audit round 3, 2026-11-02; ARCH 7.9.1). A spawn's files go from slot to slot in one hold
+(`handle_table_endow`), so none is ever between the two. Its last drop is the file's last close and `ref`'s is
 its last reference. `spoor_fd_drop` extincts on a drop below zero, and
 the last reference's drop on finding `fd_refs` non-zero, so a slot site
 missing its count shows in either direction. The fence in `spoor_fd_drop` pairs

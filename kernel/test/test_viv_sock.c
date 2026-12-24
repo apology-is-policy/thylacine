@@ -81,6 +81,7 @@ static struct {
     struct Proc  *realias_p;
     s64           realias_fd, realias_got;
     bool          realias_done;
+    bool          peer_due;   // a data Tlopen went out: the reply's receive runs ns_peer
     u32  file_writes;     // Twrites to a non-/net-verb file (a `remote`)
     u32  data_clunks;
 } g_ns;
@@ -246,48 +247,7 @@ static int ns_responder(void *ctx, const u8 *req, size_t req_len,
         } else if (f->kind == NS_DATA) {
             g_ns.data_opens++;
             g_ns.data_intr = intr;
-            if (g_ns.swap_in) {
-                (void)handle_close(g_ns.swap_p, (hidx_t)g_ns.swap_fd);
-                g_ns.swap_got = handle_alloc(g_ns.swap_p, KOBJ_SPOOR, RIGHT_READ,
-                                             g_ns.swap_in);
-                g_ns.swap_in  = NULL;
-            }
-            if (g_ns.finish_dsp) {
-                // No RPC from inside the reply: the data fid was opened ahead,
-                // and neither the swap nor the snapshot's put drops a last
-                // reference to ctl (the row and connect's own pin hold it).
-                struct viv_sock e;
-                struct Handle   h;
-                struct Proc    *fp = g_ns.finish_p;
-                if (viv_socktab_get(fp->socktab, (s32)g_ns.finish_fd, &e) &&
-                    handle_get(fp, (hidx_t)g_ns.finish_fd, &h) == 0) {
-                    struct viv_socktab_connected c = {
-                        .tab = fp->socktab, .fd = (s32)g_ns.finish_fd,
-                        .expect_epoch = e.epoch, .ctl = (const struct Spoor *)h.obj,
-                        .addr = e.remote_addr, .port = e.remote_port,
-                        .ok = false, .detached = NULL,
-                    };
-                    // The key is held across the replace: handle_get's reference.
-                    if (handle_replace_hooked(fp, (hidx_t)g_ns.finish_fd, h.obj, KOBJ_SPOOR,
-                                              RIGHT_READ | RIGHT_WRITE, g_ns.finish_dsp,
-                                              viv_socktab_connected_locked, &c) == 0) {
-                        g_ns.finish_dsp      = NULL;   // the slot's now
-                        g_ns.finish_ok       = c.ok;
-                        g_ns.finish_detached = c.detached;
-                    }
-                    handle_put(&h);
-                }
-            }
-            if (g_ns.realias_p) {
-                // Neither arm sends an RPC: each reference they drop on ctl
-                // leaves one held by a row, a slot or connect's own pin.
-                struct Proc *rp = g_ns.realias_p;
-                g_ns.realias_p   = NULL;
-                g_ns.realias_got = viv_dup_for_test(rp, (u64)g_ns.realias_fd);
-                g_ns.realias_done = g_ns.realias_got >= 0 &&
-                    viv_dup3_for_test(rp, (u64)g_ns.realias_got, (u64)g_ns.realias_fd, 0) ==
-                        g_ns.realias_fd;
-            }
+            g_ns.peer_due = true;
             if (g_ns.data_fail) {
                 u32 ec = g_ns.data_fail;
                 g_ns.data_fail = 0;
@@ -356,6 +316,62 @@ static int ns_responder(void *ctx, const u8 *req, size_t req_len,
     return ns_lerror(resp, resp_cap, tag, 38);
 }
 
+// What a peer thread does while connect sleeps in the data open (swap, finish, realias).
+// It runs where connect sleeps, in the receive of the reply: the client's lock is dropped
+// there, so it may do all that a thread may, but no RPC, for connect is the session's
+// reader until the reply is in.
+static void ns_peer(void) {
+    if (g_ns.swap_in) {
+        (void)handle_close(g_ns.swap_p, (hidx_t)g_ns.swap_fd);
+        g_ns.swap_got = handle_alloc(g_ns.swap_p, KOBJ_SPOOR, RIGHT_READ, g_ns.swap_in);
+        g_ns.swap_in  = NULL;
+    }
+    if (g_ns.finish_dsp) {
+        // The data fid was opened ahead, and neither the swap nor the snapshot's put
+        // drops a last reference to ctl (the row and connect's own pin hold it).
+        struct viv_sock e;
+        struct Handle   h;
+        struct Proc    *fp = g_ns.finish_p;
+        if (viv_socktab_get(fp->socktab, (s32)g_ns.finish_fd, &e) &&
+            handle_get(fp, (hidx_t)g_ns.finish_fd, &h) == 0) {
+            struct viv_socktab_connected c = {
+                .tab = fp->socktab, .fd = (s32)g_ns.finish_fd,
+                .expect_epoch = e.epoch, .ctl = (const struct Spoor *)h.obj,
+                .addr = e.remote_addr, .port = e.remote_port,
+                .ok = false, .detached = NULL,
+            };
+            // The key is held across the replace: handle_get's reference.
+            if (handle_replace_hooked(fp, (hidx_t)g_ns.finish_fd, h.obj, KOBJ_SPOOR,
+                                      RIGHT_READ | RIGHT_WRITE, g_ns.finish_dsp,
+                                      viv_socktab_connected_locked, &c) == 0) {
+                g_ns.finish_dsp      = NULL;   // the slot's now
+                g_ns.finish_ok       = c.ok;
+                g_ns.finish_detached = c.detached;
+            }
+            handle_put(&h);
+        }
+    }
+    if (g_ns.realias_p) {
+        // Neither arm sends an RPC: each reference they drop on ctl
+        // leaves one held by a row, a slot or connect's own pin.
+        struct Proc *rp = g_ns.realias_p;
+        g_ns.realias_p   = NULL;
+        g_ns.realias_got = viv_dup_for_test(rp, (u64)g_ns.realias_fd);
+        g_ns.realias_done = g_ns.realias_got >= 0 &&
+            viv_dup3_for_test(rp, (u64)g_ns.realias_got, (u64)g_ns.realias_fd, 0) ==
+                g_ns.realias_fd;
+    }
+}
+
+static int (*g_ns_lb_recv)(void *ctx, u8 *buf, size_t cap);
+static int ns_recv(void *ctx, u8 *buf, size_t cap) {
+    if (g_ns.peer_due) {
+        g_ns.peer_due = false;
+        ns_peer();
+    }
+    return g_ns_lb_recv(ctx, buf, cap);
+}
+
 // ---------------------------------------------------------------------------
 // The fixture: a Linux-phenotype Proc whose root is the stub, with an empty
 // socket table. The territory owns the root; ns_free tears the Proc down before
@@ -377,7 +393,10 @@ static struct Proc *ns_proc(void) {
     g_ns.accept_n = 8;
     if (p9_loopback_init(&g_ns_lb, g_ns_resp, sizeof(g_ns_resp), ns_responder, NULL) != 0)
         return NULL;
-    if (p9_client_init(fx_ns_client(), 0, 8192, p9_loopback_ops_for(&g_ns_lb),
+    struct p9_transport_ops ops = p9_loopback_ops_for(&g_ns_lb);
+    g_ns_lb_recv = ops.recv;
+    ops.recv     = ns_recv;
+    if (p9_client_init(fx_ns_client(), 0, 8192, ops,
                        g_ns_recv, sizeof(g_ns_recv)) != 0) {
         p9_loopback_destroy(&g_ns_lb);
         return NULL;
@@ -612,7 +631,7 @@ void test_vivsock_connect_keeps_a_reused_number(void) {
 
 static int ns_reserved_count(struct Proc *p) {
     int n = 0;
-    for (hidx_t i = 0; i < PROC_HANDLE_MAX; i++)
+    for (hidx_t i = 0; i < HANDLE_TEST_LIMIT; i++)
         if (handle_is_reserved(p, i)) n++;
     return n;
 }
@@ -638,7 +657,7 @@ void test_vivsock_socket_unwind_publishes_nothing(void) {
 
     u32 filled = 0;   // rows on numbers no handle names: the table only counts
     while (filled < VIV_SOCK_MAX + 1u &&
-           viv_socktab_claim(p->socktab, (s32)(PROC_HANDLE_MAX - 1 - (int)filled),
+           viv_socktab_claim(p->socktab, (s32)(HANDLE_TEST_LIMIT - 1 - (int)filled),
                              VIV_NET_TCP, 60u + filled, VIV_SOCK_FRESH, NULL))
         filled++;
     u64 i1     = handle_table_installs(p);
@@ -1124,6 +1143,7 @@ void test_vivsock_positioned_io_finishes_connect(void) {
 
 // Every free descriptor slot takes another reference to fd's file. The count.
 static u32 ns_fill_fds(struct Proc *p, s64 fd) {
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     struct Handle h;
     if (fd < 0 || handle_get(p, (hidx_t)fd, &h) < 0) return 0;
     struct Spoor *s = (struct Spoor *)h.obj;
@@ -1157,7 +1177,7 @@ void test_vivsock_so_error_needs_no_descriptor(void) {
     ns_free(p);
 
     TEST_ASSERT(begun, "a CONNECTING socket");
-    TEST_ASSERT(filled + 16u >= (u32)PROC_HANDLE_MAX,
+    TEST_ASSERT(filled + 16u >= (u32)HANDLE_TEST_LIMIT,
                 "control: the descriptor table was filled to its ceiling");
     TEST_EXPECT_EQ(reads, 1u, "SO_ERROR read netd's status with no descriptor free");
     TEST_EXPECT_EQ(a, 0, "and the handshake it reports is in flight: no error yet");

@@ -1,8 +1,7 @@
 // gallery -- the pure brain (I-47, HALCYON.md 14.7): the letterbox fit + the
 // nearest-neighbor blit for the fullscreen `view --fullscreen` variant. No
-// syscalls and no decode here (the bin owns tapestryd; `view` owns the decode,
-// so gallery reuses that ALREADY-AUDITED format-fuzz surface rather than adding
-// a second one); this module is the display geometry, host-tested.
+// syscalls and no decode here (the bin owns tapestryd; `view-decode` parses the
+// picture, in a process that can reach nothing); this module is the display geometry, host-tested.
 
 #![no_std]
 

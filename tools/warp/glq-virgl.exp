@@ -290,7 +290,7 @@ expect {
 lc_send "warp-prove ctl"
 set timeout 30
 expect {
-    -re {bo-peak (\d+)} {
+    -re {bo-peak (\d+)[\r\n]} {
         puts "\nGLQ-VIRGL BO-PEAK: $expect_out(1,string) (the #204 cap-width census witness)\n"
         lc_step "bo-peak census read"
         # The BYTES axis (what WARP_CTX_BACKING_MAX gates): bo-peak 26
@@ -298,7 +298,7 @@ expect {
         # tiny counts, so the count alone cannot attribute exhaustion.
         set timeout 10
         expect {
-            -re {bo-bytes-peak (\d+)} {
+            -re {bo-bytes-peak (\d+)[\r\n]} {
                 puts "\nGLQ-VIRGL BO-BYTES-PEAK: $expect_out(1,string)\n"
             }
             timeout {
@@ -318,7 +318,7 @@ expect {
         # the census is the order-independent witness here.
         set timeout 10
         expect {
-            -re {comp-attach witnessed (\d+) refused (\d+)} {
+            -re {comp-attach witnessed (\d+) refused (\d+)[ \r\n]} {
                 set cw $expect_out(1,string)
                 set cr $expect_out(2,string)
                 puts "\nGLQ-VIRGL COMP-ATTACH: witnessed $cw refused $cr\n"
@@ -333,6 +333,15 @@ expect {
             timeout {
                 puts "\nGLQ-VIRGL COMP-ATTACH: absent (pre-C-2c server; census missed, not gated)\n"
             }
+        }
+        # Vote M117: the host memory of textures and buffers, in bytes. REPORTED, not
+        # gated: the limits are sized against this.
+        set timeout 10
+        expect {
+            -re {tex-now (\d+) tex-peak (\d+) tex-peak-all (\d+)[\r\n]} {
+                puts "\nGLQ-VIRGL TEX: now=$expect_out(1,string) peak=$expect_out(2,string) peak-all=$expect_out(3,string)\n"
+            }
+            timeout { puts "\nGLQ-VIRGL TEX: absent (pre-M117 server)\n" }
         }
     }
     timeout {

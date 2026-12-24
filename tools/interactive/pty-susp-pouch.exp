@@ -103,6 +103,13 @@ lc_expect "SUSP-READY" "the pouch program reached main"
 # so the ^Z below is typed at a job that can take it: no pause on a clock
 # stands between the spawn and the stop key.
 set n1 [susp_next_tick "first tick"]
+# The shell starts a foreground job with the terminal already its own, so the very
+# first line says `held`. A shell that started the job and gave it the terminal
+# afterwards would lose whatever is typed in between, and lines saying `away` come
+# first there: susp_next_tick passes over those, and the number tells.
+if {$n1 != 1} {
+    lc_fail "the program ran before it had the terminal: the first line that says held is number $n1"
+}
 set n2 [susp_next_tick "second tick"]
 if {$n2 <= $n1} {
     lc_fail "ticks did not advance before the stop ($n1 -> $n2) -- the vehicle is broken, so nothing below this line would mean anything"

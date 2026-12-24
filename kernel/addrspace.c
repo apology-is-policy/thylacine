@@ -177,7 +177,8 @@ static void addrspace_lifetime_put(struct AddrSpace *as) {
     // Final descriptor lifetime reference. Ordinary mappings were drained by
     // the final owner in addrspace_destroy; kernel pins do not extend mapping
     // ownership. Only local page-table storage remains to destroy here.
-    if (as->vmas) extinction("AddrSpace final lifetime drop before mapping drain");
+    if (as->vmas || as->keyed)
+        extinction("AddrSpace final lifetime drop before mapping drain");
     if (as->private_rings) extinction("AddrSpace final lifetime drop with private rings");
 
     // B-1a': nothing returns to the pool here. The pool is physical -- every
@@ -736,8 +737,16 @@ bool addrspace_charge_shared_map(struct AddrSpace *as, u32 npages, bool exempt) 
     }
 }
 
+bool addrspace_charge_waterhole_map(struct AddrSpace *as, u32 npages, bool exempt) {
+    if (!as) return false;
+    u32 budget = __atomic_load_n(&as->page_budget, __ATOMIC_ACQUIRE);
+    u32 cur    = __atomic_load_n(&as->shared_map_pages, __ATOMIC_RELAXED);
+    if (!exempt && (npages > budget || cur > budget - npages)) return false;
+    return addrspace_charge_shared_map(as, npages, exempt);
+}
+
 void addrspace_uncharge_shared_map(struct AddrSpace *as, u32 npages) {
-    if (!as) return;
+    if (!as || !npages) return;
     u32 cur = __atomic_load_n(&as->shared_map_pages, __ATOMIC_RELAXED);
     for (;;) {
         u32 nv = (cur >= npages) ? cur - npages : 0;

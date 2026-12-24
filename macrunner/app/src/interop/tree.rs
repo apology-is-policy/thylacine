@@ -14,14 +14,38 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ninep::*;
 
-use super::folder::{self, name_ok, Rel, Root, Target};
-use super::locks::{FileId, Locks, Owner};
+use super::folder::{self, name_ok, FileId, Rel, Target};
+use super::locks::{Ask, Locks, Owner, Through};
 use super::log::{latin1, repr, Log};
+use super::meter::{Meter, Queue, Taken};
+use super::shares::{OpenRoot, Opened, Shares};
 use super::snarf::Pasteboard;
 use super::Share;
 
 /// Past this a write to `snarf` answers EFBIG, and so does a read of a larger pasteboard text.
 pub const SNARF_MAX: usize = 16 << 20;
+/// The files the line has open at most, and the bytes that the app holds for the guest: fids and the paths
+/// they name, texts and listings that are being read or written, and the buffers of its sessions. A session
+/// gets half of each.
+const FILES_MAX: usize = 4096;
+const BYTES_MAX: usize = 256 << 20;
+/// What waits for its session has a bound of its own. Where nothing is left of the bytes above the answer
+/// is an errno, and here it is the end of the channel: so a channel has `QUEUE_OWN` whatever the others do,
+/// and only what is above it comes from all. That is thirty of the largest requests that this kernel sends
+/// (32 KiB, in nine pieces), one for each program of a login that asks at the same moment.
+const QUEUES_MAX: usize = 64 << 20;
+const QUEUE_OWN: usize = 1 << 20;
+/// The stack of a session's thread.
+const STACK: usize = 2 << 20;
+const FID_COST: usize = 256;
+const NAME_COST: usize = 48;
+/// The sessions there are at most. The guest's driver has 32 channels; a session outlives its own for as
+/// long as the Mac takes to answer what it asked last.
+pub const CHANNELS_MAX: usize = 256;
+/// The longest name of a lock's owner: this kernel's have ten bytes.
+const CLIENT_MAX: usize = 256;
+/// Replies are sent when they are so many bytes, whatever else was asked for with them.
+const REPLIES: usize = 65536;
 /// The largest msize this server agrees to.
 const MSIZE_MAX: u32 = 1 << 20;
 /// The smallest: a walk's reply of sixteen qids must fit.
@@ -41,7 +65,7 @@ const SYNTH: u64 = 1 << 63;
 const Q_ROOT: u64 = SYNTH | 1;
 const Q_SNARF: u64 = SYNTH | 2;
 const Q_FOLDERS: u64 = SYNTH | 3;
-// A share whose folder cannot be opened is still listed, under this qid path plus its index.
+// A share whose folder cannot be opened is still listed, under this qid path plus its place.
 const Q_ABSENT_SHARE: u64 = SYNTH | 0x100;
 // A host file's qid path: its device's index + 1 among the devices seen, in bits 56..62, over the
 // inode, when the inode fits and a slot is free; otherwise a number from the remap table, whose top
@@ -49,11 +73,10 @@ const Q_ABSENT_SHARE: u64 = SYNTH | 0x100;
 // guest knows a file by its qid.
 const REMAP: u64 = 0x7F << 56;
 const DEV_SLOTS: usize = 126;
-pub const MAX_SHARES: usize = 126;
 
 /// What every session of the line shares.
 pub struct Shared {
-    shares: Vec<ShareRoot>,
+    shares: Arc<Shares>,
     pasteboard: Arc<dyn Pasteboard>,
     pub log: Arc<Log>,
     locks: Locks,
@@ -61,43 +84,30 @@ pub struct Shared {
     remap: Mutex<HashMap<(u64, u64), u64>>,
     devs: Mutex<Vec<u64>>,
     started: (u64, u64),
+    files: Arc<Meter>,
+    bytes: Arc<Meter>,
+    queues: Arc<Meter>,
+    channels: Arc<Meter>,
+    pub stack: usize,
 }
 
-/// A share's folder, opened, and the device it is on.
-type OpenRoot = Arc<(Root, u64)>;
-
-struct ShareRoot {
-    share: Share,
-    // Opened at the first walk into the share that finds the folder, then kept.
-    root: Mutex<Option<OpenRoot>>,
+// Half of what this process may have open: the rest is the app's own.
+fn files_max() -> usize {
+    let mut have = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a limit's number and a struct of the right type.
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut have) };
+    FILES_MAX.min((have.rlim_cur / 2) as usize)
 }
 
 impl Shared {
-    pub fn new(
-        shares: Vec<Share>,
-        pasteboard: Arc<dyn Pasteboard>,
-        log: Arc<Log>,
-    ) -> Result<Shared, String> {
-        if shares.len() > MAX_SHARES {
-            return Err(format!("at most {MAX_SHARES} folders can be shared"));
-        }
-        for (i, s) in shares.iter().enumerate() {
-            if shares[..i].iter().any(|t| t.name == s.name) {
-                return Err(format!("two shares are named '{}'", s.name));
-            }
-        }
+    pub fn new(shares: Arc<Shares>, pasteboard: Arc<dyn Pasteboard>, log: Arc<Log>) -> Shared {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let mut shares: Vec<ShareRoot> = shares
-            .into_iter()
-            .map(|share| ShareRoot {
-                share,
-                root: Mutex::new(None),
-            })
-            .collect();
-        shares.sort_by(|a, b| a.share.name.cmp(&b.share.name));
-        Ok(Shared {
+        Shared {
             shares,
             pasteboard,
             log,
@@ -106,21 +116,37 @@ impl Shared {
             remap: Mutex::new(HashMap::new()),
             devs: Mutex::new(Vec::new()),
             started: (now.as_secs(), now.subsec_nanos() as u64),
-        })
+            files: Meter::new(files_max(), None),
+            bytes: Meter::new(BYTES_MAX, None),
+            queues: Meter::new(QUEUES_MAX, None),
+            channels: Meter::new(CHANNELS_MAX, None),
+            stack: STACK,
+        }
     }
 
-    /// The share's root, opened now if it was not; the folder's errno if it cannot be.
+    /// Room for one more channel's session, until that has ended.
+    pub fn channel(&self) -> Option<Taken> {
+        self.channels.take(1)
+    }
+
+    /// What a channel sent and its session has not read yet: its own part, and `max` bytes of what all have.
+    pub fn queue(&self, max: usize) -> Queue {
+        Queue::new(QUEUE_OWN, Meter::new(max, Some(self.queues.clone())))
+    }
+
+    #[cfg(test)]
+    pub fn queues_hold(&mut self, bytes: usize) {
+        self.queues = Meter::new(bytes, None);
+    }
+
+    /// Everything that the sessions share is another's.
+    #[cfg(test)]
+    pub fn all_taken(&self) -> [Taken; 2] {
+        [&self.bytes, &self.queues].map(|m| m.take(m.max()).unwrap())
+    }
+
     fn root(&self, share: usize) -> Result<OpenRoot, u32> {
-        let s = &self.shares[share];
-        let mut held = s.root.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = held.as_ref() {
-            return Ok(r.clone());
-        }
-        let root = Root::open(&s.share.path, s.share.read_only)?;
-        let dev = root.lstat(&[])?.st_dev as u32 as u64;
-        let r = Arc::new((root, dev));
-        *held = Some(r.clone());
-        Ok(r)
+        self.shares.root(share)
     }
 
     fn qpath(&self, dev: u64, ino: u64) -> u64 {
@@ -163,30 +189,66 @@ enum Open {
     /// A directory: the host one's descriptor (none for a synthetic one), and the listing taken
     /// at the read from offset 0.
     Dir {
-        fd: Option<OwnedFd>,
-        list: Option<Vec<Dirent>>,
+        fd: Option<HostFile>,
+        list: Option<(Vec<Dirent>, Taken)>,
     },
     /// `snarf` for reading: the text taken at the read from offset 0.
     SnarfRead {
-        snap: Option<Vec<u8>>,
+        snap: Option<(Vec<u8>, Taken)>,
     },
     /// `snarf` for writing: what is written, set on the pasteboard at the clunk.
     SnarfWrite {
         buf: Vec<u8>,
+        held: Taken,
     },
     File {
-        fd: OwnedFd,
+        fd: HostFile,
         read: bool,
         write: bool,
         append: bool,
     },
 }
 
+/// A host file or directory that a fid has open, counted.
+struct HostFile {
+    open: Opened,
+    _one: Taken,
+}
+
+/// What a path costs the app: its names, and what each takes beside its bytes.
+fn cost(rel: &[Vec<u8>]) -> usize {
+    rel.iter().map(|name| NAME_COST + name.len()).sum()
+}
+
 struct Fid {
     node: Node,
+    /// At least FID_COST and the cost of the node's path.
+    room: Taken,
     /// The attach's n_uname: the owner every file reports.
     uid: u32,
     open: Open,
+    /// The file, if this was made from a fid that had it open: whatever has its name by now.
+    of: Option<FileId>,
+}
+
+impl Fid {
+    /// The file that this has open, or else the one it was made from; None where only its name says.
+    fn file(&self) -> Result<Option<FileId>, u32> {
+        Ok(match &self.open {
+            Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => {
+                Some(folder::id(&folder::fstat(fd.open.fd()?.as_raw_fd())?))
+            }
+            _ => self.of,
+        })
+    }
+
+    /// The path from `dir` to what this names, if that is `dir` or below it.
+    fn below(&self, share: usize, dir: &[Vec<u8>]) -> Option<&[Vec<u8>]> {
+        match &self.node {
+            Node::Host { share: s, rel } if *s == share => rel.strip_prefix(dir),
+            _ => None,
+        }
+    }
 }
 
 pub struct Session {
@@ -195,8 +257,13 @@ pub struct Session {
     id: u64,
     msize: u32,
     fids: HashMap<u32, Fid>,
+    files: Arc<Meter>,
+    bytes: Arc<Meter>,
     buf: Vec<u8>,
     reply: Vec<u8>,
+    /// For `buf`, `reply` and the replies that are being sent, if they are larger than every session's are
+    /// at first.
+    room: Option<Taken>,
 }
 
 impl Drop for Session {
@@ -217,7 +284,10 @@ fn host_mode(st: &libc::stat, read_only: bool) -> u32 {
 impl Session {
     pub fn new(chan: u32, shared: Arc<Shared>) -> Session {
         let id = shared.sessions.fetch_add(1, Ordering::Relaxed) + 1;
+        let half = |of: &Arc<Meter>| Meter::new(of.max() / 2, Some(of.clone()));
         Session {
+            files: half(&shared.files),
+            bytes: half(&shared.bytes),
             shared,
             chan,
             id,
@@ -225,6 +295,7 @@ impl Session {
             fids: HashMap::new(),
             buf: Vec::new(),
             reply: vec![0; MSIZE_FIRST as usize],
+            room: None,
         }
     }
 
@@ -232,11 +303,12 @@ impl Session {
         self.shared.log.line(&format!("chan {} {what}", self.chan));
     }
 
-    /// Bytes of the channel's stream in; every whole request answered, in order, into `out`. An
+    /// Bytes of the channel's stream in; every whole request answered, in order, through `send`. An
     /// error is a stream that is not 9P, and the caller closes the channel.
-    pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    pub fn feed(&mut self, data: &[u8], send: &mut dyn FnMut(&[u8])) -> Result<(), String> {
         self.buf.extend_from_slice(data);
         let buf = std::mem::take(&mut self.buf);
+        let mut out = Vec::new();
         let mut at = 0;
         let mut result = Ok(());
         while buf.len() - at >= 4 {
@@ -248,11 +320,21 @@ impl Session {
             if buf.len() - at < size as usize {
                 break;
             }
-            self.answer(&buf[at..at + size as usize], out);
+            self.answer(&buf[at..at + size as usize], &mut out);
             at += size as usize;
+            // A few bytes can ask for as much as a reply holds, and many such requests come at once.
+            if out.len() >= REPLIES {
+                send(&out);
+                out.clear();
+            }
+        }
+        if !out.is_empty() {
+            send(&out);
         }
         self.buf = buf;
         self.buf.drain(..at);
+        // What it grew to is held for as long as there is room for it, and no longer.
+        self.buf.shrink_to(self.msize.max(MSIZE_FIRST) as usize);
         result
     }
 
@@ -267,11 +349,18 @@ impl Session {
         out.extend_from_slice(&self.reply[..n]);
     }
 
+    // A fid in a folder that is not shared any more names nothing, whatever it has open: each request
+    // but the clunk begins here.
     fn fid(&self, fid: u32) -> Result<&Fid, u32> {
-        self.fids.get(&fid).ok_or(E_BADF)
+        let f = self.fids.get(&fid).ok_or(E_BADF)?;
+        if let Node::Host { share, .. } = &f.node {
+            self.shared.shares.stands(*share)?;
+        }
+        Ok(f)
     }
 
     fn fid_mut(&mut self, fid: u32) -> Result<&mut Fid, u32> {
+        self.fid(fid)?;
         self.fids.get_mut(&fid).ok_or(E_BADF)
     }
 
@@ -335,7 +424,14 @@ impl Session {
         ));
         let ok = a.version == b"9P2000.L" && a.msize >= MSIZE_MIN;
         self.msize = a.msize.clamp(MSIZE_MIN, MSIZE_MAX);
-        self.reply.resize(self.msize.max(MSIZE_FIRST) as usize, 0);
+        self.room = None;
+        if self.msize > MSIZE_FIRST {
+            self.room = self.bytes.take(3 * self.msize as usize);
+            if self.room.is_none() {
+                self.msize = MSIZE_FIRST;
+            }
+        }
+        self.reply = vec![0; self.msize.max(MSIZE_FIRST) as usize];
         let version: &[u8] = if ok { b"9P2000.L" } else { b"unknown" };
         build_rversion(&mut self.reply, tag, self.msize, version).map_err(|_| E_IO)
     }
@@ -358,12 +454,15 @@ impl Session {
         if self.fids.contains_key(&a.fid) {
             return Err(E_EXIST);
         }
+        let room = self.bytes.take(FID_COST).ok_or(E_NOMEM)?;
         self.fids.insert(
             a.fid,
             Fid {
                 node: Node::Root,
+                room,
                 uid: a.n_uname,
                 open: Open::No,
+                of: None,
             },
         );
         build_rattach(&mut self.reply, tag, &synth_qid(Q_ROOT, true)).map_err(|_| E_IO)
@@ -387,8 +486,18 @@ impl Session {
         }
     }
 
+    // Counted before it is opened: the last descriptors are the app's own.
+    fn open_one(&self) -> Result<Taken, u32> {
+        self.files.take(1).ok_or(E_NFILE)
+    }
+
+    fn keep(&self, share: usize, fd: OwnedFd, one: Taken) -> Result<HostFile, u32> {
+        let open = self.shared.shares.opened(share, fd)?;
+        Ok(HostFile { open, _one: one })
+    }
+
     fn share_qid(&self, share: usize) -> Qid {
-        match self.shared.root(share).and_then(|r| r.0.lstat(&[])) {
+        match self.shared.shares.look(share).and_then(|r| r.lstat(&[])) {
             Ok(st) => self.host_qid(&st),
             Err(_) => synth_qid(Q_ABSENT_SHARE + share as u64, true),
         }
@@ -405,7 +514,7 @@ impl Session {
                 Node::Host { share, rel } => {
                     let up = rel[..rel.len() - 1].to_vec();
                     let r = self.shared.root(*share)?;
-                    let q = self.host_qid(&r.0.lstat(&up)?);
+                    let q = self.host_qid(&r.lstat(&up)?);
                     (
                         Node::Host {
                             share: *share,
@@ -427,14 +536,9 @@ impl Session {
             },
             Node::Snarf => Err(E_NOTDIR),
             Node::Folders => {
-                let i = self
-                    .shared
-                    .shares
-                    .iter()
-                    .position(|s| s.share.name.as_bytes() == name)
-                    .ok_or(E_NOENT)?;
-                let r = self.shared.root(i)?;
-                let q = self.host_qid(&r.0.lstat(&[])?);
+                let i = self.shared.shares.find(name).ok_or(E_NOENT)?;
+                let r = self.shared.shares.look(i)?;
+                let q = self.host_qid(&r.lstat(&[])?);
                 Ok((
                     Node::Host {
                         share: i,
@@ -450,7 +554,7 @@ impl Session {
                 // is ELOOP and one past a file ENOTDIR.
                 let mut next = rel.clone();
                 next.push(name.to_vec());
-                let q = self.host_qid(&r.0.lstat(&next)?);
+                let q = self.host_qid(&r.lstat(&next)?);
                 Ok((
                     Node::Host {
                         share: *share,
@@ -464,12 +568,15 @@ impl Session {
 
     fn synth_attr(&self, node: &Node, uid: u32) -> Attr {
         let (qid, mode) = match node {
-            // The tree's shape is fixed: nothing is created in / or folders/.
+            // Nothing is created in / or folders/ from here: what is shared is the person's to say.
             Node::Root => (synth_qid(Q_ROOT, true), S_IFDIR | 0o500),
             Node::Folders => (synth_qid(Q_FOLDERS, true), S_IFDIR | 0o500),
             _ => (synth_qid(Q_SNARF, false), S_IFREG | 0o600),
         };
-        let t = self.shared.started;
+        let t = match node {
+            Node::Folders => self.shared.shares.changed(),
+            _ => self.shared.started,
+        };
         Attr {
             valid: P9_GETATTR_BASIC | P9_GETATTR_BTIME,
             qid,
@@ -534,12 +641,15 @@ impl Session {
 
     fn walk_from(&mut self, fid: u32, newfid: u32, names: &[&[u8]]) -> Result<Vec<Qid>, u32> {
         let f = self.fid(fid)?;
-        if !matches!(f.open, Open::No) {
+        // An open fid goes nowhere, but another may be made of it: the guest's kernel takes the locks
+        // that are a process's own through one (ARCHITECTURE 9.6.11).
+        if !matches!(f.open, Open::No) && (!names.is_empty() || newfid == fid) {
             return Err(E_BADF);
         }
         if newfid != fid && self.fids.contains_key(&newfid) {
             return Err(E_EXIST);
         }
+        let of = if names.is_empty() { f.file()? } else { None };
         let (mut node, uid) = (f.node.clone(), f.uid);
         let mut qids = Vec::with_capacity(names.len());
         for name in names {
@@ -554,12 +664,19 @@ impl Session {
             }
         }
         if qids.len() == names.len() {
+            let path = match &node {
+                Node::Host { rel, .. } => cost(rel),
+                _ => 0,
+            };
+            let room = self.bytes.take(FID_COST + path).ok_or(E_NOMEM)?;
             self.fids.insert(
                 newfid,
                 Fid {
                     node,
+                    room,
                     uid,
                     open: Open::No,
+                    of,
                 },
             );
         }
@@ -573,7 +690,7 @@ impl Session {
             Node::Snarf => String::from("snarf"),
             Node::Folders => String::from("folders"),
             Node::Host { share, rel } => {
-                let mut s = format!("folders/{}", self.shared.shares[*share].share.name);
+                let mut s = format!("folders/{}", self.shared.shares.name(*share));
                 for c in rel {
                     s.push('/');
                     s.push_str(&latin1(c));
@@ -615,7 +732,10 @@ impl Session {
                 let q = synth_qid(Q_SNARF, false);
                 match acc {
                     0 => (Open::SnarfRead { snap: None }, q),
-                    1 => (Open::SnarfWrite { buf: Vec::new() }, q),
+                    1 => {
+                        let (buf, held) = (Vec::new(), self.bytes.take(0).ok_or(E_NOMEM)?);
+                        (Open::SnarfWrite { buf, held }, q)
+                    }
                     // A file that is an offer in each direction is never both at once.
                     2 => return Err(E_ACCES),
                     _ => return Err(E_INVAL),
@@ -623,7 +743,7 @@ impl Session {
             }
             Node::Host { share, rel } => {
                 let r = self.shared.root(*share)?;
-                let st = r.0.lstat(rel)?;
+                let st = r.lstat(rel)?;
                 if folder::is_link(&st) {
                     return Err(E_LOOP);
                 }
@@ -631,8 +751,10 @@ impl Session {
                     if acc != 0 {
                         return Err(E_ISDIR);
                     }
-                    let fd = r.0.dir(rel)?;
+                    let one = self.open_one()?;
+                    let fd = r.dir(rel)?;
                     let q = self.host_qid(&folder::fstat(fd.as_raw_fd())?);
+                    let fd = self.keep(*share, fd, one)?;
                     (
                         Open::Dir {
                             fd: Some(fd),
@@ -642,10 +764,11 @@ impl Session {
                     )
                 } else if folder::is_reg(&st) {
                     let flags = folder::mac_open_flags(a.flags)?;
-                    if r.0.read_only && (acc != 0 || flags & libc::O_TRUNC != 0) {
+                    if r.read_only && (acc != 0 || flags & libc::O_TRUNC != 0) {
                         return Err(E_ROFS);
                     }
-                    let fd = r.0.open_at(rel, flags)?;
+                    let one = self.open_one()?;
+                    let fd = r.open_at(rel, flags)?;
                     let st = folder::fstat(fd.as_raw_fd())?;
                     // The name may have changed under the walk: only a regular file is opened.
                     if !folder::is_reg(&st) {
@@ -653,7 +776,7 @@ impl Session {
                     }
                     let q = self.host_qid(&st);
                     let open = Open::File {
-                        fd,
+                        fd: self.keep(*share, fd, one)?,
                         read: acc != 1,
                         write: acc != 0,
                         append: flags & libc::O_APPEND != 0,
@@ -673,21 +796,24 @@ impl Session {
         let room = (a.count as usize).min(self.msize as usize - IOHDR);
         let chan = self.chan;
         let pasteboard = self.shared.pasteboard.clone();
+        let bytes = self.bytes.clone();
         let mut logged = None;
-        let f = self.fids.get_mut(&a.fid).ok_or(E_BADF)?;
+        let f = self.fid_mut(a.fid)?;
         let data: Vec<u8> = match &mut f.open {
             Open::No | Open::SnarfWrite { .. } => return Err(E_BADF),
             Open::Dir { .. } => return Err(E_ISDIR),
             Open::SnarfRead { snap } => {
                 if a.offset == 0 || snap.is_none() {
+                    *snap = None;
                     let text = pasteboard.text();
+                    if text.len() > SNARF_MAX {
+                        return Err(E_FBIG);
+                    }
                     logged = Some(text.len());
-                    *snap = Some(text);
+                    let held = bytes.take(text.len()).ok_or(E_NOMEM)?;
+                    *snap = Some((text, held));
                 }
-                let s = snap.as_ref().map(Vec::as_slice).unwrap_or_default();
-                if s.len() > SNARF_MAX {
-                    return Err(E_FBIG);
-                }
+                let s = snap.as_ref().map(|s| s.0.as_slice()).unwrap_or_default();
                 let off = (a.offset.min(s.len() as u64)) as usize;
                 s[off..(off + room).min(s.len())].to_vec()
             }
@@ -695,6 +821,7 @@ impl Session {
                 if !*read {
                     return Err(E_BADF);
                 }
+                let fd = fd.open.fd()?;
                 let mut b = vec![0u8; room];
                 let n = folder::pread(fd.as_raw_fd(), &mut b, a.offset)?;
                 b.truncate(n);
@@ -710,11 +837,14 @@ impl Session {
     }
 
     fn write(&mut self, tag: u16, a: TwriteArgs<'_>) -> Result<usize, u32> {
-        let f = self.fids.get_mut(&a.fid).ok_or(E_BADF)?;
+        let f = self.fid_mut(a.fid)?;
         let n = match &mut f.open {
-            Open::SnarfWrite { buf } => {
+            Open::SnarfWrite { buf, held } => {
                 if buf.len() + a.data.len() > SNARF_MAX {
                     return Err(E_FBIG);
+                }
+                if !held.more(a.data.len()) {
+                    return Err(E_NOMEM);
                 }
                 buf.extend_from_slice(a.data);
                 a.data.len()
@@ -724,7 +854,7 @@ impl Session {
                 write: true,
                 append,
                 ..
-            } => folder::write_at(fd.as_raw_fd(), a.data, a.offset, *append)?,
+            } => folder::write_at(fd.open.fd()?.as_raw_fd(), a.data, a.offset, *append)?,
             _ => return Err(E_BADF),
         };
         build_rwrite(&mut self.reply, tag, n as u32).map_err(|_| E_IO)
@@ -762,7 +892,7 @@ impl Session {
     /// record of a clunk the hangup or a Tversion made.
     fn clunked(&mut self, fid: u32, f: Fid, how: &str) {
         self.shared.locks.release_fid(self.id, fid);
-        if let Open::SnarfWrite { buf } = f.open {
+        if let Open::SnarfWrite { buf, .. } = f.open {
             let text = String::from_utf8_lossy(&buf);
             let set = self.shared.pasteboard.set_text(&text);
             self.log(&format!("{how}snarf set {} bytes {}", text.len(), repr(&text)));
@@ -783,11 +913,11 @@ impl Session {
                 // An open file is asked through its descriptor: a rename since does not lose it.
                 let st = match &f.open {
                     Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => {
-                        folder::fstat(fd.as_raw_fd())?
+                        folder::fstat(fd.open.fd()?.as_raw_fd())?
                     }
-                    _ => r.0.lstat(rel)?,
+                    _ => r.lstat(rel)?,
                 };
-                self.host_attr(&st, f.uid, r.0.read_only)
+                self.host_attr(&st, f.uid, r.read_only)
             }
             n => self.synth_attr(n, f.uid),
         };
@@ -823,25 +953,28 @@ impl Session {
         let changes =
             a.valid & (P9_SETATTR_MODE | P9_SETATTR_SIZE | P9_SETATTR_ATIME | P9_SETATTR_MTIME);
         let r = self.shared.root(share)?;
-        if changes != 0 && r.0.read_only {
+        if changes != 0 && r.read_only {
             return Err(E_ROFS);
         }
         let open_fd = match &f.open {
-            Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => Some(fd.as_raw_fd()),
+            Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => Some(fd.open.fd()?),
             _ => None,
         };
         let parent = if open_fd.is_none() {
-            r.0.parent(&rel)?
+            r.parent(&rel)?
         } else {
             None
         };
+        if let Some((dir, name)) = &parent {
+            r.may_change(dir.as_raw_fd(), name)?;
+        }
         let root_fd = if open_fd.is_none() && parent.is_none() {
-            Some(r.0.dir(&[])?)
+            Some(r.dir(&[])?)
         } else {
             None
         };
         let target = match (&open_fd, &parent, &root_fd) {
-            (Some(fd), _, _) => Target::Fd(*fd),
+            (Some(fd), _, _) => Target::Fd(fd.as_raw_fd()),
             (None, Some((dir, name)), _) => Target::Name(dir.as_raw_fd(), name),
             (None, None, Some(fd)) => Target::Fd(fd.as_raw_fd()),
             (None, None, None) => unreachable!("the root is opened when there is no parent"),
@@ -853,16 +986,16 @@ impl Session {
             match &f.open {
                 Open::File {
                     fd, write: true, ..
-                } => folder::ftruncate(fd.as_raw_fd(), a.size)?,
+                } => folder::ftruncate(fd.open.fd()?.as_raw_fd(), a.size)?,
                 _ => {
-                    let st = r.0.lstat(&rel)?;
+                    let st = r.lstat(&rel)?;
                     if folder::is_dir(&st) {
                         return Err(E_ISDIR);
                     }
                     if !folder::is_reg(&st) {
                         return Err(E_INVAL);
                     }
-                    let fd = r.0.open_at(&rel, libc::O_WRONLY)?;
+                    let fd = r.open_at(&rel, libc::O_WRONLY)?;
                     folder::ftruncate(fd.as_raw_fd(), a.size)?;
                 }
             }
@@ -879,7 +1012,7 @@ impl Session {
         build_rsetattr(&mut self.reply, tag).map_err(|_| E_IO)
     }
 
-    fn listing(&self, node: &Node, fd: Option<&OwnedFd>) -> Result<Vec<Dirent>, u32> {
+    fn listing(&self, node: &Node, fd: Option<&HostFile>) -> Result<Vec<Dirent>, u32> {
         Ok(match node {
             Node::Root => vec![
                 Dirent {
@@ -893,17 +1026,19 @@ impl Session {
                     qid: synth_qid(Q_SNARF, false),
                 },
             ],
-            Node::Folders => (0..self.shared.shares.len())
-                .map(|i| Dirent {
-                    name: self.shared.shares[i].share.name.as_bytes().to_vec(),
+            Node::Folders => {
+                let shares = self.shared.shares.placed().into_iter();
+                let dirent = |(i, s): (usize, Share)| Dirent {
+                    name: s.name.into_bytes(),
                     dtype: DT_DIR,
                     qid: self.share_qid(i),
-                })
-                .collect(),
+                };
+                shares.map(dirent).collect()
+            }
             Node::Host { .. } => {
-                let fd = fd.ok_or(E_BADF)?.as_raw_fd();
-                let dev = folder::fstat(fd)?.st_dev as u32 as u64;
-                folder::entries(fd)?
+                let fd = fd.ok_or(E_BADF)?.open.fd()?;
+                let dev = folder::fstat(fd.as_raw_fd())?.st_dev as u32 as u64;
+                folder::entries(fd.as_raw_fd())?
                     .into_iter()
                     .map(|e| {
                         let kind = match e.dtype {
@@ -938,7 +1073,10 @@ impl Session {
         // The listing is taken at offset 0, and later offsets continue it: the cookies are its
         // indices, so they stay true however the directory changes meanwhile.
         let fresh = if a.offset == 0 || !have {
-            Some(self.listing(&f.node.clone(), fd)?)
+            let l = self.listing(&f.node.clone(), fd)?;
+            let one = |e: &Dirent| std::mem::size_of::<Dirent>() + e.name.len();
+            let held = self.bytes.take(l.iter().map(one).sum()).ok_or(E_NOMEM)?;
+            Some((l, held))
         } else {
             None
         };
@@ -950,7 +1088,7 @@ impl Session {
         if let Some(l) = fresh {
             *list = Some(l);
         }
-        let list = list.as_ref().expect("a listing was just taken");
+        let list = &list.as_ref().expect("a listing was just taken").0;
         let mut data = vec![0u8; room];
         let mut n = 0;
         for (i, e) in list
@@ -972,7 +1110,7 @@ impl Session {
         let f = self.fid(fid)?;
         let st = match &f.node {
             Node::Host { share, .. } => {
-                let s = self.shared.root(*share)?.0.statfs()?;
+                let s = self.shared.root(*share)?.statfs()?;
                 // SAFETY: fsid_t is a repr(C) struct of one [i32; 2], its field private in libc.
                 let fsid: [i32; 2] = unsafe { std::mem::transmute(s.f_fsid) };
                 Statfs {
@@ -1018,7 +1156,7 @@ impl Session {
         match &self.fid(fid)?.open {
             Open::No => return Err(E_BADF),
             Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => {
-                folder::fsync(fd.as_raw_fd())?
+                folder::fsync(fd.open.fd()?.as_raw_fd())?
             }
             _ => {}
         }
@@ -1030,7 +1168,7 @@ impl Session {
             return Err(E_INVAL);
         };
         let r = self.shared.root(*share)?;
-        let Some((dir, name)) = r.0.parent(rel)? else {
+        let Some((dir, name)) = r.parent(rel)? else {
             return Err(E_INVAL);
         };
         if !folder::is_link(&folder::fstatat(dir.as_raw_fd(), name)?) {
@@ -1052,13 +1190,13 @@ impl Session {
             Node::Root | Node::Folders => return Err(E_PERM),
         };
         let r = self.shared.root(share)?;
-        if r.0.read_only {
+        if r.read_only {
             return Err(E_ROFS);
         }
         if !name_ok(name) {
             return Err(E_INVAL);
         }
-        let dir = r.0.dir(&rel)?;
+        let dir = r.dir(&rel)?;
         Ok((share, rel, dir))
     }
 
@@ -1068,11 +1206,16 @@ impl Session {
         }
         let (share, mut rel, dir) = self.writable_dir(a.fid, a.name)?;
         let flags = folder::mac_open_flags(a.flags)?;
+        let one = self.open_one()?;
+        let mut longer = self.bytes.take(NAME_COST + a.name.len()).ok_or(E_NOMEM)?;
         let fd = folder::create(dir.as_raw_fd(), a.name, flags, a.mode)?;
         let qid = self.host_qid(&folder::fstat(fd.as_raw_fd())?);
+        let fd = self.keep(share, fd, one)?;
         rel.push(a.name.to_vec());
         let acc = a.flags & 3;
         let f = self.fid_mut(a.fid)?;
+        let n = longer.n();
+        longer.give(&mut f.room, n);
         f.node = Node::Host { share, rel };
         f.open = Open::File {
             fd,
@@ -1100,7 +1243,7 @@ impl Session {
     /// Tmknod and Tlink: a device, a fifo or a second name for a file is never made on the Mac.
     fn no_new_kind(&mut self, dfid: u32) -> Result<usize, u32> {
         match &self.fid(dfid)?.node {
-            Node::Host { share, .. } if self.shared.root(*share)?.0.read_only => Err(E_ROFS),
+            Node::Host { share, .. } if self.shared.root(*share)?.read_only => Err(E_ROFS),
             _ => Err(E_PERM),
         }
     }
@@ -1163,12 +1306,17 @@ impl Session {
         }
         let r = self.shared.root(share)?;
         let (from_dir, from_name) =
-            r.0.parent(&from_rel)?
+            r.parent(&from_rel)?
                 .expect("a moved path is never the root");
-        folder::renameat(from_dir.as_raw_fd(), from_name, to_dir.as_raw_fd(), newname)?;
+        r.may_move(from_dir.as_raw_fd(), from_name)?;
+        r.may_move(to_dir.as_raw_fd(), newname)?;
         let mut to_rel = to_dir_rel;
         to_rel.push(newname.to_vec());
-        self.moved(share, &from_rel, &to_rel);
+        // Counted before anything is moved: a file that has moved is not moved back.
+        let room = self.longer(share, &from_rel, &to_rel);
+        let mut room = self.bytes.take(room).ok_or(E_NOMEM)?;
+        folder::renameat(from_dir.as_raw_fd(), from_name, to_dir.as_raw_fd(), newname)?;
+        self.moved(share, &from_rel, &to_rel, &mut room);
         Ok(())
     }
 
@@ -1188,17 +1336,26 @@ impl Session {
         }
     }
 
+    /// What the fids at and below `from` would cost more if it became `to`.
+    fn longer(&self, share: usize, from: &[Vec<u8>], to: &[Vec<u8>]) -> usize {
+        let of = |f: &Fid| match f.below(share, from) {
+            Some(rest) => (FID_COST + cost(to) + cost(rest)).saturating_sub(f.room.n()),
+            None => 0,
+        };
+        self.fids.values().map(of).sum()
+    }
+
     // A fid names a path: after a rename in this session, the fids below the old path name the
-    // new one, as the guest's open names follow the file.
-    fn moved(&mut self, share: usize, from: &[Vec<u8>], to: &[Vec<u8>]) {
+    // new one, as the guest's open names follow the file. `room` is what they cost more.
+    fn moved(&mut self, share: usize, from: &[Vec<u8>], to: &[Vec<u8>], room: &mut Taken) {
         for f in self.fids.values_mut() {
-            if let Node::Host { share: s, rel } = &mut f.node {
-                if *s == share && rel.len() >= from.len() && rel[..from.len()] == *from {
-                    let mut n = to.to_vec();
-                    n.extend_from_slice(&rel[from.len()..]);
-                    *rel = n;
-                }
-            }
+            let Some(rest) = f.below(share, from) else {
+                continue;
+            };
+            let rel = [to, rest].concat();
+            let more = (FID_COST + cost(&rel)).saturating_sub(f.room.n());
+            room.give(&mut f.room, more);
+            f.node = Node::Host { share, rel };
         }
     }
 
@@ -1222,7 +1379,8 @@ impl Session {
         if a.flags & !P9_UNLINK_AT_REMOVEDIR != 0 {
             return Err(E_INVAL);
         }
-        let (_, _, dir) = self.writable_dir(a.dfid, a.name)?;
+        let (share, _, dir) = self.writable_dir(a.dfid, a.name)?;
+        self.shared.root(share)?.may_move(dir.as_raw_fd(), a.name)?;
         let rmdir = a.flags & P9_UNLINK_AT_REMOVEDIR != 0;
         // macOS answers EPERM for an unlink of a directory; Linux, whose errno the guest reads,
         // answers EISDIR.
@@ -1237,20 +1395,30 @@ impl Session {
 
     fn lock_file(&self, fid: u32) -> Result<FileId, u32> {
         let f = self.fid(fid)?;
+        if let Some(file) = f.file()? {
+            return Ok(file);
+        }
         match &f.node {
-            Node::Host { share, rel } => {
-                let st = match &f.open {
-                    Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => {
-                        folder::fstat(fd.as_raw_fd())?
-                    }
-                    _ => self.shared.root(*share)?.0.lstat(rel)?,
-                };
-                Ok((st.st_dev as u32 as u64, st.st_ino))
-            }
+            Node::Host { share, rel } => Ok(folder::id(&self.shared.root(*share)?.lstat(rel)?)),
             Node::Root => Ok((u64::MAX, Q_ROOT)),
             Node::Snarf => Ok((u64::MAX, Q_SNARF)),
             Node::Folders => Ok((u64::MAX, Q_FOLDERS)),
         }
+    }
+
+    fn owner(&self, client: &[u8], proc_id: u32) -> Result<Owner, u32> {
+        if client.len() > CLIENT_MAX {
+            return Err(E_INVAL);
+        }
+        Ok(Owner {
+            session: self.id,
+            client: client.to_vec(),
+            proc_id,
+        })
+    }
+
+    fn stands(&self, share: usize) -> bool {
+        self.shared.shares.stands(share).is_ok()
     }
 
     fn lock(&mut self, tag: u16, a: TlockArgs<'_>) -> Result<usize, u32> {
@@ -1258,15 +1426,22 @@ impl Session {
             return Err(E_INVAL);
         }
         let file = self.lock_file(a.fid)?;
-        let owner = Owner {
-            session: self.id,
-            client: a.client_id.to_vec(),
-            proc_id: a.proc_id,
+        let owner = self.owner(a.client_id, a.proc_id)?;
+        let share = match &self.fid(a.fid)?.node {
+            Node::Host { share, .. } => Some(*share),
+            _ => None,
+        };
+        let by = Through { fid: a.fid, share };
+        let ask = Ask {
+            kind: a.kind,
+            start: a.start,
+            length: a.length,
         };
         let status = self
             .shared
             .locks
-            .lock(file, &owner, a.kind, a.start, a.length, a.fid);
+            .lock(file, &owner, ask, by, |s| self.stands(s))
+            .ok_or(E_NOLCK)?;
         build_rlock(&mut self.reply, tag, status).map_err(|_| E_IO)
     }
 
@@ -1275,16 +1450,17 @@ impl Session {
             return Err(E_INVAL);
         }
         let file = self.lock_file(a.fid)?;
-        let owner = Owner {
-            session: self.id,
-            client: a.client_id.to_vec(),
-            proc_id: a.proc_id,
+        let owner = self.owner(a.client_id, a.proc_id)?;
+        let ask = Ask {
+            kind: a.kind,
+            start: a.start,
+            length: a.length,
         };
-        let n = match self
+        let held = self
             .shared
             .locks
-            .test(file, &owner, a.kind, a.start, a.length)
-        {
+            .test(file, &owner, ask, |s| self.stands(s));
+        let n = match held {
             Some(h) => {
                 let kind = if h.write {
                     P9_LOCK_TYPE_WRLCK

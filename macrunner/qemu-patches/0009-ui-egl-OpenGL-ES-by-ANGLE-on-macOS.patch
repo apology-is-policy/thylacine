@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Wed, 23 Dec 2026 00:30:55 +0100
+Subject: [PATCH] ui/egl: OpenGL ES by ANGLE on macOS
+
+egl_init() knew Windows and GBM, so every display that needs EGL refused to
+start on macOS, egl-headless among them. ANGLE gives EGL and OpenGL ES 3.0 on
+Metal; its display is asked for by name, since ANGLE may carry other backends.
+
+egl_fb_setup_new_tex() named BGRA as the order of the pixels it does not give.
+OpenGL ES refuses that for a texture kept as RGBA, and the texture then has no
+storage.
+---
+ include/ui/egl-helpers.h |  7 +++++-
+ ui/egl-helpers.c         | 54 +++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 57 insertions(+), 4 deletions(-)
+
+diff --git a/include/ui/egl-helpers.h b/include/ui/egl-helpers.h
+index 405ddd9..c62c0c0 100644
+--- a/include/ui/egl-helpers.h
++++ b/include/ui/egl-helpers.h
+@@ -61,7 +61,8 @@ void egl_dmabuf_create_fence(QemuDmaBuf *dmabuf);
+ 
+ EGLSurface qemu_egl_init_surface_x11(EGLContext ectx, EGLNativeWindowType win);
+ 
+-#if defined(CONFIG_X11) || defined(CONFIG_GBM) || defined(WIN32)
++#if defined(CONFIG_X11) || defined(CONFIG_GBM) || defined(WIN32) || \
++    defined(CONFIG_DARWIN)
+ EGLDisplay qemu_egl_get_display(EGLNativeDisplayType native,
+                                 EGLenum platform);
+ #endif
+@@ -77,6 +78,10 @@ int qemu_egl_init_dpy_mesa(EGLNativeDisplayType dpy, DisplayGLMode mode);
+ int qemu_egl_init_dpy_win32(EGLNativeDisplayType dpy, DisplayGLMode mode);
+ #endif
+ 
++#ifdef CONFIG_DARWIN
++int qemu_egl_init_dpy_darwin(DisplayGLMode mode);
++#endif
++
+ EGLContext qemu_egl_init_ctx(void);
+ bool qemu_egl_has_dmabuf(void);
+ 
+diff --git a/ui/egl-helpers.c b/ui/egl-helpers.c
+index ca9fa90..04d3def 100644
+--- a/ui/egl-helpers.c
++++ b/ui/egl-helpers.c
+@@ -132,8 +132,9 @@ void egl_fb_setup_new_tex(egl_fb *fb, int width, int height)
+ 
+     glGenTextures(1, &texture);
+     glBindTexture(GL_TEXTURE_2D, texture);
++    /* No pixels are given, so the order they would have is of no matter. */
+     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height,
+-                 0, GL_BGRA, GL_UNSIGNED_BYTE, 0);
++                 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+ 
+     egl_fb_setup_for_tex(fb, width, height, texture, true);
+ }
+@@ -490,7 +491,19 @@ EGLSurface qemu_egl_init_surface_x11(EGLContext ectx, EGLNativeWindowType win)
+ 
+ /* ---------------------------------------------------------------------- */
+ 
+-#if defined(CONFIG_X11) || defined(CONFIG_GBM) || defined(WIN32)
++#if defined(CONFIG_X11) || defined(CONFIG_GBM) || defined(WIN32) || \
++    defined(CONFIG_DARWIN)
++
++#ifdef CONFIG_DARWIN
++/* EGL_ANGLE_platform_angle and EGL_ANGLE_platform_angle_metal */
++#ifndef EGL_PLATFORM_ANGLE_ANGLE
++#define EGL_PLATFORM_ANGLE_ANGLE            0x3202
++#define EGL_PLATFORM_ANGLE_TYPE_ANGLE       0x3203
++#endif
++#ifndef EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE
++#define EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE 0x3489
++#endif
++#endif
+ 
+ /*
+  * Taken from glamor_egl.h from the Xorg xserver, which is MIT licensed
+@@ -524,11 +537,25 @@ EGLDisplay qemu_egl_get_display(EGLNativeDisplayType native,
+                                 EGLenum platform)
+ {
+     EGLDisplay dpy = EGL_NO_DISPLAY;
++    const EGLint *attribs = NULL;
++
++#ifdef CONFIG_DARWIN
++    static const EGLint metal[] = {
++        EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE,
++        EGL_NONE,
++    };
++
++    if (platform == EGL_PLATFORM_ANGLE_ANGLE) {
++        attribs = metal;
++    }
++#endif
+ 
+     /* In practise any EGL 1.5 implementation would support the EXT extension */
+     if (epoxy_has_egl_extension(NULL, "EGL_EXT_platform_base")) {
+         if (platform != 0) {
+-            dpy = eglGetPlatformDisplayEXT(platform, native, NULL);
++            /* On macOS the native type is an int. */
++            dpy = eglGetPlatformDisplayEXT(platform, (void *)(uintptr_t)native,
++                                           attribs);
+         }
+     }
+ 
+@@ -659,6 +686,23 @@ int qemu_egl_init_dpy_win32(EGLNativeDisplayType dpy, DisplayGLMode mode)
+ }
+ #endif
+ 
++#ifdef CONFIG_DARWIN
++/*
++ * macOS has no EGL of its own. ANGLE is one, with OpenGL ES on Metal; epoxy
++ * has to be built so that it takes its functions from there.
++ */
++int qemu_egl_init_dpy_darwin(DisplayGLMode mode)
++{
++    if (mode == DISPLAY_GL_MODE_CORE) {
++        error_report("egl: only OpenGL ES (gl=es) is available on macOS");
++        return -1;
++    }
++
++    return qemu_egl_init_dpy(EGL_DEFAULT_DISPLAY, EGL_PLATFORM_ANGLE_ANGLE,
++                             DISPLAY_GL_MODE_ES);
++}
++#endif
++
+ bool qemu_egl_has_dmabuf(void)
+ {
+     if (qemu_egl_display == EGL_NO_DISPLAY) {
+@@ -708,8 +752,12 @@ bool egl_init(const char *rendernode, DisplayGLMode mode, Error **errp)
+         return false;
+     }
+ 
++#if defined(WIN32) || defined(CONFIG_DARWIN)
+ #ifdef WIN32
+     if (qemu_egl_init_dpy_win32(EGL_DEFAULT_DISPLAY, mode) < 0) {
++#else
++    if (qemu_egl_init_dpy_darwin(mode) < 0) {
++#endif
+         error_setg(errp, "egl: init failed");
+         return false;
+     }

@@ -1,0 +1,152 @@
+#!/usr/bin/expect -f
+# net-reset -- a connection that takes no more bytes ends the sending, and not
+# what the other side sent before (coreutils::netpump, the pumps of nc, con and
+# tcpproxy). A server that answers and dies with the request half read is the
+# case: its answer is in the guest, the next write is refused, and a pump that
+# gives up at that write loses the answer's tail.
+#
+# The peer is on the host (haul-hangup-peer.py --mode send-reset), since netd
+# reads on behind a connection a guest program closed and sends no reset for it.
+# It sends its bytes, reads none, and resets three seconds later. In the guest a
+# program sends /dev/zero without end, so a write is always waiting, and its
+# output goes to a reader that starts after the reset (pipe-sink late): most of
+# the answer is still in the guest's buffers when the write is refused.
+#
+# Asserted for nc, then for tcpproxy with an nc behind it:
+#   1. the peer had reset the connection before the reader began (its log);
+#   2. the program says that its write was refused;
+#   3. the reader counts every byte the peer sent.
+# nc's leg sends 48 KiB: netd's receive buffer holds 64, the pipe 8. tcpproxy's
+# sends 176: they fill the client's side too, so that some are left in the
+# upstream connection, whose write is the one refused. The proxy listens on
+# 127.0.0.1, so its client's side stays in the guest and its buffers are known.
+#
+# The third leg's client sends and never reads (nettest -c), 16 MiB of it, and
+# the peer resets as before. The proxy still has the answer for a client that
+# does not take it, and has to go on reading what that client sends, though
+# nobody wants it: else the client stands in its send, and each waits for the
+# other. Then the proxy is asked for once more: it serves one at a time.
+#
+# The fourth leg's client never ends. What the proxy has for it will never be
+# taken, so after half a minute without a byte the proxy gives both sides up.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+proc read_file {path} {
+    if {[catch {set f [open $path r]}]} { return "" }
+    set d [read $f]
+    close $f
+    return $d
+}
+
+proc peer_start {log args} {
+    global lc_repo peer_pid
+    file delete -force $log
+    set peer_pid [exec python3 $lc_repo/tools/interactive/haul-hangup-peer.py \
+        --port 0 --log $log {*}$args &]
+    for {set i 0} {$i < 50} {incr i} {
+        if {[regexp {listening 127\.0\.0\.1:([0-9]+)} [read_file $log] -> port]} {
+            lc_step "peer listening on 127.0.0.1:$port (pid $peer_pid): $args"
+            return $port
+        }
+        after 100
+    }
+    lc_fail "the peer never listened -- its log: [read_file $log]"
+}
+
+# Run `cmd`, whose last program is the late reader, and judge it. `who` is the
+# program whose write is refused.
+proc reset_leg {tag who bytes cmd log} {
+    global timeout
+    set up [string toupper $tag]
+    set timeout 60
+    set refused 0
+    set count ""
+    lc_send "$cmd; echo $tag-done | tr a-z A-Z"
+    expect {
+        -re "LATE-START\r" {
+            set d [read_file $log]
+            if {![string match "*guest: sent RST*" $d]} {
+                lc_fail "$tag: fixture: the reader began before the peer's reset -- its log: $d"
+            }
+            exp_continue
+        }
+        "$who: connection write failed" { set refused 1; exp_continue }
+        -re {COUNT ([0-9]+)\r} { set count $expect_out(1,string); exp_continue }
+        "$up-DONE" {}
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during $tag" }
+        timeout { lc_fail "$tag: no end within ${timeout}s (refused $refused, count '$count') -- the peer's log: [read_file $log]" }
+        eof { lc_fail "$tag: unexpected EOF" }
+    }
+    if {$count eq ""} { lc_fail "$tag: the reader said no count" }
+    if {!$refused} {
+        lc_fail "$tag: $who never said that its write was refused, so nothing here was a reset (the reader counted $count of $bytes)"
+    }
+    if {$count != $bytes} {
+        lc_fail "$tag: the reader counted $count of the $bytes bytes the peer had sent before its reset"
+    }
+    lc_step "$tag: $who was refused, the reader counted $count"
+}
+
+lc_boot
+lc_login cora kora
+
+set log /tmp/net-reset-peer-[pid].log
+set port [peer_start $log --mode send-reset --send 49152]
+reset_leg nrone nc 49152 "nc 10.0.2.2 $port < /dev/zero | pipe-sink late 8" $log
+lc_pass "net-reset: nc hands on what the peer sent before its reset"
+
+set port [peer_start $log --mode send-reset --send 180224]
+lc_send "tcpproxy 127.0.0.1:7070 10.0.2.2 $port &"
+lc_expect "listening on" "tcpproxy listens"
+reset_leg nrtwo tcpproxy 180224 "nc 127.0.0.1 7070 < /dev/zero | pipe-sink late 8" $log
+lc_pass "net-reset: tcpproxy hands on what its upstream sent before its reset"
+
+proc proxy_end {} {
+    lc_send "fg"
+    after 500
+    lc_ctrlc
+    lc_run_expect "echo proxy-ended | tr a-z A-Z" "PROXY-ENDED"
+}
+proxy_end
+
+# A client that sends `mib` and reads nothing, before a server that resets with
+# its answer on the way. It comes to its end, or (`given_up`) the proxy does.
+proc deaf_leg {tag port mib given_up log} {
+    global timeout
+    set upstream [peer_start $log --mode send-reset --send 180224]
+    lc_send "tcpproxy 127.0.0.1:$port 10.0.2.2 $upstream &"
+    lc_expect "listening on" "tcpproxy listens on $port"
+    set up [string toupper $tag]
+    set timeout 90
+    set refused 0
+    set failed 0
+    lc_send "nettest -c 127.0.0.1 -p $port -n $mib; echo $tag-done | tr a-z A-Z"
+    expect {
+        "tcpproxy: connection write failed" { set refused 1; exp_continue }
+        "send failed at" { set failed 1; exp_continue }
+        "$up-DONE" {}
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during $tag" }
+        timeout { lc_fail "$tag: a client that sends and does not read stands for ever (refused $refused) -- the peer's log: [read_file $log]" }
+        eof { lc_fail "$tag: unexpected EOF" }
+    }
+    if {!$refused} { lc_fail "$tag: fixture: the proxy was refused nothing -- the peer's log: [read_file $log]" }
+    if {$failed != $given_up} { lc_fail "$tag: the client's own connection was refused: $failed, wanted $given_up" }
+    lc_send "echo once more | nc 127.0.0.1 $port"
+    lc_expect "unreachable" "the proxy takes the next client, whose server is gone"
+    lc_run_expect "echo $tag-next | tr a-z A-Z" "$up-NEXT"
+}
+
+deaf_leg nrthree 7071 16 0 $log
+lc_pass "net-reset: tcpproxy goes on reading a client whose server is gone, and serves the next"
+proxy_end
+
+deaf_leg nrfour 7072 1000000 1 $log
+lc_pass "net-reset: tcpproxy gives up a client that takes nothing, when its server is gone"
+proxy_end
+file delete -force $log
+lc_quit
+lc_pass "LS-CI net-reset: a refused write ends the sending alone"
+exit 0

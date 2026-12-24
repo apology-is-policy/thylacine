@@ -19,9 +19,11 @@
 //              boundary -- so `..` can never escape; I-28).
 //   - quarry : the target Spoor the resolver returns.
 //
-// Lifetime: every resolved Spoor on the trail is an owned clone (its own fid
-// for dev9p; qid-only for devramfs); on return the resolver clunks every trail
-// entry EXCEPT the quarry, which carries the caller's ref. `start` is BORROWED
+// Lifetime: every resolved Spoor on the trail is owned: a clone (its own fid
+// for dev9p; qid-only for devramfs), or a mounted root lent by the mount's
+// source (spoor_lend), which stands on the source's fid; on return the resolver
+// clunks every trail entry EXCEPT the quarry, which carries the caller's ref and
+// is never a lent one. `start` is BORROWED
 // (the caller owns it -- a handle's Spoor or the Territory root_spoor) and is
 // never reffed or clunked.
 
@@ -170,6 +172,12 @@ struct Spoor *stalk_landed(struct Proc *p, struct Spoor *start,
 // member selection that follows find no member: ENOENT / EACCES, never the
 // covered directory.
 bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **member0);
+
+// stalk_unopened -- the directory that handle `h` is open on, as a FRESH, unopened Spoor
+// a Dev lets anybody walk from (Plan 9 cclone). Not a lookup: it asks no permission,
+// crosses no mount, and the union that `h` was opened on stays reachable from it. NULL
+// with *why a positive T_E_* code: the Dev's own refusal, or out of memory.
+struct Spoor *stalk_unopened(struct Spoor *h, int *why);
 
 // stalk_remove_parent -- stalk_err(STALK_REMOVE) plus a report: on success
 // *union_point is set true iff the quarry is a union mount point the resolver

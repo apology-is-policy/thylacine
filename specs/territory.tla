@@ -110,6 +110,8 @@
 (*     removes s (BUGGY_FRESH_AFTER_REMOVE judges it after).                *)
 (*   - ForkClone(parent,child)— deep-copy morder[parent]; bump refcount    *)
 (*                              per cloned member + cloned root.            *)
+(*   - DropRoot(p)            — the spawn with no root: every mount and the *)
+(*                              root go, with their references.            *)
 (*   - BuggyDestroyLeak(p)    — clears morder[p] WITHOUT dropping refs.     *)
 (*                                                                         *)
 (* Buggy-config matrix (executable documentation per CLAUDE.md spec-first  *)
@@ -166,6 +168,9 @@
 (*                                       the covered member carries the    *)
 (*                                       mount's MBEFORE / MCREATE;        *)
 (*                                       CoveredIsItsPoint fails.          *)
+(*   territory_buggy_drop_keeps_mounts.cfg BUGGY_DROP_KEEPS_MOUNTS -- the  *)
+(*                                       root goes and the mounts stay;    *)
+(*                                       DropShedsAll fails.               *)
 (*                                                                         *)
 (* See ARCHITECTURE.md §9 (territory) + §9.6 (mount + union) + §28 I-1,I-3.*)
 (***************************************************************************)
@@ -197,7 +202,8 @@ CONSTANTS
     BUGGY_FRESH_AFTER_REMOVE,  \* reposition judges freshness after removing s
     BUGGY_COVER_FILE,          \* a file point grows a covered member
     BUGGY_EMOUNT,              \* SYS_MOUNT's type check is missing
-    BUGGY_COVERED_TAKES_FLAGS  \* the covered member takes the mount's flags
+    BUGGY_COVERED_TAKES_FLAGS, \* the covered member takes the mount's flags
+    BUGGY_DROP_KEEPS_MOUNTS    \* a dropped root leaves the mounts in place
 
 ASSUME Cardinality(Procs) >= 1
 ASSUME Cardinality(Paths) >= 2
@@ -221,6 +227,7 @@ ASSUME BUGGY_FRESH_AFTER_REMOVE \in BOOLEAN
 ASSUME BUGGY_COVER_FILE \in BOOLEAN
 ASSUME BUGGY_EMOUNT \in BOOLEAN
 ASSUME BUGGY_COVERED_TAKES_FLAGS \in BOOLEAN
+ASSUME BUGGY_DROP_KEEPS_MOUNTS \in BOOLEAN
 ASSUME COV_MOUNTABLE \in BOOLEAN
 ASSUME KERNEL_MOUNTS \in BOOLEAN
 \* Every source is a directory, so a file point's own object may not be one.
@@ -592,6 +599,33 @@ ForkClone(parent, child) ==
     /\ UNCHANGED holds
 
 (***************************************************************************)
+(* DropRoot(p) — a child started with no root. Nothing is reachable from   *)
+(* "no root", so the shed rule of a chroot (territory_shed.tla) keeps      *)
+(* nothing: every member goes, covered ones included, and each gives back  *)
+(* its reference, as the root does. The same transition without the        *)
+(* references is BuggyDestroyLeak. The other mistake is a root that goes   *)
+(* while the mounts stay: a later chroot would find them again.            *)
+(***************************************************************************)
+DropRoot(p) ==
+    /\ ~BUGGY_DROP_KEEPS_MOUNTS
+    /\ (\E pt \in Paths : morder[p][pt] # << >>) \/ root_spoor[p] # NONE
+    /\ morder' = [morder EXCEPT ![p] = [pt \in Paths |-> << >>]]
+    /\ root_spoor' = [root_spoor EXCEPT ![p] = NONE]
+    /\ unioned' = [unioned EXCEPT ![p] = [pt \in Paths |-> FALSE]]
+    /\ refcount' = [d \in Dirs |->
+                       refcount[d]
+                       - ChildMemberCount(p, d)
+                       - (IF root_spoor[p] = d THEN 1 ELSE 0)]
+    /\ UNCHANGED <<bindings, holds>>
+
+BuggyDropKeepsMounts(p) ==
+    /\ BUGGY_DROP_KEEPS_MOUNTS
+    /\ root_spoor[p] # NONE
+    /\ root_spoor' = [root_spoor EXCEPT ![p] = NONE]
+    /\ refcount' = [refcount EXCEPT ![root_spoor[p]] = @ - 1]
+    /\ UNCHANGED <<bindings, morder, holds, unioned>>
+
+(***************************************************************************)
 (* BuggyDestroyLeak(p) — clears morder[p] + root_spoor[p] WITHOUT dropping *)
 (* refcounts. Catches the territory_unref final-release leak.              *)
 (***************************************************************************)
@@ -698,6 +732,8 @@ Next ==
     \/ \E p \in Procs, s \in Spoors                 : Chroot(p, s)
     \/ \E p \in Procs, s \in Spoors                 : BuggyChrootNoRefbump(p, s)
     \/ \E parent, child \in Procs                   : ForkClone(parent, child)
+    \/ \E p \in Procs                               : DropRoot(p)
+    \/ \E p \in Procs                               : BuggyDropKeepsMounts(p)
     \/ \E p \in Procs                               : BuggyDestroyLeak(p)
 
 Spec == Init /\ [][Next]_vars
@@ -724,6 +760,16 @@ MountRefcountConsistency ==
 
 MountRefcountNonNegative ==
     \A s \in Dirs : refcount[s] >= 0
+
+(***************************************************************************)
+(* DropShedsAll (I-28) — a Proc whose root goes away keeps no mount. This  *)
+(* is a property of the step and not of a state, because a Territory that  *)
+(* never had a root may hold mounts (kproc's, before its chroot).          *)
+(***************************************************************************)
+DropShedsAll ==
+    [][\A p \in Procs :
+          (root_spoor[p] # NONE /\ root_spoor'[p] = NONE)
+              => \A pt \in Paths : morder'[p][pt] = << >>]_vars
 
 (***************************************************************************)
 (* WalkFirstHit (UM, I-28 union walk) — a union walk lands on the earliest *)

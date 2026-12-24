@@ -343,6 +343,31 @@ void test_devsrv_registry_full_tombstone_rebinds(void) {
     srv_registry_reset();
 }
 
+// The post's lock masks interrupts, so the listener's number is taken before it.
+void test_devsrv_post_grows_the_table(void) {
+    srv_registry_reset();
+    struct Proc *p = make_marked_test_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc + mark");
+    int filled = 0;
+    while (filled < HANDLE_BLOCK_SLOTS &&
+           handle_alloc(p, KOBJ_PROCESS, RIGHT_READ, NULL) == filled) filled++;
+    handle_grow_refuse_for_test(p);
+    int  no    = post_svc_9p(p, "corvus", 6);
+    int  stale = srv_registry_count();
+    int  h     = post_svc_9p(p, "corvus", 6);
+    int  twice = post_svc_9p(p, "corvus", 6);
+    bool res   = handle_is_reserved(p, HANDLE_BLOCK_SLOTS + 1);
+    drop_test_proc(p);
+    srv_registry_reset();
+
+    TEST_EXPECT_EQ(filled, HANDLE_BLOCK_SLOTS, "the first block is full");
+    TEST_EXPECT_EQ(no, -T_E_NOMEM, "a post whose number cannot be made is ENOMEM");
+    TEST_EXPECT_EQ(stale, 0, "and leaves no name behind");
+    TEST_EXPECT_EQ(h, HANDLE_BLOCK_SLOTS, "a post makes the next block");
+    TEST_EXPECT_EQ(twice, -1, "a name already posted is refused");
+    TEST_ASSERT(!res, "and its number is given back");
+}
+
 void test_devsrv_post_rollback(void) {
     srv_registry_reset();
 
@@ -352,6 +377,7 @@ void test_devsrv_post_rollback(void) {
     // Fill p's handle table so the post's KObj_Srv handle_alloc fails
     // AFTER the reserve phase succeeds — exercising the srv_abort rollback.
     int filled = 0;
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     while (handle_alloc(p, KOBJ_PROCESS, RIGHT_READ, NULL) >= 0) filled++;
     TEST_ASSERT(filled > 0, "handle table filled");
 
@@ -907,6 +933,7 @@ static void test_session_registry(void) {
     TEST_ASSERT(source_fd >= 0, "full fd source installed");
     int wrong = handle_alloc(full, KOBJ_PROCESS, RIGHT_READ, NULL);
     TEST_EXPECT_EQ(sys_srv_registry_new_for_proc(full, wrong, NULL, 0, 0), -T_E_INVAL, "wrong handle kind");
+    handle_table_limit_for_test(full, HANDLE_TEST_LIMIT);
     while (handle_alloc(full, KOBJ_PROCESS, RIGHT_READ, NULL) >= 0) {}
     TEST_EXPECT_EQ(sys_srv_registry_new_for_proc(full, source_fd, &r, 1, 0), -T_E_MFILE, "root install rollback");
     srv_domain_counts(NULL, NULL, NULL, NULL, &domains);

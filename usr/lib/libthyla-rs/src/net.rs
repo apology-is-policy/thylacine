@@ -332,8 +332,9 @@ impl Dialing {
     /// Wait up to `timeout` for the handshake to settle. True once it has --
     /// ESTABLISHED or failed -- and `finish` then answers at once; false while it
     /// is still out. A refusal settles it early: the RST closes the socket, which
-    /// the `ready` sibling reports as POLLHUP (always reported, never masked),
-    /// and POLLOUT fires only on ESTABLISHED (netd gates it on `can_send`).
+    /// the `ready` sibling reports as POLLHUP (always reported, never masked)
+    /// with POLLOUT, as a write to it fails at once; without one POLLOUT means
+    /// ESTABLISHED.
     pub fn wait(&mut self, timeout: Duration) -> Result<bool> {
         if self.ready.is_none() {
             // Openable while the socket is still SynSent.

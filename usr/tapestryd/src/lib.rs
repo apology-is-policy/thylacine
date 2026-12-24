@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+pub mod bound;
 pub mod chords;
 pub mod display_stall;
 pub mod epoch;

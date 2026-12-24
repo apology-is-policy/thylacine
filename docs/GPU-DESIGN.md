@@ -2934,6 +2934,59 @@ block the serve loop, and seat input with it. Neither was taken.
   - fenced ones, with the retryable `E_AGAIN`, since the device is behind,
     not gone.
   - cursor commands.
+- **A mint that a stall kept is `E_AGAIN` too, and its client asks again by the
+  clock** (2026-12-23). A context, a buffer, a ring, device memory or a
+  presentable needs a synchronous command, which a stall refuses or leaves without
+  an answer. That says nothing about the request, so tapestryd answers `E_AGAIN`
+  (`Comp::mint_errno`): nothing is installed, what may have run on the device is
+  owed its free or its destroy as below, and it is neither counted nor named as a
+  refusal. A context gets the same answer, while the engine lives, as long as the slot
+  its own last try left owes a destroy, and when no slot is free and one waits for an
+  owed destroy. The first keeps a client that asks again through many stalls from
+  taking a slot for each. Until then a stall read as the device's own
+  refusal, `E_NOMEM` or `E_IO`, and a program started behind another client's queue
+  had no GPU for as long as it ran.
+  - A refused `create3d` uses up its buffer's record, one that a stall kept
+    included, so asking again begins at `bo/new`.
+  - **A program's own device memory cannot be asked for again once a stall began in
+    the request: `E_STALE`** (`Comp::export_errno`, 2026-12-24). The host exports a
+    Vulkan memory object once (virglrenderer's `mem->exported`). The create that met
+    the stall still runs, late, and uses the export up, though its blob is owed its free
+    and nobody gets it. The same `mem_id` is then refused for good, so `E_AGAIN` would
+    make the client ask for 35 s and end with an error the device never gave. Mesa
+    allocates the memory again under a new object id and asks for that. What was refused
+    before it was sent, and a blob that names no memory (`mem_id` 0), stay `E_AGAIN`.
+  - **The spent object is freed behind the late create.** The create runs in the host's
+    virtqueue thread and `vkFreeMemory` in its ring thread, and virglrenderer looks the
+    object up under a lock that it lets go before it uses it. So Mesa keeps the driver's
+    own order for a memory that was exported: a signal on the virtqueue, behind the
+    create, and the ring's wait for it ahead of the free
+    (`vn_device_memory_export_spent`). With no signal, because the device is lost, the
+    object is never freed and goes with its context. Nor does Mesa then destroy the
+    device or the instance by a command: the host frees a destroyed device's memory in
+    the ring thread, which still runs, and that would be the same race.
+  - **A create does not pass its own wait** (`gpu_api::create_waits`, 2026-12-24). Mesa
+    sends the wait for `vkAllocateMemory` as a chain of the context, and the create
+    behind it. A chain parks while an owed free of its context stands, as one does after
+    every `E_STALE`, and a create goes at once: the host was asked for an object it did
+    not have yet, and refused it for good. While a chain of its context is parked, a
+    create that names a memory object is not sent and is `E_AGAIN` (`Error::Later`). The
+    request is not held: tapestryd serves everybody.
+  - The client waits by the clock and not by a count: Mesa's `warp_again` yields 64
+    times, for a lane that is full for a moment, and then sleeps 1 to 20 ms between
+    tries, for 35 s at most, with the driver's lock dropped, so that the program's other
+    threads go on. A stall ends within 30 s, in the revival or in death, and death
+    answers `E_IO`, or `E_NOMEM` to a context. A submission that finds nothing of its own in flight
+    waits the same way. It used to give up after 64 yields, which are over long
+    before a stall is, and Mesa takes a submission that failed for the end of the
+    context.
+  - Linux's clients do the same: `drmIoctl` asks again on `EAGAIN`. Holding the
+    reply in tapestryd until the revival was the alternative. It would have served
+    old clients too, but the stalled lanes answer `E_AGAIN` already, and one rule
+    for both is easier to hold.
+  The readback leg's CREATE and MINT arms check the answer, and NEWCOMER is a client
+  that starts behind a deep queue. On V3D, behind a queue of 1660 ms, it was told to ask
+  again after 812 ms and had its context after 1619 ms, 35 refusals later.
 - **REVIVE when the chain retires.** The serve loop's completion pump drains
   the used ring as it always does. The late id-0 or `SYNC2_HEAD` entry goes
   through the ordinary path, which clears its pending flag. Once no synchronous
@@ -3091,7 +3144,9 @@ block the serve loop, and seat input with it. Neither was taken.
     chain parks behind it; APART and LIFT, which free's stall lowers that
     chain's barrier (the retirement paragraph below). `ring-xproc` witnesses a mapped
     HOST3D blob's debt on a Venus host: its extent back once the poison clears, and
-    beside a context that goes on submitting. A create's unwind, the display drain's
+    beside a context that goes on submitting. It also asks for memory that a stall
+    meets, `E_STALE` for a named object and `E_AGAIN` for none, both through
+    `warp-stall-mint`. A create's unwind, the display drain's
     owing and the give-up have no leg;
   - **a free the device ran leaves no link behind.** The ledger keeps an id, its
     entry and its pins while a context link names it, and the compositor's detaches
@@ -3190,9 +3245,13 @@ beside a long job. So lictor charges a context for the host objects it has given
 and lictor still has, whether a chain or a mapping keeps them, until the ledger's
 entry is gone (`Objects::host_room`). A context that owes any may name at most
 `CTX_HOSTMEM_MAX` bytes and `CTX_HOST_OBJECTS` objects, those it holds included. Over
-that a mint is refused as out of memory, with nothing made. A correct program can meet
-that near its budget: memory it frees while a later frame is on the GPU counts until
-that frame ends. The destroy used to wait there instead.
+that nothing is made. A correct program can meet that near its budget: memory it frees
+while a later frame is on the GPU counts until that frame ends. So a mint that fits once
+the context's debts are paid is `E_AGAIN` (`Room::Later`, 2026-12-24), and the client
+waits for its own frame by the clock, as the destroy used to; one that does not fit even
+then is out of memory. Only a debt that will be paid is worth waiting for: a free that the
+device refused for good was given up, its entry stays, and it counts as held; so does one that
+a poisoned chain can reach, for as long as the poison (`Gpu::frees_coming`, `frees_that_come`).
 
 **A program's textures have a share of the host's memory** (operator vote M117,
 2026-12-22). A client declares the guest backing of a virgl resource, and Mesa declares
@@ -3204,7 +3263,11 @@ compositor's own textures, which count but are never refused. A client's surface
 of those: as much guest memory lies behind it, and that is its bound. The payer is the
 peer process of the connection, so a second connection gives no second share. The charge ends
 with the ledger's entry, as above. Past the share a create is refused as out of memory
-before anything is made. The numbers are a start, to be set after a measurement.
+before anything is made, or as `E_AGAIN` when what the program itself gave back is all
+that is in the way. It never waits for another program's. The compositor makes and clears
+the guest backing before it asks for the resource, so a context that was told to wait asks
+for the room alone first (`Request::TextureRoom`), and its next tries cost no memory. The
+numbers are a start, to be set after a measurement.
 
 It is a limit on programs that go wrong, not on hostile ones. A GL stream can carry
 `VIRGL_CCMD_PIPE_RESOURCE_CREATE`, which makes a texture that no request names, and a
@@ -3213,6 +3276,17 @@ Vulkan stream allocates device memory with `vkAllocateMemory`. Lictor reads no s
 that a stream still uses when its resource is freed (a sampler view holds it) stays in
 the host until the view or the context ends, and is charged no more. And a process that
 a program starts is another payer: three of them can hold the whole.
+
+**The ledger has a place for everything that the compositor admits, and programs cannot
+take the compositor's.** Lictor enters each object in one table. A program's objects have
+`limits::PROGRAM_OBJECTS` places in it: every context (`MAX_WARP_CTXS`) at both of its
+bounds, `CTX_BUFFERS` textures and buffers and `CTX_HOST_OBJECTS` host objects. The
+compositor's own have `COMPOSITOR_OBJECTS` more, which no program's object can use, so a
+new window opens whatever the programs hold. Lictor knows a program's object by its payer
+or by the context that it is made in. The compositor asserts at build time that its own
+part is large enough. With no place left a create is refused as out of memory, with
+nothing made. The table had 4096 places for everybody until 2026-12-22, and four clients
+at 1024 buffers each filled it before the compositor's own objects were counted.
 
 A HOST3D ring or device-memory blob (`RetireHost3dRing`, `DropHost3dRing`) is the
 exception after admission. The retirement waits for its chains as any does, but
@@ -3251,8 +3325,8 @@ reason: a buffer's bytes and its place among the context's buffers stay counted 
 the vindication (`leaked_bytes`, `leaked_count`), and a context whose fence is poisoned
 is given no new host object at all, neither a ring, nor device memory, nor a
 presentable (`ctx_hostmem_room`), so it can owe no more than the objects it had. The
-refusal is `E_NOMEM`: nothing was installed. Mesa reads it so for device memory and
-for a presentable; for a ring it reads every failure alike and gives up that index,
+refusal is `E_NOMEM`: nothing was installed. (What a stall kept is `E_AGAIN`, 4.5.15.)
+Mesa reads it so for device memory and for a presentable; for a ring it reads every failure alike and gives up that index,
 one of the context's 64, until the context ends. A resource on the display, a dead engine, or a debt
 at its bound is refused as before.
 
@@ -3589,7 +3663,7 @@ uses for its memory:
 
 So a host object costs the compositor no handle, no fid and no address space, and
 the 256 blobs and 64 rings a context may own need no bound of their own against
-its 1024 handles. *Rejected*: the compositor keeping each file open, which spends
+its handle limit (ARCHITECTURE 18.2). *Rejected*: the compositor keeping each file open, which spends
 one of those handles and one of Lictor's fids an object and then needs such a
 bound; and Lictor clearing the object, which puts up to 192 MiB of writes on the
 thread that answers the secure key.
@@ -3790,6 +3864,16 @@ not shipped.
 load-bearing the moment Thylacine is shipped as an untrusted guest, or runs
 untrusted guest code with GL access — at which point this decision must be
 revisited. Recorded here so that revisit is possible.
+
+**On the Mac (2026-12-23).** The Mac app can give its guest this path (`--gl`,
+`MAC-RUNNER.md` 4.2 and 4.3). There it runs in the app's hidden helper: a
+process of its own, but with the user's rights, the hypervisor entitlement and
+no sandbox. What virglrenderer makes of the guest's shaders goes on to ANGLE's
+translator and to Metal's compiler. The guest is the user's own, so nothing
+above changes for what the user runs in it; a program in the guest that the
+user does not trust and that is given GL reaches this code. So it is off by
+default. Turning it on by default is the revisit this section asks for, and
+has not been decided.
 
 ---
 

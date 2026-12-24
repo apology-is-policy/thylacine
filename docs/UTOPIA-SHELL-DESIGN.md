@@ -276,6 +276,8 @@ EOF
 
 `<<` performs interpolation by default; `<<"` (quoted) suppresses it; `<<-` strips leading tabs to allow indentation.
 
+The text is a file in memory (`SYS_WATERHOLE`), written whole before the command starts, and the command's fd 0 is that file, for reading. The shell never waits for a command to read it, so a command that is stopped, or never reads, holds nothing up, and there is no length above which that changes. The memory is counted for whoever has the file open, at most 128 MiB.
+
 ### 6.12 Process substitution
 
 ```

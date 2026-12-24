@@ -13,9 +13,9 @@ validated-by: [prose, gate-interactive]
 locks: []
 hazards: []
 abis: []
-design: ["docs/HALCYON.md"]
+design: ["docs/HALCYON.md", "docs/BROWSER-IPC-DESIGN.md section 10"]
 created: 2026-09-09
-updated: 2026-12-16
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -30,13 +30,14 @@ I-45 (GPU authority bounded by the context) purely as a CLIENT; it adds no
 compositor or kernel code.
 
 Two deliberate reuses keep the new surface small: the DECODE is [[sub-view]]'s
-(the same already-audited format-fuzz path, decoded in this same short-lived
-sacrificial process), and the compositor path is libtapestry's identical
+(`view::confined::decode`: a `view-decode` child that can reach nothing parses the
+picture, since 2026-12-22, operator vote 16; before that gallery decoded in its own
+process), and the compositor path is libtapestry's identical
 `Surface::fullscreen` cycle tapestry-demo uses.
 
 ## Contract
 
-- `gallery <image>`: sniff the leading bytes. PNG or JPEG -> decode -> open a
+- `gallery <image>`: sniff the leading bytes. PNG or JPEG -> `view-decode` -> open a
   fullscreen tapestryd surface -> blit the image letterboxed -> present, then
   wait. Esc or q (or a window CLOSE) exits.
 - Unlike `view`, a non-image is an ERROR (`return 1`), not a `cat` fallback: a
@@ -64,27 +65,18 @@ rounding). Every index into both `src` and `dst` is re-checked against
 its slice length, so a truncated/hostile raster or a short frame clamps rather
 than panics.
 
-**The client body (`main.rs`).** Read (`slurp_capped`, 16 MiB cap) -> sniff ->
-**reject an over-budget image from the headers alone** (`check_budget` on
-`view::png_dimensions`/`jpeg_dimensions` + `within_pixel_budget` vs
-`GALLERY_MAX_PIXELS` = 12 Mpx) -> `decode_png`/`decode_jpeg` -> `drop(bytes)`
-(free the compressed input before the event loop) -> `Surface::fullscreen`
+**The client body (`main.rs`).** Read (`slurp_capped`, `view::READ_CAP`, 16 MiB) -> sniff
+(anything but a PNG or JPEG ends here, with no child started) ->
+`view::confined::decode(bytes, GALLERY_MAX_PIXELS)`, which takes the bytes, so the
+compressed input is gone before the event loop -> `Surface::fullscreen`
 (bounded connect retry, a labelled block that yields the Surface -- no post-loop
 `unwrap`) -> a `Gallery · <path>` pane title -> `FrameIntent::Static` -> `paint` into `pixels()` -> `present(None)`.
-The decode runs on libthyla-rs's growable heap ([[sub-thyla-heap]], B-1c): each
-large buffer is a lazy mapping of its own, detached when freed, and pages are
-charged to the per-AddrSpace page budget (I-32) only as they are touched. The
-draw per pixel depends on the format: a PROGRESSIVE JPEG holds a full-image
-coefficient buffer per input component (~2 B * components * npx, zune
-mcu_prog.rs) alongside the output, ~READ_CAP + 12*npx -- 160 MiB at the cap; a
-PNG holds its whole inflated stream beside its output and counts its input twice
--- 224 MiB at the cap for a 16-bit PNG, 320 MiB interlaced, 416 MiB for a
-malformed 16-bit one ([[sub-view]] derives the figures). `GALLERY_MAX_PIXELS`
-(12 Mpx) is checked BEFORE
-decode, so an image past it is a clean error, never a death at a page fault when
-the system runs out of memory mid-decode. The 12 Mpx figure was sized to the
-fixed 192 MiB heap the program declared until B-1c (the pre-JPEG 128 MiB
-OOM-exited a 12 Mpx progressive JPEG -- the JPEG round's F1); whether it should
+`GALLERY_MAX_PIXELS` = 12 Mpx is told to the decoder, which checks it from the headers
+BEFORE the decode, and again to `Answer::parse` and the claim, which hold the answer to
+it. The decoder's page budget follows from it (`view::decoder_pages`, 432 MiB: the
+malformed 16-bit PNG, the largest draw; [[sub-view]] derives the figures), and a
+gallery whose own budget is smaller asks for half, down to 18 MiB. The 12 Mpx figure
+was sized to the fixed 192 MiB heap the program declared until B-1c; whether it should
 now follow the system's memory is an open policy question (OPEN-BUGS). The success is announced on serial
 (`gallery: <path> WxH shown FWxFH at OX,OY on DWxDH`, where WxH is the NATIVE
 raster and FWxFH the fitted size) -- printed only after a successful present, so
@@ -103,8 +95,8 @@ behind another client's GPU queue and revives when that work retires, and past i
 
 ## Concurrency
 
-Single-threaded. gallery does no `rfork`/`thread_spawn`; the one flow is
-read -> decode -> present -> a serial event loop. No shared state, no locks. The
+Single-threaded. The one flow is read -> the decoder child, ended and reaped -> present
+-> a serial event loop. No shared state, no locks. The
 only external actor is [[sub-tapestryd]] over the libtapestry session (one
 EventRing + one Loom ring), whose ring lifecycle libtapestry owns.
 
@@ -121,7 +113,8 @@ EventRing + one Loom ring), whose ring lifecycle libtapestry owns.
 ## Error paths
 
 - `no compositor` (connect retries exhausted) -> exit 1.
-- `not a recognized image` / a decode error (PNG or JPEG) -> exit 1 (no fallback).
+- `not a PNG or JPEG picture`, a decode error, or one of the decoder's own failures
+  ([[sub-view]], Error paths) -> exit 1 (no fallback).
 - `present failed` / `re-present failed` / `event stream ended` -> exit 1.
 - The compositor gone (`TapError::Gone` from an event, a present, the title
   ctl or a configure; COMPOSITOR-SUPERVISION 6) -> the pass ends, dropping the
@@ -135,15 +128,16 @@ EventRing + one Loom ring), whose ring lifecycle libtapestry owns.
 
 Nearest-neighbor scale is one `dst`-pixel iteration: O(dw*dh), independent of the
 source size (a huge source only changes the sample stride). The compressed input
-is `drop`ped after decode, so only the raster (<= `GALLERY_MAX_PIXELS`*4 bytes,
-~48 MiB at the 12 Mpx cap) is held for the viewer's lifetime -- below the
-transient DECODE peak (160 MiB for a progressive JPEG at the cap, up to 416 MiB
-for a malformed 16-bit PNG), and bounded by
-the per-AddrSpace page budget (I-32).
+goes with the decode, so only the raster (<= `GALLERY_MAX_PIXELS`*4 bytes,
+~48 MiB at the 12 Mpx cap) is held for the viewer's lifetime. The decode's own peak
+(160 MiB for a progressive JPEG at the cap, up to 416 MiB for a malformed 16-bit PNG)
+is the child's. While the raster crosses, gallery holds it twice: claimed, and its copy.
 Present is once (a `Static` surface), plus one repaint per CONFIGURE.
 
 ## Prosecution
 
+- A picture that takes the decoder over: it is confined ([[sub-view]]), its answer is held
+  to `GALLERY_MAX_PIXELS`, and its pixels are copied out before they are used.
 - A truncated / dimension-lying PNG: the decode is [[sub-view]]'s (bounded), and
   `paint`'s per-index re-checks contain any residual mismatch -- no OOB, no panic
   (host-tested: short-src and short-dst clamp).
@@ -159,8 +153,7 @@ Present is once (a `Static` surface), plus one repaint per CONFIGURE.
 
 ## Seams
 
-- JPEG decode LANDED (reuses [[sub-view]]'s `decode_jpeg`; gallery's `Jpeg` arm
-  decodes via the same `check_budget` gate as PNG -- witnessed by ls-gfx-jpeg.exp).
+- JPEG decode LANDED (witnessed by ls-gfx-jpeg.exp).
 - The session-path per-pane channel (a distinct trust boundary, a design fork
   surfaced to the operator) -- gallery is unaffected (it is a compositor client,
   not a place-channel writer).

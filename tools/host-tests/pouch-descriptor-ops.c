@@ -90,6 +90,11 @@ static int mock_fstat(int fd,struct stat *st) { (void)fd; fstat_calls++; if (fst
 #include "dup3-under-test.c"
 #define close cancellable_close
 #include "pipe2-under-test.c"
+#ifndef hidden
+#define hidden static
+#endif
+static long pipe_x0, pipe_x1;
+#include "pipe-shim-under-test.c"
 #undef close
 #undef pipe2
 #undef fcntl
@@ -254,6 +259,9 @@ int main(void) {
   * too: the nonblock set never runs, so it cannot answer for it. */
  RESET2(-1,0);CASE("pipe2-both-old-kernel",tested_pipe2(pf,O_CLOEXEC|O_NONBLOCK)==-1 && errno==ENOSYS && calls==1 && numbers[0]==130 && close_calls==2 && closed[0]==5 && closed[1]==6 && cancellable_closes==0 && pf[0]==-7);
  RESET2(-EINVAL,0);CASE("pipe2-both-cloexec-refused",tested_pipe2(pf,O_CLOEXEC|O_NONBLOCK)==-1 && errno==EINVAL && calls==1 && numbers[0]==130 && close_calls==2 && closed[0]==5 && closed[1]==6 && pf[0]==-7);
+ errno=EDOM;pipe_x0=5;pipe_x1=6;CASE("pipe-ends",shim_pipe(pf)==0 && pf[0]==5 && pf[1]==6 && errno==EDOM);
+ pf[0]=pf[1]=-7;pipe_x0=-EMFILE;CASE("pipe-full-table",shim_pipe(pf)==-1 && errno==EMFILE && pf[0]==-7 && pf[1]==-7);
+ pipe_x0=-ENOMEM;CASE("pipe-no-memory",shim_pipe(pf)==-1 && errno==ENFILE && pf[0]==-7 && pf[1]==-7);
  RESET(0);pipe_fail=1;CASE("pipe2-pipe-fails",tested_pipe2(pf,O_CLOEXEC)==-1 && errno==EMFILE && calls==0 && close_calls==0);
  /* pouch_set_cloexec (open, fdopen "e", freopen "e"): a tagged socket never
   * reaches the native call. */

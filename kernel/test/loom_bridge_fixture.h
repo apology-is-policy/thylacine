@@ -409,8 +409,9 @@ static const char *loom_setup_identity_fixture_run(void) {
     u64 b_destroyed = loom_total_destroyed() - destroyed0;
     u32 b_settled = p->as->page_count;
 
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     // C: a setup refused for a slot after a sibling trimmed its ring.
-    for (int i = 0; !pipe_rc && i < PROC_HANDLE_MAX; i++)
+    for (int i = 0; !pipe_rc && i < HANDLE_TEST_LIMIT; i++)
         if (handle_dup(p, rd, RIGHT_READ) < 0) break;
     setup_trim_va = 0;
     setup_trim_rc = -1;
@@ -424,7 +425,8 @@ static const char *loom_setup_identity_fixture_run(void) {
     if (cv && cv->vaddr_start == rest && cv->burrow) rest_end = cv->vaddr_end;
     spin_unlock(&p->as->lock);
     u32 c_charged = p->as->page_count;
-    u32 c_want = rest_end ? base + (u32)burrow_backing_pages((size_t)(rest_end - setup_trim_va)) : 0;
+    // The ring's record also has its held-op entries and its ops: 128 of each, four pages and nine.
+    u32 c_want = rest_end ? base + (u32)burrow_backing_pages((size_t)(rest_end - setup_trim_va)) + 13u : 0;
     s64 c_detached = rest_end ? sys_burrow_detach_for_proc(p, rest, rest_end - rest) : -1;
     u32 c_settled = p->as->page_count;
     test_proc_drop(p);

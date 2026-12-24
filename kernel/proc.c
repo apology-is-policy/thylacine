@@ -285,8 +285,7 @@ void proc_init(void) {
     // "kproc" rather than the empty-name "?").
     proc_set_name(g_kproc, "kproc", 5);
 
-    // P2-Fc: kproc gets its own handle table. handle_init must run
-    // before proc_init (main.c bootstrap order). Failures here panic —
+    // P2-Fc: kproc gets its own handle table. Failures here panic —
     // boot can't continue without kproc.
     g_kproc->handles = handle_table_alloc();
     if (!g_kproc->handles) extinction("handle_table_alloc(kproc) failed");
@@ -453,8 +452,7 @@ static struct Proc *proc_alloc_id(struct AddrSpace *share, u32 page_budget, int 
     // R5-H F79: atomic counter bump (was non-atomic ++).
     __atomic_fetch_add(&g_proc_created, 1u, __ATOMIC_RELAXED);
 
-    // P2-Fc: each Proc gets its own handle table. On OOM (now reachable
-    // post-R5-F F50; PANIC_ON_FAIL dropped from g_handle_table_cache),
+    // P2-Fc: each Proc gets its own handle table. On OOM,
     // delegate cleanup to proc_free — which is future-proof against
     // struct Proc growth (R5-F F53). The Proc has no territory / threads /
     // children yet (KP_ZERO), so proc_free's territory_unref(NULL) +
@@ -625,9 +623,8 @@ static struct Proc *proc_alloc_id(struct AddrSpace *share, u32 page_budget, int 
 static int quiesce_fd_devices(struct HandleTable *t) {
     int reset = 0;
     if (t) {
-        for (int i = 0; i < PROC_HANDLE_MAX; i++) {
-            struct Handle *h = &t->slots[i];
-            if (h->magic != HANDLE_MAGIC) continue;
+        struct Handle *h;
+        for (hidx_t i = 0; (h = handle_next_live(t, &i)) != NULL; i++) {
             if (h->kind == KOBJ_PCI && h->obj) {
                 // Warp-2 audit F8 (the #170 family): a PCI-transport
                 // driver's device is NOT reachable through the MMIO arm
@@ -1057,10 +1054,19 @@ static int pgrp_exists_cb(struct Proc *q, void *arg) {
             && q->pgid == c->pgid && q->sid == c->sid) ? 1 : 0;
 }
 
+// Lock-held: is another process in the group numbered `pgid`? In any session, and a corpse
+// counts: its parent still finds it by that number.
+struct pgrp_others_ctx { u32 pgid; const struct Proc *self; };
+static int pgrp_others_cb(struct Proc *q, void *arg) {
+    const struct pgrp_others_ctx *c = arg;
+    return (q != c->self && q->pgid == c->pgid) ? 1 : 0;
+}
+
 // proc_setsid -- SYS_SETSID core. The caller becomes the leader of a new
 // session + a new group (sid = pgid = pid) with NO controlling terminal.
 // POSIX: fails if the caller is ALREADY a process-group leader -- else the
-// leader's own group would be left spanning two sessions. The controlling-
+// leader's own group would be left spanning two sessions -- or if anybody else
+// is still in the group that has the caller's number. The controlling-
 // terminal drop is structural at PTY-1a: the pts registry that can hold a
 // session<->pts binding lands at PTY-1c, and its acquisition path checks
 // "caller is a session leader with no existing ctty" against the registry,
@@ -1070,9 +1076,12 @@ static int pgrp_exists_cb(struct Proc *q, void *arg) {
 int proc_setsid(struct Proc *p) {
     if (!p) return -1;
     irq_state_t s = proc_table_lock_acquire();
-    if (p->pgid == (u32)p->pid) {
+    // POSIX EPERM: it leads its group, or it led one and left it with others in it. The new
+    // session's group would have their number, and a signal to a group goes by the number.
+    struct pgrp_others_ctx ctx = { .pgid = (u32)p->pid, .self = p };
+    if (p->pgid == (u32)p->pid || proc_for_each_walk(kproc(), pgrp_others_cb, &ctx)) {
         proc_table_lock_release(s);
-        return -T_E_ACCES;              // POSIX EPERM: already a group leader
+        return -T_E_ACCES;
     }
     struct pts_wakes wakes = { .n = 0 };
     pts_interaction_invalidate_locked(p, false, &wakes);
@@ -1342,6 +1351,15 @@ void proc_page_uncharge(struct Proc *p, u32 npages) {
     addrspace_uncharge_pages(p->as, npages);
 }
 
+// Exec swaps p->as under this lock and drops the old space after it, so the one found
+// here stays whole until the release.
+void proc_page_refund(struct Proc *p, u64 as_id, u32 npages) {
+    if (!p) return;
+    irq_state_t s = proc_table_lock_acquire();
+    if (p->as && p->as->id == as_id) addrspace_uncharge_pages(p->as, npages);
+    proc_table_lock_release(s);
+}
+
 #ifdef KERNEL_TESTS
 bool proc_vma_charge(struct Proc *p) {
     if (!p || !p->as) return false;   // no address space: nothing to charge
@@ -1362,6 +1380,16 @@ bool proc_shared_map_charge(struct Proc *p, u32 npages) {
 void proc_shared_map_uncharge(struct Proc *p, u32 npages) {
     if (!p || !p->as) return;         // no address space: nothing to uncharge
     addrspace_uncharge_shared_map(p->as, npages);
+}
+
+u32 proc_held_limit_for(u32 principal_id, u32 page_budget) {
+    if (principal_id == PRINCIPAL_SYSTEM) return ~0u;   // proc_resource_exempt's rule
+    return page_budget < PROC_HELD_MAX_PAGES ? page_budget : PROC_HELD_MAX_PAGES;
+}
+
+u32 proc_held_limit(const struct Proc *p) {
+    return proc_held_limit_for(p->principal_id,
+                               __atomic_load_n(&p->page_budget, __ATOMIC_RELAXED));
 }
 
 // SQPOLL kthreads share the budget (fid-lift audit F1): the Proc's workers,
@@ -1658,9 +1686,32 @@ struct proc_fork_carve proc_fork_carve(const struct Proc *parent, caps_t caps_at
     return k;
 }
 
+// A test runs a function just before a child is linked, in the forks made by the thread
+// that set it, so that something happens to the parent while the child is being made
+// (NULL clears). Compiled out of production.
+#ifdef KERNEL_TESTS
+static void (*g_rfork_link_test_hook)(struct Proc *);
+static struct Thread *g_rfork_link_test_owner;
+
+void proc_rfork_test_set_link_hook(void (*fn)(struct Proc *)) {
+    __atomic_store_n(&g_rfork_link_test_owner, fn ? current_thread() : NULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_rfork_link_test_hook, fn, __ATOMIC_RELEASE);
+}
+
+static inline void rfork_link_test_hook(struct Proc *parent) {
+    void (*fn)(struct Proc *) = __atomic_load_n(&g_rfork_link_test_hook, __ATOMIC_ACQUIRE);
+    if (fn && __atomic_load_n(&g_rfork_link_test_owner, __ATOMIC_RELAXED) == current_thread())
+        fn(parent);
+}
+#else
+static inline void rfork_link_test_hook(struct Proc *parent) { (void)parent; }
+#endif
+
 static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
                           caps_t caps_mask, const struct fork_context *fc,
-                          bool birth_hold, bool init, struct MemoryAccount *account) {
+                          const struct proc_birth *birth, bool init) {
+    static const struct proc_birth plain;
+    if (!birth) birth = &plain;
     // RFPROC alone, or RFPROC|RFMEM (LINEAGE L-3). The remaining reserved flags
     // -- RFNAMEG, RFFDG, RFCRED, RFNOTEG, RFNOWAIT, RFREND, RFENVG -- still
     // extinct: each shares a different per-Proc structure and each arrives with
@@ -1731,6 +1782,10 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // children, via the deliberate confer path. Fail-closed -- drivers serve
     // files; they are leaves. (5e-4 audit F2.)
     if (allowance_is_narrowed(parent)) return -1;
+
+    // A confined Proc is ended by ending it: its pid is all that whoever started it has,
+    // and a child of its own would go on without it, with fresh limits.
+    if (proc_confined(parent)) return -(int)T_E_ACCES;
 
     // L-3: RFMEM hands the child the parent's address space. Note what is NOT
     // conditional on it -- the Territory, the note queue, the environment and
@@ -1880,7 +1935,7 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // a spawn named. This is the only writer, before the Proc is published, so no reader of
     // child->account can meet a change: a Proc's account is set at birth and never again.
     account_unref(child->account);
-    child->account = account ? account : parent->account;
+    child->account = birth->account ? birth->account : parent->account;
     account_ref(child->account);
     // The thread budget likewise (ARCH 7.3.5): a Go program a build driver
     // spawned keeps the budget the driver was given.
@@ -1899,12 +1954,6 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
                           ? PROC_SUPP_GIDS_MAX : parent->supp_gid_count;
     for (u8 i = 0; i < child->supp_gid_count; i++)
         child->supp_gids[i] = parent->supp_gids[i];
-
-    // PTY-1a (PTY-DESIGN.md section 4): a child JOINS its parent's session
-    // + process group -- POSIX fork semantics. Overwrites proc_alloc's
-    // own-session default; only proc_setsid / proc_setpgid move it later.
-    child->sid  = parent->sid;
-    child->pgid = parent->pgid;
 
     // A-4a: inherit the legate scope tag across rfork (IDENTITY-DESIGN
     // §9.8, I-25). A child of a legate-scoped Proc JOINS the scope: it
@@ -2030,6 +2079,13 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
         return -1;
     }
     child->territory = child_pgrp;
+    if (birth->root_set && birth->root) {
+        (void)territory_chroot(child_pgrp, birth->root);    // refuses only NULL
+        // The inherited cwd is a name in the parent's tree and means nothing in another.
+        (void)territory_setdot(child_pgrp, "/");
+    } else if (birth->root_set) {
+        proc_confine(child);
+    }
 
     // LINEAGE L-3c: fd inheritance -- the SECOND step that differs between the
     // two child shapes, and it keys off the same `fc` for a reason that is
@@ -2078,9 +2134,22 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
             proc_free(child);
             return -1;
         }
-        handle_table_copy_into_hooked(child, parent,
-                                      sf.dst ? viv_socktab_fork_snapshot : NULL, &sf);
-        viv_socktab_fork_finish(child, &sf);
+        int copied = handle_table_copy_into_hooked(child, parent,
+                                                   sf.dst ? viv_socktab_fork_snapshot : NULL,
+                                                   &sf);
+        viv_socktab_fork_finish(child, &sf);   // frees an empty carrier, so also after a refusal
+        if (copied < 0) {
+            child->state = PROC_STATE_ZOMBIE;
+            proc_free(child);
+            return -1;
+        }
+    } else if (birth->files) {
+        int rc = handle_table_endow(child, birth->files);
+        if (rc < 0) {
+            child->state = PROC_STATE_ZOMBIE;
+            proc_free(child);
+            return rc;
+        }
     }
 
     // LINEAGE L-3b: the other step that differs between the two child shapes.
@@ -2168,6 +2237,7 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // dies at this syscall's own return tail. Without the re-check the
     // v1.0 straggler was merely an unelevated Proc with a stale tag; with
     // caps propagating it is the escape TLC finds in four steps.
+    rfork_link_test_hook(parent);
     irq_state_t s = proc_table_lock_acquire();
     // A committed death refuses too (ARCH 8.8.2). It is set by a lock-free swap,
     // so one landing just after this read leaves a child, as a fork just before a
@@ -2178,6 +2248,28 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
         rfork_rollback_unpublished(child, ct);
         return -1;
     }
+    // PTY-1a (PTY-DESIGN.md section 4): a child JOINS its parent's session + process
+    // group -- POSIX fork semantics -- or is born in the group its spawner named. In this
+    // hold, because setsid writes both words under this lock: a copy taken outside it could
+    // pair the old session with the new group. And the group named is judged in the hold
+    // that links the child, so it cannot lose its last member in between.
+    u32 pgid = parent->pgid;
+    if (birth->job) {
+        pgid = birth->job->pgid;
+        struct pgrp_scan_ctx ctx = { .pgid = pgid, .sid = parent->sid };
+        if (pgid != 0 && !proc_for_each_walk(kproc(), pgrp_exists_cb, &ctx)) {
+            if (!birth->job->mint_if_gone) {
+                proc_table_lock_release(s);
+                rfork_rollback_unpublished(child, ct);
+                return -(int)T_E_ACCES;     // proc_setpgid's answer
+            }
+            pgid = 0;
+        }
+        if (pgid == 0) pgid = (u32)child->pid;
+    }
+    child->sid  = parent->sid;
+    child->pgid = pgid;
+
     // The debug taint reaches the child, in the SAME lock hold as the
     // publication, so no gate or sweep can see a child that is linked but not
     // yet restricted.
@@ -2224,12 +2316,17 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // miss a parent that died in between and strand the child held with no
     // one left to release it. The child thread is not yet runnable (ready()
     // is below), so the mark also precedes anything the child can do.
-    if (birth_hold)
+    if (birth->held)
         __atomic_store_n(&child->debug_birth_hold, BIRTH_HOLD_UNBORN,
                          __ATOMIC_RELEASE);
 
     proc_link_child(parent, child);
+    // The terminal last: its foreground group has a member now, and the child has not run.
+    struct pts_wakes wakes = { .n = 0 };
+    if (birth->job && birth->job->tty)
+        pts_tty_seat_fg_locked(birth->job->tty, birth->job->tty_qid, child->sid, pgid, &wakes);
     proc_table_lock_release(s);
+    pts_interaction_wake(&wakes);
     share_family_put(spare_family);
 
     // Capture the pid BEFORE the child can run, and do not dereference `child`
@@ -2292,12 +2389,12 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
 }
 
 int rfork(unsigned flags, void (*entry)(void *), void *arg) {
-    return rfork_internal(flags, entry, arg, CAP_NONE, NULL, false, false, NULL);
+    return rfork_internal(flags, entry, arg, CAP_NONE, NULL, NULL, false);
 }
 
 int rfork_forked(unsigned flags, const struct fork_context *fc) {
     if (!fc) extinction("rfork_forked with NULL fork_context");
-    return rfork_internal(flags, NULL, NULL, CAP_NONE, fc, false, false, NULL);
+    return rfork_internal(flags, NULL, NULL, CAP_NONE, fc, NULL, false);
 }
 
 // The caps-bearing fork: identical to rfork_forked but with an explicit
@@ -2313,30 +2410,41 @@ int rfork_forked(unsigned flags, const struct fork_context *fc) {
 int rfork_forked_with_caps(unsigned flags, const struct fork_context *fc,
                            caps_t caps_mask) {
     if (!fc) extinction("rfork_forked_with_caps with NULL fork_context");
-    return rfork_internal(flags, NULL, NULL, caps_mask, fc, false, false, NULL);
+    return rfork_internal(flags, NULL, NULL, caps_mask, fc, NULL, false);
 }
 
 int rfork_with_caps(unsigned flags, void (*entry)(void *), void *arg,
                     caps_t caps_mask) {
-    return rfork_internal(flags, entry, arg, caps_mask, NULL, false, false, NULL);
+    return rfork_internal(flags, entry, arg, caps_mask, NULL, NULL, false);
 }
 
 int rfork_spawn_under(unsigned flags, void (*entry)(void *), void *arg,
-                      caps_t caps_mask, bool held, struct MemoryAccount *account) {
-    return rfork_internal(flags, entry, arg, caps_mask, NULL, held, false, account);
+                      caps_t caps_mask, const struct proc_birth *birth) {
+    return rfork_internal(flags, entry, arg, caps_mask, NULL, birth, false);
+}
+
+void proc_confine(struct Proc *p) {
+    if (!p || p->magic != PROC_MAGIC) extinction("proc_confine: not a Proc");
+    __atomic_or_fetch(&p->proc_flags, PROC_FLAG_CONFINED, __ATOMIC_RELEASE);
+    territory_drop_root(p->territory);
+}
+
+bool proc_confined(const struct Proc *p) {
+    return p && (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_CONFINED) != 0;
 }
 
 #ifdef KERNEL_TESTS
 int rfork_spawn_held(unsigned flags, void (*entry)(void *), void *arg,
                      caps_t caps_mask) {
-    return rfork_internal(flags, entry, arg, caps_mask, NULL, true, false, NULL);
+    const struct proc_birth birth = { .held = true };
+    return rfork_internal(flags, entry, arg, caps_mask, NULL, &birth, false);
 }
 #endif
 
 int rfork_init(void (*entry)(void *), void *arg, caps_t caps_mask) {
     if (__atomic_exchange_n(&g_init_id_taken, true, __ATOMIC_RELAXED))
         extinction("rfork_init: init's pid is already taken");
-    return rfork_internal(RFPROC, entry, arg, caps_mask, NULL, false, true, NULL);
+    return rfork_internal(RFPROC, entry, arg, caps_mask, NULL, NULL, true);
 }
 
 // =============================================================================
@@ -4621,7 +4729,7 @@ void proc_exit_notify_parent_locked(struct Proc *p) {
     proc_caught_note_wake(par);
 }
 
-static void proc_birth_hold_orphan_rule_locked(struct Proc *p);
+static void proc_launcher_rule_locked(struct Proc *p);
 
 // Internal: common Proc-ZOMBIE transition body shared by exits() and
 // thread_exit_self(). MUST be called UNDER g_proc_table_lock. The Proc
@@ -4732,12 +4840,12 @@ static void proc_become_zombie_locked(struct Proc *p, int status, int sig,
     // exactly "the world once p is gone".
     proc_orphan_rule_locked(p);
 
-    // The birth hold's orphan rule (DEBUG-FS-DESIGN 5f): a child still held
-    // when its spawner dies has no one left who asked for the hold, so it dies
-    // with its launcher rather than parking under its adopter forever. Before
-    // the reparent, for the same reason as the rule above: the children list
-    // is consumed there.
-    proc_birth_hold_orphan_rule_locked(p);
+    // The children that end with their launcher. One still held (DEBUG-FS-DESIGN 5f)
+    // has no one left who asked for the hold, and would park under its adopter forever.
+    // A confined one was given what it may do by the Proc that is gone, and nobody else
+    // is left to end it. Before the reparent, for the same reason as the rule above: the
+    // children list is consumed there.
+    proc_launcher_rule_locked(p);
 
     if (p->children) {
         proc_reparent_children(p);
@@ -6083,10 +6191,14 @@ static void group_terminate(struct Proc *p, int code, int sig, const char *msg,
     }
     // A kill that finds the Proc already terminating -- its group exiting, or
     // its last thread in the final close of an exits() -- forces that close
-    // (ARCH 7.9.1 part B). Published before the wake below, so the closing
+    // (ARCH 7.9.1 part B). A confined Proc's is forced by whatever ends it from
+    // outside, at once: the server it would wait for can be itself, and nobody
+    // else would kill it again. Published before the wake below, so the closing
     // thread re-checks into it (register-then-observe, I-9).
-    if (kill && (!first || (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) &
-                            PROC_FLAG_EXIT_CLOSING)))
+    bool ended = sig == NOTE_SIG_KILL && proc_confined(p);
+    if (ended ||
+        (kill && (!first || (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) &
+                             PROC_FLAG_EXIT_CLOSING))))
         __atomic_or_fetch(&p->proc_flags, PROC_FLAG_EXIT_CLOSE_FORCED,
                           __ATOMIC_RELEASE);
 
@@ -6672,11 +6784,12 @@ void proc_birth_hold_mark_parked_locked(struct Proc *p) {
     proc_birth_hold_set_locked(p, BIRTH_HOLD_PARKED);
 }
 
-static void proc_birth_hold_orphan_rule_locked(struct Proc *p) {
+static void proc_launcher_rule_locked(struct Proc *p) {
     if (!p || p->magic != PROC_MAGIC) return;
     for (struct Proc *c = p->children; c; c = c->sibling) {
         if (c->state != PROC_STATE_ALIVE) continue;
-        if (__atomic_load_n(&c->debug_birth_hold, __ATOMIC_RELAXED) == BIRTH_HOLD_NONE)
+        if (__atomic_load_n(&c->debug_birth_hold, __ATOMIC_RELAXED) == BIRTH_HOLD_NONE &&
+            !proc_confined(c))
             continue;
         // Idempotent over a child already dying (the set-once message), and
         // safe under this lock (the devproc_kill_walk_cb idiom). Its #811
@@ -6766,6 +6879,9 @@ static void proc_job_resume_one_locked(struct Proc *m) {
     }
     proc_threads_unlock(m, ts);
     if (m->parent) proc_wake_or_owe(&m->parent->child_owed);
+    // A held spawn that m waits in asks again: a child stopped with m, and not
+    // resumed with it, ends the wait (spawn_birth_released).
+    proc_wake_or_owe(&m->child_owed);
 }
 
 // The tty:susp catchability gate (round-2 R2-F3; the LS-5
@@ -6944,9 +7060,24 @@ static void proc_orphan_rule_locked(struct Proc *dying) {
 // The TSTP fan-out (SYS_TTY_SIGNAL's suspend class routes here from
 // pts_tty_signal, with g_pts_lock RELEASED). Full contract in proc.h.
 struct job_stop_ctx { u32 pgid; bool orphaned; int affected; bool any_stopped; };
+
+// A held child short of its birth park, in its spawner's group, whose spawner
+// the fan has left running. The spawner's thread is inside the spawn and waits
+// for this child, so a stop here has nobody to end it: the key went to the
+// spawner's handler, the shell has no stopped job to continue, and the handler
+// itself may need the thread that waits. The walk is pre-order and an ancestor
+// comes first, so the parent's own verdict is already on it.
+static bool job_stop_waits_for_spawner_locked(const struct Proc *q) {
+    const struct Proc *par = q->parent;
+    return __atomic_load_n(&q->debug_birth_hold, __ATOMIC_RELAXED) == BIRTH_HOLD_UNBORN &&
+           par && par->state == PROC_STATE_ALIVE && par->pgid == q->pgid &&
+           __atomic_load_n(&par->job_stop_req, __ATOMIC_ACQUIRE) == 0;
+}
+
 static int job_stop_cb(struct Proc *q, void *arg) {
     struct job_stop_ctx *c = arg;
     if (q->state != PROC_STATE_ALIVE || q->pgid != c->pgid) return 0;
+    if (job_stop_waits_for_spawner_locked(q)) return 0;
     if (!proc_tty_susp_would_stop_locked(q)) {
         // CAUGHT (handler / self-managing / all-masked): the note delivers
         // on the target's own terms; NO stop (round-2 R2-F3 -- tmux/bash
@@ -7245,7 +7376,8 @@ void vfork_await_release_for_test(struct Proc *p, int child_pid) {
 // the mark wakes child_waiters under the lock (proc_birth_hold_*_locked), and
 // death wakes it through proc_become_zombie_locked as it does for vfork.
 // Not-found counts as released for vfork_child_released's reason: hanging a
-// parent that cannot recover is the worse of the two dispositions.
+// parent that cannot recover is the worse of the two dispositions. The predicate
+// reads both job stops too, and a stop and a resume wake for those.
 VISIBLE_IF_KERNEL_TESTS
 bool spawn_birth_released(const struct Proc *parent, const struct Proc *child) {
     if (!parent || parent->magic != PROC_MAGIC)
@@ -7254,7 +7386,15 @@ bool spawn_birth_released(const struct Proc *parent, const struct Proc *child) {
         return true;
     if (child->magic != PROC_MAGIC)
         extinction("spawn_birth_released: bad child");
-    return (child->state != PROC_STATE_ALIVE) ||
+    // A job stop of the child alone ends the wait too: it sleeps short of the
+    // birth park until somebody continues it, and that is for the spawner to do
+    // or to hear of (WAIT_UNTRACED). The hold stands; continued, it still parks.
+    // Stopped with its spawner it is continued with it, in one hold of this lock,
+    // so the wait goes on: a debugger's launch would get a pid with no EL0 frame
+    // to read. A spawner that is resumed by itself is woken to ask again.
+    bool stopped_alone = __atomic_load_n(&child->job_stop_req, __ATOMIC_ACQUIRE) != 0 &&
+                         __atomic_load_n(&parent->job_stop_req, __ATOMIC_ACQUIRE) == 0;
+    return (child->state != PROC_STATE_ALIVE) || stopped_alone ||
            (__atomic_load_n(&child->debug_birth_hold, __ATOMIC_ACQUIRE) !=
             BIRTH_HOLD_UNBORN);
 }

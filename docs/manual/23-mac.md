@@ -1,0 +1,93 @@
+# A Mac's Folders and Clipboard
+
+When Thylacine runs in its app on a Mac, every login session has a file tree at `/mnt/mac` that the app serves. The tree holds the folders the Mac's user has chosen to share and the text on the Mac's clipboard. Ordinary commands work on it: a shared folder is read and written like any other directory, and the clipboard is one file.
+
+The app decides what the tree contains. Nothing on the Mac is shared until its user shares it, and each folder can be made read-only. The guest cannot ask for a folder, and the tree gives it no way to reach a file outside the shared ones.
+
+`/mnt/mac` is present only when the app is connected. On other machines the directory is empty. A network mount serves the same purpose there; see Remote files with Haul.
+
+## In Practice
+
+### Share a folder
+
+In the app, choose **Share a Folder…** in the **Folders** menu and select a folder. It appears at once in every session as a directory of `/mnt/mac/folders`, under the folder's own name:
+
+```sh
+ls /mnt/mac/folders
+cp /mnt/mac/folders/work/notes.txt .
+```
+
+`work` stands for the name of the folder that was shared. When two shared folders have the same name, the second is shown as `work-2`. The characters `/` and `=`, and line ends, in a name are replaced by `-`.
+
+The folder is the one that was selected, on the disk it was on. If it is replaced by another folder at the same place, that one is found the next time a program looks in `/mnt/mac/folders`. If its disk is taken out, the name stays and leads nowhere until the disk is back. A link put in its place is not followed.
+
+The app's own directory, which holds the guest's disks, cannot be shared. It cannot be entered from a shared folder above it either.
+
+The app remembers the shared folders and shares them again the next time it starts. The guest can read and change a folder's contents from the moment it is shared, with the rights of the Mac's user.
+
+### Make a folder read-only, or stop sharing it
+
+Each shared folder has a submenu in **Folders** with **Read Only** and **Stop Sharing**. Both take effect immediately, for files that are open in the guest as well.
+
+A file that a program held open when either was chosen can no longer be used: every request on it fails with `stale file handle`. After **Read Only** the folder is available again under the same name, so opening the file again is sufficient. A program whose working directory was inside the folder must change to it again.
+
+In a read-only folder, creating, writing, renaming and removing files fail with `permission denied`. Changing a file's mode or times fails with `read-only file system`.
+
+### Copy text between the guest and the Mac
+
+`/mnt/mac/snarf` holds the text on the Mac's clipboard. Reading the file pastes from the Mac, and writing it copies to the Mac:
+
+```sh
+cat /mnt/mac/snarf
+echo 'text for the Mac' > /mnt/mac/snarf
+```
+
+Each write replaces the whole clipboard, and takes effect when the program closes the file. A clipboard that holds no text, such as one with a picture, reads as empty. The file cannot be opened for reading and writing at the same time, and neither a read nor a write can exceed 16 MiB of text.
+
+Whoever can run a program in the session can read the Mac's clipboard this way, including anything a password manager has placed on it.
+
+### Move files into and out of a shared folder
+
+`mv` between a shared folder and the guest, or between two shared folders, copies the file with its times and mode, and removes the original once the copy has been written to disk. It takes as long as a copy, and an interrupted move can leave a file named `.mv-` followed by numbers beside the target; the original is still there in that case.
+
+### Reach a server on the Mac
+
+The app does not connect the guest to servers that listen only on the Mac's own loopback address, `127.0.0.1`. Such servers commonly accept every request without asking who sent it. Use a shared folder to exchange files. A server that must be reached from the guest has to listen on the Mac's network address, where other computers on that network can reach it too unless the Mac's firewall prevents it.
+
+### Errors
+
+| Message | Cause and response |
+| --- | --- |
+| `newns: /mnt/mac not mounted`, followed by a reason, at login | The app was not connected when the session started. The session works without the tree. Log in again once the app is running. |
+| `stale file handle` | The folder is no longer shared, or was shared again or made read-only or writable since the file was opened. Open the file again under its name in `/mnt/mac/folders`. |
+| `permission denied` | The folder is read-only, the Mac's user has no right to the file, or the directory is the app's own. |
+| `no such file or directory` for a shared folder that is listed | Its disk is not connected, or the folder was moved or deleted. Connect the disk, or share the folder again from its new place. |
+| `too many open files in system` | The programs of all sessions, or of this one, have more files of shared folders open than the app allows. Close some. |
+| `input/output error` on every file of `/mnt/mac` | The connection to the app was lost while the session was running. The app connects again by itself, and a new login mounts the tree over the new connection. |
+| `file too large` | More than 16 MiB of text was read from or written to `/mnt/mac/snarf`. |
+
+## Technical Details
+
+### How a request reaches the Mac
+
+The machine has a virtual serial device with a port named for this purpose. A driver in the guest posts it as the service `/srv/mac`, and each session opens that service when it starts, before its first program runs. The app is a 9P2000.L file server at the other end. The guest's kernel treats the tree as it treats any 9P mount: it checks permissions, resolves names and sends the remaining requests to the app, which carries them out as the Mac's user.
+
+Sessions share the port but have separate connections, so a session that reads a large file does not hold up another one. The driver passes data between the kernel and the app without interpreting it.
+
+### Ownership and permissions
+
+Every file in the tree is reported as belonging to the user who logged in, with the owner's permissions that the file has on the Mac and none for the group or others. The Mac's own user and group numbers are not shown, because they name no user in the guest. A request to change the owner fails with `operation not permitted`. In a read-only folder the reported permissions contain no write bit, which is why the kernel refuses most changes there before the app is asked.
+
+### Symbolic links
+
+The app never follows a symbolic link on the Mac while it opens a file. It reports the link, and the guest's kernel resolves it within `/mnt/mac`. A link to another file of the same shared folder therefore works if it is relative, and a link to a place on the Mac outside the shared folders leads to a name that the tree does not have.
+
+### Locks
+
+Programs in the guest can lock files in a shared folder, and their locks exclude each other across all sessions. The app keeps these locks itself, and drops them when the folder is no longer shared. A program on the Mac that locks the same file neither sees them nor is seen by them.
+
+### When the connection is lost
+
+The app starts the machine and ends it, so the tree is normally there for as long as the guest runs. If the connection between the two breaks, the app makes another one, but a mount made over the old one fails from then on. Because each process has its own view of the file tree, copied when the process starts, mounting the tree again in one program would not mend it for the others. A new login obtains a new connection for all of its programs.
+
+A file that was opened for writing on `/mnt/mac/snarf` sets the clipboard even when its connection ends before the program closes it, with the text written up to that moment.

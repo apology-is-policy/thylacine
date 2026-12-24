@@ -224,6 +224,14 @@ static int client_death_status_locked(const struct p9_client *c) {
     return c->devgone ? -P9_E_NODEV : -P9_E_IO;
 }
 
+bool p9_client_is_gone(struct p9_client *c) {
+    if (!c || c->magic != P9_CLIENT_MAGIC) return true;
+    client_lock(c);
+    bool gone = c->dead || p9_transport_gone(&c->transport);
+    client_unlock(c);
+    return gone;
+}
+
 // Mark the whole session dead: latch c->dead, fail every in-flight rpc, wake
 // its waiter. Transport EOF / recv error / send failure. c->lock HELD.
 //

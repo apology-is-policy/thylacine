@@ -22,7 +22,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md", "docs/DEBUGGING-PLAYBOOK.md"]
 created: 2026-08-01
-updated: 2026-11-19
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -299,6 +299,10 @@ padding out: `parse_ppm` for the checks it makes itself, and a `-P` capture is
 rewritten as the P6 its header describes, so `ppm-sample.py`,
 `ppm-colorfrac.py` and a scenario's own reader are handed one. A PPM taken
 from the monitor by any other way still has the padding.
+The tool asks for a PPM whatever it is to leave, and writes a PNG itself: a
+QEMU built without libpng refuses `format=png`, and the Mac app's is one.
+`tools/test-screendump-edge.sh` takes both kinds from a stand-in for QEMU that
+pads its rows and has no libpng.
 
 **The lean `--production` shape is built inside the gate loop, not by a target
 nobody runs (#228/#229).** #228's root cause was not that `--production` was

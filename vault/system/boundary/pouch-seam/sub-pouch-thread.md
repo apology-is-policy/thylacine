@@ -270,7 +270,10 @@ the caller's Proc).
   killlock for `pthread_kill`. SIGABRT is `snare:abort`. Signal 0 posts nothing, a
   signal with no note is EINVAL, and a `tty:*` one is EPERM. A blocked worker's wait rides the note out
   ([[sub-kernel-notes]]'s seams), so `kill-blocked` asks only that the worker takes it
-  no later than the call's end. `kill-worker` (a spinning worker takes it, main does
+  no later than the call's end, of a note whose post had returned before the sleep could end. Main can
+  be woken too late for that on a slow machine; the leg reads both times, wants such a note taken by the
+  worker's next call, and sleeps longer (until 2026-12-23 it took a post at a worker that had finished,
+  which answers 0 and delivers nothing, for a lost note). `kill-worker` (a spinning worker takes it, main does
   not), `kill-masked` and `raise-masked` (a masked target keeps it while an open main
   is left alone, and the unblock delivers) and `kill-answers` pin the rest; `kill-usr` is `kill-worker` with `SIGUSR1`, which has
   its note since 0068 (2026-11-02), and `kill-answers` uses `SIGALRM` for a signal with none.

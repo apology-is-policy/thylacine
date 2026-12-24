@@ -44,6 +44,7 @@
 #include <thylacine/irqfwd.h>           // irqfwd_init (P4-Ib R9 F142)
 #include <thylacine/joey.h>     // joey_run (P3-F)
 #include <thylacine/mmio_handle.h>      // kobj_mmio_init (P4-Ib)
+#include <thylacine/mycelium.h>
 #include <thylacine/pci_handle.h>       // kobj_pci_init (pci-1b)
 #include <thylacine/dma_handle.h>       // kobj_dma_init (P4-Ic5b1b)
 #include <thylacine/page.h>
@@ -62,6 +63,8 @@
 #include <thylacine/dev.h>
 #include <thylacine/9p_attach.h>  // p9_closer_start (FID-LIFECYCLE section 9)
 #include <thylacine/dev9p.h>
+#include <thylacine/hypha.h>
+#include <thylacine/waterhole.h>
 #include <thylacine/pipe.h>
 #include <thylacine/random.h>  // random_seed_from_virtio (Lazarus W3b), kern_random_seeded
 #include <thylacine/types.h>
@@ -518,18 +521,14 @@ void boot_main(void) {
     // After this point current_thread() is valid; cpu_switch_context
     // can save/load thread state; thread_create + thread_switch work.
     // The actual scheduler (EEVDF) lands at P2-B.
-    // P2-Fc: handle_init creates the handle-table SLUB cache. Must run
-    // BEFORE proc_init since proc_init allocates a HandleTable for kproc.
     // P2-Fd: burrow_init creates the BURROW SLUB cache. Order doesn't matter
-    // wrt proc_init (no kproc-BURROW ownership at v1.0); placed near
-    // handle_init for grouping.
+    // wrt proc_init (no kproc-BURROW ownership at v1.0).
     // P3-Ba / RW-1 B-F1: asid_init initializes the rolling-ASID allocator
     // (generation + bitmap + per-CPU active/reserved/flush_pending; reads the
     // ASID width). No SLUB dependency (state lives in BSS). Runs after the MMU
     // is up (asid_hw_bits reads ID_AA64MMFR0_EL1) and before any context switch
     // calls asid_resolve.
     territory_init();
-    handle_init();
     burrow_init();
     // vDSO clock page: one kernel-owned BURROW_TYPE_ANON page, mapped RO into
     // every exec'd Proc so native userspace reads CLOCK_MONOTONIC/_REALTIME
@@ -543,8 +542,7 @@ void boot_main(void) {
     vma_init();
     asid_init();
     // P4-Ib: kobj_mmio_init sets up the MMIO claim-tracking table.
-    // Independent of proc/thread/sched bring-up; placed here for
-    // grouping with handle_init.
+    // Independent of proc/thread/sched bring-up.
     kobj_mmio_init();
     // P4-Ic5b1b: kobj_dma_init sets up the DMA-handle subsystem.
     // No state to allocate (buddy is the claim layer); the call is
@@ -580,6 +578,9 @@ void boot_main(void) {
     // 9P-adjacent registrations; both are post-dev_init since they
     // need spoor_init to have run.
     pipe_init();
+    mycelium_init();
+    hypha_init();
+    waterhole_init();
 
     // P4-F: VirtIO MMIO transport probe. Walks DTB for "virtio,mmio"
     // nodes; maps each MMIO range; reads transport identity. Order:

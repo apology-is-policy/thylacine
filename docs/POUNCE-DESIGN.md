@@ -217,6 +217,12 @@ when `parent->dev->walk_attrs != NULL`:
    inside the mounted tree. Mid-path crossings are rare (build paths cross
    at most `/home/<user>` early) and mount points are stable, so the retry
    cost is negligible; correctness = today's cross-on-descent exactly.
+   *(As built since 2026-12-22: the prefix is not walked again. The reply has
+   named the point -- `(dc, devno, qid)` -- which is all a crossing asks for, so
+   the resolver crosses from there and binds nothing. Only a union, which is
+   searched from its point, and a point unmounted since the scan still take the
+   re-walk. Every lookup under `/tmp`, `/home` or `/dev` crosses a mount, so the
+   crossings were not rare: each cost two fids and four messages.)*
 5. **The trail**: a pounced run pushes ONE owned Spoor (the run's leaf) —
    intermediates never materialize as fids, which is where the Tclunk
    savings come from. `..` popping degrades gracefully: a pop at a run

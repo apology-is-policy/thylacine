@@ -28,16 +28,15 @@ abis: []
 design:
   - "docs/UTOPIA-SHELL-DESIGN.md sections 5-10"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## October 1 spawn and foreground recheck
 
 Both old operator findings remain in the stable Main/Aux source. The external
 spawn error arm records status 127 and errstr but returns Normal; the REPL's
 error printer runs only for evaluator Err, so it gives no spawn diagnostic.
-Foreground launch still makes the child runnable before `jc_place_in_group`
-and terminal handoff. The new debugger birth-hold facility is not used by
-these shell paths; its release/abort contract needs review before any reuse.
+The second finding, a child that could run before it had its group and the
+terminal, ended on 2026-12-22: see "Two foreground wait paths" below.
 These are source confirmations, not new runtime scheduling measurements.
 
 
@@ -210,6 +209,19 @@ kernel still gates the actual exec on the `OEXEC` **X**-bit — so a script need
 both, and the shell adds no gate of its own. A spawn failure (bad `$path`, a
 kernel rejection) sets `$status = 127`, the bash convention.
 
+### A here-document is a file, not a pipe
+
+`heredoc_file` puts the rendered text in a waterhole
+([[sub-kernel-waterhole]]) and gives the command a read-only handle to it as fd
+0, before the command starts. The rule behind it: **the shell must never wait
+for a command to read.** A foreground command has the terminal from its birth,
+so a `^Z` can stop it while the shell is still writing; a stopped command reads
+nothing, and a shell in a write does not notice the stop. With a pipe that hung
+both for good once the text was longer than the pipe holds (4096 bytes).
+`pty-4.exp` stops a command that never reads its 8193 bytes. The text is bounded
+by what the shell's process may hold in memory, and an empty one is an empty
+file.
+
 ### Implicit-fail is a mode, not a flag on the command
 
 In script mode outside a `try`, a non-zero `$status` after a statement converts
@@ -281,13 +293,23 @@ coalesced or mask-deferred one so the wait can never hang. With no note queue
 open the whole path degrades to a plain blocking by-pid wait.
 
 On a pts the routing inverts — the kernel fans a terminal signal to the
-foreground *process group* — so `run_foreground_jc` places the job in its own
-group, hands that group the terminal, waits stop-aware (`WAIT_UNTRACED`), and
+foreground *process group* — so each job is born in its own group, a foreground
+one with the terminal (`Command::job`, [[sub-libthyla-rs]]), and
+`run_foreground_jc` waits stop-aware (`WAIT_UNTRACED`) and
 takes the terminal back and rewrites the line discipline on **every** outcome
 including a stop. What it rewrites is `mode_after_child`: cooked while a line or a note
 handler is running (`Env.line_running`, set by the REPL), the prompt's mode otherwise.
 On entry it writes `CHILD_MODE` only when neither is, since the job is already running
-and may have set modes of its own. No note forwarding happens on this path. Every job-control arm
+and may have set modes of its own. It gives a new job no terminal, since the job may have
+passed its own on by then, as a nested shell does; only `fg` hands one over, before the
+continue. No note forwarding happens on this path.
+
+A pipeline's first element leads the group and the others join it. When everyone in it has
+exited before the next one starts, that one leads a new group, which takes the terminal and
+is the job's from then on; the elements before it are only waited for, by pid. Until
+2026-12-22 the shell moved each element after its spawn, and a Ctrl-C between the two calls
+reached the shell and not the job.
+ Every job-control arm
 is inert while `job_control` is `None`, so the console path is unchanged by the
 existence of the other one.
 

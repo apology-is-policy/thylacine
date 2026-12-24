@@ -512,7 +512,8 @@ void test_map_file_native_refusals(void) {
     const u64 at = EXEC_USER_BURROW_BASE + 0x400000ull;
     s64 wx       = sys_burrow_map_file_for_proc(p, bad, 0, PAGE_SIZE, R | W | X, F, at);
     s64 badprot  = sys_burrow_map_file_for_proc(p, bad, 0, PAGE_SIZE, R | 8u, 0, 0);
-    s64 badflag  = sys_burrow_map_file_for_proc(p, bad, 0, PAGE_SIZE, R, 2u, 0);
+    const u64 S = BURROW_MAP_SHARED, unknown = (F | S) + 1u;    // the bit above both
+    s64 badflag  = sys_burrow_map_file_for_proc(p, bad, 0, PAGE_SIZE, R, unknown, 0);
     s64 wonly    = sys_burrow_map_file_for_proc(p, bad, 0, PAGE_SIZE, W, F, at);
     s64 hint     = sys_burrow_map_file_for_proc(p, bad, 0, PAGE_SIZE, R, 0, at);
     s64 wspan    = sys_burrow_map_file_for_proc(p, bad, 0, PAGE_SIZE, R | W, 0, 0);
@@ -522,6 +523,7 @@ void test_map_file_native_refusals(void) {
     s64 anonoff  = sys_burrow_map_file_for_proc(p, (u64)-1, PAGE_SIZE, PAGE_SIZE, R, F, at);
     // CONTROL: a well-formed word on the same bad fd reaches the lookup.
     s64 lookup   = sys_burrow_map_file_for_proc(p, bad, 0, PAGE_SIZE, R, 0, 0);
+    s64 shared   = sys_burrow_map_file_for_proc(p, bad, 0, PAGE_SIZE, R, S, 0);
     // CONTROL: the anonymous tail itself is admitted where its word is sound.
     s64 anonok   = sys_burrow_map_file_for_proc(p, (u64)-1, 0, PAGE_SIZE, R | W, F, at);
     map_file_proc_free(p);
@@ -541,6 +543,7 @@ void test_map_file_native_refusals(void) {
     TEST_EXPECT_EQ((int)anonoff, -(int)T_E_INVAL, "the anonymous window takes no offset: EINVAL");
     TEST_EXPECT_EQ((int)lookup, -(int)T_E_BADF,
         "CONTROL: a sound word on the unheld fd reaches the lookup and answers EBADF");
+    TEST_EXPECT_EQ((int)shared, -(int)T_E_BADF, "CONTROL: and so does one with the other known bit");
     TEST_EXPECT_EQ(anonok, (s64)at, "CONTROL: a sound anonymous FIXED window is mapped at addr");
 }
 

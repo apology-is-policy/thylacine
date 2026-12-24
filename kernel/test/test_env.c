@@ -18,6 +18,7 @@
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/spoor.h>
+#include <thylacine/stalk.h>
 #include <thylacine/syscall.h>   // V-4b-5: struct t_stat + T_S_IF*
 #include <thylacine/territory.h>
 #include <thylacine/thread.h>
@@ -623,6 +624,41 @@ static struct Env *env_become(struct Proc *p, struct Env *e) {
 }
 
 static int env_refs(struct Env *e) { return __atomic_load_n(&e->ref, __ATOMIC_ACQUIRE); }
+
+// A walk to the root of /env says whose environment it is, with no name to look up too. So a
+// mounted /env is crossed by a walk even where only the metadata is asked for, which other
+// Devs' trees are not (Dev.lends): stat of it reports the caller's, not the mounter's.
+void test_devenv_mounted_root_is_the_callers(void) {
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t != NULL && t->proc != NULL, "current proc");
+    struct Proc *p = t->proc;
+    env_free(p);
+    u64 id = env_create(p, "HERE", 4);
+    u64 mine = env_devno(p);
+    struct Spoor *src = devenv.attach("");
+    struct Spoor *at  = spoor_alloc(&devnone);
+    struct Proc *q = emk();                      // holds the namespace alone
+    int mrc = -1, rc = -1, e = 0;
+    struct t_stat st = { 0 };
+    if (src && at && q && (q->territory = territory_alloc()) != NULL) {
+        at->qid.type = QTDIR;
+        at->qid.path = 0x5e;
+        mrc = mount(q->territory, src, at, 0);
+    }
+    if (mrc == 0) rc = stalk_stat(q, at, ".", 1, 0, &st, &e);
+    u64 mounted = src ? src->devno : mine;
+    edrop(q);
+    if (at) spoor_unref(at);
+    if (src) spoor_unref(src);
+    env_free(p);
+
+    TEST_ASSERT(id != 0 && mine != 0, "an environment with a device number");
+    TEST_EXPECT_EQ(mrc, 0, "mount /env");
+    TEST_ASSERT(mounted != mine, "premise: the mounted Spoor carries another number");
+    TEST_EXPECT_EQ(rc, 0, "stat of the mounted root");
+    TEST_EXPECT_EQ(st.qid_type, QTDIR, "is a directory");
+    TEST_EXPECT_EQ(st.devno, mine, "of the caller's environment");
+}
 
 // ut's `echo -n rich > /env/BEACON`: ut opens /env/BEACON (O_TRUNC) in its own
 // Proc and hands the descriptor to echo, a spawned child holding a COPY of the

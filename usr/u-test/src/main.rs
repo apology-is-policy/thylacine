@@ -3337,7 +3337,7 @@ fn flow_eval_pipe() -> Result<(), i64> {
 // pipe-sink reads fd 0 to EOF and exits 0 iff it got exactly the 13-byte
 // payload "PIPE-DATA-OK\n" -- so a heredoc whose rendered body is that
 // payload, delivered to pipe-sink's fd 0, exits 0 and proves the full
-// chain: resolve -> pipe -> spawn -> feed body -> child reads fd 0.
+// chain: resolve -> body into a file in memory -> spawn -> child reads fd 0.
 fn flow_eval_redirect() -> Result<(), i64> {
     // Probe 1: heredoc -> pipe-sink, exact body. The body line
     // "PIPE-DATA-OK" + its newline = the 13-byte payload.

@@ -1,6 +1,7 @@
 // view [--check | --embed] <file | -> -- the inline-media viewer (I-47,
-// HALCYON.md 14.7). Sniff the file; a recognized image decodes HERE (the
-// sacrificial process), is reduced to the pane's current per-image limit, and
+// HALCYON.md 14.7). Sniff the file; a recognized image is decoded by `view-decode`,
+// a process that can reach nothing but the picture (BROWSER-IPC-DESIGN 10.1), is
+// reduced to the pane's current per-image limit, and
 // its raster is handed to halcyond over the pane's channel. The interactive
 // form passes anything else to `cat`. `--check` (decode, show nothing) and
 // `--embed` (place, print only the reference) are for programs, and never do
@@ -26,10 +27,8 @@ use libthyla_rs::io;
 use libthyla_rs::process::Command;
 use libthyla_rs::{t_close, t_open, t_read, t_write, T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT};
 
-use view::{
-    decode_jpeg, decode_png, fit, jpeg_dimensions, png_dimensions, sniff, within_pixel_budget, Kind, Raster, READ_CAP,
-    VIEW_MAX_PIXELS,
-};
+use view::confined::decode;
+use view::{fit, sniff, Kind, Raster, NOT_A_PICTURE, READ_CAP, TOO_LONG, VIEW_MAX_PIXELS};
 
 const USAGE: &str = "usage: view [--check | --embed] <file | ->\n";
 
@@ -126,7 +125,7 @@ fn write_all(fd: i64, buf: &[u8]) -> bool {
 
 fn read_error(e: Error) -> String {
     match e {
-        Error::NoMemory => String::from("larger than the 16 MiB view reads"),
+        Error::NoMemory => String::from(TOO_LONG),
         e => format!("cannot read: {}", e),
     }
 }
@@ -140,38 +139,6 @@ fn read_input(path: &str) -> Result<Vec<u8>, String> {
     }
     let mut f = File::open(path).map_err(|e| format!("cannot open: {}", e))?;
     io::slurp_capped(&mut f, READ_CAP).map_err(read_error)
-}
-
-/// Refuse an over-budget image from its headers BEFORE the heap-hungry decode
-/// (the heap grows to hold whatever the decode asks, so the pixel budget is its
-/// only bound); malformed headers are refused here too.
-fn within_budget(dims: Result<(u32, u32), &'static str>) -> Result<(), String> {
-    match dims {
-        Ok((w, h)) if !within_pixel_budget(w, h, VIEW_MAX_PIXELS) => Err(format!(
-            "image too large ({}x{}; over the {} Mpx budget)",
-            w,
-            h,
-            VIEW_MAX_PIXELS >> 20
-        )),
-        Ok(_) => Ok(()),
-        Err(e) => Err(String::from(e)),
-    }
-}
-
-/// Decode HERE (the sacrificial process, the blast-radius amendment): a PNG or
-/// JPEG becomes a raster, each checked against the budget from its headers first.
-fn decode(bytes: &[u8], kind: Kind) -> Result<Raster, String> {
-    match kind {
-        Kind::Png => {
-            within_budget(png_dimensions(bytes))?;
-            decode_png(bytes).map_err(String::from)
-        }
-        Kind::Jpeg => {
-            within_budget(jpeg_dimensions(bytes))?;
-            decode_jpeg(bytes).map_err(String::from)
-        }
-        Kind::Other => Err(String::from("not a PNG or JPEG picture")),
-    }
 }
 
 /// True when `/env/HALCYON_PLACE` names this pane's session channel (14.7.2).
@@ -407,13 +374,13 @@ pub extern "C" fn rs_main() -> i64 {
     if kind == Kind::Other && mode == Mode::Show {
         return cat_fallback(&path, &bytes);
     }
-    let r = match decode(&bytes, kind) {
+    if kind == Kind::Other {
+        return fail(mode, &path, NOT_A_PICTURE);
+    }
+    let r = match decode(bytes, VIEW_MAX_PIXELS) {
         Ok(r) => r,
         Err(why) => return fail(mode, &path, &why),
     };
-    // The compressed input is done; free it before the (blocking) channel write
-    // so only the raster is held.
-    drop(bytes);
     match mode {
         Mode::Check => 0,
         Mode::Show => show(&path, r),

@@ -10,7 +10,7 @@ validated-by: [spec-death-wake, gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-11-14
+updated: 2026-12-22
 ---
 ## Session registry retirement
 
@@ -146,9 +146,10 @@ exit and a kill alike:
   consumed there) — [[sub-kernel-jobctl]] owns it, and the ordering is the
   whole trick: it asks "orphaned once I am gone" while the answer is still
   computable;
-- the birth-hold orphan rule, also **before** the reparent and for the same
-  reason: every ALIVE child whose birth hold is still set, neither converted by
-  a debugger's `stop` nor released, is group-terminated with "launcher exited"
+- the launcher rule (`proc_launcher_rule_locked`), also **before** the reparent and for
+  the same reason: every ALIVE child whose birth hold is still set, neither converted by
+  a debugger's `stop` nor released, and every confined child ([[sub-kernel-proc]];
+  operator vote 15 of B-4, 2026-12-22) is group-terminated with "launcher exited"
   ([[sub-kernel-birth-hold]]; operator vote 2026-09-29). A held child whose
   launcher died would otherwise sit parked, adopted by init, forever;
 - reparenting orphans to init, else `kproc` — and NAMING each one on the
@@ -325,9 +326,17 @@ it ORs `PROC_FLAG_EXIT_CLOSE_FORCED` into `proc_flags` (RELEASE) before the
 wake loop.
 notes.c's `thread_death_held` then reads the hold as lifted: the final close's
 send is refused, its wait unwinds through Tflush, and what it could not finish
-goes to the closer ([[sub-kernel-ninep-dev9p]], part C). The first kill never
-forces, so an orderly exit close still has its flush reply before the parent's
-`wait` returns (I-38). `loom_free`'s SQPOLL join does not ride
+goes to the closer ([[sub-kernel-ninep-dev9p]], part C). A plain Proc's first kill
+never forces, so an orderly exit close still has its flush reply before the parent's
+`wait` returns (I-38). A confined Proc's always does: `group_terminate` forces the
+close of a `proc_confined` Proc on every `NOTE_SIG_KILL`, the launcher rule's
+included, because the server it would wait for may never answer and nobody would kill
+it twice (audit round 2, A2-1: with a server of its own, which vote 18 has refused it
+since, it hung `view` in its `wait`). Its own exit, and a
+hangup, leave it orderly. Witnesses: `spawn_root.goes_when_ended` (a Proc that
+serves itself a file over two pipes, holds a lock on it and answers no more, ended
+by one kill and by its parent's end; a plain one waits for the second) and
+`proc.kill_forces_final_close`. `loom_free`'s SQPOLL join does not ride
 `exit_close_active` any more: it sets its own `kthread_join_active`, which
 holds every death, forced or not ([[sub-kernel-loom]]).
 
@@ -590,8 +599,9 @@ What a change **must** re-establish:
   owner-set, bounded to the one close pass, and checked *first* in
   `thread_die_pending` (through `thread_death_held`);
 - that only a kill sets `PROC_FLAG_EXIT_CLOSE_FORCED` -- on a lost CAS or a
-  set `PROC_FLAG_EXIT_CLOSING` -- and before the wake loop (a close that
-  re-checks after the wake must see it);
+  set `PROC_FLAG_EXIT_CLOSING`, or any `NOTE_SIG_KILL` termination of a confined
+  Proc -- and before the wake loop (a close that re-checks after the wake must
+  see it);
 - death winning over both stop owners at every branch, the exit close
   included (a dying group is never asked to park).
 
@@ -631,7 +641,9 @@ What a change **must** re-establish:
 - **The re-admitted strand breaks on a second kill, not on the first.**
   `exit_close_active` suppresses both death legs, so a server that never
   answers holds the final close until a kill forces it (part B); the first
-  kill, an `exit_group`, a hangup or `EXITKILL` never force. A forced exit's
+  kill, an `exit_group`, a hangup or `EXITKILL` never force. A confined Proc is
+  the exception: every `NOTE_SIG_KILL` forces its close, the first one too, whoever
+  sends it (`proc_confined`; above). A forced exit's
   parent can read the file before the closer's write lands: the I-38 window
   the second kill buys.
 - The interrupt-terminate wake deliberately omits `smp_resched_others`,

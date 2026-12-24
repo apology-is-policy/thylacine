@@ -10,8 +10,34 @@ pub const CTX_HOSTMEM_MAX: u64 = 192 * 1024 * 1024;
 /// The most host objects one rendering context may name at once: 256 of device
 /// memory, 64 rings, 16 images (the compositor asserts the sum).
 pub const CTX_HOST_OBJECTS: usize = 336;
+/// The most textures and buffers one rendering context may have at once. The
+/// compositor refuses a client's next one, and counts what a wedged context keeps.
+pub const CTX_BUFFERS: usize = 1024;
+/// The places in the broker's ledger for what programs ask for: every context at
+/// both of its bounds.
+pub const PROGRAM_OBJECTS: usize = MAX_WARP_CTXS * (CTX_BUFFERS + CTX_HOST_OBJECTS);
+/// The places that no program can take. They are for the compositor's own objects: every
+/// slot of every surface, its screens and probes, the contexts, and the clients' rings in
+/// guest memory (the compositor asserts the sum).
+pub const COMPOSITOR_OBJECTS: usize = 2048;
 /// The most host GPU memory that the textures and buffers of one program may take, and
 /// that those of every program may take beside the compositor's own (vote M117).
 pub const PROGRAM_TEXTURE_MAX: u64 = 1 << 30;
 pub const TEXTURE_MAX: u64 = 3 << 30;
 const _: () = assert!(PROGRAM_TEXTURE_MAX < TEXTURE_MAX);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The broker holds a handle for the memory behind each object that has some, and the
+    /// compositor holds one too.
+    #[test]
+    fn a_service_may_hold_a_handle_for_every_object_in_the_ledger() {
+        let header = include_str!("../../../kernel/include/thylacine/handle.h");
+        let limit: usize = header.lines()
+            .find_map(|l| l.strip_prefix("#define PROC_HANDLE_LIMIT_EXEMPT"))
+            .and_then(|v| v.trim().parse().ok()).expect("the kernel names the limit");
+        const SPARE: usize = 1024;
+        assert!(PROGRAM_OBJECTS + COMPOSITOR_OBJECTS + SPARE <= limit, "{} handles", limit);
+    }
+}

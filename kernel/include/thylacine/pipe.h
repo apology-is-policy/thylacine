@@ -22,7 +22,7 @@
 //     nothing.
 //
 // Lifecycle:
-//   - pipe_create allocates one shared ring + two Spoors. The ring has
+//   - pipe_create_charged allocates one shared ring + two Spoors. The ring has
 //     refcount = 2 (one per Spoor).
 //   - Each Spoor's close hook decrements the ring's refcount. The ring
 //     is freed when both endpoints have been clunked.
@@ -61,8 +61,10 @@ void pipe_init(void);
 // (ref=1 each); spoor_clunk on each releases the per-endpoint ring ref.
 //
 // The two Spoors share the same ring; the ring's storage outlives
-// EITHER endpoint and is freed only when BOTH are clunked.
-int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end);
+// EITHER endpoint and is freed only when BOTH are clunked. It is user memory: out of
+// the pool, and refused when that is full unless `exempt` (alloc_user_pages).
+int pipe_create_charged(bool exempt, struct Spoor **out_read_end,
+                        struct Spoor **out_write_end);
 
 // Hang up a write end without closing it (ARCH 10.3; the 9P client's death
 // hangup, ARCH 21.10): the reader drains what was written and then reads
@@ -102,9 +104,11 @@ u32 pipe_room_hooks_for_test(struct Spoor *end);
 int pipe_ring_refs_for_test(struct Spoor *end);
 // Tests only: the bytes the ring holds, under its lock.
 u32 pipe_bytes_for_test(struct Spoor *end);
-// Tests only: refuse the next `n` pipe_create calls as a failed allocation
-// would; returns the count it replaces.
+// Tests only: refuse the next `n` creations as a failed allocation would; returns the
+// count it replaces.
 u32 pipe_fail_creates_for_test(u32 n);
+// Tests only: a pipe of the system's own.
+int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end);
 #endif
 
 #endif  // THYLACINE_PIPE_H

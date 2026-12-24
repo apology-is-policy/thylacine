@@ -5,7 +5,8 @@
 // upstream and back), so a `tcpproxy` in front of an echo/sink doubles the
 // per-byte work and stresses the optimization the throughput arc is chasing.
 //
-//   tcpproxy LPORT HOST PORT   -- announce *!LPORT, forward each call to HOST:PORT
+//   tcpproxy LPORT HOST PORT        -- announce *!LPORT, forward each call to HOST:PORT
+//   tcpproxy ADDR:LPORT HOST PORT   -- announce ADDR!LPORT alone (127.0.0.1: this machine)
 //
 // Connections are served one at a time (the netd listener backlog is 1); the
 // proxy loops forever (Ctrl-C to stop). The bidirectional splice lives in
@@ -35,14 +36,16 @@ pub extern "C" fn rs_main() -> i64 {
 }
 
 const USAGE: &str = "\
-usage: tcpproxy [--color[=WHEN]] LPORT HOST PORT
+usage: tcpproxy [--color[=WHEN]] [ADDR:]LPORT HOST PORT
   Forward each inbound connection on LPORT to HOST:PORT (one at a time).
+  ADDR            listen on this local address only
   --color[=WHEN]  colorize status: always | never | auto (default)
   --help          show this help
 
 Examples:
   tcpproxy 8080 127.0.0.1 80      # expose loopback :80 on :8080
   tcpproxy 9000 example.com 80    # bridge :9000 to a remote service
+  tcpproxy 127.0.0.1:9000 example.com 80   # the same, for this machine only
 ";
 
 // Bounded upstream dial so an unreachable upstream drops the call, not the proxy.
@@ -80,11 +83,11 @@ fn run(args: Args) -> i64 {
         npos += 1;
     }
     if npos != 3 {
-        return coreutils::usage::die("tcpproxy", "need LPORT HOST PORT");
+        return coreutils::usage::die("tcpproxy", "need [ADDR:]LPORT HOST PORT");
     }
-    let lport = match parse_port(pos[0]) {
-        Some(p) => p,
-        None => return coreutils::usage::die("tcpproxy", "invalid LPORT"),
+    let listen = match parse_listen(pos[0]) {
+        Some(l) => l,
+        None => return coreutils::usage::die("tcpproxy", "invalid [ADDR:]LPORT"),
     };
     let uport = match parse_port(pos[2]) {
         Some(p) => p,
@@ -107,14 +110,19 @@ fn run(args: Args) -> i64 {
         }
     };
 
-    let listener = match TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, lport)) {
+    let shown = if listen.ip().is_unspecified() {
+        format!("*:{}", listen.port())
+    } else {
+        format!("{}", listen)
+    };
+    let listener = match TcpListener::bind(listen) {
         Ok(l) => l,
         Err(_) => {
-            eprintln!("{}tcpproxy:{} cannot announce port {} (is netd running?)", emb, rst, lport);
+            eprintln!("{}tcpproxy:{} cannot announce {} (is netd running?)", emb, rst, shown);
             return 1;
         }
     };
-    println!("{}tcpproxy:{} listening on {}*:{}{} {}->{} {}{}{}", dim, rst, gold, lport, rst, dim, rst, gold, upaddr, rst);
+    println!("{}tcpproxy:{} listening on {}{}{} {}->{} {}{}{}", dim, rst, gold, shown, rst, dim, rst, gold, upaddr, rst);
 
     loop {
         let (mut client, peer) = match listener.accept() {
@@ -146,6 +154,15 @@ fn parse_port(s: &str) -> Option<u16> {
         Ok(p) if p > 0 => Some(p),
         _ => None,
     }
+}
+
+/// `LPORT` alone announces netd's `*`, `ADDR:LPORT` that local address.
+fn parse_listen(s: &str) -> Option<SocketAddrV4> {
+    let (ip, port) = match s.rsplit_once(':') {
+        Some((a, p)) => (Ipv4Addr::parse(a).ok()?, p),
+        None => (Ipv4Addr::UNSPECIFIED, s),
+    };
+    Some(SocketAddrV4::new(ip, parse_port(port)?))
 }
 
 /// `--color=auto`: stdout is the interactive console iff its Dev class is

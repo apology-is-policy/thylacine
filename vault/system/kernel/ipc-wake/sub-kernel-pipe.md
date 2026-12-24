@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-pipe, gate-smp]
 locks: [lock-pipe-ring, lock-poll-list]
 created: 2026-08-01
-updated: 2026-12-21
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -20,7 +20,7 @@ byte-transport under the 9P spoor-transport adapter.
 
 ## Contract
 
-- `pipe_create(&rd, &wr)` — all-or-nothing; both Spoors ref=1, ring
+- `pipe_create_charged(exempt, &rd, &wr)` — all-or-nothing; both Spoors ref=1, ring
   ref=2 (one per endpoint). `SYS_PIPE` installs both as `KOBJ_SPOOR`
   handles with `R|W|TRANSFER` on BOTH ends — the wrong-end gate lives
   in the Dev (`is_read_end`), not the rights.
@@ -93,8 +93,8 @@ byte-transport under the 9P spoor-transport adapter.
 
 Read and write are lock→check→act-or-sleep loops. The sleeping arm
 registers a `poll_waiter` on `poll_list` under `r->lock`
-(`pipe_block_locked`), then sleeps on a private Rendez with
-`pipe_waiter_ready` as the cond, which drops the lock and blocks; on wake
+(`poll_block_locked`, [[sub-kernel-poll]], which the hypha shares since
+2026-12-22), then drops the lock and sleeps on a private Rendez; on wake
 it unregisters and reads the verdict — `SLEEP_OK` means re-sample
 (another waiter may have taken the edge, so the loop re-checks under the
 lock), `SLEEP_INTR` means a death-interrupt and the op returns -1,
@@ -103,7 +103,7 @@ without sleeping again (the note's claim lasts until the EL0-return
 tail, so a second sleep would unwind at once and spin). The acting arm
 drops `r->lock` BEFORE
 `poll_waiter_list_wake`, which walks every hook — pollers and blocked I/O
-alike — under the list lock. The sleep's cond, `pipe_waiter_ready`, is the
+alike — under the list lock. The sleep's cond, `poll_waiter_ready`, is the
 hook's `ready` flag, which the walk sets under the list lock that orders
 the producer's mutation before it; the loop then re-samples the ring under
 `r->lock` (a reader proceeds on `count > 0 || write_eof`, a writer on room,
@@ -112,7 +112,7 @@ in each close, and in the hangup -- each map onto a buggy config of
 [[spec-pipe]]: delete one and its NoStuck invariant produces the
 counterexample.
 
-**Which waits a caught note may end** (ARCH 8.8.3). `pipe_block_locked`
+**Which waits a caught note may end** (ARCH 8.8.3). `poll_block_locked`
 sleeps with `sleep_noteintr` unless the caller is an elected 9P reader
 (`stop_no_park`) whose receive its client did not opt in
 (`recv_caught_ok` false): the byte-pipe transport
@@ -131,7 +131,7 @@ child's EOF before its SIGCHLD, as on Linux.
 Ring ops are two-segment mod-arithmetic copies; `count`/`head`/`tail`
 only ever move under `r->lock`.
 
-`pipe_create`'s rollback ladder is deliberately asymmetric at the
+`pipe_create_charged`'s rollback ladder is deliberately asymmetric at the
 last rung: if the second Spoor alloc fails, the first Spoor's `aux`
 is DETACHED before `spoor_clunk` so `devpipe_close` sees no priv and
 never decrements the ring ref — then everything is freed manually.
@@ -147,9 +147,15 @@ blocked reader/writer — and its deferred-walk record `poll_owed` (offset
 112), which hold only the 9P transport's room hooks (vote M66). (It was an
 88-byte header with two single-waiter Rendezes until the multi-waiter lift
 replaced both with the 16-byte list; the records came in at 96, the room
-list at 152.) The ring is kmalloc'd — 4248 bytes routes through the large
-path as an **order-1 (8 KiB) allocation**, ~4 KiB slack per live pipe.
-`struct pipe_endpoint` — 16 B, SLUB-cached, `{magic, ring,
+list at 152.) The ring is a block of its own, 4248 bytes in an **order-1
+(8 KiB) allocation**, ~4 KiB slack per live pipe. It is user memory
+(`alloc_user_pages`; mm/phys.h): the pool counts it until the second end closes,
+whoever keeps the ends, and refuses it when full to all but the system's own
+(`exempt`, SYS_PIPE's caller's `proc_resource_exempt`). It was a `kmalloc` that
+nothing counted, and Loom rings that keep a pipe's ends could take the system's
+reserve with it (audit round 2, B2-1). SYS_PIPE answers a refusal with ENOMEM (vote 22). Witness:
+`sys_pipe.ring_comes_out_of_the_pool`.
+`struct pipe_endpoint` — 24 B, SLUB-cached, `{magic, ring,
 is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests build only).
 
 ## Concurrency
@@ -179,7 +185,8 @@ is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests buil
   write end's close's room walks owed under `c->lock`, each holding a ring
   reference); test accessors `pipe_room_hooks_for_test`,
   `pipe_bytes_for_test`, `pipe_ring_refs_for_test`; `pipe_fail_creates_for_test(n)`
-  refuses the next `n` `pipe_create` calls as a failed allocation would.
+  refuses the next `n` creations as a failed allocation would; `pipe_create`
+  is the tests' exempt form.
 - **The ring's list walk is a REF-owned deferred record** (the poll chunk,
   2026-10-28, [[chg-2026-10-28-poll-hook-walks]]): all five `r->poll_list` walks are
   `poll_wake_deferred(&r->poll_owed)`. A pipe that is a 9P transport's tx is
@@ -289,12 +296,10 @@ and it is now BUILT (the single-waiter lift).
   next chunk, never updated.
 - `52-sys-pipe.md` (absorbed) is frozen at P5-fd-pipe: "userspace can
   `pipe()` but can't actually use the fds", "`uaccess_store_u32`
-  doesn't yet exist", `PROC_HANDLE_MAX = 64`. That last one is **1024**
-  today — 64 → 256 at the go-arc growth → 1024 at the #198 fid-ceiling
-  chain — and it is the bound `sys_pipe_for_proc`'s `handle_alloc`
-  failure arm reports against, two fds at a time. The stub's own
-  correction of it said "256" and needed re-correcting inside a month,
-  so it now records the sequence rather than a value.
+  doesn't yet exist", `PROC_HANDLE_MAX = 64`. The table went 64 → 256 → 1024
+  and now grows on demand to a limit ([[sub-kernel-handle]]); that limit, and a
+  page that cannot be had, are what `sys_pipe_for_proc`'s `handle_alloc`
+  failure arm reports, two fds at a time.
 
 ## Provenance
 

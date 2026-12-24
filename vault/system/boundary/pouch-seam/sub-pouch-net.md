@@ -17,15 +17,19 @@ code:
   - usr/lib/pouch/patches/0039-pouch-fdset-guard-ppoll-tag.patch
   - usr/lib/pouch/patches/0041-pouch-poll-stream-socket-shape.patch
   - usr/lib/pouch/patches/0042-pouch-timeout-clamp.patch
+  - usr/lib/pouch/patches/0073-pouch-pair-memfd.patch
+  - usr/lib/pouch/patches/0074-pouch-handle-numbers.patch
+  - usr/lib/pouch/patches/0075-pouch-select-answers.patch
   - usr/pouch-hello/pouch-hello-sockets.c
   - usr/pouch-hello/pouch-hello-poll.c
+  - usr/pouch-hello/pouch-hello-pair.c
 audit: hard
 guarded-by: [inv-i1, inv-i28]
 validated-by: [prose, gate-smp]
 locks: [lock-pouch-sock-table]
 design: ["docs/POUCH-DESIGN.md", "docs/NET-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-10-12
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -57,7 +61,7 @@ same translation problem.
 
 ## Mechanism
 
-**The tag bit sits above `PROC_HANDLE_MAX`** so a pouch socket fd can
+**The tag bit sits above `HANDLE_NUMBER_MAX`** (65536) so a pouch socket fd can
 never collide with a kernel fd — and a tagged fd reaching an unshimmed
 call is the recurring failure mode of this surface, not a hypothetical:
 0015 exists because `poll()` was the one fd-consuming call sub-chunk 12
@@ -84,7 +88,7 @@ DEFEATED the wait — `poll(POLLIN)` returned immediately, and every
 therefore a distinct resolver from `pouch_sock_kernel_fd`: I/O target vs
 poll target, and confusing them is silently wrong rather than loud.
 
-**Nonblocking reads are netd's job, not a readiness poll.** `FIONBIO`
+**Nonblocking reads are netd's job, not a readiness poll.** On an AF_INET slot `FIONBIO`
 writes a `nonblock` ctl verb so an empty-but-open `data` read answers
 `E_AGAIN`; the read shims stay pristine. The rejected design — gating
 each read on a 0-timeout poll — churned the shared session's tag pool to
@@ -131,6 +135,59 @@ and re-sets only the bits whose `revents` survive the events-mask gate
 entirely rather than passing -1 — because the kernel answers `POLLNVAL`
 for `fd < 0`, which counts as ready, defeats the timeout, and busy-spins
 the caller.
+
+## socketpair (0073)
+
+`socketpair(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET)` is one hypha
+([[sub-kernel-hypha]]), and both its ends are **plain descriptors**: no tag, no slot, no
+lock. read, write, readv, writev, poll, dup, fcntl, close-on-exec and a child's inheriting
+an end are the kernel's. What a socket has beyond a file is in `_pouch_pair.c` and
+`_pouch_pair_msg.c`, and works from the descriptor alone:
+
+- **The type is the size of the queues**: 32 KiB for a stream and 64 KiB for packets, which
+  `fstat` shows every holder as the largest message, 16 or 32 KiB. A table in the process
+  that made the pair would leave a child ignorant of it.
+- **A stream's long write.** A hypha answers `EMSGSIZE` for more than one message. Only on
+  that error does `write` ask what the descriptor is, and sends the rest in pieces. Nothing
+  else pays for it. (`_pouch_pair.c` is apart from the rest because every program links
+  `write`.)
+- **A packet's short read.** The kernel keeps the rest of a message for the next read, and
+  a packet socket drops it. `recv` and `recvmsg` read the whole message and give a part,
+  with `MSG_TRUNC`. A plain `read` still finds the rest: the kernel's rule.
+- **`MSG_DONTWAIT` through a second descriptor.** "Do not wait" is each descriptor's own on
+  a hypha (operator vote 17), so the call is made through a dup that has it, and no other
+  thread's call changes. It needs a free number: `ENOBUFS` or `ENOMEM` without one.
+- **`MSG_NOSIGNAL`.** The `pipe` note goes to the process and cannot be held back for one
+  call. Pouch's default ignores it. If the program catches SIGPIPE, a look with `poll` finds
+  an end that is closed already; one that closes between the look and the write is heard.
+- **`ioctl`.** `FIONBIO` sets the descriptor's own "do not wait"; `FIONREAD` answers what is
+  left of the first message, a count here and not the yes or no of a `/net` socket. The
+  descriptor is judged before the pointer: a null argument is `EFAULT` on an end.
+
+Refused aloud: `SOCK_DGRAM` (a datagram socket never reads an end), `SCM_RIGHTS`,
+`MSG_PEEK` and `shutdown` (an end closes whole) with `EOPNOTSUPP`, `SO_PEERCRED` (a hypha does
+not say who holds the other side; `ENOPROTOOPT`), a destination with `EISCONN`. send and recv
+on a plain descriptor that is no socket are `ENOTSOCK`; they were `ENOSYS`.
+
+**An accepted AF_UNIX connection is the third kind.** `accept` returns the kernel's own
+descriptor, which stats as a socket like a hypha's. `__pouch_pair_of` asks `SYS_FD_DEVCLASS`
+which it is. A connection is a stream of bytes: none of the rules for messages apply, and the
+block size says nothing about it. (The first form of 0073 took it for a packet end, so a
+`recv` of a header threw the rest of the stream away: audit round 2, C2-2. The leg `recv-parts`
+of `/bin/pouch-hello-sockets` asks for a header and then the body, on the device. It shares
+one listener with `note-intr`: the boot registry holds sixteen names, and a name stays taken until
+its poster exits, whatever it closes. A name of its own was the sixteenth: audit round 3, B3-2.) `MSG_DONTWAIT` is
+`EOPNOTSUPP` on it unless the descriptor does not wait anyway, because the kernel lets nobody
+double a connection and the flag is the file's. `FIONREAD` stays `ENOTTY`.
+
+**Different from Linux, and silent.** An end's `O_NONBLOCK` is the descriptor's, so a child is
+born with an end that waits, and `F_SETFL` on one duplicate does not reach another. A short
+`read` or `readv` on a packet end leaves the rest, which the next `recv` takes for a message.
+A native hypha with a queue of 17 to 32 KiB, handed to a ported program, reads as a stream.
+
+Tests: `tools/test-pouch-pair.py`, the files against a model of a hypha on the host, with 33
+planted faults (with an accepted connection beside the pair); `/bin/pouch-hello-pair` at every boot, between processes. The `ioctl` half is
+in `tools/test-pouch-fstat-ebadf.py`, which runs the real `ioctl.c`.
 
 ## Data structures
 
@@ -232,9 +289,8 @@ kernel-attached mount negotiates a 128 KiB msize (CF-3 B).
 ## Seams
 
 [[seam-pouch-sock-single-user]] (the multi-thread bind/connect race and
-every direct slot write built on it) · [[seam-pouch-select-fd-bound]]
-(select/pselect reject valid fds ≥ 64) · [[seam-pouch-sendmsg]]
-(scatter-gather + cmsg stay `ENOSYS`) · [[seam-pouch-readyfd-aba]] (the
+every direct slot write built on it) · [[seam-pouch-sendmsg]]
+(on a slot socket still `ENOSYS`; no descriptor goes with a message) · [[seam-pouch-readyfd-aba]] (the
 lazy ready-fd slot-reuse ABA, task #222 — pre-registered by the net-6b
 round against this surface before it had a node).
 
@@ -250,17 +306,24 @@ round against this surface before it had a node).
   adjacent scope, tracked at
   `memory/bug_pouch_socket_boundary_discards_the_cause.md`.
 
-- **The `select()`/`pselect()` fd-VALUE bound is stale and now wrong.**
-  Both reject any fd ≥ 64 set in an input set, commented as "unreachable
-  through any Thylacine syscall — `PROC_HANDLE_MAX`". That was true when
-  `PROC_HANDLE_MAX` was 64; the fd table is 1024 today (`handle.h`) and only the
-  `SYS_POLL` *nfds count* is bounded at `POLL_MAX_NFDS` = 64. So a
-  program holding fds ≥ 64 gets valid fds wrongly `EBADF`'d by
-  `select()`. `poll()` is unaffected (fd values pass through; only the
-  count is bounded, matching the kernel). Latent — no in-tree pouch
-  consumer holds >64 fds — but reachable by any ported program with a
-  large fd population, and the three patches that mirror the constant
-  (0005 / 0015 / 0018) all still name it `PROC_HANDLE_MAX`.
+- `select()` and `pselect()` read every fd below `n`, and `n` is at most
+  `FD_SETSIZE` (1024). The bound of 64 (`POLL_MAX_NFDS`) is on how MANY fds are
+  set: a 65th is `EINVAL` with the sets as they were, as `poll()`'s is. A closed
+  fd is `EBADF` whatever its number. Until 0074 any fd of 64 or more was refused
+  `EBADF` as a number no program could hold, which stopped being true when the
+  handle table outgrew 64 slots. A program may hold 4096 descriptors now, so one
+  whose number is past `FD_SETSIZE` can be polled and not selected on; the
+  `FD_SET` guard below stops the store. The answer is the number of bits set,
+  and `POLLHUP` goes to the read set alone (0075), as in the kernel's own
+  translator ([[sub-kernel-vivarium]]); `exceptfds` asks for `POLLPRI`, which no
+  object reports, so it never comes back set. An fd that answers and sets no bit,
+  such as a pipe's read end in the write set once its writer has gone, leaves the
+  wait, which goes on for the others and for the rest of the time: 0 is the
+  timeout's answer and nothing else's. The sets are written on the way out alone, so a
+  call that a signal or a closed fd ends, in whatever round, leaves them as they were.
+  `tools/test-pouch-select.py` runs `select.c` on the host over a scripted poll, with
+  twelve faults. A socket pair whose other end has closed is
+  writable, as on Linux, and the write says `EPIPE`.
 - `POUCH_SOCK_MAX` is 8 concurrent sockets per Proc.
 - **A socket fd cannot live in an `fd_set`, and that was a WILD WRITE until
   0039** (audit B-0 r2 F2; pre-existing). The tag makes a socket fd

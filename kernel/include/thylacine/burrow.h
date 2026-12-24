@@ -180,6 +180,16 @@ enum burrow_type {
     // record (vote 119: the creating space pays every mint, whoever faults).
     // Never executable: no path mints it with an X ceiling.
     BURROW_TYPE_ANON_SHARED = 8,
+    // The memory of a waterhole (SYS_WATERHOLE; ARCH 18.6,
+    // docs/BROWSER-IPC-DESIGN.md section 5): an open file's bytes, which processes
+    // that hold the file map. The pagemap's pages again, but every one is there
+    // from birth, zeroed, and none goes before the Burrow does. A mapping has all
+    // its leaves before the call that makes it returns, so touching one can neither
+    // fail nor charge. No payer: every process that holds the file or maps it is
+    // counted for the whole of it (HandleTable.held_pages, VMA_FLAG_SHARED_IN).
+    // Data, never part of an image: a mapping joins no share family (I-39), and
+    // burrow_map_waterhole, the only way in, refuses X.
+    BURROW_TYPE_WATERHOLE = 9,
 };
 
 struct page;
@@ -289,7 +299,13 @@ struct Burrow {
     struct AddrSpace *payer;
     struct Burrow    *paid_next;
     struct Burrow    *paid_prev;
-    struct pagemap    pm;           // FILE / ANON_LAZY / CODE / ANON_SHARED: the sparse slot table; not live for other types
+    struct pagemap    pm;           // FILE / ANON_LAZY / CODE / ANON_SHARED / WATERHOLE: the sparse slot table; not live for other types
+    // ANON_SHARED / WATERHOLE: names this memory to a futex in every space that
+    // maps it (burrow_futex_key). From a global counter, never 0 and never reused:
+    // a thread asleep on a word in it holds nothing of the Burrow, so the memory can
+    // go without it, and what is allocated at the address next is another memory.
+    // 0 for the types whose futexes are keyed by the space.
+    u64               futex_id;
 
     // #131/#132: WHO PAID the I-32 page_count for this region, and how much.
     // A Burrow's `type` tells you the region's SHAPE; it has never told you who
@@ -781,6 +797,12 @@ void burrow_charge_record(struct Burrow *v, const struct Proc *p, u32 pages);
 // settle then, because the surviving foreign mapping cannot name the payer);
 // shared_out is observed under that same lock, and being monotonic false->true
 // a later observation can only ADD a reason to settle.
+//
+// burrow_unref_charged: the same drop for a caller that cannot hold the payer's space
+// still. The drop that frees the region hands its record out (zero pages: nothing was
+// owed), and the caller finds the space it names (proc_page_refund).
+struct burrow_charge { u64 as_id; u32 pages; };
+bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out);
 bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
                              u32 *out_refund);
 bool burrow_unref_settled(struct Burrow *v, const struct Proc *payer,
@@ -1078,6 +1100,43 @@ size_t burrow_backing_pages(size_t size);
 // teardown to {h:0,m:0} -- the Weft-6 caller serializes the data-fid open
 // against flow teardown).
 int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot);
+
+// The memory of a waterhole: `size` bytes rounded up to whole pages, all of them
+// allocated and zeroed here, at most WATERHOLE_PAGES_MAX. The pool is charged for
+// them under `exempt`'s policy, and for the page map's own nodes (one page in 512);
+// who is counted for holding them is the caller's to have decided. The caller owns
+// the one handle reference. NULL, with nothing left allocated, for a size out of
+// range, when the memory is not there, or when the calling thread is to die. It yields as
+// it goes, so the caller holds no lock.
+#define WATERHOLE_PAGES_MAX  32768u     // 128 MiB: what one process may hold (I-32)
+struct Burrow *burrow_create_waterhole(size_t size, bool exempt);
+
+// Maps [offset, offset + length) of waterhole `v` at `vaddr`, R or RW, and installs
+// every leaf before it returns. Counts the WHOLE object against p's shared-in limit,
+// whatever part is mapped, because any part keeps the whole alive; the VMA carries
+// VMA_FLAG_SHARED_IN, so its teardown gives that back, a fork is refused, and no
+// protect, decommit or partial detach touches it. The page tables are charged to
+// p's space as any mapping's are.
+//   -T_E_INVAL  not a waterhole, a range outside it, unaligned, or W without R
+//   -T_E_ACCES  X
+//   -T_E_NOMEM  the shared-in limit or p's page budget (whichever is smaller), the mapping
+//               limit, a page table, the slab
+// On a refusal nothing is mapped and nothing charged. Caller holds p->as->lock and a
+// reference to v, and found [vaddr, vaddr + length) free under that lock.
+int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
+                         size_t length, u32 prot, u64 offset);
+
+// The direct-map address of page `slot` of waterhole `v`, which the caller holds a
+// reference to; NULL past its end. Good for as long as the reference: a waterhole's
+// pages never leave it.
+void *burrow_waterhole_kva(struct Burrow *v, size_t slot);
+
+// The futex key of the word at user address `va` of mapping `vma`. True with the
+// memory's futex_id and the word's offset in it when spaces share that memory: they
+// may map it at different addresses and still mean one word. False when the space
+// and the address are the key: private and copied pages, and a Weft ring, whose
+// Burrow becomes shared only after it is in use. Caller holds the space's lock.
+bool burrow_futex_key(const struct Vma *vma, u64 va, u64 *id, u64 *offset);
 
 // Diagnostic accessors. Safe to call on a non-NULL, non-freed BURROW.
 // Behavior on a freed BURROW is UB (the magic check would catch a

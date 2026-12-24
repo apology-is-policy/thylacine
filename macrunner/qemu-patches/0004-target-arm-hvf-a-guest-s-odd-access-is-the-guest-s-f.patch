@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Wed, 23 Dec 2026 04:28:17 +0100
+Subject: [PATCH] target/arm/hvf: a guest's odd access is the guest's fault
+
+A load or a store at an address with no RAM behind it is carried out from
+the syndrome, which describes one general purpose register. For a pair, a
+SIMD register or an exclusive the syndrome says nothing (ISV is 0), and QEMU
+asserted that it did: any program that a guest lets at a device's registers
+could end the machine with one instruction. So could a page table that is
+not in RAM.
+
+The guest now takes a synchronous external abort at the instruction, which
+is what KVM gives it (KVM_CAP_ARM_INJECT_EXT_DABT). A cache operation or an
+address translation that walks such a table gets it too, where it was
+skipped as if it had worked.
+
+An instruction that cannot be fetched, for either reason, ended nothing: it
+was reported and tried again, for ever, with a line in the log each time.
+That is an abort as well now, and an exception nobody here knows is an
+undefined instruction.
+A system error is no instruction's doing: it is said once, and the
+guest goes on.
+---
+ target/arm/hvf/hvf.c | 97 ++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 88 insertions(+), 9 deletions(-)
+
+diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
+index b00a7e1..65a29bb 100644
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -1538,6 +1538,55 @@ static void hvf_raise_exception(CPUState *cpu, uint32_t excp,
+     arm_cpu_do_interrupt(cpu);
+ }
+ 
++/*
++ * An access that QEMU cannot carry out ends as it does on a bus that answers
++ * with an error: the guest takes a synchronous external abort on it, at the
++ * instruction that made it. Any program that a guest lets at a device's
++ * registers can make such an access, so it must not end the machine.
++ */
++static void hvf_raise_external_abort(CPUState *cpu, uint64_t vaddr,
++                                     uint64_t ipa, bool cm, bool iswrite,
++                                     const char *why)
++{
++    CPUARMState *env = cpu_env(cpu);
++    int cur_el, target_el;
++
++    cpu_synchronize_state(cpu);
++    cur_el = arm_current_el(env);
++    target_el = MAX(cur_el, 1);
++
++    error_report_once("%s of 0x%" PRIx64 " at pc 0x%" PRIx64 " (EL%d) cannot"
++                      " be carried out: %s. The guest gets an external abort",
++                      iswrite ? "write" : "read", ipa, env->pc, cur_el, why);
++
++    env->exception.vaddress = vaddr;
++    /* 0x10: synchronous external abort, not on a translation table walk */
++    hvf_raise_exception(cpu, EXCP_DATA_ABORT,
++                        syn_data_abort_no_iss(cur_el == target_el, 0, 0, cm, 0,
++                                              iswrite, 0x10),
++                        target_el);
++}
++
++/* The same for an instruction that cannot be fetched. */
++static void hvf_raise_fetch_abort(CPUState *cpu, uint64_t vaddr, uint64_t ipa)
++{
++    CPUARMState *env = cpu_env(cpu);
++    int cur_el, target_el;
++
++    cpu_synchronize_state(cpu);
++    cur_el = arm_current_el(env);
++    target_el = MAX(cur_el, 1);
++
++    error_report_once("no instruction can be fetched for pc 0x%" PRIx64
++                      " (EL%d): there is no memory at 0x%" PRIx64 ". The guest"
++                      " gets an external abort", env->pc, cur_el, ipa);
++
++    env->exception.vaddress = vaddr;
++    hvf_raise_exception(cpu, EXCP_PREFETCH_ABORT,
++                        syn_insn_abort(cur_el == target_el, 0, 0, 0x10),
++                        target_el);
++}
++
+ static void hvf_psci_cpu_off(ARMCPU *arm_cpu)
+ {
+     int32_t ret = arm_set_cpu_off(arm_cpu_mp_affinity(arm_cpu));
+@@ -2404,7 +2453,7 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
+         trace_hvf_data_abort(excp->virtual_address, ipa, isv,
+                              iswrite, s1ptw, len, srt);
+ 
+-        if (cm) {
++        if (cm && !s1ptw) {
+             /* We don't cache MMIO regions */
+             advance_pc = true;
+             break;
+@@ -2435,16 +2484,26 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
+         }
+ 
+         /*
+-         * TODO: If s1ptw, this is an error in the guest os page tables.
+-         * Inject the exception into the guest.
++         * An error in the guest's page tables: one of them is not in RAM. The
++         * walk may be that of a cache operation or an address translation.
+          */
+-        assert(!s1ptw);
++        if (s1ptw) {
++            hvf_raise_external_abort(cpu, excp->virtual_address, ipa, cm,
++                                     iswrite, "it is a page table walk's");
++            break;
++        }
+ 
+         /*
+-         * TODO: ISV will be 0 for SIMD or SVE accesses.
+-         * Inject the exception into the guest.
++         * The syndrome describes a load or a store of one general purpose
++         * register. It does not say what a pair, a SIMD or SVE access, an
++         * exclusive or an atomic one would transfer.
+          */
+-        assert(isv);
++        if (!isv) {
++            hvf_raise_external_abort(cpu, excp->virtual_address, ipa, false,
++                                     iswrite, "the instruction is not a plain"
++                                     " load or store");
++            break;
++        }
+ 
+         /*
+          * Emulate MMIO.
+@@ -2535,12 +2594,32 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
+ 
+         trace_hvf_insn_abort(env->pc, set, fnv, ea, s1ptw, ifsc);
+ 
+-        /* fall through */
++        /* There is no RAM there, or the walk met a table that is not in RAM. */
++        hvf_raise_fetch_abort(cpu, excp->virtual_address,
++                              excp->physical_address);
++        break;
+     }
++    case EC_SERROR:
++        /*
++         * An error that came while the guest ran, and not the doing of the
++         * instruction it had got to: that one is run again.
++         */
++        cpu_synchronize_state(cpu);
++        trace_hvf_exit(syndrome, ec, env->pc);
++        error_report_once("0x%" PRIx64 ": the CPU reports a system error"
++                          " (syndrome 0x%" PRIx64 "). The guest goes on",
++                          env->pc, (uint64_t)syndrome);
++        break;
+     default:
++        /*
++         * Nothing here knows the instruction, and without an answer the guest
++         * would be at it for ever.
++         */
+         cpu_synchronize_state(cpu);
+         trace_hvf_exit(syndrome, ec, env->pc);
+-        error_report("0x%llx: unhandled exception ec=0x%x", env->pc, ec);
++        error_report_once("0x%llx: unhandled exception ec=0x%x. The guest gets"
++                          " an undefined instruction", env->pc, ec);
++        hvf_raise_exception(cpu, EXCP_UDEF, syn_uncategorized(), 1);
+     }
+ 
+     /* flush any changed cpu state back to HVF */

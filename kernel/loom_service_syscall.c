@@ -138,7 +138,7 @@ int loom_private_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
         hidx_t fd = handle_alloc(p, KOBJ_LOOM, RIGHT_READ | RIGHT_WRITE, l);
         if (fd >= 0) { *out_fd = fd; *out_l = l; return 0; }
         loom_unref(l);
-        rc = -T_E_MFILE;
+        rc = fd;
     }
     // Both drops settle: the detach refunds nothing while the Loom holds the
     // ring, and the retirer's final drop then claims the charge. Only the

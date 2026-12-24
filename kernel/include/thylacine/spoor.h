@@ -143,7 +143,7 @@ static inline u8 qid_type_to_dtype(u8 qtype) {
                                // instead of sleeping when the op would block. Standard
                                // BYTE semantics (partial read/write is fine; EAGAIN only
                                // when FULLY would-block) -- distinct from CNBFRAME's
-                               // frame-atomic 9P-tx mode above. Per-fd (per-Spoor =
+                               // frame-atomic 9P-tx mode above. Per-Spoor (=
                                // per-open-file-description), copied on the Spoor clone.
 #define CSLOWKNOWN (1u << 8)   // ARCH 8.8.3: CSLOW below has been learned for this open
                                // file, from its Dev's stat type on its first Linux read
@@ -232,8 +232,8 @@ struct Spoor {
                                // closes c. When `ref` reaches 0 with a keep left,
                                // Dev.handover runs. Only a holder of a ref adds a
                                // keep, so once `ref` is 0 this only falls.
-    int           fd_refs;     // handle-table slots naming this Spoor, and a spawn's
-                               // endowments on their way to a child's table, each of
+    int           fd_refs;     // handle-table slots naming this Spoor, and waiting
+                               // offers of it (mycelium.h), each of
                                // which also holds a ref; every other ref (a map,
                                // a mount, a Loom registration, a lock call) is no
                                // descriptor. spoor_fd_ref / spoor_fd_drop.
@@ -282,6 +282,12 @@ struct Spoor {
                                // spoor_clone (a clone is a walk position, not a
                                // union open). Freed (clunk each member + kfree)
                                // at spoor_free_internal.
+
+    struct Spoor *lender;      // NON-NULL iff this Spoor is lent (spoor_lend): it has no
+                               // Dev state of its own, `aux` is its lender's, and it holds
+                               // a reference of the lender until it is freed. Its Dev's
+                               // close never runs for it. Set before anybody else can see
+                               // it, never changed; spoor_clone does not inherit it.
 };
 
 _Static_assert(__builtin_offsetof(struct Spoor, magic) == 0,
@@ -373,6 +379,15 @@ void spoor_unref(struct Spoor *c);
 // inside dev->walk before populating the new Spoor's aux; spoor_clone
 // itself does NOT touch aux semantics.
 struct Spoor *spoor_clone(struct Spoor *c);
+
+// Lend: a Spoor that stands where `c` stands, under a name of its own, on `c`'s Dev state
+// (a 9P fid) instead of one that a walk would bind. The resolver walks from it and asks
+// for its metadata, as it does with the Spoor a caller starts from. It is not for opening,
+// creating in or removing through, and it never leaves the resolver: spoor_fd_ref and
+// spoor_keep extinct on it, and a Dev hook that holds on to the Spoor it is given
+// (dev->open_cached) holds the lender instead. A Spoor lent from a lent one has the same
+// lender. NULL on c == NULL or OOM.
+struct Spoor *spoor_lend(struct Spoor *c);
 
 // Mint a fresh per-instance device number (Plan 9 Chan.dev) for a
 // multi-instance Dev's attach. Monotonic from 1; 0 is the static

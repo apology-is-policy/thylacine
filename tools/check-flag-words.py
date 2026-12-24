@@ -43,6 +43,7 @@ WORDS = [
     ('spawn phenotype flags', SYSCALL_H,   r'SPAWN_PHENO_\w+',     32),
     ('spawn debug flags',     SYSCALL_H,   r'SPAWN_DEBUG_\w+',     32),
     ('spawn ext flags',       SYSCALL_H,   r'SPAWN_EXT_\w+',       32),
+    ('spawn job flags',       SYSCALL_H,   r'SPAWN_JOB_\w+',       32),
     ('walk-create mode word', SYSCALL_H,   r'SYS_WALK_CREATE_\w+', 32),
     ('9P attach flags',       SYSCALL_H,   r'SYS_ATTACH_9P_\w+',   32),
     # The op word's lock types are values inside TYPE_MASK, not bits: only

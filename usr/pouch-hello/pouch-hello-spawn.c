@@ -14,6 +14,11 @@
 //                             to the parent -> WEXITSTATUS == 3, no collapse).
 //   argv[1]=="envchk"   -> CHILD:  exit with one bit per variable it holds.
 //   argv[1]=="envcount" -> CHILD:  exit with its environment's entry count.
+//   argv[1]=="cwd"      -> CHILD:  exit 0 when getcwd is argv[2], and fd 0 reads
+//                                  argv[3] when there is one.
+//   argv[1]=="hold"     -> CHILD:  read fd 0 to its end, then exit 0.
+//   argv[1]=="leader"   -> CHILD:  exit 0 when it leads its group, may not start a
+//                                  session, and may not join a group nobody is in.
 // The child reading its own argv[1] also proves argv pass-through end to end.
 //
 // On success: "pouch-hello-spawn: ... ALL SPAWN TESTS PASS" + exit 0. Any
@@ -65,6 +70,47 @@ static int env_child(const char *self, const char *mode, char *const envp[],
 	return WEXITSTATUS(st);
 }
 
+// Spawn self as `prog` in the directory the actions name, to compare it with `cwd`
+// and what fd 0 reads with `text`. -1 with *rc set when the spawn was refused, -2
+// when the reap went wrong, else the child's exit byte. The actions are consumed.
+static int dir_child(int search, const char *prog, posix_spawn_file_actions_t *fa,
+                     const char *cwd, const char *text, int *rc) {
+	char *av[] = { (char *)prog, (char *)"cwd", (char *)cwd, (char *)text, NULL };
+	pid_t pid = -1;
+	*rc = (search ? posix_spawnp : posix_spawn)(&pid, prog, fa, NULL, av, environ);
+	posix_spawn_file_actions_destroy(fa);
+	if (*rc != 0) return -1;
+	int st = 0;
+	if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -2;
+	return WEXITSTATUS(st);
+}
+
+// Spawn `prog` in `mode` with the attribute flags and the group; its stdin is `in` when
+// that is not -1, and its directory `dir` when there is one. The pid, or -1 with *rc set.
+static pid_t group_child(const char *prog, const char *mode, short flags, pid_t group,
+                         int in, const char *dir, int *rc) {
+	char *av[] = { (char *)prog, (char *)mode, (char *)dir, NULL };
+	posix_spawn_file_actions_t fa;
+	posix_spawnattr_t at;
+	pid_t pid = -1;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawnattr_init(&at);
+	if (in >= 0) posix_spawn_file_actions_adddup2(&fa, in, 0);
+	if (dir) posix_spawn_file_actions_addchdir_np(&fa, dir);
+	posix_spawnattr_setpgroup(&at, group);
+	*rc = posix_spawnattr_setflags(&at, flags);
+	if (*rc == 0) *rc = posix_spawn(&pid, prog, &fa, &at, av, environ);
+	posix_spawnattr_destroy(&at);
+	posix_spawn_file_actions_destroy(&fa);
+	return *rc == 0 ? pid : -1;
+}
+
+// The exit byte of `want` (a pid, or -N for a member of group N), -2 for anything else.
+static int reap(pid_t want, pid_t pid) {
+	int st = 0;
+	return waitpid(want, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -2;
+}
+
 int main(int argc, char **argv) {
 	// --- CHILD paths (self-respawn) ---
 	if (argc >= 2) {
@@ -88,6 +134,23 @@ int main(int argc, char **argv) {
 			int n = 0;
 			while (environ[n] && n < 200) n++;
 			return n;
+		}
+		if (!strcmp(argv[1], "cwd") && argc >= 3) {
+			char at[256], in[16] = { 0 };
+			if (!getcwd(at, sizeof at) || strcmp(at, argv[2]) != 0) return 11;
+			if (argc < 4) return 0;
+			return read(0, in, sizeof in - 1) > 0 && !strcmp(in, argv[3]) ? 0 : 12;
+		}
+		if (!strcmp(argv[1], "hold")) {
+			char c;
+			while (read(0, &c, 1) > 0) {}
+			return 0;
+		}
+		if (!strcmp(argv[1], "leader")) {
+			if (getpgrp() != getpid()) return 21;
+			if (setsid() != -1 || errno != EPERM) return 22;
+			if (setpgid(0, 0x7fffffff) != -1 || errno != EPERM) return 23;
+			return 0;
 		}
 		return 99;
 	}
@@ -238,9 +301,124 @@ int main(int argc, char **argv) {
 	errno = 0;
 	pid_t left = waitpid(-1, &stz, WNOHANG);
 	bad |= env_leg(left == -1 && errno == ECHILD, "env refusal made a child", (int)left, errno);
+
+	// === test 4: the CHDIR action (the SPAWN_EXT_CWD tail). This program's own name is
+	//     bare, so it is found from the child's directory: /bin holds it, /env does not.
+	//     The parent goes to / first: it was born in /bin, where a dropped action
+	//     would pass. ===
+	char here[256];
+	if (chdir("/") != 0 || !getcwd(here, sizeof here) || strcmp(here, "/") != 0) return fail("cwd premise: /", 0);
+	const char *own = "/bin/pouch-hello-spawn";
+	if (access(own, X_OK) != 0) return fail("cwd premise: this program", 0);
+	posix_spawn_file_actions_t da;
+#define ACTIONS(...) do { posix_spawn_file_actions_init(&da); __VA_ARGS__; } while (0)
+#define CHDIR(p) posix_spawn_file_actions_addchdir_np(&da, (p))
+	ACTIONS();
+	got = dir_child(0, own, &da, here, NULL, &erc);
+	bad |= env_leg(got == 0, "cwd none: the parent's own", got, erc);
+	ACTIONS();
+	got = dir_child(0, self, &da, here, NULL, &erc);
+	bad |= env_leg(got == -1 && erc == ENOENT, "cwd none: the bare name is not in /", got, erc);
+	ACTIONS(CHDIR("/env"));
+	got = dir_child(0, own, &da, "/env", NULL, &erc);
+	bad |= env_leg(got == 0, "cwd absolute", got, erc);
+	ACTIONS(CHDIR("/env"), CHDIR("../bin/."));
+	got = dir_child(0, own, &da, "/bin", NULL, &erc);
+	bad |= env_leg(got == 0, "cwd relative after absolute", got, erc);
+	ACTIONS(CHDIR("/env"), posix_spawn_file_actions_addopen(&da, 0, "PHS_PARENT", O_RDONLY, 0));
+	got = dir_child(0, own, &da, "/env", "here", &erc);
+	bad |= env_leg(got == 0, "cwd a relative open", got, erc);
+	ACTIONS(CHDIR("/bin"));
+	got = dir_child(0, self, &da, "/bin", NULL, &erc);
+	bad |= env_leg(got == 0, "cwd a relative program", got, erc);
+	ACTIONS(CHDIR("/env"));
+	got = dir_child(0, self, &da, "/env", NULL, &erc);
+	bad |= env_leg(got == -1 && erc == ENOENT, "cwd a program that is not there", got, erc);
+
+	// posix_spawnp: an empty PATH element is the child's directory.
+	const char *was = getenv("PATH");
+	char *old = was ? strdup(was) : NULL;
+	if ((was && !old) || setenv("PATH", "/env:", 1) != 0) return fail("cwd PATH", 0);
+	ACTIONS(CHDIR("/bin"));
+	got = dir_child(1, self, &da, "/bin", NULL, &erc);
+	bad |= env_leg(got == 0, "cwd searched", got, erc);
+	ACTIONS(CHDIR("/env"));
+	got = dir_child(1, self, &da, "/env", NULL, &erc);
+	bad |= env_leg(got == -1 && erc == ENOENT, "cwd searched and not there", got, erc);
+	if (old ? setenv("PATH", old, 1) : unsetenv("PATH")) return fail("cwd PATH back", 0);
+	free(old);
+
+	// A bad directory fails the spawn where it stands: a good one after it does not
+	// mend it, and the open between them makes no file.
+	struct { const char *what, *dir; int want; } badd[] = {
+		{ "cwd missing", "/no-such-directory", ENOENT }, { "cwd a file", own, ENOTDIR },
+		{ "cwd empty", "", ENOENT },
+	};
+	for (unsigned i = 0; i < sizeof badd / sizeof badd[0]; i++) {
+		ACTIONS(CHDIR(badd[i].dir),
+		        posix_spawn_file_actions_addopen(&da, 1, "/env/PHS_NEVER", O_WRONLY | O_CREAT, 0644),
+		        CHDIR("/env"));
+		got = dir_child(0, own, &da, "/env", NULL, &erc);
+		bad |= env_leg(got == -1 && erc == badd[i].want, badd[i].what, got, erc);
+		bad |= env_leg(access("/env/PHS_NEVER", F_OK) != 0, "cwd refused, yet the later open ran", (int)i, 0);
+	}
+	ACTIONS(posix_spawn_file_actions_addopen(&da, 1, "/env/PHS_NEVER", O_WRONLY | O_CREAT, 0644));
+	got = dir_child(0, own, &da, here, NULL, &erc);
+	bad |= env_leg(got == 0 && access("/env/PHS_NEVER", F_OK) == 0, "cwd control: that open makes the file", got, erc);
+	unlink("/env/PHS_NEVER");
+	ACTIONS(posix_spawn_file_actions_addfchdir_np(&da, 0));
+	got = dir_child(0, own, &da, here, NULL, &erc);
+	bad |= env_leg(got == -1 && erc == ENOSYS, "cwd by descriptor", got, erc);
+	errno = 0;
+	left = waitpid(-1, &stz, WNOHANG);
+	bad |= env_leg(left == -1 && errno == ECHILD, "cwd refusal made a child", (int)left, errno);
+	char back[256];
+	bad |= env_leg(getcwd(back, sizeof back) && !strcmp(back, here), "cwd the parent moved", 0, 0);
+
+	// === test 5: the SETPGROUP attribute (the SPAWN_EXT_JOB tail). getpgid right after the
+	//     spawn sees the group the child was born in: no program here changes its own. ===
+	const pid_t mine = getpgrp();
+	int hold[2];
+	if (pipe2(hold, O_CLOEXEC) != 0) return fail("group premise: pipe2", 0);
+	pid_t kid = group_child(own, "hold", 0, 0, hold[0], NULL, &erc);
+	bad |= env_leg(kid > 0 && getpgid(kid) == mine, "group none: the parent's own", (int)getpgid(kid), erc);
+	pid_t lead = group_child(own, "hold", POSIX_SPAWN_SETPGROUP, 0, hold[0], NULL, &erc);
+	bad |= env_leg(lead > 0 && getpgid(lead) == lead, "group new", (int)getpgid(lead), erc);
+	pid_t join = group_child(own, "hold", POSIX_SPAWN_SETPGROUP, lead, hold[0], NULL, &erc);
+	bad |= env_leg(join > 0 && getpgid(join) == lead, "group joined", (int)getpgid(join), erc);
+	(void)close(hold[0]);
+	(void)close(hold[1]);
+	bad |= env_leg(reap(0, kid) == 0, "group wait for the parent's own", (int)kid, errno);
+	errno = 0;
+	bad |= env_leg(waitpid(0, &stz, WNOHANG) == -1 && errno == ECHILD, "group wait(0) took another group's", 0, errno);
+	bad |= env_leg(reap(join, join) == 0, "group wait for the member", (int)join, errno);
+	bad |= env_leg(reap(-lead, lead) == 0, "group wait for the group", (int)lead, errno);
+
+	// Nobody is left in it, and no later group can have its number.
+	got = (int)group_child(own, "hold", POSIX_SPAWN_SETPGROUP, lead, -1, NULL, &erc);
+	bad |= env_leg(got == -1 && erc == EPERM, "group with nobody in it", got, erc);
+	const char *text = "/bin/version";
+	if (access(text, R_OK) != 0) return fail("group premise: a file that is no program", 0);
+	got = (int)group_child(text, "hold", POSIX_SPAWN_SETPGROUP, lead, -1, NULL, &erc);
+	bad |= env_leg(got == -1 && erc == EACCES, "group, but the program may not run", got, erc);
+	got = (int)group_child(own, "hold", POSIX_SPAWN_SETPGROUP, -5, -1, NULL, &erc);
+	bad |= env_leg(got == -1 && erc == EINVAL, "group below 0", got, erc);
+	got = (int)group_child(own, "hold", POSIX_SPAWN_SETSID, 0, -1, NULL, &erc);
+	bad |= env_leg(got == -1 && erc == ENOSYS, "group a new session", got, erc);
+	errno = 0;
+	left = waitpid(-1, &stz, WNOHANG);
+	bad |= env_leg(left == -1 && errno == ECHILD, "group refusal made a child", (int)left, errno);
+
+	// With a directory the tail is one further on; a bare name is found in it.
+	kid = group_child(self, "leader", POSIX_SPAWN_SETPGROUP, 0, -1, "/bin", &erc);
+	bad |= env_leg(kid > 0 && getpgid(kid) == kid, "group and directory", (int)getpgid(kid), erc);
+	got = reap(kid, kid);
+	bad |= env_leg(got == 0, "group a leader's own calls", got, 0);
 	if (bad) return 1;
 
 	printf("pouch-hello-spawn: pipe+spawn+wait ok; WEXITSTATUS ok=0 fail=3; "
-	       "env block/environ/empty ok, 4 refusals -- ALL SPAWN TESTS PASS\n");
+	       "env block/environ/empty ok, 4 refusals; cwd 5 places, 1 search, 7 refusals; "
+	       "group new/joined/none, 4 refusals -- "
+	       "ALL SPAWN TESTS PASS\n");
 	return 0;
 }

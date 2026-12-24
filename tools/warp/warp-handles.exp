@@ -1,0 +1,43 @@
+#!/usr/bin/expect -f
+# The growing handle table on a GPU host (vote M116, ARCHITECTURE 18.2): boot the
+# virtio-gpu-gl device, log in, run `warp-prove handles`. The compositor and Lictor
+# each hold a handle for every live buffer, so the prover fills every GPU connection's
+# context to its cap (4 x 1024 buffers, four of the old tables) and then asks the
+# compositor to serve a new client and to open a window for it. Each buffer has a place
+# in Lictor's ledger as well, where the compositor's part must stay free.
+#
+# Runs ON the GL host (Linux; lib.exp takes the direct-pty transport there).
+# env: WARP_REPO (default ~/projects/thylacine), WARP_WORK (default ~/warp).
+
+set repo [expr {[info exists ::env(WARP_REPO)] ? $::env(WARP_REPO) : "$::env(HOME)/projects/thylacine"}]
+set work [expr {[info exists ::env(WARP_WORK)] ? $::env(WARP_WORK) : "$::env(HOME)/warp"}]
+
+if {![info exists ::env(THYLACINE_ACCEL)]} { set ::env(THYLACINE_ACCEL) tcg }
+set ::env(THYLACINE_NOSTORM) 1
+set ::env(THYLACINE_NO_QMP) 1
+set ::env(THYLACINE_NO_SHARE) 1
+set ::env(THYLACINE_GPU_DEV) virtio-gpu-gl-pci
+set ::env(THYLACINE_DISPLAY) egl-headless
+if {![info exists ::env(LS_CI_BOOT_TIMEOUT)] || $::env(LS_CI_BOOT_TIMEOUT) < 900} {
+    set ::env(LS_CI_BOOT_TIMEOUT) 900
+}
+
+source $repo/tools/interactive/lib.exp
+lc_require_image {shell}
+
+file mkdir $work
+file delete -force $work/pool-handles.img $work/disk-handles.img
+exec cp --sparse=always $repo/build/fixtures/pool.img $work/pool-handles.img
+exec cp $repo/build/disk.img $work/disk-handles.img
+set ::env(THYLACINE_POOL_IMG) $work/pool-handles.img
+set ::env(THYLACINE_DISK_IMG) $work/disk-handles.img
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+# 4096 buffers, each made by two round trips and two device commands. Floor, not stomp.
+if {$lc_cmd_timeout < 300} { set lc_cmd_timeout 300 }
+# The red line is read to its end: the reason follows the token.
+lc_run_expect_hardfail_re "warp-prove handles" "WARP-HANDLES PASS" {(WARP-HANDLES FAIL|warp-prove: FAIL --)[^\r\n]*[\r\n]}
+
+lc_pass "warp-handles: every buffer the GPU seam admits is held, and the compositor serves a new client"

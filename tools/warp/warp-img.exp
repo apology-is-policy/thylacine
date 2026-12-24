@@ -11,6 +11,8 @@
 # answers, GPU-DESIGN.md 4.5.15), destroys the presentable WHILE BOUND (the
 # display-safe teardown's first client-driven execution), and the surface's own
 # weave arm re-takes the scanout (`scanout direct N slot S`) before the console heals.
+# Last, `warp-prove img-close`: a window closed after its client withdrew the image
+# from the display, over a window of the display's size that draws nothing by itself.
 #
 # WHAT THIS COVERS THAT THE BOOT SELF-TEST DOES NOT. tapestryd's own
 # `warp_img_selftest` exercises the presentable's INTERNALS (mint, the Direct
@@ -65,7 +67,9 @@ lc_login michael correct-horse-battery-staple-v1
 # Registration + four refusals + destroy + re-registration: all namespace round
 # trips, no device wait. Floor, not stomp (a caller's larger value passes).
 if {$lc_cmd_timeout < 60} { set lc_cmd_timeout 60 }
-lc_run_expect_hardfail "warp-prove img" "IMG PASS" "IMG FAIL"
+# The end of the pass line, so that this scenario's own line does not cut it in two:
+# the verdict reads both.
+lc_run_expect_hardfail "warp-prove img" "handle freed on destroy)" "IMG FAIL"
 
 lc_pass "warp-img: presentable ABI over the wire -- shape gate, info echo, xproc, destroy, handle reuse (the W-3c-1 gate)"
 
@@ -133,7 +137,7 @@ expect {
     timeout { lc_fail "no weave-arm restore line within 120s of the destroy" }
 }
 expect {
-    "IMG-DIRECT PASS" { lc_step "img-direct driver PASS" }
+    -re {IMG-DIRECT PASS \([^\r\n]*[\r\n]} { lc_step "img-direct driver PASS" }
     "IMG-DIRECT FAIL" { lc_fail "img-direct driver failed at the tail" }
     timeout { lc_fail "no IMG-DIRECT PASS line within 120s" }
 }
@@ -156,3 +160,57 @@ if {!$restored} {
 }
 
 lc_pass "warp-img-direct: the presentable Direct arm E2E -- armed, SET_SCANOUT_BLOB, destroy-while-bound, weave restore (the W-3c-2 gate)"
+
+# ---- A closed window's picture ------------------------------------------
+# Two windows of the display's size on a workspace of their own, the upper one
+# zoomed: once it closes, the compositor means to show the lower one directly and
+# waits for its next present, which does not come by itself. (Beside the console,
+# whose buffer has its tile's size, the composed screen is bound at once and takes
+# the picture down whatever the close does.)
+if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k meta_l+5} err]} {
+    lc_fail "qmp workspace chord failed: $err"
+}
+lc_send "warp-prove img-close $DW $DH"
+set timeout 120
+expect {
+    -re {IMG-CLOSE armed \(ctx \d+ surf (\d+) over (\d+)\)} {
+        set closing $expect_out(1,string)
+        set under $expect_out(2,string)
+        lc_step "img-close armed: surface $closing over $under"
+    }
+    "IMG-CLOSE SKIP" { lc_fail "img-close SKIP on the venus device" }
+    -re {IMG-CLOSE FAIL: ([^\r\n]*)[\r\n]} { lc_fail "img-close: $expect_out(1,string)" }
+    timeout { lc_fail "no IMG-CLOSE armed line within 120s" }
+}
+if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k meta_l+f} err]} {
+    lc_fail "qmp zoom chord failed: $err"
+}
+expect {
+    -re "scanout direct $closing img res (\\d+) " { lc_step "the closing window's image is on the display (res $expect_out(1,string))" }
+    -re {IMG-CLOSE FAIL: ([^\r\n]*)[\r\n]} { lc_fail "img-close: $expect_out(1,string)" }
+    timeout { lc_fail "the image is not on the display within 120s of the zoom" }
+}
+# The scene itself: without this line another picture replaced the image, and the
+# close was not asked anything.
+expect {
+    -re "scanout pending-direct $under " { lc_step "the window that is left is due on the display, and waits for its present" }
+    -re {IMG-CLOSE FAIL: ([^\r\n]*)[\r\n]} { lc_fail "img-close: $expect_out(1,string)" }
+    "IMG-CLOSE closed" { lc_fail "the window that is left was not due on the display when the other closed" }
+    timeout { lc_fail "no word of the window that is left within 120s" }
+}
+expect {
+    -re "surface $closing retired: its picture, res (\\d+), leaves the display" { lc_step "the closed window's picture was taken down (res $expect_out(1,string))" }
+    -re {IMG-CLOSE FAIL: ([^\r\n]*)[\r\n]} { lc_fail "img-close: $expect_out(1,string)" }
+    "IMG-CLOSE closed" { lc_fail "the window closed and no picture of its was taken down" }
+    timeout { lc_fail "no word of the closed window's picture within 120s" }
+}
+expect {
+    -re {IMG-CLOSE PASS \([^\r\n]*[\r\n]} { lc_step "img-close driver PASS" }
+    -re {IMG-CLOSE FAIL: ([^\r\n]*)[\r\n]} { lc_fail "img-close: $expect_out(1,string)" }
+    timeout { lc_fail "no IMG-CLOSE PASS line within 120s" }
+}
+if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k meta_l+1} err]} {
+    lc_fail "qmp workspace chord failed: $err"
+}
+
+lc_pass "warp-img-close: a closed window's withdrawn image leaves the display with it"

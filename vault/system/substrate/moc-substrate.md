@@ -17,8 +17,11 @@ counts. Five dossiers:
   the HVF/TCG matrix, the device wiring whose ORDER is load-bearing, and
   the `nowatchpoint` token whose absence is the safe default.
 - **[[sub-macrunner-app]]** — `macrunner/app`: the Mac app's window, its D-Bus
-  display listener and its input path; attaches to a QEMU run under
-  `THYLACINE_DISPLAY=app`.
+  display listener and its input path; starts its own machine, or attaches
+  to a QEMU run under `THYLACINE_DISPLAY=app`.
+- **[[sub-mac-app-machine]]** — `macrunner/helper`, `macrunner/qemu-patches`,
+  `macrunner/bundle.sh`: the QEMU hidden in the app's bundle, how it is built,
+  and how a machine is started and ended.
 - **[[sub-substrate-gates]]** — the non-interactive verdicts: `test.sh`,
   `smp-multiboot.sh`, `ci-smp-gate.sh`, `check-v80-floor.py`.
 - **[[sub-substrate-interactive]]** — LS-CI: the only harness that can

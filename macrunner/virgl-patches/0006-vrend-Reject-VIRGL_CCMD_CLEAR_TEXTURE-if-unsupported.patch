@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Akihiko Odaki <akihiko.odaki@gmail.com>
+Date: Sun, 10 Dec 2023 20:31:06 +0900
+Subject: [PATCH] vrend: Reject VIRGL_CCMD_CLEAR_TEXTURE if unsupported
+
+Old versions of Mesa try to use VIRGL_CCMD_CLEAR_TEXTURE even if it is
+not supported:
+https://gitlab.freedesktop.org/mesa/mesa/-/issues/9944
+
+Check if VIRGL_CCMD_CLEAR_TEXTURE is supported when it is requested and
+return an error instead of crashing.
+
+Signed-off-by: Akihiko Odaki <akihiko.odaki@gmail.com>
+---
+ src/vrend/vrend_renderer.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index cefe044..8e0179f 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -4896,6 +4896,10 @@ int vrend_clear_texture(struct vrend_context* ctx,
+    format = tex_conv_table[fmt].glformat;
+    type = tex_conv_table[fmt].gltype;
+ 
++   if (!has_feature(feat_clear_texture)) {
++      return EINVAL;
++   }
++
+    /* 32-bit BGRA resources are always reordered to RGBA ordering before
+     * submission to the host driver. Reorder red/blue color bytes in
+     * the clear color to match. */

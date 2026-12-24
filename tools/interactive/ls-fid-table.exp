@@ -9,12 +9,14 @@
 # bound fids answers ENFILE, and a process is refused EMFILE at its own share.
 #
 # The share leg: one process opens a file the client has cached 700 times, one fid
-# each, then asks for one lock. First every cached open of the file binds a second
-# fid, to read what the server holds from then on: 1400 are wanted, so its share
-# (1024 fids) runs out with 700 descriptors, well under its descriptor table's
-# 1021. The lock must be refused with errno 37 (ENOLCK), an open for writing, which
-# needs a fid of its own, with errno 24 (EMFILE), and one just after 8 closes must
-# succeed, their Rclunks still owed: a close gives its share back when it is sent.
+# each, then asks for one lock. The lock takes a fid for its owner, and then every
+# cached open of the file binds a second one, to read what the server holds from
+# then on: 1401 are wanted, so its share (1024 fids) runs out with 700 descriptors,
+# well under its descriptor table's 4096. The lock must be refused with errno 37
+# (ENOLCK), and gives its owner's fid back: exactly one open for writing fits, which
+# needs a fid of its own and none on its way through the home's mount, and the next
+# is refused with errno 24 (EMFILE). One just after 8 closes must succeed, their
+# Rclunks still owed: a close gives its share back when it is sent.
 #
 # The table leg: three holders keep 950 files open each and run the filler as
 # the last one's child. A user's walks stop 256 slots short of the table's 4096,
@@ -70,11 +72,12 @@ set timeout $lc_cmd_timeout
 set sopens 700
 lc_send "/bin/pouch-hello-fdfull $h/fidt share $sopens; echo ftshare-\$status | tr a-z A-Z"
 expect {
-    -re {FDFULL: share: ([0-9]+) opened \(errno ([0-9]+)\), one lock errno ([0-9]+), open to write errno ([0-9]+)\r} {
+    -re {FDFULL: share: ([0-9]+) opened \(errno ([0-9]+)\), one lock errno ([0-9]+), then ([0-9]+) to write \(errno ([0-9]+)\)\r} {
         set sn $expect_out(1,string)
         set sne $expect_out(2,string)
         set sle $expect_out(3,string)
-        set soe $expect_out(4,string)
+        set son $expect_out(4,string)
+        set soe $expect_out(5,string)
         exp_continue
     }
     -re {FDFULL: reopen after 8 closes: errno ([0-9]+)\r} {
@@ -89,7 +92,7 @@ expect {
 if {![info exists sn]} {
     lc_fail "LS-FID-TABLE: the share leg exited $src without saying how many it opened"
 }
-lc_step "saw: one process opened $sn (errno $sne), one lock errno $sle, open to write errno $soe"
+lc_step "saw: one process opened $sn (errno $sne), one lock errno $sle, then $son to write (errno $soe)"
 if {$sn != $sopens} {
     lc_fail "LS-FID-TABLE: one process was refused (errno $sne) after only $sn opens of $sopens, one fid each; its share is 1024 fids"
 }
@@ -100,7 +103,10 @@ if {$sle != 37} {
     lc_fail "LS-FID-TABLE: at the share a lock answered errno $sle; a lock that cannot reach the file answers ENOLCK (37)"
 }
 if {$soe != 24} {
-    lc_fail "LS-FID-TABLE: with $sn descriptors open and a lock refused, an open for writing answered errno $soe; a process at its share gets EMFILE (24)"
+    lc_fail "LS-FID-TABLE: with $sn descriptors open and a lock refused, $son more opens for writing ended with errno $soe; a process at its share gets EMFILE (24)"
+}
+if {$son != 1} {
+    lc_fail "LS-FID-TABLE: after the refused lock $son opens for writing fitted, not the one whose fid the lock gave back: with 0 the lock kept its owner's fid or a lookup took one of its own, with more it was not the share that refused the lock"
 }
 if {![info exists sre]} {
     lc_fail "LS-FID-TABLE: the share leg never said how its reopen after 8 closes went"

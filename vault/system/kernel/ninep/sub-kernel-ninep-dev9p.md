@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## ENFILE crosses the walk by value (FT-2, 2026-11-30)
 
@@ -30,6 +30,14 @@ limit gives the parked ones back and waits for the closer's push before `ENFILE`
 
 A walk past its Proc's fid share (FT-3a2, ARCH 21.12 part 5) is `-P9_E_MFILE` and crosses
 the same way as `EMFILE` (24); `_Static_assert(P9_E_MFILE == T_E_MFILE)` pins it.
+dev9p has `Dev.lends` ([[sub-kernel-dev]]), so a lookup through a mounted 9P tree walks
+from the mount source's fid and binds none: at the share a `stat` below a mount succeeds,
+and an open there needs one free slot, its own
+(`dev9p.lookup_through_a_mount_at_the_share`). `dev9p_lends` says no once the server has
+gone (`p9_client_is_gone`, which asks the transport). A death does not empty the Larder, so
+without the clone, whose walk fails with `EIO` and latches the session dead, a `stat` through
+the mount would be answered from the cache, for as long as nothing else used the session
+(`dev9p.lookup_through_a_mount_of_a_dead_session`, whose server goes unannounced).
 
 The directory fids this Dev parks are the kernel's (FT-3a3, ARCH 21.12 part 7): `dev9p_close`
 enters and parks the fid in one step (`p9_client_dirfid_put`, which uncharges its walker); a
@@ -58,7 +66,8 @@ until then). Any other open answers its own fid.
   `lock_gen` and `lock_ident`, so `lock_ident` costs no wire. A mint that fails
   after the bind clunks the fid (`co_abandon`, `co_mint_fail`).
 - **Loose** (operator vote B1, the SYSTEM mount). The mint binds nothing, so its
-  open stays wire-free. It keeps `co_start` (a reference on the run's base),
+  open stays wire-free. It keeps `co_start` (a reference on the run's base; of a lent base, on its lender, since the
+  handover makes a keep of it: `dev9p.open_through_a_mount_keeps_its_source`),
   `co_names` (packed, each a u16 LE length and its bytes; `co_nname`,
   `co_names_len`) and the generation `larder_attr_gen` knows. A file with no
   known generation is not minted loose: the normal path opens it. The budget
@@ -1057,8 +1066,10 @@ entry stands (`ExternalReuse`: the `reuse_external` cfg green,
 `dev9p_weft_try_write`/`_read`: ACQUIRE-load `p->weft`; below the hybrid
 threshold or outside the ring → 0 (byte-copy fallback);
 `weft_binding_validate_rw` (the I-30 validator-once over the kernel-private
-ring view) → `p9_client_weftio(WRITE/READ)`. A weft failure returns -1
-(dead flow), never a silent fallback. On the read arm the syscall handler
+ring view) → `p9_client_weftio(WRITE/READ)`. A failure is the negative errno the
+byte-copy path would give (`dev9p_wire_errno`), never a silent fallback: the server's
+own, such as netd's EPIPE on a connection that sends no more, or EIO for a dead session
+and for a count past the request (`9p_client.weft_sync_says_the_servers_errno`). On the read arm the syscall handler
 does NO uaccess_store — netd already wrote the guest's shared mapping.
 The binding lifetime rests on: every reader holds a Spoor ref, and
 `dev9p_close` (the last ref) is therefore excluded while any reader runs.
