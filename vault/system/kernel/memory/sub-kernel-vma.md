@@ -98,12 +98,11 @@ place, one the range lies strictly inside is cut into a head (the original
 struct, shrunk) and a tail piece (the ONE allocation), holes are fine, and a
 range that maps nothing answers 0. `payer` names the Proc whose eager charges
 may be refunded (NULL settles none); `extra_vmas` reserves I-32 headroom for
-mappings the caller will insert itself; `*out_dead` (mandatory) receives the
-chain, on `deferred_free_next`, of Burrows whose last mapping went, for
-`burrow_free_deferred` AFTER the unlock. It speaks errno (`-T_E_INVAL` /
+mappings the caller will insert itself; `*gone` (mandatory, a `struct vma_gone`)
+receives the Burrows whose last mapping went and the claims that ended, for
+`vma_gone_finish` AFTER the unlock. It speaks errno (`-T_E_INVAL` /
 `ACCES` / `NOMEM`); `vma_replace_range_in` gained the same `payer` and returns
-its detach's errno; and `vma_drain_in` hands `burrow_free_deferred` its whole
-chain in one call (the function walks `deferred_free_next` itself since B-1a').
+its detach's errno; and `vma_drain_in` finishes everything it removed in one call.
 
 `vma_args_ok` answers the rejections below without allocating, so a caller can
 tell a refused shape from a slab shortfall, `vma_alloc`'s other NULL. `burrow_map_in`
@@ -317,9 +316,10 @@ pieces among themselves, the last piece with the right neighbour -- wherever
 `reprotect_mergeable` holds: same Burrow, adjacent, same `prot` and `flags`
 (so the same ceiling and the same COW bit), contiguous `burrow_offset`, and
 never a `SHARED_IN` mapping (its exact geometry is what the sharer's detach
-matches). The merge drops the absorbed VMA through `vma_free_deferred(b,
-NULL)`; its neighbour still maps the same Burrow, so that drop can never be
-the last, and the "owes a free" return is an extinction rather than a leak.
+matches), nor two with a claim each. The merge drops the absorbed VMA through
+`vma_free_deferred` with a record of its own; its neighbour still maps the same
+Burrow under the same claim, so that drop can never be the last of either, and
+anything left in the record is an extinction rather than a leak.
 
 **The PTE uninstall is the caller's half of the contract, and it runs FIRST.**
 `burrow_protect_in` ([[sub-kernel-burrow]]) is precheck ->
@@ -370,7 +370,9 @@ there, in the hold of `as->lock` that made the mapping, with a claim the caller 
 lock. That order is also how `vma_alloc` knows to use the wide descriptor: the Burrow has been
 claimed. A piece that a cut leaves behind the hole shares the hold (`vma_alloc_piece`, which makes
 every cut's piece), and two mappings with different holds never merge. A fork refuses every kind that
-has one.
+has one. No kind that a protect admits has a claim today, so nothing reaches either rule through a
+call; `vma.pieces_share_a_claim` maps eager anonymous memory twice, with a claim each, and asks both:
+a cut that is refused its second piece gives the first one's share back, and the two stay two.
 
 **What a removal leaves.** An account may not be touched under `as->lock`, and a Burrow's free may
 sleep. So a removal adds both to a `struct vma_gone` of its caller's: the Burrows that lost their
@@ -480,14 +482,12 @@ drops the mapping ref UNDER the lock -- its settled form,
 `vma_free_settled_deferred`, takes the eager I-32 charge record inside that same
 drop (`burrow_release_mapping_settled_deferred`; neither form frees) -- but hands
 the caller the
-Burrow that still owes a physical free, to pass to `burrow_free_deferred` AFTER
-the unlock. `vma_drain_in` collects the dead Burrows on a `deferred_free_next`
-stack and drains it past `spin_unlock`; `vma_detach_range_in` and
-`vma_replace_range_in` return the CHAIN of dead Burrows a range drops through a
-MANDATORY `out_dead` / `out_free` (a NULL would LEAK them — the slab slot, the
+Burrow that still owes a physical free, in the caller's `struct vma_gone`, to
+finish with `vma_gone_finish` AFTER the unlock. `vma_drain_in` finishes its own
+past `spin_unlock`; `vma_detach_range_in` and `vma_replace_range_in` add what a
+range drops to a MANDATORY `gone` (a NULL would LEAK it — the slab slot, the
 pagemap, the pinned Spoor — which F7 judged strictly worse than the
-inline-free-under-lock it replaced, so both fail loud), and
-`burrow_free_deferred` walks the chain itself.
+inline-free-under-lock it replaced, so both fail loud).
 The same hazard surfaced at a fourth site: F1 deferred the three teardown paths,
 F5 caught the split's replace-free. It is latent today only because `/bin` execs
 come from the non-sleeping devramfs; it becomes live for a 9P-paged exec text
@@ -606,7 +606,7 @@ holds every survivor's `burrow_offset + (va - vaddr_start)` invariant across a
 cut and decides every refusal in phase 1 (a refusal after the uninstall costs a
 re-fault; one after a release costs an orphan); that any path freeing a Burrow under
 `as->lock` routes through the deferred free (a FILE Burrow's `spoor_clunk`
-sleeps) and never drops the `out_free` it is handed; and that every new mutator
+sleeps) and never drops the `gone` it is handed; and that every new mutator
 takes `as->lock` — the header will not tell you to.
 
 Since B-1a, five more: that `vma_reprotect_precheck_in` refuses exactly the

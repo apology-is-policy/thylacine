@@ -22,6 +22,23 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 20:15Z-20:24Z): round 2's leftovers (S29-464)
+
+- **An order that no figure shows.** An account must pay until the pages have gone, and every test
+  compared the sums before a call with the sums after it, which are the same in either order. The
+  kernel now has a test hook at the refund itself: it reads how many buffers live at that moment.
+  Fourteen ways to let go are asked, and eleven more planted faults wait for the boot, nine of
+  them such a swap.
+- Reading each of those places for the hook turned up one more: a DMA mapping that is refused gave
+  its claim back before it let go of the handle it had borrowed. Turned round.
+- **Two guards nothing reaches got a test of their own**, with eager memory claimed by hand: a cut
+  whose second piece is refused, and two neighbours with a claim each. On the host, with the real
+  `vma.c`: green, and red without either guard.
+- The hook's first host run stopped at once: before there is a current thread, "nobody is watching"
+  and "no thread" are the same NULL. It asks for a reader first now.
+- `vma_free_freed`, whose answer nobody read, is gone. **Nothing here has booted.**
+
+---
 ## 2026-12-24 (corona, 19:49Z-20:14Z): round 2 finds a hole in main, and vouchers begin
 
 - **Round 2 found nothing wrong with the claims and one P0 beside them, on main since 387ffcd82**

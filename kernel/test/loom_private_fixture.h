@@ -518,7 +518,7 @@ static const char *loom_private_fixture(void) {
     LP_CHECK(!p->as->private_rings,
              "the image pin is released at retirement even when the ring lives");
     // The detach must be the CHARGE-SETTLING one. burrow_unmap passes no payer,
-    // so it reaches vma_free_freed and settles nothing: the last mapping would
+    // so it reaches vma_free and settles nothing: the last mapping would
     // free the ring and leave the recorded backing charged forever, and this
     // leg's closing assertion would fail for a reason that has nothing to do
     // with the retirement under test (astra, yip 0161 note 32). burrow_unmap's

@@ -26,6 +26,7 @@
 #include <thylacine/extinction.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
+#include <thylacine/retain.h>
 #include <thylacine/spoor.h>
 #include <thylacine/thread.h>
 #include <thylacine/vivarium.h>
@@ -414,6 +415,44 @@ void test_dma_each_remover_settles(void) {
     if (p) test_proc_free_drained(p);
     if (mine) account_unref(mine);
     TEST_ASSERT(error == NULL, error);
+    TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
+}
+
+// An account pays until the pages have gone: at the refund there is no buffer left, whichever
+// was the last to keep it. The figures before and after are the same in either order.
+enum { LAST_CLOSE, LAST_DETACH, LAST_HANDLE_AT_EXIT, LAST_MAPPING_AT_EXIT, LASTS };
+void test_dma_retention_ends_last(void) {
+    static const char *const made_of[LASTS] = {
+        "a handle, closed", "a mapping, detached", "a handle and a Proc that ends",
+        "a mapping and a Proc that ends" };
+    static const char *const late[LASTS] = {
+        "a close frees the buffer before its price goes back",
+        "a detach frees it before", "a table's end frees it before", "a space's end frees it before" };
+    const u64 at = EXEC_USER_BURROW_BASE + 0x200000ull;
+    struct test_retained was = test_retained_now();
+    for (u32 last = 0; last < LASTS; last++) {
+        u64 none = kobj_dma_live_count();
+        struct Proc *p = proc_alloc();
+        bool ok = p && test_proc_own_account(p);
+        if (p) p->caps = CAP_HW_CREATE;
+        hidx_t h = -1;
+        if (ok && (last == LAST_CLOSE || last == LAST_HANDLE_AT_EXIT)) {
+            struct KObj_DMA *kd = kobj_dma_create(TEST_DMA_SIZE_4PAGE, NULL);
+            h  = kd ? handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd) : -1;
+            ok = h >= 0;
+            if (kd && !ok) kobj_dma_unref(kd);
+        } else if (ok) {
+            ok = dma_mapped_alone(p, at);
+        }
+        ok = ok && test_proc_retains(p) == 4u && kobj_dma_live_count() == none + 1u;
+        (void)retain_watch_for_test(kobj_dma_live_count);
+        if (ok && last == LAST_CLOSE)  ok = handle_close(p, h) == 0;
+        if (ok && last == LAST_DETACH) ok = sys_burrow_detach_for_proc(p, at, TEST_DMA_SIZE_4PAGE) == 0;
+        if (p) test_proc_free_drained(p);
+        u64 seen = retain_watch_for_test(NULL);
+        TEST_ASSERT(ok, made_of[last]);
+        TEST_EXPECT_EQ(seen, none, late[last]);
+    }
     TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
 }
 

@@ -84,7 +84,8 @@ same session with the owner stamped in. There the owner is the seat service with
 compositor, because nobody's stripes read 0 as the session's do, and the relay must not
 take the one for the other.
 
-**Who pays while it crosses (MM-2, 2026-12-24).** A registration is a claim on the sharer's account
+**Who pays while it crosses (MM-2, 2026-12-24).** Wherever the last pin or mapping goes, its pages
+go before their price (`weft.retention_ends_last`). A registration is a claim on the sharer's account
 ([[sub-kernel-retention]]); without memory to record it, there is no share. `weft_share_claim_from`
 answers with that claim named, under the registry's lock, for its owner may be gone after. The
 caller settles it once it has claims of its own, or once it has let the Burrow go. A map makes two

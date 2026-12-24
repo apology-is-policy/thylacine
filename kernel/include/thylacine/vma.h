@@ -225,16 +225,12 @@ struct Vma *vma_alloc_guard(u64 vaddr_start, u64 vaddr_end);
 // + next/prev != NULL detection).
 void vma_free(struct Vma *v);
 
-// vma_free, additionally reporting whether releasing this mapping was the drop
-// that freed the Burrow's pages (#130 -- see burrow_unref_freed). False for a
-// VMA with no Burrow.
-bool vma_free_freed(struct Vma *v);
-
 // D-3c F1: vma_free that DEFERS the Burrow free. Frees the Vma struct and drops
 // the mapping ref, but leaves the Burrow's own free in *gone instead of doing it
 // inline -- so a caller holding as->lock can do it AFTER the unlock (the FILE
-// arm's spoor_clunk may sleep) -- and the mapping's claim beside it. Answers what
-// vma_free_freed does. A mapping with a claim of its own is freed only by this.
+// arm's spoor_clunk may sleep) -- and the mapping's claim beside it. Answers whether
+// this mapping was the Burrow's last reference. A mapping with a claim of its own is
+// freed only by this.
 bool vma_free_deferred(struct Vma *v, struct vma_gone *gone);
 
 

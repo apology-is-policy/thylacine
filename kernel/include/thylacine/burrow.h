@@ -984,13 +984,12 @@ int burrow_unmap(struct Proc *p, u64 vaddr, size_t length);
 s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
 #endif // KERNEL_TESTS
 
-// burrow_unmap against an address space the caller names rather than a Proc's
-// current one: a caller that resolved the space under g_proc_table_lock and
-// holds its lock keeps working on THAT space after an exec swaps the Proc's
-// pointer. Caller holds as->lock.
+// burrow_unmap against an address space the caller names, whose lock it holds.
 int burrow_unmap_in(struct AddrSpace *as, u64 vaddr, size_t length);
 // The same, leaving the Burrow's free and the mapping's claim in *gone, for the caller to
-// finish after the unlock (vma.h): the only one for a mapping that has a claim.
+// finish after the unlock (vma.h): the only one for a mapping that has a claim. The space is
+// named because the reaper found it under g_proc_table_lock, and an exec may have moved the
+// Proc to another since.
 int burrow_unmap_gone_in(struct AddrSpace *as, u64 vaddr, size_t length,
                          struct vma_gone *gone);
 

@@ -87,6 +87,10 @@ u64 retain_over_limit(void);        // claims a limit would have refused, since 
 void retain_live_for_test(u64 *units, u64 *members, u64 *holds);
 // List entries that this thread's claims and settles have looked at since the last call with true.
 u64  retain_walked_for_test(bool begin);
+// `read` is called at every refund this thread makes, under the account tree lock, until the
+// next call, which answers the highest reading.
+#define RETAIN_NO_REFUND (~0ull)
+u64  retain_watch_for_test(u64 (*read)(void));
 #endif
 
 #endif // THYLACINE_RETAIN_H

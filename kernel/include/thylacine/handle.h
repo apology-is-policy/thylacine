@@ -397,7 +397,8 @@ void   handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
                                rights_t rights, void *obj, bool cloexec);
 // The same for an object that a slot has a claim on (retain.h; a DMA buffer), which the caller
 // took with handle_claim before its locks: false for want of memory. handle_unclaim gives it
-// back, once the object has been let go or while the caller still has it to use.
+// back, and reads the object for it, so only while the caller still holds a reference. A
+// caller that lets the object go names the claim first and settles it after (retain.h).
 bool   handle_claim(struct Proc *p, enum kobj_kind kind, void *obj);
 void   handle_unclaim(struct Proc *p, enum kobj_kind kind, void *obj);
 void   handle_install_claimed(struct Proc *p, hidx_t h, enum kobj_kind kind,

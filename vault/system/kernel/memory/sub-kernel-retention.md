@@ -136,7 +136,18 @@ ancestors. Not measured.
 Round 1 (2026-12-24, steps (a) and (b), read only) found one P0, one P2 and six P3: a narrowed
 driver's handle commit reached an install that refuses claimed memory, a merge's doing; removing a
 mapping searched a list; and smaller ones of order and of tests. All are answered, and the mapping's
-side was rebuilt for it, so round 2 is owed; see the row in `docs/AUDIT-TRIGGERS.md`.
+side was rebuilt for it. Round 2 (the same day, on the rebuilt side, with the real `vma.c` under a
+fuzzer on the host) found nothing wrong with a claim, and a stop of the machine beside it that is
+older than claims ([[sub-kernel-vma]]). It asked for the tests below.
+
+**The refund comes after the pages, and a test reads it there.** The figures before a call and after
+it are the same in either order, so no comparison of them can see one that is wrong.
+`retain_watch_for_test(read)` calls `read` at each refund the thread makes and answers the highest
+reading. `dma_map.retention_ends_last` asks it of a close, a detach and both halves of a Proc's end;
+`weft.retention_ends_last` of a share that is withdrawn, a dead owner's, a map refused for want of
+memory or by the client's limit, a binding's pin and a mapping that outlives its binding;
+`weft.reap_settles_retention` of the reaper; `loom.buffer_pays_retention` and its private twin of a
+table that is cleared.
 
 On the host the claim, the accountant and `test_retain.c` run under ASan and UBSan with a lock that
 refuses nesting, allocation and freeing inside; 300 random runs over 14 accounts and 5 objects

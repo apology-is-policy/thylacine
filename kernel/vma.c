@@ -199,47 +199,35 @@ struct Vma *vma_alloc_guard(u64 vaddr_start, u64 vaddr_end) {
     return v;
 }
 
-bool vma_free_freed(struct Vma *v) {
+void vma_free(struct Vma *v) {
     if (!v)                     extinction("vma_free(NULL)");
     if (v->magic != VMA_MAGIC)  extinction("vma_free of corrupted/already-freed Vma");
     if (v->next || v->prev)     extinction("vma_free of Vma still in a list");
 
-    // Release the BURROW mapping ref. burrow_release_mapping may free the BURROW
-    // if both handle_count and mapping_count reach zero (see
-    // specs/burrow.tla).
-    //
-    // #130: report whether THIS release was the one that freed the pages. I-32
-    // charges occupancy, so the uncharge belongs to the drop that ends the
-    // occupancy -- and which drop that is cannot be known before the fact: a
-    // Loom's registered buffer, a Loom's ring, and a Weft share all hold a
-    // handle_count ref that can outlive the VMA, so tearing the VMA down is not
-    // the same event as freeing the pages. The caller (which knows what it
-    // charged) pairs its uncharge to this bool.
+    // The mapping reference may be the Burrow's last (specs/burrow.tla). Nothing is
+    // uncharged here: a caller that paid for the mapping settles that itself, or removes it
+    // by the deferred form.
     // What is freed inline is under a lock that a claim may not be settled in: a piece that
     // was not needed is one of several, and burrow_unmap is for mappings without a claim.
     struct retain_hold *owed = NULL;
     retain_hold_drop(vma_hold(v), &owed);
     if (owed) extinction("vma_free of a mapping whose claim ends with it");
-    bool freed = false;
     if (v->burrow) {
-        freed = burrow_release_mapping_freed(v->burrow);
+        (void)burrow_release_mapping_freed(v->burrow);
         v->burrow = NULL;
     }
 
     kmem_cache_free(kmem_cache_of(v), v);
     __atomic_fetch_add(&g_vma_freed, 1u, __ATOMIC_RELAXED);
-    return freed;
 }
 
-void vma_free(struct Vma *v) { (void)vma_free_freed(v); }
-
-// D-3c F1: the deferred twin of vma_free_freed. Drops the mapping ref via
+// D-3c F1: the deferred twin of vma_free. Drops the mapping ref via
 // burrow_release_mapping_settled_deferred (which does NOT free, and settles
 // `payer`'s charge record in the same hold when the drop qualifies -- AS-R9),
 // frees the Vma struct, and adds what is left to *gone, which the caller finishes
 // AFTER dropping as->lock -- the FILE arm's spoor_clunk may sleep, and a sleeping
-// free under a spinlock is the lock-across-sleep extinction. It answers what
-// vma_free_freed does, for the I-32 uncharge (which stays under the lock -- only
+// free under a spinlock is the lock-across-sleep extinction. It answers whether
+// this drop was the Burrow's last, for the I-32 uncharge (which stays under the lock -- only
 // the physical free moves out). `payer` is the exact AddrSpace
 // incarnation that paid, or NULL to settle nothing (vma_free_deferred);
 // *out_refund is the pages to refund outside the Burrow's leaf lock (the caller

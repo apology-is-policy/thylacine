@@ -38,7 +38,17 @@ static u64 g_units_live, g_members_live, g_holds_live;
 static u64 g_walked;                // memberships that one thread's claims have looked at
 static struct Thread *g_walker;
 #define WALKED() do { if (g_walker == current_thread()) g_walked++; } while (0)
+static u64 (*g_watched)(void);      // read at each refund by one thread
+static struct Thread *g_watcher;
+static u64 g_seen;
+static void refunded(void) {
+    if (!g_watched || g_watcher != current_thread()) return;
+    u64 now = g_watched();
+    if (g_seen == RETAIN_NO_REFUND || now > g_seen) g_seen = now;
+}
+#define REFUNDED() refunded()
 #else
+#define REFUNDED() ((void)0)
 #define LIVE(counter, d) ((void)0)
 #define WALKED() ((void)0)
 #endif
@@ -239,6 +249,7 @@ void retain_settle(struct retain_claim *c) {
         gone = m;
         left++;
         account_retain_refund(up, u->pages);
+        REFUNDED();
     }
     account_tree_unlock(irq);
     members_free(gone);
@@ -317,6 +328,14 @@ u64 retain_walked_for_test(bool begin) {
     g_walked = 0;
     g_walker = begin ? current_thread() : NULL;
     return walked;
+}
+u64 retain_watch_for_test(u64 (*read)(void)) {
+    u64 seen  = g_seen;
+    g_watcher = NULL;
+    g_seen    = RETAIN_NO_REFUND;
+    g_watched = read;
+    if (read) g_watcher = current_thread();
+    return seen;
 }
 void retain_live_for_test(u64 *units, u64 *members, u64 *holds) {
     *holds = __atomic_load_n(&g_holds_live, __ATOMIC_RELAXED);

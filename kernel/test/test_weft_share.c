@@ -39,6 +39,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/proc.h>
+#include <thylacine/retain.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
 #include <thylacine/weft.h>
@@ -1455,6 +1456,74 @@ void test_weft_map_pays_retention(void) {
     TEST_ASSERT(none, "no claim, record or account is left");
 }
 
+// Wherever the share, the binding or the client's mapping is the last to keep the buffer, its
+// pages go first and their price after.
+static u64 pay_share_alone(struct Proc *server) {        // the share alone keeps it
+    u64 id = pay_share(server, false);
+    if (!id) return 0;
+    spin_lock(&server->as->lock);
+    int rc = burrow_unmap(server, WEFT_TEST_VA, 2u * PAGE_SIZE);
+    spin_unlock(&server->as->lock);
+    return rc == 0 ? id : 0;
+}
+enum { LAST_WITHDRAWN, LAST_OWNER, LAST_REFUSED, LAST_LIMIT, LAST_PIN, LAST_MAPPING, LASTS };
+static const char *retention_ends_last(const struct share_pay *f, struct dev9p_priv *priv) {
+    static const char *const late[LASTS] = {
+        "a withdrawn share's pages go before their price", "a dead owner's share's do",
+        "a map refused for want of memory lets go first", "a map past the limit does",
+        "a binding's pin goes first", "a mapping that outlives its binding does" };
+    struct Proc *s = f->server, *c = f->client;
+    for (u32 last = 0; last < LASTS; last++) {
+        u64 none = kobj_dma_live_count(), id = pay_share_alone(s);
+        if (!id || kept(f->maker) != 2u) return "a buffer that its share alone keeps";
+        s64 va = 0;
+        u32 count = c->as->shared_map_pages;
+        if (last >= LAST_PIN) {
+            va = weft_map_claimed(c, priv, id, 0, 0);
+            if (va <= 0 || !priv->weft) return "mapped";
+        }
+        if (last == LAST_PIN && sys_burrow_detach_for_proc(c, (u64)va, 2u * PAGE_SIZE)) return "detached";
+        if (last == LAST_MAPPING) {
+            struct weft_binding *b = priv->weft;
+            priv->weft = NULL;
+            weft_reap_unregister(b);
+            weft_binding_release(b);
+        }
+        (void)retain_watch_for_test(kobj_dma_live_count);
+        bool ok = true;
+        switch (last) {
+        case LAST_WITHDRAWN: ok = weft_share_unregister(s, id) == 0; break;
+        case LAST_OWNER:     weft_share_release_owner(s); break;
+        case LAST_REFUSED:
+            kmem_cache_test_refuse("retain_hold", 0);
+            ok = weft_map_claimed(c, priv, id, 0, 0) == -T_E_NOMEM && kmem_cache_test_refused();
+            break;
+        case LAST_LIMIT:
+            c->as->shared_map_pages = PROC_SHARED_MAP_MAX_PAGES;
+            ok = weft_map_claimed(c, priv, id, 0, 0) == -1;
+            c->as->shared_map_pages = count;
+            break;
+        case LAST_PIN:       pay_close(priv, c); break;
+        default:             ok = sys_burrow_detach_for_proc(c, (u64)va, 2u * PAGE_SIZE) == 0; break;
+        }
+        u64 seen = retain_watch_for_test(NULL);
+        if (!ok || kept(f->maker) || kept(f->taker)) return "let go of, and nobody pays";
+        if (seen != none) return late[last];
+    }
+    return NULL;
+}
+void test_weft_retention_ends_last(void) {
+    struct share_pay f;
+    struct dev9p_priv *priv = share_pay_begin(&f) ? pay_priv(f.server) : NULL;
+    const char *error = priv ? retention_ends_last(&f, priv) : "two Procs and their accounts";
+    (void)retain_watch_for_test(NULL);
+    if (priv && priv->weft) pay_close(priv, f.client);
+    if (f.server) weft_share_release_owner(f.server);
+    bool none = share_pay_end(&f);
+    TEST_ASSERT(error == NULL, error);
+    TEST_ASSERT(none, "no claim, record or account is left");
+}
+
 // The reaper takes a dead server's buffer away: from a weave's client the mapping too, from
 // a GPU buffer's the pages under it. Either way nobody pays for the buffer any more, and the
 // zero pages put in its place are the client's private memory, which no claim is for.
@@ -1475,8 +1544,12 @@ static const char *reap_retention(const struct share_pay *f, struct dev9p_priv *
     reap_fake_session_kill();
     u64 now = 7000ull * 1000 * 1000, live = kobj_dma_live_count();
     MR(weft_reap_sweep_for_test(now) == 0 && kept(f->taker) == 2u, "within the grace the client pays");
-    MR(weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 1) == 1, "reclaimed");
+    (void)retain_watch_for_test(kobj_dma_live_count);
+    int swept = weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 1);
+    u64 seen = retain_watch_for_test(NULL);
+    MR(swept == 1, "reclaimed");
     MR(kobj_dma_live_count() == live - 1 && kept(f->taker) == 0u, "the buffer and its price are gone");
+    MR(seen == live - 1, "the buffer first");
     MR((vma_lookup(c, (u64)va) != NULL) == gpu_bo, "a GPU buffer's address stays mapped");
     pay_close(priv, c);
     MR(kept(f->taker) == 0u && account_unpaired() == f->was.unpaired, "and the close settles nothing twice");

@@ -60,7 +60,7 @@ Proc to another by the time it unmaps.
 mapping's claim to the caller, after the unlock ([[sub-kernel-vma]]). It is the only form for a
 mapping that has a claim: the other two free inline, and stop the machine at one.
 `burrow_map_fixed(p, ..)` / `burrow_map_fixed_in(as, exempt, payer, v, vaddr,
-length, prot, burrow_offset, &out_free)` place a mapping at a caller-chosen
+length, prot, burrow_offset, &gone)` place a mapping at a caller-chosen
 address over whatever is there (the MAP_FIXED primitive; since B-1a'
 [[sub-kernel-vma]]'s range detach followed by an insert, so the wrapper owns
 only the address arithmetic and answers `-T_E_*`; the PTE teardown that used to
@@ -106,8 +106,8 @@ Burrow that still owes its physical free, collected on a `deferred_free_next`
 stack and passed to `burrow_free_deferred` after the unlock. (The unsettled
 `burrow_release_mapping_deferred` went with AS-R9: every deferred mapping drop
 is this one.) The full mechanism —
-the `out_free` out-parameter every teardown path must thread and must never drop
-(a NULL `out_free` would leak the chain) — lives on [[sub-kernel-vma]].
+the `struct vma_gone` that every teardown path must thread and must never drop
+(a NULL would leak what is in it) — lives on [[sub-kernel-vma]].
 `burrow_free_deferred(v)` frees `v` and every Burrow chained behind it on
 `deferred_free_next` (B-1a': a range detach drops several last refs in one
 locked pass), NULL-safe, unlinking as it goes.

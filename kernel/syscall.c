@@ -993,8 +993,8 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     // Create the Burrow. handle_count=1 is the construction reference.
     struct Burrow *b = burrow_create_dma(kd);
     if (!b) {
-        retain_hold_put(hold);
         handle_put(&hh);
+        retain_hold_put(hold);
         return -1;
     }
 
@@ -1013,8 +1013,8 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     if (rc < 0) {
         burrow_unref(b);
         spin_unlock(&p->as->lock);
-        retain_hold_put(hold);
         handle_put(&hh);
+        retain_hold_put(hold);
         return -1;
     }
     vma_retain_in(p->as, vaddr, b, hold);

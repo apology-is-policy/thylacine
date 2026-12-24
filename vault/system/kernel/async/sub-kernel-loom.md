@@ -1094,7 +1094,9 @@ an exec never refunds against the successor's space (the audit's F4;
   re-registration can empty the slot while the operation keeps the pages. Whoever drops a pin puts
   its share after the drop (`loom_drop_pin_settling`, `loom_private_drop_buffer`). A pin whose share
   is lost keeps an account charged for ever, and one that puts a share it never got settles
-  somebody else's.
+  somebody else's. The two
+  functions that drop a pin put its share after it, so a cleared table is charged until the memory
+  is gone; `loom.buffer_pays_retention` and its private twin read the count at the refund.
 - **A registered buffer must stay contiguous-by-type.** The single-base kernel
   address is only valid because the region is one physical chunk; admitting a
   scatter-gather type without making the address computation walk chunks yields

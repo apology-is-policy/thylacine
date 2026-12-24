@@ -36,6 +36,7 @@
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
+#include <thylacine/retain.h>
 #include <thylacine/sched.h>   // sched() -- cooperative yield to the SQPOLL kthread
 #include <thylacine/spoor.h>   // Spoor.ref -- the register rollback observation
 #include <thylacine/thread.h>  // THREAD_SLEEPING -- the F2 park observation
@@ -2525,6 +2526,7 @@ void test_loom_regbuf_foreign_charge_not_refunded(void) {
 // one that made it: SHARED-MEMORY-ACCOUNTING.md section 16.
 // Two slices of one shared-in region, its maker gone and its mapping too: the table alone
 // keeps it, and is charged for the whole of it, once. `priv` runs it on a private ring.
+static u64 burrows_live(void) { return burrow_total_created() - burrow_total_destroyed(); }
 static const char *loom_buffer_retention(bool priv) {
     const char *error = NULL;
     struct test_retained was = test_retained_now();
@@ -2570,7 +2572,12 @@ static const char *loom_buffer_retention(bool priv) {
     RB(!sys_burrow_detach_for_proc(maker, (u64)va, len) && !sys_burrow_detach_for_proc(p, at, len),
        "both mappings gone");
     RB(kept(mine) == 4u, "what the table keeps is still paid for");
-    RB(!reg(l, p, two, 0) && kept(mine) == 0u, "until the table is cleared");
+    u64 live = burrows_live();
+    (void)retain_watch_for_test(burrows_live);
+    rc = reg(l, p, two, 0);
+    u64 seen = retain_watch_for_test(NULL);
+    RB(!rc && kept(mine) == 0u, "until the table is cleared");
+    RB(seen == live - 1u, "which frees the memory before its price goes back");
     va = sys_burrow_attach_for_proc(p, PAGE_SIZE);
     RB(va > 0, "a page of its own");
     struct loom_buf_reg own = { (u64)va, PAGE_SIZE };

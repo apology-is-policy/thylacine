@@ -1432,7 +1432,8 @@ staging buffers are private by construction. Three shared concerns:
   record alone; the import's is its new handle's. Every call that removes a mapping ends in
   `vma_gone_finish`, which frees what lost its last mapping and then settles the claims that ended
   with it ([[sub-kernel-vma]]). `dma_map.each_remover_settles` asks it of a detach, a munmap and both
-  kinds of MAP_FIXED.
+  kinds of MAP_FIXED. That order includes the call's own reference: a DMA mapping that is refused lets
+  go of the handle it borrowed before it gives the claim back.
 
 ### Detach admission is decided by identity (2026-09-16)
 
