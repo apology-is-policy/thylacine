@@ -4082,6 +4082,8 @@ struct test_case g_tests[] = {
                                        test_p9_closer_refused_op_wait_ends_for_a_caught_note, false, NULL },
     { "p9_closer.refused_flush_gives_up_its_place",
                                        test_p9_closer_refused_flush_gives_up_its_place, false, NULL },
+    { "p9_closer.refused_job_waits_for_no_close",
+                                       test_p9_closer_refused_job_waits_for_no_close, false, NULL },
     { "p9_closer.refused_ring_op_may_be_sent_again",
                                        test_p9_closer_refused_ring_op_may_be_sent_again, false, NULL },
     { "sys_walk_open.max_length_name_nul_terminated",

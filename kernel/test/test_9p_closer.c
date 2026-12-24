@@ -3430,6 +3430,55 @@ void test_p9_closer_refused_flush_gives_up_its_place(void) {
     TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "the close reports nothing lost");
 }
 
+// A closer's own flush, refused for good, is behind no close: the one it serves
+// is not done before it answers. It fails, its open file keeps the error, and
+// the closer goes on.
+void test_p9_closer_refused_job_waits_for_no_close(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct wbc w = {0};
+    bool opened = wbc_open(&w), owed = false, queued = false;
+    u64  waits0 = closer_now().room_waits;
+    u32  staged = 1;
+    int  frc    = 1;
+    if (opened) {
+        g_t1_spoor = w.f;
+        owed = rr_owe(w.a, P9_TWRITE, /*for_good=*/true);
+    }
+    if (owed) {
+        u64 pend0 = closer_now().pending;    // the job: as in the test above
+        if (test_dying_start(&g_wbc_thread, rf_lock_release, NULL, /*dead_now=*/true)) {
+            TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
+            test_dying_reap(&g_wbc_thread);
+        }
+        queued = closer_now().pending == pend0 + 1u;
+    }
+    rr_gate_open();
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    bool quiet = closer_quiet();
+    u64  waits = closer_now().room_waits;
+    struct srv_rec rec = g_rec_a;
+    if (quiet) {
+        if (w.f) {
+            struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
+            spin_lock(&p->wb_lock);
+            staged = p->wb_len;
+            spin_unlock(&p->wb_lock);
+            frc = dev9p.fsync(w.f, 0);
+            (void)wbc_fd_close(w.f);
+        }
+        g_rec_a.room_type = 0;
+        wbc_end(&w);
+    }
+
+    TEST_ASSERT(opened && owed, "a staged file on a session with a close owed");
+    TEST_ASSERT(queued, "and a job behind it that flushes the open");
+    TEST_ASSERT(quiet, "the closer does not wait for the close it serves");
+    TEST_EXPECT_EQ(waits, waits0, "nor for another");
+    TEST_EXPECT_EQ((u64)rec.nroom_refused, 1ull, "the run was sent once, and refused");
+    TEST_EXPECT_EQ((u64)staged, 0ull, "it is given up");
+    TEST_EXPECT_EQ((u64)(s64)frc, (u64)(s64)-T_E_NOSPC, "and the next fsync says so");
+}
+
 // A ring's op has no thread to wait: behind such a close it is told to try
 // again, and with none owed the server's ENOSPC is its answer.
 void test_p9_closer_refused_ring_op_may_be_sent_again(void) {

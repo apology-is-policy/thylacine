@@ -2335,6 +2335,7 @@ void test_p9_closer_refused_op_gets_itself_a_closer(void);
 void test_p9_closer_refused_op_outlasts_another_sessions_refusals(void);
 void test_p9_closer_refused_op_wait_ends_for_a_caught_note(void);
 void test_p9_closer_refused_flush_gives_up_its_place(void);
+void test_p9_closer_refused_job_waits_for_no_close(void);
 void test_p9_closer_refused_ring_op_may_be_sent_again(void);
 void test_sys_walk_open_max_length_name_nul_terminated(void);
 void test_spoor_transport_init_destroy(void);
