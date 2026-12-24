@@ -30,7 +30,7 @@ needed the operator.
 - **The selection**, 86f5cd28d: drag, double click for a word, triple for a line, a drag held at the edge goes on through the history, a click places Normal mode's caret, an object's menu opens when the button comes up. `usr/halcyond/src/mouse.rs` serves the tiles and the console.
 - **What was pressed on is what is selected**: output goes on under a held button, so the press freezes the view unseen and a drag begins in that. The first plan was to freeze when the drag begins, which would have selected whatever had scrolled there.
 - **81 planted faults**: 64 red, one did not compile, 16 alive. The 16 were worth more than the 64. One showed that a double click on the edge's row of pixels would have begun to scroll. Six were code that did nothing and is gone. The others wanted tests. A second round of 21 has 19 red; one of the other two only saves a copy, and the other's line is gone.
-- **Two witnesses would have lied**: the line that says what was selected came at any release, also of a press that had been let go of. There are three outcomes now.
+- **A witness that would have lied**: the test line that says what was selected came at any release, also of a press that had been let go of. A release has three outcomes now.
 - **Evidence**: 644 halcyond, 163 tapestryd and 263 libhalcyon host tests; both programs compile for the guest in both shapes, rc 0. **Not run in a guest**: the Mac's bay is still queued. `work/nov03-mm1/q52.sh` (untracked) has the four scenarios ready for it.
 
 ---
