@@ -6631,11 +6631,26 @@ static int probe100_errno(void) {
 // 4 KiB t_pread beside it (the frame's stage, positioned). Boot-fatal.
 static int cf3_msize_is_bulk(void) {
     static unsigned char rows[4096];
-    static const char want[] = "sess - id=- msize=131072 ";     // joey's attach has no aname
+    static const char head[] = "sess srv id=", tail[] = " msize=131072 ";
+    char want[64], nb[24];
+    size_t w = 0;
+    // The kernel names a session made over /srv "srv", by the pid that opened it.
+    const char *pid = itoa_dec(t_getpid(), nb, sizeof(nb));
+    for (size_t i = 0; head[i]; i++) want[w++] = head[i];
+    for (size_t i = 0; pid[i]; i++) want[w++] = pid[i];
+    for (size_t i = 0; tail[i]; i++) want[w++] = tail[i];
+    want[w] = '\0';
     long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/ctl/9p-sessions", 16, T_OREAD);
-    long n  = fd >= 0 ? t_read(fd, rows, sizeof(rows)) : -1;
+    long n  = fd >= 0 ? t_read(fd, rows, sizeof(rows) - 1) : fd;
     if (fd >= 0) (void)t_close(fd);
-    return n > 0 && mem_contains(rows, (size_t)n, want, sizeof(want) - 1);
+    if (n > 0 && mem_contains(rows, (size_t)n, want, w)) return 1;
+    t_putstr("joey: cf3-bulk wants a row \"");
+    t_putstr(want);
+    t_putstr("\"; /ctl/9p-sessions rc=");
+    t_putstr(itoa_dec(n, nb, sizeof(nb)));
+    t_putstr("\n");
+    if (n > 0) { rows[n] = '\0'; t_putstr((const char *)rows); }
+    return 0;
 }
 static int probe_cf3_bulk_io(void) {
     char nb[24];
