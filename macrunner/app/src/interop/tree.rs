@@ -24,11 +24,20 @@ use super::Share;
 
 /// Past this a write to `snarf` answers EFBIG, and so does a read of a larger pasteboard text.
 pub const SNARF_MAX: usize = 16 << 20;
-/// The files the line has open at most, and what the app holds of texts and listings for those that are
-/// being read or written, and of the paths that fids name. A session gets half of each.
+/// The files the line has open at most, and the bytes that the app holds for the guest: fids and the paths
+/// they name, texts and listings that are being read or written, requests and replies. A session gets half
+/// of each.
 const FILES_MAX: usize = 4096;
 const BYTES_MAX: usize = 256 << 20;
+const FID_COST: usize = 256;
 const NAME_COST: usize = 48;
+/// The sessions there are at most. The guest's driver has 32 channels; a session outlives its own for as
+/// long as the Mac takes to answer what it asked last.
+pub const CHANNELS_MAX: usize = 256;
+/// The longest name of a lock's owner: this kernel's have ten bytes.
+const CLIENT_MAX: usize = 256;
+/// Replies are sent when they are so many bytes, whatever else was asked for with them.
+const REPLIES: usize = 65536;
 /// The largest msize this server agrees to.
 const MSIZE_MAX: u32 = 1 << 20;
 /// The smallest: a walk's reply of sixteen qids must fit.
@@ -69,6 +78,7 @@ pub struct Shared {
     started: (u64, u64),
     files: Arc<Meter>,
     bytes: Arc<Meter>,
+    channels: Arc<Meter>,
 }
 
 // Half of what this process may have open: the rest is the app's own.
@@ -98,7 +108,23 @@ impl Shared {
             started: (now.as_secs(), now.subsec_nanos() as u64),
             files: Meter::new(files_max(), None),
             bytes: Meter::new(BYTES_MAX, None),
+            channels: Meter::new(CHANNELS_MAX, None),
         }
+    }
+
+    /// Room for one more channel's session, until that has ended.
+    pub fn channel(&self) -> Option<Taken> {
+        self.channels.take(1)
+    }
+
+    /// What a channel sent and its session has not read yet: `max` bytes, and no more than all may hold.
+    pub fn queue(&self, max: usize) -> Arc<Meter> {
+        Meter::new(max, Some(self.bytes.clone()))
+    }
+
+    #[cfg(test)]
+    pub fn hold_at_most(&mut self, bytes: usize) {
+        self.bytes = Meter::new(bytes, None);
     }
 
     fn root(&self, share: usize) -> Result<OpenRoot, u32> {
@@ -178,14 +204,26 @@ fn cost(rel: &[Vec<u8>]) -> usize {
 
 struct Fid {
     node: Node,
-    /// At least the cost of the node's path.
-    path: Taken,
+    /// At least FID_COST and the cost of the node's path.
+    room: Taken,
     /// The attach's n_uname: the owner every file reports.
     uid: u32,
     open: Open,
+    /// The file, if this was made from a fid that had it open: whatever has its name by now.
+    of: Option<FileId>,
 }
 
 impl Fid {
+    /// The file that this has open, or else the one it was made from; None where only its name says.
+    fn file(&self) -> Result<Option<FileId>, u32> {
+        Ok(match &self.open {
+            Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => {
+                Some(folder::id(&folder::fstat(fd.open.fd()?.as_raw_fd())?))
+            }
+            _ => self.of,
+        })
+    }
+
     /// The path from `dir` to what this names, if that is `dir` or below it.
     fn below(&self, share: usize, dir: &[Vec<u8>]) -> Option<&[Vec<u8>]> {
         match &self.node {
@@ -205,6 +243,9 @@ pub struct Session {
     bytes: Arc<Meter>,
     buf: Vec<u8>,
     reply: Vec<u8>,
+    /// For `buf`, `reply` and the replies that are being sent, if they are larger than every session's are
+    /// at first.
+    room: Option<Taken>,
 }
 
 impl Drop for Session {
@@ -236,6 +277,7 @@ impl Session {
             fids: HashMap::new(),
             buf: Vec::new(),
             reply: vec![0; MSIZE_FIRST as usize],
+            room: None,
         }
     }
 
@@ -243,11 +285,12 @@ impl Session {
         self.shared.log.line(&format!("chan {} {what}", self.chan));
     }
 
-    /// Bytes of the channel's stream in; every whole request answered, in order, into `out`. An
+    /// Bytes of the channel's stream in; every whole request answered, in order, through `send`. An
     /// error is a stream that is not 9P, and the caller closes the channel.
-    pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    pub fn feed(&mut self, data: &[u8], send: &mut dyn FnMut(&[u8])) -> Result<(), String> {
         self.buf.extend_from_slice(data);
         let buf = std::mem::take(&mut self.buf);
+        let mut out = Vec::new();
         let mut at = 0;
         let mut result = Ok(());
         while buf.len() - at >= 4 {
@@ -259,8 +302,16 @@ impl Session {
             if buf.len() - at < size as usize {
                 break;
             }
-            self.answer(&buf[at..at + size as usize], out);
+            self.answer(&buf[at..at + size as usize], &mut out);
             at += size as usize;
+            // A few bytes can ask for as much as a reply holds, and many such requests come at once.
+            if out.len() >= REPLIES {
+                send(&out);
+                out.clear();
+            }
+        }
+        if !out.is_empty() {
+            send(&out);
         }
         self.buf = buf;
         self.buf.drain(..at);
@@ -353,7 +404,14 @@ impl Session {
         ));
         let ok = a.version == b"9P2000.L" && a.msize >= MSIZE_MIN;
         self.msize = a.msize.clamp(MSIZE_MIN, MSIZE_MAX);
-        self.reply.resize(self.msize.max(MSIZE_FIRST) as usize, 0);
+        self.room = None;
+        if self.msize > MSIZE_FIRST {
+            self.room = self.bytes.take(3 * self.msize as usize);
+            if self.room.is_none() {
+                self.msize = MSIZE_FIRST;
+            }
+        }
+        self.reply = vec![0; self.msize.max(MSIZE_FIRST) as usize];
         let version: &[u8] = if ok { b"9P2000.L" } else { b"unknown" };
         build_rversion(&mut self.reply, tag, self.msize, version).map_err(|_| E_IO)
     }
@@ -376,14 +434,15 @@ impl Session {
         if self.fids.contains_key(&a.fid) {
             return Err(E_EXIST);
         }
-        let path = self.bytes.take(0).ok_or(E_NOMEM)?;
+        let room = self.bytes.take(FID_COST).ok_or(E_NOMEM)?;
         self.fids.insert(
             a.fid,
             Fid {
                 node: Node::Root,
-                path,
+                room,
                 uid: a.n_uname,
                 open: Open::No,
+                of: None,
             },
         );
         build_rattach(&mut self.reply, tag, &synth_qid(Q_ROOT, true)).map_err(|_| E_IO)
@@ -562,12 +621,15 @@ impl Session {
 
     fn walk_from(&mut self, fid: u32, newfid: u32, names: &[&[u8]]) -> Result<Vec<Qid>, u32> {
         let f = self.fid(fid)?;
-        if !matches!(f.open, Open::No) {
+        // An open fid goes nowhere, but another may be made of it: the guest's kernel takes the locks
+        // that are a process's own through one (ARCHITECTURE 9.6.11).
+        if !matches!(f.open, Open::No) && (!names.is_empty() || newfid == fid) {
             return Err(E_BADF);
         }
         if newfid != fid && self.fids.contains_key(&newfid) {
             return Err(E_EXIST);
         }
+        let of = if names.is_empty() { f.file()? } else { None };
         let (mut node, uid) = (f.node.clone(), f.uid);
         let mut qids = Vec::with_capacity(names.len());
         for name in names {
@@ -586,14 +648,15 @@ impl Session {
                 Node::Host { rel, .. } => cost(rel),
                 _ => 0,
             };
-            let path = self.bytes.take(path).ok_or(E_NOMEM)?;
+            let room = self.bytes.take(FID_COST + path).ok_or(E_NOMEM)?;
             self.fids.insert(
                 newfid,
                 Fid {
                     node,
-                    path,
+                    room,
                     uid,
                     open: Open::No,
+                    of,
                 },
             );
         }
@@ -1132,7 +1195,7 @@ impl Session {
         let acc = a.flags & 3;
         let f = self.fid_mut(a.fid)?;
         let n = longer.n();
-        longer.give(&mut f.path, n);
+        longer.give(&mut f.room, n);
         f.node = Node::Host { share, rel };
         f.open = Open::File {
             fd,
@@ -1256,7 +1319,7 @@ impl Session {
     /// What the fids at and below `from` would cost more if it became `to`.
     fn longer(&self, share: usize, from: &[Vec<u8>], to: &[Vec<u8>]) -> usize {
         let of = |f: &Fid| match f.below(share, from) {
-            Some(rest) => (cost(to) + cost(rest)).saturating_sub(f.path.n()),
+            Some(rest) => (FID_COST + cost(to) + cost(rest)).saturating_sub(f.room.n()),
             None => 0,
         };
         self.fids.values().map(of).sum()
@@ -1270,8 +1333,8 @@ impl Session {
                 continue;
             };
             let rel = [to, rest].concat();
-            let more = cost(&rel).saturating_sub(f.path.n());
-            room.give(&mut f.path, more);
+            let more = (FID_COST + cost(&rel)).saturating_sub(f.room.n());
+            room.give(&mut f.room, more);
             f.node = Node::Host { share, rel };
         }
     }
@@ -1312,20 +1375,26 @@ impl Session {
 
     fn lock_file(&self, fid: u32) -> Result<FileId, u32> {
         let f = self.fid(fid)?;
+        if let Some(file) = f.file()? {
+            return Ok(file);
+        }
         match &f.node {
-            Node::Host { share, rel } => {
-                let st = match &f.open {
-                    Open::File { fd, .. } | Open::Dir { fd: Some(fd), .. } => {
-                        folder::fstat(fd.open.fd()?.as_raw_fd())?
-                    }
-                    _ => self.shared.root(*share)?.lstat(rel)?,
-                };
-                Ok(folder::id(&st))
-            }
+            Node::Host { share, rel } => Ok(folder::id(&self.shared.root(*share)?.lstat(rel)?)),
             Node::Root => Ok((u64::MAX, Q_ROOT)),
             Node::Snarf => Ok((u64::MAX, Q_SNARF)),
             Node::Folders => Ok((u64::MAX, Q_FOLDERS)),
         }
+    }
+
+    fn owner(&self, client: &[u8], proc_id: u32) -> Result<Owner, u32> {
+        if client.len() > CLIENT_MAX {
+            return Err(E_INVAL);
+        }
+        Ok(Owner {
+            session: self.id,
+            client: client.to_vec(),
+            proc_id,
+        })
     }
 
     fn stands(&self, share: usize) -> bool {
@@ -1337,11 +1406,7 @@ impl Session {
             return Err(E_INVAL);
         }
         let file = self.lock_file(a.fid)?;
-        let owner = Owner {
-            session: self.id,
-            client: a.client_id.to_vec(),
-            proc_id: a.proc_id,
-        };
+        let owner = self.owner(a.client_id, a.proc_id)?;
         let share = match &self.fid(a.fid)?.node {
             Node::Host { share, .. } => Some(*share),
             _ => None,
@@ -1362,11 +1427,7 @@ impl Session {
             return Err(E_INVAL);
         }
         let file = self.lock_file(a.fid)?;
-        let owner = Owner {
-            session: self.id,
-            client: a.client_id.to_vec(),
-            proc_id: a.proc_id,
-        };
+        let owner = self.owner(a.client_id, a.proc_id)?;
         let n = match self
             .shared
             .locks

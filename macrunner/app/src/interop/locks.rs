@@ -93,6 +93,20 @@ fn carve(locks: &mut Vec<Lock>, owner: &Owner, start: u64, end: u64) {
     *locks = kept;
 }
 
+fn release(files: &mut HashMap<FileId, Vec<Lock>>, gone: impl Fn(&Lock) -> bool) {
+    files.retain(|_, locks| {
+        locks.retain(|l| !gone(l));
+        !locks.is_empty()
+    });
+}
+
+// Whether so many more are too many, for all or for one session.
+fn full(files: &HashMap<FileId, Vec<Lock>>, session: u64, more: usize) -> bool {
+    let all = files.values().flatten();
+    let own = all.clone().filter(|l| l.owner.session == session);
+    all.count() + more > LOCKS_MAX || own.count() + more > LOCKS_MAX / 2
+}
+
 impl Locks {
     fn conflict<'a>(
         locks: &'a [Lock],
@@ -120,20 +134,20 @@ impl Locks {
     ) -> Option<u8> {
         let r = range(start, length);
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        let all = files.values().flatten();
-        let own = all.clone().filter(|l| l.owner.session == owner.session);
-        let (all, own) = (all.count(), own.count());
+        let nobodys = |l: &Lock| !l.share.is_none_or(&stands);
         let locks = files.entry(file).or_default();
-        locks.retain(|l| l.share.is_none_or(&stands));
+        locks.retain(|l| !nobodys(l));
         // One that has parts on both sides of the range becomes two, for an unlock as well.
         let splits = |l: &&Lock| l.owner == *owner && l.start < r.0 && r.1 < l.end;
         let more = locks.iter().filter(splits).count() + usize::from(kind != P9_LOCK_TYPE_UNLCK);
-        if more > 0 && (all + more > LOCKS_MAX || own + more > LOCKS_MAX / 2) {
-            if locks.is_empty() {
-                files.remove(&file);
+        if more > 0 && full(&files, owner.session, more) {
+            // Those of a stopped share may be on files that nobody asks about.
+            release(&mut files, nobodys);
+            if full(&files, owner.session, more) {
+                return None;
             }
-            return None;
         }
+        let locks = files.entry(file).or_default();
         match kind {
             P9_LOCK_TYPE_UNLCK => carve(locks, owner, r.0, r.1),
             P9_LOCK_TYPE_RDLCK | P9_LOCK_TYPE_WRLCK => {
@@ -205,11 +219,10 @@ impl Locks {
     }
 
     fn release(&self, gone: impl Fn(&Lock) -> bool) {
-        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        files.retain(|_, locks| {
-            locks.retain(|l| !gone(l));
-            !locks.is_empty()
-        });
+        release(
+            &mut self.files.lock().unwrap_or_else(|e| e.into_inner()),
+            gone,
+        );
     }
 
     #[cfg(test)]
@@ -301,6 +314,25 @@ mod tests {
         assert_eq!(ask(&a, 0, un, (0, 0)), Some(P9_LOCK_SUCCESS));
         assert!(t.held((1, 0)).is_empty());
         assert_eq!(ask(&a, 0, w, (0, 0)), Some(P9_LOCK_SUCCESS));
+    }
+
+    #[test]
+    fn a_stopped_shares_locks_take_no_room() {
+        let t = Locks::default();
+        let o = owner(1, 10);
+        let ask = |file: u64, share: usize, stopped: Option<usize>| {
+            let by = Through {
+                fid: 1,
+                share: Some(share),
+            };
+            let kind = P9_LOCK_TYPE_WRLCK;
+            t.lock((1, file), &o, kind, 0, 1, by, |s| Some(s) != stopped)
+        };
+        let half = LOCKS_MAX as u64 / 2;
+        assert!((0..half).all(|i| ask(i, 0, None) == Some(P9_LOCK_SUCCESS)));
+        assert_eq!(ask(half, 1, None), None);
+        assert_eq!(ask(half, 1, Some(0)), Some(P9_LOCK_SUCCESS));
+        assert_eq!(t.files.lock().unwrap().len(), 1);
     }
 
     #[test]

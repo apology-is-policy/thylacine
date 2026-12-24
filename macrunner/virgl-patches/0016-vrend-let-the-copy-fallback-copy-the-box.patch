@@ -23,12 +23,19 @@ get past it was right only for a box that is its whole level:
 
 On GLES the box is all that is read and written now. Faces are counted by
 the destination, whose target decides how they are uploaded.
+
+The buffer is made for the box too. It had the size of the source level,
+counted by the target of OpenGL, and the box had been checked by the target of
+the guest: for a multisampled array the one said one layer and the other all
+of them, so a guest could have had more written than was allocated, where
+such an array can be made and copied this way. The layers of one are counted
+now, for the backing's bound as well.
 ---
- src/vrend/vrend_renderer.c | 113 ++++++++++++++++++++++++-------------
- 1 file changed, 75 insertions(+), 38 deletions(-)
+ src/vrend/vrend_renderer.c | 124 ++++++++++++++++++++++++-------------
+ 1 file changed, 82 insertions(+), 42 deletions(-)
 
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index 2171c86..367028e 100644
+index 2171c86..ea9d80d 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
 @@ -9602,9 +9602,10 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
@@ -44,7 +51,7 @@ index 2171c86..367028e 100644
           }
  
           if (res->base.format == VIRGL_FORMAT_Z24X8_UNORM) {
-@@ -9680,7 +9681,7 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+@@ -9680,12 +9681,13 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
     return 0;
  }
  
@@ -53,7 +60,13 @@ index 2171c86..367028e 100644
  {
     uint32_t depth = 1;
     if (res->target == GL_TEXTURE_3D)
-@@ -10536,6 +10537,49 @@ static void vrend_resource_buffer_copy(UNUSED struct vrend_context *ctx,
+       depth = u_minify(res->base.depth0, level);
+    else if (res->target == GL_TEXTURE_1D_ARRAY || res->target == GL_TEXTURE_2D_ARRAY ||
++            res->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ||
+             res->target == GL_TEXTURE_CUBE_MAP || res->target == GL_TEXTURE_CUBE_MAP_ARRAY)
+       depth = res->base.array_size;
+ 
+@@ -10536,6 +10538,49 @@ static void vrend_resource_buffer_copy(UNUSED struct vrend_context *ctx,
     glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
  }
  
@@ -103,12 +116,13 @@ index 2171c86..367028e 100644
  static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
                                           struct vrend_resource *dst_res,
                                           uint32_t dst_level,
-@@ -10544,27 +10588,18 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
+@@ -10544,44 +10589,43 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
                                           const struct pipe_box *src_box)
  {
     char *tptr;
 -   uint32_t src_stride, dst_stride, src_layer_stride;
     uint64_t total_size, slice_size, slice_offset;
++   uint32_t row_size = 0, rows = 0;
     GLenum glformat, gltype;
     int elsize = util_format_get_blocksize(dst_res->base.format);
     int compressed = util_format_is_compressed(dst_res->base.format);
@@ -132,7 +146,12 @@ index 2171c86..367028e 100644
     /* this is ugly need to do a full GetTexImage */
     slice_size = (uint64_t)util_format_get_nblocks(src_res->base.format, u_minify(src_res->base.width0, src_level), u_minify(src_res->base.height0, src_level)) *
                  util_format_get_blocksize(src_res->base.format);
-@@ -10577,7 +10612,7 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
+    total_size = slice_size * vrend_get_texture_depth(src_res, src_level);
+-   if (total_size > INT32_MAX) {
+-      virgl_error("Copy fallback failed: the level is too large\n");
+-      return;
+-   }
+ 
     /* On GLES the level is read from the backing. What the backing does not have
      * must not come out of this heap, into a texture or into the guest's memory. */
     if (vrend_state.use_gles) {
@@ -141,7 +160,22 @@ index 2171c86..367028e 100644
        if (start + total_size > virgl_get_iovec_size(src_res->iov, src_res->num_iovs)) {
           virgl_error("Copy fallback failed: the backing does not hold the level\n");
           return;
-@@ -10598,25 +10633,19 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
+       }
++
++      /* Of the level the box is all that is copied. */
++      row_size = util_format_get_stride(src_res->base.format, src_box->width);
++      rows = util_format_get_nblocksy(src_res->base.format, src_box->height);
++      slice_size = (uint64_t)row_size * rows;
++      total_size = slice_size * src_box->depth;
++   }
++
++   if (total_size > INT32_MAX) {
++      virgl_error("Copy fallback failed: too much at once\n");
++      return;
+    }
+ 
+    tptr = calloc(1, total_size);
+@@ -10598,25 +10642,13 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
      * iovec to have the data we need, otherwise we can use glGetTexture
      */
     if (vrend_state.use_gles) {
@@ -160,12 +194,6 @@ index 2171c86..367028e 100644
 -      read_transfer_data(src_res->iov, src_res->num_iovs, tptr,
 -                         src_res->base.format, src_offset,
 -                         src_stride, src_layer_stride, &box, false);
-+      uint32_t row_size = util_format_get_stride(src_res->base.format, src_box->width);
-+      uint32_t rows = util_format_get_nblocksy(src_res->base.format, src_box->height);
-+
-+      /* The box alone: it lies within the level, so it is no larger. */
-+      slice_size = (uint64_t)row_size * rows;
-+      total_size = slice_size * src_box->depth;
 +      slice_offset = 0;
 +      vrend_copy_backing_box(src_res, src_level, src_box->x, src_box->y, src_box->z,
 +                             row_size, rows, src_box->depth, tptr, false);
@@ -178,7 +206,7 @@ index 2171c86..367028e 100644
        /* we get values from the guest as 24-bit scaled integers
           but we give them to the host GL and it interprets them
           as 32-bit scaled integers, so we need to scale them here */
-@@ -10635,6 +10664,7 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
+@@ -10635,6 +10667,7 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
           vrend_swizzle_data_bgra(total_size, tptr);
     } else {
        uint32_t read_chunk_size;
@@ -186,7 +214,7 @@ index 2171c86..367028e 100644
        switch (elsize) {
        case 1:
        case 3:
-@@ -10671,6 +10701,7 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
+@@ -10671,6 +10704,7 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
           }
           slice_offset += slice_size;
        }
@@ -194,7 +222,7 @@ index 2171c86..367028e 100644
     }
  
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
-@@ -10693,22 +10724,28 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
+@@ -10693,22 +10727,28 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
     }
  
     glBindTexture(dst_res->target, dst_res->gl_id);
@@ -229,7 +257,7 @@ index 2171c86..367028e 100644
           } else {
              glCompressedTexSubImage2D(ctarget, dst_level, dstx, dsty,
                                        src_box->width, src_box->height,
-@@ -10720,7 +10757,7 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
+@@ -10720,7 +10760,7 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
           } else if (ctarget == GL_TEXTURE_3D ||
                      ctarget == GL_TEXTURE_2D_ARRAY ||
                      ctarget == GL_TEXTURE_CUBE_MAP_ARRAY) {

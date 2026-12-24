@@ -917,7 +917,10 @@ either way. Device memory or a presentable that names a memory object (`mem_id` 
 create uses up the one export the host gives that object, so its client allocates the memory
 anew. Mesa then frees the spent object behind a round trip on the virtqueue, since the late
 create still names it (`usr/ports/mesa/test/memory-spent.py`). `lictor::gpu_api::unmade` decides all of these and is tested on the host; the broker's
-`Later`, for a request it held back for the client's own work, is `E_AGAIN` in each. While the engine stands stalled no backing is made for a `create3d` or a ring in guest
+`Later`, for a request it held back for the client's own work, is `E_AGAIN` in each. A
+context whose last `create3d` was told `Later` asks for the room first (`WarpCtx::asks_room`,
+`TextureRoom`), before the backing is made: it asks many times, and a
+backing is a DMA buffer that would be made and thrown away each time. While the engine stands stalled no backing is made for a `create3d` or a ring in guest
 memory at all, since a client asks many times. A context's 1024 textures
 and buffers are `lictor::limits::CTX_BUFFERS`, which Lictor sizes its ledger by. The
 daemon's own objects have a part of that ledger that no client's can fill, and an

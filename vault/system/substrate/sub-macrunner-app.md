@@ -212,8 +212,9 @@ between. It starts its own QEMU, hidden in the app's bundle
   also when the directory cannot be flushed: the person is told that a loss of
   power may undo the change. A line that is wrong costs that folder, is said in
   a sheet at the start (`Folders::all_taken`), and stays in the file; the others
-  are shared. A line without the first word is one from before there was a
-  volume in it. A path that cannot be a line of text is shared for this run, and the
+  are shared. One whose first word is no volume is wrong: without it any disk of
+  that name would do. A path that is there and may not be opened is kept as where
+  it leads now, and no link in it is followed later. A path that cannot be a line of text is shared for this run, and the
   person is told that it will not be remembered. A folder from `--share` is
   this run's alone and is not written there.
 - **The click that activates the window is not sent** to the guest (AppKit's

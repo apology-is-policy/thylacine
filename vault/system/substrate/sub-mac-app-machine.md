@@ -61,7 +61,10 @@ code:
   - macrunner/virgl-patches/0014-vrend-a-missing-OpenGL-function-is-an-error-of-the-c.patch
   - macrunner/virgl-patches/0015-vrend-refuse-the-result-of-a-query-that-was-not-ende.patch
   - macrunner/virgl-patches/0016-vrend-let-the-copy-fallback-copy-the-box.patch
+  - macrunner/virgl-patches/0017-vrend-learn-where-a-level-lies-from-the-backing-s-up.patch
+  - macrunner/virgl-patches/0018-vrend-answer-a-timestamp-query-where-OpenGL-ES-has-n.patch
   - macrunner/angle-patches/0001-metal-a-command-buffer-that-failed-is-over.patch
+  - macrunner/angle-patches/0002-metal-do-not-wait-for-an-event-of-the-same-queue.patch
   - macrunner/epoxy-patches/0001-dispatch-EGL-and-OpenGL-ES-on-macOS-from-ANGLE.patch
 audit: hard
 guarded-by: []
@@ -225,8 +228,11 @@ command line, where the person's own system comes from, and what is done when ei
    back into the memory that the app maps for any other. A size that could not be made is not tried
    again, and another one ten seconds later at the earliest: the guest chooses the sizes. A frame that the event passed over is not shown: Metal may have thrown it away.
 11. `hw/display/virtio-gpu-virgl.c`: ten lines in ten seconds is what a guest can have written to the log.
-   A context's errors are counted apart from any other line, so that a program that draws wrongly does not
-   silence the host's own. `helper/test/bounds.py` runs both bounds against a clock of its own.
+   virglrenderer does not say whose a line is. `kind_of_line` knows the four that no command asks for by
+   their beginnings, about fences and the thread that waits for them; these are counted apart, so that a
+   program that draws wrongly does not silence them, and every other line is the guest's.
+   `helper/test/bounds.py` runs both bounds against a clock of its own, and asks `kind_of_line` about
+   every line in virglrenderer's source.
 
 **OpenGL in the helper** (`docs/MAC-RUNNER.md` 4.3). virglrenderer turns what the guest sends into OpenGL
 ES calls; ANGLE carries them out on Metal; epoxy finds ANGLE's functions, by opening `libangle.dylib` at
@@ -242,6 +248,19 @@ command buffer that Metal ended with an error (by ANGLE's default the whole disp
 then on), a sync object that cannot be made, and a reset while the thread waited for a poll. The thread
 tells a fence with the mutex held that a context's end takes, so it never calls into a context that is gone,
 and it keeps nothing of the list while the mutex is away: that end frees every fence of the context's in it.
+
+**Nobody waits for an event of a lost command buffer.** virglrenderer goes from a program's context to its
+own for a copy that OpenGL has no call for, and back, with a fence each time. ANGLE had the GPU wait for the
+fence's event. The buffer that signals it may be the one that Metal threw away, and all contexts have one
+queue, so the wait stood before everybody's work. The queue's order is what the wait was for:
+`EventSyncImpl::serverWait` encodes nothing. `helper/test/angle.m` loses one signal and looks whether the
+next context's work is done.
+
+**A copy by way of the guest's memory.** OpenGL ES 3.0 copies no compressed texture, so virglrenderer reads
+the box from the texture's backing, writes it to the other's backing and uploads it. That holds only if the
+backing has every upload. One that comes from a staging buffer or in the commands is written into the
+backing too (`vrend_upload_to_backing`), for the formats that are copied this way, and says nothing of where
+a level lies: only an upload out of the backing does.
 
 **A guest's command ends its own context and not the helper.** epoxy aborts the program at a function that
 the host's OpenGL lacks. Each such call in virglrenderer has a guard, but for one that had been forgotten

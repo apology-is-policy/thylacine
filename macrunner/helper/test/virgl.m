@@ -1,6 +1,7 @@
 // What a guest can ask of virglrenderer that has ended the helper, or stopped it, or read from it: the
 // commands are the guest's own, given to the library as hw/display/virtio-gpu-virgl.c gives them, without
 // a machine. angle.sh builds and runs it.
+#include <malloc/malloc.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -11,7 +12,7 @@
 #include "virgl_protocol.h"
 
 enum { BUFFER = 0, TEXTURE_2D = 2, TEXTURE_CUBE = 4, TEXTURE_2D_ARRAY = 7 }; // pipe_texture_target
-enum { ANY_SAMPLES = 1, TIME_ELAPSED = 4 };    // PIPE_QUERY_OCCLUSION_PREDICATE, PIPE_QUERY_TIME_ELAPSED
+enum { ANY_SAMPLES = 1, TIMESTAMP = 2, TIME_ELAPSED = 4 }; // PIPE_QUERY_OCCLUSION_PREDICATE and so on
 
 static const char *doing = "";
 static atomic_uint last_fence;     // the last fence of context 0 that was told
@@ -20,6 +21,17 @@ static atomic_bool gone[8];        // the context has been destroyed
 static atomic_int told_late;       // fences told through a context that was gone
 static _Atomic double told_at;
 static char said[4096];            // what the library logged
+
+// The library's calloc: the most that it was asked for at once.
+static _Atomic size_t most;
+
+void *calloc(size_t n, size_t size)
+{
+    if (n * size > atomic_load(&most)) {
+        atomic_store(&most, n * size);
+    }
+    return malloc_zone_calloc(malloc_default_zone(), n, size);
+}
 
 static void write_fence(void *cookie, uint32_t fence)
 {
@@ -299,12 +311,14 @@ static GLuint name_of(struct blocks *b)
 static void boxes(void)
 {
     static struct blocks from, to, third;
-    static uint8_t want[sizeof(to.bytes)];
+    static uint8_t want[sizeof(to.bytes)], stage[8192];
     static const int face[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
     enum { LAYER = 64 / 4 * (64 / 4) * BLOCK, ROW = 64 / 4 * BLOCK, LEVEL_1 = 4 * LAYER };
     const uint8_t shown[6] = {UNTOUCHED, UNTOUCHED, 0x43, 0x44, UNTOUCHED, UNTOUCHED};
     struct virgl_box last = {.z = 2, .w = 64, .h = 64, .d = 1};
+    struct iovec *old;
     GLuint cube;
+    int n;
 
     context(1);
     need(!same(colour(0x31), colour(0x32)) && !same(colour(0x44), colour(0x43)) && !same(colour(0x22), colour(0)),
@@ -343,7 +357,12 @@ static void boxes(void)
     for (int row = 0; row < 2; row++) {
         memcpy(want + LEVEL_1 + (3 + row) * ROW + BLOCK, from.bytes + (1 + row) * ROW + 2 * BLOCK, 4 * BLOCK);
     }
+    atomic_store(&most, 0);
     copy(&to, (struct place){1, 4, 12, 0}, &from, (struct place){0, 8, 4, 0}, 16, 8, 1);
+    if (atomic_load(&most) < 8 * BLOCK || atomic_load(&most) >= LAYER) {
+        printf("      %zu bytes for %d\n", atomic_load(&most), 8 * BLOCK);
+        bad("a copy's buffer does not have the size of its box");
+    }
     if (memcmp(to.bytes, want, sizeof(want))) {
         bad("a box to a level: the backing is wrong");
     }
@@ -360,6 +379,46 @@ static void boxes(void)
     drop(&from);
     drop(&to);
     drop(&third);
+
+    // As Mesa uploads to a texture that is in use: the texels lie in a buffer, or in the commands.
+    leg("a level that was uploaded from elsewhere, and a copy on from there");
+    blocks(&from, 1, TEXTURE_2D, 128, 1, 2);
+    blocks(&to, 2, TEXTURE_2D, 64, 1, 1);
+    resource(3, BUFFER, VIRGL_FORMAT_R8_UNORM, VIRGL_BIND_STAGING, sizeof(stage), 1, &(struct iovec){stage, sizeof(stage)});
+    virgl_renderer_ctx_attach_resource(1, 3);
+    memset(stage, 0x77, sizeof(stage));
+    memset(stage + 4096, 0x51, 8 * BLOCK);
+    memset(want, UNTOUCHED, sizeof(want));
+    for (int row = 0; row < 2; row++) {
+        memset(want + LEVEL_1 + (3 + row) * ROW + BLOCK, 0x51, 4 * BLOCK);
+    }
+    memset(want + LEVEL_1, 0x52, BLOCK);
+    need(!SUBMIT(1, VIRGL_CMD0(VIRGL_CCMD_COPY_TRANSFER3D, 0, VIRGL_COPY_TRANSFER3D_SIZE),
+                 1, 1, 0, 4 * BLOCK, 0, 4, 12, 0, 16, 8, 1, 3, 4096, 1,
+                 VIRGL_CMD0(VIRGL_CCMD_RESOURCE_INLINE_WRITE, 0, 11 + BLOCK / 4),
+                 1, 1, 0, BLOCK, 0, 0, 0, 0, 4, 4, 1, 0x52525252, 0x52525252, 0x52525252, 0x52525252), "no upload");
+    if (memcmp(from.bytes, want, sizeof(want))) {
+        bad("a level that was uploaded from elsewhere: the backing does not have it");
+    }
+    copy(&to, (struct place){0}, &from, (struct place){.level = 1}, 64, 64, 1);
+    if (memcmp(to.bytes, want + LEVEL_1, LAYER)) {
+        bad("a copy of a level that was uploaded from elsewhere: the backing is wrong");
+    }
+    if (!same(look(GL_TEXTURE_2D, name_of(&to), (struct place){0, 16, 16, 0}), colour(0x51)) ||
+        !same(look(GL_TEXTURE_2D, name_of(&to), (struct place){0}), colour(0x52))) {
+        bad("a copy of a level that was uploaded from elsewhere: the texture is wrong");
+    }
+    // And a copy to it goes to that level, not to where the buffer had it.
+    memset(want + LEVEL_1, 0x51, BLOCK);
+    memset(to.bytes, 0x51, LAYER);
+    copy(&from, (struct place){1, 0, 0, 0}, &to, (struct place){0}, 4, 4, 1);
+    if (memcmp(from.bytes, want, sizeof(want))) {
+        bad("a copy to a level that was uploaded from elsewhere: the backing is wrong");
+    }
+    drop(&from);
+    drop(&to);
+    virgl_renderer_resource_detach_iov(3, &old, &n);
+    virgl_renderer_resource_unref(3);
 
     leg("a copy of a cube's faces");
     blocks(&from, 1, TEXTURE_CUBE, 64, 6, 1);
@@ -565,7 +624,35 @@ static void queries(void)
         virgl_renderer_resource_detach_iov(6, &old, &n);
         virgl_renderer_resource_unref(6);
     }
-    printf("queries: only one that was ended has a result\n");
+
+    // glQueryCounter(): Mesa ends such a query without beginning it, and asks until it has a result.
+    leg("two timestamps");
+    context(5);
+    resource(6, BUFFER, VIRGL_FORMAT_R8_UNORM, VIRGL_BIND_CUSTOM, sizeof(page), 1, &iov);
+    virgl_renderer_ctx_attach_resource(5, 6);
+    need(!SUBMIT(5, VIRGL_CMD0(VIRGL_CCMD_CREATE_OBJECT, VIRGL_OBJECT_QUERY, VIRGL_OBJ_QUERY_SIZE), 12, TIMESTAMP, 0, 6),
+         "a query is refused");
+    for (int i = 0; i < 2; i++) {
+        uint64_t before = state->result;
+
+        memset(page, UNTOUCHED, sizeof(page));
+        if (SUBMIT(5, VIRGL_CMD0(VIRGL_CCMD_END_QUERY, 0, 1), 12, VIRGL_CMD0(VIRGL_CCMD_GET_QUERY_RESULT, 0, 2), 12, 0)) {
+            bad("a timestamp is refused");
+        }
+        virgl_renderer_create_fence(40 + i, 0);
+        need(until(&last_fence, 40 + i), "a fence is not told");
+        if (state->query_state != VIRGL_QUERY_STATE_DONE) {
+            bad("a timestamp never comes");
+            break;
+        }
+        if (!state->result || (i && state->result <= before)) {
+            bad("a timestamp is not later than the one before it");
+        }
+    }
+    destroy(5);
+    virgl_renderer_resource_detach_iov(6, &old, &n);
+    virgl_renderer_resource_unref(6);
+    printf("queries: only one that was ended has a result, and a timestamp has one\n");
 }
 
 static void reset(void)

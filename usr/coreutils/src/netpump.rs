@@ -50,9 +50,10 @@ pub fn cs_resolve(dialstr: &str) -> Result<SocketAddrV4> {
 /// Polls fd 0 and the connection's readiness sibling: stdin -> socket and socket
 /// -> stdout, half-duplex-buffered, waiting on POLLOUT under window backpressure.
 /// On stdin EOF the send side half-closes (a FIN) so a request/response peer sees
-/// the request terminate; the socket then drains until the peer FINs. `prog`
-/// prefixes diagnostics. Returns 0 when the peer FINs (the normal close), 1 on a
-/// poll/write error.
+/// the request terminate; the socket then drains until the peer FINs. A connection
+/// that takes no more bytes ends the sending alone: what the peer sent before it
+/// hung up is still printed. `prog` prefixes diagnostics. Returns 0 when the peer
+/// FINs (the normal close), 1 on a poll/write error.
 pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
     let ready = match stream.ready_fd() {
         Ok(r) => r,
@@ -69,6 +70,7 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
     let mut o_off = 0usize;
     let mut stdin_open = true;
     let mut want_fin = false;
+    let mut failed = false;
 
     loop {
         let pending = o_off < o_len;
@@ -114,14 +116,14 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
         // Inbound: socket -> stdout. A 0-read is the peer's FIN: done.
         if sock_r {
             match stream.read(&mut rbuf) {
-                Ok(0) => return 0,
+                Ok(0) => return failed as i64,
                 Ok(n) => {
                     if io::stdout().write_all(&rbuf[..n]).is_err() {
                         eprintln!("{}: stdout write failed", prog);
                         return 1;
                     }
                 }
-                Err(_) => return 0,
+                Err(_) => return failed as i64,
             }
         }
 
@@ -138,7 +140,10 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
                 }
                 Err(_) => {
                     eprintln!("{}: connection write failed", prog);
-                    return 1;
+                    failed = true;
+                    stdin_open = false;
+                    o_len = 0;
+                    o_off = 0;
                 }
             }
         }
@@ -195,6 +200,7 @@ struct Leg {
     off: usize,
     src_eof: bool, // the source's read side closed
     finned: bool,  // the destination's send side already half-closed
+    failed: bool,  // the destination takes no more bytes
 }
 
 impl Leg {
@@ -205,6 +211,7 @@ impl Leg {
             off: 0,
             src_eof: false,
             finned: false,
+            failed: false,
         }
     }
     fn pending(&self) -> bool {
@@ -213,14 +220,24 @@ impl Leg {
     fn done(&self) -> bool {
         self.src_eof && !self.pending()
     }
+    /// The destination refused a write. This direction is over, with nothing left
+    /// to send and no FIN owed; the other one still has its own bytes to carry.
+    fn fail(&mut self) {
+        self.failed = true;
+        self.src_eof = true;
+        self.finned = true;
+        self.len = 0;
+        self.off = 0;
+    }
 }
 
 /// Splice two TCP connections bidirectionally until both directions close (the
 /// `tcpproxy` core). Each direction is an independent half-duplex `Leg` (read its
 /// source, write its destination, waiting on POLLOUT under backpressure); when a
 /// source FINs, its destination's send side is half-closed so the FIN
-/// propagates. Returns 0 on a clean close of both directions, 1 on a poll/write
-/// error.
+/// propagates. A destination that takes no more bytes ends its own leg alone, so
+/// a server's answer still reaches a client whose request it cut short. Returns 0
+/// on a clean close of both directions, 1 on a poll/write error.
 pub fn splice(a: &mut TcpStream, b: &mut TcpStream, prog: &str) -> i64 {
     let a_ready = match a.ready_fd() {
         Ok(r) => r,
@@ -244,7 +261,7 @@ pub fn splice(a: &mut TcpStream, b: &mut TcpStream, prog: &str) -> i64 {
 
     loop {
         if a2b.done() && b2a.done() {
-            return 0;
+            return (a2b.failed || b2a.failed) as i64;
         }
         // Propagate each FIN once its carrying leg has drained.
         if a2b.src_eof && !a2b.pending() && !a2b.finned {
@@ -282,7 +299,7 @@ pub fn splice(a: &mut TcpStream, b: &mut TcpStream, prog: &str) -> i64 {
         }
         if ps.is_empty() {
             // Nothing left to wait on but not "done": both FINned + drained.
-            return 0;
+            return (a2b.failed || b2a.failed) as i64;
         }
 
         let results = match ps.poll(PollTimeout::Block) {
@@ -311,18 +328,14 @@ pub fn splice(a: &mut TcpStream, b: &mut TcpStream, prog: &str) -> i64 {
             }
         }
 
-        if pump_leg(&mut a2b, a, b, a_r, b_w, prog).is_err() {
-            return 1;
-        }
-        if pump_leg(&mut b2a, b, a, b_r, a_w, prog).is_err() {
-            return 1;
-        }
+        pump_leg(&mut a2b, a, b, a_r, b_w, prog);
+        pump_leg(&mut b2a, b, a, b_r, a_w, prog);
     }
 }
 
 /// Service one splice leg: flush pending bytes to `dst` if `dst_w`, then refill
-/// from `src` if `src_r`. A `src` read of 0 sets `src_eof`. `Err(())` on a fatal
-/// write error.
+/// from `src` if `src_r`. A `src` read of 0 sets `src_eof`; a refused write ends
+/// the leg.
 fn pump_leg(
     leg: &mut Leg,
     src: &mut TcpStream,
@@ -330,7 +343,7 @@ fn pump_leg(
     src_r: bool,
     dst_w: bool,
     prog: &str,
-) -> core::result::Result<(), ()> {
+) {
     if leg.pending() && dst_w {
         match dst.write(&leg.buf[leg.off..leg.len]) {
             Ok(0) => {}
@@ -343,7 +356,7 @@ fn pump_leg(
             }
             Err(_) => {
                 eprintln!("{}: connection write failed", prog);
-                return Err(());
+                leg.fail();
             }
         }
     }
@@ -357,7 +370,6 @@ fn pump_leg(
             Err(_) => leg.src_eof = true,
         }
     }
-    Ok(())
 }
 
 // After stdin EOF, drain replies for this long before exiting -- UDP has no FIN,

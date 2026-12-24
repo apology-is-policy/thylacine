@@ -62,6 +62,7 @@ static u16 g_walk_overcount;
 static u32 g_walk_overcounts_sent;
 static u32 g_write_overcount;
 static u32 g_weft_overcount;
+static u32 g_weft_ecode;       // != 0: a Tweftio is answered by an Rlerror with it
 
 // Reusable responder that handles every Tmsg type with a sensible
 // canned response. Tests choose which fid path / qid the server
@@ -2613,6 +2614,14 @@ static int loom_weft_capture_responder(void *ctx, const u8 *req, size_t req_len,
                        | ((u32)req[P9_HDR_LEN+10]<<16) | ((u32)req[P9_HDR_LEN+11]<<24);
             g_weft_dir = (u32)req[P9_HDR_LEN+12] | ((u32)req[P9_HDR_LEN+13]<<8)
                        | ((u32)req[P9_HDR_LEN+14]<<16) | ((u32)req[P9_HDR_LEN+15]<<24);
+            if (g_weft_ecode != 0) {
+                if (cap < P9_HDR_LEN + 4) return -1;
+                resp[0] = P9_HDR_LEN + 4; resp[1] = 0; resp[2] = 0; resp[3] = 0;
+                resp[4] = P9_RLERROR;
+                resp[5] = (u8)(tag & 0xff); resp[6] = (u8)((tag >> 8) & 0xff);
+                resp[7] = (u8)g_weft_ecode; resp[8] = 0; resp[9] = 0; resp[10] = 0;
+                return P9_HDR_LEN + 4;
+            }
             // Rweftio echoing the requested len (proves the len round-trips the wire).
             size_t total = P9_HDR_LEN + 4;
             if (cap < total) return -1;
@@ -2665,6 +2674,51 @@ static u32 weft_install_ring(struct Loom *l, u32 idx, struct Spoor *sp,
     burrow_ref(*out_b);                          // the binding's registration pin
     dev9p_priv_of(sp)->weft = wb;
     return wb->view.payload_off;
+}
+
+// The synchronous ring path (SYS_WRITE / SYS_READ of a buffer inside the ring)
+// hands back what the server said, as the byte-copy path does for a small buffer:
+// a write to a connection that sends no more is EPIPE by either way.
+void test_9p_client_weft_sync_says_the_servers_errno(void) {
+    TEST_ASSERT(weft_drive_open(fx_client(), &g_loopback) == 0, "weft client open");
+    u32 dfid = P9_NOFID;
+    p9_client_walk_one(fx_client(), 0, &dfid, (const u8 *)"d", 1, NULL);
+    struct Spoor *sp = dev9p_attach_client(fx_client(), dfid);
+    struct Burrow *ring = burrow_create_anon(WEFT_TEST_RING_SIZE, false);
+    struct weft_binding *wb = ring ? weft_binding_alloc(ring, WEFT_TEST_GUEST_VA,
+                                                        WEFT_TEST_RING_SIZE,
+                                                        WEFT_TEST_RING_ENTS) : NULL;
+    int ok = -99, wr = -99, rd = -99, perm = -99, over = -99;
+    u32 moved = 0, unmoved = 7;
+    if (sp && wb) {
+        dev9p_priv_of(sp)->weft = wb;       // the construction reference is the binding's pin
+        u64 va = WEFT_TEST_GUEST_VA + wb->view.payload_off;
+        const u32 len = WEFT_HYBRID_THRESHOLD;
+        ok = dev9p_weft_try_write(sp, va, len, &moved);
+        g_weft_ecode = 32;                  // EPIPE
+        wr = dev9p_weft_try_write(sp, va, len, &unmoved);
+        rd = dev9p_weft_try_read(sp, va, len, &unmoved);
+        g_weft_ecode = 1;                   // EPERM: its negative is the bare -1
+        perm = dev9p_weft_try_write(sp, va, len, &unmoved);
+        g_weft_ecode = 0;
+        g_weft_overcount = 1;
+        over = dev9p_weft_try_write(sp, va, len, &unmoved);
+        g_weft_overcount = 0;
+    } else if (ring) {
+        burrow_unref(ring);
+    }
+    if (sp) spoor_clunk(sp);
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+
+    TEST_ASSERT(sp != NULL && wb != NULL, "a data Spoor bound to a ring");
+    TEST_EXPECT_EQ(ok, 1, "control: the write goes by the ring");
+    TEST_EXPECT_EQ(moved, WEFT_HYBRID_THRESHOLD, "and says how much was taken");
+    TEST_EXPECT_EQ(wr, -T_E_PIPE, "a refused write says the server's EPIPE");
+    TEST_EXPECT_EQ(rd, -T_E_PIPE, "a refused read says the server's errno too");
+    TEST_EXPECT_EQ(perm, -T_E_ACCES, "a server's EPERM does not cross as the bare -1");
+    TEST_EXPECT_EQ(over, -T_E_IO, "a count past the request is no answer");
+    TEST_EXPECT_EQ(unmoved, 7, "no refused call wrote a count");
 }
 
 // Weft READ E2E: a LOOM_OP_READ on a weft-bound fid + the ring buffer routes to a

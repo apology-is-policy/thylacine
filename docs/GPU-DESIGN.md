@@ -2962,7 +2962,9 @@ block the serve loop, and seat input with it. Neither was taken.
     own order for a memory that was exported: a signal on the virtqueue, behind the
     create, and the ring's wait for it ahead of the free
     (`vn_device_memory_export_spent`). With no signal, because the device is lost, the
-    object is never freed and goes with its context.
+    object is never freed and goes with its context. Nor does Mesa then destroy the
+    device or the instance by a command: the host frees a destroyed device's memory in
+    the ring thread, which still runs, and that would be the same race.
   - **A create does not pass its own wait** (`gpu_api::create_waits`, 2026-12-24). Mesa
     sends the wait for `vkAllocateMemory` as a chain of the context, and the create
     behind it. A chain parks while an owed free of its context stands, as one does after
@@ -3247,7 +3249,9 @@ that nothing is made. A correct program can meet that near its budget: memory it
 while a later frame is on the GPU counts until that frame ends. So a mint that fits once
 the context's debts are paid is `E_AGAIN` (`Room::Later`, 2026-12-24), and the client
 waits for its own frame by the clock, as the destroy used to; one that does not fit even
-then is out of memory.
+then is out of memory. Only a debt that will be paid is worth waiting for: a free that the
+device refused for good was given up, its entry stays, and it counts as held
+(`Gpu::frees_coming`).
 
 **A program's textures have a share of the host's memory** (operator vote M117,
 2026-12-22). A client declares the guest backing of a virgl resource, and Mesa declares
@@ -3260,7 +3264,10 @@ of those: as much guest memory lies behind it, and that is its bound. The payer 
 peer process of the connection, so a second connection gives no second share. The charge ends
 with the ledger's entry, as above. Past the share a create is refused as out of memory
 before anything is made, or as `E_AGAIN` when what the program itself gave back is all
-that is in the way. It never waits for another program's. The numbers are a start, to be set after a measurement.
+that is in the way. It never waits for another program's. The compositor makes and clears
+the guest backing before it asks for the resource, so a context that was told to wait asks
+for the room alone first (`Request::TextureRoom`), and its next tries cost no memory. The
+numbers are a start, to be set after a measurement.
 
 It is a limit on programs that go wrong, not on hostile ones. A GL stream can carry
 `VIRGL_CCMD_PIPE_RESOURCE_CREATE`, which makes a texture that no request names, and a

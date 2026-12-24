@@ -30,7 +30,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-11-25
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -200,6 +200,15 @@ than deferring. A naive write-everything loop fails the instant the first
 window fills -- which is exactly the bulk transfer these tools exist to
 perform. The pumps wait on a writability signal and retry, one in-flight
 chunk per direction.
+
+**A refused write ends its own direction alone.** A connection that sends no
+more may still hold what the other side sent before it hung up, so
+`stdio_pump` drops the chunk, stops reading its stdin and goes on to the end of
+the answer, and `splice` does the same for the one leg (`Leg::fail`), whose
+FIN is then not owed. Both say `connection write failed` and return 1 at the
+end. `tools/interactive/net-reset.exp` drives `nc` and `tcpproxy` against a host
+peer that answers, reads nothing and resets: every byte of its answer has to
+come out.
 
 **`copy` is the engine `cp` and `mv` share** (vote M15 moved it out of `cp`, verbatim but for the tool's name
 in each diagnostic). A file copy opens the source, creates the destination truncated with the source's mode under
@@ -383,7 +392,7 @@ emits truecolour only.
   once counted -- moved with their code and are beacon's now.
 
 - **The backend-gated half remains untestable on the host.** `beacon_gate`,
-  `meta`, `ui`, `usage`, and all 450 lines of `netpump` cannot be built for
+  `meta`, `ui`, `usage`, and the whole of `netpump` cannot be built for
   the host at all (they die in the runtime's startup assembly), so none carry
   unit tests. That matters most for the pumps, which are the subtlest code in
   the crate and the only part with a state machine: two independent

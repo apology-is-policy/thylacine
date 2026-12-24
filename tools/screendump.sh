@@ -46,6 +46,9 @@
 # path tools/test-screendump-edge.sh uses to keep the blend-integrity
 # pass non-vacuous (a synthesized #35-buggy frame must FAIL).
 #
+# QEMU is asked for a PPM whatever OUT is, and the PNG is written here: a QEMU
+# built without libpng (the Mac app's, macrunner/helper) refuses format=png.
+#
 # Exit: 0 on success (and verify pass when -v/-c); nonzero otherwise.
 
 set -euo pipefail
@@ -129,7 +132,7 @@ else
 fi
 
 exec python3 - "$sock" "$device" "$head" "$out" "$verify" "$offline" "$fmt" <<'PYEOF'
-import json, os, socket, sys
+import json, os, socket, struct, sys, zlib
 
 sock_path, device, head, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 verify = int(sys.argv[5])   # 0 = none, 1 = -v quadrants, 2 = -c console
@@ -225,6 +228,17 @@ def unpadded(w, h, px):
     return px
 
 
+def write_png(path, w, h, px):
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+    rows = b"".join(b"\0" + px[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))
+
+
 def sample(px, w, x, y):
     off = (y * w + x) * 3
     return (px[off], px[off + 1], px[off + 2])
@@ -234,18 +248,16 @@ if offline:
     q = None
 else:
     q = Qmp(sock_path)
-    q.cmd("screendump", filename=out, device=device, head=head, format=fmt)
-    magic = b"P6" if fmt == "ppm" else b"\x89PNG\r\n\x1a\n"
-    if not (os.path.getsize(out) > len(magic)
-            and open(out, "rb").read(len(magic)) == magic):
-        print(f"screendump: {out} is not a {fmt.upper()}", file=sys.stderr)
-        sys.exit(1)
-    if fmt == "ppm":
+    raw = out if fmt == "ppm" else out + ".raw.ppm"
+    q.cmd("screendump", filename=raw, device=device, head=head, format="ppm")
+    w, h, px = parse_ppm(raw)
+    if fmt == "png":
+        os.unlink(raw)
+        write_png(out, w, h, px[:w * h * 3])
+    elif os.path.getsize(out) != len(f"P6\n{w} {h}\n255\n") + len(px):
         # What a pixel tool is handed is a P6, whatever the width.
-        w, h, px = parse_ppm(out)
-        if os.path.getsize(out) != len(f"P6\n{w} {h}\n255\n") + len(px):
-            with open(out, "wb") as f:
-                f.write(f"P6\n{w} {h}\n255\n".encode() + px)
+        with open(out, "wb") as f:
+            f.write(f"P6\n{w} {h}\n255\n".encode() + px)
     print(f"screendump: wrote {out} "
           f"({os.path.getsize(out)} bytes; device={device} head={head})")
 

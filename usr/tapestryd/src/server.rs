@@ -2358,6 +2358,8 @@ struct WarpCtx {
     owner_conn: u64,
     pub_id: u32,
     dev_ctx: u32,
+    /// Its last texture or buffer was refused with `Later`, so the next asks for the room first.
+    asks_room: bool,
     /// V-3b-1c-2 (Model B): the per-client VENUS (capset-4) device-ctx that
     /// owns this client's HOST3D command rings. Lazily created on the first
     /// host3d ring mint (`wctx_venus_ensure`) so a client that mints only
@@ -12477,6 +12479,7 @@ impl Comp {
             rb_exec_ms: 0,
             fence_signaled: 0,
             fence_reported: 0,
+            asks_room: false,
             timeline_signaled: [0; WARP_TIMELINES],
             released: 0,
             fenced_rx: 0,
@@ -13244,7 +13247,7 @@ impl Comp {
         // geometry. A host-only resource simply never adopts.
         // The c-borrowing checks compute into locals first so the failure
         // arms can reach the (&mut self) one-shot diagnostic (#218).
-        let (byte_fail, byte_live, count_fail, no_mint, already_built, dev_ctx) = {
+        let (byte_fail, byte_live, count_fail, no_mint, already_built, dev_ctx, asks_room) = {
             let c = match self.wctx(ctx_pub, conn) {
                 Some(c) => c,
                 None => {
@@ -13298,6 +13301,7 @@ impl Comp {
                     .flatten()
                     .any(|b| b.pub_id == bo_pub && b.dma_fd >= 0),
                 c.dev_ctx,
+                c.asks_room,
             )
         };
         if byte_fail {
@@ -13371,6 +13375,12 @@ impl Comp {
         if self.gpu.engine == Engine::Stalled {
             return Err(E_AGAIN);
         }
+        // Nor for one that would hear again to wait for what its program gave back.
+        if asks_room
+            && self.gpu.texture_room(payer, target, format, w, h, d, array, last_level, samples) == Err(Error::Later)
+        {
+            return Err(E_AGAIN);
+        }
         let fd = unsafe { t_dma_create_gpu_bo(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
         if fd < 0 {
             self.wbo_diag_once(
@@ -13433,9 +13443,13 @@ impl Comp {
         #[cfg(feature = "test-mode")]
         self.test_stall_take(conn, StallAim::Mint);
         let stalls = self.gpu.stalls;
-        if let Err(e) = self.gpu.resource_create_3d(
+        let created = self.gpu.resource_create_3d(
             payer, res_id, target, format, bind, w, h, d, array, last_level, samples, flags,
-        ) {
+        );
+        if let Some(c) = self.wctx_mut(ctx_pub, conn) {
+            c.asks_room = created == Err(Error::Later);
+        }
+        if let Err(e) = created {
             let errno = self.mint_errno(stalls, e);
             unwind(&mut self.gpu, &mut self.va, 0, res_id);
             if errno == E_AGAIN {

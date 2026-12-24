@@ -1062,6 +1062,22 @@ static int pgrp_others_cb(struct Proc *q, void *arg) {
     return (q != c->self && q->pgid == c->pgid) ? 1 : 0;
 }
 
+// Move p into a group. A held spawn's wait compares the child's group with its
+// spawner's (spawn_birth_released), so a change of either is one of the writes
+// that wake it: p may be the child, or the spawner of one.
+static void proc_pgid_set_locked(struct Proc *p, u32 pgid) {
+    p->pgid = pgid;
+    if (p->parent &&
+        __atomic_load_n(&p->debug_birth_hold, __ATOMIC_RELAXED) == BIRTH_HOLD_UNBORN)
+        proc_wake_or_owe(&p->parent->child_owed);
+    for (struct Proc *c = p->children; c; c = c->sibling) {
+        if (__atomic_load_n(&c->debug_birth_hold, __ATOMIC_RELAXED) == BIRTH_HOLD_UNBORN) {
+            proc_wake_or_owe(&p->child_owed);
+            break;
+        }
+    }
+}
+
 // proc_setsid -- SYS_SETSID core. The caller becomes the leader of a new
 // session + a new group (sid = pgid = pid) with NO controlling terminal.
 // POSIX: fails if the caller is ALREADY a process-group leader -- else the
@@ -1085,8 +1101,8 @@ int proc_setsid(struct Proc *p) {
     }
     struct pts_wakes wakes = { .n = 0 };
     pts_interaction_invalidate_locked(p, false, &wakes);
-    p->sid  = (u32)p->pid;
-    p->pgid = (u32)p->pid;
+    p->sid = (u32)p->pid;
+    proc_pgid_set_locked(p, (u32)p->pid);
     proc_table_lock_release(s);
     pts_interaction_wake(&wakes);
     return p->pid;
@@ -1134,7 +1150,7 @@ int proc_setpgid(struct Proc *self, int pid, int pgid) {
     }
     struct pts_wakes wakes = { .n = 0 };
     pts_interaction_invalidate_locked(target, false, &wakes);
-    target->pgid = want;
+    proc_pgid_set_locked(target, want);
     proc_table_lock_release(s);
     pts_interaction_wake(&wakes);
     return 0;
@@ -7057,9 +7073,24 @@ static void proc_orphan_rule_locked(struct Proc *dying) {
 // The TSTP fan-out (SYS_TTY_SIGNAL's suspend class routes here from
 // pts_tty_signal, with g_pts_lock RELEASED). Full contract in proc.h.
 struct job_stop_ctx { u32 pgid; bool orphaned; int affected; bool any_stopped; };
+
+// A held child short of its birth park, in its spawner's group, whose spawner
+// the fan has left running. The spawner's thread is inside the spawn and waits
+// for this child, so a stop here has nobody to end it: the key went to the
+// spawner's handler, the shell has no stopped job to continue, and the handler
+// itself may need the thread that waits. The walk is pre-order and an ancestor
+// comes first, so the parent's own verdict is already on it.
+static bool job_stop_waits_for_spawner_locked(const struct Proc *q) {
+    const struct Proc *par = q->parent;
+    return __atomic_load_n(&q->debug_birth_hold, __ATOMIC_RELAXED) == BIRTH_HOLD_UNBORN &&
+           par && par->state == PROC_STATE_ALIVE && par->pgid == q->pgid &&
+           __atomic_load_n(&par->job_stop_req, __ATOMIC_ACQUIRE) == 0;
+}
+
 static int job_stop_cb(struct Proc *q, void *arg) {
     struct job_stop_ctx *c = arg;
     if (q->state != PROC_STATE_ALIVE || q->pgid != c->pgid) return 0;
+    if (job_stop_waits_for_spawner_locked(q)) return 0;
     if (!proc_tty_susp_would_stop_locked(q)) {
         // CAUGHT (handler / self-managing / all-masked): the note delivers
         // on the target's own terms; NO stop (round-2 R2-F3 -- tmux/bash
@@ -7358,7 +7389,8 @@ void vfork_await_release_for_test(struct Proc *p, int child_pid) {
 // the mark wakes child_waiters under the lock (proc_birth_hold_*_locked), and
 // death wakes it through proc_become_zombie_locked as it does for vfork.
 // Not-found counts as released for vfork_child_released's reason: hanging a
-// parent that cannot recover is the worse of the two dispositions.
+// parent that cannot recover is the worse of the two dispositions. The predicate
+// reads both groups too, and proc_pgid_set_locked wakes for those.
 VISIBLE_IF_KERNEL_TESTS
 bool spawn_birth_released(const struct Proc *parent, const struct Proc *child) {
     if (!parent || parent->magic != PROC_MAGIC)
@@ -7371,7 +7403,8 @@ bool spawn_birth_released(const struct Proc *parent, const struct Proc *child) {
     // sleeps in its stop, short of the birth park, until somebody continues it,
     // and that is for the spawner to do or to hear of (WAIT_UNTRACED). The hold
     // stands; continued, it still parks. A child in the spawner's group is
-    // continued with that group, by whoever stopped it, and the wait goes on: a
+    // stopped only when the spawner is (job_stop_waits_for_spawner_locked) and
+    // continued with that group, by whoever stopped it, so the wait goes on: a
     // debugger's launch would get a pid with no EL0 frame to read.
     // proc_job_stop_one_locked wakes child_waiters under this lock.
     bool stopped_alone = child->pgid != parent->pgid &&

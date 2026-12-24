@@ -2130,12 +2130,12 @@ static s64 sys_write_weft_fastpath(struct Proc *p, hidx_t h, u64 buf_va,
     u32 accepted = 0;
     int v = dev9p_weft_try_write(c, buf_va, (u32)len, &accepted);
     if (v == 0) { spoor_clunk(c); return 0; }       // not a weft write -> byte-copy
-    // v == 1 (handled OK) or v == -1 (a weft transport error, where the flow is
-    // dead and the byte-copy path would fail identically, or a server's count
-    // past the request, which is no answer to trust: surface it).
+    // v == 1 (handled OK) or a negative errno: the server refused, or the session
+    // is dead, and the byte-copy path would fail identically; or the server's
+    // count was past the request, which is no answer to trust. Surface it.
     s64 r;
     if (v == 1) { c->offset += accepted; r = (s64)accepted; }
-    else        { r = -1; }
+    else        { r = v; }
     spoor_clunk(c);
     *handled = true;
     return r;
@@ -2245,12 +2245,11 @@ static s64 sys_read_weft_fastpath(struct Proc *p, hidx_t h, u64 buf_va,
     u32 got = 0;
     int v = dev9p_weft_try_read(c, buf_va, (u32)len, &got);
     if (v == 0) { spoor_clunk(c); return 0; }       // not a weft read -> byte-copy
-    // v == 1 (handled OK; netd wrote the bytes into the guest's ring) or v == -1
-    // (a weft transport error, where the flow is dead and the byte-copy path would
-    // fail identically, or a server's count past the request: surface it).
+    // v == 1 (handled OK; netd wrote the bytes into the guest's ring) or a negative
+    // errno (as the write's): surface it.
     s64 r;
     if (v == 1) { c->offset += got; r = (s64)got; }
-    else        { r = -1; }
+    else        { r = v; }
     spoor_clunk(c);
     *handled = true;
     return r;

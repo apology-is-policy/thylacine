@@ -1066,8 +1066,10 @@ entry stands (`ExternalReuse`: the `reuse_external` cfg green,
 `dev9p_weft_try_write`/`_read`: ACQUIRE-load `p->weft`; below the hybrid
 threshold or outside the ring → 0 (byte-copy fallback);
 `weft_binding_validate_rw` (the I-30 validator-once over the kernel-private
-ring view) → `p9_client_weftio(WRITE/READ)`. A weft failure returns -1
-(dead flow), never a silent fallback. On the read arm the syscall handler
+ring view) → `p9_client_weftio(WRITE/READ)`. A failure is the negative errno the
+byte-copy path would give (`dev9p_wire_errno`), never a silent fallback: the server's
+own, such as netd's EPIPE on a connection that sends no more, or EIO for a dead session
+and for a count past the request (`9p_client.weft_sync_says_the_servers_errno`). On the read arm the syscall handler
 does NO uaccess_store — netd already wrote the guest's shared mapping.
 The binding lifetime rests on: every reader holds a Spoor ref, and
 `dev9p_close` (the last ref) is therefore excluded while any reader runs.

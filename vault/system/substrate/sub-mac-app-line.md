@@ -57,11 +57,15 @@ user, and nothing else.
     then complete the cut frame as its last 19 bytes, so nothing is left unfinished (4.4 rules
     1 and 4). A quiet line before the HELLO, and a slow frame after it, end nothing.
 - **Channels.** Each OPEN starts a session on its own thread, fed through a queue whose bytes are
-  counted. A queue past 16 MiB closes its channel (the driver's rule for its own queues), so one
-  channel never stalls another. A peer CLOSE ends the session once it has answered what it
+  counted, for the channel (16 MiB) and with everything else that the app holds. A piece of data counts for
+  128 bytes more than it brings (`PIECE_COST`), since a frame of DATA can be empty. A channel whose bytes find
+  no room is closed (the driver's rule for its own queues), so one channel never stalls another. There are
+  at most 256 sessions (`CHANNELS_MAX`; the driver has 32 channels). A session outlives its channel while the
+  Mac still works on its last request, so a channel can be refused with few of them open: it gets its CLOSE at
+  once. More than 256 ids taken end the connection. A peer CLOSE ends the session once it has answered what it
   holds, and the session then sends the app's CLOSE. A stream that is not 9P (a size below 7 or
   past msize) closes that channel alone. Every session's end (a peer CLOSE, the line's end, a
-  queue past its bound, a stream that is not 9P) clunks the fids it still holds, lowest first,
+  queue without room, a stream that is not 9P) clunks the fids it still holds, lowest first,
   and runs each clunk's effects, as Plan 9's lib9p destroys a connection's fids (vote M55). Its
   record ends with the count of fids it clunked, said even for none (`chan N hangup: K fid(s)`):
   past that line every effect of the hangup is recorded, so a reader can judge what it did not do.
@@ -117,6 +121,12 @@ user, and nothing else.
     own.
   - There are at most 8192, half of them one session's. Past that a lock is ENOLCK, and so is an unlock
     that would leave two parts of one lock; an unlock that leaves no more than before is always done.
+    A stopped share's locks go when their file is next asked about, and all of them when there would
+    otherwise be no room.
+  - An owner's client_id has at most 256 bytes (EINVAL): it is kept with each lock.
+  - The kernel takes a process's own locks through a clone of the descriptor's fid, so a walk of no names
+    from an open fid is admitted, to another number. The new fid keeps which file that was (`Fid::of`): its
+    name may be another file's by then.
 - **Errors** are Linux errno values (errno.rs):
   - EPERM to ERANGE pass through, except that EDEADLK's 11 becomes 35. Other values are
     translated: ENOTEMPTY's 66 becomes 39, and so on.
@@ -171,9 +181,12 @@ answer. The root is opened with no lock held, for the same reason. `Session::wal
 
 `meter.rs` bounds what a guest has the app hold. The line has one meter for open files (4096, or half of
 the app's own limit) and one for bytes; a session's own are half of each and draw on the line's. Bytes are
-taken for what is written to a text, for listings, and for the path a fid names: `cost`, 48 and the name's
-own length for each name, which the fid keeps (`Fid::path`) until it is clunked. A walk or a create that
-finds no room is ENOMEM before anything is made. A rename asks first what every fid at or below the old
+taken for what is written to a text, for listings, for a fid and the path it names: `FID_COST`, and `cost`,
+48 and the name's own length for each name, which the fid keeps (`Fid::room`) until it is clunked. A walk or
+a create that finds no room is ENOMEM before anything is made. A Tversion takes three
+buffers of the msize it agrees to (the request, its reply, the replies on their way), and agrees to 8 KiB, which every session has, if they are not to be had.
+What a channel sends is taken from the line's meter until its session has answered it. `Session::feed` gives
+replies away at 64 KiB: 64 KiB of small reads ask for gigabytes. A rename asks first what every fid at or below the old
 name would cost more (`Session::longer`), and is refused before the file moves: a file that has moved is
 not moved back.
 
@@ -309,8 +322,11 @@ Host tests (`cargo test interop` in macrunner/app), 55 of them (2026-12-24):
   - the 127th folder and a name twice refused, and room and name given back by a stop;
   - the app's own directory reached by no share, under its own name or another, and each directory and
     link on the way to it neither moved nor replaced, with a control beside it that is;
-  - open files, bytes, the paths of fids and locks bounded for a session and for all of them, refused
-    before anything is made or moved, and given back whole;
+  - open files, bytes, fids, the paths they name and locks bounded for a session and for all of them,
+    refused before anything is made or moved, and given back whole; buffers, waiting requests and sessions
+    bounded; the replies to many requests sent as they are made;
+  - a process's locks through a clone of an open fid, about the file that was open after another took its
+    name, and gone with the clone;
   - a link served and not walked;
   - a walk from a directory the Mac replaced with a link: ELOOP, and the record of where each
     walk began;

@@ -956,7 +956,7 @@ size[4] type[1] chan[4] data[size-9]      size counts the whole frame
   that ended waits for the line to drain. A CLOSE from the app makes the driver hang up that
   connection, and the guest's mount reads EIO.
 - A channel's end -- a CLOSE from the driver, the line's end, a stream that is not 9P, or the
-  app's queue toward the session passing its bound (16 MiB) -- clunks every fid its session
+  app having no room for what waits for the session (below) -- clunks every fid its session
   still holds, and each clunk does what it would have done, as Plan 9's lib9p destroys a
   connection's fids (vote M55). The app records the count last (`chan N hangup: K fid(s)`).
 - One channel never stalls another. The driver keeps a bounded queue per channel toward its
@@ -1069,9 +1069,16 @@ for later trees. A file added later is not a format break; a name or format chan
     the app was given goes through. Another directory could otherwise be put where the app looks for its
     own at the next start.
   - What the guest can have the app hold is bounded: open files (4096, or half of what the app may
-    open, if that is less: ENFILE past it), bytes kept for open files, for listings and for the paths
-    that fids name (ENOMEM), and record locks (8192: ENOLCK). One session has at most half of each. A share that is stopped has its descriptors closed and its
-    locks dropped at once, whether the guest clunks or not.
+    open, if that is less: ENFILE past it), record locks (8192: ENOLCK) and 256 MiB of everything else:
+    fids and the paths they name, texts and listings that are open (ENOMEM), buffers for messages above
+    8 KiB (past it 8 KiB is the msize agreed), and requests that wait for a session. One session has at
+    most half of each, and at most 16 MiB waiting; past that its channel is closed. There are at most 256
+    sessions: a channel more is closed as it opens. Replies are sent as they are made, not when all that
+    was asked for at once is answered. A share that is stopped has its descriptors closed and its locks
+    dropped at once, whether the guest clunks or not.
+  - An open fid goes nowhere (EBADF), but a walk of no names makes another fid of its file, as Stratum
+    allows: the guest's kernel takes a process's own locks through one (ARCHITECTURE 9.6.11). That fid
+    is about the file that was open, whatever has its name by then.
   - The app never follows a host symbolic link while it resolves a walk or an open. A link is
     served as a link (readlink), and every open stays beneath the folder's root (macOS
     `O_NOFOLLOW_ANY` on each step).
@@ -1186,11 +1193,12 @@ As built (2026-12-23), ten patches:
 - `0010` `ui/dbus-listener.c`, `ui/iosurface-frames.m`, `system/main-xpc.c`: item 2 (4.2).
 - `0011` `hw/display/virtio-gpu-virgl.c`: what a guest has written to the log is bounded, ten lines in
   ten seconds. A program that draws wrongly had one for each draw, and pushed QEMU's own words out.
-  What is no context's error is counted apart, and a reset tells what was left out.
+  The few lines that virglrenderer has about the host itself are counted apart, and a reset tells what
+  was left out.
 
 virglrenderer (upstream's main at a pinned commit: 1.3.0 lacks bounds checks made since) has
-sixteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
-3.0, two of ours for the thread that waits for fences, and eight of ours for what a guest could do:
+eighteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
+3.0, two of ours for the thread that waits for fences, and ten of ours for what a guest could do:
 
 - `0009`: that thread told a fence through a context that had been freed meanwhile, a function
   pointer out of memory the guest can fill.
@@ -1203,10 +1211,19 @@ sixteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host w
 - `0014`: any other function it lacks is an error of the context that led to it, by epoxy's own hook.
 - `0015`: the result of a query that was never ended was eight bytes of the helper's stack.
 - `0016`: that copy did nothing for a plain texture and for an array's last layers, and what it did copy
-  was right for whole levels alone.
+  was right for whole levels alone. Its buffer has the size of what is copied.
+- `0017`: that copy reads the guest's memory of the texture. An upload that came from elsewhere, as Mesa
+  sends one to a texture in use, was not in that memory, and the copy looked for the level in the wrong
+  place from then on.
+- `0018`: a timestamp query was never answered, and the program that asked waited for good. ANGLE has timer
+  queries on Metal and no timestamps, so the answer is the Mac's clock when the query ends. That is
+  earlier than the GPU's own time by the work it has still to do; the time that something takes
+  (`GL_TIME_ELAPSED`) is the GPU's.
 
-ANGLE has one, `macrunner/angle-patches`: a command buffer that Metal ended with an error counts as
-over, and its error is told to no other context. It goes with a build switch of ANGLE's that has to be given its two words as well
+ANGLE has two, `macrunner/angle-patches`. `0001`: a command buffer that Metal ended with an error counts as
+over, and its error is told to no other context. `0002`: a context that waits for another's fence gives
+the GPU no event to wait for. All contexts have one queue, whose order is that wait already; and an event
+that a failed buffer was to signal never comes, so that everybody's work stood behind the wait. `0001` goes with a build switch of ANGLE's that has to be given its two words as well
 (`angle/CMakeLists.txt`). By ANGLE's default one such buffer, which any
 program of the Mac that hangs the GPU can cause, ends every fence and every new context for good.
 epoxy has one, to find ANGLE. `macrunner/helper/test/angle.sh` tries all of it without a machine, with
@@ -1301,7 +1318,7 @@ Size: section 3.6 P4.
   that has the old one's place stays, also when the disk will not say that it is written: the person is
   told that a loss of power may undo the change. A line
   that this run could not take goes back as it was, and the window says at the start which lines those
-  are. A line without the first word, from before there was one, is a folder without a volume's UUID.
+  are.
   The unpacking takes the place of the `clonefile` of a sparse template that E5 proposed, for
   the reason above.
 - **The four files stay together.** The ramfs has the pool's key in it, drawn anew at each bake, so

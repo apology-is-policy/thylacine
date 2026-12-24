@@ -44,12 +44,11 @@ fn volume(word: &str) -> Option<Volume> {
     Some(v)
 }
 
-// A line without the volume's word is from before there was one.
 fn parse(line: &str) -> Result<Share, String> {
     let (volume, share) = match line.split_once(' ') {
         Some(("-", share)) => (None, share),
         Some((word, share)) if volume(word).is_some() => (volume(word), share),
-        _ => (None, line),
+        _ => return Err(format!("no volume and folder: {line}")),
     };
     Ok(Share {
         volume,
@@ -69,8 +68,10 @@ fn now(share: Share) -> Share {
     }
     let there = |up: &Path| Some((up.canonicalize().ok()?, share.path.strip_prefix(up).ok()?));
     let path = match share.path.ancestors().find_map(there) {
-        Some((up, rest)) if rest != Path::new("") => up.join(rest),
-        _ => share.path,
+        // It is there and cannot be opened: perhaps later, when the person has allowed it.
+        Some((up, rest)) if rest == Path::new("") => up,
+        Some((up, rest)) => up.join(rest),
+        None => share.path,
     };
     Share { path, ..share }
 }
@@ -467,31 +468,25 @@ mod tests {
     }
 
     #[test]
-    fn a_line_from_before_there_were_volumes_is_a_folder_too() {
-        let d = Dir::new("before");
+    fn a_line_that_is_not_understood_is_told_and_kept() {
+        let d = Dir::new("damaged");
         let at = |p: &str| d.mac(p).display().to_string();
-        let lines = [
-            format!("work={}:ro", at("work")),
-            format!("with space={}", at("with space")),
-            format!("- new={}", at("new")),
+        // A digit is missing in the volume: any stick could pass for that one.
+        let bad = [
+            format!("{} stick={}", "0a".repeat(15) + "0", at("stick")),
+            format!("bare={}", at("bare")),
+            String::from("no folder"),
         ];
-        fs::write(d.file(), lines.join("\n")).unwrap();
+        let file = |good: &str| format!("{good}\n{}\n", bad.join("\n"));
+        fs::write(d.file(), file(&format!("- work={}", at("work")))).unwrap();
         let f = d.folders();
-        let all = [
-            one("new", "new", false),
-            one("with space", "with space", false),
-            one("work", "work", true),
-        ];
-        assert_eq!(d.said(&f), all);
-        assert_eq!(f.all_taken(), Ok(()));
-        // It is written anew with what the app knows of it.
-        f.set_read_only("new", true).unwrap();
-        let file = fs::read_to_string(d.file()).unwrap();
-        assert!(file.lines().all(|l| l.starts_with("- ")), "{file}");
-        // What is no line of a folder's is told, and the person sees which it is.
-        fs::write(d.file(), file + "no folder\n").unwrap();
-        let e = d.folders().all_taken().unwrap_err();
-        assert!(e.ends_with("\n\nno folder") && !e.contains("work"), "{e}");
+        assert_eq!(d.said(&f), [one("work", "work", false)]);
+        let e = f.all_taken().unwrap_err();
+        assert!(e.ends_with(&format!("\n\n{}", bad.join("\n"))), "{e}");
+        // They go back as they were.
+        f.set_read_only("work", true).unwrap();
+        let now = fs::read_to_string(d.file()).unwrap();
+        assert_eq!(now, file(&format!("- work={}:ro", at("work"))));
     }
 
     #[test]
@@ -502,6 +497,13 @@ mod tests {
         let f = d.with(vec![given("way/later/deep")]);
         assert_eq!(f.list()[0].path, d.0.join("mac/real/later/deep"));
         let f = d.with(vec![given("mac/real")]);
+        assert_eq!(f.list()[0].path, d.0.join("mac/real"));
+        // Nor is a link followed later to one that is there and may not be opened yet.
+        let may =
+            |mode| fs::set_permissions(d.mac("real"), fs::Permissions::from_mode(mode)).unwrap();
+        may(0);
+        let f = d.with(vec![given("way")]);
+        may(0o700);
         assert_eq!(f.list()[0].path, d.0.join("mac/real"));
     }
 

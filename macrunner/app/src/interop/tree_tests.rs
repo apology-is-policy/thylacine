@@ -137,7 +137,9 @@ impl Client {
         msg.extend_from_slice(&self.tag.to_le_bytes());
         msg.extend_from_slice(&body.0);
         let mut out = Vec::new();
-        self.s.feed(&msg, &mut out).unwrap();
+        self.s
+            .feed(&msg, &mut |r| out.extend_from_slice(r))
+            .unwrap();
         let h = peek_header(&out).unwrap();
         assert_eq!(
             (h.size as usize, h.tag),
@@ -807,9 +809,8 @@ fn an_operation_this_server_lacks_is_eopnotsupp_and_a_broken_stream_is_an_error(
         Some(E_OPNOTSUPP)
     );
     assert!(c.logged().contains("chan 7 unanswered T140"));
-    let mut out = Vec::new();
     assert!(
-        c.s.feed(&[3, 0, 0, 0, 100, 0, 0], &mut out).is_err(),
+        c.s.feed(&[3, 0, 0, 0, 100, 0, 0], &mut |_| ()).is_err(),
         "a size below the header"
     );
 }
@@ -1035,6 +1036,93 @@ fn nothing_that_leads_to_the_barred_directory_is_moved_removed_or_replaced() {
 }
 
 #[test]
+fn a_process_has_its_locks_through_another_fid_of_the_file() {
+    let logs = Dir::new("own-locks-log");
+    let d = Dir::new("own-locks");
+    fs::write(d.0.join("f"), b"old").unwrap();
+    let mut c = Client::new(vec![share("d", &d, false)], "", &logs);
+    let walk = |from: u32, to: u32| B::default().u32(from).u32(to).u16(0);
+    for fid in [2, 3] {
+        c.walk(fid, "folders/d/f").ok(P9_RWALK);
+        c.open(fid, 2).ok(P9_RLOPEN);
+    }
+    // Nowhere from an open fid, and not away from what it has open.
+    let up = B::default().u32(2).u32(4).u16(1).s(b"..");
+    assert_eq!(c.call(P9_TWALK, up).errno(), Some(E_BADF));
+    assert_eq!(c.call(P9_TWALK, walk(2, 2)).errno(), Some(E_BADF));
+    assert_eq!(c.read(2, 0, 9), b"old");
+    c.call(P9_TWALK, walk(2, 4)).ok(P9_RWALK);
+    c.call(P9_TWALK, walk(4, 5)).ok(P9_RWALK);
+    // On the Mac another file takes the name.
+    fs::rename(d.0.join("f"), d.0.join("g")).unwrap();
+    fs::write(d.0.join("f"), b"new").unwrap();
+    let lock = |fid: u32, who: u32| {
+        let b = B::default().u32(fid).u8(P9_LOCK_TYPE_WRLCK).u32(0);
+        b.u64(0).u64(0).u32(who).s(b"thylacine")
+    };
+    let status = |r: R| r.ok(P9_RLOCK)[0];
+    assert_eq!(status(c.call(P9_TLOCK, lock(5, 10))), P9_LOCK_SUCCESS);
+    assert_eq!(status(c.call(P9_TLOCK, lock(3, 11))), P9_LOCK_BLOCKED);
+    c.walk(6, "folders/d/f").ok(P9_RWALK);
+    assert_eq!(status(c.call(P9_TLOCK, lock(6, 11))), P9_LOCK_SUCCESS);
+    // The locks go with the fid that they came through.
+    c.clunk(4);
+    assert_eq!(status(c.call(P9_TLOCK, lock(3, 11))), P9_LOCK_BLOCKED);
+    c.clunk(5);
+    assert_eq!(status(c.call(P9_TLOCK, lock(3, 11))), P9_LOCK_SUCCESS);
+    // An owner's name is kept with each lock.
+    let named = |n: usize| {
+        let b = B::default().u32(6).u8(P9_LOCK_TYPE_RDLCK).u32(0);
+        b.u64(9).u64(1).u32(11).s(&vec![b'n'; n])
+    };
+    assert_eq!(
+        c.call(P9_TLOCK, named(CLIENT_MAX + 1)).errno(),
+        Some(E_INVAL)
+    );
+    assert_eq!(status(c.call(P9_TLOCK, named(CLIENT_MAX))), P9_LOCK_BLOCKED);
+}
+
+#[test]
+fn a_fid_that_opens_a_file_locks_that_file_and_not_what_it_was_made_from() {
+    let logs = Dir::new("made-from-log");
+    let d = Dir::new("made-from");
+    fs::write(d.0.join("f"), b"old").unwrap();
+    let mut c = Client::new(vec![share("d", &d, false)], "", &logs);
+    let clone = |from: u32, to: u32| B::default().u32(from).u32(to).u16(0);
+    let lock = |fid: u32, who: u32| {
+        let b = B::default().u32(fid).u8(P9_LOCK_TYPE_WRLCK).u32(0);
+        b.u64(0).u64(0).u32(who).s(b"thylacine")
+    };
+    // Two files made in one directory, each through a fid of it that was open.
+    c.walk(2, "folders/d").ok(P9_RWALK);
+    c.open(2, 0).ok(P9_RLOPEN);
+    for (fid, name) in [(3, "one"), (4, "two")] {
+        c.call(P9_TWALK, clone(2, fid)).ok(P9_RWALK);
+        let make = B::default().u32(fid).s(name.as_bytes());
+        c.call(P9_TLCREATE, make.u32(2).u32(0o600).u32(0))
+            .ok(P9_RLCREATE);
+        assert_eq!(
+            c.call(P9_TLOCK, lock(fid, fid)).ok(P9_RLOCK)[0],
+            P9_LOCK_SUCCESS
+        );
+    }
+    // And one that is opened after another file took its name.
+    c.walk(5, "folders/d/f").ok(P9_RWALK);
+    c.open(5, 2).ok(P9_RLOPEN);
+    c.call(P9_TWALK, clone(5, 6)).ok(P9_RWALK);
+    fs::rename(d.0.join("f"), d.0.join("g")).unwrap();
+    fs::write(d.0.join("f"), b"new").unwrap();
+    c.open(6, 2).ok(P9_RLOPEN);
+    assert_eq!(c.read(6, 0, 9), b"new");
+    for fid in [5, 6] {
+        assert_eq!(
+            c.call(P9_TLOCK, lock(fid, fid)).ok(P9_RLOCK)[0],
+            P9_LOCK_SUCCESS
+        );
+    }
+}
+
+#[test]
 fn the_paths_that_fids_name_are_counted() {
     let logs = Dir::new("paths-log");
     let d = Dir::new("paths");
@@ -1042,22 +1130,23 @@ fn the_paths_that_fids_name_are_counted() {
     fs::create_dir_all(d.0.join("a").join(&long).join("in")).unwrap();
     fs::create_dir_all(d.0.join("deep").join(&long).join(&long)).unwrap();
     fs::write(d.0.join("a/f"), b"").unwrap();
-    // A name costs 48 and its bytes: a session's half is 2000.
+    // A name costs 48 and its bytes: a session's half is eight fids and 2000.
+    let half = 8 * FID_COST + 2000;
     let mut c = Client::bounded(
         vec![share("d", &d, false)],
         "",
         &logs,
         None,
-        (FILES_MAX, 4000),
+        (FILES_MAX, 2 * half),
     );
     let far = format!("folders/d/a/{long}/in");
+    c.walk(16, "folders/d").ok(P9_RWALK);
+    c.walk(17, "folders/d/a").ok(P9_RWALK);
     for fid in 10..15 {
         c.walk(fid, &far).ok(P9_RWALK); // 49 + 248 + 50 each
     }
     assert_eq!(c.walk(15, &far).errno(), Some(E_NOMEM));
-    assert_eq!(c.found(16, "folders/d"), 2, "one that costs nothing");
     // A name more, and one that all of them get longer by.
-    c.walk(17, "folders/d/a").ok(P9_RWALK);
     let create = |name: &[u8]| B::default().u32(17).s(name).u32(2).u32(0o600).u32(ME);
     assert_eq!(
         c.call(P9_TLCREATE, create(&[b'c'; 200])).errno(),
@@ -1085,13 +1174,76 @@ fn the_paths_that_fids_name_are_counted() {
     // The fids follow, at their new price: it is given back whole.
     let attr = |fid: u32| B::default().u32(fid).u64(P9_GETATTR_BASIC);
     c.call(P9_TGETATTR, attr(10)).ok(P9_RGETATTR);
-    let held = (248 + 248 + 50) + 248 + (52 + 248); // 10, 17 and 18
-    assert!(c.s.bytes.take(2000 - held).is_some());
-    assert!(c.s.bytes.take(2000 - held + 1).is_none(), "the old price");
-    for fid in [10, 16, 17, 18] {
-        c.call(P9_TCLUNK, B::default().u32(fid));
+    let held = 5 * FID_COST + (248 + 248 + 50) + 248 + (52 + 248); // the root, 16, 10, 17 and 18
+    assert!(c.s.bytes.take(half - held).is_some());
+    assert!(c.s.bytes.take(half - held + 1).is_none(), "the old price");
+    for fid in [1, 10, 16, 17, 18] {
+        c.clunk(fid);
     }
-    assert!(c.s.bytes.take(2000).is_some(), "all of it is free again");
+    assert!(c.s.bytes.take(half).is_some(), "all of it is free again");
+}
+
+#[test]
+fn fids_that_name_nothing_long_are_counted_too() {
+    let logs = Dir::new("fids-log");
+    let mut c = Client::bounded(vec![], "", &logs, None, (FILES_MAX, 20 * FID_COST));
+    // The root is one of a session's ten.
+    let clone = |fid: u32| B::default().u32(1).u32(fid).u16(0);
+    for fid in 2..11 {
+        c.call(P9_TWALK, clone(fid)).ok(P9_RWALK);
+    }
+    assert_eq!(c.call(P9_TWALK, clone(11)).errno(), Some(E_NOMEM));
+    assert_eq!(c.walk(11, "snarf").errno(), Some(E_NOMEM));
+    let attach = B::default().u32(11).u32(P9_NOFID).s(b"").s(b"").u32(ME);
+    assert_eq!(c.call(P9_TATTACH, attach).errno(), Some(E_NOMEM));
+    c.clunk(5);
+    c.walk(11, "snarf").ok(P9_RWALK);
+}
+
+#[test]
+fn a_session_has_the_buffers_there_is_room_for() {
+    let logs = Dir::new("msize-log");
+    let mut c = Client::bounded(vec![], "", &logs, None, (FILES_MAX, 6 * 65536 + 4096));
+    let mut agreed = |msize: u32| {
+        let r = c.call(P9_TVERSION, B::default().u32(msize).s(b"9P2000.L"));
+        let got = u32::from_le_bytes(r.ok(P9_RVERSION)[..4].try_into().unwrap());
+        assert!(
+            c.s.reply.capacity() >= got as usize
+                && c.s.reply.capacity() < 2 * got.max(MSIZE_FIRST) as usize
+        );
+        got
+    };
+    // A request of 64 KiB, its reply, and the replies on their way are what this one may have.
+    assert_eq!(agreed(65536), 65536);
+    assert_eq!(agreed(1 << 20), MSIZE_FIRST);
+    assert_eq!(agreed(65536), 65536, "what it had is given back");
+    assert_eq!(agreed(MSIZE_MIN), MSIZE_MIN);
+    assert!(c.s.bytes.take(3 * 65536).is_some());
+}
+
+#[test]
+fn what_is_asked_for_at_once_is_not_held_at_once() {
+    let logs = Dir::new("batch-log");
+    let d = Dir::new("batch");
+    fs::write(d.0.join("f"), vec![7u8; 60000]).unwrap();
+    let mut c = Client::new(vec![share("d", &d, false)], "", &logs);
+    c.walk(2, "folders/d/f").ok(P9_RWALK);
+    c.open(2, 0).ok(P9_RLOPEN);
+    let mut asks = Vec::new();
+    for tag in 0..200u16 {
+        asks.extend_from_slice(&23u32.to_le_bytes());
+        asks.push(P9_TREAD);
+        asks.extend_from_slice(&tag.to_le_bytes());
+        asks.extend_from_slice(&B::default().u32(2).u64(0).u32(60000).0);
+    }
+    let (mut most, mut all) = (0, 0);
+    let mut sent = |r: &[u8]| {
+        most = most.max(r.len());
+        all += r.len();
+    };
+    c.s.feed(&asks, &mut sent).unwrap();
+    assert_eq!(all, 200 * (60000 + IOHDR));
+    assert!(most <= REPLIES + 65536, "{most} bytes were held");
 }
 
 #[test]
@@ -1099,7 +1251,9 @@ fn what_a_session_has_open_is_bounded_and_given_back() {
     let logs = Dir::new("many-log");
     let d = Dir::new("many-open");
     fs::write(d.0.join("f"), b"").unwrap();
-    let mut c = Client::bounded(vec![share("d", &d, false)], "", &logs, None, (4, 66 << 10));
+    // The session's half of the bytes: its three message buffers, and 40 KiB for fids and texts.
+    let half = (3 * 64 + 40) << 10;
+    let mut c = Client::bounded(vec![share("d", &d, false)], "", &logs, None, (4, 2 * half));
     for fid in 2..5 {
         c.walk(fid, "folders/d/f").ok(P9_RWALK);
     }
@@ -1110,7 +1264,7 @@ fn what_a_session_has_open_is_bounded_and_given_back() {
     c.clunk(2);
     c.open(4, 0).ok(P9_RLOPEN);
 
-    // And half of its bytes: what is written to snarf waits for the clunk in memory.
+    // What is written to snarf waits for the clunk in memory: two times 16 KiB fit, a third does not.
     c.walk(6, "snarf").ok(P9_RWALK);
     c.open(6, 1).ok(P9_RLOPEN);
     let write = |at: u64| {

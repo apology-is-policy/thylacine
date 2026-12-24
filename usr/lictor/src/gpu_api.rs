@@ -416,6 +416,8 @@ pub enum Request {
     FreesOwed,
     /// The host memory of textures and buffers (`TextureUse`).
     TextureUse,
+    /// Whether `ResourceCreate3d` of this shape would find room now. Nothing is made or kept.
+    TextureRoom { target: u32, format: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32, payer: u64 },
     InputInfo { index: u32 },
     InputDrain { index: u32 },
     SeatState,
@@ -1267,6 +1269,7 @@ impl Wire for Request {
             Self::EngineDead => { 61u16.put(out); },
             Self::FreesOwed => { 71u16.put(out); },
             Self::TextureUse => { 77u16.put(out); },
+            Self::TextureRoom { target, format, width, height, depth, array_size, last_level, nr_samples, payer } => { 78u16.put(out); target.put(out); format.put(out); width.put(out); height.put(out); depth.put(out); array_size.put(out); last_level.put(out); nr_samples.put(out); payer.put(out); },
             Self::InputInfo { index } => { 62u16.put(out); index.put(out); },
             Self::InputDrain { index } => { 63u16.put(out); index.put(out); },
             Self::SeatState => { 64u16.put(out); },
@@ -1346,6 +1349,7 @@ impl Wire for Request {
             61 => Self::EngineDead,
             71 => Self::FreesOwed,
             77 => Self::TextureUse,
+            78 => Self::TextureRoom { target: <u32>::get(r)?, format: <u32>::get(r)?, width: <u32>::get(r)?, height: <u32>::get(r)?, depth: <u32>::get(r)?, array_size: <u32>::get(r)?, last_level: <u32>::get(r)?, nr_samples: <u32>::get(r)?, payer: <u64>::get(r)? },
             62 => Self::InputInfo { index: <u32>::get(r)? },
             63 => Self::InputDrain { index: <u32>::get(r)? },
             64 => Self::SeatState,
@@ -1466,7 +1470,8 @@ mod admission_tests {
             Request::Flush { resource_id: 1, x: 0, y: 0, w: 1, h: 1 }, Request::EngineDead,
             Request::TestArmLatch, Request::TestArmChained, Request::TestArmRestore, Request::TestStallShot,
             Request::TestOwedDefer { ctx_id: 1, on: true }, Request::TestOwedStall { resource_id: 1 },
-            Request::TestStallFor { ms: 1 }, Request::FreesOwed, Request::TextureUse, Request::ShareHost3dRing { resource_id: 1 }]
+            Request::TestStallFor { ms: 1 }, Request::FreesOwed, Request::TextureUse, Request::ShareHost3dRing { resource_id: 1 },
+            Request::TextureRoom { target: 2, format: 1, width: 1, height: 1, depth: 1, array_size: 1, last_level: 0, nr_samples: 0, payer: 1 }]
     }
     fn seat() -> Vec<Request> {
         vec![Request::InputInfo { index: 0 }, Request::InputDrain { index: 0 }, Request::SeatState,
@@ -2168,6 +2173,14 @@ mod cursor_wire_tests {
         assert_eq!(bytes, [1, 0, 77, 0]);
         let mut r = Reader::new(&bytes).unwrap();
         assert!(matches!(Request::get(&mut r).unwrap(), Request::TextureUse));
+        r.finish().unwrap();
+        let mut bytes = Vec::new();
+        Request::TextureRoom { target: 2, format: 3, width: 5, height: 6, depth: 7, array_size: 8, last_level: 9,
+            nr_samples: 10, payer: 0x0102_0304_0506_0708 }.put(&mut bytes);
+        assert_eq!((bytes.len(), &bytes[..8], &bytes[36..]), (44, &[1, 0, 78, 0, 2, 0, 0, 0][..], &[8, 7, 6, 5, 4, 3, 2, 1][..]));
+        let mut r = Reader::new(&bytes).unwrap();
+        assert!(matches!(Request::get(&mut r).unwrap(), Request::TextureRoom { target: 2, format: 3, width: 5, height: 6, depth: 7,
+            array_size: 8, last_level: 9, nr_samples: 10, payer: 0x0102_0304_0506_0708 }));
         r.finish().unwrap();
         let (mut bytes, u) = (Vec::new(), TextureUse { all: 1, program_peak: 2, all_peak: 3 });
         u.put(&mut bytes);

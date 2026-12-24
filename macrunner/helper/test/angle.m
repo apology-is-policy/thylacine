@@ -2,8 +2,8 @@
 // helper, tried without a machine: epoxy finds ANGLE beside the program, ANGLE gives OpenGL ES 3 on
 // Metal, a picture copied into an IOSurface lands there whole, the right way up and as blue, green, red,
 // alpha, and a Metal event tells when; and a thread that waits for the GPU does not hold up another's
-// calls; and work that Metal threw away ends no fence but its own. It also says what the parts of a frame
-// cost. angle.sh builds and runs it, and virgl.m after it.
+// calls; and work that Metal threw away ends no fence but its own, and holds up nobody's work. It also says
+// what the parts of a frame cost. angle.sh builds and runs it, and virgl.m after it.
 #include <IOSurface/IOSurface.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -347,6 +347,50 @@ static void work_thrown_away(uint64_t number)
     printf("thrown away: fences and contexts go on\n");
 }
 
+// Such a buffer does not signal its events either. Here it is only the signal that is lost.
+static atomic_int signals_lost = -1; // how many, or -1 while none is
+static void (*real_signal)(id, SEL, id, uint64_t);
+
+static void signal_of(id buffer, SEL sel, id e, uint64_t value)
+{
+    if (atomic_load(&signals_lost) < 0) {
+        real_signal(buffer, sel, e, value);
+    } else {
+        atomic_fetch_add(&signals_lost, 1);
+    }
+}
+
+static void a_lost_signal(void)
+{
+    const SEL sel = @selector(encodeSignalEvent:value:);
+    Class kind = object_getClass([[metal newCommandQueue] commandBuffer]);
+    GLuint t = texture(64, 64);
+    EGLSyncKHR fence;
+    GLsync sync;
+    double from;
+
+    real_signal = (void *)method_setImplementation(class_getInstanceMethod(kind, sel), (IMP)signal_of);
+    atomic_store(&signals_lost, 0);
+    work(16);
+    sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    need(atomic_exchange(&signals_lost, -1) > 0, "a fence signals no event: nothing is tried here");
+    // As virglrenderer goes from a program's context to its own for a copy.
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, other);
+    glWaitSync(sync, 0, GL_TIMEOUT_IGNORED);
+    framebuffer(t);
+    glClear(GL_COLOR_BUFFER_BIT);
+    fence = eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, NULL);
+    glFlush();
+    from = ms();
+    if (!told(fence)) {
+        bad("work that Metal threw away holds up another program's");
+    }
+    printf("a lost signal: the next context's work is done after %.1f ms\n", ms() - from);
+    glDeleteSync(sync);
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx);
+}
+
 // Whether a new texture has what another program left: ANGLE does not clear one that is made without pixels.
 static void new_memory(void)
 {
@@ -434,6 +478,7 @@ int main(void)
         two_threads();
         new_memory();
         work_thrown_away(3);
+        a_lost_signal();
         costs(4);
         if (glGetError()) {
             bad("an error nobody asked about");

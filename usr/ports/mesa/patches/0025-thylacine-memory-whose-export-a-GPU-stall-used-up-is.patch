@@ -1,6 +1,6 @@
-From cb10165bcd8bf783015af559c5fe194e340035b8 Mon Sep 17 00:00:00 2001
+From 18b391c53643c897ee8d299c1a4666dddf99b2c8 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <michaelf.ms@gmail.com>
-Date: Thu, 24 Dec 2026 11:08:35 +0100
+Date: Thu, 24 Dec 2026 13:15:40 +0100
 Subject: [PATCH] thylacine: memory whose export a GPU stall used up is made
  anew
 
@@ -20,6 +20,11 @@ virtqueue. The late request is on the device and names the object, and
 vkFreeMemory runs in the host's ring thread, so a free sent at once can take
 the object away while the request uses it.
 
+When that round trip cannot be sent, the object is not freed at all, and
+neither is the device it belongs to, nor the instance: the host frees what a
+device still has when it is destroyed, in the same ring thread. All of it
+ends with the context, behind everything the context was sent.
+
 The waits for a refused buffer, ring, memory or image are made without the
 renderer's or the winsys's mutex. They can last as long as a stall, and with
 the mutex held every other thread's submit stood still behind them.
@@ -30,12 +35,15 @@ Claude-Session: https://claude.ai/code/session_01U4k41bR7Cvc7jZ1iznAXWU
  .../virgl/thylacine/virgl_thylacine_winsys.c  | 15 +++++
  .../winsys/virgl/thylacine/warp_client.c      | 36 +++++++---
  .../winsys/virgl/thylacine/warp_client.h      | 14 ++++
- src/virtio/vulkan/vn_device_memory.c          | 65 +++++++++++++++++--
- src/virtio/vulkan/vn_device_memory.h          | 11 ++++
- src/virtio/vulkan/vn_renderer.h               | 11 ++++
+ src/virtio/vulkan/vn_device.c                 | 24 ++++---
+ src/virtio/vulkan/vn_device_memory.c          | 67 +++++++++++++++++--
+ src/virtio/vulkan/vn_device_memory.h          | 11 +++
+ src/virtio/vulkan/vn_instance.c               | 15 +++--
+ src/virtio/vulkan/vn_instance.h               |  9 +++
+ src/virtio/vulkan/vn_renderer.h               | 11 +++
  src/virtio/vulkan/vn_renderer_thylacine.c     | 20 ++++++
  src/virtio/vulkan/vn_wsi_thylacine.c          | 17 ++++-
- 8 files changed, 173 insertions(+), 16 deletions(-)
+ 11 files changed, 209 insertions(+), 30 deletions(-)
 
 diff --git a/src/gallium/winsys/virgl/thylacine/virgl_thylacine_winsys.c b/src/gallium/winsys/virgl/thylacine/virgl_thylacine_winsys.c
 index 0ff6224..b3eadda 100644
@@ -218,16 +226,51 @@ index 1d0adf0..a791eaa 100644
  /* Connect + mint the context + open the hot fds. Returns 0, or -1 when
   * /srv/warp is absent, the device is 2D (`virgl 0`), or any mint fails —
   * the caller falls back (or SKIPs); nothing is left open on failure. */
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index 86f309d..8bb5fc3 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -651,15 +651,21 @@ vn_DestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator)
+ 
+    vn_device_queue_family_fini(dev);
+ 
+-   vn_async_vkDestroyDevice(dev->primary_ring, device, NULL);
+-
+-   /* We must emit vkDestroyDevice before releasing bound ring_idx. Otherwise,
+-    * another thread might reuse their ring_idx while they are still bound to
+-    * the queues in the renderer.
+-    */
+-   for (uint32_t i = 0; i < dev->queue_count; i++) {
+-      if (!dev->queues[i].emulated)
+-         vn_instance_release_ring_idx(dev->instance, dev->queues[i].ring_idx);
++#ifdef __thylacine__
++   if (!p_atomic_read(&dev->instance->bo_roundtrip_lost))
++#endif
++   {
++      vn_async_vkDestroyDevice(dev->primary_ring, device, NULL);
++
++      /* We must emit vkDestroyDevice before releasing bound ring_idx.
++       * Otherwise, another thread might reuse their ring_idx while they are
++       * still bound to the queues in the renderer.
++       */
++      for (uint32_t i = 0; i < dev->queue_count; i++) {
++         if (!dev->queues[i].emulated)
++            vn_instance_release_ring_idx(dev->instance,
++                                         dev->queues[i].ring_idx);
++      }
+    }
+ 
+    vk_free(alloc, dev->queues);
 diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
-index 016a5a0..dd8c0d8 100644
+index 016a5a0..70fde77 100644
 --- a/src/virtio/vulkan/vn_device_memory.c
 +++ b/src/virtio/vulkan/vn_device_memory.c
-@@ -53,9 +53,39 @@ vn_device_memory_free_simple(struct vn_device *dev,
+@@ -53,9 +53,41 @@ vn_device_memory_free_simple(struct vn_device *dev,
  {
     VkDevice dev_handle = vn_device_to_handle(dev);
     VkDeviceMemory mem_handle = vn_device_memory_to_handle(mem);
 +#ifdef __thylacine__
-+   /* the host frees it with the context */
++   /* it goes with the context (vn_instance::bo_roundtrip_lost) */
 +   if (mem->bo_roundtrip_lost)
 +      return;
 +#endif
@@ -253,8 +296,10 @@ index 016a5a0..dd8c0d8 100644
 +   if (vn_ring_submit_roundtrip(dev->primary_ring,
 +                                &mem->bo_roundtrip_seqno) == VK_SUCCESS)
 +      mem->bo_roundtrip_seqno_valid = true;
-+   else
++   else {
 +      mem->bo_roundtrip_lost = true;
++      p_atomic_set(&dev->instance->bo_roundtrip_lost, true);
++   }
 +   return VN_THYLACINE_MEMORY_SPENT;
 +}
 +#endif
@@ -262,7 +307,7 @@ index 016a5a0..dd8c0d8 100644
  VkResult
  vn_device_memory_wait_alloc(struct vn_device *dev,
                              struct vn_device_memory *mem)
-@@ -92,9 +122,14 @@ vn_device_memory_bo_init(struct vn_device *dev, struct vn_device_memory *mem)
+@@ -92,9 +124,14 @@ vn_device_memory_bo_init(struct vn_device *dev, struct vn_device_memory *mem)
     const struct vk_device_memory *mem_vk = &mem->base.vk;
     const VkMemoryType *mem_type = &dev->physical_device->memory_properties
                                        .memoryTypes[mem_vk->memory_type_index];
@@ -278,7 +323,7 @@ index 016a5a0..dd8c0d8 100644
  }
  
  static inline void
-@@ -203,11 +238,29 @@ vn_device_memory_alloc_export(struct vn_device *dev,
+@@ -203,11 +240,29 @@ vn_device_memory_alloc_export(struct vn_device *dev,
                                struct vn_device_memory *mem,
                                const VkMemoryAllocateInfo *alloc_info)
  {
@@ -308,7 +353,7 @@ index 016a5a0..dd8c0d8 100644
     if (result != VK_SUCCESS) {
        vn_device_memory_free_simple(dev, mem);
        return result;
-@@ -432,10 +485,7 @@ vn_FreeMemory(VkDevice device,
+@@ -432,10 +487,7 @@ vn_FreeMemory(VkDevice device,
     /* ensure renderer side import still sees the resource */
     vn_device_memory_bo_fini(dev, mem);
  
@@ -320,7 +365,7 @@ index 016a5a0..dd8c0d8 100644
     vk_device_memory_destroy(&dev->base.vk, pAllocator, &mem->base.vk);
  }
  
-@@ -479,6 +529,11 @@ vn_MapMemory2(VkDevice device,
+@@ -479,6 +531,11 @@ vn_MapMemory2(VkDevice device,
      */
     if (need_bo) {
        result = vn_device_memory_bo_init(dev, mem);
@@ -361,6 +406,52 @@ index 5dec454..3185287 100644
  /* Thylacine WSI (W-3d): the no-eager-mint marker.  Chained at the HEAD of a
   * swapchain-image allocation's pNext by vn_wsi_thylacine.c's create_mem and
   * stripped by vn_device_memory_alloc before anything is encoded -- it never
+diff --git a/src/virtio/vulkan/vn_instance.c b/src/virtio/vulkan/vn_instance.c
+index 2567cfa..e7eb957 100644
+--- a/src/virtio/vulkan/vn_instance.c
++++ b/src/virtio/vulkan/vn_instance.c
+@@ -446,11 +446,16 @@ vn_DestroyInstance(VkInstance _instance,
+    mtx_destroy(&instance->ring_idx_mutex);
+ 
+    if (instance->renderer) {
+-      struct vn_ring_submit_command ring_submit;
+-      vn_submit_vkDestroyInstance(instance->ring.ring, 0, _instance, NULL,
+-                                  &ring_submit);
+-      if (ring_submit.ring_seqno_valid)
+-         vn_ring_wait_seqno(instance->ring.ring, ring_submit.ring_seqno);
++#ifdef __thylacine__
++      if (!p_atomic_read(&instance->bo_roundtrip_lost))
++#endif
++      {
++         struct vn_ring_submit_command ring_submit;
++         vn_submit_vkDestroyInstance(instance->ring.ring, 0, _instance, NULL,
++                                     &ring_submit);
++         if (ring_submit.ring_seqno_valid)
++            vn_ring_wait_seqno(instance->ring.ring, ring_submit.ring_seqno);
++      }
+ 
+       vn_instance_fini_ring(instance);
+ 
+diff --git a/src/virtio/vulkan/vn_instance.h b/src/virtio/vulkan/vn_instance.h
+index 60e4859..cfbccef 100644
+--- a/src/virtio/vulkan/vn_instance.h
++++ b/src/virtio/vulkan/vn_instance.h
+@@ -65,6 +65,15 @@ struct vn_instance {
+ 
+    bool engine_is_zink;
+ 
++#ifdef __thylacine__
++   /* An export may still run and no free can be put behind it
++    * (vn_device_memory::bo_roundtrip_lost).  The host frees the memory of a
++    * device it destroys, so neither the device nor this is destroyed by a
++    * command: both end with the context, behind everything it was sent.
++    */
++   bool bo_roundtrip_lost;
++#endif
++
+    struct {
+       mtx_t mutex;
+       bool initialized;
 diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
 index 3a4bb78..5649df8 100644
 --- a/src/virtio/vulkan/vn_renderer.h

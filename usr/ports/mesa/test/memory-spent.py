@@ -9,6 +9,8 @@ from pathlib import Path
 CUT = {
     'vn_device_memory.c': ['vn_device_memory_free_simple', 'vn_device_memory_free_exported', 'vn_device_memory_export_spent', 'vn_device_memory_bo_init',
                            'vn_device_memory_alloc_export', 'vn_FreeMemory'],
+    'vn_device.c': ['vn_DestroyDevice'],
+    'vn_instance.c': ['vn_DestroyInstance'],
     'vn_wsi_thylacine.c': ['vn_thylacine_wsi_finish_create', 'vn_thylacine_wsi_finish_create_blit'],
 }
 SPENT = '   if (result == VN_THYLACINE_MEMORY_SPENT)\n      return vn_device_memory_export_spent(dev, mem);\n'
@@ -19,6 +21,11 @@ MUTANTS = {
     'no-bound': [('vn_device_memory_alloc_export', '>= VN_THYLACINE_MEMORY_SPENT_BOUND_NS', '< 0')],
     'bound-from-the-refusal': [('vn_device_memory_alloc_export', '   while (result == VN_', '   *(int64_t *)&since = os_time_get_nano();\n   while (result == VN_')],
     'lost-and-freed': [('vn_device_memory_free_simple', 'if (mem->bo_roundtrip_lost)', 'if (0)')],
+    'lost-untold': [('vn_device_memory_export_spent', 'p_atomic_set(&dev->instance->bo_roundtrip_lost, true);', '')],
+    'device-destroyed': [('vn_DestroyDevice', 'if (!p_atomic_read(&dev->instance->bo_roundtrip_lost))', 'if (1)')],
+    'instance-destroyed': [('vn_DestroyInstance', 'if (!p_atomic_read(&instance->bo_roundtrip_lost))', 'if (1)')],
+    'device-kept': [('vn_DestroyDevice', 'if (!p_atomic_read(&dev->instance->bo_roundtrip_lost))', 'if (0)')],
+    'instance-kept': [('vn_DestroyInstance', 'if (!p_atomic_read(&instance->bo_roundtrip_lost))', 'if (0)')],
     'old-signal-kept': [('vn_device_memory_export_spent', 'mem->bo_roundtrip_seqno_valid = true', 'mem->bo_roundtrip_seqno_valid = false')],
     'image-forgets': [('vn_thylacine_wsi_finish_create', SPENT, '')],
     'blit-image-forgets': [('vn_thylacine_wsi_finish_create_blit', SPENT, '')],

@@ -262,6 +262,12 @@ impl Gpu {
     pub fn resource_create_3d(&mut self, payer: u64, resource_id: u32, target: u32, format: u32, bind: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32, flags: u32) -> Result<(), Error> {
         self.invoke(Request::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, payer }).unwrap_or_else(Err)
     }
+    /// What `resource_create_3d` would say of the room for this shape, asked before a
+    /// backing is made for it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn texture_room(&self, payer: u64, target: u32, format: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32) -> Result<(), Error> {
+        self.query(Request::TextureRoom { target, format, width, height, depth, array_size, last_level, nr_samples, payer }).unwrap_or_else(Err)
+    }
     pub fn set_scanout(&mut self, resource_id: u32, w: u32, h: u32) -> Result<(), Error> {
         let r: Result<(), Error> = self.invoke(Request::SetScanout { resource_id, w, h }).unwrap_or(Err(Error::Hardware));
         self.scanout_answered(resource_id, r.is_ok());

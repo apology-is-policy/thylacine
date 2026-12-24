@@ -281,9 +281,9 @@ fn write_exact(fd: i64, r: Ready, buf: &[u8]) -> bool {
     let mut off = 0usize;
     // Bounds the CUMULATIVE time spent making no progress, reset by any byte
     // written. A per-wait bound would not terminate if readiness kept firing
-    // while the write kept returning 0 -- POLLOUT is netd's `can_send()`
-    // sampled at poll time, and a window that opens and closes again between
-    // the poll and the write is a spurious wakeup, not a contract violation.
+    // while the write kept returning 0 -- POLLOUT is sampled at poll time, and
+    // a window that opens and closes again between the poll and the write is a
+    // spurious wakeup, not a contract violation.
     // Without this the loop would be bounded only by the peer's good behaviour.
     let mut stalled_since: Option<libthyla_rs::time::Instant> = None;
     while off < buf.len() {

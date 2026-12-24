@@ -797,7 +797,11 @@ now a charge: `Objects::host_room` counts a context's host objects by bytes (up 
 ledger entry is gone, those given back included. The answer is a `Room`: `Later` when the
 mint fits once what the context gave back is gone, which the client asks again for by the
 clock, and `No` (`TooManyResources`) when it does not. Nothing is made either way. A
-context that owes nothing is judged by the compositor's own budget alone.
+context that owes nothing is judged by the compositor's own budget alone. Only a free that
+is still to come counts as one: `Gpu::frees_coming` names them (a debt, a ring that waits for
+its last mapping or for the display, and what was freed since the ledger last heard), and it
+is asked only where the answer would be `Later`. An entry whose free was given up stays in
+the ledger for the life of the service, and nobody is told to wait for it.
 
 `Error::Later` has a second source, `gpu_api::create_waits`: a blob create that names a
 client's memory object, while a chain of its context is parked. The client's driver sent the
@@ -810,7 +814,9 @@ connection, or 0 for the compositor's own. `texture::host_bytes` computes what t
 keeps from the shape, since the backing a client declares may be one page, and
 `Objects::texture_room` refuses a create past `limits::PROGRAM_TEXTURE_MAX` for one
 program or `TEXTURE_MAX` for all, with `TooManyResources` and nothing made, or with
-`Later` when only what the program itself gave back is in the way. The
+`Later` when only what the program itself gave back, and is still to go, is in the way.
+`TextureRoom` asks that question alone, with the shape and the payer and nothing to make,
+for a client that was told `Later` before. The
 compositor's textures count in the whole and are never refused. The charge ends with the
 ledger entry. `TextureUse` answers what all have now, and the most that one program and
 that all have had. Not counted: what a command stream makes by itself, and a freed

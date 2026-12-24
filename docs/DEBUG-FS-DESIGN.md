@@ -2229,7 +2229,13 @@ any thread of a multi-threaded spawner can consume).
    child's state, and continues it, before it asks for a stop, because a stop now
    finds no EL0 frame and takes the hold. A child in the spawner's own group is
    continued with that group, so its stop does not end the wait: `^Z` and `fg`
-   while a debugger launches its target cost it nothing. Otherwise, when the pid
+   while a debugger launches its target cost it nothing. For that the two must be
+   stopped together. A spawner that catches the key, or holds it back, is not
+   stopped by it, and its shell then has nothing to continue; so the child, whose
+   default would be to stop, is passed over as well while it is UNBORN. It loads
+   on, the spawn returns, and the spawner's handler decides with the pid in hand.
+   Because the wait's answer depends on both groups, `setpgid` and `setsid` wake
+   it too. Otherwise, when the pid
    comes back, the child's image is loaded and the child has executed nothing,
    which is the macOS contract. A late exec failure still reports as the child's
    exit status, as it does for any spawn.

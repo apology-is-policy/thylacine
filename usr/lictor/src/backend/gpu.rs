@@ -3638,6 +3638,17 @@ impl Gpu {
         self.owed_frees.iter().any(|o| o.res == resource_id)
     }
 
+    /// The resources this service is still to free, or has freed since the last
+    /// `take_retired_resources`: a debt, a ring that waits for its last mapping,
+    /// and one that waits for the display. One given up is in none of them.
+    pub fn frees_coming(&self) -> alloc::vec::Vec<u32> {
+        self.owed_frees.iter().map(|o| o.res)
+            .chain(self.hostmem_parked.iter().map(|p| p.ring.res_id))
+            .chain(self.condemned[..self.condemned_n].iter().filter(|e| e.unref_requested).map(|e| e.res))
+            .chain(self.retired_resources.iter().copied())
+            .collect()
+    }
+
     /// The owed frees a new chain may not go to the device past, and the one
     /// standing down after a stall its own repeat met, whose holders' chains
     /// may (`gpu_api::owed_barrier`); neither once the engine is dead (nothing

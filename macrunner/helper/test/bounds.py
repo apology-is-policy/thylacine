@@ -2,7 +2,7 @@
 """What a guest can have QEMU do in turn is bounded: lines in the log (0011) and tries of a picture's size
 (0010). The functions are cut out of the patched source and run against a clock of this test's own.
 
-  macrunner/helper/test/bounds.py [<QEMU's source>]     exit 0 pass, 1 fail
+  macrunner/helper/test/bounds.py [<QEMU's source> <virglrenderer's>]     exit 0 pass, 1 fail
 """
 import os, pathlib, re, subprocess, sys, tempfile
 
@@ -15,6 +15,8 @@ STUBS = r"""
 #include <stdio.h>
 #include <string.h>
 #define G_USEC_PER_SEC 1000000
+#define ARRAY_SIZE(a) (int)(sizeof(a) / sizeof((a)[0]))
+#define g_str_has_prefix(s, p) (!strncmp(s, p, strlen(p)))
 #define g_mutex_lock(m) (++*(m) == 1 ? 0 : bad("a lock taken twice"))
 #define g_mutex_unlock(m) (--*(m) == 0 ? 0 : bad("a lock let go twice"))
 #define g_clear_pointer(p, f) do { if (*(p)) { f(*(p)); } *(p) = NULL; } while (0)
@@ -83,27 +85,55 @@ static void log_lines(void)
     int may = 0, other = 0;
 
     now_us += 60 * G_USEC_PER_SEC;
-    for (int i = 0; i < 1000; i++, now_us += 1000) may += guest_may_log(LINES_CONTEXT);
+    for (int i = 0; i < 1000; i++, now_us += 1000) may += guest_may_log(LINES_GUEST);
     if (may != 10) bad("a program's lines are not ten in ten seconds");
-    for (int i = 0; i < 3; i++) other += guest_may_log(LINES_OTHER);
+    for (int i = 0; i < 3; i++) other += guest_may_log(LINES_HOST);
     if (other != 3) bad("a program that draws wrongly silences the host's own lines");
     if (left_out_told) bad("what is left out is told too early");
     // The guest ends, and again and again: told once, and no way to more lines.
     for (int i = 0; i < 100; i++, now_us += 1000) {
         guest_log_end();
-        may += guest_may_log(LINES_CONTEXT);
+        may += guest_may_log(LINES_GUEST);
     }
     if (left_out_told != 1 || left_out_sum != 990) bad("what is left out is not told once when the guest ends");
     if (may != 10) bad("a reset gives a program more lines");
     now_us += 11 * G_USEC_PER_SEC;
-    if (!guest_may_log(LINES_CONTEXT)) bad("after ten seconds there are no lines again");
+    if (!guest_may_log(LINES_GUEST)) bad("after ten seconds there are no lines again");
     if (left_out_told != 2 || left_out_sum != 990 + 100) bad("the next line does not tell what was left out since");
+}
+
+// Every line that virglrenderer can have, from its source.
+static const char *const all[] = {
+LINES
+};
+
+static void whose_lines(void)
+{
+    static const char *const hosts[] = {"fence sync object, waiting", "Wait sync failed", "waiting on condition", "renderer poll()"};
+    int met[ARRAY_SIZE(hosts)] = {0};
+
+    for (int i = 0; i < ARRAY_SIZE(all); i++) {
+        bool host = false;
+        for (int j = 0; j < ARRAY_SIZE(hosts); j++) {
+            if (strstr(all[i], hosts[j])) {
+                host = met[j] = true;
+            }
+        }
+        if ((kind_of_line(all[i]) == LINES_HOST) != host) {
+            printf("      %s", all[i]);
+            bad(host ? "a line of the host's is counted with a guest's" : "a line of a guest's is counted with the host's");
+        }
+    }
+    for (int j = 0; j < ARRAY_SIZE(hosts); j++) {
+        if (!met[j]) bad("virglrenderer has not one of the lines that are the host's");
+    }
 }
 
 int main(void)
 {
     frames();
     log_lines();
+    whose_lines();
     if (!failed) printf("PASS: what a guest asks for in turn is bounded\n");
     return failed;
 }
@@ -118,13 +148,18 @@ def cut(text, start, end):
 
 
 def main():
-    source = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else BUILD / "src/qemu")
+    source, library = map(pathlib.Path, sys.argv[1:3] if len(sys.argv) > 2 else (BUILD / "src/qemu", BUILD / "src/virgl"))
     listener = (source / "ui/dbus-listener.c").read_text()
     virgl = (source / "hw/display/virtio-gpu-virgl.c").read_text()
-    if 'strstr(message, "context ") ? LINES_CONTEXT : LINES_OTHER' not in virgl or "    guest_log_end();\n" not in virgl:
+    if "guest_may_log(kind_of_line(message))" not in virgl or "    guest_log_end();\n" not in virgl:
         sys.exit("FAIL: nobody asks for the bound of the log")
+    lines = [line for f in sorted((library / "src").glob("**/*.c"))
+             for line in re.findall(r'\bvirgl_(?:error|warn)\(\s*("(?:[^"\\]|\\.)*")', f.read_text())]
+    if len(lines) < 100:
+        sys.exit(f"FAIL: only {len(lines)} lines found in virglrenderer's source")
     text = (STUBS + cut(listener, "static bool dbus_frames_fit(", r"\n}\n") +
-            cut(virgl, "enum { LINES_CONTEXT", r"\nstatic void guest_log_end\(void\)\n.*?\n}\n") + TEST)
+            cut(virgl, "enum { LINES_GUEST", r"\nstatic void guest_log_end\(void\)\n.*?\n}\n") +
+            TEST.replace("LINES\n}", ",\n".join(lines) + "\n}"))
     with tempfile.TemporaryDirectory() as work:
         c = pathlib.Path(work) / "bounds.c"
         c.write_text(text)

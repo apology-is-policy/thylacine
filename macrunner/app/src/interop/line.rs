@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,8 +13,9 @@ use std::time::Duration;
 use macline::{End, Event, Kind, Line, Parser};
 
 use super::log::Log;
+use super::meter::{Meter, Taken};
 use super::snarf::Pasteboard;
-use super::tree::{Session, Shared};
+use super::tree::{Session, Shared, CHANNELS_MAX};
 use super::Config;
 
 /// The largest frame this end accepts.
@@ -23,6 +23,8 @@ const MAXFRAME: u32 = 65536;
 /// A channel whose queue toward its session passes this many bytes is closed (the driver's rule
 /// for its own queues, 4.4: one channel never stalls another).
 const QUEUE_MAX: usize = 16 << 20;
+/// What a piece of data costs while it waits, beside its bytes: it can be empty.
+const PIECE_COST: usize = 128;
 const RETRY: Duration = Duration::from_millis(200);
 /// Before the driver's HELLO, bytes followed by this long with none was a cut line: a device reset
 /// with this connection already made can drop the rest of its first buffer, and the driver's HELLO
@@ -110,8 +112,8 @@ impl Ends {
 }
 
 struct Channel {
-    tx: mpsc::Sender<Vec<u8>>,
-    queued: Arc<AtomicUsize>,
+    tx: mpsc::Sender<(Vec<u8>, Taken)>,
+    queue: Arc<Meter>,
 }
 
 /// One connection, from its first byte to its end: Ok when QEMU closed it, Err with the record's
@@ -188,31 +190,41 @@ fn connection(mut stream: UnixStream, shared: &Arc<Shared>, cut_wait: Duration) 
                 }
                 Ok(Event::Opened(c)) => {
                     shared.log.line(&format!("open chan {c}"));
+                    let Some(one) = shared.channel() else {
+                        // One that is refused has its id until the guest closes it too.
+                        if ends.lock_wire().line.taken() > CHANNELS_MAX {
+                            break 'conn Err(format!(
+                                "line error: {CHANNELS_MAX} channels are open"
+                            ));
+                        }
+                        shared
+                            .log
+                            .line(&format!("chan {c} closed: no room for its session"));
+                        ends.send_close(c);
+                        continue;
+                    };
                     let (tx, rx) = mpsc::channel();
-                    let queued = Arc::new(AtomicUsize::new(0));
-                    chans.insert(
-                        c,
-                        Channel {
-                            tx,
-                            queued: queued.clone(),
-                        },
-                    );
-                    let (ends, shared) = (ends.clone(), shared.clone());
-                    thread::Builder::new()
+                    let queue = shared.queue(QUEUE_MAX);
+                    chans.insert(c, Channel { tx, queue });
+                    let (to, shared) = (ends.clone(), shared.clone());
+                    let thread = thread::Builder::new()
                         .name(format!("mac line chan {c}"))
-                        .spawn(move || session(c, rx, queued, ends, shared))
-                        .map_err(|e| format!("line error: no thread for chan {c}: {e}"))?;
+                        .spawn(move || session(c, rx, to, shared, one));
+                    if let Err(e) = thread {
+                        break 'conn Err(format!("line error: no thread for chan {c}: {e}"));
+                    }
                 }
                 Ok(Event::Data(c, d)) => {
                     if let Some(ch) = chans.get(&c) {
-                        let len = d.len();
-                        if ch.queued.fetch_add(len, Ordering::AcqRel) + len > QUEUE_MAX {
+                        let Some(held) = ch.queue.take(PIECE_COST + d.len()) else {
                             shared.log.line(&format!(
-                                "chan {c} closed: its queue passed {QUEUE_MAX} bytes"
+                                "chan {c} closed: no room for what it sent and was not read"
                             ));
                             // Its session ends, and sends this end's CLOSE.
                             chans.remove(&c);
-                        } else if ch.tx.send(d).is_err() {
+                            continue;
+                        };
+                        if ch.tx.send((d, held)).is_err() {
                             // The session ended on its own (its stream was not 9P) and closed.
                             chans.remove(&c);
                         }
@@ -239,21 +251,14 @@ fn connection(mut stream: UnixStream, shared: &Arc<Shared>, cut_wait: Duration) 
 
 fn session(
     chan: u32,
-    rx: mpsc::Receiver<Vec<u8>>,
-    queued: Arc<AtomicUsize>,
+    rx: mpsc::Receiver<(Vec<u8>, Taken)>,
     ends: Arc<Ends>,
     shared: Arc<Shared>,
+    _one: Taken,
 ) {
     let mut s = Session::new(chan, shared);
-    let mut out = Vec::new();
-    for data in rx {
-        queued.fetch_sub(data.len(), Ordering::AcqRel);
-        out.clear();
-        let fed = s.feed(&data, &mut out);
-        if !out.is_empty() {
-            ends.send_data(chan, &out);
-        }
-        if let Err(why) = fed {
+    for (data, _held) in rx {
+        if let Err(why) = s.feed(&data, &mut |replies| ends.send_data(chan, replies)) {
             ends.log.line(&format!("chan {chan} closed: {why}"));
             break;
         }
@@ -272,11 +277,22 @@ mod tests {
     use crate::interop::Shares;
     use std::sync::mpsc::RecvTimeoutError;
 
+    fn nothing_shared() -> Shared {
+        let pb = Arc::new(MemoryPasteboard::new(""));
+        let shares = Arc::new(Shares::new(Vec::new(), None).unwrap());
+        Shared::new(shares, pb, Arc::new(Log::open(None).unwrap()))
+    }
+
     /// The app's end of a connection over one half of a socket pair; the other half is QEMU's.
     fn app_end(cut_wait: Duration) -> (UnixStream, mpsc::Receiver<Result<(), String>>) {
-        let pb = Arc::new(MemoryPasteboard::new(""));
-        let log = Arc::new(Log::open(None).unwrap());
-        let shared = Arc::new(Shared::new(Arc::new(Shares::new(Vec::new(), None).unwrap()), pb, log));
+        app_end_of(nothing_shared(), cut_wait)
+    }
+
+    fn app_end_of(
+        shared: Shared,
+        cut_wait: Duration,
+    ) -> (UnixStream, mpsc::Receiver<Result<(), String>>) {
+        let shared = Arc::new(shared);
         let (qemu, app) = UnixStream::pair().unwrap();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -358,6 +374,83 @@ mod tests {
         assert!(matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)), "the line stands");
         drop(qemu);
         assert_eq!(ended(&done), Ok(()));
+    }
+
+    fn frame(kind: Kind, chan: u32, data: &[u8]) -> Vec<u8> {
+        let mut f = Vec::new();
+        macline::put(&mut f, kind, chan, data);
+        f
+    }
+
+    /// The app's frames up to its CLOSE for `chan`: that is not in them.
+    fn until_close(qemu: &mut UnixStream, chan: u32) -> usize {
+        let (mut parser, mut buf, mut frames) = (Parser::new(MAXFRAME), vec![0; 65536], 0);
+        qemu.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        loop {
+            while let Some((kind, c, _)) = parser.next().unwrap() {
+                if kind == Kind::Close && c == chan {
+                    return frames;
+                }
+                frames += 1;
+            }
+            let n = qemu.read(&mut buf).expect("no CLOSE came");
+            assert!(n > 0, "the line ended without a CLOSE");
+            parser.push(&buf[..n]);
+        }
+    }
+
+    #[test]
+    fn there_are_so_many_sessions_and_no_more() {
+        let shared = nothing_shared();
+        // Channels that are gone, whose sessions still wait for the Mac: room for one more.
+        let busy: Vec<_> = (1..CHANNELS_MAX).map(|_| shared.channel()).collect();
+        assert!(busy.iter().all(Option::is_some));
+        let (mut qemu, done) = app_end_of(shared, Duration::from_secs(5));
+        qemu.write_all(&driver_hello()).unwrap();
+        for chan in [1, 2] {
+            qemu.write_all(&frame(Kind::Open, chan, &[])).unwrap();
+        }
+        assert_eq!(until_close(&mut qemu, 2), 1, "the HELLO and nothing else");
+        // Those that are refused and that the guest never closes are bounded too.
+        for chan in 3..=CHANNELS_MAX as u32 + 1 {
+            assert!(done.try_recv().is_err(), "ended before channel {chan}");
+            qemu.write_all(&frame(Kind::Open, chan, &[])).unwrap();
+        }
+        assert!(ended(&done).unwrap_err().contains("channels are open"));
+    }
+
+    /// A channel that sends `count` requests of `size` bytes in a piece each and takes none of the answers,
+    /// which are of eleven bytes: its session waits for that, and it is closed long before the last.
+    fn closed_for_what_waits(size: usize, count: usize) {
+        let mut shared = nothing_shared();
+        shared.hold_at_most(1 << 20);
+        let (mut qemu, done) = app_end_of(shared, Duration::from_secs(5));
+        qemu.write_all(&driver_hello()).unwrap();
+        qemu.write_all(&frame(Kind::Open, 1, &[])).unwrap();
+        let mut ask = (size as u32).to_le_bytes().to_vec();
+        ask.push(140);
+        ask.resize(size, 0);
+        for _ in 0..count {
+            qemu.write_all(&frame(Kind::Data, 1, &ask)).unwrap();
+        }
+        let answers = until_close(&mut qemu, 1);
+        assert!(
+            (2..count * 3 / 5).contains(&answers),
+            "{answers} answered of {count}"
+        );
+        drop(qemu);
+        assert_eq!(ended(&done), Ok(()));
+    }
+
+    #[test]
+    fn what_a_channel_has_waiting_counts_with_the_rest() {
+        closed_for_what_waits(8000, 2500);
+    }
+
+    #[test]
+    fn a_piece_of_a_few_bytes_counts_for_what_it_costs() {
+        closed_for_what_waits(7, 30000);
     }
 
     #[test]

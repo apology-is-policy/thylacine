@@ -165,14 +165,19 @@ fn open_read_string(root: i64, path: &str) -> String {
     s
 }
 
-fn write_ctl(root: i64, path: &str, data: &str) -> bool {
+/// One whole write, tried once: `Err` is what the open or the write answered.
+fn write_try(root: i64, path: &str, data: &[u8]) -> Result<(), i64> {
     let fd = unsafe { t_open(root, path.as_ptr(), path.len(), T_OWRITE) };
     if fd < 0 {
-        return false;
+        return Err(fd);
     }
     let n = unsafe { t_write(fd, data.as_ptr(), data.len()) };
     unsafe { t_close(fd) };
-    n == data.len() as i64
+    if n == data.len() as i64 { Ok(()) } else { Err(n) }
+}
+
+fn write_ctl(root: i64, path: &str, data: &str) -> bool {
+    write_try(root, path, data.as_bytes()).is_ok()
 }
 
 /// The broker's stall (GPU-DESIGN 4.5.15) refuses every submission with EAGAIN until
@@ -2064,9 +2069,12 @@ fn xproc_spent_memory() -> u64 {
 /// A program gives an object back while its own job runs (GPU-DESIGN 4.5.15). The
 /// broker takes the free as a debt, so the destroy, and with it the compositor's
 /// loop, waits for no job. The memory is the program's until the job ends: with
-/// 160 MiB owed it gets 16 more and not 64, of its 192. Another program's object
-/// that needs the room is made once the job has ended. Returns how long the destroy
-/// took, and how long after the job the room came back, in ms.
+/// 160 MiB owed it gets 16 more and not 64, of its 192, and is told to ask again
+/// (EAGAIN), since the room is coming. Its next chain waits behind that debt, and a
+/// request that names a memory object waits with it: the chain may be the one that
+/// makes the object. One that names none does not. Another program's object that
+/// needs the room is made once the job has ended. Returns how long the destroy took,
+/// and how long after the job the room came back, in ms.
 fn xproc_busy_retire() -> (u64, u64) {
     const MIB: u64 = 1 << 20;
     // As in `xproc_owed_retire`: a command that does nothing.
@@ -2080,26 +2088,32 @@ fn xproc_busy_retire() -> (u64, u64) {
     };
     let (holder, asker) = (warp_connect("busy-retire holder"), warp_connect("busy-retire asker"));
     let (h, a) = (ctx_on(holder), ctx_on(asker));
-    let mint = |conn: i64, ctx: u32, handle: u32, mib: u64| {
-        write_ctl(conn, &format!("ctx/{}/mem/new", ctx), &format!("{} {} 0", mib * MIB, handle))
+    let mint_try = |conn: i64, ctx: u32, handle: u32, mib: u64| {
+        write_try(conn, &format!("ctx/{}/mem/new", ctx), format!("{} {} 0", mib * MIB, handle).as_bytes())
     };
+    let mint = |conn: i64, ctx: u32, handle: u32, mib: u64| mint_try(conn, ctx, handle, mib).is_ok();
     let destroy = |conn: i64, ctx: u32, handle: u32| write_ctl(conn, &format!("ctx/{}/mem/{}/ctl", ctx, handle), "destroy");
+    // Of a memory object that no chain ever makes: the host refuses it, once it is asked.
+    let named = |kind: &str| {
+        let verb = match kind {
+            "mem" => String::from("65536 3 4242"),
+            _ => format!("3 64 64 {} 256 4242", VIRGL_FORMAT_B8G8R8A8_UNORM),
+        };
+        write_try(holder, &format!("ctx/{}/{}/new", h, kind), verb.as_bytes())
+    };
+    let submit = || {
+        let bytes: Vec<u8> = NOTHING.iter().flat_map(|d| d.to_le_bytes()).collect();
+        if let Err(e) = write_try(holder, &format!("ctx/{}/submit", h), &bytes) {
+            say(&format!("the holder's submit was refused ({})", e));
+        }
+    };
     if !mint(holder, h, 0, 160) {
         say("the holder's object was refused");
     }
     if !write_ctl(holder, "ctl", "warp-hold on") {
         say("`warp-hold on` refused");
     }
-    let bytes: Vec<u8> = NOTHING.iter().flat_map(|d| d.to_le_bytes()).collect();
-    let p = format!("ctx/{}/submit", h);
-    let fd = unsafe { t_open(holder, p.as_ptr(), p.len(), T_OWRITE) };
-    let n = if fd < 0 { fd } else { unsafe { t_write(fd, bytes.as_ptr(), bytes.len()) } };
-    if fd >= 0 {
-        unsafe { t_close(fd) };
-    }
-    if n != bytes.len() as i64 {
-        say("the holder's submit was refused");
-    }
+    submit();
     let t = libthyla_rs::time::Instant::now();
     if !destroy(holder, h, 0) {
         say("the destroy was refused");
@@ -2108,11 +2122,23 @@ fn xproc_busy_retire() -> (u64, u64) {
     if took > PROMPT_MS {
         say(&format!("the destroy waited {} ms for the program's own job", took));
     }
-    if mint(holder, h, 1, 64) {
-        say("a context was given more than its budget while it owed what it gave back");
+    match mint_try(holder, h, 1, 64) {
+        Err(-11) => {}
+        Ok(()) => say("a context was given more than its budget while it owed what it gave back"),
+        Err(e) => say(&format!("64 MiB beside what is coming back answered {}, not EAGAIN", e)),
     }
     if !mint(holder, h, 1, 16) {
         say("control: a context within its budget was refused");
+    }
+    submit();
+    for kind in ["mem", "img"] {
+        match named(kind) {
+            Err(-11) => {}
+            r => say(&format!("{} of an object that a waiting chain may make answered {:?}, not EAGAIN", kind, r)),
+        }
+    }
+    if !mint(holder, h, 2, 1) {
+        say("control: memory that names no object had to wait too");
     }
     if mint(asker, a, 0, 128) {
         say("the object went while the job could reach it, or the window holds both");
@@ -2128,7 +2154,18 @@ fn xproc_busy_retire() -> (u64, u64) {
         xproc_sleep_ms(20);
     }
     let freed = t.elapsed().as_millis() as u64;
-    if !destroy(asker, a, 0) || !destroy(holder, h, 1) {
+    // The chain has gone on, and the host answers for itself.
+    for kind in ["mem", "img"] {
+        let t = libthyla_rs::time::Instant::now();
+        loop {
+            match named(kind) {
+                Err(-5) => break,
+                Err(-11) if (t.elapsed().as_millis() as u64) < WAIT_MS => xproc_sleep_ms(20),
+                r => say(&format!("{} of an object that does not exist answered {:?} after the job, not EIO", kind, r)),
+            }
+        }
+    }
+    if !destroy(asker, a, 0) || !destroy(holder, h, 1) || !destroy(holder, h, 2) {
         say("the last destroys were refused");
     }
     warp_close(asker);

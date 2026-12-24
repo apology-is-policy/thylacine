@@ -64,7 +64,7 @@ impl Left {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Room {
     Yes,
-    /// Once the device has let go of what the program gave back.
+    /// Once the device has let go of what the program gave back and it is still to free.
     Later,
     No,
 }
@@ -136,11 +136,13 @@ impl Objects {
     /// long as the context's own work runs, and nothing else would stop a program
     /// that allocates and frees meanwhile; `Room::Later` lets it wait for that work. A
     /// context that owes nothing is the compositor's to judge.
-    pub fn host_room(&self, ctx: u32, bytes: u64) -> Room {
+    /// `coming`: the device is still to let go of this resource. An entry whose free was
+    /// given up stays for the life of the service, and nobody is told to wait for it.
+    pub fn host_room(&self, ctx: u32, bytes: u64, coming: &dyn Fn(u32) -> bool) -> Room {
         let own = || self.entries.iter().filter(|o| o.born_in == ctx);
         if !own().any(|o| o.retiring) { return Room::Yes; }
         Room::of(|paid| {
-            let left = || own().filter(|o| !paid || !o.retiring);
+            let left = || own().filter(|o| !(paid && o.retiring && coming(o.id)));
             left().fold(bytes, |held, o| held.saturating_add(o.bytes)) <= CTX_HOSTMEM_MAX
                 && left().count() < CTX_HOST_OBJECTS
         })
@@ -164,14 +166,15 @@ impl Objects {
     }
     /// Whether `payer` may be given `bytes` more. The compositor always may: its screens
     /// count in the whole, so what they take is refused to a program and never to them.
-    /// A program waits for what it gave back itself, never for another's.
-    pub fn texture_room(&self, payer: u64, bytes: u64) -> Room {
+    /// A program waits for what it gave back itself, never for another's, and only while
+    /// that is `coming`, as in `host_room`.
+    pub fn texture_room(&self, payer: u64, bytes: u64, coming: &dyn Fn(u32) -> bool) -> Room {
         if payer == 0 { return Room::Yes; }
         let (own, all) = self.textures(payer);
-        let owed = self.entries.iter().filter(|o| o.payer == payer && o.retiring)
+        let owed = || self.entries.iter().filter(|o| o.payer == payer && o.retiring && coming(o.id))
             .fold(0u64, |sum, o| sum.saturating_add(o.texture));
         Room::of(|paid| {
-            let less = if paid { owed } else { 0 };
+            let less = if paid { owed() } else { 0 };
             (own - less).saturating_add(bytes) <= PROGRAM_TEXTURE_MAX
                 && (all - less).saturating_add(bytes) <= TEXTURE_MAX
         })
@@ -355,46 +358,68 @@ mod tests {
         let mut o = Objects::default();
         o.reserve(1, 3, Kind::Context).unwrap();
         o.reserve_in(1, 7, 3, 160 * MIB).unwrap();
-        assert_eq!(o.host_room(3, 64 * MIB), Room::Yes, "a context that owes nothing is the compositor's to judge");
+        assert_eq!(o.host_room(3, 64 * MIB, &|_| true), Room::Yes, "a context that owes nothing is the compositor's to judge");
         let ticket = o.retire(1, 7, Kind::Resource).unwrap();
-        assert_eq!(o.host_room(3, 64 * MIB), Room::Later, "160 owed and 64 more pass the budget until they are paid");
-        assert_eq!(o.host_room(3, 32 * MIB), Room::Yes, "160 owed and 32 more are the budget");
-        assert_eq!(o.host_room(4, 192 * MIB), Room::Yes, "another context pays for none of it");
+        assert_eq!(o.host_room(3, 64 * MIB, &|_| true), Room::Later, "160 owed and 64 more pass the budget until they are paid");
+        assert_eq!(o.host_room(3, 32 * MIB, &|_| true), Room::Yes, "160 owed and 32 more are the budget");
+        assert_eq!(o.host_room(4, 192 * MIB, &|_| true), Room::Yes, "another context pays for none of it");
         o.reserve_in(1, 8, 3, 32 * MIB).unwrap();
-        assert_eq!(o.host_room(3, 160 * MIB), Room::Later, "beside the 32 it keeps");
-        assert_eq!(o.host_room(3, 160 * MIB + 1), Room::No, "too much with everything paid");
+        assert_eq!(o.host_room(3, 160 * MIB, &|_| true), Room::Later, "beside the 32 it keeps");
+        assert_eq!(o.host_room(3, 160 * MIB + 1, &|_| true), Room::No, "too much with everything paid");
         o.retired(ticket).unwrap();
-        assert_eq!(o.host_room(3, 192 * MIB), Room::Yes, "the entry is gone, and the charge with it");
+        assert_eq!(o.host_room(3, 192 * MIB, &|_| true), Room::Yes, "the entry is gone, and the charge with it");
+    }
+    #[test]
+    fn nobody_waits_for_a_free_that_was_given_up() {
+        const MIB: u64 = 1 << 20;
+        let mut o = Objects::default();
+        o.reserve_in(1, 7, 3, 160 * MIB).unwrap();
+        o.reserve_in(1, 8, 3, 32 * MIB).unwrap();
+        for id in [7, 8] { o.retire(1, id, Kind::Resource).unwrap(); }
+        assert_eq!(o.host_room(3, 160 * MIB, &|_| true), Room::Later, "both are on their way out");
+        assert_eq!(o.host_room(3, 160 * MIB, &|id| id == 7), Room::Later, "160 come back beside the 32 that stay");
+        assert_eq!(o.host_room(3, 160 * MIB + 1, &|id| id == 7), Room::No, "and not a byte more");
+        assert_eq!(o.host_room(3, 64 * MIB, &|id| id == 8), Room::No, "the 160 stay: waiting brings no room");
+        assert_eq!(o.host_room(3, 64 * MIB, &|_| false), Room::No, "nothing comes back");
+        let mut o = Objects::default();
+        for (id, bytes) in [(1, PROGRAM_TEXTURE_MAX / 2), (2, PROGRAM_TEXTURE_MAX / 2)] {
+            o.reserve_texture(1, id, 7, bytes).unwrap();
+            o.retire(1, id, Kind::Resource).unwrap();
+        }
+        assert_eq!(o.texture_room(7, PROGRAM_TEXTURE_MAX, &|_| true), Room::Later);
+        assert_eq!(o.texture_room(7, PROGRAM_TEXTURE_MAX, &|id| id == 1), Room::No, "one of the two stays");
+        assert_eq!(o.texture_room(7, PROGRAM_TEXTURE_MAX / 2, &|id| id == 1), Room::Later);
+        assert_eq!(o.texture_room(7, 4096, &|_| false), Room::No);
     }
     #[test]
     fn a_context_that_owes_is_bounded_by_number_too() {
         let mut o = Objects::default();
         for id in 1..CTX_HOST_OBJECTS as u32 { o.reserve_in(1, id, 3, 4096).unwrap(); }
         o.retire(1, 1, Kind::Resource).unwrap();
-        assert_eq!(o.host_room(3, 4096), Room::Yes, "one short of the bound");
+        assert_eq!(o.host_room(3, 4096, &|_| true), Room::Yes, "one short of the bound");
         o.reserve_in(1, CTX_HOST_OBJECTS as u32, 3, 4096).unwrap();
-        assert_eq!(o.host_room(3, 4096), Room::Later, "at the bound, whatever the bytes, and one is on its way out");
+        assert_eq!(o.host_room(3, 4096, &|_| true), Room::Later, "at the bound, whatever the bytes, and one is on its way out");
         o.reserve_in(1, CTX_HOST_OBJECTS as u32 + 1, 3, 4096).unwrap();
-        assert_eq!(o.host_room(3, 4096), Room::No, "at the bound without it");
+        assert_eq!(o.host_room(3, 4096, &|_| true), Room::No, "at the bound without it");
     }
     #[test]
     fn a_programs_textures_have_a_share_and_a_freed_one_counts_until_it_is_gone() {
         const QUARTER: u64 = PROGRAM_TEXTURE_MAX / 4;
         let mut o = Objects::default();
         for id in 1..=4 {
-            assert_eq!(o.texture_room(7, QUARTER), Room::Yes, "{id}");
+            assert_eq!(o.texture_room(7, QUARTER, &|_| true), Room::Yes, "{id}");
             o.reserve_texture(1, id, 7, QUARTER).unwrap();
         }
-        assert_eq!(o.texture_room(7, 4096), Room::No, "the share is spent");
-        assert_eq!(o.texture_room(8, PROGRAM_TEXTURE_MAX), Room::Yes, "another program pays for none of it");
-        assert_eq!(o.texture_room(0, TEXTURE_MAX), Room::Yes, "the compositor's own is never refused");
+        assert_eq!(o.texture_room(7, 4096, &|_| true), Room::No, "the share is spent");
+        assert_eq!(o.texture_room(8, PROGRAM_TEXTURE_MAX, &|_| true), Room::Yes, "another program pays for none of it");
+        assert_eq!(o.texture_room(0, TEXTURE_MAX, &|_| true), Room::Yes, "the compositor's own is never refused");
         let ticket = o.retire(1, 2, Kind::Resource).unwrap();
-        assert_eq!(o.texture_room(7, 4096), Room::Later, "given back, and the device still has it");
-        assert_eq!(o.texture_room(7, QUARTER + 1), Room::No, "more than it gave back");
-        assert_eq!(o.texture_room(8, TEXTURE_MAX), Room::No, "nobody waits for another's");
+        assert_eq!(o.texture_room(7, 4096, &|_| true), Room::Later, "given back, and the device still has it");
+        assert_eq!(o.texture_room(7, QUARTER + 1, &|_| true), Room::No, "more than it gave back");
+        assert_eq!(o.texture_room(8, TEXTURE_MAX, &|_| true), Room::No, "nobody waits for another's");
         o.retired(ticket).unwrap();
-        assert_eq!(o.texture_room(7, QUARTER), Room::Yes, "gone, and its charge with it");
-        assert_eq!(o.texture_room(7, QUARTER + 1), Room::No);
+        assert_eq!(o.texture_room(7, QUARTER, &|_| true), Room::Yes, "gone, and its charge with it");
+        assert_eq!(o.texture_room(7, QUARTER + 1, &|_| true), Room::No);
         assert_eq!(o.texture_census(), (3 * QUARTER, PROGRAM_TEXTURE_MAX, PROGRAM_TEXTURE_MAX));
     }
     #[test]
@@ -403,14 +428,14 @@ mod tests {
         o.reserve_texture(1, 1, 0, 1 << 20).unwrap();
         assert_eq!(o.texture_census(), (1 << 20, 0, 1 << 20), "a screen is no program's");
         let mut id = 1;
-        while o.texture_room(100 + u64::from(id), PROGRAM_TEXTURE_MAX) == Room::Yes {
+        while o.texture_room(100 + u64::from(id), PROGRAM_TEXTURE_MAX, &|_| true) == Room::Yes {
             id += 1;
             o.reserve_texture(1, id, 99 + u64::from(id), PROGRAM_TEXTURE_MAX).unwrap();
         }
         assert_eq!(u64::from(id), TEXTURE_MAX / PROGRAM_TEXTURE_MAX, "the screen's mebibyte leaves one program short");
-        assert_eq!(o.texture_room(200, PROGRAM_TEXTURE_MAX - (1 << 20)), Room::Yes);
-        assert_eq!(o.texture_room(200, PROGRAM_TEXTURE_MAX - (1 << 20) + 1), Room::No);
-        assert_eq!(o.texture_room(0, PROGRAM_TEXTURE_MAX), Room::Yes, "and the compositor may pass the whole");
+        assert_eq!(o.texture_room(200, PROGRAM_TEXTURE_MAX - (1 << 20), &|_| true), Room::Yes);
+        assert_eq!(o.texture_room(200, PROGRAM_TEXTURE_MAX - (1 << 20) + 1, &|_| true), Room::No);
+        assert_eq!(o.texture_room(0, PROGRAM_TEXTURE_MAX, &|_| true), Room::Yes, "and the compositor may pass the whole");
     }
     #[test]
     fn a_retirement_that_left_nothing_is_undone_and_only_by_its_own_ticket() {

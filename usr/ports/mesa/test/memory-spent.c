@@ -1,5 +1,6 @@
 // Mesa's answer to an export that a stall used up, over a recorded virtqueue and ring
 // (memory-spent.py cuts the driver's own functions into spent.inc).
+#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,7 +25,13 @@ enum { VK_SUCCESS = 0, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2, VK_ERROR_DEVICE_LOST 
 struct vn_renderer_bo { int x; };
 struct vk_device_memory { VkDeviceSize size; int memory_type_index, export_handle_types; int base; };
 struct vn_physical_device { struct { VkMemoryType memoryTypes[1]; } memory_properties; };
-struct vn_device { int primary_ring; void *renderer; struct vn_physical_device *physical_device; struct { int vk; } base; };
+struct vn_queue { bool emulated; uint32_t ring_idx; };
+struct vn_instance { struct { struct { VkAllocationCallbacks *alloc; } vk; } base; struct { bool initialized; int mutex; uint32_t device_count; int *devices, *groups; } physical_device;
+	int ring_idx_mutex, reply_shmem_pool, cs_shmem_pool, dri_options, available_dri_options; void *renderer; struct { int ring; } ring; bool bo_roundtrip_lost; };
+typedef struct vn_instance *VkInstance;
+struct vn_ring_submit_command { bool ring_seqno_valid; uint32_t ring_seqno; };
+struct vn_device { int primary_ring; void *renderer; struct vn_physical_device *physical_device; struct { struct { VkAllocationCallbacks *alloc; } vk; } base;
+	struct vn_instance *instance; int chains, mutex; uint32_t queue_count; struct vn_queue *queues; };
 struct vn_device_memory { struct { struct vk_device_memory vk; uint64_t id; } base; struct vn_renderer_bo *base_bo;
 	bool bo_roundtrip_seqno_valid; uint64_t bo_roundtrip_seqno; bool bo_roundtrip_lost; };
 struct wsi_swapchain { VkDevice device; };
@@ -33,9 +40,9 @@ struct wsi_image { VkDeviceMemory memory; uint32_t row_pitches[1]; struct { VkDe
 struct vn_thylacine_wsi_image { struct wsi_image base; uint32_t img_handle; bool registered; };
 
 // What the host gets, in the order of each of its two queues.
-enum op { ALLOC, FREE, WAIT, CREATE, SIGNAL };
+enum op { ALLOC, FREE, WAIT, CREATE, SIGNAL, DEVICE, INSTANCE };
 static struct { enum op op; uint64_t arg; } ring[64], vq[64];
-static int nring, nvq, spent, clock_ns, step_ns;
+static int nring, nvq, spent, clock_ns, step_ns, idx_released;
 static bool vq_dead;
 static uint64_t next_id, next_seqno;
 static struct vn_renderer_bo a_bo;
@@ -65,7 +72,34 @@ static uint32_t vn_thylacine_virtio_format(int f) { return (uint32_t)f; }
 static VkResult wsi_finish_create_blit_context(const struct wsi_swapchain *c, const struct wsi_image_info *i, struct wsi_image *m) { (void)c; (void)i; (void)m; return VK_SUCCESS; }
 static void vn_device_memory_emit_report(struct vn_device *d, struct vn_device_memory *m, bool a, VkResult r) { (void)d; (void)m; (void)a; (void)r; }
 static void vn_device_memory_bo_fini(struct vn_device *d, struct vn_device_memory *m) { (void)d; (void)m; }
-static void vk_device_memory_destroy(int *d, const void *a, struct vk_device_memory *m) { (void)d; (void)a; (void)m; }
+static void vk_device_memory_destroy(void *d, const void *a, struct vk_device_memory *m) { (void)d; (void)a; (void)m; }
+static struct vn_instance *vn_instance_from_handle(VkInstance i) { return i; }
+static void vn_async_vkDestroyDevice(int r, VkDevice d, void *a) { (void)r; (void)d; (void)a; put(&nring, ring, DEVICE, 0); }
+static void vn_submit_vkDestroyInstance(int r, int f, VkInstance i, void *a, struct vn_ring_submit_command *s) { (void)r; (void)f; (void)i; (void)a; put(&nring, ring, INSTANCE, 0); *s = (struct vn_ring_submit_command){ true, 1 }; }
+static void vn_ring_wait_seqno(int r, uint32_t s) { (void)r; (void)s; }
+static void vn_instance_release_ring_idx(struct vn_instance *i, uint32_t idx) { (void)i; (void)idx; idx_released++; }
+#define p_atomic_read(p) __atomic_load_n(p, __ATOMIC_SEQ_CST)
+#define p_atomic_set(p, v) __atomic_store_n(p, v, __ATOMIC_SEQ_CST)
+#define NOTHING(...) ((void)0)
+#define VN_TRACE_FUNC NOTHING
+#define list_is_empty(l) (*(l) == 0)
+#define simple_mtx_destroy NOTHING
+#define mtx_destroy NOTHING
+#define vn_image_reqs_cache_fini NOTHING
+#define vn_buffer_reqs_cache_fini NOTHING
+#define vn_queue_fini NOTHING
+#define vn_feedback_cmd_pools_fini NOTHING
+#define vn_device_feedback_pool_fini NOTHING
+#define vn_device_queue_family_fini NOTHING
+#define vn_device_base_fini NOTHING
+#define vk_free(a, p) ((void)(a))
+#define vn_physical_device_fini NOTHING
+#define vn_instance_fini_ring NOTHING
+#define vn_renderer_shmem_pool_fini NOTHING
+#define vn_renderer_destroy NOTHING
+#define driDestroyOptionCache NOTHING
+#define driDestroyOptionInfo NOTHING
+#define vn_instance_base_fini NOTHING
 #define __thylacine__ 1
 #include "spent.inc"
 
@@ -95,11 +129,14 @@ static int frees(void)
 static int creates_of(uint64_t id) { int n = 0; for (int v = 0; v < nvq; v++) n += vq[v].op == CREATE && vq[v].arg == id; return n; }
 
 static struct vn_physical_device phys;
-static struct vn_device dev = { .physical_device = &phys };
+static struct vn_instance inst = { .renderer = &inst };
+static struct vn_queue queues[2] = { { .emulated = true }, { .ring_idx = 1 } };
+static struct vn_device dev = { .physical_device = &phys, .instance = &inst, .queue_count = 2, .queues = queues };
+static int sent(enum op op) { int n = 0; for (int i = 0; i < nring; i++) n += ring[i].op == op; return n; }
 static struct vn_device_memory begin(const char *name)
 {
 	leg = name;
-	nring = nvq = spent = clock_ns = step_ns = 0; vq_dead = false; next_id = 1; next_seqno = 0;
+	nring = nvq = spent = clock_ns = step_ns = idx_released = 0; vq_dead = inst.bo_roundtrip_lost = false; next_id = 1; next_seqno = 0;
 	return (struct vn_device_memory){ .base = { .id = 1 } };
 }
 
@@ -122,6 +159,16 @@ int main(void)
 	m = begin("the device is lost"); spent = 1; vq_dead = true;
 	(void)vn_device_memory_alloc_export(&dev, &m, &info);
 	for (int i = 0; i < nring; i++) if (ring[i].op == FREE && ring[i].arg == 1) bad("a free with no order", 1, 0);
+
+	// The host frees what a device still has with the device, in the ring's thread, where no
+	// wait stands before it either: neither goes by a command then.
+	vn_DestroyDevice(&dev, 0); IS(sent(DEVICE), 0); IS(idx_released, 0);
+	vn_DestroyInstance(&inst, 0); IS(sent(INSTANCE), 0);
+
+	m = begin("a stall, and everything is destroyed"); spent = 1;
+	IS(vn_device_memory_alloc_export(&dev, &m, &info), VK_SUCCESS); vn_FreeMemory(&dev, &m, 0);
+	vn_DestroyDevice(&dev, 0); IS(sent(DEVICE), 1); IS(idx_released, 1);
+	vn_DestroyInstance(&inst, 0); IS(sent(INSTANCE), 1);
 
 	struct wsi_swapchain chain = { &dev };
 	struct wsi_image_info ii = { .create = { .format = 2, .extent = { 4, 4 } }, .linear_stride = 16 };

@@ -2490,10 +2490,12 @@ static inline bool proc_stop_requested(const struct Proc *p) {
 //     re-suspend a resumed program).
 // An already-job-stopped member is skipped (a second Ctrl-Z on a stopped
 // group is a no-op -- POSIX discards a stop signal for a stopped process).
+// A held child still short of its birth park is passed over, uncounted, when its
+// spawner is a member that the fan left running (DEBUG-FS-DESIGN 5f.3).
 // A dying member takes no stop (DEBUG-FS-DESIGN 5g). pgid 0 refused (the
 // notes_post_pgrp precedent). Returns the count of members the fan reached,
-// less an orphaned group's discarded ones: posted, stopped, already stopped,
-// or dying. Lock-free callers only (takes
+// less those held children and an orphaned group's discarded ones: posted,
+// stopped, already stopped, or dying. Lock-free callers only (takes
 // g_proc_table_lock itself; the pts seam calls it with g_pts_lock RELEASED).
 int proc_job_stop_pgrp(u32 pgid);
 

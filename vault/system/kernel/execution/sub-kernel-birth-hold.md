@@ -102,7 +102,15 @@ stands, so it still parks at its birth once continued. The pid then names an unb
 debugger's `stop` would find no EL0 frame and convert the hold, so it continues the child
 first. No shipped caller gives a held child a group. In the spawner's own group the wait goes
 on, because whoever stopped the group continues them together, and ambush's launch lives
-through `^Z` and `fg`. A missing child
+through `^Z` and `fg`. That holds only when both were stopped, so the suspend fan passes over
+an unborn child whose spawner it left running (`job_stop_waits_for_spawner_locked`, asked
+first in `job_stop_cb`; the walk is pre-order, so the spawner's own verdict is on it by
+then). A spawner that catches `^Z` got the key as a note: nobody would continue the child it
+waits for, and its handler may need the very thread that waits. A child at its birth park, or
+in a group of its own, is judged for itself. The predicate reads both groups, so every change
+of a group goes through `proc_pgid_set_locked`, which wakes the wait of an unborn child's
+spawner (`birth_hold.susp_follows_the_spawner`, `birth_hold.group_change_wakes_the_wait`).
+A missing child
 counts as released for the vfork reason: hanging a parent that cannot recover
 is the worse outcome.
 
