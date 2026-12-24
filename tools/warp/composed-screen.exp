@@ -83,10 +83,10 @@
 # context at import time (`alloc_weave`), and -- because CTX_ATTACH_RESOURCE's
 # OK attests nothing (4.5.4c) -- WITNESSES each import by a pixel copy: a
 # sentinel seeded into the slot's host copy, copied slot -> the compositor's
-# own 1x1 sentinel resource INSIDE COMPOSITOR_CTX, read back. tapestryd says
+# own 1x1 sentinel resource in the trial context (4.5.10b), read back. tapestryd says
 # one line per generation:
 #   comp-attach surface N res A..B: witnessed 3/3          (every slot copied)
-#   comp-attach surface N res A..B: REFUSED (slot i ...)   (renderer refused)
+#   comp-attach surface N res A..B: REFUSED (...), slot i  (renderer refused)
 #   comp-attach surface N res A..B: SKIPPED (...)          (no probe / ctx dead)
 #   comp-attach surface N res A..B: attach failed (device, slot i)
 # and on a host with no compositor context the POSTURE line carries
@@ -315,8 +315,7 @@ lc_step "screen arm '$got_arm' matches posture $got_posture"
 lc_step "composed entry observed (two visible leaves), screen res $got_bound bound"
 # Claim 3 (C-2c): the imports. Any non-witnessed line fails the GL leg
 # outright -- a REFUSED means the renderer does not hold a hosted surface's
-# slot in the compositor's context, which is the one thing C-2c exists to
-# establish; a SKIPPED means the instrument was not there to ask. On the 2D
+# slot, so the compositor's context was not given it; a SKIPPED means the instrument was not there to ask. On the 2D
 # leg any per-surface line at all is the failure (an import attempted with
 # no compositor context).
 if {$got_attach_bad ne ""} {

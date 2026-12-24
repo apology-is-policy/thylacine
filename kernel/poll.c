@@ -210,6 +210,29 @@ bool poll_waiter_list_empty(struct poll_waiter_list *l) {
     return empty;
 }
 
+// The wake set `ready` under the list's lock and then called wakeup() on this
+// hook's Rendez, whose lock sleep() evaluates this under: that pair orders the
+// store before this read, so a plain load will do.
+static int poll_waiter_ready(void *arg) {
+    const struct poll_waiter *pw = (const struct poll_waiter *)arg;
+    return pw->ready ? 1 : 0;
+}
+
+int poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock) {
+    struct Thread *t = current_thread();
+    bool caught_ok = !(t && t->stop_no_park) || t->recv_caught_ok;
+    struct Rendez      priv;
+    struct poll_waiter pw;
+    rendez_init(&priv);
+    poll_waiter_init(&pw, &priv);
+    poll_waiter_list_register(l, &pw);
+    spin_unlock(lock);
+    int rc = caught_ok ? sleep_noteintr(&priv, poll_waiter_ready, &pw)
+                       : sleep(&priv, poll_waiter_ready, &pw);
+    poll_waiter_list_unregister(&pw);
+    return rc;
+}
+
 #ifdef KERNEL_TESTS
 void (*volatile g_poll_wake_batch_hook)(struct poll_waiter_list *l);
 void (*volatile g_poll_scan_hook)(u64 i);

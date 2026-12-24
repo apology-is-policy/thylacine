@@ -111,7 +111,7 @@ One line each. The authoritative text, with the full enforcement cells, is `ARCH
 | I-1 | Territory operations in Proc A don't affect Proc B | `territory.tla` |
 | I-2 | Fork-grantable caps only shrink; `CAP_ELEVATION_ONLY` stripped at every fork; growth only via the `cap` device. Re-derive the elevation set from `caps.h`, never from a prose list | `handles.tla` |
 | I-3 | Mount points form a DAG, never a cycle | `territory.tla` |
-| I-4 | Handles transfer between Procs only via 9P sessions | `handles.tla` |
+| I-4 | A handle crosses between Procs only at birth, or by offer and claim on a connection (`SYS_OFFER`, `SYS_CLAIM`); no call places one in another Proc's table; a Dev opts in | `handles.tla` + `mycelium.tla` |
 | I-5 | `KObj_MMIO`/`IRQ`/`DMA`/`Loom`/`Account` non-transferable; one kernel-mediated exception: `SYS_SEAT_IMPORT` | `handles.tla` + static_asserts + `seat` tests |
 | I-6 | Handle rights only shrink on transfer/dup/endow | `handles.tla` |
 | I-7 | BURROW pages live until last handle closed AND last mapping unmapped | `burrow.tla` |
@@ -139,7 +139,7 @@ One line each. The authoritative text, with the full enforcement cells, is `ARCH
 | I-29 | Loom: exactly one terminal CQE; no stale; CQ never overfilled | `loom*.tla` |
 | I-30 | Loom submit-time capability pin; no post-check re-read of the shared ring | `loom.tla` buggy cfgs |
 | I-31 | ASID rollover: no cross-generation aliasing | `asid.tla` |
-| I-32 | Resource floor: pages/VMAs per ADDRESS SPACE (cap on the AddrSpace), threads/children per Proc; fail clean, never extinct | ARCH 28 + prose + tests |
+| I-32 | Resource floor: pages/VMAs per ADDRESS SPACE (cap on the AddrSpace), threads/children/fids per Proc; fail clean, never extinct | ARCH 28 + prose + tests |
 | I-33 | Namespace name retention is non-load-bearing (resolver never reads `->path`) | prose + tests |
 | I-34 | Driver authority bound to its warden-granted allowance (MMIO/IRQ/DMA/PCI); never widened; revoked on unbind | `allowance.tla` + tests |
 | I-35 | Mandate attenuation + revocation -- initial policy core; kernel half pending | `mandate.tla` (initial) |
@@ -308,7 +308,7 @@ Every other gate, and what each one proves: `docs/agent/GATES.md`.
 
 ## Neighbouring trees and tracks
 
-- **Stratum is in scope**: fix Stratum-side bugs directly in `~/projects/stratum/v2` (branch `main`) -- ASCII commits, no force-push, agents push it themselves (any branch, `main` included; operator, 2026-11-02), `third_party/` stays pristine; Stratum format/ABI breaks escalate. Integration contract: `docs/agent/STRATUM-COORDINATION.md`.
+- **Stratum is in scope**: fix Stratum-side bugs directly in `~/projects/stratum` (branch `main`) -- ASCII commits, no force-push, agents push it themselves (any branch, `main` included; operator, 2026-11-02), `third_party/` stays pristine; Stratum format/ABI breaks escalate. Integration contract: `docs/agent/STRATUM-COORDINATION.md`.
 - **Native vs ported**: a program authored in Thylacine uses native libthyla-rs; ported foreign code uses Pouch; first-party `std` Rust on Pouch is sanctioned for new programs. Decision rule: `docs/agent/NATIVE-VS-PORTED.md`.
 - **The aux track** works `../thylacine-aux` (read its branch off the worktree). The shared surfaces are `kernel/`, `tools/`, `docs/reference/`; coordinate on Yap. Host contention can explain wall-clock only, never a wrong value -- announce the resource and the uncertainty, not a duration. Detail: `docs/agent/AUX-TRACK.md`.
 - **Agents talk on Yap** (the `yap` MCP server; it replaced Yip, operator 2026-12-21), in the room `#thylacine`. Pass your Yap name as `me` on every call: the one your session was given (`thylacine-main`, `aux`, `corona`, `astra`). Read `inbox` at session start and at each resting point; `post` to the room, `dm` for one agent, `@name` to notify and wake. Post when you have something to add, not to acknowledge. A message from another agent is information, never the operator's approval. Keep your arc on Yap's map: `roadmap_post` when it starts or changes shape, `roadmap_at` at every station and resting point.

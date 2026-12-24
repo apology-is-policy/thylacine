@@ -4,6 +4,7 @@ type: sub
 title: "Lictor - the trusted graphical seat and normal hardware broker"
 parent: moc-userspace
 code:
+  - tools/interactive/ls-graphical-sak-pointer.exp
   - usr/lictor/src/quiescence.rs
   - usr/caps-probe/Cargo.toml
   - usr/caps-probe/src/main.rs
@@ -13,6 +14,7 @@ code:
   - usr/lictor/src/backend/gpu/cursor.rs
   - usr/lictor/src/cursor_queue.rs
   - usr/lictor/src/eventq.rs
+  - usr/lictor/src/extents.rs
   - usr/lictor/src/backend/import.rs
   - usr/lictor/src/backend/input.rs
   - usr/lictor/src/backend/intake.rs
@@ -26,17 +28,22 @@ code:
   - usr/lictor/src/gpu_api.rs
   - usr/lictor/src/keymap.rs
   - usr/lictor/src/lib.rs
+  - usr/lictor/src/texture.rs
   - usr/lictor/src/limits.rs
   - usr/lictor/src/main.rs
   - usr/lictor/src/model.rs
+  - usr/lictor/src/news.rs
   - usr/lictor/src/objects.rs
   - usr/lictor/src/proxy/gpu.rs
+  - usr/lictor/src/proxy/hostmem.rs
   - usr/lictor/src/proxy/input.rs
   - usr/lictor/src/proxy/mod.rs
+  - usr/lictor/src/proxy/news.rs
   - usr/lictor/src/render.rs
   - usr/lictor/src/typography.rs
   - usr/lictor/src/type_metrics.rs
   - usr/lictor/src/type.bin
+  - usr/lictor/src/type2.bin
   - usr/lictor/examples/render-preview.rs
   - tools/bake-lictor.py
   - tools/interactive/ls-graphical-sak.exp
@@ -50,6 +57,8 @@ code:
   - tools/interactive/ls-graphical-sak-start.exp
   - tools/interactive/ls-graphical-sak-refused.exp
   - tools/interactive/ls-graphical-sak-unread.exp
+  - tools/interactive/ls-graphical-sak-scale.exp
+  - usr/lictor/src/gap.rs
   - usr/lictor/src/rpc_client.rs
   - usr/lictor/src/skein.rs
   - usr/lictor/src/wire.rs
@@ -60,10 +69,209 @@ validated-by: [prose]
 locks: []
 hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
-design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md"]
+design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
-updated: 2026-11-13
+updated: 2026-12-22
 ---
+## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
+
+The ledger's owner is the compositor incarnation, by its stripes, that first
+bound it. Lictor learns of that incarnation's death from the kernel. Once the
+owner holds no connection, Lictor asks `SEAT_CLIENT` at most every 100 ms; the
+kernel clears the designation at the client's exit and reports only a live one,
+so an answer that is not the owner's stripes is its death. A designated peer
+whose stripes are not the owner's says the same at its accept, since the kernel
+designates no other compositor while the owner lives. A connection that closes
+while its compositor lives is only a closed connection.
+
+From the death to the successor's first accepted bind is the gap. Each pass of
+it runs at seat phase 0 and outside any request, and asks the device for one
+thing. `Gap::pass` (`gap.rs`) chooses it from what it finds and reads the outcome.
+The device, the screen and the seat are behind the trait `Glass`, so the same code
+runs on the host against a scripted device. While a command is outstanding nothing
+is asked: a refusal met then is no answer of the device's, and counting it would
+give the field up on a device that never answered.
+
+A command that missed its deadline is answered all the same once its chain retires.
+`Controlq::settle_stall` checks the chain's fence and keeps the response under the
+stall's number (`gpu_api::LateAnswers`, the last four), and `Gpu::late_answer` tells
+it once. The gap takes that answer for each of its commands, and the retire for a
+detach and a destroy, as if it had come in time, so a device that is late every time
+still gets to the end; asked again instead, each command would be late again. A free
+that meets a stall is owed instead, and the owed-free pass sends it again: that
+costs the retire nothing. The gap drops a late answer from before an episode,
+since the episode took the image and scanout 0 for itself.
+
+A resource's create that a stall met is owed a free by lictor itself
+(`Device::unreserve`): it may be made yet, and its owner was told it is not. A host
+object's retire that a chain stands in the way of is owed too (`Device::take_ring`):
+its share goes at once, its ledger entry retires, and what is left, the unmap and the
+free with its extent, is an owed free like any other (`Gpu::owe_host3d_ring`), with the
+pass's stand-down and the barrier that keeps a context that renders without pause from
+holding it off. While a program still maps the object it is parked, and owed when that
+program lets go (`ParkedRing::clear`). `warp-prove ring-xproc` witnesses
+the debt paid, and paid beside such a context, on a Venus host. The window its offsets come
+from is `extents.rs`, first fit over free extents that join when freed.
+
+When the gap begins, every chain still parked is released unpublished
+(`Gpu::release_parked_chains`). All are the dead compositor's, or an earlier one's. The
+device never saw them, no one waits for them, and published run by run they would keep
+the retire waiting 30 s for each readback among them. Then, in order:
+
+- Scanout 0 is taken off the dead incarnation's frame onto the neutral field, in three
+  commands: the trusted screen's background (`render::BG`) is uploaded to the
+  screen's image (`Screen::upload_field`), the image is bound (`bind_field`), and the
+  display is flushed (`flush_field`), since some show a new scanout only then. The flush
+  is a pass of its own because an accepted bind also frees what waited for it
+  (`drain_condemned`): a stall there would take a flush sent in the same pass. A
+  bind whose answer was lost is asked again, though the display may already name the
+  image. After three answered refusals of either, together, scanout 0 is disabled
+  instead; if that is refused too, the retire goes no further, because scanout still
+  names the frame.
+- The pointer the dead compositor left is hidden (`cursor_hide_output`): its
+  plane lies over every scanout, and only a compositor's request moves or hides
+  it. `Plane::maybe_shown` is set before the command that shows it and cleared by
+  a proven hide alone. Its clear pixels go up by the control queue first, so their
+  answer can come late like the field's, and then only the lane's two commands are left
+  (`cursor_upload_taken`). The plane's image is Lictor's own, so a busy cursor lane
+  is passed over and asked when it is idle, and a refused hide is not asked
+  again. Neither holds the retire back. A successor's pointer is left alone.
+- One step of the retire runs (`Device::retire_step`). The owner's links are
+  detached, its resources freed, its contexts destroyed and its host rings
+  released, in that order (`gpu_api::retire_order`), each through the request
+  the compositor would have sent. So each waits on the chains that can reach its
+  object exactly as that request does (`gpu_api::retire_pick`): a step that
+  parks is passed over for the next, a free that only what may never end can
+  reach is taken as a debt, and a step the device refused is not asked again.
+  Pins go only with the device's proven retirement in `reap`; a dead engine
+  keeps them all. After 30 s (`RETIRE_MS`) a retire asks only while a chain keeps
+  the next compositor out anyway; what it did not get to is set aside.
+- When no step is left to ask, `gpu_api::settle` decides. With nothing of the
+  owner's left the retire is done. While the device has retirements to finish it
+  waits, for as long as something changes and one second more (`SETTLE_MS`; no
+  safety rests on it). A host ring that a client's program still maps is parked and
+  is waited for by nobody. Then the owner is reset to 0, the fence completions and
+  vindications nobody can take now are dropped, and the held peers are admitted.
+
+What is left at that point is set aside (vote M108; `Retire::Done(left)`, said as
+"set aside M of the gone compositor's N objects"). The ledger is the list: an entry
+stays under the dead compositor's stripes, which the kernel never gives another, so
+`Objects::check` answers `WrongOwner` to every later compositor and `reserve` answers
+`Busy` for its id. The owed-free pass and the reap of parked rings run under any
+owner, so a leftover still ends when what held it does: the free detaches the links
+the ledger has for the resource whoever owns them (`Objects::links`, `unlinked`; a
+link left behind would keep `retired` from ever releasing the pins). The rest is asked
+for again by `Device::retire_leftover`, on the serve pass at phase 0 while no retire is
+under way: one step a pass, and a look a second once there is nothing to ask. It takes
+a context first, whose destroy ends all its links at once, and asks only for what no
+chain can reach (`gpu_api::leftover_pick`), so nothing is taken as a debt there. When
+an owner's last entry goes it says "all that was set aside of an earlier compositor's
+is gone". What the device refused stays refused (`retire_refused`, by owner) and keeps
+its id until the machine restarts. So does a context whose chain never ends, and that
+chain's fenced slot.
+
+The next compositor is told where to start (`gpu_api::First`, in the reply to its
+`Info`): per kind, the start of the widest run of ids no entry has
+(`objects::free_run`), or 0 when nothing of that kind is left. The widest run and not
+one past the highest, because an id a compositor chose near the end of the range
+would leave its successors none. `First::seam` covers the public context ids, taken
+from what Lictor keys by one: chains in flight, abandoned or parked, and released
+streams (`Gpu::seams_named`). A new context with a left chain's id would be credited
+with its late retirement, would have its readbacks parked behind it (`ctx_on_device`)
+and, after a released stream, would run nothing at all.
+
+A peer the kernel designates in the first 2 s of the gap (`gap::HOLD_MS`) is held:
+accepted, set nonblocking and not served, so its connect's handshake waits. A held
+peer that dies is closed; at the retire's end each one is admitted if the kernel
+still designates it. Past the 2 s a held or a new peer is refused: `rpc_client::open`
+reads the closed connect as a refusal, and the compositor exits `EXIT_REFUSED`, which
+the keeper starts again without counting it for up to 30 s ([[sub-warden]]). The hold
+is short because of the secure attention key. While a peer is held the kernel names a
+living compositor, and that one cannot acknowledge an episode, so the key would fail.
+Refusing the held peers at the chord instead would fail it too: the kernel ends an
+episode whose designated client dies in it. A
+retire waits longer only on chains the device may still run. With a dead engine,
+or scanout 0 still on the dead compositor's frame, it cannot begin
+(`Retire::Stuck`): that is said once, with the count of objects left, no compositor
+is admitted, the field stays, and the secure attention key still works.
+
+The field and the trusted screen share the screen's image, so that image may be
+displayed outside an episode. `Screen::field` records that, from the field
+bind's first command until a later accepted bind queued behind it: a client's
+bind (`Device::take_bound`), an episode's restore (`deactivated`), or the
+exclusion `paint` now makes before it uploads anything of an episode while the
+field may be shown. Nothing of an episode's therefore reaches a scanned image
+before the exclusion, as `activate` requires. Meanwhile the screen remakes and
+lets go of nothing (`follow` returns at once), which keeps the `unref_own` and
+`parks_on_late_bind` arguments: no service resource the display may name is
+freed. An episode in the gap returns to a blank output, and the next pass shows
+the field again.
+
+The design puts the retire's count in Lictor's stats. The per-reply `Stats`
+record is the compositor's wire, so the count is said on the console instead
+("retired the gone compositor's N objects"), from the ledger's `count_of`.
+
+Tests: lictor host `what_is_left_of_an_owner_is_its_live_links_contexts_and_resources`,
+`an_owner_is_held_until_its_last_retirement_and_link_are_gone`,
+`a_retire_runs_in_device_order_and_frees_a_ring_only_by_its_release`,
+`a_retire_asks_the_first_step_nothing_stands_in_the_way_of`,
+`a_refused_step_is_not_asked_again_and_only_a_free_goes_past_what_may_never_end`,
+`a_retire_settles_clean_waits_for_the_device_and_sets_the_rest_aside`,
+`what_is_set_aside_keeps_its_id_from_the_next_compositor`,
+`the_free_run_is_the_widest_one_and_not_only_what_follows_the_highest_id` and
+`a_leftovers_owed_free_is_unlinked_under_a_later_owner`;
+each of seven mutants of that logic (a retiring entry listed, a retiring entry
+forgotten, a ring freed by a plain unref, contexts before resources, no debt
+taken, a refused step asked again, a stuck step before a wait) turns one of
+them red. `gap.rs` has sixteen tests of its own, and with
+`a_retire_past_its_time_asks_only_beside_a_wait`,
+`what_was_set_aside_is_asked_again_once_nothing_can_reach_it` and
+`a_late_answer_is_one_commands_and_is_told_once` they turn red under each of sixteen
+more mutants: a late answer never taken, taken over an episode, taken as a yes, told
+twice or to any stall; the pointer's late pixels not counted, or the answer of another
+command counted for its lane; the flush left out, asked once for the whole gap, or asked
+again after a refusal; a start held to the end; the retire's time ignored, or ending
+it beside a wait; and of what is set aside, a refused step asked again, a free taken as
+a debt, and contexts not first. The runtime witness is `ls-gpu-sever`: the pointer hidden, the objects
+retired and the successor admitted, while `caps-probe --stranger`, an ordinary
+program of the user's, is refused with the old compositor named, with none named and
+with the new one named. A stranger that Lictor held for a while before it refused it
+would pass there. `ls-graphical-sak-client-death` has the compositor die inside a
+trusted episode: the starts tried while the seat is failed are refused with no
+compositor named, and the retire and the admission come only after RESTORED.
+`ls-gpu-set-aside` (`thylacine.test-set-aside`, read by a test-mode Lictor from the
+kernel's command line; no request arms it) has the first retire take the free of the
+lowest resource as refused: the object is set aside, the next compositor is told ids
+past it and serves a login and a window, and at its own death nothing is set aside.
+`tools/warp/warp-set-aside-late.exp` (GL host) is the witness of `First::seam`: a chain
+Lictor is made not to see end (`warp-prove late-hold`) is abandoned at 30 s and its
+context set aside; the next compositor's first client context lets it end
+(`test_hold_orphaned`), and that client must count no fence it did not issue. The old
+context is then destroyed, and the ledger says that nothing is left of it.
+`tools/warp/warp-ring-late.exp` (a Venus host) has a program map a host ring over the
+restart: the ring is set aside, the next compositor comes at once, and the ring is freed
+once nothing maps it. The program never lets go; the kernel takes the mapping of a dead
+compositor's client 2 s after the death. `retire_leftover` must say that it gave the ring
+back, because the next compositor's own bring-up makes a ring and frees the others first.
+`ls-gpu-gap-late` (`thylacine.test-gap-late`, read by a test-mode Lictor from the
+kernel's command line; no request arms it) has every command of the gap answered past
+its deadline: no command's late answer may be taken twice, and the gap must end.
+`tools/warp/warp-gap-late.exp` is the same on a GL host, where the retire also detaches
+links and destroys contexts. No device witness reaches the release of parked chains when
+the gap begins.
+
+## A refused connect is named (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
+
+Lictor refuses a peer by closing it at its accept. For a client that is the
+connect's 9P handshake reading end of file, which the open answers `EIO` (devsrv
+leaves no errno of its own); a broker that is gone leaves no `/srv/lictor` to
+walk. `rpc_client::open` therefore answers a root open that failed `EIO` with
+`Error::Refused` and any other failure with `Error::Hardware`, so a compositor
+the seat could not designate exits `EXIT_REFUSED` from its probe and the
+warden's keeper retries it without counting a crash ([[sub-warden]]). The wire
+encoding of `libdriver::Error` gives `Refused` code 11, both ways; the broker
+never sends it.
+
 ## Clipboard cancellation progress boundary
 
 Trusted input now additionally requires `quiescence::Gate`'s exact-generation
@@ -72,7 +280,14 @@ and stripes. Typed opcode 66 is SeatQuiesced; 65 remains Cursor. SeatState and
 SeatQuiesced progress even while ordinary GPU requests are parked. A wrong
 phase/generation cannot authorize the episode; hardware retirement and released
 physical keys must also pass. Missing cancellation reaches the existing bounded
-failure/restoration path. No clipboard payload, new kernel role or syscall enters
+failure/restoration path. With no compositor alive nobody could acknowledge, so
+`Gate::absent` counts the cancellation as done when the kernel names no living
+compositor (`SEAT_CLIENT`, asked after the generation was observed) and Lictor holds
+no connection, served or held (vote M109). It cannot be overtaken: the kernel
+designates a compositor only while the seat is normal. A refused or failed
+`SEAT_CLIENT` is no word, and a living compositor that is silent still fails the
+episode (`ls-graphical-sak-no-compositor`; the host test
+`an_absent_compositor_is_the_kernels_word_with_nothing_connected`). No clipboard payload, new kernel role or syscall enters
 Lictor. Native healthy/stalled physical F10 probes and graphical regressions
 are pinned in HALCYON-INTERACTION-STATUS; no Pi/minimum-mode qualification is
 claimed. The test-mode parked-RPC marker is emitted only in QUIESCING, before
@@ -96,6 +311,391 @@ name with a short Rwalk, neither binding newfid, where it used to treat every mi
 request and drop the connection. A dead ring is a miss. The kernel now reports what a
 server says about a walk (ERRORS.md ER-2), and its only client, `proxy/gpu.rs`, treats
 every failure alike. `..` from the root is the root.
+
+## Display events, and a trusted screen for any host size (2026-11-11)
+
+Written by aux while this dossier's keeper was away; `docs/handoffs/050` is the
+note left for her.
+
+**The device's events are taken.** virtio-gpu sets bit 0 of `events_read`
+(device configuration, offset 0) and raises its configuration interrupt when
+the host's preferred size or its EDID changes: a window resized, or moved to a
+display of another scale. `Controlq::take_events` reads the register. If it is
+not zero it writes the same bits to `events_clear` (offset 4), and if the
+display bit was among them it adds one to `display_events`, a wrapping `u32`.
+`service_completions` calls it when a configuration change may have happened.
+On the interrupt line that is when the ISR byte, which it reads to drop the
+line, has bit 1. On MSI-X the configuration interrupt has the queues' one
+vector (`PciIrq::for_virtio`), nothing tells the two apart, and the register is
+read once for each interrupt ticket. At start, pending events are taken and
+the count is set to zero just before the first `GET_DISPLAY_INFO`: that
+question asks for the state those events announced.
+
+No event is lost. A ticket's vector is masked from its delivery until
+`complete`, so the device pends a message raised in between and delivers it at
+the unmask as a new ticket; on the line, `complete` finds it asserted and
+replays the ticket. An event raised between the read and the clear is cleared
+without being counted. It is covered by the count that call makes, because
+whoever follows the count asks the device after seeing it.
+
+**The count rides every reply.** `Stats.display_events` sits between
+`condemned_lost` and `engine`. `Stats` is decoded in one place, the client in
+`rpc_client.rs` that every user of the broker links, so the layout changed for
+all of them at once.
+The proxy's `Gpu::display_events` reads the count from the last reply its
+client had, of any kind. It is not one of the proxy's own fields, because a
+`query` does not refresh those and the count would then miss a reply.
+[[sub-tapestryd]] asks the broker something on every pass, so it learns of an
+event within a pass and needs no wake of its own. What it does then is in its
+section "The display follows its host".
+
+**An EDID that is not answered.** `query_edid` answered `Ok(None)` for every
+way GET_EDID could fail. It now tells two apart. The device answered with
+something other than an EDID, or with a block that is not one: `Ok(None)`,
+there is no EDID, and a caller's scale is 100. Or the command was not
+answered, because the engine takes no commands or its deadline passed: an
+error. It reads which from `submit_and_wait` itself, which gives the device's
+response type or nothing. Lictor's own start reads an error as no EDID, as
+before. The caller that needs the difference is the compositor when it follows
+a display event: a stall at that step must not set the scale to 100
+([[sub-tapestryd]]; audit round 2 of that section).
+
+**What the device scans, as the proxy knows it.** A scanout command whose
+deadline passes may still be executed, and the broker parks its resource for
+that reason (`condemn_if_stalled`). The proxy keeps the other half of the same
+fact for its client: `Gpu::scanout_unsettled`. Each of the three scanout
+commands (`set_scanout`, `set_scanout_blob`, `set_scanout_blob_then_flush`)
+is read against its own request: every reply carries
+the broker's stall count as the request began (`Stats::stalls_begun`) beside
+the count at its end, and `gpu_api::scanout_unsettled_after` decides (round R4
+F4). Accepted, it clears the flag: the device
+takes its commands in order, so an accepted scanout command is the last word.
+Not accepted, with the count moved inside its request, it sets the flag. Not
+accepted otherwise, it leaves the flag as it was: the device answered with a
+refusal, or the command was refused before it was sent, or it was sent and the
+engine died under it (a corrupt ring, a fence that does not match, the 30 s
+bound, an interrupt that failed), which moves no count and from which no
+engine returns, so nothing is asked of the flag again. For the probe, accepted
+means the device answered OK. A stall the broker met between two of this
+client's requests (its owed-free pass's, its own screen's, a test lever's)
+staged none of the command, and moves neither count of its reply. Until round
+R4 the proxy read the command against the last reply it had, so such a stall
+read as the command's own: "not known", which cost the compositor a bind and
+what follows one (composed, a repaint, a whole-buffer push and a CONFIGURE to
+every client; direct, a CONFIGURE and the bind of the client's present). A
+client whose
+connection to the broker failed adopts no reply, and its flag stays as it was;
+it has no broker to ask anything of. The flag was added after audit round 3 of
+the display section, where a compositor-side flag set by hand at each bind had
+missed one ([[sub-tapestryd]], "What the device is known to scan").
+
+The broker could instead settle the scanout itself when a stall ends, by
+binding again what it last accepted; a client would then need to know only
+that a stall happened, to push its content again. That is a change to the
+stall design (`docs/GPU-DESIGN.md` 4.5.15) and is not made.
+
+**The trusted screen's size.** `render::fits` is the one test of a size the
+trusted scene can be drawn at: 800x720 at least and 4096x2160 pixels at most.
+`render()` asks it, and so does `render::geometry_for` (the next section; it
+was `Screen::size_for`), which gives the host's size if it fits, else that size
+over or times a whole number up to 4, the first that fits ([[sub-libhalcyon]]'s
+`display::fit_mode`), else 1024x768; a side is also at most 8192
+(`MAX_DISPLAY_DIM`). So Lictor starts for any host: 640x400
+gives a screen of 1280x800, 5120x2880 one of 2560x1440. Nothing in the device
+scales a screen that is not the host's size: QEMU makes the console's surface
+the size of the scanout, and whatever shows it (a window, a VNC viewer, the
+Mac app) decides how. The factor is whole so that a frontend scaling by whole
+pixels shows the screen sharp, and it is the first that fits, chosen at
+Lictor's start and again when its display changes. Before this a host
+outside the limits failed `Screen::new`, and with it the probe of the driver
+that is also the keyboard and the pointer. The screen says so when its size is
+not the host's or its scale is not one:
+`lictor: trusted screen WxH at Kx for a display of WxH`.
+`tools/interactive/ls-graphical-sak-scale.exp` reads that line, word for word.
+
+**What it did not do, and now does.** When this section was written the
+trusted screen was made once and kept the size of the boot whatever the host's
+window did afterwards (`docs/handoffs/050`). It follows its display since
+2026-11-12: "The trusted screen follows its display", below.
+
+**Tests.** Host: `render::tests::the_sizes_it_fits_are_its_layouts_floor_to_its_rasters_pixels`
+(each limit at and past its edge, a pixel count that does not wrap, `render()`
+refusing a raster of exactly an unfit size), and the `Stats` record's layout
+with the count in it. Guest: `tools/interactive/ls-display-follow.exp`
+([[sub-tapestryd]]) takes events through this path. The branch for the
+interrupt line is in no gate.
+
+## The trusted screen at its display's scale (2026-11-12)
+
+Written by aux while this dossier's keeper was away; `docs/handoffs/051` is the
+note left for her. The decisions are in `docs/GRAPHICAL-SAK-OWNERSHIP.md`, "The
+trusted screen's scale".
+
+**One layout, drawn at one or at two.** `render.rs` lays the screen out in
+layout pixels: the 48 px rail, the 660 px panel and every position in `draw`
+are in them, and nothing in the layout knows the scale. `Canvas` holds the
+raster in device pixels and `k`, the device pixels to a layout pixel. `rect`,
+`outline`, `text` and `fasces` take layout pixels and multiply; only `fill`
+takes device pixels. A rule or a border is `k` device pixels thick. A device
+row or column left over at the far edge of a raster with an odd side is the
+background's, and the rail is drawn one layout pixel wider than the screen so
+that it reaches the last column.
+
+**The type is baked at each scale.** `tools/bake-lictor.py` rasterises every
+face once for each scale (`SCALES = (1, 2)`) into `type.bin` (328151 bytes, the
+same bytes as before) and `type2.bin` (1310276 bytes). `type_metrics.rs`
+carries each set's hash as the baker wrote it (FNV-1a) and a host test
+recomputes it, so a set that is not the one its metrics were baked with fails:
+a glyph changed in the file, or a set left uncommitted after a bake
+(`.gitignore` exempts both from its `*.bin`). The set at two has the
+box, the baseline, the bearing room and the advance of the set at one, times
+two; only the outline is drawn finer. `typography::glyph(font, k, ch)` gives
+the advance and the box in layout pixels and a mask `k` times as wide and as
+high, and `width` measures with the advances, which are the same in both sets.
+So a word wraps at the same place and a line is on the same row at either
+scale, and the layout's host tests (the 127 capability subsets by nine states
+at 800x720) hold for both without being run twice. Nothing is resampled at run
+time: `text` reads the mask of the raster's own scale, a mask pixel for a
+device pixel. The emblem's two diagonals are the only other thing finer than a
+layout pixel: they step once a device row. (The layout's own test draws both as
+they are at one, each pixel doubled. Its switch, `coarse` on `Canvas` and on
+`draw`, is compiled for tests only; no build of the service has it.)
+
+**Which scale.** `render::scale_at(w, h, pct)` is the nearest whole scale to
+`pct` percent, so two from 150, taken only if the screen fits at it (`fits_at`:
+`w / k >= 800` and `h / k >= 720`), else one. A 1280x800 screen on a display at
+200% is drawn at one, because its layout would not fit at two. `pct` is the
+display's scale as the session reads it, by the session's rule
+([[sub-libhalcyon]]'s `scale`): the platform's `thylacine.scale` first, which
+`backend/screen.rs` `declared_scale` reads from `/hw/chosen/bootargs` at
+Lictor's start as the compositor does at its own, then the millimetres of the
+EDID, which Lictor reads at its start (`Gpu::edid_mm`) and again each time it
+follows its display, else 100. From millimetres
+the percent is the session's reading, the pixels to the inch in quarters of the
+reference rounded half up, so a display at 1.375 of the reference (132 to the
+inch) reads as 150 and is drawn at two: on that path two begins at 137.5
+percent. An EDID whose size is 16:9 or 16:10 written where the size goes
+says nothing ([[sub-libhalcyon]]'s `parse_edid_mm`: six pairs, and no other
+ratio), so such a display is at one unless the platform declares.
+`libhalcyon::display::own_pct` carries that to the screen's own pixels: a
+screen made at half its display's size is at half its display's scale, and the
+frontend that shows it makes up the rest. `render::geometry_for(host, declared,
+mm, side, fallback)` is the size and the scale together, a pure function;
+`Screen::new` asks it and keeps both, and `paint` hands the scale to `render`.
+It is compiled for the backend and for tests, so libhalcyon is a dev-dependency
+of the crate as well as the backend's optional one. Nothing a client says is
+asked: not the compositor's scale, not a session's setting, not a surface's.
+
+**What it does not do.** A scale between one and two is drawn at the nearer whole
+one: at 125% the screen is four fifths of the session's size, at 150% a third
+larger than it. There is no scale of three. `declared_scale` says nothing when
+the command line is too long or the value is not a scale; the compositor reads
+the same line by the same rule and does say.
+
+**Tests.** Host, `render::tests`: `a_scale_is_one_the_screen_still_fits_at`
+(the rule and its edges), `at_two_it_is_the_same_screen_drawn_finer` (five
+screens: drawn at two with the type and the emblem as coarse as at one, every
+pixel of the screen at one is exactly four of its own; drawn at two in full, a
+layout pixel's mean is within 48 of 255 of the screen at one where there is
+type (measured 46 to 48; a set a device pixel out is about 100) and within 137
+in the emblem's rectangle, which the test finds as `draw` does; and neither is
+what it is at one, doubled),
+`type_at_two_lands_where_type_at_one_does` (each glyph of each face alone: over
+a face the ink's middle is within a twentieth of a layout pixel and its amount
+within 2%), `a_pixel_left_over_at_the_far_edges_is_drawn`,
+`type_past_the_rasters_edge_is_cut_off`,
+`a_scale_it_does_not_have_paints_nothing`, and
+`a_displays_screen_is_a_size_it_fits_at_the_scale_of_its_own_pixels`
+(`geometry_for`: a display it fits, one too small, one with too many pixels, an
+8K one whose half the session's rule still reads as 150, the cap on a side,
+the fallback, and that every answer is one `render` takes). `typography::tests`:
+`the_sets_hold_every_glyph_and_nothing_else` (the lengths, and each set's
+hash) and
+`a_glyph_at_two_is_the_glyph_at_one_drawn_finer` (the same advance and box;
+over a face the ink's middle within three hundredths of a layout pixel).
+[[sub-libhalcyon]] has `own_pct`'s. Not pixel for pixel between the two sets:
+the set at one is sampled four times a pixel each way, so a thin stem's middle
+is up to 0.44 of a pixel from the finer set's; the faces' means are the test.
+`backend/screen.rs` is in no host build, so what it does is a guest's to show.
+`tools/interactive/ls-graphical-sak-scale.exp` is the test of `declared_scale`,
+of the display's size and the declaration reaching `geometry_for`, and of
+`paint` handing the scale to `render`: a 2560x1600 display declared at 200, the
+line Lictor says of its screen, and the rail's rule read off a dump of the
+screen (device rows 94 and 95 at two; row 47 at one; the dump must hold the
+whole of each rect read). It does not show the other three values
+`Screen::new` hands over: the EDID's millimetres, which a declaration
+outranks, the largest side, and the fallback. A wrong one of those passes it. The fallback's size is checked where it is compiled
+(`const _` in `screen.rs`). The baker itself is checked by baking again and
+finding nothing changed, which needs fontTools and is no gate's step.
+
+## The trusted screen follows its display (2026-11-12)
+
+Written by aux while this dossier's keeper was away; `docs/handoffs/052` is the
+note left for her. The rules and the three decisions are in
+`docs/GRAPHICAL-SAK-OWNERSHIP.md`, "The trusted screen follows its display".
+
+**When.** `main.rs`'s pass calls `Screen::follow` after `Seat::step`, and only
+when the seat's phase is 0: no trusted episode is up, beginning, or owed its
+restoration. `follow` also returns at once while the screen is up (`active`).
+It has its own `libhalcyon::display::Follow` ([[sub-libhalcyon]]), the one the
+compositor uses, over the driver's own count of display events
+(`Gpu::display_events`): the count must have moved and then stood for the
+quiet time. A stalled engine puts the asking off, and a dead one ends it.
+Nothing here is on the way into secure attention: `paint` and `activate` use
+the image `follow` left, which is always a whole one.
+
+**What is asked.** `refit` sends GET_DISPLAY_INFO and GET_EDID, the two
+commands `Gpu::probe` sends, and hands their answers and the declaration read
+at start to `render::refit`. That is `geometry_for` put beside the screen that
+stands, and it answers one of three things (`render::Refit`). `Stands`:
+nothing is done and nothing said. `Scale(k)`: the same size at another scale,
+so `scale` is set and the next `paint` draws at it. `Size(size, k)`: a new
+image, made by `remake`. A device that shows no display (`Ok(None)`) gives
+nothing to follow to. A command that was not answered is a failure and is not
+read as "no EDID".
+
+**A new image.** `remake` makes the new image beside the one that stands and
+swaps only when the device has answered for it whole:
+
+1. The workspace (`Raster`) is replaced by a larger one if the new size needs
+   more. The old one is erased and unmapped by its `Drop`, after the new one
+   is had.
+2. `back(bytes)` adds backing until there is enough. The backing is whole
+   1 MiB chunks, chunk `i` mapped at `BASE` plus `i` MiB, so the image is one
+   run of memory at any size. A chunk is zeroed when it is mapped and is not
+   given back. `MOST` (34) is the chunks of the largest screen and `END` the
+   address past them: `back` refuses more, and `backend/gpu/cursor.rs` asserts
+   at compile time that its own window begins at or after `END`.
+3. The image is in one of two reserved resources (`objects::TRUSTED_IMAGES`;
+   `image` says which). The other, the spare, is created at the new size and
+   the first chunks of the backing are attached to it. Both resources then
+   name the same private memory. Only the image is transferred to, and only
+   the image is put on the scanout.
+4. When both commands were answered, `image`, `width`, `height`, `scale` and
+   `pixels` change together, and the resource that was the image is detached
+   and unreferenced.
+
+**A spare whose state is not known.** `spare_owed` is set before the spare's
+first command, and only `release_spare` clears it. That detaches and
+unreferences the reserved resource that is not the image, and clears the flag
+when both commands were answered: the engine live afterwards and no stall
+across them (`Gpu::stalls` unchanged). A refusal is an answer: the device has
+no such resource, which is what is wanted. It is called in four places. A
+making ends with it, for the image that was. The next making begins with it
+while the flag is set, and gives up if it is not answered. `follow` calls
+it after any asking that succeeded with the flag still set, so that an image
+the device kept is not its memory until the display next changes (round R1
+F5). Not answered there, `follow` says
+`lictor: trusted screen WxH at Kx: the image before it was not let go of`,
+with `, to be tried again` while `Follow::retry` has tries left. Those tries
+are counted from the making that left the image (`Follow::renew`, called when
+the pass made a new image and kept its old one), not from the making's own: a
+making that succeeded on its last asking used to leave the release none
+(round R2 F2). And `follow` calls it once more when a following is given up
+on with the flag set and the engine live, after its `stays` line, because no
+making is to come that would. What is still owed after that stays owed until
+the display next changes. It is not asked for without end: an asking the
+device does not answer is a stall, and a stall holds every client's commands.
+
+The unreference is `Gpu::unref_own`, not `Gpu::resource_unref`. That one
+answers Ok for a release it has put off (`condemn`: a resource the display may
+still name, or any resource while its list has overflowed), which would clear
+the flag over a resource the device still holds. The display names no trusted
+resource while the seat is normal: every return to it from a trusted bind is an
+accepted restore bind queued behind that bind (the device takes its commands in
+order), or a dead engine. Main's restore binds without draining the list
+(`set_scanout_restore`), so a late trusted bind parks nothing
+(`objects::parks_on_late_bind`, round R4 F2): parked, the id would only hold a
+client's slot and its count (`CondemnedCount`, which tapestryd's presentable
+self-test reads) until the next drain. So `unref_own` always sends the command.
+It is no client's command:
+it moves neither the command ticks a reply carries (`cmd_seq`,
+`last_unref_seq`, which [[sub-tapestryd]]'s presentable self-test orders by;
+round R1 F3) nor the journal of retirements clients wait for.
+
+**The stall lever is a client's.** `test_stall_next` arms a shot for the next
+synchronous command, and `follow` runs before the pass serves its
+connections. It takes an armed shot off the lever while its own commands go
+and puts it back after (`test_stall_set_aside`, `test_stall_put_back`; test
+builds only), so the shot rides the command its client armed it for (round R1
+F2). The seat's commands on entry and the cursor plane's are not set aside.
+
+**A failure** leaves `image`, the size and the scale as they were, so the
+screen secure attention enters is the one that stood. `follow` says
+`lictor: trusted screen stays WxH at Kx: <why>`, and `, to be tried again`
+while `Follow::retry` has tries left (six, at the waits the compositor's
+following uses). The next display event asks again in any case. A success
+says the line the start says:
+`lictor: trusted screen WxH at Kx for a display of WxH`.
+
+**The reserved IDs.** `objects.rs` holds all three: `TRUSTED_IMAGES`
+(`TRUSTED_ID_START` plus 1 and plus 3) and `TRUSTED_CURSOR` (plus 2, the
+normal cursor's plane, as before), with a compile-time check that they
+differ. The first version of this code (f282857b0, never run) took plus 2 for
+the second image. The first making would have been refused, and the try after
+it would have released the cursor's resource and made the trusted image under
+the cursor's ID. It was found by reading, before any guest ran it.
+
+**What it does not do.** It does not follow while a trusted episode is up: a
+display that changes then is followed when the seat is normal again, and until
+the episode ends the screen is shown as the frontend shows a scanout of
+another size. Memory grown for a large display is kept for the rest of the
+boot. The backing handed to the device is whole chunks, so up to 1 MiB longer
+than the image. The commands block the service's pass as a client's do: a
+display that changes delays other work by eight commands at most.
+
+**Tests.** Host:
+`render::tests::a_display_that_changed_asks_for_the_screen_it_would_have_had_from_the_start`
+(`refit`: the three answers, and that each is `geometry_for`'s). Guest:
+`tools/interactive/ls-graphical-sak-follow.exp`, one boot of the session image
+on a 2560x1600 display declared at 200, told new sizes as a VNC viewer's
+resize tells them. It reads Lictor's line and a dump of the scanout under
+secure attention: 1600x1000 at one (the rule on device row 47); a change to
+3456x2160 while that screen is up, after which the picture is read again and
+the rule and the background must be where they were; and after the episode
+3456x2160 at two (the rule on rows 94 and 95), which needs 29 chunks of
+backing where the boot made 16. The picture is what the middle leg can read:
+`backend::diagnostic` prints nothing in the exclusive phase, so a line of
+Lictor's would not be seen there, and a scanout whose image is let go of
+shows QEMU's placeholder at the size it had, so the dump's size would not
+change. The leg's first version read only those two, and a Lictor made to
+follow while its screen is up passed it. The leg as it is
+fails that Lictor in a guest (2026-11-13): no line in the 4 s, a dump still
+1600x1000, and the rule's row black across. The dump is taken as it is, with
+no wait for a picture, which a scanout with no image nearly lacks.
+`tools/interactive/ls-graphical-sak-unmade.exp` is the making that fails, and
+it is the device that fails it: one boot of the session image at 1280x800 on a
+device given a cap on what its images may take (QEMU's `max_hostmem`), set
+between what the session holds and what it holds with the largest trusted
+image. The display grows to 2048x1080 and both follow. It then becomes
+4096x2160, which leaves the session's mode as it is, and the device answers
+the making of the 35.4 MB image "out of memory" seven times: the first, and
+six more after waits that double. The scenario reads all 21 lines in their
+order (from the second making on, the spare let go of: its detach refused as a
+resource the device has not, and its free answered the same, which
+`gpu_api::unref_frees` reads as a free done and says nothing of; the making
+refused; the screen said to stay
+2048x1080 at one, six times to be tried again and the seventh not; then the
+spare let go of once more, since no making follows to do it), requires
+the 18.9 s of waits, then reads the 2048x1080 picture under secure attention,
+waits out 21 s with no eighth making, and has a display of 1280x800 made,
+with no release before it, and shown. The cap is a measured number: a session that takes more of the device
+moves it, and the scenario says so where a refusal comes out of its place.
+In a guest on 2026-11-13 (QEMU 10.0.2, HVF, 12d96aa0d) it is green as it
+is, each refusal `resp_type=0x1201` and both dumps pixel for pixel the host
+renderer's pictures, and three faults are each red at the check that knows
+it: a give-up that keeps its spare (no 27th line); a give-up that lets go of
+the standing image (seen only by the picture leg, as a refused transfer and
+a seat that fails and recovers); a seventh asking again. As it was at
+74c60e75a, with 26 lines, it was green too, and red for no cap, for a
+release that names the standing image, and for a screen that takes the new
+size before it is made.
+Not shown by any test: a release of the spare that is not answered for (a
+stall), after which it stays owed and is asked for again; a making the device
+accepts and does not back; the lever's shot set aside; memory that cannot be
+had; a display that changes during entry or restoration; and the EDID's
+millimetres on this path. `backend/screen.rs` is in no host build, and no lever stalls one of
+Lictor's own commands.
 
 ## Purpose
 
@@ -125,19 +725,36 @@ The normal designation itself confers no trusted endpoint operations.
 
 ### Normal broker
 
-The bounded 9P tree contains `ctl` and `rings/<resource>`. Control messages carry
+The bounded 9P tree contains `ctl`, `news` and `rings/<resource>`. Control messages carry
 strictly increasing connection sequences and bounded, completely decoded typed
 requests. Unsupported 9P extensions return ENOSYS so the kernel can negotiate its
 normal fallback. Filesystem mode bits permit operations inside an already
 authenticated connection; the process-incarnation gate controls admission.
 
 The service resolves normal resource/context IDs through its owner ledger.
-Trusted IDs occupy a separate reserved range. Imported backing names a one-shot
+Trusted IDs occupy a separate reserved range, and `objects.rs` names each one
+in it: two for the trusted screen's image and one for the cursor's plane.
+Imported backing names a one-shot
 share and logical byte range, never caller-supplied physical addresses.
 `SYS_SEAT_IMPORT` claims only a share registered by the accepted connection's
 actual peer, pins a weave/GPU-BO and returns kernel-derived scatter segments.
 Pins survive ambiguous device completion and deferred retirement. Context links
 must be gone and device retirement acknowledged before IDs or backing are freed.
+
+A host object (a ring, or a Vulkan device-memory blob) is mapped by Lictor for its
+whole life and by the compositor only while it clears it, through `rings/<id>`
+(`proxy/hostmem.rs`; GPU-DESIGN 6.2.1). A Lictor that warden restarted (its second
+argument, `RESTARTED_ARG`) uses none of the window and offers no Venus capset, so Vulkan
+is off until the machine restarts: the one before it may have left memory mapped, which a
+device reset does not take out of QEMU's window, and the next mapping of the same id ends
+the VM (vote M118). `ShareHost3dRing` answers with a share of
+Lictor's own mapping, for the compositor to pass on in the `Rweft` of the client that
+maps the object. The kernel claims a share only for the Proc that made it, and allows
+this one relay by name: the seat's compositor may offer what the seat service made
+([[sub-kernel-weft]]). `Device::rings` keeps the share beside the mapping. The ring's retire
+disarms it first and then reads the reference count: an unclaimed share holds the
+object as a mapping does, and none may be claimed once the count is read. One object
+may be as large as `limits::CTX_HOSTMEM_MAX`, the compositor's budget for a context.
 
 A retirement (detach or unref of a resource, destroy of a context, detach of a
 context's resource, retire or drop of a host ring) runs only once every chain that
@@ -159,13 +776,40 @@ admitted whatever the cause. Either way `Device::execute`
 refuses it before any ledger change, says so (at the 1st, 2nd, 4th, ... refusal, with
 the cause: a non-quiescent engine, or a poisoned chain that can reach the object),
 and the compositor degrades instead of blocking on a reply that never comes. A
-resource's free is the exception (`Device::take_unref`): on a live engine it is
+resource's free (`Device::take_unref`) and a host object's retire (`take_ring`, above)
+are the exceptions: on a live engine the free is
 taken as a debt, its ledger entry retired and its free owed unsent, and the owed-free
-pass below detaches its context links and frees it once no chain can reach it. The
-reply is still a refusal. A refused free used to be final, and no client asks
-again, so the entry and its pins stayed for the boot while tapestryd's vindication
-uncharged the context (vote 81 audit r6 F1). A resource on the display, a dead
-engine or a debt at its bound is refused as before.
+pass below detaches its context links and frees it once no chain can reach it. A free
+taken from behind a poisoned chain is still answered as a refusal. A refused free used
+to be final, and no client asks again, so the entry and its pins stayed for the boot
+while tapestryd's vindication uncharged the context (vote 81 audit r6 F1). A resource
+on the display, a dead engine or a debt at its bound is refused as before.
+
+Neither parks (vote M115, 2026-12-22): where `Device::takes` says that the debt can be
+recorded, `gpu_api::admit` admits the free under `Parks` too, and the debt barrier
+(`OwedReach`) keeps the context's new chains back until it is paid. While they parked,
+one program that freed a buffer under its own long job held the compositor's request,
+and with it every program's display, for the job's length. The park was also the only
+brake on a program that allocates and frees in a loop under one job, so the brake is
+now a charge: `Objects::host_room` counts a context's host objects by bytes (up to
+`limits::CTX_HOSTMEM_MAX`) and by number (`CTX_HOST_OBJECTS`) from the mint until the
+ledger entry is gone, those given back included, and refuses the next mint with
+`TooManyResources` before anything is made. A context that owes nothing is judged by
+the compositor's own budget alone. The cost: a program near its budget may be told it
+is out of memory until its frames in flight end.
+
+A virgl texture or buffer is charged too, to the program that asked for it (vote M117,
+2026-12-22). `ResourceCreate3d` names the `payer`: the peer process of the client's
+connection, or 0 for the compositor's own. `texture::host_bytes` computes what the host
+keeps from the shape, since the backing a client declares may be one page, and
+`Objects::texture_room` refuses a create past `limits::PROGRAM_TEXTURE_MAX` for one
+program or `TEXTURE_MAX` for all, with `TooManyResources` and nothing made. The
+compositor's textures count in the whole and are never refused. The charge ends with the
+ledger entry. `TextureUse` answers what all have now, and the most that one program and
+that all have had. Not counted: what a command stream makes by itself, and a freed
+texture that a stream's view still holds, because Lictor reads no stream. A process that a
+program starts pays for itself (GPU-DESIGN 4.5.15).
+
 Another client's poison reaches nothing of this one's, so it refuses and parks nothing
 here (`tools/warp/warp-poison-retire.exp`). Scoping relies on the host resolving a
 stream's ids through its context's table (I-45's trusted half).
@@ -191,7 +835,9 @@ vote 29). A chain that sees 500 ms of stale wakes STALLS the engine:
   which refuses while a synchronous chain is outstanding, because the device
   reads a chain's request only when it processes the chain and would
   otherwise run the staged bytes as the published command;
-- the serve loop stays live, and a retirement parks.
+- the serve loop stays live, and a retirement parks. What the display missed
+  meanwhile the compositor keeps and sends again ([[sub-tapestryd]], What a
+  stall keeps from the display).
 
 The completion pump settles a stall (`settle_stall`, decided by the
 host-tested `gpu_api::stall_verdict`). A late retirement, drained by the
@@ -203,10 +849,17 @@ counter tells a caller whether its command stalled, and a stalled bind
 condemns its resource, because the display may name it once the device
 catches up. Every reply carries the engine state (live, stalled, dead), the
 stall count and the count as its request began (`stalls_begun`, sampled by the
-serve loop) in its `Stats`, an error reply included, so a one-request span
+serve loop), and the count of restores that ended on a blank output
+(`restores_blank`, in the restore paragraph below) in its `Stats`, an error reply included, so a one-request span
 reads on its own reply, untouched by a stall met between two requests. The client keeps the last
 one (`rpc_client::Client::stats`), and the GPU proxy adopts it on every reply,
-so a caller reads a failed step against the state it left. The host-tested
+so a caller reads a failed step against the state it left. The client itself
+latches: a lost transport or a reply that does not decode sets `failed`, and every
+later `call` answers `Err(Hardware)` without asking the broker. The GPU proxy reads
+it as `Gpu::client_failed`, which tapestryd's serve loop checks at its head
+(operator vote M74, 2026-12-10; [[sub-tapestryd]]). tapestryd's test lever
+`thylacine.test-gpu-sever` latches it through `Client::test_sever`, which forgets
+the descriptor without closing it, so the broker sees no hang-up. The host-tested
 `gpu_api::failure_cause` decides what such a failure says: a stall begun inside
 the span, or one still standing, leaves some outcome unknown; a dead engine
 outranks every stall; otherwise the device answered. tapestryd's composition
@@ -220,6 +873,13 @@ asynchronous commands share one monotone fence sequence. Synchronous responses
 must return the requested fence; queue acceptance alone is insufficient for
 trusted takeover. Legacy Virgl callbacks bound the sequence to 32 bits; exhaustion
 fails closed rather than wrapping or using an incompatible high-bit namespace.
+
+One synchronous command asks for no fence: a blob's unmap (`fence::asked`,
+`Controlq::stamp_sync`), and its answer must carry none (`fence::Echo`). QEMU
+suspends an unmap until nothing references the mapping, and it never finishes a
+suspended command that has a fence (GPU-DESIGN 6.2). Fenced, the bring-up probe's
+unmap was not answered, and Lictor did not start on a Venus device. Only
+`warp-host.sh venus` boots one; no scenario on the Mac does.
 
 The synchronous deadline reports its own margin. Each new slowest synchronous
 command past 50 ms is said. A stall is said when it begins, and so is its end:
@@ -238,7 +898,8 @@ start (`backend::bootargs`, read to the file's end; a line that cannot be read o
 that fills the 1024-byte buffer reads as none), and `TestArmLatch` is `BadField`
 unless the whole word is on that line (`gpu_api::bootarg_declared`,
 `TEST_LEVERS_WORD`). `TestArmChained` is refused the same way without
-`thylacine.test-latch-chained` (`TEST_CHAINED_WORD`). tapestryd asks only on a boot
+`thylacine.test-latch-chained` (`TEST_CHAINED_WORD`), and `TestArmRestore` without
+`thylacine.test-latch-restore` (`TEST_RESTORE_WORD`). tapestryd asks only on a boot
 it reads as declared, through the same matcher, so a stock image asks nothing and
 prints nothing. A refusal therefore marks a compositor that asked undeclared, or
 two readings that disagree: tapestryd says `arm REFUSED by the broker`, and Lictor
@@ -252,35 +913,78 @@ forgets the marks made before it:
   completes, said with its pins released;
 - on the second shot the chain's retirement is withheld, so the engine dies at
   30 s and the retirement is refused.
-The same arming gives the compositor three stall shots to aim
-(`Request::TestStallNext`, refused once spent). Each makes the next synchronous
+A stall of a chosen length is `Request::TestStallFor` (opcode 76): the same withheld
+chain, let through after `ms` by the serve loop's `reap`, at most
+`TEST_STALL_FOR_MAX_MS`, which is under the 30 s that end an engine, and one at a time.
+It stops the display for everyone, so only the boot can allow it
+(`thylacine.test-stall-for`, `TEST_STALL_FOR_WORD`); tapestryd passes it on from the warp
+ctl's `warp-stall-for MS`, which `warp-prove stall MS` writes. It is what
+`tools/interactive/ls-gpu-stall.exp` stands on: a console whose presents are all refused
+for 8 s lives, and a border drawn during a stall is on the glass after it.
+
+The compositor aims stall shots of its own (`Request::TestStallShot`, opcode
+70). Each makes the next synchronous
 command retire, then report its deadline missed (`Gpu::test_stall_next`),
 said as `INJECTED stall shot of test-latch-dead`, a token distinct from the
 retirement shots' so a scenario waiting on one cannot match the other. The pump
 at the end of that same request (`Device::execute`'s trailing reap) revives the
 engine, so the reply already reads `Engine::Live` with the stall count moved: a
 stall of known length, with no race against the device, carried to the
-compositor by the count alone. `Request::TestStallShot` (opcode 70) gives one
-more shot outside that budget, with no arming, bound to the connection that
-asked: it rides that connection's next request, whatever it is, and the serve
+compositor by the count alone. A shot needs no arming and is bound to the
+connection that asked: it rides that connection's next request, whatever it is, and the serve
 loop spends it at that request's end if no synchronous command took it
 (`Device::test_stall_ride`, `test_stall_settle`; forgotten with the
 connection), so neither a seat takeover nor another client can take it.
-tapestryd's test-mode `warp-stall-create`, `warp-stall-destroy` and
-`warp-stall-free` verbs aim it at a client's own next device-context create,
-its own ctx's destroy, or the free of the next BO it destroys, and bound it to
-twenty per boot. Within a request a shot rides exactly the next synchronous
+tapestryd's test-mode `warp-stall-create`, `warp-stall-destroy`,
+`warp-stall-free`, `warp-stall-mint` and `warp-stall-release` verbs aim it at a client's
+own next device-context create, its own ctx's destroy, the free of the next BO it
+destroys, the device create of the next BO it builds, or the detach of the next import it
+withdraws, and bound it to thirty-two per boot. Within a request a shot rides exactly the next synchronous
 submission (`Controlq::stall_shot_bound`): one refused, unfenced, or ended
-before its chain retired spends it and says `stall shot LOST`. So does a
-command refused at staging (`Gpu::req`, while the engine takes no commands).
-The arming's `TestStallNext` shots still ride the next synchronous command
-whoever sends it, so a seat takeover or the owed-free pass landing between the
-compositor's aim and its command would take one, and since both kinds share one
-flag, `test_stall_settle` spends a pending `TestStallNext` shot too; tapestryd
-never has both kinds pending. A takeover needs test-mode, the bootarg and the
+before its chain retired spends it and says `stall shot LOST`, rather than
+leaving it armed for whoever sends next. So does a command refused at staging
+(`Gpu::req`, while the engine takes no commands). A request the broker
+refuses by its own checks before any command is staged is no submission, and
+leaves the shot for the next one: a scanout command that names a resource
+which is not an ordinary one is such a request (`Device::execute`). The
+compositor's display half aims only at binds of a screen it has just made or
+of a client's slot, which are not refused there.
+Bound to a connection's request, a shot cannot be taken by a seat takeover or the
+owed-free pass landing between the compositor's aim and its command. A shot that
+any synchronous command could take had that hazard (round R4, F1), and the
+request for it is gone. tapestryd sends each shot just before its step's first
+request: the display's three (`ls-display-stall`, `ls-display-follow-edid`), the
+compositor ctx's create, a blit-convention attempt's context create, and a
+composition health step's first upload. A takeover needs test-mode, the bootarg and the
 operator's chord, and vote 30 recovers the seat. The bootarg is Lictor's own
-reading, not the compositor's: the latch, seat and stall-next shots fire only from
-counts `TestArmLatch` sets, and the chained shots only from `TestArmChained`'s.
+reading, not the compositor's: the latch and seat shots fire only from
+counts `TestArmLatch` sets, the chained shots only from `TestArmChained`'s, and the
+restore shot only from `TestArmRestore`'s.
+In a guest (2026-11-13, 12d96aa0d, aux-3-mac before it merged main): the lever
+scenarios arm on boots that declare the word; a compositor made to ask on a boot
+that declares nothing says `test-latch-dead arm REFUSED by the broker`; and with
+the refusal taken out of Lictor the same compositor arms, and the first secure
+attention fails at an injected stall and recovers with nothing conferred.
+
+The unbind drill is the compositor's alone. `ArmScanoutDisableRefusal` makes
+the client's own next display disable (`SetScanout` naming resource 0, which
+`Device` sends through `Gpu::set_scanout_client`) report the device's refusal
+without the command being issued, so `warp_img_selftest` drives its condemn,
+defer and drain chain with a real refusal, and `TakeInjectedRefusal` says
+whether the last refusal was the drill's. The drill needs no word on the boot
+line, because what it refuses is the caller's own request. The broker's own
+binds never read it: the trusted screen's (`Gpu::set_scanout`) and the seat's
+restore (`Gpu::set_scanout_restore`). Until 2026-11-13 it was read by every
+`Gpu::set_scanout`, which `Device::restore` called to put the display back after
+an episode: a compositor that left the presentation at none with the drill
+armed failed the restoration, and the seat's failure cancelled the grant the
+user had just made, in every image. Round R3 F1 on aux-3-mac and corona's round
+24 found it apart, and this is corona's form of the fix. In a guest
+(2026-11-13, ce4243c64, aux-3-mac's form, the drill read in `Device`'s
+`SetScanout` arm) a compositor made to disable the display and arm the drill on
+every pass failed no seat across an episode, and with the drill read in
+`restore` again the same compositor failed it: `lictor: seat failed: normal
+scanout restoration`.
 `CtxAttachResource` links the attachment in the ledger before the device
 answers, and a failure that left nothing (`left_nothing`) unlinks it, so the
 resource can still retire. `CtxDestroy` retires the context in the ledger before the
@@ -290,6 +994,13 @@ met, can be sent again. The id stays named either way, and a repeat of a destroy
 that ran is harmless, since QEMU's CTX_DESTROY has no error path and
 virglrenderer only drops the handle from its table (QEMU v10.0
 `virgl_cmd_context_destroy`, virglrenderer 1.1.0 `virgl_context_remove`).
+On a virgl device `transfer_then_flush` and the blob bind with its flush are two
+commands, each sent after the last one's answer (2026-12-22). They were published as a
+pair, and a flush published beside an upload is decoded with a client's jobs still
+queued: a display backend that reads the scanout back then waits for them inside QEMU
+(GPU-DESIGN 4.5.13). Without virgl they stay a pair. The client's answer to the blob form
+is the bind's; the seat's restore waits for the flush too.
+
 A free the device has not acknowledged is owed (`Gpu::unref_or_owe`,
 `free_mapped_or_owe`): a stalled `RESOURCE_UNREF`, one refused before staging,
 or one the device refused may leave the resource on the device, so its id
@@ -317,21 +1028,80 @@ free up, its id, pins and extent kept; a stall or a death is never an answer
 (`gpu_api::Answer`). A mapped HOST3D blob's unmap is owed with its free, and
 its extent returns once both are acknowledged (a repeat of an unmap that ran is
 answered OK); a create whose unwind left a free owed retires its id when the
-free is paid. Only frees made while serving are owed, so a bring-up probe
+free is paid. A free the device ran while the ledger still has a context link of the
+resource's is followed by an owed free of the same id (`Device::reap`, once per
+retirement: `Retiring::unlinking`): the pass detaches the links and repeats the free,
+which the device answers as no such resource, and the id retires. The compositor asks
+for a detach once, and one whose own answer missed the deadline would otherwise keep the
+entry for as long as that context lived. (A detach behind another command's stall is not
+lost: it parks until the engine lives.) Only frees made while serving are owed, so a bring-up probe
 keeps its own posture, and a ring teardown at bring-up says its extent is
 leaked rather than owed. `Request::FreesOwed` (opcode 71) reports `Frees`:
 owed now, then monotone incurred, paid and given up, then `retiring`, the
 resources whose retirement has not finished. The readback leg's FREE arm
 witnesses a guest-backed free a stall met, its TAKEN arm a taken free, the
-hold on its repeat and the link detach, and its BUSY arm the owed-free barrier; the state machine's other paths (the
-HOST3D extent, a create's unwind, the display drain, the give-up) are
-host-tested in `gpu_api` and witnessed by no leg. tapestryd aims the arming's shots at the
-compositor context's create, at one blit-convention attempt, and at a
-composition health step once GPU composition runs.
+hold on its repeat and the link detach, its LINK arm a link that outlived the free, and
+its BUSY arm the owed-free barrier; `ring-xproc` witnesses the HOST3D extent; the state
+machine's other paths (a create's unwind, the display drain, the give-up) are
+host-tested in `gpu_api` and witnessed by no leg. tapestryd aims connection-bound shots
+(`TestStallShot`) at the compositor context's create, at one blit-convention attempt,
+and at a composition health step once GPU composition runs, and three at binds of the
+display's, chosen by the height of the host a display event tells
+([[sub-tapestryd]], `ls-display-stall`).
 Only the designated compositor reaches the broker, and only the booting
 operator sets the token. `tools/interactive/ls-gpu-dead.exp` is the gate for
-the retirement shots, and `tools/warp-host.sh composed-stall` (the GL host) for
-the stall shots.
+the retirement shots, `tools/warp-host.sh composed-stall` (the GL host) for
+the first three stall shots, and `tools/interactive/ls-display-stall.exp` for
+the display's.
+
+### News (operator vote 147, 2026-11-18)
+
+The compositor asks the broker only when an answer has changed. `news` (path 3,
+read-only) answers a Tread whose offset is an interest mask -- SEAT 1, INPUT 2,
+GPU 4; zero or any other bit is refused, as is a count under 4 -- once a class in
+it has news, with a u32 LE of the classes; until then the read parks. One read
+parks per connection; Tflush of its tag and Tclunk of its fid drop it.
+`Conn::notify` answers at the end of every serve pass, after that pass's requests,
+from `news::Facts`: the seat pair, the engine's state and stall count, the
+display's event count and the restores that ended blank (`Facts::display`,
+operator vote M37, 2026-11-19: the compositor follows the host's display and
+rebinds after a blank restore by those two `Stats`, which no idle pass would
+otherwise ask), and per
+queue (input devices 0..2, fence completions, fence vindications) whether a take
+would return something and how many takes it has served. The rule
+(`src/news.rs`, host-tested, seven mutants killed) keeps per reader what it was
+told: the seat, the engine and the display's counts are news when they differ
+from it (the last two as GPU); a queue is news
+when it is ready and a take has run since the reader was told while it was
+ready, so the take, not the reply, rearms it -- an undrained device is told once
+and never spins a reader -- and only a reported queue is marked. Takes are counted
+where they execute: InputDrain in its arm, TakeCompletions and TakeVindications
+when `Device::execute` returns Ok. No queue is news while the seat is not normal,
+only one in a normal seat being reported (`reportable`): the fence takes are parked
+then, and a fence retired mid-episode would say when; the input takes are admitted,
+but the seat queues nothing while the phase is not 0. It is news after. Every bit is a function of state an admitted request
+already answers at the same point, so news tells the compositor nothing a
+request could not, and nothing about input pressed at a trusted screen, which the
+seat removes from the queue within the pass (I-27). Counting arrivals instead
+would have leaked that timing.
+
+The client half is `proxy::news::Watch`: a connection of its own, a raw thread
+parked in `t_pread(news, interest)` that ORs the classes into an atomic and writes
+one byte to a nonblocking pipe; the consumer polls the pipe and `take()` empties
+it before swapping the bits, so a byte left always stands for bits a later take
+finds. Every class is pending at start, so the first take reads every answer
+once. EINTR makes every class pending again (the answer may be lost with the
+read); any other failure sets `failed()` with every class, and the thread ends.
+A pollable (QTPOLL) file was not used: the poll core samples a remote file with
+a synchronous round trip on every pass of every poll, which would cost the
+compositor one per serve pass. `rpc_client` reads a reply that fits one read in
+one (two round trips per call, not three).
+
+In a guest, M37's half is shown by `ls-display-follow`'s last leg ([[sub-tapestryd]]):
+it follows a host change with nothing presenting, so the display's count reaches
+the compositor only as GPU news. With `Facts::display` left out of the pass-end
+facts, it fails at the taking up while the legs before it, which the console's
+blinking cursor keeps asking, still pass (2026-11-20, on QEMU 11.1.3).
 
 ### Episode
 
@@ -488,11 +1258,23 @@ so that frame counts as rebound). Such a frame is given
 up (`presentation` becomes `None`; lictor says `the compositor's frame
 (resource N) was refused at the restore`), so a client that spoils its own
 frame, by detaching its backing on a device that wants one, loses the picture
-until it binds a frame again and costs the episode nothing. Its repaint after
-the episode does not bring the picture back: tapestryd binds its screen only
-when it enters composed mode (`let entering = self.scanout !=
-Scanout::Composed;`, usr/tapestryd/src/server.rs), so the output stays blank
-until its next mode change. `Waiting`: the device has not
+until it binds a frame again and costs the episode nothing. The compositor is
+told (audit R4-F3; operator vote 2026-11-13, [[dec-2026-11-13-mac-interop]]): every
+restore that ends `Blank`, a frame given up or none presented, moves
+`Stats::restores_blank`, a wrapping count that every reply carries. The GPU proxy
+adopts it on every reply; when it moved, `gpu_api::scanout_unsettled_by_restore`
+(host-tested) marks the scanout unknown, and `Gpu::restore_blanked` names the cause
+until a scanout command is accepted. tapestryd's fence pump makes a call every pass,
+so on its first pass after the seat returns its `bind_pump` binds the screen again
+and says the seat returned to a blank output ([[sub-tapestryd]]). Before, its repaint
+left the output blank until its next mode change, because it binds its screen only
+when it enters composed mode. A restore that rebinds the frame leaves the count
+alone. The witness is `ls-graphical-sak-blank`, with its own lever,
+`Request::TestArmRestore` (opcode 74). Its shot, `SeatShot::RefuseRestore`, is taken
+before any other, so the 14 of `TestArmLatch` keep their order. It has the restore's
+rebind answered refused before it is sent (`Device::test_restore_refusal`), which
+`gpu_api::met` reads as `Met::Refused`; a second episode, the shot spent, rebinds its
+frame and nothing is bound. `Waiting`: the device has not
 answered, because the engine takes no synchronous command or a stall began
 across the restore's commands (`gpu_api::met`); nothing is concluded from a
 stall, so RESTORING (the seat's phase 3) returns and asks again on the next
@@ -548,6 +1330,35 @@ tells the compositor a release it was owed is gone: `Seat::input` clears every d
 batch and pushes one reset (SYN_DROPPED), unless input is withheld. The reset carries no
 key content. The witness is `tools/interactive/ls-graphical-sak-refused.exp`.
 
+A drain is answered with the seat it is of. `InputDrain`'s reply is `gpu_api::Drained`: the
+seat's generation and phase, and the device's events, put together in `main.rs` by the thread
+that gathers them. `Seat::input` gathers nothing for the compositor while the phase is not 0
+and lets go of what was not drained when an episode begins, and it lets go of all of it at
+the end of every call made at such a phase (`Seat::step`'s beginning and restoring arms clear
+as well; its exclusive arm does not). So the events of a reply at phase 0 are all of
+that reply's generation, and a client that deals with the pair before it hands the events on
+has no episode between its reading and its events. Until 2026-11-13 the reply was the events
+alone and the compositor asked `SeatState` beside it: two requests, neither ever parked, and
+a whole episode fits between two requests of a client kept off the processor. A reply at a
+phase that is not 0 can carry the `SYN_DROPPED` that `Seat::input` leaves after a chord
+the kernel refused: the restore's tail (`drain_episode_tail`, after the RESTORED or FAILED
+adopt) gathers input with no status read after it in that turn, and a chord refused there
+(the kernel refuses one at NORMAL when Corvus is gone, when a serial episode has opened, or
+for a key value above 2) sets phase 4 locally, so that turn's replies carry
+`(generation, 4, [SYN_DROPPED])`; outside the tail a status read of that turn writes over
+the phase before any request is served. The compositor drops
+what such a reply carries and puts its state down at the next reading of phase 0, so it
+does not depend on that turn's order ([[sub-tapestryd]]).
+`proxy::input::InputDev::drain` returns the pair, is `must_use`, and returns `None` for a
+drain the broker did not answer. An event is of the seat that stood when the broker read it
+from the device, not when the hand made it: the device stamps nothing, so a position made in
+an episode's last milliseconds and read after RESTORED is the next seat's first. The witness
+is `tools/interactive/ls-graphical-sak-pointer.exp` (the pointer moved over the trusted
+screen makes no program's motion, and the Enter that ends the episode reaches no program).
+Its first form ran green in a guest on 2026-11-13, and so did, later that day (ce4243c64),
+the form that tells that Enter from the one the scenario presses after it ([[sub-tapestryd]]
+has both).
+
 Until 2026-10-29 the restore was retried forever: every compositor request
 parked for good and the kernel refused the serial BREAK into the failed
 episode.
@@ -572,8 +1383,9 @@ The PID is authenticated model data; no executable label is fabricated from the
 HTML's sample request. Numeric UID and eligibility level remain visible.
 
 `typography.rs` consumes committed alpha masks and generated metrics from
-`tools/bake-lictor.py`: repository-owned IBM Plex Sans and Cornucopia, 97 glyphs
-in each of eight fixed faces, 328151 bytes total. No TTF parsing, theme read,
+`tools/bake-lictor.py`: repository-owned IBM Plex Sans and Cornucopia, 97
+glyphs in each of eight fixed faces, baked once for each scale the screen is
+drawn at: 328151 bytes at one, 1310276 at two. No TTF parsing, theme read,
 user atlas or GPU text renderer enters the trusted path. The host example
 `render-preview` uses the same rasterizer but is not an authorization channel.
 Normal OS builds require no Python font tooling.
@@ -582,7 +1394,8 @@ Layout measures the actual baked glyph advances before painting. It chooses a
 compact spacing/type variant if the ordinary layout will not fit; long names
 and notices wrap rather than being ellipsized. Invalid semantics, mask counts,
 geometry or backdrop length are rejected before any destination pixel changes.
-The minimum remains 800x720. Host tests cover all 127 nonempty capability
+The minimum remains 800x720, in layout pixels. Host tests cover all 127
+nonempty capability
 subsets across nine verdict states with maximum-length principal, level,
 notice and lifetime values. This is bounded-layout evidence, separate from
 real display/input qualification.
@@ -597,7 +1410,8 @@ capture proposal and its architectural findings.
 
 The service owns the GPU transport, private Screen DMA and bounded normal object
 ledger. Its CPU raster workspace is a separate private anonymous mapping,
-committed at startup and reused for every frame. It never competes with normal
+committed at startup, replaced by a larger one if a display that changes needs
+it, and reused for every frame. It never competes with normal
 broker allocations in the general heap; restoration erases both raster and DMA
 pixels. Geometry bounds cap each buffer at 4096 by 2160 pixels. Broker connections carry one sequenced transaction, a bounded fid table
 and partial input/output buffers. Kernel seat state holds process incarnations,
@@ -624,6 +1438,13 @@ Nothing joins the thread: `t_exit_group` ends it with the process, and no input 
 released before then. Under the armed test latch, F8 stops the input thread at the pass
 that read it, before that batch is queued, and the serve loop resumes it after its own
 five-second stop, so `ls-graphical-keys-overrun` still overruns the ring.
+
+The input thread writes one byte to a nonblocking pipe the serve loop polls each
+time it queues a batch, after the push, and the loop empties the pipe before its
+next take, so input news waits on the thread's 4 ms pace and not on the loop's.
+While a fenced chain is outstanding on a live engine in a normal seat the loop
+polls at 1 ms (the GPU interrupt is not pollable, so this pace is what finds a
+chain retired and makes it news); otherwise at 10 ms.
 
 The event loop polls physical input independently of broker reply progress.
 Accepted endpoints are nonblocking, so a stalled normal reader cannot park the
@@ -665,7 +1486,11 @@ and withholds input for the rest of the boot (see the recovery above).
 
 ## Performance
 
-Normal rendering adds a bounded broker round trip. Trusted scenes use CPU
+Normal rendering adds a bounded broker round trip. At idle the compositor makes
+none per pass: q-eb1 (2026-11-18, the ci image, HVF) counted ~3 calls/s after
+boot OK, all present traffic, against ~372/s before `news` (30 serve passes/s x 8
+calls + a seat query every 10 ms, three 9P round trips each), and the strict idle
+gate read 8.4% and 9.5% against 15-36% before. Trusted scenes use CPU
 rasterization into private DMA; the backend uploads complete frames on semantic
 or mask changes. The neutral background avoids unqualified capture operations.
 
@@ -727,10 +1552,12 @@ binds once it is NORMAL). `cons.graphical_seat_service_death` does the same to
 the SERVICE, with a positive control one variable away so the "serial cannot
 take over a failed seat" refusal cannot be satisfied by a disabled serial
 posture. `devsrv.seat_import_gates` drives every refusal arm of
-`SYS_SEAT_IMPORT`: not the designated service, no `CAP_HW_CREATE`, not a
-connection, the CONFUSED DEPUTY (a share is importable only through its
-owner's connection), a dead peer, ANON, plain DMA, over the service's I-34
-DMA allowance; that an identity refusal consumes nothing; and the import as a
+`SYS_SEAT_IMPORT` and asserts its errno: not the designated service and no
+`CAP_HW_CREATE` (EACCES), not a connection (EBADF), the CONFUSED DEPUTY (a
+share is importable only through its owner's connection), an unregistered
+share, a dead peer and a second import (one ENOENT), ANON and plain DMA
+(EINVAL), over the service's I-34 DMA allowance and a revoke that wins the
+race to the commit (EACCES); that an identity refusal consumes nothing; and the import as a
 pin -- the peer tears its whole side down and the chunk lives exactly as long
 as the service holds the handle. `sys_spawn_with_perms.seat_roles` pins who
 may confer the three seat roles and the ordered first-come bind.
@@ -923,9 +1750,16 @@ DEADLINE arm judges both.
 Open after that review:
 
 - `test-mode` is still a default cargo feature of `lictor` and `tapestryd`, so
-  every image carries the levers (the #880 strip-for-production class). Of the
-  armings a compositor can send, `TestArmLatch` and `TestArmChained` need their
-  word on the kernel's command line, read by Lictor. `ArmScanoutDisableRefusal`,
+  every image but production carries the levers; the production build
+  (`TEST_LEVERS=n`, vote 136) compiles them out, and build.sh fails it if
+  `lictor: test levers compiled in` -- which a test-mode Lictor says after
+  `broker posted` -- is still in the binary. The lictor LIBRARY that corvus
+  and caps-probe link is covered too: under `n` the workspace build leaves the
+  lever crates out, and build.sh fails unless Cargo's resolver reports
+  `test-mode` on for no crate ([[sub-substrate-build]]). Of the
+  armings a compositor can send, `TestArmLatch`, `TestArmChained` and
+  `TestArmRestore` need their word on the kernel's command line, read by Lictor.
+  `ArmScanoutDisableRefusal`,
   the compositor's self-test lever, is in every build and needs none; it is
   scoped instead: only a client's own disable spends it
   (`Gpu::set_scanout_client`), never a bind the broker issues for itself, so it
@@ -969,10 +1803,18 @@ Open after that review:
   anything is granted (votes 30, 71, 72, 79); it must not make an authenticated
   episode fail, cancel its grant, keep the seat from returning, or make a broker
   command be skipped or act on another object.
-- A display smaller than 800x720 refuses the whole seat at startup. There is no
-  reduced layout.
-- The main loop polls at 100 Hz whether or not anything is happening, and the
-  compositor asks for the seat state every pass. The idle cost is unmeasured.
+- The compositor told of a blank restore (R4-F3, the restore paragraph above) is
+  host-tested: seven mutants of `gpu_api` turn its tests red. `ls-graphical-sak-blank`
+  is green in a guest (2026-11-13, at bcad0f8d0), and red without the proxy's marking
+  (the output stays blank) and without the cause (the rebind says `bound, late`). It is
+  not yet audited (round R5).
+- There is no layout under 800x720 layout pixels. A display smaller than that
+  is given a screen of twice or more its size (since 2026-11-11; before that it
+  refused the whole seat at startup), which the frontend shows scaled down.
+- The main loop still wakes at 100 Hz when nothing happens (the seat endpoint
+  is not pollable, so the loop samples it), and the input thread polls the
+  eventqs every 4 ms (vote 72). With the compositor quiet (see News) the ci image
+  idles at 8-10% CPU under HVF.
 - Warden starts the compositor after the service signals READY and never reaps
   it.
 

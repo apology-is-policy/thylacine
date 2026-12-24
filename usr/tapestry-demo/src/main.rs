@@ -25,7 +25,10 @@ extern crate alloc;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use libthyla_rs::time::{sleep, Duration};
-use tapestry::{Event, FrameIntent, Rect, Surface, TEV_CLOSE, TEV_FRAME, TEV_KEY};
+use tapestry::{
+    Event, FrameIntent, Rect, Surface, TapError, COMPOSITOR_RETURN_MS, TEV_CLOSE, TEV_FRAME,
+    TEV_KEY,
+};
 
 macro_rules! say {
     ($($a:tt)*) => {{
@@ -98,25 +101,69 @@ pub extern "C" fn rs_main() -> i64 {
             }
         }
     }
-    let mut surf = surf.unwrap();
-    let (w, h) = (surf.w, surf.h);
 
     // reference/139 "Frame intent" regression lever (the throttle gate): argv
     // declares this surface's intent, and "idle" makes it present ONCE then
     // stop -- a visible surface whose animating() falls to false, so only the
     // DYNAMIC pin can hold the compositor clock. No args = the plain demo
     // (unchanged). Scanned across all args so argv[0] cannot match a token.
+    let mut intent: Option<FrameIntent> = None;
     let mut idle_mode = false;
     for a in libthyla_rs::env::args() {
         match core::str::from_utf8(a) {
-            Ok("static") => {
-                let _ = surf.intent(FrameIntent::Static);
-            }
-            Ok("dynamic") => {
-                let _ = surf.intent(FrameIntent::Dynamic);
-            }
+            Ok("static") => intent = Some(FrameIntent::Static),
+            Ok("dynamic") => intent = Some(FrameIntent::Dynamic),
             Ok("idle") => idle_mode = true,
             _ => {}
+        }
+    }
+
+    // One pass per compositor. On `Gone` (COMPOSITOR-SUPERVISION 6) the pass
+    // ends, which drops the surface and its mapping before the kernel reaps
+    // them, and the next pass re-attaches to the compositor that comes back.
+    let mut next = surf;
+    loop {
+        let mut surf = match next.take() {
+            Some(s) => s,
+            None => match Surface::fullscreen_within(COMPOSITOR_RETURN_MS) {
+                Ok(s) => {
+                    say!("tapestry-demo: re-attached");
+                    s
+                }
+                Err(e) => {
+                    say!("tapestry-demo: FAIL no compositor came back {:?}", e);
+                    return 1;
+                }
+            },
+        };
+        match demo(&mut surf, intent, idle_mode) {
+            Ok(code) => return code,
+            Err(Gone) => say!("tapestry-demo: compositor gone; re-attaching"),
+        }
+    }
+}
+
+/// The compositor went away under a pass (`TapError::Gone`).
+struct Gone;
+
+/// Draw and animate on one surface until the demo ends (`Ok`, its exit code)
+/// or the compositor goes (`Err`).
+fn demo(surf: &mut Surface, intent: Option<FrameIntent>, idle_mode: bool) -> Result<i64, Gone> {
+    let (w, h) = (surf.w, surf.h);
+    if let Some(i) = intent {
+        let _ = surf.intent(i);
+    }
+    // TAPESTRY 18.4: the plasma animates per FRAME, so arm the clock. The
+    // idle lever stays unarmed: it never paces, and its intent leg then
+    // shows that intent pins the RATE without arming delivery.
+    if !idle_mode {
+        match surf.frame(true) {
+            Ok(()) => {}
+            Err(TapError::Gone) => return Err(Gone),
+            Err(e) => {
+                say!("tapestry-demo: FAIL frame on {:?}", e);
+                return Ok(1);
+            }
         }
     }
 
@@ -126,7 +173,7 @@ pub extern "C" fn rs_main() -> i64 {
     let (bx, by, bw, bh) = (3 * w / 8, 3 * h / 8, w / 4, h / 4);
     if bx <= w / 4 || bx + bw >= 3 * w / 4 || by <= h / 4 || by + bh >= 3 * h / 4 {
         say!("tapestry-demo: FAIL degenerate geometry {}x{}", w, h);
-        return 1;
+        return Ok(1);
     }
 
     // Frame 0: the full quadrant background + the first plasma phase.
@@ -137,9 +184,12 @@ pub extern "C" fn rs_main() -> i64 {
     }
     let first = libthyla_rs::time::Instant::now();
     while let Err(e) = surf.present(None) {
+        if matches!(e, TapError::Gone) {
+            return Err(Gone);
+        }
         if first.elapsed().as_millis() as u64 >= PRESENT_RETRY_MS {
             say!("tapestry-demo: FAIL first present {:?}", e);
-            return 1;
+            return Ok(1);
         }
         let _ = sleep(Duration::from_millis(PRESENT_RETRY_DELAY_MS));
     }
@@ -155,9 +205,10 @@ pub extern "C" fn rs_main() -> i64 {
     loop {
         let ev: Event = match surf.wait_event() {
             Ok(ev) => ev,
+            Err(TapError::Gone) => return Err(Gone),
             Err(e) => {
                 say!("tapestry-demo: event stream ended {:?}", e);
-                return 1;
+                return Ok(1);
             }
         };
         match ev.kind {
@@ -193,10 +244,13 @@ pub extern "C" fn rs_main() -> i64 {
                     Some(Rect { x: bx, y: by, w: bw, h: bh })
                 };
                 if let Err(e) = surf.present(damage) {
+                    if matches!(e, TapError::Gone) {
+                        return Err(Gone);
+                    }
                     let since = *refused_since.get_or_insert_with(libthyla_rs::time::Instant::now);
                     if since.elapsed().as_millis() as u64 >= PRESENT_RETRY_MS {
                         say!("tapestry-demo: FAIL present {:?}", e);
-                        return 1;
+                        return Ok(1);
                     }
                     continue;
                 }
@@ -217,7 +271,7 @@ pub extern "C" fn rs_main() -> i64 {
             }
             TEV_CLOSE => {
                 say!("tapestry-demo: CLOSE received; exiting");
-                return 0;
+                return Ok(0);
             }
             _ => {}
         }

@@ -3,7 +3,7 @@ id: sub-kernel-ninep-transport
 type: sub
 title: "9P transport core + backends"
 parent: moc-kernel-ninep
-code: [kernel/9p_transport.c, kernel/9p_spoor_transport.c, kernel/9p_srvconn_transport.c, kernel/9p_transport_loopback.c, kernel/9p_transport_mq.c, kernel/include/thylacine/9p_transport.h, kernel/include/thylacine/9p_srvconn_transport.h, tools/test-9p-progress.py, tools/host-tests/9p-progress.c]
+code: [kernel/9p_transport.c, kernel/9p_spoor_transport.c, kernel/9p_srvconn_transport.c, kernel/9p_transport_loopback.c, kernel/9p_transport_mq.c, kernel/include/thylacine/9p_transport.h, kernel/include/thylacine/9p_srvconn_transport.h, kernel/test/test_9p_srvconn_transport.c, tools/test-9p-progress.py, tools/host-tests/9p-progress.c]
 audit: hard
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -12,15 +12,16 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-10-28
+updated: 2026-12-21
 ---
 ## Purpose
 
 The frame-aware byte pipe between [[sub-kernel-ninep-session]] and whatever
 carries the bytes. The core (`9p_transport.c`) does framing validation and
 partial-read aggregation; a backend vtable (`struct p9_transport_ops`)
-supplies `send`/`recv`/`close`, a mandatory readiness op `recv_ready` and a
-NULL-permitted `hangup`. Four backends exist: **srvconn** (the production one — every live mount:
+supplies `send`/`recv`/`close`, a mandatory readiness op `recv_ready`, a
+NULL-permitted room sample `send_ready`, a NULL-permitted `hangup` and a
+NULL-permitted `deadline`. Four backends exist: **srvconn** (the production one — every live mount:
 Stratum system FS, per-user homes, netd `/net`, corvus), **spoor** (a
 Spoor-pair adapter; the SYS_ATTACH_9P pipe path), **loopback** (the
 single-slot synchronous test responder), **mq** (the multi-in-flight
@@ -36,7 +37,9 @@ struct p9_transport_ops {
     int  (*close)(void *ctx);
     bool (*recv_ready)(void *ctx, struct poll_waiter *pw);  // MANDATORY
     int  (*recv_now)(void *ctx, u8 *buf, size_t cap);       // MANDATORY
+    bool (*send_ready)(void *ctx, size_t need, struct poll_waiter *pw); // NULL-permitted
     void (*hangup)(void *ctx);                              // NULL-permitted
+    u64  (*deadline)(void *ctx);                            // NULL-permitted
     void *ctx;
 };
 ```
@@ -45,7 +48,11 @@ struct p9_transport_ops {
   exception: `P9_TRANSPORT_EAGAIN` (**-11**) means *transient all-or-nothing
   back-pressure, zero bytes pushed* (#349). The core's `do_send` accepts
   EAGAIN only at `sent == 0`; a mid-frame EAGAIN latches ERROR (a stranded
-  fragment would desync the shared stream).
+  fragment would desync the shared stream). A failure has two names:
+  `P9_TRANSPORT_HUNGUP` (**-32**, 2026-12-21) when the other end closed (a torn
+  srvconn, a pipe with no reader), `-1` for the rest. It latches ERROR as `-1`
+  does and only names the reason, which the client's death carries on
+  ([[sub-kernel-ninep-client]], [[inv-i29]]).
 - `recv` contract: read(2)-like — partial reads allowed; `0` = EOF; `-1` =
   error (srvconn: also its handshake deadline, the one caller-set deadline).
 - `recv_ready` (LOOM.md 8.6, 2026-10-06): whether a recv now would not block
@@ -61,6 +68,19 @@ struct p9_transport_ops {
   [[sub-kernel-ninep-dev9p-poll]] kthread) pump a client only when it says
   ready and otherwise sleep on the hook. `p9_transport_init` refuses an ops
   table without it; `p9_transport_recv_ready` is the core's forwarder.
+- `send_ready` (vote M65, 2026-12-02; NULL-permitted): whether a send of one
+  whole frame of `need` bytes would not back-pressure now -- the frame fits,
+  or the next send fails at once (a torn or closed backend). With `pw` it
+  files the hook on the backend's room list in the same critical section as
+  the sample; every drain of the client->server direction walks that list,
+  as does whatever fails the next send at once, and nothing else does (vote
+  M66, 2026-12-03). Called under `c->lock`, like `recv_ready`. A back-pressured sender
+  waits on it beside reply progress ([[sub-kernel-ninep-client]]): a server
+  may read requests and hold their replies, and the room it frees is
+  announced by no reply. A backend that cannot say leaves it NULL (loopback,
+  mq, the Loom protocol client's unused table): no hook, and its sender waits
+  for a reply as before. `p9_transport_send_ready` forwards it (a CLOSED
+  transport is ready; a NULL op is false with no hook).
 - `recv_now` (LOOM.md 8.6, the 2026-10-06 S-3 amendment): read what is
   waiting, never sleeping -- `1..cap`, `0` EOF, `-1` error, or
   `P9_TRANSPORT_EAGAIN` when nothing is. The pump reads with it alone, so no
@@ -83,6 +103,17 @@ struct p9_transport_ops {
   `p9_transport_hangup` skips a NULL op and a CLOSED transport, whose backend
   has already let go of what it would hang up. An ERROR transport still hangs
   up: ERROR is the core's verdict on the stream, not a release of the backend.
+- `deadline` (vote M70, 2026-12-07; NULL-permitted): the instant
+  (`timer_now_ns`) at which the backend's blocking recv gives up, 0 for none.
+  While the session is not yet OPEN, the 9P client's back-pressured room wait
+  ends there too ([[sub-kernel-ninep-client]]), so a server that answers
+  Tversion before it reads its requests and then goes quiet cannot hold the
+  handshake past its recv's deadline; one that answers the unsent Tattach
+  early kills the session at the demux (R19).
+  Called under `c->lock`: it must not sleep or take a lock.
+  `p9_transport_deadline` answers 0 for a NULL op and for a CLOSED transport,
+  whose next send fails at once. Only srvconn has one; spoor, loopback and mq
+  set NULL, and the designated-initializer tables zero it.
 - Core API: `p9_transport_init/destroy/close` (close idempotent; destroy
   clobbers `P9_TRANSPORT_MAGIC` and does NOT call the backend close),
   `p9_transport_send` (validates `header.size == len` first),
@@ -106,8 +137,8 @@ c2s/s2c rings):
 - `send` → `srvconn_client_send_frame`: ALL-OR-NOTHING (whole frame or
   nothing — with #841 pipelining the c2s ring can transiently hold an
   undrained prior frame, and a partial write would strand a fragment).
-  `0` (full-but-alive ring) maps to `P9_TRANSPORT_EAGAIN`; `< 0`
-  (EOF/framing) is fatal.
+  `0` (full-but-alive ring) maps to `P9_TRANSPORT_EAGAIN`; `-T_E_PIPE` (the
+  conn is torn) to `P9_TRANSPORT_HUNGUP`; any other `< 0` (framing) to `-1`.
 - `recv` → `srvconn_client_recv`: BLOCKING; `0` = EOF (conn torn, no
   residual bytes), `-1` = deadline lapse or bad args. **Deliberately NO
   auto-arm of a per-op deadline** — the 16c R1-F2 auto-arm was REMOVED at
@@ -129,6 +160,16 @@ c2s/s2c rings):
   sets `eof`, and it sets both rings' together, so ERR never reports a stream
   whose recv would still block. Witness:
   `9p_srvconn_transport.recv_ready_tracks_s2c`.
+- `send_ready` → `srvconn_client_send_ready(cn, need, pw)`: c2s free space
+  >= `need` (or c2s at EOF, or `need` past the ring: the send fails at once),
+  sampled under `c2s.lock` with the hook filed on `cn->room_list`, which
+  devsrv's three server reads of c2s (`srvconn_server_recv`,
+  `srvconn_server_recv_blocking`, `srvconn_io_nonblock`) and the teardown
+  walk. Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump`.
+- `deadline` → `srvconn_client_deadline(cn)`: the conn's client deadline, the
+  one its recv reads (the attach arms the handshake's and clears it once the
+  session is OPEN). A bad adapter answers 1, a past instant, which ends the wait
+  at once.
 - `hangup` → `srvconn_teardown` alone: EOF on both rings and every party
   woken, so the server's worker leaves its serve loop at the death rather
   than at the last unref. It frees nothing; the adapter's ref stays for
@@ -151,10 +192,17 @@ or the HUP/ERR of a closed writer, whose recv returns EOF at once); EL0
 attaches pipes only (`sys_attach_9p_ends_are_pipes`), whose poll files the
 hook with its sample under the ring lock. A Dev with no `poll` cannot say, so
 it reads as ready and the pump blocks in its recv as an unconditional reader
-would (the tests' mocks only). Its `hangup` calls
+would (the tests' mocks only). Its `send_ready` asks the tx pipe whether the
+whole frame fits (`pipe_frame_fits`, the `CNBFRAME` write's own test under the
+ring lock, the hook filed on the ring's room list with the sample; votes M65,
+M66); a tx that is not a pipe
+(a kernel-internal caller's non-blocking mock) cannot say: no hook, and the
+sender waits for a reply. Its `hangup` calls
 `pipe_hangup_write` on the tx, so the server's reader drains what was sent
 and then reads EOF while the endpoint stays with the transport until close
-([[sub-kernel-pipe]]). Only a pipe can be hung up without closing it; any
+([[sub-kernel-pipe]]). The hang-up's walk of the tx room list is the only wake a
+self-pumping sender gets at a death from another thread (its reply hook is on
+the rx ring): witness `spoor_transport.backpressured_self_pump_ends_at_a_death`. Only a pipe can be hung up without closing it; any
 other tx (the tests' mock) is left alone, and its server learns of the death
 at the close. Witness: `pipe.client_death_hangs_up_the_tx_pipe`.
 
@@ -246,7 +294,8 @@ validated; the spec models neither (below the abstraction —
 
 ## Error paths
 
-Core: `-1` + ERROR latch on backend failure, header.size mismatch (send),
+Core: `-1` + ERROR latch on backend failure (`P9_TRANSPORT_HUNGUP` when the
+backend named it so), header.size mismatch (send),
 short/oversize frames (recv), mid-frame EAGAIN, backend over-claiming
 (`n > requested` — a backend bug check on both directions). EAGAIN
 propagates ONLY from `p9_transport_send` at zero-bytes-pushed. Close is
@@ -345,14 +394,19 @@ backend-error latch, idempotent close, exchange-driven handshake/walk,
 `kernel/test/test_9p_spoor_transport.c` (~10: routing, ownership-close
 semantics, transport-core composition, the end-to-end
 session+transport+spoor handshake) + the srvconn arm's coverage riding
-`test_9p_srvconn_transport.c` (`kernel_attached_skips_teardown_on_handle_close`
+`test_9p_srvconn_transport.c` (`second_attach_refused`: a second attach on a
+taken conn writes nothing and leaves the first mount intact;
+`kernel_attached_skips_teardown_on_handle_close`
 incl. the 16c-F8 part-3 adapter-close leg, `recv_ready_tracks_s2c`) and the
 client suites
 (`9p_client.send_backpressure_*`, `9p_client.loom_multi_inflight_*` — the
 mq consumers). The death hangup has one witness per backend that has one:
 `9p_client.death_hangs_up_once` (loopback),
 `9p_srvconn_transport.death_tears_down_the_conn` (srvconn) and
-`pipe.client_death_hangs_up_the_tx_pipe` (spoor over a real pipe).
+`pipe.client_death_hangs_up_the_tx_pipe` (spoor over a real pipe). A send that
+meets a closed end: `pipe.tx_with_no_reader_is_a_gone_peer` (spoor, `-EPIPE`
+from the pipe, a frame accepted before as its control) and
+`9p_srvconn_transport.sender_meets_the_gone_server_async` / `..._sync`.
 mq consumers).
 
 
@@ -369,7 +423,10 @@ successor frames in the pipe. Oversize/EOF/error aborts the entire private strea
 
 `p9_handshake_progress` composes those cursors with the existing session engine.
 It uses native empty uname/aname and a captured principal, shares version/tag/fid
-validation, and reaches READY only on complete Rattach. Deadline is absolute.
+validation, and reaches READY only on complete Rattach. When a frame's last byte
+goes it records the frame on the wire (`p9_session_mark_sent`, the tag peeked from its
+output buffer; a no-op for the Tversion's NOTAG), as every push does (R21, 2026-12-08),
+though it reads its own replies and never reaches the client's demux. Deadline is absolute.
 Abort is local and idempotent; it sends no Tflush/Tclunk, never drops storage or
 pretends retained server endpoint references disappeared. SrvConn's adapter uses
 srvconn_io_nonblock and srvconn_teardown. Caller supplies exclusive ownership,

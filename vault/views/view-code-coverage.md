@@ -65,31 +65,31 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**736 owned · 36 unowned · 772 files (95% owned) · ~12012 unswept lines.**
+**775 owned · 36 unowned · 811 files (95% owned) · ~12931 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **98 files, ~50758 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **102 files, ~52453 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
-| usr/warp-prove | 0 | 1 | 6348 |
-| usr/pouch-hello | 25 | 13 | 2005 |
+| usr/warp-prove | 0 | 1 | 7257 |
+| usr/pouch-hello | 27 | 13 | 2005 |
 | usr/ports | 19 | 5 | 1691 |
-| kernel | 196 | 10 | 1227 |
+| kernel | 204 | 10 | 1237 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
-| usr/libthyla-rs | 37 | 1 | 196 |
+| usr/libthyla-rs | 38 | 1 | 196 |
 | arch | 41 | 2 | 146 |
-| usr/lib | 129 | 1 | 72 |
+| usr/lib | 132 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
-| usr/tapestryd | 13 | 1 | 2 |
+| usr/tapestryd | 19 | 1 | 2 |
 | mm | 8 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
-| usr/coreutils | 67 | 0 | 0 |
+| usr/coreutils | 69 | 0 | 0 |
 | usr/corvus | 4 | 0 | 0 |
 | usr/curl | 3 | 0 | 0 |
 | usr/diorama | 2 | 0 | 0 |
 | usr/gallery | 2 | 0 | 0 |
 | usr/halcyon | 2 | 0 | 0 |
-| usr/halcyond | 44 | 0 | 0 |
+| usr/halcyond | 48 | 0 | 0 |
 | usr/haul | 6 | 0 | 0 |
 | usr/httpd | 1 | 0 | 0 |
 | usr/https | 1 | 0 | 0 |
@@ -97,7 +97,7 @@ Excluded as harness and counted here rather than dropped: **98 files, ~50758 lin
 | usr/joey | 1 | 0 | 0 |
 | usr/kaua-term | 4 | 0 | 0 |
 | usr/lantern | 4 | 0 | 0 |
-| usr/lictor | 33 | 0 | 0 |
+| usr/lictor | 39 | 0 | 0 |
 | usr/login | 1 | 0 | 0 |
 | usr/loom-fixture | 1 | 0 | 0 |
 | usr/loom-stress | 1 | 0 | 0 |
@@ -106,6 +106,7 @@ Excluded as harness and counted here rather than dropped: **98 files, ~50758 lin
 | usr/net-echo | 1 | 0 | 0 |
 | usr/netd | 3 | 0 | 0 |
 | usr/netdev-driver | 1 | 0 | 0 |
+| usr/newns | 1 | 0 | 0 |
 | usr/nocturne-vol | 1 | 0 | 0 |
 | usr/nocturned | 3 | 0 | 0 |
 | usr/nora | 14 | 0 | 0 |
@@ -117,13 +118,14 @@ Excluded as harness and counted here rather than dropped: **98 files, ~50758 lin
 | usr/sntp | 1 | 0 | 0 |
 | usr/susp-mask-child | 1 | 0 | 0 |
 | usr/utopia | 32 | 0 | 0 |
-| usr/view | 2 | 0 | 0 |
+| usr/view | 4 | 0 | 0 |
 | usr/virtio-blk-rw | 1 | 0 | 0 |
 | usr/virtio-gpu | 1 | 0 | 0 |
 | usr/virtio-input | 1 | 0 | 0 |
 | usr/virtio-mmio-source | 1 | 0 | 0 |
 | usr/virtio-net-arp | 1 | 0 | 0 |
 | usr/virtio-net-loop | 1 | 0 | 0 |
+| usr/virtio-serial | 4 | 0 | 0 |
 | usr/viv | 2 | 0 | 0 |
 | usr/warden | 1 | 0 | 0 |
 
@@ -131,12 +133,12 @@ Excluded as harness and counted here rather than dropped: **98 files, ~50758 lin
 
 | file | lines |
 |---|---:|
-| usr/warp-prove/src/main.rs | 6348 |
+| usr/warp-prove/src/main.rs | 7257 |
 | usr/ports/gnumake/config.h | 1357 |
 | usr/pouch-hello/pouch-hello-net.c | 618 |
 | kernel/include/thylacine/spinlock.h | 287 |
 | usr/pouch-hello/pouch-hello.c | 277 |
-| kernel/include/thylacine/smp.h | 264 |
+| kernel/include/thylacine/smp.h | 274 |
 | usr/gl-sdl-prove/gl-sdl-prove.c | 262 |
 | usr/pouch-hello/pouch-hello-pty.c | 231 |
 | usr/lib/libthyla-rs/src/sync.rs | 196 |

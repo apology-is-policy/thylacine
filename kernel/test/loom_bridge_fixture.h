@@ -82,7 +82,7 @@ static s64 bridge_weft_share(struct Proc *p, u64 va, u64 len) {
     s64 id = sys_weft_share_for_proc(p, va, len);
     __atomic_store_n(&p->caps, caps, __ATOMIC_RELEASE);
     if (id > 0) {
-        struct Burrow *v = weft_share_claim((u64)id);
+        struct Burrow *v = weft_share_claim_from((u64)id, proc_stripes(p));
         if (v) burrow_unref(v);
     }
     return id;
@@ -424,7 +424,8 @@ static const char *loom_setup_identity_fixture_run(void) {
     if (cv && cv->vaddr_start == rest && cv->burrow) rest_end = cv->vaddr_end;
     spin_unlock(&p->as->lock);
     u32 c_charged = p->as->page_count;
-    u32 c_want = rest_end ? base + (u32)burrow_backing_pages((size_t)(rest_end - setup_trim_va)) : 0;
+    // The ring's record also has its held-op entries and its ops: 128 of each, four pages and nine.
+    u32 c_want = rest_end ? base + (u32)burrow_backing_pages((size_t)(rest_end - setup_trim_va)) + 13u : 0;
     s64 c_detached = rest_end ? sys_burrow_detach_for_proc(p, rest, rest_end - rest) : -1;
     u32 c_settled = p->as->page_count;
     test_proc_drop(p);

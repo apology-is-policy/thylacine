@@ -44,11 +44,11 @@ _Static_assert(VIV_NATIVE_CEILING == SYS__NATIVE_TOP - 1,
                "bump the constant to match the new top and re-run that check.");
 
 // Every row that discharges its collision re-check by the ceiling argument
-// rather than by a per-number one. The lowest such number is setgid (144);
+// rather than by a per-number one. The lowest such number is setuid (146);
 // execve (221) is the newest. If the ceiling ever rises past one of these, the
 // build stops and the reader is forced back to the argument instead of inheriting
 // a claim that has quietly become false.
-_Static_assert(VIV_LINUX_SETGID > VIV_NATIVE_CEILING,
+_Static_assert(VIV_LINUX_SETUID > VIV_NATIVE_CEILING,
                "the rows above rt_sigreturn argue by the ceiling");
 // SYS_ACCOUNT at 140 (votes 47 and 48) lifted the ceiling over rt_sigreturn and
 // setpriority. setpriority has no row, so a Linux Proc takes ENOSYS before the native
@@ -72,6 +72,25 @@ _Static_assert(VIV_LINUX_RT_SIGRETURN == SYS_NOTE_DISPOSE,
 // caller's own Proc, so nothing is exposed either way. Nothing can be asserted against a
 // row that does not exist; a row added at 141 is a per-number argument.
 _Static_assert(SYS_NOTE_WAIT == 141, "revisit Linux getpriority's row on renumber");
+// SYS_HYPHA at 142 lifted the ceiling over 142. Linux reboot (142) has no row, so a
+// Linux Proc takes ENOSYS before the native switch. A native program mis-declared as
+// Linux loses its channel and reads ENOSYS; the native call makes two files for the
+// caller alone, so nothing is exposed either way.
+_Static_assert(SYS_HYPHA == 142, "revisit Linux reboot's row on renumber");
+// SYS_WATERHOLE at 143 lifted it over 143. Linux setregid (143) has no row, so the
+// argument is SYS_HYPHA's: the native call makes one file for the caller alone.
+_Static_assert(SYS_WATERHOLE == 143, "revisit Linux setregid's row on renumber");
+// SYS_OFFER at 144 (votes 2026-12-22) collides with setgid. The row is VIV_TIER2, and
+// viv_linux_dispatch returns before the native switch for every row that is not
+// TRANSLATED, so a Linux Proc never offers anything. A native program mis-declared as
+// Linux has its offer(end, files, count, flags) read as setgid(end): EPERM, or 0 when
+// the number of its end is its own gid. Neither changes anything, and 0 is no offer's
+// number. A change of the row to TRANSLATED must re-argue this.
+_Static_assert(VIV_LINUX_SETGID == SYS_OFFER, "revisit setgid / OFFER collision on renumber");
+// SYS_CLAIM at 145 lifted the ceiling over Linux setreuid, which has no row, so the
+// argument is SYS_HYPHA's: the native call gives the caller what was offered to it, and
+// a native program mis-declared as Linux reads ENOSYS.
+_Static_assert(SYS_CLAIM == 145, "revisit Linux setreuid's row on renumber");
 // SYS_POSTNOTE_TID at 138 (vote 2026-11-02) lifted the ceiling over 135..138.
 // Linux rt_sigqueueinfo (138) collides with it. The row is VIV_ENOSYS, so a Linux
 // Proc never reaches the post (tgkill is how it names a thread). A native program

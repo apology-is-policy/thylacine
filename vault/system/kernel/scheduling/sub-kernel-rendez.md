@@ -9,7 +9,7 @@ guarded-by: [inv-i9, inv-i8]
 validated-by: [spec-scheduler, spec-tsleep, spec-death-wake, gate-smp]
 locks: [lock-wait, lock-timerwait, lock-rendez]
 created: 2026-08-01
-updated: 2026-11-03
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -149,7 +149,11 @@ waker's walk (so the walk finds and wakes it), or the flag-set
 happens-before this thread's `wait_lock` acquire (so the re-check sees
 it). There is no third interleaving. On a hit it undoes the **full**
 registration — rendez waiter, backref, and in `tsleep` the timer
-entry — and returns INTR.
+entry — and returns INTR. A hit on a terminate latch has committed the death
+(ARCH 8.8.2, [[sub-kernel-notes]]): the predicate's lock-free swap runs here
+under `wait_lock` and `r->lock`, which is why it cannot be made under the
+notes-queue lock, so a handler installed after the INTR revokes nothing and
+the thread dies at its tail.
 
 The same check repeats on the resume path as the *prompt* path: the
 registered check would catch it on the next iteration anyway, but
@@ -412,3 +416,12 @@ file carries more than one layer. The check was hunk-context against the
 function set this dossier owns (`sleep`, `tsleep`, `wakeup`,
 `wake_rendez_waiter`, `timerwait_*`); none was touched. The dispatch-side
 changes are on [[sub-kernel-sched]] ([[chg-2026-08-16-sched-addrspace-install]]).
+
+**2026-12-14, the rendez suite's kernel thread.** The basic handoff's consumer is
+pinned, since its test counts it on this CPU's run tree and a peer's idle would
+steal it unpinned, and it parks if run again instead of falling into the
+trampoline's halt. The suite's ender (`rendez_test_end_kthreads`, called by the
+kernel suite's runner, [[sub-substrate-kernel-suite]]) sets the handoff's
+condition and wakes its Rendez, so a consumer a failed test left asleep runs to
+that park (`rendez.ender_wakes_a_stranded_consumer`). No function this dossier
+owns changed.

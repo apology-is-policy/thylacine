@@ -45,6 +45,7 @@
 #include "test.h"
 
 #include <thylacine/dev.h>          // REVENANT R-1: devnone as the backing Dev for a test Spoor
+#include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/proc.h>
 #include <thylacine/spoor.h>        // REVENANT R-1: spoor_alloc/clunk + spoor_total_freed
@@ -374,8 +375,8 @@ void test_vmo_dup_oom_rollback(void) {
     // (burrow_ref → count + 1); the alloc failed; the release fires
     // (burrow_unref → count - 1). Net: count unchanged.
     hidx_t failed = handle_dup(p, parent, RIGHT_READ);
-    TEST_EXPECT_EQ(failed, -1,
-        "dup past PROC_HANDLE_MAX must return -1");
+    TEST_EXPECT_EQ(failed, -T_E_MFILE,
+        "dup past PROC_HANDLE_MAX must answer EMFILE");
     TEST_EXPECT_EQ(burrow_handle_count(v), PROC_HANDLE_MAX,
         "handle_dup's acquire/release rollback must net to zero "
         "(count unchanged after failed dup)");

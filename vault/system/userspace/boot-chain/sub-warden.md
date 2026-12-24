@@ -14,8 +14,9 @@ hazards: []
 abis: []
 design:
   - docs/MENAGERIE.md sections 3-6
+  - docs/COMPOSITOR-SUPERVISION.md section 3
 created: 2026-08-04
-updated: 2026-09-25
+updated: 2026-12-22
 ---
 ## Trusted graphical seat bootstrap
 
@@ -26,7 +27,32 @@ designation. It
 waits for both services before reporting the graphical bind ready. Startup failure
 reaps the relevant children before bounded retry. The narrowed-driver no-child
 rule is unchanged: Lictor does not spawn the compositor. Runtime owner death
-fails authorization closed; Warden is not a persistent restart supervisor.
+fails authorization closed: each incarnation is designated afresh by the kernel.
+
+## The compositor keeper (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
+
+A warden that started the compositor stays resident to keep it (votes M86, M93).
+After the bind phase it writes `READY` on its stdout, which init gave it as a
+pipe (fd 1; 0 and 2 are `/dev/null`), closes that descriptor, and waits for any
+child (`t_wait_pid_for(-1, WAIT_PACKED)`). The compositor's exit is fed to
+`libdriver::Keeper` ([[sub-libdriver-discovery]]): exit 0 stops the keeper; a
+crash restarts it with `start_compositor` under the driver budget
+(`RESTART_LIMIT`, `backoff_ms`), and an incarnation that served 60 s first clears
+the count (vote M92); an exit `EXIT_REFUSED` (the seat broker refused its
+connect, so the seat could not designate it) is retried on the same back-off
+without counting, for 30 s from the first refusal of a run, then counted once.
+A Lictor started after one that crashed, or that warden ended with a compositor which
+never became ready, is told so by a second argument (`RESTARTED_ARG`; [[sub-lictor]]).
+Each restart cuts the descriptor and DMA-only allowance from the gathered grant
+again, and the kernel designates the new incarnation only while the seat is
+NORMAL with no client. When the budget is spent the warden says so and exits 0:
+the display stays Lictor's. Any other resident child that exits (Lictor, netd)
+is reaped and named, never restarted. A warden that started no compositor exits
+0 after binding and writes nothing, and a structural failure still exits 1
+before any line. The warden's own death leaves the compositor unsupervised;
+nothing restarts the warden. The readiness wait is libdriver's
+`READY_WAIT_MS` (10 s) in `READY_POLL_MS` polls, the figure the keeper's
+horizon, which clients wait out, is built on.
 
 ## Purpose
 
@@ -36,7 +62,8 @@ enumerates what is present, matches each device against a compiled-in
 database of driver manifests, works out which slice of the machine each
 matched driver may touch, spawns it holding exactly that slice, waits to see
 whether it comes up, and restarts it a bounded number of times if it does
-not. Then it exits, and the drivers it left running outlive it.
+not. Then it exits, and the drivers it left running outlive it -- unless it
+started the compositor, which it stays to keep (the keeper, above).
 
 **It runs in every build shape, not as a probe (#230).** It entered the tree as a
 bind-loop proof and was gated inside init's `THYLA_BOOT_PROBES` ladder — but netd
@@ -53,7 +80,8 @@ intersects them.
 
 ## Contract
 
-Its exit code is the boot's verdict on hardware, and it distinguishes two
+Its exit code, or its `READY` line when it stays to keep the compositor, is
+the boot's verdict on hardware, and it distinguishes two
 kinds of failure that most systems conflate. **A device that came up wrong is
 not the same as a broker that could not do its job.** A driver that crashes
 and exhausts its restarts leaves *its own device* unavailable while the rest
@@ -100,7 +128,8 @@ one.
 
 The bind database is **two sets since #230, and the split is a safety boundary.**
 `BUILTIN_MANIFESTS` is the PRODUCTION set — real hardware (the NIC driver,
-lictor, netd), bound in every build shape. `FIXTURE_MANIFESTS` — the 5c
+lictor, netd, nocturned, and virtio-serial for the line to the Mac,
+[[sub-mac-line]]), bound in every build shape. `FIXTURE_MANIFESTS` — the 5c
 grant/narrowing proof (`menagerie-probe`) and the 5e-2 restart-ladder demo
 (`crash-probe`) — is bound ONLY when the caller passes `--with-fixtures` (joey
 does, from inside its probe ladder). The split is not cosmetic: `menagerie-probe`

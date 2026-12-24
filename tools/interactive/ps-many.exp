@@ -136,6 +136,163 @@ foreach line [lrange [split $after_cut "\n"] 0 end-1] {
 }
 lc_pass "ps-many(2): /ctl/procs with more rows than fit ends its table of [llength $seen] whole rows with the cut line, and cat read nothing after it ($others other line(s) on the console)"
 
+# hexdump's console output, read back as the bytes it dumped (leg 2b).
+# hexdump's output is unbuffered and formatted piecewise: the offset's padding zeros,
+# its digits, each slot's hex digits and its space, each gutter character all reach
+# the console in writes of their own, so another program's line (text through its
+# newline) can land between almost any two characters of a row or of the total.
+# A foreign line is therefore allowed at every character boundary of a row except
+# before its first character (a line between rows is the main loop's). A line that
+# is a whole hexdump row or total is never foreign. Each gutter character must be
+# the one its byte prints as and each row's offset the count so far, so a skip can
+# only remove text hexdump did not write there.
+# hexrows_parse TEXT -> {ok BYTES FOREIGN TOTAL} | {fail MESSAGE BYTES-READ-SO-FAR}
+#   MESSAGE follows "hexdump /ctl/procs" in the leg's failure (its own ": " or " " leads it).
+#   TEXT: the console text after the command's echo, up to the marker line, \r removed.
+
+proc hexrows__gutter {b} {
+    if {$b >= 0x20 && $b < 0x7f} { return [format %c $b] }
+    return "."
+}
+
+# One character of a row or a total. State: {phase idx slot sub missing hi bytes lit}.
+# Returns the next state, DONE when ch ends the line, or {} when ch cannot come here.
+proc hexrows__step {st ch} {
+    foreach {phase idx slot sub missing hi bytes lit} $st break
+    switch -- $phase {
+        lit {
+            if {$ch ne [string index $lit $idx]} { return {} }
+            incr idx
+            if {$idx == [string length $lit]} {
+                if {[string index $lit end] ne "\n"} {
+                    return [list slot 0 0 0 0 {} $bytes {}]
+                }
+                return DONE
+            }
+            return [list lit $idx $slot $sub $missing $hi $bytes $lit]
+        }
+        slot {
+            set done 0
+            if {$missing} {
+                if {$ch ne " "} { return {} }
+                if {[incr sub] == 3} { set done 1 }
+            } elseif {$sub == 0} {
+                if {[string match {[0-9a-f]} $ch]} {
+                    set hi $ch; set sub 1
+                } elseif {$ch eq " " && [llength $bytes] >= 1} {
+                    set missing 1; set sub 1
+                } else { return {} }
+            } elseif {$sub == 1} {
+                if {![string match {[0-9a-f]} $ch]} { return {} }
+                lappend bytes [expr {"0x$hi$ch" + 0}]
+                set sub 2
+            } else {
+                if {$ch ne " "} { return {} }
+                set done 1
+            }
+            if {!$done} { return [list slot 0 $slot $sub $missing $hi $bytes {}] }
+            if {$slot == 7} { return [list sep 0 8 0 $missing {} $bytes {}] }
+            if {$slot == 15} { return [list bar 0 16 0 $missing {} $bytes {}] }
+            return [list slot 0 [expr {$slot + 1}] 0 $missing {} $bytes {}]
+        }
+        sep {
+            if {$ch ne " "} { return {} }
+            return [list slot 0 8 0 $missing {} $bytes {}]
+        }
+        bar {
+            if {$ch ne [string index " |" $idx]} { return {} }
+            if {$idx == 0} { return [list bar 1 16 0 $missing {} $bytes {}] }
+            return [list gut 0 16 0 $missing {} $bytes {}]
+        }
+        gut {
+            if {$idx < [llength $bytes]} {
+                if {$ch ne [hexrows__gutter [lindex $bytes $idx]]} { return {} }
+                return [list gut [expr {$idx + 1}] 16 0 $missing {} $bytes {}]
+            }
+            if {$ch ne "|"} { return {} }
+            return [list end 0 16 0 $missing {} $bytes {}]
+        }
+        end {
+            if {$ch ne "\n"} { return {} }
+            return DONE
+        }
+    }
+    return {}
+}
+
+# Depth-first from p in state st: the character first, then (unless first) a foreign
+# line here. Returns {pend bytes foreign} or {} when no reading of the text is this line.
+proc hexrows__walk {text p st foreign first budgetvar} {
+    upvar 1 $budgetvar budget
+    if {[incr budget -1] < 0} { return {} }
+    if {$p >= [string length $text]} { return {} }
+    set ns [hexrows__step $st [string index $text $p]]
+    if {$ns eq "DONE"} { return [list [expr {$p + 1}] [lindex $st 6] $foreign] }
+    if {$ns ne {}} {
+        set r [hexrows__walk $text [expr {$p + 1}] $ns $foreign 0 budget]
+        if {$r ne {}} { return $r }
+    }
+    if {$first} { return {} }
+    set nl [string first "\n" $text $p]
+    if {$nl < 0} { return {} }
+    set piece [string range $text $p [expr {$nl - 1}]]
+    # hexdump's own line is never another program's
+    if {[regexp {^[0-9a-f]{8}  .*\|$} $piece] || [regexp {^[0-9a-f]{8}$} $piece]} { return {} }
+    lappend foreign $piece
+    return [hexrows__walk $text [expr {$nl + 1}] $st $foreign 0 budget]
+}
+
+proc hexrows_parse {text} {
+    set p 0
+    set next 0
+    set bytes {}
+    set foreign {}
+    set len [string length $text]
+    while {1} {
+        if {$p >= $len} { return [list fail " ended without its total" [binary format c* $bytes]] }
+        set budget 200000
+        set r [hexrows__walk $text $p [list lit 0 0 0 0 {} {} [format "%08x  " $next]] {} 1 budget]
+        if {$r ne {}} {
+            foreach {p rowbytes rowforeign} $r break
+            set bytes [concat $bytes $rowbytes]
+            foreach f $rowforeign { lappend foreign $f }
+            incr next [llength $rowbytes]
+            continue
+        }
+        set budget 200000
+        set r [hexrows__walk $text $p [list lit 0 0 0 0 {} {} [format "%08x\n" $next]] {} 1 budget]
+        if {$r ne {}} {
+            foreach {p - rowforeign} $r break
+            foreach f $rowforeign { lappend foreign $f }
+            # after the total, only other programs' lines
+            while {$p < $len} {
+                set nl [string first "\n" $text $p]
+                if {$nl < 0} { set nl $len }
+                lappend foreign [string range $text $p [expr {$nl - 1}]]
+                set p [expr {$nl + 1}]
+            }
+            return [list ok [binary format c* $bytes] $foreign $next]
+        }
+        set head [string range $text $p [expr {$p + 9}]]
+        if {[regexp {^([0-9a-f]{8})  } $head - off]} {
+            set at [expr {"0x$off" + 0}]
+            if {$at != $next} {
+                return [list fail ": a row at offset $at where $next came next" [binary format c* $bytes]]
+            }
+            return [list fail ": no reading of the row at offset $at as hexdump's writes with whole lines of other programs' between them" [binary format c* $bytes]]
+        }
+        if {[regexp {^([0-9a-f]{8})\n} $head - off]} {
+            set at [expr {"0x$off" + 0}]
+            return [list fail " printed rows of $next bytes and a total of $at" [binary format c* $bytes]]
+        }
+        # a whole foreign line between rows
+        set nl [string first "\n" $text $p]
+        if {$nl < 0} { return [list fail " ended without its total" [binary format c* $bytes]] }
+        lappend foreign [string range $text $p [expr {$nl - 1}]]
+        set p [expr {$nl + 1}]
+    }
+}
+
 # ---- (2b) a reader taking 16 bytes at a time reads one whole cut table ------
 # hexdump reads 16-byte rows, prints each row's bytes in hex, and ends with the
 # total it read. Put back together from the hex, the bytes must be one table:
@@ -148,28 +305,31 @@ lc_pass "ps-many(2): /ctl/procs with more rows than fit ends its table of [lleng
 # leg proves the small reader's path, through the file's own offset.
 lc_send "hexdump /ctl/procs; echo many-hex-end"
 set timeout 60
-set hexbytes ""
-set hexnext 0
-set hextotal -1
+set hexraw ""
 expect {
-    -re {\n([0-9a-f]{8})  ([0-9a-f ]{49}) \|[^\n]*\|\r} {
-        set at [expr {"0x$expect_out(1,string)" + 0}]
-        if {$at != $hexnext} {
-            lc_fail "hexdump /ctl/procs: a row at offset $at where $hexnext came next (2b)"
+    -re {([^\n]*)\n} {
+        set line [string map [list "\r" ""] $expect_out(1,string)]
+        if {[string first "EXTINCTION:" $line] >= 0} {
+            lc_extinction_fail "extinction during hexdump /ctl/procs (2b)"
         }
-        set hx [string map {" " ""} $expect_out(2,string)]
-        append hexbytes [binary format H* $hx]
-        set hexnext [expr {$hexnext + [string length $hx] / 2}]
-        exp_continue
+        if {[string range $line 0 11] ne "many-hex-end"} {
+            append hexraw $line "\n"
+            exp_continue
+        }
     }
-    -re {\n([0-9a-f]{8})\r*\nmany-hex-end} { set hextotal [expr {"0x$expect_out(1,string)" + 0}] }
-    -re "\[\r\n\]many-hex-end" { lc_fail "hexdump /ctl/procs ended without its total (2b)" }
     -re {EXTINCTION:} { lc_extinction_fail "extinction during hexdump /ctl/procs (2b)" }
     timeout           { lc_fail "no end of hexdump /ctl/procs (2b)" }
     eof               { lc_fail "qemu exited during hexdump /ctl/procs (2b)" }
 }
-if {$hextotal != $hexnext} {
-    lc_fail "hexdump /ctl/procs printed rows of $hexnext bytes and a total of $hextotal (2b)"
+set hexread [hexrows_parse $hexraw]
+if {[lindex $hexread 0] ne "ok"} {
+    lc_fail "hexdump /ctl/procs[lindex $hexread 1] (2b)"
+}
+foreach {- hexbytes hexforeign hextotal} $hexread break
+# echo writes the marker and its newline apart, so another program's line can follow the marker on its line
+if {[string length $line] > 12} { lappend hexforeign [string range $line 12 end] }
+foreach line $hexforeign {
+    lc_step "ps-many(2b): a line that is not hexdump's: `[string range $line 0 79]`"
 }
 if {$hextotal < 3000 || $hextotal > 4096} {
     lc_fail "hexdump /ctl/procs with seventy more Procs read $hextotal bytes, where the cut table is about 4 KiB (2b)"

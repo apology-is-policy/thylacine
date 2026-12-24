@@ -42,7 +42,7 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 | Spec action | Source location | Notes |
 |---|---|---|
 | `Init` | `kernel/proc.c::proc_init` + `kernel/thread.c::thread_init` + `kernel/sched.c::sched_init(0)` | Bootstrap: kproc PID 0 + kthread TID 0 RUNNING on CPU0. cond=FALSE, waiters={} initial. P2-Cd: per-CPU `g_cpu_sched[]` initialized one CPU at a time as secondaries come online. |
-| `Yield(cpu)` | `kernel/sched.c::sched()` (RUNNING-state branch). **Also: timer-IRQ-driven preempt path** (P2-Bc): `arch/arm64/timer.c::timer_irq_handler` → `sched_tick` → sets `g_need_resched[cpu_idx]` when slice expires → `preempt_check_irq` (called from `arch/arm64/vectors.S` IRQ-return) → `sched()` performs the same RUNNING → RUNNABLE+insert+pick-next transition. The spec's Yield is non-deterministic; cooperative yield (sched() called from kernel code) and involuntary preempt (sched() called from preempt_check_irq) are observably indistinguishable. The atomicity that matters for NoMissedWakeup is preserved by sleep()'s spin_lock_irqsave bracketing the WaitOnCond body — preempt cannot fire mid-WaitOnCond. |
+| `Yield(cpu)` | `kernel/sched.c::sched()` (RUNNING-state branch). **Also: timer-IRQ-driven preempt path** (P2-Bc): `arch/arm64/timer.c::timer_irq_handler` → `sched_tick` → sets `g_need_resched[cpu_idx]` when slice expires → `preempt_check_irq` (called from `arch/arm64/vectors.S` IRQ-return) → `sched()` performs the same RUNNING → RUNNABLE+insert+pick-next transition. The spec's Yield is non-deterministic; cooperative yield (sched() called from kernel code) and involuntary preempt (sched() called from preempt_check_irq) are observably indistinguishable. The atomicity that matters for NoMissedWakeup is preserved by sleep()'s spin_lock_irqsave bracketing the WaitOnCond body — preempt cannot fire mid-WaitOnCond. | |
 | `Block(cpu)` | `kernel/sched.c::sched()` (SLEEPING-state branch) | Caller-set state SLEEPING; sched() leaves prev out of run tree. P2-Bb path is via sleep(); generic Block usable for postnote stop / etc. at Phase 2 close. |
 | `Wake(t)` | (deferred — generic non-cond wake) | At P2-Bb, all wakes go through wakeup(r) → ready(t). Generic Wake(t) lands when notes / signals at Phase 5. |
 | `Resume(cpu)` | implicit in `kernel/sched.c::pick_next` + `per_cpu_main` idle loop | Idle CPU pick-up. P2-Cdc: secondaries' `for(;;){sched(); wfi;}` loop is the explicit Resume — sched() picks any runnable thread from the per-CPU run tree (pick_next) or steals from a peer (try_steal), then runs. WFI returns on IPI_RESCHED (or any architectural event) and the loop body re-enters sched(). |
@@ -52,7 +52,7 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 | `BuggySleep(cpu)` | (none) | Same as above. |
 | **`Steal(stealer, victim)`** *(P2-Cg)* | `kernel/sched.c::try_steal` | **Cross-CPU work-stealing.** Stealer holds its own `cs->lock`; calls `spin_trylock` on each peer's `cs->lock` in turn. On success, walks bands top-down, picks first non-empty band's thread, calls `unlink(peer, stolen)`, releases peer's lock, rebases `stolen->vd_t` to caller's `cs->vd_counter++`. Atomic at the spec level; the impl's two-lock window is observably indistinguishable from a single atomic step because no other CPU can read victim's tree mid-unlink (peer's spin_trylock fails). Spec omits vd_t (deferred). |
 | **`BuggySteal(stealer, victim)`** *(P2-Cg)* | (none — bug class statically prevented) | Bug = adding to stealer's runq without removing from victim. The impl's `try_steal` always calls `unlink(peer, stolen)` between read and rebase; no code path exists that adds without removing. The static prevention is the lexical structure of `try_steal`. |
-| **`IPI_Send(src, dst)`** *(P2-Cg)* | `arch/arm64/gic.c::gic_send_ipi` | **GIC SGI send.** Writes `ICC_SGI1R_EL1` with TargetList encoding `(sgi_intid << 24) | (1 << target_cpu_idx)`. Sequence-number tracking is conceptual — the GIC has per-(SGI ID, recipient) pend bits with edge-trigger semantics, which collapse multiple sends of the same SGI to one delivery. The spec models per-pair monotonic seq-numbers because IPI ordering is what matters at the protocol level; whether the underlying transport collapses or queues is an impl detail. v1.0 callers: `kernel/test/test_smp.c::smp.ipi_resched_smoke`, `smp.work_stealing_smoke`. P5+ callers: scheduler wakeup() to a sleeping CPU, TLB shootdown, etc. |
+| **`IPI_Send(src, dst)`** *(P2-Cg)* | `arch/arm64/gic.c::gic_send_ipi` | **GIC SGI send.** Writes `ICC_SGI1R_EL1` with TargetList encoding `(sgi_intid << 24) \| (1 << target_cpu_idx)`. Sequence-number tracking is conceptual — the GIC has per-(SGI ID, recipient) pend bits with edge-trigger semantics, which collapse multiple sends of the same SGI to one delivery. The spec models per-pair monotonic seq-numbers because IPI ordering is what matters at the protocol level; whether the underlying transport collapses or queues is an impl detail. v1.0 callers: `kernel/test/test_smp.c::smp.ipi_resched_smoke`, `smp.work_stealing_smoke`. P5+ callers: scheduler wakeup() to a sleeping CPU, TLB shootdown, etc. |
 | **`IPI_Deliver(src, dst)`** *(P2-Cg)* | `kernel/smp.c::ipi_resched_handler` (per-type handler dispatched by `arch/arm64/gic.c::gic_dispatch`) | **GIC SGI delivery.** `gic_dispatch` reads `ICC_IAR1_EL1` to get INTID, looks up the registered handler by INTID, invokes it, then `ICC_EOIR1_EL1`. For IPI_RESCHED at v1.0, the handler increments a per-CPU counter and returns. The "consume head of FIFO" semantics is enforced by the GIC's edge-trigger + arbitration: SGIs of the same INTID + same priority are processed in send order per ARM IHI 0069 §11.2.3. |
 | **`BuggyIPI_Deliver(src, dst)`** *(P2-Cg)* | (none — bug class statically prevented) | Bug = handler processes IPIs out of send order. The GIC SGI hardware enforces FIFO per (src, INTID, dst) at equal priority; impl-level handler does not buffer or reorder. If future IPI types are introduced at distinct priorities (TLB shootdown urgent, etc.), this static prevention degrades to "FIFO per (src, type, dst)" rather than "FIFO per (src, dst)" — the spec would need refinement to per-type queues at that point. |
 
@@ -184,6 +184,8 @@ TLC verdicts at `Procs = {p1, p2}, Paths = {a, b, c}, Spoors = {s1, s2}`:
 | `Mount(p, s, path)` | `kernel/territory.c::mount` (P5-attach-mount) | Idempotent on `(target, source)` equality; bumps `spoor_ref(source)` per new entry. MREPL replaces an existing entry at the same target. |
 | `Unmount(p, s, path)` | `kernel/territory.c::unmount` (P5-attach-mount) | Removes ONE entry per call; drops `spoor_unref(source)`. The impl looks up by `target_path` (first match); the spec quantifies over `s` because at the spec level the entry is a `(path, s)` pair. |
 | `ForkClone(parent, child)` | `kernel/territory.c::territory_clone` (called by `kernel/proc.c::rfork`) | Deep-copies bindings AND mounts; for each cloned mount entry, calls `spoor_ref(source)`. Precondition (spec): child's territory must be in Init state — mirrors the impl's "alloc-then-clone" sequence. |
+| `DropRoot(p)` | `kernel/territory.c::territory_drop_root`, from `proc_confine` (`kernel/proc.c`) on a child nobody can reach yet | The root and every mount go, covered members included, with one reference each. `shed_unmarked_locked` with nothing marked. |
+| `BuggyDropKeepsMounts(p)` | the same function without its shed | The root goes and the mounts stay, so a root the child makes later finds them again. `DropShedsAll`. Test: `spawn_root.no_path_resolves`. |
 | `BuggyBind` / `BuggyMountNoRefbump` / `BuggyUnmountNoRefdrop` / `BuggyDestroyLeak` | (none — bug classes statically prevented by impl discipline) | Each clean action's refcount update is mechanical and inseparable from the table mutation; a caller that bypasses `mount()` / `unmount()` / `territory_clone()` / `territory_unref()` would re-introduce the bug. |
 
 | Spec invariant | Source enforcement |
@@ -402,6 +404,15 @@ about 33 minutes): all twenty-two came out as claimed, the four clean counts
 unchanged, and `territory_buggy_emount` violated `NoMemberAtFile` as claimed
 with no reduction.
 
+**A spawn with no root (2026-12-22, B-4).** `DropRoot` is `territory_drop_root`: the root and every
+mount go, with their references. `territory_buggy_drop_keeps_mounts` lets the mounts stay and fails
+`DropShedsAll`, which every cfg now lists. It is a property of the step and not of a state, because a
+Territory that never had a root may hold mounts, so the script accepts "Action property X is violated"
+beside "Invariant X is violated". Twenty-three cfgs. `DropRoot` reaches no state that an unmount
+and a fresh Territory do not, so the clean counts should stay. *(pending: the whole set runs on
+kora since 17:13Z; so far the new cfg fails as claimed and `territory_cov_alias` is clean with its
+202,800 states.)*
+
 Impl mapping: `EmountOK` -> `sys_mount_for_proc`'s check (`source_dir !=
 point_dir || (!point_dir && !(flags & MREPL))`, `-T_E_NOTDIR`, the lookup's
 reference released); `CovGuard` -> `starts_union`'s QTDIR conjunct in
@@ -448,32 +459,35 @@ key's name under it).
 > table internals (per-Proc table lock; `handle_get` returns a BY-VALUE
 > snapshot with the obj refcount held, paired with `handle_put`) — the spec's
 > abstract alloc/dup/transfer actions still map, but line numbers drifted;
-> (c) any mention of a `handle_transfer_via_9p` `-ENOTSUP` stub is wrong —
-> **no transfer codepath was ever built** (I-4 holds vacuously; the positive
-> 9P-transfer path remains future work).
+> (c) no transfer codepath was ever built. Since 2026-12-22 (B-4) the model no
+> longer has one over 9P either: a handle crosses at birth, or by **offer and
+> claim** (I-4 as voted that day). The code for that is owed; the rows below say
+> so. The connection, the end of an offer and who pays are `mycelium.tla`'s.
 
-Status: **rights ceiling proven; hardware-handle non-transferability proven; transfer-only-via-9P proven; capability monotonicity proven; hw-handle non-duplicability proven; hw-resource exclusivity proven; hw-handle-implies-cap proven; rfork-capability-grant ceiling proven; elevation-only-cap axis + rfork-strip discipline proven (P5-hostowner); KObj_Srv non-transferability + walk-derivation proven (P5-corvus-srv); impl landed at P2-Fc + P4-Ib + P4-Ic3 + P4-Ic5b1b + P5-corvus-srv-impl-a1 (the `KObj_Srv` kind + its non-transferable partition; the `devsrv` walk-derivation lands in -impl-a3).** Models the kernel handle table with typed kobjs partitioned into transferable + hardware sets, per-handle provenance tags, abstract 9P sessions, per-Proc coarse capabilities, and dynamic per-Proc capability ceilings (rfork-time inheritance). ARCH §28 invariants pinned: I-2 (capability monotonic reduction), I-4 (transfer only via 9P), I-5 (hardware handles non-transferable — covers MMIO + IRQ + DMA), I-6 (rights monotonic on transfer). I-7 (BURROW refcount + mapping lifecycle) is OUT OF SCOPE — covered by `burrow.tla`.
+Status: **rights ceiling proven; hardware-handle non-transferability proven; no-handle-placed-by-a-call and offers-only-of-opted-in-devices proven; capability monotonicity proven; hw-handle non-duplicability proven; hw-resource exclusivity proven; hw-handle-implies-cap proven; rfork-capability-grant ceiling proven; elevation-only-cap axis + rfork-strip discipline proven (P5-hostowner); KObj_Srv non-transferability + walk-derivation proven (P5-corvus-srv); impl landed at P2-Fc + P4-Ib + P4-Ic3 + P4-Ic5b1b + P5-corvus-srv-impl-a1 (the `KObj_Srv` kind + its non-transferable partition; the `devsrv` walk-derivation lands in -impl-a3).** Models the kernel handle table with typed kobjs partitioned into transferable + hardware sets, per-handle provenance tags, waiting offers, per-Proc coarse capabilities, and dynamic per-Proc capability ceilings (rfork-time inheritance). ARCH §28 invariants pinned: I-2 (capability monotonic reduction), I-4 (birth, or offer and claim), I-5 (hardware handles non-transferable — covers MMIO + IRQ + DMA), I-6 (rights monotonic on transfer). I-7 (BURROW refcount + mapping lifecycle) is OUT OF SCOPE — covered by `burrow.tla`.
 
 P4-Ic5b1b adds no new spec state, actions, or invariants — the existing `HwKObjs` partition + the 5 hw-kobj invariants (HwHandlesAtOrigin, NoHwDup, HwResourceExclusive, HwHandleImpliesCap, RightsCeiling) apply uniformly to KObj_DMA. PA stability is a structural impl property (no kernel code path mutates KObj_DMA's `pa` after `kobj_dma_create`). The kernel-allocates-PA discipline (vs MMIO's user-specifies-PA) is a syscall-surface design choice that doesn't surface in the abstract handle-table model. See the `HandleAlloc` row below for the DMA-side impl cross-reference.
 
-The main `handles.cfg` keeps `SrvKObjs = {}`, so the P5-corvus-srv additions (the `WalkDerive` / `BuggySrvWalkTx` actions never fire) leave its reachable state graph — and TLC verdict — unchanged: TLC-clean at `Procs = {p1, p2}, TxKObjs = {kx}, HwKObjs = {kh}, SrvKObjs = {}, Rights = {R, T}, Caps = {C, HW}, CapHwCreate = HW, CapHostowner = C` — **51,744,096 distinct states / depth 28; ~56 min on 8 cores**. P5-corvus-srv's `KObj_Srv` walk-derivation mechanism is proven in a focused clean cfg `handles_srv.cfg` (`SrvKObjs = {ks1, ks2}`, Tx/Hw partitions empty) — clean, **26,784 distinct / depth 12 / 2s**. Buggy configs:
+The main `handles.cfg` keeps `SrvKObjs`, `AccountKObjs` and `OfferKObjs` empty: `Procs = {p1, p2}, TxKObjs = {kx}, HwKObjs = {kh}, Rights = {R, T}, Caps = {C, HW}, CapHwCreate = HW, CapHostowner = C` — **1,214,055 distinct states**. Each other partition has a small clean cfg of its own: `handles_srv.cfg` (`SrvKObjs = {ks1, ks2}`, the walk) 6,696, `handles_account.cfg` 5,400, and `handles_offer.cfg` (one kobj whose device opted in) 679,182. `specs/check-handles.sh` runs all 21 cfgs, pins the clean counts and judges each red one by the NAME of its invariant. The counts before 2026-12-22 were larger (51,744,096 for `handles.cfg`), because every clean cfg also carried the sessions and the handles that had crossed over them. Control, run the same day: the old model with only its session and transfer steps taken out of `Next` gives the new counts exactly, for `handles.cfg` and `handles_descriptor_tx.cfg`. Offers are explored in `handles_offer.cfg` alone, so no clean cfg has an offer and a hardware kobj together; the laws speak of one kobj at a time. Buggy configs:
 
-| Config | Flag | Invariant violated | Depth | Distinct states |
-|---|---|---|---|---|
-| `handles_buggy_elevate.cfg`        | `BUGGY_ELEVATE = TRUE`           | `RightsCeiling`        | 4 | 75 |
-| `handles_buggy_hw.cfg`             | `BUGGY_HW_TRANSFER = TRUE`       | `HwHandlesAtOrigin`    | 5 | 523 |
-| `handles_buggy_direct.cfg`         | `BUGGY_DIRECT_TRANSFER = TRUE`   | `OnlyTransferVia9P`    | 5 | 73 |
-| `handles_buggy_caps.cfg`           | `BUGGY_CAPS_ELEVATE = TRUE`      | `CapsCeiling`          | 4 | 80 |
-| `handles_buggy_hw_dup.cfg`         | `BUGGY_HW_DUP = TRUE`            | `NoHwDup`              | 4 | 131 |
-| `handles_buggy_hw_overlap.cfg`     | `BUGGY_HW_OVERLAP = TRUE`        | `HwResourceExclusive`  | 4 | 124 |
-| `handles_buggy_hw_nocap.cfg`       | `BUGGY_HW_CREATE_NO_CAP = TRUE`  | `HwHandleImpliesCap`   | 4 | 169 |
-| `handles_buggy_rfork_elevate.cfg`  | `BUGGY_RFORK_ELEVATE = TRUE`     | `CapsCeiling` (dynamic ceiling) | 5 | 534 |
-| `handles_buggy_spawn_fds_elevate.cfg` | `BUGGY_SPAWN_FDS_ELEVATE = TRUE` | `SpawnFdsRightsMonotonic` | 3 | 133 |
-| `handles_buggy_rfork_hostowner.cfg` | `BUGGY_RFORK_HOSTOWNER = TRUE` | `CapsCeiling` (elevation-only strip) | 5 | 553 |
-| `handles_buggy_srv_walk_tx.cfg`     | `BUGGY_SRV_WALK_TX = TRUE`       | `WalkChildIsSrv`       | 3 | 330 |
-| `handles_buggy_account.cfg`         | `BUGGY_ACCOUNT_TRANSFER = TRUE`  | `AccountHandlesAtOrigin` | 4 | 351 |
+| Config | Flag | Invariant violated |
+|---|---|---|
+| `handles_buggy_elevate.cfg` | `BUGGY_ELEVATE = TRUE` | `RightsCeiling` |
+| `handles_buggy_hw.cfg` | `BUGGY_HW_TRANSFER = TRUE` | `HwHandlesAtOrigin` |
+| `handles_buggy_direct.cfg` | `BUGGY_DIRECT_TRANSFER = TRUE` | `CrossesOnlyByRule` |
+| `handles_buggy_caps.cfg` | `BUGGY_CAPS_ELEVATE = TRUE` | `CapsCeiling` |
+| `handles_buggy_hw_dup.cfg` | `BUGGY_HW_DUP = TRUE` | `NoHwDup` |
+| `handles_buggy_hw_overlap.cfg` | `BUGGY_HW_OVERLAP = TRUE` | `HwResourceExclusive` |
+| `handles_buggy_hw_nocap.cfg` | `BUGGY_HW_CREATE_NO_CAP = TRUE` | `HwHandleImpliesCap` |
+| `handles_buggy_rfork_elevate.cfg` | `BUGGY_RFORK_ELEVATE = TRUE` | `CapsCeiling` (dynamic ceiling) |
+| `handles_buggy_spawn_fds_elevate.cfg` | `BUGGY_SPAWN_FDS_ELEVATE = TRUE` | `SpawnFdsRightsMonotonic` |
+| `handles_buggy_rfork_hostowner.cfg` | `BUGGY_RFORK_HOSTOWNER = TRUE` | `CapsCeiling` (elevation-only strip) |
+| `handles_buggy_srv_walk_tx.cfg` | `BUGGY_SRV_WALK_TX = TRUE` | `WalkChildIsSrv` |
+| `handles_buggy_account.cfg` | `BUGGY_ACCOUNT_TRANSFER = TRUE` | `AccountHandlesAtOrigin` |
+| `handles_buggy_offer_any_device.cfg` | `BUGGY_OFFER_ANY_DEVICE = TRUE` | `OffersOptIn` |
+| `handles_buggy_spawn_srv.cfg` | `BUGGY_SPAWN_SRV = TRUE` | `SrvHandlesAtOrigin` |
 
-MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandlesAtOrigin`. `handles_account.cfg` is the clean proof with the partition non-empty and sessions open: 21,600 distinct states, depth 12. The main `handles.cfg` and the three descriptor cfgs keep `AccountKObjs = {}`, so their graphs do not change. With the conjunct removed, `handles_buggy_account.cfg` runs clean through 1,520,640 distinct states, which is the control that the invariant is what catches it.
+MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandlesAtOrigin`. `handles_account.cfg` is the clean proof with the partition non-empty. With the conjunct removed, `handles_buggy_account.cfg` ran clean through 1,520,640 distinct states (measured 2026-11-04, on the model with sessions), which is the control that the invariant is what catches it.
 
 | Spec action | Source location | Notes |
 |---|---|---|
@@ -482,12 +496,13 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 | `HandleClose(p, h)` | `kernel/handle.c::handle_close(struct Proc *, hidx_t)` (P2-Fc) | Releases h from p's table. Decrements kobj's refcount; cascades to burrow_unref / kobj_mmio_unref / kobj_irq_unref / kobj_dma_unref (P4-Ic5b1b) if last handle. |
 | `HandleDup(p, h, new_rights)` | `kernel/handle.c::handle_dup(struct Proc *, hidx_t, rights_t new_rights)` (P2-Fc + P4-Ib hw reject) | Creates a fresh handle in p's table sharing h's kobj with rights ⊆ h.rights. Rejects elevated rights with -EINVAL; **rejects hw-kobj kinds entirely** (NoHwDup, P4-Ib). |
 | `BuggyDupElevate(p, h, new_rights)` | (none — bug class statically prevented) | The impl's `handle_dup` checks `(new_rights & h->rights) == new_rights` (subset test) before insert. A future caller that bypasses this check would re-introduce the bug. |
-| `OpenSession / CloseSession` | (Phase 4: `kernel/9p_client.c::9p_attach / 9p_clunk`) | At v1.0 P2-Fc the spec models sessions abstractly; no impl callers. Phase 4's 9P client wires actual session lifecycle. |
-| `HandleTransferVia9P(src, dst, h, new_rights)` | (Phase 4: `kernel/handle.c::handle_transfer_via_9p`) | The transfer codepath is **defined** at P2-Fc as a stub (returns -ENOTSUP at v1.0); the policy gates (TxKObjs ∈ TransferableTypes, RightTransfer ∈ rights, session open, new_rights ⊆ rights) are coded against the spec actions. Phase 4 wires the actual 9P payload extraction. |
-| `BuggyHwTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | The transfer switch in §18.3 has NO case for KObj_MMIO/IRQ/DMA/Interrupt. `_Static_assert` over the kobj_kind enum ensures every kind is accounted for; a future addition that's transferable must be added explicitly. |
+| `Offer(src, dst, h, new_rights)` | `kernel/mycelium.c::mycelium_offer`, `offer_check_locked` | The Dev opt-in test (`Dev.offer_kind`) and `RIGHT_TRANSFER` before anything waits. |
+| `Claim(dst, o, new_rights)`, `Drop(o)` | `mycelium_claim` (`claim_accepts`, `handle_install_group_locked`), `mycelium_drop` | The claimer installs into its own table, with the rights it asked for, none beyond those offered. |
+| `BuggyHwTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | No path that crosses a Proc boundary has a case for KObj_MMIO/IRQ/DMA/Interrupt. `_Static_assert` over the kobj_kind enum ensures every kind is accounted for; a future addition that's transferable must be added explicitly. |
 | (NO spec action -- a declared MODEL GAP, 2026-09-21) | `kernel/syscall.c::sys_seat_import_handler` (`SYS_SEAT_IMPORT` = 122) | The ONE kernel-mediated exception to I-5 (ARCH section 28 I-5 row; `docs/GRAPHICAL-SAK-OWNERSHIP.md`). It mints a SECOND `KObj_DMA` handle, in a Proc that is not the creator, on a buffer the creator still holds -- so `HwHandlesAtOrigin`, read literally, does not describe the tree any more, and `handles.tla` has no action for it (the model's hw partition has exactly one holder per kobj). It is NOT `BuggyHwTransfer`: nothing moves (the creator keeps its handle, the import is a refcount pin via `kobj_dma_ref`), nothing is caller-named (the buffer is resolved by `weft_share_claim_from(share_id, peer.stripes)` -- a share the ACCEPTED CONNECTION PEER's live incarnation registered, never a PA or a handle index from the caller), and the admissible set is two kinds only (`dma->weave` / `dma->gpu_bo`; MMIO, IRQ, PCI, plain DMA, ANON and hostmem are refused). The caller must be the boot-designated seat service (`proc_is_seat_service`), hold `CAP_HW_CREATE`, and pass its own I-34 allowance (`allowance_permits` + `allowance_handle_alloc`, the revoke-raced two-step). Validated by PROSE + the in-session review (spec-first is suspended for new surfaces); if spec-first is re-enabled here, the owed change is an `ImportPin(svc, peer, k)` action plus `HwHandlesAtOrigin` weakened to "origin, OR the designated seat service through a live peer share", with a buggy cfg for the caller-named-buffer form. Runtime witness: `ls-graphical-sak*.exp` (the positive path); the refusal arms have NO kernel test yet -- owed. |
 | `BuggyAccountTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | The five-way partition's static asserts in `handle.h` and the same absent cases as `BuggyHwTransfer`. |
-| `BuggyDirectTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | No syscall exists in the impl that transfers a handle directly between procs. The only cross-proc handle path is via 9P (Phase 4). |
+| `BuggyDirectTransfer(src, dst, h, new_rights)` | (none — bug class statically prevented) | No syscall places a handle in another Proc's table. |
+| `BuggySpawnSrv(parent, child, h)` | `handle_table_endow` (`kernel/handle.c`) without its `handle_slot_may_alias` test, as spawn was until B-4 stage 5 | Test: `spawn_root.a_service_file_stays`. |
 | `ReduceCaps(p, lost)` | (Phase 5+: future cap-drop syscall) | At v1.0 there is no in-kernel caller of capability reduction. The spec's precondition `CapHwCreate \in lost => no hw handles in p` (P4-Ib refinement) is forward-looking — the future syscall must enumerate `p->handles` and reject if any has `kobj_kind_is_hw(kind)` (R9 F150 implementer note in caps.h). |
 | `BuggyCapsElevate(p, gained)` | (none — bug class statically prevented) | No impl syscall ever ORs in elevated bits to `p->caps`. Catch surface narrowed at P4-Ic3 to "bits beyond ceiling" (not "bits not currently held") — see F162 commentary in `handles.tla` near `BuggyCapsElevate`. |
 | `BuggyHwDup(p, h, new_rights)` | (none — bug class statically prevented at P4-Ib) | `handle_dup` rejects when `h->obj->kind` is hw via the new `handle_kind_is_hw_kobj()` check. A future case that misses the hw kinds would re-introduce the bug. |
@@ -502,15 +517,16 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 
 | Spec invariant | Source enforcement |
 |---|---|
-| `RightsCeiling` (every handle's rights ⊆ origin_rights of its kobj) | `handle_dup`'s subset check before insert; `handle_transfer_via_9p`'s subset check (Phase 4 wire-up). The kobj's origin_rights is set once at `handle_alloc` and never modified. |
-| `HwHandlesAtOrigin` (every hw-typed handle held by origin proc) | `handle_transfer_via_9p`'s switch statement omits the hw kinds entirely. `_Static_assert(KIND_COUNT == ...)` ensures every kind is enumerated; missing case is a compile error. |
-| `OnlyTransferVia9P` (no handle has via="direct") | The impl has no direct-transfer syscall. The only public handle-cross-proc API is `handle_transfer_via_9p`. |
+| `RightsCeiling` (every handle's rights ⊆ origin_rights of its kobj) | `handle_dup`'s subset check before insert; the same check in offer and claim (OWED). The kobj's origin_rights is set once at `handle_alloc` and never modified. |
+| `HwHandlesAtOrigin` (every hw-typed handle held by origin proc) | No crossing path accepts a hw kind. `_Static_assert(KIND_COUNT == ...)` ensures every kind is enumerated. |
+| `CrossesOnlyByRule` (no handle has via="direct") | No syscall writes another Proc's table. Today a handle crosses only at birth. |
+| `OffersOptIn` (only an opted-in device's kobj is offered) | OWED, B-4 stage 5: a Dev flag, off by default. |
 | `CapsCeiling` (every proc's caps ⊆ proc_ceiling[p]) | **At P4-Ic3 this is dynamic**: ProcRoot's ceiling is `Caps` at Init; non-root Procs start with ceiling `{}` (via `KP_ZERO`) and have their ceiling set by `RforkWithCaps` to `proc_caps[parent]` at fork time. Impl-side, `rfork_internal`'s AND-with-parent_caps clamps the child's caps to its newly-established ceiling. P5-hostowner adds one sanctioned post-fork growth — `HostownerGrant` (the `cap` device) — which raises `proc_caps[p]` AND `proc_ceiling[p]` together for the same Proc, so `CapsCeiling` still holds. `CapsCeiling` now also catches `BuggyRforkNoStrip`: an rfork that fails to strip the elevation-only cap leaves the child holding `CapHostowner` in its caps while its (correctly stripped) ceiling does not. |
 | `NoHwDup` (no hw-kobj handle has via="dup") | `handle_dup` rejects when `h->obj->kind` is hw-kobj-kind via `handle_kind_is_hw_kobj()`. P4-Ib. |
 | `HwResourceExclusive` (at most one alive handle per hw kobj across all procs) | `kobj_mmio_create`'s `g_mmio_claims` overlap scan + `kobj_irq_create`'s `g_intid_claimed` bitmap. P4-Ib + P4-Ic2 kernel-MMIO-reservation. **DMA case (P4-Ic5b1b)**: `kobj_dma_create` calls `alloc_pages` which returns a fresh contiguous page chunk per allocation; the buddy allocator's free-list partitioning structurally prevents two live `KObj_DMA` from sharing PA. No explicit claim table is needed because the page allocator IS the claim layer. |
 | `HwHandleImpliesCap` (every hw-handle holder has CAP_HW_CREATE) | Syscall handlers gate on `__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE` before allocating. `ReduceCaps` (spec; future syscall) refuses to drop CAP_HW_CREATE while holding hw handles (R9 F150 implementer note). |
 | `WalkChildIsSrv` (every via="walk" handle points at a `KObj_Srv` kobj) | `devsrv`'s walk op allocates the child Spoor with the `KObj_Srv` kind; `/srv` being its own Dev makes this structural. Pins CORVUS-DESIGN.md C-22 (the connection's kernel-stamped identity is unforgeable across a 9P walk). P5-corvus-srv-impl-a3 (the `devsrv` walk op). |
-| `AccountHandlesAtOrigin` (every `KObj_Account` handle held by the Proc that made it) | `KOBJ_ACCOUNT` is absent from `KOBJ_KIND_TRANSFERABLE_MASK`, so `handle_slot_may_alias` refuses it to `handle_dup`, `handle_dup_to` and the fork copy, and `sys_bump_inherit_fds` takes only `KOBJ_SPOOR`. `SPAWN_EXT_ACCOUNT` names the handle and gives the child none. `account.handle_is_the_control`, `account.fork_does_not_copy_the_handle`, `capacity-probe`'s `account-child` mode and `account-exec-closes`. |
+| `AccountHandlesAtOrigin` (every `KObj_Account` handle held by the Proc that made it) | `KOBJ_ACCOUNT` is absent from `KOBJ_KIND_TRANSFERABLE_MASK`, so `handle_slot_may_alias` refuses it to `handle_dup`, `handle_dup_to` and the fork copy, and `handle_table_endow` (a spawn's files) takes only `KOBJ_SPOOR`. `SPAWN_EXT_ACCOUNT` names the handle and gives the child none. `account.handle_is_the_control`, `account.fork_does_not_copy_the_handle`, `capacity-probe`'s `account-child` mode and `account-exec-closes`. |
 | `SrvHandlesAtOrigin` (every `KObj_Srv` handle held by its origin proc) | `KObj_Srv` is non-transferable *structurally*: absent from `KOBJ_KIND_TRANSFERABLE_MASK` (so `kobj_kind_is_transferable(KOBJ_SRV)` is false), placed in the third partition `KOBJ_KIND_SRV_MASK`; three pairwise-disjoint + one completeness `_Static_assert` over the kobj_kind masks pin the partition. `handle_dup` rejects it via `!kobj_kind_is_transferable` (NoSrvDup). Any cross-Proc transfer path gates on `kobj_kind_is_transferable`, which excludes it. **Landed P5-corvus-srv-impl-a1** (the `KObj_Srv` kind + the masks + the `handle_dup` rejection). |
 
 ### P2-Fa landed
@@ -521,8 +537,8 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 - Per-handle `origin_proc` field tracks where a handle was first granted; preserved by all transfer paths.
 - Per-kobj `origin_rights` ceiling set at `HandleAlloc` and never modified.
 - Per-Proc `proc_caps` modeled with ProcRoot ceiling = Caps and other Procs' ceiling = {}; `BuggyCapsElevate` violates only on non-root procs.
-- Abstract 9P session set; OpenSession/CloseSession lifecycle.
-- Five state invariants: `TypeOk`, `RightsCeiling`, `HwHandlesAtOrigin`, `OnlyTransferVia9P`, `CapsCeiling`.
+- Abstract 9P session set; OpenSession/CloseSession lifecycle (replaced by offers, 2026-12-22).
+- Five state invariants: `TypeOk`, `RightsCeiling`, `HwHandlesAtOrigin`, `OnlyTransferVia9P` (now `CrossesOnlyByRule`), `CapsCeiling`.
 
 ### P2-Fc impl targets (next chunk)
 
@@ -534,10 +550,10 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 
 ### Deferred
 
-- **9P session lifecycle (Phase 4)**: spec's OpenSession/CloseSession actions abstract the actual `9p_attach` / `9p_clunk` impl. P2-Fc's `handle_transfer_via_9p` is a stub returning -ENOTSUP; Phase 4 wires the wire-format payload.
+- **Offers**: the model lets one offer wait at a time and does not say which connection it waits on. `mycelium.tla` does.
 - **rfork capability mask (Phase 5+)**: `proc_caps` and ReduceCaps actions are forward-looking. v1.0 rfork only supports RFPROC; capability mask via syscall surface in Phase 5+.
 - **Per-Proc handle-table growth (Phase 5+)**: v1.0 P2-Fc has a fixed-size table (PROC_HANDLE_MAX); Phase 5+ refactors to growable. The spec is agnostic to the table representation — handles[p] is just a set.
-- **Cross-Proc handle accounting under transfer (Phase 4)**: the spec's HandleTransferVia9P creates a fresh dst handle without affecting src; impl-side, the kobj's refcount is incremented per fresh handle. Phase 4 audit verifies the refcount math.
+- **What a crossing costs**: `Offer` leaves the sender's handle where it is, and an offer holds a reference of its own. Counting both is `mycelium.tla`'s `Paid` and `WithinLimit`.
 
 ## burrow.tla — P2-Fb spec (impl at P2-Fd; finalized at P4-N)
 
@@ -571,7 +587,6 @@ TLC-clean at `VmoIds = {v1, v2}, MaxRefs = 2, Threads = {t1, t2}` — 100 distin
 |---|---|
 | `RefcountConsistent` (counts = 0 if not in vmos) | The impl's struct Burrow is allocated/freed via SLUB; counts are part of the struct. Before allocation: no struct Burrow exists, so counts are not addressable; "not in vmos" maps to "no Burrow struct allocated yet." After `burrow_free_internal` (counts reach 0 + magic clobbered), subsequent `burrow_ref` / `burrow_acquire_mapping` extincts via the magic check (`v->magic != VMO_MAGIC`), pinning the "freed Burrows must not be referenced" half of `RefcountConsistent`. |
 | `NoUseAfterFree` (pages alive iff at least one count > 0) | `burrow_unref` and `burrow_release_mapping` both check `(handle_count == 0 AND mapping_count == 0)` after their decrement; if true, free via `burrow_free_internal`. The dual check is the runtime enforcement of I-7. `burrow_free_internal` additionally asserts both counts == 0 at entry — defense-in-depth against a hypothetical bypassing caller. The type-dispatched switch in `burrow_free_internal` releases the per-type backing resource (free_pages / kobj_mmio_unref / kobj_dma_unref) symmetrically with `burrow_create_*`'s ref-acquire. |
-
 | `NoRecordAfterFree` (the record is only ever on a live Burrow) | No API writes a record after a drop: the claim runs inside the drop's hold, and the only other writer, `burrow_charge_record`, stamps a region nobody else can reach yet. `burrow_free_internal` clobbers `magic`, so a stray write would meet the magic checks. |
 | `RefundExactlyOnce` (no double refund; a freed Burrow's charge has been refunded) | `burrow_charge_claim_locked` is read-and-clear under the leaf lock and qualifies only for `payer`'s own address space; the settled cores return the amount once, and each caller refunds on a nonzero scalar. |
 
@@ -607,6 +622,10 @@ Pins ARCH §28 invariants:
 
 - **I-10** — Per-9P-session tag uniqueness.
 - **I-11** — Per-9P-session fid identity is stable for fid's open lifetime.
+  Since 2026-12-21 under recycled numbers (ARCH 21.12 part 4): `srv` and
+  `server_fids` model a server that executes requests in any order, and
+  `NumberExclusive` says no walk it has yet to execute names a number it has
+  bound, or one another such walk names.
 
 Plus two composition-layer properties from ROADMAP §7 + Stratum's
 `OS-INTEGRATION.md` §3 (pipelined client correctness):
@@ -628,21 +647,32 @@ Plus two composition-layer properties from ROADMAP §7 + Stratum's
 | `9p_client_buggy_fid_after_clunk.cfg` | IO on fid not in `bound_fids` (use after Tclunk) | `FidStability` (I-11) |
 | `9p_client_buggy_ooo_match.cfg` | Rmsg with tag T paired with `outstanding[fake_t]`'s op (wrong-tag mis-match) | `TagAndOpAccounting` |
 | `9p_client_buggy_unbounded.cfg` | Send fires past `MaxWindow` (no back-pressure) | `BoundedOutstanding` |
+| `9p_client_buggy_free_at_tclunk.cfg` | A number is free once its Tclunk is sent, so the next walk names it while the server still has it bound | `NumberExclusive` (I-11) |
+| `9p_client_buggy_free_at_abandon.cfg` | The number of a walk its caller abandoned is free at once, so a second walk names it while the server may still bind it | `NumberExclusive` (I-11) |
+| `9p_client_buggy_bind_any_answer.cfg` | The client binds a walk's fid whatever the answer was, so it holds a fid the server refused | `BoundAtServer` |
 
 ### TLC posture
 
-| cfg | Verdict | States generated / distinct / depth |
-|---|---|---|
-| `9p_client.cfg` (correct) | **Model checking completed. No error has been found.** | 462 / 197 / 9 |
-| `9p_client_buggy_tag_collision.cfg` | Invariant violated (expected) | 50 / 42 / depth 5 |
-| `9p_client_buggy_fid_after_clunk.cfg` | Invariant violated (expected) | 68 / 52 / depth 6 |
-| `9p_client_buggy_ooo_match.cfg` | Invariant violated (expected) | 60 / 45 / depth 5 |
-| `9p_client_buggy_unbounded.cfg` | Invariant violated (expected) | 64 / 47 / depth 5 |
+`specs/check-9p-client.sh` judges each cfg by the invariant it must report and
+pins the distinct states (`-workers 1`; TLC 2026-12-21):
 
-Bounded model: `TagIds = {t1, t2, t3}` (3 tags); `FidIds = {root, f1}`
-(2 fids); `RootFid = root`; `MaxWindow = 2`; `MaxOps = 3`. State space is
-small (<200 distinct) but every bug class reaches its violation in ≤ 6 steps
-— the spec's invariants catch each bug at the buggy-action step.
+| cfg | Verdict | Distinct states |
+|---|---|---|
+| `9p_client.cfg` (correct) | No error | 29210 |
+| `9p_client_buggy_tag_collision.cfg` | `TagAndOpAccounting` violated | 14 |
+| `9p_client_buggy_ooo_match.cfg` | `TagAndOpAccounting` violated | 112 |
+| `9p_client_buggy_async_clunk_tag_leak.cfg` | `TagAndOpAccounting` violated | 593 |
+| `9p_client_buggy_fid_after_clunk.cfg` | `FidStability` violated | 9 |
+| `9p_client_buggy_unbounded.cfg` | `BoundedOutstanding` violated | 41 |
+| `9p_client_buggy_free_at_tclunk.cfg` | `NumberExclusive` violated | 346 |
+| `9p_client_buggy_free_at_abandon.cfg` | `NumberExclusive` violated | 87 |
+| `9p_client_buggy_bind_any_answer.cfg` | `BoundAtServer` violated | 86 |
+
+The clean cfg has 3 tags, 3 fids (the root and two), `MaxWindow = 2` and
+`MaxOps = 5`; the buggy ones 2 fids and `MaxOps = 3`, which is enough for each
+to reach its violation. Until 2026-12-21 the model had no server: a walk could
+name a number whose Tclunk was still out and every invariant held (197 distinct
+states, clean).
 
 ### State machine
 
@@ -657,13 +687,16 @@ small (<200 distinct) but every bug class reaches its violation in ≤ 6 steps
 | `SendIO(t, fid)` — symlink / mknod / link / mkdir / unlinkat / renameat | Send `Tsymlink` / `Tmknod` / `Tlink` / `Tmkdir` / `Tunlinkat` / `Trenameat` (read-or-mutation-shaped; concurrent ops on same dfid permitted) | `kernel/9p_session.c::p9_session_send_symlink` / `_mknod` / `_link` / `_mkdir` / `_unlinkat` / `_renameat` (use the matching `p9_build_*`). Send-time precondition: dfid bound (+ fid bound for link). Dispatcher: qid-shape Rmsgs populate `out->created_qid`; empty-body Rmsgs are header-only validation. **Landed at P5-wire-mutation.** |
 | `SendIO(t, fid)` — readlink | Send `Treadlink` on tag `t` for `fid` (read-shaped; concurrent permitted) | `kernel/9p_session.c::p9_session_send_readlink` (uses `p9_build_treadlink`). Send-time precondition: fid bound. Dispatcher: surfaces zero-copy `out->readlink_target` + `out->readlink_target_len`. **Landed at P5-wire-mutation.** |
 | `SendIO(t, fid)` — rename | Send `Trename(fid, dfid, name)` on tag `t` (mutation-shaped; fid-exclusive — server-side identity moves) | `kernel/9p_session.c::p9_session_send_rename` (uses `p9_build_trename`). Send-time precondition: fid + dfid bound + no other in-flight op on fid. Dispatcher: Rrename is body-empty header validation. **Landed at P5-wire-mutation.** |
-| `SendClunk(t, fid)` — async | `p9_client_clunk_async` (FID-LIFECYCLE): the fire-and-forget Tclunk. The SPEC IS UNCHANGED for the clean model -- SendClunk already unbinds at send + holds the tag until `ReceiveOp(t)` frees it, and the spec never modeled a blocking submitter; `ReceiveOp` on a clunk tag IS the ownerless drain (who drains is below the abstraction; impl: a later op's elected reader via the #845 dispatch arm -> `clear_outstanding`). NEW buggy action `BuggyAsyncClunkLeakReceive` (+ `9p_client_buggy_async_clunk_tag_leak.cfg`): the ownerless Rclunk consumed off the wire WITHOUT freeing the tag -- a permanently burned `outstanding[]` slot; caught by `TagAndOpAccounting`. The impl's monotonic never-reused fid allocator makes the spec's finite-FidIds reuse traces a SUPERSET of the impl's. |
+| `SendClunk(t, fid)` — async | `p9_client_clunk_async` (FID-LIFECYCLE): the fire-and-forget Tclunk. The SPEC IS UNCHANGED for the clean model -- SendClunk already unbinds at send + holds the tag until `ReceiveOp(t)` frees it, and the spec never modeled a blocking submitter; `ReceiveOp` on a clunk tag IS the ownerless drain (who drains is below the abstraction; impl: a later op's elected reader via the #845 dispatch arm -> `clear_outstanding`). NEW buggy action `BuggyAsyncClunkLeakReceive` (+ `9p_client_buggy_async_clunk_tag_leak.cfg`): the ownerless Rclunk consumed off the wire WITHOUT freeing the tag -- a permanently burned `outstanding[]` slot; caught by `TagAndOpAccounting`. Its fid's number is held until that receive (`Reserved`), as the code holds the slot until the Rclunk (`slot_release`). | |
 | `SendIO(t, fid)` — weft | Send `Tweft(fid)` on tag `t` (Weft-6; read-shaped — queries the flow's stable share_id + ring geometry; idempotent on the netd side; concurrent ops permitted) | `kernel/9p_session.c::p9_session_send_weft` (uses `p9_build_tweft`). Send-time precondition: fid bound. Dispatcher: the `op->kind == P9_TWEFT` arm populates `out->weft_geom` by value (no rmsg alias) via `p9_parse_rweft`; no fid-table mutation. `kernel/9p_client.c::p9_client_weft` copies the geom out. **Landed at Weft-6a-1.** This composes the existing `SendIO`/`ReceiveOp` tag-and-fid machinery (no `9p_client.tla` change; the buggy cfgs re-ran green). |
 | `SendIO(t, fid)` — lock / getlock | `Tlock` / `Tgetlock` on tag `t` for `fid` (read-shaped; B-3h) | `kernel/9p_session.c::p9_session_send_lock` / `p9_session_send_getlock`, driven by `kernel/9p_client.c::p9_client_lock` / `p9_client_getlock` |
 | `SendIO(t, fid)` — other families | `Tsync` / `Treflink` / `Tfallocate` / `Tfadvise` / xattr family on tag `t` for `fid` | Wire builders deferred to P5-wire-lock / -xattr / -stratum-ext; session-side dispatch handlers extend `p9_session_dispatch_rmsg` at each landing. |
 | `SendWalk(t, src, new)` | Send `Twalk(fid=src, newfid=new, n_names=N)` on tag `t` | `kernel/9p_session.c::p9_session_send_walk` (uses `p9_build_twalk`). Send-time precondition: src bound, new not bound, new ≠ root, no other in-flight op on new. **Landed at P5-session.** |
 | `SendClunk(t, fid)` | Send `Tclunk(fid)` on tag `t`; Send-time unbind | `kernel/9p_session.c::p9_session_send_clunk` (uses `p9_build_tclunk`). Send-time-unbinds fid from `bound_fids` BEFORE storing the outstanding entry. Send-time precondition: fid bound, fid ≠ root, no other in-flight op on fid. **Landed at P5-session.** |
-| `ReceiveOp(t)` | Receive `Rmsg.tag == t`; apply mutation per stored op kind | `kernel/9p_session.c::p9_session_dispatch_rmsg` (uses `p9_peek_header` + per-type `p9_parse_*`). Tag-indexed lookup pairs Rmsg with the correct outstanding op; Rlerror handled as a generic error response without fid mutation; type-mismatch rejected. **Landed at P5-session.** |
+| `Reserved(f)` in `SendWalk` | A walk's build takes a number no request without an answer holds | `kernel/9p_session.c::walk_slot` (the lowest FREE slot) + `slot_reserve`; for mkdir's second fid `p9_session_hold_slot` takes the number before the Tmkdir and `p9_session_send_walk_held` builds the walk into it (outside the model: no other request is handed the number meanwhile); `slot_release` frees it at the Rclunk, a refused or partial walk, a take-back that sent nothing, or the Rflush. Witnesses: `9p_fid_table.reuse_after_release`, `9p_fid_table.flushed_walk_holds_slot`. |
+| `Abandon(t)` / `ServerCancel(t)` | A walk's caller gives up and a Tflush goes out; the server answers it by never executing a walk it had not started | `kernel/9p_client.c`'s Tflush on abandon (#845): the tag waits for the Rflush (`awaiting_flush`) and the slot with it (`holds_slot`); a late Rwalk binds the fid and the orphan sink clunks it. |
+| `ServerExecute(t)` / `ServerRefuse(t)` | The server's side, in any order | Stratum and the in-tree servers: a fid is gone before its Rclunk is sent, and a refused or partial walk binds nothing. |
+| `ReceiveOp(t)` | Receive `Rmsg.tag == t`; apply mutation per stored op kind | `kernel/9p_session.c::p9_session_dispatch_rmsg` (uses `p9_peek_header` + per-type `p9_parse_*`). Tag-indexed lookup pairs Rmsg with the correct outstanding op; Rlerror handled as a generic error response without fid mutation; type-mismatch rejected. **Landed at P5-session.** The model's Send puts tag and frame on the wire in one step, so a reply always follows its request. In the code a tag is taken before its frame is on the wire, and `kernel/9p_client.c::demux_frame_locked` latches the session dead on a reply on any active tag whose frame has not reached the wire (`struct p9_outstanding::sent`, set at every push; R19 and R20, 2026-12-08), which keeps the code inside the model; the spec and its cfgs are unchanged. |
 
 ### Modeling abstractions
 
@@ -694,6 +727,11 @@ small (<200 distinct) but every bug class reaches its violation in ≤ 6 steps
 | Buggy: fid after clunk | `specs/9p_client_buggy_fid_after_clunk.cfg` |
 | Buggy: out-of-order match | `specs/9p_client_buggy_ooo_match.cfg` |
 | Buggy: unbounded outstanding | `specs/9p_client_buggy_unbounded.cfg` |
+| Buggy: ownerless Rclunk leaks its tag | `specs/9p_client_buggy_async_clunk_tag_leak.cfg` |
+| Buggy: number free at the Tclunk | `specs/9p_client_buggy_free_at_tclunk.cfg` |
+| Buggy: number free at the abandon | `specs/9p_client_buggy_free_at_abandon.cfg` |
+| Buggy: a refused walk binds | `specs/9p_client_buggy_bind_any_answer.cfg` |
+| Checker | `specs/check-9p-client.sh` |
 
 ### Phase 5 impl progress
 
@@ -720,12 +758,12 @@ small (<200 distinct) but every bug class reaches its violation in ≤ 6 steps
 
 ### Reference
 
-- `stratum/v2/docs/reference/20-9p.md` — Stratum's 9P2000.L server wire
+- `stratum/docs/reference/20-9p.md` — Stratum's 9P2000.L server wire
   semantics (the canonical contract Thylacine binds to).
-- `stratum/v2/docs/reference/23-9p_client.md` — Stratum's reference
+- `stratum/docs/reference/23-9p_client.md` — Stratum's reference
   C-side client (sync, one-op-at-a-time; Thylacine's kernel client
   pipelines per `ARCH §21`).
-- `stratum/v2/docs/OS-INTEGRATION.md` — OS-side integration manual.
+- `stratum/docs/OS-INTEGRATION.md` — OS-side integration manual.
 - `ARCHITECTURE.md §10.2` + `§14` + `§28` — Thylacine-side dialect +
   integration + invariants.
 
@@ -1294,6 +1332,20 @@ changes nothing a single bucket's order depends on; and the hash. A stop or a ca
 wakes a waiter before a mark reaches it lands in the code as an uncounted OK, which the model
 reaches only through `Deadline`: the same state and the same count.
 
+## torpor_key.tla — what a futex word is, in memory that spaces share (B-4)
+
+| Spec | Code |
+|---|---|
+| `Key` with KEY = "id" | `torpor_key_of`, `burrow_futex_key` |
+| `mem[a]`, `nextId` | `Burrow.futex_id`, from a counter in `burrow_futex_id_set` |
+| `open` | the waterhole's one handle reference, dropped by `devwaterhole_fd_close`; the payer's for `BURROW_TYPE_ANON_SHARED` |
+| `Map`, `Unmap` | `burrow_map_waterhole`, a fork's `clone_one_vma`; `burrow_unmap_in`, `vma_detach_range_in` |
+| `Swept` | the dual count (I-7) |
+| `KeyIsTheWord` | `torpor.key_is_the_shared_memory`, `torpor.key_across_a_fork`, `torpor.key_is_the_address_space` |
+| `Counted` | no reference in `struct torpor_waiter`; `torpor.sleeper_keeps_no_memory` |
+
+`specs/check-torpor.sh` runs both modules.
+
 ## notes.tla — DROPPED (2026-05-23 spec-to-code suspension)
 
 Never written. The kernel notes substrate (Phase 6, sub-chunk 13a) is
@@ -1413,7 +1465,7 @@ Liveness: TLC-clean (`EventuallyCompletes` + `CqWaiterReturns`, `ALLOW_TEARDOWN 
 | `Dispatch` | **Loom-3**: `kernel/loom.c::loom_build_fsync` (the `build` thunk) + `kernel/9p_client.c::p9_client_submit_async` | issue the 9P Tmsg on the pinned (client, fid) + the snapshot args. The async submit entry (Loom-2b) drives the per-opcode `build`; the op acts on the kernel snapshot, never re-reading the shared SQE (`ArgPinnedToSnapshot`). |
 | `ReplyArrives` | **Loom-2b**: `kernel/9p_client.c::demux_frame_locked` (the async `on_complete != NULL` branch) → **Loom-3** `kernel/loom.c::loom_async_complete` | the #841 elected-reader demux fires the pluggable POST_CQE action (`on_complete` = `loom_async_complete`) instead of WAKE_RENDEZ (docs/LOOM.md §8.4); the reap-side reader is `p9_client_reader_pump_ready`, driven by the fan-in waiters (`loom_enter`, the SQPOLL kthread). `ReplyArrives`' weak fairness presumes a thread reads the reply; on a shared client the reader role can be another Proc's sync call, and `loom_role.tla` discharges the premise for the waiters' own pumps over every in-flight client. |
 | `PostCqe` (+ the Loom-4 wake) | **Loom-2b** (the writer): `kernel/loom.c::loom_post_cqe`; **Loom-3** call site: `loom_async_complete` (async) + `loom_submit_one` (inline error/NOP CQEs); **Loom-4b** the wake: `loom_post_cqe` calls `poll_waiter_list_wake(&l->cq_waiters)` after publishing the CQE + releasing `l->lock` | write the `loom_cqe` (user_data + mapped result) into the CQ ring; back-pressure on a full CQ (`overflow` counter, never overwrite). The op never re-resolves the registered handle at completion (`ObjPinnedToSnapshot`). A successful post wakes the CQ wait-list (a refused full-CQ post does NOT — `CqWaitFlagSound`); the wake is below `l->lock` in the lock order + does not sleep, so it composes with the `c->lock` the async path holds (`CqFlagTracksCq` / `NoMissedCqWake`). |
-| `Reap` | **Loom-3**: userspace CQ-head bump (native API at Loom-6) + the kernel container reclaim `kernel/loom.c::loom_reap_terminal` (run by `loom_enter` after the wait) | userspace consumes a CQE; permitted post-teardown for already-posted CQEs. The kernel reaps terminal-op containers (clunk pin + free) outside `l->lock`. |
+| `Reap` | **Loom-3**: userspace CQ-head bump (native API at Loom-6) + the kernel container reclaim `kernel/loom.c::loom_reap_terminal` (run by `loom_enter` after the wait) | userspace consumes a CQE; permitted post-teardown for already-posted CQEs. The kernel gives terminal ops back to the ring's `op_free` in the hold that unlinks them, and releases their pins outside `l->lock`. |
 | `Teardown` | **Loom-3**: `kernel/loom.c::loom_free` quiesce → `kernel/9p_client.c::p9_client_abandon_async` (the #845 Tflush-on-abandon, #898); the session-death CQ-waiter wake is realized at **Loom-4b** (`client_mark_dead_locked` posts an error CQE per in-flight async op → `loom_post_cqe` → wake); **Loom-4c** realizes the SQPOLL-kthread teardown: `loom_free` JOINS the kthread FIRST (set `sqpoll_stopping` + wake `sqpoll_park` + spin `sqpoll_exited` + `thread_free`) before the quiesce, then makes the spec's `Teardown`-wakes-the-wait-list action LITERAL via `poll_waiter_list_wake(&l->cq_waiters)` | quiesce every in-flight async op before freeing the ring Burrow: under the client's `c->lock`, drop the tag's registration (no future `on_complete`) + Tflush (a late reply is discarded ownerless); then clunk the pin + free the container; free the loom last (`NoStaleCompletion`). At **Loom-4b/4c** `NoStrandedWaiter` holds **vacuously**: a `loom_enter` caller holds a loom ref for its whole duration, so `loom_free` cannot run while a CQ-waiter sleeps; and `KObj_Loom` is per-Proc + non-transferable, so all concurrent ENTERs are sibling threads that group-terminate together (`SLEEP_INTR`). The SQPOLL kthread holds no loom ref and is joined by the explicit `sqpoll_exited` handshake, not the wait-list. |
 | `CqWaitRegister` / `BuggyCqWaitCheck` / `BuggyCqWaitRegisterLate` | **Loom-4b**: `kernel/loom.c::loom_wait_for_completions` (driven by `loom_enter`) — install a `poll_waiter` on `l->cq_waiters` AND re-sample `loom_cq_ready` in one `l->lock`-held step (register-then-observe), then `sleep(&r, loom_cqw_cond, &pw)` (death-interruptible, #811) | the `ENTER` waiter (`min_complete >= 1`) that finds a sibling holding the reader role blocks for completions; the cross-lock flag is the wait-list hook (`pw->ready`). `BuggyCqWait*` model the check-before-register order (the bug `CqFlagTracksCq` forbids). |
 | `CqWaitCommitOrSleep` | **Loom-4b**: the `loom_cqw_cond` flag read in `sleep()` -- `loom_fanin_cond` over the CQ hook and every client hook when anything is in flight (the fan-in, 2026-10-06; the client half is `loom_role.tla`), entered only while `l->drive_gen` has not moved since the loop top -- + the `loom_cq_ready >= min_complete` / `async_inflight == 0` give-up arms in `loom_wait_for_completions` | the evaluate point: flag set -> return; nothing more can complete -> return; else sleep on the CQ wait-list. The wake co-fires with `PostCqe` (`loom_post_cqe` walks the wait-list after publishing) (`NoMissedCqWake`). |
@@ -1433,7 +1485,7 @@ resolution maps onto the existing actions + invariants (the Loom-3 precedent):
 
 | Spec action / invariant | Loom-6a source location | Notes |
 |---|---|---|
-| `UserRegister(obj)` → `reg` slot | `kernel/loom.c::loom_register_buffers` / `loom_resolve_buf` | the registered-buffer TABLE is a second concrete realization of the abstract `reg` slot: `vma_lookup` → one writable anon Burrow → `burrow_ref` the pin + snapshot the contiguous-direct-map kva + len; all-or-nothing install (resolve under `p->vma_lock`, swap under `l->lock`, unref displaced outside both). |
+| `UserRegister(obj)` → `reg` slot | `kernel/loom.c::loom_register_buffers` / `loom_resolve_buf` | the registered-buffer TABLE is a second concrete realization of the abstract `reg` slot: `vma_lookup` → one writable anon Burrow → `burrow_ref` the pin + snapshot the contiguous-direct-map kva + len; all-or-nothing install (resolve under `p->as->lock`, swap under `l->lock`, unref displaced outside both). |
 | `Consume(o)`: `sqe_arg ∈ ValidArgs` + pin `reg` | `kernel/loom.c::loom_submit_payload` (was `loom_submit_rw`; generalized at 6b-1) | the submit gate: resolve + pin the file handle (`spoor_ref`) AND the registered buffer (an independent `burrow_ref`) together under `l->lock`; bounds-check the `[buf_off, buf_off+len)` slice against the KERNEL snapshot (`ActedArgValidated` — an OOB slice is `arg_bad` → rejected); rights-gate (the *builder* + the *required right* are opcode-selected: WRITE→`RIGHT_WRITE`, every read-shaped op→`RIGHT_READ`). |
 | `Dispatch(o)`: act on `snap_arg` + `snap_obj` (`ArgPinnedToSnapshot` + `ObjPinnedToSnapshot`) | `kernel/loom.c::loom_build_read`/`write`/`readdir`/`readlink`/`getattr`/`statfs` | the builder reads only the op's submit-time snapshot (`op->op_fid`/`op_offset`/`op_count`/`buf_kva`) under `c->lock`; WRITE reads the pinned buffer slice; never re-reads the shared SQE fields, never re-resolves `buf_idx`. |
 | `PostCqe(o)`: no re-resolve (`ObjPinnedToSnapshot`) | `kernel/loom.c::loom_payload_result` in `loom_async_complete` | the read-shaped ops copy the reply INTO the pinned buffer (`min(reply_len, op_count)`, under `c->lock`): READ/READDIR/READLINK stream bytes; GETATTR/STATFS copy the fixed `struct p9_attr`/`p9_statfs` (the Loom output ABI, `_Static_assert`-pinned). The result is the byte count; the pin is never re-resolved at completion. |
@@ -1542,7 +1594,7 @@ Liveness: TLC-clean (`EventuallyTerminal`, `ALLOW_TEARDOWN = FALSE`) — 1633 st
 
 | Spec action | Source location (Loom-5 impl, #909) | Notes |
 |---|---|---|
-| `UserProduce(o, ms)` / `Consume` | `kernel/loom.c::loom_submit_one` (the `LOOM_SQE_MULTISHOT` flag in `loom_sqe.flags`) | a multishot SQE is admitted once: the I-30 pin (`spoor_ref`) + tag are taken at submit and held for the WHOLE stream (released at the terminal). |
+| `UserProduce(o, ms)` / `Consume` | `kernel/loom.c::loom_submit_one` (the `LOOM_SQE_MULTISHOT` flag in `loom_sqe.flags`) | a multishot SQE is admitted once: the I-30 pin (`spoor_ref`) + tag are taken at submit and held for the WHOLE stream (released at the terminal). So is its op, one of the `cq_entries` the ring was made with: with none free the SQE is not consumed. The model has no such limit; the code admits less than it, never more, and a stream's progress needs no free op. |
 | `ReplyArrives` / `PostShot` | `kernel/loom.c::loom_async_complete` (the multishot branch: post a `LOOM_CQE_MORE`-set CQE, RE-ARM the op instead of reaping it) | each non-terminal reply posts a MORE CQE under `l->lock` (no sleep) and re-issues the request; the pin is reused, never re-resolved (`ObjPinnedAcrossShots`). |
 | `PostTerminal` | `kernel/loom.c::loom_async_complete` (the terminal branch: clear MORE, move to terminal, reap the container) | the terminal reply (EOF / error / cancel) posts the MORE-clear CQE + ends the stream (`ExactlyOneTerminal`, `TerminalEndsStream`); back-pressure holds it on a full CQ. |
 | `Teardown` | `kernel/loom.c::loom_free` quiesce + `p9_client_abandon_async` | an armed multishot op is quiesced (no late shot) — the #898 / #845 path, now covering a re-armable op (`NoStaleAfterTeardown`). |
@@ -1582,7 +1634,7 @@ Liveness: TLC-clean (`EverySubmittedPosts`) — 1505 states.
 | Spec action | Source location (Loom-5 impl, #909) | Notes |
 |---|---|---|
 | `Submit` / `Start` | `kernel/loom.c::loom_submit_one` (the `LOOM_SQE_LINK` / `LOOM_SQE_DRAIN` flags) + the admission gate | a linked successor is held until its predecessor's terminal CQE; a drain barrier until all prior terminal (`LinkOrdered` / `DrainOrdered`). |
-| `Complete` / `CancelVictim` | `kernel/loom.c::loom_async_complete` (on a link member's terminal CQE: dispatch the next link, or cancel the chain) | a non-ok link member cancels its successors, each posting one -ECANCELED CQE (`EveryDoneOpPosted` / `NoOrphanCancel`); no successor strands (`EverySubmittedPosts`). |
+| `Complete` / `CancelVictim` | `kernel/loom.c::loom_async_complete` (on a link member's terminal CQE: dispatch the next link, or cancel the chain) | a non-ok link member cancels its successors, each posting one -ECANCELED CQE (`EveryDoneOpPosted` / `NoOrphanCancel`); no successor strands (`EverySubmittedPosts`). The code cancels in two steps: `LOOM_CHAIN_CANCELLING` from the claim until the CQE is posted, and HELD again when the ring had no room after all. No entry goes back to the ring while one is in that state, so the failed predecessor is still there for the next try. |
 | the four `BUGGY_*` flags | (none — disciplines the impl upholds) | link-ordering; drain-ordering; a-cancelled-op-still-posts-a-CQE; the-cancel-actually-fires (no strand). |
 
 cfgs run with `-deadlock`; each module's `Done` self-loop keeps the
@@ -1657,6 +1709,12 @@ C6 (spec-first) adds identity: `pidtid`, the threads whose tid is the pid
 | `ExecClaim(s)` with `BUGGY_PID_AT_CLAIM` | (none -- the execer taking the pid in the claim's hold, while the old main may still be linked and live) | `thread_reap_buggy_pid_at_claim` violates `PidNamesOne` |
 | `WaitPid` (C1: frees only the Proc, once the count read under the zombie's thread lock is zero) | `kernel/proc.c::wait_pid_for`: after `proc_unlink_child`, waits for `thread_count == 0` read under the zombie's `threads_lock`, then `proc_free` | `ProcFreedLast`, `EventuallyReaped`; `thread_reap_buggy_waitpid_unlocked` (a bare load of the count) violates `ProcFreedLast` |
 
+2026-12-14 (vote M87): `thread_release`, under `AdmitFree`'s `thread_free_unlinked` and every
+joiner's and creator's free, refuses a thread a run tree has taken that has not exited
+(`Thread.queue_mark`) instead of walking the run trees for it. The model's frees are the
+resume path's and the creator's of a thread never admitted, neither of which a run tree has
+held, so no action changes; its cfgs re-ran with the batch's TLC (thyla-pi (Raspberry Pi 5), TLC 2.19, the checker's flags `-workers 1 -deadlock -lncheck final`, 2026-12-14): thread_reap.cfg clean, 9494 distinct states, the checker's pin, and each of its 14 buggy cfgs reports the property the checker names.
+
 What the model does not see, so the green reads no larger: two Procs (the
 one-thread-lock-per-CPU rule, which the kernel asserts under KERNEL_TESTS), the
 death-wake walk itself (`death_wake.tla`), CPUs (the reaper running before its CPU
@@ -1696,7 +1754,7 @@ hangup's two (`hangup_no_wake_writer`, `hangup_takes_bytes`).
 
 | Spec action | Code site | Invariant pinned |
 |---|---|---|
-| `ReadDrain` / `ReadEof` / `ReadSleep` | `kernel/pipe.c::pipe_read` (drain under the pipe lock; EOF when write end closed or hung up + ring empty; sleep on the ring's poll list otherwise, `pipe_block_locked`) | a reader sleeps only when the ring is empty AND the write end is open |
+| `ReadDrain` / `ReadEof` / `ReadSleep` | `kernel/pipe.c::pipe_read` (drain under the pipe lock; EOF when write end closed or hung up + ring empty; sleep on the ring's poll list otherwise, `poll_block_locked`) | a reader sleeps only when the ring is empty AND the write end is open |
 | `WriteAppend` / `WriteEpipe` / `WriteSleep` | `kernel/pipe.c::pipe_write` (append under the lock; `-T_E_PIPE` when the read end is closed or the write end hung up, with the synthetic `pipe` note except on the CNBFRAME arm; sleep when full) | a writer sleeps only when the ring is full AND the read end is open |
 | `CloseRead` / `CloseWrite` | `kernel/pipe.c` close paths (wake the OPPOSITE side's sleepers on every close) | the buggy cfgs prove dropping any close-wake edge strands a sleeper |
 | `HangupWrite` (P3b; `writeOpen` tracks the held end) | `kernel/pipe.c::pipe_hangup_write` (write_eof under the lock, then the one wake; no ref drop) + both write arms refusing on `write_eof` | `NoStuckWriter` (`hangup_no_wake_writer`: a hangup that wakes readers only strands a writer) + the action property `NoByteAfterEof` (`hangup_takes_bytes`) |
@@ -1760,7 +1818,7 @@ on_cpu handoff, stealing, and `Place`. TLC-green (2-CPU + 3-CPU cfgs).
 
 `SYS_YIELD` (#33) adds NO spec change: `sched_yield_hint`'s dispatch path IS
 `StartSwitch(kind="yield")`, and its fast path (skip `sched()` when the only
-local tree occupant is the pinned idle — the TI-4c `cpu_has_surplus_for_kick`
+local tree occupant is the pinned idle — the `cpu_has_queued_work` head
 peek) is a model *stutter* (no state change), trivially within the envelope.
 
 Pre-commit gate: `sched_alpha.cfg` + `sched_alpha_3cpu.cfg` clean on any
@@ -1787,7 +1845,7 @@ the KERNEL mechanism; the warden is the implicit actor driving Confer/Revoke.
 |---|---|---|
 | `Confer(d, N, A)` | `kernel/allowance.c::proc_confer_allowance` (the warden's set-once-at-spawn grant) | the conferred set ⊆ node (ConferredWithinNode — the warden's grant policy) |
 | `CreateBegin(d, r)` | `kernel/allowance.c::allowance_permits` (the lock-free gate) at `kernel/syscall.c::sys_{mmio,irq,dma}_create_handler` | the gate check: r ∈ allowance |
-| `CreateCommit(d)` | `kernel/allowance.c::allowance_handle_alloc` (re-check `revoked` under `allowance->lock` then `handle_alloc`) | HandlesWithinAllowance — the revoke-vs-create race loses nothing |
+| `CreateCommit(d)` | `kernel/allowance.c::allowance_handle_alloc` (re-check `revoked` under `allowance->lock` then `handle_alloc`; a revoked allowance aborts with `-T_E_ACCES`, an answer the model does not carry) | HandlesWithinAllowance — the revoke-vs-create race loses nothing |
 | `Revoke(d)` | `kernel/allowance.c::proc_revoke_allowance` (set `revoked`) + the caller's `proc_group_terminate` | RevokedFullyCleared — the handle-axis teardown |
 | (rfork inherit) | `kernel/allowance.c::allowance_clone_into` (in `rfork_internal`) | AllowanceWithinConferred — a child is never broader than its parent |
 
@@ -1817,7 +1875,9 @@ BEFORE the impl (spec `6db71fa`).
 |---|---|---|
 | `Admit(o)` | `kernel/loom.c::loom_submit_one` -> `p9_client_submit_async` (an async op goes in-flight) | (the op holds a tag; only on a live session) |
 | `ReplyComplete(o)` | `kernel/9p_client.c::demux_frame_locked` -> `loom_async_complete` -> `loom_post_cqe` (the #841 demux + the CQE post, one `c->lock` step) | (the ok terminal) |
-| `SessionDies(devgone)` | `kernel/9p_client.c::client_mark_dead_locked(c, true)` (each in-flight async op `on_complete(-P9_E_NODEV)`) -- reached automatically via `reader_recv_frame` returning `0` (peer-gone EOF) at the 3 reader sites, or explicitly via `p9_client_mark_devgone` | DeathResultFaithful (the devgone reason -> `err_devgone`), SessionDeathCompletes (no op left in-flight) |
+| `SessionDies(devgone)` | `kernel/9p_client.c::client_mark_dead_locked(c, true)` (each in-flight async op `on_complete(-P9_E_NODEV)`) -- `ReaderSeesEof`: `reader_recv_frame` returning `0` (peer-gone EOF) at the 3 reader sites; `SenderRefused`: a send refused with `P9_TRANSPORT_HUNGUP` at the 6 send sites; or explicitly via `p9_client_mark_devgone` | DeathReasonFaithful (whoever meets it), DeathResultFaithful (the devgone reason -> `err_devgone`), SessionDeathCompletes (no op left in-flight) |
+| `PeerGoes` | `kernel/srvconn.c::srvconn_teardown` (both rings' EOF in one critical section), a pipe's last reader closing | (the client has not noticed yet) |
+| `LateSubmit(o)` | `p9_client_submit_async`'s `c->dead` arm: completes at once with `client_death_status_locked` | DeathResultFaithful |
 | `SessionDies(transport)` | `client_mark_dead_locked(c, false)` (the existing ~8 protocol/error sites + `reader_recv_frame` returning `-1`) | DeathResultFaithful (a transport death -> `err_transport`, the unchanged `-EIO`) |
 | `LateReply(o)` (buggy double) | the impl forecloses it: `demux_frame_locked` drops the tag's registration BEFORE completing, so a late reply on a death-completed op dispatches OWNERLESS (no 2nd CQE) | NoDoubleTerminal |
 | `Reap(o)` | userspace advances `cq_head` | (drains the CQ) |
@@ -1828,7 +1888,9 @@ reply-vs-death race), DevgoneOnlyFromDevgoneSession, ResultSetIffTerminal,
 ViaDeathImpliesDead + the `EventuallyTerminates` liveness witness.
 
 Pre-commit gate: `loom_devgone.cfg` clean GREEN + `loom_devgone_liveness.cfg` +
-the 3 buggy cfgs (`loom_devgone_buggy_drops_reason` [-> DeathResultFaithful: the
+the 5 buggy cfgs (`loom_devgone_buggy_sender_generic` [-> DeathReasonFaithful: a send
+that meets the death first] / `loom_devgone_buggy_late_submit` [-> DeathResultFaithful:
+an op after the death] / `loom_devgone_buggy_drops_reason` [-> DeathResultFaithful: the
 pre-step-4 behavior masking devgone] / `loom_devgone_buggy_leaks_inflight` [->
 SessionDeathCompletes: an op hangs past removal] / `loom_devgone_buggy_double` [->
 NoDoubleTerminal]) confirmed failing on any change to the death-reason threading,
@@ -1901,7 +1963,7 @@ a role wake and a readiness wake each reach the sleeping ENTER.
 |---|---|---|
 | `Start(s)` / `Elect(s)` | `kernel/9p_client.c::client_wait`: entry clears `sending`; the loop top returns on `done`, elects on `!c->reader_active` (`be_reader = false`), else clears a stale `be_reader` (F7) and sleeps on `rpc->rendez` (`rpc_wait_cond`) | sending is folded into `Start`: the handoff skips a sender, and a sender self-elects on arrival |
 | `ReadFrame(s, o)` | `client_wait`'s reader loop: `reader_recv_frame` + `demux_frame_locked`; its own reply ends the loop, then `reader_active = false` and `client_handoff_reader_locked(c, rpc)` in the same `c->lock` hold | |
-| `StopReader(s)` | the reader's recv unwound at a frame boundary (`stop_unwound`): release, hand off, `client_debug_stop_park` -- one `c->lock` hold | stands for every early departure: a caught note (`noteintr`), a death-interrupted recv (the reader loop's `client_self_dying()` break), the send path's one-frame self-pump (`client_pump_or_park_locked`) |
+| `StopReader(s)` | the reader's recv unwound at a frame boundary (`stop_unwound`): release, hand off, `client_debug_stop_park` -- one `c->lock` hold | stands for every early departure: a caught note (`noteintr`), a death-interrupted recv (the reader loop's `client_self_dying()` break), the send path's self-pump (`client_pump_or_park_locked`). The self-pump of a back-pressured frame first waits holding the role for a reply's bytes or room for the frame (`client_room_or_reply_locked`, votes M65/M66): that is `reading` -- its reply hook on the readiness list catches every arrival, as the recv's wait does -- and its departure unread on room, a death, a stop or (before the session is OPEN, vote M70) the transport's deadline is this action (release + handoff in one `c->lock` hold; the lapse also latches the still-private client dead) |
 | `StopWaiter(s)` / `Resume(s)` | `client_wait`'s stop arm: a designee re-hands off (`be_reader` cleared), then `client_debug_stop_park` sets `rpc->stop_parked` under `c->lock` and clears it when the park returns | the non-reader sleep unwinds on a stop (`stop_unwinds`) to reach the arm. The designee branch also stands for F6 (a dying designee hands the role on at the loop top) and the caught-note bounce after the non-reader sleep: each leaves without parking, which is a park whose resume never comes |
 | `Handoff(...)` | `client_handoff_reader_locked`: designate a not-done, not-designated, sync, not-`sending`, not-`stop_parked` op and wake it; else `if (!c->reader_active && c->role_waiters) poll_waiter_list_wake(&c->role_waiters_list)` | the spec takes ANY candidate (the code: the lowest tag) |
 | `ServerReply(o)` | the server's reply reaching the client's stream; the backend walks its readiness list after the fill (`srvconn` `cn->poll_list`; the pipe's poll list) | a SET over-approximates the FIFO |
@@ -1909,7 +1971,7 @@ a role wake and a readiness wake each reach the sleeping ENTER.
 | `EnterScan(c)` / `EnterRead(o)` | `p9_client_reader_pump_ready`: under `c->lock`, dead -> DEAD, `reader_active` -> BUSY, `!recv_ready` -> IDLE; else take the role, read what is waiting (`recv_now`, never sleeping) toward one frame + demux it if whole, release, `client_handoff_reader_locked(c, NULL)` | `BUGGY_UNREADY_PUMP` = the old `pump_once`, which took a free role whatever the stream held A frame found in part stays with the client (`rx_got`) and the pump is IDLE: below the model's grain, whose wire holds whole frames -- the part is a frame not yet waiting, whose rest walks the readiness list like any arrival (2026-10-06, S-3). |
 | `EnterScanned` / `EnterHooked` | the end of the scan loop / of the hook loop | |
 | `EnterHook(c)` | `p9_client_reader_hook` under `c->lock`: dead -> `-P9_E_IO`; held -> the role list (`role_waiters++`); free -> `recv_ready(pw)` registers on the backend's readiness list with its sample: ready -> unregister, 0 (scan again); else hooked | one hook per client: `BUGGY_READY_HOOK_WHEN_HELD` hooks readiness for a held role |
-| `EnterCqReg` | `poll_waiter_list_register(&l->cq_waiters, &pw)` + the `do_sleep` sample under `l->lock` (`loom.tla`'s `CqWaitRegister`), which also requires `l->drive_gen` to equal its loop-top sample | the generation is outside the model: a completion read by another thread posts its CQE before it records a re-arm or a chain gate (OPEN-BUGS 2026-10-06 16:20Z), and a sibling thread's submit links an op on a client the waiter has not hooked (the S-1 self-audit finding; `loom_enter_sees_a_sibling_submit`); the model has none of the three, so every op link and re-arm claim bumps it too |
+| `EnterCqReg` | `poll_waiter_list_register(&l->cq_waiters, &pw)` + the `do_sleep` sample under `l->lock` (`loom.tla`'s `CqWaitRegister`), which also requires `l->drive_gen` to equal its loop-top sample | the generation is outside the model: what a driver was refused for (a slot, an op, a held-op entry) can come back between its look and its sleep, also by the program's own reaps, which an ENTER reports (`loom_note_reaps`), and a sibling thread's submit links an op on a client the waiter has not hooked (the S-1 self-audit finding; `loom_enter_sees_a_sibling_submit`); the model has none of these, so every op link, re-arm claim and thing that comes back bumps it too |
 | `EnterSleep` | `loom_fanin_sleep`: `sleep()` over the CQ hook and every client hook on one Rendez (`loom_fanin_cond`: any flag set); a PARTIAL set (more clients than `LOOM_FANIN_MAX`) `tsleep`s with the 10 ms rescan instead | poll.c's `poll_cond_any_flagged` shape. The SQPOLL kthread's park (`loom_sqpoll_fanin_park`) adds stop and an `sq_tail` / `cq_head` move to the cond |
 | `EnterUnhook` | `poll_waiter_list_unregister(&pw)` + `p9_client_reader_unhook` for each client (then the pins' clunk) | |
 
@@ -2008,6 +2070,75 @@ TLC 2026-10-07, `-workers 1 -lncheck final`. Checker: `specs/check-tag-pool.sh`
 `.abandon_flush_fits_full_share` + `9p_session.flush_headroom_grows_table`
 (`FlushAlwaysFits`), `.async_share_leaves_sync_tags` + `.async_full_tag_pool_is_eagain`
 (the async share).
+
+## fid_table.tla — the 9P fid table: a walk that finds it full waits while a reply is owed, else ENFILE (2026-11-25; model-first; reworked at the round-1 audit; KClose's fairness dropped at round 2, every count unchanged; remodelled 2026-12-15 for FT-3, below)
+
+Written before the code for `dec-2026-11-25-fid-table` (ARCH 21.12, votes
+M50 + M52), because the defect is a liveness failure: one process filled a
+session's fid table, exited, and no walk got a slot again (its closes' slots
+stayed reserved, and nothing read their Rclunks). One session, slots counted
+(`9p_client.tla` owns fid identity, I-11; `tag_pool.tla` the tags). Three sync
+issuers (walk, hold at will, use, close without waiting). A reservation is
+staged (built, not pushed: the sender stopped or back-pressured) or on the
+wire; a staged request killed is taken back with no frame. Replies are read
+only while a reader is active; a waiting walk elects itself reader and blocks
+in the transport until a frame arrives. `Cap = 2`. The round-1 audit's F1 (a
+waiter reading with every reservation off the wire never sees the take-back)
+added the staged states and `BUGGY_PUMP_STAGED`; its F5 dropped the Loom issuer
+(Loom walks run only on private sessions, where READY holds a walk back while
+a slot is owed).
+
+| Spec action | Implementation site |
+|---|---|
+| `Take(s)` | `p9_session_send_walk` / `_walkgetattr`'s `slot_reserve` (the slot starts `slot_unsent`), behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr` |
+| `WPush(s)` / `CPush(s)` | `client_send_flow`'s whole-frame push (before a pending stop parks it) or `p9_client_submit_async`'s, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
+| `WTakeBack(s)` / `CTakeBack(s)` | `CLIENT_SEND_NEVER` -> `client_take_back_unsent_locked` (`abort_unsent` frees a walk's slot; `retract_unsent` re-binds a Tclunk's fid) + a progress signal; `KClose(s)` the closer kthread's Tclunk for the handed fid |
+| `Refuse(s)` | `client_await_slot_locked`'s `P9_SLOT_FULL` -> `-P9_E_NFILE`; `BUGGY_REFUSE_AT_ONCE` = the as-built `return -1` -> `-P9_E_IO` |
+| `Recv(s)` | `P9_SLOT_OWED` -> `client_pump_or_park_locked` (reader when none is active); with `P9_SLOT_STAGED` the waiter parks (`client_park_for_progress_locked`); `BUGGY_PUMP_STAGED` pumps on STAGED too |
+| `ReplyWalk(s)` | `slot_bind` / `clear_outstanding` -> `slot_release` |
+| `Close(s)` / `ReadClunk(s)` | `p9_client_clunk_nowait` / `_async` (send-time unbind + reserve) / the ownerless Rclunk arm of `demux_frame_locked` |
+| `Use(s)` / `UseDone(s)` | any sync op on a bound fid (its thread waits, so reads) |
+
+| Cfg | Verdict | States |
+|---|---|---|
+| `fid_table.cfg` | clean: TypeOK, SlotsFit, ReserveHolds; WalkProgress, Truthful, NeverShrinks (two exempt walkers: an exempt ENFILE is reachable) | 6351 distinct (FT-2's: 1002) |
+| `fid_table_reserve.cfg` | clean, the same checks with one exempt walker (two that are not exempt can reach the reserve) | 4765 distinct |
+| `fid_table_buggy_refuse_at_once.cfg` | WalkProgress violated (the as-built kernel: EIO whenever full, nothing read) | 6358 distinct (FT-2's: 957) |
+| `fid_table_buggy_wait_no_read.cfg` | WalkProgress violated (a waiter that does not read waits on replies nobody reads) | 4797 distinct (FT-2's: 957) |
+| `fid_table_buggy_pump_staged.cfg` | WalkProgress violated (a waiter reads with the only reservation staged; the take-back sends no frame) | 7015 distinct (FT-2's: 1137) |
+| `fid_table_buggy_enomem_while_owed.cfg` | Truthful violated (ENOMEM for want of a chunk while a reply is owed) | 34 distinct |
+| `fid_table_buggy_no_reclaim.cfg` | Truthful violated (ENFILE while the kernel parks or queues a fid it will give back) | 227 distinct |
+| `fid_table_buggy_no_reserve.cfg` | ReserveHolds violated (a walk from a Proc that is not exempt takes the reserve) | 71 distinct |
+| `fid_table_buggy_wait_on_tcb.cfg` | WalkProgress violated (the cap's wait at the reserve boundary: two exempt walks that overlap forever hold a walker that is not exempt; vote M95) | 6917 distinct |
+
+**The FT-3 remodel (2026-12-15, ARCH 21.12 parts 3 to 7, votes M76/M77), before its code.** The table grows `Chunk` slots at a time up to `Cap` at the reservation (`alloc`, never shrinking); a walker's limit is `Cap`, or `Cap - Reserve` unless it is in `Exempt`; a close may PARK its fid (the dir-fid cache, the image cache: bound, charged to nobody, `parked`), and a walker with no slot reclaims them all (`Reclaim`, one pass: their Tclunks on the wire, `kclN` or `kclX` by the reclaiming walker's class, read by `KReadN`/`KReadX`). At the reserve boundary (vote M95) a walker that is not exempt waits only while a request of its class is owed or queued (`ReservedNE`, `QueuedNE`), needs one reclaim pass while it waits, its own or another walk's (`swept`, set for every waiting walk by any pass), and otherwise refuses; `AtReserve` picks `Truthful`'s weaker ENFILE clause there, and `BUGGY_WAIT_ON_TCB` restores the cap's wait, which the first clean run of this remodel showed two overlapping exempt walks can hold forever. A taken-back Tclunk is QUEUED to the closer (`kbound`, sent by `KClose` under weak fairness: FID-LIFECYCLE section 9's claim, assumed) or LEAKED when no queue entry could be had. `Grow` and `NoMem` (ENOMEM) are the chunk's two outcomes. Fairness: one strong-fairness condition over a waiter's exits (`Exit`: Take, Refuse, NoMem -- each ends the wait), weak fairness on `Grow` and `Reclaim` (the header argues why neither flickers forever with no exit enabled); one strong condition per action, 25 in all, made TLC's tableau too large to build in a 2.5 GB heap. `Truthful` is an action property on the refusals; `ReserveHolds` an invariant. Cfgs: 3 walkers, `Cap = 2`, `Chunk = 1`, `Reserve = 1`, `MaxParked = 1`, two of them exempt (`fid_table.cfg` and the cfgs built on it) or one (`fid_table_reserve.cfg`, `no_reserve`): with one exempt walker the reserve keeps the others to one slot, so an exempt walker never meets a full table; with two, only one walker is held to the reserve, so nothing can break it. A first cut with 4 walkers, `Cap = 4`, `Reserve = 2` and one exempt walker left its exempt ENFILE unreachable (a probe said so) and its liveness check unfinished after an hour (193,430 states). Reachability probes (throwaway, run beside it): ENOMEM, ENFILE at the reserve boundary, an exempt ENFILE, the table fully grown, a reclaim, a wait on a reclaimed Tclunk, a wait on the closer, a leaked fid, a boundary ENFILE while an exempt reply is owed, a boundary ENFILE with a fid parked again after the walk's pass, and a boundary wait on another such Proc's request are each reached (their `Never*` invariants or action properties violated). The per-Proc share and the account's count are outside the model: the share refuses before the table is read and waits for nothing. Code sites land with FT-3's code: `Grow` (the chunk at the reservation), `NoMem`, `Reclaim` (the dir-fid cache, then idle image entries on the session), `Park` (the hand-overs that uncharge the binder), the closer's queue counted as owed, and the class each reservation records.
+
+The FT-3 code sites (FT-3a1 to FT-3a3, 2026-12-15):
+
+| Spec action / term | Implementation site |
+|---|---|
+| `Grow(s)` | `p9_session_fid_room` -> `fid_grow` (a non-sleeping chunk under `c->lock`, at the reservation) |
+| `NoMem(s)` | `p9_session_fid_room`'s `P9_SLOT_NOMEM` (no chunk, and `slot_wait` finds nothing reserved or queued) -> `-P9_E_NOMEM` |
+| `Limit(s)` / `AtReserve(s)` | `slot_room`'s limit (`P9_SESSION_FIDS_MAX - P9_FID_RESERVE` for a Proc that is not exempt) / `p9_session_at_reserve` |
+| `ReservedNE` / `QueuedNE` | `p9_session.n_reserved_nonexempt` (each reservation's `slot_exempt`) / `n_queued_nonexempt` (the slot's `queued_ne` bit) |
+| `Park(s)` | `dev9p_close` -> `p9_client_dirfid_put` (one hold of `c->lock`: the Dev's table entry and handover PARK, the slot's `parked` bit, the binder uncharged); the last reference of a file only the image cache still keeps (`spoor_keep`, vote M110) -> `Dev.handover` -> `p9_client_fid_keep` (KEEP; the fid is given back once the image is idle) |
+| `Reclaim(s)` | `client_await_slot_locked`'s pass -> the client's `reclaim` hook (`attached_reclaim` -> `dev9p_reclaim`: `image_cache_reclaim_dev`, then every parked dir fid, `p9_client_dirfid_drain`), Tclunks in the walk's class; `swept` = a pass begun since the walk asked gave a fid back (`c->reclaim_gave`). The model's pass is one step; the code's is not, so a session runs one at a time (`c->reclaiming`), and a walk is refused only once one begun since it asked has ended (`c->reclaims`); beside another walk's pass it still takes a free slot and reads an owed reply (`Take`, `Recv`). A slot held for a walk to come (`n_held_slots`) is one more bound fid here: in use, and waited for by nobody |
+| `CTakeBack(s)` -> `kbound` | `p9_attached_defer_close` / the orphan sink -> handover QUEUE (the `queued` bit); a take-back of the closer's own Tclunk queues it again (`clunk_queued`) |
+| `KClose(s)` | the closer's `p9_client_clunk_async_for`: its build clears the bit; a Tclunk never sent -> `p9_client_fid_unqueue` + a progress signal |
+| `Queued` in `Refuse`/`Recv` | `slot_wait(s, reserved, queued)`: a queued fid alone is `P9_SLOT_STAGED` (park for the closer's push), never `FULL` |
+
+Witnesses: `9p_fid_table.handover`, `9p_client.full_fid_reclaim_rescues_walk` (one pass at the boundary;
+the control is refused at once), `9p_client.full_fid_reclaim_one_pass_at_boundary` (no second pass at the
+boundary once one gave a fid back, the walk's own or another's), `9p_client.full_fid_reclaim_no_repeat`
+(a pass that gave nothing back is not repeated without a wait or a park),
+`9p_client.dev9p_reclaim_clunks_parked`, `image.reclaim_dev_takes_only_its_idle`,
+`image.reclaim_counts_what_it_closes`, `dev9p.image_keeps_charge_while_open`.
+
+TLC 2026-11-25, `-workers 1 -lncheck final`; the FT-3 remodel 2026-12-15 on thyla-pi (Raspberry Pi 5), the same flags. Checker: `specs/check-fid-table.sh`
+(verdicts by name, counts pinned; negative control: a wrong clean pin and the
+clean cfg listed as buggy each fail it). Regressions: the kernel tests
+`9p_client.full_fid_*` (`full_fid_staged_slot_parks` is `BUGGY_PUMP_STAGED`'s)
+and the device witness `ls-fid-table`, red on the as-built kernel.
 
 ## net_poll.tla — net-6b (the dev9p.poll readiness bridge); rewritten for #98 (the SAMPLE/ARM split, 2026-09-28; spec-first re-enabled, model-first)
 
@@ -2310,7 +2441,7 @@ Spec action ↔ impl mapping (OWED — the impl lands across Weft-2..7; the plan
 sites, from the spec header):
 
 - `RebindFlowCap` ↔ a clunk + reuse / revoke-rebind of the `/net` data fid (the flow cap binding) — the `loom.tla` `UserRegister` analog.
-- `Register` ↔ `SYS_LOOM_REGISTER` of a payload page within the per-flow shared Burrow (the I-30 buffer pin) — Weft-2 (cross-Proc Burrow-share) + Weft-6 (the per-flow binding). The per-flow ring registration is **Weft-6a-2**: `SYS_WEFT_SHARE` (`kernel/syscall.c::sys_weft_share_for_proc`) takes the I-30 **registration pin** (`kernel/weft.c::weft_share_register` → `burrow_ref`) + mints the kernel-scoped `share_id`; `SYS_WEFT_MAP` (`sys_weft_map_for_proc` → `weft_map_claimed`) claims it (`weft_share_claim`, consume-once) and `burrow_share_into`s the ring into the guest, recording the binding in `dev9p_priv->weft`. The **netd side** that supplies the registered ring is **Weft-6b-1**: `usr/netd/src/server.rs::h_weft` (dispatched on `P9_TWEFT`) → `Net::weft_ensure(N)` lazily `SYS_BURROW_ATTACH`es the per-flow ring, writes its geometry mirror (`libthyla_rs::weft::init_ring`), and `SYS_WEFT_SHARE`s it — one ring + one `share_id` per flow, idempotent on a repeat `Tweft`; the kernel's claim then realizes the guest-side map above.
+- `Register` ↔ `SYS_LOOM_REGISTER` of a payload page within the per-flow shared Burrow (the I-30 buffer pin) — Weft-2 (cross-Proc Burrow-share) + Weft-6 (the per-flow binding). The per-flow ring registration is **Weft-6a-2**: `SYS_WEFT_SHARE` (`kernel/syscall.c::sys_weft_share_for_proc`) takes the I-30 **registration pin** (`kernel/weft.c::weft_share_register` → `burrow_ref`) + mints the kernel-scoped `share_id`; `SYS_WEFT_MAP` (`sys_weft_map_for_proc` → `weft_map_claimed`) claims it (`weft_share_claim_offered`, consume-once, and only for the Proc that made the share: WHO may claim is not modelled, `Init` takes the share as already in both, so that rule is prose and the tests `9p_srvconn_transport.weft_maps_the_servers_share` and `sys_attach_9p.claims_no_share`) and `burrow_share_into`s the ring into the guest, recording the binding in `dev9p_priv->weft`. The **netd side** that supplies the registered ring is **Weft-6b-1**: `usr/netd/src/server.rs::h_weft` (dispatched on `P9_TWEFT`) → `Net::weft_ensure(N)` lazily `SYS_BURROW_ATTACH`es the per-flow ring, writes its geometry mirror (`libthyla_rs::weft::init_ring`), and `SYS_WEFT_SHARE`s it — one ring + one `share_id` per flow, idempotent on a repeat `Tweft`; the kernel's claim then realizes the guest-side map above.
 - `GuestPostDesc` / `GuestMutateDesc` ↔ the guest writes/mutates a `{addr,len}` `struct weft_desc` in the shared split-ring + release-bumps `weft_ring_hdr.prod_tail` — **Weft-3** (`kernel/weft.c`; the producer is the Weft-6 guest, exercised by `kernel/test/test_weft_ring.c::weft_post`).
 - `Consume` ↔ `kernel/weft.c::weft_ring_drain` copies each in-flight descriptor to kernel memory (the snapshot) + `weft_desc_valid` bounds-validates it against the registered payload region — **Weft-3** (`DescPinnedToSnapshot` + `ActedDescValidated` realized; the `loom_drain_sq` `ksqe = sqes[i]` discipline).
 - `NetdAct` ↔ the consumer reads the payload IN PLACE at the validated `out[].addr` under the flow pin (no per-op re-check) + queues the smoltcp send — the validated snapshot is **Weft-3** (`weft_ring_drain`'s `out[]`); the F_NOTIF holder-set arm (`holders := Holders`) is **Weft-5** (`kernel/weft.c::weft_notif_arm`); the **live netd in-place read + smoltcp queue is Weft-6b-2** — `usr/netd/src/server.rs::h_weftio` reads `ring_va + payload_off + off` for `len` and calls `data_send`, driven by the `Tweftio(off,len,WRITE)` the kernel write fast-path issues (`kernel/dev9p.c::dev9p_weft_try_write` validates the syscall-arg descriptor via `kernel/weft.c::weft_binding_validate_write` against the binding's `weft_ring_view` — the synchronous sibling of the descriptor-ring `Consume`, sourced from a trusted register-passed arg). The batched descriptor-ring drive (`weft_ring_drain` live via Loom) + the F_NOTIF posting are Weft-6c/6b-3.
@@ -2429,14 +2560,25 @@ busy-side push of ALREADY-QUEUED work to an idle peer, the leg the 1 kHz periodi
 tick used to cover by pull-polling (its removal at TI-3 was the 2.4x boot
 regression). See `docs/TICKLESS-IDLE.md` §9 (TI-4) + ARCH §8.6 / §8.10 / §25.2.
 
-### Model ↔ impl (impl LANDED at TI-4c — `kernel/sched.c::sched_tick` + `cpu_has_surplus_for_kick`)
+### Model ↔ impl (impl LANDED at TI-4c — `kernel/sched.c::sched_tick` + `cpu_has_surplus_for_kick`; the predicate refined 2026-12-14)
 
-- `surplus[cpu]` ↔ `cpu_has_surplus_for_kick(cs)`: a non-NULL INTERACTIVE/NORMAL
-  `run_tree[]` head (the running thread is unlinked while running, so a queued
-  head IS the migratable surplus). Lock-free relaxed head read (the
-  `sched_has_runnable_work` discipline).
+- `surplus[cpu]` ↔ `cpu_has_surplus_for_kick(cs, NULL)` (since 2026-12-14,
+  operator vote M82): a thread in an INTERACTIVE/NORMAL `run_tree[]` band that
+  is not `cpu_pinned` -- `try_steal`'s own predicate, found by walking past the
+  pinned threads under `spin_trylock(&cs->lock)` (a held lock: no kick this
+  tick). Its pre-check is the lock-free relaxed head read `cpu_has_queued_work`
+  (the `sched_has_runnable_work` discipline). Until 2026-12-14 the head read WAS
+  the predicate, so a pinned head counted: `buggy_pinned` below.
+- `pinned[cpu]` ↔ a `cpu_pinned` thread queued in that CPU's INTERACTIVE/NORMAL
+  bands (a per-CPU kthread, a pinned test thread): `cpu_has_queued_work` sees
+  it, the kick's predicate and `try_steal` walk past it. `DrainPinned` is that
+  CPU running it, unfair like `DrainLocally`.
+- `futile` ↔ a kick whose peer's `try_steal` finds nothing to take: an IPI and a
+  wake-and-repark, every busy tick under the old predicate. The model's kick is
+  atomic; in the kernel a race (the work runs locally between the look and the
+  IPI) can still waste one kick, never one per tick.
 - `Overload(b, i)` ↔ the busy CPU's `sched_tick` tail: `if (g_sched_notify_enabled
-  && t != cs->idle && cpu_has_surplus_for_kick(cs)) sched_notify_idle_peer();` —
+  && t != cs->idle && cpu_has_surplus_for_kick(cs, NULL)) sched_notify_idle_peer();` —
   detects surplus + (inside the reused `sched_notify_idle_peer`) an idle peer
   (`idle_in_wfi`) and kicks it (`IPI_RESCHED`) to `try_steal`. The kick lifts the
   peer's park exactly as `sched_tickless`'s `PlaceWork` does (register-then-
@@ -2447,6 +2589,24 @@ regression). See `docs/TICKLESS-IDLE.md` §9 (TI-4) + ARCH §8.6 / §8.10 / §25
 - `Block`/`DrainLocally`/`Register`/`Park` ↔ the existing idle-enter + local-run
   paths. `DrainLocally` is UNFAIR: a CPU-bound producer need not yield, so the
   kick is the only GUARANTEED rebalance.
+- `Pull(i, b)` (added 2026-11-20) ↔ the newidle pull in `sched_idle_park`: after
+  the #363 loop, `if (g_sched_notify_enabled && sched_has_runnable_work())` one
+  more `sched()` with the idle current finds nothing local and steals
+  (`pick_next` NULL -> `balance_pull`); an unchanged `cs->nctxt` breaks to the
+  park. `registered[i]` is the `idle_in_wfi` set at the top of the park; the
+  dispatch clears it (`sched()`: `idle_in_wfi = (next == idle)`). UNFAIR and
+  optional: the pull can meet a contended peer lock or pinned work, and work can
+  arrive after the look, so `Park` carries no "looked first" guard and the kick
+  stays the guaranteed rebalance. The envelope argument: `Pull` only clears a
+  running peer's surplus and makes an unparked, unpending idle CPU run, so it
+  writes neither `parked` nor `pending` -- `NoLostWake` and the register-then-
+  observe obligation cannot change; where the work lands is inside
+  `sched_alpha.tla`'s Steal. Its `~pending[i]` guard is faithful (a CPU with
+  pushed work runs it locally: `pick_next` before `balance_pull`) but not
+  discriminated here: the model holds one unit of surplus, so a pending CPU never
+  coexists with stealable surplus (a guard-dropped mutant stays green). Its
+  `~parked[i]` guard is: dropping it violates `ParkedImpliesRegistered` and, on
+  its own, `RunningImpliesNotParked`.
 
 ### Bug class (executable counterexamples)
 
@@ -2457,15 +2617,30 @@ regression). See `docs/TICKLESS-IDLE.md` §9 (TI-4) + ARCH §8.6 / §8.10 / §25
 - `sched_rebalance_buggy_nolift.cfg` (`BUGGY_KICK_NO_LIFT = TRUE`) ↔ the kick
   pushes work but does not lift the peer's park. `NoLostWake` (~(parked ∧
   pending)) VIOLATED — the register-then-observe obligation the kick must honor.
+- `sched_rebalance_buggy_pinned.cfg` (`BUGGY_KICK_PINNED = TRUE`) ↔ the kick's
+  predicate before 2026-12-14, the band head, which counts a pinned head: with
+  only pinned work queued the kick still wakes a peer, which takes nothing.
+  `NoFutileKick` (~futile) VIOLATED.
 
 ### TLC posture
 
 - `sched_rebalance.cfg` (clean, 3 CPUs): `TypeOK` + `NoLostWake` +
   `PendingImpliesNotRunning` + `SurplusImpliesRunning` + `ParkedImpliesRegistered`
-  + the `EventuallyParallelized` liveness (WF on `Overload` + `Dispatch`). GREEN —
-  117 distinct states.
-- `sched_rebalance_buggy_nokick.cfg` (2 CPUs): `EventuallyParallelized` VIOLATED.
-- `sched_rebalance_buggy_nolift.cfg` (2 CPUs): `NoLostWake` VIOLATED.
+  + `RunningImpliesNotParked` + `PinnedImpliesRunning` + `NoFutileKick` + the
+  `EventuallyParallelized` liveness (WF on `Overload` + `Dispatch`). GREEN — 153 distinct
+  states (419 generated) with `pinned`; 117 distinct (295 generated) before it, 289
+  generated before `Pull`, whose targets Overload + Dispatch already reach.
+- `sched_rebalance_buggy_nokick.cfg` (2 CPUs): `EventuallyParallelized` VIOLATED
+  (26 distinct states, 48 generated with `pinned`; 19 distinct with `Pull`, 15 before: an unfair pull may
+  never fire).
+- `sched_rebalance_buggy_nolift.cfg` (2 CPUs): `NoLostWake` VIOLATED (24 distinct states, depth 4).
+- `sched_rebalance_buggy_pinned.cfg` (2 CPUs): `NoFutileKick` VIOLATED (24 distinct states, depth 4).
+- 2026-12-14 throwaway check on the `pinned` change: `Block` without its
+  `~pinned[c]` guard -> `PinnedImpliesRunning` VIOLATED (21 distinct states, depth 3).
+- 2026-11-20 throwaway checks on the `Pull` change: dropping `~parked[i]` ->
+  `ParkedImpliesRegistered` violated (and `RunningImpliesNotParked` with that
+  invariant removed); an `OnlyProducerRuns` invariant under `BUGGY_NO_KICK` ->
+  violated (`Pull` is reachable); dropping `~pending[i]` -> green (above).
 
 The 100 ms backstop (defense-in-depth vs a dropped kick) is ORTHOGONAL and
 deliberately unmodeled (as in `sched_tickless`), so `buggy_nokick` is a clean
@@ -2574,11 +2749,12 @@ populate) + documented in LARDER-DESIGN §3.2/§11.
 - `fs_cache.cfg` (single-writer; Files={f1,f2}, Capacity=1, MaxCvers=2):
   `Invariants` = `TypeOk` + `CacheNeverAhead` + `Bounded` +
   `NoStalePastRevalidation` + `NoWrongRead` (ABSOLUTE single-writer). GREEN —
-  72 distinct states.
+  288 distinct states (TLC 2026-11-16, with the write-through in two steps;
+  72 before the split).
 - `fs_cache_external.cfg` (external writer): `SafetyCore` (incl.
   `NoStalePastRevalidation` — the gate holds vs an out-of-band writer). GREEN —
-  213 distinct states. NoWrongRead deliberately unchecked (the accepted
-  within-episode window).
+  852 distinct states (TLC 2026-11-16; 213 before the split). NoWrongRead
+  deliberately unchecked (the accepted within-episode window).
 - `fs_cache_liveness.cfg` (external writer, WF(Open)+WF(Evict)):
   `WriteEventuallyVisible`. GREEN, non-vacuous.
 
@@ -2600,7 +2776,254 @@ mutation surface (install/evict/invalidate) is untouched.
 - `fs_cache_buggy_stale_serve.cfg`: `NoStalePastRevalidation` VIOLATED (Open
   keeps a stale entry validated) — a 4-state counterexample.
 - `fs_cache_buggy_no_invalidate.cfg`: `NoWrongRead` VIOLATED (a read serves the
-  guest's own stale write) — a 4-state counterexample.
+  guest's own stale write) — a 5-state counterexample since the write-through
+  split (2026-11-16; 4 before).
+
+### Write-behind (LARDER-DESIGN 12, G1 13) and the client's holder (vote M23, 12.6)
+
+`StageWrite(f, o)` / `FlushClose(f, o)` are `wb_write_prepare` /
+`wb_flush_locked`; `FlushClose`'s `Refetch` arm (EnableFlushPopulate) is G1's
+own-page install on the err==0 full-land arm. Vote M23 (2026-11-15) named the
+opens: `stage[f][o]` is one `dev9p_priv`'s run, holding the token it staged. A
+`Read(f, o)` by an open with no stage of its own serves the cache only when no
+other open holds a stage (the observing legs: open, read, fstat, fsync, stat by
+name flush the holder first). A write-through is two steps (votes M24/M24a,
+2026-11-16): `OwnWriteBegin(f, o)` is its leg (`wb_holder_flush` with
+`changing`), which needs every other open's stage landed (the changing legs:
+write, truncating open, wstat, Loom registration through another open land the
+holder's run and drop its anchor) and pins the file (`wpend[f][o]`, the leg's
+`struct wb_pin` linked in the bucket); `OwnWriteLand(f, o)` is the wire op and
+its invalidate (`p9_client_write` and the attr/page drops in `dev9p_write`,
+then the unpin). `StageWrite(f, o)` needs no other open's stage (one registered
+holder per client and file) and no other open's pin (`wb_register` refuses an
+open while a pin stands, and the leg dropped the old holder's anchor);
+`FlushClose(f, o)` lands its own open's token; a refused run is
+`FlushRefused(f, o)` (the next section). An open's or a stat's populate
+is judged by the `Read` that serves it, so the model's read leg stands for the
+open and stat legs. Two impl mechanisms are beneath the model, each pinned by a
+runtime test instead: the fidless cached open's own leg (its per-open snapshot
+is not modelled; `dev9p.m23_cached_open_of_a_held_file_falls_back`), and the own
+install's gen guard (LARDER-DESIGN 13: `FlushClose` lands and installs in one
+step, and with the pin no write lands between them, so no cfg can show the
+guard; it is the impl's second layer). TLC 2026-11-18 (Files={f1,f2},
+Capacity=1, MaxCvers=3, Opens={o1,o2}; the non-staging cfgs above run
+Opens={o1}); every cfg as wanted (aux-gate resid/m15-tlc-fscache.sh):
+- `fs_cache_wb.cfg` (EnableStaging, EnableFlushPopulate): `InvariantsWb` =
+  `SafetyCore` + `NoWrongRead` + `NoLostStage` + `OneHolder`. GREEN -- 15776
+  distinct states (6960 before a live holder's refused flush, 1860 before the
+  write-through split).
+- `fs_cache_wb_nopop.cfg` (the same without EnableFlushPopulate; the green
+  control one variable from each peer cfg, which run without it): GREEN --
+  15776 distinct states.
+- `fs_cache_buggy_skip_staged.cfg`: `NoWrongRead` VIOLATED (the holder's own
+  read misses its run).
+- `fs_cache_buggy_lost_stage.cfg`: `NoLostStage` VIOLATED (a stage cleared
+  without landing).
+- `fs_cache_buggy_populate_unflushed.cfg`: `CacheNeverAhead` VIOLATED (the
+  own-page install on a lost flush).
+- `fs_cache_buggy_peer_skips_staged.cfg` (M23, audit round 4 of M15 F1):
+  `NoWrongRead` VIOLATED -- open o1 stages, open o2 reads the cache (4 states).
+- `fs_cache_buggy_peer_unordered.cfg` (M23): `NoWrongRead` VIOLATED -- o1
+  stages, o2's write-through passes its leg and lands, o1's own read serves its
+  older token (5 states: Init, stage, begin, land, read; before the split the
+  trace was 4 states, which this entry once gave as 5).
+- `fs_cache_buggy_peer_unordered_lost.cfg` (M23; the same with `NoWrongRead`
+  left out): o1's flush lands the older token over the newer write and
+  `NoLostStage` is VIOLATED (5 states: Init, stage, begin, land, flush).
+- `fs_cache_buggy_skip_keeps_entry.cfg` (BUGGY_SKIP_KEEPS_ENTRY, audit round 4
+  of M15 F4): `NoStalePastRevalidation` VIOLATED -- an open whose populate the
+  gen guard discards keeps the entry from before it and trusts it, as
+  `larder_attr_serve` (which asks no version) would serve it; an external
+  writer makes that entry stale (open populate; external write; the skipped
+  open keeps the stale entry validated). 26 distinct states, TLC v1.8.0
+  (2026-11-23).
+- `fs_cache_buggy_unpinned.cfg` (M24/M24a, audit round 5 of M15 F1; one
+  variable from `fs_cache_wb.cfg`): `InvariantsWb` VIOLATED at `NoWrongRead` --
+  o1's write-through passes its leg with nothing staged, o2 starts staging while
+  it is in flight, the write lands, and o2's own read serves its stage under the
+  newer content (5 states: Init, begin, stage, land, read). That is the model's
+  symptom of the race; the stale own-page serve audit round 5 found needs the
+  flush's land and install as two steps, and `FlushClose` is one, so the
+  install's guard is pinned by `dev9p.m24_guard_skips_the_own_install`.
+
+### A file's name and the reuse of a number (votes M31, M33 and M34, LARDER-DESIGN 12.6 and 13)
+
+Audit round 8 of M15 (F3) found the model silent on what a file is: its Files
+were single incarnations, while Stratum's qid.path is the inode number alone,
+freed at the last unlink while opens of the file stand and given to the next
+file created. A model file is now `(qid.path, generation)`: `Files` are
+numbers, `gen[f]` the incarnation the number names now, and `Reuse(f)` gives a
+deleted file's number to the next file created. Every open is bound to the
+incarnation its fid was made on (`inc`) and named where its fid is made
+(`name`, fixed for its life: round 8 F2); every holder, pin and lost-run record
+is compared by `Same`. State of another generation is a deleted file's.
+
+Audit round 9 (F1, F7) found two things that model left out. It excluded a dead
+open's reads as acting "on a file the number no longer names", but `dev9p_read`
+and `stat_native` look the Larder up by number: an open of a deleted file was
+served the next file's own pages and attributes (F1, P1, vote M34). `Read`
+admits a dead open now; every entry carries the incarnation whose content it
+holds (`cache.einc`) and the name its serve compares (`cache.ename`), and
+`Serves` is the impl's rule. And its records were shallow (F7): only a dead
+holder's run was ever refused, `FlushClose` always landed, `Fsync` was the
+report alone, and `NamesTrue`/`RecordsTrue` followed from `Mint` and the refusal
+by construction. `FlushRefused` refuses a live holder's run too (it may land in
+part, so the file's content takes a fresh token), and `FsyncLeg` is an fsync
+answered by its own leg's refusal (vote M25); `bad_tell` and `tells` record
+each arm apart, so each has its witness and its counterexample.
+
+Audit round 10 (S-17, F2, F5) found three more. The model had no open without
+a name, so every rule for one was pinned by runtime tests alone, as round 9's
+F1 had been a stated exclusion: `EnableUnnamed` mints one (`Unnamed`, the
+failed Tgetattr). It is served nothing, registers and stages nothing, samples
+the current sequence, takes no refusal from a holder named by a generation on
+its leg, and reports by number, the `"unnamed"` arm vote M35 accepted. Its
+report marked the record told (F2), so a deleted file's unnamed open that found
+the live file's record by number hid the loss from the live file's next opens:
+it marks nothing now (`NoMisdirectedSeen`, the history flag `bad_seen`). And
+`CacheOfLiveFile` held by construction (F5): the guest's own reuse drops the
+entry and every install is the live incarnation's, so a serve checking one
+direction passed every cfg. `ExternalReuse` reuses a number without this
+session's create, the Larder keeping the deleted file's entry; there the name
+check must refuse an older entry as well as a newer one. The unnamed and
+external cfgs run one file: their rules are within one number, and two files
+multiply the unnamed state space past a practical run (one file: 14848
+distinct states, against 2870 without unnamed opens; the two-file run of the
+S-17 draft was stopped at 39 million states with its queue still growing).
+
+| Spec action / operator | Impl site |
+|---|---|
+| `Same(a, b)` | `kernel/dev9p.c::wb_same`, at the registry's find (`wb_reg_find_locked`), the pin's (`wb_pin_find_locked`) and the record's (`wb_loss_find_locked`). |
+| `Serves(n, e)` | `kernel/larder.c::own_serves` and `attr_serves`; a page read from the server is checked by version instead (the `e->cvers == want_cvers` arm of `larder_page_serve_who`), the same test, since Stratum starts a reused number's version past the old file's. The open's side is `kernel/dev9p.c::wb_who_of`: a generation serves under it, NONE by number; an unnamed plain file is served neither (`Unnamed`; `BUGGY_UNNAMED_SERVE` serves it by number). An older generation's entry is refused as a newer one's is (`BUGGY_SERVE_OLDER` admits it; only `ExternalReuse` leaves one in place). |
+| `ReadCache(f, o)` | `dev9p_read` (`larder_attr_fresh_size_who`, `larder_page_serve_who`) and `dev9p_stat_native` (`larder_attr_serve_who`), each with the open's who. The cached open has no open's name yet: it checks its hint (`larder_pages_cover_who`) by the generation the Larder's attributes hold for the leaf (by number without one), and its snapshot (`larder_pages_snapshot_who`) by the would-be open's name, on a loose session the Larder's generation at mint and on a strict one the reply's (round 10 F5). |
+| `cache[f].ename` (`einc` is the model's truth) | `struct larder_page_ent`'s `own_has_gen`/`own_gen`, set by `larder_page_install_own_run` from the holder's `wb_holder_key`; `struct larder_attr_ent`'s `gen_known`/`gen`, the reply's generation. |
+| `Mint(f, o)` (the name and the sample, where the fid is made) | `dev9p_walk` (a plain walk to a plain file: `wb_name_learn(p, path, true)`, one Tgetattr on the new fid asking BASIC and GEN that also fills the attribute entry (vote M36), before the walk publishes the priv; a caught note or a death fails the walk (round 9 F3); a clone that walks no name copies its source's), `walk_attrs_pass` (the Twalkgetattr's generation), `dev9p_create` (`wb_name_learn(p, path, false)`), `dev9p_open_cached` (the Larder's identity for the leaf); each then `wb_open_sample`, and `dev9p_open` samples again under the same name. With `EnableUnnamed` the Tgetattr fails and the open has no name (`DEV9P_WB_FAILED`): `wb_open_sample` gives it the current sequence. |
+| `Reuse(f)` | not an impl site: Stratum's inode reuse (`si_gen` bumps; the old file's fids answer `ESTALE`). The guest's own create drops the child's Larder entry (`dev9p_create`). |
+| `ExternalReuse(f)` | not an impl site: another client's or another session's create of the next file at the number. No invalidate reaches this session's Larder, which keeps the deleted file's entries; `own_serves` and `attr_serves` refuse them to the new file's opens by generation. |
+| `FlushRefused(f, o)` | `wb_flush_locked`'s refused arm, for any holder: `wb_loss_record` under `wb_holder_key`, as the closer's job records a run it gives up. |
+| `FsyncLeg(f, o, p)` | `dev9p_fsync`: `wb_holder_flush(..., &refused)` lands p's run and meets its refusal (recorded in `wb_flush_locked`), `wb_loss_report` catches the open up past it, and `refused` is the answer (vote M25). An unnamed open's leg takes no refusal from a named holder (`!(k.unnamed && hg[i])`, vote M35: `FsyncLeg`'s `Unnamed` guard; `BUGGY_UNNAMED_LEG_TOLD` drops it). |
+| `OwnWriteDead(f, o)` | `dev9p_write`: the wire op's error goes back to the writer, then `wb_unpin`. |
+| `Fsync(f, o)` | `wb_loss_report` at `dev9p_fsync` and at `dev9p_fsync_report` (the ring's FSYNC, vote M32). An unnamed key reports by number, the `"unnamed"` arm, and catches its open up but marks no record told (`if (!k.unnamed) r->seen = true`, round 10 F2: `marks`; `BUGGY_UNNAMED_MARKS_SEEN` marks). |
+| `StageWrite`, `OwnWriteBegin`, `Read` (their peers under `Same`) | `wb_register` refuses only under a Same name, and an open with no name registers nothing (`wb_named`: `StageWrite`'s `name[f][o] # Unnamed`); `wb_holder_flush`'s leg skips a holder or pin of another generation (a named key matches at most one entry; an unnamed key visits every holder at the number, S-15). |
+
+| Spec name | Obligation |
+|---|---|
+| `NoWrongRead` (with reuse) | a deleted file's open is never served another incarnation's own page or attribute: the serve compares the open's name with the entry's (vote M34). With `ExternalReuse` the Larder holds an older incarnation's entry too, and the comparison refuses it to a newer open (round 10 F5). |
+| `CacheOfLiveFile` | definitional for the guest's own reuse (`Reuse` drops the entry, and every install is the live incarnation's). It stands for the guest's create dropping the number's attribute and pages before the new file's install (`dev9p_create`), so an entry served to a dead open is always another incarnation's; pinned by `dev9p.create_invalidates_reused_child` and `dev9p.create_invalidates_reused_child_pages`. Not checked with `ExternalReuse`, which breaks it by design (round 10 F5). |
+| `NoMisdirectedLoss` (`NoMisdirectedReport`, `NoMisdirectedLeg`) | a record names its file by number and generation, and so does the open that samples and reports it, and a named open's leg reaches only its own file's holder: no fsync is told another file's loss, through its report or its own leg. An open with no name reports by number: its `"unnamed"` arm is admitted, the cost vote M35 accepted (`NeverMisToldUnnamed` shows it reachable). |
+| `NoMisdirectedSeen` (round 10 F2) | a record is marked told only by an fsync of its own incarnation: its file's later opens sample past a marked record. An unnamed key marks nothing (`wb_loss_report`), pinned by `dev9p.m35_unnamed_report_marks_no_record_told`. TLC's shortest counterexample marks a deleted file's record, which takes no later opens; the harmful mark, a deleted file's unnamed open marking the live file's record, is 7 states (Init, unnamed mint, reuse, mint, stage, refuse, fsync), measured on a scratch copy with the flag narrowed to the live file's records. |
+| `DeadStateSkipped` | a dead file's stage or pin never stands under a name Same as a live open's: a leg skips it, it refuses no registration. An open with no name is outside it (vote M35: its legs and pin go by number). |
+| `NamesTrue`, `RecordsTrue` | definitional here (`Mint` names by `gen[f]`, a refusal records `inc[f][o]`); they keep the buggy flags honest. The obligation they stand for is the impl's, pinned outside the model: a plain walk's Tgetattr asks about the walk's own new fid (`dev9p.m33_plain_walk_names_the_file` asserts the Tgetattr's fid is the Twalk's newfid), and Stratum answers a fid whose number was reused with `ESTALE`, never the new file's generation (`h_getattr`). |
+| `OneHolder` (per incarnation) | one holder per client and file; a dead holder may stand beside the new file's. |
+
+The model's open with no name is the failed Tgetattr's (`EnableUnnamed`); its
+rules are pinned at runtime too: served no own page or attribute
+(`dev9p.m34_unnamed_file_misses_m34a_unnamed_dir_by_number`), registering
+nothing and writing through, its legs and pin by number, taking no refusal from
+a named holder, stopping every holder's buffering on a change, and marking no
+record told (`dev9p.m33_unnamed_open_writes_through`,
+`dev9p.m33_the_name_does_not_move`,
+`dev9p.m35_unnamed_leg_takes_no_named_refusal`,
+`dev9p.m35a_unnamed_change_stops_the_holder`,
+`dev9p.m35_unnamed_report_marks_no_record_told`). Outside the model (its server
+always reports the generation): a strict session's open, which asks no
+Tgetattr, is unnamed too but samples by number (`wb_open_sample`). Pinned by
+runtime tests instead: an unnamed leg visits every holder at its number
+(registration is not modelled apart from staging, and `PeersClear` already asks
+every Same holder clear: `dev9p.s15_unnamed_leg_visits_every_holder`,
+`dev9p.s15_leg_visits_past_its_batch`, `dev9p.s15_leg_resumes_after_a_closer`);
+an unnamed directory handle is served by number (vote M34a); a server that
+reports no generation keeps number-only names, vote M31's allowance
+(`dev9p.m33_plain_walk_names_the_file`); the record table's capacity (an
+evicted record tells less, never another file's loss); and a loss racing an
+open's sample, told to it as if the open came first.
+The serve by name is pinned by `dev9p.m34_dead_open_no_other_files_own_page` and
+`dev9p.m34_dead_open_no_other_files_attr`; the name at each mint by
+`dev9p.m33_plain_walk_names_the_file`, `dev9p.m33_plain_walk_to_a_dir_asks_nothing`,
+`dev9p.m33_plain_walked_holder_is_named`,
+`dev9p.m33_plain_walked_open_skips_a_dead_holder`,
+`dev9p.m33_clone_keeps_the_name`, `dev9p.m36_plain_walk_fills_the_larder`,
+`dev9p.f3_plain_walk_note_fails_the_walk` and the `dev9p.m31_*` tests.
+
+TLC 2026-11-18 (Files={f1,f2}, Capacity=1, MaxCvers=3, Opens={o1,o2},
+MaxGen=2; the round 10 cfgs Files={f1}); all thirty-four fs_cache cfgs as
+wanted (aux-gate resid/m15-tlc-fscache.sh). The twenty-six earlier ones keep
+their verdicts, distinct-state counts and trace lengths through round 10:
+- `fs_cache_reuse.cfg` (from `fs_cache_wb.cfg`: EnableReuse, MaxGen 0 -> 2, and
+  the invariants `InvariantsReuse` adds): every one of them. GREEN -- 10544250
+  distinct states (2494548 before round 9).
+- `fs_cache_reuse_told.cfg`: `NeverToldReport` VIOLATED by design, the witness
+  that the report tells: a live holder's run is refused and recorded, and an
+  fsync of the same file is told of it (4 states: Init, stage, refuse, fsync),
+  `InvariantsReuse` holding throughout.
+- `fs_cache_reuse_told_leg.cfg`: `NeverToldLeg` VIOLATED by design: an fsync's
+  leg meets its own file's holder's refused run and answers with it (3 states:
+  Init, stage, leg).
+- `fs_cache_reuse_coexist.cfg`: `NeverBothHold` VIOLATED by design, the
+  witness that the new file's open holds beside the dead holder (5 states).
+- `fs_cache_reuse_served.cfg`: `NeverServedReused` VIOLATED by design: after a
+  reuse and the new file's populate, a new open of it can be served from the
+  Larder (4 states: Init, reuse, open, mint).
+- `fs_cache_buggy_number_key.cfg` (BUGGY_NUMBER_KEY, the key before M31):
+  `DeadStateSkipped` VIOLATED (4 states).
+- `fs_cache_buggy_number_key_told.cfg` (the same, `DeadStateSkipped` left out,
+  the report's arm): `NoMisdirectedReport` VIOLATED -- a deleted file's open is
+  told, by its report, the new file's refused run (6 states: Init, reuse, mint,
+  stage, refuse, fsync).
+- `fs_cache_buggy_number_key_told_leg.cfg` (the leg's arm): `NoMisdirectedLeg`
+  VIOLATED -- a deleted file's open's leg meets the new file's holder and
+  answers with its refusal (5 states: Init, reuse, mint, stage, leg).
+- `fs_cache_buggy_unnamed_walk.cfg` (BUGGY_UNNAMED_WALK, before M33):
+  `DeadStateSkipped` VIOLATED (4 states).
+- `fs_cache_buggy_unnamed_walk_told.cfg` (the same, `DeadStateSkipped` and
+  `NoWrongRead` left out): `NoMisdirectedLoss` VIOLATED -- the new file's open,
+  named by number alone, holds, and a deleted file's open's leg meets it and
+  answers with its refusal (5 states).
+- `fs_cache_buggy_number_serve.cfg` (BUGGY_NUMBER_SERVE, the serve before M34):
+  `NoWrongRead` VIOLATED -- after a reuse and the new file's populate, a deleted
+  file's open is served the new file's entry (4 states: Init, reuse, open,
+  read).
+- `fs_cache_reuse_unnamed.cfg` (from `fs_cache_reuse.cfg`: Files {f1},
+  EnableUnnamed): every invariant of `InvariantsReuse`. GREEN -- 14848 distinct
+  states.
+- `fs_cache_reuse_unnamed_told.cfg`: `NeverToldUnnamed` VIOLATED by design, the
+  witness that an open with no name hears its own file's loss (5 states: Init,
+  stage, mint, refuse, fsync).
+- `fs_cache_reuse_unnamed_residue.cfg`: `NeverMisToldUnnamed` VIOLATED by
+  design, vote M35's accepted cost: the new file's open with no name is told the
+  deleted file's refused run by number (6 states: Init, stage, reuse, mint,
+  refuse, fsync).
+- `fs_cache_buggy_unnamed_serve.cfg` (BUGGY_UNNAMED_SERVE, vote M34's unnamed
+  clause dropped): `NoWrongRead` VIOLATED -- a deleted file's open with no name
+  is served the new file's entry (5 states: Init, mint, reuse, open, read).
+- `fs_cache_buggy_unnamed_leg_told.cfg` (BUGGY_UNNAMED_LEG_TOLD, before vote
+  M35): `NoMisdirectedLoss` VIOLATED -- the new file's open with no name answers
+  its fsync with the refusal its leg met at the deleted file's holder (5 states:
+  Init, stage, reuse, mint, leg).
+- `fs_cache_buggy_unnamed_marks_seen.cfg` (BUGGY_UNNAMED_MARKS_SEEN, before
+  round 10 F2): `NoMisdirectedSeen` VIOLATED. TLC's shortest: the new file's
+  open with no name is told the deleted file's refused run and marks that record
+  told (6 states: Init, stage, reuse, mint, refuse, fsync), a mark no later open
+  reads, since a deleted file takes none. The harmful direction, a deleted
+  file's open with no name marking the live file's record, is 7 states (an
+  invariant restricted to it, on a scratch copy of the model).
+- `fs_cache_reuse_external.cfg` (from `fs_cache_reuse.cfg`: Files {f1},
+  EnableExternalReuse, `CacheOfLiveFile` left out): every invariant listed.
+  GREEN -- 3375 distinct states.
+- `fs_cache_buggy_serve_older.cfg` (BUGGY_SERVE_OLDER): `NoWrongRead` VIOLATED
+  -- after another client's reuse of the number, the new file's open is served
+  the deleted file's entry (5 states: Init, open, external reuse, mint, read).
+  Without an external reuse the flag stays green: `CacheOfLiveFile` holds there,
+  so no entry is older than any open's name (a scratch one-file copy of
+  `fs_cache_reuse.cfg` with the flag: GREEN, 2870 distinct states).
+
+The fifteen earlier cfgs run with `EnableReuse = FALSE`, where every open is
+live and every name the same. The ones without staging keep their figures
+(`fs_cache.cfg` 288, `fs_cache_external.cfg` and `fs_cache_liveness.cfg` 852
+distinct states); the staging ones also refuse a live holder's flush now:
+`fs_cache_wb.cfg` 15776 and `fs_cache_wb_nopop.cfg` 15776 distinct states
+(6960 before round 9), and each buggy cfg its counterexample at its earlier
+length.
 
 ---
 
@@ -2680,7 +3103,7 @@ spawner a latch of its own (`slatch`).
 | `StartRelease` + `ReleaseSlot`'s detach branch (RELEASE: clear the hold, THEN the resume's wake) and the implicit close (KEEPS the hold) | `kernel/devproc.c` `DBG_RC_START` and the explicit `detach` in `devproc_debug_walk_cb`: `proc_birth_hold_release_locked` then `proc_debug_resume`; `devproc_debug_release_cb` (the ctl fd closing without detach) leaves the hold | `EventuallyHoldResolved`; `licensed` only on a deliberate release (`NoEL0WhileHeld`). |
 | `SpawnerScan` / `SpawnerWakeUp` (the synchronous held spawn) | `kernel/syscall.c` spawn body -> `kernel/proc.c::spawn_await_birth` -> `await_child_release` (the vfork park generalized, on `child_waiters`) with `spawn_birth_released` (the child parked, released, not ALIVE, or gone) | `BirthWaitReleases`. `BUGGY_BIRTH_WAIT_UNWOKEN` = clearing the hold does not wake the spawner. |
 | `PostSpawnerInterrupt` / `SpawnerLatchReturn` (the spawner's own latch while it waits: the ghost `slatch`) | `kernel/proc.c::await_child_release` sleeps in `sleep_death_only`, so the spawner's latch returns neither `spawn_await_birth` nor the vfork suspend (`cow.tla` has no interrupts; `birth_hold.birth_wait_survives_latch` is the shared park's witness) | `SpawnReturnsAfterBirth`. `BUGGY_SPAWNER_LATCH_RETURNS` = the wait returns on the latch, as a plain sleep's `SLEEP_INTR` made it (`spawner_latch_returns`). |
-| `SpawnerDie` (the orphan rule) | `kernel/proc.c::proc_become_zombie_locked` -> `proc_birth_hold_orphan_rule_locked`, before the reparent: every ALIVE child whose hold is still set is `proc_group_terminate`d ("launcher exited") | `EventuallyHoldResolved`. `BUGGY_ORPHAN_HOLD_STRANDS` = no rule. |
+| `SpawnerDie` (the orphan rule) | `kernel/proc.c::proc_become_zombie_locked` -> `proc_launcher_rule_locked`, before the reparent: every ALIVE child whose hold is still set is `proc_group_terminate`d ("launcher exited"). The same walk ends every confined child (`proc_confined`, `docs/BROWSER-IPC-DESIGN.md` 10.2). The model has no confined Proc, so that arm is outside it: a confined child takes the same terminate whatever its hold is, and `spawn_root.ends_with_its_parent` is its test | `EventuallyHoldResolved`. `BUGGY_ORPHAN_HOLD_STRANDS` = no rule. |
 | `MarkExitkill` (the `exitkill` verb -> mark a launched target die-with-launcher; 5d) | `kernel/devproc.c`: the `exitkill` ctl verb (`devproc_debug_walk_cb` / `CTL_VERB_EXITKILL`) sets `target->debug_exitkill = true`, owner-gated (`target->debug_owner == c`, under `g_proc_table_lock`). Ambush: `pkg/proc/native/proc_thylacine.go::Launch` sends it after attach+stop; `Attach` does not | (the mark; the invariant it feeds is `EventuallyLaunchedDies` on `ReleaseSlot`). |
 | `ReleaseSlot` (detach / ctl-fd close / debugger death -> resume, OR terminate a launched target) | `kernel/devproc.c`: the `detach` verb branch (`devproc_debug_walk_cb`, which CLEARS `debug_exitkill` -> resume) + the ctl-fd close hook (`devproc_close` -> `devproc_debug_release_cb`, incl. #68/#926 close-at-exit) clear `debug_owner`; the close hook branches on `debug_exitkill`: an `exitkill`-marked ALIVE target is `proc_group_terminate`d (5d, the EXITKILL refinement -- the #811 cascade wakes the debug-parked threads to die at the die-check), else `proc_debug_resume` (clear the stop + wake all parked) | `EventuallyResumed` (NoStrand) for an attached target + `EventuallyLaunchedDies` for a launched one: the handle-lifetime-tied slot resumes-OR-terminates the target on release. `BUGGY_STRAND_ON_CLOSE` = the release neither clears the stop nor wakes; `BUGGY_EXITKILL_IGNORED` = a launched target is resumed (orphaned) instead of terminated. |
 | `SetGflag` / the death legs | `kernel/proc.c::proc_group_terminate` (the set-once `group_exit_msg`) + `el0_return_die_check` | death completes even against a live debugger holding a stop (the death cascade wakes debugger-parked Threads via `rendez_blocked_on`). |
@@ -3247,7 +3670,7 @@ the kernel invariants):
   the R2-F2 non-vacuity check), and **the R2-F3 reaper**
   (`kernel/weft.c::weft_reap_sweep` + the kproc kthread) force-reclaims
   the orphaned client mapping after `WEFT_REAP_GRACE_NS`: the
-  cross-Proc unmap under `g_proc_table_lock` + the target's `vma_lock`
+  cross-Proc unmap under the target space's lock (pinned under `g_proc_table_lock`, locked after it)
   re-checks the G-2-audit-F1 identity guard, the budget uncharges, and
   the registration pin drops so the pixel chunk frees at reclaim.
   Regressions `weft.reap_{orphan_reclaimed,live_session_untouched,
@@ -3266,7 +3689,7 @@ The G-2 action ↔ site map (the kernel share half):
   (`burrow_ref`) is the entry's liveness authority.
 - **`Map(g)`'s guard `armed[g] ∧ wstate[g] ∈ {woven, live}`** ↔ THREE
   composed kernel gates at `kernel/syscall.c::weft_map_claimed`:
-  (1) `weft_share_claim` — the consume-once LIVE-registry lookup (a claim
+  (1) `weft_share_claim_offered` — the consume-once LIVE-registry lookup (a claim
   after `SYS_WEFT_UNSHARE` finds nothing → fails closed; the R2-F5
   registry-removal-before-free + claim-re-check pair); (2)
   `weft_claimed_kind` — the kernel-minted-type authority + the server
@@ -3280,7 +3703,7 @@ The G-2 action ↔ site map (the kernel share half):
   land on a retiring weave — `MapStale` (the `map_after_retire`
   counterexample) is exactly the pre-G-2 gap (no unregister existed; a
   stale share stayed claimable until owner death).
-- **`Map(g)`'s `armed' = FALSE` (consume-once)** ↔ `weft_share_claim`'s slot
+- **`Map(g)`'s `armed' = FALSE` (consume-once)** ↔ `weft_share_claim_from`'s slot
   clear + pin transfer (`kernel/weft.c`; the regression
   `weft.share_register_claim` replay leg).
 - **`ClunkMap(g)`** ↔ `kernel/weft.c::weft_binding_clunk_unmap` (called from
@@ -3770,6 +4193,8 @@ pty_stop, reader_frame, ...) are recorded per-row in
 
 **RE-ENABLED for the caught-note target (user-directed, 2026-10-12; ARCH 8.8.3, I-9 / I-19).** The tenth instance. The operator voted that a process-directed caught note goes to a running thread, then main, and that a sleeper is woken only when none can take it; the walk therefore designates one thread, and that designation must be handed back when its thread blocks in a wait that will not unwind, exits, or reaches its tail. That hand-off is a no-lost-wake protocol among five parties (the poster, the designee, its peers, the tail, the exit), and the item-11 claim race it replaces was found by an audit, not a test; the operator chose "Model it". `specs/caught_target.tla` was written before the code, with one buggy cfg per defect the design must not have. The map, the gate (`specs/check-caught-target.sh`) and what the model does not cover are in the `caught_target.tla` section above.
 
+**RE-ENABLED for offer and claim (B-4, 2026-12-22; ARCH 18.6, I-4 / I-9 / I-32).** The eleventh instance. The operator voted the design with its models as stage 2, before any kernel code: `specs/mycelium.tla` (what a crossing is, what ends an offer, who is counted), `specs/hypha.tla` (one direction of the channel and its wake-ups) and offer, claim and drop in `specs/handles.tla`. The bindings are owed by the kernel commits.
+
 ---
 
 ## syscall_irqs.tla — ARCH 8.12 (model-first; the impl binding lands WITH the code)
@@ -3926,3 +4351,70 @@ are outside the model entirely: the order is held by the leaf guard
 (`spin_leaf_refuse` in every handle-table acquire, `socktab_lock` marking the
 socket table's holds), which extincts on the first inverted acquire.
 
+## mycelium.tla -- offer and claim (B-4, model-first, 2026-12-22)
+
+Written before the code, for `docs/BROWSER-IPC-DESIGN.md` section 6 and ARCH
+18.6.
+
+| action | binds to |
+|---|---|
+| `MakeHypha`, `MakeWater` | `sys_hypha_for_proc`, `sys_waterhole_for_proc`; the count against the maker's limit (`held_charge_locked`) |
+| `Dup`, `Close`, `Spawn`, `Exit` | the handle table's own paths, with the count kept beside the table. `Close` and `Exit` also end the offers the process made: `mycelium_left_locked`, from `held_leave_locked` and `handle_table_free` |
+| `Offer` | `mycelium_offer` |
+| `Claim`, `Drop` | `mycelium_claim`, `mycelium_drop`. A claim is ONE step here: the code allocates first and then checks, counts, installs and removes the offer in one hold of the claimer's table and the box |
+| `Settle` | `mycelium_release`, a work list: ending an offer can close an end, which ends the offers waiting there (`offer_box_shut`) |
+
+| property | what it says |
+|---|---|
+| `CrossesOnlyByRule` | I-4: a file enters a table because its owner made it, at birth, or from an offer at an end its new owner holds |
+| `RightsOnlyShrink`, `OffersCarryTransfer` | I-6, and the transfer right |
+| `NoLeak`, `NothingOutlives` | I-4's last sentence: nothing exists that no living process can reach, and nothing is left when all are gone |
+| `OffersHaveReceiver` | the receiving end's close ends what waits there |
+| `Paid`, `WithinLimit` | section 9: some living process holds every object; nobody holds more than the limit |
+| `GroupsStayWhole` | a group is claimed whole |
+
+**What the model decided.** The design's first version also refused an offer that
+would close a loop of hyphae. `SENDER_RULE` and `LOOP_RULE` are switches here.
+With the first alone every law holds (`mycelium.cfg`), in a state space where two
+processes do offer two hyphae into each other (`mycelium_loops_form.cfg`). With
+neither there is a leak (`mycelium_buggy_no_rules.cfg`). With the second alone
+nothing leaks (`mycelium_loop_rule_only.cfg`), but nobody living pays
+(`mycelium_buggy_loop_rule_only_unpaid.cfg`). The operator removed the refusal
+(vote 13, 2026-12-22). It has to come back if offers may ever outlive their maker.
+
+**What it does not show.** `Settle` is a recursion in the model. In the kernel a
+release must work from a list, because a program chooses how long a chain of
+hyphae inside hyphae is.
+
+Gate: `specs/check-mycelium.sh`. Clean counts (distinct / generated):
+- `mycelium`: 406,955 / 11,749,551
+- `mycelium_limit`: 17,530 / 359,606
+- `mycelium_rights`: 377,169 / 13,882,061
+- `mycelium_group`: 108,206 / 2,169,920
+- `mycelium_loop_rule_only`: 80,629 / 1,686,797
+
+## hypha.tla -- one direction of a hypha (B-4, model-first, 2026-12-22)
+
+`docs/BROWSER-IPC-DESIGN.md` section 4, I-9. What is new against `pipe.tla`:
+sleeping writers wait for different amounts of room, so a wake given to one
+waiter can be lost while another could have gone on. The rule stays wake-all,
+look again.
+
+| action | binds to |
+|---|---|
+| `Write`, `WriteSleep`, `WriteRefused` | `kernel/hypha.c::devhypha_write`: `queue_fits` then `queue_put` under the lock, `poll_block_locked` on the end's own list, `-T_E_PIPE` |
+| `Read`, `ReadSleep`, `ReadEnd` | `devhypha_read`: `queue_take` (one message at most, a short read leaves `left`), the same wait, 0 at the end |
+| `PollWritable` | `devhypha_poll`: `queue_fits` for `msg_max` |
+| `Leave`, `Shut` | `end_shut`: `closed`, the queue it read dropped and freed. `Shut` is its call from `devhypha_fd_close`, the last descriptor's close with calls still running in the end; `Leave` is a death or a close with none |
+| `ReadRefused`, `WriteRefused` | the look at the end's own `closed` that starts each turn of both loops: `-T_E_BADF` |
+| `WakeAll` | `poll_waiter_list_wake` of the OTHER end's list, in each of the three after the lock drops; `end_shut` walks its own as well |
+
+Gate: `specs/check-hypha.sh`. Clean counts (distinct / generated):
+- `hypha`: 13,158 / 141,475
+- `hypha_wide`: 925,931 / 11,175,727
+
+`Shut` came after the rest. Control: with that one action taken out of `Next`, both
+give the counts they had before it (7,429 / 63,356 and 606,053 / 5,808,370).
+
+`hypha_mixed` and `mycelium_loops_form` are red on purpose and are no bugs: each
+proves that the clean cfgs reach the state their model exists for.

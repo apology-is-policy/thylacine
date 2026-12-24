@@ -35,6 +35,7 @@ pub extern "C" fn rs_main() -> i64 {
         if stage.starts_with(b"--seat-") {
             return core::str::from_utf8(stage).map(seat_probe).unwrap_or(2);
         }
+        if stage == b"--stranger" { return stranger(); }
     }
     let mut rc = 0;
     match Command::new(TARGET).spawn() {
@@ -119,6 +120,67 @@ fn seat_probe(stage: &str) -> i64 {
     // One write: the kernel keeps a single console write whole, and any other
     // process's line can land between two, which breaks a scenario's needle.
     t_putstr(&alloc::format!("seat-probe: PASS {} (endpoint denied; GPU denied; DAC verified)\n", &stage[7..]));
+    0
+}
+
+// Witness that Lictor serves no peer but the compositor the kernel names, across that
+// compositor's death and its successor's start. A refusal is the broker hanging up at its
+// accept, which this side's connect reads as EIO; any other error came from an earlier gate
+// and shows nothing about the broker. Lictor says each refusal with the designation it read,
+// so the scenario knows on which side of the restart a knock fell.
+fn stranger() -> i64 {
+    use core::time::Duration;
+    use libthyla_rs::{err::Error, t_close, t_open, time::sleep, T_OREAD, T_WALK_OPEN_FROM_ROOT};
+    // One every 5 ms: past the keeper's first back-off (50 ms) and a compositor's start.
+    const GAP_KNOCKS: u32 = 60;
+    let connect = |path: &[u8]| unsafe { t_open(T_WALK_OPEN_FROM_ROOT, path.as_ptr(), path.len(), T_OREAD) };
+    let failed = |why: &str| -> i64 { t_putstr(&alloc::format!("stranger: FAIL {}\n", why)); 1 };
+    let knock = || -> Result<(), alloc::string::String> {
+        let root = connect(b"/srv/lictor");
+        if root >= 0 {
+            unsafe { t_close(root); }
+            return Err("admitted by the seat broker".into());
+        }
+        match Error::from_syscall_return(root) {
+            Err(Error::Io) => Ok(()),
+            _ => Err(alloc::format!("the knock never reached the broker ({})", root)),
+        }
+    };
+    let ctl_answers = |root: i64| {
+        let ctl = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OREAD) };
+        if ctl >= 0 { unsafe { t_close(ctl); } }
+        ctl >= 0
+    };
+    let standing = connect(b"/srv/tapestry");
+    if standing < 0 || !ctl_answers(standing) { return failed("no compositor before the restart"); }
+    if let Err(why) = knock() { return failed(&alloc::format!("before the restart: {}", why)); }
+    let pid = unsafe { libthyla_rs::t_getpid() };
+    t_putstr(&alloc::format!("stranger: pid={} refused before the restart\n", pid));
+    // The connection dies with the compositor it reached, never moving to the next.
+    let mut passes = 0;
+    while ctl_answers(standing) {
+        passes += 1;
+        if passes > 40_000 { return failed("the compositor never went"); }
+        let _ = sleep(Duration::from_millis(3));
+    }
+    unsafe { t_close(standing); }
+    for n in 0..GAP_KNOCKS {
+        if let Err(why) = knock() { return failed(&alloc::format!("{} knocks after the death: {}", n, why)); }
+        let _ = sleep(Duration::from_millis(5));
+    }
+    // Its successor serves only once Lictor has admitted it.
+    passes = 0;
+    loop {
+        let root = connect(b"/srv/tapestry");
+        let up = root >= 0 && ctl_answers(root);
+        if root >= 0 { unsafe { t_close(root); } }
+        if up { break; }
+        passes += 1;
+        if passes > 1_500 { return failed("no compositor came after the restart"); }
+        let _ = sleep(Duration::from_millis(20));
+    }
+    if let Err(why) = knock() { return failed(&alloc::format!("after the restart: {}", why)); }
+    t_putstr(&alloc::format!("stranger: PASS pid={} refused at each of {} knocks\n", pid, GAP_KNOCKS + 2));
     0
 }
 

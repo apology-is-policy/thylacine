@@ -1,13 +1,20 @@
 // view -- the pure brain (I-47, HALCYON.md 14.7): media sniffing + decode to
-// the ARGB raster halcyond's cartoon Op::Image wants. No syscalls here (the
-// bin owns those); host-tested. Decode lives in this short-lived program, not
-// in halcyond -- hostile image bytes must parse in a sacrificial process.
+// the ARGB raster halcyond's cartoon Op::Image wants, and the answer `view-decode`
+// gives the program that started it. No syscalls here (the bins and `confined` own
+// those); host-tested. Hostile image bytes must parse in a sacrificial process: never in
+// halcyond, and for `view` and `gallery` in one that can reach nothing
+// (docs/BROWSER-IPC-DESIGN.md 10.1).
 
 #![no_std]
 
 extern crate alloc;
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
+
+#[cfg(feature = "backend")]
+pub mod confined;
 
 /// A recognized media kind, from the file's leading magic bytes (never the
 /// extension -- the bytes are the truth, and the obj-verb menu offers `view`
@@ -72,17 +79,146 @@ pub const READ_CAP: usize = 16 * 1024 * 1024;
 /// view's local decode.
 pub const VIEW_MAX_PIXELS: u64 = 3 * 1024 * 1024;
 
-/// Read a PNG's pixel dimensions from its headers WITHOUT decoding the image.
+/// What the decoder of a picture of at most `max_pixels` may use, in 4 KiB pages: the
+/// largest draw counted above, the malformed 16-bit PNG's 32 bytes a pixel with its input
+/// held twice, and 16 MiB for the rest of the program.
+pub const fn decoder_pages(max_pixels: u64) -> u32 {
+    ((32 * max_pixels + 2 * READ_CAP as u64 + (16 << 20)) >> 12) as u32
+}
+
+/// The least it is started with, when the program that starts it may use less than twice
+/// this itself: enough for the pictures a small pane shows.
+pub const DECODER_PAGES_LEAST: u32 = decoder_pages(VIEW_MAX_PIXELS) / 8;
+
+/// Decode a picture of at most `max_pixels`, which is checked from the headers first.
+/// Only `view-decode` calls this: a program that shows pictures has `confined::decode`.
+pub fn decode(bytes: &[u8], max_pixels: u64) -> Result<Raster, String> {
+    match sniff(bytes) {
+        Kind::Png => {
+            within_budget(png_dimensions(bytes), max_pixels)?;
+            decode_png(bytes).map_err(String::from)
+        }
+        Kind::Jpeg => {
+            within_budget(jpeg_dimensions(bytes), max_pixels)?;
+            decode_jpeg(bytes).map_err(String::from)
+        }
+        Kind::Other => Err(String::from(NOT_A_PICTURE)),
+    }
+}
+
+pub const NOT_A_PICTURE: &str = "not a PNG or JPEG picture";
+/// For a file past `READ_CAP`.
+pub const TOO_LONG: &str = "larger than 16 MiB";
+
+fn within_budget(dims: Result<(u32, u32), &'static str>, max_pixels: u64) -> Result<(), String> {
+    match dims {
+        Ok((w, h)) if !within_pixel_budget(w, h, max_pixels) => Err(format!(
+            "image too large ({}x{}; over the {} Mpx budget)",
+            w,
+            h,
+            max_pixels >> 20
+        )),
+        Ok(_) => Ok(()),
+        Err(e) => Err(String::from(e)),
+    }
+}
+
+/// The one message `view-decode` sends: a raster is on offer, or there is none.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Answer {
+    /// Its size, and the number its `w * h` pixels, 4 bytes each, are offered under.
+    Raster { w: u32, h: u32, offer: u64 },
+    /// Why not, in one line.
+    Refused(String),
+}
+
+/// The longest message that is an answer.
+pub const ANSWER_MAX: usize = 4 + REASON_MAX;
+const REASON_MAX: usize = 200;
+const RASTER: [u8; 4] = *b"rast";
+const REFUSED: [u8; 4] = *b"none";
+
+impl Answer {
+    /// The message: a tag, then `w`, `h` and `offer`, or the reason, cut to what fits.
+    pub fn pack(&self) -> Vec<u8> {
+        let mut m = Vec::with_capacity(ANSWER_MAX);
+        match self {
+            Answer::Raster { w, h, offer } => {
+                m.extend_from_slice(&RASTER);
+                m.extend_from_slice(&w.to_le_bytes());
+                m.extend_from_slice(&h.to_le_bytes());
+                m.extend_from_slice(&offer.to_le_bytes());
+            }
+            Answer::Refused(why) => {
+                m.extend_from_slice(&REFUSED);
+                m.extend(why.bytes().take(REASON_MAX));
+            }
+        }
+        m
+    }
+
+    /// Read a message from a decoder the picture may have taken over. A size is one of at
+    /// most `max_pixels`, and a reason is printable ASCII, so neither needs another look.
+    pub fn parse(m: &[u8], max_pixels: u64) -> Option<Answer> {
+        let (tag, rest) = m.split_first_chunk::<4>()?;
+        match *tag {
+            RASTER => {
+                let rest: &[u8; 16] = rest.try_into().ok()?;
+                let w = u32::from_le_bytes(rest[..4].try_into().ok()?);
+                let h = u32::from_le_bytes(rest[4..8].try_into().ok()?);
+                let offer = u64::from_le_bytes(rest[8..].try_into().ok()?);
+                (w != 0 && h != 0 && within_pixel_budget(w, h, max_pixels))
+                    .then_some(Answer::Raster { w, h, offer })
+            }
+            REFUSED if !rest.is_empty() && rest.len() <= REASON_MAX => Some(Answer::Refused(
+                rest.iter().map(|&b| if (b' '..=b'~').contains(&b) { b as char } else { '?' }).collect(),
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// A PNG chunk is its length, its type, the data and a checksum.
+const CHUNK_HEAD: usize = 8;
+const CHUNK_REST: usize = 12;
+
+/// Read a PNG's pixel dimensions from its first chunk, WITHOUT decoding the image.
 /// Callers use this to reject an over-budget image (a clean error) BEFORE the
 /// full decode, whose peak working set (samples + argb + the compressed input)
 /// is several times the pixel count, and the heap grows to hold it: the
-/// caller's budget is the only bound. Cheap: parses only the IHDR.
+/// caller's budget is the only bound. The decoder's own header pass will not do: it
+/// goes through every chunk up to the pixels, and unpacks the compressed ones.
 pub fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
-    use zune_png::PngDecoder;
-    let mut dec = PngDecoder::new(bytes);
-    dec.decode_headers().map_err(|_| "png: malformed headers")?;
-    let (w, h) = dec.get_dimensions().ok_or("png: no dimensions")?;
-    Ok((w as u32, h as u32))
+    const HEAD: &[u8; CHUNK_HEAD] = b"\0\0\0\x0dIHDR";
+    let bad = "png: malformed headers";
+    let head = bytes.strip_prefix(&PNG_MAGIC).and_then(|b| b.strip_prefix(HEAD)).ok_or(bad)?;
+    let (w, rest) = head.split_first_chunk::<4>().ok_or(bad)?;
+    let (h, _) = rest.split_first_chunk::<4>().ok_or(bad)?;
+    match (u32::from_be_bytes(*w), u32::from_be_bytes(*h)) {
+        (0, _) | (_, 0) => Err(bad),
+        size => Ok(size),
+    }
+}
+
+/// The PNG without its compressed side data (a colour profile, compressed text), which
+/// the decoder would unpack, to a gigabyte if it says so, and nothing here uses. None
+/// when it has none.
+fn without_compressed_extras(png: &[u8]) -> Option<Vec<u8>> {
+    let extra = |kind: &[u8]| matches!(kind, b"iCCP" | b"zTXt" | b"iTXt");
+    let mut kept: Option<Vec<u8>> = None;
+    let mut at = PNG_MAGIC.len();
+    while let Some(head) = png.get(at..).and_then(|b| b.first_chunk::<CHUNK_HEAD>()) {
+        let data = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        // A length past the end is the decoder's to refuse.
+        let end = at.saturating_add(CHUNK_REST).saturating_add(data).min(png.len());
+        if extra(&head[4..]) {
+            kept.get_or_insert_with(|| png[..at].to_vec());
+        } else if let Some(k) = &mut kept {
+            k.extend_from_slice(&png[at..end]);
+        }
+        at = end;
+    }
+    kept
 }
 
 /// Does an image of `w x h` fit a decode budget of `max` pixels? The budget is
@@ -190,7 +326,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<Raster, &'static str> {
     // no 16-bit copy reaches this function. The decode's peak is zune's; the
     // callers' pixel budgets bound it (view's main.rs states it per format).
     let opts = DecoderOptions::default().png_set_strip_to_8bit(true);
-    let mut dec = PngDecoder::new_with_options(bytes, opts);
+    let kept = without_compressed_extras(bytes);
+    let mut dec = PngDecoder::new_with_options(kept.as_deref().unwrap_or(bytes), opts);
     dec.decode_headers().map_err(|_| "png: malformed headers")?;
     let (w, h) = dec.get_dimensions().ok_or("png: no dimensions")?;
     let cs = dec.get_colorspace().ok_or("png: unknown colorspace")?;
@@ -454,6 +591,55 @@ mod tests {
         assert_eq!(png_dimensions(include_bytes!("testdata/2x2.png")).unwrap(), (2, 2));
         assert_eq!(png_dimensions(include_bytes!("../testdata/test.png")).unwrap(), (640, 400));
         assert!(png_dimensions(b"not a png").is_err());
+        let png = include_bytes!("testdata/2x2.png");
+        for cut in 0..24 {
+            assert!(png_dimensions(&png[..cut]).is_err(), "cut at {}", cut);
+        }
+        let mut flat = png.to_vec();
+        flat[23] = 0;
+        assert!(png_dimensions(&flat).is_err(), "no height");
+    }
+
+    // A chunk as the decoder wants it, with its checksum.
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut c = (data.len() as u32).to_be_bytes().to_vec();
+        c.extend_from_slice(kind);
+        c.extend_from_slice(data);
+        let crc = c[4..].iter().fold(!0u32, |mut r, &b| {
+            r ^= b as u32;
+            for _ in 0..8 {
+                r = if r & 1 != 0 { r >> 1 ^ 0xEDB8_8320 } else { r >> 1 };
+            }
+            r
+        });
+        c.extend_from_slice(&(!crc).to_be_bytes());
+        c
+    }
+
+    #[test]
+    fn compressed_side_data_never_reaches_the_decoder() {
+        let png = include_bytes!("testdata/2x2.png");
+        assert_eq!(without_compressed_extras(png), None, "nothing to take out, nothing copied");
+        // After the first chunk, and again before the last one.
+        let (first, last) = (8 + 25, png.len() - 12);
+        let mut fat = png[..first].to_vec();
+        fat.extend(chunk(b"iCCP", b"p\0\0not a stream"));
+        fat.extend(chunk(b"tEXt", b"kept\0as it is"));
+        fat.extend(chunk(b"zTXt", b"k\0\0nor this"));
+        fat.extend_from_slice(&png[first..last]);
+        fat.extend(chunk(b"iTXt", b"k\0\x01\0\0\0nor this"));
+        fat.extend_from_slice(&png[last..]);
+        let thin = without_compressed_extras(&fat).expect("three to take out");
+        let mut wanted = png[..first].to_vec();
+        wanted.extend(chunk(b"tEXt", b"kept\0as it is"));
+        wanted.extend_from_slice(&png[first..]);
+        assert_eq!(thin, wanted);
+        assert_eq!(decode_png(&fat).expect("decode").argb, decode_png(png).expect("decode").argb);
+        // A chunk that says it is longer than the file.
+        let mut long = png[..first].to_vec();
+        long.extend_from_slice(b"\xff\xff\xff\xffiCCPx");
+        assert_eq!(without_compressed_extras(&long).as_deref(), Some(&png[..first]));
+        assert!(decode_png(&long).is_err());
     }
 
     #[test]
@@ -553,5 +739,91 @@ mod tests {
         assert!(chan(tl, 16) > chan(tl, 8) + 40 && chan(tl, 16) > chan(tl, 0) + 40, "TL red-dominant, got {:08X}", tl);
         let br = at(24, 24); // white quadrant
         assert!(chan(br, 16) > 150 && chan(br, 8) > 150 && chan(br, 0) > 150, "BR bright, got {:08X}", br);
+    }
+
+    fn raster_message(w: u32, h: u32) -> Vec<u8> {
+        Answer::Raster { w, h, offer: 0x0102_0304_0506_0708 }.pack()
+    }
+    fn answer(m: &[u8]) -> Option<Answer> {
+        Answer::parse(m, VIEW_MAX_PIXELS)
+    }
+
+    #[test]
+    fn an_answer_survives_the_trip() {
+        for a in [
+            Answer::Raster { w: 640, h: 400, offer: u64::MAX },
+            Answer::Raster { w: 1, h: VIEW_MAX_PIXELS as u32, offer: 1 },
+            Answer::Refused(String::from("png: malformed headers")),
+        ] {
+            let m = a.pack();
+            assert!(m.len() <= ANSWER_MAX);
+            assert_eq!(answer(&m), Some(a));
+        }
+        assert_eq!(
+            raster_message(2, 3),
+            [b'r', b'a', b's', b't', 2, 0, 0, 0, 3, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn an_answer_view_would_not_accept_is_none() {
+        let good = raster_message(2, 2);
+        assert!(answer(&good).is_some(), "control");
+        for n in 0..good.len() {
+            assert_eq!(answer(&good[..n]), None, "cut to {n}");
+        }
+        let mut long = good.clone();
+        long.push(0);
+        assert_eq!(answer(&long), None);
+        let mut tag = good;
+        tag[0] ^= 1;
+        assert_eq!(answer(&tag), None);
+        assert_eq!(answer(&raster_message(0, 2)), None);
+        assert_eq!(answer(&raster_message(2, 0)), None);
+        assert_eq!(answer(&raster_message(1, VIEW_MAX_PIXELS as u32 + 1)), None);
+        assert_eq!(answer(&raster_message(u32::MAX, u32::MAX)), None);
+        // Each starter has a limit of its own.
+        let larger = raster_message(4096, 3072);
+        assert_eq!(answer(&larger), None);
+        assert!(Answer::parse(&larger, 4096 * 3072).is_some());
+        assert_eq!(Answer::parse(&larger, 4096 * 3072 - 1), None);
+        assert_eq!(answer(b"none"), None, "a refusal says why");
+    }
+
+    #[test]
+    fn a_reason_is_one_printable_line_that_fits() {
+        let m = Answer::Refused(String::from("a\x1b[2J\nb\u{202e}~ ")).pack();
+        assert_eq!(answer(&m), Some(Answer::Refused(String::from("a?[2J?b???~ "))));
+        let m = Answer::Refused("x".repeat(REASON_MAX + 1)).pack();
+        assert_eq!(m.len(), ANSWER_MAX);
+        assert_eq!(answer(&m), Some(Answer::Refused("x".repeat(REASON_MAX))));
+        let mut over = m;
+        over.push(b'x');
+        assert_eq!(answer(&over), None);
+    }
+
+    #[test]
+    fn decode_answers_for_every_kind() {
+        let r = decode(include_bytes!("testdata/2x2.png"), VIEW_MAX_PIXELS).ok().unwrap();
+        assert_eq!((r.w, r.h, r.argb.len()), (2, 2, 4));
+        let r = decode(include_bytes!("testdata/quad.jpg"), VIEW_MAX_PIXELS).ok().unwrap();
+        assert_eq!((r.w, r.h), (32, 32));
+        assert_eq!(decode(b"plain text", VIEW_MAX_PIXELS).err().unwrap(), NOT_A_PICTURE);
+        // A header that says more than the budget, under a checksum that says it is whole.
+        let mut big = include_bytes!("testdata/2x2.png").to_vec();
+        big[16..20].copy_from_slice(&2049u32.to_be_bytes());
+        big[20..24].copy_from_slice(&2048u32.to_be_bytes());
+        let mut crc = !0u32;
+        for &b in &big[12..29] {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        big[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        assert_eq!(png_dimensions(&big), Ok((2049, 2048)));
+        assert_eq!(decode(&big, VIEW_MAX_PIXELS).err().unwrap(), "image too large (2049x2048; over the 3 Mpx budget)");
+        // Another starter's larger limit lets it through to the decoder, which finds no pixels.
+        assert_eq!(decode(&big, 12 << 20).err().unwrap(), "png: decode failed");
     }
 }

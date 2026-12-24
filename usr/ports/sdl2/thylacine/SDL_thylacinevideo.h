@@ -54,6 +54,14 @@ typedef struct SDL_WindowData
     uint32_t frame_seq;
     uint32_t presented_seq;
     int nopace;
+    /* COMPOSITOR-SUPERVISION section 10 item 6 (vote M103): the pump sets
+     * `gone` under `lock` when its read finds the session dead, and leaves;
+     * the main thread re-attaches at its next PumpEvents, present or swap.
+     * `gen` counts the surfaces this window has had, so a GL context bound
+     * to an earlier one re-binds even when the new mapping lands at the old
+     * address with the old size. */
+    int gone;
+    uint32_t gen;
 } SDL_WindowData;
 
 typedef struct SDL_VideoData
@@ -75,5 +83,22 @@ typedef struct SDL_VideoData
  * SDL_thylacinevideo.c for the full contract). Shared by the framebuffer
  * present and the GL swap -- one pacing policy, not two. */
 extern void THYLACINE_PaceFrame(SDL_WindowData *wd);
+
+/* How long a failed present, swap or reweave waits for the pump's verdict:
+ * the compositor's death fails the pump's read in the same step, so the
+ * verdict follows within a scheduling slice, and the bound is only what a
+ * failure on a live session costs. */
+#define THYLACINE_GONE_VERDICT_MS 500
+
+/* Whether the pump found the compositor gone, waiting up to `wait_ms` for its
+ * verdict (a failed write is only a suspicion; the pump's read is the judge).
+ * False when no pump runs. */
+extern SDL_bool THYLACINE_Gone(SDL_WindowData *wd, int wait_ms);
+
+/* Re-create the window's surface on the compositor that comes back (section
+ * 10 item 6), on the SDL thread: the old surface and its mapping go first,
+ * then SDL's window surface is invalidated and the app gets SIZE_CHANGED and
+ * EXPOSED. 0 re-attached; -1 none came back, and the app is sent CLOSE. */
+extern int THYLACINE_Reattach(_THIS, SDL_Window *window);
 
 #endif /* SDL_thylacinevideo_h_ */

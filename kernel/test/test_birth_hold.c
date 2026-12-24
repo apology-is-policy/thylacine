@@ -1093,12 +1093,8 @@ void test_first_entry_spawn_into_stop_parks(void) {
         "with no stop the spawned thread reached EL0 and faulted at its entry");
 }
 
-// Copied out of the cpio, whose data is only 4-aligned, for the ELF loader's
-// header cast (test_userspace_ramfs.c).
-#define FE_BLOB_MAX 16384
-static _Alignas(16) u8 g_fe_blob[FE_BLOB_MAX];
-
 struct fe_exec_args {
+    const u8 *blob;   // /hello, copied out of the cpio (4-aligned) for the ELF loader
     size_t size;
     bool   stop;
 };
@@ -1121,7 +1117,7 @@ static void fe_exec_thunk(void *arg) {
     const struct fe_exec_args *ea = (const struct fe_exec_args *)arg;
     struct Proc *p = current_thread()->proc;
     u64 entry = 0, sp = 0;
-    if (exec_setup(p, g_fe_blob, ea->size, &entry, &sp) != 0)
+    if (exec_setup(p, ea->blob, ea->size, &entry, &sp) != 0)
         exits("fe-exec");
     u32 insn = 0;
     if (uaccess_copy_in(&insn, entry, sizeof(insn)) != 0)
@@ -1138,16 +1134,17 @@ void test_first_entry_exec_into_stop_parks(void) {
     size_t size = 0;
     int lrc = devramfs_lookup("bin/hello", &cpio, &size);
     TEST_ASSERT(lrc == 0 && size > 0, "/hello is in the ramfs");
-    TEST_ASSERT(size <= FE_BLOB_MAX, "/hello fits the aligned copy");
+    u8 *blob = test_scratch(size);
+    TEST_ASSERT(blob != NULL, "the aligned copy of /hello");
     const u8 *src = (const u8 *)cpio;
     for (size_t i = 0; i < size; i++)
-        g_fe_blob[i] = src[i];
+        blob[i] = src[i];
 
     // (a) A stop pending at the first entry: the image parks at its entry, on
     //     a fresh frame, and dies of the kill there.
     __atomic_store_n(&g_fe_entry, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_fe_insn, 0, __ATOMIC_RELAXED);
-    struct fe_exec_args args = { .size = size, .stop = true };
+    struct fe_exec_args args = { .blob = blob, .size = size, .stop = true };
     int pid = rfork(RFPROC, fe_exec_thunk, &args);
     struct Proc *c = (pid > 0) ? proc_find_by_pid(pid) : NULL;
     struct fe_parked w = { .c = c, .tid = 0 };

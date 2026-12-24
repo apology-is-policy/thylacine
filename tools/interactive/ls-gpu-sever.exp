@@ -1,0 +1,249 @@
+#!/usr/bin/env expect
+# ls-gpu-sever -- a compositor whose GPU client has failed stops at once, and
+# the session goes on with the one that replaces it.
+#
+# tapestryd reaches lictor through one client, which latches failed on a lost
+# transport or a reply that does not decode: every later call answers
+# Err(Hardware) without reaching the broker. Until vote M74 (2026-12-10) the
+# serve loop found out only when SEAT news made it ask the seat, so a latched
+# client left a loop running that could no longer present, take a fence or
+# read the seat (OPEN-BUGS 2026-11-19T21:27Z). The loop now ends at its head
+# once the client has latched, saying "tapestryd: gpu client failed". Then
+# docs/COMPOSITOR-SUPERVISION.md takes over: warden's keeper starts another
+# compositor, Lictor retires the dead one's objects and admits it, and the
+# console renderer and an SDL program that were running re-attach to it.
+#
+# THYLACINE_TEST_GPU_SEVER=1 puts thylacine.test-gpu-sever on the kernel
+# command line. A test-mode tapestryd then loses its own transport to the
+# broker at the create of a 61x53 surface and makes one call over it, so the
+# client latches through its own transport-error path. The descriptor stays
+# open, so the broker sees no hang-up and sends no news: only the head check
+# can end the loop. The loop serves the create's write and goes straight back
+# to its head (its poll comes before the service), so no later wake is needed.
+#
+# Needs: the lever armed in the compositor's ctl; the client latched at the
+# create; then the exit line, with no seat-state or news failure and no
+# extinction before it. With the head check removed the client still latches and
+# the loop runs on: the wait for the exit line times out.
+#
+# After the exit: the keeper's restart, Lictor's hide of the pointer the dead
+# compositor left (it shows one from its first frame), its retire and its
+# admission of the new peer, the console's re-attach and the SDL program's, in any order; the SDL
+# program ending in PASS. /dev/tapestry is each login's own mount (section 10
+# item 7), so in the shell that was running its ctl stays dead until that shell
+# mounts /srv/tapestry there itself, while `halcyon layout save`, which opens
+# /srv/tapestry, works; and a new login's ctl answers. Before the sever, a restore tool's empty panes close when it exits,
+# though the login's mount still holds a connection of the same user.
+#
+# A stranger knocks at Lictor's door all the while: caps-probe, an ordinary program of
+# the user's. Lictor says each refusal with the compositor the kernel names as it
+# refuses, so the leg needs one under the old compositor, one with none named and one
+# under the new, all of the stranger's pid. The stranger fails if a knock is admitted, or
+# is answered by anything but Lictor's hang-up. It cannot see a knock Lictor held for a
+# while before refusing it.
+#
+# Runs under HVF on the ci image.
+
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_TEST_GPU_SEVER) 1
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+# The arm is asked of the compositor's state, not of its boot line, which can
+# land on either side of the login prompt.
+set timeout 30
+lc_send "cat /dev/tapestry/ctl; echo ctl-before"
+expect {
+    -re {display [0-9]+ [0-9]+[^\n]*\n(.|\n)*test-gpu-sever armed[^\n]*\n(.|\n)*\nctl-before} {
+        lc_step "the compositor answers before the sever, with the lever armed"
+    }
+    -re {\nctl-before} { lc_fail "the compositor's ctl carries no display line or no armed lever" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction before the sever" }
+    timeout { lc_fail "the compositor's ctl never answered, before the sever (30s)" }
+    eof { lc_fail "unexpected EOF before the sever" }
+}
+
+# A save first: it makes the layouts directory the next leg writes in.
+lc_send "halcyon layout save sever-a && echo save-a-ok; echo save-a-done"
+lc_within 30 {
+    -re {\nsave-a-ok[\r\n](.|\n)*\nsave-a-done} { lc_step "halcyon layout save works before the sever" }
+    -re {\nsave-a-done} { lc_fail "halcyon layout save failed with a live compositor" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the save" }
+    timeout { lc_fail "halcyon layout save never returned (30s)" }
+    eof { lc_fail "unexpected EOF at the save" }
+}
+
+# Two panes nothing hosts: the restore tool splits them on its own connection and
+# exits, and the compositor closes them although this login's mount is open.
+set lay /home/michael/lib/halcyon/layouts/empties
+lc_send "echo 'halcyon-layout v1' > $lay"
+lc_send "echo 'splith n=2 active=0' >> $lay"
+lc_send "echo '  leaf' >> $lay"
+lc_send "echo '  leaf' >> $lay"
+lc_send "halcyon layout restore empties; echo restore-done"
+lc_within 40 {
+    -re {tapestryd: reaped ([0-9]+) empty leaf/leaves of principal [0-9]+[\r\n]} {
+        if {$expect_out(1,string) != 2} { lc_fail "the restore tool's exit closed $expect_out(1,string) empty panes, not its 2" }
+        lc_step "the restore tool's 2 empty panes closed at its exit, with the login's mount still open"
+    }
+    -re {halcyon: [^\r\n]*(malformed layout|unreachable|refused|diverge)[^\r\n]*[\r\n]} { lc_fail "the restore tool did not build the two empty panes: [string trim $expect_out(0,string)]" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the restore" }
+    timeout { lc_fail "the restore tool's empty panes never closed (40s): the login's own mount holds them" }
+    eof { lc_fail "unexpected EOF at the restore" }
+}
+
+# An SDL program with a window, running across the restart. It re-presents once a
+# second for its hold, so it is still up when the compositor goes.
+lc_send "/bin/sdl-probe 45 &"
+lc_within 40 {
+    -re {sdl-probe: SHOWING} { lc_step "an SDL program holds a window" }
+    -re {sdl-probe: FAIL[^\r\n]*[\r\n]} { lc_fail "the SDL program failed before the sever: $expect_out(0,string)" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the SDL program" }
+    timeout { lc_fail "the SDL program never showed its window (40s)" }
+    eof { lc_fail "unexpected EOF at the SDL program" }
+}
+
+lc_send "/bin/caps-probe --stranger &"
+lc_within 20 {
+    -re {lictor: peer refused pid=([0-9]+) designated=([1-9][0-9]*) known=true alive=1[\r\n](.|\n)*stranger: pid=([0-9]+) refused before the restart[\r\n]} {
+        set stranger $expect_out(4,string)
+        set old $expect_out(2,string)
+        if {$expect_out(1,string) != $stranger || $old == $stranger} { lc_fail "Lictor's refusal is not the stranger's: [string trim $expect_out(0,string)]" }
+        lc_step "a stranger (pid $stranger) is refused while the kernel names pid $old"
+    }
+    -re {stranger: FAIL[^\r\n]*[\r\n]} { lc_fail "before the sever, [string trim $expect_out(0,string)]" }
+    -re {stranger: pid=[^\r\n]*[\r\n]} { lc_fail "the stranger was refused, but not by Lictor's word" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the stranger's first knock" }
+    timeout { lc_fail "the stranger never knocked (20s)" }
+    eof { lc_fail "unexpected EOF at the stranger's first knock" }
+}
+
+# tapestryd says each line below in one write, so a line is never split; the
+# shell's echo is, so no wait anchors on it. Each wait is ONE alternation,
+# dispatched on the text: separate arms are tried in list order, and the one
+# that matches consumes every line before its match.
+lc_send "echo 'create 61 53' > /dev/tapestry/surface/new; echo create-returned"
+set timeout 30
+expect {
+    -re {test-gpu-sever: the transport to the broker is lost and the gpu client latched|test-gpu-sever: the transport is lost but the gpu client did NOT latch|tapestryd: gpu client failed|EXTINCTION:} {
+        set m $expect_out(0,string)
+        if {[string match "*EXTINCTION:*" $m]} {
+            lc_extinction_fail "kernel extinction at the sever"
+        } elseif {[string match "*did NOT latch*" $m]} {
+            lc_fail "the lever lost the transport but the client did not latch: the premise failed"
+        } elseif {[string match "*gpu client failed*" $m]} {
+            lc_fail "the loop's exit line came before the lever's: the client latched before the sever"
+        }
+        lc_step "the 61x53 create lost the compositor's transport, and its gpu client latched"
+    }
+    timeout { lc_fail "no sever line within 30s of the 61x53 create (was the lever armed?)" }
+    eof { lc_fail "unexpected EOF at the sever" }
+}
+
+set timeout 30
+expect {
+    -re {tapestryd: gpu client failed|tapestryd: seat state failed|tapestryd: lictor news failed|EXTINCTION:} {
+        set m $expect_out(0,string)
+        if {[string match "*EXTINCTION:*" $m]} {
+            lc_extinction_fail "kernel extinction after the sever"
+        } elseif {[string match "*seat state failed*" $m]} {
+            lc_fail "the loop ended at a seat-state failure, not at its head: SEAT news reached it"
+        } elseif {[string match "*news failed*" $m]} {
+            lc_fail "the loop ended because lictor's news failed, not at its head"
+        }
+        lc_step "the serve loop ended at its head, saying its gpu client failed"
+    }
+    timeout { lc_fail "the serve loop ran on for 30s with a latched gpu client (no 'tapestryd: gpu client failed')" }
+    eof { lc_fail "unexpected EOF waiting for the loop's exit" }
+}
+
+# The restart, told by six processes: their lines come in any order, so one
+# alternation is asked until each has been seen.
+set want {keeper restart pointer retired admitted console sdl refused-between refused-after stranger}
+set seen {}
+while {[llength $seen] < [llength $want]} {
+    lc_within 60 {
+        -re {warden: compositor pid=[0-9]+ exited code=[^\r\n]*[\r\n]|warden: compositor -> restart 1/3 after [0-9]+ms|warden: compositor (-> restart [2-9]|gave up)[^\r\n]*[\r\n]|lictor: the gone compositor's pointer is off the screen|lictor: retired the gone compositor's [0-9]+ objects|lictor: accepted compositor peer|lictor: peer refused [^\r\n]*[\r\n]|stranger: [^\r\n]*[\r\n]|aurora: console re-attached [0-9]+x[0-9]+ cells|thylacine-sdl: re-attached \([0-9]+x[0-9]+\)|thylacine-sdl: no compositor came back|sdl-probe: (FAIL|PASS)[^\r\n]*[\r\n]|EXTINCTION:} {
+            set m $expect_out(0,string)
+            set k ""
+            switch -glob -- $m {
+                "*EXTINCTION:*"            { lc_extinction_fail "kernel extinction during the compositor's restart" }
+                "*restart 1/3*"            { set k restart }
+                "*exited code=*"           { set k keeper }
+                "*pointer is off*"         { set k pointer }
+                "*retired the gone*"       { set k retired }
+                "*accepted compositor*"    { set k admitted }
+                "*console re-attached*"    { set k console }
+                "*thylacine-sdl: re-att*"  { set k sdl }
+                "*stranger: FAIL*"         { lc_fail $m }
+                "*stranger: PASS*" {
+                    if {![string match "*pid=$stranger *" $m]} { lc_fail "another stranger's verdict: $m" }
+                    set k stranger
+                }
+                "*peer refused*" {
+                    if {![regexp {pid=([0-9]+) designated=([0-9]+) known=true alive=1} $m -> who named] || $who != $stranger} {
+                        lc_fail "Lictor refused someone else, or without the kernel's word: $m"
+                    }
+                    if {$named == 0} { set k refused-between } elseif {$named != $old} { set k refused-after }
+                }
+                default                    { lc_fail "the restart went wrong (seen so far: $seen): $m" }
+            }
+            # A refusal while the kernel still names the old compositor carries no key.
+            if {$k ne "" && $k ni $seen} { lappend seen $k; lc_step "restart: [string trim $m]" }
+        }
+        timeout { lc_fail "the restart stopped short: saw {$seen} of {$want} (60s without another line)" }
+        eof { lc_fail "unexpected EOF during the restart" }
+    }
+}
+
+# This shell's mount names the compositor that died, and stays dead.
+set timeout 30
+lc_send "cat /dev/tapestry/ctl; echo ctl-after"
+expect {
+    -re {display [0-9]+ [0-9]+[^\n]*\n(.|\n)*\nctl-after} { lc_fail "a mount made before the restart answers: it should name the dead compositor" }
+    -re {\nctl-after} { lc_step "the running shell's mount is dead" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction after the compositor stopped" }
+    timeout { lc_fail "the ctl read after the exit never returned (30s)" }
+    eof { lc_fail "unexpected EOF after the compositor stopped" }
+}
+lc_send "mount /srv/tapestry /dev/tapestry; cat /dev/tapestry/ctl; echo ctl-again"
+lc_within 30 {
+    -re {display [0-9]+ [0-9]+[^\n]*\n(.|\n)*\nctl-again} { lc_step "that shell mounts the new compositor itself" }
+    -re {\nctl-again} { lc_fail "the shell's own mount of /srv/tapestry does not answer" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the shell's own mount" }
+    timeout { lc_fail "the shell's own mount never returned (30s)" }
+    eof { lc_fail "unexpected EOF at the shell's own mount" }
+}
+lc_send "halcyon layout save sever-b && echo save-b-ok; echo save-b-done"
+lc_within 30 {
+    -re {\nsave-b-ok[\r\n](.|\n)*\nsave-b-done} { lc_step "halcyon layout save works in that shell" }
+    -re {\nsave-b-done} { lc_fail "halcyon layout save failed in a shell from before the restart" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the second save" }
+    timeout { lc_fail "halcyon layout save never returned after the restart (30s)" }
+    eof { lc_fail "unexpected EOF at the second save" }
+}
+
+lc_within 90 {
+    -re {sdl-probe: PASS[^\r\n]*[\r\n]} { lc_step "the SDL program ran on to its end" }
+    -re {sdl-probe: FAIL[^\r\n]*[\r\n]} { lc_fail "the SDL program failed after the restart: $expect_out(0,string)" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction after the restart" }
+    timeout { lc_fail "the SDL program never finished (90s)" }
+    eof { lc_fail "unexpected EOF waiting for the SDL program" }
+}
+
+# The same read, one variable away: a login made after the restart.
+lc_send "exit"
+lc_login michael correct-horse-battery-staple-v1
+set timeout 30
+lc_send "cat /dev/tapestry/ctl; echo ctl-new"
+expect {
+    -re {display [0-9]+ [0-9]+[^\n]*\n(.|\n)*\nctl-new} { lc_step "a new login's mount reaches the new compositor" }
+    -re {\nctl-new} { lc_fail "a new login's /dev/tapestry does not answer after the restart" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the new login" }
+    timeout { lc_fail "the new login's ctl read never returned (30s)" }
+    eof { lc_fail "unexpected EOF at the new login" }
+}
+lc_pass "gpu-sever: the compositor stopped at its loop's head, another took its place, a stranger was refused throughout, the console and an SDL program re-attached, and a new login's /dev/tapestry answers"

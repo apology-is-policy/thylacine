@@ -19,8 +19,37 @@ design:
   - "docs/MENAGERIE.md section 5 (the warden's supervision loop)"
   - "docs/MENAGERIE.md section 7 (the discovery sources)"
 created: 2026-08-03
-updated: 2026-08-03
+updated: 2026-12-22
 ---
+## The compositor keeper's policy (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
+
+`supervise.rs` also holds the pure policy of the warden's compositor keeper
+([[sub-warden]]): `Keeper::next(exit, served_ms, now_ms)` over `KeptExit`
+(`Clean`, `Refused`, `Crashed`) returns `KeeperStep` (`Restart { delay_ms }`,
+`Stop`, `GiveUp`). A clean exit stops. A crash spends the driver budget
+(`RESTART_LIMIT` restarts at `backoff_ms`; `RESTARTED_ARG` is what a restarted
+display broker is told), except that an incarnation which
+served `KEEPER_SERVED_RESET_MS` (60 s, vote M92) first clears the count. A
+refusal is retried at `backoff_ms` of the refusals so far without counting
+while it is within `KEEPER_REFUSED_WINDOW_MS` (30 s) of the first refusal of the
+run, and past it counts once; a counted crash ends the run. Host tests
+`keeper_*` in the file; each of four mutants (no served reset, refusals counted,
+a crash that keeps the window, a clean exit restarted) turns its test red.
+
+`KEEPER_HORIZON_MS` (159 s) is the longest the keeper takes, from an
+incarnation's end, to have a ready incarnation or to give up: at most
+`RESTART_LIMIT` counted crashes, and between two of them one start, the starts
+refused within `KEEPER_REFUSED_WINDOW_MS` of its refusal, and the start whose
+refusal lands past it, each start at most `KEEPER_START_MS` (the back-off cap,
+`READY_WAIT_MS`, and `KEEPER_START_SLACK_MS`, an allowance for the spawn and
+the teardown). libtapestry's `COMPOSITOR_RETURN_MS` is pinned to it
+([[sub-libtapestry]]), and the warden's readiness poll is built from
+`READY_WAIT_MS` ([[sub-warden]]). Host test
+`keeper_horizon_outlasts_every_schedule_and_is_reached` drives `Keeper::next`
+over the schedule that reaches it and 2000 others, each start's length taken
+from its own step's delay; two mutants (one crash's worth, a start without
+the readiness wait) turn it red.
+
 ## Purpose
 
 The other half of the driver framework: where a device node **comes from**, how a
@@ -311,11 +340,11 @@ attempt and in total.
   is the one seam the code actively guards.
 - **MSI.** Message-signalled vectors are a PCIe-source concern; the grant
   carries the count from the manifest and nothing intersects it here.
-- **Finer restart policy.** The kernel collapses every non-clean exit to a
-  single status, so the supervisor can distinguish crashed from clean but not
-  *which* failure. The pure state machine already accepts arbitrary codes, so
-  when structured exit status arrives only the warden's mapping changes — the
-  seam is pre-fitted.
+- **Finer restart policy.** The kernel hands the parent the low byte of the exit
+  status, so a driver's own code (`EXIT_BIND` 71, `EXIT_PROBE` 72, `EXIT_SERVE`
+  73, `EXIT_REFUSED` 74) reaches `next_step` whole. The driver policy still tells
+  only crashed from clean; the compositor's keeper is the one that reads a code,
+  `EXIT_REFUSED`.
 
 ## Caveats
 

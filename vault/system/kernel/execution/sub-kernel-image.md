@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-11-13
+updated: 2026-12-21
 ---
 ## Purpose
 
@@ -46,7 +46,8 @@ lookup and behaves like a transfer.
 **Only versioned content is cached (operator vote 114, round 31 F1).** Before
 the search, the lookup asks the Spoor's Dev `content_versioned`. A file that
 answers no -- every file of a dev9p session not latched cacheable, netd's
-among them -- is created un-registered, as a bypass is: its Burrow holds the
+among them, and a dev9p open that can stage (vote M29: its reads overlay
+bytes the server may yet refuse) -- is created un-registered, as a bypass is: its Burrow holds the
 Spoor exactly as long as a mapping does and never answers a hit, so whatever
 the server keeps for that open (a connection slot) goes with the last
 mapping, no later mapper is served its bytes, and none inherits its size.
@@ -83,6 +84,17 @@ wide devno hitting its own entry as the control.
 gets a new version, so it is a different key and misses the old entry; a Proc
 that already exec'd stays pinned to the bytes it started with. No invalidation
 path exists because none is needed.
+
+**A file mapping keys on the version its size probe fetched**, not the one its
+descriptor was opened at: `image_lookup_or_create_at(..., key_vers)`, which the
+`mmap` arms call with `spoor_file_size_vers`'s answer; `image_lookup_or_create`
+keys on the Spoor's own version, which is current for exec's fresh open. A
+write on the same client after an open moves the file's version on, and keyed
+on the open-time version a later mapping would find the Image from before the
+write (LARDER-DESIGN 12.6; M15 round 5, R5b-F8).
+`image.mapping_keys_on_the_probe_version` holds it: keyed on the descriptor's
+version the lookup misses the probe-keyed Image, keyed on the probe's it hits
+(the control).
 
 **Executability is in the key because of a fault-arm coupling.** A crafted ELF
 can declare two `PT_LOAD`s over an identical file window with different X bits.
@@ -258,6 +270,27 @@ identity only. The cross-binary content scan that would be KSM is declined as an
 ASLR-defeating side channel — a decision, not a gap, and the header is careful
 to say so.
 
+## The cache holds 9P sessions' fids (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
+
+A registered Burrow holds its Spoor by a keep, not a reference (`burrow_keep_spoor`, called after
+`g_image_lock` is dropped, the caller's handle reference keeping the entry from eviction meanwhile;
+[[sub-kernel-spoor]]). So the Dev hears when nothing but entries holds the file: for dev9p its fids
+become the kernel's and stop counting against the Proc that opened it. A mapped file whose descriptor
+is still open stays that Proc's (vote M110, 2026-12-21; until then the install handed it over at
+once, and a program that mapped a file and kept it open held a fid nobody was charged for, as many
+as it had descriptors and maps). Exec holds nothing but the image, so its file is handed over at the
+install. A hit hands nothing over, and a Burrow the cache did not register (private, a bypass, a lost
+race) holds a plain reference, so at most 128 opens, each with its base directory, are ever held
+uncharged.
+
+`image_cache_reclaim_dev(dc, devno)` evicts every idle entry of one device, a few at a time (victims
+detached under the lock and freed outside it, as the install's eviction does); a 9P walk at its limit
+uses it to give back the fids of its session's idle images. It answers how many files that closed: an
+entry whose file a descriptor or another window still holds goes too, and counts for nothing.
+Witnesses: `image.handover_when_only_the_cache_is_left`, `image.reclaim_counts_what_it_closes`,
+`image.reclaim_dev_takes_only_its_idle`, `image.bypass_takes_a_payer`,
+`dev9p.image_keeps_charge_while_open`.
+
 ## The cache is the pool's reserve under pressure (2026-09-23; B-1a' audit F8)
 
 The round-2 audit of B-1a' prosecuted the cache against the physical user pool
@@ -340,7 +373,11 @@ unversioned Dev apart, each clunking its Spoor at its last unref and keeping
 its own size, with the versioned fake caching the same identity as the
 control. The idle-evict
 helper exists both for test isolation and as a real regression on the
-detach-under-lock / unref-outside lifetime.
+detach-under-lock / unref-outside lifetime. That eviction can only take an
+idle entry, so every `image.*` test that takes a ref reads its values first,
+drops its refs, and asserts last: an assertion returns from the test, and a
+ref stranded by a failing one is a live entry no later eviction can take,
+which turns every later cache count red.
 `demand_page.idle_image_reclaimed_under_pressure` drives the reclaim end to
 end (the pool parked full; one allocation; the image stripped and still
 cached; the next lookup a hit) and `demand_page.file_pages_charge_the_holder`

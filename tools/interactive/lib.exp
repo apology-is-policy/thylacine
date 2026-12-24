@@ -610,9 +610,12 @@ proc lc_boot {} {
             -chardev socket,id=ser0,fd={SERIALFD},server=on,wait=on,mux=on \
             -mon chardev=ser0,mode=readline \
             > $vmlog 2>@1 &]
-        # This now proves serial-listen.py BOUND the socket -- it no longer
-        # proves qemu came up, because the listener exists before qemu is
-        # exec'd. A qemu that dies at startup is caught instead at the relay's
+        # expect keeps one exit handler: a scenario's own runs after this one.
+        exit -onexit "catch {lc_vm_kill}\n[exit -onexit]"
+        # This proves serial-listen.py LISTENS on the socket (it publishes the
+        # path only after listen(), so the relay's connect cannot fall between
+        # bind and listen) -- it no longer proves qemu came up, because the
+        # listener exists before qemu is exec'd. A qemu that dies at startup is caught instead at the relay's
         # connect(): its fds close with it, the listener is destroyed, and the
         # connect is REFUSED -- which the bridge reports as
         # `reason=connect-refused` and lc_fail surfaces as bridge-at-fail.
@@ -714,7 +717,9 @@ proc lc_boot {} {
 
 # Kill the socket-transport VM if one was started (no-op otherwise). The pty
 # transport's VM dies with its spawn; the socket VM is a background process
-# that must be reaped explicitly on both the pass and fail exits.
+# that must be reaped explicitly. lc_boot registers this for the script's exit,
+# so a scenario that ends on its lc_pass leaves no VM behind it either, also
+# where no wrapper reaps (tools/warp-host.sh runs its scripts directly).
 proc lc_vm_kill {} {
     if {[info exists ::lc_vm_pid]} {
         catch {exec kill -9 $::lc_vm_pid}
@@ -743,6 +748,33 @@ proc lc_within {seconds arms} {
     set code [catch {uplevel 1 [list expect $arms]} result options]
     set timeout $saved
     return -options $options $result
+}
+
+# For a scenario that keeps its own transcript (`log_file -a $path`) and needs a line the
+# guest may print on either side of the one it last matched: look in what has been read,
+# and failing that wait for it. A transcript polled between sleeps cannot grow, because
+# expect reads the serial only inside a wait. Returns what `regexp -inline` does (the
+# match, then its captures), and an empty list after $seconds without one.
+proc lc_logged {path re seconds what} {
+    global timeout
+    log_file
+    set f [open $path r]
+    fconfigure $f -translation binary
+    set body [read $f]
+    close $f
+    log_file -a $path
+    set m [regexp -inline -- $re $body]
+    if {[llength $m] > 0} { return $m }
+    set saved $timeout
+    set timeout $seconds
+    expect {
+        -re $re           { set m [regexp -inline -- $re $expect_out(0,string)] }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction while waiting for $what" }
+        timeout           {}
+        eof               { lc_fail "unexpected EOF while waiting for $what" }
+    }
+    set timeout $saved
+    return $m
 }
 
 # Wait for an EXACT string, with extinction / timeout / eof as hard failures.
@@ -865,7 +897,7 @@ proc lc_run_expect_hardfail_re {cmd expected failre} {
 # time (the PL011 runs without its FIFO), so a program that reads past its quit
 # key fails only when its read sees more than the quit: the usual case, not a
 # certainty, hence `rounds`. A swallowed head leaves the shell a mangled line,
-# and an interactive ut prints nothing for that, so each round then asks for
+# for which ut prints no more than its own error, so each round then asks for
 # $status under a second tag: that tag arriving first is the red, at once. The
 # second tag waits until the program has left its screen; sent at once, a
 # program that drains past its quit key takes it too, and the leg ends on its

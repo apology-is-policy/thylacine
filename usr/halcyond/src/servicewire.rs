@@ -6,6 +6,9 @@
 //! runnable work even when the descriptor is no longer readable. Each turn
 //! has frame, byte and monotonic deadline limits; WouldBlock always returns
 //! to the event loop. These are transport facts, not admission decisions.
+//! A peer that hung up still has every request it sent run, read to its end,
+//! as Plan 9's lib9p serves each request it read before EOF: a write fails
+//! once the peer is gone, and its later replies are dropped unwritten.
 
 use alloc::vec::Vec;
 
@@ -66,6 +69,8 @@ pub struct Stream {
     parked: u64,
     last_park: u64,
     closed: bool,
+    /// A write found the peer gone: no reply is written again.
+    gone: bool,
 }
 
 impl Stream {
@@ -162,6 +167,13 @@ impl Stream {
                 if reply.len() != self.reply_len || !Self::reply_fits(handler) {
                     return false;
                 }
+                if self.gone {
+                    // No one reads it. The request ran; the next one the peer sent runs too,
+                    // and the read finds its end after them.
+                    self.sent = 0;
+                    self.reply_len = 0;
+                    continue;
+                }
                 let count = (self.reply_len - self.sent).min(BYTES_PER_TURN - bytes);
                 match io.write(&reply[self.sent..self.sent + count]) {
                     Ok(n) if n > 0 && n <= count => {
@@ -173,6 +185,7 @@ impl Stream {
                         }
                     }
                     Err(IoError::Again) => return true,
+                    Err(IoError::Closed) => self.gone = true,
                     _ => return false,
                 }
                 continue;
@@ -265,6 +278,8 @@ mod tests {
         read_chunk: usize,
         write_chunk: usize,
         eof: bool,
+        gone: bool,
+        writes: usize,
         clock: Cell<u64>,
         tick: u64,
         calls: usize,
@@ -294,6 +309,10 @@ mod tests {
         }
         fn write(&mut self, src: &[u8]) -> Result<usize, IoError> {
             self.calls += 1;
+            self.writes += 1;
+            if self.gone {
+                return Err(IoError::Closed);
+            }
             let n = src.len().min(self.credit).min(self.write_chunk);
             if n == 0 {
                 return Err(IoError::Again);
@@ -627,6 +646,36 @@ mod tests {
         let mut h = Echo::default();
         assert!(!s.service(&mut p, &mut h, u64::MAX));
         assert!(h.seen.is_empty());
+    }
+    #[test]
+    fn a_peer_gone_still_has_every_request_it_sent_run() {
+        // Three requests, then the peer closed: the first reply's write finds it gone, the
+        // other two still run with their replies dropped, and its end closes the stream.
+        let input: Vec<u8> = (1..=3).flat_map(|i| frame(i, 7)).collect();
+        let mut p = Peer::new(input);
+        p.eof = true;
+        p.gone = true;
+        let mut s = Stream::new();
+        let mut h = Echo::default();
+        assert!(!s.service(&mut p, &mut h, u64::MAX));
+        assert_eq!(h.seen, [1, 2, 3]);
+        assert!(p.output.is_empty());
+        assert_eq!(p.writes, 1, "no reply is tried once the peer is gone");
+    }
+    #[test]
+    fn a_gone_peers_requests_run_a_turn_at_a_time() {
+        let input: Vec<u8> = (0..19).flat_map(|i| frame(i, 7)).collect();
+        let mut p = Peer::new(input);
+        p.eof = true;
+        p.gone = true;
+        let mut s = Stream::new();
+        let mut h = Echo::default();
+        for expected in [8, 16] {
+            assert!(s.service(&mut p, &mut h, u64::MAX));
+            assert_eq!(h.seen.len(), expected);
+        }
+        assert!(!s.service(&mut p, &mut h, u64::MAX));
+        assert_eq!(h.seen.len(), 19);
     }
     #[test]
     fn stalled_peer_cannot_consume_another_peers_turn() {

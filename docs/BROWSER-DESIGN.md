@@ -90,7 +90,7 @@ Measured at `99e19194` by grep, not recalled. This is the honest starting line.
 | Rust | native userland is `no_std` on the built-in `aarch64-unknown-none` target over `libthyla-rs`; 144 vendored crates | **no Rust `std` port** |
 | Memory (Pouch `mmap`) | anonymous, demand-zero, RW, kernel-chosen address (`SYS_BURROW_ATTACH_LAZY` 83); whole-mapping `munmap`; native `SYS_BURROW_DECOMMIT` 84 | `MAP_FIXED`, `mprotect`, `madvise`, `mremap`, partial `munmap`, file-backed `mmap` -- all `ENOSYS`. No guard pages. |
 | Executable memory | `SYS_JIT_CREATE` 101 (dual map, `CAP_JIT`, elevation-only), `SYS_JIT_DESTROY` 102, `SYS_ICACHE_SYNC` 103; `usr/lib/thylajit/thyla_jit.h`; two consumers in tree (DOSBox-X dynrec, llvmpipe's ORC `DualMapMemoryMapper`) | any way to change a page's permissions (I-12: by design) |
-| Processes | `fork`, `execve`, pthreads, `poll`, pipes, pty | `socketpair` |
+| Processes | `posix_spawn`, pthreads, `poll`, pipes, pty | `socketpair`; `fork` and `execve` (corrected 2026-12-22: the kernel has both, but Pouch maps them to no syscall and they answer `ENOSYS`) |
 | Local IPC | `AF_UNIX SOCK_STREAM` over `/srv` byte mode, with `SO_PEERCRED` | **`SCM_RIGHTS` fd passing; `shm_open`; `memfd`; `MAP_SHARED`.** Native Weft sharing exists (`SYS_WEFT_SHARE` 81 / `SYS_WEFT_MAP` 82) but is gated to the `CAP_HW_CREATE` driver tier (`kernel/syscall.c:7179`, Weft-7 F1) |
 | Network | `AF_INET` through netd (smoltcp), non-blocking, `/net/dns`, `/net/cs` | -- |
 | TLS / HTTP | native Rust: `usr/lib/tls` (rustls, `no_std`, RustCrypto provider), `usr/curl`, `usr/https`, `usr/httpd` | **no C TLS library, no libcurl** in the Pouch sysroot |
@@ -114,7 +114,8 @@ and shared memory. Neither is a porting detail; both are kernel design.
 `docs/NOVEL.md` already names the second one. **Mycelium** -- a native
 channel with handle passing, the positive path of I-4 -- was parked on
 2026-08-31 because "neither Mycelium nor AF_UNIX has a forcing near-term
-driver." A multi-process browser is that driver.
+driver." A multi-process browser is that driver. (Its first piece was designed and
+voted on 2026-12-22: `docs/BROWSER-IPC-DESIGN.md`.)
 
 ---
 
@@ -426,6 +427,10 @@ audit that added the gate, and it is scripture. Both engines isolate the
 platform half cleanly (`Platform/IPC` + `SharedMemory` in WebKit; a fourth
 `Transport` beside the Mach one in Ladybird), so we implement *our* primitive
 and not an emulation of `SCM_RIGHTS`.
+
+Decided 2026-12-22: (ii), its first piece, for every program and not only the browser. The
+channel is called a hypha and the shared memory a waterhole; either crosses by offer and
+claim. `docs/BROWSER-IPC-DESIGN.md` is the design; Weft is not touched.
 
 **P3. The C libraries.** ICU, FreeType, HarfBuzz, sqlite, libxml2, libpng,
 libjpeg-turbo, libwebp, libpsl, and for WebKit and Ladybird **curl and
@@ -794,7 +799,7 @@ What remains is still a reachable network stack, a reachable filesystem root
 and a syscall table to probe. Thylacine is **constructive**: a Proc can name
 only what was bound into its namespace (I-1, I-28), holds only the
 capabilities it was spawned with (I-2), and cannot receive a handle except
-over a session someone gave it (I-4).
+at birth, or by claiming one offered on a connection someone gave it (I-4).
 
 So the browser is a set of Procs whose namespaces are built, not filtered:
 
@@ -963,8 +968,9 @@ it after B-5.
 - **O-2** Which WebKit line to track: `main` (where the PlayStation port
   lives) or Igalia's stable branches (which carry the security backports but
   are only tested for GTK and WPE). To be measured at B-5.
-- **O-3** P2: generalise the Weft share gate, or build Mycelium. Its own
-  design document.
+- **O-3** P2: generalise the Weft share gate, or build Mycelium. **RESOLVED
+  2026-12-22: the first piece of Mycelium** (operator vote,
+  `dec-2026-12-22-b4-hypha-waterhole`; `docs/BROWSER-IPC-DESIGN.md`).
 - **O-4** fontconfig: port, or a static-configuration shim. **RESOLVED
   2026-10-14: port it (2.18, libxml2 as its XML parser); fonts live in
   `/lib/font`** (operator vote, `dec-2026-10-14-b3-fontconfig-port`).

@@ -7,7 +7,7 @@ from pathlib import Path
 import argparse,importlib.util,os,shlex,subprocess,tempfile,re
 ROOT=Path(__file__).resolve().parent.parent
 spec=importlib.util.spec_from_file_location('host_sanitizer_cc',ROOT/'tools/host-sanitizer-cc.py');sanitizer_cc=importlib.util.module_from_spec(spec);spec.loader.exec_module(sanitizer_cc)
-NAMES=['client_lock','client_unlock','map_error','client_copy','client_owner','client_register','client_unregister','client_mark_dead_locked','client_send_progress_signal','client_orphan_fid_locked','ownerless_dispatch_locked','client_apply_reply_locked','demux_frame_locked','p9_client_submit_async','p9_client_progress_bind','p9_client_progress_abort','p9_client_progress_step','p9_client_init_storage','p9_client_init','p9_client_init_preallocated','p9_client_destroy','p9_client_handshake','client_max_read_count','client_await_tag_locked','p9_client_read']
+NAMES=['client_lock','client_unlock','map_error','client_copy','client_owner','client_register','client_unregister','client_death_status_locked','client_mark_dead_locked','client_send_progress_signal','client_frame_pushed_locked','client_orphan_fid_locked','ownerless_dispatch_locked','client_apply_reply_locked','demux_frame_locked','p9_client_submit_async','p9_client_progress_bind','p9_client_progress_abort','p9_client_progress_step','p9_client_init_storage','p9_client_init','p9_client_init_preallocated','p9_client_destroy','p9_client_handshake','client_max_read_count','client_await_tag_locked','p9_client_read']
 MUTANTS=[
  ('provided-cap','send_cap < msize','false','short provided TX refused'),
  ('provided-rx','recv_cap < msize','false','short provided RX refused'),
@@ -16,8 +16,13 @@ MUTANTS=[
  ('leak-bulk','c->out_buf_owned = true;','c->out_buf_owned = false;','legacy bulk keeps ownership'),
  ('overwrite-tx','if (c->progress && c->progress->io.tx)', 'if (false)', 'pending TX refuses buffer overwrite'),
  ('starve-rx','if (p->io.tx && !p->rx_next)', 'if (p->io.tx)', 'blocked sender cannot starve reply'),
- ('early-reply','(!owner || owner->sending)', '(!owner)', 'malformed or premature reply aborts once'),
- ('no-tx-mark','        rpc->sending = true;', '        rpc->sending = false;', 'malformed or premature reply aborts once'),
+ # The sent check refuses a premature reply before the progress arm's sending test (defence behind it), so each of
+ # these mutants also empties the sent check: one defence alone cannot turn the fixture red.
+ ('early-reply',('    if (te->active && !te->sent) {','(!owner || owner->sending)'), ('    if (false) {','(!owner)'), "malformed or premature reply aborts once: a reply before its request's last byte"),
+ ('no-tx-mark',('    if (te->active && !te->sent) {','        rpc->sending = true;'), ('    if (false) {','        rpc->sending = false;'), "malformed or premature reply aborts once: a reply before its request's last byte"),
+ ('stray-owner','(!owner || owner->sending)', '(owner && owner->sending)', 'malformed or premature reply aborts once: a reply on an idle tag in the table'),
+ ('drop-past-table','        // only on the serial handshake path, never demuxed here.\n        client_mark_dead_locked(c, false);\n', '        // only on the serial handshake path, never demuxed here.\n', 'malformed or premature reply aborts once: a tag past the table'),
+ ('no-cursor-mark','            if (p9_session_mark_sent(&c->session, p->sending->tag)) client_send_progress_signal(c);\n', '', 'RX progresses with blocked TX'),
  ('lost-terminal','            r->on_complete(r, async_status, NULL);', '            (void)async_status;', 'abort completes pending TX once'),
  ('double-terminal','            r->on_complete(r, async_status, NULL);', '            r->on_complete(r, async_status, NULL); r->on_complete(r, async_status, NULL);', 'abort completes pending TX once'),
  ('retain-tx-borrow','        c->progress->sending = NULL;', '        (void)c->progress;', 'abort detaches TX before retirement'),
@@ -43,9 +48,9 @@ def main():
  with tempfile.TemporaryDirectory(prefix='9p-client-progress-') as tmp:
   for label,old,new,want in [('clean',None,None,None)]+(MUTANTS if a.mutants else []):
    altered=actual
-   if old:
-    assert altered.count(old)==1,(label,altered.count(old))
-    altered=altered.replace(old,new)
+   for o,n in (zip(old,new) if isinstance(old,tuple) else [(old,new)] if old else []):
+    assert altered.count(o)==1,(label,altered.count(o))
+    altered=altered.replace(o,n)
    src=Path(tmp)/(label+'.c');src.write_text(template.replace('/* ACTUAL_CLIENT */',altered));exe=src.with_suffix('')
    cmd=[cc,'-std=c11','-O1','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-I',str(ROOT/'kernel/include'),'-I',str(ROOT/'kernel/test'),'-I',str(ROOT/'tools/host-tests/host-env'),str(src),str(ROOT/'kernel/9p_transport.c'),str(ROOT/'kernel/9p_session.c'),str(ROOT/'kernel/9p_wire.c'),'-o',str(exe)]+cc_extra+shlex.split(os.environ.get('CFLAGS',''))
    if a.sanitize:cmd+=sanitizer_cc.SANITIZE

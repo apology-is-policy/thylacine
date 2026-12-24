@@ -243,6 +243,11 @@ int p9_attached_defer_close(struct p9_attached *a, u32 fid,
 // that stays live on a live session: tools/test.sh fails on the line.
 void p9_clunk_refused(u32 fid, int rc);
 
+// Tests: a leg that refuses a clunk on purpose keeps its line out of the log
+// (the count still moves). A flag of its own, so a leg that quiets a lost run
+// still shows a refusal.
+void p9_clunk_refused_quiet_for_test(bool quiet);
+
 // Print `9p: close: flush of fid N failed rc R`: a last close's write-behind
 // run never reached a live server, so bytes write() reported written are lost.
 void p9_close_flush_failed(u32 fid, int rc);
@@ -299,6 +304,17 @@ u32 p9_closer_fail_nodes_for_test(u32 n);
 void p9_closer_hold_spawn_for_test(bool hold);
 bool p9_closer_spawn_held_for_test(void);
 
+// The runner's release, after every test: the closer knobs and the quiet flags a
+// failed test left set, cleared (a held spawn goes on); which were, as bits.
+enum {
+    P9_CLOSER_TEST_KNOB_SPAWN = 1u << 0,
+    P9_CLOSER_TEST_KNOB_NODE  = 1u << 1,
+    P9_CLOSER_TEST_KNOB_HOLD  = 1u << 2,
+    P9_CLOSER_TEST_KNOB_QUIET = 1u << 3,
+    P9_CLOSER_TEST_KNOB_CLUNK_QUIET = 1u << 4,
+};
+u32 p9_closer_test_release_knobs(void);
+
 // #210: relabel a registered attached for /ctl/9p-sessions (label is
 // copied, truncated to the ctl_label field; id is free-form — the /srv
 // path stamps the conn's peer pid). Safe any time between create and the
@@ -337,12 +353,16 @@ void p9_attached_ctl_iterate(p9_attached_ctl_cb cb, void *arg);
 // the internal p9_attached is dropped here (the root owns the session via its
 // attached_owner). The CALLER's own ref(s) on `cn` are untouched.
 //
-// On failure: returns NULL, *out_err = a negative errno (a Tattach Rlerror ecode
-// like -T_E_ACCES, or -T_E_IO / -T_E_NOMEM). All internal allocations are
-// released. For failures AFTER the adapter's transport_init, the adapter's close
-// path (srvconn_transport_close) has torn `cn` down (EOF both rings); for failures
-// BEFORE it, `cn` is untouched (the caller decides whether to teardown). Either
-// way the caller's own ref(s) on `cn` are NOT dropped here.
+// On failure: returns NULL with every internal allocation released and the
+// caller's own ref(s) on `cn` NOT dropped, in one of three cases. BEFORE the
+// adapter's transport_init: *out_err a negative errno, `cn` untouched (the
+// caller decides whether to tear it down). A conn the kernel took already
+// (vote M68): *out_err 0, the syscall's bare -1, and `cn` untouched -- it
+// carries the first mount's session, so the caller must NOT tear it down. Any
+// other failure after transport_init: *out_err a negative errno (a Tattach
+// Rlerror ecode like -T_E_ACCES, -T_E_NOMEM, or -T_E_IO -- a handshake past its
+// deadline among them), and the adapter's close (srvconn_transport_close) has
+// torn `cn` down (EOF both rings).
 // `who` is the attaching Proc and `flags` the validated SYS_ATTACH_9P_SRV word,
 // whose one bit, SYS_ATTACH_9P_LOOSE, opts the minted client into the B1
 // per-attach loose mode (I-38 opt-in, docs/chase/B1-VOTE.md). The identity cape

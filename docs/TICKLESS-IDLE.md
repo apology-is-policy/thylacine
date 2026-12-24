@@ -517,7 +517,7 @@ shell.
   over the just-requeued thread with no re-check (no IPI exists for a local
   self-requeue). The full-backstop starved records were that self-inflicted
   park, not (only) peer backlog. Fixed by the #363 park-guard: sched_idle_park
-  loops `while (cpu_has_surplus_for_kick(cs)) sched();` before committing to
+  loops `while (cpu_has_queued_work(cs)) sched();` before committing to
   the arm+WFI. See docs/reference/15-scheduler.md "The #363 park-guard".
 
 **Conclusion: the boot regression is PER-PARK OVERHEAD, not a work-conservation /
@@ -535,10 +535,44 @@ re-measure.
 
 **This supersedes the TI-4d-era "tickless-only-on-deep-idle" leading-fix note above** (that per-park-overhead theory was DISPROVEN: a NO_HZ state machine cut timer writes ~70x yet HVF boot got WORSE -- a write-reduction cannot fix a latency regression). TI-4e did a clean redesign (user-directed: "the fast boot falls out of the correct design, cpubench as the compass, not a smorgasbord of tricks"), root-caused the regression to ground, and landed the work-conservation push side. As-built (`docs/reference/15-scheduler.md` "Work-conservation under tickless idle (TI-4)" is the deep reference):
 
-- **The busy-tick overload kick (TI-4c, BUILT).** `kernel/sched.c::sched_tick`, at the tail of a running CPU's 1 kHz tick: `if (g_sched_notify_enabled && t != cs->idle && cpu_has_surplus_for_kick(cs)) sched_notify_idle_peer();`. `cpu_has_surplus_for_kick` is a lock-free relaxed read of the INTERACTIVE+NORMAL run-tree heads (a queued head = migratable surplus; the running current is unlinked). The kick reuses `sched_notify_idle_peer` (find a registered-idle peer, IPI_RESCHED, stop-on-first-send); the migration is pull-realized (the kicked peer's `try_steal`). Modeled by `specs/sched_rebalance.tla::Overload` (clean + `buggy_nokick` [the TI-3 regression] + `buggy_nolift` [the lost-wake], TLC-green; re-ran GREEN). This is the Linux `NO_HZ_IDLE` shape: idle CPUs deep-park, a still-ticking busy CPU drives rebalancing.
+- **The busy-tick overload kick (TI-4c, BUILT).** `kernel/sched.c::sched_tick`, at the tail of a running CPU's 1 kHz tick: `if (g_sched_notify_enabled && t != cs->idle && cpu_has_surplus_for_kick(cs, NULL)) sched_notify_idle_peer();`. `cpu_has_surplus_for_kick` is `try_steal`'s own predicate (since 2026-12-14, operator vote M82): a lock-free relaxed read of the INTERACTIVE+NORMAL run-tree heads (the running current is unlinked), then, when one is queued, a walk past `cpu_pinned` threads under `spin_trylock` of the run-tree lock (a held lock: no kick this tick). A pinned head alone is not surplus: no peer could take it. The head read alone, `cpu_has_queued_work`, stays the #363 park-guard's and `sched_yield_hint`'s predicate, where a pinned thread must count. The kick reuses `sched_notify_idle_peer` (find a registered-idle peer, IPI_RESCHED, stop-on-first-send); the migration is pull-realized (the kicked peer's `try_steal`). Modeled by `specs/sched_rebalance.tla::Overload` (clean + `buggy_nokick` [the TI-3 regression] + `buggy_nolift` [the lost-wake], TLC-green; re-ran GREEN). This is the Linux `NO_HZ_IDLE` shape: idle CPUs deep-park, a still-ticking busy CPU drives rebalancing.
 - **The affinity-ready seam.** `thread_may_run_on(t, cpu)` (always-true today) is the single future plug point for a `SYS_SCHED_SETATTR` per-thread affinity mask, consulted at `select_target_cpu` (placement) + `try_steal` (steal). User-directed "build it pluggable"; inert today, so affinity is not foreclosed.
 - **The 4 ms re-poll backstop (TI-4e, user-voted).** `TICKLESS_IDLE_BACKSTOP_NS` 100 ms -> 4 ms.
 
 **THE ROOT CAUSE (the reason there is no further guest fix).** The boot "regression" is **HVF deep-park vCPU resume latency, NOT a guest bug.** Wake-source telemetry (`sched_wc_stats.tickless_{ipi,oneshot}_wakes`, in the `boot-wc:` banner) measured **99.85% of tickless parks woken by an IPI** (not the backstop) -- the wake path is push-complete. But resuming a DEEP-parked vCPU via SGI costs **~0.85 ms under HVF vs ~7 us hot** -- an emulation artifact (HVF GICv2-MMIO vmexits + the host vCPU-thread resume; #299/#890), not a scheduler defect. On bare metal an SGI to a WFI'd core is hardware-fast (~ns), so the tickless+kick design gives fast boot + ~0% idle THERE = the ideal. The 4 ms re-poll keeps the dev-loop vCPUs warm -> ~0.09 ms IPI resumes -> **HVF boot ~7 s (= tickful gold) vs ~17-35 s at 100 ms**, at ~5% HVF idle (vs 0.3%). The kick earns its place as the fast (~1 ms) parallel-surplus catch (cpubench starvation -34..-60% across parallel modes); the SEQUENTIAL boot is dominated by the per-wake latency the re-poll mitigates. v1.x: an adaptive (warm-while-active / deep-when-idle) or accel-gated backstop reclaims 0.3% HVF idle without the dev-boot cost. **Bare-metal confirmation owed at Lazarus/RPi.**
 
 **Validation:** spec gate GREEN; in-kernel suite 972/972 (incl. `scheduler.cpu_surplus_for_kick`); HVF boot-ms A/B (tickless+kick @ 4 ms = 7.2-8.6 s vs the tickful `--no-tickless` gold 7.1 s; the 100 ms deep-park was 16-35 s); focused Opus-4.8-max audit + concurrent self-audit CLEAN **0 P0 / 0 P1 / 0 P2 / 2 P3** (both pre-existing test-fragility; `memory/audit_ti4_closed_list.md`); SMP gate. NO new §28 invariant (composes I-8 + I-9). The `cpubench` (13-mode) + the `THYLACINE_NO_TICKLESS` build flag (the tickful gold-standard lever) are the durable compass.
+
+### 9.9 The newidle pull (2026-11-20)
+
+TI-4's two mechanisms -- push placement onto an idle CPU and the busy side's
+kick -- left one path with no steal at all. A CPU whose real thread BLOCKS
+reaches its idle through `pick_next`: the pinned in-tree idle sits in
+`BAND_IDLE`, so `pick_next` returns it and `sched()` never calls
+`balance_pull`. When the idle's last switch-out was inside `sched_idle_park`
+(one of the park's own `sched()` calls dispatched that thread, for example a
+sleeper the post-WFI `timerwait_tick()` woke locally), it resumes there, past
+that `sched()`, and parks with `starved` set over a peer's queue. (A thread the
+IPI's IRQ-return preemption dispatched instead leaves the idle outside the
+park, and the next park's top `sched()` steals.) Only its one-shot,
+a busy peer's tick kick or a placement onto it ended that park. Measured on
+HVF (q-ps5, work/nov03-mm1/ps5): 4 of 43 slow wakes were a thread placed on an
+idle CPU that sat stalled by the host for 5.5-6.2 ms while another CPU went idle
+7-820 us after the wake and parked over it until its backstop.
+
+The fix is the third mechanism Linux has, newidle balance (`pick_next_task_fair`
+pulls before it picks idle). Plan 9's single run queue never needed it. In the
+park's #363 loop, once the CPU's own tree is empty and a peer has queued work, one more
+`sched()` runs with the idle current, finds nothing local and steals. An
+unchanged per-CPU switch count (`nctxt`) means nothing was taken (pinned work,
+a contended peer lock), and the CPU parks as before; the kick still covers the
+contended case. It is gated on `g_sched_notify_enabled` with the other two, so
+a test-phase park behaves as before. The pull sits ahead of the tickless arm,
+so a `THYLACINE_NO_TICKLESS` build pulls too: the tickful gold baseline now
+includes it, and the recorded gold numbers (9.8 and the TI-4 validation's
+7.1 s) predate it, so a tickless-vs-gold comparison re-measures the gold first. Spec: `sched_rebalance.tla`'s `Pull` (an optional, unfair action:
+it only clears a busy peer's surplus and makes an unparked idle CPU run, so
+`NoLostWake` and `Park` are untouched, and the kick stays the guaranteed
+rebalance), and a steal by an idle CPU inside `sched_alpha.tla`'s Steal
+envelope; `sched_tickless.tla`'s Park is unchanged. Witness:
+`scheduler.idle_park_steals_before_parking`.

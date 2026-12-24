@@ -121,10 +121,30 @@ bool allowance_is_narrowed(struct Proc *p);
 // allowance UNDER its lock so a concurrent proc_revoke_allowance is observed.
 // A NULL allowance bypasses the re-check (broad) and calls handle_alloc
 // directly. A non-NULL, non-revoked allowance installs under the lock; a
-// revoked allowance returns -1 (the in-flight create lost the race -> abort).
-// The caller rolls back the kobj on -1 exactly as for a handle_alloc failure.
+// revoked allowance returns -T_E_ACCES (the in-flight create lost the race ->
+// abort, refused as the gate refuses a revoked allowance), and a full table
+// handle_alloc's -T_E_MFILE, so the two stay apart. The caller rolls back the
+// kobj on either, exactly as for a handle_alloc failure, and returns the value.
 hidx_t allowance_handle_alloc(struct Proc *p, enum kobj_kind kind,
                               rights_t rights, void *obj);
+
+#ifdef KERNEL_TESTS
+// Arm a revoke of p's allowance at p's next commit, before the re-check, and
+// return the Proc armed before (NULL when none). Arming NULL disarms; a test
+// reads its own arm back with the second call: NULL there means the commit
+// met the revoke.
+struct Proc *allowance_revoke_at_commit_for_test(struct Proc *p);
+
+// Faults no request can provoke, met by a Proc's next hardware create at the
+// named step: an allocation that fails (HW_FAULT_OOM), a PCI claim table with
+// no free slot (HW_FAULT_PCI_TABLE), a transport that does not reset
+// (HW_FAULT_PCI_RESET). Each is keyed on one Proc and spent once, as the revoke
+// at the commit: the arm returns the Proc armed before, and arming NULL disarms.
+enum hw_fault { HW_FAULT_OOM, HW_FAULT_PCI_TABLE, HW_FAULT_PCI_RESET, HW_FAULT_COUNT };
+struct Proc *hw_create_fault_arm_for_test(enum hw_fault f, struct Proc *p);
+// The step's check: true, spending the arm, when the current Proc armed f.
+bool hw_create_fault_take_for_test(enum hw_fault f);
+#endif
 
 // Confer a narrowed allowance on a freshly-spawned driver Proc (the warden
 // path; specs/allowance.tla Confer). Deep-copies the descriptor into a heap

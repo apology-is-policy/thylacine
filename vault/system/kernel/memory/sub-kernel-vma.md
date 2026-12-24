@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-08-03
-updated: 2026-11-14
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -33,7 +33,8 @@ tearing it down.
 into an address space's sorted list or rejects an overlap (-1) or the VMA cap (`-T_E_NOMEM`, B-1a'
 round 4, F18); `vma_remove_in` unlinks, and extincts on a VMA its list does not
 hold (`vma_linked_in`, exact for a VMA in that list or in none); `vma_insert_in`
-and `vma_remove_in` keep the space's `shared_maps` count of shared anonymous
+and `vma_remove_in` keep the space's list `keyed` (mappings whose Burrow has a `futex_id`,
+[[sub-kernel-torpor]]; `vma_keyed_at_in` searches it alone) and its `shared_maps` count of shared anonymous
 mappings (votes 120 + 122; the only two places a mapping is linked or unlinked,
 and a linked VMA's Burrow never changes, so the count is exact), and before the
 count drops `vma_remove_in` folds the share family's taint into the space's
@@ -84,7 +85,9 @@ align, window_start, window_end, out)` is `vma_find_gap` with the candidate
 rounded up to a power-of-two `align` (`vma_find_gap` is now the `align = 0`
 wrapper). `VMA_FLAG_STATE_MASK` names the two STATE bits (`SHARED_IN | COW`)
 so a state test reads only those (the range detach copies `flags` whole to its
-tail piece and refuses only a CUT `SHARED_IN`).
+tail piece and refuses only a CUT `SHARED_IN`). `vma_shared_in_pages` is what such a mapping
+was counted for and its teardown gives back, at all three places: its length, or for a
+waterhole the whole object ([[sub-kernel-waterhole]]).
 
 B-1a' (2026-09-23) added the **range detach**. `vma_detach_range_in(as, exempt,
 payer, vaddr, length, extra_vmas, &dead)` removes `[vaddr, vaddr+length)` from
@@ -145,6 +148,17 @@ interval tree would be more machinery than the problem has.
 The sortedness buys three things beyond insertion order. `vma_lookup` can stop
 early: once a node starts above the target, no later node can contain it.
 `vma_insert_in` finds its slot and detects overlap in the same single pass.
+`vma_insert_after_in` is the same insert for a caller that already knows the
+slot -- right after a cursor mapping in the list, or at the head for NULL: it
+compares only the cursor and its successor, which is exact because every
+mapping before the cursor ends before it starts and every one after the
+successor starts after it, and refuses with -1 when the span does not fit
+there. Both share one link half (`vma_link_in`: the I-32 VMA charge, the link,
+the shared-map count, the merge bias), so the cap and the count cannot drift
+between them. The fork builds its child through the cursor form, in the
+parent's order, which makes a clone linear in the parent's mappings
+([[sub-kernel-addrspace]] Performance); before it each child mapping was a walk
+from the head, quadratic in the region count.
 `vma_find_gap` is a single forward sweep carrying a candidate base that jumps
 past each blocking VMA — first-fit, lowest gap, one pass.
 
@@ -346,6 +360,12 @@ the rest of `flags`, since the piece's leaves were installed under it.
 payer. It is one of the `VMA_FLAG_STATE_MASK` bits.
 
 ## Data structures
+
+A mapping whose Burrow has a `futex_id` has a larger descriptor, `struct KeyedVma`: a `struct
+Vma` first, then the two links of the space's `keyed` list, from a cache of its own. `vma_alloc`
+chooses by the Burrow, whose `futex_id` is set before anything can map it and never changes, so
+a free finds the cache the same way (and asks before it drops the Burrow). The links are in the
+descriptor because such a mapping can be cut in two where nothing may fail.
 
 `struct Vma` is 64 bytes, pinned by `_Static_assert`, with `magic` at offset 0
 — the SLUB freelist-clobber defence every long-lived kernel struct in this tree
@@ -565,7 +585,7 @@ cut and decides every refusal in phase 1 (a refusal after the uninstall costs a
 re-fault; one after a release costs an orphan); that any path freeing a Burrow under
 `as->lock` routes through the deferred free (a FILE Burrow's `spoor_clunk`
 sleeps) and never drops the `out_free` it is handed; and that every new mutator
-takes `vma_lock` — the header will not tell you to.
+takes `as->lock` — the header will not tell you to.
 
 Since B-1a, five more: that `vma_reprotect_precheck_in` refuses exactly the
 set `vma_reprotect_range_in` cannot handle (the second runs the first, so a
@@ -706,7 +726,7 @@ fails. All three were sabotage-measured.
 
 ## Tests
 
-`kernel/test/test_vma.c` — eleven unit tests exercising this file directly: the four `vma_find_gap` tests (`vma.find_gap_smoke`, `_no_fit`, `_constraints`, `_straddle`), and
+`kernel/test/test_vma.c` — twelve unit tests exercising this file directly: the four `vma_find_gap` tests (`vma.find_gap_smoke`, `_no_fit`, `_constraints`, `_straddle`), and
 `vma.alloc_free_smoke` (alloc/free; the `vma_total_allocated`/`_freed` counters
 advance), `vma.alloc_constraints` (the rejections — zero-length, reversed,
 unaligned, `WRITE|EXEC`, null Burrow — each return NULL),
@@ -716,9 +736,18 @@ overlaps return -1; an adjacent range touching at a boundary is accepted — the
 half-open semantic), `vma.insert_sorted_invariant` (insert in mixed order, walk
 ascending), `vma.drain_releases_all` (insert four, drain, assert
 `burrow_mapping_count` returns to baseline — the `vma_alloc` <-> `burrow_map`
-symmetry), and `vma.linked_in_tracks_the_list` (the predicate the remove guard
+symmetry), `vma.linked_in_tracks_the_list` (the predicate the remove guard
 asks, over a never-inserted, sole, head, interior and tail VMA, each removed
-shape, and a forged predecessor and successor). `vma.range_is_mapped` (`test_capacity.c`, B-1b): a four-page
+shape, and a forged predecessor and successor), and
+`vma.insert_after_checks_neighbours` (the cursor insert: the cursor check
+refuses an overlap and a span that belongs before the cursor, the successor check
+an overlap and a span that belongs PAST the successor while overlapping nothing --
+the leg a mere overlap test would pass (audit round 39 F2) -- each refused span
+then fits at its own cursor, a span touching its neighbour's end fits, the list
+ends sorted with every back link right, and no insert walks --
+`g_vma_insert_steps_for_test`, which counts every node `vma_insert_in`'s walk
+visits on the thread named in `g_vma_insert_steps_owner_for_test`, so no other
+Proc's insert moves a witness's count). `vma.range_is_mapped` (`test_capacity.c`, B-1b): a four-page
 reservation answers whole / part true and past / below / empty false; with the
 middle two pages detached, across the hole false and each remnant true; and
 the decommit core over the same shape -- across the hole `T_E_NOMEM`, a

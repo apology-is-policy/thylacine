@@ -3,7 +3,7 @@
 if not __debug__:raise SystemExit(__file__+': run without -O or PYTHONOPTIMIZE: its verdicts are asserts')
 import argparse,hashlib,json,platform,re,subprocess
 from pathlib import Path
-p=argparse.ArgumentParser(description=__doc__);p.add_argument('musl',type=Path);p.add_argument('output',type=Path);p.add_argument('--cc',default='/opt/homebrew/opt/llvm/bin/clang');p.add_argument('--mutant',choices=['flags','tag','legacy','dup-floor','append-flip','omode-shift','oexec','pipe2-cloexec','pipe2-leak','pipe2-cancellable','pipe2-close-gone','pipe2-ungated-nonblock','setfl-fd','dupfd-source','cloexec-tag','lock-proc','lock-ofd-pid','lock-neg-len','lock-whence-end','lock-getlk-unchanged','lock-cp','lock-refuse-probe','lock-getlk-len','lock-overflow','lock-no-cursor','lock-type-check','flock-nb']);a=p.parse_args();r=Path(__file__).resolve().parent.parent
+p=argparse.ArgumentParser(description=__doc__);p.add_argument('musl',type=Path);p.add_argument('output',type=Path);p.add_argument('--cc',default='/opt/homebrew/opt/llvm/bin/clang');p.add_argument('--mutant',choices=['flags','tag','legacy','dup-floor','append-flip','omode-shift','oexec','pipe2-cloexec','pipe2-leak','pipe2-cancellable','pipe2-close-gone','pipe2-ungated-nonblock','pipe-nomem','setfl-fd','dupfd-source','cloexec-tag','lock-proc','lock-ofd-pid','lock-neg-len','lock-whence-end','lock-getlk-unchanged','lock-cp','lock-refuse-probe','lock-getlk-len','lock-overflow','lock-no-cursor','lock-type-check','flock-nb']);a=p.parse_args();r=Path(__file__).resolve().parent.parent
 a.output.mkdir(parents=True,exist_ok=False);inputs=[Path(__file__),r/'tools/host-tests/pouch-descriptor-ops.c']
 for source,dest in [('src/internal/_pouch_descriptor.h','descriptor-under-test.h'),('src/internal/_pouch_lock.h','lock-under-test.h'),('src/fcntl/fcntl.c','fcntl-under-test.c'),('src/unistd/dup.c','dup-under-test.c'),('src/unistd/dup2.c','dup2-under-test.c'),('src/unistd/dup3.c','dup3-under-test.c'),('src/unistd/pipe2.c','pipe2-under-test.c'),('src/linux/flock.c','flock-under-test.c')]:
  f=a.musl/source;inputs.append(f);s=f.read_text()
@@ -15,6 +15,13 @@ for source,dest in [('src/internal/_pouch_descriptor.h','descriptor-under-test.h
  if m and source.endswith('/'+m[0]):
   assert s.count(m[1])==1,m;s=s.replace(m[1],m[2])
  (a.output/dest).write_text(s)
+# pipe(2)'s shim, with its trap replaced: the kernel's x0 and x1 are the case's.
+f=a.musl/'src/process/_pouch_process.c';inputs.append(f);s=f.read_text();i=s.index('hidden int __pouch_pipe(int fd[2])\n{');s=s[i:s.index('\n}\n',i)+3]
+s,n=re.subn(r'__asm__ __volatile__ \("svc 0".*?\);','x0 = pipe_x0; x1 = pipe_x1;',s,flags=re.S);assert n==1,n
+s,n=re.subn(r' __asm__\("x[018]"\)','',s);assert n==3,n
+s=s.replace('__pouch_pipe(','shim_pipe(').replace('SYS_thyla_pipe','0; (void)x8')
+if a.mutant=='pipe-nomem':assert s.count('x0 == -EMFILE ? EMFILE : ENFILE')==1;s=s.replace('x0 == -EMFILE ? EMFILE : ENFILE','EMFILE')
+(a.output/'pipe-shim-under-test.c').write_text(s)
 # The lock ABI the adapter must match, read from the kernel's own header.
 k=r/'kernel/include/thylacine/syscall.h';inputs.append(k);ks=k.read_text();kd={}
 kd['K_SYS_FILE_LOCK']=int(re.findall(r'^\s*SYS_FILE_LOCK\s*=\s*(\d+),',ks,re.M)[0])

@@ -120,7 +120,8 @@ bool timer_init(u32 hz) {
     g_ticks  = 0;
 
     // Arm the boot CPU's timer. Each secondary arms its own (per-CPU
-    // banked) timer via timer_arm_this_cpu() from per_cpu_main.
+    // banked) timer once the production flag is up, from
+    // smp_secondary_arm_tick_once (its idle loop's top or its first IPI).
     timer_arm_this_cpu();
 
     return true;
@@ -140,6 +141,18 @@ void timer_arm_this_cpu(void) {
     write_cntv_tval_el0(g_reload);
     write_cntv_ctl_el0(CNTV_CTL_ENABLE);
 }
+
+#ifdef KERNEL_TESTS
+void timer_disarm_this_cpu(void) {
+    write_cntv_ctl_el0(0);
+}
+
+bool timer_enabled_this_cpu(void) {
+    u64 v;
+    __asm__ __volatile__("mrs %0, cntv_ctl_el0" : "=r"(v));
+    return (v & CNTV_CTL_ENABLE) != 0;
+}
+#endif // KERNEL_TESTS
 
 // ---------------------------------------------------------------------------
 // Tickless idle one-shot (NO_HZ_IDLE; docs/TICKLESS-IDLE.md, #299).

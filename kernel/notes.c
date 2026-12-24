@@ -412,7 +412,7 @@ static int notes_find_locked(struct NoteQueue *q, const char *name,
 // action -- the child_exit shape; #237 moved pipe OUT of this shape into
 // TERMINATE). Returns the class's LATCH flag
 // (PROC_FLAG_INTR_TERMINATE_PENDING for interrupt,
-// PROC_FLAG_TTY_TERMINATE_PENDING for the tty pair, and #237's
+// PROC_FLAG_QUIT_ / PROC_FLAG_HUP_TERMINATE_PENDING for tty:quit and tty:hup, and #237's
 // PROC_FLAG_PIPE_TERMINATE_PENDING for pipe -- each latch pairs
 // with ITS OWN family mask bit in the lock-free die predicate), or 0 for a
 // non-terminate name.
@@ -423,9 +423,11 @@ static int notes_find_locked(struct NoteQueue *q, const char *name,
 // row did -- TERMINATE in the table catches its class for free, but NOTE_BIT_-
 // PIPE had no prior latch, so its bit->flag line was added).
 //
-// The family split stays: a latch is per-FAMILY (one flag for interrupt, one
-// for the tty family), not per-note, because notes_drain_intr_locked clears a
-// latch when the last note sharing it is consumed.
+// A latch is per family (one flag for interrupt, one for term, ...), except the
+// tty family, which latches per note (tty:quit, tty:hup): the latch a committed
+// death leaves armed names the note it dies of (ARCH 8.8.2), and those two die
+// with different signals. notes_drain_intr_locked clears a latch when the last
+// note sharing it is consumed.
 //
 // ONE terminate-class note deliberately yields NO latch, a load-bearing
 // omission rather than an oversight:
@@ -447,8 +449,11 @@ static u32 notes_name_terminate_latch(const char *name) {
     int bit = notes_name_to_bit(name);
     if (bit == (int)NOTE_BIT_INTERRUPT)
         return PROC_FLAG_INTR_TERMINATE_PENDING;
-    if (bit == (int)NOTE_BIT_TTY)
-        return PROC_FLAG_TTY_TERMINATE_PENDING;
+    if (bit == (int)NOTE_BIT_TTY) {
+        if (notes_name_eq(name, NOTE_NAME_TTY_QUIT)) return PROC_FLAG_QUIT_TERMINATE_PENDING;
+        if (notes_name_eq(name, NOTE_NAME_TTY_HUP))  return PROC_FLAG_HUP_TERMINATE_PENDING;
+        return 0;
+    }
     if (bit == (int)NOTE_BIT_PIPE)
         return PROC_FLAG_PIPE_TERMINATE_PENDING;
     if (bit == (int)NOTE_BIT_TERM)
@@ -459,6 +464,51 @@ static u32 notes_name_terminate_latch(const char *name) {
         return PROC_FLAG_USR2_TERMINATE_PENDING;
     return 0;
 }
+
+// ARCH 8.8.2 (vote 35): the note a terminate latch stands for. Each latch is
+// armed by one terminate-default note (the tty family latches per note), so the
+// one latch a commit leaves armed names the death (notes_death_committed).
+static const char *notes_latch_note_name(u32 latch) {
+    switch (latch) {
+    case PROC_FLAG_INTR_TERMINATE_PENDING: return notes_canonical_name_ptr(NOTE_NAME_INTERRUPT);
+    case PROC_FLAG_QUIT_TERMINATE_PENDING: return notes_canonical_name_ptr(NOTE_NAME_TTY_QUIT);
+    case PROC_FLAG_HUP_TERMINATE_PENDING:  return notes_canonical_name_ptr(NOTE_NAME_TTY_HUP);
+    case PROC_FLAG_PIPE_TERMINATE_PENDING: return notes_canonical_name_ptr(NOTE_NAME_PIPE);
+    case PROC_FLAG_TERM_TERMINATE_PENDING: return notes_canonical_name_ptr(NOTE_NAME_TERM);
+    case PROC_FLAG_USR1_TERMINATE_PENDING: return notes_canonical_name_ptr(NOTE_NAME_USR1);
+    case PROC_FLAG_USR2_TERMINATE_PENDING: return notes_canonical_name_ptr(NOTE_NAME_USR2);
+    default:                               return NULL;
+    }
+}
+
+// Every terminate-latch arm and clear, under q->lock. A committed death freezes
+// the latches, because the one it left armed names its note; the commit holds no
+// lock, so this write is a compare-and-swap that refuses once it sees it. False
+// when the death is committed.
+static bool notes_latch_write_locked(struct Proc *p, u32 clear, u32 set) {
+    u32 old = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (old & PROC_FLAG_TERMINATE_COMMITTED) return false;
+        u32 nw = (old & ~clear) | set;
+        if (nw == old) return true;
+        if (__atomic_compare_exchange_n(&p->proc_flags, &old, nw, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+            return true;
+    }
+}
+
+const char *notes_death_committed(const struct Proc *p) {
+    if (!p) return NULL;
+    u32 f = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE);
+    if (!(f & PROC_FLAG_TERMINATE_COMMITTED)) return NULL;
+    const char *name = notes_latch_note_name(f & PROC_FLAG_TERMINATE_PENDING_MASK);
+    if (!name) extinction("notes: a committed death names no note");
+    return name;
+}
+
+#ifdef KERNEL_TESTS
+const char *notes_latch_note_name_for_test(u32 latch) { return notes_latch_note_name(latch); }
+#endif
 
 #ifdef KERNEL_TESTS
 // Test support: lets the #15 table test assert that the EL0-tail uncaught arm
@@ -565,7 +615,7 @@ static void notes_arm_intr_terminate_locked(struct Proc *p, const char *name) {
     if (p == kproc()) return;
     if (notes_proc_has_live_handler(p, name)) return;
     if (proc_is_self_managing_notes(p)) return;
-    __atomic_or_fetch(&p->proc_flags, latch, __ATOMIC_RELEASE);
+    (void)notes_latch_write_locked(p, 0, latch);
 }
 
 // The caught latch and its claim (proc.h, Proc.note_caught) carry literal masks
@@ -656,7 +706,21 @@ static void notes_drain_intr_locked(struct Proc *p, struct NoteQueue *q,
             return;             // another same-class note remains queued
         idx = (idx + 1) % NOTE_RING_SLOTS;
     }
-    __atomic_and_fetch(&p->proc_flags, ~latch, __ATOMIC_RELEASE);
+    (void)notes_latch_write_locked(p, latch, 0);
+}
+
+// ARCH 8.8.2 (vote 35): the tail is about to hand `name` to a handler. If its
+// latch is armed, the latch is stale -- a latch stands for one note name, and
+// this one's disposition now catches it, with the re-read still to come -- so it
+// is cleared first, by the swap a commit races; one of the two wins, and no note
+// is both handled and died of. A committed death hands nothing to a handler:
+// the caller unlocks and dies of it. Caller holds q->lock.
+static void notes_tail_yield_or_die_locked(struct Proc *p, struct NoteQueue *q,
+                                           const char *name) {
+    if (notes_latch_write_locked(p, notes_name_terminate_latch(name), 0)) return;
+    const char *committed = notes_death_committed(p);
+    spin_unlock(&q->lock);
+    exits_note(committed);
 }
 
 // item 11 (ARCH 8.8.3): the CAUGHT-note twin of notes_drain_intr_locked. When a
@@ -1465,12 +1529,7 @@ void notes_disposition_reread(struct Proc *p) {
         caught |= notes_caught_latch_bit(p, name);
         idx = (idx + 1) % NOTE_RING_SLOTS;
     }
-    u32 was_term = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) &
-                   PROC_FLAG_TERMINATE_PENDING_MASK;
-    if (was_term & ~term)
-        __atomic_and_fetch(&p->proc_flags, ~(was_term & ~term), __ATOMIC_RELEASE);
-    if (term & ~was_term)
-        __atomic_or_fetch(&p->proc_flags, term & ~was_term, __ATOMIC_RELEASE);
+    (void)notes_latch_write_locked(p, PROC_FLAG_TERMINATE_PENDING_MASK & ~term, term);
     u32 was_caught = __atomic_load_n(&p->note_caught, __ATOMIC_ACQUIRE) & CAUGHT_LATCH_MASK;
     if (was_caught & ~caught)
         __atomic_and_fetch(&p->note_caught, ~(was_caught & ~caught), __ATOMIC_RELEASE);
@@ -1513,9 +1572,7 @@ void notes_mark_self_managing(struct Proc *p) {
     }
     spin_lock(&q->lock);
     proc_mark_self_managing_notes(p);
-    __atomic_and_fetch(&p->proc_flags,
-                       ~PROC_FLAG_TERMINATE_PENDING_MASK,
-                       __ATOMIC_RELEASE);
+    (void)notes_latch_write_locked(p, PROC_FLAG_TERMINATE_PENDING_MASK, 0);
     spin_unlock(&q->lock);
 
     // The fd has no per-thread reader, and no handler will ever run for a
@@ -1550,19 +1607,85 @@ static bool thread_death_held(const struct Thread *t) {
                    PROC_FLAG_EXIT_CLOSE_FORCED));
 }
 
+// The first armed terminate latch `t` has unmasked, or 0. Each latch pairs with
+// its own family's mask bit (both tty latches with NOTE_BIT_TTY), so a thread that
+// masked one family never unwinds for another's note -- "a latch-woken thread
+// never unwinds into a tail that refuses to act". The pipe latch's pairing is
+// where "mask to opt out of Plan 9 pipe-death" lives: libthyla-rs, libt and the
+// Go rt0 mask NOTE_BIT_PIPE at startup (#237). The order is fixed, so readers
+// with the same mask keep the same latch whichever commits first.
+static u32 notes_latch_for(u32 flags, const struct Thread *t) {
+    static const struct { u32 latch; u32 bit; } pairs[] = {
+        { PROC_FLAG_INTR_TERMINATE_PENDING, NOTE_BIT_INTERRUPT },
+        { PROC_FLAG_QUIT_TERMINATE_PENDING, NOTE_BIT_TTY },
+        { PROC_FLAG_HUP_TERMINATE_PENDING,  NOTE_BIT_TTY },
+        { PROC_FLAG_PIPE_TERMINATE_PENDING, NOTE_BIT_PIPE },
+        { PROC_FLAG_TERM_TERMINATE_PENDING, NOTE_BIT_TERM },
+        { PROC_FLAG_USR1_TERMINATE_PENDING, NOTE_BIT_USR1 },
+        { PROC_FLAG_USR2_TERMINATE_PENDING, NOTE_BIT_USR2 },
+    };
+    for (u32 i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        if ((flags & pairs[i].latch) && !(t->note_mask & (1ull << pairs[i].bit)))
+            return pairs[i].latch;
+    }
+    return 0;
+}
+
+#ifdef KERNEL_TESTS
+u32 notes_latch_for_test(u32 flags, const struct Thread *t) { return notes_latch_for(flags, t); }
+#endif
+
+// ARCH 8.8.2 (vote 35): commit the Proc's death by a terminate latch. One
+// compare-and-swap on proc_flags, the word every latch write changes
+// (notes_latch_write_locked), sets PROC_FLAG_TERMINATE_COMMITTED and leaves armed
+// only the latch acted on: `forced` for a thread-directed note, otherwise the
+// first latch `t` has unmasked in the word the swap compares. True once the death
+// is committed, by this call or an earlier one; false when no such latch is left,
+// because a handler's or the notes fd's re-read cleared it first. Lock-free, so
+// every reader of the death predicate commits, whatever lock it holds.
+static bool notes_commit_latch(struct Proc *p, const struct Thread *t, u32 forced) {
+    u32 old = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (old & PROC_FLAG_TERMINATE_COMMITTED) return true;
+        u32 latch = forced ? forced : notes_latch_for(old, t);
+        if (latch == 0) return false;
+        u32 nw = (old & ~PROC_FLAG_TERMINATE_PENDING_MASK) | latch |
+                 PROC_FLAG_TERMINATE_COMMITTED;
+        if (__atomic_compare_exchange_n(&p->proc_flags, &old, nw, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return true;
+    }
+}
+
+// A thread about to die of `name`'s default commits that death first, under
+// q->lock, before it lets the lock go: the note stays queued while the Proc
+// dies, and a peer's tail that met it after a handler arrived would otherwise
+// hand it to the handler (notes_tail_yield_or_die_locked refuses once this is
+// set). Answers the note to die of: `name`, or the death a peer committed first.
+// A note with no latch (`kill`) is never caught, and needs no commit.
+static const char *notes_commit_note_locked(struct Proc *p, const struct Thread *t,
+                                            const char *name) {
+    u32 latch = notes_name_terminate_latch(name);
+    if (latch == 0) return name;
+    (void)notes_commit_latch(p, t, latch);
+    return notes_death_committed(p);
+}
+
 // The widened #811 death predicate (ARCH 8.8.1 + 8.8.2). LOCK-FREE: atomic
-// loads of group_exit_msg + proc_flags, and the OWNER-read note_mask (`t` is
+// loads of group_exit_msg + proc_flags, the commit's compare-and-swap, and the
+// OWNER-read note_mask (`t` is
 // always the calling thread at every site -- sleep/tsleep's register-then-
 // observe, torpor's post-register check, the 9P reader's unwind decision --
 // and once the thread is linked note_mask is written ONLY by its owner -- the
 // writers, and the creator's store before the link, are listed at
 // Thread.note_mask in thread.h -- never while it is inside one of those waits).
 // A masked thread reads false from the latch
-// leg: it neither unwinds nor terminates until it unmasks (masking defers --
-// matching the EL0-return tail, which also applies the observing thread's
-// mask, so a latch-woken thread never unwinds into a tail that refuses to
-// act). group_exit_msg is checked FIRST and ignores the mask (death is not
-// deferrable; N-4).
+// leg until a death is committed: it neither unwinds nor terminates until it
+// unmasks (masking defers -- matching the EL0-return tail, which also applies
+// the observing thread's mask, so a latch-woken thread never unwinds into a
+// tail that refuses to act). A committed death, like group_exit_msg, which is
+// checked FIRST, ignores the mask, and el0_return_die_check ends every thread
+// by it (death is not deferrable; N-4).
 bool thread_die_pending(struct Thread *t) {
     if (!t) return false;
     // #68 F1: the exit-close window is ORDERLY FINALIZATION, not duress.
@@ -1600,43 +1723,23 @@ bool thread_die_pending(struct Thread *t) {
     // never EL0-return, so the latch could never be consumed.
     if (p != kproc()) {
         u32 flags = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE);
-        // PTY-1b: each terminate latch pairs with ITS OWN family mask bit
-        // (interrupt <-> NOTE_BIT_INTERRUPT, the tty:quit/hup latch <->
-        // NOTE_BIT_TTY) so a thread that masked one family never spuriously
-        // unwinds for the other's pending note -- preserving "a latch-woken
-        // thread never unwinds into a tail that refuses to act".
-        if ((flags & PROC_FLAG_INTR_TERMINATE_PENDING) != 0 &&
-            (t->note_mask & (1u << NOTE_BIT_INTERRUPT)) == 0)
+        // ARCH 8.8.2 (vote 35): a committed death ends every thread's waits, its
+        // mask notwithstanding, as group death does.
+        if (flags & PROC_FLAG_TERMINATE_COMMITTED) return true;
+        // Reading true for a latch commits the death, so no reader of this
+        // predicate hands out an answer given on the footing of a death that a
+        // handler installed a moment later would revoke. If the latch's clear
+        // wins the swap, the thread is not dying.
+        if (notes_latch_for(flags, t) != 0 && notes_commit_latch(p, t, 0))
             return true;
-        if ((flags & PROC_FLAG_TTY_TERMINATE_PENDING) != 0 &&
-            (t->note_mask & (1u << NOTE_BIT_TTY)) == 0)
-            return true;
-        // #237: the pipe terminate latch, PER-FAMILY like the two above -- a
-        // thread that masked NOTE_BIT_PIPE (libthyla-rs / libt / the Go rt0
-        // mask it at startup, so a native's default on a closed-pipe write is
-        // EPIPE-not-death) does NOT unwind here; an UNMASKED one terminates.
-        // This per-family precision -- not the whole-class MASK -- is exactly
-        // where "mask to opt out of Plan 9 pipe-death" lives.
-        if ((flags & PROC_FLAG_PIPE_TERMINATE_PENDING) != 0 &&
-            (t->note_mask & (1u << NOTE_BIT_PIPE)) == 0)
-            return true;
-        // The term latch pairs with NOTE_BIT_TERM alone: a thread that masked
-        // only interrupt (SIGINT blocked) still unwinds for a pending term.
-        if ((flags & PROC_FLAG_TERM_TERMINATE_PENDING) != 0 &&
-            (t->note_mask & (1u << NOTE_BIT_TERM)) == 0)
-            return true;
-        // Each user-defined latch pairs with its own bit: SIGUSR1 blocked leaves
-        // a pending usr2 fatal, and the reverse.
-        if ((flags & PROC_FLAG_USR1_TERMINATE_PENDING) != 0 &&
-            (t->note_mask & (1u << NOTE_BIT_USR1)) == 0)
-            return true;
-        if ((flags & PROC_FLAG_USR2_TERMINATE_PENDING) != 0 &&
-            (t->note_mask & (1u << NOTE_BIT_USR2)) == 0)
-            return true;
-        // A note aimed at this thread alone ends every wait of this thread, and
-        // no peer's: the tail's exits_note then runs the group's one death.
-        if (notes_direct_fatal_name(p, t))
-            return true;
+        // A note aimed at this thread alone: its post wakes only this thread, and
+        // the commit, by the note's own latch armed by the swap, ends every peer's
+        // next wait too. The tail's exits_note runs the group's one death.
+        const char *dname = notes_direct_fatal_name(p, t);
+        if (dname) {
+            u32 dlatch = notes_name_terminate_latch(dname);
+            return dlatch == 0 || notes_commit_latch(p, t, dlatch);
+        }
     }
     return false;
 }
@@ -1660,34 +1763,12 @@ bool thread_group_death_pending(struct Thread *t) {
 void notes_fault_dying_latch(struct Thread *t) {
     if (!t) return;
     struct Proc *p = t->proc;
-    if (!p || p == kproc() || !p->notes) return;
-    struct NoteQueue *q = p->notes;
-    spin_lock(&q->lock);
-    const char *tname = notes_terminate_note_name_locked(p, t);
-    if (tname) {
-        spin_unlock(&q->lock);
-        exits_note(tname);
-        // unreachable
-    }
-    // A latch whose class has a default-terminating note queued stays armed
-    // even when this thread masks it: a peer may still die of it. The gates are
-    // notes_terminate_note_name_locked's, so a class kept here is one that
-    // lookup would have found for an unmasked thread.
-    u32 live = 0;
-    if (!proc_is_self_managing_notes(p)) {
-        u32 idx = q->head;
-        for (u32 n = 0; n < q->count; n++) {
-            const char *name = q->ring[idx].name;
-            if (notes_proc_default_applies(p, name))
-                live |= notes_name_terminate_latch(name);
-            idx = (idx + 1) % NOTE_RING_SLOTS;
-        }
-    }
-    u32 armed = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) &
-                PROC_FLAG_TERMINATE_PENDING_MASK;
-    if (armed & ~live)
-        __atomic_and_fetch(&p->proc_flags, ~(armed & ~live), __ATOMIC_RELEASE);
-    spin_unlock(&q->lock);
+    if (!p || p == kproc()) return;
+    // The page-in's true read committed the death (ARCH 8.8.2), so the thread dies
+    // of the note it names, whatever the queue holds now: a handler installed since
+    // leaves no pick, and the instruction would re-execute into the same fault.
+    const char *committed = notes_death_committed(p);
+    if (committed) exits_note(committed);
 }
 
 // item 11 (ARCH 8.8.3): the NON-death sibling of thread_die_pending. True iff a
@@ -2098,7 +2179,7 @@ static void notes_deliver_linux_locked(struct exception_context *ctx,
                             viv_notemask_to_sigset(notes_interrupted_mask(t), &g_viv_notebits),
                             ctx->regs, ctx->sp, ctx->elr, ctx->spsr);
 
-    // uaccess faults here route through p->vma_lock (acyclic with q->lock) and
+    // uaccess faults here route through p->as->lock (acyclic with q->lock) and
     // the buddy allocator is non-blocking, so holding q->lock across the copy is
     // safe -- the same argument the note-name push makes.
     //
@@ -2116,11 +2197,11 @@ static void notes_deliver_linux_locked(struct exception_context *ctx,
     //                          running on a makecontext/coroutine stack (the
     //                          obvious use of anonymous mmap) faults HERE.
     //                          Its fill is alloc_pages + install entirely under
-    //                          the already-held vma_lock: no read, no pin, no
+    //                          the already-held as->lock: no read, no pin, no
     //                          slow path (fault.c, the ANON_LAZY case).
     //   BURROW_TYPE_ANON_SHARED  demand-zero shared memory (MAP_SHARED|
     //                          MAP_ANONYMOUS, votes 117 + 119): the same fill
-    //                          under the held vma_lock plus the payer record's
+    //                          under the held as->lock plus the payer record's
     //                          charge, a spinlock -- no read, no pin, no sleep.
     //
     // File-backed is excluded separately and for a different reason: no
@@ -2332,8 +2413,11 @@ again:
     // longjmp'd out never reaches SYS_NOTED (thread_note_handler_escaped stays Linux-
     // only, since a native runtime may run its handler on another stack), the latch
     // stays armed, and every wait would return at once for as long as the Proc spins.
+    // The death commits before the lock goes, as the uncaught arm's does: the note
+    // stays queued, and a peer's tail must not hand it to a handler installed since.
     if (t->in_handler) {
         const char *fatal = notes_terminate_note_name_locked(p, t);
+        if (fatal) fatal = notes_commit_note_locked(p, t, fatal);
         spin_unlock(&q->lock);
         if (fatal) exits_note(fatal);
         return false;
@@ -2417,6 +2501,7 @@ again:
         }
 
         if (have_handler && p->phenotype == PHENO_LINUX) {
+            notes_tail_yield_or_die_locked(p, q, candidate.name);
             notes_deliver_linux_locked(ctx, p, t, q, sn, &act, direct);
             return false;               // the helper owns the unlock either way
         }
@@ -2439,7 +2524,8 @@ again:
         if (!have_handler && viv_signote_default_is_terminate(sn)) {
             // sn decoded from a canonical literal, so the lookup cannot miss; a
             // miss (NULL) records no signal, and exits_note stops the kernel.
-            const char *tname = notes_canonical_name_ptr(candidate.name);
+            const char *tname = notes_commit_note_locked(
+                p, t, notes_canonical_name_ptr(candidate.name));
             spin_unlock(&q->lock);
             exits_note(tname);
             // unreachable
@@ -2466,6 +2552,7 @@ again:
         // the fd-read path as before, and `kill` (N-4) was handled above.
         const char *tname = notes_terminate_note_name_locked(p, t);
         if (tname) {
+            tname = notes_commit_note_locked(p, t, tname);
             spin_unlock(&q->lock);
             // exits_note() handles single-thread (-> ZOMBIE, status 1, the
             // note's signal) AND multi-thread (-> the #811 group cascade); it
@@ -2524,6 +2611,7 @@ again:
     // push under the SAME q->lock so a failing push can re-enqueue at
     // head without losing the note (round-2 close M2 — the F5/F6 race).
     struct Note popped;
+    notes_tail_yield_or_die_locked(p, q, candidate.name);
     int got = notes_tail_consume_locked(p, t, direct, &popped);
     if (!got) {
         // Defense-in-depth: peek returned a candidate, dequeue under the
@@ -2543,7 +2631,7 @@ again:
     }
 
     // Push the note name into the user-stack frame. uaccess_store_u8
-    // faults route through p->vma_lock (acyclic with q->lock); buddy is
+    // faults route through p->as->lock (acyclic with q->lock); buddy is
     // non-blocking at v1.0; so holding q->lock through uaccess is safe.
     // On failure: re-enqueue at head under the same lock (no race — the
     // queue could not have been filled by others during our hold).

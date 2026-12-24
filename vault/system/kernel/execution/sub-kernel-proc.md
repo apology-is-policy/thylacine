@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-11-14
+updated: 2026-12-22
 ---
 ## Session posting ownership
 
@@ -148,7 +148,8 @@ explicit at both ends, and the paired ACQUIRE load lives in `devproc_debug_autho
 | `rfork_init` | `rfork_with_caps` taking `PROC_ID_INIT` (1), init's pid, exactly once; a second call extincts. joey's start ([[sub-kernel-joey]]) |
 | `proc_id_alloc` / `proc_id_space_spent` | the one id space pids and tids draw from (thread-model C6, ARCH 7.3.4): a 64-bit counter seeded at 2 (0 is kproc's and its boot thread's, 1 is init's); a draw past `PROC_ID_LAST` (2^31 - 1) answers -1, a user's past `PROC_ID_USER_LAST` (the last 2^20 ids are the TCB's, vote 10), and a refused draw leaves the counter unmoved; nothing is reused |
 | `proc_spawn_thread_budget_resolve` | the spawn's thread budget (ARCH 7.3.5): 0 inherits the parent's; past `proc_thread_budget_hard_max()` refused; at or below the parent's own allowed; above it only with `PROC_FLAG_MAY_RAISE_THREAD_BUDGET`. 0 means refused |
-| `rfork_spawn_under` | `rfork_with_caps` with the two things a spawn's record can ask of the birth: the child published already marked UNBORN, for the `SPAWN_DEBUG_HELD` spawn ([[sub-kernel-birth-hold]]), and an account the child is born under instead of its parent's, set before it is published ([[sub-kernel-accounts]]); it takes the same flag word, `RFPROC` or `RFPROC\|RFCENVG`. `rfork_spawn_held` is its kernel-test wrapper |
+| `rfork_spawn_under` | `rfork_with_caps` with what a spawn gives its child before anybody can reach it (`struct proc_birth`): its files ([[sub-kernel-handle]], `handle_table_endow`), an account instead of its parent's ([[sub-kernel-accounts]]), a root of its own or none, and the UNBORN mark of the `SPAWN_DEBUG_HELD` spawn ([[sub-kernel-birth-hold]]). A refusal of the files is its answer; it takes the same flag word, `RFPROC` or `RFPROC\|RFCENVG`. `rfork_spawn_held` is its kernel-test wrapper |
+| `proc_confine(p)` / `proc_confined(p)` | for a child spawned with no root (`SPAWN_ROOT_NONE`; [[dec-2026-12-22-b4-confinement]]): `territory_drop_root` and `PROC_FLAG_CONFINED` (bit 26), on a Proc nobody can reach yet. It is set there and not by the child's first thread, because the parent can be killed before that runs. Never cleared, a later chroot included, and like the other `proc_flags` not inherited, which cannot matter: a confined Proc has no child. It may not turn a file into code (`exec_map_vouched`), fork or spawn (`rfork_internal`, `-T_E_ACCES`), start a session with a file server (`SYS_ATTACH_9P` and `_SRV`) or print with `SYS_PUTS`, and it is killed when its parent ends (`proc_launcher_rule_locked`, [[sub-kernel-death]]); that kill, or any other, forces its final close at once (`group_terminate`). Tests: `spawn_root.confined_from_birth`, `ends_with_its_parent`, `goes_when_ended`. The flag is in `PROC_FLAGS_ALL`, whose assert is what catches a merge that takes its bit |
 | `spawn_await_birth` / `spawn_birth_released` | the held spawn's synchronous return: the vfork park's discipline (`await_child_release`, shared with `vfork_await_release`) waiting until the child is not UNBORN, not ALIVE, or not in the list; the park sleeps death-only, so the caller's own latch does not return it (5g) |
 | `proc_find_by_pid` / `proc_for_each` | DFS from `kproc`; the callback runs under [[lock-proc-table]] |
 | `proc_set_name(p, path, len)` | stamp `Proc.name` with the path's basename, in the Proc's own exec path; only printable ASCII graphics are stored, any other byte as `?` |
@@ -156,8 +157,10 @@ explicit at both ends, and the paired ACQUIRE load lives in `devproc_debug_autho
 | `wait_pid_for(want_pid, flags, status_out)` | reap a ZOMBIE child, or (PTY-1e) *report* a stopped/continued one; pid/pgrp selectors + `WNOHANG`; `WAIT_PID_NOTEINTR` (-2) when a caught note ends a Linux `wait4` |
 | `proc_setsid` / `setpgid` / `getpgid` / `getsid` | the POSIX session + process-group cores ([[sub-kernel-pts]] and [[sub-kernel-jobctl]] are what read them) |
 | `proc_page_charge` / `vma_charge` / `shared_map_charge` (+ uncharges) | **policy only** since L-2 — "has an address space" and "is exempt"; the counters and their arithmetic live on the `AddrSpace` ([[lock-vma]] for what the lock does and does not buy) |
+| `proc_page_refund(p, as_id, n)` | the refund of a caller that is no thread of `p`'s, an exec of which may be swapping the space beside it: `n` pages back to `p`'s space if that is the one that paid them, looked at under `g_proc_table_lock`; otherwise to nobody |
+| `proc_held_limit(p)` / `_for(principal, budget)` | the most memory of files a Proc's handle table may name: 128 MiB, or its page budget if smaller; none for the system principal. The count is the table's ([[sub-kernel-handle]]) |
 | `proc_thread_cap_ok` / `proc_child_cap_ok` | the I-32 creation gates (take the table lock themselves) |
-| `proc_exec_claim(p)` / `proc_exec_dooms(p, t)` | exec's claim on a process with live peers (thread-model C5, ARCH 7.3.3): -1 while a group claim or another exec holds it; otherwise it dooms every other thread, wakes them, and sleeps death-only until the caller is the only live thread, returning -1 only if group death ends the wait. `proc_exec_dooms` is the pointer compare every death predicate reads |
+| `proc_exec_claim(p)` / `proc_exec_dooms(p, t)` | exec's claim on a process with live peers (thread-model C5, ARCH 7.3.3): -1 while a group claim or another exec holds it, or the Proc's death is committed (ARCH 8.8.2; a commit landing after the read crosses the exec, and the new image dies of it at its first EL0 return); otherwise it dooms every other thread, wakes them, and sleeps death-only until the caller is the only live thread, returning -1 only if group death ends the wait. `proc_exec_dooms` is the pointer compare every death predicate reads |
 | `proc_apply_identity` | the single audited identity-mutation site |
 | `proc_seal` | the only writer of `PROC_FLAG_NODUMP`/`NOTRACE`: OR-only, under `g_proc_table_lock`, both SEAL bits in one critical section |
 | `proc_mark_*` / `proc_is_*` | the one-way `proc_flags` stamps and their fail-closed readers |
@@ -452,11 +455,13 @@ child starts NONE too.
 
 `proc_exec_replace` swaps a live process's address space in place, under the
 process table lock alone. A cross-Proc reader of `->as` either finishes inside
-its table walk (`/proc/<pid>/{maps,mem}`, `/ctl/procs`) or, like the weft
-reaper, leaves it holding the LOCK of the space it found, by the pointer it
-captured there, never the Proc's ([[sub-kernel-weft]]); so if the swap's unref
-of the old space is the last, its drain takes that lock first and waits for
-the reaper. Before that drain, exec stops the old image's devices as death does
+its table walk (`/ctl/procs`) or PINS the space it found there and uses only
+that pointer afterwards, never the Proc's: `/proc/<pid>/maps` renders under the
+space's lock, the weft reaper unmaps under it ([[sub-kernel-weft]]), and
+`/proc/<pid>/mem`, when it found that lock busy, only takes and releases it
+before resolving the Proc again ([[sub-kernel-devproc]]). The pin keeps the
+descriptor and its page table; so if the swap's unref of the old space is the
+last owner's, its drain takes that lock first and waits for whichever holds it. Before that drain, exec stops the old image's devices as death does
 ([[sub-kernel-death]]): when its drop of the old space is the last, every device
 a descriptor claims is reset, and the drain resets every device the space maps --
 a device holding the physical address of a buffer in the old image is the same
@@ -601,6 +606,8 @@ a masked-window lever.
 
 **The account (MM-1).** Every Proc holds a reference to one memory account from `proc_init_fields` to `proc_free`. `rfork_internal` replaces the default with the parent's, so a fork resets nothing, and nothing changes it after that: [[sub-kernel-accounts]].
 
+**The fid payer (FT-3a2).** `Proc.fid_payer` follows `account`: the record its 9P walks are charged to (ARCH 21.12 part 5, [[sub-kernel-ninep-client]]), NULL until the first walk installs it by CAS. It holds one reference, which `proc_free` drops before the account's; slots still charged keep the record, and so the account, alive past the Proc. `sizeof(struct Proc)` is 528.
+
 ## Data structures
 
 `struct Proc` is 432 bytes (IM-2's propagating-legate pair took it 392 -> 408,
@@ -646,12 +653,22 @@ The top two bits are the final close's (2026-10-07, ARCH 7.9.1 part B,
 idempotent and nothing clears it), so a kill finds an
 `exits()` close terminating although it set no group exit message; and
 `PROC_FLAG_EXIT_CLOSE_FORCED` (bit 30), set by `proc_group_kill` when it finds
-the Proc terminating, which lifts the final close's hold on death. Neither is
+the Proc terminating, and by `group_terminate` for a confined Proc on every
+`NOTE_SIG_KILL`, which lifts the final close's hold on death. Neither is
 inherited or ever cleared: both mark a Proc that is going.
 
 Bit 11 is `PROC_FLAG_TERM_TERMINATE_PENDING` (2026-10-13), `term`'s terminate
-latch, in `PROC_FLAG_TERMINATE_PENDING_MASK` with the interrupt, tty and pipe
-latches. It became free when the caught-note latch and claim sub-fields (bits
+latch, in `PROC_FLAG_TERMINATE_PENDING_MASK` with the interrupt, tty:quit, tty:hup
+and pipe latches. The tty pair latches per note (2026-11-09): bit 8 is
+`PROC_FLAG_QUIT_TERMINATE_PENDING`, bit 15 `PROC_FLAG_HUP_TERMINATE_PENDING`, so a latch
+names one note, as ARCH 8.8.2's committed death needs. Bit 16 is
+`PROC_FLAG_TERMINATE_COMMITTED` (vote 35, 2026-11-09): set by the death predicate's
+compare-and-swap together with the one latch it leaves armed, never cleared, and
+refused by every latch write ([[sub-kernel-notes]], "A latch's unwind commits the
+death"). While it is set `proc_stop_requested` reads false, `proc_exec_claim` refuses,
+and rfork's parent re-check refuses as it does for `group_exit_msg`; the swap holds no
+lock, so a commit landing just after that re-check leaves a child, as a fork just before
+a kill does. Bits 11, 15 and 16 became free when the caught-note latch and claim sub-fields (bits
 11..17 and 22..28) left for `Proc.note_caught`. Bits 22 and 23 are
 `PROC_FLAG_USR1_TERMINATE_PENDING` and `PROC_FLAG_USR2_TERMINATE_PENDING`
 (2026-11-02), in the same mask, a latch each. `PROC_FLAGS_ALL` names every
@@ -725,7 +742,9 @@ pages actually free — reachable from a handle close, which holds no
 address-space lock. What [[lock-vma]] still buys is the *cap decision*: held
 across check-then-charge it makes the bound exact against another charge on the
 same address space, and charges from outside it can overshoot by at most the
-smaller. A floor, not an accountant.
+smaller. A floor, not an accountant -- though a refund past the floor is now
+counted ([[sub-kernel-addrspace]]), and the `resource.*` tests that park a count
+by hand put back the value they found rather than zero.
 
 The child cap is the deliberate exception: it reads under the table lock and
 the increment happens at a later, separate hold, so it carries a bounded

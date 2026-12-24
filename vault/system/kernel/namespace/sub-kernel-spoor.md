@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9", "docs/STALK-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-11-02
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -37,15 +37,22 @@ its own note because its lifetime rules are separable.
 void          spoor_init(void);                       // SLUB cache; extincts on re-call
 struct Spoor *spoor_alloc(struct Dev *d);             // ref 1; NULL on d==NULL / OOM
 void          spoor_ref(struct Spoor *c);             // +1; extincts on NULL/corrupt/pre<=0
+bool          spoor_tryref(struct Spoor *c);          // +1 only while ref > 0; false once it reached 0
 void          spoor_unref(struct Spoor *c);           // -1, free at 0; NO dev->close
 void          spoor_clunk(struct Spoor *c);           // -1, dev->close THEN free at 0
 int           spoor_clunk_rc(struct Spoor *c);        // spoor_clunk; returns dev->close's result
+void          spoor_keep(struct Spoor *c);            // the caller's reference becomes a keep
+void          spoor_unkeep(struct Spoor *c);          // drops one; the last hold of either kind closes c
+bool          spoor_others_hold(const struct Spoor *c);   // anything but the caller's one reference?
+bool          spoor_keep_is_last(const struct Spoor *c);  // would dropping the caller's keep close c?
 void          spoor_fd_ref(struct Spoor *c);          // a handle slot now names c
 bool          spoor_fd_drop(struct Spoor *c);         // a slot left; true on the last; full fence
 bool          spoor_fd_open(const struct Spoor *c);   // does any slot name c? sequentially consistent
 struct Spoor *spoor_clone(struct Spoor *c);           // fresh Spoor, copied state, ref 1
 u64           spoor_next_devno(void);                 // monotonic from 1; never wraps, never reused
 int           spoor_stat_native(struct Spoor *c, struct t_stat *out);
+u64           spoor_file_size(struct Spoor *c);       // the stat's size, or BURROW_FILE_LIMIT_UNKNOWN
+u64           spoor_file_size_vers(struct Spoor *c, u32 *vers_out);   // and the qid version it answered with
 
 struct Walkqid *walkqid_alloc(int max_qids);          // >= 1 slot even at 0
 void            walkqid_free(struct Walkqid *w);
@@ -67,6 +74,17 @@ wrong one is a live bug class rather than a style question:
   Its production use is the failure-unwind in the walk syscalls, where
   the clone's `aux` is still a shallow copy of the source's and running
   the close hook would release the SOURCE's state (see Prosecution).
+
+**A keep is the image cache's hold** (2026-12-21, vote M110; ARCH 21.12 part 7),
+and that of an open the cache keeps on the directory it was opened from. It keeps
+the Spoor open as a reference does and is nobody's: when the last reference goes
+and a keep is left, `Dev.handover` runs, once, before any close, and what the Spoor
+holds stops counting against whoever opened it. Whichever hold goes last runs the
+close hook, `spoor_unref`'s drop included, since a kept Spoor was opened. The holder
+of a keep may use the Spoor through its Dev (a page-in's `dev->read`) but takes no
+reference through it: with keeps alone `ref` is 0, `spoor_ref` and `spoor_clone`
+extinct and `spoor_tryref` answers false. Code asking whether something else still
+holds a Spoor calls `spoor_others_hold`; `ref > 1` misses the cache.
 
 `spoor_ref` extincts on a NULL or zero-ref argument; `spoor_unref` and
 `spoor_clunk` treat NULL as a no-op (the `burrow_unref` convention) but
@@ -148,6 +166,8 @@ struct Spoor {
     struct Qid   qid;
     spin_lock_t  lock;     // DEAD — see Caveats
     int          ref;      // atomic in practice; plain `int` in the type
+    int          kept;     // keeps, plus one for all of `ref` together; born 1
+    int          fd_refs;  // descriptors among the references
     u32          flag;     // COPEN | CMSG | CSRVCLIENT | CWALKONLY | CDEBUGOWNER | CCONSWINSZONLY
     int          mode;     // omode after open
     s64          offset;   // byte cursor
@@ -209,8 +229,8 @@ fork shares the Spoor, and `spoor_clone` strips them with `COPEN` and
 `CWALKONLY`: a clone may walk to a different file, and a directory's "known, not
 slow" inherited by a pts below it would make the pts read uninterruptible.
 
-`fd_refs` counts handle-table slots and a spawn's endowments on their way to a child's
-table. Every other reference is no descriptor.
+`fd_refs` counts handle-table slots and waiting offers ([[sub-kernel-mycelium]]). Every other
+reference is no descriptor.
 
 ## Concurrency
 
@@ -223,11 +243,31 @@ the decrement (so the count reads 0) but before the free, so it can
 still safely read `aux`, `dev` and `qid`. A `pre <= 0` on any path is
 treated as a use-after-free diagnostic and extincts.
 
-`fd_refs` counts handle slots and a spawn's endowments in flight (`handle_endow_spoor`,
-`handle_endow_drop`), where `ref` counts every holder (B-3h audit round
-3, 2026-11-02; ARCH 7.9.1). Its last drop is the file's last close and `ref`'s is
+**The two counts are Arc's strong and weak pair, turned round.** `ref` counts
+references as it always did, so the hot path is still one `fetch_sub`. `kept`
+counts keeps, plus one that all references share. The drop that takes `ref` to 0
+owns that shared one: if `kept` is 1 nothing else holds the Spoor, and the value is
+final, because only a holder of a reference can add a keep, so it closes; otherwise
+it runs `Dev.handover` first, with the shared hold still counted so that no
+`spoor_unkeep` elsewhere can be the last, and then drops it. If the keeps went
+meanwhile, that drop is the last and it closes. No lock and no CAS loop, and an
+install on another CPU cannot race it, since the installer holds a reference.
+`spoor_others_hold` reads `ref` first and `kept` second: `spoor_keep` adds its keep
+before it drops its reference, so a holder changing sides is seen in one of them.
+
+`spoor_tryref` (2026-11-15, vote M23) is the one exception to that: a CAS loop
+that increments only while the count is above 0 and returns false once it
+reached 0, when the last holder's close is running. It is for a caller that
+finds the Spoor through a registry its close leaves, under that registry's
+lock, so the storage is still valid when it looks (dev9p's holder registry,
+[[sub-kernel-ninep-dev9p]]; a refused leg waits for the close to hand the run
+on).
+
+`fd_refs` counts handle slots and waiting offers, where `ref` counts every holder (B-3h
+audit round 3, 2026-11-02; ARCH 7.9.1). A spawn's files go from slot to slot in one hold
+(`handle_table_endow`), so none is ever between the two. Its last drop is the file's last close and `ref`'s is
 its last reference. `spoor_fd_drop` extincts on a drop below zero, and
-`spoor_clunk_rc` on a last reference that finds `fd_refs` non-zero, so a slot site
+the last reference's drop on finding `fd_refs` non-zero, so a slot site
 missing its count shows in either direction. The fence in `spoor_fd_drop` pairs
 with `spoor_fd_open` in a take that has just recorded its grant
 ([[sub-kernel-filelock]]).
@@ -299,6 +339,11 @@ executed on every allocation and every clone.
   `spoor_total_freed` exist so tests can assert the balance without
   dereferencing freed pointers; `(allocated - freed)` is the live count
   at any instant.
+- **A keep never becomes a reference.** Walk every reader of a Spoor pointer held
+  by a keep (a cached Burrow's `spoor`, a kept open's `co_start`): each must stop at
+  the Dev's ops. Witnesses: `spoor.keep_outlives_references` (every order of the two
+  kinds of drop), `spoor.keep_gone_during_handover` (the last keep goes inside the
+  hook: open until it returns, closed once after).
 - **The clunk/unref choice must match the state of `aux`.** A clone
   whose `dev->walk` failed still aliases the source's `aux`; releasing
   it with `spoor_clunk` runs the Dev close hook against the SOURCE's

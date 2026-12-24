@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-11-03
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -215,9 +215,14 @@ vault of a correction landing only where it was noticed.
 **The suite runs in a deliberately UP-like configuration.** Cross-CPU wakeup
 notifications and secondary preemption are both off during the tests and enabled
 immediately afterwards, because a secondary waking on a timer tick and stealing a
-test's thread surfaced as a failure in a scheduler test. This is a real narrowing
+test's thread surfaced as a failure in a scheduler test. Preemption goes first,
+notifications second. Until 2026-11-20 the order was the other way, and a
+secondary armed only at its idle loop's top, so a thread placed on a
+secondary between the two ran there with no tick until it blocked. This is a real narrowing
 of what the suite can observe, taken knowingly, with the multi-boot gate as the
-compensating control.
+compensating control. Placement is UP-like too: with notifications off a woken
+unpinned thread stays on the waking CPU, on a heterogeneous topology as well
+(2026-12-14).
 
 
 ### The boot-complete report carries a kernel-stack witness
@@ -264,6 +269,9 @@ retirer must exist before anything can create a private ring, which is why it is
 started in `boot_main` rather than lazily on first use -- a lazily-created
 retirer would have to be created by the dropping thread, which is exactly the
 thread that cannot block. See [[sub-kernel-loom]] for the lifecycle it serves.
+
+**`mycelium_init`** runs between `pipe_init` and `hypha_init`, for the slab cache of the
+offer records; the Devs whose files can be offered register after it. [[sub-kernel-mycelium]].
 
 **`account_init` (MM-1)** runs just before `proc_init`, for the slab cache of child accounts. The root and the system cache are static and work before it. [[sub-kernel-accounts]].
 

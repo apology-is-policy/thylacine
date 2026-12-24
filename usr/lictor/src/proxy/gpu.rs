@@ -3,10 +3,11 @@
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use libdriver::Error;
-use libthyla_rs::{t_open, t_close, t_weft_map, t_burrow_detach, t_weft_share,
-    t_weft_unshare, T_WALK_OPEN_FROM_ROOT, T_OREAD};
-use crate::{rpc_client::Client, gpu_api::{Info, Stats, Frees, Request, BufferRef, RingInfo}, wire::Wire};
-pub use crate::gpu_api::{HostRing, FenceTag, FenceVindication, FencedErr, Engine, FailureCause, failure_cause};
+use libthyla_rs::{t_weft_share, t_weft_unshare};
+use super::hostmem::Rings;
+use crate::{rpc_client::Client, gpu_api::{Info, First, Stats, Frees, TextureUse, Request, BufferRef, RingInfo}, wire::Wire};
+pub use crate::gpu_api::{FenceTag, FenceVindication, FencedErr, Engine, FailureCause, failure_cause};
+pub use super::hostmem::{HostMap, HostObject};
 pub const PAGE_SIZE: u64 = 4096;
 pub const RING_DMA_SIZE: usize = 8192;
 pub const FENCED_SLOTS: usize = 16;
@@ -14,9 +15,6 @@ pub const COMP_FSLOT: usize = FENCED_SLOTS - 1;
 pub const FLANE_DMA_SIZE: usize = FENCED_SLOTS * 0x9000 + 4096;
 pub const BLOB_FLAG_MAPPABLE: u32 = 1;
 pub const BLOB_FLAG_SHAREABLE: u32 = 2;
-pub const GPU_RESP_OK_NODATA: u32 = 0x1100;
-pub const GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
-pub const GPU_RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 pub const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
 pub const VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM: u32 = 2;
 pub fn dsb_sy() { unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); } }
@@ -25,6 +23,8 @@ pub fn prewarm(va: u64, size: usize) {
 }
 pub struct Gpu {
     client: RefCell<Client>,
+    /// Connected at the first host object: a device without them has no use for it.
+    rings: Option<Rings>,
     pub width: u32,
     pub height: u32,
     pub virgl: bool,
@@ -40,11 +40,24 @@ pub struct Gpu {
     pub stalls: u32,
     /// The last reply's count as its request began (`Stats::stalls_begun`).
     pub stalls_begun: u32,
+    /// The last reply's count of restores that ended blank (`Stats::restores_blank`).
+    pub restores_blank: u32,
+    /// A restore left the output blank and no scanout command has been accepted
+    /// since: the compositor's next bind is a rebind, not a late one.
+    pub restore_blanked: bool,
+    /// What the device scans is not known from when a scanout command was
+    /// sent and not answered -- it may still be executed (GPU-DESIGN 4.5.15)
+    /// -- until one is accepted: the device takes its commands in order, so
+    /// an accepted one is the last word. Kept here, where every scanout
+    /// command passes, by the test the broker parks a resource by.
+    pub scanout_unsettled: bool,
     pub num_capsets: u32,
     pub capset_blob: alloc::vec::Vec<u8>,
     pub capset_id: u32,
     pub capset_ver: u32,
     pub venus_capset_blob: alloc::vec::Vec<u8>,
+    /// Where this compositor starts its ids (`First`).
+    pub first: First,
     #[cfg(feature = "test-mode")]
     test_shot_at_unref: bool,
 }
@@ -53,7 +66,7 @@ impl Gpu {
         let mut client = Client::connect()?;
         let info: Info = client.call(Request::Info).map_err(|e| { let _ = libthyla_rs::t_putstr(&alloc::format!("lictor client: Info {:?}\n", e)); e })?;
         let stats = client.stats();
-        Ok(Self { client: RefCell::new(client),
+        Ok(Self { client: RefCell::new(client), rings: None,
             width: info.width,
             height: info.height,
             virgl: info.virgl,
@@ -68,11 +81,15 @@ impl Gpu {
             engine: stats.engine,
             stalls: stats.stalls,
             stalls_begun: stats.stalls_begun,
+            restores_blank: stats.restores_blank,
+            restore_blanked: false,
+            scanout_unsettled: false,
             num_capsets: info.num_capsets,
             capset_blob: info.capset_blob,
             capset_id: info.capset_id,
             capset_ver: info.capset_ver,
             venus_capset_blob: info.venus_capset_blob,
+            first: info.first,
             #[cfg(feature = "test-mode")]
             test_shot_at_unref: false,
         })
@@ -87,13 +104,36 @@ impl Gpu {
     fn query<R: Wire>(&self, request: Request) -> Result<R, Error> {
         self.client.borrow_mut().call(request)
     }
+    /// The broker's Stats as they stand: an invocation read for its reply's
+    /// Stats alone. A client that asks only on news can hold a reply from
+    /// before a stall the news has not yet told it of.
+    pub fn refresh(&mut self) -> Result<(), Error> { self.invoke::<Info>(Request::Info).map(|_| ()) }
     fn adopt(&mut self, s: Stats) {
         self.cmd_seq = s.cmd_seq; self.last_scanout_seq = s.last_scanout_seq;
         self.last_unref_seq = s.last_unref_seq; self.condemned_lost = s.condemned_lost;
         self.engine = s.engine; self.stalls = s.stalls; self.stalls_begun = s.stalls_begun;
+        self.restore_blanked |= s.restores_blank != self.restores_blank;
+        self.scanout_unsettled = crate::gpu_api::scanout_unsettled_by_restore(
+            self.scanout_unsettled, self.restores_blank, s.restores_blank);
+        self.restores_blank = s.restores_blank;
     }
+    /// A scanout command's verdict, read against its own request's span
+    /// (`gpu_api::scanout_unsettled_after`): a stall the broker met between
+    /// two requests (its owed-free pass's, its own screen's) staged none of it.
+    fn scanout_answered(&mut self, accepted: bool) {
+        self.scanout_unsettled = crate::gpu_api::scanout_unsettled_after(
+            self.scanout_unsettled, accepted, self.stalls_begun, self.stalls);
+        if accepted { self.restore_blanked = false; }
+    }
+    /// The broker's count of display events as of its last reply of any kind:
+    /// a query's reply carries the count as an invocation's does, and no copy
+    /// of it is kept here to go stale between invocations.
+    pub fn display_events(&self) -> u32 { self.client.borrow().stats().display_events }
     pub fn sync_stream_max() -> usize { 0x500 - 32 }
     pub fn seat_state(&self) -> Result<(u64, u32), Error> { self.query(Request::SeatState) }
+    /// The client has latched failed: every later call answers Err(Hardware) at
+    /// once, without reaching the broker.
+    pub fn client_failed(&self) -> bool { self.client.borrow().failed() }
     /// Share a whole kernel object and select its logical subrange. No caller
     /// physical addresses are transmitted, including for scattered backings.
     pub fn attach_backing(&mut self, resource_id: u32, va: u64, size: u64,
@@ -113,38 +153,37 @@ impl Gpu {
         unsafe { t_weft_unshare(share as u64); }
         result?
     }
-    pub fn mint_host3d_ring(&mut self, res_id: u32, ctx_id: u32, len: u32, blob_id: u64) -> Result<HostRing, Error> {
+    /// A host object, cleared. `len` is rounded up to whole pages. `TooManyResources`:
+    /// nothing was made, because the context has not yet got rid of what it gave back.
+    pub fn mint_host3d_ring(&mut self, res_id: u32, ctx_id: u32, len: u32, blob_id: u64) -> Result<HostObject, Error> {
         let info: Result<RingInfo, Error> = self.invoke(Request::MintHost3dRing { res_id, ctx_id, len, blob_id })?;
         let info = info?;
-        let path = alloc::format!("/srv/lictor");
-        let root = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, path.as_ptr(), path.len(), T_OREAD) };
-        if root < 0 {
-            let _: Result<(), _> = self.invoke(Request::RetireHost3dRing { resource_id: res_id });
-            return Err(Error::Hardware);
+        let object = HostObject { res_id: info.res_id, size: info.size, soiled: info.soiled };
+        match self.map_host3d_ring(&object) {
+            Ok(mut map) => { map.clear(); Ok(object) }
+            // Not cleared, so not given out.
+            Err(e) => { self.retire_host3d_ring(object); Err(e) }
         }
-        let path = alloc::format!("rings/{}", info.res_id);
-        let fd = unsafe { t_open(root, path.as_ptr(), path.len(), T_OREAD) };
-        unsafe { t_close(root); }
-        if fd < 0 {
-            let _: Result<(), _> = self.invoke(Request::RetireHost3dRing { resource_id: res_id });
-            return Err(Error::Hardware);
-        }
-        let va = unsafe { t_weft_map(fd as u64, 0) };
-        unsafe { t_close(fd); }
-        if va <= 0 {
-            let _: Result<(), _> = self.invoke(Request::RetireHost3dRing { resource_id: res_id });
-            return Err(Error::Hardware);
-        }
-        Ok(HostRing { res_id, offset: 0, va: va as u64, size: info.size, cache: info.cache })
     }
-    pub fn retire_host3d_ring(&mut self, ring: HostRing) {
-        unsafe { t_burrow_detach(ring.va, ring.size); }
-        let _: Result<(), _> = self.invoke(Request::RetireHost3dRing { resource_id: ring.res_id });
+    /// The object's memory, for as long as the answer lives.
+    pub fn map_host3d_ring(&mut self, object: &HostObject) -> Result<HostMap, Error> {
+        if self.rings.is_none() { self.rings = Some(Rings::connect()?); }
+        self.rings.as_ref().ok_or(Error::Hardware)?.map(object)
     }
-    pub fn drop_host3d_ring(&mut self, ring: HostRing) {
-        // The service's refcount-based park path also covers a refused local
-        // unmap. Never ask it to force-free an allocation another mapping pins.
-        self.retire_host3d_ring(ring);
+    /// A share of the object for the Rweft of the one client that maps it. The
+    /// broker takes an unclaimed one back at the retire.
+    pub fn share_host3d_ring(&mut self, object: &HostObject) -> Result<u64, Error> {
+        self.invoke(Request::ShareHost3dRing { resource_id: object.res_id })?
+    }
+    /// Gives the object back: at once, or once no chain can reach it and the last
+    /// program has let go of it. The broker keeps the debt; it is not asked again.
+    pub fn retire_host3d_ring(&mut self, object: HostObject) {
+        let retired: Result<Result<(), Error>, Error> =
+            self.invoke(Request::RetireHost3dRing { resource_id: object.res_id });
+        if retired.and_then(|r| r).is_err() {
+            let _ = libthyla_rs::t_putstr(&alloc::format!(
+                "lictor client: host object {} not given back\n", object.res_id));
+        }
     }
     #[cfg(feature = "test-mode")]
     pub fn pair_protocol_selftest(&mut self) -> () {
@@ -208,29 +247,34 @@ impl Gpu {
     pub fn ctx_detach_resource(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Error> {
         self.invoke(Request::CtxDetachResource { ctx_id, resource_id }).unwrap_or(Err(Error::Hardware))
     }
-    pub fn resource_create_3d(&mut self, resource_id: u32, target: u32, format: u32, bind: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32, flags: u32) -> Result<(), Error> {
-        self.invoke(Request::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags }).unwrap_or(Err(Error::Hardware))
+    /// `payer`: who answers for the host memory (`texture::payer`), 0 for the
+    /// compositor's own. `TooManyResources`: that program, or all, has its share;
+    /// nothing was made.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resource_create_3d(&mut self, payer: u64, resource_id: u32, target: u32, format: u32, bind: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32, flags: u32) -> Result<(), Error> {
+        self.invoke(Request::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, payer }).unwrap_or_else(Err)
     }
     pub fn set_scanout(&mut self, resource_id: u32, w: u32, h: u32) -> Result<(), Error> {
-        self.invoke(Request::SetScanout { resource_id, w, h }).unwrap_or(Err(Error::Hardware))
+        let r: Result<(), Error> = self.invoke(Request::SetScanout { resource_id, w, h }).unwrap_or(Err(Error::Hardware));
+        self.scanout_answered(r.is_ok());
+        r
     }
     pub fn cursor(&mut self, shape: u8, scale: u16, x: u32, y: u32, visible: bool) -> Result<(), Error> {
         self.invoke(Request::Cursor { shape, scale, x, y, visible }).unwrap_or(Err(Error::Hardware))
     }
-    pub fn set_scanout_blob_probe(&mut self, resource_id: u32, w: u32, h: u32, format: u32, stride: u32) -> Result<u32, ()> {
-        self.invoke(Request::SetScanoutBlobProbe { resource_id, w, h, format, stride }).unwrap_or(Err(()))
-    }
     pub fn set_scanout_blob(&mut self, resource_id: u32, w: u32, h: u32, format: u32, stride: u32) -> Result<(), Error> {
-        self.invoke(Request::SetScanoutBlob { resource_id, w, h, format, stride }).unwrap_or(Err(Error::Hardware))
+        let r: Result<(), Error> = self.invoke(Request::SetScanoutBlob { resource_id, w, h, format, stride }).unwrap_or(Err(Error::Hardware));
+        self.scanout_answered(r.is_ok());
+        r
     }
     pub fn set_scanout_blob_then_flush(&mut self, resource_id: u32, w: u32, h: u32, format: u32, stride: u32) -> Result<(), Error> {
-        self.invoke(Request::SetScanoutBlobThenFlush { resource_id, w, h, format, stride }).unwrap_or(Err(Error::Hardware))
+        let r: Result<(), Error> = self.invoke(Request::SetScanoutBlobThenFlush { resource_id, w, h, format, stride }).unwrap_or(Err(Error::Hardware));
+        self.scanout_answered(r.is_ok());
+        r
     }
+    /// Refused as `mint_host3d_ring` is.
     pub fn create_presentable(&mut self, res_id: u32, ctx_id: u32, len: u32, blob_id: u64) -> Result<(), Error> {
-        self.invoke(Request::CreatePresentable { res_id, ctx_id, len, blob_id }).unwrap_or(Err(Error::Hardware))
-    }
-    pub fn ctx_attach_resource_probe(&mut self, ctx_id: u32, resource_id: u32) -> Result<u32, ()> {
-        self.invoke(Request::CtxAttachResourceProbe { ctx_id, resource_id }).unwrap_or(Err(()))
+        self.invoke(Request::CreatePresentable { res_id, ctx_id, len, blob_id }).unwrap_or_else(Err)
     }
     pub fn transfer(&mut self, resource_id: u32, offset: u64, x: u32, y: u32, w: u32, h: u32) -> Result<(), Error> {
         self.invoke(Request::Transfer { resource_id, offset, x, y, w, h }).unwrap_or(Err(Error::Hardware))
@@ -265,9 +309,6 @@ impl Gpu {
     pub fn transfer_from_3d_box_sync(&mut self, ctx_id: u32, res_id: u32, x: u32, y: u32, w: u32, h: u32, offset: u64, stride: u32) -> Result<(), Error> {
         self.invoke(Request::TransferFrom3dBoxSync { ctx_id, res_id, x, y, w, h, offset, stride }).unwrap_or(Err(Error::Hardware))
     }
-    pub fn poll_completions(&mut self) -> () {
-        self.invoke(Request::PollCompletions).unwrap_or(())
-    }
     pub fn take_completions(&mut self) -> Vec<FenceTag> {
         self.invoke(Request::TakeCompletions).unwrap_or(Vec::new())
     }
@@ -299,8 +340,20 @@ impl Gpu {
         self.invoke::<()>(Request::TestArmChained).is_ok()
     }
     #[cfg(feature = "test-mode")]
-    pub fn test_stall_next(&mut self) -> bool {
-        self.invoke(Request::TestStallNext).unwrap_or(false)
+    pub fn test_arm_restore(&mut self) -> bool {
+        self.invoke::<()>(Request::TestArmRestore).is_ok()
+    }
+    /// The engine stalls now, for `ms`.
+    #[cfg(feature = "test-mode")]
+    pub fn test_stall_for(&mut self, ms: u32) -> bool {
+        self.invoke::<()>(Request::TestStallFor { ms }).is_ok()
+    }
+    /// Lose the transport, then make one call over it, so the client latches
+    /// through its own transport-error path. True once it has.
+    #[cfg(feature = "test-mode")]
+    pub fn test_sever(&mut self) -> bool {
+        self.client.borrow_mut().test_sever();
+        self.refresh().is_err() && self.client_failed()
     }
     /// The shot rides this connection's next request, whatever it is.
     #[cfg(feature = "test-mode")]
@@ -346,12 +399,9 @@ impl Gpu {
     pub fn ctx_has_poisoned_slot(&self, ctx_pub: u32) -> bool {
         self.query(Request::CtxHasPoisonedSlot { ctx_pub }).unwrap_or(true)
     }
-    /// Fenced chains whose completion is still owed, parked ones included.
-    pub fn fenced_in_flight(&self) -> u32 {
-        self.query(Request::FencedInFlight).unwrap_or(u32::MAX)
-    }
-    pub fn engine_dead(&self) -> bool {
-        self.query(Request::EngineDead).unwrap_or(true)
+    /// The host memory of textures; an unanswered query reads `all` u64::MAX.
+    pub fn texture_use(&self) -> TextureUse {
+        self.query(Request::TextureUse).unwrap_or(TextureUse { all: u64::MAX, ..TextureUse::default() })
     }
     /// The broker's owed frees; an unanswered query reads `owed` u32::MAX.
     pub fn frees_owed(&self) -> Frees {

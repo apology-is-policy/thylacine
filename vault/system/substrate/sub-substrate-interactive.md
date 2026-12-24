@@ -61,7 +61,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-11-12
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -168,6 +168,9 @@ qualify a thirty-two-controller/multiple-session allocation guarantee.
   passes an argument on to expect, or through a variable set to a literal, and its
   last line counts the ones it cannot read. It does not see a line whose text is all
   variable with its newline written separately, nor a writer helper it does not name.
+- `sak_glass.py` takes the trusted screen's ground colour from Lictor's `render.rs`, by
+  the text of `BG`'s declaration. `build.sh` runs it without a capture, so a declaration
+  it cannot find fails the build and not the four scenarios that read the glass.
 - Scenario exit 77 = SKIP (a missing optional host artifact).
 
 ## Mechanism
@@ -259,6 +262,30 @@ unrun they rot — "the exit-record check exists precisely because
 hard-fails; a broken relay would otherwise surface as a mysterious guest
 failure in every scenario.
 
+**A measurement that died is no reading, never 0 bytes.** The capacity arm's
+writer reports its count on stdout; the arm takes a count only from a writer
+that exited 0 and printed an integer. Anything else prints `[4] sndbuf N: NO
+READING -- the measurement exited rc=..., stdout ..., stderr '<its last line>'`,
+the leg reads `no reading`, and the verdict is `console capacity NOT MEASURED
+(the reason is above)` -- still a failure on macOS, where the arm is the check.
+Reading the empty output of a writer that crashed as `0 bytes absorbed` blamed
+the buffer for the crash: that is how a fleet preflight (2026-12-09) reported
+`IS BROKEN` with nothing to say why. A writer dying after accept with
+`OSError: [Errno 55] No buffer space available` now names itself.
+
+**The listener's path appears only once it listens.** Waiters poll for the
+path and connect the moment it exists — `lib.exp` before it starts the relay,
+the preflight's capacity arm — so a listener bound at the path and listened a
+moment later left a window in which that connect was refused, and the relay
+reports a refused connect as `connect-refused`, the signature of a qemu that
+died at startup. One preflight died of it (2026-11-17: `ConnectionRefusedError`
+in the capacity arm's 8 KiB leg). The wrapper now binds under a private name,
+listens, and only then renames onto the path; the rename keeps the socket, so a
+connect by the published path reaches the listener. The preflight's fifth arm
+holds bind and listen 0.5 s apart and demands that a connect at first sight
+succeed, and that first sight come after the hold: the old order is refused
+every time (shown both ways when the arm landed).
+
 **Evidence before the kill, and the `ps` state is the discriminator.**
 `lc_fail` records `vm-at-fail: pid N stat=<S>` *before* killing anything.
 The state splits "qemu exited" (`Z*` — Tcl lazy-reaps, so a dead child
@@ -348,9 +375,10 @@ Concurrency.
 
 **Accel is not a speed knob, and G-3's anchor set is the best structure in
 the file.** `run-vm.sh` derives the CPU model *and* the GIC version from
-it: hvf gives `-cpu host` + GICv2, tcg gives `-cpu max` + GICv3 (HVF cannot
-do v3 here at all — its emulated GICv3 distributor trips an `isv`
-data-abort assert). So every scenario moved to HVF stops covering GICv3 and
+it: hvf gives `-cpu host` + GICv2, tcg gives `-cpu max` + GICv3 (by default;
+`THYLACINE_GIC=3` runs under HVF since 2026-11-10, when the `isv` data-abort
+assert turned out to be the kernel's own post-indexed store to a distributor
+register, [[sub-kernel-gic]]). So every scenario moved to HVF stops covering GICv3 and
 `-cpu max`, and #166 is the standing proof that a scenario can go **inert
 under HVF while still reporting PASS** — the worst outcome available, a
 green test that quietly stopped testing.
@@ -433,6 +461,15 @@ forked scenario inherits the tree-wide reaper and runs it on the way out.
 That is #59's cross-tree shootout reproduced *inside* one tree, presenting
 as "qemu GONE, guest healthy" — indistinguishable from a guest fault, and
 exactly the shape this project keeps mistaking for load.
+
+**A script ends its own VM, however it ends.** The serial is a socket, so the VM
+is a background process that no pty hangs up. `lc_boot` therefore puts
+`lc_vm_kill` on the script's exit handler, in front of the handler a scenario
+has set itself (expect keeps one; a scenario that sets its own AFTER `lc_boot`
+replaces both and has to call `lc_quit`). The reapers above are the wrapper's.
+`tools/warp-host.sh` runs its scripts without the wrapper, and until this rule a
+script that ended on `lc_pass` left a 2 GiB VM on the GL host for the next leg
+to meet.
 
 **In-tree concurrency with any other VM is refused up front (#217, refined by
 #224).** The `EXIT` trap is still tree-wide, so a VM this script never started —
@@ -571,7 +608,12 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
      running on the zoom leg, whose pattern interpolates the width. Every
      guest line ends `\r`, so the anchor is `([0-9]+)\r`; mid-line captures
      anchor on the literal that follows. Swept across the fleet in the same
-     change (19 sites; the `regexp` ones read whole files and are exempt).
+     change (19 sites; the `regexp` ones read whole files and are exempt --
+     except a transcript read while the guest still writes it: its last line
+     can be the part of a line one read ended inside, so a reader of the LAST
+     matching line takes only lines that reached their `\r` and waits for an
+     unfinished one; `header_of` in `ls-halcyon-session-instrument` failed a
+     replayed correct guest on `... at 4,38 63` until it did, 2026-11-24).
   2. **A poll loop exits on the WHOLE state its asserts read.**
      `ls-halcyon-session-instrument` polled screendumps until the second
      prompt's lambda appeared, then asserted the cwd and the turnstile on
@@ -613,8 +655,10 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
      read of `/lib/halcyon/profile` always misses and it says `built-in` on
      every image, until a halcyond pushes the bundle. One image therefore does
      not run the fleet: docs/agent/GATES.md lists the lever sets a whole-fleet
-     run bakes, and `ls-halcyon-session-route` runs on one of them only, the
-     image with both the console renderer and the session compositor.
+     run bakes, and `ls-halcyon-session-route` runs whole on one of them only,
+     the image with both the console renderer and the session compositor; on a
+     session image whose console is aurora's it runs reduced, and its pass line
+     says so.
 - **Two more (2026-11-12, the whole-fleet run before the async landing).**
 
   6. **A catch-all failure arm ends on the line's terminator.** An expect that
@@ -657,6 +701,50 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
      line; `pts-probe` already did the same for a line joey prints late. Of
      the 121 scenarios that boot, no other has its first wait under the
      command budget.
+  9. **A transcript is looked at once and then waited on, never polled
+     between sleeps.** expect reads the serial only inside a wait, and
+     `log_file` holds only what a wait has read, so a loop that re-reads
+     the transcript file around `after` sees the same bytes every time: it
+     succeeds on its first look or never. `ls-gfx-jpeg`,
+     `ls-gfx-inline-view` and `ls-gfx-age` polled that way for a line that
+     can come after the scenario first looks (halcyond's posting and
+     injection lines, aurora's bring-up line). Their gates passed only
+     because each awaited line happened to be read before the loop started.
+     A scripted serial that prints the line 2.5 s late showed each old form
+     red and the new one green (work/nov03-mm1/fake-gfxpoll, 2026-11-12 and
+     2026-11-16). `lc_logged path re seconds what` (lib.exp) looks in what
+     has been read and otherwise waits for the line with an expect arm. An
+     extinction or EOF in that wait is its own failure. It returns the
+     `regexp -inline` list, or an empty list on a timeout. The four scenarios
+     use it, `ls-halcyon-session-route` included, which already waited after
+     its one look.
+- **One more (2026-11-24, the M41 fleet's inst pass).**
+
+  10. **A count read while a layout is being built is a count of a tree
+     that is not the result.** `halcyon layout restore` builds the welcome
+     in steps (a placeholder pane beside the shell, its leaf split for the
+     tour, the placeholder removed), and halcyond's footer paints the pane
+     count of whichever tree its last reconcile read. `ls-halcyon-session-
+     instrument` took the welcome's count from the footer's first paint of
+     two or more. On the M41 fleet's inst pass (2026-11-24) that paint said
+     3, from leaves `[1, 3, 4, 6]`, before the settled 2 from `[1, 6, 3]`,
+     and the scenario's later `panes $N` waits could not match; it passed on
+     its retry. It now reads the count once the welcome is settled: the
+     tour's header is a strip of the shell's height, disjoint from the
+     shell's, and the footer's last paint equals halcyond's last `pane count`
+     say. A strip is a hosted pane (an empty one's chrome is its full-height
+     placard), and the tour can be hosted only after the restore tool's
+     connection has gone: tapestryd answers a claim on a leaf another
+     connection split with `E_AGAIN` until that connection retires, after
+     its last change to the tree. The geometry wait before it accepted any
+     two disjoint headers, a placard included, and its shell header could
+     predate the restore's last move; the prompt leg now reads the headers
+     the settle wait checked. Both attempts' serial, replayed through the
+     scenario's own legs: the old form red on the failing attempt and green
+     on the passing one, the new form green on both and on two harder feeds
+     (the tour's strip line split mid-number; a shell header said before
+     the restore's move), each with the final headers, and each settle
+     condition red on its own when the line it waits for is removed.
 - `ls-gfx-session-image`'s fail-fast arm waited for `leaf=N REFUSED`, a word
   halcyond never wrote (its line is `leaf=N cache refused`), so a refused raster
   showed as a 60 s timeout that blamed the routing. It matches the refusal line
@@ -669,6 +757,43 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
 the fail-probe (the burned-retry decider), the #230 second-monitor per-slot
 isolation, and the #224 refinement of the in-tree refusal.
 
+
+## The compositor's console-owner gate witness
+
+`ls-gfx-panes` asserts tapestryd's determinism gate (operator vote 136, #880;
+[[sub-tapestryd]]) just before the battery's PASS line. The battery spawns
+itself as `tapestry-battery --not-console-owner`, because a process-group
+leader cannot `setsid` and the battery is one under ut's job control. The child
+probes the screen while it is still in the console-owning session it inherited,
+then calls `setsid` and writes the probe, `test-mode on` and `tick` again on the
+same conn. The probe must be admitted the first time and all three refused the
+second, and the ctl read must still say `test-mode off`. `tick` separates the
+gates: admitted with the mode off it answers E_INVAL, refused it answers E_PERM.
+The scenario waits for two lines from two processes: tapestryd's refusal line,
+which shows which gate fired, and the child's verdict line. They can arrive in
+either order, so one regex alternation collects both, because two separate
+arms could consume one of them unseen. Every alternative ends on fixed text or
+a line end: an open `[^\r\n]*` matches the moment its prefix arrives and keeps
+only the bytes then in the buffer, so the first version of the FAIL arm
+reported "tapestry-battery: FAIL co" (round 43 F1). The loop collects every
+refusal line's count until the verdict, and requires exactly 1, 2, 4, 8 (the
+child's refusals are the boot's first eight, and tapestryd says only those at a
+power-of-two count); it has an `eof` arm. Simulated with lines split across
+writes (work/nov03-mm1/sim43): the old FAIL arm lost the reason, the new one
+keeps it. The arm classifies each match on
+`expect_out(0,string)`, the whole match, never on a numbered group: expect 5.45
+leaves a group that took no part in a match at its previous value, so a test
+such as `expect_out(1,string) ne ""` stays true after any earlier regex set
+group 1, and the first version of this leg could therefore never see its
+verdict line (round 42, F1). That simulation fed each line in one write, so it
+could not see the open FAIL arm above; the real run (TM1, q-tm1) did.
+
+After `hold OK` the battery checks that determinism mode ends with the conn
+that turned it on: a second `/srv/tapestry` conn writes `test-mode on`, the ctl
+read must say so, the conn closes, and within 3 s the ctl read must say
+`test-mode off`. The scenario waits for `battery: test-mode ends with the conn
+that turned it on`; a battery FAIL in that window fails it with the guest's
+reason.
 
 ## Session media and backend verification
 

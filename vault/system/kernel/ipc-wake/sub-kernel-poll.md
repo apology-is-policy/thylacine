@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-poll, spec-poll-walk, spec-poll-owed, spec-poll-defer, spec-tsleep, gate-smp]
 locks: [lock-poll-list, lock-rendez, lock-wait, lock-timerwait]
 created: 2026-08-01
-updated: 2026-11-10
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -125,6 +125,14 @@ client's lock are deferred past it (Concurrency below).
 
 ## Mechanism
 
+**`poll_block_locked(list, lock)`** (2026-12-22; it was the pipe's own) is the blocking
+half of a Dev whose blocked readers and writers wait beside its pollers: the pipe and
+the hypha. Entered with the object's lock held after a sample that found it not ready,
+it puts a hook on in the same hold, drops the lock, sleeps on a Rendez private to the
+call, takes the hook off and returns `sleep()`'s verdict. The rule for which waits a
+caught note may end is [[sub-kernel-pipe]]'s.
+
+
 1. **Register scan**: `dev->poll(c, events, &waiters[i])` per fd —
    [[spec-poll]]'s `Register`. Install-then-sample under the object
    lock means no readiness edge between the sample and the park can
@@ -187,7 +195,9 @@ client's lock are deferred past it (Concurrency below).
    producer that sets a flag inside every re-sample window keeps every
    `tsleep` returning `AWOKEN` before either: a noise-driven `poll(-1)`
    was unkillable and unstoppable. Each pass checks `thread_die_pending`
-   (⇒ the sweep, 0) and parks on `proc_stop_sleeper_park` when a stop is
+   (⇒ the sweep, 0; a latch read there commits the death, ARCH 8.8.2, so a
+   handler installed before the tail cannot leave the thread living with a
+   0 meant for a dying one: `notes.poll_zero_is_a_death`) and parks on `proc_stop_sleeper_park` when a stop is
    pending — with every hook already off, so no producer walks to a
    parked poller; the park returns `SLEEP_INTR` on group death (DEATH
    WINS), never for a latch: a latch that lands while the poller is parked
@@ -234,7 +244,10 @@ connection — each frees its embedded list only at the Spoor's last
 clunk). The **listener** snapshot now takes a covering registry ref through
 `handle_acquire_obj`, released by `handle_put` after the unregister sweep
 ([[seam-poll-srv-registry-retain]]). Namespace removal and peer handle-close
-therefore cannot free its embedded poll list mid-wait. The mortal registry
+therefore cannot free its embedded poll list mid-wait. A room list (the
+SrvConn's, a pipe ring's) takes no sys_poll hook: only the kernel 9P client's
+back-pressured senders file there, and the object rests on the transport's
+reference until `p9_client_close`. The mortal registry
 fixture in `devsrv.registry_lifecycle` covers this precise order. A REMOTE
 fd's ref is retained too
 (`snap->remote`): its snapshot is resent and released through the Spoor,
@@ -333,7 +346,8 @@ lock, nothing if the record is chained already or no hook is listed, else
 `tryget` (a REF owner already in its free has no poller: walk at once) and chain.
 The release that leaves the thread in none drains, holding nothing: per record,
 in ONE hold of the list lock, unchain, clear the field and list the bookmark;
-walk; then `put`. REF owners: the srvconn's three lists, the pipe ring's (CAS
+walk; then `put`. REF owners: the srvconn's four lists (both role lists, `poll_list`,
+`room_list`), the pipe ring's two (`poll_list`, `room_list`) (CAS
 inc-not-zero; the drainer's last put may free the owner, as
 `p9_client_close`'s transport close needs). WAIT owners: the client's send and
 role lists, a Loom's CQ list, the test loopback/mq -- each free calls

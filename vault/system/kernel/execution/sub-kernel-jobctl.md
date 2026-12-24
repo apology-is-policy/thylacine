@@ -230,7 +230,8 @@ The per-member order is hangup, then the terminate wake, then continue, then
 the caught-note wake, then the job resume: POSIX's order for a newly orphaned
 stopped group (SIGHUP, then SIGCONT). A member that dies of the hangup records
 `SIGHUP` for its parent's packed wait (gcpark-b, 2026-10-12; [[sub-kernel-death]]).
-The hangup arms the terminate latch, and
+The hangup arms `tty:hup`'s terminate latch (`PROC_FLAG_HUP_TERMINATE_PENDING`;
+`tty:quit` has its own since 2026-11-09), and
 the wake unwinds the member's blocked threads to die at their tails. The
 caught-note wake comes after **both** posts because a member may ignore the
 hangup and still catch the continue; a wake between them would find nothing
@@ -245,7 +246,8 @@ caught continue waits for the resume the same way.
 **Death wins from inside a stop** — the same clause the debugger's stop must
 satisfy, restated against the second owner. Without it, killing a Ctrl-Z'd job
 would hang forever. Group death clears neither flag, so the park predicate reads
-false once the group's exit message is published (`proc_stop_requested`): the
+false once the group's exit message is published (`proc_stop_requested`), and so it
+does once the Proc's death is committed (ARCH 8.8.2, [[sub-kernel-notes]]): the
 dying Proc's last thread, which reads no death while it closes its handles,
 never parks for the stop, and one parked while its group lived leaves when it
 dies. The flags a stop set before the kill stay set, because the tail reads

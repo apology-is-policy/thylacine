@@ -30,7 +30,7 @@
 #include "../../arch/arm64/uart.h"
 
 // Synthetic MMIO range; chosen to not overlap any real device.
-#define MMIO_MAP_PA      0x100060000ull
+#define MMIO_MAP_PA      0xF00060000ull
 #define MMIO_MAP_SIZE    0x1000ull
 #define USER_VA_MMIO     0x40000000ull        // 1 GiB into user-VA
 
@@ -41,7 +41,7 @@ void test_mmio_map_install_vma(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc failed");
 
-    struct KObj_MMIO *km = kobj_mmio_create(MMIO_MAP_PA, MMIO_MAP_SIZE);
+    struct KObj_MMIO *km = kobj_mmio_create(MMIO_MAP_PA, MMIO_MAP_SIZE, NULL);
     TEST_ASSERT(km != NULL, "kobj_mmio_create failed");
 
     struct Burrow *b = burrow_create_mmio(km);
@@ -79,7 +79,7 @@ void test_mmio_map_overlap_rejected(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc failed");
 
-    struct KObj_MMIO *km1 = kobj_mmio_create(MMIO_MAP_PA, MMIO_MAP_SIZE);
+    struct KObj_MMIO *km1 = kobj_mmio_create(MMIO_MAP_PA, MMIO_MAP_SIZE, NULL);
     TEST_ASSERT(km1 != NULL, "km1 create failed");
     struct Burrow *b1 = burrow_create_mmio(km1);
     TEST_ASSERT(b1 != NULL, "b1 create failed");
@@ -89,7 +89,7 @@ void test_mmio_map_overlap_rejected(void) {
 
     // Try to map a different MMIO range at the SAME user-VA.
     struct KObj_MMIO *km2 = kobj_mmio_create(MMIO_MAP_PA + MMIO_MAP_SIZE * 2,
-                                             MMIO_MAP_SIZE);
+                                             MMIO_MAP_SIZE, NULL);
     TEST_ASSERT(km2 != NULL, "km2 create failed");
     struct Burrow *b2 = burrow_create_mmio(km2);
     TEST_ASSERT(b2 != NULL, "b2 create failed");
@@ -112,7 +112,7 @@ void test_mmio_map_proc_free_releases_kobj(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc failed");
 
-    struct KObj_MMIO *km = kobj_mmio_create(MMIO_MAP_PA, MMIO_MAP_SIZE);
+    struct KObj_MMIO *km = kobj_mmio_create(MMIO_MAP_PA, MMIO_MAP_SIZE, NULL);
     TEST_ASSERT(km != NULL, "kobj_mmio_create failed");
     TEST_EXPECT_EQ(kobj_mmio_live_count(), live_before + 1, "kobj live +1");
 

@@ -12,8 +12,17 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-11-09
+updated: 2026-12-22
 ---
+## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
+
+`p9_attached_defer_close` hands a fid it queues to the kernel (`p9_client_fid_queue`, in the
+queuing close's class): its binder is uncharged, and a walk at its limit waits for the closer's
+push as for a staged reservation. `closer_serve` unqueues a fid whose Tclunk it never sent
+(`p9_client_fid_unqueue`, which signals progress), so nothing waits for it. `p9_attached_root_spoor`
+installs `attached_reclaim` with the orphan sink; it calls `dev9p_reclaim` with this session as the
+owner, so a reclaimed Tclunk that cannot be sent goes to this closer.
+
 ## A closer entry may be a job alone (B-3h2, 2026-10-29)
 
 `p9_attached_defer_close(a, P9_NOFID, job)` queues a job with no fid. The
@@ -29,7 +38,10 @@ it wrote for: the run is dropped and the error latches for that open's next
 write, fsync or close. A flush a death cancelled keeps its run for the close that
 follows. Test: `p9_closer.dying_lock_release_flushes_shared_run`.
 It asserts one write, the Tclunk after it, the shared fid left open,
-`jobs` +1, `sent` +1, and `dropped` and `refused` unchanged.
+`jobs` +1, `sent` +1, and `dropped` and `refused` unchanged. A dying last close of
+an open that something else still holds queues the same job, whether the holder is
+a reference or the image cache's keep: `p9_closer.dying_last_close_with_holder`
+and `p9_closer.dying_last_close_with_cache_keep`.
 
 ## The create ends are the conn's (2026-10-19, B-3e M7)
 
@@ -49,6 +61,12 @@ client. `SYS_ATTACH_9P` stamps (the attacher, PRINCIPAL_INVALID) in
 attaches through a conn whose opener, poster and attaching Proc are three
 different principals: the opener and the poster may create, the attacher may
 not.
+
+Beside the ends it stamps the serving Proc, `p9_client_set_server(client,
+srvconn_server_stripes(cn))`: the poster by its `stripes`, not its principal, which
+other Procs share. SYS_WEFT_MAP claims a share only for that Proc
+([[sub-kernel-weft]]). `SYS_ATTACH_9P` stamps none, because the kernel does not know
+who serves a caller-supplied transport.
 
 ## Purpose
 
@@ -89,13 +107,19 @@ Tclunk is sent.
   client's orphan sink (`attached_orphan_sink`), so no walk runs on the
   client without a place for a flushed walk's late fid. Every production
   publisher goes through it (SYS_ATTACH_9P, `srvconn_attach_dev9p_root`).
+- Each closer entry records its Tclunk's class (`p9_closer_entry.exempt`, FT-3a1,
+  2026-12-15): `p9_attached_defer_close` the caller's (`p9_client_caller_exempt`, the close
+  that queued it), `attached_orphan_sink` the binding walk's; `closer_send` sends it with
+  `p9_client_clunk_async_for`, so the Tclunk's reservation carries the right class at the
+  reserve boundary (ARCH 21.12 part 6).
 - The closer: `p9_attached_defer_clunk(a, fid)` queues a bound fid whose
   Tclunk the caller could not send (`-P9_E_AGAIN` from the client), taking a
   session reference; it never sleeps (a non-blocking `kmalloc`, a leaf
   spinlock, a wakeup), so a dying thread may call it (I-24). `-1` when the
   node cannot be allocated: the caller reports the leak with
   `p9_clunk_refused(fid, rc)`, the one producer of
-  `9p: close: clunk of fid N refused rc R`, which `tools/test.sh` fails on.
+  `9p: close: clunk of fid N refused rc R`, which `tools/test.sh` fails on (a
+  test that refuses one on purpose quiets it, `p9_clunk_refused_quiet_for_test`).
   `p9_closer_start()` makes the first closer (boot, after the poll pump;
   extinction on failure). `p9_closer_stats()` (tests build only) reports the pool.
 - A close job (2026-10-07, ARCH 7.9.1 part C): `p9_attached_defer_close(a,
@@ -114,7 +138,10 @@ Tclunk is sent.
   `p9_closer.close_job_retries_a_refused_write`). A job whose run still fails
   while the session holds the fid prints `9p: close: flush of fid N failed rc R`
   (`p9_close_flush_failed`, also called by dev9p when a hand-off cannot be
-  made); `jobs` and `job_errors` count them.
+  made); `jobs` and `job_errors` count them. dev9p's hand-off job stands in
+  the open's place in dev9p's holder registry until `release` (LARDER-DESIGN
+  12.6), so the closer's ordering -- run, Tclunk, release -- is what another
+  open of the file waits for (witness `p9_closer.peer_waits_out_a_handed_off_run`).
 - `srvconn_attach_dev9p_root(cn, aname, aname_len, who, flags, out_err)`
   → the dev9p root Spoor over a SrvConn, or NULL. `who` is the attaching
   Proc (its principal names the Tattach; with the cape, its principal and
@@ -157,16 +184,31 @@ each step's ordering is load-bearing):
    9P-mode opener never holds the transport. The /srv post already refuses
    DMSRVCAPE without DMSRVBYTE, so the gate is the helper's own second half.
 1. kmalloc + `p9_srvconn_transport_init` (takes ONE srvconn_ref). Pre-init
-   failures leave `cn` untouched (caller decides teardown); post-init
-   failures go through the adapter's close, which tears `cn` down.
+   failures leave `cn` untouched (caller decides teardown), and so does the
+   refusal in step 2; every other post-init failure goes through the
+   adapter's close, which tears `cn` down.
 2. `srvconn_set_kernel_attached(cn)` **as early as the adapter commits**
    (16c R1-F4): from here a userspace close of the conn-endpoint handle
    skips `srvconn_teardown` — the rings are load-bearing for this kernel
-   client.
+   client. It is also the take (vote M67, 2026-12-07): it ends the EL0
+   client's I/O in flight on the conn, so no EL0 byte follows into c2s and no
+   EL0 read takes a reply ([[sub-kernel-srvconn]] **The take**). The take is
+   a test-and-set: on a conn taken already it answers false, and the helper
+   refuses with the bare -1 before any byte or deadline write, dropping the
+   adapter's reference without the close's teardown, so the first mount lives
+   on (vote M68; `9p_srvconn_transport.second_attach_refused`).
 3. `srvconn_set_client_deadline(cn, now + SRVCONN_HANDSHAKE_DEADLINE_NS)`
    (16c R1-F1): the serial handshake is wall-clock-bounded — a hung server
    times out instead of wedging the caller; a handshake timeout tears down
-   an UNSHARED client, so no desync is possible.
+   an UNSHARED client, so no desync is possible. Both of its waits read the
+   deadline: the recv, and a back-pressured Tattach's wait for room in c2s
+   (vote M70) -- a server that answers Tversion before reading the bytes an
+   EL0 client left in c2s, then goes quiet, fails the attach -EIO at the
+   deadline (`9p_srvconn_transport.handshake_room_wait_ends_at_the_deadline`;
+   [[sub-kernel-ninep-client]]). An Rattach staged before the Tattach is on
+   the wire answers an unsent op: the demux fails the session closed and the
+   attach fails -EIO at once (R19,
+   `9p_srvconn_transport.handshake_early_rattach_fails_the_attach`).
 4. `p9_attached_create` with n_uname = `who->principal_id`, or
    `PRINCIPAL_NONE` when caped (nothing identity-bearing crosses to a
    server whose ids are foreign), and **msize = recv_cap = `srvconn_msize(cn)`** —
@@ -349,6 +391,13 @@ the kick arrived before the retiree's switch.
   (each returns the count still unconsumed), and
   `p9_closer_hold_spawn_for_test` holds the next spawn at its end -- before
   it readies its closer or takes its failure -- until released.
+  `p9_closer_test_release_knobs` clears all three and the two quiet flags and
+  says which were set; the kernel test runner calls it after every test and
+  names a leak `CLOSER-KNOB(...)` (M15 round 8 F5). A quiet flag keeps a line a
+  test causes on purpose out of the log, the count moving either way:
+  `p9_close_flush_quiet_for_test` a lost run's or unlock's,
+  `p9_clunk_refused_quiet_for_test` a refused clunk's (a flag of its own, so a
+  leg that quiets a lost run still shows a refusal).
 - `attached_destroy_inner` sends no Tclunk for the root fid: the session
   refuses to clunk the root, so the old call was dead, and the transport
   close releases the root with every other fid.
@@ -428,7 +477,10 @@ Every `p9_attached_create` NULL carries `out_err`: `-T_E_INVAL` (bad
 recv_cap/msize), `-T_E_NOMEM` (any of the three allocations), the client
 init rc, or the handshake rc (server Rlerror ecode / `-P9_E_IO` on
 transport death). `srvconn_attach_dev9p_root` failure paths: pre-adapter →
-`cn` untouched; post-adapter → close-through-the-adapter (teardown + unref);
+`cn` untouched, a negative `out_err`; a refused take (a conn taken already,
+vote M68) → `cn` untouched, `out_err` 0, and the caller must NOT tear it down
+(it carries the first mount); every other post-adapter failure →
+close-through-the-adapter (teardown + unref), a negative `out_err`;
 post-install → plain `p9_attached_unref` (the destroy chain owns cleanup).
 The install-fail defensive path additionally destroys+frees the adapter
 explicitly (16c R2-F2R2 — `a->adapter` was never set, so the destroy

@@ -13,16 +13,182 @@ code:
   - kernel/include/thylacine/9p_client.h
   - tools/test-9p-client-progress.py
   - tools/host-tests/9p-client-progress.c
+  - kernel/fid_payer.c
+  - kernel/include/thylacine/fid_payer.h
+  - kernel/test/test_fid_payer.c
+  - kernel/test/test_9p_client.c
+  - kernel/test/private_client_fixture.h
+  - usr/pouch-hello/pouch-hello-fdfull.c
 audit: hard
 guarded-by: [inv-i9, inv-i10, inv-i11]
-validated-by: [spec-9p-client, spec-reader-frame, spec-tag-pool, gate-smp]
+validated-by: [spec-9p-client, spec-reader-frame, spec-tag-pool, spec-fid-table, gate-smp]
 locks: [lock-9p-client-c-lock]
 hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wake]
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-11-09
+updated: 2026-12-22
 ---
+## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
+
+`client_await_slot_locked` gives the kernel's fids back before it waits or refuses: with no free
+slot it calls the client's `reclaim` hook (`p9_client_set_reclaim`, installed with the orphan sink
+by `p9_attached_root_spoor`) with `c->lock` dropped, in the walk's class, then decides again. A pass
+that gave a fid back leaves its number in `c->reclaim_gave`. At the reserve boundary one pass while the walk
+waits is enough, its own or another walk's (`reclaim_gave` is past the number the walk began at, so the pass was begun since), so no walk
+is kept from its refusal by racing others for the same fids; elsewhere it passes again after each
+wait or a new park (`park_events`), never twice in a row for nothing. The hand-over entry points
+take `c->lock`: `p9_client_fid_keep`, `_queue(fid, exempt)` and `_unqueue` (with a progress signal,
+so a walk parked on the closer looks again). The parked directory fids' table (`dirfid`) is under
+that lock too, so a fid's mark and its entry are one fact: `p9_client_dirfid_put` enters and parks
+it, `_take` removes it, unparks it and charges it to the calling Proc as its walk's would be
+(`-P9_E_MFILE` at its share), and `_drop` and `_drain` remove what a mutation or a reclaim lets go. A
+fid that leaves for a Tclunk, an evicted or refused one too, is marked queued in the hold that removes
+it, so a walk in the gap before the Tclunk's build waits for it instead of answering ENFILE.
+`p9_client_walk_hold` takes the slot of a walk to come, by the share and the tag and slot waits of a
+sync walk; `_held` sends the walk into it and ends the hold whatever comes of the walk, and `_unhold`
+gives back the slot of a walk that will not be made: for an op that changes the
+server before its own walk ([[sub-kernel-ninep-dev9p]]'s mkdir); a walk at its limit is refused
+beside a hold and does not wait for it. One pass runs at a time (`reclaiming`; `reclaims` counts the
+passes begun), since an image's fid is in no count between the entry's end and its Tclunk's build. A
+walk is therefore refused only once a pass begun after it asked has ended, its own or another walk's;
+the one it found running may have looked too soon and does not serve. The loop looks at the table on
+every turn, a running pass or not: a free slot is taken, an owed reply read, and only with nothing to
+wait for does the walk park for the pass, whose Tclunks and whose end each signal progress. An orphan
+the sink takes is queued in its walk's class. An image's idleness is not
+under `c->lock`: one that goes idle between a pass and the refusal is given back to the next walk,
+and one pushed out by an install closes with no pass around it.
+Witnesses: `9p_client.full_fid_reclaim_rescues_walk` (one pass at the boundary rescues the walk; the
+control, with no reclaim, is refused at once), `9p_client.full_fid_reclaim_one_pass_at_boundary`
+(after a pass that gave a fid back, the walk's own or one counted for another walk while it waited
+for the closer's push, no second pass; the control, a pass that gave nothing back, passes again
+after the wait), `9p_client.full_fid_reclaim_no_repeat` (a pass that gave nothing back is not
+repeated without a wait or a park; the control, a fid parked as the pass ran, earns a second that
+gives it back), `9p_client.dev9p_reclaim_clunks_parked`, `9p_client.dirfid_marks_follow_the_table`,
+`9p_client.dirfid_take_recharges`, `9p_client.walk_hold`,
+`9p_client.walk_unhold_wakes_a_waiter` (and a walk beside the hold is refused at once),
+`9p_client.reclaim_under_way_is_waited_for` (beside a running pass a walk is not refused, is given the
+slot of the pass's first Tclunk with the pass still running, ends at a kill, runs a pass of its own
+after one that began before it asked, and none after one begun since),
+`9p_client.dirfid_pushed_out_or_refused_is_queued`,
+`dev9p.create_dir_refused_gives_the_slot_back`, `9p_client.unsent_clunk_is_not_waited_for`, and
+`dev9p.dirfid_reissue_at_the_share` (a walker one slot below its share is re-issued the parked
+fid with nothing on the wire; at the share it reads `EMFILE`, its own walk is refused before the
+wire too, and the fid taken for it is clunked).
+
+## The share (FT-3a2, 2026-12-15; ARCH 21.12 part 5; votes M76, M77, M96)
+
+`struct FidPayer` (`kernel/fid_payer.{c,h}`) is a Proc's record for fid slots: `refs`, the
+share's `count`, the Proc's incarnation (`stripes`) and a reference on its memory account.
+`proc_fid_payer(p)` makes it at the Proc's first walk (a CAS install on `Proc.fid_payer`,
+whose reference `proc_free` drops); each charged slot holds another, so a fid that outlives
+its binder is uncharged from the record it was charged to, and the share lapses with the
+Proc. A walk naming a new fid gets the caller's record before taking `c->lock`
+(`client_caller_payer`: none with no Proc, `-P9_E_NOMEM` when it cannot be made), refuses
+`-P9_E_MFILE` (24, `T_E_MFILE`) at once if `fid_payer_at_share` -- before the table is read
+-- then after the slot wait charges (`fid_payer_charge(fp, !exempt)`: a CAS that refuses at
+`PROC_FID_SHARE` = 1024 and re-decides, plus the account's fid count always, an exempt
+walk's too, vote M96) and settles (`client_charge_settle_locked`: the slot takes the charge,
+or a failed build undoes it). Sites: `p9_client_walk`, `p9_client_walkgetattr`'s bind form,
+and the Loom build ([[sub-kernel-loom]]). An exempt walk is never counted against a share.
+`client_mark_dead_locked` drops the session's charges. An async build's `-P9_E_MFILE`
+completes the op as the other shortages do. Witnesses: `fid_payer.made_once_per_proc`,
+`fid_payer.share_refuses_at_the_share` (`kernel/test/test_fid_payer.c`),
+`9p_client.fid_share_walk_past_share_is_emfile` (with the table also at the walker's limit:
+EMFILE, not ENFILE; a partial walk and a close's build give the charge back; the destroy
+drops the rest), `9p_client.fid_share_ends_with_the_session` (an exempt slot outside the
+share; the death drops the charges) and `9p_client.async_walk_charges_its_payer` (a Loom
+walk's slot is the wire's payer's, not the building thread's: taken at the build, given back
+by a build that fails after it and by the Tclunk, `EMFILE` at the share with nothing built).
+
+## The walk takes its number; the class (FT-3a1, 2026-12-15; ARCH 21.12 parts 3, 4, 6)
+
+`p9_client_walk(c, src, &new_fid, ..)` and `p9_client_walkgetattr(c, src, &new_fid or
+NULL, ..)` no longer take a caller's number: the session takes the lowest FREE slot at
+the reservation ([[sub-kernel-ninep-session]]) and `*new_fid` is the bound number, or
+`P9_NOFID` when nothing bound. `p9_client_alloc_fid` and `c->next_fid` are gone. The walk
+is for the calling thread's Proc: `p9_client_caller_exempt()` (`proc_resource_exempt` of
+`current_thread()->proc`) is the class its reservation records. `client_await_slot_locked(c,
+exempt)` asks `p9_session_fid_room`, which grows the table first: FREE proceeds, OWED
+pumps, STAGED parks, FULL is `-P9_E_NFILE`, NOMEM is `-P9_E_NOMEM` (`P9_E_NOMEM` = 12); and
+`client_await_walk_locked` re-asks both the tag and the slot after either wait. A Tclunk is
+for the caller (`p9_client_clunk_async`, `_nowait`, `p9_client_clunk`) or for a named
+class (`p9_client_clunk_async_for`, the closer's). The orphan sink takes the binding walk's
+class (`p9_orphan_sink_fn(arg, fid, exempt)`, from `p9_dispatch_result.bound_exempt`). An
+async build's `-P9_E_NOMEM` completes the op as `-P9_E_AGAIN` and `-P9_E_NFILE` do.
+Witness: `9p_client.full_fid_boundary_skips_tcb_replies`. A walker in a Proc that is not
+exempt, at the reserve boundary with only the TCB's Rclunks owed, is `-ENFILE` at once and
+reads none of them; once a user's close is owed the same walk waits, reads the replies and
+binds a slot.
+
+## A walk that finds the fid table full (FT-2, 2026-11-30; ARCH 21.12)
+
+A walk naming a new fid needs a tag and a fid slot under one lock hold. `p9_client_walk`,
+and `p9_client_walkgetattr` when it names a new fid, call `client_await_walk_locked`: the
+tag wait (ARCH 21.11), then `client_await_slot_locked`, then the tag again, since either
+wait may drop the lock. The slot wait asks the session for its room
+(`p9_session_slot_room`, [[sub-kernel-ninep-session]]) and acts on the answer. FREE
+proceeds. FULL, every slot bound and none reserved, returns `-P9_E_NFILE` (23, `ENFILE`)
+at once, because only a close can free a slot. OWED, some reservation's frame on the
+wire, reads the reply itself or parks behind the elected reader
+(`client_pump_or_park_locked`), as the tag wait does. STAGED, every reservation still off
+the wire, parks without reading (`client_park_for_progress_locked`): a reader blocked in
+the transport would see neither the push nor a take-back. The checks run in the order
+dead, the caller's death, the room, then a pending stop (a debugger's or ^Z), which parks
+the waiter holding nothing. Until this a walk that found bound plus reserved at the cap failed `EIO`
+at its build, and a close's Tclunk kept its slot until some other request read the
+Rclunk: one process opening 1018 files wedged every open in the system (ARCH 21.12, "As
+built until now").
+
+A reservation starts unsent at its build. After a whole-frame push the client marks it
+on the wire: `client_frame_pushed_locked`, called from `client_send_flow` and
+`p9_client_submit_async`, calls `p9_session_mark_sent`, which records the frame on the
+wire and turns its slot owed, and signals send progress when the slot turned, which wakes
+a STAGED waiter. `client_send_flow` pushes before a pending
+stop parks the sender. The push never sleeps, so only back-pressure keeps a stopped
+sender's frame off the wire, and a sender killed there is taken back
+(`client_take_back_unsent_locked`), which frees the slot and signals. The private progress
+engine marks a frame the same way at its last byte (the cursor, and the handshake for
+its Tattach; R21), so a private walk on the wire reads OWED. No sync walk waits on a
+private session (`p9_client_walk` refuses one before the wait), and the async build
+reads STAGED as `EAGAIN`, like OWED ([[sub-kernel-loom]]). `tools/test-9p-client-progress.py` slices
+`client_frame_pushed_locked` with `p9_client_submit_async`.
+
+Tests: `9p_client.full_fid_walk_reads_owed_clunks`, `full_fid_table_is_enfile`,
+`full_fid_async_walk_refusals`, `full_fid_walkgetattr_reads_owed_clunk`,
+`full_fid_staged_slot_parks`, `full_fid_push_wakes_staged_walk` (the push's own signal is a
+staged waiter's only wake), `full_fid_push_precedes_stop` (a stopped sender pushes before
+it parks), and the waiter's own exits: `full_fid_slot_wait_stop_parks` (stopped, it leaves
+the send list, sends nothing, and on the resume reads an owed reply),
+`full_fid_slot_wait_session_death` and `full_fid_slot_wait_caller_death` (each answers
+`EIO` at once, nothing sent) (`kernel/test/test_9p_client.c`).
+`full_fid_walk_reads_owed_clunks` walks only once its control holds (the clunks' slots
+owed), as `full_fid_walkgetattr_reads_owed_clunk` does, so a lost owed mark fails at the
+control instead of parking the suite (R23). Those two walks and `full_pool_sync_op_gets_a_tag`'s
+run on a thread of their own, bounded by the suite's soft budget and killed past it, so a
+slot wait that parks on owed replies instead of reading them, or a sync op's tag wait that
+parks on a full share instead of draining, fails at the witness's "returns" verdict instead
+of parking the suite (R24). The runner's thread sweep kills and reaps that thread with the other
+op threads before the release destroys the client (`9p_client.release_sweeps_the_walker`); one its
+kill does not end, the suite's ender marks both shared clients device-gone
+(`9p_client.release_ends_a_kill_deaf_walker`), and one that outlives that too stops the suite
+([[sub-substrate-kernel-suite]]). The bound
+covers those two waits only: the tables are filled, and the full-pool burst sent, by the
+suite's own thread through the shared pump and drain, so a regression there still parks the
+suite, which test.sh's timeout reports. The device witness
+`tools/interactive/ls-fid-table.exp` drives `usr/pouch-hello/pouch-hello-fdfull.c` in two
+legs. The share: one process holds 700 cached opens of a file, one fid each, and asks for a
+lock, before which each of them binds a second; that passes 1024, so the lock reads errno 37,
+an open for writing 24, and one just after 8 closes 0, since a close gives its share back
+when it is sent. (A lock for each open would never get there: a granted lock drops the file
+from the cache, and every later open holds one fid.) The table: three holders
+open 950 files each and run the filler as the last one's child, waiting in `waitpid`, which
+sends nothing on the session; the filler meets the limit of a Proc that is not exempt (3840)
+before its own, must read errno 23, closes 8 and reopens at once with errno 0, so only its own
+walk can have read the owed replies; after all exit the session recovers. The models are
+[[spec-fid-table]] (the slots and the wait) and [[spec-9p-client]] (the recycled numbers).
+Caveat: a sender stopped forever holds its slot, and the waiter waits for it, killably.
+
 ## Tlock and Tgetlock (B-3h, 2026-10-29)
 
 `p9_client_lock(c, fid, type, flags, start, length, client, client_len, &status)` and
@@ -195,7 +361,8 @@ by tag to the owning rpc (frame copied to that rpc's `reply_buf` and APPLIED
 there -- `client_apply_reply_locked` dispatches it into the op's `out`,
 freeing its tag -- then the owner's rendez woken), and repeats until its own
 reply lands; everyone else sleeps on their OWN rpc rendez. The reader applies
-every reply it reads, sync or async, so a tag is free when its reply is read,
+every reply it reads, sync or async (one on a tag whose frame is not yet on
+the wire kills the session instead, below), so a tag is free when its reply is read,
 not when its owner next runs (ARCH 21.11 part 4, 2026-10-07,
 [[dec-2026-10-07-tag-pool]]): until then a sync reply was stored and its
 owner dispatched it, so a stopped owner held its tag until its resume, and a
@@ -235,13 +402,46 @@ never death: `srvconn_transport_send` returns `P9_TRANSPORT_EAGAIN` at
 bytes on the wire). `client_send_flow` then: (1) **spills** the built frame
 out of the shared `out_buf` into a private kmalloc copy at the FIRST EAGAIN
 — `out_buf` is undefined across any lock drop ([[lock-9p-client-c-lock]]);
-(2) if no reader is active, **self-pumps** one s2c frame (draining replies
-frees the server to drain c2s — the deadlock-breaker; its own tag is not on
-the wire, so it can only demux OTHER ops); (3) else **parks** on
-`c->send_waiters_list` — a multi-waiter `poll_waiter_list`, each sender on
-its own stack rendez ([[haz-single-waiter-rendez]]) — until
-`client_send_progress_signal` (fired per demux and on reader departure) or
-death; then retries from the spill. Never-sent exits (`CLIENT_SEND_NEVER`:
+(2) if no reader is active, takes the role and waits for **a reply's bytes
+or room for its frame**, whichever comes first (`client_room_or_reply_locked`,
+vote M65): a reply is pumped (one s2c frame — the deadlock-breaker; its own
+tag is not on the wire, so it can only demux OTHER ops), room retries unread
+(the role released, progress signalled, the role handed off); (3) else
+**parks** on `c->send_waiters_list` — a multi-waiter `poll_waiter_list`, each
+sender on its own stack rendez ([[haz-single-waiter-rendez]]) — with a second
+hook on the transport's room list (`p9_transport_send_ready`), until
+`client_send_progress_signal` (fired per demux and on reader departure), room
+for the frame, or death; then retries from the spill. Room, not a reply, is
+what frees c2s: a server may read requests and hold their replies (the Mac
+line's relay to a stopped app, OPEN-BUGS 2026-12-02T07:37Z), and #349's wait
+for a reply alone left such a sender asleep over an empty ring (ARCH 21.10,
+M65). Only a drain or a close walks a room list (vote M66: the writers' list
+apart from the readers', Plan 9's `q->wr`), so a woken park retries into room
+unless another sender took it first, and a woken pump samples both hooks
+again instead of trusting a flag: each wake is room or a reply that appeared,
+never a spin. On srvconn room seen at the park's sample fits the retry in the
+same `c->lock` hold (only the client writes c2s: devsrv refuses EL0 I/O on a
+taken conn, and the take ends any already in flight, [[sub-kernel-srvconn]]);
+on a pipe mount the EL0
+attacher may write its tx between the two, costing only its own mount a
+retry. The tag, fid-slot and flush-tag waits pass no room, since only a reply
+frees what they need. Until the session is OPEN the pump's wait also ends at
+the transport's deadline (vote M70, `p9_transport_deadline`): a handshake whose
+server answered Tversion before reading the bytes an EL0 client left in c2s,
+and then went quiet, would otherwise hold its Tattach there for ever, though
+the recv beside it is bounded. The lapse latches the still-private client dead,
+as the recv's does, so the send loop finds it dead and the attach fails -EIO
+([[sub-kernel-ninep-attach]]); an OPEN session takes no deadline there (#841).
+Witnesses `9p_srvconn_transport.handshake_room_wait_ends_at_the_deadline` (the
+real attach) and `9p_srvconn_transport.backpressured_open_session_takes_no_deadline`.
+The session cannot turn OPEN under that wait: an Rattach read before the
+Tattach is on the wire answers an unsent op, which the demux fails closed
+(below; `9p_srvconn_transport.handshake_early_rattach_fails_the_attach`).
+Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump` over a SrvConn, and
+`spoor_transport.backpressured_send_wakes_on_room` and its `_self_pump`, `_observe_park` and `_observe_pump` twins, `spoor_transport.backpressured_send_fails_once_the_server_stops_reading` and
+`spoor_transport.backpressured_self_pump_ends_at_a_death` (a death with no
+drain and no reply: the tx hang-up's room walk is the only wake that reaches
+the pump) over two pipes (ARCH 21.10 M66). Never-sent exits (`CLIENT_SEND_NEVER`:
 self-dying, dead-observed, spill-OOM) reclaim their tag immediately via
 `p9_session_abort_unsent` — zero bytes reached the wire, so I-10-safe —
 except a Tclunk on a live session, which is taken back whole (below). A
@@ -366,7 +566,9 @@ first answer:
   and drops that registration with the victim's entry, in the same critical
   section, so the tag cannot be reused under it, and the arm sets `flushed`. The call returns
   `-P9_E_INTR` (`CLIENT_WAIT_FLUSHED`). A registered owner whose Tflush is not
-  yet on the wire means the server answered a flush it never got: fail closed.
+  yet on the wire means the server answered a flush it never got: the tag's
+  `sent` check refuses that Rflush first, and the arm keeps the test as
+  fail-closed defence.
 - **A death in the flush wait** drops the registration and returns `-P9_E_IO`
   (`9p: op abandoned (tag N, death, in its flush wait)`); both frames drain
   ownerless, as after the #845 abandon. The arm also clears `owner_waits`, so
@@ -395,7 +597,9 @@ the #845 abandon never sets it (flush(5) round 3 F4).
 never flushed, here as on death. The orphan-flush arm fails the session closed
 on a registered victim that is async or not yet `flushing`: every other flusher
 drops its registration before its Tflush, so only a server answering a flush
-it never received can produce one. Tests, each seen RED on the pre-fix client:
+it never received can produce one. The tag's `sent` check now refuses every
+such Rflush first (an unsent Tflush's tag is not sent; flush(5) sets
+`flushing` in its push's lock hold); the arm's test stays as defence. Tests, each seen RED on the pre-fix client:
 `9p_client.note_flush_honours_late_read`, `.note_flush_rflush_first_cancels`
 (the read's fid is not clunked while its owner waits, and clunks once the
 Rflush has cancelled the read),
@@ -490,12 +694,26 @@ then the dead session's close reaches the transport and is not counted as a
 hangup).
 
 **The device-gone death reason ([[inv-i29]] device-gone extension, Menagerie
-step 4).** `client_mark_dead_locked(c, bool devgone)` takes a reason, and the
-three reader sites (`client_wait`'s elected-reader loop, the self-pump and
-`p9_client_reader_pump_ready`) pass `rr == 0`: a **clean EOF** (`recv` returned
-0 — the server/driver endpoint torn down) maps a dying session's async ops to
-the device-gone `-T_E_NODEV` (ENODEV), while a `recv` error / malformed frame
-(`-1`) keeps the transport `-T_E_IO`. Before step 4 both
+step 4).** `client_mark_dead_locked(c, bool devgone)` takes a reason. A server's
+going reaches a client two ways, and which it meets first is a race: the
+reader's **clean EOF** (`recv` returned 0; the three reader sites,
+`client_wait`'s elected-reader loop, the self-pump and
+`p9_client_reader_pump_ready`, pass `rr == 0`), and a send the closed end
+refuses (`P9_TRANSPORT_HUNGUP`, [[sub-kernel-ninep-transport]]; every send
+site passes it: `client_send_flow`'s callers as its `-P9_E_NODEV`, the async
+submit and the two Tflush sends directly). Both map the session's async ops to
+the device-gone `-T_E_NODEV` (ENODEV), while a `recv` error, a malformed frame
+or any other send failure keeps the transport `-T_E_IO`. `c->devgone` keeps the
+FIRST death's reason for the session's life
+(`client_death_status_locked`), and an op submitted after the death completes
+with it too (vote M107): a ring that had nothing in flight learns the reason
+from its next op. Until 2026-12-21 the send sites passed no reason and a late
+submit always answered `-EIO`, so a compositor's death could read as a broken
+stream, by who took `c->lock` first. Witnesses
+`9p_srvconn_transport.sender_meets_the_gone_server_async`, `..._sync` (nothing
+pumps the reader: the send is the first to meet the death) and
+`..._late_submit_answers_the_reason`, whose control is a broken stream. Before
+step 4 both
 collapsed to `-1`. So a driver group-terminated by a `DeviceRemoved` tears down
 its served endpoint → the consumer's rings EOF → its reader sees `recv 0` → its
 in-flight Loom ops complete `-ENODEV`, the whole chain automatic with **no
@@ -510,7 +728,9 @@ by the demux dropping the registration **before** completing, so a reply and a
 death never both terminate one op — a late reply on a death-completed op
 dispatches ownerless (the `demux_orphan_late` taxonomy below) and is
 discarded, never a second terminal CQE. Spec: `loom_devgone.tla`
-(`NoDoubleTerminal` / `DeathResultFaithful` / `SessionDeathCompletes`).
+(`NoDoubleTerminal` / `DeathResultFaithful` / `DeathReasonFaithful`, which
+binds the reason to the peer's going and not to who saw it /
+`SessionDeathCompletes`).
 
 **Buffers.** Tmsgs build in the two-tier `out_buf` (inline 32 KiB, or an
 msize-sized kmalloc for a `DMSRVBULK` 128-KiB session; OOM degrades to
@@ -519,6 +739,38 @@ results zero-copy alias the per-op `reply_buf`; `client_run` keeps that
 buffer alive past return via the single `c->done_reply_buf` slot (freed at
 the next completion or destroy, under the lock) so the public op's copy-out
 is valid.
+
+**A reply to an op whose frame is off the wire** (R19 and R20, 2026-12-08). A
+tag is taken before its frame is sent, and a back-pressured frame waits in
+its spill with `c->lock` dropped -- a sync op's, an async clunk's, a flush(5)
+Tflush's -- so a reader can read a reply on that tag before the request is on
+the wire. The tag's session entry records `sent` at the push
+(`client_frame_pushed_locked`, in the push's own `c->lock` hold, for every
+blocking push; the private engine's cursor and handshake at a frame's last
+byte), and the demux
+latches the session dead on a reply to an active tag without it, owned or
+not. Applied, such a reply freed a tag whose frame was still to go out: a
+later op could take the tag and put a second request on the wire under it
+(I-10), a handshake's early Rattach made the session OPEN, and an Rlerror on a
+staged Tflush's tag left the flushed op to be absorbed under a flush nobody
+could answer. R19's first cut flagged the sync rpc only; R20 found the
+ownerless senders; R21 the unmarked private handshake. A blocking send is
+all-or-nothing and the private engine marks only a frame's last byte, which
+makes the check exact. R21's witnesses are in the private-client fixture
+(`kernel/test/private_client_fixture.h`, run by the kernel suite inside
+`9p_client.async_op_posts_cqe` and natively by the host driver): `pc_ready`
+asserts the Tattach's entry is sent once its frame is on the wire, and
+`pc_cursor_marks_walk` drives a clone walk a byte at a time -- its slot unsent
+until the last byte, then the entry sent and the slot owed. The fixture's
+malformed-reply legs reach each refusal on its own (R22): a reply on an
+in-table idle tag dies at the progress arm's no-owner test, one past the table
+at the missing entry. The two stray legs check where their tags land, and
+every leg has its own verdict, so a red names the refusal (R23); the host driver's `stray-owner` and
+`drop-past-table` mutants turn each of the two red.
+Witnesses `9p_srvconn_transport.backpressured_guessed_reply_kills_the_session`,
+`9p_srvconn_transport.handshake_early_rattach_fails_the_attach`,
+`9p_client.guessed_reply_to_an_unsent_clunk_kills`,
+`9p_client.note_guessed_reply_to_an_unsent_flush_kills`.
 
 **The demux counter suite + the ownerless taxonomy** (#210).
 `demux_frame_locked` is the sole mutation site for six per-client
@@ -533,9 +785,9 @@ three by-design flows as camouflage.
 
 | Counter | Why a frame legitimately arrives unowned |
 |---|---|
-| `demux_orphan_clunk` | `p9_client_clunk_async` never registers an owner, so **every** async Rclunk is ownerless — constant background; so is a Tclunk whose owner died or abandoned it. Classified from the session table (`outstanding[tag].active && .kind == P9_TCLUNK`), so an Rlerror answering a clunk counts here, and an Rclunk on any other tag falls to the residue |
-| `demux_orphan_flush` | the #845 abandon path sends its Tflush ownerless, so every abandon's Rflush lands here — death-driven. Classified from the session table (`outstanding[tag].active && .kind == P9_TFLUSH`): an Rflush on any other tag falls to the residue |
-| `demux_orphan_late` | an abandoned op's late ORIGINAL reply, classified from the session table (`outstanding[tag].active && (.awaiting_flush \|\| .abandoned)`) under the same `c->lock`; a walk's bind goes to the orphan sink |
+| `demux_orphan_clunk` | `p9_client_clunk_async` never registers an owner, so **every** async Rclunk is ownerless — constant background; so is a Tclunk whose owner died or abandoned it. Classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && kind == P9_TCLUNK`), so an Rlerror answering a clunk counts here, and an Rclunk on any other tag falls to the residue |
+| `demux_orphan_flush` | the #845 abandon path sends its Tflush ownerless, so every abandon's Rflush lands here — death-driven. Classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && kind == P9_TFLUSH`): an Rflush on any other tag falls to the residue |
+| `demux_orphan_late` | an abandoned op's late ORIGINAL reply, classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && (awaiting_flush \|\| abandoned)`) under the same `c->lock`; a walk's bind goes to the orphan sink |
 | `demux_orphan` | **the residue** — a frame no living mechanism accounts for |
 
 The three named flows dispatch against a tag in flight
@@ -558,7 +810,7 @@ the one frame that mattered.
 The snapshot (`p9_client_ctl_snapshot`, surfaced at `/ctl/9p-sessions`)
 also carries up to `P9_CTL_INFLIGHT_MAX` (8) in-flight tags — per tag the
 done/async flags plus the sent T-type and primary target fid, read from
-`outstanding[]` under the same lock. The design choice worth naming: a
+the session's tag table (`p9_session_next_active`) under the same lock. The design choice worth naming: a
 parked op is identified by **what it waits on**, not by which thread
 holds it, because the thread is the thing you cannot see from `/ctl`.
 Only `p9_attached` sessions are listed (the sole production funnel); raw
@@ -576,6 +828,13 @@ the principals at its two ends, the system principal and a hostowner
   `role_waiters_list` (hooks waiting for the reader role itself, not a
   reply: the fan-in waiters' role hooks), `done_reply_buf`,
   `dead`. Magic `P9_CLIENT_MAGIC` (`_Static_assert`-pinned).
+- `struct p9_wb_losses wb_loss` (votes M27, M30a, M31): dev9p's lost
+  write-behind runs, at most `P9_WB_LOSS_MAX` (16) records of a file's qid path
+  and generation (`has_gen`: the server reported one), sequence, errno and
+  whether an open has been told, under a leaf spinlock; zeroed and
+  initialised in `p9_client_init_storage` beside `dirfid`, as storage is not
+  zeroed. The client holds only the table; dev9p keeps the policy
+  ([[sub-kernel-ninep-dev9p]]'s **Lost runs**).
 - The dev9p poll kthread's intrusive collect entry in each client:
   `poll_next`, `poll_pin` (the session ref the kthread holds across its pump,
   hook and park), `poll_hook`, `poll_listed`. One kthread needs one hook per
@@ -602,7 +861,9 @@ the principals at its two ends, the system principal and a hostowner
   serves beneath its mount (DISTRO 4.6, [[sub-kernel-stalk]]); nothing that
   checks permission, caches or vouches for exec consults it. The create ends
   `client_end` / `server_end` (M7) follow the same rule with their own stamp,
-  `p9_client_set_ends`, and the same reset (the 2026-10-19 section).
+  `p9_client_set_ends`, and the same reset (the 2026-10-19 section). So does
+  `server_stripes`, the serving Proc (`p9_client_set_server`; 0 when the kernel
+  does not know it), which SYS_WEFT_MAP's claim reads ([[sub-kernel-weft]]).
 - `struct p9_rpc` (stack-allocated per op): tag, `done`/`dead`/`be_reader`
   flags, `sending` (registered, not yet waiting in `client_wait`: the
   handoff skips it), its OWN single-waiter rendez, `reply_buf`, `on_complete` (the
@@ -612,7 +873,7 @@ the principals at its two ends, the system principal and a hostowner
   sync op a caught note interrupted: `noted` (later waits killable only),
   `flushing` (its Tflush is on the wire), `flushed` (the Rflush came first). Async containers are
   zero-allocated, so all of these read false there.
-- `p9_session.outstanding[]` entry states: active · `awaiting_flush`
+- Tag-table entry states (`struct p9_outstanding`, found by `p9_session_entry`): active · `awaiting_flush`
   (reserved until Rflush) · `abandoned` (owner gone, no flush in flight —
   freed by the late reply; excluded from `any_outstanding_on_fid`).
 - Per-Thread latches (in `struct Thread`): `stop_no_park`, `stop_unwinds`,
@@ -700,8 +961,8 @@ The discipline lives in [[lock-9p-client-c-lock]]; load-bearing here:
 Enforcement sites: the register-then-observe parks + `client_mark_dead_locked`'s
 total wake (I-9); `alloc_tag`/`clear_outstanding` + the
 `awaiting_flush`/`abandoned`/`abort_unsent` retirement discipline (I-10);
-`p9_session_send_clunk`'s send-time unbind + the monotonic fid allocator
-(I-11).
+`p9_session_send_clunk`'s send-time unbind + a number handed out only while its slot is
+FREE (I-11).
 
 ## Error paths
 

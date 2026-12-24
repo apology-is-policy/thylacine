@@ -360,6 +360,30 @@ static void exception_sync_curr_el_impl(struct exception_context *ctx) {
             }
         }
 
+        // A bus error taken BY a uaccess instruction is the user's address
+        // answering badly -- a device window whose device refused the access
+        // -- and not a kernel fault: the same abort, reported synchronously
+        // from EL0, costs that Proc a snare:bus, so here it costs the syscall
+        // its copy. No page install resolves it, so straight to the fixup.
+        //
+        // The address is checked where the abort reports one. Where it does
+        // not, the PC alone decides, and that is sound because a crossing
+        // cannot reach the bus through a kernel address: every instruction in
+        // the fixup table is an unprivileged load or store (LDTR/STTR), UAO
+        // is never set, and no kernel-half leaf grants EL0 access, so a
+        // kernel-half operand takes a permission fault first, which is still
+        // fatal. uaccess.fixup_ops_are_unprivileged holds the first of those.
+        //
+        // An alignment fault stays fatal: a crossing that takes one was handed
+        // an address its caller should have refused.
+        if (!fi.from_user && fault_is_user_access_bus(&fi)) {
+            u64 fixup_pc = uaccess_fixup_lookup(fi.elr);
+            if (fixup_pc != 0) {
+                ctx->elr = fixup_pc;
+                return;
+            }
+        }
+
         enum fault_result r = arch_fault_handle(&fi);
 
         switch (r) {
@@ -547,12 +571,10 @@ static void exception_sync_lower_el_impl(struct exception_context *ctx) {
             // The thread's death was pending when the fault went unresolved
             // (I-24): no user-fault line and no snare:* status of its own. A
             // group death is acted on by the vector tail's el0_return_die_check
-            // before any EL0 instruction. A terminate latch is acted on HERE:
-            // the tail defers a note while a handler runs or while the user SP
-            // is unusable, and the faulting instruction would re-execute into
-            // this same fault forever. A latch no queued note still backs is
-            // cleared instead, and the instruction re-executes into a fault the
-            // latch no longer shapes.
+            // before any EL0 instruction. A committed death (ARCH 8.8.2) is
+            // acted on HERE: the tail defers a note while a handler runs or while
+            // the user SP is unusable, and the faulting instruction would
+            // re-execute into this same fault forever.
             if (!thread_group_death_pending(cur)) notes_fault_dying_latch(cur);
             return;
         case FAULT_FATAL:

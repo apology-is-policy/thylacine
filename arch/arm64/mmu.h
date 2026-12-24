@@ -315,6 +315,12 @@ bool mmu_directmap_is_pagemapped(paddr_t pa);
 // the safe choice — never accidentally translate a low VA.
 paddr_t mmu_kernel_ttbr0_pa(void);
 
+// Physical address bits a translation may output: what the CPU implements
+// (ID_AA64MMFR0_EL1.PARange), capped at the 40 that TCR_EL1.IPS is programmed
+// for. A leaf whose output address has a bit at or above this takes an address
+// size fault on its first use, so nothing may install one.
+u32 mmu_pa_bits(void);
+
 // =============================================================================
 // P3-Bcb / P3-Db: per-Proc translation table allocator + recursive teardown.
 //
@@ -431,6 +437,14 @@ int mmu_install_user_pte_attr(struct AddrSpace *as, bool exempt,
                               u64 vaddr, paddr_t pa, u32 prot,
                               u32 mair_idx);
 
+// mmu_install_user_run installs `n` leaves at consecutive pages from `vaddr`, page i
+// of them on pa[i], with one wait for the other CPUs per table and not per leaf. Every
+// argument is checked before the first leaf. 0 when all of them are there; -1 at the
+// first that is refused, with those before it installed and in order: the caller clears
+// the range.
+int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
+                         const paddr_t *pa, u32 n, u32 prot, u32 mair_idx);
+
 // mmu_replace_user_pte_attr: the copy-on-write break's install (B-1a' audit
 // F9). Where a VALID leaf is already at `vaddr` it is REPLACED in place --
 // break-before-make on the leaf alone: written invalid, the VA invalidated,
@@ -455,7 +469,7 @@ bool mmu_user_pte_admits(struct AddrSpace *as, u64 vaddr, bool write, bool exec)
 
 // Clear every leaf PTE in [vaddr_start, vaddr_end) of `as`'s TTBR0 tree
 // (half-open, both page-aligned) and invalidate each cleared translation
-// (tlbi vaae1is + dsb ish + isb), walking by SUBTREE so an absent L0 / L1 / L2
+// (tlbi vaae1is each, one dsb ish + isb per table), walking by SUBTREE so an absent L0 / L1 / L2
 // entry skips its whole span -- the cost is the pages present, never the range,
 // which may be a whole reservation (up to the burrow window since B-1a').
 // Every unmap path runs this before the pages go back to the buddy: a stale
@@ -488,6 +502,12 @@ long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
 // inside a PRESENT table by the range clear -- the witness that it skips
 // absent subtrees instead of visiting pages.
 u64 mmu_uninstall_pte_calls(void);
+
+// The waits (a drain, invalidates, a DSB ISH) that installs and clears of user leaves
+// and tables have made on the owner thread.
+struct Thread;
+extern u64            g_user_tlbi_waits_for_test;
+extern struct Thread *g_user_tlbi_owner_for_test;
 #endif // KERNEL_TESTS
 
 // 8a-1b-gamma (I-39; docs/DEBUG-FS-DESIGN.md 4.5): read-only, non-growing
@@ -499,7 +519,7 @@ u64 mmu_uninstall_pte_calls(void);
 // is a hole; a short count = a hole / an RO leaf mid-range). The write refuses
 // a read-only leaf (I-12 W^X + I-36 REVENANT Image cache: a debugger writes
 // DATA; breakpoints are HW). LOCK CONTRACT: the caller holds the target's
-// vma_lock and has confirmed the target is fully stopped (no thread runs, so no
+// as->lock and has confirmed the target is fully stopped (no thread runs, so no
 // fault mutates the tree).
 long mmu_cross_proc_read(paddr_t pgtable_root, u64 vaddr, void *dst, long len);
 long mmu_cross_proc_write(paddr_t pgtable_root, u64 vaddr, const void *src, long len);

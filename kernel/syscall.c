@@ -35,12 +35,15 @@
 #include <thylacine/loom_service_syscall.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/mmio_handle.h>
+#include <thylacine/mycelium.h>
 #include <thylacine/notes.h>
 #include <thylacine/page.h>
 #include <thylacine/path.h>    // struct Path (SYS_FD2PATH reads ->s/->len; #66)
 #include <thylacine/pts.h>     // the pts registry (SYS_PTY_REGISTER; PTY-1c)
 #include <thylacine/pci_handle.h>   // KObj_PCI (SYS_PCI_CLAIM/MAP_BAR/INFO; pci-1c)
 #include "../arch/arm64/mmu.h"      // V-2: MAIR_IDX_* for SYS_BURROW_FROM_HOSTMEM
+#include <thylacine/hypha.h>
+#include <thylacine/waterhole.h>
 #include <thylacine/pipe.h>
 #include <thylacine/poll.h>
 #include <thylacine/perm.h>
@@ -259,6 +262,10 @@ void sys_exit_group_for_test(u64 status) {
 // 4096 cap already equals SYS_RW_STACK -- naming the constant makes the
 // buffer and the cap the same fact instead of two that agree today.
 static s64 sys_puts_handler(u64 buf_va, u64 len) {
+    // It needs no name, so nothing else stands between a confined Proc and the terminal
+    // that a password is typed at.
+    struct Thread *t = current_thread();
+    if (!t || proc_confined(t->proc)) return -(s64)T_E_ACCES;
     if (len == 0)            return 0;
     if (len > SYS_RW_STACK)  return -1;
     if (buf_va == 0)         return -1;
@@ -311,13 +318,17 @@ static s64 sys_puts_handler(u64 buf_va, u64 len) {
 // PA-range exclusivity per specs/handles.tla::HwResourceExclusive:
 //   kobj_mmio_create rejects overlap with an existing claim.
 //
-// Returns: hidx_t (>=0) on success, -1 on EPERM / EINVAL / EBUSY /
-// table-full / OOM.
+// Returns: hidx_t (>=0) on success; -T_E_ACCES with no CAP_HW_CREATE, for a
+// range outside a narrowed allowance, or when a revoke wins the race to the
+// commit; -T_E_MFILE on a full handle table; -T_E_INVAL for bad rights or a
+// bad, out-of-IPS or RAM range; -T_E_BUSY for an overlap (a kernel
+// reservation included); -T_E_NOSPC for a full claim table; -T_E_NOMEM for
+// OOM.
 static s64 sys_mmio_create_handler(u64 pa, u64 size, u64 rights) {
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
+    if (!t)                                          return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!p)                                          return -T_E_INVAL;
 
     // P4-Ib HwHandleImpliesCap: require CAP_HW_CREATE. The bug class
     // BuggyHwCreateNoCap is rejected here.
@@ -326,22 +337,25 @@ static s64 sys_mmio_create_handler(u64 pa, u64 size, u64 rights) {
     // __atomic_fetch_or on a sibling thread's caps -- so the ACQUIRE load is
     // load-bearing, not just future-proofing. ldar is one instruction on aarch64.
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
-        return -1;
+        return -T_E_ACCES;
 
     // Validate rights early so a buggy caller doesn't allocate a KObj
     // we'll have to immediately free.
-    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -1;
+    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -T_E_INVAL;
+    // A range that is none is EINVAL whatever the caller's allowance.
+    if (size == 0 || pa + size < pa)                 return -T_E_INVAL;
 
     // I-34 CreateBegin (specs/allowance.tla): if the caller carries a NARROWED
     // hardware allowance, [pa, pa+size) must lie within it. A broad (NULL)
     // allowance -- the warden + the existing trusted servers -- passes here;
     // the kobj_mmio_create I-5 reservation below still bounds it.
-    if (!allowance_permits(p, HW_RES_MMIO, pa, size))  return -1;
+    if (!allowance_permits(p, HW_RES_MMIO, pa, size))  return -T_E_ACCES;
 
     // P4-Ib HwResourceExclusive enforced by kobj_mmio_create: returns
     // NULL on overlap, bad alignment, size 0, OOM, or table-full.
-    struct KObj_MMIO *k = kobj_mmio_create(pa, (size_t)size);
-    if (!k)                                          return -1;
+    int err = 0;
+    struct KObj_MMIO *k = kobj_mmio_create(pa, (size_t)size, &err);
+    if (!k)                                          return err;
 
     // I-34 CreateCommit: install under the allowance re-check, so a concurrent
     // proc_revoke_allowance (DeviceRemoved) aborts this create instead of
@@ -353,7 +367,7 @@ static s64 sys_mmio_create_handler(u64 pa, u64 size, u64 rights) {
         // it so the caller's retry (or another driver's create) can
         // succeed.
         kobj_mmio_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -364,21 +378,26 @@ static s64 sys_mmio_create_handler(u64 pa, u64 size, u64 rights) {
 //
 // AArch64 ABI: x0 = intid, x1 = rights.
 //
-// Same cap-gating + exclusivity semantics as SYS_MMIO_CREATE.
+// Same cap-gating + exclusivity semantics as SYS_MMIO_CREATE, and the same
+// answers: -T_E_ACCES for no capability, an INTID outside a narrowed allowance
+// or a revoke at the commit, -T_E_MFILE for a full table; -T_E_INVAL for bad
+// rights, an SGI or PPI, or an INTID past the GIC; -T_E_BUSY for a line already
+// claimed or held by a PCI function's routing, the MSI pool or the kernel;
+// -T_E_NOMEM for OOM.
 static s64 sys_irq_create_handler(u64 intid, u64 rights) {
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
+    if (!t)                                          return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!p)                                          return -T_E_INVAL;
 
     // R9 F146 / RW-5 R3-F4: atomic load of p->caps. There IS a cross-thread
     // writer now -- proc_become_legate (the A-4a clearance redeem) does an
     // __atomic_fetch_or on a sibling thread's caps -- so the ACQUIRE load is
     // load-bearing, not just future-proofing. ldar is one instruction on aarch64.
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
-        return -1;
-    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -1;
-    if (intid > (u64)0xFFFFFFFFu)                    return -1;
+        return -T_E_ACCES;
+    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -T_E_INVAL;
+    if (intid > (u64)0xFFFFFFFFu)                    return -T_E_INVAL;
 
     // R9 F145 (P1) close: SGI/PPI (intid < 32) are kernel-only at
     // v1.0. SGI 0..15 carry IPIs (resched, future shootdown). PPI
@@ -390,24 +409,25 @@ static s64 sys_irq_create_handler(u64 intid, u64 rights) {
     // R9 F142 (P0) reinforcement: even with the irqfwd_init kernel
     // reservation (above), this syscall-layer check makes the
     // restriction explicit at the API boundary.
-    if (intid < 32)                                  return -1;
+    if (intid < 32)                                  return -T_E_INVAL;
 
     // I-34 CreateBegin (specs/allowance.tla): a NARROWED allowance must list
     // this INTID. A broad (NULL) allowance -- the warden + the trusted servers
     // -- passes; the kobj_irq_create reservation below still bounds it.
-    if (!allowance_permits(p, HW_RES_IRQ, intid, 0))   return -1;
+    if (!allowance_permits(p, HW_RES_IRQ, intid, 0))   return -T_E_ACCES;
 
     // INTID exclusivity enforced by kobj_irq_create's intid_try_claim
     // (P4-Ib addition); returns NULL on already-claimed / OOM /
     // gic_attach failure.
-    struct KObj_IRQ *k = kobj_irq_create((u32)intid);
-    if (!k)                                          return -1;
+    int err = 0;
+    struct KObj_IRQ *k = kobj_irq_create((u32)intid, &err);
+    if (!k)                                          return err;
 
     // I-34 CreateCommit: install under the allowance re-check (revoke race).
     hidx_t h = allowance_handle_alloc(p, KOBJ_IRQ, (rights_t)rights, k);
     if (h < 0) {
         kobj_irq_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -540,10 +560,10 @@ static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     // 0) triggers burrow_free_internal and releases the kobj_mmio ref.
     //
     // P6 #713 vma_lock audit F1: burrow_map walks + splices p->as->vmas
-    // (vma_insert), so it MUST hold p->vma_lock -- same discipline as
+    // (vma_insert), so it MUST hold p->as->lock -- same discipline as
     // SYS_BURROW_ATTACH. Without it a sibling thread's fault-path
     // vma_lookup (or another mapper) races this vma_insert. Lock order
-    // vma_lock -> buddy zone->lock holds (burrow_unref-on-failure ->
+    // as->lock -> buddy zone->lock holds (burrow_unref-on-failure ->
     // free_pages). burrow_create_mmio stays outside (no VMA touch).
     spin_lock(&p->as->lock);
     int rc = burrow_map(p, b, vaddr, km->size, prot);
@@ -573,30 +593,33 @@ static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
 // chooses the PA via alloc_pages — distinct from MMIO where the caller
 // specifies the PA.
 //
-// Returns: hidx_t (>=0) on success, -1 on EPERM / EINVAL / EBUSY /
-// table-full / OOM.
+// Returns: hidx_t (>=0) on success; -T_E_ACCES with no CAP_HW_CREATE, for a
+// size over a narrowed allowance's dma_max, or when a revoke wins the race to
+// the commit; -T_E_MFILE on a full handle table; -T_E_INVAL for bad rights or a
+// size of 0 or over the envelope; -T_E_NOMEM for OOM. The weave and GPU-BO
+// mints answer the same.
 static s64 sys_dma_create_handler(u64 size, u64 rights) {
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
+    if (!t)                                          return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!p)                                          return -T_E_INVAL;
 
     // HwHandleImpliesCap: require CAP_HW_CREATE. Acquire-fence load
     // matches the R9 F146 discipline used in sys_mmio_create /
     // sys_irq_create — future-proofs against Phase 5+ paths where a
     // peer thread may mutate caps.
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
-        return -1;
+        return -T_E_ACCES;
 
     // Validate rights early. Reject empty + reject bits outside
     // RIGHT_ALL. RIGHT_DMA is the natural marker for DMA-capable
     // handles but isn't structurally required at create time — the
     // userspace driver decides what it needs at map time.
-    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -1;
+    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -T_E_INVAL;
 
     // Bound size against u64 → size_t conversion. size_t is 64-bit on
     // aarch64; the comparison is safe.
-    if (size == 0)                                   return -1;
+    if (size == 0)                                   return -T_E_INVAL;
 
     // I-34 CreateBegin (specs/allowance.tla): a NARROWED allowance bounds the
     // per-buffer DMA size (dma_max; 0 = no DMA permitted). A broad (NULL)
@@ -605,10 +628,11 @@ static s64 sys_dma_create_handler(u64 size, u64 rights) {
     // documented v1.x refinement composing with the #65 resource floor: it is
     // the resource-DoS axis, not the I-34 cross-device-authority axis (DMA
     // buffers are the driver's OWN kernel memory, never another device's regs).
-    if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -1;
+    if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -T_E_ACCES;
 
-    struct KObj_DMA *k = kobj_dma_create((size_t)size);
-    if (!k)                                          return -1;
+    int err = 0;
+    struct KObj_DMA *k = kobj_dma_create((size_t)size, &err);
+    if (!k)                                          return err;
 
     // I-34 CreateCommit: install under the allowance re-check (revoke race).
     hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)rights, k);
@@ -618,7 +642,7 @@ static s64 sys_dma_create_handler(u64 size, u64 rights) {
         // received a handle, so the construction reference must be
         // dropped here.
         kobj_dma_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -637,28 +661,29 @@ static s64 sys_dma_create_handler(u64 size, u64 rights) {
 // number rather than a flags widening of SYS_DMA_CREATE.
 static s64 sys_dma_create_weave_handler(u64 size, u64 rights) {
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
+    if (!t)                                          return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!p)                                          return -T_E_INVAL;
 
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
-        return -1;
-    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -1;
-    if (size == 0)                                   return -1;
+        return -T_E_ACCES;
+    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -T_E_INVAL;
+    if (size == 0)                                   return -T_E_INVAL;
 
     // I-34 CreateBegin (the sys_dma_create_handler discipline): the allowance
     // dma_max axis sees the FULL weave size — a narrowed driver cannot mint a
     // weave larger than its conferred per-buffer bound.
-    if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -1;
+    if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -T_E_ACCES;
 
-    struct KObj_DMA *k = kobj_dma_create_weave((size_t)size);
-    if (!k)                                          return -1;
+    int err = 0;
+    struct KObj_DMA *k = kobj_dma_create_weave((size_t)size, &err);
+    if (!k)                                          return err;
 
     // I-34 CreateCommit: install under the allowance re-check (revoke race).
     hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)rights, k);
     if (h < 0) {
         kobj_dma_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -674,27 +699,28 @@ static s64 sys_dma_create_weave_handler(u64 size, u64 rights) {
 // distinct device-WRITTEN safety argument.
 static s64 sys_dma_create_gpu_bo_handler(u64 size, u64 rights) {
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
+    if (!t)                                          return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!p)                                          return -T_E_INVAL;
 
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
-        return -1;
-    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -1;
-    if (size == 0)                                   return -1;
+        return -T_E_ACCES;
+    if (rights == 0 || (rights & ~(u64)RIGHT_ALL))   return -T_E_INVAL;
+    if (size == 0)                                   return -T_E_INVAL;
 
     // I-34 CreateBegin: the allowance dma_max axis sees the FULL BO size -- a
     // narrowed driver cannot mint a BO larger than its conferred bound.
-    if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -1;
+    if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -T_E_ACCES;
 
-    struct KObj_DMA *k = kobj_dma_create_gpu_bo((size_t)size);
-    if (!k)                                          return -1;
+    int err = 0;
+    struct KObj_DMA *k = kobj_dma_create_gpu_bo((size_t)size, &err);
+    if (!k)                                          return err;
 
     // I-34 CreateCommit: install under the allowance re-check (revoke race).
     hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)rights, k);
     if (h < 0) {
         kobj_dma_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -824,7 +850,7 @@ static s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
 // side, where the caller holds the mapping instead of the handle.
 //
 // Why the SUM, not mapping_count alone (the audit F1 correction): a client's map
-// is COMMITTED at weft_share_claim (weft.c), which consumes the share and
+// is COMMITTED at the claim (weft_share_claim_from), which consumes the share and
 // TRANSFERS the registration pin to the client -- a handle_count ref -- and
 // returns BEFORE burrow_share_into bumps mapping_count later in the same
 // SYS_WEFT_MAP. In that window a client is irrevocably going to map GPA(off) yet
@@ -973,7 +999,7 @@ static s64 sys_dma_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     // the held kobj_dma ref → if it was the last ref, free_pages.
     //
     // P6 #713 vma_lock audit F1: burrow_map mutates p->as->vmas (vma_insert),
-    // so it MUST hold p->vma_lock -- same discipline as SYS_BURROW_ATTACH /
+    // so it MUST hold p->as->lock -- same discipline as SYS_BURROW_ATTACH /
     // SYS_MMIO_MAP. stratumd (multi-thread, CAP_HW_CREATE) maps its
     // virtio-blk DMA buffer here concurrently with sibling-thread faults.
     spin_lock(&p->as->lock);
@@ -1125,20 +1151,24 @@ s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
 // there is no partial-rights / transfer use case. (This is the deliberate
 // asymmetry vs SYS_MMIO_CREATE, whose rights are caller-supplied because a
 // future 9P transfer path could narrow them.) Returns hidx_t (>= 0) on
-// success, -1 on EPERM / device-not-found / already-claimed / BAR-assign
-// failure / malformed-cap-list / OOM / table-full.
+// success; -T_E_ACCES with no CAP_HW_CREATE, for a function outside a narrowed
+// allowance, or when a revoke wins the race to the commit; -T_E_MFILE on a full
+// handle table; -T_E_INVAL for a device id past 16 bits; -T_E_NODEV for no such
+// function (an over-large nth included); -T_E_BUSY for a claimed one;
+// -T_E_NOSPC for a full claim table or a used-up BAR window; -T_E_IO for a
+// function that fails its setup; -T_E_NOMEM for OOM.
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
     (void)a1;
     struct Thread *t = current_thread();
-    if (!t)                                          return -1;
+    if (!t)                                          return -T_E_INVAL;
     struct Proc *p = t->proc;
-    if (!p)                                          return -1;
+    if (!p)                                          return -T_E_INVAL;
 
     // CAP_HW_CREATE, ACQUIRE-load (proc_become_legate is a cross-thread caps
     // writer; mirrors sys_mmio_create_handler).
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
-        return -1;
+        return -T_E_ACCES;
 
     // The arg packs two fields (G-7c): low 32 = the virtio device id (a u16
     // on the wire; the id half must fit), high 32 = the 0-based INSTANCE
@@ -1148,7 +1178,7 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
     // behavior, byte-identical. An over-large nth resolves no device (-1).
     u32 id  = (u32)(virtio_device_id & 0xFFFFFFFFu); // width: the low word is the id
     u32 nth = (u32)(virtio_device_id >> 32); // width: the high word is the ordinal
-    if (id > 0xFFFFu)                                return -1;
+    if (id > 0xFFFFu)                                return -T_E_INVAL;
 
     // I-34 CreateBegin (specs/allowance.tla; build-arc step 6): SYS_PCI_CLAIM is
     // the fourth hw-handle-minting path. Resolve (id, nth) -> (bus,dev,fn)
@@ -1164,12 +1194,13 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
     // never enabled (MEM-decode + bus-master) only to be rolled back.
     u8 bus, dev, fn;
     if (kobj_pci_resolve_bdf(id, nth, &bus, &dev, &fn) != 0)
-        return -1;
+        return -T_E_NODEV;
     if (!allowance_permits(p, HW_RES_PCI, PCI_BDF_PACK(bus, dev, fn), 0))
-        return -1;
+        return -T_E_ACCES;
 
-    struct KObj_PCI *k = kobj_pci_claim(id, nth);
-    if (!k)                                          return -1;
+    int err = 0;
+    struct KObj_PCI *k = kobj_pci_claim(id, nth, &err);
+    if (!k)                                          return err;
 
     // I-34 CreateCommit: install through the allowance gate, re-checking the
     // `revoked` flag UNDER the allowance lock proc_revoke_allowance takes -- so a
@@ -1184,7 +1215,7 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
         // Roll back the claim so the (bus,dev,fn) slot + BAR PA claims free for
         // a retry / another driver (mirrors the SYS_MMIO_CREATE rollback).
         kobj_pci_unref(k);
-        return -1;
+        return h;
     }
     return (s64)h;
 }
@@ -1199,7 +1230,7 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
 // prot by the handle rights (R+W needs RIGHT_WRITE; EXEC rejected; W-without-R
 // rejected -- AArch64 has no W-only AP), resolves bar_index -> the BAR's
 // KObj_MMIO, wraps it in a BURROW_TYPE_MMIO Burrow, installs the VMA under
-// p->vma_lock, and drops the construction ref. Returns 0 / -1.
+// p->as->lock, and drops the construction ref. Returns 0 / -1.
 static s64 pci_map_range(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw,
                          u64 offset, u64 length, bool whole_bar) {
     if (hraw >= PROC_HANDLE_MAX) return -1;
@@ -1251,8 +1282,8 @@ static s64 pci_map_range(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw,
     struct Burrow *b = burrow_create_pci_mmio(k, (u32)bar_index, offset, length);
     if (!b)                               { handle_put(&hh); return -1; }
 
-    // burrow_map walks + splices p->as->vmas, so it holds p->vma_lock (the #713
-    // discipline). Lock order vma_lock -> buddy zone->lock holds. km->size is the
+    // burrow_map walks + splices p->as->vmas, so it holds p->as->lock (the #713
+    // discipline). Lock order as->lock -> buddy zone->lock holds. km->size is the
     // full decoded BAR size; the user maps the whole BAR and indexes the
     // VIRTIO_PCI_CAP regions within it.
     spin_lock(&p->as->lock);
@@ -1391,7 +1422,9 @@ static s64 sys_pci_irq_create_handler(u64 hraw, u64 mode, u64 ordinal) {
     handle_put(&hh);
     if (!irq) return error;
     hidx_t h = allowance_handle_alloc(p, KOBJ_IRQ, RIGHT_READ | RIGHT_WRITE | RIGHT_SIGNAL, irq);
-    if (h < 0) { kobj_irq_unref(irq); return -T_E_NOMEM; }
+    // The commit answers EACCES for a revoke that won the race, as the gate above
+    // does for the same revoked allowance, and EMFILE for a full table.
+    if (h < 0) { kobj_irq_unref(irq); return h; }
     return h;
 }
 
@@ -1451,7 +1484,7 @@ static s64 sys_pci_irq_op(u64 op, u64 hraw, u64 a1, u64 a2) {
 // callers check x0 only).
 //
 // Discipline:
-//   1. pipe_create() allocates the ring + two Spoors with ref=1 each.
+//   1. pipe_create_charged() allocates the ring + two Spoors with ref=1 each.
 //   2. handle_alloc takes ownership of each Spoor's ref. On success
 //      the handle holds the ref; on Proc-exit / handle_close, the
 //      handle-release path runs spoor_clunk (P5-fd-pipe wired
@@ -1470,23 +1503,24 @@ static s64 sys_pci_irq_op(u64 op, u64 hraw, u64 a1, u64 a2) {
 // gating; handle rights are an additional gate, not the primary one.
 
 // Reserve two numbers (lowest first) and create the pipe; nothing is
-// installed. -1 with nothing held on failure.
+// installed. On failure nothing is held: -T_E_MFILE for a full table, -T_E_NOMEM
+// when there is no memory for the pipe.
 static int sys_pipe_reserve(struct Proc *p, hidx_t *rd_h, hidx_t *wr_h,
                             struct Spoor **rd_out, struct Spoor **wr_out) {
     hidx_t a = handle_reserve(p, 0);
-    if (a < 0)                                       return -1;
+    if (a < 0)                                       return a;
     hidx_t b = handle_reserve(p, 0);
     if (b < 0) {
         handle_unreserve(p, a);
-        return -1;
+        return b;
     }
 
     struct Spoor *rd = NULL;
     struct Spoor *wr = NULL;
-    if (pipe_create(&rd, &wr) < 0) {
+    if (pipe_create_charged(proc_resource_exempt(p), &rd, &wr) < 0) {
         handle_unreserve(p, b);
         handle_unreserve(p, a);
-        return -1;
+        return -T_E_NOMEM;
     }
 
     // Pipe endpoints never traverse open(), so `mode` (the F_GETFL access mode)
@@ -1519,14 +1553,15 @@ static void sys_pipe_abandon(struct Proc *p, hidx_t rd_h, hidx_t wr_h,
 }
 
 // The kernel-side body. Returns 0 on success with *out_rd / *out_wr populated;
-// -1 on failure with both Spoors clunked.
+// on failure sys_pipe_reserve's answer, with nothing held.
 VISIBLE_IF_KERNEL_TESTS
 int sys_pipe_for_proc(struct Proc *p, hidx_t *out_rd, hidx_t *out_wr) {
     if (!p || !out_rd || !out_wr)                    return -1;
 
     struct Spoor *rd, *wr;
     hidx_t        fd_rd, fd_wr;
-    if (sys_pipe_reserve(p, &fd_rd, &fd_wr, &rd, &wr) < 0) return -1;
+    int rc = sys_pipe_reserve(p, &fd_rd, &fd_wr, &rd, &wr);
+    if (rc < 0)                                      return rc;
     sys_pipe_install(p, fd_rd, fd_wr, rd, wr, /*cloexec=*/false);
     *out_rd = fd_rd;
     *out_wr = fd_wr;
@@ -1540,10 +1575,204 @@ static s64 sys_pipe_handler(u64 *out_rd, u64 *out_wr) {
     if (!p)                                          return -1;
 
     hidx_t rd, wr;
-    if (sys_pipe_for_proc(p, &rd, &wr) < 0)          return -1;
+    int rc = sys_pipe_for_proc(p, &rd, &wr);
+    if (rc < 0)                                      return rc;
     *out_rd = (u64)rd;
     *out_wr = (u64)wr;
     return 0;
+}
+
+// =============================================================================
+// SYS_HYPHA — a message channel between two open files (ARCH 18.6).
+// =============================================================================
+//
+// sys_pipe_reserve's discipline: both numbers and both queues are reserved before
+// the hypha is made and before either end is installed, so every failure publishes
+// nothing and a refused call allocates nothing.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]) {
+    if (!p || !out)                                  return -1;
+    if (flags & ~(u64)SYS_HANDLE_CLOSE_ON_EXEC)      return -T_E_INVAL;
+    u32 pages;
+    int rc = hypha_queue_pages(queue_bytes, &pages);
+    if (rc < 0)                                      return rc;
+
+    hidx_t a = handle_reserve(p, 0);
+    if (a < 0)                                       return a;
+    hidx_t b = handle_reserve(p, 0);
+    if (b < 0) {
+        handle_unreserve(p, a);
+        return b;
+    }
+    // Refused when the Proc may not hold both queues (proc_held_limit).
+    rc = handle_held_reserve(p, 2 * pages);
+    if (rc == 0) {
+        struct Spoor *end[2];
+        rc = hypha_create(queue_bytes, proc_resource_exempt(p), &end[0], &end[1]);
+        if (rc == 0) {
+            rights_t r = RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER;
+            const struct handle_file f[2] = { { a, r, end[0] }, { b, r, end[1] } };
+            rc = handle_install_reserved_files(
+                p, f, 2, (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0, 2 * pages);
+            if (rc == 0) {
+                out[0] = a;
+                out[1] = b;
+                return 0;
+            }
+            spoor_clunk(end[0]);
+            spoor_clunk(end[1]);
+        }
+        handle_held_unreserve(p, 2 * pages);
+    }
+    handle_unreserve(p, b);
+    handle_unreserve(p, a);
+    return rc;
+}
+
+// =============================================================================
+// SYS_WATERHOLE — a block of memory that is an open file (ARCH 18.6).
+// =============================================================================
+//
+// Counted, then allocated, then installed; a failure publishes nothing.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_waterhole_for_proc(struct Proc *p, u64 size, u64 flags) {
+    if (!p)                                          return -1;
+    if (flags & ~(u64)SYS_HANDLE_CLOSE_ON_EXEC)      return -T_E_INVAL;
+    u32 pages;
+    int rc = waterhole_pages(size, &pages);
+    if (rc < 0)                                      return rc;
+
+    hidx_t h = handle_reserve(p, 0);
+    if (h < 0)                                       return h;
+    rc = handle_held_reserve(p, pages);
+    if (rc < 0) {
+        handle_unreserve(p, h);
+        return rc;
+    }
+    struct Spoor *c;
+    rc = waterhole_create(size, proc_resource_exempt(p), &c);
+    if (rc == 0) {
+        const struct handle_file f = { h, RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER, c };
+        rc = handle_install_reserved_files(p, &f, 1,
+                                           (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0, pages);
+        if (rc == 0)                                 return h;
+        spoor_clunk(c);
+    }
+    handle_held_unreserve(p, pages);
+    handle_unreserve(p, h);
+    return rc;
+}
+
+// =============================================================================
+// SYS_OFFER, SYS_CLAIM — how an open file crosses between processes (I-4).
+// =============================================================================
+
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_offer_for_proc(struct Proc *p, hidx_t end, const struct t_offer_file *files,
+                       u64 count, u64 flags) {
+    if (!p)                                                  return -1;
+    if (flags || count == 0 || count > SYS_OFFER_FILES_MAX)  return -T_E_INVAL;
+    struct handle_file *f = kmalloc((size_t)count * sizeof(*f), 0);
+    if (!f)                                                  return -T_E_NOMEM;
+    s64 rc = 0;
+    for (u32 i = 0; i < count; i++) {
+        if (!files[i].rights || (files[i].rights & ~RIGHT_ALL)) rc = -T_E_INVAL;
+        f[i] = (struct handle_file){ .h = sys_hidx_arg(files[i].fd),
+                                     .rights = files[i].rights };
+    }
+    if (rc == 0) rc = mycelium_offer(p, end, f, (u32)count);
+    kfree(f);
+    return rc;
+}
+
+static s64 sys_offer_handler(u64 end, u64 files_va, u64 count, u64 flags) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc)                                      return -1;
+    if (flags || count == 0 || count > SYS_OFFER_FILES_MAX)  return -T_E_INVAL;
+    size_t bytes = (size_t)count * sizeof(struct t_offer_file);
+    struct t_offer_file *files = kmalloc(bytes, 0);
+    if (!files)                                              return -T_E_NOMEM;
+    s64 rc = uaccess_copy_in(files, files_va, bytes) != 0
+           ? -T_E_FAULT
+           : sys_offer_for_proc(t->proc, sys_hidx_arg(end), files, count, flags);
+    kfree(files);
+    return rc;
+}
+
+// Everything of a claim but the copies. On 0 each got[i] has a reference that the
+// caller drops; `files` is worth copying out then, and when *told.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_claim_for_proc(struct Proc *p, hidx_t end, u64 number, struct t_claim_file *files,
+                       u64 count, u64 flags, struct Spoor **got, bool *told) {
+    *told = false;
+    if (!p)                                                  return -1;
+    if (flags == SYS_CLAIM_DROP)
+        return count ? -T_E_INVAL : mycelium_drop(p, end, number);
+    if (flags & ~(u64)SYS_HANDLE_CLOSE_ON_EXEC)              return -T_E_INVAL;
+    if (count == 0 || count > SYS_OFFER_FILES_MAX)           return -T_E_INVAL;
+    for (u32 i = 0; i < count; i++) {
+        const struct t_claim_file *w = &files[i];
+        if (!w->kinds || (w->kinds & ~SYS_OFFER_KINDS_ALL) ||
+            !w->rights || (w->rights & ~RIGHT_ALL) || w->fd || w->_reserved)
+            return -T_E_INVAL;
+    }
+    return mycelium_claim(p, end, number, files, (u32)count, flags != 0, got, told);
+}
+
+static s64 sys_claim_handler(u64 end, u64 number, u64 files_va, u64 count, u64 flags) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc)                                      return -1;
+    struct Proc *p = t->proc;
+    bool told;
+    if (flags == SYS_CLAIM_DROP)
+        return files_va ? -T_E_INVAL
+             : sys_claim_for_proc(p, sys_hidx_arg(end), number, NULL, count, flags, NULL,
+                                  &told);
+    if (count == 0 || count > SYS_OFFER_FILES_MAX)           return -T_E_INVAL;
+
+    size_t bytes = (size_t)count * sizeof(struct t_claim_file);
+    struct t_claim_file *files = kmalloc(bytes, 0);
+    struct Spoor       **got   = kmalloc((size_t)count * sizeof(*got), 0);
+    s64 rc = -T_E_NOMEM;
+    if (files && got) {
+        rc = -T_E_FAULT;
+        if (uaccess_copy_in(files, files_va, bytes) == 0) {
+            rc = sys_claim_for_proc(p, sys_hidx_arg(end), number, files, count, flags, got,
+                                    &told);
+            bool have = rc == 0;
+            if ((have || told) && uaccess_copy_out(files_va, files, bytes) != 0) {
+                rc = -T_E_FAULT;
+                // Only what is still the claim's own: a peer thread may have closed one
+                // and put another file at its number.
+                for (u32 i = 0; have && i < count; i++)
+                    (void)handle_close_obj(p, files[i].fd, KOBJ_SPOOR, got[i]);
+            }
+            for (u32 i = 0; have && i < count; i++) spoor_clunk(got[i]);
+        }
+    }
+    kfree(got);
+    kfree(files);
+    return rc;
+}
+
+// SYS_WSTAT of a waterhole's size, `old` now. The memory comes before the size is
+// given, so that a refusal leaves the file as it was.
+static s64 waterhole_resize_for_proc(struct Proc *p, struct Spoor *c, u64 old, u64 size) {
+    if (size == old)                                 return 0;
+    if (old != 0)                                    return -(s64)T_E_INVAL;
+    struct waterhole_gift gift = { .size = size };
+    u32 pages;
+    int rc = waterhole_pages(size, &pages);
+    if (rc < 0)                                      return rc;
+    rc = handle_held_reserve(p, pages);
+    if (rc < 0)                                      return rc;
+    gift.memory = burrow_create_waterhole((size_t)size, proc_resource_exempt(p));
+    rc = gift.memory ? handle_held_give(p, c, pages, waterhole_give, &gift) : -T_E_NOMEM;
+    if (rc < 0) {
+        if (gift.memory) burrow_unref(gift.memory);
+        handle_held_unreserve(p, pages);
+    }
+    return rc;
 }
 
 // =============================================================================
@@ -1574,7 +1803,8 @@ static s64 sys_pipe_handler(u64 *out_rd, u64 *out_wr) {
 // -- unbudgeted, threads x SYS_RW_MAX of order-5 heap per Proc, fork-
 // aggregable and buddy-fragmenting. Charge before the kmalloc, uncharge
 // at the free on every path; over-budget ops degrade to the stack tier
-// (a short op -- correct, never failed). PRINCIPAL_SYSTEM is exempt (the
+// (a short op -- correct, never failed; on a file that keeps whole messages it
+// fails instead, sys_pin_shortened). PRINCIPAL_SYSTEM is exempt (the
 // TCB pattern shared with page/thread/child caps); charge and uncharge
 // gate on the same predicate, so the counter stays balanced.
 static bool sys_bounce_charge(struct Proc *p, u64 n) {
@@ -1591,6 +1821,21 @@ static bool sys_bounce_charge(struct Proc *p, u64 n) {
 static void sys_bounce_uncharge(struct Proc *p, u64 n) {
     if (proc_resource_exempt(p)) return;
     __atomic_fetch_sub(&p->bounce_bytes, n, __ATOMIC_RELAXED);
+}
+
+// The heap tier: `n` charged bytes, or NULL when the budget or the heap has
+// none. sys_bounce_give takes the same `n`, and NULL for "none was taken".
+static void *sys_bounce_take(struct Proc *p, u64 n) {
+    if (!sys_bounce_charge(p, n)) return NULL;
+    void *b = kmalloc(n, 0);
+    if (!b) sys_bounce_uncharge(p, n);
+    return b;
+}
+
+static void sys_bounce_give(struct Proc *p, void *b, u64 n) {
+    if (!b) return;
+    kfree(b);
+    sys_bounce_uncharge(p, n);
 }
 
 // Helper: look up an open KOBJ_SPOOR handle, validate rights. Returns a
@@ -1614,31 +1859,73 @@ static struct Spoor *sys_lookup_spoor(struct Proc *p, hidx_t h, rights_t require
     return (struct Spoor *)hh.obj;                   // ref TRANSFERRED to caller
 }
 
+// sys_lookup_spoor where any one of the rights in `any` suffices. Same
+// ref-transfer contract.
+static struct Spoor *sys_lookup_spoor_any(struct Proc *p, hidx_t h, rights_t any) {
+    struct Handle hh;
+    if (handle_get(p, h, &hh) < 0)                   return NULL;
+    if (hh.kind != KOBJ_SPOOR || (hh.rights & any) == 0) {
+        handle_put(&hh);                             // drop the ref handle_get took
+        return NULL;
+    }
+    return (struct Spoor *)hh.obj;                   // ref TRANSFERRED to caller
+}
+
+// A file as the handle that named it uses it: the Spoor, ref-held, and whether the
+// handle's calls do not wait (handle_get_nowait).
+struct rw_file {
+    struct Spoor *c;
+    bool          nowait;
+};
+
 // Helper: look up an open r/w-capable handle (KOBJ_SPOOR only) + validate
-// rights. Returns the slot pointer or NULL. Post-stalk-3c the only
+// rights. Fills *f and answers true, or false. Post-stalk-3c the only
 // readable/writable handle kind is KOBJ_SPOOR -- a /srv connection endpoint
 // is itself a KOBJ_SPOOR conn Spoor (the server side, and the CSRVCLIENT
 // client side), driven through the devsrv read/write vtable. The client-side
 // KObj_Srv conn handle that once bridged raw bytes here was retired with
 // SYS_SRV_CONNECT; a KObj_Srv handle is now only a service listener, never a
 // transport. The kind check (below) precedes any obj dereference.
-// #844: returns a REF-HELD Spoor (NULL on bad fd / missing rights / wrong
+// #844: f->c is a REF-HELD Spoor (false on bad fd / missing rights / wrong
 // kind). Same ref-transfer contract as sys_lookup_spoor -- the caller MUST
-// spoor_clunk() the result. Only KOBJ_SPOOR is read/write-able (a KOBJ_SRV
+// spoor_clunk() it. Only KOBJ_SPOOR is read/write-able (a KOBJ_SRV
 // handle is a /srv listener, not a byte stream; the client + accepted conn
 // endpoints are KOBJ_SPOOR conn Spoors driven by devsrv read/write). Returning
 // the ref-held Spoor (not the live slot pointer) closes the TOCTOU where the
 // slot dangled across the blocking dev->read / dev->write that callers run.
-static struct Spoor *sys_lookup_rw_handle(struct Proc *p, hidx_t h,
-                                          rights_t required) {
+static bool sys_lookup_rw_file(struct Proc *p, hidx_t h, rights_t required,
+                               struct rw_file *f) {
     struct Handle hh;
-    if (handle_get(p, h, &hh) < 0)                   return NULL;
+    if (handle_get_nowait(p, h, &hh, &f->nowait) < 0) return false;
     if ((hh.rights & required) != required ||
         hh.kind != KOBJ_SPOOR) {
         handle_put(&hh);
-        return NULL;
+        return false;
     }
-    return (struct Spoor *)hh.obj;                   // ref TRANSFERRED to caller
+    f->c = (struct Spoor *)hh.obj;                   // ref TRANSFERRED to caller
+    return true;
+}
+
+// The same for a call that does not wait on the file's content.
+static struct Spoor *sys_lookup_rw_handle(struct Proc *p, hidx_t h,
+                                          rights_t required) {
+    struct rw_file f;
+    return sys_lookup_rw_file(p, h, required, &f) ? f.c : NULL;
+}
+
+// The file of a write about to be shortened to the stack tier for want of a
+// kernel buffer. A file that keeps whole messages refuses: -T_E_NOMEM, nothing
+// moved (dev.h whole_messages). The caller goes on with the file answered in *f
+// and not with `h`, which a peer thread may have pointed at another file since.
+// Ref-held, as sys_lookup_rw_handle's; false with the answer in *err.
+static bool sys_pin_shortened(struct Proc *p, hidx_t h, struct rw_file *f, s64 *err) {
+    if (!sys_lookup_rw_file(p, h, RIGHT_WRITE, f)) { *err = -T_E_BADF; return false; }
+    if (f->c->dev && f->c->dev->whole_messages) {
+        spoor_clunk(f->c);
+        *err = -T_E_NOMEM;
+        return false;
+    }
+    return true;
 }
 
 // Common user-VA range check (NULL / overflow / past UACCESS bound).
@@ -1646,12 +1933,12 @@ static bool sys_validate_user_buf(u64 buf_va, u64 len) {
     return uaccess_user_range_ok(buf_va, len);
 }
 
-// The Spoor half of spoor_write_common: every gate a write passes once the
+// The file half of spoor_write_common: every gate a write passes once the
 // Spoor is in hand, on a Spoor the caller holds (borrowed; the caller releases
-// it). The vivarium's private /net Spoors (NP-5) write through it directly, so
-// a Spoor no guest fd names still meets the gates an fd write would.
-static s64 spoor_write_on(struct Spoor *c, const u8 *kbuf, u64 len,
-                          bool positioned, s64 off) {
+// it).
+static s64 rw_file_write(struct rw_file f, const u8 *kbuf, u64 len,
+                         bool positioned, s64 off) {
+    struct Spoor *c = f.c;
     // #81: a T_OPATH navigation handle is NOT a byte-I/O channel (it is born R|W
     // for create/walk-target use but perm_check-exempt at open). Reject every
     // write, including len 0, so it cannot serve content (IDENTITY-DESIGN 9.4 #81).
@@ -1663,9 +1950,12 @@ static s64 spoor_write_on(struct Spoor *c, const u8 *kbuf, u64 len,
     // wrong EINVAL -- status quo, not a new wrongness. See #100's residual note.
     if (positioned && (!c->dev || !c->dev->seekable)) return -1;
     if (len == 0)                                    return 0;
-    if (!c->dev || !c->dev->write)                   return -T_E_INVAL;
+    if (!c->dev)                                     return -T_E_INVAL;
+    long (*write)(struct Spoor *, const void *, long, s64) =
+        f.nowait ? c->dev->write_now : c->dev->write;
+    if (!write)                                      return -T_E_INVAL;
     if (positioned && len > (u64)INT64_MAX - (u64)off) return -T_E_INVAL;
-    long n = c->dev->write(c, kbuf, (long)len, positioned ? off : c->offset);
+    long n = write(c, kbuf, (long)len, positioned ? off : c->offset);
     // #3 (Area F errno-rollout): propagate a Dev's real -errno (dev9p now
     // returns -T_E_* for an ecode in 2..4095) instead of collapsing to -1.
     // The legacy -1 sentinel is unchanged -- the pouch/native boundary decodes
@@ -1677,6 +1967,14 @@ static s64 spoor_write_on(struct Spoor *c, const u8 *kbuf, u64 len,
     if (n < 0) return (n < -4095) ? (s64)(-T_E_IO) : (s64)n;
     if (!positioned) c->offset += n;
     return (s64)n;
+}
+
+// The same on a Spoor no descriptor names: the vivarium's private /net Spoors (NP-5),
+// which so still meet the gates an fd write would.
+static s64 spoor_write_on(struct Spoor *c, const u8 *kbuf, u64 len,
+                          bool positioned, s64 off) {
+    return rw_file_write((struct rw_file){ .c = c, .nowait = false }, kbuf, len,
+                         positioned, off);
 }
 
 // Shared body behind SYS_WRITE (cursor) and SYS_PWRITE (positioned) -- #37.
@@ -1707,15 +2005,15 @@ static s64 spoor_write_common(struct Proc *p, hidx_t h, const u8 *kbuf,
     // passes its own scratch buffer), not caller errors.
     if (!p || (!kbuf && len > 0))                    return -1;
     if (positioned && off < 0)                       return -T_E_INVAL;
-    // #844: c is a REF-HELD Spoor (the lookup transferred the ref); it keeps c
+    // #844: f.c is a REF-HELD Spoor (the lookup transferred the ref); it keeps it
     // alive across the blocking dev->write even if a sibling closes the fd.
-    struct Spoor *c = sys_lookup_rw_handle(p, h, RIGHT_WRITE);
+    struct rw_file f;
     // The lookup folds three rejects into one NULL -- no such handle, wrong kobj
     // kind, missing RIGHT_WRITE. All three are EBADF in POSIX terms (a write to
     // a fd not open for writing is EBADF, not EACCES), so one code covers them.
-    if (!c)                                          return -T_E_BADF;
-    s64 r = spoor_write_on(c, kbuf, len, positioned, off);
-    spoor_clunk(c);
+    if (!sys_lookup_rw_file(p, h, RIGHT_WRITE, &f))  return -T_E_BADF;
+    s64 r = rw_file_write(f, kbuf, len, positioned, off);
+    spoor_clunk(f.c);
     return r;
 }
 
@@ -1734,29 +2032,40 @@ s64 sys_pwrite_for_proc(struct Proc *p, hidx_t h, const u8 *kbuf, u64 len,
     return spoor_write_common(p, h, kbuf, len, /*positioned=*/true, off);
 }
 
-// The Spoor half of spoor_read_common -- spoor_write_on's twin, same contract:
+// The file half of spoor_read_common -- rw_file_write's twin, same contract:
 // the gates a read passes once the Spoor is in hand, on a borrowed Spoor.
-static s64 spoor_read_on(struct Spoor *c, u8 *kbuf, u64 len, bool positioned,
-                         s64 off) {
+static s64 rw_file_read(struct rw_file f, u8 *kbuf, u64 len, bool positioned,
+                        s64 off) {
+    struct Spoor *c = f.c;
     // #81: a T_OPATH navigation handle is NOT a byte-I/O channel -- reject every
     // read (the perm_check-exempt O_PATH open would otherwise be a read-bypass,
     // e.g. the 0400 /system.key via /bin/system.key). IDENTITY-DESIGN 9.4 #81.
     if (c->flag & CWALKONLY)                         return -T_E_BADF;
     if (positioned && (!c->dev || !c->dev->seekable)) return -1;
     if (len == 0)                                    return 0;
-    if (!c->dev || !c->dev->read)                    return -T_E_INVAL;
+    if (!c->dev)                                     return -T_E_INVAL;
+    long (*read)(struct Spoor *, void *, long, s64) =
+        f.nowait ? c->dev->read_now : c->dev->read;
+    if (!read)                                       return -T_E_INVAL;
     if (positioned && len > (u64)INT64_MAX - (u64)off) return -T_E_INVAL;
     // The cursor is read with acquire and advanced with release, so what a Dev
     // published beside it before returning (devctl's /ctl/procs snapshot in
     // Spoor.aux) is seen by the next read at the advanced cursor on any CPU.
-    long n = c->dev->read(c, kbuf, (long)len,
-                          positioned ? off : __atomic_load_n(&c->offset, __ATOMIC_ACQUIRE));
+    long n = read(c, kbuf, (long)len,
+                  positioned ? off : __atomic_load_n(&c->offset, __ATOMIC_ACQUIRE));
     // #3 (Area F errno-rollout): propagate a Dev's real -errno (dev9p now
     // returns -T_E_*) instead of collapsing to -1; clamp an out-of-window
     // negative to keep pouch's [-4095,-1] error window safe (see the write twin).
     if (n < 0) return (n < -4095) ? (s64)(-T_E_IO) : (s64)n;
     if (!positioned) __atomic_add_fetch(&c->offset, (s64)n, __ATOMIC_RELEASE);
     return (s64)n;
+}
+
+// spoor_write_on's twin.
+static s64 spoor_read_on(struct Spoor *c, u8 *kbuf, u64 len, bool positioned,
+                         s64 off) {
+    return rw_file_read((struct rw_file){ .c = c, .nowait = false }, kbuf, len,
+                        positioned, off);
 }
 
 // Shared body behind SYS_READ (cursor) and SYS_PREAD (positioned) -- #37.
@@ -1778,12 +2087,12 @@ static s64 spoor_read_common(struct Proc *p, hidx_t h, u8 *kbuf, u64 len,
     // reject, including why the non-seekable arm stays a flat -1.
     if (!p || (!kbuf && len > 0))                    return -1;
     if (positioned && off < 0)                       return -T_E_INVAL;
-    // #844: c is a REF-HELD Spoor; it stays alive across the blocking
+    // #844: f.c is a REF-HELD Spoor; it stays alive across the blocking
     // dev->read even if a sibling closes the fd.
-    struct Spoor *c = sys_lookup_rw_handle(p, h, RIGHT_READ);
-    if (!c)                                          return -T_E_BADF;
-    s64 r = spoor_read_on(c, kbuf, len, positioned, off);
-    spoor_clunk(c);
+    struct rw_file f;
+    if (!sys_lookup_rw_file(p, h, RIGHT_READ, &f))   return -T_E_BADF;
+    s64 r = rw_file_read(f, kbuf, len, positioned, off);
+    spoor_clunk(f.c);
     return r;
 }
 
@@ -1841,30 +2150,39 @@ static s64 sys_write_staged(struct Proc *p, hidx_t h, struct Spoor *via,
     // metadata-storm path -- zero new cost; 4 KiB frame vs the 16 KiB kernel
     // stack); bulk ops take a transient kmalloc so ONE syscall stages up to
     // SYS_RW_MAX. kmalloc failure degrades to the stack tier -- memory
-    // pressure shortens a write (POSIX short writes are normal), never
-    // fails it. uaccess_copy_in replaces the per-byte load loop.
+    // pressure shortens a write (POSIX short writes are normal) and fails it
+    // only on a file whose writes are whole messages. uaccess_copy_in replaces
+    // the per-byte load loop.
     u8 stack_scratch[SYS_RW_STACK];
     u8 *scratch = stack_scratch;
     void *heap_scratch = NULL;
+    struct rw_file f = { .c = via, .nowait = false };
+    bool pinned = false;
     if (len > SYS_RW_STACK) {
-        if (sys_bounce_charge(p, len)) {
-            heap_scratch = kmalloc(len, 0);
-            if (heap_scratch) scratch = heap_scratch;
-            else              sys_bounce_uncharge(p, len);
+        heap_scratch = sys_bounce_take(p, len);
+        if (heap_scratch) {
+            scratch = heap_scratch;
+        } else {
+            if (via) {
+                if (via->dev && via->dev->whole_messages) return -T_E_NOMEM;
+            } else {
+                s64 err;
+                pinned = sys_pin_shortened(p, h, &f, &err);
+                if (!pinned) return err;
+            }
+            len = SYS_RW_STACK;
         }
-        if (!heap_scratch) len = SYS_RW_STACK;
     }
     // #100 (ER-3): a copy-in fault is EFAULT. This is the arm that actually
     // fires on a genuinely unmapped page -- sys_validate_user_buf above is only
     // a range check, so fixing that one and leaving this is exactly the
     // "the fix on site N stops you asking about site N+1" shape.
-    if (uaccess_copy_in(scratch, buf_va, len) != 0) {
-        if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
-        return -T_E_FAULT;
-    }
-    s64 wr = via ? spoor_write_on(via, scratch, len, /*positioned=*/false, 0)
-                 : sys_write_for_proc(p, h, scratch, len);
-    if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
+    s64 wr;
+    if (uaccess_copy_in(scratch, buf_va, len) != 0) wr = -T_E_FAULT;
+    else if (f.c) wr = rw_file_write(f, scratch, len, /*positioned=*/false, 0);
+    else          wr = sys_write_for_proc(p, h, scratch, len);
+    if (pinned) spoor_clunk(f.c);
+    sys_bounce_give(p, heap_scratch, len);
     return wr;
 }
 
@@ -1965,28 +2283,39 @@ static s64 sys_read_handler(u64 hraw, u64 buf_va, u64 len) {
         return 0;
     }
 
-    // CF-3 A: two-tier bounce (see sys_write_handler). Pre-CF-3 the 4 KiB
+    // CF-3 A: two-tier bounce (see sys_write_staged). Pre-CF-3 the 4 KiB
     // stack scratch capped every bulk read RPC at 4 KiB against a 32 KiB
     // negotiated msize -- 67% of a go build's Treads were exactly-4096
     // userspace chunks (the CF3 Tread-stream measurement).
     u8 stack_scratch[SYS_RW_STACK];
     u8 *scratch = stack_scratch;
     void *heap_scratch = NULL;
+    struct rw_file pinned = { .c = NULL, .nowait = false };
     if (len > SYS_RW_STACK) {
-        if (sys_bounce_charge(p, len)) {
-            heap_scratch = kmalloc(len, 0);
-            if (heap_scratch) scratch = heap_scratch;
-            else              sys_bounce_uncharge(p, len);
+        if (!sys_lookup_rw_file(p, sys_hidx_arg(hraw), RIGHT_READ, &pinned)) return -T_E_BADF;
+        // The buffer is the caller's budget for as long as the read waits: of a file
+        // of messages it is no larger than one of them can be.
+        u32 message = pinned.c->dev ? pinned.c->dev->whole_messages : 0;
+        if (message && len > message) len = message;
+        heap_scratch = sys_bounce_take(p, len);
+        if (heap_scratch) {
+            scratch = heap_scratch;
+        } else if (message) {
+            spoor_clunk(pinned.c);
+            return -T_E_NOMEM;
+        } else {
+            len = SYS_RW_STACK;
         }
-        if (!heap_scratch) len = SYS_RW_STACK;
     }
-    s64 got = sys_read_for_proc(p, sys_hidx_arg(hraw), scratch, len);
+    s64 got = pinned.c ? rw_file_read(pinned, scratch, len, /*positioned=*/false, 0)
+                       : sys_read_for_proc(p, sys_hidx_arg(hraw), scratch, len);
+    if (pinned.c) spoor_clunk(pinned.c);
     // Bulk copy-out; on fault, return -1 — partial bytes already in
     // user-VA are not "uncopied" but bytes consumed beyond the fault are
     // LOST. Documented caveat (unchanged from the per-byte era).
     if (got > 0 && uaccess_copy_out(buf_va, scratch, (u64)got) != 0)
         got = -T_E_FAULT;   // #100 (ER-3): see the copy-in twin
-    if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
+    sys_bounce_give(p, heap_scratch, len);
     return got;
 }
 
@@ -2012,17 +2341,15 @@ static s64 sys_pread_in(struct Proc *p, u64 hraw, u64 buf_va, u64 len,
     if (!sys_validate_user_buf(buf_va, len))         return -T_E_FAULT;
     if (len > SYS_RW_MAX) len = SYS_RW_MAX;
 
-    // CF-3 A: two-tier bounce (see sys_read_handler).
+    // CF-3 A: two-tier bounce (see sys_read_handler). A positioned op may
+    // always be shortened: no seekable Dev keeps whole messages (dev_register).
     u8 stack_scratch[SYS_RW_STACK];
     u8 *scratch = stack_scratch;
     void *heap_scratch = NULL;
     if (len > SYS_RW_STACK) {
-        if (sys_bounce_charge(p, len)) {
-            heap_scratch = kmalloc(len, 0);
-            if (heap_scratch) scratch = heap_scratch;
-            else              sys_bounce_uncharge(p, len);
-        }
-        if (!heap_scratch) len = SYS_RW_STACK;
+        heap_scratch = sys_bounce_take(p, len);
+        if (heap_scratch) scratch = heap_scratch;
+        else              len = SYS_RW_STACK;
     }
     s64 got = sys_pread_for_proc(p, sys_hidx_arg(hraw), scratch, len, (s64)off_raw);
     // Bulk copy-out; the SYS_READ partial-copy caveat applies -- but unlike
@@ -2030,7 +2357,7 @@ static s64 sys_pread_in(struct Proc *p, u64 hraw, u64 buf_va, u64 len,
     // caller can simply repeat the pread.
     if (got > 0 && uaccess_copy_out(buf_va, scratch, (u64)got) != 0)
         got = -T_E_FAULT;   // #100 (ER-3): see the copy-in twin
-    if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
+    sys_bounce_give(p, heap_scratch, len);
     return got;
 }
 
@@ -2041,28 +2368,25 @@ static s64 sys_pwrite_in(struct Proc *p, u64 hraw, u64 buf_va, u64 len,
     if (!sys_validate_user_buf(buf_va, len))         return -T_E_FAULT;
     if (len > SYS_RW_MAX) len = SYS_RW_MAX;
 
-    // CF-3 A: two-tier bounce (see sys_write_handler).
+    // CF-3 A: two-tier bounce (see sys_write_staged; sys_pread_in on shortening).
     u8 stack_scratch[SYS_RW_STACK];
     u8 *scratch = stack_scratch;
     void *heap_scratch = NULL;
     if (len > SYS_RW_STACK) {
-        if (sys_bounce_charge(p, len)) {
-            heap_scratch = kmalloc(len, 0);
-            if (heap_scratch) scratch = heap_scratch;
-            else              sys_bounce_uncharge(p, len);
-        }
-        if (!heap_scratch) len = SYS_RW_STACK;
+        heap_scratch = sys_bounce_take(p, len);
+        if (heap_scratch) scratch = heap_scratch;
+        else              len = SYS_RW_STACK;
     }
     // #100 (ER-3): a copy-in fault is EFAULT. This is the arm that actually
     // fires on a genuinely unmapped page -- sys_validate_user_buf above is only
     // a range check, so fixing that one and leaving this is exactly the
     // "the fix on site N stops you asking about site N+1" shape.
     if (uaccess_copy_in(scratch, buf_va, len) != 0) {
-        if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
+        sys_bounce_give(p, heap_scratch, len);
         return -T_E_FAULT;
     }
     s64 wr = sys_pwrite_for_proc(p, sys_hidx_arg(hraw), scratch, len, (s64)off_raw);
-    if (heap_scratch) { kfree(heap_scratch); sys_bounce_uncharge(p, len); }
+    sys_bounce_give(p, heap_scratch, len);
     return wr;
 }
 
@@ -2098,7 +2422,8 @@ s64 sys_pwrite_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off) {
 // =============================================================================
 //
 // SYS_CLOSE(fd) → 0; -T_E_BADF on an invalid fd; -T_E_IO when the last
-//                 close's Dev hook failed (the fd is closed either way).
+//                 close's Dev hook failed, or -T_E_NOSPC / -T_E_DQUOT when
+//                 its server refused for space (the fd is closed either way).
 //                 For KOBJ_SPOOR handles the release routes to
 //                 spoor_clunk_rc.
 //
@@ -2115,13 +2440,15 @@ s64 sys_pwrite_for_test(struct Proc *p, u64 h, u64 buf_va, u64 len, u64 off) {
 // -- EBADF. Mapped HERE rather than inside handle_close so the internal
 // contract (and its ~20 kernel callers, which test == 0 or ignore the result)
 // stays byte-unchanged. ARCH 21.11: a last close whose Dev hook failed (dev9p's
-// write-behind flush, now or latched earlier) is EIO, and the fd is closed all
-// the same -- POSIX leaves the descriptor's state unspecified after an EIO
-// close, and Linux, like us, never leaves it open.
+// write-behind flush, now or latched earlier) is EIO, or the space errno a
+// server refused for (vote M28: ENOSPC, EDQUOT), and the fd is closed all the
+// same -- POSIX leaves the descriptor's state unspecified after an EIO close,
+// and Linux, like us, never leaves it open.
 static s64 sys_close_in(struct Proc *p, u64 hraw) {
     int crc;
     if (handle_close_report(p, sys_hidx_arg(hraw), &crc) != 0)
         return (s64)(-T_E_BADF);
+    if (crc == -T_E_NOSPC || crc == -T_E_DQUOT) return (s64)crc;
     return crc < 0 ? (s64)(-T_E_IO) : 0;
 }
 
@@ -2185,11 +2512,16 @@ int spoor_stat_native(struct Spoor *c, struct t_stat *out) {
 // BURROW_FILE_LIMIT_UNKNOWN when the Dev cannot answer -- the CALLER owns the
 // failure policy (exec admits unknown for the immutable baked ramfs; the
 // guest-facing phenotype mmap arm refuses it).
-u64 spoor_file_size(struct Spoor *c) {
+u64 spoor_file_size_vers(struct Spoor *c, u32 *vers_out) {
     struct t_stat st;
     if (spoor_stat_native(c, &st) != 0)
         return BURROW_FILE_LIMIT_UNKNOWN;
+    if (vers_out) *vers_out = st.qid_vers;
     return st.size;
+}
+
+u64 spoor_file_size(struct Spoor *c) {
+    return spoor_file_size_vers(c, NULL);
 }
 
 // Inner — kernel-side core (the #37 *_for_proc testable shape): resolve `hraw`
@@ -2393,7 +2725,7 @@ s64 sys_stat_for_proc(struct Proc *p, const char *path, u64 path_len,
     // RW-4 SA-F1: atomic root read+ref under ns_lock (races a concurrent
     // pivot_root otherwise).
     struct Spoor *start = territory_root_ref(p->territory);
-    if (!start)                                      return -1;
+    if (!start)                                      return -(s64)T_E_NOENT;
 
     // LS-4: a relative path resolves against the Territory cwd — the same
     // join SYS_OPEN's FROM_ROOT arm performs (stalk re-clamps '..' at
@@ -2432,7 +2764,7 @@ s64 sys_readlink_target_for_proc(struct Proc *p, const char *path, u64 path_len,
     if (!p->territory)                               return -1;
 
     struct Spoor *start = territory_root_ref(p->territory);
-    if (!start)                                      return -1;
+    if (!start)                                      return -(s64)T_E_NOENT;
     char joined[SYS_OPEN_PATH_MAX + 1];
     const char *rpath = path;
     u64 rlen = path_len;
@@ -2704,6 +3036,9 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
                            const u8 *aname, u64 aname_len, u64 n_uname,
                            u64 flags) {
     if (!p)                                          return -1;
+    // The session, and what its client keeps of the files, is the kernel's memory and in
+    // no budget, and the server's word decides how much (BROWSER-IPC-DESIGN 10.2).
+    if (proc_confined(p))                            return -(s64)T_E_ACCES;
     if (aname_len > SYS_ATTACH_ANAME_MAX)             return -1;
     if (aname_len > 0 && !aname)                      return -1;
     // F239: n_uname is 9P2000.L's u32 numeric uid field; reject values
@@ -2819,7 +3154,9 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
 
     // The server behind a caller-supplied transport is not known to the kernel:
     // the attacher is the session's one recorded end (/ctl/9p-sessions), and the
-    // one principal its creates are admitted to (M7).
+    // one principal its creates are admitted to (M7). No serving Proc is stamped
+    // either, so nothing the far side answers claims a Weft share: it may be the
+    // attacher itself, naming another program's.
     u32 attacher = __atomic_load_n(&p->principal_id, __ATOMIC_ACQUIRE);
     p9_attached_set_ctl_owners(att, attacher, PRINCIPAL_INVALID);
     p9_client_set_ends(att->client, attacher, PRINCIPAL_INVALID);
@@ -2870,7 +3207,7 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
         // tears down the session (adapter + transports + client).
         spoor_clunk(root);
         p9_attached_unref(att);
-        return -1;
+        return fd;
     }
     // Drop the construction ref — root's hold + walked privs' future
     // holds are what keep the attached alive going forward.
@@ -2978,6 +3315,7 @@ s64 sys_attach_9p_srv_for_proc(struct Proc *p, u64 srv_fd_raw,
                                const u8 *aname, u64 aname_len,
                                u64 n_uname, u64 flags) {
     if (!p)                                          return -1;
+    if (proc_confined(p))                            return -(s64)T_E_ACCES;   // see SYS_ATTACH_9P's
     if (aname_len > SYS_ATTACH_ANAME_MAX)             return -1;
     if (aname_len > 0 && !aname)                      return -1;
     // n_uname is 9P2000.L's u32 numeric uid field; reject values that
@@ -3060,7 +3398,7 @@ s64 sys_attach_9p_srv_for_proc(struct Proc *p, u64 srv_fd_raw,
     if (fd < 0) {
         spoor_clunk(root);
         handle_put(&hh);
-        return -1;
+        return fd;
     }
     // #844: borrow done -- the attach session now owns conn_spoor's SrvConn
     // (its own srvconn_ref); drop the syscall's borrow on conn_spoor.
@@ -3191,8 +3529,8 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     //       SYS_WALK_OPEN_FROM_ROOT means "walk from my territory's
     //       pivoted root_spoor". No handle lookup; the territory's
     //       own ref keeps the Spoor alive across the syscall. Failure
-    //       mode: caller has not called SYS_CHROOT yet (root_spoor ==
-    //       NULL) → -1.
+    //       mode: the caller has no root, so there is no such name:
+    //       -T_E_NOENT, as for every lookup by path without one.
     //
     // Both paths return a REF-HELD src: the handle arm via sys_lookup_spoor's
     // #844 by-value snapshot, the FROM_ROOT arm via RW-4 SA-F1's
@@ -3201,16 +3539,13 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     // the result fd.
     struct Spoor *src;
     if (spoor_fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
-        // #80: "the caller has no root to walk from" is a state error, not a bad
-        // fd -- no fd was named. A Proc reaches this only before its first
-        // SYS_CHROOT.
         if (!p->territory)                            return -T_E_INVAL;
         // RW-4 SA-F1: atomic read+ref under the Territory ns_lock. The prior
         // read-then-spoor_ref left a UAF window: a concurrent pivot_root could
         // swap root_spoor + clunk the old one to zero between the read and the
         // ref. territory_root_ref closes it.
         src = territory_root_ref(p->territory);
-        if (!src)                                     return -T_E_INVAL;
+        if (!src)                                     return -T_E_NOENT;
     } else {
         // #80: covers both "no such handle" and "the handle lacks RIGHT_READ" --
         // EBADF either way, which is what POSIX says about an fd that cannot
@@ -3231,7 +3566,8 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     // src's identity (dc/devno/qid), not src->dev, so it precedes the dev-check.
     {
         struct Spoor *crossed = NULL;
-        if (stalk_cross_mounts(p, src, &crossed, NULL) < 0)    { spoor_clunk(src); return -T_E_IO; }
+        int cw = T_E_IO;
+        if (stalk_cross_mounts(p, src, &crossed, NULL, &cw) < 0) { spoor_clunk(src); return -cw; }
         if (crossed) { spoor_clunk(src); src = crossed; }
     }
     // #80: split what was one flat reject, so a caller learns which end was at
@@ -3399,7 +3735,8 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     // installed handle's rights are derived from it.
     {
         struct Spoor *crossed = NULL;
-        if (stalk_cross_mounts(p, nc, &crossed, NULL) < 0)  { spoor_clunk(nc); return -T_E_IO; }
+        int cw = T_E_IO;
+        if (stalk_cross_mounts(p, nc, &crossed, NULL, &cw) < 0) { spoor_clunk(nc); return -cw; }
         if (crossed) { spoor_clunk(nc); nc = crossed; }
     }
 
@@ -3520,10 +3857,7 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
     hidx_t fd = handle_alloc(p, KOBJ_SPOOR, r, nc);
     if (fd < 0) {
         spoor_clunk(nc);
-        // #80 seam: POSIX names a full per-process fd table EMFILE (24). It
-        // was not registered when this was written and is now (errno.h); the
-        // switch from ENOMEM is an errno change for a vote, not made here.
-        return -T_E_NOMEM;
+        return fd;
     }
     return (s64)fd;
 }
@@ -3915,7 +4249,7 @@ s64 sys_pty_register_for_proc(struct Proc *p, u64 op, u64 a1, u64 a2, u64 a3) {
         struct Spoor *sp = pts_interaction_watch(p, a1, &err);
         if (!sp) return err;
         hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, sp);
-        if (fd < 0) { spoor_clunk(sp); return -T_E_NOMEM; }
+        if (fd < 0) { spoor_clunk(sp); return fd; }
         return fd;
     }
     case PTY_REG_MINT:
@@ -4000,6 +4334,8 @@ s64 sys_tty_signal_for_proc(struct Proc *p, u64 pts_id, u64 sig_class) {
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_tty_fd_op_for_proc(struct Proc *p, u64 fd_raw, u64 op_num, u64 arg) {
     if (!p) return -T_E_INVAL;
+    // It is in its parent's session, whose terminal and jobs these would control.
+    if (op_num != SYS_TTY_GET_FG && proc_confined(p)) return -T_E_ACCES;
     struct Spoor *sp = sys_lookup_spoor(p, sys_hidx_arg(fd_raw), RIGHT_READ);
     if (!sp) return -T_E_INVAL;
     struct SrvConn *cn = NULL;
@@ -4223,10 +4559,13 @@ static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
         // RW-4 SA-F1: atomic read+ref under ns_lock (the prior read-then-ref
         // raced a concurrent pivot_root that frees the old root mid-window).
         start = territory_root_ref(p->territory);
-        if (!start)                                  return -1;
+        if (!start)                                  return -(s64)T_E_NOENT;
     } else {
         start = sys_lookup_spoor(p, sys_hidx_arg(start_fd_raw), RIGHT_READ);   // ref-held
         if (!start)                                  return -1;
+        // Only a directory is a base. "/" from a file would name the file, and open it with
+        // rights that its handle does not have.
+        if (!(start->qid.type & QTDIR)) { spoor_clunk(start); return -(s64)T_E_NOTDIR; }
     }
 
     const char *path_scratch = kpath;
@@ -4293,10 +4632,9 @@ struct sys_open_finish {
     struct Spoor **keep;
 };
 
-// Consumes `sp`. Returns the descriptor, 0 when kept, else the refusal
-// (`full_rc` for a full table: each core keeps its historical answer).
+// Consumes `sp`. Returns the descriptor, 0 when kept, else the refusal.
 static s64 sys_open_finish(struct Proc *p, struct Spoor *sp, rights_t r,
-                           const struct sys_open_finish *how, s64 full_rc) {
+                           const struct sys_open_finish *how) {
     if (how && how->dir_required && !(sp->qid.type & QTDIR)) {
         spoor_clunk(sp);
         return -(s64)T_E_NOTDIR;
@@ -4308,7 +4646,7 @@ static s64 sys_open_finish(struct Proc *p, struct Spoor *sp, rights_t r,
     hidx_t fd = handle_alloc_cloexec(p, KOBJ_SPOOR, r, sp, how && how->cloexec);
     if (fd < 0) {
         spoor_clunk(sp);
-        return full_rc;
+        return fd;
     }
     return (s64)fd;
 }
@@ -4321,7 +4659,7 @@ static s64 sys_open_kpath_how(struct Proc *p, u64 start_fd_raw,
     s64 rc = sys_resolve_kpath_for_proc(p, start_fd_raw, kpath, klen, omode_raw,
                                         &quarry, &r);
     if (rc < 0) return rc;
-    return sys_open_finish(p, quarry, r, how, -1);
+    return sys_open_finish(p, quarry, r, how);
 }
 
 static s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
@@ -4488,7 +4826,7 @@ s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
         // RW-4 SA-F1: atomic read+ref under ns_lock (closes the read-then-ref
         // UAF window vs a concurrent pivot_root).
         src = territory_root_ref(p->territory);
-        if (!src)                                     return -T_E_INVAL;
+        if (!src)                                     return -T_E_NOENT;
     } else {
         src = sys_lookup_spoor(p, sys_hidx_arg(parent_fd_raw), RIGHT_WRITE);   // ref-held
         if (!src)                                     return -T_E_BADF;
@@ -4579,10 +4917,12 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
         if (src->dev->perm_enforced) bound_by = &parent_st;
         if (!admitted || perm_check(p, &parent_st, PERM_W | PERM_X) != 0) {
             s64 deny = -T_E_ACCES;
-            if (perm_check(p, &parent_st, PERM_X) == 0 &&
+            if (perm_check(p, &parent_st, PERM_X) == 0) {
                 // width: both callers refused a name past SYS_WALK_OPEN_NAME_MAX
-                stalk_union_has_child(p, src, name_scratch, (u32)name_len_raw))
-                deny = -T_E_EXIST;
+                int hc = stalk_union_has_child(p, src, name_scratch, (u32)name_len_raw);
+                if (hc > 0)      deny = -T_E_EXIST;
+                else if (hc < 0) deny = hc;     // a caught note ended the probe
+            }
             spoor_clunk(src);
             return deny;
         }
@@ -4761,7 +5101,7 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
     // is never used as a create base. Normally-opened -> RIGHT_TRANSFER.
     // width: both callers refused omode bits outside the valid set
     rights_t r = rights_for_omode((u32)omode_raw) | RIGHT_TRANSFER;
-    return sys_open_finish(p, nc, r, how, -T_E_NOMEM);   // #80: a full table
+    return sys_open_finish(p, nc, r, how);
 }
 
 // =============================================================================
@@ -4875,6 +5215,10 @@ s64 sys_open_create_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
                                      perm_raw, NULL);
 }
 
+static s64 sys_open_create_from(struct Proc *p, struct Spoor *start, u64 start_fd_raw,
+                                const char *kpath, u64 klen, u64 omode_raw, u64 perm_raw,
+                                const struct sys_open_finish *how);
+
 static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
                                      const char *kpath, u64 klen,
                                      u64 omode_raw, u64 perm_raw,
@@ -4887,6 +5231,32 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
     // only (spoor_create_install re-refuses the /srv-registry parent too;
     // this is the cheap loud reject before any resolution).
     if (perm_raw & SYS_WALK_CREATE_DMSRV_BITS)          return -T_E_INVAL;
+
+    // Resolve the navigation base exactly as SYS_OPEN's core does (FROM_ROOT
+    // -> pivoted-root ref under ns_lock; else a KOBJ_SPOOR RIGHT_READ base --
+    // see open_create_try_create's envelope note for why READ is the gate).
+    // It comes before the path is looked at: a base that is no directory is
+    // ENOTDIR whatever the path says.
+    struct Spoor *start;
+    if (start_fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
+        if (!p->territory)                          return -T_E_INVAL;
+        start = territory_root_ref(p->territory);
+        if (!start)                                 return -T_E_NOENT;
+    } else {
+        start = sys_lookup_spoor(p, sys_hidx_arg(start_fd_raw), RIGHT_READ);
+        if (!start)                                 return -T_E_BADF;
+        if (!(start->qid.type & QTDIR)) { spoor_clunk(start); return -T_E_NOTDIR; }
+    }
+    s64 rc = sys_open_create_from(p, start, start_fd_raw, kpath, klen, omode_raw, perm_raw, how);
+    spoor_clunk(start);
+    return rc;
+}
+
+// The rest, from a base the caller holds.
+static s64 sys_open_create_from(struct Proc *p, struct Spoor *start, u64 start_fd_raw,
+                                const char *kpath, u64 klen, u64 omode_raw, u64 perm_raw,
+                                const struct sys_open_finish *how) {
+    // width: sys_open_create_kpath_how refused every bit outside the valid set
     u32  perm  = (u32)perm_raw;
     bool excl  = (omode_raw & SYS_WALK_OPEN_OEXCL) != 0;
     bool isdir = (perm & SYS_WALK_CREATE_DMDIR) != 0;
@@ -4925,38 +5295,23 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
     for (u64 i = 0; i < leaf_len; i++) leaf_scratch[i] = leaf[i];
     leaf_scratch[leaf_len] = '\0';
 
-    // Resolve the navigation base exactly as SYS_OPEN's core does (FROM_ROOT
-    // -> pivoted-root ref under ns_lock; else a KOBJ_SPOOR RIGHT_READ base —
-    // see open_create_try_create's envelope note for why READ is the gate).
-    struct Spoor *start;
-    if (start_fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
-        if (!p->territory)                          return -T_E_INVAL;
-        start = territory_root_ref(p->territory);
-        if (!start)                                 return -T_E_INVAL;
-    } else {
-        start = sys_lookup_spoor(p, sys_hidx_arg(start_fd_raw), RIGHT_READ);
-        if (!start)                                 return -T_E_BADF;
-    }
-
-    s64 rc;
     if (excl || isdir) {
         // Exclusive create (and mkdir, which IS the exclusive arm with
         // DMDIR): ONE create attempt, atomic at the server. EEXIST is the
         // honest answer — the lockfile primitive. OTRUNC is meaningless on a
         // fresh object and OEXCL is not a Plan 9 dev bit; both stripped.
-        rc = open_create_try_create(p, start, rpath, leaf_start,
-                                    leaf_scratch, leaf_len,
-                                    omode_raw & ~(u64)(SYS_WALK_OPEN_OEXCL |
-                                                       SYS_WALK_OPEN_OTRUNC),
-                                    perm, how);
-        spoor_clunk(start);
-        return rc;
+        return open_create_try_create(p, start, rpath, leaf_start,
+                                      leaf_scratch, leaf_len,
+                                      omode_raw & ~(u64)(SYS_WALK_OPEN_OEXCL |
+                                                         SYS_WALK_OPEN_OTRUNC),
+                                      perm, how);
     }
 
     // Plain create: open-first (the common existing-file case pays one RPC;
     // OTRUNC applies on THIS leg), create on NOENT, retry the open when the
     // create loses an exists-race. Bounded at 2 rounds, then the last real
     // error — the Plan 9 namec(Acreate) / Linux v9fs idiom.
+    s64 rc;
     for (int attempt = 0; ; attempt++) {
         rc = sys_open_kpath_how(p, start_fd_raw, rpath, rlen,
                                 omode_raw & ~(u64)SYS_WALK_OPEN_OEXCL, how);
@@ -4973,7 +5328,6 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
         // O_CREAT never answers EEXIST, so the answer is the open's.
         if (attempt >= 1) { rc = -(s64)T_E_NOENT; break; }
     }
-    spoor_clunk(start);
     return rc;
 }
 
@@ -5006,22 +5360,23 @@ static s64 sys_open_create_handler(u64 start_fd_raw, u64 path_va,
 
 // =============================================================================
 // SYS_FSYNC — durability barrier (FS-mutation foundation; IDENTITY-DESIGN.md
-// §9.2). RIGHT_WRITE (fsync is the write-side flush), else -T_E_BADF; a Dev
-// with a NULL .fsync slot -> -T_E_OPNOTSUPP.
+// §9.2). Either right, as POSIX fsync works on a descriptor opened only for
+// reading -- a directory's included, which is how a rename becomes durable
+// (vote M22); neither -> -T_E_BADF. A navigation (T_OPATH) handle syncs too,
+// where Linux's O_PATH answers EBADF (vote M22a): corvus's rename-swap barrier
+// syncs its directories through one, and a sync moves no bytes across the
+// handle, the only thing #81's CWALKONLY gate refuses it. A Dev with a NULL
+// .fsync slot -> -T_E_OPNOTSUPP.
 // =============================================================================
 
-static s64 sys_fsync_handler(u64 fd_raw, u64 datasync_raw) {
-    struct Thread *t = current_thread();
-    if (!t)                                          return -1;
-    struct Proc *p = t->proc;
-    if (!p)                                          return -1;
-
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_fsync_for_proc(struct Proc *p, hidx_t h, u64 datasync_raw) {
     // #844: c is REF-HELD (borrow); spoor_clunk on every exit (fsync may block).
     // Errno rollout (the getdents64/fsync chunk): the two rejects flattened to
     // -1 until the phenotype rows arrived, and a bare -1 crossing the viv
     // boundary reads as Linux EPERM -- the wrong claim twice over. BADF for a
     // missing/underqualified handle; OPNOTSUPP for a Dev with no .fsync slot.
-    struct Spoor *c = sys_lookup_spoor(p, sys_hidx_arg(fd_raw), RIGHT_WRITE);
+    struct Spoor *c = sys_lookup_spoor_any(p, h, RIGHT_READ | RIGHT_WRITE);
     if (!c)                                          return -T_E_BADF;
     if (!c->dev || !c->dev->fsync)                 { spoor_clunk(c); return -T_E_OPNOTSUPP; }
 
@@ -5032,6 +5387,14 @@ static s64 sys_fsync_handler(u64 fd_raw, u64 datasync_raw) {
     // Area-F errno rollout: propagate the Dev's real -errno (dev9p returns
     // -(T_E_*)); a legacy Dev's bare -1 stays the generic sentinel.
     return (s64)rc;
+}
+
+static s64 sys_fsync_handler(u64 fd_raw, u64 datasync_raw) {
+    struct Thread *t = current_thread();
+    if (!t)                                          return -1;
+    struct Proc *p = t->proc;
+    if (!p)                                          return -1;
+    return sys_fsync_for_proc(p, sys_hidx_arg(fd_raw), datasync_raw);
 }
 
 // =============================================================================
@@ -5096,8 +5459,12 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     u64  idx    = 0;      // 0-based index into the merged-dedup sequence
     long outlen = 0;      // bytes written to `out`
     bool full   = false;
+    // A caught note or a death ended a member's read or a dedup probe: no later
+    // member is read (ARCH 8.8.3), and what was emitted is the merged sequence's
+    // own prefix.
+    bool ended  = false;
 
-    for (int k = 0; k < nmembers && !full; k++) {
+    for (int k = 0; k < nmembers && !full && !ended; k++) {
         struct Spoor *m = members[k].opened;   // the OREAD fid -- readdir
         if (!m)                               continue;   // (snapshot stores no NULLs; defensive)
         if (!(m->qid.type & QTDIR))           continue;   // non-directory member
@@ -5106,7 +5473,10 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
         s64 moff = 0;
         for (;;) {
             long got = m->dev->readdir(m, tmp, UNION_RD_TMP, moff);
-            if (got <= 0)                     break;       // member EOD / error
+            if (got <= 0) {                                // member EOD / error
+                ended = got < 0 && stalk_call_ended();
+                break;
+            }
             long pos = 0;
             bool advanced = false;
             while (pos + 24 <= got && !full) {
@@ -5121,14 +5491,15 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                 // DEDUP first-member-wins: drop a member[k>0] entry whose name an
                 // earlier member already provides. Relookup (no seen-set state):
                 // deterministic, so re-drive resumes at the same idx.
-                bool dup = false;
-                for (int j = 0; j < k && !dup; j++) {
+                int dup = 0;
+                for (int j = 0; j < k && dup == 0; j++) {
                     // R2-F1: dedup Twalks the UNOPENED clone -- a 9P server
                     // rejects a Twalk from the opened readdir fid.
                     struct Spoor *mj = members[j].walkable;
                     if (mj && (mj->qid.type & QTDIR))
                         dup = stalk_union_has_child(p, mj, nm, nlen);
                 }
+                if (dup < 0) { ended = true; break; }
 
                 if (!dup) {
                     if (idx >= in_ordinal) {
@@ -5149,7 +5520,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                 advanced = true;
                 pos += entry;
             }
-            if (full || !advanced)            break;
+            if (full || ended || !advanced)   break;
         }
     }
 
@@ -5161,6 +5532,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     // silently truncate the listing. Unreachable at want >= 2048 (a dirent is
     // <= 24 + 255); the guard bounds a pathological tiny buffer.
     if (full && outlen == 0)                         return -T_E_INVAL;
+    if (ended && outlen == 0)                        return -T_E_INTR;
     return (s64)outlen;   // 0 => nothing at/after in_ordinal => end-of-directory
 }
 
@@ -5178,8 +5550,9 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
 // getdents answer for an fd that is not a data channel], OPNOTSUPP for a Dev
 // with no .readdir slot, IO for a malformed stream, and the Dev's own
 // negative propagated verbatim).
-static s64 spoor_readdir_run(struct Spoor *c, u8 *scratch, long want,
-                             u64 *last_cookie_out) {
+VISIBLE_IF_KERNEL_TESTS
+s64 spoor_readdir_run(struct Spoor *c, u8 *scratch, long want,
+                      u64 *last_cookie_out) {
     // #81: a T_OPATH navigation handle is NOT a byte-I/O channel -- reject
     // readdir too (listing a dir's entries is content the perm_check-exempt
     // O_PATH open would otherwise leak for a non-readable dir). An O_PATH open
@@ -5206,26 +5579,16 @@ static s64 spoor_readdir_run(struct Spoor *c, u8 *scratch, long want,
     if (got < 0)                                    return (s64)got;
     if (got == 0)                                   return 0;      // EOD
 
-    // Walk the returned dirents (bounded by `got`) to find the last complete
-    // entry's offset cookie. The minimum entry is 24 bytes (qid+offset+type+
-    // name_len) + a 0-length name. A run with no complete entry is a malformed
-    // stream (also prevents a userspace re-read spin on a non-advancing
-    // offset).
-    long pos = 0;
+    // The returned dirents (bounded by `got`): every complete entry's name one
+    // path component, or the run is malformed -- a server that sent another
+    // would steer a walker joining it to the path it lists (rm -r, cp -r, mv
+    // across devices) out of that tree (I-28, I-14) -- and the last one's offset
+    // cookie. A run with no complete entry is malformed too (it also prevents a
+    // userspace re-read spin on a non-advancing offset).
     u64 last_cookie = 0;
-    bool advanced = false;
-    while (pos + 24 <= got) {
-        u64 cookie = 0;
-        for (int i = 0; i < 8; i++)
-            cookie |= (u64)scratch[pos + 13 + i] << (8 * i);
-        u32 nlen = (u32)scratch[pos + 22] | ((u32)scratch[pos + 23] << 8);
-        long entry = 24 + (long)nlen;
-        if (pos + entry > got)                       break;       // truncated trailing entry
-        last_cookie = cookie;
-        advanced = true;
-        pos += entry;
-    }
-    if (!advanced)                                  return -T_E_IO;   // malformed run
+    long whole = p9_dirent_run_check(scratch, got, &last_cookie);
+    if (whole < 0)                                  return (s64)whole;
+    if (whole == 0)                                 return -T_E_IO;   // malformed run
 
     // Defense-in-depth (#955): a non-empty run whose last cookie == the cookie
     // we resumed from means the cursor did not advance -- a paginating reader
@@ -5291,7 +5654,7 @@ static s64 sys_readdir_handler(u64 fd_raw, u64 buf_va, u64 buf_len_raw) {
 // =============================================================================
 
 // Resolve a directory fd argument for a mutation op: the FROM_ROOT sentinel ->
-// the caller's Territory root_spoor (may be NULL -> caller rejects); otherwise
+// the caller's Territory root_spoor (NULL without one: sys_no_dir); otherwise
 // a KOBJ_SPOOR handle gated on RIGHT_WRITE (the directory is mutated).
 // #844: returns a REF-HELD dir Spoor (caller MUST spoor_clunk). The handle
 // branch gets sys_lookup_spoor's transferred ref; the FROM_ROOT branch takes an
@@ -5304,6 +5667,9 @@ static struct Spoor *sys_resolve_dir_wr(struct Proc *p, u64 fd_raw) {
         return territory_root_ref(p->territory);
     }
     return sys_lookup_spoor(p, sys_hidx_arg(fd_raw), RIGHT_WRITE);
+}
+static s64 sys_no_dir(u64 fd_raw) {
+    return fd_raw == SYS_WALK_OPEN_FROM_ROOT ? -(s64)T_E_NOENT : -(s64)T_E_BADF;
 }
 
 // Copy + validate a single-component name from user-VA into `scratch` (NUL-
@@ -5331,23 +5697,24 @@ static int sys_copy_component(u64 name_va, u64 name_len, char *scratch) {
 // phenotype renameat shell run the SAME dev-slot check, the SAME same-Dev
 // invariant, and the SAME A-2d W|X gates. `od`/`nd` are BORROWED (the caller
 // clunks); the names are validated kernel-space components.
-static s64 spoor_rename_in_dirs(struct Proc *p, struct Spoor *od,
-                                struct Spoor *nd, const char *old_name,
-                                const char *new_name) {
+VISIBLE_IF_KERNEL_TESTS
+s64 spoor_rename_in_dirs(struct Proc *p, struct Spoor *od, struct Spoor *nd,
+                         const char *old_name, const char *new_name) {
+    // Two-cursor + cross-device invariant: a 9P renameat is within ONE server,
+    // so both directories MUST be on one device -- the same Dev, and the same
+    // instance of it (devno, the st_dev a stat reports; dev9p mints one per
+    // attach session, so two sessions are two servers). Rejected here before
+    // any Dev op, and before the slot and permission checks below: two devices
+    // answer EXDEV whatever either can do or the caller may, as Linux refuses a
+    // cross-mount rename before it asks the file system, and a caller like `mv`
+    // reads it as "copy, then remove" (vote M15). dev9p_rename keeps its own
+    // same-session guard for any other caller of its slot.
+    if (od->dev != nd->dev || od->devno != nd->devno) return -T_E_XDEV;
     // #80: a Dev with no .rename slot cannot perform the operation at all --
     // OPNOTSUPP, distinguishable from every verdict the slot itself can return
     // (devramfs leaves it NULL, so `mv` inside the boot ramfs says so plainly
     // instead of reporting a generic I/O error).
     if (!od->dev || !od->dev->rename)                 return -T_E_OPNOTSUPP;
-    // Two-cursor + cross-Dev invariant: a 9P renameat is within ONE server, so
-    // both directories MUST be on the same Dev (dev9p_rename adds the same-
-    // session guard). Rejected here before any Dev op.
-    //
-    // #80 seam: POSIX names this case EXDEV (18), which a caller like `mv` reads
-    // as "fall back to copy+unlink". EXDEV is not in the errno registry, and
-    // adding it is an ERRORS.md append needing signoff -- so this stays EINVAL
-    // for now and the cross-Dev copy fallback remains the caller's own policy.
-    if (od->dev != nd->dev)                           return -T_E_INVAL;
 
     // A-3b (closes A-2d audit F2): rwx enforcement on dir mutation. POSIX
     // rename needs write + search (W|X) on BOTH parent dirs. Gated on the
@@ -5417,19 +5784,19 @@ static s64 sys_rename_handler(u64 olddir_fd_raw, u64 oldname_va, u64 oldname_len
     // (same dir fd / both FROM_ROOT) means each resolve took a ref -> two clunks
     // balance. Held across the (possibly blocking) stat + rename 9P ops.
     struct Spoor *od = sys_resolve_dir_wr(p, olddir_fd_raw);
-    if (!od)                                          return -T_E_BADF;
+    if (!od)                                          return sys_no_dir(olddir_fd_raw);
     struct Spoor *nd = sys_resolve_dir_wr(p, newdir_fd_raw);
-    if (!nd)                                        { spoor_clunk(od); return -T_E_BADF; }
+    if (!nd)                                        { spoor_clunk(od); return sys_no_dir(newdir_fd_raw); }
 
     // UM-8c F5: a union dirfd holds member[0]. A rename reaches the member that
     // HOLDS the source (od) and lands the destination in the SAME member when
     // both fds name one LIVE union (Plan 9 within-member rename), else the
     // MCREATE member (nd). Non-union dirfds act on od/nd directly; a
-    // cross-member move then falls to spoor_rename_in_dirs's same-Dev guard
-    // (EXDEV -> EINVAL). Once the union has DISSOLVED each handle means its own
-    // member[0] -- two handles on one point may hold different ones (shed r4
-    // F2: taken while dissolved, the shortcut renamed into od's member[0] a
-    // directory the caller never named for the destination).
+    // cross-member move then falls to spoor_rename_in_dirs's one-device guard
+    // (EXDEV). Once the union has DISSOLVED each handle means its own member[0]
+    // -- two handles on one point may hold different ones (shed r4 F2: taken
+    // while dissolved, the shortcut renamed into od's member[0] a directory the
+    // caller never named for the destination).
     bool same_union = od->union_snap && od->union_snap->point &&
                       nd->union_snap && nd->union_snap->point &&
                       spoor_same_mount_identity(od->union_snap->point,
@@ -5506,7 +5873,7 @@ static s64 sys_unlink_handler(u64 parent_fd_raw, u64 name_va, u64 name_len_raw,
     // #844: c is a REF-HELD borrow; spoor_clunk on every exit (held across the
     // possibly-blocking stat + unlink 9P ops).
     struct Spoor *c = sys_resolve_dir_wr(p, parent_fd_raw);
-    if (!c)                                          return -T_E_BADF;
+    if (!c)                                          return sys_no_dir(parent_fd_raw);
 
     // UM-8c F5: a union dirfd holds member[0]; unlink acts on the member that
     // HOLDS the leaf, not member[0].
@@ -5696,10 +6063,16 @@ s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
     // omode-derived rights RIGHT_WRITE == "opened for writing", and the
     // A-2d open-time perm_check already enforced the identity W axis for
     // that open, so no perm_wstat_check applies to the size axis below.
-    u32 want_rights = (valid & T_WSTAT_SIZE) ? RIGHT_WRITE : 0;
+    // A confined Proc cannot re-walk the path, so to it the fd is not just a name:
+    // a file given to it for reading is not its to change in any axis
+    // (docs/BROWSER-IPC-DESIGN.md section 10).
+    u32 want_rights = (valid & T_WSTAT_SIZE) || proc_confined(p) ? RIGHT_WRITE : 0;
     struct Spoor *c = sys_lookup_rw_handle(p, h, want_rights);
     if (!c)                                          return -(s64)T_E_BADF;
-    s64 rc = wstat_apply(p, c, valid, mode, uid, gid, size, tvp);
+    u64 now;
+    s64 rc = valid == T_WSTAT_SIZE && waterhole_is(c, &now)
+           ? waterhole_resize_for_proc(p, c, now, size)
+           : wstat_apply(p, c, valid, mode, uid, gid, size, tvp);
     spoor_clunk(c);
     return rc;
 }
@@ -6242,7 +6615,7 @@ static s64 sys_note_open_handler(void) {
         // handle_alloc failed; release the Spoor we just opened. The
         // close runs the dev->close path (devnotes_close → dev_simple_close).
         spoor_clunk(opened);
-        return -1;
+        return fd;
     }
     // LS-5 (P2 default disposition, ARCH 8.8.2): this Proc has declared it
     // consumes its own notes via the fd-read path -- mark it self-managing so
@@ -6751,7 +7124,7 @@ static s64 sys_note_mask_handler(u64 new_mask, u64 old_mask_out_va) {
 // and installs an anonymous RW Burrow; SYS_BURROW_DETACH tears one down.
 // =============================================================================
 //
-// Both run their VMA-list work under p->vma_lock. At v1.0 Procs are single-
+// Both run their VMA-list work under p->as->lock. At v1.0 Procs are single-
 // threaded so the lock is uncontended by construction; it is held so the
 // find-gap + vma_insert sequence (attach) and the lookup + vma_remove_in
 // sequence (detach) are atomic once the pouch-threads sub-chunk makes Procs
@@ -6759,7 +7132,7 @@ static s64 sys_note_mask_handler(u64 new_mask, u64 old_mask_out_va) {
 // Proc's VMA list, and the critical section never sleeps — burrow_create_anon
 // / vma_alloc are non-blocking allocations (NULL on OOM, never wait).
 //
-// F2 (P6-pouch-mem-a audit, P3, deferred): attach holds vma_lock across
+// F2 (P6-pouch-mem-a audit, P3, deferred): attach holds as->lock across
 // burrow_create_anon's eager (up to BURROW_ATTACH_MAX) page allocation.
 // At v1.0 the lock is uncontended so this is free; the pouch-threads
 // sub-chunk — which introduces real contention — narrows the hold (the
@@ -6798,7 +7171,7 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     }
 
     // #65 (I-32): charge this Proc's anon-page floor BEFORE committing the
-    // eager allocation. Under vma_lock, so the check+charge is atomic against a
+    // eager allocation. Under as->lock, so the check+charge is atomic against a
     // sibling attach (the cap is exact). A non-TCB Proc over its budget is
     // refused with -ENOMEM here -- it never reaches the allocator. Uncharged on
     // every failure path below + on SYS_BURROW_DETACH.
@@ -7135,6 +7508,9 @@ static bool exec_map_vouched(struct Proc *p, const struct Spoor *sp) {
     // installed, and no MNOEXEC flag can ever cover them. An environment
     // variable is not code; nor is a /proc field, a /srv endpoint or a console.
     if (!sp->dev->may_back_exec) return false;
+    // A confined Proc runs the program it was given and no other code. What vouches for
+    // a file is a mount, and it has none but those it makes for itself.
+    if (proc_confined(p)) return false;
     // THE REFINEMENT. Among Devs that may, a specific mount can still be marked
     // MNOEXEC by whoever composed the namespace.
     return !mount_noexec_covers(p->territory, sp->dc, sp->devno);
@@ -7273,7 +7649,10 @@ static s64 mmap_file_body(struct Proc *p, struct Spoor *sp, u64 length,
     // hostile near-2^64 size, which the predicate also excludes -- is refused
     // outright; only exec (kernel-driven, over the immutable baked ramfs) may
     // admit an unknown size, and that policy lives at ITS call site.
-    u64 file_limit = spoor_file_size(sp);
+    // The probe's version keys the Image (LARDER-DESIGN 12.6): the descriptor's
+    // own is from its open, older than a write on this client since.
+    u32 vers = sp->qid.vers;
+    u64 file_limit = spoor_file_size_vers(sp, &vers);
     if (!burrow_file_limit_known(file_limit)) {
         spoor_clunk(sp);
         return -(s64)T_E_IO;
@@ -7284,9 +7663,9 @@ static s64 mmap_file_body(struct Proc *p, struct Spoor *sp, u64 length,
     // consumes NOTHING on a NULL return. Hand it a FRESH ref so our own stays
     // ours to drop, exactly as map_file_backed does.
     spoor_ref(sp);
-    struct Burrow *b = image_lookup_or_create(sp, offset, (size_t)length, exec,
-                                              file_limit, p->as,
-                                              proc_resource_exempt(p));
+    struct Burrow *b = image_lookup_or_create_at(sp, offset, (size_t)length, exec,
+                                                 file_limit, p->as,
+                                                 proc_resource_exempt(p), vers);
     if (!b) {
         spoor_clunk(sp);                 // the fresh ref it did not consume
         spoor_clunk(sp);                 // ours
@@ -7528,7 +7907,8 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
         // read legitimately zero-fills.) NOTE this branch has no producer on
         // the measured rootfs (#195: every arm-2 request is RW), so only unit
         // tests and a future -z separate-code toolchain reach it.
-        u64 fx_limit = spoor_file_size(sp);
+        u32 fx_vers = sp->qid.vers;  // the probe's, as the arm above keys it
+        u64 fx_limit = spoor_file_size_vers(sp, &fx_vers);
         if (!burrow_file_limit_known(fx_limit)) {
             spoor_clunk(sp);
             return -(s64)T_E_IO;
@@ -7536,9 +7916,9 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
         // image_lookup_or_create CONSUMES a Spoor ref on success and none on
         // NULL, so hand it a fresh one and keep ours to drop.
         spoor_ref(sp);
-        b = image_lookup_or_create(sp, offset, (size_t)length,
-                                   (prot & (u32)VMA_PROT_EXEC) != 0, fx_limit,
-                                   p->as, proc_resource_exempt(p));
+        b = image_lookup_or_create_at(sp, offset, (size_t)length,
+                                      (prot & (u32)VMA_PROT_EXEC) != 0, fx_limit,
+                                      p->as, proc_resource_exempt(p), fx_vers);
         if (!b) {
             spoor_clunk(sp);             // the fresh ref it did not consume
             spoor_clunk(sp);             // ours
@@ -7811,6 +8191,38 @@ _Static_assert(BURROW_PROT_READ  == (u64)VIV_PROT_READ &&
                "SYS_BURROW_MAP_FILE hands its prot word to the phenotype's "
                "fixed-window cores unconverted");
 
+// SYS_BURROW_MAP_FILE under BURROW_MAP_SHARED, past the checks of its words.
+static s64 map_shared_for_proc(struct Proc *p, u64 fd_raw, u64 offset, u64 length_raw,
+                               u32 prot) {
+    if (length_raw == 0 || (offset & (PAGE_SIZE - 1))) return -(s64)T_E_INVAL;
+    bool readable = false, writable = false;
+    struct Spoor *c = sys_get_mapping_spoor(p, fd_raw, &readable, &writable);
+    if (!c)                                          return -(s64)T_E_BADF;
+    u64 size;
+    s64 rc = !readable || ((prot & VMA_PROT_WRITE) && !writable) ? -(s64)T_E_ACCES
+           : !waterhole_is(c, &size)                             ? -(s64)T_E_NODEV
+           : 0;
+    struct Burrow *v = rc == 0 ? waterhole_memory(c) : NULL;
+    spoor_clunk(c);
+    if (rc != 0)                                     return rc;
+    if (!v)                                          return -(s64)T_E_INVAL;   // no size yet
+
+    // Checked against the memory before the round-up, so it cannot wrap.
+    u64 vaddr = 0;
+    if (length_raw > burrow_get_size(v)) {
+        rc = -(s64)T_E_INVAL;
+    } else {
+        u64 length = (length_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
+        spin_lock(&p->as->lock);
+        rc = vma_find_gap(p, length, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &vaddr) != 0
+           ? -(s64)T_E_NOMEM
+           : burrow_map_waterhole(p, v, vaddr, (size_t)length, prot, offset);
+        spin_unlock(&p->as->lock);
+    }
+    burrow_unref(v);                                 // the mapping holds its own
+    return rc < 0 ? rc : (s64)vaddr;
+}
+
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_burrow_map_file_for_proc(struct Proc *p, u64 fd_raw, u64 offset,
                                  u64 length_raw, u64 prot_raw, u64 flags_raw,
@@ -7818,12 +8230,19 @@ s64 sys_burrow_map_file_for_proc(struct Proc *p, u64 fd_raw, u64 offset,
     if (!p)                                          return -(s64)T_E_INVAL;
     const u64 rwx = BURROW_PROT_READ | BURROW_PROT_WRITE | BURROW_PROT_EXEC;
     if (prot_raw & ~rwx)                             return -(s64)T_E_INVAL;
-    if (flags_raw & ~(u64)BURROW_MAP_FIXED)          return -(s64)T_E_INVAL;
+    if (flags_raw & ~(u64)(BURROW_MAP_FIXED | BURROW_MAP_SHARED)) return -(s64)T_E_INVAL;
     // W|X is unspeakable (I-12), and refused before any lookup.
     if ((prot_raw & BURROW_PROT_WRITE) && (prot_raw & BURROW_PROT_EXEC))
         return -(s64)T_E_ACCES;
     if ((prot_raw & BURROW_PROT_WRITE) && !(prot_raw & BURROW_PROT_READ))
         return -(s64)T_E_INVAL;                       // no write-only AP (RW-1 C-F3)
+
+    if (flags_raw & BURROW_MAP_SHARED) {
+        if (prot_raw & BURROW_PROT_EXEC)             return -(s64)T_E_ACCES;
+        if (!(prot_raw & BURROW_PROT_READ))          return -(s64)T_E_INVAL;
+        if (addr_raw != 0 || (flags_raw & BURROW_MAP_FIXED)) return -(s64)T_E_INVAL;
+        return map_shared_for_proc(p, fd_raw, offset, length_raw, (u32)prot_raw);
+    }
 
     const bool anon = (s64)fd_raw == -1;
     s64 rc;
@@ -7907,7 +8326,7 @@ static s64 sys_burrow_map_file_handler(u64 fd_raw, u64 offset, u64 length_raw,
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_jit_destroy_for_proc(struct Proc *p, u64 writer_va);
 
-// PRECONDITION: caller holds p->vma_lock (walks p->as->vmas).
+// PRECONDITION: caller holds p->as->lock (walks p->as->vmas).
 static struct Vma *jit_find_peer_locked(struct Proc *p, const struct Vma *writer) {
     for (struct Vma *v = p->as->vmas; v; v = v->next) {
         if (v != writer && v->burrow == writer->burrow)
@@ -8079,7 +8498,7 @@ s64 sys_jit_create_for_proc(struct Proc *p, u64 length_raw, u64 out_va) {
     if (rc != 0) return rc;
 
     // Copy out with NO lock held. uaccess can fault -> demand-page -> which
-    // takes vma_lock, so doing this under the lock would self-deadlock. This is
+    // takes as->lock, so doing this under the lock would self-deadlock. This is
     // the REVENANT R-5-F1 rule (no faulting uaccess under a lock the fault path
     // needs) obeyed at the point where it costs nothing.
     // uaccess_copy_out returns 0 on success / -1 on fault -- NOT a byte count
@@ -8417,7 +8836,7 @@ s64 sys_icache_sync_for_proc(struct Proc *p, u64 vaddr, u64 length) {
         done += chunk;
     }
 
-    // Dropped outside vma_lock. If a sibling destroyed the region while we
+    // Dropped outside as->lock. If a sibling destroyed the region while we
     // synced, this is the last reference and frees it here -- correct, and the
     // reason the ref was taken at all.
     burrow_unref(b);
@@ -8444,9 +8863,10 @@ static s64 sys_icache_sync_space_handler(void) {
 // Weft -- the per-flow capability network dataplane EL0 delivery (Weft-6a-2;
 // NET-THROUGHPUT.md section 6). kernel/weft.c owns the share_id registry + the
 // binding lifecycle; these two syscalls wire a /net flow's shared ring into a
-// guest. grant-is-the-share: holding the flow's data fd is the capability; the
-// share_id is a kernel-internal join key (netd->kernel via Rweft, never to the
-// guest -- the RDMA-rkey shape, section 4.6), so a guest cannot forge a mapping.
+// guest. grant-is-the-share: holding the flow's data fd is the capability. The
+// share_id is a join key, not a secret: any program can answer a Tweft on a session
+// it serves itself, so the claim asks who serves the session and takes only what
+// that Proc made (weft_share_claim_offered).
 // =============================================================================
 
 // SYS_WEFT_SHARE: register the caller's ANON ring Burrow (mapped whole at
@@ -8455,10 +8875,8 @@ VISIBLE_IF_KERNEL_TESTS
 s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     if (!p)                                          return -1;
     // Weft-7 F1: gate the share to the NIC-owning driver tier (CAP_HW_CREATE).
-    // SYS_WEFT_SHARE registers a per-flow ring + mints a share_id that ONLY netd's
-    // Rweft ever hands the kernel to claim -- a non-driver caller's share_id is
-    // never returned in any Rweft, so it is unclaimable and the call has NO
-    // legitimate non-driver use. Ungated, any EL0 Proc could loop SYS_BURROW_ATTACH
+    // the registry is small and global, and only the services that offer shares
+    // have a use for it. Ungated, any EL0 Proc could loop SYS_BURROW_ATTACH
     // + SYS_WEFT_SHARE to squat the fixed WEFT_MAX_SHARES registry (each entry held
     // until the squatter exits), starving the trusted netd's weft_ensure -> every
     // flow system-wide silently falls back to byte-copy (a cross-Proc availability
@@ -8478,7 +8896,7 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     u64 ring_size = (ring_size_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
 
     // Resolve ring_va -> the caller's ANON ring Burrow, validate, and take a
-    // TEMPORARY ref so v survives the gap between dropping vma_lock and
+    // TEMPORARY ref so v survives the gap between dropping as->lock and
     // weft_share_register taking its own (registration) ref -- a multi-thread
     // netd could SYS_BURROW_DETACH the ring concurrently in that window.
     spin_lock(&p->as->lock);
@@ -8557,9 +8975,10 @@ static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
                             u64 share_id, u32 ring_entries, u64 hint_va) {
     (void)hint_va;   // v1.0: the kernel picks the VA (hint reserved for v1.x)
 
-    struct Burrow *v = weft_share_claim(share_id);
+    struct Burrow *v = weft_share_claim_offered(share_id, priv->client->server_stripes);
     if (!v) {
-        // The id was already consumed. If a concurrent SYS_WEFT_MAP on this SAME
+        // The id was already consumed, or is not this session's server's to
+        // offer. If a concurrent SYS_WEFT_MAP on this SAME
         // data fd won the race (netd returned the same share_id idempotently for
         // the two Tweft(F)), return its cached VA; else it is a genuinely bad /
         // replayed / forged / UNREGISTERED id (SYS_WEFT_UNSHARE disarmed it --
@@ -8648,7 +9067,8 @@ static s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
 
 // SYS_WEFT_MAP: lazily map a /net data fd's per-flow ring into the caller. The
 // guest side.
-static s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
     if (!p) return -1;
 
     struct Handle dh;
@@ -8658,6 +9078,12 @@ static s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
 
     struct dev9p_priv *priv = dev9p_priv_of(spoor);
     if (!priv) { handle_put(&dh); return -1; }   // not a dev9p file
+
+    // The mapping is read and written whatever the file was opened for, and the clients of the
+    // compositor and the GPU open it for reading. To a confined Proc a file is no more
+    // than its rights (docs/BROWSER-IPC-DESIGN.md section 10).
+    const rights_t both = RIGHT_READ | RIGHT_WRITE;
+    if (proc_confined(p) && (dh.rights & both) != both) { handle_put(&dh); return -T_E_ACCES; }
 
     // Idempotent fast path: already mapped -> return the cached VA (no Tweft).
     struct weft_binding *existing = __atomic_load_n(&priv->weft, __ATOMIC_ACQUIRE);
@@ -8749,7 +9175,7 @@ int sys_loom_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
     // slot while mapping_count keeps the ring VMA alive), so WITHOUT this charge
     // a non-TCB Proc accumulates uncharged anon up to the physical cliff,
     // defeating the per-Proc page cap. Charge ring_size's pages here (under the
-    // same vma_lock as the map -> exact); relief comes from SYS_BURROW_DETACH on
+    // same as->lock as the map -> exact); relief comes from SYS_BURROW_DETACH on
     // the ring VA (the ring is a normal VMA in the burrow window, so the existing
     // detach uncharge fires) or vma_drain at exit. The close-without-detach
     // accumulation therefore hits the budget (or the pool) instead of RAM.
@@ -8760,13 +9186,16 @@ int sys_loom_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
     // carries, and the record -- never a size recomputed at a detach -- is what
     // the drop that frees the ring claims back: loom_free's, or the detach of a
     // mapping that outlived the Loom.
-    u32 ring_pages = (u32)burrow_backing_pages((size_t)l->ring_size);
+    // The entries for its held ops and its ops are charged in the same record, and freed
+    // no later.
+    u32 ring_pages = (u32)burrow_backing_pages((size_t)l->ring_size) +
+                     loom_chain_pages(l) + loom_op_pages(l);
     u32 ring_size  = l->ring_size;
 
     // Map the ring RW into the burrow-attach window. burrow_map takes its OWN
     // mapping_count ref (vma_alloc -> burrow_acquire_mapping); the Loom keeps
     // its handle_count ref, so the ring stays alive while EITHER side holds it
-    // (the #847 dual-refcount). vma_find_gap + burrow_map under one vma_lock so
+    // (the #847 dual-refcount). vma_find_gap + burrow_map under one as->lock so
     // a sibling thread cannot claim the same gap.
     spin_lock(&p->as->lock);
     u64 vaddr;
@@ -8947,8 +9376,8 @@ int sys_loom_register_buffers_for_proc(struct Proc *p, hidx_t loom_fd,
 
     // handle_get holds a ref on the Loom across the call (the #844 by-value
     // snapshot with the obj ref held, table lock released), so loom_free cannot
-    // run while loom_register_buffers walks p->vma_lock -- no lock nesting between
-    // the handle-table lock and p->vma_lock.
+    // run while loom_register_buffers walks p->as->lock -- no lock nesting between
+    // the handle-table lock and p->as->lock.
     int rc = loom_is_private(l) ? loom_private_register_buffers_routed(l, p, bufs, n)
                                 : loom_register_buffers(l, p, bufs, n);
     handle_put(&lh);
@@ -9347,6 +9776,12 @@ int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
         spoor_clunk(source);
         return -T_E_NOTDIR;
     }
+    // Mounted, a file has a name, and a name opens with the user's authority and not with
+    // the rights of the handle it was given (BROWSER-IPC-DESIGN 10).
+    if (!source_dir && proc_confined(p)) {
+        spoor_clunk(source);
+        return -T_E_ACCES;
+    }
 
     // territory.c::mount handles: idempotency (no-op on duplicate), MREPL
     // (replace existing entry), the cycle, full-table and allocation refusals,
@@ -9401,7 +9836,7 @@ static struct Spoor *sys_resolve_mountpoint(struct Proc *p,
     // could free `start` while stalk walks it -> UAF). Clunked after stalk below
     // (and on every early-return path that follows).
     struct Spoor *start = territory_root_ref(p->territory);
-    if (!start)                                       return NULL;
+    if (!start)                                     { *rc_out = -(s64)T_E_NOENT; return NULL; }
 
     // Copy + validate the path (reject embedded NUL -- truncation / wire-leak
     // vector). '/' is allowed (multi-component); stalk tokenizes it. One byte
@@ -9701,42 +10136,17 @@ static void sys_spawn_thunk(void *arg) {
     userland_enter(entry, sp);
 }
 
-// R15 F231 close: helper used by both spawn-with-fds and spawn-full to
-// look up each fd, verify KOBJ_SPOOR, bump spoor_ref, and CAPTURE the
-// parent slot's rights for the child-side install. Returns 0 on
-// success with bumped[] + bumped_rights[] populated (bumped_count = fd_count);
-// returns -1 on any failure with all in-flight bumps dropped.
-//
-// Note: bumped[] and bumped_rights[] are caller-allocated arrays of
-// SYS_SPAWN_MAX_FDS entries each.
-
-// The ONE way a spawn drops the fd refs it bumped but never handed to a child
-// (every failure unwind -- here and in the spawn handlers). spoor_clunk, never
-// spoor_unref: a sibling thread may close the fd while the spawn is in flight,
-// making this drop the LAST ref, and the Dev's close hook (the console drain's
-// disarm, a pipe's EOF, a SrvConn teardown, a 9P fid clunk) must run then
-// (shed audit r4 F1; aux's H6).
-VISIBLE_IF_KERNEL_TESTS
-void sys_spawn_unbump_fds(struct Proc *p, struct Spoor *const *bumped, u32 n) {
-    for (u32 j = 0; j < n; j++) handle_endow_drop(p, bumped[j]);
-}
-
-static int sys_bump_inherit_fds(struct Proc *p, const u32 *fds, u32 fd_count,
-                                struct Spoor *bumped[SYS_SPAWN_MAX_FDS],
-                                rights_t bumped_rights[SYS_SPAWN_MAX_FDS]) {
-    u32 bumped_count = 0;
-    for (u32 i = 0; i < fd_count; i++) {
-        // The child's long-lived reference, which counts as a descriptor until
-        // its table holds the file: the parent's close is not the last, however
-        // soon it comes (ARCH 9.6.11). The thunk or an unwind gives it back.
-        if (handle_endow_spoor(p, (hidx_t)fds[i], &bumped[bumped_count],
-                               &bumped_rights[bumped_count]) < 0) {
-            sys_spawn_unbump_fds(p, bumped, bumped_count);
-            return -1;
-        }
-        bumped_count++;
-    }
-    return 0;
+// The files that spawner p gives a child of that identity and page budget. They go into
+// the child's table in rfork, before anybody can reach the child (handle_table_endow), so
+// every refusal is this call's answer: past the rfork it would be a pid and an exit
+// status. The program is looked up first, because that can wait on a server of the
+// caller's own: from the first look at a file to its slot in the child, nothing waits.
+static struct handle_endowment spawn_files(struct Proc *p, const u32 *fds, u32 fd_count,
+                                           u32 child_principal, u32 child_budget) {
+    return (struct handle_endowment){
+        .from = p, .fds = fds, .n = fd_count,
+        .limit = proc_held_limit_for(child_principal, child_budget),
+    };
 }
 
 // exec_resolve_from_namespace (#58 / REVENANT R-4) -- resolve the program `name`
@@ -9922,25 +10332,12 @@ static s64 sys_spawn_handler(u64 name_va, u64 name_len_raw) {
 // at slots 0..fd_count-1 BEFORE exec_setup. The parent retains its own
 // holds; this is "give the child its own ref," not "transfer."
 //
-// Lifetime: for each inherited fd, the handler takes an additional
-// spoor_ref. Those bumped refs are owned by the spawn_args struct
-// until the child thunk consumes them via handle_alloc. On rfork
-// failure (or before rfork on validation failure), the handler drops
-// all bumped refs.
+// The child's slots exist before the child runs (spawn_files). Their rights are the
+// parent's, never more, so I-6 holds across the spawn.
 
 struct spawn_with_fds_args {
     struct Spoor  *exe;        // REVENANT R-4: pinned executable; thunk clunks it
     size_t         exe_size;
-    u32            fd_count;
-    struct Spoor  *spoors[SYS_SPAWN_MAX_FDS];
-    // R15 F231 close: capture parent's slot rights at spawn time so
-    // the child's handle_alloc preserves I-6 (rights monotonically
-    // reduce on transfer). Without this capture, the child's handle
-    // would get hardcoded RIGHT_READ|WRITE|TRANSFER regardless of the
-    // parent's actual rights — a privilege elevation across the spawn
-    // boundary that violates spec/handles.tla's RforkWithCaps
-    // monotonicity expectation as extended for fd inheritance.
-    rights_t       rights[SYS_SPAWN_MAX_FDS];
     // P5-corvus-srv-impl-b3a: SPAWN_PERM_* bits the spawn thunk applies
     // to the child Proc BEFORE exec_setup, atomically inside the new
     // Proc's first thread context. 0 for SYS_SPAWN_WITH_FDS / SYS_SPAWN_FULL;
@@ -9960,15 +10357,8 @@ static void sys_spawn_with_fds_thunk(void *arg) {
     struct spawn_with_fds_args *sa = (struct spawn_with_fds_args *)arg;
     struct Spoor *exe  = sa->exe;
     size_t  exe_size   = sa->exe_size;
-    u32     fd_count   = sa->fd_count;
     u32     perm_flags = sa->perm_flags;
     bool    exe_pheno_linux = sa->exe_pheno_linux;   // Design D: copy before kfree
-    struct Spoor *spoors_local[SYS_SPAWN_MAX_FDS];
-    rights_t      rights_local[SYS_SPAWN_MAX_FDS];
-    for (u32 i = 0; i < fd_count; i++) {
-        spoors_local[i] = sa->spoors[i];
-        rights_local[i] = sa->rights[i];
-    }
     kfree(sa);
 
     struct Thread *t = current_thread();
@@ -9990,34 +10380,6 @@ static void sys_spawn_with_fds_thunk(void *arg) {
     // parent's clone.
     p->phenotype = phenotype_decide(exe_pheno_linux, territory_root_pheno(p->territory));
 
-    // Install each Spoor in the child's handle table at the lowest
-    // free slot. Post-rfork, the table is empty, so the first install
-    // is fd 0, then 1, then 2, etc. handle_alloc consumes the spoor_ref
-    // we bumped on the parent's side, and its slot takes over from the
-    // endowment's count; if it fails partway, the child's
-    // proc_free → handle_table_free will release the installed handles,
-    // and the un-installed spoors close as the descriptors they count as.
-    //
-    // R15 F231 close: rights are inherited from the parent's slot, NOT
-    // hardcoded. This preserves I-6 (rights monotonically reduce on
-    // transfer): the child can never have rights the parent didn't
-    // hold for the same Spoor.
-    u32 installed = 0;
-    for (u32 i = 0; i < fd_count; i++) {
-        hidx_t fd = handle_alloc(p, KOBJ_SPOOR, rights_local[i],
-                                 spoors_local[i]);
-        if (fd != (hidx_t)i) {
-            // Drop refs on the un-installed remainder; the installed
-            // prefix gets cleaned up by proc_free.
-            sys_spawn_unbump_fds(p, &spoors_local[i], fd_count - i);
-            spoor_clunk(exe);
-            exits("fail-fd-install");
-        }
-        (void)spoor_fd_drop(spoors_local[i]);   // the slot counts now
-        installed++;
-    }
-    (void)installed;
-
     u64 entry = 0, sp = 0;
     // #359/#360: preemptible fresh-thread exec; the c->lock holds are covered
     // by the spinlock preempt count (spinlock.h). See sys_spawn_thunk.
@@ -10026,7 +10388,6 @@ static void sys_spawn_with_fds_thunk(void *arg) {
                                    NULL, 0, 0, &entry, &sp);
     spoor_clunk(exe);
     if (rc != 0) {
-        // Installed handles cleaned by proc_free.
         exits("fail-exec");
     }
 
@@ -10049,13 +10410,6 @@ int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name, size_t name_le
     if (fd_count > SYS_SPAWN_MAX_FDS)                   return -1;
     if (fd_count > 0 && !fds)                           return -1;
 
-    // Look up each fd, bump its spoor_ref, and capture the parent
-    // slot's rights for the child-side install (R15 F231 close).
-    struct Spoor *bumped[SYS_SPAWN_MAX_FDS];
-    rights_t      bumped_rights[SYS_SPAWN_MAX_FDS];
-    if (sys_bump_inherit_fds(p, fds, fd_count, bumped, bumped_rights) != 0)
-        return -1;
-
     // #58 / REVENANT R-4: resolve + PIN the executable (was the whole-binary slurp).
     size_t exe_size = 0;
     // Design D (VIVARIUM 13.10.6): every spawn variant resolves through the
@@ -10066,32 +10420,24 @@ int sys_spawn_with_fds_for_proc(struct Proc *p, const char *name, size_t name_le
     bool exe_pheno_linux = false;
     struct Spoor *exe = exec_resolve_from_namespace_ex(p, name, name_len, &exe_size,
                                                        &exe_pheno_linux, NULL);
-    if (!exe) {
-        sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -1;
-    }
+    if (!exe)                                          return -1;
 
     struct spawn_with_fds_args *sa = kmalloc(sizeof(*sa), KP_ZERO);
     if (!sa) {
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
         return -1;
     }
     sa->exe      = exe;
     sa->exe_size = exe_size;
     sa->exe_pheno_linux = exe_pheno_linux;
-    sa->fd_count  = fd_count;
-    for (u32 i = 0; i < fd_count; i++) {
-        sa->spoors[i] = bumped[i];
-        sa->rights[i] = bumped_rights[i];
-    }
 
-    int pid = rfork(RFPROC, sys_spawn_with_fds_thunk, sa);
+    const struct handle_endowment files =
+        spawn_files(p, fds, fd_count, p->principal_id, p->page_budget);
+    const struct proc_birth birth = { .files = &files };
+    int pid = rfork_spawn_under(RFPROC, sys_spawn_with_fds_thunk, sa, CAP_NONE, &birth);
     if (pid < 0) {
         kfree(sa);
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -1;
     }
     return pid;
 }
@@ -10210,13 +10556,6 @@ static int sys_spawn_full_with_perms_for_proc(struct Proc *p,
     // caller that bypasses the wrappers still fails closed on garbage bits.
     if (perm_flags & ~SPAWN_PERM_ALL)                   return -1;
 
-    // Look up each fd, bump its spoor_ref, and capture the parent
-    // slot's rights for the child-side install (R15 F231 close).
-    struct Spoor *bumped[SYS_SPAWN_MAX_FDS];
-    rights_t      bumped_rights[SYS_SPAWN_MAX_FDS];
-    if (sys_bump_inherit_fds(p, fds, fd_count, bumped, bumped_rights) != 0)
-        return -1;
-
     // #58 / REVENANT R-4: resolve + PIN the executable (was the whole-binary slurp).
     size_t exe_size = 0;
     // Design D (VIVARIUM 13.10.6): every spawn variant resolves through the
@@ -10227,33 +10566,25 @@ static int sys_spawn_full_with_perms_for_proc(struct Proc *p,
     bool exe_pheno_linux = false;
     struct Spoor *exe = exec_resolve_from_namespace_ex(p, name, name_len, &exe_size,
                                                        &exe_pheno_linux, NULL);
-    if (!exe) {
-        sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -1;
-    }
+    if (!exe)                                          return -1;
 
     struct spawn_with_fds_args *sa = kmalloc(sizeof(*sa), KP_ZERO);
     if (!sa) {
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
         return -1;
     }
     sa->exe        = exe;
     sa->exe_size   = exe_size;
     sa->exe_pheno_linux = exe_pheno_linux;
-    sa->fd_count   = fd_count;
     sa->perm_flags = perm_flags;
-    for (u32 i = 0; i < fd_count; i++) {
-        sa->spoors[i] = bumped[i];
-        sa->rights[i] = bumped_rights[i];
-    }
 
-    int pid = rfork_with_caps(RFPROC, sys_spawn_with_fds_thunk, sa, cap_mask);
+    const struct handle_endowment files =
+        spawn_files(p, fds, fd_count, p->principal_id, p->page_budget);
+    const struct proc_birth birth = { .files = &files };
+    int pid = rfork_spawn_under(RFPROC, sys_spawn_with_fds_thunk, sa, cap_mask, &birth);
     if (pid < 0) {
         kfree(sa);
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -1;
     }
     return pid;
 }
@@ -10650,11 +10981,6 @@ static void spawn_allowance_copy(struct spawn_allowance *dst,
 struct spawn_full_argv_args {
     struct Spoor  *exe;        // REVENANT R-4: pinned executable; thunk clunks it
     size_t         exe_size;
-    u32            fd_count;
-    struct Spoor  *spoors[SYS_SPAWN_MAX_FDS];
-    // R15 F231: rights captured at spawn time so the child's install
-    // preserves I-6 (rights monotonically reduce on transfer).
-    rights_t       rights[SYS_SPAWN_MAX_FDS];
     u32            perm_flags;
     // argv ownership — kmalloc'd kernel buffer; the thunk passes it to
     // exec_setup_with_argv, then kfree's at the END (only after the
@@ -10729,13 +11055,16 @@ _Static_assert((SPAWN_EXT_FLAGS_ALL & (SPAWN_EXT_ACCOUNT - 1u)) ==
                    (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV),
                "a tail below SPAWN_EXT_ACCOUNT: add its size to the account tail's offset "
                "in sys_spawn_full_argv_handler");
+_Static_assert((SPAWN_EXT_FLAGS_ALL & (SPAWN_EXT_ROOT - 1u)) ==
+                   (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT),
+               "a tail below SPAWN_EXT_ROOT: add its size to the root tail's offset "
+               "in sys_spawn_full_argv_handler");
 
 __attribute__((noreturn))
 static void sys_spawn_full_argv_thunk(void *arg) {
     struct spawn_full_argv_args *sa = (struct spawn_full_argv_args *)arg;
     struct Spoor *exe     = sa->exe;
     size_t  exe_size      = sa->exe_size;
-    u32     fd_count      = sa->fd_count;
     u32     perm_flags    = sa->perm_flags;
     char   *argv_data     = sa->argv_data;
     u32     argv_data_len = sa->argv_data_len;
@@ -10753,12 +11082,6 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     char    name[SYS_SPAWN_NAME_MAX + 1];
     for (u32 i = 0; i < name_len; i++) name[i] = sa->name[i];
     name[name_len] = '\0';
-    struct Spoor *spoors_local[SYS_SPAWN_MAX_FDS];
-    rights_t      rights_local[SYS_SPAWN_MAX_FDS];
-    for (u32 i = 0; i < fd_count; i++) {
-        spoors_local[i] = sa->spoors[i];
-        rights_local[i] = sa->rights[i];
-    }
 
     struct Thread *t = current_thread();
     if (!t) extinction("sys_spawn_full_argv_thunk: no current_thread");
@@ -10777,7 +11100,6 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     bool cwd_ok = !sa->cwd_set || territory_setdot(p->territory, sa->cwd) == 0;
     kfree(sa);
     if (!cwd_ok) {
-        sys_spawn_unbump_fds(p, spoors_local, fd_count);
         spoor_clunk(exe);
         kfree(argv_data);
         exits("fail-cwd");
@@ -10877,32 +11199,11 @@ static void sys_spawn_full_argv_thunk(void *arg) {
                                   allowance.irq, allowance.irq_count,
                                   allowance.dma_max,
                                   allowance.pci, allowance.pci_count) != 0) {
-            // audit F2: no inherited fd is installed yet (the install loop is
-            // below), so the bumped spoor refs in spoors_local[] would leak --
-            // close all of them, mirroring the fail-fd-install arm's close of
-            // its un-installed range.
-            sys_spawn_unbump_fds(p, spoors_local, fd_count);
             spoor_clunk(exe);
             kfree(argv_data);
             exits("fail-allowance");
         }
     }
-
-    // Install inherited fds (same pattern as sys_spawn_with_fds_thunk).
-    u32 installed = 0;
-    for (u32 i = 0; i < fd_count; i++) {
-        hidx_t fd = handle_alloc(p, KOBJ_SPOOR, rights_local[i],
-                                 spoors_local[i]);
-        if (fd != (hidx_t)i) {
-            sys_spawn_unbump_fds(p, &spoors_local[i], fd_count - i);
-            spoor_clunk(exe);
-            kfree(argv_data);
-            exits("fail-fd-install");
-        }
-        (void)spoor_fd_drop(spoors_local[i]);   // the slot counts now
-        installed++;
-    }
-    (void)installed;
 
     u64 entry = 0, sp = 0;
     // #359/#360: preemptible fresh-thread exec; the c->lock holds are covered
@@ -10939,7 +11240,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         const struct spawn_identity *id,
         const struct spawn_allowance *want_allowance,
         u32 pheno_flags, u32 debug_flags, const char *cwd, struct Env *env,
-        struct MemoryAccount *account) {
+        struct MemoryAccount *account, bool root_set, struct Spoor *root) {
     if (!p)                                            return -1;
     if (!name)                                         return -1;
     if (name_len == 0 || name_len > SYS_SPAWN_NAME_MAX) return -1;
@@ -10972,12 +11273,6 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         if (nuls != argc)                              return -1;
     }
 
-    // Bump fds (same pattern as sys_spawn_with_fds_for_proc).
-    struct Spoor *bumped[SYS_SPAWN_MAX_FDS];
-    rights_t      bumped_rights[SYS_SPAWN_MAX_FDS];
-    if (sys_bump_inherit_fds(p, fds, fd_count, bumped, bumped_rights) != 0)
-        return -1;
-
     // #58 / REVENANT R-4: resolve + PIN the executable (was the whole-binary slurp).
     // section 13: also learn whether resolving `name` crossed an MPHENO_LINUX
     // mount -- the /viv/bin subtree phenotype channel (seeded, since Design D,
@@ -11004,17 +11299,13 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         exe = exec_resolve_from_namespace_ex(p, name, name_len,
                                              &exe_size, &exe_pheno_linux, &exe_err);
     }
-    if (!exe) {
-        sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -exe_err;
-    }
+    if (!exe)                                          return -exe_err;
 
     // Past the rfork a load's failure is a pid and an exit status, and this call has no
     // way left to say what the file is.
     int image_rc = exec_image_check(exe, exe_size);
     if (image_rc != 0) {
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
         return image_rc;
     }
 
@@ -11026,7 +11317,6 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         argv_data_copy = kmalloc(argv_data_len, 0);
         if (!argv_data_copy) {
             spoor_clunk(exe);
-            sys_spawn_unbump_fds(p, bumped, fd_count);
             return -1;
         }
         for (u32 i = 0; i < argv_data_len; i++) argv_data_copy[i] = argv_data[i];
@@ -11036,12 +11326,10 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     if (!sa) {
         if (argv_data_copy) kfree(argv_data_copy);
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
         return -1;
     }
     sa->exe           = exe;
     sa->exe_size      = exe_size;
-    sa->fd_count      = fd_count;
     sa->perm_flags    = perm_flags;
     sa->argv_data     = argv_data_copy;
     sa->argv_data_len = argv_data_len;
@@ -11078,21 +11366,21 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         sa->cwd_set = true;
     }
     sa->env = env;
-    for (u32 i = 0; i < fd_count; i++) {
-        sa->spoors[i] = bumped[i];
-        sa->rights[i] = bumped_rights[i];
-    }
 
     // A named environment: the child is born with none (RFCENVG), never with a
     // copy of the spawner's, and the thunk adopts `env` as its group.
     unsigned rf = RFPROC | (env ? (unsigned)RFCENVG : 0u);
-    int pid = rfork_spawn_under(rf, sys_spawn_full_argv_thunk, sa, cap_mask, held, account);
+    const struct handle_endowment files = spawn_files(
+        p, fds, fd_count, id && id->set ? id->principal_id : p->principal_id, eff_budget);
+    const struct proc_birth birth = {
+        .files = &files, .account = account, .held = held, .root_set = root_set, .root = root,
+    };
+    int pid = rfork_spawn_under(rf, sys_spawn_full_argv_thunk, sa, cap_mask, &birth);
     if (pid < 0) {
         kfree(sa);
         if (argv_data_copy) kfree(argv_data_copy);
         spoor_clunk(exe);
-        sys_spawn_unbump_fds(p, bumped, fd_count);
-        return -1;
+        return pid;
     }
     // 5f: the held spawn's synchronous return -- back only once the child has
     // loaded its image and parked before its first instruction (or died, or
@@ -11122,7 +11410,9 @@ static int sys_spawn_full_argv_with_perms_for_proc(
 // the cwd, and a malformed or oversized block answers env_from_block's errno and
 // leaves nothing to reap. `env_set` false: the child keeps rfork's copy. `account`
 // is what the SPAWN_EXT_ACCOUNT tail named, held by the caller across this call;
-// NULL: the spawner's. Every other refusal is -1.
+// NULL: the spawner's. `root_set` is the SPAWN_EXT_ROOT tail: the child's root is
+// `root`, a directory the caller holds across this call, or NULL for none. Every other
+// refusal is -1.
 VISIBLE_IF_KERNEL_TESTS
 int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         const char *name, size_t name_len,
@@ -11135,8 +11425,10 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
         const char *cwd, u32 cwd_len, u32 req_threads,
         bool env_set, const char *env_block, u32 env_len,
-        struct MemoryAccount *account) {
+        struct MemoryAccount *account, bool root_set, struct Spoor *root) {
     if (!p)                                             return -1;
+    // A cwd is resolved in the spawner's namespace, so it says nothing about the child's.
+    if (root_set && cwd)                                return -(int)T_E_INVAL;
     if (spawn_perm_grant_check(p, perm_flags) != 0)     return -1;
     // V-1b: unknown pheno bits reject (forward-compat); the known bit needs
     // NO grant gate -- a phenotype confers ABI shape, never authority (I-43),
@@ -11230,7 +11522,8 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
                                                       eff_threads,
                                                       eff_id, want_allowance,
                                                       pheno_flags, debug_flags,
-                                                      landed, env, account);
+                                                      landed, env, account,
+                                                      root_set, root);
     if (pid < 0) env_discard(env);  // a refused spawn never reached the child
     if (cwd_buf) kfree(cwd_buf);
     return pid;
@@ -11258,7 +11551,8 @@ int sys_spawn_full_argv_cwd_for_proc(struct Proc *p,
                                             supp_gid_count, want_allowance,
                                             req_budget, pheno_flags, debug_flags,
                                             cwd, cwd_len, req_threads,
-                                            /*env_set=*/false, NULL, 0u, NULL);
+                                            /*env_set=*/false, NULL, 0u, NULL,
+                                            /*root_set=*/false, NULL);
 }
 
 // No cwd tail (the child inherits the spawner's cwd).
@@ -11606,6 +11900,24 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         if (acct_ext.account_flags != 0)               return -1;   // the unknown-bits rule
     }
 
+    // SPAWN_EXT_ROOT: likewise.
+    struct sys_spawn_ext_root root_ext = { 0 };
+    const bool root_set = (req.ext_flags & SPAWN_EXT_ROOT) != 0;
+    if (root_set) {
+        u64 tail_va = req_va + sizeof(struct sys_spawn_args) +
+            ((req.ext_flags & SPAWN_EXT_CWD) ? sizeof(struct sys_spawn_ext_cwd) : 0u) +
+            ((req.ext_flags & SPAWN_EXT_THREADS) ? sizeof(struct sys_spawn_ext_threads) : 0u) +
+            ((req.ext_flags & SPAWN_EXT_ENV) ? sizeof(struct sys_spawn_ext_env) : 0u) +
+            (acct_set ? sizeof(struct sys_spawn_ext_account) : 0u);
+        if (!sys_validate_user_buf(tail_va, sizeof(root_ext)))
+            return -(s64)T_E_FAULT;
+        if (uaccess_copy_in(&root_ext, tail_va, sizeof(root_ext)) != 0)
+            return -(s64)T_E_FAULT;
+        if (root_ext.root_flags & ~SPAWN_ROOT_FLAGS_ALL) return -1; // the unknown-bits rule
+        if ((root_ext.root_flags & SPAWN_ROOT_NONE) && root_ext.root_fd != 0)
+            return -(s64)T_E_INVAL;
+    }
+
     // SPAWN_EXT_CWD: the tail directly after the record, read only when the
     // record announces it -- a caller that does not set the bit is never read
     // past its 104 bytes. Copied into a kmalloc'd buffer (the frame already
@@ -11712,7 +12024,25 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
             return acct_err;
         }
     }
-    s64 rc = (s64)sys_spawn_full_argv_env_for_proc(
+    struct Spoor *root = NULL;
+    s64 rc = 0;
+    if (root_set && !(root_ext.root_flags & SPAWN_ROOT_NONE)) {
+        struct Spoor *dir = sys_lookup_spoor(p, sys_hidx_arg(root_ext.root_fd), RIGHT_READ);
+        if (!dir)                              rc = -(s64)T_E_BADF;
+        else if (!(dir->qid.type & QTDIR)) {   // asked first: a pipe has no walk to fail with it
+            rc = -(s64)T_E_NOTDIR;
+            spoor_clunk(dir);
+        } else {
+            // The child walks from its root, and a 9P server lets nobody walk from an
+            // open file: the root is the same directory, not opened. No lookup: that
+            // would ask the spawner for search permission, and cross a mount on it.
+            int why = 0;
+            root = stalk_unopened(dir, &why);
+            if (!root)                             rc = -(s64)why;
+            spoor_clunk(dir);
+        }
+    }
+    if (rc == 0) rc = (s64)sys_spawn_full_argv_env_for_proc(
         p, name, (size_t)req.name_len,
         argv_kbuf, req.argv_data_len, req.argc,
         fds_kbuf, req.fd_count,
@@ -11726,7 +12056,9 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         cwd_kbuf, cwd_len,                // SPAWN_EXT_CWD: NULL == inherit
         req_threads,                      // SPAWN_EXT_THREADS: 0 == inherit
         env_set, env_kbuf, env_ext.env_len, // SPAWN_EXT_ENV: false == inherit
-        account);                         // SPAWN_EXT_ACCOUNT: NULL == the spawner's
+        account,                          // SPAWN_EXT_ACCOUNT: NULL == the spawner's
+        root_set, root);                  // SPAWN_EXT_ROOT: false == inherit
+    if (root) spoor_clunk(root);
     if (acct_set) handle_put(&acct_hh);
     if (argv_kbuf) kfree(argv_kbuf);
     if (env_kbuf) kfree(env_kbuf);
@@ -12203,7 +12535,7 @@ static s64 sys_rfork_core(struct exception_context *ctx, unsigned flags,
     int pid = (p && p->phenotype == PHENO_LINUX)
                   ? rfork_forked_with_caps(flags, &fc, CAP_ALL | CAP_ELEVATION_ONLY)
                   : rfork_forked(flags, &fc);
-    if (pid < 0) return -(s64)T_E_AGAIN;
+    if (pid < 0) return pid == -1 ? -(s64)T_E_AGAIN : (s64)pid;
 
     // Only the PARENT reaches here. The child never returns from this call at
     // all: it is a separate Thread whose first switch-in lands in
@@ -12380,7 +12712,7 @@ int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h) {
                              conn_spoor);
     if (ch < 0) {
         spoor_clunk(conn_spoor);   // → devsrv_close → srvconn_unref
-        return -1;
+        return (int)ch;
     }
     return (int)ch;
 }
@@ -12490,7 +12822,8 @@ int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
 }
 
 // The native twin of the phenotype's fcntl(F_SETFL, O_NONBLOCK): one helper
-// owns the flag word's lock-domain rules, so both front doors share them.
+// owns whose flag it is and the flag word's lock-domain rules, so both front doors
+// share them.
 static s64 sys_set_nonblock_handler(u64 fd, u64 on) {
     struct Thread *t = current_thread();
     if (!t || !t->proc || fd >= PROC_HANDLE_MAX || on > 1) return -T_E_INVAL;
@@ -12499,22 +12832,34 @@ static s64 sys_set_nonblock_handler(u64 fd, u64 on) {
 
 // Visible to the tests so they drive every gate with a synthetic Proc (the
 // sys_weft_share_for_proc shape). Both identity gates run BEFORE the claim:
-// the claim consumes the share, so a stranger must never reach it.
+// the claim consumes the share, so a stranger must never reach it. No
+// capability, a buffer over the DMA allowance and a revoke that wins the race
+// to the commit answer -T_E_ACCES, as does a caller that is not the seat
+// service; a handle that is not the service's connection answers -T_E_BADF;
+// a share that is unregistered, dead or another peer's answers -T_E_NOENT and
+// never says which; a share of an inadmissible kind answers -T_E_INVAL.
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id) {
-    if (!p || conn >= PROC_HANDLE_MAX || !proc_is_seat_service(p)) return -1;
-    if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0) return -1;
+    if (!p) return -T_E_INVAL;
+    if (!proc_is_seat_service(p)) return -T_E_ACCES;
+    if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0) return -T_E_ACCES;
+    if (conn >= PROC_HANDLE_MAX) return -T_E_BADF;
     struct srv_peer_info peer;
-    if (sys_srv_peer_for_proc(p, (hidx_t)conn, &peer) != 0 || !peer.alive) return -1;
+    if (sys_srv_peer_for_proc(p, (hidx_t)conn, &peer) != 0) return -T_E_BADF;
+    // A dead peer's share answers as an unregistered one would.
+    if (!peer.alive) return -T_E_NOENT;
     struct Burrow *v = weft_share_claim_from(share_id, peer.stripes);
-    if (!v) return -1;
+    if (!v) return -T_E_NOENT;
     // Never import device MMIO, queues, ANON, hostmem or trusted private DMA.
     // Only the kernel's two explicitly share-admissible pixel/BO kinds qualify.
     struct KObj_DMA *dma = v->type == BURROW_TYPE_DMA ? v->kobj_dma : NULL;
-    if (!dma || (!dma->weave && !dma->gpu_bo) ||
-            !allowance_permits(p, HW_RES_DMA, dma->size, 0)) {
+    if (!dma || (!dma->weave && !dma->gpu_bo)) {
         burrow_unref(v);
-        return -1;
+        return -T_E_INVAL;
+    }
+    if (!allowance_permits(p, HW_RES_DMA, dma->size, 0)) {
+        burrow_unref(v);
+        return -T_E_ACCES;
     }
     kobj_dma_ref(dma);
     hidx_t fd = allowance_handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, dma);
@@ -12525,7 +12870,7 @@ s64 sys_seat_import_for_proc(struct Proc *p, u64 conn, u64 share_id) {
 
 static s64 sys_seat_import_handler(u64 conn, u64 share_id) {
     struct Thread *t = current_thread();
-    if (!t || !t->proc) return -1;
+    if (!t || !t->proc) return -T_E_INVAL;
     return sys_seat_import_for_proc(t->proc, conn, share_id);
 }
 
@@ -12570,12 +12915,17 @@ static s64 sys_account_op(struct Proc *p, struct MemoryAccount *a, bool self, u6
 
     struct account_rec_hdr h;
     if (uaccess_copy_in(&h, rec_va, sizeof(h)) != 0)   return -(s64)T_E_FAULT;
-    if (h.version != ACCOUNT_VERSION || h.size != rec_size || h.flags != 0u || h.pad != 0u)
-        return -(s64)T_E_INVAL;
+    if (!account_rec_hdr_ok(op, rec_size, &h))         return -(s64)T_E_INVAL;
     if (h.incarnation == 0u && !self)                  return -(s64)T_E_INVAL;
     if (h.incarnation != 0u && h.incarnation != a->incarnation)
         return -(s64)T_E_STALE;
 
+    if (op == ACCOUNT_QUERY && rec_size == sizeof(struct account_query2)) {
+        struct account_query2 q;
+        account_query2_fill(a, &q);
+        if (uaccess_copy_out(rec_va, &q, sizeof(q)) != 0) return -(s64)T_E_FAULT;
+        return 0;
+    }
     if (op == ACCOUNT_QUERY) {
         struct account_query q;
         account_query_fill(a, &q);
@@ -12624,10 +12974,7 @@ static s64 sys_account_handler(u64 handle_raw, u64 op, u64 rec_va, u64 rec_size)
     struct Proc *p = t->proc;
     if (op < ACCOUNT_QUERY || op > ALLOCATE_FUNDED)    return -(s64)T_E_INVAL;
     if (op > ACCOUNT_SET_LIMITS)                       return -(s64)T_E_OPNOTSUPP;
-    const u64 want = op == ACCOUNT_QUERY ? sizeof(struct account_query)
-                   : op == ACCOUNT_CHILD ? sizeof(struct account_child_rec)
-                                         : sizeof(struct account_limits_rec);
-    if (rec_size != want)                              return -(s64)T_E_INVAL;
+    if (account_record_version(op, rec_size) == 0u)    return -(s64)T_E_INVAL;
 
     // A Proc's own account never changes while it runs, so its reference is held for this
     // call. The handle is the authority on any other, and no Proc holds its own: nobody
@@ -12880,8 +13227,8 @@ static s64 sys_console_episode_handler(u64 op) {
 // The getty (joey) hands this to /sbin/login as its tty (fd 0/1/2; the Unix
 // login-reads-the-tty model). devcons_read ignores the Spoor and drains the
 // global RX ring, so any opened handle is a valid console reader. Returns the
-// fd or -1;
-// on handle-table failure the Spoor ref taken by attach is released.
+// fd, -T_E_MFILE for a full handle table (the attach's Spoor ref released),
+// or -1.
 VISIBLE_IF_KERNEL_TESTS
 hidx_t sys_console_open_for_proc(struct Proc *p) {
     if (!p)                            return -1;
@@ -12896,7 +13243,7 @@ hidx_t sys_console_open_for_proc(struct Proc *p) {
     hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cs);
     if (fd < 0) {
         spoor_clunk(cs);
-        return -1;
+        return fd;
     }
     return fd;
 }
@@ -14287,8 +14634,9 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     // the number, and clunks the data Spoor, which frees M.
     if (addr_va != 0 && addrlen_va != 0) {
         u32 cap = 0;
+        // Byte-wise: the guest's addrlen pointer need not be aligned.
         if (!sys_validate_user_buf(addrlen_va, 4) ||
-            uaccess_load_u32(addrlen_va, &cap) != 0)
+            viv_load_u32(addrlen_va, &cap) != 0)
             goto fault_unwind;
 
         // If `remote` could not be read we still return the fd -- the peer is
@@ -14307,7 +14655,7 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
                 if (uaccess_store_u8(addr_va + i, sa[i]) != 0)
                     goto fault_unwind;
         }
-        if (uaccess_store_u32(addrlen_va, salen) != 0) goto fault_unwind;
+        if (viv_store_u32(addrlen_va, salen) != 0) goto fault_unwind;
     }
 
     handle_install_reserved(p, dh, KOBJ_SPOOR, dr, dsp, /*cloexec=*/false);
@@ -14882,166 +15230,188 @@ static s64 viv_wait4(u64 pid_u, u64 wstatus_va, u64 options, u64 rusage_va) {
     return (s64)reaped;
 }
 
-// writev (#150). The row the L-6c gate was blocked on -- busybox's `echo` writes
-// through it, so with no translator the shell ran perfectly and printed nothing.
+// writev (#150) and readv (N-5). One call is ONE transfer, as on Linux: the
+// entries are gathered into, or scattered from, one staging buffer around one
+// read or write of the file. An op per entry would let another writer's bytes
+// in between two entries of a pipe write that POSIX has atomic up to PIPE_BUF,
+// block a readv whose first entry took all a pipe held, and make several
+// messages of one on a file that keeps whole messages.
 //
-// LOOPS THE EXISTING BYTE-I/O CORE rather than growing a vectored one. Each
-// entry goes through sys_write_handler, which is the whole audited staging path
-// -- the weft fast-path, the CF-3 two-tier bounce, the SYS_RW_MAX clamp, the #100
-// errno translation -- so this function adds a decode and nothing else. A
-// vectored core would have had to reproduce all of it.
-//
-// TWO PASSES, and the reason is Linux's ERROR semantics rather than memory
-// safety. Linux validates the whole array up front (import_iovec) and answers
-// EINVAL/EFAULT having written NOTHING; a single-pass loop that validated entry
-// k just before writing it would leave entries 0..k-1 already written when it
-// found a bad one. Memory safety does not depend on this -- pass 2 re-validates
-// every buffer through sys_write_handler's own checks -- so the re-read is
-// benign: a peer thread rewriting the array between passes yields values that
-// are themselves validated before use, and the outcome degrades to a short
-// write, which is a legal writev result.
+// The array is walked TWICE, and the reason is Linux's ERROR semantics rather
+// than memory safety. Linux validates the whole array up front (import_iovec)
+// and answers EINVAL/EFAULT having moved NOTHING. Memory safety does not depend
+// on it: the second walk validates every address it touches again, so a peer
+// thread that rewrites the array in between gets a short transfer or EFAULT.
 //
 // The storage cost is O(1) deliberately. UIO_MAXIOV is 1024 and an iovec is 16
-// bytes, so buffering the array would want 16 KiB -- the entire kernel stack.
-static s64 viv_writev(u64 fd, u64 iov_va, u64 iovcnt_raw) {
-    u32 count = 0;
-    if (vivarium_writev_decide(iovcnt_raw, &count) != VIV_TRANSLATED)
+// bytes, so buffering the array would want 16 KiB, half the kernel stack.
+
+// The first walk. The ARRAY must lie wholly in the user half before any copy_in
+// of it: the uaccess fault-fixup recovers ONLY a user-half fault (exception.c,
+// the `fi.vaddr < UACCESS_USER_VA_TOP` gate), so a kernel-range iov_va does NOT
+// "land in the fixup" -- an unmapped one extincts the kernel (an unprivileged
+// DoS) and a mapped one reads kernel memory. One span check bounds every entry
+// in both walks: count <= VIV_UIO_MAXIOV makes count*16 <= 16 KiB (no overflow),
+// and sys_validate_user_buf rejects NULL, the wrap, and any span reaching
+// UACCESS_USER_VA_TOP. viv_sock_recvmsg guards the same class per-entry; Linux
+// import_iovec access_oks the whole array identically.
+static s64 viv_iov_admit(u64 iov_va, u64 iovcnt_raw, u32 *count, u64 *total) {
+    *total = 0;
+    if (vivarium_writev_decide(iovcnt_raw, count) != VIV_TRANSLATED)
         return -(s64)T_E_INVAL;
-
-    // A zero count still validates the fd -- Linux resolves the descriptor
-    // before it looks at the array, so writev(badfd, x, 0) is EBADF, not 0.
-    // Issuing the zero-length write reproduces that through the same core
-    // rather than by re-deriving the handle check here.
-    if (count == 0) return sys_write_handler(fd, 0, 0);
-
-    // The iovec ARRAY must lie wholly in the user half before any copy_in of
-    // it. The uaccess fault-fixup recovers ONLY a user-half fault
-    // (exception.c, the `fi.vaddr < UACCESS_USER_VA_TOP` gate), so a
-    // kernel-range iov_va does NOT "land in the fixup" -- an unmapped one
-    // extincts the kernel (an unprivileged DoS) and a mapped one reads kernel
-    // memory. One span check bounds every `ent` in both passes: count <=
-    // VIV_UIO_MAXIOV makes count*16 <= 16 KiB (no overflow), and
-    // sys_validate_user_buf rejects NULL, the wrap, and any span reaching
-    // UACCESS_USER_VA_TOP. viv_sock_recvmsg guards the same class per-entry;
-    // Linux import_iovec access_oks the whole array identically.
-    if (!sys_validate_user_buf(iov_va, (u64)count * sizeof(struct viv_linux_iovec)))
+    if (*count == 0) return 0;
+    if (!sys_validate_user_buf(iov_va, (u64)*count * sizeof(struct viv_linux_iovec)))
         return -(s64)T_E_FAULT;
-
-    // PASS 1 -- read and validate every entry, writing nothing.
-    u64 total = 0;
-    for (u32 i = 0; i < count; i++) {
+    for (u32 i = 0; i < *count; i++) {
         struct viv_linux_iovec kiov;
-        u64 ent = iov_va + (u64)i * sizeof(struct viv_linux_iovec);
         // copy_in rather than paired 32-bit loads: it handles an unaligned
-        // iov_va (a hostile guest is not obliged to pass an 8-aligned array,
-        // and Linux reads one regardless); the array's user-half range was
-        // validated just above, so a fault here is only an unmapped user page
-        // and lands cleanly in the fixup -> -EFAULT.
-        if (uaccess_copy_in(&kiov, ent, sizeof(kiov)) != 0) return -(s64)T_E_FAULT;
-        if (!vivarium_writev_accumulate(&total, kiov.len)) return -(s64)T_E_INVAL;
+        // iov_va, which a hostile guest may pass and Linux reads regardless.
+        if (uaccess_copy_in(&kiov, iov_va + (u64)i * sizeof(kiov), sizeof(kiov)) != 0)
+            return -(s64)T_E_FAULT;
+        if (!vivarium_writev_accumulate(total, kiov.len)) return -(s64)T_E_INVAL;
         // A zero-length entry names no memory, so it gets no range check --
         // Linux skips them, and sys_validate_user_buf would reject base==0.
         if (kiov.len != 0 && !sys_validate_user_buf(kiov.base, kiov.len))
             return -(s64)T_E_FAULT;
     }
-
-    // PASS 2 -- write, stopping at the first short or failing entry.
-    u64 written = 0;
-    for (u32 i = 0; i < count; i++) {
-        struct viv_linux_iovec kiov;
-        u64 ent = iov_va + (u64)i * sizeof(struct viv_linux_iovec);
-        if (uaccess_copy_in(&kiov, ent, sizeof(kiov)) != 0)
-            return (written > 0) ? (s64)written : -(s64)T_E_FAULT;
-
-        s64 wr = sys_write_handler(fd, kiov.base, kiov.len);
-
-        // POSIX: bytes already transferred WIN over a later error. Reporting the
-        // errno instead would tell the guest nothing was written when part of
-        // its data is gone -- the write is not undoable, so the count is the
-        // only honest answer once it is non-zero.
-        if (wr < 0) return (written > 0) ? (s64)written : wr;
-
-        written += (u64)wr;
-
-        // A short entry ends the call. This is also what bounds a single entry
-        // larger than SYS_RW_MAX: the core clamps, reports the clamped count,
-        // and the guest's libc reissues from where it stopped.
-        if ((u64)wr < kiov.len) break;
-    }
-    return (s64)written;
+    return 0;
 }
 
-// readv (65): the read twin of viv_writev above. git protocol v2 over smart-http
-// drives the transport through the helper's stateless-connect pipe, and the
-// parent reads that pipe with readv (musl's vectored read); with no translator
-// readv ENOSYSed and the v2 clone aborted SILENTLY right after it had read the
-// whole capability advertisement -- "reads the caps, writes nothing back" -- so
-// git could not issue ls-refs and fell over. v0's inline advertisement is read
-// with plain read(), which is why v0 clones and v2 did not.
+// A place in the guest's array: what is left of the entry it is in, and of the
+// entries after it.
+struct viv_iov_place {
+    u64 next_va;
+    u32 left;
+    u64 base;
+    u64 len;
+};
+
+// The second walk: move `n` bytes between `kbuf` and the guest's entries, on from
+// `at`. Returns how many moved. Fewer than `n` means that the array ended (a peer
+// shrank it), or, with *fault set, that an address did not answer.
+static u64 viv_iov_move(struct viv_iov_place *at, u8 *kbuf, u64 n, bool gather,
+                        bool *fault) {
+    u64 done = 0;
+    while (done < n) {
+        if (at->len == 0) {
+            struct viv_linux_iovec kiov;
+            if (at->left == 0) break;
+            if (uaccess_copy_in(&kiov, at->next_va, sizeof(kiov)) != 0) { *fault = true; break; }
+            at->next_va += sizeof(kiov);
+            at->left--;
+            at->base = kiov.base;
+            at->len  = kiov.len;
+            continue;
+        }
+        u64 m = at->len < n - done ? at->len : n - done;
+        if (!sys_validate_user_buf(at->base, m) ||
+            (gather ? uaccess_copy_in(kbuf + done, at->base, m)
+                    : uaccess_copy_out(at->base, kbuf + done, m)) != 0) {
+            *fault = true;
+            break;
+        }
+        at->base += m;
+        at->len  -= m;
+        done     += m;
+    }
+    return done;
+}
+
+// Both directions. POSIX: bytes already transferred WIN over a later error -- a
+// transfer is not undoable, so the count is the only honest answer once it is
+// non-zero.
 //
-// The mirror of writev is exact. readv and writev share the identical
-// iovec-array judgement -- Linux answers EINVAL for an iovcnt past UIO_MAXIOV or
-// negative, and for lengths summing past SSIZE_MAX, for BOTH -- so this reuses
-// vivarium_writev_decide / vivarium_writev_accumulate rather than cloning them
-// (the names carry writev only because it landed first, #150). Each entry
-// delegates to sys_read_handler, whose own sys_validate_user_buf guards the
-// COPY-OUT -- readv WRITES into the user's iovecs, so this is the getdents64 P0
-// class, and the guard lives in the callee exactly as writev's copy-IN validate
-// lives in sys_write_handler. Pass 1 range-checks every entry up front (Linux's
-// all-or-nothing EFAULT/EINVAL); pass 2 reads, and a short read ends the call --
-// the same first-short-op stop as writev, differing only in meaning (the source
-// is drained -- EOF or would-block -- where writev's sink was full), and POSIX's
-// bytes-transferred-win-over-a-later-error rule is identical.
+// A total past the staging buffer takes further rounds, each only after a full
+// one: a write goes on until all is sent, as Linux's does. A read goes round again
+// only on a seekable file, where it cannot wait for a peer with bytes in hand.
+// Entries may overlap, so the total says nothing of the memory behind it, and a
+// syscall is not preempted: the call has a limit of its own, as Linux's has
+// (MAX_RW_COUNT), and between rounds it yields and stops for a death.
+// noinline: 4 KiB of frame that viv_tier2's other arms must not carry.
+#define VIV_IOV_TOTAL_MAX ((u64)VIV_UIO_MAXIOV * SYS_RW_MAX)
+__attribute__((noinline))
+static s64 viv_iov_transfer(u64 fd, u64 iov_va, u32 count, u64 total, bool gather) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc)                              return -1;
+    struct Proc *p = t->proc;
+    struct rw_file f;
+    if (!sys_lookup_rw_file(p, sys_hidx_arg(fd), gather ? RIGHT_WRITE : RIGHT_READ, &f))
+        return -(s64)T_E_BADF;
+    struct Spoor *c = f.c;
+    if (total > VIV_IOV_TOTAL_MAX)                   total = VIV_IOV_TOTAL_MAX;
+
+    // CF-3 A: two-tier bounce (see sys_write_staged).
+    u8    stack_scratch[SYS_RW_STACK];
+    u8   *scratch = stack_scratch;
+    u64   room    = SYS_RW_STACK;
+    u64   asked   = total < SYS_RW_MAX ? total : SYS_RW_MAX;
+    u32   message = c->dev ? c->dev->whole_messages : 0;
+    if (!gather && message && asked > message) asked = message;     // see sys_read_handler
+    void *heap    = asked > SYS_RW_STACK ? sys_bounce_take(p, asked) : NULL;
+    if (heap) {
+        scratch = heap;
+        room    = asked;
+    } else if (asked > SYS_RW_STACK && message) {
+        spoor_clunk(c);
+        return -(s64)T_E_NOMEM;
+    }
+
+    struct viv_iov_place at = { .next_va = iov_va, .left = count };
+    bool again = gather || (c->dev && c->dev->seekable);
+    u64  done  = 0;
+    s64  r;
+    for (;;) {
+        u64  n     = total - done < room ? total - done : room;
+        bool fault = false;
+        if (gather) {
+            u64 got = viv_iov_move(&at, scratch, n, true, &fault);
+            r = fault ? -(s64)T_E_FAULT : rw_file_write(f, scratch, got, /*positioned=*/false, 0);
+            if (r > 0) done += (u64)r;
+        } else {
+            r = rw_file_read(f, scratch, n, /*positioned=*/false, 0);
+            if (r > 0) {
+                u64 put = viv_iov_move(&at, scratch, (u64)r, false, &fault);
+                done += put;
+                if (put < (u64)r) r = fault ? -(s64)T_E_FAULT : (s64)put;
+            }
+        }
+        if (r < 0 || (u64)r < n || !again || done >= total) break;
+        (void)sched_yield_hint();
+        if (thread_die_pending(t)) break;
+    }
+
+    spoor_clunk(c);
+    sys_bounce_give(p, heap, asked);
+    return done > 0 ? (s64)done : r;
+}
+
+// The row the L-6c gate was blocked on -- busybox's `echo` writes through it, so
+// with no translator the shell ran perfectly and printed nothing. An empty call
+// still validates the fd: Linux resolves the descriptor before it looks at the
+// array, so writev(badfd, x, 0) is EBADF, not 0.
+static s64 viv_writev(u64 fd, u64 iov_va, u64 iovcnt_raw) {
+    u32 count = 0;
+    u64 total = 0;
+    s64 rc = viv_iov_admit(iov_va, iovcnt_raw, &count, &total);
+    if (rc < 0)     return rc;
+    if (total == 0) return sys_write_handler(fd, 0, 0);
+    return viv_iov_transfer(fd, iov_va, count, total, /*gather=*/true);
+}
+
+// readv (65): git protocol v2 over smart-http drives the transport through the
+// helper's stateless-connect pipe, and the parent reads that pipe with readv
+// (musl's vectored read); with no translator readv ENOSYSed and the v2 clone
+// aborted SILENTLY right after it had read the whole capability advertisement.
+// v0's inline advertisement is read with plain read(), which is why v0 clones
+// and v2 did not. readv WRITES into the guest's entries, so viv_iov_move's range
+// check on each is the getdents64 P0's guard.
 static s64 viv_readv(u64 fd, u64 iov_va, u64 iovcnt_raw) {
     u32 count = 0;
-    if (vivarium_writev_decide(iovcnt_raw, &count) != VIV_TRANSLATED)
-        return -(s64)T_E_INVAL;
-
-    // A zero count still validates the fd (readv(badfd, x, 0) is EBADF, not 0):
-    // sys_read_handler's len==0 fast-path resolves the descriptor, same as writev.
-    if (count == 0) return sys_read_handler(fd, 0, 0);
-
-    // The iovec ARRAY must lie wholly in the user half before any copy_in of
-    // it -- see viv_writev: the uaccess fixup recovers only a user-half fault,
-    // so an unvalidated kernel-range iov_va extincts the kernel (an
-    // unprivileged DoS). One span check bounds every `ent` in both passes.
-    if (!sys_validate_user_buf(iov_va, (u64)count * sizeof(struct viv_linux_iovec)))
-        return -(s64)T_E_FAULT;
-
-    // PASS 1 -- read and validate every entry, reading nothing.
     u64 total = 0;
-    for (u32 i = 0; i < count; i++) {
-        struct viv_linux_iovec kiov;
-        u64 ent = iov_va + (u64)i * sizeof(struct viv_linux_iovec);
-        if (uaccess_copy_in(&kiov, ent, sizeof(kiov)) != 0) return -(s64)T_E_FAULT;
-        if (!vivarium_writev_accumulate(&total, kiov.len)) return -(s64)T_E_INVAL;
-        // A zero-length entry names no memory, so it gets no range check --
-        // Linux skips them, and sys_validate_user_buf would reject base==0.
-        if (kiov.len != 0 && !sys_validate_user_buf(kiov.base, kiov.len))
-            return -(s64)T_E_FAULT;
-    }
-
-    // PASS 2 -- read, stopping at the first short (drained) or failing entry.
-    u64 nread = 0;
-    for (u32 i = 0; i < count; i++) {
-        struct viv_linux_iovec kiov;
-        u64 ent = iov_va + (u64)i * sizeof(struct viv_linux_iovec);
-        if (uaccess_copy_in(&kiov, ent, sizeof(kiov)) != 0)
-            return (nread > 0) ? (s64)nread : -(s64)T_E_FAULT;
-
-        s64 rd = sys_read_handler(fd, kiov.base, kiov.len);
-
-        // POSIX: bytes already read WIN over a later error, same as writev.
-        if (rd < 0) return (nread > 0) ? (s64)nread : rd;
-
-        nread += (u64)rd;
-
-        // A short read (incl. rd==0 EOF) ends the call: the source had no more,
-        // and this also bounds a single entry larger than SYS_RW_MAX (the core
-        // clamps and the guest's libc reissues from where it stopped).
-        if ((u64)rd < kiov.len) break;
-    }
-    return (s64)nread;
+    s64 rc = viv_iov_admit(iov_va, iovcnt_raw, &count, &total);
+    if (rc < 0)     return rc;
+    if (total == 0) return sys_read_handler(fd, 0, 0);
+    return viv_iov_transfer(fd, iov_va, count, total, /*gather=*/false);
 }
 
 // C2-k1b: emit one "+name "/"-name " token of the consctl grammar. Returns the
@@ -15130,7 +15500,10 @@ static s64 viv_ioctl_cons(struct Proc *p, enum viv_ioctl_op op, u64 argp) {
         // proc, and every proc after a SAK (owner=NULL), is refused -- so a
         // lingering phenotype cannot flip ECHO on during corvus's trusted
         // passphrase prompt. Checked BEFORE any argp access (early, cheap reject).
-        if (!proc_console_owner_in_session(p))               return -(s64)T_E_PERM;
+        // A confined Proc is in its parent's session, and controls no terminal
+        // (BROWSER-IPC-DESIGN 10.2).
+        if (!proc_console_owner_in_session(p) || proc_confined(p))
+            return -(s64)T_E_PERM;
         struct viv_linux_termios tio;
         if (!sys_validate_user_buf(argp, sizeof(tio)))       return -(s64)T_E_FAULT;
         if (uaccess_copy_in(&tio, argp, sizeof(tio)) != 0)   return -(s64)T_E_FAULT;
@@ -15408,7 +15781,7 @@ static struct Spoor *viv_mutation_parent(struct Proc *p, u64 path_va,
     leaf_scratch[leaf_len] = '\0';
 
     struct Spoor *root = territory_root_ref(p->territory);
-    if (!root)                   { *err_out = -(s64)T_E_INVAL;  return NULL; }
+    if (!root)                   { *err_out = -(s64)T_E_NOENT;  return NULL; }
     // STALK_REMOVE (UM-7 F3): a union parent resolves to the mount point
     // UNCROSSED; *is_union_out then tells the caller to select the member that
     // HOLDS the leaf (viv_union_member), not member 0 / the MCREATE member. The
@@ -15844,6 +16217,13 @@ static s64 viv_mmap(struct Proc *p, const u64 *args) {
         // Linux reads the fd through fget(unsigned int).
         sp = sys_get_mapping_spoor(p, (u64)(u32)a[4], &readable, &writable);
         if (!sp)                                     return -(s64)T_E_BADF;
+        // ksys_mmap_pgoff, right after fget and before do_mmap asks anything:
+        // MAP_HUGETLB through a file that is not hugetlbfs is EINVAL, and no
+        // file here is (/dev/zero included).
+        if ((u32)a[3] & (u32)VIV_MAP_HUGETLB) {
+            spoor_clunk(sp);
+            return -(s64)T_E_INVAL;
+        }
     }
     if (a[1] == 0) {
         if (sp) spoor_clunk(sp);
@@ -15907,12 +16287,15 @@ static s64 viv_mmap(struct Proc *p, const u64 *args) {
             return mmap_fixed_file_body(p, sp, a[0], length, prot, a[5]);
         }
         // A shape no arm serves (read-write private without MAP_FIXED, shared).
-        // do_mmap's file branch switches on the map type before it asks
+        // do_mmap finds the window (__get_unmapped_area: ENOMEM for a length no
+        // window holds) before its file branch, as the anonymous side below
+        // does. The file branch switches on the map type before it asks
         // FMODE_READ, and a type that is not shared, shared-validate or
         // private is EINVAL whatever the descriptor (round 34 F5). Past that,
         // an unreadable descriptor is EACCES in every served type, as Linux;
         // a readable one is declined.
         spoor_clunk(sp);
+        if (a[1] > BURROW_RESERVE_MAX) return -(s64)T_E_NOMEM;
         u32 mtype = (u32)a[3] & (u32)VIV_MAP_TYPE;
         if (mtype != (u32)VIV_MAP_SHARED && mtype != (u32)VIV_MAP_PRIVATE &&
             mtype != (u32)VIV_MAP_SHARED_VALIDATE)
@@ -16146,8 +16529,8 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // the destination lands in the member holding the source, not the
         // union's MCREATE member. Otherwise the source parent selects the member
         // holding oldleaf and a different-union / non-union dest selects its
-        // create target; spoor_rename_in_dirs's same-Dev guard then answers a
-        // genuine cross-member move as cross-server (EXDEV -> EINVAL).
+        // create target; spoor_rename_in_dirs's one-device guard then answers a
+        // genuine cross-member move EXDEV.
         bool same_union = od_union && nd_union &&
                           spoor_same_mount_identity(od_res, nd_res);
         struct Spoor *od = viv_union_member(p, od_res, od_union, oldleaf,
@@ -16179,12 +16562,11 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
         // for one load-bearing reason: Linux passes ONE argument, so x1 is
         // whatever the caller left there -- and SYS_FSYNC reads x1 as
         // datasync, so a T1 verbatim copy would let register garbage flip a
-        // full fsync into data-only, a silent wrong answer. DEGRADATION
-        // (documented, loud): the native core gates RIGHT_WRITE, so fsync
-        // on an O_RDONLY fd answers EBADF where Linux permits it (git
-        // fsyncs directory fds when core.fsync is enabled; milestone A runs
-        // core.fsync=none). Relaxing the native gate is an ABI change --
-        // signoff-gated, not this chunk's call to make silently.
+        // full fsync into data-only, a silent wrong answer. The native core
+        // takes either right (vote M22), so fsync on an O_RDONLY fd -- git
+        // fsyncs directory fds when core.fsync is enabled -- works as on
+        // Linux. An O_PATH fd syncs too, where Linux answers EBADF (vote
+        // M22a: corvus syncs its directories through navigation handles).
         // fsync/fdatasync(unsigned int fd).
         return sys_fsync_handler((u64)(u32)args[0],
                                  (linux_nr == VIV_LINUX_FDATASYNC) ? 1 : 0);
@@ -16464,7 +16846,10 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
 
         hidx_t        rd = -1, wr = -1;
         struct Spoor *rsp, *wsp;
-        if (sys_pipe_reserve(p, &rd, &wr, &rsp, &wsp) < 0) return -(s64)T_E_MFILE;
+        // A full table is EMFILE; a pipe that cannot be made is ENFILE, Linux's
+        // own answer when it cannot allocate one (create_pipe_files).
+        int rrc = sys_pipe_reserve(p, &rd, &wr, &rsp, &wsp);
+        if (rrc < 0) return rrc == -T_E_MFILE ? -(s64)T_E_MFILE : -(s64)T_E_NFILE;
 
         // THE COPY-OUT IS STILL FALLIBLE despite the range check above, which
         // only proves the VA band -- the page can be absent, read-only, or
@@ -18139,13 +18524,12 @@ static void syscall_native_switch(struct exception_context *ctx) {
         return;
 
     case SYS_PIPE: {
-        // sys_pipe_handler writes the read-end fd to *out_rd and the
-        // write-end fd to *out_wr on success. On error, returns -1 and
-        // both Spoors are clunked; ctx->regs[1] is unmodified.
+        // The read end in x0 and the write end in x1; on failure x0 is the errno
+        // and x1 is unmodified.
         u64 rd_fd = 0, wr_fd = 0;
         s64 rc = sys_pipe_handler(&rd_fd, &wr_fd);
         if (rc < 0) {
-            ctx->regs[0] = (u64)(s64)-1;
+            ctx->regs[0] = (u64)rc;
         } else {
             ctx->regs[0] = rd_fd;
             ctx->regs[1] = wr_fd;
@@ -18549,7 +18933,33 @@ static void syscall_native_switch(struct exception_context *ctx) {
             ctx->regs[4]);
         return;
 
-    // IM-1: the trusted EPISODE (IMPERIUM-DESIGN.md 11.3; I-27).
+    case SYS_HYPHA: {
+        // On failure x0 is the errno and x1 is unmodified, as SYS_PIPE's is.
+        struct Thread *t = current_thread();
+        hidx_t end[2];
+        s64 rc = sys_hypha_for_proc(t ? t->proc : NULL, ctx->regs[0], ctx->regs[1], end);
+        ctx->regs[0] = rc < 0 ? (u64)rc : (u64)end[0];
+        if (rc == 0) ctx->regs[1] = (u64)end[1];
+        return;
+    }
+
+    case SYS_WATERHOLE: {
+        struct Thread *t = current_thread();
+        ctx->regs[0] = (u64)sys_waterhole_for_proc(t ? t->proc : NULL, ctx->regs[0],
+                                                   ctx->regs[1]);
+        return;
+    }
+
+    case SYS_OFFER:
+        ctx->regs[0] = (u64)sys_offer_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2],
+                                              ctx->regs[3]);
+        return;
+
+    case SYS_CLAIM:
+        ctx->regs[0] = (u64)sys_claim_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2],
+                                              ctx->regs[3], ctx->regs[4]);
+        return;
+
     case SYS_SET_NONBLOCK:
         ctx->regs[0] = (u64)sys_set_nonblock_handler(ctx->regs[0], ctx->regs[1]);
         return;
@@ -18562,6 +18972,7 @@ static void syscall_native_switch(struct exception_context *ctx) {
         ctx->regs[0] = (u64)sys_trusted_seat_handler(ctx->regs[0], ctx->regs[1]);
         return;
 
+    // IM-1: the trusted EPISODE (IMPERIUM-DESIGN.md 11.3; I-27).
     case SYS_CONSOLE_EPISODE:
         ctx->regs[0] = (u64)sys_console_episode_handler(ctx->regs[0]);
         return;

@@ -13,25 +13,33 @@ mirrors:
   - usr/lib/libthyla-rs/src/account.rs
   - usr/lib/libthyla-rs/src/lib.rs
 created: 2026-11-03
-updated: 2026-11-04
+updated: 2026-12-15
 ---
 ## Layout / semantics
 
 **QUERY, CHILD and SET_LIMITS are live; the voucher operations are reserved.** The contract
-is `docs/SHARED-MEMORY-ACCOUNTING.md` sections 13 and 14. `SYS_ACCOUNT` is 140. The self
-selector is -1, sign-extended to the register. Version is 1. Amounts are bytes.
+is `docs/SHARED-MEMORY-ACCOUNTING.md` sections 13, 14 and 15. `SYS_ACCOUNT` is 140. The self
+selector is -1, sign-extended to the register. Every record is version 1 but the query's
+second, version 2 (operator vote M97, 2026-12-15). Amounts are bytes, but for the fid slots.
 
 The checks run in this order: `-EINVAL` for an operation outside 1 to 6; `-EOPNOTSUPP` for
-4 to 6; `-EINVAL` for a `rec_size` other than the operation's record; `-EACCES` for SET_LIMITS
-on the self selector; `-EBADF` for a handle that is not a `KOBJ_ACCOUNT`; `-EFAULT` for a record
-that is not memory the caller may read, and for QUERY and CHILD write, after which any part of
-it may have been written; `-EINVAL` for a wrong version, size, flags or pad, or an incarnation of 0
-on a handle, since 0 is taken only with the self selector; `-ESTALE` for an incarnation that is
-another account's (operator vote 76).
+4 to 6; `-EINVAL` for a `rec_size` other than the operation's records (QUERY's 168 or 192,
+CHILD's 32, SET_LIMITS's 56); `-EACCES` for SET_LIMITS on the self selector; `-EBADF` for a
+handle that is not a `KOBJ_ACCOUNT`; `-EFAULT` for a record that is not memory the caller may
+read, and for QUERY and CHILD write, after which any part of it may have been written; `-EINVAL`
+for a version other than the one that `rec_size` carries (QUERY's 1 at 168 and 2 at 192, so a
+version 2 in 168 bytes or a version 1 in 192 is refused), a header size other than `rec_size`,
+nonzero flags or pad, or an incarnation of 0 on a handle, since 0 is taken only with the self
+selector; `-ESTALE` for an incarnation that is another account's (operator vote 76).
 
 QUERY returns 0 and replaces the record. A class's `limit` is its nearest limit. `headroom`
 reads each class up to that limit and no further, and the pool only for a RAM class that met none, so it can
-overstate the room; `limiting` names the class of the tightest of those. CHILD returns the new handle, close-on-exec, with
+overstate the room; `limiting` names the class of the tightest of those. A version-2 query is
+answered in version 2: the version-1 record, its header saying version 2 and 192 bytes, then the
+fid triple, whose `used` is the 9P fid slots charged to the account and its descendants (a count,
+not bytes), `reserved` 0, and `limit` `ACCOUNT_LIMIT_NONE` while the count refuses nothing
+(SHARED-MEMORY-ACCOUNTING section 15). A version-1 query is answered in its 168 bytes and no
+byte past them. CHILD returns the new handle, close-on-exec, with
 rights read and write, and replaces the record: the header's incarnation is the parent's and
 `created` the child's. It answers `-ENOSPC` at depth 16, `-ENOMEM` with no pool or memory,
 `-EMFILE` with a full table, and `-EFAULT` having closed the handle when the record cannot be
@@ -51,14 +59,17 @@ All little-endian and aligned to eight. The header is 24 bytes: version, size, f
 (u32 at 0, 4, 8, 12), incarnation (u64 at 16). A class is 24: used, reserved, limit (u64).
 The query is 168: header, generation (u64 at 24), level and limiting (u32 at 32, 36),
 headroom, reclaim target, retained after exit, awaiting device (u64 at 40, 48, 56, 64),
-four classes at 72. The child record is 32: header, created (u64 at 24). The limits record
+four classes at 72. The version-2 query is 192: the version-1 query, then one class at 168
+for the fid slots; its version is `ACCOUNT_QUERY_VERSION2` and its record `struct
+account_query2` (libt's `T_ACCOUNT_QUERY_VERSION2` and `struct t_account_query2`,
+libthyla-rs's `ACCOUNT_QUERY_VERSION2` and `AccountQuery2`). The child record is 32: header, created (u64 at 24). The limits record
 is 56: header, four limits (u64 at 24). An outcome is 40: request id (u64 at 0), class and
 reason (u32 at 8, 12), requested, available, limiting account (u64 at 16, 24, 32).
 
 `tools/test-account-abi.py` compiles the real C headers to AArch64 ELF objects, extracts
 a constant section, and compares it and a Rust build of the standalone `account` module
-with one byte record packed by hand. The C fixture names its fields, and no field is left
-zero, so a swap of two like fields shows. This checks numbers and layout, not behaviour.
+with one byte record packed by hand, both query versions in it. The C fixture names its
+fields, and no field is left zero, so a swap of two like fields shows. This checks numbers and layout, not behaviour.
 
 ## Change protocol
 

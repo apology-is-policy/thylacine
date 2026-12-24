@@ -8,7 +8,8 @@
 (* Pins ARCH §28 invariants:                                                *)
 (*                                                                         *)
 (*   I-2 — Capability set monotonically reduces (rfork only reduces).      *)
-(*   I-4 — Handles transfer between processes ONLY via 9P sessions.        *)
+(*   I-4 — A handle crosses between processes only at birth, or by offer   *)
+(*         and claim; no call places one in another process's table.       *)
 (*   I-5 — KObj_MMIO, KObj_IRQ, KObj_DMA cannot be transferred.            *)
 (*   I-6 — Handle rights monotonically reduce on transfer.                 *)
 (*                                                                         *)
@@ -16,7 +17,7 @@
 (* /srv/<name> connection Spoors (CORVUS-DESIGN.md §6) — is modeled as a  *)
 (* third, non-transferable kobj partition (SrvKObjs) alongside the hw     *)
 (* kobjs. It is non-transferable I-5-style (structural: not in TxKObjs,   *)
-(* so HandleDup / HandleTransferVia9P / RforkWithFds cannot move it). The *)
+(* so HandleDup / Offer / RforkWithFds cannot move it). The              *)
 (* WalkDerive action models /srv's own-Dev walk producing a structurally- *)
 (* KObj_Srv child Spoor; bug class BuggySrvWalkTx mints the child in the  *)
 (* transferable partition instead. Invariants WalkChildIsSrv +            *)
@@ -62,10 +63,10 @@
 (*   bits never granted to anyone violates this.                          *)
 (*                                                                         *)
 (*   Provenance per handle (`via` field): "orig" (kernel grant), "dup"   *)
-(*   (within proc), "9p" (transferred via 9P session), "direct" (BUGGY    *)
-(*   only — direct cross-proc transfer with no session). The state       *)
-(*   invariant `OnlyTransferVia9P` requires every handle to have via #   *)
-(*   "direct".                                                            *)
+(*   (within proc), "spawn" (at birth), "claim" (offered by another proc   *)
+(*   and claimed), "direct" (BUGGY only: a call put it there). The state   *)
+(*   invariant `CrossesOnlyByRule` requires every handle to have via #     *)
+(*   "direct".                                                             *)
 (*                                                                         *)
 (*   For non-transferable types: `origin_proc` is set at HandleAlloc and *)
 (*   preserved by all transfer paths. The state invariant                 *)
@@ -73,9 +74,10 @@
 (*   its origin_proc. A buggy hw-transfer puts a hw handle in a non-origin*)
 (*   proc.                                                                 *)
 (*                                                                         *)
-(*   Sessions are SUBSET (Procs \X Procs) — directional 9P session pairs.*)
-(*   Open and close as separate actions. Transfer-via-9P requires the    *)
-(*   session to be open. Buggy direct transfer skips the session.         *)
+(*   An offer waits for one proc until it is claimed or dropped. Which     *)
+(*   connection it waits on, who may claim it there, when it ends and who  *)
+(*   pays for it are specs/mycelium.tla; this model owns which KINDS of    *)
+(*   object may cross, and the rights ceiling.                             *)
 (*                                                                         *)
 (*   Process capabilities are modeled as proc_caps[p] \in SUBSET Caps.   *)
 (*   ReduceCaps lowers; BuggyCapsElevate raises. Each proc has an       *)
@@ -135,12 +137,23 @@
 (*                                unchanged by P5-corvus-srv.              *)
 (*   handles_account.cfg          AccountKObjs non-empty, all bug flags    *)
 (*                                FALSE — TLC proves AccountHandlesAtOrigin*)
-(*                                with a session open to carry it. The     *)
+(*                                on it. The                               *)
 (*                                main handles.cfg keeps AccountKObjs      *)
 (*                                empty, so its graph is unchanged.        *)
 (*   handles_buggy_account.cfg    BUGGY_ACCOUNT_TRANSFER=TRUE — counter-   *)
 (*                                example where an account's control       *)
 (*                                handle reaches a second proc.            *)
+(*   handles_offer.cfg            OfferKObjs non-empty, all bug flags      *)
+(*                                FALSE. In every other clean cfg it is    *)
+(*                                empty, and nothing is offered.           *)
+(*   handles_buggy_offer_any_device.cfg                                    *)
+(*                                BUGGY_OFFER_ANY_DEVICE=TRUE — an offer   *)
+(*                                of a device that has not opted in.       *)
+(*                                Caught by OffersOptIn.                   *)
+(*   handles_buggy_spawn_srv.cfg  BUGGY_SPAWN_SRV=TRUE — a child is born   *)
+(*                                with its parent's /srv connection, and   *)
+(*                                speaks as its parent. Caught by          *)
+(*                                SrvHandlesAtOrigin.                      *)
 (*   handles_buggy_srv_walk_tx.cfg                                         *)
 (*                                BUGGY_SRV_WALK_TX=TRUE — P5-corvus-srv   *)
 (*                                counterexample where a KObj_Srv handle   *)
@@ -158,9 +171,12 @@
 (*                        proc. ARCH §28 I-5 (KObj_MMIO/IRQ/DMA non-     *)
 (*                        transferable).                                   *)
 (*                                                                         *)
-(*   OnlyTransferVia9P  — every handle's via field is in {orig, dup, 9p}*)
-(*                        — never "direct". ARCH §28 I-4 (transfer only *)
-(*                        via 9P).                                          *)
+(*   CrossesOnlyByRule  — no handle's via field is "direct". ARCH §28 I-4: *)
+(*                        a handle crosses at birth or by a claim, and no  *)
+(*                        call places one in another proc's table.         *)
+(*                                                                         *)
+(*   OffersOptIn        — every waiting offer is of a kobj whose device    *)
+(*                        opted in. ARCH §28 I-4, §18.6.                   *)
 (*                                                                         *)
 (*   CapsCeiling        — every proc's caps \subseteq proc_ceiling[p]   *)
 (*                        (dynamic, set at Init for ProcRoot=Caps + at   *)
@@ -201,7 +217,8 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     Procs,                  \* set of process identifiers (>= 2)
-    TxKObjs,                \* SUBSET KObjs — transferable kobjs (Tx universe)
+    TxKObjs,                \* SUBSET KObjs — transferable kobjs (Tx universe): dup, and birth
+    OfferKObjs,             \* SUBSET TxKObjs — those whose device opted in to offer and claim
     HwKObjs,                \* SUBSET KObjs — hardware/non-transferable kobjs
     SrvKObjs,               \* SUBSET KObjs — /srv connection kobjs (KObj_Srv; non-transferable)
     AccountKObjs,           \* SUBSET KObjs — memory account control kobjs (KObj_Account; non-transferable)
@@ -221,7 +238,9 @@ CONSTANTS
     BUGGY_SPAWN_FDS_ELEVATE,\* R15-c F232: enables BuggySpawnFdsElevate (spawn-with-fds installs child rights > parent slot rights)
     BUGGY_RFORK_HOSTOWNER,  \* P5-hostowner: enables BuggyRforkNoStrip (rfork omits the elevation-only-cap strip)
     BUGGY_SRV_WALK_TX,      \* P5-corvus-srv: enables BuggySrvWalkTx (KObj_Srv walk-child minted transferable)
-    BUGGY_ACCOUNT_TRANSFER  \* MM-1c: enables BuggyAccountTransfer (an account's control crosses to another proc)
+    BUGGY_ACCOUNT_TRANSFER, \* MM-1c: enables BuggyAccountTransfer (an account's control crosses to another proc)
+    BUGGY_OFFER_ANY_DEVICE, \* an offer does not ask whether the device opted in
+    BUGGY_SPAWN_SRV         \* enables BuggySpawnSrv (a child is born with a /srv connection)
 
 KObjs == TxKObjs \cup HwKObjs \cup SrvKObjs \cup AccountKObjs
 
@@ -230,6 +249,7 @@ ASSUME Cardinality(KObjs) >= 1
 ASSUME Cardinality(Rights) >= 2
 ASSUME RightTransfer \in Rights
 ASSUME CapHwCreate \in Caps
+ASSUME OfferKObjs \subseteq TxKObjs
 ASSUME TxKObjs \cap HwKObjs = {}
 ASSUME TxKObjs \cap SrvKObjs = {}
 ASSUME HwKObjs \cap SrvKObjs = {}
@@ -248,6 +268,8 @@ ASSUME BUGGY_SPAWN_FDS_ELEVATE \in BOOLEAN
 ASSUME BUGGY_RFORK_HOSTOWNER \in BOOLEAN
 ASSUME BUGGY_SRV_WALK_TX \in BOOLEAN
 ASSUME BUGGY_ACCOUNT_TRANSFER \in BOOLEAN
+ASSUME BUGGY_OFFER_ANY_DEVICE \in BOOLEAN
+ASSUME BUGGY_SPAWN_SRV \in BOOLEAN
 ASSUME CapHostowner \in Caps
 ASSUME CapHostowner # CapHwCreate
 
@@ -283,15 +305,15 @@ InitialCapsOf(p) == IF p = ProcRoot THEN Caps \ ElevationOnly ELSE {}
 (*                                                                         *)
 (*   "orig"   — kernel grant via HandleAlloc.                             *)
 (*   "dup"    — duplicated within the proc via HandleDup.                 *)
-(*   "9p"     — transferred via a 9P session (HandleTransferVia9P).       *)
+(*   "claim"  — offered by another proc and claimed (Offer, Claim).       *)
 (*   "spawn"  — installed at spawn-with-fds time (RforkWithFds; R15-c).   *)
 (*   "walk"   — derived by walking a KObj_Srv handle (WalkDerive).        *)
-(*   "direct" — BUGGY only: cross-proc transfer with no session.          *)
+(*   "direct" — BUGGY only: a call put it in another proc's table.        *)
 (***************************************************************************)
 HandleRecord == [kobj : KObjs,
                  rights : SUBSET Rights,
                  origin_proc : Procs,
-                 via : {"orig", "dup", "9p", "spawn", "walk", "direct"}]
+                 via : {"orig", "dup", "claim", "spawn", "walk", "direct"}]
 
 (***************************************************************************)
 (* SpawnInherit ghost record: persists the parent's rights AT THE TIME a   *)
@@ -300,16 +322,19 @@ HandleRecord == [kobj : KObjs,
 (***************************************************************************)
 SpawnInherit == [child : Procs, kobj : KObjs, parent_rights : SUBSET Rights]
 
+\* A waiting offer: what `to` may claim, and with which rights at most.
+OfferRecord == [to : Procs, kobj : KObjs, rights : SUBSET Rights, origin_proc : Procs]
+
 VARIABLES
     handles,        \* [Procs -> SUBSET HandleRecord]
     origin_rights,  \* [KObjs -> SUBSET Rights] — set at first alloc
     kobjs_alive,    \* SUBSET KObjs — kobjs that have been HandleAlloc'd
     proc_caps,      \* [Procs -> SUBSET Caps]
     proc_ceiling,   \* [Procs -> SUBSET Caps] — P4-Ic3 dynamic cap ceiling
-    sessions,       \* SUBSET (Procs \X Procs) — directional 9P session pairs
+    offers,         \* SUBSET OfferRecord — offered and not yet claimed or dropped
     spawn_inherits  \* SUBSET SpawnInherit — R15-c F232 ghost ledger
 
-vars == <<handles, origin_rights, kobjs_alive, proc_caps, proc_ceiling, sessions, spawn_inherits>>
+vars == <<handles, origin_rights, kobjs_alive, proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 TypeOk ==
     /\ handles \in [Procs -> SUBSET HandleRecord]
@@ -317,13 +342,13 @@ TypeOk ==
     /\ kobjs_alive \subseteq KObjs
     /\ proc_caps \in [Procs -> SUBSET Caps]
     /\ proc_ceiling \in [Procs -> SUBSET Caps]
-    /\ sessions \subseteq (Procs \X Procs)
+    /\ offers \subseteq OfferRecord
     /\ spawn_inherits \subseteq SpawnInherit
 
 (***************************************************************************)
 (* Init: no kobjs alive; no handles; origin_rights all-empty placeholder; *)
 (* proc_caps initialized per InitialCapsOf; proc_ceiling matches initial  *)
-(* caps (ProcRoot=Caps universe, non-root=empty); no 9P sessions open;    *)
+(* caps (ProcRoot=Caps universe, non-root=empty); nothing offered;        *)
 (* no spawn-fd inheritances recorded.                                      *)
 (***************************************************************************)
 Init ==
@@ -332,7 +357,7 @@ Init ==
     /\ kobjs_alive = {}
     /\ proc_caps = [p \in Procs |-> InitialCapsOf(p)]
     /\ proc_ceiling = [p \in Procs |-> InitialCapsOf(p)]
-    /\ sessions = {}
+    /\ offers = {}
     /\ spawn_inherits = {}
 
 (***************************************************************************)
@@ -367,7 +392,7 @@ HandleAlloc(p, k, granted) ==
                                                   rights |-> granted,
                                                   origin_proc |-> p,
                                                   via |-> "orig"]}]
-    /\ UNCHANGED <<proc_caps, proc_ceiling, sessions, spawn_inherits>>
+    /\ UNCHANGED <<proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* HandleClose(p, h) — releases h from p's table.                         *)
@@ -379,7 +404,7 @@ HandleAlloc(p, k, granted) ==
 HandleClose(p, h) ==
     /\ h \in handles[p]
     /\ handles' = [handles EXCEPT ![p] = @ \ {h}]
-    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, sessions, spawn_inherits>>
+    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* HandleDup(p, h, new_rights) — creates a fresh handle in p's table     *)
@@ -407,7 +432,7 @@ HandleDup(p, h, new_rights) ==
                                                   rights |-> new_rights,
                                                   origin_proc |-> h.origin_proc,
                                                   via |-> "dup"]}]
-    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, sessions, spawn_inherits>>
+    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* BuggyDupElevate(p, h, new_rights) — bug class: dup creates a handle  *)
@@ -429,97 +454,73 @@ BuggyDupElevate(p, h, new_rights) ==
                                                   rights |-> new_rights,
                                                   origin_proc |-> h.origin_proc,
                                                   via |-> "dup"]}]
-    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, sessions, spawn_inherits>>
+    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
-(* OpenSession / CloseSession — 9P session lifecycle modeled abstractly. *)
-(* v1.0 P2-F has no 9P client (Phase 4); the spec models the abstract    *)
-(* precondition that transfer requires session connectivity.              *)
+(* Offer(src, dst, h, new_rights) — src offers h's kobj to dst with at     *)
+(* most the rights it holds. src keeps its handle. Preconditions: h may be *)
+(* passed on (RightTransfer), and the kobj's device opted in.              *)
 (*                                                                         *)
-(* Sessions are directional (src -> dst); the receiver's policy is        *)
-(* enforced at the destination's side per ARCH §18.6.                      *)
+(* Claim(dst, o, new_rights) — dst takes a waiting offer into its own      *)
+(* table with at most the rights offered. It is dst's act: nothing enters  *)
+(* a table by another proc's.                                              *)
+(*                                                                         *)
+(* Drop(o) — the offer ends unclaimed, for any of the reasons in           *)
+(* mycelium.tla.                                                           *)
 (***************************************************************************)
-OpenSession(src, dst) ==
-    /\ src # dst
-    /\ <<src, dst>> \notin sessions
-    /\ sessions' = sessions \cup {<<src, dst>>}
-    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, proc_caps, proc_ceiling, spawn_inherits>>
-
-CloseSession(src, dst) ==
-    /\ <<src, dst>> \in sessions
-    /\ sessions' = sessions \ {<<src, dst>>}
-    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, proc_caps, proc_ceiling, spawn_inherits>>
-
-(***************************************************************************)
-(* HandleTransferVia9P(src, dst, h, new_rights) — copies h from src to   *)
-(* dst over an open 9P session, with possibly reduced rights.             *)
-(*                                                                         *)
-(* Preconditions (the policy):                                             *)
-(*   1. h's kobj IS transferable (h.kobj \in TxKObjs).                    *)
-(*   2. RightTransfer \in h.rights (the holder explicitly granted        *)
-(*      transfer permission).                                               *)
-(*   3. The directional session <<src, dst>> is open.                     *)
-(*   4. new_rights \subseteq h.rights (monotonic reduce).                 *)
-(*   5. new_rights # {}.                                                   *)
-(*                                                                         *)
-(* The destination's handle has via="9p"; origin_proc preserved.          *)
-(*                                                                         *)
-(* Maps to `kernel/handle.c::handle_transfer_via_9p` (P2-Fc impl;        *)
-(* Phase 4 wires the actual 9P payload).                                   *)
-(***************************************************************************)
-HandleTransferVia9P(src, dst, h, new_rights) ==
+Offer(src, dst, h, new_rights) ==
     /\ src # dst
     /\ h \in handles[src]
-    /\ h.kobj \in TxKObjs
+    /\ h.kobj \in OfferKObjs \/ (BUGGY_OFFER_ANY_DEVICE /\ h.kobj \in TxKObjs)
     /\ RightTransfer \in h.rights
-    /\ <<src, dst>> \in sessions
     /\ new_rights \subseteq h.rights
     /\ new_rights # {}
-    /\ handles' = [handles EXCEPT ![dst] = @ \cup {[kobj |-> h.kobj,
+    /\ offers' = offers \cup {[to |-> dst, kobj |-> h.kobj, rights |-> new_rights,
+                                origin_proc |-> h.origin_proc]}
+    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, proc_caps, proc_ceiling, spawn_inherits>>
+
+Claim(dst, o, new_rights) ==
+    /\ o \in offers /\ o.to = dst
+    /\ new_rights \subseteq o.rights
+    /\ new_rights # {}
+    /\ offers' = offers \ {o}
+    /\ handles' = [handles EXCEPT ![dst] = @ \cup {[kobj |-> o.kobj,
                                                     rights |-> new_rights,
-                                                    origin_proc |-> h.origin_proc,
-                                                    via |-> "9p"]}]
-    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, sessions, spawn_inherits>>
+                                                    origin_proc |-> o.origin_proc,
+                                                    via |-> "claim"]}]
+    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, spawn_inherits>>
+
+Drop(o) ==
+    /\ offers' = offers \ {o}
+    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, proc_caps, proc_ceiling, spawn_inherits>>
 
 (***************************************************************************)
-(* BuggyHwTransfer(src, dst, h, new_rights) — bug class: a hardware-typed*)
-(* handle is transferred over 9P.                                          *)
+(* BuggyHwTransfer(src, dst, h, new_rights) — bug class: a hardware-typed  *)
+(* handle crosses to another proc, offer and claim in one step. The one    *)
+(* predicate that every crossing path asks (ARCH 18.3) refuses the hw      *)
+(* kinds; a buggy variant would let one through.                           *)
 (*                                                                         *)
-(* The handle_transfer_via_9p switch in §18.3 has NO code path for       *)
-(* KObj_MMIO / KObj_IRQ / KObj_DMA / KObj_Interrupt. A buggy variant     *)
-(* would add a case for one of those. The spec models this as a separate*)
-(* action that fires when h.kobj IS in HwKObjs.                           *)
-(*                                                                         *)
-(* Caught by HwHandlesAtOrigin invariant: a hw handle ends up at a       *)
-(* non-origin proc.                                                        *)
+(* Caught by HwHandlesAtOrigin: a hw handle ends up at a non-origin proc.  *)
 (***************************************************************************)
 BuggyHwTransfer(src, dst, h, new_rights) ==
     /\ BUGGY_HW_TRANSFER
     /\ src # dst
     /\ h \in handles[src]
     /\ h.kobj \in HwKObjs
-    /\ <<src, dst>> \in sessions
     /\ new_rights \subseteq h.rights
     /\ new_rights # {}
     /\ handles' = [handles EXCEPT ![dst] = @ \cup {[kobj |-> h.kobj,
                                                     rights |-> new_rights,
                                                     origin_proc |-> h.origin_proc,
-                                                    via |-> "9p"]}]
-    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, sessions, spawn_inherits>>
+                                                    via |-> "claim"]}]
+    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
-(* BuggyDirectTransfer(src, dst, h, new_rights) — bug class: a syscall  *)
-(* exists that transfers a handle from src to dst without going through  *)
-(* a 9P session.                                                          *)
+(* BuggyDirectTransfer(src, dst, h, new_rights) — bug class: a call by one *)
+(* proc places a handle in another's table. No offer, no transfer right,   *)
+(* and the other proc took no part.                                        *)
 (*                                                                         *)
-(* §18.1 subordination invariant: handles transfer between procs ONLY   *)
-(* via 9P. A direct-transfer syscall would break this. Buggy variant     *)
-(* marks the receiving handle's via="direct"; correct path uses "9p".    *)
-(*                                                                         *)
-(* No session precondition. No transfer-rights precondition. Just shovels*)
-(* the handle across.                                                      *)
-(*                                                                         *)
-(* Caught by OnlyTransferVia9P invariant.                                  *)
+(* Caught by CrossesOnlyByRule.                                            *)
 (***************************************************************************)
 BuggyDirectTransfer(src, dst, h, new_rights) ==
     /\ BUGGY_DIRECT_TRANSFER
@@ -531,7 +532,7 @@ BuggyDirectTransfer(src, dst, h, new_rights) ==
                                                     rights |-> new_rights,
                                                     origin_proc |-> h.origin_proc,
                                                     via |-> "direct"]}]
-    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, sessions, spawn_inherits>>
+    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* ReduceCaps(p, lost) — proc voluntarily drops capability bits.          *)
@@ -555,7 +556,7 @@ ReduceCaps(p, lost) ==
     /\ (CapHwCreate \in lost) =>
            ~(\E h \in handles[p] : h.kobj \in HwKObjs)
     /\ proc_caps' = [proc_caps EXCEPT ![p] = @ \ lost]
-    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, proc_ceiling, sessions, spawn_inherits>>
+    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* BuggyCapsElevate(p, gained) — bug class: rfork raises a proc's caps  *)
@@ -586,7 +587,7 @@ BuggyCapsElevate(p, gained) ==
     /\ gained \cap proc_caps[p] = {}
     /\ gained # {}
     /\ proc_caps' = [proc_caps EXCEPT ![p] = @ \cup gained]
-    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, proc_ceiling, sessions, spawn_inherits>>
+    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* BuggyHwDup(p, h, new_rights) — P4-Ib bug class: dup creates a second  *)
@@ -610,7 +611,7 @@ BuggyHwDup(p, h, new_rights) ==
                                                   rights |-> new_rights,
                                                   origin_proc |-> h.origin_proc,
                                                   via |-> "dup"]}]
-    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, sessions, spawn_inherits>>
+    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* BuggyHwOverlap(p, k, granted) — P4-Ib bug class: kernel allocates a   *)
@@ -648,7 +649,7 @@ BuggyHwOverlap(p, k, granted) ==
                                                   rights |-> granted,
                                                   origin_proc |-> p,
                                                   via |-> "orig"]}]
-    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, sessions, spawn_inherits>>
+    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* BuggyHwCreateNoCap(p, k, granted) — P4-Ib bug class: kernel grants a *)
@@ -676,7 +677,7 @@ BuggyHwCreateNoCap(p, k, granted) ==
                                                   rights |-> granted,
                                                   origin_proc |-> p,
                                                   via |-> "orig"]}]
-    /\ UNCHANGED <<proc_caps, proc_ceiling, sessions, spawn_inherits>>
+    /\ UNCHANGED <<proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* RforkWithCaps(parent, child, granted) — P4-Ic3 kernel-internal       *)
@@ -710,7 +711,7 @@ RforkWithCaps(parent, child, granted) ==
     \* later HostownerGrant on the child can confer one.
     /\ proc_ceiling' = [proc_ceiling EXCEPT ![child] = proc_caps[parent] \ ElevationOnly]
     /\ proc_caps' = [proc_caps EXCEPT ![child] = granted \ ElevationOnly]
-    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, sessions, spawn_inherits>>
+    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* HostownerGrant(p) — P5-hostowner. p is conferred the elevation-only     *)
@@ -734,7 +735,7 @@ HostownerGrant(p) ==
     /\ CapHostowner \notin proc_caps[p]
     /\ proc_caps' = [proc_caps EXCEPT ![p] = @ \cup {CapHostowner}]
     /\ proc_ceiling' = [proc_ceiling EXCEPT ![p] = @ \cup {CapHostowner}]
-    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, sessions, spawn_inherits>>
+    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* BuggyRforkElevate(parent, child, gained) — P4-Ic3 bug class: kernel  *)
@@ -763,7 +764,7 @@ BuggyRforkElevate(parent, child, gained) ==
     /\ ~(gained \subseteq proc_caps[parent])
     /\ proc_ceiling' = [proc_ceiling EXCEPT ![child] = proc_caps[parent]]
     /\ proc_caps' = [proc_caps EXCEPT ![child] = gained]
-    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, sessions, spawn_inherits>>
+    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* BuggyRforkNoStrip(parent, child, granted) — P5-hostowner bug class.     *)
@@ -794,36 +795,29 @@ BuggyRforkNoStrip(parent, child, granted) ==
     /\ handles[child] = {}
     /\ proc_ceiling' = [proc_ceiling EXCEPT ![child] = proc_caps[parent] \ ElevationOnly]
     /\ proc_caps' = [proc_caps EXCEPT ![child] = granted]
-    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, sessions, spawn_inherits>>
+    /\ UNCHANGED <<handles, origin_rights, kobjs_alive, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* RforkWithFds(parent, child, h, new_rights) — R15-c F232. Models the     *)
 (* SYS_SPAWN_WITH_FDS / SYS_SPAWN_FULL fd-inheritance pattern: parent's    *)
 (* handle h is replicated into child with rights == h.rights's subset.     *)
 (*                                                                         *)
-(* This is distinct from HandleTransferVia9P in three ways:                *)
+(* This is distinct from Offer and Claim in three ways:                    *)
 (*                                                                         *)
-(*   1. No session precondition. Spawn-with-fds is kernel-internal — the   *)
-(*      kernel inherits fds during rfork's thunk, no 9P round-trip. The    *)
-(*      I-4 invariant ("transfer only via 9P sessions") doesn't apply      *)
-(*      here because no inter-process boundary is crossed at the syscall   *)
-(*      surface — the kernel ITSELF acts as the trusted carrier (the same  *)
-(*      idiom POSIX exec uses for FD inheritance from one Proc image to    *)
-(*      the next).                                                          *)
-(*                                                                         *)
+(*   1. Nothing waits. Spawn-with-fds is kernel-internal: the child is     *)
+(*      born with the fds, which is I-4's other way to cross ("at birth"). *)
 (*   2. No RIGHT_TRANSFER precondition. Parent does not need to mark the   *)
 (*      slot as transferable — every slot in parent is eligible. (The      *)
 (*      orthogonal CAP_SPAWN gate at the syscall surface is not modeled    *)
 (*      here; capability gates are a separate concern from rights flow.)   *)
 (*                                                                         *)
-(*   3. Provenance via="spawn" (not "9p"). The SpawnFdsRightsMonotonic      *)
+(*   3. Provenance via="spawn" (not "claim"). The SpawnFdsRightsMonotonic      *)
 (*      invariant treats spawn-via handles specifically, cross-checking    *)
 (*      against the spawn_inherits ledger.                                  *)
 (*                                                                         *)
-(* Maps to `kernel/syscall.c::sys_bump_inherit_fds` + the spawn-with-fds   *)
-(* thunk's per-fd `handle_alloc` loop. The R15-a F231 fix made the         *)
-(* thunk use the PARENT'S CAPTURED slot rights (struct                     *)
-(* spawn_with_fds_args::rights[]) rather than hardcoded                    *)
+(* Maps to `kernel/handle.c::handle_table_endow`, which installs a spawn's *)
+(* files in the child's table before anybody can reach the child, each with *)
+(* the rights the PARENT'S slot has. The R15-a F231 fix replaced hardcoded *)
 (* RIGHT_READ|RIGHT_WRITE|RIGHT_TRANSFER; this spec action pins the same   *)
 (* discipline at the model level.                                          *)
 (*                                                                         *)
@@ -844,7 +838,7 @@ RforkWithFds(parent, child, h, new_rights) ==
     /\ spawn_inherits' = spawn_inherits \cup {[child |-> child,
                                                 kobj |-> h.kobj,
                                                 parent_rights |-> h.rights]}
-    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, sessions>>
+    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, offers>>
 
 (***************************************************************************)
 (* BuggySpawnFdsElevate(parent, child, h, fabricated_rights) — R15-c F232  *)
@@ -876,7 +870,26 @@ BuggySpawnFdsElevate(parent, child, h, fabricated_rights) ==
     /\ spawn_inherits' = spawn_inherits \cup {[child |-> child,
                                                 kobj |-> h.kobj,
                                                 parent_rights |-> h.rights]}
-    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, sessions>>
+    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, offers>>
+
+(***************************************************************************)
+(* BuggySpawnSrv(parent, child, h) — bug class: a child is born with its   *)
+(* parent's /srv connection. The service would see the parent's identity   *)
+(* while the child is speaking. dup and fork ask one predicate, which      *)
+(* refuses such a file; a spawn that does not ask it is this bug.          *)
+(*                                                                         *)
+(* Caught by SrvHandlesAtOrigin (handles_buggy_spawn_srv.cfg).             *)
+(***************************************************************************)
+BuggySpawnSrv(parent, child, h) ==
+    /\ BUGGY_SPAWN_SRV
+    /\ parent # child
+    /\ h \in handles[parent]
+    /\ h.kobj \in SrvKObjs
+    /\ handles' = [handles EXCEPT ![child] = @ \cup {[h EXCEPT !.via = "spawn"]}]
+    /\ spawn_inherits' = spawn_inherits \cup {[child |-> child,
+                                                kobj |-> h.kobj,
+                                                parent_rights |-> h.rights]}
+    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, offers>>
 
 (***************************************************************************)
 (* WalkDerive(p, h, k) — P5-corvus-srv. A KObj_Srv handle (a /srv/<name>   *)
@@ -904,7 +917,7 @@ WalkDerive(p, h, k) ==
                                                   rights |-> h.rights,
                                                   origin_proc |-> p,
                                                   via |-> "walk"]}]
-    /\ UNCHANGED <<proc_caps, proc_ceiling, sessions, spawn_inherits>>
+    /\ UNCHANGED <<proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* BuggySrvWalkTx(p, h, k) — P5-corvus-srv bug class. The walk of a        *)
@@ -914,7 +927,7 @@ WalkDerive(p, h, k) ==
 (* a /srv walk routed through `dev9p` rather than its own Dev so the       *)
 (* structural KObj_Srv stamping is lost.                                   *)
 (*                                                                         *)
-(* The consequence is a connection Spoor that 9P-transfers between Procs:  *)
+(* The consequence is a connection Spoor that can cross between Procs:     *)
 (* a client could hand its kernel-attested corvus connection to another   *)
 (* Proc, defeating C-22 (per-connection kernel-stamped identity). The      *)
 (* child handle has via="walk" but h.kobj \in TxKObjs.                     *)
@@ -933,7 +946,7 @@ BuggySrvWalkTx(p, h, k) ==
                                                   rights |-> h.rights,
                                                   origin_proc |-> p,
                                                   via |-> "walk"]}]
-    /\ UNCHANGED <<proc_caps, proc_ceiling, sessions, spawn_inherits>>
+    /\ UNCHANGED <<proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* BuggyAccountTransfer(src, dst, h, new_rights) — MM-1c bug class: the    *)
@@ -952,14 +965,13 @@ BuggyAccountTransfer(src, dst, h, new_rights) ==
     /\ src # dst
     /\ h \in handles[src]
     /\ h.kobj \in AccountKObjs
-    /\ <<src, dst>> \in sessions
     /\ new_rights \subseteq h.rights
     /\ new_rights # {}
     /\ handles' = [handles EXCEPT ![dst] = @ \cup {[kobj |-> h.kobj,
                                                     rights |-> new_rights,
                                                     origin_proc |-> h.origin_proc,
-                                                    via |-> "9p"]}]
-    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, sessions, spawn_inherits>>
+                                                    via |-> "claim"]}]
+    /\ UNCHANGED <<origin_rights, kobjs_alive, proc_caps, proc_ceiling, offers, spawn_inherits>>
 
 (***************************************************************************)
 (* Next: disjunction of all actions. \E ranges over actual handles in a  *)
@@ -971,10 +983,10 @@ Next ==
     \/ \E p \in Procs : \E h \in handles[p] : HandleClose(p, h)
     \/ \E p \in Procs : \E h \in handles[p] : \E nr \in SUBSET Rights : HandleDup(p, h, nr)
     \/ \E p \in Procs : \E h \in handles[p] : \E nr \in SUBSET Rights : BuggyDupElevate(p, h, nr)
-    \/ \E src \in Procs : \E dst \in Procs : OpenSession(src, dst)
-    \/ \E src \in Procs : \E dst \in Procs : CloseSession(src, dst)
     \/ \E src \in Procs : \E dst \in Procs : \E h \in handles[src] : \E nr \in SUBSET Rights :
-           HandleTransferVia9P(src, dst, h, nr)
+           Offer(src, dst, h, nr)
+    \/ \E dst \in Procs : \E o \in offers : \E nr \in SUBSET Rights : Claim(dst, o, nr)
+    \/ \E o \in offers : Drop(o)
     \/ \E src \in Procs : \E dst \in Procs : \E h \in handles[src] : \E nr \in SUBSET Rights :
            BuggyHwTransfer(src, dst, h, nr)
     \/ \E src \in Procs : \E dst \in Procs : \E h \in handles[src] : \E nr \in SUBSET Rights :
@@ -999,6 +1011,8 @@ Next ==
     \/ \E p \in Procs : \E h \in handles[p] : \E k \in KObjs : BuggySrvWalkTx(p, h, k)
     \/ \E src \in Procs : \E dst \in Procs : \E h \in handles[src] : \E nr \in SUBSET Rights :
            BuggyAccountTransfer(src, dst, h, nr)
+    \/ \E parent \in Procs : \E child \in Procs : \E h \in handles[parent] :
+           BuggySpawnSrv(parent, child, h)
 
 Spec == Init /\ [][Next]_vars
 
@@ -1019,6 +1033,11 @@ Spec == Init /\ [][Next]_vars
 StateConstraint ==
     /\ \A p \in Procs : Cardinality(handles[p]) <= 2
     /\ Cardinality(spawn_inherits) <= 2
+    /\ Cardinality(offers) <= 1
+
+\* For a cfg about transferable kobjs alone (handles_offer.cfg): nothing they do
+\* reads a capability, and the capability axis multiplies every state.
+CapsAtRest == proc_caps = [p \in Procs |-> InitialCapsOf(p)]
 
 (***************************************************************************)
 (* ============================== INVARIANTS ============================== *)
@@ -1046,10 +1065,18 @@ HwHandlesAtOrigin ==
         (h.kobj \in HwKObjs) => h.origin_proc = p
 
 (***************************************************************************)
-(* OnlyTransferVia9P — no handle has via="direct". ARCH §28 I-4.         *)
+(* CrossesOnlyByRule — no handle has via="direct": no call places a handle *)
+(* in another proc's table. ARCH §28 I-4.                                  *)
 (***************************************************************************)
-OnlyTransferVia9P ==
+CrossesOnlyByRule ==
     \A p \in Procs : \A h \in handles[p] : h.via # "direct"
+
+(***************************************************************************)
+(* OffersOptIn — only a kobj whose device opted in is ever offered. Every  *)
+(* claimed handle came from an offer, so it holds for those too. ARCH §28  *)
+(* I-4, §18.6.                                                             *)
+(***************************************************************************)
+OffersOptIn == \A o \in offers : o.kobj \in OfferKObjs
 
 (***************************************************************************)
 (* CapsCeiling — every proc's capabilities are a subset of its DYNAMIC   *)
@@ -1155,7 +1182,7 @@ WalkChildIsSrv ==
 (***************************************************************************)
 (* SrvHandlesAtOrigin — P5-corvus-srv. Every KObj_Srv handle is held by    *)
 (* its origin proc. KObj_Srv is in the non-transferable partition: it is   *)
-(* not in TxKObjs, so HandleDup / HandleTransferVia9P / RforkWithFds       *)
+(* not in TxKObjs, so HandleDup / Offer / RforkWithFds                     *)
 (* structurally cannot move it. This is the I-5-style statement for /srv   *)
 (* connection Spoors (ARCH §18.2). Proven structurally — parallels         *)
 (* HwHandlesAtOrigin; no bug class transfers a KObj_Srv handle, so it      *)
@@ -1168,7 +1195,7 @@ SrvHandlesAtOrigin ==
 (***************************************************************************)
 (* AccountHandlesAtOrigin — MM-1c. Every KObj_Account handle is held by    *)
 (* the proc that made it. Absent from KOBJ_KIND_TRANSFERABLE_MASK, it is   *)
-(* not in TxKObjs, so HandleDup / HandleTransferVia9P / RforkWithFds       *)
+(* not in TxKObjs, so HandleDup / Offer / RforkWithFds                     *)
 (* structurally cannot move it.                                            *)
 (***************************************************************************)
 AccountHandlesAtOrigin ==
@@ -1179,7 +1206,8 @@ Invariants ==
     /\ TypeOk
     /\ RightsCeiling
     /\ HwHandlesAtOrigin
-    /\ OnlyTransferVia9P
+    /\ CrossesOnlyByRule
+    /\ OffersOptIn
     /\ CapsCeiling
     /\ NoHwDup
     /\ HwResourceExclusive

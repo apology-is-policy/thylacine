@@ -1,29 +1,29 @@
 ---
 id: seam-pouch-sendmsg
 type: seam
-title: "`sendmsg`/`recvmsg`/`socketpair` stay ENOSYS"
+title: "`sendmsg`/`recvmsg` on a slot socket stay ENOSYS; no descriptor goes with a message"
 status: open
 surface: [sub-pouch-net]
 opened-by: chg-2026-06-18-net6a2-datacalls
 tracker: "#214"
 created: 2026-08-01
-updated: 2026-08-01
+updated: 2026-12-22
 ---
 ## Owed
 
-The scatter-gather + ancillary-data (cmsg) surface has no pouch arm: a
-tagged fd falls through to the seam sentinel and answers `ENOSYS`
-(fail-closed -- the tag never reaches a kernel syscall). `socketpair`
-likewise.
+`socketpair` and `sendmsg` / `recvmsg` on its ends landed with Pouch 0073. Two parts remain:
 
-Deliberately not half-built: a single-iovec, no-cmsg `sendmsg` would be
-the very half-feature the net-5 disposition warned against, and no v1.0
-in-VM consumer needs one.
+- On a tagged fd (AF_INET, or an AF_UNIX client) both answer `ENOSYS`, fail-closed: the tag
+  never reaches a kernel syscall.
+- `SCM_RIGHTS` is `EOPNOTSUPP` everywhere.
 
 ## The lift
 
-`sendmsg`/`recvmsg` are a straightforward loop over the iovec array onto
-the same data fd once someone needs them; cmsg (fd passing) is a real
-design question on a system where fd transfer is 9P's job (I-4), not a
-socket's. `socketpair` wants a kernel primitive or a synthetic
-`/srv`-less byte pair.
+The first is a loop over the iovec array onto the slot's data fd, and goes away with the slots
+when sockets become kernel descriptors.
+
+The second needs a decision. A hypha's files cross beside the message, by offer and claim
+(I-4), so a receiver has to learn the offer's number from it. A header on every message would do
+that and break what makes an end a plain descriptor: a short read leaves a rest without one,
+and a child that inherited the end does not know it is there. Whoever ports a program that
+passes memory or hypha ends can call offer and claim itself; other files are not offered at all.

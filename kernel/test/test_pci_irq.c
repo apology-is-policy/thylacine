@@ -44,7 +44,7 @@ void test_pci_irq_shared_tickets(void) {
         TEST_ASSERT(false, "two functions can subscribe to one line");
     }
     bool good = masked(&a) && masked(&b);
-    struct KObj_IRQ *raw = kobj_irq_create(intid);
+    struct KObj_IRQ *raw = kobj_irq_create(intid, NULL);
     good = good && raw == NULL;
     if (raw) kobj_irq_unref(raw);
     struct pci_irq_event ea, eb, replay;
@@ -102,7 +102,7 @@ void test_pci_msi_allocator(void) {
     struct gic_msi_route a, b;
     TEST_ASSERT(gic_msi_alloc(8, 0, &a), "firmware-selected MSI allocation");
     TEST_ASSERT(gic_msi_reserved(a.intid), "allocated SPI is reserved");
-    TEST_ASSERT(!kobj_irq_create(a.intid), "MSI SPI cannot become a raw IRQ");
+    TEST_ASSERT(!kobj_irq_create(a.intid, NULL), "MSI SPI cannot become a raw IRQ");
     TEST_ASSERT(!gic_intid_enabled(a.intid), "new vector is masked");
     TEST_ASSERT(gic_msi_set_pending(&a), "synthetic pending notification");
     TEST_ASSERT(gic_msi_retire(&a, true), "quiescent source drains controller");
@@ -137,7 +137,7 @@ void test_pci_restart_placement(void) {
     u64 pa[PCI_BAR_COUNT], size[PCI_BAR_COUNT];
     u64 before = kobj_pci_live_count();
     for (u32 round = 0; round < 16; round++) {
-        struct KObj_PCI *k = kobj_pci_claim(4, 0); // unused virtio RNG function
+        struct KObj_PCI *k = kobj_pci_claim(4, 0, NULL); // unused virtio RNG function
         TEST_ASSERT(k != NULL, "RNG claim/restart");
         bool same = true;
         for (u32 bar = 0; bar < PCI_BAR_COUNT; bar++) {
@@ -174,7 +174,7 @@ void test_pci_msix_rng(void) {
     if (!test_requires(virtio_pci_find_by_device_id(4, 0) != NULL, "thylacine.virtio-pci-rng", 0,
                        true, "no PCI function carries its DeviceID"))
         return;
-    struct KObj_PCI *pci = kobj_pci_claim(4, 0);
+    struct KObj_PCI *pci = kobj_pci_claim(4, 0, NULL);
     struct KObj_IRQ *irq = NULL;
     struct KObj_DMA *dma = NULL;
     const char *failure = NULL;
@@ -204,7 +204,7 @@ void test_pci_msix_rng(void) {
     RNG_W16(24, 8); RNG_W16(26, (u16)info.table_index);
     RNG_CHECK(RNG_R16(16) == info.table_index && RNG_R16(26) == info.table_index,
               "RNG accepts config and queue vector selection");
-    dma = kobj_dma_create(16384);
+    dma = kobj_dma_create(16384, NULL);
     RNG_CHECK(dma, "RNG test DMA allocation");
     u64 pa = kobj_dma_pa_at(dma, 0);
     volatile u8 *mem = pa_to_kva(pa);
@@ -295,7 +295,7 @@ void test_pci_msix_failures(void) {
                        true, "no PCI function carries its DeviceID"))
         return;
     u32 baseline = gic_msi_live_count();
-    struct KObj_PCI *pci = kobj_pci_claim(4, 0);
+    struct KObj_PCI *pci = kobj_pci_claim(4, 0, NULL);
     struct KObj_IRQ *a = NULL, *b = NULL;
     struct Thread *waiter = NULL;
     const char *failure = NULL;
@@ -315,14 +315,14 @@ void test_pci_msix_failures(void) {
     kobj_pci_unref(pci); pci = NULL;
     FAULT_CHECK(gic_msi_live_count() == baseline, "reset reclaims failed route quarantine");
     for (u32 phase = 0; phase < 3; phase++) {
-        pci = kobj_pci_claim(4, 0);
+        pci = kobj_pci_claim(4, 0, NULL);
         FAULT_CHECK(pci, "fresh claim after reset");
         a = pci_irq_create(pci, PCI_IRQ_MSIX, 0, &error);
         b = pci_irq_create(pci, PCI_IRQ_MSIX, 1, &error);
         FAULT_CHECK(a && b && pci_irq_arm(a) == 0, "two vector endpoints configured");
         if (phase) FAULT_CHECK(pci_irq_arm(b) == 0, "peer armed for dispatch fault");
         fault_wait_irq = b; fault_wait_exited = false; fault_wait_result = 99;
-        waiter = thread_create(kproc(), fault_wait_entry);
+        waiter = test_kthread_create(fault_wait_entry);
         FAULT_CHECK(waiter, "peer waiter thread");
         ready(waiter);
         TEST_YIELD_UNTIL_SOFT(fault_wait_parked(waiter) || fault_wait_exited);
@@ -339,7 +339,8 @@ void test_pci_msix_failures(void) {
             if (phase) pci_irq_test_msix_dispatch(a->intid);
             else FAULT_CHECK(pci_irq_arm(b) == -T_E_IO, "live ARM failure is I/O fault, not cancellation");
         }
-        test_kthread_join_free(waiter, &fault_wait_exited); waiter = NULL;
+        FAULT_CHECK(test_kthread_join_free(waiter, &fault_wait_exited), "the woken peer exited");
+        waiter = NULL;
         FAULT_CHECK(fault_wait_result == -T_E_IO, "function fault wakes blocked peer with EIO");
         struct pci_irq_info ai, bi;
         FAULT_CHECK(!pci_irq_get_info(a, &ai) && !pci_irq_get_info(b, &bi) &&
@@ -355,12 +356,16 @@ void test_pci_msix_failures(void) {
 cleanup:
     if (waiter) {
         pci_irq_disable(b);
-        test_kthread_join_free(waiter, &fault_wait_exited);
+        if (test_kthread_join_free(waiter, &fault_wait_exited)) waiter = NULL;
     }
-    if (pci) { pci_test_msix_fail(pci, 0); kobj_pci_quiesce(pci); }
-    if (a) kobj_irq_unref(a);
-    if (b) kobj_irq_unref(b);
-    if (pci) kobj_pci_unref(pci);
+    if (pci) pci_test_msix_fail(pci, 0);
+    // A waiter that never exited may still sleep on b: what it reaches stays.
+    if (!waiter) {
+        if (pci) kobj_pci_quiesce(pci);
+        if (a) kobj_irq_unref(a);
+        if (b) kobj_irq_unref(b);
+        if (pci) kobj_pci_unref(pci);
+    }
     TEST_ASSERT(failure == NULL, failure ? failure : "MSI-X failure rollback and peer wake");
 #undef FAULT_CHECK
 }
@@ -448,7 +453,7 @@ void test_pci_intx_close_dispatch(void) {
     close_race_intid = intid;
     close_race_request = close_race_done = 0;
     close_race_stop = false; close_race_exited = false;
-    worker = thread_create(kproc(), close_race_entry);
+    worker = test_kthread_create(close_race_entry);
     RACE_CHECK(worker, "dispatch race worker");
     ready(worker);
     for (u32 round = 1; round <= 64; round++) {
@@ -477,12 +482,15 @@ void test_pci_intx_close_dispatch(void) {
 cleanup_race:
     if (worker) {
         __atomic_store_n(&close_race_stop, true, __ATOMIC_RELEASE);
-        test_kthread_join_free(worker, &close_race_exited);
+        if (test_kthread_join_free(worker, &close_race_exited)) worker = NULL;
     }
-    if (closing) kobj_irq_unref(closing);
-    if (live) kobj_irq_unref(live);
-    if (transient.pci) kfree(transient.pci);
-    if (peer.pci) kfree(peer.pci);
+    // A worker that never exited may still dispatch: what it reaches stays.
+    if (!worker) {
+        if (closing) kobj_irq_unref(closing);
+        if (live) kobj_irq_unref(live);
+        if (transient.pci) kfree(transient.pci);
+        if (peer.pci) kfree(peer.pci);
+    }
     TEST_ASSERT(failure == NULL, failure ? failure : "close/dispatch race");
     TEST_EXPECT_EQ(kobj_irq_live_count(), baseline, "close race leaks no IRQ handles");
 #undef RACE_CHECK

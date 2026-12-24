@@ -30,7 +30,7 @@ hazards: []
 abis: [abi-caps]
 design: ["docs/LLVM-DESIGN.md", "docs/GPU-DESIGN.md"]
 created: 2026-09-07
-updated: 2026-10-08
+updated: 2026-12-16
 ---
 ## Purpose
 
@@ -64,9 +64,9 @@ needs to place a hunk away from a file's end.
 **Window metadata.** `SetWindowTitle` copies SDL's UTF-8 title through the
 owning surface ctl into Halcyon's canonical pane tag. The C client bounds this
 to 250 bytes without splitting a codepoint and replaces control bytes with
-spaces. Window recreation restores the title and dynamic frame intent before
-new frames are published; otherwise a DOS mode change silently creates an
-untitled, throttle-eligible surface. The session DOSBox gate captures the
+spaces. Window recreation restores the title, the dynamic frame intent and the
+FRAME arm before new frames are published; otherwise a DOS mode change silently
+creates an untitled, throttle-eligible surface that paces on a timeout. The session DOSBox gate captures the
 native pane and zoom and requires keyboard exit back to the shell.
 
 **One window per process** (`:174-176`): the compositor session is
@@ -256,7 +256,10 @@ Input is a dedicated pthread (`THYLACINE_PumpMain`, `SDL_thylacineevents.c`, `:4
 that blocks on the tapestry event fid via `thyla_tap_read_events` and feeds a
 bounded mutex ring (`q[256]`, **drop-newest on full**). `THYLA_TEV_FRAME` never
 rides the ring — the pump consumes it, bumps `frame_seq`, and signals `frame_cv`
-(`:59-66`), which is the pacing wake. `PumpEvents` (`:294`, the vtable hook)
+(`:59-66`), which is the pacing wake. It arrives only because the window armed
+FRAME when it opened the surface (`thyla_tap_frame`, TAPESTRY 18.4: FRAME is
+opt-in); unarmed, `THYLACINE_PaceFrame` falls to its 50 ms timeout (~20 fps),
+which ls-gfx-quake's 40 fps floor reports. `PumpEvents` (`:294`, the vtable hook)
 drains up to 32 records under the lock on the **SDL main thread** and runs
 `THYLACINE_HandleEvent` for each: `TEV_KEY` → `linux_scancode_table` →
 `SDL_SendKeyboardKey` (+ `SDL_SendKeyboardText` for a printable rune),
@@ -265,6 +268,42 @@ window), `TEV_PTR_MOVE`/`PTR_REL` (relative-mode-aware), `TEV_PTR_BTN` (evdev
 `BTN_*` → SDL buttons), `TEV_SCROLL`, `TEV_FOCUS`, `TEV_CLOSE`. `StopEventPump`
 requests the surface close *then* joins — a sibling close cannot cancel a parked
 read (#844), so the close is what wakes the pump to EOF.
+
+### The compositor's death and the re-attach (vote M103)
+
+When the compositor dies the kernel fails every read in flight on its sessions
+(on this synchronous path with `-EIO`; the device-gone `-ENODEV` is the Loom
+ring's), so the pump's parked read is the backend's observer.
+`thyla_tap_read_events` now returns the errno: `-EINTR` is read again at once,
+`-EAGAIN` after a back-off of 1 ms doubling to 32 ms, and any other error sets
+`gone` under the ring lock, broadcasts `frame_cv` (ending a pacing wait) and
+ends the pump. The pump touches nothing else. Before this, any failed read ended
+the pump, so a caught note on that thread silenced the window's input for good.
+
+The SDL thread acts at its next `PumpEvents` (after delivering the batch the
+pump read before the death), `UpdateWindowFramebuffer` or GL swap, or an
+app-driven `SetWindowSize`: `THYLACINE_Reattach` finishes a current GL context's
+rendering into the old pixels while they are still mapped, joins the pump, closes
+the tap (the weave clunk drops the dead mapping), drops the rest of the old
+queue, releases held keys (`SDL_ResetKeyboard`) and buttons, and reopens at the
+same size with `thyla_tap_open_within` — libtapestry's `Reattach` pace in C:
+the first try at once, then 50 ms doubling to 500 ms, bounded by the keeper's
+horizon (`THYLA_TAP_RETURN_MS`, 159 s). It restores the intent, the FRAME arm
+and the title, restarts the pump, re-binds the current GL context, and calls
+`SDL_OnWindowResized`, which invalidates SDL's window surface and sends
+`SIZE_CHANGED` (SDL drops a same-size `RESIZED`), then `EXPOSED`. Its stderr
+says `thylacine-sdl: compositor gone; re-attaching` and then `re-attached (WxH)`.
+Past the horizon it says `no compositor came back` and sends `CLOSE`.
+
+A present, swap or reweave that fails is only a suspicion: the SDL thread waits
+up to `THYLACINE_GONE_VERDICT_MS` (500 ms) for the pump's verdict, so a failure
+on a live session keeps its old answer (an error, or `CLOSE` for a reweave).
+The window's `gen` counts its surfaces, and the GL context re-binds when it moves:
+a new mapping can land at the old address with the old size. An app that keeps
+drawing through its old window surface after the grace without pumping events
+faults its own mapping, as any surface client does. A context on `/srv/warp`
+loses its device with the compositor (section 10 item 5), so a Vulkan app such
+as vkQuake exits, and a GL context on the warp device fails the same way.
 
 ### thyla_tap is a C mirror of libtapestry
 
@@ -296,17 +335,18 @@ capability path.
 `pthread_t` + `pump_started`; the ring `ThylaEvent q[256]` with `q_head`/`q_len`
 under a `pthread_mutex_t lock`; pointer state (`ptr_x`/`ptr_y`/`ptr_valid`); and
 the pacing quartet `pthread_cond_t frame_cv`, `frame_seq`, `presented_seq`,
-`nopace`. `SDL_VideoData` (`:59`): the single `SDL_Window *window` and
+`nopace`; and the re-attach pair, `gone` (the pump's verdict, under `lock`) and
+`gen` (the surface generation). `SDL_VideoData` (`:59`): the single `SDL_Window *window` and
 `gl_swap_interval` (default 1). `THYLACINE_GLContext`
 (`SDL_thylacineopengl.c`, `:54`): the `OSMesaContext`, the `bound_va`/`bound_w`/
-`bound_h` re-bind trigger, the `SDL_Window*`, and the `direct` flag. `ThylaTap`
+`bound_h`/`bound_gen` re-bind trigger, the `SDL_Window*`, and the `direct` flag. `ThylaTap`
 (`thyla_tap.h`, `:64`): the root/ctl/weave/present/event fids, the id, the geometry,
 and `map_va` (slot 0 pixels).
 
 ## Concurrency
 
 Two threads per window and a clean split. The **pump thread** only ever blocks
-on the event fid and writes the ring under `lock`; the **SDL main thread** reads
+on the event fid and writes the ring (and, once, `gone`) under `lock`; the **SDL main thread** reads
 the ring under `lock` in `PumpEvents` and owns every `SDL_Send*` call, the GL
 context, and the present. The only shared state is the mutex-guarded ring and
 the `frame_cv`/`frame_seq` pacing pair (the pump signals, the main thread's
@@ -347,8 +387,10 @@ context); with `OSMesaCreateContextExt` failure → free + error. A Vulkan surfa
 whose consent is skipped/failed → warn, present-inert, `SDL_TRUE` (not a
 creation failure). `VideoInit` with `/srv/tapestry` unreachable → driver init
 fails. `CreateWindow` a second time → refused (one window per process). A present
-`t_write` failure → `SDL_SetError`. The nogl fallback turns every GL entry into
-one honest message.
+`t_write` failure → `SDL_SetError`, unless the pump's verdict says the
+compositor is gone, when it re-attaches. No compositor back within the horizon →
+`CLOSE` and `SDL_SetError`. The nogl fallback turns every GL entry into one
+honest message (its re-attach hooks do nothing).
 
 ## Performance
 

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/DEBUG-FS-DESIGN.md section 5f", "docs/DELVE-PORT-DESIGN.md section 8c-4"]
 created: 2026-09-29
-updated: 2026-10-29
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -225,11 +225,13 @@ round 1, F8. A sleep that reads group death alone cannot confuse the two.)
 
 ### The orphan rule
 
-`proc_become_zombie_locked` calls `proc_birth_hold_orphan_rule_locked` before
+`proc_become_zombie_locked` calls `proc_launcher_rule_locked` before
 it reparents the dying Proc's children, beside the PTY orphan rule. Every
 ALIVE child whose hold is still set is `proc_group_terminate`d with the
 message "launcher exited" and the signal `SIGKILL` (gcpark-b, 2026-10-12), so
-a packed wait reads the child killed. That is safe under the table lock (the
+a packed wait reads the child killed. The same walk ends every confined child, whatever its
+hold is ([[sub-kernel-proc]], `proc_confined`): it was given what it may do by the Proc that is
+gone, and nobody else is left to end it. That is safe under the table lock (the
 `devproc_kill_walk_cb` idiom) and idempotent over a child already dying. The
 trigger is the hold alone, not the attachment: a debugger that attached but
 did not stop has not taken the hold over, so that child dies with its spawner

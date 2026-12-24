@@ -67,6 +67,8 @@ static const char *pc_ready(void) {
     PC_CHECK(n==21,"version reply fixture");pc.pipe.rx[4]=P9_RVERSION;pc.pipe.available=21;
     for(unsigned i=0;i<3;i++) PC_CHECK(p9_client_progress_step(&pc.client,~(u64)0)>=0,"version/attach progress");
     PC_CHECK(pc.pipe.sent==44,"exact attach frame");
+    struct p9_outstanding *ae=p9_session_entry(&pc.client.session,(u32)pc.pipe.tx[26]|((u32)pc.pipe.tx[27]<<8));
+    PC_CHECK(ae&&ae->active&&ae->sent,"attach frame recorded on the wire");
     PC_CHECK(pc.pipe.tx[40]==(1234&255)&&pc.pipe.tx[41]==(1234>>8),"creator principal retained");
     u8 *b=pc.pipe.rx+21;pc_zero(b,20);pc_u32(b,20);b[4]=P9_RATTACH;b[5]=pc.pipe.tx[26];b[6]=pc.pipe.tx[27];b[7]=0x80;pc.pipe.available=41;
     for(unsigned i=0;i<3&&pc.progress.handshake.phase!=P9_HS_READY;i++)
@@ -109,6 +111,16 @@ static const char *pc_partial_and_duplex(void) {
     PC_CHECK(p9_client_progress_step(&pc.client,3)<0&&pc.pipe.calls==before,"no I/O after abort");
     return 0;
 }
+// One verdict per malformed-reply kind, so a red names the refusal that failed.
+static const char *const pc_malformed_verdict[]={
+    "malformed or premature reply aborts once: a reply before its request's last byte",
+    "malformed or premature reply aborts once: a reply on an idle tag in the table",
+    "malformed or premature reply aborts once: the wrong reply kind",
+    "malformed or premature reply aborts once: a size past the negotiated frame bound",
+    "malformed or premature reply aborts once: a tag past the table",
+};
+_Static_assert(sizeof(pc_malformed_verdict) / sizeof(pc_malformed_verdict[0]) == 5,
+               "the legs below key on kinds 0-4: a verdict added or dropped changes a leg too");
 static const char *pc_cancel_and_malformed(void) {
     for(unsigned at=0;at<23;at++) {
         const char *err=pc_ready();if(err)return err;pc.pipe.chunk=1;
@@ -130,18 +142,27 @@ static const char *pc_cancel_and_malformed(void) {
         p9_client_progress_abort(&pc.client);
         PC_CHECK(pc.op[0].completions==1&&pc.op[0].result<0,"every RX boundary completes terminally");
     }
-    for(unsigned kind=0;kind<4;kind++) {
+    for(unsigned kind=0;kind<sizeof(pc_malformed_verdict)/sizeof(pc_malformed_verdict[0]);kind++) {
         const char *err=pc_ready();if(err)return err;
         PC_CHECK(!p9_client_submit_async(&pc.client,&pc.op[0].rpc,pc_build,0),"malformed request admitted");
         if(kind!=0)PC_CHECK(p9_client_progress_step(&pc.client,1)>=0,"malformed fixture sent");
         else pc.pipe.tx_block=true;
         pc_reply(pc.op[0].rpc.tag);
         u8 *b=pc.pipe.rx+41;
-        if(kind==1)b[5]=123; // unknown owner
+        if(kind==1) { // a tag in the table with nothing on it: no owner, refused by the progress arm
+            u16 stray=(u16)(pc.op[0].rpc.tag+1u);
+            struct p9_outstanding *se=p9_session_entry(&pc.client.session,stray);
+            PC_CHECK(se&&!se->active,"premise: the stray tag is in the table and idle");
+            b[5]=(u8)stray;b[6]=(u8)(stray>>8);
+        }
+        if(kind==4) { // past the table: no entry at all, refused before any arm
+            PC_CHECK(!p9_session_entry(&pc.client.session,123),"premise: tag 123 is past the table");
+            b[5]=123;b[6]=0;
+        }
         if(kind==2)b[4]=P9_RWRITE; // wrong reply kind
         if(kind==3)pc_u32(b,999); // negotiated frame bound
         for(unsigned i=0;i<8&&!pc.client.dead;i++)(void)p9_client_progress_step(&pc.client,1);
-        PC_CHECK(pc.client.dead&&pc.op[0].completions==1&&pc.op[0].result<0,"malformed or premature reply aborts once");
+        PC_CHECK(pc.client.dead&&pc.op[0].completions==1&&pc.op[0].result<0,pc_malformed_verdict[kind]);
         PC_CHECK(pc.pipe.aborts==1&&!pc.progress.sending,"protocol failure detaches local borrows");
     }
     return 0;
@@ -169,6 +190,26 @@ static const char *pc_callback_release(void) {
         p9_client_progress_abort(&pc.client);
         PC_CHECK(pc_freed==1&&!pc.progress.sending,"no RPC borrow after freeing callback");
     }
+    return 0;
+}
+static int pc_build_clone(struct p9_session *s,u8 *out,size_t cap,void *ctx) {
+    (void)ctx;u32 nf;return p9_session_send_walk(s,out,cap,0,true,&nf,0,NULL,NULL);
+}
+static const char *pc_cursor_marks_walk(void) {
+    const char *err=pc_ready();if(err)return err;
+    pc.pipe.chunk=1;
+    PC_CHECK(!p9_client_submit_async(&pc.client,&pc.op[0].rpc,pc_build_clone,0),"clone walk admitted");
+    struct p9_outstanding *we=p9_session_entry(&pc.client.session,pc.op[0].rpc.tag);
+    PC_CHECK(we&&we->active&&we->holds_slot&&pc.client.session.n_unsent_slots==1,"clone walk holds an unsent slot");
+    for(unsigned i=0;i<60&&pc.progress.io.tx;i++) {
+        PC_CHECK(!we->sent&&pc.client.session.n_unsent_slots==1,"walk unmarked before its last byte");
+        PC_CHECK(p9_client_progress_step(&pc.client,1)>=0,"clone walk send progress");
+    }
+    PC_CHECK(!pc.progress.io.tx&&pc.pipe.sent==44+17,"clone walk wholly sent");
+    PC_CHECK(we->sent,"walk frame recorded on the wire at its last byte");
+    PC_CHECK(pc.client.session.n_unsent_slots==0,"walk slot owed at its last byte");
+    p9_client_progress_abort(&pc.client);
+    PC_CHECK(pc.op[0].completions==1&&pc.op[0].result<0,"abort completes the walk once");
     return 0;
 }
 static u8 pc_big_rx[P9_CLIENT_OUT_BUF_MAX + 128];
@@ -200,6 +241,7 @@ static const char *private_client_fixture_run(void) {
     if(!err)err=pc_partial_and_duplex();
     if(!err)err=pc_cancel_and_malformed();
     if(!err)err=pc_callback_release();
+    if(!err)err=pc_cursor_marks_walk();
     if(pc.client.magic==P9_CLIENT_MAGIC)p9_client_destroy(&pc.client);
     return err;
 }

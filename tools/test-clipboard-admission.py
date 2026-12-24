@@ -5,7 +5,7 @@ Compiles production pure modules directly. No guest syscall behavior is inferred
 The sole layout boundary supplies the production MAX_PANES constant.
 """
 from pathlib import Path
-import argparse, json, re, subprocess, tempfile
+import argparse, json, re, shutil, subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('--out',type=Path);a=p.parse_args()
 out=(a.out or Path(tempfile.mkdtemp(prefix='clip-admission-'))).resolve();out.mkdir(parents=True,exist_ok=True)
@@ -45,4 +45,6 @@ for name,module,old,new,selected in [
  mutated=out/(name+'-body.rs');mutated.write_text(source.replace(old,new,1))
  run(name,fixture.replace(str(root/paths[module]),str(mutated)),module+'::tests::'+selected)
 (out/'results.json').write_text(json.dumps(rows,indent=2)+'\n')
-print('PASS: actual broker/exchange schedules and seven intended counterexamples; evidence:',out)
+print('PASS: actual broker/exchange schedules and seven intended counterexamples; evidence:',
+ out if a.out else 'discarded (--out DIR keeps it)')
+if not a.out:shutil.rmtree(out,ignore_errors=True)  # a failure asserts above and leaves it

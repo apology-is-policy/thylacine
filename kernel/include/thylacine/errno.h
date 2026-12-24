@@ -141,10 +141,12 @@
 // Loom device-gone terminal CQE (MENAGERIE.md section 10, the
 // "T_E_DEVGONE" class): when an in-flight Loom op's 9P session dies
 // because the served endpoint vanished -- a CLEAN peer-gone EOF (any
-// `recv` returning 0 = the server/driver side closed) -- the op completes
-// with -T_E_NODEV, distinct from a generic transport -T_E_IO (a recv
-// error / malformed frame), so the consumer can tell "the thing serving
-// me went away" from a transport hiccup. The trigger is BROADER than
+// `recv` returning 0 = the server/driver side closed), or a send refused
+// because that side closed -- the op completes with -T_E_NODEV, distinct
+// from a generic transport -T_E_IO (a recv error / malformed frame), so the
+// consumer can tell "the thing serving me went away" from a transport
+// hiccup. An op submitted after such a death is answered with it too
+// (operator vote M107). The trigger is BROADER than
 // strict device-removal: any clean server-endpoint close qualifies; for
 // the Menagerie warden path that close IS a DeviceRemoved group-
 // terminating the driver (audit F4). The signal is threaded to the
@@ -309,6 +311,12 @@
 // keeps working.
 // ---------------------------------------------------------------------------
 
+// Too many files open in system -- a 9P session's fid table holds only bound
+// fids, so a walk naming a new fid finds no slot and no reply owed would free
+// one (ARCH 21.12). The table is shared by every Proc on the session.
+// POSIX: ENFILE.
+#define T_E_NFILE      23
+
 // Too many open files -- the per-Proc socket table (VIV_SOCK_MAX) is full, no
 // handle slot at or above a SYS_HANDLE_DUP_LOWEST floor is free (B-3b), or
 // SYS_ACCOUNT's CHILD has no slot for its new handle.
@@ -333,6 +341,11 @@
 // socktab entry -- a plain file, or a socket whose entry was dropped.
 // POSIX: ENOTSOCK.
 #define T_E_NOTSOCK    88
+
+// Message too long: a write to a hypha of more than its largest message
+// (fstat's block size). Nothing was sent, and no wait would make it fit.
+// POSIX: EMSGSIZE.
+#define T_E_MSGSIZE    90
 
 // Protocol not supported: a SOCK_* type or IPPROTO_* the /net tree has no
 // directory for (SOCK_SEQPACKET, SOCK_RAW, a mismatched protocol number).
@@ -385,6 +398,34 @@
 // POSIX: ESTALE.
 #define T_E_STALE      116
 
+// Cross-device link: a rename whose two directories are on different
+// devices -- two Devs, or two dev9p sessions. SYS_RENAME answers it
+// before the rename's own Dev op, before a Dev's missing rename slot and
+// before its permission checks, as Linux refuses a cross-mount rename
+// before it asks the file system;
+// a caller like `mv` reads it as "copy, then remove". Loom's RENAMEAT and
+// LINK answer it for a second handle on another session or Dev; a server
+// answers it by value. Kernels before it answered T_E_INVAL (T_E_OPNOTSUPP
+// for a source Dev with no rename slot). Operator vote M15 (2026-11-14).
+// POSIX: EXDEV.
+#define T_E_XDEV       18
+
+// File too large, read-only file system, file name too long: a server's
+// answer, crossing the [-4095,-2] Rlerror passthrough by value long
+// before these names (the Mac app answers EFBIG past its snarf bound and
+// EROFS in a read-only shared folder). Named with the operator's signoff
+// (vote M15, 2026-11-14); like T_E_ISDIR, they mint no new ABI value.
+// POSIX: EFBIG, EROFS, ENAMETOOLONG.
+#define T_E_FBIG       27
+#define T_E_ROFS       30
+#define T_E_NAMETOOLONG 36
+
+// Disk quota exceeded: a server's answer, crossing by value before this name.
+// Named with the operator's signoff (vote M28, 2026-11-17), minting no new ABI
+// value, because a refused write-behind run reports it unchanged, as ENOSPC.
+// POSIX: EDQUOT.
+#define T_E_DQUOT      122
+
 // ABI pins: changing a value here is an ABI break. The boundary-line
 // patch (and any future POSIX-aware userspace) depends on these
 // matching the AArch64 POSIX errno numbers.
@@ -396,10 +437,12 @@ _Static_assert(T_E_INTR      == 4,   "T_E_INTR ABI pin (POSIX EINTR)");
 _Static_assert(T_E_OPNOTSUPP == 95,  "T_E_OPNOTSUPP ABI pin (POSIX EOPNOTSUPP)");
 // The V-5 socket family. Values read from musl's generic bits/errno.h, which
 // is what a Linux guest's libc compares against.
+_Static_assert(T_E_NFILE          == 23,  "T_E_NFILE ABI pin (POSIX ENFILE)");
 _Static_assert(T_E_MFILE          == 24,  "T_E_MFILE ABI pin (POSIX EMFILE)");
 _Static_assert(T_E_NOTTY          == 25,  "T_E_NOTTY ABI pin (POSIX ENOTTY)");
 _Static_assert(T_E_NOSPC          == 28,  "T_E_NOSPC ABI pin (POSIX ENOSPC)");
 _Static_assert(T_E_NOTSOCK        == 88,  "T_E_NOTSOCK ABI pin (POSIX ENOTSOCK)");
+_Static_assert(T_E_MSGSIZE        == 90,  "T_E_MSGSIZE ABI pin (POSIX EMSGSIZE)");
 _Static_assert(T_E_PROTONOSUPPORT == 93,  "T_E_PROTONOSUPPORT ABI pin (POSIX EPROTONOSUPPORT)");
 _Static_assert(T_E_AFNOSUPPORT    == 97,  "T_E_AFNOSUPPORT ABI pin (POSIX EAFNOSUPPORT)");
 _Static_assert(T_E_ADDRINUSE      == 98,  "T_E_ADDRINUSE ABI pin (POSIX EADDRINUSE)");
@@ -409,6 +452,11 @@ _Static_assert(T_E_NOTCONN        == 107, "T_E_NOTCONN ABI pin (POSIX ENOTCONN)"
 _Static_assert(T_E_CONNREFUSED    == 111, "T_E_CONNREFUSED ABI pin (POSIX ECONNREFUSED)");
 _Static_assert(T_E_NOLCK          == 37,  "T_E_NOLCK ABI pin (POSIX ENOLCK)");
 _Static_assert(T_E_STALE          == 116, "T_E_STALE ABI pin (POSIX ESTALE)");
+_Static_assert(T_E_XDEV           == 18,  "T_E_XDEV ABI pin (POSIX EXDEV)");
+_Static_assert(T_E_FBIG           == 27,  "T_E_FBIG ABI pin (POSIX EFBIG)");
+_Static_assert(T_E_ROFS           == 30,  "T_E_ROFS ABI pin (POSIX EROFS)");
+_Static_assert(T_E_NAMETOOLONG    == 36,  "T_E_NAMETOOLONG ABI pin (POSIX ENAMETOOLONG)");
+_Static_assert(T_E_DQUOT          == 122, "T_E_DQUOT ABI pin (POSIX EDQUOT)");
 _Static_assert(T_E_IO        == 5,   "T_E_IO ABI pin (POSIX EIO)");
 _Static_assert(T_E_2BIG      == 7,   "T_E_2BIG ABI pin (POSIX E2BIG)");
 _Static_assert(T_E_NOEXEC    == 8,   "T_E_NOEXEC ABI pin (POSIX ENOEXEC)");

@@ -61,6 +61,7 @@ static struct Spoor *spoor_alloc_internal(struct Dev *d) {
     // relaxed store — the Spoor isn't published to any other CPU until
     // we return + the caller stores the pointer somewhere observable.
     __atomic_store_n(&c->ref, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->kept, 1, __ATOMIC_RELAXED);   // all of `ref` together
     c->flag   = 0;
     c->mode   = 0;
     c->offset = 0;
@@ -102,6 +103,8 @@ static void spoor_free_internal(struct Spoor *c) {
     // for diagnostic detection of a premature-free bug.
     if (__atomic_load_n(&c->ref, __ATOMIC_ACQUIRE) != 0)
         extinction("spoor_free_internal with ref > 0 (premature free)");
+    if (__atomic_load_n(&c->kept, __ATOMIC_ACQUIRE) != 0)
+        extinction("spoor_free_internal with kept > 0 (premature free)");
 
     // #66: drop this Spoor's hold on its namespace-name Path. A Path frees
     // exactly when its last referencing Spoor frees (lifetime subset of the
@@ -141,13 +144,93 @@ void spoor_ref(struct Spoor *c) {
         extinction("spoor_ref of zero-ref Spoor (already freed?)");
 }
 
+bool spoor_tryref(struct Spoor *c) {
+    if (!c)                       extinction("spoor_tryref(NULL)");
+    if (c->magic != SPOOR_MAGIC)  extinction("spoor_tryref of corrupted Spoor");
+    int cur = __atomic_load_n(&c->ref, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&c->ref, &cur, cur + 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return true;
+    }
+    return false;
+}
+
+// Nothing holds c any more. The close hook sees both counts at 0 and the
+// storage intact.
+static int spoor_close_and_free(struct Spoor *c) {
+    int rc = 0;
+    if (c->dev && c->dev->close) rc = c->dev->close(c);
+    spoor_free_internal(c);
+    return rc;
+}
+
+// The caller dropped c's last reference, so the hold all references share is the
+// caller's to drop. `close` false frees without the close hook where no keep
+// does the closing instead (spoor_unref's contract).
+static int spoor_last_ref_gone(struct Spoor *c, bool close) {
+    // Every slot holds a ref, so a slot still counted here is a release that
+    // went round the count.
+    if (__atomic_load_n(&c->fd_refs, __ATOMIC_ACQUIRE) != 0)
+        extinction("last reference of a Spoor a descriptor names");
+    // Nobody is left who could add a keep, so 1 is final.
+    if (__atomic_load_n(&c->kept, __ATOMIC_ACQUIRE) == 1) {
+        __atomic_store_n(&c->kept, 0, __ATOMIC_RELAXED);
+        if (close) return spoor_close_and_free(c);
+        spoor_free_internal(c);
+        return 0;
+    }
+    // The hook runs before the shared hold goes: until then no other CPU's
+    // spoor_unkeep can be the last, so c is still open.
+    if (c->dev && c->dev->handover) c->dev->handover(c);
+    // The other keeps may all have gone meanwhile, and left the close to this.
+    if (t_atomic_fetch_sub_acqrel_int(&c->kept, 1) == 1) return spoor_close_and_free(c);
+    return 0;
+}
+
+void spoor_keep(struct Spoor *c) {
+    if (!c)                       extinction("spoor_keep(NULL)");
+    if (c->magic != SPOOR_MAGIC)  extinction("spoor_keep of corrupted Spoor");
+    if (__atomic_load_n(&c->ref, __ATOMIC_ACQUIRE) <= 0)
+        extinction("spoor_keep without a reference");
+    if (t_atomic_fetch_add_acqrel_int(&c->kept, 1) <= 0)
+        extinction("spoor_keep of a Spoor nothing holds");
+    spoor_clunk(c);       // the keep holds c, so this closes nothing
+}
+
+void spoor_unkeep(struct Spoor *c) {
+    if (!c) return;
+    if (c->magic != SPOOR_MAGIC)
+        extinction("spoor_unkeep of corrupted Spoor (use-after-free?)");
+    int pre = t_atomic_fetch_sub_acqrel_int(&c->kept, 1);
+    if (pre <= 0) extinction("spoor_unkeep: nothing keeps this Spoor");
+    if (pre > 1) return;
+    if (__atomic_load_n(&c->ref, __ATOMIC_ACQUIRE) != 0)
+        extinction("spoor_unkeep took the references' own hold");
+    (void)spoor_close_and_free(c);
+}
+
+bool spoor_others_hold(const struct Spoor *c) {
+    // `ref` first: spoor_keep adds its keep before it drops its reference, so a
+    // holder that moves between the two reads is seen by the second.
+    return __atomic_load_n(&c->ref, __ATOMIC_ACQUIRE) > 1 ||
+           __atomic_load_n(&c->kept, __ATOMIC_ACQUIRE) > 1;
+}
+
+bool spoor_keep_is_last(const struct Spoor *c) {
+    // At 1 with no reference left, the one hold is the caller's keep.
+    return __atomic_load_n(&c->ref, __ATOMIC_ACQUIRE) == 0 &&
+           __atomic_load_n(&c->kept, __ATOMIC_ACQUIRE) == 1;
+}
+
 // Pure refcount drop. If the ref hits 0 the Spoor's storage is freed
 // but `dev->close` is NOT invoked — use this entry point only when the
 // caller knows the per-Spoor Dev state has already been torn down, OR
 // when the Spoor was never "opened" (e.g., spoor_alloc + early
 // rollback before any device-side state was wired up). The general
 // "release my hold on this Spoor" entry point is spoor_clunk, which
-// runs the Dev close hook on last drop.
+// runs the Dev close hook on last drop. A Spoor something keeps was opened, so
+// there the hook does run, whichever drop is the last.
 void spoor_unref(struct Spoor *c) {
     if (!c) return;                                  // NULL-safe (mirrors burrow_unref)
     if (c->magic != SPOOR_MAGIC)
@@ -159,9 +242,7 @@ void spoor_unref(struct Spoor *c) {
     int pre = t_atomic_fetch_sub_acqrel_int(&c->ref, 1);
     if (pre <= 0)
         extinction("spoor_unref of zero-ref Spoor");
-    if (pre == 1) {
-        spoor_free_internal(c);
-    }
+    if (pre == 1) (void)spoor_last_ref_gone(c, /*close=*/false);
 }
 
 struct Spoor *spoor_clone(struct Spoor *c) {
@@ -304,20 +385,7 @@ int spoor_clunk_rc(struct Spoor *c) {
     int pre = t_atomic_fetch_sub_acqrel_int(&c->ref, 1);
     if (pre <= 0)
         extinction("spoor_clunk of zero-ref Spoor");
-    int rc = 0;
-    if (pre == 1) {
-        // Every slot holds a ref, so a slot still counted here is a release
-        // that went round the count.
-        if (__atomic_load_n(&c->fd_refs, __ATOMIC_ACQUIRE) != 0)
-            extinction("spoor_clunk: last reference of a Spoor a descriptor names");
-        // Last drop. Run Dev close hook (releases per-Spoor aux),
-        // then free. The close hook sees ref=0 but storage is intact.
-        if (c->dev && c->dev->close) {
-            rc = c->dev->close(c);
-        }
-        spoor_free_internal(c);
-    }
-    return rc;
+    return pre == 1 ? spoor_last_ref_gone(c, /*close=*/true) : 0;
 }
 
 void spoor_clunk(struct Spoor *c) {

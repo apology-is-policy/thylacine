@@ -79,6 +79,37 @@ impl Routes {
             if slot.is_some_and(|r| r.leaf == leaf) { *slot = None; }
         }
     }
+    /// The same tokens on the panes a rebuilt layout gave their tiles (vote
+    /// M100): `moved` maps each old leaf to its new one. Every kept route
+    /// takes a new incarnation, so nothing pinned to the old compositor's
+    /// panes resolves; an unmapped route is dropped. None if two routes would
+    /// share a pane or the incarnations run out.
+    pub fn rekeyed(&self, moved: &[(u32, u32)]) -> Option<Self> {
+        let mut out = Self { slots: [None; 32], next: self.next };
+        for r in self.slots.iter().flatten() {
+            let Some(&(_, leaf)) = moved.iter().find(|(old, _)| *old == r.leaf) else {
+                continue;
+            };
+            if !out.insert(r.token, leaf) {
+                return None;
+            }
+        }
+        Some(out)
+    }
+    /// The route of one tile that found its pane after the others: `old` is
+    /// the key it waited under. Its token stays, under a new incarnation, and
+    /// no other route changes. None if `new` has a route already or the
+    /// incarnations run out.
+    pub fn rehomed(&self, old: u32, new: u32) -> Option<Self> {
+        let mut out = *self;
+        if let Some(r) = self.leaf(old) {
+            out.remove_leaf(old);
+            if !out.insert(r.token, new) {
+                return None;
+            }
+        }
+        Some(out)
+    }
     /// Retire old owners before acting on the replacement desired snapshot.
     pub fn retired_since(&self, old: &Self, mut retire: impl FnMut(Route)) {
         for &r in old.slots.iter().flatten() {
@@ -238,6 +269,18 @@ mod tests {
         r.retired_since(&r, |_| panic!("unchanged route retired"));
     }
     #[test]
+    fn a_tile_that_found_its_pane_late_takes_its_route_along_and_no_other() {
+        let mut r = Routes::empty();
+        assert!(r.insert(10, 7) && r.insert(11, 1 << 31));
+        let (kept, waited) = (*r.get(&10).unwrap(), *r.get(&11).unwrap());
+        let to = r.rehomed(1 << 31, 9).unwrap();
+        assert!(to.current(kept), "another tile's route is untouched");
+        assert!(!to.current(waited), "nothing pinned to the wait resolves");
+        assert_eq!(to.get(&11).unwrap().leaf, 9);
+        assert!(r.rehomed(1 << 31, 7).is_none(), "a pane has one route");
+        assert!(r.rehomed(5, 9).unwrap().current(waited), "a tile with no route moves none");
+    }
+    #[test]
     fn full_table_and_exhaustion_still_allow_removal() {
         let mut r = Routes::empty();
         for i in 1..=32 { assert!(r.insert(i, i as u32)); }
@@ -342,6 +385,26 @@ mod tests {
         assert_eq!(parse_hex32(comp.as_bytes()), Some(t));
     }
 
+    #[test]
+    fn a_rekey_keeps_each_token_on_its_new_pane_with_a_new_lifetime() {
+        let mut r = Routes::empty();
+        assert!(r.insert(1, 3));
+        assert!(r.insert(2, 5));
+        assert!(r.insert(9, 7));
+        let (old3, old5) = (r.leaf(3).unwrap(), r.leaf(5).unwrap());
+        // The two compositors' ids overlap: 3 and 5 trade places, 7 is gone.
+        let to = r.rekeyed(&[(3, 5), (5, 3)]).unwrap();
+        let a = *to.get(&1).unwrap();
+        assert_eq!(a.leaf, 5);
+        assert!(a.incarnation > old3.incarnation.max(old5.incarnation));
+        assert_eq!(to.get(&2).unwrap().leaf, 3);
+        assert!(!to.contains_key(&9));
+        assert!(!to.current(old3) && !to.current(old5), "a fid pinned to an old pane stays stale");
+        let (dir, pin) = to.walk(Node::Root, None, &hex32(1)).unwrap();
+        assert_eq!(pin, Some(a));
+        assert!(to.fid_current(dir, pin));
+        assert!(r.rekeyed(&[(3, 4), (5, 4)]).is_none(), "two routes on one pane");
+    }
     /// A thousand refusals write ten lines (the 1st, 2nd, 4th ... 512th), each
     /// with its count; the first always writes, so a lone refusal is still seen.
     #[test]

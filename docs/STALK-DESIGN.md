@@ -534,7 +534,7 @@ listener" replaces Plan 9's "create + write your channel fd."
 
 | Syscall | Shape | Disposition |
 |---|---|---|
-| `SYS_OPEN(start_fd, path, omode, flags)` | the multi-component `stalk` entry; `start_fd = -1` => root | landed stalk-1 |
+| `SYS_OPEN(start_fd, path, omode, flags)` | the multi-component `stalk` entry; `start_fd = -1` => root; any other must be a directory (`ENOTDIR`, whatever the path: "/" from a file would open that file again with new rights; operator vote 2026-12-22) | landed stalk-1 |
 | `SYS_WALK_OPEN` | single-component | retained (degenerate single-component path) |
 | `SYS_MOUNT(path, source_fd, flags)` / `SYS_UNMOUNT(path)` | path-keyed | landed stalk-2 |
 | `SYS_BIND` | path-keyed (symbolic) | v1.x (no v1.0 consumer; D1) |

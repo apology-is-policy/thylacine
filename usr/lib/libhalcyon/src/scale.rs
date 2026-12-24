@@ -52,6 +52,20 @@ pub fn step(pct: u16, dir: i8) -> u16 {
     }
 }
 
+/// The nearest of the five values to any percent: round half up to a step,
+/// then into the range. For a percent that was worked out, not chosen.
+pub const fn nearest_pct(pct: u16) -> u16 {
+    let step = SCALE_STEP as u32;
+    let snapped = (2 * pct as u32 + step) / (2 * step) * step;
+    if snapped < SCALE_MIN as u32 {
+        SCALE_MIN
+    } else if snapped > SCALE_MAX as u32 {
+        SCALE_MAX
+    } else {
+        snapped as u16
+    }
+}
+
 /// The scale for a `px_w x px_h` scanout of `mm_w x mm_h` millimetres:
 /// each axis' DPI snapped to the nearest 0.25 of the reference, the
 /// SMALLER of the two (a monitor lying about one axis must not blow the
@@ -82,10 +96,22 @@ pub fn scale_pct(px_w: u32, px_h: u32, mm_w: u32, mm_h: u32) -> u16 {
 /// (2 m: no monitor; a zero is garbage too).
 pub const EDID_MM_MAX: u32 = 2000;
 
+/// Whether an EDID's size is an aspect ratio written where the size goes:
+/// 16:9 or 16:10 as centimetres, as millimetres, or as tenths of them. There
+/// are displays that do this, and such a size under any mode is hundreds of
+/// pixels to the inch: the most there is, for a display of a hundred. (EDID
+/// 1.4's own way to give a ratio, one of the two centimetre bytes zero, is
+/// no size already.) A display of exactly one of these sizes is read as one
+/// that does not say; a platform that knows better declares its scale.
+fn aspect_as_size(mm_w: u32, mm_h: u32) -> bool {
+    matches!((mm_w, mm_h), (16, 9) | (16, 10) | (160, 90) | (160, 100) | (1600, 900) | (1600, 1000))
+}
+
 /// The display's image size in millimetres from a base EDID block
 /// (untrusted device input; VESA E-EDID 1.4): None unless the block is 128
 /// bytes with the fixed header, a valid checksum, and a size in
-/// 1..=EDID_MM_MAX on both axes. The first detailed timing descriptor
+/// 1..=EDID_MM_MAX on both axes that is not an aspect ratio
+/// (`aspect_as_size`). The first detailed timing descriptor
 /// (bytes 54..72, a timing iff its pixel clock is non-zero) carries the
 /// size in mm; without one the basic parameters' centimetres (bytes 21,
 /// 22) x 10 stand in.
@@ -111,7 +137,7 @@ pub fn parse_edid_mm(edid: &[u8]) -> Option<(u32, u32)> {
         (b[21] as u32 * 10, b[22] as u32 * 10)
     };
     let ok = |v: u32| (1..=EDID_MM_MAX).contains(&v);
-    if ok(mm_w) && ok(mm_h) {
+    if ok(mm_w) && ok(mm_h) && !aspect_as_size(mm_w, mm_h) {
         Some((mm_w, mm_h))
     } else {
         None
@@ -163,6 +189,34 @@ pub fn declared_scale(bootargs: &[u8]) -> Declared {
         }
     }
     out
+}
+
+/// The scale a session states at its start (HALCYON-SCALE 6): what
+/// `stated` made of the user's `/env/HALCYON_SCALE` word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stated {
+    /// One of the five values: the session writes `scale <pct>`.
+    Pct(u16),
+    /// No word, an empty one, or `auto`: the session writes `scale auto`.
+    Auto,
+    /// A word that is none of those: the session says so and writes
+    /// `scale auto`.
+    Unknown,
+}
+
+/// What a session states of the scale, from the user's word alone. It states
+/// one whatever the word: an override is the seat's and stands until it is
+/// replaced or put down, so a session that said nothing would begin at the
+/// scale the one before it left.
+pub fn stated(word: Option<&str>) -> Stated {
+    let word = match word.map(str::trim) {
+        None | Some("") | Some("auto") => return Stated::Auto,
+        Some(word) => word,
+    };
+    match word.parse::<u16>() {
+        Ok(p) if is_valid_pct(p) => Stated::Pct(p),
+        _ => Stated::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +284,25 @@ mod tests {
     }
 
     #[test]
+    fn any_percent_has_a_nearest_of_the_five() {
+        // Every percent there is lands on one of the five, and each of them on itself.
+        for p in 0..=u16::MAX {
+            assert!(is_valid_pct(nearest_pct(p)), "{}", p);
+        }
+        for p in [100u16, 125, 150, 175, 200] {
+            assert_eq!(nearest_pct(p), p);
+        }
+        // Half a step is 12.5: 112 is nearer 100, 113 nearer 125, and so at each boundary.
+        assert_eq!((nearest_pct(112), nearest_pct(113)), (100, 125));
+        assert_eq!((nearest_pct(137), nearest_pct(138)), (125, 150));
+        assert_eq!((nearest_pct(162), nearest_pct(163)), (150, 175));
+        assert_eq!((nearest_pct(187), nearest_pct(188)), (175, 200));
+        // Outside the range it is the end of it.
+        assert_eq!((nearest_pct(0), nearest_pct(75), nearest_pct(99)), (100, 100, 100));
+        assert_eq!((nearest_pct(213), nearest_pct(250), nearest_pct(u16::MAX)), (200, 200, 200));
+    }
+
+    #[test]
     fn the_pixel_helpers_round_half_up() {
         assert_eq!(round_half_up(17.5), 18);
         assert_eq!(round_half_up(17.49), 17);
@@ -262,6 +335,25 @@ mod tests {
         let mut long = [0u8; 256];
         long[..128].copy_from_slice(&edid((60, 34), Some((597, 336))));
         assert_eq!(parse_edid_mm(&long), Some((597, 336)));
+    }
+
+    #[test]
+    fn an_aspect_ratio_where_the_size_goes_is_no_size() {
+        // As the basic parameters' centimetres, and as the timing's millimetres.
+        assert_eq!(parse_edid_mm(&edid((16, 9), None)), None);
+        assert_eq!(parse_edid_mm(&edid((16, 10), None)), None);
+        for mm in [(16, 9), (16, 10), (160, 90), (160, 100), (1600, 900), (1600, 1000)] {
+            assert_eq!(parse_edid_mm(&edid((60, 34), Some(mm))), None, "{mm:?}");
+        }
+        // What one would have made of a 2560x1440 display: the most there is.
+        assert_eq!(scale_pct(2560, 1440, 160, 90), SCALE_MAX);
+        // The timing's size is asked first, and a size a millimetre from a
+        // ratio is a size.
+        assert_eq!(parse_edid_mm(&edid((16, 9), Some((597, 336)))), Some((597, 336)));
+        assert_eq!(parse_edid_mm(&edid((60, 34), Some((160, 91)))), Some((160, 91)));
+        assert_eq!(parse_edid_mm(&edid((60, 34), Some((161, 90)))), Some((161, 90)));
+        assert_eq!(parse_edid_mm(&edid((17, 9), None)), Some((170, 90)));
+        assert_eq!(parse_edid_mm(&edid((16, 11), None)), Some((160, 110)));
     }
 
     #[test]
@@ -298,5 +390,25 @@ mod tests {
         assert_eq!(declared_scale(b"xthylacine.scale=200"), None, "a letter before the key is another word");
         assert_eq!(declared_scale(b"thylacine.scalex=200"), None, "a longer key is another key");
         assert_eq!(declared_scale(b"thylacine.scale=150 thylacine.scale=bad"), Invalid, "the last token wins even when invalid");
+    }
+
+    #[test]
+    fn a_session_states_a_scale_whatever_the_users_word() {
+        use super::Stated::*;
+        // No word is not silence: the session puts the last one's override
+        // down.
+        assert_eq!(stated(Option::None), Auto);
+        assert_eq!(stated(Some("")), Auto, "an empty variable is an unset one");
+        assert_eq!(stated(Some(" \n")), Auto);
+        assert_eq!(stated(Some("auto")), Auto);
+        assert_eq!(stated(Some("auto\n")), Auto, "the word as echo writes it");
+        for (word, p) in [("100\n", 100u16), ("125\n", 125), ("150\n", 150), ("175\n", 175), ("200\n", 200)] {
+            assert_eq!(stated(Some(word)), Pct(p));
+        }
+        assert_eq!(stated(Some(" 150 ")), Pct(150));
+        // Off the table, or no number: said by the reader, and still stated.
+        for word in ["0", "99", "110", "225", "300", "99999", "1.5", "150%", "150 200", "AUTO", "automatic", "x"] {
+            assert_eq!(stated(Some(word)), Unknown, "{word:?}");
+        }
     }
 }

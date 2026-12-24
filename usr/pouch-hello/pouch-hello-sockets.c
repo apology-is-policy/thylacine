@@ -734,9 +734,27 @@ static int test_round_trip(void)
     return 0;
 }
 
+/* ---------- one listener for the legs that follow ---------- */
+
+/* The boot's registry has sixteen names, and closing a listener gives none back: a name
+ * is its poster's until that exits, and is never free for another. So these legs share one. */
+#define LEGS_PATH "/srv/pouch-hello-intr"
+
+static int legs_listener(struct sockaddr_un *addr)
+{
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    memcpy(addr->sun_path, LEGS_PATH, sizeof(LEGS_PATH));
+    if (s < 0 || bind(s, (struct sockaddr *)addr, sizeof(*addr)) != 0 || listen(s, 1) != 0) {
+        printf("test: the legs' listener errno=%d\n", errno);
+        return -1;
+    }
+    return s;
+}
+
 /* ---------- a caught note in accept and in a byte-stream read ---------- */
 
-#define INTR_PATH "/srv/pouch-hello-intr"
 #define INTR_DEADLINE_MS 20000LL
 
 static volatile sig_atomic_t g_intr_caught;
@@ -862,17 +880,8 @@ static void *intr_recv_waiter(void *arg)
  * connection whole. It is a thread because Pouch has no fork, and because a second Proc
  * may not dial this one's service. A kernel that does not unwind these waits leaves it
  * asleep, and main reports that at the deadline. */
-static int test_note_intr(void)
+static int test_note_intr(int s, const struct sockaddr_un *addr)
 {
-    int s = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, INTR_PATH, sizeof(INTR_PATH));
-    if (s < 0 || bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, 1) != 0) {
-        printf("test: note-intr: listener errno=%d\n", errno);
-        return 1;
-    }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = intr_handler;
@@ -905,7 +914,7 @@ static int test_note_intr(void)
         return intr_stuck("accept not interrupted", &w);
     }
     int c = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (c < 0 || connect(c, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+    if (c < 0 || connect(c, (const struct sockaddr *)addr, sizeof(*addr)) != 0 ||
         write(c, "A", 1) != 1) {
         printf("test: note-intr: connect after EINTR errno=%d\n", errno);
         return intr_stuck("no connection for the waiter", &w);
@@ -920,7 +929,7 @@ static int test_note_intr(void)
 
     /* recv: the waiter blocks reading its connected socket. The post names it. */
     c = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (c < 0 || connect(c, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    if (c < 0 || connect(c, (const struct sockaddr *)addr, sizeof(*addr)) != 0) {
         printf("test: note-intr: connect for recv errno=%d\n", errno);
         return 1;
     }
@@ -957,9 +966,64 @@ static int test_note_intr(void)
     sigaction(SIGUSR1, &sa, NULL);
     close(conn);
     close(c);
-    close(s);
     close(said[0]);
     close(said[1]);
+    return 0;
+}
+
+/* ---------- recv on an accepted connection ---------- */
+
+/* A short header first, and the body after it, as every length-prefixed protocol reads.
+ * A connection is bytes with no messages, so what the first recv does not take waits for
+ * the second. The accepted end is the kernel's own descriptor and stats as a socket, as
+ * an end of a pair does, and only a pair of packets may drop the rest. Everything has
+ * arrived before the first recv: a rest that came later would hide a dropped one. */
+static int test_recv_in_parts(int s, const struct sockaddr_un *addr)
+{
+    static const char sent[] = "HDR4the body after it";
+    enum { ALL = sizeof(sent) - 1, HEAD = 4 };
+    int c = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (c < 0 || connect(c, (const struct sockaddr *)addr, sizeof(*addr)) != 0) {
+        printf("test: recv-parts: connect errno=%d\n", errno);
+        return 1;
+    }
+    int conn = accept(s, NULL, NULL);
+    if (conn < 0 || write(c, sent, ALL) != ALL) {
+        printf("test: recv-parts: accept or write errno=%d\n", errno);
+        return 1;
+    }
+    int type = -1;
+    socklen_t len = sizeof(type);
+    if (getsockopt(conn, SOL_SOCKET, SO_TYPE, &type, &len) != 0 || type != SOCK_STREAM) {
+        printf("test: recv-parts: the accepted end reads as type %d errno=%d\n", type, errno);
+        return 1;
+    }
+    char got[64];
+    ssize_t n = recv(conn, got, HEAD, 0);
+    if (n != HEAD || memcmp(got, sent, HEAD) != 0) {
+        printf("test: recv-parts: the header gave %zd errno=%d\n", n, errno);
+        return 1;
+    }
+    /* Asked before it is read: a recv for a rest that was dropped would wait for ever. */
+    struct pollfd pf = { conn, POLLIN, 0 };
+    int ready = poll(&pf, 1, 5000);
+    if (ready != 1 || !(pf.revents & POLLIN)) {
+        printf("test: recv-parts: nothing is left after the header (poll %d)\n", ready);
+        return 1;
+    }
+    n = recv(conn, got, sizeof(got), 0);
+    if (n != ALL - HEAD || memcmp(got, sent + HEAD, ALL - HEAD) != 0) {
+        printf("test: recv-parts: the body gave %zd want %d errno=%d\n", n, ALL - HEAD, errno);
+        return 1;
+    }
+    if (send(conn, "ok", 2, 0) != 2 || recv(c, got, sizeof(got), 0) != 2 ||
+        memcmp(got, "ok", 2) != 0) {
+        printf("test: recv-parts: the answer errno=%d\n", errno);
+        return 1;
+    }
+    close(conn);
+    close(c);
+    printf("test: an accepted connection gives a header, and then the body\n");
     return 0;
 }
 
@@ -985,7 +1049,10 @@ int main(int argc, char **argv)
     if (test_round_trip() != 0)          return 1;
     if (test_cross_proc_gate() != 0)     return 1;
     if (test_fdset_guard() != 0)         return 1;
-    if (test_note_intr() != 0)           return 1;
+    struct sockaddr_un addr;
+    int s = legs_listener(&addr);
+    if (s < 0 || test_recv_in_parts(s, &addr) != 0 || test_note_intr(s, &addr) != 0) return 1;
+    close(s);
     fflush(stdout);
 
     /* The census is what joey matches: a stale binary prints the old marker. */

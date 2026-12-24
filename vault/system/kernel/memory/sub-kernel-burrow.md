@@ -2,14 +2,14 @@
 id: sub-kernel-burrow
 type: sub
 parent: moc-kernel-memory
-title: "The Burrow — a memory object with two refcounts and eight backings"
+title: "The Burrow — a memory object with two refcounts and nine backings"
 code: ["kernel/burrow.c", "kernel/include/thylacine/burrow.h", "kernel/test/test_burrow.c", "kernel/test/test_shared_anon.c"]
 audit: hard
 guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-11-14
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -100,7 +100,7 @@ is.
 
 **The deferred-free pair** — `burrow_release_mapping_settled_deferred` and
 `burrow_free_deferred` — exists because a FILE-backed Burrow's free reaches
-`spoor_clunk`, which may **sleep**, while every VMA mutator holds `as->lock`, a
+`spoor_clunk` (or `spoor_unkeep`), which may **sleep**, while every VMA mutator holds `as->lock`, a
 spinlock. `burrow_release_mapping_settled_deferred` drops the mapping ref under
 the lock but does **not** free, and takes the I-32 charge decision inside that
 same hold (below; a NULL `payer` settles nothing). It hands the caller the
@@ -250,6 +250,10 @@ buddy-rounded count actually billed), and `shared_out`.
   can never be refunded twice — the direction that would inflate a Proc's
   budget. It is reachable **only** from inside a settled drop: there is no
   stand-alone claim and no restore.
+- **The drop that hands its record out** — `burrow_unref_charged`: the same drop for a caller that cannot
+  hold the payer's space still (a Loom's poll thread beside its owner's exec). It returns whose pages and
+  how many, and `proc_page_refund` looks for that space under the process table's lock. The two below are
+  built on it.
 - **The settled drops** — `burrow_unref_settled` / `burrow_unref_settled_in`
   (a handle drop) and `burrow_release_mapping_settled_deferred` (a mapping
   drop, deferred like its unsettled twin) — run the decrement, the `{0,0}` dual
@@ -433,6 +437,16 @@ survivor by the private images and shared anonymous Burrows it maps.
 
 ### Shared anonymous memory (2026-11-14; operator votes 117 + 119)
 
+`BURROW_TYPE_WATERHOLE` is the memory behind an open file ([[sub-kernel-waterhole]]): the
+sparse pagemap with every page installed at creation, nodes charged to the pool alone, no
+payer. `burrow_create_waterhole` yields every 256 pages, so its caller holds no lock, and
+answers NULL to a thread that is to die. `burrow_map_waterhole` is its only way into a space. It installs every leaf in the
+hold that inserts the VMA, 128 at a time (`mmu_install_user_run`, [[sub-kernel-mmu]]), marks it
+`VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_waterhole_map`), so
+nothing is charged or allocated at a touch. `futex_id` names it and an ANON_SHARED Burrow to a
+futex ([[sub-kernel-torpor]]): a counter's next value, set while the creator's reference is
+the only one, never used again. It is not `shared_out`'s, which is set on a Burrow in use.
+
 `BURROW_TYPE_ANON_SHARED` is the memory a fork shares: the phenotype's
 `MAP_SHARED|MAP_ANONYMOUS` and a shared `/dev/zero` map through a descriptor
 open for writing ([[sub-kernel-vivarium]]). Its backing is ANON_LAZY's -- a
@@ -468,7 +482,11 @@ baseline: `shared_anon.fork_shares_the_page` (one physical page behind both
 leaves; the private map beside it, one variable away, gets a copy; the fork
 charges the child the private clone's footprint and nothing for the shared
 page),
-`creator_pays_every_mint`, `unmap_keeps_the_page`, `creator_death_hands_over`,
+`creator_pays_every_mint`, `unmap_keeps_the_page`, `detach_keeps_the_page` (the
+whole-mapping `burrow_unmap` reaches the release with no type check of its own,
+where the munmap's range detach checks first, so the release's admission is
+all that keeps a sharer's page; added 2026-11-14 after procs7's MS7 showed no
+test reached that caller), `creator_death_hands_over`,
 `install_loser_refunds` (a probe runs the rival's fault between the loser's
 charge and its install), `protect_split_keeps_payer`,
 `dontneed_keeps_contents`, `refused_mint_refunds` (a full pool before the
@@ -610,8 +628,12 @@ charge record (`charge_as_id` / `charge_pages` / `shared_out`), B-1a's
 source's lock during one clone -- NULL at all other times), and then a
 union-by-convention of per-type fields — `pages`/`order` for contiguous
 backings, a hardware-object pointer and PA for the foreign ones, a Spoor plus
-file offset plus cache-key scalars for file-backed (`file_devno` is the whole
-64-bit devno, as [[sub-kernel-image]]'s key requires), the pagemap `pm` (32
+file offset plus, for file-backed, the file's identity, which the maps listing
+reads (`file_devno`, the whole 64-bit devno, and `file_qid_path`; the Image
+cache's key is read from the Spoor, [[sub-kernel-image]]; round 6 F10 retired
+`file_qid_vers` and `file_dc`, written at create and read by nothing) and `spoor_kept` (the Image
+cache registered it, `burrow_keep_spoor`: its hold on the Spoor is a keep, which the free drops with
+`spoor_unkeep` instead of `spoor_clunk`; [[sub-kernel-spoor]]), the pagemap `pm` (32
 bytes, embedded) shared between file-backed and lazy-anon
 ([[sub-kernel-pagemap]]).
 

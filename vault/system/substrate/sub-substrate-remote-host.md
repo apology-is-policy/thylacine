@@ -13,16 +13,17 @@ hazards: []
 abis: []
 design: ["docs/GPU-HOST-SETUP.md", "docs/GPU-DESIGN.md"]
 created: 2026-09-21
-updated: 2026-11-03
+updated: 2026-12-22
 ---
 ## Purpose
 
 `tools/warp-host.sh` drives a REMOTE Linux host from the build host (the Mac):
 it pushes the committed tree plus the boot artifacts built here, then runs one
 verb's boot(s) there over ssh and greps its own positive evidence out of the
-log. Two hosts exist: `thyla-gl` (a Parallels VM: TCG + lavapipe) and
-`thyla-pi` (a Pi 400: KVM + a real V3D), selected by `WARP_HOST`. It never
-builds remotely. This dossier covers `sync` in depth -- the verb every other
+log. One host exists, the default: `thyla-pi` (a Pi 400: KVM + a real V3D).
+`WARP_HOST` names another and `WARP_ACCEL=tcg` is for one without KVM; the
+Parallels VM `thyla-gl` (TCG + lavapipe) was removed on purpose (2026-12-21), so
+nothing runs the lavapipe leg. It never builds remotely. This dossier covers `sync` in depth -- the verb every other
 verb, and every hand-run remote gate, stands on -- and only lists the rest.
 
 ## Contract
@@ -138,11 +139,20 @@ Not an audit surface. The 09-21 failure is the one to keep in mind: the sync
 VERIFIED everything it shipped, and what broke was a file it did not know the
 consumer read.
 
-`poison-retire` is red by design until the broker's retirement rule is scoped
-(OPEN-BUGS 2026-11-03T11:53Z): `warp-prove poison-hold` keeps one fenced slot
-poisoned while the scenario times a surface destroy from another client, with an
-unpoisoned control leg one variable away. A ctx needs virgl, so it runs on a GL
-host only.
+`poison-retire`: `warp-prove poison-hold` keeps one fenced slot poisoned while the
+scenario times a surface destroy from another client, with an unpoisoned control leg
+one variable away. It was written red, before the broker's retirement rule was scoped
+([[sub-lictor]]); a red now is a finding. `set-aside-late`: a chain that outlives its
+compositor must not be counted by the next one's first client. `ring-late`: a program
+that maps its Venus command ring over the compositor's death must not keep the next one
+out, and the ring must be freed once it is unmapped. `gap-late`: a device that answers
+every command between two compositors late must not keep the next one out, contexts and
+links included. `pair-restart`: the compositor ends before it serves for as long as the
+device offers Vulkan, so warden starts Lictor and it again; the second Lictor must serve
+the display and GL, and no Vulkan. `img` also begins a stall of 3 s three times and shows
+an image that the device then refuses, so its boot declares `thylacine.test-stall-for`.
+`ring-late` and `pair-restart` need Venus and the others
+virgl, so all five run on a GL host only.
 
 ## Seams
 

@@ -89,7 +89,7 @@ static int do_send(struct p9_transport *t, const u8 *buf, size_t len) {
         if (n <= 0) {
             t->state         = P9_TRANS_ERROR;
             t->total_errors++;
-            return -1;
+            return n == P9_TRANSPORT_HUNGUP ? P9_TRANSPORT_HUNGUP : -1;
         }
         if ((size_t)n > len - sent) {
             // Backend bug: claimed to write more than we asked.
@@ -193,6 +193,7 @@ int p9_transport_send(struct p9_transport *t,
 
     int rc = do_send(t, msg, len);
     if (rc == P9_TRANSPORT_EAGAIN) return P9_TRANSPORT_EAGAIN;  // #349: retryable
+    if (rc == P9_TRANSPORT_HUNGUP) return P9_TRANSPORT_HUNGUP;
     if (rc < 0) return -1;
     t->total_sent++;
     return 0;
@@ -252,10 +253,24 @@ bool p9_transport_recv_ready(struct p9_transport *t, struct poll_waiter *pw) {
     return t->ops.recv_ready(t->ops.ctx, pw);
 }
 
+bool p9_transport_send_ready(struct p9_transport *t, size_t need,
+                             struct poll_waiter *pw) {
+    if (!t || t->magic != P9_TRANSPORT_MAGIC) return true;
+    if (t->state == P9_TRANS_CLOSED) return true;
+    if (!t->ops.send_ready) return false;
+    return t->ops.send_ready(t->ops.ctx, need, pw);
+}
+
 void p9_transport_hangup(struct p9_transport *t) {
     if (!t || t->magic != P9_TRANSPORT_MAGIC) return;
     if (t->state == P9_TRANS_CLOSED) return;
     if (t->ops.hangup) t->ops.hangup(t->ops.ctx);
+}
+
+u64 p9_transport_deadline(struct p9_transport *t) {
+    if (!t || t->magic != P9_TRANSPORT_MAGIC) return 0;
+    if (t->state == P9_TRANS_CLOSED) return 0;
+    return t->ops.deadline ? t->ops.deadline(t->ops.ctx) : 0;
 }
 
 // =============================================================================
@@ -424,8 +439,15 @@ int p9_handshake_progress_step(struct p9_handshake_progress *h, u64 now_ns) {
     if (h->phase == P9_HS_VERSION_SEND || h->phase == P9_HS_ATTACH_SEND) {
         int rc = p9_transport_progress_send(h->progress);
         if (rc < 0) return handshake_fail(h, -T_E_IO);
-        if (rc > 0) h->phase = h->phase == P9_HS_VERSION_SEND
-                               ? P9_HS_VERSION_RECV : P9_HS_ATTACH_RECV;
+        if (rc > 0) {
+            // Wholly on the wire: recorded as every push records its frame
+            // (a no-op for the Tversion's NOTAG).
+            u32 size; u8 type; u16 tag;
+            if (p9_peek_header(h->out, h->out_cap, &size, &type, &tag) == 0)
+                (void)p9_session_mark_sent(h->session, tag);
+            h->phase = h->phase == P9_HS_VERSION_SEND
+                       ? P9_HS_VERSION_RECV : P9_HS_ATTACH_RECV;
+        }
         return 0;
     }
     int len = p9_transport_progress_recv(h->progress);

@@ -43,6 +43,7 @@
 #include <thylacine/smp.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/syscall.h>    // PTY-4: SYS_WAIT_PID + the wait flags
+#include <thylacine/territory.h>
 #include <thylacine/thread.h>
 #include <thylacine/vivarium.h>  // #247/F3: the sigtab the exec reset frees
 #include "../../mm/slub.h"      // #247/F3: kzalloc -- a REAL sigtab, so the kfree runs
@@ -2384,7 +2385,7 @@ void test_proc_job_stop_orphan_rule(void) {
         c_hup     = js_note_count(c, NOTE_NAME_TTY_HUP);
         c_cont    = js_note_count(c, NOTE_NAME_TTY_CONT);
         c_latched = (__atomic_load_n(&c->proc_flags, __ATOMIC_ACQUIRE) &
-                     PROC_FLAG_TTY_TERMINATE_PENDING) != 0;
+                     PROC_FLAG_HUP_TERMINATE_PENDING) != 0;
         c2_req    = (int)c2->job_stop_req;
         c2_hup    = js_note_count(c2, NOTE_NAME_TTY_HUP);
         c_run_hup = js_note_count(c_run, NOTE_NAME_TTY_HUP);
@@ -2678,9 +2679,6 @@ void test_proc_rfork_refused_while_terminating(void) {
 
 #define WALK_CHAIN_DEPTH 2048
 
-// In .bss: WALK_CHAIN_DEPTH pointers are a whole kernel stack.
-static struct Proc *g_walk_chain[WALK_CHAIN_DEPTH];
-
 struct walk_chain_seen {
     int first_pid, last_pid;   // the chain's two ends
     int first_at, last_at;     // the visit index of each, -1 until seen
@@ -2696,31 +2694,34 @@ static int walk_chain_cb(struct Proc *p, void *arg) {
 }
 
 void test_proc_walk_deep_chain(void) {
+    // In test scratch: WALK_CHAIN_DEPTH pointers are a whole kernel stack.
+    struct Proc **chain = test_scratch(WALK_CHAIN_DEPTH * sizeof(struct Proc *));
+    TEST_ASSERT(chain != NULL, "the chain's pointer array");
     int built = 0;
     struct Proc *parent = kproc();
     while (built < WALK_CHAIN_DEPTH) {
         struct Proc *p = proc_alloc();
         if (!p) break;
         proc_test_link_child(parent, p);
-        g_walk_chain[built++] = p;
+        chain[built++] = p;
         parent = p;
     }
 
     struct walk_chain_seen s = { -1, -1, -1, -1, 0 };
     bool found_deepest = false;
     if (built == WALK_CHAIN_DEPTH) {
-        s.first_pid = g_walk_chain[0]->pid;
-        s.last_pid  = g_walk_chain[built - 1]->pid;
+        s.first_pid = chain[0]->pid;
+        s.last_pid  = chain[built - 1]->pid;
         (void)proc_for_each(walk_chain_cb, &s);
-        found_deepest = proc_find_by_pid(s.last_pid) == g_walk_chain[built - 1];
+        found_deepest = proc_find_by_pid(s.last_pid) == chain[built - 1];
     }
 
     // Deepest first: proc_free refuses a Proc that still has children.
     for (int i = built - 1; i >= 0; i--) {
-        proc_test_unlink(g_walk_chain[i]);
-        g_walk_chain[i]->state = PROC_STATE_ZOMBIE;
-        proc_free(g_walk_chain[i]);
-        g_walk_chain[i] = NULL;
+        proc_test_unlink(chain[i]);
+        chain[i]->state = PROC_STATE_ZOMBIE;
+        proc_free(chain[i]);
+        chain[i] = NULL;
     }
 
     TEST_EXPECT_EQ(built, WALK_CHAIN_DEPTH, "the whole chain was allocated");
@@ -2792,7 +2793,8 @@ void test_proc_walk_preorder_and_early_exit(void) {
 // ARCH 7.9.1 part B: only a kill that finds the Proc already terminating forces
 // its final close. The first kill, an exit_group, and every termination that is
 // not a kill (a hangup, EXITKILL, a legate scope's end: the string wrapper)
-// leave the close orderly. Threadless Procs: the bare calls are sound because
+// leave the close orderly. A confined Proc's is forced by the first of either, and by
+// neither its own exit nor a hangup. Threadless Procs: the bare calls are sound because
 // the peer walk and its wakes have nothing to reach.
 void test_proc_kill_forces_final_close(void) {
     struct Proc *a = proc_alloc();
@@ -2836,18 +2838,44 @@ void test_proc_kill_forces_final_close(void) {
     bool e_hangup  = (__atomic_load_n(&e->proc_flags, __ATOMIC_ACQUIRE) &
                       PROC_FLAG_EXIT_CLOSE_FORCED) != 0;
 
+    struct Proc *f = proc_alloc();
+    struct Proc *g = proc_alloc();
+    TEST_ASSERT(f && g, "proc_alloc x2");
+    f->territory = territory_alloc();
+    g->territory = territory_alloc();
+    TEST_ASSERT(f->territory && g->territory, "territory_alloc x2");
+    proc_confine(f);
+    proc_confine(g);
+    proc_group_terminate_code(f, 0, "ok");
+    proc_group_terminate(f, NOTE_SIG_HUP, "hangup");
+    bool f_exit   = (__atomic_load_n(&f->proc_flags, __ATOMIC_ACQUIRE) &
+                     PROC_FLAG_EXIT_CLOSE_FORCED) != 0;
+    proc_group_terminate(f, NOTE_SIG_KILL, "launcher exited");
+    bool f_ended  = (__atomic_load_n(&f->proc_flags, __ATOMIC_ACQUIRE) &
+                     PROC_FLAG_EXIT_CLOSE_FORCED) != 0;
+    int  f_code   = f->group_exit_code;
+    proc_group_kill(g);
+    bool g_first  = (__atomic_load_n(&g->proc_flags, __ATOMIC_ACQUIRE) &
+                     PROC_FLAG_EXIT_CLOSE_FORCED) != 0;
+
     a->state = b->state = c->state = d->state = e->state = PROC_STATE_ZOMBIE;
+    f->state = g->state = PROC_STATE_ZOMBIE;
     proc_free(a);
     proc_free(b);
     proc_free(c);
     proc_free(d);
     proc_free(e);
+    proc_free(f);
+    proc_free(g);
 
     TEST_ASSERT(a_msg && a_msg[0] == 'k', "a kill terminates as \"killed\"");
     TEST_ASSERT(!a_first, "the first kill leaves the final close orderly");
     TEST_ASSERT(a_second, "a kill that finds it terminating forces it");
     TEST_ASSERT(!b_other, "a hangup after an exit does not force it");
     TEST_ASSERT(b_kill, "a kill after an exit forces it");
+    TEST_ASSERT(!f_exit, "a confined Proc's own exit is orderly, a hangup after it too");
+    TEST_ASSERT(f_ended && f_code == 0, "its launcher's end forces it, and the exit's code stands");
+    TEST_ASSERT(g_first, "so does its first kill");
     TEST_EXPECT_EQ(b_code, 0, "and the exit's code stands");
     TEST_ASSERT(!c_wrap, "a second termination through the wrapper never forces");
     TEST_ASSERT(d_closing, "a first kill that finds the final close under way forces it");

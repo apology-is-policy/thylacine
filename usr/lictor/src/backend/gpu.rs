@@ -156,6 +156,13 @@ enum Teardown {
     Leaked,
 }
 
+/// A retired HOST3D ring a program still maps. `clear`: no chain could reach it
+/// when it retired, so its release frees it at once; else the release owes that.
+struct ParkedRing {
+    ring: HostRing,
+    clear: bool,
+}
+
 /// One display-condemned resource. `unref_requested` is what keeps the drain
 /// from ACCELERATING a free: an id parked at a pre-quiesce eviction whose
 /// owner has not yet asked to free it is simply un-parked by the drain, and
@@ -167,13 +174,12 @@ struct Condemned {
     unref_requested: bool,
 }
 const VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB: u32 = 0x0208;
-const VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
+const VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: u32 = crate::fence::CMD_RESOURCE_UNMAP_BLOB;
 
 // W-3a (WARP-WSI-DESIGN section 4.2): the 2D-group command that binds a
 // scanout to a BLOB resource, carrying the shape a blob does not have
 // (format + width/height + strides/offsets -- VIRTIO 1.2 section 5.7.6.7,
-// struct virtio_gpu_set_scanout_blob). Contiguous after CREATE_BLOB. Probe-
-// only until the presentable object (W-3c) makes it a present-path command.
+// struct virtio_gpu_set_scanout_blob). Contiguous after CREATE_BLOB.
 const VIRTIO_GPU_CMD_SET_SCANOUT_BLOB: u32 = 0x010d;
 
 // virtio-gpu capset ids: 1 = VIRGL, 2 = VIRGL2, 4 = VENUS. Named so the V-0b
@@ -265,85 +271,6 @@ const _: () = assert!(
     "hostmem probe ids must sit below SCREEN_RES / within the ctx window and be distinct"
 );
 
-/// V-3b-1b: a page-aligned allocator over the hostmem BAR's shm region, handing
-/// out non-overlapping byte offsets (relative to the region window base -- the
-/// frame `map_blob` and `burrow_from_hostmem` both use) for HOST3D ring blobs.
-/// V-3b-1c makes it persistent (a Gpu field) and adds a first-fit free-list so a
-/// retired ring's offset is reclaimed: a persistent daemon mints and tears down
-/// rings across client sessions, so bump-only would exhaust the region.
-struct HostmemAllocator {
-    next: u64,
-    len: u64,
-    /// Freed (offset, page-rounded size) extents, first-fit reuse. No coalescing
-    /// at v1.0: ring blobs are uniform-ish (page-rounded, <= WARP_RING_MAX), so
-    /// same-size frees exact-match without splitting and the list stays flat; a
-    /// split extent's remainder is retained. A push that cannot grow the Vec
-    /// leaks the extent (bump-only fallback) rather than aborting -- the offset
-    /// is lost, never double-handed.
-    free: alloc::vec::Vec<(u64, u64)>,
-}
-
-impl HostmemAllocator {
-    fn new(region_len: u64) -> Self {
-        Self {
-            next: 0,
-            len: region_len,
-            free: alloc::vec::Vec::new(),
-        }
-    }
-
-    /// Reserve `size` bytes (rounded up to a page); returns the offset, or None
-    /// when the region cannot fit it. Reuses a freed extent (first fit) before
-    /// growing the region. Overflow-safe on every arithmetic step.
-    fn alloc(&mut self, size: u64) -> Option<u64> {
-        if size == 0 {
-            // A zero-size reservation would not advance `next`, so it would alias
-            // the next allocation -- refuse it rather than hand out a non-region.
-            return None;
-        }
-        let size = size.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
-        if let Some(i) = self.free.iter().position(|&(_, sz)| sz >= size) {
-            let (off, sz) = self.free[i];
-            if sz == size {
-                self.free.swap_remove(i);
-            } else {
-                self.free[i] = (off + size, sz - size); // split: retain the remainder
-            }
-            return Some(off);
-        }
-        let off = self.next;
-        let end = off.checked_add(size)?;
-        if end > self.len {
-            return None;
-        }
-        self.next = end;
-        Some(off)
-    }
-
-    /// Return a page-aligned extent to the free-list. `size` MUST be the value
-    /// passed to the `alloc` that returned `offset` (the caller carries it in the
-    /// HostRing). Rejects (and logs) an extent that runs past the bump watermark
-    /// or overlaps an already-freed extent: a double-free would else sit twice in
-    /// the list and hand one offset to two live rings (holotype F1 defense-in-depth,
-    /// behind the non-Copy handle). A legitimate free is always within `[0,next)`
-    /// and disjoint from the list, so the guard never rejects one. A reserve
-    /// failure leaks the extent rather than aborting.
-    fn free(&mut self, offset: u64, size: u64) {
-        let size = (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let end = offset.saturating_add(size);
-        if end > self.next || self.free.iter().any(|&(o, s)| offset < o + s && o < end) {
-            say!(
-                "tapestryd: hostmem free rejected (offset={:#x} size={:#x}) -- oob/overlap, double-free?",
-                offset, size
-            );
-            return;
-        }
-        if self.free.try_reserve(1).is_ok() {
-            self.free.push((offset, size));
-        }
-    }
-}
-
 // V-3b-1b: virtio_gpu map_info cache types (VIRTIO_GPU_MAP_CACHE_*, section 5.7).
 // map_blob returns one; the guest PTE must map at the MATCHING attribute
 // (GPU-DESIGN 6.2 "honored exactly") or a mismatched host/guest alias loses
@@ -415,7 +342,7 @@ const VIRTIO_GPU_CMD_SUBMIT_3D: u32 = 0x0207;
 // response until its fence signals, echoing flags + fence_id back -- so the
 // virtqueue used-buffer notification IS the fence completion (GPU-DESIGN
 // section 4.3: "we are labelling what we have", not building fence machinery).
-const VIRTIO_GPU_FLAG_FENCE: u32 = 1 << 0;
+const VIRTIO_GPU_FLAG_FENCE: u32 = crate::fence::FLAG_FENCE;
 // hdr.flags bit 1 (section 5.7.6.7): hdr.ring_idx (byte 20) is valid -- the
 // fence rides that per-context timeline (virglrenderer: virgl_renderer_context_
 // create_fence with ring_idx) instead of the device-global one. Venus binds a
@@ -436,21 +363,24 @@ const GPU_RESP_EDID_LEN: u32 = GPU_CTRL_HDR_LEN + 8 + 1024;
 /// no image size the base does not).
 const EDID_BLOCK_LEN: usize = 128;
 const VIRTIO_GPU_RESP_OK_MAP_INFO: u32 = 0x1106;
-// The W-3a probe's discriminator set, pub so the server-side probe can read
-// a raw resp_type verdict: INVALID_RESOURCE_ID on a bogus id proves the
-// command was DISPATCHED and resolved (the vocabulary exists host-side);
-// ERR_UNSPEC on the same leg is QEMU's unknown-command shape. Exported as
-// GPU_RESP_* to keep the private VIRTIO_ set's visibility unchanged.
-pub const GPU_RESP_OK_NODATA: u32 = VIRTIO_GPU_RESP_OK_NODATA;
-pub const GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
+// The host knows the command and not the resource. (To a command it does not
+// know, QEMU answers ERR_UNSPEC, 0x1200.)
 pub const GPU_RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 const _: () = assert!(GPU_RESP_ERR_INVALID_RESOURCE_ID == crate::gpu_api::RESP_ERR_INVALID_RESOURCE_ID);
 
 // struct virtio_gpu_config field offsets in the Device region (section 5.7.4):
 // events_read @0x00, events_clear @0x04, num_scanouts @0x08, num_capsets @0x0C.
+const GPUCFG_EVENTS_READ: u64 = 0x00;
+const GPUCFG_EVENTS_CLEAR: u64 = 0x04;
 const GPUCFG_NUM_SCANOUTS: u64 = 0x08;
 const GPUCFG_NUM_CAPSETS: u64 = 0x0C;
 const GPUCFG_MIN_LEN: u32 = 0x10;
+/// events_read's one bit (section 5.7.4.1): the host's preferred rect or its
+/// EDID changed, and GET_DISPLAY_INFO / GET_EDID now answer differently.
+const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1;
+/// The ISR byte's second bit (section 4.1.4.5): the device's configuration
+/// changed. Reading the byte clears it.
+const ISR_CONFIG: u8 = 2;
 
 // Capset ids (section 5.7.6.8 + virglrenderer): 1 = VIRGL, 2 = VIRGL2 (what
 // Mesa's virgl driver prefers when offered); higher ids (venus, cross-domain,
@@ -526,11 +456,11 @@ const _: () = assert!(crate::gpu_api::PARK_BOUND_MS == FENCE_ABANDON_MS);
 /// GET_DISPLAY_INFO reports no enabled scanout (never observed on QEMU;
 /// fail-soft rather than fail-closed -- the display size is policy, not
 /// soundness).
-const DEFAULT_DISPLAY_W: u32 = 1024;
-const DEFAULT_DISPLAY_H: u32 = 768;
+pub(super) const DEFAULT_DISPLAY_W: u32 = 1024;
+pub(super) const DEFAULT_DISPLAY_H: u32 = 768;
 /// A sanity clamp on the device-reported geometry (an absurd size would
 /// size every fullscreen weave allocation).
-const MAX_DISPLAY_DIM: u32 = 8192;
+pub(super) const MAX_DISPLAY_DIM: u32 = 8192;
 
 // Two-page DMA ring (the gpud/probe audited single-page layout, plus a
 // dedicated RESP page): page 1 holds both queues + the request region;
@@ -926,6 +856,12 @@ struct Controlq {
     ring_pa: u64,
     notify_va: u64,
     isr_va: u64,
+    /// The device's `events_read`, or 0 on a device with no such register.
+    events_va: u64,
+    /// Display events taken so far, wrapping: the compositor follows a
+    /// CHANGE of this by asking the device again, so a count that stands for
+    /// two events loses nothing.
+    display_events: u32,
     irq: PciIrq,
     /// Count of avail entries published. Up to 1 + FENCED_SLOTS chains can
     /// be outstanding (Warp-2d), so completion is attributed by used-ENTRY
@@ -961,6 +897,10 @@ struct Controlq {
     stalls: u32,
     /// When the engine last revived from a stall (`gpu_api::owed_stands_down`).
     revived_at: Option<Instant>,
+    /// What the synchronous command last sent must be answered with, for a single one's.
+    sync_echo: Option<crate::fence::Echo>,
+    /// What late chains answered, for whoever asked (`Gpu::late_answer`).
+    late: crate::gpu_api::LateAnswers,
     /// The serve loop exists. Before it (bring-up) nothing needs to stay
     /// live, so a synchronous command waits out FENCE_ABANDON_MS instead of
     /// stalling at SUBMIT_DEADLINE_MS.
@@ -1328,8 +1268,8 @@ impl Controlq {
             // readback's tag carries the CLIENT's ctx (AS-BUILT 1) -- so a
             // client holding its OWN ctx used to pin `COMP_FSLOT` too, which
             // freezes readback composition for EVERY client, stalls every
-            // synchronous command behind that readback and pins
-            // `warp_fences_pending()` (a ~1 kHz spin in the console). #178's bound -- "the worst a client can do is wedge
+            // synchronous command behind that readback and pins the fenced
+            // pace (Lictor's serve loop at 1 ms). #178's bound -- "the worst a client can do is wedge
             // its own ctx" -- was written when "your ctx's fences" meant only
             // your own; C-6b made that false one resource over.
             #[cfg(feature = "test-mode")]
@@ -1433,8 +1373,18 @@ impl Controlq {
             say!("tapestryd: gpu PCI interrupt wait failed");
             self.dead = true;
         })?;
-        if self.irq.mode() == PciIrqMode::Intx {
-            let _ = unsafe { r8(self.isr_va) };
+        // The device's configuration interrupt comes with the queues': on
+        // the line, where the ISR byte tells the two apart, or on the one
+        // vector both were given, where nothing does and every ticket may
+        // be either.
+        let config = if self.irq.mode() == PciIrqMode::Intx {
+            let isr = unsafe { r8(self.isr_va) };
+            isr & ISR_CONFIG != 0
+        } else {
+            event.is_some()
+        };
+        if config {
+            self.take_events();
         }
         self.drain();
         dsb_sy();
@@ -1445,6 +1395,26 @@ impl Controlq {
             }
         }
         if self.dead { Err(()) } else { Ok(()) }
+    }
+
+    /// Take the device's pending events: each is cleared as it is read, so
+    /// the next is news, and a display event is counted. An event raised
+    /// between the read and the clear is cleared uncounted, and is covered
+    /// by the count this call makes: whoever follows the count asks the
+    /// device afterwards, and is answered with the state after both.
+    fn take_events(&mut self) {
+        if self.events_va == 0 {
+            return;
+        }
+        let events = unsafe { r32(self.events_va + GPUCFG_EVENTS_READ) };
+        if events == 0 {
+            return;
+        }
+        unsafe { w32(self.events_va + GPUCFG_EVENTS_CLEAR, events) };
+        dsb_sy();
+        if events & VIRTIO_GPU_EVENT_DISPLAY != 0 {
+            self.display_events = self.display_events.wrapping_add(1);
+        }
     }
 
     /// The serve loop's bounded completion pump. Even an idle queue may own
@@ -1509,6 +1479,14 @@ impl Controlq {
         match crate::gpu_api::stall_verdict(self.sync_pending || self.sync2_pending, ms, chord_ms) {
             crate::gpu_api::Stall::Revived => {
                 self.stalled = None;
+                // Nothing was sent since the stall, so the response is the chain's own.
+                if let Some(echo) = self.sync_echo.take() {
+                    virtio_rmb();
+                    if self.verify_sync_echo(RESP_OFF, echo).is_err() {
+                        return;
+                    }
+                    self.late.keep(self.stalls, unsafe { r32(self.ring_va + RESP_OFF) });
+                }
                 self.revived_at = Some(Instant::now());
                 say!("lictor: gpu synchronous chain retired {} ms after its deadline -- engine revived", ms);
             }
@@ -1549,10 +1527,11 @@ impl Controlq {
         self.release_parked(why);
     }
 
-    /// A dead engine publishes nothing again, so every parked chain is released
-    /// (`released`), not abandoned: the device never saw it, so its slot is free
-    /// and nothing it names is at risk. The seam ends its context's fence
-    /// stream rather than count a fence that never signals (vote 81).
+    /// A dead engine publishes nothing again, and a gone compositor's clients wait
+    /// for nothing, so every parked chain is released (`released`), not abandoned:
+    /// the device never saw it, so its slot is free and nothing it names is at
+    /// risk. The seam ends its context's fence stream rather than count a fence
+    /// that never signals (vote 81).
     fn release_parked(&mut self, why: &str) {
         for p in core::mem::take(&mut self.parked) {
             self.fslot_parked[p.slot] = false;
@@ -1767,7 +1746,7 @@ impl Controlq {
     /// wall-clock deadline bounds EVENT-ful non-progress. The deadline
     /// applies to THIS chain only -- fenced chains have none (a fence
     /// legitimately takes as long as its GL work). It does not stand clear of
-    /// a fence backlog: a synchronous chain is fenced too (`fence_sync`), and
+    /// a fence backlog: a synchronous chain is fenced too (`stamp_sync`), and
     /// its fence retires behind the GL work ahead of it, so this chain can miss
     /// the deadline behind a client's draws (on V3D, behind the C-6 gate's queue,
     /// such chains retired 241 to 311 ms after it). That is a stall, not a death.
@@ -1922,7 +1901,12 @@ impl Controlq {
     // One wire sequence covers synchronous and fenced commands. Legacy virgl
     // completion callbacks use 32-bit IDs; exhaustion fails closed rather
     // than wrap or create a high-bit namespace they cannot return.
-    fn fence_sync(&mut self, offset: u64, idle: bool) -> Result<u64, ()> {
+    /// Stamp the staged synchronous command with the fence it asks for, and
+    /// return what its answer must echo (`crate::fence::asked`).
+    fn stamp_sync(&mut self, offset: u64, idle: bool) -> Result<crate::fence::Echo, ()> {
+        if !crate::fence::asked(unsafe { r32(self.ring_va + offset) }) {
+            return Ok(crate::fence::Echo::Plain);
+        }
         let Some(id) = self.wire_take(idle) else {
             self.dead = true; return Err(());
         };
@@ -1930,13 +1914,13 @@ impl Controlq {
             w32(self.ring_va + offset + 4, r32(self.ring_va + offset + 4) | VIRTIO_GPU_FLAG_FENCE);
             w64(self.ring_va + offset + 8, id);
         }
-        Ok(id)
+        Ok(crate::fence::Echo::Fence(id))
     }
-    fn verify_sync_fence(&mut self, offset: u64, expected: u64) -> Result<(), ()> {
+    fn verify_sync_echo(&mut self, offset: u64, expected: crate::fence::Echo) -> Result<(), ()> {
         let at = self.ring_va + offset;
         let flags = unsafe { r32(at + 4) };
         let id = unsafe { r32(at + 8) as u64 | ((r32(at + 12) as u64) << 32) };
-        if flags & VIRTIO_GPU_FLAG_FENCE == 0 || id != expected {
+        if !expected.matches(flags, id) {
             self.dead = true;
             say!("lictor: GPU synchronous completion fence mismatch");
             return Err(());
@@ -1993,7 +1977,8 @@ impl Controlq {
             w16(desc_va + 30, 0);
         };
         let idle = self.device_idle();
-        let fence = self.fence_sync(REQ_OFF, idle)?;
+        let echo = self.stamp_sync(REQ_OFF, idle)?;
+        self.sync_echo = Some(echo);
         self.sync_pending = true;
         self.publish(0);
         self.wait_sync_done(false)?;
@@ -2001,7 +1986,7 @@ impl Controlq {
         // VIRTIO 1.2 2.7.13.2: order the used-entry consumption before the
         // response-buffer read.
         virtio_rmb();
-        self.verify_sync_fence(RESP_OFF, fence)?;
+        self.verify_sync_echo(RESP_OFF, echo)?;
         let resp_type = unsafe { r32(self.ring_va + RESP_OFF) };
         Ok(resp_type)
     }
@@ -2070,8 +2055,10 @@ impl Controlq {
             w16(desc2_va + 30, 0);
         };
         let idle = self.device_idle();
-        let fence1 = self.fence_sync(REQ_OFF, idle)?;
-        let fence2 = self.fence_sync(REQ2_OFF, false)?;
+        let echo1 = self.stamp_sync(REQ_OFF, idle)?;
+        let echo2 = self.stamp_sync(REQ2_OFF, false)?;
+        // Two answers, and no one asks for a pair's late.
+        self.sync_echo = None;
         self.sync_pending = true;
         self.sync2_pending = true;
         // The engagement witness (once): the W-4 C measurement run could not
@@ -2090,8 +2077,8 @@ impl Controlq {
         // VIRTIO 1.2 2.7.13.2: order the used-entry consumption before the
         // response-buffer reads.
         virtio_rmb();
-        self.verify_sync_fence(RESP_OFF, fence1)?;
-        self.verify_sync_fence(RESP2_OFF, fence2)?;
+        self.verify_sync_echo(RESP_OFF, echo1)?;
+        self.verify_sync_echo(RESP2_OFF, echo2)?;
         let r1 = unsafe { r32(self.ring_va + RESP_OFF) };
         let r2 = unsafe { r32(self.ring_va + RESP2_OFF) };
         Ok((r1, r2))
@@ -2327,6 +2314,8 @@ pub struct Gpu {
     /// process's life -- the safe direction (a leaked resource id costs
     /// memory; a freed one the display still scans is a UAF).
     pub condemned_lost: u32,
+    /// Restores that ended on a blank output (`Stats::restores_blank`).
+    pub restores_blank: u32,
     pub num_capsets: u32,
     /// The fetched preferred capset (Warp-2c: served verbatim by the
     /// /dev/warp caps file; empty when no capset was fetchable). The id +
@@ -2348,7 +2337,7 @@ pub struct Gpu {
     /// V-3b-1c: the persistent hostmem-BAR ring-offset allocator (None on a
     /// device with no hostmem shm region). Outlives any single ring so the
     /// Model B ring path can mint + retire across a client's session.
-    hostmem: Option<HostmemAllocator>,
+    hostmem: Option<crate::extents::Extents>,
     /// V-3b-1c-2b F2: HOST3D rings retired while a client still references the
     /// GPA. The host bytes (the QEMU subregion) live OUTSIDE the kernel #847
     /// count, so reclaiming the offset here while a client's weft map -- or a
@@ -2358,11 +2347,11 @@ pub struct Gpu {
     /// is parked here -- lictor KEEPS its own VA mapped so `t_hostmem_refcount`
     /// can re-query it -- and reaped by `reap_hostmem_parked` once the count drops
     /// to 1. Bounded: a client that never unmaps pins only its own I-32 budget.
-    hostmem_parked: alloc::vec::Vec<HostRing>,
+    hostmem_parked: alloc::vec::Vec<ParkedRing>,
     /// V-3b-2 xproc-E2E: the host3d-ring reap ledger. `park` counts retires that
     /// PARKED (a client ref beyond lictor's own map kept the offset live);
-    /// `reap` counts parked rings later RECLAIMED (the client released, so the
-    /// total ref count dropped to 1). The cross-Proc lifecycle E2E reads both via
+    /// `reap` counts parked rings later let go of (the client released, so the
+    /// total ref count dropped to 1): freed then, or owed (`ParkedRing::clear`). The cross-Proc lifecycle E2E reads both via
     /// the warp ctl to witness park-on-mapped-retire -> reclaim-on-release with a
     /// REAL client refcount. A real leak-shape ledger like `warp_probe_parked`
     /// (readable on production, not test-mode): a park that never reaps is the
@@ -2379,11 +2368,18 @@ impl Gpu {
     /// `flane_va` is the fenced lane's mapping slot -- allocated only when
     /// VIRGL negotiates (a 2D device never sees a fence-bearing command;
     /// the seam answers E_OPNOTSUPP), so plain boots pay nothing (Warp-2d).
+    /// `host_memory`: the device's host memory window may be used. Not after an
+    /// earlier broker of this boot ended without unmapping what it had there: a
+    /// device reset leaves those regions in QEMU's window, over memory it has
+    /// freed, and QEMU aborts, and the VM with it, when a new one takes the
+    /// same name. Vulkan needs the window, so it is not offered then either
+    /// (vote M118).
     pub fn probe(
         bar_window_va: u64,
         ring_va: u64,
         flane_va: u64,
         blob_probe_va: u64,
+        host_memory: bool,
     ) -> Result<Gpu, Error> {
         let pci = unsafe { PciDev::claim(VIRTIO_DEVICE_ID_GPU, bar_window_va) }.map_err(|e| {
             say!("tapestryd: gpu PCI claim/map failed {:?}", e);
@@ -2413,6 +2409,10 @@ impl Gpu {
             })?
             .0;
         let notify_mul = u64::from(pci.notify_off_multiplier());
+        let events_va = match pci.region(PciRegion::Device) {
+            Some((va, len)) if len >= GPUCFG_NUM_SCANOUTS as u32 => va,
+            _ => 0,
+        };
         let irq = PciIrq::for_virtio(&pci, &[0, 1]).map_err(|_| {
             say!("tapestryd: gpu PCI interrupt endpoint creation failed");
             Error::Hardware
@@ -2459,8 +2459,15 @@ impl Gpu {
         };
         let flane_pa = flane.as_ref().map_or(0, |f| f.paddr());
         // V-3b-1c: the persistent hostmem ring-offset allocator, sized to the
-        // hostmem BAR's shm region (shm id 1). None on a device without it.
-        let hostmem = pci.shm_region(1).map(|(_, len)| HostmemAllocator::new(len));
+        // hostmem BAR's shm region (shm id 1). None on a device without it, and
+        // where it may not be used.
+        let hostmem = pci
+            .shm_region(1)
+            .filter(|_| host_memory)
+            .map(|(_, len)| crate::extents::Extents::new(len));
+        if !host_memory && pci.shm_region(1).is_some() {
+            say!("lictor: Vulkan is off until the machine restarts: an earlier lictor may have left host memory mapped");
+        }
 
         if irq.mode() == PciIrqMode::Intx { unsafe { let _ = r8(isr_va); } }
         dsb_sy();
@@ -2476,6 +2483,8 @@ impl Gpu {
                 ring_pa,
                 notify_va,
                 isr_va,
+                events_va,
+                display_events: 0,
                 irq,
                 avail_idx: 0,
                 used_seen: 0,
@@ -2485,6 +2494,8 @@ impl Gpu {
                 stalled: None,
                 takeover_from: None,
                 stalls: 0,
+                sync_echo: None,
+                late: crate::gpu_api::LateAnswers::default(),
                 revived_at: None,
                 serving: false,
                 #[cfg(feature = "test-mode")]
@@ -2559,6 +2570,7 @@ impl Gpu {
             fail_next_scanout_disable: false,
             injected_refusal: false,
             condemned_lost: 0,
+            restores_blank: 0,
             num_capsets: 0,
             capset_blob: alloc::vec::Vec::new(),
             capset_id: 0,
@@ -2573,6 +2585,10 @@ impl Gpu {
             _flane: flane,
         };
 
+        // An event from before this driver existed says nothing the question
+        // below does not ask afresh: it is taken, and not counted.
+        gpu.ctrl.take_events();
+        gpu.ctrl.display_events = 0;
         gpu.read_display_info()?;
         // HALCYON-SCALE 3: the physical size, once, beside the geometry
         // (re-queried by `mode auto`). A refusal or garbage is None -- the
@@ -2711,8 +2727,10 @@ impl Gpu {
         // caps-venus file) for the vn_renderer backend's instance gate -- the
         // ranked virgl blob above is the wrong shape for it. Fetch only a
         // populated enumerated venus capset (size 0 = a listed-but-absent id).
+        // Not where the host memory window may not be used: a client that read it
+        // would find every ring and every mapping refused.
         if let Some((vver, vsize)) = venus_info {
-            if vsize > 0 {
+            if vsize > 0 && (self.hostmem.is_some() || self.pci.shm_region(1).is_none()) {
                 match self.get_capset(VIRTIO_GPU_CAPSET_VENUS, vver, vsize) {
                     Ok(blob) => {
                         self.venus_capset_blob = blob;
@@ -2883,17 +2901,17 @@ impl Gpu {
     /// Deliberate deviation from probe_capsets/blob_probe: those propagate a
     /// latched engine death (`self.ctrl.dead`) up to fail bringup fast; this
     /// probe swallows every outcome (always returns Ok). It runs LAST and
-    /// venus/HOST3D is an optional path, so a wedge here must NOT fail the whole
-    /// compositor init -- tapestryd is the console, and a propagate would turn a
+    /// venus/HOST3D is an optional path, so a REFUSAL here must not fail the
+    /// whole bring-up: Lictor is the console, and a propagate would turn a
     /// venus-only fault into a warden restart loop with no console at all. A
-    /// wedge instead surfaces as the absent MAPPED line, which the venus gate
-    /// flags loud. Do not "fix" this into a propagate.
+    /// command the device never answers does fail it, whatever this returns:
+    /// nothing may be sent past it, and its wait outlasts warden's for readiness.
     fn host3d_probe(&mut self) -> Result<(), Error> {
         if !self.blob {
             say!("tapestryd: gpu host3d-map skipped (F_RESOURCE_BLOB not offered)");
             return Ok(());
         }
-        if self.pci.shm_region(1).is_none() {
+        if self.hostmem.is_none() {
             say!("tapestryd: gpu host3d-map skipped (no hostmem shm region)");
             return Ok(());
         }
@@ -2960,7 +2978,7 @@ impl Gpu {
     /// mint_host3d_ring / drop_host3d_ring lifecycle the Model B ring path
     /// (V-3b-1c-2) and the venus-stream forward (V-3b-2) build on. Init-time,
     /// pre-Server, like host3d_probe, and swallows every outcome (Ok) for the same
-    /// last-probe / optional-venus reason -- a wedge here never fails the console.
+    /// last-probe / optional-venus reason -- a refusal here never fails the console.
     fn hostmem_map_probe(&mut self) -> Result<(), Error> {
         if !self.blob {
             say!("tapestryd: gpu hostmem-ring skipped (F_RESOURCE_BLOB not offered)");
@@ -3207,8 +3225,11 @@ impl Gpu {
     /// the command, the reply is shorter than a base block, or the block is
     /// garbage (`libhalcyon::scale::parse_edid_mm`: the header, the
     /// checksum, the range). The caller falls soft to 100; the boot line
-    /// says which it got. Untrusted device input: the reply is read within
-    /// its declared size and the ring's response region, never past.
+    /// says which it got. Err when the command was not answered (the engine
+    /// takes no commands, or its deadline passed): that is not "no EDID",
+    /// and a caller that asks while serving must not take it for one.
+    /// Untrusted device input: the reply is read within its declared size
+    /// and the ring's response region, never past.
     pub fn query_edid(&mut self) -> Result<Option<(u32, u32)>, Error> {
         if !self.edid {
             return Ok(None);
@@ -3219,17 +3240,17 @@ impl Gpu {
             w32(req_va + 24, 0); // scanout 0
             w32(req_va + 28, 0); // padding
         };
-        if self
-            .ctrl
-            .step(
-                "GET_EDID",
-                GPU_CTRL_HDR_LEN + 8,
-                GPU_RESP_EDID_LEN,
-                VIRTIO_GPU_RESP_OK_EDID,
-            )
-            .is_err()
-        {
-            return Ok(None); // refused: the scale stands at 100, said by the caller
+        match self.ctrl.submit_and_wait(GPU_CTRL_HDR_LEN + 8, GPU_RESP_EDID_LEN) {
+            Ok(VIRTIO_GPU_RESP_OK_EDID) => {}
+            Ok(t) => {
+                // Refused: an answer. The scale stands at 100, said by the caller.
+                say!("tapestryd: gpu GET_EDID resp_type={:#x} (expected {:#x})", t, VIRTIO_GPU_RESP_OK_EDID);
+                return Ok(None);
+            }
+            Err(()) => {
+                say!("tapestryd: gpu GET_EDID submit error");
+                return Err(Error::Hardware);
+            }
         }
         let resp = self.ring_va + RESP_OFF;
         let size = unsafe { r32(resp + GPU_CTRL_HDR_LEN as u64) } as usize;
@@ -3502,13 +3523,21 @@ impl Gpu {
         }
         self.cmd_seq = self.cmd_seq.wrapping_add(1);
         self.last_unref_seq = self.cmd_seq;
+        let result = self.unref_wire(resource_id);
+        if result.is_ok() && self.collect_retirements {
+            self.retired_resources.push(resource_id);
+        }
+        result
+    }
+
+    fn unref_wire(&mut self, resource_id: u32) -> Result<(), Error> {
         let req_va = self.req(REQ_OFF)?;
         unsafe {
             write_ctrl_hdr(req_va, VIRTIO_GPU_CMD_RESOURCE_UNREF);
             w32(req_va + 24, resource_id);
             w32(req_va + 28, 0);
         };
-        let result = match self.ctrl.submit_and_wait(GPU_CTRL_HDR_LEN + 8, GPU_CTRL_HDR_LEN) {
+        match self.ctrl.submit_and_wait(GPU_CTRL_HDR_LEN + 8, GPU_CTRL_HDR_LEN) {
             Ok(t) if unref_frees(t) => Ok(()),
             Ok(t) => {
                 say!("tapestryd: gpu RESOURCE_UNREF resp_type={:#x} (expected {:#x})", t, VIRTIO_GPU_RESP_OK_NODATA);
@@ -3518,11 +3547,25 @@ impl Gpu {
                 say!("tapestryd: gpu RESOURCE_UNREF submit error");
                 Err(Error::Hardware)
             }
-        };
-        if result.is_ok() && self.collect_retirements {
-            self.retired_resources.push(resource_id);
         }
-        result
+    }
+
+    /// Free one of the service's own resources (`objects::TRUSTED_ID_START`
+    /// and up). Its only caller frees the screen's spare, which the display
+    /// does not name while the seat is normal: an episode's return is an
+    /// accepted restore bind (the client's resource or a disable) queued
+    /// behind its trusted bind, or a dead engine; the screen remakes nothing
+    /// while the neutral field between two compositors may name its image
+    /// (`Screen::bind_field`); and a late trusted bind parks nothing
+    /// (`objects::parks_on_late_bind`). So nothing is put off: the command is
+    /// always sent, and Ok or a refusal is the device's own answer. It is no
+    /// client's command, so it is in neither the ticks a reply carries nor
+    /// the journal of the retirements clients wait for.
+    pub fn unref_own(&mut self, resource_id: u32) -> Result<(), Error> {
+        if resource_id < crate::objects::TRUSTED_ID_START {
+            return Err(Error::BadField);
+        }
+        self.unref_wire(resource_id)
     }
 
     /// Free `resource_id`, owing the free when the device may still hold the
@@ -3582,6 +3625,12 @@ impl Gpu {
             return false;
         }
         self.owe_free(OwedFree::new(resource_id, None, true))
+    }
+
+    /// Whether `owe_unsent_free` would take the free of `resource_id`.
+    pub fn may_owe(&self, resource_id: u32) -> bool {
+        !self.condemned_overflowed && !self.condemned[..self.condemned_n].iter().any(|e| e.res == resource_id)
+            && self.owed_frees.len() < crate::objects::MAX_OBJECTS
     }
 
     /// A free of `resource_id` is owed: the resource may still be on the device.
@@ -3997,7 +4046,7 @@ impl Gpu {
     /// subregion now would re-hand the offset under the client's live-or-pending
     /// PTEs (a cross-client alias).
     ///
-    /// Why the TOTAL ref count, not mapping_count (audit F1): weft_share_claim
+    /// Why the TOTAL ref count, not mapping_count (audit F1): the kernel's claim
     /// consumes the share and TRANSFERS the registration pin (a handle_count ref)
     /// to the claiming client BEFORE burrow_share_into bumps mapping_count later
     /// in the same SYS_WEFT_MAP -- so a mapping_count==1 read would miss a client
@@ -4006,10 +4055,13 @@ impl Gpu {
     /// sum==1 the reference set is empty of clients AND cannot grow: the share is
     /// disarmed (no claim), and there is no client ref (map OR pin) to fork.
     /// Consumes the token by value (no double-drop).
-    pub fn retire_host3d_ring(&mut self, ring: HostRing) {
+    ///
+    /// `clear`: no chain can reach the ring. Else the reclaim is owed, now or at the
+    /// reap, and the owed-free pass sends it once none can (`owe_host3d_ring`).
+    pub fn retire_host3d_ring(&mut self, ring: HostRing, clear: bool) {
         let refs = unsafe { t_hostmem_refcount(ring.va, ring.size) };
         if refs == 1 {
-            self.drop_host3d_ring(ring);
+            self.release_host3d_ring(ring, clear);
         } else {
             if refs < 1 {
                 // Impossible while tapestryd still maps it (its own map is >= 1):
@@ -4023,22 +4075,50 @@ impl Gpu {
                     refs
                 );
             }
-            self.hostmem_parked.push(ring);
+            self.hostmem_parked.push(ParkedRing { ring, clear });
             self.hostmem_park_count = self.hostmem_park_count.saturating_add(1);
         }
+    }
+
+    /// Reclaim a ring only lictor maps: at once when no chain could reach it at its
+    /// retire, else as a debt.
+    fn release_host3d_ring(&mut self, ring: HostRing, clear: bool) {
+        if clear {
+            self.drop_host3d_ring(ring);
+        } else {
+            self.owe_host3d_ring(ring);
+        }
+    }
+
+    /// Give up lictor's mapping of `ring` and owe the rest, asking the device
+    /// nothing: the unmap, the free, and the extent once both are acknowledged.
+    fn owe_host3d_ring(&mut self, ring: HostRing) {
+        if self.detach_host3d_ring(&ring) && !self.owe_free(OwedFree::new(ring.res_id, Some((ring.offset, ring.size)), false)) {
+            say!("lictor: host object {} not owed; extent reserved until restart", ring.res_id);
+        }
+    }
+
+    /// Every step is a prerequisite of address reuse. A refused detach leaks this
+    /// reserved extent until service restart/reset; logging an error is not
+    /// permission to alias it.
+    fn detach_host3d_ring(&mut self, ring: &HostRing) -> bool {
+        let rc = unsafe { t_burrow_detach(ring.va, ring.size) };
+        if rc < 0 {
+            say!("lictor: hostmem detach refused {}; extent remains reserved", rc);
+        }
+        rc >= 0
     }
 
     /// V-3b-1c-2b F2: re-check parked HOST3D rings and reclaim those whose only
     /// remaining reference is lictor's own map (total ref count back to 1 --
     /// the claiming client released BOTH its mapping and its transferred pin).
-    /// Runs at MINT-time (reclaim-before-alloc), NOT the completion pump: reclaim
-    /// issues controlq teardown (`drop_host3d_ring`), which is only established
-    /// safe from the serve-loop request context mint runs in; moving it into the
-    /// pump would need a re-entrancy re-examination (audit F2). Mint is also where
-    /// offset pressure arises, so the reclaim happens exactly when the space is
-    /// needed. A parked ring whose client never unmaps stays parked, bounded by
-    /// that client's own I-32 budget; Proc death drops the mapping (address-space
-    /// teardown) so a crashed client's ring is reclaimed at the next mint. Bounded
+    /// Runs before a mint's allocation, where offset pressure arises, and between
+    /// requests: at a retire's end and once a second (`Device::retire_leftover`),
+    /// or a ring let go of while no one mints would never come back. NOT from the
+    /// completion pump: reclaim issues controlq teardown (`drop_host3d_ring`),
+    /// and a synchronous wait runs the pump itself. A parked ring whose client
+    /// never unmaps stays parked, bounded by that client's own I-32 budget; Proc
+    /// death drops the mapping (address-space teardown). Bounded
     /// per PASS (`HOSTMEM_REAP_PER_PASS`) so no single pass issues an unbounded
     /// burst of controlq teardowns; a mint under offset pressure may run several
     /// passes (the reap+alloc loop in mint_host3d_ring), draining up to the whole
@@ -4047,7 +4127,7 @@ impl Gpu {
     /// Returns the number reclaimed THIS pass (0 = none eligible in the scanned
     /// prefix) so a caller under offset pressure (mint) can loop while progress is
     /// made rather than fail an alloc that a second pass would satisfy (round-2 F2).
-    fn reap_hostmem_parked(&mut self) -> u32 {
+    pub fn reap_hostmem_parked(&mut self) -> u32 {
         if self.hostmem_parked.is_empty() || !self.takes_commands() {
             return 0;
         }
@@ -4055,10 +4135,10 @@ impl Gpu {
         let mut reclaimed: u32 = 0;
         let mut i = 0;
         while i < self.hostmem_parked.len() && reclaimed < HOSTMEM_REAP_PER_PASS {
-            let (va, size) = (self.hostmem_parked[i].va, self.hostmem_parked[i].size);
+            let (va, size) = (self.hostmem_parked[i].ring.va, self.hostmem_parked[i].ring.size);
             if unsafe { t_hostmem_refcount(va, size) } == 1 {
-                let ring = self.hostmem_parked.swap_remove(i);
-                self.drop_host3d_ring(ring);
+                let ParkedRing { ring, clear } = self.hostmem_parked.swap_remove(i);
+                self.release_host3d_ring(ring, clear);
                 reclaimed += 1;
                 self.hostmem_reap_count = self.hostmem_reap_count.saturating_add(1);
                 // swap_remove moved a not-yet-checked element to i; do not advance.
@@ -4068,6 +4148,9 @@ impl Gpu {
         }
         reclaimed
     }
+
+    /// Whether `res_id` is a ring a program still maps.
+    pub fn ring_parked(&self, res_id: u32) -> bool { self.hostmem_parked.iter().any(|p| p.ring.res_id == res_id) }
 
     /// V-3b-2 xproc-E2E: the host3d-ring reap ledger, surfaced to the warp ctl
     /// so the cross-Proc lifecycle E2E can witness park-on-retire and
@@ -4081,8 +4164,8 @@ impl Gpu {
 
     /// V-3b-1c: the unconditional inverse of mint_host3d_ring (detach tapestryd's
     /// VA, release the hostmem subregion, drop the host resource, reclaim the
-    /// offset). Callers reach it through `retire_host3d_ring` (reap-if-safe) or
-    /// `reap_hostmem_parked` (a parked ring now unmapped) -- NEVER directly on a
+    /// offset). Callers reach it through `release_host3d_ring`, from a retire (reap
+    /// if safe) or a reap (a parked ring now unmapped) -- NEVER directly on a
     /// client-shared ring, since it reclaims the offset without checking the
     /// mapping_count. Takes the handle by value: it cannot be retired twice.
     /// A refused step retains the reserved extent; only full acknowledged
@@ -4091,15 +4174,10 @@ impl Gpu {
         // An engine that cannot take the teardown keeps the token, parked, for
         // a later reap: nothing has been asked of the device yet.
         if !self.takes_commands() {
-            self.hostmem_parked.push(ring);
+            self.hostmem_parked.push(ParkedRing { ring, clear: true });
             return;
         }
-        // Every step is a prerequisite of address reuse. A refused detach
-        // leaks this reserved extent until service restart/reset; logging an
-        // error is not permission to alias it.
-        let rc = unsafe { t_burrow_detach(ring.va, ring.size) };
-        if rc < 0 {
-            say!("lictor: hostmem detach refused {}; extent remains reserved", rc);
+        if !self.detach_host3d_ring(&ring) {
             return;
         }
         // Unlike resource_unref(), this never defers for scanout retirement:
@@ -4116,8 +4194,8 @@ impl Gpu {
     /// Return a hostmem extent to the persistent allocator (no-op when there is no
     /// allocator -- only when the device had no hostmem region to allocate from).
     fn hostmem_free(&mut self, offset: u64, size: u64) {
-        if let Some(a) = self.hostmem.as_mut() {
-            a.free(offset, size);
+        if self.hostmem.as_mut().is_some_and(|a| !a.free(offset, size)) {
+            say!("lictor: hostmem free of {:#x}+{:#x} rejected -- free already, or outside the window", offset, size);
         }
     }
 
@@ -4191,10 +4269,36 @@ impl Gpu {
             GPU_CTRL_HDR_LEN,
             VIRTIO_GPU_RESP_OK_NODATA,
         )?;
-        // Only a destroy that completed ends the device context the record
-        // names; one whose outcome is unknown keeps it, failing closed.
-        self.ctrl.released.forget(ctx_id);
+        self.context_ended(ctx_id);
         Ok(())
+    }
+
+    /// The device destroyed `ctx_id`. Only a destroy that completed ends the
+    /// device context the record names; one whose outcome is unknown keeps it,
+    /// failing closed.
+    pub fn context_ended(&mut self, ctx_id: u32) {
+        self.ctrl.released.forget(ctx_id);
+    }
+
+    /// Whether the device accepted the command that began `stall`, once its chain
+    /// has retired. For a command the broker asks for itself, one at a time, and
+    /// answered with no data; what a timely acceptance also does is the caller's
+    /// (`scanout_taken`, `cursor_upload_taken`, `context_ended`).
+    pub fn late_answer(&mut self, stall: u32) -> Option<bool> {
+        self.ctrl.late.take(stall)
+    }
+
+    /// The device accepted, late, a bind of the service's own or a disable: what
+    /// waited for the display to let go is freed, as after a timely one.
+    pub fn scanout_taken(&mut self) {
+        self.drain_condemned(0);
+    }
+
+    /// Release every parked chain: the compositor whose clients made them is gone,
+    /// so no one waits for one, and the device never saw it. Published run by run as
+    /// they were queued, they would hold its retire for as long as their work takes.
+    pub fn release_parked_chains(&mut self) {
+        self.ctrl.release_parked("its compositor is gone");
     }
 
     /// Attach a device-global resource to a context: virgl scopes command
@@ -4332,8 +4436,9 @@ impl Gpu {
     /// A bind whose deadline passed may still execute: once the device
     /// catches up the display may name `resource_id`, so its free waits for
     /// a later accepted bind, as a refused unbind's does (GPU-DESIGN 4.5.15).
+    /// Not the service's own (`objects::parks_on_late_bind`).
     fn condemn_if_stalled(&mut self, resource_id: u32, stalls: u32) {
-        if self.ctrl.stalls != stalls {
+        if self.ctrl.stalls != stalls && crate::objects::parks_on_late_bind(resource_id) {
             self.condemn(resource_id);
         }
     }
@@ -4344,13 +4449,7 @@ impl Gpu {
     /// resource_id + width + height + format + padding + strides[4] +
     /// offsets[4] = 96 bytes. Err(()) = the submission itself died (device
     /// wedged), distinct from any refusal code.
-    ///
-    /// ONE wire implementation for both callers (the #230 mirror-by-meaning
-    /// rule): the W-3a capability probe needs the raw code (reading WHICH
-    /// refusal this host gives IS its measurement), while the W-3c Direct
-    /// bind needs a verdict -- so the verdict arm is a thin wrapper below,
-    /// never a second copy of the 96-byte layout.
-    pub fn set_scanout_blob_probe(
+    fn scanout_blob_answer(
         &mut self,
         resource_id: u32,
         w: u32,
@@ -4371,10 +4470,10 @@ impl Gpu {
     }
 
     /// W-3c: the Direct arm's bind -- scanout 0 shows the presentable's blob
-    /// resource at its DECLARED shape (WARP-WSI-DESIGN 4.2). The verdict form
-    /// of the probe above; `OK_NODATA` is the only acceptance (the W-3a
-    /// measurement: this host answers `INVALID_RESOURCE_ID` for a resource it
-    /// cannot fetch, so a refusal is legible). Acceptance is NOT a pixel
+    /// resource at its DECLARED shape (WARP-WSI-DESIGN 4.2). `OK_NODATA` is
+    /// the only acceptance (measured, section 7: QEMU answers
+    /// `INVALID_RESOURCE_ID` for a resource it cannot fetch, so a refusal is
+    /// legible). Acceptance is NOT a pixel
     /// claim -- what it establishes is that the display now REFERENCES this
     /// resource, which is precisely what makes the unbind-before-unref
     /// ordering load-bearing.
@@ -4386,7 +4485,7 @@ impl Gpu {
         format: u32,
         stride: u32,
     ) -> Result<(), Error> {
-        match self.set_scanout_blob_probe(resource_id, w, h, format, stride) {
+        match self.scanout_blob_answer(resource_id, w, h, format, stride) {
             Ok(VIRTIO_GPU_RESP_OK_NODATA) => {
                 // Drain here too (round-3 F2). A blob bind changes what the
                 // display names exactly as a plain bind does, and this was
@@ -4404,9 +4503,9 @@ impl Gpu {
         }
     }
 
-    /// W-4 C: the steady-state rotated-poke paint as ONE wait -- the blob
-    /// bind and its display flush queued back-to-back before waiting either,
-    /// so the pair completes in one pacing quantum. The bind's verdict is the
+    /// W-4 C: the steady-state rotated-poke paint as one request -- the blob
+    /// bind and its display flush, each waited for on a virgl device (the only
+    /// one with a blob scanout). The bind's verdict is the
     /// return (a refusal latches exactly as `set_scanout_blob`'s does, and
     /// makes the already-queued flush a harmless no-op on a resource the
     /// display does not reference); the flush's verdict has no consumer at
@@ -4445,6 +4544,20 @@ impl Gpu {
         stride: u32,
         drain: bool,
     ) -> Result<(), Error> {
+        // As `transfer_then_flush`: not a pair where the flush may read back
+        // behind a client's queue.
+        if self.virgl {
+            if self.scanout_blob_answer(resource_id, w, h, format, stride) != Ok(VIRTIO_GPU_RESP_OK_NODATA) {
+                return Err(Error::Hardware);
+            }
+            if drain {
+                self.drain_condemned(resource_id);
+            }
+            let shown = self.flush(resource_id, 0, 0, w, h);
+            // The client's answer is the bind's, and it reads a stall that met
+            // the flush from the reply's Stats. The restore waits for both.
+            return if drain { Ok(()) } else { shown };
+        }
         let req_va = self.req(REQ_OFF)?;
         let req2_va = self.req(REQ2_OFF)?;
         unsafe {
@@ -4526,21 +4639,6 @@ impl Gpu {
         )
     }
 
-    /// W-3a probe: CTX_ATTACH_RESOURCE with the raw resp_type returned -- the
-    /// cross-ctx import acceptance leg (can the compositor's virgl ctx attach
-    /// a resource created under a DIFFERENT device ctx?). Same Err(()) split
-    /// as set_scanout_blob_probe.
-    pub fn ctx_attach_resource_probe(&mut self, ctx_id: u32, resource_id: u32) -> Result<u32, ()> {
-        let Ok(req_va) = self.req(REQ_OFF) else { return Err(()) };
-        unsafe {
-            write_ctrl_hdr_ctx(req_va, VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, ctx_id);
-            w32(req_va + 24, resource_id);
-            w32(req_va + 28, 0);
-        };
-        self.ctrl
-            .submit_and_wait(GPU_CTRL_HDR_LEN + 8, GPU_CTRL_HDR_LEN)
-    }
-
     /// TRANSFER_TO_HOST_2D: host-DMA-read the backing at `offset` into the
     /// resource rect. Rows advance by the RESOURCE stride (w*4), so `offset`
     /// = slot_base + (y*res_w + x)*4 selects both the slot and the rect
@@ -4579,7 +4677,13 @@ impl Gpu {
     /// rect, queued before waiting either (one pacing quantum, not two).
     /// The controlq is consumed in submission order, so the flush paints
     /// the bytes the transfer just landed, exactly as the sequential form.
-    /// Both call sites discard the pair's verdicts; anomalies are said.
+    ///
+    /// On a virgl device the two are sent one after the other. A display
+    /// backend that reads the scanout back does so while the flush is
+    /// decoded, behind every GPU job queued before it, and holds the whole
+    /// VM meanwhile. A command's answer comes after the jobs queued before
+    /// it, so a flush sent after the upload's answer finds them done; one
+    /// queued beside the upload is decoded at once.
     pub fn transfer_then_flush(
         &mut self,
         resource_id: u32,
@@ -4589,6 +4693,10 @@ impl Gpu {
         w: u32,
         h: u32,
     ) -> Result<(), Error> {
+        if self.virgl {
+            self.transfer(resource_id, offset, x, y, w, h)?;
+            return self.flush(resource_id, x, y, w, h);
+        }
         let req_va = self.req(REQ_OFF)?;
         let req2_va = self.req(REQ2_OFF)?;
         unsafe {
@@ -5084,6 +5192,21 @@ impl Gpu {
         core::mem::take(&mut self.ctrl.vindicated)
     }
 
+    /// The seam contexts a chain here, or a released stream, is known by.
+    pub fn seams_named(&self) -> alloc::vec::Vec<u32> {
+        let c = &self.ctrl;
+        c.fslots.iter().flatten().map(|t| t.ctx_pub)
+            .chain((0..FENCED_SLOTS).filter(|&i| c.fslot_poisoned[i]).map(|i| c.fslot_poison_ctx[i]))
+            .chain(c.parked.iter().map(|p| p.tag.ctx_pub))
+            .chain(c.released.seams())
+            .collect()
+    }
+
+    /// Whether each take above would return something now (the broker's news).
+    pub fn fence_news(&self) -> (bool, bool) {
+        (!self.ctrl.completed.is_empty(), !self.ctrl.vindicated.is_empty())
+    }
+
     /// #175, the harness levers -- both scoped to ONE ctx (#178), because
     /// they ship (`default = ["test-mode"]`) on a mode-0666 ctl and
     /// identity cannot separate the prover from an attacker: the in-guest
@@ -5181,13 +5304,27 @@ impl Gpu {
         self.ctrl.fenced_held()
     }
 
-    /// The stall lever's shot: the next synchronous command, whoever sends
-    /// it, retires and then reports its deadline missed. Its outcome is
-    /// unknown to its caller exactly as a late retirement leaves it; a
-    /// command that never gets that far spends the shot and says so.
+    /// The stall lever's shot: the next synchronous command retires and then
+    /// reports its deadline missed, whoever sends it -- a client's request, a
+    /// seat takeover or the owed-free pass; only the trusted screen's own
+    /// commands set it aside (`test_stall_set_aside`). Its outcome is unknown
+    /// to its caller exactly as a late retirement leaves it; a command that
+    /// never gets that far spends the shot and says so.
     #[cfg(feature = "test-mode")]
     pub fn test_stall_next(&mut self) {
         self.ctrl.test_stall_late = true;
+    }
+
+    /// The shot is for a client's command. The trusted screen's own
+    /// (`Screen::follow`) take it off the lever while they go and put it
+    /// back after, so it rides the command it was armed for.
+    #[cfg(feature = "test-mode")]
+    pub fn test_stall_set_aside(&mut self) -> bool {
+        core::mem::take(&mut self.ctrl.test_stall_late)
+    }
+    #[cfg(feature = "test-mode")]
+    pub fn test_stall_put_back(&mut self, armed: bool) {
+        self.ctrl.test_stall_late |= armed;
     }
 
     /// Spend a shot no command took: its request staged no synchronous one.
@@ -5344,7 +5481,7 @@ impl Gpu {
     /// Set by the seat from each STATUS it reads: held from the chord until the seat
     /// is NORMAL again, so the client chains parked meanwhile go only after the
     /// restore. The takeover's synchronous chains are fenced on the device's timeline
-    /// (`fence_sync`), so what a client put on that timeline before the chord has
+    /// (`stamp_sync`), so what a client put on that timeline before the chord has
     /// retired once the takeover is up; with this, nothing of a client's joins it until
     /// the seat returns.
     pub fn hold_parked(&mut self, hold: bool) {
@@ -5433,6 +5570,12 @@ impl Gpu {
     /// command's outcome is unknown (GPU-DESIGN 4.5.15).
     pub fn stalls(&self) -> u32 {
         self.ctrl.stalls
+    }
+
+    /// Display events taken so far (wrapping). A change means the host's
+    /// preferred rect or its EDID may have changed since it was last asked.
+    pub fn display_events(&self) -> u32 {
+        self.ctrl.display_events
     }
 }
 

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/PORTABILITY.md"]
 created: 2026-08-03
-updated: 2026-11-05
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -244,6 +244,41 @@ debug reader resolves the leaf to its page and copies through the direct map,
 where no permission bit of the leaf applies, so without the check
 `/proc/<pid>/mem` would read back a sealed region's bytes.
 
+It refuses a leaf whose physical address is not RAM, too (`phys_pa_is_ram`: the
+allocator's zone, which is the RAM the direct map covers). A driver's MMIO
+window, a PCI BAR window and a host-memory window are leaves like any other,
+but nothing in the direct map stands for them: on the emulated machine their
+addresses lie below the first mapped gigabyte, or far above the last one (a BAR
+too large for the 32-bit window is placed at 512 GiB), and the copy took a
+kernel translation fault and ended the world; on a board whose devices sit inside the
+mapped range it would have been a byte-wise, cacheable access to device
+registers. The test is on the address and not on the leaf's memory attribute,
+because a cached host-memory window is a device behind a Normal attribute. To
+the debugger a device window reads as a hole. `devproc.debug_mem` maps the
+interrupt distributor's address into a target three times, behind the Device
+attribute and behind both Normal ones, and maps a RAM page behind the Device
+attribute: the three are refused and the RAM page is served, so a resolver that
+judged by the attribute fails the test. A copy that starts in RAM and runs into
+a device window or a hole is short at the page boundary.
+
+The test leans on a device window never being RAM, and that is enforced where
+windows are made: `kobj_mmio_create` refuses a claim that shares a byte with
+the machine's memory bank ([[sub-kernel-hwcap]]). Before 2026-11-10 it refused only the ranges
+the kernel reserved for its own devices, so a holder of the broad hardware
+allowance could claim a window over the kernel image; that leaf was in the
+zone, and a copy through the image's read-only alias took a permission fault.
+
+**`mmu_pa_bits`** is the number of physical address bits a translation may
+output: the CPU's implemented size (`ID_AA64MMFR0_EL1.PARange`), capped at the
+40 that `TCR_EL1.IPS` is programmed for (a static assertion ties the cap to
+that setting). `mmu_install_user_pte` and the leaf replace refuse an address
+past it, and `mmu_map_mmio`, whose callers are the kernel's own, extincts on
+one; all three used to compare against 40 whatever the CPU had. An Apple core
+under its hypervisor reports 36, and a leaf above that takes an address size
+fault on first use. From EL0 the pager answers that with `snare:bus`; a kernel
+copy through such a leaf had no answer and ended the kernel (measured:
+`unclassified kernel fault (ESR) 0x96000003` at `uaccess_load_u8`).
+
 **I-42** — the JIT's outward generalization of the self-modification alias
 (the [[sub-kernel-burrow]] `BURROW_TYPE_CODE` dual mapping), and its two I-cache
 obligations both ride this file's primitive, `arch_icache_sync_range`. *At
@@ -380,8 +415,9 @@ before the first C call, turn into a line ([[sub-kernel-boot-sequence]]).
 documented as such at each — the invalidates are all-ASID. It is retained for a
 future address-targeted optimization.
 
-**Three headers in this subsystem still describe `Proc.vma_lock` as future
-work.** It has existed since #713 and is taken at 116 sites. Task #60.
+**The space's lock (`AddrSpace.lock`, `Proc.vma_lock` until L-1) has existed since
+#713.** Headers once described it as future work; none of the kernel or arm64
+headers does now (searched 2026-11-15). Task #60.
 
 ## The range uninstall walks by subtree (2026-09-23; B-1a audit F2)
 
@@ -394,17 +430,37 @@ reservation is the producer the chunk exists for, and the burrow window is
 malformed) L0 / L1 / L2 entry skips 512 GiB / 1 GiB / 2 MiB at once
 (`uninstall_next_block`, clamped to the range end; `v < 2^47` and the shift is
 at most 39, so the arithmetic cannot wrap), and only inside a PRESENT L3 table
-is each page cleared and invalidated one by one. So every valid leaf is
-cleared with exactly the TLBI + DSB ISH it always got -- the load-bearing
-invariant (no stale cached translation observable when the call returns) is
-untouched, only the no-op iterations are gone -- and the per-leaf cost is
-bounded by the pages the address space has faulted in, which I-32 bounds. A
+is each page visited. Its valid leaves are cleared, and then invalidated together
+(`user_tlbi_set`, below). The load-bearing invariant is that no stale cached translation is
+observable when the call returns, and no caller frees a page before that. The per-leaf cost is
+bounded by the pages the address space has faulted in, which I-32 bounds, and by those of its
+shared mappings. A
 malformed intermediate entry is skipped like an absent one; the per-page walk
 answered -1 for it and the range loop ignored that, so nothing changed there
 either. `mmu_uninstall_pte_calls()` counts the per-page calls and
 `protect.uninstall_range_skips_absent_subtrees` pins the walk: a GiB with one
 resident page costs exactly 512 calls (its present 2 MiB table), an empty GiB
 zero, where the per-page loop cost 262144 each.
+
+## One wait for a run of leaves (2026-12-22; B-4 audit round 1, B6)
+
+A waterhole's mapping and its unmap write up to 32768 leaves under `as->lock`, and each used to
+pay a `dsb ish`, which waits for every other CPU. The leaves of one L3 table that a call changed
+are now a set (`struct l3_set`, a bit each), and `user_tlbi_set` drains the descriptor writes
+once, issues one `tlbi vaae1is` for each leaf of the set, and waits once. The architecture asks
+for no more: a TLBI needs its descriptor write observed, and is complete at the DSB after it.
+Each leaf keeps its own invalidate, so no other program loses a translation, which a TLBI of a
+whole ASID would not promise for the kernel's `vaae1` forms.
+
+- `mmu_install_user_run(as, exempt, va, pa[], n, prot, mair)` installs consecutive leaves, one
+  wait for each table it touches. It checks every argument before the first leaf. A refusal in
+  the middle leaves the ones before it installed and invalidated, and the caller clears the range.
+- `uninstall_range` waits once for each present table, before the table is reclaimed.
+- The single-leaf paths (`mmu_install_user_pte_attr`, `mmu_replace_user_pte_attr`) wait for
+  each leaf. There is no single-leaf uninstall: every clear is a range's. `user_l3_grow` and `user_leaf_put` are their halves, shared with the run.
+
+Tests: `waterhole.no_stale_page`, `waterhole.map_waits_by_the_run`, which counts the waits made
+on one thread.
 
 ## User page tables are charged and reclaimed (2026-09-23; B-1a' audit F1)
 

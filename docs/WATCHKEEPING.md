@@ -177,9 +177,10 @@ failure of an unattended compact/resume loop is not a runaway; it is a *quiet*
 one — hit a problem, compact, return with less context, fail the same way,
 compact again, each turn looking like progress. An iteration cap cannot catch
 that because the pathological case sits under it. So the gate is evidence:
-**HEAD must have moved**; two consecutive compactions with a static HEAD belay
-the mechanism and hand back to the operator, who is the only one who can tell
-"stuck" from "thinking".
+**a HEAD the session lands work in must have moved** -- its launch tree's, or
+that of a task worktree it declared; two consecutive compactions with every
+such HEAD static belay the mechanism and hand back to the operator, who is the
+only one who can tell "stuck" from "thinking".
 
 **P8. A resume note is intent, not state — and it is a one-shot slot.**
 Scripture and memory carry the facts; the compact summary carries the
@@ -487,7 +488,16 @@ note is written is the agent. So the agent types it into its own pane.
    recorded head. Moved → allow, counter reset. Static → counter+1; at 2 →
    **BELAY** (rc 3): print that two sessions with nothing landing is the
    signature of a loop that looks busy, hand back instead. Cleared by landing
-   a commit or removing the state file.
+   a commit or removing the state file. The heads compared are the launch
+   tree's plus those of the task worktrees the session declares, one absolute
+   path per line, in `<state dir>/<project key>.trees`; each must be a
+   worktree of the same repository with a readable HEAD and no uncommitted
+   tracked change, or the script refuses. Declared, never discovered: counting
+   every worktree would let a peer's commits mask this session's stall.
+   (2026-12-08: aux's commits landed in its task worktree, and the gate,
+   reading only the launch tree, belayed real progress.) A state written
+   before the tree set compares the launch tree alone when there is no trees
+   file, and restarts the count once when there is one.
 4. **Commit the decision before acting on it.** State + ledger row are written
    *before* the keystrokes; otherwise a compaction that lands without the
    record would re-allow forever.
@@ -519,7 +529,13 @@ shows the full automatic cycle — `allow` → `nudge-sent` (trigger=running,
 4–11 s) → `consumed` — twice on 2026-08-16 for the main track after the
 watcher landed. **Never yet exercised live: the belay.** It is the most
 safety-critical path and the least tested; a deliberate two-static-HEAD drill
-is owed.
+is owed. The declared tree set is tested by `tools/thyla-selfcompact-test.sh`
+(22 legs; the gate half against a scratch repository, tmux stubbed, nothing
+typed or announced): an undeclared task-tree commit is not progress, a declared
+one is, a peer's commit is not, and every refusal leaves the state unwritten.
+Five mutants of the script -- trees ignored, every worktree counted, no dirty
+check, no repository check, the old-state comparison dropped -- each turn their
+legs red (2026-12-08).
 
 ### 4.6 The nudge watcher — pressing Enter on the far side
 

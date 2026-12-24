@@ -654,7 +654,15 @@ enum {
 // Votes 24 and 28 make rt_sigsuspend (133), rt_sigpending (136) and rt_sigtimedwait
 // (137) VIV_TIER2 rows, which viv_linux_dispatch also consumes before the native
 // switch; vivarium.c argues UMASK's, LSTAT's and FILE_LOCK's collisions again for them.
-#define VIV_NATIVE_CEILING 141
+//
+// SYS_HYPHA lands at 142 (operator votes 2026-12-22), over reboot, which has no row;
+// its argument is in vivarium.c. SYS_WATERHOLE lands at 143 (the same votes), over
+// setregid, which has none either.
+//
+// SYS_OFFER lands at 144 and SYS_CLAIM at 145 (the same votes), over setgid, which now
+// has an argument of its own in vivarium.c, and setreuid, which has no row. The lowest
+// row still argued by the ceiling is setuid (146).
+#define VIV_NATIVE_CEILING 145
 
 // -----------------------------------------------------------------------------
 // TIER 2 — translators (V-2b).
@@ -1066,6 +1074,7 @@ enum {
     VIV_MAP_ANONYMOUS       = 0x20,
     VIV_MAP_NORESERVE       = 0x4000,
     VIV_MAP_STACK           = 0x20000,
+    VIV_MAP_HUGETLB         = 0x40000,   // through a descriptor: EINVAL (no file here is hugetlbfs)
     VIV_MAP_FIXED_NOREPLACE = 0x100000,
 };
 

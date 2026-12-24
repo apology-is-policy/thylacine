@@ -173,25 +173,38 @@ void test_poll_timeout_positive_fires(void) {
 
 static volatile s64    g_poll_result;
 static volatile s16    g_poll_revents;
-static volatile bool   g_poll_exited;
 static struct Proc    *g_pollee_proc;
 static hidx_t          g_pollee_fd;
 
+// The pollers run in a test_dying slot: a thread of a fresh Proc, so a kill ends
+// one parked in poll (the park returns on the death of its own Proc, #811, not
+// the polled one), and the runner's sweep kills and reaps one a failed test
+// left. The Proc each polls is its test's, passed to sys_poll_for_proc.
+static struct test_dying g_poll_slot;
+
+// Waits for the poller's fn to return, then reaps it. False if it never
+// returned -- the slot is the sweep's then, and the poller may still read its
+// fixture, which must stay -- or if the reap failed (with its own message).
+static bool poll_reap(void) {
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_poll_slot));
+    if (!test_dying_done(&g_poll_slot)) return false;
+    test_dying_reap(&g_poll_slot);
+    return g_poll_slot.proc == NULL;
+}
+
 // Block on a single fd with timeout=-1 (forever). Record poll's return
-// + the revents of pollfds[0], then park TERMINALLY. Every poller entry here
-// publishes its detail fields first and its result LAST, with a release store
-// the waiters acquire-load: a waiter that sees the result then reads the rest.
-// A trailing bare sched() was a YIELD: the helper stayed RUNNABLE, an idle peer
-// could steal and run it, and the thread_free that reaped it raced a running
-// thread (B-0 audit round 5 F2/F3).
-static void consumer_poll_forever_entry(void) {
+// + the revents of pollfds[0], and return: the slot's entry parks the thread.
+// Every poller entry here publishes its detail fields first and its result
+// LAST, with a release store the waiters acquire-load: a waiter that sees the
+// result then reads the rest.
+static void consumer_poll_forever_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[1] = {
         { .fd = g_pollee_fd, .events = POLLIN, .revents = 0 },
     };
     s64 r = sys_poll_for_proc(g_pollee_proc, pfds, 1, -1);
     g_poll_revents = pfds[0].revents;
     __atomic_store_n(&g_poll_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_poll_exited);
 }
 
 void test_poll_block_then_wake_pollin(void) {
@@ -205,16 +218,15 @@ void test_poll_block_then_wake_pollin(void) {
 
     g_pollee_proc  = p;
     g_pollee_fd    = hrd;
-    g_poll_result  = -999; g_poll_exited = false;
+    g_poll_result  = -999;
     g_poll_revents = 0;
 
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_forever_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
     // Yield. Consumer enters sys_poll_for_proc, scans (no data), tsleep
     // on its private rendez.
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "consumer SLEEPING in poll");
 
     // Boot side: write a byte to the pipe. devpipe_write calls
@@ -223,7 +235,7 @@ void test_poll_block_then_wake_pollin(void) {
     static const u8 payload = 0xAB;
     long n = wr->dev->write(wr, &payload, 1, 0);
     TEST_EXPECT_EQ(n, 1L, "boot writes 1 byte");
-    TEST_EXPECT_NE(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_poll_slot),
         "consumer left the rendez after poll-list signal");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
@@ -231,11 +243,7 @@ void test_poll_block_then_wake_pollin(void) {
     TEST_EXPECT_EQ((s64)g_poll_revents, (s64)POLLIN,
         "consumer's revents = POLLIN");
 
-    // Reap the poll helper: it parked in a trailing sched() (RUNNABLE, never
-    // returns from its entry). Without this it leaks as a runnable thread for
-    // the rest of the boot -- the band-NORMAL half of the #857 quiescence
-    // pollution. Matches test_cons / test_sched hygiene.
-    test_kthread_join_free(consumer, &g_poll_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(p);
 }
 
@@ -250,20 +258,19 @@ void test_poll_pollhup_on_close_write_end(void) {
 
     g_pollee_proc  = p;
     g_pollee_fd    = hrd;
-    g_poll_result  = -999; g_poll_exited = false;
+    g_poll_result  = -999;
     g_poll_revents = 0;
 
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_forever_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "consumer SLEEPING in poll");
 
     // Boot side: close the write end via the handle table — drops the
     // ring's ref, marks write_eof, walks poll list, wakes consumer.
     TEST_EXPECT_EQ(handle_close(p, hwr), 0, "close write end");
-    TEST_EXPECT_NE(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_poll_slot),
         "consumer wakes after write-end close");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
@@ -271,7 +278,7 @@ void test_poll_pollhup_on_close_write_end(void) {
     TEST_ASSERT((g_poll_revents & POLLHUP) != 0,
         "consumer's revents includes POLLHUP (POSIX hang-up)");
 
-    test_kthread_join_free(consumer, &g_poll_exited);          // reap the parked poll helper (see block_then_wake)
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(p);
 }
 
@@ -304,17 +311,16 @@ void test_poll_cons_deferred_block_then_wake(void) {
 
     g_pollee_proc  = p;
     g_pollee_fd    = hc;
-    g_poll_result  = -999; g_poll_exited = false;
+    g_poll_result  = -999;
     g_poll_revents = 0;
 
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_forever_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
 
     // Consumer enters sys_poll_for_proc on the cons fd: cons_poll registers a
     // waiter on g_cons.poll_list; the empty ring is not POLLIN-ready; tsleep.
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "consumer SLEEPING in poll on /dev/cons");
 
     // Producer (the IRQ side): a data byte arms poll_wake_pending + wakes
@@ -343,15 +349,15 @@ void test_poll_cons_deferred_block_then_wake(void) {
     // the wake is in flight, so waiting for it is sound and bounded.
     bool pending_first = cons_test_pollwake_pending();
     if (!pending_first)
-        TEST_YIELD_UNTIL(consumer->state != THREAD_SLEEPING);
-    TEST_ASSERT(pending_first || consumer->state != THREAD_SLEEPING,
+        TEST_YIELD_UNTIL(!test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(pending_first || !test_dying_parked(&g_poll_slot),
         "data byte armed poll_wake_pending");
 
     // Deferred: state read FIRST. If the poller is awake, re-read the flag; a
     // flag still armed at the LATER read was armed at the earlier one too, so
     // the wake cannot have come from the relay -- it came from IRQ context,
     // which is the defect under test.
-    bool woken_first = (consumer->state != THREAD_SLEEPING);
+    bool woken_first = !test_dying_parked(&g_poll_slot);
     TEST_ASSERT(!woken_first || !cons_test_pollwake_pending(),
         "the IRQ producer did NOT wake the real poller (deferred)");
 
@@ -365,8 +371,8 @@ void test_poll_cons_deferred_block_then_wake(void) {
     // relay has run, synchronously here or on the peer, so the wake is in
     // flight and the deadline still fails loudly if the #103 defect returns.
     cons_test_service_deferred();
-    TEST_YIELD_UNTIL(consumer->state != THREAD_SLEEPING);
-    TEST_EXPECT_NE(consumer->state, THREAD_SLEEPING,
+    TEST_YIELD_UNTIL(!test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(!test_dying_parked(&g_poll_slot),
         "the deferred relay woke the real /dev/cons poller (the #103 assertion)");
     TEST_ASSERT(!cons_test_pollwake_pending(), "relay consumed poll_wake_pending");
 
@@ -377,8 +383,9 @@ void test_poll_cons_deferred_block_then_wake(void) {
     TEST_EXPECT_EQ(g_poll_result, 1L, "consumer's poll returns 1");
     TEST_EXPECT_EQ((s64)g_poll_revents, (s64)POLLIN, "consumer's revents = POLLIN");
 
-    test_kthread_join_free(consumer, &g_poll_exited);
+    bool joined = poll_reap();
     cons_test_reset();
+    if (!joined) return;
     TEST_YIELD_UNTIL(sched_runnable_count() == 0u);   // #92-audit F4: re-settle, verified
     drop_test_proc(p);
 }
@@ -660,18 +667,17 @@ void test_poll_devsrv_listener_empty_not_ready(void) {
 // Block-then-wake harness state for the listener-poll thread.
 static volatile s64 g_listener_poll_result;
 static volatile s16 g_listener_poll_revents;
-static volatile bool g_listener_poll_exited;
 static struct Proc *g_listener_proc;
 static hidx_t       g_listener_fd;
 
-static void listener_poll_forever_entry(void) {
+static void listener_poll_forever_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[1] = {
         { .fd = g_listener_fd, .events = POLLIN, .revents = 0 },
     };
     s64 r = sys_poll_for_proc(g_listener_proc, pfds, 1, -1);
     g_listener_poll_revents = pfds[0].revents;
     __atomic_store_n(&g_listener_poll_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_listener_poll_exited);
 }
 
 void test_poll_devsrv_listener_block_then_wake(void) {
@@ -684,14 +690,13 @@ void test_poll_devsrv_listener_block_then_wake(void) {
 
     g_listener_proc         = corvus;
     g_listener_fd           = (hidx_t)svc_h;
-    g_listener_poll_result  = -999; g_listener_poll_exited = false;
+    g_listener_poll_result  = -999;
     g_listener_poll_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), listener_poll_forever_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_start(&g_poll_slot, listener_poll_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "listener-poll is SLEEPING on its private rendez");
 
     // Boot side: a client open=connects -> devsrv_open_connect enqueues +
@@ -702,7 +707,7 @@ void test_poll_devsrv_listener_block_then_wake(void) {
     TEST_ASSERT(cs != NULL, "client open=connect to /srv/corvus");
     int client_h = handle_alloc(client, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cs);
     TEST_ASSERT(client_h >= 0, "client connects → wakes the poll list");
-    TEST_EXPECT_NE(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_poll_slot),
         "listener-poll wakes after the connect");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_listener_poll_result, __ATOMIC_ACQUIRE) != -999);
@@ -710,7 +715,7 @@ void test_poll_devsrv_listener_block_then_wake(void) {
     TEST_EXPECT_EQ((s64)g_listener_poll_revents, (s64)POLLIN,
         "wakeup revents = POLLIN");
 
-    test_kthread_join_free(poller, &g_listener_poll_exited);            // reap the parked poll helper (see block_then_wake)
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     srv_registry_reset();
     drop_test_proc(client);
     drop_test_proc(corvus);
@@ -726,14 +731,13 @@ void test_poll_devsrv_listener_pollhup_on_tombstone(void) {
 
     g_listener_proc         = corvus;
     g_listener_fd           = (hidx_t)svc_h;
-    g_listener_poll_result  = -999; g_listener_poll_exited = false;
+    g_listener_poll_result  = -999;
     g_listener_poll_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), listener_poll_forever_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_start(&g_poll_slot, listener_poll_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "listener-poll is SLEEPING");
 
     // Boot side: reset the registry, which tombstones every service and
@@ -741,7 +745,7 @@ void test_poll_devsrv_listener_pollhup_on_tombstone(void) {
     // tombstone-as-readiness-edge — corvus's listener-poll should not
     // hang past its service's death).
     srv_registry_reset();
-    TEST_EXPECT_NE(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_poll_slot),
         "listener-poll wakes on the tombstone");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_listener_poll_result, __ATOMIC_ACQUIRE) != -999);
@@ -749,7 +753,7 @@ void test_poll_devsrv_listener_pollhup_on_tombstone(void) {
     TEST_ASSERT((g_listener_poll_revents & POLLHUP) != 0,
         "tombstone revents includes POLLHUP");
 
-    test_kthread_join_free(poller, &g_listener_poll_exited);            // reap the parked poll helper (see block_then_wake)
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(corvus);
 }
 
@@ -757,14 +761,14 @@ void test_poll_devsrv_listener_pollhup_on_tombstone(void) {
 // waiting connect must not make that poll return: unasked, a backlog is not an
 // event, a later connect's wake finds nothing asked about and sleeps again, and
 // only the service's death -- reported whether asked or not -- ends the wait.
-static void listener_poll_unasked_entry(void) {
+static void listener_poll_unasked_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[1] = {
         { .fd = g_listener_fd, .events = 0, .revents = 0 },
     };
     s64 r = sys_poll_for_proc(g_listener_proc, pfds, 1, -1);
     g_listener_poll_revents = pfds[0].revents;
     __atomic_store_n(&g_listener_poll_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_listener_poll_exited);
 }
 
 void test_poll_devsrv_listener_unasked_parks(void) {
@@ -793,14 +797,13 @@ void test_poll_devsrv_listener_unasked_parks(void) {
 
     g_listener_proc         = corvus;
     g_listener_fd           = (hidx_t)svc_h;
-    g_listener_poll_result  = -999; g_listener_poll_exited = false;
+    g_listener_poll_result  = -999;
     g_listener_poll_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), listener_poll_unasked_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_start(&g_poll_slot, listener_poll_unasked_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "the unasked poll parks with a connect waiting");
 
     // A second connect wakes the listener's poll list. Nothing asked about is
@@ -815,7 +818,7 @@ void test_poll_devsrv_listener_unasked_parks(void) {
     TEST_YIELD_UNTIL(poll_total_resleeps() > resleeps);
     TEST_ASSERT(poll_total_resleeps() > resleeps,
         "the second connect's wake found nothing asked about and slept again");
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
     TEST_EXPECT_EQ(__atomic_load_n(&g_listener_poll_result, __ATOMIC_ACQUIRE), -999L,
         "the unasked poll has not returned");
 
@@ -825,7 +828,7 @@ void test_poll_devsrv_listener_unasked_parks(void) {
     TEST_ASSERT((g_listener_poll_revents & POLLHUP) != 0,
         "POLLHUP is reported to a poller that asked for nothing");
 
-    test_kthread_join_free(poller, &g_listener_poll_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(client2);
     drop_test_proc(client);
     drop_test_proc(corvus);
@@ -945,18 +948,17 @@ void test_poll_devsrv_conn_pollhup_on_teardown(void) {
 // Block-then-wake harness state for the connection-poll thread.
 static volatile s64 g_conn_poll_result;
 static volatile s16 g_conn_poll_revents;
-static volatile bool g_conn_poll_exited;
 static struct Proc *g_conn_poll_proc;
 static hidx_t       g_conn_poll_fd;
 
-static void conn_poll_forever_entry(void) {
+static void conn_poll_forever_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[1] = {
         { .fd = g_conn_poll_fd, .events = POLLIN, .revents = 0 },
     };
     s64 r = sys_poll_for_proc(g_conn_poll_proc, pfds, 1, -1);
     g_conn_poll_revents = pfds[0].revents;
     __atomic_store_n(&g_conn_poll_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_conn_poll_exited);
 }
 
 void test_poll_devsrv_conn_block_then_wake_pollin(void) {
@@ -979,14 +981,13 @@ void test_poll_devsrv_conn_block_then_wake_pollin(void) {
 
     g_conn_poll_proc    = corvus;
     g_conn_poll_fd      = (hidx_t)conn_h;
-    g_conn_poll_result  = -999; g_conn_poll_exited = false;
+    g_conn_poll_result  = -999;
     g_conn_poll_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), conn_poll_forever_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_start(&g_poll_slot, conn_poll_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot),
         "connection-poll is SLEEPING — c2s empty");
 
     // Boot side: the kernel-client side queues bytes → POLLIN edge wakes
@@ -994,7 +995,7 @@ void test_poll_devsrv_conn_block_then_wake_pollin(void) {
     static const u8 frame[3] = { 0xDE, 0xAD, 0xBE };
     TEST_EXPECT_EQ(srvconn_client_send(cn, frame, 3), 3L,
         "client-side queues 3 bytes");
-    TEST_EXPECT_NE(poller->state, THREAD_SLEEPING,
+    TEST_ASSERT(!test_dying_parked(&g_poll_slot),
         "connection-poll wakes on the send");
 
     TEST_YIELD_UNTIL(__atomic_load_n(&g_conn_poll_result, __ATOMIC_ACQUIRE) != -999);
@@ -1002,7 +1003,7 @@ void test_poll_devsrv_conn_block_then_wake_pollin(void) {
     TEST_EXPECT_EQ((s64)g_conn_poll_revents, (s64)POLLIN,
         "wakeup revents = POLLIN");
 
-    test_kthread_join_free(poller, &g_conn_poll_exited);            // reap the parked poll helper (see block_then_wake)
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     srv_registry_reset();
     drop_test_proc(client);
     drop_test_proc(corvus);
@@ -1023,10 +1024,10 @@ static hidx_t        g_cp_fd;
 static s16           g_cp_events;
 static s32           g_cp_timeout;
 static volatile s64  g_cp_result;
-static volatile bool g_cp_exited;
 static volatile s16  g_cp_revents;
 
-static void cp_poll_entry(void) {
+static void cp_poll_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[1] = {
         { .fd = g_cp_fd, .events = g_cp_events, .revents = 0 },
     };
@@ -1035,7 +1036,6 @@ static void cp_poll_entry(void) {
     // g_cp_revents, possibly from another CPU.
     g_cp_revents = pfds[0].revents;
     __atomic_store_n(&g_cp_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_cp_exited);
 }
 
 struct cp_fixture {
@@ -1115,12 +1115,11 @@ void test_poll_devsrv_client_wakes_on_reply_only(void) {
 
     g_cp_proc = f.client;  g_cp_fd = (hidx_t)f.client_h;
     g_cp_events = POLLIN;  g_cp_timeout = 30000;
-    g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
+    g_cp_result = -999; g_cp_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
 
     // c2s FILL: the server's POLLIN edge, noise for this poller. Pre-fix the
     // server-endpoint sample called this POLLIN and the poll returned 1 with
@@ -1129,14 +1128,14 @@ void test_poll_devsrv_client_wakes_on_reply_only(void) {
     u64 resleeps = poll_total_resleeps();
     static const u8 req[3] = { 1, 2, 3 };
     TEST_EXPECT_EQ(srvconn_client_send(f.cn, req, 3), 3L, "request queued");
-    TEST_YIELD_UNTIL(poll_total_resleeps() > resleeps && poller->state == THREAD_SLEEPING);
+    TEST_YIELD_UNTIL(poll_total_resleeps() > resleeps && test_dying_parked(&g_poll_slot));
     TEST_EXPECT_EQ(g_cp_result, -999L, "the client's own request does not end its poll");
 
     // c2s DRAIN: the client's POLLOUT edge, which it did not ask about.
     resleeps = poll_total_resleeps();
     u8 in[8];
     TEST_EXPECT_EQ(srvconn_server_recv(f.cn, in, sizeof in), 3L, "server consumes it");
-    TEST_YIELD_UNTIL(poll_total_resleeps() > resleeps && poller->state == THREAD_SLEEPING);
+    TEST_YIELD_UNTIL(poll_total_resleeps() > resleeps && test_dying_parked(&g_poll_slot));
     TEST_EXPECT_EQ(g_cp_result, -999L, "nor does the server reading it");
 
     // s2c FILL: the edge this poller asked about. Pre-fix nothing walked the
@@ -1147,7 +1146,7 @@ void test_poll_devsrv_client_wakes_on_reply_only(void) {
     TEST_EXPECT_EQ(g_cp_result, 1L, "the reply ends it");
     TEST_EXPECT_EQ((s64)g_cp_revents, (s64)POLLIN, "revents = POLLIN");
 
-    test_kthread_join_free(poller, &g_cp_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     cp_teardown(&f);
 }
 
@@ -1167,19 +1166,18 @@ void test_poll_devsrv_server_pollout_wakes_on_client_drain(void) {
 
     g_cp_proc = f.corvus;  g_cp_fd = (hidx_t)f.conn_h;
     g_cp_events = POLLOUT; g_cp_timeout = -1;
-    g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
+    g_cp_result = -999; g_cp_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
 
     TEST_ASSERT(srvconn_client_recv(f.cn, chunk, sizeof chunk) > 0, "the client drains");
     TEST_YIELD_UNTIL(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
     TEST_EXPECT_EQ(g_cp_result, 1L, "the drain ends the server's poll");
     TEST_EXPECT_EQ((s64)g_cp_revents, (s64)POLLOUT, "revents = POLLOUT");
 
-    test_kthread_join_free(poller, &g_cp_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     cp_teardown(&f);
 }
 
@@ -1206,12 +1204,11 @@ void test_poll_devsrv_client_pollout_wakes_on_server_blocking_drain(void) {
 
     g_cp_proc = f.client;  g_cp_fd = (hidx_t)f.client_h;
     g_cp_events = POLLOUT; g_cp_timeout = 3000;
-    g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
+    g_cp_result = -999; g_cp_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
 
     const char *err = NULL;
     u64 drained = timer_now_ns();
@@ -1227,14 +1224,11 @@ void test_poll_devsrv_client_pollout_wakes_on_server_blocking_drain(void) {
         err = "it returns 1";
     else if (!err && g_cp_revents != POLLOUT)
         err = "revents = POLLOUT";
-    // A kernel without the walk returns at the 3 s timeout: wait it out so the
-    // poller is reaped, never freed while still asleep. A poll that outlasts
-    // even that is left parked WITH its fixture: its timeout pass still reads it.
-    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
-    if (__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999) {
-        test_kthread_join_free(poller, &g_cp_exited);
-        cp_teardown(&f);
-    }
+    // A kernel without the walk returns at the 3 s timeout: wait it out, then
+    // reap the poller and free its fixture. A poll that outlasts even that keeps
+    // its fixture (its timeout pass still reads it), and the sweep ends it.
+    if (poll_reap()) cp_teardown(&f);
+    else if (!err) err = "the poller returned and was reaped";
     TEST_ASSERT(err == NULL, err ? err : "client POLLOUT on the blocking drain");
 }
 
@@ -1252,12 +1246,11 @@ void test_poll_devsrv_client_wakes_on_teardown(void) {
 
     g_cp_proc = f.client;  g_cp_fd = (hidx_t)f.client_h;
     g_cp_events = POLLIN;  g_cp_timeout = 3000;
-    g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
+    g_cp_result = -999; g_cp_revents = 0;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
-    TEST_YIELD_UNTIL(poller->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
 
     const char *err = NULL;
     u64 torn = timer_now_ns();
@@ -1272,14 +1265,11 @@ void test_poll_devsrv_client_wakes_on_teardown(void) {
         err = "it returns 1";
     else if ((g_cp_revents & POLLHUP) == 0)
         err = "revents carries POLLHUP (s2c.eof, the direction the client reads)";
-    // A kernel without the walk returns at the 3 s timeout: wait it out so the
-    // poller is reaped, never freed while still asleep. A poll that outlasts
-    // even that is left parked WITH its fixture: its timeout pass still reads it.
-    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
-    if (__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999) {
-        test_kthread_join_free(poller, &g_cp_exited);
-        cp_teardown(&f);
-    }
+    // A kernel without the walk returns at the 3 s timeout: wait it out, then
+    // reap the poller and free its fixture. A poll that outlasts even that keeps
+    // its fixture (its timeout pass still reads it), and the sweep ends it.
+    if (poll_reap()) cp_teardown(&f);
+    else if (!err) err = "the poller returned and was reaped";
     TEST_ASSERT(err == NULL, err ? err : "client POLLIN woken by the teardown");
 }
 
@@ -1367,13 +1357,12 @@ void test_poll_timeout_survives_a_busy_list(void) {
 
     g_cp_proc = p;         g_cp_fd = h;
     g_cp_events = POLLIN;  g_cp_timeout = 50;
-    g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
+    g_cp_result = -999; g_cp_revents = 0;
     busy_reset();
     u64 resleeps0 = poll_total_resleeps();
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
     TEST_YIELD_UNTIL(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
 
     TEST_EXPECT_EQ(g_cp_result, 0L, "timed out");
@@ -1383,7 +1372,7 @@ void test_poll_timeout_survives_a_busy_list(void) {
     TEST_ASSERT(g_busy_last_sample_ns - g_busy_first_sample_ns < BUSY_LATE_NS,
         "returned at ITS deadline, not when the producer went quiet");
 
-    test_kthread_join_free(poller, &g_cp_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(p);
 }
 
@@ -1583,13 +1572,12 @@ void test_poll_noise_keeps_the_deadline(void) {
 
     g_cp_proc = p;         g_cp_fd = h;
     g_cp_events = POLLIN;  g_cp_timeout = POINT_TIMEOUT_MS;
-    g_cp_result = -999; g_cp_exited = false;    g_cp_revents = 0;
+    g_cp_result = -999; g_cp_revents = 0;
     busy_reset();
     u64 bs0 = g_busy_samples;
 
-    struct Thread *poller = thread_create(kproc(), cp_poll_entry);
-    TEST_ASSERT(poller != NULL, "thread_create");
-    ready(poller);
+    TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
     TEST_YIELD_UNTIL(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
 
     TEST_EXPECT_EQ(g_cp_result, 0L, "timed out");
@@ -1599,7 +1587,7 @@ void test_poll_noise_keeps_the_deadline(void) {
     TEST_ASSERT(g_busy_last_sample_ns - g_busy_first_sample_ns < BUSY_LATE_NS,
         "returned at its deadline, not when the producer went quiet");
 
-    test_kthread_join_free(poller, &g_cp_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(p);
 }
 
@@ -1712,7 +1700,8 @@ void test_poll_max_nfds(void) {
 // POLLNVAL, exactly as the unresolved entry beside it must.
 static struct Spoor *g_pre_spoor;
 
-static void consumer_poll_pre_forever_entry(void) {
+static void consumer_poll_pre_forever_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[1] = {
         { .fd = 40, .events = POLLIN, .revents = 0 },
     };
@@ -1720,7 +1709,6 @@ static void consumer_poll_pre_forever_entry(void) {
     s64 r = sys_poll_for_proc_spoors(g_pollee_proc, pfds, 1, -1, pre);
     g_poll_revents = pfds[0].revents;
     __atomic_store_n(&g_poll_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_poll_exited);
 }
 
 void test_poll_pre_resolved_spoor(void) {
@@ -1762,13 +1750,12 @@ void test_poll_pre_resolved_spoor(void) {
     int ref2 = __atomic_load_n(&rd2->ref, __ATOMIC_ACQUIRE);
     g_pollee_proc  = p;
     g_pre_spoor    = rd2;
-    g_poll_result  = -999; g_poll_exited = false;
+    g_poll_result  = -999;
     g_poll_revents = 0;
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_pre_forever_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING, "consumer SLEEPING on the pre Spoor");
+    TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_pre_forever_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot), "consumer SLEEPING on the pre Spoor");
     int ref_asleep = __atomic_load_n(&rd2->ref, __ATOMIC_ACQUIRE);
 
     static const u8 payload2 = 0xA5;
@@ -1776,7 +1763,7 @@ void test_poll_pre_resolved_spoor(void) {
     TEST_YIELD_UNTIL(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
     TEST_EXPECT_EQ(g_poll_result, 1L, "the woken poll returns 1");
     TEST_EXPECT_EQ((s64)g_poll_revents, (s64)POLLIN, "...with POLLIN");
-    test_kthread_join_free(consumer, &g_poll_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     TEST_EXPECT_EQ(ref_asleep, ref2 + 1, "the sleeping poll HELD one reference");
     TEST_EXPECT_EQ(__atomic_load_n(&rd2->ref, __ATOMIC_ACQUIRE), ref2,
                    "...and released it after the wake");
@@ -2151,7 +2138,8 @@ void test_poll_wake_bookmark_alone_reads_empty(void) {
 
 // One hook per list per call: the same fd twice parks with one hook on the
 // ring's list, and both entries report the readiness.
-static void consumer_poll_twice_entry(void) {
+static void consumer_poll_twice_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[2] = {
         { .fd = g_pollee_fd, .events = POLLIN, .revents = 0 },
         { .fd = g_pollee_fd, .events = POLLIN, .revents = 0 },
@@ -2159,7 +2147,6 @@ static void consumer_poll_twice_entry(void) {
     s64 r = sys_poll_for_proc(g_pollee_proc, pfds, 2, -1);
     g_poll_revents = (s16)(pfds[0].revents & pfds[1].revents);
     __atomic_store_n(&g_poll_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_poll_exited);
 }
 
 void test_poll_one_hook_per_list_per_call(void) {
@@ -2172,13 +2159,12 @@ void test_poll_one_hook_per_list_per_call(void) {
 
     g_pollee_proc  = p;
     g_pollee_fd    = hrd;
-    g_poll_result  = -999; g_poll_exited = false;
+    g_poll_result  = -999;
     g_poll_revents = 0;
-    struct Thread *consumer = thread_create(kproc(), consumer_poll_twice_entry);
-    TEST_ASSERT(consumer != NULL, "thread_create");
-    ready(consumer);
-    TEST_YIELD_UNTIL(consumer->state == THREAD_SLEEPING);
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING, "consumer SLEEPING in poll");
+    TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_twice_entry, NULL,
+                                 /*dead_now=*/false), "start the poller");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+    TEST_ASSERT(test_dying_parked(&g_poll_slot), "consumer SLEEPING in poll");
     TEST_EXPECT_EQ(pipe_poll_hooks_for_test(rd), 1u,
         "one hook on the ring's list for two entries of one call");
 
@@ -2189,7 +2175,7 @@ void test_poll_one_hook_per_list_per_call(void) {
     TEST_EXPECT_EQ((s64)g_poll_revents, (s64)POLLIN, "each entry's revents = POLLIN");
     TEST_EXPECT_EQ(pipe_poll_hooks_for_test(rd), 0u, "the call left no hook");
 
-    test_kthread_join_free(consumer, &g_poll_exited);
+    TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
     drop_test_proc(p);
 }
 
@@ -2205,7 +2191,6 @@ static struct poll_waiter g_tdd_fill[TDD_FILL];
 static struct Spoor      *g_tdd_rd;
 static struct Spoor      *g_tdd_wr;
 static hidx_t             g_tdd_fd_wr;
-static struct Thread     *g_tdd_poller;
 static struct Thread     *g_tdd_writer;
 static volatile bool      g_tdd_go, g_tdd_parked, g_tdd_released, g_tdd_writer_exited;
 static volatile u32       g_tdd_batches, g_tdd_hooks_at_release;
@@ -2221,7 +2206,8 @@ static bool tdd_wait(volatile bool *flag) {
 }
 
 static void tdd_scan(u64 i) {
-    if (current_thread() != g_tdd_poller || g_tdd_staged) return;
+    struct Proc *poller = __atomic_load_n(&g_poll_slot.proc, __ATOMIC_ACQUIRE);
+    if (!poller || current_thread()->proc != poller || g_tdd_staged) return;
     if (i == 0) {
         for (u32 k = 0; k < TDD_FILL; k++)
             (void)g_tdd_rd->dev->poll(g_tdd_rd, POLLIN, &g_tdd_fill[k]);
@@ -2250,7 +2236,8 @@ static void tdd_writer_entry(void) {
     test_kthread_park_terminal(&g_tdd_writer_exited);
 }
 
-static void consumer_poll_both_ends_entry(void) {
+static void consumer_poll_both_ends_entry(void *arg) {
+    (void)arg;
     struct pollfd pfds[2] = {
         { .fd = g_pollee_fd, .events = POLLIN, .revents = 0 },
         { .fd = g_tdd_fd_wr, .events = 0,      .revents = 0 },
@@ -2258,7 +2245,6 @@ static void consumer_poll_both_ends_entry(void) {
     s64 r = sys_poll_for_proc(g_pollee_proc, pfds, 2, -1);
     g_poll_revents = pfds[0].revents;
     __atomic_store_n(&g_poll_result, r, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_poll_exited);
 }
 
 void test_poll_dedupe_keeps_the_earlier_hook(void) {
@@ -2275,16 +2261,23 @@ void test_poll_dedupe_keeps_the_earlier_hook(void) {
 
     g_tdd_rd = rd; g_tdd_wr = wr; g_tdd_fd_wr = hwr;
     g_pollee_proc = p; g_pollee_fd = hrd;
-    g_poll_result = -999; g_poll_exited = false; g_poll_revents = 0;
+    g_poll_result = -999; g_poll_revents = 0;
     g_tdd_go = g_tdd_parked = g_tdd_released = g_tdd_writer_exited = false;
     g_tdd_staged = false; g_tdd_batches = 0; g_tdd_hooks_at_release = 0;
-    g_tdd_writer = thread_create(kproc(), tdd_writer_entry);
-    g_tdd_poller = thread_create(kproc(), consumer_poll_both_ends_entry);
-    TEST_ASSERT(g_tdd_writer && g_tdd_poller, "thread_create");
+    g_tdd_writer = test_kthread_create(tdd_writer_entry);
+    TEST_ASSERT(g_tdd_writer != NULL, "thread_create");
+    // The hooks go in before the poller starts: its first scan is tdd_scan's.
     g_poll_scan_hook = tdd_scan;
     g_poll_wake_batch_hook = tdd_batch;
+    if (!test_dying_start(&g_poll_slot, consumer_poll_both_ends_entry, NULL,
+                          /*dead_now=*/false)) {
+        g_poll_scan_hook = NULL;
+        g_poll_wake_batch_hook = NULL;
+        thread_free(g_tdd_writer);      // never readied: nothing else holds it
+        g_tdd_writer = NULL;
+        TEST_ASSERT(false, "start the poller");
+    }
     ready(g_tdd_writer);
-    ready(g_tdd_poller);
 
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
     bool woke = __atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999;
@@ -2296,9 +2289,10 @@ void test_poll_dedupe_keeps_the_earlier_hook(void) {
         (void)wr->dev->write(wr, &again, 1, 0);
         TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
     }
-    test_kthread_join_free(g_tdd_writer, &g_tdd_writer_exited);
-    test_kthread_join_free(g_tdd_poller, &g_poll_exited);
+    bool joined = test_kthread_join_free(g_tdd_writer, &g_tdd_writer_exited);
+    if (!poll_reap()) joined = false;
     for (u32 k = 0; k < TDD_FILL; k++) poll_waiter_list_unregister(&g_tdd_fill[k]);
+    if (!joined) return;
 
     TEST_ASSERT(g_tdd_parked && g_tdd_batches == 1u,
         "the write's walk parked once, behind the hooks ahead of the read end's");
@@ -2746,11 +2740,11 @@ void test_poll_srvconn_close_under_a_client_lock_outlives_its_walks(void) {
     struct SrvConn *cn = srvconn_create(0, 1, PRINCIPAL_INVALID, false, 0,
                                         PRINCIPAL_INVALID, SRVCONN_MSIZE);
     TEST_ASSERT(cn != NULL, "srvconn_create");
-    struct Rendez r[3];
-    struct poll_waiter pw[3];
-    struct poll_waiter_list *lists[3] = {
-        &cn->c2s.role_waiters, &cn->s2c.role_waiters, &cn->poll_list };
-    for (u32 i = 0; i < 3u; i++) {
+    struct Rendez r[4];
+    struct poll_waiter pw[4];
+    struct poll_waiter_list *lists[4] = {
+        &cn->c2s.role_waiters, &cn->s2c.role_waiters, &cn->poll_list, &cn->room_list };
+    for (u32 i = 0; i < 4u; i++) {
         rendez_init(&r[i]);
         poll_waiter_init(&pw[i], &r[i]);
         poll_waiter_list_register(lists[i], &pw[i]);
@@ -2760,15 +2754,17 @@ void test_poll_srvconn_close_under_a_client_lock_outlives_its_walks(void) {
     srvconn_teardown(cn);
     u32 owed = 0;
     for (struct poll_deferred *d = current_thread()->lock_owed.head; d; d = d->next) owed++;
-    bool early = pw[0].ready || pw[1].ready || pw[2].ready;
+    int held = __atomic_load_n(&cn->ref, __ATOMIC_RELAXED);
+    bool early = pw[0].ready || pw[1].ready || pw[2].ready || pw[3].ready;
     // The pollers see the hangup and leave; then the transport's reference
     // goes, which is not the last.
-    for (u32 i = 0; i < 3u; i++) poll_waiter_list_unregister(&pw[i]);
+    for (u32 i = 0; i < 4u; i++) poll_waiter_list_unregister(&pw[i]);
     srvconn_unref(cn);
     u64 freed_held = srvconn_total_freed();
     poll_defer_exit();
     TEST_ASSERT(!early, "the teardown under the lock walked nothing");
-    TEST_EXPECT_EQ(owed, 3u, "the teardown owed all three conn walks");
+    TEST_EXPECT_EQ(owed, 4u, "the teardown owed all four conn walks");
+    TEST_EXPECT_EQ(held, 5, "each owed walk holds a conn reference");
     TEST_EXPECT_EQ(freed_held, freed0, "the owed walks kept the conn alive past its close");
     TEST_EXPECT_EQ(srvconn_total_freed(), freed0 + 1u, "the drain's last put freed it");
     TEST_ASSERT(current_thread()->lock_owed.head == NULL, "nothing is owed after");
@@ -2807,6 +2803,57 @@ void test_poll_pipe_hangup_under_a_client_lock_owes_its_walk(void) {
     TEST_EXPECT_EQ(pipe_total_freed(), freed0 + 1u, "the drain's put freed it");
 }
 
+// The room hook a 9P transport files on its tx pipe: the hangup and the write
+// end's close under c->lock owe the room list's walk, and the owed walk holds
+// the ring until it ends. An empty wait list owes nothing.
+void test_poll_pipe_room_walk_under_a_client_lock_is_owed(void) {
+    struct Spoor *rd = NULL, *wr = NULL;
+    TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "premise: pipe_create");
+    struct Rendez r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    bool fits = pipe_frame_fits(wr, 1, &pw);
+    bool listed = pipe_room_hooks_for_test(wr) == 1u && pipe_poll_hooks_for_test(wr) == 0u;
+    int refs0 = pipe_ring_refs_for_test(rd);
+
+    poll_defer_enter();
+    bool hung = pipe_hangup_write(wr);
+    u32 owed = 0;
+    for (struct poll_deferred *d = current_thread()->lock_owed.head; d; d = d->next) owed++;
+    bool early = pw.ready;
+    int refs_owed = pipe_ring_refs_for_test(rd);
+    poll_defer_exit();
+    bool walked = pw.ready;
+    int refs_walked = pipe_ring_refs_for_test(rd);
+
+    pw.ready = false;
+    poll_defer_enter();
+    spoor_clunk(wr);                    // owes the room walk again: the hook is listed
+    u32 owed2 = 0;
+    for (struct poll_deferred *d = current_thread()->lock_owed.head; d; d = d->next) owed2++;
+    int refs_closed = pipe_ring_refs_for_test(rd);
+    poll_waiter_list_unregister(&pw);   // which leaves before the walk
+    poll_defer_exit();
+    int refs_after = pipe_ring_refs_for_test(rd);
+    u64 freed0 = pipe_total_freed();
+    spoor_clunk(rd);
+    u64 freed1 = pipe_total_freed();
+
+    TEST_ASSERT(fits && listed, "premise: one hook, on the tx ring's room list alone");
+    TEST_EXPECT_EQ(refs0, 2, "premise: one ring reference per end");
+    TEST_ASSERT(hung, "premise: the hangup");
+    TEST_ASSERT(!early, "the hangup under the lock walked nothing");
+    TEST_EXPECT_EQ(owed, 1u, "it owed the room walk, and nothing for the empty wait list");
+    TEST_EXPECT_EQ(refs_owed, 3, "the owed walk holds a ring reference");
+    TEST_ASSERT(walked, "the release walked the room hook");
+    TEST_EXPECT_EQ(refs_walked, 2, "and dropped the reference");
+    TEST_EXPECT_EQ(owed2, 1u, "the write end's close under the lock owed the room walk");
+    TEST_EXPECT_EQ(refs_closed, 2, "the owed walk held the ring past that end's close");
+    TEST_EXPECT_EQ(refs_after, 1, "the release dropped it");
+    TEST_EXPECT_EQ(freed1, freed0 + 1u, "the read end's close freed the ring");
+}
+
 // Audit r1 F1: a free in a syscall body (never preempted) awaits a walk whose
 // drainer is a kthread preempted between two batches on the SAME CPU. An await
 // that only spins never lets the drainer back on -- the thread waited on
@@ -2838,7 +2885,7 @@ void test_poll_await_yields_to_a_drainer_on_its_cpu(void) {
     me->cpu_pinned = true;
     g_tpd_parked = 0;
     g_tpd_drainer_done = false;
-    struct Thread *k = thread_create(kproc(), tpd_drainer_entry);
+    struct Thread *k = test_kthread_create(tpd_drainer_entry);
     TEST_ASSERT(k != NULL, "thread_create");
     k->cpu_pinned = true;
     g_tpd_drainer = k;
@@ -2852,9 +2899,18 @@ void test_poll_await_yields_to_a_drainer_on_its_cpu(void) {
     me->in_syscall = 0u;
     g_poll_wake_batch_hook = NULL;
     me->cpu_pinned = was_pinned;
-    test_kthread_join_free(k, &g_tpd_drainer_done);
+    TEST_KTHREAD_JOIN(k, &g_tpd_drainer_done);
     TEST_ASSERT(marked, "the drainer parked with its bookmark listed");
     TEST_EXPECT_EQ(reached, TPW_N, "the await let the drainer finish its walk");
     TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(&g_tpw_list), 0u, "the bookmark left");
     tpw_teardown();
+}
+
+// The runner's claim on this suite's slot: a poller a failed test left is killed
+// and reaped by its sweep. A reaped poller leaves nothing listed (poll's sweep
+// unhooks on every exit), and what it polled is its test's own, never a later
+// test's, so there is no release: a failed test's Procs and objects are leaked,
+// not freed -- the srv registry or the console may still name them.
+bool test_poll_owns_thread(const struct test_dying *d) {
+    return d == &g_poll_slot;
 }

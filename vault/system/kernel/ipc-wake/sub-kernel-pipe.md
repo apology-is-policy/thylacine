@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-pipe, gate-smp]
 locks: [lock-pipe-ring, lock-poll-list]
 created: 2026-08-01
-updated: 2026-10-28
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -20,7 +20,7 @@ byte-transport under the 9P spoor-transport adapter.
 
 ## Contract
 
-- `pipe_create(&rd, &wr)` — all-or-nothing; both Spoors ref=1, ring
+- `pipe_create_charged(exempt, &rd, &wr)` — all-or-nothing; both Spoors ref=1, ring
   ref=2 (one per endpoint). `SYS_PIPE` installs both as `KOBJ_SPOOR`
   handles with `R|W|TRANSFER` on BOTH ends — the wrong-end gate lives
   in the Dev (`is_read_end`), not the rights.
@@ -93,8 +93,8 @@ byte-transport under the 9P spoor-transport adapter.
 
 Read and write are lock→check→act-or-sleep loops. The sleeping arm
 registers a `poll_waiter` on `poll_list` under `r->lock`
-(`pipe_block_locked`), then sleeps on a private Rendez with
-`pipe_waiter_ready` as the cond, which drops the lock and blocks; on wake
+(`poll_block_locked`, [[sub-kernel-poll]], which the hypha shares since
+2026-12-22), then drops the lock and sleeps on a private Rendez; on wake
 it unregisters and reads the verdict — `SLEEP_OK` means re-sample
 (another waiter may have taken the edge, so the loop re-checks under the
 lock), `SLEEP_INTR` means a death-interrupt and the op returns -1,
@@ -103,7 +103,7 @@ without sleeping again (the note's claim lasts until the EL0-return
 tail, so a second sleep would unwind at once and spin). The acting arm
 drops `r->lock` BEFORE
 `poll_waiter_list_wake`, which walks every hook — pollers and blocked I/O
-alike — under the list lock. The sleep's cond, `pipe_waiter_ready`, is the
+alike — under the list lock. The sleep's cond, `poll_waiter_ready`, is the
 hook's `ready` flag, which the walk sets under the list lock that orders
 the producer's mutation before it; the loop then re-samples the ring under
 `r->lock` (a reader proceeds on `count > 0 || write_eof`, a writer on room,
@@ -112,7 +112,7 @@ in each close, and in the hangup -- each map onto a buggy config of
 [[spec-pipe]]: delete one and its NoStuck invariant produces the
 counterexample.
 
-**Which waits a caught note may end** (ARCH 8.8.3). `pipe_block_locked`
+**Which waits a caught note may end** (ARCH 8.8.3). `poll_block_locked`
 sleeps with `sleep_noteintr` unless the caller is an elected 9P reader
 (`stop_no_park`) whose receive its client did not opt in
 (`recv_caught_ok` false): the byte-pipe transport
@@ -131,7 +131,7 @@ child's EOF before its SIGCHLD, as on Linux.
 Ring ops are two-segment mod-arithmetic copies; `count`/`head`/`tail`
 only ever move under `r->lock`.
 
-`pipe_create`'s rollback ladder is deliberately asymmetric at the
+`pipe_create_charged`'s rollback ladder is deliberately asymmetric at the
 last rung: if the second Spoor alloc fails, the first Spoor's `aux`
 is DETACHED before `spoor_clunk` so `devpipe_close` sees no priv and
 never decrements the ring ref — then everything is freed manually.
@@ -139,19 +139,54 @@ A partial-failure path never exercises the close path's ref logic.
 
 ## Data structures
 
-`struct pipe_ring` — **56-byte header + 4096 buf, size-pinned**:
-magic, atomic `ref`, count/head/tail, two EOF flags, `r->lock`, and ONE
-embedded `poll_waiter_list` (`poll_list`, offset 40) — the whole waiter
-story, pollers and blocked readers/writers alike. (It was an 88-byte
-header with two single-waiter Rendezes until the multi-waiter lift
-replaced both with the 16-byte list.) The ring is kmalloc'd — 4152 bytes
-routes through the large path as an **order-1 (8 KiB) allocation**,
-~4 KiB slack per live pipe.
-`struct pipe_endpoint` — 16 B, SLUB-cached, `{magic, ring,
+`struct pipe_ring` — **152-byte header + 4096 buf, size-pinned**:
+magic, atomic `ref`, count/head/tail, two EOF flags, `r->lock`, the
+embedded `poll_waiter_list` `poll_list` (offset 40) — every poller and
+blocked reader/writer — and its deferred-walk record `poll_owed` (offset
+56), then the `room_list` (offset 96) and its record `room_owed` (offset
+112), which hold only the 9P transport's room hooks (vote M66). (It was an
+88-byte header with two single-waiter Rendezes until the multi-waiter lift
+replaced both with the 16-byte list; the records came in at 96, the room
+list at 152.) The ring is a block of its own, 4248 bytes in an **order-1
+(8 KiB) allocation**, ~4 KiB slack per live pipe. It is user memory
+(`alloc_user_pages`; mm/phys.h): the pool counts it until the second end closes,
+whoever keeps the ends, and refuses it when full to all but the system's own
+(`exempt`, SYS_PIPE's caller's `proc_resource_exempt`). It was a `kmalloc` that
+nothing counted, and Loom rings that keep a pipe's ends could take the system's
+reserve with it (audit round 2, B2-1). SYS_PIPE answers a refusal with ENOMEM (vote 22). Witness:
+`sys_pipe.ring_comes_out_of_the_pool`.
+`struct pipe_endpoint` — 24 B, SLUB-cached, `{magic, ring,
 is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests build only).
 
 ## Concurrency
 
+- **`pipe_frame_fits(write_end, need, pw)`** (vote M65, 2026-12-02): the 9P
+  transport's room sample for a pipe-backed mount's tx. Under `r->lock` it
+  answers whether a whole frame of `need` bytes fits (`PIPE_BUF_SIZE - count
+  >= need`, the `CNBFRAME` write's own test) or the next write fails at once
+  (either end hung up or closed, or not a pipe's write end), and files `pw` on
+  `r->room_list` with the sample, so a read that frees room after it walks
+  the hook. False for a frame larger than the ring. The 9P client's
+  back-pressured sender waits on it beside reply progress
+  ([[sub-kernel-ninep-client]]).
+- **The room list** (vote M66, 2026-12-03): `r->room_list` holds only those
+  room hooks, and only what frees room or fails the next write at once walks
+  it -- a read that drains bytes, either end's close and the hang-up, each
+  `poll_wake_deferred(&r->room_owed)` beside the `poll_list` walk -- never a
+  write, so a frame waiting for room sleeps through the stream queued ahead
+  of it (Plan 9's `Queue` keeps writers on `q->wr`, readers on `q->rr`).
+  `room_owed` is REF-owned like `poll_owed`. Witnesses (the 9P client's
+  back-pressure over two pipes): `spoor_transport.backpressured_send_wakes_on_room` and its `_self_pump`, `_observe_park` and `_observe_pump` twins, `spoor_transport.backpressured_send_fails_once_the_server_stops_reading` and
+  `spoor_transport.backpressured_self_pump_ends_at_a_death` (the hang-up's walk
+  is the only wake a self-pumping sender gets at a death),
+  `pipe.tx_with_no_reader_is_a_gone_peer` (the write's `-EPIPE` tells the
+  client its server went, not that the stream broke), and
+  `poll.pipe_room_walk_under_a_client_lock_is_owed` (the hang-up's and the
+  write end's close's room walks owed under `c->lock`, each holding a ring
+  reference); test accessors `pipe_room_hooks_for_test`,
+  `pipe_bytes_for_test`, `pipe_ring_refs_for_test`; `pipe_fail_creates_for_test(n)`
+  refuses the next `n` creations as a failed allocation would; `pipe_create`
+  is the tests' exempt form.
 - **The ring's list walk is a REF-owned deferred record** (the poll chunk,
   2026-10-28, [[chg-2026-10-28-poll-hook-walks]]): all five `r->poll_list` walks are
   `poll_wake_deferred(&r->poll_owed)`. A pipe that is a 9P transport's tx is

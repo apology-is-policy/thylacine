@@ -15,15 +15,20 @@ proc shell_pid {leg} {
     set pid ""
     set ppid ""
     set stratumds {}
+    # One alternation: the rows come in any order, often several to a read, and separate arms
+    # are tried in list order -- a later row matched first consumes the rows before it.
+    set rows [format {([0-9]+) +([0-9]+) +(?:ut|stratumd) |[\r\n]pid-%s-end|EXTINCTION:} $leg]
     expect {
-        -re {([0-9]+) +([0-9]+) +ut } {
-            set pid $expect_out(1,string); set ppid $expect_out(2,string); exp_continue
+        -re $rows {
+            set m $expect_out(0,string)
+            if {[string match "*EXTINCTION:*" $m]} {
+                lc_extinction_fail "extinction in ps ($leg)"
+            } elseif {[regexp {([0-9]+) +([0-9]+) +ut } $m - p pp]} {
+                set pid $p; set ppid $pp; exp_continue
+            } elseif {[regexp {([0-9]+) +([0-9]+) +stratumd } $m - p pp]} {
+                lappend stratumds $p $pp; exp_continue
+            }
         }
-        -re {([0-9]+) +([0-9]+) +stratumd } {
-            lappend stratumds $expect_out(1,string) $expect_out(2,string); exp_continue
-        }
-        -re "\[\r\n\]pid-$leg-end" {}
-        -re {EXTINCTION:} { lc_extinction_fail "extinction in ps ($leg)" }
         timeout           { lc_fail "no end of ps ($leg)" }
         eof               { lc_fail "qemu exited in ps ($leg)" }
     }

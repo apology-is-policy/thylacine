@@ -296,13 +296,27 @@ static struct SrvConn   *g_sc_conn;
 static volatile u32      g_sc_ran;
 static volatile long     g_sc_ret;
 static u8                g_sc_buf[64];
-static volatile bool     g_sc_exited;   // #109: terminal-park reap handshake
 
-static void sc_recv_consumer(void) {
+// The blocking helpers run in test_dying slots: threads of fresh Procs, so a
+// kill ends one asleep in a conn (each wait returns on its own Proc's death,
+// #811), and the runner's sweep kills and reaps one a failed test left.
+static struct test_dying g_srv_slot[2];
+
+// Waits for slot i's fn to return, then reaps it. False if it never returned --
+// the slot is the sweep's then, and the helper may still use the conn, which
+// must stay -- or if the reap failed (with its own message).
+static bool srv_reap(u32 i) {
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_srv_slot[i]));
+    if (!test_dying_done(&g_srv_slot[i])) return false;
+    test_dying_reap(&g_srv_slot[i]);
+    return g_srv_slot[i].proc == NULL;
+}
+
+static void sc_recv_consumer(void *arg) {
+    (void)arg;
     g_sc_ran++;                                          // → 1: pre-recv
     g_sc_ret = srvconn_client_recv(g_sc_conn, g_sc_buf, sizeof g_sc_buf);
     g_sc_ran++;                                          // → 2: post-recv
-    test_kthread_park_terminal(&g_sc_exited);            // #109: EXITING park
 }
 
 // ---------------------------------------------------------------------------
@@ -316,22 +330,20 @@ void test_srvconn_recv_blocks_then_wakes(void) {
     g_sc_conn = cn;
     g_sc_ran  = 0;
     g_sc_ret  = -999;
-    g_sc_exited = false;
 
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *consumer = thread_create(kproc(), sc_recv_consumer);
-    TEST_ASSERT(consumer != NULL, "thread_create(consumer)");
-    ready(consumer);
+    TEST_ASSERT(test_dying_start(&g_srv_slot[0], sc_recv_consumer, NULL, /*dead_now=*/false),
+                "start the consumer");
 
     // Yield: consumer runs, increments to 1, blocks in client_recv on
     // the empty s2c ring (no deadline) → SLEEPING.
-    TEST_YIELD_UNTIL(g_sc_ran >= 1u && consumer->state == THREAD_SLEEPING);
+    TEST_YIELD_UNTIL(g_sc_ran >= 1u && test_dying_parked(&g_srv_slot[0]));
     TEST_EXPECT_EQ(g_sc_ran, 1u, "consumer ran once before blocking");
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_parked(&g_srv_slot[0]),
         "consumer is SLEEPING inside client_recv");
-    TEST_EXPECT_EQ(cn->s2c.rendez.waiter, consumer,
+    TEST_ASSERT(test_dying_is(&g_srv_slot[0], cn->s2c.rendez.waiter),
         "consumer is the s2c rendez waiter");
 
     // The server writes — the wakeup releases the blocked consumer.
@@ -346,7 +358,7 @@ void test_srvconn_recv_blocks_then_wakes(void) {
     TEST_ASSERT(check_pattern(g_sc_buf, 16, 0x55),
         "the woken consumer read the server's bytes intact");
 
-    test_kthread_join_free(consumer, &g_sc_exited);
+    TEST_ASSERT(srv_reap(0), "the helper returned and was reaped");
     srvconn_unref(cn);
 }
 
@@ -365,15 +377,14 @@ void test_srvconn_recv_blocks_then_wakes(void) {
 static struct SrvConn   *g_ss_conn;
 static volatile u32      g_ss_ran;       // producer: pre-send → 1, post-send → 2
 static volatile long     g_ss_ret;       // server_send_blocking's return value
-static volatile bool     g_ss_exited;    // #109 terminal-park reap handshake
 static u8                g_ss_payload[256];
 
-static void ss_send_producer(void) {
+static void ss_send_producer(void *arg) {
+    (void)arg;
     g_ss_ran++;                                          // → 1: pre-send
     g_ss_ret = srvconn_server_send_blocking(g_ss_conn, g_ss_payload,
                                             (long)sizeof g_ss_payload);
     g_ss_ran++;                                          // → 2: post-send
-    test_kthread_park_terminal(&g_ss_exited);            // #109: EXITING park
 }
 
 void test_srvconn_server_send_blocks_then_drain_wakes(void) {
@@ -383,7 +394,6 @@ void test_srvconn_server_send_blocks_then_drain_wakes(void) {
     g_ss_conn   = cn;
     g_ss_ran    = 0;
     g_ss_ret    = -999;
-    g_ss_exited = false;
     fill_pattern(g_ss_payload, sizeof g_ss_payload, 0x55);
 
     // Fill s2c to capacity with a continuous 0xAA ramp via the non-blocking
@@ -402,18 +412,17 @@ void test_srvconn_server_send_blocks_then_drain_wakes(void) {
     TEST_EXPECT_EQ(cn->s2c.count, SRVCONN_RING_CAP, "s2c filled to capacity");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
-    struct Thread *producer = thread_create(kproc(), ss_send_producer);
-    TEST_ASSERT(producer != NULL, "thread_create(producer)");
-    ready(producer);
+    TEST_ASSERT(test_dying_start(&g_srv_slot[0], ss_send_producer, NULL, /*dead_now=*/false),
+                "start the producer");
 
     // Yield: producer runs, increments to 1, writes nothing (s2c is full),
     // and PARKS on wrendez -- the load-bearing #348 behavior. Pre-fix it
     // would have returned 0 here and incremented to 2.
-    TEST_YIELD_UNTIL(g_ss_ran >= 1u && producer->state == THREAD_SLEEPING);
+    TEST_YIELD_UNTIL(g_ss_ran >= 1u && test_dying_parked(&g_srv_slot[0]));
     TEST_EXPECT_EQ(g_ss_ran, 1u, "producer ran once before blocking");
-    TEST_EXPECT_EQ(producer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_parked(&g_srv_slot[0]),
         "producer is SLEEPING inside server_send_blocking");
-    TEST_EXPECT_EQ(cn->s2c.wrendez.waiter, producer,
+    TEST_ASSERT(test_dying_is(&g_srv_slot[0], cn->s2c.wrendez.waiter),
         "producer parked on the s2c WRENDEZ (the new #348 mechanism)");
     TEST_ASSERT(cn->s2c.rendez.waiter == NULL,
         "the reader rendez has NO waiter -- separate from wrendez");
@@ -454,7 +463,7 @@ void test_srvconn_server_send_blocks_then_drain_wakes(void) {
     TEST_ASSERT(check_pattern(in, 256, 0x55),
         "the producer's payload landed intact at the stream tail");
 
-    test_kthread_join_free(producer, &g_ss_exited);
+    TEST_ASSERT(srv_reap(0), "the helper returned and was reaped");
     srvconn_unref(cn);
 }
 
@@ -536,19 +545,17 @@ void test_srvconn_teardown_wakes_blocked(void) {
     g_sc_conn = cn;
     g_sc_ran  = 0;
     g_sc_ret  = -999;
-    g_sc_exited = false;
 
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *consumer = thread_create(kproc(), sc_recv_consumer);
-    TEST_ASSERT(consumer != NULL, "thread_create(consumer)");
-    ready(consumer);
+    TEST_ASSERT(test_dying_start(&g_srv_slot[0], sc_recv_consumer, NULL, /*dead_now=*/false),
+                "start the consumer");
 
     // Yield: consumer blocks in client_recv on the empty s2c ring.
-    TEST_YIELD_UNTIL(g_sc_ran >= 1u && consumer->state == THREAD_SLEEPING);
+    TEST_YIELD_UNTIL(g_sc_ran >= 1u && test_dying_parked(&g_srv_slot[0]));
     TEST_EXPECT_EQ(g_sc_ran, 1u, "consumer ran once before blocking");
-    TEST_EXPECT_EQ(consumer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_parked(&g_srv_slot[0]),
         "consumer is SLEEPING inside client_recv");
 
     // Teardown — modeling a corvus crash — must wake the blocked
@@ -559,7 +566,7 @@ void test_srvconn_teardown_wakes_blocked(void) {
     TEST_EXPECT_EQ(g_sc_ran, 2u, "teardown released the blocked consumer");
     TEST_EXPECT_EQ(g_sc_ret, 0L, "the woken consumer read EOF (0)");
 
-    test_kthread_join_free(consumer, &g_sc_exited);
+    TEST_ASSERT(srv_reap(0), "the helper returned and was reaped");
     srvconn_unref(cn);
 }
 
@@ -677,24 +684,23 @@ void test_srvconn_bulk_ring_class(void) {
 static struct SrvConn   *g_rp_conn;
 static volatile u32      g_rp_ran_a, g_rp_ran_b;
 static volatile long     g_rp_ret_a, g_rp_ret_b;
-static volatile bool     g_rp_exited_a, g_rp_exited_b;
 static u8                g_rp_payload_a[256];
 static u8                g_rp_payload_b[256];
 
-static void rp_send_producer_a(void) {
+static void rp_send_producer_a(void *arg) {
+    (void)arg;
     g_rp_ran_a++;
     g_rp_ret_a = srvconn_server_send_blocking(g_rp_conn, g_rp_payload_a,
                                               (long)sizeof g_rp_payload_a);
     g_rp_ran_a++;
-    test_kthread_park_terminal(&g_rp_exited_a);
 }
 
-static void rp_send_producer_b(void) {
+static void rp_send_producer_b(void *arg) {
+    (void)arg;
     g_rp_ran_b++;
     g_rp_ret_b = srvconn_server_send_blocking(g_rp_conn, g_rp_payload_b,
                                               (long)sizeof g_rp_payload_b);
     g_rp_ran_b++;
-    test_kthread_park_terminal(&g_rp_exited_b);
 }
 
 void test_srvconn_role_park_second_writer(void) {
@@ -704,7 +710,6 @@ void test_srvconn_role_park_second_writer(void) {
     g_rp_conn = cn;
     g_rp_ran_a = g_rp_ran_b = 0;
     g_rp_ret_a = g_rp_ret_b = -999;
-    g_rp_exited_a = g_rp_exited_b = false;
     fill_pattern(g_rp_payload_a, sizeof g_rp_payload_a, 0x55);
     fill_pattern(g_rp_payload_b, sizeof g_rp_payload_b, 0x66);
 
@@ -722,22 +727,21 @@ void test_srvconn_role_park_second_writer(void) {
     }
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
-    struct Thread *pa = thread_create(kproc(), rp_send_producer_a);
-    struct Thread *pb = thread_create(kproc(), rp_send_producer_b);
-    TEST_ASSERT(pa != NULL && pb != NULL, "thread_create x2");
-    ready(pa);
-    TEST_YIELD_UNTIL(g_rp_ran_a >= 1u && pa->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_srv_slot[0], rp_send_producer_a, NULL, /*dead_now=*/false),
+                "start producer A");
+    TEST_YIELD_UNTIL(g_rp_ran_a >= 1u && test_dying_parked(&g_srv_slot[0]));
     TEST_EXPECT_EQ(g_rp_ran_a, 1u, "producer A parked mid-send (ring full)");
     TEST_ASSERT(cn->s2c.writing == true, "A holds the writing role");
 
-    ready(pb);
-    TEST_YIELD_UNTIL(g_rp_ran_b >= 1u && pb->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_srv_slot[1], rp_send_producer_b, NULL, /*dead_now=*/false),
+                "start producer B");
+    TEST_YIELD_UNTIL(g_rp_ran_b >= 1u && test_dying_parked(&g_srv_slot[1]));
     // THE #354 ASSERTION: B contended the held role and PARKED -- it did
     // NOT return -1. Pre-fix this reads g_rp_ret_b == -1 with ran_b == 2.
     TEST_EXPECT_EQ(g_rp_ran_b, 1u, "producer B parked on the ROLE");
     TEST_EXPECT_EQ(g_rp_ret_b, -999L,
         "producer B was NOT refused -1 (the pre-#354 behavior)");
-    TEST_EXPECT_EQ(pb->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_parked(&g_srv_slot[1]),
         "producer B is SLEEPING in the role wait");
 
     // Drain the whole prefill; A completes + releases the role; B then
@@ -770,8 +774,8 @@ void test_srvconn_role_park_second_writer(void) {
     TEST_EXPECT_EQ(srvconn_client_recv(cn, in, 256), 256L, "drain B");
     TEST_ASSERT(check_pattern(in, 256, 0x66), "B's payload after A's");
 
-    test_kthread_join_free(pa, &g_rp_exited_a);
-    test_kthread_join_free(pb, &g_rp_exited_b);
+    TEST_ASSERT(srv_reap(0), "the helper returned and was reaped");
+    TEST_ASSERT(srv_reap(1), "the helper returned and was reaped");
     srvconn_unref(cn);
 }
 
@@ -785,24 +789,23 @@ void test_srvconn_role_park_second_writer(void) {
 
 static volatile long g_rr_ret_a, g_rr_ret_b;
 static volatile u32  g_rr_ran_a, g_rr_ran_b;
-static volatile bool g_rr_exited_a, g_rr_exited_b;
 static u8            g_rr_buf_a[64];
 static u8            g_rr_buf_b[64];
 
-static void rr_recv_consumer_a(void) {
+static void rr_recv_consumer_a(void *arg) {
+    (void)arg;
     g_rr_ran_a++;
     g_rr_ret_a = srvconn_client_recv(g_rp_conn, g_rr_buf_a,
                                      (long)sizeof g_rr_buf_a);
     g_rr_ran_a++;
-    test_kthread_park_terminal(&g_rr_exited_a);
 }
 
-static void rr_recv_consumer_b(void) {
+static void rr_recv_consumer_b(void *arg) {
+    (void)arg;
     g_rr_ran_b++;
     g_rr_ret_b = srvconn_client_recv(g_rp_conn, g_rr_buf_b,
                                      (long)sizeof g_rr_buf_b);
     g_rr_ran_b++;
-    test_kthread_park_terminal(&g_rr_exited_b);
 }
 
 void test_srvconn_role_park_second_reader(void) {
@@ -812,20 +815,18 @@ void test_srvconn_role_park_second_reader(void) {
     g_rp_conn = cn;
     g_rr_ran_a = g_rr_ran_b = 0;
     g_rr_ret_a = g_rr_ret_b = -999;
-    g_rr_exited_a = g_rr_exited_b = false;
 
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
-    struct Thread *ca = thread_create(kproc(), rr_recv_consumer_a);
-    struct Thread *cb = thread_create(kproc(), rr_recv_consumer_b);
-    TEST_ASSERT(ca != NULL && cb != NULL, "thread_create x2");
-    ready(ca);
-    TEST_YIELD_UNTIL(g_rr_ran_a >= 1u && ca->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_srv_slot[0], rr_recv_consumer_a, NULL, /*dead_now=*/false),
+                "start consumer A");
+    TEST_YIELD_UNTIL(g_rr_ran_a >= 1u && test_dying_parked(&g_srv_slot[0]));
     TEST_EXPECT_EQ(g_rr_ran_a, 1u, "consumer A parked on empty s2c");
     TEST_ASSERT(cn->s2c.reading == true, "A holds the reading role");
 
-    ready(cb);
-    TEST_YIELD_UNTIL(g_rr_ran_b >= 1u && cb->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_srv_slot[1], rr_recv_consumer_b, NULL, /*dead_now=*/false),
+                "start consumer B");
+    TEST_YIELD_UNTIL(g_rr_ran_b >= 1u && test_dying_parked(&g_srv_slot[1]));
     // THE #354 ASSERTION: B parked on the role instead of returning -1.
     TEST_EXPECT_EQ(g_rr_ran_b, 1u, "consumer B parked on the ROLE");
     TEST_EXPECT_EQ(g_rr_ret_b, -999L,
@@ -853,9 +854,84 @@ void test_srvconn_role_park_second_reader(void) {
     TEST_ASSERT(check_pattern(g_rr_buf_b, 64, 0x42), "B's bytes intact");
     TEST_ASSERT(cn->s2c.reading == false, "the role is released");
 
-    test_kthread_join_free(ca, &g_rr_exited_a);
-    test_kthread_join_free(cb, &g_rr_exited_b);
+    TEST_ASSERT(srv_reap(0), "the helper returned and was reaped");
+    TEST_ASSERT(srv_reap(1), "the helper returned and was reaped");
     srvconn_unref(cn);
+}
+
+// ---------------------------------------------------------------------------
+// srvconn.role_timeout_keeps_the_holders_role
+// ---------------------------------------------------------------------------
+//
+// A contender whose deadline passes while it waits for the reader role leaves
+// without it. tsleep's TSLEEP_TIMEDOUT is 0, which chan_role_acquire also
+// answers for a role held: a timed-out contender that took it for "held" went
+// on as the holder and released the role the sleeping holder still had, and a
+// third reader could then sleep on s2c.rendez beside the first (the
+// single-waiter extinction). Asserts after the teardown, so a red leaves no
+// thread parked.
+
+#define RT_DEADLINE_NS (20ull * 1000ull * 1000ull)
+
+static struct SrvConn *volatile g_rt_conn;
+static volatile long g_rt_ret;
+static volatile u32  g_rt_ran;
+static volatile bool g_rt_exited;
+static u8            g_rt_buf[16];
+
+static void rt_holder(void) {
+    g_rt_ran++;
+    g_rt_ret = srvconn_client_recv(g_rt_conn, g_rt_buf, (long)sizeof g_rt_buf);
+    g_rt_ran++;
+    test_kthread_park_terminal(&g_rt_exited);
+}
+
+void test_srvconn_role_timeout_keeps_the_holders_role(void) {
+    struct SrvConn *cn = srvconn_create(0xBBBBu, 112, PRINCIPAL_INVALID, false, 0, PRINCIPAL_INVALID, SRVCONN_MSIZE);
+    TEST_ASSERT(cn != NULL, "premise: srvconn_create");
+    g_rt_conn   = cn;
+    g_rt_ran    = 0;
+    g_rt_ret    = -999;
+    g_rt_exited = false;
+
+    struct Thread *a = test_kthread_create(rt_holder);
+    if (a) ready(a);
+    if (a) TEST_YIELD_UNTIL_SOFT(a->state == THREAD_SLEEPING && cn->s2c.reading);
+    bool parked = a && g_rt_ran == 1u && a->state == THREAD_SLEEPING && cn->s2c.reading;
+    long rc = -999;
+    u64 waited = 0;
+    bool kept = false;
+    if (parked) {
+        u8 in[16];
+        u64 t0 = timer_now_ns();
+        srvconn_set_client_deadline(cn, t0 + RT_DEADLINE_NS);
+        rc = srvconn_client_recv(cn, in, (long)sizeof in);
+        waited = timer_now_ns() - t0;
+        kept = cn->s2c.reading && g_rt_ran == 1u && a->state == THREAD_SLEEPING;
+        srvconn_set_client_deadline(cn, 0);
+    }
+    bool ctl = false;
+    if (parked) {
+        u8 five[5] = { 1, 2, 3, 4, 5 };
+        if (srvconn_server_send(cn, five, 5) == 5L) {
+            TEST_YIELD_UNTIL_SOFT(g_rt_ran >= 2u);
+            ctl = g_rt_ran >= 2u && g_rt_ret == 5L;
+        }
+    }
+    srvconn_teardown(cn);
+    bool clean = true;
+    if (a) {
+        TEST_YIELD_UNTIL_SOFT(g_rt_exited);
+        if (!g_rt_exited || !test_kthread_join_free(a, &g_rt_exited)) clean = false;
+    }
+    if (clean) srvconn_unref(cn);
+    TEST_ASSERT(a != NULL, "premise: thread_create");
+    TEST_ASSERT(parked, "premise: the holder parked on an empty s2c, holding the reader role");
+    TEST_EXPECT_EQ(rc, -1L, "the contender's recv timed out at the role wait");
+    TEST_ASSERT(waited + 1000000ull >= RT_DEADLINE_NS, "control: it waited out its deadline, to a millisecond");
+    TEST_ASSERT(kept, "and left the role with its holder, still asleep");
+    TEST_ASSERT(ctl, "control: the holder read the server's next send");
+    TEST_ASSERT(clean, "the holder exited");
 }
 
 // ---------------------------------------------------------------------------
@@ -872,15 +948,14 @@ void test_srvconn_role_park_second_reader(void) {
 
 static volatile u32  g_cs_ran;
 static volatile long g_cs_ret;
-static volatile bool g_cs_exited;
 static u8            g_cs_payload[256];
 
-static void cs_send_producer(void) {
+static void cs_send_producer(void *arg) {
+    (void)arg;
     g_cs_ran++;
     g_cs_ret = srvconn_client_send_blocking(g_rp_conn, g_cs_payload,
                                             (long)sizeof g_cs_payload);
     g_cs_ran++;
-    test_kthread_park_terminal(&g_cs_exited);
 }
 
 void test_srvconn_client_send_blocking_backpressure(void) {
@@ -890,7 +965,6 @@ void test_srvconn_client_send_blocking_backpressure(void) {
     g_rp_conn  = cn;
     g_cs_ran    = 0;
     g_cs_ret    = -999;
-    g_cs_exited = false;
     fill_pattern(g_cs_payload, sizeof g_cs_payload, 0x77);
 
     // Fill c2s to capacity via the non-blocking client send.
@@ -907,14 +981,13 @@ void test_srvconn_client_send_blocking_backpressure(void) {
     TEST_EXPECT_EQ(cn->c2s.count, cn->c2s.cap, "c2s filled to capacity");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
-    struct Thread *producer = thread_create(kproc(), cs_send_producer);
-    TEST_ASSERT(producer != NULL, "thread_create(producer)");
-    ready(producer);
-    TEST_YIELD_UNTIL(g_cs_ran >= 1u && producer->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_srv_slot[0], cs_send_producer, NULL, /*dead_now=*/false),
+                "start the producer");
+    TEST_YIELD_UNTIL(g_cs_ran >= 1u && test_dying_parked(&g_srv_slot[0]));
     TEST_EXPECT_EQ(g_cs_ran, 1u, "producer parked (c2s full)");
-    TEST_EXPECT_EQ(producer->state, THREAD_SLEEPING,
+    TEST_ASSERT(test_dying_parked(&g_srv_slot[0]),
         "producer is SLEEPING inside client_send_blocking");
-    TEST_EXPECT_EQ(cn->c2s.wrendez.waiter, producer,
+    TEST_ASSERT(test_dying_is(&g_srv_slot[0], cn->c2s.wrendez.waiter),
         "producer parked on the c2s WRENDEZ");
     TEST_ASSERT(cn->c2s.writing == true, "the writing role is held");
     TEST_EXPECT_EQ(g_cs_ret, -999L, "producer has NOT returned");
@@ -946,7 +1019,7 @@ void test_srvconn_client_send_blocking_backpressure(void) {
     TEST_ASSERT(check_pattern(in, 256, 0x77),
         "the client payload landed intact at the stream tail");
 
-    test_kthread_join_free(producer, &g_cs_exited);
+    TEST_ASSERT(srv_reap(0), "the helper returned and was reaped");
     srvconn_unref(cn);
 }
 
@@ -967,15 +1040,19 @@ void test_srvconn_client_send_blocking_backpressure(void) {
 static struct SrvConn   *g_pe_conn;
 static volatile u32      g_pe_ran_p, g_pe_ran_w;
 static volatile long     g_pe_ret_w, g_pe_drained;
-static volatile bool     g_pe_exited_p, g_pe_exited_w;
-static u8                g_pe_payload[SRVCONN_RING_CAP + 256];
+#define PE_PAYLOAD_LEN (SRVCONN_RING_CAP + 256)
+static void *fx_pe_payload_slot;
+static u8 *fx_pe_payload(void) {
+    return test_fixture(&fx_pe_payload_slot, PE_PAYLOAD_LEN);
+}
 
 static int pe_cond_c2s_readable(void *arg) {
     struct SrvConn *cn = (struct SrvConn *)arg;
     return cn->c2s.count > 0 || cn->c2s.eof;
 }
 
-static void pe_poller(void) {
+static void pe_poller(void *arg) {
+    (void)arg;
     g_pe_ran_p++;
     // The poll-then-read server shape: register the hook + sample under
     // the chan locks (srvconn_poll), then park on the hook's OWN rendez
@@ -1005,15 +1082,14 @@ static void pe_poller(void) {
     }
     g_pe_drained = total;
     g_pe_ran_p++;                     // -> 3: drained
-    test_kthread_park_terminal(&g_pe_exited_p);
 }
 
-static void pe_writer(void) {
+static void pe_writer(void *arg) {
+    (void)arg;
     g_pe_ran_w++;
-    g_pe_ret_w = srvconn_client_send_blocking(g_pe_conn, g_pe_payload,
-                                              (long)sizeof g_pe_payload);
+    g_pe_ret_w = srvconn_client_send_blocking(g_pe_conn, fx_pe_payload(),
+                                              (long)PE_PAYLOAD_LEN);
     g_pe_ran_w++;
-    test_kthread_park_terminal(&g_pe_exited_w);
 }
 
 void test_srvconn_client_send_blocking_poll_edge(void) {
@@ -1024,27 +1100,25 @@ void test_srvconn_client_send_blocking_poll_edge(void) {
     g_pe_ran_p = g_pe_ran_w = 0;
     g_pe_ret_w = -999;
     g_pe_drained = 0;
-    g_pe_exited_p = g_pe_exited_w = false;
-    fill_pattern(g_pe_payload, sizeof g_pe_payload, 0x3C);
+    fill_pattern(fx_pe_payload(), PE_PAYLOAD_LEN, 0x3C);
 
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
-    struct Thread *tp = thread_create(kproc(), pe_poller);
-    struct Thread *tw = thread_create(kproc(), pe_writer);
-    TEST_ASSERT(tp != NULL && tw != NULL, "thread_create x2");
 
     // The poller registers + parks on the EMPTY c2s first.
-    ready(tp);
-    TEST_YIELD_UNTIL(g_pe_ran_p >= 1u && tp->state == THREAD_SLEEPING);
+    TEST_ASSERT(test_dying_start(&g_srv_slot[0], pe_poller, NULL, /*dead_now=*/false),
+                "start the poller");
+    TEST_YIELD_UNTIL(g_pe_ran_p >= 1u && test_dying_parked(&g_srv_slot[0]));
     TEST_EXPECT_EQ(g_pe_ran_p, 1u, "poller parked on the empty ring");
-    TEST_EXPECT_EQ(tp->state, THREAD_SLEEPING, "poller is SLEEPING in poll");
+    TEST_ASSERT(test_dying_parked(&g_srv_slot[0]), "poller is SLEEPING in poll");
 
     // The writer fills the ring (payload > cap) and parks mid-delivery.
     // THE F1 ASSERTION: the first accepted chunk must fire the poll
     // edge -- the poller wakes, drains, and the writer completes. On
     // pre-fix code the poller stays SLEEPING here (ran_p == 1) and the
     // writer stays parked: the circular wait.
-    ready(tw);
+    TEST_ASSERT(test_dying_start(&g_srv_slot[1], pe_writer, NULL, /*dead_now=*/false),
+                "start the writer");
     // Wait for the poller to observe the POLLIN edge. Under -smp N the writer
     // runs on a SECONDARY CPU concurrently, so ONE sched() is not guaranteed
     // to let it fill + wake the poller.
@@ -1070,7 +1144,7 @@ void test_srvconn_client_send_blocking_poll_edge(void) {
     // #92-audit F1, the second survivor -- same reasoning as above.
     TEST_YIELD_UNTIL(g_pe_ran_w >= 2u && g_pe_ran_p >= 3u);
     TEST_EXPECT_EQ(g_pe_ran_w, 2u, "writer completed past the park");
-    TEST_EXPECT_EQ(g_pe_ret_w, (long)sizeof g_pe_payload,
+    TEST_EXPECT_EQ(g_pe_ret_w, (long)PE_PAYLOAD_LEN,
         "client_send_blocking delivered the WHOLE >cap payload");
     TEST_EXPECT_EQ(g_pe_ran_p, 3u, "poller drained after the edge");
 
@@ -1080,7 +1154,7 @@ void test_srvconn_client_send_blocking_poll_edge(void) {
     // guaranteed to be exactly c2s.cap (the smp8 gate exposed this
     // over-specification; task #28). The mechanism invariant: the poller woke
     // + drained something, and the WHOLE stream reconstructs intact.
-    TEST_ASSERT(g_pe_drained >= 1 && g_pe_drained <= (long)sizeof g_pe_payload,
+    TEST_ASSERT(g_pe_drained >= 1 && g_pe_drained <= (long)PE_PAYLOAD_LEN,
         "the poller drained a non-empty bounded prefix (SMP: not exactly cap)");
 
     // Drain the REMAINDER (sizeof payload - g_pe_drained) and byte-verify each
@@ -1090,7 +1164,7 @@ void test_srvconn_client_send_blocking_poll_edge(void) {
     // (g_pe_ret_w asserted), so every remaining byte is buffered.
     {
         long base = g_pe_drained;
-        long remaining = (long)sizeof g_pe_payload - base;
+        long remaining = (long)PE_PAYLOAD_LEN - base;
         u8 buf[1024];
         long verified = 0;
         int spins = 0;
@@ -1106,8 +1180,8 @@ void test_srvconn_client_send_blocking_poll_edge(void) {
             "the full remainder drained + byte-verified past the poller's prefix");
     }
 
-    test_kthread_join_free(tp, &g_pe_exited_p);
-    test_kthread_join_free(tw, &g_pe_exited_w);
+    TEST_ASSERT(srv_reap(0), "the helper returned and was reaped");
+    TEST_ASSERT(srv_reap(1), "the helper returned and was reaped");
     srvconn_unref(cn);
 }
 
@@ -1273,4 +1347,13 @@ void test_srvconn_nonblocking_backpressure(void) {
     TEST_EXPECT_EQ(sp->dev->write(sp, &byte, 1, 0), -(long)T_E_PIPE, "dead peer write");
     spoor_clunk(sp);
     test_srvconn_private_progress();
+}
+
+// The runner's claim on this suite's slots: a helper a failed test left is
+// killed and reaped by its sweep. What it used is its test's own conn, never a
+// later test's, so there is no release: a failed test's conn is leaked.
+bool test_srvconn_owns_thread(const struct test_dying *d) {
+    for (u32 i = 0; i < sizeof(g_srv_slot) / sizeof(g_srv_slot[0]); i++)
+        if (d == &g_srv_slot[i]) return true;
+    return false;
 }

@@ -194,7 +194,7 @@ the compositor is a file server), made symmetric across both environments.
 - **Format**: plain `key value` text — greppable, hand-editable, ndb-adjacent
   (netd already parses ndb); no binary format, no ABI. Example (Aurora):
   ```
-  mode        1280 1024     # or: mode auto (largest the GPU reports)
+  mode        1280 1024     # or: mode auto (the host's size or a whole fraction of it; follows the host's window)
   font-size   8             # Cornucopia cell advance: 10 (default) .. 6 (cfg-5)
   theme       bonfire       # aurora palette
   gaps        4             # inter-pane gap px
@@ -253,12 +253,44 @@ The gate mechanism — **RESOLVED at cfg-3 (2026-07-23; ground-truth-driven)**:
   so gating costs nothing — and grandfathering an ungated global mutation
   would contradict the chunk's point. Supersedes the G-6d F3
   "same-session-trust" doc'd posture.
-- **The determinism verbs (`test-mode`/`tick`/`release`) stay OUTSIDE the
-  gate.** Their production posture is already the #880 cargo-feature strip
-  (E_OPNOTSUPP in a `--no-default-features` build); in test builds the whole
-  guest is a harness and the in-guest battery — a non-renderer client — must
-  keep driving them. `release` keeps its F2 per-surface ownership gate.
-  Global-ctl READS stay ungated (the geometry query every client boots on).
+- **The determinism verbs (`test-mode`/`tick`/`probe-screen`) are gated on
+  their own axis, in every image** (operator vote 136, 2026-11-17, #880;
+  supersedes "stay OUTSIDE the gate"). `test-mode on` freezes EVERY surface's
+  FRAME clock, and `probe-screen` reads a texel of the COMPOSED screen (a GPU
+  readback on a 3D screen) and says it on tapestryd's console, up to 64 per
+  tick -- a display stall, a console flood that costs a readback per line,
+  and screen content written into the console log. So a conn is admitted
+  only if its LIVE peer holds the console-RENDERER role, or its live peer's
+  session OWNS the console (`SRV_PEER_FLAG_CONSOLE_OWNER`, the "person at the
+  keyboard" axis NOCTURNE.md 6.8 already reads) AND its principal is a user
+  principal (never SYSTEM, NONE or INVALID). Who that admits depends on the
+  image. On the shell (`ut`) image login gives the user's shell console
+  ownership, so the in-guest battery run from it is admitted. On the Halcyon
+  session image no session owns the console during a graphical session (joey
+  relinquishes it at bringup and login grants it only to `ut`, never to
+  `halcyond --session`), so there the verbs are renderer-only; that fails
+  closed, and no gate drives them from a pane. A system service, another
+  session, a `none`-dropped process and a SYSTEM mounter's shared mount are
+  refused with E_PERM, per write (revocation-correct, like the renderer
+  axis); tapestryd says a refusal on the console only when the boot's
+  refusal count reaches a power of two, with the total (the connect-refused
+  rule), so no client can flood the console or silence it. A frozen clock
+  ends when the conn that last turned it on closes (every hold released), so
+  a battery that dies mid-test cannot leave the display frozen for whoever is
+  admitted next. The earlier exemption
+  leaned on a production strip no build performed; the strip is now real and
+  is the second layer: the `TEST_LEVERS=n` build config (the production
+  preset) builds tapestryd, halcyond and lictor without the `test-mode` cargo
+  feature, a determinism verb from an ADMITTED caller answers E_OPNOTSUPP (a
+  refused caller gets E_PERM first, in every build), and build.sh and
+  `tools/check-production.sh` prove the strip from the built binaries'
+  content (BUILD-CONFIG-DESIGN.md 4.2). The build shape is not hidden: the
+  global-ctl read reports `test-mode on|off` only when the feature is
+  compiled in, and an ungated `release` answers E_OPNOTSUPP in a stripped
+  build. `release` (the word alone or `release <surface>`, never a prefix)
+  stays outside the gate: its F2 ownership gate already limits it to the
+  caller's own surfaces. Global-ctl READS stay ungated (the geometry query
+  every client boots on).
 
 Because this touches the compositor's trust boundary, the gate lands with a
 **focused audit pass** (unlike the rest of the OSD, which is pure aux).
@@ -277,11 +309,75 @@ things):
    preferred rect (GET_DISPLAY_INFO), not a mode list — so `W H` validates
    against sane bounds (320×200..3840×2160; the screen buffer stays under
    the 64-MiB weave cap) and `mode auto` re-probes GET_DISPLAY_INFO
-   (non-mutating query) and adopts the reported rect. The scanout swap
+   (non-mutating query) and takes the mode FITTED to the reported rect
+   (amended 2026-11-11; the rule is the paragraph after this one). The
+   scanout swap
    mints a FRESH per-generation screen resource (bind-then-flush per #57;
    the old screen freed only after the rebind); held presents drop (stale
    geometry); the layout recompute + the fan ride the audited
    `reconcile()` unchanged.
+
+   **The fitted mode, and a display that follows its host (amended
+   2026-11-11).** The reported rect is whatever the host's window happens
+   to be, and not every rect can be a mode: one outside the bounds, one
+   whose fullscreen surface (three buffers) is over the weave cap, or one
+   whose screen and fullscreen surface cannot be allocated together just
+   now, cannot. So the mode for a reported rect is found
+   by ONE rule (`libhalcyon::display::fit_mode`): the rect itself if it can
+   be a mode; else the rect over 2, times 2, over 3, times 3, over 4, times
+   4, the first that can; if none can, the mode that stands stays (at boot,
+   when none stands yet, 1024×768). A whole factor keeps the host's picture
+   of the screen sharp, and a scale derived from the EDID needs no rule of
+   its own: the EDID's millimetres under half the pixels are half the DPI.
+   A scale the platform DECLARED is carried to the mode by the mode's size
+   over the rect's, whoever chose the mode (`docs/HALCYON-SCALE.md` section
+   3, amended twice on 2026-11-12 under the operator's standing
+   authorization of 2026-09-01; until then it stood unchanged, and a
+   5120×2880 display declared at 200 came up at 2560×1440 with everything
+   at twice its size). The rule is used in three
+   places, and only there:
+   - **at boot**, for the compositor's first mode (before this amendment
+     the boot adopted any rect unchecked, and a display of 3456×2160 came
+     up with a screen and no session on it: measured 2026-11-11);
+   - **by `mode auto`** (which used to adopt the rect or refuse it);
+   - **after a display event** (`VIRTIO_GPU_EVENT_DISPLAY`: the host's
+     window was resized or moved to another display). The compositor
+     follows it once the host's display has stood for 150 ms, so a train
+     of events is one mode change.
+
+   An explicit `mode W H` is NOT fitted: it is judged by the same test of
+   a size, refused if it cannot be a mode, and it PINS the mode. (A declared
+   scale is carried to it as to a fitted mode.) A pinned
+   mode stands whatever the host's window does, until a `mode auto` that
+   is accepted, which also resumes the following (one that is refused
+   leaves the mode that stood, and the pin). A display event under a pin
+   changes no mode: the host is asked for its rect and its EDID, and the
+   scale is derived again for the mode on the display that is now
+   (amended 2026-11-12 under the same authorization; until then the scale
+   stood); what that asking leaves owed is asked again as a follow's is.
+   The same is done where a display event leads to no mode: the mode that
+   stood is on another display. A mode change that cannot be
+   made leaves the mode that stood. One that was made, and whose screen the
+   device has not taken, stands as made, and so does one whose display's
+   EDID is still unread: the screen is bound again while the device
+   answers, and until the EDID is read the scale that stood stands, since
+   the millimetres held are the display's that was. An event's asking is
+   made again a bounded number of times. Whatever is shown, a scanout
+   command that the device did not answer leaves the compositor not knowing
+   what the device scans, and it settles that once the device answers
+   again: it binds its screen again, at once or 300 ms after a bind of its
+   own that failed, or it asks the one client shown to draw, whose next
+   present settles it, and asks again at growing intervals, 9.6 s at most,
+   while that client does not. (A
+   persisted fixed mode is pushed as `mode W H` at
+   startup, so it is pinned; a persisted `auto` pushes nothing, and the
+   boot's fitted mode follows the host.) No mode changes while the trusted
+   screen is up: an event that arrives then is followed after it comes
+   down. Precedent: a Linux guest's virtio-gpu driver turns the same event
+   into a hotplug and its compositor takes the new preferred mode; a
+   guest that cannot run the host's full pixel count runs a whole fraction
+   of it (what Parallels calls Scaled). Decided on the aux track under the
+   operator-away grant, not by a vote: the operator may overturn it.
 2. **Aurora cell/font size** — the shell's *effective* text resolution.
    **AS-BUILT (cfg-5):** `font-size <advance>` picks one of SEVERAL baked
    Cornucopia atlases (the SAME outline at progressively smaller cell advances

@@ -20,7 +20,12 @@ mirrors:
   - "tools/interactive/ls-ut-paste.exp"
   - "tools/interactive/ls-session-account.exp"
   - "tools/interactive/ls-halcyon-paste-flow.exp"
+  - "tools/interactive/ls-halcyon-paste-latency.exp"
   - "tools/interactive/ls-halcyon-pointer.exp"
+  - "tools/interactive/ls-display-follow.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-display-follow-declared.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-display-follow-edid.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-display-stall.exp (EXTINCTION: only)"
   - "tools/interactive/ls-halcyon-session-media.exp"
   - "tools/interactive/ls-graphical-sak.exp"
   - "tools/interactive/ls-graphical-sak-states.exp"
@@ -33,9 +38,32 @@ mirrors:
   - "tools/interactive/ls-graphical-sak-start.exp"
   - "tools/interactive/ls-graphical-sak-refused.exp"
   - "tools/interactive/ls-graphical-sak-unread.exp"
+  - "tools/interactive/ls-graphical-sak-scale.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-graphical-sak-follow.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-graphical-sak-unmade.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-graphical-sak-pointer.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-halcyon-scale-session.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-halcyon-scale-fitted.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-halcyon-login-close.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-gfx-console-close.exp (EXTINCTION: only)"
   - "tools/interactive/ls-gpu-dead.exp (EXTINCTION: only -- the dead-engine witness)"
   - "tools/interactive/ls-graphical-sak-dead.exp (EXTINCTION: only -- the dead-engine seat witness)"
   - "tools/interactive/ls-graphical-sak-chained.exp (EXTINCTION: only -- two takeover waits in series, ended by the bound from the chord)"
+  - "tools/interactive/ls-graphical-sak-blank.exp (EXTINCTION: only -- a restore that gives the compositor's frame up, told to the compositor)"
+  - "tools/interactive/ls-gpu-sever.exp (EXTINCTION: only -- a latched gpu client ends the compositor's loop)"
+  - "tools/interactive/ls-gpu-sever-boot.exp (EXTINCTION: only -- a compositor that dies under joey's boot check)"
+  - "tools/interactive/ls-gpu-gap-late.exp (EXTINCTION: only -- a device that answers every command between two compositors late)"
+  - "tools/interactive/ls-gpu-set-aside.exp (EXTINCTION: only -- an object the device will not free, and the next compositor)"
+  - "tools/interactive/ls-graphical-sak-client-death.exp (EXTINCTION: only -- a compositor that dies in a trusted episode)"
+  - "tools/interactive/ls-graphical-sak-no-compositor.exp (EXTINCTION: only -- the secure attention key after the keeper gave up)"
+  - "tools/interactive/ls-halcyon-session-restart.exp (EXTINCTION: only -- a session across a compositor restart)"
+  - "tools/interactive/ls-halcyon-session-rebuild.exp (EXTINCTION: only -- a session's whole layout across a compositor restart)"
+  - "tools/interactive/gpu-stall.tcl (EXTINCTION: only -- a display device that answers nothing for seconds)"
+  - "tools/interactive/ls-halcyon-session-stall.exp (EXTINCTION: only -- the same in a graphical session)"
+  - "tools/interactive/ut-errors.exp (EXTINCTION: only -- ut's line for a command that is not started)"
+  - "tools/warp/warp-pair-restart.exp (EXTINCTION: only -- a display broker started after one that was ended)"
+  - "tools/interactive/ls-mac-line.exp (EXTINCTION: only -- the line to the Mac, /srv/mac, against a fake app)"
+  - "tools/interactive/ls-mac-folders.exp (EXTINCTION: only -- the shared folders through the guest's kernel, against the Mac app)"
   - "tools/interactive/ls-graphical-sak-soak.exp (EXTINCTION: only -- the seat's return, cycled)"
   - "tools/interactive/git-shell.exp"
   - "tools/interactive/ls-halcyon-session-dosbox.exp"
@@ -70,6 +98,7 @@ mirrors:
   - "tools/interactive/ls-jsc.exp (EXTINCTION: only — the JIT write thunk's out-of-bounds legs)"
   - "tools/interactive/ls-libs.exp (EXTINCTION: only — the browser library tests' gate)"
   - "tools/interactive/ls-descriptors.exp (EXTINCTION: only — the native descriptor witnesses' gate)"
+  - "tools/interactive/ls-fid-table.exp (EXTINCTION: only — the 9P fid table's ENFILE and recovery witness)"
   - "tools/interactive/flood-174.exp"
   - "tools/interactive/freeze-172.exp"
   - "tools/interactive/ls-gfx-font.exp"
@@ -97,6 +126,8 @@ mirrors:
   - "tools/testdata/smp-classify/real-pass-harness.log (a classifier input fixture)"
   - "tools/warp/composed-screen.exp"
   - "tools/warp/warp-poison-retire.exp (EXTINCTION: only)"
+  - "tools/warp/warp-set-aside-late.exp (EXTINCTION: only -- a chain that ends after its compositor died)"
+  - "tools/warp/warp-ring-late.exp (EXTINCTION: only -- a ring a program maps while its compositor dies)"
   - "tools/interactive/ls-gfx-dosbox.exp"
   - "tools/interactive/ls-gfx-dosbox-conf.exp"
   - "tools/interactive/ls-gfx-dosbox-duke3d.exp"
@@ -124,7 +155,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-11-11
+updated: 2026-12-22
 ---
 ## The surface
 
@@ -562,6 +593,11 @@ run. It is a new mirror of the unchanged prefix.
 ### Paste-flow consumer (November 4)
 
 The opt-in `ls-halcyon-paste-flow` scenario fails on `EXTINCTION:` at every step of its
+session. It is a new mirror of the unchanged prefix.
+
+### Paste-latency consumer (November 17)
+
+The opt-in `ls-halcyon-paste-latency` scenario fails on `EXTINCTION:` at every wait of its
 session. It is a new mirror of the unchanged prefix.
 
 ### Paste-key consumer (November 3)

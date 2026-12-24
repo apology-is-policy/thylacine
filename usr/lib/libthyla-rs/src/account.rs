@@ -3,6 +3,8 @@
 //! Standalone and syscall-free, so that test can compile it alone.
 
 pub const ACCOUNT_VERSION: u32 = 1;
+/// The query's second record, [`AccountQuery2`]; every other record is version 1.
+pub const ACCOUNT_QUERY_VERSION2: u32 = 2;
 
 /// In place of a handle, the caller's own account. No handle is negative.
 pub const ACCOUNT_SELF: i32 = -1;
@@ -69,6 +71,16 @@ pub struct AccountQuery {
     pub c: [AccountClass; ACCOUNT_CLASSES],
 }
 
+/// `ACCOUNT_QUERY` version 2: version 1's record, then the 9P fid slots of the account and
+/// its descendants. Slots, not bytes; `reserved` is 0 and `limit` `ACCOUNT_LIMIT_NONE` while
+/// the count refuses nothing.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountQuery2 {
+    pub q: AccountQuery,
+    pub fids: AccountClass,
+}
+
 /// `ACCOUNT_CHILD`: `h.incarnation` is the account being subdivided. The call returns the
 /// new account's control handle and `created` carries its incarnation.
 #[repr(C)]
@@ -104,6 +116,8 @@ const _: () = {
     assert!(size_of::<AccountClass>() == 24);
     assert!(size_of::<AccountQuery>() == 168);
     assert!(offset_of!(AccountQuery, c) == 72);
+    assert!(size_of::<AccountQuery2>() == 192);
+    assert!(offset_of!(AccountQuery2, fids) == 168);
     assert!(size_of::<AccountChildRec>() == 32);
     assert!(offset_of!(AccountChildRec, created) == 24);
     assert!(size_of::<AccountLimitsRec>() == 56);

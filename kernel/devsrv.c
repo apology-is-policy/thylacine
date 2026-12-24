@@ -1316,7 +1316,10 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
         // no restart follows (ARCH 8.8.3). Any other failure keeps the generic open
         // error above.
         if (err == -T_E_INTR) ref->open_errno = err;
-        srvconn_teardown(cn);      // idempotent (the helper may already have torn it)
+        // A refused take answers no errno (vote M68): that conn carries another
+        // mount's session. Unreachable for the conn this open just minted, which
+        // it takes first, but the helper's contract binds every caller.
+        if (err != 0) srvconn_teardown(cn);   // idempotent (the helper may already have torn it)
         devsrv_connect_release(&admission);         // drop admission refs; the poster drains the backlog ref
         return NULL;
     }
@@ -1412,6 +1415,16 @@ static int devsrv_close(struct Spoor *c) {
     return 0;
 }
 
+#ifdef KERNEL_TESTS
+void (*volatile g_devsrv_poll_test_hook)(struct SrvConn *cn);
+
+bool devsrv_test_poll_hook_release(void) {
+    bool left = g_devsrv_poll_test_hook != NULL;
+    g_devsrv_poll_test_hook = NULL;
+    return left;
+}
+#endif // KERNEL_TESTS
+
 // read — a connection Spoor's read drains the c2s ring (the bytes the
 // kernel 9P client sent toward corvus, or that the pouch AF_UNIX
 // SOCK_STREAM client sent toward its peer).
@@ -1442,6 +1455,8 @@ static long devsrv_read(struct Spoor *c, void *buf, long n, s64 off) {
         // client and corrupt the session. This is the same hazard the KOBJ_SRV
         // r/w arms close (syscall.c R1 F3); the endpoint moved KObj_Srv ->
         // KOBJ_SPOOR (CSRVCLIENT) in stalk-3b-β-C1, so the I/O guard must too.
+        // A read already past this check when the attach takes the conn ends
+        // there, unread: the srvconn calls re-check under the ring lock (M67).
         if (srvconn_is_kernel_attached(cn)) return -1;
         // CLIENT endpoint (a byte-mode connect's Spoor, stalk-3b-β): read the
         // server's replies off s2c. POSIX blocking-read semantics (deadline 0 =
@@ -1450,14 +1465,14 @@ static long devsrv_read(struct Spoor *c, void *buf, long n, s64 off) {
         // conn Spoor, so the kernel 9P client drives s2c via srvconn_client_recv
         // directly. The CSRVCLIENT direction is the mirror of the server arm.
         if (spoor_flag_get(c) & CNONBLOCK)
-            return srvconn_io_nonblock(cn, false, false, buf, n);
+            return srvconn_io_nonblock_user(cn, false, false, buf, n);
         // ARCH 8.8.3: this is a call's own wait, not the kernel 9P client's frame
         // pump, so a caught note may end it. The recv answers -1 for that as it
         // does for a death, for the 9P classifier that reads its own mark. This one
         // reads the call's: it is set only by the unwind this wait just took.
         struct Thread *self = current_thread();
         self->recv_caught_ok = true;
-        long got = srvconn_client_recv(cn, (u8 *)buf, n);
+        long got = srvconn_client_recv_user(cn, (u8 *)buf, n);
         self->recv_caught_ok = false;
         if (got < 0 && self->note_call_unwound) return -(long)T_E_INTR;
         return got;
@@ -1467,7 +1482,7 @@ static long devsrv_read(struct Spoor *c, void *buf, long n, s64 off) {
     // srvconn_set_byte_mode so a multi-thread Proc reading this endpoint sees
     // the mode that was propagated at SrvConn mint.
     if (spoor_flag_get(c) & CNONBLOCK)
-        return srvconn_io_nonblock(cn, true, false, buf, n);
+        return srvconn_io_nonblock_user(cn, true, false, buf, n);
     bool bm = __atomic_load_n(&cn->byte_mode, __ATOMIC_ACQUIRE);
     if (bm) {
         return srvconn_server_recv_blocking(cn, (u8 *)buf, n);
@@ -1491,7 +1506,9 @@ static long devsrv_write(struct Spoor *c, const void *buf, long n, s64 off) {
     if (c->flag & CSRVCLIENT) {
         // stalk-3b-E F1: refuse direct I/O on a kernel-attached conn endpoint
         // (see devsrv_read) -- a userspace write would interleave bytes into the
-        // c2s ring out-of-band with the kernel 9P client's request stream.
+        // c2s ring out-of-band with the kernel 9P client's request stream. A
+        // write already past this check when the attach takes the conn ends
+        // there: the srvconn calls re-check under the ring lock (vote M67).
         if (srvconn_is_kernel_attached(cn)) return -1;
         // CLIENT endpoint: write toward the server via c2s. BLOCKING (CF-3 B,
         // the third producer of the #348/#349 family): a POSIX byte client
@@ -1501,7 +1518,7 @@ static long devsrv_write(struct Spoor *c, const void *buf, long n, s64 off) {
         // server drains c2s or teardown; role-parked vs a concurrent
         // peer-thread writer (#354).
         if (spoor_flag_get(c) & CNONBLOCK)
-            return srvconn_io_nonblock(cn, false, true, (void *)buf, n);
+            return srvconn_io_nonblock_user(cn, false, true, (void *)buf, n);
         return srvconn_client_send_blocking(cn, (const u8 *)buf, n);
     }
     // SERVER endpoint: write replies toward the client via s2c. BLOCKING
@@ -1514,7 +1531,7 @@ static long devsrv_write(struct Spoor *c, const void *buf, long n, s64 off) {
     // refused -1, sound only while stratumd's own write_mu serialized its
     // CF-2 worker threads' replies; the kernel no longer leans on that).
     if (spoor_flag_get(c) & CNONBLOCK)
-        return srvconn_io_nonblock(cn, true, true, (void *)buf, n);
+        return srvconn_io_nonblock_user(cn, true, true, (void *)buf, n);
     return srvconn_server_send_blocking(cn, (const u8 *)buf, n);
 }
 
@@ -1628,7 +1645,20 @@ static short devsrv_poll(struct Spoor *c, short events,
         // (devsrv_read / devsrv_write refuse it for the same reason). Nothing
         // is registered, so the poller holds no hook here.
         if (client && srvconn_is_kernel_attached(cn)) return POLLNVAL;
-        return srvconn_poll(cn, client, events, pw);
+#ifdef KERNEL_TESTS
+        void (*hook)(struct SrvConn *) = g_devsrv_poll_test_hook;
+        if (hook) hook(cn);
+#endif
+        short rev = srvconn_poll(cn, client, events, pw);
+        // Register, then observe: a take after the check above walked the poll
+        // list before this hook went on, and srvconn_poll's ring locks order the
+        // take's store before this load. The answer is the same POLLNVAL, with
+        // nothing left registered.
+        if (client && srvconn_is_kernel_attached(cn)) {
+            if (pw && pw->list) poll_waiter_list_unregister(pw);
+            return POLLNVAL;
+        }
+        return rev;
     }
     if (m == SRV_REGISTRY_MAGIC) {
         // /srv root Spoor — no readiness state. The caller is asking about

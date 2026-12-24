@@ -22,7 +22,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md", "docs/DEBUGGING-PLAYBOOK.md"]
 created: 2026-08-01
-updated: 2026-11-13
+updated: 2026-11-19
 ---
 ## Purpose
 
@@ -58,7 +58,9 @@ them run on no machine at all.
   with cargo's own count. Prints per crate the bucket, the tests run, the
   quarantined ignores, the compiler warnings, and STRANDED -- the `#[test]`s the
   sources declare that compiled into no pass. Stranded tests and warnings are
-  reported, never fatal.
+  reported, never fatal. On a Mac it also runs the Mac app's tests
+  (`macrunner/app`, its own workspace); on another host it reports them
+  stranded.
 
 ## Mechanism
 
@@ -285,6 +287,19 @@ fixed-host-port trap: **the constraint was invisible precisely because nothing
 enforced it**; it only surfaced as a collision when someone tried the
 concurrency the tool never said it lacked.
 
+**QEMU's PPM is not a P6 at every width.** Its `screendump` writes each row at
+pixman's stride for the row, which is the row rounded up to four bytes
+(`ui/ui-qmp-cmds.c`, `qemu_ppm_save`, QEMU 11.1), so a display whose width is
+no multiple of four gets a file with one to three bytes more a row than its
+header says. It showed once the display followed its host, since a window can
+be any width: a scenario told the guest 1118, and its dump failed the
+scenario's own length check. A reader without one samples every row after the
+first at a growing offset. `screendump.sh` takes the
+padding out: `parse_ppm` for the checks it makes itself, and a `-P` capture is
+rewritten as the P6 its header describes, so `ppm-sample.py`,
+`ppm-colorfrac.py` and a scenario's own reader are handed one. A PPM taken
+from the monitor by any other way still has the padding.
+
 **The lean `--production` shape is built inside the gate loop, not by a target
 nobody runs (#228/#229).** #228's root cause was not that `--production` was
 broken but that NOTHING BUILT IT, so it stayed broken silently for weeks while
@@ -375,6 +390,10 @@ refused rc R` is a fid the live session holds after the hand-off failed: a
 real leak until the session ends. After the banner `test.sh` fails on the
 line and prints it. Its red run injected one refusal at boot: all 1764 kernel
 tests passed and the verdict failed on the line; the clean boot prints none.
+The one kernel test that refuses a clunk on purpose (M15 round 10 F4's dying
+arm, on a bare client with no closer to hand the fid to) counts the refusal
+and keeps its line out (`p9_clunk_refused_quiet_for_test`); before it did,
+guest run r10core6 failed here with all 2621 kernel tests passing.
 Its sibling `9p: close: flush of fid N failed rc R` (2026-10-07, ARCH 7.9.1
 part C: a last close's staged bytes never reached a live server) fails the
 verdict the same way, and so does `9p: close: unlock of fid N failed rc R`
@@ -400,9 +419,11 @@ the verdict fails on it. Each gated skip must then be explained by this
 script's own configuration, kind by kind: `virtio-net` by `THYLACINE_NO_NET=1`;
 `virtio-input` and `virtio-pci-input` by `THYLACINE_NO_INPUT=1`; `virtio-gpu`
 by `THYLACINE_NO_GPU=1` or a display that drops the MMIO GPU (console, vnc,
-egl-headless, dbus-gl, gpu); `virtio-blk` by neither `disk.img` nor `pool.img`;
+egl-headless, dbus-gl, dbus, app, gpu); `virtio-blk` by neither `disk.img` nor `pool.img`;
 `smp` and `msi` by run-vm.sh's own `==> qemu:` line (one CPU; a GICv3 machine
-with `its=off`, or under KVM or hvf, where the launcher cannot know the ITS);
+with `its=off`, under KVM, or under hvf with `its=on`, where the launcher
+cannot know the ITS; under hvf with `its=auto` the launcher declares the
+controller since 2026-11-10, so a skip there is not explained);
 the dlopen prover by a sysroot without `libc.so`; `virtio-rng` and
 `virtio-pci-rng` by `THYLACINE_NO_RNG=1` (2026-10-26: without RNDR that boot
 refuses userspace before the suite, so only an RNDR machine reaches the
@@ -450,6 +471,14 @@ target, a fixture fabricated a zombie, and one carrying a hand-linked thread
 are each named (`LEAKED-PROC(3809)` for the zombie) and the suite runs to its
 end, where before the mark the zombie extincted the boot mid-suite and the
 thread-bearing one hung it until `test.sh` timed out.
+
+The 9P closer's and write-behind's test knobs are the runner's to release too
+(M15 round 8 F5): after every test `p9_closer_test_release_knobs` and
+`dev9p_wb_test_release_knobs` clear the close-job and closer spawn and node
+failures, the spawn hold, the two quiet flags and the leg and report windows,
+the runner prints `CLOSER-KNOB(...)` naming each that was set, and a passing
+test that left one fails. A closer test whose loud `TEST_YIELD_UNTIL` returned
+before its own disarm had left a knob armed for the rest of the boot.
 
 ### The host tests (`test-rust.sh`)
 
@@ -500,6 +529,30 @@ pass by its log would file a red test under NO-HOST.
 **The declared count is anchored at the start of a line**, because a `#[test]`
 that a comment mentions is not a test -- libhalcyon's `theme.rs` has one, and the
 unanchored count called it stranded.
+
+**Crates outside usr/'s workspace are listed in `OUTSIDE`** as `dir:host`, each
+its own workspace with its own lockfile (2026-11-14). The list names only
+directories; each package name comes from that directory's own `cargo metadata`,
+and a directory that names none stops the script. On a host whose triple ends
+in `host`, the crate's tests run as `cargo test` in its directory, every target,
+since it is a std program whose harness links. On any other host it is NO-HOST,
+and every test it declares is stranded. `macrunner/app` is the one entry, the Mac
+app (AppKit and Metal), on `apple-darwin`. Until then nothing routine ran its
+tests, and the pin on tapestryd's axis placement stood red for a day after
+39d8ca95b moved the line it read. The warning count reads cargo's footer for a
+bin's harness as well as a lib's. The app compiles libhalcyon's `scale.rs` in
+through `#[path]`, so it runs 9 more tests than its `src/` declares, and the
+summary says so. A `#[path]` file is not added to the declared count, because
+kaua-term-probe includes halcyond's sources the same way, and halcyond's own
+pass runs those tests: counting them would report as stranded tests that do
+run. Shown 2026-11-14 (aux-gate resid/gap-green.out and gap-red.out):
+- the app and ninep PASS, 104 and 25 tests;
+- a failed app test is FAIL, with exit 1;
+- an unused variable in a test reads as 1 compiler warning;
+- the app's host set to `linux-gnu` reads NO-HOST, with its 95 declared tests
+  STRANDED;
+- with no arguments the list is the usr workspace's 142 crates and the app;
+  with arguments, only the crates named.
 
 **Every figure comes from parsed test NAMES, and the parse proves itself first.**
 Per pass, the names parsed must equal cargo's own passed + ignored, or the crate

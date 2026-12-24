@@ -10,9 +10,9 @@
 #           reweave, the #55 winsize cascade lands (/dev/winsize reads the
 #           new grid), and the OSD wrote through (`mode 1600 900` in
 #           /lib/aurora/config). Before it, the DENIED side: a session
-#           shell's write to /dev/tapestry/ctl (the SHARED mount, whose
-#           conn peer is the mounter joey -- never the renderer) cannot
-#           change the mode; and the cfg-2b OSC channel cannot smuggle
+#           shell's write to /dev/tapestry/ctl (the login's mount, whose
+#           conn peer is the session's first program -- never the
+#           renderer) cannot change the mode; and the cfg-2b OSC channel cannot smuggle
 #           `mode` (aurora's allowlist refuses the key -- the
 #           authority-laundering close; that the refused key never
 #           reached the config is additionally proven TRANSITIVELY by
@@ -141,7 +141,7 @@ wait_dims "1280 800" "boot-1 baseline (the run-vm virtio-gpu default)"
 lc_pass "mode: boot-1 baseline 1280x800"
 
 # A session shell cannot drive the mode: the /dev/tapestry mount is the
-# MOUNTER's conn (joey, not the renderer), so the gate refuses the write
+# MOUNTER's conn (the login's, not the renderer's), so the gate refuses the write
 # (and if the path is unreachable in-session the property holds a
 # fortiori). Either way: no geometry change. No sync marker (#60 serial
 # hygiene): the settle sleep + the dims assert IS the check.

@@ -115,30 +115,21 @@ _Static_assert((2u * SRVCONN_BULK_MSIZE) >= SRVCONN_BULK_MSIZE,
 // (sys_srv_connect_handler) is sized to this.
 #define SRVCONN_PATH_MAX  64u
 
-// Per-op client-side deadlines (ns). The kernel's synchronous p9_client
-// dispatches every blocking 9P op through `srvconn_client_recv`, which
-// is `tsleep`-bounded by `cn->client_deadline_ns`. Each production site
-// that initiates a blocking op MUST set a fresh deadline first
-// (`srvconn_set_client_deadline(cn, timer_now_ns() + DEADLINE_NS)`) —
-// otherwise the default 0 reads as "no deadline" and a hung corvus
-// wedges the caller indefinitely.
+// The kernel 9P client's handshake deadline (ns). `srvconn_attach_dev9p_root`
+// (open=connect / SYS_ATTACH_9P_SRV) arms it on the conn before the Tversion
+// and clears it once the session is OPEN. While armed it bounds the client's
+// blocking recv and its read-role wait (`srvconn_client_recv`) and, through
+// the transport's deadline op, a back-pressured Tattach's wait for room (vote
+// M70). A steady-state op takes no deadline (#841): a reply abandoned in
+// flight would desync the shared byte stream, so a blocked op is killable
+// instead, as on Plan 9's and Linux's 9P mounts.
 //
-// Handshake (Tversion + Tattach + optional Twalk + Tlopen on a brand-
-// new connection): the kernel does no userspace crypto on this path;
-// every op is small (≤ msize) and corvus's server side just shuffles
-// 9P frames. 5 seconds is comfortable headroom over QEMU-emulated
-// AArch64's worst-case scheduling jitter without papering over a
-// legitimately-hung server. Caller path:
-// `srvconn_attach_dev9p_root` (open=connect / SYS_ATTACH_9P_SRV).
+// Handshake (Tversion + Tattach on a brand-new connection): the kernel does
+// no userspace crypto on this path; every op is small (<= msize) and the
+// server just shuffles 9P frames. 5 seconds is comfortable headroom over
+// QEMU-emulated AArch64's worst-case scheduling jitter without papering over
+// a legitimately-hung server.
 #define SRVCONN_HANDSHAKE_DEADLINE_NS  (5ull * 1000ull * 1000ull * 1000ull)
-
-// Steady-state read/write (after handshake): corvus may run Argon2id
-// (m_cost=16 MiB) + AEGIS-256 + ML-KEM-768 in a single verb dispatch
-// before staging the response. 30 seconds covers the worst-case
-// userspace crypto budget on emulated targets; on hardware verb
-// dispatch completes in well under a second. Caller paths:
-// `sys_read_for_proc` / `sys_write_for_proc` KOBJ_SRV arms.
-#define SRVCONN_OP_DEADLINE_NS  (30ull * 1000ull * 1000ull * 1000ull)
 
 // Connection lifecycle. A SrvConn is born LIVE and transitions once,
 // to TORN, at teardown — a corvus crash/exit, a connection close, or a
@@ -283,6 +274,13 @@ struct SrvConn {
     // sends and its transport's teardown and close all run under c->lock. An
     // owed walk holds a conn reference until it ends.
     struct poll_deferred    poll_owed;
+    // The kernel 9P client's room hooks (srvconn_client_send_ready, vote M66):
+    // a back-pressured frame waits here for c2s room, and only what frees it
+    // walks the list -- a server read of c2s, and the teardown -- the writer's
+    // half of Plan 9's Queue (q->wr). On poll_list every ring mutation would
+    // wake it, to retry and park again. Owed past c->lock like poll_owed.
+    struct poll_waiter_list room_list;
+    struct poll_deferred    room_owed;
 
     // P6-pouch-sockets (sub-chunk 12): transport mode propagated from
     // the service at mint (read service->mode under the registry lock;
@@ -340,9 +338,12 @@ struct SrvConn {
     // p9_attached_destroy's transport.close, which runs srvconn_unref
     // and lets the refcount hit 0.
     //
-    // One-way (false -> true), set by SYS_ATTACH_9P_SRV AFTER all
-    // failure paths have been cleared and BEFORE the handle could be
-    // closed. Atomic store-release pairs with handle_close's atomic
+    // One-way (false -> true), set by the attach's take
+    // (srvconn_set_kernel_attached: a test-and-set under c2s.lock then
+    // s2c.lock, vote M68) as soon as the adapter commits and BEFORE the
+    // handshake (R1 F4), so a close during the handshake already skips
+    // the teardown; a failed handshake tears the conn down itself,
+    // through the adapter's close. Atomic store-release pairs with handle_close's atomic
     // load-acquire (cross-CPU userspace close can race the syscall's
     // setter; the release-acquire ordering ensures the close either
     // sees the flag set, or sees it clear AND the syscall has not yet
@@ -436,18 +437,29 @@ bool srvconn_cape(const struct SrvConn *cn);
 void srvconn_set_remote(struct SrvConn *cn);
 bool srvconn_remote(const struct SrvConn *cn);
 
-// srvconn_set_kernel_attached — one-way setter for cn->kernel_attached.
-// P6-pouch-stratumd-boot 16c. Called from sys_attach_9p_srv_handler
-// AFTER all failure paths have cleared and BEFORE the syscall returns
-// the attach_fd to userspace. Atomic store-release pairs with the
-// handle_close path's atomic load-acquire.
+// srvconn_set_kernel_attached — the kernel 9P client takes the conn: the
+// one-way flip of cn->kernel_attached. Called by srvconn_attach_dev9p_root
+// as soon as its transport adapter commits, before the handshake. Atomic
+// store-release pairs with the handle_close path's atomic load-acquire.
 //
 // Once set, handle_close on the KOBJ_SRV handle SKIPS srvconn_teardown
 // (so the c2s/s2c rings stay live for the kernel 9P client). The
 // connection is torn down by the adapter's close hook running at
 // p9_attached_destroy time -- triggered when the LAST KOBJ_SPOOR handle
 // referencing the attach session is closed.
-void srvconn_set_kernel_attached(struct SrvConn *cn);
+//
+// The take also ends the EL0 client's I/O (vote M67): the flag flips under
+// both channel locks, every EL0 client op re-reads it under the lock of the
+// ring it touches, and the take wakes the parked ones (a blocking write on a
+// full c2s returns what it wrote before the take, a blocking read returns -1
+// unread, a poller finds POLLNVAL, an EL0 op queued for a role returns -1).
+// No EL0 byte enters c2s, and none leaves s2c, after the take. An EL0 role
+// holder stopped in its wait keeps the role until it resumes, so the attach's
+// handshake may wait for it up to its deadline (vote M69).
+//
+// Returns false, doing nothing, if the conn was taken already: one kernel 9P
+// client per conn (vote M68). The attach refuses on false.
+bool srvconn_set_kernel_attached(struct SrvConn *cn);
 
 // srvconn_is_kernel_attached — atomic load-acquire read of the flag.
 // Returns the kernel_attached state; pairs with the setter's release.
@@ -478,11 +490,14 @@ bool srvconn_is_live(const struct SrvConn *cn);
 // =============================================================================
 
 // srvconn_set_client_deadline — set the absolute deadline (timer_now_ns
-// timebase) for the connection's next blocking client recv.
-// `deadline_ns == 0` means no deadline. The op-driving path calls this
-// immediately before each blocking 9P op (a3b). Extincts on a NULL /
-// corrupted conn.
+// timebase) for the connection's blocking client recv. `deadline_ns == 0`
+// means no deadline. The attach arms the handshake's and clears it once the
+// session is OPEN (#841). Extincts on a NULL / corrupted conn.
 void srvconn_set_client_deadline(struct SrvConn *cn, u64 deadline_ns);
+
+// srvconn_client_deadline — the deadline set above, for the kernel 9P client's
+// handshake room wait (vote M70). Extincts on a NULL / corrupted conn.
+u64  srvconn_client_deadline(const struct SrvConn *cn);
 
 // =============================================================================
 // Peer identity (SYS_SRV_PEER — P5-corvus-srv-impl-a3c).
@@ -530,11 +545,19 @@ long srvconn_client_send(struct SrvConn *cn, const u8 *buf, long n);
 //   n   — the whole frame was written.
 //   0   — no room (the caller fails the op + marks the session dead; no
 //         fragment is ever left on the wire).
-//  -1   — the connection is torn (EOF) or args are bad, or n > the ring (a
-//         framing-layer bug -- a frame can never exceed msize <= ring cap).
+//  -T_E_PIPE — the connection is torn (EOF).
+//  -1   — args are bad, or n > the ring (a framing-layer bug -- a frame can
+//         never exceed msize <= ring cap).
 // Non-blocking. Frame-atomicity vs concurrent senders is the caller's
 // responsibility (the kernel 9P client holds c->lock across the send).
 long srvconn_client_send_frame(struct SrvConn *cn, const u8 *buf, long n);
+
+// Whether a whole client frame of `need` bytes fits c2s now, or the next
+// srvconn_client_send_frame fails at once (c2s at EOF, or `need` past the
+// ring). With `pw` non-NULL the hook goes on the conn's room list under
+// c2s.lock, the lock every c2s drain takes before it walks that list.
+bool srvconn_client_send_ready(struct SrvConn *cn, long need,
+                               struct poll_waiter *pw);
 
 // srvconn_client_recv — kernel client reads up to `n` bytes from corvus
 // (the s2c ring), BLOCKING until data arrives, the connection is torn
@@ -545,6 +568,11 @@ long srvconn_client_send_frame(struct SrvConn *cn, const u8 *buf, long n);
 //    0  — EOF: the connection is torn down and no residual bytes remain.
 //   -1  — the deadline passed, a #811 death-interrupt, or args are bad.
 long srvconn_client_recv(struct SrvConn *cn, u8 *buf, long n);
+
+// srvconn_client_recv for an EL0 reader (devsrv's CSRVCLIENT arm): the same,
+// and -1, s2c unread, once the kernel 9P client has taken the conn, including
+// a read parked across the take (srvconn_set_kernel_attached).
+long srvconn_client_recv_user(struct SrvConn *cn, u8 *buf, long n);
 
 // srvconn_client_recv without its parks: what s2c holds now, 0 at its EOF, or
 // -T_E_AGAIN when it is empty or another reader holds the role.
@@ -564,7 +592,9 @@ long srvconn_client_recv_now(struct SrvConn *cn, u8 *buf, long n);
 // vs a concurrent blocking producer (#354): the whole buffer enters c2s
 // contiguously. Both-directions-full with a peer that never reads is
 // the classic full-duplex application deadlock POSIX AF_UNIX has too —
-// death/teardown still unwinds it.
+// death/teardown still unwinds it. EL0's only (devsrv's CSRVCLIENT arm): it
+// takes no role on a conn the kernel 9P client has taken, and a write parked
+// across the take returns what it wrote before it (-1 if nothing).
 long srvconn_client_send_blocking(struct SrvConn *cn, const u8 *buf, long n);
 
 // srvconn_server_send — corvus writes `n` bytes toward the kernel
@@ -574,6 +604,10 @@ long srvconn_client_send_blocking(struct SrvConn *cn, const u8 *buf, long n);
 // short progress when space/data is limited, read EOF=0 and write EOF=EPIPE.
 long srvconn_io_nonblock(struct SrvConn *cn, bool server, bool writing,
                         void *buf, long n);
+// The same for an EL0 op (devsrv): its client arms answer -1, the ring
+// untouched, once the kernel 9P client has taken the conn.
+long srvconn_io_nonblock_user(struct SrvConn *cn, bool server, bool writing,
+                             void *buf, long n);
 #ifdef KERNEL_TESTS
 long srvconn_server_send(struct SrvConn *cn, const u8 *buf, long n);
 #endif // KERNEL_TESTS

@@ -414,6 +414,11 @@ void srv_proc_exit_notify(struct Proc *p);
 // srv_registry_count — number of non-FREE registry entries. Tests +
 // diagnostics; takes the registry lock.
 int srv_registry_count(void);
+// Tests only: run inside devsrv_poll, between its kernel-attached check and
+// the conn's sample, on every conn polled while set.
+extern void (*volatile g_devsrv_poll_test_hook)(struct SrvConn *cn);
+// Clears the hook; true if a test left it set.
+bool devsrv_test_poll_hook_release(void);
 #endif // KERNEL_TESTS
 
 // devsrv_post_listener — the create=post path (stalk-3b, STALK-DESIGN.md §5.3

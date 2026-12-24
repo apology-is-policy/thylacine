@@ -204,23 +204,24 @@ void kobj_dma_init(void);
 // rounded up to a multiple of PAGE_SIZE.
 //
 // Returns NULL on:
-//   - size == 0.
-//   - size > KOBJ_DMA_MAX_SIZE (after page-alignment rounding).
-//   - SLUB OOM for the struct.
-//   - alloc_pages OOM for the page chunk.
+//   - size == 0: -T_E_INVAL.
+//   - size > KOBJ_DMA_MAX_SIZE (after page-alignment rounding): -T_E_INVAL.
+//   - SLUB OOM for the struct: -T_E_NOMEM.
+//   - alloc_pages OOM for the page chunk: -T_E_NOMEM.
+// A non-NULL err receives that cause, and 0 on success.
 //
 // On success, the caller owns the returned reference (refcount=1);
 // balance with kobj_dma_unref / kobj_dma_destroy. The PA range is
 // pinned (held by struct KObj_DMA's reference) until the last unref
 // drops the refcount to zero.
-struct KObj_DMA *kobj_dma_create(size_t size);
+struct KObj_DMA *kobj_dma_create(size_t size, int *err);
 
 // G-2: mint a WEAVE-subtype KObj_DMA (TAPESTRY.md §18.1; the SYS_DMA_CREATE_WEAVE
 // body). Identical to kobj_dma_create except: the size envelope is
 // KOBJ_DMA_WEAVE_MAX_SIZE (framebuffer-class), and the returned object carries
 // the create-immutable `weave` bit that admits it into the cross-Proc share
 // gate. Same NULL cases as kobj_dma_create (plus size > the weave bound).
-struct KObj_DMA *kobj_dma_create_weave(size_t size);
+struct KObj_DMA *kobj_dma_create_weave(size_t size, int *err);
 
 // Warp-2 (GPU-DESIGN.md §6.1): mint a GPU-BO-subtype KObj_DMA (the
 // SYS_DMA_CREATE_GPU_BO body). Identical to kobj_dma_create except: the size
@@ -228,7 +229,7 @@ struct KObj_DMA *kobj_dma_create_weave(size_t size);
 // create-immutable `gpu_bo` bit — the second share-admissible kind (see the
 // struct field for its distinct device-WRITTEN safety argument). Same NULL
 // cases as kobj_dma_create (plus size > the GPU-BO bound).
-struct KObj_DMA *kobj_dma_create_gpu_bo(size_t size);
+struct KObj_DMA *kobj_dma_create_gpu_bo(size_t size, int *err);
 
 // WEAVE-SKEIN: resolve a byte offset within the object's buffer to the
 // backing PA, walking the skein. THE one place buffer-offset -> PA is decided,

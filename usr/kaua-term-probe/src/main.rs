@@ -27,6 +27,7 @@ mod clipboard_client;
 mod stopped_nora;
 mod ut_paste;
 mod paste_flow;
+mod paste_latency;
 mod admission_deadline;
 mod observer;
 mod admission;
@@ -59,6 +60,8 @@ macro_rules! say {
 mod paneplace;
 #[path = "../../halcyond/src/session_seat.rs"]
 mod session_seat;
+#[path = "../../halcyond/src/relink.rs"]
+mod relink;
 // Use the shipped pump and syscall adapter, not a probe reimplementation.
 extern crate self as halcyond;
 #[path = "../../halcyond/src/servicewire.rs"]
@@ -192,6 +195,7 @@ pub extern "C" fn rs_main() -> i64 {
         if arg == b"--stopped-nora" { return stopped_nora::run(); }
         if arg == b"--ut-paste" { return ut_paste::run(); }
         if arg == b"--paste-flow" { return paste_flow::run(); }
+        if arg == b"--paste-latency" { return paste_latency::run(); }
         if arg == b"--service-capacity" { return service::capacity(); }
         if arg == b"--service-capacity-excess" { return service::capacity_excess(); }
         if arg == b"--service" { return service::run(); }

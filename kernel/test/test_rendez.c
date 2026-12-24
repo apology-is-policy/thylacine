@@ -84,6 +84,7 @@ void test_rendez_sleep_immediate_cond_true(void) {
 static volatile int      g_handoff_cond;
 static volatile u32      g_handoff_run_cnt;
 static struct Rendez     g_handoff_rendez;
+static volatile bool     g_handoff_exited;
 
 static int handoff_cond_check(void *arg) {
     (void)arg;
@@ -95,8 +96,9 @@ static void handoff_consumer_entry(void) {
     sleep(&g_handoff_rendez, handoff_cond_check, NULL);
     g_handoff_run_cnt++;                         // → 2: post-wake run
     sched();                                     // yield back to boot
-    // Unreachable: boot doesn't switch back. If it ever does, the
-    // trampoline halts on entry-return.
+    // Its test frees it queued here. Run again, which only a test that failed or
+    // let it go allows, it parks for the sweep.
+    test_kthread_park_terminal(&g_handoff_exited);
 }
 
 void test_rendez_basic_handoff(void) {
@@ -107,9 +109,10 @@ void test_rendez_basic_handoff(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    struct Thread *consumer = thread_create(kproc(), handoff_consumer_entry);
+    struct Thread *consumer = test_kthread_create(handoff_consumer_entry);
     TEST_ASSERT(consumer != NULL,
         "thread_create(consumer) failed");
+    consumer->cpu_pinned = true;   // queued here, counted here: no peer's idle steals it
     TEST_EXPECT_EQ(consumer->state, THREAD_RUNNABLE,
         "fresh consumer must be RUNNABLE");
 
@@ -173,10 +176,48 @@ void test_rendez_basic_handoff(void) {
     TEST_ASSERT(consumer->rendez_blocked_on == NULL,
         "consumer's rendez backref cleared on the owner's sleep-resume (#811)");
 
-    // thread_free unlinks consumer from run tree + reclaims stack.
-    thread_free(consumer);
+    // Claimed off its run tree, then freed.
+    (void)test_kthread_claim_free(consumer);
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after consumer freed");
+}
+
+// The runner's ender for this suite (test_kthreads_end): a consumer a test that
+// failed left asleep has its condition set and is woken, so it runs on and, run
+// again, parks. A Rendez no test has set up is zeroed, which is its initial state.
+void rendez_test_end_kthreads(void) {
+    g_handoff_cond = 1;
+    (void)wakeup(&g_handoff_rendez);
+}
+
+// rendez.ender_wakes_a_stranded_consumer
+//   A consumer its test left asleep is woken by the suite's ender, runs on past its
+//   sleep, and, run again, parks.
+void test_rendez_ender_wakes_a_stranded_consumer(void) {
+    g_handoff_cond = 0;
+    g_handoff_run_cnt = 0;
+    g_handoff_exited = false;
+    rendez_init(&g_handoff_rendez);
+    struct Thread *c = test_kthread_create(handoff_consumer_entry);
+    TEST_ASSERT(c != NULL, "thread_create failed");
+    c->cpu_pinned = true;
+    ready(c);
+    TEST_YIELD_UNTIL_SOFT(g_handoff_run_cnt >= 1u &&
+                          __atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
+    bool asleep = g_handoff_run_cnt == 1u &&
+                  __atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+    (void)test_kthreads_end();
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_handoff_exited, __ATOMIC_ACQUIRE));
+    bool parked = __atomic_load_n(&g_handoff_exited, __ATOMIC_ACQUIRE);
+    bool woke = g_handoff_run_cnt == 2u;
+    if (!parked) {
+        g_handoff_cond = 1;
+        (void)wakeup(&g_handoff_rendez);
+    }
+    bool freed = test_kthread_join_free(c, &g_handoff_exited);
+    TEST_ASSERT(asleep, "premise: the consumer slept");
+    TEST_ASSERT(parked && woke, "the ender woke a stranded consumer, and run again it parked");
+    TEST_ASSERT(freed, "control: the consumer was freed");
 }
 
 // ---------------------------------------------------------------------------
@@ -252,10 +293,9 @@ void test_rendez_death_interrupts_sleep(void) {
         "consumer's backref points at the never-woken rendez");
 
     // Reproduce the #811 cascade's per-sleeper effect WITHOUT the machine-wide
-    // smp_resched_others() broadcast that proc_group_terminate issues: that IPI
-    // would wake the idle secondary CPUs, which would then steal this RUNNABLE
-    // consumer and race boot's thread_free under -smp > 1 (the deterministic
-    // in-kernel harness relies on secondaries staying idle). The cascade does
+    // smp_resched_others() broadcast that proc_group_terminate issues: this test
+    // is the resume path, not the broadcast. A peer that took the woken consumer
+    // would be harmless, since it is joined, never freed queued. The cascade does
     // exactly two things to a sleeping peer: publish the Proc's group_exit_msg
     // (the set-once CAS) and wakeup() the peer's rendez_blocked_on. Do both
     // here. The full proc_group_terminate -- the p->threads walk + the
@@ -2307,10 +2347,12 @@ void test_rendez_direct_note_read_at_wait_entry(void) {
 }
 
 // rendez.direct_note_fatal_ends_any_wait -- `term` has no handler here, so a post at
-// a thread in a hold wait ends that wait to die, and only that thread's: the group's
-// end comes from its tail, through exits_note. A masked fatal note waits behind that
-// one thread's mask, as Linux keeps it pending and reaches no group exit: the thread
-// is roused, re-reads, and parks again.
+// a thread in a hold wait ends that wait to die, and only that thread's is woken:
+// the group's end comes from its tail, through exits_note. The read that ended it
+// committed the death (ARCH 8.8.2), so the peer's wait ends too once it is woken,
+// mask and all. A masked fatal note waits behind that one thread's mask, as Linux
+// keeps it pending and reaches no group exit: the thread is roused, re-reads, and
+// parks again -- on a Proc of its own, where nothing has committed.
 void test_rendez_direct_note_fatal_ends_any_wait(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
     struct Thread *t[2];
@@ -2323,35 +2365,50 @@ void test_rendez_direct_note_fatal_ends_any_wait(void) {
     int  wait0 = g_nt[0].rc;
     bool peer_still = asleep1 && nt_blocked(t[1], 1) && g_nt[1].evals == ev1;
     const char *group = made ? __atomic_load_n(&g_nt_proc->group_exit_msg, __ATOMIC_ACQUIRE) : NULL;
+    const char *committed = made ? notes_death_committed(g_nt_proc) : NULL;
+    bool term_named = committed && committed[0] == 't' && committed[1] == 'e' &&
+                      committed[2] == 'r' && committed[3] == 'm' && committed[4] == 0;
     if (made) nt_clear_words(t);
 
-    // The masked leg: t[1] is released, then masks term from the test's side, which
-    // is safe with it parked between steps, and takes a hold wait.
+    // The peer, woken with its release set, still meets the committed death.
     bool freed1 = false;
     if (asleep1) {
         g_nt[1].release = true;
         (void)wakeup(&g_nt[1].rendez);
         freed1 = nt_wait_done(1);
     }
-    if (freed1) t[1]->note_mask |= (u64)(1u << NOTE_BIT_TERM);
-    bool asleep_m = freed1 && nt_run(t[1], 1, NT_HWAIT, true);
+    int  wait1 = g_nt[1].rc;
+    bool down = nt_teardown(t);
+
+    // The masked leg: t[1] masks term from the test's side, which is safe with it
+    // parked between steps, and takes a hold wait.
+    struct Thread *m[2];
+    bool mmade = nt_setup(true, m);
+    if (mmade) m[1]->note_mask |= (u64)(1u << NOTE_BIT_TERM);
+    bool asleep_m = mmade && nt_run(m[1], 1, NT_HWAIT, true);
     u32  evm = g_nt[1].evals;
     int  rcm = asleep_m ? proc_note_thread(g_nt_proc, g_nt_tid[1], NOTE_NAME_TERM, NULL) : -99;
-    bool masked_still = asleep_m && nt_reparked(t[1], 1, evm);
-    if (made) nt_clear_words(t);
-    if (t[1]) t[1]->note_mask &= ~(u64)(1u << NOTE_BIT_TERM);
-    bool down = nt_teardown(t);
+    bool masked_still = asleep_m && nt_reparked(m[1], 1, evm);
+    bool m_none = mmade && notes_death_committed(g_nt_proc) == NULL;
+    if (mmade) nt_clear_words(m);
+    if (m[1]) m[1]->note_mask &= ~(u64)(1u << NOTE_BIT_TERM);
+    bool mdown = nt_teardown(m);
 
     TEST_ASSERT(made && asleep1, "two threads asleep in hold waits");
     TEST_ASSERT(down, "both threads returned and were reclaimed");
     TEST_EXPECT_EQ(rc0, 0, "the post answers 0");
     TEST_ASSERT(done0, "the named thread woke");
     TEST_EXPECT_EQ(wait0, SLEEP_INTR, "to die");
-    TEST_ASSERT(peer_still, "its peer slept on");
+    TEST_ASSERT(peer_still, "its peer slept on: the post woke only its target");
     TEST_ASSERT(group == NULL, "and the post itself ended no group");
+    TEST_ASSERT(term_named, "the target's read committed the death by term");
+    TEST_ASSERT(freed1, "the peer, released, returned");
+    TEST_EXPECT_EQ(wait1, SLEEP_INTR, "to die too: a committed death ends every thread's waits");
+    TEST_ASSERT(mmade && mdown, "a fresh pair, returned and reclaimed");
     TEST_ASSERT(asleep_m, "a hold wait with term masked");
     TEST_EXPECT_EQ(rcm, 0, "the post answers 0");
     TEST_ASSERT(masked_still, "and the masked thread rode it out");
+    TEST_ASSERT(m_none, "committing nothing");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
 }
 

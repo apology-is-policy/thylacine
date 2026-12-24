@@ -56,8 +56,8 @@ use crate::handle::{Handle, Rights};
 use crate::io::{Read, Write};
 use crate::{
     t_pipe, t_spawn_full_argv, t_wait_pid_for, TAllowanceDesc, TSpawnArgs, TSpawnExtAccount,
-    TSpawnExtCwd, TSpawnExtEnv, T_SPAWN_ALLOWANCE_SET, T_SPAWN_DEBUG_HELD, T_SPAWN_EXT_ACCOUNT,
-    T_SPAWN_EXT_CWD, T_SPAWN_EXT_ENV,
+    TSpawnExtCwd, TSpawnExtEnv, TSpawnExtThreads, T_SPAWN_ALLOWANCE_SET, T_SPAWN_DEBUG_HELD, T_SPAWN_EXT_ACCOUNT,
+    T_SPAWN_EXT_CWD, T_SPAWN_EXT_ENV, T_SPAWN_EXT_ROOT, T_SPAWN_EXT_THREADS, T_SPAWN_ROOT_NONE, TSpawnExtRoot,
     T_SPAWN_IDENTITY_SET, T_SPAWN_MAX_FDS, T_SPAWN_NAME_MAX, T_SYS_SPAWN_ARGV_DATA_MAX,
     T_SYS_SPAWN_ARGV_MAX, T_WAIT_WNOHANG,
 };
@@ -194,7 +194,7 @@ fn resolve_stdio(stdio: &mut Stdio, slot_index: u32) -> Result<PreparedStdio> {
             // Create a pipe; decide which end goes to the child based
             // on the slot (0 = stdin -> child reads; 1/2 = stdout/err
             // -> child writes).
-            // SAFETY: t_pipe is a SVC wrapper; failure returns (-1, 0).
+            // SAFETY: t_pipe is a SVC wrapper; on failure rd is a negative errno.
             let (rd, wr) = unsafe { t_pipe() };
             if rd < 0 {
                 return Err(Error::from_syscall_return(rd)
@@ -297,6 +297,18 @@ pub struct Command {
     // The memory account the child is born under (the T_SPAWN_EXT_ACCOUNT tail): a
     // control handle of this Proc's; None is this Proc's own account.
     account: Option<(u32, u64)>,
+    // The child's root (the T_SPAWN_EXT_ROOT tail): a directory this Proc holds open, or
+    // none; not asked for, it is this Proc's own.
+    root: Option<ChildRoot>,
+    // What the child may use, 0 for as much as this Proc: pages of its own memory, and
+    // threads (the T_SPAWN_EXT_THREADS tail).
+    page_budget: u32,
+    thread_budget: u32,
+}
+
+enum ChildRoot {
+    At(u32),
+    Nowhere,
 }
 
 // What the caller asked of the child's environment: start from nothing (after
@@ -314,15 +326,17 @@ struct EnvPlan {
 #[repr(C)]
 struct SpawnRecord {
     base:  TSpawnArgs,
-    tails: [u64; 6],
+    tails: [u64; 8],
     used:  usize,
 }
 const _: () = assert!(core::mem::offset_of!(SpawnRecord, tails) == 104);
 const _: () = assert!(
     core::mem::size_of::<TSpawnExtCwd>()
+        + core::mem::size_of::<TSpawnExtThreads>()
         + core::mem::size_of::<TSpawnExtEnv>()
         + core::mem::size_of::<TSpawnExtAccount>()
-        <= 6 * 8
+        + core::mem::size_of::<TSpawnExtRoot>()
+        <= 8 * 8
 );
 
 impl SpawnRecord {
@@ -360,6 +374,9 @@ impl Command {
             cwd: None,       // inherit the caller's working directory
             env: None,       // inherit the caller's environment
             account: None,   // this Proc's own account
+            root: None,      // this Proc's own root
+            page_budget: 0,  // this Proc's own budgets
+            thread_budget: 0,
         }
     }
 
@@ -458,7 +475,7 @@ impl Command {
     ///
     /// `fd` MUST refer to a `KOBJ_SPOOR` handle: the I-5 non-transferable kinds
     /// (`KObj_MMIO` / `KObj_IRQ` / `KObj_DMA` / `KObj_Loom`) are NOT inheritable.
-    /// The kernel is the authoritative gate (`sys_bump_inherit_fds` rejects a
+    /// The kernel is the authoritative gate (`handle_table_endow` rejects a
     /// non-`KOBJ_SPOOR` or a stale fd -> the spawn fails `InvalidArgument`,
     /// fail-safe), so a wrong `fd` cannot leak -- but pass only Spoor handles.
     #[inline]
@@ -500,6 +517,48 @@ impl Command {
     #[inline]
     pub fn account(&mut self, handle: u32, incarnation: u64) -> &mut Command {
         self.account = Some((handle, incarnation));
+        self
+    }
+
+    /// Start the child with the directory `dir` as its root: every path it uses starts
+    /// there, and it stands there too. `dir` is an fd of this process, open for reading and
+    /// still open when `spawn` is called. The program itself is looked up as always, by
+    /// this process; a program that names an interpreter finds that in its own root. Not
+    /// together with `current_dir` (`InvalidArgument`).
+    #[inline]
+    pub fn root(&mut self, dir: i32) -> &mut Command {
+        self.root = Some(ChildRoot::At(dir as u32));
+        self
+    }
+
+    /// Start the child without a root. It finds nothing by path, so it has what it was
+    /// given and no more: its fds, its capabilities, and memory within its budget. It cannot
+    /// turn a file into code, so a program that names an interpreter does not start; it
+    /// cannot start children, start a session with a file server, print on the system console
+    /// (`t_putstr`) or control a terminal; and it is killed when this process ends. A file it
+    /// has for reading it cannot open again or change. It gets this process's standard files
+    /// where nothing else is said, and an `O_PATH` handle or a directory gives it more than a
+    /// file opened for reading does. Not together with `current_dir`.
+    #[inline]
+    pub fn no_root(&mut self) -> &mut Command {
+        self.root = Some(ChildRoot::Nowhere);
+        self
+    }
+
+    /// Let the child have at most `pages` pages of its own memory, 4 KiB each, and hold
+    /// no more than that in shared memory and channels; 0, the default, is as much as this
+    /// process. Its children cannot have more either. Asking for more than this process
+    /// has takes an authority few programs hold; without it `spawn` fails with `Io`.
+    #[inline]
+    pub fn page_budget(&mut self, pages: u32) -> &mut Command {
+        self.page_budget = pages;
+        self
+    }
+
+    /// Let the child have at most `threads` threads, by the rules of `page_budget`.
+    #[inline]
+    pub fn thread_budget(&mut self, threads: u32) -> &mut Command {
+        self.thread_budget = threads;
         self
     }
 
@@ -640,11 +699,17 @@ impl Command {
         if self.cwd.is_some() {
             ext_flags |= T_SPAWN_EXT_CWD;
         }
+        if self.thread_budget != 0 {
+            ext_flags |= T_SPAWN_EXT_THREADS;
+        }
         if env_buf.is_some() {
             ext_flags |= T_SPAWN_EXT_ENV;
         }
         if self.account.is_some() {
             ext_flags |= T_SPAWN_EXT_ACCOUNT;
+        }
+        if self.root.is_some() {
+            ext_flags |= T_SPAWN_EXT_ROOT;
         }
 
         let args_record = TSpawnArgs {
@@ -665,7 +730,7 @@ impl Command {
             identity_flags: id_flags,
             allowance_va: allow_va,
             allowance_flags: allow_flags,
-            page_budget: 0,   // CL-5: inherit the spawner's budget
+            page_budget: self.page_budget,
             pheno_flags: 0,   // Design D (VIVARIUM 13.10): the phenotype is
                               // decided from the namespace at every image
                               // load; this bit only declares a container's
@@ -683,13 +748,16 @@ impl Command {
         // The record travels with its tails: `record` owns them, and `dir`
         // (borrowed from self.cwd) and env_buf outlive the call; the kernel
         // copies both before it returns.
-        let mut record = SpawnRecord { base: args_record, tails: [0; 6], used: 0 };
+        let mut record = SpawnRecord { base: args_record, tails: [0; 8], used: 0 };
         if let Some(dir) = self.cwd.as_ref() {
             record.push(TSpawnExtCwd {
                 cwd_va: dir.as_ptr() as u64,
                 cwd_len: dir.len() as u32,
                 cwd_flags: 0,
             });
+        }
+        if self.thread_budget != 0 {
+            record.push(TSpawnExtThreads { thread_budget: self.thread_budget, threads_flags: 0 });
         }
         if let Some(b) = env_buf.as_ref() {
             record.push(TSpawnExtEnv {
@@ -700,6 +768,13 @@ impl Command {
         }
         if let Some((h, incarnation)) = self.account {
             record.push(TSpawnExtAccount { account_h: h, account_flags: 0, incarnation });
+        }
+        match self.root {
+            Some(ChildRoot::At(fd)) => record.push(TSpawnExtRoot { root_fd: fd, root_flags: 0 }),
+            Some(ChildRoot::Nowhere) => {
+                record.push(TSpawnExtRoot { root_fd: 0, root_flags: T_SPAWN_ROOT_NONE })
+            }
+            None => {}
         }
         // The pointer is the whole record's, so it covers the tails the kernel
         // reads past the base.
@@ -853,7 +928,7 @@ impl ExitStatus {
 /// EOFs the other. Useful for explicit inter-process byte streams
 /// in addition to the `Command`'s `Stdio::Piped` automation.
 pub fn pipe() -> Result<(File, File)> {
-    // SAFETY: SVC wrapper; failure returns (-1, 0).
+    // SAFETY: SVC wrapper; on failure rd is a negative errno.
     let (rd, wr) = unsafe { t_pipe() };
     if rd < 0 {
         return Err(Error::from_syscall_return(rd)

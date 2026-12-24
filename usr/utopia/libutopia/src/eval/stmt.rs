@@ -51,7 +51,8 @@
 // Spawn failure semantics: any error (name too long, NotFound on
 // `$path`, kernel rejection) sets $status = 127 (bash
 // "command not found" convention) + populates $errstr with a
-// description. The eval call itself returns Ok(Normal) so
+// description, and prints one line on the shell's stderr, since the
+// command cannot (`say_not_started`). The eval call itself returns Ok(Normal) so
 // implicit-fail discipline (see below) can take it from there --
 // a spawn failure is a runtime non-zero exit, not a parse-/eval-
 // time error.
@@ -59,12 +60,9 @@
 // === Trace echo (U-6c closes U-6b deferral) ===
 //
 // When `env.trace_depth > 0`, exec_external echoes `+ argv[0]
-// argv[1] ...\n` to the trace sink BEFORE the spawn. The sink at
-// v1.0 is the kernel UART (via t_putstr), matching the rest of the
-// shell's diagnostic output at this stage. When fd 2 (stderr) is
-// wired through line discipline (U-PTY + U-6g), the sink should
-// switch to fd 2. Quoting of args with embedded whitespace is a
-// v1.x refinement; bash's set -x style quoting is the target.
+// argv[1] ...\n` on the shell's stderr BEFORE the spawn. Quoting of
+// args with embedded whitespace is a v1.x refinement; bash's set -x
+// style quoting is the target.
 //
 // === Stdio model (U-6c convention; LS-2 console inherit) ===
 //
@@ -742,6 +740,7 @@ fn exec_external_redirected(
         Ok(r) => r,
         Err(RedirError::Eval(e)) => return Err(e),
         Err(RedirError::Runtime(msg)) => {
+            env.emit_err(&not_run_line(&msg));
             env.errstr_set(msg);
             env.status_set(1);
             return Ok(StatementFlow::Normal);
@@ -749,7 +748,7 @@ fn exec_external_redirected(
     };
 
     if env.trace_depth > 0 {
-        trace_echo(argv);
+        trace_echo(env, argv);
     }
 
     let mut spawn_cmd = build_command(argv);
@@ -805,6 +804,7 @@ fn exec_external_redirected(
             Ok(StatementFlow::Normal)
         }
         Err(e) => {
+            say_not_started(env, &argv[0], &e);
             let mut s = String::new();
             let _ = write!(&mut s, "spawn failed: {:?}", e);
             env.errstr_set(s);
@@ -827,6 +827,7 @@ fn exec_bare_redirect(env: &mut Env, redirects: &[Redirect]) -> EvalResult<State
         }
         Err(RedirError::Eval(e)) => Err(e),
         Err(RedirError::Runtime(msg)) => {
+            env.emit_err(&not_run_line(&msg));
             env.errstr_set(msg);
             env.status_set(1);
             Ok(StatementFlow::Normal)
@@ -979,6 +980,7 @@ fn spawn_pipeline_elements(
             Ok(r) => r,
             Err(RedirError::Eval(e)) => return Err(e),
             Err(RedirError::Runtime(msg)) => {
+                env.emit_err(&not_run_line(&msg));
                 env.errstr_set(msg);
                 env.status_set(1);
                 return Ok(PipelineSpawn::Aborted);
@@ -990,7 +992,7 @@ fn spawn_pipeline_elements(
 
     if env.trace_depth > 0 {
         for argv in &argvs {
-            trace_echo(argv);
+            trace_echo(env, argv);
         }
     }
 
@@ -1009,6 +1011,7 @@ fn spawn_pipeline_elements(
             Err(e) => {
                 let mut s = String::new();
                 let _ = write!(&mut s, "pipe() failed: {:?}", e);
+                env.emit_err(&not_run_line(&s));
                 env.errstr_set(s);
                 env.status_set(1);
                 return Ok(PipelineSpawn::Aborted);
@@ -1104,7 +1107,8 @@ fn spawn_pipeline_elements(
                 }
                 pids.push(pid);
             }
-            Err(_) => {
+            Err(e) => {
+                say_not_started(env, &argv[0], &e);
                 spawn_err = Some("pipeline element spawn failed");
                 break;
             }
@@ -1469,7 +1473,7 @@ fn exec_external(
     }
 
     if env.trace_depth > 0 {
-        trace_echo(argv);
+        trace_echo(env, argv);
     }
 
     let mut spawn_cmd = build_command(argv);
@@ -1520,6 +1524,7 @@ fn exec_external(
             Ok(StatementFlow::Normal)
         }
         Err(e) => {
+            say_not_started(env, &argv[0], &e);
             let mut s = String::new();
             let _ = write!(&mut s, "spawn failed: {:?}", e);
             env.errstr_set(s);
@@ -1546,7 +1551,7 @@ fn exec_external_raw(
     consctl_fd: Option<i32>,
 ) -> EvalResult<StatementFlow> {
     if env.trace_depth > 0 {
-        trace_echo(argv);
+        trace_echo(env, argv);
     }
 
     // 1. RAW the console BEFORE the spawn so the child's first read sees raw
@@ -1604,6 +1609,7 @@ fn exec_external_raw(
             if let Some(fd) = consctl_fd {
                 console::set_mode(fd, mode_after_child(env));
             }
+            say_not_started(env, &argv[0], &e);
             let mut s = String::new();
             let _ = write!(&mut s, "spawn failed: {:?}", e);
             env.errstr_set(s);
@@ -1631,7 +1637,7 @@ fn exec_external_raw(
 /// elevation gate is untouched.
 fn exec_external_passthrough(env: &mut Env, argv: &[String]) -> EvalResult<StatementFlow> {
     if env.trace_depth > 0 {
-        trace_echo(argv);
+        trace_echo(env, argv);
     }
 
     let mut spawn_cmd = build_command(argv);
@@ -1656,6 +1662,7 @@ fn exec_external_passthrough(env: &mut Env, argv: &[String]) -> EvalResult<State
             Ok(StatementFlow::Normal)
         }
         Err(e) => {
+            say_not_started(env, &argv[0], &e);
             let mut s = String::new();
             let _ = write!(&mut s, "spawn failed: {:?}", e);
             env.errstr_set(s);
@@ -1665,13 +1672,48 @@ fn exec_external_passthrough(env: &mut Env, argv: &[String]) -> EvalResult<State
     }
 }
 
-/// Emit a bash-style `+ argv[0] argv[1] ...\n` trace line. The sink
-/// at v1.0 is the kernel UART via `t_putstr`, matching the rest of
-/// the shell's diagnostic output. When fd 2 (stderr) is wired
-/// through line discipline (U-PTY + U-6g), this should switch to
-/// fd 2. Args with embedded whitespace are NOT quoted at v1.0
+/// Say that `name` was not started, in one line where its own error would
+/// have gone: it could say nothing itself (vote M119). `$status` and
+/// `$errstr` are the caller's.
+fn say_not_started(env: &Env, name: &str, e: &dyn core::fmt::Display) {
+    let mut why = String::new();
+    let _ = write!(&mut why, "{}: {}", name, e);
+    env.emit_err(&not_run_line(&why));
+}
+
+/// The same for a command substitution that gets no pipe, so starts nothing.
+fn say_no_pipe(env: &Env, e: &dyn core::fmt::Debug) {
+    let mut why = String::new();
+    let _ = write!(&mut why, "pipe() failed: {:?}", e);
+    env.emit_err(&not_run_line(&why));
+}
+
+/// The most characters of a reason that the line shows.
+const NOT_RUN_MAX: usize = 300;
+
+/// The one line of a command that was not run. A name is the user's text or a
+/// file's, so a byte that would move the terminal shows as `?`, and a long one
+/// loses its middle: the reason stands at the end.
+fn not_run_line(why: &str) -> String {
+    let mut line = String::from("ut: ");
+    let n = why.chars().count();
+    let gap = if n > NOT_RUN_MAX { NOT_RUN_MAX / 2..n - NOT_RUN_MAX / 2 } else { 0..0 };
+    for (i, c) in why.chars().enumerate() {
+        if i == gap.start && !gap.is_empty() {
+            line.push_str("...");
+        }
+        if !gap.contains(&i) {
+            line.push(if c.is_control() { '?' } else { c });
+        }
+    }
+    line.push('\n');
+    line
+}
+
+/// Emit a bash-style `+ argv[0] argv[1] ...\n` trace line on the shell's
+/// stderr. Args with embedded whitespace are NOT quoted at v1.0
 /// (bash's set -x quoting is a v1.x refinement).
-fn trace_echo(argv: &[String]) {
+fn trace_echo(env: &Env, argv: &[String]) {
     let mut line = String::new();
     line.push_str("+ ");
     for (i, a) in argv.iter().enumerate() {
@@ -1681,7 +1723,7 @@ fn trace_echo(argv: &[String]) {
         line.push_str(a);
     }
     line.push('\n');
-    t_putstr(&line);
+    env.emit_err(&line);
 }
 
 // ---------------------------------------------------------------------
@@ -2070,7 +2112,8 @@ fn capture_external_pipeline(
     // read end. On allocation failure, report failure with empty output.
     let (cap_rd, cap_wr) = match pipe() {
         Ok(p) => p,
-        Err(_) => {
+        Err(e) => {
+            say_no_pipe(env, &e);
             env.status_set(1);
             return String::new();
         }
@@ -2085,7 +2128,8 @@ fn capture_external_pipeline(
                 stdout_files[j] = Some(wr);
                 stdin_files[j + 1] = Some(rd);
             }
-            Err(_) => {
+            Err(e) => {
+                say_no_pipe(env, &e);
                 env.status_set(1);
                 return String::new();
             }
@@ -2135,7 +2179,8 @@ fn capture_external_pipeline(
                 drop(child.stderr.take());
                 pids.push(child.pid());
             }
-            Err(_) => {
+            Err(e) => {
+                say_not_started(env, &argv[0], &e);
                 spawn_failed = true;
                 break;
             }
@@ -3296,6 +3341,16 @@ mod tests {
     }
 
     #[test]
+    fn a_command_not_run_is_one_line_whatever_its_name_holds() {
+        assert_eq!(not_run_line("nosuch: not found"), "ut: nosuch: not found\n");
+        let long = not_run_line(&alloc::format!("{}: not found", "x".repeat(100_000)));
+        assert_eq!(long.chars().count(), 4 + NOT_RUN_MAX + 3 + 1);
+        assert!(long.starts_with("ut: xxx") && long.contains("x...x") && long.ends_with("x: not found\n"));
+        assert_eq!(not_run_line(&"y".repeat(NOT_RUN_MAX)).chars().count(), 4 + NOT_RUN_MAX + 1);
+        assert_eq!(not_run_line("a\u{1b}[2J\nb\u{9b}1m\t: no"), "ut: a?[2J?b?1m?: no\n");
+    }
+
+    #[test]
     fn a_later_error_prints_its_own_kind() {
         let mut env = Env::new();
         env.errstr_mark();
@@ -3371,5 +3426,21 @@ mod tests {
         assert_eq!(env.get("b").0.len(), 2);
         assert_eq!(env.get("c").as_scalar(), "2");
         assert_eq!(env.get("d").as_scalar(), "one:one two:2");
+    }
+
+    /// The wait loop `while (1) { try { ask; break } catch { pause } }`: a command that
+    /// fails before the `break` runs the catch and the loop goes round, and the first
+    /// one that succeeds leaves it, all on one typed line.
+    #[test]
+    fn a_wait_loop_goes_round_until_its_question_succeeds() {
+        let mut env = Env::new();
+        env.interactive = true;
+        let s = crate::parser::parse(
+            "n = (); while (1) { try { (( $#n == 3 )); break } catch { n = ($n x) } }; after = yes\n",
+        )
+        .expect("parses");
+        eval_block(&mut env, &s.statements).expect("runs");
+        assert_eq!(env.get("n").0.len(), 3);
+        assert_eq!(env.get("after").as_scalar(), "yes");
     }
 }

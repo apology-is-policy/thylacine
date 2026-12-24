@@ -166,6 +166,10 @@ pub const TEV_PTR_LEAVE: u16 = 11;
 pub const TEV_CHORD: u16 = 12;
 /// Opt-in pixel storage: code 1 suspend / 2 resume, value+rune = u64 token.
 pub const TEV_STORAGE: u16 = 13;
+/// `TEV_STORAGE`'s codes: the compositor asks for the pixels of a surface off
+/// screen, or offers a shown one new pixels.
+pub const STORAGE_SUSPEND: u16 = 1;
+pub const STORAGE_RESUME: u16 = 2;
 
 /// A decoded tevent record (section 18.4; 24 bytes on the wire).
 #[derive(Clone, Copy, Debug)]
@@ -198,7 +202,17 @@ pub enum TapError {
     Map,
     Loom,
     Present,
+    /// This surface's event stream ended: the compositor retired it (a menu
+    /// it dismissed, a destroyed surface). The ring and its other surfaces
+    /// live on.
     Closed,
+    /// The compositor is gone: the kernel ended this ring's session with its
+    /// device-gone completion (the server end vanished; vote M98). Every
+    /// surface on the ring is dead. Drop them all -- before the kernel's
+    /// orphan reaper takes their weave mappings, 2 s after the death -- then
+    /// re-attach with `EventRing::connect_within(COMPOSITOR_RETURN_MS, ..)`
+    /// and create them again (COMPOSITOR-SUPERVISION section 6).
+    Gone,
     /// The compositor answered E_AGAIN -- routine backpressure, RETRY.
     /// Either a resize ack whose serial went stale (a newer CONFIGURE
     /// superseded it -- drain events and ack that one), a prior reweave still
@@ -209,6 +223,146 @@ pub enum TapError {
 
 /// E_AGAIN as the syscall layer returns it.
 const E_AGAIN: i64 = -11;
+
+/// How long a client re-attaching after `Gone` waits for a compositor to
+/// come back: the warden keeper's horizon (libdriver `KEEPER_HORIZON_MS`,
+/// pinned by a host test), past which the keeper has started every
+/// incarnation it ever will, or given up.
+pub const COMPOSITOR_RETURN_MS: u64 = 159_000;
+
+/// The re-attach's first pause and its cap: the keeper's own back-off
+/// bounds (a new incarnation takes at least the first to start; the cap
+/// finds a posted one within half a second).
+const CONNECT_RETRY_FIRST_MS: u32 = 50;
+const CONNECT_RETRY_MAX_MS: u32 = 500;
+
+/// The pause after `attempt` failed connects (0-based), doubling to the cap.
+fn connect_retry_ms(attempt: u32) -> u32 {
+    (CONNECT_RETRY_FIRST_MS << (attempt.min(16))).min(CONNECT_RETRY_MAX_MS)
+}
+
+/// The pace of a re-attach after `Gone`, for a client that keeps working
+/// while it waits (a console renderer keeps draining its console): the first
+/// try is due at once, each failed one waits `connect_retry_ms` longer, and
+/// no try is put past the bound, so the last one falls on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reattach {
+    end_ns: u64,
+    next_ns: u64,
+    attempt: u32,
+}
+
+impl Reattach {
+    /// A re-attach that began at `now_ns` and gives up `within_ms` later.
+    pub fn within(now_ns: u64, within_ms: u64) -> Reattach {
+        Reattach {
+            end_ns: now_ns.saturating_add(within_ms.saturating_mul(1_000_000)),
+            next_ns: now_ns,
+            attempt: 0,
+        }
+    }
+
+    /// A re-attach bounded by the keeper's horizon.
+    pub fn begin(now_ns: u64) -> Reattach {
+        Self::within(now_ns, COMPOSITOR_RETURN_MS)
+    }
+
+    /// Whether the next try is due.
+    pub fn due(&self, now_ns: u64) -> bool {
+        now_ns >= self.next_ns
+    }
+
+    /// Whole milliseconds, rounded up, until the next try is due: a poll
+    /// that waits this long never wakes before it.
+    pub fn wait_ms(&self, now_ns: u64) -> u64 {
+        self.next_ns.saturating_sub(now_ns).div_ceil(1_000_000)
+    }
+
+    /// A try made at `now_ns` failed. False once the bound has passed: the
+    /// compositor is not coming back.
+    pub fn failed(&mut self, now_ns: u64) -> bool {
+        if now_ns >= self.end_ns {
+            return false;
+        }
+        let pause = (connect_retry_ms(self.attempt) as u64).saturating_mul(1_000_000);
+        self.next_ns = now_ns.saturating_add(pause).min(self.end_ns);
+        self.attempt = self.attempt.saturating_add(1);
+        true
+    }
+}
+
+/// How long a renderer's presents may go on failing before it gives up. A GPU
+/// stall refuses every present until the display broker has ended it, which it
+/// does within 30 s: the engine answers again, or it is dead.
+pub const PRESENT_GIVE_UP_MS: u64 = 60_000;
+/// And how many must have failed: two failures a minute apart are no wedge.
+const PRESENT_GIVE_UP_FAILS: u32 = 240;
+
+/// The failures of a renderer's presents since the last that was answered. A
+/// failed present is a dropped frame, drawn again at the next; only a
+/// compositor that lives and never presents again ends the renderer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentWatch {
+    since_ns: u64,
+    fails: u32,
+}
+
+impl PresentWatch {
+    pub const fn new() -> PresentWatch {
+        PresentWatch { since_ns: 0, fails: 0 }
+    }
+
+    /// A present was answered, or the surface is another one.
+    pub fn landed(&mut self) {
+        self.fails = 0;
+    }
+
+    /// A present failed at `now_ns`. True: they never succeed, give up.
+    pub fn failed(&mut self, now_ns: u64) -> bool {
+        if self.fails == 0 {
+            self.since_ns = now_ns;
+        }
+        self.fails = self.fails.saturating_add(1);
+        self.fails >= PRESENT_GIVE_UP_FAILS
+            && now_ns.saturating_sub(self.since_ns) >= PRESENT_GIVE_UP_MS * 1_000_000
+    }
+
+    /// The failures since the last present that was answered.
+    pub fn fails(&self) -> u32 {
+        self.fails
+    }
+}
+
+/// The tries a living compositor's refusals get at a first connect, and the
+/// pause between them.
+const FIRST_REFUSALS: u32 = 25;
+const FIRST_REFUSAL_MS: u64 = 200;
+
+/// The patience of a console renderer's first connect. init starts one while
+/// warden keeps a compositor, which may be between two incarnations just then:
+/// an absence is waited out on a re-attach's pace, up to the keeper's horizon.
+/// What a living compositor refuses gets `FIRST_REFUSALS` tries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstConnect {
+    absent: Reattach,
+    refusals: u32,
+}
+
+impl FirstConnect {
+    pub fn begin(now_ns: u64) -> FirstConnect {
+        FirstConnect { absent: Reattach::begin(now_ns), refusals: 0 }
+    }
+
+    /// A try made at `now_ns` failed with `e`: the milliseconds to pause before
+    /// the next one, or `None` to give up.
+    pub fn failed(&mut self, now_ns: u64, e: &TapError) -> Option<u64> {
+        if matches!(e, TapError::Connect | TapError::Gone) {
+            return self.absent.failed(now_ns).then(|| self.absent.wait_ms(now_ns));
+        }
+        self.refusals += 1;
+        (self.refusals < FIRST_REFUSALS).then_some(FIRST_REFUSAL_MS)
+    }
+}
 
 /// A negative syscall return as a `TapError`, PRESERVING E_AGAIN as `Busy`.
 ///
@@ -227,7 +381,8 @@ fn errno_to_taperror(rc: i64) -> TapError {
 }
 
 // The ring's ONE registered buffer: an EV_REGION-byte event landing zone per
-// slot (a delivery is up to 4 tevent records).
+// slot (a delivery is up to 4 tevent records), and one for the answer to the
+// ring's own question.
 const EV_REGION: u64 = 128;
 const EV_CAP: usize = 4 * TEVENT_LEN;
 /// Surfaces one EventRing carries. The bound is the compositor SESSION's,
@@ -262,6 +417,7 @@ pub const MAX_SLOTS: usize = 8;
 const SLOT_UNSEEN: u64 = u64::MAX;
 
 const UD_EVENT: u64 = 2;
+const UD_ASK: u64 = 3;
 
 /// Standard pointer shapes; preferences apply only over the owning surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,6 +458,10 @@ pub struct Surface {
     single_slot: bool,
     storage_enabled: bool,
     storage_ready: bool,
+    /// The compositor holds no pixels for the surface (a suspend it accepted,
+    /// not yet resumed). Pixels may also be missing here alone, when a resize
+    /// it granted could not be mapped.
+    dormant: bool,
 }
 
 #[cfg(feature = "guest")]
@@ -383,8 +543,36 @@ impl Surface {
 
     /// A fullscreen surface on `ring`.
     pub fn fullscreen_on(ring: &EventRing) -> Result<Surface, TapError> {
-        let (w, h) = ring.display_dims().ok_or(TapError::Protocol)?;
+        let Some((w, h)) = ring.display_dims() else {
+            return Err(ring.verdict(TapError::Protocol));
+        };
         Self::open_on_bound(ring, w, h, Mint::Content)
+    }
+
+    /// A fullscreen surface on a fresh private ring, for a one-surface
+    /// client re-attaching after `Gone`: retried while no live compositor
+    /// has posted `/srv/tapestry`, and while one that answered dies before
+    /// the surface is up, for at most `within_ms` (`COMPOSITOR_RETURN_MS`).
+    /// Drop the old surface first: its mapping must go before the reaper's.
+    pub fn fullscreen_within(within_ms: u64) -> Result<Surface, TapError> {
+        let start = libthyla_rs::time::monotonic_ns();
+        let end = start.saturating_add(within_ms.saturating_mul(1_000_000));
+        let mut pace = Reattach::within(start, within_ms);
+        loop {
+            let now = libthyla_rs::time::monotonic_ns();
+            let made = EventRing::connect_within(end.saturating_sub(now) / 1_000_000, 0)
+                .and_then(|ring| Self::fullscreen_on(&ring));
+            match made {
+                Err(TapError::Gone) => {}
+                other => return other,
+            }
+            let now = libthyla_rs::time::monotonic_ns();
+            if !pace.failed(now) {
+                return Err(TapError::Connect);
+            }
+            let pause = pace.wait_ms(now);
+            let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(pause));
+        }
     }
 
     /// A private ring + session, and a W x H surface on it.
@@ -476,10 +664,17 @@ impl Surface {
     pub fn open_storage_claim_on(ring: &EventRing, w: u32, h: u32, token: u128) -> Result<Surface, TapError> {
         Self::open_on_bound_inner(ring, w, h, Mint::Claim(token), true)
     }
+    /// `open_storage_claim_on` where the compositor puts any new window.
+    pub fn open_storage_on(ring: &EventRing, w: u32, h: u32) -> Result<Surface, TapError> {
+        Self::open_on_bound_inner(ring, w, h, Mint::Content, true)
+    }
     fn open_on_bound(ring: &EventRing, w: u32, h: u32, mint: Mint) -> Result<Surface, TapError> {
         Self::open_on_bound_inner(ring, w, h, mint, false)
     }
     fn open_on_bound_inner(ring: &EventRing, w: u32, h: u32, mint: Mint, storage_enabled: bool) -> Result<Surface, TapError> {
+        Self::open_once(ring, w, h, mint, storage_enabled).map_err(|e| ring.verdict(e))
+    }
+    fn open_once(ring: &EventRing, w: u32, h: u32, mint: Mint, storage_enabled: bool) -> Result<Surface, TapError> {
         // H-4b-3: a restored child's FIRST content surface consumes the
         // placement claim the restore tool seeded in its /env (13.7's opaque
         // cookie -- plain `open` lands it in the tool's target leaf without
@@ -633,6 +828,7 @@ impl Surface {
             single_slot: false,
             storage_enabled,
             storage_ready: !storage_enabled,
+            dormant: false,
         })
     }
 
@@ -665,6 +861,11 @@ impl Surface {
             // may have skipped transfers while we were hidden, so EVERY slot's
             // host-side content is now suspect (GPU-DESIGN 4.5.8b).
             self.invalidate_slots();
+            if self.storage_enabled && !self.dormant && !self.is_drawable() {
+                // The resize to this size could not be mapped: once more.
+                let r = self.install_weave(Some((cw, ch)));
+                return r.map(|()| true).map_err(|e| self.ring.verdict(e));
+            }
             return Ok(false);
         }
         self.reweave(cw, ch, ev.code)?;
@@ -684,8 +885,16 @@ impl Surface {
     /// A failure AFTER a successful ack (map/open trouble) leaves the
     /// server on the new generation with this client still holding the
     /// old mapping: presents would show the new generation's zeroed
-    /// slots. Callers treat any non-Busy error as fatal for the surface.
+    /// slots. Callers treat any non-Busy error as fatal for the surface,
+    /// except on a storage surface, which stands: it keeps its old pixels
+    /// when the compositor refused, and has none when the new ones could not
+    /// be mapped, until the next CONFIGURE or the next hide and reveal.
     pub fn reweave(&mut self, w: u32, h: u32, serial: u16) -> Result<(), TapError> {
+        let r = self.reweave_once(w, h, serial);
+        r.map_err(|e| self.ring.verdict(e))
+    }
+
+    fn reweave_once(&mut self, w: u32, h: u32, serial: u16) -> Result<(), TapError> {
         let mut cmd = alloc::string::String::new();
         let _ = core::fmt::write(&mut cmd, format_args!("resize {} {} {}", w, h, serial));
         let rc = unsafe { t_write(self.ctl, cmd.as_ptr(), cmd.len()) };
@@ -693,11 +902,29 @@ impl Surface {
             return Err(errno_to_taperror(rc));
         }
 
-        if self.storage_enabled && !self.is_drawable() {
+        if self.dormant {
             self.w=w; self.h=h; self.stride=w*4;
             return Ok(()); // dormant geometry acknowledgement, no pixel map
         }
-        self.install_weave(Some((w,h)))
+        match self.install_weave(Some((w,h))) {
+            // The new pixels did not fit beside the old, which are no use to
+            // the new generation: give those back and ask once more.
+            Err(TapError::Map) if self.storage_enabled => {
+                self.unmap();
+                self.w=w; self.h=h; self.stride=w*4;
+                self.install_weave(Some((w,h)))
+            }
+            r => r,
+        }
+    }
+
+    /// Close the pixel fids; their clunk gives the mapping back.
+    fn unmap(&mut self) {
+        self.map_va=0; self.storage_ready=false; self.invalidate_slots();
+        for fd in [&mut self.weave_fd, &mut self.present_fd] {
+            let old=core::mem::replace(fd,-1);
+            if old >= 0 { unsafe { t_close(old) }; }
+        }
     }
 
     fn install_weave(&mut self, expected: Option<(u32,u32)>) -> Result<(), TapError> {
@@ -775,22 +1002,24 @@ impl Surface {
     /// an obsolete offer. Other failures preserve the semantic surface and
     /// require a visible refusal notice. True means reveal needs a full paint.
     pub fn handle_storage(&mut self, ev: &Event) -> Result<bool, TapError> {
+        let r = self.handle_storage_once(ev);
+        r.map_err(|e| self.ring.verdict(e))
+    }
+
+    fn handle_storage_once(&mut self, ev: &Event) -> Result<bool, TapError> {
         if ev.kind != TEV_STORAGE || !self.storage_enabled { return Ok(false); }
         let token = (ev.rune as u64) << 32 | ev.value as u64;
         if token == 0 || ev.mods != 0 || ev.flags != 0 { return Err(TapError::Protocol); }
         match ev.code {
-            1 => {
+            STORAGE_SUSPEND => {
                 // A visibility reversal can refuse: retain the old mapping
                 // until Rwrite so that refusal leaves a usable resident image.
                 self.storage_command("suspend", token)?;
-                self.map_va=0; self.storage_ready=false; self.invalidate_slots();
-                for fd in [&mut self.weave_fd, &mut self.present_fd] {
-                    let old=core::mem::replace(fd,-1);
-                    if old >= 0 { unsafe { t_close(old) }; }
-                }
+                self.dormant=true;
+                self.unmap();
                 Ok(false)
             }
-            2 => {
+            STORAGE_RESUME => {
                 self.storage_command("resume", token)?;
                 if let Err(e) = self.install_weave(None) {
                     // Failed setup holds no new fid. Retire only the exact
@@ -798,6 +1027,7 @@ impl Surface {
                     let _ = self.storage_command("abort", token);
                     return Err(e);
                 }
+                self.dormant=false;
                 Ok(true)
             }
             _ => Err(TapError::Protocol),
@@ -862,8 +1092,11 @@ impl Surface {
         let base = self.map_va + (self.cur_slot as u64) * self.slot_stride;
         let count = (self.w as usize) * (self.h as usize);
         // SAFETY: the mapped weave covers nslots * slot_stride bytes and
-        // slot_stride >= w*h*4; the mapping is RW for the Proc's lifetime
-        // (held by the weave fid + the kernel share machinery).
+        // slot_stride >= w*h*4. The mapping is RW while the weave fid is open
+        // and the compositor lives; the kernel takes it back
+        // `WEFT_REAP_GRACE_NS` (2 s) after the compositor's death, so a client
+        // drops its surfaces on `Gone`, and asks `EventRing::gone` before it
+        // paints after a wait of its own.
         unsafe { core::slice::from_raw_parts_mut(base as *mut u32, count) }
     }
 
@@ -896,6 +1129,11 @@ impl Surface {
     /// Flush this surface's held presents (F13): `release <id>` on the
     /// session's global ctl (ownership-gated server-side).
     pub fn release(&mut self) -> Result<(), TapError> {
+        let r = self.release_once();
+        r.map_err(|e| self.ring.verdict(e))
+    }
+
+    fn release_once(&mut self) -> Result<(), TapError> {
         let ctl = unsafe { t_open(self.root, b"ctl".as_ptr(), 3, T_OWRITE) };
         if ctl < 0 {
             return Err(TapError::Protocol);
@@ -918,7 +1156,7 @@ impl Surface {
     pub fn surface_ctl(&self, cmd: &str) -> Result<(), TapError> {
         let rc = unsafe { t_write(self.ctl, cmd.as_ptr(), cmd.len()) };
         if rc < 0 {
-            return Err(TapError::Protocol);
+            return Err(self.ring.verdict(TapError::Protocol));
         }
         Ok(())
     }
@@ -945,12 +1183,23 @@ impl Surface {
         })
     }
 
+    /// TAPESTRY 18.4: arm (`true`) or disarm FRAME delivery to this surface.
+    /// A surface starts disarmed and gets no clock until a pacing client
+    /// arms it; a re-created surface must arm again.
+    pub fn frame(&self, on: bool) -> Result<(), TapError> {
+        self.surface_ctl(if on { "frame on" } else { "frame off" })
+    }
+
     /// cfg-3: write one global-ctl command on THIS connection. The
     /// apply-authority gate checks the CONN's kernel-stamped peer, so an
     /// authority verb (`mode ...`) must ride the caller's own conn --
-    /// never the shared /dev/tapestry mount, whose peer is the mounter.
+    /// never a /dev/tapestry mount, whose peer is the mounter.
     /// Opens ctl per write (authority writes are rare).
     pub fn global_ctl(&self, cmd: &str) -> Result<(), TapError> {
+        self.global_ctl_once(cmd).map_err(|e| self.ring.verdict(e))
+    }
+
+    fn global_ctl_once(&self, cmd: &str) -> Result<(), TapError> {
         let ctl = unsafe { t_open(self.root, b"ctl".as_ptr(), 3, T_OWRITE) };
         if ctl < 0 {
             return Err(TapError::Protocol);
@@ -965,6 +1214,13 @@ impl Surface {
 
     /// One ordered compositor decision; callers must keep this off clipboard UI paths.
     pub fn interaction_control(
+        &self,
+        request: libhalcyon::interaction_control::Request,
+    ) -> Result<libhalcyon::interaction_control::Reply, TapError> {
+        self.interaction_control_once(request).map_err(|e| self.ring.verdict(e))
+    }
+
+    fn interaction_control_once(
         &self,
         request: libhalcyon::interaction_control::Request,
     ) -> Result<libhalcyon::interaction_control::Reply, TapError> {
@@ -995,6 +1251,11 @@ impl Surface {
     }
 
     fn submit_present(&mut self, flags: u32, rects: &[Rect]) -> Result<(), TapError> {
+        let r = self.present_once(flags, rects);
+        r.map_err(|e| self.ring.verdict(e))
+    }
+
+    fn present_once(&mut self, flags: u32, rects: &[Rect]) -> Result<(), TapError> {
         if !self.is_drawable() { return Err(TapError::Present); }
         if rects.len() > MAX_RECTS {
             return Err(TapError::Present);
@@ -1049,17 +1310,35 @@ impl Surface {
     }
 
     /// Non-blocking event poll: reap what the ring has completed, re-arm.
-    /// `Err(Closed)` once the stream has EOF'd and the backlog is drained.
+    /// Once the backlog is drained, `Err(Closed)` if the compositor retired
+    /// this surface, and `Err(Gone)` if the compositor is gone. An offer to
+    /// give a storage surface's pixels back comes ahead of its other events:
+    /// a surface off screen takes a new size without mapping it.
     pub fn poll_event(&mut self) -> Result<Option<Event>, TapError> {
         self.ring.poll()?;
-        self.ring.core.borrow_mut().take_event(self.slot)
+        let mut core = self.ring.core.borrow_mut();
+        if let Some(ev) = ring::take_suspend(&mut core.slots, self.slot) {
+            return Ok(Some(ev));
+        }
+        core.take_event(self.slot)
+    }
+
+    /// The next offer to give this surface's pixels back, if one has come; its
+    /// other events stay queued. `Err(Gone)` if the compositor is gone.
+    pub fn poll_suspend(&mut self) -> Result<Option<Event>, TapError> {
+        self.ring.poll()?;
+        let mut core = self.ring.core.borrow_mut();
+        if core.gone {
+            return Err(TapError::Gone);
+        }
+        Ok(ring::take_suspend(&mut core.slots, self.slot))
     }
 
     /// Block until an event for THIS surface is available, then return it
     /// (other surfaces' events reaped meanwhile wait in their own queues;
     /// a multi-surface client waits on the ring instead -- `EventRing::wait`
     /// -- and polls each surface). An empty completion (a retired surface's
-    /// EOF) yields `Err(Closed)`.
+    /// EOF) yields `Err(Closed)`; the compositor's death, `Err(Gone)`.
     pub fn wait_event(&mut self) -> Result<Event, TapError> {
         loop {
             if let Some(ev) = self.ring.core.borrow_mut().take_event(self.slot)? {
@@ -1129,7 +1408,8 @@ pub fn display_dims() -> Option<(u32, u32)> {
 /// aurora startup mode push runs BEFORE any Surface exists (so the
 /// console surface is born at the pushed geometry), and the gate's
 /// peer identity is per-conn, so the throwaway conn still carries the
-/// CALLER's identity. Connect + write + close; fail-soft to the caller.
+/// CALLER's identity. Connect + write + close; fail-soft to the caller. `Gone`:
+/// the compositor died under the call, so nobody refused the verb.
 #[cfg(feature = "guest")]
 pub fn global_ctl_once(cmd: &str) -> Result<(), TapError> {
     let root = unsafe {
@@ -1144,13 +1424,26 @@ pub fn global_ctl_once(cmd: &str) -> Result<(), TapError> {
         return Err(TapError::Connect);
     }
     let ctl = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OWRITE) };
+    let rc = if ctl < 0 { ctl } else { unsafe { t_write(ctl, cmd.as_ptr(), cmd.len()) } };
+    // A dead session fails every call alike, so the failed one does not say who
+    // answered it: a read of the same tree does.
+    let gone = rc < 0 && {
+        let probe = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OREAD) };
+        if probe >= 0 {
+            unsafe { t_close(probe) };
+        }
+        probe < 0
+    };
+    if ctl >= 0 {
+        unsafe { t_close(ctl) };
+    }
+    unsafe { t_close(root) };
+    if gone {
+        return Err(TapError::Gone);
+    }
     if ctl < 0 {
-        unsafe { t_close(root) };
         return Err(TapError::Protocol);
     }
-    let rc = unsafe { t_write(ctl, cmd.as_ptr(), cmd.len()) };
-    unsafe { t_close(ctl) };
-    unsafe { t_close(root) };
     if rc < 0 {
         // Through the helper like every other ctl write, even though no verb
         // this function carries today can return E_AGAIN: the rule is "every
@@ -1203,6 +1496,14 @@ struct RingCore {
     root: OwnedFd,
     /// A TEV_LAYOUT reached the ring since the last `take_layout_hint`.
     layout_hint: bool,
+    /// Pumps in a row that reaped only refused reads (`ring::refusal_streak`).
+    refusals: u32,
+    /// A read ended with the kernel's device-gone completion: the compositor
+    /// is gone, and every surface on this ring with it. Never cleared; a
+    /// client re-attaches on a new ring.
+    gone: bool,
+    /// Questions asked about the session itself (`RingCore::ask_gone`).
+    asks: u32,
 }
 
 /// ONE 9P session to the compositor + ONE Loom ring, shared by every
@@ -1239,6 +1540,30 @@ impl EventRing {
             return Err(TapError::Connect);
         }
         Self::adopt(root)
+    }
+
+    /// Connect as `connect` does (`SETUP_SQPOLL` in `flags` as
+    /// `connect_sqpoll`), retrying while no live compositor has posted
+    /// `/srv/tapestry`, for at most `within_ms`; a client re-attaching after
+    /// `Gone` passes `COMPOSITOR_RETURN_MS`. Only that absence is waited
+    /// out: a failure past the open returns at once, `Gone` if the compositor
+    /// died under it and this client's own otherwise.
+    pub fn connect_within(within_ms: u64, flags: u32) -> Result<EventRing, TapError> {
+        let mut pace = Reattach::within(libthyla_rs::time::monotonic_ns(), within_ms);
+        loop {
+            let root = unsafe {
+                t_open(T_WALK_OPEN_FROM_ROOT, b"/srv/tapestry".as_ptr(), 13, T_OREAD)
+            };
+            if root >= 0 {
+                return Self::adopt_flags(root, flags);
+            }
+            let now = libthyla_rs::time::monotonic_ns();
+            if !pace.failed(now) {
+                return Err(TapError::Connect);
+            }
+            let pause = pace.wait_ms(now);
+            let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(pause));
+        }
     }
 
     /// As `connect`, but SQPOLL (KT-1.5b): the kernel poll-thread drives
@@ -1281,7 +1606,7 @@ impl EventRing {
                 return Err(TapError::Loom);
             }
         };
-        let mut staging = match RegisteredBuffer::new(MAX_RING_SURFACES * EV_REGION as usize) {
+        let mut staging = match RegisteredBuffer::new((MAX_RING_SURFACES + 1) * EV_REGION as usize) {
             Ok(b) => b,
             Err(_) => {
                 unsafe { t_close(root) };
@@ -1296,21 +1621,23 @@ impl EventRing {
             return Err(TapError::Loom);
         }
         let placeholder = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OREAD) };
-        if placeholder < 0 {
-            unsafe { t_close(root) };
-            return Err(TapError::Protocol);
-        }
         let slots = ring::new_slots();
-        Ok(EventRing {
-            core: Rc::new(RefCell::new(RingCore {
-                ring,
-                staging,
-                slots,
-                placeholder: OwnedFd(placeholder),
-                root: OwnedFd(root),
-                layout_hint: false,
-            })),
-        })
+        let mut core = RingCore {
+            ring,
+            staging,
+            slots,
+            placeholder: OwnedFd(placeholder),
+            root: OwnedFd(root),
+            layout_hint: false,
+            refusals: 0,
+            gone: false,
+            asks: 0,
+        };
+        core.reregister()?;
+        if placeholder < 0 {
+            return Err(if core.ask_gone() { TapError::Gone } else { TapError::Protocol });
+        }
+        Ok(EventRing { core: Rc::new(RefCell::new(core)) })
     }
 
     /// The session root fd (for the pane-tree files, `ctl`, ...). Owned by
@@ -1322,6 +1649,38 @@ impl EventRing {
     /// Write one global-ctl verb on THIS ring's conn (the conn-keyed verbs:
     /// `session on` declares the session compositor). Opens ctl per write.
     pub fn global_ctl(&self, cmd: &str) -> Result<(), TapError> {
+        self.global_ctl_once(cmd).map_err(|e| self.verdict(e))
+    }
+
+    /// `e`, or `Gone` if the compositor is. Reaps first, so a death that
+    /// failed the call is seen at that failure, not at a later poll; then asks,
+    /// since a death no read was in flight to see has told the ring nothing.
+    pub(crate) fn verdict(&self, e: TapError) -> TapError {
+        ring::verdict(e, || {
+            let mut core = self.core.borrow_mut();
+            let _ = core.pump(false);
+            core.gone || core.ask_gone()
+        })
+    }
+
+    /// `Err(Gone)` if the compositor is gone. One round trip, for a client
+    /// about to act on the failure of a call it made on the session root itself.
+    pub fn alive(&self) -> Result<(), TapError> {
+        match self.verdict(TapError::Protocol) {
+            TapError::Gone => Err(TapError::Gone),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the ring has been told that the compositor is gone, reaping
+    /// what has completed first. No round trip.
+    pub fn gone(&self) -> bool {
+        let mut core = self.core.borrow_mut();
+        let _ = core.pump(false);
+        core.gone
+    }
+
+    fn global_ctl_once(&self, cmd: &str) -> Result<(), TapError> {
         let root = self.root();
         let ctl = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OWRITE) };
         if ctl < 0 {
@@ -1405,13 +1764,17 @@ impl EventRing {
     }
 
     /// Block until at least one event has completed for SOME surface on the
-    /// ring, then reap everything posted (into the surfaces' queues). The
-    /// wait is bounded by the compositor's FRAME ticks to any visible surface.
+    /// ring, then reap everything posted (into the surfaces' queues). Only
+    /// events bound the wait: FRAME ticks count only while some surface on
+    /// the ring is armed (`Surface::frame`) and visible.
     pub fn wait(&self) -> Result<(), TapError> {
         self.core.borrow_mut().pump(true)
     }
 
-    /// Reap what has completed without blocking (re-arming idle reads).
+    /// Reap what has completed without blocking (re-arming idle reads). While
+    /// the kernel refuses this ring's reads (a full send ring, no free tag),
+    /// it sleeps the refusal back-off first, at most
+    /// `ring::REFUSAL_BACKOFF_MAX_MS`.
     pub fn poll(&self) -> Result<(), TapError> {
         self.core.borrow_mut().pump(false)
     }
@@ -1430,6 +1793,16 @@ impl EventRing {
     /// for an unrelated wake.
     pub fn layout_hint(&self) -> bool {
         self.core.borrow().layout_hint
+    }
+
+    /// Whether an event reached a surface after its owner drained it, since
+    /// the last call (clearing the marks). Any surface's poll reaps the whole
+    /// ring, so a later pump can file an event for a surface the pass has
+    /// already serviced, and the ring fd no longer shows it. A multi-surface
+    /// client asks this before it blocks: FRAME is opt-in (TAPESTRY 18.4), so
+    /// no tick comes to re-run the pass for it.
+    pub fn take_stranded(&self) -> bool {
+        ring::take_stranded(&mut self.core.borrow_mut().slots)
     }
 }
 
@@ -1460,7 +1833,8 @@ impl RingCore {
     /// which names the placeholder once its slot left. A failed replace
     /// leaves the kernel's table as it was, which every index still matches.
     fn reregister(&mut self) -> Result<(), TapError> {
-        let fds = ring::table(&self.slots, self.placeholder.0 as i32);
+        let own = if self.placeholder.0 < 0 { self.root.0 } else { self.placeholder.0 };
+        let fds = ring::table(&self.slots, own as i32);
         self.ring.register_handles(&fds).map_err(|_| TapError::Loom)
     }
 
@@ -1499,7 +1873,7 @@ impl RingCore {
             // Nothing in flight: the kernel's wait returns at once and a
             // caller looping on `wait` would spin. Every surface here is
             // closed, full, or gone -- nothing on this ring can complete.
-            return Err(TapError::Closed);
+            return Err(ring::ended(self.gone));
         }
         let rc = if block {
             self.ring.enter(n, 1, ENTER_GETEVENTS)
@@ -1509,7 +1883,21 @@ impl RingCore {
             Ok(0)
         };
         rc.map_err(|_| TapError::Loom)?;
+        self.settle(0).map(|_| ())
+    }
+
+    /// Reap everything posted, then ask the refused reads again. True when the
+    /// completion tagged `ask` was among it (0 tags none).
+    fn settle(&mut self, ask: u64) -> Result<bool, TapError> {
+        let mut answered = false;
+        let (mut routed, mut refused) = (0u32, 0u32);
         while let Some(cqe) = self.ring.reap() {
+            answered |= cqe.user_data == ask;
+            routed += 1;
+            if cqe.result == ring::CQE_AGAIN {
+                refused += 1;
+            }
+            self.gone |= ring::says_gone(cqe.user_data, cqe.result);
             if ring::route_completion(
                 &mut self.slots,
                 cqe.user_data,
@@ -1519,11 +1907,60 @@ impl RingCore {
                 self.layout_hint = true;
             }
         }
+        self.refusals = ring::refusal_streak(self.refusals, routed, refused);
+        self.ask_refused_again()?;
+        Ok(answered)
+    }
+
+    /// Ask the session whether its compositor is gone: a read of its own `ctl`.
+    /// The kernel answers a read on a dead session at once, with the reason it
+    /// died; a live compositor answers it as it does any other. The answer ends
+    /// the wait, and whatever else completes meanwhile is routed as ever.
+    fn ask_gone(&mut self) -> bool {
+        self.asks = self.asks.wrapping_add(1);
+        let ask = ring::ud_ask(self.asks);
+        let zone = MAX_RING_SURFACES as u64 * EV_REGION;
+        let sqe = Sqe::read(MAX_RING_SURFACES as u32, 0, EV_CAP as u32, 0, zone, ask);
+        if self.ring.try_submit(&sqe).is_err() {
+            return self.gone;
+        }
+        let mut queued = 1;
+        loop {
+            if self.ring.enter(queued, 1, ENTER_GETEVENTS).is_err() {
+                return self.gone;
+            }
+            queued = 0;
+            match self.settle(ask) {
+                Ok(false) if !self.gone => {}
+                _ => return self.gone,
+            }
+            // A poll-thread ring's wait returns at once until the thread has
+            // taken the read.
+            let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Ask the refused reads again after the back-off. No pump returns with
+    /// a live stream left unread: a client blocked in `poll(2)` on the ring
+    /// fd would wait for a completion nothing is going to post. A read
+    /// refused again posts its refusal, which wakes that client, and the
+    /// next pump backs off longer -- so a lasting shortage costs a pump per
+    /// back-off, never a spin.
+    fn ask_refused_again(&mut self) -> Result<(), TapError> {
+        if !ring::lift_refusals(&mut self.slots) {
+            return Ok(());
+        }
+        let ms = ring::refusal_backoff_ms(self.refusals).max(1);
+        let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(ms as u64));
+        let n = self.arm_all()?;
+        if n > 0 {
+            self.ring.enter(n, 0, 0).map_err(|_| TapError::Loom)?;
+        }
         Ok(())
     }
 
     fn take_event(&mut self, slot: u16) -> Result<Option<Event>, TapError> {
-        ring::take_event(&mut self.slots, slot)
+        ring::take_event(&mut self.slots, slot, self.gone)
     }
 }
 
@@ -1562,6 +1999,141 @@ mod error_tests {
     // by itself prove a given call site USES it -- that is a wiring property,
     // and the wiring's witness is that `errno_to_taperror` is now the only
     // construction of `Busy` outside this test.
+    #[test]
+    fn the_re_attach_waits_out_the_keepers_whole_horizon() {
+        // A derived pin: the keeper's policy is libdriver's, and this crate
+        // cannot depend on it in the guest. A changed restart budget, window
+        // or readiness wait turns this red until the figure is derived again.
+        assert_eq!(COMPOSITOR_RETURN_MS, libdriver::supervise::KEEPER_HORIZON_MS);
+    }
+
+    #[test]
+    fn the_re_attach_backs_off_to_its_cap() {
+        assert_eq!(connect_retry_ms(0), CONNECT_RETRY_FIRST_MS);
+        assert_eq!(connect_retry_ms(1), 2 * CONNECT_RETRY_FIRST_MS);
+        let mut last = 0;
+        for a in 0..64 {
+            let ms = connect_retry_ms(a);
+            assert!(ms >= last && ms <= CONNECT_RETRY_MAX_MS);
+            last = ms;
+        }
+        assert_eq!(last, CONNECT_RETRY_MAX_MS);
+        assert_eq!(CONNECT_RETRY_FIRST_MS, libdriver::supervise::BACKOFF_BASE_MS);
+        assert_eq!(CONNECT_RETRY_MAX_MS, libdriver::supervise::BACKOFF_MAX_MS);
+    }
+
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn a_re_attach_tries_at_once_then_backs_off() {
+        let t0 = 7 * MS;
+        let mut p = Reattach::within(t0, 10_000);
+        assert!(p.due(t0));
+        assert_eq!(p.wait_ms(t0), 0);
+        let mut now = t0;
+        for a in 0..8u32 {
+            assert!(p.failed(now));
+            let pause = connect_retry_ms(a) as u64;
+            assert!(!p.due(now + pause * MS - 1));
+            assert_eq!(p.wait_ms(now), pause);
+            now += pause * MS;
+            assert!(p.due(now));
+        }
+    }
+
+    #[test]
+    fn a_stall_the_broker_ends_never_ends_a_renderer() {
+        // A present each frame at 60 Hz, all refused for 30 s.
+        let mut w = PresentWatch::new();
+        let frame = 1_000_000_000 / 60;
+        for i in 0..30 * 60 {
+            assert!(!w.failed(5 * MS + i * frame), "gave up at frame {i}");
+        }
+        assert_eq!(w.fails(), 1800);
+        w.landed();
+        assert_eq!(w.fails(), 0);
+        assert!(!w.failed(90_000 * MS), "a new stretch starts at its own first failure");
+    }
+
+    #[test]
+    fn presents_that_never_succeed_end_it_after_the_bound() {
+        let mut w = PresentWatch::new();
+        for i in 0..PRESENT_GIVE_UP_FAILS as u64 {
+            assert!(!w.failed(i * MS));
+        }
+        assert!(!w.failed(PRESENT_GIVE_UP_MS * MS - 1));
+        assert!(w.failed(PRESENT_GIVE_UP_MS * MS));
+        // Few failures far apart are no wedge.
+        let mut w = PresentWatch::new();
+        assert!(!w.failed(0));
+        assert!(!w.failed(10 * PRESENT_GIVE_UP_MS * MS));
+    }
+
+    #[test]
+    fn the_last_try_falls_on_the_bound_and_then_it_ends() {
+        let t0 = 3 * MS;
+        let within = 2_345;
+        let mut p = Reattach::within(t0, within);
+        let mut now = t0;
+        let mut tries = 0;
+        loop {
+            assert!(p.due(now));
+            tries += 1;
+            if !p.failed(now) {
+                break;
+            }
+            let next = now + p.wait_ms(now) * MS;
+            assert!(next <= t0 + within * MS, "a try was put past the bound");
+            now = next;
+        }
+        assert_eq!(now, t0 + within * MS, "the last try is not on the bound");
+        assert!(tries > 5);
+    }
+
+    #[test]
+    fn a_poll_for_wait_ms_never_wakes_before_the_try() {
+        let mut p = Reattach::within(0, 1_000);
+        assert!(p.failed(MS / 3));
+        let now = MS / 3 + 1;
+        assert!(p.due(now + p.wait_ms(now) * MS));
+        assert!(!p.due(now + (p.wait_ms(now) - 1) * MS));
+    }
+
+    #[test]
+    fn the_keepers_horizon_bounds_the_default_re_attach() {
+        assert_eq!(Reattach::begin(11), Reattach::within(11, COMPOSITOR_RETURN_MS));
+        let mut p = Reattach::begin(0);
+        assert!(p.failed(COMPOSITOR_RETURN_MS * MS - 1));
+        assert!(!p.failed(COMPOSITOR_RETURN_MS * MS));
+    }
+
+    #[test]
+    fn a_first_connect_waits_out_an_absence_to_the_keepers_horizon() {
+        for away in [TapError::Connect, TapError::Gone] {
+            let mut p = FirstConnect::begin(0);
+            let mut now = 0;
+            let mut tries = 0;
+            while let Some(ms) = p.failed(now, &away) {
+                now += ms * MS;
+                tries += 1;
+            }
+            assert_eq!(now, COMPOSITOR_RETURN_MS * MS, "the last try is not on the horizon");
+            assert!(tries > FIRST_REFUSALS, "an absence was counted as a refusal");
+        }
+    }
+
+    #[test]
+    fn a_living_compositors_refusals_are_few_whatever_absence_came_before() {
+        let mut p = FirstConnect::begin(0);
+        for _ in 0..40 {
+            assert!(p.failed(0, &TapError::Connect).is_some());
+        }
+        for n in 1..FIRST_REFUSALS {
+            assert_eq!(p.failed(0, &TapError::Create), Some(FIRST_REFUSAL_MS), "refusal {n}");
+        }
+        assert_eq!(p.failed(0, &TapError::Create), None);
+    }
+
     #[test]
     fn e_again_survives_as_busy_so_a_retry_arm_stays_reachable() {
         assert!(

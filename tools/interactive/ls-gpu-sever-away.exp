@@ -1,0 +1,10 @@
+#!/usr/bin/env expect
+# ls-gpu-sever-away -- ls-gpu-sever-boot with the compositor away when the console
+# renderer is started (docs/COMPOSITOR-SUPERVISION.md section 6).
+#
+# joey goes on with the boot once its 10 s are over, and the renderer then waits for the
+# compositor itself. THYLACINE_TEST_GPU_SEVER=away has joey skip its check, so that is the
+# state every time: the compositor was just made to end, and warden starts another beside
+# the renderer's first connect.
+set sever_mode away
+source [file join [file dirname [info script]] ls-gpu-sever-boot.exp]

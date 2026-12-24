@@ -30,10 +30,23 @@ u64 phys_total_pages(void);     // total pages in the zone
 u64 phys_free_pages(void);      // free pages in the buddy, all orders; per-CPU magazines hold more
 u64 phys_reserved_pages(void);  // total - free, computed at init
 
+// True iff `pa` lies in the zone: the RAM the buddy allocator manages,
+// reservations included. Every page the allocator hands out is in it and has a
+// writable direct-map alias; a device's registers are outside it and have no
+// alias at all.
+bool phys_pa_is_ram(paddr_t pa);
+
+// True iff [pa, pa + size) shares a byte with the memory bank the DTB names:
+// the zone, and what the direct map's cap left out above it. The caller has
+// shown the range does not wrap.
+bool phys_range_touches_ram(paddr_t pa, u64 size);
+
 #ifdef KERNEL_TESTS
 // Buddy zone bounds [base, end) after the direct-map 8 GiB-reach cap.
-// NULL args are skipped. Used by the #808 page-map sweep test.
+// NULL args are skipped. Used by the direct-map sweep test.
 void phys_zone_bounds(paddr_t *base, paddr_t *end);
+// The end of the memory bank before the cap (== the zone's end under 8 GiB).
+paddr_t phys_ram_end(void);
 #endif // KERNEL_TESTS
 
 // =============================================================================

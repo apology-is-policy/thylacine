@@ -252,14 +252,13 @@ static const char *loom_private_fixture(void) {
         kfree_large_watch_arm_for_test(wc);
         g_lp_cross_obj = wc;
         g_lp_cross_exited = false;
-        struct Thread *helper = thread_create(kproc(), lp_cross_free);
+        struct Thread *helper = test_kthread_create(lp_cross_free);
         if (helper) {
             ready(helper);
             if (lp_cross_wait()) {
                 // exited is terminal and never cleared during this invocation,
                 // so the shared join cannot time out after this observation.
-                test_kthread_join_free(helper, &g_lp_cross_exited);
-                cross_ran = true;
+                cross_ran = test_kthread_join_free(helper, &g_lp_cross_exited);
                 cross_fired = kfree_large_watch_fired_for_test();
             } else {
                 cross_timed_out = true;

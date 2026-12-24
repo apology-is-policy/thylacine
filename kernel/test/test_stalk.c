@@ -37,6 +37,7 @@
 #include <thylacine/path.h>     // #66: quarry->path assertions
 #include <thylacine/perm.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>    // sched: the dying thread's yield-wait
 #include <thylacine/thread.h>
 #include <thylacine/spoor.h>
 #include <thylacine/stalk.h>
@@ -288,6 +289,8 @@ static int g_fix_walkattrs_calls;
 // A zero-name walk (the clone every crossing and anchor mints) fails while
 // set: a dead session's Twalk. Set from a readlink hook, cleared by the test.
 static bool g_fix_walk0_fail;
+static u64  g_fix_walk0_fail_qid;   // the same for the clone of this source only
+static int  g_fix_walk0_fail_rc;    // the reason those clones record (0: none)
 
 static u32  g_fix_intr_walks;
 static bool g_fix_walk_intr;
@@ -305,6 +308,12 @@ static int         g_fix_walk_err_skip;
 static u64         g_fix_stat_err_qid;
 static u64         g_fix_walk_err2_parent;
 static int         g_fix_walk_err2_rc;
+// A refusal above (the walk's first arm, a clone's, the stat's, the readdir's) also
+// leaves the call's mark, as a caught note's unwind does (ARCH 8.8.3), and a stat or
+// readdir refusal answers EINTR.
+static bool        g_fix_err_marks;
+static u64         g_fix_readdir_err_qid;   // a readdir of this directory is refused
+static int         g_fix_readdir_calls;     // readdirs of an opened directory
 
 static bool fix_walk_refused(u64 parent, const char *name) {
     if (!g_fix_walk_err_name || !fix_streq(name, g_fix_walk_err_name)) return false;
@@ -315,6 +324,7 @@ static bool fix_walk_refused(u64 parent, const char *name) {
     if (g_fix_walk_err_parent && g_fix_walk_err_parent != parent)      return false;
     if (g_fix_walk_err_skip > 0) { g_fix_walk_err_skip--; return false; }
     if (g_fix_walk_err_rc) dev_walk_failed(g_fix_walk_err_rc);
+    if (g_fix_err_marks) current_thread()->note_call_unwound = true;
     return true;
 }
 
@@ -323,7 +333,12 @@ static struct Walkqid *fix_walk(struct Spoor *c, struct Spoor *nc,
     g_fix_intr_walks++;
     g_fix_walk_intr = g_fix_walk_intr || current_thread()->note_interruptible;
     if (!c || nname < 0) return NULL;
-    if (nname == 0 && g_fix_walk0_fail) return NULL;
+    if (nname == 0 && (g_fix_walk0_fail ||
+                       (g_fix_walk0_fail_qid && c->qid.path == g_fix_walk0_fail_qid))) {
+        if (g_fix_walk0_fail_rc) dev_walk_failed(g_fix_walk0_fail_rc);
+        if (g_fix_err_marks) current_thread()->note_call_unwound = true;
+        return NULL;
+    }
     // R2-F1 regression: a 9P server rejects a Twalk (any nwname) from an OPENED
     // fid (Stratum h_walk: is_open -> EINVAL). The fixture must refuse what
     // production refuses, else the union readdir dedup -- which walks earlier
@@ -385,7 +400,11 @@ static int g_fix_stat_calls;
 
 static int fix_stat_native(struct Spoor *c, struct t_stat *out) {
     if (!c || !out) return -1;
-    if (g_fix_stat_err_qid && c->qid.path == g_fix_stat_err_qid) return -T_E_IO;
+    if (g_fix_stat_err_qid && c->qid.path == g_fix_stat_err_qid) {
+        if (!g_fix_err_marks) return -T_E_IO;
+        current_thread()->note_call_unwound = true;
+        return -T_E_INTR;
+    }
     g_fix_stat_calls++;
     return fix_stat_qid(c->qid.path, out);
 }
@@ -589,6 +608,12 @@ static long fix_readdir(struct Spoor *c, void *buf, long n, s64 off) {
     // tests fail on the old cross-without-open path and pass ONLY on the
     // opened-member snapshot (union_snap).
     if (!(c->flag & COPEN)) return -1;
+    g_fix_readdir_calls++;
+    if (g_fix_readdir_err_qid && c->qid.path == g_fix_readdir_err_qid) {
+        if (!g_fix_err_marks) return -T_E_IO;
+        current_thread()->note_call_unwound = true;
+        return -T_E_INTR;
+    }
     u8 *out = (u8 *)buf;
     long len = 0;
     u64  ord = 0;
@@ -1572,6 +1597,48 @@ void test_stalk_cross_mount(void) {
     spoor_clunk(src);
     spoor_clunk(mp);
     spoor_unref(root);
+}
+
+// A crossing's clone binds a fresh fid, so it meets every refusal a walk does,
+// and the reason the Dev records (a full fid table's ENFILE, ARCH 21.12) is the
+// walk's answer: at the tip's cross, at the final quarry's cross, and for a
+// zero-component quarry. It read EIO at all three.
+void test_stalk_cross_mount_reason(void) {
+    struct Proc p;
+    struct Spoor *root = cross_setup(&p);
+    TEST_ASSERT(root != NULL && p.territory != NULL, "cross_setup");
+    struct Spoor *src = stalk(&p, root, "a", 1, STALK_WALK, 0);
+    struct Spoor *mp  = stalk(&p, root, "loop", 4, STALK_MOUNT, 0);
+    int mrc = (src && mp) ? mount(p.territory, src, mp, 0) : -1;
+    int e1 = 0, e2 = 0, e3 = 0, e4 = 0;
+    g_fix_walk0_fail_qid = 1;                  // the source "a" (qid 1) will not clone
+    g_fix_walk0_fail_rc  = -T_E_NFILE;
+    struct Spoor *q1 = mrc == 0 ? stalk_err(&p, root, "loop/b", 6, STALK_OPEN, 0, &e1) : NULL;
+    struct Spoor *q2 = mrc == 0 ? stalk_err(&p, root, "loop", 4, STALK_OPEN, 0, &e2) : NULL;
+    struct Spoor *q3 = src ? stalk_err(&p, src, ".", 1, STALK_OPEN, 0, &e3) : NULL;
+    g_fix_walk0_fail_rc  = 0;
+    struct Spoor *q4 = mrc == 0 ? stalk_err(&p, root, "loop", 4, STALK_OPEN, 0, &e4) : NULL;
+    g_fix_walk0_fail_qid = 0;
+    struct Spoor *q5 = mrc == 0 ? stalk(&p, root, "loop/b", 6, STALK_OPEN, 0) : NULL;
+    u64 crossed = q5 ? (u64)q5->qid.path : (u64)-1;
+    bool refused = !q1 && !q2 && !q3 && !q4;
+    if (q1) spoor_clunk(q1);
+    if (q2) spoor_clunk(q2);
+    if (q3) spoor_clunk(q3);
+    if (q4) spoor_clunk(q4);
+    if (q5) spoor_clunk(q5);
+    territory_unref(p.territory);
+    if (src) spoor_clunk(src);
+    if (mp) spoor_clunk(mp);
+    spoor_unref(root);
+
+    TEST_EXPECT_EQ(mrc, 0, "mount a onto loop");
+    TEST_ASSERT(refused, "a source that will not clone is not crossed");
+    TEST_EXPECT_EQ(e1, T_E_NFILE, "the tip's cross answers the Dev's reason: ENFILE, not EIO");
+    TEST_EXPECT_EQ(e2, T_E_NFILE, "so does the final quarry's cross");
+    TEST_EXPECT_EQ(e3, T_E_NFILE, "so does a zero-component quarry's clone");
+    TEST_EXPECT_EQ(e4, T_E_IO, "control: a clone refused with no reason reads EIO");
+    TEST_EXPECT_EQ(crossed, (u64)2, "control: with the clone allowed, loop/b crosses to a/b");
 }
 
 void test_stalk_cross_mount_final_quarry(void) {
@@ -4026,6 +4093,14 @@ void test_stalk_symlink_follow(void) {
     TEST_EXPECT_EQ((u64)q->qid.path, (u64)2, "/a/b re-anchored at OUR root -> qid 2");
     TEST_EXPECT_EQ((u64)g_fix_readlink_calls, (u64)1, "one readlink");
     spoor_clunk(q);
+    // A Proc without a root has nothing to re-anchor at: the target is not there.
+    struct Territory *rooted = p2.territory;
+    p2.territory = territory_alloc();
+    int no_root = 0;
+    struct Spoor *lost = p2.territory ? stalk_err(&p2, root2, "lnabs", 5, STALK_OPEN, 0, &no_root) : NULL;
+    if (p2.territory) territory_unref(p2.territory);
+    p2.territory = rooted;
+    TEST_ASSERT(lost == NULL && no_root == T_E_NOENT, "without a root an absolute target is ENOENT");
 
     // A '..'-BEARING target (a/deep/lnup -> ../b): the other restart arm. The
     // pop must land 1:1, which is why this target cannot take the in-place
@@ -5007,6 +5082,17 @@ void test_stalk_open_create_exists_before_access(void) {
     s64 x_new  = sys_open_create_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "/rx/new", 7, excl, 0644);
     s64 m_nox  = sys_open_create_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "/nox/sekret", 11, 0, mk);
     s64 p_lnk  = sys_open_create_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "/rx/lnk", 7, 1, 0644);
+    // A caught note in the probe's walk ends the create; the server's own EINTR is
+    // that walk's refusal, and the name reads as absent.
+    g_fix_walk_err_name = "kid";
+    g_fix_walk_err_rc   = -T_E_INTR;
+    g_fix_err_marks     = true;
+    s64 n_kid  = sys_open_create_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "/rx/kid", 7, 0, mk);
+    current_thread()->note_call_unwound = false;
+    g_fix_err_marks     = false;
+    s64 r_kid  = sys_open_create_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "/rx/kid", 7, 0, mk);
+    g_fix_walk_err_name = NULL;
+    g_fix_walk_err_rc   = 0;
     u64 live_after = spoor_total_allocated() - spoor_total_freed();
     int calls = g_fix_create_calls;
     ocp_teardown(p);
@@ -5022,6 +5108,10 @@ void test_stalk_open_create_exists_before_access(void) {
                    "no search right, no disclosure: a held name in a no-X dir is EACCES");
     TEST_EXPECT_EQ(p_lnk,  -(s64)T_E_NOENT,
                    "a plain O_CREAT through a dangling link is NOENT, never EEXIST");
+    TEST_EXPECT_EQ(n_kid,  -(s64)T_E_INTR,
+                   "a caught note in the existence probe ends the create: EINTR");
+    TEST_EXPECT_EQ(r_kid,  -(s64)T_E_ACCES,
+                   "CONTROL: the server's own EINTR in the probe reads as absent: EACCES");
     TEST_EXPECT_EQ(calls, 0, "no leg reached the Dev's create");
     TEST_EXPECT_EQ(live_after, live_before, "the existence probe leaks no Spoor");
 }
@@ -5302,6 +5392,42 @@ void test_stalk_landed_identity(void) {
     TEST_ASSERT(named[0], "control: the same uR again -- the name walks back to secret");
     TEST_ASSERT(refused[1], "the name walks into another Dev's secret (same qid path): refused");
     TEST_ASSERT(refused[2], "the name walks into another attach's secret (same Dev, qid path): refused");
+}
+
+// The open and create cores on a full table answer EMFILE (operator vote M75;
+// SYS_OPEN's core answered -1 and SYS_WALK_CREATE's ENOMEM). A create makes
+// its leaf before the install is refused, as Plan 9's create does. The control,
+// one variable away: with one slot freed, the same open installs.
+static hidx_t g_stalk_full_last;
+void test_stalk_open_full_table_is_emfile(void) {
+    fixmade_reset();
+    struct Proc *p = ocp_proc(NULL);
+    TEST_ASSERT(p != NULL, "proc");
+    int filled = 0;
+    g_stalk_full_last = -1;
+    for (;;) {
+        hidx_t h = handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+        if (h < 0) break;
+        g_stalk_full_last = h;
+        filled++;
+    }
+    u64 i0   = handle_table_installs(p);
+    s64 op   = sys_open_finish_for_test(p, "/a", 2, 0, false, 0, false, false, NULL);
+    s64 cr   = sys_open_finish_for_test(p, "/a/full", 7, 1 /*OWRITE*/, true,
+                                        0644, false, false, NULL);
+    u64 i_no = handle_table_installs(p) - i0;
+    int freed = handle_close(p, g_stalk_full_last);
+    s64 again = freed == 0 ? sys_open_finish_for_test(p, "/a", 2, 0, false, 0, false, false, NULL)
+                           : -1;
+    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    ocp_teardown(p);
+
+    TEST_EXPECT_EQ(filled > 0, true, "the fill took every free slot");
+    TEST_EXPECT_EQ(op, -(s64)T_E_MFILE, "an open on a full table answers EMFILE");
+    TEST_EXPECT_EQ(cr, -(s64)T_E_MFILE, "a create on a full table answers EMFILE");
+    TEST_EXPECT_EQ(i_no, (u64)0, "and neither installed anything");
+    TEST_EXPECT_EQ(freed, 0, "control: one slot freed");
+    TEST_EXPECT_EQ(again, (s64)g_stalk_full_last, "control: the open installs there");
 }
 
 // The finish policy the close-by-number sweep moved mkdirat, fchmodat and
@@ -5727,3 +5853,195 @@ void test_stalk_walk_failure_on_the_rewalk(void) {
     TEST_EXPECT_EQ(split_qid, (u64)24, "control: the mount's name resolves");
 }
 
+// Round 10 F1 (ARCH 8.8.3): once a caught note has ended a member's walk, the union's
+// search ends with EINTR -- um2, which holds the same name, is never walked, so no
+// call acts on a file the path does not name. The control, one variable away (the
+// same refusal, no mark: the member refused on its own), skips um1 and finds um2's
+// entry, as Plan 9's union skip says. Every loop over the members: the holder
+// search, the path walk, the readdir dedup's probe, a member's readdir, the union
+// open's snapshot; and a death pending ends the holder search the same way.
+static struct Proc      *g_un_p;
+static struct Spoor     *g_un_pt;
+static struct Spoor     *g_un_hit;
+static int               g_un_err;
+static int               g_un_walks;
+static struct test_dying g_un_thread;
+
+static void un_dying_holding(void *arg) {
+    (void)arg;
+    g_fix_walk_calls = 0;
+    g_un_hit   = stalk_union_member_holding(g_un_p, g_un_pt, "shared", &g_un_err);
+    g_un_walks = g_fix_walk_calls;
+}
+
+static long un_count_entries(const u8 *buf, s64 got, u64 *q2) {
+    long n = 0;
+    u64 qp = 0, ck = 0;
+    char nm[64];
+    while (got > 0 && urd_entry(buf, (long)got, (int)n, &qp, &ck, nm, sizeof(nm)) > 0) {
+        if (n == 2 && q2) *q2 = qp;
+        n++;
+    }
+    return n;
+}
+
+void test_stalk_union_note_ends_the_search(void) {
+    static struct Proc p;               // not this frame: a walker the test cannot reap reads it
+    struct Spoor *root = cross_setup(&p);
+    TEST_ASSERT(root != NULL && p.territory != NULL, "cross_setup");
+    struct Spoor *um1 = stalk(&p, root, "um1",  3, STALK_WALK,  0);
+    struct Spoor *um2 = stalk(&p, root, "um2",  3, STALK_WALK,  0);
+    struct Spoor *pt  = stalk(&p, root, "umpt", 4, STALK_MOUNT, 0);
+    TEST_ASSERT(um1 && um2 && pt, "resolve um1 + um2 + umpt");
+    // MREPL, so no covered member: the union is exactly um1, then um2.
+    TEST_EXPECT_EQ(mount(p.territory, um1, pt, MREPL), 0, "um1 MREPL umpt");
+    TEST_EXPECT_EQ(mount(p.territory, um2, pt, MAFTER | MCREATE), 0, "um2 MAFTER|MCREATE umpt");
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t != NULL && !t->note_call_unwound, "a test thread's call has no mark");
+    struct Spoor *q = stalk(&p, root, "umpt", 4, STALK_OPEN, 0);   // for the readdir arms
+
+    for (u32 i = 0; i < 2; i++) {
+        bool noted = i == 0;
+        g_fix_err_marks = noted;
+        walk_reason_set("shared", 22, -T_E_INTR, 0);    // um1's "shared" is refused: EINTR
+
+        g_fix_walk_calls = 0;
+        int eh = 0;
+        struct Spoor *h = stalk_union_member_holding(&p, pt, "shared", &eh);
+        int hw = g_fix_walk_calls;
+        t->note_call_unwound = false;                  // what the EL0-return tail clears
+        u64 hq = h ? h->qid.path : 0;
+        if (h) spoor_clunk(h);
+
+        int ec = 0;
+        struct Spoor *c = stalk_err(&p, root, "umpt/shared", 11, STALK_WALK, 0, &ec);
+        t->note_call_unwound = false;
+        u64 cq = c ? c->qid.path : 0;
+        if (c) spoor_clunk(c);
+
+        int hc = stalk_union_has_child(&p, um1, "shared", 6);
+        t->note_call_unwound = false;
+
+        t->note_call_unwound = noted;                  // a call a note has ended already
+        g_fix_walk_calls = 0;
+        int hp = stalk_union_has_child(&p, um1, "only1", 5);
+        int hpw = g_fix_walk_calls;
+        t->note_call_unwound = false;
+
+        u8  buf[512];
+        u64 q2 = 0;
+        g_fix_readdir_calls = 0;
+        s64 gd = q ? union_readdir_run(&p, q, buf, (long)sizeof(buf), 0) : -1;
+        int rdd = g_fix_readdir_calls;
+        t->note_call_unwound = false;
+        long nd = un_count_entries(buf, gd, &q2);
+
+        walk_reason_clear();
+        g_fix_readdir_err_qid = 22;                    // um1's own listing is refused
+        g_fix_readdir_calls = 0;
+        s64 gr = q ? union_readdir_run(&p, q, buf, (long)sizeof(buf), 0) : -1;
+        int rdr = g_fix_readdir_calls;
+        t->note_call_unwound = false;
+        g_fix_readdir_err_qid = 0;
+        long nr = un_count_entries(buf, gr, NULL);
+
+        g_fix_stat_err_qid = 25;                       // um2's search check is refused
+        int eo = 0;
+        struct Spoor *o = stalk_err(&p, root, "umpt", 4, STALK_OPEN, 0, &eo);
+        t->note_call_unwound = false;
+        g_fix_stat_err_qid = 0;
+        int on = (o && o->union_snap) ? o->union_snap->n : -1;
+        if (o) spoor_clunk(o);
+
+        g_fix_walk0_fail_qid = 25;                     // um2, the last member, cannot be crossed
+        int ex = 0;
+        struct Spoor *x = stalk_union_create_member(&p, pt, &ex);
+        t->note_call_unwound = false;
+        if (x) spoor_clunk(x);
+        int e2 = 0;
+        struct Spoor *h2 = stalk_union_member_holding(&p, pt, "only2", &e2);
+        t->note_call_unwound = false;
+        if (h2) spoor_clunk(h2);
+        int c2e = 0;
+        struct Spoor *c2 = stalk_err(&p, root, "umpt/only2", 10, STALK_WALK, 0, &c2e);
+        t->note_call_unwound = false;
+        if (c2) spoor_clunk(c2);
+        g_fix_walk0_fail_qid = 0;
+        g_fix_err_marks = false;
+
+        TEST_ASSERT(q != NULL, "the union opens");
+        if (noted) {
+            TEST_ASSERT(h == NULL, "a caught note in um1's walk ends the holder search");
+            TEST_EXPECT_EQ(eh, T_E_INTR, "with EINTR");
+            TEST_EXPECT_EQ(hw, 1, "um2 is never walked");
+            TEST_ASSERT(c == NULL, "the path walk ends too");
+            TEST_EXPECT_EQ(ec, T_E_INTR, "with EINTR");
+            TEST_EXPECT_EQ(hc, -T_E_INTR, "the dedup probe answers EINTR");
+            TEST_EXPECT_EQ(hp, -T_E_INTR, "a probe in a call a note has ended answers EINTR");
+            TEST_EXPECT_EQ(hpw, 0, "and walks nothing");
+            TEST_EXPECT_EQ(nd, 2l, "the listing stops at the probe: um1's two entries");
+            TEST_EXPECT_EQ(rdd, 3, "and reads no member after it: um1 to its end, um2 once");
+            TEST_EXPECT_EQ(gr, -(s64)T_E_INTR, "a refused member listing ends the readdir: EINTR");
+            TEST_EXPECT_EQ(rdr, 1, "um2 is never read");
+            TEST_ASSERT(o == NULL, "a refused member's search check fails the union open");
+            TEST_EXPECT_EQ(eo, T_E_INTR, "with EINTR");
+            TEST_ASSERT(x == NULL, "the create target's cross failed");
+            TEST_EXPECT_EQ(ex, T_E_INTR, "a caught note in the create target's cross answers EINTR");
+            TEST_ASSERT(h2 == NULL && c2 == NULL, "um2 holds only2 but could not be crossed");
+            TEST_EXPECT_EQ(e2, T_E_INTR, "the last member's cross ends the holder search: EINTR");
+            TEST_EXPECT_EQ(c2e, T_E_INTR, "and the path walk: EINTR");
+        } else {
+            TEST_EXPECT_EQ(hq, (u64)25, "CONTROL: um1 refused on its own: um2 holds shared");
+            TEST_EXPECT_EQ(hw, 2, "CONTROL: both members walked");
+            TEST_EXPECT_EQ(cq, (u64)26, "CONTROL: the path walk finds um2's shared");
+            TEST_EXPECT_EQ(hc, 0, "CONTROL: the probe reads as absent");
+            TEST_EXPECT_EQ(hp, 1, "CONTROL: a probe in a call no note ended walks: um1 holds only1");
+            TEST_EXPECT_EQ(hpw, 1, "CONTROL: one walk");
+            TEST_EXPECT_EQ(nd, 4l, "CONTROL: the listing goes on, um2's shared listed too");
+            TEST_EXPECT_EQ(q2, (u64)26, "CONTROL: the third entry is um2's shared");
+            TEST_EXPECT_EQ(rdd, 4, "CONTROL: both members read to their end");
+            TEST_EXPECT_EQ(nr, 1l, "CONTROL: um1's listing skipped: um2's only2 alone");
+            TEST_EXPECT_EQ(rdr, 3, "CONTROL: um1 refused once, um2 read to its end");
+            TEST_EXPECT_EQ(on, 1, "CONTROL: the open skips um2: one member");
+            TEST_ASSERT(x == NULL, "CONTROL: the create target's cross failed");
+            TEST_EXPECT_EQ(ex, T_E_IO, "CONTROL: the cross's own failure answers EIO");
+            TEST_ASSERT(h2 == NULL && c2 == NULL, "CONTROL: um2 could not be crossed");
+            TEST_EXPECT_EQ(e2, T_E_IO, "CONTROL: the holder search answers EIO, not absent");
+            TEST_EXPECT_EQ(c2e, T_E_IO, "CONTROL: the path walk the same");
+        }
+    }
+
+    // A death pending: the holder search walks no member. Control, one variable away
+    // (the same refusal, no death): um2 holds shared.
+    walk_reason_set("shared", 22, -T_E_IO, 0);
+    int ek = 0;
+    g_fix_walk_calls = 0;
+    struct Spoor *hk = stalk_union_member_holding(&p, pt, "shared", &ek);
+    int kw = g_fix_walk_calls;
+    u64 kq = hk ? hk->qid.path : 0;
+    if (hk) spoor_clunk(hk);
+    g_un_p = &p; g_un_pt = pt; g_un_hit = NULL; g_un_err = 0; g_un_walks = -1;
+    bool started = test_dying_start(&g_un_thread, un_dying_holding, NULL, /*dead_now=*/true);
+    if (started) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_un_thread));
+        if (test_dying_done(&g_un_thread)) test_dying_reap(&g_un_thread);
+    }
+    walk_reason_clear();
+    bool settled = !g_un_thread.proc;           // a walker still running keeps all it walks
+    bool dhit = settled && g_un_hit != NULL;
+    if (settled) {
+        if (g_un_hit) spoor_clunk(g_un_hit);
+        if (q) spoor_clunk(q);
+        territory_unref(p.territory);
+        spoor_clunk(um1); spoor_clunk(um2); spoor_clunk(pt);
+        spoor_unref(root);
+    }
+
+    TEST_EXPECT_EQ(kq, (u64)25, "CONTROL: no death: um1 refused, um2 holds shared");
+    TEST_EXPECT_EQ(kw, 2, "CONTROL: both members walked");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_ASSERT(settled, "the walker was reaped");
+    TEST_ASSERT(!dhit, "a death pending ends the holder search");
+    TEST_EXPECT_EQ(g_un_err, T_E_INTR, "with EINTR");
+    TEST_EXPECT_EQ(g_un_walks, 0, "no member walked");
+}

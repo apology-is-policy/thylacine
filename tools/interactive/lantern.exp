@@ -221,8 +221,8 @@ lc_pass "lantern(f): the presentation paints a slide, advances on a keystroke to
 # but the console still takes them in a byte at a time, so a presenter that
 # reads past its quit key fails here only when its read sees more than the q:
 # the usual case, not a certainty. Three rounds make a miss need three lucky
-# reads. A swallowed head leaves the shell a mangled line it cannot run, and an
-# interactive ut prints nothing for that, so each round then asks for $status
+# reads. A swallowed head leaves the shell a mangled line it cannot run, for
+# which ut prints its own error alone, so each round then asks for $status
 # under a second tag: that tag arriving first is the red, at once, where waiting
 # for the first tag alone would only time out.
 proc lantern_ahead {i} {

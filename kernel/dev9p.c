@@ -13,13 +13,15 @@
 #include <thylacine/dev9p.h>
 #include <thylacine/cons.h>
 #include <thylacine/notes.h>   // thread_death_reaches: may the clunk wait
-#include <thylacine/proc.h>    // G-2: the mapping Proc's vma_lock + pid
+#include <thylacine/proc.h>    // G-2: the mapping Proc's as->lock + pid
 #include <thylacine/rendez.h>
 #include <thylacine/sched.h>   // sched() -- the wb single-flight yield-wait
 #include <thylacine/thread.h>  // G-2: current_thread for the clunk-unmap pid match
 #include <thylacine/page.h>
 #include <thylacine/path.h>
 #include <thylacine/spoor.h>
+#include <thylacine/extinction.h>
+#include <thylacine/image.h>   // image_cache_reclaim_dev: the reclaim's images
 #include <thylacine/syscall.h>
 #include <thylacine/visibility.h>
 #include <thylacine/weft.h>
@@ -39,7 +41,8 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p;
 // be allocated -- comes back -P9_E_AGAIN with the fid still bound, and goes to
 // the closer through the session's owner. A fid still held by a live session
 // after that is a leak, reported; on a dead session it died with the session,
-// and a fid that was never bound (a failed walk's) had nothing to leak.
+// and a fid that was never bound (a failed walk's) had nothing to leak. A walk
+// that waits for that Tclunk is told that none is coming.
 // A thread no kill can pull out of a wait -- a kernel thread, an exit close --
 // never waits for the server here: where the clunk would wait for a tag or
 // for room in the request ring, the fid goes to the closer (ARCH 8.8.1.1).
@@ -48,6 +51,7 @@ static void dev9p_clunk_settle(struct p9_client *cl, struct p9_attached *owner,
     if (rc == 0) return;
     if (rc == -P9_E_AGAIN && owner && p9_attached_defer_clunk(owner, fid) == 0)
         return;
+    p9_client_fid_unqueue(cl, fid);
     if (p9_client_fid_held(cl, fid)) p9_clunk_refused(fid, rc);
 }
 
@@ -59,7 +63,7 @@ static void dev9p_clunk_fid(struct p9_client *cl, struct p9_attached *owner,
     dev9p_clunk_settle(cl, owner, fid, rc);
 }
 
-// A last reference's clunk (Dev.close): it can fall on any thread, so it never
+// A closing Spoor's clunk (Dev.close, at its last hold): it can fall on any thread, so it never
 // waits, even where a kill could end the wait.
 static void dev9p_close_clunk(struct p9_client *cl, struct p9_attached *owner,
                               u32 fid) {
@@ -96,6 +100,13 @@ static struct dev9p_priv *priv_alloc(struct p9_client *client, u32 fid,
     return p;
 }
 
+// A priv never published: its session reference goes, then the priv.
+static void priv_discard(struct dev9p_priv *p) {
+    if (p->attached_owner) p9_attached_unref(p->attached_owner);
+    p->magic = 0;
+    kfree(p);
+}
+
 static struct dev9p_priv *priv_of(struct Spoor *c) {
     if (!c) return NULL;
     if (c->dc != DEV9P_DC) return NULL;
@@ -119,10 +130,35 @@ bool dev9p_spoor_remote(struct Spoor *c) {
 // Vote 114: a session is versioned content once its server has proven it the
 // way the Larder already requires (the L1e latch, set by an answered
 // Twalkgetattr). Before that, and for every server that never answers one
-// (netd, ptyfs, a Haul export), a mapping is private.
+// (netd, ptyfs, a Haul export), a mapping is private. So is one made through
+// an open that can stage (vote M29): its read serves staged bytes the server
+// may yet refuse. wb_eligible is fixed before the open is published.
 static bool dev9p_content_versioned(struct Spoor *c) {
     struct dev9p_priv *p = priv_of(c);
-    return p && p->client && __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED);
+    return p && p->client && !p->wb_eligible &&
+           __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED);
+}
+
+// Only the image cache holds the open now (ARCH 21.12 part 7), so every fid it
+// holds is the kernel's: its own, those a lock or a Loom registration bound,
+// and, once nothing else holds the run's base, the base's. Neither co_ fid can
+// be bound after this: binding one takes a reference.
+static void dev9p_handover(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    if (!p || !p->client) return;
+    // The holder registry waits for a holder whose last reference has gone, since
+    // its close follows. A kept one's does not: content_versioned refuses it.
+    if (p->wb_eligible) extinction("dev9p: the image cache keeps an open that can stage");
+    if (p->fid_owned) (void)p9_client_fid_keep(p->client, p->fid);
+    if (!p->cached_open) return;
+    u32 rfid = __atomic_load_n(&p->co_rfid, __ATOMIC_ACQUIRE);
+    u32 kfid = __atomic_load_n(&p->co_kfid, __ATOMIC_ACQUIRE);
+    if (rfid != P9_NOFID) (void)p9_client_fid_keep(p->client, rfid);
+    if (kfid != P9_NOFID) (void)p9_client_fid_keep(p->client, kfid);
+    if (p->co_start) {
+        p->co_start_kept = true;
+        spoor_keep(p->co_start);
+    }
 }
 
 void dev9p_stamp_origin(struct Spoor *root, const struct Spoor *transport) {
@@ -196,12 +232,13 @@ s64 dev9p_open_errno(struct Spoor *c) {
 // learns the class instead of "something broke". Anything outside the window is
 // a 9P-client-layer bug rather than a server verdict -> EIO.
 //
-// Note what does NOT need a registry entry: a server errno with no T_E_* name
-// (EISDIR 21, ENOTEMPTY 39, EXDEV 18, ...) crosses BY VALUE. pouch's
-// __syscall_ret and libthyla-rs's Error::from_syscall_return both map numerically,
-// so the motivating cases (unlink-a-directory, rmdir-a-non-empty-directory)
-// reach userspace correctly with no ABI append at all. Only errnos the KERNEL
-// originates need to be named in the registry.
+// Note what does NOT need a registry entry: a server errno crosses BY VALUE,
+// named or not (ENOTEMPTY 39 has no T_E_* name). pouch's __syscall_ret and
+// libthyla-rs's Error::from_syscall_return both map numerically, so the
+// motivating cases (unlink-a-directory, rmdir-a-non-empty-directory) reached
+// userspace correctly with no ABI append at all. Only errnos the KERNEL
+// originates need a name in the registry; a server's (EROFS, EFBIG) gets one
+// only so userspace can say it in words.
 static int dev9p_wire_errno(int rc) {
     if (rc == -T_E_PERM) return -T_E_ACCES;
     return (rc <= -2 && rc >= -4095) ? rc : -T_E_IO;
@@ -209,105 +246,31 @@ static int dev9p_wire_errno(int rc) {
 
 // -- G2: the dir-fid cache (docs/FID-LIFECYCLE-DESIGN.md section 4) ------------
 //
-// The table lives on p9_client (per-session, like the Larder); ALL policy is
-// here. Parked entries hold walk-fresh (never-opened) DIRECTORY fids keyed by
-// qid.path. Ownership is exclusive at every step: take() removes the entry
-// (one Spoor per live fid -- I-11); put() parks a fid the closing priv OWNED
-// and stops owning (the clunk is elided, not deferred); any dedup/evict/drop
-// victim is returned for the CALLER to clunk OUTSIDE the leaf lock. Parked
-// fids die with the session (no destroy-time wire teardown -- the session
-// close unbinds every fid server-side).
+// The table lives on p9_client (per-session, like the Larder;
+// p9_client_dirfid_*); ALL policy is here. Parked entries hold walk-fresh
+// (never-opened) DIRECTORY fids keyed by qid.path. Ownership is exclusive at
+// every step: a take removes the entry (one Spoor per live fid -- I-11); a put
+// parks a fid the closing priv OWNED and stops owning (the clunk is elided, not
+// deferred). An entry is stamped with the Larder epoch read before its fid was
+// found good: one from before a forget may name an object an op with no owner
+// removed, so it is no answer and is clunked. A drop is the reuse-hazard defense
+// (create at a possibly-reused ino, rmdir, a rename-replace victim): the fid
+// references a dead inode, and a fresh walk re-resolving a REUSED qid.path would
+// otherwise be served a fid for the WRONG object. Parked fids die with the
+// session (no destroy-time wire teardown -- the session close unbinds every fid
+// server-side).
 
-// Take: remove + return the parked fid for `qid_path`, or -1. An entry from
-// before a Larder forget may name an object an op with no owner removed: it is
-// no answer, and goes to *stale for the caller to clunk.
-static s64 dirfid_take(struct p9_client *cl, u64 qid_path, s64 *stale) {
-    struct p9_dirfid_cache *dc = &cl->dirfid;
-    u64 epoch = larder_epoch(&cl->larder);
-    s64 fid = -1;
-    *stale = -1;
-    spin_lock(&dc->lock);
-    for (u32 i = 0; i < P9_DIRFID_ENTRIES; i++) {
-        if (dc->e[i].valid && dc->e[i].qid_path == qid_path) {
-            dc->e[i].valid = false;
-            if (dc->e[i].epoch == epoch) {
-                fid = (s64)dc->e[i].fid;
-                dc->takes++;
-            } else {
-                *stale = (s64)dc->e[i].fid;
-                dc->drops++;
-            }
-            break;
-        }
-    }
-    spin_unlock(&dc->lock);
-    return fid;
-}
-
-// Park: insert {qid_path, fid}, at the Larder epoch read before the fid was found
-// good. Returns a fid the CALLER must clunk (the incoming on dedup, an evicted
-// victim on overflow, a resident from before a forget), or -1.
-static s64 dirfid_put(struct p9_client *cl, u64 qid_path, u32 fid, u64 epoch) {
-    struct p9_dirfid_cache *dc = &cl->dirfid;
-    s64 clunk = -1;
-    s32 free_i = -1;
-    spin_lock(&dc->lock);
-    for (u32 i = 0; i < P9_DIRFID_ENTRIES; i++) {
-        if (dc->e[i].valid) {
-            if (dc->e[i].qid_path == qid_path) {
-                // Already parked: keep the resident (fids do not age), clunk
-                // the incoming. A resident from before a forget gives way.
-                s64 out = (s64)fid;
-                if (dc->e[i].epoch != epoch) {
-                    out = (s64)dc->e[i].fid;
-                    dc->e[i].fid   = fid;
-                    dc->e[i].epoch = epoch;
-                    dc->drops++;
-                } else {
-                    dc->dedup_clunks++;
-                }
-                spin_unlock(&dc->lock);
-                return out;
-            }
-        } else if (free_i < 0) {
-            free_i = (s32)i;
-        }
-    }
-    if (free_i < 0) {
-        u32 v = dc->hand;
-        dc->hand = (v + 1u) % P9_DIRFID_ENTRIES;
-        clunk = (s64)dc->e[v].fid;
-        dc->evict_clunks++;
-        free_i = (s32)v;
-    }
-    dc->e[free_i].qid_path = qid_path;
-    dc->e[free_i].fid      = fid;
-    dc->e[free_i].epoch    = epoch;
-    dc->e[free_i].valid    = true;
-    dc->donates++;
-    spin_unlock(&dc->lock);
-    return clunk;
-}
-
-// Drop (the reuse-hazard defense): remove the parked fid for `qid_path`
-// (create at a possibly-reused ino / rmdir / rename-replace victim). Returns
-// the fid for the caller to clunk, or -1. The fid MUST be clunked -- it
-// references a stale or deleted inode, and a fresh walk re-resolving a REUSED
-// qid.path would otherwise be served a fid for the WRONG (dead) object.
-static s64 dirfid_drop(struct p9_client *cl, u64 qid_path) {
-    struct p9_dirfid_cache *dc = &cl->dirfid;
-    s64 fid = -1;
-    spin_lock(&dc->lock);
-    for (u32 i = 0; i < P9_DIRFID_ENTRIES; i++) {
-        if (dc->e[i].valid && dc->e[i].qid_path == qid_path) {
-            dc->e[i].valid = false;
-            fid = (s64)dc->e[i].fid;
-            dc->drops++;
-            break;
-        }
-    }
-    spin_unlock(&dc->lock);
-    return fid;
+// Reclaim (ARCH 21.12 part 7): the idle images first, since closing one may park
+// the directory it was opened from; then every parked fid leaves the table. Each
+// Tclunk goes out in the walk's class, a dying caller's to the closer.
+int dev9p_reclaim(struct p9_client *cl, struct p9_attached *owner, bool exempt) {
+    if (!cl) return 0;
+    int closed = image_cache_reclaim_dev(dev9p.dc, cl->spoor_devno);
+    u32 fids[P9_DIRFID_ENTRIES];
+    u32 n = p9_client_dirfid_drain(cl, fids, exempt);
+    for (u32 i = 0; i < n; i++)
+        dev9p_clunk_settle(cl, owner, fids[i], p9_client_clunk_async_for(cl, fids[i], exempt));
+    return (int)n + closed;
 }
 
 // =============================================================================
@@ -393,7 +356,12 @@ u64 dev9p_wb_budget_used(void) {
     return __atomic_load_n(&g_wb_budget_used, __ATOMIC_RELAXED);
 }
 
+// The bias a test put on the budget, so the runner can take back what a failed
+// test left (round 9 F4).
+static s64 g_wb_test_budget_bias;
+
 void dev9p_wb_budget_bias_for_test(s64 n) {
+    __atomic_fetch_add(&g_wb_test_budget_bias, n, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_wb_budget_used, (u64)n, __ATOMIC_RELAXED);
 }
 #endif
@@ -489,6 +457,135 @@ static void wb_flush_wait(u64 *backoff) {
     if (*backoff < WB_FLUSH_WAIT_NS_MAX) *backoff *= 2;
 }
 
+// A refused run is reported as EIO unless the server refused for space (vote
+// M28, Linux's mapping_set_error): a server's EINTR or EAGAIN would tell the
+// caller to try again, and the retry would find nothing held and return 0.
+static int wb_refusal_errno(int err) {
+    return (err == -T_E_NOSPC || err == -T_E_DQUOT) ? err : -T_E_IO;
+}
+
+// One file (vote M31): the same number, and the same generation where both names
+// carry one.
+static bool wb_same(struct dev9p_fkey k, u64 path, bool has_gen, u64 gen) {
+    return k.path == path && (!k.has_gen || !has_gen || k.gen == gen);
+}
+
+// An open's name for its file: the one fixed where its fid was made.
+static struct dev9p_fkey wb_key_of(const struct dev9p_priv *p, u64 path) {
+    bool g = p->wb_name == DEV9P_WB_GEN;
+    return (struct dev9p_fkey){ .path = path, .has_gen = g, .gen = g ? p->wb_gen : 0,
+                                .unnamed = p->wb_name == DEV9P_WB_FAILED ||
+                                           p->wb_name == DEV9P_WB_UNASKED };
+}
+
+// Whose serve a read, a fill or an fstat through a handle is (LARDER-DESIGN 13,
+// votes M34 and M34a): its file's generation; by number on a server that reports
+// none, and for a directory with no name; else a plain file with no name, which
+// no own page or attribute answers.
+static struct larder_who wb_who_of(const struct dev9p_priv *p, const struct Spoor *c) {
+    if (p->wb_name == DEV9P_WB_GEN)
+        return (struct larder_who){ .kind = LARDER_WHO_GEN, .gen = p->wb_gen };
+    if (p->wb_name == DEV9P_WB_NONE || (c->qid.type & QTDIR))
+        return (struct larder_who){ .kind = LARDER_WHO_NUMBER };
+    return (struct larder_who){ .kind = LARDER_WHO_UNNAMED };
+}
+
+// A name a holder can register under: a generation, or a server that has none.
+static bool wb_named(const struct dev9p_priv *p) {
+    return p->wb_name == DEV9P_WB_GEN || p->wb_name == DEV9P_WB_NONE;
+}
+
+// A session that stages (loose and cacheable) names every plain file it opens
+// (vote M33); a strict one keeps nothing to name against.
+static bool wb_session_names(const struct p9_client *cl) {
+    return cl->loose && __atomic_load_n(&cl->cacheable, __ATOMIC_RELAXED);
+}
+
+// What a Tgetattr asking GEN answered, for write-behind and the file locks alike.
+// Before the priv is published.
+static void wb_name_from_attr(struct dev9p_priv *p, const struct p9_attr *a) {
+    if (a->valid & P9_GETATTR_GEN) {
+        p->wb_gen  = a->gen;
+        p->wb_name = DEV9P_WB_GEN;
+        __atomic_store_n(&p->lock_gen, a->gen, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->lock_ident, (u8)DEV9P_IDENT_GEN, __ATOMIC_RELEASE);
+    } else {
+        p->wb_name = DEV9P_WB_NONE;
+        __atomic_store_n(&p->lock_ident, (u8)DEV9P_IDENT_NONE, __ATOMIC_RELEASE);
+    }
+}
+
+static void t_stat_from_p9_attr(struct t_stat *out, const struct p9_attr *attr,
+                                const struct p9_client *client);
+
+// Ask the generation of the file p's new fid names, once (votes M31, M33). A fid
+// that cannot learn it has no name; the file locks may still ask later. With
+// `fill` (a plain walk's, vote M36) the same request asks the basic attributes,
+// and the reply fills the Larder under the guard the attribute-returning walk
+// uses. The Tgetattr's answer goes back to the caller.
+static int wb_name_learn(struct dev9p_priv *p, u64 path, bool fill) {
+    struct larder *l = &p->client->larder;
+    u64 seq0 = larder_gen_snapshot(l);
+    struct p9_attr a;
+    int rc = p9_client_getattr(p->client, p->fid,
+                               fill ? (P9_GETATTR_BASIC | P9_GETATTR_GEN) : P9_GETATTR_GEN,
+                               &a);
+    if (rc != 0) {
+        p->wb_name = DEV9P_WB_FAILED;
+        return rc;
+    }
+    wb_name_from_attr(p, &a);
+    if (fill && (a.valid & P9_GETATTR_BASIC) == P9_GETATTR_BASIC && a.qid.path == path &&
+        __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED)) {
+        struct t_stat st;
+        t_stat_from_p9_attr(&st, &a, p->client);
+        larder_attr_install(l, seq0, path, a.qid.version, &st,
+                            (a.valid & P9_GETATTR_GEN) ? &a.gen : NULL);
+    }
+    return 0;
+}
+
+// The name a holder registered under, fixed before its entry was linked.
+static struct dev9p_fkey wb_holder_key(const struct dev9p_priv *p, u64 path) {
+    return (struct dev9p_fkey){ .path = path, .gen = p->wb_reg.gen,
+                                .has_gen = p->wb_reg.has_gen };
+}
+
+// A lost run (LARDER-DESIGN 12.6, votes M27, M30a) is recorded against the file
+// on its client, as Linux's errseq records a writeback error against the inode:
+// a refused run at its refusal, under the holder's wb_lock, and a closer's run
+// where its job gives it up. An open samples the file's record at its open, and
+// an fsync whose sample is behind the record reports it once. The table's lock
+// is a leaf: nothing is taken under it.
+static void wb_loss_record(struct p9_client *cl, struct dev9p_fkey k, int err) {
+    struct p9_wb_losses *t = &cl->wb_loss;
+    spin_lock(&t->lock);
+    struct p9_wb_loss *r = NULL;
+    for (u32 i = 0; i < P9_WB_LOSS_MAX && !r; i++) {
+        const struct p9_wb_loss *q = &t->rec[i];
+        if (q->seq && q->path == k.path && q->has_gen == k.has_gen &&
+            (!k.has_gen || q->gen == k.gen))
+            r = &t->rec[i];
+    }
+    // Else a free slot, else the oldest record, whose loss keeps only its
+    // console line.
+    for (u32 i = 0; i < P9_WB_LOSS_MAX && !r; i++)
+        if (!t->rec[i].seq) r = &t->rec[i];
+    if (!r) {
+        r = &t->rec[0];
+        for (u32 i = 1; i < P9_WB_LOSS_MAX; i++)
+            if (t->rec[i].seq < r->seq) r = &t->rec[i];
+    }
+    r->path    = k.path;
+    r->gen     = k.gen;
+    r->has_gen = k.has_gen;
+    r->err     = -wb_refusal_errno(err);
+    r->seen = false;
+    __atomic_store_n(&t->seq, t->seq + 1u, __ATOMIC_RELEASE);
+    r->seq  = t->seq;
+    spin_unlock(&t->lock);
+}
+
 static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
     u64 backoff = WB_FLUSH_WAIT_NS_MIN;
     while (p->wb_flushers != 0) {
@@ -504,6 +601,9 @@ static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
     bool inside_open = p->wb_known;
     p->wb_flushers++;
     spin_unlock(&p->wb_lock);
+    // The own install's guard (LARDER-DESIGN 13): a change whose drop comes
+    // before this snapshot reached the server before the run did.
+    u64 seq0 = larder_gen_snapshot(&p->client->larder);
 
     int err = wb_write_run(p->client, p->fid, off, total, buf);
     // Own-write invalidates move per-write -> per-FLUSH (fs_cache.tla
@@ -517,26 +617,24 @@ static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
     // content except the shared boundary page, which install_own extends
     // only when it is an OWN page ending exactly at our start; bytes outside
     // the run stay valid. Runs while wb_flushers > 0 (the frozen run pins
-    // wb_buf AND excludes same-file mutators -- the no-gen-guard premise). That
-    // premise is the open's: a flush past the last close (the anchor is gone)
-    // lands unordered with the file's later writers, so it drops as a failure
-    // does. Outside wb_lock (the larder lock is its own leaf; wb_lock never nests
-    // with it).
-    larder_attr_invalidate(&p->client->larder, qid_path);
+    // wb_buf AND excludes same-file stagers and this client's changes: a
+    // changing leg waits it out, or pinned the file before this open became the
+    // holder -- LARDER-DESIGN 12.6). The install's gen guard is the second layer:
+    // an event naming the file since the snapshot skips it and drops the file's
+    // pages (votes M24/M24a). The premise is the open's: a flush past the last
+    // close (the anchor is gone) lands unordered with the file's later writers,
+    // so it drops as a failure does. Outside wb_lock (the larder lock is its own
+    // leaf; wb_lock never nests with it).
     if (err || !inside_open) {
+        larder_attr_invalidate(&p->client->larder, qid_path);
         larder_page_invalidate(&p->client->larder, qid_path);
     } else {
-        u64 ps  = LARDER_PAGE_SIZE;
-        u64 end = off + (u64)total;
-        for (u64 idx = off / ps; idx <= (end - 1u) / ps; idx++) {
-            u64 s = idx * ps;
-            if (s < off) s = off;
-            u64 e2 = (idx + 1u) * ps;
-            if (e2 > end) e2 = end;
-            larder_page_install_own(&p->client->larder, qid_path, idx,
-                                    (u32)(s - idx * ps), buf + (s - off),
-                                    (u32)(e2 - s));
-        }
+        // The pages carry the name the holder registered under (vote M34).
+        struct dev9p_fkey hk = wb_holder_key(p, qid_path);
+        struct larder_who writer = { .kind = hk.has_gen ? LARDER_WHO_GEN : LARDER_WHO_NUMBER,
+                                     .gen  = hk.gen };
+        (void)larder_page_install_own_run(&p->client->larder, seq0, qid_path, off,
+                                          total, buf, &writer);
     }
 
     spin_lock(&p->wb_lock);
@@ -548,10 +646,14 @@ static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
         // next flusher; resending a landed prefix rewrites the same bytes.
         if (wb_note_cancelled(err) || thread_die_pending(current_thread()))
             return err;
-        if (p->wb_err == 0) p->wb_err = (int)(-(long)err);   // positive errno
+        int rep = wb_refusal_errno(err);
+        if (p->wb_err == 0) p->wb_err = -rep;   // positive errno
+        // Recorded for the file's other opens before the latch can be seen: a
+        // leg reads it under this lock (vote M30a).
+        wb_loss_record(p->client, wb_holder_key(p, qid_path), rep);
         p->wb_len   = 0;
         p->wb_known = false;
-        return err;
+        return rep;
     }
     u64 fend = off + (u64)total;
     if (p->wb_known && fend > p->wb_base) p->wb_base = fend;
@@ -573,6 +675,72 @@ static void wb_release_dead_locked(struct dev9p_priv *p) {
     p->wb_buf = NULL;
     p->wb_cap = 0;
 }
+
+// Under t's lock: the file's newest record, or NULL. Only a name with no
+// generation can match two (vote M31).
+static struct p9_wb_loss *wb_loss_find_locked(struct p9_wb_losses *t,
+                                              struct dev9p_fkey k) {
+    struct p9_wb_loss *best = NULL;
+    for (u32 i = 0; i < P9_WB_LOSS_MAX; i++) {
+        struct p9_wb_loss *r = &t->rec[i];
+        if (r->seq && wb_same(k, r->path, r->has_gen, r->gen) &&
+            (!best || r->seq > best->seq))
+            best = r;
+    }
+    return best;
+}
+
+// An open's sample: the record's sequence once some open has been told of it,
+// the one before while none has, so an open made after a loss nobody heard is
+// told too; 0 for a file with no record. A loss racing the open may be told to
+// it, as if the open came first.
+static u64 wb_loss_sample(struct p9_client *cl, struct dev9p_fkey k) {
+    struct p9_wb_losses *t = &cl->wb_loss;
+    if (__atomic_load_n(&t->seq, __ATOMIC_ACQUIRE) == 0) return 0;
+    u64 s = 0;
+    spin_lock(&t->lock);
+    const struct p9_wb_loss *r = wb_loss_find_locked(t, k);
+    if (r) s = r->seen ? r->seq : r->seq - 1u;
+    spin_unlock(&t->lock);
+    return s;
+}
+
+// The sample an open takes where it is made: by its name, or, with none, the
+// current sequence, so it is told only what is lost after it (vote M33).
+static u64 wb_open_sample(struct dev9p_priv *p, u64 path) {
+    if (p->wb_name == DEV9P_WB_FAILED)
+        return __atomic_load_n(&p->client->wb_loss.seq, __ATOMIC_ACQUIRE);
+    return wb_loss_sample(p->client, wb_key_of(p, path));
+}
+
+// fsync's report: the file's record, once, when this open's sample is behind it.
+// An open with no name marks nothing told: it may be a deleted file's (vote M35),
+// and the file's own later opens are told still (votes M27, M30a).
+static int wb_loss_report(struct dev9p_priv *p, struct dev9p_fkey k) {
+    struct p9_wb_losses *t = &p->client->wb_loss;
+    if (__atomic_load_n(&t->seq, __ATOMIC_ACQUIRE) == 0) return 0;
+    int rc = 0;
+    spin_lock(&t->lock);
+    struct p9_wb_loss *r = wb_loss_find_locked(t, k);
+    if (r && r->seq > p->wb_errseq) {
+        p->wb_errseq = r->seq;
+        if (!k.unnamed) r->seen = true;
+        rc           = -r->err;
+    }
+    spin_unlock(&t->lock);
+    return rc;
+}
+
+#ifdef KERNEL_TESTS
+void dev9p_wb_test_loss(struct p9_client *cl, u64 path, int err) {
+    wb_loss_record(cl, (struct dev9p_fkey){ .path = path }, err);
+}
+
+void dev9p_wb_test_loss_gen(struct p9_client *cl, u64 path, u64 gen, int err) {
+    wb_loss_record(cl, (struct dev9p_fkey){ .path = path, .gen = gen, .has_gen = true },
+                   err);
+}
+#endif // KERNEL_TESTS
 
 // The dev9p_write staging decision. Returns:
 //   > 0  -- staged (== count); no wire op, no invalidate (moved to flush)
@@ -685,9 +853,9 @@ static void wb_note_through(struct dev9p_priv *p, u64 offset, u32 accepted) {
 
 // fstat on the staging fd reports the patched size = max(server view, the
 // staged run's end) -- the Go buildid/truncate-gate fstats its own O_WRONLY
-// fd mid-open (#46). Path-stats via OTHER fids see the last-flushed state
-// (close-to-open-legal; the file is open-dirty). mtime stays the server's
-// (stale until the flush -- the documented writeback posture).
+// fd mid-open (#46). Every other stat of the file lands the run first
+// (wb_holder_flush, LARDER-DESIGN 12.6). mtime stays the server's (stale
+// until the flush -- the documented writeback posture).
 static void wb_patch_stat_size(struct dev9p_priv *p, struct t_stat *out) {
     if (!p->wb_eligible) return;
     spin_lock(&p->wb_lock);
@@ -696,6 +864,436 @@ static void wb_patch_stat_size(struct dev9p_priv *p, struct t_stat *out) {
         if (re > out->size) out->size = re;
     }
     spin_unlock(&p->wb_lock);
+}
+
+// =============================================================================
+// The file's holder (LARDER-DESIGN 12.6, vote M23): on one client a file's held
+// bytes are the client's, so another open's operation on the file lands them
+// first. One entry per client and file: the holder's, or past its last
+// reference the closer job carrying its run.
+// =============================================================================
+
+// A bucket lock guards its two chains, entries and pins, and the linked flag of
+// every entry and pin in them. It is taken before a holder's wb_lock and never
+// under one. The array starts zeroed, and a zeroed lock is unlocked
+// (SPIN_LOCK_INIT).
+#define WB_REG_BUCKETS 64u
+// A changing operation's pin (votes M24, M24a): from its leg until its wire
+// operation has answered and its drops are done, no open becomes the file's
+// holder. It lives on the operation's stack, and only its owner links or unlinks
+// it, so the owner reads `linked` without the lock.
+struct wb_pin {
+    struct wb_pin           *next;
+    const struct p9_client  *cl;
+    u64                      path;
+    u64                      gen;      // the file's name (vote M31)
+    bool                     has_gen;
+    bool                     linked;
+};
+struct wb_reg_bucket {
+    spin_lock_t          lock;
+    struct dev9p_wb_reg *head;
+    struct wb_pin       *pins;
+    u64                  seq;     // the last registration's order
+};
+static struct wb_reg_bucket g_wb_reg[WB_REG_BUCKETS];
+static u32 g_wb_reg_count;          // linked entries: the legs' fast path
+static u64 g_wb_holder_flushes;
+static u64 g_wb_leg_waits;
+
+#ifdef KERNEL_TESTS
+u64 dev9p_wb_holder_flushes(void) {
+    return __atomic_load_n(&g_wb_holder_flushes, __ATOMIC_RELAXED);
+}
+
+u32 dev9p_wb_holders(void) {
+    return __atomic_load_n(&g_wb_reg_count, __ATOMIC_RELAXED);
+}
+
+u64 dev9p_wb_leg_waits(void) {
+    return __atomic_load_n(&g_wb_leg_waits, __ATOMIC_RELAXED);
+}
+#endif // KERNEL_TESTS
+
+static struct wb_reg_bucket *wb_reg_bucket_of(const struct p9_client *cl, u64 path) {
+    u64 h = ((u64)(uintptr_t)cl >> 6) ^ (path * 0x9E3779B97F4A7C15ull);
+    h ^= h >> 32;
+    return &g_wb_reg[h & (u64)(WB_REG_BUCKETS - 1u)];
+}
+
+static struct dev9p_wb_reg *wb_reg_find_locked(struct wb_reg_bucket *b,
+                                               const struct p9_client *cl,
+                                               struct dev9p_fkey k) {
+    struct dev9p_wb_reg *e = b->head;
+    while (e && !(e->cl == cl && wb_same(k, e->path, e->has_gen, e->gen))) e = e->next;
+    return e;
+}
+
+// Under b's lock: the link that points at e.
+static struct dev9p_wb_reg **wb_reg_link_locked(struct wb_reg_bucket *b,
+                                                const struct dev9p_wb_reg *e) {
+    struct dev9p_wb_reg **pp = &b->head;
+    while (*pp && *pp != e) pp = &(*pp)->next;
+    if (*pp != e) extinction("dev9p: a registered holder missing from its bucket");
+    return pp;
+}
+
+static bool wb_pin_find_locked(struct wb_reg_bucket *b, const struct p9_client *cl,
+                               struct dev9p_fkey k) {
+    for (struct wb_pin *q = b->pins; q; q = q->next)
+        if (q->cl == cl && wb_same(k, q->path, q->has_gen, q->gen)) return true;
+    return false;
+}
+
+static void wb_pin_link_locked(struct wb_reg_bucket *b, struct wb_pin *pin,
+                               const struct p9_client *cl, struct dev9p_fkey k) {
+    pin->cl      = cl;
+    pin->path    = k.path;
+    pin->gen     = k.gen;
+    pin->has_gen = k.has_gen;
+    pin->next   = b->pins;
+    b->pins     = pin;
+    pin->linked = true;
+}
+
+static void wb_pin_unlink_locked(struct wb_reg_bucket *b, struct wb_pin *pin) {
+    struct wb_pin **pp = &b->pins;
+    while (*pp && *pp != pin) pp = &(*pp)->next;
+    if (*pp != pin) extinction("dev9p: a pin missing from its bucket");
+    *pp         = pin->next;
+    pin->next   = NULL;
+    pin->linked = false;
+}
+
+// The change has answered and dropped what it staled: an open may become the
+// holder again. A no-op for a pin never linked or already released.
+static void wb_unpin(struct wb_pin *pin) {
+    if (!pin || !pin->linked) return;
+    struct wb_reg_bucket *b = wb_reg_bucket_of(pin->cl, pin->path);
+    spin_lock(&b->lock);
+    wb_pin_unlink_locked(b, pin);
+    spin_unlock(&b->lock);
+}
+
+// A create- or OTRUNC-born open becomes the file's holder, or stays ineligible
+// and writes through when another open, or a closer job carrying a run, already
+// holds the file, or a changing operation's pin stands on it (12.6). `pin` is the
+// truncating open's own, released here either way, under the lock that decides.
+// Before c is published, so p's own fields take plain stores, the anchor among
+// them, before the entry is linked: a leg that finds the entry finds the anchor.
+static bool wb_register(struct dev9p_priv *p, struct Spoor *c, struct wb_pin *pin) {
+    u64 path = c->qid.path;
+    struct dev9p_fkey k = wb_key_of(p, path);
+    struct wb_reg_bucket *b = wb_reg_bucket_of(p->client, path);
+    if (pin && pin->linked && wb_reg_bucket_of(pin->cl, pin->path) != b)
+        wb_unpin(pin);
+    spin_lock(&b->lock);
+    if (pin && pin->linked) wb_pin_unlink_locked(b, pin);
+    if (wb_reg_find_locked(b, p->client, k) ||
+        wb_pin_find_locked(b, p->client, k)) {
+        spin_unlock(&b->lock);
+        return false;
+    }
+    p->wb_eligible   = true;
+    p->wb_known      = true;
+    p->wb_base       = 0;
+    p->wb_reg.cl     = p->client;
+    p->wb_reg.holder = p;
+    p->wb_reg.path   = path;
+    p->wb_reg.gen    = k.gen;
+    p->wb_reg.has_gen = k.has_gen;
+    p->wb_reg.seq    = ++b->seq;
+    p->wb_spoor      = c;
+    p->wb_reg.next   = b->head;
+    b->head          = &p->wb_reg;
+    __atomic_store_n(&p->wb_reg.linked, true, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_wb_reg_count, 1u, __ATOMIC_RELEASE);
+    spin_unlock(&b->lock);
+    return true;
+}
+
+// Leave the registry. Only e's owner calls it, and only once e can no longer
+// be linked by anyone else, so the unlocked look at `linked` is its own store.
+static void wb_reg_leave(struct dev9p_wb_reg *e) {
+    if (!__atomic_load_n(&e->linked, __ATOMIC_ACQUIRE)) return;
+    struct wb_reg_bucket *b = wb_reg_bucket_of(e->cl, e->path);
+    spin_lock(&b->lock);
+    if (e->linked) {
+        struct dev9p_wb_reg **pp = wb_reg_link_locked(b, e);
+        *pp     = e->next;
+        e->next = NULL;
+        __atomic_store_n(&e->linked, false, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&g_wb_reg_count, 1u, __ATOMIC_RELEASE);
+    }
+    spin_unlock(&b->lock);
+}
+
+// The holder leaves: at its last close once its run is gone, or at its last
+// reference when it holds none, before anything of the priv is torn down.
+static void wb_unregister(struct dev9p_priv *p) {
+    wb_reg_leave(&p->wb_reg);
+}
+
+#ifdef KERNEL_TESTS
+u32 dev9p_wb_pins(struct p9_client *cl, u64 path) {
+    struct wb_reg_bucket *b = wb_reg_bucket_of(cl, path);
+    u32 n = 0;
+    spin_lock(&b->lock);
+    for (struct wb_pin *q = b->pins; q; q = q->next)
+        if (q->cl == cl && q->path == path) n++;
+    spin_unlock(&b->lock);
+    return n;
+}
+
+static struct wb_pin       g_wb_test_pin;
+static struct dev9p_wb_reg g_wb_test_job;
+
+void dev9p_wb_test_pin(struct p9_client *cl, u64 path, bool on) {
+    if (on == g_wb_test_pin.linked) return;
+    struct wb_reg_bucket *b = on ? wb_reg_bucket_of(cl, path)
+                                 : wb_reg_bucket_of(g_wb_test_pin.cl, g_wb_test_pin.path);
+    spin_lock(&b->lock);
+    if (on) wb_pin_link_locked(b, &g_wb_test_pin, cl, (struct dev9p_fkey){ .path = path });
+    else    wb_pin_unlink_locked(b, &g_wb_test_pin);
+    spin_unlock(&b->lock);
+}
+
+static void wb_test_job_set(struct p9_client *cl, u64 path, bool has_gen, u64 gen, bool on) {
+    if (!on) {
+        wb_reg_leave(&g_wb_test_job);
+        return;
+    }
+    if (__atomic_load_n(&g_wb_test_job.linked, __ATOMIC_ACQUIRE)) return;
+    struct wb_reg_bucket *b = wb_reg_bucket_of(cl, path);
+    spin_lock(&b->lock);
+    g_wb_test_job.cl     = cl;
+    g_wb_test_job.holder = NULL;
+    g_wb_test_job.path   = path;
+    g_wb_test_job.gen    = gen;
+    g_wb_test_job.has_gen = has_gen;
+    g_wb_test_job.seq    = ++b->seq;
+    g_wb_test_job.next   = b->head;
+    b->head              = &g_wb_test_job;
+    __atomic_store_n(&g_wb_test_job.linked, true, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_wb_reg_count, 1u, __ATOMIC_RELEASE);
+    spin_unlock(&b->lock);
+}
+
+void dev9p_wb_test_job(struct p9_client *cl, u64 path, bool on) {
+    wb_test_job_set(cl, path, false, 0, on);
+}
+
+void dev9p_wb_test_job_gen(struct p9_client *cl, u64 path, u64 gen, bool on) {
+    wb_test_job_set(cl, path, true, gen, on);
+}
+
+// A test that fails with a holder registered leaks the open, and its entry
+// outlives the client it names: a fixture reinitialised at the same address
+// would find a holder. A pin is counted, and only the static test pin unlinked:
+// any other belongs to an operation still running, whose wb_unpin would find it
+// gone.
+u32 dev9p_wb_test_purge(struct p9_client *cl) {
+    u32 n = 0;
+    for (u32 i = 0; i < WB_REG_BUCKETS; i++) {
+        struct wb_reg_bucket *b = &g_wb_reg[i];
+        spin_lock(&b->lock);
+        struct dev9p_wb_reg **pp = &b->head;
+        while (*pp) {
+            struct dev9p_wb_reg *e = *pp;
+            if (e->cl != cl) { pp = &e->next; continue; }
+            *pp     = e->next;
+            e->next = NULL;
+            __atomic_store_n(&e->linked, false, __ATOMIC_RELEASE);
+            __atomic_fetch_sub(&g_wb_reg_count, 1u, __ATOMIC_RELEASE);
+            n++;
+        }
+        struct wb_pin **qq = &b->pins;
+        while (*qq) {
+            struct wb_pin *q = *qq;
+            if (q->cl == cl) n++;
+            if (q != &g_wb_test_pin || q->cl != cl) { qq = &q->next; continue; }
+            *qq       = q->next;
+            q->next   = NULL;
+            q->linked = false;
+        }
+        spin_unlock(&b->lock);
+    }
+    return n;
+}
+#endif // KERNEL_TESTS
+
+// Waiting out a run on its way to a closer (12.6), which no leg can flush: a
+// closer job carries it, or a holder whose last reference has gone is handing
+// it on. A closer retries a refused run for about a second and a hung server
+// holds it for as long as it likes, so the wait sleeps, doubling to a bound, on
+// every thread; a death or a caught note ends the sleep, and the operation does
+// not happen.
+static u64 g_wb_leg_sleeps;
+
+#ifdef KERNEL_TESTS
+u64 dev9p_wb_leg_sleeps(void) {
+    return __atomic_load_n(&g_wb_leg_sleeps, __ATOMIC_RELAXED);
+}
+
+static void (*g_wb_leg_window)(void *);
+static void  *g_wb_leg_window_arg;
+
+// Taken by exchange, by the leg or by the runner's release: exactly one of them.
+void dev9p_wb_test_leg_window(void (*fn)(void *), void *arg) {
+    g_wb_leg_window_arg = arg;
+    __atomic_store_n(&g_wb_leg_window, fn, __ATOMIC_RELEASE);
+}
+
+static void (*g_wb_report_window)(void *);
+static void  *g_wb_report_window_arg;
+
+void dev9p_wb_test_report_window(void (*fn)(void *), void *arg) {
+    g_wb_report_window_arg = arg;
+    __atomic_store_n(&g_wb_report_window, fn, __ATOMIC_RELEASE);
+}
+#endif // KERNEL_TESTS
+
+static int wb_leg_wait(u64 *backoff) {
+    struct Thread *t = current_thread();
+    if (thread_die_pending(t))        return -T_E_IO;
+    if (thread_caught_note_unwinds(t)) return -T_E_INTR;
+    __atomic_fetch_add(&g_wb_leg_waits, 1u, __ATOMIC_RELAXED);
+    struct Rendez r;
+    rendez_init(&r);
+    int sr = tsleep_noteintr(&r, wb_flush_wait_never, NULL, timer_now_ns() + *backoff);
+    if (*backoff < WB_FLUSH_WAIT_NS_MAX) *backoff *= 2;
+    if (sr == TSLEEP_INTR)     return -T_E_IO;
+    if (sr == TSLEEP_NOTEINTR) return -T_E_INTR;
+    if (sr == TSLEEP_TIMEDOUT) __atomic_fetch_add(&g_wb_leg_sleeps, 1u, __ATOMIC_RELAXED);
+    return 0;
+}
+
+// Before an open's operation on a plain file: land what the file's holder
+// holds. `self` is the operating open (NULL for a stat by name); the holder's own
+// operations land nothing here. A changing leg (a write, a truncating open, a
+// wstat, a Loom registration) passes its `pin`: it pins the file from its first
+// look until the caller's wb_unpin, after the change's wire operation and drops,
+// so no open becomes the holder in between (votes M24, M24a), the holder's own
+// change included (vote M26: its wire operation runs outside its wb_lock, and
+// its entry can leave meanwhile); another open's change also drops the holder's
+// anchor, so the holder's later writes go through. An observing leg passes NULL.
+// A strict client runs no leg: it never stages, and `loose` is fixed at attach.
+// 0: nothing was held. 1: a run was flushed -- landed, or dropped on a server
+// failure, which latched on the holder for its next write, fsync or last close
+// and is also put in *refused when the caller asks (vote M25), as is a refusal
+// that retired between this leg's look and its flush -- or a run on its way to a
+// closer was waited out. Negative: the operation must not go on, the pin is
+// released, and a run this leg flushed stays held for the next flusher --
+// -T_E_INTR when this thread's caught note cancelled the flush (flush(5): never
+// applied) or ended a wait, -T_E_IO when a death reached this thread.
+//
+// A key with a generation matches one entry at most (wb_register refuses a
+// second name the first could be). A key without one (an open with no name, a
+// server that reports none, a stat by name the Larder cannot name) matches
+// every holder at the number, any of which may hold its file's bytes, so the
+// leg visits each in turn, newest first; a changing one stops each staging
+// (vote M35a). An open with no name takes a refusal only from a holder with no
+// generation either (vote M35): one named by a generation is a file it cannot
+// know is its own. A wait, or a look that found more holders than it can carry,
+// looks again from the first holder it has not passed (registration order), so
+// the leg passes each holder once and ends.
+#define WB_LEG_VISIT_MAX 8u
+static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
+                           const struct dev9p_priv *self, struct wb_pin *pin,
+                           int *refused) {
+    if (!cl->loose) return 0;
+    u64 path = k.path;
+    bool changing = pin != NULL;
+    if (!changing && __atomic_load_n(&g_wb_reg_count, __ATOMIC_ACQUIRE) == 0)
+        return 0;
+    struct wb_reg_bucket *b = wb_reg_bucket_of(cl, path);
+    u64 backoff = WB_FLUSH_WAIT_NS_MIN;
+    u64 lim     = ~0ull;    // the entries not yet passed registered before this
+    int out     = 0;
+    for (;;) {
+        struct dev9p_priv *hs[WB_LEG_VISIT_MAX];
+        struct Spoor      *ss[WB_LEG_VISIT_MAX];
+        int                e0[WB_LEG_VISIT_MAX];
+        bool               hg[WB_LEG_VISIT_MAX];
+        u32  n    = 0;
+        bool wait = false;
+        bool more = false;
+        spin_lock(&b->lock);
+        if (pin && !pin->linked) wb_pin_link_locked(b, pin, cl, k);
+        for (struct dev9p_wb_reg *e = b->head; e; e = e->next) {
+            if (e->seq >= lim || e->cl != cl || !wb_same(k, e->path, e->has_gen, e->gen))
+                continue;
+            struct dev9p_priv *h = e->holder;
+            if (h && h == self) continue;
+            if (n == WB_LEG_VISIT_MAX) { more = true; lim = e->seq + 1u; break; }
+            if (!h) { wait = true; lim = e->seq + 1u; break; }  // a closer carries the run
+            spin_lock(&h->wb_lock);
+            bool held = h->wb_len || h->wb_flushers;
+            int  err0 = h->wb_err;
+            if (!held && changing && h->wb_known) {
+                h->wb_known = false;
+                wb_release_dead_locked(h);
+            }
+            spin_unlock(&h->wb_lock);
+            if (!held) continue;
+            // A Spoor whose last reference has gone is closing (spoor_tryref
+            // refuses it), and its dev9p_close hands the run to a job that
+            // takes this entry, under this lock.
+            if (!spoor_tryref(h->wb_spoor)) { wait = true; lim = e->seq + 1u; break; }
+            hs[n] = h;
+            ss[n] = h->wb_spoor;
+            e0[n] = err0;
+            hg[n] = e->has_gen;
+            n++;
+        }
+        spin_unlock(&b->lock);
+
+#ifdef KERNEL_TESTS
+        if (n > 0) {
+            void (*window)(void *) = __atomic_exchange_n(&g_wb_leg_window, NULL,
+                                                         __ATOMIC_ACQ_REL);
+            if (window) window(g_wb_leg_window_arg);
+        }
+#endif
+        int stop = 0;
+        for (u32 i = 0; i < n; i++) {
+            struct dev9p_priv *h = hs[i];
+            if (stop == 0) {
+                spin_lock(&h->wb_lock);
+                int rc = 0;
+                if (h->wb_len || h->wb_flushers) rc = wb_flush_locked(h, path);
+                else if (h->wb_err && !e0[i])    rc = -(h->wb_err);   // refused since the look
+                if (rc != 0 && wb_note_cancelled(rc))                  stop = -T_E_INTR;
+                else if (rc != 0 && thread_die_pending(current_thread())) stop = -T_E_IO;
+                if (changing && stop == 0) {
+                    h->wb_known = false;
+                    wb_release_dead_locked(h);
+                }
+                spin_unlock(&h->wb_lock);
+                __atomic_fetch_add(&g_wb_holder_flushes, 1u, __ATOMIC_RELAXED);
+                if (stop == 0) {
+                    out = 1;
+                    // The server refused the run.
+                    if (rc != 0 && refused && *refused == 0 && !(k.unnamed && hg[i]))
+                        *refused = rc;
+                }
+            }
+            spoor_clunk(ss[i]);  // may be the last reference: dev9p_close, which never waits
+        }
+        if (stop < 0) {
+            wb_unpin(pin);
+            return stop;
+        }
+        if (!wait && !more) return out;
+        if (wait) {
+            int wr = wb_leg_wait(&backoff);
+            if (wr < 0) {
+                wb_unpin(pin);
+                return wr;
+            }
+            out = 1;
+        }
+    }
 }
 
 // Map a 9P qid type to a Plan 9 QT* bit. The wire constants
@@ -760,6 +1358,7 @@ struct Spoor *dev9p_attach_client(struct p9_client *client, u32 root_fid) {
     // called EXACTLY ONCE per session (SYS_ATTACH_9P / SYS_ATTACH_9P_SRV ->
     // p9_attached_root_spoor, both single-mint), so one devno == one session.
     c->devno = spoor_next_devno();
+    client->spoor_devno = c->devno;
     // Root is always a directory; the qid path/vers come from the
     // server but at v1.0 we don't carry them at the Spoor layer (the
     // qid is meaningful per-walk via the Dev vtable). The cached qid
@@ -787,8 +1386,8 @@ int dev9p_client_fid(struct Spoor *c, struct p9_client **out_client, u32 *out_fi
     // Loom submit-time pin (I-30): resolve a registered dev9p Spoor to the
     // (client, fid) the engine dispatches an async op against. priv_of gates on
     // dc == DEV9P_DC + the priv magic, so a non-dev9p Spoor (devsrv conn,
-    // devramfs, ...) is rejected -- Loom rejects such a registered handle at
-    // submit. The returned client is valid only while the caller holds a ref on
+    // devramfs, ...) is rejected, and Loom registers none (a lookup at submit is
+    // its backstop). The returned client is valid only while the caller holds a ref on
     // `c`: a live dev9p Spoor implies a live client (dev9p's lifecycle invariant
     // -- the Spoor's own ops dereference the same pointer), and Loom holds an
     // independent spoor_ref pin across the op's lifetime.
@@ -804,6 +1403,7 @@ int dev9p_client_fid(struct Spoor *c, struct p9_client **out_client, u32 *out_fi
 }
 
 static int co_read_live(struct dev9p_priv *p);
+static int co_bind(struct dev9p_priv *p);
 
 int dev9p_loom_register(struct Spoor *c) {
     // A Loom op drives the fid straight to the wire, past every write-behind
@@ -813,23 +1413,38 @@ int dev9p_loom_register(struct Spoor *c) {
     // it.
     // wb_eligible stays set -- it gates the latch's report on write and fsync.
     struct dev9p_priv *p = priv_of(c);
-    // A ring's ops go to the server: a cached open reads through a read fid
-    // from now on.
-    if (p && p->cached_open) return co_read_live(p);
-    if (!p || !p->wb_eligible) return 0;
-    spin_lock(&p->wb_lock);
-    int fe = p->wb_err ? -(p->wb_err) : 0;
-    if (!fe && (p->wb_len || p->wb_flushers)) fe = wb_flush_locked(p, c->qid.path);
-    if (!fe) {                       // a failure leaves the priv as it was
-        p->wb_known = false;
-        wb_release_dead_locked(p);
+    if (!p) return 0;
+    bool plain = c->qid.type == 0;
+    // A ring's ops pass no holder leg (LARDER-DESIGN 12.6), so registering an
+    // open that is not the file's holder lands the holder's bytes and stops it
+    // staging; every registration pins the file until its drops are done, the
+    // holder's own included (vote M26).
+    struct wb_pin pin = { .linked = false };
+    if (plain) {
+        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), p, &pin, NULL);
+        if (lr < 0) return lr;
     }
-    spin_unlock(&p->wb_lock);
-    if (fe != 0) return fe;
-    // The flush installed the run's pages as our own; the ring's WRITEs bypass
-    // the Larder and would leave them stale for every opener of the file.
-    larder_page_invalidate(&p->client->larder, c->qid.path);
-    return 0;
+    int rc = 0;
+    if (p->cached_open) {
+        // A ring's ops go to the server: a cached open reads through a read fid
+        // from now on.
+        rc = co_read_live(p);
+    } else if (p->wb_eligible) {
+        spin_lock(&p->wb_lock);
+        rc = p->wb_err ? -(p->wb_err) : 0;
+        if (!rc && (p->wb_len || p->wb_flushers)) rc = wb_flush_locked(p, c->qid.path);
+        if (!rc) {                   // a failure leaves the priv as it was
+            p->wb_known = false;
+            wb_release_dead_locked(p);
+        }
+        spin_unlock(&p->wb_lock);
+    }
+    // A flush installed its run's pages as own pages -- this open's, or the
+    // holder's through the leg above -- and the ring's WRITEs bypass the Larder,
+    // which would leave them stale for every opener of the file (12.2).
+    if (rc == 0 && plain) larder_page_invalidate(&p->client->larder, c->qid.path);
+    wb_unpin(&pin);
+    return rc;
 }
 
 // =============================================================================
@@ -850,6 +1465,12 @@ static struct Spoor *dev9p_attach_spec(const char *spec) {
 
 // A server's ENOSYS or EOPNOTSUPP to the base op says the server is broken, not that
 // the kernel is missing a call: a Linux guest's T2 row reads ENOSYS as its own decline.
+_Static_assert(P9_E_NFILE == T_E_NFILE,
+               "a full fid table crosses dev9p's walk by value as ENFILE (ARCH 21.12)");
+_Static_assert(P9_E_NOMEM == T_E_NOMEM,
+               "a fid table that could not grow crosses dev9p's walk as ENOMEM (ARCH 21.12)");
+_Static_assert(P9_E_MFILE == T_E_MFILE,
+               "a walk past its Proc's fid share crosses dev9p's walk as EMFILE (ARCH 21.12)");
 static int dev9p_walk_reason(int rc) {
     return (rc == -T_E_NOSYS || rc == -T_E_OPNOTSUPP) ? -T_E_IO : rc;
 }
@@ -865,30 +1486,21 @@ static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
     if (nname < 0 || nname > (int)P9_MAX_WALK) { dev_walk_failed(-T_E_INVAL); return NULL; }
 
     // F3 close (P5-stratumd-stub-bringup audit): allocate the Walkqid
-    // carrier FIRST so a SLUB OOM here doesn't consume a fid number
-    // from the client's monotonic allocator. (The fid pool wrap-around
-    // is benign at v1.0 — the counter is monotonic over a u32 range —
-    // but the discipline of "consume resources in the order they can
-    // be released" is the right shape.)
+    // carrier FIRST, before the walk takes a fid slot: consume resources in
+    // the order they can be released.
     int max_qids = (nname == 0) ? 1 : nname;
     struct Walkqid *w = walkqid_alloc(max_qids);
     if (!w) { dev_walk_failed(-T_E_NOMEM); return NULL; }
 
-    // Allocate a fresh fid for the destination.
-    u32 new_fid = p9_client_alloc_fid(src_priv->client);
-    if (new_fid == P9_NOFID) {
-        dev_walk_failed(-T_E_MFILE);
-        walkqid_free(w);
-        return NULL;
-    }
-
-    // Issue the 9P walk. nname=0 → clone; nname>0 → walk path.
+    // Issue the 9P walk. nname=0 → clone; nname>0 → walk path. The walk takes
+    // the destination's number (ARCH 21.12 part 4).
+    u32 new_fid = P9_NOFID;
     int rc;
     if (nname == 0) {
         // Clone: walk with empty name list.
         u16 nwqid = 0;
         struct p9_qid qids[P9_MAX_WALK];
-        rc = p9_client_walk(src_priv->client, src_priv->fid, new_fid,
+        rc = p9_client_walk(src_priv->client, src_priv->fid, &new_fid,
                               0, NULL, NULL, &nwqid, qids);
         if (rc != 0) {
             dev_walk_failed(dev9p_walk_reason(rc));
@@ -911,7 +1523,7 @@ static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
         // Cast: const char ** → const u8 *const *. The codec
         // treats names as opaque bytes (it doesn't require NUL
         // termination — the explicit length arg defines extent).
-        rc = p9_client_walk(src_priv->client, src_priv->fid, new_fid,
+        rc = p9_client_walk(src_priv->client, src_priv->fid, &new_fid,
                               (u16)nname, (const u8 *const *)name,
                               lens, &nwqid, qids);
         if (rc != 0) {
@@ -956,10 +1568,40 @@ static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
         walkqid_free(w);
         return NULL;
     }
+    // A plain file the walk landed on, on a session that stages, is named before
+    // it is published (votes M31, M33, M36). A caught note or a death during the
+    // ask ends the walk, as every wait in a call does (ARCH 8.8.3); any other
+    // failure leaves the open unnamed.
+    if (nname > 0 && w->qid[w->nqid - 1].type == 0 &&
+        wb_session_names(new_priv->client)) {
+        int lr = wb_name_learn(new_priv, w->qid[w->nqid - 1].path, /*fill=*/true);
+        bool cancelled = lr != 0 && wb_note_cancelled(lr);
+        if (cancelled || (lr != 0 && thread_die_pending(current_thread()))) {
+            dev_walk_failed(cancelled ? -T_E_INTR : dev9p_walk_reason(lr));
+            dev9p_clunk_fid(src_priv->client, src_priv->attached_owner, new_fid);
+            priv_discard(new_priv);
+            walkqid_free(w);
+            return NULL;
+        }
+    }
     nc->aux = new_priv;
     nc->qid.path = (w->nqid > 0) ? w->qid[w->nqid - 1].path : c->qid.path;
     nc->qid.vers = (w->nqid > 0) ? w->qid[w->nqid - 1].vers : c->qid.vers;
     nc->qid.type = (w->nqid > 0) ? w->qid[w->nqid - 1].type : c->qid.type;
+    // A clone names its source's file, before it is published (votes M31, M33).
+    if (nname == 0) {
+        // The identity before its generation: the acquire orders the gen load after
+        // it, so a GEN seen here carries the generation published with it.
+        u8 ident = __atomic_load_n(&src_priv->lock_ident, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&new_priv->lock_gen,
+                         __atomic_load_n(&src_priv->lock_gen, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+        __atomic_store_n(&new_priv->lock_ident, ident, __ATOMIC_RELEASE);
+        new_priv->wb_gen  = src_priv->wb_gen;
+        new_priv->wb_name = src_priv->wb_name;
+    }
+    // A navigation handle's sample (votes M22a, M27); an open takes its own.
+    if (nc->qid.type == 0)
+        new_priv->wb_errseq = wb_open_sample(new_priv, nc->qid.path);
     w->spoor = nc;
     return w;
 }
@@ -1067,6 +1709,12 @@ static int dev9p_stat_native(struct Spoor *c, struct t_stat *out) {
         *out = p->co_stat;
         return 0;
     }
+    // LARDER-DESIGN 12.6: an fstat through an open that is not the file's
+    // holder lands what the holder holds first.
+    if (c->qid.type == 0) {
+        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), p, NULL, NULL);
+        if (lr < 0) return lr;
+    }
     struct larder *l = &p->client->larder;
     u64 key = c->qid.path;
     // L1e gate: the attr cache engages ONLY for a cacheable client (a proven
@@ -1080,7 +1728,8 @@ static int dev9p_stat_native(struct Spoor *c, struct t_stat *out) {
     // + fstat redundancy, the Larder's biggest cheap win. Close-to-open coherent
     // via the own-write invalidation on the mutation paths below.
     u64 seq0 = 0;
-    if (cacheable && larder_attr_serve(l, key, out, &seq0)) {
+    struct larder_who who = wb_who_of(p, c);
+    if (cacheable && larder_attr_serve_who(l, key, &who, out, &seq0)) {
         wb_patch_stat_size(p, out);
         co_patch_stat(p, out);
         return 0;
@@ -1133,10 +1782,13 @@ static int dev9p_stat_native(struct Spoor *c, struct t_stat *out) {
 _Static_assert(DEV_WALK_ATTRS_MAX == P9_MAX_WALK,
                "the vtable walk_attrs cap must equal the Twalkgetattr wire "
                "bound -- a resolver run must fit one wire op");
-static struct Walkqid *dev9p_walk_attrs(struct Spoor *c, struct Spoor *nc,
-                                        const char **name,
-                                        const size_t *name_lens,
-                                        int nname, struct t_stat *sts) {
+// `asked`: this pass follows a holder leg's flush (LARDER-DESIGN 12.6), so it
+// asks the server and passes no leg of its own.
+static struct Walkqid *walk_attrs_pass(struct Spoor *c, struct Spoor *nc,
+                                       const char **name,
+                                       const size_t *name_lens,
+                                       int nname, struct t_stat *sts,
+                                       bool asked) {
     struct dev9p_priv *src_priv = priv_of(c);
     if (!src_priv) { dev_walk_failed(-T_E_IO); return NULL; }
     if (src_priv->fid == P9_NOFID || src_priv->cached_open) {   // a cached open
@@ -1172,6 +1824,17 @@ static struct Walkqid *dev9p_walk_attrs(struct Spoor *c, struct Spoor *nc,
                               (const char *const *)name, name_lens, nname, sts,
                               &nres, &is_miss, &leaf_po)) {
             bool full = (!is_miss && nres == nname);
+            // A held leaf (12.6) lands first; the serve would answer from the
+            // attr the flush just dropped, so the walk asks the server.
+            if (full && nc == NULL && !leaf_po && !asked &&
+                sts[nname - 1].qid_type == 0) {
+                struct dev9p_fkey lk = { .path = sts[nname - 1].qid_path };
+                lk.has_gen = larder_attr_gen(&src_priv->client->larder, lk.path,
+                                             &lk.gen);
+                int lr = wb_holder_flush(src_priv->client, lk, NULL, NULL, NULL);
+                if (lr < 0) { dev_walk_failed(lr); return NULL; }
+                if (lr > 0) { asked = true; full = false; }
+            }
             // A perm_only leaf record serves ONLY the bind-form dir-fid
             // consume below (its consumer reads mode/uid/gid + qid, all
             // fresh); the query form must refetch (STALK_STAT and the
@@ -1208,10 +1871,14 @@ static struct Walkqid *dev9p_walk_attrs(struct Spoor *c, struct Spoor *nc,
                 // would exclude exactly that window's death events, leaning
                 // on the create/mkdir drop-hook backstop alone.
                 u64 g2gen = larder_gen_snapshot(&cl->larder);
-                s64 stale;
-                s64 cfid = dirfid_take(cl, sts[nname - 1].qid_path, &stale);
-                if (stale >= 0)
-                    dev9p_close_clunk(cl, src_priv->attached_owner, (u32)stale);
+                // The re-issued fid is this walk's, charged as its walk would
+                // be (ARCH 21.12 part 5); at the share it is clunked and the
+                // RPC below answers EMFILE.
+                s64 gone;
+                s64 cfid = p9_client_dirfid_take(cl, sts[nname - 1].qid_path,
+                                                 larder_epoch(&cl->larder), &gone);
+                if (gone >= 0)
+                    dev9p_close_clunk(cl, src_priv->attached_owner, (u32)gone);
                 if (cfid >= 0) {
                     struct Walkqid *sw = walkqid_alloc(nname);
                     if (sw) {
@@ -1254,27 +1921,18 @@ static struct Walkqid *dev9p_walk_attrs(struct Spoor *c, struct Spoor *nc,
         return NULL;
     }
 
-    // Bind form allocates the destination fid; query form sends P9_NOFID.
-    // A fid NUMBER consumed by a walk that then goes partial (never bound
-    // server-side) is abandoned, exactly like dev9p_walk's failure paths —
-    // benign under the monotonic-u32 allocator (numbers are never reused).
+    // Bind form takes the destination fid at the walk; query form sends
+    // P9_NOFID. A walk that goes partial bound nothing: new_fid stays
+    // P9_NOFID and its slot is free again.
     u32 new_fid = P9_NOFID;
-    if (nc) {
-        new_fid = p9_client_alloc_fid(src_priv->client);
-        if (new_fid == P9_NOFID) {
-            dev_walk_failed(-T_E_MFILE);
-            kfree(attrs);
-            walkqid_free(w);
-            return NULL;
-        }
-    }
 
     // L1c populate guard: capture the Larder gen BEFORE the RPC so a concurrent
     // own-write that invalidates during the walk skips our (now-stale) install.
     u64 wga_seq0 = larder_gen_snapshot(&src_priv->client->larder);
     u16 nwqid = 0;
     struct p9_qid qids[P9_MAX_WALK];
-    int rc = p9_client_walkgetattr(src_priv->client, src_priv->fid, new_fid,
+    int rc = p9_client_walkgetattr(src_priv->client, src_priv->fid,
+                                   nc ? &new_fid : NULL,
                                    P9_GETATTR_BASIC | P9_GETATTR_GEN, (u16)nname,
                                    (const u8 *const *)name, name_lens,
                                    &nwqid, qids, attrs);
@@ -1290,8 +1948,7 @@ static struct Walkqid *dev9p_walk_attrs(struct Spoor *c, struct Spoor *nc,
         // exactly what keeps them out (L1e, the cacheability gate). Latch it
         // for the session and hand the resolver the fallback sentinel -- this
         // is NOT a walk failure
-        // (nothing about the path was learned). The abandoned new_fid number
-        // is benign (monotonic allocator).
+        // (nothing about the path was learned). Nothing was bound.
         //
         // EOPNOTSUPP IS THE SECOND SPELLING, and this comment predicted it
         // before a server that used it existed: "a future foreign server
@@ -1353,7 +2010,12 @@ static struct Walkqid *dev9p_walk_attrs(struct Spoor *c, struct Spoor *nc,
     // stays non-cacheable, so its consuming reads are never page-cached. This runs
     // BEFORE any read of a walked file (a file is resolved via walk_attrs first),
     // so the gate is settled before the read path consults it. Monotonic false ->
-    // true; a benign one-word race (concurrent walks both latch true).
+    // true; a benign one-word race (concurrent walks both latch true). The latch
+    // also stands for this server's Tfsync committing the whole pool whichever
+    // fid carries it: dev9p_fsync syncs a loose cached open whose name is gone
+    // through the start it kept. A server that walks with Twalkgetattr but syncs
+    // only the fid's own file needs the explicit capability LARDER-DESIGN 3.3
+    // names.
     __atomic_store_n(&src_priv->client->cacheable, true, __ATOMIC_RELAXED);
 
     w->nqid = (int)nwqid;
@@ -1380,6 +2042,13 @@ static struct Walkqid *dev9p_walk_attrs(struct Spoor *c, struct Spoor *nc,
                               /*negative=*/false);
         prev_path = w->qid[i].path;
     }
+    // The leaf's name (vote M31): its generation, which this walk asked for.
+    struct dev9p_fkey leaf = { .path = 0 };
+    if (w->nqid == nname) {
+        leaf.path    = w->qid[nname - 1].path;
+        leaf.has_gen = (attrs[nname - 1].valid & P9_GETATTR_GEN) != 0;
+        leaf.gen     = leaf.has_gen ? attrs[nname - 1].gen : 0;
+    }
     kfree(attrs);
 
     // L1d negative populate: a PARTIAL walk (nwqid < nname, rc == 0) missed at
@@ -1390,6 +2059,20 @@ static struct Walkqid *dev9p_walk_attrs(struct Spoor *c, struct Spoor *nc,
     if ((int)nwqid < nname)
         larder_dentry_install(&src_priv->client->larder, wga_seq0, prev_path,
                               name[nwqid], name_lens[nwqid], 0, /*negative=*/true);
+
+    // 12.6: a stat by name of a file another open holds bytes of lands them and
+    // asks once more, so it reports the file after the flush. A bind gives back
+    // the fid it bound first. Bytes staged after the flush are concurrent.
+    if (!asked && w->nqid == nname && w->qid[nname - 1].type == 0) {
+        int lr = wb_holder_flush(src_priv->client, leaf, NULL, NULL, NULL);
+        if (lr != 0) {
+            if (nc)
+                dev9p_clunk_fid(src_priv->client, src_priv->attached_owner, new_fid);
+            walkqid_free(w);
+            if (lr < 0) { dev_walk_failed(lr); return NULL; }
+            return walk_attrs_pass(c, nc, name, name_lens, nname, sts, true);
+        }
+    }
 
     if (nc && w->nqid == nname) {
         // FULL walk: new_fid is bound server-side; install it into nc (the
@@ -1407,8 +2090,22 @@ static struct Walkqid *dev9p_walk_attrs(struct Spoor *c, struct Spoor *nc,
         // G2: the fid's birth gen is the pre-RPC snapshot -- an invalidation
         // event naming this qid DURING the walk already makes it unparkable.
         new_priv->fid_gen = wga_seq0;
+        // The fid's file is the walk's leaf: its generation names it (votes M31,
+        // M33; the file locks read the same). A reply without one is a server
+        // that reports none: write-behind names the file by its number, and the
+        // file locks ask later.
+        if (leaf.has_gen) {
+            new_priv->lock_gen   = leaf.gen;
+            new_priv->lock_ident = (u8)DEV9P_IDENT_GEN;
+        }
+        new_priv->wb_gen  = leaf.has_gen ? leaf.gen : 0;
+        new_priv->wb_name = leaf.has_gen ? (u8)DEV9P_WB_GEN : (u8)DEV9P_WB_NONE;
         nc->aux = new_priv;
         nc->qid = w->qid[w->nqid - 1];
+        // An open samples the file's lost runs at its open; a navigation handle,
+        // which fsync accepts (vote M22a), keeps its walk's (votes M27, M31).
+        if (nc->qid.type == 0)
+            new_priv->wb_errseq = wb_open_sample(new_priv, nc->qid.path);
         w->spoor = nc;
     } else {
         // Partial walk (bind form: new_fid was never bound; nc still
@@ -1417,6 +2114,13 @@ static struct Walkqid *dev9p_walk_attrs(struct Spoor *c, struct Spoor *nc,
         w->spoor = NULL;
     }
     return w;
+}
+
+static struct Walkqid *dev9p_walk_attrs(struct Spoor *c, struct Spoor *nc,
+                                        const char **name,
+                                        const size_t *name_lens,
+                                        int nname, struct t_stat *sts) {
+    return walk_attrs_pass(c, nc, name, name_lens, nname, sts, false);
 }
 
 // A cached open that is not minted after all gives back the fid its walk
@@ -1490,10 +2194,28 @@ static struct Spoor *dev9p_open_cached(struct Spoor *c, const char *const *names
             { return NULL; }
         if (hleaf->size > (u64)DEV9P_CO_MAX_SIZE)
             { return NULL; }
-        if (!larder_pages_cover(l, hleaf->qid_path, hleaf->qid_vers,
-                                hleaf->size))
+        // Own pages count for the file the name reaches now: its generation,
+        // or by number where its attributes carry none (votes M34, M34a).
+        u64 hgen = 0;
+        struct larder_who hwho = larder_attr_gen(l, hleaf->qid_path, &hgen)
+            ? (struct larder_who){ .kind = LARDER_WHO_GEN, .gen = hgen }
+            : (struct larder_who){ .kind = LARDER_WHO_NUMBER };
+        if (!larder_pages_cover_who(l, hleaf->qid_path, hleaf->qid_vers,
+                                    hleaf->size, &hwho))
             { return NULL; }
     }
+    // LARDER-DESIGN 12.6: a file another open holds bytes of takes the normal
+    // path once they land -- the hint's attr and pages are older than they. A
+    // leg that ends the operation fails the open with its reason, which stalk
+    // reads (the walk's channel): the normal path's leg would only wait again.
+    struct dev9p_fkey hk = { .path = sts[nname - 1].qid_path };
+    hk.has_gen = larder_attr_gen(&client->larder, hk.path, &hk.gen);
+    int hl = wb_holder_flush(client, hk, NULL, NULL, NULL);
+    if (hl < 0) {
+        dev_walk_failed(hl);
+        return NULL;
+    }
+    if (hl > 0) return NULL;
 
     // 2. The FORCED-WIRE revalidation: the query-form Twalkgetattr issued
     //    DIRECTLY at the client -- deliberately BYPASSING dev9p_walk_attrs and
@@ -1522,13 +2244,11 @@ static struct Spoor *dev9p_open_cached(struct Spoor *c, const char *const *names
     if (!client->loose) {
         struct p9_attr *attrs = kmalloc(sizeof(struct p9_attr) * (size_t)nname, 0);
         if (!attrs) return NULL;
-        // A number a walk that fails or goes partial never binds is abandoned
-        // (the monotonic allocator never reuses one).
-        cofid = p9_client_alloc_fid(client);
-        if (cofid == P9_NOFID) { kfree(attrs); return NULL; }
+        // A walk that fails or goes partial binds nothing: cofid stays
+        // P9_NOFID.
         u16 nwqid = 0;
         struct p9_qid qids[P9_MAX_WALK];
-        int rc = p9_client_walkgetattr(client, src_priv->fid, cofid,
+        int rc = p9_client_walkgetattr(client, src_priv->fid, &cofid,
                                        P9_GETATTR_BASIC | P9_GETATTR_GEN, (u16)nname,
                                        (const u8 *const *)names, name_lens,
                                        &nwqid, qids, attrs);
@@ -1624,8 +2344,13 @@ static struct Spoor *dev9p_open_cached(struct Spoor *c, const char *const *names
             for (size_t b = 0; b < n; b++) *w++ = (u8)names[i][b];
         }
     }
-    if (!larder_pages_snapshot(l, leaf->qid_path, leaf->qid_vers, size, buf,
-                               seq0)) {
+    // The snapshot is the would-be open's: its name decides the own pages.
+    struct larder_who cowho = coident == DEV9P_IDENT_GEN
+        ? (struct larder_who){ .kind = LARDER_WHO_GEN, .gen = cogen }
+        : coident == DEV9P_IDENT_NONE ? (struct larder_who){ .kind = LARDER_WHO_NUMBER }
+        : (struct larder_who){ .kind = LARDER_WHO_UNNAMED };
+    if (!larder_pages_snapshot_who(l, leaf->qid_path, leaf->qid_vers, size, buf,
+                                   seq0, &cowho)) {
         return co_mint_fail(src_priv, cofid, buf, conames, charge);
     }
 
@@ -1661,6 +2386,10 @@ static struct Spoor *dev9p_open_cached(struct Spoor *c, const char *const *names
     }
     np->lock_gen     = cogen;
     np->lock_ident   = coident;
+    np->wb_gen       = coident == DEV9P_IDENT_GEN ? cogen : 0;
+    np->wb_name      = coident == DEV9P_IDENT_GEN  ? (u8)DEV9P_WB_GEN
+                     : coident == DEV9P_IDENT_NONE ? (u8)DEV9P_WB_NONE : (u8)DEV9P_WB_UNASKED;
+    np->wb_errseq    = wb_open_sample(np, leaf->qid_path);   // M27, M31, M33
     co->aux      = np;
     co->qid.path = leaf->qid_path;
     co->qid.vers = leaf->qid_vers;
@@ -1705,10 +2434,30 @@ static struct Spoor *dev9p_open(struct Spoor *c, int omode) {
     // (git's reflog), and a mixed read+append on the SAME fd sees the tracked
     // cursor, best-effort. Value 02000 == Linux O_APPEND == Stratum STM_9P_O_APPEND.
     if (omode & SYS_WALK_OPEN_OAPPEND) flags |= 02000;   // O_APPEND
+    // LARDER-DESIGN 12.6: another open's held bytes of this file land first, and
+    // a truncating open stops that holder staging and pins the file until its
+    // truncate has landed and its drops are done (its registration takes the pin
+    // over).
+    struct wb_pin pin = { .linked = false };
+    if (c->qid.type == 0) {
+        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), p,
+                                 (omode & 0x10) ? &pin : NULL, NULL);
+        if (lr < 0) { p->open_errno = lr; return NULL; }
+    }
     struct p9_qid qid;
     u32 iounit;
     int rc = p9_client_lopen(p->client, p->fid, flags, &qid, &iounit);
-    if (rc != 0) { p->open_errno = rc; return NULL; }
+    if (rc != 0) {
+        // A failed truncating Tlopen may have truncated: drop as one that
+        // answered does, under the pin.
+        if (omode & 0x10) {
+            larder_attr_invalidate(&p->client->larder, c->qid.path);
+            larder_page_invalidate(&p->client->larder, c->qid.path);
+        }
+        wb_unpin(&pin);
+        p->open_errno = rc;
+        return NULL;
+    }
     // Update the cached qid with the server's response.
     c->qid.path = qid.path;
     c->qid.vers = qid.version;
@@ -1732,16 +2481,18 @@ static struct Spoor *dev9p_open(struct Spoor *c, int omode) {
         // writer's bytes -- a fabricated own-page serve (I-38). Pure
         // write-through is coherent for an append fd (per-write attr
         // invalidate; append only extends, so the extension range was never
-        // cached and the range-invalidate is conservative).
+        // cached and the range-invalidate is conservative). One holder per
+        // client and file (12.6): with another open holding it, or a change's
+        // pin on it, or no name for its file (vote M33), write through.
         if (p->client->loose &&
             __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED) &&
-            c->qid.type == 0 &&
-            !(omode & SYS_WALK_OPEN_OAPPEND)) {
-            p->wb_eligible = true;
-            p->wb_known    = true;
-            p->wb_base     = 0;
-        }
+            c->qid.type == 0 && wb_named(p) &&
+            !(omode & SYS_WALK_OPEN_OAPPEND))
+            (void)wb_register(p, c, &pin);
     }
+    wb_unpin(&pin);                  // a no-op once the registration took it
+    // The lost runs of the file this open has not been told of (votes M27, M30a).
+    p->wb_errseq = wb_open_sample(p, c->qid.path);
     c->flag |= COPEN;
     c->mode  = omode;
     c->offset = 0;
@@ -1781,9 +2532,15 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
         // Directory: Tmkdir leaves p->fid at the PARENT, so after creating
         // the dir we walk parent->name into a fresh fid, swap it in, and
         // lopen it OREAD (you readdir a directory, never write it).
-        int rc = p9_client_mkdir(p->client, p->fid, (const u8 *)name, name_len,
-                                  mode, gid, &qid);
+        // That walk's slot is taken first: at the caller's share, or with the
+        // table full, the directory would be made and its open refused.
+        struct p9_walk_hold hold;
+        int rc = p9_client_walk_hold(p->client, &hold);
+        if (rc != 0) { p->create_errno = rc; return NULL; }   // nothing made
+        rc = p9_client_mkdir(p->client, p->fid, (const u8 *)name, name_len,
+                             mode, gid, &qid);
         if (rc != 0) {                            // p->fid still parent; caller clunks
+            p9_client_walk_unhold(p->client, &hold);
             p->create_errno = rc;                 // #99: record the real Rlerror errno (e.g. -EEXIST)
             p->fid_suspect = true;                // #99 F2: G2-symmetric with the lcreate arm
             if (rc == -T_E_EXIST)                 // #99: drop the stale NEG (see the file arm)
@@ -1792,22 +2549,18 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
             return NULL;
         }
 
-        u32 dir_fid = p9_client_alloc_fid(p->client);
-        if (dir_fid == P9_NOFID) {
-            p->create_errno = -T_E_NOMEM;         // #99 F3: fid pool exhausted (dir created)
-            return NULL;                          // dir created; can't open it
-        }
-
+        u32 dir_fid = P9_NOFID;
         const u8 *names[1] = { (const u8 *)name };
         size_t   lens[1]  = { name_len };
         u16 nwqid = 0;
         struct p9_qid wq[1];
-        rc = p9_client_walk(p->client, p->fid, dir_fid, 1,
-                             (const u8 *const *)names, lens, &nwqid, wq);
+        rc = p9_client_walk_held(p->client, &hold, p->fid, &dir_fid, 1,
+                                  (const u8 *const *)names, lens, &nwqid, wq);
         if (rc != 0 || nwqid != 1) {
             p->create_errno = (rc != 0) ? rc : -T_E_IO;  // #99 F3: dir created; walk-to-child failed
             p->fid_suspect = true;
-            dev9p_clunk_fid(p->client, p->attached_owner, dir_fid);
+            if (dir_fid != P9_NOFID)
+                dev9p_clunk_fid(p->client, p->attached_owner, dir_fid);
             return NULL;                          // p->fid still parent; caller clunks
         }
         // Swap: clunk the parent clone, adopt the new-dir fid. From here a
@@ -1828,6 +2581,11 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
         // dev9p_open's Tlopen. Stratum enforces the append server-side; no kernel
         // append mode. 02000 == Linux O_APPEND == Stratum STM_9P_O_APPEND.
         if (omode & SYS_WALK_OPEN_OAPPEND) flags |= 02000u;   // O_APPEND
+        // Exclusive always: both create paths (an exclusive create, and
+        // open-or-create's create after its open missed) count on EEXIST for a
+        // name that exists, which a server honouring the flags would otherwise
+        // open. 0200 == Linux O_EXCL.
+        flags |= 0200u;
         int rc = p9_client_lcreate(p->client, p->fid, (const u8 *)name, name_len,
                                     flags, mode, gid, &qid, &iounit);
         if (rc != 0) {                            // p->fid still parent; caller clunks
@@ -1847,6 +2605,11 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
     c->qid.vers = qid.version;
     c->qid.type = qid_type_p9_to_kernel(qid.type);
     c->flag    |= COPEN;
+    // The fid now names the new file, not the directory the walk named: its
+    // generation is learned below or asked later (vote M31, the file locks).
+    __atomic_store_n(&p->lock_ident, (u8)DEV9P_IDENT_UNKNOWN, __ATOMIC_RELEASE);
+    p->wb_gen   = 0;
+    p->wb_name  = DEV9P_WB_UNASKED;
     c->offset   = 0;
     // L1c invalidate (fs_cache.tla OwnWrite): a create changes TWO qid.paths.
     //  - the PARENT dir (nlink/mtime/cvers) -- G3 DOWNGRADE, not drop: a child
@@ -1868,7 +2631,7 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
     // qid.path now references a DEAD inode -- drop + clunk it (the fid twin
     // of the child attr/page drops around it).
     {
-        s64 g2df = dirfid_drop(p->client, c->qid.path);
+        s64 g2df = p9_client_dirfid_drop(p->client, c->qid.path);
         if (g2df >= 0) dev9p_clunk_fid(p->client, p->attached_owner, (u32)g2df);
     }
     // L1e invalidate (L1f audit F1): the reused-ino hazard applies to the
@@ -1898,20 +2661,28 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
     // write-through is coherent for an append fd. (Single-writer git is correct
     // either way -- cursor==EOF on a fresh file -- but the anchor makes the
     // concurrent case, the canonical O_APPEND workload, unsound.)
-    if ((perm & SYS_WALK_CREATE_DMDIR) == 0 && p->client->loose &&
-        __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED) &&
-        c->qid.type == 0 &&
-        !(omode & SYS_WALK_OPEN_OAPPEND)) {
-        p->wb_eligible = true;
-        p->wb_known    = true;
-        p->wb_base     = 0;
+    // A new file may take a deleted file's inode number, and with it that file's
+    // holder, pins and lost runs; its generation names it apart (vote M31), so a
+    // plain file's create on a loose cacheable session asks for it, once. One
+    // that cannot learn it writes through.
+    bool named = false;
+    if ((perm & SYS_WALK_CREATE_DMDIR) == 0 && wb_session_names(p->client) &&
+        c->qid.type == 0) {
+        (void)wb_name_learn(p, c->qid.path, /*fill=*/false);
+        named = wb_named(p);
     }
+    // One holder per client and file (LARDER-DESIGN 12.6): a new file has none,
+    // unless a change through an open that reached it by name has pinned it.
+    if (named && !(omode & SYS_WALK_OPEN_OAPPEND))
+        (void)wb_register(p, c, NULL);
+    p->wb_errseq = wb_open_sample(p, c->qid.path);   // M27, M31, M33
     return c;
 }
 
 // The rest of a last close that may not wait for its server (ARCH 7.9.1 part
 // C): a closer writes the staged run, then clunks the fid. The job owns the
-// run's buffer and its budget charge until released.
+// run's buffer and its budget charge until released, and holds the open's
+// place in the holder registry until then (LARDER-DESIGN 12.6).
 struct dev9p_close_job {
     struct p9_close_job job;     // first: the closer hands back this pointer
     u8                 *buf;
@@ -1919,6 +2690,9 @@ struct dev9p_close_job {
     u32                 len;
     u64                 off;
     u64                 qid_path;
+    struct p9_client   *cl;
+    int                 err;     // the last run's answer
+    struct dev9p_wb_reg reg;
 };
 
 static int dev9p_close_job_run(struct p9_close_job *job, struct p9_client *c,
@@ -1929,11 +2703,22 @@ static int dev9p_close_job_run(struct p9_close_job *job, struct p9_client *c,
     // after the close returned, unordered with the file's later writers.
     larder_attr_invalidate(&c->larder, j->qid_path);
     larder_page_invalidate(&c->larder, j->qid_path);
+    j->err = err;
     return err;
 }
 
 static void dev9p_close_job_release(struct p9_close_job *job) {
     struct dev9p_close_job *j = (struct dev9p_close_job *)job;
+    // A run the closer's last try lost reached no program: the file's other
+    // opens hear it at their next fsync (vote M27), recorded before they stop
+    // waiting for it.
+    if (j->err)
+        wb_loss_record(j->cl, (struct dev9p_fkey){ .path = j->qid_path, .gen = j->reg.gen,
+                                                   .has_gen = j->reg.has_gen },
+                       j->err);
+    // The run has landed, or is lost and was reported: the client's other opens
+    // stop waiting for it (12.6).
+    wb_reg_leave(&j->reg);
     kfree(j->buf);
     wb_budget_uncharge((u64)j->cap);
     kfree(j);
@@ -1947,32 +2732,123 @@ static bool close_may_wait(void) {
     return t && !thread_die_pending(t);
 }
 
+// The run moves from p to j, and j takes p's entry in the holder registry, in
+// one step under the bucket lock, where a leg reads p (12.6). Before j is
+// queued: the closer's release of j unlinks it.
+static void wb_close_swap(struct dev9p_priv *p, struct dev9p_close_job *j,
+                          u64 qid_path) {
+    j->reg = (struct dev9p_wb_reg){ .cl = p->client, .holder = NULL,
+                                    .path = qid_path, .gen = p->wb_reg.gen,
+                                    .seq = p->wb_reg.seq, .has_gen = p->wb_reg.has_gen };
+    bool linked = __atomic_load_n(&p->wb_reg.linked, __ATOMIC_ACQUIRE);
+    struct wb_reg_bucket *b = linked ? wb_reg_bucket_of(p->client, p->wb_reg.path)
+                                     : NULL;
+    if (b) spin_lock(&b->lock);
+    spin_lock(&p->wb_lock);
+    j->buf    = p->wb_buf;
+    j->cap    = p->wb_cap;
+    j->len    = p->wb_len;
+    j->off    = p->wb_off;
+    p->wb_buf = NULL;
+    p->wb_len = 0;
+    spin_unlock(&p->wb_lock);
+    if (b) {
+        j->reg.path = p->wb_reg.path;
+        struct dev9p_wb_reg **pp = wb_reg_link_locked(b, &p->wb_reg);
+        j->reg.next     = p->wb_reg.next;
+        *pp             = &j->reg;
+        p->wb_reg.next  = NULL;
+        __atomic_store_n(&p->wb_reg.linked, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&j->reg.linked, true, __ATOMIC_RELEASE);
+        spin_unlock(&b->lock);
+    }
+}
+
 // Hand the staged run, and with it the fid's clunk, to a closer: 0, or a
 // negative errno when it cannot -- the priv owns no fid or no session
-// reference (a test's bare client), or no memory.
+// reference (a test's bare client), or no memory. Either way p has left the
+// holder registry, a run it could not hand on recorded as lost first (vote
+// M27); on success the job stands in its place.
+// A close job's buffer, or none when a test has asked for an allocation failure.
+#ifdef KERNEL_TESTS
+static u32 g_wb_fail_close_jobs;
+
+u32 dev9p_wb_fail_close_jobs_for_test(u32 n) {
+    return __atomic_exchange_n(&g_wb_fail_close_jobs, n, __ATOMIC_RELAXED);
+}
+
+// An assert returns from its test, past the line that would have disarmed a
+// knob: the runner clears what was left, and names it.
+u32 dev9p_wb_test_release_knobs(void) {
+    u32 left = 0;
+    if (__atomic_exchange_n(&g_wb_fail_close_jobs, 0u, __ATOMIC_RELAXED) != 0)
+        left |= DEV9P_TEST_KNOB_CLOSE_JOB;
+    if (__atomic_exchange_n(&g_wb_leg_window, NULL, __ATOMIC_ACQ_REL))
+        left |= DEV9P_TEST_KNOB_LEG_WINDOW;
+    if (__atomic_exchange_n(&g_wb_report_window, NULL, __ATOMIC_ACQ_REL))
+        left |= DEV9P_TEST_KNOB_REPORT_WINDOW;
+    s64 bias = __atomic_exchange_n(&g_wb_test_budget_bias, 0, __ATOMIC_RELAXED);
+    if (bias != 0) {
+        __atomic_fetch_sub(&g_wb_budget_used, (u64)bias, __ATOMIC_RELAXED);
+        left |= DEV9P_TEST_KNOB_BUDGET;
+    }
+    return left;
+}
+#endif // KERNEL_TESTS
+
+static struct dev9p_close_job *wb_close_job_alloc(void) {
+#ifdef KERNEL_TESTS
+    u32 n = __atomic_load_n(&g_wb_fail_close_jobs, __ATOMIC_RELAXED);
+    while (n > 0)
+        if (__atomic_compare_exchange_n(&g_wb_fail_close_jobs, &n, n - 1, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return NULL;
+#endif // KERNEL_TESTS
+    return kmalloc(sizeof(struct dev9p_close_job), 0);
+}
+
 static int wb_close_hand_off(struct dev9p_priv *p, u64 qid_path) {
-    if (!p->fid_owned || !p->attached_owner) return -T_E_IO;
-    struct dev9p_close_job *j = kmalloc(sizeof(*j), 0);
-    if (!j) return -T_E_NOMEM;
+    struct dev9p_fkey k = wb_holder_key(p, qid_path);
+    if (!p->fid_owned || !p->attached_owner) {
+        wb_loss_record(p->client, k, -T_E_IO);
+        wb_unregister(p);
+        return -T_E_IO;
+    }
+    struct dev9p_close_job *j = wb_close_job_alloc();
+    if (!j) {
+        wb_loss_record(p->client, k, -T_E_NOMEM);
+        wb_unregister(p);
+        return -T_E_NOMEM;
+    }
     j->job.run     = dev9p_close_job_run;
     j->job.release = dev9p_close_job_release;
-    j->buf         = p->wb_buf;
-    j->cap         = p->wb_cap;
-    j->len         = p->wb_len;
-    j->off         = p->wb_off;
     j->qid_path    = qid_path;
+    j->cl          = p->client;
+    j->err         = 0;
+    wb_close_swap(p, j, qid_path);
     if (p9_attached_defer_close(p->attached_owner, p->fid, &j->job) != 0) {
+        // Lost, and reported by the caller: the buffer goes back to p, whose
+        // close frees it.
+        wb_loss_record(p->client, k, -T_E_NOMEM);
+        wb_reg_leave(&j->reg);
+        p->wb_buf = j->buf;
+        p->wb_len = j->len;
         kfree(j);
         return -T_E_NOMEM;
     }
-    p->wb_buf = NULL;
-    p->wb_len = 0;
     return 0;
 }
 
 static int dev9p_close(struct Spoor *c) {
     struct dev9p_priv *p = priv_of(c);
     if (!p) return 0;
+
+    // LARDER-DESIGN 12.6: with nothing staged, leave the holder registry before
+    // anything of the priv goes. A run keeps the entry until its closer job takes
+    // it (wb_close_hand_off, below), and a leg that finds it meanwhile waits:
+    // spoor_tryref refuses it. Nothing stages or flushes past the last
+    // reference, so wb_len is settled.
+    if (!p->wb_len) wb_unregister(p);
 
     // net-6b-2b + #294: release the readiness poll-state (if this was a netd
     // `ready` file). A registered poller holds the Spoor obj-ref, so poll_list is
@@ -2002,9 +2878,11 @@ static int dev9p_close(struct Spoor *c) {
         __atomic_store_n(&p->weft, NULL, __ATOMIC_RELEASE);
         // G-3 (R2-F3): leave the reaper's registry FIRST -- returning from
         // the unregister guarantees no sweep still holds wb, so the reads
-        // below see either the intact binding or the reaper's disarmed one
-        // (burrow NULLed under g_weft_reap_lock; clunk_unmap's identity
-        // guard then never matches and release's unref NULL-guards).
+        // below see either the intact binding or the one the reaper left:
+        // disarmed (burrow NULLed under g_weft_reap_lock; clunk_unmap's
+        // identity guard then never matches and release's unref NULL-guards)
+        // or, for a GPU buffer or a host-visible range, armed on the client's
+        // zero pages (vote M102: the clunk unmaps them as it would the buffer).
         weft_reap_unregister(wb);
         // G-2 (TAPESTRY.md §18.1 "the weave fid's clunk drops the client
         // mapping"): a WEAVE binding additionally unmaps the client's mapping
@@ -2042,7 +2920,8 @@ static int dev9p_close(struct Spoor *c) {
             dev9p_close_clunk(p->client, p->attached_owner, p->co_kfid);
         if (p->co_names) kfree(p->co_names);
         p->co_names = NULL;
-        if (p->co_start) spoor_clunk(p->co_start);
+        if (p->co_start_kept) spoor_unkeep(p->co_start);
+        else                  spoor_clunk(p->co_start);     // NULL-safe
         p->co_start = NULL;
     }
 
@@ -2050,7 +2929,8 @@ static int dev9p_close(struct Spoor *c) {
     // thread could wait. One still staged here -- a death ended that flush, or
     // the Spoor never had a descriptor -- goes to a closer with the fid's clunk
     // (ARCH 7.9.1 part C), since this thread may not wait for the server, and is
-    // no loss yet. LAST-ref runs here (the cached-open/weft invariant), so no
+    // no loss yet. Its job keeps the run findable in the holder registry until
+    // it lands (12.6). LAST-ref runs here (the cached-open/weft invariant), so no
     // concurrent op exists on this priv: the plain wb_len reads are sound and
     // wb_flushers is 0. Then release the buffer + the global budget
     // (unconditional on wb_buf: a priv that stopped staging may still own its
@@ -2092,7 +2972,8 @@ static int dev9p_close(struct Spoor *c) {
     if (p->fid_owned && !handed) {
         // Walk-derived Spoor: clunk the fid. FID-LIFECYCLE async-clunk -- the
         // Tclunk goes fire-and-forget (no thread is parked for the clunk RTT; the
-        // fid unbinds at send + its number is never reused, and the ownerless
+        // fid unbinds at send + its number is not reused before the Rclunk is
+        // read, and the ownerless
         // Rclunk drains via a later op's reader, the #845 discipline). The clunk
         // also releases what locks the fid still holds, for a close that could
         // not wait for its unlock. This thread may be anyone's, so where the
@@ -2123,8 +3004,8 @@ static int dev9p_close(struct Spoor *c) {
             u64 epoch = larder_epoch(&p->client->larder);
             if (!larder_qid_staled_since(&p->client->larder, p->fid_gen,
                                          c->qid.path)) {
-                s64 vic = dirfid_put(p->client, c->qid.path, p->fid, epoch);
-                parked = true;
+                s64 vic = p9_client_dirfid_put(p->client, c->qid.path, p->fid, epoch);
+                parked = true;                       // or p->fid is the one to clunk
                 if (vic >= 0)
                     dev9p_close_clunk(p->client, p->attached_owner, (u32)vic);
             }
@@ -2169,6 +3050,12 @@ static long dev9p_read(struct Spoor *c, void *buf, long n, s64 off) {
         co_copy((u8 *)buf, p->co_buf + offset, take);
         return (long)take;
     }
+    // LARDER-DESIGN 12.6: a read through an open that is not the file's holder
+    // lands what the holder holds first.
+    if (c->qid.type == 0) {
+        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), p, NULL, NULL);
+        if (lr < 0) return (long)lr;
+    }
     // F1 write-behind overlay (LARDER-DESIGN section 12): a read WITHIN the
     // staged run serves from the buffer -- the guest's newest bytes, a short
     // read up to the run's end (POSIX short-read composition carries a
@@ -2212,14 +3099,15 @@ static long dev9p_read(struct Spoor *c, void *buf, long n, s64 off) {
         // only (qid.type 0): a dir's cached size must not convert the server's
         // read-on-directory ERROR into a silent 0.
         u64 fsz;
+        struct larder_who who = wb_who_of(p, c);
         if (c->qid.type == 0 &&
-            larder_attr_fresh_size(l, c->qid.path, c->qid.vers, &fsz) &&
+            larder_attr_fresh_size_who(l, c->qid.path, c->qid.vers, &who, &fsz) &&
             offset >= fsz)
             return 0;
         u64 page_index = offset / LARDER_PAGE_SIZE;
         u32 page_off   = (u32)(offset % LARDER_PAGE_SIZE);
-        u32 served = larder_page_serve(l, c->qid.path, page_index, page_off,
-                                       count, c->qid.vers, (u8 *)buf, &seq0);
+        u32 served = larder_page_serve_who(l, c->qid.path, page_index, page_off,
+                                           count, c->qid.vers, &who, (u8 *)buf, &seq0);
         if (served > 0)
             return (long)served;
     }
@@ -2314,6 +3202,9 @@ static struct Block *dev9p_bread(struct Spoor *c, long n, s64 off) {
     return NULL;
 }
 
+static long dev9p_write_on(struct dev9p_priv *p, struct Spoor *c, const void *buf,
+                           u32 count, u64 offset);
+
 static long dev9p_write(struct Spoor *c, const void *buf, long n, s64 off) {
     struct dev9p_priv *p = priv_of(c);
     if (!p) return -1;
@@ -2322,6 +3213,23 @@ static long dev9p_write(struct Spoor *c, const void *buf, long n, s64 off) {
     if (n <= 0) return 0;
     u32 count = (n > 0x7fffffffL) ? 0x7fffffffu : (u32)n;
     u64 offset = (off < 0) ? 0 : (u64)off;
+    // LARDER-DESIGN 12.6: a write through an open that is not the file's holder
+    // lands the holder's older bytes first and stops it staging. Every write
+    // pins the file until it has landed and its drops are done, the holder's own
+    // included (vote M26); one the holder stages holds the pin only while it
+    // stages.
+    struct wb_pin pin = { .linked = false };
+    if (c->qid.type == 0) {
+        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), p, &pin, NULL);
+        if (lr < 0) return (long)lr;
+    }
+    long r = dev9p_write_on(p, c, buf, count, offset);
+    wb_unpin(&pin);
+    return r;
+}
+
+static long dev9p_write_on(struct dev9p_priv *p, struct Spoor *c, const void *buf,
+                           u32 count, u64 offset) {
     // F1 write-behind (LARDER-DESIGN section 12): stage a small pure-append
     // write on an eligible priv instead of paying a wire RPC per bufio
     // chunk. wb_eligible is a fast-path hint (set pre-share at create/
@@ -2438,15 +3346,28 @@ static long dev9p_bwrite(struct Spoor *c, struct Block *bp, s64 off) {
 static int dev9p_fsync(struct Spoor *c, u32 datasync) {
     struct dev9p_priv *p = priv_of(c);
     if (!p) return -1;
-    // FID-LIFECYCLE cached-open: fsync on a read-only fd is a POSIX-legal
-    // no-op success (nothing to flush; no fid to Tsync).
-    if (p->cached_open) return 0;
+    // LARDER-DESIGN 12.6: fsync through any open writes back what the file's
+    // holder holds, as fsync on any descriptor writes the file's dirty pages, and
+    // a refusal of that writeback is this fsync's answer too (vote M25); the
+    // holder keeps its latch for its own report.
+    int refused = 0;
+    if (c->qid.type == 0) {
+        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), p, NULL, &refused);
+        if (lr < 0) return lr;
+#ifdef KERNEL_TESTS
+        void (*window)(void *) = __atomic_exchange_n(&g_wb_report_window, NULL,
+                                                     __ATOMIC_ACQ_REL);
+        if (window) window(g_wb_report_window_arg);
+#endif
+    }
     // F1 write-behind: flush the staged run FIRST -- fsync is the reliable
     // error channel (the voted NFS model), so a latched flush error
     // surfaces here even when the run itself is already gone; a live run
     // flushes synchronously (a concurrent duplicate flusher is idempotent).
+    // It is written back before any loss is told, as Linux writes back before
+    // it reports (12.6); a told loss skips only the Tfsync.
+    int fe = 0;
     if (p->wb_eligible) {
-        int fe = 0;
         spin_lock(&p->wb_lock);
         if (p->wb_err)
             fe = -(p->wb_err);
@@ -2456,13 +3377,53 @@ static int dev9p_fsync(struct Spoor *c, u32 datasync) {
             // contract needs those bytes durable before the Tfsync.
             fe = wb_flush_locked(p, c->qid.path);
         spin_unlock(&p->wb_lock);
-        if (fe != 0) return fe;
+        // A flush a caught note cancelled or a death cut short lost nothing:
+        // the run stays held, and nothing is told.
+        if (fe != 0 && (wb_note_cancelled(fe) || thread_die_pending(current_thread())))
+            return fe;
+    }
+    if (c->qid.type == 0) {
+        // Every run of the file lost since this open was last told, once (votes
+        // M27, M30a): a refusal the leg or this open's own flush met was
+        // recorded before either saw it, so the report catches this open up past
+        // it too, the holder's own included. The leg's refusal is the answer
+        // even when its record has been evicted meanwhile.
+        int lost = wb_loss_report(p, wb_key_of(p, c->qid.path));
+        if (refused != 0) return refused;
+        if (lost != 0) return lost;
+    }
+    if (fe != 0) return fe;
+    // FID-LIFECYCLE cached-open: a read-only open reaches here (fsync takes
+    // either right, vote M22). Nothing is staged and no fid is opened, but the
+    // server may hold the file's content uncommitted, so the Tfsync goes on the
+    // fid its fstat and wstat address: a strict open's kept fid, or the one a
+    // loose open binds now. A cached open exists only on a server that walks
+    // with Twalkgetattr (Stratum), whose Tfsync takes an unopened fid and
+    // commits the whole pool whichever fid carries it. So a loose open whose
+    // name no longer reaches the file (renamed or unlinked since) still syncs,
+    // as POSIX fsync on such a descriptor does: through the start it kept.
+    if (p->cached_open) {
+        int br = co_bind(p);
+        struct dev9p_priv *sp = p->co_start ? priv_of(p->co_start) : NULL;
+        if (br == -T_E_STALE && sp)
+            return p9_client_fsync(p->client, sp->fid, datasync);
+        if (br != 0) return br;
+        return p9_client_fsync(p->client, lock_fid(p), datasync);
     }
     // Area-F errno rollout (the slot the #3 pass missed): propagate the real
     // ecode -- p9_client_fsync returns 0 or -(T_E_*)/-P9_E_IO, already a valid
     // -errno in [-4095,-1]. Collapsing to -1 masked the underlying failure
     // (the post-go-build fsync cascade read as a meaningless EPERM).
     return p9_client_fsync(p->client, p->fid, datasync);
+}
+
+// What a Loom FSYNC whose Tfsync succeeded is told (LARDER-DESIGN 12.6, vote
+// M32): the file's lost runs since this open was last told, once. The ring
+// lands nothing first. Under the client's lock: the report's lock is a leaf.
+static int dev9p_fsync_report(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    if (!p || c->qid.type != 0) return 0;
+    return wb_loss_report(p, wb_key_of(p, c->qid.path));
 }
 
 // Directory enumeration -> Stratum Treaddir. Returns the raw 9P2000.L dirent
@@ -2573,12 +3534,18 @@ static int dev9p_lock_flush_job_run(struct p9_close_job *job,
     if (j->staged)
         rc = wb_flush_locked(p, c->qid.path);
     wb_release_dead_locked(p);       // a no-op while the anchor stands
+    bool gone = p->wb_len == 0 && p->wb_flushers == 0;
     spin_unlock(&p->wb_lock);
     if (!j->release_locks) return rc;
+    // Past the last close nothing stages again, so with its run gone the open
+    // leaves the registry now, not at its last reference (12.6): another open
+    // may hold the file meanwhile. This job's reference keeps p alive.
+    if (gone) wb_unregister(p);
 
     // Past the last close. Nobody reads the latch from here on, so a failure is
-    // reported now; wb_flush_locked dropped the run, so there is nothing to
-    // retry. A flush that stood at that close installed its pages as the open's:
+    // reported now (the file's other opens hear it at their next fsync: it was
+    // recorded at its refusal, votes M27, M30a); wb_flush_locked dropped the
+    // run, so there is nothing to retry. A flush that stood at that close installed its pages as the open's:
     // they go too, as the hand-off's do (dev9p_close_job_run). One that starts
     // later finds the anchor gone and installs nothing.
     if (j->staged) {
@@ -2651,13 +3618,12 @@ static int co_bind(struct dev9p_priv *p) {
     }
     struct p9_attr *attrs = kmalloc(sizeof(struct p9_attr) * (size_t)nname, 0);
     if (!attrs) return -T_E_NOMEM;
-    u32 nf = p9_client_alloc_fid(p->client);
-    if (nf == P9_NOFID) { kfree(attrs); return -T_E_NOMEM; }
+    u32 nf = P9_NOFID;
     struct larder *l = &p->client->larder;
     u64 seq0 = larder_gen_snapshot(l);
     u16 nwqid = 0;
     struct p9_qid qids[P9_MAX_WALK];
-    int rc = p9_client_walkgetattr(p->client, sp->fid, nf,
+    int rc = p9_client_walkgetattr(p->client, sp->fid, &nf,
                                    P9_GETATTR_BASIC | P9_GETATTR_GEN, (u16)nname,
                                    (const u8 *const *)names, lens, &nwqid, qids, attrs);
     if (rc != 0 || nwqid != (u16)nname) {   // nothing bound
@@ -2706,11 +3672,10 @@ static int co_read_live(struct dev9p_priv *p) {
     if (__atomic_load_n(&p->co_rfid, __ATOMIC_ACQUIRE) != P9_NOFID) return 0;
     int br = co_bind(p);
     if (br != 0) return br;
-    u32 nf = p9_client_alloc_fid(p->client);
-    if (nf == P9_NOFID) return -T_E_NOMEM;
+    u32 nf = P9_NOFID;
     u16 nwqid = 0;
     struct p9_qid qids[P9_MAX_WALK];
-    int rc = p9_client_walk(p->client, lock_fid(p), nf, 0, NULL, NULL, &nwqid, qids);
+    int rc = p9_client_walk(p->client, lock_fid(p), &nf, 0, NULL, NULL, &nwqid, qids);
     if (rc != 0) return lock_wire_errno(rc);    // nothing bound
     struct p9_qid qid;
     u32 iounit = 0;
@@ -2771,8 +3736,11 @@ static int dev9p_lock_sync(struct Spoor *c, u32 how) {
 // A thread that may not wait (a death reached it, or reaches it here) cannot
 // send, and an exit's close cannot wait for memory. With nothing else holding
 // c, its last reference follows at once and hands the run to a closer with the
-// clunk, which releases the locks. With a holder that might never let go, a
-// closer does the flush and the unlock now.
+// clunk, which releases the locks. With a holder that might never let go (a
+// map's reference, the image cache's keep), a closer does the flush and the
+// unlock now. Either way the run stays in the holder registry until it lands
+// (LARDER-DESIGN 12.6): c stays registered while staged, and the clunk's job
+// takes c's place.
 //
 // Reads the grant after spoor_fd_drop, as a lock call reads spoor_fd_open after
 // storing it: a grant this close misses, that call sees it missed.
@@ -2792,10 +3760,15 @@ static int dev9p_fd_close(struct Spoor *c, bool heard) {
         wb_release_dead_locked(p);
         spin_unlock(&p->wb_lock);
         if (staged) rc = 0;                // no loss yet: whoever lands it reports
+        // Nothing is held and nothing stages after this: another open may hold
+        // the file now (12.6).
+        if (!staged) wb_unregister(p);
     }
     // The run has gone, write() said those bytes were written, and this answer
     // reaches no program: an exit's close, or a thread that never returns to EL0.
-    // A latch a write or an fsync already returned prints again, which costs a line.
+    // The file's other opens hear it at their next fsync: it was recorded at its
+    // refusal (vote M30a). A latch a write or an fsync already returned prints
+    // again, which costs a line.
     if (rc != 0 && (!heard || !close_may_wait()) &&
         p9_client_fid_held(p->client, p->fid))
         p9_close_job_lost(p->fid, rc);
@@ -2817,8 +3790,7 @@ static int dev9p_fd_close(struct Spoor *c, bool heard) {
     if (granted) __atomic_store_n(&p->lock_granted, true, __ATOMIC_SEQ_CST);
     // An attach root's clunk never comes: the session owns its fid. A job that
     // cannot be had for memory leaves the locks until the last reference.
-    if (__atomic_load_n(&c->ref, __ATOMIC_ACQUIRE) > 1 ||
-        (!p->fid_owned && !p->cached_open)) {
+    if (spoor_others_hold(c) || (!p->fid_owned && !p->cached_open)) {
         int qr = dev9p_lock_flush_queue(p, c, /*release_locks=*/true, staged);
         if (qr == -T_E_NOMEM && granted &&
             p9_client_fid_held(p->client, lock_fid(p)))
@@ -2930,17 +3902,15 @@ static struct Spoor *dev9p_lock_owner(struct Spoor *c, int *err) {
     struct Spoor *nc = spoor_clone(c);
     if (!nc) return NULL;
     struct dev9p_priv *np = NULL;
-    u32 nf = p9_client_alloc_fid(p->client);
-    if (nf != P9_NOFID) {
-        u16 nwqid = 0;
-        struct p9_qid qids[P9_MAX_WALK];
-        int rc = p9_client_walk(p->client, fid, nf, 0, NULL, NULL, &nwqid, qids);
-        if (rc == 0) {
-            np = priv_alloc(p->client, nf, /*fid_owned=*/true, p->attached_owner);
-            if (!np) dev9p_clunk_fid(p->client, p->attached_owner, nf);
-        } else {
-            *err = co_bind_lock_errno(lock_wire_errno(rc));
-        }
+    u32 nf = P9_NOFID;
+    u16 nwqid = 0;
+    struct p9_qid qids[P9_MAX_WALK];
+    int rc = p9_client_walk(p->client, fid, &nf, 0, NULL, NULL, &nwqid, qids);
+    if (rc == 0) {
+        np = priv_alloc(p->client, nf, /*fid_owned=*/true, p->attached_owner);
+        if (!np) dev9p_clunk_fid(p->client, p->attached_owner, nf);
+    } else {
+        *err = co_bind_lock_errno(lock_wire_errno(rc));
     }
     if (!np) {
         nc->aux = NULL;    // still c's shallow copy: never close through it
@@ -2948,11 +3918,14 @@ static struct Spoor *dev9p_lock_owner(struct Spoor *c, int *err) {
         return NULL;
     }
     np->fid_locks = true;
-    // A clone names its source's file: the identity carries over.
+    // A clone names its source's file: the identity carries over, read before its
+    // generation (the acquire orders the gen load after it).
+    u8 ident = __atomic_load_n(&p->lock_ident, __ATOMIC_ACQUIRE);
     __atomic_store_n(&np->lock_gen, __atomic_load_n(&p->lock_gen, __ATOMIC_RELAXED),
                      __ATOMIC_RELAXED);
-    __atomic_store_n(&np->lock_ident,
-                     __atomic_load_n(&p->lock_ident, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&np->lock_ident, ident, __ATOMIC_RELEASE);
+    np->wb_gen  = p->wb_gen;
+    np->wb_name = p->wb_name;
     nc->aux = np;
     return nc;
 }
@@ -3029,11 +4002,6 @@ static long dev9p_readdir(struct Spoor *c, void *buf, long n, s64 off) {
     return (long)got;
 }
 
-// Rename -> Stratum Trenameat (FS-mutation foundation FS-gamma; section 9.3).
-// olddir / newdir are the caller's looked-up directory Spoors (NOT clone-walked
-// -- Trenameat operates on the dirfids by name without transitioning them, like
-// Tsync / Treaddir). The SYS_RENAME handler already required the same Dev; this
-// adds the same-SESSION guard (two dev9p mounts are distinct p9_clients, and a
 // DISTRO D-1: Dev.readlink -- Treadlink on the walked link fid. `c` is the
 // resolver's transient walked-link clone: never opened, never donated to the
 // G2 dir-fid cache (donation gates on QTDIR, and a link's qid never carries
@@ -3056,18 +4024,25 @@ static long dev9p_readlink(struct Spoor *c, char *buf, long n) {
     return (long)len;
 }
 
-// 9P renameat is within one session). Names are NUL-terminated by the handler.
+// Rename -> Stratum Trenameat (FS-mutation foundation FS-gamma; section 9.3).
+// olddir / newdir are the caller's looked-up directory Spoors (not clone-walked:
+// Trenameat names the dirfids without transitioning them, like Tsync / Treaddir).
+// SYS_RENAME already required one device (the same Dev and devno, so one
+// session); the same-SESSION guard below holds for any other caller of the slot
+// (two dev9p mounts are distinct p9_clients, and a 9P renameat is within one
+// session). Names are NUL-terminated by the handler.
 static int dev9p_rename(struct Spoor *olddir, const char *oldname,
                         struct Spoor *newdir, const char *newname) {
     struct dev9p_priv *od = priv_of(olddir);
     struct dev9p_priv *nd = priv_of(newdir);
-    // #80: the local rejects below are all "these arguments cannot name a
-    // renameat" -> EINVAL. They are distinct from the wire verdicts, which pass
-    // through dev9p_wire_errno at the tail.
+    // #80: the local rejects below are "these arguments cannot name a
+    // renameat" -> EINVAL, except two sessions: two servers, EXDEV (vote M15),
+    // which `mv` reads as "copy, then remove". They are distinct from the wire
+    // verdicts, which pass through dev9p_wire_errno at the tail.
     if (!od || !nd) return -T_E_INVAL;
     if (od->fid == P9_NOFID || nd->fid == P9_NOFID ||
         od->cached_open || nd->cached_open) return -T_E_INVAL;   // a cached open
-    if (od->client != nd->client) return -T_E_INVAL;  // renameat is within one session
+    if (od->client != nd->client) return -T_E_XDEV;   // renameat is within one session: two servers
     if (!oldname || !newname) return -T_E_INVAL;
     size_t ol = 0; while (oldname[ol] != '\0') ol++;
     size_t nl = 0; while (newname[nl] != '\0') nl++;
@@ -3090,7 +4065,7 @@ static int dev9p_rename(struct Spoor *olddir, const char *oldname,
         return dev9p_wire_errno(rc);
     }
     if (g2have) {
-        s64 g2df = dirfid_drop(od->client, g2victim);
+        s64 g2df = p9_client_dirfid_drop(od->client, g2victim);
         if (g2df >= 0) dev9p_clunk_fid(od->client, od->attached_owner, (u32)g2df);
         larder_attr_invalidate(&od->client->larder, g2victim);
     }
@@ -3143,7 +4118,7 @@ static int dev9p_unlink(struct Spoor *parent, const char *name, u32 flags) {
         // invalidate the deleted object's own attr -- it names a dead inode,
         // and the invalidation EVENT is what makes a checked-out fid for this
         // qid unparkable at its close (the donate gate's ring scan).
-        s64 g2df = dirfid_drop(p->client, g2victim);
+        s64 g2df = p9_client_dirfid_drop(p->client, g2victim);
         if (g2df >= 0) dev9p_clunk_fid(p->client, p->attached_owner, (u32)g2df);
         larder_attr_invalidate(&p->client->larder, g2victim);
     }
@@ -3199,6 +4174,9 @@ static int dev9p_wstat(struct Spoor *c, u8 *dp, int n) {
 // server stamps its own clock. Like dev9p_rename / dev9p_unlink it borrows the
 // caller's fid and allocates no transient fid, so the create-path fid-leak
 // class cannot arise. Every refusal is a -errno (the .wstat_native contract).
+static int dev9p_wstat_on(struct dev9p_priv *p, struct Spoor *c, u32 valid, u32 mode,
+                          u32 uid, u32 gid, u64 size, const struct t_timespec *times);
+
 static int dev9p_wstat_native(struct Spoor *c, u32 valid, u32 mode,
                               u32 uid, u32 gid, u64 size,
                               const struct t_timespec *times) {
@@ -3217,6 +4195,22 @@ static int dev9p_wstat_native(struct Spoor *c, u32 valid, u32 mode,
         int br = co_bind(p);
         if (br != 0) return br;
     }
+    // LARDER-DESIGN 12.6: a wstat through an open that is not the file's holder
+    // (a truncate or a chmod by name among them) lands the holder's older bytes
+    // first and stops it staging. Every wstat pins the file until its Tsetattr
+    // has answered and its drops are done, the holder's own included (vote M26).
+    struct wb_pin pin = { .linked = false };
+    if (c->qid.type == 0) {
+        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), p, &pin, NULL);
+        if (lr < 0) return lr;
+    }
+    int ret = dev9p_wstat_on(p, c, valid, mode, uid, gid, size, times);
+    wb_unpin(&pin);
+    return ret;
+}
+
+static int dev9p_wstat_on(struct dev9p_priv *p, struct Spoor *c, u32 valid, u32 mode,
+                          u32 uid, u32 gid, u64 size, const struct t_timespec *times) {
     // F1 write-behind: a metadata write is a non-append op -- flush the
     // staged run FIRST (the staged bytes are older; a truncate must land
     // after them), then STOP staging on this priv (a size change moves the
@@ -3256,7 +4250,15 @@ static int dev9p_wstat_native(struct Spoor *c, u32 valid, u32 mode,
         sa.mtime_nsec = (u64)times[1].tv_nsec;
     }
     int rc = p9_client_setattr(p->client, lock_fid(p), &sa);
-    if (rc != 0) { p->fid_suspect = true; return dev9p_wire_errno(rc); }
+    if (rc != 0) {
+        // A failed Tsetattr may have applied (a reply this thread never read),
+        // as a failed write may have landed: drop what it would have staled.
+        p->fid_suspect = true;
+        larder_attr_invalidate(&p->client->larder, c->qid.path);
+        if (valid & T_WSTAT_SIZE)
+            larder_page_invalidate(&p->client->larder, c->qid.path);
+        return dev9p_wire_errno(rc);
+    }
     // L1c invalidate (fs_cache.tla OwnWrite): chmod/chown changed
     // mode/uid/gid; a time change the times; a T_WSTAT_SIZE truncate changed
     // CONTENT + size. The attr drop covers every axis. CRITICAL -- the base
@@ -3361,6 +4363,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .poll_snapshot_release = dev9p_poll_snapshot_release,
     .poll_arm              = dev9p_poll_arm,
     .fsync    = dev9p_fsync,
+    .fsync_report = dev9p_fsync_report,
     .readdir  = dev9p_readdir,
     .rename   = dev9p_rename,
     .unlink   = dev9p_unlink,
@@ -3373,6 +4376,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .lock_held      = dev9p_lock_held,
     .remote   = dev9p_spoor_remote,   // DISTRO 4.6: served-link containment
     .content_versioned = dev9p_content_versioned,
+    .handover = dev9p_handover,
 
     .remove   = dev9p_remove,
     .wstat    = dev9p_wstat,

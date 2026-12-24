@@ -44,9 +44,13 @@ mod counting;
 #[cfg(feature = "backend")]
 pub mod beacon_gate;
 #[cfg(feature = "backend")]
+pub mod copy;
+#[cfg(feature = "backend")]
 pub mod meta;
 #[cfg(feature = "backend")]
 pub mod netpump;
+#[cfg(feature = "backend")]
+pub mod rmtree;
 #[cfg(feature = "backend")]
 pub mod ui;
 #[cfg(feature = "backend")]

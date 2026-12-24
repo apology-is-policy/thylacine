@@ -6,7 +6,7 @@
 int loom_admission_scope_locked(struct Loom *,struct loom_service_ref source,
                                 struct loom_service_ref *out);
 // Caller has prepared the program, canonical payload holds and copied component;
-// WALK new_fid is from the actual monotone client allocator outside Ll. This
+// WALK new_fid is taken later, by the wire build (ARCH 21.12 part 4). This
 // supplies source access/claims and transfers the PREPARED owner to its list.
 // A failed claim leaves the request PREPARED; no local CLUNK retirement leaks.
 int loom_admission_enqueue_locked(struct loom_service_operation *,

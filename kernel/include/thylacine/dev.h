@@ -44,6 +44,7 @@ struct poll_snap;   // <thylacine/poll.h>; a remote fd's snapshot slot (.poll_sn
 struct t_stat;      // <thylacine/syscall.h>; the SYS_FSTAT native metadata record
 struct t_timespec;  // <thylacine/syscall.h>; a SYS_WSTAT time
 struct t_file_lock; // <thylacine/syscall.h>; SYS_FILE_LOCK's TEST answer
+struct offer_box;   // <thylacine/mycelium.h>; what waits at the ends of a connection
 
 // Dev.lock_sync's `how`.
 #define DEV_LOCK_SYNC_RELEASE 1u
@@ -153,6 +154,18 @@ struct Dev {
     // privately (vote 114). A Dev that backs exec backs mappings too;
     // dev_register enforces it.
     bool         may_back_mapping;
+
+    // whole_messages -- not 0: a write to this Dev's files is one message and a read
+    // returns bytes of one message, so the call's length is part of its meaning. The
+    // value is the largest message in bytes: a longer read is staged as one of that size.
+    // The syscall layer may shorten a byte stream's call when no kernel buffer is
+    // to be had, because the caller loops; here that would send half a message, or
+    // answer a short read the caller takes for a message's end. Such a call fails
+    // with -T_E_NOMEM instead and moves nothing. A message has no offset, so
+    // dev_register refuses this beside `seekable`; pread and pwrite rest on that.
+    // The largest message must be under SYS_RW_MAX, to which a longer write is
+    // clamped before the Dev sees it: it then refuses that write too.
+    u32          whole_messages;
 
     // devno_per_walker -- this Dev's walk stamps a devno that depends on WHO is
     // walking rather than on the instance walked (devenv: the calling Proc's
@@ -287,6 +300,10 @@ struct Dev {
     //     stale, OOM, wire failure). Nothing is bound and nothing is revealed
     //     to the caller; sts may be scribbled. The caller proceeds with the
     //     normal walk + open path, whose outcome is the observable one.
+    //   - NULL after dev_walk_failed(-errno): the open must not go on (dev9p:
+    //     a write-behind leg ended by a caught note or a death, LARDER-DESIGN
+    //     12.6), and the caller fails it with that errno. The caller zeroes the
+    //     thread's walk_errno before the call.
     struct Spoor *(*open_cached)(struct Spoor *c, const char *const *names,
                                  const size_t *name_lens, int nname,
                                  struct t_stat *sts);
@@ -332,6 +349,27 @@ struct Dev {
     //     would release it. A cheap read, may answer true after an unlock.
     //     NULL-permitted.
     int           (*fd_close)(struct Spoor *c, bool heard);
+    //   held_pages(c) -- the pages a Proc pays for, once, while a slot of its
+    //     handle table names c (I-32; BROWSER-IPC-DESIGN section 9). Fixed for
+    //     c's life, but that a file with none may be given some once, through
+    //     handle_held_give. Asked under the table lock, so it takes no lock and
+    //     never waits. A Dev that has it gives those pages back in fd_close, which it
+    //     must have too (dev_register): whatever else still refers to c by then
+    //     (a call in flight, a mount, a Loom registration) is counted nowhere.
+    //     NULL-permitted: nothing is counted.
+    u32           (*held_pages)(struct Spoor *c);
+    //   offer_kind(c, &size) -- which kind of file c is to a process that is offered
+    //     it (SYS_OFFER_HYPHA, ...), and its size; 0 while it is not ready to be. A
+    //     Dev without it is never offered (I-4), and one may have it only when its
+    //     last close waits for no other process and c reaches nothing but itself
+    //     (BROWSER-IPC-DESIGN 6.3). It must have held_pages, which is how the maker
+    //     of an offer pays for it. Takes no lock and never waits. NULL-permitted.
+    //   offers(c, &side) -- c is an end of a connection that offers can wait at: its
+    //     box, and which side of it c is. Its fd_close shuts that side
+    //     (offer_box_shut) and releases what waited there. It must have held_pages,
+    //     which is how a table knows its last handle to c. As offer_kind otherwise.
+    u32               (*offer_kind)(struct Spoor *c, u64 *size);
+    struct offer_box *(*offers)(struct Spoor *c, u32 *side);
     bool          (*lock_held)(struct Spoor *c);
 
     // I/O.
@@ -342,6 +380,14 @@ struct Dev {
     struct Block  *(*bread)(struct Spoor *c, long n, s64 off);
     long           (*write)(struct Spoor *c, const void *buf, long n, s64 off);
     long           (*bwrite)(struct Spoor *c, struct Block *bp, s64 off);
+    //   read_now / write_now -- read and write for a handle that does not wait:
+    //     -T_E_AGAIN where the others sleep. A Dev that has them keeps "do not wait"
+    //     (SYS_SET_NONBLOCK) for each HANDLE, because processes that share one of its
+    //     files need not trust each other: CNONBLOCK, which every other Dev reads, is
+    //     the open file's, and one holder could make another's call sleep. Both or
+    //     neither (dev_register). NULL-permitted.
+    long           (*read_now)(struct Spoor *c, void *buf, long n, s64 off);
+    long           (*write_now)(struct Spoor *c, const void *buf, long n, s64 off);
 
     // Durability + enumeration (FS-mutation foundation; IDENTITY-DESIGN.md
     // section 9.2). Both are NULL-permitted (like .poll / .stat_native -- NOT
@@ -357,6 +403,11 @@ struct Dev {
     //                        end-of-directory). NULL slot => SYS_READDIR
     //                        returns -1 (not a readdir-able directory).
     int            (*fsync)(struct Spoor *c, u32 datasync);
+    // fsync_report(c) -- what a Loom FSYNC whose Tfsync succeeded is told: 0, or
+    //   the negative errno of a lost run c's open has not been told of, once
+    //   (LARDER-DESIGN 12.6, vote M32). Called under the 9P client's lock: it
+    //   takes only a leaf lock and never blocks. NULL-permitted: told nothing.
+    int            (*fsync_report)(struct Spoor *c);
     long           (*readdir)(struct Spoor *c, void *buf, long n, s64 off);
 
     // Rename + unlink (FS-mutation foundation FS-gamma; IDENTITY-DESIGN.md
@@ -416,6 +467,13 @@ struct Dev {
     // NULL slot is never versioned. Read lock-free; an answer may move from
     // false to true, never back.
     bool           (*content_versioned)(struct Spoor *c);
+
+    // handover(c) -- c's last reference has gone and only the kernel keeps it
+    // open (the image cache; spoor_keep): whatever c holds stops counting
+    // against whoever opened it (ARCH 21.12 part 7). At most once for a Spoor,
+    // on the thread that dropped the reference, and before c's close.
+    // NULL-permitted. May take a leaf lock; never sleeps.
+    void           (*handover)(struct Spoor *c);
 
     // File locks (B-3h; ARCH 9.6.11). The lock state lives in the file's
     // server; these slots only forward to it. The first four are NULL-permitted

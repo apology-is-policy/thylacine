@@ -235,7 +235,9 @@ Every claim below was checked against the tree this session.
   `SYS_DMA_CREATE_WEAVE` (99) sets a create-immutable `KObj_DMA.weave` bit; the
   share path admits only that subtype; `SYS_WEFT_UNSHARE` (100) disarms;
   `Proc.shared_map_pages` is the I-32 fifth axis; a kernel reaper reclaims a dead
-  compositor's orphaned client mappings. **I-40 is enforced on both halves.** A
+  compositor's orphaned client mappings (a GPU buffer's or BAR range's address
+  then holds zero pages, so a lost Vulkan device's mappings stay valid:
+  COMPOSITOR-SUPERVISION.md section 10, vote M102). **I-40 is enforced on both halves.** A
   GPU buffer object is the same shape one step further.
 - **The PCI layer is capability-driven, not BAR-index-driven.** `PciDev::claim`
   resolves the four virtio capability regions by `cfg_type` through
@@ -841,7 +843,8 @@ code dropped, leaving the *previous* scanout on the display. The C-2b gate
 would have passed identically against that host.
 
 **The repair, in the shape #240's detector already established: make the
-producer prove it, with pixels.** `alloc_screen` now earns "3D" by a sentinel
+producer prove it, with pixels.** (Since 2026-12-22 the round trip runs in the
+trial context, §4.5.10b.) `alloc_screen` now earns "3D" by a sentinel
 round trip through the compositor context — write 16 sentinel pixels into the
 fresh screen's backing, `TRANSFER_TO_HOST_3D`, clobber the backing,
 `TRANSFER_FROM_HOST_3D`, compare, restore the zeros. It succeeds only if the
@@ -1537,7 +1540,8 @@ compositor's or a peer's buffer — does not exist as a verb.** That is shape
   present); for a GL-adopted surface (Warp-4 `glsrc` + `present-to`), the
   consented BO's `res_id`.
 - **When:** at import — `alloc_weave` right after the per-slot mint, and the
-  adoption pairing when it becomes active — never lazily inside the blit path.
+  adoption pairing when it becomes active — never lazily inside the blit path,
+  and only after a copy out of the resource has landed in the trial context (§4.5.10b).
   An attach failure is NOT fatal to the surface: it is recorded per resource
   (`comp_attached`), the surface keeps working on the CPU/2D arms, and C-3
   simply does not blit from a resource that is not attached (it falls back to
@@ -1573,6 +1577,9 @@ broke the CPU path.
 
 ##### 4.5.10a C-2c AS BUILT — the import at `alloc_weave`, the witness through the compositor's own sentinel (landed 2026-08-17)
 
+(Since 2026-12-22 the copies described here run in a trial context, and the
+attach to `COMPOSITOR_CTX` comes after them: §4.5.10b.)
+
 **Two refinements to the gate paragraph above, both in the direction of a
 witness that touches less.** (1) The readback target is not the screen but a
 compositor-owned 1×1 sentinel resource — the compositor context's own #240
@@ -1588,7 +1595,7 @@ reason is gone, and import time is where `comp_attached` is decided anyway,
 so the witness and the record it justifies are one step. Both hold what the
 paragraph above requires: pixels through the compositor context, or nothing.
 
-**Per generation, in order** (`comp_import_slots`, ~16 synchronous controlq
+**Per generation, in order** (`comp_import_slots`, 29 synchronous controlq
 round trips on the compositor's sync slot, so ordered by construction):
 `CTX_ATTACH_RESOURCE(COMPOSITOR_CTX, slot_i)` for every slot (a device-level
 `Err` detaches the earlier ones and reports `attach failed (device)`); then
@@ -1616,7 +1623,7 @@ overwrites them before the slot is first bound. (The slot resources are
 copy is same-format; RGB is compared because alpha is not part of the claim.)
 The say line is one per generation — `comp-attach surface N res A..B:
 witnessed 3/3 (copy read texel row R)` /
-`REFUSED (slot i copy did not land)` / `SKIPPED (compositor ctx unhealthy)` /
+`REFUSED (copy did not land), slot i` / `SKIPPED (compositor ctx unhealthy)` /
 `SKIPPED (no witness probe)` / `attach failed (device, slot i)` — and
 `comp_attached` is true only on `witnessed`. On a `virgl=0` device the posture
 line carries `comp-attach: skipped (no compositor ctx)` once and no per-
@@ -1648,21 +1655,23 @@ the first line attributable to *that* import and every later one read
 `comp_attached` fails closed and why C-3 must never blit from a resource
 without it: the cost of one wrong blit is the whole GPU composition path,
 silently, forever. And it is why the witness runs where the compositor can
-afford the answer — a rare structural event, ~16 round trips — never per
+afford the answer — a rare structural event, 29 round trips — never per
 frame.
 
 **The GL adoption's import.** `present-to <n> <bo>` is the ctx handing its
-buffer to the compositor, so it is where the BO is imported: attach → the
-health copy → a **change** witness (the BO's host texel (0,0) is the client's
-own rendering, unknown to us; poison the sentinel, copy BO (0,0) → sentinel,
-read back — a value other than the poison means the copy landed; two rounds
-with two distinct poisons make it exact, since the client's texel can equal
-at most one). The BO is only read, one texel of it, and its backing is never
+buffer to the compositor, so it is where the BO is imported: the health
+copy → a **change** witness on trial (§4.5.10b) → attach. The BO's host texel
+(0,0) is the client's own rendering, unknown to us, so the witness is a change:
+poison the sentinel, copy BO (0,0) → sentinel, read back — a value other than
+the poison means the copy landed; two rounds with two distinct poisons make it
+exact, since the client's texel can equal at most one. The BO is only read, one texel of it, and its backing is never
 touched. Recorded on the BO (`WarpBo.comp_imported`), so every death path
 revokes it before the unref: `present-to off`, a replaced consent, the
 consented surface's retire (`comp_release_consents_for`), and the BO's own
 retire (`wbo_retire`), which detaches from `COMPOSITOR_CTX` before its
-`RESOURCE_UNREF`. Say line: `comp-attach ctx C bo B res R -> surface N:
+`RESOURCE_UNREF`. A detach whose answer was lost is made up when the BO is freed
+(4.5.15), and until then lictor holds the pair linked and refuses to link it
+again, so a refused attach is detached and asked once more. Say line: `comp-attach ctx C bo B res R -> surface N:
 witnessed | REFUSED | SKIPPED | attach failed`.
 
 **Revocation of the slot imports** is `release_gen` (a displaced generation)
@@ -1733,10 +1742,74 @@ VERIFIED` — after a first quake run failed CLOSED on a C-2d-b leftover: the
 
 **What C-2c does NOT establish.** Nothing about composed pixels: the screen
 is still CPU-filled; C-3 owns the first composition blit and grows from this
-witness (`comp_copy_px` is the encoding it will generalize). Nothing about
+witness (`trial_copy_px` is the encoding it will generalize). Nothing about
 the in-flight clause: at C-2c there are no fenced blits, so detach-before-
 unref is the whole ordering, and C-3 must add the fence wait in the commit
 that adds the first blit.
+
+##### 4.5.10b The trial context: a resource is first named where a refusal costs nobody (2026-12-22)
+
+The witness of 4.5.10a copied out of the resource in `COMPOSITOR_CTX` itself, so
+a witness that failed had already ended the context it was there to protect. The
+shape rule of C-5 (4.5.12) was to keep every failure out, and no rule about the
+create's parameters can. The host answers `RESOURCE_CREATE_3D` and
+`RESOURCE_CREATE_2D` with OK whatever the renderer did (QEMU v10.0
+`virgl_cmd_create_resource_3d` drops the result), and virglrenderer 1.1.0 fails
+a create in two ways:
+
+- it refuses the parameters (`check_resource_valid`: no bind, a buffer's bind on
+  a texture, an unknown flag, a side of zero or past its own limit). There is no
+  resource, and a stream that names the id names an illegal resource;
+- it finds no memory for the texture. `vrend_resource_alloc_texture` reads no GL
+  error, so the resource is there without storage, and a copy out of it or a
+  transfer to it is a GL error. `check-gl-errors`, on by default and in Debian's
+  build, ends a context at one.
+
+The first follows from the create. The second does not, and nobody has to intend
+it: on a host short of GPU memory the next surface's slots are made that way.
+
+So a slot or a consented BO is named first in `TRIAL_CTX`, a context that holds
+the compositor's texture pair and nothing else (`on_trial`): link it there, make
+4.5.10a's copy, read the sentinel back, unlink it. `COMPOSITOR_CTX` links it only
+when the pixel landed. The sentinel is seeded and read back in `COMPOSITOR_CTX`,
+whose health copy ran just before, so neither step depends on the context on
+trial. A new screen goes the same way: its round trip (§4.5.4c) is a transfer in
+the trial context, and `COMPOSITOR_CTX` links the screen after it.
+
+A copy that did not land ends the trial context at most. Which of the two failed,
+the resource or the context, takes a control: the host answers OK to a context it
+could not make too. So the context is destroyed and made again, and has to land a
+copy of the compositor's own mark (`trial_ready`); then the resource is asked once
+more. A second failure is the resource's. A BO refused so is passed over from then
+on (`comp_refused`), since a `create3d` is once per BO. A context that does not
+land the mark gives no verdict, and neither does a stall.
+
+The copies and the waits for the GPU are the ones there were. What an import
+costs more is a link and an unlink a resource; a refusal costs two contexts and a
+second copy, at most once a tick for a ctx and once for a BO. What is no longer
+witnessed is the link in `COMPOSITOR_CTX`: the device's OK stands for it, for a
+resource the renderer has just shown it holds. If that were false, the first blit
+would end the context and the health verify (4.5.12) would turn GPU composition
+off, which is what a failed witness there led to.
+
+Not taken: a longer list of parameters, which misses the second kind and has to
+follow the renderer's; and a copy in both contexts, which doubles the waits and
+protects nothing, because a copy that fails in `COMPOSITOR_CTX` has ended it.
+
+Not covered: what a client's textures cost the host. A ctx is charged for the
+backing it declares, and a large texture may declare one page (the winsys's
+staging and MSAA textures do), so one client can use up the host's GPU memory.
+Other clients' creates then fail without being told (OPEN-BUGS).
+
+The compositor's own pairs, a texel or a page each, are made and first used in
+`COMPOSITOR_CTX` at bring-up, with no trial.
+
+Witness: the readback leg's SHAPE arm consents to four BOs the renderer refused,
+asks that the trial met each, that a second consent tries none again, and that a
+sound BO is imported after them. The second kind has no device witness, because
+it takes a host out of GPU memory. Say lines:
+`REFUSED (copy did not land), slot i` for a slot, and `trials-refused` in the
+census.
 
 #### 4.5.11 C-3 AS BUILT — composition by blit, on the compositor's sync slot, under measured conventions (landed 2026-08-17)
 
@@ -2117,7 +2190,11 @@ cut of the predicate said 2D only and the `quake` gate went red on
 unsampled) and importing/blitting only that; every other BO takes the
 readback arm, where it was going anyway. The premise now reads: the
 compositor's context latches only on our own defect or a host reset, and
-the only client-supplied objects it ever names are `composable` ones. The
+the only client-supplied objects it ever names are `composable` ones.
+(2026-12-22: and only once a copy out of one has landed in the trial context,
+§4.5.10b. The host says OK to a create that the renderer refused or had no
+memory for, so the premise was still false: a BO of this shape with no bind, or
+one too wide, was no resource at all, and its witness ended the context.) The
 same gate excludes a client BO minted `Y_0_TOP` (which would compose
 mirrored under the flags-0 convention — P3). The remaining two P3s: a
 `res_stale` flag left stale on the GPU arm's failed-blit return, and a held
@@ -2580,8 +2657,9 @@ slow to answer.
 - **Abandoned prefix.** A readback must not run while a chain abandoned ahead of
   it may still be running. That chain may never retire, though, and a parked
   chain has no abandonment clock of its own. Left parked, it would count in the
-  lane until its context died: tapestryd's poll stays at 1 ms while any fenced
-  chain is outstanding (the bound audit F6 put on it), and slots held by parked
+  lane until its context died: Lictor's serve loop polls at 1 ms while any fenced
+  chain is outstanding in a normal seat (tapestryd kept that pace until operator
+  vote 147 moved it into Lictor; audit F6 bounded it), and slots held by parked
   chains hide the lane's exhaustion from its clients. So when a context has an
   abandoned chain not yet retired, the completion pump releases every parked
   chain of that context as refused (`ok = false`, not abandoned). The device
@@ -2670,8 +2748,16 @@ The census:
   update. That is not adopted here. It goes to the operator, with a measurement
   of the flush holds that remain once readbacks park. A synchronous step queued
   behind a client's backlog retires behind it through its own fence, so a flush
-  normally follows a drained queue. A flush still holds QEMU when a client
-  publishes between the step before it and the flush.
+  sent after that step's answer follows a drained queue. Lictor therefore sends
+  an upload and its flush, and a blob bind and its flush, one after the other on
+  a virgl device. W-4 C published each as a pair under one wait, which decodes
+  the flush right behind the first command, with the backlog still queued: a
+  test that filled the queue saw a present wait 1355 to 1408 ms, against 593 to
+  698 ms with no pair in the way (thyla-pi, 2026-12-22). The pair had gained
+  nothing on this host when it landed (47.6 frames a second before, 47.5
+  after), and it stays on a device without virgl, where no GPU job is queued. A
+  flush still holds QEMU when a client publishes between the step before it and
+  the flush.
 - **TRANSFER_TO_HOST_3D into a busy resource.** mesa's write map waits for the
   jobs that read the resource. Lictor cannot see which resources a chain's
   opaque stream names, so parking uploads would drain the context at every
@@ -2852,8 +2938,36 @@ block the serve loop, and seat input with it. Neither was taken.
   the used ring as it always does. The late id-0 or `SYNC2_HEAD` entry goes
   through the ordinary path, which clears its pending flag. Once no synchronous
   chain is outstanding the engine is live again, and it says how late the chain
-  was. The late response lands in a buffer no command has reused, and nothing
-  reads it.
+  was. The late response lands in a buffer no command has reused. For a single
+  command it is read then, once its fence is found right, and kept under the
+  stall's number (`Gpu::late_answer`, 2026-12-21). Only what the broker asks for on
+  its own account uses it: the neutral field, the pixels that clear a gone compositor's
+  pointer, and the links and contexts its retire ends (COMPOSITOR-SUPERVISION section
+  4). They would otherwise ask again, and on a device that is late every time they
+  would never end. A free is owed instead and sent again. A compositor's own command
+  was already answered as failed with its outcome unknown, and stays so.
+- **What the display missed is owed to it.** A push, a flush or a present that
+  a stall refused, or whose answer missed the deadline, leaves old pixels on the
+  display, and nothing would draw them again. The compositor keeps what did not
+  arrive (`tapestryd/src/owed.rs`) and sends it in the first pass after the
+  revival, or later at a growing pace if stalls go on meeting it:
+  - an upload of its buffer, rect by rect and never as their hull. Where the GPU
+    composes, the buffer holds no client pixels, so a hull would blank the panes
+    between two borders. A rect the GPU has drawn since is taken out;
+  - a flush of pixels the resource already holds, as one hull;
+  - a structural repaint as another structural repaint, which has every client
+    draw. More than 32 rects become one too;
+  - a present that failed as a request to its client to draw, since a client
+    need not try again of itself. The same for a Vulkan flip, or a switch to
+    another source, whose bind the stall refused: that present is answered as
+    done, so its client cannot know (`warp-prove img-direct` shows an image each
+    way behind a stall and draws only when asked).
+  One pass sends for 500 ms at most, and what is left waits for the next.
+  Only a stall owes. A command the device answered with a refusal would be
+  refused again. A renderer whose presents fail goes on for 60 s
+  (`libtapestry::PresentWatch`), past the 30 s in which a stall ends: a count of
+  failures, 240 of them until 2026-12-22, was about 4 s of a stall on direct
+  scanout, and ended the terminal or logged the session out.
 - **DEAD at `FENCE_ABANDON_MS` without a retirement.** A stall that lasts the
   fenced lane's own abandonment bound (30 s) means a dead device. The latch is
   then the old one: permanent, with every fenced slot released as abandoned.
@@ -2888,7 +3002,7 @@ block the serve loop, and seat input with it. Neither was taken.
   the trusted image: `Objects::valid_id` refuses a trusted id on every named route,
   a ctx-0 transfer included, the trusted resource is never attached to a context, and
   only the broker binds scanouts (TRUSTED-PATH, vote 50). The trusted paint still
-  retires behind what the host has queued, since a synchronous chain is fenced, so a
+  retires behind what the host has queued, since its synchronous chains are fenced, so a
   client's backlog delays a takeover: on V3D, behind the C-6 gate's queue, synchronous
   commands retired 241 to 311 ms after their 500 ms deadline.
 - **No serving synchronous command waits past `SUBMIT_DEADLINE_MS`, readback or
@@ -2954,25 +3068,47 @@ block the serve loop, and seat input with it. Neither was taken.
     up, its id, pins and extent kept. A stall or a death is never an
     answer. A mapped HOST3D blob's unmap is owed the same way (a repeat of
     one that ran is answered OK), and its extent returns only once both are
-    acknowledged. A create whose unwind left a free owed keeps its id
-    retiring until it is paid. Only frees made while serving are owed; a
+    acknowledged. A resource's create that failed across a stall may have run
+    or may run yet, and its owner was told there is none, so lictor owes its
+    free itself, a backing it named pinned until then; a create whose unwind
+    left a free owed keeps its id retiring until it is paid. Only frees made while serving are owed; a
     bring-up probe's refused free, a ring's teardown included, is said and
     leaked as before. The state machine (`gpu_api::OwedFree`) and the
     answer each response reads as (`gpu_api::unref_frees`) are host-tested.
-    The readback leg witnesses three paths: FREE, a guest-backed free a stall
+    The readback leg witnesses six paths: FREE, a guest-backed free a stall
     meets (`warp-stall-free`), repaid once the engine lives, its id retired;
+    MINT, a buffer's create a stall meets (`warp-stall-mint`), its free owed
+    and paid the same way;
+    LINK, a free the device ran while the compositor's context kept a link to
+    the buffer (`warp-stall-release`), the link detached and the id retired;
+    AGAIN, such a link on a buffer that lives, which does not cost it its next
+    import;
     TAKEN, a free a poisoned chain holds, left unpaid while the poison
     stands and paid once the vindication retires the chain, its link
     detached and its id retired; and BUSY, the same free still owed once
     its context is live again (`warp-defer-frees` has the pass skip it a
     while), paid although the context's next chain is held, because that
     chain parks behind it; APART and LIFT, which free's stall lowers that
-    chain's barrier (the retirement paragraph below). The HOST3D extent's order, a create's
-    unwind, the display drain's owing and the give-up have no leg (the
-    readback host runs virgl without venus);
+    chain's barrier (the retirement paragraph below). `ring-xproc` witnesses a mapped
+    HOST3D blob's debt on a Venus host: its extent back once the poison clears, and
+    beside a context that goes on submitting. A create's unwind, the display drain's
+    owing and the give-up have no leg;
+  - **a free the device ran leaves no link behind.** The ledger keeps an id, its
+    entry and its pins while a context link names it, and the compositor's detaches
+    are asked once. One whose own answer missed the deadline, or that the device
+    refused, left the link, and with it the entry of a buffer freed later, for as long
+    as that context lived; the compositor's own lives as long as the compositor. (A
+    stall another command met loses no detach: it parks until the engine lives.) So once a free is journaled and a link still stands,
+    lictor owes the detach, as an owed free of the same id: the pass sends each
+    detach, then the free again, which the device answers with "no such resource",
+    and the id retires (`Device::reap`). Each such buffer used to cost one of the
+    ledger's 4,096 entries for good;
   - a stalled CREATE consumes its id, because the reservation precedes the
-    command and is never undone. A warp context's id is its slot's
-    (`slot + 1`, and `WARP_VENUS_CTX_BASE + slot` for its venus one). A GL
+    command. A resource's ends with the free owed for it (above); its number is
+    never used again. A context's is never undone. A warp context's id is its slot's
+    (`slot + 1`, and `WARP_VENUS_CTX_BASE + slot` for its venus one, both past
+    `Comp::ctx_base`, which is 0 unless an earlier compositor's contexts are
+    still in use: COMPOSITOR-SUPERVISION.md section 4). A GL
     create a stall met condemns that slot and owes the id a destroy; a venus
     create a stall met owes the venus id a destroy and fails that slot's
     venus mints until it runs, without condemning a slot whose GL context
@@ -2995,8 +3131,8 @@ block the serve loop, and seat input with it. Neither was taken.
     between two requests never has tapestryd owe a destroy for an id lictor
     released. The readback leg's CREATE and DESTROY arms witness the GL
     band, aiming one stall shot at their own next create or their own ctx's
-    destroy (`warp-stall-create`, `warp-stall-destroy`; twenty shots per
-    boot across these, FREE, YIELD and APART). The venus band runs the same code, but no
+    destroy (`warp-stall-create`, `warp-stall-destroy`; thirty-two shots
+    per boot across these, FREE, MINT, LINK, AGAIN, YIELD and APART). The venus band runs the same code, but no
     leg drives it: the readback host runs virgl without venus;
   - a refused detach of a HOST3D ring's guest mapping leaks its extent until
     restart (`drop_host3d_ring`); nothing has been asked of the device.
@@ -3020,7 +3156,8 @@ block the serve loop, and seat input with it. Neither was taken.
 
 **What a stall costs tapestryd.** During a stall, every request tapestryd makes
 other than a retirement fails at once, and the present path skips frames. A
-retirement parks, and tapestryd's proxy reads its reply with no deadline, so
+retirement parks, but for the two that lictor takes as a debt (below), and
+tapestryd's proxy reads its reply with no deadline, so
 the compositor's own loop blocks on it until the engine revives, dies, or the
 30 s park bound is reached. That cost is the price of keeping every pin until
 the device has retired the chain.
@@ -3038,12 +3175,52 @@ end, so a retirement that only a poisoned holder blocks is admitted at once. One
 that a chain in flight blocks still parks, within the bound, which keeps the barrier
 for the short case. Another client's poison then costs a surface nothing.
 
+**Two of them wait for no chain** (operator vote M115, 2026-12-22, which takes them
+out of vote 49's park): a resource's free (`ResourceUnref`) and a host object's
+retire (`RetireHost3dRing`). A program may give memory back while its own job runs,
+and the compositor, blocked on the reply, stopped every program's display for as
+long as the job took. Lictor takes both as a debt at once (`Device::takes`), the
+same debt that a poisoned chain makes (below), and new chains of that context wait
+behind it, so only that program's own work waits. One that lictor cannot take (a
+resource on the display, a full debt) parks as before, because a refusal would lose
+its object.
+
+The park was also the only brake on a program that allocates and frees in a loop
+beside a long job. So lictor charges a context for the host objects it has given back
+and lictor still has, whether a chain or a mapping keeps them, until the ledger's
+entry is gone (`Objects::host_room`). A context that owes any may name at most
+`CTX_HOSTMEM_MAX` bytes and `CTX_HOST_OBJECTS` objects, those it holds included. Over
+that a mint is refused as out of memory, with nothing made. A correct program can meet
+that near its budget: memory it frees while a later frame is on the GPU counts until
+that frame ends. The destroy used to wait there instead.
+
+**A program's textures have a share of the host's memory** (operator vote M117,
+2026-12-22). A client declares the guest backing of a virgl resource, and Mesa declares
+one page for a texture that it never reads back, so the 64 MiB guest cap says nothing of
+what the host keeps. Lictor charges the size of what was asked for: every level, layer
+and sample, at the format's bytes per texel (`texture::host_bytes`). One program may have
+1 GiB (`limits::PROGRAM_TEXTURE_MAX`), and all of them 3 GiB (`TEXTURE_MAX`) with the
+compositor's own textures, which count but are never refused. A client's surface is one
+of those: as much guest memory lies behind it, and that is its bound. The payer is the
+peer process of the connection, so a second connection gives no second share. The charge ends
+with the ledger's entry, as above. Past the share a create is refused as out of memory
+before anything is made. The numbers are a start, to be set after a measurement.
+
+It is a limit on programs that go wrong, not on hostile ones. A GL stream can carry
+`VIRGL_CCMD_PIPE_RESOURCE_CREATE`, which makes a texture that no request names, and a
+Vulkan stream allocates device memory with `vkAllocateMemory`. Lictor reads no stream
+(section 2.1), so neither is counted. No driver that we ship sends the first. A texture
+that a stream still uses when its resource is freed (a sampler view holds it) stays in
+the host until the view or the context ends, and is charged no more. And a process that
+a program starts is another payer: three of them can hold the whole.
+
 A HOST3D ring or device-memory blob (`RetireHost3dRing`, `DropHost3dRing`) is the
 exception after admission. The retirement waits for its chains as any does, but
 its free waits for the clients' mappings, not for chains: freed at once when only
-lictor maps it, otherwise parked and freed at a later mint once the last client
-mapping and claimed pin are gone, with no second look at the chains (its owed
-repeat, if one is owed, waits for them as any repeat does). Its backing is host
+lictor maps it, otherwise parked and freed at a later mint, or within a second,
+once the last client mapping and claimed pin are gone, with no second look at the
+chains. One admitted with a chain still in its way is owed at that point instead of
+freed (below), and an owed free waits for its chains as any does. Its backing is host
 memory, so a chain still running cannot write guest memory. The extent returns to
 the allocator only once the unmap and the free are both acknowledged, a re-mint
 maps a fresh blob, and the id stays named in the ledger until the free is
@@ -3053,18 +3230,30 @@ thread, but they resolve resource ids through the context's table, which the fre
 empties, so a late one misses. That thread is the trusted host half (8 and 9.2),
 and no chain gate could cover it, since it is not a chain.
 
-Admitted with a holder still there, a retirement is refused, its pins kept, except
-a resource's free: lictor takes that as a debt. The ledger entry retires and the free
+Admitted with a holder still there, a retirement is refused, its pins kept, but for
+a resource's free and a host object's retire (`RetireHost3dRing`): lictor
+takes each as a debt. The ledger entry retires and the free
 is owed unsent; the owed-free pass sends it once no chain on the device can reach
 the resource,
 after detaching the resource's context links, which the holder's refused
-`CtxDetachResource` left. The refused `DetachBacking` needs no repeat: QEMU's free
-detaches the guest backing itself (QEMU v10.0 `virgl_cmd_resource_unref`). The
-answer is still a refusal, since nothing has been freed yet. A refused free used to
+`CtxDetachResource` left. A host object's debt is the same one, with the unmap and
+the extent in it: its share is disarmed and lictor's own mapping given up first, or,
+while a program maps it, once that program lets go. That retire is answered Ok,
+because its owner has given the object back and nothing of the owner's waits on it.
+For a resource, the refused `DetachBacking` needs no repeat: QEMU's free
+detaches the guest backing itself (QEMU v10.0 `virgl_cmd_resource_unref`), and the
+free is still answered as a refusal, since nothing has been freed yet. A refused free used to
 be final, and no client asks again, so the entry and its pins stayed for the boot
 while tapestryd's vindication uncharged the context: a client repeating poison and
 destroy pinned a context's backing cap each time, uncharged, and spent a ledger entry
-per buffer toward `MAX_OBJECTS`. A resource on the display, a dead engine, or a debt
+per buffer toward `MAX_OBJECTS`. A taken debt is charged in the compositor for that
+reason: a buffer's bytes and its place among the context's buffers stay counted until
+the vindication (`leaked_bytes`, `leaked_count`), and a context whose fence is poisoned
+is given no new host object at all, neither a ring, nor device memory, nor a
+presentable (`ctx_hostmem_room`), so it can owe no more than the objects it had. The
+refusal is `E_NOMEM`: nothing was installed. Mesa reads it so for device memory and
+for a presentable; for a ring it reads every failure alike and gives up that index,
+one of the context's 64, until the context ends. A resource on the display, a dead engine, or a debt
 at its bound is refused as before.
 
 Once the poison clears, the context is live and may render again, and every chain
@@ -3205,7 +3394,8 @@ On the first marked retirement it injects a deadline miss whose chain the
 device then retires: the engine revives and the destroy succeeds. On the
 second it injects one whose retirement is withheld: the engine dies at 30 s
 and the destroy is refused, its pins kept. The same lever gives the compositor
-three stall shots to aim (`TestStallNext`). Each makes the next synchronous
+six stall shots to aim (`TestStallNext`; three for its bring-up and health
+step, three for binds of the display's). Each makes the next synchronous
 command retire, then report its deadline missed. The broker's pump at the end of that same
 request revives the engine, so the reply already reads live with the stall
 count moved: the count, not the engine state, is what tells the compositor its
@@ -3284,6 +3474,20 @@ attribute forces the weaker of the pair, and the configurations that work in the
 field are the ones where guest and host agree), and unmap before the device-side
 `UNMAP_BLOB`.
 
+**`UNMAP_BLOB` is sent without a fence, the one synchronous command that is**
+(`usr/lictor/src/fence.rs`, `asked`). The device carries it out in two parts: it takes
+the mapping away, suspends the command, and finishes when nothing references the
+mapping any more. QEMU looks for a suspended command only among those without a fence
+(`virtio_gpu_process_cmdq`; read in 10.0.11, and the same in 11.2's development tree).
+A fenced unmap goes to the list of commands waiting for a fence, and nothing has
+created its fence: its second part does not run, and it is answered only when a later
+command's fence signals. Lictor waits for the answer before it sends anything else, so
+that never comes. From 2026-09-21, when Lictor began to fence its synchronous commands,
+to 2026-12-22 it did not start on a Venus device for this reason: the bring-up probe's
+first unmap was never answered. Leaving the fence out weakens no order, since a
+suspended command holds the whole queue, and the free that follows is fenced. A free
+of a blob still mapped is suspended in the same way, so a blob is unmapped first.
+
 This is the same *shape* as §6.1 — an owner-minted, client-mappable, revocable,
 budgeted object — with MMIO pages behind it instead of RAM. **The seam carries the
 shape now; the implementation lands in the Venus chunk.** Also required was a fix to `PciDev::claim`'s eager
@@ -3352,6 +3556,52 @@ signed off:
 **Then implement** (a subsequent commit references this scripture SHA), **then the
 V-6 audit** — a new kernel memory-authority path, audit-bearing on I-45 + I-32
 independently.
+
+**Who maps a host object, and who shares it** (as built 2026-12-22). Since the
+device moved to Lictor, the PCI claim, the window's allocator and the mint are
+Lictor's, and so is the one lasting mapping of each ring and each device-memory
+blob. The compositor names an object by its resource id and size, and has two
+uses for its memory:
+
+- **It clears the object at the mint**, before any client can map it. It opens
+  `rings/<id>` in the broker's tree, maps, writes and closes. A map-only share
+  (`weft_kind_maponly`) is unmapped when the program that mapped it closes the
+  file, so the mapping and the file end together (`proxy/hostmem.rs`,
+  `HostMap`). A mapping kept past its file does not exist: until 2026-12-22 the
+  proxy closed the file first and wrote after, and the compositor died at its
+  first ring on every Venus host from the move until then.
+- **It hands the object to one client**, in the `Rweft` of that client's own
+  file. The share is Lictor's (`ShareHost3dRing`), made from its mapping; the
+  compositor passes the id on. The kernel claims a share only for the Proc that
+  made it (NET-THROUGHPUT 6): the server of the session the `Rweft` came over, as
+  the kernel stamped it. The compositor is the one server that offers shares it did
+  not make, so the kernel has one more rule, for this relay alone: through a
+  session served by the seat's designated compositor it also claims what the seat
+  service, Lictor, made. Nothing else is relayed. Until 2026-12-22 the kernel
+  claimed any live id that came back on a `Tweft`, and a program can answer its own
+  `Tweft` over two pipes: one that counted ids upward could have mapped another
+  program's object in the time between its share and its claim. Lictor takes an unclaimed share back at the retire, before it reads
+  the count that decides between freeing and parking. A retire asked for while a
+  chain can still reach the object is taken as a debt: the share goes at once, and
+  the unmap and the free are an owed free like any other, sent once no chain on the
+  device can reach the object; a chain that could waits behind it (4.5.15).
+  `warp-prove ring-xproc` witnesses both.
+
+So a host object costs the compositor no handle, no fid and no address space, and
+the 256 blobs and 64 rings a context may own need no bound of their own against
+its 1024 handles. *Rejected*: the compositor keeping each file open, which spends
+one of those handles and one of Lictor's fids an object and then needs such a
+bound; and Lictor clearing the object, which puts up to 192 MiB of writes on the
+thread that answers the secure key.
+
+**One object may be as large as a context's whole budget.** Lictor refuses a
+larger one (`limits::CTX_HOSTMEM_MAX`, 192 MiB, which is the compositor's
+per-context budget too), and the window's allocator bounds what is mapped at
+once. It joins a freed extent to its neighbours (`extents.rs`), so a window that
+holds nothing is one piece again, whatever sizes it held. What one program may map
+is bounded lower, by the shared-in pages a Proc may hold
+(`PROC_SHARED_MAP_MAX_PAGES`, 128 MiB). The broker's first bound for a ring, 1 MiB, also met device memory, which
+is minted the same way, and refused every allocation above it.
 
 **The host requirement chain, MEASURED on thyla-pi 2026-08-18 (Warp-6 V-0), not
 derived.** QEMU 10.0.11 refuses `venus=on` and `venus=on,blob=on` alike, and
@@ -3512,7 +3762,9 @@ silicon is real. **thyla-gl was PROMOTED 2026-08-18** — it had been checked on
 to the property/`strings` level, and V-0's remaining half was to boot it. It
 does. Both hosts return **byte-identical feature words**
 (`lo=0x30000013` without venus, `0x3000001b` with), which is a stronger
-cross-host agreement than the arc needed and worth having on record.
+cross-host agreement than the arc needed and worth having on record. The VM was
+removed on purpose (recorded 2026-12-21): thyla-pi is the one host now, and
+nothing runs the lavapipe leg.
 
 ### 9.2 virglrenderer's OpenGL path is not hardened against a hostile guest
 

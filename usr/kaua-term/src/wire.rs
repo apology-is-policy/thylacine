@@ -44,6 +44,7 @@ const T_KEY: u8 = 0;
 const T_RESIZE: u8 = 1;
 const T_TEXT: u8 = 2;
 const T_PALETTE: u8 = 3;
+const T_REBIND: u8 = 4;
 // Control subtags.
 const C_OSC1936: u8 = 0;
 const C_BELL: u8 = 1;
@@ -75,6 +76,10 @@ pub enum Input {
     /// diff agrees with the compositor's chrome. 18 colours: bg, fg, the
     /// ANSI sixteen -- the same order `palette_to_spec` uses.
     Palette(Palette),
+    /// COMPOSITOR-SUPERVISION 10 (vote M101): the compositor restarted and
+    /// its death retired the host's interaction binding; bind the pts afresh
+    /// against the new one and announce it as at spawn.
+    Rebind,
 }
 
 /// A wire decode failure.
@@ -248,6 +253,7 @@ pub fn encode_input(inp: &Input, out: &mut Vec<u8>) {
             put_u16(&mut p, *rows);
             T_RESIZE
         }
+        Input::Rebind => T_REBIND,
     };
     frame(tag, &p, out);
 }
@@ -460,6 +466,7 @@ pub fn parse_input(tag: u8, payload: &[u8]) -> Result<Input, WireError> {
             }
             Input::Palette(Palette { bg, fg, ansi })
         }
+        T_REBIND => Input::Rebind,
         _ => return Err(WireError::Malformed),
     };
     if !r.done() {
@@ -686,6 +693,20 @@ mod tests {
             0xFF222324, 0xFF252627, 0xFF28292A, 0xFF2B2C2D, 0xFF2E2F30, 0xFF313233,
             0xFF343536, 0xFF373839, 0xFF3A3B3C, 0xFF3D3E3F,
         ] }));
+        rt_input(Input::Rebind);
+    }
+
+    #[test]
+    fn the_rebind_is_down_tag_4_with_no_payload() {
+        // Pinned to the LITERAL, as the control subtags are: halcyond and
+        // the host ship together, and a renumbering on both sides must fail.
+        let mut buf = Vec::new();
+        encode_input(&Input::Rebind, &mut buf);
+        assert_eq!(buf, [4, 0, 0, 0, 0], "tag 4, len 0");
+        assert_eq!(parse_input(4, &[]), Ok(Input::Rebind));
+        // A byte after it is a desync, and the next tag is unallocated.
+        assert_eq!(parse_input(4, &[0]), Err(WireError::Malformed));
+        assert_eq!(parse_input(5, &[]), Err(WireError::Malformed));
     }
 
     #[test]

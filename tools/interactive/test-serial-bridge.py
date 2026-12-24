@@ -40,9 +40,11 @@
 # Usage: test-serial-bridge.py [path-to-relay]   (defaults to the sibling relay)
 # Exit 0 = PASS (both properties), 1 = FAIL.
 
+import atexit
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -56,8 +58,14 @@ BURST = 4 * 1024 * 1024   # 4 MiB -- >> any pipe/socket buffer
 PAYLOAD = b"A" * 65536
 
 
+def scratch(prefix):
+    d = tempfile.mkdtemp(prefix=prefix)
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
+    return d
+
+
 def measure_pushed():
-    d = tempfile.mkdtemp(prefix="sbtest-")
+    d = scratch("sbtest-")
     sockpath = os.path.join(d, "q.sock")
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sockpath)
@@ -107,7 +115,7 @@ def run_exit_case(stdin_open: bool) -> str:
     # Drive the relay to a BrokenPipeError on stdout with expect either still
     # alive (stdin held open) or tearing down (stdin closed first), and return
     # its stderr exit record.
-    d = tempfile.mkdtemp(prefix="sbtest-exit-")
+    d = scratch("sbtest-exit-")
     sockpath = os.path.join(d, "q.sock")
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sockpath)
@@ -153,7 +161,7 @@ def run_stall_case(stop_s: float) -> str:
     # -- a relay that is not running is not draining QEMU's serial socket, whose
     # capacity is only 8192 bytes (macOS; governed by QEMU's SO_SNDBUF, which we
     # cannot raise from this side). stop_s=0 is the CONTROL.
-    d = tempfile.mkdtemp(prefix="sbtest-stall-")
+    d = scratch("sbtest-stall-")
     sockpath = os.path.join(d, "q.sock")
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sockpath)
@@ -215,25 +223,93 @@ def measure_capacity(sndbuf: int) -> int:
     # /tmp, not tempfile.gettempdir(): AF_UNIX paths cap at 104 bytes and
     # macOS's per-user temp dir is long enough to blow that on its own.
     path = f"/tmp/lsci-cap-{os.getpid()}-{sndbuf}.sock"
+    # A file left by an earlier process of the same pid would be "seen" before
+    # the listener exists; lib.exp deletes its path before booting for the same
+    # reason.
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
     proc = subprocess.Popen(
         [sys.executable, LISTEN, "--sock", path, "--sndbuf", str(sndbuf),
          "--", sys.executable, "-c", _WRITER_PROG],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         for _ in range(100):
             if os.path.exists(path):
                 break
             time.sleep(0.05)
+        else:
+            print(f"[4] the listener never published {path}")
+            return -1
         peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # No retry: the path is published only once it listens, so a refused
+        # connect here means the listener is gone -- a failure, not a wait.
         peer.connect(path)
         try:
             # Deliberately never read: that is the condition being measured.
-            out, _ = proc.communicate(timeout=30)
+            out, err = proc.communicate(timeout=30)
         finally:
             peer.close()
-        return int(out.strip() or 0)
+        text = out.decode(errors="replace").strip()
+        if proc.returncode == 0 and text.isdigit():
+            return int(text)
+        # A writer that died before its count measured nothing; reading its
+        # empty output as 0 bytes would blame the buffer for the crash.
+        why = err.decode(errors="replace").strip().splitlines()
+        print(f"[4] sndbuf {sndbuf}: NO READING -- the measurement exited "
+              f"rc={proc.returncode}, stdout {text[:40]!r}, "
+              f"stderr {why[-1] if why else 'empty'!r}")
+        return -1
     finally:
         if proc.poll() is None:
+            proc.kill()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+_ACCEPT_ONE = (
+    "import socket\n"
+    "s=socket.socket(fileno={SERIALFD})\n"
+    "c,_=s.accept()\n"
+    "c.close()\n"
+)
+
+
+def connect_at_first_sight(hold: float):
+    """Poll for serial-listen.py's path and connect the instant it appears,
+    with bind and listen `hold` seconds apart. Returns (outcome, seconds from
+    spawn to first sight)."""
+    path = f"/tmp/lsci-pub-{os.getpid()}.sock"
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        [sys.executable, LISTEN, "--sock", path, "--hold-before-listen", str(hold),
+         "--", sys.executable, "-c", _ACCEPT_ONE],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        while not os.path.exists(path):
+            if time.monotonic() - t0 > hold + 10:
+                return "never-published", None
+            time.sleep(0.002)
+        seen = time.monotonic() - t0
+        peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            peer.connect(path)
+        except ConnectionRefusedError:
+            return "refused", seen
+        finally:
+            peer.close()
+        return "connected", seen
+    finally:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
             proc.kill()
         try:
             os.unlink(path)
@@ -286,8 +362,9 @@ def main():
     # whole value of the fix, asserted rather than assumed.
     cap_wide = measure_capacity(8 << 20)
     cap_narrow = measure_capacity(8192)
-    print(f"[4] listener sndbuf 8 MiB -> {cap_wide} bytes absorbed")
-    print(f"[4] listener sndbuf 8 KiB -> {cap_narrow} bytes absorbed (control)")
+    for label, cap in (("8 MiB", cap_wide), ("8 KiB", cap_narrow)):
+        got = f"{cap} bytes absorbed" if cap >= 0 else "no reading"
+        print(f"[4] listener sndbuf {label} -> {got}" + (" (control)" if label == "8 KiB" else ""))
     # serial-listen.py's mechanism (widen the LISTENER's SO_SNDBUF, inherited by
     # QEMU's write socket) governs capacity on BSD/macOS. On Linux, AF_UNIX flow
     # control is governed by the RECEIVER's SO_RCVBUF instead (capped at
@@ -301,7 +378,10 @@ def main():
     # on Linux (where the preflight rests on [1]-[3] + the spool). A fuller Linux
     # win (reader SO_RCVBUF + a raised rmem_max) is a noted follow-up, not needed
     # for correctness.
-    if sys.platform == "darwin":
+    if cap_wide < 0 or cap_narrow < 0:
+        cap_ok = sys.platform != "darwin"
+        print("[4] console capacity NOT MEASURED (the reason is above)")
+    elif sys.platform == "darwin":
         cap_ok = cap_wide >= (1 << 20) and cap_narrow <= (128 << 10)
         print(f"[4] console capacity {'WIDENS + CONTROLS' if cap_ok else 'IS BROKEN'}")
     else:
@@ -309,7 +389,20 @@ def main():
         print(f"[4] console capacity OS-buffer ~{cap_wide}B "
               f"(non-Darwin: AF_UNIX is rcvbuf-governed; real capacity is the [1] app spool -- informational)")
 
-    ok = spool_ok and exit_ok and stall_ok and cap_ok
+    # [5] The listener's path appears only once it listens. Waiters connect the
+    # moment it exists (lib.exp then starts the relay); a refused connect there
+    # reads as a qemu that died at startup. The hold is the control: it opens
+    # the bind-to-listen window for long enough that a listener publishing at
+    # bind() is refused every time, and first sight after the hold shows the
+    # window was really open rather than too short to hit.
+    HOLD_S = 0.5
+    outcome, seen = connect_at_first_sight(HOLD_S)
+    pub_ok = outcome == "connected" and seen is not None and seen >= HOLD_S * 0.7
+    print(f"[5] bind and listen {HOLD_S}s apart -> {outcome} at first sight "
+          f"({'-' if seen is None else f'{seen:.2f}'}s after spawn)")
+    print(f"[5] listener path {'PUBLISHED ONLY ONCE LISTENING' if pub_ok else 'PUBLISHED EARLY'}")
+
+    ok = spool_ok and exit_ok and stall_ok and cap_ok and pub_ok
     # Name the subject. A bare "PASS" here is indistinguishable from a SCENARIO
     # verdict, and it prints immediately above the scenario run -- which is
     # exactly how a mistyped `test-interactive.sh ls-3` (the real names are

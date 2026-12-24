@@ -1261,36 +1261,41 @@ static void last_descriptor_count_body(struct Proc *parent, struct Proc *child,
 }
 
 
-// A spawn's endowment is a descriptor from the parent's table to the child's: the
-// parent's close is not the last, however soon it comes.
-static void endowment_body(struct Proc *parent, struct Proc *child, struct Spoor *s,
+// A spawn's child has its descriptors before it can run: the parent's close is not
+// the last, however soon it comes, and a child that is never born closes them.
+static void endowment_body(struct Proc *parent, struct Proc **child, struct Spoor *s,
                            hidx_t fd) {
-    struct Spoor *e = NULL;
-    rights_t r = 0;
-    TEST_EXPECT_EQ(handle_endow_spoor(parent, PROC_HANDLE_MAX, &e, &r), -1, "a bad index");
-    TEST_EXPECT_EQ(handle_endow_spoor(parent, fd + 1, &e, &r), -1, "an empty slot");
-    TEST_EXPECT_EQ(handle_endow_spoor(parent, fd, &e, &r), 0, "an endowment");
-    TEST_ASSERT(e == s, "of the slot's file");
-    TEST_EXPECT_EQ((u64)r, (u64)RW, "with the slot's rights");
+    const u32 bad[2]   = { (u32)fd, PROC_HANDLE_MAX }, wild[2] = { (u32)fd, ~0u };
+    const u32 empty[2] = { (u32)fd, (u32)fd + 1 },     good[1] = { (u32)fd };
+    struct handle_endowment give = { .from = parent, .fds = bad, .n = 2, .limit = ~0u };
+    TEST_EXPECT_EQ(handle_table_endow(*child, &give), -1, "a number out of range");
+    give.fds = wild;
+    TEST_EXPECT_EQ(handle_table_endow(*child, &give), -1, "at the far end too");
+    give.fds = empty;
+    TEST_EXPECT_EQ(handle_table_endow(*child, &give), -1, "an empty slot");
+    TEST_EXPECT_EQ(handle_table_count((*child)->handles), 0, "and none of the files go");
+    TEST_EXPECT_EQ(__atomic_load_n(&s->fd_refs, __ATOMIC_ACQUIRE), 1, "the good one included");
+    TEST_EXPECT_EQ(handle_set_cloexec(parent, fd, true), 0, "marked for the parent's exec");
+    give.fds = good;
+    give.n   = 1;
+    TEST_EXPECT_EQ(handle_table_endow(*child, &give), 0, "one descriptor");
+    struct Handle h = { 0 };
+    TEST_EXPECT_EQ(handle_get(*child, 0, &h), 0, "is the child's number 0");
+    TEST_ASSERT(h.obj == s, "the same file");
+    TEST_EXPECT_EQ((u64)h.rights, (u64)RW, "with the slot's rights");
+    handle_put(&h);
+    TEST_EXPECT_EQ(handle_get_cloexec(*child, 0), 0, "kept over the child's exec");
 
-    // Installed: the parent closes first, then the thunk's two steps.
     TEST_EXPECT_EQ(handle_close(parent, fd), 0, "the parent closes at once");
     TEST_EXPECT_EQ(g_lk_fd_closes, 0u, "which is not the last close");
     TEST_ASSERT(spoor_fd_open(s), "the open file stands");
-    hidx_t cfd = handle_alloc(child, KOBJ_SPOOR, r, e);
-    TEST_ASSERT(cfd >= 0, "the child's install");
-    TEST_ASSERT(!spoor_fd_drop(e), "whose slot takes over from the endowment");
-    TEST_EXPECT_EQ(g_lk_fd_closes, 0u, "and that is not a close either");
 
-    // Never installed: the unwind is the close, once the slot has gone.
-    struct Spoor *e2 = NULL;
-    TEST_EXPECT_EQ(handle_endow_spoor(child, cfd, &e2, &r), 0, "a second endowment");
-    TEST_EXPECT_EQ(handle_close(child, cfd), 0, "its source closes");
-    TEST_EXPECT_EQ(g_lk_fd_closes, 0u, "the endowment still counts");
-    sys_spawn_unbump_fds(child, &e2, 1);
-    TEST_EXPECT_EQ(g_lk_fd_closes, 1u, "the unwind is the last close");
-    TEST_ASSERT(g_lk_fd_close_last == s, "of the open file");
-    TEST_ASSERT(!g_lk_fd_close_heard, "and no program reads its answer");
+    (*child)->state = PROC_STATE_ZOMBIE;
+    proc_free(*child);
+    *child = NULL;
+    TEST_EXPECT_EQ(g_lk_fd_closes, 1u, "a child that never ran closes it");
+    TEST_ASSERT(g_lk_fd_close_last == s, "that file");
+    TEST_ASSERT(!g_lk_fd_close_heard, "and no program reads the answer");
 }
 
 void test_filelock_endowment_is_a_descriptor(void) {
@@ -1304,7 +1309,7 @@ void test_filelock_endowment_is_a_descriptor(void) {
     if (s && parent) fd = handle_alloc(parent, KOBJ_SPOOR, RW, s);
     if (fd >= 0 && child) {
         s->qid.path = 1;
-        endowment_body(parent, child, s, fd);
+        endowment_body(parent, &child, s, fd);
     } else {
         test_fail("filelock: fixture allocation failed");
     }

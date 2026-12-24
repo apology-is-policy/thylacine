@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-11-14
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -39,7 +39,7 @@ a user fault. Four outcomes:
 | `FAULT_HANDLED` | resolved; the return-from-exception re-runs the faulting instruction |
 | `FAULT_UNHANDLED_USER` | bad address or denied permission — the caller terminates the Proc with `snare:segv` |
 | `FAULT_USER_BUS` | a **valid** mapping whose backing store failed, or an abort no page install can resolve — an alignment fault or a synchronous external abort on a mapped page (B-1a' round 4, F17) — `snare:bus` |
-| `FAULT_USER_DYING` | a user fault left unresolved while the faulting thread's death was pending (`thread_die_pending`, sampled before and after the page-in) — the death is its disposition: no `user fault:` line, no `snare:*` of its own (EL0 handling: [[sub-kernel-exception]]) |
+| `FAULT_USER_DYING` | a user fault left unresolved while the faulting thread's death was pending (`thread_die_pending`, read once, after the page-in) — the death is its disposition: no `user fault:` line, no `snare:*` of its own (EL0 handling: [[sub-kernel-exception]]) |
 | `FAULT_FATAL` | reserved; fatal kernel paths extinct in place |
 
 The `FAULT_USER_BUS` / `FAULT_UNHANDLED_USER` distinction is the substance, not
@@ -74,7 +74,7 @@ session.
 under exactly the corruption it exists for instead of disabling itself.
 
 **The user path** is `vma_lookup` → permission check → resolve backing PA →
-install the PTE, all under `vma_lock`, with one arm that cannot run under a
+install the PTE, all under `as->lock`, with one arm that cannot run under a
 spinlock.
 
 Two properties of that install are load-bearing and invisible. The offset is
@@ -101,14 +101,14 @@ executable.
 
 ## Concurrency
 
-**The whole fast path runs under `Proc.vma_lock`** — lookup, resolve and
+**The whole fast path runs under `AddrSpace.lock`** — lookup, resolve and
 install as one atomic sequence. This is the #713 fix. Before it, the walker
 raced a sibling thread's detach and could install a leaf PTE aliasing a page
 already recycled into kernel memory: a wild kernel pointer appearing inside a
 user address space. The same lock serializes two concurrent faults that would
 otherwise race sub-table construction and orphan one.
 
-Lock order is `vma_lock → burrow lock → buddy`, matching the attach path, so
+Lock order is `as->lock → burrow lock → buddy`, matching the attach path, so
 there is no inversion.
 
 **The ordinary arms take no Burrow reference.** A demand-paged anonymous or lazy
@@ -121,7 +121,7 @@ mapping (and therefore the Burrow) alive.
 **The file arm breaks the lock deliberately**, and the protocol is the
 interesting part of this file:
 
-1. Under `vma_lock`, observe the slot is not resident. Take a Burrow
+1. Under `as->lock`, observe the slot is not resident. Take a Burrow
    **reference** and record the request. The VMA holds a mapping ref, so the
    Burrow is alive *now*, which is what makes taking the ref safe.
 2. Drop the lock. Read from the backing file — a 9P round trip that blocks, and
@@ -175,7 +175,7 @@ RX mapping, with a non-exec-class Burrow as the control.
 
 The pin is what makes step 3 safe against both use-after-free and address
 reuse: the Burrow cannot be freed *or* have its allocator slot recycled under
-us. It is dropped exactly once, outside `vma_lock`, because the last reference
+us. It is dropped exactly once, outside `as->lock`, because the last reference
 may sleep.
 
 **Nothing past the EXITING commit sleeps (thread-model C3).** The FILE miss is
@@ -229,13 +229,17 @@ death can unwind the page-in's read, a fault that fails while
 abandoned a peer JIT thread's 9P text read (`9p: op abandoned (tag 0, death)`),
 the pager answered `snare:bus`, and the console printed a user fault that
 never happened; that thread's `exits()`, when it was the last out, recorded
-status 1 over the group's claim ([[sub-kernel-death]]). Pending is sampled before the page-in as well as after,
-so a terminate latch a peer revokes while the read unwinds (by installing a
-handler) still answers DYING; the EL0 arm then finds the latch stale and
-re-executes, and the re-executed fault meets a page-in no latch shapes.
-Witnesses: `demand_page.file_read_error_dying_is_death` (control: the same
-failed read with no death pending is BUS),
-`demand_page.file_read_revoked_latch_is_dying`.
+status 1 over the group's claim ([[sub-kernel-death]]). Pending is read once,
+after the page-in. A read that gave up for a terminate latch committed the death
+where it read it (ARCH 8.8.2, [[sub-kernel-notes]]), so a handler a peer installs
+while the read unwinds revokes nothing: the fault still answers DYING, and the EL0
+arm dies of the committed note. Until vote 35 the predicate was also sampled before
+the page-in, because a revoked latch left only that sample true and the arm then
+re-executed. Witnesses: `demand_page.file_read_error_dying_is_death` (control: the
+same failed read with no death pending is BUS),
+`demand_page.file_read_revoked_latch_is_dying` (the stub read gives up for the
+death, as dev9p's does, then registers a handler: DYING, and the death is the
+interrupt's).
 
 The note did not exist when this dossier was written, deliberately: half its
 enforcement was unswept, and an invariant written from half its enforcement is
@@ -472,7 +476,13 @@ As built: `fault_info` decodes `is_alignment` / `is_external`, and the top of
 `is_permission` holds -- the class decides, not the page. The kernel-mode
 uaccess entry (`arch/arm64/exception.c`) already admitted only the three
 classes, so a kernel-side alignment fault through a user pointer still
-extincts as the kernel bug it is. Witnesses:
+extincts as the kernel bug it is. (Since 2026-11-10 that entry also sends a
+synchronous external abort on the access itself to the uaccess fixup: a user's
+device window whose device refused the access fails the copy instead of
+reaching this file's catch-all. The predicate is `fault_is_user_access_bus`,
+here beside the decoder: DFSC 0x10 on a data abort, and a user address wherever
+the abort reports one (`ESR.FnV` clear). [[sub-kernel-exception]].)
+Witnesses:
 `demand_page.alignment_abort_is_bus_not_handled` (a synthetic 0x21 and a 0x10
 on a mapped, admitting page -> `FAULT_USER_BUS`; CONTROL: a translation fault
 on the same VA -> `FAULT_HANDLED`) and `/bus-probe-child` from EL0 (joey: a
@@ -593,6 +603,9 @@ the payer one page while it sleeps, under a three-page window: it lands),
 `demand_page.file_cached_image_takes_no_payer`.
 
 ### Shared anonymous memory: the payer pays the mint, a sharer pays its leaf (2026-11-14; operator votes 117 + 119)
+
+A waterhole has no arm: its leaves are all there from the map to the unmap
+([[sub-kernel-waterhole]]), so the peer probe answers whatever the prot admits.
 
 The `BURROW_TYPE_ANON_SHARED` arm is demand-zero like lazy-anonymous and runs
 entirely under the held `as->lock` (no slow path), with three differences.

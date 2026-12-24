@@ -21,8 +21,9 @@
 # measured against itself and always agrees.
 #
 # Usage:
-#   tools/check-doc-tables.sh              # the scripture a reviewer reads
-#   tools/check-doc-tables.sh --all        # every tracked .md
+#   tools/check-doc-tables.sh              # the scripture a reviewer reads (build.sh runs it)
+#   tools/check-doc-tables.sh --all        # every tracked .md; a group heading in a table and
+#                                          # a line of prose that starts with a pipe are reported too
 #   tools/check-doc-tables.sh FILE...      # named files
 #
 # Exits nonzero if anything is reported.
@@ -34,7 +35,7 @@ cd "$(dirname "$0")/.." || exit 2
 FILES=()
 case "${1:-}" in
   --all) while IFS= read -r f; do FILES+=("$f"); done < <(git ls-files '*.md') ;;
-  "")    FILES=(docs/ARCHITECTURE.md CLAUDE.md) ;;
+  "")    FILES=(docs/ARCHITECTURE.md docs/AUDIT-TRIGGERS.md docs/ERRORS.md specs/SPEC-TO-CODE.md CLAUDE.md) ;;
   *)     FILES=("$@") ;;
 esac
 if [ ${#FILES[@]} -eq 0 ]; then echo "no files to check" >&2; exit 2; fi

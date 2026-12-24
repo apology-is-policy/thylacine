@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i31, inv-i32, inv-i44, inv-i48]
 validated-by: [gate-smp, spec-thread-reap]
 locks: [lock-proc-threads, lock-proc-table]
 created: 2026-08-01
-updated: 2026-11-04
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -38,7 +38,9 @@ default), which several guards rely on.
 joiner) or of a thread that never ran (by its creator); the caller must ensure
 `t` is not current. An exited user thread is `thread_reap_dead`'s alone, and
 `thread_free` extincts on one. `thread_switch(next)` is the **test-only**
-direct-switch primitive — production multitasking is `sched()`.
+direct-switch primitive — production multitasking is `sched()`. It counts
+its switch-in as a dispatch, as `sched()` does (`sched_note_switch_in`:
+`nsched`, `last_cpu`; `context.round_trip`).
 
 **Identity** (ARCH 7.3.4, thread-model C6). A tid comes from the one id space
 pids come from (`proc_id_alloc`, [[sub-kernel-proc]]). A Proc's first thread
@@ -240,12 +242,21 @@ is the answer to a question the run states cannot answer: a thread that has
 already gone SLEEPING or EXITING may *still be executing*, on its own kstack,
 in the middle of the register-save half of its own switch.
 
-`thread_free` therefore gates in four stages: refuse RUNNING/current/
-uninitialized; `sched_remove_if_runnable` (walks every CPU's run tree under
-their locks); re-check RUNNING as a loud backstop (a peer transitioning `t`
-here should now be impossible, so extinct rather than free-under-run); then
-**spin on `on_cpu`**. Only then unlink and hand the stack to `kstack_free`,
-which caches it or restores its guard and frees it.
+`thread_free` therefore gates in three stages: refuse RUNNING/current/
+uninitialized; refuse a thread that is not dead -- one a run tree has taken
+(its `queue_mark`, QUEUED at every insert) that has not exited, or one a tree
+still holds (operator vote M87, 2026-12-14); then **spin on `on_cpu`**. A
+readied thread may be stolen, run or put to sleep at any moment, so until
+2026-12-14's walk of every run tree a steal that took it before the walk could
+set it RUNNING after the re-check and sleep before the spin let the free go on.
+A test frees a thread it readied only after claiming it off its tree
+(`sched_claim_for_test`, which marks it CLAIMED) or after its exit.
+Only then unlink and hand the stack to `kstack_free`,
+which caches it or restores its guard and frees it. In a `KERNEL_TESTS` build a
+kproc thread is taken off the kernel suite's list of test threads
+(`test_kthread_forget`, under that list's leaf lock) between the spin and the
+unlink, so the suite never reads a listed thread after its free
+([[sub-substrate-kernel-suite]]).
 
 **The account (MM-1).** `pool_pages` are charged to the payer's account as `CLASS_META`, and `pool_sponsor` keeps who paid, with a reference, until the same two sites that return the pool: `thread_reap_dead` and `thread_destroy`. [[sub-kernel-accounts]].
 
@@ -450,8 +461,8 @@ on a spent id space, and when the pool refuses a non-exempt payer. Everything el
 of a corrupted/already-freed/RUNNING/current/uninitialized Thread, or of an
 exited user thread (a second reaper); `thread_reap_dead` of a corrupted,
 not-exited or kernel thread;
-`thread_switch` into a corrupted, uninitialized, EXITING, or `on_cpu`
-thread; `thread_unlink` on a list-head mismatch; a stack whose guard cannot
+`thread_switch` into a corrupted, uninitialized, EXITING, `on_cpu` or
+queued thread; `thread_unlink` on a list-head mismatch; a stack whose guard cannot
 be restored on its way back to the buddy (`kstack_release`); a spent id
 space at a boot idle's create.
 
@@ -492,10 +503,11 @@ at the bottom of the deepest syscall chain (ARCH 8.12).
   corrupts the *recycled* thread's `ctx.sp` → a wild SP fault in its own
   guard, reported as "kernel stack overflow". SMP-only, ~10-20% on the exact
   clean binary. Any change to the free path must preserve the gate order.
-- The `thread_switch` safe-use contract is **narrower than its gates**: the
-  target must be off-CPU *and* off-tree. Off-CPU is gated; off-tree is a
-  documented contract only, deliberately left ungated to avoid a false trip
-  on a link field a future scheduler refactor might repurpose.
+- The `thread_switch` safe-use contract: the target must be off-CPU *and*
+  off-tree, and both are gated -- off-CPU by `on_cpu`, off-tree by
+  `run_tree_owner`, which names the tree that holds a thread (its links do
+  not: a lone band head has none). Until R30 (2026-12-14) the off-tree half
+  was a documented contract only.
 - `ctx.ttbr0` baked to the kernel root is a fail-safe, not an optimization —
   do not "fix" it to the Proc's root.
 - The guard restore before `free_pages` is not optional: a page left
@@ -536,7 +548,6 @@ at the bottom of the deepest syscall chain (ARCH 8.12).
 - No dedicated per-CPU exception/IRQ stack: a kernel IRQ builds its frame on
   the interrupted thread's own kstack. Unrelated to #788 and recorded as
   future hardening in `thread.h`.
-- `thread_switch`'s off-tree half of the contract is unenforced (above).
 
 ## Caveats
 
@@ -555,6 +566,13 @@ at the bottom of the deepest syscall chain (ARCH 8.12).
   `proc_holds_tid` (behind tkill and tgkill) walks the list under the lock, so it sees a
   worker that has committed EXITING and not yet switched out (at most one per
   CPU) and answers ESRCH once the resume path has freed it.
+- **Nothing re-checks the state after the `on_cpu` spin** (a HYPOTHESIS read
+  from code on 2026-12-10, not reproduced). A steal that marks `t` on_cpu after
+  the RUNNING re-check makes the spin wait out `t`'s whole run, and `t` can
+  switch out SLEEPING or RUNNABLE, after which it is unlinked while on a wait
+  list or a run tree. Only a free of a readied thread that has not exited can
+  reach it: production frees exited threads, and some kernel tests free readied
+  ones. Owned in OPEN-BUGS (2026-12-10T17:54:55Z).
 - **A refused first create burns the pid as a tid.** `thread_id_for` claims the
   pid before the pool charge, so a Proc whose first create is refused gives its
   next thread a drawn tid. Every user-reachable first create is rfork's, whose

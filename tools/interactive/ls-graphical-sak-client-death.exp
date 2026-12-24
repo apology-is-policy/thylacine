@@ -1,0 +1,138 @@
+#!/usr/bin/env expect
+# ls-graphical-sak-client-death -- a compositor that dies during a trusted episode
+# (COMPOSITOR-SUPERVISION.md sections 3 and 8).
+#
+# THYLACINE_TEST_EPISODE_DEATH=1 puts thylacine.test-episode-death on the kernel command
+# line: a test-mode tapestryd dies 1.5 s into the boot's first trusted episode, and says
+# nothing, because the console is frozen for it.
+#
+# The episode is a real one: `imperium chown dac` waits for the key when the compositor
+# goes. The kernel must fail the seat and confer nothing. Warden's keeper starts another
+# compositor 50 ms later, while the seat is still failed (Lictor shows its notice for
+# 1.5 s), so at least one start must be refused with no compositor named by the kernel,
+# and retried uncounted. Only once Lictor has given the seat back may one be admitted.
+#
+# Then the shell must hold no authority, and a second chord must open and close an
+# episode with nothing pending: the new compositor acknowledges its cancellation.
+#
+# Without the kernel's NORMAL check at the designation, the first start is named while the
+# seat is failed: no refusal comes and the scenario fails there. Without the failure at
+# the compositor's death the episode runs on to the prompt's own 60 s.
+#
+# Runs under HVF on the ci image.
+
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_SERIAL_SAK) 0
+set ::env(THYLACINE_TEST_EPISODE_DEATH) 1
+
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+lc_require_image {shell}
+
+proc key {chord} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k $chord} e]} { lc_fail $e }
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+lc_send "imperium chown dac"
+set asked {}
+while {[llength $asked] < 2} {
+    lc_within 30 {
+        -re {press the SAK|corvus: imperium: request from michael} { if {$expect_out(0,string) ni $asked} { lappend asked $expect_out(0,string) } }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the request" }
+        timeout { lc_fail "the request never waited for the operator: saw {$asked}" }
+        eof { lc_fail "unexpected EOF at the request" }
+    }
+}
+lc_step "a request for authority waits for the operator"
+key "ctrl+alt+f10"
+lc_within 20 {
+    -re {lictor: trusted scanout active generation=([0-9]+) } {
+        if {$expect_out(1,string) != 1} { lc_fail "the chord opened generation $expect_out(1,string): the lever watches the boot's first" }
+        lc_step "the chord opened the boot's first trusted episode"
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the chord" }
+    timeout { lc_fail "no takeover within 20s of the chord" }
+    eof { lc_fail "unexpected EOF at the chord" }
+}
+
+# Told by five processes, in any order but the two that are checked.
+set want {prompt failed keeper restart unnamed refused recovered retired admitted console}
+set seen {}
+while {[llength $seen] < [llength $want]} {
+    lc_within 60 {
+        -re {corvus: imperium: [^\r\n]*[\r\n]|lictor: kernel closed trusted seat [^\r\n]*[\r\n]|lictor: trusted seat recovered; nothing was conferred|lictor: peer refused [^\r\n]*[\r\n]|lictor: retired the gone compositor's [0-9]+ objects|lictor: accepted compositor peer|lictor: episode closed: [^\r\n]*[\r\n]|warden: compositor pid=[0-9]+ exited [^\r\n]*[\r\n]|warden: compositor (->|refused|gave up|stopped)[^\r\n]*[\r\n]|aurora: console re-attached [0-9]+x[0-9]+ cells|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            set k ""
+            switch -glob -- $m {
+                "*EXTINCTION:*"                   { lc_extinction_fail "kernel extinction after the compositor's death" }
+                "*imperium: console read FAILED*" { set k prompt }
+                "*closed trusted seat (scanout private)*" { set k failed }
+                "*exited*before readiness*"       { set k "" }
+                "*exited code=*"                  { set k keeper }
+                "*-> restart 1/3*"                { set k restart }
+                "*peer refused*designated=0 known=true alive=1*" { set k unnamed }
+                "*refused by the seat*not counted*" { set k refused }
+                "*seat recovered*"                { set k recovered }
+                "*retired the gone*"              { set k retired }
+                "*accepted compositor*"           { set k admitted }
+                "*console re-attached*"           { set k console }
+                default                           { lc_fail "the episode's end went wrong (seen so far: $seen): $m" }
+            }
+            if {$k eq "recovered" && ("refused" ni $seen || "unnamed" ni $seen)} {
+                lc_fail "the seat came back before any start was refused: the premise failed (seen so far: $seen)"
+            }
+            if {$k in {retired admitted} && "recovered" ni $seen} {
+                lc_fail "$k before the seat was given back (seen so far: $seen): $m"
+            }
+            if {$k ne "" && $k ni $seen} { lappend seen $k; lc_step "after the death: $m" }
+        }
+        timeout { lc_fail "stopped short: saw {$seen} of {$want} (60s without another line)" }
+        eof { lc_fail "unexpected EOF after the compositor's death" }
+    }
+}
+
+lc_send "imperium --list; echo list-done"
+lc_within 30 {
+    -re {imperium: not currently elevated \(a plain shell\)(.|\n)*\nlist-done} { lc_step "the shell holds no authority" }
+    -re {\nlist-done} { lc_fail "imperium --list does not say the shell is plain" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the list" }
+    timeout { lc_fail "the shell never answered after the episode (30s)" }
+    eof { lc_fail "unexpected EOF at the list" }
+}
+
+# A key counts only once the panel is visible, and no line says when it is: Enter is
+# pressed each second until the episode ends.
+key "ctrl+alt+f10"
+lc_within 20 {
+    -re {lictor: trusted scanout active generation=([0-9]+) } { lc_step "a second chord opened generation $expect_out(1,string)" }
+    -re {lictor: kernel closed trusted seat[^\r\n]*[\r\n]} { lc_fail "the second episode failed: the new compositor did not let the seat go" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction at the second chord" }
+    timeout { lc_fail "no takeover within 20s of the second chord" }
+    eof { lc_fail "unexpected EOF at the second chord" }
+}
+set closed ""
+for {set n 0} {$n < 20 && $closed eq ""} {incr n} {
+    key "ret"
+    lc_within 1 {
+        -re {lictor: (episode closed: [^\r\n]*|kernel closed trusted seat[^\r\n]*|seat failed: [^\r\n]*)[\r\n]} { set closed $expect_out(1,string) }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction in the second episode" }
+        timeout {}
+        eof { lc_fail "unexpected EOF in the second episode" }
+    }
+}
+if {![string match "episode closed: *" $closed]} { lc_fail "the second episode did not close by Enter: '$closed'" }
+lc_step "the second episode closed ($closed)"
+lc_send "echo alive-after"
+lc_within 30 {
+    -re {\nalive-after[\r\n]} { lc_step "the shell runs on" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction after the second episode" }
+    timeout { lc_fail "the shell runs no command after the second episode (30s)" }
+    eof { lc_fail "unexpected EOF after the second episode" }
+}
+lc_pass "a compositor that died in a trusted episode failed the seat and conferred nothing, its successor was admitted only after the seat was given back, and the seat works again"

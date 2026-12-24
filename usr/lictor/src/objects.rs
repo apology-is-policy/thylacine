@@ -3,8 +3,26 @@
 //! command streams are additionally scoped by the backend's context attachments;
 //! this ledger is not a claim to validate an arbitrary GPU command language.
 use alloc::vec::Vec;
+use crate::limits::{CTX_HOSTMEM_MAX, CTX_HOST_OBJECTS, PROGRAM_TEXTURE_MAX, TEXTURE_MAX};
 
 pub const TRUSTED_ID_START: u32 = 0x8000_0000;
+/// The service's own resources. No client names one (`valid_id`), and each has
+/// one owner: the trusted screen's image is in one of the first two, and the
+/// normal cursor's plane is the third.
+pub const TRUSTED_IMAGES: [u32; 2] = [TRUSTED_ID_START + 1, TRUSTED_ID_START + 3];
+pub const TRUSTED_CURSOR: u32 = TRUSTED_ID_START + 2;
+/// Whether a bind of `id` whose deadline passed parks the id's free until a
+/// later accepted bind. The service's own ids never do: only `unref_own`
+/// frees one, at phase 0, and never one a trusted bind may still name. An
+/// episode's return there is an accepted restore bind queued behind its
+/// bind, or a dead engine; the neutral field shown between two compositors
+/// stands from its bind's first command until a later accepted bind queued
+/// behind it, and the screen remakes and lets go of nothing meanwhile
+/// (`Screen::bind_field`). Parked, one would only hold a client's slot (and
+/// its count) until the next drain.
+pub fn parks_on_late_bind(id: u32) -> bool { id < TRUSTED_ID_START }
+const _: () = assert!(TRUSTED_IMAGES[0] != TRUSTED_IMAGES[1]
+    && TRUSTED_IMAGES[0] != TRUSTED_CURSOR && TRUSTED_IMAGES[1] != TRUSTED_CURSOR);
 pub const MAX_OBJECTS: usize = 4096;
 pub const MAX_ATTACHMENTS: usize = 16384;
 
@@ -14,18 +32,44 @@ pub enum Kind { Resource, Context }
 pub enum Error { Invalid, Missing, Busy, Full, WrongOwner }
 
 #[derive(Clone, Copy)]
-struct Object { owner: u64, id: u32, kind: Kind, retiring: bool, serial: u64, born_in: u32 }
+struct Object { owner: u64, id: u32, kind: Kind, retiring: bool, serial: u64, born_in: u32, bytes: u64, payer: u64, texture: u64 }
 #[derive(Clone, Copy)]
 struct Attachment { owner: u64, ctx: u32, res: u32 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Retirement { owner: u64, id: u32, kind: Kind, serial: u64 }
+impl Retirement {
+    pub fn owner(&self) -> u64 { self.owner }
+}
+
+/// An owner's links, contexts and resources a request can still retire
+/// (`Objects::left_of`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Left { pub links: Vec<(u32, u32)>, pub contexts: Vec<u32>, pub resources: Vec<u32> }
+impl Left {
+    pub fn len(&self) -> usize { self.links.len() + self.contexts.len() + self.resources.len() }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+}
+
+/// The start of the widest run of ids from 1 to `end` that `taken` leaves free.
+/// Not one past the highest: an id near `end` would leave its successors none.
+pub fn free_run(taken: &mut Vec<u32>, end: u32) -> u32 {
+    taken.sort_unstable();
+    let (mut from, mut best, mut len) = (1u32, 1u32, 0u32);
+    for id in taken.iter().map(|&id| id.min(end)).chain([end]) {
+        if id > from && id - from > len { (best, len) = (from, id - from); }
+        from = from.max(id.saturating_add(1));
+    }
+    best
+}
 
 #[derive(Default)]
 pub struct Objects {
     next_serial: u64,
     entries: Vec<Object>,
     attachments: Vec<Attachment>,
+    /// The most texture memory one program has had, and all of them with the compositor.
+    texture_peak: (u64, u64),
 }
 impl Objects {
     fn valid_id(id: u32) -> bool { id != 0 && id < TRUSTED_ID_START }
@@ -35,14 +79,58 @@ impl Objects {
         if self.entries.len() == MAX_OBJECTS { return Err(Error::Full); }
         let serial = self.next_serial.checked_add(1).ok_or(Error::Full)?;
         self.next_serial = serial;
-        self.entries.push(Object { owner, id, kind, retiring: false, serial, born_in: 0 });
+        self.entries.push(Object { owner, id, kind, retiring: false, serial, born_in: 0, bytes: 0, payer: 0, texture: 0 });
         Ok(())
     }
-    /// A host blob is minted under a context, with or without a later attach.
-    pub fn reserve_in(&mut self, owner: u64, id: u32, ctx: u32) -> Result<(), Error> {
+    /// A host blob of `bytes` is minted under a context, with or without a later attach.
+    pub fn reserve_in(&mut self, owner: u64, id: u32, ctx: u32, bytes: u64) -> Result<(), Error> {
         self.reserve(owner, id, Kind::Resource)?;
-        self.entries.last_mut().unwrap().born_in = ctx;
+        let o = self.entries.last_mut().unwrap();
+        (o.born_in, o.bytes) = (ctx, bytes);
         Ok(())
+    }
+    /// Whether `ctx` may be given a host object of `bytes`. The compositor charges
+    /// a context for the objects it has; one it gave back is charged here, until
+    /// the device has let go of it and the entry is gone. Its free is a debt for as
+    /// long as the context's own work runs, and nothing else would stop a program
+    /// that allocates and frees meanwhile. A context that owes nothing is the
+    /// compositor's to judge.
+    pub fn host_room(&self, ctx: u32, bytes: u64) -> bool {
+        let (mut count, mut held, mut owes) = (0, bytes, false);
+        for o in self.entries.iter().filter(|o| o.born_in == ctx) {
+            count += 1;
+            held = held.saturating_add(o.bytes);
+            owes |= o.retiring;
+        }
+        !owes || (held <= CTX_HOSTMEM_MAX && count < CTX_HOST_OBJECTS)
+    }
+    /// A texture or a buffer of `bytes` in the host's memory (`texture::host_bytes`),
+    /// charged to `payer` (`texture::payer`; 0 is the compositor) until the entry is gone.
+    pub fn reserve_texture(&mut self, owner: u64, id: u32, payer: u64, bytes: u64) -> Result<(), Error> {
+        self.reserve(owner, id, Kind::Resource)?;
+        let o = self.entries.last_mut().unwrap();
+        (o.payer, o.texture) = (payer, bytes);
+        let (own, all) = self.textures(payer);
+        if payer != 0 { self.texture_peak.0 = self.texture_peak.0.max(own); }
+        self.texture_peak.1 = self.texture_peak.1.max(all);
+        Ok(())
+    }
+    /// The texture memory `payer` has, and all of it. One given back counts until the
+    /// device has let go of it, as in `host_room`.
+    fn textures(&self, payer: u64) -> (u64, u64) {
+        self.entries.iter().fold((0u64, 0u64), |(own, all), o| {
+            (own.saturating_add(if o.payer == payer { o.texture } else { 0 }), all.saturating_add(o.texture))
+        })
+    }
+    /// Whether `payer` may be given `bytes` more. The compositor always may: its screens
+    /// count in the whole, so what they take is refused to a program and never to them.
+    pub fn texture_room(&self, payer: u64, bytes: u64) -> bool {
+        let (own, all) = self.textures(payer);
+        payer == 0 || (own.saturating_add(bytes) <= PROGRAM_TEXTURE_MAX && all.saturating_add(bytes) <= TEXTURE_MAX)
+    }
+    /// All the texture memory now, then the most one program and all have had.
+    pub fn texture_census(&self) -> (u64, u64, u64) {
+        (self.textures(0).1, self.texture_peak.0, self.texture_peak.1)
     }
     /// Whether a stream on `ctx` can reach `res`. Asked of retiring objects too:
     /// the link outlives the retirement until the device has dropped it. Only a
@@ -92,9 +180,15 @@ impl Objects {
         res.dedup();
         res
     }
-    /// The contexts the ledger links `res` to.
-    pub fn links(&self, owner: u64, res: u32) -> Vec<u32> {
-        self.attachments.iter().filter(|a| a.owner == owner && a.res == res).map(|a| a.ctx).collect()
+    /// The contexts the ledger links `res` to, whoever owns it: an owed free is
+    /// paid under any later owner, and a link it left would keep its pins.
+    pub fn links(&self, res: u32) -> Vec<u32> {
+        self.attachments.iter().filter(|a| a.res == res).map(|a| a.ctx).collect()
+    }
+    /// `detached` for a link of an owed free (`links`).
+    pub fn unlinked(&mut self, ctx: u32, res: u32) -> Result<(), Error> {
+        let owner = self.attachments.iter().find(|a| a.ctx == ctx && a.res == res).ok_or(Error::Missing)?.owner;
+        self.detached(owner, ctx, res)
     }
     /// Call only after backend detach completion. A failed detach retains the
     /// relationship, preventing premature reuse or backing release.
@@ -118,6 +212,44 @@ impl Objects {
             o.born_in = 0;
         }
         Ok(())
+    }
+
+    /// What `owner` has here that a request can still retire
+    /// (COMPOSITOR-SUPERVISION.md section 4). An entry already retiring is
+    /// the device's to finish, and so is a link with a retiring end: the
+    /// detach request refuses it, and its context's destroy ends it.
+    pub fn left_of(&self, owner: u64) -> Left {
+        let live = |kind: Kind| {
+            let mut ids: Vec<u32> = self.entries.iter()
+                .filter(|o| o.owner == owner && o.kind == kind && !o.retiring).map(|o| o.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let (contexts, resources) = (live(Kind::Context), live(Kind::Resource));
+        let links = self.attachments.iter()
+            .filter(|a| a.owner == owner && contexts.binary_search(&a.ctx).is_ok()
+                && resources.binary_search(&a.res).is_ok())
+            .map(|a| (a.ctx, a.res)).collect();
+        Left { links, contexts, resources }
+    }
+    /// Everyone with an entry here, each once.
+    pub fn owners(&self) -> Vec<u64> {
+        let mut owners: Vec<u64> = self.entries.iter().map(|o| o.owner).collect();
+        owners.sort_unstable();
+        owners.dedup();
+        owners
+    }
+    /// Where the next compositor starts its ids of `kind` (`free_run`), 0 with no
+    /// entry of that kind. After a retire what is here was set aside (vote M108),
+    /// and an id from there on is one nothing here has.
+    pub fn free_from(&self, kind: Kind) -> u32 {
+        let mut ids: Vec<u32> = self.entries.iter().filter(|o| o.kind == kind).map(|o| o.id).collect();
+        if ids.is_empty() { 0 } else { free_run(&mut ids, TRUSTED_ID_START) }
+    }
+    /// `owner`'s entries, retiring or not, and links.
+    pub fn count_of(&self, owner: u64) -> usize {
+        self.entries.iter().filter(|o| o.owner == owner).count()
+            + self.attachments.iter().filter(|a| a.owner == owner).count()
     }
 
     /// Stop admission before starting device retirement. Pins and the ID remain
@@ -161,6 +293,67 @@ impl Objects {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_late_bind_parks_a_clients_id_and_never_the_services_own() {
+        for id in [1, 2, TRUSTED_ID_START - 1] { assert!(parks_on_late_bind(id), "{:#x}", id); }
+        for id in [TRUSTED_ID_START, TRUSTED_IMAGES[0], TRUSTED_IMAGES[1], TRUSTED_CURSOR, u32::MAX] {
+            assert!(!parks_on_late_bind(id), "{:#x}", id);
+        }
+    }
+    #[test]
+    fn what_a_context_gave_back_is_charged_until_the_entry_is_gone() {
+        const MIB: u64 = 1 << 20;
+        let mut o = Objects::default();
+        o.reserve(1, 3, Kind::Context).unwrap();
+        o.reserve_in(1, 7, 3, 160 * MIB).unwrap();
+        assert!(o.host_room(3, 64 * MIB), "a context that owes nothing is the compositor's to judge");
+        let ticket = o.retire(1, 7, Kind::Resource).unwrap();
+        assert!(!o.host_room(3, 64 * MIB), "160 owed and 64 more pass the budget");
+        assert!(o.host_room(3, 32 * MIB), "160 owed and 32 more are the budget");
+        assert!(o.host_room(4, 192 * MIB), "another context pays for none of it");
+        o.retired(ticket).unwrap();
+        assert!(o.host_room(3, 192 * MIB), "the entry is gone, and the charge with it");
+    }
+    #[test]
+    fn a_context_that_owes_is_bounded_by_number_too() {
+        let mut o = Objects::default();
+        for id in 1..CTX_HOST_OBJECTS as u32 { o.reserve_in(1, id, 3, 4096).unwrap(); }
+        o.retire(1, 1, Kind::Resource).unwrap();
+        assert!(o.host_room(3, 4096), "one short of the bound");
+        o.reserve_in(1, CTX_HOST_OBJECTS as u32, 3, 4096).unwrap();
+        assert!(!o.host_room(3, 4096), "at the bound, whatever the bytes");
+    }
+    #[test]
+    fn a_programs_textures_have_a_share_and_a_freed_one_counts_until_it_is_gone() {
+        const QUARTER: u64 = PROGRAM_TEXTURE_MAX / 4;
+        let mut o = Objects::default();
+        for id in 1..=4 {
+            assert!(o.texture_room(7, QUARTER), "{id}");
+            o.reserve_texture(1, id, 7, QUARTER).unwrap();
+        }
+        assert!(!o.texture_room(7, 4096), "the share is spent");
+        assert!(o.texture_room(8, PROGRAM_TEXTURE_MAX), "another program pays for none of it");
+        assert!(o.texture_room(0, TEXTURE_MAX), "the compositor's own is never refused");
+        let ticket = o.retire(1, 2, Kind::Resource).unwrap();
+        assert!(!o.texture_room(7, 4096), "given back, and the device still has it");
+        o.retired(ticket).unwrap();
+        assert!(o.texture_room(7, QUARTER) && !o.texture_room(7, QUARTER + 1), "gone, and its charge with it");
+        assert_eq!(o.texture_census(), (3 * QUARTER, PROGRAM_TEXTURE_MAX, PROGRAM_TEXTURE_MAX));
+    }
+    #[test]
+    fn every_program_and_the_compositor_share_one_whole() {
+        let mut o = Objects::default();
+        o.reserve_texture(1, 1, 0, 1 << 20).unwrap();
+        assert_eq!(o.texture_census(), (1 << 20, 0, 1 << 20), "a screen is no program's");
+        let mut id = 1;
+        while o.texture_room(100 + u64::from(id), PROGRAM_TEXTURE_MAX) {
+            id += 1;
+            o.reserve_texture(1, id, 99 + u64::from(id), PROGRAM_TEXTURE_MAX).unwrap();
+        }
+        assert_eq!(u64::from(id), TEXTURE_MAX / PROGRAM_TEXTURE_MAX, "the screen's mebibyte leaves one program short");
+        assert!(o.texture_room(200, PROGRAM_TEXTURE_MAX - (1 << 20)) && !o.texture_room(200, PROGRAM_TEXTURE_MAX - (1 << 20) + 1));
+        assert!(o.texture_room(0, PROGRAM_TEXTURE_MAX), "and the compositor may pass the whole");
+    }
     #[test]
     fn a_retirement_that_left_nothing_is_undone_and_only_by_its_own_ticket() {
         let mut o = Objects::default();
@@ -247,18 +440,18 @@ mod tests {
     fn a_blob_is_held_by_the_context_it_was_minted_under_with_no_attach() {
         let mut o = Objects::default();
         o.reserve(1, 3, Kind::Context).unwrap();
-        o.reserve_in(1, 7, 3).unwrap();
+        o.reserve_in(1, 7, 3, 0).unwrap();
         assert!(o.holds(3, 7));
         assert!(!o.holds(4, 7));
         o.retire(1, 7, Kind::Resource).unwrap();
         assert!(o.holds(3, 7), "still, while it retires");
-        assert_eq!(o.reserve_in(1, 7, 3), Err(Error::Busy));
+        assert_eq!(o.reserve_in(1, 7, 3, 0), Err(Error::Busy));
     }
     #[test]
     fn a_blob_born_in_a_destroyed_context_is_held_by_no_context_given_its_id() {
         let mut o = Objects::default();
         o.reserve(1, 3, Kind::Context).unwrap();
-        o.reserve_in(1, 7, 3).unwrap();
+        o.reserve_in(1, 7, 3, 0).unwrap();
         o.retire(1, 7, Kind::Resource).unwrap();
         let ticket = o.retire(1, 3, Kind::Context).unwrap();
         assert!(o.holds(3, 7), "a destroy not yet answered proves nothing");
@@ -268,6 +461,50 @@ mod tests {
         assert!(!o.holds(3, 7), "the new context 3 never had 7");
         assert!(o.holders(|r| r == 7).is_empty());
         assert!(o.held_by(3).is_empty());
+    }
+    #[test]
+    fn what_is_set_aside_keeps_its_id_from_the_next_compositor() {
+        let mut o = Objects::default();
+        assert_eq!((o.free_from(Kind::Resource), o.free_from(Kind::Context)), (0, 0), "nothing was left");
+        o.reserve(1, 70, Kind::Resource).unwrap();
+        o.reserve(1, 65, Kind::Resource).unwrap();
+        o.reserve(1, 3, Kind::Context).unwrap();
+        let ticket = o.retire(1, 70, Kind::Resource).unwrap();
+        assert_eq!((o.free_from(Kind::Resource), o.free_from(Kind::Context)), (71, 4));
+        // Its successor can neither take the id nor name the object.
+        assert_eq!(o.reserve(2, 70, Kind::Resource), Err(Error::Busy));
+        assert_eq!(o.check(2, 65, Kind::Resource), Err(Error::WrongOwner));
+        assert_eq!(o.count_of(2), 0, "and answers for none of it at its own death");
+        o.reserve(2, 71, Kind::Resource).unwrap();
+        // The device finishes a leftover under any later owner, and its id is free.
+        o.retired(ticket).unwrap();
+        assert_eq!(o.reserve(2, 70, Kind::Resource), Ok(()));
+    }
+    #[test]
+    fn the_free_run_is_the_widest_one_and_not_only_what_follows_the_highest_id() {
+        let run = |ids: &[u32], end| free_run(&mut Vec::from(ids), end);
+        assert_eq!(run(&[], 100), 1);
+        assert_eq!(run(&[70, 65, 70], 1000), 71, "in any order, one twice");
+        assert_eq!(run(&[1, 2, 3], 1000), 4);
+        assert_eq!(run(&[99], 100), 1, "nothing follows the last id");
+        assert_eq!(run(&[40, 99], 100), 41);
+        assert_eq!(run(&[5, u32::MAX], 100), 6, "an id past the end bounds nothing below it");
+        assert_eq!(run(&[TRUSTED_ID_START - 1], TRUSTED_ID_START), 1);
+    }
+    #[test]
+    fn a_leftovers_owed_free_is_unlinked_under_a_later_owner() {
+        let mut o = Objects::default();
+        o.reserve(1, 3, Kind::Context).unwrap();
+        o.reserve(1, 70, Kind::Resource).unwrap();
+        o.attach(1, 3, 70).unwrap();
+        let ticket = o.retire(1, 70, Kind::Resource).unwrap();
+        // Owner 2 is here when the device can take the free.
+        assert_eq!(o.links(70), [3]);
+        assert_eq!(o.detached(2, 3, 70), Err(Error::Missing), "a request of its own names no link of owner 1's");
+        o.unlinked(3, 70).unwrap();
+        assert_eq!(o.unlinked(3, 70), Err(Error::Missing));
+        o.retired(ticket).unwrap();
+        assert_eq!(o.check(1, 70, Kind::Resource), Err(Error::Missing), "its pins can go");
     }
     #[test]
     fn no_chain_with_no_context_holds_anything() {
@@ -281,7 +518,7 @@ mod tests {
         o.reserve(1, 7, Kind::Context).unwrap();
         o.reserve(1, 3, Kind::Context).unwrap();
         assert!(!o.holds(3, 7), "7 here is a context");
-        o.reserve_in(1, 7, 3).unwrap();
+        o.reserve_in(1, 7, 3, 0).unwrap();
         assert!(o.holds(3, 7));
     }
     #[test]
@@ -290,7 +527,7 @@ mod tests {
         for ctx in [3, 4, 5] { o.reserve(1, ctx, Kind::Context).unwrap(); }
         o.reserve(1, 10, Kind::Resource).unwrap();
         o.reserve(1, 11, Kind::Resource).unwrap();
-        o.reserve_in(1, 12, 5).unwrap();
+        o.reserve_in(1, 12, 5, 0).unwrap();
         o.attach(1, 3, 10).unwrap();
         o.attach(1, 4, 11).unwrap();
         o.attach(1, 4, 10).unwrap();
@@ -316,5 +553,56 @@ mod tests {
         assert_eq!(o.reserve(0, 1, Kind::Context), Err(Error::Invalid));
         for id in 1..=MAX_OBJECTS as u32 { o.reserve(1, id, Kind::Resource).unwrap(); }
         assert_eq!(o.reserve(2, 1, Kind::Context), Err(Error::Full));
+    }
+    #[test]
+    fn what_is_left_of_an_owner_is_its_live_links_contexts_and_resources() {
+        let mut o = Objects::default();
+        o.reserve(1, 3, Kind::Context).unwrap();
+        o.reserve(1, 4, Kind::Context).unwrap();
+        for res in [7, 8, 9] { o.reserve(1, res, Kind::Resource).unwrap(); }
+        o.reserve_in(1, 10, 4, 0).unwrap();
+        o.reserve(2, 5, Kind::Context).unwrap();
+        o.reserve(2, 11, Kind::Resource).unwrap();
+        o.attach(1, 3, 7).unwrap();
+        o.attach(1, 3, 8).unwrap();
+        o.attach(1, 4, 9).unwrap();
+        o.attach(2, 5, 11).unwrap();
+        // A retiring resource is the device's to finish, and so is its link.
+        o.retire(1, 8, Kind::Resource).unwrap();
+        let left = o.left_of(1);
+        let mut links = left.links.clone();
+        links.sort_unstable();
+        assert_eq!(links, [(3, 7), (4, 9)]);
+        assert_eq!(left.contexts, [3, 4]);
+        assert_eq!(left.resources, [7, 9, 10]);
+        assert_eq!(left.len(), 7);
+        let other = o.left_of(2);
+        assert_eq!((other.links, other.contexts, other.resources), (Vec::from([(5, 11)]), Vec::from([5]), Vec::from([11])));
+        assert!(o.left_of(3).is_empty());
+        assert_eq!(o.count_of(1), 6 + 3, "entries, the retiring one too, and links");
+    }
+    #[test]
+    fn an_owner_is_held_until_its_last_retirement_and_link_are_gone() {
+        let mut o = Objects::default();
+        assert!(o.count_of(1) == 0);
+        o.reserve(1, 3, Kind::Context).unwrap();
+        o.reserve(1, 7, Kind::Resource).unwrap();
+        o.attach(1, 3, 7).unwrap();
+        o.reserve(2, 9, Kind::Resource).unwrap();
+        let res = o.retire(1, 7, Kind::Resource).unwrap();
+        let ctx = o.retire(1, 3, Kind::Context).unwrap();
+        assert!(o.left_of(1).is_empty(), "nothing a request can retire");
+        assert!(o.count_of(1) > 0, "but its retirements are out");
+        assert_eq!(o.retired(res), Err(Error::Busy), "the link holds the resource");
+        o.context_destroyed(1, 3).unwrap();
+        o.retired(ctx).unwrap();
+        assert!(o.count_of(1) > 0, "the resource still retires");
+        o.retired(res).unwrap();
+        assert!(o.count_of(1) == 0);
+        assert_eq!(o.count_of(1), 0);
+        assert!(o.count_of(2) > 0, "another owner's entry is its own");
+        // The ids are the next owner's to reserve.
+        o.reserve(3, 7, Kind::Resource).unwrap();
+        o.reserve(3, 3, Kind::Context).unwrap();
     }
 }

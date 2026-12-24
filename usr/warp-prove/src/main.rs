@@ -325,6 +325,18 @@ pub extern "C" fn rs_main() -> i64 {
         return 0;
     }
 
+    // The display device answers nothing for that many ms, on a boot that allows
+    // it (tools/interactive/ls-gpu-stall.exp).
+    if libthyla_rs::env::args().get_str(1) == Some("stall") {
+        let ms = libthyla_rs::env::args().get_str(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let root = unsafe {
+            t_open(T_WALK_OPEN_FROM_ROOT, b"/srv/warp".as_ptr(), 9, T_OREAD)
+        };
+        let begun = root >= 0 && write_ctl(root, "ctl", &format!("warp-stall-for {}", ms));
+        t_putstr(&format!("warp-prove: stall of {} ms {}\n", ms, if begun { "begun" } else { "REFUSED" }));
+        return if begun { 0 } else { 1 };
+    }
+
     // #240 observation mode. Its own argv verb rather than a leg of the
     // battery: it spends 45 s waiting on a 30 s timeout, and the Warp-2
     // gate's whole value is being fast enough to run every time.
@@ -373,6 +385,19 @@ pub extern "C" fn rs_main() -> i64 {
         return poison_hold();
     }
 
+    // A chain that ends after its compositor died, and what the next compositor's
+    // first client sees of it (tools/warp/warp-set-aside-late.exp).
+    if libthyla_rs::env::args().get_str(1) == Some("late-hold") {
+        return late_hold();
+    }
+    if libthyla_rs::env::args().get_str(1) == Some("late-check") {
+        return late_check();
+    }
+    // A ring this process maps while its compositor dies (tools/warp/warp-ring-late.exp).
+    if libthyla_rs::env::args().get_str(1) == Some("ring-late") {
+        return ring_late();
+    }
+
     // A client rendering without pause, with a backlog on the device at any moment
     // (tools/interactive/ls-graphical-sak-chain.exp).
     if libthyla_rs::env::args().get_str(1) == Some("chain-hold") {
@@ -396,6 +421,11 @@ pub extern "C" fn rs_main() -> i64 {
     // ring-ownership isolation. Venus-gated (SKIPs on 2D / virgl-without-venus).
     if libthyla_rs::env::args().get_str(1) == Some("ring-xproc") {
         return ring_xproc_prove();
+    }
+
+    // The other program of ring-xproc's texture share: one texture, and whether it was made.
+    if libthyla_rs::env::args().get_str(1) == Some("texture-one") {
+        return texture_one();
     }
 
     // W-3c-1: the presentable ABI over the wire (walk/write/read/destroy/
@@ -1150,6 +1180,100 @@ fn img_direct_fail(msg: &str) -> ! {
     unsafe { t_exits(1) }
 }
 
+/// Whether the display is bound to this ctx's img `handle`.
+fn img_bound(warp: i64, ctx: u32, handle: u32) -> bool {
+    parse_field(&open_read_string(warp, &format!("ctx/{}/img/{}/info", ctx, handle)), "bound") == Some(1)
+}
+
+/// How a client puts its other image on the display: a swapchain's flip, or one of the two
+/// presents that complete a switch of the surface's source.
+#[derive(Clone, Copy)]
+enum Put {
+    Flip,
+    SwitchPoke,
+    SwitchPresent,
+}
+
+/// The client shows img `to` while the device answers nothing, and is told that this
+/// succeeded. So it presents nothing more by itself, and once the device answers, the
+/// compositor must ask it to draw (GPU-DESIGN.md 4.5.15).
+fn img_put_behind_stall(surf: &mut tapestry::Surface, warp: i64, ctx: u32, put: Put, what: &str, to: u32) {
+    use libthyla_rs::time::{sleep, Duration, Instant};
+    const STALL_MS: u64 = 3000;
+    let ctl = format!("ctx/{}/ctl", ctx);
+    let poke = format!("present-to {} img {}", surf.id, to);
+    let source = format!("glsrc {}", ctx);
+    // An older request to draw must not answer for this one: none for 200 ms.
+    let mut quiet = 0;
+    while quiet < 10 {
+        match surf.poll_event() {
+            Ok(Some(_)) => quiet = 0,
+            Ok(None) => {
+                quiet += 1;
+                let _ = sleep(Duration::from_millis(20));
+            }
+            Err(_) => img_direct_fail(&format!("{}: the surface ended before the stall", what)),
+        }
+    }
+    if img_bound(warp, ctx, to) || !img_bound(warp, ctx, 1 - to) {
+        img_direct_fail(&format!("{}: img {} is not the one on the display", what, 1 - to));
+    }
+    if !write_ctl(warp, "ctl", &format!("warp-stall-for {}", STALL_MS)) {
+        img_direct_fail(&format!("{}: the stall was refused: the boot does not declare it, or one stands", what));
+    }
+    let t0 = Instant::now();
+    let told = match put {
+        Put::Flip => write_ctl(warp, &ctl, &poke),
+        Put::SwitchPoke => {
+            surf.surface_ctl("glsrc off").is_ok()
+                && surf.surface_ctl(&source).is_ok()
+                && write_ctl(warp, &ctl, &poke)
+        }
+        Put::SwitchPresent => {
+            surf.surface_ctl("glsrc off").is_ok()
+                && write_ctl(warp, &ctl, &poke)
+                && surf.surface_ctl(&source).is_ok()
+                && surf.present(None).is_ok()
+        }
+    };
+    if !told {
+        img_direct_fail(&format!("{}: the client was told of the refusal, so this tests nothing", what));
+    }
+    if img_bound(warp, ctx, to) {
+        img_direct_fail(&format!("{}: the device took it: the stall was not in its way", what));
+    }
+    let asked = loop {
+        let ms = t0.elapsed().as_millis() as u64;
+        if ms > STALL_MS + 10_000 {
+            img_direct_fail(&format!("{}: a present that a stall refused was never asked for again", what));
+        }
+        match surf.poll_event() {
+            Ok(Some(ev)) if ev.kind == tapestry::TEV_CONFIGURE => {
+                if surf.handle_configure(&ev).is_err() {
+                    img_direct_fail(&format!("{}: the configure that asks for a draw failed", what));
+                }
+                break ms;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = sleep(Duration::from_millis(20));
+            }
+            Err(_) => img_direct_fail(&format!("{}: the surface ended with the stall", what)),
+        }
+    };
+    if asked + 500 < STALL_MS {
+        img_direct_fail(&format!("{}: asked to draw after {} ms, while the device answered nothing", what, asked));
+    }
+    let drawn = match put {
+        Put::SwitchPresent => surf.present(None).is_ok(),
+        _ => write_ctl(warp, &ctl, &poke),
+    };
+    if !drawn || !img_bound(warp, ctx, to) {
+        img_direct_fail(&format!("{}: what the client drew when asked is not on the display", what));
+    }
+    t_putstr(&format!("warp-prove: IMG-DIRECT {}: asked to draw after {} ms, and on the display\n", what, asked));
+}
+
 /// W-3c-2: the presentable DIRECT arm, end-to-end over the wire -- the
 /// generalized `present-to <surface> img <n>` consent, the F16 pending
 /// switch completing on SET_SCANOUT_BLOB, and the display-safe
@@ -1170,7 +1294,13 @@ fn img_direct_prove() -> i64 {
     // The surface half of the mutual adoption, DISPLAY-sized: reconcile
     // takes a surface Direct only when the one visible leaf matches the
     // head, so the zoom can only complete on this shape.
-    let mut surf = match Surface::open(dw, dh) {
+    // The waits below have a bound, so they poll, and a poll sees events only on a
+    // ring that the kernel drives.
+    let ring = match tapestry::EventRing::connect_sqpoll() {
+        Ok(r) => r,
+        Err(_) => img_direct_fail("tapestry event ring"),
+    };
+    let mut surf = match Surface::open_on(&ring, dw, dh) {
         Ok(s) => s,
         Err(_) => img_direct_fail("tapestry surface open"),
     };
@@ -1229,6 +1359,32 @@ fn img_direct_prove() -> i64 {
     }
     t_putstr(&format!("warp-prove: IMG-DIRECT bound observed (res {})\n", res));
 
+    // A second image, for the flips. On a device that answers, a flip binds at once.
+    if !write_ctl(
+        warp,
+        &format!("ctx/{}/img/new", ctx),
+        &format!("1 {} {} {} {} 0", dw, dh, VIRGL_FORMAT_B8G8R8A8_UNORM, stride),
+    ) {
+        img_direct_fail("a second display-sized presentable was refused");
+    }
+    for h in [1, 0] {
+        if !write_ctl(warp, &format!("ctx/{}/ctl", ctx), &format!("present-to {} img {}", surf.id, h))
+            || !img_bound(warp, ctx, h)
+        {
+            img_direct_fail(&format!("a flip to img {} did not bind it", h));
+        }
+    }
+    img_put_behind_stall(&mut surf, warp, ctx, Put::Flip, "a flip", 1);
+    img_put_behind_stall(&mut surf, warp, ctx, Put::SwitchPoke, "a switch by a poke", 0);
+    img_put_behind_stall(&mut surf, warp, ctx, Put::SwitchPresent, "a switch by a present", 1);
+    // Img 0 is the one destroyed on the display.
+    if !write_ctl(warp, &format!("ctx/{}/ctl", ctx), &format!("present-to {} img 0", surf.id))
+        || !img_bound(warp, ctx, 0)
+        || !write_ctl(warp, &format!("ctx/{}/img/1/ctl", ctx), "destroy")
+    {
+        img_direct_fail("the flip back to img 0, and img 1's destroy");
+    }
+
     // Destroy WHILE BOUND -- the display-safe teardown's first client-driven
     // execution: consent must clear server-side, the display must survive
     // the unbind, and the surface's own weave arm takes the scanout back at
@@ -1250,7 +1406,7 @@ fn img_direct_prove() -> i64 {
     let _ = write_ctl(warp, &format!("ctx/{}/ctl", ctx), "present-to off");
     let _ = write_ctl(warp, &format!("ctx/{}/ctl", ctx), "destroy");
     t_putstr(&format!(
-        "warp-prove: IMG-DIRECT PASS (armed -> bound -> destroyed-while-bound -> restored; ctx {} res {} {}x{})\n",
+        "warp-prove: IMG-DIRECT PASS (armed -> bound -> 3 presents behind a stall asked for again -> destroyed-while-bound -> restored; ctx {} res {} {}x{})\n",
         ctx, res, dw, dh
     ));
     0
@@ -1534,11 +1690,313 @@ fn ring_xproc_prove() -> i64 {
         ring_xproc_fail("ISOLATION BREACH: conn B OPENED conn A's submit file (ownership gate did not refuse)");
     }
     unsafe { t_close(conn_b) };
+
+    // === Phase 3: a retire that a poisoned chain stands in the way of ===
+    let [back, busy] = xproc_owed_retire();
+
+    // === Phase 4: a retire beside the program's own running job ===
+    let (took, freed) = xproc_busy_retire();
+
+    // === Phase 5: the host memory one program's textures may take ===
+    let fit = xproc_texture_share();
     unsafe { t_close(root) };
-    t_putstr(
-        "WARP-RING-XPROC PASS (park-on-mapped-retire + park-held-under-refcount + reclaim-on-release + cross-conn ring isolation)\n",
-    );
+    t_putstr(&format!(
+        "WARP-RING-XPROC PASS (park-on-mapped-retire + park-held-under-refcount + reclaim-on-release + cross-conn ring isolation + owed retire paid after {} ms, and beside a live context after {} ms + a busy context's destroy answered in {} ms, its memory back {} ms after the job + a program's share of texture memory: {} of {} MiB and no more)\n",
+        back, busy, took, freed, fit, TEXTURE_BYTES >> 20
+    ));
     0
+}
+
+/// A host object's retire that a poisoned chain stands in the way of is a debt of the
+/// broker's (GPU-DESIGN 4.5.15). Read from outside: the holder's object and the asker's
+/// do not fit the window together, so the asker gets its own only once the holder's is
+/// gone, and nobody asks for that again. The second time the holder's context is live
+/// again and submits before the debt is paid: its chain waits behind the debt, or the
+/// debt would wait for as long as the holder rendered. Returns how long the asker
+/// waited each time, in ms.
+fn xproc_owed_retire() -> [u64; 2] {
+    const MIB: u64 = 1 << 20;
+    // vkEnumerateInstanceVersion with no reply asked for: the command, its flags, and
+    // a pointer that is not null.
+    const NOTHING: [u32; 4] = [137, 0, 1, 0];
+    const WAIT_MS: u64 = 5000;
+    let ctx_on = |conn: i64| {
+        try_open_read(conn, "ctx/new")
+            .and_then(|s| parse_u32_prefix(&s))
+            .unwrap_or_else(|| ring_xproc_fail("owed retire: no context"))
+    };
+    let holder = warp_connect("owed-retire holder");
+    let asker = warp_connect("owed-retire asker");
+    let (h, a) = (ctx_on(holder), ctx_on(asker));
+    let mint = |conn: i64, ctx: u32, handle: u32, mib: u64| {
+        write_ctl(conn, &format!("ctx/{}/mem/new", ctx), &format!("{} {} 0", mib * MIB, handle))
+    };
+    let destroy = |conn: i64, ctx: u32, handle: u32| write_ctl(conn, &format!("ctx/{}/mem/{}/ctl", ctx, handle), "destroy");
+    let lever = |verb: &str| {
+        if !write_ctl(holder, "ctl", verb) {
+            ring_xproc_fail(&format!("owed retire: `{}` refused", verb));
+        }
+    };
+    let submit = || {
+        let bytes: Vec<u8> = NOTHING.iter().flat_map(|d| d.to_le_bytes()).collect();
+        let p = format!("ctx/{}/submit", h);
+        let fd = unsafe { t_open(holder, p.as_ptr(), p.len(), T_OWRITE) };
+        let n = if fd < 0 { fd } else { unsafe { t_write(fd, bytes.as_ptr(), bytes.len()) } };
+        if fd >= 0 {
+            unsafe { t_close(fd) };
+        }
+        if n != bytes.len() as i64 {
+            ring_xproc_fail(&format!("owed retire: the holder's submit was refused ({})", n));
+        }
+    };
+    let poisoned = || {
+        try_open_read(holder, &format!("ctx/{}/ctl", h))
+            .and_then(|s| parse_field(&s, "poisoned"))
+            .unwrap_or_else(|| ring_xproc_fail("owed retire: the holder's ctl does not say `poisoned`"))
+    };
+    let mut waited = [0u64; 2];
+    for (leg, ms) in waited.iter_mut().enumerate() {
+        let live = leg == 1;
+        if !mint(holder, h, 0, 160) {
+            ring_xproc_fail("owed retire: the holder's object was refused");
+        }
+        lever("warp-hold on");
+        submit();
+        lever("warp-abandon");
+        if poisoned() != 1 {
+            ring_xproc_fail("owed retire: the held chain did not poison the holder's context");
+        }
+        if !destroy(holder, h, 0) {
+            ring_xproc_fail("owed retire: the holder's destroy was refused");
+        }
+        // What it destroys now stays in the window uncharged, so it is given no more.
+        // The leg's first mint and the asker's below are the controls.
+        if mint(holder, h, 1, 1) {
+            ring_xproc_fail("owed retire: a poisoned context was given a new object");
+        }
+        if live {
+            lever("warp-defer-frees on");
+        }
+        // Another client's small object is made: only room is short.
+        if !mint(asker, a, 1, 1) {
+            ring_xproc_fail("owed retire: control: beside the held chain no object of any size is made");
+        }
+        if mint(asker, a, 0, 128) {
+            ring_xproc_fail("owed retire: the object went while a chain could reach it, or the window holds both");
+        }
+        lever("warp-hold off");
+        let t = libthyla_rs::time::Instant::now();
+        while poisoned() != 0 {
+            if t.elapsed().as_millis() as u64 >= WAIT_MS {
+                ring_xproc_fail("owed retire: the holder's context never came back");
+            }
+            xproc_sleep_ms(10);
+        }
+        if live {
+            lever("warp-hold on");
+            submit();
+            lever("warp-defer-frees off");
+        }
+        let t = libthyla_rs::time::Instant::now();
+        while !mint(asker, a, 0, 128) {
+            if t.elapsed().as_millis() as u64 >= WAIT_MS {
+                ring_xproc_fail(if live {
+                    "owed retire: a context that goes on submitting kept the debt from being paid"
+                } else {
+                    "owed retire: the window's bytes never came back"
+                });
+            }
+            xproc_sleep_ms(20);
+        }
+        *ms = t.elapsed().as_millis() as u64;
+        if live {
+            lever("warp-hold off");
+        }
+        if !destroy(asker, a, 0) || !destroy(asker, a, 1) {
+            ring_xproc_fail("owed retire: the asker's destroy was refused");
+        }
+    }
+    warp_close(asker);
+    warp_close(holder);
+    waited
+}
+
+/// A program gives an object back while its own job runs (GPU-DESIGN 4.5.15). The
+/// broker takes the free as a debt, so the destroy, and with it the compositor's
+/// loop, waits for no job. The memory is the program's until the job ends: with
+/// 160 MiB owed it gets 16 more and not 64, of its 192. Another program's object
+/// that needs the room is made once the job has ended. Returns how long the destroy
+/// took, and how long after the job the room came back, in ms.
+fn xproc_busy_retire() -> (u64, u64) {
+    const MIB: u64 = 1 << 20;
+    // As in `xproc_owed_retire`: a command that does nothing.
+    const NOTHING: [u32; 4] = [137, 0, 1, 0];
+    // The held chain is abandoned after 30 s; a destroy that waited would take as long.
+    const PROMPT_MS: u64 = 1000;
+    const WAIT_MS: u64 = 5000;
+    let say = |what: &str| -> ! { ring_xproc_fail(&format!("busy retire: {}", what)) };
+    let ctx_on = |conn: i64| {
+        try_open_read(conn, "ctx/new").and_then(|s| parse_u32_prefix(&s)).unwrap_or_else(|| say("no context"))
+    };
+    let (holder, asker) = (warp_connect("busy-retire holder"), warp_connect("busy-retire asker"));
+    let (h, a) = (ctx_on(holder), ctx_on(asker));
+    let mint = |conn: i64, ctx: u32, handle: u32, mib: u64| {
+        write_ctl(conn, &format!("ctx/{}/mem/new", ctx), &format!("{} {} 0", mib * MIB, handle))
+    };
+    let destroy = |conn: i64, ctx: u32, handle: u32| write_ctl(conn, &format!("ctx/{}/mem/{}/ctl", ctx, handle), "destroy");
+    if !mint(holder, h, 0, 160) {
+        say("the holder's object was refused");
+    }
+    if !write_ctl(holder, "ctl", "warp-hold on") {
+        say("`warp-hold on` refused");
+    }
+    let bytes: Vec<u8> = NOTHING.iter().flat_map(|d| d.to_le_bytes()).collect();
+    let p = format!("ctx/{}/submit", h);
+    let fd = unsafe { t_open(holder, p.as_ptr(), p.len(), T_OWRITE) };
+    let n = if fd < 0 { fd } else { unsafe { t_write(fd, bytes.as_ptr(), bytes.len()) } };
+    if fd >= 0 {
+        unsafe { t_close(fd) };
+    }
+    if n != bytes.len() as i64 {
+        say("the holder's submit was refused");
+    }
+    let t = libthyla_rs::time::Instant::now();
+    if !destroy(holder, h, 0) {
+        say("the destroy was refused");
+    }
+    let took = t.elapsed().as_millis() as u64;
+    if took > PROMPT_MS {
+        say(&format!("the destroy waited {} ms for the program's own job", took));
+    }
+    if mint(holder, h, 1, 64) {
+        say("a context was given more than its budget while it owed what it gave back");
+    }
+    if !mint(holder, h, 1, 16) {
+        say("control: a context within its budget was refused");
+    }
+    if mint(asker, a, 0, 128) {
+        say("the object went while the job could reach it, or the window holds both");
+    }
+    if !write_ctl(holder, "ctl", "warp-hold off") {
+        say("`warp-hold off` refused");
+    }
+    let t = libthyla_rs::time::Instant::now();
+    while !mint(asker, a, 0, 128) {
+        if t.elapsed().as_millis() as u64 >= WAIT_MS {
+            say("the room never came back after the job");
+        }
+        xproc_sleep_ms(20);
+    }
+    let freed = t.elapsed().as_millis() as u64;
+    if !destroy(asker, a, 0) || !destroy(holder, h, 1) {
+        say("the last destroys were refused");
+    }
+    warp_close(asker);
+    warp_close(holder);
+    (took, freed)
+}
+
+/// Wider than any GPU takes, so the host makes nothing of it and the machine keeps its
+/// memory; the broker charges what was asked for. 256 MiB.
+const TEXTURE_W: u32 = 65536;
+const TEXTURE_H: u32 = 1024;
+const TEXTURE_BYTES: u64 = TEXTURE_W as u64 * TEXTURE_H as u64 * 4;
+
+/// One such texture, its backing declared as a page. `Err`: what the create answered.
+fn texture_mint(conn: i64, ctx: u32) -> Result<u32, i64> {
+    let bo = try_open_read(conn, &format!("ctx/{}/bo/new", ctx)).and_then(|s| parse_u32_prefix(&s)).ok_or(0i64)?;
+    let create = format!(
+        "create3d {} {} {} {} {} 1 1 0 0 0 4096",
+        PIPE_TEXTURE_2D, VIRGL_FORMAT_B8G8R8A8_UNORM, VIRGL_BIND_RENDER_TARGET, TEXTURE_W, TEXTURE_H
+    );
+    match write_rc(conn, &format!("ctx/{}/bo/{}/ctl", ctx, bo), create.as_bytes()) {
+        Ok(n) if n == create.len() as i64 => Ok(bo),
+        Ok(n) | Err(n) => Err(n),
+    }
+}
+
+/// Another program's one texture: 0 when it was made.
+fn texture_one() -> i64 {
+    let conn = warp_connect("texture-one");
+    let ctx = mint_ctx(conn, "texture-one");
+    match texture_mint(conn, ctx) {
+        Ok(_) => 0,
+        Err(rc) => {
+            t_putstr(&format!("warp-prove: texture-one: the create answered {}\n", rc));
+            1
+        }
+    }
+}
+
+/// The textures of one program may take a share of the host's memory and no more (vote
+/// M117), whatever backing they declare. Past it a create is refused as out of memory, on
+/// a second connection of the program too. Another program has its own share, and what a
+/// program gives back it may have again. Returns how many textures were the share.
+fn xproc_texture_share() -> u64 {
+    const E_NOMEM: i64 = -12;
+    const WAIT_MS: u64 = 5000;
+    let say = |what: &str| -> ! { ring_xproc_fail(&format!("texture share: {}", what)) };
+    let ctx_on = |conn: i64| {
+        try_open_read(conn, "ctx/new").and_then(|s| parse_u32_prefix(&s)).unwrap_or_else(|| say("no context"))
+    };
+    let (conn, second) = (warp_connect("texture-share"), warp_connect("texture-share second"));
+    let field = |key: &str| {
+        parse_field(&open_read_all(conn, "ctl"), key).unwrap_or_else(|| say(&format!("ctl `{}` missing", key)))
+    };
+    let fit = field("tex-share") / TEXTURE_BYTES;
+    if fit == 0 {
+        say("the share holds none of the test's textures");
+    }
+    let (a, b) = (ctx_on(conn), ctx_on(second));
+    // Read once both contexts stand: the compositor makes buffers of its own for each.
+    let before = field("tex-now");
+    let refused = |conn: i64, ctx: u32, who: &str| match texture_mint(conn, ctx) {
+        Err(E_NOMEM) => {}
+        Err(rc) => say(&format!("{}: a create past the share answered {}, not out of memory", who, rc)),
+        Ok(_) => say(&format!("{} was given more than a program's share", who)),
+    };
+    let fill = |when: &str| -> Vec<u32> {
+        (0..fit)
+            .map(|i| texture_mint(conn, a).unwrap_or_else(|rc| {
+                say(&format!("{}: texture {} of the {} within the share answered {}", when, i + 1, fit, rc))
+            }))
+            .collect()
+    };
+    let bos = fill("first");
+    // The host makes nothing of this shape. One that says so ends the create, and the
+    // share is never filled: then the leg needs a shape the host does make.
+    if field("tex-now") != before + fit * TEXTURE_BYTES {
+        say(&format!("{} textures are not charged as {} bytes: {} before, {} now", fit, fit * TEXTURE_BYTES, before, field("tex-now")));
+    }
+    refused(conn, a, "one context");
+    refused(second, b, "a second connection of the program");
+    let made = libthyla_rs::process::Command::new("/bin/warp-prove").arg("texture-one").spawn().and_then(|mut c| c.wait());
+    match made {
+        Ok(s) if s.success() => {}
+        Ok(_) => say("another program was refused beside one that has its share"),
+        Err(_) => say("no other program could be started"),
+    }
+    for bo in &bos {
+        if !write_ctl(conn, &format!("ctx/{}/bo/{}/ctl", a, bo), "destroy") {
+            say("a destroy was refused");
+        }
+    }
+    // The other program's goes with its connection.
+    let t = libthyla_rs::time::Instant::now();
+    while field("tex-now") != before {
+        if t.elapsed().as_millis() as u64 >= WAIT_MS {
+            say(&format!("what was given back stays charged: {} before, {} now", before, field("tex-now")));
+        }
+        xproc_sleep_ms(20);
+    }
+    for bo in fill("again") {
+        if !write_ctl(conn, &format!("ctx/{}/bo/{}/ctl", a, bo), "destroy") {
+            say("a last destroy was refused");
+        }
+    }
+    warp_close(second);
+    warp_close(conn);
+    fit
 }
 
 /// The map fds minted under each warp connection: (root, fd). A BO's mapping
@@ -3157,6 +3615,125 @@ fn poison_hold() -> i64 {
     fail("poison-hold: the poison never cleared after the hold released")
 }
 
+/// One fenced chain the broker does not see end, held until the compositor is
+/// gone. Lictor then abandons it at its own bound, sets its context aside, and
+/// lets it end when the next compositor makes its first client context.
+fn late_hold() -> i64 {
+    let root = warp_connect("late-hold");
+    let ctx = mint_ctx(root, "late-hold");
+    if !write_ctl(root, "ctl", "warp-hold on") {
+        fail("late-hold: warp-hold on (is tapestryd built with test-mode?)");
+    }
+    let free = fenced_free(root);
+    submit_stream(root, ctx, &[cmd0(VIRGL_CCMD_CLEAR, 0, 0)], "late-hold");
+    let c = open_read_string(root, &format!("ctx/{}/ctl", ctx));
+    if parse_field(&c, "fences-in-flight") != Some(1) || fenced_free(root) + 1 != free {
+        fail("late-hold: the chain is not out, so nothing would end late");
+    }
+    t_putstr(&format!("warp-prove: LATE-HOLD READY ctx {}\n", ctx));
+    for _ in 0..600 {
+        if try_open_read(root, "ctl").is_none() {
+            t_putstr("warp-prove: LATE-HOLD the compositor is gone\n");
+            return 0;
+        }
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(200));
+    }
+    fail("late-hold: the compositor outlived the hold (120 s)")
+}
+
+/// Keep a HOST3D ring mapped over its compositor's death. The memory is Lictor's to
+/// free only once nothing maps it, and reading the mapping must stay safe throughout.
+/// Venus only: a skip on any other device.
+fn ring_late() -> i64 {
+    let root = warp_connect("ring-late");
+    let Some(ctx) = xproc_mint_ring_ctx(root) else {
+        t_putstr("warp-prove: RING-LATE SKIP -- no venus device\n");
+        unsafe { t_exits(2) }
+    };
+    let path = format!("ctx/{}/ring/0/map", ctx);
+    let map_fd = unsafe { t_open(root, path.as_ptr(), path.len(), T_OREAD) };
+    if map_fd < 0 {
+        fail("ring-late: ring/0/map open");
+    }
+    let va = unsafe { t_weft_map(map_fd as u64, 0) };
+    if va <= 0 {
+        fail("ring-late: t_weft_map");
+    }
+    t_putstr(&format!("warp-prove: RING-LATE READY ctx {}\n", ctx));
+    let mut gone = false;
+    for _ in 0..600 {
+        if try_open_read(root, "ctl").is_none() {
+            gone = true;
+            break;
+        }
+        xproc_sleep_ms(200);
+    }
+    if !gone {
+        fail("ring-late: the compositor outlived the wait (120 s)");
+    }
+    t_putstr("warp-prove: RING-LATE the compositor is gone\n");
+    for _ in 0..80 {
+        let _ = unsafe { core::ptr::read_volatile(va as *const u32) };
+        xproc_sleep_ms(100);
+    }
+    t_putstr("warp-prove: RING-LATE DONE the mapping was read for 8 s\n");
+    0
+}
+
+/// The first client of the compositor after `late_hold`'s. Its context ends the
+/// hold, so the old chain ends now. None of that may reach this context: a fence
+/// it never issued would make its every wait return one fence early.
+fn late_check() -> i64 {
+    let root = warp_connect("late-check");
+    let free = fenced_free(root);
+    let ctx = mint_ctx(root, "late-check");
+    let mut now = fenced_free(root);
+    for _ in 0..100 {
+        if now != free {
+            break;
+        }
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(50));
+        now = fenced_free(root);
+    }
+    // Without this the check below would pass on a chain that never ended.
+    if now != free + 1 {
+        fail(&format!("late-check: the old chain did not end (fenced-free {} before this ctx, {} after)", free, now));
+    }
+    let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(500));
+    let signaled = ctx_field(root, ctx, "fence-signaled");
+    t_putstr(&format!("warp-prove: LATE-CHECK ctx {} fence-signaled {} with nothing submitted\n", ctx, signaled));
+    if signaled != 0 {
+        fail("late-check: an earlier compositor's chain was counted as this context's fence");
+    }
+    let (bo, res, va) = mint_sized_bo(root, ctx, "late-check");
+    let mut st = Vec::new();
+    subctx_preamble(&mut st);
+    clear_stream(&mut st, res, 1, 0.0, 1.0, 0.0);
+    unsafe { core::ptr::write_volatile(va as *mut u32, SENTINEL) };
+    submit_stream(root, ctx, &st, "late-check");
+    let xfer = format!("transfer_from 0 0 0 0 {} {} 1 0 0 0", W, H);
+    if !write_ctl(root, &format!("ctx/{}/bo/{}/ctl", ctx, bo), &xfer) {
+        fail("late-check: the readback was refused");
+    }
+    // Two fences issued here, so two is when both have ended, and never more.
+    let mut signaled = ctx_field(root, ctx, "fence-signaled");
+    for _ in 0..200 {
+        if signaled >= 2 {
+            break;
+        }
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(25));
+        signaled = ctx_field(root, ctx, "fence-signaled");
+    }
+    let px = unsafe { core::ptr::read_volatile(va as *const u32) };
+    if signaled != 2 || px != BLIT_GREEN {
+        fail(&format!("late-check: fence-signaled {} after a draw and a readback (want 2), the pixel {:#010x} ({}), want green",
+            signaled, px, color_name(px)));
+    }
+    t_putstr(&format!("warp-prove: LATE-CHECK PASS ctx {} res {}\n", ctx, res));
+    warp_close(root);
+    0
+}
+
 fn prove_poisoned_path(root: i64) {
     let nop = [cmd0(VIRGL_CCMD_CLEAR, 0, 0).to_le_bytes()].concat();
     let ctx = poisoned_ctx(root, &nop);
@@ -3576,6 +4153,9 @@ fn prove_corpse_reclaim(root: i64) {
 //             which repeats it once the engine lives; the repeat is
 //             acknowledged (the device answers a free that ran with no such
 //             resource), the debt paid and the id retired.
+//   MINT      a BO's device create a stall meets is refused to the client, and
+//             the broker owes the free of what it may have made: paid once the
+//             engine lives, the id retired.
 //   TAKEN     a BO's free a poisoned chain can reach is taken by the broker as
 //             a debt, left unpaid while the chain is poisoned, and paid once
 //             the vindication retires it: links detached, freed, id retired.
@@ -3806,8 +4386,8 @@ fn rb_abandoned_prefix(tap: i64) -> bool {
     false
 }
 
-/// The stall shots CREATE, DESTROY, FREE, YIELD and APART may spend each: a
-/// fifth of tapestryd's TEST_STALL_SHOTS.
+/// The stall shots CREATE, DESTROY, FREE, MINT, LINK, AGAIN, YIELD and APART may spend
+/// each: an eighth of tapestryd's TEST_STALL_SHOTS.
 const RB_STALL_ATTEMPTS: u32 = 4;
 /// How soon the broker repeats a free after a stall its pass did not meet: at
 /// the pass's next turn. A pass that stood down after every stall would wait
@@ -4101,6 +4681,327 @@ fn rb_free_attempt(k: u32) -> Option<bool> {
         b.retiring
     ));
     Some(ok)
+}
+
+/// A stall meeting a BO's device create used to leave the broker holding the id,
+/// and the resource if the create ran late, for the compositor's life: the client
+/// was told there is no BO, so nobody freed one. Its own connection: the lever aims
+/// at the caller's next BO build.
+fn rb_stalled_mint() -> bool {
+    for k in 1..=RB_STALL_ATTEMPTS {
+        if let Some(ok) = rb_mint_attempt(k) {
+            return ok;
+        }
+    }
+    t_putstr(&format!(
+        "warp-prove: C6-RB MINT UNCONSTRUCTED -- in {} attempts the stall shot never met the BO's create\n",
+        RB_STALL_ATTEMPTS
+    ));
+    false
+}
+
+/// One attempt: Some(verdict), or None when the shot did not meet the create.
+fn rb_mint_attempt(k: u32) -> Option<bool> {
+    let w = warp_connect("mint");
+    let ctx = mint_ctx(w, "mint");
+    let bo = match parse_u32_prefix(&open_read_string(w, &format!("ctx/{}/bo/new", ctx))) {
+        Some(v) => v,
+        None => rb_incomplete("instrument:mint-bo-new"),
+    };
+    let b = frees_settled(w).unwrap_or_else(|_| rb_incomplete("instrument:frees-owed-at-baseline"));
+    if !write_ctl(w, "ctl", "warp-stall-mint") {
+        rb_incomplete("instrument:stall-mint-refused");
+    }
+    let create = format!(
+        "create3d {} {} {} {} {} 1 1 0 0 0 {}",
+        PIPE_TEXTURE_2D, VIRGL_FORMAT_B8G8R8A8_UNORM, VIRGL_BIND_RENDER_TARGET, RB_W, RB_H, RB_W * RB_H * 4
+    );
+    let made = write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, bo), &create);
+    let a = frees_census(w);
+    if made || a.stalls == b.stalls {
+        let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
+        warp_close(w);
+        t_putstr(&format!(
+            "warp-prove: C6-RB MINT attempt {} not constructed -- the BO's create {}, the engine's stalls moved by {}\n",
+            k,
+            if made { "succeeded" } else { "failed" },
+            a.stalls.wrapping_sub(b.stalls)
+        ));
+        return None;
+    }
+    let t = libthyla_rs::time::Instant::now();
+    let mut n = a;
+    while !(n.paid == b.paid + 1 && n.owed == b.owed && n.retiring == b.retiring)
+        && (t.elapsed().as_millis() as u64) < RB_CREATE_RECOVER_MS
+    {
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(50));
+        n = frees_census(w);
+    }
+    let ms = t.elapsed().as_millis() as u64;
+    let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
+    warp_close(w);
+    if n.stalls != a.stalls {
+        t_putstr(&format!(
+            "warp-prove: C6-RB MINT attempt {} not constructed -- the engine stalled {} more times before the repay\n",
+            k,
+            n.stalls.wrapping_sub(a.stalls)
+        ));
+        return None;
+    }
+    let ok = n.incurred == b.incurred + 1
+        && n.paid == b.paid + 1
+        && n.owed == b.owed
+        && n.leaked == b.leaked
+        && n.retiring == b.retiring;
+    t_putstr(&format!(
+        "warp-prove: C6-RB MINT {} -- the BO's create met the stall shot and was refused; frees owed +{} (want +1), paid +{} (want +1) within {} ms, given up +{} (want 0); frees-owed {} after (want {}); frees-retiring {} after (want {}, the id retired)\n",
+        if ok { "PASS" } else { "FAIL" },
+        n.incurred.wrapping_sub(b.incurred),
+        n.paid.wrapping_sub(b.paid),
+        ms,
+        n.leaked.wrapping_sub(b.leaked),
+        n.owed,
+        b.owed,
+        n.retiring,
+        b.retiring
+    ));
+    Some(ok)
+}
+
+/// The compositor's imports, of every client's: those whose copy it saw land, and those
+/// refused or passed over.
+fn attach_census(w: i64) -> (u64, u64) {
+    let s = open_read_all(w, "ctl");
+    let line = s.split_once("comp-attach ").map_or("", |(_, l)| l);
+    let f = |k: &str| parse_field(line, k).unwrap_or_else(|| rb_incomplete("instrument:attach-census"));
+    (f("witnessed"), f("refused"))
+}
+
+/// Consent to `bo` on `sn` and wait for the import's verdict: one import runs a ctx a
+/// tick, so a second waits for the next. How far the two counts moved.
+fn attach_judged(w: i64, ctx: u32, sn: u32, bo: u32) -> (u64, u64) {
+    let b = attach_census(w);
+    if !write_ctl(w, &format!("ctx/{}/ctl", ctx), &format!("present-to {} {}", sn, bo)) {
+        rb_incomplete("instrument:present-to");
+    }
+    let t = libthyla_rs::time::Instant::now();
+    let mut n = attach_census(w);
+    while n == b && (t.elapsed().as_millis() as u64) < RB_CREATE_RECOVER_MS {
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(50));
+        n = attach_census(w);
+    }
+    (n.0.wrapping_sub(b.0), n.1.wrapping_sub(b.1))
+}
+
+/// A BO the compositor imported and let go of, the detach's answer lost to a stall: the
+/// device took the link away and the broker's ledger kept it. The connection, the ctx,
+/// the BO and the census since the engine takes commands again; None when attempt `k`
+/// left no such link. `sn`: any surface, which need not name this ctx.
+fn rb_lost_detach(arm: &str, k: u32, sn: u32) -> Option<(i64, u32, u32, Frees)> {
+    let w = warp_connect(arm);
+    let ctx = mint_ctx(w, arm);
+    // The one shape the compositor imports (`composable`).
+    let (bo, _res, _va) = mint_bo_wh(w, ctx, RB_W, RB_H, 0, arm);
+    let (seen, refused) = attach_judged(w, ctx, sn, bo);
+    let b = frees_settled(w).unwrap_or_else(|_| rb_incomplete("instrument:frees-owed-at-baseline"));
+    if !write_ctl(w, "ctl", "warp-stall-release") {
+        rb_incomplete("instrument:stall-release-refused");
+    }
+    if !write_ctl(w, &format!("ctx/{}/ctl", ctx), "present-to off") {
+        rb_incomplete("instrument:present-to-off");
+    }
+    let a = frees_census(w);
+    // A real stall can outlast the reply. Until the engine lives again a free would be
+    // refused, and owed with its links, which is FREE's path. A create the stall
+    // refuses leaves nothing behind.
+    let t = libthyla_rs::time::Instant::now();
+    let create = format!(
+        "create3d {} {} {} {} {} 1 1 0 0 0 {}",
+        PIPE_TEXTURE_2D, VIRGL_FORMAT_B8G8R8A8_UNORM, VIRGL_BIND_RENDER_TARGET, RB_W, RB_H, RB_W * RB_H * 4
+    );
+    let mut lives = false;
+    while !lives && (t.elapsed().as_millis() as u64) < RB_CREATE_RECOVER_MS {
+        let next = match parse_u32_prefix(&open_read_string(w, &format!("ctx/{}/bo/new", ctx))) {
+            Some(v) => v,
+            None => rb_incomplete("instrument:lost-detach-bo-new"),
+        };
+        lives = write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, next), &create);
+        if !lives {
+            let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(50));
+        }
+    }
+    let c = frees_settled(w).unwrap_or_else(|_| rb_incomplete("instrument:lost-detach-frees-owed"));
+    if seen == 0 || refused != 0 || a.stalls != b.stalls + 1 || !lives || c.stalls != a.stalls {
+        let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
+        warp_close(w);
+        t_putstr(&format!(
+            "warp-prove: C6-RB {} attempt {} not constructed -- imports witnessed +{} refused +{} (want at least 1 and 0), the withdrawal moved the engine's stalls by {} (want 1), the engine {}, the stalls moved by {} more\n",
+            arm,
+            k,
+            seen,
+            refused,
+            a.stalls.wrapping_sub(b.stalls),
+            if lives { "lives" } else { "never took a create" },
+            c.stalls.wrapping_sub(a.stalls)
+        ));
+        return None;
+    }
+    Some((w, ctx, bo, c))
+}
+
+/// `attempt` until one is constructed. It says why one was not.
+fn rb_link_arm(arm: &str, sn: u32, attempt: fn(u32, u32) -> Option<bool>) -> bool {
+    for k in 1..=RB_STALL_ATTEMPTS {
+        if let Some(ok) = attempt(k, sn) {
+            return ok;
+        }
+    }
+    t_putstr(&format!(
+        "warp-prove: C6-RB {} UNCONSTRUCTED -- in {} attempts no withdrawn import left its link behind\n",
+        arm, RB_STALL_ATTEMPTS
+    ));
+    false
+}
+
+/// A link the compositor's own context kept to a BO outlived the BO: the free ran, and
+/// the broker's ledger kept the id, retiring, for the compositor's life.
+fn rb_link_attempt(k: u32, sn: u32) -> Option<bool> {
+    let (w, ctx, bo, c) = rb_lost_detach("LINK", k, sn)?;
+    let destroyed = write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, bo), "destroy");
+    let t = libthyla_rs::time::Instant::now();
+    let mut n = frees_census(w);
+    while !(n.paid == c.paid + 1 && n.owed == c.owed && n.retiring == c.retiring)
+        && (t.elapsed().as_millis() as u64) < RB_CREATE_RECOVER_MS
+    {
+        let _ = libthyla_rs::time::sleep(libthyla_rs::time::Duration::from_millis(50));
+        n = frees_census(w);
+    }
+    let ms = t.elapsed().as_millis() as u64;
+    let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
+    warp_close(w);
+    // A link that stood left a debt, or the id retiring.
+    let stood = n.incurred != c.incurred || n.retiring != c.retiring;
+    if !destroyed || n.stalls != c.stalls || !stood {
+        t_putstr(&format!(
+            "warp-prove: C6-RB LINK attempt {} not constructed -- the BO destroy {}, the engine stalled {} more times, the link {}\n",
+            k,
+            if destroyed { "was taken" } else { "was refused" },
+            n.stalls.wrapping_sub(c.stalls),
+            if stood { "stood" } else { "was gone" }
+        ));
+        return None;
+    }
+    let ok = n.incurred == c.incurred + 1
+        && n.paid == c.paid + 1
+        && n.owed == c.owed
+        && n.leaked == c.leaked
+        && n.retiring == c.retiring;
+    t_putstr(&format!(
+        "warp-prove: C6-RB LINK {} -- a BO was freed while the compositor's context kept a link to it; frees owed +{} (want +1), paid +{} (want +1) within {} ms, given up +{} (want 0); frees-owed {} after (want {}); frees-retiring {} after (want {}, the link detached and the id retired)\n",
+        if ok { "PASS" } else { "FAIL" },
+        n.incurred.wrapping_sub(c.incurred),
+        n.paid.wrapping_sub(c.paid),
+        ms,
+        n.leaked.wrapping_sub(c.leaked),
+        n.owed,
+        c.owed,
+        n.retiring,
+        c.retiring
+    ));
+    Some(ok)
+}
+
+/// The same link while the BO lives: the broker refused the next consent's attach as a
+/// pair already linked, so the BO was composed through the readback for as long as that
+/// consent stood. Withdrawn again, the import leaves no link and the free no debt.
+fn rb_again_attempt(k: u32, sn: u32) -> Option<bool> {
+    let (w, ctx, bo, c) = rb_lost_detach("AGAIN", k, sn)?;
+    let (seen, refused) = attach_judged(w, ctx, sn, bo);
+    let off = write_ctl(w, &format!("ctx/{}/ctl", ctx), "present-to off");
+    let destroyed = write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, bo), "destroy");
+    let n = frees_census(w);
+    let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
+    warp_close(w);
+    if !off || !destroyed || n.stalls != c.stalls {
+        t_putstr(&format!(
+            "warp-prove: C6-RB AGAIN attempt {} not constructed -- the withdrawal {}, the BO destroy {}, the engine stalled {} more times\n",
+            k,
+            if off { "was taken" } else { "was refused" },
+            if destroyed { "was taken" } else { "was refused" },
+            n.stalls.wrapping_sub(c.stalls)
+        ));
+        return None;
+    }
+    let ok = seen >= 1 && refused == 0 && n.incurred == c.incurred && n.retiring == c.retiring;
+    t_putstr(&format!(
+        "warp-prove: C6-RB AGAIN {} -- a BO whose last import left its link behind was consented to again; imports witnessed +{} (want at least 1), refused +{} (want 0); after its withdrawal and free, frees owed +{} (want 0), frees-retiring {} (want {})\n",
+        if ok { "PASS" } else { "FAIL" },
+        seen,
+        refused,
+        n.incurred.wrapping_sub(c.incurred),
+        n.retiring,
+        c.retiring
+    ));
+    Some(ok)
+}
+
+/// The device answers every create with OK, one the renderer refused as well, so a BO
+/// may name no resource. A consent to one had the compositor name it in its own context,
+/// which latches at that and composes nothing by GPU again, for any client. Each shape
+/// here is one the renderer refuses, so the trial context meets it first and is ended by
+/// it; a sound BO's import after them needs a trial context made anew and the
+/// compositor's alive.
+fn rb_shape(sn: u32) -> bool {
+    let w = warp_connect("SHAPE");
+    let ctx = mint_ctx(w, "SHAPE");
+    let (mut built, mut passed_over, mut last) = (0u32, 0u32, 0u32);
+    let trials = |w: i64| parse_field(&open_read_all(w, "ctl"), "trials-refused")
+        .unwrap_or_else(|| rb_incomplete("instrument:trials-refused"));
+    let before = trials(w);
+    let shapes = [
+        ("no bind", 0, RB_W, 0),
+        ("a vertex buffer's bind", 1 << 4, RB_W, 0),
+        ("an unknown flag", VIRGL_BIND_RENDER_TARGET, RB_W, 1 << 5),
+        ("wider than any renderer's limit", VIRGL_BIND_RENDER_TARGET, 1 << 20, 0),
+    ];
+    for (what, bind, wide, flags) in shapes {
+        let bo = parse_u32_prefix(&open_read_string(w, &format!("ctx/{}/bo/new", ctx)))
+            .unwrap_or_else(|| rb_incomplete("instrument:shape-bo-new"));
+        let create = format!("create3d {} {} {} {} 1 1 1 0 0 {} 4096", PIPE_TEXTURE_2D, VIRGL_FORMAT_B8G8R8A8_UNORM, bind, wide, flags);
+        if !write_ctl(w, &format!("ctx/{}/bo/{}/ctl", ctx, bo), &create) {
+            t_putstr(&format!("warp-prove: C6-RB SHAPE: {}: the create was refused\n", what));
+            continue;
+        }
+        built += 1;
+        last = bo;
+        let (seen, refused) = attach_judged(w, ctx, sn, bo);
+        if seen == 0 && refused >= 1 {
+            passed_over += 1;
+        }
+    }
+    let tried = trials(w).wrapping_sub(before);
+    // The last of them once more: it is passed over without another trial.
+    let (again_seen, again_refused) = attach_judged(w, ctx, sn, last);
+    let retried = trials(w).wrapping_sub(before).wrapping_sub(tried);
+    let (bo, _res, _va) = mint_bo_wh(w, ctx, RB_W, RB_H, 0, "SHAPE");
+    let (seen, refused) = attach_judged(w, ctx, sn, bo);
+    let _ = write_ctl(w, &format!("ctx/{}/ctl", ctx), "destroy");
+    warp_close(w);
+    let ok = built == shapes.len() as u32 && passed_over == built && tried >= u64::from(built)
+        && again_seen == 0 && again_refused >= 1 && retried == 0 && seen >= 1 && refused == 0;
+    t_putstr(&format!(
+        "warp-prove: C6-RB SHAPE {} -- {} BOs of a shape the renderer refuses were built (want {}) and {} of them refused at the consent (want all), trials refused +{} (want at least as many); the last consented to again: refused +{} (want at least 1), trials refused +{} (want 0); then a sound BO: imports witnessed +{} (want at least 1), refused +{} (want 0)\n",
+        if ok { "PASS" } else { "FAIL" },
+        built,
+        shapes.len(),
+        passed_over,
+        tried,
+        again_refused,
+        retried,
+        seen,
+        refused
+    ));
+    ok
 }
 
 /// The census once no free is owed, so an earlier arm's debt paid inside a
@@ -6281,6 +7182,14 @@ fn observe_readback() {
     record(rb_stalled_create(), "create");
     record(rb_stalled_destroy(), "destroy");
     record(rb_stalled_free(), "free");
+    // ---- MINT: a BO's create a stall met owes the free of what it may have made.
+    record(rb_stalled_mint(), "mint");
+    // ---- LINK: a link the compositor's context kept to a freed BO is owed its detach.
+    // AGAIN: one it kept to a live BO does not cost the BO its next import.
+    record(rb_link_arm("LINK", b.id, rb_link_attempt), "link");
+    record(rb_link_arm("AGAIN", b.id, rb_again_attempt), "again");
+    // ---- SHAPE: a BO the renderer never made cannot end the compositor's context.
+    record(rb_shape(b.id), "shape");
     // ---- TAKEN: a free a poisoned chain stands in the way of is taken as a
     // debt and paid once the chain has retired.
     record(rb_taken_free(), "taken");

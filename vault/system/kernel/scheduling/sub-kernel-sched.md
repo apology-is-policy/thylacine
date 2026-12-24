@@ -9,7 +9,7 @@ guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
 validated-by: [spec-scheduler, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-11-10
+updated: 2026-12-16
 ---
 ## Purpose
 
@@ -325,9 +325,22 @@ address of a thread's *outermost* spinlock acquire, read only by the two
 
 The Thread fields this layer owns: `vd_t`, `band`, `weight`,
 `slice_remaining`, `runnable_next`/`runnable_prev`, `util`,
-`preempt_count`, `cpu_pinned`. `in_run_tree` tests membership three ways
-(`next || prev || head == t`) because a sole list element has both links
-NULL.
+`preempt_count`, `cpu_pinned`, `run_tree_owner`. `in_run_tree(cs, t)` asks
+`run_tree_owner == cs`: the owner is the CpuSched whose tree links the thread,
+set by `insert_sorted` and cleared by `unlink`, both under that CPU's lock, so
+the match is exact under it. The links cannot answer it: a thread with a
+neighbour has a link whichever CPU's tree holds it, and the three-way test that
+stood here until 2026-12-14 (`next || prev || head == t`) answered true for
+every CPU, so the free's walk of the trees (removed 2026-12-14) could unlink a
+peer's thread under CPU 0's lock (R29 F1; `scheduler.run_tree_match_is_exact`).
+With the walk gone only the tests ask `in_run_tree`, so it is compiled under
+`KERNEL_TESTS`. `ready_on`'s double-insert guard reads the owner itself, for
+any CPU, not only the target's. `insert_sorted` also sets the thread's `queue_mark` QUEUED, and the
+tests' `sched_claim_for_test` (the tree named by the owner, confirmed under its
+lock) and `sched_remove_from_cpu_for_test` set it CLAIMED as they unlink:
+`thread_free` refuses a QUEUED thread that has not exited (M87).
+`sched_note_switch_in` counts every switch-in (`nsched`, `nmigrations`,
+`last_cpu`), `sched()`'s and `thread_switch`'s alike.
 
 ## Concurrency
 
@@ -463,7 +476,7 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   Deleting the state gate lets an IRQ return end an exit tail on a
   kthread-shaped path; `proc.exit_tail_runs_to_its_end` fails without it.
 - **The park-commit re-check (#363).** `sched_idle_park` loops
-  `while (cpu_has_surplus_for_kick(cs)) sched();` before arming and
+  `while (cpu_has_queued_work(cs)) sched();` before arming and
   parking. Deleting it re-opens a park of up to the tickless backstop
   over the CPU's *own* just-requeued thread — there is no IPI for a local
   self-requeue. The loop must stay deref-free and must not consume
@@ -530,7 +543,11 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   false on QEMU virt and RPi, so `select_target_cpu` returns `prev_cpu`
   and the whole capacity path short-circuits before reading a capacity.
   Its findings were therefore reachable only by reasoning, never by the
-  runtime matrix.
+  runtime matrix. On a heterogeneous target the in-kernel suite would not
+  reach it either: with notifications off, `select_target_cpu` returns
+  `prev_cpu` before the capacity path (2026-12-14, vote M85), and
+  `scheduler.test_phase_placement_stays_home` pins that on a faked
+  big.LITTLE topology.
 - **`sched_dump_runnable` prints at most 16 threads per CPU.** It copies
   each CPU's trees under that CPU's lock and prints after the unlock (the
   UART never runs under a run-queue lock), so a longer queue ends in a

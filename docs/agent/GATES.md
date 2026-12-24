@@ -122,7 +122,14 @@ python3 -I tools/test-magazines.py --mutants --logs <dir>
 # (tools/build.sh sysroot). Red-checked 2026-10-19: a planted
 # VIV_NATIVE_CEILING 132 fails the build at the check, and a sabotaged kill.c
 # in a musl copy fails exactly the three kill-probe legs that read it.
-tools/test-host-boundaries.sh       # every checker beside tools/host-tests/*.c, 8 at once: 27 checkers, 174 legs, 167 s
+tools/test-host-boundaries.sh       # every checker beside tools/host-tests/*.c, 8 at once: 30 checkers, 225 legs, about 5 minutes
+
+# Loom's ring code under real threads (loom.c and poll.c, cut out), and one driver
+# against the order rules. Clean on every build; run the long form after any change
+# to the drain, the wait, the fan-in, the chain or the SQPOLL loop: a stall there
+# is a lost wake, and seconds of it say more than a boot does.
+python3 -I tools/test-loom-threads.py --logs <dir> --seconds 60 --mutants     # --only NAME for one fault
+python3 -I tools/test-loom-ops.py --logs <dir> --rings 5000 --mutants
 
 # Warp-6 V-0 (the Venus gate). `warp-host.sh venus` boots the remote GL host
 # TWICE -- once with `venus=on,blob=on,hostmem=256M` and once WITHOUT -- and
@@ -130,13 +137,18 @@ tools/test-host-boundaries.sh       # every checker beside tools/host-tests/*.c,
 # second. The control leg is not a bonus: a one-directional check is satisfied
 # by a host that advertises the capset unconditionally. venus needs blob AND
 # hostmem together, and QEMU refuses the device otherwise rather than degrading.
-# BOTH GL hosts pass it: thyla-pi (KVM/V3D, ~220 s per boot) and thyla-gl
-# (Parallels/TCG/lavapipe, ~350 s), and they report byte-identical feature
-# words. test-venus-verdict drives the SAME verdict verb against crafted logs,
+# thyla-pi (KVM/V3D, ~220 s per boot) is the one GL host; the Parallels VM
+# thyla-gl passed it too, with byte-identical feature words, until it was
+# removed (2026-12-21). test-venus-verdict drives the SAME verdict verb against crafted logs,
 # so the discrimination is testable without paying two boots at all (#245: a
-# checker reachable only by hand rots).
-WARP_HOST=thyla-pi WARP_ACCEL=kvm tools/warp-host.sh venus   # certify (2 boots)
-WARP_HOST=thyla-gl tools/warp-host.sh venus                  # iterate (2 boots)
+# checker reachable only by hand rots). Run it for every change to Lictor's
+# device commands (usr/lictor/src/backend/gpu.rs, src/fence.rs): no scenario on
+# the Mac has a Venus device, and with it unrun from 2026-09-21 to 2026-12-22
+# nobody saw that Lictor did not start on one. Run it for a change to the host
+# objects too (src/proxy/hostmem.rs, tapestryd's ring and mem paths). Its client
+# legs need thylacine-venus-prove and thylacine-vk-sdl-prove in the image:
+# tools/build.sh takes them from build/clade/gl/ and says so when they are absent.
+tools/warp-host.sh venus            # 2 boots, on thyla-pi under KVM
 tools/test-venus-verdict.sh         # its verdict, no boot  (or: make test-venus-verdict)
 
 # haul's npxf known-answer vectors (#245 again). Re-derives all 23 from npxf's
@@ -191,6 +203,24 @@ tools/check-decls.py --self-test                 # each rule turns red on a seed
 # load() must return the client header:
 tools/check-lock-helpers.py                      # 0 ok; names each raw site
 tools/check-lock-helpers.py --self-test
+
+# Device-access form (aux, the Mac runner arc, 2026-11-10). A hypervisor emulates
+# a trapped device access from the abort's instruction syndrome, and ARM supplies
+# one only for a load or store of a single general register with no writeback.
+# A plain `*(volatile u32 *)p = v` leaves the form to the compiler: it chose a
+# post-indexed store for GICD_ICFGR, and GICv3 did not boot under HVF until
+# 2026-11-10 (QEMU asserts on ISV=0). arch/arm64/mmio.h pins the form. FATAL in
+# build.sh, textual, the in-kernel tests included, self-test first (22 cases,
+# each naming the rule that must fire): the old idiom in nine spellings (cast
+# then index, split over lines, type first, size_t, __volatile__, const after
+# the star), in a header inline, in a test, one more site in an allowed file,
+# an allowance gone stale, a mapper without mmio.h, a writeback template in
+# mmio.h, each red; the idiom in a line comment, a block comment and a string,
+# a cast passed on and never dereferenced, and an include by relative path,
+# green. It gates the IDIOM; the witness for the paths a boot reaches is a boot
+# under HVF or KVM (QEMU's `-trace hvf_data_abort` prints each abort's isv):
+tools/check-mmio-forms.py                        # 0 ok; names each site
+tools/check-mmio-forms.py --self-test
 
 # Kernel-to-userspace prot-bit mirror (corona, 2026-10-07). Userspace cannot
 # include a kernel header, so VMA_PROT_* and BURROW_PROT_* are RETYPED in
@@ -253,8 +283,9 @@ make test-loom-client               # or: tools/test-loom-client.sh [--out DIR]
 #       the session compositor with the Instrument bar: the ls-graphical-* scenarios and
 #       the ones that read the bar's log line
 #   THYLACINE_HALCYON=1 THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument
-#       both renderers. ls-halcyon-session-route runs ONLY here: it needs the console
-#       renderer's place channel posted while a session pane asks for it.
+#       both renderers. ls-halcyon-session-route runs WHOLE only here: it needs the
+#       console renderer's place channel posted while a session pane asks for it. On the
+#       session image above it runs reduced, and its pass line says so.
 # Other scenarios name further levers in their own SKIP line (the clipboard and readiness
 # qualifications; the bare default image for ls-halcyon-manual).
 tools/test-interactive.sh               # full set (or: make test-interactive)

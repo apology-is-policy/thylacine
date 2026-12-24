@@ -8,6 +8,7 @@ No syscall/runtime or graphical success is inferred from this host fixture.
 from pathlib import Path
 import argparse
 import json
+import shutil
 import subprocess
 import tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,4 +64,7 @@ for name,old,new,selected in [
     mutated = out/(name+'-body.rs'); mutated.write_text(source.replace(old,new,1))
     run(name, fixture.replace(str(ROOT/'usr/tapestryd/src/interaction.rs'),str(mutated)),selected,True)
 (out/'results.json').write_text(json.dumps(results,indent=2)+'\n')
-print('PASS: admission and identity tests; six named counterexamples. Evidence:', out)
+print('PASS: admission and identity tests; six named counterexamples. Evidence:',
+      out if args.out else 'discarded (--out DIR keeps it)')
+if not args.out:
+    shutil.rmtree(out, ignore_errors=True)   # a failure asserts above and leaves it

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/CORVUS-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-10-27
+updated: 2026-12-07
 ---
 ## D7 implementation (October 1)
 
@@ -186,7 +186,11 @@ service-ref Spoor; the return is the connection ENDPOINT as a KOBJ_SPOOR
 Spoor: a **dev9p root** for a 9P-mode service (the two-step
 `srvconn_attach_dev9p_root` Tversion+Tattach — the 9P-unification shared
 with `SYS_ATTACH_9P_SRV`) or a **CSRVCLIENT byte-conn Spoor** for a
-byte-mode one. Opening the registry ROOT is a plain directory open
+byte-mode one. A failed 9P-mode attach tears the conn down, so the poster's
+accept sees a dead conn -- except a refused take (`err` 0, vote M68), whose
+conn carries another mount; unreachable for the conn the open just minted,
+which it takes first, but the helper's contract binds the caller
+([[sub-kernel-ninep-attach]]). Opening the registry ROOT is a plain directory open
 (#957 — `cd /srv` / `ls /srv` work; `devsrv_stat_native` reports QTDIR
 0555 SYSTEM / a service leaf as QTFILE 0444; devsrv is NOT
 `perm_enforced` — per-territory mount visibility, not rwx, is the
@@ -332,7 +336,13 @@ accept sees a dead conn, never a half-connected client.
 CSRVCLIENT direction flag. CLIENT endpoint: kernel-attached → −1 (the
 stalk-3b F1 guard — [[fnd-stalk3b-r1-f1]]: after `SYS_ATTACH_9P_SRV`
 wraps the rings, a userspace read would drain Rread bytes meant for the
-kernel client); else blocking client recv / blocking client send.
+kernel client); else blocking client recv / blocking client send. The
+client arms call the EL0 names (`srvconn_client_recv_user`,
+`srvconn_io_nonblock_user`, `srvconn_client_send_blocking`), which re-read the
+flag under the ring lock: an op already past the entry check when
+`SYS_ATTACH_9P_SRV` takes the conn ends there -- a parked write with the
+bytes it wrote, a parked read with -1, unread ([[sub-kernel-srvconn]] **The
+take**, vote M67, 2026-12-07).
 SERVER endpoint: byte-mode (acquire-load paired with the mint-time
 release) → blocking server recv; 9P-mode → NON-blocking recv (the
 corvus poll-then-read shape); writes → the blocking server send
@@ -365,7 +375,11 @@ though `devsrv_read` and `devsrv_write` both branch on it — a client was
 sampled as a server. A `CSRVCLIENT` Spoor on a **kernel-attached** conn
 answers `POLLNVAL` without registering anything: the rings belong to the
 kernel 9P client, the same reason read/write refuse it (the stalk-3b-E F1
-guard's third site). Roots and svc-refs report no events.
+guard's third site). A poller listed before the attach is woken by the take
+and finds `POLLNVAL` on its next sample; one whose registration the take
+overtook gets `POLLNVAL` from the same call, which re-reads the flag after the
+sample and unregisters its hook (register, then observe; KERNEL_TESTS hook
+`g_devsrv_poll_test_hook`, released by the test runner). Roots and svc-refs report no events.
 
 ## Data structures
 
@@ -508,6 +522,12 @@ What an auditor attacks here:
   CLIENT-only (suppressing the server-side EOF re-opens the #841 boot
   hang; tearing down the client side EOFs a load-bearing mount — the 16c
   smoking gun); unknown magic stays an extinction.
+- **The take's window**: the entry checks read `kernel_attached` outside the
+  ring locks, so only the srvconn EL0 calls' re-check under the lock makes
+  them hold for an op in flight. A devsrv client arm must call the EL0 names,
+  never the kernel client's `srvconn_client_recv` or `srvconn_io_nonblock`;
+  and `devsrv_poll` must answer from a re-read after its sample, not from the
+  entry check alone.
 - **The poster gates**: accept's stripes match (a stale handle into a
   rebound service must not accept the new poster's clients); peer's
   poster gate + the CSRVCLIENT reject + the #844 capture-before-clunk
@@ -590,7 +610,14 @@ alone, a union at the registry root leaves `/srv/b` its service node) ·
 `open_root_dir` (#957) · `stat_native_root` · `accept_immediate` ·
 `accept_blocks_then_wakes` · `conn_io` · `conn_release` ·
 `poster_exit_drains_backlog` · `kernel_attached_io_refused` (stalk-3b
-F1) · `kernel_attached_server_close_eofs` (#841) · `srv_peer_identity` ·
+F1) · `kernel_attached_server_close_eofs` (#841) ·
+`kernel_attach_ends_a_parked_write` · `kernel_attach_ends_a_parked_read` ·
+`kernel_attach_refuses_ops_past_the_entry_check` ·
+`kernel_attach_never_queues_el0_behind_the_kernel_reader` ·
+`kernel_attach_wakes_the_client_pollers` · `kernel_attach_ends_el0_role_waits` ·
+`kernel_attach_answers_a_poll_registering_after_it` (the take, 2026-12-07; each records
+what it saw, tears the conn down and joins its threads before it asserts) ·
+`srv_peer_identity` ·
 `srv_peer_dead_peer` · `srv_peer_gate` · `srv_peer_bad_args` ·
 `srv_peer_renderer_flag` (cfg-3). Plus 5 `srv_client.*` driving the
 production create=post/open=connect cores end-to-end

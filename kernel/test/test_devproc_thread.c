@@ -608,6 +608,8 @@ void test_devproc_thread_dir_gated(void) {
 #define DT_EXTRA 20   // more Procs than one listing pass collects
 
 void test_devproc_readdir_lists_every_dir(void) {
+    struct dt_ent *ents = test_scratch(512 * sizeof(struct dt_ent));
+    TEST_ASSERT(ents != NULL, "the listing buffer");
     struct Proc *caller = current_thread()->proc;
     struct dt_fix f;
     TEST_ASSERT(dt_fix_up(&f, caller->principal_id), "the target and its kstacks");
@@ -623,7 +625,6 @@ void test_devproc_readdir_lists_every_dir(void) {
 
     // (a) The root, a byte run too small for two entries at a time: every extra
     //     Proc, the target and kproc appear once, ascending.
-    static struct dt_ent ents[512];
     bool root_inc = false;
     struct Spoor *root = devproc.attach("");
     int nroot = root ? dt_list(root, 40, ents, 512, &root_inc) : -2;

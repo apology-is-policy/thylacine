@@ -10,7 +10,7 @@ validated-by: [spec-death-wake, gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-11-04
+updated: 2026-12-22
 ---
 ## Session registry retirement
 
@@ -47,7 +47,7 @@ consequence of getting it wrong is a hang rather than a crash.
 | `thread_exit_self()` | any thread | terminate *this Thread*; the last live one out zombies the Proc |
 | `exits_signalled(sig, msg)` / `exits_note(name)` | the Proc's own thread | as `exits`, but a death by note: status 1 and the note's POSIX signal recorded (gcpark-b); `exits_note` on a name with no signal is an extinction |
 | `proc_group_terminate(p, sig, msg)` | **holds [[lock-proc-table]]** | flag + wake + kick; does **not** wait; `sig` is the death signal the claim records (0 for an exit) |
-| `el0_return_die_check()` | at every return-to-EL0 | if flagged, or another thread's exec holds the Proc, `thread_exit_self()` (noreturn) |
+| `el0_return_die_check()` | at every return-to-EL0 | if flagged, or another thread's exec holds the Proc, `thread_exit_self()` (noreturn); if the Proc's death is committed (ARCH 8.8.2), `exits_note()` of the note it names |
 | `proc_fault_terminate(name, addr)` | EL0 unhandled fault; a snare death a Proc chooses for itself (`SYS_POSTNOTE`'s self arm, the phenotype's `kill`; `addr` is then the SVC's ELR) | diagnose (`user fault:`, the line the gates watch; it ends `-- terminating thread (an exec holds the Proc)` for a doomed thread) + `exits_note(snare:*)`; noreturn |
 
 `proc_group_terminate`'s lock precondition is not stylistic: the cascade
@@ -146,9 +146,10 @@ exit and a kill alike:
   consumed there) — [[sub-kernel-jobctl]] owns it, and the ordering is the
   whole trick: it asks "orphaned once I am gone" while the answer is still
   computable;
-- the birth-hold orphan rule, also **before** the reparent and for the same
-  reason: every ALIVE child whose birth hold is still set, neither converted by
-  a debugger's `stop` nor released, is group-terminated with "launcher exited"
+- the launcher rule (`proc_launcher_rule_locked`), also **before** the reparent and for
+  the same reason: every ALIVE child whose birth hold is still set, neither converted by
+  a debugger's `stop` nor released, and every confined child ([[sub-kernel-proc]];
+  operator vote 15 of B-4, 2026-12-22) is group-terminated with "launcher exited"
   ([[sub-kernel-birth-hold]]; operator vote 2026-09-29). A held child whose
   launcher died would otherwise sit parked, adopted by init, forever;
 - reparenting orphans to init, else `kproc` — and NAMING each one on the
@@ -325,9 +326,17 @@ it ORs `PROC_FLAG_EXIT_CLOSE_FORCED` into `proc_flags` (RELEASE) before the
 wake loop.
 notes.c's `thread_death_held` then reads the hold as lifted: the final close's
 send is refused, its wait unwinds through Tflush, and what it could not finish
-goes to the closer ([[sub-kernel-ninep-dev9p]], part C). The first kill never
-forces, so an orderly exit close still has its flush reply before the parent's
-`wait` returns (I-38). `loom_free`'s SQPOLL join does not ride
+goes to the closer ([[sub-kernel-ninep-dev9p]], part C). A plain Proc's first kill
+never forces, so an orderly exit close still has its flush reply before the parent's
+`wait` returns (I-38). A confined Proc's always does: `group_terminate` forces the
+close of a `proc_confined` Proc on every `NOTE_SIG_KILL`, the launcher rule's
+included, because the server it would wait for may never answer and nobody would kill
+it twice (audit round 2, A2-1: with a server of its own, which vote 18 has refused it
+since, it hung `view` in its `wait`). Its own exit, and a
+hangup, leave it orderly. Witnesses: `spawn_root.goes_when_ended` (a Proc that
+serves itself a file over two pipes, holds a lock on it and answers no more, ended
+by one kill and by its parent's end; a plain one waits for the second) and
+`proc.kill_forces_final_close`. `loom_free`'s SQPOLL join does not ride
 `exit_close_active` any more: it sets its own `kthread_join_active`, which
 holds every death, forced or not ([[sub-kernel-loom]]).
 
@@ -444,7 +453,8 @@ or a held child still loading.
 `debug_stop_req` (I-39) and `job_stop_req` (I-20) — and they share one park
 (`el0_return_stop_check`, the `sleep`/`tsleep` detour, and each Thread's own
 `debug_rendez`). Each resume clears **only its own owner**; the park
-predicate is the disjunction, false in a dying group. Death overrides both:
+predicate is the disjunction, false in a dying group and in a Proc whose death is
+committed ([[sub-kernel-notes]], "A latch's unwind commits the death"). Death overrides both:
 the stop-check runs *after* the die-check at the tail (and before the notes
 leg, so a stop in turn wins over a note), and reads the owners'
 flags (`proc_stop_owned`), not the predicate, so a thread killed between the
@@ -529,7 +539,10 @@ the same waiter, and the second `wakeup()` no-ops on `waiter == NULL`.
   sleeper's cond-check and its sleep, for **every** rendez sleep. Extended
   by LS-5 to the terminate-disposition `interrupt` latch, which is read
   lock-free by the sleep predicate precisely because the sleep path can
-  never take the notes-queue lock. The five death-only waits read group death
+  never take the notes-queue lock. For the same reason a read that finds a
+  latch commits the death by a lock-free swap, not under that lock (vote 35):
+  the commit then acts as group death does at the die-check, at the stop
+  predicate, at exec's claim and at rfork's parent re-check. The five death-only waits read group death
   alone and register for the death wake exactly as every other sleep does.
 - I-39/I-20 compatibility (`StopCompatI39`): neither resume may clear the
   other's owner.
@@ -586,8 +599,9 @@ What a change **must** re-establish:
   owner-set, bounded to the one close pass, and checked *first* in
   `thread_die_pending` (through `thread_death_held`);
 - that only a kill sets `PROC_FLAG_EXIT_CLOSE_FORCED` -- on a lost CAS or a
-  set `PROC_FLAG_EXIT_CLOSING` -- and before the wake loop (a close that
-  re-checks after the wake must see it);
+  set `PROC_FLAG_EXIT_CLOSING`, or any `NOTE_SIG_KILL` termination of a confined
+  Proc -- and before the wake loop (a close that re-checks after the wake must
+  see it);
 - death winning over both stop owners at every branch, the exit close
   included (a dying group is never asked to park).
 
@@ -627,7 +641,9 @@ What a change **must** re-establish:
 - **The re-admitted strand breaks on a second kill, not on the first.**
   `exit_close_active` suppresses both death legs, so a server that never
   answers holds the final close until a kill forces it (part B); the first
-  kill, an `exit_group`, a hangup or `EXITKILL` never force. A forced exit's
+  kill, an `exit_group`, a hangup or `EXITKILL` never force. A confined Proc is
+  the exception: every `NOTE_SIG_KILL` forces its close, the first one too, whoever
+  sends it (`proc_confined`; above). A forced exit's
   parent can read the file before the closer's write lands: the I-38 window
   the second kill buys.
 - The interrupt-terminate wake deliberately omits `smp_resched_others`,
@@ -783,6 +799,26 @@ about to step through. The reaper also holds the space by its lock rather than
 a reference, because this sweep reads a reference count of 1 as "no other
 holder": a transient reaper reference would have skipped a dying driver's
 device reset (vmaguard audit r2 F1).
+Both halves of the reaper's side changed on 2026-11-14 (next section).
+
+## The reaper's skip is read from the space (2026-11-14, corona)
+
+The quiesce's barrier now SETS `as->quiesced` under the space's lock instead of
+only taking and dropping it, and the reaper reads that flag under the same lock:
+it unmaps only while the flag is clear. The skip used to be read from the Proc,
+`PROC_FLAG_EXIT_CLOSING` and a lifetime `ref` of 1, while this sweep decides to
+walk on one OWNER (`addrspace_owner_count`); a kernel pin raises `ref` and not
+`owners` -- a loom private ring holds one through the close, since the quiesce
+runs before the handles close -- so a sole owner with a private ring walked
+unlocked while the reaper read 2 and unmapped under the walk (OPEN-BUGS
+2026-11-14T19:39:35Z, pre-existing since the reaper's check, 2026-10-08). The
+reaper now holds the space by a pin, taken under the table lock and used after
+it ([[sub-kernel-weft]]); the pin counts in `ref` only, so this sweep's owner
+read never sees it. Every caller of the walk sets the flag: the exit close and
+the reap (one owner) and the last owner's drain (none), so the flag means "a death
+path owns the list" and is never cleared. `weft.reap_skips_a_pinned_sole_owner`
+is the witness.
+
 
 ## Exec resets the image's devices; the last reference resets what is mapped (2026-10-08, execquiesce)
 

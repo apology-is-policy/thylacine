@@ -104,6 +104,7 @@ pub fn is_dir<P: AsRef<Path>>(path: P) -> bool {
 // =============================================================================
 
 use self::file::Leaf;
+use crate::handle::{Handle, Rights};
 use alloc_crate::string::String;
 
 /// Default POSIX mode for a directory created via `create_dir`: `rwxr-xr-x`.
@@ -123,6 +124,19 @@ const CREATE_DIR_MODE: u32 = 0o755;
 /// if a parent component is not a directory; `PermissionDenied` (or another
 /// kernel error) when the parent denies creation or the FS is read-only.
 pub fn create_dir<P: AsRef<Path>>(path: P) -> Result<()> {
+    create_dir_mode(path, CREATE_DIR_MODE)
+}
+
+/// [`create_dir`] with the permission bits given (under the umask), as
+/// `mkdir(2)` takes them.
+pub fn create_dir_mode<P: AsRef<Path>>(path: P, mode: u32) -> Result<()> {
+    create_dir_open(path, mode).map(|_| ())
+}
+
+/// [`create_dir_mode`], keeping the directory: a reading open of the very
+/// directory this call created, so a caller asks what it made of the handle
+/// rather than of whatever the path names by then.
+pub fn create_dir_open<P: AsRef<Path>>(path: P, mode: u32) -> Result<File> {
     // #50: one SYS_OPEN_CREATE with DMDIR replaces the split + parent-T_OPATH
     // + t_walk_create dance. The kernel's own leaf rows match this function's
     // documented ones exactly: a root / `.` / `..` leaf answers EEXIST (the
@@ -141,16 +155,16 @@ pub fn create_dir<P: AsRef<Path>>(path: P) -> Result<()> {
             s.as_ptr(),
             s.len(),
             crate::T_OREAD,
-            crate::T_WALK_CREATE_DMDIR | CREATE_DIR_MODE,
+            crate::T_WALK_CREATE_DMDIR | (mode & 0o777),
         )
     };
     let fd = Error::from_syscall_return(rc)?;
-    // mkdir does not keep the new directory open; close the returned fd.
-    // SAFETY: fd is a live KOBJ_SPOOR handle this Proc just received.
-    unsafe {
-        let _ = crate::t_close(fd);
-    }
-    Ok(())
+    // fd is a live KOBJ_SPOOR handle this Proc just received and nothing else
+    // owns; the rights are the hint every open here records.
+    Ok(File::from_raw_handle(Handle::from_raw(
+        fd as i32,
+        Rights::READ | Rights::WRITE | Rights::TRANSFER,
+    )))
 }
 
 /// Remove the file `path` (a non-directory). Mirrors `std::fs::remove_file`.
@@ -217,10 +231,9 @@ pub fn remove_dir<P: AsRef<Path>>(path: P) -> Result<()> {
 /// Rename `from` to `to`, atomically replacing an existing `to` (POSIX rename
 /// / 9P Trenameat). Mirrors `std::fs::rename`.
 ///
-/// Both paths must resolve within the SAME Dev (one 9P server): the kernel
-/// rejects a cross-Dev rename (a 9P renameat is within a single session). At
-/// v1.0 the whole pivoted FS is one Stratum Dev, so any in-tree rename
-/// qualifies; a cross-Dev `mv` is the caller's copy+remove fallback. `from`'s
+/// Both paths must resolve within the SAME Dev and, for 9P, the same server:
+/// a 9P renameat is within a single session, so the kernel answers any other
+/// rename `CrossesDevices` (EXDEV), and `mv` copies, then removes. `from`'s
 /// and `to`'s parent directories are held open simultaneously for the rename.
 ///
 /// Leaf rows (#87, Linux `do_renameat2`): renaming `/` or a `.` / `..` leaf

@@ -308,11 +308,11 @@ expect {
         # Warp-C C-2c census (GPU-DESIGN 4.5.10): the compositor's imports
         # over this run -- every console/game surface generation's slot
         # resources AND the game's adopted BO (its `present-to` is the
-        # grant), each WITNESSED by a pixel copy through the compositor ctx.
+        # grant), each WITNESSED by a pixel copy in the trial ctx (4.5.10b).
         # GATED where readable: on the GL device nothing may have been
-        # REFUSED (a refusal means the renderer does not hold a hosted
-        # resource in the compositor's context -- and it latches that
-        # context, so it is never a local event), and at least the game's
+        # REFUSED (a refusal means that the renderer does not hold a hosted
+        # resource, or that nothing could be witnessed at all, and the surface
+        # is composed without the GPU), and at least the game's
         # imports must have been witnessed. The say lines print at import
         # time, i.e. inside the expects above whose match discards them, so
         # the census is the order-independent witness here.

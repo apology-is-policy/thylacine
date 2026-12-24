@@ -80,6 +80,12 @@ submitter's thread is parked for the clunk RTT on every file close.
   monotonic counter that **NEVER reuses a fid number** (v1.0; the 32-bit space is
   the budget). So the classic async-clunk hazard — "don't reuse a clunk-pending
   fid" — is satisfied **unconditionally**. No fid-number reuse guard is needed.
+  **FT-3 replaces this premise** (ARCH 21.12 part 4; vote M76, 2026-12-10): a
+  fid's number becomes its slot's index, the lowest free one, so numbers are
+  reused. The guard is then the slot: a Tclunk keeps its fid's slot until its
+  Rclunk is read (section 9), so a clunk-pending number is not handed out again,
+  and the same holds for a walk the server refused, a take-back that sent
+  nothing, and an abandoned walk until its Rflush.
 - The fid **binding table** (`bound_fids[]` on `struct p9_session`, I-11) unbinds
   at **send** time inside `p9_session_send_clunk` (9p_session.c:375), already
   reply-independent. `any_outstanding_on_fid` (9p_session.c:153) already refuses a
@@ -421,8 +427,8 @@ walk-fresh (never-opened) DIRECTORY fids keyed by qid.path; ALL policy lives
 in dev9p.c:
 
 - **Consume** (`dev9p_walk_attrs`, bind form): when the Larder chain fully
-  serves and the leaf is a dir with a parked fid, `dirfid_take` REMOVES the
-  entry and the walked Spoor is minted from it -- no RPC. A perm_only leaf
+  serves and the leaf is a dir with a parked fid, `p9_client_dirfid_take` REMOVES
+  the entry, charges the fid to the walker and the walked Spoor is minted from it -- no RPC. A perm_only leaf
   serves this path (the new `leaf_perm_only` out-param on
   `larder_walk_serve`): the bind consumer reads only mode/uid/gid + the
   immutable qid fields, all fresh under a G3 downgrade; every other caller
@@ -528,13 +534,33 @@ bound. The caller hands the fid to the closer and returns without waiting
 fid table therefore holds a slot for every outstanding request that may leave
 a fid bound when it ends. A Tclunk keeps the slot of the fid its build unbound
 until its reply arrives or it is taken back. A walk that names a new fid
-reserves the slot that fid will bind. A new reservation needs bound plus
-reserved slots below `P9_SESSION_MAX_FIDS`, while a take-back or a walk's bind
-only turns a reserved slot back into a bound one. Bound plus reserved never
-exceeds `P9_SESSION_MAX_FIDS`, so neither a take-back nor a walk's bind finds
-the table full. This also retires the walk's old capacity race: a peer could
+reserves the slot that fid will bind. A new reservation needs a free slot below
+its walker's limit (ARCH 21.12 parts 3 and 6: the table grows to
+`P9_SESSION_FIDS_MAX`, and the last `P9_FID_RESERVE` are the TCB's), while a
+take-back or a walk's bind only turns a reserved slot back into a bound one.
+Bound plus reserved never exceeds the slots allocated, so neither a take-back
+nor a walk's bind finds the table full or needs memory. This also retires the walk's old capacity race: a peer could
 bind the last slot while a walk waited for its Rwalk, and the walk then failed
 with `EIO` although the server had bound its fid.
+
+**A walk that finds the table full waits while a reply is owed** (2026-11-25,
+ARCH 21.12, `dec-2026-11-25-fid-table`). Reserved slots are freed only when
+their replies are read, and only a thread waiting for its own reply reads, so a
+walk refused for want of a slot used to fail `EIO` while the Rclunks that would
+have freed one sat unread; once the process that had filled the table exited,
+nothing read them, and the session refused every walk until reboot. A sync walk
+now waits as a sync op waits for a tag (ARCH 21.11 part 3), reading replies,
+while any slot is reserved; with every slot bound it fails `ENFILE` at once, and
+an async walk returns the retryable `EAGAIN`. Since FT-3 (ARCH 21.12 parts 3 to
+7) the table grows before it is full, a walk asks for the kernel's own fids back
+before it waits or fails, a fid queued to the closer is waited for as a reserved
+slot is, a Proc past its share is refused `EMFILE` before the table is read, and
+at the reserve boundary only what is owed to Procs that are not exempt is waited
+for. A reservation is staged from its
+build until its frame is pushed whole, and a sync walk reads only while some
+reservation is on the wire: with every one staged no reply is owed, so it parks
+until a push or the take-back of a killed sender wakes it (2026-11-30, the FT-2
+audit's round 1). A send pushes before a pending stop parks its sender.
 
 **The closer** is a pool of kernel threads, Plan 9's shape, serialized per
 session (operator vote 2026-09-29).
@@ -601,8 +627,10 @@ as it fails on `poll: FAILSAFE`.
 **Invariants.** I-10: a take-back frees a tag the server never saw. I-11: a
 take-back restores exactly the binding the build removed, and `9p_client.tla`
 has no step for a send that never happened, so a take-back is a stutter. The
-slot reservation and flush are outside that model, which has no fid capacity
-and no Tflush; a late reply that binds is its ordinary Rwalk step. I-24: the
+slot a walk reserves is that model's walk itself (a number is taken at the send;
+mkdir's is taken before its Tmkdir, for the walk that follows, and nobody else is
+handed it meanwhile), and a flush is its abandon and its Rflush; the capacity is `fid_table.tla`'s
+(ARCH 21.12). A late reply that binds is its ordinary Rwalk step. I-24: the
 dying thread's hand-off never blocks. The closer adds one liveness assumption,
 that a closer runs, which `net_poll_teardown.tla` states as a `CloserSend`
 step under weak fairness.

@@ -108,6 +108,9 @@ void account_unref(struct MemoryAccount *a) {
             if (__atomic_load_n(&a->used[cls], __ATOMIC_RELAXED) != 0u)
                 __atomic_fetch_add(&g_account_unpaired, 1u, __ATOMIC_RELAXED);
         }
+        // A slot's record holds a reference, so slots still counted here were never refunded.
+        if (__atomic_load_n(&a->fids, __ATOMIC_RELAXED) != 0u)
+            __atomic_fetch_add(&g_account_unpaired, 1u, __ATOMIC_RELAXED);
         kmem_cache_free(g_account_cache, a);
         capacity_uncharge(ACCOUNT_META_PAGES);
         account_refund(parent, CLASS_META, ACCOUNT_META_PAGES);
@@ -129,6 +132,26 @@ void account_refund(struct MemoryAccount *a, unsigned cls, u64 pages) {
                 return;
             }
         } while (!__atomic_compare_exchange_n(&a->used[cls], &cur, cur - pages, true,
+                                              __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    }
+}
+
+void account_fid_charge(struct MemoryAccount *a) {
+    for (; a; a = a->parent)
+        __atomic_fetch_add(&a->fids, 1u, __ATOMIC_RELAXED);
+}
+
+// account_refund's rule: a parent's count covers its child's, so one past zero is counted
+// and goes no further up.
+void account_fid_refund(struct MemoryAccount *a) {
+    for (; a; a = a->parent) {
+        u64 cur = __atomic_load_n(&a->fids, __ATOMIC_RELAXED);
+        do {
+            if (cur == 0u) {
+                __atomic_fetch_add(&g_account_unpaired, 1u, __ATOMIC_RELAXED);
+                return;
+            }
+        } while (!__atomic_compare_exchange_n(&a->fids, &cur, cur - 1u, true,
                                               __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     }
 }
@@ -223,6 +246,38 @@ void account_query_fill(const struct MemoryAccount *a, struct account_query *q) 
         u64 pool_room = pool > charged ? pool - charged : 0;
         if (pool_room < tightest) q->headroom = pool_room;
     }
+}
+
+void account_query2_fill(const struct MemoryAccount *a, struct account_query2 *q) {
+    account_query_fill(a, &q->q);
+    q->q.h.version = ACCOUNT_QUERY_VERSION2;
+    q->q.h.size = (u32)sizeof(*q);
+    q->fids.used = __atomic_load_n(&a->fids, __ATOMIC_RELAXED);
+    q->fids.reserved = 0u;
+    q->fids.limit = ACCOUNT_LIMIT_NONE;
+}
+
+// A caller that knows only version 1 sends 168 bytes and is answered in 168, so a new
+// version never writes past a record its caller sized.
+u32 account_record_version(u64 op, u64 size) {
+    switch (op) {
+    case ACCOUNT_QUERY:
+        if (size == sizeof(struct account_query)) return ACCOUNT_VERSION;
+        if (size == sizeof(struct account_query2)) return ACCOUNT_QUERY_VERSION2;
+        return 0u;
+    case ACCOUNT_CHILD:
+        return size == sizeof(struct account_child_rec) ? ACCOUNT_VERSION : 0u;
+    case ACCOUNT_SET_LIMITS:
+        return size == sizeof(struct account_limits_rec) ? ACCOUNT_VERSION : 0u;
+    default:
+        return 0u;
+    }
+}
+
+bool account_rec_hdr_ok(u64 op, u64 rec_size, const struct account_rec_hdr *h) {
+    u32 version = account_record_version(op, rec_size);
+    return version != 0u && h->version == version && h->size == rec_size &&
+           h->flags == 0u && h->pad == 0u;
 }
 
 u64 account_unpaired(void) {

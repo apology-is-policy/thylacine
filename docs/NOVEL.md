@@ -289,7 +289,11 @@ These are not v1.0 angles — they're recorded so a future direction isn't lost.
   wall-clock because every FS op funnels through one serial server loop.
 
 - **Mycelium — a native universal IPC substrate that Linux local sockets are a
-  *view* onto** (**design session OWED — not yet specified**; captured
+  *view* onto** (**first piece voted 2026-12-22 and built in B-4:
+  `docs/BROWSER-IPC-DESIGN.md`** -- the hypha, messages between two ends; the
+  waterhole, shared memory as a file; and offer and claim, how a handle crosses.
+  Naming a hypha, and moving the hand-rolled services below onto it, are later
+  pieces and still owe a design session; captured
   2026-08-31 at the N-4/AF_UNIX sequencing fork). Invert the "how do we implement
   AF_UNIX" question: rather than translate Unix-domain sockets onto an ad-hoc
   backend, build the *right* native IPC — a namespace-named, capability-scoped
@@ -309,8 +313,8 @@ These are not v1.0 angles — they're recorded so a future direction isn't lost.
   it. What is *new*, and where the value sits: message framing, a coherent native
   API, arbitrary-pathname (not just `/srv/<name>`) naming via the per-Proc
   namespace, and — the hard, valuable part — **handle-passing over the channel**,
-  i.e. building I-4's positive path (handles transfer between Procs only via 9P
-  sessions, "still future"). That handle-passing is exactly SCM_RIGHTS, so the
+  i.e. building I-4's positive path (reworded 2026-12-22 to birth, or offer and
+  claim). That handle-passing is exactly SCM_RIGHTS, so the
   one real AF_UNIX driver — a Wayland client (ROADMAP W4-5: AF_UNIX + SCM_RIGHTS
   fd-passing + a client shared-memory object) — falls out of Mycelium cleanly
   instead of as a bespoke hack. **Design discipline (why it is owed, not sketched
@@ -458,7 +462,7 @@ Thylacine's totalization:
 **Risk — Low**:
 - Plan 9 / 9Front have proven the model works.
 - 9P2000.L is well-documented and stable.
-- Stratum v2's 9P2000.L server is the integration target; Stratum already speaks the dialect we need (and its OS-integration manual at `stratum/v2/docs/OS-INTEGRATION.md` is the canonical guide for the Thylacine binding).
+- Stratum v2's 9P2000.L server is the integration target; Stratum already speaks the dialect we need (and its OS-integration manual at `stratum/docs/OS-INTEGRATION.md` is the canonical guide for the Thylacine binding).
 - Risk is in totalization rigor — it's tempting to ad-hoc a small subsystem instead of writing a 9P interface for it. The audit policy (CLAUDE.md) catches this.
 
 **Alternative approaches considered**:
@@ -472,7 +476,7 @@ Thylacine's totalization:
 
 ### 3.2 Angle #2 — Userspace drivers via typed kernel handles + BURROW zero-copy
 
-**Why it's novel**: Fuchsia / Zircon pioneered the typed-handle + BURROW model. seL4 has equivalent capability-based machinery. MINIX 3 has userspace drivers without the zero-copy zero-IPC-overhead story. **No system has combined typed handles + VMOs with 9P as the public driver interface and the subordination invariant making the 9P-mediated transfer the only path.** This is Thylacine's contribution — not the typed-handle model alone (Fuchsia has it) but its subordination to 9P as the universal composition mechanism.
+**Why it's novel**: Fuchsia / Zircon pioneered the typed-handle + BURROW model. seL4 has equivalent capability-based machinery. MINIX 3 has userspace drivers without the zero-copy zero-IPC-overhead story. **No system has combined typed handles + VMOs with 9P as the only way a driver publishes itself.** This is Thylacine's contribution — not the typed-handle model alone (Fuchsia has it) but its place under 9P as the universal composition mechanism. (Until 2026-12-22 the claim also said that handles themselves cross only over 9P. That path was never built; see I-4.)
 
 The model:
 
@@ -481,9 +485,9 @@ The model:
   - `KObj_IRQ` — right to receive a specific interrupt.
   - `KObj_DMA` — DMA-capable physically contiguous buffer (CMA-allocated).
 - These handles are **non-transferable by type**. The transfer syscall has no code path for them; attempting to transfer panics the offender. (Driver crashes are isolated; misbehaved-but-not-malicious driver bugs are not a hard kernel failure.)
-- Drivers expose results via a 9P server. Bulk data (framebuffer pixels, decoded video frames, packet rings) is shared via BURROW handles transferred over the 9P session.
+- Drivers expose results via a 9P server. Bulk data (framebuffer pixels, decoded video frames, packet rings) is shared through Weft, whose share is claimed over the driver's own 9P session.
 - VMOs are first-class kernel objects: anonymous (zero-filled on demand), physical (pinned for DMA), or file-backed (Stratum page cache, post-v1.0). Reference-counted; pages live as long as any handle or mapping refers to them.
-- BURROW handles transfer between processes only via 9P sessions (subordination invariant — VISION I-4).
+- Handles cross between processes only at birth or by offer and claim (VISION I-4), and a driver's hardware handles never do.
 
 **Scope — in**:
 - Kernel handle table per-process; eight handle types (`Process`, `Thread`, `BURROW`, `MMIO`, `IRQ`, `DMA`, `Spoor`, `Interrupt`).
@@ -501,7 +505,7 @@ The model:
 - Hardware video decoder driver (`KObj_DMA`-fed decoder). v1.0 is software decode in the video player.
 
 **Scope — out**:
-- General-purpose handle transfer outside 9P sessions. The subordination invariant is non-negotiable.
+- Handles pushed into another process. (This line once ruled out any handle transfer outside a 9P session and called that rule non-negotiable; the operator replaced the rule on 2026-12-22, I-4.)
 - Transferable hardware handles. `KObj_MMIO`, `KObj_IRQ`, `KObj_DMA` are fundamentally untransferable.
 - Capability-based replacement of territories. Handles are private to drivers; territories are public.
 
@@ -529,7 +533,7 @@ The model:
 - Total: 7–10 KLOC C99 (kernel side) + 8–12 KLOC Rust (drivers).
 
 **Risk — Medium**:
-- Typed-handle model has prior production art (Fuchsia, seL4). Risk is correctness of our specific subordination invariant and the zero-copy path's lifetime correctness. `handles.tla` and `burrow.tla` cover these.
+- Typed-handle model has prior production art (Fuchsia, seL4). Risk is correctness of our specific rule for how a handle crosses (I-4) and the zero-copy path's lifetime correctness. `handles.tla` and `burrow.tla` cover these.
 - Userspace IRQ-to-handler latency must hit the < 5µs p99 budget. ARM64 exception path is clean; ~1-2µs is achievable on Apple Silicon. If we miss this number, the entire driver model is performance-suspect.
 - Driver process crash recovery: when a driver crashes, all its 9P sessions clunk; the kernel must reclaim its handles cleanly. VMOs must remain alive for any other process holding their handles. This lifetime story is what `burrow.tla` proves.
 
@@ -691,7 +695,7 @@ The Rust implementation matters: parsing bash-subset syntax, managing the scroll
 - Video playback via `/dev/video/player/` — software H.264 decode at v1.0.
 - Bash-subset interactive parser: `cmd args`, `|`, `>`, `<`, `&`, `&&`, `||`, simple `$VAR` substitution. Job control (`Ctrl-Z` / `bg` / `fg`) at v1.0. Full bash compatibility is post-v1.0; programs that need bash-specific features run `bash` as a subshell.
 - 9P mount commands: `mount -t 9p server path`.
-- BURROW handle reception: video frame buffers transferred zero-copy via 9P session.
+- Shared memory reception: video frame buffers without a copy, as a waterhole or a Weft share.
 
 **Scope — deferred** (post-v1.0):
 - Hardware video decode via VirtIO video extension.
@@ -721,7 +725,7 @@ The Rust implementation matters: parsing bash-subset syntax, managing the scroll
 - Video decoder (software at v1.0) as 9P server — Phase 6.
 - `pthread`, `futex`, `poll`, `pty`, `termios` — Phase 5.
 - `bash` port — Phase 5.
-- BURROW handle transfer over 9P — Phase 4.
+- Handing shared memory between programs — the waterhole, `docs/BROWSER-IPC-DESIGN.md`.
 
 **Complexity**:
 - Scroll buffer model + rendering: ~3 KLOC Rust.
@@ -755,20 +759,20 @@ The Rust implementation matters: parsing bash-subset syntax, managing the scroll
 
 The model:
 
-- Stratum runs as a userspace daemon (`stratumd`, one process per pool, bound to a Unix socket). The kernel mounts it at `/` via Thylacine's `mount` syscall, which translates to a 9P `Tattach` over the socket — the v9fs-equivalent integration model recommended in `stratum/v2/docs/OS-INTEGRATION.md §3-4`.
+- Stratum runs as a userspace daemon (`stratumd`, one process per pool, bound to a Unix socket). The kernel mounts it at `/` via Thylacine's `mount` syscall, which translates to a 9P `Tattach` over the socket — the v9fs-equivalent integration model recommended in `stratum/docs/OS-INTEGRATION.md §3-4`.
 - The kernel's 9P client speaks **9P2000.L + Stratum extensions** to Stratum: `Tsync` (explicit sync barrier on a fid), `Treflink` (single-dataset reflink; cross-dataset gated on Stratum's rekeying primitive, deferred upstream), `Tbind` / `Tunbind` (per-connection subvolume composition), `Txattrwalk` family (POSIX xattrs end-to-end), plus the full 9P2000.L baseline (`Tlopen`, `Tlcreate`, `Tsymlink`, `Tmknod`, `Trename`, `Treaddir`, `Tstatfs`, `Tgetattr`, `Tsetattr`, `Treadlink`, `Tlock`, `Tgetlock`, `Tlink`, `Tmkdir`, `Trenameat`, `Tunlinkat`).
-- Each Thylacine process gets its own 9P connection to Stratum (one connection per Proc; at v1.0 — see VISION §11 for the rationale). Stratum's per-connection fid namespace per `stratum/v2/docs/reference/20-9p.md` handles the isolation.
+- Each Thylacine process gets its own 9P connection to Stratum (one connection per Proc; at v1.0 — see VISION §11 for the rationale). Stratum's per-connection fid namespace per `stratum/docs/reference/20-9p.md` handles the isolation.
 - Per-connection Stratum territory = per-process Thylacine territory inside Stratum's purview. Composition within Stratum (multiple subvolumes overlaid) uses Stratum's `Tbind` / `Tunbind`. Composition across servers (Stratum + a network FS) uses Thylacine's `bind` / `mount` (kernel-level).
 - Stratum's per-extent encryption (ML-KEM-768 + XChaCha20-Poly1305 hybrid), Merkle integrity, lock-free Bε-tree metadata, snapshots / hold / release / rollback, send/recv, dedup, tiered storage — all transparent to the kernel. The kernel sees: 9P operations succeed or fail; when they succeed, the data is integrity-verified.
 - Stratum's `janus` key agent runs as another userspace 9P server (`/srv/janus/`). Thylacine's boot path unwraps the `.key` sidecar via janus (passphrase / TPM / Argon2id / hardware token) before forking `stratumd`; programs needing key-mediated operations interact with janus over 9P just like any other server.
-- Stratum's admin synthetic 9P filesystem (`/ctl/`, served by `stratumd` on a second Unix socket) is consumed by Thylacine's userspace admin tools as a mounted 9P tree (typically at `/srv/stratum-ctl/`). Topology — pools / datasets / snapshots / scrub / events / Prometheus metrics — documented in `stratum/v2/docs/reference/22-ctl.md`.
+- Stratum's admin synthetic 9P filesystem (`/ctl/`, served by `stratumd` on a second Unix socket) is consumed by Thylacine's userspace admin tools as a mounted 9P tree (typically at `/srv/stratum-ctl/`). Topology — pools / datasets / snapshots / scrub / events / Prometheus metrics — documented in `stratum/docs/reference/22-ctl.md`.
 
 **Scope — in**:
 - Kernel 9P client speaking 9P2000.L + Stratum extensions (Phase 5, the integration phase).
 - `mount` syscall integration: `mount(fd, path, "subvol_name")` translates to `Tattach` with the subvolume name as `aname`.
 - Per-process 9P connection establishment at process creation (`rfork`).
 - Connection cleanup at process termination.
-- Initramfs → Stratum boot transition per `stratum/v2/docs/OS-INTEGRATION.md §4`: ramfs holds `stratum`, `janus`, `init` binaries; init unwraps the `.key` sidecar; init forks `stratumd --pool ... --key ... --fs-listen ... --ctl-listen ...`; init waits for FS socket bind (readiness signal); init mounts `/sysroot` over 9P; init pivots root.
+- Initramfs → Stratum boot transition per `stratum/docs/OS-INTEGRATION.md §4`: ramfs holds `stratum`, `janus`, `init` binaries; init unwraps the `.key` sidecar; init forks `stratumd --pool ... --key ... --fs-listen ... --ctl-listen ...`; init waits for FS socket bind (readiness signal); init mounts `/sysroot` over 9P; init pivots root.
 - Stratum's authentication via janus 9P session at mount time.
 
 **Scope — deferred** (post-v1.0):
@@ -786,7 +790,7 @@ The model:
 - 9P round-trip latency (Stratum loopback) p99 < 500µs.
 - Stress: 1000 concurrent file operations across 10 connections without leak or protocol error.
 - Encryption / snapshot / clone / send-recv operations tested via the `stratum` CLI inside Thylacine.
-- Atomic-snapshot upgrade test (per `stratum/v2/docs/OS-INTEGRATION.md §8`): snapshot root dataset → simulate broken upgrade → rollback via `/ctl/datasets/<id>/rollback-snapshot` → reboot succeeds.
+- Atomic-snapshot upgrade test (per `stratum/docs/OS-INTEGRATION.md §8`): snapshot root dataset → simulate broken upgrade → rollback via `/ctl/datasets/<id>/rollback-snapshot` → reboot succeeds.
 
 **Dependencies**:
 - Stratum at Phase 9 (9P server + extensions). External dependency, coordinated.

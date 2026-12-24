@@ -24,6 +24,7 @@ code:
   - usr/lib/libthyla-rs/src/jit.rs
   - usr/lib/libthyla-rs/src/loom.rs
   - usr/lib/libthyla-rs/src/loom/ring_abi.rs
+  - usr/lib/libthyla-rs/src/mycelium.rs
   - usr/lib/libthyla-rs/src/net.rs
   - usr/lib/libthyla-rs/src/notes.rs
   - usr/lib/libthyla-rs/src/poll.rs
@@ -51,8 +52,58 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-11-13
+updated: 2026-12-22
 ---
+## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
+
+The kernel's hardware creates answer an errno per cause, so `Mmio::new`,
+`Irq::new` and `Dma::new` return the kernel's cause through `hw_error` and
+`from_syscall_return`: `Busy`, `NoSpace`, `NoMemory`, `InvalidArgument`,
+`PermissionDenied`, `TooManyOpenFiles`. ENODEV (a PCI claim of no such
+function) reads `Error::Other(19)`. `hw_error` keeps its -1 arm for the calls
+that are not creates (`SYS_MMIO_MAP`, `SYS_IRQ_WAIT`, `SYS_DMA_MAP`).
+`PciDev::claim_nth` still maps any failure to `PciError::Claim`.
+
+## OutSink holds output to the line (2026-12-14, operator vote M80)
+
+`io::OutSink` wrote each `put` and each `core::fmt` piece in its own write: a
+`{:02x} ` is two pieces, padding is one write per character, and hexdump's row
+was about forty writes, so another writer's line could land inside one. It now
+holds output to the line in a 4 KiB buffer and writes whole lines at once: at a
+newline (everything through the last newline of a `put`, with what was held
+before it, as one write when it fits), when the buffer fills, before the latch
+is read (`failed`, `reader_gone` and `finish` flush first, so the answer covers
+everything put), on drop, and on `flush`, which a program calls before it
+waits with a prompt or a frame that ends with no newline. `put_whole` writes
+what is held and then its buffer in one write, newline or not: lantern's
+frames. A line longer than the buffer leaves in more than one write. The
+latch's three readers take `&mut self`. Rust's `Stdout` is a `LineWriter` the
+same way; Plan 9's print(2) writes once per call; C stdio line-buffers a
+terminal only. The host tests (`out_line_*`, `out_sink_latch_is_asked_after_the_flush`)
+drive the buffer and the latch under the `host-test` stubs.
+
+## PermissionDenied from a hardware create (2026-12-14, operator vote M83)
+
+`Mmio::new`, `Irq::new` and `Dma::new` answer a refused authority -- no
+`CAP_HW_CREATE`, outside the driver's allowance, a revoke at the commit -- as
+`Error::PermissionDenied`: the kernel answers -13 there now, and `hw_error`
+maps every value but the flat -1 through `from_syscall_return`. The other
+rejections carry their own errno since votes M84, M89, M90 and M91 (above).
+`PciDev::claim_nth` maps any failure to `PciError::Claim`, as before.
+
+## TooManyFilesInSystem (FT-2, 2026-11-30)
+
+`Error::TooManyFilesInSystem` maps errno 23 (`T_E_NFILE`, `ENFILE`) both ways and displays
+"too many files open in system": a 9P session's fid table is full of bound fids (ARCH
+21.12). Musl's `ENFILE` is the same 23, so Pouch programs read it unchanged.
+
+## TooManyOpenFiles (vote M75, 2026-12-10)
+
+`Error::TooManyOpenFiles` maps errno 24 (`T_E_MFILE`, `EMFILE`) both ways and displays
+"too many open files": the Proc's handle table has no free slot, which every
+installing call now answers (it read `Other(24)`, or `Io` where the kernel answered
+-1). Musl's `EMFILE` is the same 24.
+
 ## Dedicated service owner (October 2)
 
 `ServiceWorker<S>` owns shared state, four nonblocking pipe FDs and a 128-KiB
@@ -367,6 +418,19 @@ Its `E_*` errnos are what a server answers in `Rlerror`. `E_STALE` is the one to
 a client must tell a dead handle from a lost link, since the kernel reads `E_BADF` as `EIO`
 (vote 66).
 
+It speaks every message the kernel's client sends (2026-11-14, for the Mac app's server,
+[[sub-mac-app-line]]), as well as the read side:
+- the creating and naming half: Tlcreate, Tmkdir, Tsymlink, Tmknod, Tlink, Trename, Trenameat
+  and Tunlinkat;
+- Treadlink, Tsetattr, Tstatfs and Tfsync, with Tlock and Tgetlock.
+Each layout is the kernel's builder's (`kernel/9p_wire.c`), field for field. A name such a
+message carries is one path element, never empty and at most 255 bytes, and the parser refuses
+any other. `build_rgetattr_attr` carries every Rgetattr field (times, blocks, rdev), and
+`build_rgetattr` is its case with those zero. Each reply has the exact length the kernel's
+strict parser takes (a host test per shape). A host test reads every message number the crate
+names against the kernel's header, so neither can move alone. Mutants of the layouts each turn
+a test red (aux-gate resid/ic-mut.py).
+
 It is a crate of its own, `usr/lib/ninep`, which libthyla-rs re-exports as
 `libthyla_rs::ninep`, so no caller names it differently. libthyla-rs cannot be
 built for the host (its `_start` is ELF assembly), so a test inside it would run
@@ -422,9 +486,10 @@ silicon) decode the emulated access.
 
 A plain `read_volatile` is functionally correct but lets LLVM choose the
 addressing mode; once the `#[inline(always)]` driver helpers fold into a
-register-dense caller, LLVM emits pre-indexed writeback (`str w, [x, #imm]!`) or
-unscaled `stur`/`ldur` — both `ISV=0`, which trips HVF's `assert(isv)` and kills
-the guest. This was #890, and its signature was that *kernel* virtio worked under
+register-dense caller, LLVM emits a writeback form (`str w, [x, #imm]!`) —
+`ISV=0`, which trips HVF's `assert(isv)` and kills the guest. (An unscaled
+`stur`/`ldur` has no writeback and does carry a syndrome: measured under HVF,
+2026-11-10.) This was #890, and its signature was that *kernel* virtio worked under
 HVF while *userspace* tripped: the kernel's out-of-line accessors stayed base-only
 (ISV=1) by construction, the inlined userspace ones did not. The primitives ship
 for all four widths (`mmio_read8`/`16`/`32`/`64` plus the writes) and are the
@@ -521,6 +586,26 @@ None crossing a boundary; every ABI record belongs to
 - `Command::account(handle)` -- the memory account the child is born under, a handle from
   `t_account_child`, sent as the `T_SPAWN_EXT_ACCOUNT` tail. `spawn` packs every tail with one
   `SpawnRecord`, in bit order. Without the call, the child is on the caller's account.
+- `Command::root(dir)` and `Command::no_root()` -- the child's root, an open directory of the
+  caller's or none, sent as the `T_SPAWN_EXT_ROOT` tail. Not with `current_dir`. Without a root
+  the child finds nothing by path, turns no file into code, starts no child and no session with
+  a file server, cannot use `SYS_PUTS` or control a terminal, and is killed when its parent ends.
+  Its standard files are the parent's where nothing else is said (`Stdio::Inherit`).
+- `Command::page_budget(pages)` and `Command::thread_budget(n)` -- the record's `page_budget`
+  and the `T_SPAWN_EXT_THREADS` tail; 0 is the caller's own. A page budget over the caller's
+  comes back as the kernel's -1, `Error::Io`.
+- `mycelium::{channel, Channel, Memory, Accept, Claimed}` (vote 8's library names for a hypha
+  and a waterhole) -- owned ends and memory files over
+  SYS_HYPHA, SYS_WATERHOLE, SYS_OFFER and SYS_CLAIM ([[sub-kernel-mycelium]]). `send` is a
+  whole message and refuses an empty one, which would read as the end; `receive` answers 0
+  at the end and refuses an empty buffer for the same reason. `send_with` and `receive_with`
+  do offer, message and claim: the offer's number is 8 bytes, little-endian, in front of the
+  message, and a side that fails drops the offer, since nobody else knows its number. Whether an
+  end's calls wait (`t_set_nonblock`) is the handle's own, so a `Channel` that came from a claim
+  or a spawn waits, whatever its sender had set. `claim` allocates its result before the call, so that a claim that succeeded
+  cannot lose its handles, and builds each file from the kind the kernel wrote back.
+  `share` is `t_dup` with fewer rights. `Memory` reads and writes at an offset; it has no
+  mapping, because a slice over memory that another process can write is not a `&[u8]`.
   `t_account_child` and `t_account_set_limits` are the two control calls, and `t_account_query_of`
   reads an account through its handle ([[abi-memory-account]]).
 
@@ -607,7 +692,7 @@ claimed PER WRITE, so the fragment-per-syscall form let a concurrent console
 writer interleave mid-line (the torn-line the session gate's rc leg first hit).
 
 **`OutSink` is a filter's stdout, and the one place its failure becomes a
-status.** It writes through, stops writing at the first failure, and records
+status.** It writes whole lines (above), stops writing at the first failure, and records
 whether that write found the reader gone (`reader_gone()`: EPIPE, which the
 kernel returns for a pipe that has lost its reader). `finish(prog, status)`
 turns the outcome into the exit status: a reader that went away had what it
@@ -826,6 +911,21 @@ base-only instruction (ISV=1) so HVF can decode the emulated access -- a plain
 `read_volatile` can inline to a writeback/unscaled form (ISV=0) that trips HVF's
 `assert(isv)` (#890, the kernel-worked-userspace-tripped signature).
 
+2026-11-14 (vote M15): `Error::CrossesDevices` (18, "invalid cross-device link"), `FileTooLarge` (27),
+`ReadOnlyFilesystem` (30) and `NameTooLong` (36), each with its `as_errno`, `From<i32>` and Display, so `mv` can
+branch on a rename between two devices and a Mac share's refusal reads "read-only file system" instead of "kernel
+error (errno 30)". `tools/check-err-rs.py` holds the three tables to each other at every build. `File::close(self)
+-> Result<()>` closes with the kernel's answer instead of Drop's silence: `SYS_CLOSE` reports a dev9p write-behind
+failure latched since the last write as EIO, and a copy that ignored it would report success for bytes the server
+never took. `fs::create_dir_open(path, mode)` creates a directory with `mode & 0o777` (the umask applies) and keeps
+the reading open `SYS_OPEN_CREATE` returns, so a caller examines the directory it made through that handle, not by a
+stat of its path, which a rename in between could point at another directory (M15 round 4, F3).
+`fs::create_dir_mode(path, mode)` is that create with the handle closed, and `create_dir` is
+`create_dir_mode(path, 0o755)`, unchanged for its callers. For votes M19-M21, the calls a walk by descriptor needs:
+`File::open_at(name, omode)` (SYS_OPENAT relative to the handle; `T_OPATH | T_ONOFOLLOW` examines an entry without
+following it), `unlink_at(name, dir)`, `rename_at(old, &to, new)`, `File::sync_all()` (SYS_FSYNC) and
+`ReadDir::from_file(f)` (the listing of a directory already opened for reading).
+
 2026-10-22: `Error::Unsupported` (95), "operation not supported". G12 made
 `SYS_WSTAT` answer `T_E_OPNOTSUPP` for a Dev with no metadata slot (every Dev
 but dev9p, so `/dev/null`) and for dev9p's fidless cached open, which reached
@@ -879,9 +979,13 @@ create a masked MSI-X endpoint, select config/queue vectors, verify readback,
 and reset/unwind before INTx fallback. `PCI_IRQ_MODE` accepts auto, intx or msix;
 forced MSI-X fails instead of silently falling back. `mode()` and `vector()`
 retain the kernel-reported selection, and drivers skip ISR reads in MSI-X mode.
-This helper runs before DMA setup; a subsequent driver reset would erase the
-selected vectors and is forbidden until rollback or shutdown. Full fallback
-fault-injection and the cross-controller matrix remain required.
+This helper runs before DMA setup; a bare driver reset afterwards would erase the
+selected vectors. `PciIrq::reset_virtio_device` is the one reset after
+initialization: the same bounded reset, then the same vectors selected and read
+back again, the endpoint armed throughout; the driver then starts the device as
+after `for_virtio`. virtio-serial uses it to take back a transmit buffer QEMU
+keeps (vote M56, [[sub-mac-line]]). Full fallback fault-injection and the
+cross-controller matrix remain required.
 
 ## Terminal interaction capacity error
 

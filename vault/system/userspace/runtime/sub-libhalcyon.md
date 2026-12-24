@@ -18,12 +18,14 @@ code:
   - usr/lib/libhalcyon/src/theme.rs
   - usr/lib/libhalcyon/src/layout.rs
   - usr/lib/libhalcyon/src/skeleton.rs
+  - usr/lib/libhalcyon/src/dump.rs
   - usr/lib/libhalcyon/src/place.rs
   - usr/lib/libhalcyon/src/tag.rs
   - usr/lib/libhalcyon/src/instrument.rs
   - usr/lib/libhalcyon/src/toml.rs
   - usr/lib/libhalcyon/src/carve.rs
   - usr/lib/libhalcyon/src/scale.rs
+  - usr/lib/libhalcyon/src/display.rs
   - usr/lib/libhalcyon/src/motion.rs
   - usr/lib/libhalcyon/Cargo.toml
   - usr/halcyon/src/lib.rs
@@ -35,10 +37,28 @@ validated-by: [prose]
 locks: []
 hazards: []
 abis: [abi-halcyon-palette]
-design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md"]
+design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-11-13
+updated: 2026-12-21
 ---
+## The layout dump and the skeleton's executor (December 15, M86 d2)
+
+`dump` holds the compositor's `layout` dump with its pane ids (`Dump`,
+`parse_dump`, `new_ids`) and `build`, the executor that grows a
+`skeleton::Plan` from an anchor pane: each split is written, the dump read
+again, and the new leaf and container checked against the plan's nest or
+flatten expectation, so a divergence stops the build (`BuildError`) instead of
+placing programs into the wrong panes; then the modes and the weights. It
+moved here from the `halcyon` tool, which runs `layout restore` on it with the
+same messages, so the session compositor's rebuild after a compositor restart
+(vote M99) runs the same executor. Host tests:
+`the_dump_keeps_ids_depths_and_the_focus`,
+`a_split_that_nests_resolves_its_new_leaf`,
+`a_split_the_compositor_did_otherwise_stops_the_build`,
+`a_refusal_or_an_unreadable_tree_stops_the_build`,
+`weights_and_modes_land_on_the_panes_the_splits_made` and
+`a_lone_leaf_needs_no_verb`.
+
 ## Ordered ownership codec and journal
 
 `interaction_events` defines the strict 80-byte HIO1 notification/decision record,
@@ -206,12 +226,16 @@ active index. This is what lets a restored layout omit the throwaway env
 panes without leaving a degenerate tree.
 
 **`skeleton::plan` is a MODEL of the compositor's split rule.** The compositor
-offers two structural primitives -- `split <leaf> h|v` (which NESTS a new
-container when the leaf's parent has a different mode, and FLATTENS into the
-parent when the modes agree, always inserting the new empty leaf right after
-the split one) and `mode <container> <m>` -- so the planner builds a tree
-leaf-first: for each container, split its first leaf N-1 times (the first
-nests, the rest flatten), fix a tabbed/stacked mode afterwards, then recurse.
+offers two structural primitives -- `split <leaf> h|v|stacked|tabbed` (which
+NESTS a new container when the leaf's parent has a different mode, and FLATTENS
+into the parent when the modes agree, always inserting the new empty leaf right
+after the split one) and `mode <container> <m>` -- so the planner builds a tree
+leaf-first: for each container, split its first leaf N-1 times in the
+container's own mode (the first nests, the rest flatten), then recurse. A stack
+is therefore never a row on the way, which would need its tiles' widths side by
+side (vote M111). The one use of `mode` is a stack inside a stack of its own
+mode, which would flatten: its first split goes in a direction and the new
+container takes the mode before the rest join.
 Alternating modes (what the compositor itself produces) nest at every level by
 construction; a hand-written same-mode nesting flattens into its parent, which
 is exactly the shape a user splitting by hand would get. The planner names
@@ -358,17 +382,18 @@ at and how many systems it listed. `ls-gfx-session` reads both and fails on
   temp file and the list filter share). The session path is
   `<home>/lib/halcyon/layouts/<name>` -- with the leaf constrained this way, no
   `..` or absolute name can escape it.
-- **Save is the aurora durability discipline verbatim.** Read `/dev/tapestry/layout`
-  + each `pane/<id>/tag`, fold through `from_render_text` then `serialize`, and write
+- **Save is the aurora durability discipline verbatim.** Read `layout` + each
+  `pane/<id>/tag` on the tool's own `/srv/tapestry` session (vote M104: a shell's
+  `/dev/tapestry` may name a compositor that died), fold through `from_render_text` then `serialize`, and write
   the SESSION tier with write-tmp, content fsync, atomic rename, then a STRICT
   metadata fsync on the same OWRITE fd (the [[sub-aurora]] `config::save` pattern).
   The device tier (`/lib/halcyon/layouts/`) is halcyond's / the bake's, never the
   tool's.
 - **Restore verifies the plan against the live tree and aborts rather than
   misplace.** The tool runs on its OWN `/srv/tapestry` session -- a
-  `Session(principal)` peer whose splits/tags/claims are judged as the user's (the
-  shared `/dev/tapestry` mount, whose peer is the mounter joey, is used only for
-  reads). It `prune_env`s the tree, drives the build with `skeleton::plan`, binds
+  `Session(principal)` peer whose splits/tags/claims are judged as the user's, and
+  whose split leaves are reserved to its own connection, never the login's shared
+  `/dev/tapestry` mount. It `prune_env`s the tree, drives the build with `skeleton::plan`, binds
   each symbolic ref to a real pane id by diffing the live `layout` dump, and
   **verifies each split's predicted nest/flatten against what the compositor
   actually did** -- a divergence aborts rather than placing a program into the wrong
@@ -631,7 +656,12 @@ lesson: a bound applied on the wrong side of a conversion is not a bound.
 **Two untrusted inputs, both fail-safe.** `parse_edid_mm` reads device bytes
 (VESA E-EDID 1.4) and returns `None` unless the block is 128 bytes with the
 fixed header, a wrapping checksum of zero, and BOTH axes within
-`1..=EDID_MM_MAX` (2 m -- larger is not a monitor); the first detailed timing
+`1..=EDID_MM_MAX` (2 m -- larger is not a monitor), and the pair not an aspect
+ratio written where the size goes (`aspect_as_size`: 16:9 or 16:10 as
+centimetres, millimetres or tenths of them; there are displays that do this,
+the pair reads as hundreds of pixels to the inch, and it picked 200% for the
+session and two for the trusted screen on a display of 100%; mutter's
+`calculate_scale` gives such a monitor 1.0); the first detailed timing
 descriptor carries the millimetres when its pixel clock is non-zero, otherwise
 the basic parameters' centimetres stand in. `declared_scale` reads the kernel
 command line for the LAST whole-word `thylacine.scale=<pct>` token -- word
@@ -642,10 +672,161 @@ for the display whose EDID cannot say (QEMU's synthetic one) or lies; a token
 that is not one of the five values is `Declared::Invalid`, said once and
 ignored, and the EDID stands.
 
-**Tests.** 6 host tests: the operator's snap rule, the five values and their
-steps, the pixel helpers' rounding, the EDID parse's fail-safe arms, a short
+**`nearest_pct(pct)`** is the nearest of the five values to any percent: round
+half up to a step of 25, then into 100..=200. It is for a percent that was
+worked out and not chosen. `display::carried_pct` keeps the same rule on the
+exact share, and calls this only for a display with no size; a percent a
+person gives is still refused when it is not one of the five. The sum is made
+in `u32`, so the largest `u16` there is lands on 200.
+
+**`stated(word)`** is what a session states of the scale at its start
+(HALCYON-SCALE 6), from the user's `/env/HALCYON_SCALE` word alone: one of the
+five values is `Stated::Pct`; no word, an empty one or `auto` is `Stated::Auto`;
+anything else is `Stated::Unknown`, which the session says and then treats as
+`Auto`. There is no arm for saying nothing: an override is the seat's and
+outlives the session that set it, so [[sub-halcyond]] writes the verb at every
+start. It is the twin of `motion::stated`, and for the same reason: a
+preference sent only when it differs cannot be told from silence.
+
+**Tests.** 9 host tests: the operator's snap rule, the five values and their
+steps, every `u16` having a nearest of the five with each boundary between two
+of them, the pixel helpers' rounding, the EDID parse's fail-safe arms, an aspect
+ratio where the size goes being no size (and a size a millimetre off one being
+a size), a short
 millimetre axis never truncating off the table (the clamp-ordering regression),
-and the declaration being the last whole-word token with a table value.
+the declaration being the last whole-word token with a table value, and a
+session stating a scale whatever the user's word (eight mutants of `stated`,
+each red in that test).
+
+**`scale.rs` has a second crate's tests.** The Mac app compiles this file into
+its own unit tests (`macrunner/app/src/main.rs`, a `#[path]` module) and sweeps
+two million views through `parse_edid_mm` and `scale_pct`
+([[sub-macrunner-app]]). A change here is not done until `cargo test` has run
+in `macrunner/app`: the guard for an aspect ratio went in without it and that
+test was red for two commits (the second audit round's G1).
+
+## `display` -- the mode for a host's size, and when to follow it (2026-11-11)
+
+`display.rs` holds the pure rules of `docs/AURORA-CONFIG.md` 3.4 as amended:
+which mode a display takes for the size its host prefers, when a change of that
+size is followed, and how often something that stays owed is tried again.
+[[sub-tapestryd]] uses all three; [[sub-lictor]] uses the first for its trusted
+screen.
+
+**`fit_mode(host_w, host_h, can)`** returns the host's size if `can` accepts it,
+else that size over 2, times 2, over 3, times 3, over 4, times 4
+(`FIT_MAX_FACTOR`), the first `can` accepts; `None` when none is accepted or the
+host's size has a zero side. The caller's `can` is its own bound: the
+compositor's is the mode's range and a probe allocation of a screen and one
+full-screen surface held together, Lictor's is `render::fits`. The factor is whole on purpose: the host
+shows a guest pixel as k by k of its own (or k by k of the guest's as one), so
+nothing is filtered, and a scale from the EDID needs no rule here, because the
+EDID's millimetres under half the pixels are half the DPI and `scale_pct`
+halves by itself (a declared scale has `carried_pct`, below). A division that reaches zero is never offered to `can`; a product past
+`u32` is skipped. The largest size a display is taken to report, 8192 a side,
+is 2048 at a quarter, which is why the factor stops at 4.
+
+**`own_pct(host, own, declared, mm)`** is the display scale, in `scale_pct`'s
+percent, of a screen of `own` pixels shown on a display of `host` pixels. A
+declared scale is the display's, so it is carried over by the larger of the
+screen's two shares of the display, width over width and height over height:
+the host is taken to show the screen whole and as large as its rect lets it,
+keeping its shape, so the side that fills the rect says how large a pixel of
+the screen is. For a screen that is its display over or times a whole number
+the two shares are one (until 2026-11-12 it was the widths' alone, which is
+the same there). A display with no width or no height carries nothing. With
+none declared it is what the display's
+millimetres make of the screen's own pixels; with neither it is 100. A screen
+made at half its display's size is at half its display's scale. It is not held
+to the session's five values: [[sub-lictor]] rounds it to a whole scale for its
+trusted screen. A session's scale is `carried_pct`'s, which takes the same two
+shares and does not go through this whole percent.
+
+**`carried_pct(display, own, declared)`** is the scale a session derives
+while its platform declares one (`docs/HALCYON-SCALE.md` 3 as amended twice on
+2026-11-12). The declaration is the display's, and `display` is the host's
+rect as it was last read. Whoever chose the mode, it is the declaration by
+the larger of the mode's two shares of the display, as `own_pct` takes them,
+brought to the nearest of the five: half a display declared at 200 is 100,
+never under 100 and never over 200, and 1024x768 on 2000x1280, which fills
+its height, is 120 and so 125. It is brought to its step in one division,
+half up, and not through `own_pct`'s whole percent, which has dropped the
+remainder: 1760x1100 on 2560x1600 at 200 is 137.5 and so 150, where 137 would
+be 125 (round R1 F4). The rounding is needed and not only the range: a display
+of odd sides halves to a mode a pixel short of half, and 200 carried to it is
+under 100 by a hair. A display with no width or no height is no factor. `None` is
+a display that was never read, and gives the declaration as it is. (Between
+the two amendments `None` stood for a mode asked for by size, which kept the
+declaration.) [[sub-tapestryd]] is its only caller, at its boot and in
+`derive_scale`.
+
+**`Follow`** is the timing. The device's driver counts the display events it
+takes; a compositor hands that count and a millisecond clock to `step` once a
+pass. A count that moved starts (or restarts) a quiet time of `QUIET_MS`, 150;
+when the count has stood that long `step` answers `Ask` once, or `Pinned` once
+if `pin` was called since the last `unpin`, and `Wait` otherwise. So a train of
+events is one asking, after its last; several events between two passes are one
+change; and the count may wrap, since only a change of it is read. `Follow::new`
+starts at a count of zero, as the driver does, so a first count that is not zero
+is an event since the driver's own first question. `unpin` does not ask by
+itself (its caller does) and leaves an event that is still waiting out its quiet
+time to be asked for when it ends. A clock that reads earlier than the event is
+a `Wait`, not a wrap.
+
+An asking can be pointless to make, or fail, for a reason that passes, and the
+caller tells the two apart by whether anything was asked. The device is stalled
+before the asking and says so, and nothing is asked of it: the caller calls
+`hold`, and `step` answers `Ask` again after the quiet time, with no count.
+`hold` is true the first time for an event, so that the caller says it once. Or
+the asking was made and failed (a change the device did not take, an allocation
+that failed, a stall that began inside the asking): the caller calls `retry`,
+and `step` answers `Ask` again after a wait that doubles from twice the quiet
+time. `retry` is false once `RETRY_MAX` (6) askings have been made again, 18.9 s
+in all, and the event is forgotten. `renew` starts that count again for
+something a doing left owed: Lictor calls it when a making succeeded and the
+image before it was not let go of, so that the release has all six askings
+whatever the making took. Holds between failed askings neither spend
+those askings nor give them back, and a hold waits the quiet time whatever the
+last failure's wait was. An event that arrives during either wait takes the old
+one's place, with all its askings and its own first `hold`.
+
+A hold is uncounted because it costs nothing and because the device's driver
+ends a stall itself, by answering again or by declaring the device dead, and
+the caller stops at the second. That bounds one stall. It does not bound an
+event: an event is held again for every stall that is standing when its asking
+comes. What is bounded for an event is what costs something, the askings made.
+
+`again` starts an asking after the quiet time with all its askings, as a moved
+count does (`step` calls it). A caller that asked the host itself, outside
+`step`, calls it when what it began is not finished, so that the pass finishes
+it; under a pinned mode the answer is `Pinned`, as for an event.
+
+**`Backoff`** is for something that failed and stays owed for as long as it
+fails, such as a display's bind to its screen. `ready(now)` is true until the
+first `failed(now)`, then again once a wait has passed that doubles with each
+failure from twice the quiet time to `QUIET_MS << BACKOFF_MAX_SHIFT` (9.6 s
+at 6) and stays there; `reset` starts it afresh. It never gives up. Its caller
+decides when there is no point in trying, which for the compositor is a dead
+device.
+
+**Tests.** 12 host tests: a screen's scale each way it is known, at half and at
+twice its display's size, of another shape than its display each way, and
+with a display that has no width or no height (`own_pct`); a declared scale
+carried to a mode at its display's size, under it and over it, with odd sides
+and a factor that is not whole, to a mode of another shape, to one wider than
+its display's shape, to one half way between two of the five, to one larger
+than its display, on a display with one side missing, and kept where the
+display was never read (`carried_pct`);
+the fitted sizes for the Macs' full screens and for
+Lictor's limits, the order of the factors, and the refusals; an event followed
+at exactly the quiet time and once; a train; the wrap and a first count that is
+not zero; the askings made again, their waits and their end; an event held
+while the device is stalled, said once, and its askings still whole afterwards;
+holds between failed askings, six of each in turn, with the sixth failure still
+the last; `again` with no event, after spent askings, and under a pin; the
+backoff's waits over 40 failures, its reset and its clock edges; the pin in
+each order against a waiting event. Each of 32 changes to the file turns one of
+them red (`aux-gate/macrunner/mut/a3b_mut.py`, a scratch harness, not a gate).
 
 ## `motion` -- section 10's movement, and the rule deciding whether it runs
 
@@ -797,7 +978,7 @@ The compositor stopped building containers inside stacks under the Instrument
 profile ([[sub-tapestryd]], "a stack's members are tiles"): a split on a
 stacked tile now splits BESIDE the whole stack. That broke an assumption
 `skeleton::plan` depends on. For a stacked container the planner emits its
-splits, then `SetMode`, then grows each child IN PLACE -- so a child that is
+splits, then grows each child IN PLACE -- so a child that is
 itself a container issues `split <stacked leaf> <dir>` and expects a nest.
 The compositor now answers by splitting the stack instead, the executor's
 per-op verification sees the wrong shape, and the restore diverges and

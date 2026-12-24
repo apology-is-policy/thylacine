@@ -29,6 +29,9 @@ code:
   - kernel/test/test.c
   - kernel/loom_service_fids.c
   - kernel/include/thylacine/loom_service_fids.h
+  - kernel/test/loom_fids_fixture.h
+  - tools/host-tests/loom-service-fids.c
+  - tools/test-loom-service-fids.py
   - kernel/loom_service_operation.c
   - kernel/include/thylacine/loom_service_operation.h
   - kernel/loom_service_reply.c
@@ -69,6 +72,10 @@ code:
   - kernel/test/loom_private_fixture.h
   - tools/host-tests/loom-receipts.c
   - tools/test-loom-receipts.py
+  - tools/host-tests/loom-threads.c
+  - tools/test-loom-threads.py
+  - tools/host-tests/loom-ops.c
+  - tools/test-loom-ops.py
   - kernel/include/thylacine/loom.h
   - kernel/include/thylacine/loom_service_abi.h
   - tools/check-loom-service-abi.py
@@ -82,8 +89,46 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-11-02
+updated: 2026-12-23
 ---
+## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
+
+`loom_private_io_prepare` records the submitter's class in the wire
+(`loom_service_wire.exempt = proc_resource_exempt(p)`), since the executor builds as
+kproc, which is exempt; a WALK's `new_fid` stays `P9_NOFID` until the wire build, which asks
+`p9_session_fid_room(s, exempt)` (NOMEM answers `-P9_E_NOMEM`) and writes the number
+`p9_session_send_walk` took back into the wire; admission no longer requires one, and
+`loom_fid_commit_walk` binds the ledger node to it after the reply. READY asks
+`p9_session_slot_room(s, exempt)`. A Tclunk's build passes the same class. The protocol
+session reserves its one fid chunk up front (`p9_session_reserve_fids(..,
+LOOM_SERVICE_SLOT_COUNT)`, beside `reserve_tags`), so a private walk never allocates.
+`fid_duplicate` no longer counts a node with `LFID_CLUNKING`: the session may hand its
+number to a new walk once the Rclunk is read, before this ledger commits the clunk; until
+the Tclunk's build the fid is bound in the session, which hands nobody its number.
+Its share (FT-3a2): only the creator submits to a private Loom, so `Loom.service_fid_payer`
+holds the creator's fid payer, taken at the first WALK's prepare and dropped at `loom_free`,
+since the executor builds after the submitting call returns; the wire borrows it
+(`loom_service_wire.payer`). The build checks the share first (`-P9_E_MFILE`), charges after
+`fid_room`, and gives the charge to the slot or undoes it.
+Witness: the number-reuse leg of `loom_fids_fixture.h` (`loom.service_fid_reap`; on the
+host `tools/test-loom-service-fids.py`, mutants `ledger-clunking-counted` and
+`ledger-walk-unchecked`): a walk committed on a clunking node's number binds, and one on a
+bound node's number is `-EBUSY` and changes nothing.
+
+## A walk on a full fid table (FT-2, 2026-11-30; ARCH 21.12)
+
+An async walk cannot wait for a fid slot in its build. The wire build
+(`kernel/loom_service_wire.c`) asks `p9_session_fid_room`: OWED or STAGED answers the
+retryable `-P9_E_AGAIN`, and FULL answers `-P9_E_NFILE`. The READY scan
+(`kernel/loom_service_ready.c`) holds a queued `P9_TWALK` back while the room is OWED or
+STAGED, so the engine's IO action reads the reply that frees a slot instead of
+resubmitting into `EAGAIN`; FULL submits, and the walk completes `ENFILE`.
+`p9_client_submit_async` marks a pushed frame's slot on the wire, and the private
+progress engine marks it at the frame's last byte (R21, 2026-12-08;
+[[sub-kernel-ninep-client]]), so a private walk on the wire reads OWED; the build treats
+STAGED like OWED either way. Test: `9p_client.full_fid_async_walk_refusals`.
+The READY hold has no failing test: no Loom protocol drives a walk onto a full private
+table today.
 
 ## Approved private service lifecycle
 
@@ -129,7 +174,12 @@ submitter's, so a create from a principal at neither end would be recorded as
 an end's. `MKDIR`'s and `MKNOD`'s rwx are then `perm_create_mode(mode, is_dir,
 proc_umask(who), bound_by)` ([[sub-kernel-perm]]); `bound_by` is the parent
 stat `loom_dir_writable` took, and NULL on a Dev that enforces no rwx, so there
-the umask alone applies. The op's snapshot carries those bits, and `MKNOD`
+the umask alone applies. That stat is a sync call made for an async op, so on a
+session whose server died it answers the death's reason, as the submit itself
+would (`p9_client_async_error(cl, rc)`: `T_E_NODEV` for a device-gone session,
+else `rc`; vote M107): the six gated ops had answered EIO beside an FSYNC's
+ENODEV. Test: `9p_client.loom_dirmut_dead_server_reason` (all six, each with the
+control of a session dead for another reason). The op's snapshot carries those bits, and `MKNOD`
 keeps its type; an `MKNOD` whose type is a directory takes a directory's bound
 (the round-1 F3 close: the opcode alone had chosen the file bound, so its x
 bits passed). `SYMLINK` carries no mode. `UNLINKAT`, `RENAMEAT` and `LINK`
@@ -176,8 +226,17 @@ A ring is created with a power-of-two submission depth; the kernel allocates one
 anonymous region holding a header, a submission index array, the entry array and
 the completion array, maps it into the caller read-write, and reports the
 geometry. Two more calls register the objects operations may name: a fixed table
-of open file handles, and a fixed table of pinned buffer regions. Registering a
-dev9p handle first flushes its staged write-behind run and stops it staging
+of open file handles, and a fixed table of pinned buffer regions. The first takes
+only files of a 9P server (`dev9p_client_fid`; `-EINVAL` otherwise, asked of the
+whole list before the first is flushed): an operation reaches its file by a 9P fid
+and by nothing else, and the table would keep any other file open where no budget
+counts it, 64 for each ring (operator vote 2026-12-22, [[dec-2026-12-22-b4-sessions-and-rings]];
+B-4's audit round 2, B2-1). The same check inside each operation stays as a backstop.
+The vote's record says that no program in the tree registers another file. One did:
+`loom-smoke`, the boot's self-test, registered a file of the ramfs to see an operation on it
+fail, and expects the registration's refusal now. The other nine users register files of the
+disk, `/net` and Tapestry, all behind a 9P server.
+Registering a dev9p handle first flushes its staged write-behind run and stops it staging
 (`dev9p_loom_register`, 2026-10-07): operations drive the fid straight to the
 wire, so none may meet bytes still staged. The flush may wait on the
 registering thread; a failure fails the registration and keeps the old table,
@@ -274,7 +333,31 @@ redirect work already in flight.
 
 The buffer-backed operations pin two objects this way; the two-fid operations —
 rename, link — pin three, and additionally require both fids to belong to the
-same session, because those messages name two fids in one namespace.
+same session, because those messages name two fids in one namespace. Two handles on two devices (two Devs, or
+two dev9p sessions: Dev and devno compared) answer `-EXDEV` and put nothing on the wire, as the sync rename answers
+it (votes M15 and M17; it answered EINVAL before), whichever handle is the other Dev's: the check runs before the
+dev9p gate, which would answer a first handle of another Dev EINVAL (M15 round 2, F8). The second handle's own
+not-dev9p and other-session checks stay behind it as a backstop no pair reaches. Test:
+`9p_client.loom_two_sessions_exdev` (both directions across sessions and across Devs, each with the wire counter
+unmoved, and a pair within the other Dev, which reaches the gate's EINVAL).
+
+FSYNC takes a registered handle with either right (vote M22), and a navigation handle's dispatches (vote M22a), as
+SYS_FSYNC's does; one with neither completes `-EACCES` at submit. An FSYNC whose
+Tfsync succeeded is told the file's lost write-behind runs, once, as fsync is
+(vote M32): `loom_payload_result` calls the pinned Spoor's `Dev.fsync_report`
+under the client's lock (the report takes only a leaf lock), and a negative
+answer is the CQE's result. An FSYNC whose Tfsync failed returns that errno at
+the function's first line, before any report, so it is told nothing and the
+next FSYNC is; the `status == 0` guarding the report call restates that rule
+and cannot be false there. The ring lands no held run first: it runs no leg
+([[sub-kernel-ninep-dev9p]]'s **A ring FSYNC is told**). Tests:
+`dev9p.m32_ring_fsync_is_told`, `dev9p.m32_ring_fsync_names_the_file`. READDIR asks each complete dirent's name what
+SYS_READDIR asks (`p9_dirent_run_check`): one path component, or the op completes `-EIO` and nothing reaches the
+buffer (M15 round 2, F7). Only complete records reach the buffer and the count, and a run holding none fails the
+op `-EIO`, as SYS_READDIR's does (round 3, F9). A READDIR its completion refuses fails as an error reply does: it
+ends a multishot stream and fails its chain, so a linked successor completes `-ECANCELED` (round 3, F2). Tests:
+`9p_client.loom_fsync_read_only`, `9p_client.loom_readdir_names` (a record with part of the next: the record alone;
+a run with no whole record: EIO), `9p_client.loom_readdir_refusal_cancels_chain`.
 
 The registered buffer's kernel address is taken from the backing region's
 direct-map base rather than the user virtual address, so the pin survives the
@@ -323,6 +406,10 @@ The gate now does what the sync twins do:
   the section at the top);
 - stat each mutated directory and `perm_check` it for W|X (`RENAMEAT` both,
   `LINK` only where the link lands; `-EIO` with no stat, `-EACCES` denied);
+- ask a confined Proc for the write right on `LINK`'s source (`-EACCES`; since
+  2026-12-23, audit round 4 of B-4). The new name opens with the user's authority, so
+  with a file held for reading and any directory of the same session such a Proc could
+  write the file. Nobody else is asked, as POSIX has it;
 - check against the ring creator's LIVE identity. `ident` is stamped at setup
   before the handle publishes; the ring is non-transferable, so the creator is
   every submitter;
@@ -417,8 +504,78 @@ consumed while the chain is non-empty — is held rather than dispatched, and an
 admission pass walks the chain dispatching whatever is now legal: a linked
 successor after its predecessor succeeded, a barrier after everything before it
 finished. A failed link cancels its successors, each getting exactly one
-cancellation completion. The chain is length-capped so a barrier-blocked burst
-cannot grow it without bound.
+cancellation completion.
+
+**What is held lives in the ring's own pages** (audit round 3 of B-4, B3-3). `with_chain`
+gives a ring `cq_entries` entries in one block of the user pool (`chain_pool`, a free list from
+`chain_free`), and `SYS_LOOM_SETUP` charges `loom_chain_pages` in the same record as the ring, so
+`loom_free` frees the block no later than the charge ends. Holding an op takes an entry off the
+list and allocates nothing; with none free the drain leaves the SQE in the ring. Each entry used to
+be a `kmalloc`, up to 8192 of 128 bytes in one ring, which no budget counted: two pages for each
+page the ring was charged. The number stays `cq_entries`: with fewer, a batch as long as the SQ
+could split behind a full one that is held, and a linked successor would then run without its
+predecessor's result. A ring of 4096 costs 384 pages and not 128. The drain gates are asked in one
+walk (`chain_pass`), where each held entry used to walk the chain again. A private ring has no
+chain.
+
+**So do the operations** (audit round 4 of B-4, B4-3). `with_ops` gives a ring `cq_entries` of them,
+fifteen to a page, in single pages of the user pool that `loom_op_pages` adds to the same charge. An
+op is on `op_free`, on `inflight_ops`, or in the hand of the driver that took it together with its
+`admitting` reservation: `loom_submit_one` adopts it when it goes to the engine, and `loom_admitted`
+gives it back when it did not. With none free, what has finished is reaped first; then a new SQE stays
+in the ring and a held op stays held.
+
+Each op used to be a `kmalloc` of 512 bytes that no budget counted, and the completion queue did not
+bound them. It counts an op until its completion is read, but the op stays until a reap, and a
+multishot op between two shots has no slot at all. A program that submitted streams without waiting
+never re-armed them, let another call on the session read the replies, and could go on until the
+kernel's memory was gone. The number is `cq_entries` so that a batch meets the queue's own limit first,
+unless streams hold ops between shots. A ring of 4096 costs 931 pages in all, one of 128 costs 30.
+
+`loom_reap_terminal` puts an op on `op_free` in the hold that unlinks it, and releases its pins after
+that. The other order loses a wake: the poll thread finds none free and none finished, parks on what is
+in flight, and the op that another thread is still releasing comes back without an event. It answers
+whether an op is free, and not whether it reaped one: a sibling may have reaped between the caller's look
+and this one, and an answer of "nothing finished" left the entry in the ring with an op free (round 5,
+R5-4). Everything that comes back and an admission check counts moves `drive_gen`, and an ENTER takes the
+entries it still owes inside its wait (`loom.wait_takes_what_it_owes`), since a completion it waits for may
+depend on one. What it owes is slots of the ring and not accepted entries, and it takes no more once it has
+what it waits for. Both of its sleeps test `drive_gen`: the one for a sibling that is mid-submit did not until
+round 6, and that sibling can be at a server for as long as the server likes. Room the program makes by reaping
+is no event of the kernel's, so each ENTER compares `cq_head` with what the last one saw and tells the sleepers
+(`loom_note_reaps`). The completion callback posts and records in one hold (R5-5), and owes the waiters' wake
+inside it: once the op is terminal another thread can reap it, close the ring and free it, and
+`loom_free` waits only for a walk that is owed already. A mutation
+op's names are the submitter's `kmalloc` and end with its submit, because the frame is built by then.
+Witnesses: `9p_client.loom_streams_keep_their_ops`, `9p_client.loom_held_op_reaps_for_its_own`,
+`loom.held_ops_need_room`, and `loom_idle_for_test`, which counts both free lists.
+
+**The two host models.** `tools/test-loom-threads.py` cuts the ENTER, its wait, the fan-in, the completion,
+the reap, the re-arm, the chain, the free, the poll thread and the deferred wakes out of `loom.c` and
+`poll.c` and runs them with two or three program threads, two servers and the poll thread, under ASan and
+under ThreadSanitizer. Its server answers nothing while a driver of the ring could still take something, and
+its sleeper looks again only when it is woken, so a driver that sleeps over an entry, a stream's next shot, a
+held op whose turn has come or room it was not told of is a stall. It does not ask whether LINK and DRAIN keep
+their order. `tools/test-loom-ops.py` runs one driver against the order rules, with no
+exception for when an entry was taken, and counts the op and chain lists after every step. Both run on every
+build; planted faults for each in `tools/test-host-boundaries.sh`. The second also makes the ring's pools with
+the kernel's own `with_chain` and `with_ops`, and refuses a user's ring a page that is exempt from the pool's
+bound: in a boot the op pages are refused right after, so only a passing overdraft would tell. It runs the code
+without `chain_pass`'s `undone` too, and that must stay clean: `async_inflight`, `admitting`, the barrier and the
+walk's order cover that gate today, which stays because it is `DrainAdmits` said directly. Neither has the real 9P client or ARM's
+weaker ordering. A cut function that is renamed, or a new one that a cut one calls, needs its name in the
+driver's list.
+
+An entry that is done can go back to the list at any moment, by another thread's pass, and be taken
+again at once. So nobody touches an entry after marking it done: `loom_submit_one`, whose `sqe` may be
+the entry's own, reads what it needs first, and a cancelled entry is CANCELLING until its completion is
+in the ring. A failed op that links to an entry not taken yet leaves its failure in `link_failed` when its
+own entry goes back, and the next entry taken is cancelled for it: a LINK binds the next entry of the ring
+whenever that comes. The flag is set there and cleared only by that entry, because an older op still in flight
+can be the chain's next tail (`9p_client.loom_link_outlives_its_entry`). That state also keeps `loom_reclaim_chain` away, because the victim is HELD again when
+userspace has moved `cq_head` back in between, and must then still find its failed predecessor. Both
+were a use after free when each entry was a `kmalloc` (audit round 4 of B-4; two threads that drive one
+ring, so no test). Witnesses: `loom.held_ops_are_the_rings`, `loom.held_ops_need_room`, `loom.ring_charge_balance`.
 
 ### The poll thread
 
@@ -521,8 +678,12 @@ paid for returns zero, so nothing is refunded. The clear is what makes the
 refund exactly-once: two paths racing to settle cannot both win.
 
 The claim happens **inside the drop**, under the Burrow's own lock, through
-`burrow_unref_settled` ([[sub-kernel-burrow]]). A drop that does not end the
-occupancy leaves the record alone; the drop that does takes it.
+`burrow_unref_charged` ([[sub-kernel-burrow]]). A drop that does not end the
+occupancy leaves the record alone; the drop that does takes it out, with the name of the space
+that paid. `proc_page_refund` then gives it to the owner's space if that is the one, looking
+under `g_proc_table_lock`, where exec swaps it. An SQPOLL ring's kthread settles its ops' pins
+and is no thread of the owner's, so an exec does not wait for it: following `owner->as` from there
+read a freed space or refunded one that never paid (round 6, one round after the pins began to settle).
 
 This dossier previously recorded the older arrangement — claim, drop, and
 restore the claim if the drop turned out not to free — and said "the window
@@ -627,7 +788,7 @@ object is caught rather than acted on.
 so the completion callback recovers the container with a cast. Plus the pinned
 handle, the optional second handle, the pinned buffer and its kernel address,
 the resolved fids, the copied entry, the multishot state and the chain
-back-pointer.
+back-pointer. It is one of the ring's own, and zeroed when it is adopted.
 
 **A chain entry** — the copied entry, its link and drain flags, its state, and
 the submission-order successor. Deliberately *layered on* the operation
@@ -712,7 +873,9 @@ With nothing to read it hooks every client -- a held role on the role-waiter
 list, a free one on the transport's readiness list, never both -- then the
 completion list, and sleeps on one rendezvous over all of them. A dead client
 ends nothing: its death already posted an error completion for each of its
-operations. Only the waiter's own death or stop unwinds it. The ENTER and the
+operations, with the reason it died, and an operation submitted to it later
+completes at once with the same reason (`-ENODEV` when its server went;
+[[sub-kernel-ninep-client]]). Only the waiter's own death or stop unwinds it. The ENTER and the
 poll thread share this set; the dev9p poll pump runs the same shape
 ([[sub-kernel-ninep-dev9p-poll]]).
 
@@ -728,6 +891,10 @@ older one's reply ends the wait), `.loom_enter_partial_set_rescans` (a set
 capped at one client finds the other by the rescan) and
 `.loom_sqpoll_parks_on_a_held_role` (the poll thread sleeps, and does not run,
 while its only client's role is held).
+
+A registration holds a file's reference and no descriptor. A file whose Dev ends it with its
+last descriptor (`Dev.fd_close`, a hypha's end: [[sub-kernel-hypha]]) is a closed file in the
+table once the program has closed its own number, and keeps no memory anyone pays for (I-32).
 
 **The generation.** A completion that another thread reads posts its CQE before
 it records what the completion changes for the ring's driver: a multishot
@@ -836,7 +1003,8 @@ its completion. The kernel tests `loom.register_rejects` and
 `loom.register_buffers_rejects` pin each descriptor check against a dead slot
 and a pipe, and each argument refusal's errno; `loom.register_rejects` also
 pins that a refused REGISTER releases the descriptors it had already resolved
-(the first Spoor's count is unchanged after the second entry fails);
+(the first Spoor's count is unchanged after the second entry fails), and that a pipe,
+alone or behind a 9P file, is refused, held by nobody, and leaves the old table;
 `loom.setup_rejects`, `loom.setup_resource_refusals` (-ENOMEM at the page cap,
 -EMFILE for a full handle table) and `loom.sqpoll_charges_thread_budget`
 (-EAGAIN) pin SETUP's. REGISTER no longer refuses a 9P handle on an SQPOLL
@@ -897,8 +1065,8 @@ an exec never refunds against the successor's space (the audit's F4;
   is deliberate; re-checking is the bug the model has a counterexample for.
 - **The completion callback must not sleep or re-enter the engine.** New work
   added there has to be flagged and deferred, like re-arm and chain admission.
-- **The ring lock stays a leaf**, taken under the client lock and never the
-  reverse.
+- **The ring lock is taken under the client lock, never the reverse.** Under it nest only the CQ wait
+  list's lock and a waiter's Rendez, for the wake that has to be owed in the hold that records.
 - **The borrow guard must be held across any pump** that dereferences a
   borrowed client, and across every hook filed on it until the hook is off.
 - **A waiter may sleep only over hooks on every client it waits on**, each
@@ -935,18 +1103,22 @@ an exec never refunds against the successor's space (the audit's F4;
   region, so a claim after a freeing drop reads nothing and silently loses the
   charge; a claim before a non-final drop, restored after it, writes through a
   freed Burrow when a sibling's final drop lands in between (AS-R9).
-  `burrow_unref_settled` decides both in one hold of the Burrow's lock.
+  `burrow_unref_charged` decides both in one hold of the Burrow's lock.
+- **`NEED_WAKEUP` is the poll thread's to clear.** `sleep()` goes on sleeping when its condition is
+  still false, so an ENTER that cleared the flag left the thread asleep and unasked for
+  (`loom.sqpoll_flag_outlives_an_idle_enter`). A private ring's executor is the same.
+- **An ENTER that sleeps over held work on an SQPOLL ring kicks the poll thread first**, with its hook filed.
+  The thread parks over held work while the CQ is full, a reap is no event of the kernel's, and the kick at the
+  ENTER's start may have come before it (`loom.sqpoll_wait_tells_of_room`). `min_complete` is cut to the CQ's
+  entries for the same reason: a full CQ holds back what the wait would need
+  (`loom.wait_is_bounded_by_the_cq`).
+- **A chain that is only done is not outstanding.** An ENTER on an SQPOLL ring waits while there is a chain;
+  its kick lets the poll thread give done entries back, and giving entries back wakes the waiters.
 - **Settle the thread budget on the flag, never on the thread pointer.** A
   charge whose thread never started still owes its refund.
 
 ## Seams
 
-- **Concurrent admitters can over-reserve.** The room check and the in-flight
-  bump are not atomic with each other, so two threads entering the same ring can
-  admit slightly past the reservation. The chain's cancellation leg is hardened
-  against it (revert and retry); the dispatch leg's residual is a dropped
-  terminal completion under exact concurrency. It rests on the single-producer
-  submission contract, and the exact coordination is owed work.
 - **The fid-lifecycle opcodes are unimplemented**, pending a registered-slot
   install and release surface.
 - **Suppressing a success completion is rejected**, because it would break the

@@ -1,7 +1,7 @@
 #!/usr/bin/expect -f
 # tools/interactive/ls-gfx-gallery.exp -- the fullscreen inline-media E2E (I-47,
 # HALCYON.md 14.7; the `view --fullscreen` variant). `gallery /test.png` decodes
-# a PNG in the sacrificial `gallery` process (reusing view's audited zune path)
+# a PNG through view-decode, the process that can reach nothing (BROWSER-IPC-DESIGN 10.1),
 # and blits it letterboxed to a FULLSCREEN tapestryd surface (the DOSBox/Quake
 # client pattern; rides I-40/I-45, no new compositor code).
 #
@@ -68,7 +68,7 @@ expect {
                  on $expect_out(3,string)x$expect_out(4,string)\
                  (read->decode->fullscreen->paint->present OK on hardware)"
     }
-    -re {gallery: [^\r\n]*(no compositor|not a recognized image|read failed|present failed|JPEG)} {
+    -re {gallery: [^\r\n]*(no compositor|not a PNG or JPEG picture|cannot start the decoder|the decoder |read failed|present failed|png:)} {
         lc_fail "gallery failed: $expect_out(0,string)"
     }
     "snare:"          { lc_fail "gallery faulted (snare)" }

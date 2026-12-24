@@ -7,7 +7,7 @@ surface: [sub-kernel-sched]
 opened-by: chg-2026-05-05-p2b-sched-dispatch
 tracker: "ARCH 8.4 design intent; Phase 7"
 created: 2026-08-01
-updated: 2026-10-27
+updated: 2026-12-14
 ---
 ## Owed
 
@@ -36,5 +36,5 @@ Go build included.
 Note when it *is* replaced: `in_run_tree`'s three-way test (`next ||
 prev || head == t`) exists because a sole list element has both links
 NULL. Whatever replaces it needs an equally cheap membership test, since
-`ready_on` extincts on an already-queued thread and `sched_remove_if_runnable`
-walks every CPU looking for one.
+`ready_on` extincts on an already-queued thread, and the tests' claim and
+per-CPU removal confirm the owner's tree under its lock.

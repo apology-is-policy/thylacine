@@ -18,6 +18,9 @@
 //   - LOST RACE (two Procs create the same image concurrently): the loser's
 //     fresh Burrow is burrow_unref'd to {0,0} -> frees -> clunks ITS adopted
 //     spoor. The winner is burrow_ref'd for the caller. One clunk per spoor.
+// A registered Burrow holds its Spoor by a keep (spoor_keep), so the Dev learns
+// when the cache is all that holds the file. A Burrow the cache did not register
+// (private, a bypass, a lost race) holds a plain reference.
 //
 // EVICTION SAFETY (the SMP proof). Eviction picks only an IDLE victim
 // (handle_count==1 [cache-only] && mapping_count==0 [unmapped]). Under
@@ -43,7 +46,8 @@
 #include "../mm/phys.h"               // capacity_set_reclaim (B-1a' audit F8)
 
 // One cache slot. `burrow` holds the cache's single handle_count ref. The key
-// scalars are sampled from the Spoor at install (== the Burrow's file_* fields).
+// is the Spoor's file identity at install, at the content version the caller
+// passes (a mapping's probe, or the Spoor's qid.vers).
 struct image_entry {
     bool           used;
     bool           exec;            // #45 audit F1: key discriminator (X-ness)
@@ -98,14 +102,14 @@ static size_t page_round(size_t length) {
 // refuses an executable mapping of any other.
 _Static_assert(sizeof(((struct image_entry *)0)->devno) == sizeof(((struct Spoor *)0)->devno),
                "the Image cache key carries the whole devno");
-static bool key_match(const struct image_entry *e, const struct Spoor *s,
+static bool key_match(const struct image_entry *e, const struct Spoor *s, u32 vers,
                       u64 file_offset, size_t size, bool exec) {
     return e->used &&
            e->exec        == exec &&
            e->dc          == s->dc &&
            e->devno       == s->devno &&
            e->qid_path    == s->qid.path &&
-           e->qid_vers    == s->qid.vers &&
+           e->qid_vers    == vers &&
            e->file_offset == file_offset &&
            e->size        == size;
 }
@@ -140,6 +144,16 @@ struct Burrow *image_lookup_or_create(struct Spoor *spoor, u64 file_offset,
                                       struct AddrSpace *payer, bool payer_exempt) {
     if (!spoor)
         return NULL;
+    return image_lookup_or_create_at(spoor, file_offset, length, exec, file_limit,
+                                     payer, payer_exempt, spoor->qid.vers);
+}
+
+struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
+                                         size_t length, bool exec, u64 file_limit,
+                                         struct AddrSpace *payer, bool payer_exempt,
+                                         u32 key_vers) {
+    if (!spoor)
+        return NULL;
     if (spoor->magic != SPOOR_MAGIC)
         extinction("image_lookup_or_create: spoor has bad magic (UAF?)");
     // length==0 / overflow are caller bugs -> NULL WITHOUT consuming the spoor
@@ -155,9 +169,11 @@ struct Burrow *image_lookup_or_create(struct Spoor *spoor, u64 file_offset,
     // Any other file maps privately: its own Burrow, never registered, so its
     // Spoor -- and whatever state the server keeps for that open, a netd
     // connection slot -- lives exactly as long as a mapping of it, and no
-    // later mapper is served this one's bytes. A private image is never
-    // registered, so it never answers a hit; asking before the search also
-    // keeps an unversioned open from taking a versioned entry's Burrow.
+    // later mapper is served this one's bytes. dev9p answers false too for an
+    // open that can stage, whose read serves bytes the server may yet refuse
+    // (vote M29). A private image is never registered, so it never answers a
+    // hit; asking before the search also keeps an unversioned open from taking
+    // a versioned entry's Burrow.
     if (!spoor->dev || !spoor->dev->content_versioned ||
         !spoor->dev->content_versioned(spoor)) {
         struct Burrow *own = burrow_create_file(spoor, file_offset, length, exec);
@@ -175,7 +191,7 @@ struct Burrow *image_lookup_or_create(struct Spoor *spoor, u64 file_offset,
     // --- pass 1: search the cache ---
     spin_lock(&g_image_lock);
     for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
-        if (key_match(&g_image[i], spoor, file_offset, size, exec)) {
+        if (key_match(&g_image[i], spoor, key_vers, file_offset, size, exec)) {
             struct Burrow *cached = g_image[i].burrow;
             burrow_ref(cached);              // the caller's handle ref
             g_image[i].lru = ++g_image_clock;
@@ -203,7 +219,7 @@ struct Burrow *image_lookup_or_create(struct Spoor *spoor, u64 file_offset,
     // --- pass 2: re-search (the create race) + install ---
     spin_lock(&g_image_lock);
     for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
-        if (key_match(&g_image[i], spoor, file_offset, size, exec)) {
+        if (key_match(&g_image[i], spoor, key_vers, file_offset, size, exec)) {
             // Lost the race: a concurrent exec registered the same image first.
             struct Burrow *winner = g_image[i].burrow;
             burrow_ref(winner);              // the caller's handle ref
@@ -243,13 +259,18 @@ struct Burrow *image_lookup_or_create(struct Spoor *spoor, u64 file_offset,
     g_image[slot].dc          = spoor->dc;
     g_image[slot].devno       = spoor->devno;
     g_image[slot].qid_path    = spoor->qid.path;
-    g_image[slot].qid_vers    = spoor->qid.vers;
+    g_image[slot].qid_vers    = key_vers;
     g_image[slot].file_offset = file_offset;
     g_image[slot].size        = size;
     g_image[slot].burrow      = fresh;
     g_image[slot].lru         = ++g_image_clock;
     g_image_creates++;
     spin_unlock(&g_image_lock);
+    // The entry's hold on the file is a keep (ARCH 21.12 part 7): the file stays
+    // charged to whoever opened it until only entries hold it. Outside the lock,
+    // because with no other holder it hands the file over here; the caller's
+    // reference keeps `fresh` from being evicted meanwhile.
+    burrow_keep_spoor(fresh);
 
     if (victim)
         burrow_unref(victim);                 // drop the cache's ref: {1,0} -> {0,0} -> free + clunk spoor
@@ -293,6 +314,38 @@ static u32 image_cache_reclaim(u32 want) {
     if (freed) { g_image_reclaims++; g_image_reclaimed_pages += freed; }
     spin_unlock(&g_image_lock);
     return freed;
+}
+
+// A few at a time, so the stack holds no table-sized array: each batch's victims
+// are detached under the lock and freed outside it, as in find_install_slot's
+// eviction.
+#define IMAGE_RECLAIM_BATCH 8
+int image_cache_reclaim_dev(int dc, u64 devno) {
+    int total = 0;
+    for (;;) {
+        struct Burrow *victims[IMAGE_RECLAIM_BATCH];
+        int nv = 0;
+        spin_lock(&g_image_lock);
+        for (int i = 0; i < IMAGE_CACHE_MAX && nv < IMAGE_RECLAIM_BATCH; i++) {
+            if (!g_image[i].used || g_image[i].dc != dc || g_image[i].devno != devno)
+                continue;
+            struct Burrow *b = g_image[i].burrow;
+            if (burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0) {
+                victims[nv++]     = b;
+                g_image[i].used   = false;
+                g_image[i].burrow = NULL;
+                g_image_evictions++;
+            }
+        }
+        spin_unlock(&g_image_lock);
+        for (int i = 0; i < nv; i++) {
+            // An open file, or another window of the same one, holds on to the
+            // Spoor, and then this entry gives nothing back.
+            if (spoor_keep_is_last(victims[i]->spoor)) total++;
+            burrow_unref(victims[i]);
+        }
+        if (nv < IMAGE_RECLAIM_BATCH) return total;
+    }
 }
 
 #ifdef KERNEL_TESTS

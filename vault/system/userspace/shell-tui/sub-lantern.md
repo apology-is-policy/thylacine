@@ -23,7 +23,7 @@ hazards: []
 abis: []
 design: ["docs/LANTERN-DESIGN.md", "docs/MANUAL-DESIGN.md", "docs/BEACON.md", "docs/HALCYON.md section 14.3", "docs/HALCYON.md section 14.7"]
 created: 2026-09-22
-updated: 2026-10-08
+updated: 2026-12-14
 ---
 ## Purpose
 
@@ -140,7 +140,10 @@ segment and one per line ending. halcyond paints after every read of a tile's
 pipe, so the blank and each partial slide showed in turn. Now `show` renders the
 slide into memory first, through `lantern::slide_frame`: `SYNC_BEGIN` (`CSI ?
 2026 h`), the clear, the slide and its footer, `SYNC_END` (`CSI ? 2026 l`). It
-hands the whole buffer to `Out::put`, which cooks it once and writes it once.
+hands the whole buffer to `Out::put`, which cooks it once and writes it once
+(`OutSink::put_whole`: the sink holds other output to the line, a frame it
+writes whole; the presenter also flushes before it waits for a key, so nothing
+held can wait out a keystroke).
 The read happens before the screen changes, so a slow read delays the change and
 never shows a blank screen, and the marks let halcyond (HALCYON 14.3) and aurora
 (AURORA.md 3) hold the paint until the frame closes. A renderer that does not

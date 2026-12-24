@@ -17,9 +17,14 @@
 #include "../../arch/arm64/exception.h"
 
 #include <thylacine/allowance.h>
+#include <thylacine/dma_handle.h>   // kobj_dma_live_count
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/irqfwd.h>       // kobj_irq_live_count
+#include <thylacine/mmio_handle.h>  // kobj_mmio_live_count
+#include <thylacine/page.h>
 #include <thylacine/pci_handle.h>   // kobj_pci_resolve_bdf (the PCI gate leg)
+#include <thylacine/pci_irq.h>      // PCI_IRQ_INTX (the commit-race leg)
 #include <thylacine/notes.h>
 #include <thylacine/proc.h>
 #include <thylacine/types.h>
@@ -152,12 +157,32 @@ void test_allowance_handle_alloc_revoked_aborts(void) {
     // Non-revoked narrowed allowance -> install succeeds (CreateCommit passes).
     hidx_t h = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
     TEST_ASSERT(h >= 0, "narrowed non-revoked install succeeds");
-    // Revoke, then attempt a commit -> aborts (-1). The buggy variant (no
-    // re-check) would install here and violate HandlesWithinAllowance.
+    // Revoke, then attempt a commit -> aborts with EACCES. The buggy variant
+    // (no re-check) would install here and violate HandlesWithinAllowance.
     proc_revoke_allowance(p);
     hidx_t h2 = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
-    TEST_ASSERT(h2 < 0, "revoked commit aborts (-1) -- the race regression");
+    TEST_EXPECT_EQ(h2, -T_E_ACCES, "revoked commit aborts (EACCES) -- the race regression");
     adrop(p);
+}
+
+// A narrowed allowance's commit on a full table answers the table's EMFILE,
+// never the revoke's EACCES, and a revoked one on the same full table answers
+// EACCES: the two failures stay apart.
+void test_allowance_handle_alloc_full_is_not_revoked(void) {
+    struct Proc *p = amk();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u32 irq[1] = { 40 };
+    TEST_ASSERT(proc_confer_allowance(p, NULL, 0, irq, 1, 0, NULL, 0) == 0, "confer");
+    int filled = 0;
+    while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) filled++;
+    hidx_t full = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    proc_revoke_allowance(p);
+    hidx_t revoked = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    adrop(p);
+    TEST_EXPECT_EQ(filled, PROC_HANDLE_MAX, "the fill took every slot");
+    TEST_EXPECT_EQ(full, -T_E_MFILE, "a full table under a live allowance answers EMFILE");
+    TEST_EXPECT_EQ(revoked, -T_E_ACCES, "a revoked allowance answers EACCES, full table or not");
 }
 
 void test_allowance_clone_inherit(void) {
@@ -295,8 +320,8 @@ void test_allowance_pci_claim_handler_gate(void) {
     // BEFORE claiming; no claim leaks (the cross-function leak the axis forbids).
     u32 other[1] = { PCI_BDF_PACK(rb, rd, (u8)(rf ^ 1)) };
     TEST_ASSERT(proc_confer_allowance(me, NULL, 0, NULL, 0, 0, other, 1) == 0, "narrow to other fn");
-    TEST_ASSERT(sys_pci_claim_handler(VIRTIO_DEVICE_ID_RNG, 0) < 0,
-        "narrowed-to-other DENIED at the SYS_PCI_CLAIM gate");
+    TEST_ASSERT(sys_pci_claim_handler(VIRTIO_DEVICE_ID_RNG, 0) == -(s64)T_E_ACCES,
+        "narrowed-to-other DENIED (EACCES) at the SYS_PCI_CLAIM gate");
     TEST_ASSERT(kobj_pci_live_count() == before, "no claim leaked through the denied gate");
     proc_revoke_allowance(me);
     allowance_free(me);
@@ -317,14 +342,19 @@ void test_allowance_pci_claim_handler_gate(void) {
     TEST_ASSERT(me->allowance == NULL, "kproc restored broad");
 }
 
-static s64 pci_irq_create_call(u64 handle, u64 mode) {
+static s64 hw_create_call(u64 nr, u64 a0, u64 a1, u64 a2) {
     struct exception_context ctx;
     for (int i = 0; i < 31; i++) ctx.regs[i] = 0;
-    ctx.regs[0] = handle;
-    ctx.regs[1] = mode;
-    ctx.regs[8] = SYS_PCI_IRQ_CREATE;
+    ctx.regs[0] = a0;
+    ctx.regs[1] = a1;
+    ctx.regs[2] = a2;
+    ctx.regs[8] = nr;
     TEST_SYSCALL_DISPATCH(&ctx);
     return (s64)ctx.regs[0];
+}
+
+static s64 pci_irq_create_call(u64 handle, u64 mode) {
+    return hw_create_call(SYS_PCI_IRQ_CREATE, handle, mode, 0);
 }
 
 static s64 g_pci_irq_no_cap_rc;
@@ -371,6 +401,253 @@ void test_allowance_pci_irq_create_refuses_by_name(void) {
     TEST_EXPECT_EQ(no_handle, -(s64)T_E_BADF, "the capability passed, the handle is what refuses");
     TEST_EXPECT_EQ(narrowed, -(s64)T_E_ACCES, "outside the allowance: EACCES");
     TEST_EXPECT_EQ(g_pci_irq_no_cap_rc, -(s64)T_E_ACCES, "no capability: EACCES");
+}
+
+// A revoke that wins the race between the gate and the handle's commit answers as
+// the gate does for the same revoked allowance, EACCES. One variable away, the
+// same create with the allowance whole commits.
+void test_allowance_pci_irq_create_revoke_at_commit_is_eacces(void) {
+    u8 rb, rd, rf;
+    if (!test_requires(kobj_pci_resolve_bdf(VIRTIO_DEVICE_ID_RNG, 0, &rb, &rd, &rf) == 0,
+                       "thylacine.virtio-pci-rng", 0, true,
+                       "no PCI function carries its DeviceID"))
+        return;
+
+    struct Proc *me = kproc();
+    TEST_ASSERT(me != NULL && me->allowance == NULL, "kproc broad");
+    s64 h = sys_pci_claim_handler(VIRTIO_DEVICE_ID_RNG, 0);
+    TEST_ASSERT(h >= 0, "the rng's function");
+
+    u32 own[1] = { PCI_BDF_PACK(rb, rd, rf) };
+    int narrowed = proc_confer_allowance(me, NULL, 0, NULL, 0, 0, own, 1);
+    struct Proc *was = allowance_revoke_at_commit_for_test(me);
+    s64 raced = -1;
+    if (narrowed == 0) raced = pci_irq_create_call((u64)h, PCI_IRQ_INTX);
+    struct Proc *left = allowance_revoke_at_commit_for_test(was);
+    if (raced >= 0) handle_close(me, (hidx_t)raced);
+    proc_revoke_allowance(me);
+    allowance_free(me);
+
+    int renarrowed = proc_confer_allowance(me, NULL, 0, NULL, 0, 0, own, 1);
+    s64 kept = -1;
+    if (renarrowed == 0) kept = pci_irq_create_call((u64)h, PCI_IRQ_INTX);
+    if (kept >= 0) handle_close(me, (hidx_t)kept);
+    handle_close(me, (hidx_t)h);
+    proc_revoke_allowance(me);
+    allowance_free(me);
+
+    TEST_ASSERT(me->allowance == NULL, "kproc restored broad");
+    TEST_EXPECT_EQ(narrowed, 0, "premise: narrowed to the rng's own function");
+    TEST_ASSERT(was == NULL, "premise: no revoke was armed before");
+    TEST_ASSERT(left == NULL, "the armed revoke met the commit");
+    TEST_EXPECT_EQ(raced, -(s64)T_E_ACCES, "a revoke that won the race answers EACCES");
+    TEST_EXPECT_EQ(renarrowed, 0, "control: narrowed again");
+    TEST_ASSERT(kept >= 0, "control: the same create commits with the allowance whole");
+}
+
+// The hardware creates refuse authority three ways -- no capability, a request
+// outside a narrowed allowance, a revoke that wins the race to the commit -- and
+// each answers EACCES. Each leg is one variable away from a create that
+// commits: the same call from kproc, holding the capability, under a broad
+// allowance; and the same narrowed call with no revoke armed.
+
+// A narrowed allowance, as proc_confer_allowance takes it.
+struct hw_grant {
+    const struct hw_window *mmio; u32 mmio_count;
+    const u32 *irq; u32 irq_count;
+    u64 dma_max;
+    const u32 *pci; u32 pci_count;
+};
+
+struct hw_refusals {
+    bool was_broad, child_ran, restored;
+    int narrowed_out, narrowed_in, renarrowed;
+    struct Proc *armed_before, *armed_after;
+    s64 broad, no_cap, outside, raced, kept;
+};
+
+struct hw_no_cap_call { u64 nr, a0, a1, a2; s64 rc; };
+
+static void hw_no_cap_thunk(void *arg) {
+    struct hw_no_cap_call *c = arg;
+    c->rc = hw_create_call(c->nr, c->a0, c->a1, c->a2);
+    exits("ok");
+}
+
+static int hw_narrow(struct Proc *me, const struct hw_grant *g) {
+    return proc_confer_allowance(me, g->mmio, g->mmio_count, g->irq, g->irq_count,
+                                 g->dma_max, g->pci, g->pci_count);
+}
+
+static void hw_broaden(struct Proc *me) {
+    proc_revoke_allowance(me);
+    allowance_free(me);
+}
+
+// A leg's handle is closed before the next leg, which then finds the resource
+// unclaimed.
+static void hw_close(struct Proc *me, s64 h) {
+    if (h >= 0) handle_close(me, (hidx_t)h);
+}
+
+// Every leg, on kproc (narrowed and restored to broad between legs, the
+// pci_claim_handler_gate discipline) and on a child rforked with no
+// capabilities. `out` leaves the request outside; `in` admits it.
+static struct hw_refusals hw_refusals_of(u64 nr, u64 a0, u64 a1, u64 a2,
+                                         const struct hw_grant *out,
+                                         const struct hw_grant *in) {
+    struct hw_refusals r = { .narrowed_out = -1, .narrowed_in = -1, .renarrowed = -1,
+                             .broad = -1, .no_cap = -1, .outside = -1, .raced = -1,
+                             .kept = -1 };
+    struct Proc *me = kproc();
+    r.was_broad = me->allowance == NULL;
+
+    r.broad = hw_create_call(nr, a0, a1, a2);
+    hw_close(me, r.broad);
+
+    struct hw_no_cap_call c = { nr, a0, a1, a2, -1 };
+    int pid = rfork(RFPROC, hw_no_cap_thunk, &c);
+    int status = -42;
+    r.child_ran = pid > 0 && wait_pid(&status) == pid;
+    r.no_cap = c.rc;
+
+    r.narrowed_out = hw_narrow(me, out);
+    if (r.narrowed_out == 0) r.outside = hw_create_call(nr, a0, a1, a2);
+    hw_close(me, r.outside);
+    hw_broaden(me);
+
+    r.narrowed_in = hw_narrow(me, in);
+    r.armed_before = allowance_revoke_at_commit_for_test(me);
+    if (r.narrowed_in == 0) r.raced = hw_create_call(nr, a0, a1, a2);
+    r.armed_after = allowance_revoke_at_commit_for_test(r.armed_before);
+    hw_close(me, r.raced);
+    hw_broaden(me);
+
+    r.renarrowed = hw_narrow(me, in);
+    if (r.renarrowed == 0) r.kept = hw_create_call(nr, a0, a1, a2);
+    hw_close(me, r.kept);
+    hw_broaden(me);
+
+    r.restored = me->allowance == NULL;
+    return r;
+}
+
+static void hw_refusals_expect(const struct hw_refusals *r) {
+    TEST_ASSERT(r->was_broad, "premise: kproc broad");
+    TEST_ASSERT(r->restored, "kproc restored broad");
+    TEST_ASSERT(r->broad >= 0, "control: with the capability and a broad allowance it commits");
+    TEST_ASSERT(r->child_ran, "premise: a child with no capabilities ran and was reaped");
+    TEST_EXPECT_EQ(r->no_cap, -(s64)T_E_ACCES, "no capability: EACCES");
+    TEST_EXPECT_EQ(r->narrowed_out, 0, "premise: narrowed to leave the request outside");
+    TEST_EXPECT_EQ(r->outside, -(s64)T_E_ACCES, "outside the allowance: EACCES");
+    TEST_EXPECT_EQ(r->narrowed_in, 0, "premise: narrowed to admit the request");
+    TEST_ASSERT(r->armed_before == NULL, "premise: no revoke was armed before");
+    TEST_ASSERT(r->armed_after == NULL, "the armed revoke met the commit");
+    TEST_EXPECT_EQ(r->raced, -(s64)T_E_ACCES, "a revoke that won the race to the commit: EACCES");
+    TEST_EXPECT_EQ(r->renarrowed, 0, "control: narrowed again");
+    TEST_ASSERT(r->kept >= 0, "control: the same narrowed create commits with no revoke armed");
+}
+
+// A page of the synthetic 60 GiB range test_mmio_handle claims, past its pages.
+#define HW_TEST_MMIO_PA 0xF00040000ull
+
+void test_allowance_mmio_create_refusals_are_eacces(void) {
+    u64 live = kobj_mmio_live_count();
+    struct hw_window miss[1] = { { .base = HW_TEST_MMIO_PA + 0x10000ull, .size = PAGE_SIZE } };
+    struct hw_window hit[1]  = { { .base = HW_TEST_MMIO_PA, .size = PAGE_SIZE } };
+    struct hw_grant out = { .mmio = miss, .mmio_count = 1 };
+    struct hw_grant in  = { .mmio = hit,  .mmio_count = 1 };
+    struct hw_refusals r = hw_refusals_of(SYS_MMIO_CREATE, HW_TEST_MMIO_PA, PAGE_SIZE,
+                                          RIGHT_READ | RIGHT_WRITE, &out, &in);
+    hw_refusals_expect(&r);
+    TEST_EXPECT_EQ(kobj_mmio_live_count(), live, "every leg released its range");
+}
+
+// A range that is none is the argument's fault, not the allowance's: a narrowed
+// caller hears what a broad one does. The control is a real range outside the
+// allowance, which the same narrowed caller is refused with EACCES.
+void test_allowance_mmio_create_empty_range_is_einval(void) {
+    struct Proc *me = kproc();
+    u64 rw = RIGHT_READ | RIGHT_WRITE;
+    u64 top = ~0ull - PAGE_SIZE + 1u;
+    struct hw_window own[1] = { { .base = HW_TEST_MMIO_PA, .size = PAGE_SIZE } };
+    struct hw_grant g = { .mmio = own, .mmio_count = 1 };
+    bool was_broad = me->allowance == NULL;
+    s64 broad_empty = hw_create_call(SYS_MMIO_CREATE, HW_TEST_MMIO_PA, 0, rw);
+    s64 broad_wrap  = hw_create_call(SYS_MMIO_CREATE, top, 2u * PAGE_SIZE, rw);
+    hw_close(me, broad_empty);
+    hw_close(me, broad_wrap);
+    s64 empty = -1, wrap = -1, outside = -1;
+    int narrowed = hw_narrow(me, &g);
+    if (narrowed == 0) {
+        empty   = hw_create_call(SYS_MMIO_CREATE, HW_TEST_MMIO_PA, 0, rw);
+        wrap    = hw_create_call(SYS_MMIO_CREATE, top, 2u * PAGE_SIZE, rw);
+        outside = hw_create_call(SYS_MMIO_CREATE, HW_TEST_MMIO_PA + 0x10000ull, PAGE_SIZE, rw);
+    }
+    hw_close(me, empty);
+    hw_close(me, wrap);
+    hw_close(me, outside);
+    hw_broaden(me);
+    TEST_ASSERT(was_broad && me->allowance == NULL, "kproc broad before and after");
+    TEST_EXPECT_EQ(broad_empty, -(s64)T_E_INVAL, "broad, no bytes: EINVAL");
+    TEST_EXPECT_EQ(broad_wrap, -(s64)T_E_INVAL, "broad, past the top: EINVAL");
+    TEST_EXPECT_EQ(narrowed, 0, "premise: narrowed to one page");
+    TEST_EXPECT_EQ(empty, -(s64)T_E_INVAL, "narrowed, no bytes: EINVAL");
+    TEST_EXPECT_EQ(wrap, -(s64)T_E_INVAL, "narrowed, past the top: EINVAL");
+    TEST_EXPECT_EQ(outside, -(s64)T_E_ACCES, "control: a real range outside: EACCES");
+}
+
+void test_allowance_irq_create_refusals_are_eacces(void) {
+    u32 intid = test_irq_choose_spi();
+    TEST_ASSERT(intid != 0xffffffffu, "topology needs a synthetic test SPI");
+    u64 live = kobj_irq_live_count();
+    u32 other[1] = { intid - 1u };
+    u32 own[1]   = { intid };
+    struct hw_grant out = { .irq = other, .irq_count = 1 };
+    struct hw_grant in  = { .irq = own,   .irq_count = 1 };
+    struct hw_refusals r = hw_refusals_of(SYS_IRQ_CREATE, intid, RIGHT_SIGNAL, 0, &out, &in);
+    hw_refusals_expect(&r);
+    TEST_EXPECT_EQ(kobj_irq_live_count(), live, "every leg released its INTID");
+}
+
+// The three DMA mints share the per-buffer dma_max axis: a two-page request is
+// outside a one-page allowance and inside a two-page one.
+static void hw_dma_refusals_are_eacces(u64 nr) {
+    u64 live = kobj_dma_live_count();
+    struct hw_grant out = { .dma_max = PAGE_SIZE };
+    struct hw_grant in  = { .dma_max = 2u * PAGE_SIZE };
+    struct hw_refusals r = hw_refusals_of(nr, 2u * PAGE_SIZE, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP,
+                                          0, &out, &in);
+    hw_refusals_expect(&r);
+    TEST_EXPECT_EQ(kobj_dma_live_count(), live, "every leg freed its buffer");
+}
+
+void test_allowance_dma_create_refusals_are_eacces(void) {
+    hw_dma_refusals_are_eacces(SYS_DMA_CREATE);
+}
+
+void test_allowance_dma_create_weave_refusals_are_eacces(void) {
+    hw_dma_refusals_are_eacces(SYS_DMA_CREATE_WEAVE);
+}
+
+void test_allowance_dma_create_gpu_bo_refusals_are_eacces(void) {
+    hw_dma_refusals_are_eacces(SYS_DMA_CREATE_GPU_BO);
+}
+
+void test_allowance_pci_claim_refusals_are_eacces(void) {
+    u8 rb, rd, rf;
+    if (!test_requires(kobj_pci_resolve_bdf(VIRTIO_DEVICE_ID_RNG, 0, &rb, &rd, &rf) == 0,
+                       "thylacine.virtio-pci-rng", 0, true,
+                       "no PCI function carries its DeviceID"))
+        return;
+    u64 live = kobj_pci_live_count();
+    u32 other[1] = { PCI_BDF_PACK(rb, rd, (u8)(rf ^ 1)) };
+    u32 own[1]   = { PCI_BDF_PACK(rb, rd, rf) };
+    struct hw_grant out = { .pci = other, .pci_count = 1 };
+    struct hw_grant in  = { .pci = own,   .pci_count = 1 };
+    struct hw_refusals r = hw_refusals_of(SYS_PCI_CLAIM, VIRTIO_DEVICE_ID_RNG, 0, 0, &out, &in);
+    hw_refusals_expect(&r);
+    TEST_EXPECT_EQ(kobj_pci_live_count(), live, "every leg released its function");
 }
 
 void test_allowance_confer_within_parent(void) {

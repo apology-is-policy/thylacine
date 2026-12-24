@@ -20,8 +20,8 @@
 //
 // Each `dev9p`-backed Spoor carries a `struct dev9p_priv` in its
 // `aux` field with (client, fid) — the client pointer + the 9P fid
-// this Spoor represents. Walk allocates a fresh fid via the client's
-// monotonic allocator; close clunks the fid.
+// this Spoor represents. A walk takes a fresh fid, whose number is
+// its slot in the session's fid table (ARCH 21.12); close clunks the fid.
 //
 // Lifecycle ownership (v1.0):
 //
@@ -97,6 +97,41 @@ enum dev9p_lock_ident_state {
     DEV9P_IDENT_NONE    = 2,   // the server reports none: identity by qid.path
 };
 
+// What dev9p_priv.wb_name holds (LARDER-DESIGN 12.6, votes M31, M33).
+enum dev9p_wb_name {
+    DEV9P_WB_UNASKED = 0,   // a session that does not stage, or not a plain file
+    DEV9P_WB_GEN     = 1,   // wb_gen is the file's generation
+    DEV9P_WB_NONE    = 2,   // the server reports none: the number names the file
+    DEV9P_WB_FAILED  = 3,   // the Tgetattr that would have named it failed
+};
+
+// LARDER-DESIGN 12.6 (vote M31): a file by its number and, where the server
+// reports one, its generation. A name with no generation matches every
+// generation of its number. `unnamed`: the open has no name at all (vote M35),
+// as against one whose server reports no generation.
+struct dev9p_fkey {
+    u64  path;
+    u64  gen;
+    bool has_gen;
+    bool unnamed;
+};
+
+// LARDER-DESIGN 12.6 (vote M23): an entry in the holder registry -- the file's
+// one holder on its client, or the closer job that open's last reference handed
+// its run to (holder NULL). Keyed by client and file (number and generation,
+// vote M31), which a job keeps only as a key; next and linked are stored under
+// the bucket lock.
+struct dev9p_wb_reg {
+    struct dev9p_wb_reg *next;
+    struct p9_client    *cl;
+    struct dev9p_priv   *holder;
+    u64                  path;
+    u64                  gen;
+    u64                  seq;      // registration order in its bucket, newest at the head
+    bool                 has_gen;
+    bool                 linked;
+};
+
 struct dev9p_priv {
     u32                magic;
     struct p9_client  *client;     // pointer to the client; lifecycle managed externally
@@ -136,6 +171,12 @@ struct dev9p_priv {
     // dev9p_lock_ident_state, published with release after lock_gen.
     u64                lock_gen;
     u8                 lock_ident;
+    // The name write-behind knows the fid's file by (votes M31, M33): set where
+    // the fid is made, before the priv is published, and never changed after --
+    // a generation the file locks learn later stays theirs, so an open's sample
+    // and its report read the same records. wb_name is a dev9p_wb_name.
+    u64                wb_gen;
+    u8                 wb_name;
     // #99 (#102 errno-loss): the last dev9p_create failure's real errno, in the
     // syscall passthrough range (e.g. -T_E_EXIST on a racing/duplicate create).
     // Transient create-path state: born 0 (kzalloc), set by dev9p_create on a
@@ -200,13 +241,16 @@ struct dev9p_priv {
     // first need. co_kfid is the fid that walk bound: P9_NOFID until then,
     // installed once. The budget's charge is co_size + co_names_len.
     struct Spoor             *co_start;
+    bool                      co_start_kept;   // held by a keep, since the handover
     u8                       *co_names;
     u32                       co_names_len;
     u8                        co_nname;
     u32                       co_kfid;
     // F1 write-behind (LARDER-DESIGN section 12): the per-open-file append-run
     // staging state. wb_lock is a PURE LEAF (only byte copies + state reads
-    // under it -- wire I/O never; nothing else is ever acquired under it).
+    // under it -- wire I/O never; nothing else is ever acquired under it). The
+    // one lock held while it is taken is the holder registry's bucket lock
+    // (section 12.6).
     // The run is the single contiguous byte range [wb_off, wb_off + wb_len)
     // held in wb_buf; wb_base is the append ANCHOR (the file's known current
     // end -- valid iff wb_known, born 0 at create/OTRUNC, advanced by
@@ -227,6 +271,13 @@ struct dev9p_priv {
     u32                       wb_len;       // staged byte count
     u64                       wb_off;       // run start offset
     u64                       wb_base;      // append anchor (valid iff wb_known)
+    // LARDER-DESIGN 12.6 (vote M23): the open's entry while it is the file's
+    // one holder on this client, and its own Spoor for a leg's reference.
+    struct dev9p_wb_reg       wb_reg;
+    struct Spoor             *wb_spoor;
+    // Votes M27, M30a: the sequence of the last lost run of this file the open
+    // has been told of, sampled at open; under the client's wb_loss lock after.
+    u64                       wb_errseq;
 };
 
 // Cached-open bounds (FID-LIFECYCLE section 3.3; the CF-3 bounce-budget class --
@@ -267,6 +318,47 @@ u64 dev9p_wb_budget_used(void);
 // Diagnostics: sleeps a thread no death reaches took waiting out a peer's flush.
 u64 dev9p_wb_flush_sleeps(void);
 
+// Diagnostics: runs another open's operation landed for a file's holder
+// (LARDER-DESIGN 12.6); registry entries now (holders, and closer jobs that
+// took a holder's place); waits a leg took for a run on its way to a closer.
+u64 dev9p_wb_holder_flushes(void);
+u32 dev9p_wb_holders(void);
+u64 dev9p_wb_leg_waits(void);
+// Sleeps those waits took (every leg wait sleeps, a user thread's included).
+u64 dev9p_wb_leg_sleeps(void);
+
+// The holder registry's test hooks (votes M24, M24a): the pins standing on
+// (cl, path) now; a static pin linked or unlinked by hand; a static entry with
+// no holder, as a closer job carrying a run is; and the release a failed test
+// needs, which unlinks every entry and pin of cl and returns how many.
+u32  dev9p_wb_pins(struct p9_client *cl, u64 path);
+void dev9p_wb_test_pin(struct p9_client *cl, u64 path, bool on);
+void dev9p_wb_test_job(struct p9_client *cl, u64 path, bool on);
+// The same entry for a file named by a generation: a holder of another generation
+// registers beside it, so it can stand between two holders.
+void dev9p_wb_test_job_gen(struct p9_client *cl, u64 path, u64 gen, bool on);
+u32  dev9p_wb_test_purge(struct p9_client *cl);
+// A hook run once, on the next leg that found a run held, between its look and
+// its flush, with no lock held; one run once on the next fsync of a plain file,
+// between its leg and its loss report; and a lost run recorded by hand (vote M27).
+void dev9p_wb_test_leg_window(void (*fn)(void *), void *arg);
+void dev9p_wb_test_report_window(void (*fn)(void *), void *arg);
+void dev9p_wb_test_loss(struct p9_client *cl, u64 path, int err);
+void dev9p_wb_test_loss_gen(struct p9_client *cl, u64 path, u64 gen, int err);
+// Close-job allocations to fail from now on (the hand-off's no-job arm); returns
+// the count it replaces.
+u32  dev9p_wb_fail_close_jobs_for_test(u32 n);
+// The runner's release, after every test: the close-job failures, the leg and
+// report windows and the budget bias a failed test left set, cleared; which
+// were, as bits.
+enum {
+    DEV9P_TEST_KNOB_CLOSE_JOB     = 1u << 0,
+    DEV9P_TEST_KNOB_LEG_WINDOW    = 1u << 1,
+    DEV9P_TEST_KNOB_REPORT_WINDOW = 1u << 2,
+    DEV9P_TEST_KNOB_BUDGET        = 1u << 3,
+};
+u32  dev9p_wb_test_release_knobs(void);
+
 // Test-only: bias the wb budget occupancy by +/-n (a signed add). Lets the
 // budget-denial fallback be exercised without minting DEV9P_WB_BUDGET worth
 // of live runs. Balanced add/subtract pairs only; never in production paths.
@@ -288,14 +380,21 @@ void dev9p_init(void);
 // Spoor does NOT clunk root_fid (the caller manages the root fid +
 // client lifecycle).
 //
-// Subsequent walks through this Spoor allocate fresh fids via
-// `p9_client_alloc_fid`; those walk-derived Spoors have
-// `fid_owned = true` and clunk their fids on close.
+// Subsequent walks through this Spoor take fresh fids (p9_client_walk);
+// those walk-derived Spoors have `fid_owned = true` and clunk their
+// fids on close.
 //
 // Returns NULL on:
 //   - client == NULL or not in OPEN state
 //   - SLUB OOM (spoor_alloc or kmalloc)
 struct Spoor *dev9p_attach_client(struct p9_client *client, u32 root_fid);
+
+// ARCH 21.12 part 7: give back this session's kernel fids for a walk about to
+// wait or be refused -- every parked directory fid, then every idle image whose
+// file is on this session -- each Tclunk sent for a Proc that is (`exempt`) or is
+// not exempt; one that cannot be sent goes to `owner`'s closer. c->lock not held;
+// may sleep. Returns how many fids it gave back.
+int dev9p_reclaim(struct p9_client *cl, struct p9_attached *owner, bool exempt);
 
 // Resolve a dev9p-backed Spoor to its (p9_client, 9P fid) -- the Loom
 // submit-time pin (I-30; docs/LOOM.md §8.5) reads these to dispatch an async op

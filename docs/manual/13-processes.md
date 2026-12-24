@@ -29,6 +29,23 @@ memory takes over the whole charge.
 
 ## In Practice
 
+### Start a program
+
+Type its name at the `ut` prompt, with a space and `&` after it to run it in the
+background. When the program cannot start, `ut` prints one line with the name and
+the reason:
+
+```text
+ut: nosuch: no such file or namespace entry
+```
+
+`$status` is then 127 and `$errstr` holds the reason in the form a script can
+test. Check the spelling of the name: `ut` looks for a name without a `/` in
+`/bin`, `/goroot/bin`, `/clade/bin`, `/viv/bin` and `/viv/abin`, in that order,
+and for a name with a `/` only where it points. When the program was to
+read or write a file with `<` or `>` and that file cannot be opened, the line
+names the file, the program does not run, and `$status` is 1.
+
 ### List the processes
 
 Run `ps`. It prints one row per process:
@@ -158,7 +175,10 @@ services. `pool` is the rest, the pages every user process may hold together.
 `ledger` is the same pages as the memory accounts count them, and it reads the same as
 `charged` unless pages are being allocated or freed at that moment. `unpaired` counts the
 times an account's charges and refunds failed to match, and it should stay at 0. Accounts
-limit nothing yet, so neither figure changes what a process may hold.
+limit nothing yet, so neither figure changes what a process may hold. `overrefund` counts
+the times a process's own page, mapping or page-table count was refunded more than it
+held. Such a count stops at 0 rather than going below it, and `overrefund` should read 0
+too.
 
 ### Judge the headroom
 

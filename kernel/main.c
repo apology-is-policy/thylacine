@@ -44,6 +44,7 @@
 #include <thylacine/irqfwd.h>           // irqfwd_init (P4-Ib R9 F142)
 #include <thylacine/joey.h>     // joey_run (P3-F)
 #include <thylacine/mmio_handle.h>      // kobj_mmio_init (P4-Ib)
+#include <thylacine/mycelium.h>
 #include <thylacine/pci_handle.h>       // kobj_pci_init (pci-1b)
 #include <thylacine/dma_handle.h>       // kobj_dma_init (P4-Ic5b1b)
 #include <thylacine/page.h>
@@ -62,6 +63,8 @@
 #include <thylacine/dev.h>
 #include <thylacine/9p_attach.h>  // p9_closer_start (FID-LIFECYCLE section 9)
 #include <thylacine/dev9p.h>
+#include <thylacine/hypha.h>
+#include <thylacine/waterhole.h>
 #include <thylacine/pipe.h>
 #include <thylacine/random.h>  // random_seed_from_virtio (Lazarus W3b), kern_random_seeded
 #include <thylacine/types.h>
@@ -580,6 +583,9 @@ void boot_main(void) {
     // 9P-adjacent registrations; both are post-dev_init since they
     // need spoor_init to have run.
     pipe_init();
+    mycelium_init();
+    hypha_init();
+    waterhole_init();
 
     // P4-F: VirtIO MMIO transport probe. Walks DTB for "virtio,mmio"
     // nodes; maps each MMIO range; reads transport identity. Order:
@@ -948,21 +954,24 @@ void boot_main(void) {
     // EXTINCTION: line is what tools/test-fault.sh checks for.
     fault_test_run();
 
-    // P3-G: enable cross-CPU work-stealing IPIs from ready()/wakeup().
-    // Off during in-kernel tests so they keep their UP-like single-CPU
-    // assumptions; on for /init and beyond so secondaries actually
-    // pick up runnable work instead of sitting in WFI indefinitely.
-    // Closes R5-H F78. See sched.c::sched_notify_idle_peer.
-    sched_set_notify_enabled(true);
-
     // #810: enable preemptive scheduling on secondary CPUs (each arms its own
-    // per-CPU generic timer). Like the notify gate above, this is OFF during
+    // per-CPU generic timer). Like the notify gate below, this is OFF during
     // the UP-like in-kernel tests -- a secondary self-waking on a timer tick
     // and stealing a test thread surfaced as `thread_free of RUNNING thread`
     // in scheduler.preemption_smoke. From here on, every CPU gets the
     // preemptive tick, so a CPU-bound thread on a secondary can no longer
     // monopolize it (the exitgroup boot hang) -- invariants I-8 / I-17.
     smp_enable_secondary_preemption();
+
+    // P3-G: enable cross-CPU work-stealing IPIs from ready()/wakeup().
+    // Off during in-kernel tests so they keep their UP-like single-CPU
+    // assumptions; on for /init and beyond so secondaries actually
+    // pick up runnable work instead of sitting in WFI indefinitely.
+    // Closes R5-H F78. See sched.c::sched_notify_idle_peer. AFTER the
+    // preemption flag above: a push or kick before it could reach a
+    // secondary whose tick is not armed yet, and that thread would run
+    // tickless until it blocked.
+    sched_set_notify_enabled(true);
 
     // P3-F: /init is the first userspace process. v1.0 embedded blob —
     // prints "hello\n" via SYS_PUTS and exits via SYS_EXITS(0). Validates

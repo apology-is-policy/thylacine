@@ -664,7 +664,7 @@ void test_devsrv_accept_lifetime(void) {
     g_accept_owner = proc_stripes(p);
     g_accept_result = NULL;
     g_accept_exited = false;
-    struct Thread *worker = thread_create(kproc(), test_accept_worker);
+    struct Thread *worker = test_kthread_create(test_accept_worker);
     TEST_ASSERT(worker != NULL, "allocate accept worker");
     ready(worker);
     TEST_YIELD_UNTIL_SOFT(test_accept_sleeping(svc));
@@ -673,7 +673,7 @@ void test_devsrv_accept_lifetime(void) {
     // Cleanup before assertions: the actual blocked accepter must observe EOF
     // and release its pin even when an observation above fails.
     srv_proc_exit_notify(p);
-    test_kthread_join_free(worker, &g_accept_exited);
+    TEST_KTHREAD_JOIN(worker, &g_accept_exited);
     bool released = !test_accept_pinned(svc);
     bool ended = g_accept_result == NULL;
     int rebound = post_svc_9p(q, "accept", 6);

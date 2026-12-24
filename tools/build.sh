@@ -332,6 +332,9 @@ sysroot_is_stale() {
 stratum_host_tools_stale() {
     local stratum_src; stratum_src="$(stratum_src_dir)"
     local hb="$BUILD_DIR/host-stratum"
+    # A source that is not Stratum's tree is refused by build_stratum_host_tools, before
+    # anything is dropped for it.
+    stratum_src_ok "$stratum_src" "stratum host tools" 2>/dev/null || return 0
     # Tools configured from a tree that has since moved are not this tree's: with the
     # build dir dropped, the checks below report them missing.
     stratum_build_dir_fits "$hb" "$stratum_src"
@@ -344,7 +347,8 @@ stratum_host_tools_stale() {
     # checks accept -- and with nothing newer in the source tree that
     # state is otherwise STUCK as "fresh" until someone hand-deletes it.
     [[ -f "$hb/.complete" ]] || return 0
-    if [[ -n "$(find "$stratum_src/src" "$stratum_src/include" \
+    # third_party/ is compiled into the tools too (BLAKE3, xxHash, its CMakeLists).
+    if [[ -n "$(find "$stratum_src/src" "$stratum_src/include" "$stratum_src/third_party" \
                      "$stratum_src/CMakeLists.txt" -newer "$sd" 2>/dev/null)" ]]; then
         return 0
     fi
@@ -393,6 +397,16 @@ build_kernel() {
         || { echo "==> kernel test registry check FAILED -- register the test in" >&2
              echo "    kernel/test/test.c's g_tests and test_registry.h" >&2
              exit 1; }
+    # A test_dying slot is on the runner's list for the boot and read after
+    # every test, so it must have static storage; the harness cannot tell a
+    # stack slot at run time (the boot thread's stack has no Thread bounds).
+    # Textual, fatal, self-testing.
+    echo "==> test_dying slot check"
+    python3 "$REPO_ROOT/tools/check-test-dying-slots.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-test-dying-slots.py" \
+        || { echo "==> test_dying slot check FAILED -- a slot is a file-scope static, and" >&2
+             echo "    test_dying_start takes &<that slot> (kernel/test/test.h)" >&2
+             exit 1; }
     # A raw acquire or release of a lock that defers hook walks compiles and
     # passes, and loses the walks it should have run (the corona join merged
     # eighteen such sites without a conflict). Textual, fatal, self-testing.
@@ -401,6 +415,24 @@ build_kernel() {
         && python3 "$REPO_ROOT/tools/check-lock-helpers.py" \
         || { echo "==> deferring-lock helper check FAILED -- take the lock through its helper" >&2
              echo "    (client_lock, dpl_lock, proc_table_lock_acquire)" >&2
+             exit 1; }
+    # A plain volatile access to device memory leaves the instruction form to
+    # the compiler, and a hypervisor cannot emulate a writeback form (QEMU's
+    # HVF backend asserts, KVM refuses). Textual, fatal, self-testing.
+    echo "==> device-access form check"
+    python3 "$REPO_ROOT/tools/check-mmio-forms.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-mmio-forms.py" --root "$REPO_ROOT" \
+        || { echo "==> device-access form check FAILED -- reach device memory through" >&2
+             echo "    io_read*/io_write* (arch/arm64/mmio.h)" >&2
+             exit 1; }
+    # The fid table's cap is Stratum's STM_9P_MAX_FIDS (ARCH 21.12 part 3),
+    # compared with Stratum's header rather than copied. Textual, fatal,
+    # self-testing.
+    echo "==> fid table cap check"
+    python3 "$REPO_ROOT/tools/check-fid-cap.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-fid-cap.py" --stratum "$(stratum_src_dir)" \
+        || { echo "==> fid table cap check FAILED -- P9_SESSION_FIDS_MAX must equal" >&2
+             echo "    Stratum's STM_9P_MAX_FIDS (include/stratum/9p.h)" >&2
              exit 1; }
     echo "==> Kernel built: $KERNEL_BUILD/thylacine.elf"
     ledger "kernel ELF: BUILT ($build_type, sanitize='${sanitize_cmake:-none}', tests=$kernel_tests)"
@@ -530,6 +562,53 @@ phdr = struct.pack('<IIQQQQQQ', 1, 7, 0, 0x400000, 0x400000, 120, 120, 0x1000)
 open(sys.argv[1], 'wb').write(ehdr + phdr)
 PY
     chmod 0755 "$1"
+}
+
+# TEST_LEVERS (BUILD-CONFIG-DESIGN.md 4.2, vote 136, #880): the display stack's
+# test levers live behind each crate's `test-mode` feature, and each binary says
+# TEST_LEVER_LINE at startup from code under that feature.
+TEST_LEVER_BINS=(tapestryd halcyond lictor)
+TEST_LEVER_LINE="test levers compiled in"
+
+test_levers_resolved() {
+    case "${THYLACINE_TEST_LEVERS:-1}" in
+        1|0) echo "${THYLACINE_TEST_LEVERS:-1}" ;;
+        *) echo "THYLACINE_TEST_LEVERS must be 0 or 1" >&2; return 1 ;;
+    esac
+}
+
+# test_levers_verdict <dir> <where> <require>: judge the lever binaries in <dir>
+# by content, both ways -- a stripped build that still carries the line did not
+# strip, and a default build that lacks it would make the stripped build's
+# absence prove nothing. <require>=1: a missing binary fails (it was just
+# built); 0: a missing binary is skipped (an image may stage none).
+test_levers_verdict() {
+    local dir=$1 where=$2 require=$3 levers lb lf
+    levers=$(test_levers_resolved) || return 1
+    for lb in "${TEST_LEVER_BINS[@]}"; do
+        lf="$dir/$lb"
+        if [[ ! -f "$lf" ]]; then
+            if (( require )); then echo "TEST_LEVERS: $lf was not built" >&2; return 1; fi
+            continue
+        fi
+        if grep -a -q -F "$TEST_LEVER_LINE" "$lf"; then
+            if (( levers == 0 )); then
+                echo "TEST_LEVERS=n: $lb ($where) still carries '$TEST_LEVER_LINE' -- the strip did not take" >&2; return 1
+            fi
+        elif (( levers == 1 )); then
+            echo "TEST_LEVERS=y: $lb ($where) lacks '$TEST_LEVER_LINE' -- the production check would prove nothing" >&2; return 1
+        fi
+    done
+}
+
+# test_mode_packages <cargo selection + feature args...>: the packages cargo's
+# resolver turns `test-mode` on for in that one invocation, space-separated.
+test_mode_packages() {
+    local tree
+    tree=$( cd "$REPO_ROOT/usr" && cargo tree --target "$USR_RS_TARGET" "$@" -e normal,build \
+                --prefix none -f '{p}|{f}' ) || { echo "TEST_LEVERS: cargo tree failed ($*)" >&2; return 1; }
+    awk -F'|' '{ sub(/ \(\*\)$/, "", $2); n = split($2, f, ","); for (i = 1; i <= n; i++) if (f[i] == "test-mode") { split($1, p, " "); print p[1] } }' \
+        <<<"$tree" | sort -u | tr '\n' ' '
 }
 
 build_ramfs() {
@@ -665,7 +744,7 @@ EOF
     # P4-Ia2: copy any built Rust-side userspace binaries from
     # build/usr-rs/<target>/release/. Same curation discipline.
     # Binary name = crate's [[bin]] name = directory under usr/.
-    local usr_rs_bins=( "hello-rs" "mmio-probe" "irq-probe" "virtio-blk-probe" "virtio-blk-rw" "virtio-net-probe" "virtio-net-arp" "virtio-net-loop" "netdev-driver" "netd" "nocturned" "nocturne-probe" "nocturne-vol" "nocturne-vol-probe" "nocturne-tap-probe" "nocturne-capture-probe" "ring-voice-probe" "lictor" "tapestryd" "tapestry-demo" "tapestry-battery" "aurora" "halcyon" "halcyond" "view" "gallery" "manual" "lantern" "warden" "menagerie-probe" "crash-probe" "virtio-mmio-source" "virtio-input" "virtio-gpu" "irq-bench" "corvus" "ptyfs" "pty-probe" "diorama" "diorama-probe" "viv" "viv-probe" "viv-pheno-probe" "ptyhost" "jc-probe" "susp-mask-child" "alloc-smoke" "protect-probe" "protect-guard-child" "bus-probe-child" "capacity-probe" "srvfull-probe" "heap-probe" "burrow-torture" "u-test" "u-redir-test" "u-builtin-test" "u-readdir-test" "u-glob-test" "u-subst-test" "u-repl-test" "u-6-test" "u-job-test" "u-7-test" "argv-smoke" "exec-probe" "fork-probe" "coreutil-smoke" "fs-mut-smoke" "symlink-probe" "echo" "cat" "wc" "head" "tail" "true" "false" "seq" "sort" "uniq" "tr" "cut" "grep" "ls" "ps" "stat" "chmod" "clear" "mkdir" "rmdir" "rm" "touch" "cp" "mv" "tee" "basename" "dirname" "pwd" "sleep" "hexdump" "cmp" "yes" "realpath" "which" "env" "uname" "ns" "pelt" "qid" "realm" "ipconfig" "netstat" "nslookup" "ping" "nc" "dial" "con" "tcpproxy" "id" "whoami" "date" "aurora-push" "pipe-src" "pipe-sink" "legate-prover" "imperium-probe" "imperium" "jit-prover" "login" "ut" "nora" "prowl" "quarry" "loom-smoke" "loom-stress" "loom-bench" "loom-fixture" "loom-native-probe" "loom-death-probe" "debug-child" "debug-probe" "stack-child" "stack-probe" "hwbp-verify" "parley-echo" "parley-probe" "lsp-probe" "ambush-probe" "dap-probe" "cpubench" "fsbench" "net-echo" "netperf" "tlsperf" "sntp" "tls-smoke" "https" "curl" "wget" "httpd" "nettest" "weft-bench" "warp-prove" "haul" "kaua-term" "kaua-term-probe" "caps-probe" )
+    local usr_rs_bins=( "hello-rs" "mmio-probe" "irq-probe" "virtio-blk-probe" "virtio-blk-rw" "virtio-net-probe" "virtio-net-arp" "virtio-net-loop" "netdev-driver" "netd" "nocturned" "virtio-serial" "mac-line-probe" "newns" "nocturne-probe" "nocturne-vol" "nocturne-vol-probe" "nocturne-tap-probe" "nocturne-capture-probe" "ring-voice-probe" "lictor" "tapestryd" "tapestry-demo" "tapestry-battery" "aurora" "halcyon" "halcyond" "view" "view-decode" "gallery" "manual" "lantern" "warden" "menagerie-probe" "crash-probe" "virtio-mmio-source" "virtio-input" "virtio-gpu" "irq-bench" "corvus" "ptyfs" "pty-probe" "diorama" "diorama-probe" "viv" "viv-probe" "viv-pheno-probe" "ptyhost" "jc-probe" "susp-mask-child" "alloc-smoke" "protect-probe" "protect-guard-child" "bus-probe-child" "capacity-probe" "srvfull-probe" "heap-probe" "burrow-torture" "u-test" "u-redir-test" "u-builtin-test" "u-readdir-test" "u-glob-test" "u-subst-test" "u-repl-test" "u-6-test" "u-job-test" "u-7-test" "argv-smoke" "exec-probe" "fork-probe" "mycelium-probe" "coreutil-smoke" "fs-mut-smoke" "symlink-probe" "echo" "cat" "wc" "head" "tail" "true" "false" "seq" "sort" "uniq" "tr" "cut" "grep" "ls" "ps" "stat" "chmod" "clear" "mkdir" "rmdir" "rm" "touch" "cp" "mv" "tee" "basename" "dirname" "pwd" "sleep" "hexdump" "cmp" "yes" "realpath" "which" "env" "uname" "ns" "pelt" "qid" "realm" "ipconfig" "netstat" "nslookup" "ping" "nc" "dial" "con" "tcpproxy" "id" "whoami" "date" "aurora-push" "pipe-src" "pipe-sink" "legate-prover" "imperium-probe" "imperium" "jit-prover" "login" "ut" "nora" "prowl" "quarry" "loom-smoke" "loom-stress" "loom-bench" "loom-fixture" "loom-native-probe" "loom-death-probe" "debug-child" "debug-probe" "stack-child" "stack-probe" "hwbp-verify" "parley-echo" "parley-probe" "lsp-probe" "ambush-probe" "dap-probe" "cpubench" "fsbench" "net-echo" "netperf" "tlsperf" "sntp" "tls-smoke" "https" "curl" "wget" "httpd" "nettest" "weft-bench" "warp-prove" "haul" "kaua-term" "kaua-term-probe" "caps-probe" )
     local rs_release="$USR_RS_BUILD/$USR_RS_TARGET/release"
     for bin in "${usr_rs_bins[@]}"; do
         local src="$rs_release/$bin"
@@ -674,6 +753,9 @@ EOF
             chmod 0755 "$ramfs_bin/$bin"
         fi
     done
+    # At the consumer too: `build.sh ramfs`, or a host that skipped the Rust
+    # build, stages whatever an earlier build left in $rs_release.
+    test_levers_verdict "$ramfs_bin" "staged in the ramfs; rebuild userspace under this config" 0 || exit 1
 
     # Warp V-3b-3a (WARP-V3-DESIGN section 0.14): the Mesa Venus vn_renderer
     # backend loader-less ICD proof. A pouch/musl static ET_EXEC cross-built by
@@ -793,7 +875,7 @@ EOF
     # build_rust_progs, staged into $pouch_progs like the pouch binaries). The
     # -f guard in the copy loop below stages nothing when build_rust_progs
     # self-skipped off the track-R box, so this entry is inert there.
-    local pouch_bins=( "pouch-hello" "pouch-hello-stdio" "pouch-hello-printf" "pouch-hello-malloc" "pouch-hello-mallocng-torture" "pouch-hello-threads" "pouch-hello-exitgroup" "pouch-hello-poll" "pouch-hello-getrandom" "pouch-hello-sockets" "pouch-hello-net" "pouch-hello-signals" "pouch-hello-sodium" "pouch-hello-argv" "pouch-hello-fault" "pouch-hello-pty" "pouch-hello-fopen" "pouch-hello-fd" "pouch-hello-links" "pouch-hello-times" "pouch-hello-tz" "pouch-hello-locks" "pouch-hello-fs" "pouch-hello-env" "pouch-hello-spawn" "pouch-hello-susp" "pouch-hello-reentry" "pouch-hello-identity" "pouch-hello-mem" "pouch-hello-guard" "pouch-hello-jitthunk" "pouch-hello-descriptor-ops" "pouch-hello-dup2-self" "pouch-hello-handle-query" "pouch-hello-spawn-actions" "pouch-hello-dlopen" "pouch-hello-cxx" "sdl-probe" "sdl-audio-probe" "tyr-quake" "tyr-glquake" "make" "r1hello" )
+    local pouch_bins=( "pouch-hello" "pouch-hello-stdio" "pouch-hello-printf" "pouch-hello-malloc" "pouch-hello-mallocng-torture" "pouch-hello-threads" "pouch-hello-exitgroup" "pouch-hello-poll" "pouch-hello-getrandom" "pouch-hello-sockets" "pouch-hello-net" "pouch-hello-signals" "pouch-hello-sodium" "pouch-hello-argv" "pouch-hello-fault" "pouch-hello-pty" "pouch-hello-fopen" "pouch-hello-fd" "pouch-hello-links" "pouch-hello-times" "pouch-hello-tz" "pouch-hello-locks" "pouch-hello-pair" "pouch-hello-fs" "pouch-hello-env" "pouch-hello-spawn" "pouch-hello-susp" "pouch-hello-reentry" "pouch-hello-identity" "pouch-hello-mem" "pouch-hello-guard" "pouch-hello-jitthunk" "pouch-hello-descriptor-ops" "pouch-hello-dup2-self" "pouch-hello-handle-query" "pouch-hello-spawn-actions" "pouch-hello-fdfull" "pouch-hello-dlopen" "pouch-hello-cxx" "sdl-probe" "sdl-audio-probe" "tyr-quake" "tyr-glquake" "make" "r1hello" )
     local pouch_progs="$BUILD_DIR/pouch/progs"
     # DX-2 (Cryptid): dosbox-x (17.6 MB) is DEFAULT-ON (operator direction
     # 2026-09-03; mirrors build_go_goroot's opt-out). THYLACINE_BAKE_DOSBOX=0
@@ -817,7 +899,11 @@ EOF
     # three must reach the archive (mkcpio --require below), and joey fails
     # a boot that ships the prover without its loader.
     local dynbin
-    local cpio_require=( --require bin/joey )
+    # joey spawns bin/stratumd from this archive to mount the root, so an archive
+    # without it cannot boot -- and the copy below is quiet when the binary is
+    # absent (a sysroot rebuild empties build/pouch; `ramfs` and `go-probes` bake
+    # without building stratumd). Required, so such a bake fails here instead.
+    local cpio_require=( --require bin/joey --require bin/stratumd )
     if [[ -f "$BUILD_DIR/sysroot/lib/libc.so" ]]; then
         cpio_require+=( --require lib/libc.so --require lib/libdlprobe.so
                         --require bin/pouch-hello-dlopen )
@@ -948,6 +1034,13 @@ DOSBOXCONF
              echo "    CLAUDE.md's condensed table must carry the same rows" >&2
              exit 1; }
 
+    # A pipe in a row's text, or a blank line inside a table, hides the rest of the
+    # row when the page is rendered, and an editor shows nothing wrong.
+    echo "==> document table check (every cell of a scripture table renders)"
+    bash "$REPO_ROOT/tools/check-doc-tables.sh" \
+        || { echo "==> document table check FAILED -- see tools/check-doc-tables.sh" >&2
+             exit 1; }
+
     # A scenario needle reading across two console writes misses when another
     # process's line lands between them, and the gate reports the wrong failure.
     echo "==> console line check (a needle reads one write)"
@@ -961,6 +1054,33 @@ DOSBOXCONF
     python3 "$REPO_ROOT/tools/check-expect-forms.py" --self-test \
         && python3 "$REPO_ROOT/tools/check-expect-forms.py" --root "$REPO_ROOT" \
         || { echo "==> expect form check FAILED -- see tools/check-expect-forms.py" >&2
+             exit 1; }
+
+    # The scenarios that read the glass take the trusted screen's ground colour
+    # from the renderer's source; a reworded declaration fails them minutes in.
+    echo "==> trusted ground check (the glass scenarios can read lictor's colour)"
+    python3 "$REPO_ROOT/tools/interactive/sak_glass.py" "$REPO_ROOT/usr/lictor/src/render.rs" \
+        || { echo "==> trusted ground check FAILED -- tools/interactive/sak_glass.py" \
+                  "finds no BG in usr/lictor/src/render.rs" >&2
+             exit 1; }
+
+    # libthyla-rs runs on no host, so its errno tables are checked here: each
+    # variant's errno decodes back to it, and each has a text.
+    echo "==> libthyla-rs errno tables (err.rs encode, decode and text agree)"
+    python3 "$REPO_ROOT/tools/check-err-rs.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-err-rs.py" --root "$REPO_ROOT" \
+        || { echo "==> errno table check FAILED -- see tools/check-err-rs.py" >&2
+             exit 1; }
+
+    # joey's stratumd drain reader must never write to the console: an IM-1
+    # episode would park it, and stratumd would block on its full pipe. joey's
+    # boot selftest runs while joey still owns the console, so it cannot see
+    # that; this reads the built joey. Fatal, self-testing, about a second.
+    echo "==> drain reader check (joey's reader cannot reach a console write)"
+    python3 "$REPO_ROOT/tools/check-drain-reader.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-drain-reader.py" --root "$REPO_ROOT" \
+               --elf "$USR_BUILD/joey/joey" --objdump "$LLVM_PREFIX/bin/llvm-objdump" \
+        || { echo "==> drain reader check FAILED -- see tools/check-drain-reader.py" >&2
              exit 1; }
 
     # ERRORS.md principle 6: a syscall argument that does not fit is refused,
@@ -980,6 +1100,20 @@ DOSBOXCONF
         && python3 "$REPO_ROOT/tools/check-audit-rows.py" \
         || { echo "==> audit-trigger row check FAILED -- a row is duplicated, or an" >&2
              echo "    unpushed merge dropped one and this tree still lacks it" >&2
+             exit 1; }
+
+    # The kernel suite's skip verdict (vote 17), on the host: the bootargs
+    # run-vm.sh declares for each launcher configuration against the skips
+    # test.sh's skip block lets pass. Nothing ran it, and it went stale for
+    # nine days (OPEN-BUGS 2026-11-19T07:17Z); operator vote M39 put it here.
+    # It runs a copy of run-vm.sh in a scratch tree under a stand-in QEMU, so
+    # it never touches a boot from this tree. Fatal, about 7 s.
+    echo "==> skip verdict check (run-vm.sh's declarations against test.sh's skip block)"
+    python3 "$REPO_ROOT/tools/test-skip-verdict.py" --logs "$BUILD_DIR/skip-verdict" \
+        > "$BUILD_DIR/skip-verdict.log" 2>&1 \
+        || { tail -20 "$BUILD_DIR/skip-verdict.log" >&2
+             echo "==> skip verdict check FAILED -- see tools/test-skip-verdict.py" >&2
+             echo "    and $BUILD_DIR/skip-verdict.log" >&2
              exit 1; }
 }
 
@@ -1327,6 +1461,84 @@ emit_corvus_recovery_header() {
     ledger "system recovery phrase header: GENERATED ($CORVUS_RECOVERY_HEADER; seed=${CORVUS_SYSTEM_RECOVERY_SEED:-corvus-mint default})"
 }
 
+# The userspace Rust workspace (cargo), and the TEST_LEVERS strip and its two
+# checks. Its own function so tools/test-test-levers.py can drive it against a
+# stub cargo.
+build_userspace_rust() {
+    echo "==> Building userspace Rust (target=$USR_RS_TARGET, dir=$USR_RS_BUILD)"
+    # TEST_LEVERS=n (BUILD-CONFIG-DESIGN.md 4.2): the workspace build
+    # leaves out the lever crates, which take test-mode by default, and
+    # one stripped invocation builds them without it. Leaving them out
+    # matters for the crates that stay: resolver 2 unifies a shared
+    # dependency's features across one invocation, so building lictor
+    # (or tapestryd, whose test-mode turns lictor's on) with its defaults
+    # would hand corvus and caps-probe a test-mode lictor library that no
+    # by-content check of theirs can see.
+    local levers lb
+    levers=$(test_levers_resolved) || return 1
+    local ws_sel=() strip_sel=() hi_features=()
+    local strip_features=tapestryd/guest,halcyond/guest,lictor/backend
+    if (( levers == 0 )); then
+        ws_sel=(--workspace)
+        for lb in "${TEST_LEVER_BINS[@]}"; do ws_sel+=(--exclude "$lb"); strip_sel+=(-p "$lb"); done
+    fi
+    case "${THYLACINE_INTERACTION_QUALIFICATION:-0}" in
+        0) ;;
+        1) if (( levers == 1 )); then hi_features=(--features halcyond/interaction-qualification)
+           else strip_features+=,halcyond/interaction-qualification; fi
+           echo "==> Halcyon interaction qualification ENABLED (not a release default)" ;;
+        *) echo "THYLACINE_INTERACTION_QUALIFICATION must be 0 or 1" >&2; return 1 ;;
+    esac
+    case "${THYLACINE_READINESS_QUALIFICATION:-0}" in
+        0) ;;
+        1) if (( levers == 0 )); then
+               echo "THYLACINE_READINESS_QUALIFICATION=1 cannot combine with THYLACINE_TEST_LEVERS=0: the readiness probe puts libthyla-rs's test hooks in every binary" >&2
+               return 1
+           fi
+           hi_features+=(--features kaua-term-probe/readiness-qualification)
+           echo "==> Native readiness qualification probe ENABLED (libthyla-rs test hooks in every binary; not a release default)" ;;
+        *) echo "THYLACINE_READINESS_QUALIFICATION must be 0 or 1" >&2; return 1 ;;
+    esac
+    # Cargo's own resolver says which crates get test-mode, both ways: none
+    # in either stripped invocation, and in the default build every lever
+    # crate -- including lictor when it is NOT selected, so the check is
+    # shown to see a test-mode that reaches a crate only through another
+    # one's features (tapestryd's turns lictor's on), which is how a
+    # workspace build would hand corvus and caps-probe a test-mode lictor.
+    local tm_pkgs
+    tm_pkgs=" $(test_mode_packages ${ws_sel[@]+"${ws_sel[@]}"} ${hi_features[@]+"${hi_features[@]}"})" || return 1
+    if (( levers == 0 )); then
+        tm_pkgs+="$(test_mode_packages "${strip_sel[@]}" --no-default-features --features "$strip_features")" || return 1
+        if [[ -n "${tm_pkgs// /}" ]]; then
+            echo "TEST_LEVERS=n: cargo resolves test-mode on for:$tm_pkgs" >&2; return 1
+        fi
+    else
+        for lb in "${TEST_LEVER_BINS[@]}"; do
+            if [[ "$tm_pkgs " != *" $lb "* ]]; then
+                echo "TEST_LEVERS=y: cargo does not resolve test-mode on for $lb (got:$tm_pkgs) -- the TEST_LEVERS=n check would prove nothing" >&2; return 1
+            fi
+        done
+        tm_pkgs=" $(test_mode_packages --workspace --exclude lictor ${hi_features[@]+"${hi_features[@]}"})" || return 1
+        if [[ "$tm_pkgs " != *" lictor "* ]]; then
+            echo "TEST_LEVERS=y: cargo does not resolve test-mode on for lictor as a dependency (got:$tm_pkgs) -- the TEST_LEVERS=n check would not see it reach corvus or caps-probe" >&2; return 1
+        fi
+    fi
+    ( cd "$REPO_ROOT/usr" && cargo build --release $verbose ${ws_sel[@]+"${ws_sel[@]}"} ${hi_features[@]+"${hi_features[@]}"} ) || return 1
+    if (( levers == 0 )); then
+        echo "==> Stripping the test levers (TEST_LEVERS=n): ${TEST_LEVER_BINS[*]} without test-mode"
+        ( cd "$REPO_ROOT/usr" && cargo build --release $verbose "${strip_sel[@]}" \
+              --no-default-features --features "$strip_features" ) || return 1
+    fi
+    test_levers_verdict "$USR_RS_BUILD/$USR_RS_TARGET/release" "built" 1 || return 1
+    if (( levers == 1 )); then
+        ledger "test levers: COMPILED IN (TEST_LEVERS=y; ${TEST_LEVER_BINS[*]} each carry '$TEST_LEVER_LINE'; cargo resolves test-mode on for each)"
+    else
+        ledger "test levers: STRIPPED (TEST_LEVERS=n; none of ${TEST_LEVER_BINS[*]} carries '$TEST_LEVER_LINE'; cargo resolves test-mode on for no crate)"
+    fi
+    echo "==> Userspace Rust built under $USR_RS_BUILD"
+    ls -la "$USR_RS_BUILD/$USR_RS_TARGET/release/hello-rs" 2>/dev/null || true
+}
+
 build_userspace() {
     # A-5c-c: the generated recovery-phrase header must exist before joey compiles.
     emit_corvus_recovery_header
@@ -1354,23 +1566,7 @@ build_userspace() {
     local rs_targets
     rs_targets=$(rustup target list --installed 2>/dev/null || true)
     if grep -q "^$USR_RS_TARGET$" <<<"$rs_targets"; then
-        echo "==> Building userspace Rust (target=$USR_RS_TARGET, dir=$USR_RS_BUILD)"
-        local hi_features=()
-        case "${THYLACINE_INTERACTION_QUALIFICATION:-0}" in
-            0) ;;
-            1) hi_features=(--features halcyond/interaction-qualification)
-               echo "==> Halcyon interaction qualification ENABLED (not a release default)" ;;
-            *) echo "THYLACINE_INTERACTION_QUALIFICATION must be 0 or 1" >&2; return 1 ;;
-        esac
-        case "${THYLACINE_READINESS_QUALIFICATION:-0}" in
-            0) ;;
-            1) hi_features+=(--features kaua-term-probe/readiness-qualification)
-               echo "==> Native readiness qualification probe ENABLED (libthyla-rs test hooks in every binary; not a release default)" ;;
-            *) echo "THYLACINE_READINESS_QUALIFICATION must be 0 or 1" >&2; return 1 ;;
-        esac
-        ( cd "$REPO_ROOT/usr" && cargo build --release $verbose ${hi_features[@]+"${hi_features[@]}"} )
-        echo "==> Userspace Rust built under $USR_RS_BUILD"
-        ls -la "$USR_RS_BUILD/$USR_RS_TARGET/release/hello-rs" 2>/dev/null || true
+        build_userspace_rust
     else
         echo "==> Skipping userspace Rust: rustup target $USR_RS_TARGET not installed."
         echo "    Install via: rustup target add $USR_RS_TARGET"
@@ -3482,11 +3678,7 @@ build_stratumd() {
     local toolchain="$REPO_ROOT/cmake/Toolchain-aarch64-pouch.cmake"
     local readelf="$LLVM_PREFIX/bin/llvm-readelf"
 
-    if [[ ! -d "$stratum_src" ]]; then
-        echo "==> stratumd: source tree not found at $stratum_src" >&2
-        echo "    override with STRATUM_SRC=/path/to/stratum" >&2
-        exit 1
-    fi
+    stratum_src_ok "$stratum_src" stratumd || exit 1
     if [[ ! -f "$stratum_src/CMakeLists.txt" ]]; then
         echo "==> stratumd: $stratum_src/CMakeLists.txt missing" >&2
         exit 1
@@ -3590,11 +3782,7 @@ build_stratum_host_tools() {
     local stratumd_bin="$host_build/src/cmd/stratumd/stratumd"
     local stratum_fs_bin="$host_build/src/cmd/stratum-fs/stratum-fs"
 
-    if [[ ! -d "$stratum_src" ]]; then
-        echo "==> stratum host tools: source tree not found at $stratum_src" >&2
-        echo "    override with STRATUM_SRC=/path/to/stratum" >&2
-        exit 1
-    fi
+    stratum_src_ok "$stratum_src" "stratum host tools" || exit 1
 
     echo "==> building stratum host tools (mkfs + stratumd + stratum-fs) from $stratum_src"
     stratum_build_dir_fits "$host_build" "$stratum_src"
@@ -3684,11 +3872,6 @@ build_stratum_pool_fixture() {
     # source file is newer than the built stratumd (stratum_host_tools_stale).
     local host_stratumd="$host_build/src/cmd/stratumd/stratumd"
     local host_stratum_fs="$host_build/src/cmd/stratum-fs/stratum-fs"
-    if stratum_host_tools_stale; then
-        build_stratum_host_tools
-    fi
-
-    mkdir -p "$fixtures"
 
     # PRESERVE mode: if THYLACINE_MKFS_PRESERVE=1 AND both files
     # already exist, skip regeneration entirely. The bytes from the
@@ -3697,13 +3880,21 @@ build_stratum_pool_fixture() {
     # pins UUIDs but not the libsodium-randomized keyfile + per-run
     # nonces). Use case: after a build that triggers a content-
     # sensitive bug, save pool.img + system.key and re-run with
-    # PRESERVE=1 to get byte-perfect reproduction.
+    # PRESERVE=1 to get byte-perfect reproduction. It runs no host
+    # tool, so it is decided before they are checked and needs no
+    # Stratum source.
     if [[ "${THYLACINE_MKFS_PRESERVE:-0}" == "1" ]] \
         && [[ -f "$pool_img" ]] && [[ -f "$keyfile" ]]; then
         echo "==> stratum pool fixture: PRESERVED (THYLACINE_MKFS_PRESERVE=1; $(wc -c < "$pool_img" | tr -d ' ') bytes pool.img, $(wc -c < "$keyfile" | tr -d ' ') bytes system.key from prior build)"
         ledger "pool.img + system.key: PRESERVED (THYLACINE_MKFS_PRESERVE=1; the existing key is kept -- rebuild the ramfs to re-bake it)"
         return 0
     fi
+
+    if stratum_host_tools_stale; then
+        build_stratum_host_tools
+    fi
+
+    mkdir -p "$fixtures"
 
     # SEED mode: if THYLACINE_MKFS_SEED is set, pass it through to
     # stratum-mkfs's --seed flag. Pins UUID derivation across runs
@@ -5193,7 +5384,7 @@ build_pouch_progs() {
     rm -f "$progs_out"/pouch-hello*.o "$progs_out"/pouch-hello*
 
     local prog
-    for prog in pouch-hello pouch-hello-stdio pouch-hello-printf pouch-hello-malloc pouch-hello-mallocng-torture pouch-hello-threads pouch-hello-exitgroup pouch-hello-poll pouch-hello-getrandom pouch-hello-sockets pouch-hello-net pouch-hello-signals pouch-hello-sodium pouch-hello-argv pouch-hello-fault pouch-hello-pty pouch-hello-fopen pouch-hello-fd pouch-hello-links pouch-hello-times pouch-hello-tz pouch-hello-locks pouch-hello-fs pouch-hello-env pouch-hello-spawn pouch-hello-susp pouch-hello-reentry pouch-hello-identity pouch-hello-mem pouch-hello-guard pouch-hello-jitthunk pouch-hello-descriptor-ops pouch-hello-dup2-self pouch-hello-handle-query pouch-hello-spawn-actions; do
+    for prog in pouch-hello pouch-hello-stdio pouch-hello-printf pouch-hello-malloc pouch-hello-mallocng-torture pouch-hello-threads pouch-hello-exitgroup pouch-hello-poll pouch-hello-getrandom pouch-hello-sockets pouch-hello-net pouch-hello-signals pouch-hello-sodium pouch-hello-argv pouch-hello-fault pouch-hello-pty pouch-hello-fopen pouch-hello-fd pouch-hello-links pouch-hello-times pouch-hello-tz pouch-hello-locks pouch-hello-pair pouch-hello-fs pouch-hello-env pouch-hello-spawn pouch-hello-susp pouch-hello-reentry pouch-hello-identity pouch-hello-mem pouch-hello-guard pouch-hello-jitthunk pouch-hello-descriptor-ops pouch-hello-dup2-self pouch-hello-handle-query pouch-hello-spawn-actions pouch-hello-fdfull; do
         echo "==> pouch prog: $prog"
         # 1. compile (clang). -nostdinc + -isystem: pouch owns the include
         #    path. -fno-pie: non-PIC codegen for a fixed-address ET_EXEC.
@@ -8432,7 +8623,7 @@ stage_clade() {
         echo "    clade stage: no osmesa-prove at $BUILD_DIR/clade/gl/ -- staging without it (CL-7b GL gate will skip)"
     fi
     # Warp-3: the triangle-on-the-GPU gate binary, on the same optional +
-    # announced terms. It only ever PASSES on a virgl host (thyla-gl); on
+    # announced terms. It only ever PASSES on a virgl host (thyla-pi); on
     # a 2D box it SKIPs itself, so staging it everywhere costs nothing
     # but the bytes.
     if [[ -f "$BUILD_DIR/clade/gl/virgl-prove" ]]; then
@@ -8754,6 +8945,14 @@ python3 "$REPO_ROOT/tools/check-flag-words.py" \
 
 # The free-space floor, before any target writes; `clean` frees space.
 [[ "$target" == clean ]] || disk_floor_check "target '$target'"
+
+# A target that always builds stratumd refuses a source that is not Stratum's tree
+# here, before the kernel and userspace steps run (and before a sysroot rebuild can
+# empty build/pouch) for a build that cannot finish. `pool` refuses on its own path,
+# which PRESERVE skips.
+case "$target" in
+    kernel|all|stratumd) stratum_src_ok "$(stratum_src_dir)" build.sh || exit 1 ;;
+esac
 
 # The memory-protection bits cross the syscall boundary as raw values, and each
 # userspace mirror pins its own literals rather than deriving them: a bit added

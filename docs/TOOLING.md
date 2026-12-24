@@ -92,7 +92,7 @@ was added, re-wedging #70 under TCG. Membership is tested against `"1"`, not wit
 turn this *off* dead on arrival — the same defect this arc found in
 `NP3_HOSTPORT`.
 
-**`-cpu max`** is preferred over `-cpu cortex-a76` for the TCG compat reference: it exposes every ARMv8.5+ extension QEMU emulates (PAC, MTE, BTI, LSE, SVE), which the hardening stack relies on per `ARCHITECTURE.md §24`. Under HVF the guest sees the host CPU via `-cpu host` (Apple cores: LSE+PAC+BTI, no RNDR — the kernel CSPRNG seeds from virtio-rng instead, Lazarus W3). For Pi 5 hardware testing, the actual Pi 5 CPU (Cortex-A76, ARMv8.2) provides PAC+LSE but not MTE/BTI; the kernel detects and adapts at boot.
+**`-cpu max`** is preferred over `-cpu cortex-a76` for the TCG compat reference: it exposes every ARMv8.5+ extension QEMU emulates (PAC, MTE, BTI, LSE, SVE), which the hardening stack relies on per `ARCHITECTURE.md §24`. Under HVF the guest sees the host CPU via `-cpu host` (measured on the M2, 2026-11-10: LSE+PAC, **no BTI** -- HVF reports `ID_AA64PFR1_EL1 = 0` and the banner reads `features: PAC,LSE,CRC32`; no RNDR — the kernel CSPRNG seeds from virtio-rng instead, Lazarus W3). For Pi 5 hardware testing, the actual Pi 5 CPU (Cortex-A76, ARMv8.2) provides PAC+LSE but not MTE/BTI; the kernel detects and adapts at boot.
 
 **Flags to add as phases progress:**
 
@@ -129,6 +129,13 @@ context with NO listener and no readback: nothing can look at it
 (no screendump, no VNC), so it is the measurement lane for the guest's
 own present costs and only that (`WARP_DISPLAY=dbus-gl
 tools/warp-host.sh decomp gl`). Both drop `gpu-mmio0` like `vnc:N`.
+`=dbus` (`-display dbus,p2p=on`, no GL) is the display a client attaches
+to: the Mac app (`macrunner/app`, `docs/MAC-RUNNER.md` 4.2) or a probe
+hands QEMU one end of a socket pair over QMP (`getfd` + `add_client`) and
+registers a listener on console 0; the scanout is the guest's 2D
+resource, so QMP `screendump` reads the same picture. `=app` is that
+backend as the gpu deployment (`thylacine.display=gpu`, serial quiet
+after boot): what the app runs. Both drop `gpu-mmio0`.
 
 **N is ALLOCATED, never hardcoded (#127).** `lc_pick_vnc_display`
 (`tools/interactive/lib.exp`) derives a per-tree base from the repo's
@@ -240,6 +247,10 @@ only reads the console surface.
 ## 4. The 9P host share — the hot-reload mechanism
 
 **This is the key mechanism for fast agentic development.**
+
+**Status (read 2026-11-13): not built.** The launcher passes the `virtfs` device
+(`tools/run-vm.sh`), but the guest has no virtio-9p transport and nothing mounts `/host`. This
+section is the design.
 
 QEMU's `virtfs` exposes a host directory (`./share/`) inside the VM as a 9P filesystem, mounted at `/host` inside Thylacine. The agent writes new binaries to `./share/` on the host; the VM reads them from `/host/` without rebooting.
 
@@ -697,8 +708,13 @@ before anyone measured it: HVF scenarios cost 31–77 s, TCG ones 185–270 s, a
 **Accel is not only a speed knob**, which is what makes this a coverage
 decision rather than a tuning one: `run-vm.sh` derives the CPU model *and* the
 GIC version from it — `hvf` gives `-cpu host` + GICv2, `tcg` gives `-cpu max` +
-GICv3 (HVF cannot do v3 here at all; its emulated GICv3 distributor trips an
-`isv` data-abort assert). Every flip therefore moves a scenario off those axes,
+GICv3. (Until 2026-11-10 this read "HVF cannot do v3 here at all; its
+emulated GICv3 distributor trips an `isv` data-abort assert". The assert was
+the guest's: a post-indexed store to `GICD_ICFGR`, which no hypervisor can
+emulate. With the kernel's device accesses on `arch/arm64/mmio.h`,
+`THYLACINE_ACCEL=hvf THYLACINE_GIC=3` runs the suite green on stock QEMU 10.0.2,
+ITS included; GICv2 stays the HVF default the scenario fleet was measured on.)
+Every flip therefore moves a scenario off those axes,
 and #166 is the standing proof that a scenario can go **inert** under HVF while
 still reporting PASS — a green test that quietly stopped testing.
 

@@ -48,6 +48,7 @@
 
 #include "test.h"
 
+#include <thylacine/allowance.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/territory.h>
@@ -249,9 +250,9 @@ void test_handles_full_table_oom(void) {
     TEST_EXPECT_EQ(handle_table_count(p->handles), PROC_HANDLE_MAX,
         "count should be PROC_HANDLE_MAX");
 
-    // One more — table full. Returns -1.
+    // One more — table full: EMFILE.
     hidx_t overflow = handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
-    TEST_EXPECT_EQ(overflow, -1, "alloc past PROC_HANDLE_MAX must return -1");
+    TEST_EXPECT_EQ(overflow, -T_E_MFILE, "alloc past PROC_HANDLE_MAX must answer EMFILE");
 
     // Close a mid-range slot; alloc again; verify the freed slot is
     // reused (handle_alloc scans linearly).
@@ -270,6 +271,56 @@ void test_handles_full_table_oom(void) {
     TEST_EXPECT_EQ(handle_table_count(p->handles), 0, "all closed");
 
     test_proc_drop(p);
+}
+
+// Every installer answers EMFILE for a full table, and so do the syscall cores
+// that install through them (operator vote M75); an invalid kind is checked
+// first and still answers -1, a kernel caller's bug. The control, one variable
+// away: with one slot freed, each installs again.
+void test_handles_full_table_answers_emfile(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "test_proc_make returned NULL");
+    // Slot 0 is one handle_dup may copy (the dup lifecycle test's kind).
+    hidx_t src = handle_alloc(p, KOBJ_PROCESS, RIGHT_READ | RIGHT_TRANSFER, p);
+    int filled = src == 0 ? 1 : 0;
+    while (filled && handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) filled++;
+    u64    i0  = handle_table_installs(p);
+
+    hidx_t a   = handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    hidx_t ac  = handle_alloc_cloexec(p, KOBJ_THREAD, RIGHT_READ, NULL, true);
+    hidx_t bad = handle_alloc(p, KOBJ_INVALID, RIGHT_READ, NULL);
+    hidx_t r   = handle_reserve(p, 0);
+    hidx_t d   = handle_dup(p, 0, RIGHT_READ);
+    hidx_t rd  = -1, wr = -1;
+    int    pr  = sys_pipe_for_proc(p, &rd, &wr);
+    hidx_t co  = sys_console_open_for_proc(p);
+    hidx_t al  = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+    u64    i_no = handle_table_installs(p) - i0;
+
+    int    freed = handle_close(p, 0);
+    hidx_t co2   = freed == 0 ? sys_console_open_for_proc(p) : -1;
+    if (co2 >= 0) (void)handle_close(p, co2);
+    hidx_t r2    = handle_reserve(p, 0);
+    if (r2 >= 0) handle_unreserve(p, r2);
+    hidx_t a2    = handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
+
+    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    test_proc_drop(p);
+
+    TEST_EXPECT_EQ(filled, PROC_HANDLE_MAX, "the fill took every slot");
+    TEST_EXPECT_EQ(a, -T_E_MFILE, "handle_alloc on a full table answers EMFILE");
+    TEST_EXPECT_EQ(ac, -T_E_MFILE, "handle_alloc_cloexec too");
+    TEST_EXPECT_EQ(bad, -1, "an invalid kind is refused before the table is looked at");
+    TEST_EXPECT_EQ(r, -T_E_MFILE, "handle_reserve too");
+    TEST_EXPECT_EQ(d, -T_E_MFILE, "handle_dup too");
+    TEST_EXPECT_EQ(pr, -T_E_MFILE, "the pipe core too");
+    TEST_EXPECT_EQ(co, -T_E_MFILE, "the console open core too");
+    TEST_EXPECT_EQ(al, -T_E_MFILE, "a broad allowance's commit too");
+    TEST_EXPECT_EQ(i_no, (u64)0, "no refusal installed anything");
+    TEST_EXPECT_EQ(freed, 0, "control: one slot freed");
+    TEST_ASSERT(co2 == 0, "control: the console open installs in the freed slot");
+    TEST_EXPECT_EQ(r2, 0, "control: and a reservation takes it");
+    TEST_EXPECT_EQ(a2, 0, "control: and an alloc");
 }
 
 void test_handles_kind_classifiers(void) {

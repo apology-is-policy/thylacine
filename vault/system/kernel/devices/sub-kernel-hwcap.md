@@ -13,6 +13,7 @@ code:
   - kernel/include/thylacine/pci_handle.h
   - kernel/test/test_mmio_handle.c
   - kernel/test/test_pci_handle.c
+  - kernel/test/test_handle_hw.c
 audit: hard
 guarded-by: [inv-i5, inv-i32, inv-i34]
 validated-by: [prose, gate-smp]
@@ -22,8 +23,31 @@ design:
   - "docs/ARCHITECTURE.md section 13"
   - "docs/VIRTIO-PCI-DESIGN.md"
 created: 2026-08-02
-updated: 2026-11-03
+updated: 2026-12-21
 ---
+## A refused create says why (2026-12-14, operator votes M84, M89, M90)
+
+`kobj_mmio_create(pa, size, err)`, `kobj_dma_create*(size, err)` and
+`kobj_pci_claim(id, nth, err)` give a non-NULL `err` the cause of a NULL and 0
+with an object, the convention of `srv_domain_create`. An MMIO claim answers
+-T_E_INVAL for a bad, out-of-bound or RAM range, -T_E_BUSY for an overlap
+(the kernel's reserved ranges are claims), -T_E_NOSPC for a full table and
+-T_E_NOMEM for OOM. A DMA mint answers -T_E_INVAL for a size of 0 or past its
+envelope and -T_E_NOMEM when its struct or a block's pages fail. A PCI claim
+answers -T_E_NODEV for no such function, -T_E_BUSY for a claimed one,
+-T_E_NOSPC for a full claim table or a used-up BAR window, -T_E_NOMEM for OOM
+or a control mapping that fails, and -T_E_IO for a function that fails its
+setup: `pci_assign_one_bar` returns the cause (its 0 still means an absent
+BAR; a claim of the BAR's range that answers -T_E_INVAL is -T_E_IO here, through
+`pci_bar_claim_errno`, since the caller named a function and not a range; test
+`pci.bar_claim_errno`), and the capability walk, the control map's geometry, the transport reset
+and the MSI-X readback answer EIO. Before init each answers -T_E_NODEV. Every
+refusal rolls back as before. Under KERNEL_TESTS an armed
+`hw_create_fault_arm_for_test` fails the struct allocation (MMIO, PCI), the
+first page block (DMA), the claim table's free slot or the transport reset, so
+`handle_hw.<create>_answers_each_cause` reaches every cause; the MMIO table is
+filled with real claims. The syscall answers: [[sub-kernel-syscall-dispatch]].
+
 ## Purpose
 
 Lend a piece of hardware to a driver process, exclusively, and take it back when
@@ -60,15 +84,24 @@ from.
 
 **A register range is external to the allocator, so it needs a table.** A
 fixed-size array of live claims, scanned under one lock for overlap before
-anything is allocated. The overlap predicate is the symmetric one — two ranges
+anything is allocated. A claim is refused before that scan if it shares a byte
+with the machine's memory bank (`phys_range_touches_ram`) or reaches past the
+physical address size a translation can output (`mmu_pa_bits`: the CPU's own
+size where that is under the 40 bits the kernel programs). The first keeps a
+holder of the broad allowance from mapping the kernel's memory as if it were a
+device; the second keeps out a leaf whose first use is an address size fault,
+which on a 36-bit CPU (an Apple core under its hypervisor) begins at 64 GiB
+(both since 2026-11-10). The overlap predicate is the symmetric one — two ranges
 overlap iff each starts before the other ends — which admits *adjacency*: a range
 beginning exactly where another ends is contiguous but distinct, and is allowed.
 Creation also rejects a range that is unaligned, zero-length, wrapping, or past
 the address width the translation tables can hold. That last check exists to
-convert a fault into a refusal: without it the create would succeed and the
-kernel would take an unhandled fault later, on the driver's first access, when the
-mapping layer rejected the same address. **Rejecting at the door turns a kernel
-death into a clean failure return** — the same move the area makes elsewhere.
+convert a late failure into a refusal: without it the create would succeed and
+the driver's first access would fault with no leaf to install, since the
+mapping layer rejects the same address (the driver dies of `snare:segv`; a
+kernel copy on its behalf fails). **Rejecting at the door turns a death on
+first use into a clean failure return** — the same move the area makes
+elsewhere.
 
 **A DMA buffer comes from the allocator, so there is no table at all.** The page
 allocator already hands out disjoint chunks; its partitioning *is* the exclusivity
@@ -455,6 +488,16 @@ BAR claims. A failed reset cannot authorize vector reuse.
 compiler's post-indexed store in a table-clearing loop reproduced QEMU/HVF's
 ISV assertion; disassembly records the failing instruction and its removal.
 The corrected HVF run passes the real MSI-X RNG test and boot gate.
+
+Every kernel file that maps device memory reaches it through this header. The
+interrupt controller, the console UART, the clock and the virtio-mmio transport
+were the last to move ([[sub-kernel-gic]] has the mechanism and the access that
+proved it). `tools/check-mmio-forms.py`, fatal in the build, refuses a
+dereference of a cast to a volatile integer pointer outside two named uses on
+ordinary memory, a file that calls the mapper without including the header, and
+an accessor whose template is no longer one base-only load or store. It is a
+gate on the idiom: a device pointer dereferenced through a typed variable would
+pass it, and for that the witness is a boot under a trapping hypervisor.
 
 The claim's `irq_faulted` state is distinct from revocation. A live routing
 readback failure masks MSI-X and INTx without waiting for device reset in IRQ

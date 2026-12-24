@@ -82,22 +82,18 @@ use crate::{
 // Error mapping helper.
 // =============================================================================
 //
-// The HW-handle syscalls (SYS_MMIO_CREATE / SYS_MMIO_MAP /
-// SYS_IRQ_CREATE / SYS_IRQ_WAIT / SYS_DMA_CREATE / SYS_DMA_MAP) return
-// -1 as a flat error sentinel; the kernel does not discriminate among
-// cap-missing / out-of-range / overlap / page-misaligned / IPS-bound /
-// not-found. Map -1 to `InvalidArgument` as the closest catch-all
-// (the request was structurally rejected). A future kernel ABI that
-// returns proper -errno values routes through `from_syscall_return`
-// for richer variants.
+// The HW-handle calls that are not creates (SYS_MMIO_MAP / SYS_IRQ_WAIT /
+// SYS_DMA_MAP) return -1 as a flat error sentinel for a structural
+// rejection. Map -1 to `InvalidArgument` as the closest catch-all. The
+// creates answer an -errno per cause -- EACCES for authority, EMFILE for a
+// full handle table, EINVAL, EBUSY, ENOSPC, ENOMEM -- and those route through
+// `from_syscall_return`.
 #[inline]
 fn hw_error(rc: i64) -> Error {
     if rc == -1 {
         return Error::InvalidArgument;
     }
-    // Defense in depth: if the kernel grows -errno returns later, the
-    // typed wrapper picks up the right variant. Today the path below
-    // is unreachable (every syscall returns either rc >= 0 or -1).
+    // Every other negative is an -errno the kernel chose.
     Error::from_syscall_return(rc).err().unwrap_or(Error::Io)
 }
 
@@ -115,16 +111,18 @@ fn hw_error(rc: i64) -> Error {
 // plain volatile access is functionally correct but lets LLVM choose the
 // addressing mode. When the `#[inline(always)]` driver helpers fold into
 // a caller that pokes several nearby registers off one base, LLVM emits
-// a PRE-INDEXED WRITEBACK (`str w, [x, #imm]!`) and unscaled `stur`/
-// `ldur`. On a stage-2 / MMIO abort the ARM ARM leaves ESR_EL1.ISS
-// UNKNOWN for those forms -- ESR_EL1.ISV (Instruction Syndrome Valid) is
-// 0 -- so a hypervisor cannot reconstruct the emulated access (size +
-// target register + direction) and QEMU's HVF backend `assert(isv)`s
-// (hvf.c). `read_volatile` constrains elision + ordering, NOT the
-// addressing mode, so the volatile contract holds while the instruction
-// is still undecodable. A bare `ldr/str {reg}, [{base}]` cannot become
-// writeback / pre-post-index / unscaled / paired / SIMD, so ISV is
-// always 1. (#890; PORTABILITY.md section 8.)
+// a WRITEBACK form (pre-indexed `str w, [x, #imm]!`, or post-indexed in
+// a loop). On a stage-2 / MMIO abort the hypervisor's ESR_EL2.ISV
+// (Instruction Syndrome Valid) is 0 for a writeback, pair or SIMD
+// access, so it cannot reconstruct the emulated access (size + target
+// register + direction) and QEMU's HVF backend `assert(isv)`s (hvf.c).
+// An unscaled `stur`/`ldur` has no writeback and does carry a syndrome
+// (measured under HVF, 2026-11-10). `read_volatile` constrains elision +
+// ordering, NOT the addressing mode, so the volatile contract holds while
+// the instruction is still undecodable. A bare `ldr/str {reg}, [{base}]`
+// cannot become writeback / pre-post-index / paired / SIMD, so ISV is
+// always 1. (#890; PORTABILITY.md section 8. The kernel's twin is
+// arch/arm64/mmio.h.)
 //
 // Reads are deliberately NOT `readonly`/`pure`: a device read is
 // side-effecting (it can pop a FIFO or clear a latch). The default
@@ -253,15 +251,18 @@ impl Mmio {
     /// `pa` + `size` must be page-aligned + within the IPS bound (40
     /// bits at v1.0); `vaddr` must be 4-KiB aligned; `prot` must be
     /// non-zero R / R+W (no EXEC on device memory, no W-without-R).
-    /// The kernel enforces every constraint and returns -1 on any
-    /// rejection.
+    /// The kernel enforces every constraint and returns a negative value
+    /// on any rejection.
     ///
     /// Required capability: `CAP_HW_CREATE`. Required rights:
     /// `Rights::READ` or `Rights::WRITE` (plus `Rights::MAP` -- the
     /// kernel `SYS_MMIO_MAP` handler checks for MAP on the handle).
     ///
-    /// On error, returns `Err(Error::InvalidArgument)` -- the bare
-    /// syscall reports -1 without errno discrimination.
+    /// On error, returns the kernel's cause: `Err(Error::PermissionDenied)`
+    /// when it refuses the authority (no capability, outside the allowance),
+    /// `Err(Error::Busy)` for a claimed range, `Err(Error::NoSpace)` for a full
+    /// claim table, `Err(Error::InvalidArgument)` for a bad range or a map
+    /// the kernel rejects.
     ///
     /// # Safety
     ///
@@ -497,6 +498,16 @@ impl PciIrq {
         let irq = Self::new(pci, PciIrqMode::Intx)?;
         irq.select_virtio_vectors(common, queues)?;
         Ok(irq)
+    }
+    /// Reset a device this endpoint already routes -- virtio's one way to take back
+    /// every buffer the device holds -- and select the same vectors again, since the
+    /// reset forgets them. The caller then starts ACKNOWLEDGE/DRIVER as after
+    /// for_virtio; the endpoint stays armed throughout.
+    pub fn reset_virtio_device(&self, pci: &PciDev, queues: &[u16]) -> Result<()> {
+        let (common, len) = pci.region(PciRegion::Common).ok_or(Error::InvalidArgument)?;
+        if len < 56 || common & 7 != 0 { return Err(Error::InvalidArgument); }
+        Self::reset_virtio(common)?;
+        self.select_virtio_vectors(common, queues)
     }
     fn reset_virtio(common: u64) -> Result<()> {
         unsafe { mmio_write8(common + 20, 0); core::arch::asm!("dsb sy", options(nostack)); }

@@ -20,6 +20,9 @@
 
 #include "test.h"
 
+#include <thylacine/9p_client.h>
+#include <thylacine/9p_transport_loopback.h>
+#include <thylacine/dev9p.h>
 #include <thylacine/loom.h>
 #include <thylacine/loom_service_targets.h>
 #include <thylacine/loom_service_nodes.h>
@@ -28,6 +31,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/exec.h>
 #include <thylacine/handle.h>
+#include <thylacine/image.h>   // image_cache_evict_idle_for_test: the pool measured quiet
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
@@ -36,6 +40,7 @@
 #include <thylacine/thread.h>  // THREAD_SLEEPING -- the F2 park observation
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
+#include "../../mm/phys.h"
 #include "../../mm/slub.h"   // kmalloc/kfree: the metadata charge asked of the allocator
 
 static struct Proc *test_proc_make(void) {
@@ -875,7 +880,41 @@ void test_loom_setup_resource_refusals(void) {
 }
 
 // ---------------------------------------------------------------------------
-// SYS_LOOM_REGISTER: install pipe Spoors into the fixed-handle table; the ring
+// A 9P session over the loopback, and a Proc with two handles on its root: f[0] to read
+// and write, f[1] to read. A ring takes only such files.
+// ---------------------------------------------------------------------------
+struct ring_files {
+    struct p9_client   client;
+    struct p9_loopback lo;
+    u8                 recv[8192], resp[8192];
+};
+static void *g_ring_files_slot;
+
+static bool ring_files_open(struct Proc *p, hidx_t f[2]) {
+    struct ring_files *r = test_fixture(&g_ring_files_slot, sizeof(*r));
+    static const u8 uname[] = { 'r' }, aname[] = { '/' };
+    f[0] = f[1] = -1;
+    if (p9_loopback_init(&r->lo, r->resp, sizeof(r->resp), canonical_responder, NULL) != 0 ||
+        p9_client_init(&r->client, 0, sizeof(r->recv), p9_loopback_ops_for(&r->lo), r->recv,
+                       sizeof(r->recv)) != 0 ||
+        p9_client_handshake(&r->client, uname, sizeof(uname), aname, sizeof(aname), 0) != 0)
+        return false;
+    struct Spoor *c = dev9p_attach_client(&r->client, 0);
+    if (!c) return false;
+    f[0] = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, c);
+    if (f[0] < 0) spoor_clunk(c);
+    else          f[1] = handle_dup(p, f[0], RIGHT_READ);
+    return f[1] >= 0;
+}
+// After the Proc, whose handles and rings name files of the session.
+static void ring_files_close(void) {
+    struct ring_files *r = g_ring_files_slot;
+    p9_client_destroy(&r->client);
+    p9_loopback_destroy(&r->lo);
+}
+
+// ---------------------------------------------------------------------------
+// SYS_LOOM_REGISTER: install 9P Spoors into the fixed-handle table; the ring
 // holds its own ref (the I-30 pin substrate); the rights snapshot is captured.
 // ---------------------------------------------------------------------------
 void test_loom_register_handles(void) {
@@ -886,10 +925,8 @@ void test_loom_register_handles(void) {
     hidx_t loom_fd = -1;
     TEST_ASSERT(sys_loom_setup_for_proc(p, 8, 0, &kp, &loom_fd) == 0, "setup");
 
-    hidx_t rd = -1, wr = -1;
-    TEST_ASSERT(sys_pipe_for_proc(p, &rd, &wr) == 0, "pipe pair");
-
-    hidx_t fds[2] = { rd, wr };
+    hidx_t fds[2];
+    TEST_ASSERT(ring_files_open(p, fds), "a 9P file, twice");
     int rc = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, fds, 2);
     TEST_EXPECT_EQ(rc, 0, "register 2 handles succeeds");
 
@@ -900,10 +937,12 @@ void test_loom_register_handles(void) {
     TEST_ASSERT(l->reg[0].spoor != NULL, "reg[0] populated");
     TEST_ASSERT(l->reg[1].spoor != NULL, "reg[1] populated");
     TEST_ASSERT(l->reg[2].spoor == NULL, "reg[2] empty");
-    TEST_ASSERT(l->reg[0].rights != 0, "reg[0] rights snapshot non-empty");
+    TEST_ASSERT(l->reg[0].rights == (RIGHT_READ | RIGHT_WRITE) && l->reg[1].rights == RIGHT_READ,
+                "each with the rights of its own handle");
     handle_put(&h);
 
     test_proc_drop(p);
+    ring_files_close();
 }
 
 // Spoor.ref behind descriptor fd, or -1 when fd names no handle. The reading
@@ -927,10 +966,11 @@ void test_loom_register_rejects(void) {
     struct loom_params kp;
     hidx_t loom_fd = -1;
     int setup_rc = sys_loom_setup_for_proc(p, 8, 0, &kp, &loom_fd);
-    hidx_t rd = -1, wr = -1;
+    hidx_t f[2], rd = -1, wr = -1;
+    bool files = ring_files_open(p, f);
     int pipe_rc = sys_pipe_for_proc(p, &rd, &wr);
 
-    hidx_t one[1] = { rd };
+    hidx_t one[1] = { f[0] };
     // Unsupported op (BUFFERS reserved for Loom-6).
     int wrong_op = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_BUFFERS, one, 1);
     // nargs over the table cap.
@@ -942,10 +982,18 @@ void test_loom_register_rejects(void) {
     int listed_kind = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, bad, 1);
     // The first entry is resolved before the second fails, so its ref must be
     // rolled back: the Spoor's count is what it was.
-    hidx_t dead[2] = { rd, (hidx_t)999 };
-    int ref_before = spoor_ref_of(p, rd);
+    hidx_t dead[2] = { f[0], (hidx_t)999 };
+    int ref_before = spoor_ref_of(p, f[0]);
     int listed_dead = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, dead, 2);
-    int ref_after = spoor_ref_of(p, rd);
+    int ref_after = spoor_ref_of(p, f[0]);
+    // No op reaches a pipe, so the ring takes none, alone or behind a file it could take,
+    // keeps no reference of either, and has the table it had.
+    int first_rc = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, one, 1);
+    int file_held = spoor_ref_of(p, f[0]), pipe_before = spoor_ref_of(p, rd);
+    hidx_t behind[2] = { f[0], rd };
+    int listed_pipe = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, &behind[1], 1);
+    int listed_both = sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, behind, 2);
+    int file_after = spoor_ref_of(p, f[0]), pipe_after = spoor_ref_of(p, rd);
     int enter_flag = sys_loom_enter_for_proc(p, loom_fd, 0, 0, 0x80000000u);
     // A bogus loom_fd is rejected.
     int ring_dead = sys_loom_register_for_proc(p, (hidx_t)999, LOOM_REGISTER_HANDLES, one, 1);
@@ -955,16 +1003,22 @@ void test_loom_register_rejects(void) {
     int enter_dead = sys_loom_enter_for_proc(p, (hidx_t)999, 0, 0, 0);
     int enter_kind = sys_loom_enter_for_proc(p, rd, 0, 0, 0);
     test_proc_drop(p);
+    ring_files_close();
 
     TEST_EXPECT_EQ(setup_rc, 0, "setup");
-    TEST_EXPECT_EQ(pipe_rc, 0, "pipe pair");
+    TEST_ASSERT(files && pipe_rc == 0, "a 9P file and a pipe pair");
     TEST_EXPECT_EQ(wrong_op, -T_E_INVAL,
                    "LOOM_REGISTER_BUFFERS through the HANDLES entry answers -EINVAL");
     TEST_EXPECT_EQ(over_cap, -T_E_INVAL, "nargs over cap answers -EINVAL");
     TEST_EXPECT_EQ(listed_kind, -T_E_BADF, "a listed non-Spoor answers -EBADF");
     TEST_EXPECT_EQ(listed_dead, -T_E_BADF, "a listed descriptor naming nothing answers -EBADF");
-    TEST_ASSERT(ref_before > 0, "the pipe's read end names a Spoor before the register");
+    TEST_ASSERT(ref_before > 0, "the file's handle names a Spoor before the register");
     TEST_EXPECT_EQ(ref_after, ref_before, "and the resolved fd's ref was rolled back");
+    TEST_ASSERT(first_rc == 0 && file_held == ref_before + 1, "control: the file is taken");
+    TEST_EXPECT_EQ(listed_pipe, -T_E_INVAL, "a file that no op reaches answers -EINVAL");
+    TEST_EXPECT_EQ(listed_both, -T_E_INVAL, "and so does a list with one");
+    TEST_ASSERT(pipe_before > 0 && pipe_after == pipe_before && file_after == file_held,
+                "neither is held for it, and the old table stands");
     TEST_EXPECT_EQ(enter_flag, -T_E_INVAL, "ENTER with an unknown flag bit answers -EINVAL");
     TEST_EXPECT_EQ(ring_dead, -T_E_BADF, "bad loom_fd answers -EBADF");
     TEST_EXPECT_EQ(ring_kind, -T_E_BADF, "non-Loom loom_fd answers -EBADF");
@@ -980,18 +1034,15 @@ void test_loom_register_replaces(void) {
     hidx_t loom_fd = -1;
     TEST_ASSERT(sys_loom_setup_for_proc(p, 8, 0, &kp, &loom_fd) == 0, "setup");
 
-    hidx_t rd = -1, wr = -1;
-    TEST_ASSERT(sys_pipe_for_proc(p, &rd, &wr) == 0, "pipe pair");
-
-    hidx_t two[2] = { rd, wr };
+    hidx_t two[2];
+    TEST_ASSERT(ring_files_open(p, two), "a 9P file, twice");
     TEST_ASSERT(sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, two, 2) == 0,
                 "register 2");
 
     // Re-register a single handle -- the whole table is replaced
     // (IORING_REGISTER_FILES semantics); slot 1 is cleared (its old Spoor
     // clunked).
-    hidx_t one[1] = { rd };
-    TEST_ASSERT(sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, one, 1) == 0,
+    TEST_ASSERT(sys_loom_register_for_proc(p, loom_fd, LOOM_REGISTER_HANDLES, two, 1) == 0,
                 "re-register 1");
 
     struct Handle h;
@@ -1010,6 +1061,7 @@ void test_loom_register_replaces(void) {
     handle_put(&h);
 
     test_proc_drop(p);
+    ring_files_close();
 }
 
 // ---------------------------------------------------------------------------
@@ -1554,6 +1606,119 @@ void test_loom_enter_cq_admission_backpressure(void) {
     loom_unref(l);
 }
 
+#define LOOM_OWN_PAGES_8 3u    // an 8-entry ring beside its Burrow: one page of 16 held-op entries, two of 16 ops
+
+// A LINK or DRAIN op that has to wait is held in the ring's own pages: as many as the CQ
+// has entries, and then the SQE stays in the ring. Holding takes no memory, and whatever was
+// held is run in order once there is room.
+void test_loom_held_ops_are_the_rings(void) {
+    enum { SQ = 256, CQ = 512 };
+    struct Loom *l = loom_create(SQ, CQ, false);
+    TEST_ASSERT(l != NULL, "loom_create(256,512)");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+    u32 tail = 0, took[5];
+    #define PUT(n, flags) do {                                                             \
+        for (u32 i_ = 0; i_ < (n); i_++, tail++)                                           \
+            loom_stage_sqe(l, tail % SQ, LOOM_OP_NOP, (flags), 0, 0, (u64)tail);           \
+        __atomic_store_n(&h->sq_tail, tail, __ATOMIC_RELEASE);                             \
+    } while (0)
+    // A CQ with room for one: every held op but the first has to wait.
+    PUT(SQ, 0);
+    took[0] = (u32)loom_enter(l, SQ, 0, LOOM_ENTER_NONBLOCK);
+    PUT(SQ - 1, 0);
+    took[1] = (u32)loom_enter(l, SQ, 0, LOOM_ENTER_NONBLOCK);
+    u64 before = phys_free_pages();
+    PUT(SQ, LOOM_SQE_LINK);
+    took[2] = (u32)loom_enter(l, SQ, 0, LOOM_ENTER_NONBLOCK);
+    __atomic_store_n(&h->cq_head, 1u, __ATOMIC_RELEASE);
+    PUT(SQ, LOOM_SQE_LINK);
+    took[3] = (u32)loom_enter(l, SQ, 0, LOOM_ENTER_NONBLOCK);
+    u32 held = l->chain_len;
+    bool full = l->chain_free == NULL;
+    const u8 *pool = (const u8 *)l->chain_pool, *end = pool + (size_t)loom_chain_pages(l) * PAGE_SIZE;
+    bool ours = (const u8 *)l->chain >= pool && (const u8 *)l->chain < end &&
+                (const u8 *)l->chain_tail >= pool && (const u8 *)l->chain_tail < end;
+    // One more, with room in the CQ again: no entry is free, so it stays where it is.
+    __atomic_store_n(&h->cq_head, 2u, __ATOMIC_RELEASE);
+    PUT(1, LOOM_SQE_LINK);
+    took[4] = (u32)loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+    u32 head = l->sq_head;
+    u64 spent = before - phys_free_pages();
+
+    // Take everything out, as its user would.
+    u32 seen = 2, wrong = 0, rounds = 0;
+    while (seen < tail && rounds++ < 64) {
+        for (; seen < l->cq_tail; seen++)
+            if (cqes[seen % CQ].user_data != seen || cqes[seen % CQ].result != 0) wrong++;
+        __atomic_store_n(&h->cq_head, seen, __ATOMIC_RELEASE);
+        (void)loom_enter(l, SQ, 0, LOOM_ENTER_NONBLOCK);
+    }
+    bool empty = loom_idle_for_test(l);
+    u64  lost  = h->overflow;
+    bool all   = seen == tail;
+    // And the ring goes on.
+    PUT(1, 0);
+    u32 again = (u32)loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+    #undef PUT
+    loom_unref(l);
+
+    TEST_ASSERT(took[0] == SQ && took[1] == SQ - 1, "the CQ has room for one");
+    TEST_ASSERT(took[2] == SQ && took[3] == SQ, "two whole batches are taken and held");
+    TEST_ASSERT(held == CQ && full, "as many ops as the CQ has entries");
+    TEST_ASSERT(ours, "in the ring's own pages");
+    TEST_ASSERT(took[4] == 0 && head == 4 * SQ - 1, "with none free the SQE stays in the ring");
+    TEST_ASSERT((s64)spent < 8, "holding 512 ops took no memory");
+    TEST_ASSERT(all && wrong == 0 && lost == 0, "all of them ran, in order, none lost");
+    TEST_ASSERT(empty && again == 1, "nothing is held any more, and every entry and op is free");
+}
+
+// Both come out of the user pool with the ring. Without room for all of them there is no
+// ring, and nothing is left of the try: 64 entries, whose block is four pages and whose ops
+// are nine.
+void test_loom_held_ops_need_room(void) {
+    enum { ENTRIES = 64, OWN = 4 + 9 };
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    p->principal_id = 1000u;
+    (void)image_cache_evict_idle_for_test();
+    struct loom_params kp = { 0 };
+    hidx_t fd = -1;
+    #define DROP() (sys_burrow_detach_for_proc(p, kp.ring_va, kp.ring_size) == 0 && handle_close(p, fd) == 0)
+    bool warm  = sys_loom_setup_for_proc(p, ENTRIES, 0, &kp, &fd) == 0 && DROP();
+    u32  was   = capacity_pool_charged(), mine = p->as->page_count;
+    bool made  = sys_loom_setup_for_proc(p, ENTRIES, 0, &kp, &fd) == 0;
+    u32  pages = capacity_pool_charged() - was, paid = p->as->page_count - mine;
+    bool gone  = made && DROP();
+    u32  after = capacity_pool_charged() - was;
+    u32  ring  = (u32)burrow_backing_pages((size_t)kp.ring_size);
+
+    // Room for the ring alone, then for all but the last page of its ops.
+    u32  park = capacity_pool_pages() - was - ring, let = OWN - 1u;
+    u64  c0 = loom_total_created(), d0 = loom_total_destroyed();
+    int  no[2];
+    bool clean = true;
+    capacity_pool_park_for_test(park);
+    for (u32 i = 0; i < 2; i++) {
+        no[i] = sys_loom_setup_for_proc(p, ENTRIES, 0, &kp, &fd);
+        clean = clean && loom_total_created() - c0 == loom_total_destroyed() - d0 &&
+                capacity_pool_charged() == was + park && p->as->page_count == mine;
+        capacity_pool_unpark_for_test(i ? 1u : let);
+        park -= i ? 1u : let;
+    }
+    int  yes = sys_loom_setup_for_proc(p, ENTRIES, 0, &kp, &fd);
+    capacity_pool_unpark_for_test(park);
+    #undef DROP
+    test_proc_drop(p);
+
+    TEST_ASSERT(warm && made && gone && after == 0, "control: a ring comes and goes");
+    TEST_ASSERT(pages == ring + OWN && paid == pages, "its entries and ops are pages of the pool, and paid for");
+    TEST_EXPECT_EQ(no[0], -T_E_NOMEM, "room for the ring alone: ENOMEM");
+    TEST_EXPECT_EQ(no[1], -T_E_NOMEM, "room for all but one page: ENOMEM");
+    TEST_ASSERT(clean, "and nothing is left, taken or charged");
+    TEST_EXPECT_EQ(yes, 0, "control: with that page too it is made");
+}
+
 // Exact concurrent admission (the Loom-5 audit F2 residual, closed with LOOM.md
 // 8.5.1). A sibling driver between its consume and its disposition holds its CQ
 // slot in `admitting`, so this driver's admission counts it -- simulated white-box
@@ -1585,8 +1750,8 @@ void test_loom_admission_counts_admitting(void) {
     TEST_EXPECT_EQ((u64)l->admitting, (u64)0, "fast path: every reservation returned");
     __atomic_store_n(&h->cq_head, 4u, __ATOMIC_RELEASE);
 
-    // A DRAIN entry goes HELD at consume (its reservation returned there) and is
-    // re-reserved when the admit pass dispatches it.
+    // A DRAIN entry goes HELD in the hold that takes it, without a reservation, and
+    // reserves its slot when the admit pass dispatches it.
     loom_stage_sqe(l, 0, LOOM_OP_NOP, LOOM_SQE_DRAIN, 0, 0, 0x400u);
     __atomic_store_n(&h->sq_tail, 5u, __ATOMIC_RELEASE);
     TEST_EXPECT_EQ(loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK), 1, "drain entry consumed");
@@ -1602,6 +1767,7 @@ void test_loom_admission_counts_admitting(void) {
     TEST_EXPECT_EQ((u64)l->cq_tail, (u64)7, "failed head + cancelled successor both posted");
     TEST_EXPECT_EQ((u64)l->admitting, (u64)0, "cancel path: reservation returned");
     TEST_EXPECT_EQ((u64)h->overflow, (u64)0, "no completion dropped anywhere");
+    TEST_ASSERT(loom_idle_for_test(l), "a refused, a failed and a cancelled op gave everything back");
 
     loom_unref(l);
 }
@@ -1936,6 +2102,42 @@ void test_loom_sqpoll_drains_sq(void) {
     test_proc_drop(p);
 }
 
+// NEED_WAKEUP stands for as long as the kthread sleeps. An ENTER with nothing new for it (one
+// that waits, one too many) leaves it asleep, and with the flag cleared a program that goes by
+// the flag would never wake it again.
+void test_loom_sqpoll_flag_outlives_an_idle_enter(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    struct loom_params kp;
+    hidx_t fd = -1;
+    TEST_EXPECT_EQ(sys_loom_setup_for_proc(p, 4, LOOM_SETUP_SQPOLL, &kp, &fd), 0, "SQPOLL setup");
+    struct Handle hd;
+    TEST_ASSERT(handle_get(p, fd, &hd) == 0, "handle_get");
+    struct Loom *l = (struct Loom *)hd.obj;
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    #define ASLEEP() (__atomic_load_n(&l->sqpoll->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING)
+    #define ASKED()  ((__atomic_load_n(&h->flags, __ATOMIC_ACQUIRE) & LOOM_RING_SQ_NEED_WAKEUP) != 0u)
+    TEST_YIELD_UNTIL_SOFT(ASLEEP() && ASKED());
+    bool idle = ASLEEP() && ASKED();
+    int  none = sys_loom_enter_for_proc(p, fd, 0, 1, 0);
+    // It may run for a moment. Asleep again, it asks again.
+    TEST_YIELD_UNTIL_SOFT(ASLEEP() && ASKED());
+    bool still = ASLEEP() && ASKED();
+    loom_stage_sqe(l, 0, LOOM_OP_NOP, 0, 0, 0, 0xF1A6u);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    if (ASKED()) (void)sys_loom_enter_for_proc(p, fd, 0, 0, 0);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE) == 1u);
+    u32 tail = __atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE);
+    #undef ASLEEP
+    #undef ASKED
+    handle_put(&hd);
+    test_proc_drop(p);
+    TEST_ASSERT(idle, "the idle kthread sleeps and asks to be woken");
+    TEST_EXPECT_EQ(none, 0, "an ENTER with nothing to wait for returns");
+    TEST_ASSERT(still, "asleep, it still asks");
+    TEST_EXPECT_EQ(tail, 1u, "a program that goes by the flag gets its SQE taken");
+}
+
 // F2 regression: on CQ-full backpressure the SQPOLL kthread PARKS (state ==
 // THREAD_SLEEPING) -- it does NOT busy-loop. cq_entries == 2*sq_entries (the
 // io_uring default), so the CQ fills only after MORE NOPs than the SQ ring holds --
@@ -2112,6 +2314,7 @@ void test_loom_ring_charge_balance(void) {
 
     u32 ring_pages = (u32)burrow_backing_pages((size_t)kp.ring_size);
     TEST_ASSERT(ring_pages > 0, "the ring occupies at least one page");
+    ring_pages += LOOM_OWN_PAGES_8;
     TEST_EXPECT_EQ((u64)__atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE),
                    (u64)(base + ring_pages), "setup charged the ring's occupancy");
 
@@ -2181,7 +2384,7 @@ void test_loom_regbuf_charge_balance(void) {
     // Detach the ring too, so the close faces the FULL production teardown
     // order: every VA released first (what Ring::drop does), then the fd. Both
     // objects are then charged-but-unmapped, and the close must settle both.
-    u32 ring_pages = (u32)burrow_backing_pages((size_t)kp.ring_size);
+    u32 ring_pages = (u32)burrow_backing_pages((size_t)kp.ring_size) + LOOM_OWN_PAGES_8;
     TEST_EXPECT_EQ(sys_burrow_detach_for_proc(p, kp.ring_va, kp.ring_size), 0L,
                    "detach the ring VA too");
     TEST_EXPECT_EQ((u64)__atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE),
@@ -2305,9 +2508,11 @@ void test_loom_regbuf_foreign_charge_not_refunded(void) {
 // waiter.
 static struct Loom *g_lwa_ring;
 static bool g_lwa_done, g_lwa_exited;
+static u32  g_lwa_submit, g_lwa_min = 1;
+static int  g_lwa_took;
 
 static void lwa_waiter_entry(void) {
-    (void)loom_enter(g_lwa_ring, 0, 1, 0);
+    g_lwa_took = loom_enter(g_lwa_ring, g_lwa_submit, g_lwa_min, 0);
     __atomic_store_n(&g_lwa_done, true, __ATOMIC_RELEASE);
     // The terminal EXITING handshake (the loom_sqpoll_main idiom).
     (void)spin_lock_irqsave(NULL);
@@ -2320,7 +2525,7 @@ static void lwa_waiter_entry(void) {
 static struct Thread *lwa_spawn(void) {
     __atomic_store_n(&g_lwa_done, false, __ATOMIC_RELAXED);
     __atomic_store_n(&g_lwa_exited, false, __ATOMIC_RELAXED);
-    struct Thread *t = thread_create(kproc(), lwa_waiter_entry);
+    struct Thread *t = test_kthread_create(lwa_waiter_entry);
     if (t) ready(t);
     return t;
 }
@@ -2333,9 +2538,24 @@ void test_loom_wait_counts_admitting(void) {
 
     struct Thread *t = lwa_spawn();
     TEST_ASSERT(t != NULL, "spawn the control waiter");
-    TEST_YIELD_UNTIL(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
-    TEST_YIELD_UNTIL(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE));
+    // With nothing in flight or admitting the wait returns at once. Soft, with the
+    // second leg's rescue before the verdict, so a red here never strands the
+    // waiter in its sleep.
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
+    bool at_once = __atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE);
+    if (!at_once) {
+        (void)loom_post_cqe(l, 0xF1F1u, 0, 0);
+        spin_lock(&l->lock);
+        l->admitting = 0;
+        spin_unlock(&l->lock);
+        poll_waiter_list_wake(&l->cq_waiters);
+    }
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE));
+    // A waiter that outlived the rescue still holds the ring: leak both.
+    TEST_ASSERT(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE), "the control waiter ended");
     thread_free(t);
+    if (!at_once) loom_unref(l);
+    TEST_ASSERT(at_once, "with nothing in flight or admitting, the wait returned at once");
 
     spin_lock(&l->lock);
     l->admitting = 1;                       // a sibling driver, mid-gate
@@ -2368,6 +2588,307 @@ void test_loom_wait_counts_admitting(void) {
     TEST_ASSERT(parked, "the waiter parked in the wait's sleep");
     TEST_EXPECT_EQ((u64)(h->cq_tail - h->cq_head), (u64)1, "the phantom's CQE ended the wait");
     loom_unref(l);
+}
+
+// An ENTER whose SQE had no room takes it as soon as there is some, in its own wait. Siblings
+// hold every slot, and give them back without a completion.
+void test_loom_wait_takes_what_it_owes(void) {
+    struct Loom *l = loom_create(4, 4, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+    loom_stage_sqe(l, 0, LOOM_OP_NOP, 0, 0, 0, 0x0DEDu);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    spin_lock(&l->lock);
+    l->admitting = 4;
+    spin_unlock(&l->lock);
+    g_lwa_ring   = l;
+    g_lwa_submit = 1;
+    struct Thread *t = lwa_spawn();
+    if (!t) g_lwa_submit = 0;
+    TEST_ASSERT(t != NULL, "spawn the waiter");
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE) ||
+                          (!poll_waiter_list_empty(&l->cq_waiters) && t->state == THREAD_SLEEPING));
+    bool parked = !poll_waiter_list_empty(&l->cq_waiters) && t->state == THREAD_SLEEPING;
+    u32  head   = l->sq_head;
+    spin_lock(&l->lock);
+    l->admitting = 0;
+    spin_unlock(&l->lock);
+    poll_waiter_list_wake(&l->cq_waiters);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE));
+    g_lwa_submit = 0;
+    TEST_ASSERT(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE), "the wait ended");
+    thread_free(t);
+    int took = g_lwa_took;
+    u32 tail = l->cq_tail;
+    u64 what = cqes[0].user_data;
+    loom_unref(l);
+    TEST_ASSERT(parked && head == 0, "no room: the SQE stays in the ring and the wait sleeps");
+    TEST_ASSERT(took == 1 && tail == 1 && what == 0x0DEDu, "with room the wait takes it and counts it");
+}
+
+// The rest of a waiter's life for the two tests below: nothing is mid-submit any more, so its
+// wait ends whatever it saw before.
+static bool lwa_rescue(struct Loom *l, struct Thread *t) {
+    spin_lock(&l->lock);
+    l->admitting = 0;
+    spin_unlock(&l->lock);
+    poll_waiter_list_wake(&l->cq_waiters);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE));
+    g_lwa_submit = 0;
+    g_lwa_min    = 1;
+    if (!__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE)) return false;
+    thread_free(t);
+    return true;
+}
+
+// Room that comes between a waiter's look and its sleep keeps it awake, also while nothing is
+// in flight and it would sleep for a sibling that is mid-submit: that one may be at a server.
+void test_loom_mid_submit_sleep_sees_room(void) {
+    struct Loom *l = loom_create(4, 4, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    loom_stage_sqe(l, 0, LOOM_OP_NOP, 0, 0, 0, 0x0DEEu);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    spin_lock(&l->lock);
+    l->admitting = 4;
+    spin_unlock(&l->lock);
+    __atomic_store_n(&g_loom_fanin_test_stall, 1u, __ATOMIC_RELEASE);
+    g_lwa_ring   = l;
+    g_lwa_submit = 1;
+    struct Thread *t = lwa_spawn();
+    if (t) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_loom_fanin_test_stalled, __ATOMIC_ACQUIRE) ||
+                                 __atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
+    bool looked = __atomic_load_n(&g_loom_fanin_test_stalled, __ATOMIC_ACQUIRE) != 0u;
+    // Three siblings give their reservations back, as loom_admitted does; nobody sleeps yet,
+    // so their wakes find nobody. The fourth stays mid-submit.
+    spin_lock(&l->lock);
+    u32 head = l->sq_head;
+    l->admitting = 1;
+    __atomic_store_n(&l->drive_gen, l->drive_gen + 1u, __ATOMIC_RELEASE);
+    spin_unlock(&l->lock);
+    poll_waiter_list_wake(&l->cq_waiters);
+    __atomic_store_n(&g_loom_fanin_test_stall, 0u, __ATOMIC_RELEASE);
+    if (t) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
+    bool done = __atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE);
+    TEST_ASSERT(t != NULL && lwa_rescue(l, t), "the wait ended");
+    int took = g_lwa_took;
+    loom_unref(l);
+    TEST_ASSERT(looked && head == 0, "the waiter had looked, and found no room");
+    TEST_ASSERT(done && took == 1, "it takes its SQE while a sibling is still mid-submit");
+}
+
+// An SQPOLL ring of 4 and 8 whose kthread sleeps over two HELD ops with the CQ full.
+static struct Loom *lsh_ring(struct Proc *p, struct Handle *hd) {
+    struct loom_params kp;
+    hidx_t fd = -1;
+    if (sys_loom_setup_for_proc(p, 4, LOOM_SETUP_SQPOLL, &kp, &fd) != 0) return NULL;
+    if (handle_get(p, fd, hd) != 0) return NULL;
+    struct Loom *l = (struct Loom *)hd->obj;
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    static const u32 batch[3] = { 4, 2, 4 };
+    u32 tail = 0;
+    for (u32 b = 0; b < 3; b++) {
+        for (u32 i = 0; i < batch[b]; i++)
+            loom_stage_sqe(l, (tail + i) & 3u, LOOM_OP_NOP, b == 2 && i < 3 ? LOOM_SQE_LINK : 0, 0, 0,
+                           0x5E00u + tail + i);
+        tail += batch[b];
+        __atomic_store_n(&h->sq_tail, tail, __ATOMIC_RELEASE);
+        (void)loom_enter(l, 0, 0, 0);
+        u32 want = tail < 8 ? tail : 8;
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE) == want &&
+                              __atomic_load_n(&l->sqpoll->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
+    }
+    return l;
+}
+static bool lsh_held(struct Loom *l) {
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    spin_lock(&l->lock);
+    bool held = l->chain != NULL && l->async_inflight == 0;
+    spin_unlock(&l->lock);
+    return held && __atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE) == 8u &&
+           __atomic_load_n(&l->sqpoll->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+}
+// Everything reaped and the kthread told: what is held ends, and any wait with it.
+static bool lsh_rescue(struct Loom *l, struct Thread *t) {
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    __atomic_store_n(&h->cq_head, 8u, __ATOMIC_RELEASE);
+    (void)loom_enter(l, 0, 0, 0);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE));
+    g_lwa_min = 1;
+    if (!__atomic_load_n(&g_lwa_exited, __ATOMIC_ACQUIRE)) return false;
+    thread_free(t);
+    return true;
+}
+
+// The program reaps between a waiter's kick and its look. Nobody tells the kthread, asleep over
+// held ops, of the room, so the waiter kicks it again before it sleeps on what those ops will post.
+void test_loom_sqpoll_wait_tells_of_room(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    struct Handle hd;
+    struct Loom *l = lsh_ring(p, &hd);
+    TEST_ASSERT(l != NULL, "an SQPOLL ring");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    bool held = lsh_held(l);
+    __atomic_store_n(&g_loom_fanin_test_stall, 1u, __ATOMIC_RELEASE);
+    g_lwa_ring = l;
+    struct Thread *t = lwa_spawn();
+    if (t) TEST_YIELD_UNTIL_SOFT((__atomic_load_n(&g_loom_fanin_test_stalled, __ATOMIC_ACQUIRE) && lsh_held(l)) ||
+                                 __atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
+    bool kicked = __atomic_load_n(&g_loom_fanin_test_stalled, __ATOMIC_ACQUIRE) != 0u && lsh_held(l);
+    __atomic_store_n(&h->cq_head, 8u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_loom_fanin_test_stall, 0u, __ATOMIC_RELEASE);
+    if (t) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
+    bool done = __atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE);
+    TEST_ASSERT(t != NULL && lsh_rescue(l, t), "the wait ended");
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE) == 10u);
+    u32 tail = __atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE);
+    handle_put(&hd);
+    test_proc_drop(p);
+    TEST_ASSERT(held, "two ops held, the CQ full, the kthread asleep");
+    TEST_ASSERT(kicked, "a kick with the CQ still full leaves it asleep");
+    TEST_ASSERT(done, "the wait gets what the held ops post");
+    TEST_EXPECT_EQ(tail, 10u, "both of them ended");
+}
+
+// A wait for more completions than the CQ holds is one for as many as it holds: full, it holds
+// back the rest.
+void test_loom_wait_is_bounded_by_the_cq(void) {
+    struct Proc *p = test_proc_make();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    struct Handle hd;
+    struct Loom *l = lsh_ring(p, &hd);
+    TEST_ASSERT(l != NULL, "an SQPOLL ring");
+    bool held = lsh_held(l);
+    g_lwa_ring = l;
+    g_lwa_min  = 9;
+    struct Thread *t = lwa_spawn();
+    if (t) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
+    bool done = __atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE);
+    TEST_ASSERT(t != NULL && lsh_rescue(l, t), "the wait ended");
+    handle_put(&hd);
+    test_proc_drop(p);
+    TEST_ASSERT(held, "two ops held, the CQ full, the kthread asleep");
+    TEST_ASSERT(done, "a full CQ is all there can be");
+}
+
+// A program makes room by its own hand, and the kernel learns of it when a thread enters: one
+// asleep over what the CQ had no room for takes it then, whatever the one that came is about to do.
+void test_loom_enter_tells_a_sleeper_of_reaps(void) {
+    struct Loom *l = loom_create(2, 2, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    (void)loom_post_cqe(l, 0x0DEFu, 0, 0);
+    loom_stage_sqe(l, 0, LOOM_OP_NOP, 0, 0, 0, 0x0DF0u);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    spin_lock(&l->lock);
+    l->admitting = 1;
+    spin_unlock(&l->lock);
+    g_lwa_ring   = l;
+    g_lwa_submit = 1;
+    g_lwa_min    = 2;
+    struct Thread *t = lwa_spawn();
+    if (t) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE) ||
+                                 (!poll_waiter_list_empty(&l->cq_waiters) && t->state == THREAD_SLEEPING));
+    bool parked = t && !poll_waiter_list_empty(&l->cq_waiters) && t->state == THREAD_SLEEPING;
+    u32  before = __atomic_load_n(&l->sq_head, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&h->cq_head, 1u, __ATOMIC_RELEASE);
+    int none = loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&l->sq_head, __ATOMIC_ACQUIRE) == 1u);
+    u32  after = __atomic_load_n(&l->sq_head, __ATOMIC_ACQUIRE);
+    TEST_ASSERT(t != NULL && lwa_rescue(l, t), "the wait ended");
+    int took = g_lwa_took;
+    u32 tail = l->cq_tail;
+    loom_unref(l);
+    TEST_ASSERT(parked && before == 0, "with the CQ full the SQE stays in the ring and the wait sleeps");
+    TEST_ASSERT(none == 0 && after == 1, "the room the program made is told by the next ENTER");
+    TEST_ASSERT(took == 1 && tail == 2, "to the one that waits, which counts the SQE as its own");
+}
+
+// Every op is out here: the ring's free list is put aside for a while.
+static u32 g_lwa_asked;
+static void lwa_no_op(struct Loom *l) { (void)l; g_lwa_asked++; }
+void test_loom_enter_with_enough_takes_no_more(void) {
+    struct Loom *l = loom_create(2, 2, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_async_op *ops = l->op_free;
+    l->op_free = NULL;
+    (void)loom_post_cqe(l, 0x0DF1u, 0, 0);
+    loom_stage_sqe(l, 0, LOOM_OP_NOP, 0, 0, 0, 0x0DF2u);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    g_lwa_asked = 0;
+    loom_no_op_hook_for_test(lwa_no_op);
+    int enough = loom_enter(l, 1, 1, 0);
+    u32 asked  = g_lwa_asked;
+    int short_ = loom_enter(l, 1, 2, 0);
+    u32 again  = g_lwa_asked - asked;
+    loom_no_op_hook_for_test(NULL);
+    l->op_free = ops;
+    int late = loom_enter(l, 1, 2, 0);
+    bool idle = loom_idle_for_test(l);
+    loom_unref(l);
+    TEST_ASSERT(enough == 0 && asked == 1, "with what it waits for there, an ENTER looks for room once");
+    TEST_ASSERT(short_ == 0 && again == 2, "without, its wait looks again");
+    TEST_ASSERT(late == 1 && idle, "and the SQE runs when there is an op");
+}
+
+// `to_submit` counts slots of the ring, a dropped one too: what lies behind them the program
+// has not offered.
+void test_loom_enter_takes_no_more_than_offered(void) {
+    struct Loom *l = loom_create(4, 4, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    u32 *sqa = (u32 *)(l->ring_kva + l->sq_array_off);
+    for (u32 i = 0; i < 3; i++) loom_stage_sqe(l, i, LOOM_OP_NOP, 0, 0, 0, 0x0DF3u + i);
+    sqa[0] = 99u;
+    __atomic_store_n(&h->sq_tail, 3u, __ATOMIC_RELEASE);
+    int took    = loom_enter(l, 2, 2, 0);
+    u32 head    = l->sq_head, tail = l->cq_tail, dropped = h->dropped;
+    int rest    = loom_enter(l, 1, 1, 0);
+    u32 at_last = l->sq_head;
+    loom_unref(l);
+    TEST_ASSERT(took == 1 && tail == 1 && dropped == 1, "one slot is dropped and one SQE runs");
+    TEST_ASSERT(head == 2, "the third slot was not offered");
+    TEST_ASSERT(rest == 1 && at_last == 3, "until it is");
+}
+
+// A LINK binds the next SQE of the ring, whenever it is taken: also when the op it hangs on has
+// failed and its entry has gone back before.
+void test_loom_link_binds_the_next_sqe(void) {
+    struct Loom *l = loom_create(4, 8, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    u32 *sqa = (u32 *)(l->ring_kva + l->sq_array_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+    // Each in an ENTER of its own. An FSYNC of no handle fails at once.
+    static const struct { u8 opcode, flags; bool bad_index; s32 want; } step[] = {
+        { LOOM_OP_FSYNC, LOOM_SQE_LINK, false, -T_E_BADF },
+        { LOOM_OP_NOP,   0,             true,  0 },               // dropped: not the next SQE
+        { LOOM_OP_NOP,   LOOM_SQE_LINK, false, -T_E_CANCELED },
+        { LOOM_OP_NOP,   0,             false, -T_E_CANCELED },
+        { LOOM_OP_NOP,   0,             false, 0 },
+        { LOOM_OP_NOP,   LOOM_SQE_LINK, false, 0 },
+        { LOOM_OP_NOP,   0,             false, 0 },
+    };
+    u32 wrong = 0, freed = 0, posted = 0;
+    enum { STEPS = sizeof(step) / sizeof(step[0]) };
+    for (u32 i = 0; i < STEPS; i++) {
+        loom_stage_sqe(l, i % 4u, step[i].opcode, step[i].flags, 0, 0, 0x71C0u + i);
+        if (step[i].bad_index) sqa[i % 4u] = 99u;
+        __atomic_store_n(&h->sq_tail, i + 1u, __ATOMIC_RELEASE);
+        int took = loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+        if (took != (step[i].bad_index ? 0 : 1)) wrong++;
+        if (loom_idle_for_test(l)) freed++;
+        if (step[i].bad_index) continue;
+        const struct loom_cqe *c = &cqes[posted++ % 8u];
+        if (c->user_data != 0x71C0u + i || c->result != step[i].want) wrong++;
+    }
+    u32 tail = l->cq_tail;
+    loom_unref(l);
+    TEST_ASSERT(freed == STEPS, "each entry has gone back before the next SQE comes");
+    TEST_ASSERT(wrong == 0 && tail == STEPS - 1u, "a failure cancels what is linked to it, and nothing else");
 }
 
 // Actual native registry + navigation handle + private owner, without a peer

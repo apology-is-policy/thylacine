@@ -656,7 +656,7 @@ create-surface ──> WOVEN (weave allocated, mapped by client via Tweft)
 - **Map (the V2 realization)**: the client opens `surface/<id>/weave` and calls
   the generalized map syscall on that fd; the kernel issues `Tweft(F)` to
   tapestryd over the mounted session, joins the returned `share_id` to the
-  registered Burrow, and `burrow_share_into`s it RW (never X — W^X). Teardown
+  Burrow that tapestryd, the session's server, registered, and `burrow_share_into`s it RW (never X — W^X). Teardown
   inherits `ShareBoundedByFlow`: the weave fid's clunk drops the client
   mapping; T-1 handles the server side (§18.8).
 - **The backing decision (the ONE kernel delta beyond syscall genericity).**
@@ -811,20 +811,69 @@ struct tevent {              /* little-endian, 24 bytes, version-pinned wire */
   device (virtio-mouse) and SYNTHESIZED from consecutive absolute motion —
   load-bearing under abs-only frontends (QEMU cocoa with a tablet present
   never produces host rel events; the edge-stall at the host window
-  boundary is inherent to the abs source). Deltas leak no placement (pure
-  motion — D5-consistent). Queueing: back-of-queue REL records coalesce by
-  SUMMATION (replacement would lose motion; an interleaved event starts a
-  fresh record, preserving order) and the kind is droppable under stall
-  (lossy motion stream — a burst must never WEDGE a client). A relative-mode
-  client (SDL mouse-look) consumes PTR_REL and must NOT diff successive
-  PTR_MOVE positions (every motion emits both — a diff double-counts).
+  boundary is inherent to the abs source). A run of absolute motion ends
+  at motion from the relative device: the position that follows it is a
+  place and makes no delta, as is the first position after a change of
+  mode, which is a pixel of another screen, and the first after a
+  trusted-path episode, whose pointer travel is no client's (a pass of
+  the compositor can wait out a whole episode inside a request it makes
+  for an input event, so after a stage that handled input it asks the
+  seat again before it drains a pointer device). A frontend
+  that moves ONE pointer through both devices (it captures the pointer,
+  sends its motion through the mouse, and sends positions again from
+  where the mouse left it) would otherwise have that motion counted
+  twice. The two devices are drained one after the other, the tablet
+  first, so what both sent within one wake is not taken in the order it
+  happened. Deltas leak no placement (pure motion — D5-consistent).
+  Queueing: back-of-queue REL records coalesce by SUMMATION (replacement
+  would lose motion; an interleaved event starts a fresh record,
+  preserving order) and the kind is droppable under stall (lossy motion
+  stream — a burst must never WEDGE a client). A relative-mode client
+  (SDL mouse-look) consumes PTR_REL and must NOT diff successive PTR_MOVE
+  positions (every motion emits both — a diff double-counts).
 - **FRAME is the display clock** (D1's pacing signal): base virtio-gpu 2D has
   NO guest-visible vblank (`EVENT_DISPLAY` is config-change only — verified),
   so tapestryd SYNTHESIZES a fixed-rate FRAME tick (60 Hz default,
-  `clock-rate` ctl). Honest by construction; a real vblank source on future
+  `clock-rate` ctl): ticks fall due at exactly that rate, counted from an
+  anchor (never a rounded millisecond period, which at 60 Hz ran 62.5); the
+  poll timeout is read fresh and rounded up, so a wake is never early; a pass
+  that runs past a tick coalesces the missed ones into one; a rate change
+  (the ctl, or the idle throttle) re-anchors the count. A test build's root
+  `ctl` read also renders `clock-ns` (that render's monotonic time) and
+  `coalesced` (ticks that fell due inside a pass that had already ticked), so
+  a gate measures the rate in the guest: `tick + coalesced` over `clock-ns`.
+  Honest by construction; a real vblank source on future
   hardware backends slots in behind the same event. A client that only
   recycles on present-CQEs never needs FRAME (the game loop); a client that
   paces (video) arms it.
+- **FRAME is opt-in per surface** (vote 144, 2026-11-17). A surface receives
+  FRAME only while it is ARMED: `frame on` on its `ctl` fid arms it, `frame
+  off` disarms it, any other value is `E_INVAL`, and a new surface starts
+  disarmed. The arm belongs to the surface, not the connection: a client
+  arms each surface that paces, and a surface it re-creates (an SDL resize
+  re-open) starts disarmed again. The arm ADDS a condition and never removes
+  one -- an armed surface still gets a tick only while it is visible (hosted,
+  not backgrounded, resident; or visible chrome), so a backgrounded console
+  leaf stays dormant. The first tick after `frame on` is the first one
+  delivered; `frame off` also drops the one FRAME the surface may have
+  queued, so once its Rwrite returns no tick reaches the surface except one
+  a read had already carried. aurora, the shell image's console renderer
+  (FRAME is its cursor blink and the heartbeat its drain rides),
+  `SDL_thylacine` (present pacing) and `tapestry-demo` arm; halcyond -- the
+  console renderer of the Halcyon image, and the session compositor -- and
+  its chrome do not. An idle client that never arms is never woken by the
+  clock, so an event wait is bounded only by events: a client that wants its
+  wait bounded arms FRAME or keeps its own timer. A client with several
+  surfaces on one ring must also not block on an event its own poll already
+  reaped for another surface (`EventRing::take_stranded`): no tick comes to
+  re-run its pass. The clock itself keeps running for the compositor's own
+  per-tick work (the drag coalesce, the cursor, deferred repaints, storage)
+  whether or not any surface is armed. Heritage: Plan 9's draw has no
+  compositor clock at all -- a client draws when it has something; Wayland's
+  `wl_surface.frame`, X11 Present's notify, CADisplayLink and Choreographer
+  are each requested by the client. The push-to-every-visible-surface it
+  replaces cost an idle halcyond session ~60 FRAMEs a second across its
+  surfaces, every one dropped (AS-4f gate 2: 863 of 867 events in 14.3 s).
 - **FRAME intent** (the declared throttle axis): a surface declares STATIC
   (default) or DYNAMIC via `intent <static|dynamic>` on its `ctl` fid. While a
   DYNAMIC surface is VISIBLE the compositor pins the synthesized clock to the
@@ -833,7 +882,10 @@ struct tevent {              /* little-endian, 24 bytes, version-pinned wire */
   throttle's present floor with a held key — the ~500 ms `core=dynamic` stutter).
   Visible-gated: a hidden DYNAMIC surface throttles like any other.
   `SDL_thylacine` declares DYNAMIC; console and chrome stay STATIC. See
-  reference/139 "Frame intent".
+  reference/139 "Frame intent". Intent and the arm are separate axes:
+  intent sets the clock's RATE while the surface is visible, the arm sets
+  DELIVERY. A DYNAMIC surface that never arms still pins the rate; an armed
+  STATIC surface still throttles.
 - The Super/Hyper compositor-control layer (§14) is intercepted ABOVE this
   stream: reserved chords never reach a surface's events.
 
@@ -862,8 +914,10 @@ Stage 0 (V1) ships ONLY `ctl` + `surface/` with one fullscreen surface; the
 `pane/` + `layout` layer arrives at G-6 (the §15 schema otherwise stands).
 "weave" as the map-fid name is the thematic proposal of record (the woven
 picture a client maps and draws into); `fb` is the fallback if it reads as
-obscuring. The tree is served by tapestryd over `/srv` + dev9p, mounted at
-`/dev/tapestry` by the boot chain (the /net mount precedent).
+obscuring. The tree is served by tapestryd over `/srv` + dev9p. Each login
+mounts it at `/dev/tapestry` for itself (votes M104 to M106,
+COMPOSITOR-SUPERVISION.md section 10 item 7); the boot chain mounts it only for
+its own check, and unmounts it again.
 
 A hosted surface's `title TEXT` writes the hosting pane's canonical tag and
 notifies the session to repaint its header. The surface owner cannot use this
@@ -879,8 +933,17 @@ records it.
 
 ### 18.6 Determinism mode (the §16 wire, made concrete)
 
-`test-mode on` (global ctl; **dev/test builds only** — the #880
-strip-for-production class, enforced at build time, not runtime):
+`test-mode on` (global ctl; **gated at runtime in every image AND stripped
+from production builds** -- operator vote 136, 2026-11-17, #880: a conn is
+admitted only if its live peer is the console renderer, or is in the session
+that owns the console with a user principal -- AURORA-CONFIG.md 3.3's cfg-3
+bullet has the rule and who it admits on each image; the `TEST_LEVERS=n`
+production build compiles the verbs out, so an admitted caller gets
+E_OPNOTSUPP, proven by content in build.sh and `tools/check-production.sh`;
+the mode ends when the conn that last turned it on closes). The same gate covers
+`tick` and the `probe-screen` pixel oracle, which reads a texel of the
+composed screen and says it on tapestryd's console (it returns nothing to the
+caller):
 
 - freezes the FRAME clock (ticks only on `tick` ctl writes — the test drives
   time), suppresses cursor blink + animation timers tapestryd owns, and
@@ -1099,9 +1162,11 @@ surface clients don't) + renderer-role protection + the D5 read ACL are
 the Halcyon-era multi-untrusted-client fix (task #42) -- **REALIZED at H-4 (the D decision, ratified 2026-09-02): the WM-control capability is the `Session(principal)` actor tapestryd derives from the kernel-stamped `srv_peer_info.principal_id` (no new grant); a session-side layout tool, run as the user, drives layout, and placement is a one-shot `claim` token (HALCYON.md 13.6/13.7).** A partial
 owner-scope now would break the global-WM model (the no-overfit trap).
 The global `clock-rate` ctl is the same same-session-trust family;
-`test-mode`/`tick`/`release`/HOLD are dev-build-only (the `test-mode`
-cargo feature, stripped to `E_OPNOTSUPP` for production — the #880
-class), with `release` additionally F2-owner-gated. Gate:
+`test-mode`/`tick`/`release`/HOLD live behind the `test-mode` cargo
+feature, stripped to `E_OPNOTSUPP` by the production build (`TEST_LEVERS=n`
+-- the #880 class, realized by vote 136), and `test-mode`/`tick`/`probe-screen`
+are also gated at runtime on the renderer-or-console-owner axis (18.6), with
+`release` F2-owner-gated. Gate:
 `ls-gfx-panes.exp` + `/bin/tapestry-battery` (structure + exact pixels
 via `screendump -P`/`ppm-sample` + QMP focus legs + the collapse coda);
 ls-gfx / ls-gfx-live / the per-boot `-c` gate stay green. As-built:
@@ -1205,9 +1270,10 @@ lives in the client's registered buffer, so a separate slice reference
 would be redundant indirection — the inline array preserves the
 registered-buffer intent with zero extra machinery. (g) **Determinism
 mode** (§18.6 + F13 + F15) behind the `test-mode` cargo feature
-(default-on for the dev tree; production builds strip it —
-`--no-default-features` — and every verb answers E_OPNOTSUPP, the #880
-class): `test-mode on` freezes the FRAME clock (the serve loop stops
+(default-on for the dev tree; the production build strips it --
+`TEST_LEVERS=n` builds the crate `--no-default-features` -- and every verb
+answers E_OPNOTSUPP to a caller the gate admits, the #880 class; the gate
+runs in every image, on the renderer-or-console-owner axis of 18.6, vote 136): `test-mode on` freezes the FRAME clock (the serve loop stops
 wall-clock ticks — queued FRAME events drain normally, which IS the
 F15 transition discipline for a synchronous single-threaded engine;
 the anchor re-seats on unfreeze so no backlog fires), `tick` drives
@@ -1293,7 +1359,10 @@ re-attaches `/dev/tapestry` and re-creates its surfaces (the netd Plan-9
 reconnect shape — MENAGERIE §4). The spec gains a `ServerDeath` action driving
 every generation to RETIRING with the client mapping still live, proving #847
 holds (pages alive, no UAF) while the resource is gone (§18.8; landed with this
-amendment).
+amendment). The mechanism here predates Lictor, which now holds the GPU
+resources and retires a dead compositor's; it is superseded by
+`docs/COMPOSITOR-SUPERVISION.md` (votes M86 and M92 to M94, 2026-12-15),
+which keeps this client contract.
 
 **F5 [P2] — the event never-drop set + bounded buffer.** CONFIGURE, CLOSE,
 FOCUS, and key press/release transitions are NEVER dropped; only FRAME and
@@ -1339,7 +1408,7 @@ recorded as the compositor's I-32/#65 composition point.
 **F10 [P2] — the framebuffer map path is its own branch** (not a reuse of the
 netd Tweftio path). `weft_binding_alloc` rejects `pages == NULL` (a DMA weave)
 and builds a Tweftio ring view irrelevant to a passive framebuffer. The
-framebuffer-weave map claims (`weft_share_claim`) + `burrow_share_into`s WITHOUT
+framebuffer-weave map claims (`weft_share_claim_offered`) + `burrow_share_into`s WITHOUT
 the Tweftio binding/ring-view, and reports stride/offsets from the KObj_DMA
 geometry (not `burrow->pages`). Scoped into G-2; part of the "real machinery"
 F3 corrects.
@@ -1423,6 +1492,11 @@ freed DMA pages charged to nothing live. Resolution: the crash contract adds a
 a per-client shared-mapping budget (the I-32/#65 composition axis F9 opens), so
 the pin is bounded + accounted, not an unqualified "#847 keeps pages alive"
 feature. Both land with the G-2/G-3 crash-contract impl.
+Amended 2026-12-16 (vote M102, COMPOSITOR-SUPERVISION.md section 10): for Warp
+GPU buffers and host-visible BAR ranges the reaper leaves fresh zero pages at
+the same addresses, charged to the client's own page budget, because Vulkan
+keeps a lost device's mapped memory valid for host access. Weave mappings keep
+the `snare:segv` contract.
 
 **R2-F4 [P2] — the never-drop set + bounded buffer had no overflow disposition
 (a stalled client → compositor DoS).** Bound: the droppable class is exactly

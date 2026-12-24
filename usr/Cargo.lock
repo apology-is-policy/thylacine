@@ -980,6 +980,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 name = "libtapestry"
 version = "0.1.0"
 dependencies = [
+ "libdriver",
  "libhalcyon",
  "libthyla-rs",
 ]
@@ -1094,6 +1095,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mac-line-probe"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
+name = "macline"
+version = "0.1.0"
+
+[[package]]
 name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1146,6 +1158,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mycelium-probe"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
 name = "net-echo"
 version = "0.1.0"
 dependencies = [
@@ -1191,6 +1210,13 @@ name = "nettest"
 version = "0.1.0"
 dependencies = [
  "coreutils",
+ "libthyla-rs",
+]
+
+[[package]]
+name = "newns"
+version = "0.1.0"
+dependencies = [
  "libthyla-rs",
 ]
 
@@ -2249,6 +2275,15 @@ name = "virtio-net-probe"
 version = "0.1.0"
 dependencies = [
  "libthyla-rs",
+]
+
+[[package]]
+name = "virtio-serial"
+version = "0.1.0"
+dependencies = [
+ "libdriver",
+ "libthyla-rs",
+ "macline",
 ]
 
 [[package]]

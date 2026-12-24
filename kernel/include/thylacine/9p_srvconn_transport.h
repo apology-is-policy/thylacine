@@ -73,20 +73,15 @@
 //   when empty; a transiently-full ring surfaces as
 //   P9_TRANSPORT_EAGAIN and the #349 flow control absorbs it.
 //
-// - recv: reads block on s2c via `srvconn_client_recv`. Each blocking
-//   recv is bounded by `cn->client_deadline_ns`. SYS_ATTACH_9P_SRV
-//   sets `SRVCONN_HANDSHAKE_DEADLINE_NS` BEFORE the Tversion/Tattach
-//   handshake (R1 F1 close). Post-attach, the dev9p call sites
-//   (sys_walk_open / sys_read / sys_write KOBJ_SPOOR) do NOT yet arm
-//   their own per-op deadlines (v1.x lift); the adapter's recv
-//   AUTO-ARMS `SRVCONN_OP_DEADLINE_NS` when the deadline is missing
-//   (== 0) OR already lapsed (now >= deadline) (R1 F2 + R2 F1R2
-//   close). The dev9p path is therefore bounded by a fresh per-op
-//   wallclock cap; a hung peer surfaces as -1 via TIMEDOUT rather
-//   than wedging the caller. A future dev9p refactor that arms a
-//   per-op deadline at the call site BEFORE entering the adapter
-//   takes precedence (the auto-arm only fires when the deadline is
-//   missing or lapsed).
+// - recv: reads block on s2c via `srvconn_client_recv`, bounded by
+//   `cn->client_deadline_ns`. `srvconn_attach_dev9p_root` arms
+//   `SRVCONN_HANDSHAKE_DEADLINE_NS` before the Tversion and clears it
+//   once the session is OPEN (#841): a steady-state recv blocks until
+//   a frame, EOF or the caller's death, as Plan 9's and Linux's 9P
+//   mounts do, because a reply abandoned in flight would desync the
+//   shared byte stream. The adapter arms no deadline of its own. The
+//   `deadline` op hands the same instant to the client's handshake
+//   wait for room (vote M70).
 //
 // - close: drops the adapter's srvconn_ref. Idempotent under
 //   re-close (no-ops once the inner srvconn pointer is cleared).
@@ -96,12 +91,13 @@
 // =============================================================================
 //
 // Matches the underlying transport core -- NOT thread-safe internally.
-// Callers serialize. At v1.0 the kernel 9P client serializes per-
-// session via `p9_client.lock`, so at most one thread drives send/recv
-// against the rings at a time. The wrapped SrvConn's per-direction
-// channels each have a single blocking consumer (the kernel 9P client
-// for s2c reads); the byte-mode-only adapter is the SOLE consumer of
-// c2s writes + s2c reads.
+// The kernel 9P client sends under `p9_client.lock`, so frames never
+// interleave on c2s. Its reader -- one at a time, the role ARCH 21.10
+// elects -- may call recv with that lock dropped, so a send and a recv
+// can run at once: they touch different rings, each under its own
+// SrvConn lock. A second blocking recv parks on s2c's read role (#354).
+// The byte-mode-only adapter is the SOLE kernel consumer of c2s writes
+// + s2c reads; the attach's take keeps EL0 off the rings (votes M67-M68).
 //
 // =============================================================================
 

@@ -19,11 +19,13 @@
 //     returns a Walkqid carrying the resulting Spoor + the qids of the
 //     successfully-walked path components (variable-length tail).
 //
-// State invariant (v1.0 single-CPU):
-//   alive iff (ref > 0)
+// State invariant:
+//   alive iff (kept > 0)
 //   ref tracks BOTH handle holders AND in-flight walk/open/read paths
 //   (any code path that has a `struct Spoor *` it intends to dereference
-//   holds a ref; the ref is released by spoor_unref or spoor_clunk).
+//   holds a ref; the ref is released by spoor_unref or spoor_clunk), and
+//   all of them together are one of `kept`. The rest of `kept` are the
+//   image cache's holds (spoor_keep), which outlive every other holder.
 //
 // Phase 4+ extensions:
 //   - Spoor identity for 9P-mounted namespaces (the dev becomes the 9P
@@ -141,7 +143,7 @@ static inline u8 qid_type_to_dtype(u8 qtype) {
                                // instead of sleeping when the op would block. Standard
                                // BYTE semantics (partial read/write is fine; EAGAIN only
                                // when FULLY would-block) -- distinct from CNBFRAME's
-                               // frame-atomic 9P-tx mode above. Per-fd (per-Spoor =
+                               // frame-atomic 9P-tx mode above. Per-Spoor (=
                                // per-open-file-description), copied on the Spoor clone.
 #define CSLOWKNOWN (1u << 8)   // ARCH 8.8.3: CSLOW below has been learned for this open
                                // file, from its Dev's stat type on its first Linux read
@@ -225,8 +227,13 @@ struct Spoor {
 
     spin_lock_t   lock;        // per-Spoor lock; reserved for Phase 5+ SMP
     int           ref;         // refcount; spoor_alloc sets to 1
-    int           fd_refs;     // handle-table slots naming this Spoor, and a spawn's
-                               // endowments on their way to a child's table, each of
+    int           kept;        // the image cache's holds (spoor_keep), plus one for
+                               // all of `ref` together: born 1. The last to go
+                               // closes c. When `ref` reaches 0 with a keep left,
+                               // Dev.handover runs. Only a holder of a ref adds a
+                               // keep, so once `ref` is 0 this only falls.
+    int           fd_refs;     // handle-table slots naming this Spoor, and waiting
+                               // offers of it (mycelium.h), each of
                                // which also holds a ref; every other ref (a map,
                                // a mount, a Loom registration, a lock call) is no
                                // descriptor. spoor_fd_ref / spoor_fd_drop.
@@ -337,6 +344,12 @@ struct Spoor *spoor_alloc(struct Dev *d);
 // Extincts on NULL / corrupted magic / ref <= 0 (UAF defense).
 void spoor_ref(struct Spoor *c);
 
+// Take a reference only while one is held: false once the count reached 0,
+// when the last holder's close is running (the storage stays valid until
+// that close returns), or when only keeps are left (spoor_keep). For a caller that finds c through a registry its
+// close leaves, under the registry's lock (dev9p's holder registry).
+bool spoor_tryref(struct Spoor *c);
+
 // Decrement ref. If ref reaches 0, free the Spoor (releases SLUB slot;
 // magic is clobbered).
 //
@@ -386,6 +399,23 @@ void spoor_clunk(struct Spoor *c);
 // spoor_clunk that returns the Dev close hook's result: 0, or the hook's
 // negative error on the last drop (0 while another holder keeps the Spoor).
 int spoor_clunk_rc(struct Spoor *c);
+
+// A keep is the image cache's hold on an open file (ARCH 21.12 part 7), and a
+// kept open's hold on what it was opened from. It keeps c open as a reference
+// does, but it is nobody's: when only keeps are left, the Dev is told
+// (Dev.handover), and what c holds stops counting against whoever opened it.
+//   spoor_keep       -- turns the caller's reference into a keep.
+//   spoor_unkeep     -- drops one. The last hold of either kind closes c, so it
+//                       may sleep, as spoor_clunk may.
+//   spoor_others_hold -- does anything but the caller's one reference hold c?
+//   spoor_keep_is_last -- would dropping the caller's keep close c? True stays
+//                       true; false may be out of date at once.
+// A keep's holder may use c through its Dev, but must not take a reference:
+// there may be none left to add to.
+void spoor_keep(struct Spoor *c);
+void spoor_unkeep(struct Spoor *c);
+bool spoor_others_hold(const struct Spoor *c);
+bool spoor_keep_is_last(const struct Spoor *c);
 
 // Descriptors, as opposed to references. A handle slot counts itself here when
 // it comes to name c; the slot that takes the count to zero is c's last close
@@ -437,6 +467,10 @@ int spoor_stat_native(struct Spoor *c, struct t_stat *out);
 // the Dev cannot answer (no stat_native / stat error). The caller owns the
 // failure policy -- see image.h's file_limit contract.
 u64 spoor_file_size(struct Spoor *c);
+
+// The same, and the version the stat answered with in *vers_out (untouched on
+// UNKNOWN): a file mapping keys its Image on it (image_lookup_or_create_at).
+u64 spoor_file_size_vers(struct Spoor *c, u32 *vers_out);
 
 // =============================================================================
 // Namespace name retention (#66 -- the Plan 9 Chan.path; I-33). The bridge

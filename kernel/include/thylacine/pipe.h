@@ -22,7 +22,7 @@
 //     nothing.
 //
 // Lifecycle:
-//   - pipe_create allocates one shared ring + two Spoors. The ring has
+//   - pipe_create_charged allocates one shared ring + two Spoors. The ring has
 //     refcount = 2 (one per Spoor).
 //   - Each Spoor's close hook decrements the ring's refcount. The ring
 //     is freed when both endpoints have been clunked.
@@ -61,8 +61,10 @@ void pipe_init(void);
 // (ref=1 each); spoor_clunk on each releases the per-endpoint ring ref.
 //
 // The two Spoors share the same ring; the ring's storage outlives
-// EITHER endpoint and is freed only when BOTH are clunked.
-int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end);
+// EITHER endpoint and is freed only when BOTH are clunked. It is user memory: out of
+// the pool, and refused when that is full unless `exempt` (alloc_user_pages).
+int pipe_create_charged(bool exempt, struct Spoor **out_read_end,
+                        struct Spoor **out_write_end);
 
 // Hang up a write end without closing it (ARCH 10.3; the 9P client's death
 // hangup, ARCH 21.10): the reader drains what was written and then reads
@@ -71,6 +73,15 @@ int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end);
 // frees once. Spinlock and wake only, so it is legal under the 9P client's
 // c->lock. False -- and nothing done -- for anything but a pipe's write end.
 bool pipe_hangup_write(struct Spoor *write_end);
+
+// Whether a whole frame of `need` bytes fits the ring a pipe's write end feeds
+// (a CNBFRAME write commits whole frames only), or the next write fails at once
+// (an end hung up or closed, or not a pipe's write end). False for a frame no
+// ring could hold. With `pw` non-NULL the hook goes on the ring's room list
+// under the ring lock, which every read that drains bytes walks, and every
+// close and hang-up; no write does. Spinlock only, so it is legal under the 9P
+// client's c->lock.
+bool pipe_frame_fits(struct Spoor *write_end, long need, struct poll_waiter *pw);
 
 // Read a pipe's read end without sleeping, whatever its O_NONBLOCK: what it
 // holds, 0 at EOF, -T_E_AGAIN when it is empty. For the kernel's own reads of
@@ -87,6 +98,17 @@ u64 pipe_total_freed(void);
 #ifdef KERNEL_TESTS
 // Tests only: the hooks on the ring's wait-list, `end` either end of the pipe.
 u32 pipe_poll_hooks_for_test(struct Spoor *end);
+// Tests only: the hooks on the ring's room list (pipe_frame_fits).
+u32 pipe_room_hooks_for_test(struct Spoor *end);
+// Tests only: the ring's references (one per open end, one per owed walk).
+int pipe_ring_refs_for_test(struct Spoor *end);
+// Tests only: the bytes the ring holds, under its lock.
+u32 pipe_bytes_for_test(struct Spoor *end);
+// Tests only: refuse the next `n` creations as a failed allocation would; returns the
+// count it replaces.
+u32 pipe_fail_creates_for_test(u32 n);
+// Tests only: a pipe of the system's own.
+int pipe_create(struct Spoor **out_read_end, struct Spoor **out_write_end);
 #endif
 
 #endif  // THYLACINE_PIPE_H

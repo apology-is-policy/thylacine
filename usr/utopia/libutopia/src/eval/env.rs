@@ -672,6 +672,20 @@ impl Env {
         libthyla_rs::t_putstr(s);
     }
 
+    /// The shell's own error line, on its stderr, as `emit_line` is on its
+    /// stdout: a session's terminal, or where a script's caller sent it.
+    pub fn emit_err(&self, s: &str) {
+        if self.stdio_inherit {
+            // SAFETY: t_write is the SYS_WRITE SVC wrapper; s is a valid
+            // byte slice and fd 2 is the shell's stderr.
+            let n = unsafe { libthyla_rs::t_write(2, s.as_ptr(), s.len()) };
+            if n == s.len() as i64 {
+                return;
+            }
+        }
+        libthyla_rs::t_putstr(s);
+    }
+
     /// Request shell termination with `code` (the `exit` builtin).
     /// One-shot: the first request wins (a nested `exit` while one is
     /// already pending does not overwrite it).

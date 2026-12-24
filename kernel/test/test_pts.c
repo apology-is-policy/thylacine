@@ -57,6 +57,7 @@
 #include <thylacine/handle.h>
 #include <thylacine/notes.h>
 #include <thylacine/proc.h>
+#include <thylacine/territory.h>
 #include <thylacine/pts.h>
 #include <thylacine/spoor.h>
 #include <thylacine/srvconn.h>
@@ -402,6 +403,25 @@ void test_pts_syscall_gates(void) {
         -T_E_INVAL, "TTY_GET_FG on a bad fd rejects");
     TEST_EXPECT_EQ(sys_tty_signal_for_proc(srv, 0, TTY_SIG_INT), -T_E_INVAL,
         "TTY_SIGNAL on pts_id 0 rejects");
+
+    // Confined, with everything else as it was: the three that control a terminal are
+    // refused before the fd is looked at. Who has the terminal may still be read.
+    const u64 pgid = (u64)srv->pgid;
+    TEST_EXPECT_EQ(sys_tty_fd_op_for_proc(srv, (u64)fd_srv, SYS_TTY_SET_FG, pgid),
+        -T_E_INVAL, "control: TTY_SET_FG looks at the fd");
+    TEST_EXPECT_EQ(sys_tty_fd_op_for_proc(srv, (u64)fd_srv, SYS_TTY_CONT, pgid),
+        -T_E_INVAL, "control: TTY_CONT looks at the fd");
+    if (!srv->territory) srv->territory = territory_alloc();
+    TEST_ASSERT(srv->territory != NULL, "territory_alloc");
+    proc_confine(srv);
+    TEST_EXPECT_EQ(sys_tty_fd_op_for_proc(srv, (u64)fd_srv, SYS_TTY_ACQUIRE, 0),
+        -T_E_ACCES, "a confined Proc takes no terminal");
+    TEST_EXPECT_EQ(sys_tty_fd_op_for_proc(srv, (u64)fd_srv, SYS_TTY_SET_FG, pgid),
+        -T_E_ACCES, "nor its foreground");
+    TEST_EXPECT_EQ(sys_tty_fd_op_for_proc(srv, (u64)fd_srv, SYS_TTY_CONT, pgid),
+        -T_E_ACCES, "and resumes no job");
+    TEST_EXPECT_EQ(sys_tty_fd_op_for_proc(srv, (u64)fd_srv, SYS_TTY_GET_FG, 0),
+        -T_E_INVAL, "TTY_GET_FG is not refused for that");
 
     // handle_close runs devsrv_close on both endpoints (teardown is
     // idempotent); each drops the ref fabricated for its Spoor.
@@ -804,7 +824,7 @@ void test_pts_teardown_hup_cont(void) {
     TEST_EXPECT_EQ(pts_note_count(leader, NOTE_NAME_TTY_HUP), 1u,
         "the out-of-fg controlling process got the hup (F13 dual target)");
     TEST_ASSERT((__atomic_load_n(&m->proc_flags, __ATOMIC_ACQUIRE) &
-                 PROC_FLAG_TTY_TERMINATE_PENDING) != 0,
+                 PROC_FLAG_HUP_TERMINATE_PENDING) != 0,
         "the uncaught hup armed the terminate latch on the resumed member");
 
     m->threads = NULL;
@@ -1047,7 +1067,11 @@ static void pts_test_interaction_lifecycle(void) {
 // fixture: version/attach consume frozen wire replies; no walk is performed.
 // In particular, no caller supplies the
 // observer's stripes to sys_pty_register_for_proc.
-static struct p9_client pti_front_clients[2];
+static void *fx_pti_front_clients_slot;
+static struct p9_client *fx_pti_front_clients(void) {
+    return test_fixture(&fx_pti_front_clients_slot, 2 * sizeof(struct p9_client));
+}
+
 static u8 pti_front_rx[2][64];
 static void pts_test_interaction_front(void) {
     const char *failure = NULL;
@@ -1071,7 +1095,7 @@ static void pts_test_interaction_front(void) {
         srvconn_set_byte_mode(conns[i]);
         PTI_FRONT_CHECK(p9_srvconn_transport_init(&transports[i], conns[i]) == 0,
                         "HI1 front adapter initialized");
-        PTI_FRONT_CHECK(p9_client_init(&pti_front_clients[i], 0, SRVCONN_MSIZE,
+        PTI_FRONT_CHECK(p9_client_init(&fx_pti_front_clients()[i], 0, SRVCONN_MSIZE,
             p9_srvconn_transport_ops(&transports[i]), pti_front_rx[i], 64) == 0,
             "HI1 front client initialized");
         initialized[i] = true;
@@ -1083,9 +1107,9 @@ static void pts_test_interaction_front(void) {
         };
         PTI_FRONT_CHECK(srvconn_server_send(conns[i], replies, sizeof(replies)) == sizeof(replies),
                         "HI1 front handshake replies staged");
-        PTI_FRONT_CHECK(p9_client_handshake(&pti_front_clients[i], NULL, 0, NULL, 0, 1001) == 0,
+        PTI_FRONT_CHECK(p9_client_handshake(&fx_pti_front_clients()[i], NULL, 0, NULL, 0, 1001) == 0,
                         "HI1 front real transport handshake");
-        roots[i] = dev9p_attach_client(&pti_front_clients[i], 0);
+        roots[i] = dev9p_attach_client(&fx_pti_front_clients()[i], 0);
         PTI_FRONT_CHECK(roots[i], "HI1 front root attached");
     }
     roots[0]->qid.path = 940;
@@ -1164,7 +1188,7 @@ static void pts_test_interaction_front(void) {
     }
     PTI_FRONT_CHECK(last >= 0, "HI1 handle table filled");
     PTI_FRONT_CHECK(sys_pty_register_for_proc(host, PTY_INTERACTION_WATCH,
-        binding, 0, 0) == -T_E_NOMEM, "HI1 WATCH handle allocation failure reported");
+        binding, 0, 0) == -T_E_MFILE, "HI1 WATCH on a full handle table answers EMFILE");
     PTI_FRONT_CHECK(handle_close(host, last) == 0, "HI1 release one handle slot");
     s64 watch_fd = sys_pty_register_for_proc(host, PTY_INTERACTION_WATCH, binding, 0, 0);
     PTI_FRONT_CHECK(watch_fd >= 0, "HI1 failed WATCH releases reservation for retry");
@@ -1182,8 +1206,8 @@ cleanup:
     for (unsigned i = 0; i < 2; ++i) {
         if (roots[i]) spoor_clunk(roots[i]);
         if (initialized[i]) {
-            (void)p9_client_close(&pti_front_clients[i]);
-            p9_client_destroy(&pti_front_clients[i]);
+            (void)p9_client_close(&fx_pti_front_clients()[i]);
+            p9_client_destroy(&fx_pti_front_clients()[i]);
         } else if (transports[i].cn) {
             struct p9_transport_ops ops = p9_srvconn_transport_ops(&transports[i]);
             (void)ops.close(ops.ctx);
@@ -1241,7 +1265,7 @@ static void pts_test_interaction_retirement_race(void) {
     PTI_RACE_CHECK(terminal > 0, "HI1 race terminal minted");
     pti_retire_job.issued = pti_retire_job.finished = 0;
     pti_retire_job.stop = pti_retire_job.exited = false;
-    worker = thread_create(kproc(), pti_retire_worker);
+    worker = test_kthread_create(pti_retire_worker);
     PTI_RACE_CHECK(worker, "HI1 race worker created");
     ready(worker);
     for (u32 iteration = 1; iteration <= 256; ++iteration) {
@@ -1290,9 +1314,10 @@ cleanup:
     // assertion failure therefore cannot escape into later tests' lineage.
     if (worker) {
         __atomic_store_n(&pti_retire_job.stop, true, __ATOMIC_RELEASE);
-        test_kthread_join_free(worker, &pti_retire_job.exited);
+        if (test_kthread_join_free(worker, &pti_retire_job.exited)) worker = NULL;
     }
-    if (registered) poll_waiter_list_unregister(&waiter);
+    if (registered) poll_waiter_list_unregister(&waiter);   // this frame's own
+    if (worker) return;             // never exited: what it can name stays
     if (watch) spoor_clunk(watch);
     if (binding > 0) {
         struct pts_interaction_call c = { .binding_id = (u64)binding };

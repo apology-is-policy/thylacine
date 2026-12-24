@@ -1,0 +1,116 @@
+#!/usr/bin/expect -f
+# tools/interactive/ut-errors.exp -- ut says so when a command is not started
+# (UTOPIA-SHELL-DESIGN.md 8.5, vote M119).
+#
+# A command that never ran prints nothing itself: a name that is not found, a file a redirect
+# cannot open. ut prints one line for it, "ut: " and what failed, in the foreground, in the
+# background, in a pipeline and in a command substitution, and $status and $errstr stay what
+# they were. In a script the line goes where the script's errors go.
+#
+# No typed line holds "ut: ", so the terminal's echo answers no wait. The control is a
+# command that starts and fails: it has said so itself, and ut adds nothing.
+#
+# HVF: shell output on the serial console, no device surface.
+set ::env(THYLACINE_ACCEL) hvf
+source [file join [file dirname [info script]] lib.exp]
+
+set missing {no such file or namespace entry}
+# The line, once, whole, at the start of a line; `what` names it.
+proc said {re what} {
+    global timeout lc_cmd_timeout
+    set timeout $lc_cmd_timeout
+    expect {
+        -re "\[\r\n\]($re)\r" { lc_step "saw: $what: $expect_out(1,string)" }
+        -re {EXTINCTION:} { lc_extinction_fail "ut-errors: $what" }
+        timeout { lc_fail "ut-errors: ut printed nothing for $what" }
+        eof { lc_fail "EOF: ut-errors: $what" }
+    }
+}
+# `cmd`, then a marker line; what came before the marker holds ut's own lines `n` times.
+set quiet_n 0
+proc says {n cmd marker what} {
+    global timeout lc_cmd_timeout
+    set tok "ue-[incr ::quiet_n]"
+    lc_send "$cmd; echo $tok $marker"
+    set timeout $lc_cmd_timeout
+    expect {
+        -re "^(.*)\[\r\n\]$tok (\[^\r\n\]*)\r" {
+            set body $expect_out(1,string)
+            set ::marked $expect_out(2,string)
+        }
+        -re {EXTINCTION:} { lc_extinction_fail "ut-errors: $what" }
+        timeout { lc_fail "ut-errors: no answer after $what" }
+        eof { lc_fail "EOF: ut-errors: $what" }
+    }
+    set got [regexp -all {[\r\n]ut: } $body]
+    if {$got != $n} { lc_fail "ut-errors: $what: ut printed $got lines, want $n" }
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+lc_send "nosuch-uterr"
+said "ut: nosuch-uterr: $missing" "a command that does not exist"
+lc_run_expect {echo unk $status} "unk 127\r"
+says 1 "nosuch-uterr" {$status} "the same, counted"
+if {$marked ne "127"} { lc_fail "ut-errors: \$status after it is $marked, want 127" }
+
+# What $errstr holds after a command in front, and still holds after a background pipeline
+# of which one part does not start: that has never set it.
+proc errstr {what} {
+    set tok "es-[incr ::quiet_n]"
+    lc_send "echo $tok is \$errstr"
+    lc_within $::lc_cmd_timeout {
+        -re "\[\r\n\]$tok is ?(\[^\r\n\]*)\[\r\n\]" { return $expect_out(1,string) }
+        -re {EXTINCTION:} { lc_extinction_fail "ut-errors: $what" }
+        timeout { lc_fail "ut-errors: no \$errstr after $what" }
+        eof { lc_fail "EOF: ut-errors: $what" }
+    }
+}
+says 1 "nosuch-uterr" {$status} "the same, for its reason"
+set reason [errstr "a command that does not exist"]
+if {$reason eq ""} { lc_fail "ut-errors: \$errstr is empty after a command that does not exist" }
+lc_send "echo x | nosuch-uterr-part &"
+said "ut: nosuch-uterr-part: $missing" "a part of a background pipeline"
+set now [errstr "a part of a background pipeline"]
+if {$now ne $reason} { lc_fail "ut-errors: a background pipeline changed \$errstr from <$reason> to <$now>" }
+lc_step "saw: \$errstr is <$reason> after a command in front, and a background pipeline leaves it"
+
+lc_send "echo x >> /nonexistent-uterr/f"
+said "ut: >> /nonexistent-uterr/f: open failed: \[A-Za-z\]+" "a file a redirect cannot open"
+lc_run_expect {echo redir $status} "redir 1\r"
+
+lc_send "nosuch-uterr-bg &"
+said "ut: nosuch-uterr-bg: $missing" "a command in the background"
+
+lc_send "echo x | nosuch-uterr-pipe"
+said "ut: nosuch-uterr-pipe: $missing" "an element of a pipeline"
+
+lc_send {let v = `{nosuch-uterr-sub}}
+said "ut: nosuch-uterr-sub: $missing" "a command substitution"
+
+# The control: a command that started, and failed, in its own words.
+says 0 "ls /nonexistent-uterr" {$status} "a command that starts and fails"
+if {$marked eq "0"} { lc_fail "ut-errors: ls of a missing directory succeeded: the control says nothing" }
+lc_step "saw: a command that starts and fails is not ut's to report (status $marked)"
+
+# In a script: the line says why it stopped, and the next line does not run.
+lc_send {echo 'echo x > /nonexistent-uterr/g; echo uterr-after' > /tmp/uterr}
+lc_run_expect {echo uscript $status} "uscript 0\r"
+lc_send "ut /tmp/uterr"
+said "ut: > /nonexistent-uterr/g: open failed: \[A-Za-z\]+" "a script stopped by it"
+lc_send {echo sstat $status}
+set timeout $lc_cmd_timeout
+expect {
+    -re {\nuterr-after\r} { lc_fail "ut-errors: the script ran past its failed redirect" }
+    -ex "sstat 1\r" { lc_step "saw: the script ended there with status 1" }
+    -re {sstat ([0-9]+)\r} { lc_fail "ut-errors: the script exited $expect_out(1,string), want 1" }
+    -re {EXTINCTION:} { lc_extinction_fail "ut-errors: the script" }
+    timeout { lc_fail "ut-errors: no status from the script" }
+    eof { lc_fail "EOF: ut-errors: the script" }
+}
+# Its errors go where its caller sends them.
+lc_run_expect {rm /tmp/uterr; echo removed $status} "removed 0\r"
+lc_quit
+lc_pass "ut-errors: one line for each command that is not started, none for one that is"
+exit 0

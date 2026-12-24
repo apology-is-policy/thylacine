@@ -1,0 +1,195 @@
+#!/usr/bin/expect -f
+# LS-FID-TABLE: unprivileged processes filling the shared 9P session's fid
+# table must not wedge the system, and one of them cannot fill it (ARCH 21.12,
+# dec-2026-11-25-fid-table). As built, a close's slot stayed reserved until its
+# Rclunk was read, a walk that found the table full failed EIO without reading,
+# and once the filler exited every open and mkdir in the system failed EIO until
+# reboot (measured 2026-11-24/25 on the aux-3 tip and on main). Now a walk on a
+# full table reads the owed replies and waits for a slot, a table holding only
+# bound fids answers ENFILE, and a process is refused EMFILE at its own share.
+#
+# The share leg: one process opens a file the client has cached 700 times, one fid
+# each, then asks for one lock. First every cached open of the file binds a second
+# fid, to read what the server holds from then on: 1400 are wanted, so its share
+# (1024 fids) runs out with 700 descriptors, well under its descriptor table's
+# 1021. The lock must be refused with errno 37 (ENOLCK), an open for writing, which
+# needs a fid of its own, with errno 24 (EMFILE), and one just after 8 closes must
+# succeed, their Rclunks still owed: a close gives its share back when it is sent.
+#
+# The table leg: three holders keep 950 files open each and run the filler as
+# the last one's child. A user's walks stop 256 slots short of the table's 4096,
+# so the filler meets that limit (3840, every process's) with fewer than 990 of
+# its own, before its share and its descriptor table. The holders wait in
+# waitpid, which sends nothing on the 9P session, and the shell waits for the
+# first of them, so nothing but the filler reads the root session's replies while
+# it runs. Verdicts: the filler's refusal is errno 23 (ENFILE); the filler then
+# closes 8 and opens once at once, their Rclunks still owed, and that open must
+# succeed, so the walk itself read an owed reply (a kernel answering ENFILE
+# without reading refuses it 23, the as-built one 5, a wait that never reads
+# times out, since no other reader drains them); the holders let go once the
+# filler exits, and a mkdir in the home works.
+#
+# Discipline (lib.exp): match command OUTPUT, never typed input; one unique
+# upper-case token per step. The holder's lines arrive asynchronously, so the
+# step that releases it also watches for its last line.
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+proc ft_status {tag cmd} {
+    global lc_cmd_timeout timeout
+    set timeout $lc_cmd_timeout
+    set up [string toupper $tag]
+    lc_send "$cmd; echo $tag-\$status | tr a-z A-Z"
+    expect {
+        -re "$up- (\[0-9\]+)\r" { set rc $expect_out(1,string) }
+        -re {EXTINCTION:}      { lc_extinction_fail "kernel extinction during $cmd" }
+        timeout                { lc_fail "timeout (${lc_cmd_timeout}s) during $cmd ($tag)" }
+        eof                    { lc_fail "unexpected EOF during $cmd ($tag)" }
+    }
+    lc_step "saw: $tag status $rc"
+    return $rc
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+set h /home/michael
+ft_status ftpre "rm -f $h/fidt; rm -rf $h/fidt.d"
+if {[ft_status ftmk0 "mkdir $h/fidt.d && rmdir $h/fidt.d"] != 0} {
+    lc_fail "LS-FID-TABLE: control: mkdir+rmdir in the home failed before any fill"
+}
+if {[ft_status ftmkf "echo fidt > $h/fidt"] != 0} {
+    lc_fail "LS-FID-TABLE: could not make the file to open"
+}
+
+global lc_cmd_timeout timeout
+
+# One process at its share.
+set timeout $lc_cmd_timeout
+set sopens 700
+lc_send "/bin/pouch-hello-fdfull $h/fidt share $sopens; echo ftshare-\$status | tr a-z A-Z"
+expect {
+    -re {FDFULL: share: ([0-9]+) opened \(errno ([0-9]+)\), one lock errno ([0-9]+), open to write errno ([0-9]+)\r} {
+        set sn $expect_out(1,string)
+        set sne $expect_out(2,string)
+        set sle $expect_out(3,string)
+        set soe $expect_out(4,string)
+        exp_continue
+    }
+    -re {FDFULL: reopen after 8 closes: errno ([0-9]+)\r} {
+        set sre $expect_out(1,string)
+        exp_continue
+    }
+    -re "FTSHARE- (\[0-9\]+)\r" { set src $expect_out(1,string) }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction while one process filled its share" }
+    timeout           { lc_fail "timeout (${lc_cmd_timeout}s) while one process filled its share" }
+    eof               { lc_fail "unexpected EOF while one process filled its share" }
+}
+if {![info exists sn]} {
+    lc_fail "LS-FID-TABLE: the share leg exited $src without saying how many it opened"
+}
+lc_step "saw: one process opened $sn (errno $sne), one lock errno $sle, open to write errno $soe"
+if {$sn != $sopens} {
+    lc_fail "LS-FID-TABLE: one process was refused (errno $sne) after only $sn opens of $sopens, one fid each; its share is 1024 fids"
+}
+if {$sle == 0} {
+    lc_fail "LS-FID-TABLE: a lock over $sn cached opens was granted: either no share stopped it at 1024 fids, or its opens were not served from the cache and held one fid each"
+}
+if {$sle != 37} {
+    lc_fail "LS-FID-TABLE: at the share a lock answered errno $sle; a lock that cannot reach the file answers ENOLCK (37)"
+}
+if {$soe != 24} {
+    lc_fail "LS-FID-TABLE: with $sn descriptors open and a lock refused, an open for writing answered errno $soe; a process at its share gets EMFILE (24)"
+}
+if {![info exists sre]} {
+    lc_fail "LS-FID-TABLE: the share leg never said how its reopen after 8 closes went"
+}
+if {$sre != 0} {
+    lc_fail "LS-FID-TABLE: at its share, an open after 8 closes was refused errno $sre; a close gives its share back when it is sent"
+}
+if {$src != 0} {
+    lc_fail "LS-FID-TABLE: the share leg exited $src"
+}
+
+# The whole table: three holders and the filler.
+set ranks 3
+set each 950
+set hold_max [expr {3840 - $ranks * $each}]
+set timeout $lc_cmd_timeout
+lc_send "/bin/pouch-hello-fdfull $h/fidt hold $each $ranks; echo ftfill-\$status | tr a-z A-Z"
+expect {
+    -re {FDFULL: holder ([0-9]) holds ([0-9]+) descriptors \(errno ([0-9]+)\)\r} {
+        set held($expect_out(1,string)) $expect_out(2,string)
+        set herr($expect_out(1,string)) $expect_out(3,string)
+        exp_continue
+    }
+    -re {FDFULL: filled ([0-9]+) descriptors, then errno ([0-9]+) } {
+        set n $expect_out(1,string)
+        set e $expect_out(2,string)
+        # As built the session is wedged from here, so later steps' own
+        # commands would only time out: judge the errno now.
+        if {$e != 23} {
+            lc_fail "LS-FID-TABLE: the filler's open was refused with errno $e after $n opens beside the holders'; a full fid table answers ENFILE (23) -- EIO (5) is the as-built kernel, EMFILE (24) the filler's own limit"
+        }
+        exp_continue
+    }
+    -re {FDFULL: reopen after 8 closes: errno ([0-9]+)\r} {
+        set re $expect_out(1,string)
+        exp_continue
+    }
+    -re {FDFULL: holder ([0-9]) done: spawn (-?[0-9]+), wait (-?[0-9]+), child exit (-?[0-9]+)\r} {
+        set done($expect_out(1,string)) \
+            [list $expect_out(2,string) $expect_out(3,string) $expect_out(4,string)]
+        exp_continue
+    }
+    -re "FTFILL- (\[0-9\]+)\r" { set frc $expect_out(1,string) }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction while the filler filled the table" }
+    timeout           { lc_fail "timeout (${lc_cmd_timeout}s) while the filler filled the table: a walk on a full table that waits without reading never gets a slot, since nothing else reads the session" }
+    eof               { lc_fail "unexpected EOF while the filler filled the table" }
+}
+for {set r $ranks} {$r >= 1} {incr r -1} {
+    if {![info exists held($r)]} {
+        lc_fail "LS-FID-TABLE: the run exited $frc and holder $r never said how many it holds"
+    }
+    lc_step "saw: holder $r holds $held($r) (errno $herr($r))"
+    if {$held($r) != $each} {
+        lc_fail "LS-FID-TABLE: holder $r opened $held($r) of $each (errno $herr($r)) before the filler ran"
+    }
+}
+if {![info exists n]} {
+    lc_fail "LS-FID-TABLE: the holders exited $frc and the filler never said how many it opened"
+}
+lc_step "saw: the filler opened $n, then errno $e"
+if {$n < 256 || $n > $hold_max} {
+    lc_fail "LS-FID-TABLE: the filler was refused (ENFILE) after $n opens beside the holders' [expr {$ranks * $each}]; the limit of 3840 leaves it at most $hold_max, less what the rest of the system holds"
+}
+if {![info exists re]} {
+    lc_fail "LS-FID-TABLE: the filler never said how its reopen after 8 closes went"
+}
+lc_step "saw: the reopen after 8 closes: errno $re"
+if {$re != 0} {
+    lc_fail "LS-FID-TABLE: with 8 Rclunks owed, the filler's reopen was refused errno $re; a walk on a full table reads an owed reply and gets the slot"
+}
+for {set r 1} {$r <= $ranks} {incr r} {
+    if {![info exists done($r)]} {
+        lc_fail "LS-FID-TABLE: the run exited $frc and holder $r never said how its child went"
+    }
+    lc_step "saw: holder $r done: spawn, wait, child exit = $done($r)"
+    if {$done($r) ne {0 0 0}} {
+        lc_fail "LS-FID-TABLE: holder $r's run of its child went wrong: spawn errno, wait errno, child exit = $done($r)"
+    }
+}
+if {$frc != 0} {
+    lc_fail "LS-FID-TABLE: the holders' run exited $frc"
+}
+set mk [ft_status ftmk1 "mkdir $h/fidt.d && rmdir $h/fidt.d"]
+if {$mk != 0} {
+    lc_fail "LS-FID-TABLE: after the fill the session did not recover: mkdir+rmdir in the home exited $mk"
+}
+ft_status ftclean "rm -f $h/fidt"
+lc_pass "LS-FID-TABLE: a process at its share answers EMFILE, a full table ENFILE, and the session recovers once its holders exit"
+
+lc_quit
+lc_pass "LS-CI ls-fid-table: EMFILE at the share, ENFILE at the limit + recovery after the fill"
+exit 0

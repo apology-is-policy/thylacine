@@ -10,19 +10,24 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
-updated: 2026-11-14
+updated: 2026-12-22
 ---
-## Native ceiling 141
+## Native ceiling 145
 
-The native ceiling is SYS_NOTE_WAIT, at 141 since vote 24 (2026-11-03); Linux's 141 is
-getpriority, which has no row. SYS_NOTE_DISPOSE takes 139 (vote 18, 2026-11-03), Linux
+The native ceiling is SYS_CLAIM, at 145 since 2026-12-22 (Linux's 145 is setreuid, no row;
+[[sub-kernel-mycelium]]). SYS_OFFER is 144, Linux's setgid: a TIER2 row, consumed before the
+native switch, so a Linux Proc offers nothing, and a native program mis-declared as Linux reads
+EPERM or 0, neither of which is an offer's number. SYS_WATERHOLE is 143 (Linux's setregid, no
+row; [[sub-kernel-waterhole]]). SYS_HYPHA is 142 ([[sub-kernel-hypha]]); Linux's 142
+is reboot, which has no row. SYS_NOTE_WAIT holds 141 since vote 24 (2026-11-03); Linux's 141 is
+getpriority, which has no row either. SYS_NOTE_DISPOSE takes 139 (vote 18, 2026-11-03), Linux
 rt_sigreturn's number, which viv_linux_dispatch intercepts before the table.
 
 SYS_ACCOUNT holds 140 under votes 47 and 48 (2026-11-03). It raised the ceiling over
 rt_sigreturn and setpriority, each argued per number in vivarium.c. setpriority has no row,
 so a Linux Proc takes ENOSYS before the native switch, reaches no account operation and is
 charged without one, and a native program mis-declared as Linux loses the call, which
-confers nothing. The ceiling argument now starts at setgid (144).
+confers nothing. The ceiling argument now starts at setuid (146).
 
 POSTNOTE_TID held it at 138 from vote 14 (2026-11-02). The rows that
 raise newly covers are argued per number in vivarium.c: rt_sigprocmask and rt_sigpending
@@ -269,6 +274,19 @@ they are the best short statement of what this layer is for:
   2 an **entry count**. The renumber would write `iovcnt` bytes of the
   guest's own iovec array to the fd.
 
+**`readv` and `writev` are one transfer** (2026-12-22, `viv_iov_transfer`). Until then each
+entry was its own call on the file, which was wrong three ways: a readv whose first entry
+took all a pipe held blocked on the second with bytes in hand; another writer's bytes could
+land inside a `writev` under PIPE_BUF; and on a UDP socket every entry was a datagram. The
+entries now go through one staging buffer around one read or write. Past the buffer, a write
+goes round again after each full round, as Linux's blocks until all is sent, and a read does
+so only on a seekable file. The array is walked twice: once to judge it all before anything
+moves, once to move, with every address checked again. A fault while gathering sends nothing
+of that round. Entries may overlap, so the total says nothing about the memory behind it, and a
+syscall is not preempted: the total is cut at 128 MiB (`VIV_IOV_TOTAL_MAX`; Linux cuts at
+`MAX_RW_COUNT`), and between rounds the call yields and stops for a death. A call of one round
+yields nowhere. Tests: `sys_hypha.vectored_call_is_one_transfer`, `long_vectored_call_ends`.
+
 `F_DUPFD_CLOEXEC(fd, min)` is the third and the sharpest on authority:
 SYS_DUP's second argument is a **rights mask**, so a renumber would read
 `10` as capability bits and hand back a descriptor with arbitrary
@@ -369,14 +387,21 @@ same reason the anon arm is; `len` is still deliberately unjudged.
 `MAP_ANONYMOUS` drops the descriptor and the offset; any other call takes ONE
 `sys_get_mapping_spoor` (`EBADF` for nothing or `O_PATH`; readability and,
 since 2026-11-14, writability reported, not judged) and holds that Spoor through every arm, so the devzero decision and
-the map are made on the same file. A zero length is `EINVAL` next. A readable
+the map are made on the same file. `MAP_HUGETLB` through any descriptor is `EINVAL`
+right after it, as `ksys_mmap_pgoff` answers for a file that is not hugetlbfs before
+`do_mmap` asks anything, and no file here is (`/dev/zero` included; audit round 39
+F6, read from v6.12's mm/mmap.c). A zero length is `EINVAL` next. A readable
 devzero becomes the anonymous call (flags gain `MAP_ANONYMOUS`, `fd` -1, offset
 0, the Spoor released) and is served exactly where `MAP_ANONYMOUS` is, as
 Linux's `mmap_zero` does; a write-only one is `EACCES`. The file arms run their
 window (`mmap_file_window` / `mmap_fixed_file_window`, shared with the native
 door), then `EACCES` for an unreadable descriptor, then the shared bodies
 (`mmap_file_body` / `mmap_fixed_file_body`, which consume the Spoor). A shape no
-arm serves is judged on its map type first: one that is not shared,
+arm serves is judged on the window first: a length past `BURROW_RESERVE_MAX` is
+`ENOMEM`, because `do_mmap` finds the window (`__get_unmapped_area`) before its
+file branch, as the anonymous side's order already had it (until 2026-11-14 the
+unserved tail answered its type or access errno first, OPEN-BUGS
+2026-11-14T14:50Z). Then its map type: one that is not shared,
 shared-validate or private (`VIV_MAP_TYPE`) is `EINVAL` whatever the descriptor,
 as `do_mmap`'s switch is (round 34 F5). Past that it answers `EACCES` for an
 unreadable descriptor and `ENOSYS` for a readable one, before any device is
@@ -389,8 +414,14 @@ lazy anonymous Burrow at the asked prot; `/dev/null` is the control, `ENOSYS`
 and `ENODEV`; write-only `EACCES`, `O_PATH` `EBADF`), and
 `vivarium.mmap_order_is_linux` pins the order, each refusal beside a call one
 step later that answers the next step's errno, with the native door's
-length-first order as a control; its last pair is a call with no map type
-(`EINVAL`) beside the same descriptor in a served type (`EACCES`).
+length-first order as a control; a call with no map type (`EINVAL`) sits beside
+the same descriptor in a served type (`EACCES`), and three unserved calls past the
+window (write-only, readable, typeless: `ENOMEM`) beside their in-window twins
+(`EACCES`, `ENOSYS`, `EINVAL`), with the bound pinned from both sides (past the file
+arm's own `BURROW_ATTACH_MAX`, and exactly `BURROW_RESERVE_MAX`: both `EACCES`; audit
+round 39 F3), and `MAP_HUGETLB` (`EINVAL` before the access mode and the window,
+after the descriptor's `EBADF`); `vivarium.mmap_dev_zero_is_anonymous` has its
+`/dev/zero` row.
 
 **Shared anonymous memory (operator votes 117 + 119, 2026-11-14; VIVARIUM
 6.21).** `MAP_SHARED|MAP_ANONYMOUS` (and its `MAP_FIXED` form) mints a
@@ -1388,7 +1419,8 @@ number first ([[sub-kernel-handle]]).
   `handle_dup_into_reserved`. A refused dup drops that row and returns the
   number.
 - **pipe2**: copies the two numbers out between the reservation and the
-  install.
+  install. A full table answers EMFILE, a pipe that cannot be made ENFILE,
+  Linux's own answer (`vivarium.pipe2_full_table_and_failed_pipe_answer_apart`).
 - **openat** (both arms): installs close-on-exec in the install's hold, and
   checks O_DIRECTORY before any install.
 - **mkdirat and fchmodat**: never take a descriptor. fchmodat's old shape

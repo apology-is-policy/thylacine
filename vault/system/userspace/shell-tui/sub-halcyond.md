@@ -14,6 +14,9 @@ code:
   - usr/halcyond/src/interaction.rs
   - usr/halcyond/src/controllers.rs
   - usr/halcyond/src/session_seat.rs
+  - usr/halcyond/src/relink.rs
+  - usr/halcyond/src/relayout.rs
+  - usr/halcyond/src/rebinds.rs
   - usr/halcyond/src/lib.rs
   - usr/halcyond/src/clipboard.rs
   - usr/halcyond/src/clipbroker.rs
@@ -50,6 +53,8 @@ code:
   - usr/halcyond/src/inlineaccum.rs
   - usr/halcyond/Cargo.toml
   - usr/halcyond/src/viewtest.rs
+  - usr/halcyond/src/latency.rs
+  - tools/interactive/ls-halcyon-paste-latency.exp
 audit: hard
 guarded-by: []
 validated-by: [prose, gate-interactive]
@@ -58,8 +63,202 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-11-03
+updated: 2026-12-22
 ---
+## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
+
+`SessionTile.surf` is an `Option`. A `TapError::Gone` from a tile's event
+stream, from its answer to a CONFIGURE or a STORAGE offer, or from a present
+makes `session_gone` drop every surface at once -- each tile's, and the chrome,
+menu, status and rail sets' (re-made empty on the dead ring) -- and tell the
+lane (`compositor_gone`). The tiles' programs run on. While detached the
+loop's attached block (the menu through the chrome) is skipped; the wait
+covers each live tile's up pipe, each pending down queue and the place
+service, and ends at the next try of libtapestry's `Reattach` pace. Records
+are taken in, input queued before the gap is delivered, and a program that
+ends is retained, frozen or reaped as when attached (a legacy clean exit
+writes no `close`: its pane is not rebuilt). An empty wait set (every tile
+retained, no media service) sleeps to the next try, since the native poll
+refuses `nfds == 0`. Past the keeper's horizon (159 s) the session ends with
+status 1.
+
+The copy (vote M99) is `relayout::Copies`: the `layout` dump each reconcile
+reads, kept per workspace number and dropped once the header no longer lists
+it. A try (`reattach_session`) makes a new SQPOLL ring, declares `session on`
+again and creates the session's first surface there, one pixel in size. Before
+anything is laid out, `restate` says the theme, the scale and the motion again;
+a scale chosen while the session ran (Super+=) was the dead compositor's, so the
+same display coming back at another one is given the sheet's.
+
+`rebuild` folds each copy against the tiles alive (`relayout::fold`: each leaf's
+tag carries its old pane id; a pane with no live tile, the console's included,
+is pruned as `layout restore` prunes the environment's; under Instrument a
+stack's container members are laid flat) and grows it (`grow`) with
+`skeleton::plan` and `libhalcyon::dump::build`, the restore tool's executor: the
+workspace the compositor opened on out of the first surface's own pane, which
+the tile planned there takes over, each other one out of the root that
+`workspace <n>` mints for the session. A build whose tree moved under it
+(`BuildError::Diverged`, another client's window arriving) is undone and grown
+once more. Each other planned leaf is claimed for its tile (`claim_pane`, the
+tile's tag written back), the panes are read back, since another client may have
+moved or closed one, and the plan's focus is replayed before the next workspace,
+so the vanish rule never takes one half built; a build that stops closes the
+empty leaves it left.
+
+A tile no copy places, or whose pane could not be made, is created plainly on
+the workspace that was on screen, restored last, where the compositor puts any
+new window; refused there, on the workspaces of `relayout::spill_order`, unused
+ones first. The focus then goes back to the tile that had it on the workspace shown
+(`relayout::focused_tile`: a plan's other focus steps only bring a stack's own tile to its
+front), because a pane made for such a tile takes it. If the one that had it is such a
+tile, its new pane gets the focus. When no tile has a pane yet and the
+session's first surface is on another workspace than the one shown, that surface stays
+until a tile has one: a session that hosts nothing may not switch workspaces. One that no workspace takes keeps its program and its route under a
+key no pane has (`relayout::waiting_key`), and `place_waiting` offers it again
+every second. Nothing in a rebuild ends a program.
+
+Every surface a rebuild makes is minted at `UNSIZED`, one pixel. The kernel
+bounds the pixels one process maps (`PROC_SHARED_MAP_MAX_PAGES`, 128 MiB), and a
+1920x1080 tile maps three slots of 8 MiB, so six at their full size do not fit,
+while a session at rest holds only the pixels it shows. `SessionTile.sized` is
+false until the first CONFIGURE or Resume gives the tile its size, and until
+then nothing is fitted, painted or typed into it. The tiles off screen at the
+end give their pixels back first (`give_back_pixels`, at most 500 ms), so that a
+size offered while their workspace was being rebuilt maps nothing. A resize
+refused later says so and leaves the tile and its program standing.
+
+The rebuild is kept
+only on a living compositor's answer (`EventRing::alive`, [[sub-libtapestry]]):
+one that died part way fails it whole, every tile runs on for the next try, and
+the copies stay as they were, since the ones it read back may be short. With
+that answer the tiles take the new pane ids, `PanePlaceServer::rekey` moves every
+route (same token, new incarnation: `Routes::rekeyed`; a waiting tile's moves
+alone when it finds its pane, `Routes::rehomed`) and drops every
+terminal host's binding, the lane re-joins (`rejoin`, before the first
+present), each tile's host is asked to bind afresh in turn (vote M101, below),
+and each tile's last status is said again. `closed` and `opened` are cleared: the old pane ids mean nothing to the
+new compositor. Last, `mount_tapestry` mounts `/srv/tapestry` at
+`/dev/tapestry` again in halcyond's own namespace (vote M106, COMPOSITOR-SUPERVISION section
+10 item 7), which every terminal spawned from then on copies; the mount [[sub-newns]] made at
+login names the dead compositor, and terminals already running keep it. It says `halcyond:
+/dev/tapestry mounted again`, or why not, and a failure ends nothing. halcyond holds no key state (`map_key` drops a release), so no
+key is held across the gap. An undeclared session cannot switch workspaces and
+rebuilds only the one it lands on. Two readings of the votes, flagged for the
+audit: a pane holding no tile is not rebuilt, and a tile moved to a workspace
+not shown since comes back on the one shown.
+
+The kernel takes a dead compositor's mappings back after 2 s, so no wait of the
+session's own may stand between the death and `session_gone`. The loop asks
+`EventRing::gone`, which makes no round trip, before it paints; `session_gone`
+runs before any tile of the same pass is torn down; and a teardown does not
+wait. `SessionTile::hang_up` closes the terminal's down channel and hands the
+child to a list that `reap_dying` polls every 25 ms, killing past
+`TEARDOWN_GRACE_MS`. Only Restart still waits in place (`into_parts`), and the
+loop asks the ring again after it.
+
+Host tests: `each_workspace_keeps_the_dump_it_last_showed`,
+`the_fold_keeps_the_tiles_their_order_weights_and_focus`,
+`one_tile_of_a_copy_has_the_focus_whatever_a_stack_beside_it_shows`,
+`a_tile_that_ended_off_screen_is_not_rebuilt`,
+`under_instrument_a_stacks_container_member_is_laid_flat`,
+`a_rekey_keeps_each_token_on_its_new_pane_with_a_new_lifetime`,
+`a_tile_without_room_goes_to_a_free_workspace_first_and_never_to_the_one_shown`,
+`a_waiting_tiles_key_is_no_panes`,
+`a_tile_that_found_its_pane_late_takes_its_route_along_and_no_other`, with
+libhalcyon's six executor tests; twelve mutants, each red. The loop and the rebuild against a live compositor are
+guest code with two runtime witnesses. `ls-halcyon-session-restart` kills
+the compositor under two tiles, at a scale chosen in the session, and then two
+compositors in a row under three. `ls-halcyon-session-rebuild` kills it at
+1920x1080 under a weighted split on one workspace and six stacked full-screen
+terminals on another, and compares `halcyon layout save` before and after: the
+stack's to the byte, and on the first workspace the session's own tiles, since
+the console's pane takes its place again by itself. A second restart, after a terminal
+was sent to a workspace nobody visited, places that one anew and must leave the focus
+where it was: the scenario reads the focused terminal's own variable before and after, and
+counts workspace 1's tiles both times. That terminal is one opened since the first restart,
+since only such a one can ask the next compositor for the second. No scenario reaches a tile that waits for a pane,
+a first surface that stays on another workspace, nor a focused tile that is itself placed
+anew.
+
+## The seat lane outlives a compositor restart (December 15, vote M100)
+
+The seat lane (the seat control channel, the admission channel and the
+reservation, owned by `session_seat::Link`) belongs to the compositor it was
+set up on, named by an epoch. `PanePlaceServer::compositor_gone`, which the
+session calls when its ring says `Gone`, moves the epoch and voids a setup
+the owner has not taken; `rejoin(&ring)`, called after a re-attach and before
+the session's first present there, reserves the new compositor's seat and
+preopens its admission channel, and hands the owner the setup with the epoch
+it was reserved on (a posting made by `post`, with no lane, skips it). The
+owner (`serve_owner`) keeps the rules in the host-tested `relink::Relink`. A
+live lane ends when it is of an older epoch or when its pump fails.
+`Link::abandon` retires every application connection first and returns the
+lane's `Remains`: its reservation and its two channels, which
+the owner listens on (`listen`, their descriptors in its wait) for one thing,
+the kernel's device-gone (I-29, vote M107). The control channel keeps a State
+request outstanding so that there is a read for the kernel to end. The lane owes
+until its control connection has said it and the session's connection has too, by
+the lane's admission channel or by the session's own ring (the epoch moved). One
+connection alone does not say that the coordinator died: a compositor may drop
+one and live, and then holds the member's debt until the process dies. Without
+both within `VERDICT_GRACE_NS` (2 s) `serve_owner` fails and `run_owner` exits
+the process, as every lane failure did before. The lane's own two channels are
+enough, so a session thread busy for longer than the grace costs nothing. A
+setup goes in only when no lane is live, none awaits a
+verdict and it was reserved on the current epoch; one that arrives during a
+verdict waits for it, and one from an older epoch is dropped: the coordinator
+forgets a member with no control lane when its connection goes. A fresh `Link`
+joins; until joined it admits nothing. One that cannot be made hands back what
+it opened and waits for the same verdict; a control channel that never opened
+counts as closed, for the same reason. kaua-term-probe compiles `relink.rs`
+by path beside `paneplace.rs`. Host tests
+`a_lane_that_heard_both_ends_close_owes_nothing_whatever_the_session_knows`,
+`the_sessions_own_ring_answers_for_the_sessions_connection`,
+`a_coordinator_that_lives_is_answered_by_process_death`,
+`nothing_goes_in_while_a_verdict_is_owed_or_for_a_dead_compositor` and
+`an_end_with_no_live_lane_owes_no_verdict`; six mutants, each red. The
+owner's wiring is guest code with no host test.
+
+## Compositor gone: the console renderer re-attaches (December 15, M86 d)
+
+In renderer mode (main.rs) a `TapError::Gone` from the console surface's event
+stream, a reweave or a present drops every surface at once, the console's and
+the chrome, menu, status and rail sets' (each set is re-made empty on the dead
+ring), before the kernel's orphan reaper takes their mappings 2 s later. While
+no compositor is attached the loop waits on the console drain and the place
+channel until the next try is due, drains the console into the transcript and
+serves the place channel (`serve_places`, the step both paths share), and
+tries on libtapestry's `Reattach` pace, bounded by the keeper's horizon (159
+s): a new SQPOLL ring and the fullscreen console surface. On success the sets
+are made on the new ring, the theme is pushed again, the size is adopted (the
+layout cache dropped, the window size written) and a relayout and a repaint
+are due. Past the horizon it exits 1; any other stream error exits as before.
+The session's own re-attach is the section above. Both renderers end on presents that
+fail without a break for 60 s (libtapestry's `PresentWatch`; in a session the watch is one
+for all its tiles, and its end is a logout). No host test reaches the loop, and no
+scenario runs this renderer across a restart: `ls-gpu-sever`'s console is aurora
+([[sub-aurora]]), which shares the pace but not the code. The boot's first connect
+is the same step (`connect_console`) on libtapestry's `FirstConnect`, which waits
+out an absence to the same horizon, because joey may start the renderer while the
+keeper brings a compositor back.
+
+## No tick re-runs a pass: the pre-block check (November 18, vote 144, round 48)
+
+FRAME is opt-in (TAPESTRY 18.4) and halcyond arms none, so nothing wakes it
+15-60 times a second any more. Two things that tick had been covering for
+now get a pass of their own, in both loops, just before the unified poll
+blocks. (1) A stranded event: every surface's `poll_event` pumps the one
+shared ring, so a later pump in the pass (the chrome, the bar, the rail, or
+the console poll at the top of the console loop) can file an event for a
+surface the pass already drained, and the ring fd no longer shows it --
+`EventRing::take_stranded` ([[sub-libtapestry]]) reports it. (2) An owed
+notice: a rail action or a menu choice can `notify` after the bar's
+`refresh` ran; `StatusBar::notice_owed` compares a sequence `notify` bumps
+with the value `refresh` last saw. The session loop `continue`s; the console
+loop polls with timeout 0. Both are gated on the bar being announced (before
+that `refresh` never runs, and the check would spin), and both clear on the
+pass they cause, so neither can spin. Found by round 48 (F1 P2, F2 P3).
+
 ## Modal status presentation
 
 `modeview` supplies five labels and opaque Nora-compatible palette roles for
@@ -191,7 +390,9 @@ retires scopes even when a later join carries the same generation.
 
 While the seat is away from normal the compositor answers nothing, so neither kind of
 deadline below runs out against it. `Interaction::age` gives an unreported flight its
-full time back while the Link reads the seat parked, and `paneplace`'s bring-up loop
+full time back while the Link reads the seat parked and once more at the first pass
+that reads it not parked, however long after the last parked pass that comes (the
+owner runs on the seat's replies, never on a clock of the seat's), and `paneplace`'s bring-up loop
 refreshes its 4 s and tells the thread waiting in `ServiceWorker::new` that it is
 alive. Both stop at `seat_control::PARKED_CEILING_MS`, so a session that cannot start
 still reaches login's console fallback. A stopping owner's flight keeps aging. No
@@ -329,9 +530,30 @@ mean an application clipboard endpoint is enabled.
 
 ## Terminal observer registration (October 1)
 
-The session accepts one binding announcement from its sealed Kaua child and
+The session accepts one binding announcement from its sealed Kaua child (and
+one more per `Rebind`, below) and
 registers it with the actual child PID, leaf and owning Tapestry connection.
-Duplicate announcements retire the terminal. Refusal leaves ordinary input
+Duplicate announcements retire the terminal.
+
+A compositor's death retires every binding it observed (kernel/pts.c), so
+after a re-attach no tile's binding is live (vote M101,
+COMPOSITOR-SUPERVISION section 10 item 4). The rekey drops every host
+binding, and each tile's host is sent a `Rebind` down record
+(`DownQueue::push_rebind`: never dropped, ahead of keys, a waiting one absorbs
+a second). The host binds afresh against the new compositor and announces as
+at spawn. Each opens its own connection to `/srv/tapestry` to do it, and
+[[sub-tapestryd]] refuses a ninth, so `rebinds::Rebinds` asks one terminal at a time: the next on the
+announcement, or after 1 s, a silent one again after the rest, three asks in all
+(host tests `one_terminal_is_asked_at_a_time_and_an_answer_brings_the_next`,
+`a_silent_terminal_is_asked_three_times_and_then_said` and
+`a_late_answer_counts_and_a_terminal_gone_is_not_asked`; five mutants, each red). `hostbindings::Announces` counts what a host may still announce:
+one at spawn and one per `Rebind` queued. The newest of a route's own host stands
+(`Desired::announce`), because a second compositor death can come before the answer to
+the first `Rebind`; the lane unbinds the one it replaces first. Another process never
+replaces it, and any other announcement retires the
+terminal. Host tests `a_rebind_waits_once_and_goes_ahead_of_later_keys` and
+`a_host_announces_once_at_spawn_and_once_per_rebind`, the latter also a
+`tools/test-host-bindings.py` counterexample (`unowed-announcement`). Refusal leaves ordinary input
 alive without interaction authority. This one-time synchronous setup does not
 nominate an app. The pure asynchronous broker and native channel are implemented; application
 nomination, session notification wiring, clipboard activation and the mode
@@ -479,10 +701,106 @@ LIB is pure logic over injected bytes -- zero syscalls, host-tested
 (`cargo test -p halcyond --lib --no-default-features`); the BIN
 (`required-features = ["guest"]`) owns the syscalls, the Surface, and the event
 loop. The `test-mode` feature (default on) gates the renderer's test levers
-(the `#wedge` internal verb -- THE GATE's wedged-owner proof). Each bin module
+(the `#wedge` internal verb -- THE GATE's wedged-owner proof). The production
+build (`TEST_LEVERS=n`, vote 136) compiles it out; a test-mode halcyond says
+`halcyond: test levers compiled in` at startup, ahead of the session branch so
+both renderer paths say it, and build.sh's verdict keys on that text in the
+binary ([[sub-substrate-build]]). Each bin module
 (`chromeset` / `menuset` / `statusset` / `session` / `main`) is the syscalling
 twin of a lib module and nothing else (the H-3b-4 split: both halves in the lib
 broke the host-test build).
+
+### The latency record (test builds)
+
+`test-mode` also feeds `latency.rs` (lib; compiled only for host tests and
+test-mode builds, `#[cfg(any(test, feature = "test-mode"))]`; host-tested with
+its own mutants) from the session loop, so a test build records rendering and
+input latency instead of a still image being called smooth (HALCYON-INTERACTION
+12; AS-4f). A BURST opens at the first key a tile's input queue accepts
+(`queue_key` returns whether it took the key; a refused key counts `dropped`; the
+menu's command text is not a key) and nothing else opens one, so the record adds
+no wake to an idle session. The burst ends once no key or answer has come for
+600 ms AND no tile that took one of its keys (`lat_took`) has presented new
+program output for 2 s, with no first unanswered key still owed and no taken key
+still in halcyond's down queue; 5 s after the last of those events whatever is
+owed or queued; or 30 s after it opened (`cut=1`, only when it had not already
+quieted). Per tile the first unanswered key is stamped (the record counts open
+stamps itself, so a tile that leaves mid-burst still counts as owed); the
+program's next output (`Ingested::Live`) marks it echoed and the tile's next
+successful present answers it: `first-output`, from the key entering the queue to
+that present. That output may answer an OLDER key, so under a backlog
+first-output is a lower bound, not input latency. `settle` is the burst's last key
+to the present after the last program output on a tile that took its keys: when
+the screen caught up with everything typed, backlog included, as long as the
+program never paused longer than 2 s mid-backlog -- a longer pause ends the burst,
+later output is outside the record, and settle is then a lower bound. Output on a
+tile that took no key neither extends a burst nor counts. Every tile render +
+present while a burst is open is a frame sample (chrome, status and rail presents
+are not); busy is the wait's return to the next wait; wakes count the wait's
+returns. `owed-tiles` counts open stamps and `queued-tiles` the tiles still
+holding a taken key; a key riding behind an answered one is not checked one by
+one. The line:
+`halcyond: latency: keys= dropped= answered= owed-tiles= queued-tiles= first-output-us p50= p99= max= settle-us= frames= frame-us p50= p99= max= busy-max-us= wakes= span-ms= cut= over=`.
+While a burst is open its end is folded into the loop's wait, the only change the
+record makes to the loop. The segment measured starts when halcyond queues the
+key: tapestryd's routing from the device is outside it, and an event can sit
+unread across the tail of one busy stretch and the head of the next (at most
+twice busy-max). A device-side stamp would need a timestamp in the tevent, whose
+`tick` is the display clock on a version-pinned wire (TAPESTRY 18.4).
+
+Two wake tallies say why halcyond's threads woke, counting only wakes that came
+anyway (neither adds a deadline). The session loop's (`IdleTally`, the UI thread,
+while no burst is open): iterations, how long each wait was armed for (`long` 1 s
+or more or unbounded -- the minute clock is always folded in, so a wait is never
+unbounded today -- `short` under 50 ms), poll returns by cause (timeout, the ring,
+an up-pipe, anything else), `bare` ring wakes after which no tile event was drained
+(the chrome, status and rail surfaces share the ring and are not counted by kind),
+the tile surface events drained (`events`, `kinds` naming the first four with
+counts) and tile presents: `halcyond: idle wakes: polls= ms= ... said=`, said after
+1000 polls (`said=polls`), at the first poll 5 s into a stretch (`said=time`), and
+when a burst ends the stretch (`said=burst`, said after that burst's own line, so its
+console write is not inside the burst it describes). The
+service worker's (`OwnerTally`, the place service's owner thread in
+`paneplace.rs`, always): waits armed zero (something runnable) / short / long,
+timeouts, and which entries were ready (control, seat, admission, listener, a
+connection): `halcyond: owner wakes: polls= ms= ...`, on the same cadence. The
+other idle half is outside halcyond: `kaua-term-probe --paste-latency wakes` reads
+`/proc/<pid>/sched` in one read (the kernel renders it afresh per read and commits
+whole rows only, so the probe drops a file whose rows do not match its `threads:`
+count, and a pid whose `name:` changed) around a silent window and says each
+process's and each waking thread's dispatches -- only for processes the session
+user may read (owner or CAP_HOSTOWNER: halcyond and the panes' programs, not
+tapestryd or the system services, which it counts as `skipped`).
+`ls-halcyon-paste-latency` runs both on the paste image and on a control image
+without the interaction work (checked against halcyond's own interaction line),
+says every number as an `LS-CI RECORD:` line in the transcript (lc_step reaches
+only the steps file), gives every wait one deadline fixed when it starts, and
+fails only on a record that is missing or does not add up. A command typed just
+before a judged burst has its own burst line seen through first, so the two cannot
+merge (they did under a 150 ms per-key stall: one 114-key burst). Its ut paste checks the
+content end to end: the probe's `mark` line is typed first, the 4,000-capital
+paste and forty keys follow in one burst, and Enter runs `mark`, which requires
+every typed key in order plus the whole paste and says after how many keys the
+paste landed. Its runs (2026-11-17: 8fe41cb57, 6a2dda6d6, 550564b07, e6e723cf9)
+measured typing at a first output p50 of 2.4-3.5 ms in both images, 10.2 ms under the
+4,000-byte ut paste (settle 84.5 ms), and an idle halcyond at 88-141 dispatches a
+second over its two threads in both images: the
+UI thread ~70 polls a second, ~60 of them a TEV_FRAME on a tile surface that it
+drops (tapestryd ticks every visible surface, at 15 Hz once the console is
+quiet), and the service worker ~46-57 a second, nearly all on its control channel
+plus the seat at ~8 a second (owner tallies, 550564b07; OPEN-BUGS
+2026-11-17T11:10Z). The control wakes were `take_completed`'s: the session loop
+calls it on every pass, and it woke the owner every time. It now wakes the owner
+only when it freed a completion slot (a dropped stale-route image frees one too),
+the one mailbox change it makes that the owner's admission reads; every other
+mailbox write already wakes the owner itself (routes, hosts, a changed budget).
+Measured after the change (q-ow1 on 8352efe6f): the owner's control wakes fell
+from 88-90% of its polls to 0-1%, and an idle halcyond from ~110-140 to 60-75
+dispatches a second; what remains is the UI thread's frame ticks and the seat's
+~8 a second. A typing outlier first seen after it does not follow it: ten
+interleaved rounds against its base (q-ow3) had typing samples past 15 ms in 0 of
+10 runs with it and 1 of 10 without, and the slow frames on both sides were slow
+presents -- time inside the synchronous write to tapestryd, not halcyond's.
 
 ### The console data flow
 
@@ -1442,7 +1760,15 @@ anchors are the H-2 / H-3b / H-3c / H-3d / KT-1 trigger rows +
 
 ## Error paths
 
-A tile's crash is contained (frozen affordance), not fatal. A refused claim
+A tile's crash is contained (frozen affordance), not fatal. The place servers
+(`placesrv`, `paneplace`) serve a connection whose peer hung up to its end
+through the shared pump ([[sub-halcyond-service-wire]]; vote M58): POLLHUP and
+POLLERR no longer close it before its buffered requests run, only POLLNVAL does.
+paneplace does so only while the peer lives: it asks again who its peer is before
+every request, a dead peer fails that, and the refusal closes the connection, so
+a dead peer's backlog goes with it (vote M62). placesrv asks nothing per request
+and drains fully.
+A refused claim
 (surface pool at cap) closes the leaf rather than leaving the keyboard routed
 into a focused empty leaf. A refused `session on` runs undeclared. A refused
 chrome/menu/status mint or verb is said once and retried on the next reconcile.
@@ -2115,6 +2441,45 @@ headers, HALCYON 14.7.2 and these bullets; four repeatable lines still
 unthrottled; the size half of the raster key untested, with `LaidImage` carrying
 a size its raster could contradict (it now carries none); and view's 16-bit PNG
 peak misstated (zune holds the inflated stream beside its output).
+
+## The session states its scale (2026-11-13)
+
+`request_env_scale` writes the gated `scale` verb once at the start of every
+session that declared itself, after the declaration, whatever `/env/HALCYON_SCALE` holds
+(HALCYON-SCALE 6): `scale <pct>` for one of the five values, `scale auto` for
+no word, an empty one or `auto`, and `scale auto` with a line said for anything
+else. The rule is `libhalcyon::scale::stated`, pure and host-tested
+([[sub-libhalcyon]]); this function reads the file, sends the verb through the
+per-pass budget's retries, and says what became of it: `halcyond: scale auto
+requested (/env/HALCYON_SCALE absent)`, or `refused E`, or `not admitted
+(budget)`, the last word in the brackets being `absent`, `set` or `ignored`.
+
+Before this the function returned when the file was absent, and it has been
+absent in every session there has been: nothing in the tree puts
+`/env/HALCYON_SCALE` or `/env/HALCYON_MOTION` into a session's environment
+(login seeds HOME, USER, PATH and the names git and OpenSSL need, and neither
+of these). [[sub-tapestryd]]'s override is the seat's and it keeps it across a
+logout, so a chord's step stood for whoever logged in next, and `scale auto`
+had no sender. A session now puts the last one's override down by stating its
+own. `request_env_motion` beside it is sent on the same ground.
+
+What it does not do. The login screen between two sessions keeps the last
+override, and so does a session that is not declared (`connect`), whose
+declaration is lost before the verb, or whose statement is refused: it states
+nothing. A session compositor that is started again states `scale auto`
+again, which puts down a chord's step of that same session.
+
+`tools/interactive/ls-halcyon-scale-session.exp` drives it: one user's two
+sessions, Super+= to 125 in the first, and the second must make the compositor
+say `scale 125 -> 100 (auto)` and begin at 100. Against a scripted guest the
+scenario reads as wanted in 18 cases, 16 of them faults. In a guest
+(2026-11-13, a5f56dd09) it ran green: the verb is admitted at a session's
+start, one Super+Shift+Q logged the first session out, and the second said
+`tapestryd: scale 125 -> 100 (auto)` and `halcyond: scale auto requested
+(/env/HALCYON_SCALE absent)` and began at 100; with the statement taken out
+(a control bake that also kept the pointer's base) the second session began
+at 125. The `scale <pct>` arm has run nowhere but in the host test, since
+nothing sets the variable.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

@@ -49,6 +49,7 @@ static int spoor_transport_send(void *ctx, const u8 *buf, size_t len) {
         // held lock (the round-B F1 lock-across-sleep extinction). Must precede
         // the `n < 0` arm: P9_TRANSPORT_EAGAIN == -11 would otherwise map to -1.
         if (n == P9_TRANSPORT_EAGAIN) return P9_TRANSPORT_EAGAIN;
+        if (n == -(long)T_E_PIPE) return P9_TRANSPORT_HUNGUP;
         if (n < 0) return -1;
         if (n == 0) {
             // Pipe closed mid-write. Surface 0 if nothing was written;
@@ -113,6 +114,19 @@ static bool spoor_transport_recv_ready(void *ctx, struct poll_waiter *pw) {
     if (!rx || !rx->dev || !rx->dev->poll) return true;
     short rev = rx->dev->poll(rx, POLLIN, pw);
     return (rev & (POLLIN | POLLHUP | POLLERR)) != 0;
+}
+
+// Room in the tx pipe for the whole frame, sampled with the hook filed under the
+// ring lock. A tx that is not a pipe (a kernel-internal caller's non-blocking
+// mock) cannot say: no hook, and the sender waits for a reply.
+static bool spoor_transport_send_ready(void *ctx, size_t need,
+                                       struct poll_waiter *pw) {
+    struct p9_spoor_transport *st = (struct p9_spoor_transport *)ctx;
+    if (!st || st->magic != P9_SPOOR_TRANSPORT_MAGIC) return true;
+    struct Spoor *tx = st->tx_spoor;
+    if (!tx || !tx->dev) return true;
+    if (tx->dev != &devpipe) return false;
+    return pipe_frame_fits(tx, (long)need, pw);
 }
 
 // A pipe -- the only rx EL0 can attach, an end it may also hold -- reads
@@ -188,7 +202,9 @@ struct p9_transport_ops p9_spoor_transport_ops(struct p9_spoor_transport *st) {
     ops.close = spoor_transport_close;
     ops.recv_ready        = spoor_transport_recv_ready;
     ops.recv_now          = spoor_transport_recv_now;
+    ops.send_ready        = spoor_transport_send_ready;
     ops.hangup            = spoor_transport_hangup;
+    ops.deadline          = NULL;
     ops.ctx               = (void *)st;
     return ops;
 }

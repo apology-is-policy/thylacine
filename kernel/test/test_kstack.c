@@ -101,14 +101,14 @@ static bool kstack_gone(const void *base) {
 void test_thread_kstack_cache_reuses_without_a_remap(void) {
     // From an empty cache, so the stack A's free caches is the only one there.
     (void)thread_kstack_cache_drain();
-    struct Thread *a = thread_create(kproc(), kstack_never_runs);
+    struct Thread *a = test_kthread_create(kstack_never_runs);
     TEST_ASSERT(a != NULL, "thread_create failed");
     void *base = a->kstack_base;
 
     u64 c0 = mmu_kstack_changes_for_test();
     thread_free(a);
     u32 held = thread_kstack_cache_count();
-    struct Thread *b = thread_create(kproc(), kstack_never_runs);
+    struct Thread *b = test_kthread_create(kstack_never_runs);
     TEST_ASSERT(b != NULL, "thread_create failed");
     u64 changes = mmu_kstack_changes_for_test() - c0;
     void *reused = b->kstack_base;
@@ -125,7 +125,7 @@ void test_thread_kstack_cache_keeps_the_guard(void) {
     // From an empty cache, so A's stack is new and `fresh` checks what a new
     // one has.
     (void)thread_kstack_cache_drain();
-    struct Thread *a = thread_create(kproc(), kstack_never_runs);
+    struct Thread *a = test_kthread_create(kstack_never_runs);
     TEST_ASSERT(a != NULL, "thread_create failed");
     void *base = a->kstack_base;
     bool fresh = kstack_guarded(base);
@@ -133,7 +133,7 @@ void test_thread_kstack_cache_keeps_the_guard(void) {
     thread_free(a);
     bool cached = kstack_guarded(base);
 
-    struct Thread *b = thread_create(kproc(), kstack_never_runs);
+    struct Thread *b = test_kthread_create(kstack_never_runs);
     TEST_ASSERT(b != NULL, "thread_create failed");
     bool same  = (b->kstack_base == base);
     bool taken = kstack_guarded(b->kstack_base);
@@ -147,7 +147,7 @@ void test_thread_kstack_cache_keeps_the_guard(void) {
 
 void test_thread_kstack_recycled_stack_is_fully_poisoned(void) {
     (void)thread_kstack_cache_drain();
-    struct Thread *a = thread_create(kproc(), kstack_never_runs);
+    struct Thread *a = test_kthread_create(kstack_never_runs);
     TEST_ASSERT(a != NULL, "thread_create failed");
     void *base = a->kstack_base;
 
@@ -157,7 +157,7 @@ void test_thread_kstack_recycled_stack_is_fully_poisoned(void) {
         w[i] = 0xD1EDD1EDD1EDD1EDull ^ i;
     thread_free(a);
 
-    struct Thread *b = thread_create(kproc(), kstack_never_runs);
+    struct Thread *b = test_kthread_create(kstack_never_runs);
     TEST_ASSERT(b != NULL, "thread_create failed");
     bool same = (b->kstack_base == base);
     const u64 *r = (const u64 *)((const char *)b->kstack_base + THREAD_KSTACK_GUARD_SIZE);
@@ -186,7 +186,7 @@ void test_thread_kstack_cache_is_bounded(void) {
     void *base[KSB_N];
     u32 made = 0;
     while (made < KSB_N) {
-        t[made] = thread_create(kproc(), kstack_never_runs);
+        t[made] = test_kthread_create(kstack_never_runs);
         if (!t[made]) break;
         base[made] = t[made]->kstack_base;
         made++;
@@ -230,7 +230,7 @@ void test_thread_kstack_cache_is_bounded(void) {
 }
 
 void test_thread_kstack_lives_in_its_range(void) {
-    struct Thread *t = thread_create(kproc(), kstack_never_runs);
+    struct Thread *t = test_kthread_create(kstack_never_runs);
     TEST_ASSERT(t != NULL, "thread_create failed");
     u64 base = (u64)(uintptr_t)t->kstack_base;
     u64 top  = t->ctx.sp;
@@ -266,7 +266,7 @@ void test_thread_kstack_costs_its_four_pages(void) {
 
     u32 made = 0;
     while (made < KSP_N) {
-        t[made] = thread_create(kproc(), kstack_never_runs);
+        t[made] = test_kthread_create(kstack_never_runs);
         if (!t[made]) break;
         made++;
     }
@@ -305,7 +305,7 @@ void test_thread_kstack_costs_its_four_pages(void) {
 
 void test_thread_kstack_release_invalidates_a_warm_entry(void) {
     (void)thread_kstack_cache_drain();
-    struct Thread *a = thread_create(kproc(), kstack_never_runs);
+    struct Thread *a = test_kthread_create(kstack_never_runs);
     TEST_ASSERT(a != NULL, "thread_create failed");
     const char *base = (const char *)a->kstack_base;
     thread_free(a);
@@ -344,7 +344,7 @@ void test_thread_kstack_tables_grow_and_stay(void) {
 
     u32 made = 0;
     while (made < KST_N) {
-        t[made] = thread_create(kproc(), kstack_never_runs);
+        t[made] = test_kthread_create(kstack_never_runs);
         if (!t[made]) break;
         base[made] = t[made]->kstack_base;
         made++;
@@ -370,7 +370,7 @@ void test_thread_kstack_tables_grow_and_stay(void) {
     }
 
     // Lowest first, or the tables would follow the history and not the peak.
-    struct Thread *next = thread_create(kproc(), kstack_never_runs);
+    struct Thread *next = test_kthread_create(kstack_never_runs);
     TEST_ASSERT(next != NULL, "thread_create failed");
     bool low = (uintptr_t)next->kstack_base <= (uintptr_t)lowest;
     thread_free(next);
@@ -396,7 +396,7 @@ void test_thread_kstack_refused_step_leaks_nothing(void) {
         u32 slots0 = thread_kstack_slots_in_use();
         u32 pages0 = thread_kstack_pages_in_use();
         thread_kstack_refuse_step(step);
-        struct Thread *t = thread_create(kproc(), kstack_never_runs);
+        struct Thread *t = test_kthread_create(kstack_never_runs);
         fired = fired && thread_kstack_refuse_pending() == 0u;
         thread_kstack_refuse_step(0);
         if (t) {
@@ -408,7 +408,7 @@ void test_thread_kstack_refused_step_leaks_nothing(void) {
         pages_back = pages_back && thread_kstack_pages_in_use() <= pages0;
     }
 
-    struct Thread *after = thread_create(kproc(), kstack_never_runs);
+    struct Thread *after = test_kthread_create(kstack_never_runs);
     bool works = after != NULL;
     if (after) thread_free(after);
 
@@ -432,7 +432,7 @@ void test_thread_kstack_tlbi_operand_masks_the_ttl_hint(void) {
 }
 
 void test_thread_kstack_dump_stops_at_the_top(void) {
-    struct Thread *t = thread_create(kproc(), kstack_never_runs);
+    struct Thread *t = test_kthread_create(kstack_never_runs);
     TEST_ASSERT(t != NULL, "thread_create failed");
     u64 base = (u64)(uintptr_t)t->kstack_base;
     u64 top  = base + THREAD_KSTACK_TOTAL_SIZE;
@@ -455,14 +455,14 @@ void test_thread_kstack_dump_stops_at_the_top(void) {
 
 void test_thread_kstack_create_free_cost(void) {
     // One cycle first, so the cache holds a stack for the warm loop.
-    struct Thread *w = thread_create(kproc(), kstack_never_runs);
+    struct Thread *w = test_kthread_create(kstack_never_runs);
     TEST_ASSERT(w != NULL, "thread_create failed");
     thread_free(w);
 
     u64 c0 = mmu_kstack_changes_for_test();
     u64 n0 = timer_now_ns();
     for (u32 i = 0; i < KSC_WARM; i++) {
-        struct Thread *t = thread_create(kproc(), kstack_never_runs);
+        struct Thread *t = test_kthread_create(kstack_never_runs);
         TEST_ASSERT(t != NULL, "thread_create failed");
         thread_free(t);
     }
@@ -474,7 +474,7 @@ void test_thread_kstack_create_free_cost(void) {
     (void)thread_kstack_cache_drain();
     n0 = timer_now_ns();
     for (u32 i = 0; i < KSC_COLD; i++) {
-        struct Thread *t = thread_create(kproc(), kstack_never_runs);
+        struct Thread *t = test_kthread_create(kstack_never_runs);
         TEST_ASSERT(t != NULL, "thread_create failed");
         thread_free(t);
         (void)thread_kstack_cache_drain();

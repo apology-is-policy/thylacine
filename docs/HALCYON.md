@@ -218,7 +218,8 @@ The layout system is a direct payoff of layout-as-9P (TAPESTRY §15):
   session startup script (§13.7, H-4c): a ut script the per-user compositor
   runs at session start (rio's `-i initcmd`), driving the compositor through
   the session tool (`halcyon layout restore <name>`) -- never through the
-  shared `/dev/tapestry` mount, whose peer is the mounter (the H-4b finding).
+  `/dev/tapestry` mount, whose one connection the whole login shares (the H-4b
+  finding; the mount is each login's own since vote M104).
 - Geometry-only restore (attach-on-next-launch) is the degenerate case of the
   same format; respawn is the ambition and the default.
 
@@ -790,8 +791,10 @@ and i3's per-window title bar are the prior art, both per-window). Concretely:
   tapestryd NOWHERE today -- so the authority needs NO new syscall, `CAP_*`,
   or `SPAWN_PERM_*`: it is tapestryd reading a field the kernel already hands
   it. Empty leaves record an `owner_principal` at split (0 = the renderer's)
-  and are reaped when the principal's last live conn is gone; anyone may still
-  close an empty (today's rule). PLACEMENT is itself a capability:
+  and are reaped when the principal's last live conn that has created a
+  surface or changed the layout is gone (a login's `/dev/tapestry` mount that
+  has only been read does not count, COMPOSITOR-SUPERVISION.md section 10
+  item 7); anyone may still close an empty (today's rule). PLACEMENT is itself a capability:
   `create ... claim=<tok>` against a one-shot random token minted by reading a
   session-owned empty leaf's `pane/<id>/claim` (the client passes an opaque
   cookie and never observes placement -- the Wayland `xdg_activation` /
@@ -924,9 +927,14 @@ reader): the menu -- and every chrome tile -- lives on halcyond's pane-tree
 session while the console's stream lives on its own private session, so a
 loop parked on the console's ring never sees a menu key (and a tile's
 CONFIGURE landed only at the next reconcile's reads). While a menu is up
-halcyond waits on the MENU's ring (its FRAME ticks bound the wait; the
-compositor's dismiss EOFs it) and polls the console's stream; the chrome
-tiles keep their reconcile-driven repaint.
+halcyond's unified poll wakes for the menu's events like any other (the
+compositor's dismiss EOFs it); the chrome tiles keep their reconcile-driven
+repaint. (Since KT-1.5b the console, the menus and the chrome share ONE
+SQPOLL ring that the unified poll covers. No FRAME bounds that wait:
+halcyond arms none (TAPESTRY 18.4, vote 144). Its own deadlines do, and
+before it blocks it runs one more pass when an event its poll reaped is
+waiting for a surface that pass already drained (`take_stranded`), or when
+a notice was raised after the bar's refresh (`notice_owed`).)
 
 **Status bar (H-3d).** A screen-bottom `Role::Chrome` surface halcyond paints
 (Daylight §6): workspaces / focused context / the sage-cinnabar condition slot /
@@ -972,8 +980,9 @@ RATIFIED (H-3d design, 2026-09-02; the operator present -- two votes below):
   the SAME record the live tile keys (sage for ok, cinnabar for err,
   `status_idle` for resting) -- the bar is the redundant channel, the tile
   the primary. *Clock*: `HH:MM` off `CLOCK_REALTIME` (`t_clock_gettime`),
-  repainted at the minute (the compositor's FRAME tick is the wake; the
-  minute boundary is checked per pass). Proportional face for names,
+  repainted at the minute (the next minute boundary is a poll deadline,
+  `statusset::clock_timeout_ms`; no compositor tick wakes halcyond, which
+  arms no FRAME -- TAPESTRY 18.4). Proportional face for names,
   monospace islands for the directory and the command (Daylight 7).
 - **The working directory comes from ut, as OSC 7 -- VOTE (2026-09-02; an
   ABI addition, signed off): "OSC 7 from ut now" over "program + last command
@@ -1521,7 +1530,8 @@ resize-as-re-place, a bounded table) natively, without the escape-sequence hacks
 pattern).** **I-47** (ARCH §28; reserved 2026-09-09, ENFORCED 2026-09-29). Two
 amendments to the original prose,
 both from the ratifying dialogue:
-- **Decode runs in the short-lived `view`/`gallery` Proc, not in the compositor** —
+- **Decode runs in a short-lived Proc, not in the compositor** (`view`/`gallery` at
+  first; `view-decode` since 2026-12-22, below) —
   native Rust either way (the format-fuzz intent holds), but a per-invocation
   throwaway is a strictly smaller failure domain than the whole-session `halcyond`
   for parsing an untrusted image bytestream.
@@ -1538,12 +1548,22 @@ both from the ratifying dialogue:
   lives on the (B) side, where the app MAPS a compositor-shared buffer exactly like
   DOSBox (map is uncapped).
 
+**Amended 2026-12-22 (operator vote, `dec-2026-12-22-b4-hypha-waterhole`).** The decode
+is one process further from the user's files. `view` reads the picture and starts
+**`view-decode`**, which is born with no root, no capabilities and an empty environment and
+holds only a copy of the picture and one end of a hypha. It returns the raster in a
+waterhole. `view` states the largest size it accepts before it claims, then places the
+raster as below; of the picture it interprets only the first eight bytes, to tell it from
+a text. The commands, what they print and halcyond's side do not change. `gallery` decodes
+through the same `view-decode`, with a larger pixel limit (vote 16, the same day). Design:
+`docs/BROWSER-IPC-DESIGN.md` 10.1.
+
 **14.7.1 Data flow.**
 
 ```
-view test.png   (short-lived, NATIVE — libthyla-rs + the zune no_std codecs)
+view test.png   (short-lived, NATIVE — libthyla-rs)
   → open + read the file  (in the user's own namespace, with the user's rights)
-  → zune-png / zune-jpeg decode          [hostile bytes die in THIS throwaway proc]
+  → view-decode: zune-png / zune-jpeg    [hostile bytes die in a proc that holds nothing]
   → place-request to halcyond's per-pane control endpoint:
        { format (declared), native w/h, then the RGBA bytes -- a bounded write }
 halcyond → validates format + dims + size; COPIES the RGBA into a cartoon Blob (view may now exit)
@@ -1628,7 +1648,7 @@ modes for programs, its exit status, and the fit to the pane's current limit: th
 
 **14.7.5 `gallery` (native program — the fullscreen path B).** `gallery <img>`
 opens a **Tapestry pane surface** (the native `libtapestry` client — the same
-mechanism DOSBox/Quake use via `thyla_tap`), decodes with the shared zune helper,
+mechanism DOSBox/Quake use via `thyla_tap`), has it decoded by `view-decode` (14.7),
 and renders the image **letterboxed into the whole pane** (real dimensions if they
 fit, else scaled): tapestryd shares the framebuffer OUT and `gallery` MAPS it
 (uncapped `SYS_WEFT_MAP`), draws into it, then presents — zero-copy, `gallery`
@@ -1647,7 +1667,8 @@ pane as an ordinary child (`main.rs:802-820`). **Zero mechanism change** — the
 verbs only automate *invoking* the two programs.
 
 **14.7.7 Safety + the DoS floor (the A path).** Decode is isolated in the
-sacrificial `view`/`gallery` (hostile bytes never touch the compositor). For (A),
+sacrificial `view-decode`, for `view` and `gallery` alike (hostile bytes never touch the
+compositor, nor a process that can reach the user's files). For (A),
 `halcyond` validates the **declared format + native dims + bounds the RGBA size**
 before it copies, and **copies before the placement goes live** (no torn/partial
 placement — a placement shows a fully-decoded raster or nothing). A **per-pane

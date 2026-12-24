@@ -125,12 +125,36 @@ struct p9_transport_ops {
     // the 9P client's c->lock dropped, by the reader role's holder.
     int (*recv_now)(void *ctx, u8 *buf, size_t cap);
 
+    // Whether a send of one whole frame of `need` bytes would not back-pressure
+    // now: the frame fits, or the next send fails at once (a torn or closed
+    // backend). With `pw` non-NULL, `pw` goes on the backend's room list in the
+    // same critical section as the sample, and every drain of the
+    // client->server direction walks that list (register-then-observe, I-9),
+    // as does whatever makes the next send fail at once; nothing else walks
+    // it, so a woken sender's retry finds room unless another took it (vote
+    // M66: Plan 9's Queue keeps its writers on their own Rendez).
+    // The caller unregisters `pw` before the backend is freed. NULL-permitted:
+    // a backend that cannot say files no hook, and its back-pressured sender
+    // waits for a reply. Called under the 9P client's c->lock, so it must not
+    // sleep and may take only locks ordered after it (as recv_ready).
+    bool (*send_ready)(void *ctx, size_t need, struct poll_waiter *pw);
+
     // Hang up the client->server direction of a session that has died
     // (ARCH 21.10, "A death hangs up"): the server reads EOF once it has
     // drained what was sent. NULL-permitted. Called under the 9P client's
     // c->lock, so it must not sleep and may take only locks ordered after
     // it. Idempotent and reference-neutral: recv and close still work.
     void (*hangup)(void *ctx);
+
+    // The instant (timer_now_ns) at which the backend's blocking recv gives
+    // up, 0 for none. NULL-permitted: no deadline. While the session is not
+    // yet OPEN, a back-pressured frame's wait for room ends there too, so a
+    // server that answers Tversion before it reads its requests and then goes
+    // quiet cannot hold the handshake past the deadline its recv already has
+    // (vote M70); one that answers the unsent Tattach early kills the session
+    // at the demux. Called under the 9P client's c->lock, so it must not sleep
+    // or take a lock.
+    u64 (*deadline)(void *ctx);
 
     // Opaque pointer the backend uses for its state (e.g., a pointer
     // to a `struct p9_loopback`).
@@ -187,12 +211,19 @@ int  p9_transport_close(struct p9_transport *t);
 // is outside {0, -1, any byte count} so no backend collides with it.
 #define P9_TRANSPORT_EAGAIN  (-11)
 
+// The peer is gone: a send the backend refused because the other end closed (a
+// torn /srv connection, a pipe with no reader). Final, as -1 is; it only names
+// the reason. The same event reaches the reader as an EOF, and which of the two
+// the client meets first is a race, so both must say the same thing (I-29).
+#define P9_TRANSPORT_HUNGUP  (-32)
+
 // Send one complete framed Tmsg. `msg` is the bytes the session module
 // produced. `len` is the total frame length (including the 7-byte
 // header; equals header.size). Returns 0 on success, -1 on error
 // (validates frame consistency before calling the backend; transitions
-// to ERROR on backend failure), or P9_TRANSPORT_EAGAIN on transient
-// all-or-nothing back-pressure (the whole frame did not fit; retryable).
+// to ERROR on backend failure), P9_TRANSPORT_HUNGUP when that failure is the
+// peer's going, or P9_TRANSPORT_EAGAIN on transient all-or-nothing
+// back-pressure (the whole frame did not fit; retryable).
 int  p9_transport_send(struct p9_transport *t,
                         const u8 *msg, size_t len);
 
@@ -209,10 +240,19 @@ int  p9_transport_recv(struct p9_transport *t);
 // p9_transport_recv's ERROR latch may use it.
 bool p9_transport_recv_ready(struct p9_transport *t, struct poll_waiter *pw);
 
+// The backend's send_ready, or false with no hook filed when it has none. A
+// CLOSED transport is ready: its next send fails at once.
+bool p9_transport_send_ready(struct p9_transport *t, size_t need,
+                             struct poll_waiter *pw);
+
 // The backend's hangup, unless the transport is CLOSED: a closed backend has
 // already let go of what it would hang up. p9_client_close closes under the
 // same c->lock the hangup runs under, so the two never overlap.
 void p9_transport_hangup(struct p9_transport *t);
+
+// The backend's deadline, or 0 when it has none or the transport is CLOSED (a
+// closed transport's next send fails at once, so nothing waits on it).
+u64  p9_transport_deadline(struct p9_transport *t);
 
 #ifdef KERNEL_TESTS
 // Convenience: send a request, then receive the response. Equivalent

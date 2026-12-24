@@ -97,16 +97,22 @@ proc gd_create {leg} {
 set sid [gd_create revive]
 lc_step "revive: the create made surface $sid at the lever's size"
 lc_send "echo destroy > /dev/tapestry/surface/$sid/ctl && echo destroy-ok-1; echo destroy-returned-1"
+# Lictor, the kernel and the shell write the lines each wait below reads, and several share a
+# read: each wait is ONE alternation (the leftmost line wins), dispatched on the text. Separate
+# arms are tried in list order, and the one that matches consumes every line before its match.
 set timeout 60
 expect {
-    -ex "INJECTED by test-latch-dead, retirement withheld" {
-        lc_fail "revive: the first shot withheld its retirement -- the lever fired out of order"
-    }
-    -ex "INJECTED by test-latch-dead) -- engine stalled" {
+    -re {INJECTED by test-latch-dead, retirement withheld|INJECTED by test-latch-dead\) -- engine stalled|\ndestroy-returned-1|EXTINCTION:} {
+        set m $expect_out(0,string)
+        if {[string match "*EXTINCTION:*" $m]} {
+            lc_extinction_fail "kernel extinction during the first destroy"
+        } elseif {[string match "*retirement withheld*" $m]} {
+            lc_fail "revive: the first shot withheld its retirement -- the lever fired out of order"
+        } elseif {[string match "*destroy-returned-1*" $m]} {
+            lc_fail "revive: the destroy returned with no injected stall -- did the create make a 97x89 resource?"
+        }
         lc_step "revive: lictor stalled the engine at the retirement"
     }
-    -re {\ndestroy-returned-1} { lc_fail "revive: the destroy returned with no injected stall -- did the create make a 97x89 resource?" }
-    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during the first destroy" }
     timeout { lc_fail "revive: no injected stall within 60s of the destroy -- did the create make a 97x89 resource?" }
 }
 # The chain retires within milliseconds, so the parked retirement runs at
@@ -117,24 +123,23 @@ set retired 0
 set returned 0
 set timeout 15
 expect {
-    -ex "lictor: retirement refused on a non-quiescent engine" {
-        lc_fail "revive: lictor refused the retirement -- the engine never revived"
+    -re {lictor: retirement refused on a non-quiescent engine|gpu synchronous chain retired [0-9]+ ms after its deadline -- engine revived|latch-lever resource [0-9]+ retired after its stall \(pins released\)|\ndestroy-returned-1|EXTINCTION:} {
+        set m $expect_out(0,string)
+        if {[string match "*EXTINCTION:*" $m]} {
+            lc_extinction_fail "kernel extinction after the first stall"
+        } elseif {[string match "*retirement refused*" $m]} {
+            lc_fail "revive: lictor refused the retirement -- the engine never revived"
+        } elseif {[string match "*engine revived*" $m]} {
+            set revived 1
+            lc_step "revive: the late chain retired and the engine revived"
+        } elseif {[string match "*pins released*" $m]} {
+            set retired 1
+            lc_step "revive: the parked retirement ran to completion, its pins released"
+        } else {
+            set returned 1
+        }
+        if {!($retired && $returned)} { exp_continue }
     }
-    -re {gpu synchronous chain retired [0-9]+ ms after its deadline -- engine revived} {
-        set revived 1
-        lc_step "revive: the late chain retired and the engine revived"
-        exp_continue
-    }
-    -re "latch-lever resource \[0-9\]+ retired after its stall \\(pins released\\)" {
-        set retired 1
-        lc_step "revive: the parked retirement ran to completion, its pins released"
-        if {!$returned} { exp_continue }
-    }
-    -re {\ndestroy-returned-1} {
-        set returned 1
-        if {!$retired} { exp_continue }
-    }
-    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction after the first stall" }
     timeout { lc_fail "revive: within 15s of the stall: revived=$revived retired=$retired returned=$returned (a retirement still parked, or the compositor hung)" }
 }
 if {!$revived} {
@@ -148,14 +153,17 @@ lc_step "dead: the revived engine took new work (surface $sid created)"
 lc_send "echo destroy > /dev/tapestry/surface/$sid/ctl && echo destroy-ok-2; echo destroy-returned-2"
 set timeout 60
 expect {
-    -ex "INJECTED by test-latch-dead, retirement withheld" {
+    -re {INJECTED by test-latch-dead, retirement withheld|INJECTED by test-latch-dead\) -- engine stalled|\ndestroy-returned-2|EXTINCTION:} {
+        set m $expect_out(0,string)
+        if {[string match "*EXTINCTION:*" $m]} {
+            lc_extinction_fail "kernel extinction during the second destroy"
+        } elseif {[string match "*engine stalled*" $m]} {
+            lc_fail "dead: the second shot did not withhold its retirement"
+        } elseif {[string match "*destroy-returned-2*" $m]} {
+            lc_fail "dead: the destroy returned with no injected stall"
+        }
         lc_step "dead: lictor stalled the engine with the chain's retirement withheld"
     }
-    -ex "INJECTED by test-latch-dead) -- engine stalled" {
-        lc_fail "dead: the second shot did not withhold its retirement"
-    }
-    -re {\ndestroy-returned-2} { lc_fail "dead: the destroy returned with no injected stall" }
-    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during the second destroy" }
     timeout { lc_fail "dead: no injected stall within 60s of the destroy" }
 }
 set withheld 0
@@ -164,29 +172,27 @@ set refused 0
 set returned 0
 set timeout 45
 expect {
-    -ex "retirement WITHHELD (test-latch-dead hold)" {
-        set withheld 1
-        exp_continue
+    -re {retirement WITHHELD \(test-latch-dead hold\)|engine revived|latch-lever resource [0-9]+ retired after its stall|gpu engine stalled [0-9]+ ms without a retirement -- engine dead|lictor: retirement refused on a non-quiescent engine|\ndestroy-returned-2|EXTINCTION:} {
+        set m $expect_out(0,string)
+        if {[string match "*EXTINCTION:*" $m]} {
+            lc_extinction_fail "kernel extinction after the second stall"
+        } elseif {[string match "*WITHHELD*" $m]} {
+            set withheld 1
+        } elseif {[string match "*engine revived*" $m]} {
+            lc_fail "dead: the engine revived although its chain's retirement was withheld"
+        } elseif {[string match "*retired after its stall*" $m]} {
+            lc_fail "dead: a retirement completed on an engine whose chain never retired"
+        } elseif {[string match "*engine dead*" $m]} {
+            if {!$dead} { lc_step "dead: the stall outlived the abandonment bound and the engine died" }
+            set dead 1
+        } elseif {[string match "*retirement refused*" $m]} {
+            if {!$refused} { lc_step "dead: lictor refused the retirement, its pins kept" }
+            set refused 1
+        } else {
+            set returned 1
+        }
+        if {!($dead && $refused && $returned)} { exp_continue }
     }
-    -re {engine revived} { lc_fail "dead: the engine revived although its chain's retirement was withheld" }
-    -re "latch-lever resource \[0-9\]+ retired after its stall" {
-        lc_fail "dead: a retirement completed on an engine whose chain never retired"
-    }
-    -re {gpu engine stalled [0-9]+ ms without a retirement -- engine dead} {
-        set dead 1
-        lc_step "dead: the stall outlived the abandonment bound and the engine died"
-        if {!($refused && $returned)} { exp_continue }
-    }
-    -ex "lictor: retirement refused on a non-quiescent engine" {
-        set refused 1
-        lc_step "dead: lictor refused the retirement, its pins kept"
-        if {!($dead && $returned)} { exp_continue }
-    }
-    -re {\ndestroy-returned-2} {
-        set returned 1
-        if {!($dead && $refused)} { exp_continue }
-    }
-    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction after the second stall" }
     timeout { lc_fail "dead: within 45s of the stall: withheld=$withheld dead=$dead refused=$refused returned=$returned" }
 }
 if {!$withheld} {

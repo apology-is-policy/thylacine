@@ -29,6 +29,7 @@ void kfree(void *p) {
 void extinction(const char *msg) { fprintf(stderr,"extinction: %s\n",msg);exit(1); }
 void larder_init(struct larder *l) { memset(l,0,sizeof(*l)); }
 void larder_destroy(struct larder *l) { (void)l; }
+void fid_payer_uncharge_slot(void *payer,bool share) { (void)payer;(void)share; }
 void poll_waiter_list_init(struct poll_waiter_list *l) { memset(l,0,sizeof(*l)); }
 void poll_waiter_list_wake(struct poll_waiter_list *l) { (void)l; }
 void poll_deferred_init(struct poll_deferred *d, struct poll_waiter_list *l,

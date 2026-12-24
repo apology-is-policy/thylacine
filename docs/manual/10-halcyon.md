@@ -136,6 +136,44 @@ bottom rail, and the menu's Close is unavailable for such a tile. Super+Shift+Q
 has no such restriction, which is how a pane's last tile, and finally the
 session, is closed.
 
+Super+Shift+Q never closes the console's tile, where the login prompt is
+shown, in any profile, whether or not a session is running. Nothing changes on
+the screen, and `tapestryd` reports `chord close refused` on the serial
+console. The login prompt stays, and the next login starts a session as usual.
+
+### When the display server restarts
+
+The display is owned by `tapestryd`, the system's display server. If it stops
+because of a fault, the system starts it again and the session continues. The
+screen shows a plain field for a moment, and then the tiles return to their
+places with their programs still running, their history kept, and the output
+produced in the meantime added to it. No action is needed. The tiles of the
+other workspaces return as they were when their workspace was last shown.
+
+A tile that cannot return to its place is put where there is room, which can be
+another workspace. If no workspace has room, its program keeps running without a
+tile, and the bottom rail reports `TILES WAITING FOR ROOM`. Close a tile, and
+the waiting one takes its place within a second.
+
+A graphical program such as `gallery` or DOSBox-X opens its window again on the
+new server, which may put it in a different pane. A program that draws through
+Vulkan loses its graphics device instead; `vkquake` then exits and has to be
+started again.
+
+The display server also presents itself as files, which each login mounts at
+`/dev/tapestry`. A shell that was running before the restart keeps the mount of
+the server that stopped, so `cat /dev/tapestry/ctl` fails there; open a new tile
+or, on a console login, log in again to have a working one. `halcyon layout
+save` and `halcyon layout restore` make a connection of their own and work in
+every shell.
+
+A display server that keeps failing is started again three times, and a run of
+60 seconds clears the count. After the last failure the display keeps showing
+the plain field, and the serial console reports `warden: compositor gave up`.
+The session waits for the server for at most 159 seconds and then ends. The
+serial console still accepts logins, and restarting the machine brings the
+display back.
+
 ### Use workspaces
 
 A workspace is a separate arrangement of tiles, of which the display shows one
@@ -143,7 +181,8 @@ at a time. Super+1 to Super+9 switches to the workspace with that number and
 creates it if it does not exist; a new workspace starts with an empty pane, in
 which Super+N or the pane's Open shell control starts a shell. Super+Shift+1 to
 Super+Shift+9 moves the focused tile to the workspace with that number,
-creating it if necessary; the display stays on the current workspace.
+creating it if necessary. The display stays on the current workspace, and the
+focus goes to the tile that would have it if the moved tile had been closed.
 
 Tiles on other workspaces keep running while they are not displayed. When the
 last tile on a workspace closes, or moves to another workspace, while another
@@ -259,7 +298,9 @@ it. Escape closes the picker without changing the theme.
 
 Super+= enlarges everything on the display by 25 percent, up to 200 percent,
 Super+- reduces it, down to 100 percent, and Super+0 restores the scale
-measured from the display. The scale applies to the whole display.
+measured from the display. The scale applies to the whole display. A scale
+chosen with these keys stays after you log out, on the screen where you log
+in, and the next session starts again at the scale measured from the display.
 
 ### Save and restore layouts
 
@@ -371,7 +412,9 @@ that file, so they change with the bindings. The theme picker, the key
 reference, Super+K and Super+Shift+Q are carried out by the session
 compositor: `tapestryd` delivers those chords to it through the top rail. The
 legacy profile has no rails, so there the first three chords have no effect,
-and `tapestryd` closes a tile on Super+Shift+Q itself, without asking.
+and `tapestryd` closes a tile on Super+Shift+Q itself, without asking. In every
+profile, `tapestryd` refuses Super+Shift+Q for a pane that holds a surface of
+the system's rather than of a user's session, such as the console renderer's.
 
 Keys reach a tile's program in the order they were typed, Ctrl-C included. When
 a program that reads its terminal raw stops reading, and its terminal holds as
@@ -465,6 +508,31 @@ When the session ends, `tapestryd` closes the marked panes and displays
 workspace 1, and the other workspaces, now empty, are removed. The
 login prompt is therefore shown, and receives the keys, whichever workspace the
 session ended on.
+
+### Restarting the display server
+
+`warden`, the program that starts the device drivers, also starts `tapestryd`
+and waits for it. When `tapestryd` fails, `warden` starts another after a short
+delay, which grows with each failure. `lictor`, which owns the graphics device
+itself, releases everything the failed server held on the device, shows the
+plain field, and admits the new server once the kernel names it as the
+display's compositor.
+
+The session compositor keeps what a restart must not lose: the terminals, their
+transcripts and a copy of each workspace's arrangement as it was last shown.
+Only the pixels belonged to the display server. While the server is gone, the
+session compositor continues to read its terminals, so that no program stops on
+a full terminal, and it draws nothing. Once the new server accepts it, it builds
+each workspace again from its copy, gives every tile a new surface, and draws
+the tiles from their transcripts. If that server also fails before the work is
+finished, the session compositor discards the work and repeats it on the next
+one.
+
+A mount belongs to the namespace in which it was made and names the server that
+answered at that time. The session compositor mounts the new server at
+`/dev/tapestry` in its own namespace, which each terminal started afterwards
+copies. A program that is already running has its own copy, which nothing
+outside the program changes, and therefore keeps the mount of the old server.
 
 ### Profiles
 

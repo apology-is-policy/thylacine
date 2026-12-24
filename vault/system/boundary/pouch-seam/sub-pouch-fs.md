@@ -33,7 +33,7 @@ locks: []
 abis: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-11-02
+updated: 2026-12-23
 ---
 ## fcntl locks and flock (2026-11-02, B-3h4, 0065)
 
@@ -64,8 +64,10 @@ asks the kernel, and ENOLCK replaces the EIO only when the kernel says the Dev l
 nothing (`/cap` is such a Dev).
 
 `tools/test-pouch-descriptor-ops.py` runs the real `fcntl.c` and `flock.c` on the
-host, with the ABI parsed from the kernel's `syscall.h`: 135 cases at each of two
-optimisation levels, with named mutants for each rule. On the guest,
+host, with the ABI parsed from the kernel's `syscall.h`: 138 cases at each of two
+optimisation levels, with named mutants for each rule. Three of them are `pipe`'s shim
+(`__pouch_pipe`, only its trap replaced): EMFILE for a full table, ENFILE for a pipe the
+kernel has no memory for, which no guest program can bring about. On the guest,
 `/bin/pouch-hello-locks` (`POUCH_CENSUS_LOCKS`) runs its legs over Stratum's table
 (`own`, `split`, `posix-close`, `ofd`, `ofd-vs-proc`, `flock`, `wait`, `sqlite`,
 `cached-ro`, `cached-inherited`, `downgrade`, `whence`, `mapped`, `mapped-write`,
@@ -74,6 +76,15 @@ one Proc: the prover spawns itself with a mode in `argv[1]` to ask. The child
 inherits every descriptor not marked close-on-exec and each of those is the
 parent's open file, so `cached-ro` marks its open before the child's take, and
 `cached-inherited` runs the same steps without the mark and reads the child's byte.
+`downgrade` and `mapped-write` follow a staged byte to the server, and neither
+looks from another open while it is staged: a peer's open, or a stat by name,
+lands the holder's staged run before it looks (vote M23,
+[[sub-kernel-ninep-dev9p]]), so no open on the session sees one, and staging
+itself is the kernel suite's to pin. `downgrade`'s child, opening the file while
+the parent's write lock holds an append, sees the append, and the reader the
+conversion to a read lock admits reads it; `mapped-write`'s byte is on the
+server after the descriptor's last close, while the map is still held, and
+another open reads it.
 
 ## utimensat sets times; chmod's refusal is EPERM (2026-10-22, 0063)
 
@@ -272,7 +283,8 @@ the most: `openat.c` alone has three generations.
   append descriptor keeps appending, where Linux would stop) and "a" on a
   descriptor without O_APPEND is EINVAL, closing the stream. The
   rest are unreachable and stay: `fchdir` / `fchown` (their own calls are
-  sentinels and answer first), `socketpair` and `signalfd` (the same).
+  sentinels and answer first) and `signalfd` (the same); `socketpair` has its own
+  body since 0073 and never reaches one.
 - `fstat` → `SYS_FSTAT` (50); `stat`/`fstatat(path)` → `SYS_STAT` (88),
   the POUNCE walk-query; `lstat`/`fstatat(AT_SYMLINK_NOFOLLOW)` → native
   `SYS_LSTAT` (136, [[dec-2026-10-20-native-lstat-readlink]]), which reports

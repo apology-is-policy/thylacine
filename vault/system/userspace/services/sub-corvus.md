@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/CORVUS-DESIGN.md", "docs/IDENTITY-DESIGN.md", "docs/USER-AUTHORITY-DESIGN.md"]
 created: 2026-08-04
-updated: 2026-11-10
+updated: 2026-12-21
 ---
 
 ## Administrative authority specification
@@ -96,7 +96,10 @@ the surface the episode returns to ([[dec-2026-11-05-panels-enter-or-esc]]). A
 verdict waits on both media, and waits even when its frame was not confirmed
 visible; on serial it says `press Enter` under the outcome (`compose_verdict_panel`;
 `im3-lex-curiata` arm 1 types a letter at it). Until vote 70's audit a serial verdict
-did not wait at all.
+did not wait at all. Each console line about a request (made, timed out, refused,
+conferred) is one write, so no other program's line can land inside it:
+`ls-graphical-sak-client-death` and `ls-graphical-sak-no-compositor` read the
+first of them whole.
 
 
 Graphical service ownership was approved on 2026-09-18; see

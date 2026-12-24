@@ -115,7 +115,7 @@ enum burrow_type {
     // BURROW_TYPE_ANON_LAZY — backing is a `length`-byte ANONYMOUS region whose
     // pages are demand-ZEROED one at a time on first touch. The structural twin of
     // BURROW_TYPE_FILE but SIMPLER: there is no backing file, so the fault arm
-    // allocates + zero-fills + installs RW/XN ENTIRELY under vma_lock (no blocking
+    // allocates + zero-fills + installs RW/XN ENTIRELY under as->lock (no blocking
     // read -> no slow path / no pin / no death-interruptible read). `pages` is NULL
     // (no contiguous alloc_pages chunk); the per-page physical pages live in the
     // pagemap `pm` (the SAME field FILE uses), each slot absent until faulted
@@ -180,6 +180,16 @@ enum burrow_type {
     // record (vote 119: the creating space pays every mint, whoever faults).
     // Never executable: no path mints it with an X ceiling.
     BURROW_TYPE_ANON_SHARED = 8,
+    // The memory of a waterhole (SYS_WATERHOLE; ARCH 18.6,
+    // docs/BROWSER-IPC-DESIGN.md section 5): an open file's bytes, which processes
+    // that hold the file map. The pagemap's pages again, but every one is there
+    // from birth, zeroed, and none goes before the Burrow does. A mapping has all
+    // its leaves before the call that makes it returns, so touching one can neither
+    // fail nor charge. No payer: every process that holds the file or maps it is
+    // counted for the whole of it (HandleTable.held_pages, VMA_FLAG_SHARED_IN).
+    // Data, never part of an image: a mapping joins no share family (I-39), and
+    // burrow_map_waterhole, the only way in, refuses X.
+    BURROW_TYPE_WATERHOLE = 9,
 };
 
 struct page;
@@ -202,7 +212,7 @@ struct Burrow {
     // #847: serializes the two counts below + the dual-counter free decision
     // against concurrent ref/unref/{acquire,release}_mapping from sibling
     // threads of a multi-threaded Proc. Plain spin_lock (process-context only,
-    // never from IRQ -- matches p->vma_lock). KP_ZERO at create inits it
+    // never from IRQ -- matches p->as->lock). KP_ZERO at create inits it
     // unlocked (SPIN_LOCK_INIT == {0}). A leaf lock: burrow_free_internal runs
     // OUTSIDE it. Lock order (with #844): handle-table lock -> v->lock (a
     // handle_get/dup acquire is under the table lock); never the reverse.
@@ -236,10 +246,10 @@ struct Burrow {
     // the backing Chan is pinned at exec, never re-resolved at fault) and
     // spoor_clunks it in burrow_free_internal on the last unref. `file_offset`
     // is the segment's base byte offset in the backing file; the segment length
-    // is v->size. The cache-key scalars are the executable's file identity
-    // sampled at create — the R-3 Image-cache key AND the coherence token (a
-    // binary atomically replaced bumps qid.vers -> a fresh key; the running
-    // Proc stays pinned to the version it exec'd). `pm` is the sparse per-page
+    // is v->size. `file_devno` and `file_qid_path` name the backing file for
+    // the maps listing; the Image cache keys its own slots (image.c), so a
+    // binary replaced since keys afresh while the running Proc keeps the
+    // Burrow it exec'd. `pm` is the sparse per-page
     // pagemap (B-1a': page_count slots behind a charged, on-touch radix -- an
     // untouched map holds no node; each slot absent until the R-2 fault arm
     // dev->reads that page in); the slots are protected by v->lock
@@ -248,6 +258,9 @@ struct Burrow {
     // map + clunks the spoor (free runs at {h:0,m:0} — no mapping holds it, so
     // no concurrent faulter touches the map).
     struct Spoor     *spoor;        // NULL except FILE: the adopted+pinned backing Chan
+    // FILE: the hold on `spoor` is a keep, not a reference: the image cache
+    // registered this Burrow (burrow_keep_spoor). Only the free reads it.
+    bool              spoor_kept;
     u64               file_offset;  // FILE: segment base byte offset in the backing file
     // #194 (I-32): bytes in the backing file, sampled ONCE when the Burrow is
     // created (image_lookup_or_create stamps it from the caller's stat; the
@@ -265,10 +278,8 @@ struct Burrow {
     // other mapping of the Burrow executes the page. vma_args_ok refuses an
     // executable mapping of a Burrow that is not exec-class.
     bool              file_exec;
-    int               file_dc;      // FILE: cache key — backing dc       (sampled at create)
-    u64               file_devno;   // FILE: cache key — backing devno    (sampled at create)
-    u64               file_qid_path;// FILE: cache key — backing qid.path (sampled at create)
-    u32               file_qid_vers;// FILE: cache key — backing qid.vers (coherence token)
+    u64               file_devno;   // FILE: backing devno    (sampled at create)
+    u64               file_qid_path;// FILE: backing qid.path (sampled at create)
     // Votes 118 + 119 (I-32): the pages of a PRIVATE image (FILE) or of a
     // shared anonymous Burrow (ANON_SHARED) are their payer's. payer_record
     // is fixed before the Burrow is published (image_lookup_or_create's
@@ -288,7 +299,13 @@ struct Burrow {
     struct AddrSpace *payer;
     struct Burrow    *paid_next;
     struct Burrow    *paid_prev;
-    struct pagemap    pm;           // FILE / ANON_LAZY / CODE / ANON_SHARED: the sparse slot table; not live for other types
+    struct pagemap    pm;           // FILE / ANON_LAZY / CODE / ANON_SHARED / WATERHOLE: the sparse slot table; not live for other types
+    // ANON_SHARED / WATERHOLE: names this memory to a futex in every space that
+    // maps it (burrow_futex_key). From a global counter, never 0 and never reused:
+    // a thread asleep on a word in it holds nothing of the Burrow, so the memory can
+    // go without it, and what is allocated at the address next is another memory.
+    // 0 for the types whose futexes are keyed by the space.
+    u64               futex_id;
 
     // #131/#132: WHO PAID the I-32 page_count for this region, and how much.
     // A Burrow's `type` tells you the region's SHAPE; it has never told you who
@@ -464,8 +481,8 @@ struct Burrow *burrow_create_dma(struct KObj_DMA *kobj_dma);
 //     — burrow_create_file takes NO ref on any error path.
 // `spoor` should be opened OEXEC (the R-2 fault arm dev->reads it) and is
 // pinned for the Burrow's life (the I-30 "pin at exec, never re-resolve at
-// fault" discipline). The cache-key scalars (dc/devno/qid.{path,vers}) are
-// sampled from `spoor` here — the R-3 Image-cache key + coherence token.
+// fault" discipline). The backing file's devno and qid.path are sampled from
+// `spoor` here, for the maps listing.
 // `exec` is the Burrow's exec class (file_exec): only an exec-class Burrow may
 // be mapped executable, and every page filled into one is I-cache synced.
 //
@@ -481,6 +498,12 @@ struct Burrow *burrow_create_dma(struct KObj_DMA *kobj_dma);
 //     length overflow, SLUB OOM, or pagemap OOM.
 struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t length,
                                   bool exec);
+
+// The image cache registered v: its reference on the backing Spoor becomes a
+// keep, so the file counts against whoever opened it only while something else
+// holds it (ARCH 21.12 part 7). Once, by a caller holding a handle reference;
+// no lock held, since it can run Dev.handover.
+void burrow_keep_spoor(struct Burrow *v);
 
 // #194: `file_limit` sentinel + validity predicate. A limit in the top page's
 // worth of u64 values would wrap the fault arm's round-up, so the predicate
@@ -774,6 +797,12 @@ void burrow_charge_record(struct Burrow *v, const struct Proc *p, u32 pages);
 // settle then, because the surviving foreign mapping cannot name the payer);
 // shared_out is observed under that same lock, and being monotonic false->true
 // a later observation can only ADD a reason to settle.
+//
+// burrow_unref_charged: the same drop for a caller that cannot hold the payer's space
+// still. The drop that frees the region hands its record out (zero pages: nothing was
+// owed), and the caller finds the space it names (proc_page_refund).
+struct burrow_charge { u64 as_id; u32 pages; };
+bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out);
 bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
                              u32 *out_refund);
 bool burrow_unref_settled(struct Burrow *v, const struct Proc *payer,
@@ -857,10 +886,10 @@ struct AddrSpace *burrow_payer_for_test(struct Burrow *v);
 // At v1.0 P3-Db, burrow_offset is implicitly 0 (the VMA covers the head of
 // the BURROW). Phase 5+ extends with an explicit offset for shared VMOs.
 //
-// PRECONDITION (#713 / RW-1 C-F2): the caller MUST hold `p->vma_lock` -- this
+// PRECONDITION (#713 / RW-1 C-F2): the caller MUST hold `p->as->lock` -- this
 // is a `p->vmas` mutator (via vma_insert), and every vmas mutator + the
-// demand-page reader serialize on vma_lock for multi-thread-Proc SMP safety.
-// Lock order: vma_lock -> buddy zone->lock. (exec_setup is exempt -- single-
+// demand-page reader serialize on as->lock for multi-thread-Proc SMP safety.
+// Lock order: as->lock -> buddy zone->lock. (exec_setup is exempt -- single-
 // threaded by construction.)
 int burrow_map(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length, u32 prot);
 
@@ -939,7 +968,7 @@ int burrow_protect_in(struct AddrSpace *as, bool exempt,
 // suspected AEGIS-256/mallocng corruption class). Idempotent on never-faulted-
 // in pages.
 //
-// PRECONDITION (#713 / RW-1 C-F2): the caller MUST hold `p->vma_lock` (a
+// PRECONDITION (#713 / RW-1 C-F2): the caller MUST hold `p->as->lock` (a
 // `p->vmas` mutator; same discipline as burrow_map).
 int burrow_unmap(struct Proc *p, u64 vaddr, size_t length);
 #ifdef KERNEL_TESTS
@@ -1065,12 +1094,49 @@ size_t burrow_backing_pages(size_t size);
 // refcount is unchanged.
 //
 // PRECONDITIONS (see kernel/burrow.c for the cross-Proc #847 proof + lock
-// order): the caller MUST hold `dst->vma_lock` (a dst->vmas mutator, the same
+// order): the caller MUST hold `dst->as->lock` (a dst->vmas mutator, the same
 // #713 / RW-1 C-F2 discipline as burrow_map) AND MUST guarantee `v` stays live
 // across the call (a held ref, or a higher-level lock excluding a concurrent
 // teardown to {h:0,m:0} -- the Weft-6 caller serializes the data-fid open
 // against flow teardown).
 int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot);
+
+// The memory of a waterhole: `size` bytes rounded up to whole pages, all of them
+// allocated and zeroed here, at most WATERHOLE_PAGES_MAX. The pool is charged for
+// them under `exempt`'s policy, and for the page map's own nodes (one page in 512);
+// who is counted for holding them is the caller's to have decided. The caller owns
+// the one handle reference. NULL, with nothing left allocated, for a size out of
+// range, when the memory is not there, or when the calling thread is to die. It yields as
+// it goes, so the caller holds no lock.
+#define WATERHOLE_PAGES_MAX  32768u     // 128 MiB: what one process may hold (I-32)
+struct Burrow *burrow_create_waterhole(size_t size, bool exempt);
+
+// Maps [offset, offset + length) of waterhole `v` at `vaddr`, R or RW, and installs
+// every leaf before it returns. Counts the WHOLE object against p's shared-in limit,
+// whatever part is mapped, because any part keeps the whole alive; the VMA carries
+// VMA_FLAG_SHARED_IN, so its teardown gives that back, a fork is refused, and no
+// protect, decommit or partial detach touches it. The page tables are charged to
+// p's space as any mapping's are.
+//   -T_E_INVAL  not a waterhole, a range outside it, unaligned, or W without R
+//   -T_E_ACCES  X
+//   -T_E_NOMEM  the shared-in limit or p's page budget (whichever is smaller), the mapping
+//               limit, a page table, the slab
+// On a refusal nothing is mapped and nothing charged. Caller holds p->as->lock and a
+// reference to v, and found [vaddr, vaddr + length) free under that lock.
+int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
+                         size_t length, u32 prot, u64 offset);
+
+// The direct-map address of page `slot` of waterhole `v`, which the caller holds a
+// reference to; NULL past its end. Good for as long as the reference: a waterhole's
+// pages never leave it.
+void *burrow_waterhole_kva(struct Burrow *v, size_t slot);
+
+// The futex key of the word at user address `va` of mapping `vma`. True with the
+// memory's futex_id and the word's offset in it when spaces share that memory: they
+// may map it at different addresses and still mean one word. False when the space
+// and the address are the key: private and copied pages, and a Weft ring, whose
+// Burrow becomes shared only after it is in use. Caller holds the space's lock.
+bool burrow_futex_key(const struct Vma *vma, u64 va, u64 *id, u64 *offset);
 
 // Diagnostic accessors. Safe to call on a non-NULL, non-freed BURROW.
 // Behavior on a freed BURROW is UB (the magic check would catch a

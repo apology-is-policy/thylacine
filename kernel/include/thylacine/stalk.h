@@ -171,6 +171,12 @@ struct Spoor *stalk_landed(struct Proc *p, struct Spoor *start,
 // covered directory.
 bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **member0);
 
+// stalk_unopened -- the directory that handle `h` is open on, as a FRESH, unopened Spoor
+// a Dev lets anybody walk from (Plan 9 cclone). Not a lookup: it asks no permission,
+// crosses no mount, and the union that `h` was opened on stays reachable from it. NULL
+// with *why a positive T_E_* code: the Dev's own refusal, or out of memory.
+struct Spoor *stalk_unopened(struct Spoor *h, int *why);
+
 // stalk_remove_parent -- stalk_err(STALK_REMOVE) plus a report: on success
 // *union_point is set true iff the quarry is a union mount point the resolver
 // left UNCROSSED (UM-7 F3), so the caller must act on the member that HOLDS the
@@ -223,17 +229,26 @@ int stalk_stat(struct Proc *p, struct Spoor *start,
 // VIVARIUM section 13: `crossed_pheno` is a SET-ONLY accumulator -- true if this
 // cross (or any hop of a mount-over-mount chain) went through an MPHENO_LINUX
 // mount. The caller inits it false; NULL for callers that do not resolve for exec.
+// On -1, *why (when given) is the reason the cross failed: the Dev's recorded
+// walk refusal (a full fid table's ENFILE), else EIO.
 int stalk_cross_mounts(struct Proc *p, struct Spoor *probe, struct Spoor **out,
-                       bool *crossed_pheno);
+                       bool *crossed_pheno, int *why);
 
 // stalk_union_has_child (UM) -- does the directory `dir` (a crossed member root)
 // contain an entry named `name` (length `namelen`, NOT NUL-terminated)? A raw
 // Dev.walk existence probe: NO permission check and NO symlink expansion (dedup
 // is about NAME PRESENCE, not access). Used by the union readdir merge to drop a
 // later member's entry whose name an earlier member already provides (first-
-// member-wins). Returns false on any miss / walk failure / over-long name.
-bool stalk_union_has_child(struct Proc *p, struct Spoor *dir,
-                           const char *name, u32 namelen);
+// member-wins). Returns 1 when present, 0 on any miss / walk failure / over-long
+// name, -T_E_INTR when a caught note or a death ended the probe (the caller then
+// ends its call with it).
+int stalk_union_has_child(struct Proc *p, struct Spoor *dir,
+                          const char *name, u32 namelen);
+
+// ARCH 8.8.3: a caught note has unwound a wait of the current call (its mark) or
+// a death is pending, so the call must return now, sleeping no more. Every loop
+// over a union's members asks it after a member fails.
+bool stalk_call_ended(void);
 
 
 // stalk_union_member_holding (UM, UM-7 F3) -- the member of the union at

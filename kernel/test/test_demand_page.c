@@ -454,7 +454,7 @@ static s64  g_rev_read_eof   = -1;   // <0 = no EOF; >=0 = absolute file offset 
                                      // past it returns 0; a straddling read clamps)
 
 // DISTRO D-3 / #190: the mid-fault geometry shift. The FILE slow path drops
-// vma_lock across dev->read precisely so the read can block -- which makes the
+// as->lock across dev->read precisely so the read can block -- which makes the
 // stub read the one deterministic place a test can stand in for "a sibling
 // thread re-shaped the mapping while we slept". Set g_rev_shift_vma to a live
 // VMA and its burrow_offset moves by one page on the next read, exactly as a
@@ -463,7 +463,7 @@ static struct Vma *g_rev_shift_vma = NULL;
 
 // B-1a audit F1: a sibling thread's SYS_BURROW_PROTECT landing while the
 // page-in sleeps. Same stand-in as g_rev_shift_vma -- the stub read runs with
-// vma_lock DROPPED, so it is the one deterministic place a protect can be
+// as->lock DROPPED, so it is the one deterministic place a protect can be
 // interposed between the fault's admission and its install.
 static struct Proc *g_rev_protect_proc = NULL;
 static u64          g_rev_protect_va   = 0;
@@ -475,9 +475,11 @@ static bool g_rev_record_intr = false;
 static int  g_rev_saw_intr    = -1;
 
 // groupstatus r1 P3-2: a peer registering a note handler while the page-in's
-// read runs, which clears the Proc's terminate latches. Set to the Proc; the
-// stub registers on it once.
+// read runs, which clears the Proc's terminate latches unless a death is
+// committed. Set to the Proc; the stub's read first gives up for the reading
+// thread's death, as dev9p's does, then registers on it once.
 static struct Proc *g_rev_revoke_proc = NULL;
+static volatile int g_rev_gave_up;
 
 // Round 34 F1: what the payer could still charge WHILE a fill's read sleeps.
 // Set to the payer; the stub charges and returns one page on it, once.
@@ -501,6 +503,7 @@ static long rev_test_read(struct Spoor *c, void *buf, long n, s64 off) {
         g_rev_protect_proc = NULL;       // protect ONCE
     }
     if (g_rev_revoke_proc) {
+        g_rev_gave_up = thread_die_pending(current_thread()) ? 1 : 0;
         notes_set_handler(g_rev_revoke_proc, 0x1000u);
         g_rev_revoke_proc = NULL;        // register ONCE
     }
@@ -724,7 +727,7 @@ void test_demand_page_file_geometry_shift_bails(void) {
     TEST_ASSERT(vma != NULL, "the VMA is findable");
     TEST_EXPECT_EQ((u64)vma->burrow_offset, 0ull, "starts at burrow_offset 0");
 
-    // Arm the shift, then fault. The read runs with vma_lock DROPPED, moves the
+    // Arm the shift, then fault. The read runs with as->lock DROPPED, moves the
     // VMA's burrow_offset by a page, and returns its bytes; the install then
     // finds the faulting VA naming a different slot than the one those bytes
     // belong to.
@@ -1269,15 +1272,21 @@ void test_demand_page_file_miss_under_a_lock_refuses(void) {
     burrow_unref(v);
 }
 
-// Pending is sampled before the page-in as well as after. A terminate latch
-// that a peer revokes while the read runs (a handler registered, interposed in
-// the stub read) leaves only the first sample true; the failed read is still
-// answered FAULT_USER_DYING -- the EL0 arm then finds the latch stale and
-// re-executes -- never FAULT_USER_BUS, a false snare:bus for a read the latch
-// abandoned.
+// The read gives up for a terminate latch, and a peer registers a handler before
+// the fault answers (both interposed in the stub read). The give-up committed the
+// death (ARCH 8.8.2), so the handler revokes nothing: the failed read is
+// answered FAULT_USER_DYING, never FAULT_USER_BUS, a false snare:bus for a read
+// the death abandoned, and the Proc dies of the interrupt.
 static volatile int g_revoke_r;
 static volatile int g_revoke_armed;
 static volatile int g_revoke_after;
+static const char *volatile g_revoke_named;
+
+static bool rev_named(const char *got, const char *want) {
+    if (!got) return false;
+    while (*got && *got == *want) { got++; want++; }
+    return *got == *want;
+}
 
 static void revoked_latch_page_in_entry(void *arg) {
     (void)arg;
@@ -1287,12 +1296,14 @@ static void revoked_latch_page_in_entry(void *arg) {
     struct Burrow *v = s ? burrow_create_file(s, 0, ONE_PAGE, true) : NULL;
     if (v && burrow_map(p, v, USER_VA, ONE_PAGE, VMA_PROT_RX) == 0) {
         (void)notes_post(p, "interrupt", 0u, NULL, true);
-        g_revoke_armed = thread_die_pending(t) ? 1 : 0;
+        g_revoke_armed = (__atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) &
+                          PROC_FLAG_INTR_TERMINATE_PENDING) != 0;
         g_rev_revoke_proc = p;
         struct fault_info fi;
         make_fi(&fi, USER_VA, /*is_write=*/false, /*is_instr=*/true);
         g_revoke_r = (int)userland_demand_page(p, &fi);
         g_revoke_after = thread_die_pending(t) ? 1 : 0;
+        g_revoke_named = notes_death_committed(p);
     }
     if (v) burrow_unref(v);
     thread_exit_self();
@@ -1301,7 +1312,8 @@ static void revoked_latch_page_in_entry(void *arg) {
 void test_demand_page_file_read_revoked_latch_is_dying(void) {
     g_rev_read_fail  = true;
     g_rev_read_calls = 0;
-    g_revoke_r = g_revoke_armed = g_revoke_after = -1;
+    g_revoke_r = g_revoke_armed = g_revoke_after = g_rev_gave_up = -1;
+    g_revoke_named = NULL;
     int pid = rfork(RFPROC, revoked_latch_page_in_entry, NULL);
     int status = -1;
     int reaped = pid > 0 ? wait_pid_for(pid, 0, &status) : -1;
@@ -1311,9 +1323,12 @@ void test_demand_page_file_read_revoked_latch_is_dying(void) {
     TEST_EXPECT_EQ(reaped, pid, "reaped the child");
     TEST_EXPECT_EQ(g_revoke_armed, 1, "the interrupt armed a latch before the page-in");
     TEST_EXPECT_EQ(g_rev_read_calls, 1, "the page-in attempted the read");
-    TEST_EXPECT_EQ(g_revoke_after, 0, "the handler registered during the read revoked it");
+    TEST_EXPECT_EQ(g_rev_gave_up, 1, "the read gave up for the death");
+    TEST_EXPECT_EQ(g_revoke_after, 1, "the handler registered since revoked nothing");
+    TEST_ASSERT(rev_named(g_revoke_named, NOTE_NAME_INTERRUPT),
+                "the committed death is the interrupt's");
     TEST_EXPECT_EQ(g_revoke_r, (int)FAULT_USER_DYING,
-        "a failed read under a latch revoked mid-read is not a snare:bus");
+        "a read the death abandoned is not a snare:bus, whatever a peer installs since");
 }
 
 // REVENANT read-ahead (#343): a FILE fault fills a CLUSTER of pages from ONE
@@ -1675,7 +1690,7 @@ void test_demand_page_lazy_decommit_refault(void) {
     TEST_ASSERT(burrow_lazy_slot_for_test(v, 2) != NULL, "slot 2 resident");
     TEST_ASSERT(burrow_lazy_slot_for_test(v, 3) == NULL, "slot 3 sparse");
 
-    // Decommit the whole 4-page range (under vma_lock, like the syscall path).
+    // Decommit the whole 4-page range (under as->lock, like the syscall path).
     spin_lock(&p->as->lock);
     int drc = burrow_decommit(p, USER_VA, FOUR_PAGES);
     spin_unlock(&p->as->lock);
@@ -1706,6 +1721,7 @@ void test_demand_page_lazy_charge_on_fault_oom(void) {
     TEST_ASSERT(p != NULL, "proc_alloc failed");
     // A proc_alloc'd Proc is principal_id 0 (PRINCIPAL_INVALID) -> NOT exempt, so the
     // I-32 page cap applies. Park page_count AT the cap so the next commit fails.
+    u32 pc0 = p->as->page_count;
     p->as->page_count = p->as->page_budget;
 
     struct Burrow *v = burrow_create_anon_lazy(ONE_PAGE);
@@ -1723,7 +1739,7 @@ void test_demand_page_lazy_charge_on_fault_oom(void) {
     TEST_ASSERT(walk_to_l3_entry(p->as->pgtable_root, USER_VA) == 0, "no PTE on a cap-hit");
     TEST_EXPECT_EQ((u64)p->as->page_count, (u64)p->as->page_budget, "page_count unchanged (charge rolled back)");
 
-    p->as->page_count = 0;     // reset (hygiene; drop_proc doesn't touch page_count)
+    p->as->page_count = pc0;   // the parked count, undone
     drop_proc(p);
     burrow_unref(v);
 }

@@ -7,7 +7,7 @@ guards: [sub-kernel-weft]
 validated-by: [spec-weft, spec-weft-readiness, gate-smp]
 strength: spec
 created: 2026-08-02
-updated: 2026-08-02
+updated: 2026-12-22
 ---
 ## Statement
 
@@ -44,9 +44,13 @@ device *interprets* — command queues, descriptor tables — and memory-mapped 
 stay structurally unshareable, so a shared page can never become a path to
 hardware authority.
 
-**The identifier never reaches the client.** The join key travels server-to-kernel
-inside a round-trip the kernel itself initiated, so it cannot be forged, and a
-claim consumes it exactly once. No region handle crosses Procs at all: the kernel
+**A share is claimed only for the Proc that made it.** The join key travels
+server-to-kernel inside a round-trip the kernel itself initiated, and a claim consumes
+it exactly once. It is a name, not a secret: identifiers count up from 1, and a program
+can be the server that answers its own round-trip. So the claim compares the Proc that
+serves the session, by the kernel's own stamp, with the Proc that registered the share.
+A session with no stamp claims nothing. The compositor may pass on what Lictor made
+([[sub-kernel-weft]]). No region handle crosses Procs at all: the kernel
 maps both sides, and the capability is holding the namespace-gated fid. Delegating
 a handle instead would have created a duplicable cross-Proc reference to police.
 

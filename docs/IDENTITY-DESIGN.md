@@ -833,7 +833,7 @@ rejects SYSTEM), and `principal_id` is immutable on a running Proc, so a capped
 user can neither reach nor race into the exempt set.
 
 **Enforcement points (all under the relevant existing lock).** Page —
-`sys_burrow_attach_for_proc`, under `vma_lock`, after the page count is known,
+`sys_burrow_attach_for_proc`, under `as->lock`, after the page count is known,
 before `burrow_create_anon` (and the matching uncharge in
 `sys_burrow_detach_for_proc` on a successful unmap). Thread —
 `proc_thread_admit`, against `thread_budget` under `p->threads_lock`.
@@ -1230,17 +1230,28 @@ SYS_WALK_CREATE(parent_fd, name_va, name_len, omode, perm) -> opened_fd / -1
 (corvus's identity DB at A-1b; any later durable writer).
 
 ```
-SYS_FSYNC(fd, datasync) -> 0 / -1
-  x0 = fd          hidx_t; KOBJ_SPOOR with RIGHT_WRITE.
+SYS_FSYNC(fd, datasync) -> 0 / -errno
+  x0 = fd          hidx_t; KOBJ_SPOOR with RIGHT_READ or RIGHT_WRITE.
   x1 = datasync    u32; 0 = full fsync (data + metadata), 1 = datasync.
 ```
 
 - **Mechanism:** new `Dev.fsync(struct Spoor *c, u32 datasync) -> int` vtable
   slot. `dev9p_fsync` -> `p9_client_fsync(fid, datasync)` -> Stratum `Tsync`.
   In-memory Devs (`devramfs`) implement `.fsync` as no-op success (nothing to
-  flush). A Dev with no `.fsync` slot -> -1.
-- **Error cases (-1):** fd not `KOBJ_SPOOR` / missing `RIGHT_WRITE`; no `.fsync`
-  slot; server Rlerror.
+  flush). A Dev with no `.fsync` slot answers `EOPNOTSUPP`. A cached
+  read-only open (FID-LIFECYCLE) sends its `Tfsync` on the fid its fstat and
+  wstat address, or, when its name no longer reaches the file, on the start the
+  open kept: Stratum's `Tfsync` commits the whole pool whichever fid carries it.
+- **Rights (vote M22, 2026-11-14):** either right, as POSIX `fsync` works on a
+  descriptor opened only for reading -- a directory's included, which is how a
+  rename becomes durable (`mv` across devices syncs the destination directory).
+  A navigation (`T_OPATH`) handle syncs too, where Linux's `O_PATH` answers
+  `EBADF` (vote M22a): corvus's rename-swap barrier (9.3) syncs its directories
+  through navigation handles, and a sync moves no bytes across the handle, the
+  only thing #81's `CWALKONLY` gate refuses it. `LOOM_OP_FSYNC` asks the same
+  (`EACCES` for neither right, its rights gate's errno).
+- **Error cases:** fd not `KOBJ_SPOOR` or holding neither right (`EBADF`); no
+  `.fsync` slot (`EOPNOTSUPP`); server Rlerror.
 
 **`SYS_READDIR = 56`** -- directory enumeration. Needed for A-1b load-time user
 enumeration and for the A-2 coreutils `ls`.
@@ -1343,12 +1354,15 @@ SYS_RENAME(olddir_fd, oldname_va, oldname_len, newdir_fd, newname_va, newname_le
   (`p9_client_renameat` tolerates `olddirfid == newdirfid`).
 - **Rights gate:** `RIGHT_WRITE` on **both** dir fds (both directories are
   mutated). FROM_ROOT resolves to the Territory root as in `SYS_WALK_CREATE`.
-- **Cross-Dev reject:** A and B on different Devs → -1. A 9P `renameat` is within
-  one server; a cross-Dev move is copy-then-unlink, not a v1.0 primitive.
+- **Cross-device reject:** A and B on different devices -- two Devs, or two
+  instances of one (two 9P sessions) → `EXDEV` (vote M15; it was -1, then
+  `EINVAL`). A 9P `renameat` is within one session; a move across devices is
+  `mv`'s copy-then-remove, not a kernel primitive.
 - **Error cases (-1):** either fd not `KOBJ_SPOOR` / not a directory / missing
   `RIGHT_WRITE`; FROM_ROOT with no pivoted root; name bounds / `/` / `\0` on
-  either name; cross-Dev; backing Dev has no `.rename`; server `Rlerror` (source
+  either name; backing Dev has no `.rename`; server `Rlerror` (source
   `ENOENT`; dest is a non-empty directory; `EXDEV`; permission; out of space).
+  Two devices answer `EXDEV` (above), not -1.
 
 **`SYS_UNLINK = 58`** — remove a single component (a non-directory, or an empty
 directory) from a parent directory. 9P2000.L `Tunlinkat`.
@@ -1393,8 +1407,9 @@ int (*unlink)(struct Spoor *parent, const char *name, u32 flags);
   target is dev9p / the disk-backed Stratum FS — consistent with `.readdir`
   being dev9p-only). Kernel loopback tests drive dev9p (as FS-alpha/beta did).
 - **Cross-Dev invariant** (rename takes two dir fds): the handler validates
-  `olddir` and `newdir` share a Dev before calling `dev->rename`; a cross-Dev
-  rename is rejected at the handler and never reaches a Dev op (`dev9p_rename`
+  `olddir` and `newdir` share a Dev and its instance (`devno`) before calling
+  `dev->rename`; a rename across devices answers `EXDEV` at the handler and never
+  reaches a Dev op (`dev9p_rename`
   adds the same-`p9_client`-session check, since two dev9p mounts are distinct
   sessions and a 9P renameat is within one session).
 
@@ -1500,7 +1515,9 @@ create/walk target -- §3.6). `fstat` stays ALLOWED on O_PATH (Linux allows it;
 type/navigation checks need it); `lseek` (harmless) + `wstat` (already re-runs
 `perm_check`, not a bypass) are unchanged -- the full Linux-`O_PATH` intent
 alignment (reject all but fstat/navigation) is a v1.x completeness item, not
-security. **Safety:** the five legitimate O_PATH consumers (chroot, walk_create,
+security. `fsync` stays allowed on O_PATH by decision (vote M22a, 2026-11-14),
+so that alignment keeps it: corvus's rename-swap barrier (9.3) syncs its
+directories through navigation handles. **Safety:** the five legitimate O_PATH consumers (chroot, walk_create,
 mount, pivot_root, the joey `/bin`+`/srv`+`/proc`+`/ctl`+`/dev` re-graft) use the
 handle as a navigation base via `sys_lookup_spoor` -- none read/write/readdir it
 -- so the gate does not regress them. Scripture-first; audit-bearing (the

@@ -299,37 +299,20 @@ void test_smp_ipi_resched_smoke(void) {
 
 static volatile bool g_steal_test_run;
 static volatile u64  g_steal_test_count[DTB_MAX_CPUS];
-static struct Rendez g_steal_test_rendez[DTB_MAX_CPUS];
 static struct Thread *g_steal_test_threads[DTB_MAX_CPUS];
+static volatile bool g_steal_test_exited[DTB_MAX_CPUS];
 
-// Cond function for the per-thread "sleep forever" — never returns
-// true, so sleep loops indefinitely (= the thread stays SLEEPING).
-static int never_true(void *arg) { (void)arg; return 0; }
-
-static void steal_test_entry(void) {
+// Spins and yields until the exit signal, then parks on its slot's flag for its
+// test to join. The slot is its argument, so one that parks after its join gave
+// up still parks, and the sweep finds it exited.
+static void steal_test_entry(void *arg) {
+    unsigned slot = (unsigned)(uintptr_t)arg;
     while (g_steal_test_run) {
         unsigned cpu = smp_cpu_idx_self();
         if (cpu < DTB_MAX_CPUS) g_steal_test_count[cpu]++;
         sched();
     }
-    // Exit signal observed. Find OUR slot in the threads array
-    // (entry has no arg in the v1.0 thread_create API; we match by
-    // current_thread()) and sleep on its dedicated per-thread Rendez.
-    // We never get woken — the test wants us to settle into SLEEPING
-    // so thread_free can safely reap us. Since each Rendez has a
-    // single waiter (Plan 9 convention), one Rendez per thread is
-    // required.
-    struct Thread *me = current_thread();
-    int slot = -1;
-    for (unsigned i = 0; i < DTB_MAX_CPUS; i++) {
-        if (g_steal_test_threads[i] == me) { slot = (int)i; break; }
-    }
-    if (slot < 0) {
-        // Defensive: shouldn't happen if the test set up threads correctly.
-        for (;;) __asm__ __volatile__("wfe");
-    }
-    sleep(&g_steal_test_rendez[slot], never_true, NULL);
-    // Unreachable — sleep loops on cond which is always false.
+    test_kthread_park_terminal(&g_steal_test_exited[slot]);
 }
 
 void test_smp_work_stealing_smoke(void) {
@@ -343,15 +326,15 @@ void test_smp_work_stealing_smoke(void) {
     g_steal_test_run = true;
     for (unsigned i = 0; i < DTB_MAX_CPUS; i++) {
         g_steal_test_count[i] = 0;
-        g_steal_test_rendez[i] = (struct Rendez)RENDEZ_INIT;
         g_steal_test_threads[i] = NULL;
+        g_steal_test_exited[i] = false;
     }
 
     // Create one thread per CPU; ready() each on boot's tree (ready()
     // inserts into THIS CPU's tree at v1.0 P2-Ce). Secondaries will
     // steal these from boot's tree once their WFI wakes via IPI.
     for (unsigned i = 0; i < cpus; i++) {
-        g_steal_test_threads[i] = thread_create(kproc(), steal_test_entry);
+        g_steal_test_threads[i] = test_kthread_create_with_arg(steal_test_entry, (void *)(uintptr_t)i);
         TEST_ASSERT(g_steal_test_threads[i] != NULL, "thread_create failed");
         ready(g_steal_test_threads[i]);
     }
@@ -370,14 +353,11 @@ void test_smp_work_stealing_smoke(void) {
     // 50 ticks is generous (50 ms at 1000 Hz).
     timer_busy_wait_ticks(50);
 
-    // Signal exit. Threads observe on their next iteration.
+    // Signal exit. Threads observe it on their next iteration, and park.
     g_steal_test_run = false;
 
-    // Allow drain.
     timer_busy_wait_ticks(20);
 
-    // Verify at least one secondary ran a thread — the smoke that
-    // proves the steal path works.
     bool any_secondary_ran = false;
     for (unsigned i = 1; i < cpus; i++) {
         if (g_steal_test_count[i] > 0) {
@@ -385,69 +365,151 @@ void test_smp_work_stealing_smoke(void) {
             break;
         }
     }
-    TEST_ASSERT(any_secondary_ran,
-        "no secondary CPU observed work-stealing (try_steal not pulling?)");
-
-    // Cleanup. After the exit signal each worker sleeps on its dedicated
-    // Rendez (state SLEEPING, not in any run tree). The Rendez waiter slot
-    // still points at the thread but the test never wakeup()s — no dangling
-    // deref since the Rendez memory is static-test-scope and unused after.
-    //
-    // #788: a worker can be SLEEPING but still on_cpu==true — its own sched()
-    // is mid-cpu_switch_context on the secondary, physically on the worker's
-    // kstack — when this CPU0 drain (timer_busy_wait_ticks, CPU0-measured)
-    // elapses but the secondary is host-descheduled (E-core; #789). Freeing
-    // such a worker was a use-after-free that surfaced ~4 tests later as a
-    // bogus "kernel stack overflow" in rfork_stress (buddy-LIFO recycle of the
-    // freed slot+kstack while the secondary's late register-save corrupted
-    // it). thread_free now gates on on_cpu (kernel/thread.c) and waits out the
-    // in-flight switch, so this free is safe without an explicit spin here.
-    //
-    // That covers SLEEPING-but-still-on_cpu. It does NOT cover a worker that
-    // never reached SLEEPING at all -- and the scenario named just above is
-    // exactly when that happens: the drain is a FIXED, CPU0-measured window, so
-    // a secondary host-descheduled on an E-core (#789) can still be inside the
-    // busy loop, not yet having observed g_steal_test_run == false. Such a
-    // worker is THREAD_RUNNING, which thread_free rejects at its ENTRY gate --
-    // before the on_cpu spin is ever reached, so that spin cannot help.
-    //
-    // Wait on the real precondition rather than hoping 20 ticks was enough.
-    // This is the #103 defect (scheduler.notify_idle_peer_smoke freed on a
-    // proxy event instead of a terminal) one test over, found by sweeping the
-    // suite's thread_free sites after fixing it there.
-    //
-    // Honest scope: instrumenting this loop measured ZERO busy-waits on a
-    // normal boot -- every worker had already left dispatch, so the existing
-    // 20-tick drain is sufficient in the common case and this is
-    // defense-in-depth, not a fix for something observed firing. It is kept
-    // because the hazard above is documented rather than hypothetical, the
-    // mechanism is identical to the #103 one (which reproduces deterministically
-    // once the RUNNING window is widened), and the cost is one state read on a
-    // path that executes once per boot.
-    const int DRAIN_BUDGET_TICKS = 200;
-    bool all_left_dispatch = false;
-    for (int spin = 0; spin < DRAIN_BUDGET_TICKS && !all_left_dispatch; spin++) {
-        all_left_dispatch = true;
-        for (unsigned i = 0; i < cpus; i++) {
-            struct Thread *w = g_steal_test_threads[i];
-            if (w && __atomic_load_n(&w->state, __ATOMIC_RELAXED) == THREAD_RUNNING) {
-                all_left_dispatch = false;
-                break;
-            }
-        }
-        if (!all_left_dispatch) timer_busy_wait_ticks(1);
-    }
-    // Its own message: a drain failure must never be read as a steal failure.
-    // On expiry the workers are deliberately NOT freed -- one is still RUNNING,
-    // which is the very condition thread_free extincts on.
-    TEST_ASSERT(all_left_dispatch,
-        "a worker never left dispatch after the exit signal "
-        "(the free precondition, not the steal itself)");
-
+    // Each is freed once it has parked and switched away.
+    bool joined = true;
     for (unsigned i = 0; i < cpus; i++) {
-        thread_free(g_steal_test_threads[i]);
+        joined = test_kthread_join_free(g_steal_test_threads[i], &g_steal_test_exited[i]) && joined;
         g_steal_test_threads[i] = NULL;
     }
+    TEST_ASSERT(any_secondary_ran,
+        "no secondary CPU observed work-stealing (try_steal not pulling?)");
+    TEST_ASSERT(joined, "a worker never parked after the exit signal");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
-        "run trees empty after thread_free");
+        "run trees empty after the joins");
+}
+
+// The runner's ender for this suite (test_kthreads_end): a worker its test left
+// spinning sees the exit signal and parks.
+void smp_test_end_kthreads(void) {
+    g_steal_test_run = false;
+}
+
+// smp.ender_lets_a_stranded_worker_go
+//   A work-stealing worker its test left running is let go by the suite's ender,
+//   and parks.
+void test_smp_ender_lets_a_stranded_worker_go(void) {
+    for (unsigned i = 0; i < DTB_MAX_CPUS; i++) {
+        g_steal_test_count[i] = 0;
+        g_steal_test_threads[i] = NULL;
+        g_steal_test_exited[i] = false;
+    }
+    g_steal_test_run = true;
+    struct Thread *w = test_kthread_create_with_arg(steal_test_entry, (void *)(uintptr_t)0);
+    if (!w) g_steal_test_run = false;
+    TEST_ASSERT(w != NULL, "thread_create failed");
+    g_steal_test_threads[0] = w;
+    ready(w);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&w->nsched, __ATOMIC_RELAXED) != 0);
+    bool ran = __atomic_load_n(&w->nsched, __ATOMIC_RELAXED) != 0;
+    (void)test_kthreads_end();
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_steal_test_exited[0], __ATOMIC_ACQUIRE));
+    bool parked = __atomic_load_n(&g_steal_test_exited[0], __ATOMIC_ACQUIRE);
+    g_steal_test_run = false;
+    bool freed = test_kthread_join_free(w, &g_steal_test_exited[0]);
+    g_steal_test_threads[0] = NULL;
+    TEST_ASSERT(ran, "premise: the worker ran");
+    TEST_ASSERT(parked, "the ender let a stranded worker go, and it parked");
+    TEST_ASSERT(freed, "control: the worker was freed");
+}
+
+static volatile u32 g_aa_ran;
+static volatile u32 g_aa_cpu;
+static volatile u32 g_aa_armed;
+static volatile u32 g_aa_go;
+
+static void aa_probe_thread(void) {
+    // First, masked so no tick can come between: is this CPU's tick on? Both
+    // halves, since other code also enables the timer (a one-shot, the park's
+    // restore) and only the arm enables its PPI.
+    (void)spin_lock_irqsave(NULL);
+    bool timer_on = timer_enabled_this_cpu();
+    bool ppi_on = gic_intid_enabled(TIMER_INTID_EL1_VIRT);
+    g_aa_armed = (timer_on && ppi_on) ? 1u : 0u;
+    g_aa_cpu = smp_cpu_idx_self();
+    __atomic_store_n(&g_aa_ran, 1u, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_aa_go, __ATOMIC_ACQUIRE)) { }
+    thread_kthread_retire();
+    sched();
+}
+
+static bool aa_wait_terminal(struct Thread *t) {
+    for (int i = 0; i < 200; i++) {
+        if (__atomic_load_n(&g_aa_ran, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&t->state, __ATOMIC_RELAXED) != THREAD_RUNNING)
+            return true;
+        timer_busy_wait_ticks(1);
+    }
+    return false;
+}
+
+// Every online secondary in WFI. idle_in_wfi is also true from a switch to the
+// idle until its next WFI, across an unmasked stretch, so no secondary may take
+// an IRQ across two cpu0 ticks either.
+static bool aa_secondaries_in_wfi(void) {
+    unsigned n = smp_cpu_count();
+    u64 irqs[DTB_MAX_CPUS];
+    for (unsigned c = 1; c < n && c < DTB_MAX_CPUS; c++) {
+        if (!sched_idle_in_wfi(c)) return false;
+        irqs[c] = gic_cpu_irq_count(c);
+    }
+    timer_busy_wait_ticks(2);
+    for (unsigned c = 1; c < n && c < DTB_MAX_CPUS; c++)
+        if (!sched_idle_in_wfi(c) || gic_cpu_irq_count(c) != irqs[c]) return false;
+    return true;
+}
+
+// smp.push_onto_unarmed_secondary_arms_first -- once the production preemption
+// flag is up, the first IPI a secondary takes arms its tick before anything that
+// IPI placed runs there. Here that first IPI is a push: the flag goes up WITHOUT
+// smp_enable_secondary_preemption's wake broadcast, cpu0 holds IRQs masked (no
+// tick, so nothing else is readied), and the probe is placed on a secondary in
+// WFI. Its first act reads that CPU's timer and timer-PPI enables. With the arm
+// only at the idle loop's top, the push's IRQ-return preemption dispatches the
+// probe first and it finds them off. The push must be the only IPI that CPU took
+// in the window (the premise). Afterwards every secondary undoes any arm, so the
+// rest of the test phase finds them quiescent (the harness sweep checks it too).
+void test_smp_push_onto_unarmed_secondary_arms_first(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    bool parked = false;
+    for (int i = 0; i < 100 && !parked; i++)
+        parked = aa_secondaries_in_wfi();
+    TEST_ASSERT(parked, "the secondaries did not all settle in WFI within the budget (precondition)");
+
+    g_aa_ran = 0; g_aa_cpu = DTB_MAX_CPUS; g_aa_armed = 0; g_aa_go = 0;
+    struct Thread *k = test_kthread_create(aa_probe_thread);
+    TEST_ASSERT(k != NULL, "thread_create(probe) failed");
+
+    u64 ipis_before[DTB_MAX_CPUS];
+    irq_state_t s = spin_lock_irqsave(NULL);
+    for (unsigned c = 0; c < DTB_MAX_CPUS; c++) ipis_before[c] = g_ipi_resched_count[c];
+    smp_test_set_secondary_preempt(true);
+    sched_set_notify_enabled(true);
+    ready(k);
+    u64 c0 = timer_get_counter(), budget = timer_freq_hz();   // 1 s, spent only on a miss
+    while (!__atomic_load_n(&g_aa_ran, __ATOMIC_ACQUIRE) &&
+           timer_get_counter() - c0 < budget) { }
+    sched_set_notify_enabled(false);
+    smp_test_set_secondary_preempt(false);
+    u32 ran = __atomic_load_n(&g_aa_ran, __ATOMIC_ACQUIRE);
+    u32 cpu = g_aa_cpu, armed = g_aa_armed;
+    u64 ipis = (ran && cpu < DTB_MAX_CPUS) ? g_ipi_resched_count[cpu] - ipis_before[cpu] : 0;
+    __atomic_store_n(&g_aa_go, 1u, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(NULL, s);
+
+    bool done = aa_wait_terminal(k);
+    if (done) thread_free(k);
+    bool disarmed = smp_test_disarm_secondaries();
+    u32 still = smp_test_armed_mask();
+
+    TEST_ASSERT(ran, "the probe did not run within the window (push placement precondition)");
+    TEST_ASSERT(cpu != 0 && cpu < DTB_MAX_CPUS,
+        "the probe did not run on a secondary (push placement precondition)");
+    TEST_ASSERT(ipis == 1,
+        "the push was not the only IPI the probe's CPU took in the window (premise: its first IPI since the flag)");
+    TEST_ASSERT(armed,
+        "a thread pushed onto a secondary as its first IPI after the preemption flag ran "
+        "with that CPU's tick off: the arm must land in the IPI handler, before the dispatch");
+    TEST_ASSERT(done, "the probe did not reach a terminal state (cleanup)");
+    TEST_ASSERT(disarmed && still == 0, "a secondary is still armed after the disarm (cleanup)");
 }

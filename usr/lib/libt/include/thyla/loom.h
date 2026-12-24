@@ -19,6 +19,7 @@
 #define T_LOOM_ENTER_NONBLOCK      2u
 #define T_LOOM_REGISTER_HANDLES    0u
 #define T_LOOM_REGISTER_BUFFERS    1u
+// Full fence between the store of sq_tail or cq_head and the load of this; release and acquire are not enough.
 #define T_LOOM_RING_SQ_NEED_WAKEUP 1u
 #define T_LOOM_OP_NOP              0u
 #define T_LOOM_OP_WALK             1u

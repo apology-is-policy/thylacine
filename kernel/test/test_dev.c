@@ -286,6 +286,129 @@ void test_spoor_ref_lifecycle(void) {
                    "freed when ref reaches 0");
 }
 
+// A keep (the image cache's hold) keeps a Spoor open past its references. The
+// Dev hears once, when the last reference goes and a keep is left; whichever
+// hold goes last closes.
+static u32  g_keep_handovers;
+static u32  g_keep_closes;
+static bool g_keep_evict;           // the next handover drops the one keep itself
+static u32  g_keep_closed_inside;   // closes seen by the time that drop returned
+static int  g_keep_close_rc;
+
+static int keep_close(struct Spoor *c) {
+    (void)c;
+    g_keep_closes++;
+    return g_keep_close_rc;
+}
+static void keep_handover(struct Spoor *c) {
+    g_keep_handovers++;
+    if (!g_keep_evict) return;
+    g_keep_evict = false;
+    spoor_unkeep(c);
+    g_keep_closed_inside = g_keep_closes;
+}
+static struct Dev g_keep_dev = {
+    .dc       = 'k',
+    .name     = "keeptest",
+    .close    = keep_close,
+    .handover = keep_handover,
+};
+
+static struct Spoor *keep_begin(void) {
+    snap_counters();
+    g_keep_handovers = g_keep_closes = g_keep_closed_inside = 0;
+    g_keep_evict     = false;
+    g_keep_close_rc  = 0;
+    return spoor_alloc(&g_keep_dev);
+}
+
+static void keep_expect(u32 handovers, u32 closes, const char *what) {
+    TEST_EXPECT_EQ(g_keep_handovers, handovers, what);
+    TEST_EXPECT_EQ(g_keep_closes, closes, what);
+    TEST_EXPECT_EQ(free_since_snap(), (u64)closes, what);
+}
+
+void test_spoor_keep_outlives_references(void) {
+    // The references go first.
+    struct Spoor *c = keep_begin();
+    TEST_ASSERT(c != NULL, "alloc OK");
+    TEST_ASSERT(!spoor_others_hold(c), "one reference: nothing else holds it");
+    spoor_ref(c);
+    TEST_ASSERT(spoor_others_hold(c), "a second reference does");
+    spoor_keep(c);
+    TEST_EXPECT_EQ(c->ref, 1, "the keep took the place of a reference");
+    TEST_ASSERT(spoor_others_hold(c), "and a keep counts as another holder");
+    TEST_ASSERT(!spoor_keep_is_last(c), "a keep beside a reference is not the last hold");
+    keep_expect(0, 0, "a keep beside a reference changes nothing for the Dev");
+    TEST_EXPECT_EQ(spoor_clunk_rc(c), 0, "the last reference goes");
+    keep_expect(1, 0, "the Dev hears, and the Spoor stays open");
+    TEST_ASSERT(spoor_keep_is_last(c), "the keep is all there is");
+    spoor_unkeep(c);
+    keep_expect(1, 1, "the keep's drop closes it");
+
+    // The keep goes first: as if it had never been.
+    c = keep_begin();
+    TEST_ASSERT(c != NULL, "alloc OK");
+    spoor_ref(c);
+    spoor_keep(c);
+    spoor_unkeep(c);
+    TEST_ASSERT(!spoor_others_hold(c), "the reference is alone again");
+    keep_expect(0, 0, "nothing handed over and nothing closed");
+    g_keep_close_rc = -5;
+    TEST_EXPECT_EQ(spoor_clunk_rc(c), -5, "the last reference closes, and answers the hook's error");
+    keep_expect(0, 1, "with no handover");
+
+    // The only holder's reference becomes the keep: handed over at once.
+    c = keep_begin();
+    TEST_ASSERT(c != NULL, "alloc OK");
+    spoor_keep(c);
+    keep_expect(1, 0, "nobody but the keep from the start");
+    spoor_unkeep(c);
+    keep_expect(1, 1, "closed by it");
+
+    // Two keeps: one handover, and the second to go closes.
+    c = keep_begin();
+    TEST_ASSERT(c != NULL, "alloc OK");
+    spoor_ref(c);
+    spoor_ref(c);
+    spoor_keep(c);
+    spoor_keep(c);
+    spoor_clunk(c);
+    keep_expect(1, 0, "two keeps, one handover");
+    TEST_ASSERT(!spoor_keep_is_last(c), "neither is the last hold yet");
+    spoor_unkeep(c);
+    keep_expect(1, 0, "the first keep's drop closes nothing");
+    TEST_ASSERT(spoor_keep_is_last(c), "the other is now");
+    spoor_unkeep(c);
+    keep_expect(1, 1, "the second's does");
+}
+
+// The last keep goes while the last reference is still handing over, as an
+// eviction on another CPU can make it: the Spoor stays open until the handover
+// has returned, and the reference's drop closes it, once.
+void test_spoor_keep_gone_during_handover(void) {
+    struct Spoor *c = keep_begin();
+    TEST_ASSERT(c != NULL, "alloc OK");
+    spoor_ref(c);
+    spoor_keep(c);
+    g_keep_evict    = true;
+    g_keep_close_rc = -5;
+    int rc = spoor_clunk_rc(c);
+    TEST_ASSERT(!g_keep_evict, "the keep went inside the handover");
+    TEST_EXPECT_EQ(g_keep_closed_inside, 0u, "and closed nothing there");
+    keep_expect(1, 1, "one handover, then one close");
+    TEST_EXPECT_EQ(rc, -5, "whose error the drop answers");
+
+    // The same through the drop that runs no close hook of its own.
+    c = keep_begin();
+    TEST_ASSERT(c != NULL, "alloc OK");
+    spoor_ref(c);
+    spoor_keep(c);
+    g_keep_evict = true;
+    spoor_unref(c);
+    keep_expect(1, 1, "a kept Spoor is closed whichever drop is the last");
+}
+
 void test_spoor_clone_lifecycle(void) {
     snap_counters();
 
@@ -361,8 +484,9 @@ void test_spoor_clunk_dispatches_close(void) {
 
 // A Dev close hook's error is close(2)'s EIO, at the LAST close only: while a
 // dup holds the Spoor a close returns 0 and runs no hook; the last close runs
-// it, returns -T_E_IO, and the fd is gone all the same. The control, one
-// variable away: a hook returning 0 makes the last close 0.
+// it, returns -T_E_IO (a space refusal as it is, vote M28), and the fd is gone
+// all the same. The control, one variable away: a hook returning 0 makes the
+// last close 0.
 static void close_leg(struct Proc *pr, int hook_rc, s64 want) {
     struct Spoor *c = spoor_alloc(&g_test_only_dev);
     TEST_ASSERT(c != NULL, "alloc on test-only dev succeeds");
@@ -387,8 +511,10 @@ void test_spoor_close_error_reaches_close_syscall(void) {
     register_test_only_dev_once();
     struct Proc *pr = proc_alloc();
     TEST_ASSERT(pr != NULL, "proc");
-    close_leg(pr, 0, 0);                    // control: a clean hook
-    close_leg(pr, -28, (s64)-T_E_IO);       // a failing hook (ENOSPC) -> EIO
+    close_leg(pr, 0, 0);                                // control: a clean hook
+    close_leg(pr, -T_E_ACCES, (s64)-T_E_IO);            // a failing hook -> EIO
+    close_leg(pr, -T_E_NOSPC, (s64)-T_E_NOSPC);         // space, as it is (M28)
+    close_leg(pr, -T_E_DQUOT, (s64)-T_E_DQUOT);
     pr->state = PROC_STATE_ZOMBIE;
     proc_free(pr);
 }

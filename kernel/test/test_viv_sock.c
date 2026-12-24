@@ -362,7 +362,11 @@ static int ns_responder(void *ctx, const u8 *req, size_t req_len,
 // the client, so every clunk reaches a live session.
 // ---------------------------------------------------------------------------
 
-static struct p9_client   g_ns_client;
+static void *fx_ns_client_slot;
+static struct p9_client *fx_ns_client(void) {
+    return test_fixture(&fx_ns_client_slot, sizeof(struct p9_client));
+}
+
 static struct p9_loopback g_ns_lb;
 static u8                 g_ns_recv[8192];
 static u8                 g_ns_resp[8192];
@@ -373,7 +377,7 @@ static struct Proc *ns_proc(void) {
     g_ns.accept_n = 8;
     if (p9_loopback_init(&g_ns_lb, g_ns_resp, sizeof(g_ns_resp), ns_responder, NULL) != 0)
         return NULL;
-    if (p9_client_init(&g_ns_client, 0, 8192, p9_loopback_ops_for(&g_ns_lb),
+    if (p9_client_init(fx_ns_client(), 0, 8192, p9_loopback_ops_for(&g_ns_lb),
                        g_ns_recv, sizeof(g_ns_recv)) != 0) {
         p9_loopback_destroy(&g_ns_lb);
         return NULL;
@@ -382,9 +386,9 @@ static struct Proc *ns_proc(void) {
     const u8 aname[] = { '/' };
     struct Spoor *root = NULL;
     struct Proc  *p    = NULL;
-    if (p9_client_handshake(&g_ns_client, uname, sizeof(uname), aname, sizeof(aname), 0) != 0)
+    if (p9_client_handshake(fx_ns_client(), uname, sizeof(uname), aname, sizeof(aname), 0) != 0)
         goto fail;
-    root = dev9p_attach_client(&g_ns_client, 0);
+    root = dev9p_attach_client(fx_ns_client(), 0);
     if (!root) goto fail;
     p = proc_alloc();
     if (!p) goto fail;
@@ -401,7 +405,7 @@ static struct Proc *ns_proc(void) {
 fail:
     if (root) spoor_clunk(root);
     if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
-    p9_client_destroy(&g_ns_client);
+    p9_client_destroy(fx_ns_client());
     p9_loopback_destroy(&g_ns_lb);
     return NULL;
 }
@@ -410,7 +414,7 @@ static void ns_free(struct Proc *p) {
     current_thread()->note_interruptible = false;
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
-    p9_client_destroy(&g_ns_client);
+    p9_client_destroy(fx_ns_client());
     p9_loopback_destroy(&g_ns_lb);
 }
 

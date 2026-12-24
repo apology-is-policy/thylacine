@@ -239,6 +239,14 @@ ASSERT((_kernel_end - _kernel_start)
        + (KERNEL_LOAD_PA & (0x800000 - 1)) < 0x800000,
        "Kernel image + firmware reservation overflow the 8 MiB L3 mapping at kernel_2mib_pa (= KERNEL_LOAD_PA & ~(2 MiB - 1)). Either shrink the image or widen the L3 mapping in arch/arm64/mmu.c::build_page_tables (KERNEL_L3_TABLES) + this assert + kaslr.h KASLR_ALIGN_BITS.")
 
+/* A floor 256 KiB under that line. The UBSan test image is the largest, every
+ * test static grows it, and the gates that build it run rarely, so the line
+ * above is met late, by every sanitizer build at once. Failing here leaves room
+ * to move large test statics to the heap (test_scratch, kernel/test/test.h). */
+ASSERT((_kernel_end - _kernel_start)
+       + (KERNEL_LOAD_PA & (0x800000 - 1)) + 0x40000 <= 0x800000,
+       "Kernel image + firmware reservation within 256 KiB of the 8 MiB L3 mapping: move large test statics to the heap (test_scratch in kernel/test/test.h), or see the assert above for widening the mapping.")
+
 /* The 8 MiB L3 region must lie within a single 1 GiB L2 table.
  * build_page_tables wires its 2 MiB slices as KERNEL_L3_TABLES
  * consecutive L2 entries of one per-GiB table (l2_ttbr0[gib] for TTBR0;

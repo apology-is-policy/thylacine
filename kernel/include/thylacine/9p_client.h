@@ -34,7 +34,7 @@
 // of build + transport-exchange + dispatch + bookkeeping, then releases
 // it. Cross-Proc sharing of a single client (typically via inherited
 // dev9p Spoors after SYS_SPAWN_WITH_FDS) is correct under SMP. The lock
-// also covers `c->next_fid`, the monotonic fid allocator. Direct callers
+// also covers the session's fid table, where a walk takes its number. Direct callers
 // of `kernel/9p_session.c` p9_session_* functions are responsible for
 // their own serialization — those are below the client's locked surface
 // and are typically only invoked by test code. R15-c F230 close.
@@ -55,6 +55,7 @@
 #define THYLACINE_9P_CLIENT_H
 
 #include <thylacine/9p_session.h>
+#include <thylacine/fid_payer.h>
 #include <thylacine/9p_transport.h>
 #include <thylacine/9p_wire.h>
 #include <thylacine/larder.h>
@@ -71,8 +72,7 @@ struct p9_dirfid_ent {
     u32  fid;
     bool valid;
 };
-struct p9_dirfid_cache {
-    spin_lock_t          lock;    // leaf; never held across a wire op
+struct p9_dirfid_cache {          // every field under the client's lock
     struct p9_dirfid_ent e[P9_DIRFID_ENTRIES];
     u32                  hand;    // round-robin eviction cursor
     // Diagnostics (the T4-G A/B counters; not load-bearing).
@@ -81,6 +81,7 @@ struct p9_dirfid_cache {
     u64 dedup_clunks;   // donate found the qid already parked -> incoming clunked
     u64 evict_clunks;   // donate evicted a victim -> victim clunked
     u64 drops;          // reuse-hazard drops (create/rmdir/rename-replace)
+    u64 reclaims;       // parked fids clunked for a walk at its limit (ARCH 21.12 part 7)
 };
 #include <thylacine/poll.h>
 #include <thylacine/rendez.h>
@@ -122,7 +123,8 @@ struct p9_rpc;   // forward (the completion callback takes one)
 // CONTRACT -- the callback runs UNDER c->lock (it is invoked from
 // demux_frame_locked AND from client_mark_dead_locked, both lock-held), so it
 // MUST NOT sleep and MUST NOT re-enter the p9_client_* API. Posting a CQE
-// (loom_post_cqe takes a leaf lock) and kfree are fine; dropping a Loom ref
+// (the ring's lock, and under it the wait-list's, for a walk that is owed
+// until c->lock is dropped) and kfree are fine; dropping a Loom ref
 // (loom_unref may free -> spoor_clunk may sleep) is NOT -- a production async
 // op defers that to an outside-the-lock pass (Loom-3, where SYS_LOOM_ENTER's
 // quiesce-before-free keeps the op from ever holding the Loom's last ref).
@@ -183,7 +185,16 @@ struct p9_rpc {
 
 // Receives a fid the server holds and nobody owns. Called under c->lock, so it
 // must not sleep. Returns 0 when it took the fid, -1 when the fid stays bound.
-typedef int (*p9_orphan_sink_fn)(void *arg, u32 fid);
+// `exempt`: whether the walk that bound it was for an exempt Proc, the class
+// its Tclunk's reservation carries (ARCH 21.12 part 6).
+typedef int (*p9_orphan_sink_fn)(void *arg, u32 fid, bool exempt);
+
+// Gives back the kernel's fids on this client's session (ARCH 21.12 part 7): its
+// parked directory fids, then the idle images whose file is on it, each one's
+// Tclunk sent for a Proc that is (`exempt`) or is not exempt -- the walk's class.
+// Called with c->lock NOT held, by a walk about to wait or be refused; it may
+// sleep. Returns how many fids it gave back.
+typedef int (*p9_reclaim_fn)(void *arg, bool exempt);
 
 // A fan-in waiter's hook on one client (LOOM.md 8.6): on the role-waiter list
 // while another thread holds the role, else on the transport's readiness list,
@@ -206,10 +217,29 @@ struct p9_client_progress {
     bool rx_next;
 };
 
+// Lost write-behind runs (LARDER-DESIGN 12.6, votes M27, M30a): one record per
+// file, for the next fsync of each open not yet told, as Linux's errseq. dev9p
+// keeps the policy; this is only the table. The lock is a leaf: nothing is taken
+// under it (dev9p takes it under an open's wb_lock at a refusal).
+#define P9_WB_LOSS_MAX 16u
+struct p9_wb_loss {
+    u64  path;
+    u64  gen;      // the file's generation, when has_gen (vote M31)
+    bool has_gen;
+    u64  seq;      // 0: a free slot
+    int  err;      // positive errno
+    bool seen;     // some open has been told
+};
+struct p9_wb_losses {
+    spin_lock_t       lock;
+    u64               seq;     // the last sequence handed out; 0 until a loss
+    struct p9_wb_loss rec[P9_WB_LOSS_MAX];
+};
+
 struct p9_client {
     u32                  magic;
     // Per-client lock. Protects the session's tag table (with each tag's
-    // registered rpc), session.bound_fids[], out_buf, next_fid,
+    // registered rpc), the session's fid table, out_buf,
     // total_ops/total_errors, and reader_active / dead. Held across build + send + dispatch, but DROPPED
     // across the blocking reader recv and the per-rpc sleep (ARCH §21.10 --
     // the #841 elected-reader restoration; never held across a blocking wait).
@@ -248,6 +278,10 @@ struct p9_client {
     // transport EOF/error (every op then returns -P9_E_IO). All under c->lock.
     bool                 reader_active;
     bool                 dead;
+    // Why, set by the death that set `dead`: the server's end is gone, not a
+    // broken transport. Every async op the death ends, and every one submitted
+    // after it, completes with this reason (I-29).
+    bool                 devgone;
     // Bytes of the frame being read already in transport.recv_buf. They stay
     // across readers: a pump that finds the rest not yet sent returns and the
     // next reader resumes (LOOM.md 8.6). Written only by the role holder.
@@ -294,15 +328,33 @@ struct p9_client {
     void                *orphan_sink_arg;
     u64                  orphan_handed;
     u64                  orphan_kept;
+    // ARCH 21.12 part 7: the attach path's reclaim, set with the orphan sink;
+    // NULL on a session nothing parks on. One pass runs at a time:
+    // `reclaiming`, from the unlock that starts it to the lock that ends it.
+    // reclaims counts the passes begun, so it numbers the one that runs;
+    // reclaim_gave is the number of the last one that gave a fid back (at the
+    // reserve boundary a walk needs one begun since it asked, its own or another
+    // walk's: part 6), and reclaim_parks is park_events as it stood when the last
+    // one that has ended began. Under c->lock.
+    p9_reclaim_fn        reclaim;
+    void                *reclaim_arg;
+    u64                  reclaim_gave;
+    bool                 reclaiming;
+    u64                  reclaims;
+    u64                  reclaim_parks;
     // #349 send flow control. A send whose c2s ring is transiently FULL (under
     // #841 pipelining + concurrent large frames) is back-pressure, NOT a death:
-    // the sender drains the reply path + retries (client_send_flow). A reader
+    // the sender waits, then retries from its spill (client_send_flow). What
+    // frees c2s is the server's read of a request, not its reply (vote M65): a
+    // server may read requests and hold their replies. So the sender waits for
+    // whichever comes first, reader progress or room for its frame. A reader
     // bumps send_progress + (iff send_waiters) wakes the parked senders on each
-    // demux and on reader departure -- so a continuously-busy pipeline cannot
-    // starve a sender (it retries on every reader-progress edge, not just on
-    // reader-exit). send_progress + send_waiters are under c->lock; a parked
-    // sender's cond reads send_progress under ITS OWN rendez lock -- the poll()
-    // register-then-observe pattern (I-9, no lost wake; poll.tla).
+    // demux and on reader departure; room is announced on the transport's room
+    // list (p9_transport send_ready), which only the server's drains of c2s and
+    // a teardown walk (vote M66). send_progress, send_waiters and send_parks are
+    // under c->lock; a parked sender's cond reads send_progress and its room
+    // hook's flag under ITS OWN rendez lock -- the poll() register-then-observe
+    // pattern (I-9, no lost wake; poll.tla).
     //
     // MULTI-WAITER (R2-F1): the client is shared across every Proc whose territory
     // resolves through its dev9p mount, so N senders can be back-pressured at once.
@@ -315,6 +367,7 @@ struct p9_client {
     struct poll_waiter_list send_waiters_list;
     u64                  send_progress;
     u32                  send_waiters;
+    u64                  send_parks;    // parks ever made; send_waiters counts those listed now
     // Threads waiting for the reader role itself, not for a reply: a fan-in
     // waiter (a Loom ENTER or SQPOLL kthread, the dev9p poll kthread) whose
     // async reply sits unread while another thread holds the role (LOOM.md
@@ -346,13 +399,6 @@ struct p9_client {
     // completion or at destroy, both under c->lock, by which point the prior
     // caller has copied out and dropped c->lock. Holds at most one buffer.
     u8                  *done_reply_buf;
-    // Monotonic fid allocator. Starts at root_fid + 1; each
-    // p9_client_alloc_fid returns next_fid then increments. Burned
-    // fids are not reclaimed at v1.0 (32-bit space; plenty for any
-    // realistic session lifetime). Used by dev9p when allocating
-    // fresh fids for walk-derived Spoors. Mutated only under
-    // c->lock.
-    u32                  next_fid;
     // POUNCE per-session capability latch (dev9p_walk_attrs). Twalkgetattr is
     // a Stratum extension; a server that does not implement it (netd's /net,
     // any plain 9P2000.L peer) answers the first probe with Rlerror ENOSYS /
@@ -408,6 +454,12 @@ struct p9_client {
     // PRINCIPAL_INVALID in both and admits no create.
     u32                  client_end;
     u32                  server_end;
+    // The Proc that serves the session, by its stripes: the /srv service's
+    // poster, as the conn recorded it. 0 for a caller-supplied transport, whose
+    // server the kernel does not know. SYS_WEFT_MAP claims only a share this
+    // Proc made, or one it relays (weft_share_claim_offered). Stamped once by
+    // the attach path before the root Spoor publishes, like `cape`.
+    u64                  server_stripes;
     // The Larder -- the guest-side FS cache (L1c; docs/LARDER-DESIGN.md, I-38).
     // Shared by every Proc/thread resolving through this mount; protected by its
     // OWN near-leaf lock, below c->lock (a forget nests it, and nothing takes them
@@ -420,13 +472,17 @@ struct p9_client {
     // with a bind-form walk whose ONLY wire purpose is minting the fid once the
     // Larder chain fully serves; parking the fid at close and re-issuing it at
     // the next bind-form resolve makes the repeat resolution ZERO wire ops.
-    // Ownership is exclusive: take() REMOVES the entry (one Spoor per fid,
-    // I-11), put() re-parks it (dedup: a second fid for a parked qid is clunked
+    // Ownership is exclusive: a take REMOVES the entry (one Spoor per fid,
+    // I-11), a put re-parks it (dedup: a second fid for a parked qid is clunked
     // by the caller). The POLICY (donate/consume/drop hooks) lives in dev9p.c;
-    // this is only the table. The lock is a pure leaf (never held across a wire
-    // op -- evict/dedup clunks run outside it). Fids die with the session, so
-    // destroy needs no wire teardown.
+    // p9_client_dirfid_* are only the table, each one hold of `lock` (evict and
+    // dedup clunks run outside it). Fids die with the session, so destroy needs
+    // no wire teardown.
     struct p9_dirfid_cache dirfid;
+    // The devno dev9p gave this session's Spoors (dev9p_attach_client, before
+    // the root publishes): the reclaim's key for the image cache's entries.
+    u64                  spoor_devno;
+    struct p9_wb_losses  wb_loss;
     // Diagnostics.
     u32                  total_ops;
     u32                  total_errors;
@@ -451,6 +507,11 @@ static inline void p9_client_set_ends(struct p9_client *c, u32 client_end,
                                       u32 server_end) {
     c->client_end = client_end;
     c->server_end = server_end;
+}
+
+// Stamp the serving Proc, under the same rule as the cape.
+static inline void p9_client_set_server(struct p9_client *c, u64 stripes) {
+    c->server_stripes = stripes;
 }
 
 // =============================================================================
@@ -529,22 +590,27 @@ int  p9_client_handshake(struct p9_client *c,
 // Path operations.
 // =============================================================================
 
-// Walk from `src_fid` to `new_fid` along `nwname` components. Each
+// Walk from `src_fid` to a new fid along `nwname` components. Each
 // component is a (name_ptr, name_len) pair; `names` is `nwname`
 // pointers, `name_lens` is `nwname` lengths. `nwname == 0` clones
-// `src_fid` into `new_fid`. The output qids array is filled with up
-// to `nwname` entries; `*out_nwqid` is set to the actual count.
-// Returns 0 on success.
+// `src_fid`. The new fid's number is taken at the walk's reservation (ARCH
+// 21.12 part 4); *new_fid is it when the walk bound it -- a full walk -- and
+// P9_NOFID otherwise, with nothing left to clunk. The output qids array is
+// filled with up to `nwname` entries; `*out_nwqid` is set to the actual count.
+// The walk is for the calling thread's Proc (part 6: the reserve). Returns 0
+// on success; -P9_E_NFILE with no slot for this caller and nothing to wait
+// for, -P9_E_NOMEM when the table could not grow and no reply is owed.
 int  p9_client_walk(struct p9_client *c,
-                     u32 src_fid, u32 new_fid,
+                     u32 src_fid, u32 *new_fid,
                      u16 nwname,
                      const u8 *const *names, const size_t *name_lens,
                      u16 *out_nwqid, struct p9_qid *out_qids);
 
 #ifdef KERNEL_TESTS
-// Convenience: walk a single component from `src_fid` to `new_fid`.
+// Convenience: walk a single component from `src_fid`; *new_fid as
+// p9_client_walk's.
 int  p9_client_walk_one(struct p9_client *c,
-                         u32 src_fid, u32 new_fid,
+                         u32 src_fid, u32 *new_fid,
                          const u8 *name, size_t name_len,
                          struct p9_qid *out_qid);
 #endif // KERNEL_TESTS
@@ -552,13 +618,13 @@ int  p9_client_walk_one(struct p9_client *c,
 // Fused walk+getattr (POUNCE, Twalkgetattr 140; docs/POUNCE-DESIGN.md):
 // p9_client_walk's contract PLUS each walked component's full attribute
 // record in out_attrs[i] (caller capacity >= nwname). new_fid may be
-// P9_NOFID: the walk-QUERY form -- the server walks + samples and binds
-// NOTHING (nothing to clunk; the 1-RPC stat). A real new_fid binds ONLY
-// on a full walk (nwqid == nwname); a partial walk returns the walked
-// prefix's qids+attrs with new_fid unbound. Returns 0 on success (which
+// NULL: the walk-QUERY form -- the server walks + samples and binds
+// NOTHING (nothing to clunk; the 1-RPC stat). Otherwise the new fid binds
+// ONLY on a full walk (nwqid == nwname); a partial walk returns the walked
+// prefix's qids+attrs with *new_fid P9_NOFID. Returns 0 on success (which
 // includes a partial walk -- the caller checks *out_nwqid).
 int  p9_client_walkgetattr(struct p9_client *c,
-                           u32 src_fid, u32 new_fid,
+                           u32 src_fid, u32 *new_fid,
                            u64 request_mask,
                            u16 nwname,
                            const u8 *const *names, const size_t *name_lens,
@@ -580,12 +646,22 @@ int  p9_client_clunk(struct p9_client *c, u32 fid);
 #endif // KERNEL_TESTS
 
 // Fire-and-forget clunk (FID-LIFECYCLE async-clunk): send the Tclunk, do NOT
-// block on Rclunk. The fid unbinds at send (I-11; the number is never reused);
-// the ownerless Rclunk drains via a later op's elected reader (I-10, the #845
-// Tflush discipline). For the hot close path (dev9p_close) where the submitter
-// need not wait for the release. Returns 0 on send; -P9_E_AGAIN and -P9_E_IO as
-// p9_client_clunk.
+// block on Rclunk. The fid unbinds at send (I-11; its slot, and so its number,
+// stays reserved until the Rclunk is read); the ownerless Rclunk drains via a
+// later op's elected reader (I-10, the #845 Tflush discipline). For the hot
+// close path (dev9p_close) where the submitter need not wait for the release.
+// The Tclunk is for the calling thread's Proc. Returns 0 on send; -P9_E_AGAIN
+// and -P9_E_IO as p9_client_clunk.
 int  p9_client_clunk_async(struct p9_client *c, u32 fid);
+
+// p9_client_clunk_async for a Tclunk sent on another's behalf: the closer's,
+// for the close that queued it, whose class `exempt` records (ARCH 21.12
+// part 6).
+int  p9_client_clunk_async_for(struct p9_client *c, u32 fid, bool exempt);
+
+// The calling thread's Proc is exempt from the resource floor
+// (proc_resource_exempt): the class a walk or a Tclunk it makes carries.
+bool p9_client_caller_exempt(void);
 
 // p9_client_clunk_async for a caller no kill can pull out of a wait (ARCH
 // 8.8.1.1): it never waits for the server. -P9_E_AGAIN, with the fid STILL
@@ -597,6 +673,60 @@ int  p9_client_clunk_nowait(struct p9_client *c, u32 fid);
 // before the client is published.
 void p9_client_set_orphan_sink(struct p9_client *c, p9_orphan_sink_fn fn,
                                void *arg);
+// Install the reclaim (ARCH 21.12 part 7), as the orphan sink is installed.
+void p9_client_set_reclaim(struct p9_client *c, p9_reclaim_fn fn, void *arg);
+
+// The kernel's hand-overs of a bound fid (ARCH 21.12 parts 5 and 7): each drops
+// the slot's charge. keep: the image cache keeps the file. queue: the closer will
+// send its Tclunk, for a Proc that is (`exempt`) or is not exempt; a walk at its
+// limit waits for that push. 0, or -1 for a fid not bound, the root, or one
+// already parked or queued.
+int  p9_client_fid_keep(struct p9_client *c, u32 fid);
+int  p9_client_fid_queue(struct p9_client *c, u32 fid, bool exempt);
+// A queued fid's Tclunk will not be sent after all: a walk waiting for it looks
+// again. A fid not queued is left alone.
+void p9_client_fid_unqueue(struct p9_client *c, u32 fid);
+
+// The table of parked directory fids (FID-LIFECYCLE section 4; ARCH 21.12 part
+// 7). A fid is marked parked exactly while an entry names it, and one that leaves
+// for its Tclunk is marked queued in the same hold of the client's lock, in the
+// caller's class: a walk at its limit finds it by a reclaim or, if it may wait for
+// that class (part 6), waits for its Tclunk. The caller sends that Tclunk at once,
+// before it walks or waits for anything.
+//   take  -- the fid parked for `qid_path` at `epoch`, no longer parked and
+//            charged to the calling Proc as its walk's would be; else -1. *clunk
+//            is then a fid to clunk, or -1: one parked at another epoch, or one
+//            the Proc's share has no room for.
+//   put   -- parks `fid`, which the caller owned. Returns a fid to clunk, or -1:
+//            `fid` itself when its directory has one parked already, the entry it
+//            replaced, or the one it pushed out.
+//   drop  -- removes the entry for `qid_path`. Returns its fid to clunk, or -1.
+//   drain -- removes every entry; `fids` has room for P9_DIRFID_ENTRIES. Returns
+//            how many; the Tclunks go out in the walk's class, `exempt`.
+s64  p9_client_dirfid_take(struct p9_client *c, u64 qid_path, u64 epoch, s64 *clunk);
+s64  p9_client_dirfid_put(struct p9_client *c, u64 qid_path, u32 fid, u64 epoch);
+s64  p9_client_dirfid_drop(struct p9_client *c, u64 qid_path);
+u32  p9_client_dirfid_drain(struct p9_client *c, u32 *fids, bool exempt);
+
+// The slot of a walk the caller will make later, for an op that changes the
+// server first and needs a second fid after it (mkdir): waits, charges and
+// refuses as p9_client_walk does (-P9_E_MFILE at the share, -P9_E_NFILE at the
+// table's limit), and sends nothing. walk_held then makes the walk, cannot be
+// refused for room, and ends the hold whatever comes of it; unhold gives back the
+// slot of a walk that will not be made, and does nothing once the hold has ended.
+// No walk waits for a hold: its holder may be stopped before it walks, with no
+// reply owed until it does.
+struct p9_walk_hold {
+    u32  fid;       // P9_NOFID: nothing held
+    bool exempt;    // the class it was taken in
+};
+int  p9_client_walk_hold(struct p9_client *c, struct p9_walk_hold *h);
+void p9_client_walk_unhold(struct p9_client *c, struct p9_walk_hold *h);
+int  p9_client_walk_held(struct p9_client *c, struct p9_walk_hold *h,
+                         u32 src_fid, u32 *new_fid,
+                         u16 nwname,
+                         const u8 *const *names, const size_t *name_lens,
+                         u16 *out_nwqid, struct p9_qid *out_qids);
 
 // =============================================================================
 // IO operations.
@@ -684,8 +814,8 @@ int  p9_client_getlock(struct p9_client *c, u32 fid, u8 type,
 // Tweft: request the per-flow zero-copy ring for the flow bound to `fid`. On
 // success `*out` holds the netd-minted share_id + ring geometry. The kernel
 // dev9p / weft layer joins the share_id to the pinned ring Burrow + maps it
-// into the guest (SYS_WEFT_MAP). The share_id is kernel-internal and never
-// crosses to the guest -- the RDMA-rkey shape.
+// into the guest (SYS_WEFT_MAP), if the session's server made it
+// (weft_share_claim_offered).
 int  p9_client_weft(struct p9_client *c, u32 fid,
                      struct p9_weft_geom *out);
 
@@ -716,17 +846,6 @@ int  p9_client_renameat(struct p9_client *c, u32 olddirfid,
 
 int  p9_client_unlinkat(struct p9_client *c, u32 dfid,
                          const u8 *name, size_t name_len, u32 flags);
-
-// =============================================================================
-// Fid allocator (P5-attach-dev consumer).
-// =============================================================================
-
-// Allocate a fresh fid for a walk-derived Spoor. Returns a u32 fid
-// value that has not been previously returned by this allocator on
-// this client. Caller uses it as the `new_fid` arg to walk. v1.0
-// monotonic; no reclaim. Returns P9_NOFID if the 32-bit space is
-// exhausted (in practice, never).
-u32 p9_client_alloc_fid(struct p9_client *c);
 
 // =============================================================================
 // Query helpers.
@@ -813,6 +932,14 @@ int p9_client_reader_pump_ready(struct p9_client *c);
 // they have no thread to run the reader loop). Exposed for the handoff-skip
 // regression; the reader loop uses the internal locked form.
 void p9_client_handoff_reader(struct p9_client *c);
+
+// Run `fn` on `c` between a back-pressured frame's failed push and its wait's
+// room sample, with c->lock dropped; NULL disarms. One client at a time.
+void p9_client_test_set_backpressure_hook(struct p9_client *c,
+                                          void (*fn)(struct p9_client *c));
+// The test runner's release, after every test: disarms the hook and says
+// whether a test left it armed.
+bool p9_client_test_backpressure_hook_release(void);
 #endif // KERNEL_TESTS
 
 // Hook `h` to learn when pumping `c` could make progress. Returns -P9_E_IO if
@@ -839,6 +966,11 @@ void p9_client_reader_unhook(struct p9_client *c, struct p9_reader_hook *h);
 // Tflush build/send latches the session dead (no regression vs the pre-#845
 // reclaim). The caller must NOT touch the engine for `rpc` afterward.
 void p9_client_abandon_async(struct p9_client *c, struct p9_rpc *rpc);
+
+// What an async op answers when a synchronous call made for it, before its own
+// submit, failed with `rc`: the reason the session died, as submit_async answers
+// (I-29: one reason for every op of a dead session), or `rc` while it lives.
+int p9_client_async_error(struct p9_client *c, int rc);
 
 #ifdef KERNEL_TESTS
 // Mark the whole session DEVICE-GONE (MENAGERIE.md section 10): latch it dead
@@ -896,6 +1028,15 @@ void p9_client_mark_devgone(struct p9_client *c);
                               // Tclunk could not be sent on a live session (its fid
                               // is still bound; FID-LIFECYCLE section 9). Nothing
                               // reached the server; the session is intact.
+#define P9_E_NFILE   23       // ENFILE (== T_E_NFILE): a walk naming a new fid found
+                              // no slot below its limit (the cap, or the reserve
+                              // boundary), with no reply owed it may wait for
+                              // (ARCH 21.12).
+#define P9_E_MFILE   24       // EMFILE (== T_E_MFILE): a walk naming a new fid would
+                              // pass its Proc's fid share (ARCH 21.12 part 5).
+#define P9_E_NOMEM   12       // ENOMEM (== T_E_NOMEM): a walk naming a new fid needed
+                              // the table to grow, the chunk could not be had, and no
+                              // reply is owed (ARCH 21.12 part 3).
 #define P9_E_INTR     4       // EINTR (== T_E_INTR); item 11 caught-note unwind of a
                               // blocked client read/wait -- the thread LIVES, the note
                               // delivers at its EL0-return tail (11b-9p, ARCH 8.8.3)

@@ -12,7 +12,11 @@
 # tapestryd's gpu-side hostmem-ring park/reap ledger in the warp ctl -- the only
 # leg that drives retire_host3d_ring/reap_hostmem_parked under a real cross-Proc
 # refcount. Isolation (option b): a second /srv/warp connection naming the first's
-# ctx id is refused by tapestryd's ownership gate (wctx(id, conn)).
+# ctx id is refused by tapestryd's ownership gate (wctx(id, conn)). Owed retire: an
+# object destroyed while a poisoned chain can reach it gives its part of the window back
+# once the chain has ended, with nobody asking again, also when its context goes on
+# submitting (GPU-DESIGN 4.5.15). Texture share: a program is refused the texture that
+# passes its share of host memory, on every connection it has, and another is not.
 #
 # WHY venus + the GL host, not local: a host3d ring lives under a capset-4 (venus)
 # ctx, so the prover SKIPs on a 2D or virgl-without-venus device.
@@ -47,8 +51,9 @@ lc_boot
 lc_login michael correct-horse-battery-staple-v1
 
 # The prover polls the park ledger (~2 s) then the reclaim ledger (~2 s) plus the
-# isolation legs; give a real window. Floor, not stomp.
-if {$lc_cmd_timeout < 90} { set lc_cmd_timeout 90 }
-lc_run_expect_hardfail "warp-prove ring-xproc" "WARP-RING-XPROC PASS" "WARP-RING-XPROC FAIL"
+# isolation legs and two owed retires (5 s each); give a real window. Floor, not stomp.
+if {$lc_cmd_timeout < 120} { set lc_cmd_timeout 120 }
+# The red line is read to its end: the reason follows the token.
+lc_run_expect_hardfail_re "warp-prove ring-xproc" "WARP-RING-XPROC PASS" {(WARP-RING-XPROC FAIL|warp-prove: (FAIL --|RING-XPROC SKIP))[^\r\n]*[\r\n]}
 
-lc_pass "warp-ring-xproc: park->reclaim lifecycle + cross-conn ring isolation (the V-3b-2 cross-Proc E2E)"
+lc_pass "warp-ring-xproc: park->reclaim lifecycle + cross-conn ring isolation + owed retires + texture share (the V-3b-2 cross-Proc E2E)"

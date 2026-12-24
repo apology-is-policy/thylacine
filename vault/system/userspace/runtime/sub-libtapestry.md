@@ -18,8 +18,148 @@ hazards: []
 abis: []
 design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
-updated: 2026-11-03
+updated: 2026-12-22
 ---
+## The re-attach's pace (December 15, M86 d)
+
+`Reattach` paces a re-attach for a client that keeps working between tries:
+the console renderers keep draining their console so no program blocks on a
+full pipe. `Reattach::begin(now)` is bounded by `COMPOSITOR_RETURN_MS`
+(`within(now, ms)` by any bound). The first try is due at once; each failed
+one (`failed(now)`) puts the next `connect_retry_ms` later, 50 ms doubling to
+500 ms, but never past the bound, so the last try falls on it; `failed`
+answers false once the bound has passed. `wait_ms(now)` rounds up, so a poll
+that waits it never wakes before the try is due. `connect_within` keeps the
+same pace with a sleep between tries. Host tests
+`a_re_attach_tries_at_once_then_backs_off`,
+`the_last_try_falls_on_the_bound_and_then_it_ends`,
+`a_poll_for_wait_ms_never_wakes_before_the_try` and
+`the_keepers_horizon_bounds_the_default_re_attach`.
+
+`PresentWatch` is the patience of a renderer whose presents fail (2026-12-22).
+`failed(now)` says to give up once at least 240 have failed and `PRESENT_GIVE_UP_MS` (60 s)
+has passed since the first; `landed` starts it afresh. A GPU stall refuses every direct
+present for up to 30 s, and the bare count of 240 it replaces was about 4 s of one. Host
+tests `a_stall_the_broker_ends_never_ends_a_renderer` and
+`presents_that_never_succeed_end_it_after_the_bound`.
+
+`FirstConnect` is the patience of a console renderer's first connect, which may
+come while the keeper is between two incarnations. `failed(now, &e)` gives the
+pause before the next try, or `None` to give up: `Connect` and `Gone` run on a
+`Reattach` to the keeper's horizon, and any other error, which only a living
+compositor gives, gets 25 tries 200 ms apart. Host tests:
+`a_first_connect_waits_out_an_absence_to_the_keepers_horizon` and
+`a_living_compositors_refusals_are_few_whatever_absence_came_before`.
+`global_ctl_once`, the one-shot ctl write before any surface exists, answers
+`Gone` when the compositor died under it: after a failure it opens the same
+tree's `ctl` to read, which a dead session fails and a living one that refused
+the verb does not.
+
+## Compositor gone, and the re-attach (December 15, vote M98)
+
+`TapError::Gone` says the compositor is gone; `Closed` keeps saying that the
+compositor retired one surface (COMPOSITOR-SUPERVISION sections 6 and 10).
+When a session's server end vanishes, the kernel ends every read in flight on
+it with the device-gone `-ENODEV` (`CQE_GONE`; kernel/9p_client.c
+`client_mark_dead_locked`), which tapestryd never answers itself. The pump
+latches `RingCore::gone` on any event read's `CQE_GONE` (`says_gone`, whatever
+slot or generation it names, since a session dies whole), and `take_event`
+answers `Gone` for every slot once its backlog drains, whether or not that
+slot's own read has ended; a blocking `wait` with nothing in flight answers
+`Gone` too. A call that fails on the ring passes its error through
+`EventRing::verdict`: a present, `reweave`, `handle_storage`, `release`, the
+surface and global ctl verbs, `interaction_control`, a surface creation. A
+non-blocking pump reaps what the kernel posted, so a death that failed the
+call is seen at that failure, and the error becomes `Gone` if the ring has
+seen one (`ring::verdict`). A death that no read was in flight to see has told
+the ring nothing, so `verdict` then asks (`RingCore::ask_gone`, 2026-12-21):
+one Loom read of the session's own `ctl`, tagged `UD_ASK`, on a table entry
+past the 48 slots that no surface takes, into a landing zone of its own. The
+kernel answers a read on a dead session at once with the reason it died; a
+live compositor answers it as any other. Whatever completes meanwhile is
+routed as ever (`settle`, the pump's reaping half). `EventRing::alive()` is
+the same question for a client about to act on the failure of a call it made
+on the session root itself (halcyond's rebuild). `Busy`, the compositor's own
+answer, and `Full`, this library's refusal, stay as they are and reap nothing.
+The seat, admission and ordered channels keep their own errors.
+
+`EventRing::connect_within(within_ms, flags)` re-attaches: it opens
+`/srv/tapestry` and retries while the open fails, pausing 50 ms and doubling
+to 500 ms (the keeper's own back-off bounds, `Reattach`'s pace above), for at
+most `within_ms`; a failure past the open returns at once, `Gone` when the
+compositor died under it (`adopt_flags` asks before it blames the protocol).
+`COMPOSITOR_RETURN_MS` (159 s) is the
+keeper's horizon ([[sub-libdriver-discovery]]), pinned to libdriver's
+`KEEPER_HORIZON_MS` by a host test through a host-only dev-dependency; the
+guest build does not link libdriver. Dropping every `Surface` of the old ring
+before the kernel's orphan reaper runs, 2 s after the death, is the client's
+part. `Surface::fullscreen_within(within_ms)` is the whole re-attach for a
+one-surface client (gallery, tapestry-demo): a fresh private ring by
+`connect_within` and a fullscreen surface on it, a ring that dies before the
+surface is up tried again on the same pace, all within the one bound.
+
+Only a stream that broke while the compositor lived (`-EIO`, a malformed
+frame) reads as `Closed`: the kernel names a vanished server end the same way
+whether the reader or a send met it first ([[sub-kernel-ninep-client]]). Host
+tests `a_device_gone_completion_ends_every_stream_as_gone_after_its_backlog`,
+`only_the_device_gone_completion_says_gone`,
+`the_rings_own_question_has_an_entry_no_surface_takes`,
+`a_failure_on_a_gone_ring_reads_gone_unless_the_compositor_answered_it`,
+`the_re_attach_waits_out_the_keepers_whole_horizon` and
+`the_re_attach_backs_off_to_its_cap`; eight mutants, each red on its test.
+The wrappers, `ask_gone`, `connect_within` and `fullscreen_within` are guest
+code with no host test; the runtime witnesses are `ls-gpu-sever` (the console
+and an SDL program re-attach), `ls-halcyon-session-restart` (a session,
+once and then across two deaths in a row) and `ls-halcyon-session-rebuild` (a
+session whose tiles' pixels do not fit one budget at once).
+
+## A refused event read is asked again (December 15)
+
+The kernel refuses an async read it cannot send (no free tag, no async room,
+or a full send ring) with `-EAGAIN` and a live session (kernel/9p_client.c,
+`p9_client_submit_async`). The compositor session's send ring is twice its
+msize (`SRVCONN_RING_CAP`), so a near-msize write on a ring's session while
+its reads re-arm can be refused. `route` latched every negative result
+closed, so such a refusal ended a live surface's event stream and its owner
+read `Closed`; halcyond and aurora read that on their main surface as the
+compositor's death and exit.
+
+`route` now marks a refused slot `refused` and leaves its stream open
+(`CQE_AGAIN`), and `arm_wanted` skips it. Every pump ends by lifting the
+refusals, sleeping the back-off and arming them again: 1 ms after the first
+refusal, doubling while a pump reaps only refusals, at most
+`REFUSAL_BACKOFF_MAX_MS` (32 ms), and any other completion restarts it. No
+pump returns with a live stream unread, so a client blocked in `poll(2)` on
+the ring fd is woken by the read's completion or by its next refusal, and a
+lasting shortage costs one pump per back-off, never a spin. `EventRing::poll`
+therefore sleeps up to the cap while refusals last. Host tests
+`a_refused_read_keeps_its_stream_and_is_asked_again_once_lifted`,
+`a_retiring_slot_frees_on_a_refusal_too`,
+`a_slot_joined_again_carries_no_old_refusal` and
+`the_back_off_grows_while_only_refusals_come_back_and_restarts_on_progress`;
+seven mutants, each red on its test. The pump's sleep and re-arm are guest
+code and have no host test.
+
+## `Surface::frame` -- FRAME is opt-in (November 18, vote 144)
+
+`Surface::frame(on)` writes `frame on` or `frame off` on the surface's ctl
+(TAPESTRY 18.4). A surface starts disarmed and receives no FRAME until a
+pacing client arms it; a re-created surface must arm again. Intent is a
+separate axis (the clock's rate, not delivery). So `EventRing::wait` and
+`Surface::wait_event` are bounded only by events now: FRAME ticks count only
+while some surface on the ring is armed and visible. A client that wants a
+bounded wait arms FRAME or keeps its own timer (halcyond folds its own
+deadlines into one poll; the battery arms A and B).
+
+`EventRing::take_stranded` (round 48 F1): any surface's poll reaps the whole
+ring into every slot's queue, so a later pump can file an event for a surface
+whose owner already drained it this pass, and the ring fd no longer shows it.
+A slot marks `drained` when a take finds it empty; routing into a drained
+slot marks it `late`; any take clears the mark. `take_stranded` reports a late
+slot that still holds events and clears every mark, so a slot its owner never
+drains costs at most one extra pass, never a spin. Host tests in ring.rs
+(three mutants of the marks, each killed).
+
 ## Cooperative hidden storage (October 4)
 
 TAPESTRY-STORAGE.md is implemented on Astra; native storage regressions and
@@ -29,9 +169,26 @@ semantic surface while retiring hidden pixels. Fresh pixel generations bind
 weave/present fids; full unheld repaint precedes publication. Client mapping,
 Tapestry generation, backend import and scanout each retain their own lifetime
 obligation. There is no quota increase or forced reclaim. Legacy clients keep
-their prior lifecycle. The library exposes open_storage_claim_on, handle_storage,
+their prior lifecycle. The library exposes open_storage_claim_on, open_storage_on
+(the same where the compositor puts any new window), handle_storage,
 is_drawable and is_ready; the renderer must quiesce pixel borrows before handling
 storage, and withhold blind input until a successful repaint.
+
+`poll_event` answers a waiting Suspend offer ahead of the slot's other events
+(`ring::take_suspend`), and `poll_suspend` answers nothing else. `Surface.dormant`
+says that the compositor holds no pixels, so a size that arrives meanwhile is
+acknowledged and maps nothing. A resident surface can lack a mapping too: when a
+new generation does not fit beside the old, `reweave_once` closes the old one
+(`unmap`) and maps once more, and if that fails the surface stands with no
+pixels until its next CONFIGURE, of the same size included, or its next reveal.
+Host test
+`a_suspend_offer_is_taken_ahead_of_a_size_offer_and_nothing_else_moves`, two
+mutants, each red.
+
+`EventRing::gone` says whether the ring has been told of the compositor's death.
+It reaps first and makes no round trip. A client asks it before it paints after a
+wait of its own, because the kernel takes the mappings back 2 s after the death
+(`WEFT_REAP_GRACE_NS`) and `pixels` would then fault.
 
 [[spec-tapestry-storage]]:287states/7namedmutants; existing present model6clean/
 10namedmutants.122Tapestry+23library tests;11actual-source mutations. Native
@@ -148,6 +305,10 @@ the ring:
 `Surface::fullscreen()` / `open(w, h)` are the private-ring shorthands: they
 make an `EventRing` and open one surface on it.
 
+`EventRing::connect_within(within_ms, flags)` is `connect` with a bounded
+retry, for the re-attach after `TapError::Gone`; `Reattach` is its pace, for
+a client that works between tries.
+
 Per surface: `pixels()` hands out the current draw slot as a mutable pixel
 slice. `present(rect)` (or `present_rects` / `present_hold`) pushes it,
 waits for that submission's completion, and rotates to the next slot.
@@ -235,9 +396,11 @@ at once if no read is armed, else marks it RETIRING — kept until the
 in-flight read completes, so a stale completion can never write a re-minted
 surface's region (the generation in the tag is the belt on that brace). A
 completion for a slot whose generation has moved on is dropped; a completion
-on a retiring slot frees it; a `result <= 0` (EOF or error) latches the
-slot's stream closed so a poll caller cannot re-arm through the end forever
-and an errored read's inline CQE cannot satisfy every wait at once (a spin).
+on a retiring slot frees it; a refusal (`CQE_AGAIN`) leaves the stream open
+and is asked again after a back-off; any other `result <= 0` (EOF or error)
+latches the slot's stream closed so a poll caller cannot re-arm through the
+end forever and an errored read's inline CQE cannot satisfy every wait at
+once (a spin).
 
 **A resize maps the new generation before unmapping the old.** The ack is
 the server's generation fence; a *fresh* weave descriptor is opened (the old
@@ -321,10 +484,13 @@ cleanup closure (`fail`) that closes the descriptors opened so far, and once
 server-side surface for the session's life (the H-3c-2 round F2 fix: the mint
 already took a per-conn slot, so a bare close would pin it).
 
-`route` latches a slot `closed` on any `result <= 0`, so both EOF and a
-transport error end that surface's stream for good, and `take_event` returns
-`Err(Closed)` once the stream ends and the backlog is drained. `join` returns
-`TapError::Full` when the ring's 48 slots are taken.
+`route` latches a slot `closed` on any `result <= 0` except a refusal
+(`CQE_AGAIN`, asked again), so both EOF and a transport error end that
+surface's stream for good, and `take_event` returns `Err(Closed)` once the
+stream ends and the backlog is drained, or `Err(Gone)` once the ring has seen
+the device-gone completion; a call that fails on such a ring answers `Gone`
+too (`verdict`). `join` returns `TapError::Full` when the ring's 48 slots are
+taken.
 
 A resize failure *after* a successful ack is unrecoverable for that surface:
 the server has moved to the new generation while this client still holds the
@@ -355,6 +521,14 @@ one blocking syscall per event batch, not one per surface.
   refused weave/present/event open pins a server-side slot for the session.
 - **A stream-end latches closed.** Otherwise a poll re-arms through EOF
   forever and an errored read spins every waiter.
+- **`Gone` is the device-gone completion alone, and it is the whole
+  ring's.** An end-of-file or a server's error read as `Gone` ends a session
+  on a closed menu; a `Gone` kept to its own slot leaves the client drawing
+  on a dead compositor's other surfaces past the orphan reaper's grace.
+- **A refusal is not a stream-end, and never a spin.** The kernel's
+  `-EAGAIN` says the session is intact; closing on it ends a live surface.
+  Asking again at once spins while the shortage lasts, and leaving it
+  unarmed strands a client blocked in `poll(2)`.
 - **The geometry reply's stride is validated before the mapping is used.**
   Four of the five fields are checked; the fifth — `slot_stride` — is the one
   the `pixels()` safety argument names and the parser trusts.
@@ -402,13 +576,14 @@ single-surface blocking `wait` does not.
 - **The slot bookkeeping is host-tested; the syscall half is not.** The
   crate splits into a default `guest` feature (the `Surface` + the Loom +
   session halves, which need libthyla-rs and the guest) and, with
-  `--no-default-features`, the wire types plus `ring.rs` alone — nine host
+  `--no-default-features`, the wire types plus `ring.rs` alone — host
   tests drive the routing invariants against a synthetic staging buffer
   (`cargo test -p libtapestry --no-default-features --target
   aarch64-apple-darwin`): an error/EOF stream-end, a dropped older
   generation, a retiring slot freeing on any completion, index stability
   across a rebuild, the full-queue arm stop, whole-record clamping, a foreign
-  tag ignored, the join bound. The tests are the H-3c-2 audit's regressions
+  tag ignored, the join bound, and a refused read kept and asked again
+  (December 15). The others are the H-3c-2 audit's regressions
   (F1 re-arm-forever, F2 refused-create leak, F3/SA-4 table stability, F4
   unbounded queue) as executable counterexamples. What stays unproven by test
   is everything behind `guest`: the actual weave map, the resize reweave, the

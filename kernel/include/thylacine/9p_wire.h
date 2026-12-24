@@ -1,7 +1,7 @@
 // 9P2000.L wire codec (P5-wire bring-up subset).
 //
 // Per ARCH §10.2 (9P dialect) + `specs/9p_client.tla` (the spec this codec
-// will eventually service) + `stratum/v2/docs/reference/20-9p.md` (the
+// will eventually service) + `stratum/docs/reference/20-9p.md` (the
 // canonical server's wire-format reference). 9P2000.L is the Linux-extended
 // 9P dialect that v9fs speaks; the diod project's protocol description
 // (https://github.com/chaos/diod/blob/master/protocol.md) defines the
@@ -143,7 +143,7 @@
 #define P9_RREAD       117u
 #define P9_TWRITE      118u
 #define P9_RWRITE      119u
-// Stratum extensions (per stratum/v2/include/stratum/9p.h):
+// Stratum extensions (per stratum/include/stratum/9p.h):
 #define P9_TBIND       124u
 #define P9_RBIND       125u
 #define P9_TUNBIND     126u
@@ -301,6 +301,15 @@ int p9_unpack_str(const u8 *in, size_t remaining,
 int p9_peek_header(const u8 *in, size_t len,
                    u32 *size, u8 *type, u16 *tag);
 
+// The complete 9P2000.L dirents (qid[13] offset[8] type[1] name[s]) at the head
+// of buf[0..len): their byte length, the last one's cookie in *last_cookie
+// (untouched when there is none), or -T_E_IO when a name is not one path
+// component -- empty, or holding a '/' or a NUL (Linux's verify_dirent_name). A
+// truncated trailing entry is not counted and its name not asked. SYS_READDIR
+// and Loom's READDIR both ask it, so a server cannot steer a walker that joins
+// a listed name to the path it lists out of that tree (I-28, I-14).
+long p9_dirent_run_check(const u8 *buf, long len, u64 *last_cookie);
+
 // =============================================================================
 // High-level Tmsg builders. Each returns the total Tmsg length (including
 // the 7-byte header), or -1 on overflow / arg violation. Caller passes a
@@ -358,7 +367,7 @@ int p9_parse_rattach(const u8 *in, size_t len,
 // the actual count returned; *nwqid <= qid_cap is enforced by the parser.
 // Per the protocol, *nwqid <= nwname from the matching Twalk; the parser
 // doesn't see Twalk, so the caller-cap-bound (R111 doctrine from
-// stratum/v2/docs/reference/23-9p_client.md §"Five trust boundaries")
+// stratum/docs/reference/23-9p_client.md §"Five trust boundaries")
 // is the load-bearing check here.
 int p9_parse_rwalk(const u8 *in, size_t len,
                    u16 *tag, u16 *nwqid,
@@ -816,8 +825,8 @@ int p9_parse_runlinkat(const u8 *in, size_t len, u16 *tag);
 //   Rweft body: [share_id: u64][ring_size: u32][ring_entries: u32]   (16 bytes)
 //
 // The share_id is kernel-minted (by SYS_WEFT_SHARE) and netd-echoed here; the
-// kernel honors it only when it arrives on the kernel's own Tweft to that netd
-// (the RDMA-rkey shape -- never handed to the guest, never forgeable).
+// kernel honors it only in the answer to its own Tweft, on a session that the Proc
+// which made the share serves, or relays it (weft_share_claim_offered).
 // =============================================================================
 
 // Rweft payload: the kernel-minted registration token + the ring geometry the

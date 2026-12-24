@@ -21,6 +21,7 @@
 #include "test.h"
 
 #include "../../arch/arm64/mmu.h"        // 8a-1b-gamma-1: mmu_install_user_pte + mmu_cross_proc_* + pa_to_kva
+#include "../../arch/arm64/gic.h"        // gic_dist_pa: a physical address that is a device on every machine
 #include "../../arch/arm64/exception.h"  // 8a-1b-gamma-2: struct exception_context (the regs test's synthetic trapframe)
 #include "../../arch/arm64/halls.h"
 #include "../../arch/arm64/halls_symtab.h"
@@ -480,8 +481,9 @@ void test_proc_cpu_ns_running_thread(void) {
 }
 
 // A thread freed by its joiner leaves its time in its Proc's total, as a reaped
-// one does. The worker's time is read once it has published its exit (a lower
-// bound on its final run_ns: its last switch-out may still add to it).
+// one does. The worker's time is read once it has published its exit. Pinned, it
+// has switched out of this CPU by then, which charged all of it; on a peer, which
+// has no tick in the test phase, that only charge could come after the read.
 static volatile bool g_cnf_exited;
 static void cnf_worker(void) {
     u64 t0 = timer_now_ns();
@@ -499,8 +501,9 @@ static u64 cnf_reaped(struct Proc *p) {
 void test_proc_cpu_ns_survives_thread_free(void) {
     struct Proc *kp = kproc();
     __atomic_store_n(&g_cnf_exited, false, __ATOMIC_RELEASE);
-    struct Thread *w = thread_create(kp, cnf_worker);
+    struct Thread *w = test_kthread_create(cnf_worker);
     TEST_ASSERT(w != NULL, "worker created");
+    w->cpu_pinned = true;   // run here, charged here: no peer's idle steals it
     ready(w);
     u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
     while (!__atomic_load_n(&g_cnf_exited, __ATOMIC_ACQUIRE) && timer_now_ns() < dl) sched();
@@ -508,7 +511,7 @@ void test_proc_cpu_ns_survives_thread_free(void) {
     u64 ran = __atomic_load_n(&w->run_ns, __ATOMIC_RELAXED);
     TEST_ASSERT(ran > 0, "the worker was charged for its 3 ms");
     u64 before = cnf_reaped(kp);
-    test_kthread_join_free(w, &g_cnf_exited);
+    TEST_KTHREAD_JOIN(w, &g_cnf_exited);
     u64 after = cnf_reaped(kp);
     TEST_ASSERT(after - before >= ran, "a freed thread's time stays in its Proc's total");
 }
@@ -2683,95 +2686,148 @@ void test_devproc_debug_mem(void) {
     tgt->principal_id = caller->principal_id;   // owner -> I-39 authorized
     tgt->state        = PROC_STATE_ALIVE;
 
-    const u64 RW_VA  = 0x20000000ull;   // 512 MiB, user-half
-    const u64 RO_VA  = 0x20001000ull;   // + one page
-    const u64 GAP_VA = 0x20002000ull;   // + two pages: never mapped (a hole)
+    const u64 RW_VA     = 0x20000000ull;   // 512 MiB, user-half
+    const u64 RO_VA     = 0x20001000ull;   // + one page
+    const u64 GAP_VA    = 0x20002000ull;   // + two pages: never mapped (a hole)
+    const u64 DEV_VA    = 0x20003000ull;   // a device window behind the Device attribute
+    const u64 DEVWB_VA  = 0x20004000ull;   // the same device address behind Normal-WB (a cached host-memory window)
+    const u64 DEVNC_VA  = 0x20005000ull;   // ... and behind Normal-NC (a write-combining one)
+    const u64 RAMDEV_VA = 0x20006000ull;   // the RW page again, behind the Device attribute
+    const u64 DEV2_VA   = 0x20007000ull;   // a device window directly after that RAM page
 
     struct page *rw_pg = alloc_pages(0, KP_ZERO);
     struct page *ro_pg = alloc_pages(0, KP_ZERO);
     TEST_ASSERT(rw_pg && ro_pg, "alloc backing pages");
     paddr_t rw_pa = page_to_pa(rw_pg), ro_pa = page_to_pa(ro_pg);
+    paddr_t dev_pa = (paddr_t)gic_dist_pa();
+    bool exempt = proc_resource_exempt(tgt);
     u8 *rw_kva = (u8 *)pa_to_kva(rw_pa);
     u8 *ro_kva = (u8 *)pa_to_kva(ro_pa);
     for (int i = 0; i < 64; i++) { rw_kva[i] = (u8)(0xA0 + i); ro_kva[i] = (u8)(0x50 + i); }
-    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, proc_resource_exempt(tgt), RW_VA, rw_pa, VMA_PROT_RW,   false), 0, "map RW page");
-    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, proc_resource_exempt(tgt), RO_VA, ro_pa, VMA_PROT_READ, false), 0, "map RO page");
+    // No CPU ever loads this tree, so a leaf whose attribute does not suit what
+    // is behind it has no effect beyond what the resolver reads from it.
+    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, RW_VA, rw_pa, VMA_PROT_RW,   false), 0, "map RW page");
+    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, RO_VA, ro_pa, VMA_PROT_READ, false), 0, "map RO page");
+    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, DEV_VA,  dev_pa, VMA_PROT_RW, true), 0, "map a device leaf");
+    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, DEV2_VA, dev_pa, VMA_PROT_RW, true), 0, "map a second device leaf");
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, exempt, DEVWB_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_WB), 0,
+                   "map the device address behind Normal-WB");
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, exempt, DEVNC_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_NC), 0,
+                   "map the device address behind Normal-NC");
+    TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, RAMDEV_VA, rw_pa, VMA_PROT_RW, true), 0,
+                   "map the RW page behind the Device attribute");
 
     // --- Layer 1: the raw cross-Proc resolver ---
+    paddr_t root = tgt->as->pgtable_root;
     u8 buf[64], wbuf[64];
-    long got = mmu_cross_proc_read(tgt->as->pgtable_root, RW_VA, buf, 64);
+    long got = mmu_cross_proc_read(root, RW_VA, buf, 64);
     TEST_EXPECT_EQ(got, 64L, "cross_proc_read reads the RW page span");
     bool match = true; for (int i = 0; i < 64; i++) if (buf[i] != (u8)(0xA0 + i)) match = false;
     TEST_ASSERT(match, "cross_proc_read returns the RW page bytes");
 
     for (int i = 0; i < 64; i++) wbuf[i] = (u8)(0x11 + i);
-    TEST_EXPECT_EQ(mmu_cross_proc_write(tgt->as->pgtable_root, RW_VA, wbuf, 64), 64L, "cross_proc_write writes the RW page");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, RW_VA, wbuf, 64), 64L, "cross_proc_write writes the RW page");
     match = true; for (int i = 0; i < 64; i++) if (rw_kva[i] != (u8)(0x11 + i)) match = false;
     TEST_ASSERT(match, "cross_proc_write landed the bytes in the target page");
 
     // RO leaf: read OK, write REFUSED (W^X / Image cache) + the page untouched.
-    TEST_EXPECT_EQ(mmu_cross_proc_read(tgt->as->pgtable_root, RO_VA, buf, 64), 64L, "cross_proc_read reads an RO page");
-    TEST_EXPECT_EQ(mmu_cross_proc_write(tgt->as->pgtable_root, RO_VA, wbuf, 64), 0L, "cross_proc_write REFUSES an RO leaf");
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root, RO_VA, buf, 64), 64L, "cross_proc_read reads an RO page");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, RO_VA, wbuf, 64), 0L, "cross_proc_write REFUSES an RO leaf");
     TEST_ASSERT(ro_kva[0] == 0x50, "the RO page was NOT modified by the refused write");
 
     // A non-resident VA -> 0 (not resident; no fault-in).
-    TEST_EXPECT_EQ(mmu_cross_proc_read(tgt->as->pgtable_root,  GAP_VA, buf,  64), 0L, "read of a hole returns 0");
-    TEST_EXPECT_EQ(mmu_cross_proc_write(tgt->as->pgtable_root, GAP_VA, wbuf, 64), 0L, "write of a hole returns 0");
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root,  GAP_VA, buf,  64), 0L, "read of a hole returns 0");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, GAP_VA, wbuf, 64), 0L, "write of a hole returns 0");
+
+    // A device window is refused like a hole, both ways: it has no RAM behind
+    // it, so there is nothing in the direct map to copy from or to.
+    TEST_ASSERT(!phys_pa_is_ram(dev_pa) && phys_pa_is_ram(rw_pa),
+                "premise: the distributor is not RAM and an allocated page is");
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root,  DEV_VA, buf,  64), 0L, "read of a device leaf returns 0");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, DEV_VA, wbuf, 64), 0L, "write of a device leaf returns 0");
+
+    // What decides is the address, not the leaf's memory attribute: a device
+    // address behind a Normal attribute is refused, and RAM behind the Device
+    // attribute is served.
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root,  DEVWB_VA, buf,  64), 0L, "read of a device address behind Normal-WB returns 0");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, DEVWB_VA, wbuf, 64), 0L, "write of a device address behind Normal-WB returns 0");
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root,  DEVNC_VA, buf,  64), 0L, "read of a device address behind Normal-NC returns 0");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, DEVNC_VA, wbuf, 64), 0L, "write of a device address behind Normal-NC returns 0");
+    for (int i = 0; i < 64; i++) buf[i] = 0;
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root, RAMDEV_VA, buf, 64), 64L, "read of RAM behind the Device attribute returns the bytes");
+    match = true; for (int i = 0; i < 64; i++) if (buf[i] != (u8)(0x11 + i)) match = false;
+    TEST_ASSERT(match, "RAM behind the Device attribute reads as the RW page");
+
+    // A copy that runs off a page stops at the first page it may not touch.
+    // Control first: across two RAM pages it does not stop.
+    const u64 EDGE = PAGE_SIZE - 32;
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root, RW_VA + EDGE, buf, 64), 64L, "control: a read across two RAM pages is whole");
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root, RO_VA + EDGE, buf, 64), 32L, "a read that runs into a hole is short at the boundary");
+    TEST_EXPECT_EQ(mmu_cross_proc_read(root, RAMDEV_VA + EDGE, buf, 64), 32L, "a read that runs into a device window is short at the boundary");
+    TEST_EXPECT_EQ(mmu_cross_proc_write(root, RAMDEV_VA + EDGE, wbuf, 64), 32L, "a write that runs into a device window is short at the boundary");
+    TEST_ASSERT(rw_kva[EDGE] == wbuf[0] && rw_kva[PAGE_SIZE - 1] == wbuf[31], "the short write landed its first 32 bytes");
 
     // --- Layer 2: the devproc mem-file path (I-39 + stopped-only) ---
-    proc_test_link(tgt);
-    struct Spoor *mem = open_mem_for_pid(tgt->pid);
-    TEST_ASSERT(mem != NULL, "open /proc/<pid>/mem");
-
-    // NOT stopped -> refused (stopped-only; DEBUG-FS 3).
-    tgt->debug_stop_req = 0;
-    TEST_EXPECT_EQ(devproc.read(mem, buf, 64, (s64)RW_VA), (long)-1, "mem read of a NOT-stopped target is refused");
-    TEST_EXPECT_EQ(devproc.write(mem, wbuf, 64, (s64)RW_VA), (long)-1, "mem write of a NOT-stopped target is refused");
-
-    // Stopped (thread-less -> vacuously fully-stopped) -> read/write work.
-    tgt->debug_stop_req = 1;
-    got = devproc.read(mem, buf, 64, (s64)RW_VA);
-    TEST_EXPECT_EQ(got, 64L, "mem read of a stopped target returns the bytes");
-    match = true; for (int i = 0; i < 64; i++) if (buf[i] != (u8)(0x11 + i)) match = false;   // the layer-1 write
-    TEST_ASSERT(match, "mem read returns the RW page bytes");
-
-    for (int i = 0; i < 64; i++) wbuf[i] = (u8)(0x77 + i);
-    bool mem_untainted_before =
-        (__atomic_load_n(&tgt->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) == 0;
-    TEST_EXPECT_EQ(devproc.write(mem, wbuf, 64, (s64)RW_VA), 64L, "mem write of a stopped target");
-    TEST_ASSERT(rw_kva[0] == 0x77, "mem write landed in the target page");
     // The mem path needs authority and a stopped target but NOT the debug-owner
     // slot, so a caller that never attached reaches it -- which is why it carries
-    // its own taint stamp rather than leaning on the attach's. SAMPLED here and
-    // verdicted after the cleanup below, with this test's other late verdicts: an
-    // assertion placed between here and proc_free returns on failure with a
-    // LINKED, ALIVE, spoor-open Proc and two pages still held, and the next test
-    // to call wait_pid then wedges the entire boot instead of reporting this one
-    // red. Measured -- that is exactly what the mem-stamp sabotage leg did.
-    bool mem_tainted_after =
-        (__atomic_load_n(&tgt->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) != 0;
-    TEST_EXPECT_EQ(devproc.read(mem, buf, 64, (s64)GAP_VA), 0L, "mem read of a hole returns 0");
+    // its own taint stamp rather than leaning on the attach's. Every result here
+    // is SAMPLED and judged after the cleanup below: an assertion placed between
+    // the link and proc_free returns on failure with a LINKED, ALIVE, spoor-open
+    // Proc and two pages still held, and the next test to call wait_pid then
+    // wedges the entire boot instead of reporting this one red. Measured -- that
+    // is exactly what the mem-stamp sabotage leg did.
+    proc_test_link(tgt);
+    struct Spoor *mem = open_mem_for_pid(tgt->pid);
+    bool caller_plain = !(caller->caps & (CAP_HOSTOWNER | CAP_DEBUG));
+    long ns_read = -99, ns_write = -99, st_read = -99, st_write = -99, dev_write = -99;
+    long hole_read = -99, dev_read = -99, devwb_read = -99, edge_read = -99, other_read = -99;
+    long nd_control = -99, nd_read = -99, nd_write = -99;
+    bool st_match = false, mem_untainted_before = false, mem_tainted_after = false;
+    u8 st_landed = 0, nd_landed = 0;
+    if (mem) {
+        // NOT stopped -> refused (stopped-only; DEBUG-FS 3).
+        tgt->debug_stop_req = 0;
+        ns_read  = devproc.read(mem, buf, 64, (s64)RW_VA);
+        ns_write = devproc.write(mem, wbuf, 64, (s64)RW_VA);
 
-    // Non-owner (a target owned by a different principal; caller has no debug
-    // cap) -> refused even while stopped (I-39).
-    TEST_ASSERT(!(caller->caps & (CAP_HOSTOWNER | CAP_DEBUG)),
-                "test caller lacks CAP_HOSTOWNER/CAP_DEBUG (the denied case is meaningful)");
-    tgt->principal_id = (caller->principal_id == 0x0D0D0D0Du) ? 0x0E0E0E0Eu : 0x0D0D0D0Du;
-    TEST_EXPECT_EQ(devproc.read(mem, buf, 64, (s64)RW_VA), (long)-T_E_ACCES,
-                   "mem read by a non-owner (no CAP_DEBUG) is refused (I-39, EACCES)");
+        // Stopped (thread-less -> vacuously fully-stopped) -> read/write work.
+        tgt->debug_stop_req = 1;
+        st_read = devproc.read(mem, buf, 64, (s64)RW_VA);
+        st_match = true; for (int i = 0; i < 64; i++) if (buf[i] != (u8)(0x11 + i)) st_match = false;   // the layer-1 write
 
-    // The dump seal refuses the READ direction only (DEBUG-FS-DESIGN 3.2): reading
-    // memory is extraction; writing it is control and answers to NOTRACE. LAST,
-    // because the bit is one-way. Back to the owner, still stopped, with a positive
-    // control one variable away from the seal.
-    tgt->principal_id = caller->principal_id;
-    long nd_control = devproc.read(mem, buf, 64, (s64)RW_VA);
-    proc_seal(tgt, PROC_FLAG_NODUMP);
-    long nd_read = devproc.read(mem, buf, 64, (s64)RW_VA);
-    for (int i = 0; i < 64; i++) wbuf[i] = (u8)(0x33 + i);
-    long nd_write  = devproc.write(mem, wbuf, 64, (s64)RW_VA);
-    u8   nd_landed = rw_kva[0];
-    spoor_clunk(mem);
+        // The refused device write comes BEFORE the taint is sampled clear: a
+        // write that moved no byte stamps nothing.
+        for (int i = 0; i < 64; i++) wbuf[i] = (u8)(0x77 + i);
+        dev_write = devproc.write(mem, wbuf, 64, (s64)DEV_VA);
+        mem_untainted_before =
+            (__atomic_load_n(&tgt->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) == 0;
+        st_write  = devproc.write(mem, wbuf, 64, (s64)RW_VA);
+        st_landed = rw_kva[0];
+        mem_tainted_after =
+            (__atomic_load_n(&tgt->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) != 0;
+        hole_read  = devproc.read(mem, buf, 64, (s64)GAP_VA);
+        dev_read   = devproc.read(mem, buf, 64, (s64)DEV_VA);
+        devwb_read = devproc.read(mem, buf, 64, (s64)DEVWB_VA);
+        edge_read  = devproc.read(mem, buf, 64, (s64)(RAMDEV_VA + EDGE));
+
+        // Non-owner (a target owned by a different principal; caller has no debug
+        // cap) -> refused even while stopped (I-39).
+        tgt->principal_id = (caller->principal_id == 0x0D0D0D0Du) ? 0x0E0E0E0Eu : 0x0D0D0D0Du;
+        other_read = devproc.read(mem, buf, 64, (s64)RW_VA);
+
+        // The dump seal refuses the READ direction only (DEBUG-FS-DESIGN 3.2): reading
+        // memory is extraction; writing it is control and answers to NOTRACE. LAST,
+        // because the bit is one-way. Back to the owner, still stopped, with a positive
+        // control one variable away from the seal.
+        tgt->principal_id = caller->principal_id;
+        nd_control = devproc.read(mem, buf, 64, (s64)RW_VA);
+        proc_seal(tgt, PROC_FLAG_NODUMP);
+        nd_read = devproc.read(mem, buf, 64, (s64)RW_VA);
+        for (int i = 0; i < 64; i++) wbuf[i] = (u8)(0x33 + i);
+        nd_write  = devproc.write(mem, wbuf, 64, (s64)RW_VA);
+        nd_landed = rw_kva[0];
+        spoor_clunk(mem);
+    }
 
     // Cleanup: free MY backing pages (proc_pgtable_destroy leaves leaf data pages
     // to the VMA layer), then the tree via proc_free.
@@ -2781,12 +2837,196 @@ void test_devproc_debug_mem(void) {
     tgt->state = PROC_STATE_ZOMBIE;
     proc_free(tgt);
 
+    TEST_ASSERT(mem != NULL, "open /proc/<pid>/mem");
+    TEST_EXPECT_EQ(ns_read,  (long)-1, "mem read of a NOT-stopped target is refused");
+    TEST_EXPECT_EQ(ns_write, (long)-1, "mem write of a NOT-stopped target is refused");
+    TEST_EXPECT_EQ(st_read, 64L, "mem read of a stopped target returns the bytes");
+    TEST_ASSERT(st_match, "mem read returns the RW page bytes");
+    TEST_EXPECT_EQ(dev_write, 0L, "mem write of a device window returns 0");
+    TEST_ASSERT(mem_untainted_before, "premise: the mem target was untainted before the write, the refused device write included");
+    TEST_EXPECT_EQ(st_write, 64L, "mem write of a stopped target");
+    TEST_ASSERT(st_landed == 0x77, "mem write landed in the target page");
+    TEST_ASSERT(mem_tainted_after, "a mem WRITE stamps the debug taint on the target");
+    TEST_EXPECT_EQ(hole_read, 0L, "mem read of a hole returns 0");
+    TEST_EXPECT_EQ(dev_read, 0L, "mem read of a device window returns 0");
+    TEST_EXPECT_EQ(devwb_read, 0L, "mem read of a device address behind Normal-WB returns 0");
+    TEST_EXPECT_EQ(edge_read, 32L, "mem read that runs into a device window is short at the boundary");
+    TEST_ASSERT(caller_plain, "test caller lacks CAP_HOSTOWNER/CAP_DEBUG (the denied case is meaningful)");
+    TEST_EXPECT_EQ(other_read, (long)-T_E_ACCES, "mem read by a non-owner (no CAP_DEBUG) is refused (I-39, EACCES)");
     TEST_EXPECT_EQ(nd_control, 64L, "control: the owner's mem read of a stopped target returns the bytes");
     TEST_EXPECT_EQ(nd_read, (long)-T_E_ACCES, "the dump seal refuses a mem READ (EACCES)");
     TEST_EXPECT_EQ(nd_write, 64L, "the dump seal does not refuse a mem WRITE -- that is control, NOTRACE's");
     TEST_ASSERT(nd_landed == 0x33, "the mem write to the NODUMP target landed");
-    TEST_ASSERT(mem_untainted_before, "premise: the mem target was untainted before the write");
-    TEST_ASSERT(mem_tainted_after, "a mem WRITE stamps the debug taint on the target");
+}
+
+// The mem copy never waits for the target space's lock inside the table-lock
+// hold (DEBUG-FS-DESIGN 3.2, vote 132). `found` runs as each walk finds the
+// target, before its gates: it counts the walk and, while a leg wants the space
+// busy, takes the space's lock -- the real lock, so the copy's try really fails,
+// as it would against a sibling's clone (no gate takes that lock). `dropped`
+// gives it back from the caller's wait point, and `waited` runs after the wait,
+// before the unpin. Each leg reads where the wait ran (interrupts masked means a
+// table-lock hold, which is always taken irqsave; the same probe under the hold
+// is the control), how many walks and waits the read took, and the space's
+// references at the drop and after the wait (the pin) and after the read
+// (balanced).
+static struct Proc      *g_mb_target;
+static struct AddrSpace *g_mb_holding;
+static u32  g_mb_busy_left, g_mb_walks, g_mb_drops, g_mb_waits;
+static bool g_mb_held_masked, g_mb_drop_masked, g_mb_lift_stop, g_mb_unlink;
+static int  g_mb_drop_refs, g_mb_wait_refs;
+
+static void mb_found(struct Proc *target) {
+    g_mb_walks++;
+    g_mb_held_masked = irqs_masked();
+    if (g_mb_busy_left == 0) return;
+    g_mb_busy_left--;
+    spin_lock(&target->as->lock);
+    g_mb_holding = target->as;
+}
+
+static void mb_dropped(struct AddrSpace *as) {
+    g_mb_drops++;
+    if (irqs_masked()) g_mb_drop_masked = true;
+    g_mb_drop_refs = addrspace_ref_count(as);
+    if (g_mb_lift_stop) g_mb_target->debug_stop_req = 0;   // a resume in the gap
+    if (g_mb_holding == as) { g_mb_holding = NULL; spin_unlock(&as->lock); }
+    if (g_mb_unlink) proc_test_unlink(g_mb_target);         // gone in the gap
+}
+
+static void mb_waited(struct AddrSpace *as) {
+    g_mb_waits++;
+    g_mb_wait_refs = addrspace_ref_count(as);
+}
+
+void test_devproc_mem_waits_outside_the_hold(void) {
+    // control, busy once, busy always, stop lifted in the gap, busy once on a write,
+    // gone in the gap
+    enum { LEGS = 6 };
+    static const u32  busy[LEGS] = { 0, 1, 100, 1, 1, 1 };
+    static const bool lift[LEGS] = { false, false, false, true, false, false };
+    static const bool wr[LEGS]   = { false, false, false, false, true, false };
+    static const bool gone[LEGS] = { false, false, false, false, false, true };
+    long got[LEGS];
+    u32  walks[LEGS], drops[LEGS], waits[LEGS];
+    bool held_masked[LEGS], drop_masked[LEGS], bytes_ok[LEGS], stranded[LEGS];
+    bool untainted_before_write = false;
+    int  refs_before[LEGS], drop_refs[LEGS], wait_refs[LEGS], refs_after[LEGS];
+    u8   buf[64], wbuf[64];
+
+    // The premise of the wait's probe: this thread runs unmasked outside any hold.
+    bool outside_masked = irqs_masked();
+    struct Thread *tt = current_thread();
+    TEST_ASSERT(tt && tt->proc, "test thread has a proc");
+    struct Proc *tgt = proc_alloc();
+    TEST_ASSERT(tgt != NULL && tgt->as, "alloc the mem target");
+    tgt->principal_id = tt->proc->principal_id;   // owner -> I-39 authorized
+    tgt->state        = PROC_STATE_ALIVE;
+
+    const u64 VA = 0x20000000ull;
+    struct page *pg = alloc_pages(0, KP_ZERO);
+    if (!pg) { tgt->state = PROC_STATE_ZOMBIE; proc_free(tgt); }
+    TEST_ASSERT(pg != NULL, "alloc the backing page");
+    u8 *kva = (u8 *)pa_to_kva(page_to_pa(pg));
+    for (int i = 0; i < 64; i++) kva[i] = (u8)(0xC0 + i);
+    int map_rc = mmu_install_user_pte(tgt->as, proc_resource_exempt(tgt), VA,
+                                      page_to_pa(pg), VMA_PROT_RW, false);
+    proc_test_link(tgt);
+    struct Spoor *mem = open_mem_for_pid(tgt->pid);
+
+    g_mb_target = tgt;
+    for (int l = 0; l < LEGS; l++) {
+        tgt->debug_stop_req = 1;
+        g_mb_busy_left   = busy[l];
+        g_mb_lift_stop   = lift[l];
+        g_mb_unlink      = gone[l];
+        g_mb_walks       = 0;
+        g_mb_drops       = 0;
+        g_mb_waits       = 0;
+        g_mb_held_masked = false;
+        g_mb_drop_masked = false;
+        g_mb_drop_refs   = -1;
+        g_mb_wait_refs   = -1;
+        refs_before[l]   = addrspace_ref_count(tgt->as);
+        for (int i = 0; i < 64; i++) { buf[i] = 0; wbuf[i] = (u8)(0x10 * l + i); }
+        if (wr[l])
+            untainted_before_write =
+                (__atomic_load_n(&tgt->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) == 0;
+        devproc_mem_test_set_hooks(mb_found, mb_dropped, mb_waited);
+        if (!mem)       got[l] = -2;
+        else if (wr[l]) got[l] = devproc.write(mem, wbuf, 64, (s64)VA);
+        else            got[l] = devproc.read(mem, buf, 64, (s64)VA);
+        devproc_mem_test_set_hooks(NULL, NULL, NULL);
+        if (gone[l]) proc_test_link(tgt);
+        // A walk that took the lock and then did not report it busy would leave
+        // it held, and the next leg's take would never return.
+        stranded[l] = g_mb_holding != NULL;
+        if (g_mb_holding) { spin_unlock(&g_mb_holding->lock); g_mb_holding = NULL; }
+        walks[l]       = g_mb_walks;
+        drops[l]       = g_mb_drops;
+        waits[l]       = g_mb_waits;
+        held_masked[l] = g_mb_held_masked;
+        drop_masked[l] = g_mb_drop_masked;
+        drop_refs[l]   = g_mb_drop_refs;
+        wait_refs[l]   = g_mb_wait_refs;
+        refs_after[l]  = addrspace_ref_count(tgt->as);
+        bool ok = true;
+        for (int i = 0; i < 64; i++)
+            if (wr[l] ? kva[i] != (u8)(0x10 * l + i) : buf[i] != kva[i]) ok = false;
+        bytes_ok[l] = ok;
+    }
+    g_mb_target = NULL;
+    bool tainted = (__atomic_load_n(&tgt->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_DEBUG_TAINTED) != 0;
+
+    if (mem) spoor_clunk(mem);
+    proc_test_unlink(tgt);
+    free_pages(pg, 0);
+    tgt->state = PROC_STATE_ZOMBIE;
+    proc_free(tgt);
+
+    TEST_ASSERT(!outside_masked, "premise: the test thread runs with interrupts unmasked");
+    TEST_EXPECT_EQ(map_rc, 0, "map the target's page");
+    TEST_ASSERT(mem != NULL, "open /proc/<pid>/mem");
+    for (int l = 0; l < LEGS; l++) {
+        TEST_ASSERT(!stranded[l], "no walk kept the space's lock it found held");
+        TEST_ASSERT(held_masked[l], "control: the probe reads masked under the table lock");
+        TEST_EXPECT_EQ(refs_after[l], refs_before[l], "the read's pins are all dropped");
+    }
+    TEST_EXPECT_EQ(got[0], 64L, "control: an uncontended read copies");
+    TEST_ASSERT(bytes_ok[0], "control: the bytes are the page's");
+    TEST_EXPECT_EQ((long)walks[0], 1L, "control: one walk");
+    TEST_EXPECT_EQ((long)drops[0], 0L, "control: no drop");
+    TEST_EXPECT_EQ((long)waits[0], 0L, "control: no wait");
+
+    TEST_EXPECT_EQ((long)drops[1], 1L, "busy once: the walk dropped the hold to wait");
+    TEST_ASSERT(!drop_masked[1], "busy once: the wait runs outside the table lock");
+    TEST_EXPECT_EQ(drop_refs[1], refs_before[1] + 1, "busy once: the space is pinned at the drop");
+    TEST_EXPECT_EQ((long)waits[1], 1L, "busy once: one wait");
+    TEST_EXPECT_EQ(wait_refs[1], refs_before[1] + 1, "busy once: still pinned after the wait");
+    TEST_EXPECT_EQ((long)walks[1], 2L, "busy once: a second walk");
+    TEST_EXPECT_EQ(got[1], 64L, "busy once: the second walk copies");
+    TEST_ASSERT(bytes_ok[1], "busy once: the bytes are the page's");
+
+    TEST_EXPECT_EQ(got[2], (long)-T_E_BUSY, "busy always: the read answers EBUSY, not the not-stopped -1");
+    TEST_EXPECT_EQ((long)walks[2], (long)8, "busy always: eight walks");
+    TEST_EXPECT_EQ((long)drops[2], (long)8, "busy always: each one dropped the hold");
+    TEST_EXPECT_EQ((long)waits[2], (long)7, "busy always: the last drop does not wait");
+    TEST_ASSERT(!drop_masked[2], "busy always: no wait under the table lock");
+
+    TEST_EXPECT_EQ((long)drops[3], 1L, "stop lifted: one drop");
+    TEST_EXPECT_EQ((long)walks[3], 2L, "stop lifted: the read walks again (the gate refuses the second)");
+    TEST_EXPECT_EQ(got[3], -1L, "stop lifted: the second walk's gate refuses");
+
+    TEST_EXPECT_EQ((long)walks[4], 2L, "write: a second walk");
+    TEST_EXPECT_EQ(got[4], 64L, "write: the second walk writes");
+    TEST_ASSERT(bytes_ok[4], "write: the bytes landed");
+    TEST_ASSERT(untainted_before_write, "premise: the target was untainted before the write");
+    TEST_ASSERT(tainted, "write: the target carries the debug taint");
+
+    TEST_EXPECT_EQ((long)drops[5], 1L, "gone in the gap: one drop");
+    TEST_EXPECT_EQ((long)waits[5], 1L, "gone in the gap: the wait ran before the re-walk");
+    TEST_EXPECT_EQ((long)walks[5], 1L, "gone in the gap: the re-walk does not find the pid");
+    TEST_EXPECT_EQ(got[5], -1L, "gone in the gap: the read answers -1, not EBUSY");
 }
 
 // 8a-1b-gamma-2: /proc/<pid>/regs + fpregs -- the saved EL0 register frames of a
@@ -3651,6 +3891,124 @@ void test_devproc_maps_shared_anon(void) {
                 "the shared row: rw-s, type shared");
     TEST_ASSERT(contains(buf, (size_t)n, "0x10002000-0x10003000 rw-p 0x0 lazy - -\n"),
                 "control: the private row stays rw-p, type lazy");
+}
+
+// The maps read pins the space under g_proc_table_lock and renders it after the
+// walk, so a long holder of the space's lock never stalls the table lock; what
+// admitted the read is asked again under the lock after the render. Each leg
+// acts in the window between the pin and the render, on a target mapping one
+// page at 0x10000000: a page mapped there shows (the render follows the walk),
+// a seal refuses the read, an exec-shaped swap of the space renders the new
+// space (a second render), and a target unlinked there reads as gone. A last
+// leg seals AFTER the render, before the read is admitted again: a read that
+// asked before it rendered would hand the rows out. The idle leg reads the
+// space's references in the window, where the pin must be held; every leg checks
+// that the read dropped it, and the swap's second pin, on the other space.
+static struct Proc *g_mw_target, *g_mw_other;
+static int          g_mw_calls, g_mw_map_rc, g_mw_window_refs;
+
+static void mw_nothing(void) {
+    g_mw_calls++;
+    g_mw_window_refs = addrspace_ref_count(g_mw_target->as);
+}
+static void mw_map(void) {
+    g_mw_calls++;
+    struct Burrow *b = burrow_create_anon_lazy(PAGE_SIZE);
+    g_mw_map_rc = b ? burrow_map(g_mw_target, b, 0x10004000ull, PAGE_SIZE, VMA_PROT_RW) : -1;
+    if (b) burrow_unref(b);
+}
+static void mw_seal(void)   { g_mw_calls++; proc_seal(g_mw_target, PROC_FLAG_NODUMP); }
+static void mw_unlink(void) { g_mw_calls++; proc_test_unlink(g_mw_target); }
+static void mw_swap(void) {
+    if (g_mw_calls++ != 0) return;              // one exec: the second render is the new space
+    irq_state_t s = proc_table_lock_acquire();
+    struct AddrSpace *as = g_mw_target->as;
+    g_mw_target->as = g_mw_other->as;
+    g_mw_other->as  = as;
+    proc_table_lock_release(s);
+}
+
+void test_devproc_maps_render_after_the_walk(void) {
+    static void (*const window[])(void)   = { mw_nothing, mw_map, mw_seal, mw_swap, mw_unlink, NULL };
+    static void (*const rendered[])(void) = { NULL, NULL, NULL, NULL, NULL, mw_seal };
+    enum { LEGS = (int)(sizeof(window) / sizeof(window[0])) };
+    long got[LEGS];
+    bool built[LEGS], first_row[LEGS], new_row[LEGS], other_row[LEGS];
+    int  calls[LEGS], refs_before[LEGS], refs_after[LEGS], orefs_before[LEGS], orefs_after[LEGS];
+    char buf[1024];
+    struct Thread *th = current_thread();
+    TEST_ASSERT(th && th->proc, "test thread has a proc");
+    g_mw_map_rc = -9;
+    g_mw_window_refs = -1;
+    for (int i = 0; i < LEGS; i++) {
+        got[i] = -2;
+        built[i] = first_row[i] = new_row[i] = other_row[i] = false;
+        calls[i] = refs_before[i] = refs_after[i] = orefs_before[i] = orefs_after[i] = -1;
+        struct Proc *tgt = proc_alloc();
+        struct Proc *oth = proc_alloc();
+        struct Burrow *b = burrow_create_anon_lazy(PAGE_SIZE);
+        struct Burrow *ob = burrow_create_anon_lazy(PAGE_SIZE);
+        if (tgt && oth && b && ob) {
+            tgt->principal_id = th->proc->principal_id;
+            tgt->state        = PROC_STATE_ALIVE;
+            tgt->caps         = 0;
+            built[i] = burrow_map(tgt, b, 0x10000000ull, PAGE_SIZE, VMA_PROT_RW) == 0 &&
+                       burrow_map(oth, ob, 0x10008000ull, PAGE_SIZE, VMA_PROT_RW) == 0;
+        }
+        if (b)  burrow_unref(b);
+        if (ob) burrow_unref(ob);
+        struct AddrSpace *own = tgt ? tgt->as : NULL;
+        struct AddrSpace *oas = oth ? oth->as : NULL;
+        if (built[i]) {
+            proc_test_link(tgt);
+            struct Spoor *f = open_pidfile_for(tgt->pid, "maps", 0);
+            g_mw_target = tgt;
+            g_mw_other  = oth;
+            g_mw_calls  = 0;
+            refs_before[i]  = addrspace_ref_count(own);
+            orefs_before[i] = addrspace_ref_count(oas);
+            devproc_maps_test_set_window_hook(window[i]);
+            devproc_maps_test_set_rendered_hook(rendered[i]);
+            for (size_t k = 0; k < sizeof(buf); k++) buf[k] = 0;
+            got[i] = f ? devproc.read(f, buf, (long)sizeof(buf) - 1, 0) : -3;
+            devproc_maps_test_set_rendered_hook(NULL);
+            devproc_maps_test_set_window_hook(NULL);
+            calls[i] = g_mw_calls;
+            refs_after[i]  = addrspace_ref_count(own);
+            orefs_after[i] = addrspace_ref_count(oas);
+            const size_t n = got[i] > 0 ? (size_t)got[i] : 0;
+            first_row[i] = contains(buf, n, "0x10000000-0x10001000 rw-p");
+            new_row[i]   = contains(buf, n, "0x10004000-0x10005000 rw-p");
+            other_row[i] = contains(buf, n, "0x10008000-0x10009000 rw-p");
+            if (f) spoor_clunk(f);
+            if (tgt->as != own) {                   // undo the swap
+                oth->as = tgt->as;
+                tgt->as = own;
+            }
+            if (window[i] != mw_unlink) proc_test_unlink(tgt);
+        }
+        if (tgt) { tgt->state = PROC_STATE_ZOMBIE; proc_free(tgt); }
+        if (oth) { oth->state = PROC_STATE_ZOMBIE; proc_free(oth); }
+    }
+
+    for (int i = 0; i < LEGS; i++) TEST_ASSERT(built[i], "each leg's target and its other space");
+    for (int i = 0; i < LEGS; i++) {
+        TEST_EXPECT_EQ(refs_after[i], refs_before[i], "the read dropped its pin");
+        TEST_EXPECT_EQ(orefs_after[i], orefs_before[i], "and any pin on the other space (the swap's second render)");
+    }
+    TEST_ASSERT(got[0] > 0 && first_row[0], "control: past an idle window, the target's row");
+    TEST_EXPECT_EQ(calls[0], 1, "control: one render");
+    TEST_EXPECT_EQ(g_mw_window_refs, refs_before[0] + 1, "the walk pinned the space it renders");
+    TEST_EXPECT_EQ(g_mw_map_rc, 0, "the window mapped a second page");
+    TEST_ASSERT(got[1] > 0 && first_row[1] && new_row[1],
+                "a page mapped after the walk shows: the render follows it");
+    TEST_EXPECT_EQ(got[2], (long)-T_E_ACCES, "a seal landing before the render refuses the read");
+    TEST_EXPECT_EQ(calls[3], 2, "the swap: a second render");
+    TEST_ASSERT(got[3] > 0 && other_row[3] && !first_row[3],
+                "an exec-shaped swap renders the new space, not the one pinned first");
+    TEST_EXPECT_EQ(got[4], -1L, "a Proc gone during the render reads as gone");
+    TEST_EXPECT_EQ(calls[5], 1, "the seal landed after the render");
+    TEST_EXPECT_EQ(got[5], (long)-T_E_ACCES, "a seal landing after the render, before the read is admitted, refuses it");
 }
 
 void test_devproc_maps_code_visible(void) {

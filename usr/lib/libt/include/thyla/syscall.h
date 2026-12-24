@@ -139,7 +139,7 @@ enum {
     T_SYS_PCI_IRQ_INFO = 120,
     T_SYS_TRUSTED_SEAT = 121,
     T_SYS_SEAT_IMPORT = 122,
-    T_SYS_SET_NONBLOCK = 123,
+    T_SYS_SET_NONBLOCK = 123,   // the open file's; on a hypha's end, this fd's alone
     T_SYS_PCI_MAP_WINDOW    = 113,
     T_SYS_PCI_WINDOWS       = 114,
     T_SYS_TTY_CONT          = 98,  // PTY-1f: fg/bg resume of a job-stopped pgrp
@@ -428,10 +428,17 @@ static inline long t_torpor_wake(unsigned int *addr_va, unsigned int count) {
 // child is born under, by a control handle of the spawner's, after every lower tail
 // whose bit is set.
 #define T_SPAWN_EXT_ACCOUNT            (1u << 3)
+// T_SPAWN_EXT_ROOT: a struct t_sys_spawn_ext_root names the child's root, a directory the
+// spawner holds open for reading, or none, after every lower tail whose bit is set. Not
+// with T_SPAWN_EXT_CWD: the child starts at its own "/".
+#define T_SPAWN_EXT_ROOT               (1u << 4)
 // Every bit the kernel knows (mirror SPAWN_EXT_FLAGS_ALL); a bit outside it is
 // refused with -1. tools/check-spawn-args-mirrors.py holds the members and this
 // mask to the kernel's.
-#define T_SPAWN_EXT_FLAGS_ALL          (T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T_SPAWN_EXT_ENV | T_SPAWN_EXT_ACCOUNT)
+#define T_SPAWN_EXT_FLAGS_ALL          (T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T_SPAWN_EXT_ENV | T_SPAWN_EXT_ACCOUNT | T_SPAWN_EXT_ROOT)
+// No root: the child finds nothing by path, and no file can become code in it or in what
+// descends from it.
+#define T_SPAWN_ROOT_NONE              (1u << 0)
 
 // SYS_SPAWN_FULL_ARGV bounds — must mirror SYS_SPAWN_ARGV_MAX +
 // SYS_SPAWN_ARGV_DATA_MAX in kernel/include/thylacine/syscall.h.
@@ -588,6 +595,15 @@ struct t_sys_spawn_ext_account {
 _Static_assert(sizeof(struct t_sys_spawn_ext_account) == 16,
                "t_sys_spawn_ext_account ABI: 16 bytes");
 
+// The T_SPAWN_EXT_ROOT tail (mirror struct sys_spawn_ext_root;
+// tools/check-spawn-args-mirrors.py compares them).
+struct t_sys_spawn_ext_root {
+    unsigned int root_fd;        // 0 -- the spawner's directory; 0 with T_SPAWN_ROOT_NONE
+    unsigned int root_flags;     // 4 -- T_SPAWN_ROOT_NONE or 0
+};
+_Static_assert(sizeof(struct t_sys_spawn_ext_root) == 8,
+               "t_sys_spawn_ext_root ABI: 8 bytes");
+
 // Menagerie step 5: T_SPAWN_ALLOWANCE_SET (mirror SPAWN_ALLOWANCE_SET) + the
 // hardware-allowance descriptor (mirror struct t_allowance_desc). A C caller
 // that wants to confer a narrowed allowance fills a t_allowance_desc, points
@@ -740,11 +756,14 @@ static inline long t_putstr(const char *s) {
 
 // t_mmio_create — allocate a KObj_MMIO handle claiming the physical
 // memory range [pa, pa+size). Returns a non-negative handle index on
-// success, -1 on:
-//   - EPERM (caller lacks T_RIGHT_HW_CREATE capability)
-//   - EINVAL (pa or size not page-aligned, size == 0, rights invalid)
-//   - EBUSY (PA range overlaps an already-claimed range)
-//   - EOOM / handle-table-full
+// success; -EACCES when the caller lacks the CAP_HW_CREATE capability, the
+// range is outside its allowance, or a revoke wins the race to the commit;
+// -EMFILE on a full handle table; otherwise:
+//   - -EINVAL (pa or size not page-aligned, size == 0, rights invalid, a
+//     range past the PA bound or over RAM)
+//   - -EBUSY (PA range overlaps an already-claimed range, a kernel one included)
+//   - -ENOSPC (the kernel's claim table is full)
+//   - -ENOMEM
 //
 // Pinned by specs/handles.tla::HwResourceExclusive + ::HwHandleImpliesCap.
 __attribute__((always_inline))
@@ -764,8 +783,10 @@ static inline long t_mmio_create(unsigned long pa, unsigned long size,
 }
 
 // t_irq_create — allocate a KObj_IRQ handle subscribing to GIC `intid`.
-// Returns a non-negative handle index on success, -1 on EPERM / EINVAL /
-// EBUSY / OOM. Pinned by HwResourceExclusive + HwHandleImpliesCap.
+// Returns a non-negative handle index on success; -EACCES and -EMFILE as
+// t_mmio_create; -EINVAL for bad rights, an SGI/PPI or an INTID past the GIC;
+// -EBUSY for a line already claimed or held by PCI routing, the MSI pool or the
+// kernel; -ENOMEM. Pinned by HwResourceExclusive + HwHandleImpliesCap.
 __attribute__((always_inline))
 static inline long t_irq_create(unsigned long intid, unsigned long rights) {
     register long x0 __asm__("x0") = (long)intid;
@@ -862,9 +883,9 @@ static inline long t_mmio_map(long h, unsigned long vaddr, unsigned long prot) {
 // t_dma_create — allocate a KObj_DMA handle backed by `size` bytes of
 // kernel-allocated contiguous pinned memory. Requires T_RIGHT_HW_CREATE
 // capability. Size must be > 0 and ≤ 1 MiB at v1.0; kernel page-aligns
-// up. Returns a non-negative handle index on success, -1 on EPERM /
-// EINVAL (bad size) / EOOM. The buffer's PA is chosen by the kernel
-// and stable for the handle's lifetime.
+// up. Returns a non-negative handle index on success; -EACCES and -EMFILE
+// as t_mmio_create; -EINVAL (bad size or rights) / -ENOMEM. The buffer's PA is
+// chosen by the kernel and stable for the handle's lifetime.
 //
 // Pinned by specs/handles.tla::HwHandleImpliesCap +
 // HwResourceExclusive (via buddy's per-alloc partitioning).
@@ -1001,7 +1022,8 @@ static inline long t_unmount(const char *path, unsigned long path_len) {
 
 // t_pipe — create a connected Spoor pair, install both as KOBJ_SPOOR
 // handles in the calling process's table. Returns 0 on success with
-// *out_rd_fd / *out_wr_fd populated; -1 on table-full / OOM.
+// *out_rd_fd / *out_wr_fd populated; -EMFILE for a full table, -ENOMEM when
+// there is no memory for the pipe.
 __attribute__((always_inline))
 static inline long t_pipe(long *out_rd_fd, long *out_wr_fd) {
     register long x0 __asm__("x0");
@@ -1013,10 +1035,130 @@ static inline long t_pipe(long *out_rd_fd, long *out_wr_fd) {
         : "r"(x8)
         : "memory", "cc"
     );
-    if (x0 < 0) return -1;
+    if (x0 < 0) return x0;
     *out_rd_fd = x0;
     *out_wr_fd = x1;
     return 0;
+}
+
+// t_hypha — a two-way channel that keeps message boundaries: what one end
+// writes the other reads, one message at a time (SYS_HYPHA). `queue_bytes`: 4 to
+// 256 KiB for each direction, 0 for 64 KiB. `flags`: T_HANDLE_CLOSE_ON_EXEC or
+// 0. Returns 0 with both ends in end[], or a negative errno with nothing made.
+#define T_SYS_HYPHA 142
+__attribute__((always_inline))
+static inline long t_hypha(unsigned long flags, size_t queue_bytes, long end[2]) {
+    register long x0 __asm__("x0") = (long)flags;
+    register long x1 __asm__("x1") = (long)queue_bytes;
+    register long x8 __asm__("x8") = T_SYS_HYPHA;
+    __asm__ volatile (
+        "svc #0"
+        : "+r"(x0), "+r"(x1)
+        : "r"(x8)
+        : "memory", "cc"
+    );
+    if (x0 < 0) return x0;
+    end[0] = x0;
+    end[1] = x1;
+    return 0;
+}
+
+// t_waterhole — a block of memory that is an open file (SYS_WATERHOLE): `size`
+// bytes, up to 128 MiB, all of it there and zeroed, or 0 to give it its size once
+// with t_wstat. `flags`: T_HANDLE_CLOSE_ON_EXEC or 0. Returns the fd, or a negative
+// errno with nothing made.
+#define T_SYS_WATERHOLE 143
+__attribute__((always_inline))
+static inline long t_waterhole(size_t size, unsigned long flags) {
+    register long x0 __asm__("x0") = (long)size;
+    register long x1 __asm__("x1") = (long)flags;
+    register long x8 __asm__("x8") = T_SYS_WATERHOLE;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+// t_offer — offer `count` open files, 1 to 256, to whoever holds the other end of the
+// hypha end `end` (SYS_OFFER). Only hypha ends and waterholes can go, from handles with
+// T_RIGHT_TRANSFER, and only with rights that the handle has. Returns the number that
+// t_claim takes, to be sent in a message, or a negative errno with nothing offered. The
+// offer ends unclaimed when this process closes its last handle to `end` or exits, so
+// keep it open until the other side has answered.
+struct t_offer_file {
+    unsigned fd;
+    unsigned rights;            // T_RIGHT_*: the most the other side may have
+};
+#define T_SYS_OFFER 144
+__attribute__((always_inline))
+static inline long t_offer(long end, const struct t_offer_file *files, size_t count) {
+    register long x0 __asm__("x0") = end;
+    register long x1 __asm__("x1") = (long)files;
+    register long x2 __asm__("x2") = (long)count;
+    register long x3 __asm__("x3") = 0;
+    register long x8 __asm__("x8") = T_SYS_OFFER;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8)
+                      : "memory", "cc");
+    return x0;
+}
+
+// t_claim — take the `count` files of the offer `number` that waits at `end`, all or
+// none (SYS_CLAIM). Each entry says what is accepted and is overwritten with what is
+// there and the new fd, which has exactly the rights asked for. `flags`:
+// T_HANDLE_CLOSE_ON_EXEC or 0. Returns 0, or a negative errno with the offer still
+// waiting; -EINVAL with every fd -1 when a file is not what its entry accepts.
+#define T_OFFER_HYPHA     1u
+#define T_OFFER_WATERHOLE 2u
+struct t_claim_file {
+    unsigned      kinds;        // T_OFFER_*: those accepted, then the one it is
+    unsigned      rights;       // T_RIGHT_*: those wanted, then those offered
+    unsigned long size;         // the largest accepted, then its size
+    int           fd;           // 0, then the new fd or -1
+    unsigned      reserved;     // 0
+};
+_Static_assert(sizeof(struct t_offer_file) == 8 && sizeof(struct t_claim_file) == 24,
+               "the records of SYS_OFFER and SYS_CLAIM");
+#define T_SYS_CLAIM  145
+#define T_CLAIM_DROP 2u
+__attribute__((always_inline))
+static inline long t_claim(long end, long number, struct t_claim_file *files, size_t count,
+                           unsigned long flags) {
+    register long x0 __asm__("x0") = end;
+    register long x1 __asm__("x1") = number;
+    register long x2 __asm__("x2") = (long)files;
+    register long x3 __asm__("x3") = (long)count;
+    register long x4 __asm__("x4") = (long)flags;
+    register long x8 __asm__("x8") = T_SYS_CLAIM;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+                      : "memory", "cc");
+    return x0;
+}
+
+// t_offer_drop — end the offer `number` unclaimed: one that waits at `end`, or one this
+// process made on it.
+__attribute__((always_inline))
+static inline long t_offer_drop(long end, long number) {
+    return t_claim(end, number, 0, 0, T_CLAIM_DROP);
+}
+
+// t_map_shared — map `length` bytes of a waterhole's own memory from `offset`
+// (SYS_BURROW_MAP_FILE with BURROW_MAP_SHARED), read-only or, through an fd with the
+// write right, read-write. `prot`: 1 (R) or 3 (RW). Returns the address, or a
+// negative errno. Undone whole by t_burrow_detach; it outlives the fd.
+#define T_SYS_BURROW_MAP_FILE 126
+#define T_BURROW_MAP_SHARED   2u
+__attribute__((always_inline))
+static inline long t_map_shared(long fd, unsigned long offset, size_t length,
+                                unsigned long prot) {
+    register long x0 __asm__("x0") = fd;
+    register long x1 __asm__("x1") = (long)offset;
+    register long x2 __asm__("x2") = (long)length;
+    register long x3 __asm__("x3") = (long)prot;
+    register long x4 __asm__("x4") = (long)T_BURROW_MAP_SHARED;
+    register long x5 __asm__("x5") = 0;
+    register long x8 __asm__("x8") = T_SYS_BURROW_MAP_FILE;
+    __asm__ volatile ("svc #0" : "+r"(x0)
+                      : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+                      : "memory", "cc");
+    return x0;
 }
 
 // t_read — read up to `len` bytes from `fd` into `buf`. Returns bytes
@@ -1293,7 +1435,9 @@ static inline long t_close(long fd) {
 }
 
 // Set nonblocking I/O on the shared open-file description. Duplicated handles
-// see the same mode; this changes no rights. `on` must be 0 or 1.
+// see the same mode; this changes no rights. `on` must be 0 or 1. An end of a
+// hypha keeps the mode for each handle: a duplicate starts with a copy, and no
+// other holder can change it.
 __attribute__((always_inline))
 static inline long t_set_nonblock(long fd, long on) {
     register long x0 __asm__("x0") = fd;
@@ -1783,9 +1927,11 @@ _Static_assert(__builtin_offsetof(struct t_pci_info, shm)     == 208, "t_pci_inf
 // bits are the VIRTIO device id (1 = net, 4 = rng, 18 = input, ...), the high
 // 32 the 0-based enumeration-order instance selecting the nth same-id
 // function. A bare id is nth 0 = the first match. Returns a non-negative
-// KOBJ_PCI handle (fixed rights R|W|MAP, non-transferable) on success, -1 on
-// cap-missing / not-found (an over-large nth included) / already-claimed /
-// BAR-assign failure / OOM. Requires T_RIGHT_HW_CREATE.
+// KOBJ_PCI handle (fixed rights R|W|MAP, non-transferable) on success; -EACCES
+// and -EMFILE as t_mmio_create; -EINVAL for an id past 16 bits; -ENODEV for
+// no such function (an over-large nth included); -EBUSY if claimed; -ENOSPC
+// for a full claim table or BAR window; -EIO for a function that fails its
+// setup; -ENOMEM. Requires T_RIGHT_HW_CREATE.
 __attribute__((always_inline))
 static inline long t_pci_claim(unsigned long virtio_device_id) {
     register long x0 __asm__("x0") = (long)virtio_device_id;
@@ -2100,7 +2246,8 @@ static inline long t_walk_create(long parent_fd, const char *name,
     return x0;
 }
 
-// t_fsync — durability barrier on `fd` (KOBJ_SPOOR, RIGHT_WRITE). datasync 0 =
+// t_fsync — durability barrier on `fd` (KOBJ_SPOOR, RIGHT_READ or RIGHT_WRITE;
+// a navigation handle syncs too). datasync 0 =
 // full (data + metadata), non-zero = data only. Returns 0 / -1. FS-mutation
 // foundation (IDENTITY-DESIGN.md section 9.2).
 __attribute__((always_inline))

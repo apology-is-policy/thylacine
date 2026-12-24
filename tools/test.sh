@@ -540,7 +540,7 @@ case "$result" in
                     thylacine.virtio-gpu)
                         [[ "${THYLACINE_NO_GPU:-0}" == "1" ]] && return 0
                         case "${THYLACINE_DISPLAY:-none}" in
-                            console|vnc:*|vnc-unix|egl-headless|dbus-gl|gpu) return 0 ;;
+                            console|vnc:*|vnc-unix|egl-headless|dbus-gl|dbus|app|gpu) return 0 ;;
                         esac
                         return 1 ;;
                     thylacine.virtio-blk)
@@ -550,7 +550,7 @@ case "$result" in
                     thylacine.msi)
                         [[ -n "$q_gic" && -n "$q_its" && -n "$q_accel" ]] || return 1
                         case "$q_gic:$q_its:$q_accel" in
-                            2:*|3:on:tcg|3:auto:tcg) return 1 ;;
+                            2:*|3:on:tcg|3:auto:tcg|3:auto:hvf) return 1 ;;   # run-vm.sh declares it for these
                         esac
                         return 0 ;;
                     /lib/libc.so) [[ ! -f "$REPO_ROOT/build/sysroot/lib/libc.so" ]] ;;

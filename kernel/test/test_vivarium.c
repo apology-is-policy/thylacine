@@ -42,9 +42,11 @@
 #include <thylacine/dev.h>          // devzero, devnull
 #include <thylacine/exec.h>         // EXEC_USER_BURROW_BASE / TOP
 #include <thylacine/page.h>
+#include <thylacine/pipe.h>         // a refused pipe allocation, for pipe2's ENFILE
 #include <thylacine/vma.h>
 #include <thylacine/cons.h>          // C2-k1b: CONS_* flags + the cons test hooks
 #include <thylacine/spoor.h>         // C2-k1b F1: struct Spoor for the identity test
+#include <thylacine/territory.h>
 #include <thylacine/dev.h>           // C2-k1b F1: devcons/devramfs + spoor_is_console
 
 #include "../../mm/slub.h"          // #127: a real sigtab, so proc_free frees it
@@ -163,6 +165,9 @@ static s64 viv_shell_call(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
 // file never reaches) and read-only (the file arm, which refuses every Dev but
 // dev9p and devramfs). The control, one variable away: the same calls on
 // /dev/null, which Linux refuses too.
+static s64 viv_mmap_args(struct Proc *p, u64 addr, u64 len, u64 prot, u64 flags,
+                         u64 fd, u64 off);
+
 static s64 viv_mmap_call(struct Proc *p, u64 prot, u64 fd) {
     struct exception_context c;
     for (int i = 0; i < 31; i++) c.regs[i] = 0;
@@ -208,7 +213,7 @@ void test_vivarium_mmap_dev_zero_is_anonymous(void) {
     hidx_t nfd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, devnull.attach(""));
     hidx_t wfd = handle_alloc(p, KOBJ_SPOOR, RIGHT_WRITE, devzero.attach(""));
     hidx_t ofd = viv_opath_handle(p, &devzero);
-    s64 zrw = -1, zro = -1, nrw = 0, nro = 0, wro = 0, oro = 0;
+    s64 zrw = -1, zro = -1, nrw = 0, nro = 0, wro = 0, oro = 0, zhuge = 0;
     bool zrw_anon = false, zro_anon = false;
     if (zfd >= 0 && nfd >= 0 && wfd >= 0 && ofd >= 0) {
         zrw = viv_mmap_call(p, VIV_PROT_READ | VIV_PROT_WRITE, (u64)zfd);
@@ -217,6 +222,8 @@ void test_vivarium_mmap_dev_zero_is_anonymous(void) {
         nro = viv_mmap_call(p, VIV_PROT_READ, (u64)nfd);
         wro = viv_mmap_call(p, VIV_PROT_READ, (u64)wfd);
         oro = viv_mmap_call(p, VIV_PROT_READ, (u64)ofd);
+        zhuge = viv_mmap_args(p, 0, PAGE_SIZE, VIV_PROT_READ | VIV_PROT_WRITE,
+                              VIV_MAP_PRIVATE | VIV_MAP_HUGETLB, (u64)zfd, 0);
         zrw_anon = viv_anon_at(p, zrw, (u32)(VMA_PROT_READ | VMA_PROT_WRITE));
         zro_anon = viv_anon_at(p, zro, (u32)VMA_PROT_READ);
     }
@@ -232,6 +239,7 @@ void test_vivarium_mmap_dev_zero_is_anonymous(void) {
     // Only a descriptor a file mapping would accept is rewritten (round 32 F3).
     TEST_EXPECT_EQ(wro, -(s64)T_E_ACCES, "a write-only /dev/zero: EACCES, as Linux");
     TEST_EXPECT_EQ(oro, -(s64)T_E_BADF, "an O_PATH /dev/zero: EBADF, as Linux");
+    TEST_EXPECT_EQ(zhuge, -(s64)T_E_INVAL, "MAP_HUGETLB through /dev/zero (not hugetlbfs): EINVAL, as Linux (zrw is the control)");
 }
 
 // Both mapping cores judge the descriptor as Linux's mmap does: one naming
@@ -426,8 +434,9 @@ void test_vivarium_mmap_shared_dev_zero(void) {
 }
 
 // The phenotype judges an mmap in Linux's order -- arm64 sys_mmap's offset
-// check, fget, then do_mmap's length, window and access mode -- and an
-// anonymous call reads neither fd nor offset. Each refusal is paired with a
+// check, fget, ksys_mmap_pgoff's MAP_HUGETLB test, then do_mmap's length,
+// window, map type and access mode -- and an anonymous call reads neither fd nor
+// offset. Each refusal is paired with a
 // call one step later in that order, which answers the next step's errno.
 void test_vivarium_mmap_order_is_linux(void) {
     struct Proc *p = proc_alloc();
@@ -447,8 +456,8 @@ void test_vivarium_mmap_order_is_linux(void) {
     bool empty = handle_get(p, (hidx_t)none, &probe) < 0;
     if (!empty) handle_put(&probe);
     bool ok = rfd >= 0 && wfd >= 0 && ofd >= 0 && empty;
-    s64 r[15];
-    for (int i = 0; i < 15; i++) r[i] = 0;
+    s64 r[23];
+    for (int i = 0; i < 23; i++) r[i] = 0;
     bool anon_fd = false, anon_dead = false, anon_canon = false;
     if (ok) {
         r[0]  = viv_mmap_args(p, 0, PAGE_SIZE, R, PRIV, none, 0x10);
@@ -469,6 +478,14 @@ void test_vivarium_mmap_order_is_linux(void) {
         r[12] = viv_mmap_args(p, 0, PAGE_SIZE, R, PRIV, (u64)rfd, 0);
         r[13] = viv_mmap_args(p, 0, PAGE_SIZE, R, 0, (u64)wfd, 0);
         r[14] = viv_mmap_args(p, 0, PAGE_SIZE, R, VIV_MAP_SHARED, (u64)wfd, 0);
+        r[15] = viv_mmap_args(p, 0, BURROW_RESERVE_MAX + PAGE_SIZE, RW, PRIV, (u64)wfd, 0);
+        r[16] = viv_mmap_args(p, 0, BURROW_RESERVE_MAX + PAGE_SIZE, RW, PRIV, (u64)rfd, 0);
+        r[17] = viv_mmap_args(p, 0, BURROW_RESERVE_MAX + PAGE_SIZE, R, 0, (u64)wfd, 0);
+        r[18] = viv_mmap_args(p, 0, (u64)BURROW_ATTACH_MAX + PAGE_SIZE, RW, PRIV, (u64)wfd, 0);
+        r[19] = viv_mmap_args(p, 0, BURROW_RESERVE_MAX, RW, PRIV, (u64)wfd, 0);
+        r[20] = viv_mmap_args(p, 0, PAGE_SIZE, R, PRIV | VIV_MAP_HUGETLB, (u64)wfd, 0);
+        r[21] = viv_mmap_args(p, 0, BURROW_RESERVE_MAX + PAGE_SIZE, RW, PRIV | VIV_MAP_HUGETLB, (u64)wfd, 0);
+        r[22] = viv_mmap_args(p, 0, PAGE_SIZE, R, PRIV | VIV_MAP_HUGETLB, none, 0);
     }
     vma_drain(p);
     p->state = PROC_STATE_ZOMBIE;
@@ -493,6 +510,14 @@ void test_vivarium_mmap_order_is_linux(void) {
     TEST_EXPECT_EQ(r[12], -(s64)T_E_NODEV, "control: a readable descriptor passes to the opt-in floor");
     TEST_EXPECT_EQ(r[13], -(s64)T_E_INVAL, "no map type is EINVAL, before the access mode");
     TEST_EXPECT_EQ(r[14], -(s64)T_E_ACCES, "control: a served type with the same descriptor reaches it: EACCES");
+    TEST_EXPECT_EQ(r[15], -(s64)T_E_NOMEM, "a shape no arm serves, past the window: ENOMEM before EACCES (r[5])");
+    TEST_EXPECT_EQ(r[16], -(s64)T_E_NOMEM, "and before declining a readable descriptor (r[7])");
+    TEST_EXPECT_EQ(r[17], -(s64)T_E_NOMEM, "and before the map type (r[13])");
+    TEST_EXPECT_EQ(r[18], -(s64)T_E_ACCES, "the window is not the file arm's bound: past it, still EACCES");
+    TEST_EXPECT_EQ(r[19], -(s64)T_E_ACCES, "and a length of exactly the window fits: EACCES");
+    TEST_EXPECT_EQ(r[20], -(s64)T_E_INVAL, "MAP_HUGETLB through a file is EINVAL before the access mode (r[9])");
+    TEST_EXPECT_EQ(r[21], -(s64)T_E_INVAL, "and before the window (r[15])");
+    TEST_EXPECT_EQ(r[22], -(s64)T_E_BADF,  "but after the descriptor: EBADF");
 }
 
 // A T2 shell narrows its own words by its own Linux prototype. readlinkat's
@@ -4944,7 +4969,8 @@ void test_vivarium_fcntl_dupfd_errnos(void) {
                    "A: a closed fd is EBADF even with a minimum past the table");
     TEST_ASSERT(filled > 0, "B precondition: the fill allocated something");
     TEST_EXPECT_EQ(b_count, PROC_HANDLE_MAX, "B precondition: the table is FULL");
-    TEST_EXPECT_EQ(b_refused, -1, "B precondition: a live alloc is now refused");
+    TEST_EXPECT_EQ(b_refused, -T_E_MFILE,
+                   "B precondition: a live alloc is now refused (EMFILE)");
     TEST_EXPECT_EQ(b, -(s64)T_E_MFILE,
                    "B: F_DUPFD on a LIVE fd with a full table is EMFILE -- the "
                    "two errnos are DISTINCT (a fix that always said EBADF "
@@ -6459,6 +6485,17 @@ void test_vivarium_ioctl_cons_identity_and_gate(void) {
     TEST_EXPECT_EQ(r_get, -(s64)T_E_FAULT,
                    "TIOCGWINSZ ungated: reaches copy_out (EFAULT), not EPERM");
 
+    // The owner itself gets past the gate, to the unmapped argp; confined, it does not.
+    struct Proc *was = proc_test_console_owner();
+    proc_set_console_owner(p);
+    s64 r_own = viv_ioctl_for_test(p, (u64)fd, VIV_TCSETS, user_ok);
+    p->territory = territory_alloc();
+    if (p->territory) proc_confine(p);   // without one the leg is red below
+    s64 r_conf = viv_ioctl_for_test(p, (u64)fd, VIV_TCSETS, user_ok);
+    proc_set_console_owner(was);
+    TEST_EXPECT_EQ(r_own, -(s64)T_E_FAULT, "control: TCSETS from the owner reaches copy_in");
+    TEST_EXPECT_EQ(r_conf, -(s64)T_E_PERM, "a confined Proc controls no terminal");
+
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
 }
@@ -6749,6 +6786,44 @@ void test_vivarium_unwinds_publish_nothing(void) {
     TEST_EXPECT_EQ(res_acc, 0, "accept: the number returned");
     TEST_EXPECT_EQ(d3, -(s64)T_E_BUSY, "dup3 onto a reserved number is EBUSY");
     TEST_ASSERT(rsv_k, "and the reservation is untouched");
+}
+
+// vivarium.pipe2_full_table_and_failed_pipe_answer_apart: Linux's pipe2 answers
+// EMFILE for a full table and ENFILE, Linux's own answer, for a pipe that cannot
+// be made; neither leaves a reserved number behind.
+void test_vivarium_pipe2_full_table_and_failed_pipe_answer_apart(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    p->phenotype = PHENO_LINUX;
+    p->socktab = (struct viv_socktab *)kzalloc(sizeof(struct viv_socktab), 0);
+    if (!p->socktab) {
+        p->state = PROC_STATE_ZOMBIE;
+        proc_free(p);
+        TEST_ASSERT(false, "socktab alloc");
+    }
+    for (u32 i = 0; i < VIV_SOCK_MAX; i++) p->socktab->s[i].fd = -1;
+
+    u32 was    = pipe_fail_creates_for_test(1);
+    s64 failed = viv_pipe2_for_test(p, 0x40000ull, 0);
+    u32 left   = pipe_fail_creates_for_test(was);
+    int res_f  = viv_reserved_count(p);
+
+    int filled = 0;
+    while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) filled++;
+    s64 full   = viv_pipe2_for_test(p, 0x40000ull, 0);
+    int res_m  = viv_reserved_count(p);
+    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+
+    TEST_EXPECT_EQ(was, 0u, "premise: no pipe refusal was armed");
+    TEST_EXPECT_EQ(left, 0u, "premise: the armed refusal was the one this pipe2 met");
+    TEST_EXPECT_EQ(failed, -(s64)T_E_NFILE, "a pipe that cannot be made is ENFILE, not EMFILE");
+    TEST_EXPECT_EQ(res_f, 0, "and it holds no reserved number");
+    TEST_EXPECT_EQ(filled, PROC_HANDLE_MAX, "premise: the fill took every slot");
+    TEST_EXPECT_EQ(full, -(s64)T_E_MFILE, "control: a full table is EMFILE");
+    TEST_EXPECT_EQ(res_m, 0, "and it holds no reserved number either");
 }
 
 // close() of a reserved number, through the real dispatcher: the hook must not

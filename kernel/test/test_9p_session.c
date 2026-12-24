@@ -251,13 +251,14 @@ void test_9p_session_mutates_mark(void) {
     for (u32 i = 0; i < 2; i++) {
         struct p9_session s;
         TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "drive_session_open");
-        int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 5, 0, NULL, NULL);
+        u32 nf;
+        int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 0, NULL, NULL);
         TEST_ASSERT(len > 0, "a clone");
         p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
         int rlen = synth_rwalk_n(g_buf, sizeof(g_buf), t, 0);
         struct p9_dispatch_result r;
         TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "its Rwalk");
-        len = p9_session_send_lopen(&s, g_buf, sizeof(g_buf), 5, o[i].trunc ? 01002u : 2u);
+        len = p9_session_send_lopen(&s, g_buf, sizeof(g_buf), nf, o[i].trunc ? 01002u : 2u);
         TEST_ASSERT(len > 0, "a Tlopen");
         p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
         TEST_EXPECT_EQ((u64)p9_session_entry(&s, t)->mutates, (u64)o[i].trunc, o[i].what);
@@ -284,20 +285,21 @@ void test_9p_session_mutates_kinds(void) {
     struct p9_session s;
     TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "drive_session_open");
     u32 sz; u8 ty; u16 t1, t2;
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 5, 0, NULL, NULL);
+    u32 nf;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 0, NULL, NULL);
     TEST_ASSERT(len > 0, "a clone");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t1);
     int rlen = synth_rwalk_n(g_buf, sizeof(g_buf), t1, 0);
     struct p9_dispatch_result r;
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "its Rwalk");
     const u8 payload[] = { 'x' };
-    len = p9_session_send_write(&s, g_buf, sizeof(g_buf), 5, 0, 1, payload);
+    len = p9_session_send_write(&s, g_buf, sizeof(g_buf), nf, 0, 1, payload);
     TEST_ASSERT(len > 0, "a Twrite");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t1);
     TEST_ASSERT(p9_session_entry(&s, t1)->mutates, "is marked");
     rlen = synth_rwrite(g_buf, sizeof(g_buf), t1, 1);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "its Rwrite");
-    len = p9_session_send_read(&s, g_buf, sizeof(g_buf), 5, 0, 16);
+    len = p9_session_send_read(&s, g_buf, sizeof(g_buf), nf, 0, 16);
     TEST_ASSERT(len > 0, "a Tread");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t2);
     TEST_EXPECT_EQ((u64)t2, (u64)t1, "on the lowest free tag: the write's");
@@ -320,30 +322,35 @@ void test_9p_session_walk_reply_overcount(void) {
     for (u32 i = 0; i < sizeof(w) / sizeof(w[0]); i++) {
         struct p9_session s;
         TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "drive_session_open");
-        int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 5, w[i].nwname,
+        u32 nf;
+        int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, w[i].nwname,
                                        w[i].nwname ? g_wnames : NULL, w[i].nwname ? g_wlens : NULL);
         TEST_ASSERT(len > 0, "send_walk");
         p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
         int rlen = synth_rwalk_n(g_buf, sizeof(g_buf), t, w[i].nwqid);
         TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), w[i].rc, w[i].what);
-        TEST_EXPECT_EQ((u64)p9_session_fid_bound(&s, 5), (u64)w[i].binds, w[i].what);
+        TEST_EXPECT_EQ((u64)p9_session_fid_bound(&s, nf), (u64)w[i].binds, w[i].what);
     }
-    static const struct { u32 newfid; u16 nwqid; int rc; bool binds; const char *what; } g[] = {
-        { 5, 1, 0, true, "one name, one element" },
-        { 5, 0, 0, false, "one name, none: partial" },
-        { 5, 2, -1, false, "one name, two elements" },
-        { P9_NOFID, 2, -1, false, "a query, two elements" },
+    static const struct { bool query; u16 nwqid; int rc; bool binds; const char *what; } g[] = {
+        { false, 1, 0, true, "one name, one element" },
+        { false, 0, 0, false, "one name, none: partial" },
+        { false, 2, -1, false, "one name, two elements" },
+        { true, 2, -1, false, "a query, two elements" },
     };
     for (u32 i = 0; i < sizeof(g) / sizeof(g[0]); i++) {
         struct p9_session s;
         TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "drive_session_open");
-        int len = p9_session_send_walkgetattr(&s, g_buf, sizeof(g_buf), 0, g[i].newfid,
+        u32 nf = P9_NOFID;
+        int len = p9_session_send_walkgetattr(&s, g_buf, sizeof(g_buf), 0, true,
+                                              g[i].query ? NULL : &nf,
                                               P9_GETATTR_BASIC, 1, g_wnames, g_wlens);
         TEST_ASSERT(len > 0, "send_walkgetattr");
         p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
         int rlen = synth_rwga_n(g_buf, sizeof(g_buf), t, g[i].nwqid);
         TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), g[i].rc, g[i].what);
-        TEST_EXPECT_EQ((u64)p9_session_fid_bound(&s, 5), (u64)g[i].binds, g[i].what);
+        TEST_EXPECT_EQ((u64)p9_session_fid_bound(&s, nf), (u64)g[i].binds, g[i].what);
+        // A query takes no number, so fid_bound on it proves nothing: count.
+        TEST_EXPECT_EQ((u64)p9_session_n_bound_fids(&s), (u64)(1 + g[i].binds), g[i].what);
     }
     // A late reply under a flush, to either walk, for an owner that left and for
     // one that still waits. An over-count is absorbed ownerless and refused with an
@@ -356,10 +363,12 @@ void test_9p_session_walk_reply_overcount(void) {
             for (int owner = 0; owner < 2; owner++) {
                 struct p9_session s;
                 TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "drive_session_open");
+                u32 nf;
                 int len = attrs
-                    ? p9_session_send_walkgetattr(&s, g_buf, sizeof(g_buf), 0, 5,
+                    ? p9_session_send_walkgetattr(&s, g_buf, sizeof(g_buf), 0, true, &nf,
                                                   P9_GETATTR_BASIC, 1, g_wnames, g_wlens)
-                    : p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 5, 1, g_wnames, g_wlens);
+                    : p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf,
+                                           1, g_wnames, g_wlens);
                 TEST_ASSERT(len > 0, "send a walk");
                 p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
                 len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), t);
@@ -374,9 +383,9 @@ void test_9p_session_walk_reply_overcount(void) {
                     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0,
                                    "ownerless, it is absorbed");
                     TEST_EXPECT_EQ((u64)r.bound_new_fid,
-                                   late[l].binds ? (u64)5 : (u64)P9_NOFID, "and reports its bind");
+                                   late[l].binds ? (u64)nf : (u64)P9_NOFID, "and reports its bind");
                 }
-                TEST_EXPECT_EQ((u64)p9_session_fid_bound(&s, 5), (u64)late[l].binds,
+                TEST_EXPECT_EQ((u64)p9_session_fid_bound(&s, nf), (u64)late[l].binds,
                                "only a full walk binds");
             }
         }
@@ -388,24 +397,26 @@ void test_9p_session_walk_round_trip(void) {
     TEST_EXPECT_EQ(drive_session_open(&s, /*root_fid=*/0), 0, "drive_session_open");
     TEST_ASSERT(p9_session_is_open(&s), "session OPEN");
 
-    // Walk root → fid 5.
+    // Walk root -> a new fid: the lowest free slot, 1 beside root 0.
+    u32 nf = P9_NOFID;
     int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf),
-                                    /*src=*/0, /*new=*/5,
+                                    /*src=*/0, true, &nf,
                                     1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "send_walk(0→5, one name) ok");
+    TEST_ASSERT(len > 0, "send_walk(0->new, one name) ok");
+    TEST_EXPECT_EQ((u64)nf, (u64)1, "the walk takes the lowest free slot");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
     TEST_EXPECT_EQ((u64)ty, (u64)P9_TWALK, "Twalk type");
 
     // Before dispatch: new_fid NOT yet bound.
-    TEST_ASSERT(!p9_session_fid_bound(&s, 5), "new_fid not bound pre-dispatch");
+    TEST_ASSERT(!p9_session_fid_bound(&s, nf), "new_fid not bound pre-dispatch");
 
     // Synthesize Rwalk with single qid.
     len = synth_rwalk_single(g_buf, sizeof(g_buf), tag, P9_QTDIR, 1, 200);
     struct p9_dispatch_result r;
     int rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
     TEST_EXPECT_EQ(rc, 0, "dispatch Rwalk ok");
-    TEST_ASSERT(p9_session_fid_bound(&s, 5), "new_fid bound after Rwalk");
+    TEST_ASSERT(p9_session_fid_bound(&s, nf), "new_fid bound after Rwalk");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TWALK, "result kind = TWALK");
     TEST_EXPECT_EQ((u64)r.nwqid, (u64)1, "Rwalk nwqid round-trip");
     TEST_EXPECT_EQ(r.qids[0].path, (u64)200, "Rwalk qid[0].path round-trip");
@@ -423,35 +434,45 @@ void test_9p_session_walk_fid_full_no_latch(void) {
     TEST_EXPECT_EQ(drive_session_open(&s, /*root_fid=*/0), 0, "drive_session_open");
 
     // (a) SEND-time capacity pre-check: a full fid table fails the walk CLOSED
-    // here (clean -1, no server round-trip), not at dispatch.
-    size_t saved = s.n_bound_fids;
-    s.n_bound_fids = P9_SESSION_MAX_FIDS;
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 5, 1, g_wnames, g_wlens);
+    // here (clean -1, no server round-trip), not at dispatch. The fill is
+    // checked, since a table that stopped short also refuses a walk that did
+    // not grow it first.
+    TEST_EXPECT_EQ((u64)p9_session_fill_fids_for_test(&s, P9_SESSION_FIDS_MAX),
+                   (u64)P9_SESSION_FIDS_MAX, "the table is filled to its cap");
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf,
+                                   1, g_wnames, g_wlens);
     TEST_ASSERT(len < 0, "send_walk fails closed when the fid table is full");
-    s.n_bound_fids = saved;
 
     // (b) A walk takes the table's last slot, a peer's walk arrives while it
     // waits for its Rwalk, and the Rwalk then binds.
-    s.n_bound_fids = P9_SESSION_MAX_FIDS - 1;
-    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 6, 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "send_walk(0->6) takes the last slot");
+    const u32 last = P9_SESSION_FIDS_MAX - 1;
+    TEST_EXPECT_EQ(p9_session_free_fid_for_test(&s, last), 0, "the last slot is freed");
+    TEST_EXPECT_EQ((u64)p9_session_fid_room(&s, true), (u64)P9_SLOT_FREE,
+                   "one slot is free for the walk");
+    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
+    TEST_ASSERT(len > 0, "send_walk takes the last slot");
+    TEST_EXPECT_EQ((u64)nf, (u64)last, "the only free number");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
     TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), (u64)1,
                    "the walk holds a reserved slot");
-    int peer = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 7, 1, g_wnames, g_wlens);
+    u32 pf = P9_NOFID;
+    int peer = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &pf,
+                                    1, g_wnames, g_wlens);
     TEST_ASSERT(peer < 0, "a peer's walk cannot take the reserved slot");
     len = synth_rwalk_single(g_buf, sizeof(g_buf), tag, P9_QTDIR, 1, 200);
     struct p9_dispatch_result r;
     int rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
     TEST_EXPECT_EQ(rc, 0, "dispatch Rwalk ok");
     TEST_ASSERT(!r.is_error, "the Rwalk binds into the reserved slot: no EIO");
-    TEST_EXPECT_EQ((u64)r.bound_new_fid, (u64)6, "the bind is reported");
-    TEST_ASSERT(p9_session_fid_bound(&s, 6), "fid 6 bound");
+    TEST_EXPECT_EQ((u64)r.bound_new_fid, (u64)nf, "the bind is reported");
+    TEST_ASSERT(p9_session_fid_bound(&s, nf), "the walked fid bound");
     TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), (u64)0,
                    "the reservation became the bind");
-    TEST_EXPECT_EQ((u64)p9_session_n_bound_fids(&s), (u64)P9_SESSION_MAX_FIDS,
+    TEST_EXPECT_EQ((u64)p9_session_n_bound_fids(&s), (u64)P9_SESSION_FIDS_MAX,
                    "the table is exactly full, never over");
+    p9_session_destroy(&s);
 }
 
 // A Tclunk keeps its fid's slot until its reply, so taking back a Tclunk that
@@ -461,26 +482,31 @@ void test_9p_session_walk_fid_full_no_latch(void) {
 void test_9p_session_clunk_retract_after_peer_fill(void) {
     struct p9_session s;
     TEST_EXPECT_EQ(drive_session_open(&s, /*root_fid=*/0), 0, "drive_session_open");
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 5, 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "send_walk(0->5)");
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
+    TEST_ASSERT(len > 0, "send_walk(0->new)");
     u32 sz; u8 ty; u16 wt;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &wt);
     len = synth_rwalk_single(g_buf, sizeof(g_buf), wt, P9_QTFILE, 1, 201);
     struct p9_dispatch_result r;
-    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r), 0, "Rwalk binds 5");
+    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r), 0, "Rwalk binds it");
 
     // The sender builds its Tclunk, then parks on back-pressure.
-    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 5);
-    TEST_ASSERT(len > 0, "send_clunk(5)");
+    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), nf, true);
+    TEST_ASSERT(len > 0, "send_clunk(walked fid)");
     u16 ct;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &ct);
-    TEST_ASSERT(!p9_session_fid_bound(&s, 5), "the build unbound the fid");
+    TEST_ASSERT(!p9_session_fid_bound(&s, nf), "the build unbound the fid");
     TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), (u64)1,
                    "the Tclunk keeps its fid's slot");
 
-    // Peers bind every slot they can get meanwhile.
-    s.n_bound_fids = P9_SESSION_MAX_FIDS - 1;
-    int plen = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 9, 1, g_wnames, g_wlens);
+    // Peers bind every slot they can get meanwhile: every slot but the one
+    // the Tclunk keeps, which the fill counts and never takes.
+    TEST_EXPECT_EQ((u64)p9_session_fill_fids_for_test(&s, P9_SESSION_FIDS_MAX),
+                   (u64)P9_SESSION_FIDS_MAX, "peers fill the table to its cap");
+    u32 pf = P9_NOFID;
+    int plen = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &pf,
+                                    1, g_wnames, g_wlens);
     if (plen > 0) {
         u16 pt;
         p9_peek_header(g_buf, (size_t)plen, &sz, &ty, &pt);
@@ -491,7 +517,7 @@ void test_9p_session_clunk_retract_after_peer_fill(void) {
     // The sender dies while parked: its Tclunk never reached the wire.
     TEST_EXPECT_EQ(p9_session_retract_unsent(&s, ct), 0,
                    "the take-back re-binds the fid");
-    TEST_ASSERT(p9_session_fid_bound(&s, 5), "fid 5 bound again, for the closer");
+    TEST_ASSERT(p9_session_fid_bound(&s, nf), "the fid bound again, for the closer");
     TEST_ASSERT(plen < 0, "no peer took the slot the Tclunk kept");
     TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), (u64)0, "no reservation left");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "the tag is free");
@@ -510,8 +536,9 @@ void test_9p_session_flushed_walk_late_reply_binds(void) {
     u32 sz; u8 ty;
     struct p9_dispatch_result r;
 
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 8, 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "send_walk(0->8)");
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
+    TEST_ASSERT(len > 0, "send_walk(0->new)");
     u16 t;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
     len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), t);
@@ -522,8 +549,8 @@ void test_9p_session_flushed_walk_late_reply_binds(void) {
     int rlen = synth_rwalk_single(g_buf, sizeof(g_buf), t, P9_QTFILE, 1, 203);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0,
                    "late Rwalk absorbed");
-    TEST_EXPECT_EQ((u64)r.bound_new_fid, (u64)8, "the late bind is reported");
-    TEST_ASSERT(p9_session_fid_bound(&s, 8), "the late Rwalk bound fid 8");
+    TEST_EXPECT_EQ((u64)r.bound_new_fid, (u64)nf, "the late bind is reported");
+    TEST_ASSERT(p9_session_fid_bound(&s, nf), "the late Rwalk bound the walk's fid");
     TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), (u64)0,
                    "into the walk's reserved slot");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)2,
@@ -539,20 +566,21 @@ void test_9p_session_flushed_walk_late_reply_binds(void) {
     rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFLUSH, ft, NULL, 0);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rflush");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "the Rflush frees both tags");
-    TEST_ASSERT(p9_session_fid_bound(&s, 8), "fid 8 stays bound for its clunk");
+    TEST_ASSERT(p9_session_fid_bound(&s, nf), "the fid stays bound for its clunk");
 
     // A late Rlerror binds nothing; the Rflush releases the reservation.
-    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 9, 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "send_walk(0->9)");
+    u32 nf2 = P9_NOFID;
+    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf2, 1, g_wnames, g_wlens);
+    TEST_ASSERT(len > 0, "send_walk(0->second)");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
     len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), t);
-    TEST_ASSERT(len > 0, "send_flush(walk 9)");
+    TEST_ASSERT(len > 0, "send_flush(second walk)");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &ft);
     rlen = synth_rlerror(g_buf, sizeof(g_buf), t, 2);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0,
                    "late Rlerror absorbed");
     TEST_EXPECT_EQ((u64)r.bound_new_fid, (u64)P9_NOFID, "an Rlerror binds nothing");
-    TEST_ASSERT(!p9_session_fid_bound(&s, 9), "fid 9 not bound");
+    TEST_ASSERT(!p9_session_fid_bound(&s, nf2), "the second walk's fid not bound");
     TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), (u64)1,
                    "the walk keeps its reservation until the Rflush");
     rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFLUSH, ft, NULL, 0);
@@ -573,8 +601,9 @@ void test_9p_session_flushed_reply_honoured_for_waiting_owner(void) {
     u32 sz; u8 ty;
     struct p9_dispatch_result r;
 
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 10, 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "send_walk(0->10)");
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
+    TEST_ASSERT(len > 0, "send_walk(0->new)");
     u16 t;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
     int rlen = synth_rwalk_single(g_buf, sizeof(g_buf), t, P9_QTFILE, 1, 204);
@@ -591,8 +620,8 @@ void test_9p_session_flushed_reply_honoured_for_waiting_owner(void) {
                    "the Rwalk that beat the Rflush is honoured");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TWALK, "as the walk it answers");
     TEST_EXPECT_EQ((u64)r.nwqid, (u64)1, "its qids are reported");
-    TEST_EXPECT_EQ((u64)r.bound_new_fid, (u64)10, "and its bind");
-    TEST_ASSERT(p9_session_fid_bound(&s, 10), "fid 10 bound");
+    TEST_EXPECT_EQ((u64)r.bound_new_fid, (u64)nf, "and its bind");
+    TEST_ASSERT(p9_session_fid_bound(&s, nf), "the walked fid bound");
     TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), (u64)0, "into its reserved slot");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)2,
                    "the walk's tag stays reserved until the Rflush");
@@ -607,11 +636,11 @@ void test_9p_session_flushed_reply_honoured_for_waiting_owner(void) {
     rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFLUSH, ft, NULL, 0);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rflush");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "the Rflush frees both tags");
-    TEST_ASSERT(p9_session_fid_bound(&s, 10), "fid 10 stays bound");
+    TEST_ASSERT(p9_session_fid_bound(&s, nf), "the walked fid stays bound");
 
     // An error reply is honoured too: the call fails with the server's errno.
-    len = p9_session_send_read(&s, g_buf, sizeof(g_buf), 10, 0, 16);
-    TEST_ASSERT(len > 0, "send_read(10)");
+    len = p9_session_send_read(&s, g_buf, sizeof(g_buf), nf, 0, 16);
+    TEST_ASSERT(len > 0, "send_read(walked fid)");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
     len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), t);
     TEST_ASSERT(len > 0, "send_flush(read)");
@@ -642,14 +671,15 @@ void test_9p_session_flush_retract_restores_live_op(void) {
     u16 t;
     struct p9_dispatch_result r;
 
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 12, 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "send_walk(0->12)");
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
+    TEST_ASSERT(len > 0, "send_walk(0->new)");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
     int rlen = synth_rwalk_single(g_buf, sizeof(g_buf), t, P9_QTFILE, 1, 205);
-    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "fid 12 bound");
+    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "the walked fid bound");
 
-    len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), 12, 0);
-    TEST_ASSERT(len > 0, "send_fsync(12)");
+    len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), nf, 0);
+    TEST_ASSERT(len > 0, "send_fsync(walked fid)");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
     p9_session_flush_retract(&s, t);
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)1, "no-op before any flush");
@@ -659,7 +689,7 @@ void test_9p_session_flush_retract_restores_live_op(void) {
 
     p9_session_flush_retract(&s, t);
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)1, "the flush's tag is freed");
-    TEST_ASSERT(p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 12) < 0,
+    TEST_ASSERT(p9_session_send_clunk(&s, g_buf, sizeof(g_buf), nf, true) < 0,
                 "the op is live again: a clunk of its fid is refused");
 
     rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFSYNC, t, NULL, 0);
@@ -667,7 +697,7 @@ void test_9p_session_flush_retract_restores_live_op(void) {
                    "its reply completes it");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TFSYNC, "as the fsync");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "and frees its tag");
-    TEST_ASSERT(p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 12) > 0,
+    TEST_ASSERT(p9_session_send_clunk(&s, g_buf, sizeof(g_buf), nf, true) > 0,
                 "then the clunk builds");
 
     p9_session_destroy(&s);
@@ -685,55 +715,57 @@ void test_9p_session_flush_owner_waits_keeps_fid_live(void) {
     u16 t, ft, ct;
     struct p9_dispatch_result r;
 
-    for (u32 fid = 14; fid <= 15; fid++) {
-        int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, fid, 1, g_wnames, g_wlens);
+    u32 fids[2];
+    for (u32 i = 0; i < 2; i++) {
+        int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &fids[i],
+                                       1, g_wnames, g_wlens);
         TEST_ASSERT(len > 0, "send_walk");
         p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
-        int rlen = synth_rwalk_single(g_buf, sizeof(g_buf), t, P9_QTFILE, 1, 206 + fid);
+        int rlen = synth_rwalk_single(g_buf, sizeof(g_buf), t, P9_QTFILE, 1, 220 + i);
         TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "fid bound");
     }
 
     // The owner waits, and its reply beats the Rflush.
-    int len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), 14, 0);
-    TEST_ASSERT(len > 0, "send_fsync(14)");
+    int len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), fids[0], 0);
+    TEST_ASSERT(len > 0, "send_fsync(first)");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
     len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), t);
-    TEST_ASSERT(len > 0, "send_flush(fsync 14)");
+    TEST_ASSERT(len > 0, "send_flush(fsync first)");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &ft);
     p9_session_flush_owner_waits(&s, t, true);
-    TEST_ASSERT(p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 14) < 0,
+    TEST_ASSERT(p9_session_send_clunk(&s, g_buf, sizeof(g_buf), fids[0], true) < 0,
                 "while its owner waits, a clunk of its fid is refused");
     int rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFSYNC, t, NULL, 0);
     TEST_EXPECT_EQ(p9_session_dispatch_flushed_rmsg(&s, g_buf, (size_t)rlen, &r), 0,
                    "the Rfsync that beat the Rflush is honoured");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)2, "its tag stays reserved");
-    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 14);
+    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), fids[0], true);
     TEST_ASSERT(len > 0, "the op has acted: the clunk builds");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &ct);
     rlen = synth_rclunk(g_buf, sizeof(g_buf), ct);
-    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rclunk 14");
+    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rclunk first");
     rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFLUSH, ft, NULL, 0);
-    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rflush 14");
+    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rflush first");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "all tags free");
 
     // The owner dies in the wait.
-    len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), 15, 0);
-    TEST_ASSERT(len > 0, "send_fsync(15)");
+    len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), fids[1], 0);
+    TEST_ASSERT(len > 0, "send_fsync(second)");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
     len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), t);
-    TEST_ASSERT(len > 0, "send_flush(fsync 15)");
+    TEST_ASSERT(len > 0, "send_flush(fsync second)");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &ft);
     p9_session_flush_owner_waits(&s, t, true);
-    TEST_ASSERT(p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 15) < 0,
+    TEST_ASSERT(p9_session_send_clunk(&s, g_buf, sizeof(g_buf), fids[1], true) < 0,
                 "refused while its owner waits");
     p9_session_flush_owner_waits(&s, t, false);
-    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 15);
+    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), fids[1], true);
     TEST_ASSERT(len > 0, "its owner gone, the clunk builds before the Rflush");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &ct);
     rlen = synth_rclunk(g_buf, sizeof(g_buf), ct);
-    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rclunk 15");
+    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rclunk second");
     rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFLUSH, ft, NULL, 0);
-    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rflush 15");
+    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rflush second");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "all reclaimed");
 
     p9_session_destroy(&s);
@@ -742,18 +774,19 @@ void test_9p_session_flush_owner_waits_keeps_fid_live(void) {
 void test_9p_session_clunk_round_trip(void) {
     static struct p9_session s;      // under the 8192-byte frame bound
     drive_session_open(&s, /*root_fid=*/0);
-    // Walk + bind fid 7.
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 7, 1, g_wnames, g_wlens);
+    // Walk + bind a fid.
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
     len = synth_rwalk_single(g_buf, sizeof(g_buf), tag, P9_QTFILE, 1, 300);
     struct p9_dispatch_result r;
     p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
-    TEST_ASSERT(p9_session_fid_bound(&s, 7), "fid 7 bound after walk");
+    TEST_ASSERT(p9_session_fid_bound(&s, nf), "the fid bound after walk");
 
-    // Clunk fid 7.
-    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 7);
-    TEST_ASSERT(len > 0, "send_clunk(7) ok");
+    // Clunk it.
+    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), nf, true);
+    TEST_ASSERT(len > 0, "send_clunk ok");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
     TEST_EXPECT_EQ((u64)ty, (u64)P9_TCLUNK, "Tclunk type");
 
@@ -763,7 +796,12 @@ void test_9p_session_clunk_round_trip(void) {
     int rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r2);
     TEST_EXPECT_EQ(rc, 0, "dispatch Rclunk ok");
     TEST_EXPECT_EQ((u64)r2.kind, (u64)P9_TCLUNK, "result kind = TCLUNK");
-    TEST_ASSERT(!p9_session_fid_bound(&s, 7), "fid 7 unbound after Rclunk");
+    TEST_ASSERT(!p9_session_fid_bound(&s, nf), "the fid unbound after Rclunk");
+    // The Rclunk frees the number: it is the lowest free again.
+    u32 again = P9_NOFID;
+    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &again, 1, g_wnames, g_wlens);
+    TEST_ASSERT(len > 0, "a walk after the Rclunk");
+    TEST_EXPECT_EQ((u64)again, (u64)nf, "takes the clunked number again");
 }
 
 // Verifies Send-time unbind discipline: as soon as Tclunk is sent, fid
@@ -771,22 +809,30 @@ void test_9p_session_clunk_round_trip(void) {
 void test_9p_session_clunk_send_time_unbinds(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 9, 1, g_wnames, g_wlens);
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
     len = synth_rwalk_single(g_buf, sizeof(g_buf), tag, P9_QTFILE, 1, 0);
     struct p9_dispatch_result r;
     p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
 
-    // Send_clunk on 9 — Send-time unbinds.
-    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 9);
-    TEST_ASSERT(len > 0, "send_clunk(9) accepted");
-    TEST_ASSERT(!p9_session_fid_bound(&s, 9), "fid 9 unbound at Send-time of Tclunk");
+    // Send_clunk on the fid -- Send-time unbinds.
+    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), nf, true);
+    TEST_ASSERT(len > 0, "send_clunk accepted");
+    TEST_ASSERT(!p9_session_fid_bound(&s, nf), "fid unbound at Send-time of Tclunk");
 
-    // Now attempt send_walk from 9 (which is no longer bound). Should fail.
+    // Now attempt send_walk from it (no longer bound). Should fail.
+    u32 nf2 = P9_NOFID;
     int len2 = p9_session_send_walk(&s, g_buf + len, sizeof(g_buf) - len,
-                                     9, 11, 1, g_wnames, g_wlens);
+                                     nf, true, &nf2, 1, g_wnames, g_wlens);
     TEST_EXPECT_EQ(len2, -1, "send_walk from unbound (post Tclunk) refused");
+    // Unbound is not free: the server may hold the fid until its Rclunk, so
+    // a walk from the root meanwhile is handed another number.
+    len2 = p9_session_send_walk(&s, g_buf + len, sizeof(g_buf) - len,
+                                0, true, &nf2, 1, g_wnames, g_wlens);
+    TEST_ASSERT(len2 > 0, "a walk from the root while the Tclunk is out");
+    TEST_ASSERT(nf2 != nf, "is not handed the clunked number");
 }
 
 // =============================================================================
@@ -797,8 +843,9 @@ void test_9p_session_clunk_send_time_unbinds(void) {
 void test_9p_session_dispatch_rlerror(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    // Walk for fid 3.
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 3, 1, g_wnames, g_wlens);
+    // Walk for a new fid.
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
 
@@ -809,8 +856,8 @@ void test_9p_session_dispatch_rlerror(void) {
     TEST_EXPECT_EQ(rc, 0, "dispatch Rlerror ok");
     TEST_ASSERT(r.is_error, "result.is_error = true");
     TEST_EXPECT_EQ((u64)r.ecode, (u64)2, "Rlerror ecode = ENOENT");
-    // fid 3 should NOT be bound (walk failed).
-    TEST_ASSERT(!p9_session_fid_bound(&s, 3), "fid not bound on Rlerror for Twalk");
+    // The new fid should NOT be bound (walk failed).
+    TEST_ASSERT(!p9_session_fid_bound(&s, nf), "fid not bound on Rlerror for Twalk");
     // Outstanding cleared.
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "inflight cleared after Rlerror");
 }
@@ -819,59 +866,76 @@ void test_9p_session_dispatch_rlerror(void) {
 // Send-time precondition rejection paths (spec's buggy-cfg shapes).
 // =============================================================================
 
+// The session picks a walk's number, so "a walk naming the root" cannot be
+// asked for any more: the rule is that the root's number is never handed out.
+// A root above slot 0 puts a free slot on each side of it.
 void test_9p_session_walk_to_root_refused(void) {
     struct p9_session s;
-    drive_session_open(&s, /*root_fid=*/0);
-    int rc = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, /*new=*/0, 1, g_wnames, g_wlens);
-    TEST_EXPECT_EQ(rc, -1, "walk targeting root fid refused");
+    TEST_EXPECT_EQ(drive_session_open(&s, /*root_fid=*/1), 0, "drive_session_open(root 1)");
+    u32 a = P9_NOFID, b = P9_NOFID;
+    int rc = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 1, true, &a, 1, g_wnames, g_wlens);
+    TEST_ASSERT(rc > 0, "first walk");
+    TEST_EXPECT_EQ((u64)a, (u64)0, "takes the free slot below the root");
+    rc = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 1, true, &b, 1, g_wnames, g_wlens);
+    TEST_ASSERT(rc > 0, "second walk");
+    TEST_EXPECT_EQ((u64)b, (u64)2, "skips the root's number");
 }
 
+// The session picks a walk's number, so a walk can no longer name a bound
+// fid: the rule is that a bound fid's number is never handed out again.
 void test_9p_session_walk_to_bound_fid_refused(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    // Walk + bind fid 4.
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 4, 1, g_wnames, g_wlens);
+    // Walk + bind a fid.
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
     len = synth_rwalk_single(g_buf, sizeof(g_buf), tag, P9_QTFILE, 1, 0);
     struct p9_dispatch_result r;
     p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
-    TEST_ASSERT(p9_session_fid_bound(&s, 4), "fid 4 bound");
-    // Walk targeting already-bound fid refused.
-    int rc = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, /*new=*/4, 1, g_wnames, g_wlens);
-    TEST_EXPECT_EQ(rc, -1, "walk to already-bound fid refused");
+    TEST_ASSERT(p9_session_fid_bound(&s, nf), "the fid bound");
+    // The next walk is handed the next free number, not the bound one.
+    u32 nf2 = P9_NOFID;
+    int rc = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf2, 1, g_wnames, g_wlens);
+    TEST_ASSERT(rc > 0, "a second walk");
+    TEST_ASSERT(nf2 != nf, "is not handed the bound fid's number");
+    TEST_EXPECT_EQ((u64)nf2, (u64)(nf + 1), "but the lowest free one");
 }
 
 void test_9p_session_walk_from_unbound_fid_refused(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
+    u32 nf = P9_NOFID;
     int rc = p9_session_send_walk(&s, g_buf, sizeof(g_buf),
-                                   /*src=*/99 /*not bound*/, /*new=*/2, 1, g_wnames, g_wlens);
+                                   /*src=*/99 /*not bound*/, true, &nf, 1, g_wnames, g_wlens);
     TEST_EXPECT_EQ(rc, -1, "walk from unbound src refused");
 }
 
 void test_9p_session_clunk_root_refused(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    int rc = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 0 /*root*/);
+    int rc = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 0 /*root*/, true);
     TEST_EXPECT_EQ(rc, -1, "clunk on root refused");
 }
 
 void test_9p_session_clunk_with_inflight_on_fid_refused(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    // Walk → bind fid 6.
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 6, 1, g_wnames, g_wlens);
+    // Walk -> bind a fid.
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
     len = synth_rwalk_single(g_buf, sizeof(g_buf), tag, P9_QTFILE, 1, 0);
     struct p9_dispatch_result r;
     p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
-    // Issue another walk that uses fid 6 as src — leaves an in-flight op on 6.
-    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 6, 12, 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "second walk from 6 ok");
-    // Now attempt clunk on 6 — refused because of in-flight op on 6.
-    int rc = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 6);
+    // Issue another walk that uses it as src -- leaves an in-flight op on it.
+    u32 nf2 = P9_NOFID;
+    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), nf, true, &nf2, 1, g_wnames, g_wlens);
+    TEST_ASSERT(len > 0, "second walk from the fid ok");
+    // Now attempt clunk on it -- refused because of the in-flight op on it.
+    int rc = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), nf, true);
     TEST_EXPECT_EQ(rc, -1, "clunk with in-flight op on same fid refused");
 }
 
@@ -880,21 +944,23 @@ void test_9p_session_clunk_with_inflight_on_fid_refused(void) {
 void test_9p_session_fid_after_clunk_refused(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    // Walk + bind fid 8.
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 8, 1, g_wnames, g_wlens);
+    // Walk + bind a fid.
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
     len = synth_rwalk_single(g_buf, sizeof(g_buf), tag, P9_QTFILE, 1, 0);
     struct p9_dispatch_result r;
     p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
-    // Clunk + dispatch Rclunk → fid fully released.
-    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 8);
+    // Clunk + dispatch Rclunk -> fid fully released.
+    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), nf, true);
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
     len = synth_rclunk(g_buf, sizeof(g_buf), tag);
     p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
-    TEST_ASSERT(!p9_session_fid_bound(&s, 8), "fid 8 fully clunked");
-    // Subsequent walk from 8 → refused.
-    int rc = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 8, 10, 1, g_wnames, g_wlens);
+    TEST_ASSERT(!p9_session_fid_bound(&s, nf), "the fid fully clunked");
+    // Subsequent walk from it -> refused.
+    u32 nf2 = P9_NOFID;
+    int rc = p9_session_send_walk(&s, g_buf, sizeof(g_buf), nf, true, &nf2, 1, g_wnames, g_wlens);
     TEST_EXPECT_EQ(rc, -1, "send_walk from post-clunk fid refused (I-11 fid-after-clunk)");
 }
 
@@ -916,7 +982,8 @@ void test_9p_session_dispatch_wrong_type_rejected(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
     // Send Twalk; dispatch a synthesized Rclunk under the SAME tag.
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 2, 1, g_wnames, g_wlens);
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
     len = synth_rclunk(g_buf, sizeof(g_buf), tag);
@@ -933,7 +1000,8 @@ void test_9p_session_close_with_inflight_refused(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
     // Issue a walk to get an inflight op.
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 13, 1, g_wnames, g_wlens);
+    u32 nf = P9_NOFID;
+    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
     TEST_ASSERT(len > 0, "walk ok");
     int rc = p9_session_close(&s);
     TEST_EXPECT_EQ(rc, -1, "close with inflight refused");
@@ -943,7 +1011,8 @@ void test_9p_session_state_gate_send_walk_before_open(void) {
     struct p9_session s;
     p9_session_init(&s, 0, 8192);
     // In INIT state: send_walk refused.
-    int rc = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 1, 1, g_wnames, g_wlens);
+    u32 nf = P9_NOFID;
+    int rc = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
     TEST_EXPECT_EQ(rc, -1, "send_walk in INIT state refused");
     // Drive to VERSIONED.
     int len = p9_session_send_version(&s, g_buf, sizeof(g_buf), NULL, 0);
@@ -952,7 +1021,7 @@ void test_9p_session_state_gate_send_walk_before_open(void) {
     struct p9_dispatch_result r;
     p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
     // Still refused in VERSIONED.
-    rc = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 1, 1, g_wnames, g_wlens);
+    rc = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
     TEST_EXPECT_EQ(rc, -1, "send_walk in VERSIONED state refused");
 }
 
@@ -991,11 +1060,12 @@ static int synth_rwrite(u8 *out, size_t cap, u16 tag, u32 count) {
     return synth_rmsg(out, cap, P9_RWRITE, tag, body, sizeof(body));
 }
 
-// Walk root → new_fid + dispatch Rwalk, leaving new_fid bound + ready
-// for IO. Returns 0 on success, -1 on failure.
-static int walk_to(struct p9_session *s, u32 new_fid) {
+// Walk root -> a new fid + dispatch Rwalk, leaving the fid the session
+// picked bound + ready for IO, its number in *new_fid. Returns 0 on success,
+// -1 on failure.
+static int walk_to(struct p9_session *s, u32 *new_fid) {
     int len = p9_session_send_walk(s, g_buf, sizeof(g_buf),
-                                    /*src=*/s->root_fid, new_fid,
+                                    /*src=*/s->root_fid, true, new_fid,
                                     1, g_wnames, g_wlens);
     if (len < 0) return -1;
     u32 sz; u8 ty; u16 tag;
@@ -1009,9 +1079,10 @@ static int walk_to(struct p9_session *s, u32 new_fid) {
 void test_9p_session_lopen_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, /*root_fid=*/0);
-    TEST_EXPECT_EQ(walk_to(&s, 11), 0, "walk to fid 11");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
-    int len = p9_session_send_lopen(&s, g_buf, sizeof(g_buf), 11, /*flags=*/0);
+    int len = p9_session_send_lopen(&s, g_buf, sizeof(g_buf), fid, /*flags=*/0);
     TEST_ASSERT(len > 0, "send_lopen ok");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
@@ -1028,18 +1099,19 @@ void test_9p_session_lopen_round_trip(void) {
     TEST_EXPECT_EQ(r.open_qid.path, (u64)555,        "Rlopen qid.path");
     TEST_EXPECT_EQ((u64)r.open_iounit, (u64)4096,    "Rlopen iounit");
     // Fid stays bound.
-    TEST_ASSERT(p9_session_fid_bound(&s, 11),        "fid 11 still bound after Rlopen");
+    TEST_ASSERT(p9_session_fid_bound(&s, fid),        "the fid still bound after Rlopen");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "no inflight post-dispatch");
 }
 
 void test_9p_session_lcreate_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 12), 0, "walk to fid 12 (parent dir)");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid (parent dir)");
 
     const u8 name[] = {'n','e','w'};
     int len = p9_session_send_lcreate(&s, g_buf, sizeof(g_buf),
-                                       12, name, sizeof(name),
+                                       fid, name, sizeof(name),
                                        /*flags=*/0x42u, /*mode=*/0644u, /*gid=*/0);
     TEST_ASSERT(len > 0, "send_lcreate ok");
     u32 sz; u8 ty; u16 tag;
@@ -1053,16 +1125,17 @@ void test_9p_session_lcreate_round_trip(void) {
     TEST_EXPECT_EQ(rc, 0,                            "dispatch Rlcreate ok");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TLCREATE,    "result kind = TLCREATE");
     TEST_EXPECT_EQ(r.open_qid.path, (u64)777,        "Rlcreate qid.path");
-    TEST_ASSERT(p9_session_fid_bound(&s, 12),        "fid 12 still bound (now to new file)");
+    TEST_ASSERT(p9_session_fid_bound(&s, fid),        "the fid still bound (now to new file)");
 }
 
 void test_9p_session_read_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 13), 0, "walk to fid 13");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     int len = p9_session_send_read(&s, g_buf, sizeof(g_buf),
-                                    13, /*offset=*/0, /*count=*/256);
+                                    fid, /*offset=*/0, /*count=*/256);
     TEST_ASSERT(len > 0, "send_read ok");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
@@ -1084,11 +1157,12 @@ void test_9p_session_read_round_trip(void) {
 void test_9p_session_write_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 14), 0, "walk to fid 14");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     const u8 payload[] = {'b','y','t','e','s'};
     int len = p9_session_send_write(&s, g_buf, sizeof(g_buf),
-                                     14, /*offset=*/0,
+                                     fid, /*offset=*/0,
                                      (u32)sizeof(payload), payload);
     TEST_ASSERT(len > 0, "send_write ok");
     u32 sz; u8 ty; u16 tag;
@@ -1107,14 +1181,15 @@ void test_9p_session_write_round_trip(void) {
 void test_9p_session_lopen_with_inflight_on_fid_refused(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 15), 0, "walk to fid 15");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     // First lopen: accepted.
-    int len = p9_session_send_lopen(&s, g_buf, sizeof(g_buf), 15, 0);
+    int len = p9_session_send_lopen(&s, g_buf, sizeof(g_buf), fid, 0);
     TEST_ASSERT(len > 0, "first lopen accepted");
 
     // Second lopen on same fid while first is in flight: refused.
-    int rc = p9_session_send_lopen(&s, g_buf, sizeof(g_buf), 15, 0);
+    int rc = p9_session_send_lopen(&s, g_buf, sizeof(g_buf), fid, 0);
     TEST_EXPECT_EQ(rc, -1, "concurrent lopen on same fid refused");
 }
 
@@ -1122,16 +1197,17 @@ void test_9p_session_lopen_with_inflight_on_fid_refused(void) {
 void test_9p_session_read_permits_concurrent(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 16), 0, "walk to fid 16");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     int len1 = p9_session_send_read(&s, g_buf, sizeof(g_buf),
-                                     16, /*offset=*/0, /*count=*/256);
+                                     fid, /*offset=*/0, /*count=*/256);
     TEST_ASSERT(len1 > 0, "first read accepted");
 
     // Need separate buffer for the second message (g_buf is shared).
     static u8 buf2[1024];
     int len2 = p9_session_send_read(&s, buf2, sizeof(buf2),
-                                     16, /*offset=*/256, /*count=*/256);
+                                     fid, /*offset=*/256, /*count=*/256);
     TEST_ASSERT(len2 > 0, "concurrent read on same fid accepted");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)2, "two reads inflight");
 }
@@ -1235,10 +1311,11 @@ static int synth_rfsync(u8 *out, size_t cap, u16 tag) {
 void test_9p_session_getattr_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, /*root_fid=*/0);
-    TEST_EXPECT_EQ(walk_to(&s, 30), 0, "walk to fid 30");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     int len = p9_session_send_getattr(&s, g_buf, sizeof(g_buf),
-                                       30, P9_GETATTR_BASIC);
+                                       fid, P9_GETATTR_BASIC);
     TEST_ASSERT(len > 0, "send_getattr ok");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
@@ -1258,13 +1335,14 @@ void test_9p_session_getattr_round_trip(void) {
 void test_9p_session_setattr_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 31), 0, "walk to fid 31");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     struct p9_setattr sa = {
         .valid = P9_SETATTR_MODE,
         .mode  = 0755u,
     };
-    int len = p9_session_send_setattr(&s, g_buf, sizeof(g_buf), 31, &sa);
+    int len = p9_session_send_setattr(&s, g_buf, sizeof(g_buf), fid, &sa);
     TEST_ASSERT(len > 0, "send_setattr ok");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
@@ -1275,16 +1353,17 @@ void test_9p_session_setattr_round_trip(void) {
     int rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
     TEST_EXPECT_EQ(rc, 0,                          "dispatch Rsetattr ok");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TSETATTR,  "result kind = TSETATTR");
-    TEST_ASSERT(p9_session_fid_bound(&s, 31),      "fid 31 still bound after Rsetattr");
+    TEST_ASSERT(p9_session_fid_bound(&s, fid),      "the fid still bound after Rsetattr");
 }
 
 void test_9p_session_readdir_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 32), 0, "walk to fid 32");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     int len = p9_session_send_readdir(&s, g_buf, sizeof(g_buf),
-                                       32, /*offset*/ 0, /*count*/ 4096);
+                                       fid, /*offset*/ 0, /*count*/ 4096);
     TEST_ASSERT(len > 0, "send_readdir ok");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
@@ -1325,9 +1404,10 @@ void test_9p_session_readdir_round_trip(void) {
 void test_9p_session_statfs_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 33), 0, "walk to fid 33");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
-    int len = p9_session_send_statfs(&s, g_buf, sizeof(g_buf), 33);
+    int len = p9_session_send_statfs(&s, g_buf, sizeof(g_buf), fid);
     TEST_ASSERT(len > 0, "send_statfs ok");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
@@ -1349,9 +1429,10 @@ void test_9p_session_statfs_round_trip(void) {
 void test_9p_session_weft_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 34), 0, "walk to fid 34");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
-    int len = p9_session_send_weft(&s, g_buf, sizeof(g_buf), 34);
+    int len = p9_session_send_weft(&s, g_buf, sizeof(g_buf), fid);
     TEST_ASSERT(len > 0, "send_weft ok");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
@@ -1378,9 +1459,10 @@ void test_9p_session_weft_round_trip(void) {
 void test_9p_session_weftio_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 34), 0, "walk to fid 34");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
-    int len = p9_session_send_weftio(&s, g_buf, sizeof(g_buf), 34,
+    int len = p9_session_send_weftio(&s, g_buf, sizeof(g_buf), fid,
                                      /*off=*/0x200u, /*len=*/0x1000u, WEFT_DIR_WRITE);
     TEST_ASSERT(len > 0, "send_weftio ok");
     u32 sz; u8 ty; u16 tag;
@@ -1399,10 +1481,11 @@ void test_9p_session_weftio_round_trip(void) {
 void test_9p_session_fsync_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 34), 0, "walk to fid 34");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     int len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf),
-                                     34, /*datasync*/ 1);
+                                     fid, /*datasync*/ 1);
     TEST_ASSERT(len > 0, "send_fsync ok");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
@@ -1418,15 +1501,16 @@ void test_9p_session_fsync_round_trip(void) {
 void test_9p_session_setattr_with_inflight_on_fid_refused(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 35), 0, "walk to fid 35");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     // First setattr in flight.
     struct p9_setattr sa = { .valid = P9_SETATTR_MODE, .mode = 0644u };
-    int len = p9_session_send_setattr(&s, g_buf, sizeof(g_buf), 35, &sa);
+    int len = p9_session_send_setattr(&s, g_buf, sizeof(g_buf), fid, &sa);
     TEST_ASSERT(len > 0, "first setattr accepted");
 
     // Second setattr on same fid: refused.
-    int rc = p9_session_send_setattr(&s, g_buf, sizeof(g_buf), 35, &sa);
+    int rc = p9_session_send_setattr(&s, g_buf, sizeof(g_buf), fid, &sa);
     TEST_EXPECT_EQ(rc, -1, "concurrent setattr on same fid refused");
 }
 
@@ -1449,12 +1533,13 @@ void test_9p_session_flush_names_no_fid(void) {
     int rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFSYNC, t, NULL, 0);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rfsync root");
 
-    TEST_EXPECT_EQ(walk_to(&s, 16), 0, "walk to fid 16");
-    len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), 16, 0);
-    TEST_ASSERT(len > 0, "send_fsync(16)");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
+    len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), fid, 0);
+    TEST_ASSERT(len > 0, "send_fsync(fid)");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &t);
     len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), t);
-    TEST_ASSERT(len > 0, "send_flush(fsync 16)");
+    TEST_ASSERT(len > 0, "send_flush(fsync)");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &ft);
     len = p9_session_send_setattr(&s, g_buf, sizeof(g_buf), 0, &sa);
     TEST_ASSERT(len > 0, "a Tflush in flight does not hold the root fid");
@@ -1462,7 +1547,7 @@ void test_9p_session_flush_names_no_fid(void) {
     rlen = synth_rsetattr(g_buf, sizeof(g_buf), st);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rsetattr root");
     rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFLUSH, ft, NULL, 0);
-    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rflush 16");
+    TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0, "Rflush");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "all tags free");
 
     p9_session_destroy(&s);
@@ -1471,15 +1556,16 @@ void test_9p_session_flush_names_no_fid(void) {
 void test_9p_session_getattr_permits_concurrent(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 36), 0, "walk to fid 36");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     int len1 = p9_session_send_getattr(&s, g_buf, sizeof(g_buf),
-                                        36, P9_GETATTR_BASIC);
+                                        fid, P9_GETATTR_BASIC);
     TEST_ASSERT(len1 > 0, "first getattr accepted");
 
     static u8 buf2[1024];
     int len2 = p9_session_send_getattr(&s, buf2, sizeof(buf2),
-                                        36, P9_GETATTR_ALL);
+                                        fid, P9_GETATTR_ALL);
     TEST_ASSERT(len2 > 0, "concurrent getattr on same fid accepted");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)2, "two getattrs inflight");
 }
@@ -1531,12 +1617,13 @@ static int synth_readlink(u8 *out, size_t cap, u16 tag,
 void test_9p_session_symlink_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 40), 0, "walk to fid 40");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     const u8 name[]   = {'a'};
     const u8 symtgt[] = {'t', 'g', 't'};
     int len = p9_session_send_symlink(&s, g_buf, sizeof(g_buf),
-                                       40, name, sizeof(name),
+                                       fid, name, sizeof(name),
                                        symtgt, sizeof(symtgt), /*gid*/ 0);
     TEST_ASSERT(len > 0, "send_symlink ok");
     u32 sz; u8 ty; u16 tag;
@@ -1557,11 +1644,12 @@ void test_9p_session_symlink_round_trip(void) {
 void test_9p_session_mknod_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 41), 0, "walk to fid 41");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     const u8 name[] = {'n'};
     int len = p9_session_send_mknod(&s, g_buf, sizeof(g_buf),
-                                     41, name, sizeof(name),
+                                     fid, name, sizeof(name),
                                      /*mode*/ 020666u, 1, 3, /*gid*/ 0);
     TEST_ASSERT(len > 0, "send_mknod ok");
     u32 sz; u8 ty; u16 tag;
@@ -1580,12 +1668,13 @@ void test_9p_session_mknod_round_trip(void) {
 void test_9p_session_rename_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 42), 0, "walk to fid 42");
-    TEST_EXPECT_EQ(walk_to(&s, 43), 0, "walk to fid 43 (target dir)");
+    u32 fid = P9_NOFID, dfid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
+    TEST_EXPECT_EQ(walk_to(&s, &dfid), 0, "walk to a new fid (target dir)");
 
     const u8 name[] = {'n', 'e', 'w'};
     int len = p9_session_send_rename(&s, g_buf, sizeof(g_buf),
-                                      /*fid*/ 42, /*dfid*/ 43,
+                                      /*fid*/ fid, /*dfid*/ dfid,
                                       name, sizeof(name));
     TEST_ASSERT(len > 0, "send_rename ok");
     u32 sz; u8 ty; u16 tag;
@@ -1597,15 +1686,16 @@ void test_9p_session_rename_round_trip(void) {
     int rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
     TEST_EXPECT_EQ(rc, 0,                          "dispatch Rrename ok");
     TEST_EXPECT_EQ((u64)r.kind, (u64)P9_TRENAME,   "result kind = TRENAME");
-    TEST_ASSERT(p9_session_fid_bound(&s, 42),      "fid 42 still bound after Rrename");
+    TEST_ASSERT(p9_session_fid_bound(&s, fid),      "the fid still bound after Rrename");
 }
 
 void test_9p_session_readlink_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 44), 0, "walk to fid 44");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
-    int len = p9_session_send_readlink(&s, g_buf, sizeof(g_buf), 44);
+    int len = p9_session_send_readlink(&s, g_buf, sizeof(g_buf), fid);
     TEST_ASSERT(len > 0, "send_readlink ok");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
@@ -1627,12 +1717,13 @@ void test_9p_session_readlink_round_trip(void) {
 void test_9p_session_link_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 45), 0, "walk to fid 45");
-    TEST_EXPECT_EQ(walk_to(&s, 46), 0, "walk to fid 46");
+    u32 dfid = P9_NOFID, fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &dfid), 0, "walk to a new fid");
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     const u8 name[] = {'a'};
     int len = p9_session_send_link(&s, g_buf, sizeof(g_buf),
-                                    /*dfid*/ 45, /*fid*/ 46,
+                                    /*dfid*/ dfid, /*fid*/ fid,
                                     name, sizeof(name));
     TEST_ASSERT(len > 0, "send_link ok");
     u32 sz; u8 ty; u16 tag;
@@ -1649,11 +1740,12 @@ void test_9p_session_link_round_trip(void) {
 void test_9p_session_mkdir_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 47), 0, "walk to fid 47");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     const u8 name[] = {'d'};
     int len = p9_session_send_mkdir(&s, g_buf, sizeof(g_buf),
-                                     47, name, sizeof(name),
+                                     fid, name, sizeof(name),
                                      /*mode*/ 0755, /*gid*/ 0);
     TEST_ASSERT(len > 0, "send_mkdir ok");
     u32 sz; u8 ty; u16 tag;
@@ -1673,14 +1765,15 @@ void test_9p_session_mkdir_round_trip(void) {
 void test_9p_session_renameat_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 48), 0, "walk to fid 48");
-    TEST_EXPECT_EQ(walk_to(&s, 49), 0, "walk to fid 49");
+    u32 olddir = P9_NOFID, newdir = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &olddir), 0, "walk to a new fid");
+    TEST_EXPECT_EQ(walk_to(&s, &newdir), 0, "walk to a new fid");
 
     const u8 oldn[] = {'o'};
     const u8 newn[] = {'n'};
     int len = p9_session_send_renameat(&s, g_buf, sizeof(g_buf),
-                                        48, oldn, sizeof(oldn),
-                                        49, newn, sizeof(newn));
+                                        olddir, oldn, sizeof(oldn),
+                                        newdir, newn, sizeof(newn));
     TEST_ASSERT(len > 0, "send_renameat ok");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
@@ -1696,11 +1789,12 @@ void test_9p_session_renameat_round_trip(void) {
 void test_9p_session_unlinkat_round_trip(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 50), 0, "walk to fid 50");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     const u8 name[] = {'x'};
     int len = p9_session_send_unlinkat(&s, g_buf, sizeof(g_buf),
-                                        50, name, sizeof(name), /*flags*/ 0);
+                                        fid, name, sizeof(name), /*flags*/ 0);
     TEST_ASSERT(len > 0, "send_unlinkat ok");
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
@@ -1716,31 +1810,33 @@ void test_9p_session_unlinkat_round_trip(void) {
 void test_9p_session_rename_with_inflight_on_fid_refused(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 51), 0, "walk to fid 51");
-    TEST_EXPECT_EQ(walk_to(&s, 52), 0, "walk to fid 52");
+    u32 fid = P9_NOFID, dfid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
+    TEST_EXPECT_EQ(walk_to(&s, &dfid), 0, "walk to a new fid");
 
     const u8 name[] = {'a'};
     int len = p9_session_send_rename(&s, g_buf, sizeof(g_buf),
-                                      51, 52, name, sizeof(name));
+                                      fid, dfid, name, sizeof(name));
     TEST_ASSERT(len > 0, "first rename accepted");
     int rc = p9_session_send_rename(&s, g_buf, sizeof(g_buf),
-                                     51, 52, name, sizeof(name));
+                                     fid, dfid, name, sizeof(name));
     TEST_EXPECT_EQ(rc, -1, "concurrent rename on same fid refused");
 }
 
 void test_9p_session_unlinkat_permits_concurrent(void) {
     struct p9_session s;
     drive_session_open(&s, 0);
-    TEST_EXPECT_EQ(walk_to(&s, 53), 0, "walk to fid 53");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(walk_to(&s, &fid), 0, "walk to a new fid");
 
     const u8 n1[] = {'a'};
     const u8 n2[] = {'b'};
     int len1 = p9_session_send_unlinkat(&s, g_buf, sizeof(g_buf),
-                                         53, n1, sizeof(n1), 0);
+                                         fid, n1, sizeof(n1), 0);
     TEST_ASSERT(len1 > 0, "first unlinkat accepted");
     static u8 buf2[1024];
     int len2 = p9_session_send_unlinkat(&s, buf2, sizeof(buf2),
-                                         53, n2, sizeof(n2), 0);
+                                         fid, n2, sizeof(n2), 0);
     TEST_ASSERT(len2 > 0, "concurrent unlinkat on same dfid (different name) accepted");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)2, "two unlinkats inflight");
 }
@@ -1820,11 +1916,12 @@ void test_9p_session_flush_reclaims_both(void) {
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "both tags reclaimed by Rflush");
 
     // The reclaimed tag space is reusable AND a fresh op completes end-to-end
-    // on it (F2): walk root -> fid 7 on the reused tag, dispatch its Rwalk,
+    // on it (F2): walk root -> a new fid on the reused tag, dispatch its Rwalk,
     // assert the op completes (inflight back to 0) and the fid binds. A Tflush
     // that failed to FULLY clear the reserved tag would leave it un-reusable or
     // mis-complete here -- the genuine reclaim-then-reuse proof.
-    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), /*src=*/0, /*new=*/7,
+    u32 nf = P9_NOFID;
+    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), /*src=*/0, true, &nf,
                                 1, g_wnames, g_wlens);
     TEST_ASSERT(len > 0, "post-flush walk reuses the freed tag");
     u32 sz3; u8 ty3; u16 wt;
@@ -1835,7 +1932,7 @@ void test_9p_session_flush_reclaims_both(void) {
     rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)wlen, &r);
     TEST_EXPECT_EQ(rc, 0, "reused-tag op completes end-to-end");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "reused op reclaimed cleanly");
-    TEST_ASSERT(p9_session_fid_bound(&s, 7), "reused-tag walk bound its fid");
+    TEST_ASSERT(p9_session_fid_bound(&s, nf), "reused-tag walk bound its fid");
 
     p9_session_destroy(&s);
 }
@@ -1905,7 +2002,8 @@ void test_9p_session_abort_unsent_reclaims_tag(void) {
     TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "no-op on inactive tag");
 
     // The reclaimed tag completes a fresh op end-to-end (reuse proof).
-    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), /*src=*/0, /*new=*/7,
+    u32 nf = P9_NOFID;
+    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), /*src=*/0, true, &nf,
                                 1, g_wnames, g_wlens);
     TEST_ASSERT(len > 0, "post-abort walk ok");
     u32 sz2; u8 ty2; u16 wt;
@@ -1915,7 +2013,7 @@ void test_9p_session_abort_unsent_reclaims_tag(void) {
     struct p9_dispatch_result r;
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)wlen, &r), 0,
                    "reused-tag op completes");
-    TEST_ASSERT(p9_session_fid_bound(&s, 7), "reused-tag walk bound its fid");
+    TEST_ASSERT(p9_session_fid_bound(&s, nf), "reused-tag walk bound its fid");
 
     // Fail-soft: an AWAITING_FLUSH victim is owned by the flush protocol --
     // abort_unsent must leave it reserved.
@@ -1980,28 +2078,29 @@ void test_9p_session_flush_rollback_restores_victim(void) {
                    "victim reclaimed by the late reply (pre-#845 shape)");
 
     // #53-audit F1: the rolled-back victim must NOT block the #294
-    // cancel-then-close Tclunk on its own fid. Walk root -> fid 9, park an
-    // fsync on fid 9, flush + roll back (the EAGAIN shape), then send_clunk
-    // on fid 9 -- pre-F1 the live-again victim made any_outstanding_on_fid
+    // cancel-then-close Tclunk on its own fid. Walk root -> a new fid, park an
+    // fsync on it, flush + roll back (the EAGAIN shape), then send_clunk
+    // on it -- pre-F1 the live-again victim made any_outstanding_on_fid
     // refuse it (the netd slot leak reopened); with the abandoned bit the
     // clunk builds. The victim's tag still frees on its late reply.
-    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), /*src=*/0, /*new=*/9,
+    u32 vf = P9_NOFID;
+    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), /*src=*/0, true, &vf,
                                 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "walk root -> fid 9");
+    TEST_ASSERT(len > 0, "walk root -> victim fid");
     u32 szw; u8 tyw; u16 wt2;
     p9_peek_header(g_buf, (size_t)len, &szw, &tyw, &wt2);
     int wl = synth_rwalk_single(g_buf, sizeof(g_buf), wt2, P9_QTDIR, 1, 9);
-    TEST_ASSERT(wl > 0, "synth Rwalk fid 9");
+    TEST_ASSERT(wl > 0, "synth Rwalk victim fid");
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)wl, &r), 0,
-                   "fid 9 bound");
-    len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), 9, 0);
-    TEST_ASSERT(len > 0, "send_fsync on fid 9");
+                   "victim fid bound");
+    len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), vf, 0);
+    TEST_ASSERT(len > 0, "send_fsync on the victim fid");
     u16 vt2; p9_peek_header(g_buf, (size_t)len, &szw, &tyw, &vt2);
     len = p9_session_send_flush(&s, g_buf, sizeof(g_buf), vt2);
-    TEST_ASSERT(len > 0, "send_flush on the fid-9 victim");
+    TEST_ASSERT(len > 0, "send_flush on the victim");
     p9_session_flush_rollback(&s, vt2);
     // The F1 core: the clunk on the victim's fid BUILDS.
-    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 9);
+    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), vf, true);
     TEST_ASSERT(len > 0,
                 "clunk on the rolled-back victim's fid SUCCEEDS (#53-F1)");
     u16 ct2; p9_peek_header(g_buf, (size_t)len, &szw, &tyw, &ct2);
@@ -2032,23 +2131,24 @@ void test_9p_session_flush_rollback_restores_victim(void) {
     // R2-F1: the flush-LESS abandon (pool-full at the abandon instant) --
     // mark_abandoned directly must unblock the clunk exactly like the
     // rollback path, and the late reply still frees the tag.
-    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, 11, 1, g_wnames, g_wlens);
-    TEST_ASSERT(len > 0, "walk root -> fid 11");
+    u32 af = P9_NOFID;
+    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &af, 1, g_wnames, g_wlens);
+    TEST_ASSERT(len > 0, "walk root -> second victim fid");
     p9_peek_header(g_buf, (size_t)len, &szw, &tyw, &wt2);
     wl = synth_rwalk_single(g_buf, sizeof(g_buf), wt2, P9_QTDIR, 1, 11);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)wl, &r), 0,
-                   "fid 11 bound");
-    len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), 11, 0);
-    TEST_ASSERT(len > 0, "send_fsync on fid 11");
+                   "second victim fid bound");
+    len = p9_session_send_fsync(&s, g_buf, sizeof(g_buf), af, 0);
+    TEST_ASSERT(len > 0, "send_fsync on the second victim fid");
     u16 vt4; p9_peek_header(g_buf, (size_t)len, &szw, &tyw, &vt4);
     p9_session_mark_abandoned(&s, vt4);
-    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), 11);
+    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), af, true);
     TEST_ASSERT(len > 0,
                 "clunk on a flush-less abandoned victim's fid SUCCEEDS (R2-F1)");
     u16 ct3; p9_peek_header(g_buf, (size_t)len, &szw, &tyw, &ct3);
     rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RCLUNK, ct3, NULL, 0);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0,
-                   "Rclunk 11 consumed");
+                   "second Rclunk consumed");
     rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFSYNC, vt4, NULL, 0);
     TEST_EXPECT_EQ(p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r), 0,
                    "flush-less abandoned victim's late reply frees it");
@@ -2153,6 +2253,39 @@ void test_9p_session_reserved_tags_cap_the_table(void) {
     TEST_EXPECT_EQ((u64)cheld, (u64)cap, "control: the fill");
     TEST_ASSERT(cfree, "control: an unreserved table has another tag");
     TEST_EXPECT_EQ((u64)cafter, 3ull, "control: on a chunk it grew for it");
+}
+
+// A reservation of the whole tag space allocates the chunk holding 0xFFFF, NOTAG, which
+// names no request; the table still stops below it, as an unreserved one does: filled,
+// it holds a request on every tag below NOTAG, and past them neither an op nor a Tflush
+// finds a tag. One variable away, a reservation a chunk short caps at its own chunk's end.
+void test_9p_session_reserved_tags_never_admit_notag(void) {
+    static struct p9_session s;      // under the 8192-byte frame bound
+    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
+    int reserved = p9_session_reserve_tags(&s, P9_TAG_LIMIT);
+    u32 chunks = s.n_chunks, limit = s.tag_limit;
+    s.ops_max = P9_TAG_LIMIT + 1u;   // the share never refuses first: only the table can
+    u16 first = P9_NOTAG;
+    u32 held = fill_op_share(&s, P9_TAG_LIMIT + 1u, &first);
+    bool no_op = !p9_session_has_free_tag(&s);
+    bool no_flush = !p9_session_has_flush_tag(&s);
+    p9_session_destroy(&s);
+
+    static struct p9_session c;
+    TEST_EXPECT_EQ(drive_session_open(&c, 0), 0, "open (control)");
+    int creserved = p9_session_reserve_tags(&c, P9_TAG_LIMIT - P9_TAG_CHUNK);
+    u32 cchunks = c.n_chunks, climit = c.tag_limit;
+    p9_session_destroy(&c);
+
+    TEST_EXPECT_EQ(reserved, 0, "premise: the whole tag space reserves");
+    TEST_EXPECT_EQ((u64)chunks, (u64)P9_TAG_CHUNKS, "premise: every chunk, the last holding 0xFFFF");
+    TEST_EXPECT_EQ((u64)limit, (u64)P9_NOTAG, "the table stops below NOTAG");
+    TEST_EXPECT_EQ((u64)held, (u64)P9_TAG_LIMIT, "every tag below NOTAG takes a request, NOTAG none");
+    TEST_ASSERT(no_op && no_flush, "past them neither an op nor a Tflush finds a tag");
+    TEST_EXPECT_EQ(creserved, 0, "control: a reservation a chunk short");
+    TEST_EXPECT_EQ((u64)cchunks, (u64)(P9_TAG_CHUNKS - 1u), "control: one chunk fewer");
+    TEST_EXPECT_EQ((u64)climit, (u64)((P9_TAG_CHUNKS - 1u) * P9_TAG_CHUNK),
+                   "control: caps at its own chunk's end");
 }
 
 // The reader handoff walks only the entries a sync waiter owns, skipping every

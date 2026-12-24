@@ -61,6 +61,7 @@ set(KERNEL_SRCS
     filelock.c
     handle.c
     account.c
+    fid_payer.c
     burrow.c
     pagemap.c
     image.c
@@ -138,6 +139,9 @@ set(KERNEL_SRCS
     9p_spoor_transport.c
     9p_srvconn_transport.c
     pipe.c
+    hypha.c
+    mycelium.c
+    waterhole.c
     poll.c
     srvconn.c
     torpor.c
@@ -210,6 +214,7 @@ set(KERNEL_TEST_SRCS
     test/test_birth_hold.c
     test/test_spawn_cwd.c
     test/test_spawn_env.c
+    test/test_spawn_root.c
     test/test_cons.c
     test/test_devctl.c
     test/test_devdev.c
@@ -259,11 +264,15 @@ set(KERNEL_TEST_SRCS
     test/test_stalk.c
     test/test_9p_attach.c
     test/test_9p_closer.c
+    test/test_9p_fid_table.c
     test/test_9p_spoor_transport.c
     test/test_9p_srvconn_transport.c
     test/test_territory_pivot_root.c
     test/test_pipe.c
     test/test_pipe_blocking.c
+    test/test_hypha.c
+    test/test_waterhole.c
+    test/test_mycelium.c
     test/test_poll.c
     test/test_srvconn.c
     test/test_pts.c
@@ -284,6 +293,7 @@ set(KERNEL_TEST_SRCS
     test/test_anon_merge.c
     test/test_mm0_holders.c
     test/test_account.c
+    test/test_fid_payer.c
     test/test_torpor.c
     test/test_loom.c
     test/test_weft_ring.c

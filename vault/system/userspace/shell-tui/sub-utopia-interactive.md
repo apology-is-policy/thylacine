@@ -22,7 +22,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-11-03
+updated: 2026-11-16
 area: userspace
 ---
 ## Graphical elevation banner
@@ -129,7 +129,7 @@ from discarding bytes intended for the trusted corvus episode.
 
 
 **The byte pipeline.** `ParserState` is a four-state machine — `Ground`, `Escape`,
-`Csi`, `Utf8`. Alt-P (`ESC p`) yields `EditorAction::PasteWanted`; it changes nothing and holds no clipboard (AS-4e, vote 52). `Repl` keeps the wish and an edit counter, and `usr/utopia/shell/src/clip_host.rs` opens one private ring per paste, reads `HALCYON_INTERACTION` then, and drops the ring when the answer comes or the edit ends. `Repl::feed_announcing` tells the binary a line was accepted before it runs, so a foreground command never holds a ring its loop cannot pump. `LineEditor::paste_text` lands text at the cursor whole or not at all: past `MAX_BUFFER_LEN`, with a tab or control character (`render` echoes the buffer as it is), or without memory for it, it refuses and `Repl::notice` says so above the prompt. A line feed stays in the buffer and nothing submits. Witness: `ls-ut-paste`, written and not yet booted. Ground maps C0 controls to emacs bindings (`Ctrl-A/E/B/F/K/U/W/Y/D`,
+`Csi`, `Utf8`. Alt-P (`ESC p`) yields `EditorAction::PasteWanted`; it changes nothing and holds no clipboard (AS-4e, vote 52). `Repl` keeps the wish and an edit counter, and `usr/utopia/shell/src/clip_host.rs` opens one private ring per paste, reads `HALCYON_INTERACTION` then, and drops the ring when the answer comes or the edit ends. `Repl::feed_announcing` tells the binary a line was accepted before it runs, so a foreground command never holds a ring its loop cannot pump. `LineEditor::paste_text` lands text at the cursor whole or not at all: past `MAX_BUFFER_LEN`, with a tab or control character (`render` echoes the buffer as it is), or without memory for it, it refuses and `Repl::notice` says so above the prompt. A line feed stays in the buffer and nothing submits. Witness: `ls-ut-paste`, which passed (313 s) on a ci image with private rings in the whole-fleet run of 2026-11-13 at 7da0341f4. Ground maps C0 controls to emacs bindings (`Ctrl-A/E/B/F/K/U/W/Y/D`,
 `Ctrl-C`, `Ctrl-L`, `Ctrl-R`, Tab) and enters `Escape` on ESC or `Utf8` on a
 multi-byte leading byte. CSI collects up to four numeric parameters and dispatches
 on the final byte (arrows, Home/End, Delete via `CSI 3~`). A stray ESC aborts to
@@ -412,7 +412,7 @@ interactive REPL, which suppresses it), evaluates the whole source in one
 `eval_source` multi-statement parse (after `adopt_kernel_cwd`, since a
 shebang spawn passes no `--home`), and returns the exit code (an explicit
 `exit N` wins, else the last statement's `$status`; a parse/eval error is
-reported to the UART and yields non-zero). The `ut` binary's `parse_script`
+reported on stderr and yields non-zero). The `ut` binary's `parse_script`
 picks the first non-flag operand as the script, and a `#!/bin/ut` spawn arrives
 here the same way — `ut <script> <args>` with no flags — so the shell-side
 shebang ([[sub-utopia-eval]]) and script mode compose into a working `./s.ut`.

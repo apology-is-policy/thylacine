@@ -46,7 +46,9 @@
 
 #include <thylacine/burrow.h>
 #include <thylacine/dev.h>
+#include <thylacine/addrspace.h>
 #include <thylacine/exec.h>
+#include <thylacine/handle.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
@@ -759,8 +761,8 @@ void test_torpor_wake_counts_only_a_sleeper(void) {
 // stall ends. A second wake source then runs the waiter here, and it must wait on the
 // hold rather than leave the frame the wake can still reach.
 //
-// The wake is non-preemptible, so it needs its own CPU. In the test phase ready() stays
-// on this one and the secondaries stay parked, so it is placed and kicked.
+// The wake is non-preemptible, so it needs its own CPU. In the test phase ready() queues
+// it on this one and no peer is sure to wake, so it is placed on a peer and kicked.
 static volatile s64  g_tqw_woken;
 static volatile bool g_tqw_exited;
 static struct Proc  *g_tqw_proc;
@@ -809,8 +811,9 @@ void test_torpor_record_outlives_the_wake(void) {
         spin_unlock_irqrestore(&sleeper->wait_lock, ws);
     }
 
-    // ready() put it on this CPU, so this yield is what runs it. Done is read before the
-    // stall: done, with the stall still standing, means it left under the hold.
+    // The wake queued it on this CPU, so this yield runs it, unless an idle peer took it
+    // first; either way not on the waker's CPU, which is all it needs. Done is read
+    // before the stall: done, with the stall still standing, means it left under the hold.
     u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
     while (torpor_held_spins_for_test() == spins_before && !tq_done(0) &&
            torpor_wake_stalled_for_test() && timer_now_ns() < dl)
@@ -976,4 +979,236 @@ void test_torpor_word_replaced_under_the_wait(void) {
     TEST_EXPECT_EQ(g_tr_reads_at[0], 0, "and read nothing under the bucket's lock");
     TEST_EXPECT_EQ(g_tr_rc[1], (s64)TORPOR_OK, "the second saw the file's word, not 0");
     TEST_ASSERT(g_tr_reads_at[1] > 0, "having faulted it in with no lock held");
+}
+
+// ---------------------------------------------------------------------------
+// Memory that spaces share: the key is the memory and the offset in it.
+// ---------------------------------------------------------------------------
+
+static s64 tm_map(struct Proc *p, hidx_t h, u32 pages) {
+    return sys_burrow_map_file_for_proc(p, (u64)h, 0, (u64)pages * PAGE_SIZE,
+                                        BURROW_PROT_READ | BURROW_PROT_WRITE, BURROW_MAP_SHARED, 0);
+}
+static void tm_reap(struct Proc *p, u32 i) {
+    if (g_tq_t[i]) test_thread_join_last(p, &g_tq_exited[i]);
+}
+
+// Two spaces map one waterhole at different addresses and wait on one word. A wake
+// through either takes the older waiter, whichever space it is in. A wake at another
+// offset takes nobody, nor does one at a waiter's own address in a space where that
+// is private memory.
+void test_torpor_key_is_the_shared_memory(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct Proc *p = proc_alloc(), *q = proc_alloc(), *r = proc_alloc();
+    bool all = p && q && r;
+    s64  h   = all ? sys_waterhole_for_proc(p, 2ull * PAGE_SIZE, 0) : -1;
+    bool two = h >= 0 && handle_table_copy_into(q, p) >= 1;
+    s64  pad = two ? sys_burrow_attach_for_proc(q, 8ull * PAGE_SIZE) : -1;
+    s64  a   = two ? tm_map(p, (hidx_t)h, 2) : -1;
+    s64  b   = two ? tm_map(q, (hidx_t)h, 2) : -1;
+    s64  own = all ? sys_burrow_attach_for_proc(r, 2ull * PAGE_SIZE) : -1;
+    bool ok  = pad > 0 && a > 0 && b > 0 && a != b && own == a;
+    u64  at_p = (u64)a + PAGE_SIZE + 4u, at_q = (u64)b + PAGE_SIZE + 4u;
+
+    tq_reset(at_p, 60ll * 1000000ll);
+    bool started = ok && tq_start(p, 0);
+    g_tq_va = at_q;
+    started = started && tq_start(q, 1);
+    s64  word   = started ? sys_torpor_wake_for_proc(q, at_q - 4u, 2) : -1;
+    s64  page   = started ? sys_torpor_wake_for_proc(q, at_q - PAGE_SIZE, 2) : -1;
+    s64  priv   = started ? sys_torpor_wake_for_proc(r, at_p, 2) : -1;
+    bool stood  = started && !tq_done(0) && !tq_done(1);
+    s64  first  = started ? sys_torpor_wake_for_proc(q, at_q, 1) : -1;
+    bool one    = started && tq_finished(0) && !tq_done(1);
+    s64  second = started ? sys_torpor_wake_for_proc(p, at_p, 1) : -1;
+    bool both   = started && tq_finished(1);
+    s64  rc0 = g_tq_rc[0], rc1 = g_tq_rc[1];
+
+    if (ok) {
+        (void)sys_torpor_wake_for_proc(p, at_p, (u32)~0u);
+        (void)sys_torpor_wake_for_proc(q, at_q, (u32)~0u);
+    }
+    tm_reap(p, 0);
+    tm_reap(q, 1);
+    if (p) test_proc_free_drained(p);
+    if (q) test_proc_free_drained(q);
+    if (r) test_proc_free_drained(r);
+
+    TEST_ASSERT(ok, "one waterhole at two addresses, and a stranger with private memory at one");
+    TEST_ASSERT(started, "a waiter asleep in each space");
+    TEST_ASSERT(word == 0 && page == 0, "another word of the memory wakes nobody");
+    TEST_EXPECT_EQ(priv, (s64)0, "nor does the same address in private memory");
+    TEST_ASSERT(stood, "and both stand");
+    TEST_ASSERT(first == 1 && one, "a wake in one space takes the older waiter, in the other");
+    TEST_ASSERT(second == 1 && both, "and the next, from there, the younger");
+    TEST_ASSERT(rc0 == TORPOR_OK && rc1 == TORPOR_OK, "each as a wake");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
+}
+
+// MAP_SHARED | MAP_ANONYMOUS across a fork, which is how a pthread mutex is shared
+// between processes: the child wakes the parent. The private page beside it is the
+// control, one variable away: each side has its own.
+void test_torpor_key_across_a_fork(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct Proc *p = proc_alloc(), *q = proc_alloc();
+    s64  sva = (p && q) ? sys_mmap_anon_core(p, PAGE_SIZE, VMA_PROT_RW, VMA_PROT_RW, true) : -1;
+    s64  pva = (p && q) ? sys_mmap_anon_core(p, PAGE_SIZE, VMA_PROT_RW, VMA_PROT_RW, false) : -1;
+    struct AddrSpace *kid = (sva > 0 && pva > 0) ? addrspace_clone(p->as, false) : NULL;
+    struct AddrSpace *qown = q ? q->as : NULL;
+    if (kid) q->as = kid;
+
+    tq_reset((u64)sva, 60ll * 1000000ll);
+    bool started = kid && tq_start(p, 0);
+    g_tq_va = (u64)pva;
+    started = started && tq_start(p, 1);
+    s64  priv   = started ? sys_torpor_wake_for_proc(q, (u64)pva, 1) : -1;
+    s64  shared = started ? sys_torpor_wake_for_proc(q, (u64)sva, 1) : -1;
+    bool woken  = started && tq_finished(0) && !tq_done(1);
+    s64  mine   = started ? sys_torpor_wake_for_proc(p, (u64)pva, 1) : -1;
+    bool both   = started && tq_finished(1);
+
+    if (kid) {
+        (void)sys_torpor_wake_for_proc(p, (u64)sva, (u32)~0u);
+        (void)sys_torpor_wake_for_proc(p, (u64)pva, (u32)~0u);
+    }
+    tm_reap(p, 0);
+    tm_reap(p, 1);
+    if (kid) {
+        q->as = qown;
+        addrspace_unref(kid);
+    }
+    if (p) test_proc_free_drained(p);
+    if (q) test_proc_free_drained(q);
+
+    TEST_ASSERT(kid != NULL, "a shared page, a private one, and a fork");
+    TEST_ASSERT(started, "the parent waits on each");
+    TEST_EXPECT_EQ(priv, (s64)0, "control: the child's wake of its own private word takes nobody");
+    TEST_ASSERT(shared == 1 && woken, "its wake of the shared word takes the parent's waiter");
+    TEST_ASSERT(mine == 1 && both, "control: the parent's own wake takes the other");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
+}
+
+// A shared mapping cut in two: each part still names the memory and its own offset in
+// it. The other space keeps all of it.
+void test_torpor_key_after_a_cut(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct Proc *p = proc_alloc(), *q = proc_alloc();
+    s64  sva = (p && q) ? sys_mmap_anon_core(p, 3ull * PAGE_SIZE, VMA_PROT_RW, VMA_PROT_RW, true) : -1;
+    struct AddrSpace *kid = sva > 0 ? addrspace_clone(p->as, false) : NULL;
+    struct AddrSpace *qown = q ? q->as : NULL;
+    if (kid) q->as = kid;
+    s64  cut   = kid ? sys_munmap_range_for_proc(p, (u64)sva + PAGE_SIZE, PAGE_SIZE) : -1;
+    u32  parts = kid ? vma_keyed_count_for_test(p->as) : 0;
+    u32  whole = kid ? vma_keyed_count_for_test(q->as) : 0;
+
+    u64  head = (u64)sva + 4u, tail = (u64)sva + 2u * PAGE_SIZE + 4u;
+    tq_reset(head, 60ll * 1000000ll);
+    bool started = cut == 0 && tq_start(p, 0);
+    g_tq_va = tail;
+    started = started && tq_start(p, 1);
+    s64  mid   = started ? sys_torpor_wake_for_proc(q, (u64)sva + PAGE_SIZE + 4u, 2) : -1;
+    s64  last  = started ? sys_torpor_wake_for_proc(q, tail, 2) : -1;
+    bool one   = started && tq_finished(1) && !tq_done(0);
+    s64  first = started ? sys_torpor_wake_for_proc(q, head, 2) : -1;
+    bool both  = started && tq_finished(0);
+
+    if (kid) {
+        (void)sys_torpor_wake_for_proc(p, head, (u32)~0u);
+        (void)sys_torpor_wake_for_proc(p, tail, (u32)~0u);
+    }
+    tm_reap(p, 0);
+    tm_reap(p, 1);
+    if (kid) {
+        q->as = qown;
+        addrspace_unref(kid);
+    }
+    if (p) test_proc_free_drained(p);
+    if (q) test_proc_free_drained(q);
+
+    TEST_ASSERT(kid != NULL && cut == 0, "three shared pages, a fork, and the middle one gone here");
+    TEST_ASSERT(parts == 2u && whole == 1u, "two mappings of it here, one there");
+    TEST_ASSERT(started, "a waiter in each part");
+    TEST_EXPECT_EQ(mid, (s64)0, "control: the page between them has none");
+    TEST_ASSERT(last == 1 && one, "the other space's wake takes the one in the last page");
+    TEST_ASSERT(first == 1 && both, "and then the one in the first");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
+}
+
+// Whose word it is costs a look at the shared mappings, not at the private ones.
+void test_torpor_key_asks_the_shared_alone(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc failed");
+    const u32 n = 64;
+    s64  priv = 0;
+    u32  made = 0;
+    for (u32 i = 0; i < n; i++) {
+        s64 va = sys_burrow_attach_for_proc(p, PAGE_SIZE);
+        if (va > priv) { priv = va; made++; }
+    }
+    s64  h = sys_waterhole_for_proc(p, 2ull * PAGE_SIZE, 0);
+    s64  a = tm_map(p, (hidx_t)h, 2), b = tm_map(p, (hidx_t)h, 2);
+    u32  keyed = vma_keyed_count_for_test(p->as);
+    u64  at[4];
+    g_vma_insert_steps_owner_for_test = current_thread();
+    at[0] = g_vma_lookup_steps_for_test;
+    s64  w0 = sys_torpor_wake_for_proc(p, (u64)priv, 1);
+    at[1] = g_vma_lookup_steps_for_test;
+    s64  w1 = b > 0 ? sys_torpor_wake_for_proc(p, (u64)b, 1) : -1;
+    at[2] = g_vma_lookup_steps_for_test;
+    spin_lock(&p->as->lock);
+    bool found = vma_lookup_in(p->as, (u64)priv) != NULL;
+    spin_unlock(&p->as->lock);
+    at[3] = g_vma_lookup_steps_for_test;
+    g_vma_insert_steps_owner_for_test = NULL;
+    test_proc_free_drained(p);
+
+    TEST_ASSERT(made == n && a > 0 && b > 0 && keyed == 2u, "64 private mappings and two shared");
+    TEST_ASSERT(w0 == 0 && w1 == 0, "nobody waits");
+    TEST_EXPECT_EQ(at[1] - at[0], 2ull, "a private word: both shared mappings, no other");
+    TEST_ASSERT(at[2] > at[1] && at[2] - at[1] <= 2u, "a shared word: no more than those");
+    TEST_ASSERT(found && at[3] - at[2] >= n, "control: the whole space is a longer walk");
+}
+
+// A sleeping waiter keeps no memory: nobody would be counted for it. Its key can come
+// back to nothing, not even to new memory in the old one's place.
+void test_torpor_sleeper_keeps_no_memory(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct Proc *p = proc_alloc(), *q = proc_alloc();
+    s64  h  = (p && q) ? sys_waterhole_for_proc(p, 64ull * PAGE_SIZE, 0) : -1;
+    s64  a  = h >= 0 ? tm_map(p, (hidx_t)h, 64) : -1;
+    tq_reset((u64)a, 1500000ll);
+    bool started = a > 0 && tq_start(p, 0);
+
+    u64  free0 = test_free_pages_settled(), dead0 = burrow_total_destroyed();
+    s64  un    = started ? sys_burrow_detach_for_proc(p, (u64)a, 64ull * PAGE_SIZE) : -1;
+    int  cl    = started ? handle_close(p, (hidx_t)h) : -1;
+    u64  dead  = burrow_total_destroyed() - dead0;
+    u64  back  = test_free_pages_settled() - free0;
+    s64  woke  = 0;
+    u32  made  = 0;
+    for (u32 i = 0; started && i < 8; i++) {
+        s64 h2 = sys_waterhole_for_proc(q, 64ull * PAGE_SIZE, 0);
+        s64 b  = h2 >= 0 ? tm_map(q, (hidx_t)h2, 64) : -1;
+        if (b > 0) {
+            made++;
+            s64 n = sys_torpor_wake_for_proc(q, (u64)b, (u32)~0u);
+            woke += n;
+            (void)sys_burrow_detach_for_proc(q, (u64)b, 64ull * PAGE_SIZE);
+        }
+        if (h2 >= 0) (void)handle_close(q, (hidx_t)h2);
+    }
+    bool asleep = started && !tq_done(0);
+    bool ended  = started && tq_finished(0);
+    s64  rc     = g_tq_rc[0];
+    tm_reap(p, 0);
+    if (p) test_proc_free_drained(p);
+    if (q) test_proc_free_drained(q);
+
+    TEST_ASSERT(started, "a waiter asleep on a word of a waterhole");
+    TEST_ASSERT(un == 0 && cl == 0 && dead == 1, "whose memory goes with its last handle and mapping");
+    TEST_ASSERT(back >= 64u, "every page of it");
+    TEST_ASSERT(made == 8u && woke == 0, "a wake in eight new ones takes nobody");
+    TEST_ASSERT(asleep, "the waiter having slept through it all");
+    TEST_ASSERT(ended && rc == TORPOR_ERR_ETIMEDOUT, "until its own time was up");
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
 }

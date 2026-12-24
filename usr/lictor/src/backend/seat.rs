@@ -130,6 +130,11 @@ impl Seat {
     pub fn acknowledge_cancellation(&mut self, generation: u64) -> bool {
         self.phase == 1 && self.generation == generation && self.quiescence.acknowledge(generation)
     }
+    /// An episode is beginning and nobody has acknowledged its cancellation yet.
+    pub fn awaits_cancellation(&self) -> bool { self.phase == 1 && !self.quiescence.ready(self.generation) }
+    pub fn acknowledge_absent(&mut self, named: Option<u64>, connections: usize) -> bool {
+        self.phase == 1 && self.quiescence.absent(self.generation, named, connections)
+    }
 
     pub fn input(&mut self, inputs: &mut [Input]) {
         let mut lost = false;
@@ -408,6 +413,7 @@ impl Seat {
                         self.test_hold_restore |= shot == Some(SeatShot::HoldRestore);
                         self.test_stall_restore |= shot == Some(SeatShot::StallInRestore);
                         self.test_stall_inside |= shot == Some(SeatShot::StallInsideRestore);
+                        device.test_refuse_restore = shot == Some(SeatShot::RefuseRestore);
                     }
                     // A takeover that fails part-way may already have disabled
                     // outputs or bound the trusted image.
