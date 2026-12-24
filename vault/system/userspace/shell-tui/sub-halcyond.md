@@ -1122,7 +1122,7 @@ An image is one position with no text. Word motion is [[sub-textnav]]'s.
 **`extent.rs` reads the pen positions the layout recorded** and adds no second
 measurement. It goes from a row and column to the laid line and pixels, and back
 from an x to a column. The columns between two table cells share the gap between
-them. What lies past the last glyph is one blank as wide as a space: the row's end,
+them. What lies past the last glyph is one place as wide as an `n`: the row's end,
 or the part of a `pre` line cut at its box. `LaidLine` carries `x0`, where a position
 stands on a line with no glyph, and an inline image now lays a line of its own
 (`image_w`), so a vertical motion can stop on it.

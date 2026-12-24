@@ -781,6 +781,27 @@ mod tests {
     }
 
     #[test]
+    fn an_object_over_two_lines_is_boxed_on_the_one_that_was_hit() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        let mut buf = Vec::new();
+        wire::open(&mut buf, BOp::Zone, &[("k", "output")]);
+        wire::open(&mut buf, BOp::Obj, &[("type", "path"), ("ref", "/two")]);
+        buf.extend_from_slice(b"first\nsecond");
+        wire::close(&mut buf, BOp::Obj);
+        buf.extend_from_slice(b"\n");
+        wire::close(&mut buf, BOp::Zone);
+        t.feed(&buf);
+        let b = &t.frozen_blocks()[0];
+        let laid = layout_block(b, 800, &sheet(), &mut GlyphSource::new_vendored(64));
+        assert_eq!(laid.lines.len(), 2, "premise");
+        for l in &laid.lines {
+            let ((x, y, w, h), _, refv) = obj_under(b, &laid, l.segs[0].x, l.y + l.h / 2).expect("on it");
+            assert_eq!((x, y, x + w, h), (l.segs[0].x, l.y, l.segs[0].x_end, l.h));
+            assert_eq!(refv, "/two");
+        }
+    }
+
+    #[test]
     fn menu_shows_the_resolved_ref_and_the_typed_verbs() {
         let rules = parse(
             "path ls ls -l {}\npath cat cat {}\npid kill kill {}\npath t #wedge 10\n",

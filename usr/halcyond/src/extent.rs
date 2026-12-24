@@ -56,13 +56,14 @@ fn ends_row(laid: &LaidBlock, i: usize) -> bool {
     !laid.lines.get(i + 1).is_some_and(|n| shows(n, l.src_item, sub_of(l)))
 }
 
-/// The width of a place with no glyph after `l`'s text: a space of its type.
+/// The width of a place with no glyph after `l`'s text: a letter of its type.
+/// A proportional space is hardly wider than the insert mode's bar.
 pub fn blank_w(l: &LaidLine, sheet: &Sheet, gs: &mut GlyphSource) -> i32 {
     let (face, px) = match l.segs.last() {
         Some(s) => (s.face, s.px),
         None => (sheet.face_body, sheet.body_px),
     };
-    let q = gs.advance_fx(face, px, ' ').unwrap_or(0);
+    let q = gs.advance_fx(face, px, 'n').unwrap_or(0);
     (q / GlyphSource::PEN_SCALE).max(sheet.mark_w).max(1)
 }
 

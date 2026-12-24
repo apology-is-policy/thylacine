@@ -442,6 +442,7 @@ mod tests {
         assert_eq!(last("42G"), Act::Row(42));
         assert_eq!(last("42g"), Act::Row(42), "at once, as in Nora");
         assert_eq!(last("3]o"), Act::Move(NextObject, 3));
+        assert_eq!(last("2[o"), Act::Move(PrevObject, 2));
         assert_eq!(last("4294967296999j"), Act::Lines(100_000));
         assert_eq!(typed("5vj")[1..], [Act::Select, Act::Lines(1)]);
         // Home is not a digit.
@@ -483,6 +484,7 @@ mod tests {
         let mut k = Keys::default();
         k.feed(0, 'g' as u32, 0, 1);
         assert_eq!(k.feed(0, 'g' as u32, 0, 2), Act::Nothing);
+        assert_eq!(k.feed(0, 'w' as u32, 0, 2), Act::Nothing, "nor ended by a key still held");
         assert_eq!(k.feed(0, 'g' as u32, 0, 1), Act::Move(Motion::Top, 1));
         // A release says nothing and drops nothing.
         k.feed(0, '3' as u32, 0, 1);

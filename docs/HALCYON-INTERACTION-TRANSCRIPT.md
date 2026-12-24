@@ -101,7 +101,8 @@ manual page that press `w` for an object change in the same commit.
 
 As approved on October 2. VIS fills the real extent of each selected character and
 outlines the moving end. NOR fills the character's laid width and draws its glyph again
-in contrasting ink. Blanks and line ends get the width of a space. INS keeps its bar.
+in contrasting ink. A line's end, where there is no character, gets the width of an `n`:
+a space of a proportional face is hardly wider than INS's bar. INS keeps its bar.
 Colours come from `DisplayMode::colors`. The row bands go.
 
 Geometry comes from the laid text's own pen positions, so kerning, wrapping and
