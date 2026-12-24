@@ -111,6 +111,8 @@ listings, some 240 KiB at the mount table's 1024 members, and a table may name 4
 (`union_snap.pages`), and so does each call that lists it, for a listing may outlast the last
 descriptor. The members go with the last of these, whatever else keeps the handle:
 a mount could otherwise have kept them for nothing ([[sub-kernel-handle]], [[sub-kernel-spoor]]).
+An open that the kernel makes for itself, which no table will name (a socket's files under
+`/net`, the program of an exec), keeps no members at all.
 
 **DMA buffers are on none of these axes.** A driver's DMA pages come from the
 same allocator as anon pages but are charged to no counter, so `page_count` is

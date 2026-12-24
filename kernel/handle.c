@@ -1310,9 +1310,17 @@ int handle_install_reserved_file(struct Proc *p, hidx_t h, rights_t rights,
     return handle_install_reserved_files(p, &f, 1, cloexec, /*paid=*/0);
 }
 
+#ifdef KERNEL_TESTS
+static bool g_refuse_install;
+void handle_refuse_install_for_test(void) { g_refuse_install = true; }
+#endif
+
 int handle_install_reserved_files(struct Proc *p, const struct handle_file *f,
                                   u32 n, bool cloexec, u32 paid) {
     struct HandleTable *t = proc_handles_or_extinct(p);
+#ifdef KERNEL_TESTS
+    if (g_refuse_install) { g_refuse_install = false; return -T_E_NOMEM; }
+#endif
 
     table_lock(t);
     u32 held = 0;

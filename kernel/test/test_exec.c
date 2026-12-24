@@ -1699,6 +1699,26 @@ static int ut_load(u32 pages, size_t filesz, size_t there, u32 budget, u32 *paid
     return rc;
 }
 
+// What the child of a space pays that maps one block of three pages, never to be written,
+// and one of a page: beside each other, or the second in a hole of the first.
+static u32 ut_two_blocks(bool parted) {
+    const u64 va = 0x40000000ull;
+    struct AddrSpace *as = addrspace_alloc(proc_default_page_budget());
+    struct Burrow *a = burrow_create_anon(3u * PAGE_SIZE, true), *b = burrow_create_anon(PAGE_SIZE, true);
+    bool ok = as && a && b && burrow_map_in(as, true, a, va, 3u * PAGE_SIZE, VMA_PROT_READ | VMA_PROT_EXEC) == 0;
+    if (ok && parted)       // an unmap takes a whole mapping: cut one out first
+        ok = burrow_protect_in(as, true, va + PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false) == 0 &&
+             burrow_unmap_in(as, va + PAGE_SIZE, PAGE_SIZE) == 0;
+    ok = ok && burrow_map_in(as, true, b, va + (parted ? 1u : 4u) * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ) == 0;
+    struct AddrSpace *child = ok ? addrspace_clone(as, false) : NULL;
+    const u32 paid = child ? child->page_count : 0;
+    if (child) { vma_drain_in(child); addrspace_unref(child); }
+    if (a) burrow_unref(a);
+    if (b) burrow_unref(b);
+    if (as) { vma_drain_in(as); addrspace_unref(as); }
+    return paid;
+}
+
 void test_exec_a_segment_taken_whole_is_charged(void) {
     const u32 all = proc_default_page_budget();
     const u32 block = (u32)burrow_backing_pages((size_t)UT_PAGES * PAGE_SIZE);
@@ -1714,6 +1734,9 @@ void test_exec_a_segment_taken_whole_is_charged(void) {
     int r2 = ut_load(UT_PAGES, 0x40, 0, all, &paid, &cut);
     g_ut_cut = false;
     TEST_ASSERT(r2 == 0 && cut == kid, "once, however many pieces a protect has cut it into");
+    const u32 beside = ut_two_blocks(false), parted = ut_two_blocks(true);
+    TEST_ASSERT(beside >= (u32)burrow_backing_pages(3u * PAGE_SIZE) + 1u, "two blocks are paid for");
+    TEST_EXPECT_EQ(parted, beside, "each once, also when one lies between the other's pieces");
     TEST_EXPECT_EQ(ut_load(UT_PAGES, 0x40, 0, block - 1u, &paid, &none), -(int)T_E_NOMEM,
                    "a budget a page short of the block refuses the image");
     TEST_EXPECT_EQ(paid, 0u, "with nothing paid");

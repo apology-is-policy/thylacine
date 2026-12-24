@@ -221,9 +221,12 @@ member[0], never to it ([[sub-kernel-stalk]]). A POINT-ONLY snap
 carries the full one — the header comment said "opened (STALK_OPEN)" alone
 until 2026-09-21. The snap is set once before
 the Spoor is published, never inherited by `spoor_clone` (a clone is a
-walk position, not a union open), and freed — members and point clunked —
-at `spoor_free_internal`; that lifetime is why readers need no lock
-beyond a ref on the Spoor.
+walk position, not a union open), and freed at `spoor_free_internal`,
+which is why the point needs no lock beyond a ref on the Spoor. Its list
+goes earlier, with the last descriptor, under a lock of its own (above).
+An open that gets no descriptor (`sys_open_private`, the resolution of a
+program) drops the whole snap at once, `spoor_union_forget`: nobody would
+list through it, and no table would pay for its members.
 
 `magic` at offset 0 is pinned by a `_Static_assert` whose message names
 the mechanism it defends: SLUB's freelist write at free lands at offset

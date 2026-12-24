@@ -169,7 +169,8 @@ static inline u8 qid_type_to_dtype(u8 qtype) {
 // a Treaddir on a clone-walked-but-unopened member, so an un-opened member is
 // silently dropped from the listing (UM-7 F1, the P0). `n` may be 0 (every
 // member denied/failed -> the union reads as empty). Immutable after the open;
-// each member clunked + the struct kfree'd with its Spoor. m[] is a snapshot
+// the members are clunked with the last descriptor (struct union_list below), the
+// rest goes with its Spoor. m[] is a snapshot
 // of the members that existed at open time (F4: taken atomically under one
 // ns_lock; F7: immune to later namespace edits) in declared search order.
 // UM-8c (R2-F1): each union member carries TWO fids. `opened` is OREAD-opened
@@ -223,6 +224,10 @@ void union_list_unref(struct union_list *list);
 
 // The last descriptor naming c has gone: so does c's list. NULL-safe in the snapshot.
 void spoor_union_left(struct Spoor *c);
+
+// c, just opened, is its opener's alone and no descriptor will name it: what the open of a
+// union keeps for listings and for resolution goes at once, and c is member[0]'s directory.
+void spoor_union_forget(struct Spoor *c);
 
 // union_snap_free -- drop the list, `self` and the point, and the snapshot. NULL-safe.
 // Used by spoor_free_internal (a union fd's teardown) and by the STALK_OPEN
