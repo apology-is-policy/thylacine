@@ -68,7 +68,8 @@ int           stalk_cross_mounts(p, probe, struct Spoor **out, bool *crossed_phe
 // union helpers (UM), exposed for the fd/rename create-dest and remove-parent:
 struct Spoor *stalk_union_member_holding(p, point, const char *leaf, int *errp);
 struct Spoor *stalk_union_create_member (p, point, int *errp);
-int           stalk_union_has_child(p, dir, const char *name, u32 namelen);  // 1 / 0 / -T_E_INTR
+int           stalk_union_has_child(p, dir, const char *name, u32 namelen);  // 1 / 0 / -T_E_INTR / a shortage
+bool          stalk_shortage(int why);  // EMFILE, ENFILE, ENOMEM: no hole in a union
 bool          stalk_call_ended(void);   // a caught note or a death ended this call
 ```
 
@@ -267,13 +268,13 @@ per member in declared order, and returns the **first hit**:
   the members or none (`union_members_take`, below), so a union is never
   searched cut short.
 - **Plan 9 union-skip on every non-fatal outcome.** A member that fails to cross
-  (a dead 9P session, a transient clone OOM — UM-8 F8), is not a directory,
+  (a dead 9P session — UM-8 F8), is not a directory,
   denies X-search, or simply lacks the component is **skipped**, not an error —
   unlike a lone directory, where an X denial is `EACCES`. Only exhausting all
   members is a miss (`ENOENT`), unless a member could not say: a failed cross or
   X-stat, or a walk whose reason is not `ENOENT`. Then "absent" is not known, and
   `*errp` carries the first such reason when no member holds the name
-  (`union_walk_failure`); it is also set on a clone OOM. The skip is the correction
+  (`union_walk_failure`). The skip is the correction
   for the bug where an earlier member's fault hid a name a later member held, and
   the reason keeps a lookup that could not answer from creating the file in an
   `MCREATE` member (`stalk.union_walk_failure`,
@@ -293,6 +294,17 @@ per member in declared order, and returns the **first hit**:
   `stalk_union_has_child` (`-T_E_INTR`). Pinned by
   `stalk.union_note_ends_the_search`: a noted arm and a control one variable
   away (the same refusal as a server's own) at each site, and a death arm.
+- **A shortage of the caller's is no hole** (2026-12-24). `stalk_shortage(why)` is
+  true of `EMFILE` (its fid share), `ENFILE` (the session's table) and `ENOMEM`. The
+  member is whole and may hold the name; the next one's entry would be a file the
+  path does not name, and until then a Proc at its share could open or remove it.
+  So the path walk and `stalk_union_member_holding` end with that reason, at the
+  cross, the X-stat and the walk alike; the union open fails rather than list
+  short; `stalk_union_has_child` answers it, and the listing stops there. By value,
+  not by origin: a server that says it is short is taken at its word. Every other
+  failure stays a hole. Pinned by `stalk.union_shortage_is_no_hole` (each reason at
+  each site; the control is the same refusal as `EIO`). Known: a dead FIRST member
+  fails the open of the whole union, since the fd itself is that member.
 - **First-hit wins**, in declared order, mirroring the readdir dedup —
   `stalk_union_has_child` is the name-presence probe that merge uses (no perm
   check, no symlink follow, because dedup is about presence, not access).
@@ -862,18 +874,19 @@ and when the Dev refuses with a recorded reason (a full fid table's `T_E_NFILE`,
 sets 0. `stalk_cross_src`, `stalk_cross_from` and the public
 `stalk_cross_mounts(p, probe, out, crossed_pheno, int *why)` thread it. Every resolve
 site starts a local at `T_E_IO` and fails the walk with it, quarry clones and union
-members included (`union_walk_failure` takes the member's reason); readdir paths pass
-NULL. Until this a crossing or a zero-component walk answered `EIO` for every refusal,
+members included (`union_walk_failure` takes the member's reason). Until this a crossing or a zero-component walk answered `EIO` for every refusal,
 so a full table read as a device fault. Test: `stalk.cross_mount_reason` (the tip
 crossing, the final quarry and a "." quarry each answer `ENFILE`; a refusal with no
 reason answers `EIO`; with the clone allowed the walk reaches its target).
-`stalk_union_has_child` calls the vtable raw on purpose: the readdir merge's presence
-probe reports nothing. A member
-that cannot answer that probe reads as not holding the name, so the later entry is still
-listed: a name may show twice in a listing, and is never lost to a member that could not
-say. A probe a caught note or a death ended answers `-T_E_INTR` instead, and its caller
-fails the call: the merged readdir returns what it has gathered, else `EINTR`, and
-create's existence check returns `EINTR` ([[sub-kernel-syscall-dispatch]]). No create or
+`stalk_union_has_child` is the readdir merge's presence probe. A broken member that
+cannot answer it reads as not holding the name, so the later entry is still
+listed: a name may show twice. The listing's cookie is an ordinal into the merged
+sequence, so a member that answers on one page and not on the next moves it by one, and
+a name can be passed over: known for a broken member, and why a shortage ends the
+listing. A probe a caught note or a death ended answers `-T_E_INTR`, one the caller was
+short for that reason, and the caller fails the call with it: the merged readdir returns
+what it has gathered, else the reason, and create's existence check returns it
+([[sub-kernel-syscall-dispatch]]). No create or
 unlink follows from it; both ask `stalk_union_member_holding`.
 A failure past the first name of a batched walk reaches the walk-NULL arm only from the
 per-component loop, after dev9p's sentinel or the arm's own fallback, so the gate before

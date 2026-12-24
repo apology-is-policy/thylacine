@@ -4683,12 +4683,12 @@ s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
     if (src->union_snap && src->union_snap->point) {
         int e = 0;
         struct Spoor *m0 = NULL;
-        bool dissolved = stalk_union_dissolved(p, src, &m0);
+        bool dissolved = stalk_union_dissolved(p, src, &m0, &e);
         struct Spoor *cm = dissolved
             ? m0
             : stalk_union_create_member(p, src->union_snap->point, &e);
         spoor_clunk(src);
-        if (!cm) return dissolved ? -(s64)T_E_IO : (e ? -(s64)e : -(s64)T_E_ACCES);
+        if (!cm) return e ? -(s64)e : -(s64)T_E_ACCES;
         src = cm;
     }
 
@@ -4772,7 +4772,7 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
                 // width: both callers refused a name past SYS_WALK_OPEN_NAME_MAX
                 int hc = stalk_union_has_child(p, src, name_scratch, (u32)name_len_raw);
                 if (hc > 0)      deny = -T_E_EXIST;
-                else if (hc < 0) deny = hc;     // a caught note ended the probe
+                else if (hc < 0) deny = hc;     // the probe was ended, or not made
             }
             spoor_clunk(src);
             return deny;
@@ -5303,8 +5303,11 @@ static s64 sys_fsync_handler(u64 fd_raw, u64 datasync_raw) {
 //
 // A member that fails to cross (a HOLE), is not a directory, or lacks a
 // .readdir slot is SKIPPED (Plan 9 union skip semantics), never a hard failure
-// of the whole listing. `out` is filled with whole dirents up to `want`; the
-// return is the byte count (> 0), 0 at end-of-directory, or -T_E_NOMEM/-T_E_IO.
+// of the whole listing. A shortage of the caller's (stalk_shortage) is no hole: the
+// listing ends there, since a dedup probe that is not made moves every later ordinal by
+// one and the next page would pass over a name. `out` is filled with whole dirents up to
+// `want`; the return is the byte count (> 0), 0 at end-of-directory, or the reason it
+// ended with nothing.
 enum { UNION_RD_TMP = 2048 };   // per-member read batch (kmalloc, off-stack)
 
 // `p` is the resolving Proc (its Territory holds the union's mount table);
@@ -5331,10 +5334,10 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     u64  idx    = 0;      // 0-based index into the merged-dedup sequence
     long outlen = 0;      // bytes written to `out`
     bool full   = false;
-    // A caught note or a death ended a member's read or a dedup probe: no later
-    // member is read (ARCH 8.8.3), and what was emitted is the merged sequence's
+    // A caught note, a death or a shortage ended a member's read or a dedup probe: no
+    // later member is read (ARCH 8.8.3), and what was emitted is the merged sequence's
     // own prefix.
-    bool ended  = false;
+    s64  ended  = 0;
 
     for (int k = 0; k < nmembers && !full && !ended; k++) {
         struct Spoor *m = members[k].opened;   // the OREAD fid -- readdir
@@ -5346,7 +5349,8 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
         for (;;) {
             long got = m->dev->readdir(m, tmp, UNION_RD_TMP, moff);
             if (got <= 0) {                                // member EOD / error
-                ended = got < 0 && stalk_call_ended();
+                if (got < 0 && stalk_call_ended())                 ended = -T_E_INTR;
+                else if (stalk_shortage(stalk_err_code((int)got))) ended = got;
                 break;
             }
             long pos = 0;
@@ -5371,7 +5375,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                     if (mj && (mj->qid.type & QTDIR))
                         dup = stalk_union_has_child(p, mj, nm, nlen);
                 }
-                if (dup < 0) { ended = true; break; }
+                if (dup < 0) { ended = dup; break; }
 
                 if (!dup) {
                     if (idx >= in_ordinal) {
@@ -5404,7 +5408,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     // silently truncate the listing. Unreachable at want >= 2048 (a dirent is
     // <= 24 + 255); the guard bounds a pathological tiny buffer.
     if (full && outlen == 0)                         return -T_E_INVAL;
-    if (ended && outlen == 0)                        return -T_E_INTR;
+    if (ended && outlen == 0)                        return ended;
     return (s64)outlen;   // 0 => nothing at/after in_ordinal => end-of-directory
 }
 
@@ -5626,12 +5630,12 @@ static struct Spoor *sys_union_dirfd_member(struct Proc *p, struct Spoor *c,
     if (dissolved) *dissolved = false;
     if (!c->union_snap || !c->union_snap->point) return NULL;
     struct Spoor *m0 = NULL;
-    if (stalk_union_dissolved(p, c, &m0)) {
+    int e = 0;
+    if (stalk_union_dissolved(p, c, &m0, &e)) {
         if (dissolved) *dissolved = true;
-        if (!m0) *err = -(s64)T_E_IO;
+        if (!m0) *err = -(s64)e;
         return m0;
     }
-    int e = 0;
     struct Spoor *m = want_create
         ? stalk_union_create_member(p, c->union_snap->point, &e)
         : stalk_union_member_holding(p, c->union_snap->point, leaf, &e);
@@ -14858,9 +14862,11 @@ s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s32 timeo
                              : sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT,
                                                           path, plen, 0u /* OREAD */,
                                                           &sp, &r);
+                if (rc < 0 && stalk_shortage((int)-rc)) rc = -(s64)T_E_NOMEM;
                 if (rc == -(s64)T_E_NOMEM || rc == -(s64)T_E_INTR) {
                     // V-5d F6: a SHORTAGE fails the whole call, as Linux's poll
-                    // and select do (ENOMEM), rather than posing as a broken fd.
+                    // and select do (ENOMEM, whatever ran short: neither names
+                    // EMFILE or ENFILE), rather than posing as a broken fd.
                     // So does a caught note that ended the open's wait: nothing is
                     // wrong with the socket, and the caller is owed its EINTR. A
                     // POLLNVAL here tells an event loop to close a live connection.

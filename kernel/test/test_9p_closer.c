@@ -2931,8 +2931,8 @@ void test_p9_closer_lock_ident_waits_out_a_reply_oom(void) {
     TEST_ASSERT(opened, "a walked file on its own session");
     TEST_EXPECT_EQ((u32)ident0, (u32)DEV9P_IDENT_UNKNOWN,
                    "CONTROL: the walked file's identity is not known yet");
-    TEST_EXPECT_EQ((u64)(s64)prc, (u64)(s64)-P9_E_IO,
-                   "CONTROL: a Tgetattr with no reply buffer fails");
+    TEST_EXPECT_EQ((u64)(s64)prc, (u64)(s64)-P9_E_NOMEM,
+                   "CONTROL: a Tgetattr with no reply buffer fails, and says why");
     TEST_EXPECT_EQ(ctl_ga, 0u, "CONTROL: and never reaches the server");
     TEST_ASSERT(o.thread, "a kernel thread");
     TEST_ASSERT(o.waited, "the identity learn waits, sending again, while no buffer can be had");

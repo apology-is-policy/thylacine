@@ -180,6 +180,7 @@ struct p9_rpc {
     // reaches): where it would wait for a free tag or for room in the
     // request ring, it is refused with nothing on the wire instead.
     bool           no_wait;
+    bool           no_mem;     // never sent for want of memory for its frame
 };
 
 // Receives a fid the server holds and nobody owns. Called under c->lock, so it

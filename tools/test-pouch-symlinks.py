@@ -21,7 +21,7 @@ MUTANTS={
  'slash-nofollow':[('openat.c','\tif (odir && !(flags & O_NOFOLLOW) && filename[len - 1] != \'/\' &&\n','\tif (odir && filename[len - 1] != \'/\' &&\n')],
  'lstat-follows':[('fstatat.c','(flag & AT_SYMLINK_NOFOLLOW) ? SYS_thyla_lstat : SYS_thyla_stat','SYS_thyla_stat')],
  'fstatat-any-flag':[('fstatat.c','\tif (flag & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH |\n\t             AT_STATX_SYNC_TYPE))\n\t\treturn __syscall_ret(-EINVAL);\n','')],
- 'stat-no-toolong':[('fstatat.c','\tif (len > POUCH_PATH_MAX) return __syscall_ret(-ENAMETOOLONG);\n','')],
+ 'stat-no-toolong':[('_pouch_fs.c','\tif (len > POUCH_PATH_MAX) return -ENAMETOOLONG;\n','')],
  'lchmod-follows':[('fchmodat.c','\tif (flag & AT_SYMLINK_NOFOLLOW) omode |= POUCH_ONOFOLLOW;\n','')],
  'lchmod-no-check':[('fchmodat.c','\t\telse if (S_ISLNK(st.st_mode)) r = -EOPNOTSUPP;\n','')],
  'fchmodat-any-flag':[('fchmodat.c','\tif (flag & ~AT_SYMLINK_NOFOLLOW) return __syscall_ret(-EINVAL);\n','')],

@@ -44,6 +44,10 @@
 #include <thylacine/syscall.h>   // struct t_stat, T_S_IFDIR/IFREG
 #include <thylacine/territory.h> // stalk-2: mount / unmount / territory_alloc
 #include <thylacine/types.h>
+#include <thylacine/poll.h>
+#include <thylacine/vivarium.h>
+
+#include "../../mm/slub.h"
 
 // POUNCE (docs/POUNCE-DESIGN.md): stalkfix implements Dev.walk_attrs, so the
 // ENTIRE pre-existing battery below now resolves through the pounce fast path
@@ -291,6 +295,7 @@ static int g_fix_walkattrs_calls;
 static bool g_fix_walk0_fail;
 static u64  g_fix_walk0_fail_qid;   // the same for the clone of this source only
 static int  g_fix_walk0_fail_rc;    // the reason those clones record (0: none)
+static int  g_fix_walk0_fail_skip;  // clones of that source let through first
 
 static u32  g_fix_intr_walks;
 static bool g_fix_walk_intr;
@@ -312,6 +317,7 @@ static int         g_fix_walk_err2_rc;
 // leaves the call's mark, as a caught note's unwind does (ARCH 8.8.3), and a stat or
 // readdir refusal answers EINTR.
 static bool        g_fix_err_marks;
+static int         g_fix_err_rc;            // a stat or readdir refused without a mark (0: EIO)
 static u64         g_fix_readdir_err_qid;   // a readdir of this directory is refused
 static int         g_fix_readdir_calls;     // readdirs of an opened directory
 
@@ -334,7 +340,8 @@ static struct Walkqid *fix_walk(struct Spoor *c, struct Spoor *nc,
     g_fix_walk_intr = g_fix_walk_intr || current_thread()->note_interruptible;
     if (!c || nname < 0) return NULL;
     if (nname == 0 && (g_fix_walk0_fail ||
-                       (g_fix_walk0_fail_qid && c->qid.path == g_fix_walk0_fail_qid))) {
+                       (g_fix_walk0_fail_qid && c->qid.path == g_fix_walk0_fail_qid &&
+                        g_fix_walk0_fail_skip-- <= 0))) {
         if (g_fix_walk0_fail_rc) dev_walk_failed(g_fix_walk0_fail_rc);
         if (g_fix_err_marks) current_thread()->note_call_unwound = true;
         return NULL;
@@ -401,7 +408,7 @@ static int g_fix_stat_calls;
 static int fix_stat_native(struct Spoor *c, struct t_stat *out) {
     if (!c || !out) return -1;
     if (g_fix_stat_err_qid && c->qid.path == g_fix_stat_err_qid) {
-        if (!g_fix_err_marks) return -T_E_IO;
+        if (!g_fix_err_marks) return g_fix_err_rc ? g_fix_err_rc : -T_E_IO;
         current_thread()->note_call_unwound = true;
         return -T_E_INTR;
     }
@@ -663,7 +670,7 @@ static long fix_readdir(struct Spoor *c, void *buf, long n, s64 off) {
     if (!(c->flag & COPEN)) return -1;
     g_fix_readdir_calls++;
     if (g_fix_readdir_err_qid && c->qid.path == g_fix_readdir_err_qid) {
-        if (!g_fix_err_marks) return -T_E_IO;
+        if (!g_fix_err_marks) return g_fix_err_rc ? g_fix_err_rc : -T_E_IO;
         current_thread()->note_call_unwound = true;
         return -T_E_INTR;
     }
@@ -3055,14 +3062,22 @@ void test_stalk_union_dissolved_helper(void) {
     TEST_ASSERT(ufd && ufd->union_snap, "union fd");
 
     struct Spoor *m0 = NULL;
-    TEST_ASSERT(!stalk_union_dissolved(&p, ufd, &m0), "a live union is not dissolved");
+    int why = -1;
+    TEST_ASSERT(!stalk_union_dissolved(&p, ufd, &m0, &why), "a live union is not dissolved");
     TEST_ASSERT(m0 == NULL, "and hands out nothing");
-    TEST_ASSERT(!stalk_union_dissolved(&p, root, &m0), "a plain handle is not a union");
+    TEST_ASSERT(!stalk_union_dissolved(&p, root, &m0, &why), "a plain handle is not a union");
 
     TEST_EXPECT_EQ(unmount(p.territory, pt), 0, "unmount member 0");
     TEST_EXPECT_EQ(unmount(p.territory, pt), 0, "unmount member 1");
-    TEST_ASSERT(stalk_union_dissolved(&p, ufd, &m0), "dissolved");
-    TEST_ASSERT(m0 != NULL, "member[0] handed out");
+    g_fix_walk0_fail_qid = 22;
+    g_fix_walk0_fail_rc  = -T_E_MFILE;
+    bool short_of = stalk_union_dissolved(&p, ufd, &m0, &why);
+    g_fix_walk0_fail_qid = 0;
+    g_fix_walk0_fail_rc  = 0;
+    TEST_ASSERT(short_of && m0 == NULL, "dissolved, and no fid for its member[0]");
+    TEST_EXPECT_EQ(why, T_E_MFILE, "which it says");
+    TEST_ASSERT(stalk_union_dissolved(&p, ufd, &m0, &why), "dissolved");
+    TEST_ASSERT(m0 != NULL && why == 0, "member[0] handed out");
     TEST_EXPECT_EQ((u64)m0->qid.path, (u64)22, "it is member[0] (22)");
     TEST_ASSERT(m0 != ufd && (m0->flag & COPEN) == 0, "a fresh, UNOPENED clone");
     spoor_clunk(m0);
@@ -3356,7 +3371,8 @@ void test_stalk_union_covered_dissolved(void) {
     TEST_EXPECT_EQ(live_after, live_before, "no Spoor leak across the dissolved resolves");
 
     struct Spoor *m0 = NULL;
-    TEST_ASSERT(stalk_union_dissolved(&p, ufd, &m0), "the helper agrees: dissolved");
+    int why = 0;
+    TEST_ASSERT(stalk_union_dissolved(&p, ufd, &m0, &why), "the helper agrees: dissolved");
     TEST_ASSERT(m0 != NULL && (u64)m0->qid.path == (u64)34, "and hands out member[0] (34)");
     if (m0) spoor_clunk(m0);
 
@@ -3687,6 +3703,7 @@ void test_stalk_walk_attrs_unknown_mount_split(void) {
     int e[4], armed[4];
     struct Spoor *q[4];
     u64 link = 0;
+    s64 live = -(s64)(spoor_total_allocated() - spoor_total_freed());
     e[0] = -12345;
     q[0] = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e[0]);
     armed[0] = 0;
@@ -3712,10 +3729,16 @@ void test_stalk_walk_attrs_unknown_mount_split(void) {
     e[3] = -12345;
     q[3] = stalk_err(&p, root, "a/deep/lnleaf", 13, STALK_WALK, 0, &e[3]);
     armed[3] = g_fix_wa_unknown_in;
-    g_fix_wa_unknown_in  = 0;
     if (q[3]) link = q[3]->qid.path;
+    struct t_stat st = { 0 };
+    int es = 0;
+    g_fix_wa_unknown_in  = 2;         // and of a stat, whose last run binds nothing
+    int rs = stalk_stat(&p, root, "a/deep/lnleaf", 13, 0, &st, &es);
+    int armed_s = g_fix_wa_unknown_in;
+    g_fix_wa_unknown_in  = 0;
 
     for (u32 k = 0; k < 4; k++) if (q[k]) spoor_clunk(q[k]);
+    live += (s64)(spoor_total_allocated() - spoor_total_freed());
     territory_unref(p.territory);
     spoor_clunk(src);
     spoor_clunk(mp);
@@ -3730,7 +3753,10 @@ void test_stalk_walk_attrs_unknown_mount_split(void) {
     TEST_EXPECT_EQ(un, 0, "unmount");
     TEST_ASSERT(q[3] != NULL, "past a link the name is found");
     TEST_EXPECT_EQ(link, 4ull, "a/deep/leaf");
-    TEST_EXPECT_EQ((u64)(armed[1] + armed[2] + armed[3]), 0ull, "each reached the re-walk");
+    TEST_EXPECT_EQ(rs, 0, "a stat finds it too");
+    TEST_EXPECT_EQ((u64)st.qid_path, 4ull, "the same file");
+    TEST_EXPECT_EQ((u64)(armed[1] + armed[2] + armed[3] + armed_s), 0ull, "each reached the re-walk");
+    TEST_EXPECT_EQ(live, 0ll, "and no Spoor is left behind");
 }
 
 void test_stalk_stat_query(void) {
@@ -6326,4 +6352,206 @@ void test_stalk_union_note_ends_the_search(void) {
     TEST_ASSERT(!dhit, "a death pending ends the holder search");
     TEST_EXPECT_EQ(g_un_err, T_E_INTR, "with EINTR");
     TEST_EXPECT_EQ(g_un_walks, 0, "no member walked");
+}
+
+// A shortage of the caller's own (no fid, no table slot, no memory) is no hole in a
+// union: the member it could not ask may hold the name, and the next member's entry is
+// another file. Each search, the open and the listing end with the reason. The control,
+// one variable away, is a member that is broken (EIO): skipped, and um2 answers.
+#define UNS_N 4
+void test_stalk_union_shortage_is_no_hole(void) {
+    static const int rcs[UNS_N] = { -T_E_MFILE, -T_E_NFILE, -T_E_NOMEM, -T_E_IO };
+    struct Proc p;
+    struct Spoor *root = cross_setup(&p);
+    TEST_ASSERT(root != NULL && p.territory != NULL, "cross_setup");
+    struct Spoor *um1 = stalk(&p, root, "um1",  3, STALK_WALK,  0);
+    struct Spoor *um2 = stalk(&p, root, "um2",  3, STALK_WALK,  0);
+    struct Spoor *pt  = stalk(&p, root, "umpt", 4, STALK_MOUNT, 0);
+    bool up = um1 && um2 && pt && mount(p.territory, um1, pt, MREPL) == 0 &&
+              mount(p.territory, um2, pt, MAFTER) == 0;
+    int eq = 0;
+    struct Spoor *q = up ? stalk_err(&p, root, "umpt", 4, STALK_OPEN, 0, &eq) : NULL;
+
+    // [what is refused: a member's clone, its stat, its walk of "shared"]
+    int walk_e[UNS_N][3], hold_e[UNS_N][3], open_e[UNS_N][3], open_n[UNS_N][3];
+    u64 walk_q[UNS_N][3], hold_q[UNS_N][3];
+    int  probe[UNS_N];
+    long first[UNS_N], next[UNS_N], short_n[UNS_N];
+    s64  next_rc[UNS_N], short_rc[UNS_N];
+    static u8 buf[512];
+    s64 live = -(s64)(spoor_total_allocated() - spoor_total_freed());
+    int none_e[3] = { 0 };
+    for (u32 k = 0; q && k < 3; k++) {                 // no fixture's word: the Walkqid itself
+        g_walkqid_fail_in = (int)k % 2 + 1;            // the cross's, then the name's
+        struct Spoor *c = k < 2
+            ? stalk_union_member_holding(&p, pt, "shared", &none_e[k])
+            : stalk_err(&p, root, "umpt", 4, STALK_OPEN, 0, &none_e[k]);
+        g_walkqid_fail_in = 0;
+        if (c) { none_e[k] = -1; spoor_clunk(c); }
+    }
+    for (u32 r = 0; q && r < UNS_N; r++) {
+        for (u32 w = 0; w < 3; w++) {
+            if (w == 0) { g_fix_walk0_fail_qid = 22; g_fix_walk0_fail_rc = rcs[r]; }
+            if (w == 1) { g_fix_stat_err_qid   = 22; g_fix_err_rc        = rcs[r]; }
+            if (w == 2) walk_reason_set("shared", 22, rcs[r], 0);
+            walk_e[r][w] = hold_e[r][w] = open_e[r][w] = 0;
+            struct Spoor *c = stalk_err(&p, root, "umpt/shared", 11, STALK_WALK, 0, &walk_e[r][w]);
+            walk_q[r][w] = c ? c->qid.path : 0;
+            if (c) spoor_clunk(c);
+            struct Spoor *h = stalk_union_member_holding(&p, pt, "shared", &hold_e[r][w]);
+            hold_q[r][w] = h ? h->qid.path : 0;
+            if (h) spoor_clunk(h);
+            walk_reason_clear();
+            g_fix_walk0_fail_qid = 0;
+            // The open: um2, since the fd itself is um1 and an open without um1 fails
+            // anyway. It walks no name; its third refusal is the clone the listing probes.
+            if (w == 1) g_fix_stat_err_qid = 25;
+            else { g_fix_walk0_fail_qid = 25; g_fix_walk0_fail_rc = rcs[r]; g_fix_walk0_fail_skip = (int)w / 2; }
+            struct Spoor *o = stalk_err(&p, root, "umpt", 4, STALK_OPEN, 0, &open_e[r][w]);
+            open_n[r][w] = o && o->union_snap ? o->union_snap->n : -1;
+            if (o) spoor_clunk(o);
+            g_fix_walk0_fail_qid = 0; g_fix_walk0_fail_rc = 0; g_fix_walk0_fail_skip = 0;
+            g_fix_stat_err_qid   = 0; g_fix_err_rc        = 0;
+        }
+        walk_reason_set("shared", 22, rcs[r], 0);      // the listing asks um1 for um2's "shared"
+        probe[r]   = stalk_union_has_child(&p, um1, "shared", 6);
+        s64 got    = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
+        first[r]   = un_count_entries(buf, got, NULL);
+        next_rc[r] = union_readdir_run(&p, q, buf, (long)sizeof(buf), 2);
+        next[r]    = un_count_entries(buf, next_rc[r], NULL);
+        walk_reason_clear();
+        g_fix_readdir_err_qid = 22; g_fix_err_rc = rcs[r];
+        short_rc[r] = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
+        short_n[r]  = un_count_entries(buf, short_rc[r], NULL);
+        g_fix_readdir_err_qid = 0;  g_fix_err_rc = 0;
+    }
+    bool ran = q != NULL;
+    live += (s64)(spoor_total_allocated() - spoor_total_freed());
+    if (q) spoor_clunk(q);
+    territory_unref(p.territory);
+    if (um1) spoor_clunk(um1);
+    if (um2) spoor_clunk(um2);
+    if (pt)  spoor_clunk(pt);
+    spoor_unref(root);
+
+    TEST_ASSERT(ran, "the union opens");
+    TEST_EXPECT_EQ(live, 0ll, "no early end leaves a Spoor behind");
+    for (u32 k = 0; k < 3; k++)
+        TEST_EXPECT_EQ(none_e[k], T_E_NOMEM, "a walk that finds no memory for its answer says so");
+    for (u32 r = 0; r < UNS_N; r++) {
+        bool own = r < UNS_N - 1;
+        int  why = -rcs[r];
+        for (u32 w = 0; w < 3; w++) {
+            TEST_EXPECT_EQ(walk_q[r][w], own ? 0ull : 26ull, "um2's shared stands in only for a broken um1");
+            TEST_EXPECT_EQ(walk_e[r][w], own ? why : 0, "the path walk says what it was short of");
+            TEST_EXPECT_EQ(hold_q[r][w], own ? 0ull : 25ull, "nor is um2 the member a remove would act on");
+            TEST_EXPECT_EQ(hold_e[r][w], own ? why : 0, "and its search says why");
+            TEST_EXPECT_EQ(open_n[r][w], own ? -1 : 1, "a directory opens whole, or without a broken member");
+            TEST_EXPECT_EQ(open_e[r][w], own ? why : 0, "or says why not");
+        }
+        TEST_EXPECT_EQ(probe[r], own ? rcs[r] : 0, "a probe that was not made is no absence");
+        TEST_EXPECT_EQ(first[r], own ? 2l : 4l, "the listing stops at it, with what is sure");
+        TEST_EXPECT_EQ(next[r], own ? 0l : 2l, "and goes on from there once it can");
+        if (own) TEST_EXPECT_EQ(next_rc[r], (s64)rcs[r], "until then it says why");
+        TEST_EXPECT_EQ(short_n[r], own ? 0l : 1l, "a member that could not be read is not passed over");
+        if (own) TEST_EXPECT_EQ(short_rc[r], (s64)rcs[r], "with the reason");
+    }
+}
+
+// A create by the handle of a dissolved union binds a fid for the handle's member[0]:
+// at the caller's share it says so, and no EIO, which reads as a broken directory. The
+// control has the fid.
+void test_stalk_union_dissolved_at_the_share(void) {
+    struct Proc *p = ocp_proc("/");
+    TEST_ASSERT(p != NULL, "proc + territory");
+    struct Spoor *root = p->territory->root_spoor;
+    struct Spoor *um1 = stalk(p, root, "um1",  3, STALK_WALK,  0);
+    struct Spoor *um2 = stalk(p, root, "um2",  3, STALK_WALK,  0);
+    struct Spoor *pt  = stalk(p, root, "umpt", 4, STALK_MOUNT, 0);
+    s64 r[2] = { 0 };
+    u64 parent = 0;
+    hidx_t fd = -1;
+    if (um1 && um2 && pt && mount(p->territory, um1, pt, MBEFORE) == 0 &&
+        mount(p->territory, um2, pt, MAFTER) == 0) {
+        struct Spoor *ufd = stalk(p, root, "umpt", 4, STALK_OPEN, 0);
+        if (ufd) fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, ufd);
+        if (ufd && fd < 0) spoor_clunk(ufd);
+    }
+    bool gone = fd >= 0 && unmount(p->territory, pt) == 0 && unmount(p->territory, pt) == 0;
+    fixmade_reset();
+    if (gone) {
+        g_fix_walk0_fail_qid = 22;
+        g_fix_walk0_fail_rc  = -T_E_MFILE;
+        r[0] = sys_walk_create_kname_for_proc(p, (u64)fd, "newfile", 7, 1 /*OWRITE*/, 0644);
+        g_fix_walk0_fail_qid = 0;
+        g_fix_walk0_fail_rc  = 0;
+        r[1] = sys_walk_create_kname_for_proc(p, (u64)fd, "newfile", 7, 1 /*OWRITE*/, 0644);
+        parent = g_fix_create_last_parent;
+    }
+    if (um1) spoor_clunk(um1);
+    if (um2) spoor_clunk(um2);
+    if (pt)  spoor_clunk(pt);
+    ocp_teardown(p);
+    TEST_ASSERT(gone, "a handle whose union has dissolved");
+    TEST_EXPECT_EQ(r[0], -(s64)T_E_MFILE, "no fid for its member[0]: the caller's shortage");
+    TEST_ASSERT(r[1] >= 0, "control: with one it creates");
+    TEST_EXPECT_EQ(parent, (u64)22, "in member[0] (22)");
+}
+
+// A walk on a kernel Dev that finds no memory is no miss: the name may be there, and
+// what reads "absent" creates. Each Dev answers NULL for want of its Walkqid; the
+// reason is the allocator's to record. The control walks with memory.
+void test_stalk_no_memory_is_no_miss(void) {
+    static const char dcs[] = { 'm', 'p', 'C', 'd', 'H' };
+    int asked = 0;
+    for (u32 k = 0; k < sizeof dcs; k++) {
+        struct Dev *d = dev_lookup_by_dc(dcs[k]);
+        struct Spoor *at = d && d->attach && d->walk ? d->attach(NULL) : NULL;
+        if (!at) continue;
+        int why[2] = { -1, -1 };
+        for (u32 m = 0; m < 2; m++) {
+            struct Spoor *nc = spoor_clone(at);
+            if (!nc) continue;
+            g_walkqid_fail_in = m == 0 ? 1 : 0;
+            struct Walkqid *w = dev_walk(at, nc, NULL, 0, &why[m]);
+            g_walkqid_fail_in = 0;
+            if (w) { walkqid_free(w); spoor_clunk(nc); }
+            else   { nc->aux = NULL; spoor_unref(nc); }
+        }
+        spoor_clunk(at);
+        asked++;
+        TEST_EXPECT_EQ(why[0], T_E_NOMEM, "a walk without memory says so");
+        TEST_EXPECT_EQ(why[1], 0, "control: with memory it lands");
+    }
+    TEST_ASSERT(asked > 0, "a Dev was asked");
+}
+
+// A guest's poll opens a socket's readiness file. A Proc at its fid share is short, not
+// its socket broken: POLLNVAL would have an event loop close a live connection. The
+// control, one variable away, is a /net that fails.
+void test_stalk_guest_poll_at_the_share(void) {
+    struct Proc *p = ocp_proc("/");
+    TEST_ASSERT(p != NULL, "proc + territory");
+    p->phenotype = PHENO_LINUX;
+    p->socktab   = (struct viv_socktab *)kzalloc(sizeof(struct viv_socktab), 0);
+    s64 r[2] = { 0 };
+    s16 got[2] = { 0 };
+    bool up = p->socktab != NULL;
+    if (up) {
+        for (u32 i = 0; i < VIV_SOCK_MAX; i++) p->socktab->s[i].fd = -1;
+        viv_socktab_claim(p->socktab, 5, VIV_NET_TCP, 9, VIV_SOCK_CONNECTED, NULL);
+        for (u32 k = 0; k < 2; k++) {
+            struct pollfd fd = { .fd = 5, .events = POLLIN, .revents = 0 };
+            walk_reason_set("net", 0, k == 0 ? -T_E_MFILE : -T_E_IO, 0);
+            r[k] = viv_poll_translated(p, &fd, 1, 0);
+            walk_reason_clear();
+            got[k] = fd.revents;
+        }
+    }
+    ocp_teardown(p);
+    TEST_ASSERT(up, "a socket table");
+    TEST_EXPECT_EQ(r[0], -(s64)T_E_NOMEM, "at the share the whole call says it is short");
+    TEST_EXPECT_EQ(got[0], (s16)0, "and nothing of the socket");
+    TEST_EXPECT_EQ(r[1], 1ll, "control: a /net that fails answers for the entry");
+    TEST_EXPECT_EQ(got[1], (s16)POLLNVAL, "as POLLNVAL");
 }

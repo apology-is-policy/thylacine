@@ -23,7 +23,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -1187,6 +1187,9 @@ of M15, F1; the test's `n_kid` leg). A union's merged readdir ends the same
 way: a member's readdir failing while the call's note mark is set, or a dedup
 probe answering -T_E_INTR, stops the merge, which returns the entries it has
 gathered, else EINTR ([[sub-kernel-stalk]]; `stalk.union_note_ends_the_search`).
+A shortage of the caller's (EMFILE, ENFILE, ENOMEM) in either stops it too, with that
+reason: a probe not made would move every later ordinal by one
+(`stalk.union_shortage_is_no_hole`).
 
 ### The hardware-mint sequence, and where the same idea is factored and where it is copied
 

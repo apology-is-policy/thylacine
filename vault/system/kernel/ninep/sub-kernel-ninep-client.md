@@ -27,7 +27,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -461,7 +461,12 @@ caller died while parked on back-pressure, or its spill buffer could not be
 allocated -- is taken back with `p9_session_retract_unsent`, which re-binds
 the fid into the slot the Tclunk kept ([[sub-kernel-ninep-session]]). Each
 returns `-P9_E_AGAIN`; every other op keeps `-P9_E_IO`, since `P9_E_AGAIN` is
-EAGAIN and a read must never surface it for a spill-OOM. A dead session keeps
+EAGAIN and a read must never surface it for a spill-OOM. Of these an op that only
+looks (Twalk, Twalkgetattr, Tgetattr, Tlopen, Treaddir) and was not sent for want of
+memory, for its reply or its spill, answers `-P9_E_NOMEM` (`client_no_memory_rc`): a
+union takes that for a shortage and no hole ([[sub-kernel-stalk]]). The rest keep EIO,
+by which the closer knows a write it may send again and a lock's caller one that may
+have been granted. Test: `dev9p.no_memory_is_told`. A dead session keeps
 `-P9_E_IO`: its fids died with it. Tests, each seen red by a sabotage:
 `9p_client.clunk_dying_keeps_fid_bound`, `.clunk_killed_while_parked`,
 `.clunk_killed_in_tag_drain`, `.clunk_dying_waiter_sends_no_flush`,

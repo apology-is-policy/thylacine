@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -156,7 +156,8 @@ Tclunk is sent.
   Tclunk, then `release(job)` -- so the rest of a last close that may not
   wait for its server (dev9p's staged write-behind run) is finished by a
   closer. On `-1` the caller still owns the job. `p9_attached_defer_clunk` is
-  the job-less form. A job whose run fails with `-P9_E_IO` while the fid is
+  the job-less form. A job whose run fails with `-P9_E_IO`, or `-P9_E_NOMEM` (a walk
+  of its own that found no memory), while the fid is
   still bound is run again with `closer_send`'s backoff (`closer_run_job`: 10
   tries from 1 ms, about 1 s): a write never sent for want of memory comes
   back as the same `-EIO` as a server's refusal (its EIO, or its EBADF, which
