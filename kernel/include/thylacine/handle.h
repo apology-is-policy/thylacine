@@ -853,6 +853,9 @@ void handle_grow_refuse_for_test(struct Proc *p);
 // test: a hook left armed would act on a later Proc at the same address.
 bool handle_grow_disarm_for_test(void);
 
+// The next install of a file at a reserved number is refused, as for want of memory.
+void handle_refuse_install_for_test(void);
+
 // p's table's install count (struct HandleTable.installs).
 u64 handle_table_installs(struct Proc *p);
 

@@ -302,7 +302,7 @@ static bool vma_is_cow(const struct Vma *v) {
 // parent's mappings rather than an insert walk from the head for each.
 static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
                           const struct Vma *src_vma, struct Vma **tail,
-                          const struct Burrow **paid_block) {
+                          u64 turn) {
     // Private kernel ring pages can submit operations, so a child must never
     // inherit them, even as read-only aliases or after protect/split. Ordinary
     // registered user-buffer VMAs are NOT tagged and retain their existing
@@ -380,12 +380,13 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         // The other such block is an executable segment no file page can back, which
         // its space paid for (exec_segment_whole). The child holds it as well, after
         // the parent has gone too: it pays the same, as for its COW pages below. The
-        // clock page is the kernel's. A protect may have cut the segment, and it is paid
-        // for once: exec maps each block once, so the pieces of one follow each other.
-        if (backing != vdso_clock_burrow() && backing != *paid_block) {
+        // clock page is the kernel's. A protect or an unmap may have cut the block, and it
+        // is paid for once: the first piece leaves this clone's number on it. Another space
+        // that maps it may be cloned meanwhile and leave its own, and then a later piece
+        // here pays again: too much, never too little.
+        if (backing != vdso_clock_burrow() &&
+            __atomic_exchange_n(&backing->clone_turn, turn, __ATOMIC_RELAXED) != turn)
             whole = (u32)burrow_backing_pages(backing->size);
-            *paid_block = backing;
-        }
         break;
     case BURROW_TYPE_ANON_SHARED:
         // Votes 117 + 119 (ARCH 28 I-44): shared, writable or not -- sharing
@@ -506,9 +507,10 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
     // PHASE 2 -- build the child. The only phase that can fail.
     bool ok = true;
     struct Vma *tail = NULL;
-    const struct Burrow *paid_block = NULL;
+    static u64 s_turn;
+    const u64 turn = __atomic_add_fetch(&s_turn, 1u, __ATOMIC_RELAXED);
     for (struct Vma *v = src->vmas; v && ok; v = v->next)
-        ok = clone_one_vma(dst, exempt, v, &tail, &paid_block);
+        ok = clone_one_vma(dst, exempt, v, &tail, turn);
 
     // B-1a: retire the per-Burrow dedupe cursors clone_one_vma parked, on every
     // outcome, while src->lock still excludes the next clone of this space. A

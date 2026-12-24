@@ -367,6 +367,11 @@ struct Burrow {
     // unlocks -- NULL at all other times, and never read by anything else.
     struct Burrow   *clone_cursor;
 
+    // BURROW_TYPE_ANON, which parent and child share: the number of the last
+    // addrspace_clone that made its child pay for the block. Never 0, never used twice.
+    // Atomic, under no lock.
+    u64              clone_turn;
+
     // ARCH 6.5 "Adjacent anonymous mappings merge" (B-3e): ANON_LAZY only.
     // Every mapping of the Burrow puts its byte offset 0 at ONE address,
     // lazy_va0 = vaddr_start - burrow_offset: a split or a trim moves start

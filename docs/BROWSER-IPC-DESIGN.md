@@ -488,7 +488,7 @@ holds an object while it has a handle to it or an unclaimed offer of it.**
 | Mapping | Counts the whole object against the existing shared-in limit, for each mapping: 128 MiB, or the process's page budget if that is smaller. Without the budget, a helper given 16 MiB could map, close and make again until it had 128. The count is separate from the one for handles, because that limit also covers display surfaces: held handles must not be able to stop a program from showing its windows |
 | Closing an end | Withdraws what the process offered on it (6.1), so nobody pays for an offer they can no longer take back |
 | Exit | Everything the process holds or has offered is released |
-| What keeps an object without a handle | Nothing. Its memory goes with its last handle or offer, not with its last reference, so a mount or a ring that still refers to the file holds no memory that nobody is counted for. A listing of a union directory in flight keeps the members until it ends, and its call is counted for them |
+| What keeps an object without a handle | Almost nothing. Its memory goes with its last handle or offer, not with its last reference, so a mount or a ring that still refers to the file holds no memory that nobody is counted for. A listing of a union directory in flight keeps the members until it ends, and its call is counted for them. An open that the kernel makes for itself, and that no table will name (a socket's files under `/net`, a program), keeps no members at all |
 
 So every byte is counted against at least one living process at every moment: a holder,
 an offerer, or one that has it mapped. There is no payer who can die and leave memory

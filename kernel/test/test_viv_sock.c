@@ -62,7 +62,8 @@ static struct {
     u32  data_fail;       // != 0: the NEXT data Tlopen answers Rlerror(this)
     u32  verb_fail;       // != 0: the NEXT ctl Twrite answers Rlerror(this)
     u32  accept_n;        // the conversation a listen open hands back
-    bool data_is_dir;     // the server calls a data file a directory
+    u8   as_dir;          // the kind of node that the server calls a directory
+    bool ready;           // there are readiness files, NS_FILE
     const char *status;   // a status file's content; NULL: there is no status file
     u32  status_reads;
     char verb[48];
@@ -152,6 +153,7 @@ static bool ns_step(u8 *kind, u32 *n, u64 *qpath, const u8 *nm, u16 len) {
     else if (ns_name_is(nm, len, "listen"))           k = NS_LISTEN;
     else if (ns_name_is(nm, len, "remote"))           k = NS_FILE;
     else if (ns_name_is(nm, len, "status") && g_ns.status) k = NS_STATUS;
+    else if (ns_name_is(nm, len, "ready") && g_ns.ready)   k = NS_FILE;
     else                                              return false;
     u64 h = *qpath >> 8;
     for (u16 i = 0; i < len; i++) h = h * 131u + nm[i];
@@ -184,7 +186,7 @@ static const u8 g_ns_other[4] = { 10, 0, 0, 9 };
 
 static void ns_qid(u8 *b, u8 kind, u64 qpath) {
     // netd answers for the readiness of its data, and reads the marks in an offset.
-    b[0] = (kind == NS_DIR || (kind == NS_DATA && g_ns.data_is_dir)) ? P9_QTDIR
+    b[0] = (kind == NS_DIR || kind == g_ns.as_dir) ? P9_QTDIR
          : (kind == NS_DATA) ? P9_QTPOLL : P9_QTFILE;
     ns_put64(b + 5, qpath);
 }
@@ -584,23 +586,80 @@ void test_vivsock_accept_wait_is_over(void) {
     TEST_EXPECT_EQ(akind, (u8)NS_DATA, "and names that conversation's data file");
 }
 
-// What /net is, the caller's namespace says. A directory where a conversation's data should
-// be is refused: a socket is a file, and the open of a union of directories is memory that an
-// install which cannot fail has no way to refuse.
+// What /net is, the caller's namespace says. A directory is no file of a connection: accept
+// and connect refuse one as its data, socket one as its ctl, and a poll has no readiness
+// file in it for the socket table to keep. The control, one variable away: a file.
 void test_vivsock_a_directory_is_no_connection(void) {
     struct Proc *p = ns_proc();
     TEST_ASSERT(p != NULL, "fixture: a /net stub over dev9p");
     s64 lfd = ns_socket(p, VIV_NET_TCP, 7, VIV_SOCK_LISTENING);
-    g_ns.data_is_dir = true;
-    s64 afd = (lfd >= 0) ? viv_accept_for_test(p, (u64)lfd) : -1;
-    g_ns.data_is_dir = false;
-    u32 dopens = g_ns.data_opens;
-    s64 again = (lfd >= 0) ? viv_accept_for_test(p, (u64)lfd) : -1;
+    s64 cfd = ns_socket(p, VIV_NET_TCP, 8, VIV_SOCK_FRESH);
+    bool up = lfd >= 0 && cfd >= 0;
+    g_ns.clone_n = 9;
+    g_ns.ready   = true;
+    struct { s64 accept, connect, socket, poll; s16 seen; bool kept; u8 state, names; } r[2];
+    for (u32 k = 0; up && k < 2; k++) {
+        const bool dir = k == 0;
+        g_ns.as_dir  = dir ? NS_DATA : 0;
+        r[k].accept  = viv_accept_for_test(p, (u64)lfd);
+        r[k].connect = viv_sock_connect_for_test(p, (u64)cfd, g_ns_peer, 80);
+        struct viv_sock e = { 0 };
+        r[k].state   = ns_row(p, cfd, &e) ? (u8)e.state : 0xffu;
+        r[k].names   = ns_fd_kind(p, cfd);
+        g_ns.as_dir  = dir ? NS_CTL : 0;
+        r[k].socket  = viv_socket_for_test(p, 2 /* AF_INET */, 1 /* SOCK_STREAM */, 0);
+        g_ns.as_dir  = dir ? NS_FILE : 0;
+        struct pollfd pfd = { .fd = (s32)lfd, .events = POLLIN };
+        r[k].poll    = viv_poll_translated(p, &pfd, 1, 0);
+        r[k].seen    = pfd.revents;
+        struct Spoor *sp = NULL;
+        r[k].kept    = viv_socktab_ready_get(p->socktab, (s32)lfd, &e, &sp) && sp;
+        spoor_clunk(sp);
+        g_ns.as_dir  = 0;
+    }
+    ns_free(p);
+    TEST_ASSERT(up, "two sockets' ctls opened");
+    TEST_EXPECT_EQ(r[0].accept, -(s64)T_E_IO, "accept refuses a directory");
+    TEST_EXPECT_EQ(r[0].connect, -(s64)T_E_IO, "so does connect");
+    TEST_ASSERT(r[0].state == VIV_SOCK_FRESH && r[0].names == NS_CTL, "whose socket is as before");
+    TEST_EXPECT_EQ(r[0].socket, -(s64)T_E_IO, "and socket");
+    TEST_EXPECT_EQ(r[0].poll, 1ll, "a poll answers for the entry");
+    TEST_EXPECT_EQ(r[0].seen, (s16)POLLNVAL, "as for a socket without a readiness file");
+    TEST_ASSERT(!r[0].kept, "and the table keeps none");
+    TEST_ASSERT(r[1].accept >= 0 && r[1].connect == 0 && r[1].socket >= 0, "control: files are taken");
+    TEST_ASSERT(r[1].state == VIV_SOCK_CONNECTED && r[1].names == NS_DATA, "the socket is its data");
+    TEST_ASSERT(r[1].poll >= 0 && !(r[1].seen & POLLNVAL) && r[1].kept, "and the file is kept");
+}
+
+// A table that refuses the file of a new socket at the end: the call says so, its number and
+// its row are free again, and the connection is closed. The same calls then go through.
+void test_vivsock_a_refused_install_leaves_nothing(void) {
+    struct Proc *p = ns_proc();
+    TEST_ASSERT(p != NULL, "fixture: a /net stub over dev9p");
+    s64 lfd = ns_socket(p, VIV_NET_TCP, 7, VIV_SOCK_LISTENING);
+    g_ns.clone_n = 9;
+    struct viv_sock e;
+    const u32 c0 = g_ns.ctl_clunks;
+    handle_refuse_install_for_test();
+    const s64 none  = lfd >= 0 ? viv_socket_for_test(p, 2, 1, 0) : 0;
+    const u32 shut  = g_ns.ctl_clunks - c0;
+    const bool row0 = ns_row(p, lfd + 1, &e);
+    const u32 d0 = g_ns.data_clunks;
+    handle_refuse_install_for_test();
+    const s64 lost  = lfd >= 0 ? viv_accept_for_test(p, (u64)lfd) : 0;
+    const u32 hung  = g_ns.data_clunks - d0;
+    const bool row1 = ns_row(p, lfd + 1, &e);
+    const s64 again = lfd >= 0 ? viv_socket_for_test(p, 2, 1, 0) : -1;
+    const s64 taken = lfd >= 0 ? viv_accept_for_test(p, (u64)lfd) : -1;
     ns_free(p);
     TEST_ASSERT(lfd >= 0, "the listening socket's ctl opened");
-    TEST_EXPECT_EQ(dopens, 1u, "the data was opened");
-    TEST_EXPECT_EQ(afd, -(s64)T_E_IO, "and refused, for it is a directory");
-    TEST_ASSERT(again >= 0, "control: a file is taken");
+    TEST_EXPECT_EQ(none, -(s64)T_E_NOMEM, "socket says why");
+    TEST_EXPECT_EQ(shut, 1u, "and closes the conversation");
+    TEST_EXPECT_EQ(lost, -(s64)T_E_NOMEM, "accept says why");
+    TEST_EXPECT_EQ(hung, 1u, "and hangs up");
+    TEST_ASSERT(!row0 && !row1, "neither leaves a row");
+    TEST_EXPECT_EQ(again, lfd + 1, "nor holds the number");
+    TEST_EXPECT_EQ(taken, lfd + 2, "a call that is not refused takes one");
 }
 
 // ---------------------------------------------------------------------------

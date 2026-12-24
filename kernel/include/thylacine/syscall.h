@@ -4877,6 +4877,8 @@ s64 sys_wstat_for_proc(struct Proc *p, hidx_t h, u32 valid, u32 mode,
 s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                       u64 in_ordinal);
 s64 viv_accept_for_test(struct Proc *p, u64 fd);
+s64 sys_open_private(struct Proc *p, const char *kpath, u64 klen, u64 omode_raw,
+                     struct Spoor **out, rights_t *rights_out);
 s64 viv_clone_thread_for_test(struct exception_context *ctx, const u64 *args);
 u64 viv_dirent64_encode_run(const u8 *src, u64 src_len,
                             u8 *dst, u64 dst_cap,
