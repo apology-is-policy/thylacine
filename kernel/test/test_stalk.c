@@ -47,6 +47,8 @@
 #include <thylacine/poll.h>
 #include <thylacine/vivarium.h>
 
+#include "../../mm/slub.h"
+
 extern int g_walkqid_fail_in;    // spoor.c: the Nth Walkqid from now finds no memory
 
 // POUNCE (docs/POUNCE-DESIGN.md): stalkfix implements Dev.walk_attrs, so the

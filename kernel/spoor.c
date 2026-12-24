@@ -6,6 +6,7 @@
 // freed pointers.
 
 #include <thylacine/dev.h>
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/path.h>     // #66: the per-Spoor namespace-name Path (I-33)
 #include <thylacine/spinlock.h>
