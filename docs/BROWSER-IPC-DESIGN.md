@@ -753,12 +753,17 @@ other side does, and at most 32 connections of a process are in this state: one 
 against it, so the files of one tab could leave no room for another's. The side that made a
 connection, for a tab the chrome, therefore reads ahead only so far. Once 64 files or 16 MiB have
 arrived that its threads have not received yet, the rest stays in the queue and counts against the sender.
-Eight times that is the limit for all connections of the process together, which leaves it a quarter of its
-handles for other things. While one of its threads waits for a reply or a message, which may be behind
-the others, the limit for that connection is four times as high. If a claim still finds no room (`EMFILE`,
-`ENOMEM`), the offer stands and the connection tries again, after a pause that grows from 1 to 16 ms. It
-reads nothing else meanwhile, and ends after ten seconds without success: one that stood still for ever
-would tell nobody.
+Four times that is the limit for all connections of the process together. A thread that waits for a
+reply or a message may find it behind others, so while one does, its connection may have twice as much,
+whatever the others have. They must not hold it up: what they hold may be for this very thread to
+receive. With one such thread a process keeps a quarter of the memory that it may hold (section 9) for
+other things. A stream to a GPU process is made by the tab, and the limit is then on the tab's side. B-5
+decides whether there is such a process, and it would need the limit on its own side. When the other
+side has closed the limit is off: no more than a queue is left, and whoever waits has to learn of the end.
+
+If a claim still finds no room (`EMFILE`, `ENOMEM`), the offer stands and the connection tries again,
+after a pause that grows from 1 to 16 ms. It reads nothing else meanwhile, and ends after ten seconds
+without success: one that stood still for ever would tell nobody.
 
 A message that cannot be sent, or whose claim is refused, is the end of its connection: what was sent
 before it arrives, and nothing after it does. A process can die at any moment, so every receiver

@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Thu, 24 Dec 2026 19:14:43 +0100
+Date: Thu, 24 Dec 2026 19:28:24 +0100
 Subject: [PATCH] thylacine: B-4 WebKit's connections, semaphores and shared
  memory over hyphae
 
@@ -35,10 +35,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  Source/WebKit/Platform/IPC/IPCEvent.h         |  12 +
  .../Platform/IPC/IPCEvent.serialization.in    |   5 +-
  Source/WebKit/Platform/IPC/IPCSemaphore.h     |   7 +
- .../IPC/thylacine/ConnectionThylacine.cpp     | 626 ++++++++++++++++++
+ .../IPC/thylacine/ConnectionThylacine.cpp     | 634 ++++++++++++++++++
  .../IPC/thylacine/IPCSemaphoreThylacine.cpp   | 136 ++++
  .../Platform/IPC/unix/IPCUtilitiesUnix.cpp    |   2 +-
- 9 files changed, 918 insertions(+), 6 deletions(-)
+ 9 files changed, 926 insertions(+), 6 deletions(-)
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/IPCSemaphoreThylacine.cpp
 
@@ -378,10 +378,10 @@ index 6d19a33734..60f702ff03 100644
  
 diff --git a/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
 new file mode 100644
-index 0000000000..8fbb620b31
+index 0000000000..d5114ec2ee
 --- /dev/null
 +++ b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
-@@ -0,0 +1,626 @@
+@@ -0,0 +1,634 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -479,11 +479,12 @@ index 0000000000..8fbb620b31
 +
 +// How far the side that made a connection reads ahead of those who receive its messages. The other
 +// side is the one that is trusted less. What its messages bring counts against this process, which has
-+// connections to others.
++// connections to others. With one thread that waits, this leaves the process a quarter of the memory
++// that it may hold.
 +static constexpr size_t readAheadFiles = 64;
 +static constexpr size_t readAheadBytes = 16 * MB;
-+static constexpr size_t readAheadSharesWhenWaitedFor = 4;
-+static constexpr size_t readAheadSharesOfAllConnections = 8;
++static constexpr size_t readAheadSharesWhenWaitedFor = 2;
++static constexpr size_t readAheadSharesOfAllConnections = 4;
 +
 +static constexpr uint32_t rightsReadOnly = Hypha::RightRead | Hypha::RightTransfer;
 +static constexpr uint32_t rightsReadWrite = rightsReadOnly | Hypha::RightWrite;
@@ -697,11 +698,18 @@ index 0000000000..8fbb620b31
 +{
 +    if (!m_isServer || !m_isConnected)
 +        return true;
-+    if (!readAheadOfAllConnections.isBelow(readAheadSharesOfAllConnections))
-+        return false;
++    if (m_readAhead->isBelow(1) && readAheadOfAllConnections.isBelow(readAheadSharesOfAllConnections))
++        return true;
 +
-+    // A thread that would receive messages may itself be waiting for one that is behind them.
-+    return m_readAhead->isBelow(1) || (m_readAhead->isBelow(readAheadSharesWhenWaitedFor) && isReceiverWaiting());
++    // A thread that would receive messages, of this connection or of others, may itself be waiting for
++    // one that is behind them.
++    if (m_readAhead->isBelow(readAheadSharesWhenWaitedFor) && isReceiverWaiting())
++        return true;
++
++    // What the other side leaves when it closes is no more than its queue, and the files are gone. Who
++    // waits for it here, or for a message to be sent, has to learn of the end.
++    struct pollfd end { socketDescriptor(), 0, 0 };
++    return poll(&end, 1, 0) == 1 && (end.revents & POLLHUP);
 +}
 +
 +// Nothing when no message is there, and an empty one when the other end is closed and every message
@@ -766,7 +774,7 @@ index 0000000000..8fbb620b31
 +            didReachEnd();
 +            return;
 +        }
-+        m_readPause.length = { };
++        m_readPause = { };
 +    }
 +
 +    // What is thrown away here has no receiver whose pace could hold back the sender.
