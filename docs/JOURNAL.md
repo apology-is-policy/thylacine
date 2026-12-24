@@ -22,6 +22,28 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 19:49Z-20:14Z): round 2 finds a hole in main, and vouchers begin
+
+- **Round 2 found nothing wrong with the claims and one P0 beside them, on main since 387ffcd82**
+  (S29-462). A MAP_FIXED into free space with the space at its VMA cap stopped the machine: the
+  range detach answered "nothing mapped" before the only check that counts the mapping its caller
+  is about to insert, and that insert "cannot fail". Any program could do it. The auditor fuzzed the
+  real `vma.c` on the host, which my own host run had left out, and met it there.
+- **I had read the same function in my own pass an hour earlier and passed over it.** I was asking
+  what happens to claims on each path, and the early return has none. What it needed was the
+  caller's question: what does it take a 0 to promise?
+- The check now comes first and is asked only of a call that adds a mapping (38ba1f07d here,
+  d854f788c on main's tip for main to land). On the host: extinction before, -ENOMEM after, and the
+  auditor's fuzzer green over 400 seeds. **Not booted.** With it S29-463: a refused private file copy
+  kept the charge of its pagemap nodes (49df40937).
+- **Step (c), vouchers, is written outside the tree**, because the tree was under audit: the core
+  with a model that recounts every account after each step (44 of 44 planted faults red), and the
+  kernel side as one replayable patch that compiles in both shapes. Writing it turned one decision
+  over. Steps (a) and (b) only watch, and a voucher that only watched would let anybody reserve more
+  than there is and make every other program's query read no room, so it refuses from the start.
+- Open: the boot of both fixes, round 2's F3 to F5 (S29-464), the first boot of (a) and (b).
+
+---
 ## 2026-12-24 (corona, 19:11Z-19:49Z): the audit of steps (a) and (b), and a simpler mapping
 
 - **Round 1 came back dirty: one P0, one P2, six P3** (Opus 5.6 reviewing Opus 5.6, read only, at
