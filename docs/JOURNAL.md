@@ -22,6 +22,21 @@ needed the operator.
 
 
 ---
+## 2026-12-24, evening (leda): the review finds the walk that round 10 and I both missed, and a buffer that nobody needed is gone
+
+Ninth run, on Opus 5.6, branch thylacine-leda, cb90afa57 to the commit that adds this entry, which is the only change to the branch. Everything below is on private branches over it: parked-blocks ba20dad03 and, over that, reply-in-place c1c95df6c (clone ~/leda-host/next/mag, worktree ~/leda-host/next/rb). Nothing is pushed or on `main`. The Mac belongs to main until 17:50Z at the latest.
+
+**Round 10's fixes boot.** 2883 of 2883 kernel tests on the Pi (kernel ad62039d, 197 s), and the planted faults that ran before this entry were each red.
+
+**Round 11** (static, one reviewer, the author's own family) returned 0 P0, 0 P1, 1 P2, 4 P3. Its P2 is the same subject as round 10's: what one page taken back from a cache costs. Round 10 found that the walk over the table was long and I shortened that walk. The one to unlink the page stayed: all pages of a file are one chain, newest first, singly linked, and the page that leaves is the oldest, so the deepest. With the new minimum of 32 pages a call, one page fault could pay for a million steps under three spinlocks. I had read that function in this very stretch, before the report came, and had ticked the slot bookkeeping off as sound; which it was. I had asked whether the walk ends and not how long it is. The ordinary fill of a full table pays the same walk for every page of a file past 128 MiB, on `main` today, in the system's sessions too (OPEN-BUGS; read, not measured). Both chains have back links now, within the same 64 bytes an entry.
+
+**One finding rejected.** The reviewer wanted the bounce buffer of a large read or write to do without the last try for memory. A call on a hypha cannot be shortened, so there the refusal is the program's ENOMEM, with memory parked beside it. The three other callers in that finding were right.
+
+**A buffer that nobody needed.** The last journal entry enqueued it: each waiting 9P call holds a zeroed reply buffer of the session's whole frame size, 128 KiB on a bulk session, that no account counts. The plan in the bug list was to charge for it. The code said otherwise: the thread that reads a reply already applies it for its owner, under the lock, so it can put the bytes where the owner wants them, and ARCH 21.10 had named exactly that as an optimization for later. A waiting call now holds nothing, a call no longer pays for zeroing 128 KiB to hear the size of a file, and one of the two copies is gone. Scripture first (8f4f977dc), then the code.
+
+**Open when this was written.** Both changes compile and are not booted. The Pi runs them next, with 46 planted faults; round 12 is reading both.
+
+---
 ## 2026-12-24, late afternoon (leda): the follow-ups' review finds two costs that no test had asked about, and a model that was green for the wrong reason
 
 Eighth run, on Opus 5.6, branch thylacine-leda, 8799daa81 to the commit that adds this entry, which is the only change to the branch. Everything below is on a private branch over it (parked-blocks 13ea2450e, clone ~/leda-host/next/mag); nothing is pushed or on `main`. The Mac still belongs to others, and B-4 waits there for the SMP gate and three pictures.
