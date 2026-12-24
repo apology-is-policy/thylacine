@@ -3641,14 +3641,14 @@ impl Gpu {
     /// The resources this service is still to free, or has freed since the last
     /// `take_retired_resources`: a debt, a ring that waits for its last mapping,
     /// and one that waits for the display. One given up is in none of them, and one
-    /// that a poisoned chain bars is left out (`holds` as `pay_owed_frees` has it).
-    pub fn frees_coming(&self, holds: impl Fn(u32, u32) -> bool) -> alloc::vec::Vec<u32> {
+    /// that a poisoned chain bars is left out (`held_by` as `pay_owed_frees` has it).
+    pub fn frees_coming(&self, held_by: impl Fn(u32) -> alloc::vec::Vec<u32>) -> alloc::vec::Vec<u32> {
         let c = &self.ctrl;
-        let poisoned = || (0..FENCED_SLOTS).filter(|&i| c.fslot_poisoned[i]).map(|i| c.fslot_reach[i]);
-        self.owed_frees.iter().map(|o| o.res)
+        let owed = self.owed_frees.iter().map(|o| o.res)
             .chain(self.hostmem_parked.iter().map(|p| p.ring.res_id))
-            .chain(self.condemned[..self.condemned_n].iter().filter(|e| e.unref_requested).map(|e| e.res))
-            .filter(|&res| crate::gpu_api::free_comes(res, c.dead, poisoned(), &holds))
+            .chain(self.condemned[..self.condemned_n].iter().filter(|e| e.unref_requested).map(|e| e.res));
+        let poisoned = (0..FENCED_SLOTS).filter(|&i| c.fslot_poisoned[i]).map(|i| c.fslot_reach[i]);
+        crate::gpu_api::frees_that_come(owed, c.dead, poisoned, held_by).into_iter()
             .chain(self.retired_resources.iter().copied())
             .collect()
     }

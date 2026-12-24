@@ -72,9 +72,9 @@ proc expect_touch_now {phase} {
     global lc_cmd_timeout timeout
     set timeout $lc_cmd_timeout
     expect {
-        -re {Modify: ([0-9]+) .*?\n([0-9]{9,11})\r?\n} {
+        -re {Modify: ([0-9]+) [^\n]*\n([^\n]*[^0-9\r\n][^\n]*\n|\r?\n)*([0-9]{9,11})\r?\n} {
             set m $expect_out(1,string)
-            set d $expect_out(2,string)
+            set d $expect_out(3,string)
             if {abs($m - $d) > 2} {
                 lc_fail "touch set mtime $m against the clock's $d ($phase)"
             }

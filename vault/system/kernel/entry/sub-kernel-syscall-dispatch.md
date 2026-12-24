@@ -893,7 +893,8 @@ refuses -1 on a 0 answer; the args carry the decided budget and the thunk
 stores it in the child before EL0, while the thunk is the child's only thread,
 so no admission has read the value it replaces. A held spawn returns only
 after that stamp (it parks later), which is what lets a caller read the
-budget at once. Regressions: `spawn_cwd.thread_budget_resolves`
+budget at once. The one that a stop of the child alone ends can return before
+it ([[sub-kernel-birth-hold]]). Regressions: `spawn_cwd.thread_budget_resolves`
 (`kernel/test/test_spawn_cwd.c`, which holds the cwd tail's `spawn_cwd.*` too);
 the `sys_spawn_full_argv.*` validate legs (`kernel/test/test_sys_spawn_full_argv.c`); joey's `probe_thread_budget`
 ([[sub-stratum-boot]]) drives the real ABI, both tails included.

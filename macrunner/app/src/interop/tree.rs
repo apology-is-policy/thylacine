@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ninep::*;
 
 use super::folder::{self, name_ok, FileId, Rel, Target};
-use super::locks::{Locks, Owner, Through};
+use super::locks::{Ask, Locks, Owner, Through};
 use super::log::{latin1, repr, Log};
 use super::meter::{Meter, Queue, Taken};
 use super::shares::{OpenRoot, Opened, Shares};
@@ -30,10 +30,11 @@ pub const SNARF_MAX: usize = 16 << 20;
 const FILES_MAX: usize = 4096;
 const BYTES_MAX: usize = 256 << 20;
 /// What waits for its session has a bound of its own. Where nothing is left of the bytes above the answer
-/// is an errno, and here it is the end of the channel: so a channel has `QUEUE_OWN` whatever the others do
-/// (eight of the largest requests that this kernel sends), and only what is above it comes from all.
+/// is an errno, and here it is the end of the channel: so a channel has `QUEUE_OWN` whatever the others do,
+/// and only what is above it comes from all. That is thirty of the largest requests that this kernel sends
+/// (32 KiB, in nine pieces), one for each program of a login that asks at the same moment.
 const QUEUES_MAX: usize = 64 << 20;
-const QUEUE_OWN: usize = 256 << 10;
+const QUEUE_OWN: usize = 1 << 20;
 /// The stack of a session's thread.
 const STACK: usize = 2 << 20;
 const FID_COST: usize = 256;
@@ -1431,12 +1432,15 @@ impl Session {
             _ => None,
         };
         let by = Through { fid: a.fid, share };
+        let ask = Ask {
+            kind: a.kind,
+            start: a.start,
+            length: a.length,
+        };
         let status = self
             .shared
             .locks
-            .lock(file, &owner, a.kind, a.start, a.length, by, |s| {
-                self.stands(s)
-            })
+            .lock(file, &owner, ask, by, |s| self.stands(s))
             .ok_or(E_NOLCK)?;
         build_rlock(&mut self.reply, tag, status).map_err(|_| E_IO)
     }
@@ -1447,11 +1451,16 @@ impl Session {
         }
         let file = self.lock_file(a.fid)?;
         let owner = self.owner(a.client_id, a.proc_id)?;
-        let n = match self
+        let ask = Ask {
+            kind: a.kind,
+            start: a.start,
+            length: a.length,
+        };
+        let held = self
             .shared
             .locks
-            .test(file, &owner, a.kind, a.start, a.length, |s| self.stands(s))
-        {
+            .test(file, &owner, ask, |s| self.stands(s));
+        let n = match held {
             Some(h) => {
                 let kind = if h.write {
                     P9_LOCK_TYPE_WRLCK

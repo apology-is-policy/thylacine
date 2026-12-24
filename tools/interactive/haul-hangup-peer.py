@@ -49,13 +49,7 @@ haul-npxf.exp. net-reset.exp uses its reset against nc and tcpproxy.
       of them to reach the guest) reset the connection: a server that answers
       and dies with the request half read.
 
-  --mode echo
-      Serve one connection after another until the scenario ends. Send back
-      what arrives, and read no more until that is sent, as a server with
-      blocking calls does. The log says when the guest has taken nothing for
-      five seconds.
-
-HANGING UP MEANS A FIN, NOT A RESET, in every mode but send-reset. Closing a socket that still holds unread
+HANGING UP MEANS A FIN, NOT A RESET, in every mode but the last. Closing a socket that still holds unread
 bytes sends RST on both Linux and Darwin, and in relay mode haul's first record
 may already be queued. So the peer half-closes (SHUT_WR, which sends the FIN),
 drains whatever arrives until the other side closes too or the drain window
@@ -72,7 +66,7 @@ Pass --port 0 and read the port back from the `listening` line. A port the
 scenario picks for itself is check-then-use: LS-CI runs scenarios in parallel,
 two checks can pass for one port, and the second bind then fails.
 
-It exits after one connection (echo serves more), when --deadline passes, or as soon as its parent
+It exits after one connection, when --deadline passes, or as soon as its parent
 dies. The last matters because lc_fail exits the expect process without running
 any scenario cleanup, and a leftover peer would hold its port.
 """
@@ -109,7 +103,7 @@ def main():
     ap.add_argument("--log", required=True)
     ap.add_argument("--mode", choices=("accept-close", "relay-handshake", "oversize-reply",
                                        "stray-reply", "stray-attach", "refuse-attach",
-                                       "send-reset", "echo"),
+                                       "send-reset"),
                     required=True)
     ap.add_argument("--upstream", type=int)
     ap.add_argument("--reply", type=int,
@@ -259,30 +253,6 @@ def main():
         sock.close()
         say("guest: sent RST")
 
-    def echo(sock, nth):
-        total = 0
-        try:
-            while True:
-                wait_readable(sock, deadline)
-                data = sock.recv(65536)
-                if not data:
-                    break
-                total += len(data)
-                since, told = time.monotonic(), False
-                while data:
-                    if os.getppid() != parent:
-                        raise ParentGone("the scenario exited")
-                    if select.select([], [sock], [], 1.0)[1]:
-                        data = data[sock.send(data):]
-                        since = time.monotonic()
-                    elif not told and time.monotonic() - since >= 5:
-                        told = True
-                        say("connection %d: the guest has taken nothing for 5s, %d bytes read" % (nth, total))
-            say("connection %d: the other side closed (%d bytes echoed)" % (nth, total))
-        except (ConnectionResetError, BrokenPipeError):
-            say("connection %d: the other side reset (%d bytes read)" % (nth, total))
-        sock.close()
-
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", args.port))
@@ -290,14 +260,6 @@ def main():
     say("listening 127.0.0.1:%d mode=%s" % (listener.getsockname()[1], args.mode))
 
     try:
-        nth = 0
-        while args.mode == "echo":
-            wait_readable(listener, deadline)
-            conn, peer = listener.accept()
-            nth += 1
-            say("connection %d: accepted %s:%d" % ((nth,) + peer))
-            conn.setblocking(False)
-            echo(conn, nth)
         wait_readable(listener, deadline)
         conn, peer = listener.accept()
         listener.close()

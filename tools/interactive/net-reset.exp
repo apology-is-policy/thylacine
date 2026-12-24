@@ -21,12 +21,14 @@
 # upstream connection, whose write is the one refused. The proxy listens on
 # 127.0.0.1, so its client's side stays in the guest and its buffers are known.
 #
-# The third leg is a client that is stopped in the middle, before a server that
-# is alive: it echoes, with blocking calls. The client reads nothing, so the
-# answers stand all the way back, the server stands in its send and reads no
-# more. Then ^C, and the proxy is refused on the client's side. It has to go on
-# reading the server, which else never comes back to read what the proxy still
-# has for it, and tcpproxy serves nobody again: a second client must be served.
+# The third leg's client sends and never reads (nettest -c), 16 MiB of it, and
+# the peer resets as before. The proxy still has the answer for a client that
+# does not take it, and has to go on reading what that client sends, though
+# nobody wants it: else the client stands in its send, and each waits for the
+# other. Then the proxy is asked for once more: it serves one at a time.
+#
+# The fourth leg's client never ends. What the proxy has for it will never be
+# taken, so after half a minute without a byte the proxy gives both sides up.
 
 set ::env(THYLACINE_ACCEL) hvf
 
@@ -110,37 +112,39 @@ proc proxy_end {} {
 }
 proxy_end
 
-set port [peer_start $log --mode echo]
-lc_send "tcpproxy 127.0.0.1:7071 10.0.2.2 $port &"
-lc_expect "listening on" "tcpproxy listens again"
-lc_send "nc 127.0.0.1 7071 < /dev/zero | pipe-sink late 600"
-set stands {connection 1: the guest has taken nothing for 5s}
-for {set i 0} {$i < 90 && ![regexp $stands [read_file $log]]} {incr i} {
-    lc_within 1 {
-        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction while the server is kept from sending" }
-        eof { lc_fail "nrthree: unexpected EOF" }
-        timeout {}
+# A client that sends `mib` and reads nothing, before a server that resets with
+# its answer on the way. It comes to its end, or (`given_up`) the proxy does.
+proc deaf_leg {tag port mib given_up log} {
+    global timeout
+    set upstream [peer_start $log --mode send-reset --send 180224]
+    lc_send "tcpproxy 127.0.0.1:$port 10.0.2.2 $upstream &"
+    lc_expect "listening on" "tcpproxy listens on $port"
+    set up [string toupper $tag]
+    set timeout 90
+    set refused 0
+    set failed 0
+    lc_send "nettest -c 127.0.0.1 -p $port -n $mib; echo $tag-done | tr a-z A-Z"
+    expect {
+        "tcpproxy: connection write failed" { set refused 1; exp_continue }
+        "send failed at" { set failed 1; exp_continue }
+        "$up-DONE" {}
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during $tag" }
+        timeout { lc_fail "$tag: a client that sends and does not read stands for ever (refused $refused) -- the peer's log: [read_file $log]" }
+        eof { lc_fail "$tag: unexpected EOF" }
     }
+    if {!$refused} { lc_fail "$tag: fixture: the proxy was refused nothing -- the peer's log: [read_file $log]" }
+    if {$failed != $given_up} { lc_fail "$tag: the client's own connection was refused: $failed, wanted $given_up" }
+    lc_send "echo once more | nc 127.0.0.1 $port"
+    lc_expect "unreachable" "the proxy takes the next client, whose server is gone"
+    lc_run_expect "echo $tag-next | tr a-z A-Z" "$up-NEXT"
 }
-if {![regexp $stands [read_file $log]]} {
-    lc_fail "nrthree: fixture: the server was never kept from sending -- its log: [read_file $log]"
-}
-lc_ctrlc
-lc_run_expect "echo client-stopped | tr a-z A-Z" "CLIENT-STOPPED"
-set timeout 30
-lc_send "echo again-served | tr a-z A-Z | nc 127.0.0.1 7071"
-expect {
-    "AGAIN-SERVED" {}
-    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during nrthree" }
-    timeout { lc_fail "nrthree: tcpproxy serves nobody after a client that was stopped -- the server's log: [read_file $log]" }
-    eof { lc_fail "nrthree: unexpected EOF" }
-}
-lc_run_expect "echo second-done | tr a-z A-Z" "SECOND-DONE"
-if {![string match "*connection 2: accepted*" [read_file $log]]} {
-    lc_fail "nrthree: the answer is not the server's -- its log: [read_file $log]"
-}
-lc_step "nrthree: [string map {\n { | }} [read_file $log]]"
-lc_pass "net-reset: tcpproxy serves the next client after one that was stopped"
+
+deaf_leg nrthree 7071 16 0 $log
+lc_pass "net-reset: tcpproxy goes on reading a client whose server is gone, and serves the next"
+proxy_end
+
+deaf_leg nrfour 7072 1000000 1 $log
+lc_pass "net-reset: tcpproxy gives up a client that takes nothing, when its server is gone"
 proxy_end
 file delete -force $log
 lc_quit

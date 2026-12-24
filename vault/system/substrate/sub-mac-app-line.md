@@ -51,6 +51,8 @@ user, and nothing else.
   - frames before the driver's HELLO are discarded;
   - the app's HELLO (maxframe 65536) goes out before anything else;
   - a malformed frame or the driver's RESET ends the connection, and the app connects again;
+  - `Parser` holds a part of one frame and the last piece that came. It gives back what it has read at each
+    `push`, since a guest's kernel can keep a stream from ever pausing at the end of a frame;
   - before the driver's HELLO, bytes followed by 5 s with none end it too (`line cut: N
     byte(s) before the driver's HELLO, M of an unfinished frame`): a device reset with this
     connection already made can drop the rest of its first buffer, and the driver's HELLO can
@@ -60,7 +62,7 @@ user, and nothing else.
   counted (`meter.rs`'s `Queue`). A piece of data counts for
   128 bytes more than it brings (`PIECE_COST`), since a frame of DATA can be empty. A channel whose bytes find
   no room is closed (the driver's rule for its own queues), so one channel never stalls another. That is the
-  end of a session's mount and not an errno, so it does not hang on what others hold: 256 KiB are the
+  end of a session's mount and not an errno, so it does not hang on what others hold: 1 MiB is the
   channel's own (`QUEUE_OWN`), and up to 16 MiB more come out of 64 MiB that all queues share
   (`QUEUES_MAX`), apart from what programs keep. There are
   at most 256 sessions (`CHANNELS_MAX`; the driver has 32 channels). A session outlives its channel while the

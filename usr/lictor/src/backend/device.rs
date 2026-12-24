@@ -577,7 +577,7 @@ impl Device {
     fn room(&self, ask: impl Fn(&dyn Fn(u32) -> bool) -> Room) -> Room {
         match ask(&|_| true) {
             Room::Later => {
-                let mut coming = self.gpu.frees_coming(|ctx, res| self.objects.holds(ctx, res));
+                let mut coming = self.gpu.frees_coming(|ctx| self.objects.held_by(ctx));
                 coming.extend(self.retiring.iter().filter(|r| r.done && !r.unlinking).map(|r| r.resource));
                 coming.sort_unstable();
                 ask(&|id| coming.binary_search(&id).is_ok())

@@ -485,26 +485,51 @@ mod tests {
         qemu.write_all(&frame(Kind::Open, 1, &[])).unwrap();
         next_frames(&mut qemu, 1);
         // The largest frame there is, all of it requests, and more of them after it.
-        for asks in [
-            1,
-            (MAXFRAME as usize - macline::HEADER) / version().len(),
-            1,
-        ] {
+        let most = MAXFRAME as usize - macline::HEADER;
+        for asks in [1, most / version().len(), 1] {
             let data = version().repeat(asks);
             qemu.write_all(&frame(Kind::Data, 1, &data)).unwrap();
-            let mut answered = 0;
-            while answered < data.len() {
-                let mut head = [0u8; macline::HEADER];
-                qemu.read_exact(&mut head).expect("no answer came");
-                assert_eq!((head[4], head[5]), (Kind::Data as u8, 1));
-                let size = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize - 9;
-                qemu.read_exact(&mut vec![0; size]).unwrap();
-                answered += size;
-            }
-            assert_eq!(answered, data.len());
+            take_answers(&mut qemu, data.len());
         }
+        // Then one whose answers nobody takes, so that its session stands, and a hundred of 8 KB behind it.
+        let first = request(7).repeat(most / 7);
+        qemu.write_all(&frame(Kind::Data, 1, &first)).unwrap();
+        for _ in 0..100 {
+            for piece in request(8000).chunks(4000) {
+                qemu.write_all(&frame(Kind::Data, 1, piece)).unwrap();
+            }
+        }
+        take_answers(&mut qemu, 11 * (most / 7 + 100));
         drop(qemu);
         assert_eq!(ended(&done), Ok(()));
+    }
+
+    /// The next `bytes` of answers, all on channel 1.
+    fn take_answers(qemu: &mut UnixStream, bytes: usize) {
+        qemu.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut answered = 0;
+        while answered < bytes {
+            let mut head = [0u8; macline::HEADER];
+            qemu.read_exact(&mut head).expect("no answer came");
+            assert_eq!(
+                (head[4], head[5]),
+                (Kind::Data as u8, 1),
+                "after {answered} bytes"
+            );
+            let size = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize - 9;
+            qemu.read_exact(&mut vec![0; size]).unwrap();
+            answered += size;
+        }
+        assert_eq!(answered, bytes);
+    }
+
+    /// A request of `size` bytes that is answered with an error, which is of eleven.
+    fn request(size: usize) -> Vec<u8> {
+        let mut ask = (size as u32).to_le_bytes().to_vec();
+        ask.push(140);
+        ask.resize(size, 0);
+        ask
     }
 
     #[test]
@@ -512,11 +537,11 @@ mod tests {
         let shared = nothing_shared();
         let [kept, waits] = shared.all_taken();
         let queue = shared.queue(QUEUE_MAX);
-        assert!(queue.take(1 << 20).is_none(), "control: none is left");
+        assert!(queue.take(2 << 20).is_none(), "control: none is left");
         drop(waits);
-        let mut held: Vec<_> = (0..16).map(|_| queue.take(1 << 20)).collect();
+        let mut held: Vec<_> = (0..8).map(|_| queue.take(2 << 20)).collect();
         assert!(held.iter().all(Option::is_some));
-        assert!(queue.take(1 << 20).is_none(), "past its own bound");
+        assert!(queue.take(2 << 20).is_none(), "past its own bound");
         assert!(queue.take(1 << 10).is_some(), "its own part is apart");
         held.clear();
         assert!(queue.take(QUEUE_MAX).is_some(), "given back");
@@ -531,11 +556,9 @@ mod tests {
         let (mut qemu, done) = app_end_of(shared, Duration::from_secs(5));
         qemu.write_all(&driver_hello()).unwrap();
         qemu.write_all(&frame(Kind::Open, 1, &[])).unwrap();
-        let mut ask = (size as u32).to_le_bytes().to_vec();
-        ask.push(140);
-        ask.resize(size, 0);
         for _ in 0..count {
-            qemu.write_all(&frame(Kind::Data, 1, &ask)).unwrap();
+            qemu.write_all(&frame(Kind::Data, 1, &request(size)))
+                .unwrap();
         }
         let answers = until_close(&mut qemu, 1);
         assert!(

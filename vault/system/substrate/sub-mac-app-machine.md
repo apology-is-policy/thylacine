@@ -261,7 +261,9 @@ own for a copy that OpenGL has no call for, and back, with a fence each time. AN
 fence's event. The buffer that signals it may be the one that Metal threw away, and all contexts have one
 queue, so the wait stood before everybody's work. The queue's order is what the wait was for:
 `EventSyncImpl::serverWait` encodes nothing. `helper/test/angle.m` loses one signal and looks whether the
-next context's work is done.
+next context's work is done. ANGLE also takes a buffer for over when a later one of the queue is: the test
+commits short buffers behind long ones, asks that Metal tells their ends in the order of the commits, and
+that some ended on the GPU before one ahead of them, without which nothing was tried.
 
 **A copy by way of the guest's memory.** OpenGL ES 3.0 copies no compressed texture, so virglrenderer reads
 the box from the texture's backing, writes it to the other's backing and uploads it. That holds only if the

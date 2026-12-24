@@ -216,9 +216,17 @@ send and does not come back to read, so the other leg would wait for ever to han
 it the rest of a request, and `tcpproxy`, which serves one connection at a time,
 would serve nobody again. The leg counts as done from the refusal on, so the
 splice ends with the other one and waits for no end of what it only empties. The
-scenario's third leg stops a client that sends and does not read, in front of
-such a server, and a second client must be served. `stdio_pump` has one
+scenario's third leg has it the other way round: a client that sends and never
+reads, and a server that resets with its answer half delivered. The client has to
+come to its end, and the proxy to the next one. `stdio_pump` has one
 connection, so nobody stands behind it.
+
+**Once one side is gone, the other has 30 seconds to take something** (`STALL`).
+What the splice still holds came before the refusal, and a side that never reads
+again would keep it, and every later client of the proxy, for good. Each byte
+taken starts the time anew, so a slow reader gets all of it. netd gives a closed
+connection as long. While both sides are there nothing is given up: a quiet
+connection may stay. The scenario's fourth leg is a client that never ends.
 
 **`copy` is the engine `cp` and `mv` share** (vote M15 moved it out of `cp`, verbatim but for the tool's name
 in each diagnostic). A file copy opens the source, creates the destination truncated with the source's mode under

@@ -34,6 +34,26 @@ struct Lock {
     share: Option<usize>,
 }
 
+/// What a Tlock or a Tgetlock asks for: a lock's type, and its range (a length of 0 is "to the end, and
+/// beyond").
+#[derive(Clone, Copy)]
+pub struct Ask {
+    pub kind: u8,
+    pub start: u64,
+    pub length: u64,
+}
+
+impl Ask {
+    fn range(&self) -> (u64, u64) {
+        let end = if self.length == 0 {
+            u64::MAX
+        } else {
+            self.start.saturating_add(self.length)
+        };
+        (self.start, end)
+    }
+}
+
 /// What a lock is asked through: the fid, and the share its file is in.
 #[derive(Clone, Copy)]
 pub struct Through {
@@ -57,15 +77,6 @@ const LOCKS_MAX: usize = 8192;
 #[derive(Default)]
 pub struct Locks {
     files: Mutex<HashMap<FileId, Vec<Lock>>>,
-}
-
-fn range(start: u64, length: u64) -> (u64, u64) {
-    let end = if length == 0 {
-        u64::MAX
-    } else {
-        start.saturating_add(length)
-    };
-    (start, end)
 }
 
 fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
@@ -126,13 +137,11 @@ impl Locks {
         &self,
         file: FileId,
         owner: &Owner,
-        kind: u8,
-        start: u64,
-        length: u64,
+        ask: Ask,
         by: Through,
         stands: impl Fn(usize) -> bool,
     ) -> Option<u8> {
-        let r = range(start, length);
+        let (kind, r) = (ask.kind, ask.range());
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let nobodys = |l: &Lock| !l.share.is_none_or(&stands);
         let locks = files.entry(file).or_default();
@@ -173,28 +182,21 @@ impl Locks {
         Some(P9_LOCK_SUCCESS)
     }
 
-    /// A Tgetlock: the first other owner's lock that a lock of `kind` would meet, or none.
+    /// A Tgetlock: the first other owner's lock that the lock asked for would meet, or none.
     pub fn test(
         &self,
         file: FileId,
         owner: &Owner,
-        kind: u8,
-        start: u64,
-        length: u64,
+        ask: Ask,
         stands: impl Fn(usize) -> bool,
     ) -> Option<Holder> {
-        if kind == P9_LOCK_TYPE_UNLCK {
+        if ask.kind == P9_LOCK_TYPE_UNLCK {
             return None;
         }
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let locks = files.get_mut(&file)?;
         locks.retain(|l| l.share.is_none_or(&stands));
-        let l = Self::conflict(
-            locks,
-            owner,
-            kind == P9_LOCK_TYPE_WRLCK,
-            range(start, length),
-        )?;
+        let l = Self::conflict(locks, owner, ask.kind == P9_LOCK_TYPE_WRLCK, ask.range())?;
         Some(Holder {
             write: l.write,
             start: l.start,
@@ -255,9 +257,17 @@ mod tests {
         }
     }
 
-    fn lock(t: &Locks, o: &Owner, kind: u8, (start, length): (u64, u64), fid: u32) -> u8 {
+    fn of(kind: u8, (start, length): (u64, u64)) -> Ask {
+        Ask {
+            kind,
+            start,
+            length,
+        }
+    }
+
+    fn lock(t: &Locks, o: &Owner, kind: u8, r: (u64, u64), fid: u32) -> u8 {
         let by = Through { fid, share: None };
-        t.lock(F, o, kind, start, length, by, |_| true).unwrap()
+        t.lock(F, o, of(kind, r), by, |_| true).unwrap()
     }
 
     #[test]
@@ -265,19 +275,13 @@ mod tests {
         let t = Locks::default();
         let (a, b) = (owner(1, 10), owner(1, 11));
         let at = |fid, share| Through { fid, share: Some(share) };
-        let w = P9_LOCK_TYPE_WRLCK;
+        let w = of(P9_LOCK_TYPE_WRLCK, (0, 0));
+        assert_eq!(t.lock(F, &a, w, at(1, 0), |_| true), Some(P9_LOCK_SUCCESS));
+        assert_eq!(t.lock(F, &b, w, at(2, 1), |_| true), Some(P9_LOCK_BLOCKED));
+        assert!(t.test(F, &b, w, |_| true).is_some());
+        assert_eq!(t.test(F, &b, w, |s| s != 0), None);
         assert_eq!(
-            t.lock(F, &a, w, 0, 0, at(1, 0), |_| true),
-            Some(P9_LOCK_SUCCESS)
-        );
-        assert_eq!(
-            t.lock(F, &b, w, 0, 0, at(2, 1), |_| true),
-            Some(P9_LOCK_BLOCKED)
-        );
-        assert!(t.test(F, &b, w, 0, 0, |_| true).is_some());
-        assert_eq!(t.test(F, &b, w, 0, 0, |s| s != 0), None);
-        assert_eq!(
-            t.lock(F, &b, w, 0, 0, at(2, 1), |s| s != 0),
+            t.lock(F, &b, w, at(2, 1), |s| s != 0),
             Some(P9_LOCK_SUCCESS)
         );
         assert_eq!(t.held(F), vec![(0, u64::MAX, true, 11)]);
@@ -292,7 +296,7 @@ mod tests {
                 fid: 1,
                 share: None,
             };
-            t.lock((1, file), o, kind, r.0, r.1, by, |_| true)
+            t.lock((1, file), o, of(kind, r), by, |_| true)
         };
         let (w, un) = (P9_LOCK_TYPE_WRLCK, P9_LOCK_TYPE_UNLCK);
         // One lock, and every other byte of it unlocked: each unlock leaves one more.
@@ -325,8 +329,8 @@ mod tests {
                 fid: 1,
                 share: Some(share),
             };
-            let kind = P9_LOCK_TYPE_WRLCK;
-            t.lock((1, file), &o, kind, 0, 1, by, |s| Some(s) != stopped)
+            let what = of(P9_LOCK_TYPE_WRLCK, (0, 1));
+            t.lock((1, file), &o, what, by, |s| Some(s) != stopped)
         };
         let half = LOCKS_MAX as u64 / 2;
         assert!((0..half).all(|i| ask(i, 0, None) == Some(P9_LOCK_SUCCESS)));
@@ -344,7 +348,8 @@ mod tests {
                 share: None,
             };
             let o = owner(session, 10);
-            t.lock((1, i % 64), &o, P9_LOCK_TYPE_RDLCK, i, 1, by, |_| true)
+            let what = of(P9_LOCK_TYPE_RDLCK, (i, 1));
+            t.lock((1, i % 64), &o, what, by, |_| true)
         };
         let half = LOCKS_MAX as u64 / 2;
         for session in [1, 2] {
@@ -437,7 +442,7 @@ mod tests {
         let (a, b) = (owner(1, 10), owner(1, 11));
         lock(&t, &a, P9_LOCK_TYPE_WRLCK, (10, 0), 1);
         assert_eq!(
-            t.test(F, &b, P9_LOCK_TYPE_RDLCK, 0, 20, |_| true),
+            t.test(F, &b, of(P9_LOCK_TYPE_RDLCK, (0, 20)), |_| true),
             Some(Holder {
                 write: true,
                 start: 10,
@@ -446,13 +451,19 @@ mod tests {
                 client: b"thylacine".to_vec()
             })
         );
-        assert_eq!(t.test(F, &b, P9_LOCK_TYPE_RDLCK, 0, 10, |_| true), None);
         assert_eq!(
-            t.test(F, &a, P9_LOCK_TYPE_WRLCK, 0, 0, |_| true),
+            t.test(F, &b, of(P9_LOCK_TYPE_RDLCK, (0, 10)), |_| true),
+            None
+        );
+        assert_eq!(
+            t.test(F, &a, of(P9_LOCK_TYPE_WRLCK, (0, 0)), |_| true),
             None,
             "its own lock is never in its way"
         );
-        assert_eq!(t.test((9, 9), &b, P9_LOCK_TYPE_WRLCK, 0, 0, |_| true), None);
+        assert_eq!(
+            t.test((9, 9), &b, of(P9_LOCK_TYPE_WRLCK, (0, 0)), |_| true),
+            None
+        );
     }
 
     #[test]

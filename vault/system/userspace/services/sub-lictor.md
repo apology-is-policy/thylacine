@@ -802,7 +802,7 @@ is still to come counts as one: `Gpu::frees_coming` names them (a debt, a ring t
 its last mapping or for the display, and what was freed since the ledger last heard), and it
 is asked only where the answer would be `Later`. An entry whose free was given up stays in
 the ledger for the life of the service, and nobody is told to wait for it. Nor for one that a
-poisoned chain can reach (`gpu_api::free_comes`): its free is not tried while the poison lasts,
+poisoned chain can reach (`gpu_api::frees_that_come`): its free is not tried while the poison lasts,
 which is until the lost chain comes back after all. An entry that the device freed and
 whose context links are still owed counts as that debt does.
 

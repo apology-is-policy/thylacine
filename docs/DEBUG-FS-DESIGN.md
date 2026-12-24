@@ -2225,9 +2225,10 @@ any thread of a multi-threaded spawner can consume).
    loads its image. It then sleeps short of the birth park until it is continued,
    and the spawner, whose terminal it has, is the one to do that. Its hold stands,
    so once continued it still parks before its first instruction. **The pid then
-   names an unborn child:** a debugger that gives its child a group looks at the
+   names an unborn child:** a debugger looks at the
    child's state, and continues it, before it asks for a stop, because a stop now
-   finds no EL0 frame and takes the hold. A child that is
+   finds no EL0 frame and takes the hold. That is so for every held child, not only
+   for one with a group of its own: somebody can stop it by its pid. A child that is
    stopped with its spawner is continued with it, so that does not end the wait: `^Z` and `fg`
    while a debugger launches its target cost it nothing. For that the two must be
    stopped together. A spawner that catches the key, or holds it back, is not

@@ -1073,7 +1073,7 @@ for later trees. A file added later is not a format break; a name or format chan
     fids and the paths they name, texts and listings that are open (ENOMEM), and buffers for messages
     above 8 KiB (past it 8 KiB is the msize agreed). One session has at most half of each. Requests that
     wait for their session have a bound apart from these, since a channel that is past it is closed: each
-    channel has 256 KiB that no other can take, and past that up to 16 MiB out of the 64 MiB that all have
+    channel has 1 MiB that no other can take, and past that up to 16 MiB out of the 64 MiB that all have
     together. There are at most 256 sessions, and a channel more is closed as it opens; the line goes on.
     Only a guest that leaves another 256 channels unclosed loses its line. Replies are sent as they are
     made, not when all that was asked for at once is answered. A share that is stopped has its descriptors

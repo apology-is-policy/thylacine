@@ -739,11 +739,19 @@ pub fn retirement_hold(
         Hold::Clear
     }
 }
-/// Whether the free of `res` is worth waiting for. A poisoned chain that can reach
-/// it bars it for as long as the poison, also while others are in flight, and a dead
-/// engine frees nothing.
-pub fn free_comes(res: u32, dead: bool, mut poisoned: impl Iterator<Item = ChainReach>, holds: impl Fn(u32, u32) -> bool) -> bool {
-    !dead && !poisoned.any(|c| c.reaches(Retired::Resource(res), &holds))
+/// Those of `owed` whose free is worth waiting for. A poisoned chain that can reach
+/// one bars its free for as long as the poison, also while others are in flight, and a
+/// dead engine frees nothing. `held_by(ctx)`: what a stream on `ctx` can name, asked
+/// once for each poisoned context, since a program can owe thousands.
+pub fn frees_that_come(owed: impl Iterator<Item = u32>, dead: bool, poisoned: impl Iterator<Item = ChainReach>, held_by: impl Fn(u32) -> Vec<u32>) -> Vec<u32> {
+    if dead { return Vec::new(); }
+    let (mut barred, mut ctxs) = (Vec::new(), Vec::new());
+    for c in poisoned { if c.res != 0 { barred.push(c.res) } else { ctxs.push(c.ctx) } }
+    ctxs.sort_unstable();
+    ctxs.dedup();
+    for ctx in ctxs { barred.extend(held_by(ctx)); }
+    barred.sort_unstable();
+    owed.filter(|res| barred.binary_search(res).is_err()).collect()
 }
 /// The word on the kernel's command line that declares a boot one whose test
 /// levers may be armed. The platform writes that line; no client can.
@@ -1616,14 +1624,17 @@ mod admission_tests {
     }
     #[test]
     fn nobody_waits_for_a_free_that_a_poisoned_chain_bars() {
-        let holds = |ctx, res| ctx == 3 && res == 7;
-        let comes = |res, dead, poisoned: &[ChainReach]| free_comes(res, dead, poisoned.iter().copied(), holds);
-        assert!(comes(7, false, &[]), "a chain in flight ends");
-        assert!(!comes(7, false, &[STREAM]), "a stream of the context that holds it");
-        assert!(comes(8, false, &[STREAM]), "another's free is paid");
-        assert!(comes(7, false, &[ChainReach { ctx: 4, res: 0 }]), "a poisoned context that does not hold it");
-        assert!(!comes(8, false, &[ChainReach { ctx: 0, res: 8 }]), "a transfer that names it");
-        assert!(!comes(7, true, &[]), "a dead engine frees nothing");
+        let asked = core::cell::Cell::new(0);
+        let come = |dead, poisoned: &[ChainReach]| frees_that_come([9, 7, 8].into_iter(), dead, poisoned.iter().copied(),
+            |ctx| { asked.set(asked.get() + 1); if ctx == 3 { vec![7, 12] } else { Vec::new() } });
+        assert_eq!(come(false, &[]), [9, 7, 8], "chains in flight end");
+        assert_eq!(come(false, &[STREAM]), [9, 8], "a stream of the context that holds it");
+        assert_eq!(come(false, &[ChainReach { ctx: 4, res: 0 }]), [9, 7, 8], "a context that holds none of them");
+        assert_eq!(come(false, &[ChainReach { ctx: 3, res: 8 }]), [9, 7], "a transfer reaches what it names alone");
+        asked.set(0);
+        assert_eq!(come(false, &[STREAM, ChainReach { ctx: 0, res: 9 }, STREAM, STREAM]), [8]);
+        assert_eq!(asked.get(), 1, "a context is asked for once, whatever it has on the device");
+        assert_eq!(come(true, &[]), [0u32; 0], "a dead engine frees nothing");
     }
     #[test]
     fn the_device_wide_work_holds_every_object_and_a_dead_engine_refuses_every_one() {

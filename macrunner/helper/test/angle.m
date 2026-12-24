@@ -333,6 +333,9 @@ static void one_after_another(void)
     if (order.committed < ROUNDS * 3 * 3 || order.over != order.committed) {
         bad("not every command buffer was seen: nothing is tried here");
     }
+    if (!order.passed_by) {
+        bad("no command buffer ended before one ahead of it: the order was never in question here");
+    }
     if (order.turned_round || early) {
         bad("a fence is told before the work ahead of it is over");
     }

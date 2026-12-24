@@ -11403,8 +11403,8 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     // 5f: the held spawn's synchronous return -- back only once the child has
     // loaded its image and parked before its first instruction (or died, or
     // been released), so the caller's attach + stop finds a real EL0 frame. A
-    // child in a group of its own can come back stopped and unborn as well
-    // (spawn_birth_released). The child's parent is the CALLING Proc (rfork forks the current
+    // child that was stopped without its caller, by the key or by its pid, comes
+    // back stopped and unborn (spawn_birth_released). The child's parent is the CALLING Proc (rfork forks the current
     // one), which is not necessarily `p` for a kernel-test caller. A caller
     // killed while waiting unwinds (#811); the orphan rule then kills the child.
     if (held)

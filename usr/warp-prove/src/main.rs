@@ -2026,8 +2026,7 @@ fn xproc_spent_memory() -> u64 {
         ms
     };
     let stalls = || {
-        try_open_read(w, "ctl")
-            .and_then(|s| parse_field(&s, "gpu-stalls"))
+        parse_field(&open_read_all(w, "ctl"), "gpu-stalls")
             .unwrap_or_else(|| say("the ctl does not say `gpu-stalls`"))
     };
     let mut longest = 0;
