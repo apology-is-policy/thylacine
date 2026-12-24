@@ -463,6 +463,7 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     if (att->client) {
         p9_client_set_ends(att->client, cn->peer_principal, cn->server_principal);
         p9_client_set_server(att->client, srvconn_server_stripes(cn));
+        if (!proc_resource_exempt(who)) larder_use_pool(&att->client->larder);
     }
 
     // B1 per-attach loose mode (I-38 opt-in), the identity cape and the remote

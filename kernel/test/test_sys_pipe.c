@@ -387,7 +387,9 @@ struct pa_seen {
     bool origin, origin_named;   // the root's /proc/<pid>/ns name (dev9p_spoor_origin)
     char origin_dc;
     u32  client_end, server_end; // the session's create ends (M7)
+    bool pooled;                 // its cache is user memory
 };
+static u32 g_pa_principal = 0x1234u;
 
 static int pa_stage(struct Proc *p, hidx_t wr, u8 type, u16 tag) {
     u8 req[P9_HDR_LEN] = { P9_HDR_LEN, 0, 0, 0, type,
@@ -417,10 +419,10 @@ static const u8 g_pa_aname[SYS_ATTACH_ANAME_MAX + 8] = { '/' };
 
 static struct pa_seen pipe_attach_ex(u64 flags, u64 n_uname, u64 aname_len,
                                      bool null_aname, enum pa_ends ends) {
-    struct pa_seen r = { 0x7BAD, false, false, false, -1, false, false, 0, 0xBADu, 0xBADu };
+    struct pa_seen r = { 0x7BAD, false, false, false, -1, false, false, 0, 0xBADu, 0xBADu, false };
     struct Proc *p = make_test_proc();
     if (!p) return r;
-    p->principal_id = 0x1234u;
+    p->principal_id = g_pa_principal;
     p->primary_gid  = 0x5678u;
     hidx_t c2s_rd = -1, c2s_wr = -1, s2c_rd = -1, s2c_wr = -1;
     if (sys_pipe_for_proc(p, &c2s_rd, &c2s_wr) == 0 &&
@@ -448,6 +450,7 @@ static struct pa_seen pipe_attach_ex(u64 flags, u64 n_uname, u64 aname_len,
                 r.remote     = rp->client->remote;
                 r.client_end = rp->client->client_end;
                 r.server_end = rp->client->server_end;
+                r.pooled     = rp->client->larder.pooled;
                 const struct Path *on = NULL;
                 r.origin = dev9p_spoor_origin((struct Spoor *)h.obj, &on, &r.origin_dc);
                 r.origin_named = on != NULL;
@@ -477,6 +480,17 @@ void test_sys_attach_9p_names_root_by_its_pipe(void) {
     TEST_ASSERT(r.origin, "its root carries the name of the file it came over");
     TEST_ASSERT(!r.origin_named, "a pipe has no name");
     TEST_EXPECT_EQ((u64)(u8)r.origin_dc, (u64)(u8)DEVPIPE_DC, "so the root reads the pipe's device spec");
+}
+
+// What a user's server is trusted with is a user's memory (larder.a_users_is_user_memory).
+void test_sys_attach_9p_whose_cache(void) {
+    struct pa_seen user = pipe_attach(0);
+    g_pa_principal = PRINCIPAL_SYSTEM;
+    struct pa_seen system = pipe_attach(0);
+    g_pa_principal = 0x1234u;
+    TEST_ASSERT(user.attached && system.attached, "both attach");
+    TEST_ASSERT(user.pooled, "a user's session caches in the user pool");
+    TEST_ASSERT(!system.pooled, "control: the system's in the reserve");
 }
 
 // M7 (IDENTITY-DESIGN 9.7): the kernel does not know the server behind a

@@ -3,7 +3,7 @@ id: lock-larder-l-lock
 type: lock
 title: "larder.lock — the cache leaf"
 kind: spin
-orders-before: [lock-buddy-zone]
+orders-before: [lock-buddy-zone, lock-kmem-cache]
 guards: "all three sub-cache arrays + hashes + the gen ring + the diagnostics counters of one p9_client's Larder"
 created: 2026-07-31
 updated: 2026-11-02
@@ -15,7 +15,8 @@ Every entry point is a single acquire/release pair — no cross-op held
 state, no mid-op release. The ONLY lock ever taken below it is the buddy
 zone lock via the non-blocking `kmalloc`/`kfree` (the lazy entry arrays,
 the per-slot 4 KiB page buffers) — the established `l->lock → buddy`
-order. One edge comes down to it: `c->lock` -> `l->lock`, where an op that lost its
+order. In a session on the user pool the last page of a dead account also
+frees the account to its slab ([[lock-kmem-cache]]), a leaf. One edge comes down to it: `c->lock` -> `l->lock`, where an op that lost its
 owner forgets the Larder (9p_client.c, three sites, one store each). Nothing takes them
 the other way (an RPC that takes
 `c->lock` runs entirely outside it — the #360 lock-across-sleep rule),

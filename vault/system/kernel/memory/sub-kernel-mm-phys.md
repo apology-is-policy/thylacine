@@ -56,6 +56,9 @@ table lists it as a trigger surface in its own right.
   parking test otherwise left the pool full for the rest of the boot. `capacity_set_reclaim(fn)`
   registers the reclaim step the allocator tries before refusing (the Image
   cache's `image_cache_reclaim`; the round-2 close, below).
+- `alloc_user_pages_spare(order, flags)` — the same for a cache that can do
+  without: never exempt, and a refusal reclaims nothing, so the caller may hold a
+  spinlock ([[sub-kernel-larder]], a user's session).
 - `capacity_charge(npages, exempt)` / `capacity_uncharge(npages)` -- the
   pool's charge alone, for user-owned kernel memory that is not a user page
   (thread-model C6: a non-kproc thread's stack block and slot,

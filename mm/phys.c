@@ -435,15 +435,11 @@ void capacity_uncharge(u32 npages) {
     pool_uncharge(npages);
 }
 
-struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
-    return alloc_user_pages_for(account_current(), order, flags, exempt);
-}
-
-struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
-                                  unsigned flags, bool exempt) {
+static struct page *user_block(struct MemoryAccount *sponsor, unsigned order,
+                               unsigned flags, bool exempt, bool reclaim) {
     if (order > MAX_ORDER) return NULL;
     u32 n = 1u << order;
-    if (!capacity_charge(n, exempt)) return NULL;
+    if (!(reclaim ? capacity_charge(n, exempt) : pool_charge(n, exempt))) return NULL;
     struct page *p = alloc_pages(order, flags);
     if (!p) { pool_uncharge(n); return NULL; }
     // The tag rides the block's HEAD page: the descriptor the buddy keys
@@ -451,6 +447,19 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
     p->flags |= PG_USER;
     account_sponsor_block(p, sponsor);
     return p;
+}
+
+struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
+                                  unsigned flags, bool exempt) {
+    return user_block(sponsor, order, flags, exempt, true);
+}
+
+struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
+    return alloc_user_pages_for(account_current(), order, flags, exempt);
+}
+
+struct page *alloc_user_pages_spare(unsigned order, unsigned flags) {
+    return user_block(account_current(), order, flags, false, false);
 }
 
 void free_pages(struct page *p, unsigned order) {

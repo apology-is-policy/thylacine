@@ -2416,10 +2416,12 @@ struct sc_cape_seen {
     int  err;
     bool origin, origin_is_conn_name;   // the root's /proc/<pid>/ns name
     char origin_dc;
+    bool pooled;                 // its cache is user memory
 };
+static u32 g_sc_principal = 0x1234u;
 
 static struct sc_cape_seen sc_decl_attach(bool service_cape, bool service_remote, u32 flags) {
-    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0 };
+    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0, false };
     srv_registry_reset();
     struct Proc *server = NULL, *client = NULL;
     int svc_h = -1, conn_h = -1;
@@ -2463,7 +2465,7 @@ static struct sc_cape_seen sc_cape_attach(bool service_cape, u32 flags) {
 // `attached` stays false unless every requested mark took, so no leg can pass
 // on an unmarked conn.
 static struct sc_cape_seen sc_attach_marked_9p_conn(bool mark_cape, bool mark_remote) {
-    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0 };
+    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0, false };
     struct Proc *client = make_test_proc();
     if (!client) return r;
     client->principal_id = 0x1234u;
@@ -2765,7 +2767,7 @@ void test_9p_srvconn_transport_attach_stamps_conn_ends(void) {
 // sentinel). *ret is the syscall's answer.
 static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool service_remote,
                                                       u64 flags, s64 *ret) {
-    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0 };
+    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0, false };
     *ret = 0x7BAD;
     srv_registry_reset();
     struct Proc *server = NULL, *client = NULL;
@@ -2773,7 +2775,7 @@ static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool se
     struct SrvConn *cn = open_byte_mode_pair_decl(&server, &client, &svc_h, &conn_h,
                                                   service_cape, service_remote);
     if (!cn) return r;
-    client->principal_id = 0x1234u;
+    client->principal_id = g_sc_principal;
     client->primary_gid  = 0x5678u;
     if (sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0 &&
         sc_stage_reply(cn, P9_TATTACH, 0) == 0) {
@@ -2789,6 +2791,7 @@ static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool se
                 r.remote = rp->client->remote;
                 r.uid    = rp->client->cape_uid;
                 r.gid    = rp->client->cape_gid;
+                r.pooled = rp->client->larder.pooled;
                 const struct Path *on = NULL;
                 r.origin = dev9p_spoor_origin((struct Spoor *)h.obj, &on, &r.origin_dc);
                 r.origin_is_conn_name = on != NULL && on == g_sc_conn_name;
@@ -2833,6 +2836,18 @@ void test_9p_srvconn_transport_srv_attach_names_root(void) {
     TEST_ASSERT(ret >= 0 && r.attached, "an attach over a connection with no name");
     TEST_ASSERT(r.origin && !r.origin_is_conn_name && r.origin_dc == 's',
                 "a connection with no name gives its device spec, #s");
+}
+
+// As sys_attach_9p.whose_cache, over a connection.
+void test_9p_srvconn_transport_whose_cache(void) {
+    s64 ret[2];
+    struct sc_cape_seen user = sc_srv_syscall_attach(false, 0, &ret[0]);
+    g_sc_principal = PRINCIPAL_SYSTEM;
+    struct sc_cape_seen system = sc_srv_syscall_attach(false, 0, &ret[1]);
+    g_sc_principal = 0x1234u;
+    TEST_ASSERT(ret[0] >= 0 && ret[1] >= 0 && user.attached && system.attached, "both attach");
+    TEST_ASSERT(user.pooled, "a user's session caches in the user pool");
+    TEST_ASSERT(!system.pooled, "control: the system's in the reserve");
 }
 
 void test_9p_srvconn_transport_cape_attach(void) {

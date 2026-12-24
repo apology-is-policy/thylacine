@@ -4,9 +4,27 @@
 
 #include <thylacine/larder.h>
 #include <thylacine/page.h>     // KP_ZERO for the lazy page-entry array
+#include "../mm/phys.h"   // the user page pool, for a user's session
 #include "../mm/slub.h"   // kmalloc / kfree for the L1e page-buffer pool
 
-
+// A session that the system attached caches in the reserve, which was sized for it. Any
+// other can have a server that says what its owner likes, so its tables and pages are user
+// memory, and what the pool refuses is not cached. Both leave l->lock a near-leaf.
+static unsigned mem_order(size_t bytes) {
+    unsigned order = 0;
+    while (((size_t)PAGE_SIZE << order) < bytes) order++;
+    return order;
+}
+static void *mem_alloc(const struct larder *l, size_t bytes, unsigned flags) {
+    if (!l->pooled) return kmalloc(bytes, flags);
+    struct page *pg = alloc_user_pages_spare(mem_order(bytes), flags);
+    return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
+}
+static void mem_free(const struct larder *l, void *at, size_t bytes) {
+    if (!at) return;
+    if (!l->pooled) kfree(at);
+    else free_pages(pa_to_page(kva_to_pa(at)), mem_order(bytes));
+}
 
 void larder_init(struct larder *l) {
     if (!l) return;
@@ -15,6 +33,8 @@ void larder_init(struct larder *l) {
     for (size_t i = 0; i < sizeof(*l); i++) ((u8 *)l)[i] = 0;
     spin_lock_init(&l->lock);
 }
+
+void larder_use_pool(struct larder *l) { l->pooled = true; }
 
 // All three sub-caches share the O(1) index shape (the task-#25 page-cache
 // pattern, generalized at the FID-LIFECYCLE re-size): a HEAP entry array
@@ -84,10 +104,10 @@ static bool attr_ensure_array_locked(struct larder *l) {
     if (l->attr) return true;
     u32 cap = LARDER_ATTR_ENTRIES;
     u32 nb = 1u; while (nb < cap * 2u) nb <<= 1;
-    struct larder_attr_ent *arr = kmalloc((size_t)cap * sizeof(*arr), KP_ZERO);
+    struct larder_attr_ent *arr = mem_alloc(l, (size_t)cap * sizeof(*arr), KP_ZERO);
     if (!arr) return false;
-    s32 *hh = kmalloc((size_t)nb * sizeof(s32), 0);
-    if (!hh) { kfree(arr); return false; }
+    s32 *hh = mem_alloc(l, (size_t)nb * sizeof(s32), 0);
+    if (!hh) { mem_free(l, arr, (size_t)cap * sizeof(*arr)); return false; }
     for (u32 i = 0; i < cap; i++) arr[i].hnext = -1;
     for (u32 i = 0; i < nb; i++)  hh[i] = -1;
     l->attr = arr; l->attr_cap = cap;
@@ -373,10 +393,10 @@ static bool dentry_ensure_array_locked(struct larder *l) {
     if (l->dentry) return true;
     u32 cap = LARDER_DENTRY_ENTRIES;
     u32 nb = 1u; while (nb < cap * 2u) nb <<= 1;
-    struct larder_dentry_ent *arr = kmalloc((size_t)cap * sizeof(*arr), KP_ZERO);
+    struct larder_dentry_ent *arr = mem_alloc(l, (size_t)cap * sizeof(*arr), KP_ZERO);
     if (!arr) return false;
-    s32 *hh = kmalloc((size_t)nb * sizeof(s32), 0);
-    if (!hh) { kfree(arr); return false; }
+    s32 *hh = mem_alloc(l, (size_t)nb * sizeof(s32), 0);
+    if (!hh) { mem_free(l, arr, (size_t)cap * sizeof(*arr)); return false; }
     for (u32 i = 0; i < cap; i++) arr[i].hnext = -1;
     for (u32 i = 0; i < nb; i++)  hh[i] = -1;
     l->dentry = arr; l->dentry_cap = cap;
@@ -700,12 +720,16 @@ static bool page_ensure_array_locked(struct larder *l) {
     if (l->page) return true;
     u32 cap = LARDER_PAGE_ENTRIES;
     u32 nb = 1u; while (nb < cap * 2u) nb <<= 1;    // pow2 >= 2*cap (~50% load)
-    struct larder_page_ent *arr = kmalloc((size_t)cap * sizeof(*arr), KP_ZERO);
+    struct larder_page_ent *arr = mem_alloc(l, (size_t)cap * sizeof(*arr), KP_ZERO);
     if (!arr) return false;
-    s32 *hh = kmalloc((size_t)nb * sizeof(s32), 0);
-    if (!hh) { kfree(arr); return false; }
-    s32 *qh = kmalloc((size_t)nb * sizeof(s32), 0);   // the F3 qid_path-only index
-    if (!qh) { kfree(hh); kfree(arr); return false; }
+    s32 *hh = mem_alloc(l, (size_t)nb * sizeof(s32), 0);
+    if (!hh) { mem_free(l, arr, (size_t)cap * sizeof(*arr)); return false; }
+    s32 *qh = mem_alloc(l, (size_t)nb * sizeof(s32), 0);   // the F3 qid_path-only index
+    if (!qh) {
+        mem_free(l, hh, (size_t)nb * sizeof(s32));
+        mem_free(l, arr, (size_t)cap * sizeof(*arr));
+        return false;
+    }
     for (u32 i = 0; i < cap; i++) { arr[i].hnext = -1; arr[i].qnext = -1; }
     for (u32 i = 0; i < nb; i++)  { hh[i] = -1; qh[i] = -1; }   // empty buckets
     l->page = arr; l->page_cap = cap;
@@ -844,7 +868,7 @@ void larder_page_install(struct larder *l, u64 seq0, u64 qid_path, u64 page_inde
     // install (best-effort; the RPC already served the bytes -- I-38 never depends
     // on a fill). Only a cacheable client reaches here, so netd allocates no pages.
     if (!e->page) {
-        e->page = kmalloc(LARDER_PAGE_SIZE, 0);
+        e->page = mem_alloc(l, LARDER_PAGE_SIZE, 0);
         if (!e->page) {
             // OOM on a not-yet-valid slot (fresh/reused): unlink it from BOTH indexes
             // (kept in lockstep) so a later install of the same key does not double-link
@@ -894,7 +918,7 @@ static void page_install_own_locked(struct larder *l, u64 qid_path, u64 page_ind
     }
     struct larder_page_ent *e = page_install_slot_locked(l, qid_path, page_index);
     if (!e->page) {
-        e->page = kmalloc(LARDER_PAGE_SIZE, 0);
+        e->page = mem_alloc(l, LARDER_PAGE_SIZE, 0);
         if (!e->page) {
             page_hash_unlink_locked(l, (s32)(e - l->page));
             page_qhash_unlink_locked(l, (s32)(e - l->page));
@@ -1123,26 +1147,26 @@ void larder_destroy(struct larder *l) {
     if (!l) return;
     spin_lock(&l->lock);
     if (l->attr) {
-        kfree(l->attr);
-        if (l->attr_hash) kfree(l->attr_hash);
+        mem_free(l, l->attr, (size_t)l->attr_cap * sizeof(*l->attr));
+        mem_free(l, l->attr_hash, (size_t)l->attr_nbuckets * sizeof(s32));
         l->attr = NULL; l->attr_hash = NULL;
         l->attr_cap = 0; l->attr_nbuckets = 0;
         l->attr_used = 0; l->attr_hand = 0;
     }
     if (l->dentry) {
-        kfree(l->dentry);
-        if (l->dentry_hash) kfree(l->dentry_hash);
+        mem_free(l, l->dentry, (size_t)l->dentry_cap * sizeof(*l->dentry));
+        mem_free(l, l->dentry_hash, (size_t)l->dentry_nbuckets * sizeof(s32));
         l->dentry = NULL; l->dentry_hash = NULL;
         l->dentry_cap = 0; l->dentry_nbuckets = 0;
         l->dentry_used = 0; l->dentry_hand = 0;
     }
     if (l->page) {
         for (u32 i = 0; i < l->page_cap; i++) {
-            if (l->page[i].page) kfree(l->page[i].page);
+            mem_free(l, l->page[i].page, LARDER_PAGE_SIZE);
         }
-        kfree(l->page);          // the heap page-entry array itself (lazy-allocated)
-        if (l->page_hash) kfree(l->page_hash);
-        if (l->page_qhash) kfree(l->page_qhash);
+        mem_free(l, l->page, (size_t)l->page_cap * sizeof(*l->page));
+        mem_free(l, l->page_hash, (size_t)l->page_nbuckets * sizeof(s32));
+        mem_free(l, l->page_qhash, (size_t)l->page_qnbuckets * sizeof(s32));
         l->page = NULL;
         l->page_hash = NULL;
         l->page_qhash = NULL;

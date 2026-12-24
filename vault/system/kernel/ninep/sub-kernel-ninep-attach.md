@@ -43,6 +43,14 @@ an open that something else still holds queues the same job, whether the holder 
 a reference or the image cache's keep: `p9_closer.dying_last_close_with_holder`
 and `p9_closer.dying_last_close_with_cache_keep`.
 
+## Whose cache
+
+`srvconn_attach_dev9p_root` puts the session's Larder on the user pool
+(`larder_use_pool`) unless the attaching Proc (`who`) is exempt from the resource
+bounds, while the client is still private. The pipe attach does the same in
+`sys_attach_9p_for_proc`. The reason and the rule are [[sub-kernel-larder]]'s
+("Whose memory").
+
 ## The create ends are the conn's (2026-10-19, B-3e M7)
 
 `srvconn_attach_dev9p_root` stamps the session's create ends
