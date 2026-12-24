@@ -514,6 +514,23 @@ lifecycle through Loom (§12) instead of blocking opens.
 - **`/net/dns`** — the recursive resolver as a file. Write `name type`
   (`example.com a`), read back one line per resource record. `cs` delegates
   Internet domain names to `dns`; `dns` performs the recursive query and caches.
+- **What a read of either says** (B-3l). One line per address, up to 16, in the
+  order they came. **No line** means that there is no such name, that it has no
+  IPv4 address, or that what was asked is no name; a caller may remember it.
+  **An error** means that nobody could say, and a caller may not: `ETIMEDOUT` no
+  server answered in 10 s, `EIO` the server failed or its answer was cut off
+  before an address, `ENETUNREACH` no resolver is known. (Until B-3l all of
+  these read empty.) The lines are read through once, whatever the offset, and
+  an error is told to each read. One reader waits at a time, and a second is
+  told `EBUSY`. A signal that ends the wait does not end the question; the next
+  read waits on. Names are compared without case, in `ndb` and in answers.
+- **As built, short of the text above:** `netd` asks the lease's first resolver
+  only, keeps no cache, and answers type `a` alone: no `ptr`, no `aaaa` (§18).
+- **Its random numbers** are ChaCha20 under a key of 32 bytes from the kernel's
+  generator (`usr/ports/smoltcp/patches/0007`). A DNS question's number and port
+  and a TCP connection's first sequence number are all that a forged answer or
+  segment must carry; from smoltcp's own generator, one such number, seen by any
+  server a machine dials, gives the next.
 - **`ndb`** — the network database (static config): host/network/service
   definitions, indented `attr=value` entries (the Plan 9 `ndb(6)` format).
   Location: **`/lib/ndb/local`** + `/lib/ndb/global`, read live (no caching
@@ -1290,7 +1307,8 @@ client); net-4..net-8 complete the surface.
   shared-netd design does not preclude adding a per-territory mode behind a
   `nic_router`-style mux. Not v1.0.
 - **IPv6 hardening, IL, raw `/net/ether0`** — smoltcp provides IPv6; the net arc
-  proves IPv4 first. IL is a deliberate non-port (§3.1). A raw frame file is a
+  proves IPv4 first. Until then `/net/dns` has no `aaaa` answers, and Pouch's
+  `getaddrinfo` says `EAI_NODATA` to `AF_INET6` without asking. IL is a deliberate non-port (§3.1). A raw frame file is a
   netd `/net/ether0` (§13), exposed only if a use case appears.
 - **`epoll`-shaped readiness** — out at v1.0 (ARCH §11.5); `poll`/`select`
   (§12.2) + Loom (§12.1) are the v1.0 readiness surfaces.

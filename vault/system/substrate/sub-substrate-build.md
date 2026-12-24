@@ -36,6 +36,7 @@ code:
   - usr/ports/openssl/patches/0003-rio-notifier-wake-quic-through-a-pipe.patch
   - usr/ports/openssl/patches/0004-test-drbgtest-has-no-fork-on-thylacine.patch
   - usr/ports/openssl/patches/0005-bss-dgram-send-with-sendto-on-thylacine.patch
+  - usr/ports/curl/tests/curl-embed.c
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -1012,6 +1013,21 @@ rules and refuses a program that has none. The programs are those the recorded
 suite starts ([[sub-substrate-libtests]]); bake-verify adds `SSLTESTS`,
 `SSLPROGS` and `SSLDATA`. `tools/build.sh openssl` builds it alone and
 `tools/forage.sh openssl` gathers the tarball.
+
+**libpsl and curl (B-3l).** `build_libpsl` compiles the public suffix list in
+(`--enable-builtin`) and needs no IDN library (`--disable-runtime`). It
+unpacks with tar and configures by a relative path: a copy's new file times
+would call autoconf, and its tests hold their data's paths as configure was
+given them. `build_curl` stands on it, OpenSSL and zlib. Its protocols are
+file, http and https, WebKit's three, and it refuses a configure that found
+others or left out a feature the browser asks for (`curl-config` is a script,
+so the build reads it). Two functions that musl has and Pouch answers ENOSYS
+are hidden from configure (`eventfd`, `accept4`); the archive is read
+afterwards for them, for `sendmsg`, `socketpair` and `pthread_cancel`, and for
+the pipe that wakes curl's poll loop instead. The build makes upstream's three
+compiled test programs and `curl-embed` (`usr/ports/curl/tests`), which drives
+the library as WebKit does. Bake-verify adds `PSLTESTS`, `PSLDATA`,
+`CURLTESTS`, `CURLTOOL` and `CURLEMBED`; `tools/build.sh curl` builds both.
 
 **Position independence.** The browser's archives must go into a program or a
 shared library alike (`dec-2026-10-14-b3-port-policy`), and the fork's compiler

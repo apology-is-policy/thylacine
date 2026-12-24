@@ -71,7 +71,7 @@ if {![lc_pool_has ICUTEST]} {
 }
 foreach need {ICUDATA MF2DATA MUSTER PNGTESTS JPEGTESTS WEBPTESTS XMLTESTS XMLCONF FTTESTS FTFONT HBTESTS HBFONTS
               FCTESTS FCDATA FCCONF FCAVAIL FCDTD FCMATCH FONTSANS FONTSERIF FONTMONO FONTPLEX
-              SQLTESTS SQLDATA SQLSUBS SSLTESTS SSLPROGS SSLDATA} {
+              SQLTESTS SQLDATA SQLSUBS SSLTESTS SSLPROGS SSLDATA PSLTESTS PSLDATA CURLTESTS} {
     if {![lc_pool_has $need]} {
         puts "LS-CI FAIL: this pool holds ICU's tests but not their $need payload\
               (a partial bake; rebake with THYLACINE_BAKE_LIBS=1)"
@@ -201,7 +201,7 @@ proc lib_build_count {name} {
     }
     return $n
 }
-foreach lib {libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl} tag {png jpg webp xml ft hb fc sql ssl} {
+foreach lib {libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl} tag {png jpg webp xml ft hb fc sql ssl psl curl} {
     set n [lib_build_count $lib.count]
     # fontconfig's tests get a home of their own. test_crbug1004254 reloads
     # the fonts from 3,000 threads at once; a load that cannot open a face

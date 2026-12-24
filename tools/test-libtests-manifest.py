@@ -83,7 +83,8 @@ def steps_cases():
                            {"argv": ["../../test/prog", f"{d}/src/data", "in"], "status": "ok", "stdout": f"{run}/out"},
                            {"argv": [f"{run}/out", f"{d}/src/data/in"], "builtin": "cmp"}]},
                 {"name": "a.2", "cwd": run, "depends": ["a.1"], "stage": [], "env": {},
-                 "steps": [{"argv": [f"{d}/build/test/prog"], "status": "fails"}]},
+                 "steps": [{"argv": [f"{d}/build/test/prog"], "status": "fails", "stderr": f"{run}/err"},
+                           {"argv": [f"{d}/build/test/prog"], "status": 7}]},
                 {"name": "a.3", "cwd": run, "depends": ["a.2"], "stage": [], "env": {},
                  "steps": [{"argv": ["../../test/prog"], "status": "any"}]}]
 
@@ -133,7 +134,11 @@ test a.2
 cwd /dev-b/runs/a
 step
 arg /dev-b/test/prog
+stderr /dev-b/runs/a/err
 status fails
+step
+arg /dev-b/test/prog
+status 7
 end
 test a.3
 cwd /dev-b/runs/a
@@ -162,8 +167,10 @@ end
         refused("a name to leave out that is no test", "no such test", lambda t: None, "--not-run", "a.9=gone")
         refused("a key nobody knows", "its keys are", lambda t: t[0].update(timeout=3))
         refused("a key left out", "its keys are", lambda t: t[0].pop("stage"))
-        refused("a step's key nobody knows", "a step is", lambda t: t[1]["steps"][0].update(stderr="x"))
+        refused("a step's key nobody knows", "a step is", lambda t: t[1]["steps"][0].update(limit="x"))
         refused("a status nobody knows", "a step is", lambda t: t[1]["steps"][0].update(status="maybe"))
+        for status in (0, 256, True, "7"):
+            refused(f"the status {status!r}", "a step is", lambda t: t[1]["steps"][0].update(status=status))
         refused("a directory to stage that is absent", "is absent", lambda t: t[0]["stage"].append(f"{d}/src/gone"))
         refused("a directory to stage outside every map", "outside every --map", lambda t: t[0]["stage"].append("/usr"))
         refused("a directory argument nobody stages", "is a directory that", lambda t: t[1]["steps"][0]["argv"].append(f"{d}/src/certs"))

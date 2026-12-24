@@ -16,6 +16,8 @@ code:
   - usr/ports/sqlite/tests/sqlite-modes.c
   - tools/openssl-testlist.py
   - tools/test-openssl-testlist.py
+  - tools/curl-testlist.py
+  - tools/test-curl-testlist.py
 audit: none
 guarded-by: []
 validated-by: [prose, gate-interactive]
@@ -23,7 +25,7 @@ locks: []
 abis: []
 design: ["docs/BROWSER-DESIGN.md"]
 created: 2026-10-15
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -312,7 +314,8 @@ reason. Each command is one muster
 test, `<recipe>.<k>`, after the one before it. What a recipe's Perl does beside
 starting programs is carried as steps: a file it made for a program to read is
 copied first, an output it compared is compared with the same bytes, a program
-it expected to fail is `status fails`. Perl that judges anything in another way
+it expected to fail is `status fails` (`status <n>`, for curl, is one that must
+exit with n). Perl that judges anything in another way
 is refused by the words it uses, so a release that adds such a check stops the
 build instead of losing it. `tools/test-openssl-testlist.py` holds these rules'
 cases, and the build runs it first.
@@ -321,6 +324,22 @@ Upstream's harness makes a run directory for each recipe
 (`test-runs/<recipe>`) and starts its programs there. The stage has none:
 muster makes a test's `cwd` when it is missing, so the directory lands in the
 layer the scenario binds over the build tree, where the test's user can write.
+
+**libpsl and curl (B-3l).** libpsl's five test programs come from automake,
+which registers nothing a cross build could list; `tools/libtests-psl.json`
+names them. curl's suite is a Perl harness over one description a test
+(`tests/data/testN`), most of which its own servers answer. Three of its
+programs are compiled tests (`units`, `tunits`, `libtests`), and
+`tools/curl-testlist.py` reads the descriptions of every test that runs one of
+them and names no server: its command, its environment, its input file, the
+exact exit status, and the output or file it is judged by, each a `cmp` step.
+It reads as the harness does (the `%if` lines, the substitutions, a program
+named by the keyword), takes the features from the build's own `curl-config`
+and `src/curlinfo`, and leaves out what the harness would, but only for a
+feature that its table `MISSING` holds with a reason. So an option that
+switches something off stops the build. What needs a server (349 tests) and the
+curl tool's own command lines are not run; `ls-curl.exp` runs the tool and the
+library against a server on the host.
 
 The programs are links to one ([[sub-substrate-build]]), so a manifest's `link`
 entries are what puts them on the device, and muster passes each its own name as

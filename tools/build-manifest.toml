@@ -273,6 +273,23 @@ sha256     = "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
 feeds      = "CHUNK_LIBTESTS (OpenSSL 3.5.10 static for WebKit's curl; upstream's compiled test programs run by muster from a recording of the suite)"
 forageable = "download"
 
+# The sha256 of both equals the digest GitHub publishes for the release file.
+[cache.libpsl]
+file       = "libpsl-0.23.3.tar.gz"
+dir        = "build/cache"
+url        = "https://github.com/rockdaboot/libpsl/releases/download/0.23.3/libpsl-0.23.3.tar.gz"
+sha256     = "93941f85a1e7bd593fa94f299233cb5dfc91cd144fd9a78a6ceb75001c5b03be"
+feeds      = "CHUNK_LIBTESTS (libpsl 0.23.3 static with its list compiled in, for curl and WebKit; upstream's compiled tests run by muster)"
+forageable = "download"
+
+[cache.curl]
+file       = "curl-8.24.0.tar.xz"
+dir        = "build/cache"
+url        = "https://github.com/curl/curl/releases/download/curl-8_24_0/curl-8.24.0.tar.xz"
+sha256     = "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"
+feeds      = "CHUNK_LIBTESTS (curl 8.24.0 static for WebKit: file, http, https; upstream's compiled tests that need no server run by muster, and ls-curl.exp)"
+forageable = "download"
+
 # --- network: build.sh fetches it itself at build time -----------------------
 
 [network.quake]

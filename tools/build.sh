@@ -5107,7 +5107,12 @@ SQLDATA /var/lib_tests/sqlite/src/sqlite-src-$SQLITE_VNUM/test/fuzzdata8.db
 SQLSUBS /var/lib_tests/sqlite/src/sqlite-src-$SQLITE_VNUM/mptest/crash02.subtest
 SSLTESTS /var/lib_tests/openssl.manifest
 SSLPROGS /var/lib_tests/openssl/build/test/openssl-tests
-SSLDATA /var/lib_tests/openssl/src/openssl-$OPENSSL_VER/test/recipes/30-test_evp_data/evpciph_aes_common.txt"
+SSLDATA /var/lib_tests/openssl/src/openssl-$OPENSSL_VER/test/recipes/30-test_evp_data/evpciph_aes_common.txt
+PSLTESTS /var/lib_tests/libpsl.manifest
+PSLDATA /var/lib_tests/libpsl/src/libpsl-$PSL_VER/list/public_suffix_list.dat
+CURLTESTS /var/lib_tests/curl.manifest
+CURLTOOL /var/lib_tests/bin/curl
+CURLEMBED /var/lib_tests/bin/curl-embed"
     fi
     if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/usr/bin/fc-match" ]]; then
         bake_want="$bake_want
@@ -7374,6 +7379,22 @@ OPENSSL_SHA256="809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 # async switches stacks with ucontext, which musl has not; afalg is a Linux
 # socket family.
 OPENSSL_OPTIONS=( linux-aarch64 no-shared no-module no-dso no-async no-afalgeng )
+# --- Boosty B-3l: libpsl (which names may not hold a cookie) and curl. Pins
+# mirror [cache.libpsl] and [cache.curl]. ---
+PSL_VER="0.23.3"
+PSL_TARBALL="libpsl-0.23.3.tar.gz"
+PSL_SHA256="93941f85a1e7bd593fa94f299233cb5dfc91cd144fd9a78a6ceb75001c5b03be"
+CURL_VER="8.24.0"
+CURL_TARBALL="curl-8.24.0.tar.xz"
+CURL_SHA256="fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"
+# The protocols are the three WebKit names (CurlContext.cpp), which refuses to
+# start when one is missing. It speaks WebSocket itself over CONNECT_ONLY. No
+# HTTP/2: that is nghttp2, a port of its own.
+CURL_OPTIONS=( --disable-shared --enable-static --with-pic --disable-docs
+    --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt
+    --disable-dict --disable-ftp --disable-gopher --disable-imap --disable-ipfs --disable-ldap --disable-ldaps
+    --disable-mqtt --disable-pop3 --disable-rtsp --disable-smtp --disable-telnet --disable-tftp --disable-websockets
+    --without-nghttp2 --without-brotli --without-zstd --without-libidn2 --without-libssh2 )
 
 webkit_jobs() {
     # JSC's unified sources peak well over 1 GiB per job; this host has 8 GiB.
@@ -8041,6 +8062,145 @@ build_openssl() {
     ledger "$name $OPENSSL_VER: BUILT (static, $(du -sh "$lib" | cut -f1) of libs at $lib)"
 }
 
+# What build_libpsl and build_curl ask before they start: the fork's compiler
+# and the pinned tarball. need_source <name> <tarball> <sha256>
+need_source() {
+    local name="$1" file="$BUILD_DIR/cache/$2" fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
+    [[ -x "$fork/build/bin/clang" ]] \
+        || { echo "==> $name: fork clang not found at $fork/build/bin/clang (build the LLVM fork)" >&2; exit 1; }
+    [[ -f "$file" ]] \
+        || { echo "==> $name: $file is absent -- run 'tools/forage.sh cache.$name'" >&2; exit 1; }
+    local have; have="$(shasum -a 256 "$file" | awk '{print $1}')"
+    [[ "$have" == "$3" ]] \
+        || { echo "==> $name: $2 sha256 mismatch (got $have, want $3)" >&2; exit 1; }
+}
+
+# libpsl, for curl's cookies and WebKit's: the public suffix list compiled in.
+# Its own list, not the system's: --disable-runtime needs no IDN library, and
+# WebKit hands it names in ASCII. Configured by a relative path, which is the
+# one its tests hold for their data.
+build_libpsl() {
+    if sysroot_is_stale; then build_sysroot; fi
+    local name=libpsl top="libpsl-$PSL_VER"
+    local sysroot="$BUILD_DIR/sysroot"
+    local base="$BUILD_DIR/pouch/$name"
+    local src="$base/src/$top" stage="$base/stage"
+    local cc="$REPO_ROOT/tools/pouch-clang"
+    local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
+    local jobs; jobs="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+    need_source "$name" "$PSL_TARBALL" "$PSL_SHA256"
+
+    local -a options=( --disable-shared --enable-static --with-pic --disable-runtime --enable-builtin )
+    local in_sums; in_sums="$(shasum -a 256 "$cc" "$sysroot/lib/libc.a" | awk '{print $1}' | tr '\n' ' ')"
+    local want_stamp="$PSL_SHA256 | $in_sums| ${options[*]}"
+    local stamp="$stage/.thylacine-config"
+    if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
+        ledger "$name: REUSED (cached + up-to-date)"
+        return 0
+    fi
+
+    echo "==> building $name $PSL_VER (static, with upstream's test programs, -j$jobs)"
+    rm -rf "$base"; mkdir -p "$base/src" "$base/build"
+    # tar and not a copy of a tree: files newer than what was made from them
+    # would have make call autoconf.
+    tar -xf "$BUILD_DIR/cache/$PSL_TARBALL" -C "$base/src"
+    [[ -f "$src/configure" && -f "$src/list/public_suffix_list.dat" ]] \
+        || { echo "==> $name: unexpected tarball layout (no $top/list)" >&2; exit 1; }
+    ( cd "$base/build" && env -u LDFLAGS "../src/$top/configure" --host=aarch64-linux-musl --prefix=/usr "${options[@]}" \
+        CC="$cc" AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" CFLAGS="-O2 -fPIC" ) \
+        > "$base/configure.log" 2>&1 \
+        || { echo "==> $name: configure failed -- see $base/configure.log" >&2; tail -20 "$base/configure.log" >&2; exit 1; }
+    make -C "$base/build" -j"$jobs" > "$base/build.log" 2>&1 \
+        || { echo "==> $name: the library did not build -- see $base/build.log" >&2; tail -30 "$base/build.log" >&2; exit 1; }
+    make -C "$base/build" install DESTDIR="$stage" > "$base/install.log" 2>&1 \
+        || { echo "==> $name: install failed -- see $base/install.log" >&2; tail -20 "$base/install.log" >&2; exit 1; }
+    # With no test named, `check` builds the programs and runs none.
+    make -C "$base/build/tests" -j"$jobs" check TESTS= > "$base/tests.log" 2>&1 \
+        || { echo "==> $name: the test programs did not build -- see $base/tests.log" >&2; tail -20 "$base/tests.log" >&2; exit 1; }
+    [[ -f "$stage/usr/lib/libpsl.a" && -f "$stage/usr/include/libpsl.h" ]] \
+        || { echo "==> $name: the install left no library or header under $stage/usr" >&2; exit 1; }
+    require_pic "$name" "$stage/usr/lib/libpsl.a"
+    printf '%s' "$want_stamp" > "$stamp"
+    ledger "$name $PSL_VER: BUILT (static, $(du -sh "$stage/usr/lib" | cut -f1) of libs at $stage/usr/lib)"
+}
+
+# curl, for WebKit's network process, by upstream's configure and Makefile: the
+# library, the tool, and the three programs of upstream's suite that are
+# compiled tests (tools/curl-testlist.py). Pouch has no eventfd2, and curl would
+# wake its poll loop with it; without it curl takes a pipe. Nor has it accept4.
+# Both are looked for in the archive, where a configure that
+# found one again would still build.
+build_curl() {
+    build_zlib
+    build_libpsl
+    build_openssl
+    local name=curl top="curl-$CURL_VER"
+    local sysroot="$BUILD_DIR/sysroot"
+    local base="$BUILD_DIR/pouch/$name"
+    local src="$base/src/$top" stage="$base/stage"
+    local psl="$BUILD_DIR/pouch/libpsl/stage/usr" ssl="$BUILD_DIR/pouch/openssl/stage/usr"
+    local cc="$REPO_ROOT/tools/pouch-clang"
+    local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
+    local jobs; jobs="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+    local own="$REPO_ROOT/usr/ports/curl/tests/curl-embed.c"
+    need_source "$name" "$CURL_TARBALL" "$CURL_SHA256"
+
+    local in_sums; in_sums="$(shasum -a 256 "$cc" "$own" "$sysroot/lib/libc.a" "$sysroot/lib/libz.a" "$psl/lib/libpsl.a" \
+        "$ssl/lib/libssl.a" "$ssl/lib/libcrypto.a" | awk '{print $1}' | tr '\n' ' ')"
+    local want_stamp="$CURL_SHA256 | $in_sums| ${CURL_OPTIONS[*]}"
+    local stamp="$stage/.thylacine-config"
+    if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
+        ledger "$name: REUSED (cached + up-to-date)"
+        return 0
+    fi
+
+    echo "==> building $name $CURL_VER (static, with upstream's compiled tests, -j$jobs)"
+    rm -rf "$base"; mkdir -p "$base/src" "$base/build"
+    tar -xf "$BUILD_DIR/cache/$CURL_TARBALL" -C "$base/src"
+    [[ -f "$src/configure" && -f "$src/tests/data/test1" ]] \
+        || { echo "==> $name: unexpected tarball layout (no $top/tests/data)" >&2; exit 1; }
+    # PKG_CONFIG=false: the build host's would name the build host's libraries.
+    ( cd "$base/build" && env -u LDFLAGS PKG_CONFIG=false ac_cv_func_eventfd=no ac_cv_func_accept4=no \
+        "../src/$top/configure" --host=aarch64-linux-musl --prefix=/usr "${CURL_OPTIONS[@]}" \
+        --with-openssl="$ssl" --with-zlib="$sysroot" --with-libpsl="$psl" \
+        CC="$cc" AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" CFLAGS="-O2 -fPIC" ) \
+        > "$base/configure.log" 2>&1 \
+        || { echo "==> $name: configure failed -- see $base/configure.log" >&2; tail -20 "$base/configure.log" >&2; exit 1; }
+    # What a configure that did not find something leaves out without a word.
+    local has="$base/has" f
+    "$base/build/curl-config" --protocols --features | tr '\n' ' ' > "$has"
+    [[ "$(cat "$has")" == "FILE HTTP HTTPS "* ]] \
+        || { echo "==> $name: its protocols are not file, http and https: $(cat "$has")" >&2; exit 1; }
+    for f in AsynchDNS HSTS Largefile PSL SSL alt-svc libz threadsafe; do
+        [[ " $(cat "$has")" == *" $f "* ]] \
+            || { echo "==> $name: configured without $f: $(cat "$has")" >&2; exit 1; }
+    done
+    make -C "$base/build" -j"$jobs" > "$base/build.log" 2>&1 \
+        || { echo "==> $name: did not build -- see $base/build.log" >&2; tail -30 "$base/build.log" >&2; exit 1; }
+    make -C "$base/build" install DESTDIR="$stage" > "$base/install.log" 2>&1 \
+        || { echo "==> $name: install failed -- see $base/install.log" >&2; tail -20 "$base/install.log" >&2; exit 1; }
+    [[ -f "$stage/usr/lib/libcurl.a" && -f "$stage/usr/include/curl/curl.h" && -x "$stage/usr/bin/curl" ]] \
+        || { echo "==> $name: the install left no library, header or tool under $stage/usr" >&2; exit 1; }
+    require_pic "$name" "$stage/usr/lib/libcurl.a"
+    "$LLVM_PREFIX/bin/llvm-nm" "$stage/usr/lib/libcurl.a" > "$base/symbols" 2>/dev/null
+    grep -Eq '^ +U pipe2?$' "$base/symbols" \
+        || { echo "==> $name: the library makes no pipe: how does it wake its poll loop?" >&2; exit 1; }
+    if grep -E '^ +U (eventfd|accept4|socketpair|(send|recv)m?msg|pthread_cancel)$' "$base/symbols" >&2; then
+        echo "==> $name: the library calls what Pouch does not answer (above)" >&2; exit 1
+    fi
+    # One at a time: each writes a source file of its own first.
+    for f in unit:units tunit:tunits libtest:libtests certs:; do
+        make -C "$base/build/tests/${f%%:*}" -j"$jobs" ${f#*:} >> "$base/tests.log" 2>&1 \
+            || { echo "==> $name: tests/${f%%:*} did not build -- see $base/tests.log" >&2; tail -20 "$base/tests.log" >&2; exit 1; }
+    done
+    "$cc" -O2 -Wall -Wextra -Werror -I"$stage/usr/include" -I"$ssl/include" -o "$base/build/curl-embed" "$own" \
+        "$stage/usr/lib/libcurl.a" "$psl/lib/libpsl.a" "$ssl/lib/libssl.a" "$ssl/lib/libcrypto.a" "$sysroot/lib/libz.a" \
+        > "$base/own.log" 2>&1 \
+        || { echo "==> $name: curl-embed did not build -- see $base/own.log" >&2; tail -20 "$base/own.log" >&2; exit 1; }
+    printf '%s' "$want_stamp" > "$stamp"
+    ledger "$name $CURL_VER: BUILT (static, $(du -sh "$stage/usr/lib" | cut -f1) of libs at $stage/usr/lib)"
+}
+
 build_lib_tests() {
     # Boosty B-3 (dec-2026-10-14-b3-test-bar): each browser library's compiled
     # upstream test programs, cross-built against the same static archives the
@@ -8108,7 +8268,7 @@ lib_tests_muster() {
     build_libxml2
     build_fontconfig        # FreeType, HarfBuzz and FreeType's first pass first
     build_sqlite
-    build_openssl
+    build_curl              # libpsl and OpenSSL first
     local meson; meson="$(meson_tool)" || exit 1
     local out="$BUILD_DIR/pouch/lib-tests"
     local stage="$out/stage"
@@ -8129,10 +8289,12 @@ lib_tests_muster() {
         || { echo "==> lib tests: tools/test-sqlite-testlist.py failed" >&2; exit 1; }
     python3 "$REPO_ROOT/tools/test-openssl-testlist.py" > /dev/null \
         || { echo "==> lib tests: tools/test-openssl-testlist.py failed" >&2; exit 1; }
+    python3 "$REPO_ROOT/tools/test-curl-testlist.py" > /dev/null \
+        || { echo "==> lib tests: tools/test-curl-testlist.py failed" >&2; exit 1; }
     local lib lbase top dev json kind host devp d
     local -a extra skips
     : > "$out/writable"
-    for lib in libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl; do
+    for lib in libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl; do
         lbase="$BUILD_DIR/pouch/$lib"
         top="$(basename "$(find "$lbase/src" -mindepth 1 -maxdepth 1 -type d)")"
         dev="/var/lib_tests/$lib"
@@ -8167,9 +8329,9 @@ lib_tests_muster() {
             # through /etc/fonts/conf.d's links (ls-libs.exp checks them).
             [[ "$lib" == fontconfig ]] && skips+=( --not-run "test_d1f48f11=its fixture needs symlink(), which is ENOSYS (dec-2026-10-20-native-lstat-readlink); listed as not run by dec-2026-10-21-d1f48f11-not-run" )
             extra=( --meson "$json" --meson-build "$lbase/build" --meson-source "$lbase/src/$top" )
-        elif [[ "$lib" == libwebp ]]; then
+        elif [[ "$lib" == libwebp || "$lib" == libpsl ]]; then
             sed -e "s|@BUILD@|$lbase/build|g" -e "s|@SRC@|$lbase/src/$top|g" \
-                "$REPO_ROOT/tools/libtests-webp.json" > "$json"
+                "$REPO_ROOT/tools/libtests-${lib#lib}.json" > "$json"
         elif [[ "$lib" == sqlite ]]; then
             python3 "$REPO_ROOT/tools/sqlite-testlist.py" --src "$lbase/src/$top" \
                 --build "$lbase/build" --out "$json" > "$out/$lib.list.log" 2>&1 \
@@ -8186,6 +8348,12 @@ lib_tests_muster() {
                 --options "${OPENSSL_OPTIONS[*]}" --out "$json" > "$out/$lib.list.log" 2>&1 \
                 || { cat "$out/$lib.list.log" >&2; echo "==> lib tests: $lib's recorded tests cannot be used" >&2; exit 1; }
             extra=( --steps "$json" --map "$REPO_ROOT/usr/ports/openssl/tests/data=$dev/data" )
+        elif [[ "$lib" == curl ]]; then
+            json="$out/$lib.steps.json"
+            python3 "$REPO_ROOT/tools/curl-testlist.py" --src "$lbase/src/$top" --build "$lbase/build" \
+                --device "$dev/build" --out "$json" > "$out/$lib.list.log" 2>&1 \
+                || { cat "$out/$lib.list.log" >&2; echo "==> lib tests: $lib's test descriptions could not be read" >&2; exit 1; }
+            extra=( --steps "$json" )
         else
             ( cd "$lbase/build" && ctest --show-only=json-v1 ) > "$json" \
                 || { echo "==> lib tests: ctest could not list $lib's tests" >&2; exit 1; }
@@ -8249,6 +8417,20 @@ lib_tests_muster() {
             ( cd "$lbase/src/$top" && tar -cf - mptest ) | ( cd "$stage$dev/src/$top" && tar -xf - ) \
                 || { echo "==> lib tests: $lib's mptest/ did not stage" >&2; exit 1; }
         fi
+        if [[ "$lib" == libpsl ]]; then
+            # The programs hold their data's paths, relative to the build tree.
+            mkdir -p "$stage$dev/src/$top"
+            ( cd "$lbase/src/$top" && tar -cf - list/public_suffix_list.dat list/tests/tests.txt tests/psl.dafsa tests/psl_ascii.dafsa ) \
+                | ( cd "$stage$dev/src/$top" && tar -xf - ) \
+                || { echo "==> lib tests: $lib's lists did not stage" >&2; exit 1; }
+        fi
+        if [[ "$lib" == curl ]]; then
+            # For ls-curl.exp: the tool, and the port's own program.
+            for d in "$lbase/stage/usr/bin/curl" "$lbase/build/curl-embed"; do
+                "$LLVM_PREFIX/bin/llvm-strip" -o "$lt/bin/$(basename "$d")" "$d" \
+                    || { echo "==> lib tests: llvm-strip $d failed" >&2; exit 1; }
+            done
+        fi
         if [[ "$lib" == harfbuzz ]]; then
             # The thread tests read fonts and texts their source names
             # (test/threads/*.cc default_tests), run from the source top.
@@ -8260,7 +8442,7 @@ lib_tests_muster() {
         fi
         grep -c '^test ' "$lt/$lib.manifest" > "$out/$lib.count"
     done
-    ledger "lib tests: muster lists STAGED (libpng $(cat "$out/libpng.count"), libjpeg-turbo $(cat "$out/libjpeg-turbo.count"), libwebp $(cat "$out/libwebp.count"), libxml2 $(cat "$out/libxml2.count"), freetype $(cat "$out/freetype.count"), harfbuzz $(cat "$out/harfbuzz.count"), fontconfig $(cat "$out/fontconfig.count"), sqlite $(cat "$out/sqlite.count"), openssl $(cat "$out/openssl.count") tests)"
+    ledger "lib tests: muster lists STAGED (libpng $(cat "$out/libpng.count"), libjpeg-turbo $(cat "$out/libjpeg-turbo.count"), libwebp $(cat "$out/libwebp.count"), libxml2 $(cat "$out/libxml2.count"), freetype $(cat "$out/freetype.count"), harfbuzz $(cat "$out/harfbuzz.count"), fontconfig $(cat "$out/fontconfig.count"), sqlite $(cat "$out/sqlite.count"), openssl $(cat "$out/openssl.count"), libpsl $(cat "$out/libpsl.count"), curl $(cat "$out/curl.count") tests)"
     stage_font_runtime
 }
 
@@ -9345,6 +9527,7 @@ case "$target" in
     fonts)       build_fontconfig  ;;
     sqlite)      build_sqlite      ;;
     openssl)     build_openssl     ;;
+    curl)        build_curl        ;;
     jsc)         build_jsc         ;;
     quake-host)  build_quake_host  ;;
     clade)       build_clade       ;;
@@ -9370,7 +9553,7 @@ case "$target" in
     clean)       clean             ;;
     *)
         echo "Unknown target: $target" >&2
-        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, openssl, jsc, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
+        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, openssl, curl, jsc, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
         exit 1
         ;;
 esac

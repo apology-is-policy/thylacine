@@ -237,6 +237,32 @@ NETD = [
     ('../../../build/crates/smoltcp/src/iface/neighbor.rs', 'the last asked for gives way', ".min_by_key(|(_, silent_until)|", ".max_by_key(|(_, silent_until)|"),
     ('../Cargo.toml', 'netd has eight neighbours', '    "iface-neighbor-cache-count-256",\n', ''),
     ('../../../tools/host-tests/netd/Cargo.toml', 'eight neighbours', '    "iface-neighbor-cache-count-256",\n', ''),
+    # Names: smoltcp's 0007 and 0008, and /net/dns and /net/cs.
+    ('../../../build/crates/smoltcp/src/rand.rs', 'the cipher is cut short', 'for _ in 0..10 {', 'for _ in 0..4 {'),
+    ('../../../build/crates/smoltcp/src/rand.rs', 'the numbers come round again', '        self.block += 1;\n', ''),
+    ('../../../build/crates/smoltcp/src/rand.rs', 'the numbers need no key', '        first[4..12].copy_from_slice(&self.key);\n', ''),
+    ('../../../build/crates/smoltcp/src/rand.rs', 'the numbers lead back to the key', '*word = x.wrapping_add(first);', '*word = *x;\n            let _ = first;'),
+    ('../../../build/crates/smoltcp/src/rand.rs', "a block's last number is not given", 'if self.used == self.words.len() {', 'if self.used >= self.words.len() - 1 {'),
+    ('../../../build/crates/smoltcp/src/socket/dns.rs', 'a name that is not there is a failure', '                } else {\n                    State::Failure(GetQueryResultError::NotFound)', '                } else {\n                    State::Failure(GetQueryResultError::Failed)'),
+    ('../../../build/crates/smoltcp/src/socket/dns.rs', "a server's no is a failure", '                    q.set_state(State::Failure(GetQueryResultError::NotFound));', '                    q.set_state(State::Failure(GetQueryResultError::Failed));'),
+    ('../../../build/crates/smoltcp/src/socket/dns.rs', 'half an answer is no such name', '} else if p.flags().contains(Flags::TRUNCATED) {', '} else if false {'),
+    ('../../../build/crates/smoltcp/src/socket/dns.rs', 'that a server failed is forgotten', '                    pq.refused = true;\n', ''),
+    ('../../../build/crates/smoltcp/src/socket/dns.rs', 'nobody answered, and it was a refusal', 'let refused = pq.refused || servers.is_empty();', 'let refused = true;'),
+    ('../../../build/crates/smoltcp/src/socket/dns.rs', 'names are told apart by case', 'if !la.eq_ignore_ascii_case(lb) {', 'if la != lb {'),
+    ('../../../build/crates/smoltcp/src/socket/dns.rs', 'an alias leads nowhere', 'for _ in 0..=MAX_ALIASES {', 'for _ in 0..1 {'),
+    ('../../../build/crates/smoltcp/src/socket/dns.rs', 'the address of another name', 'net_trace!("answer name mismatch: {:?}", r);\n                                continue;', 'net_trace!("answer name mismatch: {:?}", r);'),
+    ('ndb.rs', 'a host is known by its case', 'val.eq_ignore_ascii_case(name)', 'val == name'),
+    ('server.rs', 'nobody to ask is no such name', 'return Err(Err(p9::E_NETUNREACH)); // nobody to ask', 'return Err(Ok(Vec::new()));'),
+    ('server.rs', 'what is no name is nobody to ask', 'map_err(|_| Ok(Vec::new()))?;', 'map_err(|_| Err(p9::E_NETUNREACH))?;'),
+    ('server.rs', 'no answer in time is no such name', 'Err(dns::GetQueryResultError::TimedOut) => Err(p9::E_TIMEDOUT),', 'Err(dns::GetQueryResultError::TimedOut) => Ok(Vec::new()),'),
+    ('server.rs', 'a failed question is no such name', 'Err(dns::GetQueryResultError::Failed) => Err(p9::E_IO),', 'Err(dns::GetQueryResultError::Failed) => Ok(Vec::new()),'),
+    ('server.rs', 'a name has one address', '    for &ip in ips {', '    for &ip in ips.iter().take(1) {'),
+    ('server.rs', 'a second reader hears there is none', 'return self.err(tag, p9::E_BUSY);', 'return p9::build_rread(&mut self.out_buf, tag, &[]);'),
+    ('server.rs', 'a reader who left is answered', '        if let Some(d) = held.find(|d| d.is_some_and(|(t, _)| t == oldtag)) {\n            *d = None;', '        if let Some(d) = held.find(|d| d.is_some_and(|(t, _)| t == oldtag)) {\n            let _ = d;'),
+    ('server.rs', 'the question ends with its reader', '        self.cancel_dns_flush(a.oldtag); // net-4b: drop a deferred dns read', '        for q in self.queries.iter_mut().filter(|q| q.deferred.is_some_and(|(t, _)| t == a.oldtag)) {\n            q.deferred = None;\n            net.dns_cancel(q.query.take().unwrap());\n        }'),
+    ('server.rs', 'an answer is asked for twice', '        q.query = None; // slot freed by dns_poll\n', ''),
+    ('server.rs', 'why there is no answer is not told', 'Err(why) => p9::build_rlerror(&mut self.out_buf, tag, *why),', 'Err(_) => p9::build_rread(&mut self.out_buf, tag, &[]),'),
+    ('server.rs', 'a resolver that went is still asked', '        self.ifc.dns = dns;', '        self.ifc.dns = dns.or(self.ifc.dns);'),
 ]
 
 # src of the patched musl tree: internet sockets.
@@ -504,6 +530,20 @@ POUCH = [
     ('select/select.c','a hangup ends the wait', "if (count || !rc) {", "if (1) {"),
     ('select/select.c','a dead number asks for exceptions', "if (efds && FD_ISSET(fd, efds)) events |= POLLPRI;", ""),
     ('select/select.c','a dead number is not told', "if (pfds[i].revents & POLLNVAL) return __syscall_ret(-EBADF);", ""),
+    # Names: 0083.
+    ('network/lookup_name.c', 'a last dot is part of a name', "\tif (name[l-1] == '.') l--;\n", ''),
+    ('network/lookup_name.c', 'a blank goes into the question', "\tfor (i=0; i<l; i++) if ((unsigned char)name[i] <= ' ') return EAI_NONAME;\n", '\t(void)i;\n'),
+    ('network/lookup_name.c', 'an address of another kind is asked for', '\tif (family == AF_INET6) return EAI_NODATA;\n', ''),
+    ('network/lookup_name.c', 'a signal ends the opening', 'while ((fd = open("/net/dns", O_RDWR|O_CLOEXEC)) < 0 && errno == EINTR);', 'fd = open("/net/dns", O_RDWR|O_CLOEXEC);'),
+    ('network/lookup_name.c', 'no file to ask is no such name', 'if (fd < 0) return EAI_SYSTEM;', 'if (fd < 0) return 0;'),
+    ('network/lookup_name.c', "the question's file stays open", '\tclose(*(int *)fd);', '\t(void)fd;'),
+    ('network/lookup_name.c', 'a signal ends the question', 'while ((r = write(fd, canon, l)) < 0 && errno == EINTR);', 'r = write(fd, canon, l);'),
+    ('network/lookup_name.c', 'a signal ends the wait', '\t\telse if (r < 0 && errno == EINTR) r = 1;\n', ''),
+    ('network/lookup_name.c', 'nobody could say is no such name', 'if (r < 0) return EAI_AGAIN;', 'if (r < 0) return 0;'),
+    ('network/lookup_name.c', 'a host has one address', 'cnt < MAXADDRS && (z=strchr', 'cnt < 1 && (z=strchr'),
+    ('network/lookup_name.c', 'an answer comes in one piece', 'while (r > 0 && n < sizeof got - 1) {', 'if (r > 0) {'),
+    ('network/lookup_name.c', 'what is no address is no such name', 'return n && !cnt ? EAI_FAIL : cnt;', 'return cnt;'),
+    ('network/getnameinfo.c', 'a number has a name', 'if (flags & NI_NAMEREQD) return EAI_NONAME;', ''),
 ]
 
 # usr/lib/<crate>/src/lib.rs: datagram conversations, and the marks in an offset.

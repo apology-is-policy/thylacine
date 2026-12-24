@@ -1378,6 +1378,7 @@ impl Net {
             .get_mut::<dns::Socket>(h)
             .start_query(self.iface.context(), name, DnsQueryType::A)
             .map_err(|e| match e {
+                // Not with slots that grow with the questions, one a fid.
                 dns::StartQueryError::NoFreeSlot => Err(p9::E_NOBUFS),
                 _ => Ok(Vec::new()),
             })
