@@ -1127,7 +1127,7 @@ void test_birth_hold_validate_req(void);
 void test_birth_hold_publication_mark(void);
 void test_birth_hold_released_predicate(void);
 void test_birth_hold_susp_follows_the_spawner(void);
-void test_birth_hold_group_change_wakes_the_wait(void);
+void test_birth_hold_lone_resume_ends_the_wait(void);
 void test_birth_hold_parked_wakes_birth_wait(void);
 void test_birth_hold_orphan_rule(void);
 void test_birth_hold_birth_wait_survives_latch(void);

@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 14:20:01 +0100
+Subject: [PATCH] vrend: no line of the log begins with a context's name
+
+Two lines began with the name that the guest gave its context, so it
+decided how they begin. Whoever sorts the lines by their beginning, as QEMU
+does to bound those that a guest causes, took them for whatever the name
+said. The name comes last, as in the other lines.
+---
+ src/vrend/vrend_renderer.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index eefc61d..b747527 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -5149,9 +5149,9 @@ static void vrend_draw_bind_vertex_legacy(struct vrend_context *ctx,
+          } else loc = -1;
+ 
+          if (loc == -1) {
+-            virgl_warn("%s: Cannot find loc %d %d %d\n", ctx->debug_name, i, va->count, ctx->sub->prog->ss[PIPE_SHADER_VERTEX]->sel->sinfo.num_inputs);
++            virgl_warn("Cannot find loc %d %d %d: %s\n", i, va->count, ctx->sub->prog->ss[PIPE_SHADER_VERTEX]->sel->sinfo.num_inputs, ctx->debug_name);
+             if (i == 0) {
+-               virgl_warn("%s: Shader probably didn't compile - skipping rendering\n", ctx->debug_name);
++               virgl_warn("Shader probably didn't compile - skipping rendering: %s\n", ctx->debug_name);
+                return;
+             }
+             continue;

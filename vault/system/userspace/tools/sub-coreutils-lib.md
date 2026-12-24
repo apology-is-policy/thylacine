@@ -210,6 +210,16 @@ end. `tools/interactive/net-reset.exp` drives `nc` and `tcpproxy` against a host
 peer that answers, reads nothing and resets: every byte of its answer has to
 come out.
 
+**In a splice the failed leg goes on reading its source, and drops what it reads.**
+The source is alive. A server with blocking calls that nobody reads stands in its
+send and does not come back to read, so the other leg would wait for ever to hand
+it the rest of a request, and `tcpproxy`, which serves one connection at a time,
+would serve nobody again. The leg counts as done from the refusal on, so the
+splice ends with the other one and waits for no end of what it only empties. The
+scenario's third leg stops a client that sends and does not read, in front of
+such a server, and a second client must be served. `stdio_pump` has one
+connection, so nobody stands behind it.
+
 **`copy` is the engine `cp` and `mv` share** (vote M15 moved it out of `cp`, verbatim but for the tool's name
 in each diagnostic). A file copy opens the source, creates the destination truncated with the source's mode under
 the umask, streams, and closes the destination checked (`File::close`): a write the server had not taken fails

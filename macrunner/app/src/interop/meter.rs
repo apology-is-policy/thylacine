@@ -54,6 +54,25 @@ impl Meter {
     }
 }
 
+/// A bound with a part that is always there, and one that may be another's at the moment.
+pub struct Queue {
+    own: Arc<Meter>,
+    more: Arc<Meter>,
+}
+
+impl Queue {
+    pub fn new(own: usize, more: Arc<Meter>) -> Queue {
+        Queue {
+            own: Meter::new(own, None),
+            more,
+        }
+    }
+
+    pub fn take(&self, n: usize) -> Option<Taken> {
+        self.own.take(n).or_else(|| self.more.take(n))
+    }
+}
+
 /// What was taken, until it is dropped.
 pub struct Taken {
     of: Arc<Meter>,

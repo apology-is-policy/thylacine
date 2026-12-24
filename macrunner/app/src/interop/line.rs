@@ -13,7 +13,7 @@ use std::time::Duration;
 use macline::{End, Event, Kind, Line, Parser};
 
 use super::log::Log;
-use super::meter::{Meter, Taken};
+use super::meter::{Queue, Taken};
 use super::snarf::Pasteboard;
 use super::tree::{Session, Shared, CHANNELS_MAX};
 use super::Config;
@@ -23,6 +23,8 @@ const MAXFRAME: u32 = 65536;
 /// A channel whose queue toward its session passes this many bytes is closed (the driver's rule
 /// for its own queues, 4.4: one channel never stalls another).
 const QUEUE_MAX: usize = 16 << 20;
+/// The ids of the line that are not free at most.
+const IDS_MAX: usize = 2 * CHANNELS_MAX;
 /// What a piece of data costs while it waits, beside its bytes: it can be empty.
 const PIECE_COST: usize = 128;
 const RETRY: Duration = Duration::from_millis(200);
@@ -113,7 +115,7 @@ impl Ends {
 
 struct Channel {
     tx: mpsc::Sender<(Vec<u8>, Taken)>,
-    queue: Arc<Meter>,
+    queue: Queue,
 }
 
 /// One connection, from its first byte to its end: Ok when QEMU closed it, Err with the record's
@@ -190,13 +192,12 @@ fn connection(mut stream: UnixStream, shared: &Arc<Shared>, cut_wait: Duration) 
                 }
                 Ok(Event::Opened(c)) => {
                     shared.log.line(&format!("open chan {c}"));
+                    // A session has its id until it has ended, and one that this end closed has it
+                    // until the guest closes it too: as many again.
+                    if ends.lock_wire().line.taken() > IDS_MAX {
+                        break 'conn Err(format!("line error: {IDS_MAX} channels are not closed"));
+                    }
                     let Some(one) = shared.channel() else {
-                        // One that is refused has its id until the guest closes it too.
-                        if ends.lock_wire().line.taken() > CHANNELS_MAX {
-                            break 'conn Err(format!(
-                                "line error: {CHANNELS_MAX} channels are open"
-                            ));
-                        }
                         shared
                             .log
                             .line(&format!("chan {c} closed: no room for its session"));
@@ -206,12 +207,17 @@ fn connection(mut stream: UnixStream, shared: &Arc<Shared>, cut_wait: Duration) 
                     let (tx, rx) = mpsc::channel();
                     let queue = shared.queue(QUEUE_MAX);
                     chans.insert(c, Channel { tx, queue });
-                    let (to, shared) = (ends.clone(), shared.clone());
+                    let (to, of) = (ends.clone(), shared.clone());
                     let thread = thread::Builder::new()
                         .name(format!("mac line chan {c}"))
-                        .spawn(move || session(c, rx, to, shared, one));
+                        .stack_size(shared.stack)
+                        .spawn(move || session(c, rx, to, of, one));
                     if let Err(e) = thread {
-                        break 'conn Err(format!("line error: no thread for chan {c}: {e}"));
+                        shared
+                            .log
+                            .line(&format!("chan {c} closed: no thread for its session: {e}"));
+                        chans.remove(&c);
+                        ends.send_close(c);
                     }
                 }
                 Ok(Event::Data(c, d)) => {
@@ -400,31 +406,128 @@ mod tests {
         }
     }
 
+    /// A Tversion, which a session answers with as many bytes whatever it has room for.
+    fn version() -> Vec<u8> {
+        let mut m = 21u32.to_le_bytes().to_vec();
+        m.extend_from_slice(&[100, 0xFF, 0xFF]);
+        m.extend_from_slice(&8192u32.to_le_bytes());
+        m.extend_from_slice(&8u16.to_le_bytes());
+        m.extend_from_slice(b"9P2000.L");
+        m
+    }
+
+    /// The next `n` frames of the app's, each its kind, its channel and the type of its 9P message.
+    fn next_frames(qemu: &mut UnixStream, n: usize) -> Vec<(Kind, u32, Option<u8>)> {
+        qemu.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        (0..n)
+            .map(|_| {
+                let mut head = [0u8; macline::HEADER];
+                qemu.read_exact(&mut head).expect("no frame came");
+                let mut data =
+                    vec![0; u32::from_le_bytes(head[..4].try_into().unwrap()) as usize - 9];
+                qemu.read_exact(&mut data).unwrap();
+                let kind = [Kind::Hello, Kind::Open, Kind::Data, Kind::Close][head[4] as usize];
+                let chan = u32::from_le_bytes(head[5..].try_into().unwrap());
+                (kind, chan, data.get(4).copied())
+            })
+            .collect()
+    }
+
     #[test]
-    fn there_are_so_many_sessions_and_no_more() {
-        let shared = nothing_shared();
-        // Channels that are gone, whose sessions still wait for the Mac: room for one more.
-        let busy: Vec<_> = (1..CHANNELS_MAX).map(|_| shared.channel()).collect();
-        assert!(busy.iter().all(Option::is_some));
+    fn a_session_too_many_is_refused_alone() {
+        let (mut qemu, done) = app_end_of(nothing_shared(), Duration::from_secs(5));
+        qemu.write_all(&driver_hello()).unwrap();
+        next_frames(&mut qemu, 1);
+        // All of them this line's own, so each has its id too.
+        let last = CHANNELS_MAX as u32;
+        for chan in 1..=last + 1 {
+            qemu.write_all(&frame(Kind::Open, chan, &[])).unwrap();
+        }
+        assert_eq!(next_frames(&mut qemu, 1), [(Kind::Close, last + 1, None)]);
+        for chan in [1, last] {
+            qemu.write_all(&frame(Kind::Data, chan, &version()))
+                .unwrap();
+            assert_eq!(next_frames(&mut qemu, 1), [(Kind::Data, chan, Some(101))]);
+        }
+        // Those that are refused and that the guest never closes are bounded too.
+        for chan in last + 2..=IDS_MAX as u32 {
+            qemu.write_all(&frame(Kind::Open, chan, &[])).unwrap();
+            assert_eq!(next_frames(&mut qemu, 1), [(Kind::Close, chan, None)]);
+        }
+        assert!(done.try_recv().is_err(), "the line stands");
+        qemu.write_all(&frame(Kind::Open, IDS_MAX as u32 + 1, &[]))
+            .unwrap();
+        assert!(ended(&done).unwrap_err().contains("are not closed"));
+    }
+
+    #[test]
+    fn a_session_without_a_thread_is_refused_alone() {
+        let mut shared = nothing_shared();
+        shared.stack = 1 << 50;
         let (mut qemu, done) = app_end_of(shared, Duration::from_secs(5));
         qemu.write_all(&driver_hello()).unwrap();
         for chan in [1, 2] {
             qemu.write_all(&frame(Kind::Open, chan, &[])).unwrap();
         }
-        assert_eq!(until_close(&mut qemu, 2), 1, "the HELLO and nothing else");
-        // Those that are refused and that the guest never closes are bounded too.
-        for chan in 3..=CHANNELS_MAX as u32 + 1 {
-            assert!(done.try_recv().is_err(), "ended before channel {chan}");
-            qemu.write_all(&frame(Kind::Open, chan, &[])).unwrap();
+        let closed = [(Kind::Close, 1, None), (Kind::Close, 2, None)];
+        assert_eq!(next_frames(&mut qemu, 3)[1..], closed);
+        drop(qemu);
+        assert_eq!(ended(&done), Ok(()));
+    }
+
+    #[test]
+    fn a_channel_has_room_of_its_own_whatever_the_others_hold() {
+        let shared = nothing_shared();
+        let _theirs = shared.all_taken();
+        let (mut qemu, done) = app_end_of(shared, Duration::from_secs(5));
+        qemu.write_all(&driver_hello()).unwrap();
+        qemu.write_all(&frame(Kind::Open, 1, &[])).unwrap();
+        next_frames(&mut qemu, 1);
+        // The largest frame there is, all of it requests, and more of them after it.
+        for asks in [
+            1,
+            (MAXFRAME as usize - macline::HEADER) / version().len(),
+            1,
+        ] {
+            let data = version().repeat(asks);
+            qemu.write_all(&frame(Kind::Data, 1, &data)).unwrap();
+            let mut answered = 0;
+            while answered < data.len() {
+                let mut head = [0u8; macline::HEADER];
+                qemu.read_exact(&mut head).expect("no answer came");
+                assert_eq!((head[4], head[5]), (Kind::Data as u8, 1));
+                let size = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize - 9;
+                qemu.read_exact(&mut vec![0; size]).unwrap();
+                answered += size;
+            }
+            assert_eq!(answered, data.len());
         }
-        assert!(ended(&done).unwrap_err().contains("channels are open"));
+        drop(qemu);
+        assert_eq!(ended(&done), Ok(()));
+    }
+
+    #[test]
+    fn what_programs_keep_takes_nothing_from_what_waits() {
+        let shared = nothing_shared();
+        let [kept, waits] = shared.all_taken();
+        let queue = shared.queue(QUEUE_MAX);
+        assert!(queue.take(1 << 20).is_none(), "control: none is left");
+        drop(waits);
+        let mut held: Vec<_> = (0..16).map(|_| queue.take(1 << 20)).collect();
+        assert!(held.iter().all(Option::is_some));
+        assert!(queue.take(1 << 20).is_none(), "past its own bound");
+        assert!(queue.take(1 << 10).is_some(), "its own part is apart");
+        held.clear();
+        assert!(queue.take(QUEUE_MAX).is_some(), "given back");
+        drop(kept);
     }
 
     /// A channel that sends `count` requests of `size` bytes in a piece each and takes none of the answers,
     /// which are of eleven bytes: its session waits for that, and it is closed long before the last.
     fn closed_for_what_waits(size: usize, count: usize) {
         let mut shared = nothing_shared();
-        shared.hold_at_most(1 << 20);
+        shared.queues_hold(1 << 20);
         let (mut qemu, done) = app_end_of(shared, Duration::from_secs(5));
         qemu.write_all(&driver_hello()).unwrap();
         qemu.write_all(&frame(Kind::Open, 1, &[])).unwrap();

@@ -57,12 +57,17 @@ user, and nothing else.
     then complete the cut frame as its last 19 bytes, so nothing is left unfinished (4.4 rules
     1 and 4). A quiet line before the HELLO, and a slow frame after it, end nothing.
 - **Channels.** Each OPEN starts a session on its own thread, fed through a queue whose bytes are
-  counted, for the channel (16 MiB) and with everything else that the app holds. A piece of data counts for
+  counted (`meter.rs`'s `Queue`). A piece of data counts for
   128 bytes more than it brings (`PIECE_COST`), since a frame of DATA can be empty. A channel whose bytes find
-  no room is closed (the driver's rule for its own queues), so one channel never stalls another. There are
+  no room is closed (the driver's rule for its own queues), so one channel never stalls another. That is the
+  end of a session's mount and not an errno, so it does not hang on what others hold: 256 KiB are the
+  channel's own (`QUEUE_OWN`), and up to 16 MiB more come out of 64 MiB that all queues share
+  (`QUEUES_MAX`), apart from what programs keep. There are
   at most 256 sessions (`CHANNELS_MAX`; the driver has 32 channels). A session outlives its channel while the
   Mac still works on its last request, so a channel can be refused with few of them open: it gets its CLOSE at
-  once. More than 256 ids taken end the connection. A peer CLOSE ends the session once it has answered what it
+  once, as one does for which the Mac makes no thread, and the line goes on. A session that has not ended has
+  its id, and so has a channel that this end closed, until the guest closes it too: more than 512 ids taken
+  (`IDS_MAX`), which no driver of ours comes to, end the connection. A peer CLOSE ends the session once it has answered what it
   holds, and the session then sends the app's CLOSE. A stream that is not 9P (a size below 7 or
   past msize) closes that channel alone. Every session's end (a peer CLOSE, the line's end, a
   queue without room, a stream that is not 9P) clunks the fids it still holds, lowest first,
@@ -185,7 +190,8 @@ taken for what is written to a text, for listings, for a fid and the path it nam
 48 and the name's own length for each name, which the fid keeps (`Fid::room`) until it is clunked. A walk or
 a create that finds no room is ENOMEM before anything is made. A Tversion takes three
 buffers of the msize it agrees to (the request, its reply, the replies on their way), and agrees to 8 KiB, which every session has, if they are not to be had.
-What a channel sends is taken from the line's meter until its session has answered it. `Session::feed` gives
+The buffer for requests is cut back to that size after each piece that was answered.
+What a channel sends counts in its `Queue` until its session has answered it. `Session::feed` gives
 replies away at 64 KiB: 64 KiB of small reads ask for gigabytes. A rename asks first what every fid at or below the old
 name would cost more (`Session::longer`), and is refused before the file moves: a file that has moved is
 not moved back.

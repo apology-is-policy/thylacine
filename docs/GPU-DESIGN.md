@@ -3250,8 +3250,8 @@ while a later frame is on the GPU counts until that frame ends. So a mint that f
 the context's debts are paid is `E_AGAIN` (`Room::Later`, 2026-12-24), and the client
 waits for its own frame by the clock, as the destroy used to; one that does not fit even
 then is out of memory. Only a debt that will be paid is worth waiting for: a free that the
-device refused for good was given up, its entry stays, and it counts as held
-(`Gpu::frees_coming`).
+device refused for good was given up, its entry stays, and it counts as held; so does one that
+a poisoned chain can reach, for as long as the poison (`Gpu::frees_coming`, `free_comes`).
 
 **A program's textures have a share of the host's memory** (operator vote M117,
 2026-12-22). A client declares the guest backing of a virgl resource, and Mesa declares

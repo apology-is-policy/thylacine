@@ -17,7 +17,7 @@ use ninep::*;
 use super::folder::{self, name_ok, FileId, Rel, Target};
 use super::locks::{Locks, Owner, Through};
 use super::log::{latin1, repr, Log};
-use super::meter::{Meter, Taken};
+use super::meter::{Meter, Queue, Taken};
 use super::shares::{OpenRoot, Opened, Shares};
 use super::snarf::Pasteboard;
 use super::Share;
@@ -25,10 +25,17 @@ use super::Share;
 /// Past this a write to `snarf` answers EFBIG, and so does a read of a larger pasteboard text.
 pub const SNARF_MAX: usize = 16 << 20;
 /// The files the line has open at most, and the bytes that the app holds for the guest: fids and the paths
-/// they name, texts and listings that are being read or written, requests and replies. A session gets half
-/// of each.
+/// they name, texts and listings that are being read or written, and the buffers of its sessions. A session
+/// gets half of each.
 const FILES_MAX: usize = 4096;
 const BYTES_MAX: usize = 256 << 20;
+/// What waits for its session has a bound of its own. Where nothing is left of the bytes above the answer
+/// is an errno, and here it is the end of the channel: so a channel has `QUEUE_OWN` whatever the others do
+/// (eight of the largest requests that this kernel sends), and only what is above it comes from all.
+const QUEUES_MAX: usize = 64 << 20;
+const QUEUE_OWN: usize = 256 << 10;
+/// The stack of a session's thread.
+const STACK: usize = 2 << 20;
 const FID_COST: usize = 256;
 const NAME_COST: usize = 48;
 /// The sessions there are at most. The guest's driver has 32 channels; a session outlives its own for as
@@ -78,7 +85,9 @@ pub struct Shared {
     started: (u64, u64),
     files: Arc<Meter>,
     bytes: Arc<Meter>,
+    queues: Arc<Meter>,
     channels: Arc<Meter>,
+    pub stack: usize,
 }
 
 // Half of what this process may have open: the rest is the app's own.
@@ -108,7 +117,9 @@ impl Shared {
             started: (now.as_secs(), now.subsec_nanos() as u64),
             files: Meter::new(files_max(), None),
             bytes: Meter::new(BYTES_MAX, None),
+            queues: Meter::new(QUEUES_MAX, None),
             channels: Meter::new(CHANNELS_MAX, None),
+            stack: STACK,
         }
     }
 
@@ -117,14 +128,20 @@ impl Shared {
         self.channels.take(1)
     }
 
-    /// What a channel sent and its session has not read yet: `max` bytes, and no more than all may hold.
-    pub fn queue(&self, max: usize) -> Arc<Meter> {
-        Meter::new(max, Some(self.bytes.clone()))
+    /// What a channel sent and its session has not read yet: its own part, and `max` bytes of what all have.
+    pub fn queue(&self, max: usize) -> Queue {
+        Queue::new(QUEUE_OWN, Meter::new(max, Some(self.queues.clone())))
     }
 
     #[cfg(test)]
-    pub fn hold_at_most(&mut self, bytes: usize) {
-        self.bytes = Meter::new(bytes, None);
+    pub fn queues_hold(&mut self, bytes: usize) {
+        self.queues = Meter::new(bytes, None);
+    }
+
+    /// Everything that the sessions share is another's.
+    #[cfg(test)]
+    pub fn all_taken(&self) -> [Taken; 2] {
+        [&self.bytes, &self.queues].map(|m| m.take(m.max()).unwrap())
     }
 
     fn root(&self, share: usize) -> Result<OpenRoot, u32> {
@@ -315,6 +332,8 @@ impl Session {
         }
         self.buf = buf;
         self.buf.drain(..at);
+        // What it grew to is held for as long as there is room for it, and no longer.
+        self.buf.shrink_to(self.msize.max(MSIZE_FIRST) as usize);
         result
     }
 

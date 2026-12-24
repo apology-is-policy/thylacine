@@ -572,12 +572,13 @@ impl Device {
         self.objects.reserve(self.owner, id, kind).map_err(Error::from)
     }
     /// Whether there is room, asked with what the device is still to let go of. The list
-    /// is made only for a program that would be told to wait.
+    /// is made only for a program that would be told to wait. An entry whose links are
+    /// owed is on its way out as that debt is, and not once the debt was given up.
     fn room(&self, ask: impl Fn(&dyn Fn(u32) -> bool) -> Room) -> Room {
         match ask(&|_| true) {
             Room::Later => {
-                let mut coming = self.gpu.frees_coming();
-                coming.extend(self.retiring.iter().filter(|r| r.done).map(|r| r.resource));
+                let mut coming = self.gpu.frees_coming(|ctx, res| self.objects.holds(ctx, res));
+                coming.extend(self.retiring.iter().filter(|r| r.done && !r.unlinking).map(|r| r.resource));
                 coming.sort_unstable();
                 ask(&|id| coming.binary_search(&id).is_ok())
             }

@@ -317,6 +317,9 @@ macrunner/app/test/machine.py $M/Thylacine.app/Contents/MacOS/Thylacine  # its m
 macrunner/helper/test/abort.sh          # accesses QEMU cannot carry out end in the guest
 macrunner/helper/test/net.py            # no way from the guest's network to the Mac's loopback
 macrunner/helper/test/leave.py          # a vCPU leaves the guest when asked, and a busy one is left alone
+macrunner/helper/test/angle.sh          # OpenGL in the helper, without a machine
+macrunner/helper/test/bounds.py         # what a guest can have QEMU write and try in turn
+macrunner/helper/test/renew.py build    # a guest goes on while its memory is taken and given back
 THYLACINE_QEMU=$M/helper/qemu-system-aarch64 THYLACINE_MAC_APP=$M/app/release/thylacine-mac \
     macrunner/app/test/headless.sh      # the window and its input, against a QEMU with no guest
 macrunner/app/test/service.sh build     # what the service refuses, and one that never answers

@@ -9,17 +9,19 @@ keeps the log of a machine finds nothing else in it. At most ten lines in
 ten seconds are written, and how many were left out.
 
 The few lines that virglrenderer has about the host itself, a fence that
-cannot be made or waited for, have an allowance of their own, or a program
-that draws wrongly would silence them.
+cannot be made or waited for, a context that cannot be made current, have an
+allowance of their own, or a program that draws wrongly would silence them.
+They are told by their beginning, so this needs a virglrenderer none of whose
+lines begins with the name that a guest gave a context.
 ---
- hw/display/virtio-gpu-virgl.c | 111 +++++++++++++++++++++++++++++++++-
- 1 file changed, 109 insertions(+), 2 deletions(-)
+ hw/display/virtio-gpu-virgl.c | 115 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 113 insertions(+), 2 deletions(-)
 
 diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
-index 9bda572..47953d0 100644
+index 9bda572..d736c78 100644
 --- a/hw/display/virtio-gpu-virgl.c
 +++ b/hw/display/virtio-gpu-virgl.c
-@@ -1033,6 +1033,94 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
+@@ -1033,6 +1033,98 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
  }
  #endif
  
@@ -40,7 +42,8 @@ index 9bda572..47953d0 100644
 +
 +/*
 + * virglrenderer does not say whose a line is, and most are a guest's: only
-+ * those that no command asks for are the host's.
++ * those that no command asks for are the host's. Every line begins with words
++ * of virglrenderer's own, so a guest's cannot begin like one of these.
 + */
 +static int kind_of_line(const char *message)
 +{
@@ -49,6 +52,9 @@ index 9bda572..47953d0 100644
 +        "Wait sync failed",
 +        "Error while waiting on condition",
 +        "timeout (5s) waiting for renderer poll()",
++        "make_current: Error switching context",
++        "make_current_surfaceless: Error switching surfaceless context",
++        "vrend_winsys_make_context_current: Error switching context",
 +    };
 +
 +    for (int i = 0; i < ARRAY_SIZE(hosts); i++) {
@@ -114,7 +120,7 @@ index 9bda572..47953d0 100644
  void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
                                        struct virtio_gpu_ctrl_command *cmd)
  {
-@@ -1125,8 +1213,10 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+@@ -1125,8 +1217,10 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
          return;
      }
      if (cmd->error) {
@@ -127,7 +133,7 @@ index 9bda572..47953d0 100644
          virtio_gpu_ctrl_response_nodata(g, cmd, cmd->error);
          return;
      }
-@@ -1431,10 +1521,24 @@ static bool virtio_gpu_virgl_reset(VirtIOGPU *g)
+@@ -1431,10 +1525,24 @@ static bool virtio_gpu_virgl_reset(VirtIOGPU *g)
      virgl_renderer_reset();
  
      virtio_gpu_virgl_reset_async_fences(g);
@@ -152,7 +158,7 @@ index 9bda572..47953d0 100644
  static int virtio_gpu_virgl_init(VirtIOGPU *g)
  {
      int ret;
-@@ -1483,6 +1587,9 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+@@ -1483,6 +1591,9 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
      }
  #endif
  

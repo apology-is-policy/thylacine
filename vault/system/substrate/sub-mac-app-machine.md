@@ -33,6 +33,8 @@ code:
   - macrunner/helper/test/bounds.py
   - macrunner/helper/test/gl.h
   - macrunner/helper/test/leave.py
+  - macrunner/helper/test/net.py
+  - macrunner/helper/test/renew.py
   - macrunner/helper/test/virgl.m
   - macrunner/qemu-patches/0001-ui-dbus-take-the-first-p2p-client-as-an-inherited-so.patch
   - macrunner/qemu-patches/0002-system-a-program-that-runs-QEMU-as-a-macOS-XPC-servi.patch
@@ -63,6 +65,7 @@ code:
   - macrunner/virgl-patches/0016-vrend-let-the-copy-fallback-copy-the-box.patch
   - macrunner/virgl-patches/0017-vrend-learn-where-a-level-lies-from-the-backing-s-up.patch
   - macrunner/virgl-patches/0018-vrend-answer-a-timestamp-query-where-OpenGL-ES-has-n.patch
+  - macrunner/virgl-patches/0019-vrend-no-line-of-the-log-begins-with-a-context-s-nam.patch
   - macrunner/angle-patches/0001-metal-a-command-buffer-that-failed-is-over.patch
   - macrunner/angle-patches/0002-metal-do-not-wait-for-an-event-of-the-same-queue.patch
   - macrunner/epoxy-patches/0001-dispatch-EGL-and-OpenGL-ES-on-macOS-from-ANGLE.patch
@@ -228,11 +231,15 @@ command line, where the person's own system comes from, and what is done when ei
    back into the memory that the app maps for any other. A size that could not be made is not tried
    again, and another one ten seconds later at the earliest: the guest chooses the sizes. A frame that the event passed over is not shown: Metal may have thrown it away.
 11. `hw/display/virtio-gpu-virgl.c`: ten lines in ten seconds is what a guest can have written to the log.
-   virglrenderer does not say whose a line is. `kind_of_line` knows the four that no command asks for by
-   their beginnings, about fences and the thread that waits for them; these are counted apart, so that a
-   program that draws wrongly does not silence them, and every other line is the guest's.
-   `helper/test/bounds.py` runs both bounds against a clock of its own, and asks `kind_of_line` about
-   every line in virglrenderer's source.
+   virglrenderer does not say whose a line is. `kind_of_line` knows those that no command asks for by
+   their beginnings: four about fences and the thread that waits for them, three about a context that
+   cannot be made current. These are counted apart, so that a
+   program that draws wrongly does not silence them, and every other line is the guest's. A beginning says
+   whose a line is only because none begins with words of the guest's: virglrenderer's `0019` puts the name
+   that a program gives its context at the end.
+   `helper/test/bounds.py` runs both bounds against a clock of its own, asks `kind_of_line` about
+   every line in virglrenderer's source, and refuses a source in which a line begins with a `%s` that is not
+   the function's name.
 
 **OpenGL in the helper** (`docs/MAC-RUNNER.md` 4.3). virglrenderer turns what the guest sends into OpenGL
 ES calls; ANGLE carries them out on Metal; epoxy finds ANGLE's functions, by opening `libangle.dylib` at

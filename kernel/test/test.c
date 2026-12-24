@@ -4456,7 +4456,7 @@ struct test_case g_tests[] = {
     { "birth_hold.publication_mark",           test_birth_hold_publication_mark,           false, NULL },
     { "birth_hold.released_predicate",         test_birth_hold_released_predicate,         false, NULL },
     { "birth_hold.susp_follows_the_spawner",   test_birth_hold_susp_follows_the_spawner,   false, NULL },
-    { "birth_hold.group_change_wakes_the_wait", test_birth_hold_group_change_wakes_the_wait, false, NULL },
+    { "birth_hold.lone_resume_ends_the_wait", test_birth_hold_lone_resume_ends_the_wait, false, NULL },
     { "birth_hold.parked_wakes_birth_wait",    test_birth_hold_parked_wakes_birth_wait,    false, NULL },
     { "birth_hold.orphan_rule",                test_birth_hold_orphan_rule,                false, NULL },
     { "birth_hold.birth_wait_survives_latch",  test_birth_hold_birth_wait_survives_latch,  false, NULL },

@@ -1222,6 +1222,27 @@ fn a_session_has_the_buffers_there_is_room_for() {
 }
 
 #[test]
+fn the_buffer_for_requests_goes_with_the_room_for_it() {
+    let logs = Dir::new("shrink-log");
+    let mut c = Client::new(vec![], "", &logs);
+    let version = |msize: u32| B::default().u32(msize).s(b"9P2000.L");
+    c.call(P9_TVERSION, version(1 << 20)).ok(P9_RVERSION);
+    // One request of 1 MiB in the pieces that frames bring it in: to a fid that is none.
+    let mut ask = (1u32 << 20).to_le_bytes().to_vec();
+    ask.push(P9_TWRITE);
+    ask.resize(1 << 20, 0);
+    let mut grew = 0;
+    for piece in ask.chunks(65527) {
+        c.s.feed(piece, &mut |_| {}).unwrap();
+        grew = grew.max(c.s.buf.capacity());
+        assert!(c.s.buf.capacity() <= 2 << 20);
+    }
+    assert!(grew >= (1 << 20) - 65527, "control: {grew}");
+    c.call(P9_TVERSION, version(MSIZE_MIN)).ok(P9_RVERSION);
+    assert!(c.s.room.is_none() && c.s.buf.capacity() <= MSIZE_FIRST as usize);
+}
+
+#[test]
 fn what_is_asked_for_at_once_is_not_held_at_once() {
     let logs = Dir::new("batch-log");
     let d = Dir::new("batch");

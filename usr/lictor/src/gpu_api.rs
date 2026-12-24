@@ -739,6 +739,12 @@ pub fn retirement_hold(
         Hold::Clear
     }
 }
+/// Whether the free of `res` is worth waiting for. A poisoned chain that can reach
+/// it bars it for as long as the poison, also while others are in flight, and a dead
+/// engine frees nothing.
+pub fn free_comes(res: u32, dead: bool, mut poisoned: impl Iterator<Item = ChainReach>, holds: impl Fn(u32, u32) -> bool) -> bool {
+    !dead && !poisoned.any(|c| c.reaches(Retired::Resource(res), &holds))
+}
 /// The word on the kernel's command line that declares a boot one whose test
 /// levers may be armed. The platform writes that line; no client can.
 pub const TEST_LEVERS_WORD: &[u8] = b"thylacine.test-latch-dead";
@@ -1607,6 +1613,17 @@ mod admission_tests {
     fn a_chain_in_flight_elsewhere_does_not_soften_a_refusal() {
         let elsewhere = ChainReach { ctx: 4, res: 0 };
         assert_eq!(hold(Retired::Resource(7), &[elsewhere], &[STREAM]), Hold::Refused);
+    }
+    #[test]
+    fn nobody_waits_for_a_free_that_a_poisoned_chain_bars() {
+        let holds = |ctx, res| ctx == 3 && res == 7;
+        let comes = |res, dead, poisoned: &[ChainReach]| free_comes(res, dead, poisoned.iter().copied(), holds);
+        assert!(comes(7, false, &[]), "a chain in flight ends");
+        assert!(!comes(7, false, &[STREAM]), "a stream of the context that holds it");
+        assert!(comes(8, false, &[STREAM]), "another's free is paid");
+        assert!(comes(7, false, &[ChainReach { ctx: 4, res: 0 }]), "a poisoned context that does not hold it");
+        assert!(!comes(8, false, &[ChainReach { ctx: 0, res: 8 }]), "a transfer that names it");
+        assert!(!comes(7, true, &[]), "a dead engine frees nothing");
     }
     #[test]
     fn the_device_wide_work_holds_every_object_and_a_dead_engine_refuses_every_one() {

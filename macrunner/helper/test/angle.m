@@ -206,19 +206,23 @@ static double held_up(bool by_egl, int turns, double *took)
     return most;
 }
 
-static void a_waiting_thread(void)
+static int turns_to_see(void)
 {
-    int turns = 16;
-    double t, took, most;
-
-    for (;; turns *= 2) { // some 80 ms of work: enough to see, and no GPU is taken from anybody for long
-        t = ms();
+    for (int turns = 16;; turns *= 2) { // some 80 ms of work: enough to see, and no GPU is taken from anybody for long
+        double t = ms();
         work(turns);
         glFinish();
         if (ms() - t > 40 || turns > 1 << 20) {
-            break;
+            return turns;
         }
     }
+}
+
+static void a_waiting_thread(void)
+{
+    int turns = turns_to_see();
+    double took, most;
+
     most = held_up(true, turns, &took);
     printf("wait: %.1f ms on an EGL fence, another thread's calls held up %.2f ms at most\n", took, most);
     if (took < 10) {
@@ -228,6 +232,112 @@ static void a_waiting_thread(void)
     }
     most = held_up(false, turns, &took);
     printf("      for comparison: %.1f ms in glClientWaitSync, held up %.2f ms\n", took, most);
+}
+
+static bool told(EGLSyncKHR fence)
+{
+    bool yes = fence != EGL_NO_SYNC_KHR &&
+               eglClientWaitSyncKHR(dpy, fence, 0, 2000000000ull) == EGL_CONDITION_SATISFIED_KHR;
+    if (fence != EGL_NO_SYNC_KHR) {
+        eglDestroySyncKHR(dpy, fence);
+    }
+    return yes;
+}
+
+// ANGLE takes a command buffer for over when a later one of the queue is, whatever context each is of. So
+// Metal has to tell their ends in the order of their commits, also where a short one shares nothing with the
+// long one before it.
+static struct {
+    pthread_mutex_t lock;
+    int committed, over, last, turned_round, passed_by;
+    double end; // the latest on the GPU
+} order = {.lock = PTHREAD_MUTEX_INITIALIZER, .last = -1};
+static void (*real_commit)(id, SEL);
+
+static void commit_of(id<MTLCommandBuffer> buffer, SEL sel)
+{
+    int n = order.committed++;
+
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        pthread_mutex_lock(&order.lock);
+        order.over++;
+        order.turned_round += n < order.last;
+        order.last = n > order.last ? n : order.last;
+        order.passed_by += b.GPUEndTime < order.end;
+        order.end = b.GPUEndTime > order.end ? b.GPUEndTime : order.end;
+        pthread_mutex_unlock(&order.lock);
+    }];
+    real_commit(buffer, sel);
+}
+
+static void one_after_another(void)
+{
+    enum { ROUNDS = 10, SIDE = 64 };
+    static const char *const kinds[] = {"a drawing", "a copy", "nothing"};
+    Class kind = object_getClass([[metal newCommandQueue] commandBuffer]);
+    Method commit = class_getInstanceMethod(kind, @selector(commit));
+    int turns = turns_to_see(), early = 0;
+    GLuint t = texture(SIDE, SIDE), b;
+
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, b);
+    glBufferData(GL_PIXEL_PACK_BUFFER, SIDE * SIDE * 4, NULL, GL_STREAM_READ);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glFinish();
+    real_commit = (void *)method_setImplementation(commit, (IMP)commit_of);
+    for (int i = 0; i < ROUNDS * 3; i++) {
+        double from = ms(), alone;
+        EGLSyncKHR fence;
+        GLuint fb;
+
+        work(turns);
+        glFinish();
+        alone = ms() - from;
+        from = ms();
+        work(turns);
+        glFlush();
+        eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, other);
+        fb = framebuffer(t);
+        if (i % 3 == 0) {
+            glClear(GL_COLOR_BUFFER_BIT);
+        } else if (i % 3 == 1) {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, b);
+            glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        }
+        fence = eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, NULL);
+        glFlush();
+        if (!told(fence)) {
+            bad("a fence is not told behind another context's work");
+        } else if (ms() - from < alone / 2) {
+            early++;
+            printf("      %s is told after %.1f ms, behind work of %.1f\n", kinds[i % 3], ms() - from, alone);
+        }
+        glDeleteFramebuffers(1, &fb);
+        eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx);
+        glFinish();
+    }
+    method_setImplementation(commit, (IMP)real_commit);
+    for (int i = 0; i < 1000; i++) {
+        bool all;
+        pthread_mutex_lock(&order.lock);
+        all = order.over == order.committed;
+        pthread_mutex_unlock(&order.lock);
+        if (all) {
+            break;
+        }
+        usleep(1000);
+    }
+    printf("order: %d command buffers, %d told out of turn; %d ended on the GPU before one ahead of them\n",
+           order.over, order.turned_round, order.passed_by);
+    if (order.committed < ROUNDS * 3 * 3 || order.over != order.committed) {
+        bad("not every command buffer was seen: nothing is tried here");
+    }
+    if (order.turned_round || early) {
+        bad("a fence is told before the work ahead of it is over");
+    }
+    glDeleteBuffers(1, &b);
+    glDeleteTextures(1, &t);
 }
 
 // Two threads with contexts that share, each making, filling, drawing into and deleting its own.
@@ -292,16 +402,6 @@ static NSError *error_of(id buffer, SEL sel)
         return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:atomic_load(&throw_away) userInfo:nil];
     }
     return real_error(buffer, sel);
-}
-
-static bool told(EGLSyncKHR fence)
-{
-    bool yes = fence != EGL_NO_SYNC_KHR &&
-               eglClientWaitSyncKHR(dpy, fence, 0, 2000000000ull) == EGL_CONDITION_SATISFIED_KHR;
-    if (fence != EGL_NO_SYNC_KHR) {
-        eglDestroySyncKHR(dpy, fence);
-    }
-    return yes;
 }
 
 static void work_thrown_away(uint64_t number)
@@ -475,6 +575,7 @@ int main(void)
         a_frame(true, 2);
         work_init();
         a_waiting_thread();
+        one_after_another();
         two_threads();
         new_memory();
         work_thrown_away(3);

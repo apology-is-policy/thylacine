@@ -218,13 +218,14 @@ impl Leg {
         self.off < self.len
     }
     fn done(&self) -> bool {
-        self.src_eof && !self.pending()
+        self.failed || (self.src_eof && !self.pending())
     }
     /// The destination refused a write. This direction is over, with nothing left
-    /// to send and no FIN owed; the other one still has its own bytes to carry.
+    /// to send and no FIN owed; the other one still has its own bytes to carry. The
+    /// source is read on and what it sends is dropped: one that nobody reads can
+    /// stop in the middle of a send, and never take what the other leg has for it.
     fn fail(&mut self) {
         self.failed = true;
-        self.src_eof = true;
         self.finned = true;
         self.len = 0;
         self.off = 0;
@@ -363,6 +364,7 @@ fn pump_leg(
     if !leg.src_eof && !leg.pending() && src_r {
         match src.read(&mut leg.buf) {
             Ok(0) => leg.src_eof = true,
+            Ok(_) if leg.failed => {}
             Ok(n) => {
                 leg.len = n;
                 leg.off = 0;

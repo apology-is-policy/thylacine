@@ -109,7 +109,8 @@ LINES
 
 static void whose_lines(void)
 {
-    static const char *const hosts[] = {"fence sync object, waiting", "Wait sync failed", "waiting on condition", "renderer poll()"};
+    static const char *const hosts[] = {"fence sync object, waiting", "Wait sync failed", "waiting on condition", "renderer poll()",
+        "Error switching context", "Error switching surfaceless context"};
     int met[ARRAY_SIZE(hosts)] = {0};
 
     for (int i = 0; i < ARRAY_SIZE(all); i++) {
@@ -147,14 +148,27 @@ def cut(text, start, end):
     return found[0]
 
 
+def lines_of(file):
+    """The lines that a source file of virglrenderer's can write, with the function's name where one begins with it.
+    None may begin with anything else that is not in the source: a guest names its contexts."""
+    text = file.read_text()
+    for m in re.finditer(r'\bvirgl_(?:error|warn)\(\s*"((?:[^"\\]|\\.)*)"([^;]*);', text):
+        line = m[1]
+        if line.startswith("%"):
+            first = re.match(r"[^,]*,\s*(\w+(?:->\w+)*)", m[2])
+            if not line.startswith("%s") or not first or first[1] not in ("__func__", "fname"):
+                sys.exit(f"FAIL: a line of {file.name} begins with {first and first[1]}: {line}")
+            line = re.findall(r"^\w[^;\n]*?\b(\w+)\(", text[:m.start()], re.M)[-1] + line[2:]
+        yield f'"{line}"'
+
+
 def main():
     source, library = map(pathlib.Path, sys.argv[1:3] if len(sys.argv) > 2 else (BUILD / "src/qemu", BUILD / "src/virgl"))
     listener = (source / "ui/dbus-listener.c").read_text()
     virgl = (source / "hw/display/virtio-gpu-virgl.c").read_text()
     if "guest_may_log(kind_of_line(message))" not in virgl or "    guest_log_end();\n" not in virgl:
         sys.exit("FAIL: nobody asks for the bound of the log")
-    lines = [line for f in sorted((library / "src").glob("**/*.c"))
-             for line in re.findall(r'\bvirgl_(?:error|warn)\(\s*("(?:[^"\\]|\\.)*")', f.read_text())]
+    lines = [line for f in sorted((library / "src").glob("**/*.c")) for line in lines_of(f)]
     if len(lines) < 100:
         sys.exit(f"FAIL: only {len(lines)} lines found in virglrenderer's source")
     text = (STUBS + cut(listener, "static bool dbus_frames_fit(", r"\n}\n") +

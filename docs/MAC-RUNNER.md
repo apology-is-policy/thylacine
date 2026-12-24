@@ -1070,12 +1070,14 @@ for later trees. A file added later is not a format break; a name or format chan
     own at the next start.
   - What the guest can have the app hold is bounded: open files (4096, or half of what the app may
     open, if that is less: ENFILE past it), record locks (8192: ENOLCK) and 256 MiB of everything else:
-    fids and the paths they name, texts and listings that are open (ENOMEM), buffers for messages above
-    8 KiB (past it 8 KiB is the msize agreed), and requests that wait for a session. One session has at
-    most half of each, and at most 16 MiB waiting; past that its channel is closed. There are at most 256
-    sessions: a channel more is closed as it opens. Replies are sent as they are made, not when all that
-    was asked for at once is answered. A share that is stopped has its descriptors closed and its locks
-    dropped at once, whether the guest clunks or not.
+    fids and the paths they name, texts and listings that are open (ENOMEM), and buffers for messages
+    above 8 KiB (past it 8 KiB is the msize agreed). One session has at most half of each. Requests that
+    wait for their session have a bound apart from these, since a channel that is past it is closed: each
+    channel has 256 KiB that no other can take, and past that up to 16 MiB out of the 64 MiB that all have
+    together. There are at most 256 sessions, and a channel more is closed as it opens; the line goes on.
+    Only a guest that leaves another 256 channels unclosed loses its line. Replies are sent as they are
+    made, not when all that was asked for at once is answered. A share that is stopped has its descriptors
+    closed and its locks dropped at once, whether the guest clunks or not.
   - An open fid goes nowhere (EBADF), but a walk of no names makes another fid of its file, as Stratum
     allows: the guest's kernel takes a process's own locks through one (ARCHITECTURE 9.6.11). That fid
     is about the file that was open, whatever has its name by then.
@@ -1193,12 +1195,12 @@ As built (2026-12-23), ten patches:
 - `0010` `ui/dbus-listener.c`, `ui/iosurface-frames.m`, `system/main-xpc.c`: item 2 (4.2).
 - `0011` `hw/display/virtio-gpu-virgl.c`: what a guest has written to the log is bounded, ten lines in
   ten seconds. A program that draws wrongly had one for each draw, and pushed QEMU's own words out.
-  The few lines that virglrenderer has about the host itself are counted apart, and a reset tells what
-  was left out.
+  The few lines that virglrenderer has about the host itself (fences, the switching of contexts) are
+  counted apart, and a reset tells what was left out.
 
 virglrenderer (upstream's main at a pinned commit: 1.3.0 lacks bounds checks made since) has
-eighteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
-3.0, two of ours for the thread that waits for fences, and ten of ours for what a guest could do:
+nineteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
+3.0, two of ours for the thread that waits for fences, and eleven of ours for what a guest could do:
 
 - `0009`: that thread told a fence through a context that had been freed meanwhile, a function
   pointer out of memory the guest can fill.
@@ -1218,11 +1220,16 @@ eighteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host 
 - `0018`: a timestamp query was never answered, and the program that asked waited for good. ANGLE has timer
   queries on Metal and no timestamps, so the answer is the Mac's clock when the query ends. That is
   earlier than the GPU's own time by the work it has still to do; the time that something takes
-  (`GL_TIME_ELAPSED`) is the GPU's.
+  (`GL_TIME_ELAPSED`) is the GPU's. Two such answers compare with each other. With
+  `glGetInteger64v(GL_TIMESTAMP)`, which Mesa answers from the guest's clock, they do not: the Mac's
+  began with the Mac. On any other host of virgl the GPU has a clock of its own too.
+- `0019`: two lines of the log began with the name that a program gives its context, so it could write
+  one that begins like the host's own (QEMU's `0011` sorts them by that). The name comes last.
 
 ANGLE has two, `macrunner/angle-patches`. `0001`: a command buffer that Metal ended with an error counts as
 over, and its error is told to no other context. `0002`: a context that waits for another's fence gives
-the GPU no event to wait for. All contexts have one queue, whose order is that wait already; and an event
+the GPU no event to wait for. All contexts have one queue, whose order is that wait already (Metal tells
+the ends of its command buffers in the order of their commits, which `helper/test/angle.m` asks); and an event
 that a failed buffer was to signal never comes, so that everybody's work stood behind the wait. `0001` goes with a build switch of ANGLE's that has to be given its two words as well
 (`angle/CMakeLists.txt`). By ANGLE's default one such buffer, which any
 program of the Mac that hangs the GPU can cause, ends every fence and every new context for good.
@@ -1248,6 +1255,8 @@ back (`hvf_renew_memory`, under a millisecond for 2 GiB, and then the guest ente
 The share is what tells it from a guest that spins at one instruction: 42 percent against 99.
 Five boots each on a Mac short of memory: without the patch macOS held the vCPUs for 28.8 seconds in
 all and for 3.5 in one go, with it for 4.8 and 0.4, and each of the 19 it found went on at the first try.
+That taking the right to write and giving it back harms no guest is `macrunner/helper/test/renew.py`'s to
+show: the kernel's own suite passes while it is done a hundred times a second.
 
 Item 5 is not needed (H3), and item 3 became the copy of 4.2. The rest of the list is still
 to come, each with the work it serves:
