@@ -1669,12 +1669,17 @@ s64 sys_waterhole_for_proc(struct Proc *p, u64 size, u64 flags) {
 // SYS_OFFER, SYS_CLAIM — how an open file crosses between processes (I-4).
 // =============================================================================
 
+// The records of a call that names at most this many files stay on its stack. More are call
+// pages: a copy from or to user memory may sleep on a page's server with them in hand.
+#define SYS_OFFER_FEW 8u
+
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_offer_for_proc(struct Proc *p, hidx_t end, const struct t_offer_file *files,
                        u64 count, u64 flags) {
     if (!p)                                                  return -1;
     if (flags || count == 0 || count > SYS_OFFER_FILES_MAX)  return -T_E_INVAL;
-    struct handle_file *f = kmalloc((size_t)count * sizeof(*f), 0);
+    struct handle_file few[SYS_OFFER_FEW], *f = few;
+    if (count > SYS_OFFER_FEW) f = proc_call_alloc(p, (size_t)count * sizeof(*f));
     if (!f)                                                  return -T_E_NOMEM;
     s64 rc = 0;
     for (u32 i = 0; i < count; i++) {
@@ -1683,7 +1688,7 @@ s64 sys_offer_for_proc(struct Proc *p, hidx_t end, const struct t_offer_file *fi
                                      .rights = files[i].rights };
     }
     if (rc == 0) rc = mycelium_offer(p, end, f, (u32)count);
-    kfree(f);
+    if (f != few) proc_call_free(p, f, (size_t)count * sizeof(*f));
     return rc;
 }
 
@@ -1692,12 +1697,13 @@ static s64 sys_offer_handler(u64 end, u64 files_va, u64 count, u64 flags) {
     if (!t || !t->proc)                                      return -1;
     if (flags || count == 0 || count > SYS_OFFER_FILES_MAX)  return -T_E_INVAL;
     size_t bytes = (size_t)count * sizeof(struct t_offer_file);
-    struct t_offer_file *files = kmalloc(bytes, 0);
+    struct t_offer_file few[SYS_OFFER_FEW], *files = few;
+    if (count > SYS_OFFER_FEW) files = proc_call_alloc(t->proc, bytes);
     if (!files)                                              return -T_E_NOMEM;
     s64 rc = uaccess_copy_in(files, files_va, bytes) != 0
            ? -T_E_FAULT
            : sys_offer_for_proc(t->proc, sys_hidx_arg(end), files, count, flags);
-    kfree(files);
+    if (files != few) proc_call_free(t->proc, files, bytes);
     return rc;
 }
 
@@ -1733,8 +1739,12 @@ static s64 sys_claim_handler(u64 end, u64 number, u64 files_va, u64 count, u64 f
     if (count == 0 || count > SYS_OFFER_FILES_MAX)           return -T_E_INVAL;
 
     size_t bytes = (size_t)count * sizeof(struct t_claim_file);
-    struct t_claim_file *files = kmalloc(bytes, 0);
-    struct Spoor       **got   = kmalloc((size_t)count * sizeof(*got), 0);
+    struct t_claim_file few[SYS_OFFER_FEW], *files = few;
+    struct Spoor       *few_got[SYS_OFFER_FEW], **got = few_got;
+    if (count > SYS_OFFER_FEW) {
+        files = proc_call_alloc(p, bytes);
+        got   = proc_call_alloc(p, (size_t)count * sizeof(*got));
+    }
     s64 rc = -T_E_NOMEM;
     if (files && got) {
         rc = -T_E_FAULT;
@@ -1752,8 +1762,10 @@ static s64 sys_claim_handler(u64 end, u64 number, u64 files_va, u64 count, u64 f
             for (u32 i = 0; have && i < count; i++) spoor_clunk(got[i]);
         }
     }
-    kfree(got);
-    kfree(files);
+    if (count > SYS_OFFER_FEW) {
+        proc_call_free(p, got, (size_t)count * sizeof(*got));
+        proc_call_free(p, files, bytes);
+    }
     return rc;
 }
 
@@ -12537,6 +12549,8 @@ static s64 exec_claim_or_drop(struct Proc *p, struct AddrSpace *nas, struct Spoo
 s64 exec_claim_or_drop_for_test(struct Proc *p, struct AddrSpace *nas, struct Spoor *exe) {
     return exec_claim_or_drop(p, nas, exe);
 }
+
+int (*volatile g_exec_build_for_test)(struct Proc *p);
 #endif
 
 static s64 sys_execve_core(struct exception_context *ctx,
@@ -12618,9 +12632,17 @@ static s64 sys_execve_core(struct exception_context *ctx,
     //    point until the commit touches `p`.
     // I-32 (A): exec builds a DETACHED space for the new image; cap it from
     // this Proc's authorization, the same source proc_alloc used. exec does
-    // not change what the Proc is allowed, only what it is running.
+    // not change what the Proc is allowed, only what it is running. The cap is
+    // each space's own and the load asks the file's server with the pages in
+    // hand, so the Proc's threads build one at a time (proc_exec_turn_take).
+    int turn = proc_exec_turn_take(p);
+    if (turn != 0) {
+        spoor_clunk(exe);
+        return (s64)turn;
+    }
     struct AddrSpace *nas = addrspace_alloc(p->page_budget);
     if (!nas) {
+        proc_exec_turn_give(p);
         spoor_clunk(exe);
         return -(s64)T_E_NOMEM;
     }
@@ -12629,18 +12651,24 @@ static s64 sys_execve_core(struct exception_context *ctx,
                                            territory_root_pheno(p->territory));
 
     u64 entry = 0, sp = 0;
-    int rc = exec_load_into(nas, proc_resource_exempt(p), p, exe, exe_size,
-                            path, (u32)path_len,
-                            argv_kbuf, (u32)argv_data_len, (u32)argc,
-                            env_kbuf, (u32)env_data_len, (u32)envc,
-                            &entry, &sp);
+    int rc;
+#ifdef KERNEL_TESTS
+    if (g_exec_build_for_test) rc = g_exec_build_for_test(p);
+    else
+#endif
+    rc = exec_load_into(nas, proc_resource_exempt(p), p, exe, exe_size,
+                        path, (u32)path_len,
+                        argv_kbuf, (u32)argv_data_len, (u32)argc,
+                        env_kbuf, (u32)env_data_len, (u32)envc,
+                        &entry, &sp);
     if (rc != 0) {
         // The target may be partially populated; we own its teardown, and are
         // its only reference (nothing has been published), so this unref is the
         // last one and drains whatever got mapped. The caller's own address
         // space was never touched, which is the whole point of building
-        // detached.
+        // detached. Its pages go before the turn does.
         addrspace_unref(nas);
+        proc_exec_turn_give(p);
         spoor_clunk(exe);
         // The loader says why. A shell reads ENOEXEC as "run it as a script", so
         // the loader answers it for the file alone, and a refused allocation or a
@@ -12655,11 +12683,15 @@ static s64 sys_execve_core(struct exception_context *ctx,
     //    means this thread is dying too: the error never reaches EL0, and
     //    nothing of the old image has been touched.
     s64 cr = exec_claim_or_drop(p, nas, exe);
-    if (cr != 0) return cr;
+    if (cr != 0) {
+        proc_exec_turn_give(p);
+        return cr;
+    }
 
     // 4. COMMIT. Infallible from here -- there is no path back to the caller's
     //    old image, and none is needed.
     proc_exec_replace(p, nas, new_pheno);
+    proc_exec_turn_give(p);      // nobody waits for it: the claim left one thread
 
     // The Proc-side stamps the spawn path applies inside exec_setup_from_spoor.
     // They land HERE instead, after the commit, for the reason exec_load_into's

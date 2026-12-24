@@ -198,7 +198,7 @@ static struct Spoor *stalk_stand_on(struct Spoor *src, bool lend, int *why) {
         (spoor_flag_get(src) & COPEN))
         return clone_walk_zero(src, why);
     struct Spoor *q = spoor_lend(src);
-    if (why) *why = q ? 0 : T_E_IO;
+    if (why) *why = q ? 0 : T_E_NOMEM;
     return q;
 }
 
@@ -365,17 +365,25 @@ struct union_members {
     struct Spoor **src;
     u32           *flags;
     int            n;
+    size_t         heap;            // the array's bytes, call pages (I-32); 0 while inline
     struct Spoor  *src_inline[UNION_MEMBERS_INLINE];
     u32            flags_inline[UNION_MEMBERS_INLINE];
 };
 
 // Snapshot the members of the union at `point` into `um`, each ref-held.
 // Returns 0, or T_E_NOMEM with nothing held. union_members_release undoes it.
-static int union_members_take(struct Proc *p, struct Spoor *point,
-                              struct union_members *um) {
+static void union_members_drop_array(struct union_members *um) {
+    if (um->heap) proc_call_free(current_thread()->proc, um->src, um->heap);
+    um->heap  = 0;
     um->src   = um->src_inline;
     um->flags = um->flags_inline;
-    um->n     = 0;
+}
+
+static int union_members_take(struct Proc *p, struct Spoor *point,
+                              struct union_members *um) {
+    um->heap = 0;
+    um->n    = 0;
+    union_members_drop_array(um);
     int room = UNION_MEMBERS_INLINE;
     for (;;) {
         int n = mount_members_snapshot(p->territory, point, um->src, um->flags, room);
@@ -384,14 +392,12 @@ static int union_members_take(struct Proc *p, struct Spoor *point,
             return 0;
         }
         // Doubling ends the rounds: a point's members never pass the cap.
-        if (um->src != um->src_inline) kfree(um->src);
+        union_members_drop_array(um);
         room = n > PGRP_MOUNT_CAP / 2 ? PGRP_MOUNT_CAP : 2 * n;
-        void *buf = kmalloc((size_t)room * (sizeof(struct Spoor *) + sizeof(u32)), 0);
-        if (!buf) {
-            um->src   = um->src_inline;
-            um->flags = um->flags_inline;
-            return T_E_NOMEM;
-        }
+        const size_t bytes = (size_t)room * (sizeof(struct Spoor *) + sizeof(u32));
+        void *buf = proc_call_alloc(current_thread()->proc, bytes);
+        if (!buf) return T_E_NOMEM;
+        um->heap  = bytes;
         um->src   = buf;
         um->flags = (u32 *)(um->src + room);
     }
@@ -399,10 +405,8 @@ static int union_members_take(struct Proc *p, struct Spoor *point,
 
 static void union_members_release(struct union_members *um) {
     for (int k = 0; k < um->n; k++) spoor_clunk(um->src[k]);
-    if (um->src != um->src_inline) kfree(um->src);
-    um->src   = um->src_inline;
-    um->flags = um->flags_inline;
-    um->n     = 0;
+    union_members_drop_array(um);
+    um->n = 0;
 }
 
 // stalk_union_create_member (UM) -- the create-target member of the union at
@@ -640,8 +644,9 @@ static void sx_copy(char *dst, const char *src, u64 n) {
 }
 
 // Lazily-allocated expansion state: a symlink-free resolution (the entire
-// native boot surface) never allocates it. ~4 KiB, kmalloc'd at the FIRST
-// expansion, freed on every stalk_core exit.
+// native boot surface) never allocates it. A little over 4 KiB, made at the FIRST
+// expansion, freed on every stalk_core exit. The walk asks servers with it in hand,
+// so it is call pages of the walking thread's Proc (I-32).
 struct stalk_expand {
     char buf[2][SYS_OPEN_PATH_MAX + 1];   // spliced component streams (flip:
                                           // a build reads buf[cur] / the
@@ -672,7 +677,7 @@ static void stalk_expand_free(struct stalk_expand *ex) {
     if (!ex) return;
     if (ex->owned_base)   spoor_clunk(ex->owned_base);
     if (ex->owned_anchor) spoor_clunk(ex->owned_anchor);
-    kfree(ex);
+    proc_call_free(current_thread()->proc, ex, sizeof(*ex));
 }
 
 // The logical offset of the current buffer's first byte: the consumed record
@@ -806,7 +811,7 @@ static int stalk_expand_link(struct Proc *p, struct stalk_expand **exp,
                              struct stalk_name *nm, int *errp) {
     struct stalk_expand *ex = *exp;
     if (!ex) {
-        ex = kmalloc(sizeof(*ex), 0);
+        ex = proc_call_alloc(current_thread()->proc, sizeof(*ex));
         if (!ex) { *errp = T_E_NOMEM; return -1; }
         ex->consumed_len = 0;
         ex->buflen       = 0;
@@ -1878,7 +1883,7 @@ restart:
                 // identity and its name finds the mount, and is thrown away. Only
                 // a union is searched from its point.
                 struct Spoor *at = spoor_clone(parent);
-                if (!at) goto fail;
+                if (!at)                                 { err = T_E_NOMEM; goto fail; }
                 at->aux = NULL;              // the run parent's
                 at->qid = at_qid;
                 for (int j = 0; j <= split_at; j++)

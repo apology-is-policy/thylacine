@@ -498,17 +498,26 @@ paying and the holders go on.
 A page budget of N pages therefore bounds four counts, each at N: what the process holds, what
 it has mapped, the memory of its own address space, and what its system calls hold while they
 sleep. The last is the kernel's side of a transfer longer than 4 KiB, once the 512 KiB that every
-process has for that are in use, and the arrays of a poll of more than 64 files. It is counted by
+process has for that are in use, the arrays of a poll of more than 64 files, the arguments and the
+program header of a spawn or an exec, the records of an offer or a claim of more than 8 files, and
+what a path walk keeps for a symlink or for a union of more than 16 members. It is counted by
 itself because a process that has used up its memory must still be able to read, write and close.
 Past it a call is refused as it is with the memory pool full: a message is not sent or received
 (`ENOMEM`, and the queue is as it was), a file is read or written in smaller pieces.
 
-A child that means harm can use all four, so its parent has to reckon with four times the budget
-it gave, and 16 KiB of kernel stack for each thread it allowed.
+`exec` adds a fifth while it lasts: the new image is built in an address space of its own, with the
+same budget. A process builds one at a time, as on Linux; its other threads wait their turn. Until
+2026-12-24 each thread could build one at once, asleep on a file server that never answers.
 
-Some kernel memory is in none of the four, under limits of its own. The 1024 handles of a
+A child that means harm can use all five, so its parent has to reckon with five times the budget
+it gave (four if it is confined, since it cannot `exec`), and 16 KiB of kernel stack for each thread
+it allowed.
+
+Some kernel memory is in none of these, under limits of its own. The 4096 handles of a
 process bound its pipes, 8 KiB each from the user pool, and the kernel's record of a Loom ring, one or
-two pages: together at most 8 MiB. Each thread has a kernel stack of 16 KiB. A ring's operations, held
+two pages: together at most 32 MiB. Each thread has a kernel stack of 16 KiB. A thread that waits for
+a file server's answer holds the 9P client's buffer for it, as large as the session's messages, and
+the session has its tables: ARCH 21.10 and 21.12 have those. A ring's operations, held
 back or under way, are made with the ring and counted with it. That count is on the address
 space, so a ring kept across `exec` is no longer counted (an open bug; a confined child cannot
 `exec`).

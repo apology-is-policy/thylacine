@@ -558,9 +558,7 @@ void test_spawn_env_copies_are_counted_on_the_proc(void) {
     for (size_t i = 0; i < sizeof(g_sc); i++) ((u8 *)&g_sc)[i] = 0;
     struct Proc *p = g_sc.p = test_caught_proc(/*linux_pheno=*/false);
     TEST_ASSERT(p != NULL, "proc_alloc");
-    struct Spoor *root = territory_root_ref(current_thread()->proc->territory);
-    const bool rooted = root && territory_chroot(p->territory, root) == 0;
-    if (root) spoor_clunk(root);
+    const bool rooted = test_caught_root(p);
     g_sc.va = test_user_pages(p, SC_REST + sizeof(struct sc_rest));
     struct test_caught_leg leg = test_caught_run(g_sc.va && rooted ? p : NULL, sc_legs, NULL, NULL, NULL, false);
     test_caught_proc_free(p, &leg);
@@ -576,6 +574,92 @@ void test_spawn_env_copies_are_counted_on_the_proc(void) {
     TEST_EXPECT_EQ(g_sc.odd[0], -(s64)T_E_FAULT, "records that cannot be read");
     TEST_EXPECT_EQ(g_sc.odd[1], -(s64)T_E_NOENT, "a directory that is not there");
     TEST_EXPECT_EQ(g_sc.left, 0u, "served or refused, a call leaves nothing counted");
+}
+
+// =============================================================================
+// spawn_env.one_image_at_a_time
+// =============================================================================
+
+// Threads of one Proc that exec at once build one image after the other: each is charged
+// to a space of its own with the whole budget. The first stops in its load; the second
+// waits, a caught note does not end that, and it builds once the first has failed. Then the
+// first tries again: its turn was given back both times.
+static struct {
+    struct Proc *p;
+    u64  va;
+    u32  inside, most, builds, seen;
+    bool open, exited;
+    s64  first[2];
+    struct Rendez gate;
+} g_oi;
+static const char oi_name[] = "/bin/hello";
+
+static int oi_open(void *arg) { (void)arg; return __atomic_load_n(&g_oi.open, __ATOMIC_ACQUIRE); }
+
+static int oi_build(struct Proc *p) {
+    (void)p;
+    const u32 in = __atomic_add_fetch(&g_oi.inside, 1u, __ATOMIC_ACQ_REL);
+    if (in > g_oi.most) g_oi.most = in;
+    if (__atomic_add_fetch(&g_oi.builds, 1u, __ATOMIC_ACQ_REL) == 1u) (void)sleep(&g_oi.gate, oi_open, NULL);
+    __atomic_sub_fetch(&g_oi.inside, 1u, __ATOMIC_ACQ_REL);
+    return -(int)T_E_IO;
+}
+
+static long oi_exec(void *arg) {
+    (void)arg;
+    struct exception_context x;
+    for (int i = 0; i < 31; i++) x.regs[i] = 0;
+    x.regs[8] = SYS_EXECVE;
+    x.regs[0] = g_oi.va;
+    x.regs[1] = sizeof(oi_name) - 1;
+    TEST_SYSCALL_DISPATCH(&x);
+    return (long)x.regs[0];
+}
+
+static void oi_first(void) {
+    g_oi.first[0] = uaccess_copy_out(g_oi.va, oi_name, sizeof(oi_name)) == 0 ? oi_exec(NULL) : 0;
+    g_oi.first[1] = oi_exec(NULL);
+    test_thread_park_terminal(&g_oi.exited);
+}
+
+static void oi_let_go(void *arg) {
+    (void)arg;
+    g_oi.seen = __atomic_load_n(&g_oi.builds, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_oi.open, true, __ATOMIC_RELEASE);
+    (void)wakeup(&g_oi.gate);
+}
+
+void test_spawn_env_one_image_at_a_time(void) {
+    for (size_t i = 0; i < sizeof(g_oi); i++) ((u8 *)&g_oi)[i] = 0;
+    rendez_init(&g_oi.gate);
+    struct Proc *p = g_oi.p = test_caught_proc(/*linux_pheno=*/false);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const bool rooted = test_caught_root(p);
+    g_oi.va = test_user_pages(p, sizeof(oi_name));
+    g_exec_build_for_test = oi_build;
+    struct Thread *t = rooted && g_oi.va ? thread_create(p, oi_first) : NULL;
+    const int tid = t ? t->tid : 0;
+    if (t) ready(t);
+    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (t && !(__atomic_load_n(&g_oi.builds, __ATOMIC_ACQUIRE) && test_thread_sleeping(p, tid)) &&
+           timer_now_ns() < dl)
+        sched();
+    const bool building = t && __atomic_load_n(&g_oi.inside, __ATOMIC_ACQUIRE) == 1u;
+    struct test_caught_leg leg = test_caught_run(building ? p : NULL, oi_exec, NULL, oi_let_go, NULL, false);
+    if (!building) oi_let_go(NULL);
+    if (t && !leg.stranded) test_thread_join_reaped(p, tid, &g_oi.exited);
+    g_exec_build_for_test = NULL;
+    test_caught_proc_free(p, &leg);
+
+    TEST_ASSERT(rooted && building, "a thread of the Proc's own builds an image");
+    TEST_ASSERT(leg.parked && leg.rode_out && !leg.on_post, "a second waits, and a caught note does not end it");
+    TEST_EXPECT_EQ(g_oi.seen, 1u, "it built nothing meanwhile");
+    TEST_ASSERT(leg.joined, "and it went on once the first was done");
+    TEST_EXPECT_EQ(leg.rc, -(long)T_E_IO, "to a build of its own");
+    TEST_EXPECT_EQ(g_oi.first[0], -(s64)T_E_IO, "the first's failed");
+    TEST_EXPECT_EQ(g_oi.first[1], -(s64)T_E_IO, "and it may try again");
+    TEST_EXPECT_EQ(g_oi.builds, 3u, "three builds");
+    TEST_EXPECT_EQ(g_oi.most, 1u, "never two at once");
 }
 
 // =============================================================================

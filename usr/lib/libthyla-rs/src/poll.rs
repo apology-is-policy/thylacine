@@ -195,7 +195,7 @@ impl PollTimeout {
 /// Re-arms each fd's `events` request before every kernel call so
 /// callers don't see leaked `revents` between iterations.
 ///
-/// Bound: the kernel allows up to POLL_MAX_NFDS (= 64) fds per
+/// Bound: the kernel allows up to POLL_MAX_NFDS (= 1024) fds per
 /// poll. PollSet doesn't enforce that at add() time; the kernel
 /// rejects with -1 on poll(), surfacing as Error::InvalidArgument.
 pub struct PollSet {

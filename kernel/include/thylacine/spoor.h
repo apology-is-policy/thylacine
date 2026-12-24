@@ -452,8 +452,9 @@ bool spoor_fd_open(const struct Spoor *c);
 u64 spoor_total_allocated(void);
 u64 spoor_total_freed(void);
 
-// > 0: the walkqid_alloc so many from now finds no memory.
+// > 0: the walkqid_alloc, or the Spoor, so many from now finds no memory.
 extern int g_walkqid_fail_in;
+extern int g_spoor_fail_in;
 #endif // KERNEL_TESTS
 
 // =============================================================================

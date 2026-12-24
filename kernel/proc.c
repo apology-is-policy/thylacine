@@ -235,6 +235,7 @@ static void proc_init_fields(struct Proc *p, int pid) {
     p->umask = PROC_UMASK_DEFAULT;
     poll_waiter_list_init(&p->child_waiters);   // #344: multi-waiter child-reap
     poll_owed_init(&p->child_owed, &p->child_waiters);
+    poll_waiter_list_init(&p->exec_waiters);
     // P3-Bcb: pgtable_root + context_id left at 0 by KP_ZERO. proc_alloc
     // (post-phys_init) installs a real pgtable_root and leaves context_id 0
     // for the rolling allocator to stamp at first switch; proc_init (kproc,
@@ -796,6 +797,8 @@ void proc_free(struct Proc *p) {
     if (p->children)              extinction("proc_free with live children (caller must reap or re-parent)");
     if (__atomic_load_n(&p->call_pages, __ATOMIC_RELAXED))
         extinction("proc_free of a Proc whose calls still hold memory");
+    if (__atomic_load_n(&p->exec_builder, __ATOMIC_RELAXED))
+        extinction("proc_free of a Proc whose exec's turn was not given back");
     // P2-D: state must be ZOMBIE (came through exits) — no other path
     // legitimately reaches proc_free in the lifecycle. ALIVE means we
     // forgot exits; INVALID means we're freeing an uninitialized Proc.
@@ -5684,6 +5687,41 @@ static void proc_death_wake_locked(struct Proc *p) {
         if (r) wakeup(r);
         spin_unlock_irqrestore(&peer->wait_lock, ws);
     }
+}
+
+static int proc_exec_turn_free_cond(void *arg) {
+    const struct Proc *p = arg;
+    return __atomic_load_n(&p->exec_builder, __ATOMIC_ACQUIRE) == NULL;
+}
+
+int proc_exec_turn_take(struct Proc *p) {
+    struct Thread *self = current_thread();
+    if (!p || p->magic != PROC_MAGIC || !self || self->proc != p)
+        extinction("proc_exec_turn_take: not a thread of the Proc");
+    for (;;) {
+        struct Thread *none = NULL;
+        if (__atomic_compare_exchange_n(&p->exec_builder, &none, self, false,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return 0;
+        // Registered before the condition is read: a turn given back in between is either
+        // read here or wakes this hook (I-9, as srvconn.c's roles). Several may wake; one
+        // swaps itself in and the others come round again.
+        struct Rendez      r;
+        struct poll_waiter w;
+        rendez_init(&r);
+        poll_waiter_init(&w, &r);
+        poll_waiter_list_register(&p->exec_waiters, &w);
+        int rc = sleep(&r, proc_exec_turn_free_cond, p);
+        poll_waiter_list_unregister(&w);
+        if (rc != SLEEP_OK) return -(int)T_E_INTR;
+    }
+}
+
+void proc_exec_turn_give(struct Proc *p) {
+    if (__atomic_load_n(&p->exec_builder, __ATOMIC_RELAXED) != current_thread())
+        extinction("proc_exec_turn_give: not the thread that took it");
+    __atomic_store_n(&p->exec_builder, NULL, __ATOMIC_RELEASE);
+    poll_waiter_list_wake(&p->exec_waiters);
 }
 
 // ARCH 7.3.3 (thread-model C5, LINEAGE L-2b; specs/thread_reap.tla ExecClaim,

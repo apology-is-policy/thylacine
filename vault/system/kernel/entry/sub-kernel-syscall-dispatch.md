@@ -1318,7 +1318,12 @@ in `viv_poll_translated` are call pages too. So is what `SYS_SPAWN_FULL_ARGV`,
 while they look the program up, which a file server of the caller's own can make last for
 ever. Until 2026-12-24 it came from the kernel heap and was counted on nobody, up to
 100 KiB a thread. The child's environment is built only after that lookup, and the
-argument block the child takes along is the user pool's, one a child.
+argument block the child takes along is the user pool's, one a child. `SYS_OFFER` and
+`SYS_CLAIM` keep the records of up to eight files on the stack and of more in call pages, since
+a copy from or to user memory can sleep on a page's server.
+
+`sys_execve_core` builds one image at a time for a Proc: it takes exec's turn
+([[sub-kernel-proc]]) between the lookup and the detached space.
 
 What happens when neither has room depends on the file. A file's step may be
 smaller, so it goes on with the 4 KiB of the frame. A message's

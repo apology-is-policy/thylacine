@@ -37,6 +37,7 @@
 #include <thylacine/spoor.h>    // REVENANT R-4: spoor_ref / spoor_clunk
 #include <thylacine/path.h>     // prowl-1: exe->path->s -- the process name source
 #include <thylacine/stalk.h>    // stalk_err_code: a failed read's reason
+#include <thylacine/thread.h>   // current_thread: whose call holds the buffers
 #include <thylacine/image.h>    // REVENANT R-4: image_lookup_or_create (shared text)
 
 #include "../arch/arm64/uart.h" // VIVARIUM 12.1 rule 4: the brand-mismatch diagnostic
@@ -1145,18 +1146,24 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
     return 0;
 }
 
+// The header buffer: held while the file's server answers, so it is call pages of the
+// Proc whose thread reads (I-32), the spawner's or the execer's own.
+static void exec_drop_header(void *hdr) {
+    proc_call_free(current_thread()->proc, hdr, EXEC_ELF_HEADER_MAX);
+}
+
 // Read the ELF header + program-header table from the pinned executable into a
-// kmalloc'd buffer, bounded so elf_load (which derefs the ehdr + ph[]) never
-// reads past it. Returns the buffer (caller kfree) + *got_out, or NULL with *err_out
+// buffer, bounded so elf_load (which derefs the ehdr + ph[]) never
+// reads past it. Returns the buffer (exec_drop_header) + *got_out, or NULL with *err_out
 // saying why. elf_load re-validates everything against the real file size; this is
 // purely the OOB-deref guard for handing it a header-only buffer.
 static void *exec_read_header(struct Spoor *exe, size_t *got_out, int *err_out) {
     *got_out = 0;
     *err_out = -(int)T_E_NOMEM;
-    void *hdr = kmalloc(EXEC_ELF_HEADER_MAX, 0);
+    void *hdr = proc_call_alloc(current_thread()->proc, EXEC_ELF_HEADER_MAX);
     if (!hdr)                                  return NULL;
     *err_out = -(int)T_E_IO;
-    if (((uintptr_t)hdr & 0x7) != 0)           { kfree(hdr); return NULL; }  // 8-align the Ehdr cast
+    if (((uintptr_t)hdr & 0x7) != 0)           { exec_drop_header(hdr); return NULL; }  // 8-align the Ehdr cast
 
     u8 *dst = (u8 *)hdr;
     size_t got = 0;
@@ -1164,7 +1171,7 @@ static void *exec_read_header(struct Spoor *exe, size_t *got_out, int *err_out) 
         long n = exe->dev->read(exe, dst + got, (long)(EXEC_ELF_HEADER_MAX - got),
                                 (s64)got);
         if (n < 0) {                              // #811-interruptible / I/O error
-            kfree(hdr);
+            exec_drop_header(hdr);
             *err_out = -stalk_err_code((int)n);
             return NULL;
         }
@@ -1179,12 +1186,12 @@ static void *exec_read_header(struct Spoor *exe, size_t *got_out, int *err_out) 
     // and phnum is a u16, so span <= 65535*56 fits a u64 with no wrap, and the
     // phoff > got check runs before the subtraction.
     *err_out = -(int)T_E_NOEXEC;
-    if (got < sizeof(struct Elf64_Ehdr))       { kfree(hdr); return NULL; }
+    if (got < sizeof(struct Elf64_Ehdr))       { exec_drop_header(hdr); return NULL; }
     const struct Elf64_Ehdr *eh = (const struct Elf64_Ehdr *)hdr;
-    if (eh->e_phentsize != sizeof(struct Elf64_Phdr)) { kfree(hdr); return NULL; }
+    if (eh->e_phentsize != sizeof(struct Elf64_Phdr)) { exec_drop_header(hdr); return NULL; }
     u64 phoff = eh->e_phoff;
     u64 span  = (u64)eh->e_phnum * sizeof(struct Elf64_Phdr);
-    if (phoff > (u64)got || (u64)got - phoff < span)  { kfree(hdr); return NULL; }
+    if (phoff > (u64)got || (u64)got - phoff < span)  { exec_drop_header(hdr); return NULL; }
 
     *got_out = got;
     return hdr;
@@ -1305,10 +1312,10 @@ char *exec_interp_argv(const char *interp, u32 interp_len,
         return NULL;
     }
 
-    char *blob = kmalloc((size_t)len, 0);
+    char *blob = proc_call_alloc(current_thread()->proc, (size_t)len);
 #ifdef KERNEL_TESTS
     if (blob && g_interp_argv_refuse_for_test) {
-        kfree(blob);
+        proc_call_free(current_thread()->proc, blob, (size_t)len);
         blob = NULL;
     }
 #endif
@@ -1352,7 +1359,7 @@ static int exec_load_body(struct AddrSpace *as, bool exempt, struct Proc *nsp,
                           const char *argv_data, u32 argv_data_len, u32 argc,
                           const char *env_data, u32 env_data_len, u32 envc,
                           u64 *entry_out, u64 *sp_out,
-                          struct Spoor **interp_out, char **rw_argv_out);
+                          struct Spoor **interp_out, char **rw_argv_out, u32 *rw_len_out);
 
 // The look a full spawn takes in the parent, which can still answer. It reads the
 // header and parses it, and nothing past that: an image with PT_INTERP passes, since
@@ -1373,7 +1380,7 @@ int exec_image_check(struct Spoor *exe, size_t exe_size) {
     if (!hdr) return err;
     struct elf_image img;
     int r = elf_load(hdr, exe_size, &img);
-    kfree(hdr);
+    exec_drop_header(hdr);
     if (r == ELF_LOAD_OK || r == ELF_LOAD_HAS_INTERP) return 0;
     return exec_refused_by_policy(r) ? -(int)T_E_ACCES : -(int)T_E_NOEXEC;
 }
@@ -1386,16 +1393,17 @@ int exec_load_into(struct AddrSpace *as, bool exempt, struct Proc *nsp,
                    u64 *entry_out, u64 *sp_out) {
     struct Spoor *interp = NULL;    // owned HERE once the body sets it; the
     char *rw_argv        = NULL;    // caller's own `exe` is untouched either way
+    u32 rw_len           = 0;
     int rc = exec_load_body(as, exempt, nsp, exe, exe_size,
                             prog_name, prog_name_len,
                             argv_data, argv_data_len, argc,
                             env_data, env_data_len, envc,
-                            entry_out, sp_out, &interp, &rw_argv);
+                            entry_out, sp_out, &interp, &rw_argv, &rw_len);
     // Both frees are legal here for the reason exec_setup_from_spoor's own
     // spoor_clunk is: no lock is held across this return, and a FILE Spoor's
     // clunk may sleep on a 9P Tclunk.
     if (interp) spoor_clunk(interp);
-    kfree(rw_argv);
+    proc_call_free(current_thread()->proc, rw_argv, rw_len);
     return rc;
 }
 
@@ -1405,12 +1413,12 @@ static int exec_load_body(struct AddrSpace *as, bool exempt, struct Proc *nsp,
                           const char *argv_data, u32 argv_data_len, u32 argc,
                           const char *env_data, u32 env_data_len, u32 envc,
                           u64 *entry_out, u64 *sp_out,
-                          struct Spoor **interp_out, char **rw_argv_out) {
+                          struct Spoor **interp_out, char **rw_argv_out, u32 *rw_len_out) {
     // The disposal contract FIRST, before any return can skip it: a caller
     // without out-params would silently leak the interpreter Spoor and the
     // rebuilt argv, which is the F7 shape from D-3c (a tolerant NULL that
     // leaks is worse than the inline free it replaced).
-    if (!interp_out || !rw_argv_out)
+    if (!interp_out || !rw_argv_out || !rw_len_out)
         extinction("exec_load_body without disposal out-params");
     *interp_out  = NULL;
     *rw_argv_out = NULL;
@@ -1528,13 +1536,14 @@ static int exec_load_body(struct AddrSpace *as, bool exempt, struct Proc *nsp,
                         // which is why /proc/<pid>/exe stays faithful).
                         *interp_out  = ispoor;      // disposal: the wrapper
                         *rw_argv_out = nargv;
+                        *rw_len_out  = nlen;
                         exe            = ispoor;
                         exe_size       = isize;
                         argv_data      = nargv;
                         argv_data_len  = nlen;
                         argc           = nargc;
 
-                        kfree(hdr);
+                        exec_drop_header(hdr);
                         hdr = exec_read_header(exe, &hdr_got, &hdr_err);
                         if (!hdr)              return hdr_err == -(int)T_E_NOEXEC ? -no_image : hdr_err;
                         r = elf_load(hdr, exe_size, &img);
@@ -1572,7 +1581,7 @@ static int exec_load_body(struct AddrSpace *as, bool exempt, struct Proc *nsp,
                      "(DISTRO section 7.1)\n");
         }
     }
-    kfree(hdr);
+    exec_drop_header(hdr);
     if (r != ELF_LOAD_OK) {
         // #149: name the code. The enum's comments in elf.h are the decode
         // table (-15 HAS_INTERP, -16 RWX_REJECTED, -23 HAS_DYNAMIC, ...); a

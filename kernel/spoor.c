@@ -43,9 +43,16 @@ void spoor_init(void) {
 // Internal: SLUB-allocate + initialize fields common to spoor_alloc and
 // spoor_clone. dc / dev fields are set by the caller (clone copies from
 // the source, alloc takes them from the Dev arg).
+#ifdef KERNEL_TESTS
+int g_spoor_fail_in;
+#endif
+
 static struct Spoor *spoor_alloc_internal(struct Dev *d) {
     if (!g_spoor_cache) extinction("spoor_alloc before spoor_init");
     if (!d) return NULL;
+#ifdef KERNEL_TESTS
+    if (g_spoor_fail_in > 0 && --g_spoor_fail_in == 0) return NULL;
+#endif
 
     struct Spoor *c = kmem_cache_alloc(g_spoor_cache, KP_ZERO);
     if (!c) return NULL;

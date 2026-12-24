@@ -6745,7 +6745,9 @@ void test_stalk_union_note_ends_the_search(void) {
 // A shortage of the caller's own (no fid, no table slot, no memory) is no hole in a
 // union: the member it could not ask may hold the name, and the next member's entry is
 // another file. Each search, the open and the listing end with the reason. The control,
-// one variable away, is a member that is broken (EIO): skipped, and um2 answers.
+// one variable away, is a member that is broken (EIO): skipped, and um2 answers. The path
+// walk stands on a member's own fid and asks for no clone, unless the member is an opened
+// file, as um1 is for that row; what it can still be refused there is the Spoor.
 #define UNS_N 4
 void test_stalk_union_shortage_is_no_hole(void) {
     static const int rcs[UNS_N] = { -T_E_MFILE, -T_E_NFILE, -T_E_NOMEM, -T_E_IO };
@@ -6777,13 +6779,30 @@ void test_stalk_union_shortage_is_no_hole(void) {
         g_walkqid_fail_in = 0;
         if (c) { none_e[k] = -1; spoor_clunk(c); }
     }
+    int shy_n = 0, shy_odd = 0;                        // each Spoor they take, refused in turn
+    for (u32 k = 0; q && k < 2; k++)
+        for (int i = 1, left = 0; left == 0 && i < 32; i++) {
+            int e = 0;
+            g_spoor_fail_in = i;
+            struct Spoor *c = k == 0
+                ? stalk_err(&p, root, "umpt/shared", 11, STALK_WALK, 0, &e)
+                : stalk_union_member_holding(&p, pt, "shared", &e);
+            left = g_spoor_fail_in;                    // not reached: they take fewer
+            g_spoor_fail_in = 0;
+            const u64 at = c ? c->qid.path : 0;
+            if (c) spoor_clunk(c);
+            shy_n   += !c;
+            shy_odd += c ? at != (k == 0 ? 23u : 22u) : e != T_E_NOMEM;
+        }
     for (u32 r = 0; q && r < UNS_N; r++) {
         for (u32 w = 0; w < 3; w++) {
             if (w == 0) { g_fix_walk0_fail_qid = 22; g_fix_walk0_fail_rc = rcs[r]; }
             if (w == 1) { g_fix_stat_err_qid   = 22; g_fix_err_rc        = rcs[r]; }
             if (w == 2) walk_reason_set("shared", 22, rcs[r], 0);
             walk_e[r][w] = hold_e[r][w] = open_e[r][w] = 0;
+            if (w == 0) um1->flag |= COPEN;
             struct Spoor *c = stalk_err(&p, root, "umpt/shared", 11, STALK_WALK, 0, &walk_e[r][w]);
+            um1->flag &= ~COPEN;
             walk_q[r][w] = c ? c->qid.path : 0;
             if (c) spoor_clunk(c);
             struct Spoor *h = stalk_union_member_holding(&p, pt, "shared", &hold_e[r][w]);
@@ -6826,6 +6845,8 @@ void test_stalk_union_shortage_is_no_hole(void) {
     TEST_EXPECT_EQ(live, 0ll, "no early end leaves a Spoor behind");
     for (u32 k = 0; k < 3; k++)
         TEST_EXPECT_EQ(none_e[k], T_E_NOMEM, "a walk that finds no memory for its answer says so");
+    TEST_ASSERT(shy_n >= 3, "a walk and a search that each find no memory for a Spoor");
+    TEST_EXPECT_EQ(shy_odd, 0, "say so, and never answer with um2's");
     for (u32 r = 0; r < UNS_N; r++) {
         bool own = r < UNS_N - 1;
         int  why = -rcs[r];
@@ -6844,6 +6865,74 @@ void test_stalk_union_shortage_is_no_hole(void) {
         TEST_EXPECT_EQ(short_n[r], own ? 0l : 1l, "a member that could not be read is not passed over");
         if (own) TEST_EXPECT_EQ(short_rc[r], (s64)rcs[r], "with the reason");
     }
+}
+
+// What a walk keeps while it asks a server is counted on the Proc whose thread walks
+// (I-32): the buffers of a symlink's expansion, and the members of a union too large for
+// the stack. Each by the smallest budget that serves it; the control walks for the kernel.
+static struct { struct Proc *p, *ns; struct Spoor *root; u64 q[2]; u32 least[2], sound, left; } g_wb;
+static struct Spoor *wb_walk(u32 k, int *e) {
+    return k == 0 ? stalk_err(g_wb.ns, g_wb.root, "lnb", 3, STALK_WALK, 0, e)
+                  : stalk_err(g_wb.ns, g_wb.root, "umpt/only2", 10, STALK_WALK, 0, e);
+}
+static long wb_legs(void *arg) {
+    (void)arg;
+    const u32 whole = g_wb.p->page_budget;
+    for (u32 k = 0; k < 2; k++)
+        for (u32 b = 0; b <= 8u; b++) {
+            int e = 0;
+            g_wb.p->page_budget = b;
+            struct Spoor *c = wb_walk(k, &e);
+            g_wb.left += g_wb.p->call_pages;
+            if (c) {
+                g_wb.q[k]     = c->qid.path;
+                g_wb.least[k] = b;
+                spoor_clunk(c);
+                break;
+            }
+            g_wb.sound += e == T_E_NOMEM;
+        }
+    g_wb.p->page_budget = whole;
+    return 0;
+}
+
+void test_stalk_a_walks_memory_is_counted(void) {
+    for (size_t i = 0; i < sizeof(g_wb); i++) ((u8 *)&g_wb)[i] = 0;
+    struct Proc ns;
+    g_wb.ns   = &ns;
+    g_wb.root = cross_setup(&ns);
+    TEST_ASSERT(g_wb.root != NULL && ns.territory != NULL, "cross_setup");
+    struct Spoor *pt  = stalk(&ns, g_wb.root, "umpt", 4, STALK_MOUNT, 0);
+    struct Spoor *um1 = stalk(&ns, g_wb.root, "um1",  3, STALK_WALK,  0);
+    struct Spoor *um2 = stalk(&ns, g_wb.root, "um2",  3, STALK_WALK,  0);
+    int mounted = 0;
+    for (int i = 0; pt && um1 && um2 && i < 17; i++)
+        mounted += mount(ns.territory, i < 16 ? um1 : um2, pt, i == 0 ? MREPL : MAFTER) == 0;
+    u64 ctl[2] = { 0 };
+    for (u32 k = 0; k < 2; k++) {
+        struct Spoor *c = wb_walk(k, NULL);
+        ctl[k] = c ? c->qid.path : 0;
+        if (c) spoor_clunk(c);
+    }
+    const u64 live0 = spoor_total_allocated() - spoor_total_freed();
+    struct Proc *p = g_wb.p = test_caught_proc(/*linux_pheno=*/false);
+    struct test_caught_leg leg = test_caught_run(p, wb_legs, NULL, NULL, NULL, false);
+    if (p) test_caught_proc_free(p, &leg);
+    const u64 live1 = spoor_total_allocated() - spoor_total_freed();
+    territory_unref(ns.territory);
+    if (pt)  spoor_clunk(pt);
+    if (um1) spoor_clunk(um1);
+    if (um2) spoor_clunk(um2);
+    spoor_unref(g_wb.root);
+
+    TEST_ASSERT(leg.joined && mounted == 17, "a thread of the Proc's own, and a union of seventeen");
+    TEST_ASSERT(ctl[0] != 0 && ctl[1] == 27, "control: the kernel's own walks arrive");
+    TEST_ASSERT(g_wb.q[0] == ctl[0] && g_wb.q[1] == ctl[1], "and so do the Proc's, with room");
+    TEST_EXPECT_EQ(g_wb.least[0], 2u, "a symlink's expansion is two pages");
+    TEST_EXPECT_EQ(g_wb.least[1], 1u, "the members of a large union one");
+    TEST_EXPECT_EQ(g_wb.sound, 3u, "below that the walk says that it had no memory");
+    TEST_EXPECT_EQ(g_wb.left, 0u, "and none stays counted");
+    TEST_EXPECT_EQ(live1, live0, "nor any Spoor behind");
 }
 
 // A create by the handle of a dissolved union binds a fid for the handle's member[0]:
