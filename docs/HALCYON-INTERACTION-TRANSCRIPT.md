@@ -1,0 +1,168 @@
+# HI-3: text selection in a transcript
+
+How sections 3 to 6 of [HALCYON-INTERACTION](HALCYON-INTERACTION.md) (approved
+2026-09-24) are built for the transcript: a character caret, word motion, search,
+mouse selection and copying in the read-only output of a terminal tile and of the
+console renderer. Written 2026-12-24 on main cf01f8fa9, before the code. It adds no
+syscall, no wire operation and no authority. Section 10 lists the two points the
+approved text does not settle; the operator decides those.
+
+## 1. What it replaces
+
+Normal mode selects whole ROWS by index into a flat list of (block, item, row).
+Output moves those indices, so `Sel::rebase` re-derives them after every change:
+from the rows the budget dropped, the rows the grid showed leaving, the re-cuts of a
+resize and the repaints that settle them. A tile's `y` and `p` do nothing, and `w`
+and `b` step over Beacon objects instead of words.
+
+A caret inside a row makes that following harder, not easier: a re-cut moves the
+column too. Section 6 already says what to do instead: inspection captures an
+immutable snapshot. Everything that follows output while inspecting goes away.
+
+## 2. The frozen view
+
+Entering NOR makes an `Inspection` (`usr/halcyond/src/inspect.rs`). It owns
+
+- a copy of the transcript's open block,
+- in a tile, a copy of the live grid, as the block `live_block` builds from it, and
+- how many frozen blocks and rows the transcript held at that moment.
+
+The inspected view is the frozen blocks that existed at entry, then the two copies.
+Frozen blocks never change, so nothing in the view changes. Output is still consumed
+as it arrives, goes into the transcript, and is shown when inspection ends.
+
+- **The view stays put.** Scroll position is measured from the content's bottom, and
+  the inspected content's bottom does not move.
+- **A resize** lays the same blocks at the new width. Text and positions are unchanged.
+- **Retention.** The view pins nothing: frozen blocks stay under the tile's budget, and
+  the two copies are charged to it. The budget can still drop the oldest blocks. A
+  caret, selection or search match on a dropped row is cleared, the caret moves to
+  the oldest row left, and the bar says HISTORY EXPIRED. The producer is never made
+  to wait.
+- **Forget** (Super+K) ends the inspection, because it deletes what is being shown.
+- **An application that takes the alternate screen** does not end an inspection. The
+  Inspect chord (section 3 of the approved text) takes the same snapshot of the
+  application's grid, one plain line a row.
+- **The console renderer** uses the same object without a grid.
+
+## 3. Positions
+
+    Pos { row: u64, col: usize }        ordered by row, then column
+
+`row` counts rows since the transcript began: the rows dropped before entry plus the
+index in the list. A row is gone exactly when its number is below the transcript's
+count of dropped rows, and a drop never renumbers the others. A row is one logical
+line: an unwrapped line, one line of a `pre` (today a whole `pre` is one row), one
+table row, or an image. The transcript counts dropped rows by the same rule.
+
+`col` counts characters of the row's text; the row's length is the position at its end.
+A character of zero width belongs to the one before it, and a caret, a selection end
+and a mouse hit only ever stop at the start of such a group.
+
+Row text is what is copied:
+
+- a line, or a line of a `pre`: its characters;
+- a table row: the row as it stood on the terminal, cells at their source columns
+  with spaces between. Laid table text already carries source columns, so hits,
+  painting and copying agree;
+- an image: one position and no text.
+
+## 4. Word rules shared with Nora
+
+`usr/lib/textnav`, a `no_std` crate with no dependencies, holds what Nora has today in
+`text.rs`: the character classes (blank; alphanumeric or `_`; punctuation), `w` `W` `e`
+`b`, and the word under a position. It reads text through
+
+    trait Lines { rows(), len(row), at(row, col) }
+
+Nora's `TextBuffer` and an `Inspection` implement it. Nora's methods delegate and its
+tests stay as they are, which is the proof that the move changed nothing.
+
+`w` `b` `e`, `0` `$` and `h` `l` follow the text. `j` and `k` follow displayed rows and
+remember the x they started from.
+
+## 5. Keys
+
+One pure state machine in `input.rs`, used by tiles and the console renderer, holding
+a count and a pending prefix (`g`, Space, `]`, `[`). The table is section 5 of the
+approved text. Beyond it:
+
+- `0` is a digit only while a count is being typed.
+- Motions repeat while a key is held; everything else acts once per press.
+- An unfinished prefix is dropped by any key that does not complete it, and by Escape,
+  which then does nothing else.
+- Bare editing keys (`d` `u` `x` `c` `o` `a` ...) show READ ONLY in the bar. Any other
+  key does nothing. No key of NOR or VIS reaches the shell.
+- `y` with no selection copies the logical line.
+
+`w` and `b` stop stepping over objects; `]o` and `[o` do that. The scenarios and the
+manual page that press `w` for an object change in the same commit.
+
+## 6. Painting
+
+As approved on October 2. VIS fills the real extent of each selected character and
+outlines the moving end. NOR fills the character's laid width and draws its glyph again
+in contrasting ink. Blanks and line ends get the width of a space. INS keeps its bar.
+Colours come from `DisplayMode::colors`. The row bands go.
+
+Geometry comes from the laid text's own pen positions, so kerning, wrapping and
+proportional type need no second calculation: from a row and two columns to rectangles,
+and from a point to a row and column (the nearest line; past its end, its last
+position).
+
+## 7. Search
+
+`/` opens a query in the bar (CMD). Literal, case-sensitive UTF-8, at most 4096 bytes;
+a longer one is refused and says so. The view follows the first match while typing;
+Enter accepts it, Escape restores the caret, the selection and the scroll position.
+`n` and `N` go on, and the bar says when a search wraps. A search examines a bounded
+amount of text per turn of the event loop and continues on the next, so a long history
+does not delay a key. It covers the frozen view and nothing newer.
+
+## 8. Mouse
+
+Press, move further than a small distance, release: a selection, entering NOR first.
+Release ends the drag, not the selection. A double click selects a word, a triple click
+a logical line. In NOR a plain click places the caret and drops the selection. In INS a
+plain click on text does nothing: it must not take the keyboard from the shell.
+
+A click on an object opens its menu when the button is released (today: pressed), so a
+drag may begin on one. An application that asked for mouse reports keeps them.
+
+## 9. Copying
+
+`y` copies to the tile's own register, Space `y` to the session's clipboard. The text is
+the selection's characters with one LF between logical lines. Soft wraps, Beacon
+markup, colours and prompt decoration are not in it. Space `p` returns to INS and sends
+the key by which ut fetches the clipboard itself (vote 52, Alt-P), so no clipboard byte
+crosses the terminal.
+
+## 10. For the operator
+
+1. **`p` in a transcript.** The tile's register has no route into ut: ut takes no
+   bracketed paste, paste is never replayed keys, and Alt-P fetches the shared
+   clipboard. Recommended: `p` says that Space `p` pastes the clipboard and does
+   nothing else. The alternative is a new operation by which ut fetches the register.
+2. **Expired history.** Section 6 of the approved text says to cancel the oldest
+   inspection. Taken literally the tile falls back to INS, and the reader's next `j`
+   goes to the shell. Section 2 above keeps the tile in NOR and drops only what expired.
+
+Steps a to d below depend on neither.
+
+## 11. Order
+
+Each step is its own commit with its host tests, and each new test is shown to fail
+against a planted fault.
+
+| Step | What |
+|---|---|
+| a | `textnav`; Nora on it |
+| b | `inspect.rs`, geometry, painting, the key machine; tiles and console on them; the row-following machinery removed; scenarios changed |
+| c | Search |
+| d | Mouse |
+| e | Both registers, the Inspect chord, tiles whose program has ended |
+| f | A witness scenario in a real session, the manual, the dossiers, an audit round |
+
+The witness is HI-3's row in the approved plan: mixed Beacon, Unicode and wrapped
+text, output that continues while text is selected, history that expires, and a paste
+that submits nothing.

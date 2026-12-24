@@ -454,6 +454,9 @@ or trust contract implicitly in this feature.
 | HI-4 | Boosty native text-field adapter and clipboard chrome integration | Address-field copy/paste plus denied direct content-process access, coordinated with Main |
 | HI-5 | End-to-end qualification, manual and Vault as-built updates | Complete workflow matrix and screenshots; no claims for unrun Pi hardware |
 
+HI-3's own design, down to positions, keys and order, is
+HALCYON-INTERACTION-TRANSCRIPT.md.
+
 HI-0 can proceed without clipboard IPC. HI-1/2 must coordinate terminal foreground
 ownership with current ut work; do not build a second job-control ledger. Resolve
 collisions against Main's live tree before code. Preserve existing place clients
