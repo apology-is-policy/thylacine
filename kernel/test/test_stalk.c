@@ -6460,6 +6460,46 @@ void test_stalk_union_shortage_is_no_hole(void) {
     }
 }
 
+// A create by the handle of a dissolved union binds a fid for the handle's member[0]:
+// at the caller's share it says so, and no EIO, which reads as a broken directory. The
+// control has the fid.
+void test_stalk_union_dissolved_at_the_share(void) {
+    struct Proc *p = ocp_proc("/");
+    TEST_ASSERT(p != NULL, "proc + territory");
+    struct Spoor *root = p->territory->root_spoor;
+    struct Spoor *um1 = stalk(p, root, "um1",  3, STALK_WALK,  0);
+    struct Spoor *um2 = stalk(p, root, "um2",  3, STALK_WALK,  0);
+    struct Spoor *pt  = stalk(p, root, "umpt", 4, STALK_MOUNT, 0);
+    s64 r[2] = { 0 };
+    u64 parent = 0;
+    hidx_t fd = -1;
+    if (um1 && um2 && pt && mount(p->territory, um1, pt, MBEFORE) == 0 &&
+        mount(p->territory, um2, pt, MAFTER) == 0) {
+        struct Spoor *ufd = stalk(p, root, "umpt", 4, STALK_OPEN, 0);
+        if (ufd) fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, ufd);
+        if (ufd && fd < 0) spoor_clunk(ufd);
+    }
+    bool gone = fd >= 0 && unmount(p->territory, pt) == 0 && unmount(p->territory, pt) == 0;
+    fixmade_reset();
+    if (gone) {
+        g_fix_walk0_fail_qid = 22;
+        g_fix_walk0_fail_rc  = -T_E_MFILE;
+        r[0] = sys_walk_create_kname_for_proc(p, (u64)fd, "newfile", 7, 1 /*OWRITE*/, 0644);
+        g_fix_walk0_fail_qid = 0;
+        g_fix_walk0_fail_rc  = 0;
+        r[1] = sys_walk_create_kname_for_proc(p, (u64)fd, "newfile", 7, 1 /*OWRITE*/, 0644);
+        parent = g_fix_create_last_parent;
+    }
+    if (um1) spoor_clunk(um1);
+    if (um2) spoor_clunk(um2);
+    if (pt)  spoor_clunk(pt);
+    ocp_teardown(p);
+    TEST_ASSERT(gone, "a handle whose union has dissolved");
+    TEST_EXPECT_EQ(r[0], -(s64)T_E_MFILE, "no fid for its member[0]: the caller's shortage");
+    TEST_ASSERT(r[1] >= 0, "control: with one it creates");
+    TEST_EXPECT_EQ(parent, (u64)22, "in member[0] (22)");
+}
+
 // A walk on a kernel Dev that finds no memory is no miss: the name may be there, and
 // what reads "absent" creates. Each Dev answers NULL for want of its Walkqid; the
 // reason is the allocator's to record. The control walks with memory.

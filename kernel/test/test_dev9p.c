@@ -11864,6 +11864,7 @@ void test_dev9p_no_memory_is_told(void) {
     struct p9_client *c = fx_client();
     const size_t cap = c->recv_cap, none = (size_t)1 << 40;
     int walk[2] = { -1, -1 }, stat[2] = { -1, -1 }, open[2] = { -1, -1 }, set = -1;
+    int many = -1, list = -1;
     for (u32 k = 0; k < 2; k++) {
         struct t_stat st;
         struct Spoor *nc = spoor_clone(root), *f = spoor_clone(root);
@@ -11874,7 +11875,20 @@ void test_dev9p_no_memory_is_told(void) {
         struct Walkqid *w2 = dev_walk(root, nc, NULL, 0, &walk[k]);
         stat[k] = spoor_stat_native(root, &st);
         open[k] = dev9p.open(f, 0) ? 0 : (int)spoor_open_errno(f);
-        if (k == 0) set = p9_client_fsync(c, ((struct dev9p_priv *)root->aux)->fid, 0);
+        if (k == 0) {
+            const u32 fid = ((struct dev9p_priv *)root->aux)->fid;
+            const u8 *name = (const u8 *)"x";
+            const size_t len = 1;
+            u32 new_fid = P9_NOFID, count = 0;
+            u16 n = 0;
+            struct p9_qid qid;
+            struct p9_attr attr;
+            u8 out[64];
+            set  = p9_client_fsync(c, fid, 0);
+            many = p9_client_walkgetattr(c, fid, &new_fid, P9_GETATTR_BASIC, 1, &name, &len,
+                                         &n, &qid, &attr);
+            list = p9_client_readdir(c, fid, 0, sizeof out, out, &count);
+        }
         c->recv_cap = cap;
         if (w2) { walkqid_free(w2); spoor_clunk(nc); }
         else    { nc->aux = NULL; spoor_unref(nc); }
@@ -11885,6 +11899,8 @@ void test_dev9p_no_memory_is_told(void) {
     TEST_EXPECT_EQ(walk[0], T_E_NOMEM, "a walk");
     TEST_EXPECT_EQ(stat[0], -T_E_NOMEM, "a stat");
     TEST_EXPECT_EQ(open[0], -T_E_NOMEM, "an open");
+    TEST_EXPECT_EQ(many, -P9_E_NOMEM, "a walk that asks for the attributes");
+    TEST_EXPECT_EQ(list, -P9_E_NOMEM, "a listing");
     TEST_EXPECT_EQ(set, -P9_E_IO, "an op that is no look keeps EIO");
     TEST_ASSERT(walk[1] == 0 && stat[1] == 0 && open[1] == 0, "control: with memory each answers");
     TEST_ASSERT(live, "the session lives");

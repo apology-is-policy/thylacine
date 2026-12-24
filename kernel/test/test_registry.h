@@ -1636,6 +1636,7 @@ void test_stalk_union_walk_failure(void);
 void test_stalk_union_shortage_is_no_hole(void);
 void test_stalk_no_memory_is_no_miss(void);
 void test_stalk_guest_poll_at_the_share(void);
+void test_stalk_union_dissolved_at_the_share(void);
 void test_dev9p_no_memory_is_told(void);
 void test_stalk_walk_failure_on_the_rewalk(void);
 void test_stalk_spawn_reports_the_walk_reason(void);
