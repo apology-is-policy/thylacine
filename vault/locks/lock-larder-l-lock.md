@@ -6,7 +6,7 @@ kind: spin
 orders-before: [lock-buddy-zone, lock-kmem-cache]
 guards: "all three sub-cache arrays + hashes + the gen ring + the diagnostics counters of one p9_client's Larder"
 created: 2026-07-31
-updated: 2026-11-02
+updated: 2026-12-24
 ---
 ## Discipline
 
@@ -30,5 +30,7 @@ The serves deliberately COPY OUT under the hold (≤ 88 B attr, ≤ 4 KiB
 page, ≤ 128 KiB cached-open snapshot — bounded upstream) — the lock hold
 IS the buffer-lifetime argument (an invalidate/evict/destroy cannot free
 or rebind a buffer mid-copy). A pin-and-copy-outside-lock refinement must
-bring a #847-style refcount with it. Process-context only (no IRQ path
+bring a #847-style refcount with it. What else a hold may cost is bounded by three constants
+of larder.h (`LARDER_CHAIN_MAX`, `LARDER_CHANCES`, `LARDER_RANGE_FINDS`), since the reclaim of
+any process may wait for it; dropping a whole file is the one hold that grows with the cache. Process-context only (no IRQ path
 takes it).

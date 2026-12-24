@@ -24,7 +24,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -2643,8 +2643,11 @@ SYS_READ and SYS_WRITE stage a call past `SYS_RW_STACK` in a heap buffer charged
 (`sys_bounce_take`, `sys_bounce_give`). With none to be had they go on with 4 KiB of stack, a
 short op. One whose Dev keeps whole messages ([[sub-kernel-dev]]) answers `-T_E_NOMEM`, and any
 other goes on with the file that was asked rather than the number, which a peer thread may have
-pointed at a message file since. A write asks only when it is about to be shortened
-(`sys_pin_shortened`). A read past 4 KiB looks its file up before it stages, and stages at most
+pointed at a message file since. A call that may be shortened asks for a buffer that is there
+(`KP_NOWAIT`, [[sub-kernel-mm-phys]]): 128 KiB in pieces of 4 KiB is 32 calls, and each would
+ask the machine for its last try. A write does not know its file yet, so it asks that way
+first, and only a file of whole messages is asked for again with the last try
+(`sys_write_staged`). A read past 4 KiB looks its file up before it stages, and stages at most
 the Dev's largest message: the buffer is the caller's budget for as long as the read waits, and
 a reader that offers a long buffer to a channel would otherwise use the budget up asleep
 (`sys_hypha.a_read_holds_one_message`). SYS_PREAD and SYS_PWRITE do not ask: no seekable Dev keeps

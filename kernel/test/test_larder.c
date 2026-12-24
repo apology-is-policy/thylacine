@@ -651,6 +651,7 @@ void test_larder_page_bounded(void) {
     for (u32 i = 0; i < LARDER_PAGE_ENTRIES; i++)
         if (g_larder.page[i].valid) valid++;
     TEST_EXPECT_EQ(valid, (u32)LARDER_PAGE_ENTRIES, "page cache bounded at capacity");
+    TEST_ASSERT(larder_pages_whole_for_test(&g_larder), "and the full table is whole");
     TEST_ASSERT(g_larder.page_evictions >= 50ull, "evictions fired on overflow");
     u64 s0 = 0;
     TEST_ASSERT(larder_page_serve(&g_larder, 7, over - 1, 0, 64, 5, g_pgout, &s0) == 64u,
@@ -864,6 +865,7 @@ void test_larder_forget_full_page_table(void) {
     for (u32 k = 0; k < LARDER_PAGE_ENTRIES; k++)
         larder_page_install(&g_larder, larder_gen_snapshot(&g_larder), 9, k, 5, g_pgsrc, 64);
     TEST_EXPECT_EQ(g_larder.page_evictions, 0ull, "no live page was evicted");
+    TEST_ASSERT(larder_pages_whole_for_test(&g_larder), "and the table is whole");
     u64 s0 = 0;
     TEST_EXPECT_EQ(larder_page_serve(&g_larder, 9, 0, 0, 64, 5, g_pgout, &s0), 64u,
                    "the first refill survives");
@@ -1215,12 +1217,12 @@ void test_larder_own_pages_go_too(void) {
 }
 
 // One step holds spinlocks, so what it does has a bound: LARDER_GIVE_MAX pages, and
-// LARDER_GIVE_CHANCES of those read lately passed over. All the pages here are one file's.
+// LARDER_CHANCES of those read lately passed over. All the pages here are one file's.
 #define OS_LATE 100u
 #define OS_MORE 72u
 _Static_assert(OS_MORE >= LARDER_GIVE_MIN, "the second step takes what is asked");
 void test_larder_one_step_is_bounded(void) {
-    const u32 n = LARDER_GIVE_CHANCES + LARDER_GIVE_MAX + OS_LATE, ask = LARDER_GIVE_MAX + OS_MORE;
+    const u32 n = LARDER_CHANCES + LARDER_GIVE_MAX + OS_LATE, ask = LARDER_GIVE_MAX + OS_MORE;
     larder_reset();
     larder_use_pool(&g_larder);
     fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
@@ -1240,7 +1242,7 @@ void test_larder_one_step_is_bounded(void) {
     TEST_EXPECT_EQ(left, n - ask, "page for page");
     // The first step spends its chances and takes the next; the second passes over the late
     // ones and is back at those the first passed over.
-    TEST_EXPECT_EQ(looks, (u64)(LARDER_GIVE_CHANCES + LARDER_GIVE_MAX + OS_LATE + OS_MORE),
+    TEST_EXPECT_EQ(looks, (u64)(LARDER_CHANCES + LARDER_GIVE_MAX + OS_LATE + OS_MORE),
                    "in two steps, each within its bound");
     TEST_ASSERT(whole, "and the table is whole");
 }
@@ -1287,6 +1289,7 @@ void test_larder_full_pool_goes_on(void) {
     bool fresh  = has_page(1000), oldest = has_page(0);
     u32  bufs   = g_larder.page_bufs, slots = g_larder.page_used;
     u32  took   = press(GW_REST);
+    park += pool_filled();                       // a step gives more than was asked for
     put_page_in(&g_larder, 2000);
     bool again  = has_page(2000);
     u32  few    = g_larder.page_bufs;
@@ -1301,21 +1304,34 @@ void test_larder_full_pool_goes_on(void) {
 }
 
 // Fills, appends, drops, forgets and give-backs in an order nobody chose. Whatever is served
-// is what was put there last, what was dropped is gone, and the table stays whole.
+// is what was put there last, what was dropped is gone, and the table stays whole: with the
+// buckets as made, where no two keys meet, then with so few that all chains are shared, then
+// with so few that they are full.
 #define PW_FILES 3u
 #define PW_PAGES 48u
 #define PW_OPS   24000u
+#define PW_SHAPES 3u
 static u32 pw_next(u32 *s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
 void test_larder_page_table_stays_whole(void) {
     u16 (*at)[PW_PAGES] = test_scratch(PW_FILES * sizeof(*at));   // what each page holds, 0 = dropped
     if (!at) return;
-    u32 s = 20261224u, stale = 0, hits = 0, given = 0, broken = 0;
+    u32 s = 20261224u, stale = 0, hits = 0, roomy = 0, broken = 0;
     larder_reset();
     larder_use_pool(&g_larder);
     for (u32 i = 0; i < LARDER_PAGE_SIZE; i++) g_pgsrc[i] = 0;
     put_pages(1000, 2u * PW_FILES * PW_PAGES / 3u);  // all the room there will be: less than the keys
     u32 park = pool_filled();
-    for (u32 op = 1; op <= PW_OPS; op++) {
+    const u32 made[2] = { g_larder.page_nbuckets, g_larder.page_qnbuckets };
+    const u32 buckets[PW_SHAPES][2] = { { made[0], made[1] }, { 16, 2 }, { 2, 1 } };
+    for (u32 op = 0; op < PW_OPS; op++) {
+        if (op % (PW_OPS / PW_SHAPES) == 0) {
+            // Another shape, while nothing is chained.
+            larder_page_invalidate(&g_larder, 7);
+            for (u32 k = 0; k < PW_FILES; k++) larder_page_invalidate(&g_larder, 20 + k);
+            for (u32 k = 0; k < PW_FILES * PW_PAGES; k++) at[k / PW_PAGES][k % PW_PAGES] = 0;
+            g_larder.page_nbuckets  = buckets[op / (PW_OPS / PW_SHAPES)][0];
+            g_larder.page_qnbuckets = buckets[op / (PW_OPS / PW_SHAPES)][1];
+        }
         u32 r = pw_next(&s) % 100u, f = pw_next(&s) % PW_FILES, i = pw_next(&s) % PW_PAGES;
         u16 tag = (u16)(op % 65535u + 1u);
         g_pgsrc[0] = (u8)tag;
@@ -1344,13 +1360,129 @@ void test_larder_page_table_stays_whole(void) {
             for (u32 k = 0; k < PW_FILES * PW_PAGES; k++) at[k / PW_PAGES][k % PW_PAGES] = 0;
         } else if (r > 96 && capacity_charge(1, false)) {
             capacity_uncharge(1);                    // room for some fills again
-            given++;
+            roomy++;
         }
         if (op % 400u == 0) broken += !larder_pages_whole_for_test(&g_larder);
     }
+    broken += !larder_pages_whole_for_test(&g_larder);
     capacity_pool_unpark_for_test(park);
+    g_larder.page_nbuckets  = made[0];               // what the reset gives back
+    g_larder.page_qnbuckets = made[1];
     larder_reset();
-    TEST_ASSERT(hits > PW_OPS / 50u && given > PW_OPS / 200u, "premise: pages were served and given back");
+    TEST_ASSERT(hits > PW_OPS / 50u && roomy > PW_OPS / 200u, "premise: pages were served, and room was made");
     TEST_EXPECT_EQ(stale, 0u, "no page serves what it does not hold");
     TEST_EXPECT_EQ(broken, 0u, "and the table is whole all along");
+}
+
+// Keys that all fall into one bucket, as a server or a program can pick them: no chain grows
+// past its bound, the newest are kept, and only their own kind makes way.
+#define CB_KEYS (3u * LARDER_CHAIN_MAX)
+static u32 cb_there(char *name, bool newest) {
+    u32 there = 0;
+    for (u32 k = newest ? CB_KEYS - LARDER_CHAIN_MAX : 0; k < (newest ? CB_KEYS : CB_KEYS - LARDER_CHAIN_MAX); k++) {
+        struct t_stat st;
+        u64 seq = 0, child = 0;
+        name[0] = (char)('0' + k);
+        there += larder_attr_serve(&g_larder, 100 + k, &st, &seq);
+        there += larder_dentry_lookup(&g_larder, 1, name, 1, &child) && child == 100 + k;
+        there += has_page(k);
+    }
+    return there;
+}
+void test_larder_a_chain_is_bounded(void) {
+    char name[1] = { 'x' };
+    larder_reset();
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
+    struct t_stat st = mk_stat(0644);
+    u64 seq = larder_gen_snapshot(&g_larder);
+    larder_attr_install(&g_larder, seq, 99, 1, &st, NULL);
+    larder_dentry_install(&g_larder, seq, 1, name, 1, 99, false);
+    put_page_in(&g_larder, 0);
+    larder_attr_invalidate(&g_larder, 99);
+    larder_dentry_invalidate_name(&g_larder, 1, name, 1);
+    larder_page_invalidate(&g_larder, 7);
+    const u32 made[3] = { g_larder.attr_nbuckets, g_larder.dentry_nbuckets, g_larder.page_nbuckets };
+    g_larder.attr_nbuckets = g_larder.dentry_nbuckets = g_larder.page_nbuckets = 1;
+    for (u32 k = 0; k < CB_KEYS; k++) {
+        name[0] = (char)('0' + k);
+        seq = larder_gen_snapshot(&g_larder);
+        larder_attr_install(&g_larder, seq, 100 + k, 1, &st, NULL);
+        larder_dentry_install(&g_larder, seq, 1, name, 1, 100 + k, false);
+        put_page_in(&g_larder, k);
+    }
+    u32 len[3] = { 0, 0, 0 };
+    for (s32 si = g_larder.attr_hash[0]; si != -1; si = g_larder.attr[si].hnext) len[0]++;
+    for (s32 si = g_larder.dentry_hash[0]; si != -1; si = g_larder.dentry[si].hnext) len[1]++;
+    for (s32 si = g_larder.page_hash[0]; si != -1; si = g_larder.page[si].hnext) len[2]++;
+    u32  newest = cb_there(name, true), older = cb_there(name, false);
+    u64  gone   = g_larder.attr_evictions + g_larder.dentry_evictions + g_larder.page_evictions;
+    bool whole  = larder_pages_whole_for_test(&g_larder);
+    g_larder.attr_nbuckets   = made[0];              // what the reset gives back
+    g_larder.dentry_nbuckets = made[1];
+    g_larder.page_nbuckets   = made[2];
+    larder_reset();
+    TEST_EXPECT_EQ(len[0], LARDER_CHAIN_MAX, "attributes: one chain, and no longer than its bound");
+    TEST_EXPECT_EQ(len[1], LARDER_CHAIN_MAX, "names: the same");
+    TEST_EXPECT_EQ(len[2], LARDER_CHAIN_MAX, "pages: the same");
+    TEST_EXPECT_EQ(newest, 3u * LARDER_CHAIN_MAX, "the newest of each are served");
+    TEST_EXPECT_EQ(older, 0u, "the older went");
+    TEST_EXPECT_EQ(gone, (u64)(3u * (CB_KEYS - LARDER_CHAIN_MAX)), "one for each that came");
+    TEST_ASSERT(whole, "and the page table is whole");
+}
+
+// A write of a few pages, and the page that leaves, cost the same however much of the file is
+// cached: neither looks at the file's chain, whose head is hidden from them here.
+void test_larder_a_write_finds_its_pages(void) {
+    enum { N = 200, FIRST = 90, LAST = 92 };
+    larder_reset();
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
+    put_pages(0, N);
+    s32 *head = NULL;
+    for (u32 b = 0; b < g_larder.page_qnbuckets; b++)
+        if (g_larder.page_qhash[b] != -1) head = &g_larder.page_qhash[b];
+    s32 si = head ? *head : -1;
+    if (head) *head = -1;
+    larder_page_invalidate_range(&g_larder, 7, FIRST, LAST);
+    if (head) *head = si;
+    bool whole = larder_pages_whole_for_test(&g_larder);
+    u64  gone  = LAST - FIRST + 1 - pages_there(FIRST, LAST - FIRST + 1), rest = pages_there(0, N);
+    larder_page_invalidate_range(&g_larder, 7, 10, 10 + LARDER_RANGE_FINDS);
+    u64  wide  = pages_there(0, N);
+    larder_reset();
+    TEST_ASSERT(si != -1, "control: the file has a chain");
+    TEST_EXPECT_EQ(gone, (u64)(LAST - FIRST + 1), "the pages written are gone");
+    TEST_ASSERT(whole, "and out of both chains");
+    TEST_EXPECT_EQ(rest, (u64)(N - (LAST - FIRST + 1)), "the others stay");
+    TEST_EXPECT_EQ(wide, rest - (LARDER_RANGE_FINDS + 1u), "a range too wide for that goes too, and no more");
+}
+
+// A full table where everything was just used: one more entry looks at so many and takes the
+// next, in each of the three. Looking for one that nobody used would go round all of it.
+static void eb_put(u32 k) {
+    struct t_stat st = mk_stat(0644);
+    char name[2] = { (char)('0' + k % 64u), (char)('0' + k / 64u) };
+    u64  seq = larder_gen_snapshot(&g_larder);
+    if (k <= LARDER_ATTR_ENTRIES)   larder_attr_install(&g_larder, seq, 100 + k, 1, &st, NULL);
+    if (k <= LARDER_DENTRY_ENTRIES) larder_dentry_install(&g_larder, seq, 1, name, 2, 100 + k, false);
+    put_page_in(&g_larder, k);
+}
+static u32 eb_there(u32 k) {
+    struct t_stat st;
+    char name[2] = { (char)('0' + k % 64u), (char)('0' + k / 64u) };
+    u64  seq = 0, child = 0;
+    return (larder_attr_serve(&g_larder, 100 + k, &st, &seq) ? 1u : 0u) +
+           (larder_dentry_lookup(&g_larder, 1, name, 2, &child) ? 2u : 0u) + (has_page(k) ? 4u : 0u);
+}
+void test_larder_an_eviction_is_bounded(void) {
+    _Static_assert(LARDER_CHANCES < LARDER_ATTR_ENTRIES && LARDER_ATTR_ENTRIES <= 64u * 64u &&
+                   LARDER_DENTRY_ENTRIES == LARDER_ATTR_ENTRIES, "two letters name every key");
+    larder_reset();
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
+    for (u32 k = 0; k <= LARDER_PAGE_ENTRIES; k++) eb_put(k);
+    u64 gone[3] = { g_larder.attr_evictions, g_larder.dentry_evictions, g_larder.page_evictions };
+    u32 first = eb_there(0), passed = eb_there(LARDER_CHANCES - 1u), taken = eb_there(LARDER_CHANCES);
+    larder_reset();
+    TEST_ASSERT(gone[0] == 1 && gone[1] == 1 && gone[2] == 1, "control: one more than fits, in each");
+    TEST_ASSERT(first == 7u && passed == 7u, "those it passed over stay");
+    TEST_EXPECT_EQ(taken, 0u, "and the next one went");
 }

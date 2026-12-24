@@ -171,10 +171,11 @@ generalized at the FID-LIFECYCLE re-size): a HEAP entry array lazily
 allocated on the first install (a non-cacheable client — netd — allocates
 NOTHING), a chained hash (pow2 buckets ≈ 2×cap, intrusive `hnext`), a
 free-cursor for the fill phase, and CLOCK second-chance eviction once
-full (`ref` set on serve/install; the hand clears-and-advances; bounded
-2×cap with a take-current fallback). The install slot chooser is
-overwrite-existing (revalidate-by-overwrite, key/bucket kept) > free
-cursor > CLOCK victim (unlinked from its OLD key's bucket before the
+full (`ref` set on serve/install; the hand clears-and-advances, at most
+`LARDER_CHANCES` times in one hold, then takes the next slot whatever its bit
+says). The install slot chooser is
+overwrite-existing (revalidate-by-overwrite, key/bucket kept) > the oldest slot of
+a full chain > free cursor > CLOCK victim (unlinked from its OLD key's bucket before the
 re-key, all under one lock hold — no serve can observe a
 linked-but-wrong-key intermediate). The page cache has two lists beside its hashes, both
 through one field of the entry (`bnext`): the slots with a buffer stand in a ring, which is
@@ -187,12 +188,24 @@ index invariant: **a valid slot is linked in the bucket of its CURRENT key** —
 pages, **a slot is in both `page_hash` and `page_qhash` when it is `valid` and in neither
 when it is not** (`page_link_locked`, `page_unlink_locked`).
 
-**A page leaves its chains in constant time** (2026-12-24, audit round 11, F1). Both page
+**What one hold of `l->lock` may cost is bounded** (2026-12-24, audit round 12, F3 and F4).
+Every walk through the mount waits for that lock, and so does the pool's reclaim, which may
+come from any process. So no cost may follow from what a server, a program or a file's size
+puts into the tables. A key's hash chain holds at most `LARDER_CHAIN_MAX` (16) slots: a key
+whose chain is full takes its oldest slot. At half load honest keys do not get there, and who
+picks `qid.path`s or names that collide drives out their own entries (before, 4,096 of them in
+one chain made a 16-part walk hold the lock for milliseconds). A write drops its pages by key,
+up to `LARDER_RANGE_FINDS`, and does not walk the file's chain. The hand's step is bounded as
+above. What is left: dropping a whole file unlinks each of its cached pages in one hold, up to
+32,768.
+
+**A page leaves its chains in constant time** (2026-12-24, audit round 11, F1). Measured on
+the Pi (Cortex-A72) with a file read in order: 2.6 µs to cache a page until the table was
+full, and 431 µs for each page after that with the singly linked chain. Both page
 chains have back links (`hprev`, `qprev`). A file's pages are all in one `page_qhash` chain,
 newest first, and the CLOCK takes the oldest, so the unlink of a singly linked chain walked
 the whole file for each page: some 32,000 steps for every page of a file past the cap, and 32
-to 128 such walks in one reclaim, under two spinlocks and the faulter's. A server that picks
-`qid.path` to collide can still make a find walk, in its own session. The entry stays at 64
+to 128 such walks in one reclaim, under two spinlocks and the faulter's. The entry stays at 64
 bytes, for the table is one 2 MiB block: a buffer is kept as its page's number (`pfn1`),
 `valid_len` has 16 bits and the flags are bits.
 
@@ -389,7 +402,7 @@ One call holds `g_pooled_lock` and one `l->lock`, often with interrupts masked (
 fault), so what it does is bounded. It compares the sessions on the list, which join it with
 their first page and so have each paid for a page table, some 2.6 MiB. It takes 32 pages at
 least, so that a run of single-page demands does not compare them each time (from the
-fullest, and where that one has fewer, from the others as they come), and 128 at most; the pool asks again while it is short, and the locks are let go
+fullest, and where that one has fewer, from the others that hold any, as they come), and 128 at most; the pool asks again while it is short, and the locks are let go
 between. In a session it passes over 1,024 pages that were read, then takes read ones too. The first
 version walked the table by index: a session read while the pool was full had used every slot
 and held no page, and one page taken back cost up to 65,536 looks (audit round 10, F1).
@@ -401,10 +414,14 @@ Witnesses: `larder.a_users_is_user_memory`, `larder.gives_way`, `larder.most_giv
 `larder.refused_fills_cost_nothing` and `one_step_is_bounded` (which count the looks),
 `few_each`, `own_pages_go_too` (a session that only writes), `full_pool_goes_on`,
 `page_table_stays_whole` (random fills, drops, forgets and give-backs, with
-`larder_pages_whole_for_test` over the chains, the ring and the free list),
+`larder_pages_whole_for_test` over the chains, the ring and the free list; three times, with
+the buckets as made, then with so few that keys share chains, then that chains are full),
+`a_chain_is_bounded` (all three caches), `a_write_finds_its_pages` (with the head of the file's
+chain hidden, so neither the find nor the unlink can have walked it), `an_eviction_is_bounded`,
 `sys_attach_9p.whose_cache`, `9p_srvconn_transport.whose_cache` (all four pairs of ends, and
 both marks).
-No test shows the order of a table's blocks, nor that a fill of a system session asks with
+No test shows the order of a table's blocks, nor that a reclaim leaves the lock of a session
+without pages alone, nor that a fill of a system session asks with
 `KP_NOWAIT`.
 
 ## Error paths

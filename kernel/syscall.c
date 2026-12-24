@@ -1804,7 +1804,7 @@ static s64 waterhole_resize_for_proc(struct Proc *p, struct Spoor *c, u64 old, u
 // aggregable and buddy-fragmenting. Charge before the kmalloc, uncharge
 // at the free on every path; over-budget ops degrade to the stack tier
 // (a short op -- correct, never failed; on a file that keeps whole messages it
-// fails instead, sys_pin_shortened). PRINCIPAL_SYSTEM is exempt (the
+// fails instead, sys_write_staged). PRINCIPAL_SYSTEM is exempt (the
 // TCB pattern shared with page/thread/child caps); charge and uncharge
 // gate on the same predicate, so the counter stays balanced.
 static bool sys_bounce_charge(struct Proc *p, u64 n) {
@@ -1825,9 +1825,11 @@ static void sys_bounce_uncharge(struct Proc *p, u64 n) {
 
 // The heap tier: `n` charged bytes, or NULL when the budget or the heap has
 // none. sys_bounce_give takes the same `n`, and NULL for "none was taken".
-static void *sys_bounce_take(struct Proc *p, u64 n) {
+// `shortens`: the call can move less instead, so a heap without such a block says
+// so at once. One bulk call is many short ones then, and each asks again.
+static void *sys_bounce_take(struct Proc *p, u64 n, bool shortens) {
     if (!sys_bounce_charge(p, n)) return NULL;
-    void *b = kmalloc(n, 0);
+    void *b = kmalloc(n, shortens ? KP_NOWAIT : 0);
     if (!b) sys_bounce_uncharge(p, n);
     return b;
 }
@@ -1911,21 +1913,6 @@ static struct Spoor *sys_lookup_rw_handle(struct Proc *p, hidx_t h,
                                           rights_t required) {
     struct rw_file f;
     return sys_lookup_rw_file(p, h, required, &f) ? f.c : NULL;
-}
-
-// The file of a write about to be shortened to the stack tier for want of a
-// kernel buffer. A file that keeps whole messages refuses: -T_E_NOMEM, nothing
-// moved (dev.h whole_messages). The caller goes on with the file answered in *f
-// and not with `h`, which a peer thread may have pointed at another file since.
-// Ref-held, as sys_lookup_rw_handle's; false with the answer in *err.
-static bool sys_pin_shortened(struct Proc *p, hidx_t h, struct rw_file *f, s64 *err) {
-    if (!sys_lookup_rw_file(p, h, RIGHT_WRITE, f)) { *err = -T_E_BADF; return false; }
-    if (f->c->dev && f->c->dev->whole_messages) {
-        spoor_clunk(f->c);
-        *err = -T_E_NOMEM;
-        return false;
-    }
-    return true;
 }
 
 // Common user-VA range check (NULL / overflow / past UACCESS bound).
@@ -2159,19 +2146,21 @@ static s64 sys_write_staged(struct Proc *p, hidx_t h, struct Spoor *via,
     struct rw_file f = { .c = via, .nowait = false };
     bool pinned = false;
     if (len > SYS_RW_STACK) {
-        heap_scratch = sys_bounce_take(p, len);
-        if (heap_scratch) {
-            scratch = heap_scratch;
-        } else {
-            if (via) {
-                if (via->dev && via->dev->whole_messages) return -T_E_NOMEM;
-            } else {
-                s64 err;
-                pinned = sys_pin_shortened(p, h, &f, &err);
-                if (!pinned) return err;
+        heap_scratch = sys_bounce_take(p, len, /*shortens=*/true);
+        if (!heap_scratch) {
+            // Whether it may be shortened is the file's to say (dev.h whole_messages), and
+            // the call goes on with the file that said it: a peer thread may point `h` at
+            // another one meanwhile.
+            if (!via && !sys_lookup_rw_file(p, h, RIGHT_WRITE, &f)) return -T_E_BADF;
+            pinned = !via;
+            if (!f.c->dev || !f.c->dev->whole_messages) {
+                len = SYS_RW_STACK;
+            } else if (!(heap_scratch = sys_bounce_take(p, len, false))) {
+                if (pinned) spoor_clunk(f.c);
+                return -T_E_NOMEM;
             }
-            len = SYS_RW_STACK;
         }
+        if (heap_scratch) scratch = heap_scratch;
     }
     // #100 (ER-3): a copy-in fault is EFAULT. This is the arm that actually
     // fires on a genuinely unmapped page -- sys_validate_user_buf above is only
@@ -2297,7 +2286,7 @@ static s64 sys_read_handler(u64 hraw, u64 buf_va, u64 len) {
         // of messages it is no larger than one of them can be.
         u32 message = pinned.c->dev ? pinned.c->dev->whole_messages : 0;
         if (message && len > message) len = message;
-        heap_scratch = sys_bounce_take(p, len);
+        heap_scratch = sys_bounce_take(p, len, /*shortens=*/!message);
         if (heap_scratch) {
             scratch = heap_scratch;
         } else if (message) {
@@ -2347,7 +2336,7 @@ static s64 sys_pread_in(struct Proc *p, u64 hraw, u64 buf_va, u64 len,
     u8 *scratch = stack_scratch;
     void *heap_scratch = NULL;
     if (len > SYS_RW_STACK) {
-        heap_scratch = sys_bounce_take(p, len);
+        heap_scratch = sys_bounce_take(p, len, /*shortens=*/true);
         if (heap_scratch) scratch = heap_scratch;
         else              len = SYS_RW_STACK;
     }
@@ -2373,7 +2362,7 @@ static s64 sys_pwrite_in(struct Proc *p, u64 hraw, u64 buf_va, u64 len,
     u8 *scratch = stack_scratch;
     void *heap_scratch = NULL;
     if (len > SYS_RW_STACK) {
-        heap_scratch = sys_bounce_take(p, len);
+        heap_scratch = sys_bounce_take(p, len, /*shortens=*/true);
         if (heap_scratch) scratch = heap_scratch;
         else              len = SYS_RW_STACK;
     }
@@ -15360,7 +15349,7 @@ static s64 viv_iov_transfer(u64 fd, u64 iov_va, u32 count, u64 total, bool gathe
     u64   asked   = total < SYS_RW_MAX ? total : SYS_RW_MAX;
     u32   message = c->dev ? c->dev->whole_messages : 0;
     if (!gather && message && asked > message) asked = message;     // see sys_read_handler
-    void *heap    = asked > SYS_RW_STACK ? sys_bounce_take(p, asked) : NULL;
+    void *heap    = asked > SYS_RW_STACK ? sys_bounce_take(p, asked, !message) : NULL;
     if (heap) {
         scratch = heap;
         room    = asked;

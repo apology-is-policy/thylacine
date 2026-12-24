@@ -238,12 +238,22 @@ struct larder_page_ent {
 _Static_assert(sizeof(struct larder_page_ent) == 64, "the page table is one 2 MiB block");
 
 // What one reclaim takes (larder_reclaim): at least the first, so that a run of single pages
-// does not compare the sessions each time; at most the second, for it holds spinlocks; and in
-// a session it passes over this many pages that were read since the hand last came by, then
-// takes those too.
+// does not compare the sessions each time; at most the second, for it holds spinlocks.
 #define LARDER_GIVE_MIN      32u
 #define LARDER_GIVE_MAX      128u
-#define LARDER_GIVE_CHANCES  1024u
+
+// What one hold of l->lock may cost, whatever a server, a program or a file's size makes of
+// the tables; every walk through the mount waits for that lock, and so does the reclaim.
+// - The hand of a CLOCK passes over this many entries used since it last came by, then takes
+//   the next, used or not.
+#define LARDER_CHANCES       1024u
+// - No hash chain of a key grows longer: a key whose chain is full takes its oldest slot. At
+//   half load honest keys do not meet (16 to a bucket: less than one in 10^18), and who picks
+//   keys that collide drives out their own.
+#define LARDER_CHAIN_MAX     16u
+// - A write's pages are looked up one by one, up to this many (a write is one message, 33
+//   pages at most). Only a wider range walks the file's chain, as a whole file's does.
+#define LARDER_RANGE_FINDS   64u
 
 struct larder {
     spin_lock_t               lock;       // dedicated near-leaf; never held across an RPC

@@ -9,7 +9,7 @@ guarded-by: [inv-i32]
 validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
 locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
-updated: 2026-11-12
+updated: 2026-12-24
 ---
 
 ## Shared-memory accounting review
@@ -160,8 +160,9 @@ The last try costs up to 32 frees for each CPU, and the peers their fast path wh
 lasts. A caller that has another way does not ask for it (`KP_NOWAIT`): a Larder's fills
 ([[sub-kernel-larder]]), the staging buffer of a file fault, which falls back to a page
 at a time, and in [[sub-kernel-ninep-dev9p]] the write-behind buffer (asked for under its
-spinlock) and a cached open's snapshot. The bounce buffer of a large read or write does ask
-for it: a call on a hypha cannot be shortened, so there a refusal is the program's `ENOMEM`.
+spinlock) and a cached open's snapshot, and the bounce buffer of a read or write that may be
+shortened ([[sub-kernel-syscall-dispatch]]). One on a hypha may not, so its buffer is worth the
+last try: there a refusal is the program's `ENOMEM`.
 A kernel thread preempted inside its last try leaves every magazine off until it runs again,
 which costs speed alone. Witnesses: `phys.parked_blocks_come_back`, and for the race the host model
 ([[gate-magazines-tsan]]), whose zone has no page more than its owners can hold.
