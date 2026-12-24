@@ -1146,6 +1146,7 @@ void test_spawn_env_block_parse(void);
 void test_spawn_env_install_refills(void);
 void test_spawn_env_child_gets_block(void);
 void test_spawn_env_refusals(void);
+void test_spawn_env_copies_are_counted_on_the_proc(void);
 void test_spawn_env_account_tail(void);
 void test_spawn_root_a_directory(void);
 void test_spawn_root_none(void);

@@ -78,7 +78,9 @@ carrying a window of at most one per concurrently-spawning CPU.
 `bounce_bytes` (the transient byte-I/O staging heap) is an I-32-shaped sixth
 axis with a softer failure mode: past it the transfer is staged in the user pool.
 
-`call_pages` counts that, with the arrays of a long poll: the pool pages a Proc's calls
+`call_pages` counts that, with the arrays of a long poll and what a spawn or an exec
+copies of its caller's (arguments, environment, directory) before it looks the program
+up: the pool pages a Proc's calls
 hold while they sleep (`proc_call_alloc` / `proc_call_free`, the only way a call takes
 any), at most the Proc's `page_budget`. Until 2026-12-24 they were counted on nobody, so
 a Proc confined to 16 MiB could hold 128 KiB for each of its threads asleep in a read, half

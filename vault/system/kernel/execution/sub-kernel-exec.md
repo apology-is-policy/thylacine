@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md", "docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-03
-updated: 2026-11-04
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -46,7 +46,7 @@ count:
 | `exec_setup_with_argv` | same, plus argv | the Proc | nothing today |
 | `exec_setup_from_spoor` | a pinned file, header only | the Proc | every `SYS_SPAWN_*` |
 | `exec_load_into` | a pinned file, header only | **a detached address space** | `execve` |
-| `exec_stage_env` | the caller's own environment | a kernel buffer | `execve`'s native front end |
+| `exec_stage_env` | the caller's own environment | call pages of that Proc, as long as the environment ([[inv-i32]]) | `execve`'s native front end and every spawn thunk |
 
 The fourth is the fork arc's addition and it is what closed the
 replace-in-place seam — see Mechanism. The fifth is not a loader at all: it

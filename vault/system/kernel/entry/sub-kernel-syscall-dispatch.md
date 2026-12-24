@@ -925,16 +925,16 @@ and the thread tail's 8 when their bits are set. It checks the fields before it
 allocates anything: an unreadable tail is `T_E_FAULT`, a nonzero `env_flags`
 -1 (the unknown-bits rule), an `env_len` past `SYS_SPAWN_ENV_DATA_MAX`
 `T_E_2BIG`, a block that is not user memory `T_E_FAULT`. After the cwd copy it
-copies the records once into a kmalloc'd buffer, and nothing reads the user
+copies the records once into pages of the call, and nothing reads the user
 block again, so a peer thread rewriting it cannot change a record between the
 check and the use. The gate site is now `sys_spawn_full_argv_env_for_proc`
 (`sys_spawn_full_argv_cwd_for_proc` became the kernel-test wrapper with no
-environment). After every gate and the cwd it builds the child's environment
-with `env_from_block` ([[sub-kernel-content]]), so a malformed block fails the
-spawn with that errno before any child exists. The body hands the built group
+environment). After every gate, the cwd and the lookup of the program the body
+builds the child's environment with `env_from_block` ([[sub-kernel-content]]), so a malformed block fails the
+spawn with that errno before any child exists. It hands the built group
 to the child in the spawn args and forks with `RFCENVG`, so the child is born
 with no environment rather than a copy of the spawner's; a refused spawn
-returns the group to the gate site, which frees it. A static assert pins the
+frees the group. A static assert pins the
 offset arithmetic to the cwd and thread tails, so a tail on another lower bit
 fails the build until the handler counts it. The thunk installs it first, before the cwd and before
 `exec_setup_from_spoor` projects `/env` onto the new stack: an install cannot
@@ -1313,7 +1313,12 @@ the Proc's call pages (`proc_call_alloc`, [[inv-i32]]) and refused past its
 `page_budget`. The trusted boot chain is exempt from both.
 
 `struct pollfds`, a long poll's copy of the caller's entries, and the guest's two arrays
-in `viv_poll_translated` are call pages too.
+in `viv_poll_translated` are call pages too. So is what `SYS_SPAWN_FULL_ARGV`,
+`SYS_EXECVE` and a Linux `execve` copy of their caller's (`struct call_copy`): they hold it
+while they look the program up, which a file server of the caller's own can make last for
+ever. Until 2026-12-24 it came from the kernel heap and was counted on nobody, up to
+100 KiB a thread. The child's environment is built only after that lookup, and the
+argument block the child takes along is the user pool's, one a child.
 
 What happens when neither has room depends on the file. A file's step may be
 smaller, so it goes on with the 4 KiB of the frame. A message's

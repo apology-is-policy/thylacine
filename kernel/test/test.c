@@ -4526,6 +4526,7 @@ struct test_case g_tests[] = {
     { "spawn_env.install_refills",             test_spawn_env_install_refills,             false, NULL },
     { "spawn_env.child_gets_block",            test_spawn_env_child_gets_block,            false, NULL },
     { "spawn_env.refusals",                    test_spawn_env_refusals,                    false, NULL },
+    { "spawn_env.copies_are_counted_on_the_proc", test_spawn_env_copies_are_counted_on_the_proc, false, NULL },
     { "spawn_env.account_tail",                test_spawn_env_account_tail,                false, NULL },
     { "spawn_root.a_directory",                test_spawn_root_a_directory,                false, NULL },
     { "spawn_root.none",                       test_spawn_root_none,                       false, NULL },

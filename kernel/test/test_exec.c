@@ -1007,7 +1007,14 @@ void test_exec_stage_env_bounds(void) {
     TEST_EXPECT_EQ((u64)len, 4ull, "\"K=v\\0\" is four bytes");
     TEST_EXPECT_EQ((u64)count, 1ull, "one record");
     TEST_EXPECT_EQ((u64)d[3], 0ull, "the block ends in a NUL");
-    kfree(d);
+    TEST_EXPECT_EQ(p->call_pages, 1u, "and is one page of the call's");
+    proc_call_free(p, d, len);
+    TEST_EXPECT_EQ(p->call_pages, 0u, "until it is given back");
+    const u32 whole = p->page_budget;
+    p->page_budget = 0;
+    TEST_EXPECT_EQ(exec_stage_env(p, &d, &len, &count), -(int)T_E_NOMEM, "past the budget there is none");
+    p->page_budget = whole;
+    TEST_ASSERT(d == NULL && p->call_pages == 0u, "and nothing is held");
 
     // Now overflow it. Nine values of ENV_VALUE_MAX bytes is ~36 KiB of
     // records against a 32 KiB bound.

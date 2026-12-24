@@ -1853,6 +1853,30 @@ static void sys_stage_drop(struct Proc *p, struct sys_stage *st) {
     sys_bounce_uncharge(p, st->size);
 }
 
+// Bytes of its caller's that a call keeps while it sleeps past them, as a spawn or an
+// exec does while it looks its program up: call pages of the Proc. `size` is what was
+// taken, whatever of it is used.
+struct call_copy {
+    char  *at;
+    size_t size;
+};
+
+static void call_copy_drop(struct Proc *p, struct call_copy *c) {
+    proc_call_free(p, c->at, c->size);
+    c->at = NULL;
+}
+
+// `len` bytes from the caller's `va`, and room for `more` after them. 0, or -errno with
+// nothing held.
+static s64 call_copy_in(struct Proc *p, struct call_copy *c, u64 va, u64 len, size_t more) {
+    c->size = (size_t)len + more;
+    c->at   = proc_call_alloc(p, c->size);
+    if (!c->at)                                      return -(s64)T_E_NOMEM;
+    if (uaccess_copy_in(c->at, va, len) == 0)        return 0;
+    call_copy_drop(p, c);
+    return -(s64)T_E_FAULT;
+}
+
 // The caller's side of a staged transfer: the buffer at `va`, or, with iovcnt set,
 // the entries of the vector whose array is there; from `skip` bytes into it on.
 struct sys_user {
@@ -5575,7 +5599,7 @@ static s64 sys_fsync_handler(u64 fd_raw, u64 datasync_raw) {
 // one and the next page would pass over a name. `out` is filled with whole dirents up to
 // `want`; the return is the byte count (> 0), 0 at end-of-directory, or the reason it
 // ended with nothing.
-enum { UNION_RD_TMP = 2048 };   // per-member read batch (kmalloc, off-stack)
+enum { UNION_RD_TMP = 2048 };   // per-member read batch (a call page, off-stack)
 
 // `p` is the resolving Proc (its Territory holds the union's mount table);
 // spoor_readdir_run passes current_thread()->proc. Visible to the tests so the merge /
@@ -5595,7 +5619,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     const struct union_member *members = snap->m;
     int                  nmembers = snap->n;
 
-    u8 *tmp = kmalloc(UNION_RD_TMP, 0);
+    u8 *tmp = proc_call_alloc(p, UNION_RD_TMP);
     if (!tmp)                                        return -T_E_NOMEM;
 
     u64  idx    = 0;      // 0-based index into the merged-dedup sequence
@@ -5667,7 +5691,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
         }
     }
 
-    kfree(tmp);
+    proc_call_free(p, tmp, UNION_RD_TMP);
     // members[] are the fd-owned opened snapshot (borrowed) -- NOT clunked here.
     // `full` with nothing emitted means the FIRST eligible entry did not fit in
     // `want` -- report EINVAL ("buffer can't hold one record", the getdents64
@@ -11563,8 +11587,9 @@ static void sys_spawn_full_argv_thunk(void *arg) {
 // Internal: the unified spawn-with-argv body. Mirrors sys_spawn_full_with_
 // perms_for_proc but threads argv through; perm_flags MUST be vetted by
 // the caller (gate-checks console-attachment before passing nonzero).
-// `env` (a detached Env, or NULL) passes to the child only when this returns a
-// pid; on any refusal the caller still owns it.
+// With `env_set` the child's environment is built from env_block's env_len bytes, once
+// the lookup of the program is over: that may sleep for as long as a file server likes,
+// and an Env is counted on nobody.
 static int sys_spawn_full_argv_with_perms_for_proc(
         struct Proc *p,
         const char *name, size_t name_len,
@@ -11574,7 +11599,8 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         u32 eff_budget, u32 eff_threads,
         const struct spawn_identity *id,
         const struct spawn_allowance *want_allowance,
-        u32 pheno_flags, u32 debug_flags, const char *cwd, struct Env *env,
+        u32 pheno_flags, u32 debug_flags, const char *cwd,
+        bool env_set, const char *env_block, u32 env_len,
         struct MemoryAccount *account, bool root_set, struct Spoor *root,
         const struct proc_birth_job *job) {
     if (!p)                                            return -1;
@@ -11623,14 +11649,14 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     struct Spoor *exe = NULL;
     int exe_err = 0;
     if (cwd && name[0] != '/') {
-        char *jbuf = kmalloc(SYS_OPEN_PATH_MAX + 1u, 0);
+        char *jbuf = proc_call_alloc(p, SYS_OPEN_PATH_MAX + 1u);
         int jl = jbuf ? cwd_join(cwd, name, (u64)name_len, jbuf, SYS_OPEN_PATH_MAX + 1u) : -1;
         if (jl > 0)
             exe = exec_resolve_from_namespace_ex(p, jbuf, (size_t)jl,
                                                  &exe_size, &exe_pheno_linux, &exe_err);
         else
             exe_err = jbuf ? T_E_INVAL : T_E_NOMEM;
-        if (jbuf) kfree(jbuf);
+        proc_call_free(p, jbuf, SYS_OPEN_PATH_MAX + 1u);
     } else {
         exe = exec_resolve_from_namespace_ex(p, name, name_len,
                                              &exe_size, &exe_pheno_linux, &exe_err);
@@ -11645,13 +11671,25 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         return image_rc;
     }
 
+    struct Env *env = NULL;
+    if (env_set) {
+        int eerr = 0;
+        env = env_from_block(env_block, env_len, &eerr);
+        if (!env) {
+            spoor_clunk(exe);
+            return eerr;
+        }
+    }
+
     // Kernel-side argv copy. Lifetime: owned by the spawn_args struct
     // until the thunk's exec_setup_from_spoor consumes it. Free-on-error
-    // paths handle every interleaving below.
+    // paths handle every interleaving below. The user pool's, one a child: it
+    // outlives this call, so it is none of the call's pages.
     char *argv_data_copy = NULL;
     if (argv_data_len > 0) {
-        argv_data_copy = kmalloc(argv_data_len, 0);
+        argv_data_copy = kmalloc_user(argv_data_len, proc_resource_exempt(p));
         if (!argv_data_copy) {
+            env_discard(env);
             spoor_clunk(exe);
             return -1;
         }
@@ -11660,6 +11698,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
 
     struct spawn_full_argv_args *sa = kmalloc(sizeof(*sa), KP_ZERO);
     if (!sa) {
+        env_discard(env);
         if (argv_data_copy) kfree(argv_data_copy);
         spoor_clunk(exe);
         return -1;
@@ -11714,6 +11753,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
     };
     int pid = rfork_spawn_under(rf, sys_spawn_full_argv_thunk, sa, cap_mask, &birth);
     if (pid < 0) {
+        env_discard(env);  // a refused spawn never reached the child
         kfree(sa);
         if (argv_data_copy) kfree(argv_data_copy);
         spoor_clunk(exe);
@@ -11744,9 +11784,9 @@ static int sys_spawn_full_argv_with_perms_for_proc(
 // (sys_dir_landed_name) and leaves nothing to reap.
 //
 // `env_block` (kernel memory, `env_len` bytes) is the SPAWN_EXT_ENV tail's
-// records when `env_set`; the child's environment is built from it here, after
-// the cwd, and a malformed or oversized block answers env_from_block's errno and
-// leaves nothing to reap. `env_set` false: the child keeps rfork's copy. `account`
+// records when `env_set`; the child's environment is built from it after the cwd
+// and the program, and a malformed or oversized block answers env_from_block's errno
+// and leaves nothing to reap. `env_set` false: the child keeps rfork's copy. `account`
 // is what the SPAWN_EXT_ACCOUNT tail named, held by the caller across this call;
 // NULL: the spawner's. `root_set` is the SPAWN_EXT_ROOT tail: the child's root is
 // `root`, a directory the caller holds across this call, or NULL for none. `job` is the
@@ -11834,32 +11874,24 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         eff_id = &id;
     }
 
+    if (env_set && env_len > SYS_SPAWN_ENV_DATA_MAX)   return -(int)T_E_2BIG;
+
     // One block holds the join scratch and the landed name.
+    const size_t cwd_room = 2u * (SYS_OPEN_PATH_MAX + 1u);
     char *cwd_buf = NULL;
     const char *landed = NULL;
     if (cwd) {
-        cwd_buf = kmalloc(2u * (SYS_OPEN_PATH_MAX + 1u), 0);
+        cwd_buf = proc_call_alloc(p, cwd_room);
         if (!cwd_buf)                                  return -(int)T_E_NOMEM;
         char *name_out = cwd_buf + SYS_OPEN_PATH_MAX + 1u;
         s64 crc = sys_dir_landed_name(p, cwd, (u64)cwd_len,
                                       cwd_buf, SYS_OPEN_PATH_MAX + 1u,
                                       name_out, SYS_OPEN_PATH_MAX + 1u);
-        if (crc < 0) { kfree(cwd_buf);                 return (int)crc; }
+        if (crc < 0) {
+            proc_call_free(p, cwd_buf, cwd_room);
+            return (int)crc;
+        }
         landed = name_out;
-    }
-
-    struct Env *env = NULL;
-    if (env_set) {
-        if (env_len > SYS_SPAWN_ENV_DATA_MAX) {
-            if (cwd_buf) kfree(cwd_buf);
-            return -(int)T_E_2BIG;
-        }
-        int eerr = 0;
-        env = env_from_block(env_block, env_len, &eerr);
-        if (!env) {
-            if (cwd_buf) kfree(cwd_buf);
-            return eerr;
-        }
     }
 
     int pid = sys_spawn_full_argv_with_perms_for_proc(p, name, name_len,
@@ -11869,10 +11901,11 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
                                                       eff_threads,
                                                       eff_id, want_allowance,
                                                       pheno_flags, debug_flags,
-                                                      landed, env, account,
+                                                      landed,
+                                                      env_set, env_block, env_len,
+                                                      account,
                                                       root_set, root, job);
-    if (pid < 0) env_discard(env);  // a refused spawn never reached the child
-    if (cwd_buf) kfree(cwd_buf);
+    proc_call_free(p, cwd_buf, cwd_room);
     return pid;
 }
 
@@ -12115,8 +12148,8 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         fds_kbuf[i] = v;
     }
 
-    // argv_data is copied just before the synchronous body call below into a
-    // KMALLOC'd buffer -- NOT a kernel-stack array. SYS_SPAWN_ARGV_DATA_MAX is
+    // argv_data is copied just before the synchronous body call below into the
+    // call's own pages -- NOT a kernel-stack array. SYS_SPAWN_ARGV_DATA_MAX is
     // 64 KiB (the Go toolchain's compile/link command lines), far over the
     // 16 KiB kstack. validate_req already bounded argv_data_len <= the cap.
 
@@ -12288,10 +12321,11 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
 
     // SPAWN_EXT_CWD: the tail directly after the record, read only when the
     // record announces it -- a caller that does not set the bit is never read
-    // past its 104 bytes. Copied into a kmalloc'd buffer (the frame already
-    // carries the allowance bundle); the path is resolved in the entry.
-    char *cwd_kbuf = NULL;
+    // past its 104 bytes. Copied off the frame, which already carries the
+    // allowance bundle; the path is resolved in the entry.
+    struct call_copy cwd = { 0 }, env = { 0 }, argv = { 0 };
     u32 cwd_len = 0;
+    s64 rc = 0;
     if (req.ext_flags & SPAWN_EXT_CWD) {
         u64 tail_va = req_va + sizeof(struct sys_spawn_args);
         if (!sys_validate_user_buf(tail_va, sizeof(struct sys_spawn_ext_cwd)))
@@ -12306,95 +12340,45 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         if (ext.cwd_flags != 0)                        return -1;   // the unknown-bits rule
         if (ext.cwd_len == 0 || ext.cwd_len > SYS_OPEN_PATH_MAX) return -(s64)T_E_INVAL;
         if (!sys_validate_user_buf(ext.cwd_va, ext.cwd_len)) return -(s64)T_E_FAULT;
-        cwd_kbuf = kmalloc(ext.cwd_len + 1u, 0);
-        if (!cwd_kbuf)                                 return -(s64)T_E_NOMEM;
-        for (u32 i = 0; i < ext.cwd_len; i++) {
-            u8 b = 0;
-            if (uaccess_load_u8(ext.cwd_va + i, &b) != 0) {
-                kfree(cwd_kbuf);
-                return -(s64)T_E_FAULT;
-            }
-            cwd_kbuf[i] = (char)b;
-        }
-        cwd_kbuf[ext.cwd_len] = '\0';
+        rc = call_copy_in(p, &cwd, ext.cwd_va, ext.cwd_len, 1u);
+        if (rc != 0)                                   return rc;
+        cwd.at[ext.cwd_len] = '\0';
         cwd_len = ext.cwd_len;
     }
 
     // The environment records, copied once into kernel memory (bounded above by
-    // SYS_SPAWN_ENV_DATA_MAX, past the kstack, so kmalloc'd like argv).
-    char *env_kbuf = NULL;
-    if (env_set && env_ext.env_len > 0) {
-        env_kbuf = kmalloc(env_ext.env_len, 0);
-        if (!env_kbuf) {
-            if (cwd_kbuf) kfree(cwd_kbuf);
-            return -(s64)T_E_NOMEM;
-        }
-        for (u32 i = 0; i < env_ext.env_len; i++) {
-            u8 b = 0;
-            if (uaccess_load_u8(env_ext.env_va + i, &b) != 0) {
-                kfree(env_kbuf);
-                if (cwd_kbuf) kfree(cwd_kbuf);
-                return -(s64)T_E_FAULT;
-            }
-            env_kbuf[i] = (char)b;
-        }
-    }
+    // SYS_SPAWN_ENV_DATA_MAX).
+    if (env_set && env_ext.env_len > 0)
+        rc = call_copy_in(p, &env, env_ext.env_va, env_ext.env_len, 0u);
 
-    // Copy argv_data into a kmalloc'd buffer (NOT a kernel-stack array --
-    // SYS_SPAWN_ARGV_DATA_MAX is 64 KiB, over the 16 KiB kstack). The body
-    // re-copies into its own kmalloc'd region (owned by the child's thunk)
-    // synchronously before rfork returns, so this buffer only needs to outlive
-    // the body call below; free it after. validate_req bounded argv_data_len.
-    char *argv_kbuf = NULL;
-    if (req.argv_data_len > 0) {
-        argv_kbuf = kmalloc(req.argv_data_len, 0);
-        if (!argv_kbuf) {
-            if (env_kbuf) kfree(env_kbuf);
-            if (cwd_kbuf) kfree(cwd_kbuf);
-            return -1;
-        }
-        for (u32 i = 0; i < req.argv_data_len; i++) {
-            u8 b = 0;
-            if (uaccess_load_u8(req.argv_data_va + i, &b) != 0) {
-                kfree(argv_kbuf);
-                if (env_kbuf) kfree(env_kbuf);
-                if (cwd_kbuf) kfree(cwd_kbuf);
-                return -1;
-            }
-            argv_kbuf[i] = (char)b;
-        }
-    }
+    // validate_req bounded argv_data_len. The body copies it again for the child,
+    // before it returns.
+    if (rc == 0 && req.argv_data_len > 0 &&
+        call_copy_in(p, &argv, req.argv_data_va, req.argv_data_len, 0u) != 0)
+        rc = -1;
     struct Handle acct_hh;
     struct MemoryAccount *account = NULL;
-    if (acct_set) {
-        s64 acct_err = 0;
+    if (rc == 0 && acct_set) {
         if (handle_get(p, sys_hidx_arg(acct_ext.account_h), &acct_hh) != 0) {
-            acct_err = -(s64)T_E_BADF;
+            rc = -(s64)T_E_BADF;
         } else if (acct_hh.kind != KOBJ_ACCOUNT) {
             handle_put(&acct_hh);
-            acct_err = -(s64)T_E_BADF;
+            rc = -(s64)T_E_BADF;
         } else if (acct_ext.incarnation == 0u) {
             // 0 is the self selector's word, and a tail names a handle.
             handle_put(&acct_hh);
-            acct_err = -(s64)T_E_INVAL;
+            rc = -(s64)T_E_INVAL;
         } else if (((struct MemoryAccount *)acct_hh.obj)->incarnation != acct_ext.incarnation) {
             // Section 4's rule as sys_account_op applies it: a number closed and reused
             // cannot steer a child at an account the caller did not mean (vote 76: ESTALE).
             handle_put(&acct_hh);
-            acct_err = -(s64)T_E_STALE;
+            rc = -(s64)T_E_STALE;
         } else {
             account = (struct MemoryAccount *)acct_hh.obj;
         }
-        if (acct_err != 0) {
-            if (argv_kbuf) kfree(argv_kbuf);
-            if (env_kbuf) kfree(env_kbuf);
-            if (cwd_kbuf) kfree(cwd_kbuf);
-            return acct_err;
-        }
     }
     struct Spoor *root = NULL;
-    s64 rc = 0;
-    if (root_set && !(root_ext.root_flags & SPAWN_ROOT_NONE)) {
+    if (rc == 0 && root_set && !(root_ext.root_flags & SPAWN_ROOT_NONE)) {
         struct Spoor *dir = sys_lookup_spoor(p, sys_hidx_arg(root_ext.root_fd), RIGHT_READ);
         if (!dir)                              rc = -(s64)T_E_BADF;
         else if (!(dir->qid.type & QTDIR)) {   // asked first: a pipe has no walk to fail with it
@@ -12424,7 +12408,7 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
     }
     if (rc == 0) rc = (s64)sys_spawn_full_argv_env_for_proc(
         p, name, (size_t)req.name_len,
-        argv_kbuf, req.argv_data_len, req.argc,
+        argv.at, req.argv_data_len, req.argc,
         fds_kbuf, req.fd_count,
         (caps_t)req.cap_mask, req.perm_flags,
         set_identity, req.principal_id, req.primary_gid,
@@ -12433,18 +12417,18 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         req.page_budget,                  // CL-5: 0 == inherit
         req.pheno_flags,                  // V-1b: 0 == inherit
         req.debug_flags,                  // 5f: 0 == not held
-        cwd_kbuf, cwd_len,                // SPAWN_EXT_CWD: NULL == inherit
+        cwd.at, cwd_len,                  // SPAWN_EXT_CWD: NULL == inherit
         req_threads,                      // SPAWN_EXT_THREADS: 0 == inherit
-        env_set, env_kbuf, env_ext.env_len, // SPAWN_EXT_ENV: false == inherit
+        env_set, env.at, env_ext.env_len, // SPAWN_EXT_ENV: false == inherit
         account,                          // SPAWN_EXT_ACCOUNT: NULL == the spawner's
         root_set, root,                   // SPAWN_EXT_ROOT: false == inherit
         job_set ? &job : NULL);           // SPAWN_EXT_JOB: NULL == inherit
     if (tty) spoor_clunk(tty);
     if (root) spoor_clunk(root);
-    if (acct_set) handle_put(&acct_hh);
-    if (argv_kbuf) kfree(argv_kbuf);
-    if (env_kbuf) kfree(env_kbuf);
-    if (cwd_kbuf) kfree(cwd_kbuf);
+    if (account) handle_put(&acct_hh);
+    call_copy_drop(p, &argv);
+    call_copy_drop(p, &env);
+    call_copy_drop(p, &cwd);
     return rc;
 }
 
@@ -12758,7 +12742,7 @@ static s64 sys_execve_handler(struct exception_context *ctx) {
         return -(s64)T_E_FAULT;
 
     // The path goes on the stack (bounded by SYS_OPEN_PATH_MAX, the same
-    // scratch SYS_OPEN uses); argv can be 64 KiB, so it is heap.
+    // scratch SYS_OPEN uses); argv can be 64 KiB, so it is not.
     char path[SYS_OPEN_PATH_MAX + 1];
     for (u64 i = 0; i < path_len; i++) {
         u8 b;
@@ -12768,38 +12752,28 @@ static s64 sys_execve_handler(struct exception_context *ctx) {
     }
     path[path_len] = '\0';
 
-    char *argv_kbuf = NULL;
-    if (argv_data_len) {
-        argv_kbuf = kmalloc((size_t)argv_data_len, 0);
-        if (!argv_kbuf)                                return -(s64)T_E_NOMEM;
-        for (u64 i = 0; i < argv_data_len; i++) {
-            u8 b;
-            if (uaccess_load_u8(argv_data_va + i, &b) != 0) {
-                kfree(argv_kbuf);
-                return -(s64)T_E_FAULT;
-            }
-            argv_kbuf[i] = (char)b;
-        }
-    }
-
-    // Stage the caller's own environment for the new image's frame. `p` is
-    // resolved here rather than trusting the core's, because the staging has to
-    // happen before the core's commit and the core takes its arguments already
-    // in kernel memory.
     struct Thread *t = current_thread();
     struct Proc *p   = t ? t->proc : NULL;
+    struct call_copy argv = { 0 };
+    if (argv_data_len) {
+        s64 cr = call_copy_in(p, &argv, argv_data_va, argv_data_len, 0u);
+        if (cr != 0)                                   return cr;
+    }
+
+    // Stage the caller's own environment for the new image's frame, before the
+    // core's commit: the core takes its arguments already in kernel memory.
     char *env_kbuf = NULL;
     u32 env_len = 0, envc = 0;
     int es = exec_stage_env(p, &env_kbuf, &env_len, &envc);
     if (es != 0) {
-        kfree(argv_kbuf);
+        call_copy_drop(p, &argv);
         return (s64)es;                 // already a negative errno (-E2BIG/-ENOMEM)
     }
 
-    s64 r = sys_execve_core(ctx, path, path_len, argv_kbuf, argv_data_len, argc,
+    s64 r = sys_execve_core(ctx, path, path_len, argv.at, argv_data_len, argc,
                             env_kbuf, env_len, envc);
-    kfree(argv_kbuf);   // no-op on NULL; on SUCCESS the strings are already
-    kfree(env_kbuf);    // copied into the new image's stack by exec_load_into
+    call_copy_drop(p, &argv);               // on SUCCESS the strings are already copied
+    proc_call_free(p, env_kbuf, env_len);   // into the new image's stack by exec_load_into
     return r;
 }
 
@@ -15514,13 +15488,13 @@ static s64 viv_measure_user_str(u64 va, u32 max, u32 *len_out) {
 // the envp half of the frame builder was a copy of the argv half, so the bug
 // had two homes and fixing either alone would have left the other.
 //
-// On success *blob_out is a kmalloc'd buffer the CALLER frees -- NULL when the
+// On success *out holds the blob, which the CALLER drops -- empty when the
 // vector is absent or empty, which is not an error but the honest answer to
 // `execve(p, argv, NULL)`: Linux gives that image an EMPTY environment, not an
 // inherited one.
-static s64 viv_pack_strv(u64 vec_va, u32 max_count, u32 max_data,
-                         char **blob_out, u64 *len_out, u64 *count_out) {
-    *blob_out  = NULL;
+static s64 viv_pack_strv(struct Proc *p, u64 vec_va, u32 max_count, u32 max_data,
+                         struct call_copy *out, u64 *len_out, u64 *count_out) {
+    *out       = (struct call_copy){ 0 };
     *len_out   = 0;
     *count_out = 0;
     if (!vec_va) return 0;
@@ -15547,7 +15521,8 @@ static s64 viv_pack_strv(u64 vec_va, u32 max_count, u32 max_data,
     if (count == 0) return 0;
 
     u64 blob_len = total + count;               // one NUL per string
-    char *blob = kmalloc((size_t)blob_len, 0);
+    out->size    = (size_t)blob_len;
+    char *blob   = out->at = proc_call_alloc(p, out->size);
     if (!blob)                                  return -(s64)T_E_NOMEM;
 
     // PASS 2 -- copy. Every write is bounded by pass 1's measurement, NOT by
@@ -15566,7 +15541,7 @@ static s64 viv_pack_strv(u64 vec_va, u32 max_count, u32 max_data,
         u64 sv = vec_va + i * 8u;
         u64 sp_ptr = 0;
         if (!sys_validate_user_buf(sv, 8) || viv_load_u64(sv, &sp_ptr) != 0) {
-            kfree(blob);
+            call_copy_drop(p, out);
             return -(s64)T_E_FAULT;
         }
         u64 cap = blob_len - (count - i);
@@ -15575,7 +15550,7 @@ static s64 viv_pack_strv(u64 vec_va, u32 max_count, u32 max_data,
             u8 b = 0;
             if (!sys_validate_user_buf(sp_ptr + n, 1) ||
                 uaccess_load_u8(sp_ptr + n, &b) != 0) {
-                kfree(blob);
+                call_copy_drop(p, out);
                 return -(s64)T_E_FAULT;
             }
             if (b == '\0') break;               // shortened since pass 1
@@ -15585,7 +15560,6 @@ static s64 viv_pack_strv(u64 vec_va, u32 max_count, u32 max_data,
         blob[w++] = '\0';                       // exactly `count` NULs, always
     }
 
-    *blob_out  = blob;
     *len_out   = w;                             // == total + count unless a
                                                 // string shortened mid-walk
     *count_out = count;
@@ -15629,25 +15603,21 @@ static s64 viv_execve(struct exception_context *ctx, u64 path_va, u64 argv_va,
     // Both vectors through the same packer, with their own bounds. argv is
     // packed first only because a failure there costs less work; neither order
     // is required.
-    char *blob = NULL;
-    u64 blob_len = 0, argc = 0;
-    s64 r = viv_pack_strv(argv_va, SYS_SPAWN_ARGV_MAX, SYS_SPAWN_ARGV_DATA_MAX,
-                          &blob, &blob_len, &argc);
+    struct Proc *p = current_thread()->proc;
+    struct call_copy argv, env;
+    u64 argv_len = 0, argc = 0;
+    s64 r = viv_pack_strv(p, argv_va, SYS_SPAWN_ARGV_MAX, SYS_SPAWN_ARGV_DATA_MAX,
+                          &argv, &argv_len, &argc);
     if (r != 0) return r;
 
-    char *env = NULL;
     u64 env_len = 0, envc = 0;
-    r = viv_pack_strv(envp_va, EXEC_ENV_MAX, EXEC_ENV_DATA_MAX,
+    r = viv_pack_strv(p, envp_va, EXEC_ENV_MAX, EXEC_ENV_DATA_MAX,
                       &env, &env_len, &envc);
-    if (r != 0) {
-        kfree(blob);
-        return r;
-    }
-
-    r = sys_execve_core(ctx, path, path_len, blob, blob_len, argc,
-                        env, env_len, envc);
-    kfree(blob);
-    kfree(env);
+    if (r == 0)
+        r = sys_execve_core(ctx, path, path_len, argv.at, argv_len, argc,
+                            env.at, env_len, envc);
+    call_copy_drop(p, &argv);
+    call_copy_drop(p, &env);
     return r;
 }
 

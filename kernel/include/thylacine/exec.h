@@ -528,8 +528,9 @@ struct Spoor *exec_resolve_from_namespace(struct Proc *p, const char *name,
 // at each caller.
 //
 // On success returns 0 and sets *data_out / *len_out / *count_out; the CALLER
-// owns *data_out and must kfree it (NULL/0/0 for a Proc with no environment,
-// which is not an error). On failure returns a NEGATIVE errno and leaves the
+// owns *data_out, call pages of `p`'s, and gives it back with
+// proc_call_free(p, *data_out, *len_out) (NULL/0/0 for a Proc with no
+// environment, which is not an error). On failure returns a NEGATIVE errno and leaves the
 // outputs zeroed: -T_E_NOMEM for the staging allocation, -T_E_2BIG when the
 // environment exceeds EXEC_ENV_DATA_MAX or EXEC_ENV_MAX.
 //

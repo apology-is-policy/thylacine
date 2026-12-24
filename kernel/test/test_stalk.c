@@ -2519,6 +2519,18 @@ void test_stalk_union_readdir(void) {
     TEST_EXPECT_EQ(urd_entry(buf, (long)got, 3, &qp, &ck, nm, sizeof(nm)), (long)0,
                    "exactly 3 merged entries");
 
+    // The batch it reads into is a page of the caller's.
+    p.principal_id = 1000;
+    const s64 none = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
+    p.page_budget  = 1;
+    const s64 one  = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
+    const u32 left = p.call_pages;
+    p.page_budget  = 0;
+    p.principal_id = PRINCIPAL_SYSTEM;
+    TEST_EXPECT_EQ(none, -(s64)T_E_NOMEM, "no page in the budget, no listing");
+    TEST_ASSERT(one != -(s64)T_E_NOMEM, "one is enough");
+    TEST_EXPECT_EQ(left, 0u, "and it is given back");
+
     // Resume past the last ordinal -> end-of-directory.
     TEST_EXPECT_EQ((long)union_readdir_run(&p, q, buf, (long)sizeof(buf), 3), (long)0,
                    "resume past last ordinal -> EOD");

@@ -499,6 +499,9 @@ static u64 exec_map_vdso(struct AddrSpace *as, bool exempt) {
 // its OWN new stack, reaching no further than the Proc could reach by reading
 // /env itself. The gate exists for devproc, where the reader and the Env's
 // owner are different Procs; here they are the same one. env.h now says so.
+//
+// What the caller gets is no longer than the environment: it holds that, as pages of
+// its call, for as long as the load of the image sleeps.
 int exec_stage_env(struct Proc *p, char **data_out, u32 *len_out,
                    u32 *count_out) {
     if (!data_out || !len_out || !count_out) return -(int)T_E_INVAL;
@@ -528,7 +531,13 @@ int exec_stage_env(struct Proc *p, char **data_out, u32 *len_out,
     // checked HERE, where it is still an error rather than a dead kernel.
     if (buf[got - 1] != '\0')          { kfree(buf); return -(int)T_E_INVAL; }
 
-    *data_out  = buf;
+    char *own = proc_call_alloc(p, (size_t)got);
+    if (own)
+        for (long i = 0; i < got; i++) own[i] = buf[i];
+    kfree(buf);
+    if (!own) return -(int)T_E_NOMEM;
+
+    *data_out  = own;
     *len_out   = (u32)got;
     *count_out = count;
     return 0;
@@ -926,7 +935,7 @@ static int exec_setup_for_proc(struct Proc *p,
                                   blob, blob_size, argv_data, argv_data_len, argc,
                                   env_data, env_len, envc,
                                   entry_out, sp_out);
-    kfree(env_data);            // copied into the frame; no-op on NULL
+    proc_call_free(p, env_data, env_len);   // copied into the frame; no-op on NULL
     return rc;
 }
 
@@ -1701,7 +1710,7 @@ int exec_setup_from_spoor(struct Proc *p, struct Spoor *exe, size_t exe_size,
                             prog_name, prog_name_len,
                             argv_data, argv_data_len, argc,
                             env_data, env_len, envc, entry_out, sp_out);
-    kfree(env_data);            // copied into the frame; no-op on NULL
+    proc_call_free(p, env_data, env_len);   // copied into the frame; no-op on NULL
     if (rc != 0) {
         // #149: the pid line. Every SYS_SPAWN_* thunk reaches exec through
         // here, and all three answer a failure with a bare exits("fail-exec")
