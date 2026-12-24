@@ -23,6 +23,19 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 12:58Z-13:16Z): copying out of a tile, and reading a full-screen program
+
+- **Copying**, `corona/transcript-text` 3079a83fb: Space `y` copies the selection or the caret's line to the session clipboard; Space `p` returns to the prompt and sends ut its own paste key (vote 52), so none of the text crosses the terminal. A copy is measured first and is whole, or refused above 1 MiB.
+- **How a tile's own copy enters the clipboard.** The compositor's CHECK admits only an application the kernel has acknowledged in the terminal's foreground, which a transcript is not. The approved text (HALCYON-INTERACTION 7) has internal calls made by the renderer. So the service that owns the clipboard publishes the text itself, in the executor that also acknowledges a trusted episode: from the revocation to the seat's return nothing is copied.
+- **A reading of the approved text that the operator should see**: its section 9 has a focus check for every copy. The key stands for it here, because the compositor gives keys only to the focused tile of the normal seat, and a check afterwards would lose the copy when focus moved on. It is question 3 in the transcript design's section 10.
+- **`y` and `p` alone name the keys with Space.** A tile's register has no route into ut, so one that filled silently would look like a copy. Question 1 there covers both keys now.
+- **A trap closed before it opened**: a commit overtaken by another copy kept its staging and the commit slot until it expired, 30 s in which every other commit was refused. Only one copy could be on its way until now, so nothing could reach it; with the tile's own copy it could.
+- **Ctrl+Shift+Escape reads a full-screen program**, a line for each row, and Escape gives the screen back. A config can bind the same to a Super chord by the name `inspect`: TEV_CHORD code 5, delivered as the history chord is.
+- **54 planted faults**: 47 red at once. Two were one guard written twice (one is gone), one had not been applied, four wanted a test. All are red now.
+- **The dossier gate stopped the first commit**: `servicepool.rs` has a dossier of its own and I had changed its reserve.
+- **A witness scenario is written**, `ls-halcyon-transcript`: drag, double click, edge, a tile beside, output meanwhile, a closed neighbour (S29-428), a full-screen program, history that goes. It checks what was copied over a connection of its own.
+- **Evidence**: 658 halcyond, 163 tapestryd and 263 libhalcyon host tests; `cargo check` for the guest rc 0 in both shapes and with the clipboard's feature. **Not run in a guest.** The clipboard stays off in ordinary images.
+
 ## 2026-12-24 (corona, 12:23Z-12:56Z): selecting with the mouse
 
 - **A press holds the pointer**, `corona/transcript-text` 4ddc75603. A drag that left its pane was told nothing, because only the release followed the press. The hosted surface that took a press now gets the motion, the wheel and further presses until its buttons are up. A place outside it counts as the nearest on it, so the event record is as it was. TAPESTRY.md says so: a change of a documented rule, made with the design's approval of mouse selection and not by a vote of its own. It is on no shared branch.
