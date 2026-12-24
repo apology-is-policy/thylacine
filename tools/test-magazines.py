@@ -31,7 +31,7 @@ REFUSALS=[
  ('refill-parks','mag_refill','mag_short() ? 1 : MAGAZINE_SIZE / 2','MAGAZINE_SIZE / 2'),
  ('free-parks','mag_free','    if (mag_short()) {\n','    if (0) {\n'),
 ]
-FULL_POOL='72'
+FULL_POOL='84'   # as many as permits: a short zone
 def unlock_too(label,body):
     # The matching releases go with the dropped acquire.
     if label=='drain-unlocked':return body.replace('spin_unlock_irqrestore(&pc->lock, s)','spin_unlock_irqrestore(NULL, s)')
