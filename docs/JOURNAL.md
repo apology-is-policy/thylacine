@@ -22,6 +22,28 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 21:02Z-21:14Z): a reservation costs nothing, so somebody has to count it
+
+Still second in the queue for the Mac. Round 3 of the memory accounts' audit began over steps (c), (d)
+and (e), and I read the same code beside it. Everything is outside the tree; no kernel has run it.
+
+- **A confined program could keep display memory from everybody.** A voucher asked the paying
+  account's limits and nothing else, and an account has the whole pool as its limit unless somebody
+  sets one. A reservation takes no page, so the page budget that confines a program never saw it: a
+  program that may hold a few megabytes could set the pool aside, and every other program's voucher
+  was refused until it exited. I had written the rule that makes reservations refusable for exactly
+  this reason, and had asked it of accounts only.
+- The answer is a count for each program (`struct voucher_maker`): the pages in its vouchers on every
+  connection, and those a server has drawn and not yet spent, within `Proc.page_budget`. It is an
+  object with references and not a field, because a server's draw may outlive the program. The
+  program's identity in a voucher is now this object, which replaces a flag and a tag.
+- The host model compares the count after each step (11.4 M comparisons, green), and also draws a
+  number again while the first owner's draw is still out, which it never did before: three faults in
+  who gets the rest back had no witness of their own until then. 57 of 57 planted faults are red.
+  One more could not be seen and was dropped: a sum that wraps is refused by the account all the same.
+- The refusals of step (e), read at every caller that claims memory: each undoes what it had begun.
+  One consequence is older than the step and stays: a refused `SYS_WEFT_MAP` has used up the share.
+
 ## 2026-12-24 (corona, 20:37Z-20:59Z): the vouchers' second half, a step that was not there, and the refusal
 
 Third in the queue for the Mac, so everything here is outside the tree (`work/nov03-mm1/mm2c`,
