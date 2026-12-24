@@ -7,9 +7,11 @@
 #include "../mm/phys.h"   // the user page pool, for a user's session
 #include "../mm/slub.h"   // kmalloc / kfree for the L1e page-buffer pool
 
-// A session that the system attached caches in the reserve, which was sized for it. Any
+// A session with the system at both ends caches in the reserve, which was sized for it. Any
 // other can have a server that says what its owner likes, so its tables and pages are user
-// memory, and what the pool refuses is not cached. Both leave l->lock a near-leaf.
+// memory, and what the pool refuses is not cached. Both leave l->lock a near-leaf. A table's
+// zeroed array is asked for last: a pool with little left refuses a session on every fill, and
+// should not have the array zeroed for each.
 static unsigned mem_order(size_t bytes) {
     unsigned order = 0;
     while (((size_t)PAGE_SIZE << order) < bytes) order++;
@@ -34,7 +36,27 @@ void larder_init(struct larder *l) {
     spin_lock_init(&l->lock);
 }
 
-void larder_use_pool(struct larder *l) { l->pooled = true; }
+// The sessions on the pool, so that it can have their pages back. Taken before one l->lock.
+static spin_lock_t    g_pooled_lock = SPIN_LOCK_INIT;
+static struct larder *g_pooled;
+
+void larder_use_pool(struct larder *l) {
+    if (l->pooled) return;
+    spin_lock(&g_pooled_lock);
+    l->pooled      = true;
+    l->pooled_next = g_pooled;
+    g_pooled       = l;
+    spin_unlock(&g_pooled_lock);
+}
+
+static void pooled_leave(struct larder *l) {
+    if (!l->pooled) return;
+    spin_lock(&g_pooled_lock);
+    for (struct larder **at = &g_pooled; *at; at = &(*at)->pooled_next) {
+        if (*at == l) { *at = l->pooled_next; break; }
+    }
+    spin_unlock(&g_pooled_lock);
+}
 
 // All three sub-caches share the O(1) index shape (the task-#25 page-cache
 // pattern, generalized at the FID-LIFECYCLE re-size): a HEAP entry array
@@ -104,10 +126,10 @@ static bool attr_ensure_array_locked(struct larder *l) {
     if (l->attr) return true;
     u32 cap = LARDER_ATTR_ENTRIES;
     u32 nb = 1u; while (nb < cap * 2u) nb <<= 1;
-    struct larder_attr_ent *arr = mem_alloc(l, (size_t)cap * sizeof(*arr), KP_ZERO);
-    if (!arr) return false;
     s32 *hh = mem_alloc(l, (size_t)nb * sizeof(s32), 0);
-    if (!hh) { mem_free(l, arr, (size_t)cap * sizeof(*arr)); return false; }
+    if (!hh) return false;
+    struct larder_attr_ent *arr = mem_alloc(l, (size_t)cap * sizeof(*arr), KP_ZERO);
+    if (!arr) { mem_free(l, hh, (size_t)nb * sizeof(s32)); return false; }
     for (u32 i = 0; i < cap; i++) arr[i].hnext = -1;
     for (u32 i = 0; i < nb; i++)  hh[i] = -1;
     l->attr = arr; l->attr_cap = cap;
@@ -393,10 +415,10 @@ static bool dentry_ensure_array_locked(struct larder *l) {
     if (l->dentry) return true;
     u32 cap = LARDER_DENTRY_ENTRIES;
     u32 nb = 1u; while (nb < cap * 2u) nb <<= 1;
-    struct larder_dentry_ent *arr = mem_alloc(l, (size_t)cap * sizeof(*arr), KP_ZERO);
-    if (!arr) return false;
     s32 *hh = mem_alloc(l, (size_t)nb * sizeof(s32), 0);
-    if (!hh) { mem_free(l, arr, (size_t)cap * sizeof(*arr)); return false; }
+    if (!hh) return false;
+    struct larder_dentry_ent *arr = mem_alloc(l, (size_t)cap * sizeof(*arr), KP_ZERO);
+    if (!arr) { mem_free(l, hh, (size_t)nb * sizeof(s32)); return false; }
     for (u32 i = 0; i < cap; i++) arr[i].hnext = -1;
     for (u32 i = 0; i < nb; i++)  hh[i] = -1;
     l->dentry = arr; l->dentry_cap = cap;
@@ -720,14 +742,13 @@ static bool page_ensure_array_locked(struct larder *l) {
     if (l->page) return true;
     u32 cap = LARDER_PAGE_ENTRIES;
     u32 nb = 1u; while (nb < cap * 2u) nb <<= 1;    // pow2 >= 2*cap (~50% load)
-    struct larder_page_ent *arr = mem_alloc(l, (size_t)cap * sizeof(*arr), KP_ZERO);
-    if (!arr) return false;
     s32 *hh = mem_alloc(l, (size_t)nb * sizeof(s32), 0);
-    if (!hh) { mem_free(l, arr, (size_t)cap * sizeof(*arr)); return false; }
     s32 *qh = mem_alloc(l, (size_t)nb * sizeof(s32), 0);   // the F3 qid_path-only index
-    if (!qh) {
+    struct larder_page_ent *arr = hh && qh
+        ? mem_alloc(l, (size_t)cap * sizeof(*arr), KP_ZERO) : NULL;
+    if (!arr) {
+        mem_free(l, qh, (size_t)nb * sizeof(s32));
         mem_free(l, hh, (size_t)nb * sizeof(s32));
-        mem_free(l, arr, (size_t)cap * sizeof(*arr));
         return false;
     }
     for (u32 i = 0; i < cap; i++) { arr[i].hnext = -1; arr[i].qnext = -1; }
@@ -773,6 +794,53 @@ static s32 page_clock_evict_locked(struct larder *l) {
     }
     return (s32)l->page_hand;               // fallback (all ref-set race; take current)
 }
+
+static u8 *page_buffer_locked(struct larder *l) {
+    u8 *at = mem_alloc(l, LARDER_PAGE_SIZE, 0);
+    if (at) l->page_bufs++;
+    return at;
+}
+
+// Up to `want` page buffers of one session back to the pool, as the CLOCK picks: what an
+// empty slot kept, then what nobody has read since the hand last came by.
+static u32 pages_give_back_locked(struct larder *l, u32 want) {
+    u32 got = 0;
+    for (u32 looks = 0; got < want && l->page_bufs && looks < 2u * l->page_used; looks++) {
+        u32 h = l->page_hand < l->page_used ? l->page_hand : 0;
+        l->page_hand = (h + 1u) % l->page_cap;
+        struct larder_page_ent *e = &l->page[h];
+        if (!e->page) continue;
+        if (page_live(l, e)) {
+            if (e->ref) { e->ref = false; continue; }
+            l->page_evictions++;
+        }
+        page_hash_unlink_locked(l, (s32)h);
+        page_qhash_unlink_locked(l, (s32)h);
+        e->valid = false;
+        mem_free(l, e->page, LARDER_PAGE_SIZE);
+        e->page = NULL;
+        l->page_bufs--;
+        got++;
+    }
+    return got;
+}
+
+// The pool's step before it refuses an allocation (capacity_set_reclaim): a cached page can
+// be read again, and what is asked for cannot wait. A fill never comes here
+// (alloc_user_pages_spare), so no caller holds an l->lock.
+static u32 larder_reclaim(u32 want) {
+    u32 got = 0;
+    spin_lock(&g_pooled_lock);
+    for (struct larder *l = g_pooled; l && got < want; l = l->pooled_next) {
+        spin_lock(&l->lock);
+        got += pages_give_back_locked(l, want - got);
+        spin_unlock(&l->lock);
+    }
+    spin_unlock(&g_pooled_lock);
+    return got;
+}
+
+void larder_reclaim_init(void) { capacity_set_reclaim(larder_reclaim); }
 
 u32 larder_page_serve(struct larder *l, u64 qid_path, u64 page_index,
                       u32 page_off, u32 want, u32 want_cvers,
@@ -863,12 +931,12 @@ void larder_page_install(struct larder *l, u64 seq0, u64 qid_path, u64 page_inde
     }
     struct larder_page_ent *e = page_install_slot_locked(l, qid_path, page_index);
     // Lazily allocate the slot's 4 KiB buffer (retained + reused across evictions).
-    // kmalloc is non-blocking (buddy zone->lock, a leaf below l->lock -- the pinned
-    // larder -> buddy order), so it is safe under the spinlock. A failure skips the
+    // Neither kmalloc nor the pool's spare pages block (the allocator's own locks are
+    // leaves below l->lock), so it is safe under the spinlock. A failure skips the
     // install (best-effort; the RPC already served the bytes -- I-38 never depends
     // on a fill). Only a cacheable client reaches here, so netd allocates no pages.
     if (!e->page) {
-        e->page = mem_alloc(l, LARDER_PAGE_SIZE, 0);
+        e->page = page_buffer_locked(l);
         if (!e->page) {
             // OOM on a not-yet-valid slot (fresh/reused): unlink it from BOTH indexes
             // (kept in lockstep) so a later install of the same key does not double-link
@@ -918,7 +986,7 @@ static void page_install_own_locked(struct larder *l, u64 qid_path, u64 page_ind
     }
     struct larder_page_ent *e = page_install_slot_locked(l, qid_path, page_index);
     if (!e->page) {
-        e->page = mem_alloc(l, LARDER_PAGE_SIZE, 0);
+        e->page = page_buffer_locked(l);
         if (!e->page) {
             page_hash_unlink_locked(l, (s32)(e - l->page));
             page_qhash_unlink_locked(l, (s32)(e - l->page));
@@ -1145,6 +1213,7 @@ bool larder_pages_snapshot_who(struct larder *l, u64 qid_path, u32 cvers,
 
 void larder_destroy(struct larder *l) {
     if (!l) return;
+    pooled_leave(l);                 // from here no reclaim reaches it
     spin_lock(&l->lock);
     if (l->attr) {
         mem_free(l, l->attr, (size_t)l->attr_cap * sizeof(*l->attr));
@@ -1175,6 +1244,7 @@ void larder_destroy(struct larder *l) {
         l->page_qnbuckets = 0;
         l->page_used = 0;
         l->page_hand = 0;
+        l->page_bufs = 0;
     }
     spin_unlock(&l->lock);
 }

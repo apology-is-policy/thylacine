@@ -368,8 +368,21 @@ u32 capacity_pool_unpark_all_for_test(void) {
 }
 #endif // KERNEL_TESTS
 
-static capacity_reclaim_fn g_capacity_reclaim;
-void capacity_set_reclaim(capacity_reclaim_fn fn) { g_capacity_reclaim = fn; }
+#define CAPACITY_RECLAIM_MAX 2
+static capacity_reclaim_fn g_capacity_reclaim[CAPACITY_RECLAIM_MAX];
+void capacity_set_reclaim(capacity_reclaim_fn fn) {
+    for (unsigned i = 0; i < CAPACITY_RECLAIM_MAX; i++) {
+        if (!g_capacity_reclaim[i]) { g_capacity_reclaim[i] = fn; return; }
+    }
+    extinction("capacity_set_reclaim: no room for another");
+}
+
+static u32 capacity_reclaim(u32 want) {
+    u32 got = 0;
+    for (unsigned i = 0; i < CAPACITY_RECLAIM_MAX && got < want && g_capacity_reclaim[i]; i++)
+        got += g_capacity_reclaim[i](want - got);
+    return got;
+}
 
 // ---------------------------------------------------------------------------
 // Public alloc / free API.
@@ -426,7 +439,7 @@ static u32 pool_shortfall(u32 n) {
 // refuses, so the TCB never reclaims and never waits on it.
 bool capacity_charge(u32 npages, bool exempt) {
     while (!pool_charge(npages, exempt)) {
-        if (!g_capacity_reclaim || g_capacity_reclaim(pool_shortfall(npages)) == 0) return false;
+        if (capacity_reclaim(pool_shortfall(npages)) == 0) return false;
     }
     return true;
 }

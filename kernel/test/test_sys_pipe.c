@@ -388,8 +388,10 @@ struct pa_seen {
     char origin_dc;
     u32  client_end, server_end; // the session's create ends (M7)
     bool pooled;                 // its cache is user memory
+    u32  cost, left;             // pages the pool counts for it: open, and closed
 };
-static u32 g_pa_principal = 0x1234u;
+static u32  g_pa_principal = 0x1234u;
+static bool g_pa_pool_full;      // the attach finds a pool with nothing left
 
 static int pa_stage(struct Proc *p, hidx_t wr, u8 type, u16 tag) {
     u8 req[P9_HDR_LEN] = { P9_HDR_LEN, 0, 0, 0, type,
@@ -419,7 +421,7 @@ static const u8 g_pa_aname[SYS_ATTACH_ANAME_MAX + 8] = { '/' };
 
 static struct pa_seen pipe_attach_ex(u64 flags, u64 n_uname, u64 aname_len,
                                      bool null_aname, enum pa_ends ends) {
-    struct pa_seen r = { 0x7BAD, false, false, false, -1, false, false, 0, 0xBADu, 0xBADu, false };
+    struct pa_seen r = { 0x7BAD, false, false, false, -1, false, false, 0, 0xBADu, 0xBADu, false, 0, 0 };
     struct Proc *p = make_test_proc();
     if (!p) return r;
     p->principal_id = g_pa_principal;
@@ -438,8 +440,12 @@ static struct pa_seen pipe_attach_ex(u64 flags, u64 n_uname, u64 aname_len,
             if (h < 0) { if (dn) spoor_unref(dn); drop_test_proc(p); return r; }
             tx = (u64)h;
         }
+        u32 was = capacity_pool_charged(), park = g_pa_pool_full ? capacity_pool_pages() - was : 0;
+        if (park) capacity_pool_park_for_test(park);
         r.ret = sys_attach_9p_for_proc(p, tx, rx, null_aname ? NULL : g_pa_aname,
                                        aname_len, n_uname, flags);
+        if (park) capacity_pool_unpark_for_test(park);
+        r.cost = capacity_pool_charged() - was;
         struct Handle h;
         if (r.ret >= 0 && handle_get(p, (hidx_t)r.ret, &h) == 0) {
             struct dev9p_priv *rp = h.kind == KOBJ_SPOOR
@@ -462,6 +468,7 @@ static struct pa_seen pipe_attach_ex(u64 flags, u64 n_uname, u64 aname_len,
         // than waiting on a reply nobody will send.
         handle_close(p, s2c_wr);
         if (r.ret >= 0) handle_close(p, (hidx_t)r.ret);
+        r.left = capacity_pool_charged() - was;
     }
     drop_test_proc(p);
     return r;
@@ -491,6 +498,24 @@ void test_sys_attach_9p_whose_cache(void) {
     TEST_ASSERT(user.attached && system.attached, "both attach");
     TEST_ASSERT(user.pooled, "a user's session caches in the user pool");
     TEST_ASSERT(!system.pooled, "control: the system's in the reserve");
+}
+
+// The session itself, some 70 KiB of the kernel's memory, is the attacher's to pay for.
+void test_sys_attach_9p_session_is_paid_for(void) {
+    struct pa_seen user = pipe_attach(0);
+    g_pa_principal = PRINCIPAL_SYSTEM;
+    struct pa_seen system = pipe_attach(0);
+    g_pa_principal = 0x1234u;
+    g_pa_pool_full = true;
+    struct pa_seen full = pipe_attach(0);
+    g_pa_pool_full = false;
+    TEST_ASSERT(user.attached && system.attached, "both attach");
+    TEST_ASSERT(user.cost >= (sizeof(struct p9_client) + 4096u) / PAGE_SIZE,
+                "the pool counts the client and its buffer");
+    TEST_EXPECT_EQ(user.left, 0u, "and has them back when the session ends");
+    TEST_EXPECT_EQ(system.cost, 0u, "control: the system's is the reserve's");
+    TEST_EXPECT_EQ(full.ret, -(s64)T_E_NOMEM, "with none left the attach is refused");
+    TEST_EXPECT_EQ(full.cost, 0u, "and costs nothing");
 }
 
 // M7 (IDENTITY-DESIGN 9.7): the kernel does not know the server behind a

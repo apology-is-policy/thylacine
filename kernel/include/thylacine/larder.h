@@ -116,8 +116,9 @@
 // larger than gofmt re-thrashes -> a memory-pressure-adaptive cap (a shrinker) is the
 // v1.x design (Thylacine has no reclaim framework yet); the buffers stay resident until
 // larder_destroy (mount teardown) -- the v1.0 no-reclaim window, bounded per client
-// (~2-3 cacheable FS-mount clients at v1.0 -> ~256-384 MiB peak on the 2 GiB dev target,
-// ~13-19%; a session that a user attached caches in the user pool, larder_use_pool). STEWARDSHIP (task-#29 audit F1): on a small-RAM target (RPi4 / Lazarus) the
+// (the system's own sessions; one with a user at either end caches in the user pool, which
+// takes its pages back under pressure, larder_use_pool). STEWARDSHIP (task-#29 audit F1): on
+// a small-RAM target (RPi4 / Lazarus) the
 // 128 MiB x client-count makes the absent shrinker load-bearing -- land the adaptive cap
 // (or shrink the constant) before a constrained-RAM bring-up.
 // Task-#25 audit P3 dispositions (all correctness-safe):
@@ -228,12 +229,14 @@ struct larder_page_ent {
     s32  hnext;        // (qid_path,page_index) hash chain: next slot in this bucket, -1 = end
     s32  qnext;        // qid_path-only hash chain (page_qhash): O(pages-of-file) invalidate
     u64  epoch;        // l->epoch at install: another value is an empty slot
-    u8  *page;         // heap buffer (lazily kmalloc'd; reused; freed at larder_destroy)
+    u8  *page;         // buffer (allocated at the first fill, reused; freed at larder_destroy
+                       //   or, in a session on the pool, when the pool runs short)
 };
 
 struct larder {
     spin_lock_t               lock;       // dedicated near-leaf; never held across an RPC
     bool                      pooled;     // its memory is user pages (larder_use_pool)
+    struct larder            *pooled_next; // the sessions on the pool (g_pooled_lock)
     u64                       gen;        // monotonic invalidation sequence (populate guard)
     u64                       epoch;      // moved by a forget: every older entry is gone.
                                           //   64 bits: a forget costs one RTT, so 32 could
@@ -272,7 +275,8 @@ struct larder {
     s32                      *page_hash;     // heap bucket heads (page_nbuckets); -1 empty
     u32                       page_nbuckets; // pow2, ~= 2*page_cap (open-chain hash)
     u32                       page_used;     // free-cursor: next never-used slot (fill phase)
-    u32                       page_hand;     // CLOCK hand (eviction, once cap-full)
+    u32                       page_hand;     // CLOCK hand (eviction once cap-full, and the pool's reclaim)
+    u32                       page_bufs;     // slots that hold a buffer
     s32                      *page_qhash;    // heap qid_path-only bucket heads (page_qnbuckets); -1 empty
     u32                       page_qnbuckets;// pow2; the F3 O(pages-of-file)-invalidate index
     // Diagnostics (hit-rate measurement for the L1f bench; not load-bearing).
@@ -307,10 +311,12 @@ struct larder {
 // Initialize an embedded Larder (memset-equivalent + lock init). No teardown --
 // the inline array frees with its owning p9_client.
 void larder_init(struct larder *l);
-// A session that no system Proc attached: its tables and pages come from the user pool, on
-// the account of whoever fills them, and what that refuses is not cached. Said before the
-// first fill.
+// A session without the system at both ends: its tables and pages come from the user pool, on
+// the account of whoever fills them, what that refuses is not cached, and the pool takes the
+// pages back before it refuses anybody else. Said before the first fill; ends at
+// larder_destroy.
 void larder_use_pool(struct larder *l);
+void larder_reclaim_init(void);   // boot, once: the pool's reclaim step
 
 // Serve (Read). On a HIT, copy the cached attr for `qid_path` into *out under the
 // lock and return true (no RPC). On a MISS, set *seq0_out to the current gen (the

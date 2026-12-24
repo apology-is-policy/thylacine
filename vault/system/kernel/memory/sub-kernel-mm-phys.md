@@ -54,8 +54,10 @@ table lists it as a trigger surface in its own right.
   test left parked after every test (`capacity_pool_unpark_all_for_test`),
   reddening a test that passed while leaking it -- a failing assertion in a
   parking test otherwise left the pool full for the rest of the boot. `capacity_set_reclaim(fn)`
-  registers the reclaim step the allocator tries before refusing (the Image
-  cache's `image_cache_reclaim`; the round-2 close, below).
+  registers one more reclaim step the allocator tries before refusing, in the order
+  of the calls (the Image cache's `image_cache_reclaim`, then the Larder's
+  `larder_reclaim`; two at most, and a third is an extinction at boot; the round-2
+  close, below).
 - `alloc_user_pages_spare(order, flags)` — the same for a cache that can do
   without: never exempt, and a refusal reclaims nothing, so the caller may hold a
   spinlock ([[sub-kernel-larder]], a user's session).
@@ -329,8 +331,8 @@ stay the cache's.
 Proc's cached text held the pool -- pool-charged, counted against no space,
 evicted only when 120 more distinct images pushed it out of the table -- so
 every later user allocation was refused while free-able memory existed).
-`capacity_set_reclaim(fn)` registers one function; `alloc_user_pages` asks
-it for the charge's SHORTFALL -- the pages that have to leave the pool for
+`capacity_set_reclaim(fn)` registers one step more; `alloc_user_pages` asks
+them in order for the charge's SHORTFALL -- the pages that have to leave the pool for
 the charge to land, never 0 (`pool_shortfall`; the round-4 audit's F19: an
 exempt overshoot used to cost one full scan of the cache per PAGE, each under
 the faulter's `as->lock`, and is folded into the one request) -- each time
@@ -341,7 +343,9 @@ used IDLE entries -- one handle (the cache's), no mapping, resident pages --
 of their pages (`burrow_image_strip`, [[sub-kernel-burrow]]) and leaves
 them cached and empty for the next mapper to page in again: Plan 9's
 `imagereclaim` when the page pool runs low, Linux's page cache giving way
-to anonymous demand. A thread create reaches it too, through
+to anonymous demand. What is still missing then comes out of the pages that users' 9P
+sessions cache (`larder_reclaim`, [[sub-kernel-larder]]: `g_pooled_lock` -> one
+`l->lock` -> the allocator's own locks). A thread create reaches it too, through
 `capacity_charge`, holding no lock. It runs in the allocating context, under whatever that
 holds (`as->lock` for a fault or an attach), takes `g_image_lock` -> the
 victim's `v->lock` -> the buddy, and allocates nothing; no allocator caller

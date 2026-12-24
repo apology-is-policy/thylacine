@@ -12,11 +12,15 @@ updated: 2026-11-02
 
 A dedicated NEAR-LEAF spinlock on `struct larder` (one per `p9_client`).
 Every entry point is a single acquire/release pair — no cross-op held
-state, no mid-op release. The ONLY lock ever taken below it is the buddy
-zone lock via the non-blocking `kmalloc`/`kfree` (the lazy entry arrays,
-the per-slot 4 KiB page buffers) — the established `l->lock → buddy`
-order. In a session on the user pool the last page of a dead account also
-frees the account to its slab ([[lock-kmem-cache]]), a leaf. One edge comes down to it: `c->lock` -> `l->lock`, where an op that lost its
+state, no mid-op release. The only locks ever taken below it are the
+allocator's, via the non-blocking `kmalloc`/`kfree` or, in a session on the user
+pool, `alloc_user_pages_spare`/`free_pages` (the lazy entry arrays, the per-slot
+4 KiB page buffers): a CPU's magazine lock for a block of order 0 or 9, then the buddy
+zone's, and the slab's ([[lock-kmem-cache]]) when the last page of a dead account
+frees the account. All are leaves. Above it stands `g_pooled_lock` (larder.c), which
+guards the list of the sessions on the pool: `larder_reclaim` holds it over its walk and
+takes one `l->lock` at a time. An allocator's caller may hold `as->lock` there, and nobody
+may hold an `l->lock`, which is why a fill never reclaims. One edge comes down to it: `c->lock` -> `l->lock`, where an op that lost its
 owner forgets the Larder (9p_client.c, three sites, one store each). Nothing takes them
 the other way (an RPC that takes
 `c->lock` runs entirely outside it — the #360 lock-across-sleep rule),

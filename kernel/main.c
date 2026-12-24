@@ -56,6 +56,7 @@
 #include <thylacine/vma.h>      // vma_init (P3-Da)
 #include <thylacine/burrow.h>
 #include <thylacine/image.h>    // image_cache_init (REVENANT R-3)
+#include <thylacine/larder.h>   // larder_reclaim_init
 #include <thylacine/vdso.h>     // vdso_init (the clock vDSO page, #343)
 #include <thylacine/weft.h>
 #include <thylacine/loom.h>     // loom_retire_init / loom_retirer_main
@@ -543,6 +544,7 @@ void boot_main(void) {
     // fall back to the syscall.
     vdso_init();
     image_cache_init();    // REVENANT R-3: the qid-keyed shared-text Image cache (BSS-backed; after burrow_init)
+    larder_reclaim_init(); // after it: an idle image goes before a page somebody's session cached
     vma_init();
     asid_init();
     // P4-Ib: kobj_mmio_init sets up the MMIO claim-tracking table.

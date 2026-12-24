@@ -96,12 +96,14 @@ static void drop_test_proc(struct Proc *p) {
 // exists. NULL: the connection keeps the no-name it is born with.
 static struct Path *g_sc_conn_name;
 
+static bool g_sc_server_is_system;
 static struct SrvConn *open_byte_mode_pair_decl(struct Proc **out_server,
                                                  struct Proc **out_client,
                                                  int *out_svc_h, int *out_conn_h,
                                                  bool cape, bool remote) {
     struct Proc *server = make_marked_test_proc();
     if (!server) return NULL;
+    if (g_sc_server_is_system) server->principal_id = PRINCIPAL_SYSTEM;
 
     // create=post (byte mode) on a transient boot /srv root.
     struct Spoor *proot = devsrv_attach_registry(srv_boot_registry());
@@ -2838,16 +2840,23 @@ void test_9p_srvconn_transport_srv_attach_names_root(void) {
                 "a connection with no name gives its device spec, #s");
 }
 
-// As sys_attach_9p.whose_cache, over a connection.
+// As sys_attach_9p.whose_cache, over a connection, whose server the kernel knows: login
+// attaches a user's home, and a proxy that runs as the user serves it.
 void test_9p_srvconn_transport_whose_cache(void) {
-    s64 ret[2];
-    struct sc_cape_seen user = sc_srv_syscall_attach(false, 0, &ret[0]);
-    g_sc_principal = PRINCIPAL_SYSTEM;
-    struct sc_cape_seen system = sc_srv_syscall_attach(false, 0, &ret[1]);
-    g_sc_principal = 0x1234u;
-    TEST_ASSERT(ret[0] >= 0 && ret[1] >= 0 && user.attached && system.attached, "both attach");
-    TEST_ASSERT(user.pooled, "a user's session caches in the user pool");
-    TEST_ASSERT(!system.pooled, "control: the system's in the reserve");
+    s64 ret[4];
+    struct sc_cape_seen r[4];
+    for (int i = 0; i < 4; i++) {
+        g_sc_principal        = (i & 1) ? PRINCIPAL_SYSTEM : 0x1234u;
+        g_sc_server_is_system = (i & 2) != 0;
+        r[i] = sc_srv_syscall_attach(false, 0, &ret[i]);
+    }
+    g_sc_principal        = 0x1234u;
+    g_sc_server_is_system = false;
+    for (int i = 0; i < 4; i++) TEST_ASSERT(ret[i] >= 0 && r[i].attached, "each attaches");
+    TEST_ASSERT(r[0].pooled, "a user's session caches in the user pool");
+    TEST_ASSERT(r[1].pooled, "so does the system's session with a user's server");
+    TEST_ASSERT(r[2].pooled, "and a user's with the system's server");
+    TEST_ASSERT(!r[3].pooled, "control: with the system at both ends, in the reserve");
 }
 
 void test_9p_srvconn_transport_cape_attach(void) {

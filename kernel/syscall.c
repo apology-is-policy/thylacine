@@ -3036,8 +3036,8 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
                            const u8 *aname, u64 aname_len, u64 n_uname,
                            u64 flags) {
     if (!p)                                          return -1;
-    // The session, and what its client keeps of the files, is the kernel's memory and in
-    // no budget, and the server's word decides how much (BROWSER-IPC-DESIGN 10.2).
+    // The session and what its client keeps of the files is on the pool and on no budget of
+    // the Proc's own, and the server's word decides how much (BROWSER-IPC-DESIGN 10.2).
     if (proc_confined(p))                            return -(s64)T_E_ACCES;
     if (aname_len > SYS_ATTACH_ANAME_MAX)             return -1;
     if (aname_len > 0 && !aname)                      return -1;
@@ -3087,12 +3087,20 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
     spoor_clunk(tx);
     spoor_clunk(rx);
 
+    struct p9_session_charge charge;
+    if (!p9_session_charge(p, SYS_ATTACH_DEFAULT_MSIZE, SYS_ATTACH_DEFAULT_MSIZE, &charge)) {
+        spoor_clunk(tx);
+        if (rx != tx) spoor_clunk(rx);
+        return -(s64)T_E_NOMEM;
+    }
+
     // Allocate the adapter on the heap. Transport ownership transfers
     // into the p9_attached via p9_attached_install_transport below, so
     // the LAST p9_attached_unref (after every walked Spoor closes — F2)
     // is what kfree's the adapter and spoor_clunks the transport Spoors.
     struct p9_spoor_transport *adapter = kmalloc(sizeof(*adapter), KP_ZERO);
     if (!adapter) {
+        p9_session_refund(&charge);
         spoor_clunk(tx);
         if (rx != tx) spoor_clunk(rx);
         return -1;
@@ -3101,6 +3109,7 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
     // attached's last unref releases tx/rx via spoor_clunk and kfree's
     // the adapter; the adapter's own close hook stays a no-op.
     if (p9_spoor_transport_init(adapter, tx, rx, false) != 0) {
+        p9_session_refund(&charge);
         spoor_clunk(tx);
         if (rx != tx) spoor_clunk(rx);
         kfree(adapter);
@@ -3130,11 +3139,13 @@ s64 sys_attach_9p_for_proc(struct Proc *p, u64 tx_fd_raw, u64 rx_fd_raw,
         // (the create's transport_ops.close runs on rollback, which is
         // a no-op for owns=false). We must still kfree the adapter +
         // release transport refs since they never transferred.
+        p9_session_refund(&charge);
         spoor_clunk(tx);
         if (rx != tx) spoor_clunk(rx);
         kfree(adapter);
         return attach_err_to_ret(aerr);
     }
+    p9_attached_take_charge(att, &charge);
 
     // F2: transfer adapter + transport Spoor refs into the attached.
     // From now on the attached owns them; failure-path rollbacks use

@@ -683,8 +683,8 @@ such sleep if work is held: the kthread parks over held work while the CQ is ful
 program may have reaped between the first wake and the look. What can still complete is an op in
 flight, a held re-arm, a held chain op, or an SQE the kthread has not taken yet. A slot of the SQ
 that names no entry is dropped without a completion, and the drop wakes the waiters, who counted it.
-`poll(2)` on the ring gives the same wake when it finds nothing to read, so a program that reaped
-need not enter first. For an SQE it published, it goes by `NEED_WAKEUP` as ever.
+`poll(2)` on the ring, with any timeout, gives the same wake when it finds nothing to read, so a program that
+reaped need not enter first. For an SQE it published, it goes by `NEED_WAKEUP` as ever.
 
 `LOOM_RING_SQ_NEED_WAKEUP` is the kthread's: it sets the flag before it parks and clears it
 when it is awake. Until 2026-12-23 `ENTER` cleared it, and an `ENTER` with nothing new

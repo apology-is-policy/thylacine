@@ -2766,17 +2766,18 @@ static bool untaken_wait(u32 slot, bool *asleep, bool *ended, u32 *posted) {
     g_lwa_ring   = l;
     g_lwa_submit = 1;
     struct Thread *t = lwa_spawn();
+    // Asleep on the CQ's list, not only "not back yet": so looks a waiter nobody has run.
     if (t) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE) ||
                                  (!poll_waiter_list_empty(&l->cq_waiters) && t->state == THREAD_SLEEPING));
-    *asleep = t && !__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE);
+    *asleep = t && !poll_waiter_list_empty(&l->cq_waiters) && t->state == THREAD_SLEEPING;
     __atomic_store_n(&l->sqpoll, NULL, __ATOMIC_RELEASE);
     (void)loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
     if (t) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE));
     *ended  = __atomic_load_n(&g_lwa_done, __ATOMIC_ACQUIRE);
     *posted = __atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE);
-    bool ok = t && lwa_rescue(l, t);
+    if (t && !lwa_rescue(l, t)) return false;      // it still holds the ring: leak both
     loom_unref(l);
-    return ok;
+    return t != NULL;
 }
 void test_loom_sqpoll_wait_counts_the_untaken(void) {
     bool asleep = false, ended = false, gone = false, over = false;
@@ -2790,33 +2791,43 @@ void test_loom_sqpoll_wait_counts_the_untaken(void) {
 }
 
 // The program reaps and then polls. Nobody told the kthread, asleep over held ops, of the room.
-void test_loom_poll_tells_of_room(void) {
+// A poll that will not sleep brings no hook, and tells as well.
+struct told { bool ran, held, heard; short re; u32 tail; };
+static struct told poll_after_reap(bool sleeps) {
+    struct told r = { false, false, false, 0, 0 };
     struct Proc *p = test_proc_make();
-    TEST_ASSERT(p != NULL, "proc_alloc");
+    if (!p) return r;
     struct Handle hd;
     struct Loom *l = lsh_ring(p, &hd);
-    TEST_ASSERT(l != NULL, "an SQPOLL ring");
+    if (!l) { test_proc_drop(p); return r; }
+    r.ran = true;
     struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
-    bool held = lsh_held(l);
+    r.held = lsh_held(l);
     __atomic_store_n(&h->cq_head, 8u, __ATOMIC_RELEASE);
-    struct Rendez r;
+    struct Rendez z;
     struct poll_waiter pw;
-    rendez_init(&r);
-    poll_waiter_init(&pw, &r);
-    short re = loom_poll(l, POLLIN, &pw);
+    rendez_init(&z);
+    poll_waiter_init(&pw, &z);
+    r.re = loom_poll(l, POLLIN, sleeps ? &pw : NULL);
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE) == 10u);
-    u32  tail = __atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE);
-    bool told = __atomic_load_n(&pw.ready, __ATOMIC_ACQUIRE);
-    poll_waiter_list_unregister(&pw);
+    r.tail  = __atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE);
+    r.heard = __atomic_load_n(&pw.ready, __ATOMIC_ACQUIRE);
+    if (sleeps) poll_waiter_list_unregister(&pw);
     pw.magic = 0;
     (void)loom_enter(l, 0, 0, 0);
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE) == 10u);
     handle_put(&hd);
     test_proc_drop(p);
-    TEST_ASSERT(held, "two ops held, the CQ full, the kthread asleep");
-    TEST_EXPECT_EQ((int)re, 0, "control: all reaped, there is nothing to read yet");
-    TEST_EXPECT_EQ(tail, 10u, "the poll woke the kthread, and both held ops ended");
-    TEST_ASSERT(told, "and the poller hears of it");
+    return r;
+}
+void test_loom_poll_tells_of_room(void) {
+    struct told s = poll_after_reap(true), n = poll_after_reap(false);
+    TEST_ASSERT(s.ran && n.ran, "two SQPOLL rings");
+    TEST_ASSERT(s.held && n.held, "two ops held, the CQ full, the kthread asleep");
+    TEST_EXPECT_EQ((int)s.re | (int)n.re, 0, "control: all reaped, there is nothing to read yet");
+    TEST_EXPECT_EQ(s.tail, 10u, "the poll woke the kthread, and both held ops ended");
+    TEST_ASSERT(s.heard, "and the poller hears of it");
+    TEST_EXPECT_EQ(n.tail, 10u, "a poll with timeout 0 wakes it too");
 }
 
 // A wait for more completions than the CQ holds is one for as many as it holds: full, it holds

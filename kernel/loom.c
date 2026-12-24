@@ -16,6 +16,7 @@
 // holds a reference.
 
 #include <thylacine/loom.h>
+#include <thylacine/notes.h>      // thread_die_pending
 #include <thylacine/addrspace.h>
 #include <thylacine/loom_service_pool.h>
 #include <thylacine/loom_service_slots.h>
@@ -3145,7 +3146,7 @@ short loom_poll(struct Loom *l, short events, struct poll_waiter *pw) {
         revents |= POLLIN;
     }
     if (l->service_closing) revents |= POLLHUP;
-    bool kick = pw && !revents && l->sqpoll && loom_sqpoll_held(l);
+    bool kick = !revents && l->sqpoll && loom_sqpoll_held(l);
     spin_unlock(&l->lock);
     if (kick) wakeup(&l->sqpoll_park);     // it may have parked with the CQ full, and the program reaped since
     return revents;
@@ -3704,6 +3705,10 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
             int ss = sleep(&r, loom_cqw_cond, &pw);
             poll_waiter_list_unregister(&pw);
             if (ss == SLEEP_INTR) break;   // #811: ENTER caller's Proc group-terminating
+            // sleep() asks about death behind its cond alone, and a program whose slots the
+            // kthread drops one after the other can keep the flag set.
+            if (thread_die_pending(current_thread())) break;
+            (void)sched_yield_hint();
             continue;                       // woken by a posted CQE -> re-sample
         }
 

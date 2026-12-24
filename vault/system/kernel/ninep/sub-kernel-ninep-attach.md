@@ -43,13 +43,24 @@ an open that something else still holds queues the same job, whether the holder 
 a reference or the image cache's keep: `p9_closer.dying_last_close_with_holder`
 and `p9_closer.dying_last_close_with_cache_keep`.
 
-## Whose cache
+## Whose memory a session is
 
-`srvconn_attach_dev9p_root` puts the session's Larder on the user pool
-(`larder_use_pool`) unless the attaching Proc (`who`) is exempt from the resource
-bounds, while the client is still private. The pipe attach does the same in
-`sys_attach_9p_for_proc`. The reason and the rule are [[sub-kernel-larder]]'s
-("Whose memory").
+**Its cache.** `srvconn_attach_dev9p_root` puts the session's Larder on the user pool
+(`larder_use_pool`), while the client is still private, unless the system is at both
+ends: the attaching Proc (`who`) is exempt and the conn's poster is
+`PRINCIPAL_SYSTEM`. The attacher alone is the wrong question. Login attaches a user's
+home as the system, and a proxy that runs as the user serves it (audit round 9, F1).
+A pipe attach does not know its server, so in `sys_attach_9p_for_proc` the attacher
+decides. The rest of the rule is [[sub-kernel-larder]]'s ("Whose memory").
+
+**The session itself.** The client with its inline buffer, the receive buffer and a bulk
+session's send buffer are `kmalloc` blocks, about 70 KiB for the smallest. An unexempt
+attacher pays for them out of the pool and on his account's `CLASS_META`
+(`p9_session_charge`), before anything is allocated, and is refused with `-T_E_NOMEM`.
+The charge is a value the attach holds until the session exists
+(`p9_attached_take_charge`), and `attached_destroy_inner` returns it. Witness:
+`sys_attach_9p.session_is_paid_for`. An exempt attacher pays nothing: login's one
+session per home is the reserve's.
 
 ## The create ends are the conn's (2026-10-19, B-3e M7)
 

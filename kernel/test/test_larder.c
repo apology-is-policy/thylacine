@@ -1026,3 +1026,63 @@ void test_larder_a_users_is_user_memory(void) {
     TEST_ASSERT(system.attr && system.name && system.page, "control: the system's own still is");
     TEST_EXPECT_EQ(pool, 0u, "and not in the pool");
 }
+
+static void put_page(u64 index) {
+    larder_page_install(&g_larder, larder_gen_snapshot(&g_larder), 7, index, 1, g_pgsrc, LARDER_PAGE_SIZE);
+}
+static bool has_page(u64 index) {
+    u64 seq = 0;
+    return larder_page_serve(&g_larder, 7, index, 0, LARDER_PAGE_SIZE, 1, g_pgout, &seq) == LARDER_PAGE_SIZE &&
+           bytes_eq(g_pgsrc, g_pgout, LARDER_PAGE_SIZE);
+}
+// Charges a full pool page by page, as somebody else's allocations would, until `bufs` cached
+// pages are left or it refuses. Idle images go first, so the count of charges says nothing.
+static u32 press(u32 bufs) {
+    u32 n = 0;
+    while (g_larder.page_bufs > bufs && capacity_charge(1, false)) n++;
+    return n;
+}
+
+// Full, the pool takes a user's cached pages before it refuses, one for one, and the page
+// nobody has read since the last look first; the system's session keeps its own.
+void test_larder_gives_way(void) {
+    larder_reset();
+    larder_use_pool(&g_larder);
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
+    for (u64 i = 0; i < 3; i++) put_page(i);
+    bool had = has_page(0) && has_page(1) && has_page(2);
+    u32 was  = capacity_pool_charged();
+    u32 park = capacity_pool_pages() - was;
+    capacity_pool_park_for_test(park);
+    u32  took   = press(2);
+    u32  bufs   = g_larder.page_bufs;
+    bool first  = has_page(1);                 // read since: it stays
+    took += press(1);
+    bool second = has_page(1), gone = !has_page(0) && !has_page(2);
+    took += press(0);
+    u32  none    = g_larder.page_bufs;
+    bool refused = !capacity_charge(1, false);
+    if (!refused) took++;
+    bool empty = !has_page(1);
+    u32  over  = capacity_pool_charged() - capacity_pool_pages();
+    capacity_uncharge(took);
+    capacity_pool_unpark_for_test(park);
+    put_page(1);
+    bool again = has_page(1);
+    larder_reset();                            // the system's: not on the pool
+    put_page(0);
+    park = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(park);
+    bool kept = !capacity_charge(1, false) && has_page(0);
+    capacity_pool_unpark_for_test(park);
+    larder_reset();
+
+    TEST_ASSERT(had, "control: three pages cached");
+    TEST_EXPECT_EQ(bufs, 2u, "a page charged past the bound takes one of them");
+    TEST_ASSERT(first && second && gone, "the one read since stays the longest");
+    TEST_ASSERT(none == 0 && empty, "and goes when nothing else is left");
+    TEST_ASSERT(refused, "then the pool refuses");
+    TEST_EXPECT_EQ(over, 0u, "never past its bound");
+    TEST_ASSERT(again, "with room again the session caches again");
+    TEST_ASSERT(kept, "control: the system's session gives nothing");
+}

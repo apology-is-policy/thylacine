@@ -1112,12 +1112,14 @@ an exec never refunds against the successor's space (the audit's F4;
   The thread parks over held work while the CQ is full, a reap is no event of the kernel's, and the kick at the
   ENTER's start may have come before it (`loom.sqpoll_wait_tells_of_room`). `min_complete` is cut to the CQ's
   entries for the same reason: a full CQ holds back what the wait would need
-  (`loom.wait_is_bounded_by_the_cq`). A `poll(2)` that finds nothing to read gives the same kick
-  (`loom.poll_tells_of_room`).
+  (`loom.wait_is_bounded_by_the_cq`). A `poll(2)` that finds nothing to read gives the same kick,
+  with timeout 0 too (`loom.poll_tells_of_room`).
 - **A wait on an SQPOLL ring counts an SQE the poll thread has not taken**, so an ENTER right after a
   publish waits for its completion. `loom_sqpoll_held` is the one place that says what the thread may
   have parked over. The price: an SQE that ends without a completion, a slot that names no entry, must
-  wake the CQ's waiters when it is dropped (`loom.sqpoll_wait_counts_the_untaken`).
+  wake the CQ's waiters when it is dropped (`loom.sqpoll_wait_counts_the_untaken`). A program can have
+  slot after slot dropped, and `sleep()` asks about death only while its condition is false, so this loop
+  asks itself and yields on every round, as `poll(2)`'s does (no test shows it).
 - **A chain that is only done is not outstanding.** An ENTER on an SQPOLL ring waits while there is a chain;
   its kick lets the poll thread give done entries back, and giving entries back wakes the waiters.
 - **Settle the thread budget on the flag, never on the thread pointer.** A
