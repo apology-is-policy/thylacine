@@ -86,6 +86,7 @@
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>   // #96: struct t_stat + T_S_IFIFO
 #include <thylacine/types.h>
+#include "../../arch/arm64/uaccess.h"   // a caller's memory, by its own rights
 
 // =============================================================================
 // Helpers.
@@ -205,11 +206,13 @@ static u32           g_wl_got, g_wl_notes;
 static struct Spoor *g_wl_rd, *g_wl_wr;
 static struct Proc  *g_wl_proc;
 static hidx_t        g_wl_fd;
+static u64           g_wl_va;
 
 static long wl_write(void *arg) {
     (void)arg;
-    return g_wl_fd < 0 ? dev_write(g_wl_wr, g_wl_out, (long)WL_LEN)
-                       : sys_write_staged(g_wl_proc, g_wl_fd, (u64)g_wl_out, WL_LEN, false, 0);
+    if (g_wl_fd < 0) return dev_write(g_wl_wr, g_wl_out, (long)WL_LEN);
+    if (uaccess_copy_out(g_wl_va, g_wl_out, WL_LEN) != 0) return -99;
+    return sys_write_staged(g_wl_proc, g_wl_fd, g_wl_va, WL_LEN, false, 0);
 }
 static void wl_drain(void *arg) {
     (void)arg;
@@ -244,7 +247,8 @@ void test_pipe_a_long_write_is_whole(void) {
         if (k == CALL) {
             spoor_ref(g_wl_wr);
             g_wl_fd = handle_alloc(g_wl_proc, KOBJ_SPOOR, RIGHT_WRITE, g_wl_wr);
-            if (g_wl_fd < 0) { up = false; break; }
+            g_wl_va = test_user_pages(g_wl_proc, WL_LEN);
+            if (g_wl_fd < 0 || g_wl_va == 0) { up = false; break; }
         }
         const bool hang_up = k == CLOSED || k == CALL;
         leg[k] = test_caught_run(g_wl_proc, wl_write, NULL,

@@ -1801,10 +1801,13 @@ void test_vivsock_recvmsg_scatters_one_datagram(void) {
     g_rm.tcp  = rm_connected(p, VIV_NET_TCP, 5);
     g_rm.closes   = ns_socket(p, VIV_NET_UDP, 6, VIV_SOCK_FRESH);
     g_rm.connects = ns_socket(p, VIV_NET_UDP, 7, VIV_SOCK_FRESH);
-    // It has sent once, to a server that is not the one that answers.
-    bool ok = ns_row(p, g_rm.udp, &e) && g_rm.conn >= 0 && g_rm.tcp >= 0 &&
-              g_rm.closes >= 0 && g_rm.connects >= 0 &&
-              viv_socktab_record_remote(p->socktab, (s32)g_rm.udp, e.epoch, 0x0A000002u, 80);
+    // Each has sent once, to a server that is not the one that answers: recvmsg
+    // refuses one that never sent before it looks at anything else.
+    const s64 sent[3] = { g_rm.udp, g_rm.closes, g_rm.connects };
+    bool ok = g_rm.conn >= 0 && g_rm.tcp >= 0;
+    for (u32 i = 0; i < 3; i++)
+        ok = ok && ns_row(p, sent[i], &e) &&
+             viv_socktab_record_remote(p->socktab, (s32)sent[i], e.epoch, 0x0A000002u, 80);
     s64 va = sys_burrow_attach_for_proc(p, 3 * PAGE_SIZE);
     g_rm.va = (u64)va;
     struct Thread *t = (ok && va > 0) ? thread_create(p, rm_entry) : NULL;

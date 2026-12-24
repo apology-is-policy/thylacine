@@ -45,6 +45,7 @@
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>     // test_caught: a Linux Proc's handler row
 #include "../../mm/slub.h"          // test_caught: the sigtab proc_free frees
+#include "../../arch/arm64/uaccess.h"   // a caller's memory, by its own rights
 
 // ---------------------------------------------------------------------------
 // Terminal park + reap for in-kernel test kthreads (#108/#109).
@@ -808,6 +809,18 @@ struct Proc *test_caught_proc(bool linux_pheno) {
     }
     p->phenotype = PHENO_LINUX;
     return p;
+}
+
+u64 test_user_pages(struct Proc *p, u64 len) {
+    s64 va = sys_burrow_attach_for_proc(p, (len + PAGE_SIZE - 1) & ~(u64)(PAGE_SIZE - 1));
+    return va > 0 ? (u64)va : 0;
+}
+
+bool test_user_pages_in(u64 va, u64 len) {
+    const u8 zero = 0;
+    for (u64 at = 0; at < len; at += PAGE_SIZE)
+        if (uaccess_copy_out(va + at, &zero, 1) != 0) return false;
+    return true;
 }
 
 void test_proc_free_drained(struct Proc *p) {
