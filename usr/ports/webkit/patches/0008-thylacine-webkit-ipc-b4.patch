@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Thu, 24 Dec 2026 23:07:45 +0100
+Date: Thu, 24 Dec 2026 23:18:48 +0100
 Subject: [PATCH] thylacine: B-4 WebKit's connections, semaphores and shared
  memory over hyphae
 
@@ -9,13 +9,15 @@ parts: in shared memory it would count against the sender until the other side
 takes it. The files of a message wait at the receiving end at the cost of their
 sender. The side that made a connection, which trusts the other one less and has
 more connections, claims them when one of its threads receives the message, so
-what waits here costs the others nothing. The other side claims them at once if
-it has room. Bodies that nobody has received yet are limited for each connection,
+what waits here costs the others nothing. The other side claims a part of them
+at once and leaves room for the files of a reply. Bodies that nobody has received yet are limited for each connection,
 which then reads no further, and for all of them together: past that they wait
 for each other, and one that began a message and stopped ends. Only where a
-thread waits for what may be behind all this does the largest end. A claim that
-finds no room is made again, and nothing overtakes its message, the end neither.
-The dispatcher never sleeps for it, unless it waits for a reply itself.
+thread waits for what may be behind all this does the largest end. A peer that
+never reads its answers is read no further either. A claim that finds no room is
+made again, and nothing overtakes its message, neither the end nor a reply. The
+dispatcher sleeps for it only while it waits for a reply itself, or for the
+files of a reply whose handler it was given.
 
 An invalidated connection sends what it was given before. One that has offered
 files closes in order, since its offers end with it, for ten seconds at most. A
@@ -41,7 +43,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  .../platform/unix/SharedMemoryUnix.cpp        |   22 +-
  Source/WebKit/Platform/IPC/Connection.cpp     |  286 ++++-
- Source/WebKit/Platform/IPC/Connection.h       |  160 +++
+ Source/WebKit/Platform/IPC/Connection.h       |  163 +++
  Source/WebKit/Platform/IPC/Decoder.cpp        |   13 +
  Source/WebKit/Platform/IPC/Decoder.h          |   24 +
  Source/WebKit/Platform/IPC/Encoder.h          |   12 +
@@ -53,7 +55,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  .../Platform/IPC/thylacine/CountedBytes.h     |   72 ++
  .../IPC/thylacine/IPCSemaphoreThylacine.cpp   |  136 +++
  .../Platform/IPC/unix/IPCUtilitiesUnix.cpp    |    2 +-
- 14 files changed, 1766 insertions(+), 27 deletions(-)
+ 14 files changed, 1769 insertions(+), 27 deletions(-)
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/CountedBytes.h
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/IPCSemaphoreThylacine.cpp
@@ -693,7 +695,7 @@ index 4eb0903209..989301a2f8 100644
          dispatchMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(message)));
      }
 diff --git a/Source/WebKit/Platform/IPC/Connection.h b/Source/WebKit/Platform/IPC/Connection.h
-index 915dc5e5b2..f4f6c5c930 100644
+index 915dc5e5b2..bbb4b63928 100644
 --- a/Source/WebKit/Platform/IPC/Connection.h
 +++ b/Source/WebKit/Platform/IPC/Connection.h
 @@ -94,6 +94,13 @@
@@ -721,12 +723,13 @@ index 915dc5e5b2..f4f6c5c930 100644
  class Connection : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<Connection, WTF::DestructionThread::MainRunLoop> {
  public:
      using SyncRequestID = IPC::SyncRequestID;
-@@ -545,6 +556,12 @@ public:
+@@ -545,6 +556,13 @@ public:
      void dispatchDidCloseAndInvalidate();
  
      size_t pendingMessageCountForTesting() const;
 +#if OS(THYLACINE)
 +    size_t unreceivedBytesForTesting() const { return *m_unreceived; }
++    size_t unsentBytesForTesting() const { return *m_unsent; }
 +
 +    // Otherwise the caller is told, and the connection goes on. Before it is opened.
 +    void endWhenMessageIsTooLarge() { m_endsWhenMessageIsTooLarge = true; }
@@ -734,7 +737,7 @@ index 915dc5e5b2..f4f6c5c930 100644
      void dispatchOnReceiveQueueForTesting(Function<void()>&&);
  
      template<typename T, typename C> static AsyncReplyHandler makeAsyncReplyHandler(C&& completionHandler, ThreadLikeAssertion callThread = CompletionHandlerCallThread::AnyThread);
-@@ -619,6 +636,8 @@ private:
+@@ -619,6 +637,8 @@ private:
  
      // Called on the connection run loop.
      void dispatchSyncStateMessages();
@@ -743,7 +746,7 @@ index 915dc5e5b2..f4f6c5c930 100644
      void dispatchOneIncomingMessage();
      void dispatchIncomingMessages();
      void dispatchMessage(UniqueRef<Decoder>);
-@@ -722,6 +741,7 @@ private:
+@@ -722,6 +742,7 @@ private:
      Lock m_outgoingMessagesLock;
      Deque<UniqueRef<Encoder>> m_outgoingMessages WTF_GUARDED_BY_LOCK(m_outgoingMessagesLock);
      Condition m_outgoingMessagesEmptyCondition WTF_GUARDED_BY_LOCK(m_outgoingMessagesLock);
@@ -751,7 +754,7 @@ index 915dc5e5b2..f4f6c5c930 100644
  
      Condition m_waitForMessageCondition;
      Lock m_waitForMessageLock;
-@@ -788,6 +808,133 @@ private:
+@@ -788,6 +809,133 @@ private:
      Vector<RefPtr<AHardwareBuffer>, 2> m_incomingHardwareBuffers;
      Vector<RefPtr<AHardwareBuffer>, 2> m_outgoingHardwareBuffers;
  #endif
@@ -885,19 +888,21 @@ index 915dc5e5b2..f4f6c5c930 100644
  #else
      bool processMessage();
      int socketDescriptor() const;
-@@ -1031,6 +1178,11 @@ Connection::AsyncReplyHandlerWithDispatcher Connection::makeAsyncReplyHandlerWit
+@@ -1031,6 +1179,13 @@ Connection::AsyncReplyHandlerWithDispatcher Connection::makeAsyncReplyHandlerWit
          {
              [completionHandler = makeAsyncReplyCompletionHandler<T, C>(std::forward<C>(completionHandler), CompletionHandlerCallThread::AnyThread), dispatcher = protect(dispatcher)](Connection* connection, std::unique_ptr<Decoder>&& decoder) mutable {
                  dispatcher->dispatch([connection = protect(connection), completionHandler = WTF::move(completionHandler), decoder = WTF::move(decoder)]() mutable {
 +#if OS(THYLACINE)
-+                    // One of the messages before it may be lost.
-+                    if (connection && decoder && !connection->mayReceive(*decoder))
++                    // One of the messages before it may be lost. Then this is as when the connection has ended.
++                    if (connection && decoder && !connection->mayReceive(*decoder)) {
++                        connection = nullptr;
 +                        decoder = nullptr;
++                    }
 +#endif
                      completionHandler(connection.get(), decoder.get());
                  });
              }, CompletionHandlerCallThread::AnyThread
-@@ -1044,8 +1196,16 @@ Connection::AsyncReplyHandlerWithDispatcher Connection::makeAsyncReplyHandlerWit
+@@ -1044,8 +1199,16 @@ Connection::AsyncReplyHandlerWithDispatcher Connection::makeAsyncReplyHandlerWit
  {
      return {
          {

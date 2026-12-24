@@ -28,8 +28,8 @@ extern "C" void* __real_mmap(void*, size_t, int, int, int, off_t);
 
 // How many of the next calls find no room, and what a claim or an offer then says. An empty read finds no message.
 std::atomic<int> g_claimsToRefuse, g_offersToRefuse, g_pairsToRefuse, g_readsToRefuse, g_readsBeforeRefusal, g_emptyReadsToRefuse, g_refusedClaimError { EMFILE }, g_refusedOfferError { ENOMEM };
-// How many claimed files this process may hold.
-std::atomic<size_t> g_mostClaimedFiles { SIZE_MAX };
+// How many claimed files this process may hold, and how many bytes in them.
+std::atomic<size_t> g_mostClaimedFiles { SIZE_MAX }, g_mostClaimedBytes { SIZE_MAX };
 
 namespace {
 struct Offer {
@@ -40,7 +40,7 @@ std::mutex tableLock;
 std::map<ino_t, ino_t>& peers() { static auto* m = new std::map<ino_t, ino_t>; return *m; }
 std::map<int64_t, Offer>& offers() { static auto* m = new std::map<int64_t, Offer>; return *m; }
 std::set<int>& offered() { static auto* s = new std::set<int>; return *s; } // The descriptors that offers hold.
-std::set<int>& claimed() { static auto* s = new std::set<int>; return *s; } // Those that a claim made and nobody has closed.
+std::map<int, size_t>& claimed() { static auto* m = new std::map<int, size_t>; return *m; } // Those that a claim made and nobody has closed, and their sizes.
 constexpr size_t mostOfferedFiles = 1024; // Of one end.
 int64_t nextNumber = 1;
 
@@ -280,9 +280,11 @@ int64_t claim(int end, int64_t number, ClaimedFile* files, size_t count)
     auto& o = it->second;
     if (o.files.size() != count)
         return -ERANGE;
+    size_t bytes = 0;
     for (size_t i = 0; i < count; ++i) {
         struct stat s;
         fstat(o.files[i].fileDescriptor, &s);
+        bytes += sizeOf(s);
         uint32_t kind = S_ISSOCK(s.st_mode) ? KindHypha : KindWaterhole;
         if (!(files[i].kinds & kind) || files[i].size < sizeOf(s) || (files[i].rights & ~o.files[i].rights) || files[i].fileDescriptor || files[i].reserved)
             return -EINVAL;
@@ -291,12 +293,16 @@ int64_t claim(int end, int64_t number, ClaimedFile* files, size_t count)
         return -g_refusedClaimError;
     if (claimed().size() + count > g_mostClaimedFiles)
         return -EMFILE;
+    for (auto& entry : claimed())
+        bytes += entry.second;
+    if (bytes > g_mostClaimedBytes)
+        return -ENOMEM;
     for (size_t i = 0; i < count; ++i) {
         struct stat s;
         fstat(o.files[i].fileDescriptor, &s);
         files[i].size = sizeOf(s);
         files[i].fileDescriptor = duplicateWithRights(o.files[i].fileDescriptor, files[i].rights);
-        claimed().insert(files[i].fileDescriptor);
+        claimed()[files[i].fileDescriptor] = files[i].size;
     }
     release(o);
     offers().erase(it);

@@ -229,7 +229,8 @@ def suite_run(out, program, only, limit, shard=None, first=False):
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', env=env)
     try:
         text, _ = p.communicate(timeout=limit)
-        rc = p.returncode
+        # A program that exits in the middle of a test may say that all is well.
+        rc = p.returncode if p.returncode or '[  PASSED  ]' in text else 99
     except subprocess.TimeoutExpired:
         p.kill()
         text, _ = p.communicate()

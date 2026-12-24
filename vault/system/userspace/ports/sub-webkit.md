@@ -434,7 +434,7 @@ callback started it. `wtf/thylacine/HyphaCalls.{h,cpp}` holds the native calls t
 has no function for: make a hypha with a chosen queue, offer, claim, drop, and duplicate
 with fewer rights.
 
-**WebKit's messages over hyphae (B-4, patch 0008, twelve files).**
+**WebKit's messages over hyphae (B-4, patch 0008, fourteen files).**
 `ConnectionThylacine.cpp` stands where `ConnectionUnix.cpp` stands elsewhere.
 One IPC message is one or more messages of a hypha. Each has a 24-byte header; the first has a
 byte of rights for each attachment and as much of the body as fits in the block size of the
@@ -451,18 +451,22 @@ cannot be claimed, ends the connection, so a receiver can see a stream stop earl
 never one with a gap.
 
 Files wait at the cost of the side that is trusted less. Every decoder has an `AttachmentSource`, which
-here is `WaitingFiles`. The client side of a connection claims through it when it has read the message, and
-goes on if there is no room. The side that made the connection (`m_isServer`) claims when a thread receives
+here is `WaitingFiles`. The client side of a connection claims through it when it has read the message
+(`takeAhead`), for the whole process at most 256 files and 32 MiB that nobody has received, and goes on if
+there is no room, so that a reply behind them finds some. The side that made the connection (`m_isServer`) claims when a thread receives
 the message, and so does the client then:
 
 - `Connection::mayReceive`, on a thread that waits or belongs to a work queue, sleeps between attempts, for
-  one second, or ten while any message whose files were claimed is not done with (`messagesWithFiles`).
+  one second, or ten while another thread is not done with a message that has files (`handlingThreads`).
 - The dispatcher does not sleep. Each function of a connection that comes there has a `Turn`: a message, the
   messages of `SyncMessageState`, or the close. When the first message of a turn finds no room, the turn waits
   in `m_waitingTurns`, and so do all that come after it (`isTurn`), in their order. `takeNextTurn` comes again
   after 4 ms, and takes one turn at a time once there is room. What is left of a turn for many messages goes
   back to the front (`isIncomingMessageWaitingForRoom`, `putBack`). With throttling one turn is for all
   ordinary messages, so it waits there once.
+- A reply whose handler has a dispatcher of its own never comes to the connection's dispatcher. While a turn waits,
+  it waits in `m_waitingReplies` on the connection's queue, for ten seconds at most (`receiveReplyElsewhere`).
+  At its handler `mayReceive` then finds out whether a message before it was lost, and claims its files.
 
 `dispatchDidCloseAndInvalidate` goes behind every message that is still there, with throttling too.
 `Pause::isShortForTooLong` adds up attempts, each for 32 ms at most, so a busy thread uses up nobody's ten
@@ -471,16 +475,17 @@ that nobody received.
 
 `m_unreceived` counts the bytes that have arrived and not been received, with those of an unfinished
 message, 1 KiB for each message and the room for attachments; the share of a message goes with its decoder.
-At 16 MiB the side that made the connection stops reading (`mayRead`), unless a thread of its dispatcher waits
-(`SyncMessageState::isWaiting`) or the peer has closed. At each further MiB of any connection
-`isRoomLeftInAll` takes the sum. Past 256 MiB the connection waits, except for the oldest unfinished message
+`m_unsent` counts what this side was given to send, and an encoder's share goes with the encoder (`CountedBytes`,
+for both). At 16 MiB of either the side that made the connection stops reading (`mayRead`), unless a thread of its
+dispatcher waits (`SyncMessageState::isWaiting`) or the peer has closed. At each further MiB of any connection
+`isRoomLeftInAll` takes the sum, without connections that were cut off or invalidated. Past 256 MiB the connection waits, except for the oldest unfinished message
 while less than 16 MiB of all is complete. `cutOff()` ends one that is still unfinished after ten seconds of reading, or the largest
 if the thread waits, and frees its messages from its own queue, without the dispatcher. `maySend` refuses a message of more than 128 MiB or 254 attachments in
 the call that sends it; a reply of that size ends the connection.
 
 In `Connection.cpp` the patch mends five faults of upstream's. An ordinary message with the flag "receive
 while waiting for a reply" made the receiver take a lock that it held; here it also ends the connection, since
-each such message would leave a function behind. `flushSentMessages` did not wait for the message that is being
+each such message would leave a function behind, and so does one that its receiver refuses (`endAfterRefusedMessage`). `flushSentMessages` did not wait for the message that is being
 sent. A connection that a message's
 handler invalidated was used through a null pointer when the reply was there too. Messages that nobody
 would receive any more stayed after an invalidation; the messages before a reply are now found by order, not by

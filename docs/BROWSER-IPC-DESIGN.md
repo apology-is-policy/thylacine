@@ -446,7 +446,8 @@ The content process is assumed to be compromised. What it can do through a hypha
 | Offer things nobody wants | They count against the sender until dropped. The receiver holds and pays for nothing it did not claim |
 | Use up what the chrome may hold (section 9) | Only as far as the chrome claims, and WebKit's connection claims a message's files when a thread of the chrome receives the message (section 11). What the chrome keeps after that, a tab's pictures for example, is the chrome's to count (section 12) |
 | Send faster than the chrome receives | The chrome stops reading that tab's queue at 16 MiB. A message that has begun is read to its end, so one tab can have 144 MiB there. Past 256 MiB for all tabs together the others wait too, and a tab that began a message and stopped is cut off (section 11) |
-| Send a message that is not allowed | The chrome's client is told, and the connection ends. Nothing after it is read |
+| Ask without end and never read the answers | The chrome stops reading that tab's queue when 16 MiB of answers wait for it (section 11) |
+| Send a message that is not allowed | The chrome's client is told, and the connection ends, also when it is the message's receiver who refuses it. Nothing more is read |
 | Offer something else than it says | The claim fails, because the receiver states kind, size and rights |
 | Write to memory given read-only | Refused in every path: write, map, raising a mapping |
 | Change shared memory after it was checked | **Possible.** A receiver copies what it is going to interpret before checking it, as WebKit's decoder does. Pixels that are only shown need no copy |
@@ -755,10 +756,12 @@ other side does, and at most 32 connections of a process are in this state: one 
 the files of one tab could leave no room for another's. The side that made a connection, for a tab the
 chrome, has many connections and trusts none of them. It claims the files of a message when one of its
 threads receives the message, and until then they count against the tab that sent them. The other side
-has one connection to a process that it trusts, and claims at once if it has room. If not, it claims
-later like the chrome, and reads on: a thread there may wait for a reply that is behind those files, and
-be the only one that would give room back. When a message goes that nobody received, the chrome drops its offer, which needs no room: 1024 unclaimed files are the limit for one
-direction (section 6), and a tab that reaches it waits with all that it has to send after them.
+has one connection to a process that it trusts, and claims at once, up to 256 files and 32 MiB that none of
+its threads has received. The rest it claims later like the chrome, and reads on: a thread there may wait for
+a reply that is behind those files, be the only one that would give room back, and need room for a file that
+comes with the reply. When a message goes that nobody received, the chrome drops its offer, which needs no
+room: 1024 unclaimed files are the limit for one direction (section 6), and a tab that reaches it waits with
+all that it has to send after them.
 
 **Bodies are limited twice.** The chrome reads a tab's queue until 16 MiB have arrived that none of
 its threads has received yet. The rest stays in the queue, and the tab waits. This limit is off while a
@@ -788,14 +791,23 @@ without having been written.
 A stream to a GPU process is made by the tab, which then has these limits. B-5 decides whether there is
 such a process, and it would need them on its own side.
 
+**So are answers that nobody reads.** What the chrome has to send waits in the chrome when the tab's queue is
+full, and almost every message can make it answer. When 16 MiB wait to be sent to a tab, the chrome reads
+that tab's queue no further, and the tab waits as above. This limit is off too while a thread of the chrome
+waits. The other side of a connection always reads on, so the two never wait for each other.
+
 **A claim that finds no room** (`EMFILE`, `ENOMEM`) has changed nothing, and is made again after 4 ms. No
 later message overtakes this one, and neither does the end. A thread with a run loop does other work
 meanwhile, which may be what gives room back, and the connection ends after ten seconds of attempts. What
 the thread does elsewhere for longer does not count. This is so for a synchronous message too, unless the
 thread waits for a reply itself.
 
+A reply may have a handler that runs on another thread. It waits for the messages before it as well, but not
+for more than ten seconds: the thread that would receive them may itself be waiting for this very reply, in a
+way that the connection cannot see. When one of those messages was lost, the handler is told that there is no reply.
+
 A thread that sleeps while it waits for a message, or a work queue's, may be the one that would give room
-back, so it tries for one second. While another message is being handled that has files, it tries for ten:
+back, so it tries for one second. While another thread is handling a message that has files, it tries for ten:
 those files go when that is done. Otherwise one tab's message that takes the chrome a second would end
 another tab's connection. A connection that stood still for ever would tell nobody.
 
@@ -815,10 +827,14 @@ What remains, and is accepted:
 - A thread that sleeps on a semaphore until a message has been handled is not seen as waiting.
   WebKit's streams wait in this way, on connections of their own.
 - A work queue that stands still keeps the messages that it was given, also those of a connection that
-  has ended. They do not count any more, because no other tab is to blame.
-- A thread that sleeps for room stands still for up to a second, once for each process that offers more than
-  the chrome can take. The main thread sleeps only while it waits for a reply itself, or reads one that has
-  a thread of its own to go to.
+  the chrome has ended. They do not count any more, because no other tab is to blame. When only the tab has
+  closed, its messages count until they are received. Otherwise tabs that send much and exit, one after
+  another, would get round the limit.
+- A thread that sleeps for room stands still for up to a second, or ten while other threads handle messages
+  with files, once for each process that offers more than the chrome can take. The main thread sleeps only
+  while it waits for a reply itself, or for the files of a reply that goes past the connection's own order.
+- A reply can already be on its way to a handler on another thread when a message before it first finds no
+  room. Then it overtakes that message.
 - A tab that closes gives its last files ten seconds to be received. After that they are gone, and
   the chrome sees the connection end at that message.
 - One process may have 65536 unclaimed files over all its connections (section 6). The chrome makes far
