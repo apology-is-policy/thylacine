@@ -66,7 +66,7 @@ fn us(ns: u64) -> u32 {
 
 /// Microseconds from `a` to `b`, or `-` when a mark is missing or out of order.
 fn leg(a: u64, b: u64) -> String {
-    if a == 0 || b == 0 || b < a {
+    if a == 0 || b < a {
         String::from("-")
     } else {
         format!("{}", us(b - a))
@@ -920,16 +920,97 @@ mod tests {
     }
 
     #[test]
+    fn a_later_slower_answer_takes_the_split_with_its_own_legs() {
+        let mut l = Latency::new();
+        l.key(MS, true);
+        l.answered(MS, Legs { written: 2 * MS, echoed: 3 * MS, frame: 4 * MS, rendered: 5 * MS }, 6 * MS);
+        l.key(20 * MS, true);
+        l.answered(20 * MS, Legs { written: 22 * MS, echoed: 25 * MS, frame: 29 * MS, rendered: 34 * MS }, 40 * MS);
+        let split = l.end(40 * MS + QUIET_NS, 0).unwrap().split;
+        assert!(split.contains(" slowest-output us=20000 nth=2 at-ms=19 queue=2000 echo=3000 wait=4000 render=5000 present=6000 "), "{}", split);
+    }
+
+    #[test]
     fn a_leg_without_its_marks_reads_a_dash() {
         let mut l = Latency::new();
         l.key(0, true);
         l.answered(MS, Legs::default(), 3 * MS);
+        l.frame(MS, 2 * MS, 3 * MS);
         let split = l.end(3 * MS + QUIET_NS, 0).unwrap().split;
         assert!(split.contains(" slowest-output us=2000 nth=1 at-ms=1 queue=- echo=- wait=- render=- present=- "), "{}", split);
         l.key(0, true);
         assert_eq!(
             l.end(GIVE_UP_NS, 0).unwrap().split,
             "halcyond: latency split: render-us p50=- p99=- max=- present-us p50=- p99=- max=- slowest-output - slowest-frame -"
+        );
+    }
+
+    #[test]
+    fn a_missing_or_stale_write_mark_measures_the_echo_from_the_key() {
+        for written in [0, 9 * MS] {
+            let mut l = Latency::new();
+            l.key(10 * MS, true);
+            let legs = Legs { written, echoed: 14 * MS, frame: 15 * MS, rendered: 17 * MS };
+            l.answered(10 * MS, legs, 20 * MS);
+            let split = l.end(20 * MS + QUIET_NS, 0).unwrap().split;
+            assert!(split.contains(" queue=- echo=4000 wait=1000 render=2000 present=3000 "), "{}", split);
+        }
+    }
+
+    #[test]
+    fn a_sample_of_no_length_is_named_and_a_tie_keeps_the_first() {
+        let mut l = Latency::new();
+        l.key(5 * MS, true);
+        l.answered(5 * MS, Legs { written: 5 * MS, echoed: 5 * MS, frame: 5 * MS, rendered: 5 * MS }, 5 * MS);
+        l.frame(5 * MS, 5 * MS, 5 * MS);
+        l.key(8 * MS, true);
+        l.answered(8 * MS, Legs::default(), 8 * MS);
+        l.frame(8 * MS, 8 * MS, 8 * MS);
+        let split = l.end(8 * MS + QUIET_NS, 0).unwrap().split;
+        assert!(split.contains(" slowest-output us=0 nth=1 at-ms=0 queue=0 echo=0 wait=0 render=0 present=0 "), "{}", split);
+        assert!(split.ends_with(" slowest-frame us=0 at-ms=0 render=0 present=0"), "{}", split);
+    }
+
+    #[test]
+    fn a_render_mark_outside_its_frame_is_clamped_into_it() {
+        for (rendered, legs) in [(5, "render=0 present=2000"), (20, "render=2000 present=0")] {
+            let mut l = Latency::new();
+            l.key(MS, false);
+            l.frame(10 * MS, rendered * MS, 12 * MS);
+            let split = l.end(MS + QUIET_NS, 0).unwrap().split;
+            assert!(split.ends_with(&format!(" slowest-frame us=2000 at-ms=9 {}", legs)), "{}", split);
+        }
+    }
+
+    #[test]
+    fn a_split_past_the_cap_keeps_its_maxima_exact() {
+        let mut l = Latency::new();
+        l.key(0, false);
+        for _ in 0..SAMPLES_MAX {
+            l.frame(0, 1000, 3000);
+        }
+        for _ in 0..SAMPLES_MAX + 2 {
+            l.frame(0, 5000, 12_000);
+        }
+        let split = l.end(QUIET_NS, 0).unwrap().split;
+        assert!(split.contains(" render-us p50=1 p99=1 max=5 present-us p50=2 p99=2 max=7 "), "{}", split);
+        assert!(split.ends_with(" slowest-frame us=12 at-ms=0 render=5 present=7"), "{}", split);
+    }
+
+    #[test]
+    fn the_next_bursts_split_starts_from_nothing() {
+        let mut l = Latency::new();
+        l.key(0, true);
+        l.answered(0, Legs::default(), 90 * MS);
+        l.frame(0, 40 * MS, 90 * MS);
+        assert!(l.end(90 * MS + QUIET_NS, 0).is_some());
+        let t = 10_000 * MS;
+        l.key(t, true);
+        l.answered(t + MS, Legs::default(), t + 3 * MS);
+        l.frame(t + MS, t + 2 * MS, t + 3 * MS);
+        assert_eq!(
+            l.end(t + 3 * MS + QUIET_NS, 0).unwrap().split,
+            "halcyond: latency split: render-us p50=1000 p99=1000 max=1000 present-us p50=1000 p99=1000 max=1000 slowest-output us=2000 nth=1 at-ms=1 queue=- echo=- wait=- render=- present=- slowest-frame us=2000 at-ms=1 render=1000 present=1000"
         );
     }
 }
